@@ -1,0 +1,139 @@
+// The driver against a real server: KYBER_TEST_PG names a throwaway one (scripts/cluster.sh).
+import assert from "node:assert/strict";
+import { after, before, describe, test } from "node:test";
+import { kyberpg, PostgresError, type StandardQueryV1 } from "../src/index.ts";
+
+const url = process.env.KYBER_TEST_PG;
+const skip = url ? false : "KYBER_TEST_PG names no test database";
+
+describe("kyberpg", { skip }, () => {
+  const sql = kyberpg(url!, { max: 4 });
+  after(() => sql.end());
+
+  test("a tagged template binds each value as a parameter", async () => {
+    const rows = await sql`select ${1}::int4 as a, ${"x"}::text as b, ${null}::text as c, ${true}::bool as d`;
+    assert.deepEqual(rows, [{ a: 1, b: "x", c: null, d: true }]);
+  });
+
+  test("each type has one representation", async () => {
+    const [row] = await sql<Record<string, unknown>[]>`
+      select 9007199254740993::int8 as i8, 1.5::float8 as f8, 12345678901234567890.123::numeric as n,
+             '2026-10-22 14:46:00.123456+02'::timestamptz as tz, '2026-10-22 14:46:00.5'::timestamp as ts,
+             '2026-10-22'::date as d, '{"a":[1,2]}'::jsonb as j, '\\x00ff'::bytea as b,
+             array[1, null, 3]::int4[] as arr, array['a,b', 'c"d', null]::text[] as tarr,
+             '7a2e5bd2-6f1c-4e5d-9a3b-2f8e1c0d4b6a'::uuid as u`;
+    assert.equal(row!.i8, 9007199254740993n);
+    assert.equal(row!.f8, 1.5);
+    assert.equal(row!.n, "12345678901234567890.123");
+    assert.equal(row!.tz, "2026-10-22T12:46:00.123456Z");
+    assert.equal(row!.ts, "2026-10-22T14:46:00.5");
+    assert.equal(row!.d, "2026-10-22");
+    assert.deepEqual(row!.j, { a: [1, 2] });
+    assert.deepEqual(row!.b, new Uint8Array([0, 255]));
+    assert.deepEqual(row!.arr, [1, null, 3]);
+    assert.deepEqual(row!.tarr, ["a,b", 'c"d', null]);
+    assert.equal(row!.u, "7a2e5bd2-6f1c-4e5d-9a3b-2f8e1c0d4b6a");
+  });
+
+  test("parameters of every kind reach the server as its own text", async () => {
+    const [row] = await sql<Record<string, unknown>[]>`
+      select ${[1, 2, null]}::int4[] as arr, ${{ a: 1 }}::jsonb as j, ${new Uint8Array([1, 2])}::bytea as b,
+             ${12n}::int8 as big, ${new Date("2026-01-02T03:04:05.678Z")}::timestamptz as tz`;
+    assert.deepEqual(row, { arr: [1, 2, null], j: { a: 1 }, b: new Uint8Array([1, 2]), big: 12n, tz: "2026-01-02T03:04:05.678Z" });
+  });
+
+  test("a server error rejects with its SQLSTATE, and the connection goes on", async () => {
+    await assert.rejects(async () => await sql`select 1/0`, (e: unknown) => e instanceof PostgresError && e.code === "22012");
+    assert.deepEqual(await sql`select 2 as two`, [{ two: 2 }]);
+  });
+
+  test("statements are pipelined: many in flight on few connections", async () => {
+    const results = await Promise.all(Array.from({ length: 200 }, (_, i) => sql`select ${i}::int4 as i`));
+    assert.deepEqual(
+      results.map((r) => (r[0] as { i: number }).i),
+      Array.from({ length: 200 }, (_, i) => i),
+    );
+  });
+
+  test("a transaction commits, and rolls back when its function throws", async () => {
+    await sql`drop table if exists t_tx`;
+    await sql`create table t_tx (id int primary key)`;
+    await sql.transaction(async (tx) => {
+      await tx`insert into t_tx values (1)`;
+      await tx`insert into t_tx values (2)`;
+    });
+    await assert.rejects(
+      sql.transaction(async (tx) => {
+        await tx`insert into t_tx values (3)`;
+        throw new Error("no");
+      }),
+      /no/,
+    );
+    assert.deepEqual(await sql`select id from t_tx order by id`, [{ id: 1 }, { id: 2 }]);
+    const level = await sql.transaction(async (tx) => tx`show transaction_isolation`, { isolationLevel: "Serializable" });
+    assert.deepEqual(level, [{ transaction_isolation: "serializable" }]);
+  });
+
+  test("a COMMIT that the server answers with ROLLBACK is a failure", async () => {
+    await assert.rejects(
+      sql.transaction(async (tx) => {
+        await tx`select 1/0`.catch(() => {});
+      }),
+      /did not commit/,
+    );
+  });
+
+  test("a Standard Query runs as its encode and decode say", async () => {
+    const getPair = {
+      "~standard": {
+        version: 1,
+        vendor: "test",
+        query: {
+          dialect: "postgres",
+          text: "select $1::int4 + 1 as next, $2::text as label",
+          encode: (input: unknown) => {
+            const { n, label } = input as { n: number; label: string };
+            return [String(n), label];
+          },
+          decode: (rows: readonly (readonly (string | null)[])[]) => {
+            if (rows.length !== 1) throw new Error("expected one row");
+            return { next: Number(rows[0]![0]), label: rows[0]![1]! };
+          },
+        },
+      },
+    } as unknown as StandardQueryV1<{ n: number; label: string }, { next: number; label: string }, "postgres">;
+    const out = await sql.query(getPair, { n: 41, label: "x" });
+    assert.deepEqual(out, { next: 42, label: "x" });
+  });
+
+  test("a Standard Query for another database is refused", async () => {
+    const q = { "~standard": { version: 1, vendor: "test", query: { dialect: "sqlite", text: "select 1", encode: () => [], decode: () => 1 } } };
+    await assert.rejects(sql.query(q as never), /written for sqlite, not postgres/);
+  });
+
+  test("a string with parameters runs too", async () => {
+    assert.deepEqual(await sql.query("select $1::int4 * 2 as x", [21]), [{ x: 42 }]);
+  });
+});
+
+describe("authentication", { skip }, () => {
+  const port = url ? new URL(url).port : "";
+  for (const user of ["kyber_scram", "kyber_md5"]) {
+    test(`${user} signs in with its password`, async () => {
+      const sql = kyberpg(`postgres://${user}:secret@127.0.0.1:${port}/postgres`);
+      try {
+        assert.deepEqual(await sql`select current_user as u`, [{ u: user }]);
+      } finally {
+        await sql.end();
+      }
+    });
+    test(`${user} with a wrong password is refused`, async () => {
+      const sql = kyberpg(`postgres://${user}:wrong@127.0.0.1:${port}/postgres`);
+      try {
+        await assert.rejects(async () => await sql`select 1`, (e: unknown) => e instanceof PostgresError && e.code === "28P01");
+      } finally {
+        await sql.end();
+      }
+    });
+  }
+});

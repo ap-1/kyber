@@ -1,0 +1,33 @@
+# Working on Kyber
+
+Kyber makes any Postgres query live: its result now, then again after every commit that changes it, as typed events. It has two parts: `kyberpg`, a Postgres driver whose queries can also be read live, and `pgkyber`, a Postgres extension that makes live queries precise. The driver needs no extension; with it, the server works out which queries a commit reaches.
+
+## What is where
+
+| Path | What it is |
+| --- | --- |
+| `kyberpg/` | The driver, TypeScript: the wire protocol (`src/protocol.ts`, `src/connection.ts`, `src/auth.ts`), the pool, `sql` (`src/index.ts`), values (`src/values.ts`), Standard Query (`src/standard.ts`), and live queries (`src/live.ts`, `src/replication.ts`, `src/diff.ts`, `src/snapshot.ts`) |
+| `pgkyber/` | The extension, C with PGXS: the observer that records what each live query read, and the logical decoding output plugin that matches each committed change against those read sets |
+| `examples/` | Projects that use Kyber, Reylo's `.sql` imports among them |
+| `scripts/cluster.sh` | A throwaway Postgres cluster with logical decoding on, for the tests |
+| `docs/design.md` | How live queries work, and why |
+
+## Setup
+
+- Node 24 or later and nub: `nub install` in `kyberpg/`. On this Mac, agent shells inherit `NODE_COMPAT=1`; run nub as `env -u NODE_COMPAT nub …` when its own behavior matters.
+- A throwaway Postgres: `scripts/cluster.sh start /opt/homebrew/opt/postgresql@18/bin <port>` prints its URL; `scripts/cluster.sh stop <port>` deletes it. Pick a free port in 56000 to 59999, never 5432.
+- The extension: `make -C pgkyber PG_CONFIG=<pg_config> && make -C pgkyber install PG_CONFIG=<pg_config>`, then `CREATE EXTENSION pgkyber` in the test database.
+
+## Checks
+
+- `nub run typecheck` in `kyberpg/`.
+- `KYBER_TEST_PG=<url> nub run test` in `kyberpg/`: the driver, and live queries over pgoutput. With `KYBER_TEST_PGKYBER=1` and the extension created in that database, live queries over pgkyber too.
+- `make -C pgkyber installcheck PG_CONFIG=<pg_config>` against a running server with the extension installed.
+
+## Rules
+
+- Nothing is published: no npm, crates.io or PGXN release, no GitHub repository, and no handle taken, without the maintainer's say-so.
+- Kyber depends on Reylo's interfaces and never the reverse: the driver runs any Standard Query, a Reylo `.sql` import among them, and imports nothing of Reylo's.
+- A live query is correct before it is fast: every state it delivers is a result Postgres returned, and a change it cannot track is refused with a reason, never missed.
+- Every test that needs a database names it in an environment variable and skips without one; nothing writes to a server it did not create.
+- MIT, every package (`license` in each `package.json`, `pgkyber`'s `META.json`).

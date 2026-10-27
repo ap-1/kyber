@@ -1,0 +1,9 @@
+node_modules/
+.frizz/
+pgkyber/*.o
+pgkyber/*.so
+pgkyber/*.dylib
+pgkyber/*.bc
+pgkyber/results/
+pgkyber/regression.*
+pgkyber/log/

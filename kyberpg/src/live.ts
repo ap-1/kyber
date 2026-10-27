@@ -1,0 +1,622 @@
+// Live queries. A live query is its statement's result, read again after every commit that can
+// change it and compared with the last one, so every state it delivers is one Postgres returned.
+//
+// - The read half: what the statement read, captured as it runs. With the pgkyber extension, the
+//   observer records the index ranges and row keys each scan read, inside the server. Without it,
+//   the tables it scanned, from the transaction's own scan counters (`pg_stat_xact_user_tables`),
+//   which count the scans inside function bodies and row-level security policies too.
+// - The write half: the replication stream (replication.ts). With pgkyber the server matches each
+//   change against the registered read sets; with pgoutput the driver matches a commit's tables.
+// - A rerun runs the statement again in a REPEATABLE READ transaction, with the snapshot it saw.
+//   A commit that snapshot already shows is skipped, one it does not show marks the query dirty
+//   again: so no commit is missed between a rerun and the next, and none counts twice.
+import type { Connection, ConnectionOptions } from "./connection.ts";
+import { diff } from "./diff.ts";
+import type { LiveSettings } from "./options.ts";
+import type { Pool } from "./pool.ts";
+import type { Field } from "./protocol.ts";
+import { type Commit, Feed } from "./replication.ts";
+import { parseSnapshot, type Snapshot, visible, widen } from "./snapshot.ts";
+
+/** A statement, its parameters as text, and how its rows become its output. */
+export interface Statement<T> {
+  text: string;
+  params: readonly (string | null)[];
+  decode(rows: (string | null)[][], fields: Field[]): T;
+}
+
+type RowOf<T> = T extends readonly (infer R)[] ? R : never;
+
+/** A change to a live result that is a list: each index is into the list as the earlier events left it. */
+export type RowEvent<R> =
+  | { kind: "snapshot"; rows: R[]; txids: string[] }
+  | { kind: "added"; index: number; row: R; txids: string[] }
+  | { kind: "removed"; index: number; row: R; txids: string[] }
+  | { kind: "changed"; index: number; from: number; row: R; previous: R; txids: string[] };
+
+/** A change to a live result that is one value: an object, `null`, a count. */
+export type ValueEvent<T> = { kind: "snapshot"; value: T; txids: string[] } | { kind: "changed"; value: T; txids: string[] };
+
+/** The events of a live query: row events for a list, value events for anything else. */
+export type LiveEvent<T> = [T] extends [readonly unknown[]] ? RowEvent<RowOf<T>> : ValueEvent<T>;
+
+/** One delivery: the events that bring the result up to date, and the result after them. */
+export interface LiveBatch<T> {
+  events: LiveEvent<T>[];
+  value: T;
+  /** The committed transactions this batch is the first to show, as `pg_current_xact_id()::text` prints them. */
+  txids: string[];
+  /** True when the result was read again after the stream was lost. */
+  resynced: boolean;
+}
+
+export type LiveStatus = "connecting" | "live" | "closed" | "error";
+
+export interface LiveQueryOptions<T> {
+  /** What identifies a row of a list, so a row that changed in place is `changed` rather than removed and added. */
+  key?: (row: RowOf<T>) => unknown;
+  /** Ends the live query when aborted. */
+  signal?: AbortSignal;
+}
+
+/** Why a statement cannot be live, or why a live query stopped. */
+export class LiveError extends Error {
+  override name = "LiveError";
+}
+
+// ---------------------------------------------------------------------------------------------
+
+interface Consumer<T> {
+  mode: "events" | "values" | "batches";
+  queue: unknown[];
+  wake: (() => void) | undefined;
+  error: unknown;
+  done: boolean;
+}
+
+/** A live query: an async iterable of its events, and of its values or batches through `values()` and `batches()`. */
+export class LiveQuery<T> implements AsyncIterable<LiveEvent<T>> {
+  readonly #manager: LiveManager;
+  readonly #statement: Statement<T>;
+  readonly #options: LiveQueryOptions<T>;
+  #sub: Subscription<T> | undefined;
+  #consumers = new Set<Consumer<T>>();
+  #closed = false;
+
+  constructor(manager: LiveManager, statement: Statement<T>, options: LiveQueryOptions<T>) {
+    this.#manager = manager;
+    this.#statement = statement;
+    this.#options = options;
+    options.signal?.addEventListener("abort", () => void this.close(), { once: true });
+  }
+
+  get status(): LiveStatus {
+    if (this.#closed) return "closed";
+    return this.#sub?.status ?? "connecting";
+  }
+
+  /** The latest result, once the first has arrived. */
+  get value(): T | undefined {
+    return this.#sub?.value;
+  }
+
+  [Symbol.asyncIterator](): AsyncIterator<LiveEvent<T>> {
+    return this.#iterate("events");
+  }
+  /** The whole result now, then after every commit that changes it. A slow reader gets the latest. */
+  values(): AsyncIterable<T> {
+    return { [Symbol.asyncIterator]: () => this.#iterate("values") as AsyncIterator<T> };
+  }
+  /** One batch per delivery, with the txids it covers. */
+  batches(): AsyncIterable<LiveBatch<T>> {
+    return { [Symbol.asyncIterator]: () => this.#iterate("batches") as AsyncIterator<LiveBatch<T>> };
+  }
+
+  #iterate(mode: Consumer<T>["mode"]): AsyncIterator<any> {
+    const consumer: Consumer<T> = { mode, queue: [], wake: undefined, error: undefined, done: this.#closed };
+    if (!this.#closed) {
+      this.#consumers.add(consumer);
+      if (!this.#sub) this.#sub = this.#manager.open(this.#statement, this.#options, this);
+      else if (this.#sub.started) this.#push(consumer, this.#sub.snapshotBatch());
+    }
+    const finish = async () => {
+      consumer.done = true;
+      this.#consumers.delete(consumer);
+      if (this.#consumers.size === 0) await this.#stop();
+      return { done: true as const, value: undefined };
+    };
+    return {
+      next: async () => {
+        for (;;) {
+          if (consumer.queue.length) return { done: false, value: consumer.queue.shift() };
+          if (consumer.error !== undefined) {
+            const e = consumer.error;
+            consumer.error = undefined;
+            consumer.done = true;
+            throw e;
+          }
+          if (consumer.done) return { done: true, value: undefined };
+          await new Promise<void>((r) => (consumer.wake = r));
+          consumer.wake = undefined;
+        }
+      },
+      return: finish,
+      throw: async (e: unknown) => {
+        await finish();
+        throw e;
+      },
+    };
+  }
+
+  #push(c: Consumer<T>, batch: LiveBatch<T>): void {
+    if (c.mode === "batches") c.queue.push(batch);
+    else if (c.mode === "values") c.queue = [batch.value];
+    else c.queue.push(...batch.events);
+    c.wake?.();
+  }
+
+  /** Called by the subscription with each delivery. */
+  deliver(batch: LiveBatch<T>): void {
+    for (const c of this.#consumers) this.#push(c, batch);
+  }
+
+  /** Called by the subscription when it fails: every reader's next step throws. */
+  fail(e: unknown): void {
+    for (const c of this.#consumers) {
+      c.error = e;
+      c.wake?.();
+    }
+    this.#consumers.clear();
+    this.#sub = undefined;
+  }
+
+  async #stop(): Promise<void> {
+    const sub = this.#sub;
+    this.#sub = undefined;
+    if (sub) await this.#manager.close(sub);
+  }
+
+  /** Ends every reader and the subscription. */
+  async close(): Promise<void> {
+    this.#closed = true;
+    for (const c of this.#consumers) {
+      c.done = true;
+      c.wake?.();
+    }
+    this.#consumers.clear();
+    await this.#stop();
+  }
+
+  async [Symbol.asyncDispose](): Promise<void> {
+    await this.close();
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+
+/** The rows a statement returned, as identities for the comparison. */
+interface State<T> {
+  rows: (string | null)[][];
+  value: T;
+  sigs: string[];
+  ids: string[];
+}
+
+class Subscription<T> {
+  readonly id: number;
+  readonly statement: Statement<T>;
+  readonly options: LiveQueryOptions<T>;
+  readonly query: LiveQuery<T>;
+  status: LiveStatus = "connecting";
+  started = false;
+  closed = false;
+  state: State<T> | undefined;
+  /** The tables the last run read. */
+  relids = new Set<number>();
+  snapshot: Snapshot | undefined;
+  dirty = true;
+  running = false;
+  resync = false;
+  /** Where in the manager's commit log the running rerun began. */
+  since = 0;
+  /** Transactions that reached this query and that no delivered state shows yet. */
+  pending = new Set<bigint>();
+
+  constructor(id: number, statement: Statement<T>, options: LiveQueryOptions<T>, query: LiveQuery<T>) {
+    this.id = id;
+    this.statement = statement;
+    this.options = options;
+    this.query = query;
+  }
+
+  get value(): T | undefined {
+    return this.state?.value;
+  }
+
+  snapshotBatch(): LiveBatch<T> {
+    const value = this.state!.value;
+    const event = (Array.isArray(value) ? { kind: "snapshot", rows: value, txids: [] } : { kind: "snapshot", value, txids: [] }) as unknown as LiveEvent<T>;
+    return { events: [event], value, txids: [], resynced: false };
+  }
+}
+
+/** The capture of one run: what it read and the snapshot it read it in. */
+interface Run {
+  rows: (string | null)[][];
+  fields: Field[];
+  snapshot: Snapshot;
+  relids: Set<number>;
+}
+
+const STATS = `select coalesce(json_agg(json_build_array(s.relid::int8, s.seq_scan + coalesce(s.idx_scan, 0), c.relkind, c.relpersistence, n.nspname, c.relname)), '[]')::text
+  from pg_stat_xact_user_tables s join pg_class c on c.oid = s.relid join pg_namespace n on n.oid = c.relnamespace
+  where s.seq_scan > 0 or s.idx_scan > 0`;
+
+export class LiveManager {
+  readonly #pool: Pool;
+  readonly #connection: ConnectionOptions;
+  readonly #settings: LiveSettings;
+  #feed: Feed | undefined;
+  #starting: Promise<Feed> | undefined;
+  #subs = new Map<number, Subscription<any>>();
+  #nextId = 1;
+  /** Commits read while a rerun was running, for that rerun to check when it ends. */
+  #log: { seq: number; commit: Commit }[] = [];
+  #seq = 0;
+  #published = new Map<number, boolean>();
+  #running = 0;
+  #queue: Subscription<any>[] = [];
+  #ended = false;
+
+  constructor(pool: Pool, connection: ConnectionOptions, settings: LiveSettings) {
+    this.#pool = pool;
+    this.#connection = connection;
+    this.#settings = settings;
+  }
+
+  get #publication(): string {
+    return this.#settings.publication ?? "kyber";
+  }
+
+  subscribe<T>(statement: Statement<T>, options: LiveQueryOptions<T>): LiveQuery<T> {
+    return new LiveQuery(this, statement, options);
+  }
+
+  open<T>(statement: Statement<T>, options: LiveQueryOptions<T>, query: LiveQuery<T>): Subscription<T> {
+    const sub = new Subscription(this.#nextId++, statement, options, query);
+    this.#subs.set(sub.id, sub);
+    this.#schedule(sub);
+    return sub;
+  }
+
+  async close(sub: Subscription<any>): Promise<void> {
+    sub.closed = true;
+    sub.status = "closed";
+    this.#subs.delete(sub.id);
+    const feed = this.#feed;
+    if (feed?.plugin === "pgkyber" && sub.started) {
+      const c = await this.#pool.shared().catch(() => undefined);
+      await c?.query("select kyber.unwatch($1, $2)", [feed.slot, String(sub.id)]).catch(() => {});
+    }
+    if (this.#subs.size === 0 && this.#feed) {
+      // The last live query is gone: drop the stream, and its slot with it.
+      const f = this.#feed;
+      this.#feed = undefined;
+      this.#starting = undefined;
+      await f.stop();
+    }
+  }
+
+  /** The replication stream, started on first use in the mode the settings and the database decide. */
+  async #ensureFeed(): Promise<Feed> {
+    if (this.#feed) return this.#feed;
+    this.#starting ??= (async () => {
+      let mode = this.#settings.mode ?? "auto";
+      if (mode === "auto") {
+        const c = await this.#pool.shared();
+        const r = await c.query("select 1 from pg_extension where extname = 'pgkyber'");
+        mode = r.rows.length ? "pgkyber" : "pgoutput";
+      }
+      if (mode === "pgoutput") await this.#ensurePublication();
+      const options = this.#settings.url ? (await import("./options.ts")).resolve(this.#settings.url, {}) : this.#connection;
+      const feed = new Feed(mode, options, this.#publication, {
+        commit: (c) => this.#onCommit(feed, c),
+        lost: (e) => this.#onLost(feed, e),
+      });
+      await feed.start();
+      this.#feed = feed;
+      return feed;
+    })();
+    try {
+      return await this.#starting;
+    } catch (e) {
+      this.#starting = undefined;
+      throw e;
+    }
+  }
+
+  async #ensurePublication(): Promise<void> {
+    const c = await this.#pool.shared();
+    const name = this.#publication;
+    const r = await c.query("select 1 from pg_publication where pubname = $1", [name]);
+    if (r.rows.length) return;
+    try {
+      await c.query(`create publication "${name.replace(/"/g, '""')}" for all tables`);
+    } catch (e) {
+      throw new LiveError(
+        `Live queries without the pgkyber extension read the publication "${name}", which does not exist, and this role cannot create it (${(e as Error).message}). Create it as a superuser: CREATE PUBLICATION "${name}" FOR ALL TABLES; or for the tables your live queries read: CREATE PUBLICATION "${name}" FOR TABLE …;`,
+        { cause: e },
+      );
+    }
+  }
+
+  #onCommit(feed: Feed, commit: Commit): void {
+    if (feed !== this.#feed) return;
+    if (this.#subs.size === 0) return;
+    if ([...this.#subs.values()].some((s) => s.running)) this.#log.push({ seq: ++this.#seq, commit });
+    for (const sub of this.#subs.values()) {
+      if (sub.running || !sub.snapshot) continue;
+      this.#consider(sub, commit, sub.snapshot);
+    }
+  }
+
+  /** Whether a commit reaches a query, by what its last run read. */
+  #reaches(sub: Subscription<any>, commit: Commit): boolean {
+    if (commit.subs) return commit.subs.includes(sub.id);
+    for (const r of commit.relids!) if (sub.relids.has(r)) return true;
+    return false;
+  }
+
+  /** A commit that reaches a query and that its snapshot does not show makes it dirty. */
+  #consider(sub: Subscription<any>, commit: Commit, snapshot: Snapshot): void {
+    if (!this.#reaches(sub, commit)) return;
+    const xid = widen(commit.xid, snapshot.xmax);
+    if (visible(snapshot, xid)) return;
+    sub.pending.add(xid);
+    this.#schedule(sub);
+  }
+
+  #onLost(feed: Feed, e: Error): void {
+    if (feed !== this.#feed) return;
+    this.#feed = undefined;
+    this.#starting = undefined;
+    if (this.#ended) return;
+    // Every query is read again on a new stream: nothing is missed, and what did not change
+    // produces no event.
+    for (const sub of this.#subs.values()) {
+      sub.resync = true;
+      sub.snapshot = undefined;
+      this.#schedule(sub);
+    }
+    void e;
+  }
+
+  #schedule(sub: Subscription<any>): void {
+    sub.dirty = true;
+    if (sub.running || this.#queue.includes(sub)) return;
+    this.#queue.push(sub);
+    // A burst of commits makes one rerun: the queue drains after the current turn.
+    setImmediate(() => this.#drain());
+  }
+
+  #drain(): void {
+    while (this.#running < Math.max(1, this.#pool.max - 1) && this.#queue.length) {
+      const sub = this.#queue.shift()!;
+      if (sub.closed || sub.running) continue;
+      this.#running++;
+      void this.#rerun(sub).finally(() => {
+        this.#running--;
+        if (sub.dirty && !sub.closed) this.#schedule(sub);
+        this.#trimLog();
+        this.#drain();
+      });
+    }
+  }
+
+  #trimLog(): void {
+    const oldest = Math.min(...[...this.#subs.values()].filter((s) => s.running).map((s) => s.since));
+    this.#log = Number.isFinite(oldest) ? this.#log.filter((e) => e.seq >= oldest) : [];
+  }
+
+  async #rerun<T>(sub: Subscription<T>): Promise<void> {
+    sub.running = true;
+    sub.dirty = false;
+    sub.since = this.#seq + 1;
+    const covered = new Set(sub.pending);
+    sub.pending.clear();
+    let run: Run;
+    let feed: Feed;
+    try {
+      feed = await this.#ensureFeed();
+      const c = await this.#pool.reserve();
+      try {
+        run = feed.plugin === "pgkyber" ? await this.#capturePgkyber(c, feed, sub) : await this.#capturePgoutput(c, sub);
+      } finally {
+        this.#pool.release(c);
+      }
+    } catch (e) {
+      sub.running = false;
+      if (sub.closed) return;
+      // A stream that was lost is not this query's failure: it runs again on the next one.
+      if (!this.#feed && !this.#ended && sub.resync) {
+        sub.dirty = true;
+        await new Promise((r) => setTimeout(r, 200));
+        return;
+      }
+      sub.status = "error";
+      sub.closed = true;
+      this.#subs.delete(sub.id);
+      sub.query.fail(e);
+      return;
+    }
+    sub.running = false;
+    if (sub.closed) return;
+    if (feed !== this.#feed) {
+      // The stream was replaced while this ran: its read set is registered on the old one.
+      sub.dirty = true;
+      for (const x of covered) sub.pending.add(x);
+      return;
+    }
+
+    // Commits read while it ran: those its snapshot shows are in this result; the others reach it
+    // by what it read just now, and make it dirty again.
+    const before = sub.relids;
+    sub.relids = run.relids;
+    sub.snapshot = run.snapshot;
+    for (const { seq, commit } of this.#log) {
+      if (seq < sub.since || !this.#reaches(sub, commit)) continue;
+      const xid = widen(commit.xid, run.snapshot.xmax);
+      if (visible(run.snapshot, xid)) covered.add(xid);
+      else {
+        sub.pending.add(xid);
+        sub.dirty = true;
+      }
+    }
+    // With pgkyber, a table the old read set did not name was not watched until the new read set
+    // was registered: read again to be sure no commit to it slipped between.
+    if (feed.plugin === "pgkyber" && sub.started) for (const r of run.relids) if (!before.has(r)) sub.dirty = true;
+    for (const x of [...covered]) if (!visible(run.snapshot, x)) covered.delete(x), sub.pending.add(x);
+
+    try {
+      this.#deliver(sub, run, [...covered].map(String), sub.resync);
+    } catch (e) {
+      sub.status = "error";
+      sub.closed = true;
+      this.#subs.delete(sub.id);
+      sub.query.fail(e);
+      return;
+    }
+    sub.resync = false;
+    sub.status = "live";
+  }
+
+  #deliver<T>(sub: Subscription<T>, run: Run, txids: string[], resynced: boolean): void {
+    const value = sub.statement.decode(run.rows, run.fields);
+    const sigs = run.rows.map((r) => JSON.stringify(r));
+    const list = Array.isArray(value);
+    const ids =
+      list && sub.options.key
+        ? (value as unknown[]).map((row) => {
+            const k = sub.options.key!(row as never);
+            return typeof k === "string" ? k : JSON.stringify(k, (_, v) => (typeof v === "bigint" ? `${v}n` : v));
+          })
+        : sigs;
+    const next: State<T> = { rows: run.rows, value, sigs, ids };
+    const prev = sub.state;
+    sub.state = next;
+    if (!sub.started) {
+      sub.started = true;
+      sub.query.deliver({ ...sub.snapshotBatch(), txids, resynced });
+      return;
+    }
+    const events: LiveEvent<T>[] = [];
+    if (list && Array.isArray(prev!.value)) {
+      if ((value as unknown[]).length !== run.rows.length)
+        throw new LiveError("A live query's decode returned a list whose length is not the number of rows");
+      const oldRows = prev!.value as unknown[];
+      const newRows = value as unknown[];
+      for (const e of diff(prev!.ids, prev!.sigs, ids, sigs)) {
+        if (e.kind === "removed") events.push({ kind: "removed", index: e.index, row: oldRows[e.oldIndex], txids } as LiveEvent<T>);
+        else if (e.kind === "added") events.push({ kind: "added", index: e.index, row: newRows[e.newIndex], txids } as LiveEvent<T>);
+        else events.push({ kind: "changed", index: e.index, from: e.from, row: newRows[e.newIndex], previous: oldRows[e.oldIndex], txids } as LiveEvent<T>);
+      }
+    } else if (prev!.sigs.join("\n") !== sigs.join("\n")) {
+      events.push({ kind: "changed", value, txids } as LiveEvent<T>);
+    }
+    if (events.length === 0 && !resynced) return;
+    sub.query.deliver({ events, value, txids, resynced });
+  }
+
+  /**
+   * One run without the extension, pipelined in one round trip: the snapshot, the scan counters,
+   * the statement, the counters again. The tables whose counters moved are what it read.
+   */
+  async #capturePgoutput<T>(c: Connection, sub: Subscription<T>): Promise<Run> {
+    const s = sub.statement;
+    const begin = c.query("begin isolation level repeatable read read only");
+    const head = c.query(`select pg_current_snapshot()::text, (${STATS})`);
+    const body = c.query(s.text, s.params);
+    const tail = c.query(STATS);
+    const end = c.query("commit");
+    let failed: unknown;
+    const settle = async <R>(p: Promise<R>) => p.catch((e) => ((failed ??= e), undefined));
+    const [, h, b, t] = await Promise.all([settle(begin), settle(head), settle(body), settle(tail), settle(end)]);
+    if (failed !== undefined) {
+      if (c.status !== "I") await c.query("rollback").catch(() => {});
+      throw failed;
+    }
+    const counts = (json: string) => new Map((JSON.parse(json) as [number, number, string, string, string, string][]).map((r) => [r[0], r]));
+    const was = counts(h!.rows[0]![1]!);
+    const now = counts(t!.rows[0]![0]!);
+    const relids = new Set<number>();
+    for (const [relid, row] of now) {
+      if (row[1] <= (was.get(relid)?.[1] ?? 0)) continue;
+      const name = `"${row[4]}"."${row[5]}"`;
+      if (row[3] !== "p") throw new LiveError(`The query reads ${name}, a ${row[3] === "u" ? "unlogged" : "temporary"} table, whose changes logical decoding does not report`);
+      if (row[2] === "m") throw new LiveError(`The query reads ${name}, a materialized view, whose refreshes logical decoding does not report`);
+      relids.add(relid);
+      if (!(await this.#isPublished(relid)))
+        throw new LiveError(`The query reads ${name}, which the publication "${this.#publication}" does not include: ALTER PUBLICATION "${this.#publication}" ADD TABLE ${name};`);
+    }
+    return { rows: b!.rows, fields: b!.fields, snapshot: parseSnapshot(h!.rows[0]![0]!), relids };
+  }
+
+  async #isPublished(relid: number): Promise<boolean> {
+    const known = this.#published.get(relid);
+    if (known) return true;
+    const c = await this.#pool.shared();
+    const r = await c.query(
+      `select 1 from pg_publication p where p.pubname = $1 and (p.puballtables or exists (
+         select 1 from pg_publication_tables t join pg_class c on c.relname = t.tablename join pg_namespace n on n.oid = c.relnamespace and n.nspname = t.schemaname
+         where t.pubname = p.pubname and c.oid = $2::oid))`,
+      [this.#publication, String(relid)],
+    );
+    const yes = r.rows.length > 0;
+    if (yes) this.#published.set(relid, true);
+    return yes;
+  }
+
+  /**
+   * One run with the pgkyber extension, pipelined in one round trip. Before the snapshot, the
+   * query is watched provisionally (the tables it read last time, or every table the first time);
+   * then the observer captures what this run reads, and capture_end registers it in its place.
+   */
+  async #capturePgkyber<T>(c: Connection, feed: Feed, sub: Subscription<T>): Promise<Run> {
+    const s = sub.statement;
+    const provisional = sub.started && sub.relids.size ? JSON.stringify({ tables: [...sub.relids] }) : JSON.stringify({ all: true });
+    const watch = c.query("select kyber.watch($1, $2, $3)", [feed.slot, String(sub.id), provisional]);
+    const begin = c.query("begin isolation level repeatable read");
+    const head = c.query("select pg_current_snapshot()::text, kyber.capture_begin()");
+    const body = c.query(s.text, s.params);
+    const tail = c.query("select kyber.capture_end($1, $2)", [feed.slot, String(sub.id)]);
+    const end = c.query("commit");
+    let failed: unknown;
+    const settle = async <R>(p: Promise<R>) => p.catch((e) => ((failed ??= e), undefined));
+    const [, , h, b, t] = await Promise.all([settle(watch), settle(begin), settle(head), settle(body), settle(tail), settle(end)]);
+    if (failed !== undefined) {
+      if (c.status !== "I") await c.query("rollback").catch(() => {});
+      await c.query("select kyber.capture_reset()").catch(() => {});
+      throw failed;
+    }
+    const capture = JSON.parse(t!.rows[0]![0]!) as { relations: { oid: number; name: string }[]; refused?: string };
+    if (capture.refused) throw new LiveError(capture.refused);
+    return {
+      rows: b!.rows,
+      fields: b!.fields,
+      snapshot: parseSnapshot(h!.rows[0]![0]!),
+      relids: new Set(capture.relations.map((r) => r.oid)),
+    };
+  }
+
+  async end(): Promise<void> {
+    this.#ended = true;
+    for (const sub of this.#subs.values()) {
+      sub.closed = true;
+      sub.query.fail(new LiveError("The client ended"));
+    }
+    this.#subs.clear();
+    const f = this.#feed;
+    this.#feed = undefined;
+    await f?.stop();
+  }
+}

@@ -1,0 +1,202 @@
+// Live queries against a real server, in each mode the server allows: pgoutput always, pgkyber
+// where the extension is installed (KYBER_TEST_PGKYBER=1).
+import assert from "node:assert/strict";
+import { after, before, describe, test } from "node:test";
+import { kyberpg, LiveError, type StandardQueryV1 } from "../src/index.ts";
+import { apply, Reader, replacer, sleep } from "./helpers.ts";
+
+const url = process.env.KYBER_TEST_PG;
+const modes: ("pgoutput" | "pgkyber")[] = ["pgoutput", ...(process.env.KYBER_TEST_PGKYBER ? (["pgkyber"] as const) : [])];
+
+for (const mode of modes) {
+  describe(`live queries, ${mode}`, { skip: url ? false : "KYBER_TEST_PG names no test database" }, () => {
+    const sql = kyberpg(url!, { max: 6, live: { mode } });
+    const t = `live_${mode}`;
+    type Todo = { id: number; owner: number; title: string; done: boolean };
+
+    before(async () => {
+      await sql.unsafe(`drop table if exists ${t}_todos, ${t}_other, ${t}_members cascade`);
+      await sql.unsafe(`create table ${t}_todos (id int primary key, owner int not null, title text not null, done bool not null default false)`);
+      await sql.unsafe(`create index on ${t}_todos (owner)`);
+      await sql.unsafe(`create table ${t}_other (id int primary key, v text)`);
+      await sql.unsafe(`create table ${t}_members (team int, member int, primary key (team, member))`);
+      await sql.unsafe(`insert into ${t}_todos select g, g % 3, 'todo ' || g, false from generate_series(1, 30) g`);
+    });
+    after(() => sql.end());
+
+    test("a list: the snapshot, then added, changed and removed, keyed", async () => {
+      const live = sql.unsafe<Todo[]>(`select id, owner, title, done from ${t}_todos where owner = $1 order by id`, [1]).live({ key: (r) => r.id });
+      const reader = new Reader(live);
+      const first = await reader.next();
+      assert.equal(first.events[0]!.kind, "snapshot");
+      let rows = first.value;
+      assert.deepEqual(
+        rows.map((r) => r.id),
+        [1, 4, 7, 10, 13, 16, 19, 22, 25, 28],
+      );
+
+      await sql.unsafe(`insert into ${t}_todos values (100, 1, 'new', false)`);
+      let b = await reader.next();
+      assert.deepEqual(b.events.map((e) => e.kind), ["added"]);
+      rows = apply(rows, b.events);
+      assert.deepEqual(rows, b.value);
+
+      await sql.unsafe(`update ${t}_todos set done = true where id = 4`);
+      b = await reader.next();
+      assert.deepEqual(b.events, [{ kind: "changed", index: 1, from: 1, row: { id: 4, owner: 1, title: "todo 4", done: true }, previous: { id: 4, owner: 1, title: "todo 4", done: false }, txids: b.txids }]);
+
+      await sql.unsafe(`update ${t}_todos set owner = 2 where id = 7`); // leaves the result
+      b = await reader.next();
+      assert.deepEqual(b.events.map((e) => e.kind), ["removed"]);
+
+      await sql.unsafe(`delete from ${t}_todos where id = 100`);
+      b = await reader.next();
+      assert.deepEqual(b.events.map((e) => [e.kind, (e as { index: number }).index]), [["removed", 9]]);
+      await live.close();
+      await reader.done;
+    });
+
+    test("a write that changes nothing in the result delivers nothing", async () => {
+      const live = sql.unsafe<Todo[]>(`select id, title from ${t}_todos where owner = 0 order by id`).live();
+      const reader = new Reader(live);
+      await reader.next();
+      await sql.unsafe(`insert into ${t}_other values (1, 'x')`); // another table
+      await sql.unsafe(`update ${t}_todos set done = true where id = 3`); // a column the query does not select
+      await reader.none(400);
+      await sql.unsafe(`update ${t}_todos set title = 'renamed' where id = 3`);
+      const b = await reader.next();
+      // Unkeyed, a row whose content changed is removed and added.
+      assert.deepEqual(b.events.map((e) => e.kind), ["removed", "added"]);
+      await live.close();
+    });
+
+    test("a rolled-back write delivers nothing", async () => {
+      const live = sql.unsafe(`select count(*)::int4 as n from ${t}_todos`).live();
+      const reader = new Reader(live);
+      await reader.next();
+      await sql
+        .transaction(async (tx) => {
+          await tx.unsafe(`insert into ${t}_todos values (200, 1, 'x', false)`);
+          throw new Error("rollback");
+        })
+        .catch(() => {});
+      await reader.none(400);
+      await live.close();
+    });
+
+    test("a value: a Standard Query whose output is one object", async () => {
+      const countFor = {
+        "~standard": {
+          version: 1,
+          vendor: "test",
+          query: {
+            dialect: "postgres",
+            text: `select count(*)::text as n, coalesce(max(id), 0)::text as top from ${t}_todos where owner = $1`,
+            encode: (i: unknown) => [String((i as { owner: number }).owner)],
+            decode: (rows: readonly (readonly (string | null)[])[]) => ({ n: Number(rows[0]![0]), top: Number(rows[0]![1]) }),
+          },
+        },
+      } as unknown as StandardQueryV1<{ owner: number }, { n: number; top: number }, "postgres">;
+      const live = sql.live(countFor, { owner: 2 });
+      const reader = new Reader(live);
+      const first = await reader.next();
+      assert.equal(first.events[0]!.kind, "snapshot");
+      const n0 = first.value.n;
+      const [{ txid }] = (await sql.unsafe<{ txid: string }[]>(`insert into ${t}_todos values (300, 2, 'v', false) returning pg_current_xact_id()::text as txid`)) as [{ txid: string }];
+      const b = await reader.next();
+      assert.deepEqual(b.events, [{ kind: "changed", value: { n: n0 + 1, top: 300 }, txids: b.txids }]);
+      assert.ok(b.txids.includes(txid!), `the batch names the writer's transaction ${txid}: ${b.txids}`);
+      await live.close();
+    });
+
+    test("reads inside a function body are tracked", async () => {
+      await sql.unsafe(`create or replace function ${t}_is_member(team int, who int) returns bool language plpgsql stable as $$
+        begin return exists (select 1 from ${t}_members m where m.team = $1 and m.member = $2); end $$`);
+      const live = sql.unsafe<{ id: number }[]>(`select id from ${t}_todos where owner = 0 and ${t}_is_member(0, 42) order by id`).live();
+      const reader = new Reader(live);
+      const first = await reader.next();
+      assert.deepEqual(first.value, []);
+      await sql.unsafe(`insert into ${t}_members values (0, 42)`);
+      const b = await reader.next();
+      assert.ok(b.value.length > 0);
+      await live.close();
+    });
+
+    test("a statement that fails ends the live query with its error", async () => {
+      const live = sql.unsafe(`select * from ${t}_missing`).live();
+      await assert.rejects(async () => {
+        for await (const _ of live) void _;
+      }, /does not exist/);
+    });
+
+    test("an unlogged table cannot be live", async () => {
+      await sql.unsafe(`create unlogged table if not exists ${t}_unlogged (id int)`);
+      const live = sql.unsafe(`select * from ${t}_unlogged`).live();
+      await assert.rejects(async () => {
+        for await (const _ of live) void _;
+      }, (e) => e instanceof LiveError && /unlogged/.test(e.message));
+    });
+
+    test("the oracle: under concurrent writes, every delivered state is the query's result, and the events reach it", async () => {
+      await sql.unsafe(`truncate ${t}_todos`);
+      const statements = [
+        { text: `select id, owner, title, done from ${t}_todos where owner = 1 order by id`, key: true },
+        { text: `select id, title from ${t}_todos where not done order by title, id limit 5`, key: true },
+        { text: `select owner, count(*)::int4 as n from ${t}_todos group by owner order by owner`, key: false },
+        { text: `select a.id, b.id as other from ${t}_todos a join ${t}_todos b on b.owner = a.owner and b.id > a.id where a.id < 10 order by 1, 2`, key: false },
+      ];
+      const lives = statements.map((s) =>
+        sql.unsafe<Record<string, unknown>[]>(s.text).live(s.key ? { key: (r) => r.id } : {}),
+      );
+      const readers = lives.map((l) => new Reader(l));
+      const states: Record<string, unknown>[][] = [];
+      for (const r of readers) states.push((await r.next()).value);
+
+      // Random writes from four writers at once: inserts, updates of every column, deletes, and
+      // transactions that roll back.
+      let seed = 7;
+      const rand = (n: number) => ((seed = (seed * 1103515245 + 12345) % 2 ** 31), seed % n);
+      const writer = async () => {
+        for (let i = 0; i < 40; i++) {
+          const id = rand(25);
+          const op = rand(5);
+          const q =
+            op === 0
+              ? `insert into ${t}_todos values (${id}, ${rand(3)}, 't${rand(9)}', ${rand(2) === 1}) on conflict (id) do update set title = excluded.title`
+              : op === 1
+                ? `update ${t}_todos set owner = ${rand(3)} where id = ${id}`
+                : op === 2
+                  ? `update ${t}_todos set done = not done, title = 't${rand(9)}' where id = ${id}`
+                  : op === 3
+                    ? `delete from ${t}_todos where id = ${id}`
+                    : null;
+          if (q) await sql.unsafe(q);
+          else await sql.transaction(async (tx) => {
+            await tx.unsafe(`delete from ${t}_todos`);
+            throw new Error("rolled back");
+          }).catch(() => {});
+        }
+      };
+      await Promise.all([writer(), writer(), writer(), writer()]);
+
+      // Quiescence: each live result must come to equal a fresh run of its statement, and the
+      // events delivered on the way must apply to it.
+      for (let i = 0; i < statements.length; i++) {
+        const fresh = await sql.unsafe<Record<string, unknown>[]>(statements[i]!.text);
+        const deadline = Date.now() + 5000;
+        for (;;) {
+          const r = readers[i]!;
+          for (const b of r.drain()) {
+            const applied = apply(states[i]!, b.events as never);
+            assert.deepEqual(JSON.stringify(applied, replacer), JSON.stringify(b.value, replacer), `the events of a batch rebuild its value (${statements[i]!.text})`);
+            states[i] = b.value;
+          }
+          if (JSON.stringify(states[i], replacer) === JSON.stringify(fresh, replacer)) break;
+          if (Date.now() > deadline) assert.deepEqual(states[i], fresh, statements[i]!.text);
+          await sleep(25);
+        }
+      }
+      await Promise.all(lives.map((l) => l.close()));
+    });
+  });
+}
