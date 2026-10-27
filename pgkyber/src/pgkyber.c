@@ -69,13 +69,22 @@ kyber_capture_end_sql(PG_FUNCTION_ARGS)
 {
 	StringInfoData readset;
 	StringInfoData json;
+	bool		refused = kyber_capture_refused();
 
 	initStringInfo(&readset);
 	initStringInfo(&json);
 	kyber_capture_end(&readset, &json);
-	/* A refused read set is not registered: the driver ends the live query with the reason. */
-	if (!PG_ARGISNULL(0) && !PG_ARGISNULL(1) && !kyber_capture_refused())
-		emit(PG_GETARG_TEXT_PP(0), PG_GETARG_TEXT_PP(1), "set", readset.data, readset.len);
+	/*
+	 * A refused read set is not registered, and the provisional one is withdrawn: the driver ends
+	 * the live query with the reason.
+	 */
+	if (!PG_ARGISNULL(0) && !PG_ARGISNULL(1))
+	{
+		if (refused)
+			emit(PG_GETARG_TEXT_PP(0), PG_GETARG_TEXT_PP(1), "drop", "", 0);
+		else
+			emit(PG_GETARG_TEXT_PP(0), PG_GETARG_TEXT_PP(1), "set", readset.data, readset.len);
+	}
 	kyber_capture_reset();
 	PG_RETURN_TEXT_P(cstring_to_text_with_len(json.data, json.len));
 }

@@ -22,9 +22,13 @@ pgoutput:  BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; snapshot + scan coun
 pgkyber:   kyber.watch(slot, sub, provisional); BEGIN ISOLATION LEVEL REPEATABLE READ; snapshot + kyber.capture_begin(); the statement; kyber.capture_end(slot, sub); COMMIT
 ```
 
-The snapshot is `pg_current_snapshot()`, taken by the transaction's first statement. A commit the stream reports is skipped when the snapshot already shows it (its xid is visible), and makes the query dirty again when it does not. So no commit is missed between two runs, and none counts twice. A commit that arrives while a run is in flight is kept, and checked against the new read set and snapshot when the run ends.
+The snapshot is `pg_current_snapshot()`, taken by the transaction's first statement. A commit the stream reports is skipped when the snapshot already shows it (its xid is visible), and makes the query dirty again when it does not. So no commit is missed between two runs, and none counts twice.
 
-With `pgkyber`, a read set reaches the walsender as a non-transactional logical decoding message, decoded at its place in the WAL. A transaction is replayed at its commit, so it is matched against every read set written before its commit record and none after. The provisional read set (every table the first time, then each table the last run read, whole) is written before the snapshot, and the captured one after the statement. A commit between the two meets the provisional set, so the window is covered. A table the new run read that the provisional set did not name triggers one more run.
+The stream's order is not quite the snapshots' order: a backend writes its commit record before it leaves the proc array, so a commit can be in the stream and still not visible to a snapshot taken just after (for a network round trip under synchronous replication). Two rules cover it:
+- the driver keeps every recent commit and checks each new read set against all of them, rerunning the query (after waiting for the commit to become visible) where its snapshot does not show one that reaches it;
+- the plugin keeps the tables each recent commit wrote, and a captured read set carries its snapshot, so every recent commit the snapshot does not show that wrote a table the query depends on is reported to it the moment the read set arrives.
+
+With `pgkyber`, a read set reaches the walsender as a non-transactional logical decoding message, decoded at its place in the WAL. A transaction is replayed at its commit, so it is matched against every read set written before its commit record and none after. Values and row keys travel in each type's binary form (its send function), which no session setting changes. A date's text depends on `DateStyle`, a `timestamptz`'s on `TimeZone`. The provisional read set (every table the first time, then each table the last run read, whole) is written before the snapshot, and the captured one after the statement. A commit between the two meets the provisional set, so the window is covered. A table the new run read that the provisional set did not name triggers one more run.
 
 Without the extension, a table a live query reads is added to the publication when it first does (`ALTER PUBLICATION … ADD TABLE`). The driver then waits for every transaction that was running at that moment to end, because one of them may have written the table before the change. Then it runs the query again. It never creates a publication `FOR ALL TABLES`: that would make every `UPDATE` and `DELETE` fail on any table without a replica identity, the application's own included.
 
@@ -36,7 +40,9 @@ A commit changes a result only by making some scan return something else. The fi
 - update a row into them, where the new row is in the change;
 - update or delete a row the scan returned, whose replica identity key is in the change and in the read set.
 
-A row in a range that no scan returned failed the scan's other conditions, so changing it alters nothing. A nested loop's inner scan records one range per distinct key it was run with, so a write to a key it never probed reaches nothing. Under `REPLICA IDENTITY FULL` the old row is whole, and its terms are checked too. A table with no replica identity is watched whole, because a change to it says nothing of the old row. The observer turns parallel plans and index-only scans off for the run: workers' scans are invisible to it, and an index-only scan returns no row key.
+A row in a range that no scan returned failed the scan's other conditions, so changing it alters nothing. A bitmap `AND` records only its first child, which always runs, and whose rows hold the `AND`'s. A nested loop's inner scan records one range per distinct key it was run with, so a write to a key it never probed reaches nothing. Under `REPLICA IDENTITY FULL` the old row is whole, and its terms are checked too. A table with no replica identity is watched whole, because a change to it says nothing of the old row. The observer turns parallel plans and index-only scans off for the run: workers' scans are invisible to it, and an index-only scan returns no row key.
+
+DDL changes results without changing rows: a partition attached with rows in it, a column added with a default, a view replaced, a column retyped. The observer records every relation each plan depends on (`relationOids`: partitioned parents and views included). The plugin learns of DDL through the relation cache invalidations that decoding replays with the DDL's transaction, and reaches every query that depends on the relation. A term or key whose column changed type since the capture counts as a match rather than being compared.
 
 ## Refused, with the reason
 
@@ -46,7 +52,11 @@ A live query that reads something no commit can report ends with a `LiveError` n
 - system catalogs, unlogged and temporary tables, materialized views and foreign tables;
 - writes.
 
-Without the extension, a table without a replica identity is refused as well, since publishing it would break its writes. The observer detects the clock wherever the executor plans it, an inlined SQL function's body included. It does not see a clock read inside a PL/pgSQL simple expression, which PL/pgSQL evaluates without the executor.
+Sequences and sampled scans (`TABLESAMPLE`) are refused as well.
+
+The observer detects the clock wherever the executor plans it, an inlined SQL function's body included. It does not see a clock read inside a PL/pgSQL simple expression, which PL/pgSQL evaluates without the executor, nor a literal such as `'now'::timestamptz`, which is a constant by the time it is planned.
+
+Without the extension nothing observes a run. The statement's plan is read once (`EXPLAIN (VERBOSE)`) for the clock functions, catalogs, sequences, foreign tables and sampled scans, but a function body's own statements are not in that plan. DDL is not tracked in that mode. A table without a replica identity is refused too, since publishing it would make its `UPDATE`s and `DELETE`s fail.
 
 ## Measured
 
@@ -61,10 +71,12 @@ On Postgres 18.6 on this Mac, one subscriber reading the rows of one owner out o
 
 ## Tested
 
-- `pgkyber/test/`, pg_regress on Postgres 14, 17 and 18: what the observer records for each shape of query and each refusal, and which commits the output plugin reports to which subscriptions, a rollback and another role's read set included.
+- `pgkyber/test/`, pg_regress on Postgres 14, 17 and 18: what the observer records for each shape of query and each refusal (a bitmap `AND` that stops early, enum and array keys among them), and which commits the output plugin reports to which subscriptions. That includes a rollback, another role's read set (ignored), a date captured under another `DateStyle`, a column retyped under a watched query, a partition attached under one, and a commit its snapshot does not show reported for it at once.
 - `kyberpg/test/`, against a server, on Postgres 14, 17 and 18: the driver, SCRAM and MD5, and every live test in both modes. Those cover keyed and unkeyed events, writes that change nothing, rollbacks, reads inside a PL/pgSQL function, refusals, and an oracle that runs four writers at once and checks that every delivered batch's events rebuild its value and that the final value equals a fresh run. Through `pgkyber` they add precision on text and timestamptz ranges, a row moved out of its range, nested-loop probes, `REPLICA IDENTITY FULL`, and tables without a replica identity.
 - `kyberpg/test/oracle.test.ts`, with `KYBER_ORACLE=<rounds>`: eight statements live at once (an index range, a date window, a join probed by a nested loop, `EXISTS`, an aggregate, an `ORDER BY … LIMIT` window, a PL/pgSQL function, a count) under four concurrent writers. The writers run transactions with savepoints, some rolled back, followed in every round by single writes, each checked alone, so that a missed change cannot hide behind a later commit. It passed 30 rounds on Postgres 18 and 10 each on 14 and 17, in both modes. A driver that drops one commit in two fails it in both.
 - `examples/reylo/`: Reylo's `.sql` imports typed by the content mapper and run on `kyberpg` as Standard Queries, once and live.
+
+An independent review on 2026-10-27 found three crashes (a bitmap `AND` stopping early, enum, array and range keys, a column retyped under a watched query) and the two missed-change windows above. Each has a fix and a test.
 
 ## Not built yet
 

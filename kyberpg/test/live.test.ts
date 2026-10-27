@@ -149,6 +149,21 @@ for (const mode of modes) {
       await sql.unsafe(`update ${t}_nokey set v = 'b'`);
     });
 
+    test("the clock, a catalog and a sequence are refused, with the reason", async () => {
+      await sql.unsafe(`create sequence if not exists ${t}_seq`);
+      for (const [text, reason] of [
+        [`select id from ${t}_todos where title <> now()::text`, /now\(\)/],
+        [`select id from ${t}_todos where current_date > '2020-01-01'`, /CURRENT_DATE/],
+        [`select count(*) from pg_class`, /system catalog/],
+        [`select last_value from ${t}_seq`, /sequence/],
+      ] as const) {
+        const live = sql.unsafe(text).live();
+        await assert.rejects(async () => {
+          for await (const _ of live) void _;
+        }, (e) => e instanceof LiveError && reason.test(e.message), text);
+      }
+    });
+
     test("the oracle: under concurrent writes, every delivered state is the query's result, and the events reach it", async () => {
       await sql.unsafe(`truncate ${t}_todos`);
       const statements = [

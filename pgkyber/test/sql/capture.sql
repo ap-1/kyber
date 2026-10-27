@@ -32,3 +32,45 @@ SELECT captured($$SELECT count(*) FROM pg_class$$);
 -- After a capture, an ordinary query records nothing.
 SELECT count(*) FROM items WHERE owner = 'u1';
 SELECT kyber.capture_end(NULL, NULL);
+
+-- A bitmap AND that stops at its first child: the children after it never computed their keys.
+CREATE TABLE w (id int PRIMARY KEY, a int, c text);
+CREATE INDEX ON w (a);
+CREATE INDEX ON w (c);
+INSERT INTO w SELECT g, g % 7, 'v' || (g % 5) FROM generate_series(1, 2000) g;
+ANALYZE w;
+SET plan_cache_mode = force_generic_plan;
+SET enable_indexscan = off;
+SET enable_seqscan = off;
+PREPARE wq(int, text) AS SELECT count(*) FROM w WHERE a = $1 AND c = $2;
+CREATE FUNCTION captured_wq() RETURNS text LANGUAGE plpgsql AS $$
+DECLARE r text;
+BEGIN
+  PERFORM kyber.capture_begin();
+  EXECUTE 'EXECUTE wq(99999, ''v1'')';
+  r := kyber.capture_end(NULL, NULL);
+  RETURN regexp_replace(r, '"oid":[0-9]+', '"oid":_', 'g');
+END $$;
+SELECT captured_wq();
+RESET plan_cache_mode;
+RESET enable_indexscan;
+RESET enable_seqscan;
+
+-- Keys on an enum and on an array, whose operator classes give pseudo-types.
+CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');
+CREATE TABLE moods (id int PRIMARY KEY, m mood, tags text[]);
+CREATE INDEX ON moods (m);
+CREATE INDEX ON moods USING gin (tags);
+INSERT INTO moods SELECT g, (ARRAY['sad','ok','happy'])[g % 3 + 1]::mood, ARRAY['t' || (g % 50)] FROM generate_series(1, 3000) g;
+ANALYZE moods;
+SET enable_seqscan = off;
+SELECT captured($$SELECT id FROM moods WHERE m = 'happy'$$);
+SELECT captured($$SELECT id FROM moods WHERE tags @> ARRAY['t7']$$);
+RESET enable_seqscan;
+
+-- Refused: a sequence, a sample.
+CREATE SEQUENCE seq;
+SELECT captured($$SELECT last_value FROM seq$$);
+SELECT captured($$SELECT count(*) FROM items TABLESAMPLE SYSTEM (50)$$);
+-- No capture is active.
+SELECT kyber.capture_end('s', '1');

@@ -22,19 +22,26 @@
 /* The prefix of every logical decoding message pgkyber writes. */
 #define KYBER_MESSAGE_PREFIX "kyber"
 
+/* The longest row key, its columns' binary forms in hex: a longer one watches the table whole. */
+#define KYBER_KEY_SIZE 320
+
 /*
  * The read set text, one line per record. Values are length-prefixed, so any bytes may follow.
  *
  *   A                                every table (a provisional read set)
+ *   S <xmin> <xmax> <xip>,…          the snapshot the query ran in
+ *   D <relid>                        a relation the plans depended on: DDL on it reaches the query
  *   R <relid> C                      a table, every change to it
  *   R <relid> F                      a table, by range; its old rows are whole (REPLICA IDENTITY FULL)
- *   R <relid> K <att>[,<att>…]       a table, by range and by the keys of the rows read, these columns
+ *   R <relid> K <att>:<type>[,…]     a table, by range and by the keys of the rows read, these columns
  *   G                                a range of the last table: the terms that follow, all true
- *   T <att> <fn> <coll> <type> <k> <len>\n<value>\n
- *                                    a term: fn(column att, value) is true; k is v (a value of
- *                                    type), a (an array of type, any element), n (IS NULL) or m
- *                                    (IS NOT NULL)
- *   I <len>\n<key>\n                 the key of a row the scans returned, as kyber_key encodes it
+ *   T <att> <coltype> <fn> <coll> <type> <k> <len>\n<value>\n
+ *                                    a term: fn(column att, value) is true, where the column is of
+ *                                    type coltype; k is v (a value of type), a (an array of type,
+ *                                    any element), n (IS NULL) or m (IS NOT NULL); the value is the
+ *                                    type's binary form in hex
+ *   I <len>\n<key>\n                 the key of a row the scans returned: each column's binary form
+ *                                    in hex, as kyber_append_key_part writes it
  */
 
 /* observer.c */
@@ -44,7 +51,7 @@ extern void kyber_capture_end(StringInfo readset, StringInfo json);
 extern void kyber_capture_reset(void);
 extern bool kyber_capture_refused(void);
 
-/* a row key, one length-prefixed column at a time (observer.c) */
-extern void kyber_append_key_part(StringInfo key, const char *value);
+/* a row key, one length-prefixed column at a time, each its binary form in hex (observer.c) */
+extern void kyber_append_key_part(StringInfo key, const char *hex);
 
 #endif

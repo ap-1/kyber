@@ -133,6 +133,20 @@ describe("pgkyber's precision", { skip }, () => {
     await live.close();
   });
 
+  test("a replication role other than the queries' is refused, since pgkyber takes read sets only from the stream's own role", async () => {
+    const port = new URL(url!).port;
+    await sql.unsafe("alter role kyber_scram replication");
+    const other = kyberpg(url!, { live: { mode: "pgkyber", url: `postgres://kyber_scram:secret@127.0.0.1:${port}/${new URL(url!).pathname.slice(1)}` } });
+    try {
+      const live = other.unsafe("select 1 as one").live();
+      await assert.rejects(async () => {
+        for await (const _ of live) void _;
+      }, (e) => e instanceof LiveError && /own role/.test(e.message));
+    } finally {
+      await other.end();
+    }
+  });
+
   test("the clock is refused, with the reason", async () => {
     const live = sql.unsafe(`select id from px_items where at > now() - interval '1 day'`).live();
     await assert.rejects(async () => {

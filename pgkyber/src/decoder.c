@@ -5,22 +5,30 @@
  *
  *   H <xid> <end of commit lsn> <sub>,<sub>,…
  *
- * and, when a registration is refused, `X <sub> <reason>`.
+ * and, when a registration is malformed, `X <sub> <reason>`.
  *
- * Read sets arrive as non-transactional logical decoding messages (pgkyber.c writes them), which
- * are decoded at their place in the WAL. A transaction is replayed at its commit, so it is
- * matched against every read set written before its commit record and none written after: the
- * driver's protocol (a provisional read set before its snapshot, the captured one after) relies on
- * exactly that.
+ * Read sets arrive as non-transactional logical decoding messages (pgkyber.c writes them), decoded
+ * at their place in the WAL. A transaction is replayed at its commit, so it is matched against
+ * every read set written before its commit record. A commit can be in the WAL before a read set
+ * and still not be visible to the snapshot the query ran in (its backend leaves the proc array
+ * after its commit record), so the plugin keeps the tables each recent commit wrote: a read set
+ * carries its snapshot, and every recent commit that snapshot does not show and that wrote a table
+ * the query depends on is reported for it at once.
  *
  * A change reaches a subscription when the table is watched whole; or when its new row, or its old
  * row where the table logs whole old rows, satisfies every term of one of the table's ranges; or
- * when the key of the row it updated or deleted is one the scans returned.
+ * when the key of the row it updated or deleted is one the scans returned. DDL on a relation a
+ * query depends on (a partition attached, a column retyped, a view replaced) reaches it through
+ * the relation's cache invalidation, which decoding runs as it replays the DDL's transaction.
+ *
+ * Nothing registered can make the plugin fail, which would end the stream for every subscription:
+ * a malformed read set watches everything, a value of a type the column no longer has is a match.
  */
 #include "postgres.h"
 
 #include "access/detoast.h"
 #include "access/htup_details.h"
+#include "access/transam.h"
 #include "catalog/pg_type.h"
 #include "fmgr.h"
 #include "miscadmin.h"
@@ -31,13 +39,14 @@
 #include "utils/array.h"
 #include "utils/builtins.h"
 #include "utils/hsearch.h"
+#include "utils/inval.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/rel.h"
+#include "utils/snapmgr.h"
+#include "utils/syscache.h"
 
 #include "pgkyber.h"
-
-#define KEY_SIZE 256
 
 #if PG_VERSION_NUM >= 170000
 #define CHANGE_NEW(c) ((c)->data.tp.newtuple)
@@ -47,15 +56,23 @@
 #define CHANGE_OLD(c) ((c)->data.tp.oldtuple ? &(c)->data.tp.oldtuple->tuple : NULL)
 #endif
 
+/* Recent commits kept, and the tables kept for each before it counts as writing every table. */
+#define RECENT 16384
+#define RECENT_RELS 6
+/* Invalidated relations held before they count as all of them. */
+#define MAX_INVALIDATED 1024
+
 typedef struct DTerm
 {
 	AttrNumber	att;
+	Oid			coltype;
 	Oid			fn;
 	Oid			coll;
 	Oid			type;
 	char		kind;
-	char	   *text;
+	char	   *hex;
 	bool		ready;
+	bool		unusable;		/* a type the plugin cannot read: the term is a match */
 	FmgrInfo	finfo;
 	Datum		value;
 	int			nelems;
@@ -71,7 +88,7 @@ typedef struct DRange
 
 typedef struct DKey
 {
-	char		key[KEY_SIZE];
+	char		key[KYBER_KEY_SIZE];
 } DKey;
 
 typedef struct DRel
@@ -81,38 +98,56 @@ typedef struct DRel
 	char		mode;
 	int			nkeyatts;
 	AttrNumber	keyatts[INDEX_MAX_KEYS];
-	Oid			keyout[INDEX_MAX_KEYS];
-	bool		keyout_ready;
+	Oid			keytypes[INDEX_MAX_KEYS];
+	Oid			keysend[INDEX_MAX_KEYS];
+	bool		keysend_ready;
 	List	   *ranges;
 	HTAB	   *keys;
 } DRel;
 
 typedef struct DSub
 {
-	int64		id;				/* the hash key */
+	int64		id;
 	MemoryContext cxt;
 	bool		all;
-	List	   *rels;
+	List	   *rels;			/* DRel: the tables it read */
+	List	   *depends;		/* Oid: every relation its plans depended on */
 	TransactionId hit_xid;		/* the transaction it was last reached by */
 } DSub;
+
+typedef struct SubEntry
+{
+	int64		id;
+	DSub	   *sub;
+} SubEntry;
 
 typedef struct Watcher
 {
 	DSub	   *sub;
-	DRel	   *rel;
+	DRel	   *rel;			/* NULL for a relation the sub only depends on */
 } Watcher;
 
 typedef struct ByRel
 {
-	Oid			relid;			/* the hash key */
+	Oid			relid;
 	List	   *watchers;
 } ByRel;
+
+/* A committed transaction, and the tables it wrote (nrels -1: more than RECENT_RELS). */
+typedef struct Recent
+{
+	TransactionId xid;
+	XLogRecPtr	lsn;
+	int			nrels;
+	Oid			rels[RECENT_RELS];
+} Recent;
 
 typedef struct State
 {
 	MemoryContext cxt;			/* the registry */
-	MemoryContext index_cxt;	/* the index by table, rebuilt on every registration */
+	MemoryContext index_cxt;	/* the index by relation, rebuilt on every registration */
 	MemoryContext change_cxt;	/* reset for every change */
+	MemoryContext txn_cxt;		/* reset for every transaction */
 	HTAB	   *subs;
 	HTAB	   *byrel;
 	List	   *all;
@@ -120,15 +155,22 @@ typedef struct State
 	char	   *slot;
 	TransactionId xid;
 	List	   *hits;			/* the subscriptions the current transaction reached */
-	MemoryContext txn_cxt;
 	StringInfo	key;
+	/* the transaction being replayed: the tables it wrote */
+	int			nrels;
+	Oid			rels[RECENT_RELS];
+	/* recent commits, a ring */
+	Recent	   *recent;
+	int			recent_next;
+	int			recent_count;
+	/* relations whose cache was invalidated since the last commit */
+	List	   *invalidated;
+	bool		invalidated_all;
 } State;
 
-typedef struct SubEntry
-{
-	int64		id;
-	DSub	   *sub;
-} SubEntry;
+/* The plugin's state in this process, for the relcache callback, which takes no argument of it. */
+static State *current = NULL;
+static bool callback_registered = false;
 
 static void
 rebuild_index(State *st)
@@ -163,6 +205,19 @@ rebuild_index(State *st)
 				br->watchers = NIL;
 			w->sub = sub;
 			w->rel = rel;
+			br->watchers = lappend(br->watchers, w);
+		}
+		foreach(lc, sub->depends)
+		{
+			Oid			relid = lfirst_oid(lc);
+			bool		found;
+			ByRel	   *br = hash_search(st->byrel, &relid, HASH_ENTER, &found);
+			Watcher    *w = palloc(sizeof(Watcher));
+
+			if (!found)
+				br->watchers = NIL;
+			w->sub = sub;
+			w->rel = NULL;
 			br->watchers = lappend(br->watchers, w);
 		}
 		MemoryContextSwitchTo(old);
@@ -212,40 +267,113 @@ next_line(const char **p, const char *end, char *buf, size_t size)
 	return buf;
 }
 
+static bool
+is_hex(const char *s)
+{
+	size_t		n = strlen(s);
+
+	if (n % 2)
+		return false;
+	for (; *s; s++)
+		if (!isxdigit((unsigned char) *s))
+			return false;
+	return true;
+}
+
+/* The snapshot a read set was captured in. */
+typedef struct Snap
+{
+	bool		present;
+	TransactionId xmin;
+	TransactionId xmax;
+	List	   *xip;
+} Snap;
+
+static bool
+snap_shows(Snap *s, TransactionId xid)
+{
+	ListCell   *lc;
+
+	if (TransactionIdPrecedes(xid, s->xmin))
+		return true;
+	if (!TransactionIdPrecedes(xid, s->xmax))
+		return false;
+	foreach(lc, s->xip)
+		if ((TransactionId) lfirst_oid(lc) == xid)
+			return false;
+	return true;
+}
+
+static void
+flush_terms(DRange *range, List **terms)
+{
+	ListCell   *lc;
+	int			i = 0;
+
+	if (range == NULL || *terms == NIL)
+		return;
+	range->nterms = list_length(*terms);
+	range->terms = palloc(sizeof(DTerm) * range->nterms);
+	foreach(lc, *terms)
+		range->terms[i++] = *(DTerm *) lfirst(lc);
+	*terms = NIL;
+}
+
 /*
  * A read set, as observer.c writes it, into a subscription's own memory. A malformed one is not
- * an error, which would end the stream for every subscription: the subscription watches every
- * table instead, and the caller says why.
+ * an error: the caller watches every table instead, and says why.
  */
 static const char *
-parse_readset(DSub *sub, const char *p, const char *end)
+parse_readset(DSub *sub, Snap *snap, const char *p, const char *end)
 {
 	DRel	   *rel = NULL;
 	DRange	   *range = NULL;
 	List	   *terms = NIL;
-	char		line[256];
+	char		line[1024];
 
 	while (p < end)
 	{
 		next_line(&p, end, line, sizeof(line));
 		if (line[0] == '\0')
 			continue;
-		if (line[0] != 'T' && range && terms)
-		{
-			ListCell   *lc;
-			int			i = 0;
-
-			range->nterms = list_length(terms);
-			range->terms = palloc(sizeof(DTerm) * range->nterms);
-			foreach(lc, terms)
-				range->terms[i++] = *(DTerm *) lfirst(lc);
-			terms = NIL;
-		}
+		if (line[0] != 'T')
+			flush_terms(range, &terms);
 		switch (line[0])
 		{
 			case 'A':
 				sub->all = true;
 				break;
+			case 'S':
+				{
+					unsigned int xmin,
+								xmax;
+					int			off = 0;
+					char	   *s;
+
+					if (sscanf(line, "S %u %u%n", &xmin, &xmax, &off) < 2)
+						return "a malformed snapshot";
+					snap->present = true;
+					snap->xmin = xmin;
+					snap->xmax = xmax;
+					for (s = line + off; *s;)
+					{
+						while (*s == ' ' || *s == ',')
+							s++;
+						if (!*s)
+							break;
+						snap->xip = lappend_oid(snap->xip, (Oid) strtoul(s, &s, 10));
+					}
+					break;
+				}
+			case 'D':
+				{
+					unsigned int relid;
+
+					if (sscanf(line, "D %u", &relid) < 1)
+						return "a malformed dependency";
+					sub->depends = lappend_oid(sub->depends, relid);
+					break;
+				}
 			case 'R':
 				{
 					unsigned int relid;
@@ -267,11 +395,14 @@ parse_readset(DSub *sub, const char *p, const char *end)
 							s++;
 						while (*s && rel->nkeyatts < INDEX_MAX_KEYS)
 						{
-							rel->keyatts[rel->nkeyatts++] = (AttrNumber) strtol(s, &s, 10);
+							rel->keyatts[rel->nkeyatts] = (AttrNumber) strtol(s, &s, 10);
+							if (*s != ':')
+								return "a malformed key column";
+							rel->keytypes[rel->nkeyatts++] = (Oid) strtoul(s + 1, &s, 10);
 							if (*s == ',')
 								s++;
 						}
-						ctl.keysize = KEY_SIZE;
+						ctl.keysize = KYBER_KEY_SIZE;
 						ctl.entrysize = sizeof(DKey);
 						ctl.hcxt = sub->cxt;
 						rel->keys = hash_create("pgkyber keys", 64, &ctl, HASH_ELEM | HASH_STRINGS | HASH_CONTEXT);
@@ -290,20 +421,24 @@ parse_readset(DSub *sub, const char *p, const char *end)
 				{
 					DTerm	   *t = palloc0(sizeof(DTerm));
 					int			att;
-					unsigned int fn,
+					unsigned int coltype,
+								fn,
 								coll,
 								type;
 					size_t		len;
 
-					if (range == NULL || sscanf(line, "T %d %u %u %u %c %zu", &att, &fn, &coll, &type, &t->kind, &len) < 6)
+					if (range == NULL || sscanf(line, "T %d %u %u %u %u %c %zu", &att, &coltype, &fn, &coll, &type, &t->kind, &len) < 7)
 						return "a malformed term";
 					t->att = att;
+					t->coltype = coltype;
 					t->fn = fn;
 					t->coll = coll;
 					t->type = type;
-					t->text = read_value(&p, end, len);
-					if (t->text == NULL)
+					t->hex = read_value(&p, end, len);
+					if (t->hex == NULL)
 						return "a term's value runs past the end";
+					if ((t->kind == 'v' || t->kind == 'a') && !is_hex(t->hex))
+						return "a term's value is not hex";
 					terms = lappend(terms, t);
 					break;
 				}
@@ -317,7 +452,7 @@ parse_readset(DSub *sub, const char *p, const char *end)
 					key = read_value(&p, end, len);
 					if (key == NULL)
 						return "a key runs past the end";
-					if (rel->keys && len < KEY_SIZE)
+					if (rel->keys && len < KYBER_KEY_SIZE)
 						hash_search(rel->keys, key, HASH_ENTER, NULL);
 					else
 						rel->coarse = true;
@@ -327,17 +462,62 @@ parse_readset(DSub *sub, const char *p, const char *end)
 				return "an unknown line";
 		}
 	}
-	if (range && terms)
-	{
-		ListCell   *lc;
-		int			i = 0;
-
-		range->nterms = list_length(terms);
-		range->terms = palloc(sizeof(DTerm) * range->nterms);
-		foreach(lc, terms)
-			range->terms[i++] = *(DTerm *) lfirst(lc);
-	}
+	flush_terms(range, &terms);
 	return NULL;
+}
+
+static void
+hit(State *st, DSub *sub)
+{
+	if (sub->hit_xid == st->xid)
+		return;
+	sub->hit_xid = st->xid;
+	{
+		MemoryContext old = MemoryContextSwitchTo(st->txn_cxt);
+
+		st->hits = lappend(st->hits, sub);
+		MemoryContextSwitchTo(old);
+	}
+}
+
+static bool
+depends_on(DSub *sub, Oid relid)
+{
+	ListCell   *lc;
+
+	if (sub->all)
+		return true;
+	foreach(lc, sub->rels)
+		if (((DRel *) lfirst(lc))->relid == relid)
+			return true;
+	return list_member_oid(sub->depends, relid);
+}
+
+/*
+ * Reports, for a read set just registered, every recent commit its snapshot does not show that
+ * wrote a relation it depends on: one line per commit, as a hit of that commit.
+ */
+static void
+report_recent(LogicalDecodingContext *ctx, State *st, DSub *sub, Snap *snap)
+{
+	int			i;
+
+	for (i = 0; i < st->recent_count; i++)
+	{
+		Recent	   *r = &st->recent[(st->recent_next - 1 - i + RECENT) % RECENT];
+		bool		reaches = r->nrels < 0;
+		int			j;
+
+		if (snap_shows(snap, r->xid))
+			continue;
+		for (j = 0; j < r->nrels && !reaches; j++)
+			reaches = depends_on(sub, r->rels[j]);
+		if (!reaches)
+			continue;
+		OutputPluginPrepareWrite(ctx, true);
+		appendStringInfo(ctx->out, "H %u %X/%X " INT64_FORMAT, r->xid, LSN_FORMAT_ARGS(r->lsn), sub->id);
+		OutputPluginWrite(ctx, true);
+	}
 }
 
 /* The message's header: `<slot>\n<role>\n<op>\n<sub>\n`, then the read set. */
@@ -360,12 +540,10 @@ apply_message(LogicalDecodingContext *ctx, State *st, const char *message, Size 
 	next_line(&p, end, subtext, sizeof(subtext));
 	id = strtoll(subtext, NULL, 10);
 
+	/* Only the slot's own role registers read sets on it; another role's are ignored. */
 	if ((Oid) strtoul(role, NULL, 10) != st->role)
 	{
-		/* Only the slot's own role registers read sets on it. */
-		OutputPluginPrepareWrite(ctx, true);
-		appendStringInfo(ctx->out, "X %lld a read set was written by another role than this stream's", (long long) id);
-		OutputPluginWrite(ctx, true);
+		elog(DEBUG1, "pgkyber: ignored a read set for slot %s written by another role", st->slot);
 		return;
 	}
 
@@ -376,32 +554,99 @@ apply_message(LogicalDecodingContext *ctx, State *st, const char *message, Size 
 		MemoryContext old = MemoryContextSwitchTo(cxt);
 		DSub	   *sub = palloc0(sizeof(DSub));
 		SubEntry   *e;
+		Snap		snap = {0};
 		const char *bad;
 
 		sub->id = id;
 		sub->cxt = cxt;
 		sub->hit_xid = InvalidTransactionId;
-		bad = parse_readset(sub, p, end);
+		bad = parse_readset(sub, &snap, p, end);
 		if (bad)
 		{
 			sub->all = true;
 			OutputPluginPrepareWrite(ctx, true);
-			appendStringInfo(ctx->out, "X %lld the read set is malformed: %s", (long long) id, bad);
+			appendStringInfo(ctx->out, "X " INT64_FORMAT " the read set is malformed: %s", id, bad);
 			OutputPluginWrite(ctx, true);
 		}
 		MemoryContextSwitchTo(old);
 		e = hash_search(st->subs, &id, HASH_ENTER, NULL);
 		e->sub = sub;
+		if (snap.present)
+			report_recent(ctx, st, sub, &snap);
 	}
 	rebuild_index(st);
+}
+
+/* Whether values of a type can be read back from their binary form. */
+static bool
+has_receive(Oid type)
+{
+	HeapTuple	tp;
+	bool		ok;
+
+	if (!OidIsValid(type))
+		return false;
+	tp = SearchSysCache1(TYPEOID, ObjectIdGetDatum(type));
+	if (!HeapTupleIsValid(tp))
+		return false;
+	ok = ((Form_pg_type) GETSTRUCT(tp))->typtype != TYPTYPE_PSEUDO && OidIsValid(((Form_pg_type) GETSTRUCT(tp))->typreceive);
+	ReleaseSysCache(tp);
+	return ok;
+}
+
+/* A term's value, read at first use, inside a replayed transaction, where the catalog can be read. */
+static void
+prepare_term(DTerm *t, MemoryContext cxt)
+{
+	MemoryContext old = MemoryContextSwitchTo(cxt);
+	Oid			recv,
+				ioparam;
+	StringInfoData buf;
+	size_t		len = strlen(t->hex) / 2;
+
+	t->ready = true;
+	if (t->kind == 'n' || t->kind == 'm')
+	{
+		MemoryContextSwitchTo(old);
+		return;
+	}
+	if (!has_receive(t->type))
+	{
+		t->unusable = true;
+		MemoryContextSwitchTo(old);
+		return;
+	}
+	fmgr_info_cxt(t->fn, &t->finfo, cxt);
+	getTypeBinaryInputInfo(t->type, &recv, &ioparam);
+	initStringInfo(&buf);
+	enlargeStringInfo(&buf, len + 1);
+	buf.len = hex_decode(t->hex, len * 2, buf.data);
+	buf.data[buf.len] = '\0';
+	t->value = OidReceiveFunctionCall(recv, &buf, ioparam, -1);
+	if (t->kind == 'a')
+	{
+		Oid			elem = get_element_type(t->type);
+		int16		elen;
+		bool		byval;
+		char		align;
+
+		get_typlenbyvalalign(elem, &elen, &byval, &align);
+		deconstruct_array(DatumGetArrayTypeP(t->value), elem, elen, byval, align, &t->elems, &t->elemnulls, &t->nelems);
+	}
+	MemoryContextSwitchTo(old);
 }
 
 static bool
 term_true(DTerm *t, Datum *values, bool *nulls, TupleDesc desc, MemoryContext cxt)
 {
 	Datum		v;
+	Form_pg_attribute att;
 
 	if (t->att < 1 || t->att > desc->natts)
+		return true;
+	att = TupleDescAttr(desc, t->att - 1);
+	/* The column's type changed since the capture: its values cannot be compared, so it matches. */
+	if (att->attisdropped || att->atttypid != t->coltype)
 		return true;
 	if (t->kind == 'n')
 		return nulls[t->att - 1];
@@ -411,31 +656,12 @@ term_true(DTerm *t, Datum *values, bool *nulls, TupleDesc desc, MemoryContext cx
 		return false;
 	v = values[t->att - 1];
 	/* An unchanged TOASTed value is not in the change: it could be anything. */
-	if (TupleDescAttr(desc, t->att - 1)->attlen == -1 && VARATT_IS_EXTERNAL_ONDISK(DatumGetPointer(v)))
+	if (att->attlen == -1 && VARATT_IS_EXTERNAL_ONDISK(DatumGetPointer(v)))
 		return true;
 	if (!t->ready)
-	{
-		/* Looked up at first use, inside a replayed transaction, where the catalog can be read. */
-		MemoryContext old = MemoryContextSwitchTo(cxt);
-		Oid			input,
-					ioparam;
-
-		fmgr_info_cxt(t->fn, &t->finfo, cxt);
-		getTypeInputInfo(t->type, &input, &ioparam);
-		t->value = OidInputFunctionCall(input, t->text, ioparam, -1);
-		if (t->kind == 'a')
-		{
-			Oid			elem = get_element_type(t->type);
-			int16		len;
-			bool		byval;
-			char		align;
-
-			get_typlenbyvalalign(elem, &len, &byval, &align);
-			deconstruct_array(DatumGetArrayTypeP(t->value), elem, len, byval, align, &t->elems, &t->elemnulls, &t->nelems);
-		}
-		t->ready = true;
-		MemoryContextSwitchTo(old);
-	}
+		prepare_term(t, cxt);
+	if (t->unusable)
+		return true;
 	if (t->kind == 'a')
 	{
 		int			i;
@@ -468,36 +694,55 @@ in_some_range(DRel *rel, Datum *values, bool *nulls, TupleDesc desc, MemoryConte
 }
 
 static bool
-key_known(State *st, DRel *rel, Datum *values, bool *nulls, TupleDesc desc, MemoryContext cxt)
+key_known(State *st, DRel *rel, Datum *values, bool *nulls, TupleDesc desc)
 {
 	int			i;
 
-	if (!rel->keyout_ready)
+	for (i = 0; i < rel->nkeyatts; i++)
+	{
+		AttrNumber	att = rel->keyatts[i];
+		Form_pg_attribute a;
+
+		if (att < 1 || att > desc->natts)
+			return true;
+		a = TupleDescAttr(desc, att - 1);
+		/* A key column whose type changed: the keys cannot be compared, so it matches. */
+		if (a->attisdropped || a->atttypid != rel->keytypes[i])
+			return true;
+	}
+	if (!rel->keysend_ready)
 	{
 		for (i = 0; i < rel->nkeyatts; i++)
 		{
 			bool		varlena;
 
-			if (rel->keyatts[i] < 1 || rel->keyatts[i] > desc->natts)
+			if (!has_receive(rel->keytypes[i]))
 				return true;
-			getTypeOutputInfo(TupleDescAttr(desc, rel->keyatts[i] - 1)->atttypid, &rel->keyout[i], &varlena);
+			getTypeBinaryOutputInfo(rel->keytypes[i], &rel->keysend[i], &varlena);
 		}
-		rel->keyout_ready = true;
+		rel->keysend_ready = true;
 	}
 	resetStringInfo(st->key);
 	for (i = 0; i < rel->nkeyatts; i++)
 	{
 		AttrNumber	att = rel->keyatts[i];
 		Datum		v;
+		bytea	   *b;
+		char	   *hex;
+		size_t		len;
 
-		if (att < 1 || att > desc->natts || nulls[att - 1])
+		if (nulls[att - 1])
 			return true;
 		v = values[att - 1];
 		if (TupleDescAttr(desc, att - 1)->attlen == -1 && VARATT_IS_EXTERNAL_ONDISK(DatumGetPointer(v)))
 			return true;
-		kyber_append_key_part(st->key, OidOutputFunctionCall(rel->keyout[i], v));
+		b = OidSendFunctionCall(rel->keysend[i], v);
+		len = VARSIZE(b) - VARHDRSZ;
+		hex = palloc(len * 2 + 1);
+		hex[hex_encode(VARDATA(b), len, hex)] = '\0';
+		kyber_append_key_part(st->key, hex);
 	}
-	if (st->key->len >= KEY_SIZE)
+	if (st->key->len >= KYBER_KEY_SIZE)
 		return true;
 	return hash_search(rel->keys, st->key->data, HASH_FIND, NULL) != NULL;
 }
@@ -508,14 +753,16 @@ reaches(State *st, DRel *rel, Relation relation, ReorderBufferChange *change)
 	TupleDesc	desc = RelationGetDescr(relation);
 	HeapTuple	newt = CHANGE_NEW(change);
 	HeapTuple	oldt = CHANGE_OLD(change);
-	Datum	   *values = palloc(sizeof(Datum) * desc->natts);
-	bool	   *nulls = palloc(sizeof(bool) * desc->natts);
+	Datum	   *values;
+	bool	   *nulls;
 	MemoryContext cxt = GetMemoryChunkContext(rel);
 
 	if (rel->coarse)
 		return true;
 	if (newt == NULL && oldt == NULL)
 		return true;
+	values = palloc(sizeof(Datum) * desc->natts);
+	nulls = palloc(sizeof(bool) * desc->natts);
 	if (newt)
 	{
 		heap_deform_tuple(newt, desc, values, nulls);
@@ -531,24 +778,83 @@ reaches(State *st, DRel *rel, Relation relation, ReorderBufferChange *change)
 	if (rel->mode == 'K')
 	{
 		heap_deform_tuple(oldt ? oldt : newt, desc, values, nulls);
-		if (key_known(st, rel, values, nulls, desc, cxt))
+		if (key_known(st, rel, values, nulls, desc))
 			return true;
 	}
+	/* Old rows that were whole when captured are keys-only since: nothing says where the row was. */
+	if (rel->mode == 'F' && relation->rd_rel->relreplident != REPLICA_IDENTITY_FULL && change->action != REORDER_BUFFER_CHANGE_INSERT)
+		return true;
 	return false;
 }
 
+/* The transaction being replayed wrote this relation. */
 static void
-hit(State *st, DSub *sub)
+note_written(State *st, Oid relid)
 {
-	if (sub->hit_xid == st->xid)
-		return;
-	sub->hit_xid = st->xid;
-	{
-		MemoryContext old = MemoryContextSwitchTo(st->txn_cxt);
+	int			i;
 
-		st->hits = lappend(st->hits, sub);
-		MemoryContextSwitchTo(old);
+	if (st->nrels < 0)
+		return;
+	for (i = 0; i < st->nrels; i++)
+		if (st->rels[i] == relid)
+			return;
+	if (st->nrels == RECENT_RELS)
+		st->nrels = -1;
+	else
+		st->rels[st->nrels++] = relid;
+}
+
+/* The subscriptions that depend on relations whose cache was invalidated are reached. */
+static void
+apply_invalidations(State *st)
+{
+	ListCell   *lc;
+
+	if (st->invalidated_all)
+	{
+		HASH_SEQ_STATUS seq;
+		SubEntry   *e;
+
+		hash_seq_init(&seq, st->subs);
+		while ((e = hash_seq_search(&seq)) != NULL)
+			hit(st, e->sub);
 	}
+	else
+		foreach(lc, st->invalidated)
+		{
+			Oid			relid = lfirst_oid(lc);
+			ByRel	   *br = hash_search(st->byrel, &relid, HASH_FIND, NULL);
+			ListCell   *wc;
+
+			if (br == NULL)
+				continue;
+			foreach(wc, br->watchers)
+				hit(st, ((Watcher *) lfirst(wc))->sub);
+		}
+	list_free(st->invalidated);
+	st->invalidated = NIL;
+	st->invalidated_all = false;
+}
+
+static void
+relcache_callback(Datum arg, Oid relid)
+{
+	MemoryContext old;
+
+	/*
+	 * Only the invalidations decoding replays, under the historic snapshot of the transaction that
+	 * made them; the ones this process accepts from other sessions now say nothing about the WAL.
+	 */
+	if (current == NULL || !HistoricSnapshotActive())
+		return;
+	if (!OidIsValid(relid) || list_length(current->invalidated) >= MAX_INVALIDATED)
+	{
+		current->invalidated_all = true;
+		return;
+	}
+	old = MemoryContextSwitchTo(current->cxt);
+	current->invalidated = list_append_unique_oid(current->invalidated, relid);
+	MemoryContextSwitchTo(old);
 }
 
 static void
@@ -568,15 +874,24 @@ kyber_startup(LogicalDecodingContext *ctx, OutputPluginOptions *opt, bool is_ini
 	st->role = GetUserId();
 	st->slot = pstrdup(NameStr(MyReplicationSlot->data.name));
 	st->key = makeStringInfo();
+	st->recent = MemoryContextAllocZero(st->cxt, sizeof(Recent) * RECENT);
 	rebuild_index(st);
 	ctx->output_plugin_private = st;
 	opt->output_type = OUTPUT_PLUGIN_TEXTUAL_OUTPUT;
 	opt->receive_rewrites = false;
+	current = st;
+	if (!callback_registered)
+	{
+		CacheRegisterRelcacheCallback(relcache_callback, (Datum) 0);
+		callback_registered = true;
+	}
 }
 
 static void
 kyber_shutdown(LogicalDecodingContext *ctx)
 {
+	if (current == ctx->output_plugin_private)
+		current = NULL;
 }
 
 static void
@@ -587,6 +902,7 @@ kyber_begin(LogicalDecodingContext *ctx, ReorderBufferTXN *txn)
 	MemoryContextReset(st->txn_cxt);
 	st->hits = NIL;
 	st->xid = txn->xid;
+	st->nrels = 0;
 }
 
 static void
@@ -598,6 +914,7 @@ kyber_change(LogicalDecodingContext *ctx, ReorderBufferTXN *txn, Relation relati
 	ListCell   *lc;
 	MemoryContext old;
 
+	note_written(st, relid);
 	foreach(lc, st->all)
 		hit(st, lfirst(lc));
 	br = hash_search(st->byrel, &relid, HASH_FIND, NULL);
@@ -608,7 +925,7 @@ kyber_change(LogicalDecodingContext *ctx, ReorderBufferTXN *txn, Relation relati
 	{
 		Watcher    *w = lfirst(lc);
 
-		if (w->sub->hit_xid == st->xid)
+		if (w->rel == NULL || w->sub->hit_xid == st->xid)
 			continue;
 		if (reaches(st, w->rel, relation, change))
 			hit(st, w->sub);
@@ -631,6 +948,7 @@ kyber_truncate(LogicalDecodingContext *ctx, ReorderBufferTXN *txn, int nrelation
 		Oid			relid = RelationGetRelid(relations[i]);
 		ByRel	   *br = hash_search(st->byrel, &relid, HASH_FIND, NULL);
 
+		note_written(st, relid);
 		if (br == NULL)
 			continue;
 		foreach(lc, br->watchers)
@@ -654,6 +972,21 @@ kyber_commit(LogicalDecodingContext *ctx, ReorderBufferTXN *txn, XLogRecPtr comm
 	ListCell   *lc;
 	bool		first = true;
 
+	/* DDL replayed in this transaction (or before it) reaches the queries that depend on it. */
+	if (st->invalidated != NIL || st->invalidated_all)
+		apply_invalidations(st);
+	if (st->nrels != 0)
+	{
+		Recent	   *r = &st->recent[st->recent_next];
+
+		r->xid = txn->xid;
+		r->lsn = txn->end_lsn;
+		r->nrels = st->nrels;
+		memcpy(r->rels, st->rels, sizeof(r->rels));
+		st->recent_next = (st->recent_next + 1) % RECENT;
+		if (st->recent_count < RECENT)
+			st->recent_count++;
+	}
 	if (st->hits == NIL)
 		return;
 	list_sort(st->hits, compare_subs);

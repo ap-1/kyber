@@ -72,10 +72,9 @@ SELECT kyber.watch('kyber_regress', '3', E'A\n');
 
 RESET ROLE;
 SELECT data FROM pg_logical_slot_get_changes('kyber_regress', NULL, NULL);
-                             data                              
----------------------------------------------------------------
- X 3 a read set was written by another role than this stream's
-(1 row)
+ data 
+------
+(0 rows)
 
 SELECT pg_drop_replication_slot('kyber_regress');
  pg_drop_replication_slot 
@@ -85,3 +84,153 @@ SELECT pg_drop_replication_slot('kyber_regress');
 
 REVOKE USAGE ON SCHEMA kyber FROM kyber_other;
 DROP ROLE kyber_other;
+-- Values that a session's settings would print differently travel in binary: a date captured
+-- under DateStyle 'SQL, DMY' still matches the same date.
+CREATE TABLE days (id int PRIMARY KEY, d date NOT NULL);
+CREATE INDEX ON days (d);
+INSERT INTO days SELECT g, date '2031-01-01' + g FROM generate_series(1, 500) g;
+ANALYZE days;
+CREATE TYPE dmood AS ENUM ('sad', 'ok', 'happy');
+CREATE TABLE dmoods (id int PRIMARY KEY, m dmood, tags text[], code text);
+CREATE INDEX ON dmoods (m);
+CREATE INDEX ON dmoods USING gin (tags);
+CREATE INDEX ON dmoods (code);
+INSERT INTO dmoods SELECT g, (ARRAY['sad','ok','happy'])[g % 3 + 1]::dmood, ARRAY['t' || (g % 50)], 'c' || g FROM generate_series(1, 3000) g;
+ANALYZE dmoods;
+CREATE TABLE parent (id int, k int) PARTITION BY RANGE (id);
+CREATE TABLE part1 PARTITION OF parent FOR VALUES FROM (0) TO (100);
+CREATE TABLE part2 (id int, k int);
+INSERT INTO part1 VALUES (1, 1);
+INSERT INTO part2 VALUES (150, 1);
+SELECT 'init' FROM pg_create_logical_replication_slot('kyber_regress2', 'pgkyber');
+ ?column? 
+----------
+ init
+(1 row)
+
+BEGIN;
+SET LOCAL DateStyle = 'SQL, DMY';
+SET LOCAL enable_seqscan = off;
+SET LOCAL enable_bitmapscan = off;
+SELECT kyber.capture_begin();
+ capture_begin 
+---------------
+ 
+(1 row)
+
+SELECT count(*) FROM days WHERE d = '2031-03-10';
+ count 
+-------
+     1
+(1 row)
+
+SELECT (kyber.capture_end('kyber_regress2', '10')::jsonb -> 'relations' -> 0) - 'oid';
+                             ?column?                             
+------------------------------------------------------------------
+ {"keys": 1, "name": "public.days", "coarse": false, "ranges": 1}
+(1 row)
+
+COMMIT;
+BEGIN;
+SET LOCAL enable_seqscan = off;
+SELECT kyber.capture_begin();
+ capture_begin 
+---------------
+ 
+(1 row)
+
+SELECT count(*) FROM dmoods WHERE m = 'happy';
+ count 
+-------
+  1000
+(1 row)
+
+SELECT count(*) FROM dmoods WHERE tags @> ARRAY['t7'];
+ count 
+-------
+    60
+(1 row)
+
+SELECT count(*) FROM dmoods WHERE code = 'c7';
+ count 
+-------
+     1
+(1 row)
+
+SELECT kyber.capture_end('kyber_regress2', '11')::jsonb -> 'refused';
+ ?column? 
+----------
+ null
+(1 row)
+
+COMMIT;
+BEGIN;
+SELECT kyber.capture_begin();
+ capture_begin 
+---------------
+ 
+(1 row)
+
+SELECT count(*) FROM parent;
+ count 
+-------
+     1
+(1 row)
+
+SELECT kyber.capture_end('kyber_regress2', '12')::jsonb -> 'refused';
+ ?column? 
+----------
+ null
+(1 row)
+
+COMMIT;
+INSERT INTO days VALUES (9001, '2032-10-03');            -- 3 October: nothing
+INSERT INTO days VALUES (9002, '2031-03-10');            -- 10 March, as captured: 10
+UPDATE dmoods SET m = 'sad' WHERE id = 3001;               -- no such row: nothing
+UPDATE dmoods SET m = 'happy' WHERE id = 1;                -- into the enum range: 11
+UPDATE dmoods SET tags = ARRAY['t7', 'x'] WHERE id = 2;    -- into the array range: 11
+ALTER TABLE dmoods ALTER code TYPE int USING length(code); -- DDL on a table 11 read: 11
+UPDATE dmoods SET code = 8 WHERE id = 9;                   -- the column changed type: a match, 11
+ALTER TABLE parent ATTACH PARTITION part2 FOR VALUES FROM (100) TO (200);  -- rows appear in parent: 12
+SELECT regexp_replace(data, '^H [0-9]+ [0-9A-F]+/[0-9A-F]+ ', 'H ') FROM pg_logical_slot_get_changes('kyber_regress2', NULL, NULL);
+ regexp_replace 
+----------------
+ H 10
+ H 11
+ H 11
+ H 11
+ H 11
+ H 12
+(6 rows)
+
+-- A commit in the WAL before a read set, which the read set's snapshot does not show, is reported
+-- for it at once: here a snapshot written by hand that lists a committed transaction as running.
+CREATE TABLE late (id int PRIMARY KEY);
+SELECT pg_current_xact_id()::text AS before \gset
+INSERT INTO late VALUES (1);
+-- The insert's xid is before + 1: a snapshot whose xmax is that xid does not show it (13), one
+-- whose xmin is past it does (14).
+SELECT kyber.watch('kyber_regress2', '13', 'S ' || (:'before'::bigint + 1)::text || ' ' || (:'before'::bigint + 1)::text || E'\nR ' || 'late'::regclass::oid || E' C\n');
+ watch 
+-------
+ 
+(1 row)
+
+SELECT kyber.watch('kyber_regress2', '14', 'S ' || (:'before'::bigint + 2)::text || ' ' || (:'before'::bigint + 2)::text || E'\nR ' || 'late'::regclass::oid || E' C\n');
+ watch 
+-------
+ 
+(1 row)
+
+SELECT regexp_replace(data, '^H [0-9]+ [0-9A-F]+/[0-9A-F]+ ', 'H ') FROM pg_logical_slot_get_changes('kyber_regress2', NULL, NULL);
+ regexp_replace 
+----------------
+ H 13
+(1 row)
+
+SELECT pg_drop_replication_slot('kyber_regress2');
+ pg_drop_replication_slot 
+--------------------------
+ 
+(1 row)
+

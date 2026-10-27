@@ -60,6 +60,8 @@ export class Feed {
 
   /** The bytes of the stream's messages read so far: what the server sent this client. */
   bytes = 0;
+  /** The role the stream signs in as. */
+  role = "";
 
   /** How far the stream has been read. */
   get position(): bigint {
@@ -81,6 +83,8 @@ export class Feed {
 
   async #begin(conn: Connection): Promise<void> {
     this.#conn = conn;
+    const [who] = await conn.simple("SELECT current_user");
+    this.role = who!.rows[0]![0]!;
     conn.onClose((e) => {
       if (this.#timer) clearInterval(this.#timer);
       if (!this.#stopped) this.#events.lost(e ?? new Error("The replication connection closed"));

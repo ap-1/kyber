@@ -17,6 +17,7 @@ import type { Pool } from "./pool.ts";
 import type { Field } from "./protocol.ts";
 import { type Commit, Feed } from "./replication.ts";
 import { parseSnapshot, type Snapshot, visible, widen } from "./snapshot.ts";
+import { encode } from "./values.ts";
 
 /** A statement, its parameters as text, and how its rows become its output. */
 export interface Statement<T> {
@@ -226,6 +227,10 @@ class Subscription<T> {
   since = 0;
   /** Transactions that reached this query and that no delivered state shows yet. */
   pending = new Set<bigint>();
+  /** Committed transactions the last run's snapshot did not show yet: the next run waits for them. */
+  awaiting = new Set<bigint>();
+  /** Without pgkyber, whether the statement's plan was checked for what no commit reports. */
+  explained = false;
   runs = 0;
 
   constructor(id: number, statement: Statement<T>, options: LiveQueryOptions<T>, query: LiveQuery<T>) {
@@ -258,6 +263,13 @@ interface Run {
 
 /** A name as an SQL identifier. */
 const ident = (name: string) => `"${name.replace(/"/g, '""')}"`;
+
+/** Recent commits kept for the runs to check: more than any run's window of commits not yet visible. */
+const LOG_SIZE = 10_000;
+const PUBLISH_WAIT_MS = 10_000;
+/** What the plan's text shows of a value that changes with no write. */
+const CLOCK =
+  /\b(now|statement_timestamp|transaction_timestamp|clock_timestamp|timeofday|random|random_normal|setseed|gen_random_uuid|uuidv4|uuidv7|nextval|currval|lastval|setval|txid_current|pg_current_xact_id|pg_current_snapshot|txid_current_snapshot|pg_backend_pid)\(|\b(CURRENT_DATE|CURRENT_TIME|CURRENT_TIMESTAMP|LOCALTIME|LOCALTIMESTAMP)\b/;
 
 const STATS = `select coalesce(json_agg(json_build_array(s.relid::int8, s.seq_scan + coalesce(s.idx_scan, 0), c.relkind, c.relpersistence, n.nspname, c.relname,
     c.relreplident, exists (select 1 from pg_index i where i.indrelid = c.oid and (i.indisprimary or i.indisreplident)))), '[]')::text
@@ -305,11 +317,7 @@ export class LiveManager {
     sub.closed = true;
     sub.status = "closed";
     this.#subs.delete(sub.id);
-    const feed = this.#feed;
-    if (feed?.plugin === "pgkyber" && sub.started) {
-      const c = await this.#pool.shared().catch(() => undefined);
-      await c?.query("select kyber.unwatch($1, $2)", [feed.slot, String(sub.id)]).catch(() => {});
-    }
+    await this.#unwatch(sub);
     if (this.#subs.size === 0 && this.#feed) {
       // The last live query is gone: drop the stream, and its slot with it.
       const f = this.#feed;
@@ -317,6 +325,14 @@ export class LiveManager {
       this.#starting = undefined;
       await f.stop();
     }
+  }
+
+  /** Withdraws a query's read set from pgkyber's stream: a closed or failed query reaches nothing. */
+  async #unwatch(sub: Subscription<any>): Promise<void> {
+    const feed = this.#feed;
+    if (feed?.plugin !== "pgkyber" || sub.running) return; // a running query is withdrawn when its run ends
+    const c = await this.#pool.shared().catch(() => undefined);
+    await c?.query("select kyber.unwatch($1, $2)", [feed.slot, String(sub.id)]).catch(() => {});
   }
 
   /** The replication stream, started on first use in the mode the settings and the database decide. */
@@ -349,6 +365,17 @@ export class LiveManager {
             { cause: e },
           );
         throw hint ? new LiveError(`${(e as Error).message} (${hint})`, { cause: e }) : e;
+      }
+      if (mode === "pgkyber") {
+        // pgkyber takes read sets only from the stream's own role.
+        const c = await this.#pool.shared();
+        const queries = (await c.query("select current_user")).rows[0]![0];
+        if (queries !== feed.role) {
+          await feed.stop();
+          throw new LiveError(
+            `pgkyber registers a live query's read set on the replication stream only from the stream's own role: the stream signs in as "${feed.role}" and the queries as "${queries}". Use one role for both.`,
+          );
+        }
       }
       this.#feed = feed;
       return feed;
@@ -385,7 +412,11 @@ export class LiveManager {
   #onCommit(feed: Feed, commit: Commit): void {
     if (feed !== this.#feed) return;
     if (this.#subs.size === 0) return;
-    if ([...this.#subs.values()].some((s) => s.running)) this.#log.push({ seq: ++this.#seq, commit });
+    // Every recent commit is kept: one in the stream before a run can still be invisible to the
+    // run's snapshot (its backend leaves the proc array after its commit record), and the run's
+    // new read set may reach it.
+    this.#log.push({ seq: ++this.#seq, commit });
+    if (this.#log.length > LOG_SIZE) this.#log.splice(0, this.#log.length - LOG_SIZE);
     for (const sub of this.#subs.values()) {
       if (sub.running || !sub.snapshot) continue;
       this.#consider(sub, commit, sub.snapshot);
@@ -413,6 +444,7 @@ export class LiveManager {
     sub.closed = true;
     this.#subs.delete(sub.id);
     sub.query.fail(e);
+    void this.#unwatch(sub);
   }
 
   /** Streams lost in a row with nothing delivered between: past a few, the cause is not passing. */
@@ -456,16 +488,12 @@ export class LiveManager {
       void this.#rerun(sub).finally(() => {
         this.#running--;
         if (sub.dirty && !sub.closed) this.#schedule(sub);
-        this.#trimLog();
+        if (sub.closed) void this.#unwatch(sub);
         this.#drain();
       });
     }
   }
 
-  #trimLog(): void {
-    const oldest = Math.min(...[...this.#subs.values()].filter((s) => s.running).map((s) => s.since));
-    this.#log = Number.isFinite(oldest) ? this.#log.filter((e) => e.seq >= oldest) : [];
-  }
 
   async #rerun<T>(sub: Subscription<T>): Promise<void> {
     sub.running = true;
@@ -479,6 +507,8 @@ export class LiveManager {
       feed = await this.#ensureFeed();
       const c = await this.#pool.reserve();
       try {
+        if (sub.awaiting.size) await this.#awaitVisible(c, sub.awaiting);
+        if (feed.plugin === "pgoutput" && !sub.explained) await this.#explain(c, sub);
         run = feed.plugin === "pgkyber" ? await this.#capturePgkyber(c, feed, sub) : await this.#capturePgoutput(c, sub);
       } finally {
         this.#pool.release(c);
@@ -505,17 +535,20 @@ export class LiveManager {
       return;
     }
 
-    // Commits read while it ran: those its snapshot shows are in this result; the others reach it
-    // by what it read just now, and make it dirty again.
+    // Recent commits that reach it by what it read just now: those its snapshot shows are in this
+    // result (the ones read while it ran are this batch's); the others make it dirty again.
     const before = sub.relids;
     sub.relids = run.relids;
     sub.snapshot = run.snapshot;
+    sub.awaiting.clear();
     for (const { seq, commit } of this.#log) {
-      if (seq < sub.since || !this.#reaches(sub, commit)) continue;
+      if (!this.#reaches(sub, commit)) continue;
       const xid = widen(commit.xid, run.snapshot.xmax);
-      if (visible(run.snapshot, xid)) covered.add(xid);
-      else {
+      if (visible(run.snapshot, xid)) {
+        if (seq >= sub.since) covered.add(xid);
+      } else {
         sub.pending.add(xid);
+        sub.awaiting.add(xid);
         sub.dirty = true;
       }
     }
@@ -524,7 +557,15 @@ export class LiveManager {
     if (feed.plugin === "pgkyber" && sub.started) for (const r of run.relids) if (!before.has(r)) sub.dirty = true;
     // pgoutput: a table just added to the publication was not streamed before; read again.
     if (run.again) sub.dirty = true;
-    for (const x of [...covered]) if (!visible(run.snapshot, x)) covered.delete(x), sub.pending.add(x);
+    // A commit the stream reported before its backend left the proc array: not in this snapshot
+    // yet, so the next run waits until it is.
+    for (const x of [...covered])
+      if (!visible(run.snapshot, x)) {
+        covered.delete(x);
+        sub.pending.add(x);
+        sub.awaiting.add(x);
+        sub.dirty = true;
+      }
 
     try {
       this.#deliver(sub, run, [...covered].map(String), sub.resync);
@@ -581,13 +622,15 @@ export class LiveManager {
   async #capturePgoutput<T>(c: Connection, sub: Subscription<T>): Promise<Run> {
     const s = sub.statement;
     const begin = c.query("begin isolation level repeatable read read only");
+    // A parallel worker's scans count in its own statistics, not this backend's.
+    const serial = c.query("set local max_parallel_workers_per_gather = 0");
     const head = c.query(`select pg_current_snapshot()::text, (${STATS})`);
     const body = c.query(s.text, s.params);
     const tail = c.query(STATS);
     const end = c.query("commit");
     let failed: unknown;
     const settle = async <R>(p: Promise<R>) => p.catch((e) => ((failed ??= e), undefined));
-    const [, h, b, t] = await Promise.all([settle(begin), settle(head), settle(body), settle(tail), settle(end)]);
+    const [, , h, b, t] = await Promise.all([settle(begin), settle(serial), settle(head), settle(body), settle(tail), settle(end)]);
     if (failed !== undefined) {
       if (c.status !== "I") await c.query("rollback").catch(() => {});
       throw failed;
@@ -634,9 +677,18 @@ export class LiveManager {
     }
     const r = await c.query("select coalesce(array_agg(x)::text, '{}') from pg_snapshot_xip(pg_current_snapshot()) x");
     const running = r.rows[0]![0]!;
+    // Ended means visible or aborted: the commit log says committed before the proc array does.
+    const deadline = Date.now() + PUBLISH_WAIT_MS;
     for (let wait = 1; ; wait = Math.min(wait * 2, 100)) {
-      const left = await c.query("select count(*) from unnest($1::xid8[]) x where pg_xact_status(x) = 'in progress'", [running]);
-      if (left.rows[0]![0] === "0") break;
+      const left = await c.query(
+        "select x::text from unnest($1::xid8[]) x where pg_xact_status(x) = 'in progress' or (pg_xact_status(x) = 'committed' and not pg_visible_in_snapshot(x, pg_current_snapshot())) limit 1",
+        [running],
+      );
+      if (left.rows.length === 0) break;
+      if (Date.now() > deadline)
+        throw new LiveError(
+          `Adding ${name} to the publication "${this.#publication}" waits for the transactions running when it did, and transaction ${left.rows[0]![0]} is still running after ${PUBLISH_WAIT_MS / 1000} s (an idle transaction, or a prepared one): end it, and the live query can start.`,
+        );
       await new Promise((resolve) => setTimeout(resolve, wait));
     }
     this.#published.set(relid, true);
@@ -656,6 +708,64 @@ export class LiveManager {
     return yes;
   }
 
+  /** Waits until committed transactions are visible to a new snapshot, for a while at most. */
+  async #awaitVisible(c: Connection, xids: Set<bigint>): Promise<void> {
+    const list = `{${[...xids].join(",")}}`;
+    const deadline = Date.now() + 2000;
+    for (let wait = 1; Date.now() < deadline; wait = Math.min(wait * 2, 50)) {
+      const r = await c.query("select bool_and(pg_visible_in_snapshot(x, pg_current_snapshot()) or pg_xact_status(x) = 'aborted') from unnest($1::xid8[]) x", [list]);
+      if (r.rows[0]![0] === "t") return;
+      await new Promise((resolve) => setTimeout(resolve, wait));
+    }
+  }
+
+  /**
+   * Without pgkyber nothing observes a run, so the statement's plan is read once for what no commit
+   * can report: the clock and other values that change with no write, system catalogs, sequences,
+   * foreign tables and sampled scans. A function body's own statements are not in the plan; the
+   * extension sees those.
+   */
+  async #explain<T>(c: Connection, sub: Subscription<T>): Promise<void> {
+    const s = sub.statement;
+    const r = await c.query(`explain (verbose, format json) ${s.text}`, s.params);
+    const plan = JSON.parse(r.rows.map((row) => row[0]).join("\n")) as unknown;
+    const relations = new Map<string, [string, string]>();
+    let reason: string | undefined;
+    const walk = (node: unknown): void => {
+      if (reason || node === null || typeof node !== "object") return;
+      if (Array.isArray(node)) return node.forEach(walk);
+      const n = node as Record<string, unknown>;
+      if (n["Node Type"] === "Foreign Scan") reason = "The query reads a foreign table, whose changes logical decoding does not report";
+      if (n["Node Type"] === "Sample Scan") reason = "The query samples a table (TABLESAMPLE), which returns other rows with no write";
+      if (typeof n["Relation Name"] === "string" && typeof n.Schema === "string") relations.set(`${n.Schema}.${n["Relation Name"]}`, [n.Schema, n["Relation Name"]]);
+      for (const [k, v] of Object.entries(n)) {
+        const texts = typeof v === "string" ? [v] : Array.isArray(v) && v.every((e) => typeof e === "string") ? (v as string[]) : [];
+        if (k !== "Relation Name" && k !== "Schema" && k !== "Alias")
+          for (const t of texts) {
+            const m = CLOCK.exec(t);
+            if (m) reason = `The query calls ${m[1] ? `${m[1]}()` : m[2]}, whose value changes with no write, so no commit can say when its result changes`;
+          }
+        if (typeof v === "object") walk(v);
+      }
+    };
+    walk(plan);
+    if (!reason && relations.size) {
+      const pairs = [...relations.values()];
+      const kinds = await c.query(
+        "select n.nspname, c.relname, c.relkind from pg_class c join pg_namespace n on n.oid = c.relnamespace where (n.nspname, c.relname) in (select * from unnest($1::text[], $2::text[]))",
+        [encode(pairs.map((p) => p[0])), encode(pairs.map((p) => p[1]))],
+      );
+      for (const [schema, name, kind] of kinds.rows) {
+        if (schema === "pg_catalog" || schema === "information_schema") reason = `The query reads the system catalog ${schema}.${name}, whose changes logical decoding does not report`;
+        else if (kind === "S") reason = `The query reads the sequence ${schema}.${name}, whose changes logical decoding does not report`;
+        else if (kind === "f") reason = `The query reads ${schema}.${name}, a foreign table, whose changes logical decoding does not report`;
+        if (reason) break;
+      }
+    }
+    if (reason) throw new LiveError(reason);
+    sub.explained = true;
+  }
+
   /**
    * One run with the pgkyber extension, pipelined in one round trip. Before the snapshot, the
    * query is watched provisionally (the tables it read last time, or every table the first time);
@@ -667,7 +777,7 @@ export class LiveManager {
     // then each table the last run read, whole.
     const provisional = sub.started && sub.relids.size ? [...sub.relids].map((r) => `R ${r} C\n`).join("") : "A\n";
     const watch = c.query("select kyber.watch($1, $2, $3)", [feed.slot, String(sub.id), provisional]);
-    const begin = c.query("begin isolation level repeatable read");
+    const begin = c.query("begin isolation level repeatable read read only");
     const head = c.query("select pg_current_snapshot()::text, kyber.capture_begin()");
     const body = c.query(s.text, s.params);
     const tail = c.query("select kyber.capture_end($1, $2)", [feed.slot, String(sub.id)]);

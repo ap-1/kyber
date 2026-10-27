@@ -7,7 +7,10 @@
  * - an index scan or a bitmap heap scan records the range its scan keys covered, each time its
  *   keys change (a nested loop's inner side rescans with a new key per outer row), and the
  *   replica identity key of every row it returned;
- * - any other scan (sequential, TID, sample, index-only) records the whole table.
+ * - any other scan (sequential, TID, index-only) records the whole table.
+ *
+ * Every relation the plan depends on (a partitioned table's parent, a view) is recorded too, so
+ * that DDL on it reaches the query.
  *
  * Why that is enough: a committed change can alter the result only by making some scan return
  * something else, and the first such scan in the plan ran with the keys recorded. If the change
@@ -15,9 +18,12 @@
  * updates or deletes a row a scan returned, the row's key is recorded. A row in a range that no
  * scan returned failed the scan's other conditions, so removing it changes nothing.
  *
- * What the stream cannot report is refused rather than missed: system catalogs, unlogged and
- * temporary tables, materialized views, foreign tables, writes, parallel plans, and the clock and
- * other values that change with no write (now(), random(), nextval()).
+ * Values and keys travel in each type's binary form (its send function), which no session setting
+ * changes: a date's text depends on DateStyle, a timestamptz's on TimeZone.
+ *
+ * What the stream cannot report is refused rather than missed: system catalogs, sequences,
+ * unlogged and temporary tables, materialized views, foreign tables, sampled scans, writes,
+ * parallel plans, and the clock and other values that change with no write.
  */
 #include "postgres.h"
 
@@ -29,6 +35,7 @@
 #include "catalog/pg_class.h"
 #include "catalog/pg_namespace.h"
 #include "catalog/pg_proc.h"
+#include "catalog/pg_type.h"
 #include "executor/executor.h"
 #include "lib/stringinfo.h"
 #include "nodes/execnodes.h"
@@ -44,22 +51,24 @@
 #include "utils/memutils.h"
 #include "utils/rel.h"
 #include "utils/relcache.h"
+#include "utils/snapmgr.h"
 #include "utils/syscache.h"
 
 #include "pgkyber.h"
 
 #define MAX_RANGES_PER_REL 256
 #define MAX_KEYS_PER_REL 20000
-#define KEY_SIZE 256
+#define MAX_DEPENDENCIES 256
 
 typedef struct Term
 {
 	AttrNumber	att;			/* the table's column */
+	Oid			coltype;		/* the column's type when captured */
 	Oid			fn;				/* the operator's function: fn(column, value) */
 	Oid			coll;
 	Oid			type;			/* the value's type; for an array, the array's */
 	char		kind;			/* v, a, n, m: see pgkyber.h */
-	char	   *value;
+	char	   *value;			/* the value's binary form, in hex */
 } Term;
 
 typedef struct Range
@@ -70,7 +79,7 @@ typedef struct Range
 
 typedef struct KeyEntry
 {
-	char		key[KEY_SIZE];
+	char		key[KYBER_KEY_SIZE];
 } KeyEntry;
 
 typedef struct CapRel
@@ -81,7 +90,8 @@ typedef struct CapRel
 	char		mode;			/* F: old rows are whole; K: by the keys of the rows read */
 	int			nkeyatts;
 	AttrNumber	keyatts[INDEX_MAX_KEYS];
-	Oid			keyout[INDEX_MAX_KEYS];
+	Oid			keytypes[INDEX_MAX_KEYS];
+	Oid			keysend[INDEX_MAX_KEYS];
 	List	   *ranges;
 	HTAB	   *keys;
 	long		nkeys;
@@ -92,6 +102,7 @@ typedef struct KeySource
 {
 	PlanState  *ps;				/* IndexScanState or BitmapIndexScanState */
 	int			nkeys;
+	Oid		   *types;			/* each key's value type, pseudo-types resolved; InvalidOid if unknown */
 	int16	   *typlen;
 	bool	   *typbyval;
 	Datum	   *last;
@@ -122,6 +133,7 @@ static bool capturing = false;
 static uint64 generation = 0;
 static MemoryContext cap_cxt = NULL;
 static List *cap_rels = NIL;
+static List *cap_depends = NIL;	/* every relation the plans depended on */
 static char *cap_refused = NULL;
 static StringInfo key_buf = NULL;
 
@@ -171,6 +183,48 @@ coarsen(CapRel *rel)
 	rel->nkeys = 0;
 }
 
+/* A type's send and receive functions, when it has both: values travel in binary. */
+static bool
+binary_io(Oid type, Oid *send)
+{
+	HeapTuple	tp;
+	bool		ok;
+
+	if (!OidIsValid(type))
+		return false;
+	tp = SearchSysCache1(TYPEOID, ObjectIdGetDatum(type));
+	if (!HeapTupleIsValid(tp))
+		return false;
+	{
+		Form_pg_type t = (Form_pg_type) GETSTRUCT(tp);
+
+		ok = t->typtype != TYPTYPE_PSEUDO && OidIsValid(t->typsend) && OidIsValid(t->typreceive);
+		if (ok && send)
+			*send = t->typsend;
+	}
+	ReleaseSysCache(tp);
+	return ok;
+}
+
+/* A value's binary form, in hex, through the type's send function. */
+static char *
+binary_hex(Oid send, Datum value)
+{
+	bytea	   *b = OidSendFunctionCall(send, value);
+	size_t		len = VARSIZE(b) - VARHDRSZ;
+	char	   *hex = palloc(len * 2 + 1);
+
+	hex[hex_encode(VARDATA(b), len, hex)] = '\0';
+	pfree(b);
+	return hex;
+}
+
+void
+kyber_append_key_part(StringInfo key, const char *hex)
+{
+	appendStringInfo(key, "%zu:%s", strlen(hex), hex);
+}
+
 /* The dependency on a table, validated: a table the stream cannot report is refused. */
 static CapRel *
 note_rel(Relation relation, bool coarse)
@@ -180,6 +234,7 @@ note_rel(Relation relation, bool coarse)
 	CapRel	   *rel;
 	MemoryContext old;
 	char	   *name;
+	char		kind = relation->rd_rel->relkind;
 
 	foreach(lc, cap_rels)
 	{
@@ -196,9 +251,11 @@ note_rel(Relation relation, bool coarse)
 	name = quote_qualified_identifier(get_namespace_name(RelationGetNamespace(relation)), RelationGetRelationName(relation));
 	if (IsCatalogRelation(relation))
 		refuse("The query reads the system catalog %s, whose changes logical decoding does not report", name);
-	else if (relation->rd_rel->relkind == RELKIND_MATVIEW)
+	else if (kind == RELKIND_SEQUENCE)
+		refuse("The query reads the sequence %s, whose changes logical decoding does not report", name);
+	else if (kind == RELKIND_MATVIEW)
 		refuse("The query reads %s, a materialized view, whose refreshes logical decoding does not report", name);
-	else if (relation->rd_rel->relkind == RELKIND_FOREIGN_TABLE)
+	else if (kind == RELKIND_FOREIGN_TABLE)
 		refuse("The query reads %s, a foreign table, whose changes logical decoding does not report", name);
 	else if (relation->rd_rel->relpersistence != RELPERSISTENCE_PERMANENT)
 		refuse("The query reads %s, %s table, whose changes logical decoding does not report", name,
@@ -222,10 +279,12 @@ note_rel(Relation relation, bool coarse)
 		while ((x = bms_next_member(key, x)) >= 0)
 		{
 			AttrNumber	att = x + FirstLowInvalidHeapAttributeNumber;
-			bool		varlena;
+			Oid			type = TupleDescAttr(RelationGetDescr(relation), att - 1)->atttypid;
 
 			rel->keyatts[rel->nkeyatts] = att;
-			getTypeOutputInfo(TupleDescAttr(RelationGetDescr(relation), att - 1)->atttypid, &rel->keyout[rel->nkeyatts], &varlena);
+			rel->keytypes[rel->nkeyatts] = type;
+			if (!binary_io(type, &rel->keysend[rel->nkeyatts]))
+				rel->coarse = true;
 			rel->nkeyatts++;
 		}
 	}
@@ -233,7 +292,7 @@ note_rel(Relation relation, bool coarse)
 	{
 		HASHCTL		ctl;
 
-		ctl.keysize = KEY_SIZE;
+		ctl.keysize = KYBER_KEY_SIZE;
 		ctl.entrysize = sizeof(KeyEntry);
 		ctl.hcxt = cap_cxt;
 		rel->keys = hash_create("pgkyber row keys", 64, &ctl, HASH_ELEM | HASH_STRINGS | HASH_CONTEXT);
@@ -243,26 +302,73 @@ note_rel(Relation relation, bool coarse)
 	return rel;
 }
 
-static void
-key_source(KeySource *src, PlanState *ps)
+/*
+ * The type of a scan key's value. An operator class over many types (enums, arrays, ranges) gives
+ * a pseudo-type as the key's subtype; the value's real type is then the column's, or for `range @>
+ * element` the range's element type. InvalidOid where neither applies.
+ */
+static Oid
+key_type(ScanKey k, Relation index, Relation heap, AttrNumber heapatt)
 {
-	ScanKey		keys;
-	Relation	index;
-	int			i;
+	Oid			type = OidIsValid(k->sk_subtype) ? k->sk_subtype : TupleDescAttr(RelationGetDescr(index), k->sk_attno - 1)->atttypid;
 
-	if (IsA(ps, IndexScanState))
+	if (get_typtype(type) == TYPTYPE_PSEUDO)
 	{
-		keys = ((IndexScanState *) ps)->iss_ScanKeys;
-		src->nkeys = ((IndexScanState *) ps)->iss_NumScanKeys;
-		index = ((IndexScanState *) ps)->iss_RelationDesc;
+		Oid			col = heapatt > 0 ? TupleDescAttr(RelationGetDescr(heap), heapatt - 1)->atttypid : InvalidOid;
+		Oid			base = OidIsValid(col) ? getBaseType(col) : InvalidOid;
+
+		if (type == ANYELEMENTOID || type == ANYCOMPATIBLEOID || type == ANYNONARRAYOID)
+		{
+			Oid			range = base;
+
+#if PG_VERSION_NUM >= 140000
+			if (OidIsValid(base) && type_is_multirange(base))
+				range = get_multirange_range(base);
+#endif
+			type = OidIsValid(range) ? get_range_subtype(range) : InvalidOid;
+		}
+		else
+			type = col;
+	}
+	if (OidIsValid(type) && (k->sk_flags & SK_SEARCHARRAY))
+		type = get_array_type(type);
+	return type;
+}
+
+/* The index and its scan keys of a key source. */
+static void
+source_keys(KeySource *src, ScanKey *keys, Relation *index, bool *ready)
+{
+	if (IsA(src->ps, IndexScanState))
+	{
+		IndexScanState *s = (IndexScanState *) src->ps;
+
+		*keys = s->iss_ScanKeys;
+		*index = s->iss_RelationDesc;
+		*ready = s->iss_NumRuntimeKeys == 0 || s->iss_RuntimeKeysReady;
 	}
 	else
 	{
-		keys = ((BitmapIndexScanState *) ps)->biss_ScanKeys;
-		src->nkeys = ((BitmapIndexScanState *) ps)->biss_NumScanKeys;
-		index = ((BitmapIndexScanState *) ps)->biss_RelationDesc;
+		BitmapIndexScanState *s = (BitmapIndexScanState *) src->ps;
+
+		*keys = s->biss_ScanKeys;
+		*index = s->biss_RelationDesc;
+		*ready = s->biss_NumRuntimeKeys == 0 || s->biss_RuntimeKeysReady;
 	}
+}
+
+static void
+key_source(KeySource *src, PlanState *ps, Relation heap)
+{
+	ScanKey		keys;
+	Relation	index;
+	bool		ready;
+	int			i;
+
 	src->ps = ps;
+	src->nkeys = IsA(ps, IndexScanState) ? ((IndexScanState *) ps)->iss_NumScanKeys : ((BitmapIndexScanState *) ps)->biss_NumScanKeys;
+	source_keys(src, &keys, &index, &ready);
+	src->types = palloc0(sizeof(Oid) * Max(src->nkeys, 1));
 	src->typlen = palloc0(sizeof(int16) * Max(src->nkeys, 1));
 	src->typbyval = palloc0(sizeof(bool) * Max(src->nkeys, 1));
 	src->last = palloc0(sizeof(Datum) * Max(src->nkeys, 1));
@@ -270,46 +376,39 @@ key_source(KeySource *src, PlanState *ps)
 	for (i = 0; i < src->nkeys; i++)
 	{
 		ScanKey		k = &keys[i];
-		Oid			type = OidIsValid(k->sk_subtype) ? k->sk_subtype : TupleDescAttr(RelationGetDescr(index), k->sk_attno - 1)->atttypid;
 
-		if (k->sk_flags & SK_SEARCHARRAY)
-			type = get_array_type(type);
 		if (k->sk_flags & SK_ROW_HEADER)
+		{
 			src->typbyval[i] = true;	/* a pointer to the row's keys: compared by address */
+			continue;
+		}
+		src->types[i] = key_type(k, index, heap, k->sk_attno > 0 ? index->rd_index->indkey.values[k->sk_attno - 1] : 0);
+		if (OidIsValid(src->types[i]))
+			get_typlenbyval(src->types[i], &src->typlen[i], &src->typbyval[i]);
 		else
-			get_typlenbyval(type, &src->typlen[i], &src->typbyval[i]);
+			src->typbyval[i] = true;	/* unknown: the range is not recorded (record_range coarsens) */
 	}
 }
 
 /* Records the range a scan's keys cover now. */
 static void
-record_range(CapRel *rel, KeySource *src)
+record_range(CapRel *rel, KeySource *src, Relation heap)
 {
 	ScanKey		keys;
 	Relation	index;
+	bool		ready;
 	Term	   *terms;
 	int			n = 0;
 	int			i;
 	Range	   *range;
 
-	if (IsA(src->ps, IndexScanState))
+	source_keys(src, &keys, &index, &ready);
+	if (!IsA(src->ps, IndexScanState) && ((BitmapIndexScanState *) src->ps)->biss_NumArrayKeys > 0)
 	{
-		keys = ((IndexScanState *) src->ps)->iss_ScanKeys;
-		index = ((IndexScanState *) src->ps)->iss_RelationDesc;
-	}
-	else
-	{
-		BitmapIndexScanState *b = (BitmapIndexScanState *) src->ps;
-
 		/* An array key on an index that cannot search arrays itself is stepped through by the
 		 * executor, and the scan key holds only its last element. */
-		if (b->biss_NumArrayKeys > 0)
-		{
-			coarsen(rel);
-			return;
-		}
-		keys = b->biss_ScanKeys;
-		index = b->biss_RelationDesc;
+		coarsen(rel);
+		return;
 	}
 
 	terms = palloc0(sizeof(Term) * Max(src->nkeys, 1));
@@ -330,6 +429,7 @@ record_range(CapRel *rel, KeySource *src)
 			return;
 		}
 		t->att = att;
+		t->coltype = TupleDescAttr(RelationGetDescr(heap), att - 1)->atttypid;
 		if (k->sk_flags & SK_ISNULL)
 		{
 			if (k->sk_flags & SK_SEARCHNULL)
@@ -341,27 +441,18 @@ record_range(CapRel *rel, KeySource *src)
 		}
 		else
 		{
-			Oid			type = OidIsValid(k->sk_subtype) ? k->sk_subtype : TupleDescAttr(RelationGetDescr(index), k->sk_attno - 1)->atttypid;
-			Oid			out;
-			bool		varlena;
+			Oid			send;
 
-			if (k->sk_flags & SK_SEARCHARRAY)
-			{
-				type = get_array_type(type);
-				t->kind = 'a';
-			}
-			else
-				t->kind = 'v';
-			t->type = type;
+			t->kind = (k->sk_flags & SK_SEARCHARRAY) ? 'a' : 'v';
+			t->type = src->types[i];
 			t->fn = k->sk_func.fn_oid;
 			t->coll = k->sk_collation;
-			getTypeOutputInfo(type, &out, &varlena);
-			t->value = OidOutputFunctionCall(out, k->sk_argument);
-			if (!OidIsValid(t->fn))
+			if (!OidIsValid(t->fn) || !binary_io(t->type, &send))
 			{
 				coarsen(rel);
 				return;
 			}
+			t->value = binary_hex(send, k->sk_argument);
 		}
 		n++;
 	}
@@ -383,10 +474,13 @@ record_range(CapRel *rel, KeySource *src)
 static bool
 keys_changed(KeySource *src)
 {
-	ScanKey		keys = IsA(src->ps, IndexScanState) ? ((IndexScanState *) src->ps)->iss_ScanKeys : ((BitmapIndexScanState *) src->ps)->biss_ScanKeys;
+	ScanKey		keys;
+	Relation	index;
+	bool		ready;
 	bool		changed = !src->seen;
 	int			i;
 
+	source_keys(src, &keys, &index, &ready);
 	for (i = 0; i < src->nkeys && !changed; i++)
 	{
 		ScanKey		k = &keys[i];
@@ -403,16 +497,10 @@ keys_changed(KeySource *src)
 		ScanKey		k = &keys[i];
 
 		src->lastflags[i] = k->sk_flags;
-		src->last[i] = (k->sk_flags & (SK_ISNULL | SK_ROW_HEADER)) ? k->sk_argument : datumCopy(k->sk_argument, src->typbyval[i], src->typlen[i]);
+		src->last[i] = (k->sk_flags & (SK_ISNULL | SK_ROW_HEADER)) || src->typbyval[i] ? k->sk_argument : datumCopy(k->sk_argument, false, src->typlen[i]);
 	}
 	src->seen = true;
 	return true;
-}
-
-void
-kyber_append_key_part(StringInfo key, const char *value)
-{
-	appendStringInfo(key, "%zu:%s", strlen(value), value);
 }
 
 /* Records the key of the row a scan just returned. */
@@ -420,7 +508,6 @@ static void
 record_key(CapRel *rel, TupleTableSlot *slot)
 {
 	int			i;
-	KeyEntry   *entry;
 	bool		found;
 
 	if (rel->coarse || rel->mode != 'K' || slot == NULL || TupIsNull(slot))
@@ -436,15 +523,14 @@ record_key(CapRel *rel, TupleTableSlot *slot)
 			coarsen(rel);
 			return;
 		}
-		kyber_append_key_part(key_buf, OidOutputFunctionCall(rel->keyout[i], d));
+		kyber_append_key_part(key_buf, binary_hex(rel->keysend[i], d));
 	}
-	if (key_buf->len >= KEY_SIZE)
+	if (key_buf->len >= KYBER_KEY_SIZE)
 	{
 		coarsen(rel);
 		return;
 	}
-	entry = hash_search(rel->keys, key_buf->data, HASH_ENTER, &found);
-	(void) entry;
+	hash_search(rel->keys, key_buf->data, HASH_ENTER, &found);
 	if (!found && ++rel->nkeys > MAX_KEYS_PER_REL)
 		coarsen(rel);
 }
@@ -462,11 +548,20 @@ observe(PlanState *node)
 	if (capturing && h->generation == generation && !h->rel->coarse)
 	{
 		MemoryContext old = MemoryContextSwitchTo(cap_cxt);
+		Relation	heap = ((ScanState *) node)->ss_currentRelation;
 		int			i;
 
 		for (i = 0; i < h->nsources && !h->rel->coarse; i++)
-			if (keys_changed(&h->sources[i]))
-				record_range(h->rel, &h->sources[i]);
+		{
+			ScanKey		keys;
+			Relation	index;
+			bool		ready;
+
+			/* A scan whose runtime keys were never computed read nothing with them. */
+			source_keys(&h->sources[i], &keys, &index, &ready);
+			if (ready && keys_changed(&h->sources[i]))
+				record_range(h->rel, &h->sources[i], heap);
+		}
 		if (!TupIsNull(slot))
 			record_key(h->rel, ((ScanState *) node)->ss_ScanTupleSlot);
 		MemoryContextSwitchTo(old);
@@ -490,6 +585,11 @@ forget_hooks(void *arg)
 	}
 }
 
+/*
+ * The index scans whose keys bound a bitmap: every child of an OR, and the first child of an AND,
+ * which always runs (the AND stops at the first child that finds nothing) and whose rows hold the
+ * AND's.
+ */
 static void
 collect_bitmap_sources(PlanState *ps, List **out)
 {
@@ -500,10 +600,9 @@ collect_bitmap_sources(PlanState *ps, List **out)
 	else if (IsA(ps, BitmapAndState))
 	{
 		BitmapAndState *b = (BitmapAndState *) ps;
-		int			i;
 
-		for (i = 0; i < b->nplans; i++)
-			collect_bitmap_sources(b->bitmapplans[i], out);
+		if (b->nplans > 0)
+			collect_bitmap_sources(b->bitmapplans[0], out);
 	}
 	else if (IsA(ps, BitmapOrState))
 	{
@@ -532,7 +631,7 @@ hook_node(PlanState *node, CapRel *rel, List *sources, EstateHooks *eh)
 	h->nsources = list_length(sources);
 	h->sources = MemoryContextAllocZero(cap_cxt, sizeof(KeySource) * Max(h->nsources, 1));
 	foreach(lc, sources)
-		key_source(&h->sources[i++], lfirst(lc));
+		key_source(&h->sources[i++], lfirst(lc), ((ScanState *) node)->ss_currentRelation);
 	ExecSetExecProcNode(node, observe);
 	{
 		MemoryContext old = MemoryContextSwitchTo(GetMemoryChunkContext(eh));
@@ -552,11 +651,14 @@ instrument(PlanState *ps, void *context)
 	switch (nodeTag(ps))
 	{
 		case T_SeqScanState:
-		case T_SampleScanState:
 		case T_TidScanState:
 		case T_TidRangeScanState:
 		case T_IndexOnlyScanState:
 			note_rel(((ScanState *) ps)->ss_currentRelation, true);
+			break;
+		case T_SampleScanState:
+			note_rel(((ScanState *) ps)->ss_currentRelation, true);
+			refuse("The query samples a table (TABLESAMPLE), which returns other rows with no write");
 			break;
 		case T_IndexScanState:
 			{
@@ -584,6 +686,8 @@ instrument(PlanState *ps, void *context)
 		case T_CustomScanState:
 			if (((ScanState *) ps)->ss_currentRelation)
 				note_rel(((ScanState *) ps)->ss_currentRelation, true);
+			else
+				refuse("The query runs a custom scan, whose reads are not observed");
 			break;
 		case T_ModifyTableState:
 			refuse("A live query cannot write");
@@ -608,6 +712,7 @@ load_clock_oids(void)
 		"random", "random_normal", "setseed", "gen_random_uuid", "uuidv4", "uuidv7",
 		"nextval", "currval", "lastval", "setval", "txid_current", "pg_current_xact_id",
 		"txid_current_if_assigned", "pg_current_xact_id_if_assigned", "pg_sleep",
+		"pg_current_snapshot", "txid_current_snapshot", "pg_backend_pid",
 	};
 	MemoryContext old = MemoryContextSwitchTo(TopMemoryContext);
 	int			i;
@@ -674,6 +779,23 @@ check_plan(PlannedStmt *stmt)
 	pfree(text);
 }
 
+/* Every relation a plan depends on: DDL on any of them (a partition attached, a view replaced) reaches the query. */
+static void
+note_depends(PlannedStmt *stmt)
+{
+	ListCell   *lc;
+
+	foreach(lc, stmt->relationOids)
+	{
+		Oid			relid = lfirst_oid(lc);
+
+		if (list_length(cap_depends) >= MAX_DEPENDENCIES)
+			break;
+		if (!list_member_oid(cap_depends, relid))
+			cap_depends = lappend_oid(cap_depends, relid);
+	}
+}
+
 static void
 kyber_ExecutorStart(QueryDesc *queryDesc, int eflags)
 {
@@ -694,6 +816,7 @@ kyber_ExecutorStart(QueryDesc *queryDesc, int eflags)
 		eh->cb.arg = eh;
 		MemoryContextRegisterResetCallback(qcxt, &eh->cb);
 		old = MemoryContextSwitchTo(cap_cxt);
+		note_depends(queryDesc->plannedstmt);
 		instrument(queryDesc->planstate, eh);
 		MemoryContextSwitchTo(old);
 	}
@@ -704,6 +827,7 @@ kyber_capture_reset(void)
 {
 	capturing = false;
 	cap_rels = NIL;
+	cap_depends = NIL;
 	cap_refused = NULL;
 	key_buf = NULL;
 	if (cap_cxt)
@@ -757,12 +881,34 @@ append_bytes(StringInfo s, const char *tag, const char *value)
 	appendStringInfoChar(s, '\n');
 }
 
-/* The read set as the decoder reads it, and as JSON for the driver. */
+/*
+ * The read set as the decoder reads it, and as JSON for the driver. The read set opens with the
+ * snapshot the query ran in: the decoder reports every recent commit it does not show that wrote
+ * a table the query read, since a commit can be in the WAL before the read set and still not be
+ * visible to the query.
+ */
 void
 kyber_capture_end(StringInfo readset, StringInfo json)
 {
 	ListCell   *lc;
 	bool		first = true;
+
+	if (!capturing && cap_refused == NULL)
+	{
+		appendStringInfoString(json, "{\"relations\":[],\"refused\":\"No capture is active: kyber.capture_begin() starts one, in the same transaction\"}");
+		return;
+	}
+	{
+		Snapshot	snap = GetActiveSnapshot();
+		int			i;
+
+		appendStringInfo(readset, "S %u %u ", snap->xmin, snap->xmax);
+		for (i = 0; i < snap->xcnt; i++)
+			appendStringInfo(readset, i ? ",%u" : "%u", snap->xip[i]);
+		appendStringInfoChar(readset, '\n');
+	}
+	foreach(lc, cap_depends)
+		appendStringInfo(readset, "D %u\n", lfirst_oid(lc));
 
 	appendStringInfoString(json, "{\"relations\":[");
 	foreach(lc, cap_rels)
@@ -790,7 +936,7 @@ kyber_capture_end(StringInfo readset, StringInfo json)
 
 			appendStringInfo(readset, "R %u K ", rel->relid);
 			for (i = 0; i < rel->nkeyatts; i++)
-				appendStringInfo(readset, i ? ",%d" : "%d", rel->keyatts[i]);
+				appendStringInfo(readset, i ? ",%d:%u" : "%d:%u", rel->keyatts[i], rel->keytypes[i]);
 			appendStringInfoChar(readset, '\n');
 		}
 		{
@@ -805,9 +951,9 @@ kyber_capture_end(StringInfo readset, StringInfo json)
 				for (i = 0; i < range->nterms; i++)
 				{
 					Term	   *t = &range->terms[i];
-					char		tag[96];
+					char		tag[128];
 
-					snprintf(tag, sizeof(tag), "T %d %u %u %u %c", t->att, t->fn, t->coll, t->type, t->kind);
+					snprintf(tag, sizeof(tag), "T %d %u %u %u %u %c", t->att, t->coltype, t->fn, t->coll, t->type, t->kind);
 					append_bytes(readset, tag, t->value ? t->value : "");
 				}
 			}
@@ -833,7 +979,7 @@ kyber_capture_end(StringInfo readset, StringInfo json)
 bool
 kyber_capture_refused(void)
 {
-	return cap_refused != NULL;
+	return cap_refused != NULL || !capturing;
 }
 
 void
