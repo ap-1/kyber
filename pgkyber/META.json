@@ -1,0 +1,16 @@
+{
+  "name": "pgkyber",
+  "abstract": "Live queries: records what each query read, and matches every committed change against it",
+  "version": "0.1.0",
+  "maintainer": ["Colin McDonnell"],
+  "license": "mit",
+  "provides": {
+    "pgkyber": {
+      "abstract": "The observer and the logical decoding output plugin behind kyberpg's live queries",
+      "file": "sql/pgkyber--0.1.0.sql",
+      "version": "0.1.0"
+    }
+  },
+  "prereqs": { "runtime": { "requires": { "PostgreSQL": "14.0.0" } } },
+  "meta-spec": { "version": "1.0.0", "url": "https://pgxn.org/meta/spec.txt" }
+}

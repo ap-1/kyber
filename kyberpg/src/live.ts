@@ -100,6 +100,11 @@ export class LiveQuery<T> implements AsyncIterable<LiveEvent<T>> {
     return this.#sub?.value;
   }
 
+  /** How many times the statement has run: once for the snapshot, then once per rerun. */
+  get runs(): number {
+    return this.#sub?.runs ?? 0;
+  }
+
   [Symbol.asyncIterator](): AsyncIterator<LiveEvent<T>> {
     return this.#iterate("events");
   }
@@ -221,6 +226,7 @@ class Subscription<T> {
   since = 0;
   /** Transactions that reached this query and that no delivered state shows yet. */
   pending = new Set<bigint>();
+  runs = 0;
 
   constructor(id: number, statement: Statement<T>, options: LiveQueryOptions<T>, query: LiveQuery<T>) {
     this.id = id;
@@ -246,9 +252,15 @@ interface Run {
   fields: Field[];
   snapshot: Snapshot;
   relids: Set<number>;
+  /** Tables were added to the publication after the snapshot: commits between were not streamed. */
+  again?: boolean;
 }
 
-const STATS = `select coalesce(json_agg(json_build_array(s.relid::int8, s.seq_scan + coalesce(s.idx_scan, 0), c.relkind, c.relpersistence, n.nspname, c.relname)), '[]')::text
+/** A name as an SQL identifier. */
+const ident = (name: string) => `"${name.replace(/"/g, '""')}"`;
+
+const STATS = `select coalesce(json_agg(json_build_array(s.relid::int8, s.seq_scan + coalesce(s.idx_scan, 0), c.relkind, c.relpersistence, n.nspname, c.relname,
+    c.relreplident, exists (select 1 from pg_index i where i.indrelid = c.oid and (i.indisprimary or i.indisreplident)))), '[]')::text
   from pg_stat_xact_user_tables s join pg_class c on c.oid = s.relid join pg_namespace n on n.oid = c.relnamespace
   where s.seq_scan > 0 or s.idx_scan > 0`;
 
@@ -322,8 +334,22 @@ export class LiveManager {
       const feed = new Feed(mode, options, this.#publication, {
         commit: (c) => this.#onCommit(feed, c),
         lost: (e) => this.#onLost(feed, e),
+        refused: (id, reason) => {
+          const sub = this.#subs.get(id);
+          if (sub) this.#fail(sub, new LiveError(`pgkyber refused the live query's read set: ${reason}`));
+        },
       });
-      await feed.start();
+      try {
+        await feed.start();
+      } catch (e) {
+        const hint = (e as { hint?: string }).hint;
+        if (mode === "pgkyber" && /output_plugin_libraries/.test(`${(e as Error).message} ${(e as { detail?: string }).detail ?? ""}`))
+          throw new LiveError(
+            `The server does not let replication connections load pgkyber's output plugin. As a superuser: ALTER SYSTEM SET output_plugin_libraries = 'pgoutput', 'test_decoding', 'pgkyber'; SELECT pg_reload_conf(); (keeping any other library already listed)`,
+            { cause: e },
+          );
+        throw hint ? new LiveError(`${(e as Error).message} (${hint})`, { cause: e }) : e;
+      }
       this.#feed = feed;
       return feed;
     })();
@@ -335,16 +361,22 @@ export class LiveManager {
     }
   }
 
+  /**
+   * The publication pgoutput streams, created empty when missing: a live query adds the tables it
+   * reads. Never FOR ALL TABLES, which would make every UPDATE and DELETE fail on a table without
+   * a replica identity, the application's own included.
+   */
   async #ensurePublication(): Promise<void> {
     const c = await this.#pool.shared();
     const name = this.#publication;
     const r = await c.query("select 1 from pg_publication where pubname = $1", [name]);
     if (r.rows.length) return;
     try {
-      await c.query(`create publication "${name.replace(/"/g, '""')}" for all tables`);
+      await c.query(`create publication ${ident(name)}`);
     } catch (e) {
+      if ((e as { code?: string }).code === "42710") return; // created at the same moment by another client
       throw new LiveError(
-        `Live queries without the pgkyber extension read the publication "${name}", which does not exist, and this role cannot create it (${(e as Error).message}). Create it as a superuser: CREATE PUBLICATION "${name}" FOR ALL TABLES; or for the tables your live queries read: CREATE PUBLICATION "${name}" FOR TABLE …;`,
+        `Live queries without the pgkyber extension stream the publication "${name}", which does not exist, and this role cannot create it (${(e as Error).message}). Create it for the tables live queries read: CREATE PUBLICATION ${ident(name)} FOR TABLE …;`,
         { cause: e },
       );
     }
@@ -376,19 +408,36 @@ export class LiveManager {
     this.#schedule(sub);
   }
 
+  #fail(sub: Subscription<any>, e: unknown): void {
+    sub.status = "error";
+    sub.closed = true;
+    this.#subs.delete(sub.id);
+    sub.query.fail(e);
+  }
+
+  /** Streams lost in a row with nothing delivered between: past a few, the cause is not passing. */
+  #losses = 0;
+
   #onLost(feed: Feed, e: Error): void {
     if (feed !== this.#feed) return;
     this.#feed = undefined;
     this.#starting = undefined;
     if (this.#ended) return;
-    // Every query is read again on a new stream: nothing is missed, and what did not change
-    // produces no event.
+    if (++this.#losses > 5) {
+      for (const sub of [...this.#subs.values()]) this.#fail(sub, new LiveError(`The replication stream keeps failing: ${e.message}`, { cause: e }));
+      return;
+    }
+    // Every query is read again on a new stream, after a pause that grows with each loss: nothing
+    // is missed, and what did not change produces no event.
+    const pause = Math.min(5000, 100 * 2 ** this.#losses);
     for (const sub of this.#subs.values()) {
       sub.resync = true;
       sub.snapshot = undefined;
-      this.#schedule(sub);
+      sub.dirty = true;
     }
-    void e;
+    setTimeout(() => {
+      for (const sub of this.#subs.values()) this.#schedule(sub);
+    }, pause).unref();
   }
 
   #schedule(sub: Subscription<any>): void {
@@ -443,13 +492,11 @@ export class LiveManager {
         await new Promise((r) => setTimeout(r, 200));
         return;
       }
-      sub.status = "error";
-      sub.closed = true;
-      this.#subs.delete(sub.id);
-      sub.query.fail(e);
+      this.#fail(sub, e);
       return;
     }
     sub.running = false;
+    sub.runs++;
     if (sub.closed) return;
     if (feed !== this.#feed) {
       // The stream was replaced while this ran: its read set is registered on the old one.
@@ -475,19 +522,19 @@ export class LiveManager {
     // With pgkyber, a table the old read set did not name was not watched until the new read set
     // was registered: read again to be sure no commit to it slipped between.
     if (feed.plugin === "pgkyber" && sub.started) for (const r of run.relids) if (!before.has(r)) sub.dirty = true;
+    // pgoutput: a table just added to the publication was not streamed before; read again.
+    if (run.again) sub.dirty = true;
     for (const x of [...covered]) if (!visible(run.snapshot, x)) covered.delete(x), sub.pending.add(x);
 
     try {
       this.#deliver(sub, run, [...covered].map(String), sub.resync);
     } catch (e) {
-      sub.status = "error";
-      sub.closed = true;
-      this.#subs.delete(sub.id);
-      sub.query.fail(e);
+      this.#fail(sub, e);
       return;
     }
     sub.resync = false;
     sub.status = "live";
+    this.#losses = 0;
   }
 
   #deliver<T>(sub: Subscription<T>, run: Run, txids: string[], resynced: boolean): void {
@@ -545,25 +592,58 @@ export class LiveManager {
       if (c.status !== "I") await c.query("rollback").catch(() => {});
       throw failed;
     }
-    const counts = (json: string) => new Map((JSON.parse(json) as [number, number, string, string, string, string][]).map((r) => [r[0], r]));
+    type Stat = [relid: number, scans: number, relkind: string, persistence: string, schema: string, name: string, replident: string, keyed: boolean];
+    const counts = (json: string) => new Map((JSON.parse(json) as Stat[]).map((r) => [r[0], r]));
     const was = counts(h!.rows[0]![1]!);
     const now = counts(t!.rows[0]![0]!);
     const relids = new Set<number>();
+    let again = false;
     for (const [relid, row] of now) {
       if (row[1] <= (was.get(relid)?.[1] ?? 0)) continue;
-      const name = `"${row[4]}"."${row[5]}"`;
+      const name = `${ident(row[4])}.${ident(row[5])}`;
       if (row[3] !== "p") throw new LiveError(`The query reads ${name}, a ${row[3] === "u" ? "unlogged" : "temporary"} table, whose changes logical decoding does not report`);
       if (row[2] === "m") throw new LiveError(`The query reads ${name}, a materialized view, whose refreshes logical decoding does not report`);
       relids.add(relid);
-      if (!(await this.#isPublished(relid)))
-        throw new LiveError(`The query reads ${name}, which the publication "${this.#publication}" does not include: ALTER PUBLICATION "${this.#publication}" ADD TABLE ${name};`);
+      if (!(await this.#isPublished(relid))) {
+        if (row[6] === "n" || (row[6] === "d" && !row[7]))
+          throw new LiveError(
+            `The query reads ${name}, which has no replica identity, so a change to it cannot say which row it was, and publishing it would make its UPDATEs and DELETEs fail. Give it a primary key, or ALTER TABLE ${name} REPLICA IDENTITY FULL; or install the pgkyber extension, which watches such a table whole.`,
+          );
+        await this.#publish(relid, name);
+        again = true;
+      }
     }
-    return { rows: b!.rows, fields: b!.fields, snapshot: parseSnapshot(h!.rows[0]![0]!), relids };
+    return { rows: b!.rows, fields: b!.fields, snapshot: parseSnapshot(h!.rows[0]![0]!), relids, again };
+  }
+
+  /**
+   * Adds a table to the publication, then waits for every transaction that was running when it
+   * did to end: one of them may have written the table before the change, and its changes would
+   * be decoded as unpublished.
+   */
+  async #publish(relid: number, name: string): Promise<void> {
+    const c = await this.#pool.shared();
+    try {
+      await c.query(`alter publication ${ident(this.#publication)} add table ${name}`);
+    } catch (e) {
+      if ((e as { code?: string }).code !== "42710")
+        throw new LiveError(
+          `The query reads ${name}, which the publication "${this.#publication}" does not include, and this role cannot add it (${(e as Error).message}): ALTER PUBLICATION ${ident(this.#publication)} ADD TABLE ${name};`,
+          { cause: e },
+        );
+    }
+    const r = await c.query("select coalesce(array_agg(x)::text, '{}') from pg_snapshot_xip(pg_current_snapshot()) x");
+    const running = r.rows[0]![0]!;
+    for (let wait = 1; ; wait = Math.min(wait * 2, 100)) {
+      const left = await c.query("select count(*) from unnest($1::xid8[]) x where pg_xact_status(x) = 'in progress'", [running]);
+      if (left.rows[0]![0] === "0") break;
+      await new Promise((resolve) => setTimeout(resolve, wait));
+    }
+    this.#published.set(relid, true);
   }
 
   async #isPublished(relid: number): Promise<boolean> {
-    const known = this.#published.get(relid);
-    if (known) return true;
+    if (this.#published.get(relid)) return true;
     const c = await this.#pool.shared();
     const r = await c.query(
       `select 1 from pg_publication p where p.pubname = $1 and (p.puballtables or exists (
@@ -583,7 +663,9 @@ export class LiveManager {
    */
   async #capturePgkyber<T>(c: Connection, feed: Feed, sub: Subscription<T>): Promise<Run> {
     const s = sub.statement;
-    const provisional = sub.started && sub.relids.size ? JSON.stringify({ tables: [...sub.relids] }) : JSON.stringify({ all: true });
+    // The read set text pgkyber's plugin reads (pgkyber/src/pgkyber.h): every table the first time,
+    // then each table the last run read, whole.
+    const provisional = sub.started && sub.relids.size ? [...sub.relids].map((r) => `R ${r} C\n`).join("") : "A\n";
     const watch = c.query("select kyber.watch($1, $2, $3)", [feed.slot, String(sub.id), provisional]);
     const begin = c.query("begin isolation level repeatable read");
     const head = c.query("select pg_current_snapshot()::text, kyber.capture_begin()");

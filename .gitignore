@@ -7,3 +7,5 @@ pgkyber/*.bc
 pgkyber/results/
 pgkyber/regression.*
 pgkyber/log/
+test/results/
+test/regression.*

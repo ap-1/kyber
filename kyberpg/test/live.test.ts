@@ -137,6 +137,18 @@ for (const mode of modes) {
       }, (e) => e instanceof LiveError && /unlogged/.test(e.message));
     });
 
+    // pgkyber watches such a table whole (test/pgkyber.test.ts); without it, it is refused.
+    if (mode === "pgoutput") test("a table without a replica identity is refused, and left unpublished", async () => {
+      await sql.unsafe(`create table if not exists ${t}_nokey (k int, v text)`);
+      const live = sql.unsafe(`select * from ${t}_nokey`).live();
+      await assert.rejects(async () => {
+        for await (const _ of live) void _;
+      }, (e) => e instanceof LiveError && /no replica identity/.test(e.message));
+      // And it was not published, so its updates still work.
+      await sql.unsafe(`insert into ${t}_nokey values (1, 'a')`);
+      await sql.unsafe(`update ${t}_nokey set v = 'b'`);
+    });
+
     test("the oracle: under concurrent writes, every delivered state is the query's result, and the events reach it", async () => {
       await sql.unsafe(`truncate ${t}_todos`);
       const statements = [

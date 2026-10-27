@@ -1,0 +1,87 @@
+-- What the observer records for each shape of query. Oids vary, so they are blanked.
+CREATE TABLE items (id int PRIMARY KEY, owner text NOT NULL, at timestamptz NOT NULL, title text);
+CREATE INDEX ON items (owner, at);
+INSERT INTO items SELECT g, 'u' || (g % 10), timestamptz '2026-01-01 00:00+00' + g * interval '1 hour', 't' || g FROM generate_series(1, 500) g;
+CREATE TABLE notes (id int, body text);
+CREATE UNLOGGED TABLE scratch (id int);
+CREATE MATERIALIZED VIEW counts AS SELECT owner, count(*) FROM items GROUP BY owner;
+ANALYZE items;
+CREATE FUNCTION captured(q text) RETURNS text LANGUAGE plpgsql AS $$
+DECLARE r text;
+BEGIN
+  PERFORM kyber.capture_begin();
+  EXECUTE q;
+  r := kyber.capture_end(NULL, NULL);
+  RETURN regexp_replace(r, '"oid":[0-9]+', '"oid":_', 'g');
+END $$;
+-- A range on an index, and the keys of the rows returned.
+SELECT captured($$SELECT id FROM items WHERE owner = 'u3' AND at < '2026-01-05' ORDER BY at$$);
+                                              captured                                              
+----------------------------------------------------------------------------------------------------
+ {"relations":[{"oid":_,"name":"public.items","coarse":false,"ranges":1,"keys":11}],"refused":null}
+(1 row)
+
+-- A sequential scan: the whole table.
+SELECT captured($$SELECT count(*) FROM items$$);
+                                             captured                                             
+--------------------------------------------------------------------------------------------------
+ {"relations":[{"oid":_,"name":"public.items","coarse":true,"ranges":0,"keys":0}],"refused":null}
+(1 row)
+
+-- A table without a replica identity: the whole table, even through an index.
+SELECT captured($$SELECT * FROM notes$$);
+                                             captured                                             
+--------------------------------------------------------------------------------------------------
+ {"relations":[{"oid":_,"name":"public.notes","coarse":true,"ranges":0,"keys":0}],"refused":null}
+(1 row)
+
+-- Refused: the clock, a random value, a sequence, an unlogged table, a materialized view, a catalog.
+SELECT captured($$SELECT id FROM items WHERE at > now()$$);
+                                                                                               captured                                                                                               
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ {"relations":[{"oid":_,"name":"public.items","coarse":true,"ranges":0,"keys":0}],"refused":"The query calls now(), whose value changes with no write, so no commit can say when its result changes"}
+(1 row)
+
+SELECT captured($$SELECT id FROM items WHERE at > CURRENT_TIMESTAMP$$);
+                                                                                             captured                                                                                              
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ {"relations":[{"oid":_,"name":"public.items","coarse":true,"ranges":0,"keys":0}],"refused":"The query reads the clock (CURRENT_DATE, CURRENT_TIMESTAMP, LOCALTIME), which changes with no write"}
+(1 row)
+
+SELECT captured($$SELECT random()$$);
+                                                                captured                                                                
+----------------------------------------------------------------------------------------------------------------------------------------
+ {"relations":[],"refused":"The query calls random(), whose value changes with no write, so no commit can say when its result changes"}
+(1 row)
+
+SELECT captured($$SELECT * FROM scratch$$);
+                                                                                             captured                                                                                              
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ {"relations":[{"oid":_,"name":"public.scratch","coarse":true,"ranges":0,"keys":0}],"refused":"The query reads public.scratch, an unlogged table, whose changes logical decoding does not report"}
+(1 row)
+
+SELECT captured($$SELECT * FROM counts$$);
+                                                                                              captured                                                                                               
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ {"relations":[{"oid":_,"name":"public.counts","coarse":true,"ranges":0,"keys":0}],"refused":"The query reads public.counts, a materialized view, whose refreshes logical decoding does not report"}
+(1 row)
+
+SELECT captured($$SELECT count(*) FROM pg_class$$);
+                                                                                                  captured                                                                                                   
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ {"relations":[{"oid":_,"name":"pg_catalog.pg_class","coarse":true,"ranges":0,"keys":0}],"refused":"The query reads the system catalog pg_catalog.pg_class, whose changes logical decoding does not report"}
+(1 row)
+
+-- After a capture, an ordinary query records nothing.
+SELECT count(*) FROM items WHERE owner = 'u1';
+ count 
+-------
+    50
+(1 row)
+
+SELECT kyber.capture_end(NULL, NULL);
+           capture_end           
+---------------------------------
+ {"relations":[],"refused":null}
+(1 row)
+

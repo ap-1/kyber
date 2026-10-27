@@ -27,6 +27,8 @@ export interface FeedEvents {
   commit(c: Commit): void;
   /** The stream ended: every subscription must be read again. */
   lost(e: Error): void;
+  /** pgkyber refused a subscription's read set. */
+  refused(sub: number, reason: string): void;
 }
 
 /** Microseconds between the Unix epoch and Postgres's, 2000-01-01. */
@@ -63,6 +65,16 @@ export class Feed {
   async start(): Promise<void> {
     const conn = new Connection({ ...this.#options, params: { ...this.#options.params, replication: "database" } });
     await conn.connect();
+    try {
+      await this.#begin(conn);
+    } catch (e) {
+      this.#stopped = true;
+      await conn.close();
+      throw e;
+    }
+  }
+
+  async #begin(conn: Connection): Promise<void> {
     this.#conn = conn;
     conn.onClose((e) => {
       if (this.#timer) clearInterval(this.#timer);
@@ -144,10 +156,15 @@ export class Feed {
 
   /**
    * pgkyber's output, one line per committed transaction that reached a subscription:
-   * `H <xid> <end lsn> <sub>,<sub>…`.
+   * `H <xid> <end lsn> <sub>,<sub>…`; and `X <sub> <reason>` for a read set it refused.
    */
   #pgkyber(payload: Uint8Array): void {
     const line = new TextDecoder().decode(payload);
+    if (line.startsWith("X ")) {
+      const space = line.indexOf(" ", 2);
+      this.#events.refused(Number(line.slice(2, space)), line.slice(space + 1));
+      return;
+    }
     if (!line.startsWith("H ")) return;
     const [, xid, lsn, subs] = line.split(" ");
     const end = parseLsn(lsn!);
