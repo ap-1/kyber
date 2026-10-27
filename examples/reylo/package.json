@@ -1,0 +1,28 @@
+{
+  "name": "kyber-example-reylo",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "scripts": {
+    "setup": "node --env-file-if-exists=.env setup.ts",
+    "typecheck": "tsc --noEmit --runExternalCode",
+    "start": "node --env-file-if-exists=.env --import reylo/register src/main.ts",
+    "test": "node --env-file-if-exists=.env --import reylo/register --test"
+  },
+  "dependencies": {
+    "kyberpg": "link:../../kyberpg",
+    "reylo": "link:../../../reylo/.frizz/worktrees/standard-query/dist/reylo"
+  },
+  "devDependencies": {
+    "@reylosql/postgres": "link:../../../reylo/.frizz/worktrees/standard-query/dist/postgres",
+    "@types/node": "^26.6.1",
+    "typescript": "7.1.0-beta"
+  },
+  "devEngines": {
+    "packageManager": {
+      "name": "nub",
+      "version": "^0.9.6",
+      "onFail": "ignore"
+    }
+  }
+}

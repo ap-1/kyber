@@ -1,0 +1,20 @@
+{
+  "compilerOptions": {
+    "target": "esnext",
+    "module": "nodenext",
+    "lib": ["esnext", "esnext.disposable"],
+    "types": ["node"],
+    "strict": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "allowImportingTsExtensions": true
+  },
+  "contentMappers": [
+    {
+      "package": "reylo",
+      "extensions": [".sql", ".reylo.yaml", ".reylo.yml"]
+    }
+  ],
+  "include": ["src", "setup.ts"],
+  "exclude": ["node_modules"]
+}

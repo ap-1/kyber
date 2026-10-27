@@ -44,6 +44,8 @@ export class Feed {
   #received = 0n; // the end of the last message read
   #flushed = 0n; // the end of the last commit handled
   #timer: NodeJS.Timeout | undefined;
+  #reported = 0n; // the position the last status update confirmed
+  #replying = false;
   #stopped = false;
   // pgoutput: the transaction being read
   #xid = 0;
@@ -55,6 +57,9 @@ export class Feed {
     this.#publication = publication;
     this.#events = events;
   }
+
+  /** The bytes of the stream's messages read so far: what the server sent this client. */
+  bytes = 0;
 
   /** How far the stream has been read. */
   get position(): bigint {
@@ -93,6 +98,7 @@ export class Feed {
   }
 
   #onCopy(data: Uint8Array): void {
+    this.bytes += data.length + 5;
     const r = new BodyReader(data);
     const kind = r.byte();
     if (kind === 0x6b /* k: keepalive */) {
@@ -102,7 +108,16 @@ export class Feed {
       // Nothing is pending at a keepalive, so everything up to its position is handled.
       if (end > this.#received) this.#received = end;
       if (this.#flushed < end && this.#idle) this.#flushed = end;
+      // The server pings until it hears how far the client got, at every pause in the WAL: one
+      // reply, soon, after a burst of them, stops the pinging.
       if (reply) this.#status(false);
+      else if (this.#flushed > this.#reported && !this.#replying) {
+        this.#replying = true;
+        setTimeout(() => {
+          this.#replying = false;
+          this.#status(false);
+        }, 10).unref();
+      }
       return;
     }
     if (kind !== 0x77 /* w: XLogData */) return;
@@ -177,6 +192,7 @@ export class Feed {
     const now = BigInt(Date.now()) * 1000n - PG_EPOCH_US;
     const w = new Writer();
     w.byte(0x72).int64(this.#received).int64(this.#flushed).int64(this.#flushed).int64(now).byte(reply ? 1 : 0);
+    this.#reported = this.#flushed;
     this.#conn?.copyData(w.flush());
   }
 
