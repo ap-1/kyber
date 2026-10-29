@@ -51,6 +51,14 @@ extern void kyber_capture_end(StringInfo readset, StringInfo json);
 extern void kyber_capture_reset(void);
 extern bool kyber_capture_refused(void);
 
+/* decoder.c, for the worker */
+struct LogicalDecodingContext;
+extern void kyber_decoder_set(struct LogicalDecodingContext *ctx, int64 id, const char *readset, Size size);
+extern void kyber_decoder_drop(struct LogicalDecodingContext *ctx, int64 id);
+
+/* worker.c */
+extern void kyber_worker_init(void);
+
 /* a row key, one length-prefixed column at a time, each its binary form in hex (observer.c) */
 extern void kyber_append_key_part(StringInfo key, const char *hex);
 

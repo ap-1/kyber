@@ -1,6 +1,6 @@
 # pgkyber
 
-A Postgres extension for live queries: it records what each live query read, and matches every committed change against it inside the server, so only the commits that change a result leave it. `kyberpg` uses it when the database has it; without it, `kyberpg` falls back to Postgres's own logical decoding at table level.
+A Postgres extension for live queries: it records what each live query read, and matches every committed change against it inside the server. Preloaded, it also reruns live queries inside Postgres, as each subscriber's role, and only the rows that change leave it. `kyberpg` uses the best of these the database allows; without the extension, it falls back to Postgres's own logical decoding at table level.
 
 ## Install
 
@@ -16,12 +16,19 @@ ALTER SYSTEM SET output_plugin_libraries = 'pgoutput', 'test_decoding', 'pgkyber
 SELECT pg_reload_conf();
 ```
 
-No `shared_preload_libraries` and no restart: the observer's hooks load in a backend when it first calls the extension, and the output plugin loads in the walsender that streams it.
+That is enough for the observer and the filter: the hooks load in a backend when it first calls the extension, and the output plugin loads in the walsender that streams it. To rerun live queries inside the server, preload it too, which needs a restart:
+
+```sql
+ALTER SYSTEM SET shared_preload_libraries = 'pgkyber';   -- keeping any other library already listed
+```
+
+Each database with live queries then runs one background worker, so `max_worker_processes` needs one for each.
 
 ## What it does
 
 - **The observer** (`src/observer.c`). Between `kyber.capture_begin()` and `kyber.capture_end(slot, sub)`, every plan the backend starts is walked. An index or bitmap heap scan records the range of its scan keys each time they change, as terms that apply the index operator's own function to the column (so any type an index orders: text with its collation, uuid, timestamptz), and the replica identity key of each row it returns. Any other scan records the whole table. Parallel plans and index-only scans are turned off for the capture. The clock, `random()`, sequences, catalogs, unlogged and temporary tables, materialized views, foreign tables and writes are refused, with the reason in the capture's JSON.
-- **The output plugin** (`src/decoder.c`), named `pgkyber`. A read set arrives as a non-transactional logical decoding message, written by `capture_end` or `kyber.watch`, and is applied at its place in the WAL. Each change is matched inside the server: a new row in a range, an old row in one under `REPLICA IDENTITY FULL`, or the key of a row a scan returned. One line goes out per commit that reached a subscription, `H <xid> <lsn> <sub>,<sub>`. Only the slot's own role registers read sets on it; another's are refused with `X <sub> <reason>`.
+- **The worker** (`src/worker.c`), with the extension preloaded. One per database, started by the first `kyber.subscribe`: it holds the database's one logical slot, decodes the WAL itself through the same matcher, reruns the subscriptions a commit reaches in one `REPEATABLE READ` transaction with a subtransaction per subscription (its role, its settings, the observer), compares each result with the last, and writes the edits to an unlogged outbox that `kyber.next` reads. Leases and acknowledgements live in shared memory.
+- **The output plugin** (`src/decoder.c`), named `pgkyber`. A read set arrives as a non-transactional logical decoding message, written by `capture_end` or `kyber.watch`, and is applied at its place in the WAL. Each change is matched inside the server: a new row in a range, an old row in one under `REPLICA IDENTITY FULL`, or the key of a row a scan returned. One line goes out per commit that reached a subscription, `H <xid> <lsn> <sub>,<sub>`. Only the slot's own login role registers read sets on it; another role's are ignored, and a malformed one is answered `X <sub> <reason>` and watches everything.
 
 | Function | What it does |
 | --- | --- |
@@ -30,6 +37,10 @@ No `shared_preload_libraries` and no restart: the observer's hooks load in a bac
 | `kyber.capture_reset()` | Forgets a capture, as after an error |
 | `kyber.watch(slot, sub, readset)` | Registers a read set given as text, such as a provisional one |
 | `kyber.unwatch(slot, sub)` | Forgets a subscription |
+| `kyber.subscribe(channel, query, params, settings, as_role) → (id, epoch)` | Preloaded: makes a query live inside the server, as the caller or a role it may `SET ROLE` to, with settings (`{name, value, …}`); its results go to the channel |
+| `kyber.next(channel, after, wait_ms, epoch) → setof (seq, sub, body)` | The channel's results after `after`, waiting up to `wait_ms`; acknowledges everything up to `after`. A body is the first result (`cols`, `rows`), a change (`edits`), or an `error`; with `txids` |
+| `kyber.unsubscribe(id)` | Ends a subscription |
+| `kyber.server() → text` | Whether the extension is preloaded here, and its worker for this database |
 | `kyber.version() → text` | The extension's version |
 
 The read set's text is documented in `src/pgkyber.h`; the protocol around it in [../docs/design.md](../docs/design.md).

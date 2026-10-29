@@ -1,6 +1,6 @@
 # pgkyber, built with PGXS: make PG_CONFIG=/path/to/pg_config && make install PG_CONFIG=…
 MODULE_big = pgkyber
-OBJS = src/pgkyber.o src/observer.o src/decoder.o
+OBJS = src/pgkyber.o src/observer.o src/decoder.o src/worker.o
 EXTENSION = pgkyber
 DATA = sql/pgkyber--0.1.0.sql
 PG_CPPFLAGS = -Isrc

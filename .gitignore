@@ -9,3 +9,4 @@ pgkyber/regression.*
 pgkyber/log/
 test/results/
 test/regression.*
+.DS_Store

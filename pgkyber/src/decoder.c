@@ -540,7 +540,7 @@ apply_message(LogicalDecodingContext *ctx, State *st, const char *message, Size 
 	next_line(&p, end, subtext, sizeof(subtext));
 	id = strtoll(subtext, NULL, 10);
 
-	/* Only the slot's own role registers read sets on it; another role's are ignored. */
+	/* Only the slot's own login role registers read sets on it; another role's are ignored. */
 	if ((Oid) strtoul(role, NULL, 10) != st->role)
 	{
 		elog(DEBUG1, "pgkyber: ignored a read set for slot %s written by another role", st->slot);
@@ -592,6 +592,49 @@ has_receive(Oid type)
 	ok = ((Form_pg_type) GETSTRUCT(tp))->typtype != TYPTYPE_PSEUDO && OidIsValid(((Form_pg_type) GETSTRUCT(tp))->typreceive);
 	ReleaseSysCache(tp);
 	return ok;
+}
+
+/*
+ * Registers a read set directly, for the worker that runs decoding in its own process: no message
+ * goes through the WAL, since the worker registers between the records it decodes. Hits it
+ * reports (recent commits its snapshot does not show) go through the context's writer.
+ */
+void
+kyber_decoder_set(LogicalDecodingContext *ctx, int64 id, const char *readset, Size size)
+{
+	State	   *st = ctx->output_plugin_private;
+	MemoryContext cxt = AllocSetContextCreate(st->cxt, "pgkyber subscription", ALLOCSET_SMALL_SIZES);
+	MemoryContext old = MemoryContextSwitchTo(cxt);
+	DSub	   *sub = palloc0(sizeof(DSub));
+	SubEntry   *e;
+	Snap		snap = {0};
+	bool		accept = ctx->accept_writes;
+
+	drop_sub(st, id);
+	sub->id = id;
+	sub->cxt = cxt;
+	sub->hit_xid = InvalidTransactionId;
+	if (parse_readset(sub, &snap, readset, readset + size))
+		sub->all = true;
+	MemoryContextSwitchTo(old);
+	e = hash_search(st->subs, &id, HASH_ENTER, NULL);
+	e->sub = sub;
+	rebuild_index(st);
+	if (snap.present)
+	{
+		ctx->accept_writes = true;
+		report_recent(ctx, st, sub, &snap);
+		ctx->accept_writes = accept;
+	}
+}
+
+void
+kyber_decoder_drop(LogicalDecodingContext *ctx, int64 id)
+{
+	State	   *st = ctx->output_plugin_private;
+
+	drop_sub(st, id);
+	rebuild_index(st);
 }
 
 /* A term's value, read at first use, inside a replayed transaction, where the catalog can be read. */
@@ -871,7 +914,7 @@ kyber_startup(LogicalDecodingContext *ctx, OutputPluginOptions *opt, bool is_ini
 	ctl.entrysize = sizeof(SubEntry);
 	ctl.hcxt = st->cxt;
 	st->subs = hash_create("pgkyber subscriptions", 64, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
-	st->role = GetUserId();
+	st->role = GetSessionUserId();
 	st->slot = pstrdup(NameStr(MyReplicationSlot->data.name));
 	st->key = makeStringInfo();
 	st->recent = MemoryContextAllocZero(st->cxt, sizeof(Recent) * RECENT);

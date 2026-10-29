@@ -9,7 +9,7 @@ import { apply, Reader, replacer, sleep } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const rounds = Number(process.env.KYBER_ORACLE ?? 0);
-const modes: ("pgoutput" | "pgkyber")[] = ["pgoutput", ...(process.env.KYBER_TEST_PGKYBER ? (["pgkyber"] as const) : [])];
+const modes: ("pgoutput" | "pgkyber" | "server")[] = ["pgoutput", ...(process.env.KYBER_TEST_PGKYBER ? (["pgkyber"] as const) : []), ...(process.env.KYBER_TEST_SERVER ? (["server"] as const) : [])];
 const skip = !url ? "KYBER_TEST_PG names no test database" : !rounds ? "KYBER_ORACLE is not set" : false;
 
 for (const mode of modes) {

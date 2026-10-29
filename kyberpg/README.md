@@ -43,12 +43,19 @@ await live.close();                                // or break out of the loop, 
 
 A result that is a list gets row events, each index into the list as the events before it left it: `added` (`index`, `row`), `removed` (`index`, `row`), `changed` (`from`, `index`, `row`, `previous`), a row that changed in place or moved. Rows are matched by `key` when given, else by their whole content, so an unkeyed row that changes is removed and added. Any other result (an object, `null`, a count) gets `snapshot` and `changed` with its `value`. Each batch names the transactions it is the first to show (`txids`, as `pg_current_xact_id()::text` prints them).
 
-How it learns of changes, set with `live: { mode }`:
+Where it reruns, set with `live: { mode }`; `auto`, the default, picks the first the database allows:
 
-- `pgkyber`, chosen by `auto` where the database has the extension: the server matches each commit against the ranges and rows the query read, and only commits that change the result come back.
+- `server`, where pgkyber is preloaded: the extension's worker reruns each live query inside Postgres and sends only the edits of each changed result. The client opens no replication connection: one `kyber.subscribe` per query, and one connection waiting in `kyber.next`.
+- `pgkyber`, where the extension is installed: the server matches each commit against the ranges and rows the query read, and only commits that change the result come back.
 - `pgoutput`, everywhere else: Postgres's own logical decoding of the tables the query read, through the publication `kyber` (`live: { publication }`), which kyberpg creates empty and adds tables to as live queries read them. It needs `wal_level = logical` and a role with `REPLICATION`. A table without a replica identity is refused, since publishing it would make its `UPDATE`s and `DELETE`s fail.
 
-Either way each kyberpg client holds one replication connection, on a temporary slot that ends with it, opened at the first live query and closed after the last. `live: { url }` sends it somewhere else than the queries, such as a direct URL when the queries go through a pooler, which does not carry replication.
+Without the preload, each kyberpg client holds one replication connection, on a temporary slot that ends with it, opened at the first live query and closed after the last. `live: { url }` sends it somewhere else than the queries, such as a direct URL when the queries go through a pooler, which does not carry replication.
+
+`as` runs a live query as someone else, every time it runs: a role this client's own may `SET ROLE` to, and settings for it, so that row-level security filters it as that subscriber's own query. A gateway subscribing for its users is the case:
+
+```ts
+sql.live(listTodos, { owner }, { as: { role: "authenticated", settings: { "request.jwt.claims": JSON.stringify(claims) } } });
+```
 
 A live query refuses what no commit can report, with the reason: the clock (`now()`, `CURRENT_TIMESTAMP`), `random()`, sequences, system catalogs, unlogged and temporary tables, materialized views, foreign tables.
 
@@ -58,5 +65,7 @@ A live query refuses what no commit can report, with the reason: the clock (`now
 ../scripts/cluster.sh start /opt/homebrew/opt/postgresql@18/bin 56410
 KYBER_TEST_PG=postgres://postgres@127.0.0.1:56410/postgres nub run test                         # the driver, and live queries over pgoutput
 KYBER_TEST_PG=… KYBER_TEST_PGKYBER=1 nub run test                                                # and over pgkyber, created in that database
+KYBER_TEST_PG=… KYBER_TEST_PGKYBER=1 KYBER_TEST_SERVER=1 nub run test                            # and inside the server, pgkyber preloaded
+KYBER_ORACLE=20 KYBER_TEST_PG=… nub run test                                                     # the oracle, 20 rounds, in every mode set above
 node bench/bytes.ts                                                                              # what each mode sends (KYBER_BENCH_PG, KYBER_BENCH_WIDTH)
 ```

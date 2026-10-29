@@ -10,7 +10,8 @@
 // - A rerun runs the statement again in a REPEATABLE READ transaction, with the snapshot it saw.
 //   A commit that snapshot already shows is skipped, one it does not show marks the query dirty
 //   again: so no commit is missed between a rerun and the next, and none counts twice.
-import type { Connection, ConnectionOptions } from "./connection.ts";
+import { randomBytes } from "node:crypto";
+import { Connection, type ConnectionOptions } from "./connection.ts";
 import { diff } from "./diff.ts";
 import type { LiveSettings } from "./options.ts";
 import type { Pool } from "./pool.ts";
@@ -56,6 +57,12 @@ export type LiveStatus = "connecting" | "live" | "closed" | "error";
 export interface LiveQueryOptions<T> {
   /** What identifies a row of a list, so a row that changed in place is `changed` rather than removed and added. */
   key?: (row: RowOf<T>) => unknown;
+  /**
+   * Whom the query runs as, every time it runs: a role this client's own may SET ROLE to, and
+   * settings for it (`{ "request.jwt.claims": … }`), so that row-level security filters it as
+   * that subscriber's own query.
+   */
+  as?: { role?: string; settings?: Record<string, string> };
   /** Ends the live query when aborted. */
   signal?: AbortSignal;
 }
@@ -264,6 +271,14 @@ interface Run {
 /** A name as an SQL identifier. */
 const ident = (name: string) => `"${name.replace(/"/g, '""')}"`;
 
+/** In a run's transaction, the subscriber's role and settings, local to it; one statement, pipelined. */
+function asSubscriber(c: Connection, sub: Subscription<any>): Promise<unknown> {
+  const as = sub.options.as;
+  const pairs = [...(as?.role !== undefined ? [["role", as.role]] : []), ...Object.entries(as?.settings ?? {})];
+  if (pairs.length === 0) return Promise.resolve();
+  return c.query("select set_config(n, v, true) from unnest($1::text[], $2::text[]) as s(n, v)", [encode(pairs.map((p) => p[0])), encode(pairs.map((p) => p[1]))]);
+}
+
 /** Recent commits kept for the runs to check: more than any run's window of commits not yet visible. */
 const LOG_SIZE = 10_000;
 const PUBLISH_WAIT_MS = 10_000;
@@ -309,14 +324,59 @@ export class LiveManager {
   open<T>(statement: Statement<T>, options: LiveQueryOptions<T>, query: LiveQuery<T>): Subscription<T> {
     const sub = new Subscription(this.#nextId++, statement, options, query);
     this.#subs.set(sub.id, sub);
-    this.#schedule(sub);
+    void this.#mode().then(
+      (mode) => (mode === "server" ? this.#server!.subscribe(sub) : this.#schedule(sub)),
+      (e) => this.#fail(sub, e),
+    );
     return sub;
+  }
+
+  #resolvedMode: Promise<"server" | "pgkyber" | "pgoutput"> | undefined;
+  #server: Server | undefined;
+
+  /**
+   * How this client's live queries run: inside the server where pgkyber is preloaded, else over a
+   * replication stream of its own, matched by pgkyber's plugin where the extension is installed,
+   * else by pgoutput.
+   */
+  #mode(): Promise<"server" | "pgkyber" | "pgoutput"> {
+    this.#resolvedMode ??= (async () => {
+      const wanted = this.#settings.mode ?? "auto";
+      if (wanted === "pgkyber" || wanted === "pgoutput") return wanted;
+      const c = await this.#pool.shared();
+      const installed = (await c.query("select 1 from pg_extension where extname = 'pgkyber'")).rows.length > 0;
+      const preloaded = installed && (await c.query("select kyber.server()")).rows[0]![0] !== null;
+      if (wanted === "server" && !preloaded)
+        throw new LiveError("Live queries inside the server need the pgkyber extension, preloaded: shared_preload_libraries = 'pgkyber', a restart, then CREATE EXTENSION pgkyber");
+      const mode = preloaded ? "server" : installed ? "pgkyber" : "pgoutput";
+      if (mode === "server") this.#server = new Server(this.#pool, this.#connection, (sub, e) => this.#fail(sub, e), (sub, run, txids, resynced) => this.#serverDeliver(sub, run, txids, resynced));
+      return mode;
+    })();
+    this.#resolvedMode.catch(() => (this.#resolvedMode = undefined));
+    return this.#resolvedMode;
+  }
+
+  #serverDeliver(sub: Subscription<any>, run: Run, txids: string[], resynced: boolean): void {
+    if (sub.closed) return;
+    try {
+      this.#deliver(sub, run, txids, resynced);
+    } catch (e) {
+      this.#fail(sub, e);
+      return;
+    }
+    sub.runs++;
+    sub.status = "live";
   }
 
   async close(sub: Subscription<any>): Promise<void> {
     sub.closed = true;
     sub.status = "closed";
     this.#subs.delete(sub.id);
+    if (this.#server) {
+      await this.#server.unsubscribe(sub);
+      if (this.#subs.size === 0) await this.#server.stop();
+      return;
+    }
     await this.#unwatch(sub);
     if (this.#subs.size === 0 && this.#feed) {
       // The last live query is gone: drop the stream, and its slot with it.
@@ -339,12 +399,8 @@ export class LiveManager {
   async #ensureFeed(): Promise<Feed> {
     if (this.#feed) return this.#feed;
     this.#starting ??= (async () => {
-      let mode = this.#settings.mode ?? "auto";
-      if (mode === "auto") {
-        const c = await this.#pool.shared();
-        const r = await c.query("select 1 from pg_extension where extname = 'pgkyber'");
-        mode = r.rows.length ? "pgkyber" : "pgoutput";
-      }
+      const mode = await this.#mode();
+      if (mode === "server") throw new LiveError("Live queries inside the server open no replication stream");
       if (mode === "pgoutput") await this.#ensurePublication();
       const options = this.#settings.url ? (await import("./options.ts")).resolve(this.#settings.url, {}) : this.#connection;
       const feed = new Feed(mode, options, this.#publication, {
@@ -444,7 +500,8 @@ export class LiveManager {
     sub.closed = true;
     this.#subs.delete(sub.id);
     sub.query.fail(e);
-    void this.#unwatch(sub);
+    if (this.#server) void this.#server.unsubscribe(sub);
+    else void this.#unwatch(sub);
   }
 
   /** Streams lost in a row with nothing delivered between: past a few, the cause is not passing. */
@@ -624,13 +681,14 @@ export class LiveManager {
     const begin = c.query("begin isolation level repeatable read read only");
     // A parallel worker's scans count in its own statistics, not this backend's.
     const serial = c.query("set local max_parallel_workers_per_gather = 0");
+    const as = asSubscriber(c, sub);
     const head = c.query(`select pg_current_snapshot()::text, (${STATS})`);
     const body = c.query(s.text, s.params);
     const tail = c.query(STATS);
     const end = c.query("commit");
     let failed: unknown;
     const settle = async <R>(p: Promise<R>) => p.catch((e) => ((failed ??= e), undefined));
-    const [, , h, b, t] = await Promise.all([settle(begin), settle(serial), settle(head), settle(body), settle(tail), settle(end)]);
+    const [, , , h, b, t] = await Promise.all([settle(begin), settle(serial), settle(as), settle(head), settle(body), settle(tail), settle(end)]);
     if (failed !== undefined) {
       if (c.status !== "I") await c.query("rollback").catch(() => {});
       throw failed;
@@ -727,7 +785,12 @@ export class LiveManager {
    */
   async #explain<T>(c: Connection, sub: Subscription<T>): Promise<void> {
     const s = sub.statement;
-    const r = await c.query(`explain (verbose, format json) ${s.text}`, s.params);
+    const begin = c.query("begin");
+    const as = asSubscriber(c, sub);
+    const explained = c.query(`explain (verbose, format json) ${s.text}`, s.params);
+    const end = c.query("commit");
+    await Promise.all([begin, as, explained.catch(() => {}), end.catch(() => {})]);
+    const r = await explained;
     const plan = JSON.parse(r.rows.map((row) => row[0]).join("\n")) as unknown;
     const relations = new Map<string, [string, string]>();
     let reason: string | undefined;
@@ -778,13 +841,14 @@ export class LiveManager {
     const provisional = sub.started && sub.relids.size ? [...sub.relids].map((r) => `R ${r} C\n`).join("") : "A\n";
     const watch = c.query("select kyber.watch($1, $2, $3)", [feed.slot, String(sub.id), provisional]);
     const begin = c.query("begin isolation level repeatable read read only");
+    const as = asSubscriber(c, sub);
     const head = c.query("select pg_current_snapshot()::text, kyber.capture_begin()");
     const body = c.query(s.text, s.params);
     const tail = c.query("select kyber.capture_end($1, $2)", [feed.slot, String(sub.id)]);
     const end = c.query("commit");
     let failed: unknown;
     const settle = async <R>(p: Promise<R>) => p.catch((e) => ((failed ??= e), undefined));
-    const [, , h, b, t] = await Promise.all([settle(watch), settle(begin), settle(head), settle(body), settle(tail), settle(end)]);
+    const [, , , h, b, t] = await Promise.all([settle(watch), settle(begin), settle(as), settle(head), settle(body), settle(tail), settle(end)]);
     if (failed !== undefined) {
       if (c.status !== "I") await c.query("rollback").catch(() => {});
       await c.query("select kyber.capture_reset()").catch(() => {});
@@ -810,5 +874,137 @@ export class LiveManager {
     const f = this.#feed;
     this.#feed = undefined;
     await f?.stop();
+    await this.#server?.stop();
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+
+/**
+ * Live queries rerun inside the server, by pgkyber's worker (shared_preload_libraries): each is one
+ * kyber.subscribe(), and one connection waits in kyber.next() for every result's edits, which are
+ * applied to the rows the client holds. The client opens no replication stream.
+ */
+class Server {
+  readonly #pool: Pool;
+  readonly #options: ConnectionOptions;
+  readonly #fail: (sub: Subscription<any>, e: unknown) => void;
+  readonly #deliver: (sub: Subscription<any>, run: Run, txids: string[], resynced: boolean) => void;
+  /** This client's channel: a random 63-bit number its results are written under. */
+  readonly channel = (BigInt.asUintN(63, BigInt(`0x${randomBytes(8).toString("hex")}`)) || 1n).toString();
+  #epoch = "0";
+  #after = "0";
+  #byId = new Map<string, Subscription<any>>();
+  #ids = new Map<Subscription<any>, string>();
+  #rows = new Map<Subscription<any>, { rows: (string | null)[][]; fields: Field[] }>();
+  #listening: Promise<void> | undefined;
+  #conn: Connection | undefined;
+  #stopped = false;
+
+  constructor(pool: Pool, options: ConnectionOptions, fail: (sub: Subscription<any>, e: unknown) => void, deliver: (sub: Subscription<any>, run: Run, txids: string[], resynced: boolean) => void) {
+    this.#pool = pool;
+    this.#options = options;
+    this.#fail = fail;
+    this.#deliver = deliver;
+  }
+
+  async subscribe(sub: Subscription<any>): Promise<void> {
+    this.#stopped = false;
+    try {
+      const c = await this.#pool.shared();
+      // The worker reads timestamps in this client's zone, so their text is what a query here returns.
+      const settings = ["TimeZone", c.parameters.TimeZone ?? "UTC", ...Object.entries(sub.options.as?.settings ?? {}).flat()];
+      const r = await c.query("select id::text, epoch::text from kyber.subscribe($1, $2, $3::text[], $4::text[], $5::regrole)", [
+        this.channel,
+        sub.statement.text,
+        encode([...sub.statement.params]),
+        encode(settings),
+        sub.options.as?.role ?? null,
+      ]);
+      const [id, epoch] = r.rows[0] as [string, string];
+      this.#byId.set(id, sub);
+      this.#ids.set(sub, id);
+      if (epoch !== this.#epoch) this.#epoch = epoch;
+      this.#listening ??= this.#listen();
+    } catch (e) {
+      this.#fail(sub, e);
+    }
+  }
+
+  async unsubscribe(sub: Subscription<any>): Promise<void> {
+    const id = this.#ids.get(sub);
+    if (id === undefined) return;
+    this.#ids.delete(sub);
+    this.#byId.delete(id);
+    this.#rows.delete(sub);
+    const c = await this.#pool.shared().catch(() => undefined);
+    await c?.query("select kyber.unsubscribe($1)", [id]).catch(() => {});
+  }
+
+  async #listen(): Promise<void> {
+    while (!this.#stopped) {
+      try {
+        this.#conn ??= await new Connection({ ...this.#options, params: { ...this.#options.params, application_name: "kyberpg live" } }).connect();
+        const r = await this.#conn.query("select seq::text, sub::text, body from kyber.next($1, $2, $3, $4)", [this.channel, this.#after, "5000", this.#epoch]);
+        for (const [seq, id, body] of r.rows as [string, string, string][]) this.#receive(seq, id, JSON.parse(body));
+      } catch (e) {
+        if (this.#stopped) break;
+        this.#conn?.close().catch(() => {});
+        this.#conn = undefined;
+        await new Promise((resolve) => setTimeout(resolve, 200));
+      }
+    }
+    this.#listening = undefined;
+  }
+
+  #receive(seq: string, id: string, body: Record<string, unknown>): void {
+    if (BigInt(seq) > BigInt(this.#after)) this.#after = seq;
+    if (id === "0") {
+      // The worker restarted (or this client subscribed before it ran): subscribe every query again.
+      const subs = [...this.#ids.keys()];
+      this.#byId.clear();
+      this.#ids.clear();
+      this.#epoch = String(body.epoch ?? "0");
+      for (const sub of subs) {
+        sub.resync = true;
+        void this.subscribe(sub);
+      }
+      return;
+    }
+    const sub = this.#byId.get(id);
+    if (!sub) return;
+    if (typeof body.error === "string") {
+      this.#ids.delete(sub);
+      this.#byId.delete(id);
+      this.#fail(sub, new LiveError(body.error));
+      return;
+    }
+    const txids = (body.txids as string[]) ?? [];
+    let held = this.#rows.get(sub);
+    if (Array.isArray(body.cols)) {
+      held = {
+        rows: body.rows as (string | null)[][],
+        fields: (body.cols as [string, number][]).map(([name, type]) => ({ name, type, table: 0, column: 0, typmod: -1 })),
+      };
+    } else if (held && Array.isArray(body.edits)) {
+      const rows = [...held.rows];
+      for (const edit of body.edits as [string, number, unknown?][]) {
+        if (edit[0] === "r") rows.splice(edit[1], 1);
+        else if (edit[0] === "a") rows.splice(edit[1], 0, edit[2] as (string | null)[]);
+        else rows.splice(edit[2] as number, 0, ...rows.splice(edit[1], 1));
+      }
+      held = { rows, fields: held.fields };
+    } else return;
+    this.#rows.set(sub, held);
+    const resynced = sub.resync;
+    sub.resync = false;
+    this.#deliver(sub, { rows: held.rows, fields: held.fields, snapshot: { xmin: 0n, xmax: 0n, xip: new Set() }, relids: new Set() }, txids, resynced);
+  }
+
+  async stop(): Promise<void> {
+    this.#stopped = true;
+    const conn = this.#conn;
+    this.#conn = undefined;
+    await conn?.close();
   }
 }

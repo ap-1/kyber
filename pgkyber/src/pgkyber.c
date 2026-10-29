@@ -32,6 +32,7 @@ void
 _PG_init(void)
 {
 	kyber_observer_init();
+	kyber_worker_init();
 }
 
 static void
@@ -44,7 +45,8 @@ emit(text *slot, text *sub, const char *op, const char *body, size_t len)
 				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
 				 errmsg("live queries need wal_level = logical")));
 	initStringInfo(&msg);
-	appendStringInfo(&msg, "%s\n%u\n%s\n%s\n", text_to_cstring(slot), GetUserId(), op, text_to_cstring(sub));
+	/* The login role, which a SET ROLE to a subscriber does not change. */
+	appendStringInfo(&msg, "%s\n%u\n%s\n%s\n", text_to_cstring(slot), GetSessionUserId(), op, text_to_cstring(sub));
 	appendBinaryStringInfo(&msg, body, len);
 #if PG_VERSION_NUM >= 170000
 	LogLogicalMessage(KYBER_MESSAGE_PREFIX, msg.data, msg.len, false, true);

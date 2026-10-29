@@ -16,12 +16,12 @@ Kyber makes any Postgres query live: its result now, then again after every comm
 
 - Node 24 or later and nub: `nub install` in `kyberpg/`. On this Mac, agent shells inherit `NODE_COMPAT=1`; run nub as `env -u NODE_COMPAT nub …` when its own behavior matters.
 - A throwaway Postgres: `scripts/cluster.sh start /opt/homebrew/opt/postgresql@18/bin <port>` prints its URL; `scripts/cluster.sh stop <port>` deletes it. Pick a free port in 56000 to 59999, never 5432.
-- The extension: `make -C pgkyber PG_CONFIG=<pg_config> && make -C pgkyber install PG_CONFIG=<pg_config>`, then `CREATE EXTENSION pgkyber` in the test database.
+- The extension: `make -C pgkyber PG_CONFIG=<pg_config> && make -C pgkyber install PG_CONFIG=<pg_config>`, then `CREATE EXTENSION pgkyber` in the test database. Reruns inside the server need it preloaded: start the cluster with `KYBER_PRELOAD=1 scripts/cluster.sh start …` (after installing it), or add `shared_preload_libraries = 'pgkyber'` and restart. A `make` for one Postgres version leaves objects another version's build would reuse: `make clean PG_CONFIG=…` between versions.
 
 ## Checks
 
 - `nub run typecheck` in `kyberpg/`.
-- `KYBER_TEST_PG=<url> nub run test` in `kyberpg/`: the driver, and live queries over pgoutput. With `KYBER_TEST_PGKYBER=1` and the extension created in that database, live queries over pgkyber too.
+- `KYBER_TEST_PG=<url> nub run test` in `kyberpg/`: the driver, and live queries over pgoutput. With `KYBER_TEST_PGKYBER=1` and the extension created in that database, live queries over pgkyber's filter too; with `KYBER_TEST_SERVER=1` and the extension preloaded, inside the server too. `KYBER_ORACLE=<rounds>` runs the oracle in each of those modes.
 - `make -C pgkyber installcheck PG_CONFIG=<pg_config>` against a running server with the extension installed.
 
 ## Rules

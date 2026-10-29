@@ -72,6 +72,8 @@ export class Connection {
   #closeListeners: ((e: Error | undefined) => void)[] = [];
   /** The transaction status from the last ReadyForQuery: I idle, T in a transaction, E failed. */
   status = "I";
+  /** Bytes read from the server so far. */
+  bytesReceived = 0;
   /** Server parameters the server reported: server_version, TimeZone, integer_datetimes. */
   readonly parameters: Record<string, string> = {};
   processId = 0;
@@ -193,6 +195,7 @@ export class Connection {
     let chain = Promise.resolve();
     let backlog = 0;
     const onData = (chunk: Uint8Array) => {
+      this.bytesReceived += chunk.length;
       for (const m of this.#reader.push(chunk)) {
         if (!authenticating && backlog === 0) {
           this.#dispatch(m);
@@ -368,6 +371,8 @@ export class Connection {
     if (this.#closed) return;
     const socket = this.#socket;
     this.#closed = new ConnectionError("The connection was closed");
+    // A statement still waiting gets no answer once Terminate is sent: it fails now.
+    for (const p of this.#queue.splice(0)) p.reject(this.#closed);
     for (const l of this.#closeListeners) l(undefined);
     if (!socket) return;
     await new Promise<void>((resolve) => {

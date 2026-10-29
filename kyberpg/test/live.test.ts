@@ -6,7 +6,7 @@ import { kyberpg, LiveError, type StandardQueryV1 } from "../src/index.ts";
 import { apply, Reader, replacer, sleep } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
-const modes: ("pgoutput" | "pgkyber")[] = ["pgoutput", ...(process.env.KYBER_TEST_PGKYBER ? (["pgkyber"] as const) : [])];
+const modes: ("pgoutput" | "pgkyber" | "server")[] = ["pgoutput", ...(process.env.KYBER_TEST_PGKYBER ? (["pgkyber"] as const) : []), ...(process.env.KYBER_TEST_SERVER ? (["server"] as const) : [])];
 
 for (const mode of modes) {
   describe(`live queries, ${mode}`, { skip: url ? false : "KYBER_TEST_PG names no test database" }, () => {
@@ -162,6 +162,30 @@ for (const mode of modes) {
           for await (const _ of live) void _;
         }, (e) => e instanceof LiveError && reason.test(e.message), text);
       }
+    });
+
+    test("as a subscriber: row-level security filters the query as that role's own, with its settings", async () => {
+      await sql.unsafe(`do $$ begin
+        if not exists (select from pg_roles where rolname = 'kyber_alice') then create role kyber_alice; end if;
+        if not exists (select from pg_roles where rolname = 'kyber_bob') then create role kyber_bob; end if;
+      end $$`);
+      await sql.unsafe(`drop table if exists ${t}_notes`);
+      await sql.unsafe(`create table ${t}_notes (id int primary key, owner text not null, team text, body text)`);
+      await sql.unsafe(`alter table ${t}_notes enable row level security`);
+      await sql.unsafe(`create policy mine on ${t}_notes using (owner = current_user or team = current_setting('app.team', true))`);
+      await sql.unsafe(`grant select on ${t}_notes to kyber_alice, kyber_bob`);
+      await sql.unsafe(`insert into ${t}_notes values (1, 'kyber_alice', null, 'a1'), (2, 'kyber_bob', null, 'b1'), (3, 'kyber_carol', 'red', 'r1')`);
+      const text = `select id, body from ${t}_notes order by id`;
+      const alice = new Reader(sql.unsafe<{ id: number; body: string }[]>(text).live({ key: (r) => r.id, as: { role: "kyber_alice" } }));
+      const bob = new Reader(sql.unsafe<{ id: number; body: string }[]>(text).live({ key: (r) => r.id, as: { role: "kyber_bob", settings: { "app.team": "red" } } }));
+      assert.deepEqual((await alice.next()).value, [{ id: 1, body: "a1" }]);
+      assert.deepEqual((await bob.next()).value, [{ id: 2, body: "b1" }, { id: 3, body: "r1" }]);
+      await sql.unsafe(`insert into ${t}_notes values (4, 'kyber_bob', null, 'b2')`);
+      assert.deepEqual((await bob.next()).events.map((e) => [e.kind, (e as { row: { id: number } }).row.id]), [["added", 4]]);
+      await alice.none(400);
+      await sql.unsafe(`insert into ${t}_notes values (5, 'kyber_alice', 'blue', 'a2')`);
+      assert.deepEqual((await alice.next()).events.map((e) => [e.kind, (e as { row: { id: number } }).row.id]), [["added", 5]]);
+      await bob.none(400);
     });
 
     test("the oracle: under concurrent writes, every delivered state is the query's result, and the events reach it", async () => {

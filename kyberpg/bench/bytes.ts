@@ -2,6 +2,7 @@
 // do, read by one subscriber over pgoutput (every change to a published table) and over pgkyber
 // (only the commits that reached it). KYBER_BENCH_PG names a database with pgkyber created.
 import { kyberpg } from "../src/index.ts";
+import { Connection } from "../src/connection.ts";
 import { resolve } from "../src/options.ts";
 import { Feed } from "../src/replication.ts";
 
@@ -42,8 +43,42 @@ async function measure(plugin: "pgoutput" | "pgkyber"): Promise<{ bytes: number;
   return { bytes, commits };
 }
 
+/** pgkyber's worker: the client subscribes and reads its results through kyber.next(), as the driver's server mode does. */
+async function measureServer(): Promise<{ bytes: number; deliveries: number }> {
+  const opts = resolve(url, {});
+  const conn = await new Connection(opts).connect();
+  const listener = await new Connection(opts).connect();
+  const channel = String(Math.floor(Math.random() * 2 ** 48) + 1);
+  const sub = await conn.query("select id::text, epoch::text from kyber.subscribe($1, 'select id, title from bench_items where owner = 7')", [channel]);
+  const [id, epoch] = sub.rows[0] as [string, string];
+  let after = "0";
+  let deliveries = 0;
+  const read = async () => {
+    const r = await listener.query("select seq::text, sub::text, body from kyber.next($1, $2, $3, $4)", [channel, after, "200", epoch]);
+    for (const row of r.rows) {
+      after = row[0]!;
+      if (row[1] === id) deliveries++;
+    }
+    return r.rows.length;
+  };
+  while (deliveries === 0) await read(); // the first result
+  const start = listener.bytesReceived;
+  deliveries = 0;
+  for (let i = 0; i < 1000; i++) await sql.unsafe("update bench_items set title = $1 where id = $2", [`s${i}`.padEnd(width, "z"), 1 + ((i * 37) % 10000)].map(String) as never);
+  await sql.unsafe("update bench_items set title = 'server' where id = 7");
+  await sql.unsafe("update bench_items set title = 'server' where id = 107");
+  // Until the results stop coming: a read that waits 200 ms and finds nothing.
+  while ((await read()) > 0);
+  await conn.query("select kyber.unsubscribe($1)", [id]);
+  const bytes = listener.bytesReceived - start;
+  await conn.close();
+  await listener.close();
+  return { bytes, deliveries };
+}
+
 const pgoutput = await measure("pgoutput");
 const pgkyber = await measure("pgkyber");
-console.log(JSON.stringify({ updates: 1002, width, pgoutput, pgkyber }));
+const server = (await sql.unsafe<{ s: string | null }[]>("select kyber.server() as s"))[0]!.s ? await measureServer() : undefined;
+console.log(JSON.stringify({ updates: 1002, width, pgoutput, pgkyber, server }));
 await sql.unsafe("drop publication bench");
 await sql.end();

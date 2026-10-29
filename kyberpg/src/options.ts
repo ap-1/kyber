@@ -26,11 +26,13 @@ export interface Options {
 
 export interface LiveSettings {
   /**
-   * `pgkyber`: the pgkyber extension's observer and change filter, which must be installed.
+   * `server`: reruns inside Postgres, by pgkyber's worker; the extension must be preloaded
+   * (shared_preload_libraries), and the client opens no replication stream.
+   * `pgkyber`: a replication stream filtered by pgkyber's plugin, which must be installed.
    * `pgoutput`: Postgres's own logical decoding, table by table, through `publication`.
-   * `auto`, the default: pgkyber where the database has the extension, else pgoutput.
+   * `auto`, the default: the first of these the database allows.
    */
-  mode?: "auto" | "pgkyber" | "pgoutput";
+  mode?: "auto" | "server" | "pgkyber" | "pgoutput";
   /** The publication pgoutput streams; `kyber` by default, created FOR ALL TABLES when missing and allowed. */
   publication?: string;
   /** Where the replication connection goes, when not where the queries go: a direct, unpooled URL. */
