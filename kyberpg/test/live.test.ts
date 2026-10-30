@@ -1,15 +1,44 @@
-// Live queries against a real server, in each mode the server allows: pgoutput always, pgkyber
-// where the extension is installed (KYBER_TEST_PGKYBER=1).
+// Live queries against a real server, in each place the test database lets them rerun: in the
+// client where pgkyber is created in it, inside the server where it is also preloaded.
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { kyberpg, LiveError, type StandardQueryV1 } from "../src/index.ts";
-import { apply, Reader, replacer, sleep } from "./helpers.ts";
+import { apply, liveModes, Reader, replacer, sleep } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
-const modes: ("pgoutput" | "pgkyber" | "server")[] = ["pgoutput", ...(process.env.KYBER_TEST_PGKYBER ? (["pgkyber"] as const) : []), ...(process.env.KYBER_TEST_SERVER ? (["server"] as const) : [])];
+const { modes, skip } = await liveModes(url);
+
+describe("live queries without pgkyber", { skip: url ? false : "KYBER_TEST_PG names no test database" }, () => {
+  // A database of its own, without the extension.
+  const bare = url ? Object.assign(new URL(url), { pathname: "/kyber_test_bare" }).href : "";
+  const admin = kyberpg(url!, { max: 1 });
+  before(async () => {
+    await admin.unsafe("drop database if exists kyber_test_bare");
+    await admin.unsafe("create database kyber_test_bare");
+  });
+  after(async () => {
+    await admin.unsafe("drop database if exists kyber_test_bare with (force)");
+    await admin.end();
+  });
+
+  test("refuse to start, saying what to install, while queries run", async () => {
+    const sql = kyberpg(bare, { max: 2 });
+    try {
+      assert.deepEqual(await sql.unsafe("select 1::int4 as one"), [{ one: 1 }]);
+      const live = sql.unsafe("select 1::int4 as one").live();
+      await assert.rejects(async () => {
+        for await (const _ of live) void _;
+      }, (e) => e instanceof LiveError && /CREATE EXTENSION pgkyber/.test(e.message));
+    } finally {
+      await sql.end();
+    }
+  });
+});
+
+if (skip) describe("live queries", { skip }, () => {});
 
 for (const mode of modes) {
-  describe(`live queries, ${mode}`, { skip: url ? false : "KYBER_TEST_PG names no test database" }, () => {
+  describe(`live queries, ${mode}`, () => {
     const sql = kyberpg(url!, { max: 6, live: { mode } });
     const t = `live_${mode}`;
     type Todo = { id: number; owner: number; title: string; done: boolean };
@@ -135,18 +164,6 @@ for (const mode of modes) {
       await assert.rejects(async () => {
         for await (const _ of live) void _;
       }, (e) => e instanceof LiveError && /unlogged/.test(e.message));
-    });
-
-    // pgkyber watches such a table whole (test/pgkyber.test.ts); without it, it is refused.
-    if (mode === "pgoutput") test("a table without a replica identity is refused, and left unpublished", async () => {
-      await sql.unsafe(`create table if not exists ${t}_nokey (k int, v text)`);
-      const live = sql.unsafe(`select * from ${t}_nokey`).live();
-      await assert.rejects(async () => {
-        for await (const _ of live) void _;
-      }, (e) => e instanceof LiveError && /no replica identity/.test(e.message));
-      // And it was not published, so its updates still work.
-      await sql.unsafe(`insert into ${t}_nokey values (1, 'a')`);
-      await sql.unsafe(`update ${t}_nokey set v = 'b'`);
     });
 
     test("the clock, a catalog and a sequence are refused, with the reason", async () => {

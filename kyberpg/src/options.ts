@@ -20,22 +20,21 @@ export interface Options {
   connection?: Record<string, string>;
   connectTimeoutMs?: number;
   onnotice?: (notice: Record<string, string>) => void;
-  /** How live queries learn of changes. */
+  /** Where live queries rerun. */
   live?: LiveSettings;
 }
 
+/** Live queries need the pgkyber extension in the database; without it, one refuses to start. */
 export interface LiveSettings {
   /**
    * `server`: reruns inside Postgres, by pgkyber's worker; the extension must be preloaded
    * (shared_preload_libraries), and the client opens no replication stream.
-   * `pgkyber`: a replication stream filtered by pgkyber's plugin, which must be installed.
-   * `pgoutput`: Postgres's own logical decoding, table by table, through `publication`.
-   * `auto`, the default: the first of these the database allows.
+   * `client`: reruns in this client, when a commit reaches what a query read, which a replication
+   * stream filtered by pgkyber's output plugin reports.
+   * `auto`, the default: `server` where the extension is preloaded, else `client`.
    */
-  mode?: "auto" | "server" | "pgkyber" | "pgoutput";
-  /** The publication pgoutput streams; `kyber` by default, created FOR ALL TABLES when missing and allowed. */
-  publication?: string;
-  /** Where the replication connection goes, when not where the queries go: a direct, unpooled URL. */
+  mode?: "auto" | "server" | "client";
+  /** In `client` mode, where the replication connection goes, when not where the queries go: a direct, unpooled URL. */
   url?: string;
 }
 

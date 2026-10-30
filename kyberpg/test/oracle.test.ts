@@ -1,19 +1,21 @@
 // The live oracle, heavier: many statement shapes, live at once, under concurrent transactions
 // with savepoints and rollbacks. After every round of writes, each live result must come to equal
 // a fresh run of its statement, and every batch's events must rebuild its value from the one
-// before. Runs with KYBER_ORACLE set (rounds), in every mode the database allows.
+// before. Runs with KYBER_ORACLE set (rounds), in every place the database lets live queries rerun.
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { kyberpg } from "../src/index.ts";
-import { apply, Reader, replacer, sleep } from "./helpers.ts";
+import { apply, liveModes, Reader, replacer, sleep } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const rounds = Number(process.env.KYBER_ORACLE ?? 0);
-const modes: ("pgoutput" | "pgkyber" | "server")[] = ["pgoutput", ...(process.env.KYBER_TEST_PGKYBER ? (["pgkyber"] as const) : []), ...(process.env.KYBER_TEST_SERVER ? (["server"] as const) : [])];
-const skip = !url ? "KYBER_TEST_PG names no test database" : !rounds ? "KYBER_ORACLE is not set" : false;
+const { modes, skip: noLive } = rounds ? await liveModes(url) : { modes: [], skip: "KYBER_ORACLE is not set" };
+const skip = !url ? "KYBER_TEST_PG names no test database" : noLive;
+
+if (skip) describe("the live oracle", { skip }, () => {});
 
 for (const mode of modes) {
-  describe(`the live oracle, ${mode}`, { skip }, () => {
+  describe(`the live oracle, ${mode}`, () => {
     // Nested loops, so that inner scans probe an index once per outer row.
     const sql = kyberpg(url!, { max: 8, live: { mode }, connection: { enable_hashjoin: "off", enable_mergejoin: "off" } });
     const p = `oracle_${mode}`;

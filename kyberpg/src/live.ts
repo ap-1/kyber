@@ -1,15 +1,17 @@
 // Live queries. A live query is its statement's result, read again after every commit that can
 // change it and compared with the last one, so every state it delivers is one Postgres returned.
 //
-// - The read half: what the statement read, captured as it runs. With the pgkyber extension, the
-//   observer records the index ranges and row keys each scan read, inside the server. Without it,
-//   the tables it scanned, from the transaction's own scan counters (`pg_stat_xact_user_tables`),
-//   which count the scans inside function bodies and row-level security policies too.
-// - The write half: the replication stream (replication.ts). With pgkyber the server matches each
-//   change against the registered read sets; with pgoutput the driver matches a commit's tables.
-// - A rerun runs the statement again in a REPEATABLE READ transaction, with the snapshot it saw.
-//   A commit that snapshot already shows is skipped, one it does not show marks the query dirty
-//   again: so no commit is missed between a rerun and the next, and none counts twice.
+// Live queries need the pgkyber extension, and run in one of two places:
+//
+// - Inside the server (`server`), where pgkyber is preloaded: its worker reruns each query and
+//   sends the edits of each changed result (the Server class below).
+// - In the client (`client`), where the extension is created: pgkyber's observer records the index
+//   ranges and row keys each run read (the read half), its output plugin matches every committed
+//   change against them on a replication stream of this client's (the write half,
+//   replication.ts), and the driver reruns a query in a REPEATABLE READ transaction when a commit
+//   reaches it. A commit that the rerun's snapshot already shows is skipped, one it does not show
+//   marks the query dirty again: so no commit is missed between a rerun and the next, and none
+//   counts twice.
 import { randomBytes } from "node:crypto";
 import { Connection, type ConnectionOptions } from "./connection.ts";
 import { diff } from "./diff.ts";
@@ -236,8 +238,6 @@ class Subscription<T> {
   pending = new Set<bigint>();
   /** Committed transactions the last run's snapshot did not show yet: the next run waits for them. */
   awaiting = new Set<bigint>();
-  /** Without pgkyber, whether the statement's plan was checked for what no commit reports. */
-  explained = false;
   runs = 0;
 
   constructor(id: number, statement: Statement<T>, options: LiveQueryOptions<T>, query: LiveQuery<T>) {
@@ -264,12 +264,7 @@ interface Run {
   fields: Field[];
   snapshot: Snapshot;
   relids: Set<number>;
-  /** Tables were added to the publication after the snapshot: commits between were not streamed. */
-  again?: boolean;
 }
-
-/** A name as an SQL identifier. */
-const ident = (name: string) => `"${name.replace(/"/g, '""')}"`;
 
 /** In a run's transaction, the subscriber's role and settings, local to it; one statement, pipelined. */
 function asSubscriber(c: Connection, sub: Subscription<any>): Promise<unknown> {
@@ -281,16 +276,6 @@ function asSubscriber(c: Connection, sub: Subscription<any>): Promise<unknown> {
 
 /** Recent commits kept for the runs to check: more than any run's window of commits not yet visible. */
 const LOG_SIZE = 10_000;
-const PUBLISH_WAIT_MS = 10_000;
-/** What the plan's text shows of a value that changes with no write. */
-const CLOCK =
-  /\b(now|statement_timestamp|transaction_timestamp|clock_timestamp|timeofday|random|random_normal|setseed|gen_random_uuid|uuidv4|uuidv7|nextval|currval|lastval|setval|txid_current|pg_current_xact_id|pg_current_snapshot|txid_current_snapshot|pg_backend_pid)\(|\b(CURRENT_DATE|CURRENT_TIME|CURRENT_TIMESTAMP|LOCALTIME|LOCALTIMESTAMP)\b/;
-
-const STATS = `select coalesce(json_agg(json_build_array(s.relid::int8, s.seq_scan + coalesce(s.idx_scan, 0), c.relkind, c.relpersistence, n.nspname, c.relname,
-    c.relreplident, exists (select 1 from pg_index i where i.indrelid = c.oid and (i.indisprimary or i.indisreplident)))), '[]')::text
-  from pg_stat_xact_user_tables s join pg_class c on c.oid = s.relid join pg_namespace n on n.oid = c.relnamespace
-  where s.seq_scan > 0 or s.idx_scan > 0`;
-
 export class LiveManager {
   readonly #pool: Pool;
   readonly #connection: ConnectionOptions;
@@ -302,7 +287,6 @@ export class LiveManager {
   /** Commits read while a rerun was running, for that rerun to check when it ends. */
   #log: { seq: number; commit: Commit }[] = [];
   #seq = 0;
-  #published = new Map<number, boolean>();
   #running = 0;
   #queue: Subscription<any>[] = [];
   #ended = false;
@@ -311,10 +295,6 @@ export class LiveManager {
     this.#pool = pool;
     this.#connection = connection;
     this.#settings = settings;
-  }
-
-  get #publication(): string {
-    return this.#settings.publication ?? "kyber";
   }
 
   subscribe<T>(statement: Statement<T>, options: LiveQueryOptions<T>): LiveQuery<T> {
@@ -331,24 +311,26 @@ export class LiveManager {
     return sub;
   }
 
-  #resolvedMode: Promise<"server" | "pgkyber" | "pgoutput"> | undefined;
+  #resolvedMode: Promise<"server" | "client"> | undefined;
   #server: Server | undefined;
 
   /**
-   * How this client's live queries run: inside the server where pgkyber is preloaded, else over a
-   * replication stream of its own, matched by pgkyber's plugin where the extension is installed,
-   * else by pgoutput.
+   * Where this client's live queries rerun: inside the server where pgkyber is preloaded, else in
+   * the client over a replication stream pgkyber's plugin filters. Without the extension, nowhere.
    */
-  #mode(): Promise<"server" | "pgkyber" | "pgoutput"> {
+  #mode(): Promise<"server" | "client"> {
     this.#resolvedMode ??= (async () => {
       const wanted = this.#settings.mode ?? "auto";
-      if (wanted === "pgkyber" || wanted === "pgoutput") return wanted;
       const c = await this.#pool.shared();
       const installed = (await c.query("select 1 from pg_extension where extname = 'pgkyber'")).rows.length > 0;
-      const preloaded = installed && (await c.query("select kyber.server()")).rows[0]![0] !== null;
+      if (!installed)
+        throw new LiveError(
+          "Live queries need the pgkyber extension, which this database does not have: install it on the server, then CREATE EXTENSION pgkyber. Preloaded too (shared_preload_libraries = 'pgkyber'), it reruns them inside Postgres.",
+        );
+      const preloaded = wanted !== "client" && (await c.query("select kyber.server()")).rows[0]![0] !== null;
       if (wanted === "server" && !preloaded)
-        throw new LiveError("Live queries inside the server need the pgkyber extension, preloaded: shared_preload_libraries = 'pgkyber', a restart, then CREATE EXTENSION pgkyber");
-      const mode = preloaded ? "server" : installed ? "pgkyber" : "pgoutput";
+        throw new LiveError("Live queries inside the server need the pgkyber extension preloaded: shared_preload_libraries = 'pgkyber', and a restart");
+      const mode = preloaded ? "server" : "client";
       if (mode === "server") this.#server = new Server(this.#pool, this.#connection, (sub, e) => this.#fail(sub, e), (sub, run, txids, resynced) => this.#serverDeliver(sub, run, txids, resynced));
       return mode;
     })();
@@ -387,23 +369,21 @@ export class LiveManager {
     }
   }
 
-  /** Withdraws a query's read set from pgkyber's stream: a closed or failed query reaches nothing. */
+  /** Withdraws a query's read set from the stream: a closed or failed query reaches nothing. */
   async #unwatch(sub: Subscription<any>): Promise<void> {
     const feed = this.#feed;
-    if (feed?.plugin !== "pgkyber" || sub.running) return; // a running query is withdrawn when its run ends
+    if (!feed || sub.running) return; // a running query is withdrawn when its run ends
     const c = await this.#pool.shared().catch(() => undefined);
     await c?.query("select kyber.unwatch($1, $2)", [feed.slot, String(sub.id)]).catch(() => {});
   }
 
-  /** The replication stream, started on first use in the mode the settings and the database decide. */
+  /** The replication stream, started on first use. */
   async #ensureFeed(): Promise<Feed> {
     if (this.#feed) return this.#feed;
     this.#starting ??= (async () => {
-      const mode = await this.#mode();
-      if (mode === "server") throw new LiveError("Live queries inside the server open no replication stream");
-      if (mode === "pgoutput") await this.#ensurePublication();
+      if ((await this.#mode()) === "server") throw new LiveError("Live queries inside the server open no replication stream");
       const options = this.#settings.url ? (await import("./options.ts")).resolve(this.#settings.url, {}) : this.#connection;
-      const feed = new Feed(mode, options, this.#publication, {
+      const feed = new Feed(options, {
         commit: (c) => this.#onCommit(feed, c),
         lost: (e) => this.#onLost(feed, e),
         refused: (id, reason) => {
@@ -415,23 +395,21 @@ export class LiveManager {
         await feed.start();
       } catch (e) {
         const hint = (e as { hint?: string }).hint;
-        if (mode === "pgkyber" && /output_plugin_libraries/.test(`${(e as Error).message} ${(e as { detail?: string }).detail ?? ""}`))
+        if (/output_plugin_libraries/.test(`${(e as Error).message} ${(e as { detail?: string }).detail ?? ""}`))
           throw new LiveError(
             `The server does not let replication connections load pgkyber's output plugin. As a superuser: ALTER SYSTEM SET output_plugin_libraries = 'pgoutput', 'test_decoding', 'pgkyber'; SELECT pg_reload_conf(); (keeping any other library already listed)`,
             { cause: e },
           );
         throw hint ? new LiveError(`${(e as Error).message} (${hint})`, { cause: e }) : e;
       }
-      if (mode === "pgkyber") {
-        // pgkyber takes read sets only from the stream's own role.
-        const c = await this.#pool.shared();
-        const queries = (await c.query("select current_user")).rows[0]![0];
-        if (queries !== feed.role) {
-          await feed.stop();
-          throw new LiveError(
-            `pgkyber registers a live query's read set on the replication stream only from the stream's own role: the stream signs in as "${feed.role}" and the queries as "${queries}". Use one role for both.`,
-          );
-        }
+      // pgkyber takes read sets only from the stream's own role.
+      const c = await this.#pool.shared();
+      const queries = (await c.query("select current_user")).rows[0]![0];
+      if (queries !== feed.role) {
+        await feed.stop();
+        throw new LiveError(
+          `pgkyber registers a live query's read set on the replication stream only from the stream's own role: the stream signs in as "${feed.role}" and the queries as "${queries}". Use one role for both.`,
+        );
       }
       this.#feed = feed;
       return feed;
@@ -441,27 +419,6 @@ export class LiveManager {
     } catch (e) {
       this.#starting = undefined;
       throw e;
-    }
-  }
-
-  /**
-   * The publication pgoutput streams, created empty when missing: a live query adds the tables it
-   * reads. Never FOR ALL TABLES, which would make every UPDATE and DELETE fail on a table without
-   * a replica identity, the application's own included.
-   */
-  async #ensurePublication(): Promise<void> {
-    const c = await this.#pool.shared();
-    const name = this.#publication;
-    const r = await c.query("select 1 from pg_publication where pubname = $1", [name]);
-    if (r.rows.length) return;
-    try {
-      await c.query(`create publication ${ident(name)}`);
-    } catch (e) {
-      if ((e as { code?: string }).code === "42710") return; // created at the same moment by another client
-      throw new LiveError(
-        `Live queries without the pgkyber extension stream the publication "${name}", which does not exist, and this role cannot create it (${(e as Error).message}). Create it for the tables live queries read: CREATE PUBLICATION ${ident(name)} FOR TABLE …;`,
-        { cause: e },
-      );
     }
   }
 
@@ -481,9 +438,7 @@ export class LiveManager {
 
   /** Whether a commit reaches a query, by what its last run read. */
   #reaches(sub: Subscription<any>, commit: Commit): boolean {
-    if (commit.subs) return commit.subs.includes(sub.id);
-    for (const r of commit.relids!) if (sub.relids.has(r)) return true;
-    return false;
+    return commit.subs.includes(sub.id);
   }
 
   /** A commit that reaches a query and that its snapshot does not show makes it dirty. */
@@ -565,8 +520,7 @@ export class LiveManager {
       const c = await this.#pool.reserve();
       try {
         if (sub.awaiting.size) await this.#awaitVisible(c, sub.awaiting);
-        if (feed.plugin === "pgoutput" && !sub.explained) await this.#explain(c, sub);
-        run = feed.plugin === "pgkyber" ? await this.#capturePgkyber(c, feed, sub) : await this.#capturePgoutput(c, sub);
+        run = await this.#capture(c, feed, sub);
       } finally {
         this.#pool.release(c);
       }
@@ -609,11 +563,9 @@ export class LiveManager {
         sub.dirty = true;
       }
     }
-    // With pgkyber, a table the old read set did not name was not watched until the new read set
-    // was registered: read again to be sure no commit to it slipped between.
-    if (feed.plugin === "pgkyber" && sub.started) for (const r of run.relids) if (!before.has(r)) sub.dirty = true;
-    // pgoutput: a table just added to the publication was not streamed before; read again.
-    if (run.again) sub.dirty = true;
+    // A table the old read set did not name was not watched until the new read set was
+    // registered: read again to be sure no commit to it slipped between.
+    if (sub.started) for (const r of run.relids) if (!before.has(r)) sub.dirty = true;
     // A commit the stream reported before its backend left the proc array: not in this snapshot
     // yet, so the next run waits until it is.
     for (const x of [...covered])
@@ -672,100 +624,6 @@ export class LiveManager {
     sub.query.deliver({ events, value, txids, resynced });
   }
 
-  /**
-   * One run without the extension, pipelined in one round trip: the snapshot, the scan counters,
-   * the statement, the counters again. The tables whose counters moved are what it read.
-   */
-  async #capturePgoutput<T>(c: Connection, sub: Subscription<T>): Promise<Run> {
-    const s = sub.statement;
-    const begin = c.query("begin isolation level repeatable read read only");
-    // A parallel worker's scans count in its own statistics, not this backend's.
-    const serial = c.query("set local max_parallel_workers_per_gather = 0");
-    const as = asSubscriber(c, sub);
-    const head = c.query(`select pg_current_snapshot()::text, (${STATS})`);
-    const body = c.query(s.text, s.params);
-    const tail = c.query(STATS);
-    const end = c.query("commit");
-    let failed: unknown;
-    const settle = async <R>(p: Promise<R>) => p.catch((e) => ((failed ??= e), undefined));
-    const [, , , h, b, t] = await Promise.all([settle(begin), settle(serial), settle(as), settle(head), settle(body), settle(tail), settle(end)]);
-    if (failed !== undefined) {
-      if (c.status !== "I") await c.query("rollback").catch(() => {});
-      throw failed;
-    }
-    type Stat = [relid: number, scans: number, relkind: string, persistence: string, schema: string, name: string, replident: string, keyed: boolean];
-    const counts = (json: string) => new Map((JSON.parse(json) as Stat[]).map((r) => [r[0], r]));
-    const was = counts(h!.rows[0]![1]!);
-    const now = counts(t!.rows[0]![0]!);
-    const relids = new Set<number>();
-    let again = false;
-    for (const [relid, row] of now) {
-      if (row[1] <= (was.get(relid)?.[1] ?? 0)) continue;
-      const name = `${ident(row[4])}.${ident(row[5])}`;
-      if (row[3] !== "p") throw new LiveError(`The query reads ${name}, a ${row[3] === "u" ? "unlogged" : "temporary"} table, whose changes logical decoding does not report`);
-      if (row[2] === "m") throw new LiveError(`The query reads ${name}, a materialized view, whose refreshes logical decoding does not report`);
-      relids.add(relid);
-      if (!(await this.#isPublished(relid))) {
-        if (row[6] === "n" || (row[6] === "d" && !row[7]))
-          throw new LiveError(
-            `The query reads ${name}, which has no replica identity, so a change to it cannot say which row it was, and publishing it would make its UPDATEs and DELETEs fail. Give it a primary key, or ALTER TABLE ${name} REPLICA IDENTITY FULL; or install the pgkyber extension, which watches such a table whole.`,
-          );
-        await this.#publish(relid, name);
-        again = true;
-      }
-    }
-    return { rows: b!.rows, fields: b!.fields, snapshot: parseSnapshot(h!.rows[0]![0]!), relids, again };
-  }
-
-  /**
-   * Adds a table to the publication, then waits for every transaction that was running when it
-   * did to end: one of them may have written the table before the change, and its changes would
-   * be decoded as unpublished.
-   */
-  async #publish(relid: number, name: string): Promise<void> {
-    const c = await this.#pool.shared();
-    try {
-      await c.query(`alter publication ${ident(this.#publication)} add table ${name}`);
-    } catch (e) {
-      if ((e as { code?: string }).code !== "42710")
-        throw new LiveError(
-          `The query reads ${name}, which the publication "${this.#publication}" does not include, and this role cannot add it (${(e as Error).message}): ALTER PUBLICATION ${ident(this.#publication)} ADD TABLE ${name};`,
-          { cause: e },
-        );
-    }
-    const r = await c.query("select coalesce(array_agg(x)::text, '{}') from pg_snapshot_xip(pg_current_snapshot()) x");
-    const running = r.rows[0]![0]!;
-    // Ended means visible or aborted: the commit log says committed before the proc array does.
-    const deadline = Date.now() + PUBLISH_WAIT_MS;
-    for (let wait = 1; ; wait = Math.min(wait * 2, 100)) {
-      const left = await c.query(
-        "select x::text from unnest($1::xid8[]) x where pg_xact_status(x) = 'in progress' or (pg_xact_status(x) = 'committed' and not pg_visible_in_snapshot(x, pg_current_snapshot())) limit 1",
-        [running],
-      );
-      if (left.rows.length === 0) break;
-      if (Date.now() > deadline)
-        throw new LiveError(
-          `Adding ${name} to the publication "${this.#publication}" waits for the transactions running when it did, and transaction ${left.rows[0]![0]} is still running after ${PUBLISH_WAIT_MS / 1000} s (an idle transaction, or a prepared one): end it, and the live query can start.`,
-        );
-      await new Promise((resolve) => setTimeout(resolve, wait));
-    }
-    this.#published.set(relid, true);
-  }
-
-  async #isPublished(relid: number): Promise<boolean> {
-    if (this.#published.get(relid)) return true;
-    const c = await this.#pool.shared();
-    const r = await c.query(
-      `select 1 from pg_publication p where p.pubname = $1 and (p.puballtables or exists (
-         select 1 from pg_publication_tables t join pg_class c on c.relname = t.tablename join pg_namespace n on n.oid = c.relnamespace and n.nspname = t.schemaname
-         where t.pubname = p.pubname and c.oid = $2::oid))`,
-      [this.#publication, String(relid)],
-    );
-    const yes = r.rows.length > 0;
-    if (yes) this.#published.set(relid, true);
-    return yes;
-  }
-
   /** Waits until committed transactions are visible to a new snapshot, for a while at most. */
   async #awaitVisible(c: Connection, xids: Set<bigint>): Promise<void> {
     const list = `{${[...xids].join(",")}}`;
@@ -778,63 +636,11 @@ export class LiveManager {
   }
 
   /**
-   * Without pgkyber nothing observes a run, so the statement's plan is read once for what no commit
-   * can report: the clock and other values that change with no write, system catalogs, sequences,
-   * foreign tables and sampled scans. A function body's own statements are not in the plan; the
-   * extension sees those.
-   */
-  async #explain<T>(c: Connection, sub: Subscription<T>): Promise<void> {
-    const s = sub.statement;
-    const begin = c.query("begin");
-    const as = asSubscriber(c, sub);
-    const explained = c.query(`explain (verbose, format json) ${s.text}`, s.params);
-    const end = c.query("commit");
-    await Promise.all([begin, as, explained.catch(() => {}), end.catch(() => {})]);
-    const r = await explained;
-    const plan = JSON.parse(r.rows.map((row) => row[0]).join("\n")) as unknown;
-    const relations = new Map<string, [string, string]>();
-    let reason: string | undefined;
-    const walk = (node: unknown): void => {
-      if (reason || node === null || typeof node !== "object") return;
-      if (Array.isArray(node)) return node.forEach(walk);
-      const n = node as Record<string, unknown>;
-      if (n["Node Type"] === "Foreign Scan") reason = "The query reads a foreign table, whose changes logical decoding does not report";
-      if (n["Node Type"] === "Sample Scan") reason = "The query samples a table (TABLESAMPLE), which returns other rows with no write";
-      if (typeof n["Relation Name"] === "string" && typeof n.Schema === "string") relations.set(`${n.Schema}.${n["Relation Name"]}`, [n.Schema, n["Relation Name"]]);
-      for (const [k, v] of Object.entries(n)) {
-        const texts = typeof v === "string" ? [v] : Array.isArray(v) && v.every((e) => typeof e === "string") ? (v as string[]) : [];
-        if (k !== "Relation Name" && k !== "Schema" && k !== "Alias")
-          for (const t of texts) {
-            const m = CLOCK.exec(t);
-            if (m) reason = `The query calls ${m[1] ? `${m[1]}()` : m[2]}, whose value changes with no write, so no commit can say when its result changes`;
-          }
-        if (typeof v === "object") walk(v);
-      }
-    };
-    walk(plan);
-    if (!reason && relations.size) {
-      const pairs = [...relations.values()];
-      const kinds = await c.query(
-        "select n.nspname, c.relname, c.relkind from pg_class c join pg_namespace n on n.oid = c.relnamespace where (n.nspname, c.relname) in (select * from unnest($1::text[], $2::text[]))",
-        [encode(pairs.map((p) => p[0])), encode(pairs.map((p) => p[1]))],
-      );
-      for (const [schema, name, kind] of kinds.rows) {
-        if (schema === "pg_catalog" || schema === "information_schema") reason = `The query reads the system catalog ${schema}.${name}, whose changes logical decoding does not report`;
-        else if (kind === "S") reason = `The query reads the sequence ${schema}.${name}, whose changes logical decoding does not report`;
-        else if (kind === "f") reason = `The query reads ${schema}.${name}, a foreign table, whose changes logical decoding does not report`;
-        if (reason) break;
-      }
-    }
-    if (reason) throw new LiveError(reason);
-    sub.explained = true;
-  }
-
-  /**
-   * One run with the pgkyber extension, pipelined in one round trip. Before the snapshot, the
+   * One run, pipelined in one round trip. Before the snapshot, the
    * query is watched provisionally (the tables it read last time, or every table the first time);
    * then the observer captures what this run reads, and capture_end registers it in its place.
    */
-  async #capturePgkyber<T>(c: Connection, feed: Feed, sub: Subscription<T>): Promise<Run> {
+  async #capture<T>(c: Connection, feed: Feed, sub: Subscription<T>): Promise<Run> {
     const s = sub.statement;
     // The read set text pgkyber's plugin reads (pgkyber/src/pgkyber.h): every table the first time,
     // then each table the last run read, whole.

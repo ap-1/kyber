@@ -1,12 +1,8 @@
-// The write half of a live query: a logical replication stream on a connection of its own, over a
-// temporary slot that lives as long as the connection. Two output plugins are read:
-//
-// - pgoutput, Postgres's own, through a publication: kyberpg reads which tables each committed
-//   transaction wrote and ignores the rows.
-// - pgkyber, the extension's: it matches every change inside the server against the read sets the
-//   driver registered, and sends only which subscriptions a committed transaction reached.
-//
-// Either way the stream's unit is a committed transaction, in commit order, with its xid.
+// The write half of a live query rerun in the client: a logical replication stream on a connection
+// of its own, over a temporary slot that lives as long as the connection, decoded by pgkyber's
+// output plugin. The plugin matches every change inside the server against the read sets the
+// driver registered, and sends one line per committed transaction that reached a subscription, in
+// commit order, with its xid.
 import { randomBytes } from "node:crypto";
 import { Connection, type ConnectionOptions } from "./connection.ts";
 import { BodyReader, formatLsn, parseLsn, Writer } from "./protocol.ts";
@@ -17,10 +13,8 @@ export interface Commit {
   xid: number;
   /** Where its commit record ends: the stream is past it once this commit is reported. */
   lsn: bigint;
-  /** pgoutput: the tables it wrote (their oids). */
-  relids?: Set<number>;
-  /** pgkyber: the subscriptions it reached. */
-  subs?: number[];
+  /** The subscriptions it reached. */
+  subs: number[];
 }
 
 export interface FeedEvents {
@@ -35,26 +29,19 @@ export interface FeedEvents {
 const PG_EPOCH_US = 946_684_800_000_000n;
 
 export class Feed {
-  readonly plugin: "pgoutput" | "pgkyber";
   readonly slot = `kyber_${randomBytes(6).toString("hex")}`;
   #conn: Connection | undefined;
   #events: FeedEvents;
   #options: ConnectionOptions;
-  #publication: string;
   #received = 0n; // the end of the last message read
   #flushed = 0n; // the end of the last commit handled
   #timer: NodeJS.Timeout | undefined;
   #reported = 0n; // the position the last status update confirmed
   #replying = false;
   #stopped = false;
-  // pgoutput: the transaction being read
-  #xid = 0;
-  #relids = new Set<number>();
 
-  constructor(plugin: "pgoutput" | "pgkyber", options: ConnectionOptions, publication: string, events: FeedEvents) {
-    this.plugin = plugin;
+  constructor(options: ConnectionOptions, events: FeedEvents) {
     this.#options = options;
-    this.#publication = publication;
     this.#events = events;
   }
 
@@ -91,12 +78,10 @@ export class Feed {
     });
     // A temporary slot is dropped when the connection ends, so it never retains WAL for a
     // consumer that is gone.
-    const [created] = await conn.simple(`CREATE_REPLICATION_SLOT ${this.slot} TEMPORARY LOGICAL ${this.plugin} NOEXPORT_SNAPSHOT`);
+    const [created] = await conn.simple(`CREATE_REPLICATION_SLOT ${this.slot} TEMPORARY LOGICAL pgkyber NOEXPORT_SNAPSHOT`);
     const start = parseLsn(created!.rows[0]![1]!);
     this.#received = this.#flushed = start;
-    const options =
-      this.plugin === "pgoutput" ? `(proto_version '1', publication_names '${this.#publication.replace(/'/g, "''")}')` : "";
-    await conn.startCopyBoth(`START_REPLICATION SLOT ${this.slot} LOGICAL ${formatLsn(start)} ${options}`, (d) => this.#onCopy(d));
+    await conn.startCopyBoth(`START_REPLICATION SLOT ${this.slot} LOGICAL ${formatLsn(start)}`, (d) => this.#onCopy(d));
     this.#timer = setInterval(() => this.#status(false), 10_000);
     this.#timer.unref();
   }
@@ -109,9 +94,9 @@ export class Feed {
       const end = r.uint64();
       r.int64(); // the server's clock
       const reply = r.byte();
-      // Nothing is pending at a keepalive, so everything up to its position is handled.
+      // The plugin writes only at a commit, so at a keepalive everything up to its position is handled.
       if (end > this.#received) this.#received = end;
-      if (this.#flushed < end && this.#idle) this.#flushed = end;
+      if (this.#flushed < end) this.#flushed = end;
       // The server pings until it hears how far the client got, at every pause in the WAL: one
       // reply, soon, after a burst of them, stops the pinging.
       if (reply) this.#status(false);
@@ -129,55 +114,14 @@ export class Feed {
     const end = r.uint64();
     r.int64();
     if (end > this.#received) this.#received = end;
-    const payload = r.rest();
-    if (this.plugin === "pgoutput") this.#pgoutput(payload);
-    else this.#pgkyber(payload);
-  }
-
-  get #idle(): boolean {
-    return this.#xid === 0;
-  }
-
-  /** pgoutput, protocol 1: only the transaction boundaries and the relation of each change. */
-  #pgoutput(payload: Uint8Array): void {
-    const r = new BodyReader(payload);
-    switch (String.fromCharCode(r.byte())) {
-      case "B":
-        r.uint64(); // the commit's LSN
-        r.int64(); // its time
-        this.#xid = r.uint32();
-        this.#relids = new Set();
-        return;
-      case "I":
-      case "U":
-      case "D":
-        this.#relids.add(r.uint32());
-        return;
-      case "T": {
-        const n = r.int32();
-        r.byte();
-        for (let i = 0; i < n; i++) this.#relids.add(r.uint32());
-        return;
-      }
-      case "C": {
-        r.byte();
-        r.uint64(); // the commit record
-        const end = r.uint64();
-        const commit: Commit = { xid: this.#xid, lsn: end, relids: this.#relids };
-        this.#xid = 0;
-        this.#relids = new Set();
-        this.#flushed = end;
-        this.#events.commit(commit);
-        return;
-      }
-    }
+    this.#line(r.rest());
   }
 
   /**
    * pgkyber's output, one line per committed transaction that reached a subscription:
    * `H <xid> <end lsn> <sub>,<sub>…`; and `X <sub> <reason>` for a read set it refused.
    */
-  #pgkyber(payload: Uint8Array): void {
+  #line(payload: Uint8Array): void {
     const line = new TextDecoder().decode(payload);
     if (line.startsWith("X ")) {
       const space = line.indexOf(" ", 2);

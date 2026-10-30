@@ -1,6 +1,6 @@
 # pgkyber
 
-A Postgres extension for live queries: it records what each live query read, and matches every committed change against it inside the server. Preloaded, it also reruns live queries inside Postgres, as each subscriber's role, and only the rows that change leave it. `kyberpg` uses the best of these the database allows; without the extension, it falls back to Postgres's own logical decoding at table level.
+A Postgres extension for live queries: it records what each live query read, and matches every committed change against it inside the server. Preloaded, it also reruns live queries inside Postgres, as each subscriber's role, and only the rows that change leave it. `kyberpg` needs it for live queries, and reruns them inside the server where it is preloaded.
 
 ## Install
 

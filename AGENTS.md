@@ -1,13 +1,13 @@
 # Working on Kyber
 
-Kyber makes any Postgres query live: its result now, then again after every commit that changes it, as typed events. It has two parts: `kyberpg`, a Postgres driver whose queries can also be read live, and `pgkyber`, a Postgres extension that makes live queries precise. The driver needs no extension; with it, the server works out which queries a commit reaches.
+Kyber makes any Postgres query live: its result now, then again after every commit that changes it, as typed events. It has two parts: `kyberpg`, a Postgres driver whose queries can also be read live, and `pgkyber`, the Postgres extension live queries need, which works out inside the server which queries a commit reaches and, preloaded, reruns them there. Without the extension a live query refuses to start; every other query runs on any Postgres.
 
 ## What is where
 
 | Path | What it is |
 | --- | --- |
 | `kyberpg/` | The driver, TypeScript: the wire protocol (`src/protocol.ts`, `src/connection.ts`, `src/auth.ts`), the pool, `sql` (`src/index.ts`), values (`src/values.ts`), Standard Query (`src/standard.ts`), and live queries (`src/live.ts`, `src/replication.ts`, `src/diff.ts`, `src/snapshot.ts`) |
-| `pgkyber/` | The extension, C with PGXS: the observer that records what each live query read, and the logical decoding output plugin that matches each committed change against those read sets |
+| `pgkyber/` | The extension, C with PGXS: the observer that records what each live query read, the logical decoding output plugin that matches each committed change against those read sets, and the worker that reruns live queries inside the server |
 | `examples/` | Projects that use Kyber, Reylo's `.sql` imports among them |
 | `scripts/cluster.sh` | A throwaway Postgres cluster with logical decoding on, for the tests |
 | `docs/design.md` | How live queries work, and why |
@@ -21,7 +21,7 @@ Kyber makes any Postgres query live: its result now, then again after every comm
 ## Checks
 
 - `nub run typecheck` in `kyberpg/`.
-- `KYBER_TEST_PG=<url> nub run test` in `kyberpg/`: the driver, and live queries over pgoutput. With `KYBER_TEST_PGKYBER=1` and the extension created in that database, live queries over pgkyber's filter too; with `KYBER_TEST_SERVER=1` and the extension preloaded, inside the server too. `KYBER_ORACLE=<rounds>` runs the oracle in each of those modes.
+- `KYBER_TEST_PG=<url> nub run test` in `kyberpg/`: the driver, and live queries rerun in the client where the extension is created in that database, and inside the server too where it is also preloaded. `KYBER_ORACLE=<rounds>` runs the oracle in each of those modes. Some tests make and drop databases of their own on that server (`kyber_test_bare`, `kyber_test_precision`).
 - `make -C pgkyber installcheck PG_CONFIG=<pg_config>` against a running server with the extension installed.
 
 ## Rules

@@ -1,18 +1,25 @@
-// What the pgkyber extension adds: precision. A write that falls outside every range a live query
-// scanned, and touches no row it returned, does not run the query again. Needs KYBER_TEST_PGKYBER=1
-// and the extension created in the test database.
+// pgkyber's precision, counted in the client's reruns: a write that falls outside every range a
+// live query scanned, and touches no row it returned, does not run the query again. Needs the
+// extension created in the test database.
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { kyberpg, LiveError } from "../src/index.ts";
-import { Reader, sleep } from "./helpers.ts";
+import { liveModes, Reader, sleep } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
-const skip = !url ? "KYBER_TEST_PG names no test database" : !process.env.KYBER_TEST_PGKYBER ? "KYBER_TEST_PGKYBER is not set" : false;
+const { skip } = await liveModes(url);
+// A database of its own: these tests count reruns, and another test file's writes reach a query
+// while its first run watches every table, rerunning it at a moment no test here chose.
+const db = url ? Object.assign(new URL(url), { pathname: "/kyber_test_precision" }).href : "";
 
 describe("pgkyber's precision", { skip }, () => {
-  const sql = kyberpg(url!, { max: 6, live: { mode: "pgkyber" } });
+  const admin = kyberpg(url!, { max: 1 });
+  const sql = kyberpg(db, { max: 6, live: { mode: "client" } });
 
   before(async () => {
+    await admin.unsafe("drop database if exists kyber_test_precision with (force)");
+    await admin.unsafe("create database kyber_test_precision");
+    await sql.unsafe("create extension pgkyber");
     await sql.unsafe(`drop table if exists px_items, px_tags, px_full, px_nokey cascade`);
     await sql.unsafe(`create table px_items (id uuid primary key, owner text not null, at timestamptz not null, title text)`);
     await sql.unsafe(`create index on px_items (owner, at)`);
@@ -27,7 +34,11 @@ describe("pgkyber's precision", { skip }, () => {
     await sql.unsafe(`insert into px_nokey select g % 50, 'v' from generate_series(1, 1000) g`);
     await sql.unsafe(`analyze px_items, px_full, px_nokey`);
   });
-  after(() => sql.end());
+  after(async () => {
+    await sql.end();
+    await admin.unsafe("drop database if exists kyber_test_precision with (force)");
+    await admin.end();
+  });
 
   /** Waits for in-flight reruns to settle, then returns how many runs the query has had. */
   const settled = async (live: { runs: number }) => {
@@ -83,7 +94,7 @@ describe("pgkyber's precision", { skip }, () => {
 
   test("a nested loop's probes: only the keys it probed reach it", async () => {
     // A client whose planner must use a nested loop, so each outer row probes the inner index.
-    const nested = kyberpg(url!, { max: 3, live: { mode: "pgkyber" }, connection: { enable_hashjoin: "off", enable_mergejoin: "off" } });
+    const nested = kyberpg(db, { max: 3, live: { mode: "client" }, connection: { enable_hashjoin: "off", enable_mergejoin: "off" } });
     try {
       await sql.unsafe(`insert into px_tags select id, 'seed' from px_items on conflict do nothing`);
       await sql.unsafe(`analyze px_tags`);
@@ -136,7 +147,7 @@ describe("pgkyber's precision", { skip }, () => {
   test("a replication role other than the queries' is refused, since pgkyber takes read sets only from the stream's own role", async () => {
     const port = new URL(url!).port;
     await sql.unsafe("alter role kyber_scram replication");
-    const other = kyberpg(url!, { live: { mode: "pgkyber", url: `postgres://kyber_scram:secret@127.0.0.1:${port}/${new URL(url!).pathname.slice(1)}` } });
+    const other = kyberpg(db, { live: { mode: "client", url: `postgres://kyber_scram:secret@127.0.0.1:${port}/kyber_test_precision` } });
     try {
       const live = other.unsafe("select 1 as one").live();
       await assert.rejects(async () => {
