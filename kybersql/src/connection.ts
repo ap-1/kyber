@@ -168,7 +168,7 @@ export class Connection {
             const mechanisms: string[] = [];
             for (let s = r.cstring(); s !== ""; s = r.cstring()) mechanisms.push(s);
             if (!mechanisms.includes("SCRAM-SHA-256"))
-              throw new ConnectionError(`The server offers only ${mechanisms.join(", ")}, and kyberpg speaks SCRAM-SHA-256`);
+              throw new ConnectionError(`The server offers only ${mechanisms.join(", ")}, and kybersql speaks SCRAM-SHA-256`);
             scram = new Scram(await password());
             const first = new TextEncoder().encode(scram.first());
             return send(new Writer().begin("p").cstring("SCRAM-SHA-256").int32(first.length).bytes(first).end().flush());
@@ -178,7 +178,7 @@ export class Connection {
             return send(new Writer().begin("p").bytes(new TextEncoder().encode(final)).end().flush());
           }
           if (code === 12) return scram!.verify(new TextDecoder().decode(r.rest()));
-          throw new ConnectionError(`The server asks for authentication method ${code}, which kyberpg does not speak`);
+          throw new ConnectionError(`The server asks for authentication method ${code}, which kybersql does not speak`);
         }
         case "E":
           throw new PostgresError(noticeFields(m.body));

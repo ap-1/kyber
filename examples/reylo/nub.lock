@@ -8,9 +8,9 @@ importers:
 
   .:
     dependencies:
-      kyberpg:
-        specifier: link:../../kyberpg
-        version: link:../../kyberpg
+      kybersql:
+        specifier: link:../../kybersql
+        version: link:../../kybersql
       reylo:
         specifier: link:../../../reylo/.frizz/worktrees/standard-query/dist/reylo
         version: link:../../../reylo/.frizz/worktrees/standard-query/dist/reylo

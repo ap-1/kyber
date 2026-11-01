@@ -3,7 +3,7 @@
 // extension created in the test database.
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
-import { kyberpg, LiveError } from "../src/index.ts";
+import { Postgres, LiveError } from "../src/index.ts";
 import { liveModes, Reader, sleep } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
@@ -13,8 +13,8 @@ const { skip } = await liveModes(url);
 const db = url ? Object.assign(new URL(url), { pathname: "/kyber_test_precision" }).href : "";
 
 describe("pgkyber's precision", { skip }, () => {
-  const admin = kyberpg(url!, { max: 1 });
-  const sql = kyberpg(db, { max: 6, live: { mode: "client" } });
+  const admin = new Postgres(url!, { max: 1 });
+  const sql = new Postgres(db, { max: 6, live: { mode: "client" } });
 
   before(async () => {
     await admin.unsafe("drop database if exists kyber_test_precision with (force)");
@@ -94,7 +94,7 @@ describe("pgkyber's precision", { skip }, () => {
 
   test("a nested loop's probes: only the keys it probed reach it", async () => {
     // A client whose planner must use a nested loop, so each outer row probes the inner index.
-    const nested = kyberpg(db, { max: 3, live: { mode: "client" }, connection: { enable_hashjoin: "off", enable_mergejoin: "off" } });
+    const nested = new Postgres(db, { max: 3, live: { mode: "client" }, connection: { enable_hashjoin: "off", enable_mergejoin: "off" } });
     try {
       await sql.unsafe(`insert into px_tags select id, 'seed' from px_items on conflict do nothing`);
       await sql.unsafe(`analyze px_tags`);
@@ -147,7 +147,7 @@ describe("pgkyber's precision", { skip }, () => {
   test("a replication role other than the queries' is refused, since pgkyber takes read sets only from the stream's own role", async () => {
     const port = new URL(url!).port;
     await sql.unsafe("alter role kyber_scram replication");
-    const other = kyberpg(db, { live: { mode: "client", url: `postgres://kyber_scram:secret@127.0.0.1:${port}/kyber_test_precision` } });
+    const other = new Postgres(db, { live: { mode: "client", url: `postgres://kyber_scram:secret@127.0.0.1:${port}/kyber_test_precision` } });
     try {
       const live = other.unsafe("select 1 as one").live();
       await assert.rejects(async () => {

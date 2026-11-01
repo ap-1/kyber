@@ -4,7 +4,7 @@
 // before. Runs with KYBER_ORACLE set (rounds), in every place the database lets live queries rerun.
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
-import { kyberpg } from "../src/index.ts";
+import { Postgres } from "../src/index.ts";
 import { apply, liveModes, Reader, replacer, sleep } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
@@ -17,7 +17,7 @@ if (skip) describe("the live oracle", { skip }, () => {});
 for (const mode of modes) {
   describe(`the live oracle, ${mode}`, () => {
     // Nested loops, so that inner scans probe an index once per outer row.
-    const sql = kyberpg(url!, { max: 8, live: { mode }, connection: { enable_hashjoin: "off", enable_mergejoin: "off" } });
+    const sql = new Postgres(url!, { max: 8, live: { mode }, connection: { enable_hashjoin: "off", enable_mergejoin: "off" } });
     const p = `oracle_${mode}`;
     before(async () => {
       await sql.unsafe(`drop table if exists ${p}_tasks, ${p}_members, ${p}_projects cascade`);

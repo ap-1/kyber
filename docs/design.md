@@ -69,7 +69,7 @@ The observer detects the clock wherever the executor plans it, an inlined SQL fu
 
 ## Measured
 
-On Postgres 18.6 on this Mac, one subscriber reading the rows of one owner out of 100, while 1,002 single-row updates ran to a 10,000-row table, 12 of them to that owner's rows (`kyberpg/bench/bytes.ts`), bytes to the client:
+On Postgres 18.6 on this Mac, one subscriber reading the rows of one owner out of 100, while 1,002 single-row updates ran to a 10,000-row table, 12 of them to that owner's rows (`kybersql/bench/bytes.ts`), bytes to the client:
 
 | Row width | Table by table (`pgoutput`) | In the client | Inside the server |
 | --- | --- | --- | --- |
@@ -83,15 +83,15 @@ From commit to event, on the same machine: about 1 to 2 ms in the client (it rer
 ## Tested
 
 - `pgkyber/test/`, pg_regress on Postgres 14, 17 and 18: what the observer records for each shape of query and each refusal (a bitmap `AND` that stops early, enum and array keys among them), and which commits the output plugin reports to which subscriptions. That includes a rollback, another role's read set (ignored), a date captured under another `DateStyle`, a column retyped under a watched query, a partition attached under one, and a commit its snapshot does not show reported for it at once.
-- `kyberpg/test/`, against a server, on Postgres 14, 17 and 18: the driver, SCRAM and MD5, a live query refused in a database without the extension, and every live test in both modes (45 tests), row-level security per subscriber among them. Those cover keyed and unkeyed events, writes that change nothing, rollbacks, reads inside a PL/pgSQL function, refusals, and an oracle that runs four writers at once and checks that every delivered batch's events rebuild its value and that the final value equals a fresh run. Counting the client's reruns, in a database of their own, they add precision on text and timestamptz ranges, a row moved out of its range, nested-loop probes, `REPLICA IDENTITY FULL`, and tables without a replica identity.
-- `kyberpg/test/oracle.test.ts`, with `KYBER_ORACLE=<rounds>`: eight statements live at once (an index range, a date window, a join probed by a nested loop, `EXISTS`, an aggregate, an `ORDER BY … LIMIT` window, a PL/pgSQL function, a count) under four concurrent writers. The writers run transactions with savepoints, some rolled back, followed in every round by single writes, each checked alone, so that a missed change cannot hide behind a later commit. It passed 20 rounds on Postgres 18 and 10 each on 14 and 17, in both modes. A driver, or a worker, that drops one commit in two fails it.
-- `examples/reylo/`: Reylo's `.sql` imports typed by the content mapper and run on `kyberpg` as Standard Queries, once and live.
+- `kybersql/test/`, against a server, on Postgres 14, 17 and 18: the driver, SCRAM and MD5, a live query refused in a database without the extension, and every live test in both modes (45 tests), row-level security per subscriber among them. Those cover keyed and unkeyed events, writes that change nothing, rollbacks, reads inside a PL/pgSQL function, refusals, and an oracle that runs four writers at once and checks that every delivered batch's events rebuild its value and that the final value equals a fresh run. Counting the client's reruns, in a database of their own, they add precision on text and timestamptz ranges, a row moved out of its range, nested-loop probes, `REPLICA IDENTITY FULL`, and tables without a replica identity.
+- `kybersql/test/oracle.test.ts`, with `KYBER_ORACLE=<rounds>`: eight statements live at once (an index range, a date window, a join probed by a nested loop, `EXISTS`, an aggregate, an `ORDER BY … LIMIT` window, a PL/pgSQL function, a count) under four concurrent writers. The writers run transactions with savepoints, some rolled back, followed in every round by single writes, each checked alone, so that a missed change cannot hide behind a later commit. It passed 20 rounds on Postgres 18 and 10 each on 14 and 17, in both modes. A driver, or a worker, that drops one commit in two fails it.
+- `examples/reylo/`: Reylo's `.sql` imports typed by the content mapper and run on `kybersql` as Standard Queries, once and live.
 
 An independent review on 2026-10-27 found three crashes (a bitmap `AND` stopping early, enum, array and range keys, a column retyped under a watched query) and the two missed-change windows above. Each has a fix and a test.
 
 ## Not built yet
 
-- **Browsers and serverless functions.** A gateway that holds WebSockets or SSE for browsers and subscribes for them (`as` each user), with grants that name a statement and `awaitTxId`. Inside the server a client needs only an ordinary connection, so the gateway is a thin process over `kyberpg`; in the client, each driver process holds one temporary slot.
+- **Browsers and serverless functions.** A gateway that holds WebSockets or SSE for browsers and subscribes for them (`as` each user), with grants that name a statement and `awaitTxId`. Inside the server a client needs only an ordinary connection, so the gateway is a thin process over `kybersql`; in the client, each driver process holds one temporary slot.
 - **Sharing reruns across subscribers.** Inside the server, two subscriptions with the same statement, parameters, role and settings each rerun; they could share one.
 - **An inferred result key.** Reylo's engine could infer which columns identify a row of a result, so that `key` is typed and needs no function.
 - **Coalescing and budgets under load.** Batching reruns of one statement across subscribers, conflation for slow readers, and a cap on result size.

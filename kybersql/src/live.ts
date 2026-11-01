@@ -750,7 +750,7 @@ class Server {
   async #listen(): Promise<void> {
     while (!this.#stopped) {
       try {
-        this.#conn ??= await new Connection({ ...this.#options, params: { ...this.#options.params, application_name: "kyberpg live" } }).connect();
+        this.#conn ??= await new Connection({ ...this.#options, params: { ...this.#options.params, application_name: "kybersql live" } }).connect();
         const r = await this.#conn.query("select seq::text, sub::text, body from kyber.next($1, $2, $3, $4)", [this.channel, this.#after, "5000", this.#epoch]);
         for (const [seq, id, body] of r.rows as [string, string, string][]) this.#receive(seq, id, JSON.parse(body));
       } catch (e) {

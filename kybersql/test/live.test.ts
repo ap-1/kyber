@@ -2,7 +2,7 @@
 // client where pgkyber is created in it, inside the server where it is also preloaded.
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
-import { kyberpg, LiveError, type StandardQueryV1 } from "../src/index.ts";
+import { Postgres, LiveError, type StandardQueryV1 } from "../src/index.ts";
 import { apply, liveModes, Reader, replacer, sleep } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
@@ -11,7 +11,7 @@ const { modes, skip } = await liveModes(url);
 describe("live queries without pgkyber", { skip: url ? false : "KYBER_TEST_PG names no test database" }, () => {
   // A database of its own, without the extension.
   const bare = url ? Object.assign(new URL(url), { pathname: "/kyber_test_bare" }).href : "";
-  const admin = kyberpg(url!, { max: 1 });
+  const admin = new Postgres(url!, { max: 1 });
   before(async () => {
     await admin.unsafe("drop database if exists kyber_test_bare");
     await admin.unsafe("create database kyber_test_bare");
@@ -22,7 +22,7 @@ describe("live queries without pgkyber", { skip: url ? false : "KYBER_TEST_PG na
   });
 
   test("refuse to start, saying what to install, while queries run", async () => {
-    const sql = kyberpg(bare, { max: 2 });
+    const sql = new Postgres(bare, { max: 2 });
     try {
       assert.deepEqual(await sql.unsafe("select 1::int4 as one"), [{ one: 1 }]);
       const live = sql.unsafe("select 1::int4 as one").live();
@@ -39,7 +39,7 @@ if (skip) describe("live queries", { skip }, () => {});
 
 for (const mode of modes) {
   describe(`live queries, ${mode}`, () => {
-    const sql = kyberpg(url!, { max: 6, live: { mode } });
+    const sql = new Postgres(url!, { max: 6, live: { mode } });
     const t = `live_${mode}`;
     type Todo = { id: number; owner: number; title: string; done: boolean };
 

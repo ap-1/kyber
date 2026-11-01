@@ -1,6 +1,6 @@
-// kyberpg: a Postgres driver whose queries can also be read live.
+// kybersql: a Postgres client whose queries can also be read live.
 //
-//   const sql = kyberpg(process.env.DATABASE_URL);
+//   const sql = new Postgres(process.env.DATABASE_URL);
 //   const users = await sql`select id, name from users where team = ${team}`;
 //   const user = await sql.query(getUser, { id: 1 });              // any Standard Query, such as a Reylo import
 //   for await (const e of sql.live(listTodos, { owner })) …        // the same query, live
@@ -168,8 +168,21 @@ async function execute<T>(c: Connection, s: Statement<T>): Promise<T> {
 
 const ISOLATION = { ReadUncommitted: "READ UNCOMMITTED", ReadCommitted: "READ COMMITTED", RepeatableRead: "REPEATABLE READ", Serializable: "SERIALIZABLE" };
 
-/** A Postgres client: a pool of connections, statements written by hand or Standard Queries, and live queries. */
-export function kyberpg(url?: string | Options, options: Options = {}): Sql {
+/**
+ * A Postgres client: a pool of connections, statements written by hand or Standard Queries, and
+ * live queries. The client is itself the tagged template, so `new Postgres(url)` returns a function
+ * whose prototype is this class's.
+ */
+export interface Postgres extends Sql {}
+export class Postgres {
+  constructor(url?: string | Options, options: Options = {}) {
+    return Object.setPrototypeOf(client(url, options), new.target.prototype) as Postgres;
+  }
+}
+// A client is a function, so it keeps Function's methods under the class's own.
+Object.setPrototypeOf(Postgres.prototype, Function.prototype);
+
+function client(url: string | Options | undefined, options: Options): Sql {
   if (typeof url === "object") [url, options] = [undefined, url];
   const resolved = resolve(url, options);
   const pool = new Pool(resolved, options.max ?? 10);
@@ -218,5 +231,3 @@ export function kyberpg(url?: string | Options, options: Options = {}): Sql {
     },
   });
 }
-
-export default kyberpg;

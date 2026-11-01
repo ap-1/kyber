@@ -1,7 +1,7 @@
 {
-  "name": "kyberpg",
+  "name": "kybersql",
   "version": "0.0.0",
-  "description": "A Postgres driver whose queries can also be read live",
+  "description": "A Postgres client whose queries can also be read live",
   "license": "MIT",
   "type": "module",
   "private": true,

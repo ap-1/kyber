@@ -1,11 +1,11 @@
-// A Reylo import on kyberpg: run once, then live. Every type here comes from the database.
-import { kyberpg } from "kyberpg";
+// A Reylo import on kybersql: run once, then live. Every type here comes from the database.
+import { Postgres } from "kybersql";
 import addTodo from "../queries/add_todo.sql";
 import countOpen from "../queries/count_open.sql";
 import finishTodo from "../queries/finish_todo.sql";
 import listTodos from "../queries/list_todos.sql";
 
-const sql = kyberpg(process.env.DATABASE_URL);
+const sql = new Postgres(process.env.DATABASE_URL);
 
 // An ordinary query: the import's input in, its output back.
 const todos = await sql.query(listTodos, { owner: "ada" });

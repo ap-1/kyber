@@ -1,6 +1,6 @@
 # Kyber example: Reylo's `.sql` imports, live
 
-A Node project whose queries are `.sql` files typed by Reylo, run on `kyberpg` once and then live. `kyberpg` runs an import through its Standard Query member, `~standard.query`, and imports nothing of Reylo's: the import's input goes in, its output comes back, the same values `.run()` returns. A live query delivers that output again after every commit that changes it, as events whose rows have the import's row type.
+A Node project whose queries are `.sql` files typed by Reylo, run on `kybersql` once and then live. `kybersql` runs an import through its Standard Query member, `~standard.query`, and imports nothing of Reylo's: the import's input goes in, its output comes back, the same values `.run()` returns. A live query delivers that output again after every commit that changes it, as events whose rows have the import's row type.
 
 ```ts
 const todos = await sql.query(listTodos, { owner: "ada" });                       // { id: string; title: string; done: boolean; created_at: string }[]

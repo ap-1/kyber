@@ -3,10 +3,10 @@
 Any Postgres query, live: its result now, then again after every commit that changes it, as events.
 
 ```ts
-import { kyberpg } from "kyberpg";
+import { Postgres } from "kybersql";
 import listTodos from "./queries/list_todos.sql"; // a Reylo import, or any Standard Query
 
-const sql = kyberpg(process.env.DATABASE_URL);
+const sql = new Postgres(process.env.DATABASE_URL);
 
 const todos = await sql.query(listTodos, { owner: me });
 
@@ -24,9 +24,9 @@ SQL written by hand works too: `` sql`select id, title from todos where owner = 
 
 | Part | What it is |
 | --- | --- |
-| [`kyberpg/`](kyberpg/README.md) | The driver: a Postgres client in TypeScript (pipelined, SCRAM, TLS), which runs SQL written by hand or any Standard Query, and reads any of them live |
+| [`kybersql/`](kybersql/README.md) | The driver: a Postgres client in TypeScript (pipelined, SCRAM, TLS), which runs SQL written by hand or any Standard Query, and reads any of them live |
 | [`pgkyber/`](pgkyber/README.md) | The extension live queries need: records what each one read and matches every committed change against it inside the server; preloaded, it reruns them inside Postgres, as each subscriber's role, so only the rows that change leave it |
-| [`examples/reylo/`](examples/reylo/README.md) | Reylo's `.sql` imports on `kyberpg`, typed from the database, run and live |
+| [`examples/reylo/`](examples/reylo/README.md) | Reylo's `.sql` imports on `kybersql`, typed from the database, run and live |
 | [`docs/design.md`](docs/design.md) | How it works, what it refuses, and what was measured |
 
 Live queries need `pgkyber` in the database. Preloaded, it reruns them inside Postgres, and the client needs only an ordinary connection; installed without the preload, the client reruns a query only when a commit touched the ranges and rows it read. Without the extension a live query refuses to start, saying what to install, and every other query runs on any Postgres.

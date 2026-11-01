@@ -1,4 +1,4 @@
-// Values between JavaScript and the text format. kyberpg binds every parameter as text of no
+// Values between JavaScript and the text format. kybersql binds every parameter as text of no
 // declared type (oid 0), so the server reads it as whatever the statement makes the parameter, and
 // reads every result as text.
 //

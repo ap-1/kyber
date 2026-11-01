@@ -10,7 +10,7 @@
     "test": "node --env-file-if-exists=.env --import reylo/register --test"
   },
   "dependencies": {
-    "kyberpg": "link:../../kyberpg",
+    "kybersql": "link:../../kybersql",
     "reylo": "link:../../../reylo/.frizz/worktrees/standard-query/dist/reylo"
   },
   "devDependencies": {

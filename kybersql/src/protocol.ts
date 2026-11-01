@@ -1,4 +1,4 @@
-// The Postgres frontend/backend protocol, version 3.0: the messages kyberpg writes and a reader for
+// The Postgres frontend/backend protocol, version 3.0: the messages kybersql writes and a reader for
 // the messages the server sends. https://www.postgresql.org/docs/current/protocol-message-formats.html
 
 const encoder = new TextEncoder();

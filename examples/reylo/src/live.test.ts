@@ -1,14 +1,14 @@
-// A Reylo import on kyberpg, live. Each test has an owner of its own.
+// A Reylo import on kybersql, live. Each test has an owner of its own.
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { after, test } from "node:test";
-import { kyberpg, type LiveBatch } from "kyberpg";
+import { Postgres, type LiveBatch } from "kybersql";
 import addTodo from "../queries/add_todo.sql";
 import countOpen from "../queries/count_open.sql";
 import finishTodo from "../queries/finish_todo.sql";
 import listTodos from "../queries/list_todos.sql";
 
-const sql = kyberpg(process.env.DATABASE_URL);
+const sql = new Postgres(process.env.DATABASE_URL);
 after(() => sql.end());
 
 /** The batches of a live query, one at a time. */
@@ -21,7 +21,7 @@ function reader<T>(batches: AsyncIterable<LiveBatch<T>>) {
   };
 }
 
-test("an import runs on kyberpg with .run()'s input and output", async () => {
+test("an import runs on kybersql with .run()'s input and output", async () => {
   const owner = randomUUID();
   const { id, txid } = await sql.query(addTodo, { owner, title: "one" });
   assert.match(id, /^[0-9a-f-]{36}$/);

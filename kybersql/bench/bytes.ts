@@ -2,13 +2,13 @@
 // do, read by one subscriber rerunning in the client (the stream pgkyber's plugin filters: only the
 // commits that reached it) and inside the server (only the edits of each changed result).
 // KYBER_BENCH_PG names a database with pgkyber created, and preloaded for the second.
-import { kyberpg } from "../src/index.ts";
+import { Postgres } from "../src/index.ts";
 import { Connection } from "../src/connection.ts";
 import { resolve } from "../src/options.ts";
 import { Feed } from "../src/replication.ts";
 
 const url = process.env.KYBER_BENCH_PG ?? "postgres://postgres@127.0.0.1:56410/postgres";
-const sql = kyberpg(url, { max: 2 });
+const sql = new Postgres(url, { max: 2 });
 await sql.unsafe("drop table if exists bench_items");
 await sql.unsafe("create table bench_items (id int primary key, owner int not null, title text not null)");
 await sql.unsafe("create index on bench_items (owner)");

@@ -1,9 +1,9 @@
-// What the type check proves of a Reylo import on kyberpg: nothing here runs.
-import type { kyberpg } from "kyberpg";
+// What the type check shows of a Reylo import on kybersql: nothing here runs.
+import type { Postgres } from "kybersql";
 import countOpen from "../queries/count_open.sql";
 import listTodos from "../queries/list_todos.sql";
 
-declare const sql: ReturnType<typeof kyberpg>;
+declare const sql: Postgres;
 
 export async function checks() {
   const todos = await sql.query(listTodos, { owner: "ada" });

@@ -6,7 +6,7 @@
   "license": "mit",
   "provides": {
     "pgkyber": {
-      "abstract": "The observer and the logical decoding output plugin behind kyberpg's live queries",
+      "abstract": "The observer and the logical decoding output plugin behind kybersql's live queries",
       "file": "sql/pgkyber--0.1.0.sql",
       "version": "0.1.0"
     }

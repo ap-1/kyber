@@ -1,4 +1,4 @@
-import { kyberpg, type LiveBatch, type LiveEvent, type LiveQuery } from "../src/index.ts";
+import { Postgres, type LiveBatch, type LiveEvent, type LiveQuery } from "../src/index.ts";
 
 /**
  * Where live queries can rerun on the test database: in the client where pgkyber is created in it,
@@ -6,7 +6,7 @@ import { kyberpg, type LiveBatch, type LiveEvent, type LiveQuery } from "../src/
  */
 export async function liveModes(url: string | undefined): Promise<{ modes: ("client" | "server")[]; skip: string | false }> {
   if (!url) return { modes: [], skip: "KYBER_TEST_PG names no test database" };
-  const sql = kyberpg(url, { max: 1 });
+  const sql = new Postgres(url, { max: 1 });
   try {
     const installed = (await sql.unsafe("select 1 from pg_extension where extname = 'pgkyber'")).length > 0;
     if (!installed) return { modes: [], skip: "pgkyber is not created in the test database (CREATE EXTENSION pgkyber)" };

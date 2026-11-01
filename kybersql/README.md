@@ -1,11 +1,11 @@
-# kyberpg
+# kybersql
 
-A Postgres driver whose queries can also be read live.
+A Postgres client whose queries can also be read live.
 
 ```ts
-import { kyberpg } from "kyberpg";
+import { Postgres } from "kybersql";
 
-const sql = kyberpg(process.env.DATABASE_URL);          // a URL, or { host, port, user, password, database, ssl, max }
+const sql = new Postgres(process.env.DATABASE_URL);      // a URL, or { host, port, user, password, database, ssl, max }
 ```
 
 ## Queries
@@ -26,7 +26,7 @@ Statements are pipelined: many in flight on few connections (`max`, 10 by defaul
 
 SQL written by hand gets one value per type, as a Reylo import does: `bool` a boolean, `int2` `int4` `oid` `float4` `float8` a number, `int8` a BigInt, `numeric` its exact text, `timestamptz` the instant in UTC as ISO text, `timestamp` the wall-clock text, `json` and `jsonb` the parsed value, `bytea` a Uint8Array, arrays of these as arrays, and every other type its text. No value is a Date, which cannot hold a timestamp's microseconds.
 
-A Standard Query (`~standard.query`: `dialect`, `text`, `encode`, `decode`) decodes its own rows: kyberpg binds what `encode` returns, reads every row as text, and returns what `decode` returns. A query for another database is refused.
+A Standard Query (`~standard.query`: `dialect`, `text`, `encode`, `decode`) decodes its own rows: kybersql binds what `encode` returns, reads every row as text, and returns what `decode` returns. A query for another database is refused.
 
 ## Live queries
 
@@ -46,7 +46,7 @@ A result that is a list gets row events, each index into the list as the events 
 Live queries need the [pgkyber](../pgkyber/README.md) extension in the database; without it, one refuses to start and says what to install. Where it reruns, set with `live: { mode }`; `auto`, the default, picks `server` where the extension is preloaded, else `client`:
 
 - `server`: the extension's worker reruns each live query inside Postgres and sends only the edits of each changed result. The client opens no replication connection: one `kyber.subscribe` per query, and one connection waiting in `kyber.next`.
-- `client`: the server matches each commit against the ranges and rows the query read, and the client reruns the query when one reaches it. Each kyberpg client holds one replication connection, on a temporary slot that ends with it, opened at the first live query and closed after the last; it needs `wal_level = logical` and a role with `REPLICATION`. `live: { url }` sends it somewhere else than the queries, such as a direct URL when the queries go through a pooler, which does not carry replication.
+- `client`: the server matches each commit against the ranges and rows the query read, and the client reruns the query when one reaches it. Each client holds one replication connection, on a temporary slot that ends with it, opened at the first live query and closed after the last; it needs `wal_level = logical` and a role with `REPLICATION`. `live: { url }` sends it somewhere else than the queries, such as a direct URL when the queries go through a pooler, which does not carry replication.
 
 `as` runs a live query as someone else, every time it runs: a role this client's own may `SET ROLE` to, and settings for it, so that row-level security filters it as that subscriber's own query. A gateway subscribing for its users is the case:
 

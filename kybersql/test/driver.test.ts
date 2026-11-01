@@ -1,14 +1,26 @@
 // The driver against a real server: KYBER_TEST_PG names a throwaway one (scripts/cluster.sh).
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
-import { kyberpg, PostgresError, type StandardQueryV1 } from "../src/index.ts";
+import { Postgres, PostgresError, type StandardQueryV1 } from "../src/index.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skip = url ? false : "KYBER_TEST_PG names no test database";
 
-describe("kyberpg", { skip }, () => {
-  const sql = kyberpg(url!, { max: 4 });
+describe("the Postgres client", { skip }, () => {
+  const sql = new Postgres(url!, { max: 4 });
   after(() => sql.end());
+
+  test("a client is a Postgres, and is itself the tagged template", async () => {
+    assert.ok(sql instanceof Postgres);
+    assert.equal(typeof sql, "function");
+    const { port, hostname, pathname } = new URL(url!);
+    const fromOptions = new Postgres({ host: hostname, port: Number(port), user: "postgres", database: pathname.slice(1), max: 1 });
+    try {
+      assert.deepEqual(await fromOptions`select 1::int4 as one`, [{ one: 1 }]);
+    } finally {
+      await fromOptions.end();
+    }
+  });
 
   test("a tagged template binds each value as a parameter", async () => {
     const rows = await sql`select ${1}::int4 as a, ${"x"}::text as b, ${null}::text as c, ${true}::bool as d`;
@@ -120,7 +132,7 @@ describe("authentication", { skip }, () => {
   const port = url ? new URL(url).port : "";
   for (const user of ["kyber_scram", "kyber_md5"]) {
     test(`${user} signs in with its password`, async () => {
-      const sql = kyberpg(`postgres://${user}:secret@127.0.0.1:${port}/postgres`);
+      const sql = new Postgres(`postgres://${user}:secret@127.0.0.1:${port}/postgres`);
       try {
         assert.deepEqual(await sql`select current_user as u`, [{ u: user }]);
       } finally {
@@ -128,7 +140,7 @@ describe("authentication", { skip }, () => {
       }
     });
     test(`${user} with a wrong password is refused`, async () => {
-      const sql = kyberpg(`postgres://${user}:wrong@127.0.0.1:${port}/postgres`);
+      const sql = new Postgres(`postgres://${user}:wrong@127.0.0.1:${port}/postgres`);
       try {
         await assert.rejects(async () => await sql`select 1`, (e: unknown) => e instanceof PostgresError && e.code === "28P01");
       } finally {

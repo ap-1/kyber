@@ -14,7 +14,7 @@ export interface Options {
   tls?: tls.ConnectionOptions;
   /** The most connections the pool opens; 10 by default. */
   max?: number;
-  /** `application_name`; `kyberpg` by default. */
+  /** `application_name`; `kybersql` by default. */
   applicationName?: string;
   /** Run-time settings for every connection, sent as startup parameters: `{ search_path: "app" }`. */
   connection?: Record<string, string>;
@@ -57,7 +57,7 @@ export function resolve(url: string | undefined, o: Options): ConnectionOptions 
     database: o.database ?? fromUrl.database ?? env.PGDATABASE ?? user,
     ssl: ssl === "allow" ? "prefer" : ssl,
     tls: o.tls,
-    params: { application_name: o.applicationName ?? fromUrl.params?.application_name ?? "kyberpg", ...fromUrl.params, ...o.connection },
+    params: { application_name: o.applicationName ?? fromUrl.params?.application_name ?? "kybersql", ...fromUrl.params, ...o.connection },
     connectTimeoutMs: o.connectTimeoutMs ?? fromUrl.connectTimeoutMs,
     onnotice: o.onnotice,
   };
