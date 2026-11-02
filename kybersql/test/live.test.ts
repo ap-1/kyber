@@ -245,6 +245,23 @@ for (const mode of modes) {
       await live.close();
     });
 
+    if (mode === "server")
+      test("a result past pgkyber.max_result_rows ends the live query, saying so", async () => {
+        const capped = new Postgres(url!, { max: 2, live: { mode }, connection: { "pgkyber.max_result_rows": "5" } });
+        try {
+          const small = capped.unsafe<{ id: number }[]>(`select id from ${t}_todos order by id limit 5`).live();
+          await small.sync();
+          assert.equal(small.value!.length, 5);
+          const big = capped.unsafe(`select id from ${t}_todos order by id`).live();
+          await assert.rejects(async () => {
+            for await (const _ of big) void _;
+          }, (e) => e instanceof LiveError && /max_result_rows/.test(e.message));
+          await small.close();
+        } finally {
+          await capped.end();
+        }
+      });
+
     test("the oracle: under concurrent writes, every delivered state is the query's result, and the events reach it", async () => {
       await sql.unsafe(`truncate ${t}_todos`);
       const statements = [

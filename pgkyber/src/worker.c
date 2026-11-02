@@ -404,9 +404,9 @@ kyber_subscribe(PG_FUNCTION_ARGS)
 	db = ensure_worker();
 	id = (int64) pg_atomic_fetch_add_u64(&shared->next_id, 1);
 	{
-		Oid			types[8] = {INT8OID, INT8OID, OIDOID, TEXTOID, TEXTARRAYOID, TEXTARRAYOID, TEXTOID, OIDOID};
-		Datum		values[8];
-		char		nulls[9] = "        ";
+		Oid			types[9] = {INT8OID, INT8OID, OIDOID, TEXTOID, TEXTARRAYOID, TEXTARRAYOID, TEXTOID, OIDOID, INT4OID};
+		Datum		values[9];
+		char		nulls[10] = "         ";
 
 		values[0] = Int64GetDatum(id);
 		values[1] = Int64GetDatum(channel);
@@ -416,11 +416,12 @@ kyber_subscribe(PG_FUNCTION_ARGS)
 		values[5] = settings;
 		values[6] = CStringGetTextDatum("set");
 		values[7] = ObjectIdGetDatum(GetUserId());
+		values[8] = Int32GetDatum(kyber_max_result_rows);
 		if (PG_ARGISNULL(2))
 			nulls[4] = 'n';
 		if (PG_ARGISNULL(3))
 			nulls[5] = 'n';
-		request(db, "insert into kyber.requests (id, channel, role, query, params, settings, op, owner) values ($1, $2, $3, $4, $5, $6, $7, $8)", 8, types, values, nulls);
+		request(db, "insert into kyber.requests (id, channel, role, query, params, settings, op, owner, max_rows) values ($1, $2, $3, $4, $5, $6, $7, $8, $9)", 9, types, values, nulls);
 	}
 	touch_channel(channel, 0);
 	SpinLockAcquire(&shared->mutex);
@@ -635,6 +636,7 @@ typedef struct LiveQuery
 	char	  **params;			/* NULL for a NULL */
 	int			nsettings;
 	char	  **settings;		/* name, value, name, value */
+	int			max_rows;		/* pgkyber.max_result_rows when it was subscribed; 0 for no limit */
 	MemoryContext cxt;
 	MemoryContext result_cxt;
 	LiveResult *result;			/* the last delivered; NULL before the first */
@@ -961,13 +963,13 @@ key_part(StringInfo k, const char *v)
 		appendStringInfo(k, "%d:%s;", (int) strlen(v), v);
 }
 
-/* What makes two subscriptions one query: the role, the statement, its parameters and settings. */
+/* What makes two subscriptions one query: the role, the limit on rows, the statement, its parameters and settings. */
 static void
-query_key(StringInfo k, Oid role, const char *query, int nparams, char **params, int nsettings, char **settings)
+query_key(StringInfo k, Oid role, int max_rows, const char *query, int nparams, char **params, int nsettings, char **settings)
 {
 	int			i;
 
-	appendStringInfo(k, "%u;", role);
+	appendStringInfo(k, "%u;%d;", role, max_rows);
 	key_part(k, query);
 	appendStringInfo(k, "%d;", nparams);
 	for (i = 0; i < nparams; i++)
@@ -979,7 +981,7 @@ query_key(StringInfo k, Oid role, const char *query, int nparams, char **params,
 
 /* The query with this key, made when no subscription has it yet. */
 static LiveQuery *
-find_query(Oid role, const char *text, int nparams, char **params, int nsettings, char **settings)
+find_query(Oid role, int max_rows, const char *text, int nparams, char **params, int nsettings, char **settings)
 {
 	StringInfoData key;
 	uint64		hash;
@@ -991,7 +993,7 @@ find_query(Oid role, const char *text, int nparams, char **params, int nsettings
 				old;
 
 	initStringInfo(&key);
-	query_key(&key, role, text, nparams, params, nsettings, settings);
+	query_key(&key, role, max_rows, text, nparams, params, nsettings, settings);
 	hash = key_hash(key.data, key.len);
 	k = hash_search(keys, &hash, HASH_ENTER, &found);
 	if (!found)
@@ -1011,6 +1013,7 @@ find_query(Oid role, const char *text, int nparams, char **params, int nsettings
 	memcpy(q->key, key.data, key.len);
 	q->keylen = key.len;
 	q->role = role;
+	q->max_rows = max_rows;
 	q->query = MemoryContextStrdup(cxt, text);
 	q->nparams = nparams;
 	q->params = copy_texts(cxt, nparams, params);
@@ -1037,7 +1040,7 @@ read_requests(void)
 	StartTransactionCommand();
 	SPI_connect();
 	PushActiveSnapshot(GetTransactionSnapshot());
-	SPI_execute("delete from kyber.requests returning id, channel, role, query, params, settings, op, owner", false, 0);
+	SPI_execute("delete from kyber.requests returning id, channel, role, query, params, settings, op, owner, max_rows", false, 0);
 	for (i = 0; i < SPI_processed; i++)
 	{
 		HeapTuple	tup = SPI_tuptable->vals[i];
@@ -1065,8 +1068,12 @@ read_requests(void)
 			Sub		   *s;
 			MemoryContext old;
 
+			int			max_rows = DatumGetInt32(SPI_getbinval(tup, desc, 9, &isnull));
+
+			if (isnull)
+				max_rows = 0;
 			settings = text_array(SPI_getbinval(tup, desc, 6, &isnull), isnull, &nsettings, CurrentMemoryContext);
-			q = find_query(role, SPI_getvalue(tup, desc, 4), nparams, params, nsettings, settings);
+			q = find_query(role, max_rows, SPI_getvalue(tup, desc, 4), nparams, params, nsettings, settings);
 			s = MemoryContextAllocZero(worker_cxt, sizeof(Sub));
 			s->id = id;
 			s->channel = DatumGetInt64(SPI_getbinval(tup, desc, 2, &isnull));
@@ -1280,8 +1287,14 @@ run_one(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **error
 			memset(&eo, 0, sizeof(eo));
 			eo.params = params;
 			eo.read_only = true;
+			/* One row past the limit is enough to know it was passed. */
+			eo.tcount = q->max_rows > 0 ? (uint64) q->max_rows + 1 : 0;
 			if (SPI_execute_plan_extended(plan, &eo) != SPI_OK_SELECT)
 				ereport(ERROR, (errmsg("a live query is one SELECT")));
+			if (q->max_rows > 0 && SPI_processed > (uint64) q->max_rows)
+				ereport(ERROR,
+						(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+						 errmsg("the live query's result has more than %d rows, the most pgkyber.max_result_rows allows", q->max_rows)));
 		}
 		{
 			bool		refused = kyber_capture_refused();

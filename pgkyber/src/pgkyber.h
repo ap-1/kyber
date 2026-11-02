@@ -44,6 +44,9 @@
  *                                    in hex, as kyber_append_key_part writes it
  */
 
+/* pgkyber.c */
+extern int kyber_max_result_rows;
+
 /* observer.c */
 extern void kyber_observer_init(void);
 extern void kyber_capture_begin(void);

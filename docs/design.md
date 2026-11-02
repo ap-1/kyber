@@ -82,7 +82,7 @@ A live query that reads something no commit can report ends with a `LiveError` n
 - system catalogs, unlogged and temporary tables, materialized views and foreign tables;
 - writes.
 
-Sequences and sampled scans (`TABLESAMPLE`) are refused as well.
+Sequences and sampled scans (`TABLESAMPLE`) are refused as well. Inside the server, a result with more rows than `pgkyber.max_result_rows` (10,000 by default) ends the live query too: the worker keeps every result in memory, and the setting, which only a superuser may change, bounds what one subscriber holds there.
 
 The observer detects the clock wherever the executor plans it, an inlined SQL function's body included. It does not see a clock read inside a PL/pgSQL simple expression, which PL/pgSQL evaluates without the executor, nor a literal such as `'now'::timestamptz`, which is a constant by the time it is planned.
 

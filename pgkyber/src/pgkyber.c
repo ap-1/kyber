@@ -20,6 +20,8 @@
 #include "replication/message.h"
 #include "utils/builtins.h"
 
+#include "utils/guc.h"
+
 #include "pgkyber.h"
 
 PG_MODULE_MAGIC;
@@ -28,9 +30,17 @@ PG_MODULE_MAGIC;
 
 void		_PG_init(void);
 
+/* The most rows a live query's result may have inside the server; 0 for no limit. */
+int			kyber_max_result_rows = 10000;
+
 void
 _PG_init(void)
 {
+	/* Superuser-only: a role may not raise its own limit, so it bounds what one subscriber holds in the worker. */
+	DefineCustomIntVariable("pgkyber.max_result_rows",
+							"The most rows a live query's result may have inside the server; 0 for no limit.",
+							"A subscription keeps the limit in force when it subscribed; a result with more rows ends it with an error.",
+							&kyber_max_result_rows, 10000, 0, PG_INT32_MAX, PGC_SUSET, 0, NULL, NULL, NULL);
 	kyber_observer_init();
 	kyber_worker_init();
 }
