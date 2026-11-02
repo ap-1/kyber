@@ -7,6 +7,10 @@ settings:
 importers:
 
   .:
+    dependencies:
+      postgres:
+        specifier: 4.0.0
+        version: 4.0.0
     devDependencies:
       '@types/node':
         specifier: ^26.6.1
@@ -62,6 +66,10 @@ packages:
     cpu: [x64]
     os: [win32]
 
+  postgres@4.0.0:
+    resolution: {integrity: sha512-kBh8qXtcvvIAc00DftQyOxz7M/3Zxww1tRMXZPLzipNXXl5PIzHml+9zB3Mrge2U8ldc0WF1ZdLp1iYQi7Kh3A==}
+    engines: {node: '>=20'}
+
   typescript@7.1.0-dev.20261025.1:
     resolution: {integrity: sha512-1u67ixKQjsR3byrtf++84tP4L5LIKKRbprWD6Qpom/KYSzENbnTlO30DQeQU7qxnN8DUH1XEz2gg+LvH1x1lGA==}
     engines: {node: '>=16.20.0'}
@@ -96,6 +104,8 @@ snapshots:
 
   '@typescript/typescript-win32-x64@7.1.0-dev.20261025.1':
     optional: true
+
+  postgres@4.0.0: {}
 
   typescript@7.1.0-dev.20261025.1:
     optionalDependencies:

@@ -13,20 +13,20 @@
 //   marks the query dirty again: so no commit is missed between a rerun and the next, and none
 //   counts twice.
 import { randomBytes } from "node:crypto";
-import { Connection, type ConnectionOptions } from "./connection.ts";
+import { execute, type Field, type Link, type PgClient, type PgHandle, type Result, single } from "./client.ts";
 import { diff } from "./diff.ts";
-import type { LiveSettings } from "./options.ts";
-import type { Pool } from "./pool.ts";
-import { type Field, formatLsn, parseLsn } from "./protocol.ts";
-import { type Commit, Feed } from "./replication.ts";
+import { type LiveSettings, resolve } from "./options.ts";
+import { type Commit, Feed, formatLsn, parseLsn } from "./replication.ts";
 import { parseSnapshot, type Snapshot, visible, widen } from "./snapshot.ts";
-import { encode } from "./values.ts";
+import { encode, type Types } from "./values.ts";
 
 /** A statement, its parameters as text, and how its rows become its output. */
 export interface Statement<T> {
   text: string;
   params: readonly (string | null)[];
   decode(rows: (string | null)[][], fields: Field[]): T;
+  /** Learns what `decode` needs of the columns' types, through `h`, before it runs; undefined when it needs nothing. */
+  learn?(fields: Field[], h: PgHandle): Promise<void> | undefined;
 }
 
 type RowOf<T> = T extends readonly (infer R)[] ? R : never;
@@ -316,18 +316,22 @@ interface Run {
 }
 
 /** In a run's transaction, the subscriber's role and settings, local to it; one statement, pipelined. */
-function asSubscriber(c: Connection, sub: Subscription<any>): Promise<unknown> {
+function asSubscriber(q: Query, sub: Subscription<any>): Promise<unknown> {
   const as = sub.options.as;
   const pairs = [...(as?.role !== undefined ? [["role", as.role]] : []), ...Object.entries(as?.settings ?? {})];
   if (pairs.length === 0) return Promise.resolve();
-  return c.query("select set_config(n, v, true) from unnest($1::text[], $2::text[]) as s(n, v)", [encode(pairs.map((p) => p[0])), encode(pairs.map((p) => p[1]))]);
+  return q("select set_config(n, v, true) from unnest($1::text[], $2::text[]) as s(n, v)", [encode(pairs.map((p) => p[0])), encode(pairs.map((p) => p[1]))]);
 }
+
+/** One statement on a connection: its text, its parameters as text, whether to name it there. */
+type Query = (text: string, params?: readonly (string | null)[], prepare?: boolean) => Promise<Result>;
 
 /** Recent commits kept for the runs to check: more than any run's window of commits not yet visible. */
 const LOG_SIZE = 10_000;
 export class LiveManager {
-  readonly #pool: Pool;
-  readonly #connection: ConnectionOptions;
+  readonly #link: Link;
+  readonly #max: number;
+  readonly #types: Types;
   readonly #settings: LiveSettings;
   #feed: Feed | undefined;
   #starting: Promise<Feed> | undefined;
@@ -343,10 +347,26 @@ export class LiveManager {
   #waiters = new Set<() => void>();
   #requested = 0;
 
-  constructor(pool: Pool, connection: ConnectionOptions, settings: LiveSettings) {
-    this.#pool = pool;
-    this.#connection = connection;
+  constructor(link: Link, max: number, types: Types, settings: LiveSettings) {
+    this.#link = link;
+    this.#max = max;
+    this.#types = types;
     this.#settings = settings;
+  }
+
+  /** One statement on the shared pool. */
+  #query: Query = (text, params = [], prepare = true) => execute(this.#link.sql, this.#link.text, text, params, prepare);
+
+  /** A connection of the pool's for this caller alone, until `release`, and a way to run statements on it. */
+  async #reserve(): Promise<{ query: Query; handle: PgHandle; release(): void }> {
+    const h = await this.#link.sql.reserve();
+    return { query: (text, params = [], prepare = true) => execute(h, this.#link.text, text, params, prepare), handle: h, release: () => h.release() };
+  }
+
+  /** Learns the types a statement's decode needs, through `h`, when it needs any. */
+  async #learn(sub: Subscription<any>, fields: Field[], h: PgHandle): Promise<void> {
+    const learning = sub.statement.learn?.(fields, h);
+    if (learning) await learning;
   }
 
   subscribe<T>(statement: Statement<T>, options: LiveQueryOptions<T>): LiveQuery<T> {
@@ -383,8 +403,7 @@ export class LiveManager {
    */
   async sync(sub: Subscription<any>, timeout: number): Promise<void> {
     const deadline = Date.now() + timeout;
-    const c = await this.#pool.shared();
-    const target = parseLsn((await c.query("select kyber.position()::text")).rows[0]![0]!);
+    const target = parseLsn((await this.#query("select kyber.position()::text")).rows[0]![0]!);
     const mode = await this.#mode();
     for (;;) {
       if (sub.error !== undefined) throw sub.error;
@@ -413,10 +432,9 @@ export class LiveManager {
   /** Resolves once a subscription's result reflects one transaction, after it commits. */
   async awaitTxId(sub: Subscription<any>, txid: string, timeout: number): Promise<void> {
     const deadline = Date.now() + timeout;
-    const c = await this.#pool.shared();
     for (;;) {
       if (sub.named.has(txid)) return;
-      const status = (await c.query("select pg_xact_status($1::xid8)", [txid])).rows[0]![0];
+      const status = (await this.#query("select pg_xact_status($1::xid8)", [txid])).rows[0]![0];
       if (status === "committed") return this.sync(sub, Math.max(1, deadline - Date.now()));
       if (status === "aborted") throw new LiveError(`Transaction ${txid} rolled back`);
       if (status === null) throw new LiveError(`The server no longer knows whether transaction ${txid} committed`);
@@ -445,20 +463,18 @@ export class LiveManager {
   #mode(): Promise<"server" | "client"> {
     this.#resolvedMode ??= (async () => {
       const wanted = this.#settings.mode ?? "auto";
-      const c = await this.#pool.shared();
-      const installed = (await c.query("select 1 from pg_extension where extname = 'kyber'")).rows.length > 0;
+      const installed = (await this.#query("select 1 from pg_extension where extname = 'kyber'")).rows.length > 0;
       if (!installed)
         throw new LiveError(
           "Live queries need the kyber extension, which this database does not have: install it on the server, then CREATE EXTENSION kyber. Preloaded too (shared_preload_libraries = 'kyber'), it reruns them inside Postgres.",
         );
-      const preloaded = wanted !== "client" && (await c.query("select kyber.server()")).rows[0]![0] !== null;
+      const preloaded = wanted !== "client" && (await this.#query("select kyber.server()")).rows[0]![0] !== null;
       if (wanted === "server" && !preloaded)
         throw new LiveError("Live queries inside the server need the kyber extension preloaded: shared_preload_libraries = 'kyber', and a restart");
       const mode = preloaded ? "server" : "client";
       if (mode === "server")
         this.#server = new Server(
-          this.#pool,
-          this.#connection,
+          this.#link,
           (sub, e) => this.#fail(sub, e),
           (sub, run, txids, resynced) => this.#serverDeliver(sub, run, txids, resynced),
           () => this.#wake(),
@@ -504,8 +520,7 @@ export class LiveManager {
   async #unwatch(sub: Subscription<any>): Promise<void> {
     const feed = this.#feed;
     if (!feed || sub.running) return; // a running query is withdrawn when its run ends
-    const c = await this.#pool.shared().catch(() => undefined);
-    await c?.query("select kyber.unwatch($1, $2)", [feed.slot, String(sub.id)]).catch(() => {});
+    await this.#query("select kyber.unwatch($1, $2)", [feed.slot, String(sub.id)]).catch(() => {});
   }
 
   /** The replication stream, started on first use. */
@@ -513,8 +528,9 @@ export class LiveManager {
     if (this.#feed) return this.#feed;
     this.#starting ??= (async () => {
       if ((await this.#mode()) === "server") throw new LiveError("Live queries inside the server open no replication stream");
-      const options = this.#settings.url ? (await import("./options.ts")).resolve(this.#settings.url, {}) : this.#connection;
-      const feed = new Feed(options, {
+      const url = this.#settings.url;
+      const open = (params: Record<string, string>): PgClient => (url ? single(resolve(url, {}), params) : this.#link.open(params));
+      const feed = new Feed(open, {
         commit: (c) => this.#onCommit(feed, c),
         progress: () => this.#wake(),
         lost: (e) => this.#onLost(feed, e),
@@ -535,8 +551,7 @@ export class LiveManager {
         throw hint ? new LiveError(`${(e as Error).message} (${hint})`, { cause: e }) : e;
       }
       // kyber takes read sets only from the stream's own role.
-      const c = await this.#pool.shared();
-      const queries = (await c.query("select current_user")).rows[0]![0];
+      const queries = (await this.#query("select current_user")).rows[0]![0];
       if (queries !== feed.role) {
         await feed.stop();
         throw new LiveError(
@@ -627,7 +642,7 @@ export class LiveManager {
   }
 
   #drain(): void {
-    while (this.#running < Math.max(1, this.#pool.max - 1) && this.#queue.length) {
+    while (this.#running < Math.max(1, this.#max - 1) && this.#queue.length) {
       const sub = this.#queue.shift()!;
       if (sub.closed || sub.running) continue;
       this.#running++;
@@ -652,12 +667,13 @@ export class LiveManager {
     let feed: Feed;
     try {
       feed = await this.#ensureFeed();
-      const c = await this.#pool.reserve();
+      const c = await this.#reserve();
       try {
-        if (sub.awaiting.size) await this.#awaitVisible(c, sub.awaiting);
-        run = await this.#capture(c, feed, sub);
+        if (sub.awaiting.size) await this.#awaitVisible(c.query, sub.awaiting);
+        run = await this.#capture(c.query, feed, sub);
+        await this.#learn(sub, run.fields, c.handle);
       } finally {
-        this.#pool.release(c);
+        c.release();
       }
     } catch (e) {
       sub.running = false;
@@ -761,11 +777,11 @@ export class LiveManager {
   }
 
   /** Waits until committed transactions are visible to a new snapshot, for a while at most. */
-  async #awaitVisible(c: Connection, xids: Set<bigint>): Promise<void> {
+  async #awaitVisible(q: Query, xids: Set<bigint>): Promise<void> {
     const list = `{${[...xids].join(",")}}`;
     const deadline = Date.now() + 2000;
     for (let wait = 1; Date.now() < deadline; wait = Math.min(wait * 2, 50)) {
-      const r = await c.query("select bool_and(pg_visible_in_snapshot(x, pg_current_snapshot()) or pg_xact_status(x) = 'aborted') from unnest($1::xid8[]) x", [list]);
+      const r = await q("select bool_and(pg_visible_in_snapshot(x, pg_current_snapshot()) or pg_xact_status(x) = 'aborted') from unnest($1::xid8[]) x", [list]);
       if (r.rows[0]![0] === "t") return;
       await new Promise((resolve) => setTimeout(resolve, wait));
     }
@@ -776,24 +792,25 @@ export class LiveManager {
    * query is watched provisionally (the tables it read last time, or every table the first time);
    * then the observer captures what this run reads, and capture_end registers it in its place.
    */
-  async #capture<T>(c: Connection, feed: Feed, sub: Subscription<T>): Promise<Run> {
+  async #capture<T>(q: Query, feed: Feed, sub: Subscription<T>): Promise<Run> {
     const s = sub.statement;
     // The read set text kyber's plugin reads (extension/src/kyber.h): every table the first time,
     // then each table the last run read, whole.
     const provisional = sub.started && sub.relids.size ? [...sub.relids].map((r) => `R ${r} C\n`).join("") : "A\n";
-    const watch = c.query("select kyber.watch($1, $2, $3)", [feed.slot, String(sub.id), provisional]);
-    const begin = c.query("begin isolation level repeatable read read only");
-    const as = asSubscriber(c, sub);
-    const head = c.query("select pg_current_snapshot()::text, kyber.capture_begin()");
-    const body = c.query(s.text, s.params);
-    const tail = c.query("select kyber.capture_end($1, $2)", [feed.slot, String(sub.id)]);
-    const end = c.query("commit");
+    const watch = q("select kyber.watch($1, $2, $3)", [feed.slot, String(sub.id), provisional]);
+    const begin = q("begin isolation level repeatable read read only");
+    const as = asSubscriber(q, sub);
+    const head = q("select pg_current_snapshot()::text, kyber.capture_begin()");
+    // Unnamed, so that every run is planned for its own values, as the observer saw the first.
+    const body = q(s.text, s.params, false);
+    const tail = q("select kyber.capture_end($1, $2)", [feed.slot, String(sub.id)]);
+    // A transaction a statement failed in answers COMMIT with ROLLBACK: either way it has ended.
+    const end = q("commit");
     let failed: unknown;
     const settle = async <R>(p: Promise<R>) => p.catch((e) => ((failed ??= e), undefined));
     const [, , , h, b, t] = await Promise.all([settle(watch), settle(begin), settle(as), settle(head), settle(body), settle(tail), settle(end)]);
     if (failed !== undefined) {
-      if (c.status !== "I") await c.query("rollback").catch(() => {});
-      await c.query("select kyber.capture_reset()").catch(() => {});
+      await q("select kyber.capture_reset()").catch(() => {});
       throw failed;
     }
     const capture = JSON.parse(t!.rows[0]![0]!) as { relations: { oid: number; name: string }[]; refused?: string };
@@ -824,12 +841,11 @@ export class LiveManager {
 
 /**
  * Live queries rerun inside the server, by kyber's worker (shared_preload_libraries): each is one
- * kyber.subscribe(), and one connection waits in kyber.next() for every result's edits, which are
- * applied to the rows the client holds. The client opens no replication stream.
+ * kyber.subscribe(), and one connection of its own waits in kyber.next() for every result's edits,
+ * which are applied to the rows the client holds. The client opens no replication stream.
  */
 class Server {
-  readonly #pool: Pool;
-  readonly #options: ConnectionOptions;
+  readonly #link: Link;
   readonly #fail: (sub: Subscription<any>, e: unknown) => void;
   readonly #deliver: (sub: Subscription<any>, run: Run, txids: string[], resynced: boolean) => void;
   readonly #wake: () => void;
@@ -841,19 +857,19 @@ class Server {
   #ids = new Map<Subscription<any>, string>();
   #rows = new Map<Subscription<any>, { rows: (string | null)[][]; fields: Field[] }>();
   #listening: Promise<void> | undefined;
-  #conn: Connection | undefined;
+  #conn: PgClient | undefined;
   #stopped = false;
   #processed = 0n;
+  /** The results being applied, in the order they were read. */
+  #applying: Promise<void> = Promise.resolve();
 
   constructor(
-    pool: Pool,
-    options: ConnectionOptions,
+    link: Link,
     fail: (sub: Subscription<any>, e: unknown) => void,
     deliver: (sub: Subscription<any>, run: Run, txids: string[], resynced: boolean) => void,
     wake: () => void,
   ) {
-    this.#pool = pool;
-    this.#options = options;
+    this.#link = link;
     this.#fail = fail;
     this.#deliver = deliver;
     this.#wake = wake;
@@ -869,38 +885,52 @@ class Server {
    * pass, applying the results it returns. The listener may read the same rows; each is applied once.
    */
   async wait(target: bigint, ms: number): Promise<void> {
-    const c = await this.#pool.reserve();
+    const h = await this.#link.sql.reserve();
     try {
-      const r = await c.query("select seq::text, sub::text, body from kyber.next($1, $2, $3, $4, $5::pg_lsn)", [
+      const r = await execute(h, this.#link.text, "select seq::text, sub::text, body from kyber.next($1, $2, $3, $4, $5::pg_lsn)", [
         this.channel,
         this.#after,
         String(Math.max(1, Math.round(ms))),
         this.#epoch,
         formatLsn(target),
       ]);
-      this.#apply(r.rows as [string, string, string][]);
+      await this.#apply(r.rows as [string, string, string][], h);
     } finally {
-      this.#pool.release(c);
+      h.release();
     }
   }
 
-  #apply(rows: [string, string, string][]): void {
-    for (const [seq, id, body] of rows) {
-      if (id === "-1") {
-        const at = parseLsn((JSON.parse(body) as { processed: string }).processed);
-        if (at > this.#processed) this.#processed = at;
-      } else if (id === "0" || BigInt(seq) > BigInt(this.#after)) this.#receive(seq, id, JSON.parse(body));
-    }
-    this.#wake();
+  /**
+   * Applies what kyber.next returned, after every batch read before it. A result whose columns are
+   * of a type the database created is applied once that type is learned, through `h`.
+   */
+  #apply(rows: [string, string, string][], h: PgHandle): Promise<void> {
+    const next = this.#applying.then(async () => {
+      const bodies = rows.map(([seq, id, body]) => [seq, id, JSON.parse(body) as Record<string, unknown>] as const);
+      const oids = bodies.flatMap(([, , body]) => (Array.isArray(body.cols) ? (body.cols as [string, number][]).map(([, type]) => type) : []));
+      const subs = new Set(bodies.map(([, id]) => this.#byId.get(id)).filter((s) => s !== undefined));
+      for (const sub of subs) {
+        const learning = sub.statement.learn?.(oids.map((type) => ({ name: "", type, table: 0, column: 0 })), h);
+        if (learning) await learning.catch(() => {});
+      }
+      for (const [seq, id, body] of bodies) {
+        if (id === "-1") {
+          const at = parseLsn((body as { processed: string }).processed);
+          if (at > this.#processed) this.#processed = at;
+        } else if (id === "0" || BigInt(seq) > BigInt(this.#after)) this.#receive(seq, id, body);
+      }
+      this.#wake();
+    });
+    this.#applying = next.catch(() => {});
+    return next;
   }
 
   async subscribe(sub: Subscription<any>): Promise<void> {
     this.#stopped = false;
     try {
-      const c = await this.#pool.shared();
       // The worker reads timestamps in this client's zone, so their text is what a query here returns.
-      const settings = ["TimeZone", c.parameters.TimeZone ?? "UTC", ...Object.entries(sub.options.as?.settings ?? {}).flat()];
-      const r = await c.query("select id::text, epoch::text from kyber.subscribe($1, $2, $3::text[], $4::text[], $5::regrole)", [
+      const settings = ["TimeZone", this.#link.sql.parameters.TimeZone ?? "UTC", ...Object.entries(sub.options.as?.settings ?? {}).flat()];
+      const r = await execute(this.#link.sql, this.#link.text, "select id::text, epoch::text from kyber.subscribe($1, $2, $3::text[], $4::text[], $5::regrole)", [
         this.channel,
         sub.statement.text,
         encode([...sub.statement.params]),
@@ -947,20 +977,18 @@ class Server {
     this.#ids.delete(sub);
     this.#byId.delete(id);
     this.#rows.delete(sub);
-    const c = await this.#pool.shared().catch(() => undefined);
-    await c?.query("select kyber.unsubscribe($1)", [id]).catch(() => {});
+    await execute(this.#link.sql, this.#link.text, "select kyber.unsubscribe($1)", [id]).catch(() => {});
   }
 
   async #listen(): Promise<void> {
     while (!this.#stopped) {
       try {
-        this.#conn ??= await new Connection({ ...this.#options, params: { ...this.#options.params, application_name: "kybersql live" } }).connect();
-        const r = await this.#conn.query("select seq::text, sub::text, body from kyber.next($1, $2, $3, $4)", [this.channel, this.#after, "5000", this.#epoch]);
-        this.#apply(r.rows as [string, string, string][]);
+        // A client of one connection, which postgres.js opens again after one is lost.
+        const conn = (this.#conn ??= this.#link.open({ application_name: "kybersql live" }));
+        const r = await execute(conn, this.#link.text, "select seq::text, sub::text, body from kyber.next($1, $2, $3, $4)", [this.channel, this.#after, "5000", this.#epoch]);
+        await this.#apply(r.rows as [string, string, string][], conn);
       } catch (e) {
         if (this.#stopped) break;
-        this.#conn?.close().catch(() => {});
-        this.#conn = undefined;
         await new Promise((resolve) => setTimeout(resolve, 200));
       }
     }
@@ -987,7 +1015,7 @@ class Server {
     if (Array.isArray(body.cols)) {
       held = {
         rows: body.rows as (string | null)[][],
-        fields: (body.cols as [string, number][]).map(([name, type]) => ({ name, type, table: 0, column: 0, typmod: -1 })),
+        fields: (body.cols as [string, number][]).map(([name, type]) => ({ name, type, table: 0, column: 0 })),
       };
     } else if (held && Array.isArray(body.edits)) {
       const rows = [...held.rows];
@@ -1008,6 +1036,7 @@ class Server {
     this.#stopped = true;
     const conn = this.#conn;
     this.#conn = undefined;
-    await conn?.close();
+    // Its kyber.next waits up to five seconds: the connection is closed under it.
+    await conn?.end({ timeout: 0 });
   }
 }

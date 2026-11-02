@@ -1,7 +1,30 @@
 // A connection URL and the options beside it, filled in from libpq's environment variables where
 // neither names a value.
 import type tls from "node:tls";
-import type { ConnectionOptions, SslMode } from "./connection.ts";
+
+export type SslMode = "disable" | "prefer" | "require" | "verify-ca" | "verify-full";
+
+/** Where and how to connect, resolved from a URL, the options and libpq's environment. */
+export interface ConnectionOptions {
+  host: string;
+  port: number;
+  user: string;
+  password?: string | (() => string | Promise<string>) | undefined;
+  database: string;
+  ssl: SslMode;
+  /** Passed to `tls.connect`, beside the server name and whether to verify. */
+  tls?: tls.ConnectionOptions | undefined;
+  /** More startup parameters: `application_name`, `options`, `search_path`. */
+  params?: Record<string, string> | undefined;
+  connectTimeoutMs?: number | undefined;
+  onnotice?: ((notice: Record<string, string>) => void) | undefined;
+  /** libpq's `channel_binding`: whether SCRAM binds the login to the server's certificate. */
+  channelBinding?: "disable" | "prefer" | "require" | undefined;
+  /** libpq's `target_session_attrs`: which kind of server to settle on. */
+  targetSessionAttrs?: "any" | "read-write" | "read-only" | "primary" | "standby" | "prefer-standby" | undefined;
+  /** libpq's `sslnegotiation`: `direct` starts TLS at once (Postgres 17 and later). */
+  sslNegotiation?: "postgres" | "direct" | undefined;
+}
 
 export interface Options {
   host?: string;
@@ -57,14 +80,35 @@ export function resolve(url: string | undefined, o: Options): ConnectionOptions 
     database: o.database ?? fromUrl.database ?? env.PGDATABASE ?? user,
     ssl: ssl === "allow" ? "prefer" : ssl,
     tls: o.tls,
-    params: { application_name: o.applicationName ?? fromUrl.params?.application_name ?? "kybersql", ...fromUrl.params, ...o.connection },
-    connectTimeoutMs: o.connectTimeoutMs ?? fromUrl.connectTimeoutMs,
+    params: {
+      application_name: o.applicationName ?? fromUrl.params?.application_name ?? env.PGAPPNAME ?? "kybersql",
+      ...(env.PGOPTIONS ? { options: env.PGOPTIONS } : {}),
+      ...fromUrl.params,
+      ...o.connection,
+    },
+    connectTimeoutMs: o.connectTimeoutMs ?? fromUrl.connectTimeoutMs ?? (env.PGCONNECT_TIMEOUT ? Number(env.PGCONNECT_TIMEOUT) * 1000 : undefined),
     onnotice: o.onnotice,
+    channelBinding: oneOf("channel_binding", fromUrl.channelBinding ?? env.PGCHANNELBINDING, ["disable", "prefer", "require"]),
+    targetSessionAttrs: oneOf("target_session_attrs", fromUrl.targetSessionAttrs ?? env.PGTARGETSESSIONATTRS, ["any", "read-write", "read-only", "primary", "standby", "prefer-standby"]),
+    sslNegotiation: oneOf("sslnegotiation", fromUrl.sslNegotiation ?? env.PGSSLNEGOTIATION, ["postgres", "direct"]),
   };
 }
 
+/** A libpq setting that takes one of `values`, refused when it names another. */
+function oneOf<T extends string>(name: string, value: string | undefined, values: readonly T[]): T | undefined {
+  if (value === undefined || value === "") return undefined;
+  if (!(values as readonly string[]).includes(value)) throw new TypeError(`${name} "${value}" is not one of ${values.join(", ")}`);
+  return value as T;
+}
+
 function parseUrl(text: string): Partial<ConnectionOptions> & { params?: Record<string, string> } {
-  const url = new URL(text);
+  let url: URL;
+  try {
+    url = new URL(text);
+  } catch {
+    // Node's error carries the input, and with it any password in the URL.
+    throw new TypeError("The connection URL is not a valid URL");
+  }
   if (url.protocol !== "postgres:" && url.protocol !== "postgresql:")
     throw new TypeError(`A Postgres URL starts with postgres:// or postgresql://, not ${url.protocol}//`);
   const out: Partial<ConnectionOptions> & { params?: Record<string, string> } = {};
@@ -98,13 +142,45 @@ function parseUrl(text: string): Partial<ConnectionOptions> & { params?: Record<
       case "connect_timeout":
         out.connectTimeoutMs = Number(v) * 1000;
         break;
-      // libpq's client-side settings, which are not startup parameters
       case "channel_binding":
+        out.channelBinding = v as ConnectionOptions["channelBinding"];
+        break;
+      case "target_session_attrs":
+        out.targetSessionAttrs = v as ConnectionOptions["targetSessionAttrs"];
+        break;
+      case "sslnegotiation":
+        out.sslNegotiation = v as ConnectionOptions["sslNegotiation"];
+        break;
+      // libpq's other client-side settings, which are not startup parameters: the server would
+      // refuse an unknown name in the startup packet.
       case "sslrootcert":
       case "sslcert":
       case "sslkey":
-      case "sslnegotiation":
-      case "target_session_attrs":
+      case "sslpassword":
+      case "sslcrl":
+      case "sslcrldir":
+      case "sslsni":
+      case "sslcompression":
+      case "sslcertmode":
+      case "ssl_min_protocol_version":
+      case "ssl_max_protocol_version":
+      case "requiressl":
+      case "require_auth":
+      case "gssencmode":
+      case "gsslib":
+      case "gssdelegation":
+      case "krbsrvname":
+      case "hostaddr":
+      case "passfile":
+      case "service":
+      case "fallback_application_name":
+      case "keepalives":
+      case "keepalives_idle":
+      case "keepalives_interval":
+      case "keepalives_count":
+      case "tcp_user_timeout":
+      case "load_balance_hosts":
+      case "replication":
         break;
       default:
         params[k] = v;

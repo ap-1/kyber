@@ -2,10 +2,13 @@
 // of its own, over a temporary slot that lives as long as the connection, decoded by kyber's
 // output plugin. The plugin matches every change inside the server against the read sets the
 // driver registered, and sends one line per committed transaction that reached a subscription, in
-// commit order, with its xid.
+// commit order, with its xid. The connection is a postgres.js client of one (`replication:
+// 'database'`), whose START_REPLICATION is a duplex stream of CopyData messages, as postgres.js's
+// own `subscribe` reads one.
 import { randomBytes } from "node:crypto";
-import { Connection, type ConnectionOptions } from "./connection.ts";
-import { BodyReader, formatLsn, parseLsn, Writer } from "./protocol.ts";
+import type { Duplex } from "node:stream";
+import type { PgClient } from "./client.ts";
+import { translate } from "./errors.ts";
 
 /** One committed transaction, as the stream reports it. */
 export interface Commit {
@@ -27,14 +30,28 @@ export interface FeedEvents {
   refused(sub: number, reason: string): void;
 }
 
+/** An LSN, 64 bits, as Postgres prints it: two hexadecimal halves. */
+export function formatLsn(lsn: bigint): string {
+  return `${(lsn >> 32n).toString(16).toUpperCase()}/${(lsn & 0xffffffffn).toString(16).toUpperCase()}`;
+}
+
+export function parseLsn(text: string): bigint {
+  const [hi, lo] = text.split("/");
+  return (BigInt(`0x${hi}`) << 32n) | BigInt(`0x${lo}`);
+}
+
 /** Microseconds between the Unix epoch and Postgres's, 2000-01-01. */
 const PG_EPOCH_US = 946_684_800_000_000n;
 
+/** A replication command, which a replication connection takes only in the simple protocol. */
+type Simple = { unsafe(text: string, args: [], options: { simple: true }): Promise<unknown> & { values(): Promise<string[][]>; writable(): Promise<Duplex> } };
+
 export class Feed {
   readonly slot = `kyber_${randomBytes(6).toString("hex")}`;
-  #conn: Connection | undefined;
+  #sql: PgClient | undefined;
+  #stream: Duplex | undefined;
   #events: FeedEvents;
-  #options: ConnectionOptions;
+  #open: (params: Record<string, string>) => PgClient;
   #received = 0n; // the end of the last message read
   #flushed = 0n; // the end of the last commit handled
   #timer: NodeJS.Timeout | undefined;
@@ -42,8 +59,9 @@ export class Feed {
   #replying = false;
   #stopped = false;
 
-  constructor(options: ConnectionOptions, events: FeedEvents) {
-    this.#options = options;
+  /** `open` makes a client of one connection of its own, with the startup parameters given. */
+  constructor(open: (params: Record<string, string>) => PgClient, events: FeedEvents) {
+    this.#open = open;
     this.#events = events;
   }
 
@@ -59,43 +77,48 @@ export class Feed {
 
   /** Opens the replication connection, creates the slot and starts streaming. */
   async start(): Promise<void> {
-    const conn = new Connection({ ...this.#options, params: { ...this.#options.params, replication: "database" } });
-    await conn.connect();
+    const sql = (this.#sql = this.#open({ replication: "database" }));
     try {
-      await this.#begin(conn);
+      await this.#begin(sql as unknown as Simple);
     } catch (e) {
       this.#stopped = true;
-      await conn.close();
-      throw e;
+      await sql.end({ timeout: 0 });
+      throw translate(e);
     }
   }
 
-  async #begin(conn: Connection): Promise<void> {
-    this.#conn = conn;
-    const [who] = await conn.simple("SELECT current_user");
-    this.role = who!.rows[0]![0]!;
-    conn.onClose((e) => {
-      if (this.#timer) clearInterval(this.#timer);
-      if (!this.#stopped) this.#events.lost(e ?? new Error("The replication connection closed"));
-    });
+  async #begin(sql: Simple): Promise<void> {
+    const simple = (text: string) => sql.unsafe(text, [], { simple: true }).values();
+    this.role = (await simple("SELECT current_user"))[0]![0]!;
     // A temporary slot is dropped when the connection ends, so it never retains WAL for a
     // consumer that is gone.
-    const [created] = await conn.simple(`CREATE_REPLICATION_SLOT ${this.slot} TEMPORARY LOGICAL kyber NOEXPORT_SNAPSHOT`);
-    const start = parseLsn(created!.rows[0]![1]!);
+    const [created] = await simple(`CREATE_REPLICATION_SLOT ${this.slot} TEMPORARY LOGICAL kyber NOEXPORT_SNAPSHOT`);
+    const start = parseLsn(created![1]!);
     this.#received = this.#flushed = start;
-    await conn.startCopyBoth(`START_REPLICATION SLOT ${this.slot} LOGICAL ${formatLsn(start)}`, (d) => this.#onCopy(d));
+    const query = sql.unsafe(`START_REPLICATION SLOT ${this.slot} LOGICAL ${formatLsn(start)}`, [], { simple: true });
+    // The statement settles only when the stream ends, which the stream itself reports.
+    query.catch(() => {});
+    const stream = (this.#stream = await query.writable());
+    stream.on("data", (d: Buffer) => this.#onCopy(d));
+    const lost = (e?: Error) => {
+      if (this.#timer) clearInterval(this.#timer);
+      if (this.#stopped) return;
+      this.#stopped = true;
+      void this.#sql?.end({ timeout: 0 });
+      this.#events.lost(e ?? new Error("The replication connection closed"));
+    };
+    stream.on("error", (e: Error) => lost(e));
+    stream.on("close", () => lost());
     this.#timer = setInterval(() => this.#status(false), 10_000);
     this.#timer.unref();
   }
 
-  #onCopy(data: Uint8Array): void {
+  #onCopy(data: Buffer): void {
     this.bytes += data.length + 5;
-    const r = new BodyReader(data);
-    const kind = r.byte();
-    if (kind === 0x6b /* k: keepalive */) {
-      const end = r.uint64();
-      r.int64(); // the server's clock
-      const reply = r.byte();
+    const kind = data[0];
+    if (kind === 0x6b /* k: keepalive: the end of the WAL, the server's clock, whether to reply */) {
+      const end = data.readBigUInt64BE(1);
+      const reply = data[17];
       // The plugin writes only at a commit, so at a keepalive everything up to its position is handled.
       if (end > this.#received) this.#received = end;
       if (this.#flushed < end) this.#flushed = end;
@@ -112,12 +135,10 @@ export class Feed {
       this.#events.progress?.();
       return;
     }
-    if (kind !== 0x77 /* w: XLogData */) return;
-    r.uint64(); // where the message starts
-    const end = r.uint64();
-    r.int64();
+    if (kind !== 0x77 /* w: XLogData: where it starts, where it ends, the server's clock, the data */) return;
+    const end = data.readBigUInt64BE(9);
     if (end > this.#received) this.#received = end;
-    this.#line(r.rest());
+    this.#line(data.toString("utf8", 25));
     this.#events.progress?.();
   }
 
@@ -130,8 +151,7 @@ export class Feed {
    * kyber's output, one line per committed transaction that reached a subscription:
    * `H <xid> <end lsn> <sub>,<sub>…`; and `X <sub> <reason>` for a read set it refused.
    */
-  #line(payload: Uint8Array): void {
-    const line = new TextDecoder().decode(payload);
+  #line(line: string): void {
     if (line.startsWith("X ")) {
       const space = line.indexOf(" ", 2);
       this.#events.refused(Number(line.slice(2, space)), line.slice(space + 1));
@@ -146,16 +166,24 @@ export class Feed {
 
   /** A standby status update: what has been read and handled, so the slot can release WAL. */
   #status(reply: boolean): void {
+    const stream = this.#stream;
+    if (!stream || this.#stopped || stream.destroyed) return;
     const now = BigInt(Date.now()) * 1000n - PG_EPOCH_US;
-    const w = new Writer();
-    w.byte(0x72).int64(this.#received).int64(this.#flushed).int64(this.#flushed).int64(now).byte(reply ? 1 : 0);
+    const b = Buffer.alloc(34);
+    b[0] = 0x72; // r
+    b.writeBigUInt64BE(this.#received, 1);
+    b.writeBigUInt64BE(this.#flushed, 9);
+    b.writeBigUInt64BE(this.#flushed, 17);
+    b.writeBigInt64BE(now, 25);
+    b[33] = reply ? 1 : 0;
     this.#reported = this.#flushed;
-    this.#conn?.copyData(w.flush());
+    stream.write(b);
   }
 
   async stop(): Promise<void> {
     this.#stopped = true;
     if (this.#timer) clearInterval(this.#timer);
-    await this.#conn?.close();
+    // The stream never ends on its own: the connection is closed under it, and its slot with it.
+    await this.#sql?.end({ timeout: 0 });
   }
 }

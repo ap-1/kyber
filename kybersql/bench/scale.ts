@@ -23,7 +23,7 @@ await sql.unsafe(`insert into scale_items select g, g % ${n}, 'item ' || g from 
 await sql.unsafe("analyze scale_items");
 
 let started = performance.now();
-const lives = Array.from({ length: n }, (_, owner) => sql.unsafe<{ id: number; title: string }[]>("select id, title from scale_items where owner = $1 order by id", [owner]).live({ key: (r) => r.id }));
+const lives = Array.from({ length: n }, (_, owner) => sql.unsafe<{ id: number; title: string }[]>("select id, title from scale_items where owner = $1 order by id", [owner]).watch({ key: (r) => r.id }));
 await Promise.all(lives.map((l) => l.sync({ timeout: 600_000 })));
 const subscribeMs = performance.now() - started;
 const worker = (await server()).worker as number;

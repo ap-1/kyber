@@ -15,6 +15,9 @@
     "typecheck": "tsc --noEmit",
     "test": "node --test 'test/**/*.test.ts'"
   },
+  "dependencies": {
+    "postgres": "4.0.0"
+  },
   "devDependencies": {
     "@types/node": "^26.6.1",
     "typescript": "^7.1.0-dev.20260918.1"

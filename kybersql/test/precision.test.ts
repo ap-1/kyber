@@ -52,7 +52,7 @@ describe("kyber's precision", { skip }, () => {
         `select id, title from px_items where owner = $1 and at >= $2 and at < $3 order by at`,
         ["user7", "2026-01-10", "2026-01-20"],
       )
-      .live({ key: (r) => r.id });
+      .watch({ key: (r) => r.id });
     const reader = new Reader(live);
     const first = await reader.next();
     assert.ok(first.value.length > 0);
@@ -75,7 +75,7 @@ describe("kyber's precision", { skip }, () => {
 
   test("a row the query returned, moved out of the range, is caught by its key", async () => {
     const [row] = await sql.unsafe<{ id: string }[]>(`select id from px_items where owner = 'user3' order by at limit 1`);
-    const live = sql.unsafe<{ id: string }[]>(`select id from px_items where owner = 'user3' order by at, id`).live({ key: (r) => r.id });
+    const live = sql.unsafe<{ id: string }[]>(`select id from px_items where owner = 'user3' order by at, id`).watch({ key: (r) => r.id });
     const reader = new Reader(live);
     await reader.next();
     // The update's new row is outside the range, and the stream carries only its key: the key
@@ -98,7 +98,7 @@ describe("kyber's precision", { skip }, () => {
       const outside = await sql.unsafe<{ id: string }[]>(`select id from px_items where owner = 'user6' order by at limit 1`);
       const live = nested
         .unsafe(`select i.id, t.tag from px_items i join px_tags t on t.item = i.id where i.owner = 'user5' and i.at < '2026-02-01' order by 1, 2`)
-        .live();
+        .watch();
       const reader = new Reader(live);
       const first = await reader.next();
       assert.equal(first.value.length, items.length);
@@ -116,7 +116,7 @@ describe("kyber's precision", { skip }, () => {
   });
 
   test("REPLICA IDENTITY FULL: old rows are whole, and leaving the range is seen from them", async () => {
-    const live = sql.unsafe<{ id: number }[]>(`select id from px_full where k = 7 order by id`).live({ key: (r) => r.id });
+    const live = sql.unsafe<{ id: number }[]>(`select id from px_full where k = 7 order by id`).watch({ key: (r) => r.id });
     const reader = new Reader(live);
     const first = await reader.next();
     const runs = await settled(live);
@@ -130,7 +130,7 @@ describe("kyber's precision", { skip }, () => {
   });
 
   test("a table without a replica identity is watched whole", async () => {
-    const live = sql.unsafe(`select count(*)::int4 as n from px_nokey where k = 3`).live();
+    const live = sql.unsafe(`select count(*)::int4 as n from px_nokey where k = 3`).watch();
     const reader = new Reader(live);
     await reader.next();
     const runs = await settled(live);
@@ -144,7 +144,7 @@ describe("kyber's precision", { skip }, () => {
     await sql.unsafe("alter role kyber_scram replication");
     const other = new Postgres(db, { live: { mode: "client", url: `postgres://kyber_scram:secret@127.0.0.1:${port}/kyber_test_precision` } });
     try {
-      const live = other.unsafe("select 1 as one").live();
+      const live = other.unsafe("select 1 as one").watch();
       await assert.rejects(async () => {
         for await (const _ of live) void _;
       }, (e) => e instanceof LiveError && /own role/.test(e.message));
@@ -158,7 +158,7 @@ describe("kyber's precision", { skip }, () => {
     await sql.unsafe("create index on px_rooms (room)");
     await sql.unsafe("insert into px_rooms select g, g % 300, 'm' from generate_series(1, 6000) g");
     await sql.unsafe("analyze px_rooms");
-    const lives = Array.from({ length: 300 }, (_, room) => sql.unsafe<{ id: number }[]>("select id from px_rooms where room = $1 order by id", [room]).live({ key: (r) => r.id }));
+    const lives = Array.from({ length: 300 }, (_, room) => sql.unsafe<{ id: number }[]>("select id from px_rooms where room = $1 order by id", [room]).watch({ key: (r) => r.id }));
     await Promise.all(lives.map((l) => l.sync()));
     const runs = () => lives.map((l) => l.runs);
     const before = runs();
@@ -178,14 +178,14 @@ describe("kyber's precision", { skip }, () => {
   });
 
   test("the clock is refused, with the reason", async () => {
-    const live = sql.unsafe(`select id from px_items where at > now() - interval '1 day'`).live();
+    const live = sql.unsafe(`select id from px_items where at > now() - interval '1 day'`).watch();
     await assert.rejects(async () => {
       for await (const _ of live) void _;
     }, (e) => e instanceof LiveError && /now\(\)/.test(e.message));
   });
 
   test("a system catalog is refused", async () => {
-    const live = sql.unsafe(`select count(*) from pg_class`).live();
+    const live = sql.unsafe(`select count(*) from pg_class`).watch();
     await assert.rejects(async () => {
       for await (const _ of live) void _;
     }, (e) => e instanceof LiveError && /system catalog/.test(e.message));

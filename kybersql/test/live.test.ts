@@ -25,7 +25,7 @@ describe("live queries without kyber", { skip: url ? false : "KYBER_TEST_PG name
     const sql = new Postgres(bare, { max: 2 });
     try {
       assert.deepEqual(await sql.unsafe("select 1::int4 as one"), [{ one: 1 }]);
-      const live = sql.unsafe("select 1::int4 as one").live();
+      const live = sql.unsafe("select 1::int4 as one").watch();
       await assert.rejects(async () => {
         for await (const _ of live) void _;
       }, (e) => e instanceof LiveError && /CREATE EXTENSION kyber/.test(e.message));
@@ -54,7 +54,7 @@ for (const mode of modes) {
     after(() => sql.end());
 
     test("a list: the snapshot, then added, changed and removed, keyed", async () => {
-      const live = sql.unsafe<Todo[]>(`select id, owner, title, done from ${t}_todos where owner = $1 order by id`, [1]).live({ key: (r) => r.id });
+      const live = sql.unsafe<Todo[]>(`select id, owner, title, done from ${t}_todos where owner = $1 order by id`, [1]).watch({ key: (r) => r.id });
       const reader = new Reader(live);
       const first = await reader.next();
       assert.equal(first.events[0]!.kind, "snapshot");
@@ -86,7 +86,7 @@ for (const mode of modes) {
     });
 
     test("a write that changes nothing in the result delivers nothing", async () => {
-      const live = sql.unsafe<Todo[]>(`select id, title from ${t}_todos where owner = 0 order by id`).live();
+      const live = sql.unsafe<Todo[]>(`select id, title from ${t}_todos where owner = 0 order by id`).watch();
       const reader = new Reader(live);
       await reader.next();
       await sql.unsafe(`insert into ${t}_other values (1, 'x')`); // another table
@@ -100,7 +100,7 @@ for (const mode of modes) {
     });
 
     test("a rolled-back write delivers nothing", async () => {
-      const live = sql.unsafe(`select count(*)::int4 as n from ${t}_todos`).live();
+      const live = sql.unsafe(`select count(*)::int4 as n from ${t}_todos`).watch();
       const reader = new Reader(live);
       await reader.next();
       await sql
@@ -126,7 +126,7 @@ for (const mode of modes) {
           },
         },
       } as unknown as StandardQueryV1<{ owner: number }, { n: number; top: number }, "postgres">;
-      const live = sql.live(countFor, { owner: 2 });
+      const live = sql.watch(countFor, { owner: 2 });
       const reader = new Reader(live);
       const first = await reader.next();
       assert.equal(first.events[0]!.kind, "snapshot");
@@ -141,7 +141,7 @@ for (const mode of modes) {
     test("reads inside a function body are tracked", async () => {
       await sql.unsafe(`create or replace function ${t}_is_member(team int, who int) returns bool language plpgsql stable as $$
         begin return exists (select 1 from ${t}_members m where m.team = $1 and m.member = $2); end $$`);
-      const live = sql.unsafe<{ id: number }[]>(`select id from ${t}_todos where owner = 0 and ${t}_is_member(0, 42) order by id`).live();
+      const live = sql.unsafe<{ id: number }[]>(`select id from ${t}_todos where owner = 0 and ${t}_is_member(0, 42) order by id`).watch();
       const reader = new Reader(live);
       const first = await reader.next();
       assert.deepEqual(first.value, []);
@@ -152,7 +152,7 @@ for (const mode of modes) {
     });
 
     test("a statement that fails ends the live query with its error", async () => {
-      const live = sql.unsafe(`select * from ${t}_missing`).live();
+      const live = sql.unsafe(`select * from ${t}_missing`).watch();
       await assert.rejects(async () => {
         for await (const _ of live) void _;
       }, /does not exist/);
@@ -160,7 +160,7 @@ for (const mode of modes) {
 
     test("an unlogged table cannot be live", async () => {
       await sql.unsafe(`create unlogged table if not exists ${t}_unlogged (id int)`);
-      const live = sql.unsafe(`select * from ${t}_unlogged`).live();
+      const live = sql.unsafe(`select * from ${t}_unlogged`).watch();
       await assert.rejects(async () => {
         for await (const _ of live) void _;
       }, (e) => e instanceof LiveError && /unlogged/.test(e.message));
@@ -174,7 +174,7 @@ for (const mode of modes) {
         [`select count(*) from pg_class`, /system catalog/],
         [`select last_value from ${t}_seq`, /sequence/],
       ] as const) {
-        const live = sql.unsafe(text).live();
+        const live = sql.unsafe(text).watch();
         await assert.rejects(async () => {
           for await (const _ of live) void _;
         }, (e) => e instanceof LiveError && reason.test(e.message), text);
@@ -193,8 +193,8 @@ for (const mode of modes) {
       await sql.unsafe(`grant select on ${t}_notes to kyber_alice, kyber_bob`);
       await sql.unsafe(`insert into ${t}_notes values (1, 'kyber_alice', null, 'a1'), (2, 'kyber_bob', null, 'b1'), (3, 'kyber_carol', 'red', 'r1')`);
       const text = `select id, body from ${t}_notes order by id`;
-      const alice = new Reader(sql.unsafe<{ id: number; body: string }[]>(text).live({ key: (r) => r.id, as: { role: "kyber_alice" } }));
-      const bob = new Reader(sql.unsafe<{ id: number; body: string }[]>(text).live({ key: (r) => r.id, as: { role: "kyber_bob", settings: { "app.team": "red" } } }));
+      const alice = new Reader(sql.unsafe<{ id: number; body: string }[]>(text).watch({ key: (r) => r.id, as: { role: "kyber_alice" } }));
+      const bob = new Reader(sql.unsafe<{ id: number; body: string }[]>(text).watch({ key: (r) => r.id, as: { role: "kyber_bob", settings: { "app.team": "red" } } }));
       assert.deepEqual((await alice.next()).value, [{ id: 1, body: "a1" }]);
       assert.deepEqual((await bob.next()).value, [{ id: 2, body: "b1" }, { id: 3, body: "r1" }]);
       await sql.unsafe(`insert into ${t}_notes values (4, 'kyber_bob', null, 'b2')`);
@@ -206,7 +206,7 @@ for (const mode of modes) {
     });
 
     test("sync: the result reflects every write committed before it, read or not", async () => {
-      const live = sql.unsafe<{ id: number; title: string }[]>(`select id, title from ${t}_todos where owner = 2 and id > 400 order by id`).live();
+      const live = sql.unsafe<{ id: number; title: string }[]>(`select id, title from ${t}_todos where owner = 2 and id > 400 order by id`).watch();
       await live.sync();
       assert.deepEqual(live.value, []);
       await sql.unsafe(`insert into ${t}_todos values (401, 2, 'synced', false)`);
@@ -232,7 +232,7 @@ for (const mode of modes) {
     });
 
     test("awaitTxId: a write that changed the result, one that changed nothing, one it never read, and a rollback", async () => {
-      const live = sql.unsafe<{ id: number; done: boolean }[]>(`select id, done from ${t}_todos where owner = 2 and id between 500 and 599 order by id`).live();
+      const live = sql.unsafe<{ id: number; done: boolean }[]>(`select id, done from ${t}_todos where owner = 2 and id between 500 and 599 order by id`).watch();
       const reader = new Reader(live);
       await reader.next();
       const txid = async (q: string) => ((await sql.unsafe<{ txid: string }[]>(`${q} returning pg_current_xact_id()::text as txid`)) as [{ txid: string }])[0].txid;
@@ -259,10 +259,10 @@ for (const mode of modes) {
       test("a result past kyber.max_result_rows ends the live query, saying so", async () => {
         const capped = new Postgres(url!, { max: 2, live: { mode }, connection: { "kyber.max_result_rows": "5" } });
         try {
-          const small = capped.unsafe<{ id: number }[]>(`select id from ${t}_todos order by id limit 5`).live();
+          const small = capped.unsafe<{ id: number }[]>(`select id from ${t}_todos order by id limit 5`).watch();
           await small.sync();
           assert.equal(small.value!.length, 5);
-          const big = capped.unsafe(`select id from ${t}_todos order by id`).live();
+          const big = capped.unsafe(`select id from ${t}_todos order by id`).watch();
           await assert.rejects(async () => {
             for await (const _ of big) void _;
           }, (e) => e instanceof LiveError && /max_result_rows/.test(e.message));
@@ -281,7 +281,7 @@ for (const mode of modes) {
         { text: `select a.id, b.id as other from ${t}_todos a join ${t}_todos b on b.owner = a.owner and b.id > a.id where a.id < 10 order by 1, 2`, key: false },
       ];
       const lives = statements.map((s) =>
-        sql.unsafe<Record<string, unknown>[]>(s.text).live(s.key ? { key: (r) => r.id } : {}),
+        sql.unsafe<Record<string, unknown>[]>(s.text).watch(s.key ? { key: (r) => r.id } : {}),
       );
       const readers = lives.map((l) => new Reader(l));
       const states: Record<string, unknown>[][] = [];
@@ -369,7 +369,7 @@ describe("inside the server, one rerun per shared query", { skip: skip || !modes
   });
 
   test("subscriptions to the same query share its reruns, and one that joins gets the current result", async () => {
-    const room = (n: number) => sql.unsafe<{ id: number; body: string }[]>("select id, body from messages where room = $1 order by id", [n]).live({ key: (r) => r.id });
+    const room = (n: number) => sql.unsafe<{ id: number; body: string }[]>("select id, body from messages where room = $1 order by id", [n]).watch({ key: (r) => r.id });
     const lives = [room(1), room(1), room(1), room(2)];
     const readers = lives.map((l) => new Reader(l));
     for (const r of readers) await r.next();
@@ -397,7 +397,7 @@ describe("inside the server, one rerun per shared query", { skip: skip || !modes
   });
 
   test("after the worker restarts, a live query is made again, and sync waits for its new result", async () => {
-    const live = sql.unsafe<{ id: number }[]>("select id from messages where room = 1 order by id").live({ key: (r) => r.id });
+    const live = sql.unsafe<{ id: number }[]>("select id from messages where room = 1 order by id").watch({ key: (r) => r.id });
     await live.sync();
     const ids = live.value!.map((r) => r.id);
     await admin.unsafe("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_shared' and backend_type = 'kyber worker'");
@@ -412,8 +412,8 @@ describe("inside the server, one rerun per shared query", { skip: skip || !modes
   });
 
   test("kyber.subscribe and kyber.next refuse a missing argument", async () => {
-    await assert.rejects(sql.unsafe("select * from kyber.subscribe(1, null)"), /takes a channel and a query/);
-    await assert.rejects(sql.unsafe("select * from kyber.subscribe(null, 'select 1')"), /takes a channel and a query/);
-    await assert.rejects(sql.unsafe("select * from kyber.next(1, null, 10, 1)"), /takes a channel, a seq, a wait and an epoch/);
+    await assert.rejects(async () => await sql.unsafe("select * from kyber.subscribe(1, null)"), /takes a channel and a query/);
+    await assert.rejects(async () => await sql.unsafe("select * from kyber.subscribe(null, 'select 1')"), /takes a channel and a query/);
+    await assert.rejects(async () => await sql.unsafe("select * from kyber.next(1, null, 10, 1)"), /takes a channel, a seq, a wait and an epoch/);
   });
 });
