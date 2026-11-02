@@ -27,6 +27,11 @@ export interface Statement<T> {
   decode(rows: (string | null)[][], fields: Field[]): T;
   /** Learns what `decode` needs of the columns' types, through `h`, before it runs; undefined when it needs nothing. */
   learn?(fields: Field[], h: PgHandle, shared: boolean): Promise<void> | undefined;
+  /**
+   * The output from rows postgres.js built with kybersql's decoders as its parsers, where it did:
+   * SQL written by hand, run once. Columns of a type the database created are their text there.
+   */
+  direct?(rows: Record<string, unknown>[], fields: Field[]): T;
 }
 
 type RowOf<T> = T extends readonly (infer R)[] ? R : never;

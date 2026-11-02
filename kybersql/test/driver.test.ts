@@ -103,6 +103,17 @@ describe("the Postgres client", { skip }, () => {
     assert.deepEqual(Object.keys(row!), ["__proto__", "id"]);
   });
 
+  test("rows are a plain array of plain objects, and of two columns with one name the last wins", async () => {
+    const rows = await sql<Record<string, unknown>[]>`select 1::int4 as a, 2::int4 as a, 'x' as b from generate_series(1, 40)`;
+    assert.equal(Object.getPrototypeOf(rows), Array.prototype);
+    assert.equal(rows.length, 40);
+    for (const row of rows) {
+      assert.equal(Object.getPrototypeOf(row), Object.prototype);
+      assert.deepEqual(row, { a: 2, b: "x" });
+    }
+    assert.deepEqual(Object.keys(rows), Array.from({ length: 40 }, (_, i) => String(i)));
+  });
+
   test("parameters of every kind reach the server as its own text", async () => {
     const [row] = await sql<Record<string, unknown>[]>`
       select ${[1, 2, null]}::int4[] as arr, ${{ a: 1 }}::jsonb as j, ${new Uint8Array([1, 2])}::bytea as b,
@@ -172,6 +183,25 @@ describe("the Postgres client", { skip }, () => {
     } as unknown as StandardQueryV1<{ n: number; label: string }, { next: number; label: string }, "postgres">;
     const out = await sql.query(getPair, { n: 41, label: "x" });
     assert.deepEqual(out, { next: 42, label: "x" });
+  });
+
+  test("Standard Queries get the server's text and SQL written by hand its values, pipelined on one connection", async () => {
+    const one = new Postgres(url!, { max: 1 });
+    const text = "select g::int4 as i, g % 2 = 0 as b, g::int8 * 3 as big, timestamp '2026-01-01 00:00:00' + g * interval '1 day' as at, array[g, null]::int4[] as arr, jsonb_build_object('g', g) as j, 1.5::float8 as f from generate_series(1, 30) g";
+    const raw = {
+      "~standard": { version: 1, vendor: "test", query: { dialect: "postgres", text, encode: () => [], decode: (rows: readonly (readonly (string | null)[])[]) => rows } },
+    } as unknown as StandardQueryV1<{}, (string | null)[][], "postgres">;
+    try {
+      const runs = await Promise.all(Array.from({ length: 6 }, (_, k) => (k % 2 ? one.query(raw) : one.unsafe(text).then((r) => r))));
+      for (let k = 0; k < runs.length; k++) {
+        const rows = runs[k] as unknown[];
+        assert.equal(rows.length, 30);
+        if (k % 2) assert.deepEqual(rows[1], ["2", "t", "6", "2026-01-03 00:00:00", "{2,NULL}", '{"g": 2}', "1.5"]);
+        else assert.deepEqual(rows[1], { i: 2, b: true, big: 6n, at: "2026-01-03T00:00:00", arr: [2, null], j: { g: 2 }, f: 1.5 });
+      }
+    } finally {
+      await one.end();
+    }
   });
 
   test("a Standard Query for another database is refused", async () => {

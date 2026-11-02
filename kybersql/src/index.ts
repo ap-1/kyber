@@ -6,11 +6,11 @@
 //   const users = await sql`select id, name from users where team = ${team}`;
 //   const user = await sql.query(getUser, { id: 1 });              // any Standard Query, such as a Reylo import
 //   for await (const e of sql.watch(listTodos, { owner })) …       // the same query, live
-import { connect, execute, type Field, type Link, type PgHandle } from "./client.ts";
+import { connect, execute, executeRows, type Field, type Link, type PgHandle } from "./client.ts";
 import { LiveManager, type LiveQuery, type LiveQueryOptions, type Statement } from "./live.ts";
 import { type Options, resolve } from "./options.ts";
 import { type PostgresQuery, type StandardQueryV1, standardQuery, type StandardTypedV1 } from "./standard.ts";
-import { type Decoder, encode, Types } from "./values.ts";
+import { type Decoder, encode, FIRST_CREATED_OID, Types } from "./values.ts";
 
 export type { Field } from "./client.ts";
 import { translate } from "./errors.ts";
@@ -83,7 +83,13 @@ export class PendingQuery<T> implements PromiseLike<T> {
   }
 
   #statement(): Statement<T> {
-    return { text: this.text, params: this.params, decode: this.#rows.decode as (rows: (string | null)[][], fields: Field[]) => T, learn: this.#rows.learn };
+    return {
+      text: this.text,
+      params: this.params,
+      decode: this.#rows.decode as (rows: (string | null)[][], fields: Field[]) => T,
+      learn: this.#rows.learn,
+      direct: this.#rows.direct as (rows: Record<string, unknown>[], fields: Field[]) => T,
+    };
   }
 
   then<A = T, B = never>(onfulfilled?: ((value: T) => A | PromiseLike<A>) | null, onrejected?: ((reason: unknown) => B | PromiseLike<B>) | null): Promise<A | B> {
@@ -106,7 +112,10 @@ export class PendingQuery<T> implements PromiseLike<T> {
 
 /** How a client reads rows written by hand: each column's decoder by its type, the created types learned from the catalog. */
 interface RowDecoder {
+  /** Rows of the server's text, decoded: a live query's, or any client's whose parsers are not kybersql's. */
   decode(rows: (string | null)[][], fields: Field[]): Row[];
+  /** Rows postgres.js built with kybersql's decoders, the columns of created types decoded in place. */
+  direct(rows: Record<string, unknown>[], fields: Field[]): Row[];
   /**
    * Learns the types the database created among the columns, through `h` (`shared` when it is the
    * pool); undefined when every one is known, and rejects when the catalog query fails.
@@ -149,6 +158,22 @@ function rowDecoder(types: Types, text: boolean): RowDecoder {
       const out = new Array<Row>(rows.length);
       for (let r = 0; r < rows.length; r++) out[r] = build(rows[r]!, decoders);
       return out;
+    },
+    direct(rows, fields) {
+      for (let i = 0; i < fields.length; i++) {
+        const f = fields[i]!;
+        if (f.type < FIRST_CREATED_OID) continue;
+        // Of two columns with one name the row holds the last.
+        if (fields.findIndex((g, j) => j > i && g.name === f.name) !== -1) continue;
+        const d = types.decoder(f.type);
+        if ((d as { identity?: boolean }).identity) continue;
+        const name = f.name;
+        for (const row of rows) {
+          const v = row[name];
+          if (v !== null && v !== undefined) row[name] = d(v as string);
+        }
+      }
+      return rows as Row[];
     },
     learn(fields, h, shared) {
       const oids = fields.map((f) => f.type);
@@ -199,7 +224,7 @@ function queryable(
   return Object.assign(tag, {
     query(q: unknown, input?: unknown): Promise<any> {
       try {
-        if (typeof q === "string") return run({ text: q, params: ((input as unknown[] | undefined) ?? []).map(encode), decode: rows.decode, learn: rows.learn });
+        if (typeof q === "string") return run({ text: q, params: ((input as unknown[] | undefined) ?? []).map(encode), decode: rows.decode, learn: rows.learn, direct: rows.direct });
         return run(fromStandard(q, input));
       } catch (e) {
         return Promise.reject(e);
@@ -218,8 +243,18 @@ function queryable(
  * every other type the client does not know is, rather than reporting a statement that ran as one
  * that failed. The next result with that type looks it up again.
  */
-function run<T>(h: PgHandle, text: boolean, s: Statement<T>, shared: boolean): Promise<T> {
-  return execute(h, text, s.text, s.params, shared).then((r) => {
+function run<T>(h: PgHandle, link: Link, s: Statement<T>, shared: boolean): Promise<T> {
+  const direct = s.direct;
+  if (direct && link.decodes)
+    return executeRows(h, s.text, s.params, shared).then((r) => {
+      const learning = s.learn?.(r.fields, h, shared);
+      if (!learning) return direct(r.rows, r.fields);
+      return learning.then(
+        () => direct(r.rows, r.fields),
+        () => direct(r.rows, r.fields),
+      );
+    });
+  return execute(h, link.text, s.text, s.params, shared).then((r) => {
     const learning = s.learn?.(r.fields, h, shared);
     if (!learning) return s.decode(r.rows, r.fields);
     return learning.then(
@@ -271,7 +306,7 @@ function over(link: Link, max: number, options: Options): Sql {
   const rows = rowDecoder(types, link.text);
   const manager = new LiveManager(link, max, types, options.live ?? {});
 
-  const onPool = <T>(s: Statement<T>): Promise<T> => run(link.sql, link.text, s, true);
+  const onPool = <T>(s: Statement<T>): Promise<T> => run(link.sql, link, s, true);
   const watch = <T>(s: Statement<T>, o: LiveQueryOptions<T>): LiveQuery<T> => manager.subscribe(s, o);
   const sql = queryable(onPool, watch, rows) as Sql;
 
@@ -298,7 +333,7 @@ function over(link: Link, max: number, options: Options): Sql {
       const control = (statement: string) => execute(h, link.text, statement, []);
       try {
         const began = control(begin);
-        const tx = queryable(<T>(s: Statement<T>) => run(h, link.text, s, false), undefined, rows) as Transaction;
+        const tx = queryable(<T>(s: Statement<T>) => run(h, link, s, false), undefined, rows) as Transaction;
         let value: T;
         try {
           await began;

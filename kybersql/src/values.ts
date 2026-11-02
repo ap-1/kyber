@@ -53,7 +53,8 @@ export function arrayLiteral(values: readonly unknown[]): string {
 export type Decoder = (text: string) => unknown;
 
 const number: Decoder = (x) => Number(x);
-const identity: Decoder = (x) => x;
+// Marked as postgres.js marks its own, so that its row reader keeps the text without a call.
+const identity: Decoder = Object.assign((x: string) => x, { identity: true });
 
 /** Days from 1970-01-01 to a date of the proleptic Gregorian calendar (H. Hinnant's days_from_civil). */
 function daysFromCivil(y: number, m: number, d: number): number {
@@ -274,8 +275,42 @@ const BOX_ARRAY = 1020;
  */
 export const TEXT_OIDS: readonly number[] = [16, 17, 21, 23, 26, 114, 700, 701, 1082, 1114, 1184, 3802, ...ARRAYS.keys(), 2287];
 
+/**
+ * Whether the row postgres.js is reading now wants each value's text rather than its decoded value:
+ * a Standard Query's, a live query's, the catalog's. The client sets it as postgres.js starts each
+ * row (client.ts, `readAs`); every parser below reads it.
+ */
+let asText = false;
+export function readAsText(on: boolean): void {
+  asText = on;
+}
+
+/**
+ * The scalars postgres.js 4.0 decodes itself from their bytes, to the value kybersql's decoders
+ * give (`bool` a boolean, `int2`, `int4` and `oid` a number), and whose text a row that wants text
+ * gets back exactly with `textOf` (client.ts): left to postgres.js, the fastest read of either.
+ */
+export const POSTGRESJS_EXACT: ReadonlySet<number> = new Set([16, 21, 23, 26]);
+
+/**
+ * kybersql's decoders as postgres.js's parsers, so that a row of SQL written by hand comes out of
+ * postgres.js in kybersql's representation, decoded once as it is read; and a row that wants text
+ * gets the server's text from the same parsers (`asText`). Every scalar and every array kybersql
+ * decodes has one but `POSTGRESJS_EXACT`, so that postgres.js's own parsers never split an array or
+ * read a float; an array of row values is its text. Every other built-in type is its text there and here.
+ */
+export function builtinParsers(): Record<string, { to: number; from: number[]; serialize: (x: unknown) => unknown; parse: Decoder }> {
+  const out: Record<string, { to: number; from: number[]; serialize: (x: unknown) => unknown; parse: Decoder }> = {};
+  for (const oid of [...Object.keys(SCALARS).map(Number).filter((oid) => !POSTGRESJS_EXACT.has(oid)), ...ARRAYS.keys()]) {
+    const d = decoderFor(oid);
+    out[`kybersql_${oid}`] = { to: 25, from: [oid], serialize: (x) => x, parse: (x) => (asText ? x : d(x)) };
+  }
+  out.kybersql_2287 = { to: 25, from: [2287], serialize: (x) => x, parse: identity };
+  return out;
+}
+
 /** Below it the built-in types, whose oids every database shares (FirstGenbkiObjectId). */
-const FIRST_CREATED_OID = 10000;
+export const FIRST_CREATED_OID = 10000;
 
 /** The decoder for a result column of a built-in type `oid`; undefined for a type the database created. */
 function builtinDecoder(oid: number): Decoder | undefined {
