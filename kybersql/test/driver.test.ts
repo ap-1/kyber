@@ -47,6 +47,36 @@ describe("the Postgres client", { skip }, () => {
     assert.equal(row!.u, "7a2e5bd2-6f1c-4e5d-9a3b-2f8e1c0d4b6a");
   });
 
+  test("every year, interval and built-in array has Reylo's representation", async () => {
+    const [row] = await sql<Record<string, unknown>[]>`
+      select '12345-01-01 10:00:00.5+00'::timestamptz as far, '0002-06-01 12:00:00+00 BC'::timestamptz as bc,
+             '294276-12-31 23:59:59+00'::timestamptz as last, 'infinity'::timestamptz as inf,
+             '1 year 2 mons 3 days 04:05:06.789'::interval as iv, '-1 days'::interval as neg,
+             '1 mon -1 days'::interval as mixed, '0'::interval as zero, array['1 day']::interval[] as ivs,
+             array['a', 'b']::name[] as names, array['10.0.0.1']::inet[] as inets,
+             array[box '((1,1),(0,0))', box '((2,2),(1,1))'] as boxes`;
+    assert.equal(row!.far, "+012345-01-01T10:00:00.5Z");
+    assert.equal(row!.bc, "-000001-06-01T12:00:00Z");
+    assert.equal(row!.last, "+294276-12-31T23:59:59Z");
+    assert.equal(row!.inf, "infinity");
+    assert.equal(row!.iv, "P1Y2M3DT4H5M6.789S");
+    assert.equal(row!.neg, "-P1D");
+    assert.equal(row!.mixed, "P1M-1D");
+    assert.equal(row!.zero, "PT0S");
+    assert.deepEqual(row!.ivs, ["P1D"]);
+    assert.deepEqual(row!.names, ["a", "b"]);
+    assert.deepEqual(row!.inets, ["10.0.0.1"]);
+    assert.deepEqual(row!.boxes, ["(1,1),(0,0)", "(2,2),(1,1)"]);
+  });
+
+  test("a column named __proto__ is an own property, never the row's prototype", async () => {
+    const [row] = await sql<Record<string, unknown>[]>`select '{"isAdmin": true}'::jsonb as "__proto__", 1::int4 as id`;
+    assert.equal(Object.getPrototypeOf(row), Object.prototype);
+    assert.equal((row as { isAdmin?: unknown }).isAdmin, undefined);
+    assert.deepEqual(Object.getOwnPropertyDescriptor(row, "__proto__")?.value, { isAdmin: true });
+    assert.deepEqual(Object.keys(row!), ["__proto__", "id"]);
+  });
+
   test("parameters of every kind reach the server as its own text", async () => {
     const [row] = await sql<Record<string, unknown>[]>`
       select ${[1, 2, null]}::int4[] as arr, ${{ a: 1 }}::jsonb as j, ${new Uint8Array([1, 2])}::bytea as b,

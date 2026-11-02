@@ -104,11 +104,16 @@ export class PendingQuery<T> implements PromiseLike<T> {
 /** Rows written by hand, as objects whose values are decoded by each column's type. */
 function decodeRows(rows: (string | null)[][], fields: Field[]): Row[] {
   const decoders = fields.map((f) => decoderFor(f.type));
+  // A column named `__proto__` is an own property like any other: assigned, it would set the row's
+  // prototype, and a JSON value there would lend its keys to the row.
+  const proto = fields.map((f) => f.name === "__proto__");
   return rows.map((raw) => {
     const row: Row = {};
     for (let i = 0; i < fields.length; i++) {
       const v = raw[i];
-      row[fields[i]!.name] = v === null || v === undefined ? null : decoders[i]!(v);
+      const value = v === null || v === undefined ? null : decoders[i]!(v);
+      if (proto[i]) Object.defineProperty(row, "__proto__", { value, enumerable: true, writable: true, configurable: true });
+      else row[fields[i]!.name] = value;
     }
     return row;
   });

@@ -24,7 +24,7 @@ await sql.end();
 
 Statements are pipelined: many in flight on few connections (`max`, 10 by default). Authentication is trust, cleartext, MD5 or SCRAM-SHA-256; TLS follows libpq's `sslmode` (`prefer` by default).
 
-SQL written by hand gets one value per type, as a Reylo import does: `bool` a boolean, `int2` `int4` `oid` `float4` `float8` a number, `int8` a BigInt, `numeric` its exact text, `timestamptz` the instant in UTC as ISO text, `timestamp` the wall-clock text, `json` and `jsonb` the parsed value, `bytea` a Uint8Array, arrays of these as arrays, and every other type its text. No value is a Date, which cannot hold a timestamp's microseconds.
+SQL written by hand gets one value per type, as a Reylo import does: `bool` a boolean, `int2` `int4` `oid` `float4` `float8` a number, `int8` a BigInt, `numeric` its exact text, `timestamptz` the instant in UTC as ISO 8601 text (a year past 9999 or before 1 in the extended form, `+012345` or `-000001`), `timestamp` the wall-clock text, `interval` an ISO 8601 duration, `json` and `jsonb` the parsed value, `bytea` a Uint8Array, every built-in array type an array, and every other type its text. No value is a Date, which cannot hold a timestamp's microseconds. Types a database creates (an enum's array, `hstore`, pgvector's `vector`) come back as their text for now, where a Reylo import parses them.
 
 A Standard Query (`~standard.query`: `dialect`, `text`, `encode`, `decode`) decodes its own rows: kybersql binds what `encode` returns, reads every row as text, and returns what `decode` returns. A query for another database is refused.
 

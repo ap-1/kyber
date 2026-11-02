@@ -5,10 +5,11 @@
 // SQL written by hand gets the values below, one representation per type, the same as a Reylo
 // import's: `bool` a boolean; `int2`, `int4`, `oid`, `float4`, `float8` a number; `int8` a BigInt;
 // `numeric` its exact text; `date` its text; `timestamp` the wall-clock text with `T`;
-// `timestamptz` the instant in UTC as ISO 8601 text with `Z`; `json` and `jsonb` the parsed value;
-// `bytea` a Uint8Array; an array of these an array; every other type its text. No value is a Date:
-// a Date cannot hold a timestamp's microseconds. A Standard Query decodes its own rows and never
-// sees these.
+// `timestamptz` the instant in UTC as ISO 8601 text with `Z`; `interval` an ISO 8601 duration with
+// its sign in front; `json` and `jsonb` the parsed value; `bytea` a Uint8Array; an array of these an
+// array; every other type its text. No value is a Date: a Date cannot hold a timestamp's
+// microseconds. A Standard Query decodes its own rows and never sees these. The decoders are
+// Reylo's (its `src/values.ts` and `src/decode.ts`), which `test/values.test.ts` holds this copy to.
 
 /** A value as the text Postgres's input function reads; null for NULL. */
 export function encode(v: unknown): string | null {
@@ -101,16 +102,76 @@ export function instant(x: string): string {
   return `${y}-${TWO[m]}-${TWO[d]}T${TWO[h]}:${TWO[mi]}:${TWO[seconds % 60]}${frac}Z`;
 }
 
-/** A `timestamptz` of any text the server writes: BC dates and years below 1000 or past 9999 included. */
+/** The date `days` after 1970-01-01, the inverse of `daysFromCivil` (H. Hinnant's civil_from_days). */
+function civilFromDays(days: number): [number, number, number] {
+  const z = days + 719468;
+  const era = Math.floor(z / 146097);
+  const doe = z - era * 146097;
+  const yoe = Math.floor((doe - Math.floor(doe / 1460) + Math.floor(doe / 36524) - Math.floor(doe / 146096)) / 365);
+  const doy = doe - (365 * yoe + Math.floor(yoe / 4) - Math.floor(yoe / 100));
+  const mp = Math.floor((5 * doy + 2) / 153);
+  const d = doy - Math.floor((153 * mp + 2) / 5) + 1;
+  const m = mp < 10 ? mp + 3 : mp - 9;
+  return [era * 400 + yoe + (m <= 2 ? 1 : 0), m, d];
+}
+
+const pad = (n: number, width = 2) => String(n).padStart(width, "0");
+
+/**
+ * An ISO 8601 year: four digits from 0000 (1 BC) to 9999, and the extended form, a sign and six
+ * digits, outside them (`+010000`, `-000001` for 2 BC), as `Temporal.Instant` reads and writes it.
+ */
+const isoYear = (y: number) => (y >= 0 && y <= 9999 ? pad(y, 4) : `${y < 0 ? "-" : "+"}${pad(Math.abs(y), 6)}`);
+
+const TSTZ = /^(\d{4,})-(\d\d)-(\d\d) (\d\d):(\d\d):(\d\d)(\.\d{1,6})?([+-])(\d\d)(?::(\d\d))?(?::(\d\d))?( BC)?$/;
+
+/**
+ * A `timestamptz` of any text the server writes, BC dates and years below 1000 or past 9999
+ * included, in whole seconds on a day count, so that no year is out of range: `2 BC` is year
+ * `-000001`. `infinity` and `-infinity` stay those words.
+ */
 export function slowInstant(x: string): string {
-  const m = /^(\d{4,})-(\d\d)-(\d\d) (\d\d):(\d\d):(\d\d)(\.\d+)?([+-])(\d\d)(?::?(\d\d))?(?::?(\d\d))?( BC)?$/.exec(x);
-  if (!m || m[12]) return x; // infinity, -infinity, BC: the server's text
-  const offset = (m[8] === "-" ? -1 : 1) * (Number(m[9]) * 3600 + Number(m[10] ?? 0) * 60 + Number(m[11] ?? 0));
-  const d = new Date(0);
-  d.setUTCFullYear(Number(m[1]), Number(m[2]) - 1, Number(m[3])); // setUTCFullYear keeps years below 100
-  d.setUTCHours(Number(m[4]), Number(m[5]), Number(m[6]) - offset, 0);
-  const iso = d.toISOString(); // YYYY-MM-DDTHH:MM:SS.sssZ
-  return `${iso.slice(0, 19)}${m[7] ?? ""}Z`;
+  const m = TSTZ.exec(x);
+  if (m === null) return x;
+  const year = m[12] === undefined ? +m[1]! : 1 - +m[1]!;
+  const offset = (m[8] === "-" ? -1 : 1) * (+m[9]! * 3600 + (m[10] === undefined ? 0 : +m[10] * 60) + (m[11] === undefined ? 0 : +m[11]));
+  const seconds = daysFromCivil(year, +m[2]!, +m[3]!) * 86400 + +m[4]! * 3600 + +m[5]! * 60 + +m[6]! - offset;
+  const days = Math.floor(seconds / 86400);
+  const s = seconds - days * 86400;
+  const [y, mo, d] = civilFromDays(days);
+  return `${isoYear(y)}-${pad(mo)}-${pad(d)}T${pad(Math.floor(s / 3600))}:${pad(Math.floor(s / 60) % 60)}:${pad(s % 60)}${m[7] ?? ""}Z`;
+}
+
+// interval in IntervalStyle postgres: `1 year 2 mons 3 days 04:05:06.789`. Postgres keeps three
+// parts, each signed on its own: months (written as years and months), days, and a time that may
+// pass 24 hours; a part after a negative one carries `+` (`-1 days +01:00:00`).
+const INTERVAL = /^(?:([+-]?\d+) years? ?)?(?:([+-]?\d+) mons? ?)?(?:([+-]?\d+) days? ?)?(?:([+-]?)(\d+):(\d\d):(\d\d)(?:\.(\d+))?)?$/;
+
+/**
+ * An interval as an ISO 8601 duration, which `Temporal.Duration.from` reads: `1 year 2 mons 3 days
+ * 04:05:06.789` is `P1Y2M3DT4H5M6.789S`, zero is `PT0S`, and a negative interval has one sign in
+ * front (`-P1D`). An interval whose parts differ in sign has no ISO 8601 form, so it keeps
+ * Postgres's, each part signed on its own: `1 mon -1 days` is `P1M-1D`. `infinity` and `-infinity`
+ * stay those words.
+ */
+export function duration(x: string): string {
+  const m = INTERVAL.exec(x);
+  if (m === null || x === "") return x;
+  const time = m[4] === "-" ? -1 : 1;
+  const parts: [designator: string, magnitude: string, sign: number][] = [];
+  for (const [designator, digits] of [["Y", m[1]], ["M", m[2]], ["D", m[3]]] as const) {
+    if (digits !== undefined && +digits !== 0) parts.push([designator, String(Math.abs(+digits)), digits.startsWith("-") ? -1 : 1]);
+  }
+  const date = parts.length;
+  if (+(m[5] ?? 0) !== 0) parts.push(["H", String(+m[5]!), time]);
+  if (+(m[6] ?? 0) !== 0) parts.push(["M", String(+m[6]!), time]);
+  const fraction = (m[8] ?? "").replace(/0+$/, "");
+  if (+(m[7] ?? 0) !== 0 || fraction !== "") parts.push(["S", `${+(m[7] ?? 0)}${fraction && `.${fraction}`}`, time]);
+  if (parts.length === 0) return "PT0S";
+  const negative = parts.every(([, , sign]) => sign < 0);
+  const write = ([designator, magnitude, sign]: [string, string, number]) => `${sign < 0 && !negative ? "-" : ""}${magnitude}${designator}`;
+  const clock = parts.slice(date).map(write).join("");
+  return `${negative ? "-" : ""}P${parts.slice(0, date).map(write).join("")}${clock && `T${clock}`}`;
 }
 
 function bytea(x: string): Uint8Array {
@@ -138,22 +199,34 @@ const SCALARS: Record<number, Decoder> = {
   17: bytea,
   1114: (x) => x.replace(" ", "T"), // timestamp
   1184: instant, // timestamptz
+  1186: duration, // interval
 };
 
-/** Each array type's element type. */
-const ARRAYS: Record<number, number> = {
-  1000: 16, 1016: 20, 1005: 21, 1007: 23, 1028: 26, 1021: 700, 1022: 701, 199: 114, 3807: 3802, 1001: 17, 1115: 1114, 1185: 1184,
-  1009: 25, 1015: 1043, 1014: 1042, 2951: 2950, 1231: 1700, 1182: 1082, 1183: 1083, 1187: 1186,
-};
+// Every built-in array type and its element, as Postgres 18's pg_type lists them (none was ever
+// renumbered): `_record` is left out, since an array of row values is its text.
+const ARRAYS = new Map<number, number>([
+  [143, 142], [199, 114], [271, 5069], [629, 628], [651, 650], [719, 718], [775, 774], [791, 790], [1000, 16], [1001, 17],
+  [1002, 18], [1003, 19], [1005, 21], [1006, 22], [1007, 23], [1008, 24], [1009, 25], [1010, 27], [1011, 28], [1012, 29],
+  [1013, 30], [1014, 1042], [1015, 1043], [1016, 20], [1017, 600], [1018, 601], [1019, 602], [1020, 603], [1021, 700],
+  [1022, 701], [1027, 604], [1028, 26], [1034, 1033], [1040, 829], [1041, 869], [1115, 1114], [1182, 1082], [1183, 1083],
+  [1185, 1184], [1187, 1186], [1231, 1700], [1263, 2275], [1270, 1266], [1561, 1560], [1563, 1562], [2201, 1790],
+  [2207, 2202], [2208, 2203], [2209, 2204], [2210, 2205], [2211, 2206], [2949, 2970], [2951, 2950], [3221, 3220],
+  [3643, 3614], [3644, 3642], [3645, 3615], [3735, 3734], [3770, 3769], [3807, 3802], [3905, 3904], [3907, 3906],
+  [3909, 3908], [3911, 3910], [3913, 3912], [3927, 3926], [4073, 4072], [4090, 4089], [4097, 4096], [4192, 4191],
+  [5039, 5038], [6150, 4451], [6151, 4532], [6152, 4533], [6153, 4534], [6155, 4535], [6157, 4536],
+]);
+/** `box[]`, whose elements are separated by `;`, since a box's own text holds commas. */
+const BOX_ARRAY = 1020;
 
 /** The decoder for a result column of type `oid`. */
 export function decoderFor(oid: number): Decoder {
   const scalar = SCALARS[oid];
   if (scalar) return scalar;
-  const element = ARRAYS[oid];
+  const element = ARRAYS.get(oid);
   if (element !== undefined) {
     const each = SCALARS[element] ?? identity;
-    return (x) => parseArray(x, each);
+    const delim = oid === BOX_ARRAY ? ";" : ",";
+    return (x) => parseArray(x, each, delim);
   }
   return identity;
 }
