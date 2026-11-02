@@ -67,12 +67,17 @@ The plugin keeps every registered read set in an index by relation, updated as e
 
 Measured inside the server on Postgres 18 (`kybersql/bench/scale.ts`), N live queries on the rows of one owner each, 300 single-row updates:
 
-| Live queries | Worker CPU per write | Commit to reflected, median | Subscribing them all |
+| Live queries | Worker CPU per write | Commit to reflected, median (p99) | Subscribing them all |
 | --- | --- | --- | --- |
-| 1,000 | 0.9 ms | 11.6 ms | 0.1 s |
-| 10,000 | 1.3 ms | 12.0 ms | 1.1 s |
+| 100 | 0.2 ms | 0.5 ms (2.7 ms) | 0.2 s |
+| 1,000 | 0.2 ms | 0.5 ms (1.3 ms) | 0.1 s |
+| 10,000 | 0.8 ms | 0.8 ms (1.3 ms) | 1.0 s |
 
-Before the index, the same 10,000 cost 6.7 ms of worker CPU per write and 5.2 s to subscribe: every change was checked against every read set on its table, and every registration rebuilt the index. The median latency is mostly the worker's 10 ms wait between looks at the WAL.
+Before the index, the same 10,000 cost 6.7 ms of worker CPU per write and 5.2 s to subscribe: every change was checked against every read set on its table, and every registration rebuilt the index. Before the wakeup below, the median was 12 ms, most of it the worker's wait between looks at the WAL.
+
+**The worker wakes at each commit.** Every backend loads the preloaded extension, and one that commits a transaction which wrote sets its database's worker's latch, once the commit is durable and visible. The worker reads the WAL at once, and a pass that did anything looks again at once, so its own commit is decoded and a client waiting for a position past it is answered without a wakeup. With nothing to do, it waits 100 ms; that covers an asynchronous commit, which the wakeup does not flush.
+
+**DDL counts in its own transaction.** Decoding executes a transaction's invalidations as it replays the transaction, command by command, and then again after the commit callback, along with others (an `ANALYZE`'s statistics, which change no result). Only the first reach the queries that depend on the relation, at that transaction; the rest, counted, would reach them at whatever transaction came next, which made precision depend on when autovacuum ran.
 
 ## Refused, with the reason
 
@@ -97,7 +102,7 @@ On Postgres 18.6 on this Mac, one subscriber reading the rows of one owner out o
 
 The first column is what tracking without the extension received, through Postgres's own logical decoding of the table, measured on 2026-10-27 before that mode was removed: every commit reached the query, and every change crossed the network. In the client and inside the server 12 did. In the client, the bytes are the walsender's keepalives, about 46 per commit in the database, which it sends while the client's confirmed position trails a stream of writes. They do not grow with the rows. Inside the server the client gets only the changed rows, each with its edit.
 
-From commit to event, on the same machine: about 1 to 2 ms in the client (it reruns as soon as the stream reports the commit) and 4 to 10 ms inside the server (the worker looks for new WAL every 10 ms); from subscribing to the first result, 5 to 11 ms in every mode once its stream or worker runs.
+From commit to event, on the same machine: about 1 to 2 ms in the client (it reruns as soon as the stream reports the commit) and under 1 ms inside the server at the median (the commit wakes the worker); from subscribing to the first result, 5 to 11 ms in every mode once its stream or worker runs.
 
 ## Tested
 

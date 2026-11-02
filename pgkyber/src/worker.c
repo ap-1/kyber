@@ -80,7 +80,8 @@
 #define KYBER_MAX_DBS 32
 #define KYBER_MAX_CHANNELS 4096
 #define LEASE_SECONDS 60
-#define IDLE_WAIT_MS 10
+/* How long the worker waits for a commit to wake it before it looks at the WAL anyway. */
+#define IDLE_WAIT_MS 100
 #define IDLE_EXIT_MS 60000
 
 /* Shared memory: a worker per database, and the condition variable its clients wait on. */
@@ -157,11 +158,14 @@ kyber_shmem_startup(void)
 	LWLockRelease(AddinShmemInitLock);
 }
 
+static void wake_callback(XactEvent event, void *arg);
+
 void
 kyber_worker_init(void)
 {
 	if (!process_shared_preload_libraries_in_progress)
 		return;
+	RegisterXactCallback(wake_callback, NULL);
 #if PG_VERSION_NUM >= 150000
 	prev_shmem_request = shmem_request_hook;
 	shmem_request_hook = kyber_shmem_request;
@@ -689,6 +693,32 @@ static HTAB *keys = NULL;
 static LogicalDecodingContext *dctx = NULL;
 static XLogRecPtr confirmed = InvalidXLogRecPtr;
 static uint64 reruns = 0;
+
+/*
+ * Wakes this database's worker when a transaction that wrote commits, so that it reads the WAL as
+ * soon as there is something in it, rather than on a timer. It runs in every backend at every
+ * commit, so it reads the table without the lock: a stale latch only wakes a process for nothing,
+ * which a latch's waiter allows for.
+ */
+static void
+wake_callback(XactEvent event, void *arg)
+{
+	int			i;
+
+	if (event != XACT_EVENT_COMMIT || shared == NULL || my_db != NULL)
+		return;
+	if (!TransactionIdIsValid(GetTopTransactionIdIfAny()))
+		return;
+	for (i = 0; i < KYBER_MAX_DBS; i++)
+		if (shared->dbs[i].dboid == MyDatabaseId)
+		{
+			Latch	   *latch = shared->dbs[i].latch;
+
+			if (latch)
+				SetLatch(latch);
+			return;
+		}
+}
 
 static Sub *
 get_sub(int64 id)
@@ -1514,7 +1544,7 @@ keep_result(LiveQuery *q, LiveResult *result)
  * to each of its subscriptions: the whole result to one that has none yet, else the edits, or only
  * the commits it saw when nothing changed.
  */
-static void
+static bool
 run_batch(void)
 {
 	HASH_SEQ_STATUS seq;
@@ -1530,7 +1560,7 @@ run_batch(void)
 		if (e->query->dirty && !e->query->dead)
 			dirty = lappend(dirty, e->query);
 	if (dirty == NIL)
-		return;
+		return false;
 
 	batch = AllocSetContextCreate(worker_cxt, "pgkyber batch", ALLOCSET_DEFAULT_SIZES);
 	SetCurrentStatementStartTimestamp();
@@ -1641,6 +1671,7 @@ run_batch(void)
 		foreach(lc, dead)
 			drop_query(lfirst(lc));
 	}
+	return true;
 }
 
 /*
@@ -1755,18 +1786,21 @@ kyber_worker_main(Datum arg)
 	for (;;)
 	{
 		bool		requests;
+		bool		busy;
+		XLogRecPtr	before = dctx->reader->EndRecPtr;
 		XLogRecPtr	decoded;
 
 		CHECK_FOR_INTERRUPTS();
 		decode_available();
 		decoded = dctx->reader->EndRecPtr;
+		busy = decoded != before;
 		SpinLockAcquire(&shared->mutex);
 		requests = my_db->requests;
 		my_db->requests = false;
 		SpinLockRelease(&shared->mutex);
 		if (requests)
 			read_requests();
-		run_batch();
+		busy = run_batch() || requests || busy;
 		if (TimestampDifferenceExceeds(last_expire, GetCurrentTimestamp(), 1000))
 		{
 			expire_channels();
@@ -1796,6 +1830,12 @@ kyber_worker_main(Datum arg)
 			if (quiet)
 				proc_exit(0);
 		}
+		/*
+		 * A pass that did something looks again at once: its own commit is in the WAL now, and a
+		 * client waiting for a position past it learns so without waiting for a wakeup.
+		 */
+		if (busy)
+			continue;
 		(void) WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH, IDLE_WAIT_MS, PG_WAIT_EXTENSION);
 		ResetLatch(MyLatch);
 	}
