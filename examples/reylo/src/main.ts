@@ -13,9 +13,9 @@ const todos = await sql.query(listTodos, { owner: "ada" });
 console.log(`ada has ${todos.length} open: ${todos.map((t) => t.title).join(", ")}`);
 
 // The same query, live: its rows now, then an event for each change a commit makes.
-const live = sql.live(listTodos, { owner: "ada" }, { key: (t) => t.id });
+const live = sql.watch(listTodos, { owner: "ada" }, { key: (t) => t.id });
 // A query with exactly one row is live as a value.
-const open = sql.live(countOpen, { owner: "ada" });
+const open = sql.watch(countOpen, { owner: "ada" });
 
 let events = 0;
 for await (const e of live) {

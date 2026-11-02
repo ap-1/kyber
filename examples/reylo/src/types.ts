@@ -13,12 +13,12 @@ export async function checks() {
   // @ts-expect-error: owner is required
   await sql.query(listTodos, {});
 
-  for await (const e of sql.live(listTodos, { owner: "ada" })) {
+  for await (const e of sql.watch(listTodos, { owner: "ada" })) {
     if (e.kind === "snapshot") e.rows satisfies (typeof todo)[];
     if (e.kind === "added" || e.kind === "removed") e.row.title satisfies string;
     if (e.kind === "changed") e.from satisfies number;
   }
-  for await (const e of sql.live(countOpen, { owner: "ada" })) {
+  for await (const e of sql.watch(countOpen, { owner: "ada" })) {
     // A query with exactly one row has value events only.
     if (e.kind === "changed") e.value.open satisfies bigint;
     // @ts-expect-error: no row events for a value

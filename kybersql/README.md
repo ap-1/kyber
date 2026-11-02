@@ -22,17 +22,17 @@ await sql.transaction(async (tx) => {                                           
 await sql.end();
 ```
 
-Statements are pipelined: many in flight on few connections (`max`, 10 by default). Authentication is trust, cleartext, MD5 or SCRAM-SHA-256; TLS follows libpq's `sslmode` (`prefer` by default).
+Statements go through [postgres.js](https://github.com/porsager/postgres) 4.0, which kybersql depends on: pipelined, many in flight on few connections (`max`, 10 by default), each prepared on its connection the first time it runs. Authentication is trust, cleartext, MD5 or SCRAM-SHA-256 (with channel binding over TLS where the server offers it); TLS follows libpq's `sslmode` (`prefer` by default), and the URL also takes `channel_binding`, `target_session_attrs` and `sslnegotiation`. A `BEGIN` sent outside `sql.transaction` is rolled back and refused, since the connection it ran on is shared.
 
-SQL written by hand gets one value per type, as a Reylo import does: `bool` a boolean, `int2` `int4` `oid` `float4` `float8` a number, `int8` a BigInt, `numeric` its exact text, `timestamptz` the instant in UTC as ISO 8601 text (a year past 9999 or before 1 in the extended form, `+012345` or `-000001`), `timestamp` the wall-clock text, `interval` an ISO 8601 duration, `json` and `jsonb` the parsed value, `bytea` a Uint8Array, every built-in array type an array, and every other type its text. No value is a Date, which cannot hold a timestamp's microseconds. Types a database creates (an enum's array, `hstore`, pgvector's `vector`) come back as their text for now, where a Reylo import parses them.
+SQL written by hand gets one value per type, as a Reylo import does: `bool` a boolean, `int2` `int4` `oid` `float4` `float8` a number, `int8` a BigInt, `numeric` its exact text, `timestamptz` the instant in UTC as ISO 8601 text (a year past 9999 or before 1 in the extended form, `+012345` or `-000001`), `timestamp` the wall-clock text, `interval` an ISO 8601 duration, `json` and `jsonb` the parsed value, `bytea` a Uint8Array, every built-in array type an array, and every other type its text. No value is a Date, which cannot hold a timestamp's microseconds. Types a database creates are read from the catalog the first time a result has one, once per client: an enum's or a domain's array is an array, `hstore` an object of its keys, pgvector's `vector` and `halfvec` an array of numbers, and any other (an enum, a composite, a range) its text.
 
 A Standard Query (`~standard.query`: `dialect`, `text`, `encode`, `decode`) decodes its own rows: kybersql binds what `encode` returns, reads every row as text, and returns what `decode` returns. A query for another database is refused.
 
 ## Live queries
 
 ```ts
-const live = sql.live(listTodos, { owner }, { key: (t) => t.id });              // a Standard Query
-const live2 = sql`select id, title from todos where owner = ${owner}`.live();   // SQL written by hand
+const live = sql.watch(listTodos, { owner }, { key: (t) => t.id });              // a Standard Query
+const live2 = sql`select id, title from todos where owner = ${owner}`.watch();   // SQL written by hand
 
 for await (const e of live) …                      // events: snapshot, then added, changed, removed
 for await (const todos of live.values()) …         // the whole result after every change; a slow reader gets the latest
@@ -55,7 +55,7 @@ Read-your-writes: after a write commits, `await live.awaitTxId(txid)` (or `live.
 `as` runs a live query as someone else, every time it runs: a role this client's own may `SET ROLE` to, and settings for it, so that row-level security filters it as that subscriber's own query. A gateway subscribing for its users is the case:
 
 ```ts
-sql.live(listTodos, { owner }, { as: { role: "authenticated", settings: { "request.jwt.claims": JSON.stringify(claims) } } });
+sql.watch(listTodos, { owner }, { as: { role: "authenticated", settings: { "request.jwt.claims": JSON.stringify(claims) } } });
 ```
 
 A live query refuses what no commit can report, with the reason: the clock (`now()`, `CURRENT_TIMESTAMP`), `random()`, sequences, system catalogs, unlogged and temporary tables, materialized views, foreign tables.

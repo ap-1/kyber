@@ -2,8 +2,10 @@
 // do, read by one subscriber rerunning in the client (the stream kyber's plugin filters: only the
 // commits that reached it) and inside the server (only the edits of each changed result).
 // KYBER_BENCH_PG names a database with kyber created, and preloaded for the second.
+import net from "node:net";
+import postgres from "postgres";
 import { Postgres } from "../src/index.ts";
-import { Connection } from "../src/connection.ts";
+import { single } from "../src/client.ts";
 import { resolve } from "../src/options.ts";
 import { Feed } from "../src/replication.ts";
 
@@ -19,7 +21,7 @@ await sql.unsafe("analyze bench_items");
 /** The stream kyber's plugin filters, as the driver's client mode reads it. */
 async function measureClient(): Promise<{ bytes: number; commits: number }> {
   let commits = 0;
-  const feed = new Feed(resolve(url, {}), { commit: () => commits++, lost: () => {}, refused: () => {} });
+  const feed = new Feed((params) => single(resolve(url, {}), params), { commit: () => commits++, lost: () => {}, refused: () => {} });
   await feed.start();
   // One subscription: the rows of owner 7, captured as the driver captures them.
   await sql.transaction(async (tx) => {
@@ -43,34 +45,41 @@ async function measureClient(): Promise<{ bytes: number; commits: number }> {
 
 /** kyber's worker: the client subscribes and reads its results through kyber.next(), as the driver's server mode does. */
 async function measureServer(): Promise<{ bytes: number; deliveries: number }> {
-  const opts = resolve(url, {});
-  const conn = await new Connection(opts).connect();
-  const listener = await new Connection(opts).connect();
+  // The listener's connection counts what the server sends it.
+  let received = 0;
+  const counted = postgres(url, {
+    max: 1,
+    onnotice: false,
+    socket: (o, host, port) => {
+      const s = o.path ? net.connect(o.path) : net.connect(port, host);
+      s.on("data", (d: Buffer) => (received += d.length));
+      return new Promise((resolve, reject) => s.once("connect", () => resolve(s)).once("error", reject));
+    },
+  });
   const channel = String(Math.floor(Math.random() * 2 ** 48) + 1);
-  const sub = await conn.query("select id::text, epoch::text from kyber.subscribe($1, 'select id, title from bench_items where owner = 7')", [channel]);
-  const [id, epoch] = sub.rows[0] as [string, string];
+  const [sub] = await sql.unsafe<{ id: string; epoch: string }[]>("select id::text, epoch::text from kyber.subscribe($1, 'select id, title from bench_items where owner = 7')", [channel]);
+  const { id, epoch } = sub!;
   let after = "0";
   let deliveries = 0;
   const read = async () => {
-    const r = await listener.query("select seq::text, sub::text, body from kyber.next($1, $2, $3, $4)", [channel, after, "200", epoch]);
-    for (const row of r.rows) {
+    const rows = await counted.unsafe("select seq::text, sub::text, body from kyber.next($1, $2, $3, $4)", [channel, after, "200", epoch]).values();
+    for (const row of rows as string[][]) {
       after = row[0]!;
       if (row[1] === id) deliveries++;
     }
-    return r.rows.length;
+    return rows.length;
   };
   while (deliveries === 0) await read(); // the first result
-  const start = listener.bytesReceived;
+  const start = received;
   deliveries = 0;
   for (let i = 0; i < 1000; i++) await sql.unsafe("update bench_items set title = $1 where id = $2", [`s${i}`.padEnd(width, "z"), 1 + ((i * 37) % 10000)].map(String) as never);
   await sql.unsafe("update bench_items set title = 'server' where id = 7");
   await sql.unsafe("update bench_items set title = 'server' where id = 107");
   // Until the results stop coming: a read that waits 200 ms and finds nothing.
   while ((await read()) > 0);
-  await conn.query("select kyber.unsubscribe($1)", [id]);
-  const bytes = listener.bytesReceived - start;
-  await conn.close();
-  await listener.close();
+  await sql.unsafe("select kyber.unsubscribe($1)", [id]);
+  const bytes = received - start;
+  await counted.end();
   return { bytes, deliveries };
 }
 

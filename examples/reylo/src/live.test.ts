@@ -39,7 +39,7 @@ test("an import runs on kybersql with .run()'s input and output", async () => {
 test("live: the snapshot, then an event for each commit, keyed by id, each batch naming its transaction", async () => {
   const owner = randomUUID();
   await sql.query(addTodo, { owner, title: "first" });
-  const live = sql.live(listTodos, { owner }, { key: (t) => t.id });
+  const live = sql.watch(listTodos, { owner }, { key: (t) => t.id });
   const next = reader(live.batches());
   const snapshot = await next();
   assert.deepEqual(snapshot.events.map((e) => e.kind), ["snapshot"]);
@@ -64,7 +64,7 @@ test("live: the snapshot, then an event for each commit, keyed by id, each batch
 
 test("live: a query with one row is a value", async () => {
   const owner = randomUUID();
-  const live = sql.live(countOpen, { owner });
+  const live = sql.watch(countOpen, { owner });
   const next = reader(live.batches());
   assert.equal((await next()).value.open, 0n);
   await sql.query(addTodo, { owner, title: "x" });

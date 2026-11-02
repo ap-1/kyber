@@ -4,7 +4,7 @@ A Node project whose queries are `.sql` files typed by Reylo, run on `kybersql` 
 
 ```ts
 const todos = await sql.query(listTodos, { owner: "ada" });                       // { id: string; title: string; done: boolean; created_at: string }[]
-for await (const e of sql.live(listTodos, { owner: "ada" }, { key: (t) => t.id })) {
+for await (const e of sql.watch(listTodos, { owner: "ada" }, { key: (t) => t.id })) {
   if (e.kind === "added") console.log(e.index, e.row.title);                       // e.row has the same type
 }
 ```
@@ -35,7 +35,7 @@ added at 0: Write the docs
 open: 2
 ```
 
-With `kyber` preloaded, the live queries rerun inside Postgres and only the rows that change reach the client; created but not preloaded, the client reruns a query when a commit reaches the ranges and rows it read. Without the extension, `sql.live` refuses to start, and `sql.query` runs as before.
+With `kyber` preloaded, the live queries rerun inside Postgres and only the rows that change reach the client; created but not preloaded, the client reruns a query when a commit reaches the ranges and rows it read. Without the extension, `sql.watch` refuses to start, and `sql.query` runs as before.
 
 ## What is checked
 
