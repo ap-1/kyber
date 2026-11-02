@@ -2,7 +2,7 @@
 // client where pgkyber is created in it, inside the server where it is also preloaded.
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
-import { Postgres, LiveError, type StandardQueryV1 } from "../src/index.ts";
+import { LiveError, Postgres, type StandardQueryV1 } from "../src/index.ts";
 import { apply, liveModes, Reader, replacer, sleep } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
@@ -205,6 +205,46 @@ for (const mode of modes) {
       await bob.none(400);
     });
 
+    test("sync: the result reflects every write committed before it, read or not", async () => {
+      const live = sql.unsafe<{ id: number; title: string }[]>(`select id, title from ${t}_todos where owner = 2 and id > 400 order by id`).live();
+      await live.sync();
+      assert.deepEqual(live.value, []);
+      await sql.unsafe(`insert into ${t}_todos values (401, 2, 'synced', false)`);
+      await live.sync();
+      assert.deepEqual(live.value, [{ id: 401, title: "synced" }]);
+      // A write it never read: nothing to wait for, so it resolves at once.
+      await sql.unsafe(`insert into ${t}_other values (401, 'elsewhere') on conflict (id) do nothing`);
+      const started = Date.now();
+      await live.sync();
+      assert.ok(Date.now() - started < 1000, `sync waited ${Date.now() - started} ms for a write the query never read`);
+      await live.close();
+      await assert.rejects(live.sync(), (e) => e instanceof LiveError);
+    });
+
+    test("awaitTxId: a write that changed the result, one that changed nothing, one it never read, and a rollback", async () => {
+      const live = sql.unsafe<{ id: number; done: boolean }[]>(`select id, done from ${t}_todos where owner = 2 and id between 500 and 599 order by id`).live();
+      const reader = new Reader(live);
+      await reader.next();
+      const txid = async (q: string) => ((await sql.unsafe<{ txid: string }[]>(`${q} returning pg_current_xact_id()::text as txid`)) as [{ txid: string }])[0].txid;
+      const added = await txid(`insert into ${t}_todos values (500, 2, 'a', false)`);
+      await live.awaitTxId(added);
+      assert.deepEqual(live.value, [{ id: 500, done: false }]);
+      const same = await txid(`update ${t}_todos set title = 'b' where id = 500`); // a column it does not select
+      await live.awaitTxId(same);
+      const elsewhere = await txid(`insert into ${t}_other values (502, 'x') on conflict (id) do update set v = excluded.v`);
+      await live.awaitTxId(elsewhere);
+      let rolledBack = "";
+      await sql
+        .transaction(async (tx) => {
+          rolledBack = ((await tx.unsafe<{ txid: string }[]>(`insert into ${t}_todos values (501, 2, 'c', false) returning pg_current_xact_id()::text as txid`)) as [{ txid: string }])[0].txid;
+          throw new Error("rollback");
+        })
+        .catch(() => {});
+      await assert.rejects(live.awaitTxId(rolledBack), (e) => e instanceof LiveError && /rolled back/.test(e.message));
+      assert.deepEqual(live.value, [{ id: 500, done: false }]);
+      await live.close();
+    });
+
     test("the oracle: under concurrent writes, every delivered state is the query's result, and the events reach it", async () => {
       await sql.unsafe(`truncate ${t}_todos`);
       const statements = [
@@ -268,3 +308,64 @@ for (const mode of modes) {
     });
   });
 }
+
+describe("inside the server, one rerun per shared query", { skip: skip || !modes.includes("server") ? skip || "pgkyber is not preloaded on the test server" : false }, () => {
+  // A database of its own, so that its worker counts only these queries.
+  const db = url ? Object.assign(new URL(url), { pathname: "/kyber_test_shared" }).href : "";
+  const admin = new Postgres(url!, { max: 1 });
+  const sql = new Postgres(db, { max: 4, live: { mode: "server" } });
+  const server = async () => JSON.parse(((await sql.unsafe<{ s: string }[]>("select kyber.server() as s")) as [{ s: string }])[0].s) as { queries: number; subscriptions: number; reruns: number };
+  // The database's worker holds a logical slot, which keeps DROP DATABASE out even WITH (FORCE).
+  const drop = async () => {
+    await admin.unsafe("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_shared' and backend_type = 'pgkyber worker'");
+    for (let i = 0; i < 100 && (await admin.unsafe("select 1 from pg_replication_slots where database = 'kyber_test_shared' and active")).length > 0; i++) await sleep(50);
+    await admin.unsafe("drop database if exists kyber_test_shared with (force)");
+  };
+  before(async () => {
+    await drop();
+    await admin.unsafe("create database kyber_test_shared");
+    await sql.unsafe("create extension pgkyber");
+    await sql.unsafe("create table messages (id int primary key, room int not null, body text not null)");
+    await sql.unsafe("create index on messages (room)");
+    // Enough rooms that each query reads its own by the index, so a message reaches only its room's.
+    await sql.unsafe("insert into messages select g, g % 97 + 3, 'filler' from generate_series(10, 3000) g");
+    await sql.unsafe("insert into messages values (1, 1, 'hello'), (2, 2, 'other room')");
+    await sql.unsafe("analyze messages");
+  });
+  after(async () => {
+    try {
+      await sql.end();
+      await drop();
+    } finally {
+      await admin.end();
+    }
+  });
+
+  test("subscriptions to the same query share its reruns, and one that joins gets the current result", async () => {
+    const room = (n: number) => sql.unsafe<{ id: number; body: string }[]>("select id, body from messages where room = $1 order by id", [n]).live({ key: (r) => r.id });
+    const lives = [room(1), room(1), room(1), room(2)];
+    const readers = lives.map((l) => new Reader(l));
+    for (const r of readers) await r.next();
+    let state = await server();
+    assert.equal(state.subscriptions, 4);
+    assert.equal(state.queries, 2);
+    await lives[0]!.sync();
+    const before = (await server()).reruns;
+    await sql.unsafe("insert into messages values (3, 1, 'hi all')");
+    for (const r of readers.slice(0, 3)) assert.deepEqual((await r.next()).events.map((e) => [e.kind, (e as { row: { id: number } }).row.id]), [["added", 3]]);
+    await readers[3]!.none(300);
+    await lives[0]!.sync();
+    assert.equal((await server()).reruns - before, 1, "one rerun for the three subscriptions to room 1");
+
+    const late = room(1);
+    const lateReader = new Reader(late);
+    assert.deepEqual((await lateReader.next()).value.map((r) => r.id), [1, 3]);
+    await lives[1]!.close();
+    await sql.unsafe("insert into messages values (4, 1, 'still here')");
+    for (const r of [readers[0]!, readers[2]!, lateReader]) assert.deepEqual((await r.next()).events.map((e) => e.kind), ["added"]);
+    await Promise.all([...lives, late].map((l) => l.close()));
+    const deadline = Date.now() + 5000;
+    while ((state = await server()).subscriptions > 0 && Date.now() < deadline) await sleep(50);
+    assert.deepEqual([state.subscriptions, state.queries], [0, 0]);
+  });
+});

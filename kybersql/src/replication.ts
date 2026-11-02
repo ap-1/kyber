@@ -19,6 +19,8 @@ export interface Commit {
 
 export interface FeedEvents {
   commit(c: Commit): void;
+  /** The stream got further: `position` moved. */
+  progress?(): void;
   /** The stream ended: every subscription must be read again. */
   lost(e: Error): void;
   /** pgkyber refused a subscription's read set. */
@@ -107,6 +109,7 @@ export class Feed {
           this.#status(false);
         }, 10).unref();
       }
+      this.#events.progress?.();
       return;
     }
     if (kind !== 0x77 /* w: XLogData */) return;
@@ -115,6 +118,12 @@ export class Feed {
     r.int64();
     if (end > this.#received) this.#received = end;
     this.#line(r.rest());
+    this.#events.progress?.();
+  }
+
+  /** Asks the server for a keepalive now, which says how far it has decoded. */
+  requestPosition(): void {
+    this.#status(true);
   }
 
   /**

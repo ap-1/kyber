@@ -12,17 +12,23 @@
  *
  * Clients need no replication connection, no replication role and no slot of their own.
  *
- *   kyber.subscribe(channel, query, params, settings) -> (id, epoch)
+ * Subscriptions to the same statement with the same parameters, role and settings share one query:
+ * one rerun, one result kept, its edits written to each subscription.
+ *
+ *   kyber.subscribe(channel, query, params, settings, as_role) -> (id, epoch)
  *   kyber.unsubscribe(id)
- *   kyber.next(channel, after, wait_ms, epoch) -> setof (seq, sub, body)
+ *   kyber.next(channel, after, wait_ms, epoch, until_lsn) -> setof (seq, sub, body)
  *   kyber.server() -> text            whether the worker can run here, and its state
  *
  * A body is JSON: the first result of a subscription and any result after its columns changed are
  * `{"cols": [[name, type oid], …], "rows": [[text, …], …], "txids": […]}`; a later one is
  * `{"edits": [["r", i], ["a", i, row], ["m", from, i], …], "txids": […]}`, each index into the
- * rows as the earlier edits left them; a failure is `{"error": message, "code": sqlstate}`, after
- * which the subscription is gone. A client that misses the epoch (the worker restarted) subscribes
- * again: every subscription lives in the worker's memory.
+ * rows as the earlier edits left them, and empty when commits reached the query and changed
+ * nothing; a failure is `{"error": message, "code": sqlstate}`, after which the subscription is
+ * gone. Given `until_lsn`, kyber.next also returns when the worker gets that far, and ends with a
+ * row for sub -1, `{"processed": lsn}`: every result of every commit before that position is in
+ * the rows before it. A client that misses the epoch (the worker restarted) subscribes again: every
+ * subscription lives in the worker's memory.
  */
 #include "postgres.h"
 
@@ -33,6 +39,7 @@
 #include "access/transam.h"
 #include "catalog/pg_authid.h"
 #include "catalog/pg_type.h"
+#include "common/hashfn.h"
 #include "executor/spi.h"
 #include "nodes/params.h"
 #include "fmgr.h"
@@ -62,6 +69,7 @@
 #include "utils/json.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
+#include "utils/pg_lsn.h"
 #include "utils/snapmgr.h"
 #include "utils/timestamp.h"
 #include "utils/tuplestore.h"
@@ -73,6 +81,7 @@
 #define KYBER_MAX_CHANNELS 4096
 #define LEASE_SECONDS 60
 #define IDLE_WAIT_MS 10
+#define IDLE_EXIT_MS 60000
 
 /* Shared memory: a worker per database, and the condition variable its clients wait on. */
 typedef struct KyberDb
@@ -83,7 +92,12 @@ typedef struct KyberDb
 	uint64		epoch;
 	Latch	   *latch;
 	bool		requests;		/* a client committed a request since the worker last read them */
-	ConditionVariable cv;		/* the outbox was written */
+	ConditionVariable cv;		/* the outbox was written, or the worker got further */
+	XLogRecPtr	processed;		/* every commit before it is decoded, and its reruns' results written */
+	XLogRecPtr	sync_wanted;	/* the furthest position a client waits in kyber.next for */
+	int32		nqueries;
+	int32		nsubs;
+	uint64		reruns;
 } KyberDb;
 
 /* A client's channel, and when it last called: its lease, kept without a lock on any row. */
@@ -443,10 +457,14 @@ PG_FUNCTION_INFO_V1(kyber_next);
 Datum
 kyber_next(PG_FUNCTION_ARGS)
 {
-	int64		channel = PG_GETARG_INT64(0);
-	int64		after = PG_GETARG_INT64(1);
-	int32		wait_ms = PG_GETARG_INT32(2);
-	int64		epoch = PG_GETARG_INT64(3);
+	int64		channel;
+	int64		after;
+	int32		wait_ms;
+	int64		epoch;
+	XLogRecPtr	until = PG_ARGISNULL(4) ? InvalidXLogRecPtr : PG_GETARG_LSN(4);
+	XLogRecPtr	processed = InvalidXLogRecPtr;
+	int64		last;
+	uint64		count = 0;
 	ReturnSetInfo *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
 	TupleDesc	tupdesc;
 	Tuplestorestate *store;
@@ -457,6 +475,13 @@ kyber_next(PG_FUNCTION_ARGS)
 	Oid			role = GetUserId();
 
 	require_shared();
+	if (PG_ARGISNULL(0) || PG_ARGISNULL(1) || PG_ARGISNULL(2) || PG_ARGISNULL(3))
+		ereport(ERROR, (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED), errmsg("kyber.next takes a channel, a seq, a wait and an epoch")));
+	channel = PG_GETARG_INT64(0);
+	after = PG_GETARG_INT64(1);
+	wait_ms = PG_GETARG_INT32(2);
+	epoch = PG_GETARG_INT64(3);
+	last = after;
 	if (rsinfo == NULL || !IsA(rsinfo, ReturnSetInfo) || !(rsinfo->allowedModes & SFRM_Materialize))
 		elog(ERROR, "pgkyber: kyber.next must be called in FROM");
 	if (get_call_result_type(fcinfo, NULL, &tupdesc) != TYPEFUNC_COMPOSITE)
@@ -491,9 +516,13 @@ kyber_next(PG_FUNCTION_ARGS)
 	deadline = TimestampTzPlusMilliseconds(GetCurrentTimestamp(), Max(wait_ms, 0));
 	for (;;)
 	{
-		uint64		count;
-
 		ConditionVariablePrepareToSleep(&db->cv);
+		/* How far the worker got, read before the outbox: every result before it is there. */
+		SpinLockAcquire(&shared->mutex);
+		processed = db->processed;
+		if (!XLogRecPtrIsInvalid(until) && processed < until && db->sync_wanted < until)
+			db->sync_wanted = until;
+		SpinLockRelease(&shared->mutex);
 		{
 			Oid			types[3] = {INT8OID, INT8OID, OIDOID};
 			Datum		values[3];
@@ -522,12 +551,13 @@ kyber_next(PG_FUNCTION_ARGS)
 
 				for (c = 0; c < 3; c++)
 					row[c] = SPI_getbinval(SPI_tuptable->vals[i], SPI_tuptable->tupdesc, c + 1, &rownulls[c]);
+				last = DatumGetInt64(row[0]);
 				tuplestore_putvalues(store, tupdesc, row, rownulls);
 			}
 			SPI_finish();
 			as_caller(caller);
 		}
-		if (count > 0 || GetCurrentTimestamp() >= deadline)
+		if (count > 0 || GetCurrentTimestamp() >= deadline || (!XLogRecPtrIsInvalid(until) && processed >= until))
 			break;
 		{
 			long		left = (long) ((deadline - GetCurrentTimestamp()) / 1000);
@@ -538,6 +568,22 @@ kyber_next(PG_FUNCTION_ARGS)
 		CHECK_FOR_INTERRUPTS();
 	}
 	ConditionVariableCancelSleep();
+	/*
+	 * Asked for a position, the last row says how far the worker had gotten when these rows were
+	 * read: every result before it is among them, unless the limit cut them short.
+	 */
+	if (!XLogRecPtrIsInvalid(until) && count < 1000)
+	{
+		Datum		values[3];
+		bool		nulls[3] = {false, false, false};
+		char		body[64];
+
+		snprintf(body, sizeof(body), "{\"processed\":\"%X/%X\"}", LSN_FORMAT_ARGS(processed));
+		values[0] = Int64GetDatum(last);
+		values[1] = Int64GetDatum(-1);
+		values[2] = CStringGetTextDatum(body);
+		tuplestore_putvalues(store, tupdesc, values, nulls);
+	}
 	return (Datum) 0;
 }
 
@@ -553,7 +599,9 @@ kyber_server(PG_FUNCTION_ARGS)
 	initStringInfo(&s);
 	db = find_db(MyDatabaseId, false);
 	SpinLockAcquire(&shared->mutex);
-	appendStringInfo(&s, "{\"preloaded\":true,\"worker\":%d,\"epoch\":" UINT64_FORMAT "}", db ? (int) db->pid : 0, db ? db->epoch : 0);
+	appendStringInfo(&s, "{\"preloaded\":true,\"worker\":%d,\"epoch\":" UINT64_FORMAT ",\"queries\":%d,\"subscriptions\":%d,\"reruns\":" UINT64_FORMAT ",\"processed\":\"%X/%X\"}",
+					 db ? (int) db->pid : 0, db ? db->epoch : 0, db ? db->nqueries : 0, db ? db->nsubs : 0, db ? db->reruns : 0,
+					 LSN_FORMAT_ARGS(db ? db->processed : InvalidXLogRecPtr));
 	SpinLockRelease(&shared->mutex);
 	PG_RETURN_TEXT_P(cstring_to_text(s.data));
 }
@@ -572,12 +620,16 @@ typedef struct LiveResult
 	char	  **rows;
 } LiveResult;
 
-typedef struct Sub
+/*
+ * A query the worker reruns: one statement with its parameters, role and settings, shared by every
+ * subscription that asked for exactly that, so that a hundred clients on one query cost one rerun.
+ */
+typedef struct LiveQuery
 {
-	int64		id;				/* the hash key */
-	int64		channel;
+	int64		id;				/* its read set's name in the decoder */
+	char	   *key;			/* what identifies it: role, statement, parameters, settings */
+	int			keylen;
 	Oid			role;			/* the role it runs as */
-	Oid			owner;			/* the role that subscribed, which reads its results */
 	char	   *query;
 	int			nparams;
 	char	  **params;			/* NULL for a NULL */
@@ -585,15 +637,27 @@ typedef struct Sub
 	char	  **settings;		/* name, value, name, value */
 	MemoryContext cxt;
 	MemoryContext result_cxt;
-	LiveResult	   *result;			/* the last delivered; NULL before the first */
+	LiveResult *result;			/* the last delivered; NULL before the first */
 	bool		dirty;
 	bool		dead;
+	XLogRecPtr	pending;		/* the earliest commit that reached it and that no run has shown */
 	/* the snapshot of the last run */
 	TransactionId xmin;
 	TransactionId xmax;
 	int			nxip;
 	TransactionId *xip;
 	List	   *txids;			/* commits that reached it since the last delivery (uint64 as text) */
+	List	   *members;		/* its subscriptions */
+} LiveQuery;
+
+/* A subscription: one client's channel on a query. */
+typedef struct Sub
+{
+	int64		id;
+	int64		channel;
+	Oid			owner;			/* the role that subscribed, which reads its results */
+	LiveQuery	   *query;
+	bool		fresh;			/* has no result yet: the next run sends it the whole one */
 } Sub;
 
 typedef struct SubEntry
@@ -602,11 +666,27 @@ typedef struct SubEntry
 	Sub		   *sub;
 } SubEntry;
 
+typedef struct QueryEntry
+{
+	int64		id;
+	LiveQuery	   *query;
+} QueryEntry;
+
+/* The queries whose keys share a hash. */
+typedef struct KeyEntry
+{
+	uint64		hash;
+	List	   *queries;
+} KeyEntry;
+
 static KyberDb *my_db = NULL;
 static MemoryContext worker_cxt = NULL;
 static HTAB *subs = NULL;
+static HTAB *queries = NULL;
+static HTAB *keys = NULL;
 static LogicalDecodingContext *dctx = NULL;
 static XLogRecPtr confirmed = InvalidXLogRecPtr;
+static uint64 reruns = 0;
 
 static Sub *
 get_sub(int64 id)
@@ -616,29 +696,70 @@ get_sub(int64 id)
 	return e ? e->sub : NULL;
 }
 
-static void
-drop_sub(int64 id)
+static LiveQuery *
+get_query(int64 id)
 {
-	SubEntry   *e = hash_search(subs, &id, HASH_FIND, NULL);
+	QueryEntry *e = hash_search(queries, &id, HASH_FIND, NULL);
 
-	if (e == NULL)
-		return;
-	kyber_decoder_drop(dctx, id);
-	MemoryContextDelete(e->sub->cxt);
-	hash_search(subs, &id, HASH_REMOVE, NULL);
+	return e ? e->query : NULL;
+}
+
+static uint64
+key_hash(const char *key, int len)
+{
+	return hash_bytes_extended((const unsigned char *) key, len, 0);
+}
+
+/* A query and every subscription on it. */
+static void
+drop_query(LiveQuery *q)
+{
+	uint64		hash = key_hash(q->key, q->keylen);
+	KeyEntry   *k = hash_search(keys, &hash, HASH_FIND, NULL);
+	ListCell   *lc;
+
+	foreach(lc, q->members)
+	{
+		Sub		   *s = lfirst(lc);
+
+		hash_search(subs, &s->id, HASH_REMOVE, NULL);
+		pfree(s);
+	}
+	if (k)
+	{
+		k->queries = list_delete_ptr(k->queries, q);
+		if (k->queries == NIL)
+			hash_search(keys, &hash, HASH_REMOVE, NULL);
+	}
+	kyber_decoder_drop(dctx, q->id);
+	hash_search(queries, &q->id, HASH_REMOVE, NULL);
+	MemoryContextDelete(q->cxt);
+}
+
+/* A subscription; its query goes with its last one. */
+static void
+drop_sub(Sub *s)
+{
+	LiveQuery	   *q = s->query;
+
+	hash_search(subs, &s->id, HASH_REMOVE, NULL);
+	q->members = list_delete_ptr(q->members, s);
+	pfree(s);
+	if (q->members == NIL)
+		drop_query(q);
 }
 
 static bool
-snapshot_shows(Sub *s, TransactionId xid)
+snapshot_shows(LiveQuery *q, TransactionId xid)
 {
 	int			i;
 
-	if (TransactionIdPrecedes(xid, s->xmin))
+	if (TransactionIdPrecedes(xid, q->xmin))
 		return true;
-	if (!TransactionIdPrecedes(xid, s->xmax))
+	if (!TransactionIdPrecedes(xid, q->xmax))
 		return false;
-	for (i = 0; i < s->nxip; i++)
-		if (s->xip[i] == xid)
+	for (i = 0; i < q->nxip; i++)
+		if (q->xip[i] == xid)
 			return false;
 	return true;
 }
@@ -657,20 +778,22 @@ full_xid(TransactionId xid)
 	return pstrdup(buf);
 }
 
-/* A commit reached a subscription: dirty, unless its last run already showed it. */
+/* A commit reached a query: dirty, unless its last run already showed it. */
 static void
-on_hit(int64 id, TransactionId xid)
+on_hit(int64 id, TransactionId xid, XLogRecPtr lsn)
 {
-	Sub		   *s = get_sub(id);
+	LiveQuery	   *q = get_query(id);
 	MemoryContext old;
 
-	if (s == NULL || s->dead)
+	if (q == NULL || q->dead)
 		return;
-	if (s->result != NULL && snapshot_shows(s, xid))
+	if (q->result != NULL && snapshot_shows(q, xid))
 		return;
-	s->dirty = true;
-	old = MemoryContextSwitchTo(s->cxt);
-	s->txids = lappend(s->txids, full_xid(xid));
+	q->dirty = true;
+	if (XLogRecPtrIsInvalid(q->pending) || lsn < q->pending)
+		q->pending = lsn;
+	old = MemoryContextSwitchTo(q->cxt);
+	q->txids = lappend(q->txids, full_xid(xid));
 	MemoryContextSwitchTo(old);
 }
 
@@ -680,18 +803,23 @@ worker_prepare_write(LogicalDecodingContext *ctx, XLogRecPtr lsn, TransactionId 
 	resetStringInfo(ctx->out);
 }
 
-/* The plugin's lines, read in the same process: `H <xid> <lsn> <sub>,<sub>`. */
+/* The plugin's lines, read in the same process: `H <xid> <lsn> <query>,<query>`. */
 static void
 worker_write(LogicalDecodingContext *ctx, XLogRecPtr lsn, TransactionId xid, bool last_write)
 {
 	char	   *line = ctx->out->data;
 	char	   *p;
 	TransactionId hit;
+	uint64		hi,
+				lo;
+	XLogRecPtr	end;
 
 	if (line[0] != 'H')
 		return;
 	hit = (TransactionId) strtoul(line + 2, &p, 10);
-	p = strchr(p + 1, ' ');		/* past the lsn */
+	hi = strtoul(p + 1, &p, 16);
+	lo = strtoul(p + 1, &p, 16);
+	end = (XLogRecPtr) ((hi << 32) | lo);
 	while (p && *p)
 	{
 		int64		id;
@@ -701,7 +829,7 @@ worker_write(LogicalDecodingContext *ctx, XLogRecPtr lsn, TransactionId xid, boo
 		if (!*p)
 			break;
 		id = strtoll(p, &p, 10);
-		on_hit(id, hit);
+		on_hit(id, hit, end);
 	}
 }
 
@@ -747,11 +875,12 @@ start_decoding(void)
 	XLogBeginRead(dctx->reader, MyReplicationSlot->data.restart_lsn);
 }
 
-/* Decodes the WAL flushed so far: each commit reaches the subscriptions it touches. */
+/* Decodes the WAL flushed so far: each commit reaches the queries it touches. */
 static void
 decode_available(void)
 {
 	XLogRecPtr	end = flush_ptr();
+
 
 	while (dctx->reader->EndRecPtr < end)
 	{
@@ -789,7 +918,93 @@ text_array(Datum d, bool isnull, int *n, MemoryContext cxt)
 	return out;
 }
 
-/* The requests clients committed: new subscriptions run at once, dropped ones go. */
+static char **
+copy_texts(MemoryContext cxt, int n, char **from)
+{
+	char	  **out = MemoryContextAllocZero(cxt, sizeof(char *) * Max(n, 1));
+	int			i;
+
+	for (i = 0; i < n; i++)
+		out[i] = from[i] ? MemoryContextStrdup(cxt, from[i]) : NULL;
+	return out;
+}
+
+static void
+key_part(StringInfo k, const char *v)
+{
+	if (v == NULL)
+		appendStringInfoString(k, "N;");
+	else
+		appendStringInfo(k, "%d:%s;", (int) strlen(v), v);
+}
+
+/* What makes two subscriptions one query: the role, the statement, its parameters and settings. */
+static void
+query_key(StringInfo k, Oid role, const char *query, int nparams, char **params, int nsettings, char **settings)
+{
+	int			i;
+
+	appendStringInfo(k, "%u;", role);
+	key_part(k, query);
+	appendStringInfo(k, "%d;", nparams);
+	for (i = 0; i < nparams; i++)
+		key_part(k, params[i]);
+	appendStringInfo(k, "%d;", nsettings);
+	for (i = 0; i < nsettings; i++)
+		key_part(k, settings[i]);
+}
+
+/* The query with this key, made when no subscription has it yet. */
+static LiveQuery *
+find_query(Oid role, const char *text, int nparams, char **params, int nsettings, char **settings)
+{
+	StringInfoData key;
+	uint64		hash;
+	KeyEntry   *k;
+	bool		found;
+	ListCell   *lc;
+	LiveQuery	   *q;
+	MemoryContext cxt,
+				old;
+
+	initStringInfo(&key);
+	query_key(&key, role, text, nparams, params, nsettings, settings);
+	hash = key_hash(key.data, key.len);
+	k = hash_search(keys, &hash, HASH_ENTER, &found);
+	if (!found)
+		k->queries = NIL;
+	foreach(lc, k->queries)
+	{
+		q = lfirst(lc);
+		if (!q->dead && q->keylen == key.len && memcmp(q->key, key.data, key.len) == 0)
+			return q;
+	}
+	cxt = AllocSetContextCreate(worker_cxt, "pgkyber query", ALLOCSET_SMALL_SIZES);
+	q = MemoryContextAllocZero(cxt, sizeof(LiveQuery));
+	q->id = (int64) pg_atomic_fetch_add_u64(&shared->next_id, 1);
+	q->cxt = cxt;
+	q->result_cxt = AllocSetContextCreate(cxt, "pgkyber result", ALLOCSET_DEFAULT_SIZES);
+	q->key = MemoryContextAlloc(cxt, key.len);
+	memcpy(q->key, key.data, key.len);
+	q->keylen = key.len;
+	q->role = role;
+	q->query = MemoryContextStrdup(cxt, text);
+	q->nparams = nparams;
+	q->params = copy_texts(cxt, nparams, params);
+	q->nsettings = nsettings;
+	q->settings = copy_texts(cxt, nsettings, settings);
+	((QueryEntry *) hash_search(queries, &q->id, HASH_ENTER, NULL))->query = q;
+	old = MemoryContextSwitchTo(worker_cxt);
+	k->queries = lappend(k->queries, q);
+	MemoryContextSwitchTo(old);
+	return q;
+}
+
+/*
+ * The requests clients committed: a new subscription joins the query it shares with others, or
+ * starts one, and the query runs again so that its first result is as new as the subscription;
+ * a dropped one leaves.
+ */
 static void
 read_requests(void)
 {
@@ -815,29 +1030,31 @@ read_requests(void)
 			Sub		   *s = get_sub(id);
 
 			if (s && s->owner == owner)
-				drop_sub(id);
+				drop_sub(s);
 			continue;
 		}
 		{
-			MemoryContext cxt = AllocSetContextCreate(worker_cxt, "pgkyber subscription", ALLOCSET_SMALL_SIZES);
-			Sub		   *s = MemoryContextAllocZero(cxt, sizeof(Sub));
-			SubEntry   *e;
-			Datum		d;
+			int			nparams,
+						nsettings;
+			char	  **params = text_array(SPI_getbinval(tup, desc, 5, &isnull), isnull, &nparams, CurrentMemoryContext);
+			char	  **settings;
+			LiveQuery	   *q;
+			Sub		   *s;
+			MemoryContext old;
 
+			settings = text_array(SPI_getbinval(tup, desc, 6, &isnull), isnull, &nsettings, CurrentMemoryContext);
+			q = find_query(role, SPI_getvalue(tup, desc, 4), nparams, params, nsettings, settings);
+			s = MemoryContextAllocZero(worker_cxt, sizeof(Sub));
 			s->id = id;
-			s->cxt = cxt;
-			s->result_cxt = AllocSetContextCreate(cxt, "pgkyber result", ALLOCSET_DEFAULT_SIZES);
 			s->channel = DatumGetInt64(SPI_getbinval(tup, desc, 2, &isnull));
-			s->role = role;
 			s->owner = owner;
-			s->query = MemoryContextStrdup(cxt, SPI_getvalue(tup, desc, 4));
-			d = SPI_getbinval(tup, desc, 5, &isnull);
-			s->params = text_array(d, isnull, &s->nparams, cxt);
-			d = SPI_getbinval(tup, desc, 6, &isnull);
-			s->settings = text_array(d, isnull, &s->nsettings, cxt);
-			s->dirty = true;
-			e = hash_search(subs, &id, HASH_ENTER, NULL);
-			e->sub = s;
+			s->query = q;
+			s->fresh = true;
+			old = MemoryContextSwitchTo(q->cxt);
+			q->members = lappend(q->members, s);
+			MemoryContextSwitchTo(old);
+			q->dirty = true;
+			((SubEntry *) hash_search(subs, &id, HASH_ENTER, NULL))->sub = s;
 		}
 	}
 	PopActiveSnapshot();
@@ -845,83 +1062,87 @@ read_requests(void)
 	CommitTransactionCommand();
 }
 
-/* Drops the subscriptions of clients that stopped calling kyber.next(), and their outbox. */
+static int
+compare_int64(const void *a, const void *b)
+{
+	int64		x = *(const int64 *) a;
+	int64		y = *(const int64 *) b;
+
+	return x < y ? -1 : x > y;
+}
+
+/*
+ * Drops the subscriptions of clients that stopped calling kyber.next(), and their results, and
+ * deletes the results clients acknowledged.
+ */
 static void
 expire_channels(void)
 {
 	TimestampTz cutoff = TimestampTzPlusMilliseconds(GetCurrentTimestamp(), -LEASE_SECONDS * 1000);
-	List	   *gone = NIL;
+	int64	   *leased = palloc(sizeof(int64) * KYBER_MAX_CHANNELS);
+	int			nleased = 0;
+	List	   *acks = NIL;
+	List	   *dead = NIL;
+	List	   *channels = NIL;
 	HASH_SEQ_STATUS seq;
 	SubEntry   *e;
-	List	   *dead = NIL;
 	ListCell   *lc;
 	int			i;
 
+	/* One pass over the leases: the silent ones expire, the rest are kept, with their acknowledgements. */
 	SpinLockAcquire(&shared->mutex);
 	for (i = 0; i < KYBER_MAX_CHANNELS; i++)
 	{
 		KyberChannel *c = &shared->channels[i];
 
-		if (c->dboid == MyDatabaseId && c->seen < cutoff)
+		if (c->dboid != MyDatabaseId)
+			continue;
+		if (c->seen < cutoff)
 		{
-			gone = lappend(gone, (void *) (intptr_t) c->channel);
 			c->dboid = InvalidOid;
+			continue;
+		}
+		leased[nleased++] = c->channel;
+		if (c->acked > c->cleared)
+		{
+			int64	   *pair = palloc(sizeof(int64) * 2);
+
+			pair[0] = c->channel;
+			pair[1] = c->acked;
+			acks = lappend(acks, pair);
+			c->cleared = c->acked;
 		}
 	}
 	SpinLockRelease(&shared->mutex);
-	/* A subscription whose channel holds no lease at all (lost to a full table) goes too. */
+	qsort(leased, nleased, sizeof(int64), compare_int64);
+
+	/* A subscription whose channel holds no lease (expired, or lost to a full table) goes. */
 	hash_seq_init(&seq, subs);
 	while ((e = hash_seq_search(&seq)) != NULL)
-	{
-		bool		leased = false;
-
-		SpinLockAcquire(&shared->mutex);
-		for (i = 0; i < KYBER_MAX_CHANNELS && !leased; i++)
-			leased = shared->channels[i].dboid == MyDatabaseId && shared->channels[i].channel == e->sub->channel;
-		SpinLockRelease(&shared->mutex);
-		if (!leased)
+		if (bsearch(&e->sub->channel, leased, nleased, sizeof(int64), compare_int64) == NULL)
+		{
 			dead = lappend(dead, e->sub);
-	}
-	/* What clients acknowledged since the last pass. */
-	{
-		List	   *acks = NIL;
-
-		SpinLockAcquire(&shared->mutex);
-		for (i = 0; i < KYBER_MAX_CHANNELS; i++)
-		{
-			KyberChannel *c = &shared->channels[i];
-
-			if (c->dboid == MyDatabaseId && c->acked > c->cleared)
-			{
-				int64	   *pair = palloc(sizeof(int64) * 2);
-
-				pair[0] = c->channel;
-				pair[1] = c->acked;
-				acks = lappend(acks, pair);
-				c->cleared = c->acked;
-			}
+			if (!list_member_ptr(channels, (void *) (intptr_t) e->sub->channel))
+				channels = lappend(channels, (void *) (intptr_t) e->sub->channel);
 		}
-		SpinLockRelease(&shared->mutex);
-		if (acks == NIL && dead == NIL)
-			return;
-		SetCurrentStatementStartTimestamp();
-		StartTransactionCommand();
-		SPI_connect();
-		PushActiveSnapshot(GetTransactionSnapshot());
-		foreach(lc, acks)
-		{
-			int64	   *pair = lfirst(lc);
-			Oid			types[2] = {INT8OID, INT8OID};
-			Datum		values[2] = {Int64GetDatum(pair[0]), Int64GetDatum(pair[1])};
-
-			SPI_execute_with_args("delete from kyber.outbox where channel = $1 and seq <= $2", 2, types, values, NULL, false, 0);
-		}
-	}
-	foreach(lc, dead)
+	if (acks == NIL && dead == NIL)
+		return;
+	SetCurrentStatementStartTimestamp();
+	StartTransactionCommand();
+	SPI_connect();
+	PushActiveSnapshot(GetTransactionSnapshot());
+	foreach(lc, acks)
 	{
-		Sub		   *s = lfirst(lc);
+		int64	   *pair = lfirst(lc);
+		Oid			types[2] = {INT8OID, INT8OID};
+		Datum		values[2] = {Int64GetDatum(pair[0]), Int64GetDatum(pair[1])};
+
+		SPI_execute_with_args("delete from kyber.outbox where channel = $1 and seq <= $2", 2, types, values, NULL, false, 0);
+	}
+	foreach(lc, channels)
+	{
 		Oid			types[1] = {INT8OID};
-		Datum		values[1] = {Int64GetDatum(s->channel)};
+		Datum		values[1] = {Int64GetDatum((int64) (intptr_t) lfirst(lc))};
 
 		SPI_execute_with_args("delete from kyber.outbox where ctid in (select ctid from kyber.outbox where channel = $1 for update skip locked)", 1, types, values, NULL, false, 0);
 	}
@@ -929,8 +1150,7 @@ expire_channels(void)
 	SPI_finish();
 	CommitTransactionCommand();
 	foreach(lc, dead)
-		drop_sub(((Sub *) lfirst(lc))->id);
-	(void) gone;
+		drop_sub(lfirst(lc));
 }
 
 typedef struct VarParams
@@ -972,11 +1192,11 @@ row_json(StringInfo s, HeapTuple tup, TupleDesc desc)
 }
 
 /*
- * Runs one subscription inside the batch's transaction, as its role, with its settings; the
- * observer captures what it read. Returns the result, or NULL with *error set.
+ * Runs one query inside the batch's transaction, as its role, with its settings; the observer
+ * captures what it read. Returns the result, or NULL with *error set.
  */
 static LiveResult *
-run_one(Sub *s, MemoryContext batch, StringInfo readset, ErrorData **error)
+run_one(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **error)
 {
 	MemoryContext old = CurrentMemoryContext;
 	ResourceOwner owner = CurrentResourceOwner;
@@ -995,22 +1215,22 @@ run_one(Sub *s, MemoryContext batch, StringInfo readset, ErrorData **error)
 		StringInfoData json;
 
 		GetUserIdAndSecContext(&save_user, &save_sec);
-		SetUserIdAndSecContext(s->role, save_sec | SECURITY_LOCAL_USERID_CHANGE);
-		for (i = 0; i + 1 < s->nsettings; i += 2)
-			if (s->settings[i] && s->settings[i + 1])
-				(void) set_config_option(s->settings[i], s->settings[i + 1], PGC_USERSET, PGC_S_SESSION, GUC_ACTION_LOCAL, true, ERROR, false);
+		SetUserIdAndSecContext(q->role, save_sec | SECURITY_LOCAL_USERID_CHANGE);
+		for (i = 0; i + 1 < q->nsettings; i += 2)
+			if (q->settings[i] && q->settings[i + 1])
+				(void) set_config_option(q->settings[i], q->settings[i + 1], PGC_USERSET, PGC_S_SESSION, GUC_ACTION_LOCAL, true, ERROR, false);
 
 		memset(&opts, 0, sizeof(opts));
 		opts.parserSetup = varparams_setup;
 		opts.parserSetupArg = &vp;
 		opts.parseMode = RAW_PARSE_DEFAULT;
 		kyber_capture_begin();
-		plan = SPI_prepare_extended(s->query, &opts);
+		plan = SPI_prepare_extended(q->query, &opts);
 		if (plan == NULL)
 			elog(ERROR, "pgkyber: could not prepare the query: %s", SPI_result_code_string(SPI_result));
 		/* The parameters' types are the ones the parse inferred, as the extended protocol infers them. */
-		if (vp.n != s->nparams)
-			ereport(ERROR, (errmsg("the query takes %d parameters, and %d were given", vp.n, s->nparams)));
+		if (vp.n != q->nparams)
+			ereport(ERROR, (errmsg("the query takes %d parameters, and %d were given", vp.n, q->nparams)));
 		{
 			ParamListInfo params = makeParamList(Max(vp.n, 1));
 			SPIExecuteOptions eo;
@@ -1026,12 +1246,12 @@ run_one(Sub *s, MemoryContext batch, StringInfo readset, ErrorData **error)
 					ereport(ERROR, (errmsg("could not determine the type of parameter $%d", i + 1)));
 				params->params[i].ptype = type;
 				params->params[i].pflags = PARAM_FLAG_CONST;
-				params->params[i].isnull = s->params[i] == NULL;
+				params->params[i].isnull = q->params[i] == NULL;
 				params->params[i].value = (Datum) 0;
-				if (s->params[i])
+				if (q->params[i])
 				{
 					getTypeInputInfo(type, &input, &ioparam);
-					params->params[i].value = OidInputFunctionCall(input, s->params[i], ioparam, -1);
+					params->params[i].value = OidInputFunctionCall(input, q->params[i], ioparam, -1);
 				}
 			}
 			memset(&eo, 0, sizeof(eo));
@@ -1205,25 +1425,74 @@ outbox(Sub *s, const char *body)
 		elog(ERROR, "pgkyber: could not write to the outbox");
 }
 
+/* A whole result: its columns and rows. */
+static void
+result_json(StringInfo body, LiveResult *result, List *txids)
+{
+	int			i;
+
+	appendStringInfoString(body, "{\"cols\":[");
+	for (i = 0; i < result->ncols; i++)
+	{
+		appendStringInfoString(body, i ? ",[" : "[");
+		escape_json(body, result->colnames[i]);
+		appendStringInfo(body, ",%u]", result->coltypes[i]);
+	}
+	appendStringInfoString(body, "],\"rows\":[");
+	for (i = 0; i < result->nrows; i++)
+		appendStringInfo(body, "%s%s", i ? "," : "", result->rows[i]);
+	appendStringInfoString(body, "],");
+	txids_json(body, txids);
+	appendStringInfoChar(body, '}');
+}
+
+/* Keeps a result in the query's own memory, in place of the last. */
+static void
+keep_result(LiveQuery *q, LiveResult *result)
+{
+	MemoryContext keep = AllocSetContextCreate(q->cxt, "pgkyber result", ALLOCSET_DEFAULT_SIZES);
+	MemoryContext old = MemoryContextSwitchTo(keep);
+	LiveResult *copy = palloc0(sizeof(LiveResult));
+	int			i;
+
+	copy->ncols = result->ncols;
+	copy->colnames = palloc(sizeof(char *) * Max(result->ncols, 1));
+	copy->coltypes = palloc(sizeof(Oid) * Max(result->ncols, 1));
+	for (i = 0; i < result->ncols; i++)
+	{
+		copy->colnames[i] = pstrdup(result->colnames[i]);
+		copy->coltypes[i] = result->coltypes[i];
+	}
+	copy->nrows = result->nrows;
+	copy->rows = palloc(sizeof(char *) * Max(result->nrows, 1));
+	for (i = 0; i < result->nrows; i++)
+		copy->rows[i] = pstrdup(result->rows[i]);
+	MemoryContextSwitchTo(old);
+	MemoryContextDelete(q->result_cxt);
+	q->result_cxt = keep;
+	q->result = copy;
+}
+
 /*
- * Reruns every dirty subscription in one REPEATABLE READ transaction, registers what each read,
- * and writes each changed result's edits to the outbox.
+ * Reruns every dirty query in one REPEATABLE READ transaction, registers what each read, and writes
+ * to each of its subscriptions: the whole result to one that has none yet, else the edits, or only
+ * the commits it saw when nothing changed.
  */
 static void
 run_batch(void)
 {
 	HASH_SEQ_STATUS seq;
-	SubEntry   *e;
+	QueryEntry *e;
 	List	   *dirty = NIL;
 	ListCell   *lc;
 	MemoryContext batch;
 	Snapshot	snap;
 	bool		wrote = false;
 
-	hash_seq_init(&seq, subs);
+	hash_seq_init(&seq, queries);
 	while ((e = hash_seq_search(&seq)) != NULL)
-		if (e->sub->dirty && !e->sub->dead)
-			dirty = lappend(dirty, e->sub);
+		if (e->query->dirty && !e->query->dead)
+			dirty = lappend(dirty, e->query);
 	if (dirty == NIL)
 		return;
 
@@ -1235,104 +1504,88 @@ run_batch(void)
 	PushActiveSnapshot(snap);
 	foreach(lc, dirty)
 	{
-		Sub		   *s = lfirst(lc);
+		LiveQuery	   *q = lfirst(lc);
 		StringInfoData readset;
 		ErrorData  *error = NULL;
-		LiveResult	   *result;
-		StringInfoData body;
+		LiveResult *result;
+		StringInfoData whole;
+		StringInfoData edits;
+		bool		columns;
+		bool		changed = false;
 		MemoryContext old;
 		List	   *txids;
+		ListCell   *mc;
 
 		initStringInfo(&readset);
-		s->dirty = false;
-		txids = s->txids;
-		s->txids = NIL;
-		result = run_one(s, batch, &readset, &error);
-		initStringInfo(&body);
+		q->dirty = false;
+		q->pending = InvalidXLogRecPtr;
+		txids = q->txids;
+		q->txids = NIL;
+		result = run_one(q, batch, &readset, &error);
+		reruns++;
 		if (result == NULL)
 		{
+			StringInfoData body;
+
+			initStringInfo(&body);
 			appendStringInfoString(&body, "{\"error\":");
 			escape_json(&body, error && error->message ? error->message : "the query failed");
 			appendStringInfoString(&body, ",\"code\":");
 			escape_json(&body, error ? unpack_sql_state(error->sqlerrcode) : "XX000");
 			appendStringInfoChar(&body, '}');
-			outbox(s, body.data);
+			foreach(mc, q->members)
+				outbox(lfirst(mc), body.data);
 			wrote = true;
-			s->dead = true;
+			q->dead = true;
 			continue;
 		}
 		/* The snapshot it ran in, then what it read: commits that snapshot does not show reach it. */
-		s->xmin = snap->xmin;
-		s->xmax = snap->xmax;
-		s->nxip = snap->xcnt;
-		old = MemoryContextSwitchTo(s->cxt);
-		if (s->xip)
-			pfree(s->xip);
-		s->xip = palloc(sizeof(TransactionId) * Max(snap->xcnt, 1));
-		memcpy(s->xip, snap->xip, sizeof(TransactionId) * snap->xcnt);
+		q->xmin = snap->xmin;
+		q->xmax = snap->xmax;
+		q->nxip = snap->xcnt;
+		old = MemoryContextSwitchTo(q->cxt);
+		if (q->xip)
+			pfree(q->xip);
+		q->xip = palloc(sizeof(TransactionId) * Max(snap->xcnt, 1));
+		memcpy(q->xip, snap->xip, sizeof(TransactionId) * snap->xcnt);
 		MemoryContextSwitchTo(old);
-		kyber_decoder_set(dctx, s->id, readset.data, readset.len);
+		kyber_decoder_set(dctx, q->id, readset.data, readset.len);
 
-		if (s->result == NULL || !same_columns(s->result, result))
+		columns = q->result == NULL || !same_columns(q->result, result);
+		initStringInfo(&whole);
+		initStringInfo(&edits);
+		if (!columns)
 		{
-			int			i;
+			StringInfoData list;
 
-			appendStringInfoString(&body, "{\"cols\":[");
-			for (i = 0; i < result->ncols; i++)
-			{
-				appendStringInfoString(&body, i ? ",[" : "[");
-				escape_json(&body, result->colnames[i]);
-				appendStringInfo(&body, ",%u]", result->coltypes[i]);
-			}
-			appendStringInfoString(&body, "],\"rows\":[");
-			for (i = 0; i < result->nrows; i++)
-				appendStringInfo(&body, "%s%s", i ? "," : "", result->rows[i]);
-			appendStringInfoString(&body, "],");
+			initStringInfo(&list);
+			edits_json(&list, q->result, result);
+			changed = strcmp(list.data, "[]") != 0;
+			appendStringInfo(&edits, "{\"edits\":%s,", list.data);
+			txids_json(&edits, txids);
+			appendStringInfoChar(&edits, '}');
 		}
-		else
+		foreach(mc, q->members)
 		{
-			StringInfoData edits;
+			Sub		   *s = lfirst(mc);
 
-			initStringInfo(&edits);
-			edits_json(&edits, s->result, result);
-			if (strcmp(edits.data, "[]") == 0)
+			if (columns || s->fresh)
 			{
-				/* Nothing changed: the commits stay to be named with the next change. */
-				s->txids = list_concat(txids, s->txids);
-				continue;
+				if (whole.len == 0)
+					result_json(&whole, result, txids);
+				outbox(s, whole.data);
+				s->fresh = false;
+				wrote = true;
 			}
-			appendStringInfo(&body, "{\"edits\":%s,", edits.data);
-		}
-		txids_json(&body, txids);
-		appendStringInfoChar(&body, '}');
-		outbox(s, body.data);
-		wrote = true;
-
-		/* Keep the new result in the subscription's own memory. */
-		{
-			MemoryContext keep = AllocSetContextCreate(s->cxt, "pgkyber result", ALLOCSET_DEFAULT_SIZES);
-			LiveResult	   *copy;
-			int			i;
-
-			old = MemoryContextSwitchTo(keep);
-			copy = palloc0(sizeof(LiveResult));
-			copy->ncols = result->ncols;
-			copy->colnames = palloc(sizeof(char *) * Max(result->ncols, 1));
-			copy->coltypes = palloc(sizeof(Oid) * Max(result->ncols, 1));
-			for (i = 0; i < result->ncols; i++)
+			/* Unchanged, it names the commits it saw all the same, so that a client waiting on one knows. */
+			else if (changed || txids != NIL)
 			{
-				copy->colnames[i] = pstrdup(result->colnames[i]);
-				copy->coltypes[i] = result->coltypes[i];
+				outbox(s, edits.data);
+				wrote = true;
 			}
-			copy->nrows = result->nrows;
-			copy->rows = palloc(sizeof(char *) * Max(result->nrows, 1));
-			for (i = 0; i < result->nrows; i++)
-				copy->rows[i] = pstrdup(result->rows[i]);
-			MemoryContextSwitchTo(old);
-			MemoryContextDelete(s->result_cxt);
-			s->result_cxt = keep;
-			s->result = copy;
 		}
+		if (columns || changed)
+			keep_result(q, result);
 	}
 	PopActiveSnapshot();
 	SPI_finish();
@@ -1341,17 +1594,52 @@ run_batch(void)
 	if (wrote)
 		ConditionVariableBroadcast(&my_db->cv);
 
-	/* The ones that failed are gone. */
+	/* The ones that failed are gone, with their subscriptions. */
 	{
 		List	   *dead = NIL;
 
-		hash_seq_init(&seq, subs);
+		hash_seq_init(&seq, queries);
 		while ((e = hash_seq_search(&seq)) != NULL)
-			if (e->sub->dead)
-				dead = lappend(dead, e->sub);
+			if (e->query->dead)
+				dead = lappend(dead, e->query);
 		foreach(lc, dead)
-			drop_sub(((Sub *) lfirst(lc))->id);
+			drop_query(lfirst(lc));
 	}
+}
+
+/*
+ * How far this worker has gotten: every commit up to `decoded` was decoded, and every query it
+ * reached ran again and wrote its results, but for the queries still waiting on one. Clients
+ * waiting in kyber.next for a position wake when it passes theirs.
+ */
+static void
+publish_progress(XLogRecPtr decoded)
+{
+	XLogRecPtr	processed = decoded;
+	HASH_SEQ_STATUS seq;
+	QueryEntry *e;
+	bool		advanced = false;
+	bool		wanted;
+
+	hash_seq_init(&seq, queries);
+	while ((e = hash_seq_search(&seq)) != NULL)
+		if (e->query->dirty && !XLogRecPtrIsInvalid(e->query->pending) && e->query->pending <= processed)
+			processed = e->query->pending - 1;
+	SpinLockAcquire(&shared->mutex);
+	if (processed > my_db->processed)
+	{
+		my_db->processed = processed;
+		advanced = true;
+	}
+	wanted = my_db->sync_wanted != InvalidXLogRecPtr;
+	if (advanced && my_db->processed >= my_db->sync_wanted)
+		my_db->sync_wanted = InvalidXLogRecPtr;
+	my_db->nqueries = (int32) hash_get_num_entries(queries);
+	my_db->nsubs = (int32) hash_get_num_entries(subs);
+	my_db->reruns = reruns;
+	SpinLockRelease(&shared->mutex);
+	if (advanced && wanted)
+		ConditionVariableBroadcast(&my_db->cv);
 }
 
 static void
@@ -1375,6 +1663,7 @@ kyber_worker_main(Datum arg)
 	Oid			dboid = DatumGetObjectId(arg);
 	HASHCTL		ctl;
 	TimestampTz last_expire = 0;
+	TimestampTz idle_since = 0;
 
 	pqsignal(SIGTERM, die);
 	BackgroundWorkerUnblockSignals();
@@ -1395,6 +1684,11 @@ kyber_worker_main(Datum arg)
 	ctl.entrysize = sizeof(SubEntry);
 	ctl.hcxt = worker_cxt;
 	subs = hash_create("pgkyber worker subscriptions", 256, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+	ctl.entrysize = sizeof(QueryEntry);
+	queries = hash_create("pgkyber worker queries", 256, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+	ctl.keysize = sizeof(uint64);
+	ctl.entrysize = sizeof(KeyEntry);
+	keys = hash_create("pgkyber worker query keys", 256, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
 
 	start_decoding();
 
@@ -1418,14 +1712,18 @@ kyber_worker_main(Datum arg)
 	my_db->starting = false;
 	my_db->epoch++;
 	my_db->requests = true;
+	my_db->processed = InvalidXLogRecPtr;
+	my_db->sync_wanted = InvalidXLogRecPtr;
 	SpinLockRelease(&shared->mutex);
 
 	for (;;)
 	{
 		bool		requests;
+		XLogRecPtr	decoded;
 
 		CHECK_FOR_INTERRUPTS();
 		decode_available();
+		decoded = dctx->reader->EndRecPtr;
 		SpinLockAcquire(&shared->mutex);
 		requests = my_db->requests;
 		my_db->requests = false;
@@ -1438,7 +1736,30 @@ kyber_worker_main(Datum arg)
 			expire_channels();
 			last_expire = GetCurrentTimestamp();
 		}
+		publish_progress(decoded);
 		pgstat_report_stat(false);
+
+		/*
+		 * With no subscription for a while, the worker ends, and its slot with it: it holds no WAL
+		 * and does not keep the database from being dropped. A client still waiting sees the epoch
+		 * change and subscribes again, which starts another.
+		 */
+		if (hash_get_num_entries(subs) > 0)
+			idle_since = 0;
+		else if (idle_since == 0)
+			idle_since = GetCurrentTimestamp();
+		else if (TimestampDifferenceExceeds(idle_since, GetCurrentTimestamp(), IDLE_EXIT_MS))
+		{
+			bool		quiet;
+
+			SpinLockAcquire(&shared->mutex);
+			quiet = !my_db->requests;
+			if (quiet)
+				my_db->pid = 0;
+			SpinLockRelease(&shared->mutex);
+			if (quiet)
+				proc_exit(0);
+		}
 		(void) WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH, IDLE_WAIT_MS, PG_WAIT_EXTENSION);
 		ResetLatch(MyLatch);
 	}

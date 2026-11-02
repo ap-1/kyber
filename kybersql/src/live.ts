@@ -17,7 +17,7 @@ import { Connection, type ConnectionOptions } from "./connection.ts";
 import { diff } from "./diff.ts";
 import type { LiveSettings } from "./options.ts";
 import type { Pool } from "./pool.ts";
-import type { Field } from "./protocol.ts";
+import { type Field, formatLsn, parseLsn } from "./protocol.ts";
 import { type Commit, Feed } from "./replication.ts";
 import { parseSnapshot, type Snapshot, visible, widen } from "./snapshot.ts";
 import { encode } from "./values.ts";
@@ -68,6 +68,13 @@ export interface LiveQueryOptions<T> {
   /** Ends the live query when aborted. */
   signal?: AbortSignal;
 }
+
+export interface SyncOptions {
+  /** How long to wait, in milliseconds; 10 seconds by default. */
+  timeout?: number;
+}
+
+const SYNC_TIMEOUT_MS = 10_000;
 
 /** Why a statement cannot be live, or why a live query stopped. */
 export class LiveError extends Error {
@@ -125,6 +132,37 @@ export class LiveQuery<T> implements AsyncIterable<LiveEvent<T>> {
   /** One batch per delivery, with the txids it covers. */
   batches(): AsyncIterable<LiveBatch<T>> {
     return { [Symbol.asyncIterator]: () => this.#iterate("batches") as AsyncIterator<LiveBatch<T>> };
+  }
+
+  /**
+   * Resolves once the result reflects every transaction committed before the call: each one that
+   * changed it is in `value`, and was delivered. Starts the live query if nothing reads it yet.
+   */
+  sync(options: SyncOptions = {}): Promise<void> {
+    try {
+      return this.#manager.sync(this.#open(), options.timeout ?? SYNC_TIMEOUT_MS);
+    } catch (e) {
+      return Promise.reject(e);
+    }
+  }
+
+  /**
+   * Resolves once the result reflects the transaction `txid`, as `pg_current_xact_id()::text`
+   * prints it: at once if a delivery named it, else once it has committed and the result has
+   * caught up with it. Rejects if it rolls back.
+   */
+  awaitTxId(txid: string | bigint, options: SyncOptions = {}): Promise<void> {
+    try {
+      return this.#manager.awaitTxId(this.#open(), String(txid), options.timeout ?? SYNC_TIMEOUT_MS);
+    } catch (e) {
+      return Promise.reject(e);
+    }
+  }
+
+  #open(): Subscription<T> {
+    if (this.#closed) throw new LiveError("The live query is closed");
+    this.#sub ??= this.#manager.open(this.#statement, this.#options, this);
+    return this.#sub;
   }
 
   #iterate(mode: Consumer<T>["mode"]): AsyncIterator<any> {
@@ -239,6 +277,10 @@ class Subscription<T> {
   /** Committed transactions the last run's snapshot did not show yet: the next run waits for them. */
   awaiting = new Set<bigint>();
   runs = 0;
+  /** Why it failed. */
+  error: unknown;
+  /** The transactions deliveries named, the latest thousand. */
+  named = new Set<string>();
 
   constructor(id: number, statement: Statement<T>, options: LiveQueryOptions<T>, query: LiveQuery<T>) {
     this.id = id;
@@ -249,6 +291,13 @@ class Subscription<T> {
 
   get value(): T | undefined {
     return this.state?.value;
+  }
+
+  saw(txids: readonly string[]): void {
+    for (const t of txids) {
+      this.named.add(t);
+      if (this.named.size > 1000) this.named.delete(this.named.values().next().value!);
+    }
   }
 
   snapshotBatch(): LiveBatch<T> {
@@ -290,6 +339,9 @@ export class LiveManager {
   #running = 0;
   #queue: Subscription<any>[] = [];
   #ended = false;
+  /** Who waits for the next sign of progress: a delivery, a rerun's end, the stream moving on. */
+  #waiters = new Set<() => void>();
+  #requested = 0;
 
   constructor(pool: Pool, connection: ConnectionOptions, settings: LiveSettings) {
     this.#pool = pool;
@@ -299,6 +351,68 @@ export class LiveManager {
 
   subscribe<T>(statement: Statement<T>, options: LiveQueryOptions<T>): LiveQuery<T> {
     return new LiveQuery(this, statement, options);
+  }
+
+  #wake(): void {
+    const waiters = [...this.#waiters];
+    this.#waiters.clear();
+    for (const w of waiters) w();
+  }
+
+  #progress(ms: number): Promise<void> {
+    return new Promise((resolve) => {
+      this.#waiters.add(resolve);
+      setTimeout(resolve, ms).unref();
+    });
+  }
+
+  /**
+   * Resolves once a subscription's result reflects every transaction committed before the call.
+   * The target is the WAL flushed so far; inside the server, the worker says when every result of
+   * every commit before it is written, and in the client, the stream says how far it decoded and
+   * the subscription then has no rerun left.
+   */
+  async sync(sub: Subscription<any>, timeout: number): Promise<void> {
+    const deadline = Date.now() + timeout;
+    const c = await this.#pool.shared();
+    const target = parseLsn((await c.query("select pg_current_wal_flush_lsn()::text")).rows[0]![0]!);
+    const mode = await this.#mode();
+    for (;;) {
+      if (sub.error !== undefined) throw sub.error;
+      if (sub.closed) throw new LiveError("The live query closed before it caught up");
+      const left = deadline - Date.now();
+      if (mode === "server") {
+        if (sub.started && this.#server!.processed >= target) return;
+        if (left <= 0) throw new LiveError(`The live query did not catch up within ${timeout} ms`);
+        if (sub.started) await this.#server!.wait(target, Math.min(left, 5000));
+        else await this.#progress(Math.min(left, 50));
+        continue;
+      }
+      const feed = this.#feed;
+      if (feed && feed.position >= target && sub.started && !sub.dirty && !sub.running) return;
+      if (left <= 0) throw new LiveError(`The live query did not catch up within ${timeout} ms`);
+      // A keepalive says how far the stream decoded; ask for one, at most every 10 ms.
+      if (feed && feed.position < target && Date.now() - this.#requested >= 10) {
+        this.#requested = Date.now();
+        feed.requestPosition();
+      }
+      await this.#progress(Math.min(left, 10));
+    }
+  }
+
+  /** Resolves once a subscription's result reflects one transaction, after it commits. */
+  async awaitTxId(sub: Subscription<any>, txid: string, timeout: number): Promise<void> {
+    const deadline = Date.now() + timeout;
+    const c = await this.#pool.shared();
+    for (;;) {
+      if (sub.named.has(txid)) return;
+      const status = (await c.query("select pg_xact_status($1::xid8)", [txid])).rows[0]![0];
+      if (status === "committed") return this.sync(sub, Math.max(1, deadline - Date.now()));
+      if (status === "aborted") throw new LiveError(`Transaction ${txid} rolled back`);
+      if (status === null) throw new LiveError(`The server no longer knows whether transaction ${txid} committed`);
+      if (Date.now() >= deadline) throw new LiveError(`Transaction ${txid} did not commit within ${timeout} ms`);
+      await this.#progress(5);
+    }
   }
 
   open<T>(statement: Statement<T>, options: LiveQueryOptions<T>, query: LiveQuery<T>): Subscription<T> {
@@ -331,7 +445,14 @@ export class LiveManager {
       if (wanted === "server" && !preloaded)
         throw new LiveError("Live queries inside the server need the pgkyber extension preloaded: shared_preload_libraries = 'pgkyber', and a restart");
       const mode = preloaded ? "server" : "client";
-      if (mode === "server") this.#server = new Server(this.#pool, this.#connection, (sub, e) => this.#fail(sub, e), (sub, run, txids, resynced) => this.#serverDeliver(sub, run, txids, resynced));
+      if (mode === "server")
+        this.#server = new Server(
+          this.#pool,
+          this.#connection,
+          (sub, e) => this.#fail(sub, e),
+          (sub, run, txids, resynced) => this.#serverDeliver(sub, run, txids, resynced),
+          () => this.#wake(),
+        );
       return mode;
     })();
     this.#resolvedMode.catch(() => (this.#resolvedMode = undefined));
@@ -385,6 +506,7 @@ export class LiveManager {
       const options = this.#settings.url ? (await import("./options.ts")).resolve(this.#settings.url, {}) : this.#connection;
       const feed = new Feed(options, {
         commit: (c) => this.#onCommit(feed, c),
+        progress: () => this.#wake(),
         lost: (e) => this.#onLost(feed, e),
         refused: (id, reason) => {
           const sub = this.#subs.get(id);
@@ -452,7 +574,9 @@ export class LiveManager {
 
   #fail(sub: Subscription<any>, e: unknown): void {
     sub.status = "error";
+    sub.error = e;
     sub.closed = true;
+    this.#wake();
     this.#subs.delete(sub.id);
     sub.query.fail(e);
     if (this.#server) void this.#server.unsubscribe(sub);
@@ -501,6 +625,7 @@ export class LiveManager {
         this.#running--;
         if (sub.dirty && !sub.closed) this.#schedule(sub);
         if (sub.closed) void this.#unwatch(sub);
+        this.#wake();
         this.#drain();
       });
     }
@@ -588,6 +713,7 @@ export class LiveManager {
   }
 
   #deliver<T>(sub: Subscription<T>, run: Run, txids: string[], resynced: boolean): void {
+    sub.saw(txids);
     const value = sub.statement.decode(run.rows, run.fields);
     const sigs = run.rows.map((r) => JSON.stringify(r));
     const list = Array.isArray(value);
@@ -696,6 +822,7 @@ class Server {
   readonly #options: ConnectionOptions;
   readonly #fail: (sub: Subscription<any>, e: unknown) => void;
   readonly #deliver: (sub: Subscription<any>, run: Run, txids: string[], resynced: boolean) => void;
+  readonly #wake: () => void;
   /** This client's channel: a random 63-bit number its results are written under. */
   readonly channel = (BigInt.asUintN(63, BigInt(`0x${randomBytes(8).toString("hex")}`)) || 1n).toString();
   #epoch = "0";
@@ -706,12 +833,55 @@ class Server {
   #listening: Promise<void> | undefined;
   #conn: Connection | undefined;
   #stopped = false;
+  #processed = 0n;
 
-  constructor(pool: Pool, options: ConnectionOptions, fail: (sub: Subscription<any>, e: unknown) => void, deliver: (sub: Subscription<any>, run: Run, txids: string[], resynced: boolean) => void) {
+  constructor(
+    pool: Pool,
+    options: ConnectionOptions,
+    fail: (sub: Subscription<any>, e: unknown) => void,
+    deliver: (sub: Subscription<any>, run: Run, txids: string[], resynced: boolean) => void,
+    wake: () => void,
+  ) {
     this.#pool = pool;
     this.#options = options;
     this.#fail = fail;
     this.#deliver = deliver;
+    this.#wake = wake;
+  }
+
+  /** How far the worker had gotten when this client last asked: every result before it is applied. */
+  get processed(): bigint {
+    return this.#processed;
+  }
+
+  /**
+   * Waits in kyber.next, on a connection of the pool's, until the worker passes `target` or `ms`
+   * pass, applying the results it returns. The listener may read the same rows; each is applied once.
+   */
+  async wait(target: bigint, ms: number): Promise<void> {
+    const c = await this.#pool.reserve();
+    try {
+      const r = await c.query("select seq::text, sub::text, body from kyber.next($1, $2, $3, $4, $5::pg_lsn)", [
+        this.channel,
+        this.#after,
+        String(Math.max(1, Math.round(ms))),
+        this.#epoch,
+        formatLsn(target),
+      ]);
+      this.#apply(r.rows as [string, string, string][]);
+    } finally {
+      this.#pool.release(c);
+    }
+  }
+
+  #apply(rows: [string, string, string][]): void {
+    for (const [seq, id, body] of rows) {
+      if (id === "-1") {
+        const at = parseLsn((JSON.parse(body) as { processed: string }).processed);
+        if (at > this.#processed) this.#processed = at;
+      } else if (id === "0" || BigInt(seq) > BigInt(this.#after)) this.#receive(seq, id, JSON.parse(body));
+    }
+    this.#wake();
   }
 
   async subscribe(sub: Subscription<any>): Promise<void> {
@@ -752,7 +922,7 @@ class Server {
       try {
         this.#conn ??= await new Connection({ ...this.#options, params: { ...this.#options.params, application_name: "kybersql live" } }).connect();
         const r = await this.#conn.query("select seq::text, sub::text, body from kyber.next($1, $2, $3, $4)", [this.channel, this.#after, "5000", this.#epoch]);
-        for (const [seq, id, body] of r.rows as [string, string, string][]) this.#receive(seq, id, JSON.parse(body));
+        this.#apply(r.rows as [string, string, string][]);
       } catch (e) {
         if (this.#stopped) break;
         this.#conn?.close().catch(() => {});
@@ -771,6 +941,7 @@ class Server {
       this.#byId.clear();
       this.#ids.clear();
       this.#epoch = String(body.epoch ?? "0");
+      this.#processed = 0n;
       for (const sub of subs) {
         sub.resync = true;
         void this.subscribe(sub);

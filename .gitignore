@@ -8,5 +8,8 @@ pgkyber/results/
 pgkyber/regression.*
 pgkyber/log/
 test/results/
+pgkyber/test/results/
+pgkyber/test/regression.*
+.env
 test/regression.*
 .DS_Store

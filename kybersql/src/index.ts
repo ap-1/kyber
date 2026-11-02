@@ -13,7 +13,7 @@ import { type PostgresQuery, type StandardQueryV1, standardQuery, type StandardT
 import { decoderFor, encode } from "./values.ts";
 
 export { ConnectionError } from "./connection.ts";
-export type { LiveBatch, LiveEvent, LiveQuery, LiveQueryOptions, LiveStatus } from "./live.ts";
+export type { LiveBatch, LiveEvent, LiveQuery, LiveQueryOptions, LiveStatus, SyncOptions } from "./live.ts";
 export { LiveError } from "./live.ts";
 export type { LiveSettings, Options } from "./options.ts";
 export type { Field } from "./protocol.ts";

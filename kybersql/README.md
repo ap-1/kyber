@@ -38,6 +38,8 @@ for await (const e of live) …                      // events: snapshot, then a
 for await (const todos of live.values()) …         // the whole result after every change; a slow reader gets the latest
 for await (const b of live.batches()) …            // { events, value, txids, resynced } per delivery
 live.value; live.runs; live.status;                // the latest result, how many times it ran, its state
+await live.sync();                                 // the result reflects every transaction committed before the call
+await live.awaitTxId(txid);                        // …and this one, once it commits (pg_current_xact_id()::text)
 await live.close();                                // or break out of the loop, or `await using`
 ```
 
@@ -47,6 +49,8 @@ Live queries need the [pgkyber](../pgkyber/README.md) extension in the database;
 
 - `server`: the extension's worker reruns each live query inside Postgres and sends only the edits of each changed result. The client opens no replication connection: one `kyber.subscribe` per query, and one connection waiting in `kyber.next`.
 - `client`: the server matches each commit against the ranges and rows the query read, and the client reruns the query when one reaches it. Each client holds one replication connection, on a temporary slot that ends with it, opened at the first live query and closed after the last; it needs `wal_level = logical` and a role with `REPLICATION`. `live: { url }` sends it somewhere else than the queries, such as a direct URL when the queries go through a pooler, which does not carry replication.
+
+Read-your-writes: after a write commits, `await live.awaitTxId(txid)` (or `live.sync()`) resolves once `live.value` reflects it, whether the write changed the result, changed nothing in it, or touched nothing it read. It rejects for a transaction that rolled back, and after `timeout` (10 seconds by default). Either starts the live query when nothing reads it yet, so `await live.sync(); live.value` works without a loop.
 
 `as` runs a live query as someone else, every time it runs: a role this client's own may `SET ROLE` to, and settings for it, so that row-level security filters it as that subscriber's own query. A gateway subscribing for its users is the case:
 
