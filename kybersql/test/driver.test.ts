@@ -69,6 +69,32 @@ describe("the Postgres client", { skip }, () => {
     assert.deepEqual(row!.boxes, ["(1,1),(0,0)", "(2,2),(1,1)"]);
   });
 
+  test("a date's and a timestamp's year outside 0000–9999 is ISO 8601's extended form, in arrays too", async () => {
+    const [row] = await sql<Record<string, unknown>[]>`
+      select '0002-06-01 BC'::date as bc, '12345-01-01'::date as far, '5874897-12-31'::date as last, '2026-10-22'::date as now,
+             'infinity'::date as inf, '-infinity'::date as neginf, '12345-06-01 10:00:00.5'::timestamp as ts,
+             '0001-01-01 00:00:00 BC'::timestamp as tsbc, '2026-10-22 14:46:00'::timestamp as tsnow,
+             array['0002-06-01 BC', '12345-01-01', '2026-10-22', null]::date[] as dates,
+             array['12345-06-01 10:00:00']::timestamp[] as stamps`;
+    assert.equal(row!.bc, "-000001-06-01");
+    assert.equal(row!.far, "+012345-01-01");
+    assert.equal(row!.last, "+5874897-12-31");
+    assert.equal(row!.now, "2026-10-22");
+    assert.equal(row!.inf, "infinity");
+    assert.equal(row!.neginf, "-infinity");
+    assert.equal(row!.ts, "+012345-06-01T10:00:00.5");
+    assert.equal(row!.tsbc, "0000-01-01T00:00:00");
+    assert.equal(row!.tsnow, "2026-10-22T14:46:00");
+    assert.deepEqual(row!.dates, ["-000001-06-01", "+012345-01-01", "2026-10-22", null]);
+    assert.deepEqual(row!.stamps, ["+012345-06-01T10:00:00"]);
+  });
+
+  test("a Date past 9999 binds in the form Postgres reads", async () => {
+    const far = new Date(Date.UTC(10000, 0, 1));
+    const [row] = await sql<Record<string, unknown>[]>`select ${far}::timestamptz as at`;
+    assert.equal(row!.at, "+010000-01-01T00:00:00Z");
+  });
+
   test("a column named __proto__ is an own property, never the row's prototype", async () => {
     const [row] = await sql<Record<string, unknown>[]>`select '{"isAdmin": true}'::jsonb as "__proto__", 1::int4 as id`;
     assert.equal(Object.getPrototypeOf(row), Object.prototype);

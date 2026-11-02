@@ -4,7 +4,8 @@
 //
 // SQL written by hand gets the values below, one representation per type, the same as a Reylo
 // import's: `bool` a boolean; `int2`, `int4`, `oid`, `float4`, `float8` a number; `int8` a BigInt;
-// `numeric` its exact text; `date` its text; `timestamp` the wall-clock text with `T`;
+// `numeric` its exact text; `date` its text and `timestamp` the wall-clock text with `T`, each year
+// outside 0000–9999 in ISO 8601's extended form (`+012345`, `-000001` for 2 BC);
 // `timestamptz` the instant in UTC as ISO 8601 text with `Z`; `interval` an ISO 8601 duration with
 // its sign in front; `json` and `jsonb` the parsed value; `bytea` a Uint8Array; an array of these an
 // array; every other type its text. No value is a Date: a Date cannot hold a timestamp's
@@ -23,9 +24,17 @@ export function encode(v: unknown): string | null {
     case "boolean":
       return v ? "t" : "f";
   }
-  if (v instanceof Date) return v.toISOString();
+  if (v instanceof Date) {
+    if (Number.isNaN(v.getTime())) throw new TypeError("An invalid Date has no value to bind");
+    // A year outside 0000–9999 in the form Postgres reads.
+    return postgresYear(v.toISOString());
+  }
   if (v instanceof Uint8Array) return `\\x${Buffer.from(v.buffer, v.byteOffset, v.byteLength).toString("hex")}`;
+  if (v instanceof ArrayBuffer) return `\\x${Buffer.from(v).toString("hex")}`;
+  // Any other typed array or DataView would bind as JSON of its indexes: its bytes are ambiguous, so it is refused.
+  if (ArrayBuffer.isView(v)) throw new TypeError(`A ${v.constructor.name} is bound as bytea only as a Uint8Array`);
   if (Array.isArray(v)) return arrayLiteral(v);
+  if (typeof v === "function" || typeof v === "symbol") throw new TypeError(`A ${typeof v} has no value to bind`);
   return JSON.stringify(v);
 }
 
@@ -123,6 +132,36 @@ const pad = (n: number, width = 2) => String(n).padStart(width, "0");
  */
 const isoYear = (y: number) => (y >= 0 && y <= 9999 ? pad(y, 4) : `${y < 0 ? "-" : "+"}${pad(Math.abs(y), 6)}`);
 
+/**
+ * A date's or timestamp's text with its year as `isoYear` writes it: Postgres writes a year past
+ * 9999 with more digits (`12345-01-01`) and one before 1 AD in its own form (`0002-06-01 BC`), which
+ * `Temporal.PlainDate.from` refuses, so `12345-01-01` is `+012345-01-01` and `0002-06-01 BC` is
+ * `-000001-06-01`; past six digits the year keeps its sign and the digits it needs (`+5874897`). A
+ * four-digit year after 1 BC, `infinity` and `-infinity` are left as they are. Reylo's rule (its
+ * src/values.ts).
+ */
+export function isoDate(x: string): string {
+  const dash = x.indexOf("-");
+  const bc = x.endsWith(" BC");
+  if (dash < 4 || (dash === 4 && !bc)) return x;
+  const digits = x.slice(0, dash);
+  if (!/^\d+$/.test(digits)) return x;
+  return isoYear(bc ? 1 - +digits : +digits) + x.slice(dash, bc ? -3 : undefined);
+}
+
+/**
+ * A date or time parameter's text as Postgres reads it, the inverse of `isoYear`: Postgres refuses
+ * an ISO 8601 extended year (`+010000-01-01`) and the year 0000, and reads `10000-01-01` and a year
+ * before 1 as its own ` BC` form, year 1 − n, so `-000001` is `0002 … BC`. Any other text is left as
+ * it is. Reylo's rule (its src/values.ts).
+ */
+export function postgresYear(text: string): string {
+  const m = /^([+-]\d{6,}|0000)(-.*)$/.exec(text);
+  if (m === null || /\sbc$/i.test(text)) return text;
+  const year = +m[1]!;
+  return year > 0 ? `${pad(year, 4)}${m[2]}` : `${pad(1 - year, 4)}${m[2]} BC`;
+}
+
 const TSTZ = /^(\d{4,})-(\d\d)-(\d\d) (\d\d):(\d\d):(\d\d)(\.\d{1,6})?([+-])(\d\d)(?::(\d\d))?(?::(\d\d))?( BC)?$/;
 
 /**
@@ -197,7 +236,8 @@ const SCALARS: Record<number, Decoder> = {
   114: (x) => JSON.parse(x), // json
   3802: (x) => JSON.parse(x), // jsonb
   17: bytea,
-  1114: (x) => x.replace(" ", "T"), // timestamp
+  1082: isoDate, // date
+  1114: (x) => isoDate(x.replace(" ", "T")), // timestamp
   1184: instant, // timestamptz
   1186: duration, // interval
 };

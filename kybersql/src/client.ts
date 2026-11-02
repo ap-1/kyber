@@ -73,6 +73,7 @@ const UNKNOWN = 705;
  * planned with its own values.
  */
 export async function execute(h: PgHandle, text: boolean, statement: string, params: readonly (string | null)[], prepare = true): Promise<Result> {
+  if (COPY_IN.test(statement) && STDIN.test(statement)) throw new TypeError(COPY_REFUSED);
   const args = new Array<unknown>(params.length);
   for (let i = 0; i < params.length; i++) args[i] = h.typed(params[i], UNKNOWN);
   let r: PgRows;
@@ -82,6 +83,7 @@ export async function execute(h: PgHandle, text: boolean, statement: string, par
   } catch (e) {
     throw translate(e);
   }
+  if (!Array.isArray(r)) refuseCopy(r);
   const columns = r.columns ?? [];
   const fields = new Array<Field>(columns.length);
   for (let i = 0; i < columns.length; i++) {
@@ -90,6 +92,30 @@ export async function execute(h: PgHandle, text: boolean, statement: string, par
   }
   const rows = text ? (r as (string | null)[][]) : (r as (Uint8Array | null)[][]).map((row) => row.map((v) => (v === null ? null : Buffer.from(v.buffer, v.byteOffset, v.byteLength).toString("utf8"))));
   return { fields, rows, command: r.command, count: r.count };
+}
+
+const COPY_REFUSED = "COPY FROM STDIN and COPY TO STDOUT stream their data, which kybersql's statements do not take";
+/**
+ * A COPY statement, after any comments: one FROM STDIN is refused before it is sent, since in the
+ * extended protocol the server ignores the statement's Sync while it waits for the data, and a
+ * CopyFail would leave the connection waiting for another.
+ */
+const COPY_IN = /^(?:\s+|--[^\n]*(?:\n|$)|\/\*[\s\S]*?\*\/)*copy\b/i;
+const STDIN = /\bfrom\s+stdin\b/i;
+
+/**
+ * COPY FROM STDIN or TO STDOUT, which postgres.js answers with a stream of the data: kybersql's
+ * statements return rows, so the copy is ended (FROM STDIN with CopyFail, which fails it and leaves
+ * the connection ready; TO STDOUT read to its end and dropped) and the statement refused.
+ */
+function refuseCopy(stream: unknown): never {
+  const s = stream as { readable?: boolean; writable?: boolean; destroy(e?: Error): void; resume(): void; on(event: string, fn: () => void): void };
+  const message = COPY_REFUSED;
+  // The stream's own error is the one the statement rejects with.
+  s.on("error", () => {});
+  if (s.writable) s.destroy(new Error(message));
+  else if (s.readable) s.resume();
+  throw new TypeError(message);
 }
 
 /** A postgres.js client kybersql runs its statements on. */
@@ -106,8 +132,8 @@ export interface Link {
 function pgOptions(o: ConnectionOptions, max: number): postgres.Options<Record<string, postgres.PostgresType>> {
   const socket = o.host.startsWith("/");
   return {
-    ...(socket ? { path: `${o.host}/.s.PGSQL.${o.port}` } : { host: o.host }),
-    port: o.port,
+    ...(socket ? { path: `${o.host}/.s.PGSQL.${o.port}` } : { host: o.hosts ? o.hosts.map((h) => h.host) : o.host }),
+    port: o.hosts && !socket ? o.hosts.map((h) => h.port) : o.port,
     user: o.user,
     ...(o.password !== undefined ? { password: o.password } : {}),
     database: o.database,
@@ -148,7 +174,8 @@ function ssl(o: ConnectionOptions): postgres.Options<{}>["ssl"] {
     case "verify-ca":
       return { rejectUnauthorized: true, checkServerIdentity: () => undefined, ...o.tls };
     case "verify-full":
-      return { rejectUnauthorized: true, checkServerIdentity: (_: string, cert: tls.PeerCertificate) => tls.checkServerIdentity(o.host, cert), ...o.tls };
+      // postgres.js leaves the server name out for an IP address; the identity is checked against the host connected to.
+      return { rejectUnauthorized: true, checkServerIdentity: (host: string, cert: tls.PeerCertificate) => tls.checkServerIdentity(o.hosts ? host : o.host, cert), ...o.tls };
   }
 }
 

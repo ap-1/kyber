@@ -140,13 +140,6 @@ function rowDecoder(types: Types, text: boolean): RowDecoder {
   };
 }
 
-/** The text and parameters of a tagged template: each value becomes `$n`. */
-function template(strings: TemplateStringsArray, values: unknown[]): [string, (string | null)[]] {
-  let text = strings[0]!;
-  for (let i = 0; i < values.length; i++) text += `$${i + 1}${strings[i + 1]}`;
-  return [text, values.map(encode)];
-}
-
 /** A Standard Query's members, refused when the query is for another database. */
 function postgresQuery(value: unknown): StandardQueryV1.Query {
   const q = standardQuery(value);
@@ -169,9 +162,21 @@ function queryable(
   watch: (<T>(s: Statement<T>, o: LiveQueryOptions<T>) => LiveQuery<T>) | undefined,
   rows: RowDecoder,
 ): Queryable {
+  const pending = <T>(text: string, values: readonly unknown[], encoded: () => (string | null)[]): PendingQuery<T> => {
+    try {
+      return new PendingQuery<T>(text, encoded(), run, watch, rows);
+    } catch (e) {
+      // A value that cannot be bound rejects the statement, as a server's error would, rather than throwing where it is written.
+      const fail = (): never => {
+        throw e;
+      };
+      return new PendingQuery<T>(text, values.map(() => null), () => Promise.reject(e), fail, rows);
+    }
+  };
   const tag = <T>(strings: TemplateStringsArray, ...values: unknown[]): PendingQuery<T> => {
-    const [text, params] = template(strings, values);
-    return new PendingQuery<T>(text, params, run, watch, rows);
+    let text = strings[0]!;
+    for (let i = 0; i < values.length; i++) text += `$${i + 1}${strings[i + 1]}`;
+    return pending<T>(text, values, () => values.map(encode));
   };
   return Object.assign(tag, {
     query(q: unknown, input?: unknown): Promise<any> {
@@ -183,7 +188,7 @@ function queryable(
       }
     },
     unsafe<T>(text: string, params: readonly unknown[] = []): PendingQuery<T> {
-      return new PendingQuery<T>(text, params.map(encode), run, watch, rows);
+      return pending<T>(text, params, () => params.map(encode));
     },
   }) as Queryable;
 }

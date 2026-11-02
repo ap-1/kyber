@@ -1,5 +1,6 @@
 // A connection URL and the options beside it, filled in from libpq's environment variables where
 // neither names a value.
+import { readFileSync } from "node:fs";
 import type tls from "node:tls";
 
 export type SslMode = "disable" | "prefer" | "require" | "verify-ca" | "verify-full";
@@ -8,6 +9,8 @@ export type SslMode = "disable" | "prefer" | "require" | "verify-ca" | "verify-f
 export interface ConnectionOptions {
   host: string;
   port: number;
+  /** Several hosts, from a URL that names them (`postgres://a:5432,b:5433/db`): tried in order, `host` and `port` the first. */
+  hosts?: { host: string; port: number }[] | undefined;
   user: string;
   password?: string | (() => string | Promise<string>) | undefined;
   database: string;
@@ -24,6 +27,13 @@ export interface ConnectionOptions {
   targetSessionAttrs?: "any" | "read-write" | "read-only" | "primary" | "standby" | "prefer-standby" | undefined;
   /** libpq's `sslnegotiation`: `direct` starts TLS at once (Postgres 17 and later). */
   sslNegotiation?: "postgres" | "direct" | undefined;
+}
+
+/** libpq's certificate files, by their URL keywords: read into `tls`'s `ca`, `cert` and `key`. */
+interface SslFiles {
+  sslrootcert?: string | undefined;
+  sslcert?: string | undefined;
+  sslkey?: string | undefined;
 }
 
 export interface Options {
@@ -66,20 +76,29 @@ const SSL_MODES = new Set(["disable", "allow", "prefer", "require", "verify-ca",
 /** The connection options for a URL and options, the options winning. */
 export function resolve(url: string | undefined, o: Options): ConnectionOptions {
   const env = process.env;
-  let fromUrl: Partial<ConnectionOptions> & { params?: Record<string, string> } = {};
+  let fromUrl: Parsed = {};
   if (url) fromUrl = parseUrl(url);
-  const ssl = (o.ssl ?? fromUrl.ssl ?? (env.PGSSLMODE as SslMode | undefined) ?? "prefer") as SslMode | "allow";
+  const files: SslFiles = {
+    sslrootcert: fromUrl.files?.sslrootcert ?? env.PGSSLROOTCERT,
+    sslcert: fromUrl.files?.sslcert ?? env.PGSSLCERT,
+    sslkey: fromUrl.files?.sslkey ?? env.PGSSLKEY,
+  };
+  // As libpq's: `sslrootcert=system` verifies against the system's CAs, and makes verify-full the default.
+  const system = files.sslrootcert === "system";
+  const ssl = (o.ssl ?? fromUrl.ssl ?? (env.PGSSLMODE as SslMode | undefined) ?? (system ? "verify-full" : "prefer")) as SslMode | "allow";
   if (!SSL_MODES.has(ssl)) throw new TypeError(`sslmode "${ssl}" is not one of ${[...SSL_MODES].join(", ")}`);
   const host = o.host ?? fromUrl.host ?? env.PGHOST ?? "localhost";
   const user = o.user ?? fromUrl.user ?? env.PGUSER ?? env.USER ?? "postgres";
+  const port = o.port ?? fromUrl.port ?? (env.PGPORT ? Number(env.PGPORT) : 5432);
   return {
     host,
-    port: o.port ?? fromUrl.port ?? (env.PGPORT ? Number(env.PGPORT) : 5432),
+    port,
+    hosts: o.host === undefined && fromUrl.hosts ? fromUrl.hosts.map((h) => ({ host: h.host, port: o.port ?? h.port ?? port })) : undefined,
     user,
     password: o.password ?? fromUrl.password ?? env.PGPASSWORD,
     database: o.database ?? fromUrl.database ?? env.PGDATABASE ?? user,
     ssl: ssl === "allow" ? "prefer" : ssl,
-    tls: o.tls,
+    tls: tlsFiles(files, system, o.tls),
     params: {
       application_name: o.applicationName ?? fromUrl.params?.application_name ?? env.PGAPPNAME ?? "kybersql",
       ...(env.PGOPTIONS ? { options: env.PGOPTIONS } : {}),
@@ -94,6 +113,27 @@ export function resolve(url: string | undefined, o: Options): ConnectionOptions 
   };
 }
 
+/** The certificate files libpq would read, read into `tls.connect`'s options, the options given winning. */
+function tlsFiles(files: SslFiles, system: boolean, given: tls.ConnectionOptions | undefined): tls.ConnectionOptions | undefined {
+  const read = (path: string | undefined) => (path ? readFileSync(path) : undefined);
+  const out: tls.ConnectionOptions = {};
+  const ca = system ? undefined : read(files.sslrootcert);
+  const cert = read(files.sslcert);
+  const key = read(files.sslkey);
+  if (ca) out.ca = ca;
+  if (cert) out.cert = cert;
+  if (key) out.key = key;
+  return Object.keys(out).length || given ? { ...out, ...given } : undefined;
+}
+
+type Parsed = Partial<Omit<ConnectionOptions, "hosts">> & { params?: Record<string, string>; files?: SslFiles; hosts?: { host: string; port: number | undefined }[] };
+
+/** `host[:port]`, an IPv6 address in brackets. */
+function hostPort(x: string): { host: string; port: number | undefined } {
+  const m = /^\[([^\]]*)\](?::(\d*))?$/.exec(x) ?? /^([^:]*)(?::(\d*))?$/.exec(x);
+  return { host: decodeURIComponent(m ? m[1]! : x), port: m?.[2] ? Number(m[2]) : undefined };
+}
+
 /** A libpq setting that takes one of `values`, refused when it names another. */
 function oneOf<T extends string>(name: string, value: string | undefined, values: readonly T[]): T | undefined {
   if (value === undefined || value === "") return undefined;
@@ -101,7 +141,18 @@ function oneOf<T extends string>(name: string, value: string | undefined, values
   return value as T;
 }
 
-function parseUrl(text: string): Partial<ConnectionOptions> & { params?: Record<string, string> } {
+function parseUrl(text: string): Parsed {
+  // Several hosts (`a:5432,b:5433`), which a WHATWG URL does not take: the first stands in for the parse.
+  let hosts: Parsed["hosts"];
+  const authority = /^([a-z]+:\/\/)([^/?#]*)(.*)$/is.exec(text);
+  if (authority) {
+    const at = authority[2]!.lastIndexOf("@");
+    const list = authority[2]!.slice(at + 1);
+    if (list.includes(",")) {
+      hosts = list.split(",").filter(Boolean).map(hostPort);
+      text = `${authority[1]}${authority[2]!.slice(0, at + 1)}${list.split(",")[0]}${authority[3]}`;
+    }
+  }
   let url: URL;
   try {
     url = new URL(text);
@@ -111,7 +162,8 @@ function parseUrl(text: string): Partial<ConnectionOptions> & { params?: Record<
   }
   if (url.protocol !== "postgres:" && url.protocol !== "postgresql:")
     throw new TypeError(`A Postgres URL starts with postgres:// or postgresql://, not ${url.protocol}//`);
-  const out: Partial<ConnectionOptions> & { params?: Record<string, string> } = {};
+  const out: Parsed = hosts ? { hosts } : {};
+  const files: SslFiles = {};
   if (url.hostname) out.host = decodeURIComponent(url.hostname.replace(/^\[|\]$/g, ""));
   if (url.port) out.port = Number(url.port);
   if (url.username) out.user = decodeURIComponent(url.username);
@@ -122,10 +174,15 @@ function parseUrl(text: string): Partial<ConnectionOptions> & { params?: Record<
   for (const [k, v] of url.searchParams) {
     switch (k) {
       case "host":
-        out.host = v;
+        if (v.includes(",")) out.hosts = v.split(",").map((h) => ({ host: h, port: undefined }));
+        out.host = v.split(",")[0]!;
         break;
       case "port":
-        out.port = Number(v);
+        if (v.includes(",")) {
+          const ports = v.split(",").map(Number);
+          out.hosts = (out.hosts ?? [{ host: out.host ?? "localhost", port: undefined }]).map((h, i) => ({ host: h.host, port: ports[i] ?? ports[0] }));
+        }
+        out.port = Number(v.split(",")[0]);
         break;
       case "user":
         out.user = v;
@@ -151,11 +208,13 @@ function parseUrl(text: string): Partial<ConnectionOptions> & { params?: Record<
       case "sslnegotiation":
         out.sslNegotiation = v as ConnectionOptions["sslNegotiation"];
         break;
-      // libpq's other client-side settings, which are not startup parameters: the server would
-      // refuse an unknown name in the startup packet.
       case "sslrootcert":
       case "sslcert":
       case "sslkey":
+        files[k] = v;
+        break;
+      // libpq's other client-side settings, which are not startup parameters: the server would
+      // refuse an unknown name in the startup packet.
       case "sslpassword":
       case "sslcrl":
       case "sslcrldir":
@@ -187,5 +246,10 @@ function parseUrl(text: string): Partial<ConnectionOptions> & { params?: Record<
     }
   }
   out.params = params;
+  out.files = files;
+  if (out.hosts) {
+    out.host = out.hosts[0]!.host;
+    if (out.hosts[0]!.port !== undefined) out.port = out.hosts[0]!.port;
+  }
   return out;
 }
