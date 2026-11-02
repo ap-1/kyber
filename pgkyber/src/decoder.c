@@ -223,6 +223,7 @@ typedef struct State
 	HTAB	   *by_value;		/* Bucket by ValueKey */
 	HTAB	   *by_key;			/* Bucket by KeyKey */
 	uint64		stamp;			/* counts the changes, so a read set is checked once per change */
+	bool		replaying;		/* between a transaction's begin and commit callbacks */
 	dlist_head	all;			/* read sets that watch everything */
 	Oid			role;
 	char	   *slot;
@@ -1328,10 +1329,13 @@ relcache_callback(Datum arg, Oid relid)
 	MemoryContext old;
 
 	/*
-	 * Only the invalidations decoding replays, under the historic snapshot of the transaction that
-	 * made them; the ones this process accepts from other sessions now say nothing about the WAL.
+	 * Only the invalidations a transaction's replay executes, under its historic snapshot: its
+	 * DDL, logged command by command. Decoding runs them again after the commit callback, and runs
+	 * others there (a statistics update's, which changes no result), and the ones this process
+	 * accepts from other sessions say nothing about the WAL; counted, they would reach the queries
+	 * at whatever transaction came next.
 	 */
-	if (current == NULL || !HistoricSnapshotActive())
+	if (current == NULL || !HistoricSnapshotActive() || !current->replaying)
 		return;
 	if (!OidIsValid(relid) || list_length(current->invalidated) >= MAX_INVALIDATED)
 	{
@@ -1397,6 +1401,7 @@ kyber_begin(LogicalDecodingContext *ctx, ReorderBufferTXN *txn)
 	st->hits = NIL;
 	st->xid = txn->xid;
 	st->nrels = 0;
+	st->replaying = true;
 }
 
 /* Checks a read set against the change, once per change. */
@@ -1553,9 +1558,10 @@ kyber_commit(LogicalDecodingContext *ctx, ReorderBufferTXN *txn, XLogRecPtr comm
 	ListCell   *lc;
 	bool		first = true;
 
-	/* DDL replayed in this transaction (or before it) reaches the queries that depend on it. */
+	/* DDL replayed in this transaction reaches the queries that depend on it. */
 	if (st->invalidated != NIL || st->invalidated_all)
 		apply_invalidations(st);
+	st->replaying = false;
 	if (st->nrels != 0)
 	{
 		Recent	   *r = &st->recent[st->recent_next];
