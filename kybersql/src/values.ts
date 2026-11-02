@@ -301,10 +301,19 @@ export const POSTGRESJS_EXACT: ReadonlySet<number> = new Set([16, 21, 23, 26]);
  */
 export function builtinParsers(): Record<string, { to: number; from: number[]; serialize: (x: unknown) => unknown; parse: Decoder }> {
   const out: Record<string, { to: number; from: number[]; serialize: (x: unknown) => unknown; parse: Decoder }> = {};
-  for (const oid of [...Object.keys(SCALARS).map(Number).filter((oid) => !POSTGRESJS_EXACT.has(oid)), ...ARRAYS.keys()]) {
-    const d = decoderFor(oid);
-    out[`kybersql_${oid}`] = { to: 25, from: [oid], serialize: (x) => x, parse: (x) => (asText ? x : d(x)) };
+  // One entry per decoder, its oids together: postgres.js makes a helper per entry for every
+  // reserved connection and transaction. An array decodes by its element's decoder and delimiter,
+  // so the arrays of text-like elements share one.
+  const groups = new Map<string, { oids: number[]; decode: Decoder }>();
+  const scalars = Object.keys(SCALARS).map(Number).filter((oid) => !POSTGRESJS_EXACT.has(oid));
+  for (const oid of scalars) groups.set(`s${oid}`, { oids: [oid], decode: decoderFor(oid) });
+  for (const [oid, element] of ARRAYS) {
+    const key = SCALARS[element] ? `a${element}` : `t${oid === BOX_ARRAY ? ";" : ","}`;
+    const group = groups.get(key);
+    if (group) group.oids.push(oid);
+    else groups.set(key, { oids: [oid], decode: decoderFor(oid) });
   }
+  for (const [key, { oids, decode }] of groups) out[`kybersql_${key}`] = { to: 25, from: oids, serialize: (x) => x, parse: (x) => (asText ? x : decode(x)) };
   out.kybersql_2287 = { to: 25, from: [2287], serialize: (x) => x, parse: identity };
   return out;
 }
