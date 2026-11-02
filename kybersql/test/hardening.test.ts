@@ -361,8 +361,13 @@ describe("the client against a server", { skip }, () => {
     const c = new Postgres(url!, { max: 1 });
     try {
       const [{ pid }] = (await c<{ pid: number }[]>`select pg_backend_pid() as pid`) as [{ pid: number }];
-      const running = c`select pg_sleep(5)`;
-      await new Promise((r) => setTimeout(r, 100));
+      const running = c`select pg_sleep(5)`.then((r) => r);
+      // Terminated once it runs, not while it is still on its way.
+      for (let i = 0; i < 100; i++) {
+        const [{ n }] = (await admin<{ n: number }[]>`select count(*)::int4 as n from pg_stat_activity where pid = ${pid} and state = 'active'`) as [{ n: number }];
+        if (n > 0) break;
+        await new Promise((r) => setTimeout(r, 20));
+      }
       await admin`select pg_terminate_backend(${pid})`;
       const e = (await timed(running)).error;
       assert.ok(e instanceof PostgresError && e.code === "57P01", String(e));
