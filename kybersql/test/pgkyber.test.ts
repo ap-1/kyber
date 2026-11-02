@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { Postgres, LiveError } from "../src/index.ts";
-import { liveModes, Reader, sleep } from "./helpers.ts";
+import { liveModes, Reader } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const { skip } = await liveModes(url);
@@ -40,13 +40,9 @@ describe("pgkyber's precision", { skip }, () => {
     await admin.end();
   });
 
-  /** Waits for in-flight reruns to settle, then returns how many runs the query has had. */
-  const settled = async (live: { runs: number }) => {
-    let last = -1;
-    while (live.runs !== last) {
-      last = live.runs;
-      await sleep(250);
-    }
+  /** How many runs the query has had once every commit so far has reached it, or not, and its reruns are done. */
+  const settled = async (live: { runs: number; sync(): Promise<void> }) => {
+    await live.sync();
     return live.runs;
   };
 
@@ -139,7 +135,6 @@ describe("pgkyber's precision", { skip }, () => {
     await reader.next();
     const runs = await settled(live);
     await sql.unsafe(`update px_nokey set v = 'w' where k = 4`);
-    await sleep(400);
     assert.equal(await settled(live), runs + 1, "an update to any row reruns it: nothing says which row it was");
     await live.close();
   });
@@ -156,6 +151,30 @@ describe("pgkyber's precision", { skip }, () => {
     } finally {
       await other.end();
     }
+  });
+
+  test("many live queries on one table: a write reruns only those whose ranges or rows it touches", async () => {
+    await sql.unsafe("create table px_rooms (id int primary key, room int not null, body text)");
+    await sql.unsafe("create index on px_rooms (room)");
+    await sql.unsafe("insert into px_rooms select g, g % 300, 'm' from generate_series(1, 6000) g");
+    await sql.unsafe("analyze px_rooms");
+    const lives = Array.from({ length: 300 }, (_, room) => sql.unsafe<{ id: number }[]>("select id from px_rooms where room = $1 order by id", [room]).live({ key: (r) => r.id }));
+    await Promise.all(lives.map((l) => l.sync()));
+    const runs = () => lives.map((l) => l.runs);
+    const before = runs();
+    // A message to room 7 reruns room 7's query alone.
+    await sql.unsafe("insert into px_rooms values (7001, 7, 'new')");
+    await Promise.all(lives.map((l) => l.sync()));
+    const after = runs();
+    assert.deepEqual(after.map((n, i) => n - before[i]!).flatMap((d, i) => (d ? [[i, d]] : [])), [[7, 1]]);
+    assert.ok(lives[7]!.value!.some((r) => r.id === 7001));
+    // A row moved from room 8 to room 9 reruns both: room 9's by its range, room 8's by the row its scan returned.
+    await sql.unsafe("update px_rooms set room = 9 where id = 8");
+    await Promise.all(lives.map((l) => l.sync()));
+    const moved = runs();
+    assert.deepEqual(moved.map((n, i) => n - after[i]!).flatMap((d, i) => (d ? [[i, d]] : [])), [[8, 1], [9, 1]]);
+    assert.ok(!lives[8]!.value!.some((r) => r.id === 8) && lives[9]!.value!.some((r) => r.id === 8));
+    await Promise.all(lives.map((l) => l.close()));
   });
 
   test("the clock is refused, with the reason", async () => {

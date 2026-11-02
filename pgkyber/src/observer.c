@@ -743,7 +743,6 @@ static void
 check_plan(PlannedStmt *stmt)
 {
 	char	   *text;
-	ListCell   *lc;
 	char	   *p;
 
 	if (stmt->commandType != CMD_SELECT)
@@ -754,15 +753,15 @@ check_plan(PlannedStmt *stmt)
 	if (!clock_oids_ready)
 		load_clock_oids();
 	text = nodeToString(stmt);
-	foreach(lc, clock_oids)
+	/* One pass over the text: each function the plan calls, looked up among the clock's. */
+	for (p = strstr(text, ":funcid "); p; p = strstr(p + 1, ":funcid "))
 	{
-		char		pattern[32];
+		Oid			fn = (Oid) strtoul(p + strlen(":funcid "), NULL, 10);
 
-		snprintf(pattern, sizeof(pattern), ":funcid %u ", lfirst_oid(lc));
-		if (strstr(text, pattern))
+		if (list_member_oid(clock_oids, fn))
 		{
 			refuse("The query calls %s(), whose value changes with no write, so no commit can say when its result changes",
-				   get_func_name(lfirst_oid(lc)));
+				   get_func_name(fn));
 			break;
 		}
 	}

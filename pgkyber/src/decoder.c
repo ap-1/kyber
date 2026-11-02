@@ -30,14 +30,18 @@
 #include "access/htup_details.h"
 #include "access/transam.h"
 #include "catalog/pg_type.h"
+#include "common/hashfn.h"
 #include "fmgr.h"
+#include "lib/ilist.h"
 #include "miscadmin.h"
+#include "port/pg_bswap.h"
 #include "replication/logical.h"
 #include "replication/output_plugin.h"
 #include "replication/reorderbuffer.h"
 #include "replication/slot.h"
 #include "utils/array.h"
 #include "utils/builtins.h"
+#include "utils/fmgroids.h"
 #include "utils/hsearch.h"
 #include "utils/inval.h"
 #include "utils/lsyscache.h"
@@ -113,6 +117,9 @@ typedef struct DSub
 	List	   *rels;			/* DRel: the tables it read */
 	List	   *depends;		/* Oid: every relation its plans depended on */
 	TransactionId hit_xid;		/* the transaction it was last reached by */
+	List	   *watchers;		/* its entries in the index by relation */
+	bool		indexed_all;	/* in the list of read sets that watch everything */
+	dlist_node	all_node;
 } DSub;
 
 typedef struct SubEntry
@@ -121,17 +128,81 @@ typedef struct SubEntry
 	DSub	   *sub;
 } SubEntry;
 
+/*
+ * The index by relation. Each read set has an entry per relation it read (a Watcher) on that
+ * relation's list, which DDL and TRUNCATE reach whole. For the changes, a read set keyed by row
+ * whose every range has an equality on a column of a type below is also put in two indexes: by
+ * the value of that equality, and by each row key its scans returned. A change then checks the read
+ * sets in its value's buckets and its key's, and those on the relation's scan list (every other read
+ * set), rather than every read set on the relation. Each candidate is still checked whole, so a hash
+ * that collides costs a check, never a miss.
+ */
+
+/* A column the index by value has entries for, of the type its read sets compared it as. */
+typedef struct ValueGroup
+{
+	AttrNumber	att;
+	Oid			coltype;
+	int			refs;
+} ValueGroup;
+
+typedef struct ValueKey
+{
+	Oid			relid;
+	Oid			coltype;
+	int32		att;
+	uint32		hash;
+} ValueKey;
+
+typedef struct KeyKey
+{
+	Oid			relid;
+	uint64		hash;
+} KeyKey;
+
+typedef struct Bucket
+{
+	char		key[sizeof(ValueKey) > sizeof(KeyKey) ? sizeof(ValueKey) : sizeof(KeyKey)];
+	dlist_head	entries;
+} Bucket;
+
 typedef struct Watcher
 {
+	dlist_node	node;			/* in its relation's list */
+	dlist_node	scan_node;		/* on its relation's scan list, when not indexed */
+	bool		scanned;
+	bool		indexed;
+	uint64		checked;		/* the change it was last checked against */
+	struct ByRel *br;
 	DSub	   *sub;
 	DRel	   *rel;			/* NULL for a relation the sub only depends on */
+	List	   *entries;		/* its entries in the indexes */
+	List	   *groups;			/* the value groups it counts in */
 } Watcher;
+
+typedef struct Entry
+{
+	dlist_node	node;
+	Watcher    *w;
+	HTAB	   *table;
+	char		key[sizeof(ValueKey) > sizeof(KeyKey) ? sizeof(ValueKey) : sizeof(KeyKey)];
+} Entry;
 
 typedef struct ByRel
 {
 	Oid			relid;
-	List	   *watchers;
+	dlist_head	watchers;		/* every read set on it */
+	dlist_head	scan;			/* read sets each change is checked against one by one */
+	int			nindexed;		/* read sets in the indexes instead */
+	List	   *groups;			/* ValueGroup */
+	int			nkeyed;			/* indexed read sets, which all key their rows on: */
+	int			nkeyatts;
+	AttrNumber	keyatts[INDEX_MAX_KEYS];
+	Oid			keytypes[INDEX_MAX_KEYS];
+	Oid			keysend[INDEX_MAX_KEYS];
+	bool		keysend_ready;
 } ByRel;
+
 
 /* A committed transaction, and the tables it wrote (nrels -1: more than RECENT_RELS). */
 typedef struct Recent
@@ -145,12 +216,14 @@ typedef struct Recent
 typedef struct State
 {
 	MemoryContext cxt;			/* the registry */
-	MemoryContext index_cxt;	/* the index by relation, rebuilt on every registration */
 	MemoryContext change_cxt;	/* reset for every change */
 	MemoryContext txn_cxt;		/* reset for every transaction */
 	HTAB	   *subs;
-	HTAB	   *byrel;
-	List	   *all;
+	HTAB	   *byrel;			/* the index by relation: each read set's entries, kept as it is registered and dropped */
+	HTAB	   *by_value;		/* Bucket by ValueKey */
+	HTAB	   *by_key;			/* Bucket by KeyKey */
+	uint64		stamp;			/* counts the changes, so a read set is checked once per change */
+	dlist_head	all;			/* read sets that watch everything */
 	Oid			role;
 	char	   *slot;
 	TransactionId xid;
@@ -172,56 +245,350 @@ typedef struct State
 static State *current = NULL;
 static bool callback_registered = false;
 
-static void
-rebuild_index(State *st)
+/*
+ * A value's binary form, as its type's send function writes it, for the types whose equal values
+ * have equal binary forms and whose form no setting changes; 0 for any other type.
+ */
+static int
+binary_form(Oid type, Datum d, unsigned char *out)
 {
-	HASHCTL		ctl;
-	HASH_SEQ_STATUS seq;
-	SubEntry   *entry;
-
-	MemoryContextReset(st->index_cxt);
-	ctl.keysize = sizeof(Oid);
-	ctl.entrysize = sizeof(ByRel);
-	ctl.hcxt = st->index_cxt;
-	st->byrel = hash_create("pgkyber watchers", 64, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
-	st->all = NIL;
-	hash_seq_init(&seq, st->subs);
-	while ((entry = hash_seq_search(&seq)) != NULL)
+	switch (type)
 	{
-		DSub	   *sub = entry->sub;
-		ListCell   *lc;
-		MemoryContext old = MemoryContextSwitchTo(st->index_cxt);
+		case BOOLOID:
+			out[0] = DatumGetBool(d) ? 1 : 0;
+			return 1;
+		case INT2OID:
+			{
+				uint16		v = pg_hton16((uint16) DatumGetInt16(d));
 
-		if (sub->all)
-			st->all = lappend(st->all, sub);
-		foreach(lc, sub->rels)
+				memcpy(out, &v, 2);
+				return 2;
+			}
+		case INT4OID:
+		case DATEOID:
+			{
+				uint32		v = pg_hton32((uint32) DatumGetInt32(d));
+
+				memcpy(out, &v, 4);
+				return 4;
+			}
+		case OIDOID:
+			{
+				uint32		v = pg_hton32((uint32) DatumGetObjectId(d));
+
+				memcpy(out, &v, 4);
+				return 4;
+			}
+		case INT8OID:
+		case TIMESTAMPOID:
+		case TIMESTAMPTZOID:
+			{
+				uint64		v = pg_hton64((uint64) DatumGetInt64(d));
+
+				memcpy(out, &v, 8);
+				return 8;
+			}
+		case UUIDOID:
+			memcpy(out, DatumGetPointer(d), 16);
+			return 16;
+	}
+	return 0;
+}
+
+/* The equality function of each type above, the one an index scan's key on `col = value` calls. */
+static Oid
+equality_fn(Oid type)
+{
+	switch (type)
+	{
+		case BOOLOID:
+			return F_BOOLEQ;
+		case INT2OID:
+			return F_INT2EQ;
+		case INT4OID:
+			return F_INT4EQ;
+		case INT8OID:
+			return F_INT8EQ;
+		case OIDOID:
+			return F_OIDEQ;
+		case DATEOID:
+			return F_DATE_EQ;
+		case TIMESTAMPOID:
+			return F_TIMESTAMP_EQ;
+		case TIMESTAMPTZOID:
+			return F_TIMESTAMPTZ_EQ;
+		case UUIDOID:
+			return F_UUID_EQ;
+	}
+	return InvalidOid;
+}
+
+/* The size of a type's binary form above, or 0. */
+static int
+binary_size(Oid type)
+{
+	switch (type)
+	{
+		case BOOLOID:
+			return 1;
+		case INT2OID:
+			return 2;
+		case INT4OID:
+		case DATEOID:
+		case OIDOID:
+			return 4;
+		case INT8OID:
+		case TIMESTAMPOID:
+		case TIMESTAMPTZOID:
+			return 8;
+		case UUIDOID:
+			return 16;
+	}
+	return 0;
+}
+
+/* A term the index by value can take: `column = value` with the column type's own equality. */
+static bool
+index_term(DTerm *t, uint32 *hash)
+{
+	unsigned char bytes[16];
+	int			size = binary_size(t->coltype);
+
+	if (t->kind != 'v' || t->type != t->coltype || size == 0 || t->fn != equality_fn(t->coltype))
+		return false;
+	if (strlen(t->hex) != (size_t) size * 2 || hex_decode(t->hex, size * 2, (char *) bytes) != size)
+		return false;
+	*hash = hash_bytes(bytes, size);
+	return true;
+}
+
+static ByRel *
+byrel_for(State *st, Oid relid)
+{
+	bool		found;
+	ByRel	   *br = hash_search(st->byrel, &relid, HASH_ENTER, &found);
+
+	if (!found)
+	{
+		dlist_init(&br->watchers);
+		dlist_init(&br->scan);
+		br->nindexed = 0;
+		br->groups = NIL;
+		br->nkeyed = 0;
+		br->nkeyatts = 0;
+		br->keysend_ready = false;
+	}
+	return br;
+}
+
+static void
+add_entry(State *st, Watcher *w, HTAB *table, const void *key)
+{
+	bool		found;
+	Bucket	   *b = hash_search(table, key, HASH_ENTER, &found);
+	Entry	   *e = MemoryContextAllocZero(w->sub->cxt, sizeof(Entry));
+	MemoryContext old;
+
+	if (!found)
+		dlist_init(&b->entries);
+	e->w = w;
+	e->table = table;
+	memcpy(e->key, key, table == st->by_value ? sizeof(ValueKey) : sizeof(KeyKey));
+	dlist_push_tail(&b->entries, &e->node);
+	old = MemoryContextSwitchTo(w->sub->cxt);
+	w->entries = lappend(w->entries, e);
+	MemoryContextSwitchTo(old);
+}
+
+static bool
+same_key_columns(ByRel *br, DRel *rel)
+{
+	return br->nkeyatts == rel->nkeyatts &&
+		memcmp(br->keyatts, rel->keyatts, sizeof(AttrNumber) * rel->nkeyatts) == 0 &&
+		memcmp(br->keytypes, rel->keytypes, sizeof(Oid) * rel->nkeyatts) == 0;
+}
+
+/* Puts a read set keyed by row in the indexes, when every one of its ranges can be; false when not. */
+static bool
+index_watcher(State *st, ByRel *br, Watcher *w)
+{
+	DRel	   *rel = w->rel;
+	int			nranges = list_length(rel->ranges);
+	DTerm	  **chosen;
+	uint32	   *hashes;
+	ListCell   *lc;
+	int			i = 0;
+	MemoryContext old;
+
+	if (rel->coarse || rel->mode != 'K' || rel->keys == NULL)
+		return false;
+	if (br->nkeyed > 0 && !same_key_columns(br, rel))
+		return false;
+	chosen = palloc(sizeof(DTerm *) * Max(nranges, 1));
+	hashes = palloc(sizeof(uint32) * Max(nranges, 1));
+	foreach(lc, rel->ranges)
+	{
+		DRange	   *range = lfirst(lc);
+		int			j;
+
+		chosen[i] = NULL;
+		for (j = 0; j < range->nterms && chosen[i] == NULL; j++)
+			if (index_term(&range->terms[j], &hashes[i]))
+				chosen[i] = &range->terms[j];
+		if (chosen[i] == NULL)
 		{
-			DRel	   *rel = lfirst(lc);
-			bool		found;
-			ByRel	   *br = hash_search(st->byrel, &rel->relid, HASH_ENTER, &found);
-			Watcher    *w = palloc(sizeof(Watcher));
-
-			if (!found)
-				br->watchers = NIL;
-			w->sub = sub;
-			w->rel = rel;
-			br->watchers = lappend(br->watchers, w);
+			pfree(chosen);
+			pfree(hashes);
+			return false;
 		}
-		foreach(lc, sub->depends)
+		i++;
+	}
+	if (br->nkeyed++ == 0)
+	{
+		br->nkeyatts = rel->nkeyatts;
+		memcpy(br->keyatts, rel->keyatts, sizeof(AttrNumber) * rel->nkeyatts);
+		memcpy(br->keytypes, rel->keytypes, sizeof(Oid) * rel->nkeyatts);
+		br->keysend_ready = false;
+	}
+	for (i = 0; i < nranges; i++)
+	{
+		ValueKey	vk;
+		ValueGroup *g = NULL;
+
+		memset(&vk, 0, sizeof(vk));
+		vk.relid = br->relid;
+		vk.coltype = chosen[i]->coltype;
+		vk.att = chosen[i]->att;
+		vk.hash = hashes[i];
+		add_entry(st, w, st->by_value, &vk);
+		foreach(lc, br->groups)
 		{
-			Oid			relid = lfirst_oid(lc);
-			bool		found;
-			ByRel	   *br = hash_search(st->byrel, &relid, HASH_ENTER, &found);
-			Watcher    *w = palloc(sizeof(Watcher));
+			ValueGroup *c = lfirst(lc);
 
-			if (!found)
-				br->watchers = NIL;
-			w->sub = sub;
-			w->rel = NULL;
-			br->watchers = lappend(br->watchers, w);
+			if (c->att == chosen[i]->att && c->coltype == chosen[i]->coltype)
+				g = c;
 		}
+		if (g == NULL)
+		{
+			g = MemoryContextAllocZero(st->cxt, sizeof(ValueGroup));
+			g->att = chosen[i]->att;
+			g->coltype = chosen[i]->coltype;
+			old = MemoryContextSwitchTo(st->cxt);
+			br->groups = lappend(br->groups, g);
+			MemoryContextSwitchTo(old);
+		}
+		g->refs++;
+		old = MemoryContextSwitchTo(w->sub->cxt);
+		w->groups = lappend(w->groups, g);
 		MemoryContextSwitchTo(old);
 	}
+	{
+		HASH_SEQ_STATUS seq;
+		DKey	   *k;
+
+		hash_seq_init(&seq, rel->keys);
+		while ((k = hash_seq_search(&seq)) != NULL)
+		{
+			KeyKey		kk;
+
+			memset(&kk, 0, sizeof(kk));
+			kk.relid = br->relid;
+			kk.hash = hash_bytes_extended((const unsigned char *) k->key, strlen(k->key), 0);
+			add_entry(st, w, st->by_key, &kk);
+		}
+	}
+	pfree(chosen);
+	pfree(hashes);
+	return true;
+}
+
+static void
+add_watcher(State *st, DSub *sub, Oid relid, DRel *rel)
+{
+	Watcher    *w = MemoryContextAllocZero(sub->cxt, sizeof(Watcher));
+	ByRel	   *br = byrel_for(st, relid);
+	MemoryContext old = MemoryContextSwitchTo(sub->cxt);
+
+	w->sub = sub;
+	w->rel = rel;
+	w->br = br;
+	dlist_push_tail(&br->watchers, &w->node);
+	sub->watchers = lappend(sub->watchers, w);
+	MemoryContextSwitchTo(old);
+	if (rel == NULL)
+		return;
+	if (index_watcher(st, br, w))
+	{
+		w->indexed = true;
+		br->nindexed++;
+	}
+	else
+	{
+		dlist_push_tail(&br->scan, &w->scan_node);
+		w->scanned = true;
+	}
+}
+
+/* Puts a read set in the index by relation: a registration costs its own entries, not the others'. */
+static void
+index_sub(State *st, DSub *sub)
+{
+	ListCell   *lc;
+
+	if (sub->all)
+	{
+		dlist_push_tail(&st->all, &sub->all_node);
+		sub->indexed_all = true;
+	}
+	foreach(lc, sub->rels)
+		add_watcher(st, sub, ((DRel *) lfirst(lc))->relid, lfirst(lc));
+	foreach(lc, sub->depends)
+		add_watcher(st, sub, lfirst_oid(lc), NULL);
+}
+
+static void
+unindex_sub(State *st, DSub *sub)
+{
+	ListCell   *lc;
+
+	if (sub->indexed_all)
+		dlist_delete(&sub->all_node);
+	sub->indexed_all = false;
+	foreach(lc, sub->watchers)
+	{
+		Watcher    *w = lfirst(lc);
+		ListCell   *ec;
+
+		dlist_delete(&w->node);
+		if (w->scanned)
+			dlist_delete(&w->scan_node);
+		if (w->indexed)
+		{
+			w->br->nindexed--;
+			w->br->nkeyed--;
+		}
+		foreach(ec, w->entries)
+		{
+			Entry	   *e = lfirst(ec);
+			Bucket	   *b;
+
+			dlist_delete(&e->node);
+			b = hash_search(e->table, e->key, HASH_FIND, NULL);
+			if (b && dlist_is_empty(&b->entries))
+				hash_search(e->table, e->key, HASH_REMOVE, NULL);
+		}
+		foreach(ec, w->groups)
+		{
+			ValueGroup *g = lfirst(ec);
+
+			if (--g->refs == 0)
+			{
+				w->br->groups = list_delete_ptr(w->br->groups, g);
+				pfree(g);
+			}
+		}
+	}
+	sub->watchers = NIL;
 }
 
 static void
@@ -231,6 +598,7 @@ drop_sub(State *st, int64 id)
 
 	if (e == NULL)
 		return;
+	unindex_sub(st, e->sub);
 	MemoryContextDelete(e->sub->cxt);
 	hash_search(st->subs, &id, HASH_REMOVE, NULL);
 }
@@ -289,14 +657,23 @@ typedef struct Snap
 	List	   *xip;
 } Snap;
 
+/* TransactionIdPrecedes, inline for the normal xids a scan of recent commits compares by the thousand. */
+static inline bool
+xid_precedes(TransactionId a, TransactionId b)
+{
+	if (!TransactionIdIsNormal(a) || !TransactionIdIsNormal(b))
+		return TransactionIdPrecedes(a, b);
+	return (int32) (a - b) < 0;
+}
+
 static bool
 snap_shows(Snap *s, TransactionId xid)
 {
 	ListCell   *lc;
 
-	if (TransactionIdPrecedes(xid, s->xmin))
+	if (xid_precedes(xid, s->xmin))
 		return true;
-	if (!TransactionIdPrecedes(xid, s->xmax))
+	if (!xid_precedes(xid, s->xmax))
 		return false;
 	foreach(lc, s->xip)
 		if ((TransactionId) lfirst_oid(lc) == xid)
@@ -571,10 +948,10 @@ apply_message(LogicalDecodingContext *ctx, State *st, const char *message, Size 
 		MemoryContextSwitchTo(old);
 		e = hash_search(st->subs, &id, HASH_ENTER, NULL);
 		e->sub = sub;
+		index_sub(st, sub);
 		if (snap.present)
 			report_recent(ctx, st, sub, &snap);
 	}
-	rebuild_index(st);
 }
 
 /* Whether values of a type can be read back from their binary form. */
@@ -619,7 +996,7 @@ kyber_decoder_set(LogicalDecodingContext *ctx, int64 id, const char *readset, Si
 	MemoryContextSwitchTo(old);
 	e = hash_search(st->subs, &id, HASH_ENTER, NULL);
 	e->sub = sub;
-	rebuild_index(st);
+	index_sub(st, sub);
 	if (snap.present)
 	{
 		ctx->accept_writes = true;
@@ -634,7 +1011,6 @@ kyber_decoder_drop(LogicalDecodingContext *ctx, int64 id)
 	State	   *st = ctx->output_plugin_private;
 
 	drop_sub(st, id);
-	rebuild_index(st);
 }
 
 /* A term's value, read at first use, inside a replayed transaction, where the catalog can be read. */
@@ -736,96 +1112,163 @@ in_some_range(DRel *rel, Datum *values, bool *nulls, TupleDesc desc, MemoryConte
 	return false;
 }
 
-static bool
-key_known(State *st, DRel *rel, Datum *values, bool *nulls, TupleDesc desc)
+/*
+ * What one change says, worked out once for every read set it is checked against: its rows,
+ * deformed when first needed, and its row key for one set of key columns, with the key's hash.
+ */
+typedef struct ChangeView
 {
+	Relation	relation;
+	TupleDesc	desc;
+	HeapTuple	newt;
+	HeapTuple	oldt;
+	bool		insert;
+	Datum	   *newv;
+	bool	   *newn;
+	Datum	   *oldv;
+	bool	   *oldn;
+	/* the key in st->key, for these columns and types; or `unusable`: it cannot be compared */
+	bool		key_done;
+	int			nkeyatts;
+	AttrNumber	keyatts[INDEX_MAX_KEYS];
+	Oid			keytypes[INDEX_MAX_KEYS];
+	bool		unusable;
+	uint32		key_hash;		/* as a read set's key table hashes it */
+	uint64		key_hash64;		/* as the index by key does */
+} ChangeView;
+
+/* A row of the change, deformed once. */
+static void
+view_row(ChangeView *v, bool old, Datum **values, bool **nulls)
+{
+	Datum	  **vp = old ? &v->oldv : &v->newv;
+	bool	  **np = old ? &v->oldn : &v->newn;
+
+	if (*vp == NULL)
+	{
+		*vp = palloc(sizeof(Datum) * v->desc->natts);
+		*np = palloc(sizeof(bool) * v->desc->natts);
+		heap_deform_tuple(old ? v->oldt : v->newt, v->desc, *vp, *np);
+	}
+	*values = *vp;
+	*nulls = *np;
+}
+
+/* The change's row key on these columns, as keyed read sets keep them, into st->key: false when it cannot be compared. */
+static bool
+compute_key(State *st, ChangeView *v, int n, const AttrNumber *atts, const Oid *types, Oid *send, bool *send_ready)
+{
+	TupleDesc	desc = v->desc;
+	Datum	   *values;
+	bool	   *nulls;
 	int			i;
 
-	for (i = 0; i < rel->nkeyatts; i++)
+	for (i = 0; i < n; i++)
 	{
-		AttrNumber	att = rel->keyatts[i];
 		Form_pg_attribute a;
 
-		if (att < 1 || att > desc->natts)
-			return true;
-		a = TupleDescAttr(desc, att - 1);
+		if (atts[i] < 1 || atts[i] > desc->natts)
+			return false;
+		a = TupleDescAttr(desc, atts[i] - 1);
 		/* A key column whose type changed: the keys cannot be compared, so it matches. */
-		if (a->attisdropped || a->atttypid != rel->keytypes[i])
-			return true;
+		if (a->attisdropped || a->atttypid != types[i])
+			return false;
 	}
-	if (!rel->keysend_ready)
+	if (!*send_ready)
 	{
-		for (i = 0; i < rel->nkeyatts; i++)
+		for (i = 0; i < n; i++)
 		{
 			bool		varlena;
 
-			if (!has_receive(rel->keytypes[i]))
-				return true;
-			getTypeBinaryOutputInfo(rel->keytypes[i], &rel->keysend[i], &varlena);
+			if (!has_receive(types[i]))
+				return false;
+			getTypeBinaryOutputInfo(types[i], &send[i], &varlena);
 		}
-		rel->keysend_ready = true;
+		*send_ready = true;
 	}
+	view_row(v, v->oldt != NULL, &values, &nulls);
 	resetStringInfo(st->key);
-	for (i = 0; i < rel->nkeyatts; i++)
+	for (i = 0; i < n; i++)
 	{
-		AttrNumber	att = rel->keyatts[i];
-		Datum		v;
+		AttrNumber	att = atts[i];
+		Datum		d;
 		bytea	   *b;
 		char	   *hex;
 		size_t		len;
 
 		if (nulls[att - 1])
-			return true;
-		v = values[att - 1];
-		if (TupleDescAttr(desc, att - 1)->attlen == -1 && VARATT_IS_EXTERNAL_ONDISK(DatumGetPointer(v)))
-			return true;
-		b = OidSendFunctionCall(rel->keysend[i], v);
+			return false;
+		d = values[att - 1];
+		if (TupleDescAttr(desc, att - 1)->attlen == -1 && VARATT_IS_EXTERNAL_ONDISK(DatumGetPointer(d)))
+			return false;
+		b = OidSendFunctionCall(send[i], d);
 		len = VARSIZE(b) - VARHDRSZ;
 		hex = palloc(len * 2 + 1);
 		hex[hex_encode(VARDATA(b), len, hex)] = '\0';
 		kyber_append_key_part(st->key, hex);
 	}
-	if (st->key->len >= KYBER_KEY_SIZE)
+	return st->key->len < KYBER_KEY_SIZE;
+}
+
+/* The change's row key on these columns, made once per change, in st->key with its hashes: false when it cannot be compared. */
+static bool
+view_key(State *st, ChangeView *v, int n, const AttrNumber *atts, const Oid *types, Oid *send, bool *send_ready)
+{
+	if (!v->key_done || v->nkeyatts != n ||
+		memcmp(v->keyatts, atts, sizeof(AttrNumber) * n) != 0 ||
+		memcmp(v->keytypes, types, sizeof(Oid) * n) != 0)
+	{
+		v->key_done = true;
+		v->nkeyatts = n;
+		memcpy(v->keyatts, atts, sizeof(AttrNumber) * n);
+		memcpy(v->keytypes, types, sizeof(Oid) * n);
+		v->unusable = !compute_key(st, v, n, atts, types, send, send_ready);
+		if (!v->unusable)
+		{
+			/* As every read set's key table hashes it (HASH_STRINGS), and as the index by key does. */
+			v->key_hash = string_hash(st->key->data, sizeof(DKey));
+			v->key_hash64 = hash_bytes_extended((const unsigned char *) st->key->data, st->key->len, 0);
+		}
+	}
+	return !v->unusable;
+}
+
+/* Whether the change's row key is one a keyed read set's scans returned. */
+static bool
+key_known(State *st, ChangeView *v, DRel *rel)
+{
+	if (!view_key(st, v, rel->nkeyatts, rel->keyatts, rel->keytypes, rel->keysend, &rel->keysend_ready))
 		return true;
-	return hash_search(rel->keys, st->key->data, HASH_FIND, NULL) != NULL;
+	return hash_search_with_hash_value(rel->keys, st->key->data, v->key_hash, HASH_FIND, NULL) != NULL;
 }
 
 static bool
-reaches(State *st, DRel *rel, Relation relation, ReorderBufferChange *change)
+reaches(State *st, DRel *rel, ChangeView *v)
 {
-	TupleDesc	desc = RelationGetDescr(relation);
-	HeapTuple	newt = CHANGE_NEW(change);
-	HeapTuple	oldt = CHANGE_OLD(change);
 	Datum	   *values;
 	bool	   *nulls;
 	MemoryContext cxt = GetMemoryChunkContext(rel);
 
 	if (rel->coarse)
 		return true;
-	if (newt == NULL && oldt == NULL)
+	if (v->newt == NULL && v->oldt == NULL)
 		return true;
-	values = palloc(sizeof(Datum) * desc->natts);
-	nulls = palloc(sizeof(bool) * desc->natts);
-	if (newt)
+	if (v->newt)
 	{
-		heap_deform_tuple(newt, desc, values, nulls);
-		if (in_some_range(rel, values, nulls, desc, cxt))
+		view_row(v, false, &values, &nulls);
+		if (in_some_range(rel, values, nulls, v->desc, cxt))
 			return true;
 	}
-	if (oldt && rel->mode == 'F')
+	if (v->oldt && rel->mode == 'F')
 	{
-		heap_deform_tuple(oldt, desc, values, nulls);
-		if (in_some_range(rel, values, nulls, desc, cxt))
+		view_row(v, true, &values, &nulls);
+		if (in_some_range(rel, values, nulls, v->desc, cxt))
 			return true;
 	}
-	if (rel->mode == 'K')
-	{
-		heap_deform_tuple(oldt ? oldt : newt, desc, values, nulls);
-		if (key_known(st, rel, values, nulls, desc))
-			return true;
-	}
+	if (rel->mode == 'K' && key_known(st, v, rel))
+		return true;
 	/* Old rows that were whole when captured are keys-only since: nothing says where the row was. */
-	if (rel->mode == 'F' && relation->rd_rel->relreplident != REPLICA_IDENTITY_FULL && change->action != REORDER_BUFFER_CHANGE_INSERT)
+	if (rel->mode == 'F' && v->relation->rd_rel->relreplident != REPLICA_IDENTITY_FULL && !v->insert)
 		return true;
 	return false;
 }
@@ -867,12 +1310,12 @@ apply_invalidations(State *st)
 		{
 			Oid			relid = lfirst_oid(lc);
 			ByRel	   *br = hash_search(st->byrel, &relid, HASH_FIND, NULL);
-			ListCell   *wc;
+			dlist_iter	iter;
 
 			if (br == NULL)
 				continue;
-			foreach(wc, br->watchers)
-				hit(st, ((Watcher *) lfirst(wc))->sub);
+			dlist_foreach(iter, &br->watchers)
+				hit(st, dlist_container(Watcher, node, iter.cur)->sub);
 		}
 	list_free(st->invalidated);
 	st->invalidated = NIL;
@@ -907,7 +1350,6 @@ kyber_startup(LogicalDecodingContext *ctx, OutputPluginOptions *opt, bool is_ini
 	HASHCTL		ctl;
 
 	st->cxt = AllocSetContextCreate(ctx->context, "pgkyber registry", ALLOCSET_DEFAULT_SIZES);
-	st->index_cxt = AllocSetContextCreate(ctx->context, "pgkyber index", ALLOCSET_DEFAULT_SIZES);
 	st->change_cxt = AllocSetContextCreate(ctx->context, "pgkyber change", ALLOCSET_DEFAULT_SIZES);
 	st->txn_cxt = AllocSetContextCreate(ctx->context, "pgkyber transaction", ALLOCSET_SMALL_SIZES);
 	ctl.keysize = sizeof(int64);
@@ -918,7 +1360,16 @@ kyber_startup(LogicalDecodingContext *ctx, OutputPluginOptions *opt, bool is_ini
 	st->slot = pstrdup(NameStr(MyReplicationSlot->data.name));
 	st->key = makeStringInfo();
 	st->recent = MemoryContextAllocZero(st->cxt, sizeof(Recent) * RECENT);
-	rebuild_index(st);
+	ctl.keysize = sizeof(Oid);
+	ctl.entrysize = sizeof(ByRel);
+	ctl.hcxt = st->cxt;
+	st->byrel = hash_create("pgkyber watchers", 64, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+	ctl.keysize = sizeof(ValueKey);
+	ctl.entrysize = sizeof(Bucket);
+	st->by_value = hash_create("pgkyber index by value", 1024, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+	ctl.keysize = sizeof(KeyKey);
+	st->by_key = hash_create("pgkyber index by key", 1024, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+	dlist_init(&st->all);
 	ctx->output_plugin_private = st;
 	opt->output_type = OUTPUT_PLUGIN_TEXTUAL_OUTPUT;
 	opt->receive_rewrites = false;
@@ -948,30 +1399,117 @@ kyber_begin(LogicalDecodingContext *ctx, ReorderBufferTXN *txn)
 	st->nrels = 0;
 }
 
+/* Checks a read set against the change, once per change. */
+static void
+check(State *st, Watcher *w, ChangeView *v)
+{
+	if (w->rel == NULL || w->sub->hit_xid == st->xid || w->checked == st->stamp)
+		return;
+	w->checked = st->stamp;
+	if (reaches(st, w->rel, v))
+		hit(st, w->sub);
+}
+
+/* Checks the read sets in a bucket of an index. */
+static void
+check_bucket(State *st, HTAB *table, const void *key, ChangeView *v)
+{
+	Bucket	   *b = hash_search(table, key, HASH_FIND, NULL);
+	dlist_iter	iter;
+
+	if (b == NULL)
+		return;
+	dlist_foreach(iter, &b->entries)
+		check(st, dlist_container(Entry, node, iter.cur)->w, v);
+}
+
 static void
 kyber_change(LogicalDecodingContext *ctx, ReorderBufferTXN *txn, Relation relation, ReorderBufferChange *change)
 {
 	State	   *st = ctx->output_plugin_private;
 	Oid			relid = RelationGetRelid(relation);
 	ByRel	   *br;
-	ListCell   *lc;
+	dlist_iter	iter;
 	MemoryContext old;
+	ChangeView	view = {0};
 
 	note_written(st, relid);
-	foreach(lc, st->all)
-		hit(st, lfirst(lc));
+	dlist_foreach(iter, &st->all)
+		hit(st, dlist_container(DSub, all_node, iter.cur));
 	br = hash_search(st->byrel, &relid, HASH_FIND, NULL);
 	if (br == NULL)
 		return;
+	view.relation = relation;
+	view.desc = RelationGetDescr(relation);
+	view.newt = CHANGE_NEW(change);
+	view.oldt = CHANGE_OLD(change);
+	view.insert = change->action == REORDER_BUFFER_CHANGE_INSERT;
+	st->stamp++;
 	old = MemoryContextSwitchTo(st->change_cxt);
-	foreach(lc, br->watchers)
+	dlist_foreach(iter, &br->scan)
+		check(st, dlist_container(Watcher, scan_node, iter.cur), &view);
+	if (br->nindexed > 0)
 	{
-		Watcher    *w = lfirst(lc);
+		/* A change the indexes cannot place is checked against every indexed read set. */
+		bool		every = view.newt == NULL && view.oldt == NULL;
+		ListCell   *lc;
 
-		if (w->rel == NULL || w->sub->hit_xid == st->xid)
-			continue;
-		if (reaches(st, w->rel, relation, change))
-			hit(st, w->sub);
+		if (!every && view.newt)
+		{
+			Datum	   *values;
+			bool	   *nulls;
+
+			view_row(&view, false, &values, &nulls);
+			foreach(lc, br->groups)
+			{
+				ValueGroup *g = lfirst(lc);
+				Form_pg_attribute a;
+				unsigned char bytes[16];
+				ValueKey	vk;
+
+				if (g->att < 1 || g->att > view.desc->natts)
+				{
+					every = true;
+					break;
+				}
+				a = TupleDescAttr(view.desc, g->att - 1);
+				if (a->attisdropped || a->atttypid != g->coltype)
+				{
+					every = true;
+					break;
+				}
+				if (nulls[g->att - 1])
+					continue;
+				memset(&vk, 0, sizeof(vk));
+				vk.relid = relid;
+				vk.coltype = g->coltype;
+				vk.att = g->att;
+				vk.hash = hash_bytes(bytes, binary_form(g->coltype, values[g->att - 1], bytes));
+				check_bucket(st, st->by_value, &vk, &view);
+			}
+		}
+		if (!every && br->nkeyed > 0)
+		{
+			KeyKey		kk;
+
+			if (!view_key(st, &view, br->nkeyatts, br->keyatts, br->keytypes, br->keysend, &br->keysend_ready))
+				every = true;
+			else
+			{
+				memset(&kk, 0, sizeof(kk));
+				kk.relid = relid;
+				kk.hash = view.key_hash64;
+				check_bucket(st, st->by_key, &kk, &view);
+			}
+		}
+		if (every)
+			dlist_foreach(iter, &br->watchers)
+			{
+				Watcher    *w = dlist_container(Watcher, node, iter.cur);
+
+				if (w->indexed)
+					check(st, w, &view);
+			}
 	}
 	MemoryContextSwitchTo(old);
 	MemoryContextReset(st->change_cxt);
@@ -982,10 +1520,10 @@ kyber_truncate(LogicalDecodingContext *ctx, ReorderBufferTXN *txn, int nrelation
 {
 	State	   *st = ctx->output_plugin_private;
 	int			i;
-	ListCell   *lc;
+	dlist_iter	iter;
 
-	foreach(lc, st->all)
-		hit(st, lfirst(lc));
+	dlist_foreach(iter, &st->all)
+		hit(st, dlist_container(DSub, all_node, iter.cur));
 	for (i = 0; i < nrelations; i++)
 	{
 		Oid			relid = RelationGetRelid(relations[i]);
@@ -994,8 +1532,8 @@ kyber_truncate(LogicalDecodingContext *ctx, ReorderBufferTXN *txn, int nrelation
 		note_written(st, relid);
 		if (br == NULL)
 			continue;
-		foreach(lc, br->watchers)
-			hit(st, ((Watcher *) lfirst(lc))->sub);
+		dlist_foreach(iter, &br->watchers)
+			hit(st, dlist_container(Watcher, node, iter.cur)->sub);
 	}
 }
 

@@ -61,6 +61,19 @@ A row in a range that no scan returned failed the scan's other conditions, so ch
 
 DDL changes results without changing rows: a partition attached with rows in it, a column added with a default, a view replaced, a column retyped. The observer records every relation each plan depends on (`relationOids`: partitioned parents and views included). The plugin learns of DDL through the relation cache invalidations that decoding replays with the DDL's transaction, and reaches every query that depends on the relation. A term or key whose column changed type since the capture counts as a match rather than being compared.
 
+## Matching at scale
+
+The plugin keeps every registered read set in an index by relation, updated as each is registered and dropped. A read set keyed by row, whose every range has an equality on a column of `bool`, `int2`, `int4`, `int8`, `oid`, `date`, `timestamp`, `timestamptz` or `uuid` (`room = $1`, `owner_id = $1`), is also put in two indexes: by the value of that equality, and by each row key its scans returned. A change looks up its new row's values and its row key there, and checks only those read sets and the relation's others (whole-table scans, ranges without such an equality, `text` keys, `REPLICA IDENTITY FULL`) one by one. Each candidate is still checked whole, so a hash that collides costs a check, never a miss; a change the indexes cannot place (a column retyped since the capture, an unchanged TOASTed value, a key that cannot be made) is checked against every read set on the relation. These types' binary forms are equal exactly when their values are, and no session setting changes them, which is why `text` is not among them: its binary form follows the client's encoding.
+
+Measured inside the server on Postgres 18 (`kybersql/bench/scale.ts`), N live queries on the rows of one owner each, 300 single-row updates:
+
+| Live queries | Worker CPU per write | Commit to reflected, median | Subscribing them all |
+| --- | --- | --- | --- |
+| 1,000 | 0.9 ms | 11.6 ms | 0.1 s |
+| 10,000 | 1.3 ms | 12.0 ms | 1.1 s |
+
+Before the index, the same 10,000 cost 6.7 ms of worker CPU per write and 5.2 s to subscribe: every change was checked against every read set on its table, and every registration rebuilt the index. The median latency is mostly the worker's 10 ms wait between looks at the WAL.
+
 ## Refused, with the reason
 
 A live query that reads something no commit can report ends with a `LiveError` naming it. That covers:
