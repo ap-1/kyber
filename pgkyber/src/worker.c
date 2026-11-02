@@ -843,6 +843,8 @@ flush_ptr(void)
 #endif
 }
 
+static void decoding(bool on);
+
 static void
 start_decoding(void)
 {
@@ -873,6 +875,25 @@ start_decoding(void)
 								 worker_prepare_write, worker_write, NULL);
 	MemoryContextSwitchTo(old);
 	XLogBeginRead(dctx->reader, MyReplicationSlot->data.restart_lsn);
+	decoding(false);
+}
+
+/*
+ * Whether this process says it is decoding. A decoding process is left out of every other
+ * backend's snapshot, its own transactions included (PROC_IN_LOGICAL_DECODING); a backend that
+ * met a row this worker was writing would take it for a row of an aborted transaction, mark it so,
+ * and the row would be lost, to the worker too. So the worker says it decodes only while it does.
+ */
+static void
+decoding(bool on)
+{
+	LWLockAcquire(ProcArrayLock, LW_EXCLUSIVE);
+	if (on)
+		MyProc->statusFlags |= PROC_IN_LOGICAL_DECODING;
+	else
+		MyProc->statusFlags &= ~PROC_IN_LOGICAL_DECODING;
+	ProcGlobal->statusFlags[MyProc->pgxactoff] = MyProc->statusFlags;
+	LWLockRelease(ProcArrayLock);
 }
 
 /* Decodes the WAL flushed so far: each commit reaches the queries it touches. */
@@ -881,6 +902,7 @@ decode_available(void)
 {
 	XLogRecPtr	end = flush_ptr();
 
+	decoding(true);
 
 	while (dctx->reader->EndRecPtr < end)
 	{
@@ -898,6 +920,7 @@ decode_available(void)
 		LogicalConfirmReceivedLocation(dctx->reader->EndRecPtr);
 		confirmed = dctx->reader->EndRecPtr;
 	}
+	decoding(false);
 }
 
 static char **
