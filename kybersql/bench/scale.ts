@@ -1,6 +1,6 @@
 // How live queries inside the server scale with their number: N live queries, each on the rows of
 // one owner, then single-row updates, each timed from its commit until the query it changed reflects
-// it (awaitTxId). KYBER_BENCH_PG names a database with pgkyber created and preloaded;
+// it (awaitTxId). KYBER_BENCH_PG names a database with kyber created and preloaded;
 // KYBER_BENCH_N the number of live queries (1000), KYBER_BENCH_WRITES the updates (200).
 import { execFileSync } from "node:child_process";
 import { Postgres } from "../src/index.ts";

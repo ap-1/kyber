@@ -45,7 +45,7 @@ await live.close();                                // or break out of the loop, 
 
 A result that is a list gets row events, each index into the list as the events before it left it: `added` (`index`, `row`), `removed` (`index`, `row`), `changed` (`from`, `index`, `row`, `previous`), a row that changed in place or moved. Rows are matched by `key` when given, else by their whole content, so an unkeyed row that changes is removed and added. Any other result (an object, `null`, a count) gets `snapshot` and `changed` with its `value`. Each batch names the transactions it is the first to show (`txids`, as `pg_current_xact_id()::text` prints them).
 
-Live queries need the [pgkyber](../pgkyber/README.md) extension in the database; without it, one refuses to start and says what to install. Where it reruns, set with `live: { mode }`; `auto`, the default, picks `server` where the extension is preloaded, else `client`:
+Live queries need the [kyber](../extension/README.md) extension in the database; without it, one refuses to start and says what to install. Where it reruns, set with `live: { mode }`; `auto`, the default, picks `server` where the extension is preloaded, else `client`:
 
 - `server`: the extension's worker reruns each live query inside Postgres and sends only the edits of each changed result. The client opens no replication connection: one `kyber.subscribe` per query, and one connection waiting in `kyber.next`.
 - `client`: the server matches each commit against the ranges and rows the query read, and the client reruns the query when one reaches it. Each client holds one replication connection, on a temporary slot that ends with it, opened at the first live query and closed after the last; it needs `wal_level = logical` and a role with `REPLICATION`. `live: { url }` sends it somewhere else than the queries, such as a direct URL when the queries go through a pooler, which does not carry replication.
@@ -63,8 +63,8 @@ A live query refuses what no commit can report, with the reason: the clock (`now
 ## Tests
 
 ```sh
-KYBER_PRELOAD=1 ../scripts/cluster.sh start /opt/homebrew/opt/postgresql@18/bin 56410        # pgkyber installed for that Postgres first
-psql -h 127.0.0.1 -p 56410 -U postgres -c "create extension pgkyber"
+KYBER_PRELOAD=1 ../scripts/cluster.sh start /opt/homebrew/opt/postgresql@18/bin 56410        # kyber installed for that Postgres first
+psql -h 127.0.0.1 -p 56410 -U postgres -c "create extension kyber"
 KYBER_TEST_PG=postgres://postgres@127.0.0.1:56410/postgres nub run test                    # the driver, and live queries in each mode the database allows
 KYBER_ORACLE=20 KYBER_TEST_PG=… nub run test                                                # and the oracle, 20 rounds
 node bench/bytes.ts                                                                         # what each mode sends (KYBER_BENCH_PG, KYBER_BENCH_WIDTH)

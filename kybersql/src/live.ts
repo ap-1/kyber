@@ -1,11 +1,11 @@
 // Live queries. A live query is its statement's result, read again after every commit that can
 // change it and compared with the last one, so every state it delivers is one Postgres returned.
 //
-// Live queries need the pgkyber extension, and run in one of two places:
+// Live queries need the kyber extension, and run in one of two places:
 //
-// - Inside the server (`server`), where pgkyber is preloaded: its worker reruns each query and
+// - Inside the server (`server`), where kyber is preloaded: its worker reruns each query and
 //   sends the edits of each changed result (the Server class below).
-// - In the client (`client`), where the extension is created: pgkyber's observer records the index
+// - In the client (`client`), where the extension is created: kyber's observer records the index
 //   ranges and row keys each run read (the read half), its output plugin matches every committed
 //   change against them on a replication stream of this client's (the write half,
 //   replication.ts), and the driver reruns a query in a REPEATABLE READ transaction when a commit
@@ -429,21 +429,21 @@ export class LiveManager {
   #server: Server | undefined;
 
   /**
-   * Where this client's live queries rerun: inside the server where pgkyber is preloaded, else in
-   * the client over a replication stream pgkyber's plugin filters. Without the extension, nowhere.
+   * Where this client's live queries rerun: inside the server where kyber is preloaded, else in
+   * the client over a replication stream kyber's plugin filters. Without the extension, nowhere.
    */
   #mode(): Promise<"server" | "client"> {
     this.#resolvedMode ??= (async () => {
       const wanted = this.#settings.mode ?? "auto";
       const c = await this.#pool.shared();
-      const installed = (await c.query("select 1 from pg_extension where extname = 'pgkyber'")).rows.length > 0;
+      const installed = (await c.query("select 1 from pg_extension where extname = 'kyber'")).rows.length > 0;
       if (!installed)
         throw new LiveError(
-          "Live queries need the pgkyber extension, which this database does not have: install it on the server, then CREATE EXTENSION pgkyber. Preloaded too (shared_preload_libraries = 'pgkyber'), it reruns them inside Postgres.",
+          "Live queries need the kyber extension, which this database does not have: install it on the server, then CREATE EXTENSION kyber. Preloaded too (shared_preload_libraries = 'kyber'), it reruns them inside Postgres.",
         );
       const preloaded = wanted !== "client" && (await c.query("select kyber.server()")).rows[0]![0] !== null;
       if (wanted === "server" && !preloaded)
-        throw new LiveError("Live queries inside the server need the pgkyber extension preloaded: shared_preload_libraries = 'pgkyber', and a restart");
+        throw new LiveError("Live queries inside the server need the kyber extension preloaded: shared_preload_libraries = 'kyber', and a restart");
       const mode = preloaded ? "server" : "client";
       if (mode === "server")
         this.#server = new Server(
@@ -510,7 +510,7 @@ export class LiveManager {
         lost: (e) => this.#onLost(feed, e),
         refused: (id, reason) => {
           const sub = this.#subs.get(id);
-          if (sub) this.#fail(sub, new LiveError(`pgkyber refused the live query's read set: ${reason}`));
+          if (sub) this.#fail(sub, new LiveError(`kyber refused the live query's read set: ${reason}`));
         },
       });
       try {
@@ -519,18 +519,18 @@ export class LiveManager {
         const hint = (e as { hint?: string }).hint;
         if (/output_plugin_libraries/.test(`${(e as Error).message} ${(e as { detail?: string }).detail ?? ""}`))
           throw new LiveError(
-            `The server does not let replication connections load pgkyber's output plugin. As a superuser: ALTER SYSTEM SET output_plugin_libraries = 'pgoutput', 'test_decoding', 'pgkyber'; SELECT pg_reload_conf(); (keeping any other library already listed)`,
+            `The server does not let replication connections load kyber's output plugin. As a superuser: ALTER SYSTEM SET output_plugin_libraries = 'pgoutput', 'test_decoding', 'kyber'; SELECT pg_reload_conf(); (keeping any other library already listed)`,
             { cause: e },
           );
         throw hint ? new LiveError(`${(e as Error).message} (${hint})`, { cause: e }) : e;
       }
-      // pgkyber takes read sets only from the stream's own role.
+      // kyber takes read sets only from the stream's own role.
       const c = await this.#pool.shared();
       const queries = (await c.query("select current_user")).rows[0]![0];
       if (queries !== feed.role) {
         await feed.stop();
         throw new LiveError(
-          `pgkyber registers a live query's read set on the replication stream only from the stream's own role: the stream signs in as "${feed.role}" and the queries as "${queries}". Use one role for both.`,
+          `kyber registers a live query's read set on the replication stream only from the stream's own role: the stream signs in as "${feed.role}" and the queries as "${queries}". Use one role for both.`,
         );
       }
       this.#feed = feed;
@@ -768,7 +768,7 @@ export class LiveManager {
    */
   async #capture<T>(c: Connection, feed: Feed, sub: Subscription<T>): Promise<Run> {
     const s = sub.statement;
-    // The read set text pgkyber's plugin reads (pgkyber/src/pgkyber.h): every table the first time,
+    // The read set text kyber's plugin reads (extension/src/kyber.h): every table the first time,
     // then each table the last run read, whole.
     const provisional = sub.started && sub.relids.size ? [...sub.relids].map((r) => `R ${r} C\n`).join("") : "A\n";
     const watch = c.query("select kyber.watch($1, $2, $3)", [feed.slot, String(sub.id), provisional]);
@@ -813,7 +813,7 @@ export class LiveManager {
 // ---------------------------------------------------------------------------------------------
 
 /**
- * Live queries rerun inside the server, by pgkyber's worker (shared_preload_libraries): each is one
+ * Live queries rerun inside the server, by kyber's worker (shared_preload_libraries): each is one
  * kyber.subscribe(), and one connection waits in kyber.next() for every result's edits, which are
  * applied to the rows the client holds. The client opens no replication stream.
  */

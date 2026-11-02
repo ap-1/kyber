@@ -1,7 +1,7 @@
-# pgkyber: live queries inside Postgres
+# kyber: live queries inside Postgres
 comment = 'Live queries: records what each query read, and matches every committed change against it'
 default_version = '0.1.0'
-module_pathname = '$libdir/pgkyber'
+module_pathname = '$libdir/kyber'
 schema = kyber
 relocatable = false
 trusted = false

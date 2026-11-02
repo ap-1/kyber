@@ -1,5 +1,5 @@
 /*
- * pgkyber: live queries inside Postgres.
+ * kyber: live queries inside Postgres.
  *
  * The observer (observer.c) records what a live query read as it runs: for each table, the index
  * ranges its scans covered and the keys of the rows they returned, or the whole table where a scan
@@ -19,7 +19,7 @@
 #include "varatt.h"
 #endif
 
-/* The prefix of every logical decoding message pgkyber writes. */
+/* The prefix of every logical decoding message kyber writes. */
 #define KYBER_MESSAGE_PREFIX "kyber"
 
 /* The longest row key, its columns' binary forms in hex: a longer one watches the table whole. */
@@ -44,7 +44,7 @@
  *                                    in hex, as kyber_append_key_part writes it
  */
 
-/* pgkyber.c */
+/* kyber.c */
 extern int kyber_max_result_rows;
 
 /* observer.c */

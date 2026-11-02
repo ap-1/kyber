@@ -1,4 +1,4 @@
-// pgkyber's precision, counted in the client's reruns: a write that falls outside every range a
+// kyber's precision, counted in the client's reruns: a write that falls outside every range a
 // live query scanned, and touches no row it returned, does not run the query again. Needs the
 // extension created in the test database.
 import assert from "node:assert/strict";
@@ -12,14 +12,14 @@ const { skip } = await liveModes(url);
 // while its first run watches every table, rerunning it at a moment no test here chose.
 const db = url ? Object.assign(new URL(url), { pathname: "/kyber_test_precision" }).href : "";
 
-describe("pgkyber's precision", { skip }, () => {
+describe("kyber's precision", { skip }, () => {
   const admin = new Postgres(url!, { max: 1 });
   const sql = new Postgres(db, { max: 6, live: { mode: "client" } });
 
   before(async () => {
     await admin.unsafe("drop database if exists kyber_test_precision with (force)");
     await admin.unsafe("create database kyber_test_precision");
-    await sql.unsafe("create extension pgkyber");
+    await sql.unsafe("create extension kyber");
     await sql.unsafe(`drop table if exists px_items, px_tags, px_full, px_nokey cascade`);
     await sql.unsafe(`create table px_items (id uuid primary key, owner text not null, at timestamptz not null, title text)`);
     await sql.unsafe(`create index on px_items (owner, at)`);
@@ -139,7 +139,7 @@ describe("pgkyber's precision", { skip }, () => {
     await live.close();
   });
 
-  test("a replication role other than the queries' is refused, since pgkyber takes read sets only from the stream's own role", async () => {
+  test("a replication role other than the queries' is refused, since kyber takes read sets only from the stream's own role", async () => {
     const port = new URL(url!).port;
     await sql.unsafe("alter role kyber_scram replication");
     const other = new Postgres(db, { live: { mode: "client", url: `postgres://kyber_scram:secret@127.0.0.1:${port}/kyber_test_precision` } });

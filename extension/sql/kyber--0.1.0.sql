@@ -1,5 +1,5 @@
--- pgkyber 0.1.0
-\echo Use "CREATE EXTENSION pgkyber" to load this file. \quit
+-- kyber 0.1.0
+\echo Use "CREATE EXTENSION kyber" to load this file. \quit
 
 -- Any role a live query runs as calls these: the functions check what they must themselves.
 GRANT USAGE ON SCHEMA kyber TO PUBLIC;
@@ -25,7 +25,7 @@ CREATE FUNCTION kyber.unwatch(slot text, sub text) RETURNS void
 CREATE FUNCTION kyber.version() RETURNS text
   AS 'MODULE_PATHNAME', 'kyber_version' LANGUAGE C IMMUTABLE;
 
--- Live queries rerun inside the server, with pgkyber in shared_preload_libraries (worker.c). The
+-- Live queries rerun inside the server, with kyber in shared_preload_libraries (worker.c). The
 -- tables are the worker's and its clients': unlogged, since nothing in them outlives the worker,
 -- and closed to everyone else (the functions reach them as their owner).
 CREATE UNLOGGED TABLE kyber.requests (id bigint NOT NULL, channel bigint NOT NULL, role oid NOT NULL, query text, params text[], settings text[], op text NOT NULL, owner oid NOT NULL, max_rows integer);
@@ -45,4 +45,4 @@ COMMENT ON FUNCTION kyber.next(bigint, bigint, integer, bigint, pg_lsn) IS 'The 
 
 CREATE FUNCTION kyber.server() RETURNS text
   AS 'MODULE_PATHNAME', 'kyber_server' LANGUAGE C VOLATILE;
-COMMENT ON FUNCTION kyber.server() IS 'Whether live queries can rerun inside this server (pgkyber preloaded), and its worker';
+COMMENT ON FUNCTION kyber.server() IS 'Whether live queries can rerun inside this server (kyber preloaded), and its worker';

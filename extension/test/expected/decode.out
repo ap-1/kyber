@@ -4,7 +4,7 @@ CREATE TABLE things (id int PRIMARY KEY, k int NOT NULL, v text);
 CREATE INDEX ON things (k);
 INSERT INTO things SELECT g, g % 10, 'v' FROM generate_series(1, 200) g;
 ANALYZE things;
-SELECT 'init' FROM pg_create_logical_replication_slot('kyber_regress', 'pgkyber');
+SELECT 'init' FROM pg_create_logical_replication_slot('kyber_regress', 'kyber');
  ?column? 
 ----------
  init
@@ -102,7 +102,7 @@ CREATE TABLE part1 PARTITION OF parent FOR VALUES FROM (0) TO (100);
 CREATE TABLE part2 (id int, k int);
 INSERT INTO part1 VALUES (1, 1);
 INSERT INTO part2 VALUES (150, 1);
-SELECT 'init' FROM pg_create_logical_replication_slot('kyber_regress2', 'pgkyber');
+SELECT 'init' FROM pg_create_logical_replication_slot('kyber_regress2', 'kyber');
  ?column? 
 ----------
  init

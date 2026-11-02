@@ -14,10 +14,10 @@ for await (const e of sql.live(listTodos, { owner: "ada" }, { key: (t) => t.id }
 Reylo's imports carry `~standard.query` from its next release; until then this example links a build of Reylo's source: run `nub run build` in `~/Documents/reylo/.frizz/worktrees/standard-query` first.
 
 ```sh
-make -C ../../pgkyber install PG_CONFIG=/opt/homebrew/opt/postgresql@18/bin/pg_config      # the extension live queries need
-KYBER_PRELOAD=1 ../../scripts/cluster.sh start /opt/homebrew/opt/postgresql@18/bin 56410   # a throwaway Postgres with logical decoding on, pgkyber preloaded
+make -C ../../extension install PG_CONFIG=/opt/homebrew/opt/postgresql@18/bin/pg_config      # the extension live queries need
+KYBER_PRELOAD=1 ../../scripts/cluster.sh start /opt/homebrew/opt/postgresql@18/bin 56410   # a throwaway Postgres with logical decoding on, kyber preloaded
 createdb -h 127.0.0.1 -p 56410 -U postgres kyber_example
-psql -h 127.0.0.1 -p 56410 -U postgres -d kyber_example -c "create extension pgkyber"
+psql -h 127.0.0.1 -p 56410 -U postgres -d kyber_example -c "create extension kyber"
 cp .env.example .env
 nub install
 nub run setup        # created todos
@@ -35,7 +35,7 @@ added at 0: Write the docs
 open: 2
 ```
 
-With `pgkyber` preloaded, the live queries rerun inside Postgres and only the rows that change reach the client; created but not preloaded, the client reruns a query when a commit reaches the ranges and rows it read. Without the extension, `sql.live` refuses to start, and `sql.query` runs as before.
+With `kyber` preloaded, the live queries rerun inside Postgres and only the rows that change reach the client; created but not preloaded, the client reruns a query when a commit reaches the ranges and rows it read. Without the extension, `sql.live` refuses to start, and `sql.query` runs as before.
 
 ## What is checked
 

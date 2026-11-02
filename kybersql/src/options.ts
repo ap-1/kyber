@@ -24,13 +24,13 @@ export interface Options {
   live?: LiveSettings;
 }
 
-/** Live queries need the pgkyber extension in the database; without it, one refuses to start. */
+/** Live queries need the kyber extension in the database; without it, one refuses to start. */
 export interface LiveSettings {
   /**
-   * `server`: reruns inside Postgres, by pgkyber's worker; the extension must be preloaded
+   * `server`: reruns inside Postgres, by kyber's worker; the extension must be preloaded
    * (shared_preload_libraries), and the client opens no replication stream.
    * `client`: reruns in this client, when a commit reaches what a query read, which a replication
-   * stream filtered by pgkyber's output plugin reports.
+   * stream filtered by kyber's output plugin reports.
    * `auto`, the default: `server` where the extension is preloaded, else `client`.
    */
   mode?: "auto" | "server" | "client";

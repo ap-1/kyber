@@ -1,5 +1,5 @@
 // Live queries against a real server, in each place the test database lets them rerun: in the
-// client where pgkyber is created in it, inside the server where it is also preloaded.
+// client where kyber is created in it, inside the server where it is also preloaded.
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { LiveError, Postgres, type StandardQueryV1 } from "../src/index.ts";
@@ -8,7 +8,7 @@ import { apply, liveModes, Reader, replacer, sleep } from "./helpers.ts";
 const url = process.env.KYBER_TEST_PG;
 const { modes, skip } = await liveModes(url);
 
-describe("live queries without pgkyber", { skip: url ? false : "KYBER_TEST_PG names no test database" }, () => {
+describe("live queries without kyber", { skip: url ? false : "KYBER_TEST_PG names no test database" }, () => {
   // A database of its own, without the extension.
   const bare = url ? Object.assign(new URL(url), { pathname: "/kyber_test_bare" }).href : "";
   const admin = new Postgres(url!, { max: 1 });
@@ -28,7 +28,7 @@ describe("live queries without pgkyber", { skip: url ? false : "KYBER_TEST_PG na
       const live = sql.unsafe("select 1::int4 as one").live();
       await assert.rejects(async () => {
         for await (const _ of live) void _;
-      }, (e) => e instanceof LiveError && /CREATE EXTENSION pgkyber/.test(e.message));
+      }, (e) => e instanceof LiveError && /CREATE EXTENSION kyber/.test(e.message));
     } finally {
       await sql.end();
     }
@@ -246,8 +246,8 @@ for (const mode of modes) {
     });
 
     if (mode === "server")
-      test("a result past pgkyber.max_result_rows ends the live query, saying so", async () => {
-        const capped = new Postgres(url!, { max: 2, live: { mode }, connection: { "pgkyber.max_result_rows": "5" } });
+      test("a result past kyber.max_result_rows ends the live query, saying so", async () => {
+        const capped = new Postgres(url!, { max: 2, live: { mode }, connection: { "kyber.max_result_rows": "5" } });
         try {
           const small = capped.unsafe<{ id: number }[]>(`select id from ${t}_todos order by id limit 5`).live();
           await small.sync();
@@ -326,7 +326,7 @@ for (const mode of modes) {
   });
 }
 
-describe("inside the server, one rerun per shared query", { skip: skip || !modes.includes("server") ? skip || "pgkyber is not preloaded on the test server" : false }, () => {
+describe("inside the server, one rerun per shared query", { skip: skip || !modes.includes("server") ? skip || "kyber is not preloaded on the test server" : false }, () => {
   // A database of its own, so that its worker counts only these queries.
   const db = url ? Object.assign(new URL(url), { pathname: "/kyber_test_shared" }).href : "";
   const admin = new Postgres(url!, { max: 1 });
@@ -334,14 +334,14 @@ describe("inside the server, one rerun per shared query", { skip: skip || !modes
   const server = async () => JSON.parse(((await sql.unsafe<{ s: string }[]>("select kyber.server() as s")) as [{ s: string }])[0].s) as { queries: number; subscriptions: number; reruns: number };
   // The database's worker holds a logical slot, which keeps DROP DATABASE out even WITH (FORCE).
   const drop = async () => {
-    await admin.unsafe("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_shared' and backend_type = 'pgkyber worker'");
+    await admin.unsafe("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_shared' and backend_type = 'kyber worker'");
     for (let i = 0; i < 100 && (await admin.unsafe("select 1 from pg_replication_slots where database = 'kyber_test_shared' and active")).length > 0; i++) await sleep(50);
     await admin.unsafe("drop database if exists kyber_test_shared with (force)");
   };
   before(async () => {
     await drop();
     await admin.unsafe("create database kyber_test_shared");
-    await sql.unsafe("create extension pgkyber");
+    await sql.unsafe("create extension kyber");
     await sql.unsafe("create table messages (id int primary key, room int not null, body text not null)");
     await sql.unsafe("create index on messages (room)");
     // Enough rooms that each query reads its own by the index, so a message reaches only its room's.

@@ -7,7 +7,7 @@
  *
  * and, when a registration is malformed, `X <sub> <reason>`.
  *
- * Read sets arrive as non-transactional logical decoding messages (pgkyber.c writes them), decoded
+ * Read sets arrive as non-transactional logical decoding messages (kyber.c writes them), decoded
  * at their place in the WAL. A transaction is replayed at its commit, so it is matched against
  * every read set written before its commit record. A commit can be in the WAL before a read set
  * and still not be visible to the snapshot the query ran in (its backend leaves the proc array
@@ -50,7 +50,7 @@
 #include "utils/snapmgr.h"
 #include "utils/syscache.h"
 
-#include "pgkyber.h"
+#include "kyber.h"
 
 #if PG_VERSION_NUM >= 170000
 #define CHANGE_NEW(c) ((c)->data.tp.newtuple)
@@ -783,7 +783,7 @@ parse_readset(DSub *sub, Snap *snap, const char *p, const char *end)
 						ctl.keysize = KYBER_KEY_SIZE;
 						ctl.entrysize = sizeof(DKey);
 						ctl.hcxt = sub->cxt;
-						rel->keys = hash_create("pgkyber keys", 64, &ctl, HASH_ELEM | HASH_STRINGS | HASH_CONTEXT);
+						rel->keys = hash_create("kyber keys", 64, &ctl, HASH_ELEM | HASH_STRINGS | HASH_CONTEXT);
 					}
 					sub->rels = lappend(sub->rels, rel);
 					range = NULL;
@@ -921,14 +921,14 @@ apply_message(LogicalDecodingContext *ctx, State *st, const char *message, Size 
 	/* Only the slot's own login role registers read sets on it; another role's are ignored. */
 	if ((Oid) strtoul(role, NULL, 10) != st->role)
 	{
-		elog(DEBUG1, "pgkyber: ignored a read set for slot %s written by another role", st->slot);
+		elog(DEBUG1, "kyber: ignored a read set for slot %s written by another role", st->slot);
 		return;
 	}
 
 	drop_sub(st, id);
 	if (strcmp(op, "set") == 0)
 	{
-		MemoryContext cxt = AllocSetContextCreate(st->cxt, "pgkyber subscription", ALLOCSET_SMALL_SIZES);
+		MemoryContext cxt = AllocSetContextCreate(st->cxt, "kyber subscription", ALLOCSET_SMALL_SIZES);
 		MemoryContext old = MemoryContextSwitchTo(cxt);
 		DSub	   *sub = palloc0(sizeof(DSub));
 		SubEntry   *e;
@@ -981,7 +981,7 @@ void
 kyber_decoder_set(LogicalDecodingContext *ctx, int64 id, const char *readset, Size size)
 {
 	State	   *st = ctx->output_plugin_private;
-	MemoryContext cxt = AllocSetContextCreate(st->cxt, "pgkyber subscription", ALLOCSET_SMALL_SIZES);
+	MemoryContext cxt = AllocSetContextCreate(st->cxt, "kyber subscription", ALLOCSET_SMALL_SIZES);
 	MemoryContext old = MemoryContextSwitchTo(cxt);
 	DSub	   *sub = palloc0(sizeof(DSub));
 	SubEntry   *e;
@@ -1353,13 +1353,13 @@ kyber_startup(LogicalDecodingContext *ctx, OutputPluginOptions *opt, bool is_ini
 	State	   *st = palloc0(sizeof(State));
 	HASHCTL		ctl;
 
-	st->cxt = AllocSetContextCreate(ctx->context, "pgkyber registry", ALLOCSET_DEFAULT_SIZES);
-	st->change_cxt = AllocSetContextCreate(ctx->context, "pgkyber change", ALLOCSET_DEFAULT_SIZES);
-	st->txn_cxt = AllocSetContextCreate(ctx->context, "pgkyber transaction", ALLOCSET_SMALL_SIZES);
+	st->cxt = AllocSetContextCreate(ctx->context, "kyber registry", ALLOCSET_DEFAULT_SIZES);
+	st->change_cxt = AllocSetContextCreate(ctx->context, "kyber change", ALLOCSET_DEFAULT_SIZES);
+	st->txn_cxt = AllocSetContextCreate(ctx->context, "kyber transaction", ALLOCSET_SMALL_SIZES);
 	ctl.keysize = sizeof(int64);
 	ctl.entrysize = sizeof(SubEntry);
 	ctl.hcxt = st->cxt;
-	st->subs = hash_create("pgkyber subscriptions", 64, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+	st->subs = hash_create("kyber subscriptions", 64, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
 	st->role = GetSessionUserId();
 	st->slot = pstrdup(NameStr(MyReplicationSlot->data.name));
 	st->key = makeStringInfo();
@@ -1367,12 +1367,12 @@ kyber_startup(LogicalDecodingContext *ctx, OutputPluginOptions *opt, bool is_ini
 	ctl.keysize = sizeof(Oid);
 	ctl.entrysize = sizeof(ByRel);
 	ctl.hcxt = st->cxt;
-	st->byrel = hash_create("pgkyber watchers", 64, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+	st->byrel = hash_create("kyber watchers", 64, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
 	ctl.keysize = sizeof(ValueKey);
 	ctl.entrysize = sizeof(Bucket);
-	st->by_value = hash_create("pgkyber index by value", 1024, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+	st->by_value = hash_create("kyber index by value", 1024, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
 	ctl.keysize = sizeof(KeyKey);
-	st->by_key = hash_create("pgkyber index by key", 1024, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+	st->by_key = hash_create("kyber index by key", 1024, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
 	dlist_init(&st->all);
 	ctx->output_plugin_private = st;
 	opt->output_type = OUTPUT_PLUGIN_TEXTUAL_OUTPUT;

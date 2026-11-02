@@ -1,4 +1,4 @@
-# pgkyber
+# kyber
 
 A Postgres extension for live queries: it records what each live query read, and matches every committed change against it inside the server. Preloaded, it also reruns live queries inside Postgres, as each subscriber's role, and only the rows that change leave it. `kybersql` needs it for live queries, and reruns them inside the server where it is preloaded.
 
@@ -10,27 +10,27 @@ make PG_CONFIG=/path/to/pg_config && make install PG_CONFIG=/path/to/pg_config  
 
 ```sql
 -- wal_level = logical, then, as a superuser:
-CREATE EXTENSION pgkyber;
+CREATE EXTENSION kyber;
 -- Replication connections may load only the output plugins this setting lists:
-ALTER SYSTEM SET output_plugin_libraries = 'pgoutput', 'test_decoding', 'pgkyber';
+ALTER SYSTEM SET output_plugin_libraries = 'pgoutput', 'test_decoding', 'kyber';
 SELECT pg_reload_conf();
 ```
 
 That is enough for the observer and the filter: the hooks load in a backend when it first calls the extension, and the output plugin loads in the walsender that streams it. To rerun live queries inside the server, preload it too, which needs a restart:
 
 ```sql
-ALTER SYSTEM SET shared_preload_libraries = 'pgkyber';   -- keeping any other library already listed
+ALTER SYSTEM SET shared_preload_libraries = 'kyber';   -- keeping any other library already listed
 ```
 
 Each database with live queries then runs one background worker, so `max_worker_processes` needs one for each.
 
-The worker keeps each live query's latest result in memory. `pgkyber.max_result_rows` (10,000 by default, 0 for no limit) is the most rows one may have: a subscription keeps the limit in force when it subscribed, and a result with more rows ends it with an error naming the setting. Only a superuser may change it, for the server, a role (`ALTER ROLE … SET`) or a session, so a role cannot raise its own.
+The worker keeps each live query's latest result in memory. `kyber.max_result_rows` (10,000 by default, 0 for no limit) is the most rows one may have: a subscription keeps the limit in force when it subscribed, and a result with more rows ends it with an error naming the setting. Only a superuser may change it, for the server, a role (`ALTER ROLE … SET`) or a session, so a role cannot raise its own.
 
 ## What it does
 
 - **The observer** (`src/observer.c`). Between `kyber.capture_begin()` and `kyber.capture_end(slot, sub)`, every plan the backend starts is walked. An index or bitmap heap scan records the range of its scan keys each time they change, as terms that apply the index operator's own function to the column (so any type an index orders: text with its collation, uuid, timestamptz), and the replica identity key of each row it returns. Any other scan records the whole table. Parallel plans and index-only scans are turned off for the capture. The clock, `random()`, sequences, catalogs, unlogged and temporary tables, materialized views, foreign tables and writes are refused, with the reason in the capture's JSON.
 - **The worker** (`src/worker.c`), with the extension preloaded. One per database, started by the first `kyber.subscribe`: it holds the database's one logical slot, decodes the WAL itself through the same matcher, reruns the queries a commit reaches in one `REPEATABLE READ` transaction with a subtransaction per query (its role, its settings, the observer), compares each result with the last, and writes the edits to an unlogged outbox that `kyber.next` reads. Subscriptions to the same statement, parameters, role and settings share one query and one rerun. Leases and acknowledgements live in shared memory. A minute after its last subscription the worker ends, releasing its slot, and the next `kyber.subscribe` starts another.
-- **The output plugin** (`src/decoder.c`), named `pgkyber`. A read set arrives as a non-transactional logical decoding message, written by `capture_end` or `kyber.watch`, and is applied at its place in the WAL. Each change is matched inside the server: a new row in a range, an old row in one under `REPLICA IDENTITY FULL`, or the key of a row a scan returned. One line goes out per commit that reached a subscription, `H <xid> <lsn> <sub>,<sub>`. Only the slot's own login role registers read sets on it; another role's are ignored, and a malformed one is answered `X <sub> <reason>` and watches everything. Read sets are indexed by the values of their equalities and the keys of the rows they returned, so a change is checked against the read sets it can reach rather than all of them ([../docs/design.md](../docs/design.md#matching-at-scale)).
+- **The output plugin** (`src/decoder.c`), named `kyber`. A read set arrives as a non-transactional logical decoding message, written by `capture_end` or `kyber.watch`, and is applied at its place in the WAL. Each change is matched inside the server: a new row in a range, an old row in one under `REPLICA IDENTITY FULL`, or the key of a row a scan returned. One line goes out per commit that reached a subscription, `H <xid> <lsn> <sub>,<sub>`. Only the slot's own login role registers read sets on it; another role's are ignored, and a malformed one is answered `X <sub> <reason>` and watches everything. Read sets are indexed by the values of their equalities and the keys of the rows they returned, so a change is checked against the read sets it can reach rather than all of them ([../docs/design.md](../docs/design.md#matching-at-scale)).
 
 | Function | What it does |
 | --- | --- |
@@ -45,7 +45,7 @@ The worker keeps each live query's latest result in memory. `pgkyber.max_result_
 | `kyber.server() → text` | Whether the extension is preloaded here, and its worker for this database: its pid, epoch, queries, subscriptions, reruns so far, and how far it has processed |
 | `kyber.version() → text` | The extension's version |
 
-The read set's text is documented in `src/pgkyber.h`; the protocol around it in [../docs/design.md](../docs/design.md).
+The read set's text is documented in `src/kyber.h`; the protocol around it in [../docs/design.md](../docs/design.md).
 
 ## Test
 

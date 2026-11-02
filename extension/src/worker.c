@@ -1,7 +1,7 @@
 /*
  * The worker: live queries rerun inside Postgres, so that only the rows that change leave it.
  *
- * With `shared_preload_libraries = 'pgkyber'`, the first kyber.subscribe() in a database starts a
+ * With `shared_preload_libraries = 'kyber'`, the first kyber.subscribe() in a database starts a
  * background worker for it. The worker holds the database's one logical slot and decodes the WAL
  * itself, through the same output plugin (decoder.c) the driver's streams use, so a commit reaches
  * exactly the subscriptions whose read sets it touches. It then reruns those subscriptions inside
@@ -75,7 +75,7 @@
 #include "utils/tuplestore.h"
 #include "utils/wait_event.h"
 
-#include "pgkyber.h"
+#include "kyber.h"
 
 #define KYBER_MAX_DBS 32
 #define KYBER_MAX_CHANNELS 4096
@@ -144,7 +144,7 @@ kyber_shmem_startup(void)
 	if (prev_shmem_startup)
 		prev_shmem_startup();
 	LWLockAcquire(AddinShmemInitLock, LW_EXCLUSIVE);
-	shared = ShmemInitStruct("pgkyber", sizeof(KyberShared), &found);
+	shared = ShmemInitStruct("kyber", sizeof(KyberShared), &found);
 	if (!found)
 	{
 		int			i;
@@ -182,8 +182,8 @@ require_shared(void)
 	if (shared == NULL)
 		ereport(ERROR,
 				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
-				 errmsg("live queries inside the server need pgkyber preloaded"),
-				 errhint("Set shared_preload_libraries = 'pgkyber' and restart the server.")));
+				 errmsg("live queries inside the server need kyber preloaded"),
+				 errhint("Set shared_preload_libraries = 'kyber' and restart the server.")));
 }
 
 static KyberDb *
@@ -207,7 +207,7 @@ find_db(Oid dboid, bool claim)
 }
 
 /*
- * SPI runs as the superuser that owns pgkyber's tables, then as the caller again; an error in
+ * SPI runs as the superuser that owns kyber's tables, then as the caller again; an error in
  * between ends the transaction, which restores the caller.
  */
 typedef struct Caller
@@ -245,7 +245,7 @@ ensure_worker(void)
 	int			waited = 0;
 
 	if (db == NULL)
-		ereport(ERROR, (errmsg("pgkyber runs workers for at most %d databases", KYBER_MAX_DBS)));
+		ereport(ERROR, (errmsg("kyber runs workers for at most %d databases", KYBER_MAX_DBS)));
 	SpinLockAcquire(&shared->mutex);
 	if (db->pid == 0 && !db->starting)
 	{
@@ -260,12 +260,12 @@ ensure_worker(void)
 		pid_t		pid;
 
 		memset(&w, 0, sizeof(w));
-		snprintf(w.bgw_name, BGW_MAXLEN, "pgkyber worker for database %u", MyDatabaseId);
-		snprintf(w.bgw_type, BGW_MAXLEN, "pgkyber worker");
+		snprintf(w.bgw_name, BGW_MAXLEN, "kyber worker for database %u", MyDatabaseId);
+		snprintf(w.bgw_type, BGW_MAXLEN, "kyber worker");
 		w.bgw_flags = BGWORKER_SHMEM_ACCESS | BGWORKER_BACKEND_DATABASE_CONNECTION;
 		w.bgw_start_time = BgWorkerStart_RecoveryFinished;
 		w.bgw_restart_time = BGW_NEVER_RESTART;
-		snprintf(w.bgw_library_name, BGW_MAXLEN, "pgkyber");
+		snprintf(w.bgw_library_name, BGW_MAXLEN, "kyber");
 		snprintf(w.bgw_function_name, BGW_MAXLEN, "kyber_worker_main");
 		w.bgw_main_arg = ObjectIdGetDatum(MyDatabaseId);
 		w.bgw_notify_pid = MyProcPid;
@@ -275,7 +275,7 @@ ensure_worker(void)
 			db->starting = false;
 			SpinLockRelease(&shared->mutex);
 			ereport(ERROR,
-					(errmsg("could not start pgkyber's worker"),
+					(errmsg("could not start kyber's worker"),
 					 errhint("Raise max_worker_processes: each database with live queries runs one worker.")));
 		}
 	}
@@ -292,7 +292,7 @@ ensure_worker(void)
 		if (pid != 0)
 			break;
 		if (!starting || waited > 30000)
-			ereport(ERROR, (errmsg("pgkyber's worker did not start; the server log says why")));
+			ereport(ERROR, (errmsg("kyber's worker did not start; the server log says why")));
 		(void) WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH, 10, PG_WAIT_EXTENSION);
 		ResetLatch(MyLatch);
 		waited += 10;
@@ -369,12 +369,12 @@ request(KyberDb *db, const char *sql, int nargs, Oid *types, Datum *values, cons
 	Caller		caller = as_owner();
 
 	if (SPI_connect() != SPI_OK_CONNECT)
-		elog(ERROR, "pgkyber: SPI_connect failed");
+		elog(ERROR, "kyber: SPI_connect failed");
 	ret = SPI_execute_with_args(sql, nargs, types, values, nulls, false, 0);
 	SPI_finish();
 	as_caller(caller);
 	if (ret < 0)
-		elog(ERROR, "pgkyber: a request failed (%d)", ret);
+		elog(ERROR, "kyber: a request failed (%d)", ret);
 	if (!callback_registered)
 	{
 		RegisterXactCallback(signal_callback, NULL);
@@ -432,7 +432,7 @@ kyber_subscribe(PG_FUNCTION_ARGS)
 	epoch = db->epoch;
 	SpinLockRelease(&shared->mutex);
 	if (get_call_result_type(fcinfo, NULL, &tupdesc) != TYPEFUNC_COMPOSITE)
-		elog(ERROR, "pgkyber: kyber.subscribe must return a record");
+		elog(ERROR, "kyber: kyber.subscribe must return a record");
 	tupdesc = BlessTupleDesc(tupdesc);
 	out[0] = Int64GetDatum(id);
 	out[1] = Int64GetDatum((int64) epoch);
@@ -488,9 +488,9 @@ kyber_next(PG_FUNCTION_ARGS)
 	epoch = PG_GETARG_INT64(3);
 	last = after;
 	if (rsinfo == NULL || !IsA(rsinfo, ReturnSetInfo) || !(rsinfo->allowedModes & SFRM_Materialize))
-		elog(ERROR, "pgkyber: kyber.next must be called in FROM");
+		elog(ERROR, "kyber: kyber.next must be called in FROM");
 	if (get_call_result_type(fcinfo, NULL, &tupdesc) != TYPEFUNC_COMPOSITE)
-		elog(ERROR, "pgkyber: kyber.next must return records");
+		elog(ERROR, "kyber: kyber.next must return records");
 	old = MemoryContextSwitchTo(rsinfo->econtext->ecxt_per_query_memory);
 	tupdesc = CreateTupleDescCopy(tupdesc);
 	store = tuplestore_begin_heap(true, false, work_mem);
@@ -538,7 +538,7 @@ kyber_next(PG_FUNCTION_ARGS)
 			values[1] = Int64GetDatum(after);
 			values[2] = ObjectIdGetDatum(role);
 			if (SPI_connect() != SPI_OK_CONNECT)
-				elog(ERROR, "pgkyber: SPI_connect failed");
+				elog(ERROR, "kyber: SPI_connect failed");
 			/*
 			 * Only reads: the worker deletes what the client acknowledged, so a waiting listener
 			 * holds no transaction id and no row lock (either would hold up slot creation, vacuum,
@@ -640,7 +640,7 @@ typedef struct LiveQuery
 	char	  **params;			/* NULL for a NULL */
 	int			nsettings;
 	char	  **settings;		/* name, value, name, value */
-	int			max_rows;		/* pgkyber.max_result_rows when it was subscribed; 0 for no limit */
+	int			max_rows;		/* kyber.max_result_rows when it was subscribed; 0 for no limit */
 	MemoryContext cxt;
 	MemoryContext result_cxt;
 	LiveResult *result;			/* the last delivered; NULL before the first */
@@ -891,7 +891,7 @@ start_decoding(void)
 #else
 	ReplicationSlotCreate(name, true, RS_TEMPORARY, false);
 #endif
-	init = CreateInitDecodingContext("pgkyber", NIL, false, InvalidXLogRecPtr,
+	init = CreateInitDecodingContext("kyber", NIL, false, InvalidXLogRecPtr,
 									 XL_ROUTINE(.page_read = read_local_xlog_page,
 												.segment_open = wal_segment_open,
 												.segment_close = wal_segment_close),
@@ -942,7 +942,7 @@ decode_available(void)
 		XLogRecord *record = XLogReadRecord(dctx->reader, &errm);
 
 		if (errm)
-			elog(ERROR, "pgkyber: could not read the WAL: %s", errm);
+			elog(ERROR, "kyber: could not read the WAL: %s", errm);
 		if (record != NULL)
 			LogicalDecodingProcessRecord(dctx, dctx->reader);
 		CHECK_FOR_INTERRUPTS();
@@ -1034,11 +1034,11 @@ find_query(Oid role, int max_rows, const char *text, int nparams, char **params,
 		if (!q->dead && q->keylen == key.len && memcmp(q->key, key.data, key.len) == 0)
 			return q;
 	}
-	cxt = AllocSetContextCreate(worker_cxt, "pgkyber query", ALLOCSET_SMALL_SIZES);
+	cxt = AllocSetContextCreate(worker_cxt, "kyber query", ALLOCSET_SMALL_SIZES);
 	q = MemoryContextAllocZero(cxt, sizeof(LiveQuery));
 	q->id = (int64) pg_atomic_fetch_add_u64(&shared->next_id, 1);
 	q->cxt = cxt;
-	q->result_cxt = AllocSetContextCreate(cxt, "pgkyber result", ALLOCSET_DEFAULT_SIZES);
+	q->result_cxt = AllocSetContextCreate(cxt, "kyber result", ALLOCSET_DEFAULT_SIZES);
 	q->key = MemoryContextAlloc(cxt, key.len);
 	memcpy(q->key, key.data, key.len);
 	q->keylen = key.len;
@@ -1287,7 +1287,7 @@ run_one(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **error
 		kyber_capture_begin();
 		plan = SPI_prepare_extended(q->query, &opts);
 		if (plan == NULL)
-			elog(ERROR, "pgkyber: could not prepare the query: %s", SPI_result_code_string(SPI_result));
+			elog(ERROR, "kyber: could not prepare the query: %s", SPI_result_code_string(SPI_result));
 		/* The parameters' types are the ones the parse inferred, as the extended protocol infers them. */
 		if (vp.n != q->nparams)
 			ereport(ERROR, (errmsg("the query takes %d parameters, and %d were given", vp.n, q->nparams)));
@@ -1324,7 +1324,7 @@ run_one(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **error
 			if (q->max_rows > 0 && SPI_processed > (uint64) q->max_rows)
 				ereport(ERROR,
 						(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
-						 errmsg("the live query's result has more than %d rows, the most pgkyber.max_result_rows allows", q->max_rows)));
+						 errmsg("the live query's result has more than %d rows, the most kyber.max_result_rows allows", q->max_rows)));
 		}
 		{
 			bool		refused = kyber_capture_refused();
@@ -1488,7 +1488,7 @@ outbox(Sub *s, const char *body)
 	values[3] = ObjectIdGetDatum(s->owner);
 	values[4] = CStringGetTextDatum(body);
 	if (SPI_execute_with_args("insert into kyber.outbox (channel, seq, sub, owner, body) values ($1, $2, $3, $4, $5)", 5, types, values, NULL, false, 0) != SPI_OK_INSERT)
-		elog(ERROR, "pgkyber: could not write to the outbox");
+		elog(ERROR, "kyber: could not write to the outbox");
 }
 
 /* A whole result: its columns and rows. */
@@ -1516,7 +1516,7 @@ result_json(StringInfo body, LiveResult *result, List *txids)
 static void
 keep_result(LiveQuery *q, LiveResult *result)
 {
-	MemoryContext keep = AllocSetContextCreate(q->cxt, "pgkyber result", ALLOCSET_DEFAULT_SIZES);
+	MemoryContext keep = AllocSetContextCreate(q->cxt, "kyber result", ALLOCSET_DEFAULT_SIZES);
 	MemoryContext old = MemoryContextSwitchTo(keep);
 	LiveResult *copy = palloc0(sizeof(LiveResult));
 	int			i;
@@ -1562,7 +1562,7 @@ run_batch(void)
 	if (dirty == NIL)
 		return false;
 
-	batch = AllocSetContextCreate(worker_cxt, "pgkyber batch", ALLOCSET_DEFAULT_SIZES);
+	batch = AllocSetContextCreate(worker_cxt, "kyber batch", ALLOCSET_DEFAULT_SIZES);
 	SetCurrentStatementStartTimestamp();
 	StartTransactionCommand();
 	SPI_connect();
@@ -1737,25 +1737,25 @@ kyber_worker_main(Datum arg)
 	BackgroundWorkerInitializeConnectionByOid(dboid, InvalidOid, 0);
 	my_db = find_db(dboid, false);
 	if (my_db == NULL)
-		elog(ERROR, "pgkyber: no slot for this database's worker");
+		elog(ERROR, "kyber: no slot for this database's worker");
 	before_shmem_exit(worker_exit, PointerGetDatum(my_db));
 
 	/* Every rerun reads as the client would: ISO dates, the one interval style. */
 	SetConfigOption("DateStyle", "ISO", PGC_USERSET, PGC_S_SESSION);
 	SetConfigOption("IntervalStyle", "postgres", PGC_USERSET, PGC_S_SESSION);
 	SetConfigOption("default_transaction_isolation", "repeatable read", PGC_USERSET, PGC_S_SESSION);
-	SetConfigOption("application_name", "pgkyber worker", PGC_USERSET, PGC_S_SESSION);
+	SetConfigOption("application_name", "kyber worker", PGC_USERSET, PGC_S_SESSION);
 
-	worker_cxt = AllocSetContextCreate(TopMemoryContext, "pgkyber worker", ALLOCSET_DEFAULT_SIZES);
+	worker_cxt = AllocSetContextCreate(TopMemoryContext, "kyber worker", ALLOCSET_DEFAULT_SIZES);
 	ctl.keysize = sizeof(int64);
 	ctl.entrysize = sizeof(SubEntry);
 	ctl.hcxt = worker_cxt;
-	subs = hash_create("pgkyber worker subscriptions", 256, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+	subs = hash_create("kyber worker subscriptions", 256, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
 	ctl.entrysize = sizeof(QueryEntry);
-	queries = hash_create("pgkyber worker queries", 256, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+	queries = hash_create("kyber worker queries", 256, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
 	ctl.keysize = sizeof(uint64);
 	ctl.entrysize = sizeof(KeyEntry);
-	keys = hash_create("pgkyber worker query keys", 256, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+	keys = hash_create("kyber worker query keys", 256, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
 
 	start_decoding();
 

@@ -1,7 +1,7 @@
 // What crosses the network for live queries: 1,000 updates that change no live result and 2 that
-// do, read by one subscriber rerunning in the client (the stream pgkyber's plugin filters: only the
+// do, read by one subscriber rerunning in the client (the stream kyber's plugin filters: only the
 // commits that reached it) and inside the server (only the edits of each changed result).
-// KYBER_BENCH_PG names a database with pgkyber created, and preloaded for the second.
+// KYBER_BENCH_PG names a database with kyber created, and preloaded for the second.
 import { Postgres } from "../src/index.ts";
 import { Connection } from "../src/connection.ts";
 import { resolve } from "../src/options.ts";
@@ -16,7 +16,7 @@ const width = Number(process.env.KYBER_BENCH_WIDTH ?? 40);
 await sql.unsafe(`insert into bench_items select g, g % 100, repeat('x', ${width}) from generate_series(1, 10000) g`);
 await sql.unsafe("analyze bench_items");
 
-/** The stream pgkyber's plugin filters, as the driver's client mode reads it. */
+/** The stream kyber's plugin filters, as the driver's client mode reads it. */
 async function measureClient(): Promise<{ bytes: number; commits: number }> {
   let commits = 0;
   const feed = new Feed(resolve(url, {}), { commit: () => commits++, lost: () => {}, refused: () => {} });
@@ -41,7 +41,7 @@ async function measureClient(): Promise<{ bytes: number; commits: number }> {
   return { bytes, commits };
 }
 
-/** pgkyber's worker: the client subscribes and reads its results through kyber.next(), as the driver's server mode does. */
+/** kyber's worker: the client subscribes and reads its results through kyber.next(), as the driver's server mode does. */
 async function measureServer(): Promise<{ bytes: number; deliveries: number }> {
   const opts = resolve(url, {});
   const conn = await new Connection(opts).connect();

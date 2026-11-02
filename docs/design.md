@@ -1,10 +1,10 @@
 # How Kyber's live queries work
 
-A live query is its statement's result, read again after every commit that can change it and compared with the last one. Every state it delivers is one Postgres returned: nothing is computed from change events, so any SQL Postgres runs can be live, with the exceptions refused below. Two halves decide when to read again: what the statement read (the read half) and what each commit wrote (the write half). Both are the `pgkyber` extension's, and a query reruns in one of two places; the driver picks inside the server where the extension is preloaded. Without the extension, a live query refuses to start and says what to install.
+A live query is its statement's result, read again after every commit that can change it and compared with the last one. Every state it delivers is one Postgres returned: nothing is computed from change events, so any SQL Postgres runs can be live, with the exceptions refused below. Two halves decide when to read again: what the statement read (the read half) and what each commit wrote (the write half). Both are the `kyber` extension's, and a query reruns in one of two places; the driver picks inside the server where the extension is preloaded. Without the extension, a live query refuses to start and says what to install.
 
 | | Inside the server (`server`) | In the client (`client`) |
 | --- | --- | --- |
-| Install | The extension in `shared_preload_libraries` (a restart), then `CREATE EXTENSION pgkyber` | The extension's files, `CREATE EXTENSION pgkyber`, `pgkyber` in `output_plugin_libraries`; no restart |
+| Install | The extension in `shared_preload_libraries` (a restart), then `CREATE EXTENSION kyber` | The extension's files, `CREATE EXTENSION kyber`, `kyber` in `output_plugin_libraries`; no restart |
 | Read half | The observer: the index ranges each scan covered, as operator terms on any type, and the replica identity keys of the rows it returned; the whole table where a scan covered no range | The observer |
 | Write half | One worker per database decodes the WAL on the database's one slot | A replication stream per client process, filtered inside the server |
 | Who reruns | The worker, inside Postgres: one snapshot per batch, a subtransaction per subscription as its role | The client |
@@ -18,7 +18,7 @@ The observer sees what Postgres executed: the scans inside row-level security po
 
 ## Inside the server
 
-With `pgkyber` preloaded, the first `kyber.subscribe(channel, query, params, settings, as_role)` in a database starts a background worker for it. The worker holds the database's one logical slot and decodes the WAL itself, through the same output plugin the client streams use, so a commit reaches exactly the queries whose read sets it touches, and registrations take effect between the records it decodes rather than as WAL messages. Subscriptions to the same statement with the same parameters, role and settings share one query: one rerun, one result kept, and its edits written to each. A thousand clients on one chat room cost one rerun per message. The worker reruns the queries a commit reached inside the server:
+With `kyber` preloaded, the first `kyber.subscribe(channel, query, params, settings, as_role)` in a database starts a background worker for it. The worker holds the database's one logical slot and decodes the WAL itself, through the same output plugin the client streams use, so a commit reaches exactly the queries whose read sets it touches, and registrations take effect between the records it decodes rather than as WAL messages. Subscriptions to the same statement with the same parameters, role and settings share one query: one rerun, one result kept, and its edits written to each. A thousand clients on one chat room cost one rerun per message. The worker reruns the queries a commit reached inside the server:
 - all of them in one `REPEATABLE READ` transaction, sharing one snapshot;
 - each in a subtransaction, as the query's role and with its settings (claims, `TimeZone`), so row-level security filters each as that subscriber's own query;
 - each with the observer capturing what it read.
@@ -87,7 +87,7 @@ A live query that reads something no commit can report ends with a `LiveError` n
 - system catalogs, unlogged and temporary tables, materialized views and foreign tables;
 - writes.
 
-Sequences and sampled scans (`TABLESAMPLE`) are refused as well. Inside the server, a result with more rows than `pgkyber.max_result_rows` (10,000 by default) ends the live query too: the worker keeps every result in memory, and the setting, which only a superuser may change, bounds what one subscriber holds there.
+Sequences and sampled scans (`TABLESAMPLE`) are refused as well. Inside the server, a result with more rows than `kyber.max_result_rows` (10,000 by default) ends the live query too: the worker keeps every result in memory, and the setting, which only a superuser may change, bounds what one subscriber holds there.
 
 The observer detects the clock wherever the executor plans it, an inlined SQL function's body included. It does not see a clock read inside a PL/pgSQL simple expression, which PL/pgSQL evaluates without the executor, nor a literal such as `'now'::timestamptz`, which is a constant by the time it is planned.
 
@@ -106,7 +106,7 @@ From commit to event, on the same machine: about 1 to 2 ms in the client (it rer
 
 ## Tested
 
-- `pgkyber/test/`, pg_regress on Postgres 14, 17 and 18: what the observer records for each shape of query and each refusal (a bitmap `AND` that stops early, enum and array keys among them), and which commits the output plugin reports to which subscriptions. That includes a rollback, another role's read set (ignored), a date captured under another `DateStyle`, a column retyped under a watched query, a partition attached under one, and a commit its snapshot does not show reported for it at once.
+- `extension/test/`, pg_regress on Postgres 14, 17 and 18: what the observer records for each shape of query and each refusal (a bitmap `AND` that stops early, enum and array keys among them), and which commits the output plugin reports to which subscriptions. That includes a rollback, another role's read set (ignored), a date captured under another `DateStyle`, a column retyped under a watched query, a partition attached under one, and a commit its snapshot does not show reported for it at once.
 - `kybersql/test/`, against a server, on Postgres 14, 17 and 18: the driver, SCRAM and MD5, a live query refused in a database without the extension, `sync()` and `awaitTxId()`, one rerun per shared query inside the server, and every live test in both modes (51 tests), row-level security per subscriber among them. Those cover keyed and unkeyed events, writes that change nothing, rollbacks, reads inside a PL/pgSQL function, refusals, and an oracle that runs four writers at once and checks that every delivered batch's events rebuild its value and that the final value equals a fresh run. Counting the client's reruns, in a database of their own, they add precision on text and timestamptz ranges, a row moved out of its range, nested-loop probes, `REPLICA IDENTITY FULL`, and tables without a replica identity.
 - `kybersql/test/oracle.test.ts`, with `KYBER_ORACLE=<rounds>`: eight statements live at once (an index range, a date window, a join probed by a nested loop, `EXISTS`, an aggregate, an `ORDER BY … LIMIT` window, a PL/pgSQL function, a count) under four concurrent writers. The writers run transactions with savepoints, some rolled back, followed in every round by single writes, each checked alone, so that a missed change cannot hide behind a later commit. It passed 20 rounds on Postgres 18 and 10 each on 14 and 17, in both modes. A driver, or a worker, that drops one commit in two fails it.
 - `examples/reylo/`: Reylo's `.sql` imports typed by the content mapper and run on `kybersql` as Standard Queries, once and live.

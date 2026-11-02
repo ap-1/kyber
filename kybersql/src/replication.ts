@@ -1,5 +1,5 @@
 // The write half of a live query rerun in the client: a logical replication stream on a connection
-// of its own, over a temporary slot that lives as long as the connection, decoded by pgkyber's
+// of its own, over a temporary slot that lives as long as the connection, decoded by kyber's
 // output plugin. The plugin matches every change inside the server against the read sets the
 // driver registered, and sends one line per committed transaction that reached a subscription, in
 // commit order, with its xid.
@@ -23,7 +23,7 @@ export interface FeedEvents {
   progress?(): void;
   /** The stream ended: every subscription must be read again. */
   lost(e: Error): void;
-  /** pgkyber refused a subscription's read set. */
+  /** kyber refused a subscription's read set. */
   refused(sub: number, reason: string): void;
 }
 
@@ -80,7 +80,7 @@ export class Feed {
     });
     // A temporary slot is dropped when the connection ends, so it never retains WAL for a
     // consumer that is gone.
-    const [created] = await conn.simple(`CREATE_REPLICATION_SLOT ${this.slot} TEMPORARY LOGICAL pgkyber NOEXPORT_SNAPSHOT`);
+    const [created] = await conn.simple(`CREATE_REPLICATION_SLOT ${this.slot} TEMPORARY LOGICAL kyber NOEXPORT_SNAPSHOT`);
     const start = parseLsn(created!.rows[0]![1]!);
     this.#received = this.#flushed = start;
     await conn.startCopyBoth(`START_REPLICATION SLOT ${this.slot} LOGICAL ${formatLsn(start)}`, (d) => this.#onCopy(d));
@@ -127,7 +127,7 @@ export class Feed {
   }
 
   /**
-   * pgkyber's output, one line per committed transaction that reached a subscription:
+   * kyber's output, one line per committed transaction that reached a subscription:
    * `H <xid> <end lsn> <sub>,<sub>…`; and `X <sub> <reason>` for a read set it refused.
    */
   #line(payload: Uint8Array): void {

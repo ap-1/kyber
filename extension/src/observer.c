@@ -54,7 +54,7 @@
 #include "utils/snapmgr.h"
 #include "utils/syscache.h"
 
-#include "pgkyber.h"
+#include "kyber.h"
 
 #define MAX_RANGES_PER_REL 256
 #define MAX_KEYS_PER_REL 20000
@@ -67,7 +67,7 @@ typedef struct Term
 	Oid			fn;				/* the operator's function: fn(column, value) */
 	Oid			coll;
 	Oid			type;			/* the value's type; for an array, the array's */
-	char		kind;			/* v, a, n, m: see pgkyber.h */
+	char		kind;			/* v, a, n, m: see kyber.h */
 	char	   *value;			/* the value's binary form, in hex */
 } Term;
 
@@ -295,7 +295,7 @@ note_rel(Relation relation, bool coarse)
 		ctl.keysize = KYBER_KEY_SIZE;
 		ctl.entrysize = sizeof(KeyEntry);
 		ctl.hcxt = cap_cxt;
-		rel->keys = hash_create("pgkyber row keys", 64, &ctl, HASH_ELEM | HASH_STRINGS | HASH_CONTEXT);
+		rel->keys = hash_create("kyber row keys", 64, &ctl, HASH_ELEM | HASH_STRINGS | HASH_CONTEXT);
 	}
 	cap_rels = lappend(cap_rels, rel);
 	MemoryContextSwitchTo(old);
@@ -543,7 +543,7 @@ observe(PlanState *node)
 	TupleTableSlot *slot;
 
 	if (h == NULL)
-		elog(ERROR, "pgkyber: a hooked plan node has no hook");
+		elog(ERROR, "kyber: a hooked plan node has no hook");
 	slot = h->original(node);
 	if (capturing && h->generation == generation && !h->rel->coarse)
 	{
@@ -854,9 +854,9 @@ kyber_capture_begin(void)
 		ctl.keysize = sizeof(PlanState *);
 		ctl.entrysize = sizeof(NodeHook);
 		ctl.hcxt = TopMemoryContext;
-		node_hooks = hash_create("pgkyber plan nodes", 64, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+		node_hooks = hash_create("kyber plan nodes", 64, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
 	}
-	cap_cxt = AllocSetContextCreate(TopTransactionContext, "pgkyber capture", ALLOCSET_DEFAULT_SIZES);
+	cap_cxt = AllocSetContextCreate(TopTransactionContext, "kyber capture", ALLOCSET_DEFAULT_SIZES);
 	{
 		MemoryContext old = MemoryContextSwitchTo(cap_cxt);
 

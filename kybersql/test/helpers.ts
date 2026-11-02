@@ -1,15 +1,15 @@
 import { Postgres, type LiveBatch, type LiveEvent, type LiveQuery } from "../src/index.ts";
 
 /**
- * Where live queries can rerun on the test database: in the client where pgkyber is created in it,
+ * Where live queries can rerun on the test database: in the client where kyber is created in it,
  * and inside the server too where it is also preloaded. With neither, why the live tests skip.
  */
 export async function liveModes(url: string | undefined): Promise<{ modes: ("client" | "server")[]; skip: string | false }> {
   if (!url) return { modes: [], skip: "KYBER_TEST_PG names no test database" };
   const sql = new Postgres(url, { max: 1 });
   try {
-    const installed = (await sql.unsafe("select 1 from pg_extension where extname = 'pgkyber'")).length > 0;
-    if (!installed) return { modes: [], skip: "pgkyber is not created in the test database (CREATE EXTENSION pgkyber)" };
+    const installed = (await sql.unsafe("select 1 from pg_extension where extname = 'kyber'")).length > 0;
+    if (!installed) return { modes: [], skip: "kyber is not created in the test database (CREATE EXTENSION kyber)" };
     const [{ server }] = (await sql.unsafe<{ server: string | null }[]>("select kyber.server() as server")) as [{ server: string | null }];
     return { modes: server === null ? ["client"] : ["client", "server"], skip: false };
   } finally {
