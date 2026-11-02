@@ -212,11 +212,21 @@ for (const mode of modes) {
       await sql.unsafe(`insert into ${t}_todos values (401, 2, 'synced', false)`);
       await live.sync();
       assert.deepEqual(live.value, [{ id: 401, title: "synced" }]);
+      // An asynchronous commit is visible before its record is flushed, and sync waits for it all the same.
+      await sql.transaction(async (tx) => {
+        await tx.unsafe("set local synchronous_commit = off");
+        await tx.unsafe(`insert into ${t}_todos values (402, 2, 'async', false)`);
+      });
+      await live.sync();
+      assert.deepEqual(live.value, [{ id: 401, title: "synced" }, { id: 402, title: "async" }]);
       // A write it never read: nothing to wait for, so it resolves at once.
       await sql.unsafe(`insert into ${t}_other values (401, 'elsewhere') on conflict (id) do nothing`);
       const started = Date.now();
       await live.sync();
       assert.ok(Date.now() - started < 1000, `sync waited ${Date.now() - started} ms for a write the query never read`);
+      // At the start of a WAL segment the insert position is past the segment's header, where no flush reaches.
+      await sql.unsafe("select pg_switch_wal()");
+      await live.sync();
       await live.close();
       await assert.rejects(live.sync(), (e) => e instanceof LiveError);
     });
@@ -384,5 +394,26 @@ describe("inside the server, one rerun per shared query", { skip: skip || !modes
     const deadline = Date.now() + 5000;
     while ((state = await server()).subscriptions > 0 && Date.now() < deadline) await sleep(50);
     assert.deepEqual([state.subscriptions, state.queries], [0, 0]);
+  });
+
+  test("after the worker restarts, a live query is made again, and sync waits for its new result", async () => {
+    const live = sql.unsafe<{ id: number }[]>("select id from messages where room = 1 order by id").live({ key: (r) => r.id });
+    await live.sync();
+    const ids = live.value!.map((r) => r.id);
+    await admin.unsafe("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_shared' and backend_type = 'kyber worker'");
+    // Written while no worker runs: only the result made again after the restart can show it.
+    await sql.unsafe("insert into messages values (5, 1, 'while it was down')");
+    await live.sync({ timeout: 20_000 });
+    assert.deepEqual(live.value!.map((r) => r.id), [...ids, 5]);
+    await sql.unsafe("insert into messages values (6, 1, 'after')");
+    await live.sync();
+    assert.deepEqual(live.value!.map((r) => r.id), [...ids, 5, 6]);
+    await live.close();
+  });
+
+  test("kyber.subscribe and kyber.next refuse a missing argument", async () => {
+    await assert.rejects(sql.unsafe("select * from kyber.subscribe(1, null)"), /takes a channel and a query/);
+    await assert.rejects(sql.unsafe("select * from kyber.subscribe(null, 'select 1')"), /takes a channel and a query/);
+    await assert.rejects(sql.unsafe("select * from kyber.next(1, null, 10, 1)"), /takes a channel, a seq, a wait and an epoch/);
   });
 });

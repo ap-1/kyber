@@ -43,6 +43,10 @@ CREATE FUNCTION kyber.next(channel bigint, after bigint, wait_ms integer, epoch 
   AS 'MODULE_PATHNAME', 'kyber_next' LANGUAGE C VOLATILE;
 COMMENT ON FUNCTION kyber.next(bigint, bigint, integer, bigint, pg_lsn) IS 'The results of this channel''s live queries after seq, waiting up to wait_ms for one, or until the worker has written every result of every commit before until_lsn; acknowledges everything up to after';
 
+CREATE FUNCTION kyber.position() RETURNS pg_lsn
+  AS 'MODULE_PATHNAME', 'kyber_position' LANGUAGE C VOLATILE;
+COMMENT ON FUNCTION kyber.position() IS 'A WAL position past the commit of every transaction visible now, flushed: a live query has caught up once it passes it';
+
 CREATE FUNCTION kyber.server() RETURNS text
   AS 'MODULE_PATHNAME', 'kyber_server' LANGUAGE C VOLATILE;
 COMMENT ON FUNCTION kyber.server() IS 'Whether live queries can rerun inside this server (kyber preloaded), and its worker';

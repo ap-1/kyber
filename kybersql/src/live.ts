@@ -359,32 +359,42 @@ export class LiveManager {
     for (const w of waiters) w();
   }
 
+  /** Resolves at the next sign of progress, or after `ms`. */
   #progress(ms: number): Promise<void> {
     return new Promise((resolve) => {
-      this.#waiters.add(resolve);
-      setTimeout(resolve, ms).unref();
+      const done = () => {
+        clearTimeout(timer);
+        this.#waiters.delete(done);
+        resolve();
+      };
+      const timer = setTimeout(done, ms);
+      timer.unref();
+      this.#waiters.add(done);
     });
   }
 
   /**
    * Resolves once a subscription's result reflects every transaction committed before the call.
-   * The target is the WAL flushed so far; inside the server, the worker says when every result of
-   * every commit before it is written, and in the client, the stream says how far it decoded and
-   * the subscription then has no rerun left.
+   * The target is kyber.position(), past the commit of every transaction visible now and flushed
+   * (an asynchronous commit is visible before its record is flushed); inside the server, the
+   * worker says when every result of every commit before it is written, and in the client, the
+   * stream says how far it decoded and the subscription then has no rerun left. A subscription
+   * being made again after its worker restarted has not caught up until its new result arrives.
    */
   async sync(sub: Subscription<any>, timeout: number): Promise<void> {
     const deadline = Date.now() + timeout;
     const c = await this.#pool.shared();
-    const target = parseLsn((await c.query("select pg_current_wal_flush_lsn()::text")).rows[0]![0]!);
+    const target = parseLsn((await c.query("select kyber.position()::text")).rows[0]![0]!);
     const mode = await this.#mode();
     for (;;) {
       if (sub.error !== undefined) throw sub.error;
       if (sub.closed) throw new LiveError("The live query closed before it caught up");
       const left = deadline - Date.now();
       if (mode === "server") {
-        if (sub.started && this.#server!.processed >= target) return;
+        const current = sub.started && !sub.resync;
+        if (current && this.#server!.processed >= target) return;
         if (left <= 0) throw new LiveError(`The live query did not catch up within ${timeout} ms`);
-        if (sub.started) await this.#server!.wait(target, Math.min(left, 5000));
+        if (current) await this.#server!.wait(target, Math.min(left, 5000));
         else await this.#progress(Math.min(left, 50));
         continue;
       }
@@ -898,12 +908,36 @@ class Server {
         sub.options.as?.role ?? null,
       ]);
       const [id, epoch] = r.rows[0] as [string, string];
+      // Made with a worker that another has since replaced: made again with the new one.
+      if (this.#epoch !== "0" && BigInt(epoch) < BigInt(this.#epoch)) {
+        sub.resync = true;
+        return this.subscribe(sub);
+      }
+      this.#adopt(epoch);
       this.#byId.set(id, sub);
       this.#ids.set(sub, id);
-      if (epoch !== this.#epoch) this.#epoch = epoch;
       this.#listening ??= this.#listen();
     } catch (e) {
       this.#fail(sub, e);
+    }
+  }
+
+  /**
+   * Takes the worker's epoch. Under a new one, the worker restarted: its outbox was emptied and its
+   * seq numbers began again, so this client reads from the beginning, and every query it made with
+   * the old worker is made again (the first subscription of all has none to make again).
+   */
+  #adopt(epoch: string): void {
+    if (epoch === this.#epoch) return;
+    const again = this.#epoch !== "0" ? [...this.#ids.keys()] : [];
+    this.#epoch = epoch;
+    this.#after = "0";
+    this.#processed = 0n;
+    this.#byId.clear();
+    this.#ids.clear();
+    for (const sub of again) {
+      sub.resync = true;
+      void this.subscribe(sub);
     }
   }
 
@@ -936,16 +970,8 @@ class Server {
   #receive(seq: string, id: string, body: Record<string, unknown>): void {
     if (BigInt(seq) > BigInt(this.#after)) this.#after = seq;
     if (id === "0") {
-      // The worker restarted (or this client subscribed before it ran): subscribe every query again.
-      const subs = [...this.#ids.keys()];
-      this.#byId.clear();
-      this.#ids.clear();
-      this.#epoch = String(body.epoch ?? "0");
-      this.#processed = 0n;
-      for (const sub of subs) {
-        sub.resync = true;
-        void this.subscribe(sub);
-      }
+      // The worker restarted, or none runs: every query is made again.
+      this.#adopt(String(body.epoch ?? "0"));
       return;
     }
     const sub = this.#byId.get(id);
