@@ -9,6 +9,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
 import { ConnectionError, Postgres, PostgresError } from "../src/index.ts";
+import { Types } from "../src/values.ts";
+import { liveModes } from "./helpers.ts";
 import { auth, certificates, error, fakeServer, ready } from "./fake-server.ts";
 
 const url = process.env.KYBER_TEST_PG;
@@ -230,23 +232,67 @@ describe("the client against a server", { skip }, () => {
     assert.equal(e?.code, "UNSAFE_TRANSACTION", String(e));
   });
 
-  test("a serialization failure at COMMIT rejects the transaction with the server's error", async () => {
-    await sql`insert into hard_t values (50, 'a') on conflict (id) do update set v = 'a'`;
-    const other = new Postgres(url!, { max: 1 });
+  test("an error raised by COMMIT itself rejects the transaction with the server's error", async () => {
+    await sql`drop table if exists hard_deferred`;
+    await sql`create table hard_deferred (id int unique deferrable initially deferred)`;
+    let reachedCommit = false;
+    const outcome = await timed(
+      sql.transaction(async (tx) => {
+        await tx`insert into hard_deferred values (1), (1)`; // checked only at COMMIT
+        reachedCommit = true;
+      }),
+    );
+    assert.ok(reachedCommit);
+    assert.ok(outcome.error instanceof PostgresError && outcome.error.code === "23505", String(outcome.error));
+    assert.deepEqual(await sql`select count(*)::int4 as n from hard_deferred`, [{ n: 0 }]);
+    await sql`drop table hard_deferred`;
+  });
+
+  test("a caught error recovered with a savepoint leaves the transaction to commit", async () => {
+    await sql`delete from hard_t where id in (80, 81)`;
+    const value = await sql.transaction(async (tx) => {
+      await tx`insert into hard_t values (80, 'a')`;
+      await tx`savepoint s1`;
+      await assert.rejects(async () => await tx`insert into hard_t values (80, 'duplicate')`, PostgresError);
+      await tx`rollback to savepoint s1`;
+      await tx`insert into hard_t values (81, 'b')`;
+      return "committed";
+    });
+    assert.equal(value, "committed");
+    assert.deepEqual(await sql`select id from hard_t where id in (80, 81) order by id`, [{ id: 80 }, { id: 81 }]);
+  });
+
+  test("a caught error a transaction does not recover from fails at COMMIT", async () => {
+    await assert.rejects(
+      sql.transaction(async (tx) => {
+        await tx`select 1/0`.then(undefined, () => {});
+      }),
+      /did not commit/,
+    );
+  });
+
+  test("BEGIN is refused on a pool of one connection too", async () => {
+    const c = new Postgres(url!, { max: 1 });
     try {
-      const outcome = await timed(
-        sql.transaction(
-          async (tx) => {
-            await tx`select v from hard_t where id = 50`;
-            await other`update hard_t set v = 'b' where id = 50`;
-            await tx`update hard_t set v = 'c' where id = 50`;
-          },
-          { isolationLevel: "Serializable" },
-        ),
-      );
-      assert.ok(outcome.error instanceof PostgresError && outcome.error.code === "40001", String(outcome.error));
+      const e = (await timed(c`begin`)).error as { code?: string };
+      assert.equal(e?.code, "UNSAFE_TRANSACTION", String(e));
+      const [{ pid }] = (await c<{ pid: number }[]>`select pg_backend_pid() as pid`) as [{ pid: number }];
+      assert.deepEqual(await admin`select state from pg_stat_activity where pid = ${pid}`, [{ state: "idle" }]);
     } finally {
-      await other.end();
+      await c.end();
+    }
+  });
+
+  test("PGTARGETSESSIONATTRS=any, libpq's default, is accepted", async () => {
+    const saved = process.env.PGTARGETSESSIONATTRS;
+    process.env.PGTARGETSESSIONATTRS = "any";
+    try {
+      const c = new Postgres(url!, { max: 1 });
+      assert.deepEqual(await c`select 1 as one`, [{ one: 1 }]);
+      await c.end();
+    } finally {
+      if (saved === undefined) delete process.env.PGTARGETSESSIONATTRS;
+      else process.env.PGTARGETSESSIONATTRS = saved;
     }
   });
 
@@ -371,6 +417,15 @@ describe("the client against a server", { skip }, () => {
     for (let i = 0; i < 3; i++) assert.deepEqual(await sql`select * from hard_plan`, [{ a: 1 }]);
     await sql`alter table hard_plan add column b text default 'new'`;
     assert.deepEqual(await sql`select * from hard_plan`, [{ a: 1, b: "new" }]);
+    // Inside a transaction, where a statement cached on the connection could not be retried.
+    const one = new Postgres(url!, { max: 1 });
+    try {
+      for (let i = 0; i < 3; i++) await one.transaction(async (tx) => tx`select * from hard_plan`);
+      await sql`alter table hard_plan add column c int default 3`;
+      assert.deepEqual(await one.transaction(async (tx) => tx`select * from hard_plan`), [{ a: 1, b: "new", c: 3 }]);
+    } finally {
+      await one.end();
+    }
     await sql`drop table hard_plan`;
   });
 
@@ -445,12 +500,25 @@ describe("the client against a server", { skip }, () => {
     }
   });
 
-  test("a DateStyle set inside a transaction leaves a timestamp its text, never a wrong instant", async () => {
+  test("a DateStyle other than ISO leaves a date and a timestamp their text, never a wrong instant", async () => {
     const [row] = await sql.transaction(async (tx) => {
       await tx`set local datestyle = 'SQL, DMY'`;
-      return tx<{ at: string }[]>`select timestamptz '2026-10-22 14:46:00+00' as at`;
+      return tx<Record<string, string>[]>`select timestamptz '2026-10-22 14:46:00+00' as at, timestamptz '2026-10-22 14:46:00+00'::text as at_text,
+        date '2026-10-22' as d, date '2026-10-22'::text as d_text`;
     });
-    assert.ok(!/Z$/.test(row!.at) || row!.at === "2026-10-22T14:46:00Z", row!.at);
+    assert.equal(row!.at, row!.at_text);
+    assert.equal(row!.d, row!.d_text);
+    assert.match(row!.d!, /^22\/10\/2026$/);
+    // Set for the session, on a connection of a client's own: the same.
+    const c = new Postgres(url!, { max: 1 });
+    try {
+      await c`set datestyle = 'German'`;
+      const [r] = await c<Record<string, string>[]>`select timestamp '2026-10-22 14:46:00' as ts, timestamp '2026-10-22 14:46:00'::text as ts_text`;
+      assert.equal(r!.ts, r!.ts_text);
+      assert.match(r!.ts!, /^22\.10\.2026 14:46:00$/);
+    } finally {
+      await c.end();
+    }
   });
 });
 
@@ -508,6 +576,43 @@ describe("types a database creates", { skip }, () => {
     }
   });
 
+  test("a created type is learned under contention for a pool of one, without a deadlock", async () => {
+    await sql`create type mood2 as enum ('up', 'down')`;
+    const one = new Postgres(db, { max: 1 });
+    try {
+      await one`select 1`;
+      // The pool's statement finishes while the transaction holds the only connection: its lookup
+      // must not hold up the transaction's own.
+      const pooled = one`select pg_sleep(0.2)::text as s, array['up']::mood2[] as m`.then((r) => r);
+      await new Promise((r) => setTimeout(r, 50));
+      const inTx = one.transaction(async (tx) => tx`select array['down']::mood2[] as m`);
+      const both = Promise.all([pooled, inTx]);
+      const outcome = await Promise.race([both, new Promise((r) => setTimeout(() => r("deadlock"), 5000))]);
+      assert.deepEqual(outcome, [[{ s: "", m: ["up"] }], [{ m: ["down"] }]]);
+      // Many at once, on the pool and in transactions, each type learned once whatever the order.
+      await sql`create type mood3 as enum ('x', 'y')`;
+      const many = await Promise.all(
+        Array.from({ length: 6 }, (_, i) => (i % 2 ? one.transaction(async (tx) => tx`select array['x']::mood3[] as m`) : one`select array['y']::mood3[] as m`.then((r) => r))),
+      );
+      assert.deepEqual(
+        many.map((r) => (r as { m: string[] }[])[0]!.m),
+        [["y"], ["x"], ["y"], ["x"], ["y"], ["x"]],
+      );
+    } finally {
+      await one.end();
+    }
+  });
+
+  test("a lookup that fails is not kept, and is asked again", async () => {
+    const types = new Types();
+    const oid = Number((await sql<{ oid: string }[]>`select 'mood[]'::regtype::oid::text as oid`)[0]!.oid);
+    await assert.rejects(types.learn([oid], async () => Promise.reject(new Error("lost")), false), /lost/);
+    assert.deepEqual(types.missing([oid]), [oid]);
+    await types.learn([oid], async (q) => (await sql.unsafe(q)).map((r) => Object.values(r) as (string | null)[]), true);
+    assert.deepEqual(types.missing([oid]), []);
+    assert.deepEqual(types.decoder(oid)("{happy,sad}"), ["happy", "sad"]);
+  });
+
   test("a live query decodes them too", async () => {
     const installed = (await sql`select 1 from pg_available_extensions where name = 'kyber'`).length > 0;
     if (!installed) return;
@@ -522,6 +627,34 @@ describe("types a database creates", { skip }, () => {
       await live.close();
     } finally {
       await fresh.end();
+    }
+  });
+});
+
+const live = await liveModes(url);
+
+describe("a replication stream starting as the client ends", { skip: live.skip || (live.modes.includes("client") ? false : "kyber is not created in the test database") }, () => {
+  test("no replication connection, and no slot, outlives end()", async () => {
+    const admin = new Postgres(url!, { max: 1 });
+    await admin`create table if not exists hard_feed (id int primary key)`;
+    try {
+      for (const delay of [2, 4, 6, 8, 12, 20, 40]) {
+        const app = `kybersql-feed-${delay}`;
+        const c = new Postgres(url!, { max: 2, applicationName: app, live: { mode: "client" } });
+        const q = c`select id from hard_feed`.watch();
+        q[Symbol.asyncIterator]().next().catch(() => {});
+        await new Promise((r) => setTimeout(r, delay));
+        await c.end();
+        let left = 1;
+        for (let i = 0; i < 40 && left > 0; i++) {
+          left = (await admin<{ n: number }[]>`select count(*)::int4 as n from pg_stat_activity where application_name = ${app}`)[0]!.n;
+          if (left > 0) await new Promise((r) => setTimeout(r, 50));
+        }
+        assert.equal(left, 0, `end() after ${delay} ms left a connection of the client's open`);
+      }
+    } finally {
+      await admin`drop table if exists hard_feed`;
+      await admin.end();
     }
   });
 });

@@ -99,7 +99,15 @@ export class Feed {
     // The statement settles only when the stream ends, which the stream itself reports.
     query.catch(() => {});
     const stream = (this.#stream = await query.writable());
-    stream.on("data", (d: Buffer) => this.#onCopy(d));
+    stream.on("data", (d: Buffer) => {
+      // A message this client cannot read ends the stream, as a lost one: thrown into postgres.js's
+      // reader, it would fail the statement by writing a Sync into the copy stream.
+      try {
+        this.#onCopy(d);
+      } catch (e) {
+        stream.destroy(e as Error);
+      }
+    });
     const lost = (e?: Error) => {
       if (this.#timer) clearInterval(this.#timer);
       if (this.#stopped) return;
@@ -109,6 +117,8 @@ export class Feed {
     };
     stream.on("error", (e: Error) => lost(e));
     stream.on("close", () => lost());
+    // The server ended the copy (CopyDone), which leaves no close to come.
+    stream.on("end", () => lost(new Error("The server ended the replication stream")));
     this.#timer = setInterval(() => this.#status(false), 10_000);
     this.#timer.unref();
   }

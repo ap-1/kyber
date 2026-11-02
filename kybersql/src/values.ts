@@ -50,7 +50,7 @@ export function arrayLiteral(values: readonly unknown[]): string {
     .join(",")}}`;
 }
 
-type Decoder = (text: string) => unknown;
+export type Decoder = (text: string) => unknown;
 
 const number: Decoder = (x) => Number(x);
 const identity: Decoder = (x) => x;
@@ -150,6 +150,16 @@ export function isoDate(x: string): string {
 }
 
 /**
+ * A `timestamp`'s text with `T` between its date and its time, its year as a date's (`isoDate`):
+ * `2026-10-20 10:00:00.5` is `2026-10-20T10:00:00.5`. Text in another DateStyle than ISO, which a
+ * session's own SET makes, and `infinity`, are left as they are.
+ */
+function timestamp(x: string): string {
+  if (x.charCodeAt(4) === 45 && x.charCodeAt(10) === 32) return isoDate(`${x.slice(0, 10)}T${x.slice(11)}`);
+  return /^\d{4,}-\d\d-\d\d /.test(x) ? isoDate(x.replace(" ", "T")) : x;
+}
+
+/**
  * A date or time parameter's text as Postgres reads it, the inverse of `isoYear`: Postgres refuses
  * an ISO 8601 extended year (`+010000-01-01`) and the year 0000, and reads `10000-01-01` and a year
  * before 1 as its own ` BC` form, year 1 − n, so `-000001` is `0002 … BC`. Any other text is left as
@@ -237,7 +247,7 @@ const SCALARS: Record<number, Decoder> = {
   3802: (x) => JSON.parse(x), // jsonb
   17: bytea,
   1082: isoDate, // date
-  1114: (x) => isoDate(x.replace(" ", "T")), // timestamp
+  1114: timestamp,
   1184: instant, // timestamptz
   1186: duration, // interval
 };
@@ -358,11 +368,12 @@ where e.typarray = any(${list}) or (e.oid = any(${list}) and e.typcategory <> 'A
  */
 export class Types {
   readonly #known = new Map<number, Decoder>();
-  #learning: Promise<void> = Promise.resolve();
+  /** Lookups on the shared pool still running, by each oid they read: one asked again waits for it. */
+  readonly #pending = new Map<number, Promise<void>>();
 
-  /** The decoder for a column of type `oid`, once `learn` has run for it. */
+  /** The decoder for a column of type `oid`: a built-in type's, a learned one's, or else its text. */
   decoder(oid: number): Decoder {
-    return builtinDecoder(oid) ?? this.#known.get(oid) ?? identity;
+    return oid < FIRST_CREATED_OID ? decoderFor(oid) : (this.#known.get(oid) ?? identity);
   }
 
   /** The created types among `oids` this client has not learned yet. */
@@ -372,29 +383,48 @@ export class Types {
     return out;
   }
 
-  /** Reads the decoders of the created types among `oids` from the catalog, through `load`. */
-  learn(oids: Iterable<number>, load: Load): Promise<void> {
-    // One catalog query at a time, each for what the ones before it did not learn.
-    const next = this.#learning.then(async () => {
-      const missing = this.missing(oids);
-      if (missing.length === 0) return;
-      const rows = await load(catalogSql(missing));
-      const wanted = new Set(missing);
-      const arrays = new Set<number>();
-      for (const [array, base, isText, delim, oid, name] of rows) {
-        // An element's decoder: a built-in base type's, else by the base type's name; none for a row value or an array.
-        const element = isText === "true" ? undefined : (builtinDecoder(Number(base)) ?? CREATED[name ?? ""] ?? identity);
-        if (wanted.has(Number(array))) {
-          arrays.add(Number(array));
-          const d = delim ?? ",";
-          this.#known.set(Number(array), element === undefined ? identity : (x) => parseArray(x, element, d));
-        }
-        if (wanted.has(Number(oid)) && !arrays.has(Number(oid))) this.#known.set(Number(oid), element ?? identity);
+  /**
+   * Reads the decoders of the created types among `oids` from the catalog, through `load`; rejects
+   * when the catalog query fails, learning nothing, so the next result asks again. A lookup on
+   * the shared pool (`shared`) waits for one already running there for the same oid, rather than
+   * asking twice. A lookup on a connection of the caller's own (a transaction's, a live query's)
+   * never waits for another: one on the pool may be waiting for that very connection, which would
+   * be a deadlock on a pool of one. Two lookups of one type at once at worst ask the catalog twice.
+   */
+  async learn(oids: Iterable<number>, load: Load, shared: boolean): Promise<void> {
+    let missing = this.missing(oids);
+    if (shared) {
+      const running = [...new Set(missing.map((oid) => this.#pending.get(oid)).filter((p) => p !== undefined))];
+      if (running.length) await Promise.all(running);
+      missing = this.missing(missing);
+    }
+    if (missing.length === 0) return;
+    const lookup = this.#lookup(missing, load);
+    if (shared) {
+      const settled = lookup.catch(() => {});
+      for (const oid of missing) this.#pending.set(oid, settled);
+      void settled.then(() => {
+        for (const oid of missing) if (this.#pending.get(oid) === settled) this.#pending.delete(oid);
+      });
+    }
+    await lookup;
+  }
+
+  async #lookup(missing: number[], load: Load): Promise<void> {
+    const rows = await load(catalogSql(missing));
+    const wanted = new Set(missing);
+    const arrays = new Set<number>();
+    for (const [array, base, isText, delim, oid, name] of rows) {
+      // An element's decoder: a built-in base type's, else by the base type's name; none for a row value or an array.
+      const element = isText === "true" ? undefined : (builtinDecoder(Number(base)) ?? CREATED[name ?? ""] ?? identity);
+      if (wanted.has(Number(array))) {
+        arrays.add(Number(array));
+        const d = delim ?? ",";
+        this.#known.set(Number(array), element === undefined ? identity : (x) => parseArray(x, element, d));
       }
-      for (const oid of missing) if (!this.#known.has(oid)) this.#known.set(oid, identity);
-    });
-    this.#learning = next.catch(() => {});
-    return next;
+      if (wanted.has(Number(oid)) && !arrays.has(Number(oid))) this.#known.set(Number(oid), element ?? identity);
+    }
+    for (const oid of missing) if (!this.#known.has(oid)) this.#known.set(oid, identity);
   }
 }
 

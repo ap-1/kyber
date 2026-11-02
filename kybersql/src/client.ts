@@ -42,7 +42,7 @@ export interface Result {
 }
 
 /** The query postgres.js returns: a promise, read as arrays of values or of their bytes. */
-interface PgQuery extends PromiseLike<PgRows> {
+interface PgQuery extends Promise<PgRows> {
   values(): PgQuery;
   raw(): PgQuery;
   cancel(): Promise<void>;
@@ -68,31 +68,64 @@ const UNKNOWN = 705;
 
 /**
  * Runs one statement on a postgres.js handle: every parameter text (or null) the server reads as
- * the parameter's type, every value back as text. `prepare` names the statement on the connection,
- * so that its next run is one round trip; a live query's capture runs unnamed, so that each run is
- * planned with its own values.
+ * the parameter's type, every value back as text. Every statement is unnamed, as libpq's
+ * PQexecParams sends one: Parse, Bind, Describe, Execute and Sync in one round trip, planned for
+ * its own values, never cached on the connection. So a transaction pooler that hands each
+ * transaction another backend never meets a statement it does not have, and no DDL leaves a cached
+ * plan whose result no longer fits ("cached plan must not change result type").
+ *
+ * `shared` says `h` is the pool, shared by every caller: a statement that begins a transaction
+ * there is refused before it is sent, whatever the pool's size, since the statements behind it on
+ * that connection would run inside it.
  */
-export async function execute(h: PgHandle, text: boolean, statement: string, params: readonly (string | null)[], prepare = true): Promise<Result> {
-  if (COPY_IN.test(statement) && STDIN.test(statement)) throw new TypeError(COPY_REFUSED);
+export function execute(h: PgHandle, text: boolean, statement: string, params: readonly (string | null)[], shared = false): Promise<Result> {
+  if (LEADING.test(statement)) {
+    if (COPY_IN.test(statement) && STDIN.test(statement)) return Promise.reject(new TypeError(COPY_REFUSED));
+    if (shared && BEGINS.test(statement))
+      return Promise.reject(Object.assign(new Error("A transaction begins with sql.transaction(), not a BEGIN on the shared pool, whose connection other statements share"), { code: "UNSAFE_TRANSACTION" }));
+  }
   const args = new Array<unknown>(params.length);
   for (let i = 0; i < params.length; i++) args[i] = h.typed(params[i], UNKNOWN);
-  let r: PgRows;
+  let q: PgQuery;
   try {
-    const q = h.unsafe(statement, args, { prepare, simple: false });
-    r = await (text ? q.values() : q.raw());
+    q = h.unsafe(statement, args, { prepare: false, simple: false });
+    q = text ? q.values() : q.raw();
   } catch (e) {
-    throw translate(e);
+    return Promise.reject(translate(e));
   }
-  if (!Array.isArray(r)) refuseCopy(r);
+  // postgres.js's query is a Promise subclass, which `await` would resolve through one more job: then() is one hop.
+  return q.then(text ? textResult : rawResult, rethrow);
+}
+
+const rethrow = (e: unknown): never => {
+  throw translate(e);
+};
+
+function fields(r: PgRows): Field[] {
   const columns = r.columns ?? [];
-  const fields = new Array<Field>(columns.length);
+  const out = new Array<Field>(columns.length);
   for (let i = 0; i < columns.length; i++) {
     const c = columns[i]!;
-    fields[i] = { name: c.name, table: c.table, column: c.number, type: c.type };
+    out[i] = { name: c.name, table: c.table, column: c.number, type: c.type };
   }
-  const rows = text ? (r as (string | null)[][]) : (r as (Uint8Array | null)[][]).map((row) => row.map((v) => (v === null ? null : Buffer.from(v.buffer, v.byteOffset, v.byteLength).toString("utf8"))));
-  return { fields, rows, command: r.command, count: r.count };
+  return out;
 }
+
+function textResult(r: PgRows): Result {
+  if (!Array.isArray(r)) refuseCopy(r);
+  return { fields: fields(r), rows: r as (string | null)[][], command: r.command, count: r.count };
+}
+
+function rawResult(r: PgRows): Result {
+  if (!Array.isArray(r)) refuseCopy(r);
+  const rows = (r as (Uint8Array | null)[][]).map((row) => row.map((v) => (v === null ? null : Buffer.from(v.buffer, v.byteOffset, v.byteLength).toString("utf8"))));
+  return { fields: fields(r), rows, command: r.command, count: r.count };
+}
+
+/** Statements whose first word asks for a closer look: COPY, BEGIN, START. */
+const LEADING = /^(?:\s+|--[^\n]*(?:\n|$)|\/\*[\s\S]*?\*\/)*(?:copy|begin|start)\b/i;
+/** BEGIN, or START TRANSACTION, after any comments. */
+const BEGINS = /^(?:\s+|--[^\n]*(?:\n|$)|\/\*[\s\S]*?\*\/)*(?:begin|start\s+transaction)\b/i;
 
 const COPY_REFUSED = "COPY FROM STDIN and COPY TO STDOUT stream their data, which kybersql's statements do not take";
 /**
@@ -143,7 +176,8 @@ function pgOptions(o: ConnectionOptions, max: number): postgres.Options<Record<s
     ...(o.targetSessionAttrs && o.targetSessionAttrs !== "any" ? { target_session_attrs: o.targetSessionAttrs } : {}),
     max,
     connect_timeout: (o.connectTimeoutMs ?? 30_000) / 1000,
-    prepare: true,
+    // Unnamed statements: see `execute`.
+    prepare: false,
     fetch_types: false,
     types: TEXT_TYPES,
     // DateStyle is pinned for the decoders: a role's default could otherwise change a date's text.
@@ -185,11 +219,27 @@ function ssl(o: ConnectionOptions): postgres.Options<{}>["ssl"] {
  */
 export function single(o: ConnectionOptions, params: Record<string, string>): PgClient {
   const options = pgOptions(o, 1);
-  return postgres({ ...options, idle_timeout: null, max_lifetime: null, connection: { ...options.connection, ...params } }) as unknown as PgClient;
+  return create({ ...options, idle_timeout: null, max_lifetime: null, connection: { ...options.connection, ...params } });
+}
+
+/**
+ * A postgres.js client. postgres.js reads PGTARGETSESSIONATTRS itself where no option names it, and
+ * refuses libpq's default, `any`, which kybersql has read and passes as no option: the variable is
+ * left out while the client reads its options.
+ */
+function create(options: postgres.Options<Record<string, postgres.PostgresType>>): PgClient {
+  const env = process.env;
+  if (env.PGTARGETSESSIONATTRS !== "any") return postgres(options) as unknown as PgClient;
+  delete env.PGTARGETSESSIONATTRS;
+  try {
+    return postgres(options) as unknown as PgClient;
+  } finally {
+    env.PGTARGETSESSIONATTRS = "any";
+  }
 }
 
 /** A Link to a client kybersql makes, from its connection options; `max` connections at most. */
 export function connect(o: ConnectionOptions, max: number): Link {
-  const sql = postgres(pgOptions(o, max)) as unknown as PgClient;
+  const sql = create(pgOptions(o, max));
   return { sql, text: true, open: (params) => single(o, params), end: () => sql.end() };
 }

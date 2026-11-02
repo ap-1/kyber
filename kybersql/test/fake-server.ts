@@ -59,6 +59,7 @@ export async function fakeServer(script: (peer: Peer) => Promise<void>): Promise
         wake?.();
       });
     listen(raw);
+    raw.on("close", () => wake?.());
     const peer: Peer = {
       async next() {
         for (;;) {
@@ -77,10 +78,7 @@ export async function fakeServer(script: (peer: Peer) => Promise<void>): Promise
             }
           }
           if (socket.destroyed) throw new Error("closed");
-          await new Promise<void>((r) => {
-            wake = r;
-            socket.once("close", r);
-          });
+          await new Promise<void>((r) => (wake = r));
         }
       },
       write: (bytes) => void socket.write(bytes),

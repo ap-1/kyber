@@ -26,7 +26,7 @@ export interface Statement<T> {
   params: readonly (string | null)[];
   decode(rows: (string | null)[][], fields: Field[]): T;
   /** Learns what `decode` needs of the columns' types, through `h`, before it runs; undefined when it needs nothing. */
-  learn?(fields: Field[], h: PgHandle): Promise<void> | undefined;
+  learn?(fields: Field[], h: PgHandle, shared: boolean): Promise<void> | undefined;
 }
 
 type RowOf<T> = T extends readonly (infer R)[] ? R : never;
@@ -324,7 +324,7 @@ function asSubscriber(q: Query, sub: Subscription<any>): Promise<unknown> {
 }
 
 /** One statement on a connection: its text, its parameters as text, whether to name it there. */
-type Query = (text: string, params?: readonly (string | null)[], prepare?: boolean) => Promise<Result>;
+type Query = (text: string, params?: readonly (string | null)[]) => Promise<Result>;
 
 /** Recent commits kept for the runs to check: more than any run's window of commits not yet visible. */
 const LOG_SIZE = 10_000;
@@ -355,17 +355,17 @@ export class LiveManager {
   }
 
   /** One statement on the shared pool. */
-  #query: Query = (text, params = [], prepare = true) => execute(this.#link.sql, this.#link.text, text, params, prepare);
+  #query: Query = (text, params = []) => execute(this.#link.sql, this.#link.text, text, params, true);
 
   /** A connection of the pool's for this caller alone, until `release`, and a way to run statements on it. */
   async #reserve(): Promise<{ query: Query; handle: PgHandle; release(): void }> {
     const h = await this.#link.sql.reserve();
-    return { query: (text, params = [], prepare = true) => execute(h, this.#link.text, text, params, prepare), handle: h, release: () => h.release() };
+    return { query: (text, params = []) => execute(h, this.#link.text, text, params), handle: h, release: () => h.release() };
   }
 
   /** Learns the types a statement's decode needs, through `h`, when it needs any. */
   async #learn(sub: Subscription<any>, fields: Field[], h: PgHandle): Promise<void> {
-    const learning = sub.statement.learn?.(fields, h);
+    const learning = sub.statement.learn?.(fields, h, false);
     if (learning) await learning;
   }
 
@@ -550,13 +550,21 @@ export class LiveManager {
           );
         throw hint ? new LiveError(`${(e as Error).message} (${hint})`, { cause: e }) : e;
       }
-      // kyber takes read sets only from the stream's own role.
-      const queries = (await this.#query("select current_user")).rows[0]![0];
-      if (queries !== feed.role) {
+      // From here every way out but the last stops the stream, so that no replication connection,
+      // and no slot, outlives the start: the client may end, or its last live query close, while it starts.
+      try {
+        if (this.#ended) throw new LiveError("The client ended");
+        // kyber takes read sets only from the stream's own role.
+        const queries = (await this.#query("select current_user")).rows[0]![0];
+        if (queries !== feed.role)
+          throw new LiveError(
+            `kyber registers a live query's read set on the replication stream only from the stream's own role: the stream signs in as "${feed.role}" and the queries as "${queries}". Use one role for both.`,
+          );
+        if (this.#ended) throw new LiveError("The client ended");
+        if (this.#subs.size === 0) throw new LiveError("Every live query closed while the stream was starting");
+      } catch (e) {
         await feed.stop();
-        throw new LiveError(
-          `kyber registers a live query's read set on the replication stream only from the stream's own role: the stream signs in as "${feed.role}" and the queries as "${queries}". Use one role for both.`,
-        );
+        throw e;
       }
       this.#feed = feed;
       return feed;
@@ -801,8 +809,8 @@ export class LiveManager {
     const begin = q("begin isolation level repeatable read read only");
     const as = asSubscriber(q, sub);
     const head = q("select pg_current_snapshot()::text, kyber.capture_begin()");
-    // Unnamed, so that every run is planned for its own values, as the observer saw the first.
-    const body = q(s.text, s.params, false);
+    // Unnamed, as every statement is, so that every run is planned for its own values.
+    const body = q(s.text, s.params);
     const tail = q("select kyber.capture_end($1, $2)", [feed.slot, String(sub.id)]);
     // A transaction a statement failed in answers COMMIT with ROLLBACK: either way it has ended.
     const end = q("commit");
@@ -831,8 +839,12 @@ export class LiveManager {
     }
     this.#subs.clear();
     const f = this.#feed;
+    const starting = this.#starting;
     this.#feed = undefined;
+    this.#starting = undefined;
     await f?.stop();
+    // A stream still starting stops itself once it sees the client ended; wait for that.
+    await starting?.then((feed) => feed.stop(), () => {});
     await this.#server?.stop();
   }
 }
@@ -902,16 +914,22 @@ class Server {
 
   /**
    * Applies what kyber.next returned, after every batch read before it. A result whose columns are
-   * of a type the database created is applied once that type is learned, through `h`.
+   * of a type the database created is applied once that type is learned, through `h`; a live
+   * query whose type could not be learned fails with the reason, since its values would otherwise
+   * be text now and decoded later, which would read as changed rows.
    */
   #apply(rows: [string, string, string][], h: PgHandle): Promise<void> {
     const next = this.#applying.then(async () => {
       const bodies = rows.map(([seq, id, body]) => [seq, id, JSON.parse(body) as Record<string, unknown>] as const);
-      const oids = bodies.flatMap(([, , body]) => (Array.isArray(body.cols) ? (body.cols as [string, number][]).map(([, type]) => type) : []));
-      const subs = new Set(bodies.map(([, id]) => this.#byId.get(id)).filter((s) => s !== undefined));
-      for (const sub of subs) {
-        const learning = sub.statement.learn?.(oids.map((type) => ({ name: "", type, table: 0, column: 0 })), h);
-        if (learning) await learning.catch(() => {});
+      for (const [, id, body] of bodies) {
+        const sub = this.#byId.get(id);
+        if (!sub || !Array.isArray(body.cols)) continue;
+        const fields = (body.cols as [string, number][]).map(([name, type]) => ({ name, type, table: 0, column: 0 }));
+        try {
+          await sub.statement.learn?.(fields, h, false);
+        } catch (e) {
+          this.#fail(sub, new LiveError(`The types of the live query's columns could not be read from the catalog: ${(e as Error).message}`, { cause: e }));
+        }
       }
       for (const [seq, id, body] of bodies) {
         if (id === "-1") {

@@ -10,7 +10,7 @@ import { connect, execute, type Field, type Link, type PgHandle } from "./client
 import { LiveManager, type LiveQuery, type LiveQueryOptions, type Statement } from "./live.ts";
 import { type Options, resolve } from "./options.ts";
 import { type PostgresQuery, type StandardQueryV1, standardQuery, type StandardTypedV1 } from "./standard.ts";
-import { encode, Types } from "./values.ts";
+import { type Decoder, encode, Types } from "./values.ts";
 
 export type { Field } from "./client.ts";
 import { translate } from "./errors.ts";
@@ -107,35 +107,53 @@ export class PendingQuery<T> implements PromiseLike<T> {
 /** How a client reads rows written by hand: each column's decoder by its type, the created types learned from the catalog. */
 interface RowDecoder {
   decode(rows: (string | null)[][], fields: Field[]): Row[];
-  /** Learns the types the database created among the columns, through `h`; undefined when every one is known. */
-  learn(fields: Field[], h: PgHandle): Promise<void> | undefined;
+  /**
+   * Learns the types the database created among the columns, through `h` (`shared` when it is the
+   * pool); undefined when every one is known, and rejects when the catalog query fails.
+   */
+  learn(fields: Field[], h: PgHandle, shared: boolean): Promise<void> | undefined;
+}
+
+/** Builds one row from its values' text and each column's decoder. */
+type RowBuilder = (raw: (string | null)[], decoders: Decoder[]) => Row;
+
+/** The builders of the result shapes met so far, by column names; a client that writes SQL as it goes keeps the latest thousand. */
+const builders = new Map<string, RowBuilder>();
+
+/**
+ * A row builder for these column names: an object literal with a property per column, so that
+ * every row of a shape shares one hidden class. A name is a computed key, so `__proto__` is an own
+ * property like any other, never the row's prototype (a JSON value there would lend its keys to
+ * the row). A name that repeats keeps its last column, as an assignment would.
+ */
+function builder(fields: Field[]): RowBuilder {
+  let key = "";
+  for (const f of fields) key += `${f.name.length}:${f.name}`;
+  let b = builders.get(key);
+  if (b === undefined) {
+    const props = fields.map((f, i) => `[${JSON.stringify(f.name)}]: raw[${i}] === null ? null : d[${i}](raw[${i}])`);
+    b = new Function("raw", "d", `return { ${props.join(", ")} };`) as RowBuilder;
+    if (builders.size >= 1000) builders.clear();
+    builders.set(key, b);
+  }
+  return b;
 }
 
 function rowDecoder(types: Types, text: boolean): RowDecoder {
   return {
     /** Rows written by hand, as objects whose values are decoded by each column's type. */
     decode(rows, fields) {
-      const decoders = fields.map((f) => types.decoder(f.type));
-      // A column named `__proto__` is an own property like any other: assigned, it would set the
-      // row's prototype, and a JSON value there would lend its keys to the row.
-      const proto = fields.map((f) => f.name === "__proto__");
-      return rows.map((raw) => {
-        const row: Row = {};
-        for (let i = 0; i < fields.length; i++) {
-          const v = raw[i];
-          const value = v === null || v === undefined ? null : decoders[i]!(v);
-          if (proto[i]) Object.defineProperty(row, "__proto__", { value, enumerable: true, writable: true, configurable: true });
-          else row[fields[i]!.name] = value;
-        }
-        return row;
-      });
+      const decoders = new Array<Decoder>(fields.length);
+      for (let i = 0; i < fields.length; i++) decoders[i] = types.decoder(fields[i]!.type);
+      const build = builder(fields);
+      const out = new Array<Row>(rows.length);
+      for (let r = 0; r < rows.length; r++) out[r] = build(rows[r]!, decoders);
+      return out;
     },
-    learn(fields, h) {
-      if (types.missing(fields.map((f) => f.type)).length === 0) return undefined;
-      return types.learn(
-        fields.map((f) => f.type),
-        async (q) => (await execute(h, text, q, [])).rows,
-      );
+    learn(fields, h, shared) {
+      const oids = fields.map((f) => f.type);
+      if (types.missing(oids).length === 0) return undefined;
+      return types.learn(oids, (q) => execute(h, text, q, []).then((r) => r.rows), shared);
     },
   };
 }
@@ -193,17 +211,27 @@ function queryable(
   }) as Queryable;
 }
 
-/** Runs a statement on a postgres.js handle: its rows as text, the created types among its columns learned, then decoded. */
-async function execute_<T>(h: PgHandle, text: boolean, s: Statement<T>): Promise<T> {
-  const r = await execute(h, text, s.text, s.params);
-  const learning = s.learn?.(r.fields, h);
-  if (learning) await learning;
-  return s.decode(r.rows, r.fields);
+/**
+ * Runs a statement on a postgres.js handle (`shared` when it is the pool): its rows as text, the
+ * created types among its columns learned, then decoded. The statement has run by the time a type
+ * is looked up, and may have written: a lookup that fails leaves those columns their text, as
+ * every other type the client does not know is, rather than reporting a statement that ran as one
+ * that failed. The next result with that type looks it up again.
+ */
+function run<T>(h: PgHandle, text: boolean, s: Statement<T>, shared: boolean): Promise<T> {
+  return execute(h, text, s.text, s.params, shared).then((r) => {
+    const learning = s.learn?.(r.fields, h, shared);
+    if (!learning) return s.decode(r.rows, r.fields);
+    return learning.then(
+      () => s.decode(r.rows, r.fields),
+      () => s.decode(r.rows, r.fields),
+    );
+  });
 }
 
 const ISOLATION = { ReadUncommitted: "READ UNCOMMITTED", ReadCommitted: "READ COMMITTED", RepeatableRead: "REPEATABLE READ", Serializable: "SERIALIZABLE" };
 
-/** The mode a transaction begins in: BEGIN's options, as postgres.js's begin(mode) takes them. */
+/** The BEGIN a transaction starts with, its options included. */
 function transactionMode(o: TransactionOptions): string {
   let mode = "";
   if (o.isolationLevel) {
@@ -213,7 +241,7 @@ function transactionMode(o: TransactionOptions): string {
   }
   if (o.readOnly !== undefined) mode += o.readOnly ? " read only" : " read write";
   if (o.deferrable !== undefined) mode += o.deferrable ? " deferrable" : " not deferrable";
-  return mode.trim().toLowerCase();
+  return `begin${mode.toLowerCase()}`;
 }
 
 /**
@@ -243,9 +271,9 @@ function over(link: Link, max: number, options: Options): Sql {
   const rows = rowDecoder(types, link.text);
   const manager = new LiveManager(link, max, types, options.live ?? {});
 
-  const run = <T>(s: Statement<T>): Promise<T> => execute_(link.sql, link.text, s);
+  const onPool = <T>(s: Statement<T>): Promise<T> => run(link.sql, link.text, s, true);
   const watch = <T>(s: Statement<T>, o: LiveQueryOptions<T>): LiveQuery<T> => manager.subscribe(s, o);
-  const sql = queryable(run, watch, rows) as Sql;
+  const sql = queryable(onPool, watch, rows) as Sql;
 
   return Object.assign(sql, {
     options,
@@ -256,33 +284,35 @@ function over(link: Link, max: number, options: Options): Sql {
       return manager.subscribe(fromStandard(q, input), (opts as LiveQueryOptions<unknown> | undefined) ?? {});
     },
     async transaction<T>(fn: (tx: Transaction) => Promise<T>, o: TransactionOptions = {}): Promise<T> {
-      const mode = transactionMode(o);
-      // postgres.js rolls back a transaction a statement in it failed, even one whose error the
-      // function caught, and rejects with that error; or rejects TRANSACTION_ROLLED_BACK when the
-      // server answers COMMIT with ROLLBACK. Either way it did not commit, which is what kybersql says.
-      const failed = new Set<unknown>();
-      let resolved = false;
+      const begin = transactionMode(o);
+      // A connection of the pool's for this transaction alone, with kybersql's own BEGIN and COMMIT:
+      // a statement that failed and that the function caught (and recovered from, with a
+      // savepoint) is the function's business, and only the server's answer to COMMIT says whether
+      // the transaction committed. Released, postgres.js closes a connection left in a transaction.
+      let h: Awaited<ReturnType<Link["sql"]["reserve"]>>;
       try {
-        return await link.sql.begin(mode, async (h) => {
-          const tx = queryable(
-            <T>(s: Statement<T>) =>
-              execute_(h, link.text, s).catch((e) => {
-                // postgres.js's own error, which it rethrows, is the cause of kybersql's.
-                failed.add((e as { cause?: unknown } | null)?.cause ?? e);
-                throw e;
-              }),
-            undefined,
-            rows,
-          ) as Transaction;
-          const value = await fn(tx);
-          resolved = true;
-          return value;
-        });
+        h = await link.sql.reserve();
       } catch (e) {
-        const rolledBack = (e as { code?: unknown } | null)?.code === "TRANSACTION_ROLLED_BACK";
-        if (resolved && (rolledBack || failed.has(e))) throw new Error("The transaction did not commit: a statement in it failed", { cause: translate(e) });
-        // What the function threw is the caller's own; postgres.js's (BEGIN, COMMIT, a lost connection) is translated.
-        throw translate(e, false);
+        throw translate(e);
+      }
+      const control = (statement: string) => execute(h, link.text, statement, []);
+      try {
+        const began = control(begin);
+        const tx = queryable(<T>(s: Statement<T>) => run(h, link.text, s, false), undefined, rows) as Transaction;
+        let value: T;
+        try {
+          await began;
+          value = await fn(tx);
+        } catch (e) {
+          await control("rollback").catch(() => {});
+          throw e;
+        }
+        // A COMMIT of a failed transaction answers ROLLBACK: it did not commit.
+        const done = await control("commit");
+        if (done.command === "ROLLBACK") throw new Error("The transaction did not commit: a statement in it failed");
+        return value;
+      } finally {
+        h.release();
       }
     },
     async end(): Promise<void> {
