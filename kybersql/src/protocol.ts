@@ -113,10 +113,11 @@ export class Reader {
 
   /** Appends bytes from the socket and returns every message they complete. */
   push(chunk: Uint8Array): Message[] {
-    let data: Uint8Array;
-    if (this.#pending.length === 0) data = chunk;
+    // A Buffer, so that each message's body is one too and its text decodes by Buffer#toString.
+    let data: Buffer;
+    if (this.#pending.length === 0) data = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
     else {
-      data = new Uint8Array(this.#pending.length + chunk.length);
+      data = Buffer.allocUnsafe(this.#pending.length + chunk.length);
       data.set(this.#pending);
       data.set(chunk, this.#pending.length);
     }
@@ -233,7 +234,7 @@ export function dataRow(body: Uint8Array): (string | null)[] {
     pos += 4;
     if (len < 0) row[i] = null;
     else {
-      row[i] = decoder.decode(body.subarray(pos, pos + len));
+      row[i] = Buffer.isBuffer(body) ? body.toString("utf8", pos, pos + len) : decoder.decode(body.subarray(pos, pos + len));
       pos += len;
     }
   }

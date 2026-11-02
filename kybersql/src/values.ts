@@ -45,8 +45,64 @@ type Decoder = (text: string) => unknown;
 const number: Decoder = (x) => Number(x);
 const identity: Decoder = (x) => x;
 
-/** A `timestamptz` as an instant in UTC, its fraction kept: `2026-10-22T14:46:00.123456Z`. */
+/** Days from 1970-01-01 to a date of the proleptic Gregorian calendar (H. Hinnant's days_from_civil). */
+function daysFromCivil(y: number, m: number, d: number): number {
+  if (m <= 2) y -= 1;
+  const era = Math.floor(y / 400);
+  const yoe = y - era * 400;
+  const doy = Math.floor((153 * (m > 2 ? m - 3 : m + 9) + 2) / 5) + d - 1;
+  return era * 146097 + yoe * 365 + Math.floor(yoe / 4) - Math.floor(yoe / 100) + doy - 719468;
+}
+
+const TWO = Array.from({ length: 100 }, (_, i) => String(i).padStart(2, "0"));
+const digit = (x: string, i: number) => x.charCodeAt(i) - 48;
+const two = (x: string, i: number) => digit(x, i) * 10 + digit(x, i + 1);
+
+/**
+ * A `timestamptz` as an instant in UTC, its fraction kept: `2026-10-22T14:46:00.123456Z`. The
+ * server's usual text, `YYYY-MM-DD HH:MM:SS[.ffffff]±HH[:MM[:SS]]` with a year from 1000 to 9999,
+ * is read by position and shifted by integer arithmetic; anything else (BC, infinity, other
+ * years) goes to `slowInstant`.
+ */
 export function instant(x: string): string {
+  const n = x.length;
+  if (n < 22 || x.charCodeAt(4) !== 45 || x.charCodeAt(10) !== 32 || x.charCodeAt(0) === 48 || x.charCodeAt(n - 1) === 67 /* …BC */) return slowInstant(x);
+  let i = 19;
+  if (x.charCodeAt(19) === 46) {
+    i = 20;
+    while (i < n && x.charCodeAt(i) >= 48 && x.charCodeAt(i) <= 57) i++;
+  }
+  const sign = x.charCodeAt(i);
+  if (sign !== 43 && sign !== 45) return slowInstant(x);
+  const frac = i > 19 ? x.slice(19, i) : "";
+  const zone = n - i - 1;
+  if (zone === 2 && x.charCodeAt(i + 1) === 48 && x.charCodeAt(i + 2) === 48) return `${x.slice(0, 10)}T${x.slice(11, 19)}${frac}Z`;
+  if (zone !== 2 && zone !== 5 && zone !== 8) return slowInstant(x);
+  const offset = (sign === 45 ? -1 : 1) * (two(x, i + 1) * 3600 + (zone >= 5 ? two(x, i + 4) * 60 : 0) + (zone === 8 ? two(x, i + 7) : 0));
+  const year = two(x, 0) * 100 + two(x, 2);
+  let seconds = two(x, 11) * 3600 + two(x, 14) * 60 + two(x, 17) - offset;
+  let days = daysFromCivil(year, two(x, 5), two(x, 8));
+  const shift = Math.floor(seconds / 86400);
+  days += shift;
+  seconds -= shift * 86400;
+  // Back from days to a date (H. Hinnant's civil_from_days).
+  const z = days + 719468;
+  const era = Math.floor(z / 146097);
+  const doe = z - era * 146097;
+  const yoe = Math.floor((doe - Math.floor(doe / 1460) + Math.floor(doe / 36524) - Math.floor(doe / 146096)) / 365);
+  const doy = doe - (365 * yoe + Math.floor(yoe / 4) - Math.floor(yoe / 100));
+  const mp = Math.floor((5 * doy + 2) / 153);
+  const d = doy - Math.floor((153 * mp + 2) / 5) + 1;
+  const m = mp < 10 ? mp + 3 : mp - 9;
+  const y = yoe + era * 400 + (m <= 2 ? 1 : 0);
+  if (y < 1000 || y > 9999) return slowInstant(x);
+  const h = Math.floor(seconds / 3600);
+  const mi = Math.floor((seconds % 3600) / 60);
+  return `${y}-${TWO[m]}-${TWO[d]}T${TWO[h]}:${TWO[mi]}:${TWO[seconds % 60]}${frac}Z`;
+}
+
+/** A `timestamptz` of any text the server writes: BC dates and years below 1000 or past 9999 included. */
+export function slowInstant(x: string): string {
   const m = /^(\d{4,})-(\d\d)-(\d\d) (\d\d):(\d\d):(\d\d)(\.\d+)?([+-])(\d\d)(?::?(\d\d))?(?::?(\d\d))?( BC)?$/.exec(x);
   if (!m || m[12]) return x; // infinity, -infinity, BC: the server's text
   const offset = (m[8] === "-" ? -1 : 1) * (Number(m[9]) * 3600 + Number(m[10] ?? 0) * 60 + Number(m[11] ?? 0));
