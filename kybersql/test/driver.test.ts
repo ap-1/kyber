@@ -284,6 +284,21 @@ describe("the Postgres client", { skip }, () => {
     await assert.rejects(sql.query(typedQuery("select 1 as renamed", "s", ["id"])), /has changed since the query was typed/);
   });
 
+  test("two copies of kybersql in one process, which share one postgres.js, each read their own rows", async () => {
+    const { Postgres: Other } = (await import(`../src/index.ts?copy=${Date.now()}`)) as typeof import("../src/index.ts");
+    const other = new Other(url!, { max: 1 });
+    try {
+      const runs = await Promise.all(
+        Array.from({ length: 8 }, (_, k) => (k % 2 ? other`select ${k}::int8 as n, now()::date::text as d` : sql`select ${k}::int8 as n, now()::date::text as d`).then((r) => r)),
+      );
+      runs.forEach((rows, k) => assert.equal((rows as { n: bigint }[])[0]!.n, BigInt(k)));
+      const q = typedQuery("select '1' as id", "o", ["id"]);
+      assert.deepEqual(await other.query(q), [{ id: "o:1" }]);
+    } finally {
+      await other.end();
+    }
+  });
+
   test("a Standard Query for another database is refused", async () => {
     const q = { "~standard": { version: 1, vendor: "test", query: { dialect: "sqlite", text: "select 1", encode: () => [], decode: () => 1 } } };
     await assert.rejects(sql.query(q as never), /written for sqlite, not postgres/);

@@ -178,19 +178,26 @@ const COPIED = 32;
  * How postgres.js reads a query's rows, decided as it starts each one. postgres.js 4.0 reads
  * `query.isRaw` once at the start of every DataRow (connection.js, `DataRow`) and nowhere else, and
  * `.raw()` and `.values()` set it. On its Query prototype `isRaw` becomes an accessor that keeps
- * what they set, as a plain property would, for every query; for one of kybersql's (`MODE`), it
+ * what they set, as a plain property would, for every query; for one of kybersql's (`READ`), it
  * says arrays of values for a query that wants text and objects otherwise, and sets the mode every
  * column's parser reads for that row's values (`slot`), which postgres.js then reads synchronously:
  * the server's text; kybersql's value for each type; or, for a typed query, its own columns'
  * decoders. One pool serves them all, row by row, whatever runs on its connections at once, and no
  * query's decoders reach another's rows. Pinned to postgres.js 4.0.0, and held to it by the tests.
  */
-function readAs(q: PgQuery, mode: Mode, typed?: Typed): PgQuery {
+function readAs(q: PgQuery, m: Mode, typed?: Typed): PgQuery {
   const proto = Object.getPrototypeOf(q) as object;
-  if (!patched.has(proto)) patch(proto);
-  const marked = q as unknown as Record<symbol, unknown>;
-  marked[MODE] = mode;
-  if (typed) marked[TYPED] = typed;
+  if (!Object.prototype.hasOwnProperty.call(proto, PATCHED)) patch(proto);
+  (q as unknown as Record<symbol, unknown>)[READ] =
+    m === TEXT
+      ? readText
+      : m === OBJECTS
+        ? readObjects
+        : () => {
+            mode = TYPED_ROWS;
+            typedNow = typed;
+            return undefined;
+          };
   return q;
 }
 
@@ -199,30 +206,35 @@ type Mode = 1 | 2 | 3;
 const TEXT = 1;
 const OBJECTS = 2;
 const TYPED_ROWS = 3;
-const MODE = Symbol("kybersql read mode");
-const TYPED = Symbol("kybersql typed columns");
-const RAW = Symbol("postgres.js isRaw");
+// Registered symbols, so that two copies of kybersql in one process (two versions of it, say), which
+// share one postgres.js, read each other's queries: the accessor either installs calls the query's own.
+const READ = Symbol.for("kybersql.read");
+const RAW = Symbol.for("kybersql.postgres.js isRaw");
+const PATCHED = Symbol.for("kybersql.patched");
 
 /** The mode of the row postgres.js is reading now, and a typed query's columns. */
 let mode: Mode = OBJECTS;
 let typedNow: Typed | undefined;
+const readText = () => {
+  mode = TEXT;
+  return "values";
+};
+const readObjects = () => {
+  mode = OBJECTS;
+  return undefined;
+};
 
 /** A typed query's columns: each one's decoder, by its name. */
 export interface Typed {
   readonly decoders: ReadonlyMap<string, (text: string) => unknown>;
 }
 
-const patched = new WeakSet<object>();
 function patch(proto: object): void {
-  patched.add(proto);
+  Object.defineProperty(proto, PATCHED, { value: true });
   Object.defineProperty(proto, "isRaw", {
     get(this: Record<symbol, unknown>) {
-      const m = this[MODE] as Mode | undefined;
-      if (m === undefined) return this[RAW];
-      mode = m;
-      if (m === TEXT) return "values";
-      typedNow = m === TYPED_ROWS ? (this[TYPED] as Typed) : undefined;
-      return undefined;
+      const read = this[READ] as (() => unknown) | undefined;
+      return read ? read() : this[RAW];
     },
     set(this: Record<symbol, unknown>, v: unknown) {
       this[RAW] = v;
