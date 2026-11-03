@@ -73,11 +73,14 @@
 #include "utils/builtins.h"
 #include "utils/guc.h"
 #include "utils/hsearch.h"
+#include "utils/inval.h"
 #include "utils/json.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/pg_lsn.h"
+#include "utils/plancache.h"
 #include "utils/snapmgr.h"
+#include "utils/syscache.h"
 #include "utils/timestamp.h"
 #include "utils/tuplestore.h"
 #include "utils/wait_event.h"
@@ -732,7 +735,33 @@ typedef struct LiveQuery
 	TransactionId *xip;
 	List	   *txids;			/* the xids of commits that reached it since the last delivery */
 	List	   *members;		/* its subscriptions */
+	/* the parameters' types its last fresh parse inferred, and the kept plan it runs while they hold */
+	int			nptypes;
+	Oid		   *ptypes;
+	struct KeptPlan *kept;
 } LiveQuery;
+
+/*
+ * A plan kept across reruns (SPI_keepplan), shared by every query with the same statement, role,
+ * settings and parameter types: the queries a thousand subscribers watch with a thousand parameters
+ * hold one plan, which the plan cache keeps valid as tables change.
+ */
+typedef struct KeptPlan
+{
+	char	   *key;
+	int			keylen;
+	uint64		hash;
+	SPIPlanPtr	plan;			/* NULL until a run makes it */
+	uint64		verified;		/* the invalidations counted when a fresh parse last inferred its types; 0 for never */
+	int			refs;
+} KeptPlan;
+
+/* The kept plans whose keys share a hash. */
+typedef struct PlanBucket
+{
+	uint64		hash;
+	List	   *plans;
+} PlanBucket;
 
 /* A subscription: one client's channel on a query. */
 typedef struct Sub
@@ -777,6 +806,37 @@ static dlist_head dirty_queue = DLIST_STATIC_INIT(dirty_queue);
 static LogicalDecodingContext *dctx = NULL;
 static XLogRecPtr confirmed = InvalidXLogRecPtr;
 static uint64 reruns = 0;
+static HTAB *kept_plans = NULL;
+
+/*
+ * Counts the cache invalidations this process has taken in: every kind that can make the plan cache
+ * parse a kept statement again. A run of a kept plan during which it moved may have been parsed
+ * again with the parameter types inferred before, so it is run again from a fresh parse.
+ */
+static uint64 invalidations = 1;
+
+static void
+count_relcache_invalidation(Datum arg, Oid relid)
+{
+	invalidations++;
+}
+
+static void
+count_syscache_invalidation(Datum arg, int cacheid, uint32 hashvalue)
+{
+	invalidations++;
+}
+
+static void
+count_invalidations(void)
+{
+	static const int caches[] = {PROCOID, TYPEOID, NAMESPACEOID, OPEROID, AMOPOPID, FOREIGNSERVEROID, FOREIGNDATAWRAPPEROID};
+	int			i;
+
+	CacheRegisterRelcacheCallback(count_relcache_invalidation, (Datum) 0);
+	for (i = 0; i < lengthof(caches); i++)
+		CacheRegisterSyscacheCallback(caches[i], count_syscache_invalidation, (Datum) 0);
+}
 
 /*
  * Wakes this database's worker when a transaction that wrote commits, so that it reads the WAL as
@@ -845,6 +905,99 @@ key_hash(const char *key, int len)
 	return hash_bytes_extended((const unsigned char *) key, len, 0);
 }
 
+static void key_part(StringInfo k, const char *v);
+
+/* A query lets go of its kept plan; the last to hold one frees it. */
+static void
+release_kept(LiveQuery *q)
+{
+	KeptPlan   *k = q->kept;
+	PlanBucket *b;
+
+	if (k == NULL)
+		return;
+	q->kept = NULL;
+	if (--k->refs > 0)
+		return;
+	if (k->plan)
+		SPI_freeplan(k->plan);
+	b = hash_search(kept_plans, &k->hash, HASH_FIND, NULL);
+	if (b)
+	{
+		b->plans = list_delete_ptr(b->plans, k);
+		if (b->plans == NIL)
+			hash_search(kept_plans, &k->hash, HASH_REMOVE, NULL);
+	}
+	pfree(k->key);
+	pfree(k);
+}
+
+/*
+ * A fresh parse inferred these parameter types: the query keeps them, and holds the kept plan of
+ * its statement, role and settings with these types, made at its next run.
+ */
+static void
+keep_types(LiveQuery *q, int n, Oid *types)
+{
+	StringInfoData key;
+	uint64		hash;
+	PlanBucket *b;
+	bool		found;
+	ListCell   *lc;
+	KeptPlan   *k = NULL;
+	MemoryContext old;
+	int			i;
+
+	initStringInfo(&key);
+	appendStringInfo(&key, "%u;", q->role);
+	key_part(&key, q->query);
+	appendStringInfo(&key, "%d;", q->nsettings);
+	for (i = 0; i < q->nsettings; i++)
+		key_part(&key, q->settings[i]);
+	appendStringInfo(&key, "%d;", n);
+	for (i = 0; i < n; i++)
+		appendStringInfo(&key, "%u;", types[i]);
+	if (q->kept && q->kept->keylen == key.len && memcmp(q->kept->key, key.data, key.len) == 0)
+	{
+		pfree(key.data);
+		return;
+	}
+	release_kept(q);
+	old = MemoryContextSwitchTo(q->cxt);
+	if (q->ptypes)
+		pfree(q->ptypes);
+	q->nptypes = n;
+	q->ptypes = palloc(sizeof(Oid) * Max(n, 1));
+	memcpy(q->ptypes, types, sizeof(Oid) * n);
+	MemoryContextSwitchTo(old);
+
+	hash = hash_bytes_extended((const unsigned char *) key.data, key.len, 0);
+	b = hash_search(kept_plans, &hash, HASH_ENTER, &found);
+	if (!found)
+		b->plans = NIL;
+	foreach(lc, b->plans)
+	{
+		KeptPlan   *c = lfirst(lc);
+
+		if (c->keylen == key.len && memcmp(c->key, key.data, key.len) == 0)
+			k = c;
+	}
+	if (k == NULL)
+	{
+		k = MemoryContextAllocZero(worker_cxt, sizeof(KeptPlan));
+		k->key = MemoryContextAlloc(worker_cxt, key.len);
+		memcpy(k->key, key.data, key.len);
+		k->keylen = key.len;
+		k->hash = hash;
+		old = MemoryContextSwitchTo(worker_cxt);
+		b->plans = lappend(b->plans, k);
+		MemoryContextSwitchTo(old);
+	}
+	k->refs++;
+	q->kept = k;
+	pfree(key.data);
+}
+
 /* A query and every subscription on it. */
 static void
 drop_query(LiveQuery *q)
@@ -867,6 +1020,7 @@ drop_query(LiveQuery *q)
 			hash_search(keys, &hash, HASH_REMOVE, NULL);
 	}
 	clear_dirty(q);
+	release_kept(q);
 	kyber_decoder_drop(dctx, q->id);
 	hash_search(queries, &q->id, HASH_REMOVE, NULL);
 	MemoryContextDelete(q->cxt);
@@ -1329,6 +1483,10 @@ expire_channels(void)
 	list_free(channels);
 }
 
+/*
+ * The parameters' types a parse infers. The parser enlarges the array where it was allocated, so
+ * one allocated in the batch's memory outlives SPI's own, which a prepare resets as it returns.
+ */
 typedef struct VarParams
 {
 	Oid		   *types;
@@ -1399,16 +1557,21 @@ row_json(StringInfo s, HeapTuple tup, TupleDesc desc)
 }
 
 /*
- * Runs one query inside the batch's transaction, as its role, with its settings; the observer
- * captures what it read. Returns the result, or NULL with *error set.
+ * One attempt at a run, inside the batch's transaction, as the query's role, with its settings; the
+ * observer captures what it read. Fresh, it parses the statement and infers its parameters' types,
+ * as the extended protocol does, and keeps the types. Kept, it runs the plan kept for those types,
+ * once a fresh parse since the last invalidation inferred the same; when it infers others, the run
+ * fails, or an invalidation arrived during it (the plan cache may then have parsed the statement
+ * again with the old types), *redo is set: the caller runs it fresh.
  */
 static LiveResult *
-run_one(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **error)
+run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **error, bool kept, bool *redo)
 {
 	MemoryContext old = CurrentMemoryContext;
 	ResourceOwner owner = CurrentResourceOwner;
 	LiveResult	   *result = NULL;
 
+	*redo = false;
 	BeginInternalSubTransaction(NULL);
 	MemoryContextSwitchTo(old);
 	PG_TRY();
@@ -1416,8 +1579,10 @@ run_one(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **error
 		Oid			save_user;
 		int			save_sec;
 		VarParams	vp = {NULL, 0};
-		SPIPrepareOptions opts;
 		SPIPlanPtr	plan;
+		Oid		   *types;
+		int			ntypes;
+		uint64		seen = 0;
 		int			i;
 		StringInfoData json;
 
@@ -1427,25 +1592,78 @@ run_one(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **error
 			if (q->settings[i] && q->settings[i + 1])
 				(void) set_config_option(q->settings[i], q->settings[i + 1], PGC_USERSET, PGC_S_SESSION, GUC_ACTION_LOCAL, true, ERROR, false);
 
-		memset(&opts, 0, sizeof(opts));
-		opts.parserSetup = varparams_setup;
-		opts.parserSetupArg = &vp;
-		opts.parseMode = RAW_PARSE_DEFAULT;
 		kyber_capture_begin();
-		plan = SPI_prepare_extended(q->query, &opts);
-		if (plan == NULL)
-			elog(ERROR, "kyber: could not prepare the query: %s", SPI_result_code_string(SPI_result));
-		/* The parameters' types are the ones the parse inferred, as the extended protocol infers them. */
-		if (vp.n != q->nparams)
-			ereport(ERROR, (errmsg("the query takes %d parameters, and %d were given", vp.n, q->nparams)));
+		if (kept)
 		{
-			ParamListInfo params = makeParamList(Max(vp.n, 1));
+			KeptPlan   *k = q->kept;
+
+			*redo = true;		/* until it has run on a plan known to be current */
+			AcceptInvalidationMessages();
+			seen = invalidations;
+			/*
+			 * Since an invalidation, the parameters' types are inferred again before the kept plan
+			 * runs: when a fresh parse still infers these, the plan cache's own parse with them
+			 * (if the plan is stale) is the fresh parse. Once per invalidation for every query that
+			 * shares the plan.
+			 */
+			if (k->verified != seen)
+			{
+				SPIPrepareOptions opts;
+				SPIPlanPtr	fresh;
+
+				memset(&opts, 0, sizeof(opts));
+				opts.parserSetup = varparams_setup;
+				opts.parserSetupArg = &vp;
+				vp.types = MemoryContextAllocZero(batch, sizeof(Oid));
+				vp.n = 0;
+				opts.parseMode = RAW_PARSE_DEFAULT;
+				fresh = SPI_prepare_extended(q->query, &opts);
+				if (fresh == NULL)
+					elog(ERROR, "kyber: could not prepare the query: %s", SPI_result_code_string(SPI_result));
+				if (vp.n != q->nptypes || (vp.n > 0 && memcmp(vp.types, q->ptypes, sizeof(Oid) * vp.n) != 0))
+					elog(ERROR, "kyber: the parameters' types changed");
+				SPI_freeplan(fresh);
+				k->verified = seen;
+			}
+			if (k->plan == NULL)
+			{
+				plan = SPI_prepare(q->query, q->nptypes, q->ptypes);
+				if (plan == NULL)
+					elog(ERROR, "kyber: could not prepare the query: %s", SPI_result_code_string(SPI_result));
+				SPI_keepplan(plan);
+				k->plan = plan;
+			}
+			plan = k->plan;
+			types = q->ptypes;
+			ntypes = q->nptypes;
+		}
+		else
+		{
+			SPIPrepareOptions opts;
+
+			memset(&opts, 0, sizeof(opts));
+			opts.parserSetup = varparams_setup;
+			opts.parserSetupArg = &vp;
+			opts.parseMode = RAW_PARSE_DEFAULT;
+			vp.types = MemoryContextAllocZero(batch, sizeof(Oid));
+			vp.n = 0;
+			plan = SPI_prepare_extended(q->query, &opts);
+			if (plan == NULL)
+				elog(ERROR, "kyber: could not prepare the query: %s", SPI_result_code_string(SPI_result));
+			/* The parameters' types are the ones the parse inferred, as the extended protocol infers them. */
+			if (vp.n != q->nparams)
+				ereport(ERROR, (errmsg("the query takes %d parameters, and %d were given", vp.n, q->nparams)));
+			types = vp.types;
+			ntypes = vp.n;
+		}
+		{
+			ParamListInfo params = makeParamList(Max(ntypes, 1));
 			SPIExecuteOptions eo;
 
-			params->numParams = vp.n;
-			for (i = 0; i < vp.n; i++)
+			params->numParams = ntypes;
+			for (i = 0; i < ntypes; i++)
 			{
-				Oid			type = vp.types[i];
+				Oid			type = types[i];
 				Oid			input,
 							ioparam;
 
@@ -1468,6 +1686,9 @@ run_one(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **error
 			eo.tcount = q->max_rows > 0 ? (uint64) q->max_rows + 1 : 0;
 			if (SPI_execute_plan_extended(plan, &eo) != SPI_OK_SELECT)
 				ereport(ERROR, (errmsg("a live query is one SELECT")));
+			if (kept && invalidations != seen)
+				elog(ERROR, "kyber: an invalidation arrived during the run");
+			*redo = false;
 			if (q->max_rows > 0 && SPI_processed > (uint64) q->max_rows)
 				ereport(ERROR,
 						(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
@@ -1511,6 +1732,9 @@ run_one(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **error
 			result->last = h;
 		}
 		MemoryContextSwitchTo(old);
+		/* A fresh parse's types are kept, for the kept plan to run with from the next run. */
+		if (!kept)
+			keep_types(q, ntypes, types);
 		SetUserIdAndSecContext(save_user, save_sec);
 		/* Nothing is kept of the subtransaction: its role and settings go with it. */
 		RollbackAndReleaseCurrentSubTransaction();
@@ -1530,6 +1754,34 @@ run_one(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **error
 	}
 	PG_END_TRY();
 	return result;
+}
+
+/*
+ * Runs one query: on its kept plan when it has one, else, or when the kept plan cannot say for
+ * certain, from a fresh parse, so that every result and every error is the one a fresh parse gives.
+ * Returns the result, or NULL with *error set.
+ */
+static LiveResult *
+run_one(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **error)
+{
+	bool		redo = false;
+	LiveResult *result;
+
+	if (q->kept)
+	{
+		result = run_attempt(q, batch, readset, error, true, &redo);
+		if (result != NULL || !redo)
+			return result;
+		/*
+		 * Failed, or perhaps parsed again with the old types: this run is a fresh one, and the next
+		 * kept run infers the types again first. A fresh parse that infers other types moves the
+		 * query to the plan for those.
+		 */
+		q->kept->verified = 0;
+		resetStringInfo(readset);
+		*error = NULL;
+	}
+	return run_attempt(q, batch, readset, error, false, &redo);
 }
 
 /*
@@ -1991,6 +2243,9 @@ kyber_worker_main(Datum arg)
 	ctl.keysize = sizeof(uint64);
 	ctl.entrysize = sizeof(KeyEntry);
 	keys = hash_create("kyber worker query keys", 256, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+	ctl.entrysize = sizeof(PlanBucket);
+	kept_plans = hash_create("kyber worker kept plans", 256, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+	count_invalidations();
 
 	start_decoding();
 
