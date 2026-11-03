@@ -128,39 +128,46 @@ function objectResult(r: PgRows) {
 
 /**
  * How postgres.js reads the query's rows, decided as it starts each one. postgres.js 4.0 reads
- * `query.isRaw` once at the start of every DataRow (connection.js, `DataRow`) and nowhere else:
- * as a getter, it says arrays of values for a query that wants text and objects otherwise, and
- * switches kybersql's parsers (values.ts, `readAsText`) to text or to decoding for that row's
- * values, which postgres.js then reads synchronously. One pool serves both, row by row, whatever
- * runs on its connections at once. Pinned to postgres.js 4.0.0, and held to it by the tests.
+ * `query.isRaw` once at the start of every DataRow (connection.js, `DataRow`) and nowhere else, and
+ * `.raw()` and `.values()` set it. On its Query prototype `isRaw` becomes an accessor that keeps
+ * what they set, as a plain property would, for every query; for one of kybersql's (`MODE`), it
+ * says arrays of values for a query that wants text and objects otherwise, and switches kybersql's
+ * parsers (values.ts, `readAsText`) to text or to decoding for that row's values, which postgres.js
+ * then reads synchronously. One pool serves both, row by row, whatever runs on its connections at
+ * once. A per-query mark costs a property; an accessor or prototype per query cost a twentieth of
+ * a short statement. Pinned to postgres.js 4.0.0, and held to it by the tests.
  */
 function readAs(q: PgQuery, text: boolean): PgQuery {
-  // The getter lives on a prototype of its own between the query and postgres.js's Query
-  // prototype, two of them for every query, so that the query keeps one shape (a property defined
-  // on each query would make it a dictionary, which slows every read postgres.js makes of it).
-  const base = Object.getPrototypeOf(q) as object;
-  let protos = readers.get(base);
-  if (!protos) readers.set(base, (protos = [reader(base, false), reader(base, true)]));
-  Object.setPrototypeOf(q, protos[text ? 1 : 0]!);
+  const proto = Object.getPrototypeOf(q) as object;
+  if (!patched.has(proto)) patch(proto);
+  (q as unknown as Record<symbol, number>)[MODE] = text ? TEXT : OBJECTS;
   return q;
 }
 
-const readers = new WeakMap<object, [object, object]>();
-function reader(base: object, text: boolean): object {
-  return Object.create(base, {
-    isRaw: {
-      get: text
-        ? () => {
-            readAsText(true);
-            return "values";
-          }
-        : () => {
-            readAsText(false);
-            return undefined;
-          },
-      set() {},
-      configurable: true,
+const MODE = Symbol("kybersql read mode");
+const RAW = Symbol("postgres.js isRaw");
+const TEXT = 1;
+const OBJECTS = 2;
+const patched = new WeakSet<object>();
+function patch(proto: object): void {
+  patched.add(proto);
+  Object.defineProperty(proto, "isRaw", {
+    get(this: Record<symbol, unknown>) {
+      const mode = this[MODE];
+      if (mode === TEXT) {
+        readAsText(true);
+        return "values";
+      }
+      if (mode === OBJECTS) {
+        readAsText(false);
+        return undefined;
+      }
+      return this[RAW];
     },
+    set(this: Record<symbol, unknown>, v: unknown) {
+      this[RAW] = v;
+    },
+    configurable: true,
   });
 }
 
