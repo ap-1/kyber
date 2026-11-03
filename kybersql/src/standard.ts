@@ -70,6 +70,12 @@ export declare namespace StandardQueryV1 {
      * output (a second row where at most one is expected, say).
      */
     decode(rows: readonly (readonly RawValue<Dialect>[])[]): Output;
+    /**
+     * The output columns whose values identify each row of a result that can hold more than one:
+     * no two rows of any result agree on all of them. Absent when none is known, or when the
+     * result holds at most one row. Reylo infers it from the database's unique keys.
+     */
+    readonly key?: readonly string[];
   }
 
   /** The database a statement is written for. */

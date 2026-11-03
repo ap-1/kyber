@@ -43,7 +43,7 @@ await live.awaitTxId(txid);                        // …and this one, once it c
 await live.close();                                // or break out of the loop, or `await using`
 ```
 
-A result that is a list gets row events, each index into the list as the events before it left it: `added` (`index`, `row`), `removed` (`index`, `row`), `changed` (`from`, `index`, `row`, `previous`), a row that changed in place or moved. Rows are matched by `key` when given, else by their whole content, so an unkeyed row that changes is removed and added. Any other result (an object, `null`, a count) gets `snapshot` and `changed` with its `value`. Each batch names the transactions it is the first to show (`txids`, as `pg_current_xact_id()::text` prints them).
+A result that is a list gets row events, each index into the list as the events before it left it: `added` (`index`, `row`), `removed` (`index`, `row`), `changed` (`from`, `index`, `row`, `previous`), a row that changed in place or moved. Rows are matched by the `key` option when given, else by the query's own key (a Reylo import's, which Reylo infers from the tables' unique keys: `id` for `select id, title from todos …`), else by their whole content, so a row with no key that changes is removed and added. Any other result (an object, `null`, a count) gets `snapshot` and `changed` with its `value`. Each batch names the transactions it is the first to show (`txids`, as `pg_current_xact_id()::text` prints them).
 
 Live queries need the [kyber](../extension/README.md) extension in the database; without it, one refuses to start and says what to install. Where it reruns, set with `live: { mode }`; `auto`, the default, picks `server` where the extension is preloaded, else `client`:
 

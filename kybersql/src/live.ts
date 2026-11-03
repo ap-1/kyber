@@ -32,9 +32,23 @@ export interface Statement<T> {
    * SQL written by hand, run once. Columns of a type the database created are their text there.
    */
   direct?(rows: Record<string, unknown>[], fields: Field[]): T;
+  /** The names of the columns that identify each row, from a Standard Query's `key`. */
+  key?: readonly string[];
 }
 
 type RowOf<T> = T extends readonly (infer R)[] ? R : never;
+
+/** The positions of a key's columns among a result's; undefined when there is no key, or a name is missing or repeated. */
+function keyColumns(key: readonly string[] | undefined, fields: readonly Field[]): number[] | undefined {
+  if (!key || key.length === 0) return undefined;
+  const positions: number[] = [];
+  for (const name of key) {
+    const i = fields.findIndex((f) => f.name === name);
+    if (i < 0 || fields.findIndex((f, j) => j > i && f.name === name) >= 0) return undefined;
+    positions.push(i);
+  }
+  return positions;
+}
 
 /** A change to a live result that is a list: each index is into the list as the earlier events left it. */
 export type RowEvent<R> =
@@ -756,13 +770,18 @@ export class LiveManager {
     const value = sub.statement.decode(run.rows, run.fields);
     const sigs = run.rows.map((r) => JSON.stringify(r));
     const list = Array.isArray(value);
+    // A row's identity: the caller's key, else the query's own (a Standard Query's `key`, read from
+    // those columns' text as the server wrote it), else the row's whole content.
+    const columns = list && !sub.options.key ? keyColumns(sub.statement.key, run.fields) : undefined;
     const ids =
       list && sub.options.key
         ? (value as unknown[]).map((row) => {
             const k = sub.options.key!(row as never);
             return typeof k === "string" ? k : JSON.stringify(k, (_, v) => (typeof v === "bigint" ? `${v}n` : v));
           })
-        : sigs;
+        : columns
+          ? run.rows.map((r) => JSON.stringify(columns.map((i) => r[i])))
+          : sigs;
     const next: State<T> = { rows: run.rows, value, sigs, ids };
     const prev = sub.state;
     sub.state = next;

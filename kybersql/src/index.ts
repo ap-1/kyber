@@ -197,7 +197,7 @@ function fromStandard<T>(value: unknown, input: unknown): Statement<T> {
   const params = q.encode(input);
   for (const p of params)
     if (p !== null && typeof p !== "string") throw new TypeError(`A Postgres query's encode must return text or null, not ${typeof p}`);
-  return { text: q.text, params: params as (string | null)[], decode: (rows) => q.decode(rows) as T };
+  return { text: q.text, params: params as (string | null)[], decode: (rows) => q.decode(rows) as T, ...(q.key ? { key: q.key } : {}) };
 }
 
 function queryable(

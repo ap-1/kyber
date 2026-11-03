@@ -138,6 +138,34 @@ for (const mode of modes) {
       await live.close();
     });
 
+    test("a list whose Standard Query has a key: a row edited in place is changed, not removed and added", async () => {
+      const listFor = {
+        "~standard": {
+          version: 1,
+          vendor: "test",
+          query: {
+            dialect: "postgres",
+            text: `select id::text, title from ${t}_todos where owner = $1 and id between 700 and 799 order by id`,
+            encode: (i: unknown) => [String((i as { owner: number }).owner)],
+            decode: (rows: readonly (readonly (string | null)[])[]) => rows.map(([id, title]) => ({ id: Number(id), title })),
+            key: ["id"],
+          },
+        },
+      } as unknown as StandardQueryV1<{ owner: number }, { id: number; title: string | null }[], "postgres">;
+      await sql.unsafe(`insert into ${t}_todos values (700, 9, 'a', false), (701, 9, 'b', false)`);
+      const live = sql.watch(listFor, { owner: 9 });
+      const reader = new Reader(live);
+      await reader.next();
+      await sql.unsafe(`update ${t}_todos set title = 'a2' where id = 700`);
+      const b = await reader.next();
+      assert.deepEqual(
+        b.events.map((e) => [e.kind, (e as { row: { id: number } }).row.id]),
+        [["changed", 700]],
+      );
+      await live.close();
+      await sql.unsafe(`delete from ${t}_todos where owner = 9`);
+    });
+
     test("reads inside a function body are tracked", async () => {
       await sql.unsafe(`create or replace function ${t}_is_member(team int, who int) returns bool language plpgsql stable as $$
         begin return exists (select 1 from ${t}_members m where m.team = $1 and m.member = $2); end $$`);
