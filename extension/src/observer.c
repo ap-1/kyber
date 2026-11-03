@@ -143,6 +143,27 @@ static HTAB *node_hooks = NULL;
 static List *clock_oids = NIL;
 static bool clock_oids_ready = false;
 
+/*
+ * What check_plan found in each plan it searched, for as long as the plan lives: a plan the plan
+ * cache keeps is run again and again, and searching its text is the costliest part of a run. An
+ * entry goes when the plan's memory is reset or deleted, so an address used again is a new plan;
+ * and it is only taken for a plan whose shape it recorded.
+ */
+typedef struct PlanVerdict
+{
+	PlannedStmt *stmt;			/* the hash key */
+	Plan	   *tree;
+	NodeTag		tag;
+	Cost		total_cost;
+	double		rows;
+	int			nrtable;
+	int			nrelations;
+	int			len;
+	char	   *refusal;		/* NULL when it reads nothing that changes with no write */
+} PlanVerdict;
+
+static HTAB *plan_verdicts = NULL;
+
 static void
 refuse(const char *fmt,...)
 {
@@ -736,46 +757,114 @@ load_clock_oids(void)
 }
 
 /*
- * Refuses a plan that reads something no write changes. The plan's text is searched, so an
+ * Why a plan reads something no write changes, or NULL. The plan's text is searched, so an
  * expression anywhere in it counts, a SQL function's inlined body included.
  */
-static void
-check_plan(PlannedStmt *stmt)
+static char *
+plan_refusal(PlannedStmt *stmt)
 {
 	char	   *text;
 	char	   *p;
+	char	   *why = NULL;
+
+	if (!clock_oids_ready)
+		load_clock_oids();
+	text = nodeToString(stmt);
+	/* One pass over the text: each function the plan calls, looked up among the clock's. */
+	for (p = strstr(text, ":funcid "); p && !why; p = strstr(p + 1, ":funcid "))
+	{
+		Oid			fn = (Oid) strtoul(p + strlen(":funcid "), NULL, 10);
+
+		if (list_member_oid(clock_oids, fn))
+			why = psprintf("The query calls %s(), whose value changes with no write, so no commit can say when its result changes",
+						   get_func_name(fn));
+	}
+	for (p = strstr(text, "{SQLVALUEFUNCTION :op "); p && !why; p = strstr(p + 1, "{SQLVALUEFUNCTION :op "))
+	{
+		int			op = atoi(p + strlen("{SQLVALUEFUNCTION :op "));
+
+		if (op <= SVFOP_LOCALTIMESTAMP_N)
+			why = pstrdup("The query reads the clock (CURRENT_DATE, CURRENT_TIMESTAMP, LOCALTIME), which changes with no write");
+	}
+	pfree(text);
+	return why;
+}
+
+static void
+forget_verdict(void *arg)
+{
+	PlannedStmt *stmt = arg;
+	PlanVerdict *v = hash_search(plan_verdicts, &stmt, HASH_FIND, NULL);
+
+	if (v == NULL)
+		return;
+	if (v->refusal)
+		pfree(v->refusal);
+	hash_search(plan_verdicts, &stmt, HASH_REMOVE, NULL);
+}
+
+/* Whether a verdict was recorded for this very plan: its address, and its shape. */
+static bool
+same_plan(PlanVerdict *v, PlannedStmt *stmt)
+{
+	return v->tree == stmt->planTree &&
+		v->tag == (stmt->planTree ? nodeTag(stmt->planTree) : T_Invalid) &&
+		v->total_cost == (stmt->planTree ? stmt->planTree->total_cost : 0) &&
+		v->rows == (stmt->planTree ? stmt->planTree->plan_rows : 0) &&
+		v->nrtable == list_length(stmt->rtable) &&
+		v->nrelations == list_length(stmt->relationOids) &&
+		v->len == stmt->stmt_len;
+}
+
+/* Refuses a plan that reads something no write changes: searched once for as long as the plan lives. */
+static void
+check_plan(PlannedStmt *stmt)
+{
+	PlanVerdict *v;
+	bool		found;
 
 	if (stmt->commandType != CMD_SELECT)
 	{
 		refuse("A live query cannot write");
 		return;
 	}
-	if (!clock_oids_ready)
-		load_clock_oids();
-	text = nodeToString(stmt);
-	/* One pass over the text: each function the plan calls, looked up among the clock's. */
-	for (p = strstr(text, ":funcid "); p; p = strstr(p + 1, ":funcid "))
+	if (plan_verdicts == NULL)
 	{
-		Oid			fn = (Oid) strtoul(p + strlen(":funcid "), NULL, 10);
+		HASHCTL		ctl;
 
-		if (list_member_oid(clock_oids, fn))
-		{
-			refuse("The query calls %s(), whose value changes with no write, so no commit can say when its result changes",
-				   get_func_name(fn));
-			break;
-		}
+		ctl.keysize = sizeof(PlannedStmt *);
+		ctl.entrysize = sizeof(PlanVerdict);
+		ctl.hcxt = TopMemoryContext;
+		plan_verdicts = hash_create("kyber plan verdicts", 64, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
 	}
-	for (p = strstr(text, "{SQLVALUEFUNCTION :op "); p; p = strstr(p + 1, "{SQLVALUEFUNCTION :op "))
+	v = hash_search(plan_verdicts, &stmt, HASH_FIND, NULL);
+	if (v != NULL && !same_plan(v, stmt))
 	{
-		int			op = atoi(p + strlen("{SQLVALUEFUNCTION :op "));
-
-		if (op <= SVFOP_LOCALTIMESTAMP_N)
-		{
-			refuse("The query reads the clock (CURRENT_DATE, CURRENT_TIMESTAMP, LOCALTIME), which changes with no write");
-			break;
-		}
+		forget_verdict(stmt);
+		v = NULL;
 	}
-	pfree(text);
+	if (v == NULL)
+	{
+		char	   *why = plan_refusal(stmt);
+		MemoryContextCallback *cb;
+
+		v = hash_search(plan_verdicts, &stmt, HASH_ENTER, &found);
+		v->tree = stmt->planTree;
+		v->tag = stmt->planTree ? nodeTag(stmt->planTree) : T_Invalid;
+		v->total_cost = stmt->planTree ? stmt->planTree->total_cost : 0;
+		v->rows = stmt->planTree ? stmt->planTree->plan_rows : 0;
+		v->nrtable = list_length(stmt->rtable);
+		v->nrelations = list_length(stmt->relationOids);
+		v->len = stmt->stmt_len;
+		v->refusal = why ? MemoryContextStrdup(TopMemoryContext, why) : NULL;
+		/* The entry goes with the plan's memory. */
+		cb = MemoryContextAllocZero(GetMemoryChunkContext(stmt), sizeof(MemoryContextCallback));
+		cb->func = forget_verdict;
+		cb->arg = stmt;
+		MemoryContextRegisterResetCallback(GetMemoryChunkContext(stmt), cb);
+	}
+	if (v->refusal)
+		refuse("%s", v->refusal);
 }
 
 /* Every relation a plan depends on: DDL on any of them (a partition attached, a view replaced) reaches the query. */
