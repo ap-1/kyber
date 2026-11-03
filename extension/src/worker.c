@@ -50,6 +50,7 @@
 #include "nodes/params.h"
 #include "fmgr.h"
 #include "funcapi.h"
+#include "lib/ilist.h"
 #include "lib/stringinfo.h"
 #include "miscadmin.h"
 #include "parser/parse_param.h"
@@ -720,7 +721,8 @@ typedef struct LiveQuery
 	MemoryContext cxt;
 	MemoryContext result_cxt;
 	LiveResult *result;			/* the last delivered; NULL before the first */
-	bool		dirty;
+	bool		dirty;			/* on the dirty queue: a commit reached it, or a subscription waits for its first result */
+	dlist_node	dirty_node;		/* its place on the dirty queue */
 	bool		dead;
 	XLogRecPtr	pending;		/* the earliest commit that reached it and that no run has shown */
 	/* the snapshot of the last run */
@@ -767,6 +769,11 @@ static MemoryContext worker_cxt = NULL;
 static HTAB *subs = NULL;
 static HTAB *queries = NULL;
 static HTAB *keys = NULL;
+/*
+ * The dirty queries, oldest first: a pass reads this rather than every query, so its cost follows
+ * the queries a pass has to run, not the number held.
+ */
+static dlist_head dirty_queue = DLIST_STATIC_INIT(dirty_queue);
 static LogicalDecodingContext *dctx = NULL;
 static XLogRecPtr confirmed = InvalidXLogRecPtr;
 static uint64 reruns = 0;
@@ -813,6 +820,25 @@ get_query(int64 id)
 	return e ? e->query : NULL;
 }
 
+/* Puts a query on the dirty queue, behind those already there; one already on it keeps its place. */
+static void
+mark_dirty(LiveQuery *q)
+{
+	if (q->dirty)
+		return;
+	q->dirty = true;
+	dlist_push_tail(&dirty_queue, &q->dirty_node);
+}
+
+static void
+clear_dirty(LiveQuery *q)
+{
+	if (!q->dirty)
+		return;
+	q->dirty = false;
+	dlist_delete(&q->dirty_node);
+}
+
 static uint64
 key_hash(const char *key, int len)
 {
@@ -840,6 +866,7 @@ drop_query(LiveQuery *q)
 		if (k->queries == NIL)
 			hash_search(keys, &hash, HASH_REMOVE, NULL);
 	}
+	clear_dirty(q);
 	kyber_decoder_drop(dctx, q->id);
 	hash_search(queries, &q->id, HASH_REMOVE, NULL);
 	MemoryContextDelete(q->cxt);
@@ -899,7 +926,7 @@ on_hit(int64 id, TransactionId xid, XLogRecPtr lsn)
 		return;
 	if (q->result != NULL && snapshot_shows(q, xid))
 		return;
-	q->dirty = true;
+	mark_dirty(q);
 	if (XLogRecPtrIsInvalid(q->pending) || lsn < q->pending)
 		q->pending = lsn;
 	if (list_member_int(q->txids, (int) xid))
@@ -1191,7 +1218,7 @@ read_requests(void)
 			old = MemoryContextSwitchTo(q->cxt);
 			q->members = lappend(q->members, s);
 			MemoryContextSwitchTo(old);
-			q->dirty = true;
+			mark_dirty(q);
 			((SubEntry *) hash_search(subs, &id, HASH_ENTER, NULL))->sub = s;
 		}
 	}
@@ -1720,19 +1747,22 @@ has_fresh(LiveQuery *q)
 static bool
 run_batch(void)
 {
-	HASH_SEQ_STATUS seq;
-	QueryEntry *e;
 	List	   *dirty = NIL;
 	ListCell   *lc;
+	dlist_iter	iter;
 	MemoryContext batch;
 	Snapshot	snap;
 	bool		wrote = false;
 	bool		ran = false;
 
-	hash_seq_init(&seq, queries);
-	while ((e = hash_seq_search(&seq)) != NULL)
-		if (e->query->dirty && !e->query->dead)
-			dirty = lappend(dirty, e->query);
+	/* The queries dirty now: one a run below makes dirty again waits for the next pass. */
+	dlist_foreach(iter, &dirty_queue)
+	{
+		LiveQuery  *q = dlist_container(LiveQuery, dirty_node, iter.cur);
+
+		if (!q->dead)
+			dirty = lappend(dirty, q);
+	}
 	if (dirty == NIL)
 		return false;
 
@@ -1767,7 +1797,7 @@ run_batch(void)
 			continue;
 		ran = true;
 		initStringInfo(&readset);
-		q->dirty = false;
+		clear_dirty(q);
 		q->pending = InvalidXLogRecPtr;
 		txids = q->txids;
 		q->txids = NIL;
@@ -1850,22 +1880,14 @@ run_batch(void)
 	SPI_finish();
 	CommitTransactionCommand();
 	MemoryContextDelete(batch);
-	list_free(dirty);
 	if (wrote)
 		ConditionVariableBroadcast(&my_db->cv);
 
-	/* The ones that failed are gone, with their subscriptions. */
-	{
-		List	   *dead = NIL;
-
-		hash_seq_init(&seq, queries);
-		while ((e = hash_seq_search(&seq)) != NULL)
-			if (e->query->dead)
-				dead = lappend(dead, e->query);
-		foreach(lc, dead)
+	/* The ones that failed are gone, with their subscriptions; only a run in this batch fails one. */
+	foreach(lc, dirty)
+		if (((LiveQuery *) lfirst(lc))->dead)
 			drop_query(lfirst(lc));
-		list_free(dead);
-	}
+	list_free(dirty);
 	return ran;
 }
 
@@ -1878,24 +1900,22 @@ static void
 publish_progress(XLogRecPtr decoded)
 {
 	XLogRecPtr	processed = decoded;
-	HASH_SEQ_STATUS seq;
-	QueryEntry *e;
+	dlist_iter	iter;
 	bool		advanced = false;
 	bool		wanted;
 
-	hash_seq_init(&seq, queries);
-	while ((e = hash_seq_search(&seq)) != NULL)
+	dlist_foreach(iter, &dirty_queue)
 	{
-		if (!e->query->dirty)
-			continue;
+		LiveQuery  *q = dlist_container(LiveQuery, dirty_node, iter.cur);
+
 		/*
 		 * A query dirty with no commit pending has a subscription that has no result yet: until it
 		 * runs, the worker has gotten no further for anyone.
 		 */
-		if (XLogRecPtrIsInvalid(e->query->pending))
+		if (XLogRecPtrIsInvalid(q->pending))
 			processed = InvalidXLogRecPtr;
-		else if (e->query->pending <= processed)
-			processed = e->query->pending - 1;
+		else if (q->pending <= processed)
+			processed = q->pending - 1;
 	}
 	SpinLockAcquire(&shared->mutex);
 	if (processed > my_db->processed)
