@@ -128,6 +128,8 @@ export interface SyncOptions {
 }
 
 const SYNC_TIMEOUT_MS = 10_000;
+/** How long a body for a subscription not known yet waits for the kyber.subscribe calls in flight. */
+const MAKING_WAIT_MS = 5_000;
 
 /** Why a statement cannot be live, or why a live query stopped. */
 export class LiveError extends Error {
@@ -1044,6 +1046,8 @@ class Server {
   #processed = 0n;
   /** The results being applied, in the order they were read. */
   #applying: Promise<void> = Promise.resolve();
+  /** The kyber.subscribe calls whose reply has not been read yet. */
+  readonly #making = new Set<Promise<void>>();
 
   constructor(
     link: Link,
@@ -1090,6 +1094,13 @@ class Server {
    */
   #apply(rows: [string, string, string][], h: PgHandle): Promise<void> {
     const next = this.#applying.then(async () => {
+      // The worker can write a subscription's first body before this client reads the reply to the
+      // kyber.subscribe that made it. A body for an id not known yet waits for the subscriptions
+      // being made, rather than being taken for a dropped one's and lost: within a bound, so that
+      // a pool every connection of which waits here can still make them.
+      if (this.#making.size > 0 && rows.some(([, id]) => id !== "0" && id !== "-1" && !this.#byId.has(id))) {
+        await Promise.race([Promise.allSettled([...this.#making]), new Promise((r) => setTimeout(r, MAKING_WAIT_MS).unref())]);
+      }
       const bodies = rows.map(([seq, id, body]) => [seq, id, JSON.parse(body) as Record<string, unknown>] as const);
       for (const [, id, body] of bodies) {
         const sub = this.#byId.get(id);
@@ -1123,6 +1134,16 @@ class Server {
   }
 
   async subscribe(sub: Subscription<any>): Promise<void> {
+    const making = this.#subscribe(sub);
+    this.#making.add(making);
+    try {
+      await making;
+    } finally {
+      this.#making.delete(making);
+    }
+  }
+
+  async #subscribe(sub: Subscription<any>): Promise<void> {
     this.#stopped = false;
     try {
       // The worker reads timestamps in this client's zone, so their text is what a query here returns.
