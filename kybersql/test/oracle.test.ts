@@ -46,7 +46,7 @@ for (const mode of modes) {
         { text: `select p.id, ${p}_open(p.id) as open from ${p}_projects p where p.id in (1, 4) order by p.id` },
         { text: `select count(*)::int4 as n from ${p}_tasks where project = 5 and due is null` },
       ];
-      const lives = statements.map((s) => sql.unsafe<Record<string, unknown>[]>(s.text).watch(s.key ? { key: s.key } : {}));
+      const lives = await Promise.all(statements.map((s) => sql.unsafe<Record<string, unknown>[]>(s.text).watch(s.key ? { key: s.key } : {})));
       const readers = lives.map((l) => new Reader(l));
       const states: Record<string, unknown>[][] = [];
       for (const r of readers) states.push((await r.next(10_000)).value);

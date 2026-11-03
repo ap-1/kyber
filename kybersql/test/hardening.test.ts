@@ -626,9 +626,11 @@ describe("types a database creates", { skip }, () => {
     await sql`insert into moods values (1, '{happy}', 'k=>v')`;
     const fresh = new Postgres(db, { max: 2, live: { mode: "client" } });
     try {
-      const live = fresh`select id, m, h from moods order by id`.watch({ key: (r: Record<string, unknown>) => r.id });
+      const live = await fresh`select id, m, h from moods order by id`.watch({ key: (r: Record<string, unknown>) => r.id });
+      assert.deepEqual(live.initialData, [{ id: 1, m: ["happy"], h: { k: "v" } }]);
+      await fresh`insert into moods values (2, '{sad}', null)`;
       await live.sync();
-      assert.deepEqual(live.value, [{ id: 1, m: ["happy"], h: { k: "v" } }]);
+      assert.deepEqual(live.data, [{ id: 1, m: ["happy"], h: { k: "v" } }, { id: 2, m: ["sad"], h: null }]);
       await live.close();
     } finally {
       await fresh.end();
@@ -646,8 +648,7 @@ describe("a replication stream starting as the client ends", { skip: live.skip |
       for (const delay of [2, 4, 6, 8, 12, 20, 40]) {
         const app = `kybersql-feed-${delay}`;
         const c = new Postgres(url!, { max: 2, applicationName: app, live: { mode: "client" } });
-        const q = c`select id from hard_feed`.watch();
-        q[Symbol.asyncIterator]().next().catch(() => {});
+        c`select id from hard_feed`.watch().catch(() => {});
         await new Promise((r) => setTimeout(r, delay));
         await c.end();
         let left = 1;

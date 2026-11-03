@@ -76,6 +76,12 @@ export declare namespace StandardQueryV1 {
      * result holds at most one row. Reylo infers it from the database's unique keys.
      */
     readonly key?: readonly string[];
+    /**
+     * `true` when the statement's ORDER BY orders every result totally: no two rows of a result
+     * tie on it, so each row's position is the result's own. Absent otherwise, and on a result that
+     * holds at most one row. A driver that keeps a list's rows in place across results needs it.
+     */
+    readonly ordered?: true;
   }
 
   /** The database a statement is written for. */
@@ -100,7 +106,7 @@ export declare namespace StandardQueryV1 {
     : [input: StandardTypedV1.InferInput<Q>];
 }
 
-/** A Postgres Standard Query: what `sql.query` and `sql.live` run. */
+/** A Postgres Standard Query: what `sql.query` and `sql.watch` run. */
 export type PostgresQuery = StandardQueryV1<any, any, "postgres">;
 
 /** The query members of `value`, when it is a Standard Query; undefined otherwise. */

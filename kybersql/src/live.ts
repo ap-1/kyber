@@ -34,6 +34,11 @@ export interface Statement<T> {
   direct?(rows: Record<string, unknown>[], fields: Field[]): T;
   /** The names of the columns that identify each row, from a Standard Query's `key`. */
   key?: readonly string[];
+  /**
+   * Whether a list result must have a total order to be watched: a Standard Query's, which says so
+   * with `ordered: true`. Undefined for SQL written by hand, whose order nothing reports.
+   */
+  ordered?: boolean;
 }
 
 type RowOf<T> = T extends readonly (infer R)[] ? R : never;
@@ -50,17 +55,21 @@ function keyColumns(key: readonly string[] | undefined, fields: readonly Field[]
   return positions;
 }
 
-/** A change to a live result that is a list: each index is into the list as the earlier events left it. */
+/**
+ * A change to a live result that is a list, in Firestore's shape: `newIndex` into the list as the
+ * earlier events of its batch left it with this one applied, `oldIndex` into it before this one.
+ * `key` is the row's identity where the result has one: the `key` option's value, else the
+ * Standard Query's key columns, as an object of their values.
+ */
 export type RowEvent<R> =
-  | { kind: "snapshot"; rows: R[]; txids: string[] }
-  | { kind: "added"; index: number; row: R; txids: string[] }
-  | { kind: "removed"; index: number; row: R; txids: string[] }
-  | { kind: "changed"; index: number; from: number; row: R; previous: R; txids: string[] };
+  | { kind: "added"; row: R; newIndex: number; key?: unknown; txids: string[] }
+  | { kind: "changed"; row: R; previous: R; oldIndex: number; newIndex: number; key?: unknown; txids: string[] }
+  | { kind: "removed"; row: R; oldIndex: number; key?: unknown; txids: string[] };
 
 /** A change to a live result that is one value: an object, `null`, a count. */
-export type ValueEvent<T> = { kind: "snapshot"; value: T; txids: string[] } | { kind: "changed"; value: T; txids: string[] };
+export type ValueEvent<T> = { kind: "changed"; value: T; previous: T; txids: string[] };
 
-/** The events of a live query: row events for a list, value events for anything else. */
+/** The events of a live query: row events for a list, value events for anything else. Changes only. */
 export type LiveEvent<T> = [T] extends [readonly unknown[]] ? RowEvent<RowOf<T>> : ValueEvent<T>;
 
 /** One delivery: the events that bring the result up to date, and the result after them. */
@@ -88,6 +97,30 @@ export interface LiveQueryOptions<T> {
   signal?: AbortSignal;
 }
 
+type Of<E, K> = Extract<E, { kind: K }>;
+
+/**
+ * The handlers of a live query, each called with each change as it is delivered, in order: row
+ * handlers for a list (none for a one-row or value query, a type error there), and `onValue` with
+ * the whole result after each delivery that changed it. None is called for the first result.
+ */
+export type WatchHandlers<T> = [T] extends [readonly unknown[]]
+  ? {
+      onAdded?(e: Of<RowEvent<RowOf<T>>, "added">): void;
+      onChanged?(e: Of<RowEvent<RowOf<T>>, "changed">): void;
+      onRemoved?(e: Of<RowEvent<RowOf<T>>, "removed">): void;
+      onValue?(value: T): void;
+    }
+  : {
+      onAdded?: never;
+      onRemoved?: never;
+      onChanged?(e: ValueEvent<T>): void;
+      onValue?(value: T): void;
+    };
+
+/** What `watch()` takes: the live query's options and its handlers. */
+export type WatchOptions<T> = LiveQueryOptions<T> & WatchHandlers<T>;
+
 export interface SyncOptions {
   /** How long to wait, in milliseconds; 10 seconds by default. */
   timeout?: number;
@@ -100,69 +133,97 @@ export class LiveError extends Error {
   override name = "LiveError";
 }
 
+/** Freezes a result deeply enough to stop an accidental edit: it, its rows, and their objects and arrays. */
+function deepFreeze<T>(value: T): T {
+  if (value === null || typeof value !== "object" || Object.isFrozen(value) || ArrayBuffer.isView(value)) return value;
+  Object.freeze(value);
+  for (const v of Object.values(value as object)) deepFreeze(v);
+  return value;
+}
+
 // ---------------------------------------------------------------------------------------------
 
-interface Consumer<T> {
-  mode: "events" | "values" | "batches";
+interface Consumer {
+  mode: "events" | "batches";
   queue: unknown[];
   wake: (() => void) | undefined;
   error: unknown;
   done: boolean;
 }
 
-/** A live query: an async iterable of its events, and of its values or batches through `values()` and `batches()`. */
+/**
+ * A live query, which `watch()` resolves to once its first result is in: `initialData`, that
+ * result, frozen; `data`, the result now, kept current by every change; the changes themselves,
+ * through the options' handlers, as an async iterable of events, and as batches. `close()` ends it,
+ * as do `await using` and the options' `signal`.
+ */
 export class LiveQuery<T> implements AsyncIterable<LiveEvent<T>> {
   readonly #manager: LiveManager;
-  readonly #statement: Statement<T>;
-  readonly #options: LiveQueryOptions<T>;
-  #sub: Subscription<T> | undefined;
-  #consumers = new Set<Consumer<T>>();
+  readonly #options: WatchOptions<T>;
+  readonly #sub: Subscription<T>;
+  #consumers = new Set<Consumer>();
   #closed = false;
+  #error: unknown;
+  #initial: T | undefined;
+  #data: T | undefined;
+  #settle: { resolve(q: LiveQuery<T>): void; reject(e: unknown): void } | undefined;
+  /** Settles once the first result is in, or the live query failed or closed before it. */
+  readonly ready: Promise<LiveQuery<T>>;
 
-  constructor(manager: LiveManager, statement: Statement<T>, options: LiveQueryOptions<T>) {
+  constructor(manager: LiveManager, statement: Statement<T>, options: WatchOptions<T>) {
     this.#manager = manager;
-    this.#statement = statement;
     this.#options = options;
-    options.signal?.addEventListener("abort", () => void this.close(), { once: true });
+    this.ready = new Promise((resolve, reject) => (this.#settle = { resolve, reject }));
+    this.ready.catch(() => {});
+    this.#sub = manager.open(statement, options, this);
+    const signal = options.signal;
+    if (signal?.aborted) void this.#abort(signal);
+    else signal?.addEventListener("abort", () => void this.#abort(signal), { once: true });
+  }
+
+  async #abort(signal: AbortSignal): Promise<void> {
+    this.#settle?.reject(signal.reason ?? new LiveError("The live query was aborted"));
+    this.#settle = undefined;
+    await this.close();
   }
 
   get status(): LiveStatus {
     if (this.#closed) return "closed";
-    return this.#sub?.status ?? "connecting";
+    return this.#sub.status;
   }
 
-  /** The latest result, once the first has arrived. */
-  get value(): T | undefined {
-    return this.#sub?.value;
+  /** The first result, frozen: never mutated, whatever changes after it. */
+  get initialData(): Readonly<T> {
+    return this.#initial as T;
   }
 
-  /** How many times the statement has run: once for the snapshot, then once per rerun. */
+  /** The result now: the first, then kept current by every change delivered (a list is changed in place). */
+  get data(): T {
+    return this.#data as T;
+  }
+
+  /** How many times the statement has run: once for the first result, then once per rerun. */
   get runs(): number {
-    return this.#sub?.runs ?? 0;
+    return this.#sub.runs;
   }
 
+  /** The changes, as they are delivered after the iteration starts. Ending a loop ends only that loop. */
   [Symbol.asyncIterator](): AsyncIterator<LiveEvent<T>> {
     return this.#iterate("events");
   }
-  /** The whole result now, then after every commit that changes it. A slow reader gets the latest. */
-  values(): AsyncIterable<T> {
-    return { [Symbol.asyncIterator]: () => this.#iterate("values") as AsyncIterator<T> };
-  }
-  /** One batch per delivery, with the txids it covers. */
+  /** One batch per delivery of changes, with the txids it covers. */
   batches(): AsyncIterable<LiveBatch<T>> {
     return { [Symbol.asyncIterator]: () => this.#iterate("batches") as AsyncIterator<LiveBatch<T>> };
   }
 
   /**
    * Resolves once the result reflects every transaction committed before the call: each one that
-   * changed it is in `value`, and was delivered. Starts the live query if nothing reads it yet.
+   * changed it is in `data`, and was delivered.
    */
   sync(options: SyncOptions = {}): Promise<void> {
-    try {
-      return this.#manager.sync(this.#open(), options.timeout ?? SYNC_TIMEOUT_MS);
-    } catch (e) {
-      return Promise.reject(e);
-    }
+    if (this.#error !== undefined) return Promise.reject(this.#error);
+    if (this.#closed) return Promise.reject(new LiveError("The live query is closed"));
+    return this.#manager.sync(this.#sub, options.timeout ?? SYNC_TIMEOUT_MS);
   }
 
   /**
@@ -171,30 +232,17 @@ export class LiveQuery<T> implements AsyncIterable<LiveEvent<T>> {
    * caught up with it. Rejects if it rolls back.
    */
   awaitTxId(txid: string | bigint, options: SyncOptions = {}): Promise<void> {
-    try {
-      return this.#manager.awaitTxId(this.#open(), String(txid), options.timeout ?? SYNC_TIMEOUT_MS);
-    } catch (e) {
-      return Promise.reject(e);
-    }
+    if (this.#error !== undefined) return Promise.reject(this.#error);
+    if (this.#closed) return Promise.reject(new LiveError("The live query is closed"));
+    return this.#manager.awaitTxId(this.#sub, String(txid), options.timeout ?? SYNC_TIMEOUT_MS);
   }
 
-  #open(): Subscription<T> {
-    if (this.#closed) throw new LiveError("The live query is closed");
-    this.#sub ??= this.#manager.open(this.#statement, this.#options, this);
-    return this.#sub;
-  }
-
-  #iterate(mode: Consumer<T>["mode"]): AsyncIterator<any> {
-    const consumer: Consumer<T> = { mode, queue: [], wake: undefined, error: undefined, done: this.#closed };
-    if (!this.#closed) {
-      this.#consumers.add(consumer);
-      if (!this.#sub) this.#sub = this.#manager.open(this.#statement, this.#options, this);
-      else if (this.#sub.started) this.#push(consumer, this.#sub.snapshotBatch());
-    }
+  #iterate(mode: Consumer["mode"]): AsyncIterator<any> {
+    const consumer: Consumer = { mode, queue: [], wake: undefined, error: this.#error, done: this.#closed && this.#error === undefined };
+    if (!this.#closed) this.#consumers.add(consumer);
     const finish = async () => {
       consumer.done = true;
       this.#consumers.delete(consumer);
-      if (this.#consumers.size === 0) await this.#stop();
       return { done: true as const, value: undefined };
     };
     return {
@@ -220,47 +268,102 @@ export class LiveQuery<T> implements AsyncIterable<LiveEvent<T>> {
     };
   }
 
-  #push(c: Consumer<T>, batch: LiveBatch<T>): void {
-    if (c.mode === "batches") c.queue.push(batch);
-    else if (c.mode === "values") c.queue = [batch.value];
-    else c.queue.push(...batch.events);
-    c.wake?.();
+  /**
+   * Called by the subscription with the first result, and `again`, which decodes it once more:
+   * one copy is frozen as `initialData`, the other is `data`. A list a Standard Query does not
+   * order totally is refused here, since its rows' positions would not be the result's.
+   */
+  start(value: T, again: () => T): void {
+    if (this.#sub.statement.ordered === false && Array.isArray(value)) {
+      this.#manager.fail(
+        this.#sub,
+        new LiveError(
+          "A watched list needs a total order, so that each row's position is the result's: end the query's ORDER BY with a column, or columns, unique among its rows (a primary key)",
+        ),
+      );
+      return;
+    }
+    this.#initial = deepFreeze(value);
+    this.#data = again();
+    this.#settle?.resolve(this);
+    this.#settle = undefined;
   }
 
-  /** Called by the subscription with each delivery. */
+  /** Called by the subscription with each delivery of changes. */
   deliver(batch: LiveBatch<T>): void {
-    for (const c of this.#consumers) this.#push(c, batch);
+    this.#apply(batch);
+    for (const c of this.#consumers) {
+      if (c.mode === "batches") c.queue.push(batch);
+      else c.queue.push(...batch.events);
+      c.wake?.();
+    }
+    if (batch.events.length === 0) return;
+    const o = this.#options as WatchHandlers<unknown[]> & WatchHandlers<{}>;
+    for (const e of batch.events as { kind: string }[]) {
+      const handler = e.kind === "added" ? o.onAdded : e.kind === "removed" ? o.onRemoved : o.onChanged;
+      if (handler) call(handler as (e: unknown) => void, e);
+    }
+    if (o.onValue) call(o.onValue as (v: unknown) => void, batch.value);
   }
 
-  /** Called by the subscription when it fails: every reader's next step throws. */
+  /** `data` brought up to date by a batch's events, in order; a list is changed in place. */
+  #apply(batch: LiveBatch<T>): void {
+    const data = this.#data;
+    if (!Array.isArray(data) || !Array.isArray(batch.value)) {
+      this.#data = batch.value;
+      return;
+    }
+    for (const e of batch.events as RowEvent<unknown>[]) {
+      if (e.kind === "added") data.splice(e.newIndex, 0, e.row);
+      else if (e.kind === "removed") data.splice(e.oldIndex, 1);
+      else {
+        data.splice(e.oldIndex, 1);
+        data.splice(e.newIndex, 0, e.row);
+      }
+    }
+    // The events rebuild the result by construction; a result read again after a lost stream is taken whole.
+    if (data.length !== batch.value.length || batch.resynced) data.splice(0, data.length, ...(batch.value as unknown[]));
+  }
+
+  /** Called by the subscription when it fails: `watch()` rejects if it had not resolved, and every reader's next step throws. */
   fail(e: unknown): void {
+    this.#error = e;
+    this.#settle?.reject(e);
+    this.#settle = undefined;
     for (const c of this.#consumers) {
       c.error = e;
       c.wake?.();
     }
     this.#consumers.clear();
-    this.#sub = undefined;
-  }
-
-  async #stop(): Promise<void> {
-    const sub = this.#sub;
-    this.#sub = undefined;
-    if (sub) await this.#manager.close(sub);
   }
 
   /** Ends every reader and the subscription. */
   async close(): Promise<void> {
+    if (this.#closed) return;
     this.#closed = true;
+    this.#settle?.reject(new LiveError("The live query closed before its first result"));
+    this.#settle = undefined;
     for (const c of this.#consumers) {
       c.done = true;
       c.wake?.();
     }
     this.#consumers.clear();
-    await this.#stop();
+    await this.#manager.close(this.#sub);
   }
 
   async [Symbol.asyncDispose](): Promise<void> {
     await this.close();
+  }
+}
+
+/** Calls a caller's handler: what it throws is the caller's, thrown where nothing of the live query's is waiting on it. */
+function call(handler: (x: unknown) => void, x: unknown): void {
+  try {
+    handler(x);
+  } catch (e) {
+    queueMicrotask(() => {
+      throw e;
+    });
   }
 }
 
@@ -319,11 +422,6 @@ class Subscription<T> {
     }
   }
 
-  snapshotBatch(): LiveBatch<T> {
-    const value = this.state!.value;
-    const event = (Array.isArray(value) ? { kind: "snapshot", rows: value, txids: [] } : { kind: "snapshot", value, txids: [] }) as unknown as LiveEvent<T>;
-    return { events: [event], value, txids: [], resynced: false };
-  }
 }
 
 /** The capture of one run: what it read and the snapshot it read it in. */
@@ -388,8 +486,14 @@ export class LiveManager {
     if (learning) await learning;
   }
 
-  subscribe<T>(statement: Statement<T>, options: LiveQueryOptions<T>): LiveQuery<T> {
-    return new LiveQuery(this, statement, options);
+  /** A live query of `statement`, once its first result is in. */
+  subscribe<T>(statement: Statement<T>, options: WatchOptions<T>): Promise<LiveQuery<T>> {
+    return new LiveQuery(this, statement, options).ready;
+  }
+
+  /** Ends a live query with an error. */
+  fail(sub: Subscription<any>, e: unknown): void {
+    this.#fail(sub, e);
   }
 
   #wake(): void {
@@ -787,7 +891,7 @@ export class LiveManager {
     sub.state = next;
     if (!sub.started) {
       sub.started = true;
-      sub.query.deliver({ ...sub.snapshotBatch(), txids, resynced });
+      sub.query.start(value, () => sub.statement.decode(run.rows, run.fields));
       return;
     }
     const events: LiveEvent<T>[] = [];
@@ -796,13 +900,26 @@ export class LiveManager {
         throw new LiveError("A live query's decode returned a list whose length is not the number of rows");
       const oldRows = prev!.value as unknown[];
       const newRows = value as unknown[];
+      // The row's identity, where the result has one: the key option's value, else the key columns' values.
+      const keyOf = sub.options.key
+        ? (row: unknown) => ({ key: sub.options.key!(row as never) })
+        : sub.statement.key && columns
+          ? (row: unknown) => (row !== null && typeof row === "object" ? { key: Object.fromEntries(sub.statement.key!.map((c) => [c, (row as Record<string, unknown>)[c]])) } : {})
+          : () => ({});
       for (const e of diff(prev!.ids, prev!.sigs, ids, sigs)) {
-        if (e.kind === "removed") events.push({ kind: "removed", index: e.index, row: oldRows[e.oldIndex], txids } as LiveEvent<T>);
-        else if (e.kind === "added") events.push({ kind: "added", index: e.index, row: newRows[e.newIndex], txids } as LiveEvent<T>);
-        else events.push({ kind: "changed", index: e.index, from: e.from, row: newRows[e.newIndex], previous: oldRows[e.oldIndex], txids } as LiveEvent<T>);
+        if (e.kind === "removed") {
+          const row = oldRows[e.oldIndex];
+          events.push({ kind: "removed", row, oldIndex: e.index, ...keyOf(row), txids } as LiveEvent<T>);
+        } else if (e.kind === "added") {
+          const row = newRows[e.newIndex];
+          events.push({ kind: "added", row, newIndex: e.index, ...keyOf(row), txids } as LiveEvent<T>);
+        } else {
+          const row = newRows[e.newIndex];
+          events.push({ kind: "changed", row, previous: oldRows[e.oldIndex], oldIndex: e.from, newIndex: e.index, ...keyOf(row), txids } as LiveEvent<T>);
+        }
       }
     } else if (prev!.sigs.join("\n") !== sigs.join("\n")) {
-      events.push({ kind: "changed", value, txids } as LiveEvent<T>);
+      events.push({ kind: "changed", value, previous: prev!.value, txids } as LiveEvent<T>);
     }
     if (events.length === 0 && !resynced) return;
     sub.query.deliver({ events, value, txids, resynced });

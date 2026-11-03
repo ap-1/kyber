@@ -5,9 +5,9 @@
 //   const sql = new Postgres(process.env.DATABASE_URL);
 //   const users = await sql`select id, name from users where team = ${team}`;
 //   const user = await sql.query(getUser, { id: 1 });              // any Standard Query, such as a Reylo import
-//   for await (const e of sql.watch(listTodos, { owner })) …       // the same query, live
+//   await using todos = await sql.watch(listTodos, { owner }, { onAdded(e) {} });   // the same query, live
 import { connect, control, execute, executeRows, type Field, type Link, type PgHandle } from "./client.ts";
-import { LiveManager, type LiveQuery, type LiveQueryOptions, type Statement } from "./live.ts";
+import { LiveManager, type LiveQuery, type Statement, type WatchOptions } from "./live.ts";
 import { type Options, resolve } from "./options.ts";
 import { type PostgresQuery, type StandardQueryV1, standardQuery, type StandardTypedV1 } from "./standard.ts";
 import { type Decoder, encode, FIRST_CREATED_OID, Types } from "./values.ts";
@@ -15,7 +15,7 @@ import { type Decoder, encode, FIRST_CREATED_OID, Types } from "./values.ts";
 export type { Field } from "./client.ts";
 import { translate } from "./errors.ts";
 export { ConnectionError, PostgresError } from "./errors.ts";
-export type { LiveBatch, LiveEvent, LiveQuery, LiveQueryOptions, LiveStatus, SyncOptions } from "./live.ts";
+export type { LiveBatch, LiveEvent, LiveQuery, LiveQueryOptions, LiveStatus, RowEvent, SyncOptions, ValueEvent, WatchHandlers, WatchOptions } from "./live.ts";
 export { LiveError } from "./live.ts";
 export type { LiveSettings, Options } from "./options.ts";
 export type { StandardQueryV1, StandardTypedV1 } from "./standard.ts";
@@ -35,12 +35,35 @@ export interface Queryable {
   unsafe<T = Row[]>(text: string, params?: readonly unknown[]): PendingQuery<T>;
 }
 
+/**
+ * Why a Standard Query cannot be watched: its output is a list, and its query does not say its
+ * order is total (`ordered: true`), so its rows' positions would not be the result's.
+ */
+export interface WatchNeedsATotalOrder {
+  /** The property's name is the message, which the type check shows as the property it misses. */
+  readonly "A watched list needs a total order: end its ORDER BY with a column unique among its rows, so that its query is ordered: true": true;
+}
+
+/** `Q`, when it can be watched: its output is one row or a value, or a list its query orders totally. */
+export type Watchable<Q extends PostgresQuery> = 0 extends 1 & StandardTypedV1.InferOutput<Q>
+  ? Q
+  : [StandardTypedV1.InferOutput<Q>] extends [readonly unknown[]]
+    ? Q["~standard"]["query"] extends { readonly ordered: true }
+      ? Q
+      : WatchNeedsATotalOrder
+    : Q;
+
 export interface Sql extends Queryable {
-  /** A Standard Query, live: its output now, then again after every commit that changes it. */
+  /**
+   * A Standard Query, live: resolves once its first result is in, with a handle to it (its
+   * `initialData` and its current `data`), then delivers every commit that changes the result as
+   * events, to the handlers in `options` and to the handle's readers. A list must be ordered
+   * totally: its query's type says so, and one that does not is refused.
+   */
   watch<Q extends PostgresQuery>(
-    query: Q,
-    ...args: [...StandardQueryV1.InferArgs<Q>, options?: LiveQueryOptions<StandardTypedV1.InferOutput<Q>>]
-  ): LiveQuery<StandardTypedV1.InferOutput<Q>>;
+    query: Watchable<Q>,
+    ...args: [...StandardQueryV1.InferArgs<Q>, options?: WatchOptions<StandardTypedV1.InferOutput<Q>>]
+  ): Promise<LiveQuery<StandardTypedV1.InferOutput<Q>>>;
   /**
    * An interactive transaction: BEGIN, then `fn` with a transaction to run statements on, then
    * COMMIT when it resolves and ROLLBACK when it throws.
@@ -64,7 +87,7 @@ export class PendingQuery<T> implements PromiseLike<T> {
   readonly text: string;
   readonly params: readonly (string | null)[];
   readonly #run: (s: Statement<T>) => Promise<T>;
-  readonly #watch: ((s: Statement<T>, o: LiveQueryOptions<T>) => LiveQuery<T>) | undefined;
+  readonly #watch: ((s: Statement<T>, o: WatchOptions<T>) => Promise<LiveQuery<T>>) | undefined;
   readonly #rows: RowDecoder;
   #promise: Promise<T> | undefined;
 
@@ -72,7 +95,7 @@ export class PendingQuery<T> implements PromiseLike<T> {
     text: string,
     params: readonly (string | null)[],
     run: (s: Statement<T>) => Promise<T>,
-    watch: ((s: Statement<T>, o: LiveQueryOptions<T>) => LiveQuery<T>) | undefined,
+    watch: ((s: Statement<T>, o: WatchOptions<T>) => Promise<LiveQuery<T>>) | undefined,
     rows: RowDecoder,
   ) {
     this.text = text;
@@ -103,9 +126,12 @@ export class PendingQuery<T> implements PromiseLike<T> {
     return this.then().finally(onfinally);
   }
 
-  /** The same statement, live: its rows now, then again after every commit that changes them. */
-  watch(options: LiveQueryOptions<T> = {}): LiveQuery<T> {
-    if (!this.#watch) throw new TypeError("A live query runs on `sql`, not inside a transaction");
+  /**
+   * The same statement, live: resolves once its first result is in, with a handle to it, then
+   * delivers every commit that changes it as events, as `sql.watch` does.
+   */
+  watch(options: WatchOptions<T> = {} as WatchOptions<T>): Promise<LiveQuery<T>> {
+    if (!this.#watch) return Promise.reject(new TypeError("A live query runs on `sql`, not inside a transaction"));
     return this.#watch(this.#statement(), options);
   }
 }
@@ -197,12 +223,12 @@ function fromStandard<T>(value: unknown, input: unknown): Statement<T> {
   const params = q.encode(input);
   for (const p of params)
     if (p !== null && typeof p !== "string") throw new TypeError(`A Postgres query's encode must return text or null, not ${typeof p}`);
-  return { text: q.text, params: params as (string | null)[], decode: (rows) => q.decode(rows) as T, ...(q.key ? { key: q.key } : {}) };
+  return { text: q.text, params: params as (string | null)[], decode: (rows) => q.decode(rows) as T, ...(q.key ? { key: q.key } : {}), ordered: q.ordered === true };
 }
 
 function queryable(
   run: <T>(s: Statement<T>) => Promise<T>,
-  watch: (<T>(s: Statement<T>, o: LiveQueryOptions<T>) => LiveQuery<T>) | undefined,
+  watch: (<T>(s: Statement<T>, o: WatchOptions<T>) => Promise<LiveQuery<T>>) | undefined,
   rows: RowDecoder,
 ): Queryable {
   const pending = <T>(text: string, values: readonly unknown[], encoded: () => (string | null)[]): PendingQuery<T> => {
@@ -210,9 +236,7 @@ function queryable(
       return new PendingQuery<T>(text, encoded(), run, watch, rows);
     } catch (e) {
       // A value that cannot be bound rejects the statement, as a server's error would, rather than throwing where it is written.
-      const fail = (): never => {
-        throw e;
-      };
+      const fail = (): Promise<never> => Promise.reject(e);
       return new PendingQuery<T>(text, values.map(() => null), () => Promise.reject(e), fail, rows);
     }
   };
@@ -307,16 +331,20 @@ function over(link: Link, max: number, options: Options): Sql {
   const manager = new LiveManager(link, max, types, options.live ?? {});
 
   const onPool = <T>(s: Statement<T>): Promise<T> => run(link.sql, link, s, true);
-  const watch = <T>(s: Statement<T>, o: LiveQueryOptions<T>): LiveQuery<T> => manager.subscribe(s, o);
+  const watch = <T>(s: Statement<T>, o: WatchOptions<T>): Promise<LiveQuery<T>> => manager.subscribe(s, o);
   const sql = queryable(onPool, watch, rows) as Sql;
 
   return Object.assign(sql, {
     options,
-    watch(q: unknown, ...args: unknown[]): LiveQuery<any> {
+    watch(q: unknown, ...args: unknown[]): Promise<LiveQuery<any>> {
       // The input is optional when the query takes none, so the options are told apart by position:
       // two arguments are the input and the options.
       const [input, opts] = args.length >= 2 ? args : [args[0], undefined];
-      return manager.subscribe(fromStandard(q, input), (opts as LiveQueryOptions<unknown> | undefined) ?? {});
+      try {
+        return manager.subscribe(fromStandard(q, input), ((opts ?? {}) as WatchOptions<any>));
+      } catch (e) {
+        return Promise.reject(e);
+      }
     },
     async transaction<T>(fn: (tx: Transaction) => Promise<T>, o: TransactionOptions = {}): Promise<T> {
       const begin = transactionMode(o);

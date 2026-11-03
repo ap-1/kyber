@@ -25,7 +25,9 @@ export class Reader<T> {
   #error: unknown;
   readonly done: Promise<void>;
 
+  /** Its first batch is the live query's first result, `initialData`, with no events; then a batch per delivery. */
   constructor(live: LiveQuery<T>) {
+    this.batches.push({ events: [], value: live.initialData as T, txids: [], resynced: false });
     this.done = (async () => {
       try {
         for await (const b of live.batches()) {
@@ -75,22 +77,19 @@ export class Reader<T> {
 export const replacer = (_: string, v: unknown) => (typeof v === "bigint" ? `${v}n` : v);
 
 /** Applies a list's events in order, as a consumer would. */
-export function apply<R>(rows: R[], events: LiveEvent<R[]>[]): R[] {
+export function apply<R>(rows: readonly R[], events: LiveEvent<R[]>[]): R[] {
   const out = [...rows];
   for (const e of events) {
     switch (e.kind) {
-      case "snapshot":
-        out.splice(0, out.length, ...e.rows);
-        break;
       case "added":
-        out.splice(e.index, 0, e.row);
+        out.splice(e.newIndex, 0, e.row);
         break;
       case "removed":
-        out.splice(e.index, 1);
+        out.splice(e.oldIndex, 1);
         break;
       case "changed":
-        out.splice(e.from, 1);
-        out.splice(e.index, 0, e.row);
+        out.splice(e.oldIndex, 1);
+        out.splice(e.newIndex, 0, e.row);
         break;
     }
   }
