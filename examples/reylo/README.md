@@ -13,7 +13,7 @@ live.data;                                                                      
 
 ## Run it
 
-Reylo's imports carry `~standard.query` from its next release; until then this example links a build of Reylo's source: run `nub run build` in `~/Documents/reylo/.frizz/worktrees/standard-query` first.
+This example links a build of Reylo's `main`, whose imports carry `~standard.query` with each column's decoder and an `output`, so kybersql decodes each value once: run `nub run build` in `~/Documents/reylo` first (on `main`), which writes `dist/reylo` and the engine binary's package beside it, then `nub install` here.
 
 ```sh
 make -C ../../extension install PG_CONFIG=/opt/homebrew/opt/postgresql@18/bin/pg_config      # the extension live queries need

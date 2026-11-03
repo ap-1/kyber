@@ -38,6 +38,18 @@ test("an import runs on kybersql with .run()'s input and output", async () => {
   assert.equal(count.open, 1n);
 });
 
+test("an import gives its columns' decoders and an output, so kybersql decodes each value once, as decode() would", async () => {
+  const owner = randomUUID();
+  await sql.query(addTodo, { owner, title: "once" });
+  const query = listTodos["~standard"].query;
+  assert.deepEqual(query.columns?.map((c) => c.name), ["id", "title", "done", "created_at"]);
+  assert.equal(typeof query.output, "function");
+  // The same import without them takes the text path: decode() over every row.
+  const textOnly = { "~standard": { ...listTodos["~standard"], query: { ...query, text: query.text, encode: query.encode, decode: query.decode, columns: undefined, output: undefined } } } as unknown as typeof listTodos;
+  assert.deepStrictEqual(await sql.query(listTodos, { owner }), await sql.query(textOnly, { owner }));
+  assert.deepStrictEqual(await sql.query(countOpen, { owner }), await sql.query({ "~standard": { ...countOpen["~standard"], query: { ...countOpen["~standard"].query, text: countOpen["~standard"].query.text, encode: countOpen["~standard"].query.encode, decode: countOpen["~standard"].query.decode, columns: undefined, output: undefined } } } as unknown as typeof countOpen, { owner }));
+});
+
 test("live: the first result, then an event for each commit, keyed by id, each batch naming its transaction", async () => {
   const owner = randomUUID();
   await sql.query(addTodo, { owner, title: "first" });

@@ -12,12 +12,9 @@ importers:
         specifier: link:../../kybersql
         version: link:../../kybersql
       reylo:
-        specifier: link:../../../reylo/.frizz/worktrees/standard-query/dist/reylo
-        version: link:../../../reylo/.frizz/worktrees/standard-query/dist/reylo
+        specifier: link:../../../reylo/dist/reylo
+        version: link:../../../reylo/dist/reylo
     devDependencies:
-      '@reylosql/postgres':
-        specifier: link:../../../reylo/.frizz/worktrees/standard-query/dist/postgres
-        version: link:../../../reylo/.frizz/worktrees/standard-query/dist/postgres
       '@types/node':
         specifier: ^26.6.1
         version: 26.6.5

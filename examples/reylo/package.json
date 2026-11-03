@@ -11,10 +11,9 @@
   },
   "dependencies": {
     "kybersql": "link:../../kybersql",
-    "reylo": "link:../../../reylo/.frizz/worktrees/standard-query/dist/reylo"
+    "reylo": "link:../../../reylo/dist/reylo"
   },
   "devDependencies": {
-    "@reylosql/postgres": "link:../../../reylo/.frizz/worktrees/standard-query/dist/postgres",
     "@types/node": "^26.6.1",
     "typescript": "7.1.0-beta"
   },
