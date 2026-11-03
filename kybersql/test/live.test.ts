@@ -501,4 +501,25 @@ describe("inside the server, one rerun per shared query", { skip: skip || !modes
     assert.deepEqual(await next(), [], "the lease is renewed by the first call, so a second is not told again");
     await live.close();
   });
+
+  test("more databases over a server's life than kyber has slots for: one whose worker ended gives its slot up", { timeout: 300_000 }, async () => {
+    // kyber holds a slot for each database it has run a worker for (32); a dropped database, or
+    // one whose worker ended, must not keep its slot from the next.
+    for (let i = 0; i < 34; i++) {
+      const name = `kyber_test_slot_${i}`;
+      const one = Object.assign(new URL(url!), { pathname: `/${name}` }).href;
+      await admin.unsafe(`drop database if exists ${name} with (force)`);
+      await admin.unsafe(`create database ${name}`);
+      const there = new Postgres(one, { max: 1 });
+      try {
+        await there.unsafe("create extension kyber");
+        await there.unsafe("select * from kyber.subscribe(1, 'select 1')");
+      } finally {
+        await there.end();
+      }
+      await admin.unsafe(`select pg_terminate_backend(pid) from pg_stat_activity where datname = '${name}' and backend_type = 'kyber worker'`);
+      for (let t = 0; t < 100 && (await admin.unsafe(`select 1 from pg_replication_slots where database = '${name}' and active`)).length > 0; t++) await sleep(50);
+      await admin.unsafe(`drop database ${name} with (force)`);
+    }
+  });
 });

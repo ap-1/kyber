@@ -210,8 +210,31 @@ require_shared(void)
 				 errhint("Set shared_preload_libraries = 'kyber' and restart the server.")));
 }
 
+/* Gives a slot to a database, with nothing of the one that had it before. Under the mutex. */
 static KyberDb *
-find_db(Oid dboid, bool claim)
+claim_slot(KyberDb *db, Oid dboid)
+{
+	db->dboid = dboid;
+	db->latch = NULL;
+	db->requests = false;
+	db->processed = InvalidXLogRecPtr;
+	db->sync_wanted = InvalidXLogRecPtr;
+	db->nqueries = 0;
+	db->nsubs = 0;
+	db->reruns = 0;
+	return db;
+}
+
+/*
+ * A database's slot. Given `launch`, a slot it has not yet is claimed: a free one, or, when every
+ * slot is taken, one whose database runs no worker (it ended when idle, or its database was
+ * dropped), so a server that has seen more databases than slots keeps working; and *launch says
+ * whether the caller starts the worker, the slot marked as starting in the same critical section,
+ * so no other database can take it over in between. A client still waiting on a slot taken over
+ * finds another database's name on it and subscribes again.
+ */
+static KyberDb *
+find_db(Oid dboid, bool *launch)
 {
 	KyberDb    *db = NULL;
 	int			i;
@@ -220,12 +243,17 @@ find_db(Oid dboid, bool claim)
 	for (i = 0; i < KYBER_MAX_DBS && db == NULL; i++)
 		if (shared->dbs[i].dboid == dboid)
 			db = &shared->dbs[i];
-	for (i = 0; i < KYBER_MAX_DBS && db == NULL && claim; i++)
+	for (i = 0; i < KYBER_MAX_DBS && db == NULL && launch; i++)
 		if (shared->dbs[i].dboid == InvalidOid)
-		{
-			db = &shared->dbs[i];
-			db->dboid = dboid;
-		}
+			db = claim_slot(&shared->dbs[i], dboid);
+	for (i = 0; i < KYBER_MAX_DBS && db == NULL && launch; i++)
+		if (shared->dbs[i].pid == 0 && !shared->dbs[i].starting)
+			db = claim_slot(&shared->dbs[i], dboid);
+	if (db != NULL && launch && db->pid == 0 && !db->starting)
+	{
+		db->starting = true;
+		*launch = true;
+	}
 	SpinLockRelease(&shared->mutex);
 	return db;
 }
@@ -264,19 +292,12 @@ as_caller(Caller c)
 static KyberDb *
 ensure_worker(void)
 {
-	KyberDb    *db = find_db(MyDatabaseId, true);
 	bool		launch = false;
+	KyberDb    *db = find_db(MyDatabaseId, &launch);
 	int			waited = 0;
 
 	if (db == NULL)
-		ereport(ERROR, (errmsg("kyber runs workers for at most %d databases", KYBER_MAX_DBS)));
-	SpinLockAcquire(&shared->mutex);
-	if (db->pid == 0 && !db->starting)
-	{
-		db->starting = true;
-		launch = true;
-	}
-	SpinLockRelease(&shared->mutex);
+		ereport(ERROR, (errmsg("kyber runs workers for at most %d databases at once", KYBER_MAX_DBS)));
 	if (launch)
 	{
 		BackgroundWorker w;
@@ -488,7 +509,7 @@ kyber_unsubscribe(PG_FUNCTION_ARGS)
 	Datum		values[3];
 
 	require_shared();
-	db = find_db(MyDatabaseId, false);
+	db = find_db(MyDatabaseId, NULL);
 	if (db == NULL)
 		PG_RETURN_VOID();
 	values[0] = PG_GETARG_DATUM(0);
@@ -539,18 +560,21 @@ kyber_next(PG_FUNCTION_ARGS)
 	rsinfo->setDesc = tupdesc;
 	MemoryContextSwitchTo(old);
 
-	db = find_db(MyDatabaseId, false);
+	db = find_db(MyDatabaseId, NULL);
 	deadline = TimestampTzPlusMilliseconds(GetCurrentTimestamp(), Max(wait_ms, 0));
 	for (;;)
 	{
 		Latch	   *worker = NULL;
+		bool		ours;
 
 		if (db != NULL)
 			ConditionVariablePrepareToSleep(&db->cv);
 		/* How far the worker got, read before the outbox: every result before it is there. */
 		SpinLockAcquire(&shared->mutex);
-		current = db && db->pid != 0 ? db->epoch : 0;
-		processed = db ? db->processed : InvalidXLogRecPtr;
+		/* A slot another database took over (find_db) runs no worker of this one's. */
+		ours = db != NULL && db->dboid == MyDatabaseId;
+		current = ours && db->pid != 0 ? db->epoch : 0;
+		processed = ours ? db->processed : InvalidXLogRecPtr;
 		if (current != 0 && !XLogRecPtrIsInvalid(until) && processed < until)
 		{
 			if (db->sync_wanted < until)
@@ -692,7 +716,7 @@ kyber_server(PG_FUNCTION_ARGS)
 	if (shared == NULL)
 		PG_RETURN_NULL();
 	initStringInfo(&s);
-	db = find_db(MyDatabaseId, false);
+	db = find_db(MyDatabaseId, NULL);
 	SpinLockAcquire(&shared->mutex);
 	appendStringInfo(&s, "{\"preloaded\":true,\"worker\":%d,\"epoch\":" UINT64_FORMAT ",\"queries\":%d,\"subscriptions\":%d,\"reruns\":" UINT64_FORMAT ",\"processed\":\"%X/%X\"}",
 					 db ? (int) db->pid : 0, db ? db->epoch : 0, db ? db->nqueries : 0, db ? db->nsubs : 0, db ? db->reruns : 0,
@@ -2264,7 +2288,7 @@ kyber_worker_main(Datum arg)
 	pqsignal(SIGTERM, die);
 	BackgroundWorkerUnblockSignals();
 	BackgroundWorkerInitializeConnectionByOid(dboid, InvalidOid, 0);
-	my_db = find_db(dboid, false);
+	my_db = find_db(dboid, NULL);
 	if (my_db == NULL)
 		elog(ERROR, "kyber: no slot for this database's worker");
 	before_shmem_exit(worker_exit, PointerGetDatum(my_db));
