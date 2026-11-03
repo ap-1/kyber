@@ -738,6 +738,7 @@ typedef struct LiveResult
 	Oid		   *coltypes;
 	int			nrows;
 	char	  **rows;
+	uint64	   *hashes;			/* each row's hash, which the diff matches rows by */
 	uint64		xor;			/* the XOR of every row's hash */
 	uint64		first;			/* the first row's hash, 0 for none */
 	uint64		last;			/* the last row's hash, 0 for none */
@@ -1783,6 +1784,7 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 		}
 		result->nrows = (int) SPI_processed;
 		result->rows = palloc(sizeof(char *) * Max(result->nrows, 1));
+		result->hashes = palloc(sizeof(uint64) * Max(result->nrows, 1));
 		for (i = 0; i < result->nrows; i++)
 		{
 			StringInfoData row;
@@ -1791,6 +1793,7 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 			initStringInfo(&row);
 			h = row_json(&row, SPI_tuptable->vals[i], SPI_tuptable->tupdesc);
 			result->rows[i] = row.data;
+			result->hashes[i] = h;
 			result->xor ^= h;
 			if (i == 0)
 				result->first = h;
@@ -1874,71 +1877,186 @@ run_one(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **error
 }
 
 /*
- * The edits that turn one list of rows into another, rows matched by their content: removals from
- * the end, so each index is still the old one; then each new position in order, a row moved there
- * or added. A quadratic pass, plain and enough for the results a live query keeps.
+ * The rows of a diff, grouped by content: an open-addressed table from a row's text to its group,
+ * probed by the row's hash, and each group's counts and queue.
+ */
+typedef struct DiffGroup
+{
+	const char *row;			/* its content */
+	uint64		hash;
+	int			unclaimed;		/* rows of this content in the new list that no old row kept yet */
+	int			front;			/* the first kept row of this content not placed yet, -1 for none */
+} DiffGroup;
+
+typedef struct DiffTable
+{
+	int		   *slots;			/* a group's number, -1 for an empty slot */
+	uint64		mask;
+	DiffGroup  *groups;
+	int			ngroups;
+} DiffTable;
+
+/* The group of a row's content: a new one when `add`, else -1 when there is none. */
+static int
+diff_group(DiffTable *t, const char *row, uint64 hash, bool add)
+{
+	/* The row hash's high bits mixed into its low ones (murmur3's finalizer), which pick the slot. */
+	uint64		h = hash;
+	uint64		i;
+
+	h ^= h >> 33;
+	h *= UINT64CONST(0xff51afd7ed558ccd);
+	h ^= h >> 33;
+	for (i = h & t->mask;; i = (i + 1) & t->mask)
+	{
+		int			g = t->slots[i];
+
+		if (g < 0)
+		{
+			if (!add)
+				return -1;
+			g = t->ngroups++;
+			t->groups[g].row = row;
+			t->groups[g].hash = hash;
+			t->groups[g].unclaimed = 0;
+			t->groups[g].front = -1;
+			t->slots[i] = g;
+			return g;
+		}
+		if (t->groups[g].hash == hash && strcmp(t->groups[g].row, row) == 0)
+			return g;
+	}
+}
+
+/* How many of the first `n` kept rows are not moved yet: a Fenwick tree over them, 1-based. */
+static int
+fenwick_prefix(const int *tree, int n)
+{
+	int			sum = 0;
+
+	for (; n > 0; n -= n & -n)
+		sum += tree[n];
+	return sum;
+}
+
+static void
+fenwick_remove(int *tree, int size, int k)
+{
+	for (k++; k <= size; k += k & -k)
+		tree[k]--;
+}
+
+/*
+ * The edits that turn one list of rows into another, rows matched by their content, a repeated row
+ * by its occurrence: removals from the end, so each index is still the old one; then each new
+ * position in order, the old row of that content that comes first moved there, or the row added.
+ *
+ * Rows are matched through a hash table of their contents, and the rows kept wait in one queue
+ * per content, so each new position finds its row at once: linear in the rows, but for a moved
+ * row's index, the rows not placed yet before it, which a Fenwick tree counts in log n.
  */
 static void
 edits_json(StringInfo s, LiveResult *before, LiveResult *after)
 {
-	bool	   *used = palloc0(sizeof(bool) * Max(after->nrows, 1));
-	char	  **cur = palloc(sizeof(char *) * (before->nrows + after->nrows + 1));
-	int			ncur = 0;
+	int			nb = before->nrows;
+	int			na = after->nrows;
+	DiffTable	t;
+	uint64		size = 16;
+	int		   *after_group = palloc(sizeof(int) * Max(na, 1));
+	int		   *kept_group = palloc(sizeof(int) * Max(nb, 1));	/* the kept rows' groups, in the old order */
+	int		   *next_kept;		/* the next kept row of the same content */
+	int		   *tree;
+	int			nkept = 0;
+	int			head = 0;		/* the first kept row not placed yet, but for those moved */
 	bool		first = true;
 	int			i;
 
-	appendStringInfoChar(s, '[');
-	for (i = before->nrows - 1; i >= 0; i--)
+	while (size < 2 * (uint64) (nb + na))
+		size <<= 1;
+	t.slots = palloc(sizeof(int) * size);
+	memset(t.slots, -1, sizeof(int) * size);
+	t.mask = size - 1;
+	t.groups = palloc(sizeof(DiffGroup) * Max(nb + na, 1));
+	t.ngroups = 0;
+	for (i = 0; i < na; i++)
 	{
-		bool		kept = false;
-		int			j;
+		after_group[i] = diff_group(&t, after->rows[i], after->hashes[i], true);
+		t.groups[after_group[i]].unclaimed++;
+	}
 
-		for (j = 0; j < after->nrows && !kept; j++)
-			if (!used[j] && strcmp(before->rows[i], after->rows[j]) == 0)
-				used[j] = kept = true;
-		if (kept)
-			cur[ncur++] = before->rows[i];
+	appendStringInfoChar(s, '[');
+	/* From the end, each old row claims a new row of its content while one is left, else goes. */
+	for (i = nb - 1; i >= 0; i--)
+	{
+		int			g = diff_group(&t, before->rows[i], before->hashes[i], false);
+
+		if (g >= 0 && t.groups[g].unclaimed > 0)
+		{
+			t.groups[g].unclaimed--;
+			kept_group[i] = g;
+		}
 		else
 		{
+			kept_group[i] = -1;
 			appendStringInfo(s, "%s[\"r\",%d]", first ? "" : ",", i);
 			first = false;
 		}
 	}
-	for (i = 0; i < ncur / 2; i++)
-	{
-		char	   *t = cur[i];
+	for (i = 0; i < nb; i++)
+		if (kept_group[i] >= 0)
+			kept_group[nkept++] = kept_group[i];
 
-		cur[i] = cur[ncur - 1 - i];
-		cur[ncur - 1 - i] = t;
+	/* Each content's kept rows, first to last; and every kept row counted as not moved. */
+	next_kept = palloc(sizeof(int) * Max(nkept, 1));
+	for (i = nkept - 1; i >= 0; i--)
+	{
+		next_kept[i] = t.groups[kept_group[i]].front;
+		t.groups[kept_group[i]].front = i;
 	}
-	for (i = 0; i < after->nrows; i++)
+	tree = palloc(sizeof(int) * (nkept + 1));
+	for (i = 1; i <= nkept; i++)
+		tree[i] = i & -i;
+
+	/*
+	 * Position i of the new list: every position before it holds its row already, and the kept rows
+	 * not placed yet follow from i in their old order, starting at `head`. The one at i stays when
+	 * it is this content; else the first kept row of this content moves here from its place, or the
+	 * row is added.
+	 */
+	for (i = 0; i < na; i++)
 	{
+		int			g = after_group[i];
 		int			k;
-		int			j = -1;
 
-		if (i < ncur && strcmp(cur[i], after->rows[i]) == 0)
-			continue;
-		for (k = i + 1; k < ncur && j < 0; k++)
-			if (strcmp(cur[k], after->rows[i]) == 0)
-				j = k;
-		if (j >= 0)
+		while (head < nkept && kept_group[head] < 0)
+			head++;
+		if (head < nkept && kept_group[head] == g)
 		{
-			char	   *moved = cur[j];
+			t.groups[g].front = next_kept[head];
+			head++;
+			continue;
+		}
+		k = t.groups[g].front;
+		if (k >= 0)
+		{
+			int			from = i + fenwick_prefix(tree, k) - fenwick_prefix(tree, head);
 
-			memmove(&cur[i + 1], &cur[i], sizeof(char *) * (j - i));
-			cur[i] = moved;
-			appendStringInfo(s, "%s[\"m\",%d,%d]", first ? "" : ",", j, i);
+			appendStringInfo(s, "%s[\"m\",%d,%d]", first ? "" : ",", from, i);
+			t.groups[g].front = next_kept[k];
+			kept_group[k] = -1;	/* moved */
+			fenwick_remove(tree, nkept, k);
 		}
 		else
-		{
-			memmove(&cur[i + 1], &cur[i], sizeof(char *) * (ncur - i));
-			cur[i] = after->rows[i];
-			ncur++;
 			appendStringInfo(s, "%s[\"a\",%d,%s]", first ? "" : ",", i, after->rows[i]);
-		}
 		first = false;
 	}
 	appendStringInfoChar(s, ']');
+	pfree(after_group);
+	pfree(kept_group);
+	pfree(next_kept);
+	pfree(tree);
+	pfree(t.slots);
+	pfree(t.groups);
 }
 
 static bool
@@ -2063,6 +2181,8 @@ keep_result(LiveQuery *q, LiveResult *result)
 	copy->rows = palloc(sizeof(char *) * Max(result->nrows, 1));
 	for (i = 0; i < result->nrows; i++)
 		copy->rows[i] = pstrdup(result->rows[i]);
+	copy->hashes = palloc(sizeof(uint64) * Max(result->nrows, 1));
+	memcpy(copy->hashes, result->hashes, sizeof(uint64) * result->nrows);
 	MemoryContextSwitchTo(old);
 	MemoryContextDelete(q->result_cxt);
 	q->result_cxt = keep;

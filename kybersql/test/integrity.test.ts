@@ -61,6 +61,42 @@ describe("the change stream inside the server", { skip: skip || (modes.includes(
     }
   });
 
+  test("the worker's edits match rows by content, a repeated row by its occurrence, each index as the edits before it left the list", async () => {
+    await sql.unsafe("drop table if exists integ_dup");
+    await sql.unsafe("create table integ_dup (id int primary key, pos int not null, v text not null)");
+    await sql.unsafe("insert into integ_dup values (1, 1, 'a'), (2, 2, 'b'), (3, 3, 'a'), (4, 4, 'c'), (5, 5, 'e')");
+    const channel = String(1_000_000 + Math.floor(Math.random() * 1_000_000));
+    const [{ id, epoch }] = (await sql.unsafe<{ id: string; epoch: string }[]>("select id::text, epoch::text from kyber.subscribe($1, 'select v from integ_dup order by pos, id')", [channel])) as [{ id: string; epoch: string }];
+    let after = "0";
+    const next = async () => {
+      for (let i = 0; i < 50; i++) {
+        const rows = await sql.unsafe<{ seq: string; sub: string; body: string }[]>("select seq::text, sub::text, body from kyber.next($1, $2, 200, $3)", [channel, after, epoch]);
+        const mine = rows.find((r) => r.sub === id);
+        if (rows.length) after = rows.at(-1)!.seq;
+        if (mine) return JSON.parse(mine.body) as { rows?: string[][]; edits?: unknown[]; digest?: string };
+      }
+      throw new Error("no body arrived");
+    };
+    try {
+      const first = await next();
+      assert.deepEqual(first.rows, [["a"], ["b"], ["a"], ["c"], ["e"]]);
+      // a b a c e -> c a a d b: e removed, c moved to the front, the second a moved up to the first, d added.
+      await sql.transaction(async (tx) => {
+        await tx.unsafe("delete from integ_dup where id = 5");
+        await tx.unsafe("update integ_dup set pos = 0 where id = 4");
+        await tx.unsafe("update integ_dup set pos = 10 where id = 2");
+        await tx.unsafe("insert into integ_dup values (6, 5, 'd')");
+      });
+      const second = await next();
+      assert.deepEqual(second.edits, [["r", 4], ["m", 3, 0], ["m", 3, 2], ["a", 3, ["d"]]]);
+      const rows = [["c"], ["a"], ["a"], ["d"], ["b"]];
+      assert.equal(second.digest, Digest.of(rows).of(rows));
+    } finally {
+      await sql.unsafe("select kyber.unsubscribe($1)", [id]);
+      await sql.unsafe("drop table if exists integ_dup");
+    }
+  });
+
   /** A live list of one owner's rows, its handle and a reader of its batches. */
   const watch = async (owner: number) => {
     const live = await sql.unsafe<{ id: number; title: string }[]>("select id, title from integ_rows where owner = $1 order by id", [owner]).watch({ key: (r) => r.id });
