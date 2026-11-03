@@ -416,4 +416,16 @@ describe("inside the server, one rerun per shared query", { skip: skip || !modes
     await assert.rejects(async () => await sql.unsafe("select * from kyber.subscribe(null, 'select 1')"), /takes a channel and a query/);
     await assert.rejects(async () => await sql.unsafe("select * from kyber.next(1, null, 10, 1)"), /takes a channel, a seq, a wait and an epoch/);
   });
+
+  test("a channel whose lease lapsed is told so, once, to make its subscriptions again", async () => {
+    const live = sql.unsafe("select id from messages where room = 2").watch();
+    await live.sync();
+    const { epoch } = (await server()) as unknown as { epoch: number };
+    // A channel no client has called on stands for one whose lease lapsed: the worker drops what was on it.
+    const lapsed = "4242424242424";
+    const next = () => sql.unsafe<{ sub: string; body: string }[]>("select sub::text, body from kyber.next($1, 7, 10, $2)", [lapsed, String(epoch)]);
+    assert.deepEqual((await next()).map((r) => [r.sub, JSON.parse(r.body)]), [["0", { expired: true, epoch }]]);
+    assert.deepEqual(await next(), [], "the lease is renewed by the first call, so a second is not told again");
+    await live.close();
+  });
 });

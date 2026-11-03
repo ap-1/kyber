@@ -305,13 +305,16 @@ ensure_worker(void)
 /*
  * Renews a channel's lease, and records what its client has acknowledged; a full table takes the
  * slot of the longest silent one. A channel is its first role's: another role that names it
- * neither keeps it alive nor acknowledges its results.
+ * neither keeps it alive nor acknowledges its results. Returns false when the channel held no
+ * lease, so that it starts one: its client was silent too long (or lost its slot to a full table),
+ * and the worker dropped, or is about to drop, every subscription on it.
  */
-static void
+static bool
 touch_channel(int64 channel, int64 acked, Oid owner)
 {
 	TimestampTz now = GetCurrentTimestamp();
 	KyberChannel *slot = NULL;
+	bool		held = false;
 	int			i;
 
 	SpinLockAcquire(&shared->mutex);
@@ -324,15 +327,16 @@ touch_channel(int64 channel, int64 acked, Oid owner)
 			if (c->owner != owner)
 			{
 				SpinLockRelease(&shared->mutex);
-				return;
+				return true;
 			}
 			slot = c;
+			held = true;
 			break;
 		}
 		if (slot == NULL || (slot->dboid != InvalidOid && (c->dboid == InvalidOid || c->seen < slot->seen)))
 			slot = c;
 	}
-	if (slot->dboid != MyDatabaseId || slot->channel != channel)
+	if (!held)
 		slot->acked = slot->cleared = 0;
 	slot->dboid = MyDatabaseId;
 	slot->channel = channel;
@@ -341,6 +345,7 @@ touch_channel(int64 channel, int64 acked, Oid owner)
 	if (acked > slot->acked)
 		slot->acked = acked;
 	SpinLockRelease(&shared->mutex);
+	return held;
 }
 
 /* Wakes the worker when the transaction that wrote a request commits. */
@@ -439,7 +444,7 @@ kyber_subscribe(PG_FUNCTION_ARGS)
 			nulls[5] = 'n';
 		request(db, "insert into kyber.requests (id, channel, role, query, params, settings, op, owner, max_rows) values ($1, $2, $3, $4, $5, $6, $7, $8, $9)", 9, types, values, nulls);
 	}
-	touch_channel(channel, 0, GetUserId());
+	(void) touch_channel(channel, 0, GetUserId());
 	SpinLockAcquire(&shared->mutex);
 	epoch = db->epoch;
 	SpinLockRelease(&shared->mutex);
@@ -549,6 +554,27 @@ kyber_next(PG_FUNCTION_ARGS)
 			tuplestore_putvalues(store, tupdesc, values, nulls);
 			return (Datum) 0;
 		}
+		/*
+		 * The channel held no lease: its client was silent for longer than a lease lasts (or lost
+		 * its slot to a full table), and the worker drops every subscription on it. The client is
+		 * told, and makes them again, rather than waiting on results that will never come. The
+		 * lease is renewed here, so a second call finds it and is not told twice.
+		 */
+		if (!touch_channel(channel, after, role))
+		{
+			Datum		values[3];
+			bool		nulls[3] = {false, false, false};
+			char		body[80];
+
+			if (db != NULL)
+				ConditionVariableCancelSleep();
+			snprintf(body, sizeof(body), "{\"expired\":true,\"epoch\":" UINT64_FORMAT "}", current);
+			values[0] = Int64GetDatum(0);
+			values[1] = Int64GetDatum(0);
+			values[2] = CStringGetTextDatum(body);
+			tuplestore_putvalues(store, tupdesc, values, nulls);
+			return (Datum) 0;
+		}
 		/* A client waits for a position: the worker looks at the WAL now rather than at its next tick. */
 		if (worker != NULL)
 			SetLatch(worker);
@@ -568,7 +594,6 @@ kyber_next(PG_FUNCTION_ARGS)
 			 * holds no transaction id and no row lock (either would hold up slot creation, vacuum,
 			 * or a new listener for the same channel).
 			 */
-			touch_channel(channel, after, role);
 			/* Not read-only in SPI's sense: each look takes a new snapshot, and sees what the worker committed since. */
 			SPI_execute_with_args("select seq, sub, body from kyber.outbox where channel = $1 and seq > $2 and owner = $3 order by seq limit 1000", 3, types, values, NULL, false, 0);
 			count = SPI_processed;

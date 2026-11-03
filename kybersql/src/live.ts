@@ -994,6 +994,24 @@ class Server {
     }
   }
 
+  /**
+   * This client's channel had lost its lease: it was silent for longer than a lease lasts (a
+   * process paused, a starved event loop), and the worker drops every subscription on it. Each is
+   * dropped for certain, in case the worker had not yet, then made again, its result read anew.
+   */
+  #renew(): void {
+    const held = [...this.#ids];
+    this.#byId.clear();
+    this.#ids.clear();
+    this.#processed = 0n;
+    for (const [sub, id] of held) {
+      sub.resync = true;
+      void execute(this.#link.sql, this.#link.text, "select kyber.unsubscribe($1)", [id])
+        .catch(() => {})
+        .then(() => this.subscribe(sub));
+    }
+  }
+
   async unsubscribe(sub: Subscription<any>): Promise<void> {
     const id = this.#ids.get(sub);
     if (id === undefined) return;
@@ -1021,6 +1039,7 @@ class Server {
   #receive(seq: string, id: string, body: Record<string, unknown>): void {
     if (BigInt(seq) > BigInt(this.#after)) this.#after = seq;
     if (id === "0") {
+      if (body.expired === true) return this.#renew();
       // The worker restarted, or none runs: every query is made again.
       this.#adopt(String(body.epoch ?? "0"));
       return;
