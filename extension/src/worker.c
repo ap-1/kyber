@@ -1882,19 +1882,32 @@ txids_json(StringInfo s, List *txids)
 	appendStringInfoChar(s, ']');
 }
 
+/* The outbox's insert, prepared once for the worker's life. */
+static SPIPlanPtr outbox_insert = NULL;
+
 static void
 outbox(Sub *s, const char *body)
 {
-	Oid			types[5] = {INT8OID, INT8OID, INT8OID, OIDOID, TEXTOID};
 	Datum		values[5];
 
+	if (outbox_insert == NULL)
+	{
+		Oid			types[5] = {INT8OID, INT8OID, INT8OID, OIDOID, TEXTOID};
+		SPIPlanPtr	plan = SPI_prepare("insert into kyber.outbox (channel, seq, sub, owner, body) values ($1, $2, $3, $4, $5)", 5, types);
+
+		if (plan == NULL)
+			elog(ERROR, "kyber: could not prepare the outbox's insert: %s", SPI_result_code_string(SPI_result));
+		SPI_keepplan(plan);
+		outbox_insert = plan;
+	}
 	values[0] = Int64GetDatum(s->channel);
 	values[1] = Int64GetDatum((int64) pg_atomic_fetch_add_u64(&shared->next_id, 1));
 	values[2] = Int64GetDatum(s->id);
 	values[3] = ObjectIdGetDatum(s->owner);
 	values[4] = CStringGetTextDatum(body);
-	if (SPI_execute_with_args("insert into kyber.outbox (channel, seq, sub, owner, body) values ($1, $2, $3, $4, $5)", 5, types, values, NULL, false, 0) != SPI_OK_INSERT)
+	if (SPI_execute_plan(outbox_insert, values, NULL, false, 0) != SPI_OK_INSERT)
 		elog(ERROR, "kyber: could not write to the outbox");
+	pfree(DatumGetPointer(values[4]));
 }
 
 /* A whole result: its columns and rows. */
