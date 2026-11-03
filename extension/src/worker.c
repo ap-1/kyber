@@ -56,6 +56,7 @@
 #include "parser/parse_param.h"
 #include "pgstat.h"
 #include "port/atomics.h"
+#include "portability/instr_time.h"
 #include "postmaster/bgworker.h"
 #include "replication/decode.h"
 #include "replication/logical.h"
@@ -92,6 +93,18 @@
 #define LEASE_SECONDS 60
 /* How long the worker waits for a commit to wake it before it looks at the WAL anyway. */
 #define IDLE_WAIT_MS 100
+/*
+ * The most queries one batch reruns, and the longest it runs for, whichever comes first. A batch
+ * holds every result it made and one REPEATABLE READ snapshot until it commits: the snapshot holds
+ * back vacuum, and its results reach clients only at the commit. A query the cap leaves stays dirty,
+ * first in line for the next batch, after the WAL that came meanwhile is decoded.
+ */
+#ifndef KYBER_BATCH_MAX_QUERIES
+#define KYBER_BATCH_MAX_QUERIES 1000
+#endif
+#ifndef KYBER_BATCH_MAX_MS
+#define KYBER_BATCH_MAX_MS 50
+#endif
 #define IDLE_EXIT_MS 60000
 
 /* Shared memory: a worker per database, and the condition variable its clients wait on. */
@@ -2005,9 +2018,9 @@ has_fresh(LiveQuery *q)
 }
 
 /*
- * Reruns every dirty query in one REPEATABLE READ transaction, registers what each read, and writes
- * to each of its subscriptions: the whole result to one that has none yet, else the edits, or only
- * the commits it saw when nothing changed.
+ * Reruns the dirty queries, oldest first and up to the cap, in one REPEATABLE READ transaction,
+ * registers what each read, and writes to each of its subscriptions: the whole result to one that
+ * has none yet, else the edits, or only the commits it saw when nothing changed.
  */
 static bool
 run_batch(void)
@@ -2019,6 +2032,8 @@ run_batch(void)
 	Snapshot	snap;
 	bool		wrote = false;
 	bool		ran = false;
+	int			runs = 0;
+	instr_time	started;
 
 	/* The queries dirty now: one a run below makes dirty again waits for the next pass. */
 	dlist_foreach(iter, &dirty_queue)
@@ -2037,6 +2052,7 @@ run_batch(void)
 	SPI_connect();
 	snap = GetTransactionSnapshot();
 	PushActiveSnapshot(snap);
+	INSTR_TIME_SET_CURRENT(started);
 	foreach(lc, dirty)
 	{
 		LiveQuery	   *q = lfirst(lc);
@@ -2060,6 +2076,19 @@ run_batch(void)
 		 */
 		if (q->txids != NIL && !shows_any(snap, q->txids) && !has_fresh(q))
 			continue;
+		/* The cap: the rest stay dirty, in their places at the front of the queue. */
+		if (runs >= KYBER_BATCH_MAX_QUERIES)
+			break;
+		if (runs > 0)
+		{
+			instr_time	now;
+
+			INSTR_TIME_SET_CURRENT(now);
+			INSTR_TIME_SUBTRACT(now, started);
+			if (INSTR_TIME_GET_MILLISEC(now) >= KYBER_BATCH_MAX_MS)
+				break;
+		}
+		runs++;
 		ran = true;
 		initStringInfo(&readset);
 		clear_dirty(q);

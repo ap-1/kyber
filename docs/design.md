@@ -23,7 +23,7 @@ The observer sees what Postgres executed: the scans inside row-level security po
 ## Inside the server
 
 With `kyber` preloaded, the first `kyber.subscribe(channel, query, params, settings, as_role)` in a database starts a background worker for it. The worker holds the database's one logical slot and decodes the WAL itself, through the same output plugin the client streams use, so a commit reaches exactly the queries whose read sets it touches, and registrations take effect between the records it decodes rather than as WAL messages. Subscriptions to the same statement with the same parameters, role and settings share one query: one rerun, one result kept, and its edits written to each. A thousand clients on one chat room cost one rerun per message. The worker reruns the queries a commit reached inside the server:
-- all of them in one `REPEATABLE READ` transaction, sharing one snapshot;
+- the oldest first, up to 1,000 queries or 50 ms of reruns at a time, each such batch in one `REPEATABLE READ` transaction sharing one snapshot; the rest wait, first in line, for the next batch, so that no snapshot holds vacuum back for long and no batch holds more than its own results;
 - each in a subtransaction, as the query's role and with its settings (claims, `TimeZone`), so row-level security filters each as that subscriber's own query;
 - each on a plan kept across reruns and shared by every query with the same statement, role, settings and parameter types; after a cache invalidation, a fresh parse first checks that it still infers those types, so each result is the one a fresh parse gives;
 - each with the observer capturing what it read.
