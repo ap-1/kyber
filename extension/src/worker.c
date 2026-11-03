@@ -69,6 +69,7 @@
 #include "storage/shmem.h"
 #include "storage/spin.h"
 #include "tcop/tcopprot.h"
+#include "tcop/utility.h"
 #include "utils/acl.h"
 #include "utils/array.h"
 #include "utils/builtins.h"
@@ -1594,6 +1595,32 @@ row_json(StringInfo s, HeapTuple tup, TupleDesc desc)
 }
 
 /*
+ * Refuses a statement that writes (a data-modifying statement or WITH, or SELECT FOR UPDATE) with the
+ * error a read-only transaction gives, before SPI's read-only execution refuses it in terms of
+ * non-volatile functions. A write inside a function is refused by the executor, the run being
+ * read-only (run_one).
+ */
+static void
+refuse_writes(SPIPlanPtr plan)
+{
+	ListCell   *lc;
+
+	foreach(lc, SPI_plan_get_plan_sources(plan))
+	{
+		CachedPlanSource *ps = lfirst(lc);
+		ListCell   *qc;
+
+		foreach(qc, ps->query_list)
+		{
+			Query	   *query = lfirst_node(Query, qc);
+
+			if (query->commandType != CMD_SELECT || query->hasModifyingCTE || query->rowMarks != NIL)
+				PreventCommandIfReadOnly(GetCommandTagName(CreateCommandTag((Node *) query)));
+		}
+	}
+}
+
+/*
  * One attempt at a run, inside the batch's transaction, as the query's role, with its settings; the
  * observer captures what it read. Fresh, it parses the statement and infers its parameters' types,
  * as the extended protocol does, and keeps the types. Kept, it runs the plan kept for those types,
@@ -1716,6 +1743,7 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 					params->params[i].value = OidInputFunctionCall(input, q->params[i], ioparam, -1);
 				}
 			}
+			refuse_writes(plan);
 			memset(&eo, 0, sizeof(eo));
 			eo.params = params;
 			eo.read_only = true;
@@ -1799,7 +1827,7 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
  * Returns the result, or NULL with *error set.
  */
 static LiveResult *
-run_one(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **error)
+run_kept_or_fresh(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **error)
 {
 	bool		redo = false;
 	LiveResult *result;
@@ -1819,6 +1847,30 @@ run_one(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **error
 		*error = NULL;
 	}
 	return run_attempt(q, batch, readset, error, false, &redo);
+}
+
+/*
+ * Runs one query read-only: Postgres itself refuses any write it makes, in a function's body
+ * (which the observer sees only once the write has started) and through nextval() too. The batch's
+ * transaction writes the outbox after the run, so the flag is restored on every path.
+ */
+static LiveResult *
+run_one(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **error)
+{
+	bool		was_read_only = XactReadOnly;
+	LiveResult *volatile result = NULL;
+
+	XactReadOnly = true;
+	PG_TRY();
+	{
+		result = run_kept_or_fresh(q, batch, readset, error);
+	}
+	PG_FINALLY();
+	{
+		XactReadOnly = was_read_only;
+	}
+	PG_END_TRY();
+	return result;
 }
 
 /*
@@ -2127,7 +2179,11 @@ run_batch(void)
 
 			initStringInfo(&body);
 			appendStringInfoString(&body, "{\"error\":");
-			escape_json(&body, error && error->message ? error->message : "the query failed");
+			/* The run was read-only: a write it tried is the query's, refused as the observer refuses one. */
+			if (error && error->sqlerrcode == ERRCODE_READ_ONLY_SQL_TRANSACTION)
+				escape_json(&body, psprintf("A live query cannot write: %s", error->message ? error->message : "it tried to"));
+			else
+				escape_json(&body, error && error->message ? error->message : "the query failed");
 			appendStringInfoString(&body, ",\"code\":");
 			escape_json(&body, error ? unpack_sql_state(error->sqlerrcode) : "XX000");
 			foreach(mc, q->members)

@@ -15,6 +15,7 @@
 import { randomBytes } from "node:crypto";
 import { execute, type Field, type Link, type PgClient, type PgHandle, type Result, single, type Typed } from "./client.ts";
 import { Digest } from "./digest.ts";
+import { PostgresError } from "./errors.ts";
 import { diff } from "./diff.ts";
 import { type LiveSettings, resolve } from "./options.ts";
 import { type Commit, Feed, formatLsn, parseLsn } from "./replication.ts";
@@ -979,6 +980,8 @@ export class LiveManager {
     const [, , , h, b, t] = await Promise.all([settle(watch), settle(begin), settle(as), settle(head), settle(body), settle(tail), settle(end)]);
     if (failed !== undefined) {
       await q("select kyber.capture_reset()").catch(() => {});
+      // The run is read-only: a write the statement tried, in a function's body or through nextval(), is refused.
+      if (failed instanceof PostgresError && failed.code === "25006") throw new LiveError(`A live query cannot write: ${failed.message}`, { cause: failed });
       throw failed;
     }
     const capture = JSON.parse(t!.rows[0]![0]!) as { relations: { oid: number; name: string }[]; refused?: string };

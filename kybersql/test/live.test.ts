@@ -257,6 +257,46 @@ for (const mode of modes) {
       }
     });
 
+    test("a query that writes, inside a function or through nextval(), fails, and writes nothing", async () => {
+      await sql.unsafe(`drop table if exists ${t}_log cascade`);
+      await sql.unsafe(`create table ${t}_log (id int primary key, note text not null)`);
+      await sql.unsafe(`insert into ${t}_log values (0, 'seed')`);
+      await sql.unsafe(`drop sequence if exists ${t}_wseq`);
+      await sql.unsafe(`create sequence ${t}_wseq`);
+      // SQL functions of two statements, which the planner does not inline, and PL/pgSQL, whose
+      // simple expressions (nextval() among them) run without the executor the observer watches.
+      const fns = {
+        sql_insert: `language sql as $$ insert into ${t}_log values (1, 'sql'); select 1 $$`,
+        sql_update: `language sql as $$ update ${t}_log set note = 'sql' where id = 0; select 1 $$`,
+        sql_nextval: `language sql as $$ select 1; select nextval('${t}_wseq')::int $$`,
+        plpgsql_insert: `language plpgsql as $$ begin insert into ${t}_log values (2, 'plpgsql'); return 1; end $$`,
+        plpgsql_update: `language plpgsql as $$ begin update ${t}_log set note = 'plpgsql' where id = 0; return 1; end $$`,
+        plpgsql_nextval: `language plpgsql as $$ declare v int; begin v := nextval('${t}_wseq'); return v; end $$`,
+      };
+      for (const [name, body] of Object.entries(fns)) await sql.unsafe(`create or replace function ${t}_${name}() returns int ${body}`);
+      const writes = [
+        ...Object.keys(fns).map((name) => `select ${t}_${name}() as v from ${t}_log where id = 0`),
+        `insert into ${t}_log values (4, 'top') returning id`,
+        `with w as (insert into ${t}_log values (5, 'cte') returning id) select id from w`,
+        `select id from ${t}_log where id = 0 for update`,
+      ];
+      for (const text of writes) {
+        await assert.rejects(sql.unsafe(text).watch(), (e) => e instanceof LiveError && /^A live query cannot write: cannot execute .* in a read-only transaction$/.test(e.message), text);
+      }
+      assert.deepEqual(await sql.unsafe(`select id, note from ${t}_log order by id`), [{ id: 0, note: "seed" }]);
+      assert.deepEqual(await sql.unsafe(`select last_value::int as last, is_called from ${t}_wseq`), [{ last: 1, is_called: false }]);
+
+      // A function that only reads runs as before, and its query goes on delivering.
+      await sql.unsafe(`create or replace function ${t}_reads() returns int language plpgsql as $$ begin return (select count(*) from ${t}_log); end $$`);
+      const live = await sql.unsafe<{ n: number }[]>(`select ${t}_reads() as n`).watch();
+      const reader = new Reader(live);
+      assert.deepEqual((await reader.next()).value, [{ n: 1 }]);
+      await sql.unsafe(`insert into ${t}_log values (3, 'written')`);
+      assert.deepEqual((await reader.next()).value, [{ n: 2 }]);
+      assert.equal(Number((await sql.unsafe<{ n: string }[]>(`select nextval('${t}_wseq') as n`))[0]!.n), 1);
+      await live.close();
+    });
+
     test("as a subscriber: row-level security filters the query as that role's own, with its settings", async () => {
       await sql.unsafe(`do $$ begin
         if not exists (select from pg_roles where rolname = 'kyber_alice') then create role kyber_alice; end if;
