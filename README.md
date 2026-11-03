@@ -10,14 +10,12 @@ const sql = new Postgres(process.env.DATABASE_URL);
 
 const todos = await sql.query(listTodos, { owner: me });
 
-for await (const e of sql.watch(listTodos, { owner: me }, { key: (t) => t.id })) {
-  switch (e.kind) {
-    case "snapshot": list = e.rows; break;
-    case "added": list.splice(e.index, 0, e.row); break;
-    case "changed": list.splice(e.from, 1); list.splice(e.index, 0, e.row); break;
-    case "removed": list.splice(e.index, 1); break;
-  }
-}
+await using live = await sql.watch(listTodos, { owner: me }, {
+  onAdded: (e) => console.log(`added at ${e.newIndex}: ${e.row.title}`),
+  onRemoved: (e) => console.log(`removed at ${e.oldIndex}: ${e.row.title}`),
+});
+live.initialData; // the first result, frozen
+live.data;        // the result now, kept current by every change
 ```
 
 SQL written by hand works too: `` sql`select id, title from todos where owner = ${me}`.watch() ``.

@@ -6,7 +6,9 @@ import { Postgres, type LiveBatch } from "kybersql";
 import addTodo from "../queries/add_todo.sql";
 import countOpen from "../queries/count_open.sql";
 import finishTodo from "../queries/finish_todo.sql";
+import listRecent from "../queries/list_recent.sql";
 import listTodos from "../queries/list_todos.sql";
+import { ordered } from "./ordered.ts";
 
 const sql = new Postgres(process.env.DATABASE_URL);
 after(() => sql.end());
@@ -36,39 +38,46 @@ test("an import runs on kybersql with .run()'s input and output", async () => {
   assert.equal(count.open, 1n);
 });
 
-test("live: the snapshot, then an event for each commit, keyed by id, each batch naming its transaction", async () => {
+test("live: the first result, then an event for each commit, keyed by id, each batch naming its transaction", async () => {
   const owner = randomUUID();
   await sql.query(addTodo, { owner, title: "first" });
-  const live = sql.watch(listTodos, { owner }, { key: (t) => t.id });
+  const added: string[] = [];
+  const live = await sql.watch(ordered(listTodos), { owner }, { key: (t) => t.id, onAdded: (e) => added.push(e.row.title) });
   const next = reader(live.batches());
-  const snapshot = await next();
-  assert.deepEqual(snapshot.events.map((e) => e.kind), ["snapshot"]);
-  assert.equal(snapshot.value.length, 1);
+  assert.equal(live.initialData.length, 1);
+  assert.ok(Object.isFrozen(live.initialData));
 
-  const added = await sql.query(addTodo, { owner, title: "second" });
+  const second = await sql.query(addTodo, { owner, title: "second" });
   const b1 = await next();
   assert.deepEqual(b1.events.map((e) => e.kind), ["added"]);
   const e1 = b1.events[0]!;
   if (e1.kind === "added") {
-    assert.equal(e1.index, 0); // newest first
+    assert.equal(e1.newIndex, 0); // newest first
     assert.equal(e1.row.title, "second");
-    assert.equal(e1.row.id, added.id);
+    assert.equal(e1.key, second.id);
   }
-  assert.ok(b1.txids.includes(added.txid!));
+  assert.ok(b1.txids.includes(second.txid!));
+  assert.deepEqual(added, ["second"]);
+  assert.deepEqual(live.data.map((t) => t.title), ["second", "first"]);
 
-  await sql.query(finishTodo, { id: added.id });
+  await sql.query(finishTodo, { id: second.id });
   const b2 = await next();
-  assert.deepEqual(b2.events.map((e) => [e.kind, (e as { index: number }).index]), [["removed", 0]]);
+  assert.deepEqual(b2.events.map((e) => [e.kind, (e as { oldIndex: number }).oldIndex]), [["removed", 0]]);
   await live.close();
+});
+
+test("live: a list whose order is not total is refused", async () => {
+  // @ts-expect-error: a list whose ORDER BY ends with no unique column has no total order
+  await assert.rejects(sql.watch(listRecent, { owner: randomUUID() }), /total order/);
 });
 
 test("live: a query with one row is a value", async () => {
   const owner = randomUUID();
-  const live = sql.watch(countOpen, { owner });
+  const live = await sql.watch(countOpen, { owner });
   const next = reader(live.batches());
-  assert.equal((await next()).value.open, 0n);
+  assert.equal(live.initialData.open, 0n);
   await sql.query(addTodo, { owner, title: "x" });
   const b = await next();
-  assert.deepEqual(b.events, [{ kind: "changed", value: { open: 1n }, txids: b.txids }]);
+  assert.deepEqual(b.events, [{ kind: "changed", value: { open: 1n }, previous: { open: 0n }, txids: b.txids }]);
   await live.close();
 });

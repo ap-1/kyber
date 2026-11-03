@@ -31,31 +31,42 @@ A Standard Query (`~standard.query`: `dialect`, `text`, `encode`, `decode`) deco
 ## Live queries
 
 ```ts
-const live = sql.watch(listTodos, { owner }, { key: (t) => t.id });              // a Standard Query
-const live2 = sql`select id, title from todos where owner = ${owner}`.watch();   // SQL written by hand
+await using todos = await sql.watch(listTodos, { owner }, {   // a Standard Query; resolves once its first result is in
+  onAdded(e) {},                                             // { row, newIndex, key, txids }
+  onChanged(e) {},                                           // { row, previous, oldIndex, newIndex, key, txids }
+  onRemoved(e) {},                                           // { row, oldIndex, key, txids }
+  onValue(value) {},                                         // the whole result after each change, never for the first
+  key: (t) => t.id,                                          // and as, signal
+});
+const live2 = await sql`select id, title from todos where owner = ${owner} order by id`.watch();   // SQL written by hand
 
-for await (const e of live) …                      // events: snapshot, then added, changed, removed
-for await (const todos of live.values()) …         // the whole result after every change; a slow reader gets the latest
-for await (const b of live.batches()) …            // { events, value, txids, resynced } per delivery
-live.value; live.runs; live.status;                // the latest result, how many times it ran, its state
-await live.sync();                                 // the result reflects every transaction committed before the call
-await live.awaitTxId(txid);                        // …and this one, once it commits (pg_current_xact_id()::text)
-await live.close();                                // or break out of the loop, or `await using`
+todos.initialData;                                 // the first result, frozen: never mutated
+todos.data;                                        // the result now, kept current by every change (a list in place)
+for await (const e of todos) …                     // the changes, from when the loop starts; ending it ends only the loop
+for await (const b of todos.batches()) …           // { events, value, txids, resynced } per delivery of changes
+todos.runs; todos.status;                          // how many times it ran, its state
+await todos.sync();                                // the result reflects every transaction committed before the call
+await todos.awaitTxId(txid);                       // …and this one, once it commits (pg_current_xact_id()::text)
+await todos.close();                               // or `await using`, or the signal
 ```
 
-A result that is a list gets row events, each index into the list as the events before it left it: `added` (`index`, `row`), `removed` (`index`, `row`), `changed` (`from`, `index`, `row`, `previous`), a row that changed in place or moved. Rows are matched by the `key` option when given, else by the query's own key (a Reylo import's, which Reylo infers from the tables' unique keys: `id` for `select id, title from todos …`), else by their whole content, so a row with no key that changes is removed and added. Any other result (an object, `null`, a count) gets `snapshot` and `changed` with its `value`. Each batch names the transactions it is the first to show (`txids`, as `pg_current_xact_id()::text` prints them).
+`watch()` resolves once the first result is in, and rejects with the query's error, or with a refusal (below). Then every commit that changes the result is delivered, in order, to the handlers, to `data`, and to the handle's readers; the first result is no event.
+
+A result that is a list gets row events, in Firestore's shape, each index counted as if the events before it in its batch had been applied: `added` (`row`, `newIndex`), `removed` (`row`, `oldIndex`), `changed` (`row`, `previous`, `oldIndex`, `newIndex`), a row that changed in place or moved. Rows are matched by the `key` option when given, else by the query's own key (a Reylo import's, which Reylo infers from the tables' unique keys: `id` for `select id, title from todos …`), else by their whole content, so a row with no key that changes is removed and added; an event's `key` is that identity, the `key` option's value or the key columns' values as an object (`{ id: 7 }`). Any other result (an object, `null`, a count) gets `changed` alone, with its `value` and `previous`; row handlers on it are a type error. Each batch names the transactions it is the first to show (`txids`, as `pg_current_xact_id()::text` prints them).
+
+A watched list needs a total order, so that each row's position is the result's own: a Standard Query whose output is a list says so with `ordered: true` (Reylo sets it when the ORDER BY ends with a column unique among the rows), and one that does not is refused, by the type check and at run time, saying to end the ORDER BY with a unique column. SQL written by hand is not checked.
 
 Live queries need the [kyber](../extension/README.md) extension in the database; without it, one refuses to start and says what to install. Where it reruns, set with `live: { mode }`; `auto`, the default, picks `server` where the extension is preloaded, else `client`:
 
 - `server`: the extension's worker reruns each live query inside Postgres and sends only the edits of each changed result. The client opens no replication connection: one `kyber.subscribe` per query, and one connection waiting in `kyber.next`.
 - `client`: the server matches each commit against the ranges and rows the query read, and the client reruns the query when one reaches it. Each client holds one replication connection, on a temporary slot that ends with it, opened at the first live query and closed after the last; it needs `wal_level = logical` and a role with `REPLICATION`. `live: { url }` sends it somewhere else than the queries, such as a direct URL when the queries go through a pooler, which does not carry replication.
 
-Read-your-writes: after a write commits, `await live.awaitTxId(txid)` (or `live.sync()`) resolves once `live.value` reflects it, whether the write changed the result, changed nothing in it, or touched nothing it read. It rejects for a transaction that rolled back, and after `timeout` (10 seconds by default). Either starts the live query when nothing reads it yet, so `await live.sync(); live.value` works without a loop.
+Read-your-writes: after a write commits, `await todos.awaitTxId(txid)` (or `todos.sync()`) resolves once `todos.data` reflects it, whether the write changed the result, changed nothing in it, or touched nothing it read. It rejects for a transaction that rolled back, and after `timeout` (10 seconds by default).
 
 `as` runs a live query as someone else, every time it runs: a role this client's own may `SET ROLE` to, and settings for it, so that row-level security filters it as that subscriber's own query. A gateway subscribing for its users is the case:
 
 ```ts
-sql.watch(listTodos, { owner }, { as: { role: "authenticated", settings: { "request.jwt.claims": JSON.stringify(claims) } } });
+await sql.watch(listTodos, { owner }, { as: { role: "authenticated", settings: { "request.jwt.claims": JSON.stringify(claims) } } });
 ```
 
 A live query refuses what no commit can report, with the reason: the clock (`now()`, `CURRENT_TIMESTAMP`), `random()`, sequences, system catalogs, unlogged and temporary tables, materialized views, foreign tables.

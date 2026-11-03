@@ -4,6 +4,7 @@ import addTodo from "../queries/add_todo.sql";
 import countOpen from "../queries/count_open.sql";
 import finishTodo from "../queries/finish_todo.sql";
 import listTodos from "../queries/list_todos.sql";
+import { ordered } from "./ordered.ts";
 
 const sql = new Postgres(process.env.DATABASE_URL);
 
@@ -12,39 +13,28 @@ const todos = await sql.query(listTodos, { owner: "ada" });
 //    ^? { id: string; title: string; done: boolean; created_at: string }[]
 console.log(`ada has ${todos.length} open: ${todos.map((t) => t.title).join(", ")}`);
 
-// The same query, live: its rows now, then an event for each change a commit makes.
-const live = sql.watch(listTodos, { owner: "ada" }, { key: (t) => t.id });
+// The same query, live: its first result now, then each change a commit makes, to the handlers.
+let changes = 0;
+let done!: () => void;
+const finished = new Promise<void>((r) => (done = r));
+const count = () => ++changes === 2 && done();
+await using live = await sql.watch(ordered(listTodos), { owner: "ada" }, {
+  key: (t) => t.id,
+  onAdded: (e) => (console.log(`added at ${e.newIndex}: ${e.row.title}`), count()),
+  onChanged: (e) => (console.log(`changed at ${e.newIndex} (was ${e.oldIndex}): ${e.row.title}`), count()),
+  onRemoved: (e) => (console.log(`removed at ${e.oldIndex}: ${e.row.title}`), count()),
+});
+console.log(`first result: ${live.initialData.length} rows`);
 // A query with exactly one row is live as a value.
-const open = sql.watch(countOpen, { owner: "ada" });
+await using open = await sql.watch(countOpen, { owner: "ada" });
 
-let events = 0;
-for await (const e of live) {
-  switch (e.kind) {
-    case "snapshot":
-      console.log(`snapshot: ${e.rows.length} rows`);
-      // Writes from anywhere: this process, another one, psql.
-      void (async () => {
-        const { txid } = await sql.query(addTodo, { owner: "ada", title: "Write the docs" });
-        console.log(`added in transaction ${txid}`);
-        await sql.query(finishTodo, { id: e.rows.at(-1)!.id });
-      })();
-      break;
-    case "added":
-      console.log(`added at ${e.index}: ${e.row.title}`);
-      break;
-    case "changed":
-      console.log(`changed at ${e.index} (was ${e.from}): ${e.row.title}`);
-      break;
-    case "removed":
-      console.log(`removed at ${e.index}: ${e.row.title}`);
-      break;
-  }
-  if (++events === 3) break;
-}
-console.log(`open: ${open.value?.open ?? (await first(open.values())).open}`);
+// Writes from anywhere: this process, another one, psql.
+const { txid } = await sql.query(addTodo, { owner: "ada", title: "Write the docs" });
+console.log(`added in transaction ${txid}`);
+await sql.query(finishTodo, { id: live.initialData.at(-1)!.id });
+await finished;
+await open.sync();
+console.log(`open: ${open.data.open}`);
+await live.close();
+await open.close();
 await sql.end();
-
-async function first<T>(values: AsyncIterable<T>): Promise<T> {
-  for await (const v of values) return v;
-  throw new Error("no value");
-}

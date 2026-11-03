@@ -1,12 +1,14 @@
 # Kyber example: Reylo's `.sql` imports, live
 
-A Node project whose queries are `.sql` files typed by Reylo, run on `kybersql` once and then live. `kybersql` runs an import through its Standard Query member, `~standard.query`, and imports nothing of Reylo's: the import's input goes in, its output comes back, the same values `.run()` returns. A live query delivers that output again after every commit that changes it, as events whose rows have the import's row type.
+A Node project whose queries are `.sql` files typed by Reylo, run on `kybersql` once and then live. `kybersql` runs an import through its Standard Query member, `~standard.query`, and imports nothing of Reylo's: the import's input goes in, its output comes back, the same values `.run()` returns. A live query resolves with that output, then delivers every commit that changes it as events whose rows have the import's row type.
 
 ```ts
 const todos = await sql.query(listTodos, { owner: "ada" });                       // { id: string; title: string; done: boolean; created_at: string }[]
-for await (const e of sql.watch(listTodos, { owner: "ada" }, { key: (t) => t.id })) {
-  if (e.kind === "added") console.log(e.index, e.row.title);                       // e.row has the same type
-}
+await using live = await sql.watch(ordered(listTodos), { owner: "ada" }, {
+  onAdded: (e) => console.log(e.newIndex, e.row.title),                           // e.row has the same type
+});
+live.initialData;                                                                 // the first result, frozen
+live.data;                                                                        // the result now
 ```
 
 ## Run it
@@ -28,16 +30,18 @@ nub run start        # the demo below
 
 ```text
 ada has 2 open: Ship the driver, Write the engine
-snapshot: 2 rows
+first result: 2 rows
 added in transaction 2185
-removed at 1: Write the engine
 added at 0: Write the docs
+removed at 2: Write the engine
 open: 2
 ```
+
+A watched list needs a total order, which a Standard Query says with `ordered: true`. `list_todos.sql` orders by `created_at desc, id`, which is total; until Reylo's imports carry `ordered` themselves, `src/ordered.ts` marks it so.
 
 With `kyber` preloaded, the live queries rerun inside Postgres and only the rows that change reach the client; created but not preloaded, the client reruns a query when a commit reaches the ranges and rows it read. Without the extension, `sql.watch` refuses to start, and `sql.query` runs as before.
 
 ## What is checked
 
-- `src/types.ts`, by `nub run typecheck`: an import's output on `sql.query`, its row type on every live event, an input of the wrong type or missing a key refused, and a query with exactly one row (`count_open.sql`) live as a value, with no row events.
-- `src/live.test.ts`, by `nub run test`: the output equals `.run()`'s, the snapshot, an `added` and a `removed` event keyed by id with the writer's transaction id on its batch, and a value that changes.
+- `src/types.ts`, by `nub run typecheck`: an import's output on `sql.query`, its row type on every live handler and event, an input of the wrong type or missing a key refused, a list without a total order (`list_recent.sql`) refused, and a query with exactly one row (`count_open.sql`) live as a value, with no row handlers.
+- `src/live.test.ts`, by `nub run test`: the output equals `.run()`'s, the first result, an `added` and a `removed` event keyed by id with the writer's transaction id on its batch, a list without a total order refused, and a value that changes.
