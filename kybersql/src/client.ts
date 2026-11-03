@@ -87,7 +87,7 @@ export function execute(h: PgHandle, text: boolean, statement: string, params: r
   for (let i = 0; i < params.length; i++) args[i] = h.typed(params[i], UNKNOWN);
   let q: PgQuery;
   try {
-    q = h.unsafe(statement, args, { prepare: false, simple: false });
+    q = h.unsafe(statement, args, EXTENDED);
     q = text ? readAs(q, true) : q.raw();
   } catch (e) {
     return Promise.reject(translate(e));
@@ -102,29 +102,74 @@ export function execute(h: PgHandle, text: boolean, statement: string, params: r
  * `__proto__` is an own property there (postgres.js defines it), and of two columns with one name
  * the last wins. A column of a type the database created is its text, for the caller to decode.
  */
-export function executeRows(h: PgHandle, statement: string, params: readonly (string | null)[], shared = false): Promise<{ fields: Field[]; rows: Record<string, unknown>[]; command: string; count: number | null }> {
+export function executeRows<T>(h: PgHandle, statement: string, params: readonly (string | null)[], shared: boolean, done: (r: Rows) => T | PromiseLike<T>): Promise<T> {
   const refusal = refuse(statement, shared);
   if (refusal) return Promise.reject(refusal);
   const args = new Array<unknown>(params.length);
   for (let i = 0; i < params.length; i++) args[i] = h.typed(params[i], UNKNOWN);
   let q: PgQuery;
   try {
-    q = readAs(h.unsafe(statement, args, { prepare: false, simple: false }), false);
+    q = readAs(h.unsafe(statement, args, EXTENDED), false);
   } catch (e) {
     return Promise.reject(translate(e));
   }
-  return q.then(objectResult, rethrow);
+  // `done` takes the rows in the same job that reads them: one hop fewer than a then() of its own.
+  return q.then((r) => done(objectResult(r)), rethrow);
 }
 
-function objectResult(r: PgRows) {
-  if (!Array.isArray(r)) refuseCopy(r);
-  const out = { fields: fields(r), rows: r as unknown as Record<string, unknown>[], command: r.command, count: r.count };
-  // postgres.js's Result is an Array subclass whose fields are private: given Array's prototype, it
-  // is the plain array of rows kybersql returns, without a copy (a copy of 25,000 rows through its
-  // species took an eighth of a read).
-  Object.setPrototypeOf(r, Array.prototype);
-  return out;
+/** A statement's rows as `executeRows` gives them to `done`. */
+export interface Rows {
+  fields: Field[];
+  rows: Record<string, unknown>[];
+  command: string;
+  count: number | null;
 }
+
+/** An unnamed statement in the extended protocol (`execute`); postgres.js copies the options it is given. */
+const EXTENDED = { prepare: false, simple: false };
+
+/**
+ * Runs a transaction's own statement (BEGIN, COMMIT, ROLLBACK, which take no parameters and return
+ * no rows) as one simple Query message, as postgres.js runs its own: one message where an unnamed
+ * statement takes five, and none of a statement's reading. Resolves the server's command tag, which
+ * for a COMMIT of a failed transaction is ROLLBACK.
+ */
+export function control(h: PgHandle, statement: string): Promise<string> {
+  let q: PgQuery;
+  try {
+    q = h.unsafe(statement, [], { simple: true });
+  } catch (e) {
+    return Promise.reject(translate(e));
+  }
+  return q.then(commandOf, rethrow);
+}
+
+const commandOf = (r: PgRows): string => r.command;
+
+function objectResult(r: PgRows): Rows {
+  if (!Array.isArray(r)) refuseCopy(r);
+  // Read before the prototype changes, which takes these accessors with it.
+  const f = fields(r);
+  const command = r.command;
+  const count = r.count;
+  const n = r.length;
+  let rows: Record<string, unknown>[];
+  if (n <= COPIED) {
+    // A few rows are copied into a plain array, which costs less than changing the result's prototype.
+    rows = new Array(n);
+    for (let i = 0; i < n; i++) rows[i] = r[i] as unknown as Record<string, unknown>;
+  } else {
+    // postgres.js's Result is an Array subclass whose fields are private: given Array's prototype,
+    // it is the plain array of rows kybersql returns, without a copy (a copy of 25,000 rows through
+    // its species took an eighth of a read).
+    rows = r as unknown as Record<string, unknown>[];
+    Object.setPrototypeOf(r, Array.prototype);
+  }
+  return { fields: f, rows, command, count };
+}
+
+/** The most rows `objectResult` copies rather than reusing postgres.js's array: below it a copy is cheaper (about 40 against 170 ns at ten rows). */
+const COPIED = 32;
 
 /**
  * How postgres.js reads the query's rows, decided as it starts each one. postgres.js 4.0 reads
@@ -334,13 +379,25 @@ export function single(o: ConnectionOptions, params: Record<string, string>): Pg
  */
 function create(options: postgres.Options<Record<string, postgres.PostgresType>>): PgClient {
   const env = process.env;
-  if (env.PGTARGETSESSIONATTRS !== "any") return postgres(options) as unknown as PgClient;
+  if (env.PGTARGETSESSIONATTRS !== "any") return made(postgres(options));
   delete env.PGTARGETSESSIONATTRS;
   try {
-    return postgres(options) as unknown as PgClient;
+    return made(postgres(options));
   } finally {
     env.PGTARGETSESSIONATTRS = "any";
   }
+}
+
+/**
+ * The client, its `types` dropped once it has built its parsers from them. postgres.js 4.0 reads
+ * them there, and after that only to make a helper per entry (`sql.types.<name>`) for every
+ * connection it reserves and every transaction it opens, which kybersql never calls: with
+ * kybersql's entries, those helpers were a twentieth of a short transaction. The parsers stay as
+ * built, which the tests read in transactions as on the pool. Pinned to postgres.js 4.0.0.
+ */
+function made(sql: ReturnType<typeof postgres>): PgClient {
+  (sql.options as { types: unknown }).types = {};
+  return sql as unknown as PgClient;
 }
 
 /** A Link to a client kybersql makes, from its connection options; `max` connections at most. */

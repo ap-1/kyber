@@ -151,6 +151,12 @@ describe("the Postgres client", { skip }, () => {
     assert.deepEqual(await sql`select id from t_tx order by id`, [{ id: 1 }, { id: 2 }]);
     const level = await sql.transaction(async (tx) => tx`show transaction_isolation`, { isolationLevel: "Serializable" });
     assert.deepEqual(level, [{ transaction_isolation: "serializable" }]);
+    const mode = await sql.transaction(async (tx) => tx`select current_setting('transaction_read_only') as ro, current_setting('transaction_deferrable') as d`, {
+      isolationLevel: "Serializable",
+      readOnly: true,
+      deferrable: true,
+    });
+    assert.deepEqual(mode, [{ ro: "on", d: "on" }]);
   });
 
   test("a COMMIT that the server answers with ROLLBACK is a failure", async () => {

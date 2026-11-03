@@ -6,7 +6,7 @@
 //   const users = await sql`select id, name from users where team = ${team}`;
 //   const user = await sql.query(getUser, { id: 1 });              // any Standard Query, such as a Reylo import
 //   for await (const e of sql.watch(listTodos, { owner })) …       // the same query, live
-import { connect, execute, executeRows, type Field, type Link, type PgHandle } from "./client.ts";
+import { connect, control, execute, executeRows, type Field, type Link, type PgHandle } from "./client.ts";
 import { LiveManager, type LiveQuery, type LiveQueryOptions, type Statement } from "./live.ts";
 import { type Options, resolve } from "./options.ts";
 import { type PostgresQuery, type StandardQueryV1, standardQuery, type StandardTypedV1 } from "./standard.ts";
@@ -246,7 +246,7 @@ function queryable(
 function run<T>(h: PgHandle, link: Link, s: Statement<T>, shared: boolean): Promise<T> {
   const direct = s.direct;
   if (direct && link.decodes)
-    return executeRows(h, s.text, s.params, shared).then((r) => {
+    return executeRows(h, s.text, s.params, shared, (r) => {
       const learning = s.learn?.(r.fields, h, shared);
       if (!learning) return direct(r.rows, r.fields);
       return learning.then(
@@ -330,21 +330,19 @@ function over(link: Link, max: number, options: Options): Sql {
       } catch (e) {
         throw translate(e);
       }
-      const control = (statement: string) => execute(h, link.text, statement, []);
       try {
-        const began = control(begin);
+        const began = control(h, begin);
         const tx = queryable(<T>(s: Statement<T>) => run(h, link, s, false), undefined, rows) as Transaction;
         let value: T;
         try {
           await began;
           value = await fn(tx);
         } catch (e) {
-          await control("rollback").catch(() => {});
+          await control(h, "rollback").catch(() => {});
           throw e;
         }
         // A COMMIT of a failed transaction answers ROLLBACK: it did not commit.
-        const done = await control("commit");
-        if (done.command === "ROLLBACK") throw new Error("The transaction did not commit: a statement in it failed");
+        if ((await control(h, "commit")) === "ROLLBACK") throw new Error("The transaction did not commit: a statement in it failed");
         return value;
       } finally {
         h.release();
