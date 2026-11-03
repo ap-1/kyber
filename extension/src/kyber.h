@@ -53,6 +53,7 @@ extern void kyber_capture_begin(void);
 extern void kyber_capture_end(StringInfo readset, StringInfo json);
 extern void kyber_capture_reset(void);
 extern bool kyber_capture_refused(void);
+extern char *kyber_capture_refusal(void);
 
 /* decoder.c, for the worker */
 struct LogicalDecodingContext;

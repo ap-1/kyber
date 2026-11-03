@@ -242,7 +242,8 @@ for (const mode of modes) {
 
     test("an unlogged table cannot be live", async () => {
       await sql.unsafe(`create unlogged table if not exists ${t}_unlogged (id int)`);
-      await assert.rejects(sql.unsafe(`select * from ${t}_unlogged`).watch(), (e) => e instanceof LiveError && /unlogged/.test(e.message));
+      // The reason itself, not the capture's JSON around it.
+      await assert.rejects(sql.unsafe(`select * from ${t}_unlogged`).watch(), (e) => e instanceof LiveError && /unlogged/.test(e.message) && !e.message.trimStart().startsWith("{"));
     });
 
     test("the clock, a catalog and a sequence are refused, with the reason", async () => {
@@ -253,7 +254,7 @@ for (const mode of modes) {
         [`select count(*) from pg_class`, /system catalog/],
         [`select last_value from ${t}_seq`, /sequence/],
       ] as const) {
-        await assert.rejects(sql.unsafe(text).watch(), (e) => e instanceof LiveError && reason.test(e.message), text);
+        await assert.rejects(sql.unsafe(text).watch(), (e) => e instanceof LiveError && reason.test(e.message) && !e.message.trimStart().startsWith("{"), text);
       }
     });
 

@@ -1762,6 +1762,7 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 		}
 		{
 			bool		refused = kyber_capture_refused();
+			char	   *why = refused ? kyber_capture_refusal() : NULL;
 			StringInfoData capture;
 
 			initStringInfo(&capture);
@@ -1769,7 +1770,7 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 			kyber_capture_end(&capture, &json);
 			kyber_capture_reset();
 			if (refused)
-				ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED), errmsg("%s", json.data)));
+				ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED), errmsg("%s", why)));
 			appendBinaryStringInfo(readset, capture.data, capture.len);
 		}
 		MemoryContextSwitchTo(batch);

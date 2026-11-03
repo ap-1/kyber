@@ -1070,6 +1070,13 @@ kyber_capture_refused(void)
 	return cap_refused != NULL || !capturing;
 }
 
+/* Why the capture was refused, as kyber_capture_end's JSON says it, copied before the capture ends. */
+char *
+kyber_capture_refusal(void)
+{
+	return pstrdup(cap_refused != NULL ? cap_refused : "No capture is active: kyber.capture_begin() starts one, in the same transaction");
+}
+
 void
 kyber_observer_init(void)
 {
