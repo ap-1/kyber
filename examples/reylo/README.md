@@ -4,7 +4,7 @@ A Node project whose queries are `.sql` files typed by Reylo, run on `kybersql` 
 
 ```ts
 const todos = await sql.query(listTodos, { owner: "ada" });                       // { id: string; title: string; done: boolean; created_at: string }[]
-await using live = await sql.watch(ordered(listTodos), { owner: "ada" }, {
+await using live = await sql.watch(listTodos, { owner: "ada" }, {
   onAdded: (e) => console.log(e.newIndex, e.row.title),                           // e.row has the same type
 });
 live.initialData;                                                                 // the first result, frozen
@@ -13,7 +13,7 @@ live.data;                                                                      
 
 ## Run it
 
-This example links a build of Reylo's `main`, whose imports carry `~standard.query` with each column's decoder and an `output`, so kybersql decodes each value once: run `nub run build` in `~/Documents/reylo` first (on `main`), which writes `dist/reylo` and the engine binary's package beside it, then `nub install` here.
+This example links a build of Reylo's `main`, whose imports carry `~standard.query` with each column's decoder and an `output`, so kybersql decodes each value once: build Reylo's `main` in a worktree at `~/Documents/reylo/.frizz/worktrees/kyber-typed` first (`cargo build --release -p reylo`, then `nub run build`, which writes `dist/reylo` and the engine binary's package beside it), then `nub install` here. Reylo 0.7.0 predates these members.
 
 ```sh
 make -C ../../extension install PG_CONFIG=/opt/homebrew/opt/postgresql@18/bin/pg_config      # the extension live queries need
@@ -37,7 +37,7 @@ removed at 2: Write the engine
 open: 2
 ```
 
-A watched list needs a total order, which a Standard Query says with `ordered: true`. `list_todos.sql` orders by `created_at desc, id`, which is total; until Reylo's imports carry `ordered` themselves, `src/ordered.ts` marks it so.
+A watched list needs a total order, which a Standard Query says with `ordered: true`: Reylo infers it from the ORDER BY. `list_todos.sql` orders by `created_at desc, id`, which is total, so its import carries it; a list whose order Reylo can't show to be total fails the type check.
 
 With `kyber` preloaded, the live queries rerun inside Postgres and only the rows that change reach the client; created but not preloaded, the client reruns a query when a commit reaches the ranges and rows it read. Without the extension, `sql.watch` refuses to start, and `sql.query` runs as before.
 

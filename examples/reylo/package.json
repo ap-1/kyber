@@ -11,7 +11,7 @@
   },
   "dependencies": {
     "kybersql": "link:../../kybersql",
-    "reylo": "link:../../../reylo/dist/reylo"
+    "reylo": "link:../../../reylo/.frizz/worktrees/kyber-typed/dist/reylo"
   },
   "devDependencies": {
     "@types/node": "^26.6.1",

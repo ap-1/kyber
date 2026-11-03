@@ -8,7 +8,6 @@ import countOpen from "../queries/count_open.sql";
 import finishTodo from "../queries/finish_todo.sql";
 import listRecent from "../queries/list_recent.sql";
 import listTodos from "../queries/list_todos.sql";
-import { ordered } from "./ordered.ts";
 
 const sql = new Postgres(process.env.DATABASE_URL);
 after(() => sql.end());
@@ -54,7 +53,7 @@ test("live: the first result, then an event for each commit, keyed by id, each b
   const owner = randomUUID();
   await sql.query(addTodo, { owner, title: "first" });
   const added: string[] = [];
-  const live = await sql.watch(ordered(listTodos), { owner }, { key: (t) => t.id, onAdded: (e) => added.push(e.row.title) });
+  const live = await sql.watch(listTodos, { owner }, { key: (t) => t.id, onAdded: (e) => added.push(e.row.title) });
   const next = reader(live.batches());
   assert.equal(live.initialData.length, 1);
   assert.ok(Object.isFrozen(live.initialData));

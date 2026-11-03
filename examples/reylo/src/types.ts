@@ -3,7 +3,6 @@ import type { Postgres } from "kybersql";
 import countOpen from "../queries/count_open.sql";
 import listRecent from "../queries/list_recent.sql";
 import listTodos from "../queries/list_todos.sql";
-import { ordered } from "./ordered.ts";
 
 declare const sql: Postgres;
 
@@ -15,7 +14,7 @@ export async function checks() {
   // @ts-expect-error: owner is required
   await sql.query(listTodos, {});
 
-  await using live = await sql.watch(ordered(listTodos), { owner: "ada" }, {
+  await using live = await sql.watch(listTodos, { owner: "ada" }, {
     onAdded: (e) => e.row.title satisfies string,
     onChanged: (e) => [e.oldIndex, e.newIndex] satisfies number[],
     onRemoved: (e) => e.row.id satisfies string,
