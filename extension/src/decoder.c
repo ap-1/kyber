@@ -204,10 +204,15 @@ typedef struct ByRel
 } ByRel;
 
 
-/* A committed transaction, and the tables it wrote (nrels -1: more than RECENT_RELS). */
+/*
+ * A committed transaction, and the tables it wrote (nrels -1: more than RECENT_RELS). `newest` is
+ * the newest xid of every commit recorded up to this one, so that a scan from the newest commit
+ * back stops where every older commit is one a snapshot shows by its xmin alone.
+ */
 typedef struct Recent
 {
 	TransactionId xid;
+	TransactionId newest;
 	XLogRecPtr	lsn;
 	int			nrels;
 	Oid			rels[RECENT_RELS];
@@ -873,7 +878,9 @@ depends_on(DSub *sub, Oid relid)
 
 /*
  * Reports, for a read set just registered, every recent commit its snapshot does not show that
- * wrote a relation it depends on: one line per commit, as a hit of that commit.
+ * wrote a relation it depends on: one line per commit, as a hit of that commit. A snapshot shows
+ * every xid before its xmin, so the scan back from the newest commit ends at the first whose
+ * `newest` precedes the xmin: it and every commit before it are shown.
  */
 static void
 report_recent(LogicalDecodingContext *ctx, State *st, DSub *sub, Snap *snap)
@@ -886,6 +893,8 @@ report_recent(LogicalDecodingContext *ctx, State *st, DSub *sub, Snap *snap)
 		bool		reaches = r->nrels < 0;
 		int			j;
 
+		if (xid_precedes(r->newest, snap->xmin))
+			break;
 		if (snap_shows(snap, r->xid))
 			continue;
 		for (j = 0; j < r->nrels && !reaches; j++)
@@ -1565,8 +1574,10 @@ kyber_commit(LogicalDecodingContext *ctx, ReorderBufferTXN *txn, XLogRecPtr comm
 	if (st->nrels != 0)
 	{
 		Recent	   *r = &st->recent[st->recent_next];
+		TransactionId before = st->recent_count > 0 ? st->recent[(st->recent_next - 1 + RECENT) % RECENT].newest : txn->xid;
 
 		r->xid = txn->xid;
+		r->newest = xid_precedes(before, txn->xid) ? txn->xid : before;
 		r->lsn = txn->end_lsn;
 		r->nrels = st->nrels;
 		memcpy(r->rels, st->rels, sizeof(r->rels));
