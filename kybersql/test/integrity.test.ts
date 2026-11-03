@@ -84,6 +84,9 @@ describe("the change stream inside the server", { skip: skip || (modes.includes(
     const { live, reader } = await watch(1);
     once(() => null);
     await sql.unsafe("insert into integ_rows values (1, 1, 'lost')");
+    // The second write waits until the worker has run the query for the first: written while it
+    // ran, both would be one body, and the lost body would leave no gap to find.
+    await live.sync();
     await sql.unsafe("insert into integ_rows values (2, 1, 'after')");
     await live.sync();
     const batches = reader.drain();
