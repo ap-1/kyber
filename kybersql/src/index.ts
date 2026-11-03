@@ -6,7 +6,7 @@
 //   const users = await sql`select id, name from users where team = ${team}`;
 //   const user = await sql.query(getUser, { id: 1 });              // any Standard Query, such as a Reylo import
 //   await using todos = await sql.watch(listTodos, { owner }, { onAdded(e) {} });   // the same query, live
-import { connect, control, execute, executeRows, type Field, type Link, type PgHandle } from "./client.ts";
+import { connect, control, execute, executeRows, type Field, type Link, type PgHandle, type Typed } from "./client.ts";
 import { LiveManager, type LiveQuery, type Statement, type WatchOptions } from "./live.ts";
 import { type Options, resolve } from "./options.ts";
 import { type PostgresQuery, type StandardQueryV1, standardQuery, type StandardTypedV1 } from "./standard.ts";
@@ -223,7 +223,22 @@ function fromStandard<T>(value: unknown, input: unknown): Statement<T> {
   const params = q.encode(input);
   for (const p of params)
     if (p !== null && typeof p !== "string") throw new TypeError(`A Postgres query's encode must return text or null, not ${typeof p}`);
-  return { text: q.text, params: params as (string | null)[], decode: (rows) => q.decode(rows) as T, ...(q.key ? { key: q.key } : {}), ordered: q.ordered === true };
+  return { text: q.text, params: params as (string | null)[], decode: (rows) => q.decode(rows) as T, ...(q.key ? { key: q.key } : {}), ordered: q.ordered === true, ...typedOf<T>(q) };
+}
+
+/** What a query's members give for decoding each value once, kept per query; none where two columns share a name, which rows keyed by name cannot hold. */
+const typings = new WeakMap<object, { decoders: Typed; names: readonly string[] } | null>();
+function typedOf<T>(q: StandardQueryV1.Query): { typed?: NonNullable<Statement<T>["typed"]> } {
+  const columns = q.columns;
+  const output = q.output;
+  if (!columns || typeof output !== "function") return {};
+  let t = typings.get(q);
+  if (t === undefined) {
+    const names = columns.map((c) => c.name);
+    t = new Set(names).size === names.length ? { decoders: { decoders: new Map(columns.map((c) => [c.name, c.decode.bind(c) as (text: string) => unknown])) }, names } : null;
+    typings.set(q, t);
+  }
+  return t ? { typed: { ...t, output: (rows) => output.call(q, rows) as T } } : {};
 }
 
 function queryable(
@@ -268,6 +283,9 @@ function queryable(
  * that failed. The next result with that type looks it up again.
  */
 function run<T>(h: PgHandle, link: Link, s: Statement<T>, shared: boolean): Promise<T> {
+  const typed = s.typed;
+  if (typed && link.decodes)
+    return executeRows(h, s.text, s.params, shared, (r) => typed.output(sameColumns(r.fields, typed.names) ? r.rows : stale(r.fields, typed.names)), typed.decoders);
   const direct = s.direct;
   if (direct && link.decodes)
     return executeRows(h, s.text, s.params, shared, (r) => {
@@ -286,6 +304,18 @@ function run<T>(h: PgHandle, link: Link, s: Statement<T>, shared: boolean): Prom
       () => s.decode(r.rows, r.fields),
     );
   });
+}
+
+/** Whether a result's columns are a typed query's, by count and name in order: then each value was read by its own column's decoder. */
+function sameColumns(fields: readonly Field[], names: readonly string[]): boolean {
+  if (fields.length !== names.length) return false;
+  for (let i = 0; i < names.length; i++) if (fields[i]!.name !== names[i]) return false;
+  return true;
+}
+
+/** A result whose columns are not the ones its query was typed for: the database changed since. */
+function stale(fields: readonly Field[], names: readonly string[]): never {
+  throw new TypeError(`The statement returned the columns ${fields.map((f) => f.name).join(", ") || "(none)"} where its query was typed for ${names.join(", ") || "(none)"}: the database has changed since the query was typed.`);
 }
 
 const ISOLATION = { ReadUncommitted: "READ UNCOMMITTED", ReadCommitted: "READ COMMITTED", RepeatableRead: "REPEATABLE READ", Serializable: "SERIALIZABLE" };

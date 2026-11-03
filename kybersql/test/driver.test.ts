@@ -210,6 +210,80 @@ describe("the Postgres client", { skip }, () => {
     }
   });
 
+  /** A Standard Query with columns and an output: each column's decode tags its text, so a decoder that reached another query's rows would show. */
+  const typedQuery = (text: string, tag: string, names: string[], calls?: { n: number }) =>
+    ({
+      "~standard": {
+        version: 1,
+        vendor: "test",
+        query: {
+          dialect: "postgres",
+          text,
+          encode: () => [],
+          decode: (rows: readonly (readonly (string | null)[])[]) => rows.map((r) => Object.fromEntries(names.map((n, i) => [n, r[i] === null ? null : `${tag}:${r[i]}`]))),
+          columns: names.map((name) => ({
+            name,
+            decode: (v: string) => {
+              if (calls) calls.n++;
+              if (v === null) throw new Error("a column's decode was given NULL");
+              return `${tag}:${v}`;
+            },
+          })),
+          output: (rows: readonly Record<string, unknown>[]) => rows,
+        },
+      },
+    }) as unknown as StandardQueryV1<{}, Record<string, unknown>[], "postgres">;
+
+  test("a Standard Query with columns and an output decodes each value once, as decode() would", async () => {
+    const calls = { n: 0 };
+    const q = typedQuery("select g::text as a, case when g % 2 = 0 then null else g * 10 end as b from generate_series(1, 40) g", "t", ["a", "b"], calls);
+    const rows = await sql.query(q);
+    assert.equal(calls.n, 60, "one call per value that is not NULL");
+    const text = await sql.query({ "~standard": { ...q["~standard"], query: { ...q["~standard"].query, columns: undefined, output: undefined } } } as unknown as typeof q);
+    assert.deepEqual(rows, text);
+    assert.deepEqual(rows[1], { a: "t:2", b: null });
+    assert.equal(Object.getPrototypeOf(rows), Array.prototype);
+  });
+
+  test("typed queries of different shapes, pipelined on one connection, each read by its own columns' decoders", async () => {
+    const one = new Postgres(url!, { max: 1 });
+    try {
+      const shapes = [
+        typedQuery("select g::text as id, 'x' || g as name from generate_series(1, 30) g", "A", ["id", "name"]),
+        typedQuery("select 'y' || g as name, g::text as id from generate_series(1, 25) g", "B", ["name", "id"]),
+        typedQuery("select g::text as id from generate_series(1, 20) g", "C", ["id"]),
+      ];
+      const runs = await Promise.all(
+        Array.from({ length: 12 }, (_, k) =>
+          k % 4 === 3 ? one.unsafe("select g as id, 'z' as name from generate_series(1, 3) g").then((r) => r) : one.query(shapes[k % 4]!),
+        ),
+      );
+      for (let k = 0; k < runs.length; k++) {
+        const rows = runs[k] as Record<string, unknown>[];
+        if (k % 4 === 3) assert.deepEqual(rows[0], { id: 1, name: "z" });
+        else {
+          const tag = "ABC"[k % 4]!;
+          for (const row of rows) for (const v of Object.values(row)) assert.ok(String(v).startsWith(`${tag}:`), `${tag}: ${JSON.stringify(row)}`);
+        }
+      }
+      // In a transaction too, beside a Standard Query read as text.
+      const plain = { "~standard": { ...shapes[0]!["~standard"], query: { ...shapes[0]!["~standard"].query, columns: undefined, output: undefined } } } as unknown as (typeof shapes)[0];
+      const [typed, text] = await one.transaction(async (tx) => Promise.all([tx.query(shapes[1]!), tx.query(plain)]));
+      assert.ok(Object.values(typed![0]!).every((v) => String(v).startsWith("B:")));
+      assert.deepEqual(text![0], { id: "A:1", name: "A:x1" });
+    } finally {
+      await one.end();
+    }
+  });
+
+  test("a typed query keeps __proto__ an own property, and refuses a result whose columns are not its own", async () => {
+    const [row] = await sql.query(typedQuery(`select '{"x":1}' as "__proto__", '1' as id`, "p", ["__proto__", "id"]));
+    assert.equal(Object.getPrototypeOf(row), Object.prototype);
+    assert.deepEqual(Object.getOwnPropertyDescriptor(row, "__proto__")?.value, `p:{"x":1}`);
+    await assert.rejects(sql.query(typedQuery("select 1 as id, 2 as extra", "s", ["id"])), /has changed since the query was typed/);
+    await assert.rejects(sql.query(typedQuery("select 1 as renamed", "s", ["id"])), /has changed since the query was typed/);
+  });
+
   test("a Standard Query for another database is refused", async () => {
     const q = { "~standard": { version: 1, vendor: "test", query: { dialect: "sqlite", text: "select 1", encode: () => [], decode: () => 1 } } };
     await assert.rejects(sql.query(q as never), /written for sqlite, not postgres/);

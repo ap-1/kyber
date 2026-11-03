@@ -269,54 +269,7 @@ const ARRAYS = new Map<number, number>([
 /** `box[]`, whose elements are separated by `;`, since a box's own text holds commas. */
 const BOX_ARRAY = 1020;
 
-/**
- * Every oid postgres.js 4.0 parses by default (its scalars and its arrays' oids), which a client
- * kybersql makes keeps as the server's text: postgres.js parses no value, and kybersql decodes each.
- */
-export const TEXT_OIDS: readonly number[] = [16, 17, 21, 23, 26, 114, 700, 701, 1082, 1114, 1184, 3802, ...ARRAYS.keys(), 2287];
 
-/**
- * Whether the row postgres.js is reading now wants each value's text rather than its decoded value:
- * a Standard Query's, a live query's, the catalog's. The client sets it as postgres.js starts each
- * row (client.ts, `readAs`); every parser below reads it.
- */
-let asText = false;
-export function readAsText(on: boolean): void {
-  asText = on;
-}
-
-/**
- * The scalars postgres.js 4.0 decodes itself from their bytes, to the value kybersql's decoders
- * give (`bool` a boolean, `int2`, `int4` and `oid` a number), and whose text a row that wants text
- * gets back exactly with `textOf` (client.ts): left to postgres.js, the fastest read of either.
- */
-export const POSTGRESJS_EXACT: ReadonlySet<number> = new Set([16, 21, 23, 26]);
-
-/**
- * kybersql's decoders as postgres.js's parsers, so that a row of SQL written by hand comes out of
- * postgres.js in kybersql's representation, decoded once as it is read; and a row that wants text
- * gets the server's text from the same parsers (`asText`). Every scalar and every array kybersql
- * decodes has one but `POSTGRESJS_EXACT`, so that postgres.js's own parsers never split an array or
- * read a float; an array of row values is its text. Every other built-in type is its text there and here.
- */
-export function builtinParsers(): Record<string, { to: number; from: number[]; serialize: (x: unknown) => unknown; parse: Decoder }> {
-  const out: Record<string, { to: number; from: number[]; serialize: (x: unknown) => unknown; parse: Decoder }> = {};
-  // One entry per decoder, its oids together: postgres.js makes a helper per entry for every
-  // reserved connection and transaction. An array decodes by its element's decoder and delimiter,
-  // so the arrays of text-like elements share one.
-  const groups = new Map<string, { oids: number[]; decode: Decoder }>();
-  const scalars = Object.keys(SCALARS).map(Number).filter((oid) => !POSTGRESJS_EXACT.has(oid));
-  for (const oid of scalars) groups.set(`s${oid}`, { oids: [oid], decode: decoderFor(oid) });
-  for (const [oid, element] of ARRAYS) {
-    const key = SCALARS[element] ? `a${element}` : `t${oid === BOX_ARRAY ? ";" : ","}`;
-    const group = groups.get(key);
-    if (group) group.oids.push(oid);
-    else groups.set(key, { oids: [oid], decode: decoderFor(oid) });
-  }
-  for (const [key, { oids, decode }] of groups) out[`kybersql_${key}`] = { to: 25, from: oids, serialize: (x) => x, parse: (x) => (asText ? x : decode(x)) };
-  out.kybersql_2287 = { to: 25, from: [2287], serialize: (x) => x, parse: identity };
-  return out;
-}
 
 /** Below it the built-in types, whose oids every database shares (FirstGenbkiObjectId). */
 export const FIRST_CREATED_OID = 10000;

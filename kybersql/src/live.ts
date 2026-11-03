@@ -13,7 +13,7 @@
 //   marks the query dirty again: so no commit is missed between a rerun and the next, and none
 //   counts twice.
 import { randomBytes } from "node:crypto";
-import { execute, type Field, type Link, type PgClient, type PgHandle, type Result, single } from "./client.ts";
+import { execute, type Field, type Link, type PgClient, type PgHandle, type Result, single, type Typed } from "./client.ts";
 import { Digest } from "./digest.ts";
 import { diff } from "./diff.ts";
 import { type LiveSettings, resolve } from "./options.ts";
@@ -40,6 +40,11 @@ export interface Statement<T> {
    * with `ordered: true`. Undefined for SQL written by hand, whose order nothing reports.
    */
   ordered?: boolean;
+  /**
+   * A Standard Query's own columns, where it gives them with an `output`: each column's decoder by
+   * its name, which postgres.js runs as it reads each value, and the output of the rows built so.
+   */
+  typed?: { decoders: Typed; names: readonly string[]; output(rows: readonly Record<string, unknown>[]): T };
 }
 
 type RowOf<T> = T extends readonly (infer R)[] ? R : never;

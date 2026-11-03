@@ -82,6 +82,30 @@ export declare namespace StandardQueryV1 {
      * holds at most one row. A driver that keeps a list's rows in place across results needs it.
      */
     readonly ordered?: true;
+    /**
+     * Each output column, in the order the statement selects them: its name, and `decode`, which
+     * maps one raw value of the column, never NULL, to the value `decode` puts in the row. With
+     * `output`, it lets a driver that reads a result value by value decode each value once, as it
+     * reads it, rather than hand `decode` the raw rows. NULL is null in the row, and a driver
+     * never calls a column's `decode` for it. Absent where the columns are not known.
+     */
+    readonly columns?: readonly Column<Dialect>[];
+    /**
+     * Maps rows already decoded through `columns`, each an object keyed by the columns' names, to
+     * the output, as `decode` does once it has decoded them: `decode(rows)` equals `output` of the
+     * same rows with each value through its column's `decode`. Throws as `decode` does for a result
+     * that does not fit the output (a second row where at most one is expected, say). Present
+     * wherever `columns` is.
+     */
+    output?(rows: readonly Record<string, unknown>[]): Output;
+  }
+
+  /** One output column of a query: its name, and the decoder of its raw values. */
+  export interface Column<D extends Dialect = Dialect> {
+    /** The column's name, as the output's rows are keyed by it. */
+    readonly name: string;
+    /** Maps one raw value of the column, never NULL, to its value in the output's rows. */
+    decode(value: Exclude<RawValue<D>, null>): unknown;
   }
 
   /** The database a statement is written for. */

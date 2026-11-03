@@ -7,13 +7,15 @@
 //   parameter, and which postgres.js sends as the text it is given. Left undeclared, postgres.js
 //   would describe the statement first and rewrite each value for the type the server named (a
 //   string for a `json` parameter would be written again as a JSON string).
-// - Every value is decoded once, by kybersql's decoders (values.ts, one value per type). A client
-//   kybersql makes runs them as postgres.js's own parsers (`types`), so that a row of SQL written by
-//   hand comes out of postgres.js's row reader, which it compiles per shape, already in kybersql's
-//   representation (`executeRows`). What needs the server's text (a Standard Query's rows, a live
-//   query's, the catalog's) is read through the same parsers switched to text for its rows
-//   (`readAs`, `execute`). A postgres.js client made elsewhere parses as its owner set it up: it
-//   would be read as each value's bytes (`.raw()`), past its parsers (`Link.decodes` false).
+// - Every value is decoded once, as postgres.js reads it. A client kybersql makes gives every
+//   column a parser of its own (`slot`), which reads the value as the row's query wants it: SQL
+//   written by hand, kybersql's value for the column's type (values.ts, one value per type), so its
+//   rows come out of postgres.js's row reader, which it compiles per shape, already in kybersql's
+//   representation (`executeRows`); a Standard Query that gives its columns' decoders and an
+//   `output`, each column by its own decoder, and its rows go to `output`; and whatever needs the
+//   server's text (any other Standard Query, a live query, the catalog) the text (`execute`). A
+//   postgres.js client made elsewhere parses as its owner set it up: it would be read as each
+//   value's bytes (`.raw()`), past its parsers (`Link.decodes` false).
 //
 // A `Link` is a postgres.js client and what kybersql needs of it: the pool, its row form, a way to
 // open a connection of its own (a live query's listener or replication stream) and an end. Today
@@ -22,7 +24,7 @@ import tls from "node:tls";
 import postgres from "postgres";
 import { fieldsByCode, translate } from "./errors.ts";
 import type { ConnectionOptions } from "./options.ts";
-import { builtinParsers, POSTGRESJS_EXACT, readAsText } from "./values.ts";
+import { decoderFor } from "./values.ts";
 
 /** A column of a result. */
 export interface Field {
@@ -88,7 +90,7 @@ export function execute(h: PgHandle, text: boolean, statement: string, params: r
   let q: PgQuery;
   try {
     q = h.unsafe(statement, args, EXTENDED);
-    q = text ? readAs(q, true) : q.raw();
+    q = text ? readAs(q, TEXT) : q.raw();
   } catch (e) {
     return Promise.reject(translate(e));
   }
@@ -101,15 +103,16 @@ export function execute(h: PgHandle, text: boolean, statement: string, params: r
  * its parsers decoded, which are kybersql's on a client it made (`Link.decodes`). A column named
  * `__proto__` is an own property there (postgres.js defines it), and of two columns with one name
  * the last wins. A column of a type the database created is its text, for the caller to decode.
+ * Given `typed`, each column of that name is read by its decoder instead, and any other is its text.
  */
-export function executeRows<T>(h: PgHandle, statement: string, params: readonly (string | null)[], shared: boolean, done: (r: Rows) => T | PromiseLike<T>): Promise<T> {
+export function executeRows<T>(h: PgHandle, statement: string, params: readonly (string | null)[], shared: boolean, done: (r: Rows) => T | PromiseLike<T>, typed?: Typed): Promise<T> {
   const refusal = refuse(statement, shared);
   if (refusal) return Promise.reject(refusal);
   const args = new Array<unknown>(params.length);
   for (let i = 0; i < params.length; i++) args[i] = h.typed(params[i], UNKNOWN);
   let q: PgQuery;
   try {
-    q = readAs(h.unsafe(statement, args, EXTENDED), false);
+    q = readAs(h.unsafe(statement, args, EXTENDED), typed ? TYPED_ROWS : OBJECTS, typed);
   } catch (e) {
     return Promise.reject(translate(e));
   }
@@ -172,42 +175,54 @@ function objectResult(r: PgRows): Rows {
 const COPIED = 32;
 
 /**
- * How postgres.js reads the query's rows, decided as it starts each one. postgres.js 4.0 reads
+ * How postgres.js reads a query's rows, decided as it starts each one. postgres.js 4.0 reads
  * `query.isRaw` once at the start of every DataRow (connection.js, `DataRow`) and nowhere else, and
  * `.raw()` and `.values()` set it. On its Query prototype `isRaw` becomes an accessor that keeps
  * what they set, as a plain property would, for every query; for one of kybersql's (`MODE`), it
- * says arrays of values for a query that wants text and objects otherwise, and switches kybersql's
- * parsers (values.ts, `readAsText`) to text or to decoding for that row's values, which postgres.js
- * then reads synchronously. One pool serves both, row by row, whatever runs on its connections at
- * once. A per-query mark costs a property; an accessor or prototype per query cost a twentieth of
- * a short statement. Pinned to postgres.js 4.0.0, and held to it by the tests.
+ * says arrays of values for a query that wants text and objects otherwise, and sets the mode every
+ * column's parser reads for that row's values (`slot`), which postgres.js then reads synchronously:
+ * the server's text; kybersql's value for each type; or, for a typed query, its own columns'
+ * decoders. One pool serves them all, row by row, whatever runs on its connections at once, and no
+ * query's decoders reach another's rows. Pinned to postgres.js 4.0.0, and held to it by the tests.
  */
-function readAs(q: PgQuery, text: boolean): PgQuery {
+function readAs(q: PgQuery, mode: Mode, typed?: Typed): PgQuery {
   const proto = Object.getPrototypeOf(q) as object;
   if (!patched.has(proto)) patch(proto);
-  (q as unknown as Record<symbol, number>)[MODE] = text ? TEXT : OBJECTS;
+  const marked = q as unknown as Record<symbol, unknown>;
+  marked[MODE] = mode;
+  if (typed) marked[TYPED] = typed;
   return q;
 }
 
-const MODE = Symbol("kybersql read mode");
-const RAW = Symbol("postgres.js isRaw");
+/** What a row's values are read as: the server's text, kybersql's value for each type, or a typed query's columns. */
+type Mode = 1 | 2 | 3;
 const TEXT = 1;
 const OBJECTS = 2;
+const TYPED_ROWS = 3;
+const MODE = Symbol("kybersql read mode");
+const TYPED = Symbol("kybersql typed columns");
+const RAW = Symbol("postgres.js isRaw");
+
+/** The mode of the row postgres.js is reading now, and a typed query's columns. */
+let mode: Mode = OBJECTS;
+let typedNow: Typed | undefined;
+
+/** A typed query's columns: each one's decoder, by its name. */
+export interface Typed {
+  readonly decoders: ReadonlyMap<string, (text: string) => unknown>;
+}
+
 const patched = new WeakSet<object>();
 function patch(proto: object): void {
   patched.add(proto);
   Object.defineProperty(proto, "isRaw", {
     get(this: Record<symbol, unknown>) {
-      const mode = this[MODE];
-      if (mode === TEXT) {
-        readAsText(true);
-        return "values";
-      }
-      if (mode === OBJECTS) {
-        readAsText(false);
-        return undefined;
-      }
-      return this[RAW];
+      const m = this[MODE] as Mode | undefined;
+      if (m === undefined) return this[RAW];
+      mode = m;
+      if (m === TEXT) return "values";
+      typedNow = m === TYPED_ROWS ? (this[TYPED] as Typed) : undefined;
+      return undefined;
     },
     set(this: Record<symbol, unknown>, v: unknown) {
       this[RAW] = v;
@@ -215,6 +230,87 @@ function patch(proto: object): void {
     configurable: true,
   });
 }
+
+/**
+ * A column's parser: postgres.js asks for one per column of every result (`events.parser(type)` in
+ * connection.js, `column`), then names the column (`transform.column.from`), so each column gets a
+ * parser of its own, which learns its name. It reads a value as the row's mode says: the text; the
+ * type's value (kybersql's decoder for its oid); or the typed query's decoder of the column by that
+ * name, looked up once per query and kept. A NULL never reaches it.
+ */
+interface Slot {
+  (text: string): unknown;
+  /** The column's name (a function's own `name` is read-only). */
+  column: string;
+  for: Typed | undefined;
+  fn: (text: string) => unknown;
+}
+let naming: Slot | undefined;
+const asIs = (x: string) => x;
+
+function slot(oid: number): Slot {
+  const builtin = decoderFor(oid);
+  const s = ((text: string) => {
+    if (mode === TEXT) return text;
+    if (mode === OBJECTS) return builtin(text);
+    const typed = typedNow!;
+    if (s.for !== typed) {
+      s.for = typed;
+      s.fn = typed.decoders.get(s.column) ?? asIs;
+    }
+    return s.fn(text);
+  }) as Slot;
+  s.column = "";
+  s.for = undefined;
+  s.fn = asIs;
+  naming = s;
+  return s;
+}
+
+/** The column's name, given to the parser postgres.js asked for just before it. */
+function named(name: string): string {
+  if (naming) {
+    naming.column = name;
+    naming = undefined;
+  }
+  return name;
+}
+
+type Bytes = Buffer & { utf8Slice(start: number, end: number): string };
+
+/** An integer's text read from its bytes, as postgres.js reads one, where kybersql's value is that number. */
+function integer(x: Bytes, i: number, end: number): number {
+  const negative = x[i] === 45;
+  let n = 0;
+  for (negative && i++; i < end; i++) n = n * 10 + x[i]! - 48;
+  return negative ? -n : n;
+}
+
+/**
+ * Read from its bytes where the row wants kybersql's values: `bool`, `int2`, `int4` and `oid`, as
+ * postgres.js reads them; their text otherwise, through the column's parser.
+ */
+function byteDecoder(oid: number, parse: Slot): ((x: Bytes, i: number, end: number) => unknown) | null {
+  if (oid === 16) return (x, i, end) => (mode === OBJECTS ? x[i] === 116 : parse(x.utf8Slice(i, end)));
+  if (oid === 21 || oid === 23 || oid === 26) return (x, i, end) => (mode === OBJECTS ? integer(x, i, end) : parse(x.utf8Slice(i, end)));
+  return null;
+}
+
+/**
+ * postgres.js's types, as its option `shared_types` takes them (index.js, `Postgres`): a parser of
+ * its own for each column, which reads by the row's mode; parameters, every one declared `unknown`,
+ * sent as they are. Pinned to postgres.js 4.0.0.
+ */
+const TYPES = {
+  parser: slot,
+  decoder: byteDecoder,
+  serializer: () => asIs,
+  resolve: (type: unknown) => type,
+  load: () => Promise.resolve(),
+  named: false,
+  parsers: {},
+  serializers: {},
+};
 
 /** Why a statement is refused before it is sent, if it is: COPY FROM STDIN, or a BEGIN on the shared pool. */
 function refuse(statement: string, shared: boolean): Error | undefined {
@@ -241,19 +337,7 @@ function fields(r: PgRows): Field[] {
 
 function textResult(r: PgRows): Result {
   if (!Array.isArray(r)) refuseCopy(r);
-  const f = fields(r);
-  const rows = r as unknown as (string | number | boolean | null)[][];
-  // postgres.js decoded these from their bytes even here: their text again, exactly as the server wrote it.
-  for (let j = 0; j < f.length; j++) {
-    const type = f[j]!.type;
-    if (!POSTGRESJS_EXACT.has(type)) continue;
-    const bool = type === 16;
-    for (let i = 0; i < rows.length; i++) {
-      const v = rows[i]![j];
-      if (v !== null && v !== undefined) rows[i]![j] = bool ? (v ? "t" : "f") : String(v);
-    }
-  }
-  return { fields: f, rows: rows as (string | null)[][], command: r.command, count: r.count };
+  return { fields: fields(r), rows: r as (string | null)[][], command: r.command, count: r.count };
 }
 
 function rawResult(r: PgRows): Result {
@@ -332,15 +416,16 @@ function pgOptions(o: ConnectionOptions, max: number): postgres.Options<Record<s
     // Unnamed statements: see `execute`.
     prepare: false,
     fetch_types: false,
-    types: PARSERS,
+    // Every column's parser is kybersql's (`TYPES`), named as postgres.js names the column.
+    ...({ shared_types: TYPES } as {}),
+    transform: { column: { from: named } },
     // DateStyle is pinned for the decoders: a role's default could otherwise change a date's text.
     connection: { DateStyle: "ISO", ...o.params },
     onnotice: o.onnotice ? (n) => o.onnotice!(fieldsByCode(n as unknown as Record<string, unknown>)) : false,
   };
 }
 
-/** kybersql's decoder for every built-in type, and every oid postgres.js would parse otherwise, as postgres.js's parsers. */
-const PARSERS: Record<string, postgres.PostgresType> = builtinParsers();
+
 
 /**
  * TLS as libpq's sslmode: `prefer` tries it and goes on without, `require` insists without
@@ -379,26 +464,15 @@ export function single(o: ConnectionOptions, params: Record<string, string>): Pg
  */
 function create(options: postgres.Options<Record<string, postgres.PostgresType>>): PgClient {
   const env = process.env;
-  if (env.PGTARGETSESSIONATTRS !== "any") return made(postgres(options));
+  if (env.PGTARGETSESSIONATTRS !== "any") return postgres(options) as unknown as PgClient;
   delete env.PGTARGETSESSIONATTRS;
   try {
-    return made(postgres(options));
+    return postgres(options) as unknown as PgClient;
   } finally {
     env.PGTARGETSESSIONATTRS = "any";
   }
 }
 
-/**
- * The client, its `types` dropped once it has built its parsers from them. postgres.js 4.0 reads
- * them there, and after that only to make a helper per entry (`sql.types.<name>`) for every
- * connection it reserves and every transaction it opens, which kybersql never calls: with
- * kybersql's entries, those helpers were a twentieth of a short transaction. The parsers stay as
- * built, which the tests read in transactions as on the pool. Pinned to postgres.js 4.0.0.
- */
-function made(sql: ReturnType<typeof postgres>): PgClient {
-  (sql.options as { types: unknown }).types = {};
-  return sql as unknown as PgClient;
-}
 
 /** A Link to a client kybersql makes, from its connection options; `max` connections at most. */
 export function connect(o: ConnectionOptions, max: number): Link {
