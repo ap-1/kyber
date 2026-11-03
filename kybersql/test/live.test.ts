@@ -402,6 +402,8 @@ for (const mode of modes) {
           await sleep(25);
         }
       }
+      // A clean stream: no result was found to differ from the worker's.
+      assert.deepEqual(lives.map((l) => l.repairs), lives.map(() => 0));
       await Promise.all(lives.map((l) => l.close()));
     });
   });

@@ -25,7 +25,13 @@
  * `{"edits": [["r", i], ["a", i, row], ["m", from, i], …], "txids": […]}`, each index into the
  * rows as the earlier edits left them, and empty when commits reached the query and changed
  * nothing; a failure is `{"error": message, "code": sqlstate}`, after which the subscription is
- * gone. Given `until_lsn`, kyber.next also returns when the worker gets that far, and ends with a
+ * gone. Every body of a subscription carries `"n"`, its delivery number, 1 for its first whole
+ * result and one more for each body after it, and every result body `"digest"`, the result as the
+ * worker holds it after this run: `<rows>:<xor>:<first>:<last>`, the row count, then in 16
+ * hexadecimal digits the XOR of every row's hash, the first row's and the last's (0 for none). A
+ * row's hash is FNV-1a 64 over its values in order, each as its length in four bytes,
+ * little-endian, and its text's UTF-8 bytes, a NULL as the length 0xFFFFFFFF alone. A client that
+ * sees a gap in `n`, or rebuilds a result whose digest is not this one, subscribes again. Given `until_lsn`, kyber.next also returns when the worker gets that far, and ends with a
  * row for sub -1, `{"processed": lsn}`: every result of every commit before that position is in
  * the rows before it. A client that misses the epoch (the worker restarted) subscribes again: every
  * subscription lives in the worker's memory.
@@ -682,7 +688,7 @@ kyber_server(PG_FUNCTION_ARGS)
  * The worker
  */
 
-/* A result: its columns, and each row as JSON text, `["1","x",null]`. */
+/* A result: its columns, and each row as JSON text, `["1","x",null]`, and the digest of its rows. */
 typedef struct LiveResult
 {
 	int			ncols;
@@ -690,6 +696,9 @@ typedef struct LiveResult
 	Oid		   *coltypes;
 	int			nrows;
 	char	  **rows;
+	uint64		xor;			/* the XOR of every row's hash */
+	uint64		first;			/* the first row's hash, 0 for none */
+	uint64		last;			/* the last row's hash, 0 for none */
 } LiveResult;
 
 /*
@@ -731,6 +740,7 @@ typedef struct Sub
 	Oid			owner;			/* the role that subscribed, which reads its results */
 	LiveQuery	   *query;
 	bool		fresh;			/* has no result yet: the next run sends it the whole one */
+	int64		delivered;		/* the bodies written to it: the next is number delivered + 1 */
 } Sub;
 
 typedef struct SubEntry
@@ -1310,10 +1320,39 @@ varparams_setup(ParseState *pstate, void *arg)
 #endif
 }
 
-static void
+#define FNV_OFFSET UINT64CONST(0xcbf29ce484222325)
+#define FNV_PRIME UINT64CONST(0x100000001b3)
+
+static inline uint64
+fnv_bytes(uint64 h, const unsigned char *b, size_t n)
+{
+	size_t		i;
+
+	for (i = 0; i < n; i++)
+	{
+		h ^= b[i];
+		h *= FNV_PRIME;
+	}
+	return h;
+}
+
+/* A value's part of its row's hash: its length in four bytes, little-endian, then its bytes; NULL the length 0xFFFFFFFF. */
+static inline uint64
+fnv_value(uint64 h, const char *v)
+{
+	uint32		len = v ? (uint32) strlen(v) : UINT32_MAX;
+	unsigned char prefix[4] = {len & 0xff, (len >> 8) & 0xff, (len >> 16) & 0xff, (len >> 24) & 0xff};
+
+	h = fnv_bytes(h, prefix, 4);
+	return v ? fnv_bytes(h, (const unsigned char *) v, len) : h;
+}
+
+/* A row as JSON text, and its hash: FNV-1a 64 over its values' text (see the top of this file). */
+static uint64
 row_json(StringInfo s, HeapTuple tup, TupleDesc desc)
 {
 	int			c;
+	uint64		h = FNV_OFFSET;
 
 	appendStringInfoChar(s, '[');
 	for (c = 1; c <= desc->natts; c++)
@@ -1326,8 +1365,10 @@ row_json(StringInfo s, HeapTuple tup, TupleDesc desc)
 			appendStringInfoString(s, "null");
 		else
 			escape_json(s, v);
+		h = fnv_value(h, v);
 	}
 	appendStringInfoChar(s, ']');
+	return h;
 }
 
 /*
@@ -1432,10 +1473,15 @@ run_one(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **error
 		for (i = 0; i < result->nrows; i++)
 		{
 			StringInfoData row;
+			uint64		h;
 
 			initStringInfo(&row);
-			row_json(&row, SPI_tuptable->vals[i], SPI_tuptable->tupdesc);
+			h = row_json(&row, SPI_tuptable->vals[i], SPI_tuptable->tupdesc);
 			result->rows[i] = row.data;
+			result->xor ^= h;
+			if (i == 0)
+				result->first = h;
+			result->last = h;
 		}
 		MemoryContextSwitchTo(old);
 		SetUserIdAndSecContext(save_user, save_sec);
@@ -1590,7 +1636,26 @@ result_json(StringInfo body, LiveResult *result, List *txids)
 		appendStringInfo(body, "%s%s", i ? "," : "", result->rows[i]);
 	appendStringInfoString(body, "],");
 	txids_json(body, txids);
-	appendStringInfoChar(body, '}');
+}
+
+/*
+ * Writes a body to a subscription's outbox, its delivery number and, for a result, the result's
+ * digest added: `body` is the JSON object without its closing brace.
+ */
+static void
+deliver(Sub *s, const char *body, LiveResult *result)
+{
+	StringInfoData b;
+
+	initStringInfo(&b);
+	appendStringInfoString(&b, body);
+	appendStringInfo(&b, ",\"n\":" INT64_FORMAT, ++s->delivered);
+	if (result)
+		appendStringInfo(&b, ",\"digest\":\"%d:%016llx:%016llx:%016llx\"", result->nrows,
+						 (unsigned long long) result->xor, (unsigned long long) result->first, (unsigned long long) result->last);
+	appendStringInfoChar(&b, '}');
+	outbox(s, b.data);
+	pfree(b.data);
 }
 
 /* Keeps a result in the query's own memory, in place of the last. */
@@ -1611,6 +1676,9 @@ keep_result(LiveQuery *q, LiveResult *result)
 		copy->coltypes[i] = result->coltypes[i];
 	}
 	copy->nrows = result->nrows;
+	copy->xor = result->xor;
+	copy->first = result->first;
+	copy->last = result->last;
 	copy->rows = palloc(sizeof(char *) * Max(result->nrows, 1));
 	for (i = 0; i < result->nrows; i++)
 		copy->rows[i] = pstrdup(result->rows[i]);
@@ -1714,9 +1782,8 @@ run_batch(void)
 			escape_json(&body, error && error->message ? error->message : "the query failed");
 			appendStringInfoString(&body, ",\"code\":");
 			escape_json(&body, error ? unpack_sql_state(error->sqlerrcode) : "XX000");
-			appendStringInfoChar(&body, '}');
 			foreach(mc, q->members)
-				outbox(lfirst(mc), body.data);
+				deliver(lfirst(mc), body.data, NULL);
 			wrote = true;
 			q->dead = true;
 			list_free(txids);
@@ -1755,7 +1822,6 @@ run_batch(void)
 			changed = strcmp(list.data, "[]") != 0;
 			appendStringInfo(&edits, "{\"edits\":%s,", list.data);
 			txids_json(&edits, txids);
-			appendStringInfoChar(&edits, '}');
 		}
 		foreach(mc, q->members)
 		{
@@ -1765,14 +1831,14 @@ run_batch(void)
 			{
 				if (whole.len == 0)
 					result_json(&whole, result, txids);
-				outbox(s, whole.data);
+				deliver(s, whole.data, result);
 				s->fresh = false;
 				wrote = true;
 			}
 			/* Unchanged, it names the commits it saw all the same, so that a client waiting on one knows. */
 			else if (changed || txids != NIL)
 			{
-				outbox(s, edits.data);
+				deliver(s, edits.data, result);
 				wrote = true;
 			}
 		}

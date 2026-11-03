@@ -14,6 +14,7 @@
 //   counts twice.
 import { randomBytes } from "node:crypto";
 import { execute, type Field, type Link, type PgClient, type PgHandle, type Result, single } from "./client.ts";
+import { Digest } from "./digest.ts";
 import { diff } from "./diff.ts";
 import { type LiveSettings, resolve } from "./options.ts";
 import { type Commit, Feed, formatLsn, parseLsn } from "./replication.ts";
@@ -205,6 +206,15 @@ export class LiveQuery<T> implements AsyncIterable<LiveEvent<T>> {
   /** How many times the statement has run: once for the first result, then once per rerun. */
   get runs(): number {
     return this.#sub.runs;
+  }
+
+  /**
+   * How many times the result this client rebuilt from the worker's edits was found not to be the
+   * worker's (a delivery missed or seen twice, or a digest that differs) and was made again. Always
+   * 0 when the query reruns in the client, which reads every result whole.
+   */
+  get repairs(): number {
+    return this.#sub.repairs;
   }
 
   /** The changes, as they are delivered after the iteration starts. Ending a loop ends only that loop. */
@@ -403,6 +413,8 @@ class Subscription<T> {
   error: unknown;
   /** The transactions deliveries named, the latest thousand. */
   named = new Set<string>();
+  /** How many times its result was found not to be the worker's, and made again. */
+  repairs = 0;
 
   constructor(id: number, statement: Statement<T>, options: LiveQueryOptions<T>, query: LiveQuery<T>) {
     this.id = id;
@@ -992,6 +1004,22 @@ export class LiveManager {
 
 // ---------------------------------------------------------------------------------------------
 
+/** A subscription's result inside the server, as this client rebuilt it from the worker's bodies. */
+interface Held {
+  rows: (string | null)[][];
+  fields: Field[];
+  /** The number of the last body applied, where the worker writes one. */
+  n: number | undefined;
+  /** The XOR of the rows' hashes, kept as they change. */
+  digest: Digest;
+}
+
+/**
+ * Faults for the tests to inject: `body` sees each body for a subscription inside the server before
+ * it is applied, and may return it altered, or null to lose it. Never set outside the tests.
+ */
+export const faults: { body?: ((sub: number, body: Record<string, unknown>) => Record<string, unknown> | null) | undefined } = {};
+
 /**
  * Live queries rerun inside the server, by kyber's worker (shared_preload_libraries): each is one
  * kyber.subscribe(), and one connection of its own waits in kyber.next() for every result's edits,
@@ -1008,7 +1036,8 @@ class Server {
   #after = "0";
   #byId = new Map<string, Subscription<any>>();
   #ids = new Map<Subscription<any>, string>();
-  #rows = new Map<Subscription<any>, { rows: (string | null)[][]; fields: Field[] }>();
+  /** Each subscription's result as rebuilt from the bodies, the number of the last body, and its rows' digest. */
+  #rows = new Map<Subscription<any>, Held>();
   #listening: Promise<void> | undefined;
   #conn: PgClient | undefined;
   #stopped = false;
@@ -1072,11 +1101,20 @@ class Server {
           this.#fail(sub, new LiveError(`The types of the live query's columns could not be read from the catalog: ${(e as Error).message}`, { cause: e }));
         }
       }
-      for (const [seq, id, body] of bodies) {
+      for (const [seq, id, original] of bodies) {
         if (id === "-1") {
-          const at = parseLsn((body as { processed: string }).processed);
+          const at = parseLsn((original as { processed: string }).processed);
           if (at > this.#processed) this.#processed = at;
-        } else if (id === "0" || BigInt(seq) > BigInt(this.#after)) this.#receive(seq, id, body);
+          continue;
+        }
+        if (id !== "0" && BigInt(seq) <= BigInt(this.#after)) continue;
+        // The tests' faults: a body lost or altered on its way.
+        const body = id !== "0" && faults.body ? faults.body(Number(id), original) : original;
+        if (body === null) {
+          if (BigInt(seq) > BigInt(this.#after)) this.#after = seq;
+          continue;
+        }
+        this.#receive(seq, id, body);
       }
       this.#wake();
     });
@@ -1189,25 +1227,58 @@ class Server {
       return;
     }
     const txids = (body.txids as string[]) ?? [];
+    const n = typeof body.n === "number" ? body.n : undefined;
     let held = this.#rows.get(sub);
     if (Array.isArray(body.cols)) {
-      held = {
-        rows: body.rows as (string | null)[][],
-        fields: (body.cols as [string, number][]).map(([name, type]) => ({ name, type, table: 0, column: 0 })),
-      };
-    } else if (held && Array.isArray(body.edits)) {
+      // A whole result: what came before it no longer matters, whatever its number.
+      const rows = body.rows as (string | null)[][];
+      held = { rows, fields: (body.cols as [string, number][]).map(([name, type]) => ({ name, type, table: 0, column: 0 })), n, digest: Digest.of(rows) };
+    } else if (Array.isArray(body.edits)) {
+      // Edits apply to the result the body before them left: one missed, or seen twice, and they do not.
+      if (!held || (n !== undefined && held.n !== undefined && n !== held.n + 1)) return this.#repair(sub);
       const rows = [...held.rows];
+      const digest = held.digest;
       for (const edit of body.edits as [string, number, unknown?][]) {
-        if (edit[0] === "r") rows.splice(edit[1], 1);
-        else if (edit[0] === "a") rows.splice(edit[1], 0, edit[2] as (string | null)[]);
-        else rows.splice(edit[2] as number, 0, ...rows.splice(edit[1], 1));
+        if (edit[0] === "r") {
+          const [removed] = rows.splice(edit[1], 1);
+          if (!removed) return this.#repair(sub);
+          digest.toggle(removed);
+        } else if (edit[0] === "a") {
+          const added = edit[2] as (string | null)[];
+          if (edit[1] > rows.length) return this.#repair(sub);
+          rows.splice(edit[1], 0, added);
+          digest.toggle(added);
+        } else {
+          if (edit[1] >= rows.length || (edit[2] as number) > rows.length - 1) return this.#repair(sub);
+          rows.splice(edit[2] as number, 0, ...rows.splice(edit[1], 1));
+        }
       }
-      held = { rows, fields: held.fields };
+      held = { rows, fields: held.fields, n, digest };
     } else return;
+    // The result as rebuilt is the worker's: its row count, its rows' hashes, its first and last.
+    if (typeof body.digest === "string" && held.digest.of(held.rows) !== body.digest) return this.#repair(sub);
     this.#rows.set(sub, held);
     const resynced = sub.resync;
     sub.resync = false;
     this.#deliver(sub, { rows: held.rows, fields: held.fields, snapshot: { xmin: 0n, xmax: 0n, xip: new Set() }, relids: new Set() }, txids, resynced);
+  }
+
+  /**
+   * Makes a subscription again whose result, as this client rebuilt it, is not the worker's: a body
+   * was missed or seen twice, or the edits rebuilt rows whose digest is not the one the worker
+   * wrote. Nothing of it is delivered; the new subscription's whole result is, as a resync, its
+   * events those that turn what was delivered last into it.
+   */
+  #repair(sub: Subscription<any>): void {
+    const id = this.#ids.get(sub);
+    if (id === undefined) return;
+    sub.repairs++;
+    sub.resync = true;
+    this.#ids.delete(sub);
+    this.#byId.delete(id);
+    this.#rows.delete(sub);
+    void execute(this.#link.sql, this.#link.text, "select kyber.unsubscribe($1)", [id]).catch(() => {});
+    void this.subscribe(sub);
   }
 
   async stop(): Promise<void> {

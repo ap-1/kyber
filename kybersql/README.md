@@ -44,7 +44,7 @@ todos.initialData;                                 // the first result, frozen: 
 todos.data;                                        // the result now, kept current by every change (a list in place)
 for await (const e of todos) …                     // the changes, from when the loop starts; ending it ends only the loop
 for await (const b of todos.batches()) …           // { events, value, txids, resynced } per delivery of changes
-todos.runs; todos.status;                          // how many times it ran, its state
+todos.runs; todos.status; todos.repairs;           // how many times it ran, its state, how often its result was made again
 await todos.sync();                                // the result reflects every transaction committed before the call
 await todos.awaitTxId(txid);                       // …and this one, once it commits (pg_current_xact_id()::text)
 await todos.close();                               // or `await using`, or the signal

@@ -1,0 +1,155 @@
+// The change stream inside the server, checked: a body a client misses or sees twice, or edits that
+// rebuild another result than the worker's, are caught by the delivery numbers and the digest, and
+// the subscription is made again. Faults are injected in the driver (`faults` in src/live.ts).
+import assert from "node:assert/strict";
+import { after, afterEach, before, describe, test } from "node:test";
+import { Digest, rowHash } from "../src/digest.ts";
+import { Postgres } from "../src/index.ts";
+import { faults } from "../src/live.ts";
+import { liveModes, Reader } from "./helpers.ts";
+
+const url = process.env.KYBER_TEST_PG;
+const { modes, skip } = await liveModes(url);
+const hex = (h: [number, number]) => h[0].toString(16).padStart(8, "0") + h[1].toString(16).padStart(8, "0");
+
+test("a row's hash is FNV-1a 64 over its values, each with its length in front, NULL its own marker", () => {
+  // Pinned against an independent computation in BigInt, and against the worker's C below.
+  assert.equal(hex(rowHash([])), "cbf29ce484222325");
+  assert.equal(hex(rowHash(["1", "x"])), "57af0ca22f2c9cc2");
+  assert.equal(hex(rowHash([null])), "994f76653e2a3951");
+  assert.equal(hex(rowHash(["", null, "café", "日本"])), "0d31612a100deb2c");
+  // A NULL and an empty string differ, and so do values that split one text differently.
+  assert.notEqual(hex(rowHash([null])), hex(rowHash([""])));
+  assert.notEqual(hex(rowHash(["ab", "c"])), hex(rowHash(["a", "bc"])));
+});
+
+describe("the change stream inside the server", { skip: skip || (modes.includes("server") ? false : "kyber is not preloaded on the test server") }, () => {
+  const sql = new Postgres(url!, { max: 4, live: { mode: "server" } });
+  before(async () => {
+    await sql.unsafe("drop table if exists integ_rows, integ_hash");
+    await sql.unsafe("create table integ_rows (id int primary key, owner int not null, title text not null)");
+    await sql.unsafe("create index on integ_rows (owner)");
+    await sql.unsafe("create table integ_hash (k int primary key, a text, b text)");
+    await sql.unsafe(`insert into integ_hash values (1, '1', 'x'), (2, null, null), (3, '', 'café 日本')`);
+  });
+  afterEach(() => {
+    faults.body = undefined;
+  });
+  after(async () => {
+    faults.body = undefined;
+    await sql.unsafe("drop table if exists integ_rows, integ_hash");
+    await sql.end();
+  });
+
+  test("the worker's digest is the client's, byte for byte", async () => {
+    const channel = String(1_000_000 + Math.floor(Math.random() * 1_000_000));
+    const [{ id, epoch }] = (await sql.unsafe<{ id: string; epoch: string }[]>("select id::text, epoch::text from kyber.subscribe($1, 'select a, b from integ_hash order by k')", [channel])) as [{ id: string; epoch: string }];
+    try {
+      let body: { rows?: (string | null)[][]; digest?: string; n?: number } | undefined;
+      for (let i = 0; i < 50 && !body; i++) {
+        const rows = await sql.unsafe<{ sub: string; body: string }[]>("select sub::text, body from kyber.next($1, 0, 200, $2)", [channel, epoch]);
+        const mine = rows.find((r) => r.sub === id);
+        if (mine) body = JSON.parse(mine.body);
+      }
+      assert.ok(body, "the first result arrived");
+      assert.deepEqual(body.rows, [["1", "x"], [null, null], ["", "café 日本"]]);
+      assert.equal(body.n, 1);
+      assert.equal(body.digest, Digest.of(body.rows!).of(body.rows!));
+      assert.equal(body.digest, "3:fa9f710bcc1f8f88:57af0ca22f2c9cc2:21c567221f909b77");
+    } finally {
+      await sql.unsafe("select kyber.unsubscribe($1)", [id]);
+    }
+  });
+
+  /** A live list of one owner's rows, its handle and a reader of its batches. */
+  const watch = async (owner: number) => {
+    const live = await sql.unsafe<{ id: number; title: string }[]>("select id, title from integ_rows where owner = $1 order by id", [owner]).watch({ key: (r) => r.id });
+    const reader = new Reader(live);
+    await reader.next();
+    return { live, reader };
+  };
+  const fresh = (owner: number) => sql.unsafe<{ id: number; title: string }[]>("select id, title from integ_rows where owner = $1 order by id", [owner]);
+
+  /** The subscription id of the bodies `fault` acts on: the first that arrives after it is set. */
+  const once = (fault: (body: Record<string, unknown>) => Record<string, unknown> | null) => {
+    let done = false;
+    faults.body = (_, body) => {
+      if (done || !Array.isArray(body.edits) || (body.edits as unknown[]).length === 0) return body;
+      done = true;
+      return fault(body);
+    };
+  };
+
+  test("a lost delivery is caught by the next one's number, and the result is made again", async () => {
+    const { live, reader } = await watch(1);
+    once(() => null);
+    await sql.unsafe("insert into integ_rows values (1, 1, 'lost')");
+    await sql.unsafe("insert into integ_rows values (2, 1, 'after')");
+    await live.sync();
+    const batches = reader.drain();
+    assert.equal(live.repairs, 1);
+    assert.ok(batches.at(-1)!.resynced, "the batch after the repair is marked resynced");
+    assert.deepEqual(
+      batches.flatMap((b) => b.events.map((e) => [e.kind, (e as { row: { id: number } }).row.id])),
+      [["added", 1], ["added", 2]],
+    );
+    assert.deepEqual(live.data, await fresh(1));
+    await live.close();
+  });
+
+  test("a delivery seen twice is caught by its number", async () => {
+    const { live, reader } = await watch(2);
+    once((body) => ({ ...body, n: (body.n as number) - 1 }));
+    await sql.unsafe("insert into integ_rows values (10, 2, 'twice')");
+    await live.sync();
+    assert.equal(live.repairs, 1);
+    assert.deepEqual(live.data, await fresh(2));
+    assert.ok(reader.drain().at(-1)!.resynced);
+    await live.close();
+  });
+
+  test("an edit that rebuilds another row is caught by the digest, and the handlers turn the old result into the right one", async () => {
+    const { live } = await watch(3);
+    const seen: string[] = [];
+    // Rebuilt rows the handlers saw since the handle was made: the corrupted row never shows.
+    const tracker = await sql.unsafe<{ id: number; title: string }[]>("select id, title from integ_rows where owner = $1 order by id", [3]).watch({
+      key: (r) => r.id,
+      onAdded: (e) => seen.push(`added ${e.row.title}`),
+      onChanged: (e) => seen.push(`changed ${e.row.title}`),
+      onRemoved: (e) => seen.push(`removed ${e.row.title}`),
+    });
+    once((body) => ({ ...body, edits: (body.edits as [string, number, (string | null)[]][]).map((e) => (e[0] === "a" ? [e[0], e[1], [e[2]![0], "corrupted"]] : e)) }));
+    await sql.unsafe("insert into integ_rows values (20, 3, 'right')");
+    await live.sync();
+    await tracker.sync();
+    assert.equal(live.repairs + tracker.repairs, 1);
+    assert.deepEqual(live.data, [{ id: 20, title: "right" }]);
+    assert.deepEqual(tracker.data, [{ id: 20, title: "right" }]);
+    assert.deepEqual(seen, ["added right"]);
+    await live.close();
+    await tracker.close();
+  });
+
+  test("an edit at the wrong position is caught by the first and last rows", async () => {
+    await sql.unsafe("insert into integ_rows values (30, 4, 'a'), (31, 4, 'b')");
+    const { live } = await watch(4);
+    // The worker adds row 32 at the end; misapplied at the start, the count and the XOR still agree.
+    once((body) => ({ ...body, edits: (body.edits as [string, number, unknown][]).map((e) => (e[0] === "a" ? [e[0], 0, e[2]] : e)) }));
+    await sql.unsafe("insert into integ_rows values (32, 4, 'c')");
+    await live.sync();
+    assert.equal(live.repairs, 1);
+    assert.deepEqual(live.data.map((r) => r.id), [30, 31, 32]);
+    await live.close();
+  });
+
+  test("a clean stream needs no repair", async () => {
+    const { live } = await watch(5);
+    for (let i = 0; i < 30; i++) await sql.unsafe("insert into integ_rows values ($1, 5, $2)", [100 + i, `t${i}`]);
+    await sql.unsafe("update integ_rows set title = title || '!' where owner = 5 and id % 3 = 0");
+    await sql.unsafe("delete from integ_rows where owner = 5 and id % 4 = 0");
+    await live.sync();
+    assert.equal(live.repairs, 0);
+    assert.deepEqual(live.data, await fresh(5));
+    await live.close();
+  });
+});
