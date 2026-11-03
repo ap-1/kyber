@@ -90,11 +90,6 @@ typedef struct DRange
 	DTerm	   *terms;
 } DRange;
 
-typedef struct DKey
-{
-	char		key[KYBER_KEY_SIZE];
-} DKey;
-
 typedef struct DRel
 {
 	Oid			relid;
@@ -106,7 +101,15 @@ typedef struct DRel
 	Oid			keysend[INDEX_MAX_KEYS];
 	bool		keysend_ready;
 	List	   *ranges;
-	HTAB	   *keys;
+	/*
+	 * The keys of the rows its scans returned, sorted, each once: an array of strings a few bytes
+	 * long, where a hash table of fixed-size keys took 24 kB for any read set. `keyed` is false
+	 * where the table is not watched by key.
+	 */
+	bool		keyed;
+	int			nkeys;
+	char	  **keys;
+	List	   *pending;		/* the keys while the read set is parsed */
 } DRel;
 
 typedef struct DSub
@@ -426,7 +429,7 @@ index_watcher(State *st, ByRel *br, Watcher *w)
 	int			i = 0;
 	MemoryContext old;
 
-	if (rel->coarse || rel->mode != 'K' || rel->keys == NULL)
+	if (rel->coarse || rel->mode != 'K' || !rel->keyed)
 		return false;
 	if (br->nkeyed > 0 && !same_key_columns(br, rel))
 		return false;
@@ -488,20 +491,14 @@ index_watcher(State *st, ByRel *br, Watcher *w)
 		w->groups = lappend(w->groups, g);
 		MemoryContextSwitchTo(old);
 	}
+	for (i = 0; i < rel->nkeys; i++)
 	{
-		HASH_SEQ_STATUS seq;
-		DKey	   *k;
+		KeyKey		kk;
 
-		hash_seq_init(&seq, rel->keys);
-		while ((k = hash_seq_search(&seq)) != NULL)
-		{
-			KeyKey		kk;
-
-			memset(&kk, 0, sizeof(kk));
-			kk.relid = br->relid;
-			kk.hash = hash_bytes_extended((const unsigned char *) k->key, strlen(k->key), 0);
-			add_entry(st, w, st->by_key, &kk);
-		}
+		memset(&kk, 0, sizeof(kk));
+		kk.relid = br->relid;
+		kk.hash = hash_bytes_extended((const unsigned char *) rel->keys[i], strlen(rel->keys[i]), 0);
+		add_entry(st, w, st->by_key, &kk);
 	}
 	pfree(chosen);
 	pfree(hashes);
@@ -702,6 +699,40 @@ flush_terms(DRange *range, List **terms)
 	*terms = NIL;
 }
 
+static int
+compare_keys(const void *a, const void *b)
+{
+	return strcmp(*(char *const *) a, *(char *const *) b);
+}
+
+/* Each table's keys, as read, into a sorted array without repeats. */
+static void
+sort_keys(DSub *sub)
+{
+	ListCell   *lc;
+
+	foreach(lc, sub->rels)
+	{
+		DRel	   *rel = lfirst(lc);
+		ListCell   *kc;
+		int			n = 0;
+		int			i;
+
+		if (rel->pending == NIL)
+			continue;
+		rel->keys = palloc(sizeof(char *) * list_length(rel->pending));
+		foreach(kc, rel->pending)
+			rel->keys[n++] = lfirst(kc);
+		list_free(rel->pending);
+		rel->pending = NIL;
+		qsort(rel->keys, n, sizeof(char *), compare_keys);
+		rel->nkeys = 0;
+		for (i = 0; i < n; i++)
+			if (rel->nkeys == 0 || strcmp(rel->keys[rel->nkeys - 1], rel->keys[i]) != 0)
+				rel->keys[rel->nkeys++] = rel->keys[i];
+	}
+}
+
 /*
  * A read set, as observer.c writes it, into a subscription's own memory. A malformed one is not
  * an error: the caller watches every table instead, and says why.
@@ -772,7 +803,6 @@ parse_readset(DSub *sub, Snap *snap, const char *p, const char *end)
 					if (mode == 'K')
 					{
 						char	   *s = line + off;
-						HASHCTL		ctl;
 
 						while (*s == ' ')
 							s++;
@@ -785,10 +815,7 @@ parse_readset(DSub *sub, Snap *snap, const char *p, const char *end)
 							if (*s == ',')
 								s++;
 						}
-						ctl.keysize = KYBER_KEY_SIZE;
-						ctl.entrysize = sizeof(DKey);
-						ctl.hcxt = sub->cxt;
-						rel->keys = hash_create("kyber keys", 64, &ctl, HASH_ELEM | HASH_STRINGS | HASH_CONTEXT);
+						rel->keyed = true;
 					}
 					sub->rels = lappend(sub->rels, rel);
 					range = NULL;
@@ -835,8 +862,8 @@ parse_readset(DSub *sub, Snap *snap, const char *p, const char *end)
 					key = read_value(&p, end, len);
 					if (key == NULL)
 						return "a key runs past the end";
-					if (rel->keys && len < KYBER_KEY_SIZE)
-						hash_search(rel->keys, key, HASH_ENTER, NULL);
+					if (rel->keyed && len < KYBER_KEY_SIZE)
+						rel->pending = lappend(rel->pending, key);
 					else
 						rel->coarse = true;
 					break;
@@ -846,6 +873,7 @@ parse_readset(DSub *sub, Snap *snap, const char *p, const char *end)
 		}
 	}
 	flush_terms(range, &terms);
+	sort_keys(sub);
 	return NULL;
 }
 
@@ -1143,7 +1171,6 @@ typedef struct ChangeView
 	AttrNumber	keyatts[INDEX_MAX_KEYS];
 	Oid			keytypes[INDEX_MAX_KEYS];
 	bool		unusable;
-	uint32		key_hash;		/* as a read set's key table hashes it */
 	uint64		key_hash64;		/* as the index by key does */
 } ChangeView;
 
@@ -1235,8 +1262,7 @@ view_key(State *st, ChangeView *v, int n, const AttrNumber *atts, const Oid *typ
 		v->unusable = !compute_key(st, v, n, atts, types, send, send_ready);
 		if (!v->unusable)
 		{
-			/* As every read set's key table hashes it (HASH_STRINGS), and as the index by key does. */
-			v->key_hash = string_hash(st->key->data, sizeof(DKey));
+			/* As the index by key hashes it. */
 			v->key_hash64 = hash_bytes_extended((const unsigned char *) st->key->data, st->key->len, 0);
 		}
 	}
@@ -1249,7 +1275,7 @@ key_known(State *st, ChangeView *v, DRel *rel)
 {
 	if (!view_key(st, v, rel->nkeyatts, rel->keyatts, rel->keytypes, rel->keysend, &rel->keysend_ready))
 		return true;
-	return hash_search_with_hash_value(rel->keys, st->key->data, v->key_hash, HASH_FIND, NULL) != NULL;
+	return rel->nkeys > 0 && bsearch(&st->key->data, rel->keys, rel->nkeys, sizeof(char *), compare_keys) != NULL;
 }
 
 static bool

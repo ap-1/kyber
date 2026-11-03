@@ -1294,7 +1294,7 @@ find_query(Oid role, int max_rows, const char *text, int nparams, char **params,
 	q = MemoryContextAllocZero(cxt, sizeof(LiveQuery));
 	q->id = (int64) pg_atomic_fetch_add_u64(&shared->next_id, 1);
 	q->cxt = cxt;
-	q->result_cxt = AllocSetContextCreate(cxt, "kyber result", ALLOCSET_DEFAULT_SIZES);
+	q->result_cxt = AllocSetContextCreate(cxt, "kyber result", ALLOCSET_SMALL_SIZES);
 	q->key = MemoryContextAlloc(cxt, key.len);
 	memcpy(q->key, key.data, key.len);
 	q->keylen = key.len;
@@ -1954,7 +1954,7 @@ deliver(Sub *s, const char *body, LiveResult *result)
 static void
 keep_result(LiveQuery *q, LiveResult *result)
 {
-	MemoryContext keep = AllocSetContextCreate(q->cxt, "kyber result", ALLOCSET_DEFAULT_SIZES);
+	MemoryContext keep = AllocSetContextCreate(q->cxt, "kyber result", ALLOCSET_SMALL_SIZES);
 	MemoryContext old = MemoryContextSwitchTo(keep);
 	LiveResult *copy = palloc0(sizeof(LiveResult));
 	int			i;
