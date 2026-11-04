@@ -130,7 +130,7 @@ export declare namespace StandardQueryV1 {
     : [input: StandardTypedV1.InferInput<Q>];
 }
 
-/** A Postgres Standard Query: what `sql.query` and `sql.watch` run. */
+/** A Postgres Standard Query: what `query` and `watch` run. */
 export type PostgresQuery = StandardQueryV1<any, any, "postgres">;
 
 /** The query members of `value`, when it is a Standard Query; undefined otherwise. */

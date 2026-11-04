@@ -1,38 +1,33 @@
 // kybersql: a Postgres client whose queries can also be read live. Its statements go through
 // postgres.js (client.ts); its values (values.ts), Standard Queries and live queries (live.ts) are
-// its own.
+// its own, and nothing of postgres.js is on its public types.
 //
-//   const sql = new Postgres(process.env.DATABASE_URL);
-//   const users = await sql`select id, name from users where team = ${team}`;
-//   const user = await sql.query(getUser, { id: 1 });              // any Standard Query, such as a Reylo import
-//   await using todos = await sql.watch(listTodos, { owner }, { onAdded(e) {} });   // the same query, live
+//   const db = new Postgres(process.env.DATABASE_URL, { max: 10 });
+//   const todos = await db.query(listTodos, { owner });                                   // any Standard Query, such as a Reylo import
+//   const rows = await db.query<{ n: bigint }>("select count(*) as n from todos where owner = $1", [owner]);   // plain SQL, its row typed by hand
+//   await db.transaction(async (tx) => { await tx.query(addTodo, { owner, title }); });
+//   await using live = await db.watch(listTodos, { owner }, { onAdded(e) {} });           // the same query, live
+//   await db.end();
 import { connect, control, execute, executeRows, type Field, type Link, type PgHandle, type Typed } from "./client.ts";
 import { LiveManager, type LiveQuery, type Statement, type WatchOptions } from "./live.ts";
 import { type Options, resolve } from "./options.ts";
 import { type PostgresQuery, type StandardQueryV1, standardQuery, type StandardTypedV1 } from "./standard.ts";
 import { type Decoder, encode, FIRST_CREATED_OID, Types } from "./values.ts";
 
-export type { Field } from "./client.ts";
 import { translate } from "./errors.ts";
 export { ConnectionError, PostgresError } from "./errors.ts";
 export type { LiveBatch, LiveEvent, LiveQuery, LiveQueryOptions, LiveStatus, RowEvent, SyncOptions, ValueEvent, WatchHandlers, WatchOptions } from "./live.ts";
 export { LiveError } from "./live.ts";
 export type { LiveSettings, Options } from "./options.ts";
-export type { StandardQueryV1, StandardTypedV1 } from "./standard.ts";
+export type { PostgresQuery, StandardQueryV1, StandardTypedV1 } from "./standard.ts";
 
 /** A row of SQL written by hand: each column by name, decoded by its type. */
 export type Row = Record<string, unknown>;
 
-/** The statements every `sql` and transaction runs. */
-export interface Queryable {
-  /** SQL written by hand: each interpolated value is bound as a parameter. The rows are typed by hand. */
-  <T = Row[]>(strings: TemplateStringsArray, ...values: unknown[]): PendingQuery<T>;
-  /** A Standard Query, such as a Reylo `.sql` import: its input in, its output back. */
-  query<Q extends PostgresQuery>(query: Q, ...input: StandardQueryV1.InferArgs<Q>): Promise<StandardTypedV1.InferOutput<Q>>;
-  /** A statement as text, with `$1`, `$2` placeholders. */
-  query<T = Row[]>(text: string, params?: readonly unknown[]): Promise<T>;
-  /** A statement as text, with `$1`, `$2` placeholders, which can also be read live. */
-  unsafe<T = Row[]>(text: string, params?: readonly unknown[]): PendingQuery<T>;
+/** What a statement takes with the call. */
+export interface QueryOptions {
+  /** Cancels the statement when aborted: it rejects with the signal's reason once the server has stopped it. `AbortSignal.timeout(ms)` is a timeout for one call. */
+  signal?: AbortSignal;
 }
 
 /**
@@ -53,87 +48,20 @@ export type Watchable<Q extends PostgresQuery> = 0 extends 1 & StandardTypedV1.I
       : WatchNeedsATotalOrder
     : Q;
 
-export interface Sql extends Queryable {
-  /**
-   * A Standard Query, live: resolves once its first result is in, with a handle to it (its
-   * `initialData` and its current `data`), then delivers every commit that changes the result as
-   * events, to the handlers in `options` and to the handle's readers. A list must be ordered
-   * totally: its query's type says so, and one that does not is refused.
-   */
-  watch<Q extends PostgresQuery>(
-    query: Watchable<Q>,
-    ...args: [...StandardQueryV1.InferArgs<Q>, options?: WatchOptions<StandardTypedV1.InferOutput<Q>>]
-  ): Promise<LiveQuery<StandardTypedV1.InferOutput<Q>>>;
-  /**
-   * An interactive transaction: BEGIN, then `fn` with a transaction to run statements on, then
-   * COMMIT when it resolves and ROLLBACK when it throws.
-   */
-  transaction<T>(fn: (tx: Transaction) => Promise<T>, options?: TransactionOptions): Promise<T>;
-  /** Closes every connection, the live queries' included, once what was sent is answered. */
-  end(): Promise<void>;
-  readonly options: Readonly<Options>;
+/** A transaction, or a savepoint inside one: the statements it runs, and transactions nested in it. */
+export interface Transaction {
+  /** A statement as text, with `$1`, `$2` placeholders and its row typed by hand: every row the statement returned. */
+  query<R = Row>(text: string, params?: readonly unknown[], options?: QueryOptions): Promise<R[]>;
+  /** A Standard Query, such as a Reylo `.sql` import: its input in, its output back. */
+  query<Q extends PostgresQuery>(query: Q, ...args: [...StandardQueryV1.InferArgs<Q>, options?: QueryOptions]): Promise<StandardTypedV1.InferOutput<Q>>;
+  /** A savepoint: released when `fn` resolves, rolled back to when it throws, the transaction around it going on either way. */
+  transaction<T>(fn: (tx: Transaction) => Promise<T>): Promise<T>;
 }
-
-export interface Transaction extends Queryable {}
 
 export interface TransactionOptions {
   isolationLevel?: "ReadUncommitted" | "ReadCommitted" | "RepeatableRead" | "Serializable";
   readOnly?: boolean;
   deferrable?: boolean;
-}
-
-/** A statement written by hand, sent when it is awaited, or read live with `.watch()`. */
-export class PendingQuery<T> implements PromiseLike<T> {
-  readonly text: string;
-  readonly params: readonly (string | null)[];
-  readonly #run: (s: Statement<T>) => Promise<T>;
-  readonly #watch: ((s: Statement<T>, o: WatchOptions<T>) => Promise<LiveQuery<T>>) | undefined;
-  readonly #rows: RowDecoder;
-  #promise: Promise<T> | undefined;
-
-  constructor(
-    text: string,
-    params: readonly (string | null)[],
-    run: (s: Statement<T>) => Promise<T>,
-    watch: ((s: Statement<T>, o: WatchOptions<T>) => Promise<LiveQuery<T>>) | undefined,
-    rows: RowDecoder,
-  ) {
-    this.text = text;
-    this.params = params;
-    this.#run = run;
-    this.#watch = watch;
-    this.#rows = rows;
-  }
-
-  #statement(): Statement<T> {
-    return {
-      text: this.text,
-      params: this.params,
-      decode: this.#rows.decode as (rows: (string | null)[][], fields: Field[]) => T,
-      learn: this.#rows.learn,
-      direct: this.#rows.direct as (rows: Record<string, unknown>[], fields: Field[]) => T,
-    };
-  }
-
-  then<A = T, B = never>(onfulfilled?: ((value: T) => A | PromiseLike<A>) | null, onrejected?: ((reason: unknown) => B | PromiseLike<B>) | null): Promise<A | B> {
-    this.#promise ??= this.#run(this.#statement());
-    return this.#promise.then(onfulfilled, onrejected);
-  }
-  catch<B = never>(onrejected?: ((reason: unknown) => B | PromiseLike<B>) | null): Promise<T | B> {
-    return this.then(undefined, onrejected);
-  }
-  finally(onfinally?: (() => void) | null): Promise<T> {
-    return this.then().finally(onfinally);
-  }
-
-  /**
-   * The same statement, live: resolves once its first result is in, with a handle to it, then
-   * delivers every commit that changes it as events, as `sql.watch` does.
-   */
-  watch(options: WatchOptions<T> = {} as WatchOptions<T>): Promise<LiveQuery<T>> {
-    if (!this.#watch) return Promise.reject(new TypeError("A live query runs on `sql`, not inside a transaction"));
-    return this.#watch(this.#statement(), options);
-  }
 }
 
 /** How a client reads rows written by hand: each column's decoder by its type, the created types learned from the catalog. */
@@ -212,18 +140,29 @@ function rowDecoder(types: Types, text: boolean): RowDecoder {
 /** A Standard Query's members, refused when the query is for another database. */
 function postgresQuery(value: unknown): StandardQueryV1.Query {
   const q = standardQuery(value);
-  if (!q) throw new TypeError("sql.query takes a Standard Query or a string");
+  if (!q) throw new TypeError("query and watch take a Standard Query or a string");
   if (q.dialect !== "postgres") throw new TypeError(`This query is written for ${q.dialect}, not postgres`);
   return q;
 }
 
 /** A Standard Query and its input as a statement: `encode` binds, `decode` maps every row. */
-function fromStandard<T>(value: unknown, input: unknown): Statement<T> {
+function fromStandard<T>(value: unknown, input: unknown, signal: AbortSignal | undefined): Statement<T> {
   const q = postgresQuery(value);
   const params = q.encode(input);
   for (const p of params)
     if (p !== null && typeof p !== "string") throw new TypeError(`A Postgres query's encode must return text or null, not ${typeof p}`);
-  return { text: q.text, params: params as (string | null)[], decode: (rows) => q.decode(rows) as T, ...(q.key ? { key: q.key } : {}), ordered: q.ordered === true, ...typedOf<T>(q) };
+  return { text: q.text, params: params as (string | null)[], decode: (rows) => q.decode(rows) as T, signal, ...(q.key ? { key: q.key } : {}), ordered: q.ordered === true, ...typedOf<T>(q) };
+}
+
+/** A statement as text and its parameters: each value bound as text, every row decoded by its columns' types. */
+function fromText(text: string, params: unknown, signal: AbortSignal | undefined, rows: RowDecoder): Statement<any> {
+  if (params !== undefined && !Array.isArray(params)) throw new TypeError("A statement's parameters are an array, one value per placeholder");
+  return { text, params: params === undefined ? [] : params.map(encode), decode: rows.decode, learn: rows.learn, direct: rows.direct, signal };
+}
+
+/** What `query` and `watch` take, as a statement: a string with an array, or a Standard Query with its input. */
+function statementOf(q: unknown, input: unknown, signal: AbortSignal | undefined, rows: RowDecoder): Statement<any> {
+  return typeof q === "string" ? fromText(q, input, signal, rows) : fromStandard(q, input, signal);
 }
 
 /** What a query's members give for decoding each value once, kept per query; none where two columns share a name, which rows keyed by name cannot hold. */
@@ -241,40 +180,6 @@ function typedOf<T>(q: StandardQueryV1.Query): { typed?: NonNullable<Statement<T
   return t ? { typed: { ...t, output: (rows) => output.call(q, rows) as T } } : {};
 }
 
-function queryable(
-  run: <T>(s: Statement<T>) => Promise<T>,
-  watch: (<T>(s: Statement<T>, o: WatchOptions<T>) => Promise<LiveQuery<T>>) | undefined,
-  rows: RowDecoder,
-): Queryable {
-  const pending = <T>(text: string, values: readonly unknown[], encoded: () => (string | null)[]): PendingQuery<T> => {
-    try {
-      return new PendingQuery<T>(text, encoded(), run, watch, rows);
-    } catch (e) {
-      // A value that cannot be bound rejects the statement, as a server's error would, rather than throwing where it is written.
-      const fail = (): Promise<never> => Promise.reject(e);
-      return new PendingQuery<T>(text, values.map(() => null), () => Promise.reject(e), fail, rows);
-    }
-  };
-  const tag = <T>(strings: TemplateStringsArray, ...values: unknown[]): PendingQuery<T> => {
-    let text = strings[0]!;
-    for (let i = 0; i < values.length; i++) text += `$${i + 1}${strings[i + 1]}`;
-    return pending<T>(text, values, () => values.map(encode));
-  };
-  return Object.assign(tag, {
-    query(q: unknown, input?: unknown): Promise<any> {
-      try {
-        if (typeof q === "string") return run({ text: q, params: ((input as unknown[] | undefined) ?? []).map(encode), decode: rows.decode, learn: rows.learn, direct: rows.direct });
-        return run(fromStandard(q, input));
-      } catch (e) {
-        return Promise.reject(e);
-      }
-    },
-    unsafe<T>(text: string, params: readonly unknown[] = []): PendingQuery<T> {
-      return pending<T>(text, params, () => params.map(encode));
-    },
-  }) as Queryable;
-}
-
 /**
  * Runs a statement on a postgres.js handle (`shared` when it is the pool): its rows as text, the
  * created types among its columns learned, then decoded. The statement has run by the time a type
@@ -283,20 +188,30 @@ function queryable(
  * that failed. The next result with that type looks it up again.
  */
 function run<T>(h: PgHandle, link: Link, s: Statement<T>, shared: boolean): Promise<T> {
+  const signal = s.signal;
+  if (signal?.aborted) return Promise.reject(signal.reason);
   const typed = s.typed;
   if (typed && link.decodes)
-    return executeRows(h, s.text, s.params, shared, (r) => typed.output(sameColumns(r.fields, typed.names) ? r.rows : stale(r.fields, typed.names)), typed.decoders);
+    return executeRows(h, s.text, s.params, shared, (r) => typed.output(sameColumns(r.fields, typed.names) ? r.rows : stale(r.fields, typed.names)), typed.decoders, signal);
   const direct = s.direct;
   if (direct && link.decodes)
-    return executeRows(h, s.text, s.params, shared, (r) => {
-      const learning = s.learn?.(r.fields, h, shared);
-      if (!learning) return direct(r.rows, r.fields);
-      return learning.then(
-        () => direct(r.rows, r.fields),
-        () => direct(r.rows, r.fields),
-      );
-    });
-  return execute(h, link.text, s.text, s.params, shared).then((r) => {
+    return executeRows(
+      h,
+      s.text,
+      s.params,
+      shared,
+      (r) => {
+        const learning = s.learn?.(r.fields, h, shared);
+        if (!learning) return direct(r.rows, r.fields);
+        return learning.then(
+          () => direct(r.rows, r.fields),
+          () => direct(r.rows, r.fields),
+        );
+      },
+      undefined,
+      signal,
+    );
+  return execute(h, link.text, s.text, s.params, shared, signal).then((r) => {
     const learning = s.learn?.(r.fields, h, shared);
     if (!learning) return s.decode(r.rows, r.fields);
     return learning.then(
@@ -333,82 +248,168 @@ function transactionMode(o: TransactionOptions): string {
   return `begin${mode.toLowerCase()}`;
 }
 
-/**
- * A Postgres client: a pool of connections, statements written by hand or Standard Queries, and
- * live queries. The client is itself the tagged template, so `new Postgres(url)` returns a function
- * whose prototype is this class's.
- */
-export interface Postgres extends Sql {}
-export class Postgres {
-  constructor(url?: string | Options, options: Options = {}) {
-    return Object.setPrototypeOf(client(url, options), new.target.prototype) as Postgres;
+/** A transaction's statements, on the connection it holds; a nested one's are the same connection's, inside a savepoint. */
+class Tx implements Transaction {
+  readonly #h: PgHandle;
+  readonly #link: Link;
+  readonly #rows: RowDecoder;
+  /** How many savepoints the whole transaction has made, which names each. */
+  readonly #made: { n: number };
+  #ended = false;
+  #nested = false;
+
+  constructor(h: PgHandle, link: Link, rows: RowDecoder, made: { n: number } = { n: 0 }) {
+    this.#h = h;
+    this.#link = link;
+    this.#rows = rows;
+    this.#made = made;
+  }
+
+  /** From here it refuses statements: what it was for has committed or rolled back. */
+  static end(tx: Tx): void {
+    tx.#ended = true;
+  }
+
+  query(q: unknown, input?: unknown, options?: QueryOptions): Promise<any> {
+    if (this.#ended) return Promise.reject(Object.assign(new Error("The transaction has ended"), { code: "UNSAFE_TRANSACTION" }));
+    try {
+      return run(this.#h, this.#link, statementOf(q, input, options?.signal, this.#rows), false);
+    } catch (e) {
+      // A value that cannot be bound rejects the statement, as a server's error would, rather than throwing where it is written.
+      return Promise.reject(e);
+    }
+  }
+
+  async transaction<T>(fn: (tx: Transaction) => Promise<T>): Promise<T> {
+    if (this.#ended) throw Object.assign(new Error("The transaction has ended"), { code: "UNSAFE_TRANSACTION" });
+    // Savepoints are a stack on one connection: a second opened beside the first would end with it.
+    if (this.#nested) throw new TypeError("This transaction already has a nested transaction open: await it before starting another");
+    this.#nested = true;
+    const name = `kybersql_${++this.#made.n}`;
+    const h = this.#h;
+    const inner = new Tx(h, this.#link, this.#rows, this.#made);
+    const undo = async () => {
+      await control(h, `rollback to savepoint ${name}`);
+      await control(h, `release savepoint ${name}`);
+    };
+    try {
+      await control(h, `savepoint ${name}`);
+      let value: T;
+      try {
+        value = await fn(inner);
+      } catch (e) {
+        await undo().catch(() => {});
+        throw e;
+      }
+      try {
+        await control(h, `release savepoint ${name}`);
+      } catch (e) {
+        // A statement in it failed and `fn` caught that: the transaction refuses everything until it is rolled back to here.
+        if ((e as { code?: string }).code !== "25P02") throw e;
+        await undo();
+        throw new Error("The nested transaction did not commit: a statement in it failed");
+      }
+      return value;
+    } finally {
+      Tx.end(inner);
+      this.#nested = false;
+    }
   }
 }
-// A client is a function, so it keeps Function's methods under the class's own.
-Object.setPrototypeOf(Postgres.prototype, Function.prototype);
 
-function client(url: string | Options | undefined, options: Options): Sql {
-  if (typeof url === "object") [url, options] = [undefined, url];
-  const resolved = resolve(url, options);
-  const max = Math.max(1, options.max ?? 10);
-  return over(connect(resolved, max), max, options);
-}
+/** A Postgres client: a pool of connections, statements as text or Standard Queries, transactions and live queries. */
+export class Postgres {
+  readonly #link: Link;
+  readonly #rows: RowDecoder;
+  readonly #manager: LiveManager;
 
-/** The client over a postgres.js Link: what `sql` runs, its transactions and its live queries. */
-function over(link: Link, max: number, options: Options): Sql {
-  const types = new Types();
-  const rows = rowDecoder(types, link.text);
-  const manager = new LiveManager(link, max, types, options.live ?? {});
+  /** A URL, or options, or both, the options winning; libpq's environment variables fill in what neither names. Connects at the first statement. */
+  constructor(url?: string | Options, options: Options = {}) {
+    if (typeof url === "object") [url, options] = [undefined, url];
+    const max = Math.max(1, options.max ?? 10);
+    this.#link = connect(resolve(url, options), max);
+    const types = new Types();
+    this.#rows = rowDecoder(types, this.#link.text);
+    this.#manager = new LiveManager(this.#link, max, types, options.live ?? {});
+  }
 
-  const onPool = <T>(s: Statement<T>): Promise<T> => run(link.sql, link, s, true);
-  const watch = <T>(s: Statement<T>, o: WatchOptions<T>): Promise<LiveQuery<T>> => manager.subscribe(s, o);
-  const sql = queryable(onPool, watch, rows) as Sql;
+  /** A statement as text, with `$1`, `$2` placeholders and its row typed by hand: every row the statement returned. */
+  query<R = Row>(text: string, params?: readonly unknown[], options?: QueryOptions): Promise<R[]>;
+  /** A Standard Query, such as a Reylo `.sql` import: its input in, its output back. */
+  query<Q extends PostgresQuery>(query: Q, ...args: [...StandardQueryV1.InferArgs<Q>, options?: QueryOptions]): Promise<StandardTypedV1.InferOutput<Q>>;
+  query(q: unknown, input?: unknown, options?: QueryOptions): Promise<any> {
+    try {
+      return run(this.#link.sql, this.#link, statementOf(q, input, options?.signal, this.#rows), true);
+    } catch (e) {
+      // A value that cannot be bound rejects the statement, as a server's error would, rather than throwing where it is written.
+      return Promise.reject(e);
+    }
+  }
 
-  return Object.assign(sql, {
-    options,
-    watch(q: unknown, ...args: unknown[]): Promise<LiveQuery<any>> {
-      // The input is optional when the query takes none, so the options are told apart by position:
-      // two arguments are the input and the options.
-      const [input, opts] = args.length >= 2 ? args : [args[0], undefined];
+  /**
+   * A statement as text, live, its row typed by hand: resolves once its first result is in, with a
+   * handle to it, then delivers every commit that changes it as events, as a Standard Query's does.
+   * Nothing checks that its order is total: its ORDER BY should end with a column unique among its rows.
+   */
+  watch<R = Row>(text: string, params?: readonly unknown[], options?: WatchOptions<R[]>): Promise<LiveQuery<R[]>>;
+  /**
+   * A Standard Query, live: resolves once its first result is in, with a handle to it (its
+   * `initialData` and its current `data`), then delivers every commit that changes the result as
+   * events, to the handlers in `options` and to the handle's readers. A list must be ordered
+   * totally: its query's type says so, and one that does not is refused.
+   */
+  watch<Q extends PostgresQuery>(
+    query: Watchable<Q>,
+    ...args: [...StandardQueryV1.InferArgs<Q>, options?: WatchOptions<StandardTypedV1.InferOutput<Q>>]
+  ): Promise<LiveQuery<StandardTypedV1.InferOutput<Q>>>;
+  watch(q: unknown, input?: unknown, options?: WatchOptions<any>): Promise<LiveQuery<any>> {
+    try {
+      return this.#manager.subscribe(statementOf(q, input, undefined, this.#rows), options ?? {});
+    } catch (e) {
+      return Promise.reject(e);
+    }
+  }
+
+  /**
+   * An interactive transaction: BEGIN, then `fn` with a transaction to run statements on, then
+   * COMMIT when it resolves and ROLLBACK when it throws.
+   */
+  async transaction<T>(fn: (tx: Transaction) => Promise<T>, options: TransactionOptions = {}): Promise<T> {
+    const begin = transactionMode(options);
+    const link = this.#link;
+    // A connection of the pool's for this transaction alone, with kybersql's own BEGIN and COMMIT:
+    // a statement that failed and that the function caught (and recovered from, with a
+    // savepoint) is the function's business, and only the server's answer to COMMIT says whether
+    // the transaction committed. Released, postgres.js closes a connection left in a transaction.
+    let h: Awaited<ReturnType<Link["sql"]["reserve"]>>;
+    try {
+      h = await link.sql.reserve();
+    } catch (e) {
+      throw translate(e);
+    }
+    const tx = new Tx(h, link, this.#rows);
+    try {
+      const began = control(h, begin);
+      let value: T;
       try {
-        return manager.subscribe(fromStandard(q, input), ((opts ?? {}) as WatchOptions<any>));
+        await began;
+        value = await fn(tx);
       } catch (e) {
-        return Promise.reject(e);
+        await control(h, "rollback").catch(() => {});
+        throw e;
       }
-    },
-    async transaction<T>(fn: (tx: Transaction) => Promise<T>, o: TransactionOptions = {}): Promise<T> {
-      const begin = transactionMode(o);
-      // A connection of the pool's for this transaction alone, with kybersql's own BEGIN and COMMIT:
-      // a statement that failed and that the function caught (and recovered from, with a
-      // savepoint) is the function's business, and only the server's answer to COMMIT says whether
-      // the transaction committed. Released, postgres.js closes a connection left in a transaction.
-      let h: Awaited<ReturnType<Link["sql"]["reserve"]>>;
-      try {
-        h = await link.sql.reserve();
-      } catch (e) {
-        throw translate(e);
-      }
-      try {
-        const began = control(h, begin);
-        const tx = queryable(<T>(s: Statement<T>) => run(h, link, s, false), undefined, rows) as Transaction;
-        let value: T;
-        try {
-          await began;
-          value = await fn(tx);
-        } catch (e) {
-          await control(h, "rollback").catch(() => {});
-          throw e;
-        }
-        // A COMMIT of a failed transaction answers ROLLBACK: it did not commit.
-        if ((await control(h, "commit")) === "ROLLBACK") throw new Error("The transaction did not commit: a statement in it failed");
-        return value;
-      } finally {
-        h.release();
-      }
-    },
-    async end(): Promise<void> {
-      await manager.end();
-      await link.end();
-    },
-  });
+      // A COMMIT of a failed transaction answers ROLLBACK: it did not commit.
+      if ((await control(h, "commit")) === "ROLLBACK") throw new Error("The transaction did not commit: a statement in it failed");
+      return value;
+    } finally {
+      Tx.end(tx);
+      h.release();
+    }
+  }
+
+  /** Closes every connection, the live queries' included, once what was sent is answered. */
+  async end(): Promise<void> {
+    await this.#manager.end();
+    await this.#link.end();
+  }
 }

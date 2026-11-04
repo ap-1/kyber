@@ -6,7 +6,7 @@ Kyber makes any Postgres query live: its result now, then again after every comm
 
 | Path | What it is |
 | --- | --- |
-| `kybersql/` | The driver, TypeScript, whose client is the class `Postgres`: the connection, through postgres.js 4.0 (`src/client.ts`), `sql` (`src/index.ts`), values (`src/values.ts`), Standard Query (`src/standard.ts`), and live queries (`src/live.ts`, `src/replication.ts`, `src/diff.ts`, `src/snapshot.ts`) |
+| `kybersql/` | The driver, TypeScript, whose client is the class `Postgres`: the connection, through postgres.js 4.0 (`src/client.ts`), the public client (`src/index.ts`), values (`src/values.ts`), Standard Query (`src/standard.ts`), and live queries (`src/live.ts`, `src/replication.ts`, `src/diff.ts`, `src/snapshot.ts`) |
 | `extension/` | The extension, C with PGXS: the observer that records what each live query read, the logical decoding output plugin that matches each committed change against those read sets, and the worker that reruns live queries inside the server |
 | `examples/` | Projects that use Kyber, Reylo's `.sql` imports among them |
 | `scripts/cluster.sh` | A throwaway Postgres cluster with logical decoding on, for the tests |

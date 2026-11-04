@@ -82,7 +82,7 @@ const UNKNOWN = 705;
  * there is refused before it is sent, whatever the pool's size, since the statements behind it on
  * that connection would run inside it.
  */
-export function execute(h: PgHandle, text: boolean, statement: string, params: readonly (string | null)[], shared = false): Promise<Result> {
+export function execute(h: PgHandle, text: boolean, statement: string, params: readonly (string | null)[], shared = false, signal?: AbortSignal): Promise<Result> {
   const refusal = refuse(statement, shared);
   if (refusal) return Promise.reject(refusal);
   const args = new Array<unknown>(params.length);
@@ -95,7 +95,7 @@ export function execute(h: PgHandle, text: boolean, statement: string, params: r
     return Promise.reject(translate(e));
   }
   // postgres.js's query is a Promise subclass, which `await` would resolve through one more job: then() is one hop.
-  return q.then(text ? textResult : rawResult, rethrow);
+  return q.then(text ? textResult : rawResult, signal ? cancelled(q, signal) : rethrow);
 }
 
 /**
@@ -105,7 +105,7 @@ export function execute(h: PgHandle, text: boolean, statement: string, params: r
  * the last wins. A column of a type the database created is its text, for the caller to decode.
  * Given `typed`, each column of that name is read by its decoder instead, and any other is its text.
  */
-export function executeRows<T>(h: PgHandle, statement: string, params: readonly (string | null)[], shared: boolean, done: (r: Rows) => T | PromiseLike<T>, typed?: Typed): Promise<T> {
+export function executeRows<T>(h: PgHandle, statement: string, params: readonly (string | null)[], shared: boolean, done: (r: Rows) => T | PromiseLike<T>, typed?: Typed, signal?: AbortSignal): Promise<T> {
   const refusal = refuse(statement, shared);
   if (refusal) return Promise.reject(refusal);
   const args = new Array<unknown>(params.length);
@@ -117,7 +117,23 @@ export function executeRows<T>(h: PgHandle, statement: string, params: readonly 
     return Promise.reject(translate(e));
   }
   // `done` takes the rows in the same job that reads them: one hop fewer than a then() of its own.
-  return q.then((r) => done(objectResult(r)), rethrow);
+  return q.then((r) => done(objectResult(r)), signal ? cancelled(q, signal) : rethrow);
+}
+
+/**
+ * Cancels a query when `signal` aborts: on its way, it is never sent; running, the server is asked
+ * to stop it. Returns what its rejection goes through: the signal's reason in place of the error
+ * cancelling it gives, so that the caller sees what it asked for, once the statement has stopped.
+ */
+function cancelled(q: PgQuery, signal: AbortSignal): (e: unknown) => never {
+  const abort = () => void q.cancel().catch(() => {});
+  signal.addEventListener("abort", abort, { once: true });
+  const done = () => signal.removeEventListener("abort", abort);
+  q.then(done, done);
+  return (e) => {
+    if (signal.aborted && (e as { code?: string }).code === "57014") throw signal.reason;
+    throw translate(e);
+  };
 }
 
 /** A statement's rows as `executeRows` gives them to `done`. */
@@ -329,7 +345,7 @@ function refuse(statement: string, shared: boolean): Error | undefined {
   if (!LEADING.test(statement)) return undefined;
   if (COPY_IN.test(statement) && STDIN.test(statement)) return new TypeError(COPY_REFUSED);
   if (shared && BEGINS.test(statement))
-    return Object.assign(new Error("A transaction begins with sql.transaction(), not a BEGIN on the shared pool, whose connection other statements share"), { code: "UNSAFE_TRANSACTION" });
+    return Object.assign(new Error("A transaction begins with db.transaction(), not a BEGIN on the shared pool, whose connection other statements share"), { code: "UNSAFE_TRANSACTION" });
   return undefined;
 }
 

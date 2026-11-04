@@ -26,28 +26,28 @@ test("a row's hash is FNV-1a 64 over its values, each with its length in front, 
 describe("the change stream inside the server", { skip: skip || (modes.includes("server") ? false : "kyber is not preloaded on the test server") }, () => {
   const sql = new Postgres(url!, { max: 4, live: { mode: "server" } });
   before(async () => {
-    await sql.unsafe("drop table if exists integ_rows, integ_hash");
-    await sql.unsafe("create table integ_rows (id int primary key, owner int not null, title text not null)");
-    await sql.unsafe("create index on integ_rows (owner)");
-    await sql.unsafe("create table integ_hash (k int primary key, a text, b text)");
-    await sql.unsafe(`insert into integ_hash values (1, '1', 'x'), (2, null, null), (3, '', 'café 日本')`);
+    await sql.query("drop table if exists integ_rows, integ_hash");
+    await sql.query("create table integ_rows (id int primary key, owner int not null, title text not null)");
+    await sql.query("create index on integ_rows (owner)");
+    await sql.query("create table integ_hash (k int primary key, a text, b text)");
+    await sql.query(`insert into integ_hash values (1, '1', 'x'), (2, null, null), (3, '', 'café 日本')`);
   });
   afterEach(() => {
     faults.body = undefined;
   });
   after(async () => {
     faults.body = undefined;
-    await sql.unsafe("drop table if exists integ_rows, integ_hash");
+    await sql.query("drop table if exists integ_rows, integ_hash");
     await sql.end();
   });
 
   test("the worker's digest is the client's, byte for byte", async () => {
     const channel = String(1_000_000 + Math.floor(Math.random() * 1_000_000));
-    const [{ id, epoch }] = (await sql.unsafe<{ id: string; epoch: string }[]>("select id::text, epoch::text from kyber.subscribe($1, 'select a, b from integ_hash order by k')", [channel])) as [{ id: string; epoch: string }];
+    const [{ id, epoch }] = (await sql.query<{ id: string; epoch: string }>("select id::text, epoch::text from kyber.subscribe($1, 'select a, b from integ_hash order by k')", [channel])) as [{ id: string; epoch: string }];
     try {
       let body: { rows?: (string | null)[][]; digest?: string; n?: number } | undefined;
       for (let i = 0; i < 50 && !body; i++) {
-        const rows = await sql.unsafe<{ sub: string; body: string }[]>("select sub::text, body from kyber.next($1, 0, 200, $2)", [channel, epoch]);
+        const rows = await sql.query<{ sub: string; body: string }>("select sub::text, body from kyber.next($1, 0, 200, $2)", [channel, epoch]);
         const mine = rows.find((r) => r.sub === id);
         if (mine) body = JSON.parse(mine.body);
       }
@@ -57,20 +57,20 @@ describe("the change stream inside the server", { skip: skip || (modes.includes(
       assert.equal(body.digest, Digest.of(body.rows!).of(body.rows!));
       assert.equal(body.digest, "3:fa9f710bcc1f8f88:57af0ca22f2c9cc2:21c567221f909b77");
     } finally {
-      await sql.unsafe("select kyber.unsubscribe($1)", [id]);
+      await sql.query("select kyber.unsubscribe($1)", [id]);
     }
   });
 
   test("the worker's edits match rows by content, a repeated row by its occurrence, each index as the edits before it left the list", async () => {
-    await sql.unsafe("drop table if exists integ_dup");
-    await sql.unsafe("create table integ_dup (id int primary key, pos int not null, v text not null)");
-    await sql.unsafe("insert into integ_dup values (1, 1, 'a'), (2, 2, 'b'), (3, 3, 'a'), (4, 4, 'c'), (5, 5, 'e')");
+    await sql.query("drop table if exists integ_dup");
+    await sql.query("create table integ_dup (id int primary key, pos int not null, v text not null)");
+    await sql.query("insert into integ_dup values (1, 1, 'a'), (2, 2, 'b'), (3, 3, 'a'), (4, 4, 'c'), (5, 5, 'e')");
     const channel = String(1_000_000 + Math.floor(Math.random() * 1_000_000));
-    const [{ id, epoch }] = (await sql.unsafe<{ id: string; epoch: string }[]>("select id::text, epoch::text from kyber.subscribe($1, 'select v from integ_dup order by pos, id')", [channel])) as [{ id: string; epoch: string }];
+    const [{ id, epoch }] = (await sql.query<{ id: string; epoch: string }>("select id::text, epoch::text from kyber.subscribe($1, 'select v from integ_dup order by pos, id')", [channel])) as [{ id: string; epoch: string }];
     let after = "0";
     const next = async () => {
       for (let i = 0; i < 50; i++) {
-        const rows = await sql.unsafe<{ seq: string; sub: string; body: string }[]>("select seq::text, sub::text, body from kyber.next($1, $2, 200, $3)", [channel, after, epoch]);
+        const rows = await sql.query<{ seq: string; sub: string; body: string }>("select seq::text, sub::text, body from kyber.next($1, $2, 200, $3)", [channel, after, epoch]);
         const mine = rows.find((r) => r.sub === id);
         if (rows.length) after = rows.at(-1)!.seq;
         if (mine) return JSON.parse(mine.body) as { rows?: string[][]; edits?: unknown[]; digest?: string };
@@ -82,29 +82,29 @@ describe("the change stream inside the server", { skip: skip || (modes.includes(
       assert.deepEqual(first.rows, [["a"], ["b"], ["a"], ["c"], ["e"]]);
       // a b a c e -> c a a d b: e removed, c moved to the front, the second a moved up to the first, d added.
       await sql.transaction(async (tx) => {
-        await tx.unsafe("delete from integ_dup where id = 5");
-        await tx.unsafe("update integ_dup set pos = 0 where id = 4");
-        await tx.unsafe("update integ_dup set pos = 10 where id = 2");
-        await tx.unsafe("insert into integ_dup values (6, 5, 'd')");
+        await tx.query("delete from integ_dup where id = 5");
+        await tx.query("update integ_dup set pos = 0 where id = 4");
+        await tx.query("update integ_dup set pos = 10 where id = 2");
+        await tx.query("insert into integ_dup values (6, 5, 'd')");
       });
       const second = await next();
       assert.deepEqual(second.edits, [["r", 4], ["m", 3, 0], ["m", 3, 2], ["a", 3, ["d"]]]);
       const rows = [["c"], ["a"], ["a"], ["d"], ["b"]];
       assert.equal(second.digest, Digest.of(rows).of(rows));
     } finally {
-      await sql.unsafe("select kyber.unsubscribe($1)", [id]);
-      await sql.unsafe("drop table if exists integ_dup");
+      await sql.query("select kyber.unsubscribe($1)", [id]);
+      await sql.query("drop table if exists integ_dup");
     }
   });
 
   /** A live list of one owner's rows, its handle and a reader of its batches. */
   const watch = async (owner: number) => {
-    const live = await sql.unsafe<{ id: number; title: string }[]>("select id, title from integ_rows where owner = $1 order by id", [owner]).watch({ key: (r) => r.id });
+    const live = await sql.watch<{ id: number; title: string }>("select id, title from integ_rows where owner = $1 order by id", [owner], { key: (r) => r.id });
     const reader = new Reader(live);
     await reader.next();
     return { live, reader };
   };
-  const fresh = (owner: number) => sql.unsafe<{ id: number; title: string }[]>("select id, title from integ_rows where owner = $1 order by id", [owner]);
+  const fresh = (owner: number) => sql.query<{ id: number; title: string }>("select id, title from integ_rows where owner = $1 order by id", [owner]);
 
   /** The subscription id of the bodies `fault` acts on: the first that arrives after it is set. */
   const once = (fault: (body: Record<string, unknown>) => Record<string, unknown> | null) => {
@@ -119,11 +119,11 @@ describe("the change stream inside the server", { skip: skip || (modes.includes(
   test("a lost delivery is caught by the next one's number, and the result is made again", async () => {
     const { live, reader } = await watch(1);
     once(() => null);
-    await sql.unsafe("insert into integ_rows values (1, 1, 'lost')");
+    await sql.query("insert into integ_rows values (1, 1, 'lost')");
     // The second write waits until the worker has run the query for the first: written while it
     // ran, both would be one body, and the lost body would leave no gap to find.
     await live.sync();
-    await sql.unsafe("insert into integ_rows values (2, 1, 'after')");
+    await sql.query("insert into integ_rows values (2, 1, 'after')");
     await live.sync();
     const batches = reader.drain();
     assert.equal(live.repairs, 1);
@@ -139,7 +139,7 @@ describe("the change stream inside the server", { skip: skip || (modes.includes(
   test("a delivery seen twice is caught by its number", async () => {
     const { live, reader } = await watch(2);
     once((body) => ({ ...body, n: (body.n as number) - 1 }));
-    await sql.unsafe("insert into integ_rows values (10, 2, 'twice')");
+    await sql.query("insert into integ_rows values (10, 2, 'twice')");
     await live.sync();
     assert.equal(live.repairs, 1);
     assert.deepEqual(live.data, await fresh(2));
@@ -151,14 +151,14 @@ describe("the change stream inside the server", { skip: skip || (modes.includes(
     const { live } = await watch(3);
     const seen: string[] = [];
     // Rebuilt rows the handlers saw since the handle was made: the corrupted row never shows.
-    const tracker = await sql.unsafe<{ id: number; title: string }[]>("select id, title from integ_rows where owner = $1 order by id", [3]).watch({
+    const tracker = await sql.watch<{ id: number; title: string }>("select id, title from integ_rows where owner = $1 order by id", [3], {
       key: (r) => r.id,
       onAdded: (e) => seen.push(`added ${e.row.title}`),
       onChanged: (e) => seen.push(`changed ${e.row.title}`),
       onRemoved: (e) => seen.push(`removed ${e.row.title}`),
     });
     once((body) => ({ ...body, edits: (body.edits as [string, number, (string | null)[]][]).map((e) => (e[0] === "a" ? [e[0], e[1], [e[2]![0], "corrupted"]] : e)) }));
-    await sql.unsafe("insert into integ_rows values (20, 3, 'right')");
+    await sql.query("insert into integ_rows values (20, 3, 'right')");
     await live.sync();
     await tracker.sync();
     assert.equal(live.repairs + tracker.repairs, 1);
@@ -170,11 +170,11 @@ describe("the change stream inside the server", { skip: skip || (modes.includes(
   });
 
   test("an edit at the wrong position is caught by the first and last rows", async () => {
-    await sql.unsafe("insert into integ_rows values (30, 4, 'a'), (31, 4, 'b')");
+    await sql.query("insert into integ_rows values (30, 4, 'a'), (31, 4, 'b')");
     const { live } = await watch(4);
     // The worker adds row 32 at the end; misapplied at the start, the count and the XOR still agree.
     once((body) => ({ ...body, edits: (body.edits as [string, number, unknown][]).map((e) => (e[0] === "a" ? [e[0], 0, e[2]] : e)) }));
-    await sql.unsafe("insert into integ_rows values (32, 4, 'c')");
+    await sql.query("insert into integ_rows values (32, 4, 'c')");
     await live.sync();
     assert.equal(live.repairs, 1);
     assert.deepEqual(live.data.map((r) => r.id), [30, 31, 32]);
@@ -183,9 +183,9 @@ describe("the change stream inside the server", { skip: skip || (modes.includes(
 
   test("a clean stream needs no repair", async () => {
     const { live } = await watch(5);
-    for (let i = 0; i < 30; i++) await sql.unsafe("insert into integ_rows values ($1, 5, $2)", [100 + i, `t${i}`]);
-    await sql.unsafe("update integ_rows set title = title || '!' where owner = 5 and id % 3 = 0");
-    await sql.unsafe("delete from integ_rows where owner = 5 and id % 4 = 0");
+    for (let i = 0; i < 30; i++) await sql.query("insert into integ_rows values ($1, 5, $2)", [100 + i, `t${i}`]);
+    await sql.query("update integ_rows set title = title || '!' where owner = 5 and id % 3 = 0");
+    await sql.query("delete from integ_rows where owner = 5 and id % 4 = 0");
     await live.sync();
     assert.equal(live.repairs, 0);
     assert.deepEqual(live.data, await fresh(5));

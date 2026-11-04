@@ -1,0 +1,171 @@
+// What the type check shows of the client's calls: nothing here runs. The typecheck holds each line,
+// and each expected error to the line below it.
+import type { LiveQuery, Postgres, Row, StandardQueryV1, Transaction } from "../src/index.ts";
+
+declare const sql: Postgres;
+declare const tx: Transaction;
+declare const signal: AbortSignal;
+type Todo = { id: string; title: string };
+type Query<Output, Extra = {}> = StandardQueryV1<{ owner: string }, Output, "postgres"> & {
+  readonly "~standard": { readonly query: StandardQueryV1.Query<Output, "postgres"> & Extra };
+};
+declare const ordered: Query<Todo[], { readonly ordered: true }>;
+declare const unordered: Query<Todo[]>;
+declare const count: Query<{ open: bigint }>;
+declare const maybe: Query<Todo | null>;
+declare const noInput: StandardQueryV1<{}, Todo[], "postgres">;
+
+/** Holds only where the two types are the same, in both directions, `any` apart. */
+type Equal<A, B> = (<X>() => X extends A ? 1 : 2) extends <X>() => X extends B ? 1 : 2 ? true : false;
+const same = <A, B>(_: Equal<A, B> extends true ? true : never) => {};
+
+export async function queries() {
+  // A Standard Query: its output, by its cardinality, and its input checked.
+  const todos = await sql.query(ordered, { owner: "ada" });
+  same<typeof todos, Todo[]>(true);
+  const todo = await sql.query(maybe, { owner: "ada" }, { signal });
+  same<typeof todo, Todo | null>(true);
+  const one = await tx.query(count, { owner: "ada" });
+  same<typeof one, { open: bigint }>(true);
+  same<Awaited<ReturnType<typeof sql.query<typeof maybe>>>, Todo | null>(true);
+  const none = await sql.query(noInput);
+  same<typeof none, Todo[]>(true);
+  await sql.query(noInput, undefined, { signal });
+  // @ts-expect-error: owner is text
+  await sql.query(ordered, { owner: 1 });
+  // @ts-expect-error: owner is required
+  await sql.query(ordered, {});
+  // @ts-expect-error: the input is required
+  await sql.query(ordered);
+  // @ts-expect-error: a Standard Query's input is not an array of parameters
+  await sql.query(ordered, ["ada"]);
+  // @ts-expect-error: a query's options hold no row type of their own
+  await sql.query(ordered, { owner: "ada" }, { key: "id" });
+
+  // A statement as text: the row named, and the rows are an array of it.
+  const counted = await sql.query<{ n: bigint }>("select count(*) as n from todos where owner = $1", ["ada"]);
+  same<typeof counted, { n: bigint }[]>(true);
+  counted[0]!.n satisfies bigint;
+  const inTx = await tx.query<Todo>("select id, title from todos", [], { signal });
+  same<typeof inTx, Todo[]>(true);
+  // Not named: each row is a Row.
+  const rows = await sql.query("select 1 as one");
+  same<typeof rows, Row[]>(true);
+  // @ts-expect-error: the parameters are an array
+  await sql.query("select $1", "ada");
+  // @ts-expect-error: the parameters are an array
+  await sql.query<{ n: bigint }>("select $1", { owner: "ada" });
+  // @ts-expect-error: a row type is for a statement as text
+  await sql.query<{ n: bigint }>(ordered, { owner: "ada" });
+  // @ts-expect-error: a statement is a string or a Standard Query
+  await sql.query(1);
+}
+
+export async function transactions() {
+  const value = await sql.transaction(async (t) => {
+    t satisfies Transaction;
+    const nested = await t.transaction(async (sp) => {
+      await sp.query(count, { owner: "ada" });
+      return sp.query<{ n: bigint }>("select 1 as n");
+    });
+    same<typeof nested, { n: bigint }[]>(true);
+    // @ts-expect-error: a nested transaction is a savepoint, and has no isolation level
+    await t.transaction(async () => {}, { isolationLevel: "Serializable" });
+    return 7;
+  }, { isolationLevel: "Serializable", readOnly: true });
+  same<typeof value, number>(true);
+}
+
+/** Nothing else is on the client or on a transaction. */
+export function surface() {
+  // @ts-expect-error: no tagged template
+  sql`select 1`;
+  // @ts-expect-error: no tagged template
+  tx`select 1`;
+  // @ts-expect-error: a string goes to query
+  sql.unsafe;
+  // @ts-expect-error: none of postgres.js's
+  sql.reserve;
+  // @ts-expect-error: none of postgres.js's
+  sql.listen;
+  // @ts-expect-error: none of postgres.js's
+  sql.begin;
+  // @ts-expect-error: a transaction is not live
+  tx.watch;
+  // @ts-expect-error: only the client ends
+  tx.end;
+  // @ts-expect-error: the statement's promise is a promise, with no cursor or stream
+  sql.query("select 1").cursor;
+  // @ts-expect-error: nor a way to cancel it but the signal
+  sql.query("select 1").cancel;
+}
+
+export async function live() {
+  const todos = await sql.watch(ordered, { owner: "ada" }, {
+    key: (t) => t.id,
+    onAdded(e) {
+      e.row.title satisfies string;
+      e.newIndex satisfies number;
+    },
+    onChanged(e) {
+      e.previous.title satisfies string;
+      e.oldIndex satisfies number;
+    },
+    onRemoved(e) {
+      e.oldIndex satisfies number;
+    },
+    onValue(value) {
+      value satisfies Todo[];
+    },
+    signal,
+  });
+  todos satisfies LiveQuery<Todo[]>;
+  todos.initialData satisfies Readonly<Todo[]>;
+  todos.data satisfies Todo[];
+  for await (const e of todos) {
+    if (e.kind === "added") e.newIndex satisfies number;
+    // @ts-expect-error: no snapshot event
+    if (e.kind === "snapshot") void e;
+  }
+  await todos.close();
+  // @ts-expect-error: what its subscription calls is not on the handle
+  todos.deliver;
+
+  // @ts-expect-error: a list whose query does not say its order is total
+  await sql.watch(unordered, { owner: "ada" });
+
+  const open = await sql.watch(count, { owner: "ada" }, { onChanged: (e) => e.previous.open satisfies bigint, onValue: (v) => v.open satisfies bigint });
+  open.data.open satisfies bigint;
+  for await (const e of open) e.value.open satisfies bigint;
+  // @ts-expect-error: no row handlers on a one-row query
+  await sql.watch(count, { owner: "ada" }, { onAdded() {} });
+  // @ts-expect-error: no row handlers on a one-row query
+  await sql.watch(maybe, { owner: "ada" }, { onRemoved() {} });
+
+  // A statement as text, its row named: handlers and the handle have that row, and no order is checked.
+  const named = await sql.watch<Todo>("select id, title from todos where owner = $1 order by id", ["ada"], {
+    key: (r) => r.id,
+    onAdded(e) {
+      e.row.title satisfies string;
+      e.newIndex satisfies number;
+      // @ts-expect-error: the row is what was named
+      e.row.nope;
+    },
+    onChanged: (e) => e.previous.id satisfies string,
+    onRemoved: (e) => e.row.id satisfies string,
+    onValue: (value) => value satisfies Todo[],
+    signal,
+  });
+  same<typeof named, LiveQuery<Todo[]>>(true);
+  named.data[0]!.title satisfies string;
+  named.initialData satisfies Readonly<Todo[]>;
+  for await (const e of named) if (e.kind === "added") e.row.title satisfies string;
+  // Not named: each row is a Row.
+  const plain = await sql.watch("select 1 as one", [], { key: (r) => r.one, onAdded: (e) => e.row satisfies Row });
+  same<typeof plain, LiveQuery<Row[]>>(true);
+  await sql.watch("select 1 as one");
+  // @ts-expect-error: the parameters are an array
+  await sql.watch("select $1", "ada");
+  // @ts-expect-error: a row's list has row handlers, and no value's
+  await sql.watch<Todo>("select id, title from todos", [], { onChanged: (e) => e.value });
+}

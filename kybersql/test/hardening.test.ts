@@ -8,7 +8,7 @@ import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
-import { ConnectionError, Postgres, PostgresError } from "../src/index.ts";
+import { ConnectionError, Postgres, PostgresError, type Transaction } from "../src/index.ts";
 import { Types } from "../src/values.ts";
 import { liveModes } from "./helpers.ts";
 import { auth, certificates, error, fakeServer, ready } from "./fake-server.ts";
@@ -43,7 +43,7 @@ describe("connecting has a deadline", () => {
     try {
       for (const ssl of ["disable", "prefer"] as const) {
         const sql = new Postgres({ host: "127.0.0.1", port: server.port, user: "u", database: "d", ssl, connectTimeoutMs: 300, max: 1 });
-        const { ms, error: e } = await timed(sql`select 1`);
+        const { ms, error: e } = await timed(sql.query("select 1"));
         assert.ok(e instanceof ConnectionError && e.code === "CONNECT_TIMEOUT", `${ssl}: ${e}`);
         assert.ok(ms < 2000, `${ssl}: took ${ms} ms`);
         await sql.end();
@@ -61,7 +61,7 @@ describe("connecting has a deadline", () => {
     });
     try {
       const sql = new Postgres({ host: "127.0.0.1", port: server.port, user: "u", database: "d", ssl: "require", connectTimeoutMs: 300, max: 1 });
-      const { ms, error: e } = await timed(sql`select 1`);
+      const { ms, error: e } = await timed(sql.query("select 1"));
       assert.ok(e instanceof ConnectionError && e.code === "CONNECT_TIMEOUT", String(e));
       assert.ok(ms < 2000);
       await sql.end();
@@ -92,16 +92,16 @@ describe("TLS", () => {
     try {
       const at = (p: number, mode: string) => new Postgres(`postgres://u@127.0.0.1:${p}/d?sslmode=${mode}&sslrootcert=${encodeURIComponent(certs.caPath)}`, { max: 1 });
       let sql = at(good.port, "verify-full");
-      assert.ok(reached((await timed(sql`select 1`)).error));
+      assert.ok(reached((await timed(sql.query("select 1"))).error));
       await sql.end();
       // A certificate for localhost alone does not pass for 127.0.0.1.
       sql = at(wrong.port, "verify-full");
-      const e = (await timed(sql`select 1`)).error as { code?: string; cause?: { code?: string } };
+      const e = (await timed(sql.query("select 1"))).error as { code?: string; cause?: { code?: string } };
       assert.ok(!reached(e) && /ALTNAME|IP/.test(`${e?.code} ${e?.cause?.code} ${e}`), String(e));
       await sql.end();
       // verify-ca checks the chain, not the name.
       sql = at(wrong.port, "verify-ca");
-      assert.ok(reached((await timed(sql`select 1`)).error));
+      assert.ok(reached((await timed(sql.query("select 1"))).error));
       await sql.end();
     } finally {
       await good.close();
@@ -113,11 +113,11 @@ describe("TLS", () => {
     const server = await tlsServer(certs.ip);
     try {
       let sql = new Postgres({ host: "127.0.0.1", port: server.port, user: "u", database: "d", ssl: "verify-full", max: 1 });
-      const e = (await timed(sql`select 1`)).error;
+      const e = (await timed(sql.query("select 1"))).error;
       assert.ok(!reached(e) && /certificate/i.test(String(e)), String(e));
       await sql.end();
       sql = new Postgres({ host: "127.0.0.1", port: server.port, user: "u", database: "d", ssl: "require", max: 1 });
-      assert.ok(reached((await timed(sql`select 1`)).error));
+      assert.ok(reached((await timed(sql.query("select 1"))).error));
       await sql.end();
     } finally {
       await server.close();
@@ -136,7 +136,7 @@ describe("authentication can not be skipped", () => {
     });
     try {
       const sql = new Postgres({ host: "127.0.0.1", port: server.port, user: "u", password: "secret", database: "d", ssl: "disable", max: 1 });
-      const e = (await timed(sql`select 1`)).error as { code?: string };
+      const e = (await timed(sql.query("select 1"))).error as { code?: string };
       assert.equal(e?.code, "SASL_SIGNATURE_MISMATCH", String(e));
       await sql.end();
     } finally {
@@ -152,7 +152,7 @@ describe("authentication can not be skipped", () => {
     });
     try {
       const sql = new Postgres({ host: "127.0.0.1", port: server.port, user: "u", database: "d", ssl: "disable", max: 1 });
-      const e = (await timed(sql`select 1`)).error as { code?: string };
+      const e = (await timed(sql.query("select 1"))).error as { code?: string };
       assert.equal(e?.code, "AUTHENTICATION_INCOMPLETE", String(e));
       await sql.end();
     } finally {
@@ -170,7 +170,7 @@ describe("authentication can not be skipped", () => {
     });
     try {
       const sql = new Postgres(`postgres://u:secret@127.0.0.1:${server.port}/d?sslmode=disable&channel_binding=require`, { max: 1 });
-      const e = (await timed(sql`select 1`)).error as { code?: string };
+      const e = (await timed(sql.query("select 1"))).error as { code?: string };
       assert.equal(e?.code, "CHANNEL_BINDING_REQUIRED", String(e));
       assert.ok(!sent.includes("secret"));
       await sql.end();
@@ -184,18 +184,18 @@ describe("the client against a server", { skip }, () => {
   const sql = new Postgres(url!, { max: 4 });
   const admin = new Postgres(url!, { max: 1 });
   before(async () => {
-    await sql`drop table if exists hard_t`;
-    await sql`create table hard_t (id int primary key, v text)`;
+    await sql.query("drop table if exists hard_t");
+    await sql.query("create table hard_t (id int primary key, v text)");
   });
   after(async () => {
-    await sql`drop table if exists hard_t`;
+    await sql.query("drop table if exists hard_t");
     await sql.end();
     await admin.end();
   });
 
   test("channel_binding=require is refused on a connection without TLS, before the password is used", async () => {
     const c = new Postgres(`postgres://kyber_scram:secret@127.0.0.1:${port}/postgres?sslmode=disable&channel_binding=require`, { max: 1 });
-    const e = (await timed(c`select 1`)).error as { code?: string };
+    const e = (await timed(c.query("select 1"))).error as { code?: string };
     assert.equal(e?.code, "CHANNEL_BINDING_REQUIRED", String(e));
     await c.end();
   });
@@ -203,69 +203,69 @@ describe("the client against a server", { skip }, () => {
   test("a NUL in a startup parameter is refused, never a second parameter", async () => {
     for (const o of [{ database: "postgres\0user\0kyber_md5" }, { applicationName: "app\0user\0kyber_md5" }, { connection: { search_path: "public\0user\0kyber_md5" } }]) {
       const c = new Postgres(url!, { max: 1, ...o });
-      const e = (await timed(c`select current_user`)).error as { code?: string };
+      const e = (await timed(c.query("select current_user"))).error as { code?: string };
       assert.equal(e?.code, "NUL_CHARACTER", `${JSON.stringify(o)}: ${e}`);
       await c.end();
     }
   });
 
   test("BEGIN on the shared pool is rolled back and refused, and the statements behind it get their own answers", async () => {
-    const begin = sql`begin`;
-    const insert = sql`insert into hard_t values (1, 'after begin')`;
+    const begin = sql.query("begin");
+    const insert = sql.query("insert into hard_t values (1, 'after begin')");
     const e = (await timed(begin)).error as { code?: string };
     assert.equal(e?.code, "UNSAFE_TRANSACTION", String(e));
     await insert.catch(() => {});
     // Committed on its own, whichever connection it took: another client sees it.
-    assert.deepEqual(await admin`select v from hard_t where id = 1`, [{ v: "after begin" }]);
+    assert.deepEqual(await admin.query("select v from hard_t where id = 1"), [{ v: "after begin" }]);
     // No connection of the pool is left in a transaction.
-    const pids = await Promise.all(Array.from({ length: 8 }, () => sql<{ pid: number }[]>`select pg_backend_pid() as pid`.then((r) => r[0]!.pid)));
-    assert.deepEqual(await admin`select count(*)::int4 as n from pg_stat_activity where pid = any(${[...new Set(pids)]}::int4[]) and state like 'idle in transaction%'`, [{ n: 0 }]);
+    const pids = await Promise.all(Array.from({ length: 8 }, () => sql.query<{ pid: number }>("select pg_backend_pid() as pid").then((r) => r[0]!.pid)));
+    assert.deepEqual(await admin.query("select count(*)::int4 as n from pg_stat_activity where pid = any($1::int4[]) and state like 'idle in transaction%'", [[...new Set(pids)]]), [{ n: 0 }]);
   });
 
   test("a transaction's handle refuses statements once its transaction has ended", async () => {
-    let saved: ((s: TemplateStringsArray, ...v: unknown[]) => PromiseLike<unknown>) | undefined;
+    let saved: Transaction | undefined;
     await sql.transaction(async (tx) => {
       saved = tx;
-      await tx`select 1`;
+      await tx.query("select 1");
     });
-    const e = (await timed(saved!`select 1`)).error as { code?: string };
+    const e = (await timed(saved!.query("select 1"))).error as { code?: string };
     assert.equal(e?.code, "UNSAFE_TRANSACTION", String(e));
   });
 
   test("an error raised by COMMIT itself rejects the transaction with the server's error", async () => {
-    await sql`drop table if exists hard_deferred`;
-    await sql`create table hard_deferred (id int unique deferrable initially deferred)`;
+    await sql.query("drop table if exists hard_deferred");
+    await sql.query("create table hard_deferred (id int unique deferrable initially deferred)");
     let reachedCommit = false;
     const outcome = await timed(
       sql.transaction(async (tx) => {
-        await tx`insert into hard_deferred values (1), (1)`; // checked only at COMMIT
+        await tx.query("insert into hard_deferred values (1), (1)"); // checked only at COMMIT
         reachedCommit = true;
       }),
     );
     assert.ok(reachedCommit);
     assert.ok(outcome.error instanceof PostgresError && outcome.error.code === "23505", String(outcome.error));
-    assert.deepEqual(await sql`select count(*)::int4 as n from hard_deferred`, [{ n: 0 }]);
-    await sql`drop table hard_deferred`;
+    assert.deepEqual(await sql.query("select count(*)::int4 as n from hard_deferred"), [{ n: 0 }]);
+    await sql.query("drop table hard_deferred");
   });
 
   test("a caught error recovered with a savepoint leaves the transaction to commit", async () => {
-    await sql`delete from hard_t where id in (80, 81)`;
+    await sql.query("delete from hard_t where id in (80, 81)");
     const value = await sql.transaction(async (tx) => {
-      await tx`insert into hard_t values (80, 'a')`;
-      await tx`savepoint s1`;
-      await assert.rejects(async () => await tx`insert into hard_t values (80, 'duplicate')`, PostgresError);
-      await tx`rollback to savepoint s1`;
-      await tx`insert into hard_t values (81, 'b')`;
+      await tx.query("insert into hard_t values (80, 'a')");
+      await tx.query("savepoint s1");
+      await assert.rejects(async () => await tx.query("insert into hard_t values (80, 'duplicate')"), PostgresError);
+      await tx.query("rollback to savepoint s1");
+      await tx.query("insert into hard_t values (81, 'b')");
       return "committed";
     });
     assert.equal(value, "committed");
-    assert.deepEqual(await sql`select id from hard_t where id in (80, 81) order by id`, [{ id: 80 }, { id: 81 }]);
+    assert.deepEqual(await sql.query("select id from hard_t where id in (80, 81) order by id"), [{ id: 80 }, { id: 81 }]);
   });
 
   test("a caught error a transaction does not recover from fails at COMMIT", async () => {
     await assert.rejects(
       sql.transaction(async (tx) => {
-        await tx`select 1/0`.then(undefined, () => {});
+        await tx.query("select 1/0").then(undefined, () => {});
       }),
       /did not commit/,
     );
@@ -274,10 +274,10 @@ describe("the client against a server", { skip }, () => {
   test("BEGIN is refused on a pool of one connection too", async () => {
     const c = new Postgres(url!, { max: 1 });
     try {
-      const e = (await timed(c`begin`)).error as { code?: string };
+      const e = (await timed(c.query("begin"))).error as { code?: string };
       assert.equal(e?.code, "UNSAFE_TRANSACTION", String(e));
-      const [{ pid }] = (await c<{ pid: number }[]>`select pg_backend_pid() as pid`) as [{ pid: number }];
-      assert.deepEqual(await admin`select state from pg_stat_activity where pid = ${pid}`, [{ state: "idle" }]);
+      const [{ pid }] = (await c.query<{ pid: number }>("select pg_backend_pid() as pid")) as [{ pid: number }];
+      assert.deepEqual(await admin.query("select state from pg_stat_activity where pid = $1", [pid]), [{ state: "idle" }]);
     } finally {
       await c.end();
     }
@@ -288,7 +288,7 @@ describe("the client against a server", { skip }, () => {
     process.env.PGTARGETSESSIONATTRS = "any";
     try {
       const c = new Postgres(url!, { max: 1 });
-      assert.deepEqual(await c`select 1 as one`, [{ one: 1 }]);
+      assert.deepEqual(await c.query("select 1 as one"), [{ one: 1 }]);
       await c.end();
     } finally {
       if (saved === undefined) delete process.env.PGTARGETSESSIONATTRS;
@@ -299,20 +299,20 @@ describe("the client against a server", { skip }, () => {
   test("COPY through a statement is refused cleanly, and the connection goes on", async () => {
     const c = new Postgres(url!, { max: 1 });
     try {
-      const into = c`copy hard_t from stdin`;
-      const queued = c`select 41 + 1 as n`;
+      const into = c.query("copy hard_t from stdin");
+      const queued = c.query("select 41 + 1 as n");
       assert.ok((await timed(into)).error instanceof TypeError);
       assert.deepEqual(await queued, [{ n: 42 }]);
-      assert.ok((await timed(c`copy (select 1) to stdout`)).error instanceof TypeError);
-      assert.deepEqual(await c`select 2 as n`, [{ n: 2 }]);
+      assert.ok((await timed(c.query("copy (select 1) to stdout"))).error instanceof TypeError);
+      assert.deepEqual(await c.query("select 2 as n"), [{ n: 2 }]);
       // Inside a transaction it fails the transaction, which rolls back.
       await assert.rejects(
         c.transaction(async (tx) => {
-          await tx`insert into hard_t values (60, 'copy')`;
-          await tx`copy hard_t from stdin`;
+          await tx.query("insert into hard_t values (60, 'copy')");
+          await tx.query("copy hard_t from stdin");
         }),
       );
-      assert.deepEqual(await c`select v from hard_t where id = 60`, []);
+      assert.deepEqual(await c.query("select v from hard_t where id = 60"), []);
     } finally {
       await c.end();
     }
@@ -320,26 +320,25 @@ describe("the client against a server", { skip }, () => {
 
   test("end() lets the statements and the transaction already sent finish", async () => {
     const c = new Postgres(url!, { max: 2 });
-    // A statement written by hand is sent when it is awaited: then() sends it now.
-    const slow = c`select pg_sleep(0.3)::text as slept, 1 as one`.then((rows) => rows);
+    const slow = c.query("select pg_sleep(0.3)::text as slept, 1 as one").then((rows) => rows);
     const tx = c.transaction(async (t) => {
-      await t`insert into hard_t values (70, 'during end')`;
+      await t.query("insert into hard_t values (70, 'during end')");
       await new Promise((r) => setTimeout(r, 100));
-      await t`update hard_t set v = 'committed' where id = 70`;
+      await t.query("update hard_t set v = 'committed' where id = 70");
       return "done";
     });
     await new Promise((r) => setTimeout(r, 20));
     await c.end();
     assert.deepEqual(await slow, [{ slept: "", one: 1 }]);
     assert.equal(await tx, "done");
-    assert.deepEqual(await sql`select v from hard_t where id = 70`, [{ v: "committed" }]);
-    await assert.rejects(async () => await c`select 1`, ConnectionError);
+    assert.deepEqual(await sql.query("select v from hard_t where id = 70"), [{ v: "committed" }]);
+    await assert.rejects(async () => await c.query("select 1"), ConnectionError);
   });
 
   test("a 64 MiB value arrives whole, in linear time", async () => {
     const { ms } = await timed(
       (async () => {
-        const [row] = await sql<{ n: number; big: string }[]>`select repeat('x', 64 * 1024 * 1024) as big`;
+        const [row] = await sql.query<{ n: number; big: string }>("select repeat('x', 64 * 1024 * 1024) as big");
         assert.equal(row!.big.length, 64 * 1024 * 1024);
       })(),
     );
@@ -349,9 +348,9 @@ describe("the client against a server", { skip }, () => {
   test("statement_timeout as a connection setting cancels a statement, and the connection goes on", async () => {
     const c = new Postgres(url!, { max: 1, connection: { statement_timeout: "100" } });
     try {
-      const e = (await timed(c`select pg_sleep(2)`)).error;
+      const e = (await timed(c.query("select pg_sleep(2)"))).error;
       assert.ok(e instanceof PostgresError && e.code === "57014", String(e));
-      assert.deepEqual(await c`select 1 as one`, [{ one: 1 }]);
+      assert.deepEqual(await c.query("select 1 as one"), [{ one: 1 }]);
     } finally {
       await c.end();
     }
@@ -360,18 +359,18 @@ describe("the client against a server", { skip }, () => {
   test("a backend terminated in the middle of a statement rejects with the server's FATAL, and the client connects again", async () => {
     const c = new Postgres(url!, { max: 1 });
     try {
-      const [{ pid }] = (await c<{ pid: number }[]>`select pg_backend_pid() as pid`) as [{ pid: number }];
-      const running = c`select pg_sleep(5)`.then((r) => r);
+      const [{ pid }] = (await c.query<{ pid: number }>("select pg_backend_pid() as pid")) as [{ pid: number }];
+      const running = c.query("select pg_sleep(5)");
       // Terminated once it runs, not while it is still on its way.
       for (let i = 0; i < 100; i++) {
-        const [{ n }] = (await admin<{ n: number }[]>`select count(*)::int4 as n from pg_stat_activity where pid = ${pid} and state = 'active'`) as [{ n: number }];
+        const [{ n }] = (await admin.query<{ n: number }>("select count(*)::int4 as n from pg_stat_activity where pid = $1 and state = 'active'", [pid])) as [{ n: number }];
         if (n > 0) break;
         await new Promise((r) => setTimeout(r, 20));
       }
-      await admin`select pg_terminate_backend(${pid})`;
+      await admin.query("select pg_terminate_backend($1)", [pid]);
       const e = (await timed(running)).error;
       assert.ok(e instanceof PostgresError && e.code === "57P01", String(e));
-      assert.deepEqual(await c`select 1 as one`, [{ one: 1 }]);
+      assert.deepEqual(await c.query("select 1 as one"), [{ one: 1 }]);
     } finally {
       await c.end();
     }
@@ -380,9 +379,9 @@ describe("the client against a server", { skip }, () => {
   test("a quick statement does not wait behind a slow one on a busy pool", async () => {
     const c = new Postgres(url!, { max: 2 });
     try {
-      await Promise.all([c`select pg_sleep(0.3)`, c`select 1`]); // both connections open, the slow statement's cost learned
-      const slow = c`select pg_sleep(0.3)`;
-      const { ms } = await timed(c`select 1`);
+      await Promise.all([c.query("select pg_sleep(0.3)"), c.query("select 1")]); // both connections open, the slow statement's cost learned
+      const slow = c.query("select pg_sleep(0.3)");
+      const { ms } = await timed(c.query("select 1"));
       assert.ok(ms < 200, `the quick statement took ${ms} ms`);
       await slow;
     } finally {
@@ -392,7 +391,7 @@ describe("the client against a server", { skip }, () => {
 
   test("a server error's stack runs through the caller", async () => {
     async function callerOfTheFailingStatement() {
-      await sql`select 1/0`;
+      await sql.query("select 1/0");
     }
     const e = (await timed(callerOfTheFailingStatement())).error as Error;
     assert.ok(e instanceof PostgresError);
@@ -400,11 +399,11 @@ describe("the client against a server", { skip }, () => {
   });
 
   test("a value that cannot be bound rejects, rather than throwing where it is written", async () => {
-    const pending = sql`select ${{ big: 1n }}::jsonb`;
+    const pending = sql.query("select $1::jsonb", [{ big: 1n }]);
     await assert.rejects(async () => await pending, TypeError);
-    await assert.rejects(async () => await sql`select ${new Date("nope")}::timestamptz`, TypeError);
-    await assert.rejects(async () => await sql`select ${new Int32Array([1, 2])}::bytea`, TypeError);
-    const [row] = await sql<{ b: Uint8Array }[]>`select ${new Uint8Array([7, 8]).buffer}::bytea as b`;
+    await assert.rejects(async () => await sql.query("select $1::timestamptz", [new Date("nope")]), TypeError);
+    await assert.rejects(async () => await sql.query("select $1::bytea", [new Int32Array([1, 2])]), TypeError);
+    const [row] = await sql.query<{ b: Uint8Array }>("select $1::bytea as b", [new Uint8Array([7, 8]).buffer]);
     assert.deepEqual(row!.b, new Uint8Array([7, 8]));
   });
 
@@ -412,39 +411,39 @@ describe("the client against a server", { skip }, () => {
     const values = Array.from({ length: 65535 }, (_, i) => i);
     const e = (await timed(sql.query(`select ${values.map((_, i) => `$${i + 1}::int4`).join(" + ")} as n`, values))).error as { code?: string };
     assert.equal(e?.code, "MAX_PARAMETERS_EXCEEDED", String(e));
-    assert.deepEqual(await sql`select 3 as n`, [{ n: 3 }]);
+    assert.deepEqual(await sql.query("select 3 as n"), [{ n: 3 }]);
   });
 
   test("a statement prepared before its table changed runs again with the table's new columns", async () => {
-    await sql`drop table if exists hard_plan`;
-    await sql`create table hard_plan (a int)`;
-    await sql`insert into hard_plan values (1)`;
-    for (let i = 0; i < 3; i++) assert.deepEqual(await sql`select * from hard_plan`, [{ a: 1 }]);
-    await sql`alter table hard_plan add column b text default 'new'`;
-    assert.deepEqual(await sql`select * from hard_plan`, [{ a: 1, b: "new" }]);
+    await sql.query("drop table if exists hard_plan");
+    await sql.query("create table hard_plan (a int)");
+    await sql.query("insert into hard_plan values (1)");
+    for (let i = 0; i < 3; i++) assert.deepEqual(await sql.query("select * from hard_plan"), [{ a: 1 }]);
+    await sql.query("alter table hard_plan add column b text default 'new'");
+    assert.deepEqual(await sql.query("select * from hard_plan"), [{ a: 1, b: "new" }]);
     // Inside a transaction, where a statement cached on the connection could not be retried.
     const one = new Postgres(url!, { max: 1 });
     try {
-      for (let i = 0; i < 3; i++) await one.transaction(async (tx) => tx`select * from hard_plan`);
-      await sql`alter table hard_plan add column c int default 3`;
-      assert.deepEqual(await one.transaction(async (tx) => tx`select * from hard_plan`), [{ a: 1, b: "new", c: 3 }]);
+      for (let i = 0; i < 3; i++) await one.transaction(async (tx) => tx.query("select * from hard_plan"));
+      await sql.query("alter table hard_plan add column c int default 3");
+      assert.deepEqual(await one.transaction(async (tx) => tx.query("select * from hard_plan")), [{ a: 1, b: "new", c: 3 }]);
     } finally {
       await one.end();
     }
-    await sql`drop table hard_plan`;
+    await sql.query("drop table hard_plan");
   });
 
   test("several statements in one text are refused with the server's error, and the client goes on", async () => {
-    const e = (await timed(sql.unsafe("select 1; select 2"))).error;
+    const e = (await timed(sql.query("select 1; select 2"))).error;
     assert.ok(e instanceof PostgresError && e.code === "42601", String(e));
-    assert.deepEqual(await sql`select 4 as n`, [{ n: 4 }]);
+    assert.deepEqual(await sql.query("select 4 as n"), [{ n: 4 }]);
   });
 
   test("a notice reaches onnotice with its fields by their codes", async () => {
     const notices: Record<string, string>[] = [];
     const c = new Postgres(url!, { max: 1, onnotice: (n) => notices.push(n) });
     try {
-      await c`do $$ begin raise notice 'hello %', 'there'; end $$`;
+      await c.query("do $$ begin raise notice 'hello %', 'there'; end $$");
       assert.equal(notices[0]?.M, "hello there");
       assert.equal(notices[0]?.C, "00000");
     } finally {
@@ -456,7 +455,7 @@ describe("the client against a server", { skip }, () => {
     const dead = await deadPort();
     const c = new Postgres(`postgres://postgres@127.0.0.1:${dead},127.0.0.1:${port}/postgres?sslmode=disable`, { max: 1 });
     try {
-      assert.deepEqual(await c`select 1 as one`, [{ one: 1 }]);
+      assert.deepEqual(await c.query("select 1 as one"), [{ one: 1 }]);
     } finally {
       await c.end();
     }
@@ -464,17 +463,17 @@ describe("the client against a server", { skip }, () => {
 
   test("target_session_attrs picks the kind of server, and refuses when none fits", async () => {
     let c = new Postgres(`postgres://postgres@127.0.0.1:${port}/postgres?target_session_attrs=read-write`, { max: 1 });
-    assert.deepEqual(await c`select 1 as one`, [{ one: 1 }]);
+    assert.deepEqual(await c.query("select 1 as one"), [{ one: 1 }]);
     await c.end();
     c = new Postgres(`postgres://postgres@127.0.0.1:${port}/postgres?target_session_attrs=standby&connect_timeout=2`, { max: 1 });
-    assert.ok((await timed(c`select 1`)).error instanceof ConnectionError);
+    assert.ok((await timed(c.query("select 1"))).error instanceof ConnectionError);
     await c.end();
   });
 
   test("libpq's client-side keywords in a URL are not sent to the server", async () => {
     const c = new Postgres(`postgres://postgres@127.0.0.1:${port}/postgres?fallback_application_name=x&keepalives=1&keepalives_idle=30&gssencmode=disable&sslmode=disable`, { max: 1 });
     try {
-      assert.deepEqual(await c`select 1 as one`, [{ one: 1 }]);
+      assert.deepEqual(await c.query("select 1 as one"), [{ one: 1 }]);
     } finally {
       await c.end();
     }
@@ -496,7 +495,7 @@ describe("the client against a server", { skip }, () => {
     process.env.PGPASSFILE = file;
     try {
       const c = new Postgres(`postgres://kyber_scram@127.0.0.1:${port}/postgres`, { max: 1 });
-      assert.deepEqual(await c`select current_user as u`, [{ u: "kyber_scram" }]);
+      assert.deepEqual(await c.query("select current_user as u"), [{ u: "kyber_scram" }]);
       await c.end();
     } finally {
       if (saved === undefined) delete process.env.PGPASSFILE;
@@ -507,9 +506,9 @@ describe("the client against a server", { skip }, () => {
 
   test("a DateStyle other than ISO leaves a date and a timestamp their text, never a wrong instant", async () => {
     const [row] = await sql.transaction(async (tx) => {
-      await tx`set local datestyle = 'SQL, DMY'`;
-      return tx<Record<string, string>[]>`select timestamptz '2026-10-22 14:46:00+00' as at, timestamptz '2026-10-22 14:46:00+00'::text as at_text,
-        date '2026-10-22' as d, date '2026-10-22'::text as d_text`;
+      await tx.query("set local datestyle = 'SQL, DMY'");
+      return tx.query<Record<string, string>>(`select timestamptz '2026-10-22 14:46:00+00' as at, timestamptz '2026-10-22 14:46:00+00'::text as at_text,
+        date '2026-10-22' as d, date '2026-10-22'::text as d_text`);
     });
     assert.equal(row!.at, row!.at_text);
     assert.equal(row!.d, row!.d_text);
@@ -517,8 +516,8 @@ describe("the client against a server", { skip }, () => {
     // Set for the session, on a connection of a client's own: the same.
     const c = new Postgres(url!, { max: 1 });
     try {
-      await c`set datestyle = 'German'`;
-      const [r] = await c<Record<string, string>[]>`select timestamp '2026-10-22 14:46:00' as ts, timestamp '2026-10-22 14:46:00'::text as ts_text`;
+      await c.query("set datestyle = 'German'");
+      const [r] = await c.query<Record<string, string>>("select timestamp '2026-10-22 14:46:00' as ts, timestamp '2026-10-22 14:46:00'::text as ts_text");
       assert.equal(r!.ts, r!.ts_text);
       assert.match(r!.ts!, /^22\.10\.2026 14:46:00$/);
     } finally {
@@ -533,26 +532,26 @@ describe("types a database creates", { skip }, () => {
   let sql: Postgres;
   let vector = false;
   before(async () => {
-    await admin.unsafe("drop database if exists kyber_test_types with (force)");
-    await admin.unsafe("create database kyber_test_types");
+    await admin.query("drop database if exists kyber_test_types with (force)");
+    await admin.query("create database kyber_test_types");
     sql = new Postgres(db, { max: 2 });
-    await sql`create extension hstore`;
-    vector = (await sql`select 1 from pg_available_extensions where name = 'vector'`).length > 0;
-    if (vector) await sql`create extension vector`;
-    await sql`create type mood as enum ('happy', 'sad')`;
-    await sql`create domain big as int8`;
-    await sql`create domain positive as int4 check (value > 0)`;
+    await sql.query("create extension hstore");
+    vector = (await sql.query("select 1 from pg_available_extensions where name = 'vector'")).length > 0;
+    if (vector) await sql.query("create extension vector");
+    await sql.query("create type mood as enum ('happy', 'sad')");
+    await sql.query("create domain big as int8");
+    await sql.query("create domain positive as int4 check (value > 0)");
   });
   after(async () => {
     await sql?.end();
-    await admin.unsafe("drop database if exists kyber_test_types with (force)");
+    await admin.query("drop database if exists kyber_test_types with (force)");
     await admin.end();
   });
 
   test("an enum's and a domain's arrays are arrays, hstore an object, a domain its base type's value", async () => {
-    const [row] = await sql<Record<string, unknown>[]>`
+    const [row] = await sql.query<Record<string, unknown>>(`
       select array['happy', 'sad']::mood[] as moods, 'happy'::mood as mood, array[1, 2]::big[] as bigs, 7::big as one_big,
-             3::positive as pos, array[3]::positive[] as poss, 'a=>1, "b c"=>NULL'::hstore as h, array['a=>1']::hstore[] as hs`;
+             3::positive as pos, array[3]::positive[] as poss, 'a=>1, "b c"=>NULL'::hstore as h, array['a=>1']::hstore[] as hs`);
     assert.deepEqual(row, {
       moods: ["happy", "sad"],
       mood: "happy",
@@ -567,14 +566,14 @@ describe("types a database creates", { skip }, () => {
 
   test("pgvector's vector and halfvec are arrays of numbers, where pgvector is installed", async () => {
     if (!vector) return;
-    const [row] = await sql<Record<string, unknown>[]>`select '[1,2.5,-3]'::vector as v, '[0.5,1]'::halfvec as h, array['[1,2]'::vector] as vs`;
+    const [row] = await sql.query<Record<string, unknown>>("select '[1,2.5,-3]'::vector as v, '[0.5,1]'::halfvec as h, array['[1,2]'::vector] as vs");
     assert.deepEqual(row, { v: [1, 2.5, -3], h: [0.5, 1], vs: [[1, 2]] });
   });
 
   test("a created type is learned inside a transaction on a client of one connection", async () => {
     const one = new Postgres(db, { max: 1 });
     try {
-      const rows = await one.transaction(async (tx) => tx`select array['sad']::mood[] as m`);
+      const rows = await one.transaction(async (tx) => tx.query("select array['sad']::mood[] as m"));
       assert.deepEqual(rows, [{ m: ["sad"] }]);
     } finally {
       await one.end();
@@ -582,22 +581,22 @@ describe("types a database creates", { skip }, () => {
   });
 
   test("a created type is learned under contention for a pool of one, without a deadlock", async () => {
-    await sql`create type mood2 as enum ('up', 'down')`;
+    await sql.query("create type mood2 as enum ('up', 'down')");
     const one = new Postgres(db, { max: 1 });
     try {
-      await one`select 1`;
+      await one.query("select 1");
       // The pool's statement finishes while the transaction holds the only connection: its lookup
       // must not hold up the transaction's own.
-      const pooled = one`select pg_sleep(0.2)::text as s, array['up']::mood2[] as m`.then((r) => r);
+      const pooled = one.query("select pg_sleep(0.2)::text as s, array['up']::mood2[] as m");
       await new Promise((r) => setTimeout(r, 50));
-      const inTx = one.transaction(async (tx) => tx`select array['down']::mood2[] as m`);
+      const inTx = one.transaction(async (tx) => tx.query("select array['down']::mood2[] as m"));
       const both = Promise.all([pooled, inTx]);
       const outcome = await Promise.race([both, new Promise((r) => setTimeout(() => r("deadlock"), 5000))]);
       assert.deepEqual(outcome, [[{ s: "", m: ["up"] }], [{ m: ["down"] }]]);
       // Many at once, on the pool and in transactions, each type learned once whatever the order.
-      await sql`create type mood3 as enum ('x', 'y')`;
+      await sql.query("create type mood3 as enum ('x', 'y')");
       const many = await Promise.all(
-        Array.from({ length: 6 }, (_, i) => (i % 2 ? one.transaction(async (tx) => tx`select array['x']::mood3[] as m`) : one`select array['y']::mood3[] as m`.then((r) => r))),
+        Array.from({ length: 6 }, (_, i) => (i % 2 ? one.transaction(async (tx) => tx.query("select array['x']::mood3[] as m")) : one.query("select array['y']::mood3[] as m"))),
       );
       assert.deepEqual(
         many.map((r) => (r as { m: string[] }[])[0]!.m),
@@ -610,25 +609,25 @@ describe("types a database creates", { skip }, () => {
 
   test("a lookup that fails is not kept, and is asked again", async () => {
     const types = new Types();
-    const oid = Number((await sql<{ oid: string }[]>`select 'mood[]'::regtype::oid::text as oid`)[0]!.oid);
+    const oid = Number((await sql.query<{ oid: string }>("select 'mood[]'::regtype::oid::text as oid"))[0]!.oid);
     await assert.rejects(types.learn([oid], async () => Promise.reject(new Error("lost")), false), /lost/);
     assert.deepEqual(types.missing([oid]), [oid]);
-    await types.learn([oid], async (q) => (await sql.unsafe(q)).map((r) => Object.values(r) as (string | null)[]), true);
+    await types.learn([oid], async (q) => (await sql.query(q)).map((r) => Object.values(r) as (string | null)[]), true);
     assert.deepEqual(types.missing([oid]), []);
     assert.deepEqual(types.decoder(oid)("{happy,sad}"), ["happy", "sad"]);
   });
 
   test("a live query decodes them too", async () => {
-    const installed = (await sql`select 1 from pg_available_extensions where name = 'kyber'`).length > 0;
+    const installed = (await sql.query("select 1 from pg_available_extensions where name = 'kyber'")).length > 0;
     if (!installed) return;
-    await sql`create extension if not exists kyber`;
-    await sql`create table moods (id int primary key, m mood[] not null, h hstore)`;
-    await sql`insert into moods values (1, '{happy}', 'k=>v')`;
+    await sql.query("create extension if not exists kyber");
+    await sql.query("create table moods (id int primary key, m mood[] not null, h hstore)");
+    await sql.query("insert into moods values (1, '{happy}', 'k=>v')");
     const fresh = new Postgres(db, { max: 2, live: { mode: "client" } });
     try {
-      const live = await fresh`select id, m, h from moods order by id`.watch({ key: (r: Record<string, unknown>) => r.id });
+      const live = await fresh.watch("select id, m, h from moods order by id", [], { key: (r) => r.id });
       assert.deepEqual(live.initialData, [{ id: 1, m: ["happy"], h: { k: "v" } }]);
-      await fresh`insert into moods values (2, '{sad}', null)`;
+      await fresh.query("insert into moods values (2, '{sad}', null)");
       await live.sync();
       assert.deepEqual(live.data, [{ id: 1, m: ["happy"], h: { k: "v" } }, { id: 2, m: ["sad"], h: null }]);
       await live.close();
@@ -643,23 +642,23 @@ const live = await liveModes(url);
 describe("a replication stream starting as the client ends", { skip: live.skip || (live.modes.includes("client") ? false : "kyber is not created in the test database") }, () => {
   test("no replication connection, and no slot, outlives end()", async () => {
     const admin = new Postgres(url!, { max: 1 });
-    await admin`create table if not exists hard_feed (id int primary key)`;
+    await admin.query("create table if not exists hard_feed (id int primary key)");
     try {
       for (const delay of [2, 4, 6, 8, 12, 20, 40]) {
         const app = `kybersql-feed-${delay}`;
         const c = new Postgres(url!, { max: 2, applicationName: app, live: { mode: "client" } });
-        c`select id from hard_feed`.watch().catch(() => {});
+        c.watch("select id from hard_feed").catch(() => {});
         await new Promise((r) => setTimeout(r, delay));
         await c.end();
         let left = 1;
         for (let i = 0; i < 40 && left > 0; i++) {
-          left = (await admin<{ n: number }[]>`select count(*)::int4 as n from pg_stat_activity where application_name = ${app}`)[0]!.n;
+          left = (await admin.query<{ n: number }>("select count(*)::int4 as n from pg_stat_activity where application_name = $1", [app]))[0]!.n;
           if (left > 0) await new Promise((r) => setTimeout(r, 50));
         }
         assert.equal(left, 0, `end() after ${delay} ms left a connection of the client's open`);
       }
     } finally {
-      await admin`drop table if exists hard_feed`;
+      await admin.query("drop table if exists hard_feed");
       await admin.end();
     }
   });

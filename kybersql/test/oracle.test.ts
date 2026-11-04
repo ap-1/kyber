@@ -20,18 +20,18 @@ for (const mode of modes) {
     const sql = new Postgres(url!, { max: 8, live: { mode }, connection: { enable_hashjoin: "off", enable_mergejoin: "off" } });
     const p = `oracle_${mode}`;
     before(async () => {
-      await sql.unsafe(`drop table if exists ${p}_tasks, ${p}_members, ${p}_projects cascade`);
-      await sql.unsafe(`create table ${p}_projects (id int primary key, name text not null, archived bool not null default false)`);
-      await sql.unsafe(`create table ${p}_members (project int not null, member int not null, primary key (project, member))`);
-      await sql.unsafe(`create table ${p}_tasks (id int primary key, project int not null, title text not null, done bool not null, due date)`);
-      await sql.unsafe(`create index on ${p}_tasks (project, due)`);
-      await sql.unsafe(`create index on ${p}_members (member)`);
-      await sql.unsafe(`create or replace function ${p}_open(project int) returns bigint language plpgsql stable as $$
+      await sql.query(`drop table if exists ${p}_tasks, ${p}_members, ${p}_projects cascade`);
+      await sql.query(`create table ${p}_projects (id int primary key, name text not null, archived bool not null default false)`);
+      await sql.query(`create table ${p}_members (project int not null, member int not null, primary key (project, member))`);
+      await sql.query(`create table ${p}_tasks (id int primary key, project int not null, title text not null, done bool not null, due date)`);
+      await sql.query(`create index on ${p}_tasks (project, due)`);
+      await sql.query(`create index on ${p}_members (member)`);
+      await sql.query(`create or replace function ${p}_open(project int) returns bigint language plpgsql stable as $$
         begin return (select count(*) from ${p}_tasks t where t.project = $1 and not t.done); end $$`);
-      await sql.unsafe(`insert into ${p}_projects select g, 'p' || g, false from generate_series(1, 8) g`);
-      await sql.unsafe(`insert into ${p}_members select g % 8 + 1, g % 5 from generate_series(1, 20) g on conflict do nothing`);
-      await sql.unsafe(`insert into ${p}_tasks select g, g % 8 + 1, 't' || g, g % 3 = 0, date '2026-01-01' + g from generate_series(1, 60) g`);
-      await sql.unsafe(`analyze ${p}_projects, ${p}_members, ${p}_tasks`);
+      await sql.query(`insert into ${p}_projects select g, 'p' || g, false from generate_series(1, 8) g`);
+      await sql.query(`insert into ${p}_members select g % 8 + 1, g % 5 from generate_series(1, 20) g on conflict do nothing`);
+      await sql.query(`insert into ${p}_tasks select g, g % 8 + 1, 't' || g, g % 3 = 0, date '2026-01-01' + g from generate_series(1, 60) g`);
+      await sql.query(`analyze ${p}_projects, ${p}_members, ${p}_tasks`);
     });
     after(() => sql.end());
 
@@ -46,7 +46,7 @@ for (const mode of modes) {
         { text: `select p.id, ${p}_open(p.id) as open from ${p}_projects p where p.id in (1, 4) order by p.id` },
         { text: `select count(*)::int4 as n from ${p}_tasks where project = 5 and due is null` },
       ];
-      const lives = await Promise.all(statements.map((s) => sql.unsafe<Record<string, unknown>[]>(s.text).watch(s.key ? { key: s.key } : {})));
+      const lives = await Promise.all(statements.map((s) => sql.watch<Record<string, unknown>>(s.text, [], s.key ? { key: s.key } : {})));
       const readers = lives.map((l) => new Reader(l));
       const states: Record<string, unknown>[][] = [];
       for (const r of readers) states.push((await r.next(10_000)).value);
@@ -81,11 +81,11 @@ for (const mode of modes) {
         for (let i = 0; i < 15; i++) {
           await sql
             .transaction(async (tx) => {
-              await tx.unsafe(write());
-              await tx.unsafe("savepoint s");
-              await tx.unsafe(write());
-              if (rand(2) === 0) await tx.unsafe("rollback to savepoint s");
-              await tx.unsafe(write());
+              await tx.query(write());
+              await tx.query("savepoint s");
+              await tx.query(write());
+              if (rand(2) === 0) await tx.query("rollback to savepoint s");
+              await tx.query(write());
               if (rand(5) === 0) throw new Error("rolled back");
             })
             .catch((e: Error) => {
@@ -98,7 +98,7 @@ for (const mode of modes) {
       // rebuilding its value from the one before.
       const settle = async (when: string) => {
         for (let i = 0; i < statements.length; i++) {
-          const fresh = await sql.unsafe<Record<string, unknown>[]>(statements[i]!.text);
+          const fresh = await sql.query<Record<string, unknown>>(statements[i]!.text);
           const deadline = Date.now() + 3_000;
           for (;;) {
             for (const b of readers[i]!.drain()) {
@@ -121,7 +121,7 @@ for (const mode of modes) {
         await settle(`round ${round}`);
         for (let step = 0; step < 6; step++) {
           const w = write();
-          await sql.unsafe(w);
+          await sql.query(w);
           await settle(`round ${round}, after ${w}`);
         }
       }

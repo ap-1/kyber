@@ -8,9 +8,9 @@ export async function liveModes(url: string | undefined): Promise<{ modes: ("cli
   if (!url) return { modes: [], skip: "KYBER_TEST_PG names no test database" };
   const sql = new Postgres(url, { max: 1 });
   try {
-    const installed = (await sql.unsafe("select 1 from pg_extension where extname = 'kyber'")).length > 0;
+    const installed = (await sql.query("select 1 from pg_extension where extname = 'kyber'")).length > 0;
     if (!installed) return { modes: [], skip: "kyber is not created in the test database (CREATE EXTENSION kyber)" };
-    const [{ server }] = (await sql.unsafe<{ server: string | null }[]>("select kyber.server() as server")) as [{ server: string | null }];
+    const [{ server }] = (await sql.query<{ server: string | null }>("select kyber.server() as server")) as [{ server: string | null }];
     return { modes: server === null ? ["client"] : ["client", "server"], skip: false };
   } finally {
     await sql.end();

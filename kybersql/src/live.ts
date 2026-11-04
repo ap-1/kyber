@@ -34,6 +34,8 @@ export interface Statement<T> {
    * SQL written by hand, run once. Columns of a type the database created are their text there.
    */
   direct?(rows: Record<string, unknown>[], fields: Field[]): T;
+  /** Cancels the statement when aborted. */
+  signal?: AbortSignal | undefined;
   /** The names of the columns that identify each row, from a Standard Query's `key`. */
   key?: readonly string[];
   /**
@@ -166,7 +168,41 @@ interface Consumer {
  * through the options' handlers, as an async iterable of events, and as batches. `close()` ends it,
  * as do `await using` and the options' `signal`.
  */
-export class LiveQuery<T> implements AsyncIterable<LiveEvent<T>> {
+export interface LiveQuery<T> extends AsyncIterable<LiveEvent<T>>, AsyncDisposable {
+  readonly status: LiveStatus;
+  /** The first result, frozen: never mutated, whatever changes after it. */
+  readonly initialData: Readonly<T>;
+  /** The result now: the first, then kept current by every change delivered (a list is changed in place). */
+  readonly data: T;
+  /** How many times the statement has run: once for the first result, then once per rerun. */
+  readonly runs: number;
+  /**
+   * How many times the result this client rebuilt from the worker's edits was found not to be the
+   * worker's (a delivery missed or seen twice, or a digest that differs) and was made again. Always
+   * 0 when the query reruns in the client, which reads every result whole.
+   */
+  readonly repairs: number;
+  /** The changes, as they are delivered after the iteration starts. Ending a loop ends only that loop. */
+  [Symbol.asyncIterator](): AsyncIterator<LiveEvent<T>>;
+  /** One batch per delivery of changes, with the txids it covers. */
+  batches(): AsyncIterable<LiveBatch<T>>;
+  /**
+   * Resolves once the result reflects every transaction committed before the call: each one that
+   * changed it is in `data`, and was delivered.
+   */
+  sync(options?: SyncOptions): Promise<void>;
+  /**
+   * Resolves once the result reflects the transaction `txid`, as `pg_current_xact_id()::text`
+   * prints it: at once if a delivery named it, else once it has committed and the result has
+   * caught up with it. Rejects if it rolls back.
+   */
+  awaitTxId(txid: string | bigint, options?: SyncOptions): Promise<void>;
+  /** Ends every reader and the live query. */
+  close(): Promise<void>;
+}
+
+/** The live query behind the handle `watch()` gives: the methods its subscription calls are not the handle's. */
+class LiveHandle<T> implements LiveQuery<T> {
   readonly #manager: LiveManager;
   readonly #options: WatchOptions<T>;
   readonly #sub: Subscription<T>;
@@ -201,54 +237,35 @@ export class LiveQuery<T> implements AsyncIterable<LiveEvent<T>> {
     return this.#sub.status;
   }
 
-  /** The first result, frozen: never mutated, whatever changes after it. */
   get initialData(): Readonly<T> {
     return this.#initial as T;
   }
 
-  /** The result now: the first, then kept current by every change delivered (a list is changed in place). */
   get data(): T {
     return this.#data as T;
   }
 
-  /** How many times the statement has run: once for the first result, then once per rerun. */
   get runs(): number {
     return this.#sub.runs;
   }
 
-  /**
-   * How many times the result this client rebuilt from the worker's edits was found not to be the
-   * worker's (a delivery missed or seen twice, or a digest that differs) and was made again. Always
-   * 0 when the query reruns in the client, which reads every result whole.
-   */
   get repairs(): number {
     return this.#sub.repairs;
   }
 
-  /** The changes, as they are delivered after the iteration starts. Ending a loop ends only that loop. */
   [Symbol.asyncIterator](): AsyncIterator<LiveEvent<T>> {
     return this.#iterate("events");
   }
-  /** One batch per delivery of changes, with the txids it covers. */
   batches(): AsyncIterable<LiveBatch<T>> {
     return { [Symbol.asyncIterator]: () => this.#iterate("batches") as AsyncIterator<LiveBatch<T>> };
   }
 
-  /**
-   * Resolves once the result reflects every transaction committed before the call: each one that
-   * changed it is in `data`, and was delivered.
-   */
   sync(options: SyncOptions = {}): Promise<void> {
     if (this.#error !== undefined) return Promise.reject(this.#error);
     if (this.#closed) return Promise.reject(new LiveError("The live query is closed"));
     return this.#manager.sync(this.#sub, options.timeout ?? SYNC_TIMEOUT_MS);
   }
 
-  /**
-   * Resolves once the result reflects the transaction `txid`, as `pg_current_xact_id()::text`
-   * prints it: at once if a delivery named it, else once it has committed and the result has
-   * caught up with it. Rejects if it rolls back.
-   */
   awaitTxId(txid: string | bigint, options: SyncOptions = {}): Promise<void> {
     if (this.#error !== undefined) return Promise.reject(this.#error);
     if (this.#closed) return Promise.reject(new LiveError("The live query is closed"));
@@ -355,7 +372,6 @@ export class LiveQuery<T> implements AsyncIterable<LiveEvent<T>> {
     this.#consumers.clear();
   }
 
-  /** Ends every reader and the subscription. */
   async close(): Promise<void> {
     if (this.#closed) return;
     this.#closed = true;
@@ -399,7 +415,7 @@ class Subscription<T> {
   readonly id: number;
   readonly statement: Statement<T>;
   readonly options: LiveQueryOptions<T>;
-  readonly query: LiveQuery<T>;
+  readonly query: LiveHandle<T>;
   status: LiveStatus = "connecting";
   started = false;
   closed = false;
@@ -424,7 +440,7 @@ class Subscription<T> {
   /** How many times its result was found not to be the worker's, and made again. */
   repairs = 0;
 
-  constructor(id: number, statement: Statement<T>, options: LiveQueryOptions<T>, query: LiveQuery<T>) {
+  constructor(id: number, statement: Statement<T>, options: LiveQueryOptions<T>, query: LiveHandle<T>) {
     this.id = id;
     this.statement = statement;
     this.options = options;
@@ -508,7 +524,7 @@ export class LiveManager {
 
   /** A live query of `statement`, once its first result is in. */
   subscribe<T>(statement: Statement<T>, options: WatchOptions<T>): Promise<LiveQuery<T>> {
-    return new LiveQuery(this, statement, options).ready;
+    return new LiveHandle(this, statement, options).ready;
   }
 
   /** Ends a live query with an error. */
@@ -586,7 +602,7 @@ export class LiveManager {
     }
   }
 
-  open<T>(statement: Statement<T>, options: LiveQueryOptions<T>, query: LiveQuery<T>): Subscription<T> {
+  open<T>(statement: Statement<T>, options: LiveQueryOptions<T>, query: LiveHandle<T>): Subscription<T> {
     const sub = new Subscription(this.#nextId++, statement, options, query);
     this.#subs.set(sub.id, sub);
     void this.#mode().then(
