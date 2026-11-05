@@ -14,11 +14,16 @@
 #include "postgres.h"
 
 #include "access/xlog.h"
+#include "catalog/pg_control.h"
+#include "common/cryptohash.h"
+#include "common/hmac.h"
+#include "common/sha2.h"
 #include "fmgr.h"
 #include "lib/stringinfo.h"
 #include "miscadmin.h"
 #include "replication/message.h"
 #include "utils/builtins.h"
+#include "utils/resowner.h"
 
 #include "utils/guc.h"
 
@@ -45,19 +50,56 @@ _PG_init(void)
 	kyber_worker_init();
 }
 
+/*
+ * A message's HMAC-SHA256 in hex, keyed by the cluster's secret nonce, which no SQL function shows.
+ * Any role can write a logical decoding message of any prefix (pg_logical_emit_message is open to
+ * PUBLIC), so a message's words alone say nothing of who wrote it: without this, any role could
+ * register or drop read sets on another role's slot under whatever role it named. The nonce is in
+ * shared memory in every process, and the decoding callback may run with no resource owner, which
+ * OpenSSL's HMAC needs.
+ */
+void
+kyber_message_mac(const char *message, size_t len, char *hex)
+{
+	uint8		mac[PG_SHA256_DIGEST_LENGTH];
+	ResourceOwner saved = CurrentResourceOwner;
+	ResourceOwner owner = saved ? NULL : ResourceOwnerCreate(NULL, "kyber message");
+	pg_hmac_ctx *ctx;
+
+	if (owner)
+		CurrentResourceOwner = owner;
+	ctx = pg_hmac_create(PG_SHA256);
+	if (ctx == NULL ||
+		pg_hmac_init(ctx, (const uint8 *) GetMockAuthenticationNonce(), MOCK_AUTH_NONCE_LEN) < 0 ||
+		pg_hmac_update(ctx, (const uint8 *) message, len) < 0 ||
+		pg_hmac_final(ctx, mac, sizeof(mac)) < 0)
+		elog(ERROR, "kyber: could not sign a message");
+	pg_hmac_free(ctx);
+	CurrentResourceOwner = saved;
+	if (owner)
+		ResourceOwnerDelete(owner);
+	hex[hex_encode((const char *) mac, sizeof(mac), hex)] = '\0';
+}
+
 static void
 emit(text *slot, text *sub, const char *op, const char *body, size_t len)
 {
 	StringInfoData msg;
+	char		mac[KYBER_MESSAGE_MAC_SIZE + 1];
 
 	if (!XLogLogicalInfoActive())
 		ereport(ERROR,
 				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
 				 errmsg("live queries need wal_level = logical")));
 	initStringInfo(&msg);
+	/* Room for the MAC, which covers what follows it. */
+	appendStringInfoSpaces(&msg, KYBER_MESSAGE_MAC_SIZE);
+	appendStringInfoChar(&msg, '\n');
 	/* The login role, which a SET ROLE to a subscriber does not change. */
 	appendStringInfo(&msg, "%s\n%u\n%s\n%s\n", text_to_cstring(slot), GetSessionUserId(), op, text_to_cstring(sub));
 	appendBinaryStringInfo(&msg, body, len);
+	kyber_message_mac(msg.data + KYBER_MESSAGE_MAC_SIZE + 1, msg.len - KYBER_MESSAGE_MAC_SIZE - 1, mac);
+	memcpy(msg.data, mac, KYBER_MESSAGE_MAC_SIZE);
 #if PG_VERSION_NUM >= 170000
 	LogLogicalMessage(KYBER_MESSAGE_PREFIX, msg.data, msg.len, false, true);
 #else

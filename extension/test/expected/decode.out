@@ -228,6 +228,75 @@ SELECT regexp_replace(data, '^H [0-9]+ [0-9A-F]+/[0-9A-F]+ ', 'H ') FROM pg_logi
  H 13
 (1 row)
 
+-- Any role can write a logical decoding message with kyber's prefix, naming any role, and it is
+-- ignored unless kyber wrote it: here one that would crash the server if it were read.
+CREATE ROLE kyber_plain;
+SELECT oid AS me FROM pg_roles WHERE rolname = current_user \gset
+SET ROLE kyber_plain;
+SELECT 'emitted' FROM pg_logical_emit_message(false, 'kyber', repeat('0', 64) || E'\nkyber_regress2\n' || :me || E'\nset\n20\nR 1 K 1:23\nI 18446744073709551615\nx\n');
+ ?column? 
+----------
+ emitted
+(1 row)
+
+RESET ROLE;
+SELECT 'emitted' FROM pg_logical_emit_message(false, 'kyber', E'kyber_regress2\n' || :me || E'\nset\n20\nR 1 K 1:23\nI 18446744073709551615\nx\n');
+ ?column? 
+----------
+ emitted
+(1 row)
+
+SELECT data FROM pg_logical_slot_get_changes('kyber_regress2', NULL, NULL);
+ data 
+------
+(0 rows)
+
+DROP ROLE kyber_plain;
+-- kyber.watch() takes any text: a length past the end is reported, and the read set watches everything.
+SELECT kyber.watch('kyber_regress2', '21', E'R 1 K 1:23\nI 18446744073709551615\nx\n');
+ watch 
+-------
+ 
+(1 row)
+
+SELECT kyber.watch('kyber_regress2', '22', E'R 1 C\nG\nT 1 23 65 0 23 v 18446744073709551615\nx\n');
+ watch 
+-------
+ 
+(1 row)
+
+SELECT kyber.watch('kyber_regress2', '23', E'R 1 C\nG\nT 1 23 65 0 23 z 1\nx\n');
+ watch 
+-------
+ 
+(1 row)
+
+SELECT data FROM pg_logical_slot_get_changes('kyber_regress2', NULL, NULL);
+                               data                               
+------------------------------------------------------------------
+ X 21 the read set is malformed: a key runs past the end
+ X 22 the read set is malformed: a term's value runs past the end
+ X 23 the read set is malformed: a term's kind is unknown
+(3 rows)
+
+SELECT kyber.unwatch('kyber_regress2', '21');
+ unwatch 
+---------
+ 
+(1 row)
+
+SELECT kyber.unwatch('kyber_regress2', '22');
+ unwatch 
+---------
+ 
+(1 row)
+
+SELECT kyber.unwatch('kyber_regress2', '23');
+ unwatch 
+---------
+ 
+(1 row)
+
 SELECT pg_drop_replication_slot('kyber_regress2');
  pg_drop_replication_slot 
 --------------------------

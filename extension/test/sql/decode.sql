@@ -100,4 +100,25 @@ INSERT INTO late VALUES (1);
 SELECT kyber.watch('kyber_regress2', '13', 'S ' || (:'before'::bigint + 1)::text || ' ' || (:'before'::bigint + 1)::text || E'\nR ' || 'late'::regclass::oid || E' C\n');
 SELECT kyber.watch('kyber_regress2', '14', 'S ' || (:'before'::bigint + 2)::text || ' ' || (:'before'::bigint + 2)::text || E'\nR ' || 'late'::regclass::oid || E' C\n');
 SELECT regexp_replace(data, '^H [0-9]+ [0-9A-F]+/[0-9A-F]+ ', 'H ') FROM pg_logical_slot_get_changes('kyber_regress2', NULL, NULL);
+
+-- Any role can write a logical decoding message with kyber's prefix, naming any role, and it is
+-- ignored unless kyber wrote it: here one that would crash the server if it were read.
+CREATE ROLE kyber_plain;
+SELECT oid AS me FROM pg_roles WHERE rolname = current_user \gset
+SET ROLE kyber_plain;
+SELECT 'emitted' FROM pg_logical_emit_message(false, 'kyber', repeat('0', 64) || E'\nkyber_regress2\n' || :me || E'\nset\n20\nR 1 K 1:23\nI 18446744073709551615\nx\n');
+RESET ROLE;
+SELECT 'emitted' FROM pg_logical_emit_message(false, 'kyber', E'kyber_regress2\n' || :me || E'\nset\n20\nR 1 K 1:23\nI 18446744073709551615\nx\n');
+SELECT data FROM pg_logical_slot_get_changes('kyber_regress2', NULL, NULL);
+DROP ROLE kyber_plain;
+
+-- kyber.watch() takes any text: a length past the end is reported, and the read set watches everything.
+SELECT kyber.watch('kyber_regress2', '21', E'R 1 K 1:23\nI 18446744073709551615\nx\n');
+SELECT kyber.watch('kyber_regress2', '22', E'R 1 C\nG\nT 1 23 65 0 23 v 18446744073709551615\nx\n');
+SELECT kyber.watch('kyber_regress2', '23', E'R 1 C\nG\nT 1 23 65 0 23 z 1\nx\n');
+SELECT data FROM pg_logical_slot_get_changes('kyber_regress2', NULL, NULL);
+SELECT kyber.unwatch('kyber_regress2', '21');
+SELECT kyber.unwatch('kyber_regress2', '22');
+SELECT kyber.unwatch('kyber_regress2', '23');
+
 SELECT pg_drop_replication_slot('kyber_regress2');

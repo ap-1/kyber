@@ -22,6 +22,9 @@
 /* The prefix of every logical decoding message kyber writes. */
 #define KYBER_MESSAGE_PREFIX "kyber"
 
+/* A message's first line: its HMAC-SHA256, in hex, over everything after that line. */
+#define KYBER_MESSAGE_MAC_SIZE 64
+
 /* The longest row key, its columns' binary forms in hex: a longer one watches the table whole. */
 #define KYBER_KEY_SIZE 320
 
@@ -46,6 +49,7 @@
 
 /* kyber.c */
 extern int kyber_max_result_rows;
+extern void kyber_message_mac(const char *message, size_t len, char *hex);
 
 /* observer.c */
 extern void kyber_observer_init(void);

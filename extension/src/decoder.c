@@ -612,7 +612,7 @@ read_value(const char **p, const char *end, size_t len)
 {
 	char	   *out;
 
-	if (*p + len > end)
+	if (len > (size_t) (end - *p))
 		return NULL;
 	out = palloc(len + 1);
 	memcpy(out, *p, len);
@@ -847,6 +847,8 @@ parse_readset(DSub *sub, Snap *snap, const char *p, const char *end)
 					t->hex = read_value(&p, end, len);
 					if (t->hex == NULL)
 						return "a term's value runs past the end";
+					if (t->kind != 'v' && t->kind != 'a' && t->kind != 'n' && t->kind != 'm')
+						return "a term's kind is unknown";
 					if ((t->kind == 'v' || t->kind == 'a') && !is_hex(t->hex))
 						return "a term's value is not hex";
 					terms = lappend(terms, t);
@@ -935,18 +937,28 @@ report_recent(LogicalDecodingContext *ctx, State *st, DSub *sub, Snap *snap)
 	}
 }
 
-/* The message's header: `<slot>\n<role>\n<op>\n<sub>\n`, then the read set. */
+/* The message's header: its MAC, then `<slot>\n<role>\n<op>\n<sub>\n`, then the read set. */
 static void
 apply_message(LogicalDecodingContext *ctx, State *st, const char *message, Size size)
 {
-	const char *p = message;
+	const char *p = message + KYBER_MESSAGE_MAC_SIZE + 1;
 	const char *end = message + size;
+	char		mac[KYBER_MESSAGE_MAC_SIZE + 1];
 	char		slot[NAMEDATALEN + 1];
 	char		role[32];
 	char		op[16];
 	char		subtext[32];
 	int64		id;
 
+	/* Only kyber's own functions sign a message: another's says nothing, whatever role it names. */
+	if (size <= KYBER_MESSAGE_MAC_SIZE)
+		return;
+	kyber_message_mac(p, end - p, mac);
+	if (memcmp(message, mac, KYBER_MESSAGE_MAC_SIZE) != 0)
+	{
+		elog(DEBUG1, "kyber: ignored a message that kyber did not write");
+		return;
+	}
 	next_line(&p, end, slot, sizeof(slot));
 	if (strcmp(slot, st->slot) != 0)
 		return;
