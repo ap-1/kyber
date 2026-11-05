@@ -2785,8 +2785,24 @@ delta_settle_suspects(XLogRecPtr decoded)
 static void
 delta_register(LiveQuery *q, LiveResult *result)
 {
-	bool		on = result->keys != NULL && kyber_decoder_delta(dctx, q->id, kyber_delta_relid(q->kept->delta));
+	bool		on = result->keys != NULL;
 
+	/* A row whose key the result does not show: its read set's scans returned it, and that one alone. */
+	if (on && result->nrows == 1 && kyber_delta_hidden_key(q->kept->delta))
+	{
+		const char *key = kyber_decoder_sole_key(dctx, q->id);
+
+		if (key)
+		{
+			MemoryContext old = MemoryContextSwitchTo(GetMemoryChunkContext(result->keys));
+
+			result->keys[0] = pstrdup(key);
+			MemoryContextSwitchTo(old);
+		}
+		else
+			on = false;
+	}
+	on = on && kyber_decoder_delta(dctx, q->id, kyber_delta_relid(q->kept->delta));
 	if (!on)
 	{
 		result->keys = NULL;

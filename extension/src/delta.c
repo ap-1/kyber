@@ -13,7 +13,8 @@
  * - its WHERE calls only built-in immutable functions that cannot fail on a value (leakproof, or
  *   named below), so that it gives the same answer whatever order a plan tests it in; its targets
  *   are columns, or built-in immutable expressions;
- * - its replica identity columns are among its targets, so that a change finds its row; and
+ * - its replica identity columns are among its targets, so that a change finds its row, or it has
+ *   at most one row, whose key its read set says; and
  * - its order is total, its ORDER BY taking in those columns, or it has at most one row, a unique
  *   index pinned by equalities in its WHERE.
  *
@@ -87,6 +88,7 @@ struct DeltaPlan
 	bool	   *nullsfirst;
 	bool		single;			/* at most one row, by a unique index its WHERE pins */
 	Expr	   *limit;			/* its LIMIT, planned; NULL for none */
+	bool		hidden_key;		/* its one row's key is not among its targets: its read set says it */
 	Bitmapset  *needed;			/* the table's columns its WHERE and targets read */
 	bool		uses_params;
 };
@@ -556,16 +558,20 @@ classify(DeltaPlan *p, Query *q, RangeTblEntry *rte, Relation rel)
 		p->keytypes[i] = TupleDescAttr(RelationGetDescr(rel), p->keyatts[i] - 1)->atttypid;
 	}
 	index_close(index, AccessShareLock);
+	p->single = pinned_unique(p, rel);
 	for (i = 0; i < p->nkeys; i++)
 	{
 		Oid			send;
 		bool		varlena;
 
 		if (p->keycols[i] < 0)
-			return false;
+		{
+			if (!p->single)
+				return false;
+			p->hidden_key = true;
+		}
 		getTypeBinaryOutputInfo(p->keytypes[i], &send, &varlena);
 	}
-	p->single = pinned_unique(p, rel);
 	if (q->limitCount != NULL)
 	{
 		p->limit = expression_planner((Expr *) q->limitCount);
@@ -663,6 +669,12 @@ kyber_delta_gen(DeltaPlan *plan)
 	return plan->gen;
 }
 
+bool
+kyber_delta_hidden_key(DeltaPlan *plan)
+{
+	return plan->hidden_key;
+}
+
 /* Whether a decoded tuple has the shape of the table this plan was made for. */
 bool
 kyber_delta_desc_ok(DeltaPlan *plan, TupleDesc desc)
@@ -735,12 +747,14 @@ kyber_delta_seed(DeltaPlan *p, SPITupleTable *table, int nrows, char ***keys_out
 		getTypeBinaryOutputInfo(p->keytypes[k], &fn, &varlena);
 		fmgr_info(fn, &send[k]);
 	}
+	if (p->hidden_key && nrows > 1)
+		return false;
 	for (i = 0; i < nrows; i++)
 	{
 		HeapTuple	tuple = table->vals[i];
 
 		resetStringInfo(&key);
-		for (k = 0; k < p->nkeys; k++)
+		for (k = 0; k < p->nkeys && !p->hidden_key; k++)
 		{
 			bool		isnull;
 			Datum		d = SPI_getbinval(tuple, table->tupdesc, p->keycols[k] + 1, &isnull);

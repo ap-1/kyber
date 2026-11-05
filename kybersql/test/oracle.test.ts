@@ -185,7 +185,7 @@ if (rounds && modes.includes("server"))
     });
 
     test(`${rounds} rounds, every delivered state a real query's`, { timeout: 1_800_000 }, async (t) => {
-      const statements: { table: string; text: string; params?: unknown[] }[] = [
+      const statements: { table: string; text: string; params?: unknown[]; as?: { settings: Record<string, string> } }[] = [
         { table: "items", text: "select * from {} where id = 7" },
         { table: "items", text: "select id, owner, rank, title, at, flag from {} where id = $1", params: [8] },
         { table: "items", text: "select id, owner, rank from {} where owner = $1 order by rank, id", params: [3] },
@@ -194,6 +194,8 @@ if (rounds && modes.includes("server"))
         { table: "items", text: "select id, upper(title) as loud, rank + 1 as next, coalesce(rank, -1) as r from {} where owner = 4 order by r desc, id" },
         { table: "items", text: "select id, at from {} where at >= '2026-02-01 00:00:00+00' and at < '2026-03-15 00:00:00+00' and rank is not null order by at, id" },
         { table: "items", text: "select id, owner, big from {} where owner = 5 order by id" },
+        // By its index: a sequential scan says nothing of which row it returned, and this result does not show its key.
+        { table: "items", text: "select owner, rank, title from {} where id = 21", as: { settings: { enable_seqscan: "off" } } },
         { table: "items", text: "select id, rank, title from {} where owner = $1 order by rank desc nulls last, id limit 3", params: [6] },
         { table: "items", text: "select id, at, flag from {} order by at desc, id limit 5" },
         { table: "items", text: "select id, title from {} where flag order by title, id desc limit $1", params: [4] },
@@ -203,7 +205,7 @@ if (rounds && modes.includes("server"))
       ];
       const on = (s: { text: string; table: string }) => s.text.replaceAll("{}", s.table);
       const before = JSON.parse(((await sql.unsafe<{ s: string }[]>("select kyber.server() as s")) as [{ s: string }])[0].s);
-      const lives = await Promise.all(statements.map((s) => sql.unsafe<Record<string, unknown>[]>(on(s), (s.params ?? []) as never).watch()));
+      const lives = await Promise.all(statements.map((s) => sql.unsafe<Record<string, unknown>[]>(on(s), (s.params ?? []) as never).watch(s.as ? { as: s.as } : {})));
       const readers = lives.map((l) => new Reader(l));
       await Promise.all(lives.map((l) => l.sync()));
       const server = async () => JSON.parse(((await sql.unsafe<{ s: string }[]>("select kyber.server() as s")) as [{ s: string }])[0].s) as { reruns: number; deltas: number; delta_queries: number };

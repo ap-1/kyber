@@ -94,6 +94,7 @@ describe("the delta path", { skip: skip || (modes.includes("server") ? false : "
     const on: [string, unknown[]][] = [
       [`select * from ${p} where id = $1`, [5]],
       [`select id, title from ${p} where email = $1`, ["x"]],
+      [`select title, n from ${p} where id = $1`, [6]],
       [`select id, title, n from ${p} where owner = $1 order by id`, [1]],
       [`select id, title from ${p} where owner = $1 order by id desc`, [1]],
       [`select id, title from ${p} where owner = any($1::int[]) order by title, id`, [[1, 2]]],
@@ -153,6 +154,22 @@ describe("the delta path", { skip: skip || (modes.includes("server") ? false : "
       await same(live, text, [...params], () => sql.unsafe(`delete from ${t} where id = 5`), delta, "deleted");
       assert.equal(live.data.length, 0);
       await same(live, text, [...params], () => sql.unsafe(`insert into ${t} (id, owner, title, email) values (5, 1, 'back', 'a@x')`), delta, "back");
+      assert.equal(live.data.length, 1);
+      await live.close();
+    }
+  });
+
+  test("one row whose key the result does not show: its read set says it", async () => {
+    const t = await table(", email text unique");
+    await sql.unsafe(`update ${t} set email = 'b@x' where id = 34`);
+    for (const [text, params] of [[`select title, n from ${t} where id = $1`, [34]], [`select title, n, email from ${t} where email = $1`, ["b@x"]]] as const) {
+      const live = await sql.unsafe<Record<string, unknown>[]>(text, params as never).watch();
+      assert.equal(live.data.length, 1);
+      await same(live, text, [...params], () => sql.unsafe(`update ${t} set title = 'changed' || n, n = n + 1 where id = 34`), delta, "changed");
+      await same(live, text, [...params], () => sql.unsafe(`update ${t} set title = 'nearby' where id = 35`), { reruns: 0, deltas: 0 }, "another row");
+      await same(live, text, [...params], () => sql.unsafe(`delete from ${t} where id = 34`), delta, "gone");
+      assert.equal(live.data.length, 0);
+      await same(live, text, [...params], () => sql.unsafe(`insert into ${t} (id, owner, title, email) values (34, 34, 'back', 'b@x')`), delta, "back");
       assert.equal(live.data.length, 1);
       await live.close();
     }

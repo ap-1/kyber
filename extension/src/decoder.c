@@ -1089,6 +1089,20 @@ kyber_decoder_delta(LogicalDecodingContext *ctx, int64 id, Oid relid)
 	return true;
 }
 
+/* The key of the one row a read set's scans returned; NULL when they returned another number, or say nothing of keys. */
+const char *
+kyber_decoder_sole_key(LogicalDecodingContext *ctx, int64 id)
+{
+	State	   *st = ctx->output_plugin_private;
+	SubEntry   *e = hash_search(st->subs, &id, HASH_FIND, NULL);
+	DRel	   *rel;
+
+	if (e == NULL || e->sub->all || list_length(e->sub->rels) != 1)
+		return NULL;
+	rel = linitial(e->sub->rels);
+	return !rel->coarse && rel->keyed && rel->nkeys == 1 ? rel->keys[0] : NULL;
+}
+
 /* A key a query on the delta path no longer holds a row of: a later change to it reaches it no more. */
 void
 kyber_decoder_drop_key(LogicalDecodingContext *ctx, int64 id, const char *key)

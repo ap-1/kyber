@@ -67,6 +67,7 @@ struct LogicalDecodingContext;
 extern void kyber_decoder_set(struct LogicalDecodingContext *ctx, int64 id, const char *readset, Size size);
 extern void kyber_decoder_drop(struct LogicalDecodingContext *ctx, int64 id);
 extern bool kyber_decoder_delta(struct LogicalDecodingContext *ctx, int64 id, Oid relid);
+extern const char *kyber_decoder_sole_key(struct LogicalDecodingContext *ctx, int64 id);
 extern void kyber_decoder_drop_key(struct LogicalDecodingContext *ctx, int64 id, const char *key);
 
 /* worker.c */
@@ -118,6 +119,7 @@ extern void kyber_delta_free(DeltaPlan *plan);
 extern Oid kyber_delta_relid(DeltaPlan *plan);
 extern bool kyber_delta_desc_ok(DeltaPlan *plan, TupleDesc desc);
 extern uint64 kyber_delta_gen(DeltaPlan *plan);
+extern bool kyber_delta_hidden_key(DeltaPlan *plan);
 extern bool kyber_delta_seed(DeltaPlan *plan, SPITupleTable *table, int nrows, char ***keys, Datum **sort, bool **sortnull);
 extern void kyber_delta_copy_seed(DeltaPlan *plan, int nrows, char **keys, Datum *sort, bool *sortnull, char ***keys_out, Datum **sort_out, bool **sortnull_out);
 extern void kyber_delta_working_copy(DeltaPlan *plan, DeltaRows *from, int extra, DeltaRows *to);
