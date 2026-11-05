@@ -32,6 +32,25 @@ Each result is compared with the last by row content, a repeated row by its occu
 
 The worker decodes and also writes (the outbox, and its requests), and creating a decoding context flags the process as one that decodes (`PROC_IN_LOGICAL_DECODING`), which leaves it out of every other backend's snapshot. A backend that read a row the worker was still writing would take it for one of an aborted transaction and mark it so, and the row would be lost, to the worker too. So the worker clears the flag once, and decodes without it, as the SQL functions that decode do: it holds no xid and no xmin while it decodes. The oracle found this: under concurrent writers, about one run in ten lost a batch of results.
 
+## What the worker holds
+
+The worker is one process per database, and a worker the OOM killer takes restarts the whole server, so its memory has a limit of its own. Between runs it holds, for each live query, a hash per row (16 bytes), its read set, and its statement and parameters; for each statement a kept plan; and for itself the catalog caches and the decoding state. `kyber.max_worker_memory` (64 MB by default, 0 for no limit) bounds the sum, per database's worker. `kyber.server()` shows it: `memory` is what the worker's memory contexts hold, the allocator's free space in their blocks included, and `max_memory` the limit, both in bytes. Only a superuser may change the setting, in the server's configuration, where a reload reaches a running worker, or with `ALTER DATABASE … SET`, which takes effect when the worker next starts.
+
+Past the limit a new subscription is refused without running, with the reason. What a query will cost is only known once it has run, so a query that grows past the limit, at its first run or any later one, is told the same way and ends, and what it held goes with it: the others never notice. A query that does not grow runs on, even when the setting was lowered under it. Both errors name the setting, with SQLSTATE 53400.
+
+A query's own memory is counted at each run; everything else by a walk of every memory context, once a second and whenever the queries have grown by a thirty-second of the limit. It costs 1.3 ms at 20,000 queries and lands within about 1% of the limit under a burst of subscriptions. Two things are outside the limit, each bounded by its own setting: the decoding of a transaction (`logical_decoding_work_mem`, shown as `decoding`), since a large transaction no query read must not end a query that grows; and one run in progress, which holds its rows' text, up to `kyber.max_result_bytes`, and the bodies it writes, at most about four times that. A batch holds one run's text at a time.
+
+Measured on Postgres 18.6 on an M1 Max, `select id, pad from d where owner = $1 order by id` over rows of about 100 bytes (`10,000` reads `id > $1`, whose read set has no index entries), bytes per live query from the worker's contexts, with the count the default limit holds:
+
+| Rows in each result | Before (text kept) | Now | Live queries in 64 MB |
+| --- | --- | --- | --- |
+| 1 | 7.0 KB | 6.8 KB | 9,400 |
+| 20 | 16.2 KB | 13.1 KB | 5,100 |
+| 100 | 44.3 KB | 28.6 KB (21.7 KB as the index's buckets fill) | 2,400 |
+| 10,000 | 1,890 KB | 516 KB | 125 |
+
+That is the limit's reasoning: on an instance with 1 GB of RAM, shared buffers of 128 to 256 MB and a few dozen backends, a worker at 64 MB of contexts has an RSS of 95 to 140 MB, a tenth of the machine, and holds thousands of the small lists a live query usually is. A larger instance raises it. What is left per row is mostly the read set's: about 32 bytes per row key, and about 270 bytes more per row where the keys are indexed.
+
 ## Checking the stream
 
 Inside the server, a client holds each result as the worker's edits built it, so a body it lost, saw twice or applied wrongly would leave it wrong, silently, until the next whole result. Two checks catch it. Every body of a subscription carries its delivery number, 1 for its first whole result and one more each time, and the client expects the next. Every result body also carries the result's digest as the worker holds it: the row count, the XOR of every row's 64-bit hash (FNV-1a over each value's length and UTF-8 bytes, NULL its own marker, the same in C and in TypeScript), and the hashes of the first and last rows. The client keeps the XOR as it applies the edits, hashing only the rows that come and go, and the first and last; the worker hashes each row as it writes it. A gap, a repeat or a digest that differs makes the client drop that subscription and subscribe again: the new whole result is delivered as a resync, its events those that turn what the client delivered last into it, and the live query counts it in `repairs`. What the digest does not see: rows exchanged between positions that are neither the first nor the last, with nothing else wrong, and alterations whose hashes cancel in the XOR, a chance of 2^-64 when nothing chooses them to. It checks the delivery end to end and decides nothing: which rows changed is the worker's keyed hash's decision, and a pair of rows crafted to collide under FNV-1a is delivered as the change it is.

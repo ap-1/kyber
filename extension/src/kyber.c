@@ -36,6 +36,9 @@ int			kyber_max_result_rows = 10000;
 /* The most bytes of JSON text a live query's rows may take inside the server; 0 for no limit. */
 int			kyber_max_result_bytes = 8 * 1024 * 1024;
 
+/* The most memory, in kB, one database's worker may hold in live queries; 0 for no limit. Its default is for the smallest instance a host runs, with 1 GB of RAM. */
+int			kyber_max_worker_memory = 64 * 1024;
+
 void
 _PG_init(void)
 {
@@ -49,6 +52,11 @@ _PG_init(void)
 							"The most bytes of JSON text a live query's rows may take inside the server; 0 for no limit.",
 							"A subscription keeps the limit in force when it subscribed; a larger result ends it with an error.",
 							&kyber_max_result_bytes, 8 * 1024 * 1024, 0, PG_INT32_MAX, PGC_SUSET, GUC_UNIT_BYTE, NULL, NULL, NULL);
+	/* Superuser-only, and read by the worker alone: from the server's configuration, at each reload, and from ALTER DATABASE … SET, when the worker starts. */
+	DefineCustomIntVariable("kyber.max_worker_memory",
+							"The most memory one database's worker may hold in live queries; 0 for no limit.",
+							"Past it, a new subscription is refused, and a query whose result grows past it ends, each with an error naming this setting.",
+							&kyber_max_worker_memory, 64 * 1024, 0, PG_INT32_MAX, PGC_SUSET, GUC_UNIT_KB, NULL, NULL, NULL);
 	kyber_observer_init();
 	kyber_worker_init();
 }

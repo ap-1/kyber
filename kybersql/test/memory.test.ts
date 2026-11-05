@@ -173,3 +173,181 @@ describe("the worker keeps a hash per row", { skip: skip || (modes.includes("ser
     }
   });
 });
+
+describe("kyber.max_worker_memory", { skip: skip || (modes.includes("server") ? false : "kyber is not preloaded on the test server") }, () => {
+  // A database of its own, whose worker takes the setting from ALTER DATABASE and holds only these queries.
+  const db = url ? Object.assign(new URL(url), { pathname: "/kyber_test_budget" }).href : "";
+  const admin = new Postgres(url!, { max: 1 });
+  const sql = new Postgres(db, { max: 6, live: { mode: "server" } });
+  const limit = 6 * 1024 * 1024;
+  type State = { worker: number; queries: number; subscriptions: number; memory: number; max_memory: number; decoding: number };
+  const server = async () => JSON.parse(((await sql.unsafe<{ s: string }[]>("select kyber.server() as s")) as [{ s: string }])[0].s) as State;
+  const named = (e: unknown) => e instanceof LiveError && /kyber\.max_worker_memory/.test(e.message);
+  const drop = async () => {
+    await admin.unsafe("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_budget' and backend_type = 'kyber worker'");
+    for (let i = 0; i < 100 && (await admin.unsafe("select 1 from pg_replication_slots where database = 'kyber_test_budget' and active")).length > 0; i++) await sleep(50);
+    await admin.unsafe("drop database if exists kyber_test_budget with (force)");
+  };
+  /** Until the worker holds at most `bytes` by its next walk, once a second. */
+  const heldBelow = async (bytes: number) => {
+    const deadline = Date.now() + 10_000;
+    let state = await server();
+    while (state.memory > bytes && Date.now() < deadline) {
+      await sleep(100);
+      state = await server();
+    }
+    assert.ok(state.memory <= bytes, `the worker holds ${state.memory} bytes, past ${bytes}`);
+    return state;
+  };
+  before(async () => {
+    await drop();
+    await admin.unsafe("create database kyber_test_budget");
+    await admin.unsafe(`alter database kyber_test_budget set kyber.max_worker_memory = '${limit / 1024}kB'`);
+    await sql.unsafe("create extension kyber");
+    await sql.unsafe("create table big (id int primary key, pad text)");
+    await sql.unsafe("insert into big select g, repeat('x', 100) from generate_series(1, 4000) g");
+    await sql.unsafe("create table wide (id int primary key, pad text)");
+    await sql.unsafe("insert into wide select g, repeat(md5(g::text), 64) from generate_series(1, 2000) g");
+    await sql.unsafe("create table grow (id int primary key)");
+    await sql.unsafe("insert into grow values (1)");
+    await sql.unsafe("analyze");
+  });
+  after(async () => {
+    try {
+      await sql.end();
+      await drop();
+    } finally {
+      await admin.end();
+    }
+  });
+
+  test("a worker already past the limit refuses a new subscription without running it", async () => {
+    const full = Object.assign(new URL(url!), { pathname: "/kyber_test_budget_full" }).href;
+    const end = async () => {
+      await admin.unsafe("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_budget_full' and backend_type = 'kyber worker'");
+      for (let i = 0; i < 100 && (await admin.unsafe("select 1 from pg_replication_slots where database = 'kyber_test_budget_full' and active")).length > 0; i++) await sleep(50);
+      await admin.unsafe("drop database if exists kyber_test_budget_full with (force)");
+    };
+    await end();
+    await admin.unsafe("create database kyber_test_budget_full");
+    // Less than a worker holds with no query at all.
+    await admin.unsafe("alter database kyber_test_budget_full set kyber.max_worker_memory = '100kB'");
+    const there = new Postgres(full, { max: 2, live: { mode: "server" } });
+    try {
+      await there.unsafe("create extension kyber");
+      await assert.rejects(there.unsafe("select 1 as x").watch(), (e) => e instanceof LiveError && /takes no new live query/.test(e.message) && named(e));
+      const state = JSON.parse(((await there.unsafe<{ s: string }[]>("select kyber.server() as s")) as [{ s: string }])[0].s) as State & { reruns: number };
+      assert.equal(state.reruns, 0);
+      assert.equal(state.queries, 0);
+    } finally {
+      await there.end();
+      await end();
+    }
+  });
+
+  test("the worker's use and its limit are in kyber.server()", async () => {
+    const live = await sql.unsafe("select id from grow").watch();
+    await live.sync();
+    const state = await server();
+    assert.equal(state.max_memory, limit);
+    assert.ok(state.memory > 0 && state.memory < limit, `${state.memory}`);
+    assert.ok(state.decoding >= 0);
+    await live.close();
+  });
+
+  test("past the limit a new subscription is refused with the reason, and the queries held go on", async () => {
+    const worker = (await server()).worker;
+    const lives: Awaited<ReturnType<typeof open>>[] = [];
+    const open = (i: number) => sql.unsafe<{ id: number; pad: string }[]>("select id, pad from big where id > $1 order by id", [-1 - i]).watch({ key: (r) => r.id });
+    let refused: unknown;
+    for (let i = 0; i < 200 && !refused; i++) {
+      try {
+        lives.push(await open(i));
+      } catch (e) {
+        refused = e;
+      }
+    }
+    assert.ok(named(refused), `refused with: ${refused}`);
+    assert.ok(lives.length >= 3, `${lives.length} live queries fit`);
+    // Refused, and refused again while the worker stays full: never an error of its own, never a silent drop.
+    await assert.rejects(open(1000), named);
+    await sql.unsafe("update big set pad = 'changed' where id = 7");
+    const row = (await sql.unsafe<{ id: number; pad: string }[]>("select id, pad from big where id = 7"))[0]!;
+    for (const live of lives) {
+      await live.sync();
+      assert.deepEqual(live.data.find((r) => r.id === 7), row);
+      assert.equal(live.repairs, 0);
+    }
+    assert.equal((await server()).worker, worker, "the worker lived through it");
+    // What the closed ones held is free again.
+    await Promise.all(lives.splice(0).map((l) => l.close()));
+    await heldBelow(limit / 2);
+    const again = await open(0);
+    assert.equal(again.data.length, 4000);
+    await again.close();
+    await heldBelow(limit / 2);
+    await sql.unsafe("update big set pad = repeat('x', 100) where id = 7");
+  });
+
+  test("a query that grows past the limit is told, and the others are unaffected", async () => {
+    // Its rows' limits lifted, so that the worker's is the one it meets.
+    const free = new Postgres(db, { max: 2, live: { mode: "server" }, connection: { "kyber.max_result_rows": "0", "kyber.max_result_bytes": "0" } });
+    try {
+      const growing = await free.unsafe<{ id: number }[]>("select id from grow order by id").watch();
+      const other = await sql.unsafe<{ id: number; pad: string }[]>("select id, pad from big where id <= 3 order by id").watch({ key: (r) => r.id });
+      await sql.unsafe("insert into grow select generate_series(2, 300000)");
+      await assert.rejects(growing.sync({ timeout: 30_000 }), named);
+      await sql.unsafe("update big set pad = 'still here' where id = 1");
+      await other.sync();
+      assert.equal(other.data[0]!.pad, "still here");
+      assert.equal(other.repairs, 0);
+      await heldBelow(limit);
+      await other.close();
+    } finally {
+      await free.end();
+      await sql.unsafe("delete from grow where id > 1");
+    }
+  });
+
+  test("the limit counts what is held, which is not the rows' text", async () => {
+    await heldBelow(limit / 2);
+    const before = (await server()).memory;
+    // Ten results of 4 MB of text, 40 MB in all, on a worker with a limit of 6 MB.
+    const lives = await Promise.all(Array.from({ length: 10 }, (_, i) => sql.unsafe<{ id: number }[]>("select id, pad from wide where id > $1 order by id", [-1 - i]).watch()));
+    for (const live of lives) assert.equal(live.data.length, 2000);
+    const held = (await server()).memory - before;
+    assert.ok(held < 2 * 1024 * 1024, `ten results hold ${held} bytes`);
+    await Promise.all(lives.map((l) => l.close()));
+  });
+
+  test("a burst of subscriptions stays within a few percent of the limit, the indexes of their read sets counted", async () => {
+    await heldBelow(limit / 2);
+    await sql.unsafe("create table rooms (id int primary key, room int not null)");
+    await sql.unsafe("create index on rooms (room)");
+    await sql.unsafe("insert into rooms select g, g % 3000 from generate_series(1, 60000) g");
+    await sql.unsafe("analyze rooms");
+    const channel = String(5_000_000 + Math.floor(Math.random() * 1_000_000));
+    const [{ id, epoch }] = (await sql.unsafe<{ id: string; epoch: string }[]>("select id::text, epoch::text from kyber.subscribe($1, 'select 1 as x')", [channel])) as [{ id: string; epoch: string }];
+    const ids = await sql.unsafe<{ id: string }[]>("select (kyber.subscribe($1, 'select id from rooms where room = $1::int order by id', array[r::text])).id::text from generate_series(0, 2999) r", [channel]);
+    let after = "0";
+    let bodies = 0;
+    let refused = 0;
+    const deadline = Date.now() + 60_000;
+    while (bodies < 3001 && Date.now() < deadline) {
+      const rows = await sql.unsafe<{ seq: string; sub: string; body: string }[]>("select seq::text, sub::text, left(body, 200) as body from kyber.next($1, $2, 500, $3)", [channel, after, epoch]);
+      for (const r of rows) {
+        after = r.seq;
+        if (r.sub === "0" || r.sub === "-1") continue;
+        bodies++;
+        if (/max_worker_memory/.test(r.body)) refused++;
+      }
+    }
+    assert.equal(bodies, 3001, "every subscription heard back");
+    assert.ok(refused > 0, "the burst is larger than the limit");
+    await sleep(1100);
+    const { memory } = await server();
+    assert.ok(memory <= limit * 1.1, `the worker holds ${memory} bytes after a burst, against a limit of ${limit}`);
+    await sql.unsafe("select kyber.unsubscribe(x::bigint) from unnest($1::text[]) x", [[id, ...ids.map((r) => r.id)]]);
+    await sql.unsafe("drop table rooms");
+  });
+});

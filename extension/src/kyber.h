@@ -47,6 +47,7 @@
 /* kyber.c */
 extern int kyber_max_result_rows;
 extern int kyber_max_result_bytes;
+extern int kyber_max_worker_memory;
 
 /* observer.c */
 extern void kyber_observer_init(void);
@@ -60,6 +61,7 @@ extern char *kyber_capture_refusal(void);
 struct LogicalDecodingContext;
 extern void kyber_decoder_set(struct LogicalDecodingContext *ctx, int64 id, const char *readset, Size size);
 extern void kyber_decoder_drop(struct LogicalDecodingContext *ctx, int64 id);
+extern Size kyber_decoder_bytes(struct LogicalDecodingContext *ctx, int64 id);
 
 /* worker.c */
 extern void kyber_worker_init(void);

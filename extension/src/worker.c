@@ -18,7 +18,7 @@
  *   kyber.subscribe(channel, query, params, settings, as_role) -> (id, epoch)
  *   kyber.unsubscribe(id)
  *   kyber.next(channel, after, wait_ms, epoch, until_lsn) -> setof (seq, sub, body)
- *   kyber.server() -> text            whether the worker can run here, and its state
+ *   kyber.server() -> text            whether the worker can run here, and its state: what it holds against kyber.max_worker_memory among it
  *
  * A body is JSON: the first result of a subscription and any result after its columns changed are
  * `{"cols": [[name, type oid], …], "rows": [[text, …], …], "txids": […]}`; a later one is
@@ -60,6 +60,7 @@
 #include "port/atomics.h"
 #include "portability/instr_time.h"
 #include "postmaster/bgworker.h"
+#include "postmaster/interrupt.h"
 #include "replication/decode.h"
 #include "replication/logical.h"
 #include "replication/slot.h"
@@ -125,6 +126,9 @@ typedef struct KyberDb
 	int32		nqueries;
 	int32		nsubs;
 	uint64		reruns;
+	uint64		memory;			/* what its budget counts, in bytes */
+	uint64		max_memory;		/* the budget, in bytes; 0 for none */
+	uint64		decoding;		/* what the decoding of transactions holds beside it, in bytes */
 } KyberDb;
 
 /* A client's channel, and when it last called: its lease, kept without a lock on any row. */
@@ -225,6 +229,9 @@ claim_slot(KyberDb *db, Oid dboid)
 	db->nqueries = 0;
 	db->nsubs = 0;
 	db->reruns = 0;
+	db->memory = 0;
+	db->max_memory = 0;
+	db->decoding = 0;
 	return db;
 }
 
@@ -722,8 +729,9 @@ kyber_server(PG_FUNCTION_ARGS)
 	initStringInfo(&s);
 	db = find_db(MyDatabaseId, NULL);
 	SpinLockAcquire(&shared->mutex);
-	appendStringInfo(&s, "{\"preloaded\":true,\"worker\":%d,\"epoch\":" UINT64_FORMAT ",\"queries\":%d,\"subscriptions\":%d,\"reruns\":" UINT64_FORMAT ",\"processed\":\"%X/%X\"}",
+	appendStringInfo(&s, "{\"preloaded\":true,\"worker\":%d,\"epoch\":" UINT64_FORMAT ",\"queries\":%d,\"subscriptions\":%d,\"reruns\":" UINT64_FORMAT ",\"memory\":" UINT64_FORMAT ",\"max_memory\":" UINT64_FORMAT ",\"decoding\":" UINT64_FORMAT ",\"processed\":\"%X/%X\"}",
 					 db ? (int) db->pid : 0, db ? db->epoch : 0, db ? db->nqueries : 0, db ? db->nsubs : 0, db ? db->reruns : 0,
+					 db ? db->memory : 0, db ? db->max_memory : 0, db ? db->decoding : 0,
 					 LSN_FORMAT_ARGS(db ? db->processed : InvalidXLogRecPtr));
 	SpinLockRelease(&shared->mutex);
 	PG_RETURN_TEXT_P(cstring_to_text(s.data));
@@ -787,6 +795,7 @@ typedef struct LiveQuery
 	int			max_bytes;		/* kyber.max_result_bytes when it was subscribed; 0 for no limit */
 	MemoryContext cxt;
 	KeptResult *result;			/* the last delivered; NULL before the first */
+	Size		bytes;			/* what it holds, itself and its read set, as last counted */
 	bool		dirty;			/* on the dirty queue: a commit reached it, or a subscription waits for its first result */
 	dlist_node	dirty_node;		/* its place on the dirty queue */
 	bool		dead;
@@ -944,6 +953,59 @@ get_query(int64 id)
 	return e ? e->query : NULL;
 }
 
+/*
+ * The budget, kyber.max_worker_memory: what the worker's memory contexts hold, the allocator's blocks with their free space, as the operator's limit on one database's worker. Each query's own memory is counted as it changes, at the cost of two contexts' sizes per run; everything else (the catalog caches, the subscriptions, the indexes of read sets, generic plans) is counted by a walk of every context, about 1 ms at 20,000 queries, once a second and each time the queries have grown by a thirty-second of the limit, which keeps a burst of subscriptions from passing it by more than a few percent; and between walks a kept plan is added as it is made. The decoding of transactions is left out and shown beside it: logical_decoding_work_mem bounds it, and a large transaction no live query read must not end one that grows.
+ */
+static Size held = 0;			/* every query's bytes */
+static Size rest = 0;			/* every other byte, as of the last walk */
+static Size grown = 0;			/* how much queries grew since the last walk */
+static Size decoding = 0;
+
+static Size
+budget_used(void)
+{
+	return held + rest;
+}
+
+static Size
+budget_limit(void)
+{
+	return (Size) kyber_max_worker_memory * 1024;
+}
+
+/* The walk, with no run or batch in memory: a query refused by it is refused for what lasts. */
+static void
+budget_walk(void)
+{
+	Size		all = MemoryContextMemAllocated(TopMemoryContext, true);
+
+	decoding = dctx ? MemoryContextMemAllocated(dctx->reorder->context, true) : 0;
+	all = all > decoding ? all - decoding : 0;
+	rest = all > held ? all - held : 0;
+	grown = 0;
+}
+
+/* Counts a query's own memory again. Returns how much it grew by. */
+static Size
+budget_charge(LiveQuery *q)
+{
+	Size		now = MemoryContextMemAllocated(q->cxt, true) + kyber_decoder_bytes(dctx, q->id);
+	Size		grew = now > q->bytes ? now - q->bytes : 0;
+
+	held = held - q->bytes + now;
+	q->bytes = now;
+	grown += grew;
+	return grew;
+}
+
+/* The walk, if the queries grew enough for one, at a moment no result is in memory, which would count as lasting until the next. */
+static void
+budget_walk_if_due(void)
+{
+	if (budget_limit() > 0 && grown > budget_limit() / 32)
+		budget_walk();
+}
+
 /* Puts a query on the dirty queue, behind those already there; one already on it keeps its place. */
 static void
 mark_dirty(LiveQuery *q)
@@ -1086,6 +1148,7 @@ drop_query(LiveQuery *q)
 	clear_dirty(q);
 	release_kept(q);
 	kyber_decoder_drop(dctx, q->id);
+	held -= q->bytes;
 	hash_search(queries, &q->id, HASH_REMOVE, NULL);
 	MemoryContextDelete(q->cxt);
 }
@@ -1376,6 +1439,8 @@ find_query(Oid role, int max_rows, int max_bytes, const char *text, int nparams,
 	return q;
 }
 
+static void deliver(Sub *s, const char *body, struct LiveResult *result);
+
 /*
  * The requests clients committed: a new subscription joins the query it shares with others, or
  * starts one, and the query runs again so that its first result is as new as the subscription;
@@ -1387,6 +1452,10 @@ static void
 read_requests(void)
 {
 	uint64		i;
+	SPITupleTable *taken;
+	uint64		ntaken;
+	List	   *refused = NIL;
+	ListCell   *lc;
 
 	SetCurrentStatementStartTimestamp();
 	StartTransactionCommand();
@@ -1394,10 +1463,12 @@ read_requests(void)
 	PushActiveSnapshot(GetTransactionSnapshot());
 	SPI_execute("with taken as (delete from kyber.requests returning id, channel, role, query, params, settings, op, owner, max_rows, max_bytes) "
 				"select * from taken order by op = 'drop'", false, 0);
-	for (i = 0; i < SPI_processed; i++)
+	taken = SPI_tuptable;
+	ntaken = SPI_processed;
+	for (i = 0; i < ntaken; i++)
 	{
-		HeapTuple	tup = SPI_tuptable->vals[i];
-		TupleDesc	desc = SPI_tuptable->tupdesc;
+		HeapTuple	tup = taken->vals[i];
+		TupleDesc	desc = taken->tupdesc;
 		bool		isnull;
 		int64		id = DatumGetInt64(SPI_getbinval(tup, desc, 1, &isnull));
 		char	   *op = SPI_getvalue(tup, desc, 7);
@@ -1410,6 +1481,17 @@ read_requests(void)
 
 			if (s && s->owner == owner)
 				drop_sub(s);
+			continue;
+		}
+		/* Past the budget, a new subscription is refused with the reason: what it would cost cannot be known until it has run. */
+		if (budget_limit() > 0 && budget_used() >= budget_limit())
+		{
+			Sub		   *s = palloc0(sizeof(Sub));
+
+			s->id = id;
+			s->channel = DatumGetInt64(SPI_getbinval(tup, desc, 2, &isnull));
+			s->owner = owner;
+			refused = lappend(refused, s);
 			continue;
 		}
 		{
@@ -1442,11 +1524,26 @@ read_requests(void)
 			MemoryContextSwitchTo(old);
 			mark_dirty(q);
 			((SubEntry *) hash_search(subs, &id, HASH_ENTER, NULL))->sub = s;
+			(void) budget_charge(q);
 		}
+	}
+	foreach(lc, refused)
+	{
+		StringInfoData body;
+		const char *why = psprintf("kyber's worker holds %zu kB of the %d kB kyber.max_worker_memory allows, so it takes no new live query: close some, or raise the setting", budget_used() / 1024, kyber_max_worker_memory);
+
+		initStringInfo(&body);
+		appendStringInfoString(&body, "{\"error\":");
+		escape_json(&body, why);
+		appendStringInfo(&body, ",\"code\":\"%s\"", unpack_sql_state(ERRCODE_CONFIGURATION_LIMIT_EXCEEDED));
+		deliver(lfirst(lc), body.data, NULL);
 	}
 	PopActiveSnapshot();
 	SPI_finish();
 	CommitTransactionCommand();
+	budget_walk_if_due();
+	if (refused != NIL)
+		ConditionVariableBroadcast(&my_db->cv);
 }
 
 static int
@@ -1772,6 +1869,13 @@ rows_receive(TupleTableSlot *slot, DestReceiver *self)
 	return true;
 }
 
+/* The last row's values go with the run: one large value would otherwise stay in memory until the next. */
+static void
+rows_shutdown(DestReceiver *self)
+{
+	MemoryContextReset(((RowsDest *) self)->row);
+}
+
 static void
 rows_noop(DestReceiver *self)
 {
@@ -1801,6 +1905,18 @@ refuse_writes(SPIPlanPtr plan)
 				PreventCommandIfReadOnly(GetCommandTagName(CreateCommandTag((Node *) query)));
 		}
 	}
+}
+
+/* What a kept plan's statement holds, parsed and planned. */
+static Size
+plan_bytes(SPIPlanPtr plan)
+{
+	Size		bytes = 0;
+	ListCell   *lc;
+
+	foreach(lc, SPI_plan_get_plan_sources(plan))
+		bytes += MemoryContextMemAllocated(((CachedPlanSource *) lfirst(lc))->context, true);
+	return bytes;
 }
 
 /*
@@ -1880,6 +1996,8 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 					elog(ERROR, "kyber: could not prepare the query: %s", SPI_result_code_string(SPI_result));
 				SPI_keepplan(plan);
 				k->plan = plan;
+				/* It lasts: counted now, not at the next walk, since a batch can make hundreds. */
+				rest += plan_bytes(plan);
 			}
 			plan = k->plan;
 			types = q->ptypes;
@@ -1931,7 +2049,7 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 			memset(&dest, 0, sizeof(dest));
 			dest.pub.receiveSlot = rows_receive;
 			dest.pub.rStartup = rows_startup;
-			dest.pub.rShutdown = rows_noop;
+			dest.pub.rShutdown = rows_shutdown;
 			dest.pub.rDestroy = rows_noop;
 			/* Any but DestNone, which SPI takes for a discarded result, and DestSPI, which it reads a table of tuples from. */
 			dest.pub.mydest = DestTuplestore;
@@ -2392,6 +2510,23 @@ has_fresh(LiveQuery *q)
 	return false;
 }
 
+/* Ends a query: each of its subscriptions gets the reason, and the batch drops it once it commits. */
+static void
+fail_query(LiveQuery *q, const char *message, int code)
+{
+	StringInfoData body;
+	ListCell   *mc;
+
+	initStringInfo(&body);
+	appendStringInfoString(&body, "{\"error\":");
+	escape_json(&body, message);
+	appendStringInfoString(&body, ",\"code\":");
+	escape_json(&body, unpack_sql_state(code));
+	foreach(mc, q->members)
+		deliver(lfirst(mc), body.data, NULL);
+	q->dead = true;
+}
+
 /*
  * Reruns the dirty queries, oldest first and up to the cap, in one REPEATABLE READ transaction,
  * registers what each read, and writes to each of its subscriptions: the whole result to one that
@@ -2472,6 +2607,7 @@ run_batch(void)
 		ran = true;
 		MemoryContextReset(run);
 		MemoryContextSwitchTo(run);
+		budget_walk_if_due();
 		initStringInfo(&readset);
 		clear_dirty(q);
 		q->pending = InvalidXLogRecPtr;
@@ -2481,21 +2617,12 @@ run_batch(void)
 		reruns++;
 		if (result == NULL)
 		{
-			StringInfoData body;
-
-			initStringInfo(&body);
-			appendStringInfoString(&body, "{\"error\":");
 			/* The run was read-only: a write it tried is the query's, refused as the observer refuses one. */
 			if (error && error->sqlerrcode == ERRCODE_READ_ONLY_SQL_TRANSACTION)
-				escape_json(&body, psprintf("A live query cannot write: %s", error->message ? error->message : "it tried to"));
+				fail_query(q, psprintf("A live query cannot write: %s", error->message ? error->message : "it tried to"), error->sqlerrcode);
 			else
-				escape_json(&body, error && error->message ? error->message : "the query failed");
-			appendStringInfoString(&body, ",\"code\":");
-			escape_json(&body, error ? unpack_sql_state(error->sqlerrcode) : "XX000");
-			foreach(mc, q->members)
-				deliver(lfirst(mc), body.data, NULL);
+				fail_query(q, error && error->message ? error->message : "the query failed", error ? error->sqlerrcode : ERRCODE_INTERNAL_ERROR);
 			wrote = true;
-			q->dead = true;
 			list_free(txids);
 			continue;
 		}
@@ -2519,6 +2646,25 @@ run_batch(void)
 		list_free(txids);
 		txids = shown;
 		kyber_decoder_set(dctx, q->id, readset.data, readset.len);
+
+		/*
+		 * Its read set is counted now, its hashes before they are kept: a query that grew past the budget is the one told, the others untouched, and what it held goes with it. One that did not grow runs on, even if the setting was lowered under it.
+		 */
+		{
+			Size		grew = budget_charge(q);
+			Size		hashes = sizeof(RowHash) * result->nrows;
+			Size		had = q->result ? sizeof(RowHash) * q->result->nrows : 0;
+
+			if (hashes > had)
+				grew += hashes - had;
+			if (budget_limit() > 0 && grew > 0 && budget_used() + hashes - Min(had, hashes) > budget_limit())
+			{
+				fail_query(q, psprintf("the live query would take kyber's worker past kyber.max_worker_memory (%d kB, %zu kB in use): raise the setting, close other live queries, or read fewer rows", kyber_max_worker_memory, budget_used() / 1024), ERRCODE_CONFIGURATION_LIMIT_EXCEEDED);
+				wrote = true;
+				list_free(txids);
+				continue;
+			}
+		}
 
 		columns = q->result == NULL || !same_columns(q->result, result);
 		initStringInfo(&whole);
@@ -2557,7 +2703,10 @@ run_batch(void)
 			}
 		}
 		if (columns || changed)
+		{
 			keep_result(q, result);
+			(void) budget_charge(q);
+		}
 		list_free(txids);
 	}
 	MemoryContextSwitchTo(spi_cxt);
@@ -2573,6 +2722,7 @@ run_batch(void)
 		if (((LiveQuery *) lfirst(lc))->dead)
 			drop_query(lfirst(lc));
 	list_free(dirty);
+	budget_walk_if_due();
 	return ran;
 }
 
@@ -2614,6 +2764,9 @@ publish_progress(XLogRecPtr decoded)
 	my_db->nqueries = (int32) hash_get_num_entries(queries);
 	my_db->nsubs = (int32) hash_get_num_entries(subs);
 	my_db->reruns = reruns;
+	my_db->memory = budget_used();
+	my_db->max_memory = budget_limit();
+	my_db->decoding = decoding;
 	SpinLockRelease(&shared->mutex);
 	if (advanced && wanted)
 		ConditionVariableBroadcast(&my_db->cv);
@@ -2653,6 +2806,8 @@ kyber_worker_main(Datum arg)
 	TimestampTz idle_since = 0;
 
 	pqsignal(SIGTERM, die);
+	/* A reload reaches kyber.max_worker_memory, which only this process reads. */
+	pqsignal(SIGHUP, SignalHandlerForConfigReload);
 	BackgroundWorkerUnblockSignals();
 	BackgroundWorkerInitializeConnectionByOid(dboid, InvalidOid, 0);
 	my_db = find_db(dboid, NULL);
@@ -2684,6 +2839,7 @@ kyber_worker_main(Datum arg)
 	count_invalidations();
 
 	start_decoding();
+	budget_walk();
 
 	/*
 	 * A new worker knows no subscription: the requests, channels and results a previous one left
@@ -2722,6 +2878,11 @@ kyber_worker_main(Datum arg)
 		XLogRecPtr	decoded;
 
 		CHECK_FOR_INTERRUPTS();
+		if (ConfigReloadPending)
+		{
+			ConfigReloadPending = false;
+			ProcessConfigFile(PGC_SIGHUP);
+		}
 		decode_available();
 		decoded = dctx->reader->EndRecPtr;
 		busy = decoded != before;
@@ -2735,6 +2896,7 @@ kyber_worker_main(Datum arg)
 		if (TimestampDifferenceExceeds(last_expire, GetCurrentTimestamp(), 1000))
 		{
 			expire_channels();
+			budget_walk();
 			last_expire = GetCurrentTimestamp();
 		}
 		publish_progress(decoded);
