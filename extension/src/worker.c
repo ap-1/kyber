@@ -294,6 +294,10 @@ find_db(Oid dboid, bool *launch)
 	for (i = 0; i < KYBER_MAX_DBS && db == NULL && launch; i++)
 		if (shared->dbs[i].dboid == InvalidOid)
 			db = claim_slot(&shared->dbs[i], dboid);
+	/* One whose last worker ended over a query goes last: its mark is what makes that database's next worker refuse the query. */
+	for (i = 0; i < KYBER_MAX_DBS && db == NULL && launch; i++)
+		if (shared->dbs[i].pid == 0 && !shared->dbs[i].starting && shared->dbs[i].overran == 0)
+			db = claim_slot(&shared->dbs[i], dboid);
 	for (i = 0; i < KYBER_MAX_DBS && db == NULL && launch; i++)
 		if (shared->dbs[i].pid == 0 && !shared->dbs[i].starting)
 			db = claim_slot(&shared->dbs[i], dboid);
