@@ -272,6 +272,20 @@ describe("the client against a server", { skip }, () => {
     );
   });
 
+  test("BEGIN is refused however it is written, on a pool of one connection too", async () => {
+    const c = new Postgres(url!, { max: 1 });
+    try {
+      for (const text of ["; begin", ";;\n begin", "/* a /* nested */ comment */ begin", "-- a line\nbegin", "start /* a comment */ transaction", "; START\nTRANSACTION read only"]) {
+        const e = (await timed(c.query(text))).error as { code?: string };
+        assert.equal(e?.code, "UNSAFE_TRANSACTION", `${text}: ${e}`);
+      }
+      const [{ pid }] = (await c.query<{ pid: number }>("select pg_backend_pid() as pid")) as [{ pid: number }];
+      assert.deepEqual(await admin.query("select state from pg_stat_activity where pid = $1", [pid]), [{ state: "idle" }]);
+    } finally {
+      await c.end();
+    }
+  });
+
   test("BEGIN is refused on a pool of one connection too", async () => {
     const c = new Postgres(url!, { max: 1 });
     try {
@@ -316,6 +330,37 @@ describe("the client against a server", { skip }, () => {
       assert.deepEqual(await c.query("select v from hard_t where id = 60"), []);
     } finally {
       await c.end();
+    }
+  });
+
+  test("COPY FROM STDIN is refused however it is written, and the connection goes on", async () => {
+    const c = new Postgres(url!, { max: 1 });
+    try {
+      for (const text of ["copy hard_t from /* a comment */ stdin", "copy hard_t from -- a line\n stdin", "; copy hard_t from stdin", "/* a /* nested */ one */ copy hard_t FROM\n  STDIN", "copy hard_t (id, v) from/**/stdin with (format csv)"]) {
+        const started = performance.now();
+        const e = (await timed(Promise.race([c.query(text), new Promise((_, reject) => setTimeout(() => reject(new Error("the client hung")), 2000))]))).error;
+        assert.ok(e instanceof TypeError, `${text}: ${e}`);
+        assert.ok(performance.now() - started < 1000);
+        assert.deepEqual(await c.query("select 1 as one"), [{ one: 1 }]);
+      }
+    } finally {
+      await c.end();
+    }
+  });
+
+  test("a word in a string is no COPY FROM STDIN", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "kybersql-copy-"));
+    chmodSync(dir, 0o777);
+    const file = join(dir, "from stdin");
+    try {
+      await sql.query(`copy (select 1) to '${file}'`);
+      await sql.query("drop table if exists hard_copy");
+      await sql.query("create table hard_copy (n int)");
+      await sql.query(`copy hard_copy from '${file}'`);
+      assert.deepEqual(await sql.query("select n from hard_copy"), [{ n: 1 }]);
+      await sql.query("drop table hard_copy");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 

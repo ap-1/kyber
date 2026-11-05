@@ -399,9 +399,9 @@ const TYPES = {
 
 /** Why a statement is refused before it is sent, if it is: COPY FROM STDIN, or a BEGIN on the shared pool. */
 export function refuse(statement: string, shared: boolean): Error | undefined {
-  if (!LEADING.test(statement)) return undefined;
-  if (COPY_IN.test(statement) && STDIN.test(statement)) return new TypeError(COPY_REFUSED);
-  if (shared && BEGINS.test(statement))
+  const word = leadingWord(statement);
+  if (word === "copy") return /\bfrom\s+stdin\b/i.test(bare(statement)) ? new TypeError(COPY_REFUSED) : undefined;
+  if (shared && (word === "begin" || (word === "start" && /^[\s;]*start\s+transaction\b/i.test(bare(statement)))))
     return Object.assign(new Error("A transaction begins with db.transaction(), not a BEGIN on the shared pool, whose connection other statements share"), { code: "UNSAFE_TRANSACTION" });
   return undefined;
 }
@@ -485,19 +485,32 @@ function pastComment(text: string, i: number): number {
   return i;
 }
 
-/** Statements whose first word asks for a closer look: COPY, BEGIN, START. */
-const LEADING = /^(?:\s+|--[^\n]*(?:\n|$)|\/\*[\s\S]*?\*\/)*(?:copy|begin|start)\b/i;
-/** BEGIN, or START TRANSACTION, after any comments. */
-const BEGINS = /^(?:\s+|--[^\n]*(?:\n|$)|\/\*[\s\S]*?\*\/)*(?:begin|start\s+transaction)\b/i;
-
 const COPY_REFUSED = "COPY FROM STDIN and COPY TO STDOUT stream their data, which kybersql's statements do not take";
 /**
- * A COPY statement, after any comments: one FROM STDIN is refused before it is sent, since in the
- * extended protocol the server ignores the statement's Sync while it waits for the data, and a
- * CopyFail would leave the connection waiting for another.
+ * A statement with its comments and string literals taken out, for what a word in it means. COPY FROM
+ * STDIN is refused before it is sent on this reading, however it is written, since in the extended
+ * protocol the server ignores the statement's Sync while it waits for the data, and a CopyFail would
+ * leave the connection waiting for another.
  */
-const COPY_IN = /^(?:\s+|--[^\n]*(?:\n|$)|\/\*[\s\S]*?\*\/)*copy\b/i;
-const STDIN = /\bfrom\s+stdin\b/i;
+function bare(text: string): string {
+  let out = "";
+  let i = 0;
+  while (i < text.length) {
+    if (text.startsWith("--", i)) {
+      const end = text.indexOf("\n", i);
+      i = end < 0 ? text.length : end;
+      out += " ";
+    } else if (text.startsWith("/*", i)) {
+      i = pastComment(text, i);
+      out += " ";
+    } else if (text[i] === "'") {
+      const end = text.indexOf("'", i + 1);
+      i = end < 0 ? text.length : end + 1;
+      out += "''";
+    } else out += text[i++];
+  }
+  return out;
+}
 
 /**
  * COPY FROM STDIN or TO STDOUT, which postgres.js answers with a stream of the data: kybersql's
