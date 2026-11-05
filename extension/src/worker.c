@@ -2802,7 +2802,11 @@ worker_exit(int code, Datum arg)
 
 	SpinLockAcquire(&shared->mutex);
 	if (db->pid == MyProcPid)
+	{
 		db->pid = 0;
+		db->memory = 0;
+		db->decoding = 0;
+	}
 	if (db->latch == MyLatch)
 		db->latch = NULL;
 	if (!announced)

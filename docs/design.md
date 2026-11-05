@@ -44,12 +44,14 @@ Measured on Postgres 18.6 on an M1 Max, `select id, pad from d where owner = $1 
 
 | Rows in each result | Before (text kept) | Now | Live queries in 64 MB |
 | --- | --- | --- | --- |
-| 1 | 7.0 KB | 6.8 KB | 9,400 |
-| 20 | 16.2 KB | 13.1 KB | 5,100 |
-| 100 | 44.3 KB | 28.6 KB (21.7 KB as the index's buckets fill) | 2,400 |
-| 10,000 | 1,890 KB | 516 KB | 125 |
+| 1 | 7.0 KB | 7.0 KB | 9,400 |
+| 20 | 16.2 KB | 13.2 KB | 5,100 |
+| 100 | 44.4 KB | 28.6 KB | 2,400 |
+| 10,000 | 1,888 KB | 515 KB | 125 |
 
-That is the limit's reasoning: on an instance with 1 GB of RAM, shared buffers of 128 to 256 MB and a few dozen backends, a worker at 64 MB of contexts has an RSS of 95 to 140 MB, a tenth of the machine, and holds thousands of the small lists a live query usually is. A larger instance raises it. What is left per row is mostly the read set's: about 32 bytes per row key, and about 270 bytes more per row where the keys are indexed.
+What is left per row is mostly the read set's: about 32 bytes per row key, and about 270 bytes more per row where the keys are indexed, against 16 for the hash. A worker's RSS is about 1.5 times what the budget counts, before the shared buffers it has touched, which RSS also shows.
+
+The limit is per worker, so per database: three databases with live queries can hold three times it. Set it from the box's memory, at about 6%: 64 MB at 1 GB of RAM, the default, where a worker at the limit has an RSS of 95 to 140 MB, a tenth of the machine; 256 MB at 4 GB, about 20,000 live queries of 20 rows by the figures above; 2 GB at 32 GB, about 160,000, past what one worker's core reruns if many change at once.
 
 ## Checking the stream
 
