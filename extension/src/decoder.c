@@ -1495,12 +1495,27 @@ relcache_callback(Datum arg, Oid relid)
 	MemoryContextSwitchTo(old);
 }
 
+/*
+ * The plugin's state goes with its memory: decoding through SQL that ends in an error frees the
+ * context without the shutdown callback, and the relcache callback outlives it, in the same session.
+ */
+static void
+forget_current(void *arg)
+{
+	if (current == arg)
+		current = NULL;
+}
+
 static void
 kyber_startup(LogicalDecodingContext *ctx, OutputPluginOptions *opt, bool is_init)
 {
 	State	   *st = palloc0(sizeof(State));
+	MemoryContextCallback *gone = MemoryContextAllocZero(ctx->context, sizeof(MemoryContextCallback));
 	HASHCTL		ctl;
 
+	gone->func = forget_current;
+	gone->arg = st;
+	MemoryContextRegisterResetCallback(ctx->context, gone);
 	st->cxt = AllocSetContextCreate(ctx->context, "kyber registry", ALLOCSET_DEFAULT_SIZES);
 	st->change_cxt = AllocSetContextCreate(ctx->context, "kyber change", ALLOCSET_DEFAULT_SIZES);
 	st->txn_cxt = AllocSetContextCreate(ctx->context, "kyber transaction", ALLOCSET_SMALL_SIZES);
