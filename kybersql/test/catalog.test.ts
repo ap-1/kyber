@@ -24,6 +24,8 @@ type Case = {
   superuser?: boolean;
   /** The table a write reaches the query through. */
   touch?: string;
+  /** The first server_version_num that has what it changes. */
+  since?: number;
   change: string;
 };
 
@@ -81,7 +83,7 @@ const cases: Case[] = [
   { name: "a policy altered", setup: `${table("a7")}; alter table a7 enable row level security; create policy p on a7 to ${R} using (id < 3)`, text: list("a7"), change: `alter policy p on a7 using (id = 1)` },
   { name: "a policy dropped", setup: `${table("a8")}; alter table a8 enable row level security; create policy p on a8 to ${R} using (id < 3)`, text: list("a8"), change: `drop policy p on a8` },
   { name: "a view replaced", setup: `${table("a9")}; create view a9w as select id from a9; grant select on a9w to ${R}`, text: list("a9w"), touch: "a9", change: `create or replace view a9w as select id from a9 where id = 1` },
-  { name: "a view made security invoker", setup: `${table("a10")}; alter table a10 enable row level security; create policy p on a10 to ${R} using (id = 1); create view a10w as select id from a10; grant select on a10w to ${R}`, text: list("a10w"), touch: "a10", superuser: false, change: `alter view a10w set (security_invoker = true)` },
+  { name: "a view made security invoker", setup: `${table("a10")}; alter table a10 enable row level security; create policy p on a10 to ${R} using (id = 1); create view a10w as select id from a10; grant select on a10w to ${R}`, text: list("a10w"), touch: "a10", since: 150000, change: `alter view a10w set (security_invoker = true)` },
   { name: "a partition attached", setup: `create table a11 (id int, n int not null default 0, primary key (id)) partition by range (id); create table a11a partition of a11 for values from (0) to (10); create table a11b (id int primary key, n int not null default 0); insert into a11a (id) values (1); insert into a11b (id) values (20); grant select on a11 to ${R}`, text: list("a11"), touch: "a11", change: `alter table a11 attach partition a11b for values from (10) to (30)` },
   { name: "a partition detached", setup: `create table a12 (id int, n int not null default 0, primary key (id)) partition by range (id); create table a12a partition of a12 for values from (0) to (10); create table a12b partition of a12 for values from (10) to (30); insert into a12 (id) values (1), (20); grant select on a12 to ${R}`, text: list("a12"), touch: "a12", change: `alter table a12 detach partition a12b` },
   { name: "a child inheriting added", setup: `${table("a13")}; create table a13c (id int not null, owner int not null default 1, n int not null default 0); insert into a13c (id) values (40); grant select on a13c to ${R}`, text: list("a13"), change: `alter table a13c inherit a13` },
@@ -97,6 +99,7 @@ describe("catalog changes under a live query", { skip: skip || (!modes.includes(
   const admin = new Postgres(url!, { max: 1 });
   const sql = new Postgres(db, { max: 6, live: { mode: "server" } });
   const roles = ["r", "g1", "g2", "g2m", "g3", "v7", "app", "gone"].map(role);
+  let version = 0;
   const server = async () => JSON.parse(((await sql.unsafe<{ s: string }[]>("select kyber.server() as s")) as [{ s: string }])[0].s) as { reruns: number };
   // The database's worker holds a logical slot, which keeps DROP DATABASE out even WITH (FORCE).
   const drop = async () => {
@@ -110,6 +113,7 @@ describe("catalog changes under a live query", { skip: skip || (!modes.includes(
     await admin.unsafe(`create database ${name}`);
     for (const r of roles) await admin.unsafe(`create role ${r} login`);
     await sql.unsafe("create extension kyber");
+    version = (await sql.unsafe<{ v: number }[]>("select current_setting('server_version_num')::int4 as v"))[0]!.v;
     await sql.unsafe("create table keep (id int primary key)");
     // A worker that has read nothing yet: every case below finds it idle.
     await (await sql.unsafe("select id from keep order by id").watch()).sync();
@@ -136,7 +140,8 @@ describe("catalog changes under a live query", { skip: skip || (!modes.includes(
   };
 
   for (const c of cases) {
-    test(c.name, async () => {
+    test(c.name, async (t) => {
+      if (c.since && version < c.since) return t.skip(`needs server_version_num ${c.since}`);
       await run(sql, c.setup);
       const live = await sql.unsafe<Record<string, unknown>[]>(c.text, c.params ?? []).watch({ as: { ...(c.superuser ? {} : { role: R }), settings: c.settings ?? {} } });
       try {

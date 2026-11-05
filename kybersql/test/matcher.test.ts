@@ -97,11 +97,11 @@ describe("the index by value", { skip: skip || (!modes.includes("server") ? "kyb
     const long = (c: string) => c.repeat(5000); // compressed inline
     const toast = (seed: number) => Array.from({ length: 3000 }, (_, i) => ((i * 7919 + seed) % 65536).toString(16)).join(""); // too long, and too random, to stay in the row
     const columns: { col: string; type: string; values: string[]; index?: string }[] = [
-      { col: "t", type: "text", values: ["a", "A", "é", "é", "", " ", "a ", long("x"), long("y")] },
+      { col: "t", type: "text", values: ["a", "A", "é", "e\u0301", "", " ", "a ", long("x"), long("y")] },
       { col: "h", type: "text", values: ["a", toast(1), toast(2)], index: "hash" },
       { col: "v", type: "varchar(20000)", values: ["a", "A", "é", "a ", long("x")] },
       { col: "c", type: "text collate \"C\"", values: ["a", "b", "é"] },
-      ...(collation ? [{ col: "ci", type: "text collate m_ci", values: ["a", "A", "é", "É", "é"] }] : []),
+      ...(collation ? [{ col: "ci", type: "text collate m_ci", values: ["a", "A", "é", "É", "e\u0301"] }] : []),
       { col: "cit", type: "citext", values: ["a", "A", "é", "É"] },
       { col: "bp", type: "char(4)", values: ["a", "a ", "b"] },
       { col: "bpn", type: "bpchar", values: ["a", "a  ", "b"] },
