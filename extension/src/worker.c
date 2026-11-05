@@ -1359,6 +1359,18 @@ budget_used(void)
 	return held + rest;
 }
 
+static Size plan_bytes(SPIPlanPtr plan);
+
+/* A kept plan goes, and what the budget counted for it when it was made: a sweep frees every plan at once, and the reruns after it make each again. */
+static void
+free_kept_plan(SPIPlanPtr plan)
+{
+	Size		bytes = plan_bytes(plan);
+
+	rest = rest > bytes ? rest - bytes : 0;
+	SPI_freeplan(plan);
+}
+
 static Size
 budget_limit(void)
 {
@@ -1455,7 +1467,7 @@ release_kept(LiveQuery *q)
 	if (--k->refs > 0)
 		return;
 	if (k->plan)
-		SPI_freeplan(k->plan);
+		free_kept_plan(k->plan);
 	b = hash_search(kept_plans, &k->hash, HASH_FIND, NULL);
 	if (b)
 	{
@@ -3958,7 +3970,7 @@ sweep_catalog_changes(XLogRecPtr decoded)
 			KeptPlan   *k = lfirst(lc);
 
 			if (k->plan)
-				SPI_freeplan(k->plan);
+				free_kept_plan(k->plan);
 			k->plan = NULL;
 			k->verified = 0;
 		}
