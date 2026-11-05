@@ -4959,7 +4959,9 @@ worker_exit(int code, Datum arg)
 		db->latch = NULL;
 	if (!announced)
 		db->starting = false;
-	db->overran = overran_key;
+	/* A worker that never ran (its connection refused) leaves the last one's mark for the next. */
+	if (announced)
+		db->overran = overran_key;
 	SpinLockRelease(&shared->mutex);
 	/* Nothing queued outlives the worker, whose clients subscribe again; a worker that gave its slot up has nothing left. */
 	if (mine)

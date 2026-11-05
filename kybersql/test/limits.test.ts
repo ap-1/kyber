@@ -380,4 +380,33 @@ describe("a rerun's limits", { skip: server }, () => {
     assert.ok((await first("select id from a where id = 2")).rows, "every other query carries on");
     await limits({ "kyber.rerun_timeout": "1000" });
   });
+
+  test("the query that ended the last worker is refused by the next that runs, past one whose connection was refused", { timeout: 60_000 }, async () => {
+    await sql.query("create or replace function stubborn_again() returns int language plpgsql as $$ begin loop begin perform pg_sleep(1); exception when query_canceled then null; end; end loop; end $$");
+    await limits({ "kyber.rerun_timeout": "100" });
+    const statement = "select stubborn_again(), id from b where id = 2";
+    const held = new Postgres(db, { max: 1 });
+    try {
+      await held.query("select 1"); // a session already in when connections stop
+      const before = await new Live().subscribe("select id from a where id = 3");
+      assert.ok((await before.next())?.rows);
+      const { worker } = await state();
+      await new Live().subscribe(statement);
+      for (let i = 0; i < 300 && (await state()).worker === worker; i++) await sleep(100);
+      assert.notEqual((await state()).worker, worker);
+      // A worker started now cannot connect.
+      await admin.query(`alter database ${name} allow_connections false`);
+      try {
+        await assert.rejects(held.query("select * from kyber.subscribe(7700000101, 'select 1')"), /did not start/);
+      } finally {
+        await admin.query(`alter database ${name} allow_connections true`);
+      }
+      const refused = await first(statement);
+      assert.equal(refused.code, "57014");
+      assert.match(refused.error ?? "", /refuses/);
+    } finally {
+      await held.end();
+      await limits({ "kyber.rerun_timeout": "1000" });
+    }
+  });
 });
