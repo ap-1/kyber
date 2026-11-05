@@ -4979,6 +4979,9 @@ kyber_worker_main(Datum arg)
 		elog(ERROR, "kyber: could not draw the key of the worker's row hashes");
 	worker_cxt = AllocSetContextCreate(TopMemoryContext, "kyber worker", ALLOCSET_DEFAULT_SIZES);
 	row_cxt = AllocSetContextCreate(worker_cxt, "kyber row", ALLOCSET_DEFAULT_SIZES);
+#ifdef KYBER_FAULTS
+	kyber_delta_faults_left = kyber_delta_faults;
+#endif
 	delta_cxt = AllocSetContextCreate(worker_cxt, "kyber delta queries", ALLOCSET_DEFAULT_SIZES);
 	ctl.keysize = sizeof(int64);
 	ctl.entrysize = sizeof(SubEntry);
@@ -5045,6 +5048,9 @@ kyber_worker_main(Datum arg)
 			ProcessConfigFile(PGC_SIGHUP);
 			kyber_delivery_set_limit();
 			session_lock_timeout = LockTimeout;
+#ifdef KYBER_FAULTS
+			kyber_delta_faults_left = kyber_delta_faults;
+#endif
 			/* A reload can change a setting a result reads (search_path, a default the subscriber did not set): every query runs again, as after a catalog change. */
 			catalog_changed = true;
 		}

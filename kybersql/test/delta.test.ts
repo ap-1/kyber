@@ -657,30 +657,42 @@ describe("the delta path", { skip }, () => {
     await live.close();
   });
 
-  test("a result no commit corrects is found by the check, counted, and repaired", async () => {
-    const t = await table();
-    await sql.query(`create type ${t}_state as enum ('open', 'shut')`);
-    await sql.query(`alter table ${t} add column state ${t}_state default 'open'`);
-    const text = `select id, state from ${t} where owner = 27 order by id`;
-    const live = await sql.watch<{ id: number; state: string }>(text, [], { key: (r) => r.id });
-    await live.sync();
-    await costs(live, () => sql.query(`update ${t} set n = n + 1 where id = 27`), delta, "a change first, so that it is checked");
-    const a = await server();
-    // A rename writes no row of the table: no read set is reached, and a run alone can tell.
-    await sql.query(`alter type ${t}_state rename value 'open' to 'opened'`);
-    // A change after it, so that a check comes after it however long this has taken.
-    await sql.query(`update ${t} set n = n + 1 where id = 27`);
-    const deadline = Date.now() + 10_000;
-    let b = await server();
-    while (b.delta_mismatches === a.delta_mismatches && b.delta_revalidations === a.delta_revalidations && Date.now() < deadline) {
-      await sleep(100);
-      b = await server();
+  // A wrong built result is a bug of the delta path's: no change a commit or a catalog sweep misses can make one here. So a build for tests (-DKYBER_FAULTS) plants one, a text value built with a character too and a digest that agrees with it, which only the check can find.
+  test("a result built wrong is found by the check, counted, and repaired", { timeout: 60_000 }, async (t) => {
+    const [{ faults }] = (await sql.query<{ faults: string | null }>("select current_setting('kyber.delta_faults', true) as faults")) as [{ faults: string | null }];
+    if (faults === null) return t.skip("kyber was built without -DKYBER_FAULTS, which plants the wrong result this needs");
+    const restart = async () => {
+      await admin.query("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_delta' and backend_type = 'kyber worker'");
+      for (let i = 0; i < 100 && (await admin.query("select 1 from pg_replication_slots where database = 'kyber_test_delta' and active")).length > 0; i++) await sleep(50);
+    };
+    const tab = await table();
+    const text = `select id, title from ${tab} where owner = 27 order by id`;
+    // The worker reads the setting when it starts: one value wrong, then none.
+    await admin.query("alter database kyber_test_delta set kyber.delta_faults = 1");
+    await restart();
+    try {
+      const live = await sql.watch<{ id: number; title: string }>(text, [], { key: (r) => r.id });
+      const reader = new Reader(live);
+      await live.sync();
+      await costs(live, () => sql.query(`update ${tab} set title = 'changed' where id = 27`), delta, "the change that is built wrong");
+      const a = await server();
+      const built = reader.drain().at(-1)!.value;
+      assert.equal(built.find((r) => r.id === 27)?.title, "changed~", "the planted fault: the state delivered is not the result");
+      assert.equal(live.repairs, 0, "the digest agrees with it, so the client sees nothing wrong");
+      const deadline = Date.now() + 20_000;
+      let b = await server();
+      while (b.delta_mismatches === a.delta_mismatches && Date.now() < deadline) {
+        await sleep(100);
+        b = await server();
+      }
+      assert.equal(b.delta_mismatches - a.delta_mismatches, 1, "the check found it, and counted it");
+      await live.sync();
+      assert.deepEqual(live.data, await sql.query(text), "the run that followed repaired it");
+      assert.equal(live.repairs, 0, "the worker repaired it, not the client");
+      await live.close();
+    } finally {
+      await admin.query("alter database kyber_test_delta reset kyber.delta_faults");
+      await restart();
     }
-    // Where an invalidation sent the query to a run first, the run repaired it before any check.
-    if (b.delta_revalidations === a.delta_revalidations) assert.equal(b.delta_mismatches - a.delta_mismatches, 1, "counted");
-    await live.sync();
-    assert.ok(live.data.every((r) => r.state === "opened"), "repaired");
-    assert.deepEqual(live.data, await sql.query(text));
-    await live.close();
   });
 });

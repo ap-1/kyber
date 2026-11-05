@@ -119,6 +119,9 @@ struct DeltaEval
 
 static uint64 next_gen = 1;
 
+#ifdef KYBER_FAULTS
+int			kyber_delta_faults_left = 0;
+#endif
 
 /* ---------------------------------------------------------------------------------------------
  * Changes
@@ -1127,12 +1130,26 @@ row_text(DeltaEval *ev)
 	uint64		hash = KYBER_ROW_HASH_START;
 	int			c;
 
+#ifdef KYBER_FAULTS
+	/* A build for tests only: a planted bug, one text value built wrong with a digest that agrees, which only the check can find. */
+	int			faulty = -1;
+
+	for (c = 0; c < p->ncols && kyber_delta_faults_left > 0 && faulty < 0; c++)
+		if (!ev->nulls[c] && (p->target_type[c] == TEXTOID || p->target_type[c] == VARCHAROID))
+			faulty = c;
+	if (faulty >= 0)
+		kyber_delta_faults_left--;
+#endif
 	resetStringInfo(ev->row);
 	appendStringInfoChar(ev->row, '[');
 	for (c = 0; c < p->ncols; c++)
 	{
 		char	   *v = ev->nulls[c] ? NULL : OutputFunctionCall(&ev->out[c], ev->values[c]);
 
+#ifdef KYBER_FAULTS
+		if (c == faulty)
+			v = psprintf("%s~", v);
+#endif
 		hash = kyber_row_append(ev->row, hash, v, c == 0);
 	}
 	appendStringInfoChar(ev->row, ']');

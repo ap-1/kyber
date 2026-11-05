@@ -58,6 +58,11 @@ extern int kyber_rerun_lock_timeout;
 extern int kyber_rerun_max_share;
 extern bool kyber_delta_path;
 extern int kyber_delta_check_seconds;
+#ifdef KYBER_FAULTS
+/* A build for tests only (-DKYBER_FAULTS): how many values the delta path builds wrong, from kyber.delta_faults. */
+extern int kyber_delta_faults;
+extern int kyber_delta_faults_left;
+#endif
 
 /* observer.c */
 extern bool kyber_capture_in_server;

@@ -46,6 +46,10 @@ int			kyber_rerun_max_share = 10;
 bool		kyber_delta_path = true;
 int			kyber_delta_check_seconds = 300;
 
+#ifdef KYBER_FAULTS
+/* A build for tests only: how many values the delta path is to build wrong, so that a test can see the check find them. */
+int			kyber_delta_faults = 0;
+#endif
 
 void
 _PG_init(void)
@@ -96,6 +100,13 @@ _PG_init(void)
 							"How often the worker runs a query that took changes since its last check, to hold the result it built against a real one; 0 for never.",
 							"Read by the worker. A difference is logged, counted in kyber.server() as delta_mismatches, and repaired.",
 							&kyber_delta_check_seconds, 300, 0, 86400, PGC_SUSET, GUC_UNIT_S, NULL, NULL, NULL);
+#ifdef KYBER_FAULTS
+	/* Only in a build made with -DKYBER_FAULTS, for its tests: a release build has no such setting. */
+	DefineCustomIntVariable("kyber.delta_faults",
+							"A build for tests only: how many values the worker's delta path builds wrong, with digests that agree, after it starts or reloads.",
+							"Corrupts live query results on purpose, so that a test sees kyber.delta_check_seconds find and repair them. Never in a release build.",
+							&kyber_delta_faults, 0, 0, PG_INT32_MAX, PGC_SUSET, GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE, NULL, NULL, NULL);
+#endif
 	kyber_observer_init();
 	kyber_worker_init();
 }
