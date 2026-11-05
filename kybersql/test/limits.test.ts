@@ -297,7 +297,8 @@ describe("a rerun's limits", { skip: server }, () => {
       const reruns = (await state()).reruns - before;
       await sql.query(`update a set v = 1000 where id = ${id}`);
       let last = "";
-      for (let body = await live.next(5000); body; body = await live.next(1500)) last = JSON.stringify(body);
+      // A rerun that changes nothing, as an autovacuum's ANALYZE of the table causes, comes as an empty edit after it: the last body with something in it is the one that shows the commit.
+      for (let body = await live.next(5000); body; body = await live.next(1500)) if (!(body.edits && body.edits.length === 0)) last = JSON.stringify(body);
       assert.match(last, /"1000"/, "the last commit reaches it");
       await live.close();
       return reruns;
