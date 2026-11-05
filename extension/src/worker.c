@@ -652,6 +652,17 @@ request(KyberDb *db, uint64 epoch, int64 id, int64 channel, Oid role, Oid owner,
 	MemoryContextSwitchTo(old);
 }
 
+/* A subscription runs as a role its subscriber could SET ROLE to: its policies are that role's. */
+static bool
+may_subscribe_as(Oid member, Oid role)
+{
+#if PG_VERSION_NUM >= 160000
+	return member_can_set_role(member, role);
+#else
+	return is_member_of_role(member, role);
+#endif
+}
+
 PG_FUNCTION_INFO_V1(kyber_subscribe);
 Datum
 kyber_subscribe(PG_FUNCTION_ARGS)
@@ -683,12 +694,7 @@ kyber_subscribe(PG_FUNCTION_ARGS)
 				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
 				 errmsg("live queries need wal_level = logical"),
 				 errhint("Set wal_level = logical and restart the server.")));
-	/* A subscription runs as a role the caller could SET ROLE to: its policies are that role's. */
-#if PG_VERSION_NUM >= 160000
-	if (!member_can_set_role(GetUserId(), role))
-#else
-	if (!is_member_of_role(GetUserId(), role))
-#endif
+	if (!may_subscribe_as(GetUserId(), role))
 		ereport(ERROR,
 				(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
 				 errmsg("permission to subscribe as role \"%s\" denied", GetUserNameFromId(role, false))));
@@ -2992,9 +2998,11 @@ static int64 full_channel = 0;
 static Oid	full_owner = InvalidOid;
 
 /*
- * Whether a run of a dirty query would reach anyone: a subscription with a commit to hear of, or a
- * new one whose channel has room for its first result. A client reads first results at its own
- * pace: one that subscribes to more than a channel holds gets them as it acknowledges the last.
+ * Whether a run of a dirty query would reach anyone: a subscription with a result that a run is owed
+ * to, or a new one whose channel has room for its first result. A client reads first results at its
+ * own pace: one that subscribes to more than a channel holds gets them as it acknowledges the last.
+ * A commit owes a run (txids), and so does a catalog change, which names no commit: the sweep gives
+ * every query a pending position.
  */
 static bool
 can_run(LiveQuery *q)
@@ -3007,7 +3015,7 @@ can_run(LiveQuery *q)
 
 		if (!s->fresh)
 		{
-			if (q->txids != NIL)
+			if (q->txids != NIL || !XLogRecPtrIsInvalid(q->pending))
 				return true;
 			continue;
 		}
@@ -3183,7 +3191,7 @@ recheck_subscribers(LiveQuery *q)
 	{
 		Sub		   *s = lfirst(lc);
 
-		if (!exists || !is_member_of_role(s->owner, q->role))
+		if (!exists || !may_subscribe_as(s->owner, q->role))
 			revoked = lappend(revoked, s);
 	}
 	if (revoked == NIL)
@@ -3612,9 +3620,10 @@ sweep_catalog_changes(XLogRecPtr decoded)
 			continue;
 		if (roles_changed)
 			q->recheck = true;
-		if (q->dirty)
-			continue;
-		q->pending = decoded;
+		/* As a commit that reached it would (on_hit): a query held for a new subscription's room owes its others this run. */
+		q->held = false;
+		if (XLogRecPtrIsInvalid(q->pending))
+			q->pending = decoded;
 		mark_dirty(q);
 	}
 	catalog_changed = roles_changed = false;
@@ -3628,6 +3637,8 @@ sweep_catalog_changes(XLogRecPtr decoded)
 /*
  * How many clients that asked for a position the worker has answered: it took in the queue after they
  * asked, and every query a sweep put on the queue by then has run. The queue is first in, first out.
+ * A query held for a new subscription's room is passed over: it holds no result anyone has, and its
+ * first is whole, made when it runs.
  */
 static uint64
 sync_answered(void)
@@ -3636,8 +3647,22 @@ sync_answered(void)
 
 	while (sweep_waited.active)
 	{
-		if (!dlist_is_empty(&dirty_queue) &&
-			dlist_head_element(LiveQuery, dirty_node, &dirty_queue)->queued <= sweep_waited.queued)
+		dlist_iter	iter;
+		bool		waiting = false;
+
+		dlist_foreach(iter, &dirty_queue)
+		{
+			LiveQuery  *q = dlist_container(LiveQuery, dirty_node, iter.cur);
+
+			if (q->queued > sweep_waited.queued)
+				break;
+			if (!q->held)
+			{
+				waiting = true;
+				break;
+			}
+		}
+		if (waiting)
 			return answered;
 		answered = Max(answered, sweep_waited.asked);
 		sweep_waited = sweep_next;
