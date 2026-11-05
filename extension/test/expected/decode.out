@@ -24,17 +24,23 @@ BEGIN
     RAISE EXCEPTION 'no first result for %', label;
   END IF;
 END $$;
--- The labels of the queries reached since the last call, once the worker has passed every commit so far.
+-- The labels of the queries reached since the last call, once the worker has passed every commit so far. kyber.next returns as soon as it has bodies: its last row says whether the worker had passed the position.
 CREATE FUNCTION reached() RETURNS text LANGUAGE plpgsql AS $$
 DECLARE
   c record;
   pos pg_lsn := kyber.position();
   seen bigint;
+  passed boolean := false;
   labels text;
 BEGIN
   SELECT * INTO c FROM reader;
-  CREATE TEMP TABLE bodies ON COMMIT DROP AS SELECT seq, sub, body::jsonb AS body FROM kyber.next(7, c.after, 10000, c.epoch, pos);
-  SELECT coalesce(max(seq), c.after) INTO seen FROM bodies WHERE sub > 0;
+  seen := c.after;
+  CREATE TEMP TABLE bodies (seq bigint, sub bigint, body jsonb) ON COMMIT DROP;
+  FOR i IN 1..100 LOOP
+    INSERT INTO bodies SELECT seq, sub, body::jsonb FROM kyber.next(7, seen, 10000, c.epoch, pos);
+    SELECT coalesce(max(seq) FILTER (WHERE sub > 0), seen), coalesce(bool_or(sub = -1 AND (body->>'processed')::pg_lsn >= pos), false) INTO seen, passed FROM bodies;
+    EXIT WHEN passed;
+  END LOOP;
   UPDATE reader SET after = seen;
   SELECT string_agg(DISTINCT w.label, ',' ORDER BY w.label) INTO labels FROM bodies b JOIN watching w ON w.id = b.sub;
   RETURN coalesce(labels, '-');
