@@ -78,22 +78,30 @@ export function fieldsByCode(named: Record<string, unknown>): Record<string, str
 /** postgres.js's codes for a connection that could not be opened, or was lost or ended. */
 const CONNECTION = /^(CONNECTION_|CONNECT_TIMEOUT$|SSL_NOT_SUPPORTED$|E[A-Z]+$)/;
 
+/** What postgres.js adds to a statement's error, the values it was bound with among them. */
+const STATEMENT = ["query", "parameters", "args", "types"];
+
 /**
- * An error from postgres.js as kybersql reports it: a server's error as a `PostgresError`, a lost or
- * refused connection as a `ConnectionError`, each with postgres.js's own as its `cause`; anything
- * else (a statement refused before it was sent) as it is. Made where the statement was awaited, so
- * its stack runs through the caller. `system` false leaves an error with a system's code (`ECONNRESET`)
- * as it is, for an error that may be the caller's own.
+ * An error from postgres.js as kybersql reports it: a server's error as a `PostgresError`, with the
+ * server's fields alone; a lost or refused connection as a `ConnectionError`, with what failed as its
+ * `cause`; postgres.js's own codes as an Error with that code and its message; anything else (a
+ * statement refused before it was sent) as it is. None carries the statement's values. Made where the
+ * statement was awaited, so its stack runs through the caller. `system` false leaves an error with a
+ * system's code (`ECONNRESET`) as it is, for an error that may be the caller's own.
  */
 export function translate(e: unknown, system = true): unknown {
   if (!(e instanceof Error) || e instanceof PostgresError || e instanceof ConnectionError) return e;
   if (e instanceof postgres.PostgresError) {
     const fields = fieldsByCode(e as unknown as Record<string, unknown>);
     fields.M ??= e.message;
-    return new PostgresError(fields, { cause: e });
+    return new PostgresError(fields);
   }
+  for (const key of STATEMENT) delete (e as unknown as Record<string, unknown>)[key];
   const code = (e as { code?: unknown }).code;
-  if (typeof code === "string" && CONNECTION.test(code) && (system || !code.startsWith("E"))) return new ConnectionError(connectionMessage(e, code), { cause: e, code });
+  if (typeof code !== "string") return e;
+  if (CONNECTION.test(code) && (system || !code.startsWith("E"))) return new ConnectionError(connectionMessage(e, code), { cause: e, code });
+  // postgres.js writes its own code in front of its message.
+  if (e.message.startsWith(`${code}: `)) return Object.assign(new Error(e.message.slice(code.length + 2)), { code });
   return e;
 }
 

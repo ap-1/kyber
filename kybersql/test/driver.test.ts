@@ -1,7 +1,7 @@
 // The driver against a real server: KYBER_TEST_PG names a throwaway one (scripts/cluster.sh).
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
-import { Postgres, PostgresError, type StandardQueryV1 } from "../src/index.ts";
+import { Postgres, PostgresError, type StandardQueryV1, type Transaction } from "../src/index.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skip = url ? false : "KYBER_TEST_PG names no test database";
@@ -10,30 +10,34 @@ describe("the Postgres client", { skip }, () => {
   const sql = new Postgres(url!, { max: 4 });
   after(() => sql.end());
 
-  test("a client is a Postgres, and is itself the tagged template", async () => {
+  test("a client has query, watch, transaction and end, and a transaction query and transaction", async () => {
     assert.ok(sql instanceof Postgres);
-    assert.equal(typeof sql, "function");
+    assert.equal(typeof sql, "object");
+    assert.deepEqual(Object.getOwnPropertyNames(Postgres.prototype).filter((n) => n !== "constructor").sort(), ["end", "query", "transaction", "watch"]);
+    await sql.transaction(async (tx) => {
+      assert.deepEqual(Object.getOwnPropertyNames(Object.getPrototypeOf(tx)).filter((n) => n !== "constructor").sort(), ["query", "transaction"]);
+    });
     const { port, hostname, pathname } = new URL(url!);
     const fromOptions = new Postgres({ host: hostname, port: Number(port), user: "postgres", database: pathname.slice(1), max: 1 });
     try {
-      assert.deepEqual(await fromOptions`select 1::int4 as one`, [{ one: 1 }]);
+      assert.deepEqual(await fromOptions.query("select 1::int4 as one"), [{ one: 1 }]);
     } finally {
       await fromOptions.end();
     }
   });
 
-  test("a tagged template binds each value as a parameter", async () => {
-    const rows = await sql`select ${1}::int4 as a, ${"x"}::text as b, ${null}::text as c, ${true}::bool as d`;
+  test("a string's array binds each value as a parameter", async () => {
+    const rows = await sql.query("select $1::int4 as a, $2::text as b, $3::text as c, $4::bool as d", [1, "x", null, true]);
     assert.deepEqual(rows, [{ a: 1, b: "x", c: null, d: true }]);
   });
 
   test("each type has one representation", async () => {
-    const [row] = await sql<Record<string, unknown>[]>`
+    const [row] = await sql.query<Record<string, unknown>>(`
       select 9007199254740993::int8 as i8, 1.5::float8 as f8, 12345678901234567890.123::numeric as n,
              '2026-10-22 14:46:00.123456+02'::timestamptz as tz, '2026-10-22 14:46:00.5'::timestamp as ts,
              '2026-10-22'::date as d, '{"a":[1,2]}'::jsonb as j, '\\x00ff'::bytea as b,
              array[1, null, 3]::int4[] as arr, array['a,b', 'c"d', null]::text[] as tarr,
-             '7a2e5bd2-6f1c-4e5d-9a3b-2f8e1c0d4b6a'::uuid as u`;
+             '7a2e5bd2-6f1c-4e5d-9a3b-2f8e1c0d4b6a'::uuid as u`);
     assert.equal(row!.i8, 9007199254740993n);
     assert.equal(row!.f8, 1.5);
     assert.equal(row!.n, "12345678901234567890.123");
@@ -48,13 +52,13 @@ describe("the Postgres client", { skip }, () => {
   });
 
   test("every year, interval and built-in array has Reylo's representation", async () => {
-    const [row] = await sql<Record<string, unknown>[]>`
+    const [row] = await sql.query<Record<string, unknown>>(`
       select '12345-01-01 10:00:00.5+00'::timestamptz as far, '0002-06-01 12:00:00+00 BC'::timestamptz as bc,
              '294276-12-31 23:59:59+00'::timestamptz as last, 'infinity'::timestamptz as inf,
              '1 year 2 mons 3 days 04:05:06.789'::interval as iv, '-1 days'::interval as neg,
              '1 mon -1 days'::interval as mixed, '0'::interval as zero, array['1 day']::interval[] as ivs,
              array['a', 'b']::name[] as names, array['10.0.0.1']::inet[] as inets,
-             array[box '((1,1),(0,0))', box '((2,2),(1,1))'] as boxes`;
+             array[box '((1,1),(0,0))', box '((2,2),(1,1))'] as boxes`);
     assert.equal(row!.far, "+012345-01-01T10:00:00.5Z");
     assert.equal(row!.bc, "-000001-06-01T12:00:00Z");
     assert.equal(row!.last, "+294276-12-31T23:59:59Z");
@@ -70,12 +74,12 @@ describe("the Postgres client", { skip }, () => {
   });
 
   test("a date's and a timestamp's year outside 0000–9999 is ISO 8601's extended form, in arrays too", async () => {
-    const [row] = await sql<Record<string, unknown>[]>`
+    const [row] = await sql.query<Record<string, unknown>>(`
       select '0002-06-01 BC'::date as bc, '12345-01-01'::date as far, '5874897-12-31'::date as last, '2026-10-22'::date as now,
              'infinity'::date as inf, '-infinity'::date as neginf, '12345-06-01 10:00:00.5'::timestamp as ts,
              '0001-01-01 00:00:00 BC'::timestamp as tsbc, '2026-10-22 14:46:00'::timestamp as tsnow,
              array['0002-06-01 BC', '12345-01-01', '2026-10-22', null]::date[] as dates,
-             array['12345-06-01 10:00:00']::timestamp[] as stamps`;
+             array['12345-06-01 10:00:00']::timestamp[] as stamps`);
     assert.equal(row!.bc, "-000001-06-01");
     assert.equal(row!.far, "+012345-01-01");
     assert.equal(row!.last, "+5874897-12-31");
@@ -91,12 +95,12 @@ describe("the Postgres client", { skip }, () => {
 
   test("a Date past 9999 binds in the form Postgres reads", async () => {
     const far = new Date(Date.UTC(10000, 0, 1));
-    const [row] = await sql<Record<string, unknown>[]>`select ${far}::timestamptz as at`;
+    const [row] = await sql.query<Record<string, unknown>>("select $1::timestamptz as at", [far]);
     assert.equal(row!.at, "+010000-01-01T00:00:00Z");
   });
 
   test("a column named __proto__ is an own property, never the row's prototype", async () => {
-    const [row] = await sql<Record<string, unknown>[]>`select '{"isAdmin": true}'::jsonb as "__proto__", 1::int4 as id`;
+    const [row] = await sql.query<Record<string, unknown>>(`select '{"isAdmin": true}'::jsonb as "__proto__", 1::int4 as id`);
     assert.equal(Object.getPrototypeOf(row), Object.prototype);
     assert.equal((row as { isAdmin?: unknown }).isAdmin, undefined);
     assert.deepEqual(Object.getOwnPropertyDescriptor(row, "__proto__")?.value, { isAdmin: true });
@@ -104,7 +108,7 @@ describe("the Postgres client", { skip }, () => {
   });
 
   test("rows are a plain array of plain objects, and of two columns with one name the last wins", async () => {
-    const rows = await sql<Record<string, unknown>[]>`select 1::int4 as a, 2::int4 as a, 'x' as b from generate_series(1, 40)`;
+    const rows = await sql.query<Record<string, unknown>>("select 1::int4 as a, 2::int4 as a, 'x' as b from generate_series(1, 40)");
     assert.equal(Object.getPrototypeOf(rows), Array.prototype);
     assert.equal(rows.length, 40);
     for (const row of rows) {
@@ -115,19 +119,19 @@ describe("the Postgres client", { skip }, () => {
   });
 
   test("parameters of every kind reach the server as its own text", async () => {
-    const [row] = await sql<Record<string, unknown>[]>`
-      select ${[1, 2, null]}::int4[] as arr, ${{ a: 1 }}::jsonb as j, ${new Uint8Array([1, 2])}::bytea as b,
-             ${12n}::int8 as big, ${new Date("2026-01-02T03:04:05.678Z")}::timestamptz as tz`;
+    const [row] = await sql.query<Record<string, unknown>>(`
+      select $1::int4[] as arr, $2::jsonb as j, $3::bytea as b,
+             $4::int8 as big, $5::timestamptz as tz`, [[1, 2, null], { a: 1 }, new Uint8Array([1, 2]), 12n, new Date("2026-01-02T03:04:05.678Z")]);
     assert.deepEqual(row, { arr: [1, 2, null], j: { a: 1 }, b: new Uint8Array([1, 2]), big: 12n, tz: "2026-01-02T03:04:05.678Z" });
   });
 
   test("a server error rejects with its SQLSTATE, and the connection goes on", async () => {
-    await assert.rejects(async () => await sql`select 1/0`, (e: unknown) => e instanceof PostgresError && e.code === "22012");
-    assert.deepEqual(await sql`select 2 as two`, [{ two: 2 }]);
+    await assert.rejects(async () => await sql.query("select 1/0"), (e: unknown) => e instanceof PostgresError && e.code === "22012");
+    assert.deepEqual(await sql.query("select 2 as two"), [{ two: 2 }]);
   });
 
   test("statements are pipelined: many in flight on few connections", async () => {
-    const results = await Promise.all(Array.from({ length: 200 }, (_, i) => sql`select ${i}::int4 as i`));
+    const results = await Promise.all(Array.from({ length: 200 }, (_, i) => sql.query("select $1::int4 as i", [i])));
     assert.deepEqual(
       results.map((r) => (r[0] as { i: number }).i),
       Array.from({ length: 200 }, (_, i) => i),
@@ -135,23 +139,23 @@ describe("the Postgres client", { skip }, () => {
   });
 
   test("a transaction commits, and rolls back when its function throws", async () => {
-    await sql`drop table if exists t_tx`;
-    await sql`create table t_tx (id int primary key)`;
+    await sql.query("drop table if exists t_tx");
+    await sql.query("create table t_tx (id int primary key)");
     await sql.transaction(async (tx) => {
-      await tx`insert into t_tx values (1)`;
-      await tx`insert into t_tx values (2)`;
+      await tx.query("insert into t_tx values (1)");
+      await tx.query("insert into t_tx values (2)");
     });
     await assert.rejects(
       sql.transaction(async (tx) => {
-        await tx`insert into t_tx values (3)`;
+        await tx.query("insert into t_tx values (3)");
         throw new Error("no");
       }),
       /no/,
     );
-    assert.deepEqual(await sql`select id from t_tx order by id`, [{ id: 1 }, { id: 2 }]);
-    const level = await sql.transaction(async (tx) => tx`show transaction_isolation`, { isolationLevel: "Serializable" });
+    assert.deepEqual(await sql.query("select id from t_tx order by id"), [{ id: 1 }, { id: 2 }]);
+    const level = await sql.transaction(async (tx) => tx.query("show transaction_isolation"), { isolationLevel: "Serializable" });
     assert.deepEqual(level, [{ transaction_isolation: "serializable" }]);
-    const mode = await sql.transaction(async (tx) => tx`select current_setting('transaction_read_only') as ro, current_setting('transaction_deferrable') as d`, {
+    const mode = await sql.transaction(async (tx) => tx.query("select current_setting('transaction_read_only') as ro, current_setting('transaction_deferrable') as d"), {
       isolationLevel: "Serializable",
       readOnly: true,
       deferrable: true,
@@ -162,7 +166,7 @@ describe("the Postgres client", { skip }, () => {
   test("a COMMIT that the server answers with ROLLBACK is a failure", async () => {
     await assert.rejects(
       sql.transaction(async (tx) => {
-        await tx`select 1/0`.catch(() => {});
+        await tx.query("select 1/0").catch(() => {});
       }),
       /did not commit/,
     );
@@ -198,7 +202,7 @@ describe("the Postgres client", { skip }, () => {
       "~standard": { version: 1, vendor: "test", query: { dialect: "postgres", text, encode: () => [], decode: (rows: readonly (readonly (string | null)[])[]) => rows } },
     } as unknown as StandardQueryV1<{}, (string | null)[][], "postgres">;
     try {
-      const runs = await Promise.all(Array.from({ length: 6 }, (_, k) => (k % 2 ? one.query(raw) : one.unsafe(text).then((r) => r))));
+      const runs = await Promise.all(Array.from({ length: 6 }, (_, k) => (k % 2 ? one.query(raw) : one.query(text))));
       for (let k = 0; k < runs.length; k++) {
         const rows = runs[k] as unknown[];
         assert.equal(rows.length, 30);
@@ -255,7 +259,7 @@ describe("the Postgres client", { skip }, () => {
       ];
       const runs = await Promise.all(
         Array.from({ length: 12 }, (_, k) =>
-          k % 4 === 3 ? one.unsafe("select g as id, 'z' as name from generate_series(1, 3) g").then((r) => r) : one.query(shapes[k % 4]!),
+          k % 4 === 3 ? one.query("select g as id, 'z' as name from generate_series(1, 3) g") : one.query(shapes[k % 4]!),
         ),
       );
       for (let k = 0; k < runs.length; k++) {
@@ -289,7 +293,7 @@ describe("the Postgres client", { skip }, () => {
     const other = new Other(url!, { max: 1 });
     try {
       const runs = await Promise.all(
-        Array.from({ length: 8 }, (_, k) => (k % 2 ? other`select ${k}::int8 as n, now()::date::text as d` : sql`select ${k}::int8 as n, now()::date::text as d`).then((r) => r)),
+        Array.from({ length: 8 }, (_, k) => (k % 2 ? other.query("select $1::int8 as n, now()::date::text as d", [k]) : sql.query("select $1::int8 as n, now()::date::text as d", [k]))),
       );
       runs.forEach((rows, k) => assert.equal((rows as { n: bigint }[])[0]!.n, BigInt(k)));
       const q = typedQuery("select '1' as id", "o", ["id"]);
@@ -304,8 +308,314 @@ describe("the Postgres client", { skip }, () => {
     await assert.rejects(sql.query(q as never), /written for sqlite, not postgres/);
   });
 
-  test("a string with parameters runs too", async () => {
+  test("a string's parameters are an array, and anything else is refused", async () => {
     assert.deepEqual(await sql.query("select $1::int4 * 2 as x", [21]), [{ x: 42 }]);
+    await assert.rejects(sql.query("select $1::int4 as x", { x: 1 } as never), TypeError);
+    await assert.rejects(sql.watch("select $1::int4 as x", 1 as never), TypeError);
+    await assert.rejects(sql.query(1 as never), /a Standard Query or a string/);
+  });
+
+  describe("a nested transaction is a savepoint", () => {
+    before(async () => {
+      await sql.query("drop table if exists t_nested");
+      await sql.query("create table t_nested (id int primary key)");
+    });
+    const ids = async () => (await sql.query<{ id: number }>("select id from t_nested order by id")).map((r) => r.id);
+    const reset = () => sql.query("truncate t_nested");
+
+    test("its writes commit with the transaction around it, and its value comes back", async () => {
+      await reset();
+      const value = await sql.transaction(async (tx) => {
+        await tx.query("insert into t_nested values (1)");
+        return tx.transaction(async (sp) => {
+          await sp.query("insert into t_nested values (2)");
+          return sp.transaction(async (deeper) => {
+            await deeper.query("insert into t_nested values (3)");
+            return "deepest";
+          });
+        });
+      });
+      assert.equal(value, "deepest");
+      assert.deepEqual(await ids(), [1, 2, 3]);
+    });
+
+    test("when its function throws, its writes alone are undone, and the transaction goes on", async () => {
+      await reset();
+      await sql.transaction(async (tx) => {
+        await tx.query("insert into t_nested values (1)");
+        await assert.rejects(
+          tx.transaction(async (sp) => {
+            await sp.query("insert into t_nested values (2)");
+            throw new Error("no");
+          }),
+          /no/,
+        );
+        await tx.query("insert into t_nested values (3)");
+      });
+      assert.deepEqual(await ids(), [1, 3]);
+    });
+
+    test("a statement that failed in it undoes it, caught or not, and the transaction goes on", async () => {
+      await reset();
+      await sql.transaction(async (tx) => {
+        await tx.query("insert into t_nested values (1)");
+        await assert.rejects(tx.transaction((sp) => sp.query("insert into t_nested values (1)")), (e) => e instanceof PostgresError && e.code === "23505");
+        await assert.rejects(
+          tx.transaction(async (sp) => {
+            await sp.query("insert into t_nested values (2)");
+            await sp.query("select 1/0").catch(() => {});
+          }),
+          /nested transaction did not commit/,
+        );
+        await tx.query("insert into t_nested values (3)");
+      });
+      assert.deepEqual(await ids(), [1, 3]);
+    });
+
+    test("a statement issued as the transaction ends is refused, never run outside it", async () => {
+      await reset();
+      for (const fails of [true, false]) {
+        let late: Promise<unknown> | undefined;
+        const outcome = sql.transaction(async (tx) => {
+          // Pipelined ahead of the COMMIT or ROLLBACK, which then waits behind it while the late statement is issued.
+          void tx.query("select pg_sleep(0.2)").catch(() => {});
+          setTimeout(() => (late = tx.query("insert into t_nested values (1)").then(() => "ran", (e: { code?: string }) => e.code)), 50);
+          if (fails) throw new Error("no");
+        });
+        await outcome.catch(() => {});
+        assert.equal(await late, "UNSAFE_TRANSACTION");
+        assert.deepEqual(await ids(), []);
+      }
+    });
+
+    test("a nested transaction's handle ends with the transaction around it, and as its own function settles", async () => {
+      await reset();
+      let saved: Transaction | undefined;
+      let release!: () => void;
+      const released = new Promise<void>((r) => (release = r));
+      let inner: Promise<unknown> | undefined;
+      await sql.transaction(async (tx) => {
+        inner = tx.transaction(async (sp) => {
+          saved = sp;
+          await released;
+        });
+        await new Promise((r) => setTimeout(r, 20));
+      });
+      await assert.rejects(saved!.query("select 1"), (e: { code?: string; message: string }) => e.code === "UNSAFE_TRANSACTION" && !/reserve/.test(e.message));
+      release();
+      await assert.rejects(inner!, (e: { code?: string; message: string }) => e.code === "UNSAFE_TRANSACTION" && !/reserve/.test(e.message));
+      await sql.transaction(async (tx) => {
+        let late: Promise<unknown> | undefined;
+        await assert.rejects(
+          tx.transaction(async (sp) => {
+            void sp.query("select pg_sleep(0.1)").catch(() => {});
+            setTimeout(() => (late = sp.query("insert into t_nested values (9)").then(() => "ran", (e: { code?: string }) => e.code)), 20);
+            throw new Error("undone");
+          }),
+          /undone/,
+        );
+        assert.equal(await late, "UNSAFE_TRANSACTION");
+      });
+      assert.deepEqual(await ids(), []);
+    });
+
+    test("a statement on the transaction around one still open is refused, not undone with it after resolving", async () => {
+      await reset();
+      await sql.transaction(async (tx) => {
+        await assert.rejects(
+          tx.transaction(async (sp) => {
+            await assert.rejects(tx.query("insert into t_nested values (1)"), /has a nested transaction open/);
+            await sp.query("insert into t_nested values (2)");
+            throw new Error("undone");
+          }),
+          /undone/,
+        );
+        await tx.query("insert into t_nested values (3)");
+      });
+      assert.deepEqual(await ids(), [3]);
+    });
+
+    test("the transaction around it rolling back takes it along", async () => {
+      await reset();
+      await assert.rejects(
+        sql.transaction(async (tx) => {
+          await tx.transaction((sp) => sp.query("insert into t_nested values (1)"));
+          throw new Error("outer");
+        }),
+        /outer/,
+      );
+      assert.deepEqual(await ids(), []);
+    });
+
+    test("a second beside one still open is refused, and a nested handle refuses statements once it has ended", async () => {
+      await reset();
+      await sql.transaction(async (tx) => {
+        let saved: Transaction | undefined;
+        let release!: () => void;
+        const released = new Promise<void>((r) => (release = r));
+        const open = tx.transaction(async (sp) => {
+          saved = sp;
+          await released;
+        });
+        await assert.rejects(tx.transaction(async () => {}), /already has a nested transaction open/);
+        release();
+        await open;
+        await assert.rejects(saved!.query("select 1"), (e: { code?: string }) => e.code === "UNSAFE_TRANSACTION");
+        await assert.rejects(saved!.transaction(async () => {}), (e: { code?: string }) => e.code === "UNSAFE_TRANSACTION");
+        await tx.transaction(async () => {});
+      });
+    });
+  });
+
+  describe("a signal cancels a statement", () => {
+    const slow = "select pg_sleep(10)";
+    const q = {
+      "~standard": { version: 1, vendor: "test", query: { dialect: "postgres", text: slow, encode: () => [], decode: () => "done" } },
+    } as unknown as StandardQueryV1<{}, string, "postgres">;
+
+    test("running: it rejects with the signal's reason, the server stopped it, and the connection goes on", async () => {
+      const c = new Postgres(url!, { max: 1 });
+      try {
+        for (const run of [(signal: AbortSignal) => c.query(slow, [], { signal }), (signal: AbortSignal) => c.query(q, undefined, { signal })]) {
+          const controller = new AbortController();
+          const started = performance.now();
+          const running = run(controller.signal);
+          setTimeout(() => controller.abort(new Error("enough")), 50);
+          await assert.rejects(running, /enough/);
+          assert.ok(performance.now() - started < 5000);
+          assert.deepEqual(await c.query("select 1 as one"), [{ one: 1 }]);
+        }
+      } finally {
+        await c.end();
+      }
+    });
+
+    test("options in the place of a query's input are refused, where it takes none", async () => {
+      await assert.rejects(sql.query(q, { signal: new AbortController().signal } as never), /takes no input/);
+      await assert.rejects(sql.watch(q, { onValue() {} } as never), /takes no input/);
+    });
+
+    test("AbortSignal.timeout is a timeout for one call", async () => {
+      await assert.rejects(sql.query(slow, [], { signal: AbortSignal.timeout(50) }), (e: Error) => e.name === "TimeoutError");
+    });
+
+    test("already aborted: nothing is sent", async () => {
+      await sql.query("drop table if exists t_signal");
+      await sql.query("create table t_signal (id int)");
+      await assert.rejects(sql.query("insert into t_signal values (1)", [], { signal: AbortSignal.abort(new Error("before")) }), /before/);
+      assert.deepEqual(await sql.query("select id from t_signal"), []);
+      await sql.query("drop table t_signal");
+    });
+
+    test("queued behind others: it never runs, and those go on", async () => {
+      const c = new Postgres(url!, { max: 1 });
+      try {
+        const first = c.query("select pg_sleep(0.3)::text as s");
+        const controller = new AbortController();
+        const queued = c.query("select 2 as two", [], { signal: controller.signal });
+        controller.abort(new Error("no longer"));
+        await assert.rejects(queued, /no longer/);
+        assert.deepEqual(await first, [{ s: "" }]);
+      } finally {
+        await c.end();
+      }
+    });
+
+    test("one caller's abort stops only its own statement, on a client of one connection", async () => {
+      const c = new Postgres(url!, { max: 1 });
+      await c.query("drop table if exists t_signal_cross");
+      await c.query("create table t_signal_cross (id serial primary key)");
+      try {
+        let written = 0;
+        let stopped = 0;
+        for (let i = 0; i < 30; i++) {
+          const controller = new AbortController();
+          const mine = c.query("select pg_sleep(0.02)", [], { signal: controller.signal }).catch(() => {});
+          const other = c.query("insert into t_signal_cross default values returning (select 1 from pg_sleep(0.03))").then(
+            () => written++,
+            () => stopped++,
+          );
+          await new Promise((r) => setTimeout(r, 15 + (i % 8)));
+          controller.abort(new Error("mine alone"));
+          await Promise.all([mine, other]);
+        }
+        assert.deepEqual([written, stopped], [30, 0]);
+        assert.deepEqual(await c.query("select count(*)::int4 as n from t_signal_cross"), [{ n: 30 }]);
+      } finally {
+        await c.query("drop table t_signal_cross");
+        await c.end();
+      }
+    });
+
+    test("behind a slow statement, aborted before its turn: it never runs", async () => {
+      const c = new Postgres(url!, { max: 1 });
+      await c.query("drop table if exists t_signal_behind");
+      await c.query("create table t_signal_behind (id int)");
+      try {
+        const slow = c.query("select pg_sleep(0.3)::text as s");
+        const controller = new AbortController();
+        const behind = c.query("insert into t_signal_behind values (1)", [], { signal: controller.signal });
+        setTimeout(() => controller.abort(new Error("before its turn")), 50);
+        const started = performance.now();
+        await assert.rejects(behind, /before its turn/);
+        assert.ok(performance.now() - started < 200, "it rejects while it waits, not at its turn");
+        await slow;
+        assert.deepEqual(await c.query("select id from t_signal_behind"), []);
+      } finally {
+        await c.query("drop table t_signal_behind");
+        await c.end();
+      }
+    });
+
+    test("waiting for a connection a transaction holds: it rejects, and the connection is not lost", async () => {
+      const c = new Postgres(url!, { max: 1 });
+      try {
+        let release!: () => void;
+        const held = new Promise<void>((r) => (release = r));
+        const tx = c.transaction(() => held);
+        await new Promise((r) => setTimeout(r, 20));
+        await assert.rejects(c.query("select 1", [], { signal: AbortSignal.timeout(30) }), (e: Error) => e.name === "TimeoutError");
+        release();
+        await tx;
+        assert.deepEqual(await c.query("select 1 as one"), [{ one: 1 }]);
+      } finally {
+        await c.end();
+      }
+    });
+
+    test("a statement with a signal is refused and read as one without", async () => {
+      const signal = new AbortController().signal;
+      await assert.rejects(sql.query("begin", [], { signal }), (e: { code?: string }) => e.code === "UNSAFE_TRANSACTION");
+      assert.deepEqual(await sql.query("select $1::int4 as n", [3], { signal }), [{ n: 3 }]);
+      await sql.query("drop type if exists t_signal_mood");
+      await sql.query("create type t_signal_mood as enum ('up')");
+      const c = new Postgres(url!, { max: 1 });
+      try {
+        assert.deepEqual(await c.query("select array['up']::t_signal_mood[] as m", [], { signal }), [{ m: ["up"] }]);
+      } finally {
+        await c.end();
+      }
+    });
+
+    test("in a transaction: the statement stops, and what its failure means is the transaction's", async () => {
+      await assert.rejects(
+        sql.transaction(async (tx) => {
+          await tx.query(slow, [], { signal: AbortSignal.timeout(50) });
+        }),
+        (e: Error) => e.name === "TimeoutError",
+      );
+      const value = await sql.transaction(async (tx) => {
+        await assert.rejects(tx.transaction((sp) => sp.query(slow, [], { signal: AbortSignal.timeout(50) })), (e: Error) => e.name === "TimeoutError");
+        return (await tx.query<{ one: number }>("select 1 as one"))[0]!.one;
+      });
+      assert.equal(value, 1);
+    });
+
+    test("a statement that finished before the abort keeps its result", async () => {
+      const controller = new AbortController();
+      assert.deepEqual(await sql.query("select 1 as one", [], { signal: controller.signal }), [{ one: 1 }]);
+      controller.abort();
+    });
   });
 });
 
@@ -315,7 +625,7 @@ describe("authentication", { skip }, () => {
     test(`${user} signs in with its password`, async () => {
       const sql = new Postgres(`postgres://${user}:secret@127.0.0.1:${port}/postgres`);
       try {
-        assert.deepEqual(await sql`select current_user as u`, [{ u: user }]);
+        assert.deepEqual(await sql.query("select current_user as u"), [{ u: user }]);
       } finally {
         await sql.end();
       }
@@ -323,7 +633,7 @@ describe("authentication", { skip }, () => {
     test(`${user} with a wrong password is refused`, async () => {
       const sql = new Postgres(`postgres://${user}:wrong@127.0.0.1:${port}/postgres`);
       try {
-        await assert.rejects(async () => await sql`select 1`, (e: unknown) => e instanceof PostgresError && e.code === "28P01");
+        await assert.rejects(async () => await sql.query("select 1"), (e: unknown) => e instanceof PostgresError && e.code === "28P01");
       } finally {
         await sql.end();
       }

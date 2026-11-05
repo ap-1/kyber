@@ -3,22 +3,28 @@
  *
  * With `shared_preload_libraries = 'kyber'`, the first kyber.subscribe() in a database starts a
  * background worker for it. The worker holds the database's one logical slot and decodes the WAL
- * itself, through the same output plugin (decoder.c) the driver's streams use, so a commit reaches
- * exactly the subscriptions whose read sets it touches. It then reruns those subscriptions inside
+ * itself, through kyber's output plugin (decoder.c), so a commit reaches exactly the subscriptions
+ * whose read sets it touches. It then reruns those subscriptions inside
  * the server: one REPEATABLE READ transaction for the whole batch, a subtransaction per
  * subscription with the subscriber's role and settings (row-level security applies per
  * subscriber), the observer capturing what each run read. Each result is compared with the last,
- * and only the edits go to the client, through an unlogged outbox that kyber.next() reads.
+ * and only the edits go to the client, through a queue in shared memory (delivery.c) that
+ * kyber.next() reads. Nothing here writes to a table, so the worker runs on a hot standby as it does
+ * on a primary, from Postgres 16, which can decode WAL during recovery. A query whose plan shows the
+ * change alone says what its new result is does not run at all: the change is applied to the result
+ * it holds (delta.c, and "The delta path" below).
  *
  * Clients need no replication connection, no replication role and no slot of their own.
  *
+ * The worker is one session every subscriber shares, and it reruns one query at a time, so a rerun is held to limits only a superuser can change (kyber.rerun_timeout, kyber.rerun_lock_timeout, kyber.rerun_max_share) and leaves nothing behind (reset_session_state); docs/design.md says what each is for.
+ *
  * Subscriptions to the same statement with the same parameters, role and settings share one query:
- * one rerun, one result kept, its edits written to each subscription. Queries that differ only by their parameters or placeholder settings (a family) share a plan, and where the plan allows, one execution of it per batch (run_family).
+ * one rerun, one result's hashes kept, its edits written to each subscription. Queries that differ only by their parameters or placeholder settings share a plan and, where the plan allows, one execution of it (run_family).
  *
  *   kyber.subscribe(channel, query, params, settings, as_role) -> (id, epoch)
  *   kyber.unsubscribe(id)
  *   kyber.next(channel, after, wait_ms, epoch, until_lsn) -> setof (seq, sub, body)
- *   kyber.server() -> text            whether the worker can run here, and its state
+ *   kyber.server() -> text            whether the worker can run here, and its state: what it holds against kyber.max_worker_memory among it
  *
  * A body is JSON: the first result of a subscription and any result after its columns changed are
  * `{"cols": [[name, type oid], …], "rows": [[text, …], …], "txids": […]}`; a later one is
@@ -34,52 +40,99 @@
  * sees a gap in `n`, or rebuilds a result whose digest is not this one, subscribes again. Given `until_lsn`, kyber.next also returns when the worker gets that far, and ends with a
  * row for sub -1, `{"processed": lsn}`: every result of every commit before that position is in
  * the rows before it. A client that misses the epoch (the worker restarted) subscribes again: every
- * subscription lives in the worker's memory.
+ * subscription lives in the worker's memory. While the worker waits to make its slot (a first
+ * subscription in a database, with a transaction open anywhere in the server), kyber.next and
+ * kyber.server say so: at the end of a wait with nothing to read, a row for sub 0,
+ * `{"waiting": {"for": "transactions" | "logical_wal" | "primary", "seconds": n, "blockers": [{"pid": n,
+ * "application_name": text, "xact_seconds": n} | {"prepared": true}, …]}, "epoch": n}`, naming what
+ * it waits for. A worker that could not make one ends, and kyber.next says why, once for each
+ * client, `{"failed": message}`.
  */
 #include "postgres.h"
 
+#include <signal.h>
+#include <unistd.h>
+#include <sys/stat.h>
+#if defined(__APPLE__)
+#include <sys/sysctl.h>
+#endif
+
+#include "access/detoast.h"
 #include "access/xact.h"
 #include "access/xlog.h"
 #include "access/xlogreader.h"
+#if PG_VERSION_NUM >= 150000
+#include "access/xlogrecovery.h"
+#endif
 #include "access/xlogutils.h"
+#if PG_VERSION_NUM >= 150000
+#include "access/xlogrecovery.h"
+#endif
 #include "access/transam.h"
 #include "catalog/dependency.h"
 #include "catalog/pg_authid.h"
+#include "catalog/pg_database.h"
 #include "catalog/pg_language.h"
 #include "catalog/pg_proc.h"
 #include "catalog/pg_type.h"
+#include "commands/dbcommands.h"
+#include "commands/defrem.h"
+#include "commands/prepare.h"
 #include "common/hashfn.h"
 #include "executor/executor.h"
+#include "executor/functions.h"
 #include "executor/nodeSubplan.h"
 #include "executor/spi.h"
+#include "executor/tuptable.h"
 #include "nodes/nodeFuncs.h"
 #include "nodes/params.h"
 #include "fmgr.h"
 #include "funcapi.h"
 #include "lib/ilist.h"
 #include "lib/stringinfo.h"
+#include "mb/pg_wchar.h"
 #include "miscadmin.h"
-#include "executor/functions.h"
+#include "optimizer/planner.h"
 #include "parser/parse_param.h"
 #include "pgstat.h"
 #include "port/atomics.h"
 #include "portability/instr_time.h"
 #include "postmaster/bgworker.h"
+#include "postmaster/interrupt.h"
 #include "replication/decode.h"
 #include "replication/logical.h"
+#if PG_VERSION_NUM >= 190000
+#include "replication/logicalctl.h"
+#endif
 #include "replication/slot.h"
+#include "replication/walreceiver.h"
+#if PG_VERSION_NUM >= 160000
+#include "replication/walsender_private.h"
+#endif
+#if PG_VERSION_NUM >= 190000
+#include "replication/logicalctl.h"
+#endif
 #include "storage/condition_variable.h"
+#include "storage/fd.h"
 #include "storage/ipc.h"
+#include "storage/lock.h"
 #include "storage/latch.h"
+#include "storage/lmgr.h"
 #include "storage/lwlock.h"
+#include "storage/proclist.h"
 #include "storage/proc.h"
+#include "storage/procarray.h"
 #include "storage/shmem.h"
+#include "storage/sinval.h"
 #include "storage/spin.h"
+#include "storage/standby.h"
 #include "tcop/tcopprot.h"
 #include "tcop/utility.h"
 #include "utils/acl.h"
 #include "utils/array.h"
+#include "utils/backend_status.h"
 #include "utils/builtins.h"
+#include "utils/fmgrprotos.h"
 #include "utils/guc.h"
 #include "utils/hsearch.h"
 #include "utils/inval.h"
@@ -90,16 +143,19 @@
 #include "utils/plancache.h"
 #include "utils/snapmgr.h"
 #include "utils/syscache.h"
+#include "utils/timeout.h"
 #include "utils/timestamp.h"
 #include "utils/tuplestore.h"
+#include "utils/varlena.h"
 #include "utils/wait_event.h"
 
 #include "kyber.h"
 
 #define KYBER_MAX_DBS 32
-#define KYBER_MAX_CHANNELS 4096
 #define LEASE_SECONDS 60
-/* How long the worker waits for a commit to wake it before it looks at the WAL anyway. */
+/* How often a clients' wakeups go out while a batch runs: bodies are readable as soon as they are queued. */
+#define WAKE_EVERY_MS 2
+/* How long the worker waits for a commit, or on a standby a replayed record, to wake it before it looks at the WAL anyway. */
 #define IDLE_WAIT_MS 100
 /*
  * The most queries one batch reruns, and the longest it runs for, whichever comes first. A batch
@@ -113,13 +169,55 @@
 #ifndef KYBER_BATCH_MAX_MS
 #define KYBER_BATCH_MAX_MS 50
 #endif
-/*
- * The most queries one family runs before the rows it holds are turned into edits and let go, so that a family holds no more than this many results.
- */
-#ifndef KYBER_FAMILY_MAX_QUERIES
-#define KYBER_FAMILY_MAX_QUERIES 256
-#endif
 #define IDLE_EXIT_MS 60000
+/* How long past its limit a rerun that takes no notice of the cancel keeps the worker, before the worker ends. */
+#define RERUN_GRACE_MS 10000
+/* How soon a rerun that met a lock it would have to wait for tries again. */
+#define LOCK_RETRY_MS 200
+/* A query not known to be blocked until it waits (it has not run yet), the longest it is put off, each wait doubling it. */
+#define LOCK_RETRY_MAX_MS 5000
+/* For how long after a rerun met such a lock each rerun looks first (rerun_blocked), and waits for at most this long. */
+#define LOCK_WARY_MS 5000
+#define LOCK_WARY_TIMEOUT_MS 1
+/* A rerun this long or longer is an expensive query's: the cheap ones go first, and one that has waited this long past its time leads every other batch. */
+#define EXPENSIVE_RERUN_MS 10
+/*
+ * The most queries one family runs, and the longest, before their rows are turned into edits and go out: a family holds its results, and what it delivers waits for its end. Of these rows, a batch holds no more than this many bytes.
+ */
+#define KYBER_FAMILY_MAX_QUERIES 256
+#define KYBER_FAMILY_MAX_MS 5
+#define KYBER_FAMILY_MAX_BYTES (4 * 1024 * 1024)
+#define EXPENSIVE_WAIT_MS 1000
+/* The most copies of a CTE's query a rerun's planner may make; 100 chained CTEs plan in about 20 ms. */
+#define MAX_CTE_COPIES 100
+/* How often kyber.server()'s report of the queries read whole is made again, at most, and its size. */
+#define COARSE_REPORT_MS 1000
+#define COARSE_REPORT_SIZE 2048
+#define COARSE_STATEMENT_BYTES 200
+/* How long a statement that needs a database's worker gone waits for it; and how long the mark that keeps another from starting outlives a backend that died. */
+#define CLOSE_WAIT_MS 10000
+#define CLOSE_MARK_MS 60000
+/* A slot's name, every part of which says whose it is: the database, the timeline, and this copy of the cluster. */
+#define SLOT_PREFIX "kyber_worker_"
+#if PG_VERSION_NUM >= 190000
+#define SLOT_ACTIVE(s) ((s)->active_proc != INVALID_PROC_NUMBER)
+#else
+#define SLOT_ACTIVE(s) ((s)->active_pid != 0)
+#endif
+#if PG_VERSION_NUM >= 160000
+#define SLOT_INVALID(s) ((s)->data.invalidated != RS_INVAL_NONE)
+#else
+#define SLOT_INVALID(s) (!XLogRecPtrIsInvalid((s)->data.invalidated_at))
+#endif
+
+/* What a database's worker is doing about its slot. */
+typedef enum SlotState
+{
+	SLOT_NONE,					/* no slot yet */
+	SLOT_ENABLING,				/* waiting for every process to write logical WAL (Postgres 19, wal_level = replica) */
+	SLOT_MAKING,				/* waiting for the transactions running now to end, which a new slot must; on a standby, for the primary to log them */
+	SLOT_READY
+} SlotState;
 
 /* Shared memory: a worker per database, and the condition variable its clients wait on. */
 typedef struct KyberDb
@@ -128,36 +226,51 @@ typedef struct KyberDb
 	pid_t		pid;
 	bool		starting;
 	uint64		epoch;
+	SlotState	slot;
+	TimestampTz slot_since;		/* when it began waiting */
+	pg_atomic_uint64 client_seen;	/* when a client last called: a wait for a slot nobody wants ends */
+	char		failure[256];	/* why the last worker could not make its slot */
+	TimestampTz closing_until;	/* no worker may start: its database is on its way out */
 	Latch	   *latch;
-	bool		requests;		/* a client committed a request since the worker last read them */
-	ConditionVariable cv;		/* the outbox was written, or the worker got further */
+	dsa_pointer requests;		/* the requests clients committed since the worker last read them, newest first */
+	bool		sweep;			/* a channel lost its lease: its subscriptions are to be dropped at once */
+	ConditionVariable cv;		/* a client that waits for a position: the worker got further, or queued results */
 	XLogRecPtr	processed;		/* every commit before it is decoded, and its reruns' results written */
 	XLogRecPtr	sync_wanted;	/* the furthest position a client waits in kyber.next for */
+	uint64		sync_asked;		/* counts the clients that asked for a position */
+	uint64		sync_done;		/* the worker took in the queue of messages after this many asked, and reran what it said */
 	int32		nqueries;
 	int32		nsubs;
 	uint64		reruns;
+	uint64		conflicts;		/* reruns a recovery conflict cancelled, and that ran again */
+	uint64		overran;		/* the key's hash of the query that ended the last worker; 0 for none */
+	uint64		checks;			/* the read sets changes were checked against one by one */
+	int32		ncoarse;		/* queries whose last run read a table whole, so that every write to it reruns them */
+	char		coarse[COARSE_REPORT_SIZE];	/* a JSON array of the commonest of them */
+	uint64		memory;			/* what its budget counts, in bytes */
+	uint64		max_memory;		/* the budget, in bytes; 0 for none */
+	uint64		decoding;		/* what the decoding of transactions holds beside it, in bytes */
 	uint64		families;		/* runs of one executor state for more than one query */
 	uint64		family_queries;	/* the queries those ran */
-	int32		nplans;
+	int32		nplans;			/* the plans it keeps */
+	uint64		deltas;			/* changes of results made by applying commits, without a rerun */
+	int32		ndelta;			/* queries on the delta path */
+	uint64		delta_breaks;	/* turns a query ran because applying its changes would have cost more */
+	uint64		delta_checks;	/* runs that held a built result against a real one */
+	uint64		delta_mismatches;	/* of them, found to differ with no commit to explain it */
+	uint64		delta_revalidations;	/* runs because a cache invalidation made a classification stale */
 } KyberDb;
-
-/* A client's channel, and when it last called: its lease, kept without a lock on any row. */
-typedef struct KyberChannel
-{
-	Oid			dboid;
-	int64		channel;
-	Oid			owner;			/* the role whose channel it is */
-	TimestampTz seen;
-	int64		acked;			/* the client has every result up to this seq */
-	int64		cleared;		/* the worker deleted every result up to this seq */
-} KyberChannel;
 
 typedef struct KyberShared
 {
 	slock_t		mutex;
 	pg_atomic_uint64 next_id;
+	/* A slot may have nobody to come back for it: a server started, or a worker with subscriptions ended. */
+	bool		sweep_needed;
+	TimestampTz sweep_after;
+	TimestampTz keep_until;		/* a slot of this copy of the cluster waits this long for its clients; 0 when not reckoned yet */
+	uint64		slot_tag;		/* this copy of the cluster, in its slots' names */
 	KyberDb		dbs[KYBER_MAX_DBS];
-	KyberChannel channels[KYBER_MAX_CHANNELS];
 } KyberShared;
 
 static KyberShared *shared = NULL;
@@ -173,9 +286,55 @@ kyber_shmem_request(void)
 {
 	if (prev_shmem_request)
 		prev_shmem_request();
-	RequestAddinShmemSpace(MAXALIGN(sizeof(KyberShared)));
+	RequestAddinShmemSpace(add_size(MAXALIGN(sizeof(KyberShared)), kyber_delivery_shmem_size()));
 }
 #endif
+
+/*
+ * What tells this copy of a cluster from another, which holds the same system identifier and the same
+ * files: its directory's identity on disk, and the machine's boot. A copy, a clone of its volume or a
+ * restore has another of one or the other; a restart, or a crash, neither. A reboot looks like a
+ * copy, which costs one wait for a new slot.
+ */
+static uint64
+cluster_tag(void)
+{
+	struct
+	{
+		uint64		dev;
+		uint64		ino;
+		char		boot[64];
+	}			id;
+	struct stat st;
+
+	memset(&id, 0, sizeof(id));
+	if (stat(DataDir, &st) == 0)
+	{
+		id.dev = (uint64) st.st_dev;
+		id.ino = (uint64) st.st_ino;
+	}
+#if defined(__APPLE__)
+	{
+		struct timeval boot;
+		size_t		size = sizeof(boot);
+
+		if (sysctlbyname("kern.boottime", &boot, &size, NULL, 0) == 0)
+			memcpy(id.boot, &boot, Min(size, sizeof(id.boot)));
+	}
+#else
+	{
+		FILE	   *f = fopen("/proc/sys/kernel/random/boot_id", "r");
+
+		if (f != NULL)
+		{
+			if (fgets(id.boot, sizeof(id.boot), f) == NULL)
+				id.boot[0] = '\0';
+			fclose(f);
+		}
+	}
+#endif
+	return hash_bytes_extended((const unsigned char *) &id, sizeof(id), 0);
+}
 
 static void
 kyber_shmem_startup(void)
@@ -193,13 +352,21 @@ kyber_shmem_startup(void)
 		memset(shared, 0, sizeof(KyberShared));
 		SpinLockInit(&shared->mutex);
 		pg_atomic_init_u64(&shared->next_id, 1);
+		shared->sweep_needed = true;
+		shared->slot_tag = cluster_tag();
 		for (i = 0; i < KYBER_MAX_DBS; i++)
+		{
 			ConditionVariableInit(&shared->dbs[i].cv);
+			pg_atomic_init_u64(&shared->dbs[i].client_seen, 0);
+		}
 	}
+	kyber_delivery_shmem_init();
 	LWLockRelease(AddinShmemInitLock);
 }
 
 static void wake_callback(XactEvent event, void *arg);
+static void kyber_process_utility(PlannedStmt *pstmt, const char *queryString, bool readOnlyTree, ProcessUtilityContext context, ParamListInfo params, QueryEnvironment *queryEnv, DestReceiver *dest, QueryCompletion *qc);
+static ProcessUtility_hook_type prev_process_utility = NULL;
 
 void
 kyber_worker_init(void)
@@ -207,11 +374,13 @@ kyber_worker_init(void)
 	if (!process_shared_preload_libraries_in_progress)
 		return;
 	RegisterXactCallback(wake_callback, NULL);
+	prev_process_utility = ProcessUtility_hook;
+	ProcessUtility_hook = kyber_process_utility;
 #if PG_VERSION_NUM >= 150000
 	prev_shmem_request = shmem_request_hook;
 	shmem_request_hook = kyber_shmem_request;
 #else
-	RequestAddinShmemSpace(MAXALIGN(sizeof(KyberShared)));
+	RequestAddinShmemSpace(add_size(MAXALIGN(sizeof(KyberShared)), kyber_delivery_shmem_size()));
 #endif
 	prev_shmem_startup = shmem_startup_hook;
 	shmem_startup_hook = kyber_shmem_startup;
@@ -223,8 +392,20 @@ require_shared(void)
 	if (shared == NULL)
 		ereport(ERROR,
 				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
-				 errmsg("live queries inside the server need kyber preloaded"),
+				 errmsg("live queries inside the server need kyber preloaded (shared_preload_libraries)"),
 				 errhint("Set shared_preload_libraries = 'kyber' and restart the server.")));
+}
+
+static KyberDb *my_db = NULL;
+
+/* A live query that calls kyber's own functions would have the worker wait on itself, or subscribe in its own batch; and what the others read (the worker's state, the WAL's end) changes with no write. */
+static void
+refuse_in_worker(void)
+{
+	if (my_db != NULL)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("a live query cannot call kyber's own functions")));
 }
 
 /* Gives a slot to a database, with nothing of the one that had it before. Under the mutex. */
@@ -232,16 +413,36 @@ static KyberDb *
 claim_slot(KyberDb *db, Oid dboid)
 {
 	db->dboid = dboid;
+	db->slot = SLOT_NONE;
+	db->failure[0] = '\0';
+	db->closing_until = 0;
 	db->latch = NULL;
-	db->requests = false;
+	db->requests = InvalidDsaPointer;
+	db->sweep = false;
 	db->processed = InvalidXLogRecPtr;
 	db->sync_wanted = InvalidXLogRecPtr;
+	db->sync_asked = 0;
+	db->sync_done = 0;
 	db->nqueries = 0;
 	db->nsubs = 0;
 	db->reruns = 0;
+	db->conflicts = 0;
+	db->overran = 0;
+	db->checks = 0;
+	db->ncoarse = 0;
+	strcpy(db->coarse, "[]");
+	db->memory = 0;
+	db->max_memory = 0;
+	db->decoding = 0;
 	db->families = 0;
 	db->family_queries = 0;
 	db->nplans = 0;
+	db->deltas = 0;
+	db->ndelta = 0;
+	db->delta_breaks = 0;
+	db->delta_checks = 0;
+	db->delta_mismatches = 0;
+	db->delta_revalidations = 0;
 	return db;
 }
 
@@ -257,6 +458,7 @@ static KyberDb *
 find_db(Oid dboid, bool *launch)
 {
 	KyberDb    *db = NULL;
+	TimestampTz now = launch ? GetCurrentTimestamp() : 0;
 	int			i;
 
 	SpinLockAcquire(&shared->mutex);
@@ -266,58 +468,84 @@ find_db(Oid dboid, bool *launch)
 	for (i = 0; i < KYBER_MAX_DBS && db == NULL && launch; i++)
 		if (shared->dbs[i].dboid == InvalidOid)
 			db = claim_slot(&shared->dbs[i], dboid);
+	/* One whose last worker ended over a query goes last: its mark is what makes that database's next worker refuse the query. */
 	for (i = 0; i < KYBER_MAX_DBS && db == NULL && launch; i++)
-		if (shared->dbs[i].pid == 0 && !shared->dbs[i].starting)
+		if (shared->dbs[i].pid == 0 && !shared->dbs[i].starting && shared->dbs[i].overran == 0)
 			db = claim_slot(&shared->dbs[i], dboid);
-	if (db != NULL && launch && db->pid == 0 && !db->starting)
+	for (i = 0; i < KYBER_MAX_DBS && db == NULL && launch; i++)
+		if (shared->dbs[i].pid == 0 && !shared->dbs[i].starting && shared->dbs[i].closing_until <= now)
+			db = claim_slot(&shared->dbs[i], dboid);
+	if (db != NULL && launch && db->pid == 0 && !db->starting && db->closing_until <= now)
 	{
 		db->starting = true;
+		db->failure[0] = '\0';
+		pg_atomic_write_u64(&db->client_seen, (uint64) now);
 		*launch = true;
 	}
 	SpinLockRelease(&shared->mutex);
 	return db;
 }
 
-/*
- * SPI runs as the superuser that owns kyber's tables, then as the caller again; an error in
- * between ends the transaction, which restores the caller.
- */
-typedef struct Caller
-{
-	Oid			user;
-	int			sec;
-} Caller;
-
-static Caller
-as_owner(void)
-{
-	Caller		c;
-
-	GetUserIdAndSecContext(&c.user, &c.sec);
-	SetUserIdAndSecContext(BOOTSTRAP_SUPERUSERID, c.sec | SECURITY_LOCAL_USERID_CHANGE);
-	return c;
-}
-
-static void
-as_caller(Caller c)
-{
-	SetUserIdAndSecContext(c.user, c.sec);
-}
-
 /* ---------------------------------------------------------------------------------------------
  * The client's side
  */
 
-/* Starts the worker for this database when none runs, and waits until it is ready. */
+/*
+ * Refuses, with the reason, a server that cannot run the worker. The kyber.worker setting keeps it off
+ * a server that preloads kyber, so that live queries run only on a replica. On a standby, decoding
+ * needs Postgres 16, and the primary's WAL to be logical.
+ */
+static void
+refuse_no_worker(void)
+{
+	if (!kyber_worker_enabled)
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("live queries are turned off on this server (kyber.worker = off)"),
+				 errhint("Connect to a server where kyber.worker is on, such as a standby, or set it on and reload.")));
+	if (!RecoveryInProgress())
+		return;
+#if PG_VERSION_NUM < 160000
+	ereport(ERROR,
+			(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+			 errmsg("live queries on a standby need Postgres 16 or later, which can decode WAL during recovery; this server is %s", PG_VERSION),
+			 errhint("Connect to the primary for live queries.")));
+#else
+	if (!XLogLogicalInfoActive())
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("live queries on a standby need wal_level = logical on the standby")));
+#if PG_VERSION_NUM >= 190000
+	if (!IsLogicalDecodingEnabled())
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("live queries on a standby need the primary's effective_wal_level to be logical"),
+				 errhint("On the primary, set wal_level = logical, or create a logical slot there, which turns it on while wal_level is replica.")));
+#else
+	if (GetActiveWalLevelOnStandby() < WAL_LEVEL_LOGICAL)
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("live queries on a standby need wal_level = logical on the primary")));
+#endif
+#endif
+}
+
+/*
+ * Starts the worker for this database when none runs, and waits until it has said so, which it does
+ * before it makes its slot: that may take as long as a transaction stays open, and it goes on in the
+ * background while kyber.next and kyber.server say what it waits for.
+ */
 static KyberDb *
 ensure_worker(void)
 {
 	bool		launch = false;
-	KyberDb    *db = find_db(MyDatabaseId, &launch);
-	int			waited = 0;
+	KyberDb    *db;
 
+	refuse_no_worker();
+	db = find_db(MyDatabaseId, &launch);
 	if (db == NULL)
 		ereport(ERROR, (errmsg("kyber runs workers for at most %d databases at once", KYBER_MAX_DBS)));
+	pg_atomic_write_u64(&db->client_seen, (uint64) GetCurrentTimestamp());
 	if (launch)
 	{
 		BackgroundWorker w;
@@ -328,7 +556,8 @@ ensure_worker(void)
 		snprintf(w.bgw_name, BGW_MAXLEN, "kyber worker for database %u", MyDatabaseId);
 		snprintf(w.bgw_type, BGW_MAXLEN, "kyber worker");
 		w.bgw_flags = BGWORKER_SHMEM_ACCESS | BGWORKER_BACKEND_DATABASE_CONNECTION;
-		w.bgw_start_time = BgWorkerStart_RecoveryFinished;
+		/* Consistent is the earliest a backend can ask, and a standby never finishes recovery. */
+		w.bgw_start_time = BgWorkerStart_ConsistentState;
 		w.bgw_restart_time = BGW_NEVER_RESTART;
 		snprintf(w.bgw_library_name, BGW_MAXLEN, "kyber");
 		snprintf(w.bgw_function_name, BGW_MAXLEN, "kyber_worker_main");
@@ -344,120 +573,283 @@ ensure_worker(void)
 					 errhint("Raise max_worker_processes: each database with live queries runs one worker.")));
 		}
 	}
-	/* Ready once it has its slot: it says so by its pid. */
+	/* Ready once it has said so, by its pid. */
 	for (;;)
 	{
 		pid_t		pid;
 		bool		starting;
+		char		failure[sizeof(db->failure)];
 
 		SpinLockAcquire(&shared->mutex);
 		pid = db->pid;
 		starting = db->starting;
+		memcpy(failure, db->failure, sizeof(failure));
 		SpinLockRelease(&shared->mutex);
 		if (pid != 0)
 			break;
-		if (!starting || waited > 30000)
+		if (failure[0] != '\0')
+			ereport(ERROR, (errmsg("kyber's worker could not start: %s", failure)));
+		if (!starting)
 			ereport(ERROR, (errmsg("kyber's worker did not start; the server log says why")));
 		(void) WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH, 10, PG_WAIT_EXTENSION);
 		ResetLatch(MyLatch);
-		waited += 10;
 		CHECK_FOR_INTERRUPTS();
 	}
 	return db;
 }
 
 /*
- * Renews a channel's lease, and records what its client has acknowledged; a full table takes the
- * slot of the longest silent one. A channel is its first role's: another role that names it
- * neither keeps it alive nor acknowledges its results. Returns false when the channel held no
- * lease, so that it starts one: its client was silent too long (or lost its slot to a full table),
- * and the worker dropped, or is about to drop, every subscription on it.
+ * A request to the worker. A subscription made in a transaction takes effect if that transaction
+ * commits, and when it commits, so its first result shows what the transaction wrote: the requests
+ * wait here, in the transaction's memory, get their shared memory before the commit, where an error
+ * can still abort it, and are linked for the worker after it, where none can.
  */
-static bool
-touch_channel(int64 channel, int64 acked, Oid owner)
+typedef struct KyberRequest
 {
-	TimestampTz now = GetCurrentTimestamp();
-	KyberChannel *slot = NULL;
-	bool		held = false;
+	dsa_pointer next;
+	dsa_pointer self;
+	int64		id;
+	int64		channel;
+	Oid			role;
+	Oid			owner;
+	int32		max_rows;
+	int32		max_bytes;
+	bool		drop;
+	int32		nparams;
+	int32		nsettings;
+	Size		size;
+	char		data[FLEXIBLE_ARRAY_MEMBER];	/* the query, then each parameter and setting: 'n', or 'v' and its text */
+} KyberRequest;
+
+typedef struct PendingRequest
+{
+	KyberDb    *db;
+	uint64		epoch;			/* the worker it is for: another knows nothing of the client's channel, and it tells the client so */
+	SubTransactionId subid;
+	KyberRequest *local;
+	KyberRequest *in_shared;
+} PendingRequest;
+
+static List *pending_requests = NIL;
+
+static void
+free_requests(dsa_pointer p)
+{
+	while (DsaPointerIsValid(p))
+	{
+		KyberRequest *r = kyber_delivery_address(p);
+		dsa_pointer next = r->next;
+
+		kyber_delivery_free(p);
+		p = next;
+	}
+}
+
+static void
+request_xact_callback(XactEvent event, void *arg)
+{
+	ListCell   *lc;
+
+	if (pending_requests == NIL)
+		return;
+	switch (event)
+	{
+		case XACT_EVENT_PRE_PREPARE:
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("cannot PREPARE a transaction that made or dropped a live query")));
+			break;
+		case XACT_EVENT_PRE_COMMIT:
+			foreach(lc, pending_requests)
+			{
+				PendingRequest *p = lfirst(lc);
+				Size		size = offsetof(KyberRequest, data) + p->local->size;
+				dsa_pointer d = kyber_delivery_allocate(size);
+
+				if (!DsaPointerIsValid(d))
+					ereport(ERROR,
+							(errcode(ERRCODE_OUT_OF_MEMORY),
+							 errmsg("kyber's shared memory has no room for this request (kyber.delivery_memory is %d MB)", kyber_delivery_memory)));
+				p->in_shared = kyber_delivery_address(d);
+				memcpy(p->in_shared, p->local, size);
+				p->in_shared->self = d;
+			}
+			break;
+		case XACT_EVENT_COMMIT:
+			{
+				PendingRequest *first = linitial(pending_requests);
+				KyberDb    *db = first->db;
+				Latch	   *latch;
+				dsa_pointer unused = InvalidDsaPointer;
+
+				SpinLockAcquire(&shared->mutex);
+				foreach(lc, pending_requests)
+				{
+					PendingRequest *p = lfirst(lc);
+					bool		ours = db->dboid == MyDatabaseId && db->pid != 0 && db->epoch == p->epoch;
+
+					p->in_shared->next = ours ? db->requests : unused;
+					if (ours)
+						db->requests = p->in_shared->self;
+					else
+						unused = p->in_shared->self;
+				}
+				latch = db->latch;
+				SpinLockRelease(&shared->mutex);
+				free_requests(unused);
+				if (latch)
+					SetLatch(latch);
+				pending_requests = NIL;
+			}
+			break;
+		case XACT_EVENT_ABORT:
+			foreach(lc, pending_requests)
+			{
+				PendingRequest *p = lfirst(lc);
+
+				if (p->in_shared)
+					kyber_delivery_free(p->in_shared->self);
+			}
+			pending_requests = NIL;
+			break;
+		default:
+			break;
+	}
+}
+
+/* A savepoint rolled back takes its requests with it; one released leaves them to its parent. */
+static void
+request_subxact_callback(SubXactEvent event, SubTransactionId sub, SubTransactionId parent, void *arg)
+{
+	ListCell   *lc;
+
+	if (event != SUBXACT_EVENT_ABORT_SUB && event != SUBXACT_EVENT_COMMIT_SUB)
+		return;
+	foreach(lc, pending_requests)
+	{
+		PendingRequest *p = lfirst(lc);
+
+		if (p->subid != sub)
+			continue;
+		if (event == SUBXACT_EVENT_COMMIT_SUB)
+			p->subid = parent;
+		else
+			pending_requests = foreach_delete_current(pending_requests, lc);
+	}
+}
+
+/* An array's elements in a request: 'n' for a NULL, else 'v' and its text. */
+static int
+append_items(StringInfo data, Datum array, bool isnull)
+{
+	Datum	   *elems;
+	bool	   *nulls;
+	int			n = 0;
 	int			i;
 
-	SpinLockAcquire(&shared->mutex);
-	for (i = 0; i < KYBER_MAX_CHANNELS; i++)
+	if (isnull)
+		return 0;
+	deconstruct_array(DatumGetArrayTypeP(array), TEXTOID, -1, false, TYPALIGN_INT, &elems, &nulls, &n);
+	for (i = 0; i < n; i++)
 	{
-		KyberChannel *c = &shared->channels[i];
-
-		if (c->dboid == MyDatabaseId && c->channel == channel)
+		if (nulls[i])
+			appendStringInfoChar(data, 'n');
+		else
 		{
-			if (c->owner != owner)
-			{
-				SpinLockRelease(&shared->mutex);
-				return true;
-			}
-			slot = c;
-			held = true;
-			break;
+			char	   *v = TextDatumGetCString(elems[i]);
+
+			appendStringInfoChar(data, 'v');
+			appendBinaryStringInfo(data, v, strlen(v) + 1);
+			pfree(v);
 		}
-		if (slot == NULL || (slot->dboid != InvalidOid && (c->dboid == InvalidOid || c->seen < slot->seen)))
-			slot = c;
 	}
-	if (!held)
-		slot->acked = slot->cleared = 0;
-	slot->dboid = MyDatabaseId;
-	slot->channel = channel;
-	slot->owner = owner;
-	slot->seen = now;
-	if (acked > slot->acked)
-		slot->acked = acked;
-	SpinLockRelease(&shared->mutex);
-	return held;
+	return n;
 }
 
-/* Wakes the worker when the transaction that wrote a request commits. */
-static KyberDb *signal_at_commit = NULL;
-
+/* Keeps a request for the end of this transaction. */
 static void
-signal_callback(XactEvent event, void *arg)
+request(KyberDb *db, uint64 epoch, int64 id, int64 channel, Oid role, Oid owner, bool drop, const char *query, Datum params, bool noparams, Datum settings, bool nosettings)
 {
-	KyberDb    *db = signal_at_commit;
+	static bool registered = false;
+	MemoryContext old = MemoryContextSwitchTo(TopTransactionContext);
+	StringInfoData data;
+	PendingRequest *p = palloc0(sizeof(PendingRequest));
+	int			nparams;
+	int			nsettings;
+	KyberRequest *r;
 
-	if (db == NULL)
+	if (!registered)
+	{
+		RegisterXactCallback(request_xact_callback, NULL);
+		RegisterSubXactCallback(request_subxact_callback, NULL);
+		registered = true;
+	}
+	initStringInfo(&data);
+	if (query)
+		appendBinaryStringInfo(&data, query, strlen(query) + 1);
+	nparams = append_items(&data, params, noparams);
+	nsettings = append_items(&data, settings, nosettings);
+	r = palloc0(offsetof(KyberRequest, data) + data.len);
+	r->id = id;
+	r->channel = channel;
+	r->role = role;
+	r->owner = owner;
+	r->max_rows = kyber_max_result_rows;
+	r->max_bytes = kyber_max_result_bytes;
+	r->drop = drop;
+	r->nparams = nparams;
+	r->nsettings = nsettings;
+	r->size = data.len;
+	memcpy(r->data, data.data, data.len);
+	pfree(data.data);
+	p->db = db;
+	p->epoch = epoch;
+	p->subid = GetCurrentSubTransactionId();
+	p->local = r;
+	pending_requests = lappend(pending_requests, p);
+	MemoryContextSwitchTo(old);
+}
+
+/* A subscription runs as a role its subscriber could SET ROLE to: its policies are that role's. */
+static bool
+may_subscribe_as(Oid member, Oid role)
+{
+#if PG_VERSION_NUM >= 160000
+	return member_can_set_role(member, role);
+#else
+	return is_member_of_role(member, role);
+#endif
+}
+
+static void slot_name(char *name, Oid dboid);
+
+/*
+ * A worker with no slot yet waits for every transaction with an xid to end, and a slot it has to make
+ * waits for this one too: its first result could only come after a commit that is waiting for it.
+ */
+static void
+refuse_waiting_on_self(void)
+{
+	KyberDb    *db;
+	char		name[NAMEDATALEN];
+	bool		ready = false;
+
+	if (!TransactionIdIsValid(GetTopTransactionIdIfAny()))
 		return;
-	if (event == XACT_EVENT_COMMIT || event == XACT_EVENT_PARALLEL_COMMIT)
+	db = find_db(MyDatabaseId, NULL);
+	if (db != NULL)
 	{
-		Latch	   *latch;
-
 		SpinLockAcquire(&shared->mutex);
-		db->requests = true;
-		latch = db->latch;
+		ready = db->dboid == MyDatabaseId && db->pid != 0 && db->slot == SLOT_READY;
 		SpinLockRelease(&shared->mutex);
-		if (latch)
-			SetLatch(latch);
 	}
-	if (event == XACT_EVENT_COMMIT || event == XACT_EVENT_PARALLEL_COMMIT || event == XACT_EVENT_ABORT || event == XACT_EVENT_PARALLEL_ABORT)
-		signal_at_commit = NULL;
-}
-
-static bool callback_registered = false;
-
-static void
-request(KyberDb *db, const char *sql, int nargs, Oid *types, Datum *values, const char *nulls)
-{
-	int			ret;
-	Caller		caller = as_owner();
-
-	if (SPI_connect() != SPI_OK_CONNECT)
-		elog(ERROR, "kyber: SPI_connect failed");
-	ret = SPI_execute_with_args(sql, nargs, types, values, nulls, false, 0);
-	SPI_finish();
-	as_caller(caller);
-	if (ret < 0)
-		elog(ERROR, "kyber: a request failed (%d)", ret);
-	if (!callback_registered)
-	{
-		RegisterXactCallback(signal_callback, NULL);
-		callback_registered = true;
-	}
-	signal_at_commit = db;
+	slot_name(name, MyDatabaseId);
+	if (!ready && SearchNamedReplicationSlot(name, true) == NULL)
+		ereport(ERROR,
+				(errcode(ERRCODE_ACTIVE_SQL_TRANSACTION),
+				 errmsg("the first live query in a database cannot start in a transaction that has written"),
+				 errdetail("Its worker makes a logical slot, which waits for every transaction with an xid to end, this one included."),
+				 errhint("Commit first, or call kyber.subscribe outside this transaction.")));
 }
 
 PG_FUNCTION_INFO_V1(kyber_subscribe);
@@ -481,37 +873,41 @@ kyber_subscribe(PG_FUNCTION_ARGS)
 	channel = PG_GETARG_INT64(0);
 	query = PG_GETARG_TEXT_PP(1);
 	require_shared();
-	/* A subscription runs as a role the caller could SET ROLE to: its policies are that role's. */
-	if (!is_member_of_role(GetUserId(), role))
+	refuse_in_worker();
+	if (!SearchSysCacheExists1(AUTHOID, ObjectIdGetDatum(role)))
+		ereport(ERROR,
+				(errcode(ERRCODE_UNDEFINED_OBJECT),
+				 errmsg("role with OID %u does not exist", role)));
+#if PG_VERSION_NUM >= 190000
+	/* At replica, the worker's slot switches logical WAL on with no restart. */
+	if (wal_level < WAL_LEVEL_REPLICA)
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("live queries need wal_level = replica or logical"),
+				 errhint("Set wal_level = replica and restart the server.")));
+#else
+	if (!XLogLogicalInfoActive())
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("live queries need wal_level = logical"),
+				 errhint("Set wal_level = logical and restart the server.")));
+#endif
+	if (!may_subscribe_as(GetUserId(), role))
 		ereport(ERROR,
 				(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
 				 errmsg("permission to subscribe as role \"%s\" denied", GetUserNameFromId(role, false))));
+	refuse_waiting_on_self();
 	db = ensure_worker();
 	id = (int64) pg_atomic_fetch_add_u64(&shared->next_id, 1);
-	{
-		Oid			types[9] = {INT8OID, INT8OID, OIDOID, TEXTOID, TEXTARRAYOID, TEXTARRAYOID, TEXTOID, OIDOID, INT4OID};
-		Datum		values[9];
-		char		nulls[10] = "         ";
-
-		values[0] = Int64GetDatum(id);
-		values[1] = Int64GetDatum(channel);
-		values[2] = ObjectIdGetDatum(role);
-		values[3] = PointerGetDatum(query);
-		values[4] = params;
-		values[5] = settings;
-		values[6] = CStringGetTextDatum("set");
-		values[7] = ObjectIdGetDatum(GetUserId());
-		values[8] = Int32GetDatum(kyber_max_result_rows);
-		if (PG_ARGISNULL(2))
-			nulls[4] = 'n';
-		if (PG_ARGISNULL(3))
-			nulls[5] = 'n';
-		request(db, "insert into kyber.requests (id, channel, role, query, params, settings, op, owner, max_rows) values ($1, $2, $3, $4, $5, $6, $7, $8, $9)", 9, types, values, nulls);
-	}
-	(void) touch_channel(channel, 0, GetUserId());
 	SpinLockAcquire(&shared->mutex);
 	epoch = db->epoch;
 	SpinLockRelease(&shared->mutex);
+	request(db, epoch, id, channel, role, GetUserId(), false, text_to_cstring(query), params, PG_ARGISNULL(2), settings, PG_ARGISNULL(3));
+	{
+		bool		tell;
+
+		(void) kyber_channel_touch(channel, 0, GetUserId(), false, &tell);
+	}
 	if (get_call_result_type(fcinfo, NULL, &tupdesc) != TYPEFUNC_COMPOSITE)
 		elog(ERROR, "kyber: kyber.subscribe must return a record");
 	tupdesc = BlessTupleDesc(tupdesc);
@@ -525,24 +921,114 @@ Datum
 kyber_unsubscribe(PG_FUNCTION_ARGS)
 {
 	KyberDb    *db;
-	Oid			types[3] = {INT8OID, OIDOID, TEXTOID};
-	Datum		values[3];
+	uint64		epoch;
 
 	require_shared();
+	refuse_in_worker();
 	db = find_db(MyDatabaseId, NULL);
 	if (db == NULL)
 		PG_RETURN_VOID();
-	values[0] = PG_GETARG_DATUM(0);
-	values[1] = ObjectIdGetDatum(GetUserId());
-	values[2] = CStringGetTextDatum("drop");
-	request(db, "insert into kyber.requests (id, channel, role, op, owner) values ($1, 0, $2, $3, $2)", 3, types, values, NULL);
+	SpinLockAcquire(&shared->mutex);
+	epoch = db->epoch;
+	SpinLockRelease(&shared->mutex);
+	request(db, epoch, PG_GETARG_INT64(0), 0, GetUserId(), GetUserId(), true, NULL, (Datum) 0, true, (Datum) 0, true);
 	PG_RETURN_VOID();
+}
+
+/* Every backend's status as this backend last read it: the entry at a 1-based index. */
+static PgBackendStatus *
+backend_status(int i)
+{
+#if PG_VERSION_NUM >= 160000
+	LocalPgBackendStatus *local = pgstat_get_local_beentry_by_index(i);
+#else
+	LocalPgBackendStatus *local = pgstat_fetch_stat_local_beentry(i);
+#endif
+
+	return local ? &local->backendStatus : NULL;
+}
+
+/*
+ * What the worker waits for, as JSON: the sessions a new slot waits on, each with how long its
+ * transaction has been open. The worker cannot say while it waits, so whoever asks works it out, from
+ * the lock manager and the backends' status: the pid and name pg_stat_activity shows anyone, and to who
+ * may see it there the age of the transaction, never its statement.
+ */
+static void
+slot_wait_json(StringInfo s, pid_t worker, SlotState slot, TimestampTz since)
+{
+	TimestampTz now = GetCurrentTimestamp();
+	bool		first = true;
+	int			nbackends;
+	int			i;
+
+	appendStringInfo(s, "{\"for\":\"%s\",\"seconds\":%.1f,\"blockers\":[", slot == SLOT_ENABLING ? "logical_wal" : RecoveryInProgress() ? "primary" : "transactions", (double) (now - since) / USECS_PER_SEC);
+	pgstat_clear_snapshot();
+	nbackends = pgstat_fetch_stat_numbackends();
+	if (slot == SLOT_MAKING)
+	{
+		ArrayType  *pids = DatumGetArrayTypeP(DirectFunctionCall1(pg_blocking_pids, Int32GetDatum(worker)));
+		int			npids = ArrayGetNItems(ARR_NDIM(pids), ARR_DIMS(pids));
+		int32	   *pid = (int32 *) ARR_DATA_PTR(pids);
+		int			n;
+
+		for (n = 0; n < npids; n++)
+		{
+			if (!first)
+				appendStringInfoChar(s, ',');
+			first = false;
+			/* A prepared transaction blocks with no session to name. */
+			if (pid[n] == 0)
+			{
+				appendStringInfoString(s, "{\"prepared\":true}");
+				continue;
+			}
+			appendStringInfo(s, "{\"pid\":%d", pid[n]);
+			for (i = 1; i <= nbackends; i++)
+			{
+				PgBackendStatus *b = backend_status(i);
+
+				if (b == NULL || b->st_procpid != pid[n])
+					continue;
+				appendStringInfoString(s, ",\"application_name\":");
+				escape_json(s, b->st_appname ? b->st_appname : "");
+				/* As pg_stat_activity shows xact_start: to the role itself, or one that reads all statistics. */
+				if (b->st_xact_start_timestamp != 0 &&
+					(has_privs_of_role(GetUserId(), ROLE_PG_READ_ALL_STATS) || has_privs_of_role(GetUserId(), b->st_userid)))
+					appendStringInfo(s, ",\"xact_seconds\":%.1f", (double) (now - b->st_xact_start_timestamp) / USECS_PER_SEC);
+				break;
+			}
+			appendStringInfoChar(s, '}');
+		}
+	}
+	else
+	{
+		/* A barrier is absorbed at an interrupt, which a backend blocked writing to a client that stopped reading never reaches. */
+		for (i = 1; i <= nbackends; i++)
+		{
+			PgBackendStatus *b = backend_status(i);
+			PGPROC	   *proc = b ? BackendPidGetProc(b->st_procpid) : NULL;
+
+			if (proc == NULL || proc->wait_event_info != WAIT_EVENT_CLIENT_WRITE)
+				continue;
+			if (!first)
+				appendStringInfoChar(s, ',');
+			first = false;
+			appendStringInfo(s, "{\"pid\":%d,\"application_name\":", b->st_procpid);
+			escape_json(s, b->st_appname ? b->st_appname : "");
+			appendStringInfoChar(s, '}');
+		}
+	}
+	appendStringInfoString(s, "]}");
 }
 
 PG_FUNCTION_INFO_V1(kyber_next);
 Datum
 kyber_next(PG_FUNCTION_ARGS)
 {
+	SlotState	slot = SLOT_NONE;
+	TimestampTz slot_since = 0;
+	pid_t		worker_pid = 0;
 	int64		channel;
 	int64		after;
 	int32		wait_ms;
@@ -550,7 +1036,8 @@ kyber_next(PG_FUNCTION_ARGS)
 	XLogRecPtr	until = PG_ARGISNULL(4) ? InvalidXLogRecPtr : PG_GETARG_LSN(4);
 	XLogRecPtr	processed = InvalidXLogRecPtr;
 	int64		last;
-	uint64		count = 0;
+	int			count = 0;
+	bool		more = false;
 	ReturnSetInfo *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
 	TupleDesc	tupdesc;
 	Tuplestorestate *store;
@@ -559,8 +1046,11 @@ kyber_next(PG_FUNCTION_ARGS)
 	uint64		current;
 	TimestampTz deadline;
 	Oid			role = GetUserId();
+	uint64		asked = 0;
+	bool		caught_up = false;
 
 	require_shared();
+	refuse_in_worker();
 	if (PG_ARGISNULL(0) || PG_ARGISNULL(1) || PG_ARGISNULL(2) || PG_ARGISNULL(3))
 		ereport(ERROR, (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED), errmsg("kyber.next takes a channel, a seq, a wait and an epoch")));
 	channel = PG_GETARG_INT64(0);
@@ -586,20 +1076,46 @@ kyber_next(PG_FUNCTION_ARGS)
 	{
 		Latch	   *worker = NULL;
 		bool		ours;
+		char		failure[sizeof(db->failure)];
+		bool		tell = false;
+		KyberChannel *c = NULL;
+		ConditionVariable *cv;
 
+		failure[0] = '\0';
 		if (db != NULL)
+			pg_atomic_write_u64(&db->client_seen, (uint64) GetCurrentTimestamp());
+		/* A client that waits for a position sleeps on what says the worker got further; any other, on its own channel. */
+		if (db != NULL && !XLogRecPtrIsInvalid(until))
 			ConditionVariablePrepareToSleep(&db->cv);
-		/* How far the worker got, read before the outbox: every result before it is there. */
+		/* How far the worker got, read before the queue: every result before it is there. */
 		SpinLockAcquire(&shared->mutex);
 		/* A slot another database took over (find_db) runs no worker of this one's. */
 		ours = db != NULL && db->dboid == MyDatabaseId;
 		current = ours && db->pid != 0 ? db->epoch : 0;
 		processed = ours ? db->processed : InvalidXLogRecPtr;
-		if (current != 0 && !XLogRecPtrIsInvalid(until) && processed < until)
+		if (ours)
 		{
-			if (db->sync_wanted < until)
+			slot = db->slot;
+			slot_since = db->slot_since;
+			worker_pid = db->pid;
+			if (current == 0)
+				memcpy(failure, db->failure, sizeof(failure));
+		}
+		if (current != 0 && !XLogRecPtrIsInvalid(until))
+		{
+			/*
+			 * A catalog change is known from the queue of messages, not the WAL, and its message is
+			 * sent after its commit record is decoded: the position alone can pass it. This caller
+			 * has seen the commit, so its message is in the queue now, and the worker takes it in
+			 * before it answers this number.
+			 */
+			if (asked == 0)
+				asked = ++db->sync_asked;
+			caught_up = processed >= until && db->sync_done >= asked;
+			if (processed < until && db->sync_wanted < until)
 				db->sync_wanted = until;
-			worker = db->latch;
+			if (!caught_up)
+				worker = db->latch;
 		}
 		SpinLockRelease(&shared->mutex);
 		/*
@@ -610,31 +1126,39 @@ kyber_next(PG_FUNCTION_ARGS)
 		{
 			Datum		values[3];
 			bool		nulls[3] = {false, false, false};
-			char		body[64];
+			StringInfoData body;
 
-			if (db != NULL)
-				ConditionVariableCancelSleep();
-			snprintf(body, sizeof(body), "{\"epoch\":" UINT64_FORMAT "}", current);
+			ConditionVariableCancelSleep();
+			initStringInfo(&body);
+			/* It could not make its slot, and the next subscription starts another: this one is told why, rather than subscribing again for the same answer. */
+			if (failure[0] != '\0')
+			{
+				appendStringInfoString(&body, "{\"failed\":");
+				escape_json(&body, failure);
+				appendStringInfoChar(&body, '}');
+			}
+			else
+				appendStringInfo(&body, "{\"epoch\":" UINT64_FORMAT "}", current);
 			values[0] = Int64GetDatum(0);
 			values[1] = Int64GetDatum(0);
-			values[2] = CStringGetTextDatum(body);
+			values[2] = CStringGetTextDatum(body.data);
 			tuplestore_putvalues(store, tupdesc, values, nulls);
 			return (Datum) 0;
 		}
 		/*
-		 * The channel held no lease: its client was silent for longer than a lease lasts (or lost
-		 * its slot to a full table), and the worker drops every subscription on it. The client is
-		 * told, and makes them again, rather than waiting on results that will never come. The
-		 * lease is renewed here, so a second call finds it and is not told twice.
+		 * The channel lost its lease: its client was silent for longer than a lease lasts, fell
+		 * behind by more than a channel may hold, or lost its slot to a full table; the worker drops
+		 * every subscription on it. The client is told, and makes them again, rather than waiting
+		 * on results that will never come. It is told once.
 		 */
-		if (!touch_channel(channel, after, role))
+		c = kyber_channel_touch(channel, after, role, true, &tell);
+		if (tell)
 		{
 			Datum		values[3];
 			bool		nulls[3] = {false, false, false};
 			char		body[80];
 
-			if (db != NULL)
-				ConditionVariableCancelSleep();
+			ConditionVariableCancelSleep();
 			snprintf(body, sizeof(body), "{\"expired\":true,\"epoch\":" UINT64_FORMAT "}", current);
 			values[0] = Int64GetDatum(0);
 			values[1] = Int64GetDatum(0);
@@ -645,60 +1169,50 @@ kyber_next(PG_FUNCTION_ARGS)
 		/* A client waits for a position: the worker looks at the WAL now rather than at its next tick. */
 		if (worker != NULL)
 			SetLatch(worker);
-		{
-			Oid			types[3] = {INT8OID, INT8OID, OIDOID};
-			Datum		values[3];
-			Caller		caller = as_owner();
-			uint64		i;
-
-			values[0] = Int64GetDatum(channel);
-			values[1] = Int64GetDatum(after);
-			values[2] = ObjectIdGetDatum(role);
-			if (SPI_connect() != SPI_OK_CONNECT)
-				elog(ERROR, "kyber: SPI_connect failed");
-			/*
-			 * Only reads: the worker deletes what the client acknowledged, so a waiting listener
-			 * holds no transaction id and no row lock (either would hold up slot creation, vacuum,
-			 * or a new listener for the same channel).
-			 */
-			/* Not read-only in SPI's sense: each look takes a new snapshot, and sees what the worker committed since. */
-			SPI_execute_with_args("select seq, sub, body from kyber.outbox where channel = $1 and seq > $2 and owner = $3 order by seq limit 1000", 3, types, values, NULL, false, 0);
-			count = SPI_processed;
-			for (i = 0; i < count; i++)
-			{
-				Datum		row[3];
-				bool		rownulls[3];
-				int			c;
-
-				for (c = 0; c < 3; c++)
-					row[c] = SPI_getbinval(SPI_tuptable->vals[i], SPI_tuptable->tupdesc, c + 1, &rownulls[c]);
-				last = DatumGetInt64(row[0]);
-				tuplestore_putvalues(store, tupdesc, row, rownulls);
-			}
-			SPI_finish();
-			as_caller(caller);
-		}
-		if (count > 0 || GetCurrentTimestamp() >= deadline || (!XLogRecPtrIsInvalid(until) && processed >= until))
+		cv = XLogRecPtrIsInvalid(until) ? kyber_channel_cv(c) : &db->cv;
+		if (XLogRecPtrIsInvalid(until))
+			ConditionVariablePrepareToSleep(cv);
+		count = kyber_channel_read(c, channel, role, after, 1000, store, tupdesc, &last, &more);
+		if (count > 0 || GetCurrentTimestamp() >= deadline || caught_up)
 			break;
 		{
 			long		left = (long) ((deadline - GetCurrentTimestamp()) / 1000);
 
 			if (left > 0)
-				(void) ConditionVariableTimedSleep(&db->cv, Min(left, 1000), PG_WAIT_EXTENSION);
+				(void) ConditionVariableTimedSleep(cv, Min(left, 1000), PG_WAIT_EXTENSION);
 		}
 		CHECK_FOR_INTERRUPTS();
 	}
 	ConditionVariableCancelSleep();
+	/* Nothing to read, since the worker has no slot yet: the client is told what it waits for. */
+	if (count == 0 && (slot == SLOT_MAKING || slot == SLOT_ENABLING))
+	{
+		Datum		values[3];
+		bool		nulls[3] = {false, false, false};
+		StringInfoData body;
+
+		initStringInfo(&body);
+		appendStringInfoString(&body, "{\"waiting\":");
+		slot_wait_json(&body, worker_pid, slot, slot_since);
+		appendStringInfo(&body, ",\"epoch\":" UINT64_FORMAT "}", current);
+		values[0] = Int64GetDatum(0);
+		values[1] = Int64GetDatum(0);
+		values[2] = CStringGetTextDatum(body.data);
+		tuplestore_putvalues(store, tupdesc, values, nulls);
+	}
 	/*
 	 * Asked for a position, the last row says how far the worker had gotten when these rows were
 	 * read: every result before it is among them, unless the limit cut them short.
 	 */
-	if (!XLogRecPtrIsInvalid(until) && count < 1000)
+	if (!XLogRecPtrIsInvalid(until) && !more)
 	{
 		Datum		values[3];
 		bool		nulls[3] = {false, false, false};
 		char		body[64];
 
+		/* Short of the catalog's messages, it says nothing yet of the position asked for. */
+		if (!caught_up && processed >= until)
+			processed = until - 1;
 		snprintf(body, sizeof(body), "{\"processed\":\"%X/%X\"}", LSN_FORMAT_ARGS(processed));
 		values[0] = Int64GetDatum(last);
 		values[1] = Int64GetDatum(-1);
@@ -713,17 +1227,44 @@ kyber_next(PG_FUNCTION_ARGS)
  * decoding reaches it: a commit made with synchronous_commit off is visible before its record is
  * flushed, so the flush position alone could fall short of it. It is the end of the last record
  * inserted, which decoding reaches exactly; the insert position, past the header of a page no
- * record has reached yet, is one no flush reaches.
+ * record has reached yet, is one no flush reaches. On a standby, what is visible is what was
+ * replayed. A client of a standby asks the primary for the position, and the standby's worker for
+ * when it gets there.
  */
 PG_FUNCTION_INFO_V1(kyber_position);
 Datum
 kyber_position(PG_FUNCTION_ARGS)
 {
-	XLogRecPtr	position = GetXLogInsertEndRecPtr();
+	XLogRecPtr	position;
 
-	if (!RecoveryInProgress())
-		XLogFlush(position);
+	refuse_in_worker();
+	if (RecoveryInProgress())
+		PG_RETURN_LSN(GetXLogReplayRecPtr(NULL));
+	position = GetXLogInsertEndRecPtr();
+	XLogFlush(position);
 	PG_RETURN_LSN(position);
+}
+
+/*
+ * Logs the running transactions, on a primary, for a logical slot being made on a standby: its slot
+ * is ready at the next such record, and a primary with no writes logs none. pg_log_standby_snapshot()
+ * does this for a superuser; this is for the ordinary role a client of a standby connects to the
+ * primary as. A record costs what a commit does, and this is no more than any role can cause.
+ */
+PG_FUNCTION_INFO_V1(kyber_log_standby_snapshot);
+Datum
+kyber_log_standby_snapshot(PG_FUNCTION_ARGS)
+{
+	refuse_in_worker();
+	if (RecoveryInProgress())
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("kyber.log_standby_snapshot() runs on the primary")));
+	if (!XLogStandbyInfoActive())
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("kyber.log_standby_snapshot() needs wal_level = replica or higher")));
+	PG_RETURN_LSN(LogStandbySnapshot());
 }
 
 PG_FUNCTION_INFO_V1(kyber_server);
@@ -732,16 +1273,40 @@ kyber_server(PG_FUNCTION_ARGS)
 {
 	KyberDb    *db;
 	StringInfoData s;
+	SlotState	slot;
+	TimestampTz slot_since;
+	pid_t		worker_pid;
+	uint64		bytes;
+	uint64		evictions;
+	char		coarse[COARSE_REPORT_SIZE];
 
+	refuse_in_worker();
 	if (shared == NULL)
 		PG_RETURN_NULL();
 	initStringInfo(&s);
 	db = find_db(MyDatabaseId, NULL);
+	kyber_delivery_stats(&bytes, &evictions);
+	strcpy(coarse, "[]");
 	SpinLockAcquire(&shared->mutex);
-	appendStringInfo(&s, "{\"preloaded\":true,\"worker\":%d,\"epoch\":" UINT64_FORMAT ",\"queries\":%d,\"subscriptions\":%d,\"reruns\":" UINT64_FORMAT ",\"families\":" UINT64_FORMAT ",\"family_queries\":" UINT64_FORMAT ",\"plans\":%d,\"processed\":\"%X/%X\"}",
+	slot = db && db->pid != 0 ? db->slot : SLOT_NONE;
+	slot_since = db ? db->slot_since : 0;
+	worker_pid = db ? db->pid : 0;
+	if (db)
+		memcpy(coarse, db->coarse, COARSE_REPORT_SIZE);
+	appendStringInfo(&s, "{\"preloaded\":true,\"enabled\":%s,\"standby\":%s,\"worker\":%d,\"epoch\":" UINT64_FORMAT ",\"queries\":%d,\"subscriptions\":%d,\"reruns\":" UINT64_FORMAT ",\"families\":" UINT64_FORMAT ",\"family_queries\":" UINT64_FORMAT ",\"plans\":%d,\"deltas\":" UINT64_FORMAT ",\"delta_queries\":%d,\"delta_breaks\":" UINT64_FORMAT ",\"delta_checks\":" UINT64_FORMAT ",\"delta_mismatches\":" UINT64_FORMAT ",\"delta_revalidations\":" UINT64_FORMAT ",\"checks\":" UINT64_FORMAT ",\"coarse\":%d,\"memory\":" UINT64_FORMAT ",\"max_memory\":" UINT64_FORMAT ",\"decoding\":" UINT64_FORMAT ",\"processed\":\"%X/%X\",\"undelivered_bytes\":" UINT64_FORMAT ",\"evictions\":" UINT64_FORMAT ",\"conflicts\":" UINT64_FORMAT,
+					 kyber_worker_enabled ? "true" : "false", RecoveryInProgress() ? "true" : "false",
 					 db ? (int) db->pid : 0, db ? db->epoch : 0, db ? db->nqueries : 0, db ? db->nsubs : 0, db ? db->reruns : 0, db ? db->families : 0, db ? db->family_queries : 0, db ? db->nplans : 0,
-					 LSN_FORMAT_ARGS(db ? db->processed : InvalidXLogRecPtr));
+					 db ? db->deltas : 0, db ? db->ndelta : 0, db ? db->delta_breaks : 0, db ? db->delta_checks : 0, db ? db->delta_mismatches : 0, db ? db->delta_revalidations : 0,
+					 db ? db->checks : 0, db ? db->ncoarse : 0,
+					 db ? db->memory : 0, db ? db->max_memory : 0, db ? db->decoding : 0,
+					 LSN_FORMAT_ARGS(db ? db->processed : InvalidXLogRecPtr), bytes, evictions, db ? db->conflicts : 0);
 	SpinLockRelease(&shared->mutex);
+	if (slot == SLOT_MAKING || slot == SLOT_ENABLING)
+	{
+		appendStringInfoString(&s, ",\"waiting\":");
+		slot_wait_json(&s, worker_pid, slot, slot_since);
+	}
+	appendStringInfo(&s, ",\"coarse_queries\":%s}", coarse);
 	PG_RETURN_TEXT_P(cstring_to_text(s.data));
 }
 
@@ -749,7 +1314,12 @@ kyber_server(PG_FUNCTION_ARGS)
  * The worker
  */
 
-/* A result: its columns, and each row as JSON text, `["1","x",null]`, and the digest of its rows. */
+/*
+ * What the diff knows a row by: SipHash-2-4 with 128 bits of output, of its JSON text, under a key this worker drew at random and never shows. A changed row must not read as unchanged, so a hash anyone can compute, whose collisions a row's author could craft, would hide a change from every viewer; with the key unknown, a chosen row meets another's hash with a chance of 2^-128.
+ */
+typedef KyberRowHash RowHash;
+
+/* A run's result: its columns, and each row as JSON text, `["1","x",null]`, with what identifies it, and the digest of its rows. It lives until the run's edits are written. */
 typedef struct LiveResult
 {
 	int			ncols;
@@ -757,11 +1327,45 @@ typedef struct LiveResult
 	Oid		   *coltypes;
 	int			nrows;
 	char	  **rows;
-	uint64	   *hashes;			/* each row's hash, which the diff matches rows by */
-	uint64		xor;			/* the XOR of every row's hash */
-	uint64		first;			/* the first row's hash, 0 for none */
-	uint64		last;			/* the last row's hash, 0 for none */
+	RowHash    *hashes;			/* each row's keyed hash, which the diff matches rows by */
+	uint64	   *digests;		/* each row's digest hash, which the delta path keeps for the rows it holds */
+	uint64		xor;			/* the XOR of every row's digest hash */
+	uint64		first;			/* the first row's digest hash, 0 for none */
+	uint64		last;			/* the last row's digest hash, 0 for none */
+	Size		bytes;			/* every row's text */
+	char	   *coarse;			/* the tables this run read whole, in the batch's memory; not kept */
+	/* On the delta path: each row's key and sort columns, as its rows arrived, and the classification they were made for */
+	char	  **keys;
+	Datum	   *sort;
+	bool	   *sortnull;
+	bool		seed_failed;	/* a row's key could not be made */
+	uint64		delta_gen;		/* the classification they serve, once the run is done; keys is NULL when none */
 } LiveResult;
+
+/*
+ * The last result delivered, as the next run's diff needs it: its columns and a hash per row, never the rows' text. The clients hold the rows, an edit needs only positions and the new run's rows, and a subscription with no result yet gets the whole of a new run.
+ */
+typedef struct KeptResult
+{
+	int			ncols;
+	char	  **colnames;
+	Oid		   *coltypes;
+	int			nrows;
+	RowHash    *hashes;
+	int			capacity;		/* the rows its arrays have room for */
+	/*
+	 * On the delta path, which builds results from changes: each row's digest hash, key and sort columns, and the digest whole, in a context of the query's own, and the classification they were made for. NULL off the path.
+	 */
+	MemoryContext seed_cxt;
+	uint64	   *digests;
+	char	  **keys;
+	Datum	   *sort;
+	bool	   *sortnull;
+	uint64		xor;
+	uint64		first;
+	uint64		last;
+	uint64		delta_gen;
+} KeptResult;
 
 /*
  * A query the worker reruns: one statement with its parameters, role and settings, shared by every
@@ -779,12 +1383,20 @@ typedef struct LiveQuery
 	int			nsettings;
 	char	  **settings;		/* name, value, name, value */
 	int			max_rows;		/* kyber.max_result_rows when it was subscribed; 0 for no limit */
+	int			max_bytes;		/* kyber.max_result_bytes when it was subscribed; 0 for no limit */
 	MemoryContext cxt;
-	MemoryContext result_cxt;
-	LiveResult *result;			/* the last delivered; NULL before the first */
+	KeptResult *result;			/* the last delivered; NULL before the first */
+	Size		bytes;			/* what it holds, itself and its read set, as last counted */
+	int			readset_len;	/* the text of the read set it last grew to, or shrank to */
 	bool		dirty;			/* on the dirty queue: a commit reached it, or a subscription waits for its first result */
+	bool		held;			/* dirty, but the only clients that wait on it have no room for a first result yet */
+	Size		need;			/* the size of a first result that found no room */
 	dlist_node	dirty_node;		/* its place on the dirty queue */
+	uint64		queued;			/* when it joined the queue */
 	bool		dead;
+	TimestampTz not_before;		/* dirty, it does not run again until then */
+	double		last_ms;		/* how long its last rerun took */
+	int			lock_waits;		/* the reruns in a row that met a lock they would have to wait for */
 	XLogRecPtr	pending;		/* the earliest commit that reached it and that no run has shown */
 	/* the snapshot of the last run */
 	TransactionId xmin;
@@ -797,16 +1409,39 @@ typedef struct LiveQuery
 	int			nptypes;
 	Oid		   *ptypes;
 	struct KeptPlan *kept;
-	uint64		last_batch;		/* the batch that last ran it */
+	uint64		last_batch;		/* the batch whose turn it last took */
+	bool		recheck;		/* a role changed: its subscribers are checked again before it runs */
+	char	   *coarse;			/* the tables its last run read whole, by name; NULL for none */
+	struct DeltaQuery *delta;	/* what the delta path holds of it: NULL off the path */
 } LiveQuery;
+
+/*
+ * What a query on the delta path holds beyond any other, out of its own memory so that a query off
+ * the path pays nothing for it, and one on it pays for no block of its own.
+ */
+typedef struct DeltaQuery
+{
+	struct LiveQuery *query;
+	bool		rerun;			/* something reached it that only a run can answer */
+	List	   *changes;		/* the KyberChanges that reached it and are not applied yet, in commit order */
+	struct DeltaOutcome *outcome;	/* the result with the commits this batch's snapshot shows applied */
+	float8		change_cost;	/* what applying one change has cost it, in microseconds, at its least of late */
+	float8		run_cost;		/* what its last run cost, in microseconds */
+	/* Holding the built result against a real one, every so often */
+	bool		check;			/* its next turn checks */
+	bool		check_queued;	/* on the queue of checks to come: it took a change since its last */
+	dlist_node	check_node;
+	TimestampTz check_due;
+	bool		suspect;		/* its last check differed: is a commit it had not decoded yet the reason? */
+	bool		suspect_hit;	/* a commit reached it since, from before the check's position */
+	XLogRecPtr	suspect_lsn;	/* the check's position, past every commit its snapshot showed */
+	int			check_retries;	/* checks in a row that a commit could explain */
+} DeltaQuery;
 
 /*
  * A plan kept across reruns (SPI_keepplan), shared by every query with the same statement, role,
  * settings and parameter types: the queries a thousand subscribers watch with a thousand parameters
- * hold one plan, which the plan cache keeps valid as tables change. A placeholder setting (one no
- * module defines, as `request.jwt.claims` or `app.user`) counts by its name alone, so a thousand
- * identities hold one plan too: Postgres itself reads no such setting, and a function that does runs
- * after planning, unless it is folded into the plan (statement_folds_settings).
+ * hold one plan, which the plan cache keeps valid as tables change. A placeholder setting (one no module defines, as `request.jwt.claims` or `app.user`) counts by its name alone, so a thousand identities hold one plan too: Postgres itself reads no such setting, and a function that does runs after planning, unless it is folded into the plan (statement_folds_settings). The delta path's expressions call only built-in immutable functions, so that it reads no such setting either.
  */
 typedef struct KeptPlan
 {
@@ -816,10 +1451,15 @@ typedef struct KeptPlan
 	SPIPlanPtr	plan;			/* NULL until a run makes it */
 	uint64		verified;		/* the invalidations counted when a fresh parse last inferred its types; 0 for never */
 	int			refs;
+	int			nrelations;
+	Oid		   *relations;		/* the tables a fresh parse's plan depended on, for rerun_blocked */
+	DeltaPlan  *delta;			/* what its plan says of the delta path; NULL for a statement that stays on reruns */
+	uint64		delta_stamp;	/* the invalidations counted when a run last classified it; 0 for never */
+	List	   *delta_batch;	/* the queries on it this batch can apply changes to, not yet computed */
 	bool		any_identity;	/* its key leaves out the values of placeholder settings */
 	uint64		runs_alone;		/* the invalidations counted when its plan was found to need a run per query; 0 for never */
 	uint64		family_batch;	/* the batch `family` was made for */
-	List	   *family;			/* that batch's queries on this plan, oldest first */
+	List	   *family;			/* that batch's queries on this plan, in the order they run */
 } KeptPlan;
 
 /* The kept plans whose keys share a hash. */
@@ -835,6 +1475,7 @@ typedef struct Sub
 	int64		id;
 	int64		channel;
 	Oid			owner;			/* the role that subscribed, which reads its results */
+	uint64		lease;			/* the channel's lease it joined under: under another, it is gone */
 	LiveQuery	   *query;
 	bool		fresh;			/* has no result yet: the next run sends it the whole one */
 	int64		delivered;		/* the bodies written to it: the next is number delivered + 1 */
@@ -859,7 +1500,6 @@ typedef struct KeyEntry
 	List	   *queries;
 } KeyEntry;
 
-static KyberDb *my_db = NULL;
 static MemoryContext worker_cxt = NULL;
 static HTAB *subs = NULL;
 static HTAB *queries = NULL;
@@ -869,14 +1509,37 @@ static HTAB *keys = NULL;
  * the queries a pass has to run, not the number held.
  */
 static dlist_head dirty_queue = DLIST_STATIC_INIT(dirty_queue);
+static uint64 dirty_queued = 0;
 static LogicalDecodingContext *dctx = NULL;
+/* Whether the persistent slot is this worker's to keep or drop, and its name: the timeline in a name made now may have moved on. */
+static bool slot_held = false;
+static char my_slot_name[NAMEDATALEN];
+/* Decoding failed: a worker resuming the slot would meet the same record, every time. */
+static bool slot_broken = false;
+static ReplicationSlot *worker_slot = NULL;
 static XLogRecPtr confirmed = InvalidXLogRecPtr;
 static uint64 reruns = 0;
 static uint64 families = 0;
 static uint64 family_queries = 0;
 static uint64 batch_number = 0;
-static HTAB *kept_plans = NULL;
 static int	nkept = 0;
+static uint64 conflicts = 0;
+/* On a standby: decoding reads what was replayed, and a recovery conflict must not meet a subtransaction. */
+static bool in_recovery = false;
+static uint64 deltas = 0;
+static int	on_path = 0;
+static MemoryContext delta_cxt = NULL;
+static uint64 delta_breaks = 0;
+static uint64 delta_checks = 0;
+static uint64 delta_mismatches = 0;
+static uint64 delta_revalidations = 0;
+static dlist_head check_queue = DLIST_STATIC_INIT(check_queue);
+static List *suspects = NIL;
+static HTAB *kept_plans = NULL;
+static int32 ncoarse = 0;
+static bool coarse_changed = false;
+static TimestampTz coarse_reported = 0;
+static MemoryContext row_cxt = NULL;
 
 /*
  * Counts the cache invalidations this process has taken in: every kind that can make the plan cache
@@ -885,27 +1548,298 @@ static int	nkept = 0;
  */
 static uint64 invalidations = 1;
 
-static void
-count_relcache_invalidation(Datum arg, Oid relid)
+/*
+ * One process decodes and reruns, and the two see the catalogs at different times: decoding as of each
+ * commit it replays, a rerun as of now. Their caches agree except while a catalog change is committed
+ * and not yet decoded, when a relation cached under one would be wrong under the other: a rerun could
+ * read a table with the descriptor from before a column was dropped, and nothing would invalidate it,
+ * since the message was taken in already. So from an invalidation until decoding has passed the WAL as
+ * it stood then, the caches are emptied between decoding and rerunning (the SQL functions that decode
+ * empty them at each end for this reason). Nothing else pays for this: it costs the plans kept across
+ * reruns, only around a catalog change.
+ */
+static bool catalog_moved = true;
+static XLogRecPtr catalog_moved_at = InvalidXLogRecPtr;
+static bool emptying_caches = false;
+
+/*
+ * A result can follow a catalog no relation's cache invalidation speaks for: a function's body, a
+ * role's membership. A message on one of these makes every query run again, since no read set says
+ * which of them a query reached: a PL/pgSQL body calls functions no plan names. They are DDL, so
+ * rare, and a transaction of them is one sweep. The relation's own DDL needs none of this: its
+ * invalidation reaches the queries that depend on it through decoding (decoder.c).
+ *
+ * The caches that CREATE TEMP TABLE and the like write on every run (pg_type, pg_class) are not
+ * among them: those are watched by value, for what a run said it depends on (catalog_watches).
+ */
+static const int catalog_caches[] = {
+	PROCOID, AGGFNOID, LANGOID,			/* a function's body, its grants, a new overload */
+	NAMESPACEOID,						/* a schema's grants, or a new one on a search path */
+	OPEROID, AMOPOPID, AMPROCNUM, CASTSOURCETARGET, COLLOID, RANGETYPE,	/* how a statement parses, what its operators do */
+	ENUMOID,							/* a label's text */
+	TSCONFIGOID, TSCONFIGMAP, TSDICTOID, TSPARSEROID, TSTEMPLATEOID,	/* what text search returns */
+};
+static const int role_caches[] = {AUTHOID, AUTHMEMROLEMEM};
+static const int watched_caches[] = {TYPEOID, RELNAMENSP};
+static const int plan_caches[] = {FOREIGNSERVEROID, FOREIGNDATAWRAPPEROID};
+
+/* Which of these this process has heard of, for the next pass. */
+static bool catalog_changed = false;
+static bool roles_changed = false;
+static bool database_changed = false;
+
+/* The position in the queue of messages other sessions sent, at the last message handled. */
+static uint64 messages_seen = 0;
+static uint32 database_hash = 0;
+static Oid	database_owner = InvalidOid;
+
+/* A sweep, while a client that asked for a position by `asked` waits for what it queued, up to `queued`. */
+typedef struct Sweep
 {
-	invalidations++;
+	bool		active;
+	uint64		asked;
+	uint64		queued;
+} Sweep;
+
+static Sweep sweep_waited = {false, 0, 0};
+static Sweep sweep_next = {false, 0, 0};
+static uint64 sync_read = 0;	/* the clients that had asked when this pass took in the queue */
+static uint64 sync_done = 0;	/* those it has answered */
+
+/* What a run said it depends on, by cache and hash value, kept while the worker lives: one nobody depends on any more costs at most a sweep. */
+static HTAB *catalog_watches = NULL;
+
+static inline uint64
+watch_key(int cacheid, uint32 hash)
+{
+	return ((uint64) (uint32) cacheid << 32) | hash;
 }
 
 static void
-count_syscache_invalidation(Datum arg, int cacheid, uint32 hashvalue)
+add_catalog_watch(int cacheid, uint32 hash)
 {
+	uint64		key = watch_key(cacheid, hash);
+
+	(void) hash_search(catalog_watches, &key, HASH_ENTER, NULL);
+}
+
+static void
+count_relcache_invalidation(Datum arg, Oid relid)
+{
+	/* Emptying the caches changes no catalog: what changed one came as its own message. */
+	if (emptying_caches)
+		return;
 	invalidations++;
+	catalog_moved = true;
+}
+
+/*
+ * Decoding replays each message again as it replays the DDL's transaction, from the commit record,
+ * which can be before the commit is visible. Only the queue's say anything here: a backend sends them
+ * after its commit is visible and before it reports the commit, so a snapshot taken after one shows
+ * the change, and a client that has seen the commit finds it here. A message from the queue moves
+ * the counter; a replayed one does not, so it is ignored, unless a message of another cache moved it
+ * since, which costs at most a sweep.
+ */
+static void
+catalog_invalidation(Datum arg, int cacheid, uint32 hashvalue)
+{
+	bool		queued = SharedInvalidMessageCounter != messages_seen;
+	int			i;
+
+	if (emptying_caches)
+		return;
+	invalidations++;
+	catalog_moved = true;
+	if (!queued)
+		return;
+	messages_seen = SharedInvalidMessageCounter;
+	/* Hash value 0: the queue overflowed, and every cache was reset. */
+	if (hashvalue == 0)
+	{
+		catalog_changed = roles_changed = true;
+		return;
+	}
+	if (cacheid == DATABASEOID)
+	{
+		if (hashvalue == database_hash)
+			database_changed = true;
+		return;
+	}
+	for (i = 0; i < lengthof(role_caches); i++)
+		if (cacheid == role_caches[i])
+			roles_changed = true;
+	for (i = 0; i < lengthof(catalog_caches); i++)
+		if (cacheid == catalog_caches[i])
+			catalog_changed = true;
+	for (i = 0; i < lengthof(watched_caches); i++)
+		if (cacheid == watched_caches[i])
+		{
+			uint64		key = watch_key(cacheid, hashvalue);
+
+			if (hash_search(catalog_watches, &key, HASH_FIND, NULL) != NULL)
+				catalog_changed = true;
+		}
+}
+
+/*
+ * Empties the caches. The transaction's start takes in the queue of messages, whose handling must
+ * count as ever; emptying itself calls the callbacks as if the queue had overflowed, which must not
+ * read as a catalog change.
+ */
+static void
+empty_caches(void)
+{
+	SetCurrentStatementStartTimestamp();
+	StartTransactionCommand();
+	emptying_caches = true;
+	InvalidateSystemCaches();
+	emptying_caches = false;
+	CommitTransactionCommand();
 }
 
 static void
 count_invalidations(void)
 {
-	static const int caches[] = {PROCOID, TYPEOID, NAMESPACEOID, OPEROID, AMOPOPID, FOREIGNSERVEROID, FOREIGNDATAWRAPPEROID};
 	int			i;
 
 	CacheRegisterRelcacheCallback(count_relcache_invalidation, (Datum) 0);
-	for (i = 0; i < lengthof(caches); i++)
-		CacheRegisterSyscacheCallback(caches[i], count_syscache_invalidation, (Datum) 0);
+	for (i = 0; i < lengthof(catalog_caches); i++)
+		CacheRegisterSyscacheCallback(catalog_caches[i], catalog_invalidation, (Datum) 0);
+	for (i = 0; i < lengthof(role_caches); i++)
+		CacheRegisterSyscacheCallback(role_caches[i], catalog_invalidation, (Datum) 0);
+	for (i = 0; i < lengthof(watched_caches); i++)
+		CacheRegisterSyscacheCallback(watched_caches[i], catalog_invalidation, (Datum) 0);
+	for (i = 0; i < lengthof(plan_caches); i++)
+		CacheRegisterSyscacheCallback(plan_caches[i], catalog_invalidation, (Datum) 0);
+	/* A database's owner is a member of pg_database_owner. Vacuum writes the row too, so its owner is compared. */
+	CacheRegisterSyscacheCallback(DATABASEOID, catalog_invalidation, (Datum) 0);
+	/* The cache opens its catalog the first time it is used, which takes a transaction. */
+	StartTransactionCommand();
+	database_hash = GetSysCacheHashValue1(DATABASEOID, ObjectIdGetDatum(MyDatabaseId));
+	CommitTransactionCommand();
+}
+
+/* The timeline this server writes, or replays on a standby. */
+static TimeLineID
+current_timeline(void)
+{
+	TimeLineID	tli;
+
+	if (RecoveryInProgress())
+		(void) GetXLogReplayRecPtr(&tli);
+	else
+#if PG_VERSION_NUM >= 150000
+		tli = GetWALInsertionTimeLine();
+#else
+		tli = ThisTimeLineID;
+#endif
+	return tli;
+}
+
+/* The name of a database's slot, here and now: a slot under any other was left by another copy of the cluster or another timeline. */
+static void
+slot_name(char *name, Oid dboid)
+{
+	snprintf(name, NAMEDATALEN, SLOT_PREFIX "%u_%u_%016llx", dboid, current_timeline(), (unsigned long long) shared->slot_tag);
+}
+
+/*
+ * Drops the slots nobody will come back for, in whichever transaction first ends once one may exist,
+ * never in a process of its own, and never by starting a worker: a server with no live queries runs
+ * nothing for this, and nothing kept on disk starts anything in a copy of a cluster. A slot under
+ * another name is another copy's or another timeline's, and goes at once. This cluster's waits a
+ * minute for its clients, whose next kyber.subscribe resumes it. While no transaction ends, little
+ * WAL is written for a slot to hold.
+ */
+static void
+sweep_slots(void)
+{
+	TimestampTz now = GetCurrentTimestamp();
+	NameData	found[64];
+	Oid			dbs[64];
+	bool		stale[64];
+	int			nfound = 0;
+	int			i;
+	bool		again = false;
+	bool		keep;
+	TimestampTz keep_until;
+
+	SpinLockAcquire(&shared->mutex);
+	if (!shared->sweep_needed || shared->sweep_after > now)
+	{
+		SpinLockRelease(&shared->mutex);
+		return;
+	}
+	shared->sweep_needed = false;
+	if (shared->keep_until == 0)
+		shared->keep_until = TimestampTzPlusMilliseconds(now, IDLE_EXIT_MS);
+	keep_until = shared->keep_until;
+	SpinLockRelease(&shared->mutex);
+	keep = now < keep_until;
+
+	LWLockAcquire(ReplicationSlotControlLock, LW_SHARED);
+	for (i = 0; i < max_replication_slots && nfound < lengthof(found); i++)
+	{
+		ReplicationSlot *slot = &ReplicationSlotCtl->replication_slots[i];
+		unsigned int dboid;
+		bool		active;
+		char		own[NAMEDATALEN];
+
+		if (!slot->in_use || sscanf(NameStr(slot->data.name), SLOT_PREFIX "%u", &dboid) != 1)
+			continue;
+		SpinLockAcquire(&slot->mutex);
+		active = SLOT_ACTIVE(slot);
+		SpinLockRelease(&slot->mutex);
+		if (active)
+			continue;
+		slot_name(own, dboid);
+		if (keep && strcmp(own, NameStr(slot->data.name)) == 0)
+		{
+			again = true;
+			continue;
+		}
+		stale[nfound] = strcmp(own, NameStr(slot->data.name)) != 0;
+		namestrcpy(&found[nfound], NameStr(slot->data.name));
+		dbs[nfound++] = (Oid) dboid;
+	}
+	LWLockRelease(ReplicationSlotControlLock);
+
+	for (i = 0; i < nfound; i++)
+	{
+		KyberDb    *db = find_db(dbs[i], NULL);
+		MemoryContext cxt = CurrentMemoryContext;
+		bool		worker = false;
+
+		/* A slot of this copy that a worker is about to resume is that worker's. */
+		if (db != NULL && !stale[i])
+		{
+			SpinLockAcquire(&shared->mutex);
+			worker = db->pid != 0 || db->starting;
+			SpinLockRelease(&shared->mutex);
+		}
+		if (worker)
+			continue;
+		/* It is another process's a moment later, and a failure here is no failure of this transaction's. */
+		PG_TRY();
+		{
+			ReplicationSlotDrop(NameStr(found[i]), true);
+		}
+		PG_CATCH();
+		{
+			MemoryContextSwitchTo(cxt);
+			FlushErrorState();
+		}
+		PG_END_TRY();
+	}
+	if (again)
+	{
+		/* Looked at again soon: recovery may end, and the timeline with it, before the minute does. */
+		SpinLockAcquire(&shared->mutex);
+		shared->sweep_needed = true;
+		shared->sweep_after = TimestampTzPlusMilliseconds(now, 1000);
+		SpinLockRelease(&shared->mutex);
+	}
 }
 
 /*
@@ -919,7 +1853,12 @@ wake_callback(XactEvent event, void *arg)
 {
 	int			i;
 
-	if (event != XACT_EVENT_COMMIT || shared == NULL || my_db != NULL)
+	if (shared == NULL || my_db != NULL)
+		return;
+	/* Before the commit, where a failure would be an error of this transaction's rather than a panic; never with a slot of its own in use. */
+	if (event == XACT_EVENT_PRE_COMMIT && shared->sweep_needed && MyReplicationSlot == NULL)
+		sweep_slots();
+	if (event != XACT_EVENT_COMMIT)
 		return;
 	if (!TransactionIdIsValid(GetTopTransactionIdIfAny()))
 		return;
@@ -932,6 +1871,27 @@ wake_callback(XactEvent event, void *arg)
 				SetLatch(latch);
 			return;
 		}
+}
+
+/* Wakes a database's worker, for a channel with room again or, with `sweep`, one that lost its lease. */
+void
+kyber_worker_wake(Oid dboid, bool sweep)
+{
+	Latch	   *latch = NULL;
+	int			i;
+
+	SpinLockAcquire(&shared->mutex);
+	for (i = 0; i < KYBER_MAX_DBS; i++)
+		if (shared->dbs[i].dboid == dboid)
+		{
+			if (sweep)
+				shared->dbs[i].sweep = true;
+			latch = shared->dbs[i].latch;
+			break;
+		}
+	SpinLockRelease(&shared->mutex);
+	if (latch)
+		SetLatch(latch);
 }
 
 static Sub *
@@ -950,6 +1910,103 @@ get_query(int64 id)
 	return e ? e->query : NULL;
 }
 
+/*
+ * The budget, kyber.max_worker_memory: what the worker's memory contexts hold, the allocator's blocks with their free space, as the operator's limit on one database's worker. Each query's own memory is counted as it changes, at the cost of two contexts' sizes per run; everything else (the catalog caches, the subscriptions, the indexes of read sets, generic plans) is counted by a walk of every context, about 1 ms at 20,000 queries, once a second and each time the queries have grown by a thirty-second of the limit, which keeps a burst of subscriptions from passing it by more than a few percent; and between walks a kept plan is added as it is made. The decoding of transactions is left out and shown beside it: logical_decoding_work_mem bounds it, and a large transaction no live query read must not end one that grows.
+ */
+static Size held = 0;			/* every query's bytes */
+static Size rest = 0;			/* every other byte, as of the last walk */
+static Size grown = 0;			/* how much queries grew since the last walk */
+static Size decoding = 0;
+
+static Size
+budget_used(void)
+{
+	return held + rest;
+}
+
+static Size plan_bytes(SPIPlanPtr plan);
+
+/* A kept plan goes, and what the budget counted for it when it was made: a sweep frees every plan at once, and the reruns after it make each again. */
+static void
+free_kept_plan(SPIPlanPtr plan)
+{
+	Size		bytes = plan_bytes(plan);
+
+	rest = rest > bytes ? rest - bytes : 0;
+	SPI_freeplan(plan);
+}
+
+/* A kept plan's classification for the delta path, which lasts as the plan does: counted as it is made, as the plan is, and uncounted as it goes. */
+static void
+count_delta_plan(DeltaPlan *p)
+{
+	rest += kyber_delta_bytes(p);
+}
+
+static void
+free_delta_plan(DeltaPlan *p)
+{
+	Size		bytes = kyber_delta_bytes(p);
+
+	rest = rest > bytes ? rest - bytes : 0;
+	kyber_delta_free(p);
+}
+
+static Size
+budget_limit(void)
+{
+	return (Size) kyber_max_worker_memory * 1024;
+}
+
+/* The walk, with no run or batch in memory: a query refused by it is refused for what lasts. */
+static void
+budget_walk(void)
+{
+	Size		all = MemoryContextMemAllocated(TopMemoryContext, true);
+
+	decoding = dctx ? MemoryContextMemAllocated(dctx->reorder->context, true) : 0;
+	all = all > decoding ? all - decoding : 0;
+	rest = all > held ? all - held : 0;
+	grown = 0;
+}
+
+/* Counts a query's own memory again. */
+static void
+budget_charge(LiveQuery *q)
+{
+	Size		now = MemoryContextMemAllocated(q->cxt, true) + kyber_decoder_bytes(dctx, q->id);
+
+	if (now > q->bytes)
+		grown += now - q->bytes;
+	held = held - q->bytes + now;
+	q->bytes = now;
+}
+
+/*
+ * Whether a run means the query grows: more rows to hash, or a read set longer by more than what the snapshot in it can add. Its bytes would not say: they move by a block from run to run with nothing changed, and a query that did not grow is not the one to end.
+ */
+#define READSET_SLACK 4096
+
+static bool
+budget_grew(LiveQuery *q, int nrows, int readset_len)
+{
+	bool		grew = q->result == NULL ? nrows > 0 : nrows > q->result->nrows;
+
+	if (readset_len > q->readset_len + READSET_SLACK)
+		grew = true;
+	if (readset_len > q->readset_len + READSET_SLACK || readset_len < q->readset_len)
+		q->readset_len = readset_len;
+	return grew;
+}
+
+/* The walk, if the queries grew enough for one, at a moment no result is in memory, which would count as lasting until the next. */
+static void
+budget_walk_if_due(void)
+{
+	if (budget_limit() > 0 && grown > budget_limit() / 32)
+		budget_walk();
+}
+
 /* Puts a query on the dirty queue, behind those already there; one already on it keeps its place. */
 static void
 mark_dirty(LiveQuery *q)
@@ -957,6 +2014,7 @@ mark_dirty(LiveQuery *q)
 	if (q->dirty)
 		return;
 	q->dirty = true;
+	q->queued = ++dirty_queued;
 	dlist_push_tail(&dirty_queue, &q->dirty_node);
 }
 
@@ -967,6 +2025,38 @@ clear_dirty(LiveQuery *q)
 		return;
 	q->dirty = false;
 	dlist_delete(&q->dirty_node);
+}
+
+/* The changes held for a query, let go of: a run answers for them. */
+static void
+delta_forget(LiveQuery *q)
+{
+	ListCell   *lc;
+
+	if (q->delta == NULL)
+		return;
+	foreach(lc, q->delta->changes)
+		kyber_change_release(lfirst(lc));
+	list_free(q->delta->changes);
+	q->delta->changes = NIL;
+}
+
+/* A query leaves the delta path, or goes. */
+static void
+delta_leave(LiveQuery *q)
+{
+	DeltaQuery *d = q->delta;
+
+	if (d == NULL)
+		return;
+	delta_forget(q);
+	if (d->check_queued)
+		dlist_delete(&d->check_node);
+	if (d->suspect)
+		suspects = list_delete_ptr(suspects, q);
+	pfree(d);
+	q->delta = NULL;
+	on_path--;
 }
 
 static uint64
@@ -991,7 +2081,9 @@ release_kept(LiveQuery *q)
 	if (--k->refs > 0)
 		return;
 	if (k->plan)
-		SPI_freeplan(k->plan);
+		free_kept_plan(k->plan);
+	if (k->delta)
+		free_delta_plan(k->delta);
 	nkept--;
 	b = hash_search(kept_plans, &k->hash, HASH_FIND, NULL);
 	if (b)
@@ -1000,6 +2092,8 @@ release_kept(LiveQuery *q)
 		if (b->plans == NIL)
 			hash_search(kept_plans, &k->hash, HASH_REMOVE, NULL);
 	}
+	if (k->relations)
+		pfree(k->relations);
 	pfree(k->key);
 	pfree(k);
 }
@@ -1032,9 +2126,7 @@ kept_key(StringInfo key, LiveQuery *q, int n, Oid *types, bool any_identity)
 }
 
 /*
- * A fresh parse inferred these parameter types: the query keeps them, and holds the kept plan of
- * its statement, role and settings with these types, made at its next run. `plan` is that fresh
- * parse: where it folds a setting's value, each value keeps a plan of its own.
+ * A fresh parse inferred these parameter types: the query keeps them, and holds the kept plan of its statement, role and settings with these types, made at its next run. `plan` is that fresh parse: where it could fold a setting's value, each value keeps a plan of its own.
  */
 static void
 keep_types(LiveQuery *q, int n, Oid *types, SPIPlanPtr plan)
@@ -1121,8 +2213,15 @@ drop_query(LiveQuery *q)
 			hash_search(keys, &hash, HASH_REMOVE, NULL);
 	}
 	clear_dirty(q);
+	delta_leave(q);
 	release_kept(q);
+	if (q->coarse)
+	{
+		ncoarse--;
+		coarse_changed = true;
+	}
 	kyber_decoder_drop(dctx, q->id);
+	held -= q->bytes;
 	hash_search(queries, &q->id, HASH_REMOVE, NULL);
 	MemoryContextDelete(q->cxt);
 }
@@ -1169,33 +2268,47 @@ append_full_xid(StringInfo s, TransactionId xid)
 
 /*
  * A commit reached a query: dirty, unless its last run already showed it. A commit is reported
- * again while a run's snapshot does not show it yet, so each is kept once.
+ * again while a run's snapshot does not show it yet, so each is kept once. `delta` says the worker
+ * holds every change of it that reached the query; any other commit only a run can answer.
  */
 static void
-reached(int64 id, TransactionId xid, XLogRecPtr lsn, bool reported)
+on_hit(int64 id, TransactionId xid, XLogRecPtr lsn, bool delta)
 {
 	LiveQuery	   *q = get_query(id);
 	MemoryContext old;
 
 	if (q == NULL || q->dead)
 		return;
+	/* A commit a check had not decoded may be why it differed. */
+	if (q->delta && q->delta->suspect && lsn <= q->delta->suspect_lsn)
+		q->delta->suspect_hit = true;
 	if (q->result != NULL && snapshot_shows(q, xid))
 		return;
+	/* A subscription with a result may be waiting on this commit, so it no longer waits only for room. */
+	q->held = false;
 	mark_dirty(q);
+	if (!delta && q->delta)
+	{
+		delta_forget(q);
+		q->delta->rerun = true;
+	}
 	if (XLogRecPtrIsInvalid(q->pending) || lsn < q->pending)
 		q->pending = lsn;
-	if (reported && list_member_int(q->txids, (int) xid))
+	/*
+	 * A commit decoded before this query's read set was registered, and reported now because its run
+	 * did not show it (report_recent in decoder.c): the worker said it was past that commit, and a
+	 * client that sees it now waits for this query's run. This comes before the run's result is
+	 * delivered, so no client that has it reads the position from before.
+	 */
+	SpinLockAcquire(&shared->mutex);
+	if (my_db->processed >= lsn)
+		my_db->processed = lsn - 1;
+	SpinLockRelease(&shared->mutex);
+	if (list_member_int(q->txids, (int) xid))
 		return;
 	old = MemoryContextSwitchTo(q->cxt);
 	q->txids = lappend_int(q->txids, (int) xid);
 	MemoryContextSwitchTo(old);
-}
-
-/* A commit as it is decoded reaches a query once, before any report of it: a report follows its decoding. */
-static void
-on_commit_hit(int64 id, TransactionId xid, XLogRecPtr lsn)
-{
-	reached(id, xid, lsn, false);
 }
 
 static void
@@ -1204,7 +2317,7 @@ worker_prepare_write(LogicalDecodingContext *ctx, XLogRecPtr lsn, TransactionId 
 	resetStringInfo(ctx->out);
 }
 
-/* The plugin's lines, read in the same process: `H <xid> <lsn> <query>,<query>`. */
+/* The plugin's lines, read in the same process: `H <xid> <lsn> <query>[d],<query>[d]`. */
 static void
 worker_write(LogicalDecodingContext *ctx, XLogRecPtr lsn, TransactionId xid, bool last_write)
 {
@@ -1224,19 +2337,28 @@ worker_write(LogicalDecodingContext *ctx, XLogRecPtr lsn, TransactionId xid, boo
 	while (p && *p)
 	{
 		int64		id;
+		bool		delta = false;
 
 		while (*p == ' ' || *p == ',')
 			p++;
 		if (!*p)
 			break;
 		id = strtoll(p, &p, 10);
-		reached(id, hit, end, true);
+		if (*p == 'd')
+		{
+			delta = true;
+			p++;
+		}
+		on_hit(id, hit, end, delta);
 	}
 }
 
+/* How far decoding can read: what was flushed, or on a standby what was replayed, so a commit it reads is visible. */
 static XLogRecPtr
 flush_ptr(void)
 {
+	if (in_recovery)
+		return GetXLogReplayRecPtr(NULL);
 #if PG_VERSION_NUM >= 150000
 	return GetFlushRecPtr(NULL);
 #else
@@ -1244,47 +2366,342 @@ flush_ptr(void)
 #endif
 }
 
+/*
+ * Reads a page of WAL for decoding. A record can begin before the flush position and end past it: the
+ * WAL writer flushes the pages it has filled, and a transaction still open wrote the rest. Postgres's
+ * own reader would then wait for another backend to flush the rest, perhaps the very client that
+ * waits on this worker inside that transaction, until the next record anyone logs. The worker flushes
+ * the record itself, as kyber.position() does: every byte of it is reserved, so the flush comes at once
+ * (and goes no further than what is reserved, which no flush can pass).
+ * A standby's replay position is always at a record's end.
+ */
+static int
+read_worker_page(XLogReaderState *state, XLogRecPtr targetPagePtr, int reqLen, XLogRecPtr targetRecPtr, char *cur_page)
+{
+	if (!in_recovery && targetPagePtr + reqLen > flush_ptr())
+		XLogFlush(Min(targetPagePtr + reqLen, GetXLogInsertEndRecPtr()));
+	return read_local_xlog_page(state, targetPagePtr, reqLen, targetRecPtr, cur_page);
+}
+
 static void clear_decoding_flag(void);
 
+/*
+ * Lets this process load the plugin for as long as it makes its decoding contexts, whatever the
+ * server's output_plugin_libraries lists (the setting exists from the minor releases of 2026 on).
+ * The list says what a user with the replication privilege may load, while this process decodes for
+ * an extension already in shared_preload_libraries, a stronger grant. A reset ends it with nothing left
+ * over: a reload still reaches the list, and a rerun's query reads and is held to the server's own.
+ */
 static void
-start_decoding(void)
+allow_plugin(void)
 {
-	char		name[NAMEDATALEN];
-	LogicalDecodingContext *init;
-	MemoryContext old;
+	const char *list = GetConfigOption("output_plugin_libraries", true, false);
 
-	CheckLogicalDecodingRequirements();
-	snprintf(name, sizeof(name), "kyber_worker_%u", MyDatabaseId);
-#if PG_VERSION_NUM >= 170000
-	ReplicationSlotCreate(name, true, RS_TEMPORARY, false, false, false);
+	if (list != NULL)
+		SetConfigOption("output_plugin_libraries", list[0] ? psprintf("%s, kyber", list) : "kyber", PGC_SUSET, PGC_S_SESSION);
+}
+
+static void
+disallow_plugin(void)
+{
+	if (GetConfigOption("output_plugin_libraries", true, false) != NULL)
+		SetConfigOption("output_plugin_libraries", NULL, PGC_SUSET, PGC_S_SESSION);
+}
+
+/* What the worker does about its slot, for whoever asks. */
+static void
+set_slot_state(SlotState state)
+{
+	SpinLockAcquire(&shared->mutex);
+	my_db->slot = state;
+	my_db->slot_since = GetCurrentTimestamp();
+	SpinLockRelease(&shared->mutex);
+}
+
+/*
+ * A worker that crashes on a commit it decodes takes the server with it, and a kept slot would bring
+ * it back to the same commit each time clients returned, which a temporary slot never did. So a worker
+ * resuming a slot leaves a note of the position in the slot's directory until its first decoding has
+ * finished. A note of this same position means the last worker to resume from it got no further:
+ * the next makes a new slot, past that commit, and every query reads again. Drop removes the note.
+ */
+static char resume_note[MAXPGPATH];
+
+static bool
+resume_failed_before(const char *name, XLogRecPtr position)
+{
+	char		want[64];
+	unsigned int hi,
+				lo;
+	FILE	   *f;
+
+	snprintf(resume_note, sizeof(resume_note), "pg_replslot/%s/kyber_resuming", name);
+	snprintf(want, sizeof(want), "%X/%X\n", LSN_FORMAT_ARGS(position));
+	f = AllocateFile(resume_note, "r");
+	if (f != NULL)
+	{
+		bool		same = fscanf(f, "%X/%X", &hi, &lo) == 2 && (((uint64) hi << 32) | lo) == position;
+
+		FreeFile(f);
+		if (same)
+		{
+			resume_note[0] = '\0';
+			return true;
+		}
+	}
+	f = AllocateFile(resume_note, "w");
+	if (f != NULL)
+	{
+		fputs(want, f);
+		FreeFile(f);
+	}
+	return false;
+}
+
+/*
+ * The slot a previous worker of this database on this copy of the cluster, on this timeline, kept,
+ * acquired: a server restart, a crash or a worker that was stopped leaves it for the clients that come
+ * back, with no wait on the transactions running now. Its name says it is this one's. False when there
+ * is none to resume: never one, or one Postgres invalidated (max_slot_wal_keep_size), or one ahead of
+ * this server's WAL, which are dropped: what it needs is gone. Clients subscribe again either way: the
+ * epoch changed.
+ */
+static bool
+acquire_kept_slot(const char *name)
+{
+	ReplicationSlot *slot;
+	bool		usable;
+
+	for (;;)
+	{
+		bool		active = false;
+		bool		acquired = true;
+		MemoryContext cxt = CurrentMemoryContext;
+
+		LWLockAcquire(ReplicationSlotControlLock, LW_SHARED);
+		slot = SearchNamedReplicationSlot(name, false);
+		if (slot != NULL)
+		{
+			SpinLockAcquire(&slot->mutex);
+			active = SLOT_ACTIVE(slot);
+			SpinLockRelease(&slot->mutex);
+		}
+		LWLockRelease(ReplicationSlotControlLock);
+		if (slot == NULL)
+			return false;
+		/* Otherwise the worker before this one on its way out, Postgres keeping it to invalidate it, or a sweep dropping it. */
+		if (!active)
+		{
+			PG_TRY();
+			{
+#if PG_VERSION_NUM >= 180000
+				ReplicationSlotAcquire(name, true, false);
 #else
-	ReplicationSlotCreate(name, true, RS_TEMPORARY, false);
+				ReplicationSlotAcquire(name, true);
 #endif
+			}
+			PG_CATCH();
+			{
+				MemoryContextSwitchTo(cxt);
+				FlushErrorState();
+				acquired = false;
+			}
+			PG_END_TRY();
+			if (acquired)
+				break;
+		}
+		(void) WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH, 10, PG_WAIT_EXTENSION);
+		ResetLatch(MyLatch);
+		CHECK_FOR_INTERRUPTS();
+	}
+	slot = MyReplicationSlot;
+	usable = !SLOT_INVALID(slot) && slot->data.database == MyDatabaseId && strcmp(NameStr(slot->data.plugin), "kyber") == 0 && slot->data.confirmed_flush <= flush_ptr();
+	if (usable && !resume_failed_before(name, slot->data.confirmed_flush))
+		return true;
+	elog(LOG, "kyber: making a new slot: \"%s\" was invalidated, or the last worker to resume it did not get past its first decoding", name);
+	ReplicationSlotRelease();
+	ReplicationSlotDrop(name, true);
+	return false;
+}
+
+/* A wait for a slot that no client has asked after for a lease ends: nobody wants it, and it holds WAL. */
+static TimeoutId abandon_timeout;
+
+static void
+abandon_check(void)
+{
+	int			save_errno = errno;
+
+	if (GetCurrentTimestamp() - (TimestampTz) pg_atomic_read_u64(&my_db->client_seen) > LEASE_SECONDS * USECS_PER_SEC)
+		kill(MyProcPid, SIGTERM);
+	else
+		enable_timeout_after(abandon_timeout, 1000);
+	errno = save_errno;
+}
+
+/*
+ * A new slot. Ephemeral until decoding can start from it, so that a worker stopped while it waits
+ * leaves nothing; kept from then on. Making it waits for every transaction running now to end,
+ * which only a transaction left open makes long, and clients can see.
+ */
+static void
+make_slot(const char *name)
+{
+	LogicalDecodingContext *init;
+
+	abandon_timeout = RegisterTimeout(USER_TIMEOUT, abandon_check);
+	enable_timeout_after(abandon_timeout, 1000);
+#if PG_VERSION_NUM >= 190000
+	ReplicationSlotCreate(name, true, RS_EPHEMERAL, false, false, false, false);
+	/*
+	 * At wal_level = replica the first logical slot switches logical WAL on, and nothing errors if it
+	 * is not asked to: it waits for every process to absorb a barrier.
+	 */
+	set_slot_state(SLOT_ENABLING);
+	EnsureLogicalDecodingEnabled();
+#elif PG_VERSION_NUM >= 170000
+	ReplicationSlotCreate(name, true, RS_EPHEMERAL, false, false, false);
+#else
+	ReplicationSlotCreate(name, true, RS_EPHEMERAL, false);
+#endif
+	set_slot_state(SLOT_MAKING);
+#if PG_VERSION_NUM >= 190000
+	init = CreateInitDecodingContext("kyber", NIL, false, false, InvalidXLogRecPtr,
+									 XL_ROUTINE(.page_read = read_local_xlog_page,
+												.segment_open = wal_segment_open,
+												.segment_close = wal_segment_close),
+									 NULL, NULL, NULL);
+#else
 	init = CreateInitDecodingContext("kyber", NIL, false, InvalidXLogRecPtr,
 									 XL_ROUTINE(.page_read = read_local_xlog_page,
 												.segment_open = wal_segment_open,
 												.segment_close = wal_segment_close),
 									 NULL, NULL, NULL);
+#endif
 	DecodingContextFindStartpoint(init);
 	FreeDecodingContext(init);
+	ReplicationSlotPersist();
+	disable_timeout(abandon_timeout, false);
+}
 
+/* Every transaction running when decoding resumed: its commit may be behind the position a resumed slot starts from. */
+static TransactionId *running_at_resume = NULL;
+static int	nrunning_at_resume = 0;
+static XLogRecPtr resume_position = InvalidXLogRecPtr;
+
+static void
+note_running_at_resume(void)
+{
+	Snapshot	snap;
+
+	SetCurrentStatementStartTimestamp();
+	StartTransactionCommand();
+	snap = GetLatestSnapshot();
+	/* On a standby a commit is visible before decoding reaches it, and a snapshot's running transactions are in another list. */
+	if (!snap->takenDuringRecovery)
+	{
+		/* A snapshot lists only what is running below its xmax, the newest finished transaction: from there to the next xid, each is running or never wrote. */
+		TransactionId next = XidFromFullTransactionId(ReadNextFullTransactionId());
+		TransactionId xid = snap->xmax;
+		int			n = snap->xcnt;
+		int			room = n + 16;
+
+		running_at_resume = MemoryContextAlloc(worker_cxt, sizeof(TransactionId) * room);
+		memcpy(running_at_resume, snap->xip, sizeof(TransactionId) * n);
+		while (TransactionIdPrecedes(xid, next))
+		{
+			if (n == room)
+			{
+				room *= 2;
+				running_at_resume = repalloc(running_at_resume, sizeof(TransactionId) * room);
+			}
+			running_at_resume[n++] = xid;
+			TransactionIdAdvance(xid);
+		}
+		nrunning_at_resume = n;
+		resume_position = MyReplicationSlot->data.confirmed_flush;
+	}
+	CommitTransactionCommand();
+}
+
+/*
+ * A resumed slot starts from the position the last worker confirmed, so decoding never reports a
+ * commit before it. Such a commit can still be invisible to a run's snapshot, for as long as a
+ * synchronous standby does not answer, which leaves nothing to report it to the query. So each
+ * transaction running at the resume counts, once it has ended and if it committed, as reaching every
+ * query whose snapshot does not show it, at the position resumed from, since its commit may be
+ * anywhere behind what a client waits for. A transaction whose commit decoding does report costs a
+ * rerun that changes nothing.
+ */
+static void
+check_running_at_resume(void)
+{
+	int			i;
+	int			kept = 0;
+
+	for (i = 0; i < nrunning_at_resume; i++)
+	{
+		TransactionId xid = running_at_resume[i];
+
+		if (TransactionIdIsInProgress(xid))
+		{
+			running_at_resume[kept++] = xid;
+			continue;
+		}
+		if (TransactionIdDidCommit(xid))
+		{
+			HASH_SEQ_STATUS seq;
+			QueryEntry *e;
+
+			hash_seq_init(&seq, queries);
+			while ((e = hash_seq_search(&seq)) != NULL)
+				on_hit(e->query->id, xid, resume_position, false);
+		}
+	}
+	nrunning_at_resume = kept;
+}
+
+static void
+start_decoding(void)
+{
+	char		name[NAMEDATALEN];
+	MemoryContext old;
+	bool		resumed;
+
+#if PG_VERSION_NUM >= 190000
+	CheckLogicalDecodingRequirements(false);
+#else
+	CheckLogicalDecodingRequirements();
+#endif
+	allow_plugin();
+	slot_name(name, MyDatabaseId);
+	resumed = acquire_kept_slot(name);
+	if (!resumed)
+		make_slot(name);
 	old = MemoryContextSwitchTo(worker_cxt);
 	dctx = CreateDecodingContext(InvalidXLogRecPtr, NIL, false,
-								 XL_ROUTINE(.page_read = read_local_xlog_page,
+								 XL_ROUTINE(.page_read = read_worker_page,
 											.segment_open = wal_segment_open,
 											.segment_close = wal_segment_close),
 								 worker_prepare_write, worker_write, NULL);
 	MemoryContextSwitchTo(old);
+	disallow_plugin();
+	slot_held = true;
+	strlcpy(my_slot_name, name, sizeof(my_slot_name));
+	confirmed = MyReplicationSlot->data.confirmed_flush;
+	worker_slot = MyReplicationSlot;
 	XLogBeginRead(dctx->reader, MyReplicationSlot->data.restart_lsn);
 	clear_decoding_flag();
+	if (resumed)
+		note_running_at_resume();
+	set_slot_state(SLOT_READY);
 }
 
 /*
  * Takes back the flag that creating a decoding context sets (PROC_IN_LOGICAL_DECODING). A process
- * with it is left out of every other backend's snapshot, its own transactions included: a backend
- * that met a row this worker was writing would take it for a row of an aborted transaction, mark it
- * so, and the row would be lost, to the worker too. Decoding needs no flag (the SQL functions that
- * decode never set it): the worker holds no xid and no xmin while it decodes.
+ * with it is left out of the horizons vacuum goes by, so a rerun's snapshot would not hold back the
+ * rows it reads. Decoding needs no flag (the SQL functions that decode never set it): the worker
+ * holds no xmin while it decodes.
  */
 static void
 clear_decoding_flag(void)
@@ -1300,7 +2717,17 @@ static void
 decode_available(void)
 {
 	XLogRecPtr	end = flush_ptr();
+	bool		reads = dctx->reader->EndRecPtr < end;
+	bool		mixed;
 
+	if (catalog_moved)
+	{
+		catalog_moved = false;
+		catalog_moved_at = RecoveryInProgress() ? end : GetXLogInsertRecPtr();
+	}
+	mixed = reads && dctx->reader->EndRecPtr < catalog_moved_at;
+	if (mixed)
+		empty_caches();
 	while (dctx->reader->EndRecPtr < end)
 	{
 		char	   *errm = NULL;
@@ -1312,29 +2739,13 @@ decode_available(void)
 			LogicalDecodingProcessRecord(dctx, dctx->reader);
 		CHECK_FOR_INTERRUPTS();
 	}
+	if (mixed || (reads && catalog_moved))
+		empty_caches();
 	if (dctx->reader->EndRecPtr > confirmed)
 	{
 		LogicalConfirmReceivedLocation(dctx->reader->EndRecPtr);
 		confirmed = dctx->reader->EndRecPtr;
 	}
-}
-
-static char **
-text_array(Datum d, bool isnull, int *n, MemoryContext cxt)
-{
-	Datum	   *elems;
-	bool	   *nulls;
-	char	  **out;
-	int			i;
-
-	*n = 0;
-	if (isnull)
-		return NULL;
-	deconstruct_array(DatumGetArrayTypeP(d), TEXTOID, -1, false, TYPALIGN_INT, &elems, &nulls, n);
-	out = MemoryContextAllocZero(cxt, sizeof(char *) * Max(*n, 1));
-	for (i = 0; i < *n; i++)
-		out[i] = nulls[i] ? NULL : MemoryContextStrdup(cxt, TextDatumGetCString(elems[i]));
-	return out;
 }
 
 static char **
@@ -1357,13 +2768,13 @@ key_part(StringInfo k, const char *v)
 		appendStringInfo(k, "%d:%s;", (int) strlen(v), v);
 }
 
-/* What makes two subscriptions one query: the role, the limit on rows, the statement, its parameters and settings. */
+/* What makes two subscriptions one query: the role, the limits on its result, the statement, its parameters and settings. */
 static void
-query_key(StringInfo k, Oid role, int max_rows, const char *query, int nparams, char **params, int nsettings, char **settings)
+query_key(StringInfo k, Oid role, int max_rows, int max_bytes, const char *query, int nparams, char **params, int nsettings, char **settings)
 {
 	int			i;
 
-	appendStringInfo(k, "%u;%d;", role, max_rows);
+	appendStringInfo(k, "%u;%d;%d;", role, max_rows, max_bytes);
 	key_part(k, query);
 	appendStringInfo(k, "%d;", nparams);
 	for (i = 0; i < nparams; i++)
@@ -1375,7 +2786,7 @@ query_key(StringInfo k, Oid role, int max_rows, const char *query, int nparams, 
 
 /* The query with this key, made when no subscription has it yet. */
 static LiveQuery *
-find_query(Oid role, int max_rows, const char *text, int nparams, char **params, int nsettings, char **settings)
+find_query(Oid role, int max_rows, int max_bytes, const char *text, int nparams, char **params, int nsettings, char **settings)
 {
 	StringInfoData key;
 	uint64		hash;
@@ -1387,7 +2798,7 @@ find_query(Oid role, int max_rows, const char *text, int nparams, char **params,
 				old;
 
 	initStringInfo(&key);
-	query_key(&key, role, max_rows, text, nparams, params, nsettings, settings);
+	query_key(&key, role, max_rows, max_bytes, text, nparams, params, nsettings, settings);
 	hash = key_hash(key.data, key.len);
 	k = hash_search(keys, &hash, HASH_ENTER, &found);
 	if (!found)
@@ -1402,12 +2813,12 @@ find_query(Oid role, int max_rows, const char *text, int nparams, char **params,
 	q = MemoryContextAllocZero(cxt, sizeof(LiveQuery));
 	q->id = (int64) pg_atomic_fetch_add_u64(&shared->next_id, 1);
 	q->cxt = cxt;
-	q->result_cxt = AllocSetContextCreate(cxt, "kyber result", ALLOCSET_SMALL_SIZES);
 	q->key = MemoryContextAlloc(cxt, key.len);
 	memcpy(q->key, key.data, key.len);
 	q->keylen = key.len;
 	q->role = role;
 	q->max_rows = max_rows;
+	q->max_bytes = max_bytes;
 	q->query = MemoryContextStrdup(cxt, text);
 	q->nparams = nparams;
 	q->params = copy_texts(cxt, nparams, params);
@@ -1420,175 +2831,146 @@ find_query(Oid role, int max_rows, const char *text, int nparams, char **params,
 	return q;
 }
 
+static void deliver_error(List *to, const char *message, int code);
+static void wake_clients(void);
+
 /*
- * The requests clients committed: a new subscription joins the query it shares with others, or
- * starts one, and the query runs again so that its first result is as new as the subscription;
- * a dropped one leaves. A deletion returns rows in the heap's order, not the order they were
- * made in, so every subscription is read before any drop: a live query opened and closed at once
- * has both rows here, and its drop must find it.
+ * The requests clients committed, in the order they did: a new subscription joins the query it
+ * shares with others, or starts one, and the query runs again so that its first result is as new as
+ * the subscription; a dropped one leaves. Says whether there were any.
  */
-static void
+static bool
 read_requests(void)
 {
-	uint64		i;
+	dsa_pointer p;
+	List	   *newest_first = NIL;
+	List	   *refused = NIL;
+	MemoryContext cxt;
+	MemoryContext old;
+	int			i;
 
-	SetCurrentStatementStartTimestamp();
-	StartTransactionCommand();
-	SPI_connect();
-	PushActiveSnapshot(GetTransactionSnapshot());
-	SPI_execute("with taken as (delete from kyber.requests returning id, channel, role, query, params, settings, op, owner, max_rows) "
-				"select * from taken order by op = 'drop'", false, 0);
-	for (i = 0; i < SPI_processed; i++)
+	SpinLockAcquire(&shared->mutex);
+	p = my_db->requests;
+	my_db->requests = InvalidDsaPointer;
+	SpinLockRelease(&shared->mutex);
+	if (!DsaPointerIsValid(p))
+		return false;
+	cxt = AllocSetContextCreate(worker_cxt, "kyber requests", ALLOCSET_DEFAULT_SIZES);
+	old = MemoryContextSwitchTo(cxt);
+	while (DsaPointerIsValid(p))
 	{
-		HeapTuple	tup = SPI_tuptable->vals[i];
-		TupleDesc	desc = SPI_tuptable->tupdesc;
-		bool		isnull;
-		int64		id = DatumGetInt64(SPI_getbinval(tup, desc, 1, &isnull));
-		char	   *op = SPI_getvalue(tup, desc, 7);
-		Oid			role = DatumGetObjectId(SPI_getbinval(tup, desc, 3, &isnull));
-		Oid			owner = DatumGetObjectId(SPI_getbinval(tup, desc, 8, &isnull));
+		KyberRequest *r = kyber_delivery_address(p);
 
-		if (strcmp(op, "drop") == 0)
+		newest_first = lappend(newest_first, r);
+		p = r->next;
+	}
+	for (i = list_length(newest_first) - 1; i >= 0; i--)
+	{
+		KyberRequest *r = list_nth(newest_first, i);
+
+		if (r->drop)
 		{
-			Sub		   *s = get_sub(id);
+			Sub		   *s = get_sub(r->id);
 
-			if (s && s->owner == owner)
+			if (s && s->owner == r->owner)
 				drop_sub(s);
-			continue;
 		}
+		/* Past the budget, a new subscription is refused with the reason: what it would cost cannot be known until it has run. */
+		else if (budget_limit() > 0 && budget_used() >= budget_limit())
 		{
-			int			nparams,
-						nsettings;
-			char	  **params = text_array(SPI_getbinval(tup, desc, 5, &isnull), isnull, &nparams, CurrentMemoryContext);
-			char	  **settings;
-			LiveQuery	   *q;
+			Sub		   *s = palloc0(sizeof(Sub));
+
+			s->id = r->id;
+			s->channel = r->channel;
+			s->owner = r->owner;
+			s->lease = kyber_channel_lease(r->channel, r->owner);
+			refused = lappend(refused, s);
+		}
+		else
+		{
+			const char *at = r->data;
+			const char *query = at;
+			char	  **params = palloc0(sizeof(char *) * Max(r->nparams, 1));
+			char	  **settings = palloc0(sizeof(char *) * Max(r->nsettings, 1));
+			LiveQuery  *q;
 			Sub		   *s;
-			MemoryContext old;
+			int			n;
 
-			int			max_rows = DatumGetInt32(SPI_getbinval(tup, desc, 9, &isnull));
+			at += strlen(at) + 1;
+			for (n = 0; n < r->nparams + r->nsettings; n++)
+			{
+				char	  **to = n < r->nparams ? &params[n] : &settings[n - r->nparams];
 
-			if (isnull)
-				max_rows = 0;
-			settings = text_array(SPI_getbinval(tup, desc, 6, &isnull), isnull, &nsettings, CurrentMemoryContext);
-			q = find_query(role, max_rows, SPI_getvalue(tup, desc, 4), nparams, params, nsettings, settings);
+				if (*at++ == 'v')
+				{
+					*to = (char *) at;
+					at += strlen(at) + 1;
+				}
+			}
+			q = find_query(r->role, r->max_rows, r->max_bytes, query, r->nparams, params, r->nsettings, settings);
 			s = MemoryContextAllocZero(worker_cxt, sizeof(Sub));
-			s->id = id;
-			s->channel = DatumGetInt64(SPI_getbinval(tup, desc, 2, &isnull));
-			s->owner = owner;
+			s->id = r->id;
+			s->channel = r->channel;
+			s->owner = r->owner;
+			s->lease = kyber_channel_lease(r->channel, r->owner);
 			s->query = q;
 			s->fresh = true;
-			old = MemoryContextSwitchTo(q->cxt);
+			MemoryContextSwitchTo(q->cxt);
 			q->members = lappend(q->members, s);
-			MemoryContextSwitchTo(old);
+			MemoryContextSwitchTo(cxt);
 			mark_dirty(q);
-			((SubEntry *) hash_search(subs, &id, HASH_ENTER, NULL))->sub = s;
+			((SubEntry *) hash_search(subs, &r->id, HASH_ENTER, NULL))->sub = s;
+			budget_charge(q);
 		}
+		kyber_delivery_free(r->self);
 	}
-	PopActiveSnapshot();
-	SPI_finish();
-	CommitTransactionCommand();
+	if (refused != NIL)
+	{
+		deliver_error(refused, psprintf("kyber's worker holds %zu kB of the %d kB kyber.max_worker_memory allows, so it takes no new live query: close some, or raise the setting", budget_used() / 1024, kyber_max_worker_memory), ERRCODE_CONFIGURATION_LIMIT_EXCEEDED);
+		wake_clients();
+	}
+	MemoryContextSwitchTo(old);
+	MemoryContextDelete(cxt);
+	budget_walk_if_due();
+	return true;
 }
 
 static int
-compare_int64(const void *a, const void *b)
+compare_lease(const void *a, const void *b)
 {
-	int64		x = *(const int64 *) a;
-	int64		y = *(const int64 *) b;
+	uint64		x = *(const uint64 *) a;
+	uint64		y = *(const uint64 *) b;
 
 	return x < y ? -1 : x > y;
 }
 
 /*
- * Drops the subscriptions of clients that stopped calling kyber.next(), and their results, and
- * deletes the results clients acknowledged. It runs every second for the worker's life, so what it
- * allocates outside the transaction is freed before it returns.
+ * Takes the leases of clients that stopped calling kyber.next(), and drops every subscription whose
+ * channel lost the lease it joined under: silent, evicted, or lost to a full table. It runs every
+ * second for the worker's life, so what it allocates is freed before it returns.
  */
 static void
 expire_channels(void)
 {
-	static int64 *leased = NULL;
+	static uint64 *leases = NULL;
 	TimestampTz cutoff = TimestampTzPlusMilliseconds(GetCurrentTimestamp(), -LEASE_SECONDS * 1000);
-	int			nleased = 0;
-	List	   *acks = NIL;
+	int			nleases;
 	List	   *dead = NIL;
-	List	   *channels = NIL;
 	HASH_SEQ_STATUS seq;
 	SubEntry   *e;
 	ListCell   *lc;
-	int			i;
 
-	if (leased == NULL)
-		leased = MemoryContextAlloc(worker_cxt, sizeof(int64) * KYBER_MAX_CHANNELS);
-
-	/*
-	 * One pass over the leases: the silent ones expire, and their results go whether or not a
-	 * subscription is left on them; the rest are kept, with their acknowledgements.
-	 */
-	SpinLockAcquire(&shared->mutex);
-	for (i = 0; i < KYBER_MAX_CHANNELS; i++)
-	{
-		KyberChannel *c = &shared->channels[i];
-
-		if (c->dboid != MyDatabaseId)
-			continue;
-		if (c->seen < cutoff)
-		{
-			c->dboid = InvalidOid;
-			channels = lappend(channels, (void *) (intptr_t) c->channel);
-			continue;
-		}
-		leased[nleased++] = c->channel;
-		if (c->acked > c->cleared)
-		{
-			int64	   *pair = palloc(sizeof(int64) * 2);
-
-			pair[0] = c->channel;
-			pair[1] = c->acked;
-			acks = lappend(acks, pair);
-			c->cleared = c->acked;
-		}
-	}
-	SpinLockRelease(&shared->mutex);
-	qsort(leased, nleased, sizeof(int64), compare_int64);
-
-	/* A subscription whose channel holds no lease (expired, or lost to a full table) goes. */
+	if (leases == NULL)
+		leases = MemoryContextAlloc(worker_cxt, sizeof(uint64) * kyber_channels_max());
+	nleases = kyber_channels_expire(cutoff, leases);
+	qsort(leases, nleases, sizeof(uint64), compare_lease);
 	hash_seq_init(&seq, subs);
 	while ((e = hash_seq_search(&seq)) != NULL)
-		if (bsearch(&e->sub->channel, leased, nleased, sizeof(int64), compare_int64) == NULL)
-		{
+		if (bsearch(&e->sub->lease, leases, nleases, sizeof(uint64), compare_lease) == NULL)
 			dead = lappend(dead, e->sub);
-			if (!list_member_ptr(channels, (void *) (intptr_t) e->sub->channel))
-				channels = lappend(channels, (void *) (intptr_t) e->sub->channel);
-		}
-	if (acks == NIL && dead == NIL && channels == NIL)
-		return;
-	SetCurrentStatementStartTimestamp();
-	StartTransactionCommand();
-	SPI_connect();
-	PushActiveSnapshot(GetTransactionSnapshot());
-	foreach(lc, acks)
-	{
-		int64	   *pair = lfirst(lc);
-		Oid			types[2] = {INT8OID, INT8OID};
-		Datum		values[2] = {Int64GetDatum(pair[0]), Int64GetDatum(pair[1])};
-
-		SPI_execute_with_args("delete from kyber.outbox where channel = $1 and seq <= $2", 2, types, values, NULL, false, 0);
-	}
-	foreach(lc, channels)
-	{
-		Oid			types[1] = {INT8OID};
-		Datum		values[1] = {Int64GetDatum((int64) (intptr_t) lfirst(lc))};
-
-		SPI_execute_with_args("delete from kyber.outbox where ctid in (select ctid from kyber.outbox where channel = $1 for update skip locked)", 1, types, values, NULL, false, 0);
-	}
-	PopActiveSnapshot();
-	SPI_finish();
-	CommitTransactionCommand();
 	foreach(lc, dead)
 		drop_sub(lfirst(lc));
-	list_free_deep(acks);
 	list_free(dead);
-	list_free(channels);
 }
 
 /*
@@ -1613,7 +2995,6 @@ varparams_setup(ParseState *pstate, void *arg)
 #endif
 }
 
-#define FNV_OFFSET UINT64CONST(0xcbf29ce484222325)
 #define FNV_PRIME UINT64CONST(0x100000001b3)
 
 static inline uint64
@@ -1640,32 +3021,242 @@ fnv_value(uint64 h, const char *v)
 	return v ? fnv_bytes(h, (const unsigned char *) v, len) : h;
 }
 
-/* A row as JSON text, and its hash: FNV-1a 64 over its values' text (see the top of this file). */
-static uint64
-row_json(StringInfo s, HeapTuple tup, TupleDesc desc)
+/*
+ * One value of a row: added to the row's JSON text and folded into its hash. A run's rows and the
+ * delta path's are both made by this, so a row built from a change prints as a run prints it.
+ */
+uint64
+kyber_row_append(StringInfo s, uint64 h, const char *v, bool first)
 {
-	int			c;
-	uint64		h = FNV_OFFSET;
+	if (!first)
+		appendStringInfoChar(s, ',');
+	if (v == NULL)
+		appendStringInfoString(s, "null");
+	else
+		escape_json(s, v);
+	return fnv_value(h, v);
+}
 
-	appendStringInfoChar(s, '[');
-	for (c = 1; c <= desc->natts; c++)
+/* The key of this worker's row hashes, drawn when it starts: they live and die in its memory. */
+static uint64 row_key[2];
+
+#define SIP_ROTL(x, b) (((x) << (b)) | ((x) >> (64 - (b))))
+#define SIP_ROUND() \
+	do { \
+		v0 += v1; v1 = SIP_ROTL(v1, 13); v1 ^= v0; v0 = SIP_ROTL(v0, 32); \
+		v2 += v3; v3 = SIP_ROTL(v3, 16); v3 ^= v2; \
+		v0 += v3; v3 = SIP_ROTL(v3, 21); v3 ^= v0; \
+		v2 += v1; v1 = SIP_ROTL(v1, 17); v1 ^= v2; v2 = SIP_ROTL(v2, 32); \
+	} while (0)
+
+/* SipHash-2-4 with 128 bits of output, as its authors' reference does it, little-endian on every machine; the delta path hashes the rows it builds with it too. */
+KyberRowHash
+kyber_row_hash(const char *text, size_t len)
+{
+	const unsigned char *p = (const unsigned char *) text;
+	const unsigned char *end = p + (len & ~(size_t) 7);
+	uint64		v0 = row_key[0] ^ UINT64CONST(0x736f6d6570736575);
+	uint64		v1 = row_key[1] ^ UINT64CONST(0x646f72616e646f6d) ^ 0xee;
+	uint64		v2 = row_key[0] ^ UINT64CONST(0x6c7967656e657261);
+	uint64		v3 = row_key[1] ^ UINT64CONST(0x7465646279746573);
+	uint64		m = (uint64) len << 56;
+	RowHash		h;
+	int			i;
+
+	for (; p != end; p += 8)
 	{
-		char	   *v = SPI_getvalue(tup, desc, c);
+		uint64		w = 0;
 
-		if (c > 1)
-			appendStringInfoChar(s, ',');
-		if (v == NULL)
-			appendStringInfoString(s, "null");
-		else
-			escape_json(s, v);
-		h = fnv_value(h, v);
+		for (i = 0; i < 8; i++)
+			w |= (uint64) p[i] << (i * 8);
+		v3 ^= w;
+		SIP_ROUND();
+		SIP_ROUND();
+		v0 ^= w;
 	}
-	appendStringInfoChar(s, ']');
+	for (i = 0; i < (int) (len & 7); i++)
+		m |= (uint64) p[i] << (i * 8);
+	v3 ^= m;
+	SIP_ROUND();
+	SIP_ROUND();
+	v0 ^= m;
+	v2 ^= 0xee;
+	SIP_ROUND();
+	SIP_ROUND();
+	SIP_ROUND();
+	SIP_ROUND();
+	h.a = v0 ^ v1 ^ v2 ^ v3;
+	v1 ^= 0xdd;
+	SIP_ROUND();
+	SIP_ROUND();
+	SIP_ROUND();
+	SIP_ROUND();
+	h.b = v0 ^ v1 ^ v2 ^ v3;
 	return h;
 }
 
 /*
- * Whether planning this statement could fold a setting's value into the plan, so that a plan made for one identity would answer for another: a function of the database's own that says it is IMMUTABLE and reads a setting, which the planner calls once and replaces by what it returned. Nothing shows that it did, so any such function reachable from the statement counts: in its rewritten form, so views and row-level security policies are in it, and through the bodies of SQL functions, which the planner inlines. An extension's function is taken at its word. A body that cannot be read counts too.
+ * A value whose stored form is this many times kyber.max_result_bytes cannot print into the limit: no type's text is that much shorter than its binary form. It is refused before it is read back from TOAST, which would hold it whole.
+ */
+#define MAX_STORED_OVER_TEXT 8
+
+/*
+ * The receiver of a run's rows: each becomes its JSON text and its hashes as it arrives, and the executor's tuple goes, so a run holds one copy of its rows, and stops at kyber.max_result_bytes rather than holding them first and counting after. For a statement on the delta path it also takes what each row needs there, its key and its sort columns, from the slot it is handed, since nothing holds the tuples after.
+ */
+typedef struct RowsDest
+{
+	DestReceiver pub;
+	LiveResult *result;
+	MemoryContext keep;			/* what the result lives in */
+	MemoryContext row;			/* what one row's values take, reset for each */
+	FmgrInfo   *out;
+	int			room;
+	Size		bytes;			/* the JSON text of its rows */
+	Size		max_bytes;		/* 0 for no limit */
+	bool		over;			/* it passed max_bytes, and stopped */
+	DeltaPlan  *seed;			/* the classification each row is seeded for; NULL for none */
+	SPIPlanPtr	plan;			/* the plan that runs, to classify once it has been made current */
+	bool		classify;		/* no classification is current: one is made at the start, from the plan */
+	bool		classified;		/* seed was made here, in the run's memory */
+	int			nsort;
+	char	  **colnames;		/* what every run of this receiver shares: a family's are of one plan */
+	Oid		   *coltypes;
+} RowsDest;
+
+static void
+rows_startup(DestReceiver *self, int operation, TupleDesc desc)
+{
+	RowsDest   *d = (RowsDest *) self;
+	MemoryContext old = MemoryContextSwitchTo(d->keep);
+	LiveResult *r = palloc0(sizeof(LiveResult));
+	int			i;
+
+	r->ncols = desc->natts;
+	if (d->out == NULL)
+	{
+		d->colnames = palloc(sizeof(char *) * Max(r->ncols, 1));
+		d->coltypes = palloc(sizeof(Oid) * Max(r->ncols, 1));
+		d->out = palloc(sizeof(FmgrInfo) * Max(r->ncols, 1));
+		for (i = 0; i < r->ncols; i++)
+		{
+			Form_pg_attribute att = TupleDescAttr(desc, i);
+			Oid			out;
+			bool		varlena;
+
+			d->colnames[i] = pstrdup(NameStr(att->attname));
+			d->coltypes[i] = att->atttypid;
+			getTypeOutputInfo(att->atttypid, &out, &varlena);
+			fmgr_info_cxt(out, &d->out[i], d->keep);
+		}
+	}
+	r->colnames = d->colnames;
+	r->coltypes = d->coltypes;
+	/* The executor starts the receiver once the plan cache has made the plan current: its query tree is the one that runs. */
+	if (d->classify && d->seed == NULL)
+	{
+		d->seed = kyber_delta_classify(d->plan, d->keep);
+		d->classified = d->seed != NULL;
+	}
+	d->nsort = d->seed ? kyber_delta_nsort(d->seed) : 0;
+	d->room = 16;
+	r->rows = palloc(sizeof(char *) * d->room);
+	r->hashes = palloc(sizeof(RowHash) * d->room);
+	r->digests = palloc(sizeof(uint64) * d->room);
+	if (d->seed)
+	{
+		r->keys = palloc(sizeof(char *) * d->room);
+		r->sort = palloc(sizeof(Datum) * (d->room * d->nsort + 1));
+		r->sortnull = palloc(sizeof(bool) * (d->room * d->nsort + 1));
+	}
+	d->result = r;
+	d->bytes = 0;
+	MemoryContextSwitchTo(old);
+}
+
+static bool
+rows_receive(TupleTableSlot *slot, DestReceiver *self)
+{
+	RowsDest   *d = (RowsDest *) self;
+	LiveResult *r = d->result;
+	MemoryContext old = MemoryContextSwitchTo(d->row);
+	TupleDesc	desc = slot->tts_tupleDescriptor;
+	StringInfoData row;
+	uint64		h = KYBER_ROW_HASH_START;
+	int			c;
+	bool		seeding;
+
+	MemoryContextReset(d->row);
+	slot_getallattrs(slot);
+	initStringInfo(&row);
+	appendStringInfoChar(&row, '[');
+	for (c = 0; c < r->ncols; c++)
+	{
+		char	   *v = NULL;
+
+		if (!slot->tts_isnull[c])
+		{
+			if (d->max_bytes > 0 && TupleDescAttr(desc, c)->attlen == -1 &&
+				toast_raw_datum_size(slot->tts_values[c]) / MAX_STORED_OVER_TEXT > d->max_bytes)
+			{
+				d->over = true;
+				MemoryContextSwitchTo(old);
+				return false;
+			}
+			v = OutputFunctionCall(&d->out[c], slot->tts_values[c]);
+		}
+		h = kyber_row_append(&row, h, v, c == 0);
+	}
+	appendStringInfoChar(&row, ']');
+	d->bytes += row.len;
+	if (d->max_bytes > 0 && d->bytes > d->max_bytes)
+	{
+		d->over = true;
+		MemoryContextSwitchTo(old);
+		return false;
+	}
+	MemoryContextSwitchTo(d->keep);
+	seeding = d->seed != NULL && !r->seed_failed;
+	if (r->nrows == d->room)
+	{
+		d->room = Max(d->room * 2, 16);
+		r->rows = repalloc(r->rows, sizeof(char *) * d->room);
+		r->hashes = repalloc(r->hashes, sizeof(RowHash) * d->room);
+		r->digests = repalloc(r->digests, sizeof(uint64) * d->room);
+		if (seeding)
+		{
+			r->keys = repalloc(r->keys, sizeof(char *) * d->room);
+			r->sort = repalloc(r->sort, sizeof(Datum) * (d->room * d->nsort + 1));
+			r->sortnull = repalloc(r->sortnull, sizeof(bool) * (d->room * d->nsort + 1));
+		}
+	}
+	r->rows[r->nrows] = pnstrdup(row.data, row.len);
+	r->hashes[r->nrows] = kyber_row_hash(row.data, row.len);
+	r->digests[r->nrows] = h;
+	if (seeding && !kyber_delta_seed_row(d->seed, slot, &r->keys[r->nrows], &r->sort[r->nrows * d->nsort], &r->sortnull[r->nrows * d->nsort]))
+		r->seed_failed = true;
+	r->xor ^= h;
+	if (r->nrows == 0)
+		r->first = h;
+	r->last = h;
+	r->nrows++;
+	MemoryContextSwitchTo(old);
+	return true;
+}
+
+/* The last row's values go with the run: one large value would otherwise stay in memory until the next. */
+static void
+rows_shutdown(DestReceiver *self)
+{
+	MemoryContextReset(((RowsDest *) self)->row);
+}
+
+static void
+rows_noop(DestReceiver *self)
+{
+}
+
+/*
+ * Whether planning this statement could fold a setting's value into the plan, so that a plan made for one identity would answer for another: a function of the database's own that says it is IMMUTABLE and reads a setting, which the planner calls once and replaces by what it returned. Nothing shows that it did, so any such function reachable from the statement counts: in its rewritten form, so views and row-level security policies are in it, and through the bodies of SQL functions, which the planner inlines. An extension's function is taken at its word. A body that cannot be read counts too, and so does any on a standby, where a run may take no subtransaction to read one in.
  */
 typedef struct FoldCheck
 {
@@ -1681,6 +3272,8 @@ sql_body_folds(HeapTuple proc, FoldCheck *check)
 	ResourceOwner owner = CurrentResourceOwner;
 	volatile bool folds = true;
 
+	if (in_recovery)
+		return true;
 	/* A body is read as the planner would read it, and reading one can fail: a subtransaction undoes it. */
 	BeginInternalSubTransaction(NULL);
 	MemoryContextSwitchTo(old);
@@ -1808,6 +3401,460 @@ refuse_writes(SPIPlanPtr plan)
 	}
 }
 
+/* What a kept plan's statement holds, parsed and planned. */
+static Size
+plan_bytes(SPIPlanPtr plan)
+{
+	Size		bytes = 0;
+	ListCell   *lc;
+
+	foreach(lc, SPI_plan_get_plan_sources(plan))
+		bytes += MemoryContextMemAllocated(((CachedPlanSource *) lfirst(lc))->context, true);
+	return bytes;
+}
+
+/*
+ * The transaction reruns run in. On a primary, one for a whole batch, with a subtransaction for each
+ * run. A recovery conflict that meets a subtransaction ends the process, since Postgres cannot say
+ * what a parent holds, so on a standby each run has a transaction of its own, whose conflict is an
+ * error, and its own snapshot.
+ */
+static Snapshot batch_snapshot = NULL;
+
+static void
+batch_begin(MemoryContext batch)
+{
+	SetCurrentStatementStartTimestamp();
+	StartTransactionCommand();
+	SPI_connect();
+	batch_snapshot = GetTransactionSnapshot();
+	PushActiveSnapshot(batch_snapshot);
+	MemoryContextSwitchTo(batch);
+}
+
+/* Whether an error is a recovery conflict's, which a run takes again; one a query raises with the same code is the query's. */
+static bool
+is_recovery_conflict(ErrorData *e)
+{
+	if (!in_recovery || e->funcname == NULL)
+		return false;
+	if (e->sqlerrcode == ERRCODE_T_R_SERIALIZATION_FAILURE)
+		return strcmp(e->funcname, "ProcessInterrupts") == 0 || strcmp(e->funcname, "ProcessRecoveryConflictInterrupt") == 0 || strcmp(e->funcname, "report_recovery_conflict") == 0;
+	return e->sqlerrcode == ERRCODE_T_R_DEADLOCK_DETECTED && strcmp(e->funcname, "CheckRecoveryConflictDeadlock") == 0;
+}
+
+/*
+ * Ends the batch's transaction. On a standby, a conflict that arrived since the last run is taken
+ * here, where nothing is lost by it, rather than after the transaction, where it would end the
+ * worker.
+ */
+static void
+batch_end(MemoryContext batch)
+{
+	if (in_recovery)
+	{
+		PG_TRY();
+		{
+			CHECK_FOR_INTERRUPTS();
+		}
+		PG_CATCH();
+		{
+			ErrorData  *e;
+
+			MemoryContextSwitchTo(batch);
+			e = CopyErrorData();
+			if (!is_recovery_conflict(e))
+				PG_RE_THROW();
+			FlushErrorState();
+			AbortCurrentTransaction();
+			MemoryContextSwitchTo(batch);
+			return;
+		}
+		PG_END_TRY();
+	}
+	PopActiveSnapshot();
+	SPI_finish();
+	CommitTransactionCommand();
+	MemoryContextSwitchTo(batch);
+}
+
+/*
+ * Whether someone waits for this worker's slot to be released. Replay that must invalidate a slot
+ * blocks on its condition variable until its holder lets go, having signalled the holder only once,
+ * so a worker that took the signal for an ordinary conflict, or was between transactions, would
+ * stop replay for good. Nobody else waits there but a client dropping the slot by name.
+ */
+static bool
+slot_wanted(void)
+{
+	bool		wanted;
+
+	if (MyReplicationSlot == NULL)
+		return false;
+	SpinLockAcquire(&MyReplicationSlot->active_cv.mutex);
+	wanted = !proclist_is_empty(&MyReplicationSlot->active_cv.wakeup);
+	SpinLockRelease(&MyReplicationSlot->active_cv.mutex);
+	return wanted;
+}
+
+static void
+leave_if_slot_wanted(void)
+{
+	if (in_recovery && slot_wanted())
+		ereport(FATAL,
+				(errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
+				 errmsg("kyber's worker gives up its slot, which recovery must invalidate; clients subscribe again")));
+}
+
+/*
+ * A cancel may only end a rerun. Outside one an error would have nothing to catch it and would end the worker, for every subscriber, so the worker holds cancels off for its whole life but for the reruns themselves, and one that arrives meanwhile (pg_cancel_backend on an idle worker) is dropped. An error zeroes the holdoff count on its way out, so the count is assigned here rather than counted.
+ */
+static inline void
+allow_cancel(void)
+{
+	QueryCancelPending = false;
+	QueryCancelHoldoffCount = 0;
+}
+
+static inline void
+hold_cancel(void)
+{
+	QueryCancelHoldoffCount = 1;
+	QueryCancelPending = false;
+}
+
+/* The query running now, and its limit: when it passes it, 0 for no limit, and which setting that is. */
+static LiveQuery *rerun_query = NULL;
+static TimestampTz rerun_started = 0;
+static TimestampTz rerun_deadline = 0;
+static int	rerun_limit_ms = 0;
+static const char *rerun_limit_name = NULL;
+
+/* The lock_timeout outside a rerun, and in the one running; and until when reruns look before they wait. */
+static int	session_lock_timeout = 0;
+static int	rerun_lock_timeout = 0;
+static TimestampTz lock_wary_until = 0;
+
+/* A query that took no notice of its limit or broke the worker: it ended this worker, and the next refuses it. */
+static uint64 overran_key = 0;
+static uint64 refused_key = 0;
+
+/*
+ * A function may catch a timeout's error (`EXCEPTION WHEN query_canceled`) and carry on, and only an end to the process stops it then. It is the signal `die` takes, so the error takes effect where any other would.
+ */
+static void
+rerun_overran(void)
+{
+	overran_key = rerun_query ? key_hash(rerun_query->key, rerun_query->keylen) : 0;
+	kill(MyProcPid, SIGTERM);
+}
+
+/*
+ * The limits of a rerun, armed after the subscriber's settings so that none of them can lift it: kyber.rerun_timeout, or the subscriber's statement_timeout where that is lower, which nothing else would apply to a background worker's SPI.
+ */
+static void
+arm_rerun_limits(LiveQuery *q)
+{
+	int			ms = kyber_rerun_timeout;
+
+	rerun_limit_name = "kyber.rerun_timeout";
+	if (StatementTimeout > 0 && (ms == 0 || StatementTimeout < ms))
+	{
+		ms = StatementTimeout;
+		rerun_limit_name = "statement_timeout";
+	}
+	rerun_query = q;
+	rerun_limit_ms = ms;
+	rerun_deadline = 0;
+	rerun_started = GetCurrentTimestamp();
+	/* The variable itself, not the setting: it is read at each wait, and this costs a rerun nothing. */
+	if (kyber_rerun_lock_timeout > 0)
+		LockTimeout = rerun_started < lock_wary_until ? Min(kyber_rerun_lock_timeout, LOCK_WARY_TIMEOUT_MS) : kyber_rerun_lock_timeout;
+	rerun_lock_timeout = LockTimeout;
+	allow_cancel();
+	if (ms > 0)
+	{
+		EnableTimeoutParams timeouts[2];
+
+		timeouts[0].id = STATEMENT_TIMEOUT;
+		timeouts[0].type = TMPARAM_AFTER;
+		timeouts[0].delay_ms = ms;
+		timeouts[1].id = USER_TIMEOUT;
+		timeouts[1].type = TMPARAM_AFTER;
+		timeouts[1].delay_ms = (ms > PG_INT32_MAX - RERUN_GRACE_MS - ms) ? PG_INT32_MAX : ms + Max(ms, RERUN_GRACE_MS);
+		rerun_deadline = TimestampTzPlusMilliseconds(rerun_started, ms);
+		enable_timeouts(timeouts, 2);
+	}
+}
+
+static void
+disarm_rerun_limits(void)
+{
+	hold_cancel();
+	if (rerun_deadline != 0)
+	{
+		DisableTimeoutParams timeouts[2];
+
+		timeouts[0].id = STATEMENT_TIMEOUT;
+		timeouts[0].keep_indicator = false;
+		timeouts[1].id = USER_TIMEOUT;
+		timeouts[1].keep_indicator = false;
+		disable_timeouts(timeouts, 2);
+	}
+	rerun_query = NULL;
+	LockTimeout = session_lock_timeout;
+	QueryCancelPending = false;
+}
+
+/* The rerun passed its limit: so it fails, even if it finished, a function having caught the cancel. */
+static void
+check_rerun_limit(void)
+{
+	if (rerun_deadline != 0 && GetCurrentTimestamp() >= rerun_deadline)
+		ereport(ERROR,
+				(errcode(ERRCODE_QUERY_CANCELED),
+				 errmsg("The live query ran past %s (%d ms)", rerun_limit_name, rerun_limit_ms)));
+}
+
+/* The cancel an error came from: its limit, by name, rather than Postgres's words for its own timeout. */
+static void
+describe_cancel(ErrorData *error)
+{
+	if (error->sqlerrcode == ERRCODE_QUERY_CANCELED && rerun_deadline != 0 && GetCurrentTimestamp() >= rerun_deadline)
+		error->message = psprintf("The live query ran past %s (%d ms)", rerun_limit_name, rerun_limit_ms);
+}
+
+/*
+ * What a rerun leaves in this process that rolling its subtransaction back does not undo. The worker is one session shared by every subscriber, so all of it would reach the next subscriber's rerun: session advisory locks, prepared statements (EXECUTE runs one as whoever calls it, and pg_prepared_statements shows its text), and random()'s seed. The settings a query changes, its cursors, its xact-level locks and its LISTEN go with the rollback.
+ *
+ * A function that takes the process's replication slot (pg_logical_slot_peek_changes, for a role with REPLICATION) leaves the worker unable to decode: the worker ends rather than crash, and the next one refuses that query.
+ */
+static void
+reset_session_state(LiveQuery *q)
+{
+	if (MyReplicationSlot != worker_slot)
+	{
+		overran_key = key_hash(q->key, q->keylen);
+		ereport(FATAL, (errmsg("a live query took kyber's replication slot")));
+	}
+	LockReleaseSession(USER_LOCKMETHOD);
+	DropAllPreparedStatements();
+	(void) DirectFunctionCall1(setseed, Float8GetDatum((double) (GetCurrentTimestamp() % 2000000) / 1000000.0 - 1.0));
+}
+
+/*
+ * A rerun runs as the query's role, and its session as that role too: session_user and is_superuser read what they would in the subscriber's own session, not the worker's superuser, whom a policy or a SECURITY DEFINER function that asks would take it for. Under SECURITY_LOCAL_USERID_CHANGE, Postgres refuses to let the query change either, with SET ROLE or SET SESSION AUTHORIZATION.
+ */
+static void
+enter_role(LiveQuery *q, Oid *save_user, int *save_sec)
+{
+	GetUserIdAndSecContext(save_user, save_sec);
+	SetSessionAuthorization(q->role, superuser_arg(q->role));
+	SetUserIdAndSecContext(q->role, *save_sec | SECURITY_LOCAL_USERID_CHANGE);
+}
+
+/*
+ * Back to the worker's own session: its user and security context first, since Postgres changes the session's user only outside a security-restricted context (an assertion in a build with them), then the session's user.
+ */
+static void
+leave_role(void)
+{
+	SetUserIdAndSecContext(GetAuthenticatedUserId(), 0);
+	SetSessionAuthorization(GetAuthenticatedUserId(), true);
+}
+
+/*
+ * dblink is refused where it is called, since it runs with no executor to watch it inside a PL/pgSQL expression. A connection it opens outlives the rollback, in the one process every subscriber shares: the next subscriber's dblink('name', …) would run as whoever logged that connection in. And what it reads, no commit here reports.
+ */
+static needs_fmgr_hook_type prev_needs_fmgr_hook = NULL;
+
+static bool
+refuse_dblink(Oid fn)
+{
+	if (rerun_query != NULL)
+	{
+		HeapTuple	tup = SearchSysCache1(PROCOID, ObjectIdGetDatum(fn));
+
+		if (HeapTupleIsValid(tup))
+		{
+			Form_pg_proc p = (Form_pg_proc) GETSTRUCT(tup);
+			bool		isnull = true;
+			Datum		bin = p->prolang == ClanguageId ? SysCacheGetAttr(PROCOID, tup, Anum_pg_proc_probin, &isnull) : (Datum) 0;
+
+			if (!isnull && strstr(TextDatumGetCString(bin), "dblink") != NULL)
+				ereport(ERROR,
+						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						 errmsg("The query calls %s(), which reads another server: no commit here reports its changes, and its connection would reach other subscribers", NameStr(p->proname))));
+			ReleaseSysCache(tup);
+		}
+	}
+	return prev_needs_fmgr_hook ? prev_needs_fmgr_hook(fn) : false;
+}
+
+/*
+ * What planning a statement will copy, by inlining its CTEs: each CTE is one, and NOT MATERIALIZED makes as many copies as it has references, each with the copies inside it. A chain of 1,000 takes minutes and gigabytes, and 30 that each read the last one twice take far longer, on a path of the planner that checks for no interrupt: no timeout, cancel or SIGTERM ends it, and only SIGKILL, which restarts the server, would. MATERIALIZED plans such a chain in milliseconds and changes no result.
+ */
+typedef struct CteCopies
+{
+	int			ctes;
+	double		copies;
+	bool		materialize;
+} CteCopies;
+
+static bool
+cte_walker(Node *node, void *arg)
+{
+	CteCopies  *c = arg;
+
+	if (node == NULL)
+		return false;
+	if (IsA(node, CommonTableExpr))
+	{
+		CommonTableExpr *cte = (CommonTableExpr *) node;
+
+		c->ctes++;
+		if (cte->ctematerialized == CTEMaterializeNever && cte->cterefcount > 1)
+			c->copies *= cte->cterefcount;
+		if (c->materialize)
+			cte->ctematerialized = CTEMaterializeAlways;
+	}
+	if (IsA(node, Query))
+		return query_tree_walker((Query *) node, cte_walker, arg, 0);
+	return expression_tree_walker(node, cte_walker, arg);
+}
+
+static planner_hook_type prev_planner_hook = NULL;
+
+static PlannedStmt *
+#if PG_VERSION_NUM >= 190000
+rerun_planner(Query *parse, const char *query_string, int cursor_options, ParamListInfo bound_params, ExplainState *es)
+#else
+rerun_planner(Query *parse, const char *query_string, int cursor_options, ParamListInfo bound_params)
+#endif
+{
+	if (rerun_query != NULL && parse->commandType == CMD_SELECT)
+	{
+		CteCopies	c = {0, 1, false};
+
+		(void) cte_walker((Node *) parse, &c);
+		if (c.ctes > MAX_CTE_COPIES || c.copies > MAX_CTE_COPIES)
+		{
+			/* The planner's copy of the statement, its own to scribble on. */
+			c.materialize = true;
+			(void) cte_walker((Node *) parse, &c);
+		}
+	}
+#if PG_VERSION_NUM >= 190000
+	return prev_planner_hook ? prev_planner_hook(parse, query_string, cursor_options, bound_params, es) : standard_planner(parse, query_string, cursor_options, bound_params, es);
+#else
+	return prev_planner_hook ? prev_planner_hook(parse, query_string, cursor_options, bound_params) : standard_planner(parse, query_string, cursor_options, bound_params);
+#endif
+}
+
+/* The error is the rerun's own lock_timeout, not one a function raised or a NOWAIT that fails at once. */
+static bool
+met_lock_timeout(ErrorData *error, TimestampTz started)
+{
+	return error != NULL && error->sqlerrcode == ERRCODE_LOCK_NOT_AVAILABLE && rerun_lock_timeout > 0 && TimestampDifferenceExceeds(started, GetCurrentTimestamp(), rerun_lock_timeout);
+}
+
+/*
+ * Whether a table the query's plan depends on has a lock it would queue behind. While a migration waits for its lock every query on the table queues behind it, so a thousand queries on that table would each wait out their lock_timeout and the worker would do nothing else: after one has met it, the rest look first, which costs them no wait.
+ */
+static bool
+rerun_blocked(LiveQuery *q)
+{
+	int			i;
+
+	if (q->kept == NULL)
+		return false;
+	for (i = 0; i < q->kept->nrelations; i++)
+	{
+		if (!ConditionalLockRelationOid(q->kept->relations[i], AccessShareLock))
+			return true;
+		UnlockRelationOid(q->kept->relations[i], AccessShareLock);
+	}
+	return false;
+}
+
+/* The tables a fresh parse's plan depends on, which every query sharing the kept plan looks at. */
+static void
+keep_relations(KeptPlan *k, SPIPlanPtr plan)
+{
+	ListCell   *lc;
+
+	if (k->relations)
+		return;
+	k->relations = MemoryContextAlloc(worker_cxt, sizeof(Oid));
+	foreach(lc, SPI_plan_get_plan_sources(plan))
+	{
+		CachedPlanSource *ps = lfirst(lc);
+		ListCell   *rc;
+
+		foreach(rc, ps->relationOids)
+		{
+			k->relations = repalloc(k->relations, sizeof(Oid) * (k->nrelations + 1));
+			k->relations[k->nrelations++] = lfirst_oid(rc);
+		}
+	}
+}
+
+/*
+ * After a run that succeeded, as the query's role, its plan current: the statement's classification,
+ * made once per invalidation for every query that shares the plan, and whether the rows this run
+ * seeded serve it. A run during which an invalidation arrived proves nothing of the catalog as it is
+ * now, so it classifies nothing and keeps no seed. Rows are seeded as they arrive (RowsDest), under
+ * the kept plan's classification or one made as the run started. A standby's runs have no
+ * subtransaction to work changes out in, so it stays on reruns.
+ */
+static void
+delta_after_run(LiveQuery *q, SPIPlanPtr plan, LiveResult *result, uint64 stamp, DeltaPlan *seeded)
+{
+	KeptPlan   *k = q->kept;
+
+	if (k == NULL || invalidations != stamp)
+	{
+		result->keys = NULL;
+		return;
+	}
+	if (k->delta_stamp != stamp)
+	{
+		DeltaPlan  *fresh = kyber_delta_path && !in_recovery ? kyber_delta_classify(plan, worker_cxt) : NULL;
+
+		/* The same again keeps its identity: the rows the queries on it hold still serve. */
+		if (fresh && k->delta && kyber_delta_same(k->delta, fresh))
+			kyber_delta_free(fresh);
+		else
+		{
+			if (k->delta)
+				free_delta_plan(k->delta);
+			k->delta = fresh;
+			if (fresh)
+				count_delta_plan(fresh);
+		}
+		k->delta_stamp = stamp;
+	}
+	/* Seeds serve only a classification that says what the one they were made under said, whole, and a hidden key only one row. */
+	if (k->delta == NULL || seeded == NULL || result->keys == NULL || result->seed_failed ||
+		(seeded != k->delta && !kyber_delta_same(seeded, k->delta)) || (kyber_delta_hidden_key(k->delta) && result->nrows > 1))
+		result->keys = NULL;
+	else
+		result->delta_gen = kyber_delta_gen(k->delta);
+}
+
+/*
+ * A query's settings, for the subtransaction a run or the delta path works in. A value's binary form follows the client's encoding, and read sets, rows and the delta path's keys are compared in the server's: client_encoding stays as the worker set it. Nothing here reaches a client but through kyber.next.
+ */
+static void
+apply_settings(LiveQuery *q)
+{
+	int			i;
+
+	for (i = 0; i + 1 < q->nsettings; i += 2)
+		if (q->settings[i] && q->settings[i + 1] && pg_strcasecmp(q->settings[i], "client_encoding") != 0)
+			(void) set_config_option(q->settings[i], q->settings[i + 1], PGC_USERSET, PGC_S_SESSION, GUC_ACTION_LOCAL, true, ERROR, false);
+}
+
 /*
  * One attempt at a run, inside the batch's transaction, as the query's role, with its settings; the
  * observer captures what it read. Fresh, it parses the statement and infers its parameters' types,
@@ -1824,8 +3871,11 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 	LiveResult	   *result = NULL;
 
 	*redo = false;
-	BeginInternalSubTransaction(NULL);
-	MemoryContextSwitchTo(old);
+	if (!in_recovery)
+	{
+		BeginInternalSubTransaction(NULL);
+		MemoryContextSwitchTo(old);
+	}
 	PG_TRY();
 	{
 		Oid			save_user;
@@ -1834,23 +3884,27 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 		SPIPlanPtr	plan;
 		Oid		   *types;
 		int			ntypes;
-		uint64		seen = 0;
+		uint64		seen;
 		int			i;
+		char	   *coarse = NULL;
+		RowsDest	dest;
 
-		GetUserIdAndSecContext(&save_user, &save_sec);
-		SetUserIdAndSecContext(q->role, save_sec | SECURITY_LOCAL_USERID_CHANGE);
-		for (i = 0; i + 1 < q->nsettings; i += 2)
-			if (q->settings[i] && q->settings[i + 1])
-				(void) set_config_option(q->settings[i], q->settings[i + 1], PGC_USERSET, PGC_S_SESSION, GUC_ACTION_LOCAL, true, ERROR, false);
+		enter_role(q, &save_user, &save_sec);
+		apply_settings(q);
 
+		if (refused_key != 0 && key_hash(q->key, q->keylen) == refused_key)
+			ereport(ERROR,
+					(errcode(ERRCODE_QUERY_CANCELED),
+					 errmsg("The live query ended kyber's last worker, by taking no notice of kyber.rerun_timeout or by taking its replication slot, so this one refuses it")));
+		arm_rerun_limits(q);
 		kyber_capture_begin();
+		AcceptInvalidationMessages();
+		seen = invalidations;
 		if (kept)
 		{
 			KeptPlan   *k = q->kept;
 
 			*redo = true;		/* until it has run on a plan known to be current */
-			AcceptInvalidationMessages();
-			seen = invalidations;
 			/*
 			 * Since an invalidation, the parameters' types are inferred again before the kept plan
 			 * runs: when a fresh parse still infers these, the plan cache's own parse with them
@@ -1886,6 +3940,8 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 					elog(ERROR, "kyber: could not prepare the query: %s", SPI_result_code_string(SPI_result));
 				SPI_keepplan(plan);
 				k->plan = plan;
+				/* It lasts: counted now, not at the next walk, since a batch can make hundreds. */
+				rest += plan_bytes(plan);
 			}
 			plan = k->plan;
 			types = q->ptypes;
@@ -1909,6 +3965,9 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 				ereport(ERROR, (errmsg("the query takes %d parameters, and %d were given", vp.n, q->nparams)));
 			types = vp.types;
 			ntypes = vp.n;
+			/* A parameter's domain is checked as its value is read, which no plan names. */
+			for (i = 0; i < ntypes; i++)
+				add_catalog_watch(TYPEOID, GetSysCacheHashValue1(TYPEOID, ObjectIdGetDatum(types[i])));
 		}
 		{
 			ParamListInfo params = makeParamList(Max(ntypes, 1));
@@ -1934,13 +3993,34 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 				}
 			}
 			refuse_writes(plan);
+			memset(&dest, 0, sizeof(dest));
+			dest.pub.receiveSlot = rows_receive;
+			dest.pub.rStartup = rows_startup;
+			dest.pub.rShutdown = rows_shutdown;
+			dest.pub.rDestroy = rows_noop;
+			/* Any but DestNone, which SPI takes for a discarded result, and DestSPI, which it reads a table of tuples from. */
+			dest.pub.mydest = DestTuplestore;
+			dest.keep = batch;
+			dest.row = row_cxt;
+			dest.max_bytes = (Size) q->max_bytes;
+			/* Each row is seeded for the delta path as it arrives, under the kept plan's classification while it is current, else under one made as the run starts. */
+			dest.plan = plan;
+			if (kyber_delta_path && !in_recovery)
+			{
+				if (kept && q->kept->delta && q->kept->delta_stamp == seen)
+					dest.seed = q->kept->delta;
+				else
+					dest.classify = true;
+			}
 			memset(&eo, 0, sizeof(eo));
 			eo.params = params;
 			eo.read_only = true;
+			eo.dest = (DestReceiver *) &dest;
 			/* One row past the limit is enough to know it was passed. */
 			eo.tcount = q->max_rows > 0 ? (uint64) q->max_rows + 1 : 0;
 			if (SPI_execute_plan_extended(plan, &eo) != SPI_OK_SELECT)
 				ereport(ERROR, (errmsg("a live query is one SELECT")));
+			check_rerun_limit();
 			if (kept && invalidations != seen)
 				elog(ERROR, "kyber: an invalidation arrived during the run");
 			*redo = false;
@@ -1948,65 +4028,82 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 				ereport(ERROR,
 						(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
 						 errmsg("the live query's result has more than %d rows, the most kyber.max_result_rows allows", q->max_rows)));
+			if (dest.over)
+				ereport(ERROR,
+						(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+						 errmsg("the live query's result has more than %d bytes of rows, the most kyber.max_result_bytes allows", q->max_bytes)));
 		}
+		/* SPI left its own memory current, which lasts until the batch ends. */
+		MemoryContextSwitchTo(batch);
 		{
 			bool		refused = kyber_capture_refused();
 			char	   *why = refused ? kyber_capture_refusal() : NULL;
 			StringInfoData capture;
 
 			initStringInfo(&capture);
+			coarse = kyber_capture_coarse(batch);
+			kyber_capture_watches(add_catalog_watch);
 			kyber_capture_end(&capture, NULL);
 			kyber_capture_reset();
 			if (refused)
 				ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED), errmsg("%s", why)));
 			appendBinaryStringInfo(readset, capture.data, capture.len);
 		}
-		MemoryContextSwitchTo(batch);
-		result = palloc0(sizeof(LiveResult));
-		result->ncols = SPI_tuptable->tupdesc->natts;
-		result->colnames = palloc(sizeof(char *) * Max(result->ncols, 1));
-		result->coltypes = palloc(sizeof(Oid) * Max(result->ncols, 1));
-		for (i = 0; i < result->ncols; i++)
-		{
-			result->colnames[i] = pstrdup(SPI_fname(SPI_tuptable->tupdesc, i + 1));
-			result->coltypes[i] = SPI_gettypeid(SPI_tuptable->tupdesc, i + 1);
-		}
-		result->nrows = (int) SPI_processed;
-		result->rows = palloc(sizeof(char *) * Max(result->nrows, 1));
-		result->hashes = palloc(sizeof(uint64) * Max(result->nrows, 1));
-		for (i = 0; i < result->nrows; i++)
-		{
-			StringInfoData row;
-			uint64		h;
-
-			initStringInfo(&row);
-			h = row_json(&row, SPI_tuptable->vals[i], SPI_tuptable->tupdesc);
-			result->rows[i] = row.data;
-			result->hashes[i] = h;
-			result->xor ^= h;
-			if (i == 0)
-				result->first = h;
-			result->last = h;
-		}
+		result = dest.result;
+		result->coarse = coarse;
+		result->bytes = dest.bytes;
 		MemoryContextSwitchTo(old);
+		disarm_rerun_limits();
 		/* A fresh parse's types are kept, for the kept plan to run with from the next run. */
 		if (!kept)
+		{
 			keep_types(q, ntypes, types, plan);
+			keep_relations(q->kept, plan);
+		}
+		delta_after_run(q, plan, result, seen, dest.seed);
+		if (dest.classified)
+			kyber_delta_free(dest.seed);
+		/* Unsaved, a fresh run's plan would last until the batch ends: a batch of first runs holds no plan of each. */
+		if (!kept)
+			SPI_freeplan(plan);
+		leave_role();
 		SetUserIdAndSecContext(save_user, save_sec);
 		/* Nothing is kept of the subtransaction: its role and settings go with it. */
-		RollbackAndReleaseCurrentSubTransaction();
+		if (!in_recovery)
+		{
+			RollbackAndReleaseCurrentSubTransaction();
+			CurrentResourceOwner = owner;
+		}
 		MemoryContextSwitchTo(old);
-		CurrentResourceOwner = owner;
+		MemoryContextSwitchTo(old);
+		reset_session_state(q);
 	}
 	PG_CATCH();
 	{
+		hold_cancel();
 		MemoryContextSwitchTo(batch);
 		*error = CopyErrorData();
 		FlushErrorState();
+		describe_cancel(*error);
+		disarm_rerun_limits();
+		/* Canceled or blocked, it is not run again now: the kept plan is not in doubt, and it has had its time. */
+		if ((*error)->sqlerrcode == ERRCODE_QUERY_CANCELED || (*error)->sqlerrcode == ERRCODE_LOCK_NOT_AVAILABLE)
+			*redo = false;
 		kyber_capture_reset();
-		RollbackAndReleaseCurrentSubTransaction();
+		leave_role();
+		if (in_recovery)
+		{
+			AbortCurrentTransaction();
+			batch_begin(batch);
+		}
+		else
+		{
+			RollbackAndReleaseCurrentSubTransaction();
+			CurrentResourceOwner = owner;
+		}
 		MemoryContextSwitchTo(old);
-		CurrentResourceOwner = owner;
+		MemoryContextSwitchTo(old);
+		reset_session_state(q);
 		result = NULL;
 	}
 	PG_END_TRY();
@@ -2043,8 +4140,7 @@ run_kept_or_fresh(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorDa
 
 /*
  * Runs one query read-only: Postgres itself refuses any write it makes, in a function's body
- * (which the observer sees only once the write has started) and through nextval() too. The batch's
- * transaction writes the outbox after the run, so the flag is restored on every path.
+ * (which the observer sees only once the write has started) and through nextval() too.
  */
 static LiveResult *
 run_one(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **error)
@@ -2066,13 +4162,11 @@ run_one(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **error
 }
 
 /*
- * The rows of a diff, grouped by content: an open-addressed table from a row's text to its group,
- * probed by the row's hash, and each group's counts and queue.
+ * The rows of a diff, grouped by content: an open-addressed table from a row's keyed hash to its group, and each group's counts and queue. The hash is the row's identity: the kept result has no text to confirm it by.
  */
 typedef struct DiffGroup
 {
-	const char *row;			/* its content */
-	uint64		hash;
+	RowHash		hash;
 	int			unclaimed;		/* rows of this content in the new list that no old row kept yet */
 	int			front;			/* the first kept row of this content not placed yet, -1 for none */
 } DiffGroup;
@@ -2087,16 +4181,12 @@ typedef struct DiffTable
 
 /* The group of a row's content: a new one when `add`, else -1 when there is none. */
 static int
-diff_group(DiffTable *t, const char *row, uint64 hash, bool add)
+diff_group(DiffTable *t, RowHash hash, bool add)
 {
-	/* The row hash's high bits mixed into its low ones (murmur3's finalizer), which pick the slot. */
-	uint64		h = hash;
 	uint64		i;
 
-	h ^= h >> 33;
-	h *= UINT64CONST(0xff51afd7ed558ccd);
-	h ^= h >> 33;
-	for (i = h & t->mask;; i = (i + 1) & t->mask)
+	/* Keyed, every bit of it is as good as random: its low bits pick the slot. */
+	for (i = hash.a & t->mask;; i = (i + 1) & t->mask)
 	{
 		int			g = t->slots[i];
 
@@ -2105,14 +4195,13 @@ diff_group(DiffTable *t, const char *row, uint64 hash, bool add)
 			if (!add)
 				return -1;
 			g = t->ngroups++;
-			t->groups[g].row = row;
 			t->groups[g].hash = hash;
 			t->groups[g].unclaimed = 0;
 			t->groups[g].front = -1;
 			t->slots[i] = g;
 			return g;
 		}
-		if (t->groups[g].hash == hash && strcmp(t->groups[g].row, row) == 0)
+		if (t->groups[g].hash.a == hash.a && t->groups[g].hash.b == hash.b)
 			return g;
 	}
 }
@@ -2136,8 +4225,8 @@ fenwick_remove(int *tree, int size, int k)
 }
 
 /*
- * The edits that turn one list of rows into another, rows matched by their content, a repeated row
- * by its occurrence: removals from the end, so each index is still the old one; then each new
+ * The edits that turn the kept result's rows into a run's, rows matched by their keyed hashes, a
+ * repeated row by its occurrence: removals from the end, so each index is still the old one; then each new
  * position in order, the old row of that content that comes first moved there, or the row added.
  *
  * Rows are matched through a hash table of their contents, and the rows kept wait in one queue
@@ -2145,7 +4234,7 @@ fenwick_remove(int *tree, int size, int k)
  * row's index, the rows not placed yet before it, which a Fenwick tree counts in log n.
  */
 static void
-edits_json(StringInfo s, LiveResult *before, LiveResult *after)
+edits_json(StringInfo s, KeptResult *before, LiveResult *after)
 {
 	int			nb = before->nrows;
 	int			na = after->nrows;
@@ -2169,7 +4258,7 @@ edits_json(StringInfo s, LiveResult *before, LiveResult *after)
 	t.ngroups = 0;
 	for (i = 0; i < na; i++)
 	{
-		after_group[i] = diff_group(&t, after->rows[i], after->hashes[i], true);
+		after_group[i] = diff_group(&t, after->hashes[i], true);
 		t.groups[after_group[i]].unclaimed++;
 	}
 
@@ -2177,7 +4266,7 @@ edits_json(StringInfo s, LiveResult *before, LiveResult *after)
 	/* From the end, each old row claims a new row of its content while one is left, else goes. */
 	for (i = nb - 1; i >= 0; i--)
 	{
-		int			g = diff_group(&t, before->rows[i], before->hashes[i], false);
+		int			g = diff_group(&t, before->hashes[i], false);
 
 		if (g >= 0 && t.groups[g].unclaimed > 0)
 		{
@@ -2249,7 +4338,7 @@ edits_json(StringInfo s, LiveResult *before, LiveResult *after)
 }
 
 static bool
-same_columns(LiveResult *a, LiveResult *b)
+same_columns(KeptResult *a, LiveResult *b)
 {
 	int			i;
 
@@ -2278,34 +4367,6 @@ txids_json(StringInfo s, List *txids)
 	appendStringInfoChar(s, ']');
 }
 
-/* The outbox's insert, prepared once for the worker's life. */
-static SPIPlanPtr outbox_insert = NULL;
-
-static void
-outbox(Sub *s, const char *body)
-{
-	Datum		values[5];
-
-	if (outbox_insert == NULL)
-	{
-		Oid			types[5] = {INT8OID, INT8OID, INT8OID, OIDOID, TEXTOID};
-		SPIPlanPtr	plan = SPI_prepare("insert into kyber.outbox (channel, seq, sub, owner, body) values ($1, $2, $3, $4, $5)", 5, types);
-
-		if (plan == NULL)
-			elog(ERROR, "kyber: could not prepare the outbox's insert: %s", SPI_result_code_string(SPI_result));
-		SPI_keepplan(plan);
-		outbox_insert = plan;
-	}
-	values[0] = Int64GetDatum(s->channel);
-	values[1] = Int64GetDatum((int64) pg_atomic_fetch_add_u64(&shared->next_id, 1));
-	values[2] = Int64GetDatum(s->id);
-	values[3] = ObjectIdGetDatum(s->owner);
-	values[4] = CStringGetTextDatum(body);
-	if (SPI_execute_plan(outbox_insert, values, NULL, false, 0) != SPI_OK_INSERT)
-		elog(ERROR, "kyber: could not write to the outbox");
-	pfree(DatumGetPointer(values[4]));
-}
-
 /* A whole result: its columns and rows. */
 static void
 result_json(StringInfo body, LiveResult *result, List *txids)
@@ -2326,56 +4387,141 @@ result_json(StringInfo body, LiveResult *result, List *txids)
 	txids_json(body, txids);
 }
 
-/*
- * Writes a body to a subscription's outbox, its delivery number and, for a result, the result's
- * digest added: `body` is the JSON object without its closing brace.
- */
-static void
-deliver(Sub *s, const char *body, LiveResult *result)
+/* One body's text in shared memory, shared by the subscriptions it goes to with the same delivery number. */
+typedef struct SharedBody
 {
-	StringInfoData b;
+	dsa_pointer text;
+	Size		len;
+	int64		n;
+} SharedBody;
 
-	initStringInfo(&b);
-	appendStringInfoString(&b, body);
-	appendStringInfo(&b, ",\"n\":" INT64_FORMAT, ++s->delivered);
-	if (result)
-		appendStringInfo(&b, ",\"digest\":\"%d:%016llx:%016llx:%016llx\"", result->nrows,
-						 (unsigned long long) result->xor, (unsigned long long) result->first, (unsigned long long) result->last);
-	appendStringInfoChar(&b, '}');
-	outbox(s, b.data);
-	pfree(b.data);
+#define NO_SHARED_BODY {InvalidDsaPointer, 0, 0}
+
+static void
+release_body(SharedBody *shared)
+{
+	kyber_text_release(shared->text, shared->len);
+	shared->text = InvalidDsaPointer;
 }
 
-/* Keeps a result in the query's own memory, in place of the last. */
+/*
+ * Queues a body for a subscription, its delivery number and, for a result, the result's digest
+ * added: `body` is the JSON object without its closing brace. Says what became of it (delivery.c);
+ * only a body queued takes the number. The same body at the same number is the same text, which
+ * goes into shared memory once.
+ */
+static KyberQueued
+deliver(Sub *s, const char *body, LiveResult *result, bool first, SharedBody *one)
+{
+	int64		n = s->delivered + 1;
+	int64		seq = (int64) pg_atomic_fetch_add_u64(&shared->next_id, 1);
+	KyberQueued queued;
+
+	if (DsaPointerIsValid(one->text) && one->n != n)
+		release_body(one);
+	if (DsaPointerIsValid(one->text))
+		queued = kyber_channel_queue(s->channel, s->owner, s->lease, seq, s->id, NULL, one->len, first, &one->text);
+	else
+	{
+		StringInfoData b;
+
+		initStringInfo(&b);
+		appendStringInfoString(&b, body);
+		appendStringInfo(&b, ",\"n\":" INT64_FORMAT, n);
+		if (result)
+			appendStringInfo(&b, ",\"digest\":\"%d:%016llx:%016llx:%016llx\"", result->nrows,
+							 (unsigned long long) result->xor, (unsigned long long) result->first, (unsigned long long) result->last);
+		appendStringInfoChar(&b, '}');
+		queued = kyber_channel_queue(s->channel, s->owner, s->lease, seq, s->id, b.data, b.len, first, &one->text);
+		one->len = b.len;
+		one->n = n;
+		pfree(b.data);
+	}
+	if (queued == KYBER_QUEUED)
+		s->delivered++;
+	return queued;
+}
+
+/* A subscription's body did not fit in all of shared memory: it ends, with the reason. */
+static void
+refuse_too_big(Sub *s, Size len)
+{
+	StringInfoData body;
+
+	initStringInfo(&body);
+	appendStringInfoString(&body, "{\"error\":");
+	escape_json(&body, psprintf("the live query's result needs %zu bytes, more than kyber's shared memory has room for (kyber.delivery_memory is %d MB)", len, kyber_delivery_memory));
+	appendStringInfoString(&body, ",\"code\":\"54000\"");
+	{
+		SharedBody	one = NO_SHARED_BODY;
+
+		(void) deliver(s, body.data, NULL, false, &one);
+		release_body(&one);
+	}
+	s->lease = 0;
+	kyber_worker_wake(MyDatabaseId, true);
+}
+
+/* Keeps what the next diff needs of a result, in the query's own memory, in place of the last. */
 static void
 keep_result(LiveQuery *q, LiveResult *result)
 {
-	MemoryContext keep = AllocSetContextCreate(q->cxt, "kyber result", ALLOCSET_SMALL_SIZES);
-	MemoryContext old = MemoryContextSwitchTo(keep);
-	LiveResult *copy = palloc0(sizeof(LiveResult));
+	MemoryContext old = MemoryContextSwitchTo(q->cxt);
+	KeptResult *kept = q->result;
 	int			i;
 
-	copy->ncols = result->ncols;
-	copy->colnames = palloc(sizeof(char *) * Max(result->ncols, 1));
-	copy->coltypes = palloc(sizeof(Oid) * Max(result->ncols, 1));
-	for (i = 0; i < result->ncols; i++)
+	if (kept == NULL)
+		kept = q->result = palloc0(sizeof(KeptResult));
+	if (kept->hashes == NULL || kept->capacity != Max(result->nrows, 1))
 	{
-		copy->colnames[i] = pstrdup(result->colnames[i]);
-		copy->coltypes[i] = result->coltypes[i];
+		if (kept->hashes)
+			pfree(kept->hashes);
+		kept->capacity = Max(result->nrows, 1);
+		kept->hashes = palloc(sizeof(RowHash) * kept->capacity);
 	}
-	copy->nrows = result->nrows;
-	copy->xor = result->xor;
-	copy->first = result->first;
-	copy->last = result->last;
-	copy->rows = palloc(sizeof(char *) * Max(result->nrows, 1));
-	for (i = 0; i < result->nrows; i++)
-		copy->rows[i] = pstrdup(result->rows[i]);
-	copy->hashes = palloc(sizeof(uint64) * Max(result->nrows, 1));
-	memcpy(copy->hashes, result->hashes, sizeof(uint64) * result->nrows);
+	kept->nrows = result->nrows;
+	memcpy(kept->hashes, result->hashes, sizeof(RowHash) * result->nrows);
+	if (!same_columns(kept, result))
+	{
+		for (i = 0; i < kept->ncols; i++)
+			pfree(kept->colnames[i]);
+		if (kept->colnames)
+		{
+			pfree(kept->colnames);
+			pfree(kept->coltypes);
+		}
+		kept->ncols = result->ncols;
+		kept->colnames = palloc(sizeof(char *) * Max(result->ncols, 1));
+		kept->coltypes = palloc(sizeof(Oid) * Max(result->ncols, 1));
+		for (i = 0; i < result->ncols; i++)
+		{
+			kept->colnames[i] = pstrdup(result->colnames[i]);
+			kept->coltypes[i] = result->coltypes[i];
+		}
+	}
+	/* The delta path's seeds come out of the run's memory, which the next run resets, into the query's own. */
+	if (kept->seed_cxt)
+	{
+		MemoryContextDelete(kept->seed_cxt);
+		kept->seed_cxt = NULL;
+		kept->digests = NULL;
+		kept->keys = NULL;
+		kept->sort = NULL;
+		kept->sortnull = NULL;
+	}
+	if (result->keys)
+	{
+		kept->seed_cxt = AllocSetContextCreate(q->cxt, "kyber delta rows", ALLOCSET_SMALL_SIZES);
+		MemoryContextSwitchTo(kept->seed_cxt);
+		kept->digests = palloc(sizeof(uint64) * kept->capacity);
+		memcpy(kept->digests, result->digests, sizeof(uint64) * result->nrows);
+		kyber_delta_copy_seed(q->kept->delta, result->nrows, result->keys, result->sort, result->sortnull, &kept->keys, &kept->sort, &kept->sortnull);
+		kept->xor = result->xor;
+		kept->first = result->first;
+		kept->last = result->last;
+		kept->delta_gen = result->delta_gen;
+	}
 	MemoryContextSwitchTo(old);
-	MemoryContextDelete(q->result_cxt);
-	q->result_cxt = keep;
-	q->result = copy;
 }
 
 /* Whether `snap` shows any of these committed xids. */
@@ -2402,89 +4548,959 @@ has_fresh(LiveQuery *q)
 	return false;
 }
 
-/* One query of a family, and what its turn gave. */
-typedef struct FamilyMember
-{
-	LiveQuery  *q;
-	LiveResult *result;
-	StringInfoData readset;
-} FamilyMember;
+/* A channel found full in this batch, which is full for the rest of it: a thousand queries waiting on one channel ask once. */
+static int64 full_channel = 0;
+static Oid	full_owner = InvalidOid;
 
-/* How a family's run ended. */
-typedef enum FamilyEnd
-{
-	FAMILY_RAN,					/* every query it was given ran, or the time cap stopped it between two */
-	FAMILY_CANNOT,				/* none ran: its plan needs a run per query */
-	FAMILY_FAILED,				/* the query after those that ran failed */
-} FamilyEnd;
-
-/* Where a family's rows go: each to the result of the query whose turn it is. */
-typedef struct FamilyDest
-{
-	DestReceiver pub;
-	LiveResult *result;
-	int			room;
-	MemoryContext results;
-	MemoryContext row_cxt;
-	FmgrInfo   *out;
-} FamilyDest;
-
-/* A row as row_json makes it from SPI's tuple, into the result of the query whose turn it is. */
+/*
+ * Whether a run of a dirty query would reach anyone: a subscription with a result that a run is owed
+ * to, or a new one whose channel has room for its first result. A client reads first results at its
+ * own pace: one that subscribes to more than a channel holds gets them as it acknowledges the last.
+ * A commit owes a run (txids), and so does a catalog change, which names no commit: the sweep gives
+ * every query a pending position.
+ */
 static bool
-family_receive(TupleTableSlot *slot, DestReceiver *self)
+can_run(LiveQuery *q)
 {
-	FamilyDest *d = (FamilyDest *) self;
-	LiveResult *r = d->result;
-	MemoryContext old = MemoryContextSwitchTo(d->row_cxt);
-	int			natts = slot->tts_tupleDescriptor->natts;
-	StringInfoData row;
-	uint64		h = FNV_OFFSET;
-	int			c;
+	ListCell   *lc;
 
-	slot_getallattrs(slot);
-	initStringInfo(&row);
-	appendStringInfoChar(&row, '[');
-	for (c = 0; c < natts; c++)
+	foreach(lc, q->members)
 	{
-		char	   *v = slot->tts_isnull[c] ? NULL : OutputFunctionCall(&d->out[c], slot->tts_values[c]);
+		Sub		   *s = lfirst(lc);
 
-		if (c > 0)
-			appendStringInfoChar(&row, ',');
-		if (v == NULL)
-			appendStringInfoString(&row, "null");
-		else
-			escape_json(&row, v);
-		h = fnv_value(h, v);
+		if (!s->fresh)
+		{
+			if (q->txids != NIL || !XLogRecPtrIsInvalid(q->pending))
+				return true;
+			continue;
+		}
+		if (s->channel == full_channel && s->owner == full_owner)
+			continue;
+		switch (kyber_channel_room(s->channel, s->owner, s->lease, q->need))
+		{
+			case KYBER_ROOM:
+				return true;
+			case KYBER_ROOM_NONE:
+				full_channel = s->channel;
+				full_owner = s->owner;
+				break;
+			default:
+				break;
+		}
 	}
-	appendStringInfoChar(&row, ']');
-	if (r->nrows == d->room)
-	{
-		int			room = Max(d->room * 2, 16);
+	return false;
+}
 
-		r->rows = d->room ? repalloc(r->rows, sizeof(char *) * room) : MemoryContextAlloc(d->results, sizeof(char *) * room);
-		r->hashes = d->room ? repalloc(r->hashes, sizeof(uint64) * room) : MemoryContextAlloc(d->results, sizeof(uint64) * room);
-		d->room = room;
-	}
-	r->rows[r->nrows] = MemoryContextStrdup(d->results, row.data);
-	r->hashes[r->nrows] = h;
-	r->xor ^= h;
-	if (r->nrows == 0)
-		r->first = h;
-	r->last = h;
-	r->nrows++;
-	MemoryContextSwitchTo(old);
-	MemoryContextReset(d->row_cxt);
+/* Wakes the clients waiting on what this worker queued: on their channels, and any that wait for a position. */
+static void
+wake_clients(void)
+{
+	bool		wanted;
+
+	kyber_channels_wake();
+	SpinLockAcquire(&shared->mutex);
+	wanted = my_db->sync_wanted != InvalidXLogRecPtr;
+	SpinLockRelease(&shared->mutex);
+	if (wanted)
+		ConditionVariableBroadcast(&my_db->cv);
+}
+
+/* The soonest a query put off is due, 0 for none: the worker's wait ends then. */
+static TimestampTz next_due = 0;
+
+/* Whether a dirty query's time has not come. */
+static bool
+rerun_deferred(LiveQuery *q, TimestampTz now)
+{
+	if (q->not_before <= now)
+		return false;
+	if (next_due == 0 || q->not_before < next_due)
+		next_due = q->not_before;
 	return true;
 }
 
+/*
+ * A query's reruns take at most kyber.rerun_max_share of the worker's time: after one, it waits until the share holds. The commits that reach it meanwhile make it dirty once, so one expensive query under constant writes runs at most this often, however many there are.
+ */
 static void
-family_startup(DestReceiver *self, int operation, TupleDesc typeinfo)
+charge_rerun(LiveQuery *q, double elapsed_ms)
 {
+	/* One long run says little of a query that was cheap until now (the machine stalled, or it met a lock): it is charged twice its last at most, so a stall does not cost it nine times over. */
+	double		charged = Min(elapsed_ms, 2 * q->last_ms + 10);
+
+	q->last_ms = elapsed_ms;
+	q->not_before = kyber_rerun_max_share >= 100 ? 0 : GetCurrentTimestamp() + (TimestampTz) (charged * 1000 * (100 - kyber_rerun_max_share) / kyber_rerun_max_share);
 }
 
 static void
-family_nothing(DestReceiver *self)
+defer_rerun(LiveQuery *q, int ms)
 {
+	q->not_before = TimestampTzPlusMilliseconds(GetCurrentTimestamp(), ms);
+	if (next_due == 0 || q->not_before < next_due)
+		next_due = q->not_before;
+}
+
+/* What a run read whole, if it is not what the last run read: a plan can change, and cost a query its precision. */
+static void
+note_coarse(LiveQuery *q, const char *coarse)
+{
+	if (q->coarse == NULL ? coarse == NULL : (coarse != NULL && strcmp(q->coarse, coarse) == 0))
+		return;
+	ncoarse += (coarse != NULL) - (q->coarse != NULL);
+	if (q->coarse)
+		pfree(q->coarse);
+	q->coarse = coarse ? MemoryContextStrdup(q->cxt, coarse) : NULL;
+	coarse_changed = true;
+}
+
+/*
+ * The report kyber.server() reads: the most common statements read whole, with their tables and how
+ * many queries run each, as many as fit. It costs a pass over the queries, so it follows a change, at
+ * most once a second. The queries are in the worker's memory, where no other process can read them.
+ */
+static void
+report_coarse(void)
+{
+	typedef struct Row
+	{
+		const char *statement;
+		const char *tables;
+		int			queries;
+	} Row;
+	Row			rows[16];
+	int			nrows = 0;
+	HASH_SEQ_STATUS seq;
+	QueryEntry *qe;
+	StringInfoData json;
+	int			i;
+
+	if (!coarse_changed || !TimestampDifferenceExceeds(coarse_reported, GetCurrentTimestamp(), COARSE_REPORT_MS))
+		return;
+	coarse_changed = false;
+	coarse_reported = GetCurrentTimestamp();
+	hash_seq_init(&seq, queries);
+	while ((qe = hash_seq_search(&seq)) != NULL)
+	{
+		LiveQuery  *q = qe->query;
+
+		if (q->coarse == NULL || q->dead)
+			continue;
+		for (i = 0; i < nrows; i++)
+			if (strcmp(rows[i].statement, q->query) == 0 && strcmp(rows[i].tables, q->coarse) == 0)
+				break;
+		if (i < nrows)
+			rows[i].queries++;
+		else if (nrows < lengthof(rows))
+			rows[nrows++] = (Row) {q->query, q->coarse, 1};
+	}
+	initStringInfo(&json);
+	appendStringInfoChar(&json, '[');
+	for (i = 0; i < nrows; i++)
+	{
+		Row			row = rows[i];
+		int			best = i;
+		int			j;
+		int			before = json.len;
+		char	   *statement;
+
+		for (j = i + 1; j < nrows; j++)
+			if (rows[j].queries > rows[best].queries)
+				best = j;
+		rows[i] = rows[best];
+		rows[best] = row;
+		statement = pnstrdup(rows[i].statement, pg_mbcliplen(rows[i].statement, strlen(rows[i].statement), COARSE_STATEMENT_BYTES));
+		appendStringInfoString(&json, i ? ",{\"statement\":" : "{\"statement\":");
+		escape_json(&json, statement);
+		appendStringInfoString(&json, ",\"tables\":");
+		escape_json(&json, rows[i].tables);
+		appendStringInfo(&json, ",\"queries\":%d}", rows[i].queries);
+		pfree(statement);
+		/* Room left for the closing bracket and the terminator. */
+		if (json.len + 2 > COARSE_REPORT_SIZE)
+		{
+			json.len = before;
+			break;
+		}
+	}
+	appendStringInfoChar(&json, ']');
+	json.data[json.len] = '\0';
+	SpinLockAcquire(&shared->mutex);
+	memcpy(my_db->coarse, json.data, json.len + 1);
+	SpinLockRelease(&shared->mutex);
+	pfree(json.data);
+}
+
+/*
+ * A role changed. A subscriber keeps a live query only while it could still subscribe as the query's
+ * role: one that no longer can gets the reason, once, and nothing more. Returns false when none is left.
+ */
+static bool
+recheck_subscribers(LiveQuery *q)
+{
+	bool		exists = SearchSysCacheExists1(AUTHOID, ObjectIdGetDatum(q->role));
+	List	   *revoked = NIL;
+	ListCell   *lc;
+	StringInfoData body;
+
+	foreach(lc, q->members)
+	{
+		Sub		   *s = lfirst(lc);
+
+		if (!exists || !may_subscribe_as(s->owner, q->role))
+			revoked = lappend(revoked, s);
+	}
+	if (revoked == NIL)
+		return true;
+	initStringInfo(&body);
+	appendStringInfoString(&body, "{\"error\":");
+	escape_json(&body, exists ? psprintf("permission to subscribe as role \"%s\" denied", GetUserNameFromId(q->role, false)) : "the role this live query runs as no longer exists");
+	appendStringInfoString(&body, ",\"code\":");
+	escape_json(&body, unpack_sql_state(ERRCODE_INSUFFICIENT_PRIVILEGE));
+	{
+		SharedBody	one = NO_SHARED_BODY;
+
+		foreach(lc, revoked)
+			(void) deliver(lfirst(lc), body.data, NULL, false, &one);
+		release_body(&one);
+	}
+	if (list_length(revoked) == list_length(q->members))
+		return false;
+	foreach(lc, revoked)
+		drop_sub(lfirst(lc));
+	return true;
+}
+
+/* An error body to each of these subscriptions, after which each is gone. */
+static void
+deliver_error(List *to, const char *message, int code)
+{
+	StringInfoData body;
+	SharedBody	one = NO_SHARED_BODY;
+	ListCell   *lc;
+
+	initStringInfo(&body);
+	appendStringInfoString(&body, "{\"error\":");
+	escape_json(&body, message);
+	appendStringInfoString(&body, ",\"code\":");
+	escape_json(&body, unpack_sql_state(code));
+	foreach(lc, to)
+		(void) deliver(lfirst(lc), body.data, NULL, false, &one);
+	release_body(&one);
+}
+
+/* Ends a query: each of its subscriptions gets the reason, and the batch drops it once it commits. */
+static void
+fail_query(LiveQuery *q, const char *message, int code)
+{
+	deliver_error(q->members, message, code);
+	q->dead = true;
+}
+
+/* ---------------------------------------------------------------------------------------------
+ * The delta path: what a run would have found, from the change alone (delta.c)
+ *
+ * Decoding hands a query on the path every change that reaches it, in commit order; the commit
+ * makes it dirty, as for any query, so its place on the queue, `pending` and `processed` hold as
+ * they do for a run. Its turn in a batch applies the changes of the commits the batch's snapshot
+ * shows, as one state, and the rest wait, still dirty, as a run waits for a commit it cannot show
+ * yet. A commit that is not applied that way (DDL, TRUNCATE, a change that could not be handed
+ * over or applied, a subscription that needs a whole result, a classification an invalidation made
+ * stale) makes it run instead: the run's snapshot shows every commit it answers for, and one it does
+ * not show is reported to it again by its new read set. So a run and a delta never disagree on what
+ * a result holds, and no commit is applied twice: a commit a run showed is skipped when decoded.
+ *
+ * Applying is two steps around the subtransaction: a query's rows are worked out inside it, as its
+ * role and with its settings, where any failure leaves its result as it was and sends it to a run;
+ * and outside it the new result is installed and delivered. The first is done for every query of
+ * one kept plan at once, since they share a role, settings and compiled expressions.
+ */
+
+/* More changes than these on one query before its turn cost more to apply than one run. */
+#define DELTA_MAX_CHANGES 64
+/* The changes held at once for all queries. Past it, queries run instead. */
+#define DELTA_MAX_BYTES (64 * 1024 * 1024)
+
+typedef struct DeltaOutcome
+{
+	DeltaRows	rows;			/* the result as these commits leave it */
+	StringInfoData edits;
+	List	   *touched;		/* every key they named */
+	List	   *freed;			/* what the held result no longer needs */
+} DeltaOutcome;
+
+/* A change reached a query on the path. False when only a run can answer it; the commit then says so. */
+bool
+kyber_delta_note(int64 id, KyberChange *change, TupleDesc desc)
+{
+	LiveQuery  *q = get_query(id);
+	DeltaPlan  *plan;
+	MemoryContext old;
+
+	if (q == NULL || q->dead)
+		return true;
+	if (q->delta == NULL || q->delta->rerun)
+		return false;
+	if (q->result != NULL && snapshot_shows(q, change->xid))
+		return true;
+	plan = q->kept ? q->kept->delta : NULL;
+	if (plan == NULL || q->result == NULL || q->result->keys == NULL || q->result->delta_gen != kyber_delta_gen(plan) ||
+		!kyber_delta_desc_ok(plan, desc) || list_length(q->delta->changes) >= DELTA_MAX_CHANGES || kyber_change_bytes() > DELTA_MAX_BYTES)
+		return false;
+	old = MemoryContextSwitchTo(delta_cxt);
+	q->delta->changes = lappend(q->delta->changes, change);
+	MemoryContextSwitchTo(old);
+	change->refs++;
+	return true;
+}
+
+/* Whether this query's turn can apply changes rather than run. */
+static bool
+delta_usable(LiveQuery *q)
+{
+	KeptPlan   *k = q->kept;
+
+	if (q->delta == NULL || q->delta->rerun || q->delta->changes == NIL || k == NULL || k->delta == NULL || q->result == NULL || q->result->keys == NULL || has_fresh(q))
+		return false;
+	AcceptInvalidationMessages();
+	return k->delta_stamp == invalidations && q->result->delta_gen == kyber_delta_gen(k->delta);
+}
+
+static DeltaRows
+rows_of(KeptResult *r)
+{
+	DeltaRows	v;
+
+	v.nrows = r->nrows;
+	v.keyed = r->hashes;
+	v.hashes = r->digests;
+	v.keys = r->keys;
+	v.sort = r->sort;
+	v.sortnull = r->sortnull;
+	v.isnew = NULL;
+	v.xor = r->xor;
+	v.first = r->first;
+	v.last = r->last;
+	return v;
+}
+
+/* Works out one query's next state, in the batch's memory. A failure here sends it to a run. */
+static void
+delta_compute(LiveQuery *q, DeltaEval *ev, Snapshot snap)
+{
+	DeltaOutcome *o = palloc0(sizeof(DeltaOutcome));
+	DeltaRows	from = rows_of(q->result);
+	List	   *visible = NIL;
+	ListCell   *lc;
+	instr_time	started;
+	instr_time	ended;
+	float8		each;
+
+	foreach(lc, q->delta->changes)
+		if (!XidInMVCCSnapshot(((KyberChange *) lfirst(lc))->xid, snap))
+			visible = lappend(visible, lfirst(lc));
+	if (visible == NIL)
+		return;
+	kyber_delta_working_copy(q->kept->delta, &from, list_length(visible), &o->rows);
+	initStringInfo(&o->edits);
+	INSTR_TIME_SET_CURRENT(started);
+	/* Past the limit a run ends the query with its error. */
+	if (kyber_delta_apply(ev, q->nparams, q->params, visible, &o->rows, &o->edits, &o->touched, &o->freed) &&
+		(q->max_rows <= 0 || o->rows.nrows <= q->max_rows))
+		q->delta->outcome = o;
+	else
+		q->delta->rerun = true;
+	INSTR_TIME_SET_CURRENT(ended);
+	INSTR_TIME_SUBTRACT(ended, started);
+	each = INSTR_TIME_GET_MICROSEC(ended) / list_length(visible);
+	/* It falls at once and rises slowly: a process descheduled mid-change says nothing of the change. */
+	q->delta->change_cost = q->delta->change_cost > 0 && each > q->delta->change_cost ? 0.9 * q->delta->change_cost + 0.1 * each : each;
+}
+
+/*
+ * Works out the next state of every query of one kept plan this batch can apply changes to, in one
+ * subtransaction, as their role and with their settings. It is read-only: nothing it calls may
+ * write, as in a run. On any failure, the query it was on and those after it run instead, and the
+ * query's own run says what is wrong.
+ */
+static void
+delta_prepare(KeptPlan *k, Snapshot snap, MemoryContext batch)
+{
+	MemoryContext old = CurrentMemoryContext;
+	ResourceOwner owner = CurrentResourceOwner;
+	List	   *members = k->delta_batch;
+	LiveQuery  *any = linitial(members);
+	bool		was_read_only = XactReadOnly;
+
+	k->delta_batch = NIL;
+	BeginInternalSubTransaction(NULL);
+	MemoryContextSwitchTo(batch);
+	XactReadOnly = true;
+	PG_TRY();
+	{
+		Oid			save_user;
+		int			save_sec;
+		DeltaEval  *ev;
+		ListCell   *lc;
+
+		GetUserIdAndSecContext(&save_user, &save_sec);
+		SetUserIdAndSecContext(any->role, save_sec | SECURITY_LOCAL_USERID_CHANGE);
+		apply_settings(any);
+		ev = kyber_delta_eval_begin(k->delta, any->nptypes, any->ptypes);
+		foreach(lc, members)
+		{
+			LiveQuery  *q = lfirst(lc);
+
+			if (delta_usable(q))
+				delta_compute(q, ev, snap);
+		}
+		kyber_delta_eval_end(ev);
+		SetUserIdAndSecContext(save_user, save_sec);
+		XactReadOnly = was_read_only;
+		RollbackAndReleaseCurrentSubTransaction();
+		MemoryContextSwitchTo(old);
+		CurrentResourceOwner = owner;
+	}
+	PG_CATCH();
+	{
+		ListCell   *lc;
+
+		XactReadOnly = was_read_only;
+		MemoryContextSwitchTo(batch);
+		FlushErrorState();
+		RollbackAndReleaseCurrentSubTransaction();
+		MemoryContextSwitchTo(old);
+		CurrentResourceOwner = owner;
+		foreach(lc, members)
+		{
+			DeltaQuery *d = ((LiveQuery *) lfirst(lc))->delta;
+
+			if (d->outcome == NULL)
+				d->rerun = true;
+		}
+	}
+	PG_END_TRY();
+}
+
+/*
+ * Installs a query's next state and writes it to its subscriptions: the edits, with the commits it
+ * applied. The commits the snapshot did not show stay, the query still dirty, until one is visible.
+ */
+static void
+delta_finish(LiveQuery *q, Snapshot snap)
+{
+	DeltaQuery *d = q->delta;
+	DeltaOutcome *o = d->outcome;
+	KeptResult *r = q->result;
+	DeltaRows	held = rows_of(r);
+	int			had = r->nrows;
+	LiveResult	digest;
+	List	   *waiting = NIL;
+	List	   *named = NIL;
+	List	   *unnamed = NIL;
+	XLogRecPtr	pending = InvalidXLogRecPtr;
+	StringInfoData body;
+	ListCell   *lc;
+	MemoryContext old;
+
+	d->outcome = NULL;
+	old = MemoryContextSwitchTo(r->seed_cxt);
+	kyber_delta_install(q->kept->delta, &o->rows, &held, &r->capacity, o->freed);
+	MemoryContextSwitchTo(old);
+	r->nrows = held.nrows;
+	r->hashes = held.keyed;
+	r->digests = held.hashes;
+	r->keys = held.keys;
+	r->sort = held.sort;
+	r->sortnull = held.sortnull;
+	r->xor = held.xor;
+	r->first = held.first;
+	r->last = held.last;
+
+	/* What the changes added is counted as a run's rows are: a query that grows past the budget ends, here as at a run. */
+	budget_charge(q);
+	if (r->nrows > had && budget_limit() > 0 && budget_used() > budget_limit())
+	{
+		fail_query(q, psprintf("the live query would take kyber's worker past kyber.max_worker_memory (%d kB, %zu kB in use): raise the setting, close other live queries, or read fewer rows", kyber_max_worker_memory, budget_used() / 1024), ERRCODE_CONFIGURATION_LIMIT_EXCEEDED);
+		return;
+	}
+
+	old = MemoryContextSwitchTo(delta_cxt);
+	foreach(lc, d->changes)
+	{
+		KyberChange *c = lfirst(lc);
+
+		if (XidInMVCCSnapshot(c->xid, snap))
+		{
+			waiting = lappend(waiting, c);
+			if (XLogRecPtrIsInvalid(pending) || c->lsn < pending)
+				pending = c->lsn;
+		}
+		else
+			kyber_change_release(c);
+	}
+	MemoryContextSwitchTo(q->cxt);
+	foreach(lc, q->txids)
+		if (XidInMVCCSnapshot((TransactionId) lfirst_int(lc), snap))
+			unnamed = lappend_int(unnamed, lfirst_int(lc));
+		else
+			named = lappend_int(named, lfirst_int(lc));
+	MemoryContextSwitchTo(old);
+	list_free(d->changes);
+	list_free(q->txids);
+	d->changes = waiting;
+	q->txids = unnamed;
+	q->pending = pending;
+	if (waiting == NIL)
+		clear_dirty(q);
+
+	/*
+	 * A key the result does not hold goes from the read set: a later change to that row need not
+	 * reach it. Changes still waiting may be about one, so it stays until they are applied.
+	 */
+	if (waiting == NIL)
+		foreach(lc, o->touched)
+		{
+			const char *key = lfirst(lc);
+			int			i;
+
+			for (i = 0; i < r->nrows; i++)
+				if (strcmp(r->keys[i], key) == 0)
+					break;
+			if (i == r->nrows)
+				kyber_decoder_drop_key(dctx, q->id, key);
+		}
+
+	initStringInfo(&body);
+	appendStringInfo(&body, "{\"edits\":%s,", o->edits.data);
+	txids_json(&body, named);
+	/*
+	 * Changes that left the result as it was write nothing: no state is new, and a client waiting on
+	 * one of these commits learns of it by how far the worker has gotten.
+	 */
+	memset(&digest, 0, sizeof(digest));
+	digest.nrows = r->nrows;
+	digest.xor = r->xor;
+	digest.first = r->first;
+	digest.last = r->last;
+	if (strcmp(o->edits.data, "[]") != 0)
+	{
+		SharedBody	one = NO_SHARED_BODY;
+
+		foreach(lc, q->members)
+		{
+			Sub		   *s = lfirst(lc);
+			KyberQueued queued = deliver(s, body.data, &digest, false, &one);
+
+			if (queued == KYBER_TOO_BIG)
+				refuse_too_big(s, body.len);
+		}
+		release_body(&one);
+	}
+	list_free(named);
+	deltas++;
+	if (kyber_delta_check_seconds > 0 && !d->check_queued)
+	{
+		d->check_due = TimestampTzPlusMilliseconds(GetCurrentTimestamp(), kyber_delta_check_seconds * (int64) 1000);
+		d->check_queued = true;
+		dlist_push_tail(&check_queue, &d->check_node);
+	}
+}
+
+/*
+ * A delivered state on the delta path is a result worked out, not one Postgres returned, so every
+ * so often a run says whether they agree. It is a run like any other and changes nothing: the read
+ * set and the result stay as they are, and no client hears of it. Its snapshot can show a commit not
+ * decoded yet, and then it rightly differs from what was built, so a difference says nothing until
+ * decoding has passed the check's position: a commit that reached the query from before there is a
+ * reason, and the check comes again; with none, the result built is not the result, which is a bug
+ * or a change no commit reports (an enum's value renamed), and the query runs as the repair.
+ */
+static void
+delta_check(LiveQuery *q, MemoryContext batch)
+{
+	StringInfoData readset;
+	ErrorData  *error = NULL;
+	LiveResult *result;
+	KeptResult *held = q->result;
+	DeltaQuery *d = q->delta;
+	uint64		before;
+
+	AcceptInvalidationMessages();
+	before = invalidations;
+	d->check = false;
+	delta_checks++;
+	initStringInfo(&readset);
+	result = run_one(q, batch, &readset, &error);
+	/* It fails, or the plan moved under it: the query's own run says what is true now. */
+	if (result == NULL || invalidations != before)
+	{
+		d->rerun = true;
+		mark_dirty(q);
+		if (XLogRecPtrIsInvalid(q->pending))
+			q->pending = dctx->reader->EndRecPtr;
+		return;
+	}
+	/* Rows are their keyed hashes here as in a run's diff: the result held has no text to compare. */
+	if (held != NULL && same_columns(held, result) && held->nrows == result->nrows && memcmp(held->hashes, result->hashes, sizeof(RowHash) * held->nrows) == 0)
+	{
+		d->check_retries = 0;
+		return;
+	}
+	d->suspect_lsn = GetXLogInsertEndRecPtr();
+	if (!RecoveryInProgress())
+		XLogFlush(d->suspect_lsn);
+	d->suspect_hit = false;
+	if (!d->suspect)
+	{
+		MemoryContext old = MemoryContextSwitchTo(worker_cxt);
+
+		d->suspect = true;
+		suspects = lappend(suspects, q);
+		MemoryContextSwitchTo(old);
+	}
+}
+
+/* The checks whose time has come: each happens at the query's next turn, one that makes it now. */
+static void
+delta_checks_due(void)
+{
+	TimestampTz now;
+
+	if (dlist_is_empty(&check_queue))
+		return;
+	now = GetCurrentTimestamp();
+	while (!dlist_is_empty(&check_queue))
+	{
+		DeltaQuery *d = dlist_container(DeltaQuery, check_node, dlist_head_node(&check_queue));
+		LiveQuery  *q = d->query;
+
+		if (d->check_due > now)
+			break;
+		dlist_delete(&d->check_node);
+		d->check_queued = false;
+		if (q->dead)
+			continue;
+		d->check = true;
+		mark_dirty(q);
+		if (XLogRecPtrIsInvalid(q->pending))
+			q->pending = dctx->reader->EndRecPtr;
+	}
+}
+
+/* Decoding got past the position of a check that differed: what the difference was is known now. */
+static void
+delta_settle_suspects(XLogRecPtr decoded)
+{
+	ListCell   *lc;
+
+	foreach(lc, suspects)
+	{
+		LiveQuery  *q = lfirst(lc);
+		DeltaQuery *d = q->delta;
+
+		if (decoded < d->suspect_lsn)
+			continue;
+		suspects = foreach_delete_current(suspects, lc);
+		d->suspect = false;
+		if (q->dead)
+			continue;
+		if (d->suspect_hit)
+		{
+			/* Its own rows are busy. A check comes again soon, a few times, then in its time. */
+			if (++d->check_retries <= 3)
+			{
+				d->check = true;
+				mark_dirty(q);
+				if (XLogRecPtrIsInvalid(q->pending))
+					q->pending = decoded;
+			}
+			else
+				d->check_retries = 0;
+			continue;
+		}
+		d->check_retries = 0;
+		delta_mismatches++;
+		ereport(WARNING,
+				(errmsg("kyber: the result a live query's changes built is not the result a run of it returns; it is repaired by the run"),
+				 errdetail("Statement: %s", q->query),
+				 errhint("Either a change no commit reports (an enum's value renamed) or a bug in kyber's delta path, which kyber.delta_path = off avoids.")));
+		d->rerun = true;
+		mark_dirty(q);
+		if (XLogRecPtrIsInvalid(q->pending))
+			q->pending = decoded;
+	}
+}
+
+/* Registers what a run found about the path: a query on it from here on takes changes. */
+static void
+delta_register(LiveQuery *q, LiveResult *result)
+{
+	bool		on = result->keys != NULL;
+
+	/* A row whose key the result does not show: its read set's scans returned it, and that one alone. */
+	if (on && result->nrows == 1 && kyber_delta_hidden_key(q->kept->delta))
+	{
+		const char *key = kyber_decoder_sole_key(dctx, q->id);
+
+		if (key)
+		{
+			MemoryContext old = MemoryContextSwitchTo(GetMemoryChunkContext(result->keys));
+
+			result->keys[0] = pstrdup(key);
+			MemoryContextSwitchTo(old);
+		}
+		else
+			on = false;
+	}
+	on = on && kyber_decoder_delta(dctx, q->id, kyber_delta_relid(q->kept->delta));
+	if (!on)
+	{
+		result->keys = NULL;
+		delta_leave(q);
+		return;
+	}
+	if (q->delta == NULL)
+	{
+		q->delta = MemoryContextAllocZero(delta_cxt, sizeof(DeltaQuery));
+		q->delta->query = q;
+		on_path++;
+	}
+}
+
+/*
+ * What a run of a query takes over: the commits that reached it, now the run's to answer. A query on the delta path that runs lets go of the changes held for it.
+ */
+typedef struct RunTurn
+{
+	List	   *txids;
+	XLogRecPtr	pending;
+} RunTurn;
+
+static RunTurn
+take_turn(LiveQuery *q)
+{
+	RunTurn		turn;
+
+	q->last_batch = batch_number;
+	if (q->delta)
+	{
+		if (!q->delta->rerun && q->delta->changes != NIL && !has_fresh(q) && q->kept && q->kept->delta && q->kept->delta_stamp != invalidations)
+			delta_revalidations++;
+		delta_forget(q);
+		q->delta->check = false;
+		q->delta->rerun = false;
+		q->delta->outcome = NULL;
+	}
+	clear_dirty(q);
+	q->held = false;
+	turn.pending = q->pending;
+	q->pending = InvalidXLogRecPtr;
+	turn.txids = q->txids;
+	q->txids = NIL;
+	return turn;
+}
+
+/*
+ * What a query's run ended in, in a batch's transaction that reads as `snap`: on a failure its subscribers get the reason; else what it read is registered, and each of its subscriptions gets the whole result if it has none yet, else the edits, or only the commits it saw when nothing changed. `elapsed_us` is what the run itself took.
+ */
+static void
+finish_run(LiveQuery *q, RunTurn turn, LiveResult *result, ErrorData *error, StringInfo readset, TimestampTz run_started, double elapsed_us, Snapshot snap, bool *wrote)
+{
+	StringInfoData whole;
+	StringInfoData edits;
+	bool		columns;
+	bool		changed = false;
+	MemoryContext old;
+	List	   *txids = turn.txids;
+	List	   *shown = NIL;
+	ListCell   *mc;
+	SharedBody	one_whole;
+	SharedBody	one_edit;
+	bool		grew;
+
+	/*
+	 * It met a lock (a migration waits for one, and the table's queries queue behind it). That is no failure, and no rerun: the query stays dirty, with its commits, and its subscribers see nothing until it runs.
+	 */
+	if (result == NULL && met_lock_timeout(error, run_started))
+	{
+		q->txids = txids;
+		q->pending = turn.pending;
+		mark_dirty(q);
+		defer_rerun(q, Min(LOCK_RETRY_MS << Min(q->lock_waits, 10), LOCK_RETRY_MAX_MS));
+		q->lock_waits++;
+		lock_wary_until = TimestampTzPlusMilliseconds(GetCurrentTimestamp(), LOCK_WARY_MS);
+		return;
+	}
+	charge_rerun(q, elapsed_us / 1000.0);
+	q->lock_waits = 0;
+	reruns++;
+	if (result == NULL && error && is_recovery_conflict(error))
+	{
+		/* The server took back what the run read: nothing is wrong with the query, and it runs again. */
+		leave_if_slot_wanted();
+		conflicts++;
+		q->pending = turn.pending;
+		q->txids = txids;
+		mark_dirty(q);
+		return;
+	}
+	if (result != NULL && result->bytes >= kyber_delivery_limit())
+	{
+		error = palloc0(sizeof(ErrorData));
+		error->sqlerrcode = ERRCODE_PROGRAM_LIMIT_EXCEEDED;
+		error->message = psprintf("the live query's result has %zu bytes of rows, more than kyber's shared memory has room for (kyber.delivery_memory is %d MB)", result->bytes, kyber_delivery_memory);
+		result = NULL;
+	}
+	if (result == NULL)
+	{
+		/* The run was read-only: a write it tried is the query's, refused as the observer refuses one. */
+		if (error && error->sqlerrcode == ERRCODE_READ_ONLY_SQL_TRANSACTION)
+			fail_query(q, psprintf("A live query cannot write: %s", error->message ? error->message : "it tried to"), error->sqlerrcode);
+		else
+			fail_query(q, error && error->message ? error->message : "the query failed", error ? error->sqlerrcode : ERRCODE_INTERNAL_ERROR);
+		*wrote = true;
+		list_free(txids);
+		return;
+	}
+	/* The snapshot it ran in, then what it read: commits that snapshot does not show reach it. */
+	q->xmin = snap->xmin;
+	q->xmax = snap->xmax;
+	old = MemoryContextSwitchTo(q->cxt);
+	if (q->xip)
+		pfree(q->xip);
+	/* A standby's snapshot keeps every xid in progress among its subtransactions'. */
+	q->nxip = snap->takenDuringRecovery ? snap->subxcnt : snap->xcnt;
+	q->xip = palloc(sizeof(TransactionId) * Max(q->nxip, 1));
+	if (q->nxip > 0)		/* a snapshot with none has no array to copy from */
+		memcpy(q->xip, snap->takenDuringRecovery ? snap->subxip : snap->xip, sizeof(TransactionId) * q->nxip);
+	MemoryContextSwitchTo(old);
+	/*
+	 * The commits it names are the ones this run shows; one it does not show yet is reported
+	 * again by kyber_decoder_set, and named by the run that shows it.
+	 */
+	foreach(mc, txids)
+		if (snapshot_shows(q, (TransactionId) lfirst_int(mc)))
+			shown = lappend_int(shown, lfirst_int(mc));
+	list_free(txids);
+	txids = shown;
+	kyber_decoder_set(dctx, q->id, readset->data, readset->len);
+	note_coarse(q, result->coarse);
+
+	/*
+	 * Its read set is counted now, its hashes before they are kept: a query that grew past the budget is the one told, the others untouched, and what it held goes with it. One whose result and read set did not grow runs on, even if the setting was lowered under it.
+	 */
+	budget_charge(q);
+	grew = budget_grew(q, result->nrows, readset->len);
+	if (grew && budget_limit() > 0)
+	{
+		Size		hashes = sizeof(RowHash) * result->nrows;
+		Size		had = q->result ? sizeof(RowHash) * q->result->nrows : 0;
+
+		if (budget_used() + (hashes > had ? hashes - had : 0) > budget_limit())
+		{
+			fail_query(q, psprintf("the live query would take kyber's worker past kyber.max_worker_memory (%d kB, %zu kB in use): raise the setting, close other live queries, or read fewer rows", kyber_max_worker_memory, budget_used() / 1024), ERRCODE_CONFIGURATION_LIMIT_EXCEEDED);
+			*wrote = true;
+			list_free(txids);
+			return;
+		}
+	}
+	delta_register(q, result);
+	if (q->delta)
+		q->delta->run_cost = elapsed_us;
+
+	columns = q->result == NULL || !same_columns(q->result, result);
+	initStringInfo(&whole);
+	initStringInfo(&edits);
+	if (!columns)
+	{
+		StringInfoData list;
+
+		initStringInfo(&list);
+		edits_json(&list, q->result, result);
+		changed = strcmp(list.data, "[]") != 0;
+		appendStringInfo(&edits, "{\"edits\":%s,", list.data);
+		txids_json(&edits, txids);
+	}
+	/*
+	 * Kept before anything goes out, now that the edits are made from the last: one on the delta path keeps its seeds even when nothing changed, and one that left it lets them go. The seeds, a key and sort values a row, are counted as they are kept, and a query that grew past the budget by them ends instead.
+	 */
+	if (columns || changed || result->keys || (q->result && q->result->seed_cxt))
+	{
+		keep_result(q, result);
+		budget_charge(q);
+		if (grew && result->keys && budget_limit() > 0 && budget_used() > budget_limit())
+		{
+			fail_query(q, psprintf("the live query would take kyber's worker past kyber.max_worker_memory (%d kB, %zu kB in use): raise the setting, close other live queries, or read fewer rows", kyber_max_worker_memory, budget_used() / 1024), ERRCODE_CONFIGURATION_LIMIT_EXCEEDED);
+			*wrote = true;
+			list_free(txids);
+			return;
+		}
+	}
+	one_whole = (SharedBody) NO_SHARED_BODY;
+	one_edit = (SharedBody) NO_SHARED_BODY;
+	foreach(mc, q->members)
+	{
+		Sub		   *s = lfirst(mc);
+		KyberQueued queued = KYBER_QUEUED;
+		Size		len = 0;
+
+		if (columns || s->fresh)
+		{
+			if (whole.len == 0)
+				result_json(&whole, result, txids);
+			len = whole.len;
+			queued = deliver(s, whole.data, result, s->fresh, &one_whole);
+			if (queued == KYBER_QUEUED)
+				s->fresh = false;
+			else if (queued == KYBER_NO_ROOM)
+				q->need = whole.len;
+			*wrote = true;
+		}
+		/* Unchanged, it names the commits it saw all the same, so that a client waiting on one knows. */
+		else if (changed || txids != NIL)
+		{
+			len = edits.len;
+			queued = deliver(s, edits.data, result, false, &one_edit);
+			*wrote = true;
+		}
+		if (queued == KYBER_TOO_BIG)
+			refuse_too_big(s, len);
+	}
+	release_body(&one_whole);
+	release_body(&one_edit);
+	list_free(txids);
+	/* A first result that found no room: the query waits, and when there is room runs again. */
+	if (has_fresh(q))
+	{
+		q->held = true;
+		mark_dirty(q);
+	}
+	else
+		q->need = 0;
+}
+
+/* Runs one query on its own, in its turn. `snap` is the batch's, which a standby's run replaces. */
+static void
+run_alone(LiveQuery *q, MemoryContext run, Snapshot *snap, bool *wrote)
+{
+	StringInfoData readset;
+	ErrorData  *error = NULL;
+	LiveResult *result;
+	RunTurn		turn = take_turn(q);
+	TimestampTz run_started;
+	instr_time	run_time;
+	instr_time	run_ended;
+
+	initStringInfo(&readset);
+	run_started = GetCurrentTimestamp();
+	SetCurrentStatementStartTimestamp();
+	pgstat_report_activity(STATE_RUNNING, q->query);
+	INSTR_TIME_SET_CURRENT(run_time);
+	result = run_one(q, run, &readset, &error);
+	*snap = batch_snapshot;
+	INSTR_TIME_SET_CURRENT(run_ended);
+	INSTR_TIME_SUBTRACT(run_ended, run_time);
+	finish_run(q, turn, result, error, &readset, run_started, INSTR_TIME_GET_MICROSEC(run_ended), *snap, wrote);
 }
 
 /*
@@ -2553,13 +5569,31 @@ generic_plan_chosen(CachedPlanSource *ps)
 	return ps->num_custom_plans >= 5 && ps->generic_cost >= 0 && ps->generic_cost < ps->total_custom_cost / ps->num_custom_plans;
 }
 
+/* One query of a family, and what its turn gave. */
+typedef struct FamilyMember
+{
+	LiveQuery  *q;
+	LiveResult *result;
+	StringInfoData readset;
+	double		elapsed_us;
+} FamilyMember;
+
+/* What a family's run left to do about the query it stopped at, if any. */
+typedef enum FamilyEnd
+{
+	FAMILY_RAN,					/* every query it was given ran, or a cap stopped it between two */
+	FAMILY_CANNOT,				/* none ran: its plan needs a run per query */
+	FAMILY_FAILED,				/* the query after those that ran failed: alone, it says why */
+	FAMILY_ENDED,				/* the query after those that ran was canceled, or met a lock, in its own time: `error` is what it ended in */
+} FamilyEnd;
+
 /*
- * Reruns the queries of one kept plan on one executor state in one subtransaction: the executor starts once, then each query in turn sets its parameters and its placeholder settings, every node is told to run again, and its rows and what it read are its own. Each query runs exactly its statement on the plan the plan cache would give it, so its order, its LIMIT and its row limit are its own, and no statement is rewritten. A family saves starting an executor, a subtransaction, a capture and a lookup of the plan per query; each query still reads its own rows.
+ * Reruns the queries of one kept plan on one executor state in one subtransaction: the executor starts once, then each query in turn sets its parameters and its placeholder settings, every node is told to run again, and its rows and what it read are its own. Each query runs exactly its statement on the plan the plan cache would give it, so its order, its LIMIT and its limits on rows, bytes and time are its own, and no statement is rewritten. A family saves starting an executor, a subtransaction, a capture and a lookup of the plan per query; each query still reads its own rows.
  *
- * An error ends the run: the queries that finished keep their results, which are in `results`, and the one it stopped at runs alone (*end), so that a failure is that query's, and says why.
+ * An error ends the run: the queries that finished keep their results, which are in `results`, and the one it stopped at (*end) has its own timeout's or lock's end, or runs alone, so that a failure is that query's, and says why.
  */
 static int
-run_family(FamilyMember *members, int n, MemoryContext results, instr_time started, FamilyEnd *end)
+run_family(FamilyMember *members, int n, MemoryContext results, instr_time batch_started, FamilyEnd *end, ErrorData **error, TimestampTz *stopped_started)
 {
 	LiveQuery  *first = members[0].q;
 	KeptPlan   *k = first->kept;
@@ -2583,17 +5617,18 @@ run_family(FamilyMember *members, int n, MemoryContext results, instr_time start
 		CachedPlan *cplan;
 		PlannedStmt *stmt;
 		bool		can_share;
+		RowsDest	dest;
+		instr_time	family_started;
 
-		GetUserIdAndSecContext(&save_user, &save_sec);
-		SetUserIdAndSecContext(first->role, save_sec | SECURITY_LOCAL_USERID_CHANGE);
-		for (i = 0; i + 1 < first->nsettings; i += 2)
-			if (first->settings[i] && first->settings[i + 1])
-				(void) set_config_option(first->settings[i], first->settings[i + 1], PGC_USERSET, PGC_S_SESSION, GUC_ACTION_LOCAL, true, ERROR, false);
+		enter_role(first, &save_user, &save_sec);
+		apply_settings(first);
+		arm_rerun_limits(first);
+		*stopped_started = rerun_started;
 		kyber_capture_begin();
 		AcceptInvalidationMessages();
 		seen = invalidations;
 		ps = linitial(SPI_plan_get_plan_sources(k->plan));
-		/* The query's own settings can say which plan it takes. */
+		/* It plans inside the limits, if the plan cache finds it stale. */
 		cplan = k->verified == seen && generic_plan_chosen(ps) ? SPI_plan_get_cached_plan(k->plan) : NULL;
 		stmt = cplan && list_length(cplan->stmt_list) == 1 ? linitial_node(PlannedStmt, cplan->stmt_list) : NULL;
 		can_share = stmt != NULL && kyber_plan_shares_a_run(stmt);
@@ -2612,12 +5647,9 @@ run_family(FamilyMember *members, int n, MemoryContext results, instr_time start
 			Oid		   *ioparams = palloc(sizeof(Oid) * Max(first->nptypes, 1));
 			int		   *identity = palloc(sizeof(int) * Max(first->nsettings, 1));
 			int			nidentity = 0;
-			FamilyDest	dest;
 			QueryDesc  *qd;
-			TupleDesc	desc;
 			int			no_param = list_length(stmt->paramExecTypes);
-			char	  **colnames;
-			Oid		   *coltypes;
+			Size		bytes = 0;
 
 			params->numParams = first->nptypes;
 			for (i = 0; i < first->nptypes; i++)
@@ -2636,259 +5668,192 @@ run_family(FamilyMember *members, int n, MemoryContext results, instr_time start
 					if (first->settings[i] && first->settings[i + 1] && (GetConfigOptionFlags(first->settings[i], true) & GUC_CUSTOM_PLACEHOLDER))
 						identity[nidentity++] = i;
 			memset(&dest, 0, sizeof(dest));
-			dest.pub.receiveSlot = family_receive;
-			dest.pub.rStartup = family_startup;
-			dest.pub.rShutdown = family_nothing;
-			dest.pub.rDestroy = family_nothing;
-			dest.pub.mydest = DestNone;
-			dest.results = results;
-			dest.row_cxt = AllocSetContextCreate(cxt, "kyber family row", ALLOCSET_SMALL_SIZES);
+			dest.pub.receiveSlot = rows_receive;
+			dest.pub.rStartup = rows_startup;
+			dest.pub.rShutdown = rows_shutdown;
+			dest.pub.rDestroy = rows_noop;
+			dest.pub.mydest = DestTuplestore;
+			dest.keep = results;
+			dest.row = row_cxt;
+			dest.plan = k->plan;
+			if (kyber_delta_path)
+			{
+				if (k->delta && k->delta_stamp == seen)
+					dest.seed = k->delta;
+				else
+					dest.classify = true;
+			}
 			qd = CreateQueryDesc(stmt, ps->query_string, GetActiveSnapshot(), InvalidSnapshot, &dest.pub, params, NULL, 0);
 			ExecutorStart(qd, EXEC_FLAG_REWIND);
-			desc = qd->tupDesc;
-			dest.out = palloc(sizeof(FmgrInfo) * Max(desc->natts, 1));
-			colnames = MemoryContextAlloc(results, sizeof(char *) * Max(desc->natts, 1));
-			coltypes = MemoryContextAlloc(results, sizeof(Oid) * Max(desc->natts, 1));
-			for (i = 0; i < desc->natts; i++)
-			{
-				Oid			output;
-				bool		varlena;
-
-				colnames[i] = MemoryContextStrdup(results, NameStr(TupleDescAttr(desc, i)->attname));
-				coltypes[i] = TupleDescAttr(desc, i)->atttypid;
-				getTypeOutputInfo(coltypes[i], &output, &varlena);
-				fmgr_info(output, &dest.out[i]);
-			}
+			INSTR_TIME_SET_CURRENT(family_started);
 			for (i = 0; i < n; i++)
 			{
 				LiveQuery  *q = members[i].q;
-				LiveResult *r;
+				instr_time	member_started;
+				instr_time	member_ended;
 				int			j;
 
 				if (i > 0)
 				{
 					instr_time	now;
+					instr_time	since;
 
-					/* The batch's time cap holds inside a family too: the rest stay dirty. */
+					/* The caps hold inside a family too: the rest stay dirty. */
 					INSTR_TIME_SET_CURRENT(now);
-					INSTR_TIME_SUBTRACT(now, started);
-					if (INSTR_TIME_GET_MILLISEC(now) >= KYBER_BATCH_MAX_MS)
+					since = now;
+					INSTR_TIME_SUBTRACT(since, batch_started);
+					if (INSTR_TIME_GET_MILLISEC(since) >= KYBER_BATCH_MAX_MS)
 						break;
+					since = now;
+					INSTR_TIME_SUBTRACT(since, family_started);
+					if (INSTR_TIME_GET_MILLISEC(since) >= KYBER_FAMILY_MAX_MS || bytes >= KYBER_FAMILY_MAX_BYTES)
+						break;
+					for (j = 0; j < nidentity; j++)
+						(void) set_config_option(q->settings[identity[j]], q->settings[identity[j] + 1], PGC_USERSET, PGC_S_SESSION, GUC_ACTION_LOCAL, true, ERROR, false);
+					arm_rerun_limits(q);
+					*stopped_started = rerun_started;
 					for (j = 0; j < q->nptypes; j++)
 					{
 						params->params[j].isnull = q->params[j] == NULL;
 						params->params[j].value = q->params[j] ? InputFunctionCall(&in[j], q->params[j], ioparams[j], -1) : (Datum) 0;
 					}
-					for (j = 0; j < nidentity; j++)
-						(void) set_config_option(q->settings[identity[j]], q->settings[identity[j] + 1], PGC_USERSET, PGC_S_SESSION, GUC_ACTION_LOCAL, true, ERROR, false);
 					kyber_capture_next_run();
 					MemoryContextSwitchTo(qd->estate->es_query_cxt);
 					(void) force_rescan(qd->planstate, &no_param);
 					MemoryContextSwitchTo(cxt);
 					ExecutorRewind(qd);
 				}
-				r = MemoryContextAllocZero(results, sizeof(LiveResult));
-				r->ncols = desc->natts;
-				r->colnames = colnames;
-				r->coltypes = coltypes;
-				r->rows = MemoryContextAlloc(results, sizeof(char *));
-				r->hashes = MemoryContextAlloc(results, sizeof(uint64));
-				dest.result = r;
-				dest.room = 1;
+				INSTR_TIME_SET_CURRENT(member_started);
+				dest.max_bytes = (Size) q->max_bytes;
 				/* One row past the limit is enough to know it was passed. */
 				ExecutorRun(qd, ForwardScanDirection, q->max_rows > 0 ? (uint64) q->max_rows + 1 : 0
 #if PG_VERSION_NUM < 180000
 							,false
 #endif
 					);
+				MemoryContextSwitchTo(cxt);
+				check_rerun_limit();
 				/* These have their own reason when the query runs alone. */
 				if (invalidations != seen)
 					elog(ERROR, "kyber: an invalidation arrived during a family's run");
-				if (q->max_rows > 0 && r->nrows > q->max_rows)
-					elog(ERROR, "kyber: a family's query passed its limit on rows");
+				if ((q->max_rows > 0 && dest.result->nrows > q->max_rows) || dest.over)
+					elog(ERROR, "kyber: a family's query passed its limit");
 				if (kyber_capture_refused())
 					elog(ERROR, "kyber: a family's query was refused");
 				{
 					MemoryContext here = MemoryContextSwitchTo(results);
 
 					initStringInfo(&members[i].readset);
+					dest.result->coarse = kyber_capture_coarse(results);
+					dest.result->bytes = dest.bytes;
 					MemoryContextSwitchTo(here);
 				}
+				if (i == 0)
+					kyber_capture_watches(add_catalog_watch);
 				kyber_capture_end(&members[i].readset, NULL);
-				members[i].result = r;
+				/* The query's turn is done, and its time: nothing after this is its to answer for. */
+				disarm_rerun_limits();
+				delta_after_run(q, k->plan, dest.result, seen, dest.seed);
+				bytes += dest.bytes;
+				members[i].result = dest.result;
+				INSTR_TIME_SET_CURRENT(member_ended);
+				INSTR_TIME_SUBTRACT(member_ended, member_started);
+				members[i].elapsed_us = INSTR_TIME_GET_MICROSEC(member_ended);
 				done = i + 1;
 			}
 			ExecutorFinish(qd);
 			ExecutorEnd(qd);
 			FreeQueryDesc(qd);
+			if (dest.classified)
+				kyber_delta_free(dest.seed);
 		}
+		disarm_rerun_limits();
 		if (cplan)
 			ReleaseCachedPlan(cplan, CurrentResourceOwner);
 		kyber_capture_reset();
+		leave_role();
 		SetUserIdAndSecContext(save_user, save_sec);
 		/* Nothing is kept of the subtransaction: its role and settings go with it. */
 		RollbackAndReleaseCurrentSubTransaction();
-		MemoryContextSwitchTo(old);
 		CurrentResourceOwner = owner;
+		MemoryContextSwitchTo(old);
+		reset_session_state(first);
 	}
 	PG_CATCH();
 	{
+		ErrorData  *e;
+
+		hold_cancel();
 		MemoryContextSwitchTo(old);
+		e = CopyErrorData();
 		FlushErrorState();
+		describe_cancel(e);
+		disarm_rerun_limits();
 		kyber_capture_reset();
+		leave_role();
 		RollbackAndReleaseCurrentSubTransaction();
 		MemoryContextSwitchTo(old);
 		CurrentResourceOwner = owner;
-		*end = FAMILY_FAILED;
+		reset_session_state(first);
+		if (e->sqlerrcode == ERRCODE_QUERY_CANCELED || e->sqlerrcode == ERRCODE_LOCK_NOT_AVAILABLE)
+		{
+			*end = FAMILY_ENDED;
+			*error = e;
+		}
+		else
+			*end = FAMILY_FAILED;
 	}
 	PG_END_TRY();
 	XactReadOnly = was_read_only;
-	MemoryContextDelete(cxt);
+	MemoryContextSwitchTo(old);
 	return done;
 }
 
-/* A query's turn: what reached it is now this run's. */
-static List *
-take_turn(LiveQuery *q)
-{
-	List	   *txids = q->txids;
-
-	q->last_batch = batch_number;
-	clear_dirty(q);
-	q->pending = InvalidXLogRecPtr;
-	q->txids = NIL;
-	return txids;
-}
-
 /*
- * What a run ended in. Failed, its subscribers get the reason; else what it read is registered, and each subscription gets the whole result, the edits, or only the commits it saw when nothing changed.
+ * Whether a dirty query can take its turn as one of a family's in this pass: its time has come, a commit of its is visible, a client has room for what it would send, and nothing but a run of its plan is owed. A query on the delta path that is not sent to a run applies changes in its own turn; one that ended a worker, whose role changed, or that has run past the time that marks it expensive, runs alone.
  */
-static void
-finish_run(LiveQuery *q, LiveResult *result, ErrorData *error, StringInfo readset, List *txids, Snapshot snap, bool *wrote)
+static bool
+family_ready(LiveQuery *m, KeptPlan *k, Snapshot snap)
 {
-	StringInfoData whole;
-	StringInfoData edits;
-	bool		columns;
-	bool		changed = false;
-	MemoryContext old;
-	List	   *shown = NIL;
-	ListCell   *mc;
-
-	reruns++;
-	if (result == NULL)
-	{
-		StringInfoData body;
-
-		initStringInfo(&body);
-		appendStringInfoString(&body, "{\"error\":");
-		/* The run was read-only: a write it tried is the query's, refused as the observer refuses one. */
-		if (error && error->sqlerrcode == ERRCODE_READ_ONLY_SQL_TRANSACTION)
-			escape_json(&body, psprintf("A live query cannot write: %s", error->message ? error->message : "it tried to"));
-		else
-			escape_json(&body, error && error->message ? error->message : "the query failed");
-		appendStringInfoString(&body, ",\"code\":");
-		escape_json(&body, error ? unpack_sql_state(error->sqlerrcode) : "XX000");
-		foreach(mc, q->members)
-			deliver(lfirst(mc), body.data, NULL);
-		*wrote = true;
-		q->dead = true;
-		list_free(txids);
-		return;
-	}
-	/* The snapshot it ran in, then what it read: commits that snapshot does not show reach it. */
-	q->xmin = snap->xmin;
-	q->xmax = snap->xmax;
-	q->nxip = snap->xcnt;
-	old = MemoryContextSwitchTo(q->cxt);
-	if (q->xip)
-		pfree(q->xip);
-	q->xip = palloc(sizeof(TransactionId) * Max(snap->xcnt, 1));
-	memcpy(q->xip, snap->xip, sizeof(TransactionId) * snap->xcnt);
-	MemoryContextSwitchTo(old);
-	/*
-	 * The commits it names are the ones this run shows; one it does not show yet is reported again by kyber_decoder_set, and named by the run that shows it.
-	 */
-	foreach(mc, txids)
-		if (snapshot_shows(q, (TransactionId) lfirst_int(mc)))
-			shown = lappend_int(shown, lfirst_int(mc));
-	list_free(txids);
-	txids = shown;
-	kyber_decoder_set(dctx, q->id, readset->data, readset->len);
-
-	columns = q->result == NULL || !same_columns(q->result, result);
-	initStringInfo(&whole);
-	initStringInfo(&edits);
-	if (!columns)
-	{
-		StringInfoData list;
-
-		initStringInfo(&list);
-		edits_json(&list, q->result, result);
-		changed = strcmp(list.data, "[]") != 0;
-		appendStringInfo(&edits, "{\"edits\":%s,", list.data);
-		txids_json(&edits, txids);
-	}
-	foreach(mc, q->members)
-	{
-		Sub		   *s = lfirst(mc);
-
-		if (columns || s->fresh)
-		{
-			if (whole.len == 0)
-				result_json(&whole, result, txids);
-			deliver(s, whole.data, result);
-			s->fresh = false;
-			*wrote = true;
-		}
-		/* Unchanged, it names the commits it saw all the same, so that a client waiting on one knows. */
-		else if (changed || txids != NIL)
-		{
-			deliver(s, edits.data, result);
-			*wrote = true;
-		}
-	}
-	if (columns || changed)
-		keep_result(q, result);
-	list_free(txids);
-}
-
-/* Runs one query on its own. */
-static void
-run_alone(LiveQuery *q, MemoryContext batch, Snapshot snap, bool *wrote)
-{
-	StringInfoData readset;
-	ErrorData  *error = NULL;
-	List	   *txids = take_turn(q);
-	LiveResult *result;
-
-	initStringInfo(&readset);
-	result = run_one(q, batch, &readset, &error);
-	finish_run(q, result, error, &readset, txids, snap, wrote);
+	if (m->kept != k || m->dead || m->last_batch == batch_number || !m->dirty)
+		return false;
+	if (m->recheck || m->last_ms <= 0 || m->last_ms >= EXPENSIVE_RERUN_MS)
+		return false;
+	if (m->delta != NULL && !m->delta->rerun)
+		return false;
+	if (refused_key != 0 && key_hash(m->key, m->keylen) == refused_key)
+		return false;
+	if (m->txids != NIL && !shows_any(snap, m->txids) && !has_fresh(m))
+		return false;
+	return can_run(m);
 }
 
 /*
- * The first queries still to run on `q`'s kept plan, q among them, for a family of them; 0 when its plan is known to need a run per query. The batch's queries on a plan were listed before any ran.
+ * The queries to run with `q` as a family, q first; fewer than two when it runs alone. A standby runs each rerun in a transaction of its own, since a recovery conflict that meets a subtransaction ends the process. While a rerun has lately met a lock, each looks for itself before it waits.
  */
 static int
-family_of(LiveQuery *q, FamilyMember *members)
+family_of(LiveQuery *q, FamilyMember *members, int room, Snapshot snap, TimestampTz now)
 {
 	KeptPlan   *k = q->kept;
 	ListCell   *lc;
 	int			n = 0;
 
-	if (k == NULL || k->plan == NULL || k->family_batch != batch_number || k->runs_alone == invalidations ||
-		k->verified != invalidations || !generic_plan_chosen(linitial(SPI_plan_get_plan_sources(k->plan))))
+	room = Min(room, KYBER_FAMILY_MAX_QUERIES);
+	if (in_recovery || room < 2 || k == NULL || k->plan == NULL || k->family_batch != batch_number || list_length(k->family) < 2 || now < lock_wary_until ||
+		k->runs_alone == invalidations || k->verified != invalidations || !generic_plan_chosen(linitial(SPI_plan_get_plan_sources(k->plan))) || !family_ready(q, k, snap))
 		return 0;
+	memset(&members[n], 0, sizeof(FamilyMember));
+	members[n++].q = q;
 	foreach(lc, k->family)
 	{
 		LiveQuery  *m = lfirst(lc);
 
-		if (m->last_batch != batch_number && !m->dead)
+		if (n == room)
+			break;
+		if (m != q && family_ready(m, k, snap))
 		{
 			memset(&members[n], 0, sizeof(FamilyMember));
 			members[n++].q = m;
-			if (n == KYBER_FAMILY_MAX_QUERIES)
-				break;
 		}
 	}
 	return n;
@@ -2896,120 +5861,429 @@ family_of(LiveQuery *q, FamilyMember *members)
 
 /*
  * Reruns the dirty queries, oldest first and up to the cap, in one REPEATABLE READ transaction,
- * registers what each read, and writes to each of its subscriptions: the whole result to one that
- * has none yet, else the edits, or only the commits it saw when nothing changed. Queries on one kept
- * plan run together, as a family, when the first of them comes up.
+ * registers what each read, and queues for each of its subscriptions: the whole result to one that
+ * has none yet, else the edits, or only the commits it saw when nothing changed. A query on the delta
+ * path applies its changes instead, where it can, and queries on one kept plan run together, as a family, when the first of them comes up. The transaction writes nothing: what it queues is
+ * readable at once, and a batch that fails ends the worker, whose clients are told by the epoch.
  */
 static bool
 run_batch(void)
 {
 	List	   *dirty = NIL;
+	List	   *unknown = NIL;
+	List	   *expensive = NIL;
+	static bool expensive_led = false;
+	bool		ran_cheap = false;
 	ListCell   *lc;
 	dlist_iter	iter;
 	MemoryContext batch;
-	MemoryContext results;
+	MemoryContext outer = CurrentMemoryContext;
+	MemoryContext run;
 	Snapshot	snap;
 	bool		wrote = false;
 	bool		ran = false;
+	int			runs = 0;
 	instr_time	started;
+	instr_time	woken;
+	TimestampTz now = GetCurrentTimestamp();
 	FamilyMember *members;
 
-	if (dlist_is_empty(&dirty_queue))
-		return false;
-	batch = AllocSetContextCreate(worker_cxt, "kyber batch", ALLOCSET_DEFAULT_SIZES);
-	results = AllocSetContextCreate(batch, "kyber family results", ALLOCSET_DEFAULT_SIZES);
-	members = MemoryContextAlloc(batch, sizeof(FamilyMember) * KYBER_FAMILY_MAX_QUERIES);
-	SetCurrentStatementStartTimestamp();
-	StartTransactionCommand();
-	SPI_connect();
-	snap = GetTransactionSnapshot();
-	PushActiveSnapshot(snap);
-	INSTR_TIME_SET_CURRENT(started);
-	batch_number++;
-
-	/*
-	 * The oldest up to the cap: one a run below makes dirty again waits for the next pass, and the rest stay dirty, in their places at the front of the queue. A commit is decoded once its record is flushed, which can be before it is visible (while a synchronous standby has not answered): a run now could not show it. Such a query waits, still dirty, until a commit it waits for is visible, whose callback wakes this worker; unless a subscription that has no result yet needs its first.
-	 */
+	/* The queries dirty now: one a run below makes dirty again waits for the next pass, and one put off waits for its time. */
+	next_due = 0;
 	dlist_foreach(iter, &dirty_queue)
 	{
 		LiveQuery  *q = dlist_container(LiveQuery, dirty_node, iter.cur);
 
-		if (q->dead || (q->txids != NIL && !shows_any(snap, q->txids) && !has_fresh(q)))
+		if (q->dead)
 			continue;
-		{
-			MemoryContext old = MemoryContextSwitchTo(worker_cxt);
-			KeptPlan   *k = q->kept;
-
-			/* This list outlives the transaction and the batch; a kept plan's goes with the batch. */
+		if (rerun_deferred(q, now))
+			continue;
+		if (q->last_ms >= EXPENSIVE_RERUN_MS)
+			expensive = lappend(expensive, q);
+		else if (q->last_ms == 0)
+			unknown = lappend(unknown, q);
+		else
 			dirty = lappend(dirty, q);
-			MemoryContextSwitchTo(batch);
-			if (k)
-			{
-				if (k->family_batch != batch_number)
-				{
-					k->family_batch = batch_number;
-					k->family = NIL;
-				}
-				k->family = lappend(k->family, q);
-			}
-			MemoryContextSwitchTo(old);
+	}
+	dirty = list_concat(dirty, unknown);
+	list_free(unknown);
+
+	/*
+	 * The cheap queries first, then those that have not run yet, of no known cost, then the expensive: so a cheap query waits for at most the rerun running when its commit came, however many others are dirty. Each batch ends after an expensive one (the 50 ms), and cheap queries alone could fill every batch, so every other batch the oldest expensive query leads, once it has waited.
+	 */
+	if (expensive != NIL)
+	{
+		LiveQuery  *oldest = linitial(expensive);
+		bool		lead = !expensive_led && TimestampDifferenceExceeds(oldest->not_before, now, EXPENSIVE_WAIT_MS);
+
+		if (lead)
+		{
+			dirty = lcons(oldest, dirty);
+			expensive = list_delete_first(expensive);
 		}
-		if (list_length(dirty) >= KYBER_BATCH_MAX_QUERIES)
-			break;
+		expensive_led = lead;
+		dirty = list_concat(dirty, expensive);
+		list_free(expensive);
+	}
+	if (dirty == NIL)
+		return false;
+
+	batch = AllocSetContextCreate(worker_cxt, "kyber batch", ALLOCSET_DEFAULT_SIZES);
+	batch_begin(batch);
+	snap = batch_snapshot;
+	full_channel = 0;
+	full_owner = InvalidOid;
+	batch_number++;
+	INSTR_TIME_SET_CURRENT(started);
+	woken = started;
+	/* What each run makes goes when the next begins: a batch holds one result at a time, not all it made. */
+	run = AllocSetContextCreate(batch, "kyber run", ALLOCSET_DEFAULT_SIZES);
+	members = MemoryContextAlloc(batch, sizeof(FamilyMember) * KYBER_FAMILY_MAX_QUERIES);
+	{
+		MemoryContext old = MemoryContextSwitchTo(batch);
+		int			n = 0;
+
+		foreach(lc, dirty)
+		{
+			LiveQuery  *q = lfirst(lc);
+
+			if (n++ >= KYBER_BATCH_MAX_QUERIES)
+				break;
+			if (q->kept)
+			{
+				if (q->kept->family_batch != batch_number)
+				{
+					q->kept->family_batch = batch_number;
+					q->kept->family = NIL;
+				}
+				q->kept->family = lappend(q->kept->family, q);
+			}
+			if (q->delta == NULL || q->delta->rerun || q->delta->changes == NIL || q->kept == NULL || q->kept->delta == NULL)
+				continue;
+			/*
+			 * The breaker: a run costs the same however many commits it answers for, and each change
+			 * costs its own. Where these changes would cost more than the last run did, it runs; one
+			 * change never does, a run being at least that row's cost.
+			 */
+			if (list_length(q->delta->changes) > 1 && q->delta->change_cost > 0 && q->delta->run_cost > 0 &&
+				list_length(q->delta->changes) * q->delta->change_cost > q->delta->run_cost)
+			{
+				q->delta->rerun = true;
+				delta_breaks++;
+				continue;
+			}
+			q->kept->delta_batch = lappend(q->kept->delta_batch, q);
+		}
+		MemoryContextSwitchTo(old);
 	}
 	foreach(lc, dirty)
 	{
-		LiveQuery  *q = lfirst(lc);
+		LiveQuery	   *q = lfirst(lc);
 		int			n;
 
 		/* It ran in its family's turn. */
 		if (q->last_batch == batch_number)
 			continue;
-		if (ran)
+		/*
+		 * A commit is decoded once its record is flushed, which can be before it is visible (while
+		 * a synchronous standby has not answered): a run now could not show it. The query waits,
+		 * still dirty, until a commit it waits for is visible, whose callback wakes this worker;
+		 * unless a subscription that has no result yet needs its first.
+		 */
+		if (q->txids != NIL && !shows_any(snap, q->txids) && !has_fresh(q))
+			continue;
+		if (!can_run(q))
+		{
+			/* It waits for a client to read, without holding back how far others see the worker got. */
+			if (has_fresh(q))
+				q->held = true;
+			else
+				clear_dirty(q);
+			continue;
+		}
+		/* The cap: the rest stay dirty, in their places at the front of the queue. */
+		if (runs >= KYBER_BATCH_MAX_QUERIES)
+			break;
+		/* An expensive query, or one of no known cost after cheap ones, waits for the next batch: the results before it reach their clients at this commit, not after it. */
+		if (runs > 0 && (q->last_ms >= EXPENSIVE_RERUN_MS || (q->last_ms == 0 && ran_cheap)))
+			break;
+		ran_cheap = q->last_ms != 0;
+		if (runs > 0)
 		{
 			instr_time	now;
+			instr_time	since;
 
 			INSTR_TIME_SET_CURRENT(now);
+			since = now;
+			INSTR_TIME_SUBTRACT(since, woken);
+			if (INSTR_TIME_GET_MILLISEC(since) >= WAKE_EVERY_MS)
+			{
+				wake_clients();
+				woken = now;
+			}
 			INSTR_TIME_SUBTRACT(now, started);
 			if (INSTR_TIME_GET_MILLISEC(now) >= KYBER_BATCH_MAX_MS)
 				break;
+			if (in_recovery)
+			{
+				batch_end(batch);
+				batch_begin(batch);
+				snap = batch_snapshot;
+			}
 		}
+		/* While a rerun has lately met a lock: a query whose tables have one queued waits, without running. */
+		if (now < lock_wary_until && rerun_blocked(q))
+		{
+			defer_rerun(q, LOCK_RETRY_MS);
+			continue;
+		}
+		runs++;
 		ran = true;
-		n = family_of(q, members);
+		MemoryContextReset(run);
+		MemoryContextSwitchTo(run);
+		budget_walk_if_due();
+		/* A role changed: a subscriber that may no longer have the query hears so before any other body, a delta's or a run's. */
+		if (q->recheck)
+		{
+			q->recheck = false;
+			if (!recheck_subscribers(q))
+			{
+				wrote = true;
+				q->dead = true;
+				continue;
+			}
+		}
+		if (delta_usable(q))
+		{
+			if (q->kept->delta_batch != NIL)
+				delta_prepare(q->kept, snap, batch);
+			if (q->delta->outcome != NULL && delta_usable(q))
+			{
+				MemoryContext old = MemoryContextSwitchTo(batch);
+
+				delta_finish(q, snap);
+				MemoryContextSwitchTo(old);
+				wrote = true;
+				if (!q->dead && q->delta->check && !q->dirty)
+					delta_check(q, run);
+				continue;
+			}
+		}
+		/* A check's turn with no change to apply first: the result held is all that was ever decoded. */
+		if (q->delta && q->delta->check && !q->delta->rerun && q->delta->changes == NIL && q->txids == NIL && !has_fresh(q))
+		{
+			clear_dirty(q);
+			q->pending = InvalidXLogRecPtr;
+			delta_check(q, run);
+			continue;
+		}
+		n = family_of(q, members, KYBER_BATCH_MAX_QUERIES - runs + 1, snap, now);
 		if (n >= 2)
 		{
 			FamilyEnd	end;
-			int			done = run_family(members, n, results, started, &end);
+			ErrorData  *error = NULL;
+			TimestampTz stopped_started = 0;
+			int			done;
 			int			i;
 
+			SetCurrentStatementStartTimestamp();
+			pgstat_report_activity(STATE_RUNNING, q->query);
+			done = run_family(members, n, run, started, &end, &error, &stopped_started);
 			for (i = 0; i < done; i++)
-				finish_run(members[i].q, members[i].result, NULL, &members[i].readset, take_turn(members[i].q), snap, &wrote);
+			{
+				LiveQuery  *m = members[i].q;
+
+				finish_run(m, take_turn(m), members[i].result, NULL, &members[i].readset, 0, members[i].elapsed_us, snap, &wrote);
+			}
 			if (done > 0)
 			{
 				families++;
 				family_queries += done;
+				runs += done - 1;
 			}
-			MemoryContextReset(results);
-			if (end == FAMILY_FAILED)
-				run_alone(members[done].q, batch, snap, &wrote);
+			if (done < n && end == FAMILY_ENDED)
+			{
+				LiveQuery  *m = members[done].q;
+
+				finish_run(m, take_turn(m), NULL, error, NULL, stopped_started, (double) (GetCurrentTimestamp() - stopped_started), snap, &wrote);
+				runs++;
+			}
+			else if (done < n && end == FAMILY_FAILED && members[done].q != q)
+			{
+				MemoryContextReset(run);
+				MemoryContextSwitchTo(run);
+				run_alone(members[done].q, run, &snap, &wrote);
+				runs++;
+			}
+			/* A family that stopped short: those after it stay dirty, in their places, each coming up in its turn. */
 			if (q->last_batch == batch_number)
 				continue;
+			MemoryContextReset(run);
+			MemoryContextSwitchTo(run);
 		}
-		run_alone(q, batch, snap, &wrote);
+		run_alone(q, run, &snap, &wrote);
 	}
-	PopActiveSnapshot();
-	SPI_finish();
-	CommitTransactionCommand();
+	/* Whatever the caps left is computed again in a later batch: this batch's memory goes. */
+	foreach(lc, dirty)
+	{
+		LiveQuery  *q = lfirst(lc);
+
+		if (q->delta)
+			q->delta->outcome = NULL;
+		if (q->kept)
+		{
+			q->kept->delta_batch = NIL;
+			q->kept->family = NIL;
+		}
+	}
+	batch_end(batch);
+	pgstat_report_activity(STATE_IDLE, NULL);
+	MemoryContextSwitchTo(outer);
 	MemoryContextDelete(batch);
 	if (wrote)
-		ConditionVariableBroadcast(&my_db->cv);
+		wake_clients();
 
 	/* The ones that failed are gone, with their subscriptions; only a run in this batch fails one. */
 	foreach(lc, dirty)
 		if (((LiveQuery *) lfirst(lc))->dead)
 			drop_query(lfirst(lc));
 	list_free(dirty);
+	budget_walk_if_due();
 	return ran;
+}
+
+/* Whether this database's owner changed since the worker last looked. */
+static bool
+read_database_owner(void)
+{
+	Oid			owner = database_owner;
+	HeapTuple	tup;
+
+	SetCurrentStatementStartTimestamp();
+	StartTransactionCommand();
+	tup = SearchSysCache1(DATABASEOID, ObjectIdGetDatum(MyDatabaseId));
+	if (HeapTupleIsValid(tup))
+	{
+		owner = ((Form_pg_database) GETSTRUCT(tup))->datdba;
+		ReleaseSysCache(tup);
+	}
+	CommitTransactionCommand();
+	if (owner == database_owner)
+		return false;
+	database_owner = owner;
+	return true;
+}
+
+/*
+ * Takes in the messages other sessions sent; a change no relation's invalidation speaks for makes
+ * every query run again, behind those waiting already. It looks after the WAL is decoded, so that a
+ * client waiting for a position past a commit it has seen waits for these runs too (`pending`).
+ *
+ * The plan cache knows only the functions a plan names, and none of what a plan folded away (an
+ * immutable function's value) or of what a parse chose (a cast): the kept plans go, so that each
+ * result is the one a fresh parse gives.
+ */
+static void
+sweep_catalog_changes(XLogRecPtr decoded)
+{
+	HASH_SEQ_STATUS seq;
+	QueryEntry *qe;
+	PlanBucket *b;
+
+	/* Read before the queue, so that whoever asked by now has sent all it saw committed. */
+	SpinLockAcquire(&shared->mutex);
+	sync_read = my_db->sync_asked;
+	SpinLockRelease(&shared->mutex);
+	AcceptInvalidationMessages();
+	messages_seen = SharedInvalidMessageCounter;
+	if (database_changed)
+	{
+		database_changed = false;
+		if (read_database_owner())
+			roles_changed = true;
+	}
+	if (!catalog_changed && !roles_changed)
+		return;
+	hash_seq_init(&seq, kept_plans);
+	while ((b = hash_seq_search(&seq)) != NULL)
+	{
+		ListCell   *lc;
+
+		foreach(lc, b->plans)
+		{
+			KeptPlan   *k = lfirst(lc);
+
+			if (k->plan)
+				free_kept_plan(k->plan);
+			k->plan = NULL;
+			k->verified = 0;
+		}
+	}
+	hash_seq_init(&seq, queries);
+	while ((qe = hash_seq_search(&seq)) != NULL)
+	{
+		LiveQuery  *q = qe->query;
+
+		if (q->dead)
+			continue;
+		kyber_decoder_forget_text(dctx, q->id);
+		if (roles_changed)
+			q->recheck = true;
+		/* A change a run alone can answer, and the changes held for it are a run's to answer too: dirty already, a query can hold some. */
+		if (q->delta)
+		{
+			delta_forget(q);
+			q->delta->rerun = true;
+		}
+		/* As a commit that reached it would (on_hit): a query held for a new subscription's room owes its others this run. */
+		q->held = false;
+		if (XLogRecPtrIsInvalid(q->pending))
+			q->pending = decoded;
+		mark_dirty(q);
+	}
+	catalog_changed = roles_changed = false;
+	/* A newer sweep takes the waiting one's place, but never the one being waited on: a client waits for two at most. */
+	if (!sweep_waited.active)
+		sweep_waited = (Sweep) {true, sync_read, dirty_queued};
+	else
+		sweep_next = (Sweep) {true, sync_read, dirty_queued};
+}
+
+/*
+ * How many clients that asked for a position the worker has answered: it took in the queue after they
+ * asked, and every query a sweep put on the queue by then has run. The queue is first in, first out.
+ * A query held for a new subscription's room is passed over: it holds no result anyone has, and its
+ * first is whole, made when it runs.
+ */
+static uint64
+sync_answered(void)
+{
+	uint64		answered = sync_done;
+
+	while (sweep_waited.active)
+	{
+		dlist_iter	iter;
+		bool		waiting = false;
+
+		dlist_foreach(iter, &dirty_queue)
+		{
+			LiveQuery  *q = dlist_container(LiveQuery, dirty_node, iter.cur);
+
+			if (q->queued > sweep_waited.queued)
+				break;
+			if (!q->held)
+			{
+				waiting = true;
+				break;
+			}
+		}
+		if (waiting)
+			return answered;
+		answered = Max(answered, sweep_waited.asked);
+		sweep_waited = sweep_next;
+		sweep_next.active = false;
+	}
+	return Max(answered, sync_read);
 }
 
 /*
@@ -3024,11 +6298,16 @@ publish_progress(XLogRecPtr decoded)
 	dlist_iter	iter;
 	bool		advanced = false;
 	bool		wanted;
+	uint64		answered = sync_done = sync_answered();
 
+	delta_settle_suspects(decoded);
 	dlist_foreach(iter, &dirty_queue)
 	{
 		LiveQuery  *q = dlist_container(LiveQuery, dirty_node, iter.cur);
 
+		/* Its clients have no first result yet, and do not take a position for one. */
+		if (q->held)
+			continue;
 		/*
 		 * A query dirty with no commit pending has a subscription that has no result yet: until it
 		 * runs, the worker has gotten no further for anyone.
@@ -3047,12 +6326,29 @@ publish_progress(XLogRecPtr decoded)
 	wanted = my_db->sync_wanted != InvalidXLogRecPtr;
 	if (advanced && my_db->processed >= my_db->sync_wanted)
 		my_db->sync_wanted = InvalidXLogRecPtr;
+	if (answered > my_db->sync_done)
+	{
+		my_db->sync_done = answered;
+		advanced = wanted = true;
+	}
 	my_db->nqueries = (int32) hash_get_num_entries(queries);
 	my_db->nsubs = (int32) hash_get_num_entries(subs);
 	my_db->reruns = reruns;
+	my_db->conflicts = conflicts;
+	my_db->checks = kyber_decoder_checks(dctx);
+	my_db->ncoarse = ncoarse;
+	my_db->memory = budget_used();
+	my_db->max_memory = budget_limit();
+	my_db->decoding = decoding;
 	my_db->families = families;
 	my_db->family_queries = family_queries;
 	my_db->nplans = nkept;
+	my_db->deltas = deltas;
+	my_db->ndelta = on_path;
+	my_db->delta_breaks = delta_breaks;
+	my_db->delta_checks = delta_checks;
+	my_db->delta_mismatches = delta_mismatches;
+	my_db->delta_revalidations = delta_revalidations;
 	SpinLockRelease(&shared->mutex);
 	if (advanced && wanted)
 		ConditionVariableBroadcast(&my_db->cv);
@@ -3062,23 +6358,167 @@ publish_progress(XLogRecPtr decoded)
 static bool announced = false;
 
 /*
- * Leaves the database's slot to the next worker: only what is still this one's is cleared, since
- * an idle exit gives the slot up first, and a subscriber may launch another before this runs.
+ * A worker with subscriptions leaves its logical slot for the clients that will subscribe again, with
+ * no wait on the transactions running then. One with none leaves nothing: no slot holds WAL, no slot
+ * keeps logical WAL on (Postgres 19), and no slot counts against max_replication_slots, for a
+ * database no one is watching. Postgres has released the slot by now.
+ *
+ * Then it leaves the database's entry to the next worker: only what is still this one's is cleared,
+ * since an idle exit gives the entry up first, and a subscriber may launch another before this runs.
  */
 static void
 worker_exit(int code, Datum arg)
 {
 	KyberDb    *db = (KyberDb *) DatumGetPointer(arg);
+	dsa_pointer requests = InvalidDsaPointer;
+	bool		mine = false;
+	bool		kept = false;
+	TimestampTz keep_until = TimestampTzPlusMilliseconds(GetCurrentTimestamp(), IDLE_EXIT_MS);
 
+	/* An error may have left this process holding a lock that the rest of this takes. */
+	LWLockReleaseAll();
+	/* This runs before Postgres's own cleanup, which releases the slot: a slot not ready yet, ephemeral, goes with the release. */
+	if (MyReplicationSlot != NULL)
+		ReplicationSlotRelease();
+	if (slot_held)
+	{
+		kept = hash_get_num_entries(subs) > 0 && !slot_broken;
+		if (!kept && SearchNamedReplicationSlot(my_slot_name, true) != NULL)
+			ReplicationSlotDrop(my_slot_name, true);
+	}
 	SpinLockAcquire(&shared->mutex);
+	if (kept)
+	{
+		shared->sweep_needed = true;
+		shared->sweep_after = 0;
+		shared->keep_until = keep_until;
+	}
 	if (db->pid == MyProcPid)
+	{
 		db->pid = 0;
+		mine = true;
+		requests = db->requests;
+		db->requests = InvalidDsaPointer;
+		db->memory = 0;
+		db->decoding = 0;
+	}
 	if (db->latch == MyLatch)
 		db->latch = NULL;
 	if (!announced)
 		db->starting = false;
+	/* A worker that never ran a query (its connection refused, or no slot) leaves the last one's mark for the next. */
+	if (slot_held)
+		db->overran = overran_key;
 	SpinLockRelease(&shared->mutex);
+	/* Nothing queued outlives the worker, whose clients subscribe again; a worker that gave its slot up has nothing left. */
+	if (mine)
+	{
+		free_requests(requests);
+		kyber_channels_reset(MyDatabaseId);
+	}
+	if (overran_key != 0)
+		ereport(LOG,
+				(errmsg("kyber's worker ended because a live query took no notice of kyber.rerun_timeout or took its replication slot"),
+				 errdetail("Its next worker refuses that query.")));
 	ConditionVariableBroadcast(&db->cv);
+}
+
+/*
+ * Stops a database's worker for a statement that needs it gone, and keeps another from starting until
+ * the statement ends: DROP DATABASE refuses a database with an active logical slot, even WITH (FORCE),
+ * and counts the worker among the sessions in it. What the worker leaves is inactive, which DROP
+ * DATABASE removes with the database. NULL when there was nothing to do.
+ */
+static KyberDb *
+close_worker(const char *name, bool idle_only)
+{
+	Oid			dboid = get_database_oid(name, true);
+	TimestampTz now = GetCurrentTimestamp();
+	KyberDb    *db = NULL;
+	int			i;
+	int			waited = 0;
+
+	if (!OidIsValid(dboid))
+		return NULL;
+#if PG_VERSION_NUM >= 160000
+	if (!object_ownercheck(DatabaseRelationId, dboid, GetUserId()))
+		return NULL;
+#else
+	if (!pg_database_ownercheck(dboid, GetUserId()))
+		return NULL;
+#endif
+	SpinLockAcquire(&shared->mutex);
+	for (i = 0; i < KYBER_MAX_DBS && db == NULL; i++)
+		if (shared->dbs[i].dboid == dboid)
+			db = &shared->dbs[i];
+	for (i = 0; i < KYBER_MAX_DBS && db == NULL; i++)
+		if (shared->dbs[i].pid == 0 && !shared->dbs[i].starting && shared->dbs[i].closing_until <= now)
+			db = claim_slot(&shared->dbs[i], dboid);
+	if (db != NULL && idle_only && db->nsubs > 0)
+		db = NULL;
+	if (db != NULL)
+		db->closing_until = TimestampTzPlusMilliseconds(now, CLOSE_MARK_MS);
+	SpinLockRelease(&shared->mutex);
+	if (db == NULL)
+		return NULL;
+	while (waited < CLOSE_WAIT_MS)
+	{
+		pid_t		pid;
+		bool		starting;
+
+		SpinLockAcquire(&shared->mutex);
+		pid = db->pid;
+		starting = db->starting;
+		SpinLockRelease(&shared->mutex);
+		if (pid == 0 && !starting)
+			break;
+		if (pid != 0)
+			kill(pid, SIGTERM);
+		(void) WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH, 10, PG_WAIT_EXTENSION);
+		ResetLatch(MyLatch);
+		waited += 10;
+		CHECK_FOR_INTERRUPTS();
+	}
+	return db;
+}
+
+static void
+kyber_process_utility(PlannedStmt *pstmt, const char *queryString, bool readOnlyTree, ProcessUtilityContext context, ParamListInfo params, QueryEnvironment *queryEnv, DestReceiver *dest, QueryCompletion *qc)
+{
+	Node	   *stmt = pstmt->utilityStmt;
+	KyberDb    *closing = NULL;
+
+	if (shared != NULL && context == PROCESS_UTILITY_TOPLEVEL && !IsInTransactionBlock(true))
+	{
+		if (IsA(stmt, DropdbStmt))
+			closing = close_worker(((DropdbStmt *) stmt)->dbname, false);
+		else if (IsA(stmt, CreatedbStmt))
+		{
+			ListCell   *lc;
+
+			/* Its source may have no other session: only a worker with no subscriptions is in the way alone. */
+			foreach(lc, ((CreatedbStmt *) stmt)->options)
+				if (strcmp(((DefElem *) lfirst(lc))->defname, "template") == 0)
+					closing = close_worker(defGetString(lfirst(lc)), true);
+		}
+	}
+	PG_TRY();
+	{
+		if (prev_process_utility)
+			prev_process_utility(pstmt, queryString, readOnlyTree, context, params, queryEnv, dest, qc);
+		else
+			standard_ProcessUtility(pstmt, queryString, readOnlyTree, context, params, queryEnv, dest, qc);
+	}
+	PG_FINALLY();
+	{
+		if (closing != NULL)
+		{
+			SpinLockAcquire(&shared->mutex);
+			closing->closing_until = 0;
+			SpinLockRelease(&shared->mutex);
+		}
+	}
+	PG_END_TRY();
 }
 
 PGDLLEXPORT void kyber_worker_main(Datum arg);
@@ -3092,20 +6532,41 @@ kyber_worker_main(Datum arg)
 	TimestampTz idle_since = 0;
 
 	pqsignal(SIGTERM, die);
+	pqsignal(SIGHUP, SignalHandlerForConfigReload);
 	BackgroundWorkerUnblockSignals();
-	BackgroundWorkerInitializeConnectionByOid(dboid, InvalidOid, 0);
 	my_db = find_db(dboid, NULL);
 	if (my_db == NULL)
 		elog(ERROR, "kyber: no slot for this database's worker");
+	/* Before the connection, which can refuse this worker (a database that takes none): the slot must not stay marked as starting, or no worker starts for it again. */
 	before_shmem_exit(worker_exit, PointerGetDatum(my_db));
+	BackgroundWorkerInitializeConnectionByOid(dboid, InvalidOid, 0);
+	RegisterTimeout(USER_TIMEOUT, rerun_overran);
+	prev_needs_fmgr_hook = needs_fmgr_hook;
+	needs_fmgr_hook = refuse_dblink;
+	prev_planner_hook = planner_hook;
+	planner_hook = rerun_planner;
+	SpinLockAcquire(&shared->mutex);
+	refused_key = my_db->overran;
+	SpinLockRelease(&shared->mutex);
 
 	/* Every rerun reads as the client would: ISO dates, the one interval style. */
 	SetConfigOption("DateStyle", "ISO", PGC_USERSET, PGC_S_SESSION);
 	SetConfigOption("IntervalStyle", "postgres", PGC_USERSET, PGC_S_SESSION);
 	SetConfigOption("default_transaction_isolation", "repeatable read", PGC_USERSET, PGC_S_SESSION);
 	SetConfigOption("application_name", "kyber worker", PGC_USERSET, PGC_S_SESSION);
+	session_lock_timeout = LockTimeout;
+	/* Values travel between the observer and the plugin in the server's encoding, whatever ALTER DATABASE … SET said. */
+	SetConfigOption("client_encoding", GetDatabaseEncodingName(), PGC_USERSET, PGC_S_SESSION);
+	kyber_capture_in_server = true;
 
+	if (!pg_strong_random(row_key, sizeof(row_key)))
+		elog(ERROR, "kyber: could not draw the key of the worker's row hashes");
 	worker_cxt = AllocSetContextCreate(TopMemoryContext, "kyber worker", ALLOCSET_DEFAULT_SIZES);
+	row_cxt = AllocSetContextCreate(worker_cxt, "kyber row", ALLOCSET_DEFAULT_SIZES);
+#ifdef KYBER_FAULTS
+	kyber_delta_faults_left = kyber_delta_faults;
+#endif
+	delta_cxt = AllocSetContextCreate(worker_cxt, "kyber delta queries", ALLOCSET_DEFAULT_SIZES);
 	ctl.keysize = sizeof(int64);
 	ctl.entrysize = sizeof(SubEntry);
 	ctl.hcxt = worker_cxt;
@@ -3117,24 +6578,22 @@ kyber_worker_main(Datum arg)
 	keys = hash_create("kyber worker query keys", 256, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
 	ctl.entrysize = sizeof(PlanBucket);
 	kept_plans = hash_create("kyber worker kept plans", 256, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+	ctl.keysize = sizeof(uint64);
+	ctl.entrysize = sizeof(uint64);
+	catalog_watches = hash_create("kyber worker catalog watches", 64, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
 	count_invalidations();
-	kyber_commit_hit = on_commit_hit;
 
-	start_decoding();
+	in_recovery = RecoveryInProgress();
+	if (in_recovery && !hot_standby_feedback)
+		ereport(LOG,
+				(errmsg("kyber's worker runs on a standby without hot_standby_feedback: vacuum on the primary can invalidate its slot"),
+				 errhint("Clients subscribe again each time it does. Set hot_standby_feedback = on.")));
+	(void) read_database_owner();
+	budget_walk();
 
-	/*
-	 * A new worker knows no subscription: the requests, channels and results a previous one left
-	 * (unlogged tables outlive a clean restart) are cleared before any client can reach this one.
-	 */
-	SetCurrentStatementStartTimestamp();
-	StartTransactionCommand();
-	SPI_connect();
-	PushActiveSnapshot(GetTransactionSnapshot());
-	SPI_execute("delete from kyber.requests", false, 0);
-	SPI_execute("delete from kyber.outbox", false, 0);
-	PopActiveSnapshot();
-	SPI_finish();
-	CommitTransactionCommand();
+	/* A new worker knows no subscription: what a previous one left queued goes before any client can reach this one. */
+	kyber_delivery_set_limit();
+	kyber_channels_reset(MyDatabaseId);
 
 	SpinLockAcquire(&shared->mutex);
 	my_db->pid = MyProcPid;
@@ -3146,65 +6605,171 @@ kyber_worker_main(Datum arg)
 	 */
 	my_db->epoch = Max(my_db->epoch + 1, (uint64) GetCurrentTimestamp());
 	announced = true;
-	my_db->requests = true;
+	my_db->requests = InvalidDsaPointer;
+	my_db->sweep = false;
 	my_db->processed = InvalidXLogRecPtr;
 	my_db->sync_wanted = InvalidXLogRecPtr;
+	my_db->slot = SLOT_NONE;
+	my_db->failure[0] = '\0';
+	sync_read = sync_done = my_db->sync_done = my_db->sync_asked;
+	my_db->ncoarse = 0;
+	strcpy(my_db->coarse, "[]");
 	SpinLockRelease(&shared->mutex);
+
+	/*
+	 * After it says it is running: making a slot can wait for as long as a transaction stays open, and
+	 * its clients wait in kyber.next meanwhile, where they are told what for, their requests kept until
+	 * it reads them. What stops it making one, it tells them too.
+	 */
+	PG_TRY();
+	{
+		start_decoding();
+	}
+	PG_CATCH();
+	{
+		MemoryContext old = MemoryContextSwitchTo(TopMemoryContext);
+		ErrorData  *e = CopyErrorData();
+
+		MemoryContextSwitchTo(old);
+		SpinLockAcquire(&shared->mutex);
+		strlcpy(my_db->failure, e->message ? e->message : "the slot could not be made", sizeof(my_db->failure));
+		SpinLockRelease(&shared->mutex);
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
+	/*
+	 * From here a cancel may only end a rerun. While the slot is made one must get through: recovery that must invalidate that slot signals its holder and waits, while making the slot waits for WAL that recovery has stopped replaying. It ends the worker, and its clients subscribe again.
+	 */
+	hold_cancel();
 
 	for (;;)
 	{
 		bool		requests;
 		bool		busy;
+		bool		sweep;
 		XLogRecPtr	before = dctx->reader->EndRecPtr;
 		XLogRecPtr	decoded;
 
 		CHECK_FOR_INTERRUPTS();
-		decode_available();
+		/* A cancel with no rerun running does nothing. */
+		QueryCancelPending = false;
+		if (ConfigReloadPending)
+		{
+			ConfigReloadPending = false;
+			ProcessConfigFile(PGC_SIGHUP);
+			kyber_delivery_set_limit();
+			session_lock_timeout = LockTimeout;
+#ifdef KYBER_FAULTS
+			kyber_delta_faults_left = kyber_delta_faults;
+#endif
+			/* A reload can change a setting a result reads (search_path, a default the subscriber did not set): every query runs again, as after a catalog change. */
+			catalog_changed = true;
+		}
+		/* Turned off, it ends; its clients learn of it by the epoch, and from kyber.subscribe's refusal when they subscribe again. */
+		if (!kyber_worker_enabled)
+			proc_exit(0);
+		leave_if_slot_wanted();
+		/* A promotion is a restart: a worker made for what the server is now takes over, and clients subscribe again. */
+		if (in_recovery && !RecoveryInProgress())
+		{
+			ereport(LOG, (errmsg("kyber's worker ends: this server was promoted; clients subscribe again")));
+			proc_exit(0);
+		}
+		delta_checks_due();
+		PG_TRY();
+		{
+			decode_available();
+		}
+		PG_CATCH();
+		{
+			slot_broken = true;
+			PG_RE_THROW();
+		}
+		PG_END_TRY();
+		leave_if_slot_wanted();
 		decoded = dctx->reader->EndRecPtr;
+		if (resume_note[0] != '\0')
+		{
+			unlink(resume_note);
+			resume_note[0] = '\0';
+		}
 		busy = decoded != before;
-		SpinLockAcquire(&shared->mutex);
-		requests = my_db->requests;
-		my_db->requests = false;
-		SpinLockRelease(&shared->mutex);
-		if (requests)
-			read_requests();
+		requests = read_requests();
+		sweep_catalog_changes(decoded);
+		/* After the sweep reads who has asked for a position: a commit such a client saw has ended by now, so this reaches it. */
+		if (nrunning_at_resume > 0)
+			check_running_at_resume();
 		busy = run_batch() || requests || busy;
-		if (TimestampDifferenceExceeds(last_expire, GetCurrentTimestamp(), 1000))
+		SpinLockAcquire(&shared->mutex);
+		sweep = my_db->sweep;
+		my_db->sweep = false;
+		SpinLockRelease(&shared->mutex);
+		if (sweep || TimestampDifferenceExceeds(last_expire, GetCurrentTimestamp(), 1000))
 		{
 			expire_channels();
+			budget_walk();
 			last_expire = GetCurrentTimestamp();
 		}
 		publish_progress(decoded);
+		report_coarse();
 		pgstat_report_stat(false);
 
 		/*
-		 * With no subscription for a while, the worker ends, and its slot with it: it holds no WAL
-		 * and does not keep the database from being dropped. A client still waiting sees the epoch
-		 * change and subscribes again, which starts another.
+		 * With no subscription for a while, the worker ends and drops its slot (worker_exit): a
+		 * database with no live queries runs no process, holds no WAL and writes no more of it. A
+		 * client still waiting sees the epoch change and subscribes again, which starts another.
 		 */
 		if (hash_get_num_entries(subs) > 0)
 			idle_since = 0;
 		else if (idle_since == 0)
 			idle_since = GetCurrentTimestamp();
-		else if (TimestampDifferenceExceeds(idle_since, GetCurrentTimestamp(), IDLE_EXIT_MS))
+		/*
+		 * On a standby it stays: a new slot there waits for the primary to log its running
+		 * transactions, which a quiet primary does not, so a worker started once answers the next
+		 * subscription at once. It holds little: its slot follows the WAL it reads.
+		 */
+		else if (!in_recovery && TimestampDifferenceExceeds(idle_since, GetCurrentTimestamp(), IDLE_EXIT_MS))
 		{
 			bool		quiet;
 
+			/* No client can be queued to again: a worker that follows this one queues from here. */
+			kyber_channels_reset(MyDatabaseId);
 			SpinLockAcquire(&shared->mutex);
-			quiet = !my_db->requests;
-			if (quiet)
-				my_db->pid = 0;
+			quiet = !DsaPointerIsValid(my_db->requests);
 			SpinLockRelease(&shared->mutex);
 			if (quiet)
 				proc_exit(0);
 		}
 		/*
-		 * A pass that did something looks again at once: its own commit is in the WAL now, and a
-		 * client waiting for a position past it learns so without waiting for a wakeup.
+		 * A pass that did something looks again at once: commits arrived while it ran. A backend
+		 * that commits wakes the worker by its latch; on a standby no backend commits, and replay
+		 * wakes it by the condition variable it wakes a logical walsender's with.
 		 */
 		if (busy)
 			continue;
-		(void) WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH, IDLE_WAIT_MS, PG_WAIT_EXTENSION);
+#if PG_VERSION_NUM >= 160000
+		if (in_recovery)
+		{
+			ConditionVariablePrepareToSleep(&WalSndCtl->wal_replay_cv);
+			if (GetXLogReplayRecPtr(NULL) > dctx->reader->EndRecPtr)
+			{
+				ConditionVariableCancelSleep();
+				continue;
+			}
+		}
+#endif
+		{
+			long		wait = IDLE_WAIT_MS;
+
+			/* A query put off runs when its time comes, though no commit wakes the worker. */
+			if (next_due != 0)
+				wait = Min(wait, Max((next_due - GetCurrentTimestamp() + 999) / 1000, 1));
+			(void) WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH, wait, PG_WAIT_EXTENSION);
+		}
 		ResetLatch(MyLatch);
+#if PG_VERSION_NUM >= 160000
+		if (in_recovery)
+			ConditionVariableCancelSleep();
+#endif
 	}
 }

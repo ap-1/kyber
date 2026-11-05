@@ -1,19 +1,26 @@
 /*
- * The output plugin: every committed change, matched against the read sets the driver registered,
- * inside the server. What leaves is one line per committed transaction that reached at least one
- * subscription:
+ * The output plugin: every committed change, matched against the read sets the worker registered
+ * (kyber_decoder_set), in the worker's own process, between the records it decodes. What leaves, to
+ * the worker's writer, is one line per committed transaction that reached at least one query:
  *
  *   H <xid> <end of commit lsn> <sub>,<sub>,…
  *
- * and, when a registration is malformed, `X <sub> <reason>`.
+ * A sub followed by `d` is a query on the worker's delta path (delta.c), every change of this
+ * transaction that reached it already in its hands, so that it need not run again.
  *
- * Read sets arrive as non-transactional logical decoding messages (kyber.c writes them), decoded
- * at their place in the WAL. A transaction is replayed at its commit, so it is matched against
- * every read set written before its commit record. A commit can be in the WAL before a read set
- * and still not be visible to the snapshot the query ran in (its backend leaves the proc array
- * after its commit record), so the plugin keeps the tables each recent commit wrote: a read set
- * carries its snapshot, and every recent commit that snapshot does not show and that wrote a table
- * the query depends on is reported for it at once.
+ * A transaction is replayed at its commit, so it is matched against every read set registered before
+ * its commit is decoded. A commit can be decoded before a read set is registered and still not be
+ * visible to the snapshot the query ran in (its backend leaves the proc array after its commit
+ * record), so the plugin keeps the tables each recent commit wrote: a read set carries its snapshot,
+ * and every recent commit that snapshot does not show and that wrote a table the query depends on is
+ * reported for it at once.
+ *
+ * A transaction past logical_decoding_work_mem is streamed instead: its changes are matched as it
+ * writes, what they reached is kept by subtransaction, and only its commit reports it, so that
+ * decoding it does not hold up the commits behind it. A subtransaction's abort forgets what it
+ * reached, and the top-level abort everything. A read set registered while it is open missed the
+ * changes streamed before, so it counts as reached at the commit where the transaction wrote a
+ * table it depends on and its snapshot does not show the transaction.
  *
  * A change reaches a subscription when the table is watched whole; or when its new row, or its old
  * row where the table logs whole old rows, satisfies every term of one of the table's ranges; or
@@ -29,16 +36,19 @@
 #include "access/detoast.h"
 #include "access/htup_details.h"
 #include "access/transam.h"
+#include "catalog/pg_collation.h"
+#include "catalog/pg_language.h"
+#include "catalog/pg_proc.h"
 #include "catalog/pg_type.h"
 #include "common/hashfn.h"
 #include "fmgr.h"
 #include "lib/ilist.h"
 #include "miscadmin.h"
+#include "parser/parse_coerce.h"
 #include "port/pg_bswap.h"
 #include "replication/logical.h"
 #include "replication/output_plugin.h"
 #include "replication/reorderbuffer.h"
-#include "replication/slot.h"
 #include "utils/array.h"
 #include "utils/builtins.h"
 #include "utils/fmgroids.h"
@@ -49,6 +59,7 @@
 #include "utils/rel.h"
 #include "utils/snapmgr.h"
 #include "utils/syscache.h"
+#include "utils/typcache.h"
 
 #include "kyber.h"
 
@@ -120,10 +131,13 @@ typedef struct DSub
 	List	   *rels;			/* DRel: the tables it read */
 	List	   *depends;		/* Oid: every relation its plans depended on */
 	TransactionId hit_xid;		/* the transaction it was last reached by */
-	char	   *readset;		/* the read set it was parsed from, past its snapshot; the worker's only */
-	Size		readset_len;
+	bool		delta;			/* on the worker's delta path: every change that reaches it is handed over */
+	bool		hit_delta;		/* the worker holds every change of hit_xid that reached it */
 	List	   *watchers;		/* its entries in the index by relation */
 	bool		indexed_all;	/* in the list of read sets that watch everything */
+	bool		in_process;		/* registered by the worker, so its values are in the server's encoding */
+	bool		has_text;		/* text says what it was parsed from, and nothing has changed it since */
+	KyberRowHash text;			/* its read set past the snapshot, keyed as a result's rows are */
 	dlist_node	all_node;
 } DSub;
 
@@ -136,27 +150,32 @@ typedef struct SubEntry
 /*
  * The index by relation. Each read set has an entry per relation it read (a Watcher) on that
  * relation's list, which DDL and TRUNCATE reach whole. For the changes, a read set keyed by row
- * whose every range has an equality on a column of a type below is also put in two indexes: by
- * the value of that equality, and by each row key its scans returned. A change then checks the read
- * sets in its value's buckets and its key's, and those on the relation's scan list (every other read
- * set), rather than every read set on the relation. Each candidate is still checked whole, so a hash
- * that collides costs a check, never a miss.
+ * each of whose ranges has an equality on a column of a type below is also put in two indexes: by
+ * the values of all those equalities together, and by each row key its scans returned. A change then
+ * checks the read sets in its values' buckets and its key's, and those on the relation's scan list
+ * (every other read set), rather than every read set on the relation. Each candidate is still checked
+ * whole, so a hash that collides costs a check, never a miss; and leaving an equality out of the hash
+ * only makes a bucket larger, so a range can be indexed on any of its equalities.
  */
 
-/* A column the index by value has entries for, of the type its read sets compared it as. */
+/* The most equalities of a range the index by value hashes together. */
+#define MAX_GROUP_ATTS 8
+
+/* The columns the index by value has entries for, of the types its read sets compared them as. */
 typedef struct ValueGroup
 {
-	AttrNumber	att;
-	Oid			coltype;
+	int			natts;
+	AttrNumber	atts[MAX_GROUP_ATTS];	/* in order */
+	Oid			coltypes[MAX_GROUP_ATTS];
+	uint32		signature;		/* of the columns and types, in the bucket's key */
 	int			refs;
 } ValueGroup;
 
 typedef struct ValueKey
 {
 	Oid			relid;
-	Oid			coltype;
-	int32		att;
-	uint32		hash;
+	uint32		signature;
+	uint64		hash;
 } ValueKey;
 
 typedef struct KeyKey
@@ -223,6 +242,31 @@ typedef struct Recent
 	Oid			rels[RECENT_RELS];
 } Recent;
 
+/*
+ * What a streamed transaction's changes reached so far, one list for the top-level transaction and
+ * each subtransaction with a hit, so that an abort forgets its own. Ids, not read sets: a read set
+ * is replaced at every rerun, and dropped with its subscription, while the transaction stays open.
+ */
+typedef struct OpenHits
+{
+	TransactionId xid;			/* hash key: the subtransaction, or the top-level transaction */
+	struct OpenTxn *txn;
+	dlist_node	node;			/* in its transaction's list */
+	int			n;
+	int			sorted;			/* the first `sorted` are sorted, each once */
+	int			cap;
+	int64	   *ids;
+} OpenHits;
+
+/* A streamed transaction not yet committed or aborted, and the tables its streamed changes wrote. */
+typedef struct OpenTxn
+{
+	TransactionId xid;			/* hash key: the top-level transaction */
+	dlist_head	hits;			/* OpenHits */
+	int			nrels;
+	Oid			rels[RECENT_RELS];
+} OpenTxn;
+
 typedef struct State
 {
 	MemoryContext cxt;			/* the registry */
@@ -233,10 +277,11 @@ typedef struct State
 	HTAB	   *by_value;		/* Bucket by ValueKey */
 	HTAB	   *by_key;			/* Bucket by KeyKey */
 	uint64		stamp;			/* counts the changes, so a read set is checked once per change */
+	uint64		checks;			/* the read sets changes were checked against one by one */
 	bool		replaying;		/* between a transaction's begin and commit callbacks */
+	ReorderBufferTXN *txn;		/* the transaction being replayed */
+	StringInfo	new_key;		/* a change's new row's key, for a read set on the delta path */
 	dlist_head	all;			/* read sets that watch everything */
-	Oid			role;
-	char	   *slot;
 	TransactionId xid;
 	List	   *hits;			/* the subscriptions the current transaction reached */
 	StringInfo	key;
@@ -250,12 +295,16 @@ typedef struct State
 	/* relations whose cache was invalidated since the last commit */
 	List	   *invalidated;
 	bool		invalidated_all;
+	/* streamed transactions still open; between stream_start and stream_stop, `streaming` and its entry */
+	HTAB	   *open;			/* OpenTxn by xid */
+	HTAB	   *open_hits;		/* OpenHits by xid */
+	bool		streaming;
+	OpenTxn    *stream_txn;
+	OpenHits   *stream_hits;	/* the list of st->xid, once it has one */
 } State;
 
 /* The plugin's state in this process, for the relcache callback, which takes no argument of it. */
 static State *current = NULL;
-
-void		(*kyber_commit_hit) (int64 id, TransactionId xid, XLogRecPtr lsn) = NULL;
 static bool callback_registered = false;
 
 /*
@@ -360,18 +409,58 @@ binary_size(Oid type)
 	return 0;
 }
 
-/* A term the index by value can take: `column = value` with the column type's own equality. */
+/*
+ * Whether equality on a column is equality of its bytes, so that a value equal to the term's has the
+ * term's hash. It must never say so of a value equal with other bytes: that would be a missed change.
+ * The fixed-size types above are. `text` and `varchar` are under a deterministic collation, whose
+ * equality compares bytes, and whose values are in the server's encoding only where the worker
+ * captured them; a nondeterministic one makes 'a' equal 'A'. `bytea` is. Not `bpchar`, which ignores
+ * trailing spaces, `numeric` (1.0 = 1.00), `interval`, floats, `citext`, a domain or any other type,
+ * which stay on the scan list and are compared by their own operators.
+ */
 static bool
-index_term(DTerm *t, uint32 *hash)
+bytes_decide(DSub *sub, DTerm *t)
 {
-	unsigned char bytes[16];
-	int			size = binary_size(t->coltype);
+	switch (t->coltype)
+	{
+		case TEXTOID:
+		case VARCHAROID:
+			{
+				HeapTuple	tp;
+				bool		deterministic;
 
-	if (t->kind != 'v' || t->type != t->coltype || size == 0 || t->fn != equality_fn(t->coltype))
+				if (!sub->in_process || t->type != TEXTOID || t->fn != F_TEXTEQ)
+					return false;
+				tp = SearchSysCache1(COLLOID, ObjectIdGetDatum(t->coll));
+				if (!HeapTupleIsValid(tp))
+					return false;
+				deterministic = ((Form_pg_collation) GETSTRUCT(tp))->collisdeterministic;
+				ReleaseSysCache(tp);
+				return deterministic;
+			}
+		case BYTEAOID:
+			return t->type == BYTEAOID && t->fn == F_BYTEAEQ;
+	}
+	return t->type == t->coltype && binary_size(t->coltype) > 0 && t->fn == equality_fn(t->coltype);
+}
+
+/* A term the index by value can take: `column = value`, with its value's hash. */
+static bool
+index_term(DSub *sub, DTerm *t, uint64 *hash)
+{
+	size_t		hexlen = strlen(t->hex);
+	int			size = binary_size(t->coltype);
+	char	   *bytes;
+	Size		len;
+
+	if (t->kind != 'v' || !bytes_decide(sub, t))
 		return false;
-	if (strlen(t->hex) != (size_t) size * 2 || hex_decode(t->hex, size * 2, (char *) bytes) != size)
+	if (size > 0 && hexlen != (size_t) size * 2)
 		return false;
-	*hash = hash_bytes(bytes, size);
+	bytes = palloc(hexlen / 2 + 1);
+	len = hex_decode(t->hex, hexlen, bytes);
+	*hash = hash_bytes_extended((const unsigned char *) bytes, len, 0);
+	pfree(bytes);
 	return true;
 }
 
@@ -427,8 +516,8 @@ index_watcher(State *st, ByRel *br, Watcher *w)
 {
 	DRel	   *rel = w->rel;
 	int			nranges = list_length(rel->ranges);
-	DTerm	  **chosen;
-	uint32	   *hashes;
+	ValueGroup *chosen;
+	uint64	   *hashes;
 	ListCell   *lc;
 	int			i = 0;
 	MemoryContext old;
@@ -437,23 +526,49 @@ index_watcher(State *st, ByRel *br, Watcher *w)
 		return false;
 	if (br->nkeyed > 0 && !same_key_columns(br, rel))
 		return false;
-	chosen = palloc(sizeof(DTerm *) * Max(nranges, 1));
-	hashes = palloc(sizeof(uint32) * Max(nranges, 1));
+	chosen = palloc0(sizeof(ValueGroup) * Max(nranges, 1));
+	hashes = palloc0(sizeof(uint64) * Max(nranges, 1));
 	foreach(lc, rel->ranges)
 	{
 		DRange	   *range = lfirst(lc);
+		ValueGroup *g = &chosen[i];
+		uint64		values[MAX_GROUP_ATTS];
 		int			j;
 
-		chosen[i] = NULL;
-		for (j = 0; j < range->nterms && chosen[i] == NULL; j++)
-			if (index_term(&range->terms[j], &hashes[i]))
-				chosen[i] = &range->terms[j];
-		if (chosen[i] == NULL)
+		for (j = 0; j < range->nterms && g->natts < MAX_GROUP_ATTS; j++)
+		{
+			DTerm	   *t = &range->terms[j];
+			uint64		hash;
+			int			at = g->natts;
+			int			k;
+			bool		seen = false;
+
+			for (k = 0; k < g->natts; k++)
+				seen = seen || g->atts[k] == t->att;
+			if (seen || !index_term(w->sub, t, &hash))
+				continue;
+			/* In column order, as a change hashes them. */
+			while (at > 0 && g->atts[at - 1] > t->att)
+			{
+				g->atts[at] = g->atts[at - 1];
+				g->coltypes[at] = g->coltypes[at - 1];
+				values[at] = values[at - 1];
+				at--;
+			}
+			g->atts[at] = t->att;
+			g->coltypes[at] = t->coltype;
+			values[at] = hash;
+			g->natts++;
+		}
+		if (g->natts == 0)
 		{
 			pfree(chosen);
 			pfree(hashes);
 			return false;
 		}
+		g->signature = hash_bytes((const unsigned char *) g->atts, sizeof(AttrNumber) * g->natts) ^ hash_bytes((const unsigned char *) g->coltypes, sizeof(Oid) * g->natts);
+		for (j = 0; j < g->natts; j++)
+			hashes[i] = hash_combine64(hashes[i], values[j]);
 		i++;
 	}
 	if (br->nkeyed++ == 0)
@@ -470,22 +585,23 @@ index_watcher(State *st, ByRel *br, Watcher *w)
 
 		memset(&vk, 0, sizeof(vk));
 		vk.relid = br->relid;
-		vk.coltype = chosen[i]->coltype;
-		vk.att = chosen[i]->att;
+		vk.signature = chosen[i].signature;
 		vk.hash = hashes[i];
 		add_entry(st, w, st->by_value, &vk);
 		foreach(lc, br->groups)
 		{
 			ValueGroup *c = lfirst(lc);
 
-			if (c->att == chosen[i]->att && c->coltype == chosen[i]->coltype)
+			if (c->natts == chosen[i].natts &&
+				memcmp(c->atts, chosen[i].atts, sizeof(AttrNumber) * c->natts) == 0 &&
+				memcmp(c->coltypes, chosen[i].coltypes, sizeof(Oid) * c->natts) == 0)
 				g = c;
 		}
 		if (g == NULL)
 		{
-			g = MemoryContextAllocZero(st->cxt, sizeof(ValueGroup));
-			g->att = chosen[i]->att;
-			g->coltype = chosen[i]->coltype;
+			g = MemoryContextAlloc(st->cxt, sizeof(ValueGroup));
+			*g = chosen[i];
+			g->refs = 0;
 			old = MemoryContextSwitchTo(st->cxt);
 			br->groups = lappend(br->groups, g);
 			MemoryContextSwitchTo(old);
@@ -616,7 +732,7 @@ read_value(const char **p, const char *end, size_t len)
 {
 	char	   *out;
 
-	if (*p + len > end)
+	if (len > (size_t) (end - *p))
 		return NULL;
 	out = palloc(len + 1);
 	memcpy(out, *p, len);
@@ -627,6 +743,7 @@ read_value(const char **p, const char *end, size_t len)
 	return out;
 }
 
+/* The next line, cut to fit: only the lines that cannot be longer are read this way. */
 static const char *
 next_line(const char **p, const char *end, char *buf, size_t size)
 {
@@ -737,8 +854,8 @@ sort_keys(DSub *sub)
 	}
 }
 
-/* A read set's snapshot, its first line, however many transactions it lists; *p ends past it. Returns what is wrong with it, or NULL. */
-static const char *
+/* A read set's snapshot, its first line, `S <xmin> <xmax> <xip>,…`, of any length, since it lists every transaction in progress; *p ends past it. False for a malformed one. */
+static bool
 read_snapshot(const char **p, const char *end, Snap *snap)
 {
 	const char *nl;
@@ -749,7 +866,7 @@ read_snapshot(const char **p, const char *end, Snap *snap)
 	int			off = 0;
 
 	if (*p >= end || **p != 'S')
-		return NULL;
+		return true;
 	nl = memchr(*p, '\n', end - *p);
 	if (nl == NULL)
 		nl = end;
@@ -758,7 +875,7 @@ read_snapshot(const char **p, const char *end, Snap *snap)
 	if (sscanf(line, "S %u %u%n", &xmin, &xmax, &off) < 2)
 	{
 		pfree(line);
-		return "a malformed snapshot";
+		return false;
 	}
 	snap->present = true;
 	snap->xmin = xmin;
@@ -772,7 +889,7 @@ read_snapshot(const char **p, const char *end, Snap *snap)
 		snap->xip = lappend_oid(snap->xip, (Oid) strtoul(s, &s, 10));
 	}
 	pfree(line);
-	return NULL;
+	return true;
 }
 
 /*
@@ -867,6 +984,8 @@ parse_readset(DSub *sub, const char *p, const char *end)
 					t->hex = read_value(&p, end, len);
 					if (t->hex == NULL)
 						return "a term's value runs past the end";
+					if (t->kind != 'v' && t->kind != 'a' && t->kind != 'n' && t->kind != 'm')
+						return "a term's kind is unknown";
 					if ((t->kind == 'v' || t->kind == 'a') && !is_hex(t->hex))
 						return "a term's value is not hex";
 					terms = lappend(terms, t);
@@ -897,18 +1016,66 @@ parse_readset(DSub *sub, const char *p, const char *end)
 	return NULL;
 }
 
+/* A transaction's list of what the subtransaction `xid` reached, made if `txn` is given. */
+static OpenHits *
+open_hits_for(State *st, TransactionId xid, OpenTxn *txn)
+{
+	bool		found;
+	OpenHits   *h = hash_search(st->open_hits, &xid, txn ? HASH_ENTER : HASH_FIND, &found);
+
+	if (txn && !found)
+	{
+		h->txn = txn;
+		h->n = h->sorted = 0;
+		h->cap = 16;
+		h->ids = MemoryContextAlloc(st->cxt, sizeof(int64) * h->cap);
+		dlist_push_tail(&txn->hits, &h->node);
+	}
+	return h;
+}
+
 static void
-hit(State *st, DSub *sub)
+open_hits_add(State *st, OpenHits *h, int64 id)
+{
+	if (h->n == h->cap)
+	{
+		h->cap *= 2;
+		h->ids = repalloc(h->ids, sizeof(int64) * h->cap);
+	}
+	h->ids[h->n++] = id;
+}
+
+/* A transaction reached a read set; `delta` when the worker has all it needs to apply the change. */
+static void
+hit_as(State *st, DSub *sub, bool delta)
 {
 	if (sub->hit_xid == st->xid)
+	{
+		if (!delta)
+			sub->hit_delta = false;
 		return;
+	}
 	sub->hit_xid = st->xid;
+	sub->hit_delta = delta;
+	if (st->streaming)
+	{
+		if (st->stream_hits == NULL || st->stream_hits->xid != st->xid)
+			st->stream_hits = open_hits_for(st, st->xid, st->stream_txn);
+		open_hits_add(st, st->stream_hits, sub->id);
+		return;
+	}
 	{
 		MemoryContext old = MemoryContextSwitchTo(st->txn_cxt);
 
 		st->hits = lappend(st->hits, sub);
 		MemoryContextSwitchTo(old);
 	}
+}
+
+static void
+hit(State *st, DSub *sub)
+{
+	hit_as(st, sub, false);
 }
 
 static bool
@@ -955,62 +1122,32 @@ report_recent(LogicalDecodingContext *ctx, State *st, DSub *sub, Snap *snap)
 	}
 }
 
-/* The message's header: `<slot>\n<role>\n<op>\n<sub>\n`, then the read set. */
+/*
+ * A read set just registered, against the streamed transactions still open: the changes streamed
+ * before it were matched without it, so where the transaction wrote a table it depends on, and its
+ * snapshot does not show the transaction, it counts as reached at the commit. Changes not streamed
+ * yet are matched against it as they come. Provisional read sets carry no snapshot, and show nothing.
+ */
 static void
-apply_message(LogicalDecodingContext *ctx, State *st, const char *message, Size size)
+report_open(State *st, DSub *sub, Snap *snap)
 {
-	const char *p = message;
-	const char *end = message + size;
-	char		slot[NAMEDATALEN + 1];
-	char		role[32];
-	char		op[16];
-	char		subtext[32];
-	int64		id;
+	HASH_SEQ_STATUS seq;
+	OpenTxn    *t;
 
-	next_line(&p, end, slot, sizeof(slot));
-	if (strcmp(slot, st->slot) != 0)
+	if (hash_get_num_entries(st->open) == 0)
 		return;
-	next_line(&p, end, role, sizeof(role));
-	next_line(&p, end, op, sizeof(op));
-	next_line(&p, end, subtext, sizeof(subtext));
-	id = strtoll(subtext, NULL, 10);
-
-	/* Only the slot's own login role registers read sets on it; another role's are ignored. */
-	if ((Oid) strtoul(role, NULL, 10) != st->role)
+	hash_seq_init(&seq, st->open);
+	while ((t = hash_seq_search(&seq)) != NULL)
 	{
-		elog(DEBUG1, "kyber: ignored a read set for slot %s written by another role", st->slot);
-		return;
-	}
+		bool		reaches = t->nrels < 0;
+		int			j;
 
-	drop_sub(st, id);
-	if (strcmp(op, "set") == 0)
-	{
-		MemoryContext cxt = AllocSetContextCreate(st->cxt, "kyber subscription", ALLOCSET_SMALL_SIZES);
-		MemoryContext old = MemoryContextSwitchTo(cxt);
-		DSub	   *sub = palloc0(sizeof(DSub));
-		SubEntry   *e;
-		Snap		snap = {0};
-		const char *bad;
-
-		sub->id = id;
-		sub->cxt = cxt;
-		sub->hit_xid = InvalidTransactionId;
-		bad = read_snapshot(&p, end, &snap);
-		if (bad == NULL)
-			bad = parse_readset(sub, p, end);
-		if (bad)
-		{
-			sub->all = true;
-			OutputPluginPrepareWrite(ctx, true);
-			appendStringInfo(ctx->out, "X " INT64_FORMAT " the read set is malformed: %s", id, bad);
-			OutputPluginWrite(ctx, true);
-		}
-		MemoryContextSwitchTo(old);
-		e = hash_search(st->subs, &id, HASH_ENTER, NULL);
-		e->sub = sub;
-		index_sub(st, sub);
-		if (snap.present)
-			report_recent(ctx, st, sub, &snap);
+		if (snap->present && snap_shows(snap, t->xid))
+			continue;
+		for (j = 0; j < t->nrels && !reaches; j++)
+			reaches = depends_on(sub, t->rels[j]);
+		if (reaches)
+			open_hits_add(st, open_hits_for(st, t->xid, t), sub->id);
 	}
 }
 
@@ -1032,9 +1169,8 @@ has_receive(Oid type)
 }
 
 /*
- * Registers a read set directly, for the worker that runs decoding in its own process: no message
- * goes through the WAL, since the worker registers between the records it decodes. Hits it
- * reports (recent commits its snapshot does not show) go through the context's writer.
+ * Registers a read set, between the records the worker decodes. Hits it reports (recent commits its
+ * snapshot does not show) go through the context's writer.
  */
 void
 kyber_decoder_set(LogicalDecodingContext *ctx, int64 id, const char *readset, Size size)
@@ -1043,17 +1179,21 @@ kyber_decoder_set(LogicalDecodingContext *ctx, int64 id, const char *readset, Si
 	const char *p = readset;
 	const char *end = readset + size;
 	Snap		snap = {0};
-	const char *bad = read_snapshot(&p, end, &snap);
-	Size		len = end - p;
+	bool		good = read_snapshot(&p, end, &snap);
+	KyberRowHash text = kyber_row_hash(p, end - p);
 	SubEntry   *e = hash_search(st->subs, &id, HASH_FIND, NULL);
 	DSub	   *sub;
 	bool		accept = ctx->accept_writes;
 
 	/*
-	 * Most reruns read what the last one read, and leave the read set as it was: only the commits this snapshot does not show are new. A read set is compared whole, so one that differs in any way is registered again.
+	 * Most reruns read what the last one read: dropping, parsing and indexing the same read set again would change nothing, and only what its snapshot does not show is new. Which is the rest of this function, as for any read set. The text is known by the keyed hash a result's rows are known by, so that no row's author can make two read sets look alike, and a query holds 16 bytes for it rather than its read set twice.
 	 */
-	if (e != NULL && bad == NULL && e->sub->readset != NULL && e->sub->readset_len == len && memcmp(e->sub->readset, p, len) == 0)
+	if (e != NULL && good && e->sub->has_text && memcmp(&e->sub->text, &text, sizeof(text)) == 0)
+	{
 		sub = e->sub;
+		sub->hit_xid = InvalidTransactionId;
+		sub->delta = false;
+	}
 	else
 	{
 		MemoryContext cxt = AllocSetContextCreate(st->cxt, "kyber subscription", ALLOCSET_SMALL_SIZES);
@@ -1064,13 +1204,13 @@ kyber_decoder_set(LogicalDecodingContext *ctx, int64 id, const char *readset, Si
 		sub->id = id;
 		sub->cxt = cxt;
 		sub->hit_xid = InvalidTransactionId;
-		if (bad != NULL || parse_readset(sub, p, end))
+		sub->in_process = true;
+		if (!good || parse_readset(sub, p, end))
 			sub->all = true;
 		else
 		{
-			sub->readset = palloc(Max(len, 1));
-			memcpy(sub->readset, p, len);
-			sub->readset_len = len;
+			sub->has_text = true;
+			sub->text = text;
 		}
 		MemoryContextSwitchTo(old);
 		e = hash_search(st->subs, &id, HASH_ENTER, NULL);
@@ -1083,7 +1223,24 @@ kyber_decoder_set(LogicalDecodingContext *ctx, int64 id, const char *readset, Si
 		report_recent(ctx, st, sub, &snap);
 		ctx->accept_writes = accept;
 	}
+	report_open(st, sub, &snap);
 	list_free(snap.xip);
+}
+
+uint64
+kyber_decoder_checks(LogicalDecodingContext *ctx)
+{
+	return ((State *) ctx->output_plugin_private)->checks;
+}
+
+/* What a read set holds, for the worker's budget; the indexes' buckets it shares are counted with the rest. */
+Size
+kyber_decoder_bytes(LogicalDecodingContext *ctx, int64 id)
+{
+	State	   *st = ctx->output_plugin_private;
+	SubEntry   *e = hash_search(st->subs, &id, HASH_FIND, NULL);
+
+	return e ? MemoryContextMemAllocated(e->sub->cxt, true) : 0;
 }
 
 void
@@ -1094,13 +1251,179 @@ kyber_decoder_drop(LogicalDecodingContext *ctx, int64 id)
 	drop_sub(st, id);
 }
 
+/*
+ * Puts a read set just registered on the delta path, when it is what the plan said: one table, and
+ * no other relation. From here on every change that reaches it goes to kyber_delta_note.
+ */
+bool
+kyber_decoder_delta(LogicalDecodingContext *ctx, int64 id, Oid relid)
+{
+	State	   *st = ctx->output_plugin_private;
+	SubEntry   *e = hash_search(st->subs, &id, HASH_FIND, NULL);
+	ListCell   *lc;
+
+	if (e == NULL || e->sub->all || list_length(e->sub->rels) != 1 || ((DRel *) linitial(e->sub->rels))->relid != relid)
+		return false;
+	foreach(lc, e->sub->depends)
+		if (lfirst_oid(lc) != relid)
+			return false;
+	e->sub->delta = true;
+	return true;
+}
+
+/* The key of the one row a read set's scans returned; NULL when they returned another number, or say nothing of keys. */
+const char *
+kyber_decoder_sole_key(LogicalDecodingContext *ctx, int64 id)
+{
+	State	   *st = ctx->output_plugin_private;
+	SubEntry   *e = hash_search(st->subs, &id, HASH_FIND, NULL);
+	DRel	   *rel;
+
+	if (e == NULL || e->sub->all || list_length(e->sub->rels) != 1)
+		return NULL;
+	rel = linitial(e->sub->rels);
+	return !rel->coarse && rel->keyed && rel->nkeys == 1 ? rel->keys[0] : NULL;
+}
+
+/* A key a query on the delta path no longer holds a row of: a later change to it reaches it no more. */
+/* A catalog change: the next run's read set is registered whatever it says, its terms' functions read anew. */
+void
+kyber_decoder_forget_text(LogicalDecodingContext *ctx, int64 id)
+{
+	State	   *st = ctx->output_plugin_private;
+	SubEntry   *e = hash_search(st->subs, &id, HASH_FIND, NULL);
+
+	if (e)
+		e->sub->has_text = false;
+}
+
+void
+kyber_decoder_drop_key(LogicalDecodingContext *ctx, int64 id, const char *key)
+{
+	State	   *st = ctx->output_plugin_private;
+	SubEntry   *e = hash_search(st->subs, &id, HASH_FIND, NULL);
+	DRel	   *rel;
+	char	  **found;
+	ListCell   *lc;
+
+	if (e == NULL || !e->sub->delta)
+		return;
+	/* What it holds is no longer what its text says: the next run's read set is registered whatever it says. */
+	e->sub->has_text = false;
+	rel = linitial(e->sub->rels);
+	if (rel->coarse || !rel->keyed || rel->nkeys == 0)
+		return;
+	found = bsearch(&key, rel->keys, rel->nkeys, sizeof(char *), compare_keys);
+	if (found == NULL)
+		return;
+	foreach(lc, e->sub->watchers)
+	{
+		Watcher    *w = lfirst(lc);
+		ListCell   *ec;
+		KeyKey		kk;
+
+		if (w->rel != rel || !w->indexed)
+			continue;
+		memset(&kk, 0, sizeof(kk));
+		kk.relid = rel->relid;
+		kk.hash = hash_bytes_extended((const unsigned char *) key, strlen(key), 0);
+		foreach(ec, w->entries)
+		{
+			Entry	   *entry = lfirst(ec);
+			Bucket	   *b;
+
+			if (entry->table != st->by_key || memcmp(entry->key, &kk, sizeof(kk)) != 0)
+				continue;
+			dlist_delete(&entry->node);
+			b = hash_search(st->by_key, entry->key, HASH_FIND, NULL);
+			if (b && dlist_is_empty(&b->entries))
+				hash_search(st->by_key, entry->key, HASH_REMOVE, NULL);
+			w->entries = foreach_delete_current(w->entries, ec);
+			pfree(entry);
+			break;
+		}
+	}
+	pfree(*found);
+	memmove(found, found + 1, sizeof(char *) * (rel->keys + rel->nkeys - found - 1));
+	rel->nkeys--;
+}
+
+/*
+ * Whether reading a value of this type runs nothing but C its type's creator had to be a superuser to
+ * write. A domain's check can call any function, which here would run as this process's role: a
+ * superuser's, in the worker. A domain at the top is read as its base type; one inside an array, a
+ * range or a composite cannot be stepped around.
+ */
+static bool
+receives_without_code(Oid type, int depth)
+{
+	char		kind;
+	Oid			inner;
+
+	if (depth > 8)
+		return false;
+	check_stack_depth();
+	kind = get_typtype(type);
+	if (kind == TYPTYPE_DOMAIN || kind == TYPTYPE_PSEUDO)
+		return false;
+	if (kind == TYPTYPE_COMPOSITE)
+	{
+		TupleDesc	desc = lookup_rowtype_tupdesc(type, -1);
+		bool		ok = true;
+		int			i;
+
+		for (i = 0; i < desc->natts && ok; i++)
+			if (!TupleDescAttr(desc, i)->attisdropped)
+				ok = receives_without_code(TupleDescAttr(desc, i)->atttypid, depth + 1);
+		ReleaseTupleDesc(desc);
+		return ok;
+	}
+	if (kind == TYPTYPE_MULTIRANGE)
+		return receives_without_code(get_multirange_range(type), depth + 1);
+	if (kind == TYPTYPE_RANGE)
+		return receives_without_code(get_range_subtype(type), depth + 1);
+	inner = get_element_type(type);
+	return OidIsValid(inner) ? receives_without_code(inner, depth + 1) : true;
+}
+
+/*
+ * Whether a term's function can be called on the column and the value. A read set names its function
+ * by number, and a wrong one would read the column's value as something else, or do anything: so it
+ * must take the two types and return a boolean, and be written in C, by a superuser, and not be
+ * volatile, as an operator of an index's operator class is. The worker's own capture names only
+ * those, and the subscriber's run had the right to call it; this holds a read set to that whatever
+ * wrote it. A function that is not one is no loss: the term then counts as a match.
+ */
+static bool
+callable_term(DTerm *t, Oid value_type)
+{
+	HeapTuple	tp = SearchSysCache1(PROCOID, ObjectIdGetDatum(t->fn));
+	bool		ok;
+
+	if (!HeapTupleIsValid(tp))
+		return false;
+	{
+		Form_pg_proc p = (Form_pg_proc) GETSTRUCT(tp);
+
+		ok = p->prorettype == BOOLOID && p->pronargs == 2 && !p->proretset && p->prokind == PROKIND_FUNCTION &&
+			(p->prolang == INTERNALlanguageId || p->prolang == ClanguageId) &&
+			p->provolatile != PROVOLATILE_VOLATILE &&
+			OidIsValid(value_type) &&
+			IsBinaryCoercible(t->coltype, p->proargtypes.values[0]) &&
+			IsBinaryCoercible(value_type, p->proargtypes.values[1]);
+	}
+	ReleaseSysCache(tp);
+	return ok;
+}
+
 /* A term's value, read at first use, inside a replayed transaction, where the catalog can be read. */
 static void
 prepare_term(DTerm *t, MemoryContext cxt)
 {
 	MemoryContext old = MemoryContextSwitchTo(cxt);
 	Oid			recv,
-				ioparam;
+				ioparam,
+				type;
 	StringInfoData buf;
 	size_t		len = strlen(t->hex) / 2;
 
@@ -1110,14 +1433,16 @@ prepare_term(DTerm *t, MemoryContext cxt)
 		MemoryContextSwitchTo(old);
 		return;
 	}
-	if (!has_receive(t->type))
+	type = has_receive(t->type) ? getBaseType(t->type) : InvalidOid;
+	if (!OidIsValid(type) || !receives_without_code(type, 0) ||
+		!callable_term(t, t->kind == 'a' ? get_element_type(type) : type))
 	{
 		t->unusable = true;
 		MemoryContextSwitchTo(old);
 		return;
 	}
 	fmgr_info_cxt(t->fn, &t->finfo, cxt);
-	getTypeBinaryInputInfo(t->type, &recv, &ioparam);
+	getTypeBinaryInputInfo(type, &recv, &ioparam);
 	initStringInfo(&buf);
 	enlargeStringInfo(&buf, len + 1);
 	buf.len = hex_decode(t->hex, len * 2, buf.data);
@@ -1125,7 +1450,7 @@ prepare_term(DTerm *t, MemoryContext cxt)
 	t->value = OidReceiveFunctionCall(recv, &buf, ioparam, -1);
 	if (t->kind == 'a')
 	{
-		Oid			elem = get_element_type(t->type);
+		Oid			elem = get_element_type(type);
 		int16		elen;
 		bool		byval;
 		char		align;
@@ -1215,6 +1540,7 @@ typedef struct ChangeView
 	Oid			keytypes[INDEX_MAX_KEYS];
 	bool		unusable;
 	uint64		key_hash64;		/* as the index by key does */
+	KyberChange *change;		/* what the worker's delta path holds of it, made once */
 } ChangeView;
 
 /* A row of the change, deformed once. */
@@ -1236,7 +1562,7 @@ view_row(ChangeView *v, bool old, Datum **values, bool **nulls)
 
 /* The change's row key on these columns, as keyed read sets keep them, into st->key: false when it cannot be compared. */
 static bool
-compute_key(State *st, ChangeView *v, int n, const AttrNumber *atts, const Oid *types, Oid *send, bool *send_ready)
+compute_key(State *st, ChangeView *v, StringInfo out, bool new_row, int n, const AttrNumber *atts, const Oid *types, Oid *send, bool *send_ready)
 {
 	TupleDesc	desc = v->desc;
 	Datum	   *values;
@@ -1266,21 +1592,28 @@ compute_key(State *st, ChangeView *v, int n, const AttrNumber *atts, const Oid *
 		}
 		*send_ready = true;
 	}
-	view_row(v, v->oldt != NULL, &values, &nulls);
-	resetStringInfo(st->key);
+	view_row(v, !new_row && v->oldt != NULL, &values, &nulls);
+	resetStringInfo(out);
 	for (i = 0; i < n; i++)
 	{
 		AttrNumber	att = atts[i];
 		Datum		d;
+		bytea	   *b;
+		char	   *hex;
+		size_t		len;
 
 		if (nulls[att - 1])
 			return false;
 		d = values[att - 1];
 		if (TupleDescAttr(desc, att - 1)->attlen == -1 && VARATT_IS_EXTERNAL_ONDISK(DatumGetPointer(d)))
 			return false;
-		kyber_append_key_value(st->key, send[i], d);
+		b = OidSendFunctionCall(send[i], d);
+		len = VARSIZE(b) - VARHDRSZ;
+		hex = palloc(len * 2 + 1);
+		hex[hex_encode(VARDATA(b), len, hex)] = '\0';
+		kyber_append_key_part(out, hex);
 	}
-	return st->key->len < KYBER_KEY_SIZE;
+	return out->len < KYBER_KEY_SIZE;
 }
 
 /* The change's row key on these columns, made once per change, in st->key with its hashes: false when it cannot be compared. */
@@ -1295,7 +1628,7 @@ view_key(State *st, ChangeView *v, int n, const AttrNumber *atts, const Oid *typ
 		v->nkeyatts = n;
 		memcpy(v->keyatts, atts, sizeof(AttrNumber) * n);
 		memcpy(v->keytypes, types, sizeof(Oid) * n);
-		v->unusable = !compute_key(st, v, n, atts, types, send, send_ready);
+		v->unusable = !compute_key(st, v, st->key, false, n, atts, types, send, send_ready);
 		if (!v->unusable)
 		{
 			/* As the index by key hashes it. */
@@ -1373,6 +1706,8 @@ apply_invalidations(State *st)
 		HASH_SEQ_STATUS seq;
 		SubEntry   *e;
 
+		if (st->streaming)
+			st->nrels = -1;
 		hash_seq_init(&seq, st->subs);
 		while ((e = hash_seq_search(&seq)) != NULL)
 			hit(st, e->sub);
@@ -1384,6 +1719,9 @@ apply_invalidations(State *st)
 			ByRel	   *br = hash_search(st->byrel, &relid, HASH_FIND, NULL);
 			dlist_iter	iter;
 
+			/* A read set registered before the commit of a transaction still open has to hear of its DDL too. */
+			if (st->streaming)
+				note_written(st, relid);
 			if (br == NULL)
 				continue;
 			dlist_foreach(iter, &br->watchers)
@@ -1418,12 +1756,27 @@ relcache_callback(Datum arg, Oid relid)
 	MemoryContextSwitchTo(old);
 }
 
+/*
+ * The plugin's state goes with its memory: decoding through SQL that ends in an error frees the
+ * context without the shutdown callback, and the relcache callback outlives it, in the same session.
+ */
+static void
+forget_current(void *arg)
+{
+	if (current == arg)
+		current = NULL;
+}
+
 static void
 kyber_startup(LogicalDecodingContext *ctx, OutputPluginOptions *opt, bool is_init)
 {
 	State	   *st = palloc0(sizeof(State));
+	MemoryContextCallback *gone = MemoryContextAllocZero(ctx->context, sizeof(MemoryContextCallback));
 	HASHCTL		ctl;
 
+	gone->func = forget_current;
+	gone->arg = st;
+	MemoryContextRegisterResetCallback(ctx->context, gone);
 	st->cxt = AllocSetContextCreate(ctx->context, "kyber registry", ALLOCSET_DEFAULT_SIZES);
 	st->change_cxt = AllocSetContextCreate(ctx->context, "kyber change", ALLOCSET_DEFAULT_SIZES);
 	st->txn_cxt = AllocSetContextCreate(ctx->context, "kyber transaction", ALLOCSET_SMALL_SIZES);
@@ -1431,9 +1784,8 @@ kyber_startup(LogicalDecodingContext *ctx, OutputPluginOptions *opt, bool is_ini
 	ctl.entrysize = sizeof(SubEntry);
 	ctl.hcxt = st->cxt;
 	st->subs = hash_create("kyber subscriptions", 64, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
-	st->role = GetSessionUserId();
-	st->slot = pstrdup(NameStr(MyReplicationSlot->data.name));
 	st->key = makeStringInfo();
+	st->new_key = makeStringInfo();
 	st->recent = MemoryContextAllocZero(st->cxt, sizeof(Recent) * RECENT);
 	ctl.keysize = sizeof(Oid);
 	ctl.entrysize = sizeof(ByRel);
@@ -1444,6 +1796,11 @@ kyber_startup(LogicalDecodingContext *ctx, OutputPluginOptions *opt, bool is_ini
 	st->by_value = hash_create("kyber index by value", 1024, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
 	ctl.keysize = sizeof(KeyKey);
 	st->by_key = hash_create("kyber index by key", 1024, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+	ctl.keysize = sizeof(TransactionId);
+	ctl.entrysize = sizeof(OpenTxn);
+	st->open = hash_create("kyber streamed transactions", 16, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+	ctl.entrysize = sizeof(OpenHits);
+	st->open_hits = hash_create("kyber streamed transactions' hits", 16, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
 	dlist_init(&st->all);
 	ctx->output_plugin_private = st;
 	opt->output_type = OUTPUT_PLUGIN_TEXTUAL_OUTPUT;
@@ -1471,19 +1828,91 @@ kyber_begin(LogicalDecodingContext *ctx, ReorderBufferTXN *txn)
 	MemoryContextReset(st->txn_cxt);
 	st->hits = NIL;
 	st->xid = txn->xid;
+	st->txn = txn;
 	st->nrels = 0;
 	st->replaying = true;
 }
 
-/* Checks a read set against the change, once per change. */
+/*
+ * A read set learns the key of a row a change brought into its range, in order, before any later
+ * change is matched: that row's next change may take it out of the range, and only its key would
+ * say so. Whether it is in the result is settled when the change is applied (kyber_decoder_drop_key).
+ */
+static bool
+learn_key(State *st, Watcher *w, ChangeView *v)
+{
+	DRel	   *rel = w->rel;
+	MemoryContext old;
+	char	   *key;
+	char	   *probe;
+	int			lo = 0;
+	int			hi = rel->nkeys;
+
+	if (rel->coarse || rel->mode != 'K' || !rel->keyed || v->newt == NULL)
+		return true;
+	if (!compute_key(st, v, st->new_key, true, rel->nkeyatts, rel->keyatts, rel->keytypes, rel->keysend, &rel->keysend_ready))
+		return false;
+	probe = st->new_key->data;
+	while (lo < hi)
+	{
+		int			mid = (lo + hi) / 2;
+		int			c = strcmp(rel->keys[mid], probe);
+
+		if (c == 0)
+			return true;
+		if (c < 0)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	old = MemoryContextSwitchTo(w->sub->cxt);
+	key = pstrdup(probe);
+	rel->keys = rel->keys ? repalloc(rel->keys, sizeof(char *) * (rel->nkeys + 1)) : palloc(sizeof(char *));
+	MemoryContextSwitchTo(old);
+	memmove(rel->keys + lo + 1, rel->keys + lo, sizeof(char *) * (rel->nkeys - lo));
+	rel->keys[lo] = key;
+	rel->nkeys++;
+	if (w->indexed)
+	{
+		KeyKey		kk;
+
+		memset(&kk, 0, sizeof(kk));
+		kk.relid = rel->relid;
+		kk.hash = hash_bytes_extended((const unsigned char *) key, strlen(key), 0);
+		add_entry(st, w, st->by_key, &kk);
+	}
+	return true;
+}
+
+/* A change reached a query on the delta path: true when the worker now holds it. */
+static bool
+hand_over(State *st, Watcher *w, ChangeView *v)
+{
+	if (!learn_key(st, w, v))
+		return false;
+	if (v->change == NULL)
+		v->change = kyber_change_make(v->desc, v->newt, v->oldt, v->insert, st->xid, st->txn->end_lsn);
+	return kyber_delta_note(w->sub->id, v->change, v->desc);
+}
+
+/*
+ * Checks a read set against the change, once per change. A transaction that reached it is reported
+ * once, so the rest of its changes are not checked; but for a query on the delta path, which needs
+ * every one of them until one cannot be handed over.
+ */
 static void
 check(State *st, Watcher *w, ChangeView *v)
 {
-	if (w->rel == NULL || w->sub->hit_xid == st->xid || w->checked == st->stamp)
+	DSub	   *sub = w->sub;
+
+	if (w->rel == NULL || w->checked == st->stamp)
+		return;
+	if (sub->hit_xid == st->xid && !(sub->delta && sub->hit_delta))
 		return;
 	w->checked = st->stamp;
+	st->checks++;
 	if (reaches(st, w->rel, v))
-		hit(st, w->sub);
+		hit_as(st, sub, sub->delta && !st->streaming && hand_over(st, w, v));
 }
 
 /* Checks the read sets in a bucket of an index. */
@@ -1497,6 +1926,53 @@ check_bucket(State *st, HTAB *table, const void *key, ChangeView *v)
 		return;
 	dlist_foreach(iter, &b->entries)
 		check(st, dlist_container(Entry, node, iter.cur)->w, v);
+}
+
+/*
+ * The hash of a new row's values on a group's columns, as index_watcher hashes a range's terms. False
+ * when the index cannot place the row: a column retyped since the capture, or an unchanged TOASTed
+ * value, which is not in the change and could be anything. *none when a column is NULL.
+ */
+static bool
+group_hash(ValueGroup *g, TupleDesc desc, Datum *values, bool *nulls, uint64 *hash, bool *none)
+{
+	int			i;
+
+	*hash = 0;
+	for (i = 0; i < g->natts; i++)
+	{
+		AttrNumber	att = g->atts[i];
+		Form_pg_attribute a;
+		unsigned char fixed[16];
+		const char *bytes = (const char *) fixed;
+		Size		len;
+
+		if (att < 1 || att > desc->natts)
+			return false;
+		a = TupleDescAttr(desc, att - 1);
+		if (a->attisdropped || a->atttypid != g->coltypes[i])
+			return false;
+		if (nulls[att - 1])
+		{
+			*none = true;
+			return true;
+		}
+		if (a->attlen == -1)
+		{
+			struct varlena *v = (struct varlena *) DatumGetPointer(values[att - 1]);
+
+			if (VARATT_IS_EXTERNAL_ONDISK(v))
+				return false;
+			/* Compressed, or reassembled from TOAST by decoding: its bytes are in the change. */
+			v = pg_detoast_datum_packed(v);
+			bytes = VARDATA_ANY(v);
+			len = VARSIZE_ANY_EXHDR(v);
+		}
+		else
+			len = binary_form(g->coltypes[i], values[att - 1], fixed);
+		*hash = hash_combine64(*hash, hash_bytes_extended((const unsigned char *) bytes, len, 0));
+	}
+	return true;
 }
 
 static void
@@ -1538,30 +2014,18 @@ kyber_change(LogicalDecodingContext *ctx, ReorderBufferTXN *txn, Relation relati
 			view_row(&view, false, &values, &nulls);
 			foreach(lc, br->groups)
 			{
-				ValueGroup *g = lfirst(lc);
-				Form_pg_attribute a;
-				unsigned char bytes[16];
 				ValueKey	vk;
+				bool		none = false;
 
-				if (g->att < 1 || g->att > view.desc->natts)
-				{
-					every = true;
-					break;
-				}
-				a = TupleDescAttr(view.desc, g->att - 1);
-				if (a->attisdropped || a->atttypid != g->coltype)
-				{
-					every = true;
-					break;
-				}
-				if (nulls[g->att - 1])
-					continue;
 				memset(&vk, 0, sizeof(vk));
 				vk.relid = relid;
-				vk.coltype = g->coltype;
-				vk.att = g->att;
-				vk.hash = hash_bytes(bytes, binary_form(g->coltype, values[g->att - 1], bytes));
-				check_bucket(st, st->by_value, &vk, &view);
+				vk.signature = ((ValueGroup *) lfirst(lc))->signature;
+				every = !group_hash(lfirst(lc), view.desc, values, nulls, &vk.hash, &none);
+				if (every)
+					break;
+				/* A NULL satisfies no equality, so no range of this group holds. */
+				if (!none)
+					check_bucket(st, st->by_value, &vk, &view);
 			}
 		}
 		if (!every && br->nkeyed > 0)
@@ -1586,9 +2050,21 @@ kyber_change(LogicalDecodingContext *ctx, ReorderBufferTXN *txn, Relation relati
 				if (w->indexed)
 					check(st, w, &view);
 			}
+#ifdef KYBER_CHECK_INDEX
+		/* A build for the oracle: the indexes never leave out a read set the change reaches. */
+		dlist_foreach(iter, &br->watchers)
+		{
+			Watcher    *w = dlist_container(Watcher, node, iter.cur);
+
+			if (w->indexed && w->sub->hit_xid != st->xid && reaches(st, w->rel, &view))
+				elog(PANIC, "kyber: the index by value left out read set " INT64_FORMAT, w->sub->id);
+		}
+#endif
 	}
 	MemoryContextSwitchTo(old);
 	MemoryContextReset(st->change_cxt);
+	if (view.change)
+		kyber_change_release(view.change);
 }
 
 static void
@@ -1622,6 +2098,27 @@ compare_subs(const ListCell *a, const ListCell *b)
 	return x < y ? -1 : x > y;
 }
 
+/* Keeps a commit, with the tables in st->rels, for a read set whose snapshot does not show it yet. */
+static void
+note_commit(State *st, TransactionId xid, XLogRecPtr end_lsn)
+{
+	Recent	   *r;
+	TransactionId before;
+
+	if (st->nrels == 0)
+		return;
+	r = &st->recent[st->recent_next];
+	before = st->recent_count > 0 ? st->recent[(st->recent_next - 1 + RECENT) % RECENT].newest : xid;
+	r->xid = xid;
+	r->newest = xid_precedes(before, xid) ? xid : before;
+	r->lsn = end_lsn;
+	r->nrels = st->nrels;
+	memcpy(r->rels, st->rels, sizeof(r->rels));
+	st->recent_next = (st->recent_next + 1) % RECENT;
+	if (st->recent_count < RECENT)
+		st->recent_count++;
+}
+
 static void
 kyber_commit(LogicalDecodingContext *ctx, ReorderBufferTXN *txn, XLogRecPtr commit_lsn)
 {
@@ -1633,36 +2130,17 @@ kyber_commit(LogicalDecodingContext *ctx, ReorderBufferTXN *txn, XLogRecPtr comm
 	if (st->invalidated != NIL || st->invalidated_all)
 		apply_invalidations(st);
 	st->replaying = false;
-	if (st->nrels != 0)
-	{
-		Recent	   *r = &st->recent[st->recent_next];
-		TransactionId before = st->recent_count > 0 ? st->recent[(st->recent_next - 1 + RECENT) % RECENT].newest : txn->xid;
-
-		r->xid = txn->xid;
-		r->newest = xid_precedes(before, txn->xid) ? txn->xid : before;
-		r->lsn = txn->end_lsn;
-		r->nrels = st->nrels;
-		memcpy(r->rels, st->rels, sizeof(r->rels));
-		st->recent_next = (st->recent_next + 1) % RECENT;
-		if (st->recent_count < RECENT)
-			st->recent_count++;
-	}
+	note_commit(st, txn->xid, txn->end_lsn);
 	if (st->hits == NIL)
 		return;
 	list_sort(st->hits, compare_subs);
-	if (kyber_commit_hit != NULL)
-	{
-		foreach(lc, st->hits)
-			kyber_commit_hit(((DSub *) lfirst(lc))->id, txn->xid, txn->end_lsn);
-		st->hits = NIL;
-		MemoryContextReset(st->txn_cxt);
-		return;
-	}
 	OutputPluginPrepareWrite(ctx, true);
 	appendStringInfo(ctx->out, "H %u %X/%X ", txn->xid, LSN_FORMAT_ARGS(txn->end_lsn));
 	foreach(lc, st->hits)
 	{
-		appendStringInfo(ctx->out, first ? INT64_FORMAT : "," INT64_FORMAT, ((DSub *) lfirst(lc))->id);
+		DSub	   *sub = lfirst(lc);
+
+		appendStringInfo(ctx->out, first ? INT64_FORMAT "%s" : "," INT64_FORMAT "%s", sub->id, sub->delta && sub->hit_delta ? "d" : "");
 		first = false;
 	}
 	OutputPluginWrite(ctx, true);
@@ -1670,15 +2148,188 @@ kyber_commit(LogicalDecodingContext *ctx, ReorderBufferTXN *txn, XLogRecPtr comm
 	MemoryContextReset(st->txn_cxt);
 }
 
+static int
+compare_ids(const void *a, const void *b)
+{
+	int64		x = *(const int64 *) a;
+	int64		y = *(const int64 *) b;
+
+	return x < y ? -1 : x > y;
+}
+
+/* Sorts a list, each id once: streams of several transactions interleave, and a hit repeats after each. */
 static void
-kyber_message(LogicalDecodingContext *ctx, ReorderBufferTXN *txn, XLogRecPtr lsn, bool transactional,
-			  const char *prefix, Size size, const char *message)
+open_hits_compact(OpenHits *h)
+{
+	int			i;
+	int			kept = 0;
+
+	if (h->sorted == h->n)
+		return;
+	qsort(h->ids, h->n, sizeof(int64), compare_ids);
+	for (i = 0; i < h->n; i++)
+		if (kept == 0 || h->ids[kept - 1] != h->ids[i])
+			h->ids[kept++] = h->ids[i];
+	h->n = h->sorted = kept;
+}
+
+static void
+open_hits_forget(State *st, OpenHits *h)
+{
+	TransactionId xid = h->xid;
+
+	dlist_delete(&h->node);
+	pfree(h->ids);
+	hash_search(st->open_hits, &xid, HASH_REMOVE, NULL);
+}
+
+/* Forgets an open transaction and all it reached. */
+static void
+open_forget(State *st, OpenTxn *t)
+{
+	TransactionId xid = t->xid;
+	dlist_mutable_iter iter;
+
+	dlist_foreach_modify(iter, &t->hits)
+		open_hits_forget(st, dlist_container(OpenHits, node, iter.cur));
+	hash_search(st->open, &xid, HASH_REMOVE, NULL);
+}
+
+static void
+kyber_stream_start(LogicalDecodingContext *ctx, ReorderBufferTXN *txn)
+{
+	State	   *st = ctx->output_plugin_private;
+	bool		found;
+	OpenTxn    *t = hash_search(st->open, &txn->xid, HASH_ENTER, &found);
+
+	if (!found)
+	{
+		dlist_init(&t->hits);
+		t->nrels = 0;
+	}
+	st->streaming = true;
+	st->replaying = true;
+	st->stream_txn = t;
+	st->stream_hits = NULL;
+	st->xid = txn->xid;
+	st->nrels = t->nrels;
+	memcpy(st->rels, t->rels, sizeof(st->rels));
+}
+
+static void
+kyber_stream_stop(LogicalDecodingContext *ctx, ReorderBufferTXN *txn)
+{
+	State	   *st = ctx->output_plugin_private;
+	OpenTxn    *t = st->stream_txn;
+	dlist_iter	iter;
+
+	/* DDL streamed in this block counts in the transaction; a subtransaction's rollback may leave it reaching a query it no longer changes, which costs a rerun. */
+	st->xid = t->xid;
+	st->stream_hits = NULL;
+	if (st->invalidated != NIL || st->invalidated_all)
+		apply_invalidations(st);
+	t->nrels = st->nrels;
+	memcpy(t->rels, st->rels, sizeof(t->rels));
+	dlist_foreach(iter, &t->hits)
+		open_hits_compact(dlist_container(OpenHits, node, iter.cur));
+	st->streaming = false;
+	st->replaying = false;
+	st->stream_txn = NULL;
+}
+
+static void
+kyber_stream_change(LogicalDecodingContext *ctx, ReorderBufferTXN *txn, Relation relation, ReorderBufferChange *change)
 {
 	State	   *st = ctx->output_plugin_private;
 
-	if (transactional || strcmp(prefix, KYBER_MESSAGE_PREFIX) != 0)
+	/* Its own subtransaction's, which an abort of that subtransaction forgets. */
+	st->xid = change->txn->xid;
+	kyber_change(ctx, txn, relation, change);
+}
+
+static void
+kyber_stream_truncate(LogicalDecodingContext *ctx, ReorderBufferTXN *txn, int nrelations, Relation relations[], ReorderBufferChange *change)
+{
+	State	   *st = ctx->output_plugin_private;
+
+	st->xid = change->txn->xid;
+	kyber_truncate(ctx, txn, nrelations, relations, change);
+}
+
+/* A streamed transaction, or a subtransaction of one, aborted (the abort of a server that crashed included): what it reached no longer counts. */
+static void
+kyber_stream_abort(LogicalDecodingContext *ctx, ReorderBufferTXN *txn, XLogRecPtr abort_lsn)
+{
+	State	   *st = ctx->output_plugin_private;
+
+	if (txn->toptxn != NULL)
+	{
+		OpenHits   *h = open_hits_for(st, txn->xid, NULL);
+
+		if (h != NULL)
+			open_hits_forget(st, h);
+	}
+	else
+	{
+		OpenTxn    *t = hash_search(st->open, &txn->xid, HASH_FIND, NULL);
+
+		if (t != NULL)
+			open_forget(st, t);
+	}
+}
+
+/* A streamed transaction committed: only now does what it reached count. */
+static void
+kyber_stream_commit(LogicalDecodingContext *ctx, ReorderBufferTXN *txn, XLogRecPtr commit_lsn)
+{
+	State	   *st = ctx->output_plugin_private;
+	OpenTxn    *t = hash_search(st->open, &txn->xid, HASH_FIND, NULL);
+	OpenHits	all = {0};
+	dlist_iter	iter;
+	int			i;
+	bool		first = true;
+
+	if (t == NULL)
 		return;
-	apply_message(ctx, st, message, size);
+	st->nrels = t->nrels;
+	memcpy(st->rels, t->rels, sizeof(st->rels));
+	note_commit(st, txn->xid, txn->end_lsn);
+	dlist_foreach(iter, &t->hits)
+	{
+		OpenHits   *h = dlist_container(OpenHits, node, iter.cur);
+
+		all.cap += h->n;
+	}
+	if (all.cap > 0)
+	{
+		all.ids = palloc(sizeof(int64) * all.cap);
+		dlist_foreach(iter, &t->hits)
+		{
+			OpenHits   *h = dlist_container(OpenHits, node, iter.cur);
+
+			memcpy(all.ids + all.n, h->ids, sizeof(int64) * h->n);
+			all.n += h->n;
+		}
+		open_hits_compact(&all);
+		for (i = 0; i < all.n; i++)
+		{
+			/* A subscription dropped while the transaction was open is gone. */
+			if (hash_search(st->subs, &all.ids[i], HASH_FIND, NULL) == NULL)
+				continue;
+			if (first)
+			{
+				OutputPluginPrepareWrite(ctx, true);
+				appendStringInfo(ctx->out, "H %u %X/%X " INT64_FORMAT, txn->xid, LSN_FORMAT_ARGS(txn->end_lsn), all.ids[i]);
+			}
+			else
+				appendStringInfo(ctx->out, "," INT64_FORMAT, all.ids[i]);
+			first = false;
+		}
+		if (!first)
+			OutputPluginWrite(ctx, true);
+		pfree(all.ids);
+	}
+	open_forget(st, t);
 }
 
 void		_PG_output_plugin_init(OutputPluginCallbacks *cb);
@@ -1691,6 +2342,12 @@ _PG_output_plugin_init(OutputPluginCallbacks *cb)
 	cb->change_cb = kyber_change;
 	cb->truncate_cb = kyber_truncate;
 	cb->commit_cb = kyber_commit;
-	cb->message_cb = kyber_message;
 	cb->shutdown_cb = kyber_shutdown;
+	/* Registering these is what streams a transaction past logical_decoding_work_mem, in any process that decodes. */
+	cb->stream_start_cb = kyber_stream_start;
+	cb->stream_stop_cb = kyber_stream_stop;
+	cb->stream_abort_cb = kyber_stream_abort;
+	cb->stream_commit_cb = kyber_stream_commit;
+	cb->stream_change_cb = kyber_stream_change;
+	cb->stream_truncate_cb = kyber_stream_truncate;
 }

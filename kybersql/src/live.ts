@@ -1,26 +1,14 @@
 // Live queries. A live query is its statement's result, read again after every commit that can
 // change it and compared with the last one, so every state it delivers is one Postgres returned.
 //
-// Live queries need the kyber extension, and run in one of two places:
-//
-// - Inside the server (`server`), where kyber is preloaded: its worker reruns each query and
-//   sends the edits of each changed result (the Server class below).
-// - In the client (`client`), where the extension is created: kyber's observer records the index
-//   ranges and row keys each run read (the read half), its output plugin matches every committed
-//   change against them on a replication stream of this client's (the write half,
-//   replication.ts), and the driver reruns a query in a REPEATABLE READ transaction when a commit
-//   reaches it. A commit that the rerun's snapshot already shows is skipped, one it does not show
-//   marks the query dirty again: so no commit is missed between a rerun and the next, and none
-//   counts twice.
+// Live queries need the kyber extension, preloaded: its worker reruns each query inside the server
+// and sends the edits of each changed result (the Server class below). A server without it refuses
+// a live query, saying what to do.
 import { randomBytes } from "node:crypto";
-import { execute, type Field, type Link, type PgClient, type PgHandle, type Result, single, type Typed } from "./client.ts";
+import { type Cancel, execute, type Field, type Link, type PgClient, type PgHandle, type Result, type Typed } from "./client.ts";
 import { Digest } from "./digest.ts";
-import { PostgresError } from "./errors.ts";
 import { diff } from "./diff.ts";
-import { type LiveSettings, resolve } from "./options.ts";
-import { type Commit, Feed, formatLsn, parseLsn } from "./replication.ts";
-import { parseSnapshot, type Snapshot, visible, widen } from "./snapshot.ts";
-import { encode, type Types } from "./values.ts";
+import { encode } from "./values.ts";
 
 /** A statement, its parameters as text, and how its rows become its output. */
 export interface Statement<T> {
@@ -34,6 +22,8 @@ export interface Statement<T> {
    * SQL written by hand, run once. Columns of a type the database created are their text there.
    */
   direct?(rows: Record<string, unknown>[], fields: Field[]): T;
+  /** Cancels the statement when its signal aborts. */
+  cancel?: Cancel | undefined;
   /** The names of the columns that identify each row, from a Standard Query's `key`. */
   key?: readonly string[];
   /**
@@ -91,6 +81,16 @@ export interface LiveBatch<T> {
 
 export type LiveStatus = "connecting" | "live" | "closed" | "error";
 
+/** What a live query's first result waits for: the database's worker making its slot. */
+export interface LiveWait {
+  /** `transactions`: a new slot waits for every transaction running now to end. `logical_wal`: Postgres 19 at `wal_level = replica`, for every process to start writing logical WAL. `primary`: on a standby, for the primary to log its running transactions. */
+  for: "transactions" | "logical_wal" | "primary";
+  /** How long it has waited. */
+  seconds: number;
+  /** The sessions it waits on, with how long each one's transaction has been open; a prepared transaction has none to name. */
+  blockers: { pid?: number; application_name?: string; xact_seconds?: number; prepared?: boolean }[];
+}
+
 export interface LiveQueryOptions<T> {
   /** What identifies a row of a list, so a row that changed in place is `changed` rather than removed and added. */
   key?: (row: RowOf<T>) => unknown;
@@ -102,6 +102,12 @@ export interface LiveQueryOptions<T> {
   as?: { role?: string; settings?: Record<string, string> };
   /** Ends the live query when aborted. */
   signal?: AbortSignal;
+  /**
+   * Called every few seconds while its first result waits on the database's worker making its slot,
+   * which takes as long as a transaction stays open anywhere in the server. Without it, the client
+   * emits a process warning.
+   */
+  onWaiting?: (wait: LiveWait) => void;
 }
 
 type Of<E, K> = Extract<E, { kind: K }>;
@@ -134,6 +140,14 @@ export interface SyncOptions {
 }
 
 const SYNC_TIMEOUT_MS = 10_000;
+/** How often, and for how long, a client asks the primary to log what a slot on a standby waits for. */
+const NUDGE_EVERY_MS = 200;
+const NUDGE_MS = 60_000;
+/** A statement that failed through no fault of its own: a connection lost, a server restarting, a recovery conflict. */
+const transient = (e: unknown): boolean => {
+  const { name, code } = e as { name?: string; code?: string };
+  return name === "ConnectionError" || (code !== undefined && /^(40001|57P0[123]|08|CONNECT|ECONN)/.test(code));
+};
 /** How long a body for a subscription not known yet waits for the kyber.subscribe calls in flight. */
 const MAKING_WAIT_MS = 5_000;
 
@@ -166,7 +180,40 @@ interface Consumer {
  * through the options' handlers, as an async iterable of events, and as batches. `close()` ends it,
  * as do `await using` and the options' `signal`.
  */
-export class LiveQuery<T> implements AsyncIterable<LiveEvent<T>> {
+export interface LiveQuery<T> extends AsyncIterable<LiveEvent<T>>, AsyncDisposable {
+  readonly status: LiveStatus;
+  /** The first result, frozen: never mutated, whatever changes after it. */
+  readonly initialData: Readonly<T>;
+  /** The result now: the first, then kept current by every change delivered (a list is changed in place). */
+  readonly data: T;
+  /** How many times the statement has run: once for the first result, then once per rerun. */
+  readonly runs: number;
+  /**
+   * How many times the result this client rebuilt from the worker's edits was found not to be the
+   * worker's (a delivery missed or seen twice, or a digest that differs) and was made again.
+   */
+  readonly repairs: number;
+  /** The changes, as they are delivered after the iteration starts. Ending a loop ends only that loop. */
+  [Symbol.asyncIterator](): AsyncIterator<LiveEvent<T>>;
+  /** One batch per delivery of changes, with the txids it covers. */
+  batches(): AsyncIterable<LiveBatch<T>>;
+  /**
+   * Resolves once the result reflects every transaction committed before the call: each one that
+   * changed it is in `data`, and was delivered.
+   */
+  sync(options?: SyncOptions): Promise<void>;
+  /**
+   * Resolves once the result reflects the transaction `txid`, as `pg_current_xact_id()::text`
+   * prints it: at once if a delivery named it, else once it has committed and the result has
+   * caught up with it. Rejects if it rolls back.
+   */
+  awaitTxId(txid: string | bigint, options?: SyncOptions): Promise<void>;
+  /** Ends every reader and the live query. */
+  close(): Promise<void>;
+}
+
+/** The live query behind the handle `watch()` gives: the methods its subscription calls are not the handle's. */
+class LiveHandle<T> implements LiveQuery<T> {
   readonly #manager: LiveManager;
   readonly #options: WatchOptions<T>;
   readonly #sub: Subscription<T>;
@@ -176,6 +223,8 @@ export class LiveQuery<T> implements AsyncIterable<LiveEvent<T>> {
   #initial: T | undefined;
   #data: T | undefined;
   #settle: { resolve(q: LiveQuery<T>): void; reject(e: unknown): void } | undefined;
+  /** Takes its listener off the options' signal, which may outlive it, holding it and its rows. */
+  #unlisten: (() => void) | undefined;
   /** Settles once the first result is in, or the live query failed or closed before it. */
   readonly ready: Promise<LiveQuery<T>>;
 
@@ -187,7 +236,11 @@ export class LiveQuery<T> implements AsyncIterable<LiveEvent<T>> {
     this.#sub = manager.open(statement, options, this);
     const signal = options.signal;
     if (signal?.aborted) void this.#abort(signal);
-    else signal?.addEventListener("abort", () => void this.#abort(signal), { once: true });
+    else if (signal) {
+      const abort = () => void this.#abort(signal);
+      signal.addEventListener("abort", abort, { once: true });
+      this.#unlisten = () => signal.removeEventListener("abort", abort);
+    }
   }
 
   async #abort(signal: AbortSignal): Promise<void> {
@@ -201,54 +254,35 @@ export class LiveQuery<T> implements AsyncIterable<LiveEvent<T>> {
     return this.#sub.status;
   }
 
-  /** The first result, frozen: never mutated, whatever changes after it. */
   get initialData(): Readonly<T> {
     return this.#initial as T;
   }
 
-  /** The result now: the first, then kept current by every change delivered (a list is changed in place). */
   get data(): T {
     return this.#data as T;
   }
 
-  /** How many times the statement has run: once for the first result, then once per rerun. */
   get runs(): number {
     return this.#sub.runs;
   }
 
-  /**
-   * How many times the result this client rebuilt from the worker's edits was found not to be the
-   * worker's (a delivery missed or seen twice, or a digest that differs) and was made again. Always
-   * 0 when the query reruns in the client, which reads every result whole.
-   */
   get repairs(): number {
     return this.#sub.repairs;
   }
 
-  /** The changes, as they are delivered after the iteration starts. Ending a loop ends only that loop. */
   [Symbol.asyncIterator](): AsyncIterator<LiveEvent<T>> {
     return this.#iterate("events");
   }
-  /** One batch per delivery of changes, with the txids it covers. */
   batches(): AsyncIterable<LiveBatch<T>> {
     return { [Symbol.asyncIterator]: () => this.#iterate("batches") as AsyncIterator<LiveBatch<T>> };
   }
 
-  /**
-   * Resolves once the result reflects every transaction committed before the call: each one that
-   * changed it is in `data`, and was delivered.
-   */
   sync(options: SyncOptions = {}): Promise<void> {
     if (this.#error !== undefined) return Promise.reject(this.#error);
     if (this.#closed) return Promise.reject(new LiveError("The live query is closed"));
     return this.#manager.sync(this.#sub, options.timeout ?? SYNC_TIMEOUT_MS);
   }
 
-  /**
-   * Resolves once the result reflects the transaction `txid`, as `pg_current_xact_id()::text`
-   * prints it: at once if a delivery named it, else once it has committed and the result has
-   * caught up with it. Rejects if it rolls back.
-   */
   awaitTxId(txid: string | bigint, options: SyncOptions = {}): Promise<void> {
     if (this.#error !== undefined) return Promise.reject(this.#error);
     if (this.#closed) return Promise.reject(new LiveError("The live query is closed"));
@@ -346,6 +380,7 @@ export class LiveQuery<T> implements AsyncIterable<LiveEvent<T>> {
   /** Called by the subscription when it fails: `watch()` rejects if it had not resolved, and every reader's next step throws. */
   fail(e: unknown): void {
     this.#error = e;
+    this.#unlisten?.();
     this.#settle?.reject(e);
     this.#settle = undefined;
     for (const c of this.#consumers) {
@@ -355,10 +390,10 @@ export class LiveQuery<T> implements AsyncIterable<LiveEvent<T>> {
     this.#consumers.clear();
   }
 
-  /** Ends every reader and the subscription. */
   async close(): Promise<void> {
     if (this.#closed) return;
     this.#closed = true;
+    this.#unlisten?.();
     this.#settle?.reject(new LiveError("The live query closed before its first result"));
     this.#settle = undefined;
     for (const c of this.#consumers) {
@@ -399,23 +434,13 @@ class Subscription<T> {
   readonly id: number;
   readonly statement: Statement<T>;
   readonly options: LiveQueryOptions<T>;
-  readonly query: LiveQuery<T>;
+  readonly query: LiveHandle<T>;
   status: LiveStatus = "connecting";
   started = false;
   closed = false;
   state: State<T> | undefined;
-  /** The tables the last run read. */
-  relids = new Set<number>();
-  snapshot: Snapshot | undefined;
-  dirty = true;
-  running = false;
+  /** Whether the next result is one made again: delivered as a resync. */
   resync = false;
-  /** Where in the manager's commit log the running rerun began. */
-  since = 0;
-  /** Transactions that reached this query and that no delivered state shows yet. */
-  pending = new Set<bigint>();
-  /** Committed transactions the last run's snapshot did not show yet: the next run waits for them. */
-  awaiting = new Set<bigint>();
   runs = 0;
   /** Why it failed. */
   error: unknown;
@@ -424,15 +449,11 @@ class Subscription<T> {
   /** How many times its result was found not to be the worker's, and made again. */
   repairs = 0;
 
-  constructor(id: number, statement: Statement<T>, options: LiveQueryOptions<T>, query: LiveQuery<T>) {
+  constructor(id: number, statement: Statement<T>, options: LiveQueryOptions<T>, query: LiveHandle<T>) {
     this.id = id;
     this.statement = statement;
     this.options = options;
     this.query = query;
-  }
-
-  get value(): T | undefined {
-    return this.state?.value;
   }
 
   saw(txids: readonly string[]): void {
@@ -441,74 +462,51 @@ class Subscription<T> {
       if (this.named.size > 1000) this.named.delete(this.named.values().next().value!);
     }
   }
-
 }
 
-/** The capture of one run: what it read and the snapshot it read it in. */
+/** One result: its rows as the server's text, and its columns. */
 interface Run {
   rows: (string | null)[][];
   fields: Field[];
-  snapshot: Snapshot;
-  relids: Set<number>;
 }
 
-/** In a run's transaction, the subscriber's role and settings, local to it; one statement, pipelined. */
-function asSubscriber(q: Query, sub: Subscription<any>): Promise<unknown> {
-  const as = sub.options.as;
-  const pairs = [...(as?.role !== undefined ? [["role", as.role]] : []), ...Object.entries(as?.settings ?? {})];
-  if (pairs.length === 0) return Promise.resolve();
-  return q("select set_config(n, v, true) from unnest($1::text[], $2::text[]) as s(n, v)", [encode(pairs.map((p) => p[0])), encode(pairs.map((p) => p[1]))]);
+/** An LSN, 64 bits, as Postgres prints it: two hexadecimal halves. */
+function formatLsn(lsn: bigint): string {
+  return `${(lsn >> 32n).toString(16).toUpperCase()}/${(lsn & 0xffffffffn).toString(16).toUpperCase()}`;
 }
 
-/** One statement on a connection: its text, its parameters as text, whether to name it there. */
-type Query = (text: string, params?: readonly (string | null)[]) => Promise<Result>;
+function parseLsn(text: string): bigint {
+  const [hi, lo] = text.split("/");
+  return (BigInt(`0x${hi}`) << 32n) | BigInt(`0x${lo}`);
+}
 
-/** Recent commits kept for the runs to check: more than any run's window of commits not yet visible. */
-const LOG_SIZE = 10_000;
+const NOT_INSTALLED = "Live queries need the kyber extension, which this database does not have: install it on the server, add it to the server's preloaded libraries (shared_preload_libraries = 'kyber', and a restart), then CREATE EXTENSION kyber.";
+const NOT_PRELOADED = "Live queries need the kyber extension preloaded, which it is not on this server: shared_preload_libraries = 'kyber', and a restart. CREATE EXTENSION kyber is done.";
+
 export class LiveManager {
   readonly #link: Link;
-  readonly #max: number;
-  readonly #types: Types;
-  readonly #settings: LiveSettings;
-  #feed: Feed | undefined;
-  #starting: Promise<Feed> | undefined;
+  /** Where live queries go when not where everything else does: a standby. */
+  readonly #elsewhere: Link | undefined;
   #subs = new Map<number, Subscription<any>>();
   #nextId = 1;
-  /** Commits read while a rerun was running, for that rerun to check when it ends. */
-  #log: { seq: number; commit: Commit }[] = [];
-  #seq = 0;
-  #running = 0;
-  #queue: Subscription<any>[] = [];
-  #ended = false;
-  /** Who waits for the next sign of progress: a delivery, a rerun's end, the stream moving on. */
+  /** Who waits for the next sign of progress: a delivery, or a result applied. */
   #waiters = new Set<() => void>();
-  #requested = 0;
+  #starting: Promise<Server> | undefined;
+  #server: Server | undefined;
 
-  constructor(link: Link, max: number, types: Types, settings: LiveSettings) {
+  constructor(link: Link, elsewhere?: Link) {
     this.#link = link;
-    this.#max = max;
-    this.#types = types;
-    this.#settings = settings;
+    this.#elsewhere = elsewhere;
   }
 
   /** One statement on the shared pool. */
-  #query: Query = (text, params = []) => execute(this.#link.sql, this.#link.text, text, params, true);
-
-  /** A connection of the pool's for this caller alone, until `release`, and a way to run statements on it. */
-  async #reserve(): Promise<{ query: Query; handle: PgHandle; release(): void }> {
-    const h = await this.#link.sql.reserve();
-    return { query: (text, params = []) => execute(h, this.#link.text, text, params), handle: h, release: () => h.release() };
-  }
-
-  /** Learns the types a statement's decode needs, through `h`, when it needs any. */
-  async #learn(sub: Subscription<any>, fields: Field[], h: PgHandle): Promise<void> {
-    const learning = sub.statement.learn?.(fields, h, false);
-    if (learning) await learning;
+  #query(text: string, params: readonly (string | null)[] = []): Promise<Result> {
+    return execute(this.#link.sql, this.#link.text, text, params, true);
   }
 
   /** A live query of `statement`, once its first result is in. */
   subscribe<T>(statement: Statement<T>, options: WatchOptions<T>): Promise<LiveQuery<T>> {
-    return new LiveQuery(this, statement, options).ready;
+    return new LiveHandle(this, statement, options).ready;
   }
 
   /** Ends a live query with an error. */
@@ -539,36 +537,25 @@ export class LiveManager {
   /**
    * Resolves once a subscription's result reflects every transaction committed before the call.
    * The target is kyber.position(), past the commit of every transaction visible now and flushed
-   * (an asynchronous commit is visible before its record is flushed); inside the server, the
-   * worker says when every result of every commit before it is written, and in the client, the
-   * stream says how far it decoded and the subscription then has no rerun left. A subscription
-   * being made again after its worker restarted has not caught up until its new result arrives.
+   * (an asynchronous commit is visible before its record is flushed); the worker says when every
+   * result of every commit before it is written. A subscription being made again after its worker
+   * restarted has not caught up until its new result arrives.
    */
   async sync(sub: Subscription<any>, timeout: number): Promise<void> {
     const deadline = Date.now() + timeout;
     const target = parseLsn((await this.#query("select kyber.position()::text")).rows[0]![0]!);
-    const mode = await this.#mode();
+    const server = await this.#start();
+    let reached = false;
     for (;;) {
       if (sub.error !== undefined) throw sub.error;
       if (sub.closed) throw new LiveError("The live query closed before it caught up");
       const left = deadline - Date.now();
-      if (mode === "server") {
-        const current = sub.started && !sub.resync;
-        if (current && this.#server!.processed >= target) return;
-        if (left <= 0) throw new LiveError(`The live query did not catch up within ${timeout} ms`);
-        if (current) await this.#server!.wait(target, Math.min(left, 5000));
-        else await this.#progress(Math.min(left, 50));
-        continue;
-      }
-      const feed = this.#feed;
-      if (feed && feed.position >= target && sub.started && !sub.dirty && !sub.running) return;
+      const current = sub.started && !sub.resync;
+      if (current && reached) return;
       if (left <= 0) throw new LiveError(`The live query did not catch up within ${timeout} ms`);
-      // A keepalive says how far the stream decoded; ask for one, at most every 10 ms.
-      if (feed && feed.position < target && Date.now() - this.#requested >= 10) {
-        this.#requested = Date.now();
-        feed.requestPosition();
-      }
-      await this.#progress(Math.min(left, 10));
+      // The worker is asked every time, though it may have said it passed the target: it knows of a catalog change only from a queue of messages, sent after the commit it decoded.
+      if (current) reached = await server.wait(target, Math.min(left, 5000));
+      else await this.#progress(Math.min(left, 50));
     }
   }
 
@@ -586,49 +573,40 @@ export class LiveManager {
     }
   }
 
-  open<T>(statement: Statement<T>, options: LiveQueryOptions<T>, query: LiveQuery<T>): Subscription<T> {
+  open<T>(statement: Statement<T>, options: LiveQueryOptions<T>, query: LiveHandle<T>): Subscription<T> {
     const sub = new Subscription(this.#nextId++, statement, options, query);
     this.#subs.set(sub.id, sub);
-    void this.#mode().then(
-      (mode) => (mode === "server" ? this.#server!.subscribe(sub) : this.#schedule(sub)),
+    void this.#start().then(
+      (server) => (sub.closed ? undefined : server.subscribe(sub)),
       (e) => this.#fail(sub, e),
     );
     return sub;
   }
 
-  #resolvedMode: Promise<"server" | "client"> | undefined;
-  #server: Server | undefined;
-
-  /**
-   * Where this client's live queries rerun: inside the server where kyber is preloaded, else in
-   * the client over a replication stream kyber's plugin filters. Without the extension, nowhere.
-   */
-  #mode(): Promise<"server" | "client"> {
-    this.#resolvedMode ??= (async () => {
-      const wanted = this.#settings.mode ?? "auto";
-      const installed = (await this.#query("select 1 from pg_extension where extname = 'kyber'")).rows.length > 0;
-      if (!installed)
-        throw new LiveError(
-          "Live queries need the kyber extension, which this database does not have: install it on the server, then CREATE EXTENSION kyber. Preloaded too (shared_preload_libraries = 'kyber'), it reruns them inside Postgres.",
-        );
-      const preloaded = wanted !== "client" && (await this.#query("select kyber.server()")).rows[0]![0] !== null;
-      if (wanted === "server" && !preloaded)
-        throw new LiveError("Live queries inside the server need the kyber extension preloaded: shared_preload_libraries = 'kyber', and a restart");
-      const mode = preloaded ? "server" : "client";
-      if (mode === "server")
-        this.#server = new Server(
-          this.#link,
-          (sub, e) => this.#fail(sub, e),
-          (sub, run, txids, resynced) => this.#serverDeliver(sub, run, txids, resynced),
-          () => this.#wake(),
-        );
-      return mode;
+  /** This client's way to the worker, once the server is known to have one: without the extension, preloaded, a live query refuses to start. */
+  #start(): Promise<Server> {
+    this.#starting ??= (async () => {
+      const link = this.#elsewhere ?? this.#link;
+      const there = (text: string): Promise<Result> => execute(link.sql, link.text, text, [], true);
+      const installed = (await there("select 1 from pg_extension where extname = 'kyber'")).rows.length > 0;
+      if (!installed) throw new LiveError(NOT_INSTALLED);
+      const [server, walLevel, version] = (await there("select kyber.server(), current_setting('wal_level'), current_setting('server_version_num')::int")).rows[0]!;
+      if (server === null) throw new LiveError(NOT_PRELOADED);
+      // From Postgres 19, the worker's slot switches logical WAL on at replica, with no restart.
+      if (walLevel !== "logical" && !(walLevel === "replica" && Number(version) >= 190000)) throw new LiveError(`Live queries need wal_level = logical, and this server has wal_level = ${walLevel}: set it, and restart.`);
+      return (this.#server = new Server(
+        link,
+        (sub, e) => this.#fail(sub, e),
+        (sub, run, txids, resynced) => this.#receive(sub, run, txids, resynced),
+        () => this.#wake(),
+        this.#elsewhere ? () => this.#query("select kyber.log_standby_snapshot()") : undefined,
+      ));
     })();
-    this.#resolvedMode.catch(() => (this.#resolvedMode = undefined));
-    return this.#resolvedMode;
+    this.#starting.catch(() => (this.#starting = undefined));
+    return this.#starting;
   }
 
-  #serverDeliver(sub: Subscription<any>, run: Run, txids: string[], resynced: boolean): void {
+  #receive(sub: Subscription<any>, run: Run, txids: string[], resynced: boolean): void {
     if (sub.closed) return;
     try {
       this.#deliver(sub, run, txids, resynced);
@@ -644,108 +622,9 @@ export class LiveManager {
     sub.closed = true;
     sub.status = "closed";
     this.#subs.delete(sub.id);
-    if (this.#server) {
-      await this.#server.unsubscribe(sub);
-      if (this.#subs.size === 0) await this.#server.stop();
-      return;
-    }
-    await this.#unwatch(sub);
-    if (this.#subs.size === 0 && this.#feed) {
-      // The last live query is gone: drop the stream, and its slot with it.
-      const f = this.#feed;
-      this.#feed = undefined;
-      this.#starting = undefined;
-      await f.stop();
-    }
-  }
-
-  /** Withdraws a query's read set from the stream: a closed or failed query reaches nothing. */
-  async #unwatch(sub: Subscription<any>): Promise<void> {
-    const feed = this.#feed;
-    if (!feed || sub.running) return; // a running query is withdrawn when its run ends
-    await this.#query("select kyber.unwatch($1, $2)", [feed.slot, String(sub.id)]).catch(() => {});
-  }
-
-  /** The replication stream, started on first use. */
-  async #ensureFeed(): Promise<Feed> {
-    if (this.#feed) return this.#feed;
-    this.#starting ??= (async () => {
-      if ((await this.#mode()) === "server") throw new LiveError("Live queries inside the server open no replication stream");
-      const url = this.#settings.url;
-      const open = (params: Record<string, string>): PgClient => (url ? single(resolve(url, {}), params) : this.#link.open(params));
-      const feed = new Feed(open, {
-        commit: (c) => this.#onCommit(feed, c),
-        progress: () => this.#wake(),
-        lost: (e) => this.#onLost(feed, e),
-        refused: (id, reason) => {
-          const sub = this.#subs.get(id);
-          if (sub) this.#fail(sub, new LiveError(`kyber refused the live query's read set: ${reason}`));
-        },
-      });
-      try {
-        await feed.start();
-      } catch (e) {
-        const hint = (e as { hint?: string }).hint;
-        if (/output_plugin_libraries/.test(`${(e as Error).message} ${(e as { detail?: string }).detail ?? ""}`))
-          throw new LiveError(
-            `The server does not let replication connections load kyber's output plugin. As a superuser: ALTER SYSTEM SET output_plugin_libraries = 'pgoutput', 'test_decoding', 'kyber'; SELECT pg_reload_conf(); (keeping any other library already listed)`,
-            { cause: e },
-          );
-        throw hint ? new LiveError(`${(e as Error).message} (${hint})`, { cause: e }) : e;
-      }
-      // From here every way out but the last stops the stream, so that no replication connection,
-      // and no slot, outlives the start: the client may end, or its last live query close, while it starts.
-      try {
-        if (this.#ended) throw new LiveError("The client ended");
-        // kyber takes read sets only from the stream's own role.
-        const queries = (await this.#query("select current_user")).rows[0]![0];
-        if (queries !== feed.role)
-          throw new LiveError(
-            `kyber registers a live query's read set on the replication stream only from the stream's own role: the stream signs in as "${feed.role}" and the queries as "${queries}". Use one role for both.`,
-          );
-        if (this.#ended) throw new LiveError("The client ended");
-        if (this.#subs.size === 0) throw new LiveError("Every live query closed while the stream was starting");
-      } catch (e) {
-        await feed.stop();
-        throw e;
-      }
-      this.#feed = feed;
-      return feed;
-    })();
-    try {
-      return await this.#starting;
-    } catch (e) {
-      this.#starting = undefined;
-      throw e;
-    }
-  }
-
-  #onCommit(feed: Feed, commit: Commit): void {
-    if (feed !== this.#feed) return;
-    if (this.#subs.size === 0) return;
-    // Every recent commit is kept: one in the stream before a run can still be invisible to the
-    // run's snapshot (its backend leaves the proc array after its commit record), and the run's
-    // new read set may reach it.
-    this.#log.push({ seq: ++this.#seq, commit });
-    if (this.#log.length > LOG_SIZE) this.#log.splice(0, this.#log.length - LOG_SIZE);
-    for (const sub of this.#subs.values()) {
-      if (sub.running || !sub.snapshot) continue;
-      this.#consider(sub, commit, sub.snapshot);
-    }
-  }
-
-  /** Whether a commit reaches a query, by what its last run read. */
-  #reaches(sub: Subscription<any>, commit: Commit): boolean {
-    return commit.subs.includes(sub.id);
-  }
-
-  /** A commit that reaches a query and that its snapshot does not show makes it dirty. */
-  #consider(sub: Subscription<any>, commit: Commit, snapshot: Snapshot): void {
-    if (!this.#reaches(sub, commit)) return;
-    const xid = widen(commit.xid, snapshot.xmax);
-    if (visible(snapshot, xid)) return;
-    sub.pending.add(xid);
-    this.#schedule(sub);
+    if (!this.#server) return;
+    await this.#server.unsubscribe(sub);
+    if (this.#subs.size === 0) await this.#server.stop();
   }
 
   #fail(sub: Subscription<any>, e: unknown): void {
@@ -755,144 +634,15 @@ export class LiveManager {
     this.#wake();
     this.#subs.delete(sub.id);
     sub.query.fail(e);
-    if (this.#server) void this.#server.unsubscribe(sub);
-    else void this.#unwatch(sub);
-  }
-
-  /** Streams lost in a row with nothing delivered between: past a few, the cause is not passing. */
-  #losses = 0;
-
-  #onLost(feed: Feed, e: Error): void {
-    if (feed !== this.#feed) return;
-    this.#feed = undefined;
-    this.#starting = undefined;
-    if (this.#ended) return;
-    if (++this.#losses > 5) {
-      for (const sub of [...this.#subs.values()]) this.#fail(sub, new LiveError(`The replication stream keeps failing: ${e.message}`, { cause: e }));
-      return;
-    }
-    // Every query is read again on a new stream, after a pause that grows with each loss: nothing
-    // is missed, and what did not change produces no event.
-    const pause = Math.min(5000, 100 * 2 ** this.#losses);
-    for (const sub of this.#subs.values()) {
-      sub.resync = true;
-      sub.snapshot = undefined;
-      sub.dirty = true;
-    }
-    setTimeout(() => {
-      for (const sub of this.#subs.values()) this.#schedule(sub);
-    }, pause).unref();
-  }
-
-  #schedule(sub: Subscription<any>): void {
-    sub.dirty = true;
-    if (sub.running || this.#queue.includes(sub)) return;
-    this.#queue.push(sub);
-    // A burst of commits makes one rerun: the queue drains after the current turn.
-    setImmediate(() => this.#drain());
-  }
-
-  #drain(): void {
-    while (this.#running < Math.max(1, this.#max - 1) && this.#queue.length) {
-      const sub = this.#queue.shift()!;
-      if (sub.closed || sub.running) continue;
-      this.#running++;
-      void this.#rerun(sub).finally(() => {
-        this.#running--;
-        if (sub.dirty && !sub.closed) this.#schedule(sub);
-        if (sub.closed) void this.#unwatch(sub);
-        this.#wake();
-        this.#drain();
-      });
-    }
-  }
-
-
-  async #rerun<T>(sub: Subscription<T>): Promise<void> {
-    sub.running = true;
-    sub.dirty = false;
-    sub.since = this.#seq + 1;
-    const covered = new Set(sub.pending);
-    sub.pending.clear();
-    let run: Run;
-    let feed: Feed;
-    try {
-      feed = await this.#ensureFeed();
-      const c = await this.#reserve();
-      try {
-        if (sub.awaiting.size) await this.#awaitVisible(c.query, sub.awaiting);
-        run = await this.#capture(c.query, feed, sub);
-        await this.#learn(sub, run.fields, c.handle);
-      } finally {
-        c.release();
-      }
-    } catch (e) {
-      sub.running = false;
-      if (sub.closed) return;
-      // A stream that was lost is not this query's failure: it runs again on the next one.
-      if (!this.#feed && !this.#ended && sub.resync) {
-        sub.dirty = true;
-        await new Promise((r) => setTimeout(r, 200));
-        return;
-      }
-      this.#fail(sub, e);
-      return;
-    }
-    sub.running = false;
-    sub.runs++;
-    if (sub.closed) return;
-    if (feed !== this.#feed) {
-      // The stream was replaced while this ran: its read set is registered on the old one.
-      sub.dirty = true;
-      for (const x of covered) sub.pending.add(x);
-      return;
-    }
-
-    // Recent commits that reach it by what it read just now: those its snapshot shows are in this
-    // result (the ones read while it ran are this batch's); the others make it dirty again.
-    const before = sub.relids;
-    sub.relids = run.relids;
-    sub.snapshot = run.snapshot;
-    sub.awaiting.clear();
-    for (const { seq, commit } of this.#log) {
-      if (!this.#reaches(sub, commit)) continue;
-      const xid = widen(commit.xid, run.snapshot.xmax);
-      if (visible(run.snapshot, xid)) {
-        if (seq >= sub.since) covered.add(xid);
-      } else {
-        sub.pending.add(xid);
-        sub.awaiting.add(xid);
-        sub.dirty = true;
-      }
-    }
-    // A table the old read set did not name was not watched until the new read set was
-    // registered: read again to be sure no commit to it slipped between.
-    if (sub.started) for (const r of run.relids) if (!before.has(r)) sub.dirty = true;
-    // A commit the stream reported before its backend left the proc array: not in this snapshot
-    // yet, so the next run waits until it is.
-    for (const x of [...covered])
-      if (!visible(run.snapshot, x)) {
-        covered.delete(x);
-        sub.pending.add(x);
-        sub.awaiting.add(x);
-        sub.dirty = true;
-      }
-
-    try {
-      this.#deliver(sub, run, [...covered].map(String), sub.resync);
-    } catch (e) {
-      this.#fail(sub, e);
-      return;
-    }
-    sub.resync = false;
-    sub.status = "live";
-    this.#losses = 0;
+    void this.#server?.unsubscribe(sub);
   }
 
   #deliver<T>(sub: Subscription<T>, run: Run, txids: string[], resynced: boolean): void {
     sub.saw(txids);
     const value = sub.statement.decode(run.rows, run.fields);
-    const sigs = run.rows.map((r) => JSON.stringify(r));
+    // Each row's signature names the columns too: the same text under a column retyped or renamed is another value.
+    const shape = JSON.stringify(run.fields.map((f) => [f.name, f.type]));
+    const sigs = run.rows.map((r) => shape + JSON.stringify(r));
     const list = Array.isArray(value);
     // A row's identity: the caller's key, else the query's own (a Standard Query's `key`, read from
     // those columns' text as the server wrote it), else the row's whole content.
@@ -945,76 +695,20 @@ export class LiveManager {
     sub.query.deliver({ events, value, txids, resynced });
   }
 
-  /** Waits until committed transactions are visible to a new snapshot, for a while at most. */
-  async #awaitVisible(q: Query, xids: Set<bigint>): Promise<void> {
-    const list = `{${[...xids].join(",")}}`;
-    const deadline = Date.now() + 2000;
-    for (let wait = 1; Date.now() < deadline; wait = Math.min(wait * 2, 50)) {
-      const r = await q("select bool_and(pg_visible_in_snapshot(x, pg_current_snapshot()) or pg_xact_status(x) = 'aborted') from unnest($1::xid8[]) x", [list]);
-      if (r.rows[0]![0] === "t") return;
-      await new Promise((resolve) => setTimeout(resolve, wait));
-    }
-  }
-
-  /**
-   * One run, pipelined in one round trip. Before the snapshot, the
-   * query is watched provisionally (the tables it read last time, or every table the first time);
-   * then the observer captures what this run reads, and capture_end registers it in its place.
-   */
-  async #capture<T>(q: Query, feed: Feed, sub: Subscription<T>): Promise<Run> {
-    const s = sub.statement;
-    // The read set text kyber's plugin reads (extension/src/kyber.h): every table the first time,
-    // then each table the last run read, whole.
-    const provisional = sub.started && sub.relids.size ? [...sub.relids].map((r) => `R ${r} C\n`).join("") : "A\n";
-    const watch = q("select kyber.watch($1, $2, $3)", [feed.slot, String(sub.id), provisional]);
-    const begin = q("begin isolation level repeatable read read only");
-    const as = asSubscriber(q, sub);
-    const head = q("select pg_current_snapshot()::text, kyber.capture_begin()");
-    // Unnamed, as every statement is, so that every run is planned for its own values.
-    const body = q(s.text, s.params);
-    const tail = q("select kyber.capture_end($1, $2)", [feed.slot, String(sub.id)]);
-    // A transaction a statement failed in answers COMMIT with ROLLBACK: either way it has ended.
-    const end = q("commit");
-    let failed: unknown;
-    const settle = async <R>(p: Promise<R>) => p.catch((e) => ((failed ??= e), undefined));
-    const [, , , h, b, t] = await Promise.all([settle(watch), settle(begin), settle(as), settle(head), settle(body), settle(tail), settle(end)]);
-    if (failed !== undefined) {
-      await q("select kyber.capture_reset()").catch(() => {});
-      // The run is read-only: a write the statement tried, in a function's body or through nextval(), is refused.
-      if (failed instanceof PostgresError && failed.code === "25006") throw new LiveError(`A live query cannot write: ${failed.message}`, { cause: failed });
-      throw failed;
-    }
-    const capture = JSON.parse(t!.rows[0]![0]!) as { relations: { oid: number; name: string }[]; refused?: string };
-    if (capture.refused) throw new LiveError(capture.refused);
-    return {
-      rows: b!.rows,
-      fields: b!.fields,
-      snapshot: parseSnapshot(h!.rows[0]![0]!),
-      relids: new Set(capture.relations.map((r) => r.oid)),
-    };
-  }
-
   async end(): Promise<void> {
-    this.#ended = true;
     for (const sub of this.#subs.values()) {
       sub.closed = true;
+      sub.status = "closed";
       sub.query.fail(new LiveError("The client ended"));
     }
     this.#subs.clear();
-    const f = this.#feed;
-    const starting = this.#starting;
-    this.#feed = undefined;
-    this.#starting = undefined;
-    await f?.stop();
-    // A stream still starting stops itself once it sees the client ended; wait for that.
-    await starting?.then((feed) => feed.stop(), () => {});
     await this.#server?.stop();
   }
 }
 
 // ---------------------------------------------------------------------------------------------
 
-/** A subscription's result inside the server, as this client rebuilt it from the worker's bodies. */
+/** A subscription's result, as this client rebuilt it from the worker's bodies. */
 interface Held {
   rows: (string | null)[][];
   fields: Field[];
@@ -1025,15 +719,19 @@ interface Held {
 }
 
 /**
- * Faults for the tests to inject: `body` sees each body for a subscription inside the server before
+ * Faults for the tests to inject: `body` sees each body for a subscription before
  * it is applied, and may return it altered, or null to lose it. Never set outside the tests.
  */
-export const faults: { body?: ((sub: number, body: Record<string, unknown>) => Record<string, unknown> | null) | undefined } = {};
+export const faults: {
+  body?: ((sub: number, body: Record<string, unknown>) => Record<string, unknown> | null) | undefined;
+  /** Awaited before the listener's each kyber.next: a client that stops reading. */
+  listen?: (() => Promise<void>) | undefined;
+} = {};
 
 /**
- * Live queries rerun inside the server, by kyber's worker (shared_preload_libraries): each is one
- * kyber.subscribe(), and one connection of its own waits in kyber.next() for every result's edits,
- * which are applied to the rows the client holds. The client opens no replication stream.
+ * Live queries, rerun inside the server by kyber's worker: each is one kyber.subscribe(), and one
+ * connection of its own waits in kyber.next() for every result's edits, which are applied to the
+ * rows the client holds.
  */
 class Server {
   readonly #link: Link;
@@ -1051,34 +749,38 @@ class Server {
   #listening: Promise<void> | undefined;
   #conn: PgClient | undefined;
   #stopped = false;
-  #processed = 0n;
   /** The results being applied, in the order they were read. */
   #applying: Promise<void> = Promise.resolve();
   /** The kyber.subscribe calls whose reply has not been read yet. */
   readonly #making = new Set<Promise<void>>();
+  /** On a standby: asks the primary to log what a new worker's slot waits for. */
+  readonly #nudge: (() => Promise<unknown>) | undefined;
+  #nudging = false;
+  /** How long a first subscription on a standby keeps trying. */
+  #makingUntil: number | undefined;
+  /** Whether the worker of this epoch has answered: from then on its slot is ready. */
+  #heard = false;
 
   constructor(
     link: Link,
     fail: (sub: Subscription<any>, e: unknown) => void,
     deliver: (sub: Subscription<any>, run: Run, txids: string[], resynced: boolean) => void,
     wake: () => void,
+    nudge?: () => Promise<unknown>,
   ) {
     this.#link = link;
+    this.#nudge = nudge;
     this.#fail = fail;
     this.#deliver = deliver;
     this.#wake = wake;
   }
 
-  /** How far the worker had gotten when this client last asked: every result before it is applied. */
-  get processed(): bigint {
-    return this.#processed;
-  }
-
   /**
    * Waits in kyber.next, on a connection of the pool's, until the worker passes `target` or `ms`
    * pass, applying the results it returns. The listener may read the same rows; each is applied once.
+   * Returns whether it passed.
    */
-  async wait(target: bigint, ms: number): Promise<void> {
+  async wait(target: bigint, ms: number): Promise<boolean> {
     const h = await this.#link.sql.reserve();
     try {
       const r = await execute(h, this.#link.text, "select seq::text, sub::text, body from kyber.next($1, $2, $3, $4, $5::pg_lsn)", [
@@ -1088,7 +790,15 @@ class Server {
         this.#epoch,
         formatLsn(target),
       ]);
-      await this.#apply(r.rows as [string, string, string][], h);
+      const rows = r.rows as [string, string, string][];
+      await this.#apply(rows, h);
+      const last = rows[rows.length - 1];
+      return last !== undefined && last[1] === "-1" && parseLsn((JSON.parse(last[2]) as { processed: string }).processed) >= target;
+    } catch (e) {
+      // Recovery cancelled the wait, or the server restarted: the caller looks again, within its own deadline.
+      if (!transient(e)) throw e;
+      await new Promise((r) => setTimeout(r, 50).unref());
+      return false;
     } finally {
       h.release();
     }
@@ -1110,6 +820,10 @@ class Server {
         await Promise.race([Promise.allSettled([...this.#making]), new Promise((r) => setTimeout(r, MAKING_WAIT_MS).unref())]);
       }
       const bodies = rows.map(([seq, id, body]) => [seq, id, JSON.parse(body) as Record<string, unknown>] as const);
+      if (rows.some(([, id]) => id !== "0" && id !== "-1")) {
+        this.#heard = true;
+        this.#makingUntil = undefined;
+      }
       for (const [, id, body] of bodies) {
         const sub = this.#byId.get(id);
         if (!sub || !Array.isArray(body.cols)) continue;
@@ -1121,11 +835,7 @@ class Server {
         }
       }
       for (const [seq, id, original] of bodies) {
-        if (id === "-1") {
-          const at = parseLsn((original as { processed: string }).processed);
-          if (at > this.#processed) this.#processed = at;
-          continue;
-        }
+        if (id === "-1") continue;
         if (id !== "0" && BigInt(seq) <= BigInt(this.#after)) continue;
         // The tests' faults: a body lost or altered on its way.
         const body = id !== "0" && faults.body ? faults.body(Number(id), original) : original;
@@ -1151,8 +861,25 @@ class Server {
     }
   }
 
+  /**
+   * A worker starting on a standby makes a logical slot, which is ready at the next record of the
+   * primary's running transactions, and a quiet primary logs none. A standby cannot ask, so this
+   * client does, on its connection to the primary, until the worker first answers.
+   */
+  async #nudgePrimary(): Promise<void> {
+    if (!this.#nudge || this.#nudging) return;
+    this.#nudging = true;
+    const deadline = Date.now() + NUDGE_MS;
+    while (!this.#heard && !this.#stopped && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, NUDGE_EVERY_MS).unref());
+      if (!this.#heard) await this.#nudge().catch(() => {});
+    }
+    this.#nudging = false;
+  }
+
   async #subscribe(sub: Subscription<any>): Promise<void> {
     this.#stopped = false;
+    void this.#nudgePrimary();
     try {
       // The worker reads timestamps in this client's zone, so their text is what a query here returns.
       const settings = ["TimeZone", this.#link.sql.parameters.TimeZone ?? "UTC", ...Object.entries(sub.options.as?.settings ?? {}).flat()];
@@ -1172,23 +899,30 @@ class Server {
       this.#adopt(epoch);
       this.#byId.set(id, sub);
       this.#ids.set(sub, id);
+      // Closed while it was being made: nothing else would end it.
+      if (sub.closed) return this.unsubscribe(sub);
       this.#listening ??= this.#listen();
     } catch (e) {
+      // The server restarted, or on a standby recovery cancelled the statement, and it can simply be made again: a live query it has served goes on waiting, as its listener does; a new one on a standby waits a while for it.
+      if (transient(e) && !sub.closed && (sub.resync || (this.#nudge && Date.now() < (this.#makingUntil ??= Date.now() + NUDGE_MS)))) {
+        await new Promise((r) => setTimeout(r, 200).unref());
+        return this.#subscribe(sub);
+      }
       this.#fail(sub, e);
     }
   }
 
   /**
-   * Takes the worker's epoch. Under a new one, the worker restarted: its outbox was emptied and its
-   * seq numbers began again, so this client reads from the beginning, and every query it made with
+   * Takes the worker's epoch. Under a new one, the worker restarted: what it had queued is gone,
+   * so this client reads from the beginning, and every query it made with
    * the old worker is made again (the first subscription of all has none to make again).
    */
   #adopt(epoch: string): void {
     if (epoch === this.#epoch) return;
     const again = this.#epoch !== "0" ? [...this.#ids.keys()] : [];
     this.#epoch = epoch;
+    this.#heard = false;
     this.#after = "0";
-    this.#processed = 0n;
     this.#byId.clear();
     this.#ids.clear();
     for (const sub of again) {
@@ -1199,14 +933,16 @@ class Server {
 
   /**
    * This client's channel had lost its lease: it was silent for longer than a lease lasts (a
-   * process paused, a starved event loop), and the worker drops every subscription on it. Each is
-   * dropped for certain, in case the worker had not yet, then made again, its result read anew.
+   * process paused, a starved event loop) or fell behind by more than a channel may hold, and the
+   * worker drops every subscription on it. Each is dropped for certain, in case the worker had not
+   * yet, then made again, its result read anew. A subscription being made may have joined the lease
+   * that was lost, so those are waited for first, and made again with the rest.
    */
-  #renew(): void {
+  async #renew(): Promise<void> {
+    await Promise.allSettled([...this.#making]);
     const held = [...this.#ids];
     this.#byId.clear();
     this.#ids.clear();
-    this.#processed = 0n;
     for (const [sub, id] of held) {
       sub.resync = true;
       void execute(this.#link.sql, this.#link.text, "select kyber.unsubscribe($1)", [id])
@@ -1227,6 +963,7 @@ class Server {
   async #listen(): Promise<void> {
     while (!this.#stopped) {
       try {
+        await faults.listen?.();
         // A client of one connection, which postgres.js opens again after one is lost.
         const conn = (this.#conn ??= this.#link.open({ application_name: "kybersql live" }));
         const r = await execute(conn, this.#link.text, "select seq::text, sub::text, body from kyber.next($1, $2, $3, $4)", [this.channel, this.#after, "5000", this.#epoch]);
@@ -1242,7 +979,19 @@ class Server {
   #receive(seq: string, id: string, body: Record<string, unknown>): void {
     if (BigInt(seq) > BigInt(this.#after)) this.#after = seq;
     if (id === "0") {
-      if (body.expired === true) return this.#renew();
+      if (body.expired === true) {
+        void this.#renew();
+        return;
+      }
+      if (body.waiting) return this.#waiting(body.waiting as LiveWait);
+      // The worker could not make its slot, and another would only say the same.
+      if (typeof body.failed === "string") {
+        const held = [...this.#ids.keys()];
+        this.#byId.clear();
+        this.#ids.clear();
+        for (const sub of held) this.#fail(sub, new LiveError(`kyber's worker could not start: ${body.failed}`));
+        return;
+      }
       // The worker restarted, or none runs: every query is made again.
       this.#adopt(String(body.epoch ?? "0"));
       return;
@@ -1289,7 +1038,27 @@ class Server {
     this.#rows.set(sub, held);
     const resynced = sub.resync;
     sub.resync = false;
-    this.#deliver(sub, { rows: held.rows, fields: held.fields, snapshot: { xmin: 0n, xmax: 0n, xip: new Set() }, relids: new Set() }, txids, resynced);
+    this.#deliver(sub, { rows: held.rows, fields: held.fields }, txids, resynced);
+  }
+
+  /** Says what the subscriptions still without a first result wait for: to their handlers, else as a warning. */
+  #waiting(wait: LiveWait): void {
+    let told = false;
+    for (const sub of this.#ids.keys()) {
+      if (!sub.options.onWaiting) continue;
+      sub.options.onWaiting(wait);
+      told = true;
+    }
+    if (told || this.#ids.size === 0) return;
+    const who = wait.blockers.map((b) => (b.prepared ? "a prepared transaction" : `session ${b.pid}${b.application_name ? ` (${b.application_name})` : ""}, its transaction open ${Math.round(b.xact_seconds ?? 0)} s`)).join("; ");
+    process.emitWarning(
+      wait.for === "logical_wal"
+        ? `A live query has waited ${Math.round(wait.seconds)} s for every Postgres process to start writing logical WAL${who ? `; a backend blocked writing to its client holds that up: ${who}` : ""}.`
+        : wait.for === "primary"
+          ? `A live query has waited ${Math.round(wait.seconds)} s for the standby's slot, which waits for the primary to log its running transactions, as it does after a write.`
+          : `A live query has waited ${Math.round(wait.seconds)} s for its worker's slot, which waits for the transactions running now to end${who ? `: ${who}` : ""}.`,
+      "KyberWarning",
+    );
   }
 
   /**

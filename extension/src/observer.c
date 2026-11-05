@@ -1,7 +1,7 @@
 /*
  * The observer: what a live query read, recorded as it runs.
  *
- * Between kyber.capture_begin() and kyber.capture_end(), every plan this backend starts is walked.
+ * Between kyber_capture_begin() and kyber_capture_end(), which the worker calls around each rerun, every plan it starts is walked.
  * A scan of a table records a dependency on it:
  *
  * - an index scan or a bitmap heap scan records the range its scan keys covered, each time its
@@ -33,12 +33,15 @@
 #include "access/transam.h"
 #include "access/xact.h"
 #include "catalog/catalog.h"
+#include "catalog/namespace.h"
 #include "catalog/pg_class.h"
+#include "catalog/pg_language.h"
 #include "catalog/pg_namespace.h"
 #include "catalog/pg_proc.h"
 #include "catalog/pg_type.h"
 #include "executor/executor.h"
 #include "lib/stringinfo.h"
+#include "mb/pg_wchar.h"
 #include "nodes/execnodes.h"
 #include "nodes/nodeFuncs.h"
 #include "nodes/primnodes.h"
@@ -55,7 +58,6 @@
 #include "utils/relcache.h"
 #include "utils/snapmgr.h"
 #include "utils/syscache.h"
-#include "utils/uuid.h"
 
 #include "kyber.h"
 
@@ -133,6 +135,7 @@ typedef struct EstateHooks
 
 static ExecutorStart_hook_type prev_ExecutorStart = NULL;
 
+bool		kyber_capture_in_server = false;
 static bool capturing = false;
 static uint64 generation = 0;
 static MemoryContext cap_cxt = NULL;
@@ -140,6 +143,7 @@ static MemoryContext cap_run_cxt = NULL;	/* what one run recorded: its ranges, k
 static List *cap_sources = NIL;	/* the key sources hooked: arrays that end at a NULL ps */
 static List *cap_rels = NIL;
 static List *cap_depends = NIL;	/* every relation the plans depended on */
+static List *cap_watches = NIL;	/* catalog entries they depended on: a cache's id, then a hash value, in turn */
 static char *cap_refused = NULL;
 static StringInfo key_buf = NULL;
 
@@ -170,6 +174,8 @@ typedef struct PlanVerdict
 } PlanVerdict;
 
 static HTAB *plan_verdicts = NULL;
+
+static void refuse(const char *fmt,...) pg_attribute_printf(1, 2);
 
 static void
 refuse(const char *fmt,...)
@@ -238,9 +244,20 @@ binary_io(Oid type, Oid *send)
 static char *
 binary_hex(Oid send, Datum value)
 {
-	bytea	   *b = OidSendFunctionCall(send, value);
-	size_t		len = VARSIZE(b) - VARHDRSZ;
-	char	   *hex = palloc(len * 2 + 1);
+	/* In the worker, in the server's encoding, which the plugin compares in, whatever a function's SET clause says. */
+	int			encoding = pg_get_client_encoding();
+	bool		convert = kyber_capture_in_server && encoding != GetDatabaseEncoding();
+	bytea	   *b;
+	size_t		len;
+	char	   *hex;
+
+	if (convert)
+		SetClientEncoding(GetDatabaseEncoding());
+	b = OidSendFunctionCall(send, value);
+	if (convert)
+		SetClientEncoding(encoding);
+	len = VARSIZE(b) - VARHDRSZ;
+	hex = palloc(len * 2 + 1);
 
 	hex[hex_encode(VARDATA(b), len, hex)] = '\0';
 	pfree(b);
@@ -251,53 +268,6 @@ void
 kyber_append_key_part(StringInfo key, const char *hex)
 {
 	appendStringInfo(key, "%zu:%s", strlen(hex), hex);
-}
-
-/* A value's part of a row key: as binary_hex and kyber_append_key_part make it, without a call of the send function for the integers and uuids most keys are. */
-void
-kyber_append_key_value(StringInfo key, Oid send, Datum value)
-{
-	unsigned char bytes[16];
-	char		part[3 + sizeof(bytes) * 2 + 1];
-	int			n;
-	int			at;
-	uint64		v;
-	int			i;
-
-	switch (send)
-	{
-		case F_INT2SEND:
-			n = 2;
-			v = (uint64) (uint16) DatumGetInt16(value);
-			break;
-		case F_INT4SEND:
-			n = 4;
-			v = (uint64) (uint32) DatumGetInt32(value);
-			break;
-		case F_INT8SEND:
-			n = 8;
-			v = (uint64) DatumGetInt64(value);
-			break;
-		case F_UUID_SEND:
-			n = 16;
-			v = 0;
-			memcpy(bytes, DatumGetUUIDP(value)->data, 16);
-			break;
-		default:
-			{
-				char	   *hex = binary_hex(send, value);
-
-				kyber_append_key_part(key, hex);
-				pfree(hex);
-				return;
-			}
-	}
-	if (n < 16)
-		for (i = 0; i < n; i++)
-			bytes[i] = (unsigned char) (v >> (8 * (n - 1 - i)));
-	at = snprintf(part, 4, "%d:", n * 2);
-	at += hex_encode((const char *) bytes, n, part + at);
-	appendBinaryStringInfo(key, part, at);
 }
 
 /* The dependency on a table, validated: a table the stream cannot report is refused. */
@@ -481,14 +451,6 @@ record_range(CapRel *rel, KeySource *src, Relation heap)
 	Range	   *range;
 
 	source_keys(src, &keys, &index, &ready);
-	if (!IsA(src->ps, IndexScanState) && ((BitmapIndexScanState *) src->ps)->biss_NumArrayKeys > 0)
-	{
-		/* An array key on an index that cannot search arrays itself is stepped through by the
-		 * executor, and the scan key holds only its last element. */
-		coarsen(rel);
-		return;
-	}
-
 	terms = palloc0(sizeof(Term) * Max(src->nkeys, 1));
 	for (i = 0; i < src->nkeys; i++)
 	{
@@ -595,13 +557,17 @@ record_key(CapRel *rel, TupleTableSlot *slot)
 	{
 		bool		isnull;
 		Datum		d = slot_getattr(slot, rel->keyatts[i], &isnull);
+		char	   *hex;
 
 		if (isnull)
 		{
 			coarsen(rel);
 			return;
 		}
-		kyber_append_key_value(key_buf, rel->keysend[i], d);
+		hex = binary_hex(rel->keysend[i], d);
+		kyber_append_key_part(key_buf, hex);
+		/* Every row a scan returns comes through here, in the capture's memory, however few its keys. */
+		pfree(hex);
 	}
 	if (key_buf->len >= KYBER_KEY_SIZE)
 	{
@@ -692,6 +658,22 @@ collect_bitmap_sources(PlanState *ps, List **out)
 	}
 }
 
+/*
+ * Whether the executor steps through an array key of these scans, on an index that cannot search
+ * arrays itself: the scan key holds only its last element, and no value at all for an array that is
+ * empty or NULL, so it says nothing of the range the scan read.
+ */
+static bool
+steps_array_keys(List *sources)
+{
+	ListCell   *lc;
+
+	foreach(lc, sources)
+		if (((BitmapIndexScanState *) lfirst(lc))->biss_NumArrayKeys > 0)
+			return true;
+	return false;
+}
+
 static void
 hook_node(PlanState *node, CapRel *rel, List *sources, EstateHooks *eh)
 {
@@ -753,7 +735,7 @@ instrument(PlanState *ps, void *context)
 				List	   *sources = NIL;
 
 				collect_bitmap_sources(outerPlanState(ps), &sources);
-				if (sources == NIL)
+				if (sources == NIL || steps_array_keys(sources))
 					coarsen(rel);
 				if (!rel->coarse)
 					hook_node(ps, rel, sources, eh);
@@ -792,6 +774,10 @@ load_clock_oids(void)
 		"nextval", "currval", "lastval", "setval", "txid_current", "pg_current_xact_id",
 		"txid_current_if_assigned", "pg_current_xact_id_if_assigned", "pg_sleep",
 		"pg_current_snapshot", "txid_current_snapshot", "pg_backend_pid",
+		/* What these read changes with no message any read set is on: a grant on a table the query does not read, a table not there yet. */
+		"has_table_privilege", "has_column_privilege", "has_any_column_privilege", "has_sequence_privilege", "has_database_privilege",
+		"has_type_privilege", "has_largeobject_privilege", "has_parameter_privilege", "has_server_privilege", "has_foreign_data_wrapper_privilege",
+		"has_tablespace_privilege", "to_regclass", "to_regtype", "to_regtypemod",
 	};
 	MemoryContext old = MemoryContextSwitchTo(TopMemoryContext);
 	int			i;
@@ -812,6 +798,32 @@ load_clock_oids(void)
 	}
 	MemoryContextSwitchTo(old);
 	clock_oids_ready = true;
+}
+
+/*
+ * Whether a function is one whose reads the observer cannot see: a volatile function in C, such as
+ * lo_get(), pg_relation_size() or dblink(), which reads tables, files or other servers with no plan,
+ * or a statistics function, which is only stable. A function in a procedural language is not: what
+ * it reads goes through the executor.
+ */
+static bool
+reads_unobserved(Oid fn)
+{
+	HeapTuple	tp = SearchSysCache1(PROCOID, ObjectIdGetDatum(fn));
+	bool		unobserved = false;
+
+	if (HeapTupleIsValid(tp))
+	{
+		Form_pg_proc p = (Form_pg_proc) GETSTRUCT(tp);
+
+		/* Kyber's own: each refuses a live query that calls it, saying so (refuse_in_worker in worker.c). */
+		if ((p->prolang == INTERNALlanguageId || p->prolang == ClanguageId) &&
+			strcmp(get_namespace_name(p->pronamespace), "kyber") != 0)
+			unobserved = p->provolatile == PROVOLATILE_VOLATILE ||
+				strncmp(NameStr(p->proname), "pg_stat_", strlen("pg_stat_")) == 0;
+		ReleaseSysCache(tp);
+	}
+	return unobserved;
 }
 
 /* Whether any function the plan's text names after this field is the database's own, or volatile. */
@@ -837,9 +849,8 @@ names_unsafe_function(const char *text, const char *field)
 }
 
 /*
- * Why a plan reads something no write changes, or NULL, and in *cannot_share whether its runs must
- * each have a subtransaction of their own. The plan's text is searched, so an expression anywhere in
- * it counts, a SQL function's inlined body included.
+ * Why a plan reads something no write changes, or NULL. The plan's text is searched, so an
+ * expression anywhere in it counts, a SQL function's inlined body included.
  */
 static char *
 plan_refusal(PlannedStmt *stmt, bool *cannot_share)
@@ -858,7 +869,8 @@ plan_refusal(PlannedStmt *stmt, bool *cannot_share)
 		strstr(text, "{COERCETODOMAIN") != NULL ||
 		strstr(text, "{PARTITIONPRUNEINFO") != NULL ||
 		strstr(text, "{CTESCAN") != NULL ||
-		strstr(text, "{FUNCTIONSCAN") != NULL;
+		strstr(text, "{FUNCTIONSCAN") != NULL ||
+		strstr(text, "{CUSTOMSCAN") != NULL;
 	/* One pass over the text: each function the plan calls, looked up among the clock's. */
 	for (p = strstr(text, ":funcid "); p && !why; p = strstr(p + 1, ":funcid "))
 	{
@@ -866,6 +878,9 @@ plan_refusal(PlannedStmt *stmt, bool *cannot_share)
 
 		if (list_member_oid(clock_oids, fn))
 			why = psprintf("The query calls %s(), whose value changes with no write, so no commit can say when its result changes",
+						   get_func_name(fn));
+		else if (reads_unobserved(fn))
+			why = psprintf("The query calls %s(), which reads what the executor does not, so no commit can say when its result changes",
 						   get_func_name(fn));
 	}
 	for (p = strstr(text, "{SQLVALUEFUNCTION :op "); p && !why; p = strstr(p + 1, "{SQLVALUEFUNCTION :op "))
@@ -905,6 +920,52 @@ same_plan(PlanVerdict *v, PlannedStmt *stmt)
 		v->len == stmt->stmt_len;
 }
 
+static void
+note_watch(int cacheid, uint32 hash)
+{
+	cap_watches = lappend_int(cap_watches, cacheid);
+	cap_watches = lappend_int(cap_watches, (int) hash);
+}
+
+/*
+ * The catalog entries a plan depends on that a worker cannot sweep on: other sessions write those
+ * caches all the time, a CREATE TEMP TABLE among them. They are the domains a plan coerces to, and,
+ * for each relation, its name in each schema before its own on the search path, where a new relation
+ * of that name would take its place at the next parse.
+ */
+static void
+note_plan_watches(PlannedStmt *stmt)
+{
+	MemoryContext old = MemoryContextSwitchTo(cap_cxt);
+	List	   *path = fetch_search_path(false);
+	ListCell   *lc;
+
+	foreach(lc, stmt->invalItems)
+	{
+		PlanInvalItem *item = lfirst(lc);
+
+		if (item->cacheId == TYPEOID)
+			note_watch(TYPEOID, item->hashValue);
+	}
+	foreach(lc, stmt->relationOids)
+	{
+		Oid			relid = lfirst_oid(lc);
+		char	   *name = get_rel_name(relid);
+		Oid			own = get_rel_namespace(relid);
+		ListCell   *pc;
+
+		if (name == NULL)
+			continue;
+		foreach(pc, path)
+		{
+			if (lfirst_oid(pc) == own)
+				break;
+			note_watch(RELNAMENSP, GetSysCacheHashValue2(RELNAMENSP, CStringGetDatum(name), ObjectIdGetDatum(lfirst_oid(pc))));
+		}
+	}
+	MemoryContextSwitchTo(old);
+}
+
 /* What the plan's text says about it: searched once for as long as the plan lives. */
 static PlanVerdict *
 plan_verdict(PlannedStmt *stmt)
@@ -933,6 +994,7 @@ plan_verdict(PlannedStmt *stmt)
 		char	   *why = plan_refusal(stmt, &cannot_share);
 		MemoryContextCallback *cb;
 
+		note_plan_watches(stmt);
 		v = hash_search(plan_verdicts, &stmt, HASH_ENTER, &found);
 		v->tree = stmt->planTree;
 		v->tag = stmt->planTree ? nodeTag(stmt->planTree) : T_Invalid;
@@ -969,7 +1031,7 @@ check_plan(PlannedStmt *stmt)
 }
 
 /*
- * Whether several queries, differing by parameters and placeholder settings, can run this plan one after another on one executor state in one subtransaction. Only a rollback undoes what a function did to the session, and a function need not be volatile to do it (a STABLE PL/pgSQL function can call set_config), so one query's turn could reach the next's, across identities: the plan calls only built-in functions that are not volatile, after inlining, so a policy's own count too, and no domain's check, which can call anything. Partitions pruned as the executor starts are pruned by the first query's parameters, and a WITH query's plan and a function in FROM are run again only for a change of the plan's own parameters, so a plan with any of these runs for each query alone.
+ * Whether several queries, differing by parameters and placeholder settings, can run this plan one after another on one executor state in one subtransaction. Only a rollback undoes what a function did to the session, and a function need not be volatile to do it (a STABLE PL/pgSQL function can call set_config), so one query's turn could reach the next's, across identities: the plan calls only built-in functions that are not volatile, after inlining, so a policy's own count too, and no domain's check, which can call anything. The plan cache's generic plan is the one each would run; partitions pruned as the executor starts are pruned by the first query's parameters, and a WITH query's plan and a function in FROM are run again only for a change of the plan's own parameters, so a plan with any of these runs for each query alone. So does a custom scan, whose rescan is its own.
  */
 bool
 kyber_plan_shares_a_run(PlannedStmt *stmt)
@@ -1026,6 +1088,7 @@ kyber_capture_reset(void)
 	capturing = false;
 	cap_rels = NIL;
 	cap_depends = NIL;
+	cap_watches = NIL;
 	cap_refused = NULL;
 	cap_sources = NIL;
 	key_buf = NULL;
@@ -1119,7 +1182,7 @@ append_bytes(StringInfo s, const char *tag, const char *value)
 }
 
 /*
- * The read set as the decoder reads it, and as JSON for the driver, unless `json` is NULL. The read set opens with the
+ * The read set as the decoder reads it, and as JSON for the driver. The read set opens with the
  * snapshot the query ran in: the decoder reports every recent commit it does not show that wrote
  * a table the query read, since a commit can be in the WAL before the read set and still not be
  * visible to the query.
@@ -1133,16 +1196,20 @@ kyber_capture_end(StringInfo readset, StringInfo json)
 	if (!capturing && cap_refused == NULL)
 	{
 		if (json)
-			appendStringInfoString(json, "{\"relations\":[],\"refused\":\"No capture is active: kyber.capture_begin() starts one, in the same transaction\"}");
+			appendStringInfoString(json, "{\"relations\":[],\"refused\":\"No capture is active\"}");
 		return;
 	}
 	{
 		Snapshot	snap = GetActiveSnapshot();
 		int			i;
 
+		/* A standby's snapshot keeps every xid in progress among its subtransactions'. */
+		int			nxip = snap->takenDuringRecovery ? snap->subxcnt : snap->xcnt;
+		TransactionId *xip = snap->takenDuringRecovery ? snap->subxip : snap->xip;
+
 		appendStringInfo(readset, "S %u %u ", snap->xmin, snap->xmax);
-		for (i = 0; i < snap->xcnt; i++)
-			appendStringInfo(readset, i ? ",%u" : "%u", snap->xip[i]);
+		for (i = 0; i < nxip; i++)
+			appendStringInfo(readset, i ? ",%u" : "%u", xip[i]);
 		appendStringInfoChar(readset, '\n');
 	}
 	foreach(lc, cap_depends)
@@ -1226,11 +1293,47 @@ kyber_capture_refused(void)
 	return cap_refused != NULL || !capturing;
 }
 
+/* The tables this capture read whole, which every write to them reaches, by name; NULL for none. */
+char *
+kyber_capture_coarse(MemoryContext cxt)
+{
+	ListCell   *lc;
+	StringInfoData names;
+
+	names.data = NULL;
+	foreach(lc, cap_rels)
+	{
+		CapRel	   *rel = lfirst(lc);
+		MemoryContext old;
+
+		if (!rel->coarse)
+			continue;
+		old = MemoryContextSwitchTo(cxt);
+		if (names.data == NULL)
+			initStringInfo(&names);
+		else
+			appendStringInfoString(&names, ", ");
+		appendStringInfoString(&names, rel->name);
+		MemoryContextSwitchTo(old);
+	}
+	return names.data;
+}
+
+/* Hands over the catalog entries this capture's plans depend on (note_plan_watches). */
+void
+kyber_capture_watches(void (*add) (int cacheid, uint32 hash))
+{
+	int			i;
+
+	for (i = 0; i + 1 < list_length(cap_watches); i += 2)
+		add(list_nth_int(cap_watches, i), (uint32) list_nth_int(cap_watches, i + 1));
+}
+
 /* Why the capture was refused, as kyber_capture_end's JSON says it, copied before the capture ends. */
 char *
 kyber_capture_refusal(void)
 {
-	return pstrdup(cap_refused != NULL ? cap_refused : "No capture is active: kyber.capture_begin() starts one, in the same transaction");
+	return pstrdup(cap_refused != NULL ? cap_refused : "No capture is active");
 }
 
 void
