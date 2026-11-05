@@ -10,7 +10,9 @@
  * subscriber), the observer capturing what each run read. Each result is compared with the last,
  * and only the edits go to the client, through a queue in shared memory (delivery.c) that
  * kyber.next() reads. Nothing here writes to a table, so the worker runs on a hot standby as it does
- * on a primary, from Postgres 16, which can decode WAL during recovery.
+ * on a primary, from Postgres 16, which can decode WAL during recovery. A query whose plan shows the
+ * change alone says what its new result is does not run at all: the change is applied to the result
+ * it holds (delta.c, and "The delta path" below).
  *
  * Clients need no replication connection, no replication role and no slot of their own.
  *
@@ -183,6 +185,12 @@ typedef struct KyberDb
 	uint64		memory;			/* what its budget counts, in bytes */
 	uint64		max_memory;		/* the budget, in bytes; 0 for none */
 	uint64		decoding;		/* what the decoding of transactions holds beside it, in bytes */
+	uint64		deltas;			/* changes of results made by applying commits, without a rerun */
+	int32		ndelta;			/* queries on the delta path */
+	uint64		delta_breaks;	/* turns a query ran because applying its changes would have cost more */
+	uint64		delta_checks;	/* runs that held a built result against a real one */
+	uint64		delta_mismatches;	/* of them, found to differ with no commit to explain it */
+	uint64		delta_revalidations;	/* runs because a cache invalidation made a classification stale */
 } KyberDb;
 
 typedef struct KyberShared
@@ -295,6 +303,12 @@ claim_slot(KyberDb *db, Oid dboid)
 	db->memory = 0;
 	db->max_memory = 0;
 	db->decoding = 0;
+	db->deltas = 0;
+	db->ndelta = 0;
+	db->delta_breaks = 0;
+	db->delta_checks = 0;
+	db->delta_mismatches = 0;
+	db->delta_revalidations = 0;
 	return db;
 }
 
@@ -968,9 +982,11 @@ kyber_server(PG_FUNCTION_ARGS)
 	SpinLockAcquire(&shared->mutex);
 	if (db)
 		memcpy(coarse, db->coarse, COARSE_REPORT_SIZE);
-	appendStringInfo(&s, "{\"preloaded\":true,\"enabled\":%s,\"standby\":%s,\"worker\":%d,\"epoch\":" UINT64_FORMAT ",\"queries\":%d,\"subscriptions\":%d,\"reruns\":" UINT64_FORMAT ",\"checks\":" UINT64_FORMAT ",\"coarse\":%d,\"memory\":" UINT64_FORMAT ",\"max_memory\":" UINT64_FORMAT ",\"decoding\":" UINT64_FORMAT ",\"processed\":\"%X/%X\",\"undelivered_bytes\":" UINT64_FORMAT ",\"evictions\":" UINT64_FORMAT ",\"conflicts\":" UINT64_FORMAT,
+	appendStringInfo(&s, "{\"preloaded\":true,\"enabled\":%s,\"standby\":%s,\"worker\":%d,\"epoch\":" UINT64_FORMAT ",\"queries\":%d,\"subscriptions\":%d,\"reruns\":" UINT64_FORMAT ",\"deltas\":" UINT64_FORMAT ",\"delta_queries\":%d,\"delta_breaks\":" UINT64_FORMAT ",\"delta_checks\":" UINT64_FORMAT ",\"delta_mismatches\":" UINT64_FORMAT ",\"delta_revalidations\":" UINT64_FORMAT ",\"checks\":" UINT64_FORMAT ",\"coarse\":%d,\"memory\":" UINT64_FORMAT ",\"max_memory\":" UINT64_FORMAT ",\"decoding\":" UINT64_FORMAT ",\"processed\":\"%X/%X\",\"undelivered_bytes\":" UINT64_FORMAT ",\"evictions\":" UINT64_FORMAT ",\"conflicts\":" UINT64_FORMAT,
 					 kyber_worker_enabled ? "true" : "false", RecoveryInProgress() ? "true" : "false",
-					 db ? (int) db->pid : 0, db ? db->epoch : 0, db ? db->nqueries : 0, db ? db->nsubs : 0, db ? db->reruns : 0, db ? db->checks : 0, db ? db->ncoarse : 0,
+					 db ? (int) db->pid : 0, db ? db->epoch : 0, db ? db->nqueries : 0, db ? db->nsubs : 0, db ? db->reruns : 0,
+					 db ? db->deltas : 0, db ? db->ndelta : 0, db ? db->delta_breaks : 0, db ? db->delta_checks : 0, db ? db->delta_mismatches : 0, db ? db->delta_revalidations : 0,
+					 db ? db->checks : 0, db ? db->ncoarse : 0,
 					 db ? db->memory : 0, db ? db->max_memory : 0, db ? db->decoding : 0,
 					 LSN_FORMAT_ARGS(db ? db->processed : InvalidXLogRecPtr), bytes, evictions, db ? db->conflicts : 0);
 	SpinLockRelease(&shared->mutex);
@@ -985,11 +1001,7 @@ kyber_server(PG_FUNCTION_ARGS)
 /*
  * What the diff knows a row by: SipHash-2-4 with 128 bits of output, of its JSON text, under a key this worker drew at random and never shows. A changed row must not read as unchanged, so a hash anyone can compute, whose collisions a row's author could craft, would hide a change from every viewer; with the key unknown, a chosen row meets another's hash with a chance of 2^-128.
  */
-typedef struct RowHash
-{
-	uint64		a;
-	uint64		b;
-} RowHash;
+typedef KyberRowHash RowHash;
 
 /* A run's result: its columns, and each row as JSON text, `["1","x",null]`, with what identifies it, and the digest of its rows. It lives until the run's edits are written. */
 typedef struct LiveResult
@@ -1000,11 +1012,18 @@ typedef struct LiveResult
 	int			nrows;
 	char	  **rows;
 	RowHash    *hashes;			/* each row's keyed hash, which the diff matches rows by */
+	uint64	   *digests;		/* each row's digest hash, which the delta path keeps for the rows it holds */
 	uint64		xor;			/* the XOR of every row's digest hash */
 	uint64		first;			/* the first row's digest hash, 0 for none */
 	uint64		last;			/* the last row's digest hash, 0 for none */
 	Size		bytes;			/* every row's text */
 	char	   *coarse;			/* the tables this run read whole, in the batch's memory; not kept */
+	/* On the delta path: each row's key and sort columns, as its rows arrived, and the classification they were made for */
+	char	  **keys;
+	Datum	   *sort;
+	bool	   *sortnull;
+	bool		seed_failed;	/* a row's key could not be made */
+	uint64		delta_gen;		/* the classification they serve, once the run is done; keys is NULL when none */
 } LiveResult;
 
 /*
@@ -1017,6 +1036,19 @@ typedef struct KeptResult
 	Oid		   *coltypes;
 	int			nrows;
 	RowHash    *hashes;
+	int			capacity;		/* the rows its arrays have room for */
+	/*
+	 * On the delta path, which builds results from changes: each row's digest hash, key and sort columns, and the digest whole, in a context of the query's own, and the classification they were made for. NULL off the path.
+	 */
+	MemoryContext seed_cxt;
+	uint64	   *digests;
+	char	  **keys;
+	Datum	   *sort;
+	bool	   *sortnull;
+	uint64		xor;
+	uint64		first;
+	uint64		last;
+	uint64		delta_gen;
 } KeptResult;
 
 /*
@@ -1063,7 +1095,31 @@ typedef struct LiveQuery
 	struct KeptPlan *kept;
 	bool		recheck;		/* a role changed: its subscribers are checked again before it runs */
 	char	   *coarse;			/* the tables its last run read whole, by name; NULL for none */
+	struct DeltaQuery *delta;	/* what the delta path holds of it: NULL off the path */
 } LiveQuery;
+
+/*
+ * What a query on the delta path holds beyond any other, out of its own memory so that a query off
+ * the path pays nothing for it, and one on it pays for no block of its own.
+ */
+typedef struct DeltaQuery
+{
+	struct LiveQuery *query;
+	bool		rerun;			/* something reached it that only a run can answer */
+	List	   *changes;		/* the KyberChanges that reached it and are not applied yet, in commit order */
+	struct DeltaOutcome *outcome;	/* the result with the commits this batch's snapshot shows applied */
+	float8		change_cost;	/* what applying one change has cost it, in microseconds, at its least of late */
+	float8		run_cost;		/* what its last run cost, in microseconds */
+	/* Holding the built result against a real one, every so often */
+	bool		check;			/* its next turn checks */
+	bool		check_queued;	/* on the queue of checks to come: it took a change since its last */
+	dlist_node	check_node;
+	TimestampTz check_due;
+	bool		suspect;		/* its last check differed: is a commit it had not decoded yet the reason? */
+	bool		suspect_hit;	/* a commit reached it since, from before the check's position */
+	XLogRecPtr	suspect_lsn;	/* the check's position, past every commit its snapshot showed */
+	int			check_retries;	/* checks in a row that a commit could explain */
+} DeltaQuery;
 
 /*
  * A plan kept across reruns (SPI_keepplan), shared by every query with the same statement, role,
@@ -1080,6 +1136,9 @@ typedef struct KeptPlan
 	int			refs;
 	int			nrelations;
 	Oid		   *relations;		/* the tables a fresh parse's plan depended on, for rerun_blocked */
+	DeltaPlan  *delta;			/* what its plan says of the delta path; NULL for a statement that stays on reruns */
+	uint64		delta_stamp;	/* the invalidations counted when a run last classified it; 0 for never */
+	List	   *delta_batch;	/* the queries on it this batch can apply changes to, not yet computed */
 } KeptPlan;
 
 /* The kept plans whose keys share a hash. */
@@ -1137,6 +1196,15 @@ static uint64 reruns = 0;
 static uint64 conflicts = 0;
 /* On a standby: decoding reads what was replayed, and a recovery conflict must not meet a subtransaction. */
 static bool in_recovery = false;
+static uint64 deltas = 0;
+static int	on_path = 0;
+static MemoryContext delta_cxt = NULL;
+static uint64 delta_breaks = 0;
+static uint64 delta_checks = 0;
+static uint64 delta_mismatches = 0;
+static uint64 delta_revalidations = 0;
+static dlist_head check_queue = DLIST_STATIC_INIT(check_queue);
+static List *suspects = NIL;
 static HTAB *kept_plans = NULL;
 static int32 ncoarse = 0;
 static bool coarse_changed = false;
@@ -1446,6 +1514,38 @@ clear_dirty(LiveQuery *q)
 	dlist_delete(&q->dirty_node);
 }
 
+/* The changes held for a query, let go of: a run answers for them. */
+static void
+delta_forget(LiveQuery *q)
+{
+	ListCell   *lc;
+
+	if (q->delta == NULL)
+		return;
+	foreach(lc, q->delta->changes)
+		kyber_change_release(lfirst(lc));
+	list_free(q->delta->changes);
+	q->delta->changes = NIL;
+}
+
+/* A query leaves the delta path, or goes. */
+static void
+delta_leave(LiveQuery *q)
+{
+	DeltaQuery *d = q->delta;
+
+	if (d == NULL)
+		return;
+	delta_forget(q);
+	if (d->check_queued)
+		dlist_delete(&d->check_node);
+	if (d->suspect)
+		suspects = list_delete_ptr(suspects, q);
+	pfree(d);
+	q->delta = NULL;
+	on_path--;
+}
+
 static uint64
 key_hash(const char *key, int len)
 {
@@ -1468,6 +1568,8 @@ release_kept(LiveQuery *q)
 		return;
 	if (k->plan)
 		free_kept_plan(k->plan);
+	if (k->delta)
+		kyber_delta_free(k->delta);
 	b = hash_search(kept_plans, &k->hash, HASH_FIND, NULL);
 	if (b)
 	{
@@ -1569,6 +1671,7 @@ drop_query(LiveQuery *q)
 			hash_search(keys, &hash, HASH_REMOVE, NULL);
 	}
 	clear_dirty(q);
+	delta_leave(q);
 	release_kept(q);
 	if (q->coarse)
 	{
@@ -1623,21 +1726,30 @@ append_full_xid(StringInfo s, TransactionId xid)
 
 /*
  * A commit reached a query: dirty, unless its last run already showed it. A commit is reported
- * again while a run's snapshot does not show it yet, so each is kept once.
+ * again while a run's snapshot does not show it yet, so each is kept once. `delta` says the worker
+ * holds every change of it that reached the query; any other commit only a run can answer.
  */
 static void
-on_hit(int64 id, TransactionId xid, XLogRecPtr lsn)
+on_hit(int64 id, TransactionId xid, XLogRecPtr lsn, bool delta)
 {
 	LiveQuery	   *q = get_query(id);
 	MemoryContext old;
 
 	if (q == NULL || q->dead)
 		return;
+	/* A commit a check had not decoded may be why it differed. */
+	if (q->delta && q->delta->suspect && lsn <= q->delta->suspect_lsn)
+		q->delta->suspect_hit = true;
 	if (q->result != NULL && snapshot_shows(q, xid))
 		return;
 	/* A subscription with a result may be waiting on this commit, so it no longer waits only for room. */
 	q->held = false;
 	mark_dirty(q);
+	if (!delta && q->delta)
+	{
+		delta_forget(q);
+		q->delta->rerun = true;
+	}
 	if (XLogRecPtrIsInvalid(q->pending) || lsn < q->pending)
 		q->pending = lsn;
 	if (list_member_int(q->txids, (int) xid))
@@ -1653,7 +1765,7 @@ worker_prepare_write(LogicalDecodingContext *ctx, XLogRecPtr lsn, TransactionId 
 	resetStringInfo(ctx->out);
 }
 
-/* The plugin's lines, read in the same process: `H <xid> <lsn> <query>,<query>`. */
+/* The plugin's lines, read in the same process: `H <xid> <lsn> <query>[d],<query>[d]`. */
 static void
 worker_write(LogicalDecodingContext *ctx, XLogRecPtr lsn, TransactionId xid, bool last_write)
 {
@@ -1673,13 +1785,19 @@ worker_write(LogicalDecodingContext *ctx, XLogRecPtr lsn, TransactionId xid, boo
 	while (p && *p)
 	{
 		int64		id;
+		bool		delta = false;
 
 		while (*p == ' ' || *p == ',')
 			p++;
 		if (!*p)
 			break;
 		id = strtoll(p, &p, 10);
-		on_hit(id, hit, end);
+		if (*p == 'd')
+		{
+			delta = true;
+			p++;
+		}
+		on_hit(id, hit, end, delta);
 	}
 }
 
@@ -2035,7 +2153,6 @@ varparams_setup(ParseState *pstate, void *arg)
 #endif
 }
 
-#define FNV_OFFSET UINT64CONST(0xcbf29ce484222325)
 #define FNV_PRIME UINT64CONST(0x100000001b3)
 
 static inline uint64
@@ -2062,6 +2179,22 @@ fnv_value(uint64 h, const char *v)
 	return v ? fnv_bytes(h, (const unsigned char *) v, len) : h;
 }
 
+/*
+ * One value of a row: added to the row's JSON text and folded into its hash. A run's rows and the
+ * delta path's are both made by this, so a row built from a change prints as a run prints it.
+ */
+uint64
+kyber_row_append(StringInfo s, uint64 h, const char *v, bool first)
+{
+	if (!first)
+		appendStringInfoChar(s, ',');
+	if (v == NULL)
+		appendStringInfoString(s, "null");
+	else
+		escape_json(s, v);
+	return fnv_value(h, v);
+}
+
 /* The key of this worker's row hashes, drawn when it starts: they live and die in its memory. */
 static uint64 row_key[2];
 
@@ -2074,9 +2207,9 @@ static uint64 row_key[2];
 		v2 += v1; v1 = SIP_ROTL(v1, 17); v1 ^= v2; v2 = SIP_ROTL(v2, 32); \
 	} while (0)
 
-/* SipHash-2-4 with 128 bits of output, as its authors' reference does it, little-endian on every machine. */
-static RowHash
-row_hash(const char *text, size_t len)
+/* SipHash-2-4 with 128 bits of output, as its authors' reference does it, little-endian on every machine; the delta path hashes the rows it builds with it too. */
+KyberRowHash
+kyber_row_hash(const char *text, size_t len)
 {
 	const unsigned char *p = (const unsigned char *) text;
 	const unsigned char *end = p + (len & ~(size_t) 7);
@@ -2126,7 +2259,7 @@ row_hash(const char *text, size_t len)
 #define MAX_STORED_OVER_TEXT 8
 
 /*
- * The receiver of a run's rows: each becomes its JSON text and its hashes as it arrives, and the executor's tuple goes, so a run holds one copy of its rows, and stops at kyber.max_result_bytes rather than holding them first and counting after.
+ * The receiver of a run's rows: each becomes its JSON text and its hashes as it arrives, and the executor's tuple goes, so a run holds one copy of its rows, and stops at kyber.max_result_bytes rather than holding them first and counting after. For a statement on the delta path it also takes what each row needs there, its key and its sort columns, from the slot it is handed, since nothing holds the tuples after.
  */
 typedef struct RowsDest
 {
@@ -2139,6 +2272,11 @@ typedef struct RowsDest
 	Size		bytes;			/* the JSON text of its rows */
 	Size		max_bytes;		/* 0 for no limit */
 	bool		over;			/* it passed max_bytes, and stopped */
+	DeltaPlan  *seed;			/* the classification each row is seeded for; NULL for none */
+	SPIPlanPtr	plan;			/* the plan that runs, to classify once it has been made current */
+	bool		classify;		/* no classification is current: one is made at the start, from the plan */
+	bool		classified;		/* seed was made here, in the run's memory */
+	int			nsort;
 } RowsDest;
 
 static void
@@ -2164,8 +2302,24 @@ rows_startup(DestReceiver *self, int operation, TupleDesc desc)
 		getTypeOutputInfo(att->atttypid, &out, &varlena);
 		fmgr_info_cxt(out, &d->out[i], d->keep);
 	}
+	/* The executor starts the receiver once the plan cache has made the plan current: its query tree is the one that runs. */
+	if (d->classify && d->seed == NULL)
+	{
+		d->seed = kyber_delta_classify(d->plan, d->keep);
+		d->classified = d->seed != NULL;
+	}
+	d->nsort = d->seed ? kyber_delta_nsort(d->seed) : 0;
+	d->room = 16;
+	r->rows = palloc(sizeof(char *) * d->room);
+	r->hashes = palloc(sizeof(RowHash) * d->room);
+	r->digests = palloc(sizeof(uint64) * d->room);
+	if (d->seed)
+	{
+		r->keys = palloc(sizeof(char *) * d->room);
+		r->sort = palloc(sizeof(Datum) * (d->room * d->nsort + 1));
+		r->sortnull = palloc(sizeof(bool) * (d->room * d->nsort + 1));
+	}
 	d->result = r;
-	d->room = 0;
 	d->bytes = 0;
 	MemoryContextSwitchTo(old);
 }
@@ -2178,8 +2332,9 @@ rows_receive(TupleTableSlot *slot, DestReceiver *self)
 	MemoryContext old = MemoryContextSwitchTo(d->row);
 	TupleDesc	desc = slot->tts_tupleDescriptor;
 	StringInfoData row;
-	uint64		h = FNV_OFFSET;
+	uint64		h = KYBER_ROW_HASH_START;
 	int			c;
+	bool		seeding;
 
 	MemoryContextReset(d->row);
 	slot_getallattrs(slot);
@@ -2200,13 +2355,7 @@ rows_receive(TupleTableSlot *slot, DestReceiver *self)
 			}
 			v = OutputFunctionCall(&d->out[c], slot->tts_values[c]);
 		}
-		if (c > 0)
-			appendStringInfoChar(&row, ',');
-		if (v == NULL)
-			appendStringInfoString(&row, "null");
-		else
-			escape_json(&row, v);
-		h = fnv_value(h, v);
+		h = kyber_row_append(&row, h, v, c == 0);
 	}
 	appendStringInfoChar(&row, ']');
 	d->bytes += row.len;
@@ -2217,14 +2366,25 @@ rows_receive(TupleTableSlot *slot, DestReceiver *self)
 		return false;
 	}
 	MemoryContextSwitchTo(d->keep);
+	seeding = d->seed != NULL && !r->seed_failed;
 	if (r->nrows == d->room)
 	{
 		d->room = Max(d->room * 2, 16);
-		r->rows = r->nrows ? repalloc(r->rows, sizeof(char *) * d->room) : palloc(sizeof(char *) * d->room);
-		r->hashes = r->nrows ? repalloc(r->hashes, sizeof(RowHash) * d->room) : palloc(sizeof(RowHash) * d->room);
+		r->rows = repalloc(r->rows, sizeof(char *) * d->room);
+		r->hashes = repalloc(r->hashes, sizeof(RowHash) * d->room);
+		r->digests = repalloc(r->digests, sizeof(uint64) * d->room);
+		if (seeding)
+		{
+			r->keys = repalloc(r->keys, sizeof(char *) * d->room);
+			r->sort = repalloc(r->sort, sizeof(Datum) * (d->room * d->nsort + 1));
+			r->sortnull = repalloc(r->sortnull, sizeof(bool) * (d->room * d->nsort + 1));
+		}
 	}
 	r->rows[r->nrows] = pnstrdup(row.data, row.len);
-	r->hashes[r->nrows] = row_hash(row.data, row.len);
+	r->hashes[r->nrows] = kyber_row_hash(row.data, row.len);
+	r->digests[r->nrows] = h;
+	if (seeding && !kyber_delta_seed_row(d->seed, slot, &r->keys[r->nrows], &r->sort[r->nrows * d->nsort], &r->sortnull[r->nrows * d->nsort]))
+		r->seed_failed = true;
 	r->xor ^= h;
 	if (r->nrows == 0)
 		r->first = h;
@@ -2659,6 +2819,47 @@ keep_relations(KeptPlan *k, SPIPlanPtr plan)
 }
 
 /*
+ * After a run that succeeded, as the query's role, its plan current: the statement's classification,
+ * made once per invalidation for every query that shares the plan, and whether the rows this run
+ * seeded serve it. A run during which an invalidation arrived proves nothing of the catalog as it is
+ * now, so it classifies nothing and keeps no seed. Rows are seeded as they arrive (RowsDest), under
+ * the kept plan's classification or one made as the run started. A standby's runs have no
+ * subtransaction to work changes out in, so it stays on reruns.
+ */
+static void
+delta_after_run(LiveQuery *q, SPIPlanPtr plan, LiveResult *result, uint64 stamp, DeltaPlan *seeded)
+{
+	KeptPlan   *k = q->kept;
+
+	if (k == NULL || invalidations != stamp)
+	{
+		result->keys = NULL;
+		return;
+	}
+	if (k->delta_stamp != stamp)
+	{
+		DeltaPlan  *fresh = kyber_delta_path && !in_recovery ? kyber_delta_classify(plan, worker_cxt) : NULL;
+
+		/* The same again keeps its identity: the rows the queries on it hold still serve. */
+		if (fresh && k->delta && kyber_delta_same(k->delta, fresh))
+			kyber_delta_free(fresh);
+		else
+		{
+			if (k->delta)
+				kyber_delta_free(k->delta);
+			k->delta = fresh;
+		}
+		k->delta_stamp = stamp;
+	}
+	/* Seeds serve only a classification that says what the one they were made under said, whole, and a hidden key only one row. */
+	if (k->delta == NULL || seeded == NULL || result->keys == NULL || result->seed_failed ||
+		(seeded != k->delta && !kyber_delta_same(seeded, k->delta)) || (kyber_delta_hidden_key(k->delta) && result->nrows > 1))
+		result->keys = NULL;
+	else
+		result->delta_gen = kyber_delta_gen(k->delta);
+}
+
+/*
  * One attempt at a run, inside the batch's transaction, as the query's role, with its settings; the
  * observer captures what it read. Fresh, it parses the statement and infers its parameters' types,
  * as the extended protocol does, and keeps the types. Kept, it runs the plan kept for those types,
@@ -2687,7 +2888,7 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 		SPIPlanPtr	plan;
 		Oid		   *types;
 		int			ntypes;
-		uint64		seen = 0;
+		uint64		seen;
 		int			i;
 		StringInfoData json;
 		char	   *coarse = NULL;
@@ -2705,13 +2906,13 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 					 errmsg("The live query ended kyber's last worker, by taking no notice of kyber.rerun_timeout or by taking its replication slot, so this one refuses it")));
 		arm_rerun_limits(q);
 		kyber_capture_begin();
+		AcceptInvalidationMessages();
+		seen = invalidations;
 		if (kept)
 		{
 			KeptPlan   *k = q->kept;
 
 			*redo = true;		/* until it has run on a plan known to be current */
-			AcceptInvalidationMessages();
-			seen = invalidations;
 			/*
 			 * Since an invalidation, the parameters' types are inferred again before the kept plan
 			 * runs: when a fresh parse still infers these, the plan cache's own parse with them
@@ -2807,6 +3008,15 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 			dest.keep = batch;
 			dest.row = row_cxt;
 			dest.max_bytes = (Size) q->max_bytes;
+			/* Each row is seeded for the delta path as it arrives, under the kept plan's classification while it is current, else under one made as the run starts. */
+			dest.plan = plan;
+			if (kyber_delta_path && !in_recovery)
+			{
+				if (kept && q->kept->delta && q->kept->delta_stamp == seen)
+					dest.seed = q->kept->delta;
+				else
+					dest.classify = true;
+			}
 			memset(&eo, 0, sizeof(eo));
 			eo.params = params;
 			eo.read_only = true;
@@ -2855,9 +3065,13 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 		{
 			keep_types(q, ntypes, types);
 			keep_relations(q->kept, plan);
-			/* Unsaved, it would last until the batch ends: a batch of first runs holds no plan of each. */
-			SPI_freeplan(plan);
 		}
+		delta_after_run(q, plan, result, seen, dest.seed);
+		if (dest.classified)
+			kyber_delta_free(dest.seed);
+		/* Unsaved, a fresh run's plan would last until the batch ends: a batch of first runs holds no plan of each. */
+		if (!kept)
+			SPI_freeplan(plan);
 		leave_role();
 		SetUserIdAndSecContext(save_user, save_sec);
 		/* Nothing is kept of the subtransaction: its role and settings go with it. */
@@ -3264,13 +3478,14 @@ keep_result(LiveQuery *q, LiveResult *result)
 
 	if (kept == NULL)
 		kept = q->result = palloc0(sizeof(KeptResult));
-	if (kept->nrows != result->nrows || kept->hashes == NULL)
+	if (kept->hashes == NULL || kept->capacity != Max(result->nrows, 1))
 	{
 		if (kept->hashes)
 			pfree(kept->hashes);
-		kept->hashes = palloc(sizeof(RowHash) * Max(result->nrows, 1));
-		kept->nrows = result->nrows;
+		kept->capacity = Max(result->nrows, 1);
+		kept->hashes = palloc(sizeof(RowHash) * kept->capacity);
 	}
+	kept->nrows = result->nrows;
 	memcpy(kept->hashes, result->hashes, sizeof(RowHash) * result->nrows);
 	if (!same_columns(kept, result))
 	{
@@ -3289,6 +3504,28 @@ keep_result(LiveQuery *q, LiveResult *result)
 			kept->colnames[i] = pstrdup(result->colnames[i]);
 			kept->coltypes[i] = result->coltypes[i];
 		}
+	}
+	/* The delta path's seeds come out of the run's memory, which the next run resets, into the query's own. */
+	if (kept->seed_cxt)
+	{
+		MemoryContextDelete(kept->seed_cxt);
+		kept->seed_cxt = NULL;
+		kept->digests = NULL;
+		kept->keys = NULL;
+		kept->sort = NULL;
+		kept->sortnull = NULL;
+	}
+	if (result->keys)
+	{
+		kept->seed_cxt = AllocSetContextCreate(q->cxt, "kyber delta rows", ALLOCSET_SMALL_SIZES);
+		MemoryContextSwitchTo(kept->seed_cxt);
+		kept->digests = palloc(sizeof(uint64) * kept->capacity);
+		memcpy(kept->digests, result->digests, sizeof(uint64) * result->nrows);
+		kyber_delta_copy_seed(q->kept->delta, result->nrows, result->keys, result->sort, result->sortnull, &kept->keys, &kept->sort, &kept->sortnull);
+		kept->xor = result->xor;
+		kept->first = result->first;
+		kept->last = result->last;
+		kept->delta_gen = result->delta_gen;
 	}
 	MemoryContextSwitchTo(old);
 }
@@ -3565,12 +3802,486 @@ fail_query(LiveQuery *q, const char *message, int code)
 	q->dead = true;
 }
 
+/* ---------------------------------------------------------------------------------------------
+ * The delta path: what a run would have found, from the change alone (delta.c)
+ *
+ * Decoding hands a query on the path every change that reaches it, in commit order; the commit
+ * makes it dirty, as for any query, so its place on the queue, `pending` and `processed` hold as
+ * they do for a run. Its turn in a batch applies the changes of the commits the batch's snapshot
+ * shows, as one state, and the rest wait, still dirty, as a run waits for a commit it cannot show
+ * yet. A commit that is not applied that way (DDL, TRUNCATE, a change that could not be handed
+ * over or applied, a subscription that needs a whole result, a classification an invalidation made
+ * stale) makes it run instead: the run's snapshot shows every commit it answers for, and one it does
+ * not show is reported to it again by its new read set. So a run and a delta never disagree on what
+ * a result holds, and no commit is applied twice: a commit a run showed is skipped when decoded.
+ *
+ * Applying is two steps around the subtransaction: a query's rows are worked out inside it, as its
+ * role and with its settings, where any failure leaves its result as it was and sends it to a run;
+ * and outside it the new result is installed and delivered. The first is done for every query of
+ * one kept plan at once, since they share a role, settings and compiled expressions.
+ */
+
+/* More changes than these on one query before its turn cost more to apply than one run. */
+#define DELTA_MAX_CHANGES 64
+/* The changes held at once for all queries. Past it, queries run instead. */
+#define DELTA_MAX_BYTES (64 * 1024 * 1024)
+
+typedef struct DeltaOutcome
+{
+	DeltaRows	rows;			/* the result as these commits leave it */
+	StringInfoData edits;
+	List	   *touched;		/* every key they named */
+	List	   *freed;			/* what the held result no longer needs */
+} DeltaOutcome;
+
+/* A change reached a query on the path. False when only a run can answer it; the commit then says so. */
+bool
+kyber_delta_note(int64 id, KyberChange *change, TupleDesc desc)
+{
+	LiveQuery  *q = get_query(id);
+	DeltaPlan  *plan;
+	MemoryContext old;
+
+	if (q == NULL || q->dead)
+		return true;
+	if (q->delta == NULL || q->delta->rerun)
+		return false;
+	if (q->result != NULL && snapshot_shows(q, change->xid))
+		return true;
+	plan = q->kept ? q->kept->delta : NULL;
+	if (plan == NULL || q->result == NULL || q->result->keys == NULL || q->result->delta_gen != kyber_delta_gen(plan) ||
+		!kyber_delta_desc_ok(plan, desc) || list_length(q->delta->changes) >= DELTA_MAX_CHANGES || kyber_change_bytes() > DELTA_MAX_BYTES)
+		return false;
+	old = MemoryContextSwitchTo(delta_cxt);
+	q->delta->changes = lappend(q->delta->changes, change);
+	MemoryContextSwitchTo(old);
+	change->refs++;
+	return true;
+}
+
+/* Whether this query's turn can apply changes rather than run. */
+static bool
+delta_usable(LiveQuery *q)
+{
+	KeptPlan   *k = q->kept;
+
+	if (q->delta == NULL || q->delta->rerun || q->delta->changes == NIL || k == NULL || k->delta == NULL || q->result == NULL || q->result->keys == NULL || has_fresh(q))
+		return false;
+	AcceptInvalidationMessages();
+	return k->delta_stamp == invalidations && q->result->delta_gen == kyber_delta_gen(k->delta);
+}
+
+static DeltaRows
+rows_of(KeptResult *r)
+{
+	DeltaRows	v;
+
+	v.nrows = r->nrows;
+	v.keyed = r->hashes;
+	v.hashes = r->digests;
+	v.keys = r->keys;
+	v.sort = r->sort;
+	v.sortnull = r->sortnull;
+	v.isnew = NULL;
+	v.xor = r->xor;
+	v.first = r->first;
+	v.last = r->last;
+	return v;
+}
+
+/* Works out one query's next state, in the batch's memory. A failure here sends it to a run. */
+static void
+delta_compute(LiveQuery *q, DeltaEval *ev, Snapshot snap)
+{
+	DeltaOutcome *o = palloc0(sizeof(DeltaOutcome));
+	DeltaRows	from = rows_of(q->result);
+	List	   *visible = NIL;
+	ListCell   *lc;
+	instr_time	started;
+	instr_time	ended;
+	float8		each;
+
+	foreach(lc, q->delta->changes)
+		if (!XidInMVCCSnapshot(((KyberChange *) lfirst(lc))->xid, snap))
+			visible = lappend(visible, lfirst(lc));
+	if (visible == NIL)
+		return;
+	kyber_delta_working_copy(q->kept->delta, &from, list_length(visible), &o->rows);
+	initStringInfo(&o->edits);
+	INSTR_TIME_SET_CURRENT(started);
+	/* Past the limit a run ends the query with its error. */
+	if (kyber_delta_apply(ev, q->nparams, q->params, visible, &o->rows, &o->edits, &o->touched, &o->freed) &&
+		(q->max_rows <= 0 || o->rows.nrows <= q->max_rows))
+		q->delta->outcome = o;
+	else
+		q->delta->rerun = true;
+	INSTR_TIME_SET_CURRENT(ended);
+	INSTR_TIME_SUBTRACT(ended, started);
+	each = INSTR_TIME_GET_MICROSEC(ended) / list_length(visible);
+	/* It falls at once and rises slowly: a process descheduled mid-change says nothing of the change. */
+	q->delta->change_cost = q->delta->change_cost > 0 && each > q->delta->change_cost ? 0.9 * q->delta->change_cost + 0.1 * each : each;
+}
+
+/*
+ * Works out the next state of every query of one kept plan this batch can apply changes to, in one
+ * subtransaction, as their role and with their settings. It is read-only: nothing it calls may
+ * write, as in a run. On any failure, the query it was on and those after it run instead, and the
+ * query's own run says what is wrong.
+ */
+static void
+delta_prepare(KeptPlan *k, Snapshot snap, MemoryContext batch)
+{
+	MemoryContext old = CurrentMemoryContext;
+	ResourceOwner owner = CurrentResourceOwner;
+	List	   *members = k->delta_batch;
+	LiveQuery  *any = linitial(members);
+	bool		was_read_only = XactReadOnly;
+
+	k->delta_batch = NIL;
+	BeginInternalSubTransaction(NULL);
+	MemoryContextSwitchTo(batch);
+	XactReadOnly = true;
+	PG_TRY();
+	{
+		Oid			save_user;
+		int			save_sec;
+		DeltaEval  *ev;
+		ListCell   *lc;
+		int			i;
+
+		GetUserIdAndSecContext(&save_user, &save_sec);
+		SetUserIdAndSecContext(any->role, save_sec | SECURITY_LOCAL_USERID_CHANGE);
+		for (i = 0; i + 1 < any->nsettings; i += 2)
+			if (any->settings[i] && any->settings[i + 1])
+				(void) set_config_option(any->settings[i], any->settings[i + 1], PGC_USERSET, PGC_S_SESSION, GUC_ACTION_LOCAL, true, ERROR, false);
+		ev = kyber_delta_eval_begin(k->delta, any->nptypes, any->ptypes);
+		foreach(lc, members)
+		{
+			LiveQuery  *q = lfirst(lc);
+
+			if (delta_usable(q))
+				delta_compute(q, ev, snap);
+		}
+		kyber_delta_eval_end(ev);
+		SetUserIdAndSecContext(save_user, save_sec);
+		XactReadOnly = was_read_only;
+		RollbackAndReleaseCurrentSubTransaction();
+		MemoryContextSwitchTo(old);
+		CurrentResourceOwner = owner;
+	}
+	PG_CATCH();
+	{
+		ListCell   *lc;
+
+		XactReadOnly = was_read_only;
+		MemoryContextSwitchTo(batch);
+		FlushErrorState();
+		RollbackAndReleaseCurrentSubTransaction();
+		MemoryContextSwitchTo(old);
+		CurrentResourceOwner = owner;
+		foreach(lc, members)
+		{
+			DeltaQuery *d = ((LiveQuery *) lfirst(lc))->delta;
+
+			if (d->outcome == NULL)
+				d->rerun = true;
+		}
+	}
+	PG_END_TRY();
+}
+
+/*
+ * Installs a query's next state and writes it to its subscriptions: the edits, with the commits it
+ * applied. The commits the snapshot did not show stay, the query still dirty, until one is visible.
+ */
+static void
+delta_finish(LiveQuery *q, Snapshot snap)
+{
+	DeltaQuery *d = q->delta;
+	DeltaOutcome *o = d->outcome;
+	KeptResult *r = q->result;
+	DeltaRows	held = rows_of(r);
+	int			had = r->nrows;
+	LiveResult	digest;
+	List	   *waiting = NIL;
+	List	   *named = NIL;
+	List	   *unnamed = NIL;
+	XLogRecPtr	pending = InvalidXLogRecPtr;
+	StringInfoData body;
+	ListCell   *lc;
+	MemoryContext old;
+
+	d->outcome = NULL;
+	old = MemoryContextSwitchTo(r->seed_cxt);
+	kyber_delta_install(q->kept->delta, &o->rows, &held, &r->capacity, o->freed);
+	MemoryContextSwitchTo(old);
+	r->nrows = held.nrows;
+	r->hashes = held.keyed;
+	r->digests = held.hashes;
+	r->keys = held.keys;
+	r->sort = held.sort;
+	r->sortnull = held.sortnull;
+	r->xor = held.xor;
+	r->first = held.first;
+	r->last = held.last;
+
+	/* What the changes added is counted as a run's rows are: a query that grows past the budget ends, here as at a run. */
+	budget_charge(q);
+	if (r->nrows > had && budget_limit() > 0 && budget_used() > budget_limit())
+	{
+		fail_query(q, psprintf("the live query would take kyber's worker past kyber.max_worker_memory (%d kB, %zu kB in use): raise the setting, close other live queries, or read fewer rows", kyber_max_worker_memory, budget_used() / 1024), ERRCODE_CONFIGURATION_LIMIT_EXCEEDED);
+		return;
+	}
+
+	old = MemoryContextSwitchTo(delta_cxt);
+	foreach(lc, d->changes)
+	{
+		KyberChange *c = lfirst(lc);
+
+		if (XidInMVCCSnapshot(c->xid, snap))
+		{
+			waiting = lappend(waiting, c);
+			if (XLogRecPtrIsInvalid(pending) || c->lsn < pending)
+				pending = c->lsn;
+		}
+		else
+			kyber_change_release(c);
+	}
+	MemoryContextSwitchTo(q->cxt);
+	foreach(lc, q->txids)
+		if (XidInMVCCSnapshot((TransactionId) lfirst_int(lc), snap))
+			unnamed = lappend_int(unnamed, lfirst_int(lc));
+		else
+			named = lappend_int(named, lfirst_int(lc));
+	MemoryContextSwitchTo(old);
+	list_free(d->changes);
+	list_free(q->txids);
+	d->changes = waiting;
+	q->txids = unnamed;
+	q->pending = pending;
+	if (waiting == NIL)
+		clear_dirty(q);
+
+	/*
+	 * A key the result does not hold goes from the read set: a later change to that row need not
+	 * reach it. Changes still waiting may be about one, so it stays until they are applied.
+	 */
+	if (waiting == NIL)
+		foreach(lc, o->touched)
+		{
+			const char *key = lfirst(lc);
+			int			i;
+
+			for (i = 0; i < r->nrows; i++)
+				if (strcmp(r->keys[i], key) == 0)
+					break;
+			if (i == r->nrows)
+				kyber_decoder_drop_key(dctx, q->id, key);
+		}
+
+	initStringInfo(&body);
+	appendStringInfo(&body, "{\"edits\":%s,", o->edits.data);
+	txids_json(&body, named);
+	/*
+	 * Changes that left the result as it was write nothing: no state is new, and a client waiting on
+	 * one of these commits learns of it by how far the worker has gotten.
+	 */
+	memset(&digest, 0, sizeof(digest));
+	digest.nrows = r->nrows;
+	digest.xor = r->xor;
+	digest.first = r->first;
+	digest.last = r->last;
+	if (strcmp(o->edits.data, "[]") != 0)
+	{
+		SharedBody	one = NO_SHARED_BODY;
+
+		foreach(lc, q->members)
+		{
+			Sub		   *s = lfirst(lc);
+			KyberQueued queued = deliver(s, body.data, &digest, false, &one);
+
+			if (queued == KYBER_TOO_BIG)
+				refuse_too_big(s, body.len);
+		}
+		release_body(&one);
+	}
+	list_free(named);
+	deltas++;
+	if (kyber_delta_check_seconds > 0 && !d->check_queued)
+	{
+		d->check_due = TimestampTzPlusMilliseconds(GetCurrentTimestamp(), kyber_delta_check_seconds * (int64) 1000);
+		d->check_queued = true;
+		dlist_push_tail(&check_queue, &d->check_node);
+	}
+}
+
+/*
+ * A delivered state on the delta path is a result worked out, not one Postgres returned, so every
+ * so often a run says whether they agree. It is a run like any other and changes nothing: the read
+ * set and the result stay as they are, and no client hears of it. Its snapshot can show a commit not
+ * decoded yet, and then it rightly differs from what was built, so a difference says nothing until
+ * decoding has passed the check's position: a commit that reached the query from before there is a
+ * reason, and the check comes again; with none, the result built is not the result, which is a bug
+ * or a change no commit reports (an enum's value renamed), and the query runs as the repair.
+ */
+static void
+delta_check(LiveQuery *q, MemoryContext batch)
+{
+	StringInfoData readset;
+	ErrorData  *error = NULL;
+	LiveResult *result;
+	KeptResult *held = q->result;
+	DeltaQuery *d = q->delta;
+	uint64		before;
+
+	AcceptInvalidationMessages();
+	before = invalidations;
+	d->check = false;
+	delta_checks++;
+	initStringInfo(&readset);
+	result = run_one(q, batch, &readset, &error);
+	/* It fails, or the plan moved under it: the query's own run says what is true now. */
+	if (result == NULL || invalidations != before)
+	{
+		d->rerun = true;
+		mark_dirty(q);
+		if (XLogRecPtrIsInvalid(q->pending))
+			q->pending = dctx->reader->EndRecPtr;
+		return;
+	}
+	/* Rows are their keyed hashes here as in a run's diff: the result held has no text to compare. */
+	if (held != NULL && same_columns(held, result) && held->nrows == result->nrows && memcmp(held->hashes, result->hashes, sizeof(RowHash) * held->nrows) == 0)
+	{
+		d->check_retries = 0;
+		return;
+	}
+	d->suspect_lsn = GetXLogInsertEndRecPtr();
+	if (!RecoveryInProgress())
+		XLogFlush(d->suspect_lsn);
+	d->suspect_hit = false;
+	if (!d->suspect)
+	{
+		MemoryContext old = MemoryContextSwitchTo(worker_cxt);
+
+		d->suspect = true;
+		suspects = lappend(suspects, q);
+		MemoryContextSwitchTo(old);
+	}
+}
+
+/* The checks whose time has come: each happens at the query's next turn, one that makes it now. */
+static void
+delta_checks_due(void)
+{
+	TimestampTz now;
+
+	if (dlist_is_empty(&check_queue))
+		return;
+	now = GetCurrentTimestamp();
+	while (!dlist_is_empty(&check_queue))
+	{
+		DeltaQuery *d = dlist_container(DeltaQuery, check_node, dlist_head_node(&check_queue));
+		LiveQuery  *q = d->query;
+
+		if (d->check_due > now)
+			break;
+		dlist_delete(&d->check_node);
+		d->check_queued = false;
+		if (q->dead)
+			continue;
+		d->check = true;
+		mark_dirty(q);
+		if (XLogRecPtrIsInvalid(q->pending))
+			q->pending = dctx->reader->EndRecPtr;
+	}
+}
+
+/* Decoding got past the position of a check that differed: what the difference was is known now. */
+static void
+delta_settle_suspects(XLogRecPtr decoded)
+{
+	ListCell   *lc;
+
+	foreach(lc, suspects)
+	{
+		LiveQuery  *q = lfirst(lc);
+		DeltaQuery *d = q->delta;
+
+		if (decoded < d->suspect_lsn)
+			continue;
+		suspects = foreach_delete_current(suspects, lc);
+		d->suspect = false;
+		if (q->dead)
+			continue;
+		if (d->suspect_hit)
+		{
+			/* Its own rows are busy. A check comes again soon, a few times, then in its time. */
+			if (++d->check_retries <= 3)
+			{
+				d->check = true;
+				mark_dirty(q);
+				if (XLogRecPtrIsInvalid(q->pending))
+					q->pending = decoded;
+			}
+			else
+				d->check_retries = 0;
+			continue;
+		}
+		d->check_retries = 0;
+		delta_mismatches++;
+		ereport(WARNING,
+				(errmsg("kyber: the result a live query's changes built is not the result a run of it returns; it is repaired by the run"),
+				 errdetail("Statement: %s", q->query),
+				 errhint("Either a change no commit reports (an enum's value renamed) or a bug in kyber's delta path, which kyber.delta_path = off avoids.")));
+		d->rerun = true;
+		mark_dirty(q);
+		if (XLogRecPtrIsInvalid(q->pending))
+			q->pending = decoded;
+	}
+}
+
+/* Registers what a run found about the path: a query on it from here on takes changes. */
+static void
+delta_register(LiveQuery *q, LiveResult *result)
+{
+	bool		on = result->keys != NULL;
+
+	/* A row whose key the result does not show: its read set's scans returned it, and that one alone. */
+	if (on && result->nrows == 1 && kyber_delta_hidden_key(q->kept->delta))
+	{
+		const char *key = kyber_decoder_sole_key(dctx, q->id);
+
+		if (key)
+		{
+			MemoryContext old = MemoryContextSwitchTo(GetMemoryChunkContext(result->keys));
+
+			result->keys[0] = pstrdup(key);
+			MemoryContextSwitchTo(old);
+		}
+		else
+			on = false;
+	}
+	on = on && kyber_decoder_delta(dctx, q->id, kyber_delta_relid(q->kept->delta));
+	if (!on)
+	{
+		result->keys = NULL;
+		delta_leave(q);
+		return;
+	}
+	if (q->delta == NULL)
+	{
+		q->delta = MemoryContextAllocZero(delta_cxt, sizeof(DeltaQuery));
+		q->delta->query = q;
+		on_path++;
+	}
+}
+
 /*
  * Reruns the dirty queries, oldest first and up to the cap, in one REPEATABLE READ transaction,
  * registers what each read, and queues for each of its subscriptions: the whole result to one that
- * has none yet, else the edits, or only the commits it saw when nothing changed. The transaction
- * writes nothing: what it queues is readable at once, and a batch that fails ends the worker, whose
- * clients are told by the epoch.
+ * has none yet, else the edits, or only the commits it saw when nothing changed. A query on the delta
+ * path applies its changes instead, where it can. The transaction writes nothing: what it queues is
+ * readable at once, and a batch that fails ends the worker, whose clients are told by the epoch.
  */
 static bool
 run_batch(void)
@@ -3642,6 +4353,34 @@ run_batch(void)
 	woken = started;
 	/* What each run makes goes when the next begins: a batch holds one result at a time, not all it made. */
 	run = AllocSetContextCreate(batch, "kyber run", ALLOCSET_DEFAULT_SIZES);
+	{
+		MemoryContext old = MemoryContextSwitchTo(batch);
+		int			n = 0;
+
+		foreach(lc, dirty)
+		{
+			LiveQuery  *q = lfirst(lc);
+
+			if (n++ >= KYBER_BATCH_MAX_QUERIES)
+				break;
+			if (q->delta == NULL || q->delta->rerun || q->delta->changes == NIL || q->kept == NULL || q->kept->delta == NULL)
+				continue;
+			/*
+			 * The breaker: a run costs the same however many commits it answers for, and each change
+			 * costs its own. Where these changes would cost more than the last run did, it runs; one
+			 * change never does, a run being at least that row's cost.
+			 */
+			if (list_length(q->delta->changes) > 1 && q->delta->change_cost > 0 && q->delta->run_cost > 0 &&
+				list_length(q->delta->changes) * q->delta->change_cost > q->delta->run_cost)
+			{
+				q->delta->rerun = true;
+				delta_breaks++;
+				continue;
+			}
+			q->kept->delta_batch = lappend(q->kept->delta_batch, q);
+		}
+		MemoryContextSwitchTo(old);
+	}
 	foreach(lc, dirty)
 	{
 		LiveQuery	   *q = lfirst(lc);
@@ -3721,13 +4460,7 @@ run_batch(void)
 		MemoryContextReset(run);
 		MemoryContextSwitchTo(run);
 		budget_walk_if_due();
-		initStringInfo(&readset);
-		clear_dirty(q);
-		q->held = false;
-		pending = q->pending;
-		q->pending = InvalidXLogRecPtr;
-		txids = q->txids;
-		q->txids = NIL;
+		/* A role changed: a subscriber that may no longer have the query hears so before any other body, a delta's or a run's. */
 		if (q->recheck)
 		{
 			q->recheck = false;
@@ -3735,10 +4468,49 @@ run_batch(void)
 			{
 				wrote = true;
 				q->dead = true;
-				list_free(txids);
 				continue;
 			}
 		}
+		if (delta_usable(q))
+		{
+			if (q->kept->delta_batch != NIL)
+				delta_prepare(q->kept, snap, batch);
+			if (q->delta->outcome != NULL && delta_usable(q))
+			{
+				MemoryContext old = MemoryContextSwitchTo(batch);
+
+				delta_finish(q, snap);
+				MemoryContextSwitchTo(old);
+				wrote = true;
+				if (!q->dead && q->delta->check && !q->dirty)
+					delta_check(q, run);
+				continue;
+			}
+		}
+		/* A check's turn with no change to apply first: the result held is all that was ever decoded. */
+		if (q->delta && q->delta->check && !q->delta->rerun && q->delta->changes == NIL && q->txids == NIL && !has_fresh(q))
+		{
+			clear_dirty(q);
+			q->pending = InvalidXLogRecPtr;
+			delta_check(q, run);
+			continue;
+		}
+		if (q->delta)
+		{
+			if (!q->delta->rerun && q->delta->changes != NIL && !has_fresh(q) && q->kept && q->kept->delta && q->kept->delta_stamp != invalidations)
+				delta_revalidations++;
+			delta_forget(q);
+			q->delta->check = false;
+			q->delta->rerun = false;
+			q->delta->outcome = NULL;
+		}
+		initStringInfo(&readset);
+		clear_dirty(q);
+		q->held = false;
+		pending = q->pending;
+		q->pending = InvalidXLogRecPtr;
+		txids = q->txids;
+		q->txids = NIL;
 		run_started = GetCurrentTimestamp();
 		SetCurrentStatementStartTimestamp();
 		pgstat_report_activity(STATE_RUNNING, q->query);
@@ -3831,6 +4603,9 @@ run_batch(void)
 				continue;
 			}
 		}
+		delta_register(q, result);
+		if (q->delta)
+			q->delta->run_cost = INSTR_TIME_GET_MICROSEC(run_ended);
 
 		columns = q->result == NULL || !same_columns(q->result, result);
 		initStringInfo(&whole);
@@ -3877,7 +4652,8 @@ run_batch(void)
 		}
 		release_body(&one_whole);
 		release_body(&one_edit);
-		if (columns || changed)
+		/* One on the delta path keeps its seeds even when nothing changed, and one that left it lets them go. */
+		if (columns || changed || result->keys || (q->result && q->result->seed_cxt))
 		{
 			keep_result(q, result);
 			budget_charge(q);
@@ -3891,6 +4667,16 @@ run_batch(void)
 		}
 		else
 			q->need = 0;
+	}
+	/* Whatever the caps left is computed again in a later batch: this batch's memory goes. */
+	foreach(lc, dirty)
+	{
+		LiveQuery  *q = lfirst(lc);
+
+		if (q->delta)
+			q->delta->outcome = NULL;
+		if (q->kept)
+			q->kept->delta_batch = NIL;
 	}
 	batch_end(batch);
 	pgstat_report_activity(STATE_IDLE, NULL);
@@ -4049,6 +4835,7 @@ publish_progress(XLogRecPtr decoded)
 	bool		wanted;
 	uint64		answered = sync_done = sync_answered();
 
+	delta_settle_suspects(decoded);
 	dlist_foreach(iter, &dirty_queue)
 	{
 		LiveQuery  *q = dlist_container(LiveQuery, dirty_node, iter.cur);
@@ -4088,6 +4875,12 @@ publish_progress(XLogRecPtr decoded)
 	my_db->memory = budget_used();
 	my_db->max_memory = budget_limit();
 	my_db->decoding = decoding;
+	my_db->deltas = deltas;
+	my_db->ndelta = on_path;
+	my_db->delta_breaks = delta_breaks;
+	my_db->delta_checks = delta_checks;
+	my_db->delta_mismatches = delta_mismatches;
+	my_db->delta_revalidations = delta_revalidations;
 	SpinLockRelease(&shared->mutex);
 	if (advanced && wanted)
 		ConditionVariableBroadcast(&my_db->cv);
@@ -4180,6 +4973,7 @@ kyber_worker_main(Datum arg)
 		elog(ERROR, "kyber: could not draw the key of the worker's row hashes");
 	worker_cxt = AllocSetContextCreate(TopMemoryContext, "kyber worker", ALLOCSET_DEFAULT_SIZES);
 	row_cxt = AllocSetContextCreate(worker_cxt, "kyber row", ALLOCSET_DEFAULT_SIZES);
+	delta_cxt = AllocSetContextCreate(worker_cxt, "kyber delta queries", ALLOCSET_DEFAULT_SIZES);
 	ctl.keysize = sizeof(int64);
 	ctl.entrysize = sizeof(SubEntry);
 	ctl.hcxt = worker_cxt;
@@ -4258,6 +5052,7 @@ kyber_worker_main(Datum arg)
 			ereport(LOG, (errmsg("kyber's worker ends: this server was promoted; clients subscribe again")));
 			proc_exit(0);
 		}
+		delta_checks_due();
 		decode_available();
 		leave_if_slot_wanted();
 		decoded = dctx->reader->EndRecPtr;

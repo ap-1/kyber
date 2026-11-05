@@ -42,6 +42,11 @@ int			kyber_rerun_lock_timeout = KYBER_RERUN_LOCK_TIMEOUT_DEFAULT;
 /* The most of the worker's time one query's reruns may take, in percent; 100 for no limit. */
 int			kyber_rerun_max_share = 10;
 
+/* Whether the worker may apply changes to results it holds, and how often it holds one against a run. */
+bool		kyber_delta_path = true;
+int			kyber_delta_check_seconds = 300;
+
+
 void
 _PG_init(void)
 {
@@ -83,6 +88,14 @@ _PG_init(void)
 							"The most of the worker's time one live query's reruns may take, in percent; 100 for no limit.",
 							"After a rerun, the query waits until this share holds: at 10, a rerun that took 100 ms runs again no sooner than 900 ms later, however many commits reached it. The worker reads it when it starts and at a reload.",
 							&kyber_rerun_max_share, 10, 1, 100, PGC_SUSET, 0, NULL, NULL, NULL);
+	DefineCustomBoolVariable("kyber.delta_path",
+							 "Whether the worker applies a change to a result it holds, where a query's plan allows, instead of running the query.",
+							 "Read by the worker: per database with ALTER DATABASE, then a new worker; or in the configuration file, then a reload.",
+							 &kyber_delta_path, true, PGC_SUSET, 0, NULL, NULL, NULL);
+	DefineCustomIntVariable("kyber.delta_check_seconds",
+							"How often the worker runs a query that took changes since its last check, to hold the result it built against a real one; 0 for never.",
+							"Read by the worker. A difference is logged, counted in kyber.server() as delta_mismatches, and repaired.",
+							&kyber_delta_check_seconds, 300, 0, 86400, PGC_SUSET, GUC_UNIT_S, NULL, NULL, NULL);
 	kyber_observer_init();
 	kyber_worker_init();
 }

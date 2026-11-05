@@ -490,7 +490,7 @@ describe("one rerun per shared query", { skip }, () => {
   const db = url ? Object.assign(new URL(url), { pathname: "/kyber_test_shared" }).href : "";
   const admin = new Postgres(url!, { max: 1 });
   const sql = new Postgres(db, { max: 4 });
-  const server = async () => JSON.parse(((await sql.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s) as { queries: number; subscriptions: number; reruns: number };
+  const server = async () => JSON.parse(((await sql.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s) as { queries: number; subscriptions: number; reruns: number; deltas: number };
   const drop = () => dropWithWorker(admin, "kyber_test_shared");
   before(async () => {
     await drop();
@@ -521,12 +521,13 @@ describe("one rerun per shared query", { skip }, () => {
     assert.equal(state.subscriptions, 4);
     assert.equal(state.queries, 2);
     await lives[0]!.sync();
-    const before = (await server()).reruns;
+    const before = await server();
     await sql.query("insert into messages values (3, 1, 'hi all')");
     for (const r of readers.slice(0, 3)) assert.deepEqual((await r.next()).events.map((e) => [e.kind, (e as { row: { id: number } }).row.id]), [["added", 3]]);
     await readers[3]!.none(300);
     await lives[0]!.sync();
-    assert.equal((await server()).reruns - before, 1, "one rerun for the three subscriptions to room 1");
+    const after = await server();
+    assert.equal(after.reruns + after.deltas - before.reruns - before.deltas, 1, "one run or delta for the three subscriptions to room 1");
 
     const late = await room(1);
     const lateReader = new Reader(late);

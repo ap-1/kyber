@@ -11,9 +11,14 @@
 #define PGKYBER_H
 
 #include "postgres.h"
+#include "access/htup.h"
 #include "access/tupdesc.h"
+#include "access/xlogdefs.h"
 #include "datatype/timestamp.h"
+#include "executor/spi.h"
+#include "executor/tuptable.h"
 #include "lib/stringinfo.h"
+#include "nodes/pg_list.h"
 #include "storage/condition_variable.h"
 #include "utils/dsa.h"
 #include "utils/tuplestore.h"
@@ -51,6 +56,8 @@ extern bool kyber_worker_enabled;
 extern int kyber_rerun_timeout;
 extern int kyber_rerun_lock_timeout;
 extern int kyber_rerun_max_share;
+extern bool kyber_delta_path;
+extern int kyber_delta_check_seconds;
 
 /* observer.c */
 extern bool kyber_capture_in_server;
@@ -69,6 +76,9 @@ extern void kyber_decoder_set(struct LogicalDecodingContext *ctx, int64 id, cons
 extern void kyber_decoder_drop(struct LogicalDecodingContext *ctx, int64 id);
 extern uint64 kyber_decoder_checks(struct LogicalDecodingContext *ctx);
 extern Size kyber_decoder_bytes(struct LogicalDecodingContext *ctx, int64 id);
+extern bool kyber_decoder_delta(struct LogicalDecodingContext *ctx, int64 id, Oid relid);
+extern const char *kyber_decoder_sole_key(struct LogicalDecodingContext *ctx, int64 id);
+extern void kyber_decoder_drop_key(struct LogicalDecodingContext *ctx, int64 id, const char *key);
 
 /* worker.c */
 extern void kyber_worker_init(void);
@@ -110,6 +120,71 @@ extern void kyber_channels_wake(void);
 extern int kyber_channels_max(void);
 extern int kyber_channels_expire(TimestampTz cutoff, uint64 *leases);
 extern void kyber_channels_reset(Oid dboid);
+
+/* delta.c: a change the worker applies to a result instead of running the query again. */
+
+/* A committed change, shared by every query it reached until each has applied it. */
+typedef struct KyberChange
+{
+	int			refs;
+	TransactionId xid;
+	XLogRecPtr	lsn;			/* the end of its commit record */
+	bool		insert;
+	HeapTuple	newt;			/* whole but for unchanged TOASTed values, which stay pointers; NULL for a deletion */
+	HeapTuple	oldt;			/* the replica identity of the row it replaced; NULL when that is the new row's */
+	Size		size;
+} KyberChange;
+
+/* What a run's diff knows a row by: a keyed hash of its JSON text (worker.c). */
+typedef struct KyberRowHash
+{
+	uint64		a;
+	uint64		b;
+} KyberRowHash;
+
+extern KyberRowHash kyber_row_hash(const char *text, size_t len);
+
+/* The rows of a result, in order, with what a change needs to place itself among them; never their text, which the clients hold. */
+typedef struct DeltaRows
+{
+	int			nrows;
+	KyberRowHash *keyed;		/* each row's keyed hash */
+	uint64	   *hashes;			/* each row's FNV-1a, which the digest is made of */
+	char	  **keys;			/* each row's replica identity key */
+	Datum	   *sort;			/* each row's sort columns' values */
+	bool	   *sortnull;
+	bool	   *isnew;			/* a working copy's: made by this apply, in its memory */
+	uint64		xor;
+	uint64		first;
+	uint64		last;
+} DeltaRows;
+
+typedef struct DeltaPlan DeltaPlan;
+typedef struct DeltaEval DeltaEval;
+
+/* What FNV-1a 64 starts from, and one value of a row added to its JSON text and its hash (worker.c). */
+#define KYBER_ROW_HASH_START UINT64CONST(0xcbf29ce484222325)
+extern uint64 kyber_row_append(StringInfo s, uint64 hash, const char *value, bool first);
+extern bool kyber_delta_note(int64 id, KyberChange *change, TupleDesc desc);
+
+extern KyberChange *kyber_change_make(TupleDesc desc, HeapTuple newt, HeapTuple oldt, bool insert, TransactionId xid, XLogRecPtr lsn);
+extern void kyber_change_release(KyberChange *change);
+extern Size kyber_change_bytes(void);
+extern DeltaPlan *kyber_delta_classify(SPIPlanPtr plan, MemoryContext parent);
+extern bool kyber_delta_same(DeltaPlan *a, DeltaPlan *b);
+extern void kyber_delta_free(DeltaPlan *plan);
+extern Oid kyber_delta_relid(DeltaPlan *plan);
+extern bool kyber_delta_desc_ok(DeltaPlan *plan, TupleDesc desc);
+extern uint64 kyber_delta_gen(DeltaPlan *plan);
+extern bool kyber_delta_hidden_key(DeltaPlan *plan);
+extern bool kyber_delta_seed_row(DeltaPlan *plan, TupleTableSlot *slot, char **key, Datum *sort, bool *sortnull);
+extern int kyber_delta_nsort(DeltaPlan *plan);
+extern void kyber_delta_copy_seed(DeltaPlan *plan, int nrows, char **keys, Datum *sort, bool *sortnull, char ***keys_out, Datum **sort_out, bool **sortnull_out);
+extern void kyber_delta_working_copy(DeltaPlan *plan, DeltaRows *from, int extra, DeltaRows *to);
+extern void kyber_delta_install(DeltaPlan *plan, DeltaRows *from, DeltaRows *to, int *capacity, List *freed);
+extern DeltaEval *kyber_delta_eval_begin(DeltaPlan *plan, int nptypes, Oid *ptypes);
+extern void kyber_delta_eval_end(DeltaEval *ev);
+extern bool kyber_delta_apply(DeltaEval *ev, int nparams, char **params, List *changes, DeltaRows *rows, StringInfo edits, List **touched, List **freed);
 
 /* a row key, one length-prefixed column at a time, each its binary form in hex (observer.c) */
 extern void kyber_append_key_part(StringInfo key, const char *hex);

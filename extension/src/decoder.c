@@ -5,6 +5,9 @@
  *
  *   H <xid> <end of commit lsn> <sub>,<sub>,…
  *
+ * A sub followed by `d` is a query on the worker's delta path (delta.c), every change of this
+ * transaction that reached it already in its hands, so that it need not run again.
+ *
  * A transaction is replayed at its commit, so it is matched against every read set registered before
  * its commit is decoded. A commit can be decoded before a read set is registered and still not be
  * visible to the snapshot the query ran in (its backend leaves the proc array after its commit
@@ -117,6 +120,8 @@ typedef struct DSub
 	List	   *rels;			/* DRel: the tables it read */
 	List	   *depends;		/* Oid: every relation its plans depended on */
 	TransactionId hit_xid;		/* the transaction it was last reached by */
+	bool		delta;			/* on the worker's delta path: every change that reaches it is handed over */
+	bool		hit_delta;		/* the worker holds every change of hit_xid that reached it */
 	List	   *watchers;		/* its entries in the index by relation */
 	bool		indexed_all;	/* in the list of read sets that watch everything */
 	bool		in_process;		/* registered by the worker, so its values are in the server's encoding */
@@ -236,6 +241,8 @@ typedef struct State
 	uint64		stamp;			/* counts the changes, so a read set is checked once per change */
 	uint64		checks;			/* the read sets changes were checked against one by one */
 	bool		replaying;		/* between a transaction's begin and commit callbacks */
+	ReorderBufferTXN *txn;		/* the transaction being replayed */
+	StringInfo	new_key;		/* a change's new row's key, for a read set on the delta path */
 	dlist_head	all;			/* read sets that watch everything */
 	TransactionId xid;
 	List	   *hits;			/* the subscriptions the current transaction reached */
@@ -946,18 +953,30 @@ parse_readset(DSub *sub, Snap *snap, const char *p, const char *end)
 	return NULL;
 }
 
+/* A transaction reached a read set; `delta` when the worker has all it needs to apply the change. */
 static void
-hit(State *st, DSub *sub)
+hit_as(State *st, DSub *sub, bool delta)
 {
 	if (sub->hit_xid == st->xid)
+	{
+		if (!delta)
+			sub->hit_delta = false;
 		return;
+	}
 	sub->hit_xid = st->xid;
+	sub->hit_delta = delta;
 	{
 		MemoryContext old = MemoryContextSwitchTo(st->txn_cxt);
 
 		st->hits = lappend(st->hits, sub);
 		MemoryContextSwitchTo(old);
 	}
+}
+
+static void
+hit(State *st, DSub *sub)
+{
+	hit_as(st, sub, false);
 }
 
 static bool
@@ -1077,6 +1096,90 @@ kyber_decoder_drop(LogicalDecodingContext *ctx, int64 id)
 	State	   *st = ctx->output_plugin_private;
 
 	drop_sub(st, id);
+}
+
+/*
+ * Puts a read set just registered on the delta path, when it is what the plan said: one table, and
+ * no other relation. From here on every change that reaches it goes to kyber_delta_note.
+ */
+bool
+kyber_decoder_delta(LogicalDecodingContext *ctx, int64 id, Oid relid)
+{
+	State	   *st = ctx->output_plugin_private;
+	SubEntry   *e = hash_search(st->subs, &id, HASH_FIND, NULL);
+	ListCell   *lc;
+
+	if (e == NULL || e->sub->all || list_length(e->sub->rels) != 1 || ((DRel *) linitial(e->sub->rels))->relid != relid)
+		return false;
+	foreach(lc, e->sub->depends)
+		if (lfirst_oid(lc) != relid)
+			return false;
+	e->sub->delta = true;
+	return true;
+}
+
+/* The key of the one row a read set's scans returned; NULL when they returned another number, or say nothing of keys. */
+const char *
+kyber_decoder_sole_key(LogicalDecodingContext *ctx, int64 id)
+{
+	State	   *st = ctx->output_plugin_private;
+	SubEntry   *e = hash_search(st->subs, &id, HASH_FIND, NULL);
+	DRel	   *rel;
+
+	if (e == NULL || e->sub->all || list_length(e->sub->rels) != 1)
+		return NULL;
+	rel = linitial(e->sub->rels);
+	return !rel->coarse && rel->keyed && rel->nkeys == 1 ? rel->keys[0] : NULL;
+}
+
+/* A key a query on the delta path no longer holds a row of: a later change to it reaches it no more. */
+void
+kyber_decoder_drop_key(LogicalDecodingContext *ctx, int64 id, const char *key)
+{
+	State	   *st = ctx->output_plugin_private;
+	SubEntry   *e = hash_search(st->subs, &id, HASH_FIND, NULL);
+	DRel	   *rel;
+	char	  **found;
+	ListCell   *lc;
+
+	if (e == NULL || !e->sub->delta)
+		return;
+	rel = linitial(e->sub->rels);
+	if (rel->coarse || !rel->keyed || rel->nkeys == 0)
+		return;
+	found = bsearch(&key, rel->keys, rel->nkeys, sizeof(char *), compare_keys);
+	if (found == NULL)
+		return;
+	foreach(lc, e->sub->watchers)
+	{
+		Watcher    *w = lfirst(lc);
+		ListCell   *ec;
+		KeyKey		kk;
+
+		if (w->rel != rel || !w->indexed)
+			continue;
+		memset(&kk, 0, sizeof(kk));
+		kk.relid = rel->relid;
+		kk.hash = hash_bytes_extended((const unsigned char *) key, strlen(key), 0);
+		foreach(ec, w->entries)
+		{
+			Entry	   *entry = lfirst(ec);
+			Bucket	   *b;
+
+			if (entry->table != st->by_key || memcmp(entry->key, &kk, sizeof(kk)) != 0)
+				continue;
+			dlist_delete(&entry->node);
+			b = hash_search(st->by_key, entry->key, HASH_FIND, NULL);
+			if (b && dlist_is_empty(&b->entries))
+				hash_search(st->by_key, entry->key, HASH_REMOVE, NULL);
+			w->entries = foreach_delete_current(w->entries, ec);
+			pfree(entry);
+			break;
+		}
+	}
+	pfree(*found);
+	memmove(found, found + 1, sizeof(char *) * (rel->keys + rel->nkeys - found - 1));
+	rel->nkeys--;
 }
 
 /* A term's value, read at first use, inside a replayed transaction, where the catalog can be read. */
@@ -1200,6 +1303,7 @@ typedef struct ChangeView
 	Oid			keytypes[INDEX_MAX_KEYS];
 	bool		unusable;
 	uint64		key_hash64;		/* as the index by key does */
+	KyberChange *change;		/* what the worker's delta path holds of it, made once */
 } ChangeView;
 
 /* A row of the change, deformed once. */
@@ -1221,7 +1325,7 @@ view_row(ChangeView *v, bool old, Datum **values, bool **nulls)
 
 /* The change's row key on these columns, as keyed read sets keep them, into st->key: false when it cannot be compared. */
 static bool
-compute_key(State *st, ChangeView *v, int n, const AttrNumber *atts, const Oid *types, Oid *send, bool *send_ready)
+compute_key(State *st, ChangeView *v, StringInfo out, bool new_row, int n, const AttrNumber *atts, const Oid *types, Oid *send, bool *send_ready)
 {
 	TupleDesc	desc = v->desc;
 	Datum	   *values;
@@ -1251,8 +1355,8 @@ compute_key(State *st, ChangeView *v, int n, const AttrNumber *atts, const Oid *
 		}
 		*send_ready = true;
 	}
-	view_row(v, v->oldt != NULL, &values, &nulls);
-	resetStringInfo(st->key);
+	view_row(v, !new_row && v->oldt != NULL, &values, &nulls);
+	resetStringInfo(out);
 	for (i = 0; i < n; i++)
 	{
 		AttrNumber	att = atts[i];
@@ -1270,9 +1374,9 @@ compute_key(State *st, ChangeView *v, int n, const AttrNumber *atts, const Oid *
 		len = VARSIZE(b) - VARHDRSZ;
 		hex = palloc(len * 2 + 1);
 		hex[hex_encode(VARDATA(b), len, hex)] = '\0';
-		kyber_append_key_part(st->key, hex);
+		kyber_append_key_part(out, hex);
 	}
-	return st->key->len < KYBER_KEY_SIZE;
+	return out->len < KYBER_KEY_SIZE;
 }
 
 /* The change's row key on these columns, made once per change, in st->key with its hashes: false when it cannot be compared. */
@@ -1287,7 +1391,7 @@ view_key(State *st, ChangeView *v, int n, const AttrNumber *atts, const Oid *typ
 		v->nkeyatts = n;
 		memcpy(v->keyatts, atts, sizeof(AttrNumber) * n);
 		memcpy(v->keytypes, types, sizeof(Oid) * n);
-		v->unusable = !compute_key(st, v, n, atts, types, send, send_ready);
+		v->unusable = !compute_key(st, v, st->key, false, n, atts, types, send, send_ready);
 		if (!v->unusable)
 		{
 			/* As the index by key hashes it. */
@@ -1424,6 +1528,7 @@ kyber_startup(LogicalDecodingContext *ctx, OutputPluginOptions *opt, bool is_ini
 	ctl.hcxt = st->cxt;
 	st->subs = hash_create("kyber subscriptions", 64, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
 	st->key = makeStringInfo();
+	st->new_key = makeStringInfo();
 	st->recent = MemoryContextAllocZero(st->cxt, sizeof(Recent) * RECENT);
 	ctl.keysize = sizeof(Oid);
 	ctl.entrysize = sizeof(ByRel);
@@ -1461,20 +1566,91 @@ kyber_begin(LogicalDecodingContext *ctx, ReorderBufferTXN *txn)
 	MemoryContextReset(st->txn_cxt);
 	st->hits = NIL;
 	st->xid = txn->xid;
+	st->txn = txn;
 	st->nrels = 0;
 	st->replaying = true;
 }
 
-/* Checks a read set against the change, once per change. */
+/*
+ * A read set learns the key of a row a change brought into its range, in order, before any later
+ * change is matched: that row's next change may take it out of the range, and only its key would
+ * say so. Whether it is in the result is settled when the change is applied (kyber_decoder_drop_key).
+ */
+static bool
+learn_key(State *st, Watcher *w, ChangeView *v)
+{
+	DRel	   *rel = w->rel;
+	MemoryContext old;
+	char	   *key;
+	char	   *probe;
+	int			lo = 0;
+	int			hi = rel->nkeys;
+
+	if (rel->coarse || rel->mode != 'K' || !rel->keyed || v->newt == NULL)
+		return true;
+	if (!compute_key(st, v, st->new_key, true, rel->nkeyatts, rel->keyatts, rel->keytypes, rel->keysend, &rel->keysend_ready))
+		return false;
+	probe = st->new_key->data;
+	while (lo < hi)
+	{
+		int			mid = (lo + hi) / 2;
+		int			c = strcmp(rel->keys[mid], probe);
+
+		if (c == 0)
+			return true;
+		if (c < 0)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	old = MemoryContextSwitchTo(w->sub->cxt);
+	key = pstrdup(probe);
+	rel->keys = rel->keys ? repalloc(rel->keys, sizeof(char *) * (rel->nkeys + 1)) : palloc(sizeof(char *));
+	MemoryContextSwitchTo(old);
+	memmove(rel->keys + lo + 1, rel->keys + lo, sizeof(char *) * (rel->nkeys - lo));
+	rel->keys[lo] = key;
+	rel->nkeys++;
+	if (w->indexed)
+	{
+		KeyKey		kk;
+
+		memset(&kk, 0, sizeof(kk));
+		kk.relid = rel->relid;
+		kk.hash = hash_bytes_extended((const unsigned char *) key, strlen(key), 0);
+		add_entry(st, w, st->by_key, &kk);
+	}
+	return true;
+}
+
+/* A change reached a query on the delta path: true when the worker now holds it. */
+static bool
+hand_over(State *st, Watcher *w, ChangeView *v)
+{
+	if (!learn_key(st, w, v))
+		return false;
+	if (v->change == NULL)
+		v->change = kyber_change_make(v->desc, v->newt, v->oldt, v->insert, st->xid, st->txn->end_lsn);
+	return kyber_delta_note(w->sub->id, v->change, v->desc);
+}
+
+/*
+ * Checks a read set against the change, once per change. A transaction that reached it is reported
+ * once, so the rest of its changes are not checked; but for a query on the delta path, which needs
+ * every one of them until one cannot be handed over.
+ */
 static void
 check(State *st, Watcher *w, ChangeView *v)
 {
-	if (w->rel == NULL || w->sub->hit_xid == st->xid || w->checked == st->stamp)
+	DSub	   *sub = w->sub;
+
+	if (w->rel == NULL || w->checked == st->stamp)
+		return;
+	if (sub->hit_xid == st->xid && !(sub->delta && sub->hit_delta))
 		return;
 	w->checked = st->stamp;
 	st->checks++;
 	if (reaches(st, w->rel, v))
-		hit(st, w->sub);
+		hit_as(st, sub, sub->delta && hand_over(st, w, v));
 }
 
 /* Checks the read sets in a bucket of an index. */
@@ -1625,6 +1801,8 @@ kyber_change(LogicalDecodingContext *ctx, ReorderBufferTXN *txn, Relation relati
 	}
 	MemoryContextSwitchTo(old);
 	MemoryContextReset(st->change_cxt);
+	if (view.change)
+		kyber_change_release(view.change);
 }
 
 static void
@@ -1690,7 +1868,9 @@ kyber_commit(LogicalDecodingContext *ctx, ReorderBufferTXN *txn, XLogRecPtr comm
 	appendStringInfo(ctx->out, "H %u %X/%X ", txn->xid, LSN_FORMAT_ARGS(txn->end_lsn));
 	foreach(lc, st->hits)
 	{
-		appendStringInfo(ctx->out, first ? INT64_FORMAT : "," INT64_FORMAT, ((DSub *) lfirst(lc))->id);
+		DSub	   *sub = lfirst(lc);
+
+		appendStringInfo(ctx->out, first ? INT64_FORMAT "%s" : "," INT64_FORMAT "%s", sub->id, sub->delta && sub->hit_delta ? "d" : "");
 		first = false;
 	}
 	OutputPluginWrite(ctx, true);
