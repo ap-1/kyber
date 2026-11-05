@@ -424,14 +424,6 @@ record_range(CapRel *rel, KeySource *src, Relation heap)
 	Range	   *range;
 
 	source_keys(src, &keys, &index, &ready);
-	if (!IsA(src->ps, IndexScanState) && ((BitmapIndexScanState *) src->ps)->biss_NumArrayKeys > 0)
-	{
-		/* An array key on an index that cannot search arrays itself is stepped through by the
-		 * executor, and the scan key holds only its last element. */
-		coarsen(rel);
-		return;
-	}
-
 	terms = palloc0(sizeof(Term) * Max(src->nkeys, 1));
 	for (i = 0; i < src->nkeys; i++)
 	{
@@ -635,6 +627,22 @@ collect_bitmap_sources(PlanState *ps, List **out)
 	}
 }
 
+/*
+ * Whether the executor steps through an array key of these scans, on an index that cannot search
+ * arrays itself: the scan key holds only its last element, and no value at all for an array that is
+ * empty or NULL, so it says nothing of the range the scan read.
+ */
+static bool
+steps_array_keys(List *sources)
+{
+	ListCell   *lc;
+
+	foreach(lc, sources)
+		if (((BitmapIndexScanState *) lfirst(lc))->biss_NumArrayKeys > 0)
+			return true;
+	return false;
+}
+
 static void
 hook_node(PlanState *node, CapRel *rel, List *sources, EstateHooks *eh)
 {
@@ -695,7 +703,7 @@ instrument(PlanState *ps, void *context)
 				List	   *sources = NIL;
 
 				collect_bitmap_sources(outerPlanState(ps), &sources);
-				if (sources == NIL)
+				if (sources == NIL || steps_array_keys(sources))
 					coarsen(rel);
 				if (!rel->coarse)
 					hook_node(ps, rel, sources, eh);

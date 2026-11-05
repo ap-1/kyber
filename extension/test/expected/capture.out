@@ -133,6 +133,34 @@ SELECT captured($$SELECT id FROM moods WHERE tags @> ARRAY['t7']$$);
 (1 row)
 
 RESET enable_seqscan;
+-- An array key the executor steps through, on an index that cannot search arrays: an empty or NULL
+-- array leaves the scan key with no value, and any other only its last element, so the table is watched whole.
+CREATE TABLE hashed (id int PRIMARY KEY, c text);
+CREATE INDEX ON hashed USING hash (c);
+INSERT INTO hashed SELECT g, 'v' || g FROM generate_series(1, 2000) g;
+ANALYZE hashed;
+SET enable_seqscan = off;
+SET enable_indexscan = off;
+SELECT captured($$SELECT id FROM hashed WHERE c = ANY ('{}'::text[])$$);
+                                             captured                                              
+---------------------------------------------------------------------------------------------------
+ {"relations":[{"oid":_,"name":"public.hashed","coarse":true,"ranges":0,"keys":0}],"refused":null}
+(1 row)
+
+SELECT captured($$SELECT id FROM hashed WHERE c = ANY (NULL::text[])$$);
+                                             captured                                              
+---------------------------------------------------------------------------------------------------
+ {"relations":[{"oid":_,"name":"public.hashed","coarse":true,"ranges":0,"keys":0}],"refused":null}
+(1 row)
+
+SELECT captured($$SELECT id FROM hashed WHERE c = ANY ('{v1,v2}'::text[])$$);
+                                             captured                                              
+---------------------------------------------------------------------------------------------------
+ {"relations":[{"oid":_,"name":"public.hashed","coarse":true,"ranges":0,"keys":0}],"refused":null}
+(1 row)
+
+RESET enable_indexscan;
+RESET enable_seqscan;
 -- Refused: a sequence, a sample.
 CREATE SEQUENCE seq;
 SELECT captured($$SELECT last_value FROM seq$$);
