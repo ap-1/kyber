@@ -124,13 +124,26 @@ export declare namespace StandardQueryV1 {
     | null
     | (D extends "postgres" ? string : D extends "mysql" | "sqlite" ? string | number | bigint | Uint8Array : unknown);
 
-  /** The arguments a driver takes after the query: optional when the input can be empty. */
-  export type InferArgs<Q extends StandardTypedV1> = {} extends StandardTypedV1.InferInput<Q>
-    ? [input?: StandardTypedV1.InferInput<Q>]
-    : [input: StandardTypedV1.InferInput<Q>];
+  /**
+   * The arguments a driver takes after the query: optional when the input can be left out. A query
+   * that takes nothing takes `undefined` alone, so that an object there (options meant for the
+   * argument after it) is refused rather than dropped; an input that may be `undefined` is optional
+   * as it is, and an `any` or `unknown` input takes anything.
+   */
+  export type InferArgs<Q extends StandardTypedV1> = StandardTypedV1.InferInput<Q> extends infer I
+    ? unknown extends I
+      ? [input?: I]
+      : undefined extends I
+        ? [input?: I]
+        : [keyof I] extends [never]
+          ? [input?: undefined]
+          : {} extends I
+            ? [input?: I]
+            : [input: I]
+    : never;
 }
 
-/** A Postgres Standard Query: what `sql.query` and `sql.watch` run. */
+/** A Postgres Standard Query: what `query` and `watch` run. */
 export type PostgresQuery = StandardQueryV1<any, any, "postgres">;
 
 /** The query members of `value`, when it is a Standard Query; undefined otherwise. */

@@ -6,7 +6,7 @@
 #   scripts/cluster.sh stop 56410                                        # stops it and deletes it
 #
 # With KYBER_PRELOAD=1 the cluster preloads kyber (shared_preload_libraries), which live queries
-# rerun inside the server need: install the extension for that Postgres first.
+# need: install the extension for that Postgres first.
 #
 # The superuser `postgres` connects without a password. Two more roles test the driver's
 # authentication over TCP: `kyber_scram` (SCRAM-SHA-256) and `kyber_md5` (MD5), each with the
@@ -27,7 +27,7 @@ max_wal_senders = 40
 max_connections = 200
 password_encryption = 'scram-sha-256'
 EOF
-      # Live queries rerun inside the server need kyber preloaded; it must be installed first.
+      # Live queries need kyber preloaded; it must be installed first.
       if [ -n "${KYBER_PRELOAD:-}" ]; then echo "shared_preload_libraries = 'kyber'" >> "$DIR/postgresql.conf"; fi
       # The specific roles first: pg_hba.conf takes the first line that matches.
       { echo "host all kyber_scram 127.0.0.1/32 scram-sha-256"

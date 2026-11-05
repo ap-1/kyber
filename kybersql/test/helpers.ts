@@ -1,32 +1,89 @@
+import { execFileSync } from "node:child_process";
+import { existsSync } from "node:fs";
+import net from "node:net";
+import { fileURLToPath } from "node:url";
 import { Postgres, type LiveBatch, type LiveEvent, type LiveQuery } from "../src/index.ts";
 
-/**
- * Where live queries can rerun on the test database: in the client where kyber is created in it,
- * and inside the server too where it is also preloaded. With neither, why the live tests skip.
- */
-export async function liveModes(url: string | undefined): Promise<{ modes: ("client" | "server")[]; skip: string | false }> {
-  if (!url) return { modes: [], skip: "KYBER_TEST_PG names no test database" };
+/** Why the live tests skip on the test database: unless kyber is created in it and preloaded on its server. */
+export async function liveSkip(url: string | undefined): Promise<string | false> {
+  if (!url) return "KYBER_TEST_PG names no test database";
   const sql = new Postgres(url, { max: 1 });
   try {
-    const installed = (await sql.unsafe("select 1 from pg_extension where extname = 'kyber'")).length > 0;
-    if (!installed) return { modes: [], skip: "kyber is not created in the test database (CREATE EXTENSION kyber)" };
-    const [{ server }] = (await sql.unsafe<{ server: string | null }[]>("select kyber.server() as server")) as [{ server: string | null }];
-    await allowClientPlugin(sql);
-    return { modes: server === null ? ["client"] : ["client", "server"], skip: false };
+    const installed = (await sql.query("select 1 from pg_extension where extname = 'kyber'")).length > 0;
+    if (!installed) return "kyber is not created in the test database (CREATE EXTENSION kyber)";
+    const [{ server }] = (await sql.query<{ server: string | null }>("select kyber.server() as server")) as [{ server: string | null }];
+    return server === null ? "kyber is not preloaded on the test server (shared_preload_libraries = 'kyber')" : false;
   } finally {
     await sql.end();
   }
 }
 
-/**
- * In the client, a replication connection loads the plugin, which output_plugin_libraries must list
- * where it exists. Set for this database alone: the worker's tests in databases of their own run on
- * a default install's value.
- */
-export async function allowClientPlugin(sql: Postgres): Promise<void> {
-  const [row] = (await sql.unsafe<{ list: string | null; db: string }[]>("select current_setting('output_plugin_libraries', true) as list, current_database() as db")) as [{ list: string | null; db: string }];
-  if (row.list === null || /\bkyber\b/.test(row.list)) return;
-  await sql.unsafe(`alter database "${row.db}" set output_plugin_libraries = 'pgoutput', 'test_decoding', 'kyber'`);
+/** Drops a test's database: a hook stops its worker first, whose active slot would keep DROP DATABASE out even WITH (FORCE). */
+export async function dropWithWorker(admin: Postgres, name: string): Promise<void> {
+  await admin.query(`drop database if exists ${name} with (force)`);
+}
+
+/** A throwaway cluster of a test's own, of the test server's Postgres, its kyber installed and preloaded, for what a shared server's other tests must not meet. */
+export interface OwnServer {
+  url: string;
+  /** Restarts it with these settings, until the next restart. */
+  restart(settings?: Record<string, string>): void;
+  /** Runs a script through its psql, stopping at the first error, and returns what it printed. */
+  psql(script: string): string;
+  stop(): void;
+}
+
+/** Why a test cannot have a server of its own: unless the test server's Postgres can be run from here. */
+export async function ownServerSkip(url: string | undefined): Promise<string | false> {
+  const skip = await liveSkip(url);
+  if (skip) return skip;
+  const bin = await bindir(url!);
+  return existsSync(`${bin}/initdb`) ? false : `the test server's Postgres is not on this machine (${bin})`;
+}
+
+async function bindir(url: string): Promise<string> {
+  const sql = new Postgres(url, { max: 1 });
+  try {
+    return (await sql.query<{ setting: string }>("select setting from pg_config where name = 'BINDIR'"))[0]!.setting;
+  } finally {
+    await sql.end();
+  }
+}
+
+/** The first port from `start` nothing listens on. */
+export async function freePort(start: number): Promise<number> {
+  for (let port = start; port < start + 30; port++) {
+    const free = await new Promise<boolean>((resolve) => {
+      const s = net.createServer();
+      s.once("error", () => resolve(false));
+      s.listen(port, "127.0.0.1", () => s.close(() => resolve(true)));
+    });
+    if (free) return port;
+  }
+  throw new Error(`No free port from ${start}`);
+}
+
+/** Starts one on the first free port from 50 above the test server's. */
+export async function ownServer(testUrl: string): Promise<OwnServer> {
+  const bin = await bindir(testUrl);
+  const port = await freePort(Number(new URL(testUrl).port) + 50);
+  const cluster = fileURLToPath(new URL("../../scripts/cluster.sh", import.meta.url));
+  const run = (...args: string[]) => execFileSync("bash", [cluster, ...args], { env: { ...process.env, KYBER_PRELOAD: "1" }, stdio: ["ignore", "pipe", "ignore"] }).toString().trim();
+  run("stop", String(port));
+  const url = run("start", bin, String(port));
+  const dir = `/tmp/kyber-cluster-${port}`;
+  const admin = new Postgres(url, { max: 1 });
+  await admin.query("create extension kyber");
+  await admin.end();
+  return {
+    url,
+    restart(settings = {}) {
+      const options = Object.entries(settings).map(([name, value]) => `-c ${name}=${value}`).join(" ");
+      execFileSync(`${bin}/pg_ctl`, ["-D", dir, "-o", `-p ${port} -k /tmp ${options}`, "-l", `${dir}.log`, "-w", "restart"], { env: { ...process.env, LANG: "en_US.UTF-8" }, stdio: "ignore" });
+    },
+    psql: (script) => execFileSync(`${bin}/psql`, ["-X", "-q", "-At", "-v", "ON_ERROR_STOP=1", url], { input: script, stdio: ["pipe", "pipe", "pipe"] }).toString(),
+    stop: () => void run("stop", String(port)),
+  };
 }
 
 /** Reads a live query's batches in the background, for a test to await one at a time. */
@@ -109,3 +166,14 @@ export function apply<R>(rows: readonly R[], events: LiveEvent<R[]>[]): R[] {
 }
 
 export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/** A repeatable random source, mulberry32: every bit of its output varies. A multiplication past 2^53 in a double would not, its low bits all zero. */
+export function randomFrom(seed: number): (n: number) => number {
+  let state = seed | 0;
+  return (n) => {
+    state = (state + 0x6d2b79f5) | 0;
+    let t = Math.imul(state ^ (state >>> 15), 1 | state);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) % n;
+  };
+}

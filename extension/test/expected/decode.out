@@ -1,101 +1,142 @@
--- The output plugin, through the SQL interface to a slot: which committed transactions reach a
--- read set. Each line is H <xid> <lsn> <subscriptions>; the xid and LSN vary, so they are blanked.
--- Slots made by this session name the plugin, which output_plugin_libraries must list where it exists.
-DO $$ BEGIN
-  IF EXISTS (SELECT FROM pg_settings WHERE name = 'output_plugin_libraries') THEN
-    PERFORM set_config('output_plugin_libraries', 'pgoutput, test_decoding, kyber', false);
+-- Which committed transactions reach which live query, through the worker's decoding: each write is followed by the queries it reached, as the bodies kyber.next returns say.
+CREATE TEMP TABLE reader (after bigint NOT NULL, epoch bigint NOT NULL);
+CREATE TEMP TABLE watching (id bigint PRIMARY KEY, label text NOT NULL);
+-- Makes a query live on channel 7 under a label, and reads its first result.
+CREATE PROCEDURE watch(label text, q text, settings text[] DEFAULT NULL) LANGUAGE plpgsql AS $$
+DECLARE
+  s record;
+  seen bigint;
+  first boolean := false;
+BEGIN
+  SELECT * INTO s FROM kyber.subscribe(7, q, NULL, settings);
+  INSERT INTO watching VALUES (s.id, label);
+  IF NOT EXISTS (SELECT FROM reader) THEN
+    INSERT INTO reader VALUES (0, s.epoch);
+  END IF;
+  COMMIT;
+  SELECT after INTO seen FROM reader;
+  FOR i IN 1..100 LOOP
+    SELECT coalesce(max(n.seq), seen), coalesce(bool_or(n.sub = s.id), false) INTO seen, first FROM kyber.next(7, seen, 200, s.epoch) n WHERE n.sub > 0;
+    EXIT WHEN first;
+  END LOOP;
+  UPDATE reader SET after = seen;
+  IF NOT first THEN
+    RAISE EXCEPTION 'no first result for %', label;
   END IF;
 END $$;
+-- The labels of the queries reached since the last call, once the worker has passed every commit so far. kyber.next returns as soon as it has bodies: its last row says whether the worker had passed the position.
+CREATE FUNCTION reached() RETURNS text LANGUAGE plpgsql AS $$
+DECLARE
+  c record;
+  pos pg_lsn := kyber.position();
+  seen bigint;
+  passed boolean := false;
+  labels text;
+BEGIN
+  SELECT * INTO c FROM reader;
+  seen := c.after;
+  CREATE TEMP TABLE bodies (seq bigint, sub bigint, body jsonb) ON COMMIT DROP;
+  FOR i IN 1..100 LOOP
+    INSERT INTO bodies SELECT seq, sub, body::jsonb FROM kyber.next(7, seen, 10000, c.epoch, pos);
+    SELECT coalesce(max(seq) FILTER (WHERE sub > 0), seen), coalesce(bool_or(sub = -1 AND (body->>'processed')::pg_lsn >= pos), false) INTO seen, passed FROM bodies;
+    EXIT WHEN passed;
+  END LOOP;
+  UPDATE reader SET after = seen;
+  SELECT string_agg(DISTINCT w.label, ',' ORDER BY w.label) INTO labels FROM bodies b JOIN watching w ON w.id = b.sub;
+  RETURN coalesce(labels, '-');
+END $$;
+CREATE FUNCTION forget(which text) RETURNS void LANGUAGE sql AS $$
+  SELECT kyber.unsubscribe(id) FROM watching WHERE label = which;
+  DELETE FROM watching WHERE label = which;
+$$;
 CREATE TABLE things (id int PRIMARY KEY, k int NOT NULL, v text);
 CREATE INDEX ON things (k);
 INSERT INTO things SELECT g, g % 10, 'v' FROM generate_series(1, 200) g;
 ANALYZE things;
-SELECT 'init' FROM pg_create_logical_replication_slot('kyber_regress', 'kyber');
- ?column? 
-----------
- init
-(1 row)
-
--- Subscription 1 reads k = 3 by its index; subscription 2 reads the whole table.
-BEGIN;
-SET LOCAL enable_seqscan = off;
-SET LOCAL enable_bitmapscan = off;
-SELECT kyber.capture_begin();
- capture_begin 
----------------
- 
-(1 row)
-
-SELECT count(*) FROM things WHERE k = 3;
- count 
--------
-    20
-(1 row)
-
-SELECT (kyber.capture_end('kyber_regress', '1')::jsonb -> 'relations' -> 0) - 'oid';
-                              ?column?                               
----------------------------------------------------------------------
- {"keys": 20, "name": "public.things", "coarse": false, "ranges": 1}
-(1 row)
-
-COMMIT;
-SELECT kyber.watch('kyber_regress', '2', 'R ' || 'things'::regclass::oid || E' C\n');
- watch 
--------
- 
-(1 row)
-
-INSERT INTO things VALUES (1001, 5, 'outside');      -- reaches 2
-INSERT INTO things VALUES (1002, 3, 'inside');       -- reaches 1 and 2
-UPDATE things SET v = 'w' WHERE id = 13;              -- a row 1 read: 1 and 2
-UPDATE things SET k = 4 WHERE id = 23;                -- moves out of 1's range: its key reaches 1 (and 2)
-BEGIN; INSERT INTO things VALUES (1003, 3, 'x'); ROLLBACK;   -- rolled back: nothing
-SELECT kyber.unwatch('kyber_regress', '2');
- unwatch 
+-- One query reads k = 3 by its index, the other the whole table.
+CALL watch('range', 'SELECT count(*) FROM things WHERE k = 3', ARRAY['enable_seqscan', 'off', 'enable_bitmapscan', 'off']);
+CALL watch('whole', 'SELECT count(*) FROM things');
+SELECT reached();
+ reached 
 ---------
+ -
+(1 row)
+
+INSERT INTO things VALUES (1001, 5, 'outside');
+SELECT reached();                                     -- whole
+ reached 
+---------
+ whole
+(1 row)
+
+INSERT INTO things VALUES (1002, 3, 'inside');
+SELECT reached();                                     -- range, whole
+   reached   
+-------------
+ range,whole
+(1 row)
+
+UPDATE things SET v = 'w' WHERE id = 13;
+SELECT reached();                                     -- a row range read: range, whole
+   reached   
+-------------
+ range,whole
+(1 row)
+
+UPDATE things SET k = 4 WHERE id = 23;
+SELECT reached();                                     -- moves out of range: its key reaches range, and whole
+   reached   
+-------------
+ range,whole
+(1 row)
+
+BEGIN; INSERT INTO things VALUES (1003, 3, 'x'); ROLLBACK;
+SELECT reached();                                     -- rolled back: nothing
+ reached 
+---------
+ -
+(1 row)
+
+SELECT forget('whole');
+ forget 
+--------
  
 (1 row)
 
-UPDATE things SET v = 'w' WHERE id = 14;              -- k = 4, outside 1: nothing
-SELECT regexp_replace(data, '^H [0-9]+ [0-9A-F]+/[0-9A-F]+ ', 'H ') FROM pg_logical_slot_get_changes('kyber_regress', NULL, NULL);
- regexp_replace 
-----------------
- H 2
- H 1,2
- H 1,2
- H 1,2
-(4 rows)
-
--- Another role's read set is refused on this slot.
-CREATE ROLE kyber_other;
-GRANT USAGE ON SCHEMA kyber TO kyber_other;
-SET ROLE kyber_other;
-SELECT kyber.watch('kyber_regress', '3', E'A\n');
- watch 
--------
- 
+UPDATE things SET v = 'w' WHERE id = 14;
+SELECT reached();                                     -- k = 4, outside range, and whole is gone: nothing
+ reached 
+---------
+ -
 (1 row)
 
-RESET ROLE;
-SELECT data FROM pg_logical_slot_get_changes('kyber_regress', NULL, NULL);
- data 
-------
-(0 rows)
-
-SELECT pg_drop_replication_slot('kyber_regress');
- pg_drop_replication_slot 
---------------------------
- 
-(1 row)
-
-REVOKE USAGE ON SCHEMA kyber FROM kyber_other;
-DROP ROLE kyber_other;
--- Values that a session's settings would print differently travel in binary: a date captured
--- under DateStyle 'SQL, DMY' still matches the same date.
+-- Values that a session's settings would print differently are compared in binary: a date read under DateStyle 'SQL, DMY' still matches the same date.
 CREATE TABLE days (id int PRIMARY KEY, d date NOT NULL);
 CREATE INDEX ON days (d);
 INSERT INTO days SELECT g, date '2031-01-01' + g FROM generate_series(1, 500) g;
 ANALYZE days;
+CALL watch('day', $$SELECT count(*) FROM days WHERE d = '2031-03-10'$$, ARRAY['DateStyle', 'SQL, DMY', 'enable_seqscan', 'off', 'enable_bitmapscan', 'off']);
+SELECT reached();
+ reached 
+---------
+ -
+(1 row)
+
+INSERT INTO days VALUES (9001, '2032-10-03');
+SELECT reached();                                     -- 3 October: nothing
+ reached 
+---------
+ -
+(1 row)
+
+INSERT INTO days VALUES (9002, '2031-03-10');
+SELECT reached();                                     -- 10 March, as read: day
+ reached 
+---------
+ day
+(1 row)
+
+-- Ranges on an enum, an array and a column retyped under the query.
 CREATE TYPE dmood AS ENUM ('sad', 'ok', 'happy');
 CREATE TABLE dmoods (id int PRIMARY KEY, m dmood, tags text[], code text);
 CREATE INDEX ON dmoods (m);
@@ -103,235 +144,159 @@ CREATE INDEX ON dmoods USING gin (tags);
 CREATE INDEX ON dmoods (code);
 INSERT INTO dmoods SELECT g, (ARRAY['sad','ok','happy'])[g % 3 + 1]::dmood, ARRAY['t' || (g % 50)], 'c' || g FROM generate_series(1, 3000) g;
 ANALYZE dmoods;
+CALL watch('moods', $$SELECT (SELECT count(*) FROM dmoods WHERE m = 'happy'), (SELECT count(*) FROM dmoods WHERE tags @> ARRAY['t7']), (SELECT count(*) FROM dmoods WHERE code = 'c7')$$, ARRAY['enable_seqscan', 'off']);
+SELECT reached();
+ reached 
+---------
+ -
+(1 row)
+
+UPDATE dmoods SET m = 'sad' WHERE id = 3001;
+SELECT reached();                                     -- no such row: nothing
+ reached 
+---------
+ -
+(1 row)
+
+UPDATE dmoods SET m = 'happy' WHERE id = 1;
+SELECT reached();                                     -- into the enum range: moods
+ reached 
+---------
+ moods
+(1 row)
+
+UPDATE dmoods SET tags = ARRAY['t7', 'x'] WHERE id = 2;
+SELECT reached();                                     -- into the array range: moods
+ reached 
+---------
+ moods
+(1 row)
+
+ALTER TABLE dmoods ALTER code TYPE varchar;
+SELECT reached();                                     -- DDL on a table it read: moods
+ reached 
+---------
+ moods
+(1 row)
+
+BEGIN; ALTER TABLE dmoods ALTER code TYPE text; UPDATE dmoods SET code = 'c8' WHERE id = 9; COMMIT;
+SELECT reached();                                     -- a change after the column changed type, in one transaction: a match, moods
+ reached 
+---------
+ moods
+(1 row)
+
+-- A partition attached under a query of its parent: rows appear.
 CREATE TABLE parent (id int, k int) PARTITION BY RANGE (id);
 CREATE TABLE part1 PARTITION OF parent FOR VALUES FROM (0) TO (100);
 CREATE TABLE part2 (id int, k int);
 INSERT INTO part1 VALUES (1, 1);
 INSERT INTO part2 VALUES (150, 1);
-SELECT 'init' FROM pg_create_logical_replication_slot('kyber_regress2', 'kyber');
+CALL watch('parent', 'SELECT count(*) FROM parent');
+SELECT reached();
+ reached 
+---------
+ -
+(1 row)
+
+ALTER TABLE parent ATTACH PARTITION part2 FOR VALUES FROM (100) TO (200);
+SELECT reached();                                     -- parent
+ reached 
+---------
+ parent
+(1 row)
+
+-- A function replaced under a live query reaches it, with no table written. Every query runs again, and one whose result does not change sends nothing.
+CREATE TABLE replaced (id int PRIMARY KEY);
+INSERT INTO replaced VALUES (1);
+CREATE FUNCTION replaced_f(int) RETURNS int LANGUAGE plpgsql STABLE AS 'BEGIN RETURN $1; END';
+CREATE FUNCTION replaced_h(int) RETURNS int LANGUAGE plpgsql STABLE AS 'BEGIN RETURN $1; END';
+CALL watch('replaced', 'SELECT replaced_f(id) FROM replaced');
+SELECT reached();
+ reached 
+---------
+ -
+(1 row)
+
+CREATE OR REPLACE FUNCTION replaced_h(int) RETURNS int LANGUAGE plpgsql STABLE AS 'BEGIN RETURN $1 + 1; END';
+SELECT reached();                                     -- no query calls it: nothing
+ reached 
+---------
+ -
+(1 row)
+
+CREATE OR REPLACE FUNCTION replaced_f(int) RETURNS int LANGUAGE plpgsql STABLE AS 'BEGIN RETURN $1 + 1; END';
+SELECT reached();                                     -- replaced
+ reached  
+----------
+ replaced
+(1 row)
+
+-- Any role can write a logical decoding message with kyber's prefix, naming any role, and the plugin reads none: one that would drop a live query leaves it live, and one whose length runs past its end crashes nothing.
+CREATE ROLE kyber_plain;
+SELECT 'kyber_worker_' || oid AS slot FROM pg_database WHERE datname = current_database() \gset
+SELECT id AS target FROM watching WHERE label = 'replaced' \gset
+SET ROLE kyber_plain;
+SELECT 'emitted' FROM pg_logical_emit_message(false, 'kyber', :'slot' || E'\n10\ndrop\n' || :'target' || E'\n');
  ?column? 
 ----------
- init
+ emitted
 (1 row)
 
-BEGIN;
-SET LOCAL DateStyle = 'SQL, DMY';
-SET LOCAL enable_seqscan = off;
-SET LOCAL enable_bitmapscan = off;
-SELECT kyber.capture_begin();
- capture_begin 
----------------
- 
-(1 row)
-
-SELECT count(*) FROM days WHERE d = '2031-03-10';
- count 
--------
-     1
-(1 row)
-
-SELECT (kyber.capture_end('kyber_regress2', '10')::jsonb -> 'relations' -> 0) - 'oid';
-                             ?column?                             
-------------------------------------------------------------------
- {"keys": 1, "name": "public.days", "coarse": false, "ranges": 1}
-(1 row)
-
-COMMIT;
-BEGIN;
-SET LOCAL enable_seqscan = off;
-SELECT kyber.capture_begin();
- capture_begin 
----------------
- 
-(1 row)
-
-SELECT count(*) FROM dmoods WHERE m = 'happy';
- count 
--------
-  1000
-(1 row)
-
-SELECT count(*) FROM dmoods WHERE tags @> ARRAY['t7'];
- count 
--------
-    60
-(1 row)
-
-SELECT count(*) FROM dmoods WHERE code = 'c7';
- count 
--------
-     1
-(1 row)
-
-SELECT kyber.capture_end('kyber_regress2', '11')::jsonb -> 'refused';
+SELECT 'emitted' FROM pg_logical_emit_message(true, 'kyber', :'slot' || E'\n10\ndrop\n' || :'target' || E'\n');
  ?column? 
 ----------
- null
+ emitted
 (1 row)
 
-COMMIT;
-BEGIN;
-SELECT kyber.capture_begin();
- capture_begin 
----------------
- 
-(1 row)
-
-SELECT count(*) FROM parent;
- count 
--------
-     1
-(1 row)
-
-SELECT kyber.capture_end('kyber_regress2', '12')::jsonb -> 'refused';
+SELECT 'emitted' FROM pg_logical_emit_message(false, 'kyber', :'slot' || E'\n10\nset\n' || :'target' || E'\nR 1 K 1:23\nI 18446744073709551615\nx\n');
  ?column? 
 ----------
- null
+ emitted
 (1 row)
 
-COMMIT;
-INSERT INTO days VALUES (9001, '2032-10-03');            -- 3 October: nothing
-INSERT INTO days VALUES (9002, '2031-03-10');            -- 10 March, as captured: 10
-UPDATE dmoods SET m = 'sad' WHERE id = 3001;               -- no such row: nothing
-UPDATE dmoods SET m = 'happy' WHERE id = 1;                -- into the enum range: 11
-UPDATE dmoods SET tags = ARRAY['t7', 'x'] WHERE id = 2;    -- into the array range: 11
-ALTER TABLE dmoods ALTER code TYPE int USING length(code); -- DDL on a table 11 read: 11
-UPDATE dmoods SET code = 8 WHERE id = 9;                   -- the column changed type: a match, 11
-ALTER TABLE parent ATTACH PARTITION part2 FOR VALUES FROM (100) TO (200);  -- rows appear in parent: 12
-SELECT regexp_replace(data, '^H [0-9]+ [0-9A-F]+/[0-9A-F]+ ', 'H ') FROM pg_logical_slot_get_changes('kyber_regress2', NULL, NULL);
- regexp_replace 
-----------------
- H 10
- H 11
- H 11
- H 11
- H 11
- H 12
-(6 rows)
-
--- A commit in the WAL before a read set, which the read set's snapshot does not show, is reported
--- for it at once: here a snapshot written by hand that lists a committed transaction as running.
-CREATE TABLE late (id int PRIMARY KEY);
-SELECT pg_current_xact_id()::text AS before \gset
-INSERT INTO late VALUES (1);
--- The insert's xid is before + 1: a snapshot whose xmax is that xid does not show it (13), one
--- whose xmin is past it does (14).
-SELECT kyber.watch('kyber_regress2', '13', 'S ' || (:'before'::bigint + 1)::text || ' ' || (:'before'::bigint + 1)::text || E'\nR ' || 'late'::regclass::oid || E' C\n');
- watch 
--------
- 
-(1 row)
-
-SELECT kyber.watch('kyber_regress2', '14', 'S ' || (:'before'::bigint + 2)::text || ' ' || (:'before'::bigint + 2)::text || E'\nR ' || 'late'::regclass::oid || E' C\n');
- watch 
--------
- 
-(1 row)
-
-SELECT regexp_replace(data, '^H [0-9]+ [0-9A-F]+/[0-9A-F]+ ', 'H ') FROM pg_logical_slot_get_changes('kyber_regress2', NULL, NULL);
- regexp_replace 
-----------------
- H 13
-(1 row)
-
-SELECT pg_drop_replication_slot('kyber_regress2');
- pg_drop_replication_slot 
---------------------------
- 
-(1 row)
-
--- Past logical_decoding_work_mem a transaction is streamed: its changes are matched as it writes,
--- and only its commit reports what they reached. An abort forgets it, a subtransaction's its own.
-SET logical_decoding_work_mem = '64kB';
-CREATE TABLE streamed (id int PRIMARY KEY, k int NOT NULL);
-CREATE INDEX ON streamed (k);
-INSERT INTO streamed SELECT g, g % 10 FROM generate_series(1, 200) g;
-ANALYZE streamed;
-CREATE TABLE streamed_other (id int PRIMARY KEY);
-SELECT 'init' FROM pg_create_logical_replication_slot('kyber_stream', 'kyber');
- ?column? 
+RESET ROLE;
+DROP ROLE kyber_plain;
+UPDATE replaced SET id = 2;
+SELECT reached();                                     -- replaced, still live
+ reached  
 ----------
- init
+ replaced
 (1 row)
 
-BEGIN;
-SET LOCAL enable_seqscan = off;
-SET LOCAL enable_bitmapscan = off;
-SELECT kyber.capture_begin();
- capture_begin 
----------------
- 
+-- A value of a domain is read as its base type while decoding: reading it runs no check, which in the worker would be any role's function run as a superuser.
+CREATE FUNCTION checked_says(int[]) RETURNS boolean LANGUAGE plpgsql AS $$ BEGIN IF current_setting('application_name') = 'kyber worker' AND (SELECT rolsuper FROM pg_roles WHERE rolname = current_user) THEN RAISE EXCEPTION 'a domain check ran as a superuser in the worker'; END IF; RETURN true; END $$;
+CREATE DOMAIN checked_ints AS int[] CHECK (checked_says(VALUE));
+CREATE TABLE checked (id int PRIMARY KEY, a checked_ints);
+CREATE INDEX ON checked USING gin (a);
+INSERT INTO checked SELECT g, ARRAY[g]::checked_ints FROM generate_series(1, 2000) g;
+ANALYZE checked;
+CALL watch('checked', 'SELECT count(*) FROM checked WHERE a @> ARRAY[5]', ARRAY['enable_seqscan', 'off']);
+SELECT reached();
+ reached 
+---------
+ -
 (1 row)
 
-SELECT count(*) FROM streamed WHERE k = 3;
- count 
--------
-    20
+INSERT INTO checked VALUES (9001, ARRAY[6]);
+SELECT reached();                                     -- no 5: nothing
+ reached 
+---------
+ -
 (1 row)
 
-SELECT kyber.capture_end('kyber_stream', '1') IS NOT NULL;
- ?column? 
-----------
- t
+INSERT INTO checked VALUES (9002, ARRAY[5]);
+SELECT reached();                                     -- 5: checked
+ reached 
+---------
+ checked
 (1 row)
 
-COMMIT;
-SELECT kyber.watch('kyber_stream', '2', 'R ' || 'streamed'::regclass::oid || E' C\n');
- watch 
--------
- 
-(1 row)
-
-INSERT INTO streamed SELECT g, 3 FROM generate_series(1000, 6000) g;                     -- reaches 1 and 2
-INSERT INTO streamed SELECT g, 4 FROM generate_series(10000, 15000) g;                   -- reaches 2
-BEGIN; INSERT INTO streamed SELECT g, 3 FROM generate_series(20000, 25000) g; ROLLBACK;  -- rolled back: nothing
-BEGIN;
-INSERT INTO streamed_other VALUES (1);
-SAVEPOINT a;
-INSERT INTO streamed SELECT g, 3 FROM generate_series(30000, 35000) g;
-ROLLBACK TO a;
-INSERT INTO streamed VALUES (40000, 4);
-COMMIT;                                                                                  -- its savepoint's rows are gone: reaches 2
-BEGIN;
-SAVEPOINT a;
-SAVEPOINT b;
-INSERT INTO streamed SELECT g, 3 FROM generate_series(50000, 55000) g;
-RELEASE b;
-ROLLBACK TO a;
-INSERT INTO streamed_other VALUES (2);
-COMMIT;                                                                                  -- a child of a rolled-back savepoint: nothing
-BEGIN;
-SAVEPOINT a;
-INSERT INTO streamed SELECT g, 3 FROM generate_series(60000, 65000) g;
-RELEASE a;
-COMMIT;                                                                                  -- a released savepoint: reaches 1 and 2
-SELECT regexp_replace(data, '^H [0-9]+ [0-9A-F]+/[0-9A-F]+ ', 'H ') FROM pg_logical_slot_get_changes('kyber_stream', NULL, NULL);
- regexp_replace 
-----------------
- H 1,2
- H 2
- H 2
- H 1,2
-(4 rows)
-
--- They were streamed: without that, every line above would be the same.
+-- Its slot would keep the next run's DROP DATABASE out.
 DO $$ BEGIN
-  FOR i IN 1 .. 100 LOOP
-    EXIT WHEN (SELECT stream_txns > 0 FROM pg_stat_replication_slots WHERE slot_name = 'kyber_stream');
-    PERFORM pg_sleep(0.1);
-    PERFORM pg_stat_clear_snapshot();
+  PERFORM pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = current_database() AND backend_type = 'kyber worker';
+  FOR i IN 1..100 LOOP
+    EXIT WHEN NOT EXISTS (SELECT FROM pg_replication_slots WHERE database = current_database() AND active);
+    PERFORM pg_sleep(0.05);
   END LOOP;
 END $$;
-SELECT stream_txns > 0 AS streamed FROM pg_stat_replication_slots WHERE slot_name = 'kyber_stream';
- streamed 
-----------
- t
-(1 row)
-
-SELECT pg_drop_replication_slot('kyber_stream');
- pg_drop_replication_slot 
---------------------------
- 
-(1 row)
-
-RESET logical_decoding_work_mem;
