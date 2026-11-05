@@ -525,4 +525,40 @@ describe("the worker's slot, on a server of its own", { skip: skipped, concurren
     await sql.end();
     await admin.unsafe(`drop database ${name} with (force)`);
   });
+
+  test("a row decoded from before a column was retyped, after a rerun already took in the retype", { timeout: 60_000 }, async () => {
+    const { name, sql } = await fresh();
+    await sql.unsafe("create table at_lock (id int primary key)");
+    await sql.unsafe("insert into at_lock values (1)");
+    // Enough rows that the query reads by its index, so that each change is deformed to be matched.
+    await sql.unsafe("create table at_row (id int primary key, a int, c int, b text)");
+    await sql.unsafe("insert into at_row select g, g, 0, 'x' from generate_series(1, 2000) g");
+    await sql.unsafe("analyze at_row");
+    const live = await sql.unsafe<{ c: number }[]>("select t.c from at_lock l, at_row t where t.id = 5 and l.id = 1").watch();
+    const pid = (await workerPid(name))!;
+    const holder = new Postgres(at(name), { max: 1 });
+    let unlock!: () => void;
+    const unlocked = new Promise<void>((r) => (unlock = r));
+    const held = holder.transaction(async (tx) => {
+      await tx.unsafe("lock at_lock in access exclusive mode");
+      // The worker waits on the lock, in the middle of a rerun.
+      await sql.unsafe("update at_row set c = c + 1 where id = 5");
+      await until("the worker waits on the lock", 10_000, async () => (await admin.unsafe(`select 1 from pg_stat_activity where pid = ${pid} and wait_event_type = 'Lock'`)).length > 0);
+      // Decoding has not reached this row yet when the rerun takes in the retype.
+      await sql.unsafe("update at_row set a = -4 where id = 6");
+      await sql.unsafe("alter table at_row alter column a type text using a::text");
+      await unlocked;
+    });
+    await until("the retype committed", 10_000, async () => (await admin.unsafe<{ t: string }[]>(`select 1 from pg_stat_activity where datname = '${name}' and query like 'alter table at_row%' and state = 'active'`)).length === 0);
+    await sleep(200);
+    unlock();
+    await held;
+    await holder.end();
+    await live.sync({ timeout: 20_000 });
+    assert.deepEqual(live.data, [{ c: 1 }]);
+    assert.equal(await workerPid(name), pid, "the worker read the old row with the layout it had");
+    await live.close();
+    await sql.end();
+    await admin.unsafe(`drop database ${name} with (force)`);
+  });
 });

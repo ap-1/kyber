@@ -1119,6 +1119,8 @@ static dlist_head dirty_queue = DLIST_STATIC_INIT(dirty_queue);
 static LogicalDecodingContext *dctx = NULL;
 /* Whether the persistent slot is this worker's to keep or drop. */
 static bool slot_held = false;
+/* Decoding failed: a worker resuming the slot would meet the same record, every time. */
+static bool slot_broken = false;
 static XLogRecPtr confirmed = InvalidXLogRecPtr;
 static uint64 reruns = 0;
 static HTAB *kept_plans = NULL;
@@ -1130,16 +1132,45 @@ static HTAB *kept_plans = NULL;
  */
 static uint64 invalidations = 1;
 
+/*
+ * One process decodes and reruns, and the two see the catalogs at different times: decoding as of each
+ * commit it replays, a rerun as of now. Their caches agree except while a catalog change is committed
+ * and not yet decoded, when a relation cached under one would be wrong under the other: a rerun could
+ * read a table with the descriptor from before a column was dropped, and nothing would invalidate it,
+ * since the message was taken in already. So from an invalidation until decoding has passed the WAL as
+ * it stood then, the caches are emptied between decoding and rerunning (the SQL functions that decode
+ * empty them at each end for this reason). Nothing else pays for this: it costs the plans kept across
+ * reruns, only around a catalog change.
+ */
+static bool catalog_moved = true;
+static XLogRecPtr catalog_moved_at = InvalidXLogRecPtr;
+static bool emptying_caches = false;
+
 static void
 count_relcache_invalidation(Datum arg, Oid relid)
 {
 	invalidations++;
+	if (!emptying_caches)
+		catalog_moved = true;
 }
 
 static void
 count_syscache_invalidation(Datum arg, int cacheid, uint32 hashvalue)
 {
 	invalidations++;
+	if (!emptying_caches)
+		catalog_moved = true;
+}
+
+static void
+empty_caches(void)
+{
+	emptying_caches = true;
+	SetCurrentStatementStartTimestamp();
+	StartTransactionCommand();
+	InvalidateSystemCaches();
+	CommitTransactionCommand();
+	emptying_caches = false;
 }
 
 static void
@@ -1875,6 +1906,17 @@ static void
 decode_available(void)
 {
 	XLogRecPtr	end = flush_ptr();
+	bool		reads = dctx->reader->EndRecPtr < end;
+	bool		mixed;
+
+	if (catalog_moved)
+	{
+		catalog_moved = false;
+		catalog_moved_at = RecoveryInProgress() ? end : GetXLogInsertRecPtr();
+	}
+	mixed = reads && dctx->reader->EndRecPtr < catalog_moved_at;
+	if (mixed)
+		empty_caches();
 	while (dctx->reader->EndRecPtr < end)
 	{
 		char	   *errm = NULL;
@@ -1886,6 +1928,8 @@ decode_available(void)
 			LogicalDecodingProcessRecord(dctx, dctx->reader);
 		CHECK_FOR_INTERRUPTS();
 	}
+	if (mixed || (reads && catalog_moved))
+		empty_caches();
 	if (dctx->reader->EndRecPtr > confirmed)
 	{
 		LogicalConfirmReceivedLocation(dctx->reader->EndRecPtr);
@@ -3094,7 +3138,7 @@ worker_exit(int code, Datum arg)
 
 	if (slot_held)
 	{
-		kept = hash_get_num_entries(subs) > 0;
+		kept = hash_get_num_entries(subs) > 0 && !slot_broken;
 		LWLockReleaseAll();
 		slot_name(name, MyDatabaseId);
 		if (!kept && SearchNamedReplicationSlot(name, true) != NULL)
@@ -3314,7 +3358,16 @@ kyber_worker_main(Datum arg)
 		XLogRecPtr	decoded;
 
 		CHECK_FOR_INTERRUPTS();
-		decode_available();
+		PG_TRY();
+		{
+			decode_available();
+		}
+		PG_CATCH();
+		{
+			slot_broken = true;
+			PG_RE_THROW();
+		}
+		PG_END_TRY();
 		decoded = dctx->reader->EndRecPtr;
 		if (resume_note[0] != '\0')
 		{
