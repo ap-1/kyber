@@ -176,6 +176,33 @@ describe("delivery in shared memory", { skip }, () => {
     await after.close();
   });
 
+  test("a client waiting for a position is answered while its own open transaction has WAL the worker can see only part of", { timeout: 60_000 }, async () => {
+    const channel = "7700000009";
+    const { epoch } = await subscribe(channel, "select id from things where id = 10");
+    const after = (await first(channel, epoch)).at(-1)!.seq;
+    await sql.transaction(async (tx) => {
+      const [{ pos }] = (await tx.query<{ pos: string }>("select kyber.position()::text as pos")) as [{ pos: string }];
+      const [{ start }] = (await tx.query<{ start: string }>("select pg_current_wal_insert_lsn()::text as start")) as [{ start: string }];
+      // One record many pages long, inserted and not flushed: the WAL writer flushes the pages it has filled, so the flush position comes to rest inside it, past the position this client waits for.
+      await tx.query("select pg_logical_emit_message(true, 'kyber-test', repeat('x', 400000))");
+      const [{ end }] = (await tx.query<{ end: string }>("select pg_current_wal_insert_lsn()::text as end")) as [{ end: string }];
+      let inside = false;
+      for (let i = 0; i < 200 && !inside; i++) {
+        inside = ((await admin.query<{ inside: boolean }>("select pg_current_wal_flush_lsn() > $1::pg_lsn and pg_current_wal_flush_lsn() < $2::pg_lsn as inside", [start, end])) as [{ inside: boolean }])[0].inside;
+        if (!inside) await sleep(25);
+      }
+      assert.ok(inside, "the WAL writer flushed part of the record, or this case proves nothing");
+      await sleep(300);
+      const started = Date.now();
+      const rows = await tx.query<{ sub: string; body: string }>("select sub::text, body from kyber.next($1, $2, 15000, $3, $4::pg_lsn)", [channel, after, String(epoch), pos]);
+      assert.ok(Date.now() - started < 5000, `answered in ${Date.now() - started} ms`);
+      const last = rows.at(-1)!;
+      assert.equal(last.sub, "-1");
+      const processed = (JSON.parse(last.body) as { processed: string }).processed;
+      assert.ok(((await admin.query<{ past: boolean }>("select $1::pg_lsn >= $2::pg_lsn as past", [processed, pos])) as [{ past: boolean }])[0].past, `past the position: ${processed} for ${pos}`);
+    });
+  });
+
   test("a subscription follows its transaction: rolled back it never was, and its first result shows what the commit wrote", async () => {
     const channel = "7700000002";
     const rollback = new Error("rolled back");

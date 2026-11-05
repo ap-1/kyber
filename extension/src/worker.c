@@ -1579,6 +1579,23 @@ flush_ptr(void)
 #endif
 }
 
+/*
+ * Reads a page of WAL for decoding. A record can begin before the flush position and end past it: the
+ * WAL writer flushes the pages it has filled, and a transaction still open wrote the rest. Postgres's
+ * own reader would then wait for another backend to flush the rest, perhaps the very client that
+ * waits on this worker inside that transaction, until the next record anyone logs. The worker flushes
+ * the record itself, as kyber.position() does: every byte of it is reserved, so the flush comes at once
+ * (and goes no further than what is reserved, which no flush can pass).
+ * A standby's replay position is always at a record's end.
+ */
+static int
+read_worker_page(XLogReaderState *state, XLogRecPtr targetPagePtr, int reqLen, XLogRecPtr targetRecPtr, char *cur_page)
+{
+	if (!in_recovery && targetPagePtr + reqLen > flush_ptr())
+		XLogFlush(Min(targetPagePtr + reqLen, GetXLogInsertEndRecPtr()));
+	return read_local_xlog_page(state, targetPagePtr, reqLen, targetRecPtr, cur_page);
+}
+
 static void clear_decoding_flag(void);
 
 static void
@@ -1605,7 +1622,7 @@ start_decoding(void)
 
 	old = MemoryContextSwitchTo(worker_cxt);
 	dctx = CreateDecodingContext(InvalidXLogRecPtr, NIL, false,
-								 XL_ROUTINE(.page_read = read_local_xlog_page,
+								 XL_ROUTINE(.page_read = read_worker_page,
 											.segment_open = wal_segment_open,
 											.segment_close = wal_segment_close),
 								 worker_prepare_write, worker_write, NULL);
