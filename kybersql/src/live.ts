@@ -137,6 +137,11 @@ const SYNC_TIMEOUT_MS = 10_000;
 /** How often, and for how long, a client asks the primary to log what a slot on a standby waits for. */
 const NUDGE_EVERY_MS = 200;
 const NUDGE_MS = 60_000;
+/** A statement that failed through no fault of its own: a connection lost, a server restarting, a recovery conflict. */
+const transient = (e: unknown): boolean => {
+  const { name, code } = e as { name?: string; code?: string };
+  return name === "ConnectionError" || (code !== undefined && /^(40001|57P0[123]|08|CONNECT|ECONN)/.test(code));
+};
 /** How long a body for a subscription not known yet waits for the kyber.subscribe calls in flight. */
 const MAKING_WAIT_MS = 5_000;
 
@@ -1072,6 +1077,8 @@ class Server {
   /** On a standby: asks the primary to log what a new worker's slot waits for. */
   readonly #nudge: (() => Promise<unknown>) | undefined;
   #nudging = false;
+  /** How long a first subscription on a standby keeps trying. */
+  #makingUntil: number | undefined;
   /** Whether the worker of this epoch has answered: from then on its slot is ready. */
   #heard = false;
 
@@ -1109,6 +1116,10 @@ class Server {
         formatLsn(target),
       ]);
       await this.#apply(r.rows as [string, string, string][], h);
+    } catch (e) {
+      // Recovery cancelled the wait, or the server restarted: the caller looks again, within its own deadline.
+      if (!transient(e)) throw e;
+      await new Promise((r) => setTimeout(r, 50).unref());
     } finally {
       h.release();
     }
@@ -1130,7 +1141,10 @@ class Server {
         await Promise.race([Promise.allSettled([...this.#making]), new Promise((r) => setTimeout(r, MAKING_WAIT_MS).unref())]);
       }
       const bodies = rows.map(([seq, id, body]) => [seq, id, JSON.parse(body) as Record<string, unknown>] as const);
-      if (rows.some(([, id]) => id !== "0" && id !== "-1")) this.#heard = true;
+      if (rows.some(([, id]) => id !== "0" && id !== "-1")) {
+        this.#heard = true;
+        this.#makingUntil = undefined;
+      }
       for (const [, id, body] of bodies) {
         const sub = this.#byId.get(id);
         if (!sub || !Array.isArray(body.cols)) continue;
@@ -1212,9 +1226,9 @@ class Server {
       this.#ids.set(sub, id);
       this.#listening ??= this.#listen();
     } catch (e) {
-      // On a standby, recovery may cancel any statement, and it can simply be made again.
-      if (this.#nudge && (e as { code?: string }).code === "40001" && !sub.closed) {
-        await new Promise((r) => setTimeout(r, 100).unref());
+      // The server restarted, or on a standby recovery cancelled the statement, and it can simply be made again: a live query it has served goes on waiting, as its listener does; a new one on a standby waits a while for it.
+      if (transient(e) && !sub.closed && (sub.resync || (this.#nudge && Date.now() < (this.#makingUntil ??= Date.now() + NUDGE_MS)))) {
+        await new Promise((r) => setTimeout(r, 200).unref());
         return this.#subscribe(sub);
       }
       this.#fail(sub, e);

@@ -24,7 +24,17 @@ const initdb = (dir: string) => {
 const version = bin ? Number(run("pg_config", "--version").match(/PostgreSQL (\d+)/)![1]) : 0;
 
 type State = { preloaded: boolean; standby: boolean; enabled: boolean; worker: number; epoch: number; queries: number; subscriptions: number; reruns: number; conflicts: number };
-const server = async (sql: Postgres) => JSON.parse(((await sql.unsafe<{ s: string }[]>("select kyber.server() as s")) as [{ s: string }])[0].s) as State;
+/** The worker's state; on a standby with a conflict going on, any statement may be cancelled, this one too. */
+const server = async (sql: Postgres): Promise<State> => {
+  for (let i = 0; ; i++) {
+    try {
+      return JSON.parse(((await sql.unsafe<{ s: string }[]>("select kyber.server() as s")) as [{ s: string }])[0].s) as State;
+    } catch (e) {
+      if ((e as { code?: string }).code !== "40001" || i === 20) throw e;
+      await sleep(50);
+    }
+  }
+};
 /** Clients of the standby, ended with the suite: one a failed test left open keeps the process alive. */
 const clients: Postgres[] = [];
 const client = (url: string, options: ConstructorParameters<typeof Postgres>[1]) => {
@@ -246,7 +256,10 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
       await sleep(50);
       state = await server(standby);
     }
-    await until("the worker lets the slot go", async () => (await server(standby)).epoch !== before.epoch, 60_000);
+    await until("the worker lets the slot go, and the next is running", async () => {
+      const now = await server(standby);
+      return now.epoch !== before.epoch && now.worker !== 0;
+    }, 60_000);
     await replayed();
     await sql.unsafe("update items set title = 'after the slot' where id = 6");
     await live.sync({ timeout: 30_000 });
