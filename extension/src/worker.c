@@ -12,6 +12,8 @@
  *
  * Clients need no replication connection, no replication role and no slot of their own.
  *
+ * The worker is one session every subscriber shares, and it reruns one query at a time, so a rerun is held to limits only a superuser can change (kyber.rerun_timeout, kyber.rerun_lock_timeout, kyber.rerun_max_share) and leaves nothing behind (reset_session_state); docs/design.md says what each is for.
+ *
  * Subscriptions to the same statement with the same parameters, role and settings share one query:
  * one rerun, one result kept, its edits written to each subscription.
  *
@@ -2569,8 +2571,11 @@ rerun_deferred(LiveQuery *q, TimestampTz now)
 static void
 charge_rerun(LiveQuery *q, double elapsed_ms)
 {
+	/* One long run says little of a query that was cheap until now (the machine stalled, or it met a lock): it is charged twice its last at most, so a stall does not cost it nine times over. */
+	double		charged = Min(elapsed_ms, 2 * q->last_ms + 10);
+
 	q->last_ms = elapsed_ms;
-	q->not_before = kyber_rerun_max_share >= 100 ? 0 : GetCurrentTimestamp() + (TimestampTz) (elapsed_ms * 1000 * (100 - kyber_rerun_max_share) / kyber_rerun_max_share);
+	q->not_before = kyber_rerun_max_share >= 100 ? 0 : GetCurrentTimestamp() + (TimestampTz) (charged * 1000 * (100 - kyber_rerun_max_share) / kyber_rerun_max_share);
 }
 
 static void

@@ -26,6 +26,16 @@ Each database with live queries then runs one background worker, so `max_worker_
 
 The worker keeps each live query's latest result in memory. `kyber.max_result_rows` (10,000 by default, 0 for no limit) is the most rows one may have: a subscription keeps the limit in force when it subscribed, and a result with more rows ends it with an error naming the setting. Only a superuser may change it, for the server, a role (`ALTER ROLE … SET`) or a session, so a role cannot raise its own.
 
+A rerun runs inside your server, so one live query's reruns are limited, by settings only a superuser may change (for the server with `ALTER SYSTEM` and a reload, or for a database with `ALTER DATABASE … SET`, which its next worker reads):
+
+| Setting | Default | What it limits |
+| --- | --- | --- |
+| `kyber.rerun_timeout` | 1 s, 0 for none | How long one rerun may take. One that passes it ends its live query with an error naming the setting; the others carry on. |
+| `kyber.rerun_lock_timeout` | 50 ms, 0 for none | How long a rerun waits for a lock, so that none queues behind a migration. One that waits this long is no failure: its live query catches up afterward. |
+| `kyber.rerun_max_share` | 10 %, 100 for none | How much of the worker's time one live query's reruns may take. At 10, a rerun of 100 ms runs again no sooner than 900 ms later, however many commits reached it. |
+
+`pg_stat_activity` shows the statement the worker is running (`backend_type = 'kyber worker'`). `pg_cancel_backend` on the worker ends that rerun and its live query, and does nothing when none runs; the worker carries on. A rerun that takes no notice of its timeout for 10 s more (it catches `query_canceled`, or Postgres never checks for interrupts) ends the worker, and every client subscribes again; the next worker refuses that query. dblink is refused inside the server.
+
 ## What it does
 
 - **The observer** (`src/observer.c`). Between `kyber.capture_begin()` and `kyber.capture_end(slot, sub)`, every plan the backend starts is walked. An index or bitmap heap scan records the range of its scan keys each time they change, as terms that apply the index operator's own function to the column (so any type an index orders: text with its collation, uuid, timestamptz), and the replica identity key of each row it returns. Any other scan records the whole table. Parallel plans and index-only scans are turned off for the capture. The clock, `random()`, sequences, catalogs, unlogged and temporary tables, materialized views, foreign tables and writes are refused, with the reason in the capture's JSON.
