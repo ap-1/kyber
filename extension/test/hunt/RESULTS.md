@@ -31,19 +31,19 @@ Ordered by how bad. "Next" is `next` at a1119f2. Every crash below ends every se
 
 ## What ran
 
-| Part | Postgres 18.6 on macOS | Postgres 14.24 on macOS | Postgres 18.6 on Linux |
-| --- | --- | --- | --- |
-| Canaries, each kind of bug reported | 5 of 5 | 5 of 5 | 5 of 5 |
-| pg_regress | 3 of 3 | 3 of 3 | 3 of 3 |
-| Driver suite with the oracle | 125 of 125 | 125 of 125 | 125 of 125 |
-| Corpus, statements fed through `kyber.subscribe` (files) | 24,316 (320) | 19,359 (296) | 24,316 (320) |
-| Corpus with temporary tables made ordinary | 24,316 | 19,359 | not run |
-| Corpus: assertions, abnormal exits, reports in Kyber | 0, 0, 0 | 0, 0, 0 | 0, 0, 1 (#20, 34 times) |
-| Hostile cases passing, of 67 | 63 (#3, #12, #13, #15) | 64 (#3, #13, #15) | see below |
-| Soak: two thousand live queries, eight writers, 10 minutes | 566,897 writes, 0 mismatches, 0 repairs | 722,611 writes, 0 mismatches, 0 repairs | not run |
-| Fuzz, server, with DDL | 30 seeds with #3's fix: 0 failures. Without: crashes at seed 3 | 30 seeds: 0 failures | 8 seeds: stopped by an out-of-memory kill, see below |
-| Fuzz, server, worker terminated at random | 30 seeds with #3's fix: 0 failures | 30 seeds: 1 `sync()` timed out at 60 s (see below) | not run |
-| Fuzz, client, with DDL | 30 seeds with #3's fix: 0 failures | 30 seeds: 0 failures | not run |
+| Part | Postgres 18.6 on macOS | Postgres 14.24 on macOS | Postgres 18.6 on Linux | Postgres 18.6 on Linux, JIT on every statement, no sanitizer |
+| --- | --- | --- | --- | --- |
+| Canaries, each kind of bug reported | 5 of 5 | 5 of 5 | 5 of 5 | n/a |
+| pg_regress | 3 of 3 | 3 of 3 | 3 of 3 | 3 of 3 |
+| Driver suite with the oracle | 125 of 125 | 125 of 125 | 125 of 125 | 125 of 125 |
+| Corpus, statements fed through `kyber.subscribe` (files) | 24,316 (320) | 19,359 (296) | 24,316 (320) | 24,316 (320) |
+| Corpus with temporary tables made ordinary | 24,316 | 19,359 | not run | not run |
+| Corpus: assertions, abnormal exits, reports in Kyber | 0, 0, 0 | 0, 0, 0 | 0, 0, 1 (#20, 34 times) | 0, 0, no sanitizer |
+| Hostile cases passing, of 67 | 63 (#3, #12, #13, #15) | 64 (#3, #13, #15) | 63 (#12, #13, #15, and an out-of-memory kill) | 64 (#3, a SIGSEGV on a production build; #12, #15) |
+| Soak: two thousand live queries, eight writers, 10 minutes | 566,897 writes, 0 mismatches, 0 repairs | 722,611 writes, 0 mismatches, 0 repairs | not run | not run |
+| Fuzz, server, with DDL | 30 seeds with #3's fix: 0 failures. Without: crashes at seed 3 | 30 seeds: 0 failures | 8 seeds: stopped by an out-of-memory kill, see below | seed 1 of 8 before the time limit: 3 `sync()` timeouts at 60 s and 1 lost connection, not explained |
+| Fuzz, server, worker terminated at random | 30 seeds with #3's fix: 0 failures | 30 seeds: 1 `sync()` timed out at 60 s (see below) | not run | not run |
+| Fuzz, client, with DDL | 30 seeds with #3's fix: 0 failures | 30 seeds: 0 failures | not run | not run |
 
 On `next` itself, the same hostile suite on Postgres 18.6: 57 of 67 pass; 5 cases crash the server (reports: `read_value` 7 times, SEGV twice, BUS once), 1 trips an assertion, and 4 fail. That run predates the `WITH SET FALSE` check, which would fail too.
 
@@ -61,6 +61,7 @@ In the corpus on Postgres 18.6, of 24,316 statements: 16,076 ran and were writte
 - **The soak's latency numbers mean little here:** the machine's load average was over 200 for much of it, and one probe on Postgres 14 took 263 seconds. I did not establish why, and I cannot rule out a real stall. The one `sync()` timeout in the worker-terminated fuzz on Postgres 14 is in the same position: it may be load, and it may be #18.
 - **Races were found by running them, not by proving them absent.** Two races (#3 and #18) came up only under the fuzzer's concurrency, and the same seed that crashed on #3 in one run had passed in an earlier one. A clean run of a race proves little about the next.
 - **`debug_discard_caches = 1`** ran only the live tests and the oracle, on Postgres 18.6, cut off at its time limit: no crash, assertion or report, and most tests timed out. That is a weak result.
-- **Postgres 15, 16 and 17 did not run sanitized.** 17 ran the matrix without sanitizers. 15 and 16 did not run at all.
+- **Postgres 15, 16 and 17 did not run sanitized.** 17 ran the matrix without sanitizers: in two runs of it, one test of the worker's edits failed once on 17 (`the worker's edits match rows by content…`, `kybersql/test/integrity.test.ts`) and passed in three more runs of the suite and six of the test alone. Its output was filtered away, so the cause is unknown; that test waits at most 10 seconds for a body, and the machine's load was high. 15 and 16 did not run at all.
+- **JIT:** the Linux run with `jit_above_cost = 0` compiled every statement, the worker's reruns included, with LLVM, on a server without sanitizers (LLVM and AddressSanitizer refuse to share a process), so a bug there shows only as a signal. Its one crash was #3. Its fuzz was cut off by the time limit after one seed, with three `sync()` timeouts and a lost connection whose server log was not kept: unexplained, and worth running again with the log.
 - **Not run:** Linux beyond the columns above, x86-64, a server under real memory pressure with a production `shared_buffers`, or a client gone at every instant of delivery (only three at random moments, per case).
 - **Linux's virtual machine had 3.8 GB.** An out-of-memory kill of a sanitized worker (2.2 GB and 1.5 GB resident, against about 36 MB for the same fuzz seeds on a build without sanitizers on macOS) ended the Linux fuzz, and a hostile case. It reads as the sanitizer's overhead, not a leak, from those samples alone.
