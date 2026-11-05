@@ -22,7 +22,7 @@ That is enough for the observer and the filter: the hooks load in a backend when
 ALTER SYSTEM SET shared_preload_libraries = 'kyber';   -- keeping any other library already listed
 ```
 
-Each database with live queries then runs one background worker, so `max_worker_processes` needs one for each.
+Each database with live queries then runs one background worker, so `max_worker_processes` needs one for each. The worker needs nothing in `output_plugin_libraries`: that setting says what a user with the replication privilege may load, and the worker lists `kyber` for its own session while it makes its decoding contexts, since preloading the extension is already a stronger grant.
 
 The worker keeps each live query's latest result in memory. `kyber.max_result_rows` (10,000 by default, 0 for no limit) is the most rows one may have: a subscription keeps the limit in force when it subscribed, and a result with more rows ends it with an error naming the setting. Only a superuser may change it, for the server, a role (`ALTER ROLE … SET`) or a session, so a role cannot raise its own.
 

@@ -26,7 +26,6 @@ max_replication_slots = 40
 max_wal_senders = 40
 max_connections = 200
 password_encryption = 'scram-sha-256'
-output_plugin_libraries = 'pgoutput, test_decoding, kyber'
 EOF
       # Live queries rerun inside the server need kyber preloaded; it must be installed first.
       if [ -n "${KYBER_PRELOAD:-}" ]; then echo "shared_preload_libraries = 'kyber'" >> "$DIR/postgresql.conf"; fi

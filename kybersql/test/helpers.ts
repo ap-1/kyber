@@ -11,10 +11,22 @@ export async function liveModes(url: string | undefined): Promise<{ modes: ("cli
     const installed = (await sql.unsafe("select 1 from pg_extension where extname = 'kyber'")).length > 0;
     if (!installed) return { modes: [], skip: "kyber is not created in the test database (CREATE EXTENSION kyber)" };
     const [{ server }] = (await sql.unsafe<{ server: string | null }[]>("select kyber.server() as server")) as [{ server: string | null }];
+    await allowClientPlugin(sql);
     return { modes: server === null ? ["client"] : ["client", "server"], skip: false };
   } finally {
     await sql.end();
   }
+}
+
+/**
+ * In the client, a replication connection loads the plugin, which output_plugin_libraries must list
+ * where it exists. Set for this database alone: the worker's tests in databases of their own run on
+ * a default install's value.
+ */
+export async function allowClientPlugin(sql: Postgres): Promise<void> {
+  const [row] = (await sql.unsafe<{ list: string | null; db: string }[]>("select current_setting('output_plugin_libraries', true) as list, current_database() as db")) as [{ list: string | null; db: string }];
+  if (row.list === null || /\bkyber\b/.test(row.list)) return;
+  await sql.unsafe(`alter database "${row.db}" set output_plugin_libraries = 'pgoutput', 'test_decoding', 'kyber'`);
 }
 
 /** Reads a live query's batches in the background, for a test to await one at a time. */

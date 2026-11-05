@@ -85,6 +85,7 @@
 #include "utils/syscache.h"
 #include "utils/timestamp.h"
 #include "utils/tuplestore.h"
+#include "utils/varlena.h"
 #include "utils/wait_event.h"
 
 #include "kyber.h"
@@ -1177,14 +1178,41 @@ flush_ptr(void)
 
 static void clear_decoding_flag(void);
 
+/*
+ * Lets this process load the plugin for as long as it makes its decoding contexts, whatever the
+ * server's output_plugin_libraries lists (the setting exists from the minor releases of 2026 on).
+ * The list says what a user with the replication privilege may load, while this process decodes for
+ * an extension already in shared_preload_libraries, a stronger grant. Returns the value to put back.
+ */
+static char *
+allow_plugin(void)
+{
+	const char *list = GetConfigOption("output_plugin_libraries", true, false);
+	char	   *copy;
+	List	   *names = NIL;
+	ListCell   *lc;
+
+	if (list == NULL)
+		return NULL;
+	copy = pstrdup(list);
+	if (SplitGUCList(copy, ',', &names))
+		foreach(lc, names)
+			if (strcmp(lfirst(lc), "kyber") == 0)
+				return NULL;
+	SetConfigOption("output_plugin_libraries", list[0] ? psprintf("%s, kyber", list) : "kyber", PGC_SUSET, PGC_S_SESSION);
+	return pstrdup(list);
+}
+
 static void
 start_decoding(void)
 {
 	char		name[NAMEDATALEN];
 	LogicalDecodingContext *init;
 	MemoryContext old;
+	char	   *plugin_list;
 
 	CheckLogicalDecodingRequirements();
+	plugin_list = allow_plugin();
 	snprintf(name, sizeof(name), "kyber_worker_%u", MyDatabaseId);
 #if PG_VERSION_NUM >= 170000
 	ReplicationSlotCreate(name, true, RS_TEMPORARY, false, false, false);
@@ -1206,6 +1234,8 @@ start_decoding(void)
 											.segment_close = wal_segment_close),
 								 worker_prepare_write, worker_write, NULL);
 	MemoryContextSwitchTo(old);
+	if (plugin_list != NULL)
+		SetConfigOption("output_plugin_libraries", plugin_list, PGC_SUSET, PGC_S_SESSION);
 	XLogBeginRead(dctx->reader, MyReplicationSlot->data.restart_lsn);
 	clear_decoding_flag();
 }

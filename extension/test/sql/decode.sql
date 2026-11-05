@@ -1,5 +1,11 @@
 -- The output plugin, through the SQL interface to a slot: which committed transactions reach a
 -- read set. Each line is H <xid> <lsn> <subscriptions>; the xid and LSN vary, so they are blanked.
+-- Slots made by this session name the plugin, which output_plugin_libraries must list where it exists.
+DO $$ BEGIN
+  IF EXISTS (SELECT FROM pg_settings WHERE name = 'output_plugin_libraries') THEN
+    PERFORM set_config('output_plugin_libraries', 'pgoutput, test_decoding, kyber', false);
+  END IF;
+END $$;
 CREATE TABLE things (id int PRIMARY KEY, k int NOT NULL, v text);
 CREATE INDEX ON things (k);
 INSERT INTO things SELECT g, g % 10, 'v' FROM generate_series(1, 200) g;

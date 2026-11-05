@@ -10,7 +10,7 @@ import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
 import { ConnectionError, Postgres, PostgresError } from "../src/index.ts";
 import { Types } from "../src/values.ts";
-import { liveModes } from "./helpers.ts";
+import { allowClientPlugin, liveModes } from "./helpers.ts";
 import { auth, certificates, error, fakeServer, ready } from "./fake-server.ts";
 
 const url = process.env.KYBER_TEST_PG;
@@ -622,6 +622,7 @@ describe("types a database creates", { skip }, () => {
     const installed = (await sql`select 1 from pg_available_extensions where name = 'kyber'`).length > 0;
     if (!installed) return;
     await sql`create extension if not exists kyber`;
+    await allowClientPlugin(sql);
     await sql`create table moods (id int primary key, m mood[] not null, h hstore)`;
     await sql`insert into moods values (1, '{happy}', 'k=>v')`;
     const fresh = new Postgres(db, { max: 2, live: { mode: "client" } });

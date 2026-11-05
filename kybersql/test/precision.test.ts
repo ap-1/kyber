@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { Postgres, LiveError } from "../src/index.ts";
-import { liveModes, Reader } from "./helpers.ts";
+import { allowClientPlugin, liveModes, Reader } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const { skip } = await liveModes(url);
@@ -20,6 +20,7 @@ describe("kyber's precision", { skip }, () => {
     await admin.unsafe("drop database if exists kyber_test_precision with (force)");
     await admin.unsafe("create database kyber_test_precision");
     await sql.unsafe("create extension kyber");
+    await allowClientPlugin(sql);
     await sql.unsafe(`drop table if exists px_items, px_tags, px_full, px_nokey cascade`);
     await sql.unsafe(`create table px_items (id uuid primary key, owner text not null, at timestamptz not null, title text)`);
     await sql.unsafe(`create index on px_items (owner, at)`);
