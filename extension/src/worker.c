@@ -2322,7 +2322,8 @@ run_batch(void)
 		if (q->xip)
 			pfree(q->xip);
 		q->xip = palloc(sizeof(TransactionId) * Max(snap->xcnt, 1));
-		memcpy(q->xip, snap->xip, sizeof(TransactionId) * snap->xcnt);
+		if (snap->xcnt > 0)		/* a snapshot with none has no array to copy from */
+			memcpy(q->xip, snap->xip, sizeof(TransactionId) * snap->xcnt);
 		MemoryContextSwitchTo(old);
 		/*
 		 * The commits it names are the ones this run shows; one it does not show yet is reported
