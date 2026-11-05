@@ -406,6 +406,14 @@ export function refuse(statement: string, shared: boolean): Error | undefined {
   return undefined;
 }
 
+/** Whether a statement would end the transaction it is sent in, as COMMIT does: ROLLBACK TO a savepoint does not. */
+export function endsTransaction(statement: string): boolean {
+  const word = leadingWord(statement);
+  if (word === "commit" || word === "end" || word === "abort") return true;
+  if (word === "rollback") return !/^[\s;]*rollback(\s+(work|transaction))?\s+to\b/i.test(bare(statement));
+  return word === "prepare" && /^[\s;]*prepare\s+transaction\b/i.test(bare(statement));
+}
+
 const rethrow = (e: unknown): never => {
   throw translate(e);
 };

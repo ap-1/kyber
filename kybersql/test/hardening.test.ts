@@ -263,6 +263,22 @@ describe("the client against a server", { skip }, () => {
     assert.deepEqual(await sql.query("select id from hard_t where id in (80, 81) order by id"), [{ id: 80 }, { id: 81 }]);
   });
 
+  test("a statement that would end the transaction is refused in it, and it goes on", async () => {
+    await sql.query("delete from hard_t where id = 90");
+    const value = await sql.transaction(async (tx) => {
+      await tx.query("insert into hard_t values (90, 'kept')");
+      for (const text of ["rollback", "commit", "end", "abort", "; rollback work", "/* a comment */ ROLLBACK", "rollback and chain", "prepare /* a comment */ transaction 'x'"])
+        await assert.rejects(tx.query(text), /ends with its function/, text);
+      await tx.query("savepoint s");
+      await tx.query("rollback to savepoint s");
+      await tx.query("rollback work to s");
+      await tx.query("release s");
+      return "committed";
+    });
+    assert.equal(value, "committed");
+    assert.deepEqual(await sql.query("select v from hard_t where id = 90"), [{ v: "kept" }]);
+  });
+
   test("a caught error a transaction does not recover from fails at COMMIT", async () => {
     await assert.rejects(
       sql.transaction(async (tx) => {

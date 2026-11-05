@@ -8,7 +8,7 @@
 //   await db.transaction(async (tx) => { await tx.query(addTodo, { owner, title }); });
 //   await using live = await db.watch(listTodos, { owner }, { onAdded(e) {} });           // the same query, live
 //   await db.end();
-import { type Cancel, connect, control, execute, executeRows, refuse, type Field, type Link, type PgHandle, type Typed } from "./client.ts";
+import { type Cancel, connect, control, endsTransaction, execute, executeRows, refuse, type Field, type Link, type PgHandle, type Typed } from "./client.ts";
 import { LiveManager, type LiveQuery, type Statement, type WatchOptions } from "./live.ts";
 import { type Options, resolve } from "./options.ts";
 import { type PostgresQuery, type StandardQueryV1, standardQuery, type StandardTypedV1 } from "./standard.ts";
@@ -323,7 +323,10 @@ class Tx implements Transaction {
     // It would run inside the nested transaction, and be undone with it after resolving.
     if (this.#inner) return Promise.reject(new TypeError("This transaction has a nested transaction open: run the statement on that one, or await it first"));
     try {
-      return run(this.#h, this.#link, statementOf(q, input, options?.signal, this.#rows), false);
+      const s = statementOf(q, input, options?.signal, this.#rows);
+      // The COMMIT that follows would answer COMMIT with nothing open, and the function's writes would read as committed.
+      if (endsTransaction(s.text)) throw new TypeError("A transaction ends with its function: it commits when the function resolves, and rolls back when it throws");
+      return run(this.#h, this.#link, s, false);
     } catch (e) {
       // A value that cannot be bound rejects the statement, as a server's error would, rather than throwing where it is written.
       return Promise.reject(e);
