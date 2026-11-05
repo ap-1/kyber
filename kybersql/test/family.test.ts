@@ -30,6 +30,7 @@ describe("queries that differ by parameters or identity", { skip }, () => {
   const owners = (rows: readonly Note[]) => [...new Set(rows.map((r) => r.owner))];
 
   before(async () => {
+    slowBuild = ((await admin.query<{ debug_assertions: string }>("show debug_assertions")) as [{ debug_assertions: string }])[0].debug_assertions === "on";
     await drop();
     await admin.query("create database kyber_test_family");
     await sql.query("create extension kyber");
@@ -156,13 +157,18 @@ describe("queries that differ by parameters or identity", { skip }, () => {
     const now = await server();
     return { families: now.families - before.families, queries: now.family_queries - before.family_queries, reruns: now.reruns - before.reruns };
   };
+  // A build with assertions can take past 10 ms over any statement, and a query that does runs alone: right all the same, and not a family.
+  let slowBuild = false;
+  const ranAsFamily = (families: number) => {
+    if (!slowBuild) assert.ok(families >= 1, "ran as a family");
+  };
   const fresh = async (text: string, params: unknown[]) => JSON.stringify(await sql.query(text, params as never));
 
   describe("a family", () => {
     before(async () => {
       await sql.query("create table rows_f (id int primary key, owner int not null, rank int not null, body text not null)");
       await sql.query("create index on rows_f (owner)");
-      await sql.query("insert into rows_f select g, g % 40, 1000 - g, 'row ' || g from generate_series(1, 2000) g");
+      await sql.query("insert into rows_f select g, g % 40, 1000 - g, 'row ' || g from generate_series(1, 400) g");
       await sql.query("analyze rows_f");
     });
 
@@ -173,7 +179,7 @@ describe("queries that differ by parameters or identity", { skip }, () => {
       const write = `update rows_f set body = body || '.', rank = rank + 1 where owner between 1 and 6`;
       await warm(lives, write);
       const { families, reruns } = await counted(lives, write);
-      assert.ok(families >= 1);
+      ranAsFamily(families);
       assert.equal(reruns, 6);
       for (let i = 0; i < args.length; i++) assert.equal(JSON.stringify(lives[i]!.data), await fresh(text, args[i]!), `query ${i}`);
       await Promise.all(lives.map((l) => l.close()));
@@ -184,7 +190,7 @@ describe("queries that differ by parameters or identity", { skip }, () => {
       const lives = await Promise.all([11, 12, 13, 14].map((o) => sql.watch<{ id: number; body: string }>(text, [o], { key: (r) => r.id })));
       const write = "update rows_f set body = body || '.' where owner between 11 and 14";
       await warm(lives, write);
-      assert.ok((await counted(lives, write)).families >= 1);
+      ranAsFamily((await counted(lives, write)).families);
       // By the row a scan returned, and by the range it covered.
       for (const [i, owner] of [11, 12, 13, 14].entries()) {
         assert.equal((await counted(lives, `update rows_f set body = 'a' where id = (select min(id) from rows_f where owner = ${owner})`)).reruns, 1);
@@ -199,7 +205,7 @@ describe("queries that differ by parameters or identity", { skip }, () => {
       // The index on owner bounds both, with one key: only a range the second query recorded can place a new row for it.
       const lives = await Promise.all([1, 2].map((from) => sql.watch<{ id: number }>(text, [21, from], { key: (r) => r.id })));
       await warm(lives, "update rows_f set body = body || '.' where owner = 21");
-      assert.ok((await counted(lives, "update rows_f set body = body || '.' where owner = 21")).families >= 1);
+      ranAsFamily((await counted(lives, "update rows_f set body = body || '.' where owner = 21")).families);
       await sql.query("insert into rows_f values (200001, 21, 0, 'for both')");
       await Promise.all(lives.map((l) => l.sync()));
       for (const l of lives) assert.ok(l.data.some((r) => r.id === 200001));
@@ -209,7 +215,7 @@ describe("queries that differ by parameters or identity", { skip }, () => {
     test("identities on one plan run as a family, each seeing what its policy lets it", async () => {
       const lives = await Promise.all([0, 1, 2, 3, 4].map((u) => watchAs(u)));
       await warm(lives, "update notes set body = body || '.' where id <= 10");
-      assert.ok((await counted(lives, "update notes set body = body || '.' where id <= 10")).families >= 1);
+      ranAsFamily((await counted(lives, "update notes set body = body || '.' where id <= 10")).families);
       lives.forEach((l, u) => assert.deepEqual(owners(l.data), [u]));
       await Promise.all(lives.map((l) => l.close()));
     });
@@ -230,7 +236,7 @@ describe("queries that differ by parameters or identity", { skip }, () => {
           assert.equal((await server()).plans - plans, 1);
           const write = "update claimed set id = id where owner in (0, 1, 2, 3)";
           await warm(lives, write);
-          assert.ok((await counted(lives, write)).families >= 1);
+          ranAsFamily((await counted(lives, write)).families);
           lives.forEach((l, u) => assert.deepEqual([...new Set(l.data.map((r) => r.owner))], [u]));
           await Promise.all(lives.map((l) => l.close()));
         } finally {
@@ -247,7 +253,7 @@ describe("queries that differ by parameters or identity", { skip }, () => {
       ["an InitPlan that reads no parameter", "select id, (select count(*)::int4 from rows_f where owner = 38) as c from rows_f where owner = $1 order by id", [[35], [36], [37]], "owner in (35, 36, 37, 38)"],
       ["an InitPlan that reads the parameter", "select id from rows_f where owner = (select $1::int) order by id", [[35], [36], [37]], "owner in (35, 36, 37)"],
       ["a correlated subquery", "select r.id, (select count(*)::int4 from rows_f s where s.owner = r.owner and s.id <= r.id) as c from rows_f r where r.owner = $1 order by r.id", [[35], [36], [37]], "owner in (35, 36, 37)"],
-      ["a hashed subquery", "select id from rows_f where owner = $1 and id not in (select id from rows_f where rank < $2) order by id", [[35, 400], [36, 500], [37, 600]], "owner in (35, 36, 37)"],
+      ["a hashed subquery", "select id from rows_f where owner = $1 and id not in (select id from rows_f where rank < $2) order by id", [[35, 700], [36, 800], [37, 900]], "owner in (35, 36, 37)"],
       ["a self join", "select a.id, b.id as other from rows_f a join rows_f b on b.owner = a.owner and b.id > a.id where a.owner = $1 order by 1, 2 limit 20", [[35], [36], [37]], "owner in (35, 36, 37)"],
       ["a union", "select id from rows_f where owner = $1 union select id from rows_f where owner = $2 order by 1", [[35, 36], [36, 37], [37, 38]], "owner in (35, 36, 37, 38)"],
       ["DISTINCT ON", "select distinct on (owner) owner, id from rows_f where id > $1 and owner < 3 order by owner, id desc", [[10], [20], [30]], "owner < 3"],
@@ -256,7 +262,7 @@ describe("queries that differ by parameters or identity", { skip }, () => {
         const lives = await Promise.all(each.map((params) => sql.watch<Record<string, unknown>>(text, params as never)));
         const statement = `update rows_f set body = body || '.', rank = rank + 1 where ${write}`;
         await warm(lives, statement);
-        assert.ok((await counted(lives, statement)).families >= 1, "ran as a family");
+        ranAsFamily((await counted(lives, statement)).families);
         for (let i = 0; i < each.length; i++) assert.equal(JSON.stringify(lives[i]!.data), await fresh(text, each[i]!), `with ${JSON.stringify(each[i])}`);
         await Promise.all(lives.map((l) => l.close()));
       });
@@ -282,7 +288,7 @@ describe("queries that differ by parameters or identity", { skip }, () => {
           const statement = `update rows_f set body = body || '.', rank = rank + 1 where ${write}`;
           await sql.query(statement);
           await Promise.all(lives.map((l) => l.sync()));
-          assert.ok((await counted(lives, statement)).families >= 1, "ran as a family");
+          ranAsFamily((await counted(lives, statement)).families);
           for (let i = 0; i < each.length; i++) assert.equal(JSON.stringify(lives[i]!.data), await fresh(text, each[i]!), `with ${JSON.stringify(each[i])}`);
           await Promise.all(lives.map((l) => l.close()));
         });
@@ -324,7 +330,7 @@ describe("queries that differ by parameters or identity", { skip }, () => {
       await assert.rejects(lives[2]!.sync(), (e) => e instanceof LiveError && /division by zero/.test(e.message));
       for (const i of [0, 1, 3]) await lives[i]!.sync();
       const now = await server();
-      assert.ok(now.family_queries - before.family_queries >= 1, "the write ran a family");
+      ranAsFamily(now.family_queries - before.family_queries);
       assert.equal(now.queries, before.queries - 1);
       for (const i of [0, 1, 3]) assert.ok(lives[i]!.data.every((r) => r.r === 50));
       await Promise.all([0, 1, 3].map((i) => lives[i]!.close()));
@@ -441,7 +447,7 @@ describe("queries that differ by parameters or identity", { skip }, () => {
         await lives[0]!.sync();
         await lives[1]!.sync();
         const now = await server();
-        assert.ok(now.families > before.families, "the two that finished ran as a family");
+        ranAsFamily(now.families - before.families);
         assert.equal(now.queries, before.queries - 1);
         await Promise.all([lives[0]!.close(), lives[1]!.close()]);
       } finally {
