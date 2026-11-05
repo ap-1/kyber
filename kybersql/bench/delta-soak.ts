@@ -29,6 +29,7 @@ const shapes: { text: string; param: (o: number) => number; key?: (r: { id: numb
   { text: "select id, owner, title, n from delta_soak where id = $1", param: (o) => o * 10 + 1 },
   { text: "select id, title, n from delta_soak where owner = $1 order by id", param: (o) => o, key: (r) => r.id },
   { text: "select id, rank, n from delta_soak where owner = $1 and rank is not null order by rank desc nulls last, id", param: (o) => o, key: (r) => r.id },
+  { text: "select id, rank, n from delta_soak where owner = $1 order by rank desc nulls last, id limit 3", param: (o) => o, key: (r) => r.id },
 ];
 const clients = [new Postgres(url, { max: 4, live: { mode: "server" } })];
 const lives = await Promise.all(Array.from({ length: owners }, (_, o) => shapes.map((s) => clients[0]!.unsafe<{ id: number }[]>(s.text, [s.param(o)]).watch(s.key ? { key: s.key } : {}))).flat());
