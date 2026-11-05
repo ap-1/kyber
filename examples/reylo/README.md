@@ -40,7 +40,7 @@ open: 2
 
 A watched list needs a total order, which a Standard Query says with `ordered: true`: Reylo infers it from the ORDER BY. `list_todos.sql` orders by `created_at desc, id`, which is total, so its import carries it; a list whose order Reylo can't show to be total fails the type check.
 
-With `kyber` preloaded, the live queries rerun inside Postgres and only the rows that change reach the client; created but not preloaded, the client reruns a query when a commit reaches the ranges and rows it read. Without the extension, `db.watch` refuses to start, and `db.query` runs as before.
+With `kyber` preloaded and created, the live queries rerun inside Postgres and only the rows that change reach the client. Without it, `db.watch` refuses to start, saying what to do, and `db.query` runs as before.
 
 ## What is checked
 

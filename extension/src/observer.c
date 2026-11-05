@@ -1,7 +1,7 @@
 /*
  * The observer: what a live query read, recorded as it runs.
  *
- * Between kyber.capture_begin() and kyber.capture_end(), every plan this backend starts is walked.
+ * Between kyber_capture_begin() and kyber_capture_end(), which the worker calls around each rerun, every plan it starts is walked.
  * A scan of a table records a dependency on it:
  *
  * - an index scan or a bitmap heap scan records the range its scan keys covered, each time its
@@ -983,7 +983,7 @@ kyber_capture_end(StringInfo readset, StringInfo json)
 
 	if (!capturing && cap_refused == NULL)
 	{
-		appendStringInfoString(json, "{\"relations\":[],\"refused\":\"No capture is active: kyber.capture_begin() starts one, in the same transaction\"}");
+		appendStringInfoString(json, "{\"relations\":[],\"refused\":\"No capture is active\"}");
 		return;
 	}
 	{
@@ -1074,7 +1074,7 @@ kyber_capture_refused(void)
 char *
 kyber_capture_refusal(void)
 {
-	return pstrdup(cap_refused != NULL ? cap_refused : "No capture is active: kyber.capture_begin() starts one, in the same transaction");
+	return pstrdup(cap_refused != NULL ? cap_refused : "No capture is active");
 }
 
 void

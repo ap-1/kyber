@@ -3,8 +3,8 @@
  *
  * With `shared_preload_libraries = 'kyber'`, the first kyber.subscribe() in a database starts a
  * background worker for it. The worker holds the database's one logical slot and decodes the WAL
- * itself, through the same output plugin (decoder.c) the driver's streams use, so a commit reaches
- * exactly the subscriptions whose read sets it touches. It then reruns those subscriptions inside
+ * itself, through kyber's output plugin (decoder.c), so a commit reaches exactly the subscriptions
+ * whose read sets it touches. It then reruns those subscriptions inside
  * the server: one REPEATABLE READ transaction for the whole batch, a subtransaction per
  * subscription with the subscriber's role and settings (row-level security applies per
  * subscriber), the observer capturing what each run read. Each result is compared with the last,
