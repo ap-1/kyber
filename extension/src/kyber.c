@@ -33,6 +33,9 @@ void		_PG_init(void);
 /* The most rows a live query's result may have inside the server; 0 for no limit. */
 int			kyber_max_result_rows = 10000;
 
+/* The longest one rerun may take, in milliseconds; 0 for no limit. */
+int			kyber_rerun_timeout = 1000;
+
 void
 _PG_init(void)
 {
@@ -41,6 +44,11 @@ _PG_init(void)
 							"The most rows a live query's result may have inside the server; 0 for no limit.",
 							"A subscription keeps the limit in force when it subscribed; a result with more rows ends it with an error.",
 							&kyber_max_result_rows, 10000, 0, PG_INT32_MAX, PGC_SUSET, 0, NULL, NULL, NULL);
+	/* Superuser-only: the worker is every live query's, so a subscriber's settings may not lift it. */
+	DefineCustomIntVariable("kyber.rerun_timeout",
+							"The longest one rerun of a live query may take; 0 for no limit.",
+							"A rerun that takes longer ends its live query with an error naming this setting. The worker reads it when it starts and at a reload.",
+							&kyber_rerun_timeout, 1000, 0, PG_INT32_MAX, PGC_SUSET, GUC_UNIT_MS, NULL, NULL, NULL);
 	kyber_observer_init();
 	kyber_worker_init();
 }

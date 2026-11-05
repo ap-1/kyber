@@ -58,6 +58,7 @@
 #include "port/atomics.h"
 #include "portability/instr_time.h"
 #include "postmaster/bgworker.h"
+#include "postmaster/interrupt.h"
 #include "replication/decode.h"
 #include "replication/logical.h"
 #include "replication/slot.h"
@@ -83,6 +84,7 @@
 #include "utils/plancache.h"
 #include "utils/snapmgr.h"
 #include "utils/syscache.h"
+#include "utils/timeout.h"
 #include "utils/timestamp.h"
 #include "utils/tuplestore.h"
 #include "utils/wait_event.h"
@@ -107,6 +109,8 @@
 #define KYBER_BATCH_MAX_MS 50
 #endif
 #define IDLE_EXIT_MS 60000
+/* How long past its limit a rerun that takes no notice of the cancel keeps the worker, before the worker ends. */
+#define RERUN_GRACE_MS 10000
 
 /* Shared memory: a worker per database, and the condition variable its clients wait on. */
 typedef struct KyberDb
@@ -123,6 +127,7 @@ typedef struct KyberDb
 	int32		nqueries;
 	int32		nsubs;
 	uint64		reruns;
+	uint64		overran;		/* the key's hash of the query that ended the last worker; 0 for none */
 } KyberDb;
 
 /* A client's channel, and when it last called: its lease, kept without a lock on any row. */
@@ -223,6 +228,7 @@ claim_slot(KyberDb *db, Oid dboid)
 	db->nqueries = 0;
 	db->nsubs = 0;
 	db->reruns = 0;
+	db->overran = 0;
 	return db;
 }
 
@@ -1624,18 +1630,107 @@ refuse_writes(SPIPlanPtr plan)
 /*
  * A cancel may only end a rerun. Outside one an error would have nothing to catch it and would end the worker, for every subscriber, so the worker holds cancels off for its whole life but for the reruns themselves, and one that arrives meanwhile (pg_cancel_backend on an idle worker) is dropped. An error zeroes the holdoff count on its way out, so the count is assigned here rather than counted.
  */
-static void
+static inline void
 allow_cancel(void)
 {
 	QueryCancelPending = false;
 	QueryCancelHoldoffCount = 0;
 }
 
-static void
+static inline void
 hold_cancel(void)
 {
 	QueryCancelHoldoffCount = 1;
 	QueryCancelPending = false;
+}
+
+/* The query running now, and its limit: when it passes it, 0 for no limit, and which setting that is. */
+static LiveQuery *rerun_query = NULL;
+static TimestampTz rerun_deadline = 0;
+static int	rerun_limit_ms = 0;
+static const char *rerun_limit_name = NULL;
+
+/* A query that took no notice of its limit or broke the worker: it ended this worker, and the next refuses it. */
+static uint64 overran_key = 0;
+static uint64 refused_key = 0;
+
+/*
+ * A function may catch a timeout's error (`EXCEPTION WHEN query_canceled`) and carry on, and only an end to the process stops it then. It is the signal `die` takes, so the error takes effect where any other would.
+ */
+static void
+rerun_overran(void)
+{
+	overran_key = rerun_query ? key_hash(rerun_query->key, rerun_query->keylen) : 0;
+	kill(MyProcPid, SIGTERM);
+}
+
+/*
+ * The limits of a rerun, armed after the subscriber's settings so that none of them can lift it: kyber.rerun_timeout, or the subscriber's statement_timeout where that is lower, which nothing else would apply to a background worker's SPI.
+ */
+static void
+arm_rerun_limits(LiveQuery *q)
+{
+	int			ms = kyber_rerun_timeout;
+
+	rerun_limit_name = "kyber.rerun_timeout";
+	if (StatementTimeout > 0 && (ms == 0 || StatementTimeout < ms))
+	{
+		ms = StatementTimeout;
+		rerun_limit_name = "statement_timeout";
+	}
+	rerun_query = q;
+	rerun_limit_ms = ms;
+	rerun_deadline = 0;
+	allow_cancel();
+	if (ms > 0)
+	{
+		EnableTimeoutParams timeouts[2];
+
+		timeouts[0].id = STATEMENT_TIMEOUT;
+		timeouts[0].type = TMPARAM_AFTER;
+		timeouts[0].delay_ms = ms;
+		timeouts[1].id = USER_TIMEOUT;
+		timeouts[1].type = TMPARAM_AFTER;
+		timeouts[1].delay_ms = (ms > PG_INT32_MAX - RERUN_GRACE_MS - ms) ? PG_INT32_MAX : ms + Max(ms, RERUN_GRACE_MS);
+		rerun_deadline = TimestampTzPlusMilliseconds(GetCurrentTimestamp(), ms);
+		enable_timeouts(timeouts, 2);
+	}
+}
+
+static void
+disarm_rerun_limits(void)
+{
+	hold_cancel();
+	if (rerun_deadline != 0)
+	{
+		DisableTimeoutParams timeouts[2];
+
+		timeouts[0].id = STATEMENT_TIMEOUT;
+		timeouts[0].keep_indicator = false;
+		timeouts[1].id = USER_TIMEOUT;
+		timeouts[1].keep_indicator = false;
+		disable_timeouts(timeouts, 2);
+	}
+	rerun_query = NULL;
+	QueryCancelPending = false;
+}
+
+/* The rerun passed its limit: so it fails, even if it finished, a function having caught the cancel. */
+static void
+check_rerun_limit(void)
+{
+	if (rerun_deadline != 0 && GetCurrentTimestamp() >= rerun_deadline)
+		ereport(ERROR,
+				(errcode(ERRCODE_QUERY_CANCELED),
+				 errmsg("The live query ran past %s (%d ms)", rerun_limit_name, rerun_limit_ms)));
+}
+
+/* The cancel an error came from: its limit, by name, rather than Postgres's words for its own timeout. */
+static void
+describe_cancel(ErrorData *error)
+{
+	if (error->sqlerrcode == ERRCODE_QUERY_CANCELED && rerun_deadline != 0 && GetCurrentTimestamp() >= rerun_deadline)
+		error->message = psprintf("The live query ran past %s (%d ms)", rerun_limit_name, rerun_limit_ms);
 }
 
 /*
@@ -1674,7 +1769,11 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 			if (q->settings[i] && q->settings[i + 1])
 				(void) set_config_option(q->settings[i], q->settings[i + 1], PGC_USERSET, PGC_S_SESSION, GUC_ACTION_LOCAL, true, ERROR, false);
 
-		allow_cancel();
+		if (refused_key != 0 && key_hash(q->key, q->keylen) == refused_key)
+			ereport(ERROR,
+					(errcode(ERRCODE_QUERY_CANCELED),
+					 errmsg("The live query ended kyber's last worker, by taking no notice of kyber.rerun_timeout or by taking its replication slot, so this one refuses it")));
+		arm_rerun_limits(q);
 		kyber_capture_begin();
 		if (kept)
 		{
@@ -1770,6 +1869,7 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 			eo.tcount = q->max_rows > 0 ? (uint64) q->max_rows + 1 : 0;
 			if (SPI_execute_plan_extended(plan, &eo) != SPI_OK_SELECT)
 				ereport(ERROR, (errmsg("a live query is one SELECT")));
+			check_rerun_limit();
 			if (kept && invalidations != seen)
 				elog(ERROR, "kyber: an invalidation arrived during the run");
 			*redo = false;
@@ -1819,7 +1919,7 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 			result->last = h;
 		}
 		MemoryContextSwitchTo(old);
-		hold_cancel();
+		disarm_rerun_limits();
 		/* A fresh parse's types are kept, for the kept plan to run with from the next run. */
 		if (!kept)
 			keep_types(q, ntypes, types);
@@ -1835,7 +1935,9 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 		MemoryContextSwitchTo(batch);
 		*error = CopyErrorData();
 		FlushErrorState();
-		/* Canceled, it is not run again: the kept plan is not in doubt. */
+		describe_cancel(*error);
+		disarm_rerun_limits();
+		/* Canceled, it is not run again: the kept plan is not in doubt, and it has had its time. */
 		if ((*error)->sqlerrcode == ERRCODE_QUERY_CANCELED)
 			*redo = false;
 		kyber_capture_reset();
@@ -2471,7 +2573,12 @@ worker_exit(int code, Datum arg)
 		db->latch = NULL;
 	if (!announced)
 		db->starting = false;
+	db->overran = overran_key;
 	SpinLockRelease(&shared->mutex);
+	if (overran_key != 0)
+		ereport(LOG,
+				(errmsg("kyber's worker ended because a live query took no notice of kyber.rerun_timeout or took its replication slot"),
+				 errdetail("Its next worker refuses that query.")));
 	ConditionVariableBroadcast(&db->cv);
 }
 
@@ -2486,13 +2593,18 @@ kyber_worker_main(Datum arg)
 	TimestampTz idle_since = 0;
 
 	pqsignal(SIGTERM, die);
+	pqsignal(SIGHUP, SignalHandlerForConfigReload);
 	BackgroundWorkerUnblockSignals();
 	hold_cancel();
 	BackgroundWorkerInitializeConnectionByOid(dboid, InvalidOid, 0);
+	RegisterTimeout(USER_TIMEOUT, rerun_overran);
 	my_db = find_db(dboid, NULL);
 	if (my_db == NULL)
 		elog(ERROR, "kyber: no slot for this database's worker");
 	before_shmem_exit(worker_exit, PointerGetDatum(my_db));
+	SpinLockAcquire(&shared->mutex);
+	refused_key = my_db->overran;
+	SpinLockRelease(&shared->mutex);
 
 	/* Every rerun reads as the client would: ISO dates, the one interval style. */
 	SetConfigOption("DateStyle", "ISO", PGC_USERSET, PGC_S_SESSION);
@@ -2555,6 +2667,11 @@ kyber_worker_main(Datum arg)
 		CHECK_FOR_INTERRUPTS();
 		/* A cancel with no rerun running does nothing. */
 		QueryCancelPending = false;
+		if (ConfigReloadPending)
+		{
+			ConfigReloadPending = false;
+			ProcessConfigFile(PGC_SIGHUP);
+		}
 		decode_available();
 		decoded = dctx->reader->EndRecPtr;
 		busy = decoded != before;

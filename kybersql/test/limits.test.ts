@@ -114,4 +114,46 @@ describe("a rerun's limits", { skip: server }, () => {
     assert.equal((await state()).worker, worker);
     await fast.close();
   });
+
+  test("kyber.rerun_timeout ends the live query that passes it, naming it, and no subscriber's setting lifts it", async () => {
+    await limits({ "kyber.rerun_timeout": "300" });
+    const fast = await new Live().subscribe("select id, v from a where id = 1");
+    assert.ok((await fast.next())?.rows);
+    const { worker } = await state();
+    const started = Date.now();
+    const slow = await new Live().subscribe("select nap(30), id from b where id = 1");
+    await sql.unsafe("update a set v = v + 1 where id = 1");
+    const failed = await slow.next();
+    assert.equal(failed?.code, "57014");
+    assert.match(failed?.error ?? "", /kyber\.rerun_timeout \(300 ms\)/);
+    assert.ok(Date.now() - started < 3000);
+    assert.ok((await fast.next())?.edits, "the other live query carried on");
+    assert.equal((await state()).worker, worker);
+
+    const lifted = await first("select nap(30), id from b where id = 2", { settings: ["statement_timeout", "0"] });
+    assert.match(lifted.error ?? "", /kyber\.rerun_timeout/);
+    const denied = await first("select nap(30), id from b where id = 3", { role: "kyber_limits_a", settings: ["kyber.rerun_timeout", "0"] });
+    assert.equal(denied.code, "42501");
+    const lower = await first("select nap(30), id from b where id = 4", { settings: ["statement_timeout", "50"] });
+    assert.match(lower.error ?? "", /statement_timeout \(50 ms\)/);
+    await fast.close();
+    await limits({ "kyber.rerun_timeout": "1000" });
+  });
+
+  test("a query that catches its timeout's error ends the worker, and the next worker refuses it", { timeout: 60_000 }, async () => {
+    await sql.unsafe("create function stubborn() returns int language plpgsql as $$ begin loop begin perform pg_sleep(1); exception when query_canceled then null; end; end loop; end $$");
+    await limits({ "kyber.rerun_timeout": "100" });
+    const statement = "select stubborn(), id from b where id = 1";
+    const before = await new Live().subscribe("select id from a where id = 1");
+    assert.ok((await before.next())?.rows);
+    const { worker } = await state();
+    await new Live().subscribe(statement);
+    for (let i = 0; i < 300 && (await state()).worker === worker; i++) await sleep(100);
+    assert.notEqual((await state()).worker, worker);
+    const refused = await first(statement);
+    assert.equal(refused.code, "57014");
+    assert.match(refused.error ?? "", /refuses/);
+    assert.ok((await first("select id from a where id = 2")).rows, "every other query carries on");
+    await limits({ "kyber.rerun_timeout": "1000" });
+  });
 });
