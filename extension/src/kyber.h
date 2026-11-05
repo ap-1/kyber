@@ -56,6 +56,7 @@ extern void kyber_capture_reset(void);
 extern bool kyber_capture_refused(void);
 extern char *kyber_capture_refusal(void);
 extern void kyber_capture_watches(void (*add) (int cacheid, uint32 hash));
+extern char *kyber_capture_coarse(MemoryContext cxt);
 
 /* decoder.c, for the worker */
 struct LogicalDecodingContext;

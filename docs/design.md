@@ -120,6 +120,8 @@ Worker CPU per write that reaches none of 10,000 live queries, on Postgres 18, a
 | `tenant = 1 and owner = $1`, `int4`, index on both, one tenant | 5.0 to 5.5 ms | 0.039 to 0.051 ms |
 | `tenant = 1 and owner = $1`, `text` owner, one tenant | 5.8 to 6.7 ms | 0.041 to 0.050 ms |
 
+Precision follows the plan, so a plan change can move a query from row-level to table-level with no sign in its result. A query that loses it is never refused, but `kyber.server()` says so: `coarse` counts the queries whose last run read a table whole, and `coarse_queries` names the commonest statements, with their tables and how many queries run each, the first 200 bytes of each, as many as fit in 2 kB. The report is made again at most once a second.
+
 Three of the twenty rounds with the new build read 0.16 to 0.18 ms: a table's `ANALYZE` that changes its statistics runs every query on it again, on either build, about 0.09 s of CPU at 10,000 queries. A write that reaches one query reran it once in every shape.
 
 Before the index, the same 10,000 cost 6.7 ms of worker CPU per write and 5.2 s to subscribe: every change was checked against every read set on its table, and every registration rebuilt the index. Before the wakeup below, the median was 12 ms, most of it the worker's wait between looks at the WAL.

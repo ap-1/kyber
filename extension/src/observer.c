@@ -1136,6 +1136,32 @@ kyber_capture_refused(void)
 	return cap_refused != NULL || !capturing;
 }
 
+/* The tables this capture read whole, which every write to them reaches, by name; NULL for none. */
+char *
+kyber_capture_coarse(MemoryContext cxt)
+{
+	ListCell   *lc;
+	StringInfoData names;
+
+	names.data = NULL;
+	foreach(lc, cap_rels)
+	{
+		CapRel	   *rel = lfirst(lc);
+		MemoryContext old;
+
+		if (!rel->coarse)
+			continue;
+		old = MemoryContextSwitchTo(cxt);
+		if (names.data == NULL)
+			initStringInfo(&names);
+		else
+			appendStringInfoString(&names, ", ");
+		appendStringInfoString(&names, rel->name);
+		MemoryContextSwitchTo(old);
+	}
+	return names.data;
+}
+
 /* Hands over the catalog entries this capture's plans depend on (note_plan_watches). */
 void
 kyber_capture_watches(void (*add) (int cacheid, uint32 hash))

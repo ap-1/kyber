@@ -110,6 +110,10 @@
 #define KYBER_BATCH_MAX_MS 50
 #endif
 #define IDLE_EXIT_MS 60000
+/* How often kyber.server()'s report of the queries read whole is made again, at most, and its size. */
+#define COARSE_REPORT_MS 1000
+#define COARSE_REPORT_SIZE 2048
+#define COARSE_STATEMENT_BYTES 200
 
 /* Shared memory: a worker per database, and the condition variable its clients wait on. */
 typedef struct KyberDb
@@ -129,6 +133,8 @@ typedef struct KyberDb
 	int32		nsubs;
 	uint64		reruns;
 	uint64		checks;			/* the read sets changes were checked against one by one */
+	int32		ncoarse;		/* queries whose last run read a table whole, so that every write to it reruns them */
+	char		coarse[COARSE_REPORT_SIZE];	/* a JSON array of the commonest of them */
 } KyberDb;
 
 /* A client's channel, and when it last called: its lease, kept without a lock on any row. */
@@ -232,6 +238,8 @@ claim_slot(KyberDb *db, Oid dboid)
 	db->nsubs = 0;
 	db->reruns = 0;
 	db->checks = 0;
+	db->ncoarse = 0;
+	strcpy(db->coarse, "[]");
 	return db;
 }
 
@@ -737,16 +745,21 @@ kyber_server(PG_FUNCTION_ARGS)
 {
 	KyberDb    *db;
 	StringInfoData s;
+	char		coarse[COARSE_REPORT_SIZE];
 
 	if (shared == NULL)
 		PG_RETURN_NULL();
 	initStringInfo(&s);
 	db = find_db(MyDatabaseId, NULL);
+	strcpy(coarse, "[]");
 	SpinLockAcquire(&shared->mutex);
-	appendStringInfo(&s, "{\"preloaded\":true,\"worker\":%d,\"epoch\":" UINT64_FORMAT ",\"queries\":%d,\"subscriptions\":%d,\"reruns\":" UINT64_FORMAT ",\"checks\":" UINT64_FORMAT ",\"processed\":\"%X/%X\"}",
-					 db ? (int) db->pid : 0, db ? db->epoch : 0, db ? db->nqueries : 0, db ? db->nsubs : 0, db ? db->reruns : 0, db ? db->checks : 0,
+	if (db)
+		memcpy(coarse, db->coarse, COARSE_REPORT_SIZE);
+	appendStringInfo(&s, "{\"preloaded\":true,\"worker\":%d,\"epoch\":" UINT64_FORMAT ",\"queries\":%d,\"subscriptions\":%d,\"reruns\":" UINT64_FORMAT ",\"checks\":" UINT64_FORMAT ",\"coarse\":%d,\"processed\":\"%X/%X\"",
+					 db ? (int) db->pid : 0, db ? db->epoch : 0, db ? db->nqueries : 0, db ? db->nsubs : 0, db ? db->reruns : 0, db ? db->checks : 0, db ? db->ncoarse : 0,
 					 LSN_FORMAT_ARGS(db ? db->processed : InvalidXLogRecPtr));
 	SpinLockRelease(&shared->mutex);
+	appendStringInfo(&s, ",\"coarse_queries\":%s}", coarse);
 	PG_RETURN_TEXT_P(cstring_to_text(s.data));
 }
 
@@ -766,6 +779,7 @@ typedef struct LiveResult
 	uint64		xor;			/* the XOR of every row's hash */
 	uint64		first;			/* the first row's hash, 0 for none */
 	uint64		last;			/* the last row's hash, 0 for none */
+	char	   *coarse;			/* the tables this run read whole, in the batch's memory; not kept */
 } LiveResult;
 
 /*
@@ -804,6 +818,7 @@ typedef struct LiveQuery
 	Oid		   *ptypes;
 	struct KeptPlan *kept;
 	bool		recheck;		/* a role changed: its subscribers are checked again before it runs */
+	char	   *coarse;			/* the tables its last run read whole, by name; NULL for none */
 } LiveQuery;
 
 /*
@@ -873,6 +888,9 @@ static LogicalDecodingContext *dctx = NULL;
 static XLogRecPtr confirmed = InvalidXLogRecPtr;
 static uint64 reruns = 0;
 static HTAB *kept_plans = NULL;
+static int32 ncoarse = 0;
+static bool coarse_changed = false;
+static TimestampTz coarse_reported = 0;
 
 /*
  * Counts the cache invalidations this process has taken in: every kind that can make the plan cache
@@ -1197,6 +1215,11 @@ drop_query(LiveQuery *q)
 	}
 	clear_dirty(q);
 	release_kept(q);
+	if (q->coarse)
+	{
+		ncoarse--;
+		coarse_changed = true;
+	}
 	kyber_decoder_drop(dctx, q->id);
 	hash_search(queries, &q->id, HASH_REMOVE, NULL);
 	MemoryContextDelete(q->cxt);
@@ -1787,6 +1810,7 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 		uint64		seen = 0;
 		int			i;
 		StringInfoData json;
+		char	   *coarse = NULL;
 
 		GetUserIdAndSecContext(&save_user, &save_sec);
 		SetUserIdAndSecContext(q->role, save_sec | SECURITY_LOCAL_USERID_CHANGE);
@@ -1908,6 +1932,7 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 
 			initStringInfo(&capture);
 			initStringInfo(&json);
+			coarse = kyber_capture_coarse(batch);
 			kyber_capture_watches(add_catalog_watch);
 			kyber_capture_end(&capture, &json);
 			kyber_capture_reset();
@@ -1917,6 +1942,7 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 		}
 		MemoryContextSwitchTo(batch);
 		result = palloc0(sizeof(LiveResult));
+		result->coarse = coarse;
 		result->ncols = SPI_tuptable->tupdesc->natts;
 		result->colnames = palloc(sizeof(char *) * Max(result->ncols, 1));
 		result->coltypes = palloc(sizeof(Oid) * Max(result->ncols, 1));
@@ -2356,6 +2382,96 @@ has_fresh(LiveQuery *q)
 	return false;
 }
 
+/* What a run read whole, if it is not what the last run read: a plan can change, and cost a query its precision. */
+static void
+note_coarse(LiveQuery *q, const char *coarse)
+{
+	if (q->coarse == NULL ? coarse == NULL : (coarse != NULL && strcmp(q->coarse, coarse) == 0))
+		return;
+	ncoarse += (coarse != NULL) - (q->coarse != NULL);
+	if (q->coarse)
+		pfree(q->coarse);
+	q->coarse = coarse ? MemoryContextStrdup(q->cxt, coarse) : NULL;
+	coarse_changed = true;
+}
+
+/*
+ * The report kyber.server() reads: the most common statements read whole, with their tables and how
+ * many queries run each, as many as fit. It costs a pass over the queries, so it follows a change, at
+ * most once a second. The queries are in the worker's memory, where no other process can read them.
+ */
+static void
+report_coarse(void)
+{
+	typedef struct Row
+	{
+		const char *statement;
+		const char *tables;
+		int			queries;
+	} Row;
+	Row			rows[16];
+	int			nrows = 0;
+	HASH_SEQ_STATUS seq;
+	QueryEntry *qe;
+	StringInfoData json;
+	int			i;
+
+	if (!coarse_changed || !TimestampDifferenceExceeds(coarse_reported, GetCurrentTimestamp(), COARSE_REPORT_MS))
+		return;
+	coarse_changed = false;
+	coarse_reported = GetCurrentTimestamp();
+	hash_seq_init(&seq, queries);
+	while ((qe = hash_seq_search(&seq)) != NULL)
+	{
+		LiveQuery  *q = qe->query;
+
+		if (q->coarse == NULL || q->dead)
+			continue;
+		for (i = 0; i < nrows; i++)
+			if (strcmp(rows[i].statement, q->query) == 0 && strcmp(rows[i].tables, q->coarse) == 0)
+				break;
+		if (i < nrows)
+			rows[i].queries++;
+		else if (nrows < lengthof(rows))
+			rows[nrows++] = (Row) {q->query, q->coarse, 1};
+	}
+	initStringInfo(&json);
+	appendStringInfoChar(&json, '[');
+	for (i = 0; i < nrows; i++)
+	{
+		Row			row = rows[i];
+		int			best = i;
+		int			j;
+		int			before = json.len;
+		char	   *statement;
+
+		for (j = i + 1; j < nrows; j++)
+			if (rows[j].queries > rows[best].queries)
+				best = j;
+		rows[i] = rows[best];
+		rows[best] = row;
+		statement = pnstrdup(rows[i].statement, pg_mbcliplen(rows[i].statement, strlen(rows[i].statement), COARSE_STATEMENT_BYTES));
+		appendStringInfoString(&json, i ? ",{\"statement\":" : "{\"statement\":");
+		escape_json(&json, statement);
+		appendStringInfoString(&json, ",\"tables\":");
+		escape_json(&json, rows[i].tables);
+		appendStringInfo(&json, ",\"queries\":%d}", rows[i].queries);
+		pfree(statement);
+		/* Room left for the closing bracket and the terminator. */
+		if (json.len + 2 > COARSE_REPORT_SIZE)
+		{
+			json.len = before;
+			break;
+		}
+	}
+	appendStringInfoChar(&json, ']');
+	json.data[json.len] = '\0';
+	SpinLockAcquire(&shared->mutex);
+	memcpy(my_db->coarse, json.data, json.len + 1);
+	SpinLockRelease(&shared->mutex);
+	pfree(json.data);
+}
+
 /*
  * A role changed. A subscriber keeps a live query only while it could still subscribe as the query's
  * role: one that no longer can gets the reason, once, and nothing more. Returns false when none is left.
@@ -2522,6 +2638,7 @@ run_batch(void)
 		list_free(txids);
 		txids = shown;
 		kyber_decoder_set(dctx, q->id, readset.data, readset.len);
+		note_coarse(q, result->coarse);
 
 		columns = q->result == NULL || !same_columns(q->result, result);
 		initStringInfo(&whole);
@@ -2729,6 +2846,7 @@ publish_progress(XLogRecPtr decoded)
 	my_db->nsubs = (int32) hash_get_num_entries(subs);
 	my_db->reruns = reruns;
 	my_db->checks = kyber_decoder_checks(dctx);
+	my_db->ncoarse = ncoarse;
 	SpinLockRelease(&shared->mutex);
 	if (advanced && wanted)
 		ConditionVariableBroadcast(&my_db->cv);
@@ -2832,6 +2950,8 @@ kyber_worker_main(Datum arg)
 	my_db->processed = InvalidXLogRecPtr;
 	my_db->sync_wanted = InvalidXLogRecPtr;
 	sync_read = sync_done = my_db->sync_done = my_db->sync_asked;
+	my_db->ncoarse = 0;
+	strcpy(my_db->coarse, "[]");
 	SpinLockRelease(&shared->mutex);
 
 	for (;;)
@@ -2859,6 +2979,7 @@ kyber_worker_main(Datum arg)
 			last_expire = GetCurrentTimestamp();
 		}
 		publish_progress(decoded);
+		report_coarse();
 		pgstat_report_stat(false);
 
 		/*

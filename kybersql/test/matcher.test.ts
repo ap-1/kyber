@@ -58,6 +58,37 @@ describe("the index by value", { skip: skip || (!modes.includes("server") ? "kyb
     });
   }
 
+  test("a query that reads a table whole is reported, and one a plan change costs its precision is too", async () => {
+    await sql.unsafe("create table m_plan (id int primary key, k int not null)");
+    await sql.unsafe("insert into m_plan select g, g from generate_series(1, 5000) g");
+    await sql.unsafe("create index m_plan_k on m_plan (k)");
+    await sql.unsafe("analyze m_plan");
+    const report = async () => JSON.parse(((await sql.unsafe<{ s: string }[]>("select kyber.server() as s")) as [{ s: string }])[0].s) as { coarse: number; coarse_queries: { statement: string; tables: string; queries: number }[] };
+    const settled = async (want: number) => {
+      let state = await report();
+      for (let i = 0; i < 100 && (state.coarse !== want || state.coarse_queries.reduce((n, q) => n + q.queries, 0) !== want); i++) {
+        await sleep(50);
+        state = await report();
+      }
+      return state;
+    };
+    const text = "select id from m_plan where k = $1 order by id";
+    const lives = await Promise.all([1, 2, 3].map((k) => sql.unsafe<{ id: number }[]>(text, [k]).watch()));
+    await lives[0]!.sync();
+    assert.deepEqual((await settled(0)).coarse_queries, []);
+    await sql.unsafe("drop index m_plan_k");
+    await lives[0]!.sync();
+    assert.deepEqual((await settled(3)).coarse_queries, [{ statement: text, tables: "public.m_plan", queries: 3 }]);
+    await sql.unsafe("create index m_plan_k on m_plan (k)");
+    await lives[0]!.sync();
+    assert.deepEqual((await settled(0)).coarse_queries, []);
+    await sql.unsafe("drop index m_plan_k");
+    await lives[0]!.sync();
+    await settled(3);
+    await Promise.all(lives.map((l) => l.close()));
+    assert.equal((await settled(0)).coarse, 0, "a query that ended is no longer counted");
+  });
+
   test("fuzz: values equal under each column's operator with other bytes, every result equal to a fresh run", { skip: rounds ? false : "KYBER_ORACLE is not set" }, async () => {
     const collation = (await sql.unsafe<{ ok: boolean }[]>("select exists (select from pg_collation where collprovider = 'i') as ok"))[0]!.ok;
     if (collation) await sql.unsafe("create collation m_ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)");
