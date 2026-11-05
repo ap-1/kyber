@@ -487,10 +487,13 @@ classify(DeltaPlan *p, Query *q, RangeTblEntry *rte, Relation rel)
 	p->relid = rte->relid;
 	p->desc = CreateTupleDescCopyConstr(RelationGetDescr(rel));
 
+	/*
+	 * Each expression is planned, then copied whole into the classification's memory: planning copies a constant's node but not its value, which would still point into the plan it came from, and a run's plan goes when its run does.
+	 */
 	qual = q->jointree->quals;
 	if (qual)
 	{
-		qual = (Node *) expression_planner((Expr *) qual);
+		qual = (Node *) copyObject(expression_planner((Expr *) qual));
 		if (!expr_ok(p, qual, true))
 			return false;
 		p->qual = make_ands_implicit((Expr *) qual);
@@ -513,7 +516,7 @@ classify(DeltaPlan *p, Query *q, RangeTblEntry *rte, Relation rel)
 
 		if (tle->resjunk)
 			continue;
-		expr = expression_planner(tle->expr);
+		expr = copyObject(expression_planner(tle->expr));
 		if (!expr_ok(p, (Node *) expr, q->limitCount != NULL))
 			return false;
 		p->targets[i] = expr;
@@ -580,7 +583,7 @@ classify(DeltaPlan *p, Query *q, RangeTblEntry *rte, Relation rel)
 	}
 	if (q->limitCount != NULL)
 	{
-		p->limit = expression_planner((Expr *) q->limitCount);
+		p->limit = copyObject(expression_planner((Expr *) q->limitCount));
 		if (!expr_ok(p, (Node *) p->limit, false))
 			return false;
 		/* At most one row under any LIMIT of one or more is no window at all. */
