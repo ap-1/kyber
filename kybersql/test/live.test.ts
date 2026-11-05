@@ -1,5 +1,6 @@
 // Live queries against a real server, where kyber is created in the test database and preloaded.
 import assert from "node:assert/strict";
+import { getEventListeners } from "node:events";
 import { after, before, describe, test } from "node:test";
 import { LiveError, Postgres, type StandardQueryV1 } from "../src/index.ts";
 import { apply, dropWithWorker, liveSkip, Reader, replacer, sleep } from "./helpers.ts";
@@ -217,6 +218,16 @@ describe("live queries", { skip }, () => {
       await using scoped = await sql.watch(`select count(*)::int4 as n from ${t}_todos`);
       assert.equal(scoped.status, "live");
     }
+  });
+
+  test("a live query takes its listener off a signal that outlives it, when it closes or fails", async () => {
+    const { signal } = new AbortController();
+    const live = await sql.watch(`select count(*)::int4 as n from ${t}_todos`, [], { signal });
+    assert.equal(getEventListeners(signal, "abort").length, 1);
+    await live.close();
+    assert.equal(getEventListeners(signal, "abort").length, 0);
+    await assert.rejects(sql.watch(`select * from ${t}_missing`, [], { signal }), /does not exist/);
+    assert.equal(getEventListeners(signal, "abort").length, 0);
   });
 
   test("reads inside a function body are tracked", async () => {

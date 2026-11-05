@@ -199,6 +199,8 @@ class LiveHandle<T> implements LiveQuery<T> {
   #initial: T | undefined;
   #data: T | undefined;
   #settle: { resolve(q: LiveQuery<T>): void; reject(e: unknown): void } | undefined;
+  /** Takes its listener off the options' signal, which may outlive it, holding it and its rows. */
+  #unlisten: (() => void) | undefined;
   /** Settles once the first result is in, or the live query failed or closed before it. */
   readonly ready: Promise<LiveQuery<T>>;
 
@@ -210,7 +212,11 @@ class LiveHandle<T> implements LiveQuery<T> {
     this.#sub = manager.open(statement, options, this);
     const signal = options.signal;
     if (signal?.aborted) void this.#abort(signal);
-    else signal?.addEventListener("abort", () => void this.#abort(signal), { once: true });
+    else if (signal) {
+      const abort = () => void this.#abort(signal);
+      signal.addEventListener("abort", abort, { once: true });
+      this.#unlisten = () => signal.removeEventListener("abort", abort);
+    }
   }
 
   async #abort(signal: AbortSignal): Promise<void> {
@@ -350,6 +356,7 @@ class LiveHandle<T> implements LiveQuery<T> {
   /** Called by the subscription when it fails: `watch()` rejects if it had not resolved, and every reader's next step throws. */
   fail(e: unknown): void {
     this.#error = e;
+    this.#unlisten?.();
     this.#settle?.reject(e);
     this.#settle = undefined;
     for (const c of this.#consumers) {
@@ -362,6 +369,7 @@ class LiveHandle<T> implements LiveQuery<T> {
   async close(): Promise<void> {
     if (this.#closed) return;
     this.#closed = true;
+    this.#unlisten?.();
     this.#settle?.reject(new LiveError("The live query closed before its first result"));
     this.#settle = undefined;
     for (const c of this.#consumers) {
