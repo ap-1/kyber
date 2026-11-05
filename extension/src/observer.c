@@ -736,6 +736,9 @@ load_clock_oids(void)
 		"nextval", "currval", "lastval", "setval", "txid_current", "pg_current_xact_id",
 		"txid_current_if_assigned", "pg_current_xact_id_if_assigned", "pg_sleep",
 		"pg_current_snapshot", "txid_current_snapshot", "pg_backend_pid",
+		/* What these read changes with no message any read set is on: a grant on a table the query does not read, a table not there yet. */
+		"has_table_privilege", "has_column_privilege", "has_any_column_privilege", "has_sequence_privilege", "has_database_privilege",
+		"has_type_privilege", "has_largeobject_privilege", "has_parameter_privilege", "to_regclass", "to_regtype", "to_regtypemod",
 	};
 	MemoryContext old = MemoryContextSwitchTo(TopMemoryContext);
 	int			i;

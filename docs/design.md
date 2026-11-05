@@ -105,6 +105,7 @@ Before the index, the same 10,000 cost 6.7 ms of worker CPU per write and 5.2 s 
 A live query that reads something no commit can report ends with a `LiveError` naming it. That covers:
 
 - the clock and other values that change with no write: `now()`, `CURRENT_TIMESTAMP`, `random()`, `nextval()`;
+- catalog reads no message reaches it through: `has_table_privilege()` and the like on an object the query does not read, `to_regclass()` of a table not there yet;
 - system catalogs, unlogged and temporary tables, materialized views and foreign tables;
 - writes: every run is read-only, inside the server as in the client, so Postgres itself refuses a write anywhere in the query, in a function's body or through `nextval()`, and nothing is written.
 

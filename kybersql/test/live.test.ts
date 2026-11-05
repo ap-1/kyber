@@ -253,6 +253,8 @@ for (const mode of modes) {
         [`select id from ${t}_todos where current_date > '2020-01-01'`, /CURRENT_DATE/],
         [`select count(*) from pg_class`, /system catalog/],
         [`select last_value from ${t}_seq`, /sequence/],
+        [`select id from ${t}_todos where has_table_privilege(current_user, '${t}_other', 'select')`, /has_table_privilege/],
+        [`select id, to_regclass('${t}_other') is null as gone from ${t}_todos`, /to_regclass/],
       ] as const) {
         await assert.rejects(sql.unsafe(text).watch(), (e) => e instanceof LiveError && reason.test(e.message) && !e.message.trimStart().startsWith("{"), text);
       }
