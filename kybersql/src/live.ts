@@ -665,6 +665,7 @@ export class LiveManager {
   async end(): Promise<void> {
     for (const sub of this.#subs.values()) {
       sub.closed = true;
+      sub.status = "closed";
       sub.query.fail(new LiveError("The client ended"));
     }
     this.#subs.clear();

@@ -230,6 +230,15 @@ describe("live queries", { skip }, () => {
     assert.equal(getEventListeners(signal, "abort").length, 0);
   });
 
+  test("a client's end closes its live queries", async () => {
+    const c = new Postgres(url!, { max: 2 });
+    const live = await c.watch(`select count(*)::int4 as n from ${t}_todos`);
+    assert.equal(live.status, "live");
+    await c.end();
+    assert.equal(live.status, "closed");
+    await assert.rejects(live.sync(), /The client ended/);
+  });
+
   test("reads inside a function body are tracked", async () => {
     await sql.query(`create or replace function ${t}_is_member(team int, who int) returns bool language plpgsql stable as $$
       begin return exists (select 1 from ${t}_members m where m.team = $1 and m.member = $2); end $$`);
