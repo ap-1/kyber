@@ -10,7 +10,7 @@ import { liveModes, Reader, sleep } from "./helpers.ts";
 const url = process.env.KYBER_TEST_PG;
 const { modes, skip } = await liveModes(url);
 
-type Server = { queries: number; subscriptions: number; reruns: number; deltas: number; delta_queries: number };
+type Server = { queries: number; subscriptions: number; reruns: number; deltas: number; delta_queries: number; delta_breaks: number; delta_checks: number; delta_mismatches: number; delta_revalidations: number };
 
 describe("the delta path", { skip: skip || (modes.includes("server") ? false : "kyber is not preloaded on the test server") }, () => {
   const db = url ? Object.assign(new URL(url), { pathname: "/kyber_test_delta" }).href : "";
@@ -26,6 +26,8 @@ describe("the delta path", { skip: skip || (modes.includes("server") ? false : "
     await drop();
     await admin.unsafe("create database kyber_test_delta");
     await sql.unsafe("create extension kyber");
+    // The worker this database starts holds its results against runs each second.
+    await sql.unsafe("alter database kyber_test_delta set kyber.delta_check_seconds = 1");
     await sql.unsafe(`do $$ begin
       if not exists (select from pg_roles where rolname = 'kyber_delta_reader') then create role kyber_delta_reader; end if;
       if not exists (select from pg_roles where rolname = 'kyber_delta_member') then create role kyber_delta_member; end if;
@@ -44,24 +46,29 @@ describe("the delta path", { skip: skip || (modes.includes("server") ? false : "
   /** A table of its own for a test: `id`, `owner` (indexed), `title`, `n`, filled for a few owners so that the index is used. */
   const table = async (extra = "") => {
     const t = `delta_${++tables}`;
-    await sql.unsafe(`create table ${t} (id int primary key, owner int not null, title text, n int not null default 0 ${extra})`);
+    // No autovacuum: its ANALYZE reaches every query on the table, which then runs.
+    await sql.unsafe(`create table ${t} (id int primary key, owner int not null, title text, n int not null default 0 ${extra}) with (autovacuum_enabled = false)`);
     await sql.unsafe(`create index on ${t} (owner)`);
     await sql.unsafe(`insert into ${t} (id, owner, title) select g, g % 40, 't' || g from generate_series(1, 2000) g`);
     await sql.unsafe(`analyze ${t}`);
     return t;
   };
-  /** What a write cost: the reruns and deltas its commit caused, once every result reflects it. */
-  const counted = async (live: { sync(): Promise<unknown> }, write: () => PromiseLike<unknown>) => {
+  /**
+   * What a write cost, once every result reflects it. A cache invalidation the worker took in from anywhere (autovacuum, or replaying earlier DDL) costs the statement one run before it applies changes again, and the worker counts each: a run may stand for one delta then and only then.
+   */
+  const costs = async (live: { sync(): Promise<unknown> }, write: () => PromiseLike<unknown>, cost: { reruns: number; deltas: number }, what: string) => {
     await live.sync();
     const a = await server();
     await write();
     await live.sync();
     const b = await server();
-    return { reruns: b.reruns - a.reruns, deltas: b.deltas - a.deltas };
+    const got = { reruns: b.reruns - a.reruns, deltas: b.deltas - a.deltas };
+    if (b.delta_revalidations !== a.delta_revalidations && got.reruns === cost.reruns + 1 && got.deltas === cost.deltas - 1) return;
+    assert.deepEqual(got, cost, what);
   };
   /** Runs a write, then says the result is a fresh run's and how the worker got there. */
   const same = async <R,>(live: { sync(): Promise<unknown>; data: unknown; repairs: number }, text: string, params: unknown[], write: () => PromiseLike<unknown>, cost: { reruns: number; deltas: number }, what: string) => {
-    assert.deepEqual(await counted(live, write), cost, `${what}: what it cost`);
+    await costs(live, write, cost, `${what}: what it cost`);
     assert.deepEqual(live.data, await sql.unsafe<R[]>(text, params as never), `${what}: the result is a fresh run's`);
     assert.equal(live.repairs, 0, `${what}: no repair`);
   };
@@ -193,6 +200,18 @@ describe("the delta path", { skip: skip || (modes.includes("server") ? false : "
     }
   });
 
+  test("an empty result of several sort columns takes its first rows", async () => {
+    const t = await table(", a int, b int, c int");
+    const text = `select id, a, b, c from ${t} where owner = 1000 order by a, b, c, id`;
+    const live = await sql.unsafe<{ id: number }[]>(text).watch({ key: (r) => r.id });
+    assert.equal(live.data.length, 0);
+    await same(live, text, [], () => sql.unsafe(`insert into ${t} (id, owner, a, b, c) values (700000, 1000, 1, 2, 3)`), delta, "the first");
+    await same(live, text, [], () => sql.unsafe(`insert into ${t} (id, owner, a, b, c) values (700001, 1000, 1, 2, 2)`), delta, "the second");
+    await same(live, text, [], () => sql.unsafe(`insert into ${t} (id, owner, a, b, c) values (700002, 1000, 0, 0, 0)`), delta, "the third");
+    assert.deepEqual(live.data.map((r) => r.id), [700002, 700001, 700000]);
+    await live.close();
+  });
+
   test("text sorts by the column's collation, not its bytes", async () => {
     const t = await table(`, tag text collate "C", label text`);
     const text = `select id, tag from ${t} where owner = 5 order by tag desc, id`;
@@ -233,12 +252,12 @@ describe("the delta path", { skip: skip || (modes.includes("server") ? false : "
     assert.equal(live.data.at(-1)!.title, "three");
     assert.deepEqual(live.data, await sql.unsafe(text));
     const b = await server();
-    assert.deepEqual([b.reruns - a.reruns, b.deltas - a.deltas], [0, 1]);
+    if (b.delta_revalidations === a.delta_revalidations) assert.deepEqual([b.reruns - a.reruns, b.deltas - a.deltas], [0, 1]);
     // A rolled-back transaction reaches nothing at all.
-    assert.deepEqual(await counted(live, () => sql.transaction(async (tx) => {
+    await costs(live, () => sql.transaction(async (tx) => {
       await tx.unsafe(`update ${t} set title = 'no' where id = 91`);
       throw new Error("rolled back");
-    }).catch(() => {})), { reruns: 0, deltas: 0 });
+    }).catch(() => {}), { reruns: 0, deltas: 0 }, "a rollback");
     await live.close();
   });
 
@@ -266,7 +285,7 @@ describe("the delta path", { skip: skip || (modes.includes("server") ? false : "
     assert.ok(reading.data[0]!.body.length === 20000);
     const id = reading.data[0]!.id;
     const check = async (write: string, what: string, cost: { reruns: number; deltas: number }) => {
-      assert.deepEqual(await counted({ sync: async () => { await reading.sync(); await skipping.sync(); } }, () => sql.unsafe(write)), cost, what);
+      await costs({ sync: async () => { await reading.sync(); await skipping.sync(); } }, () => sql.unsafe(write), cost, what);
       assert.deepEqual(reading.data, await sql.unsafe(reads), what);
       assert.deepEqual(skipping.data, await sql.unsafe(skips), what);
       assert.equal(reading.repairs + skipping.repairs, 0);
@@ -306,12 +325,14 @@ describe("the delta path", { skip: skip || (modes.includes("server") ? false : "
       await sql.unsafe(`update ${t} set at = '2026-06-07 08:09:10+00', d = '2026-06-07', v = '2 days' where id = ${first.rows![0]![0]}`);
       const second = await next();
       const b = await server();
-      assert.deepEqual([b.reruns - a.reruns, b.deltas - a.deltas], [0, 1], "by a delta, not a rerun");
+      // A run stands for a delta only after an invalidation, and the body it writes says "r" and "a" alike only by chance: taken up below by content.
+      if (b.delta_revalidations === a.delta_revalidations) assert.deepEqual([b.reruns - a.reruns, b.deltas - a.deltas], [0, 1], "by a delta, not a rerun");
       assert.equal(second.n, 2);
-      assert.deepEqual(second.edits![1], ["a", 0, [first.rows![0]![0], "07.06.2026 17:09:10 JST", "07.06.2026", "2 0:00:00", `public.${t}`]]);
+      const added = (second.edits as [string, number, (string | null)[]][]).find((e) => e[0] === "a")!;
+      assert.deepEqual(added.slice(1), [0, [first.rows![0]![0], "07.06.2026 17:09:10 JST", "07.06.2026", "2 0:00:00", `public.${t}`]]);
       // The digest is the client's, row for row: the worker's XOR, first and last all move with the edit.
       const rows = [...first.rows!];
-      rows[0] = (second.edits![1] as [string, number, (string | null)[]])[2];
+      rows[0] = added[2];
       assert.equal(second.digest, Digest.of(rows).of(rows));
     } finally {
       await sql.unsafe("select kyber.unsubscribe($1)", [id]);
@@ -339,7 +360,7 @@ describe("the delta path", { skip: skip || (modes.includes("server") ? false : "
     const viaRole = await sql.unsafe<{ id: number }[]>(text).watch({ key: (r) => r.id, as: { role: "kyber_delta_reader" } });
     const readerB = new Reader(viaRole);
     await readerB.next();
-    assert.deepEqual(await counted(viaRole, () => sql.unsafe(`update ${t} set title = 'seen again' where id = 15`)), delta);
+    await costs(viaRole, () => sql.unsafe(`update ${t} set title = 'seen again' where id = 15`), delta, "while a member");
     await sql.unsafe(`revoke kyber_delta_member from kyber_delta_reader`);
     await sql.unsafe(`update ${t} set title = 'not to be seen' where id = 15`);
     await assert.rejects(async () => {
@@ -356,14 +377,14 @@ describe("the delta path", { skip: skip || (modes.includes("server") ? false : "
     await sql.unsafe(`grant select on ${t} to kyber_delta_reader`);
     const text = `select id, title from ${t} where owner = 16 order by id`;
     const live = await sql.unsafe<{ id: number }[]>(text).watch({ key: (r) => r.id, as: { role: "kyber_delta_reader" } });
-    assert.deepEqual(await counted(live, () => sql.unsafe(`update ${t} set title = 'a' where id = 16`)), delta);
+    await costs(live, () => sql.unsafe(`update ${t} set title = 'a' where id = 16`), delta, "before the policy");
     const ids = live.data.map((r) => r.id);
     await sql.unsafe(`create policy only_16 on ${t} using (id = 16)`);
     await sql.unsafe(`alter table ${t} enable row level security`);
     await live.sync();
     assert.deepEqual(live.data.map((r) => r.id), [16], "the policy filters it");
     assert.ok(ids.length > 1);
-    assert.deepEqual(await counted(live, () => sql.unsafe(`update ${t} set title = 'b' where id = 16`)), rerun);
+    await costs(live, () => sql.unsafe(`update ${t} set title = 'b' where id = 16`), rerun, "after the policy");
     await live.close();
   });
 
@@ -378,7 +399,7 @@ describe("the delta path", { skip: skip || (modes.includes("server") ? false : "
       await sql.unsafe(`update ${t} set n = n + 1 where owner = 17`);
       await live.sync();
       assert.deepEqual(live.data, await sql.unsafe(text), `${what}, then a write`);
-      assert.deepEqual(await counted(live, () => sql.unsafe(`update ${t} set n = n + 1 where id = 17`)), delta, `${what}: on the path again`);
+      await costs(live, () => sql.unsafe(`update ${t} set n = n + 1 where id = 17`), delta, `${what}: on the path again`);
       assert.deepEqual(live.data, await sql.unsafe(text), `${what}, and another`);
     };
     await after("a column added", `alter table ${t} add column added int default 7`);
@@ -392,7 +413,7 @@ describe("the delta path", { skip: skip || (modes.includes("server") ? false : "
     // No key left: the query reruns from then on, a change's old tuple saying nothing.
     await sql.unsafe(`alter table ${t} replica identity nothing`);
     await live.sync();
-    assert.deepEqual(await counted(live, () => sql.unsafe(`update ${t} set n = n + 1 where id = 17`)), rerun);
+    await costs(live, () => sql.unsafe(`update ${t} set n = n + 1 where id = 17`), rerun, "no key left");
     assert.deepEqual(live.data, await sql.unsafe(text));
     await live.close();
   });
@@ -409,11 +430,28 @@ describe("the delta path", { skip: skip || (modes.includes("server") ? false : "
     await live.close();
   });
 
+  test("a cache invalidation costs each statement one run, and the queries that share it apply their changes", async () => {
+    const t = await table();
+    const text = `select id, title, n from ${t} where owner = $1 order by id`;
+    const lives = await Promise.all([28, 29, 30, 31].map((o) => sql.unsafe<{ id: number }[]>(text, [o]).watch({ key: (r) => r.id })));
+    await Promise.all(lives.map((l) => l.sync()));
+    // Another table's DDL reaches none of them, and moves the worker's count of invalidations.
+    await sql.unsafe(`create table ${t}_other (a int)`);
+    await sql.unsafe(`alter table ${t}_other add column b int`);
+    const a = await server();
+    await sql.unsafe(`update ${t} set n = n + 1 where owner in (28, 29, 30, 31) and id < 100`);
+    await Promise.all(lives.map((l) => l.sync()));
+    const b = await server();
+    assert.deepEqual([b.reruns - a.reruns, b.deltas - a.deltas], [1, 3]);
+    for (const [i, o] of [28, 29, 30, 31].entries()) assert.deepEqual(lives[i]!.data, await sql.unsafe(text, [o]));
+    await Promise.all(lives.map((l) => l.close()));
+  });
+
   test("TRUNCATE, and kyber.max_result_rows, go through a rerun", async () => {
     const t = await table();
     const text = `select id from ${t} where owner = 19 order by id`;
     const live = await sql.unsafe<{ id: number }[]>(text).watch({ key: (r) => r.id });
-    assert.deepEqual(await counted(live, () => sql.unsafe(`truncate ${t}`)), rerun);
+    await costs(live, () => sql.unsafe(`truncate ${t}`), rerun, "TRUNCATE");
     assert.deepEqual(live.data, []);
     await live.close();
 
@@ -479,6 +517,79 @@ describe("the delta path", { skip: skip || (modes.includes("server") ? false : "
     await same(live, text, [], () => sql.unsafe("update delta_small set title = 'c' where id = 2"), delta, "a row outside the filter");
     await same(live, text, [], () => sql.unsafe("update delta_small set title = 'd' where id = 1"), delta, "a row inside it");
     assert.deepEqual(reader.drain().map((b) => b.events.length), [1], "only the row inside it is an event");
+    await live.close();
+  });
+
+  test("a storm on one query's rows costs more to apply than to run, and it runs", async () => {
+    const t = await table();
+    // A costly target evaluated for each change of the row, once by a run.
+    const text = `select id, md5(repeat(title, 300000)) as sum, n from ${t} where id = 25`;
+    const live = await sql.unsafe<{ n: number }[]>(text).watch();
+    await same(live, text, [], () => sql.unsafe(`update ${t} set n = n + 1 where id = 25`), delta, "one change costs less than a run");
+    const a = await server();
+    await sql.transaction(async (tx) => {
+      for (let i = 0; i < 40; i++) await tx.unsafe(`update ${t} set n = n + 1 where id = 25`);
+    });
+    await live.sync();
+    const b = await server();
+    assert.deepEqual([b.reruns - a.reruns, b.deltas - a.deltas], [1, 0], "forty cost more");
+    if (b.delta_revalidations === a.delta_revalidations) assert.equal(b.delta_breaks - a.delta_breaks, 1, "the breaker says so");
+    assert.deepEqual(live.data, await sql.unsafe(text));
+    await same(live, text, [], () => sql.unsafe(`update ${t} set n = n + 1 where id = 25`), delta, "back to one change");
+    await live.close();
+  });
+
+  test("a query that took changes is held against a run, which finds nothing, and no client hears of it", async () => {
+    const t = await table();
+    const text = `select id, title, n from ${t} where owner = 26 order by id`;
+    const live = await sql.unsafe<{ id: number }[]>(text).watch({ key: (r) => r.id });
+    const reader = new Reader(live);
+    await reader.next();
+    await live.sync();
+    const a = await server();
+    await sql.unsafe(`update ${t} set n = n + 1 where id = 26`);
+    await live.sync();
+    assert.equal(reader.drain().length, 1);
+    const deadline = Date.now() + 10_000;
+    let b = await server();
+    while (b.delta_checks === a.delta_checks && Date.now() < deadline) {
+      await sleep(100);
+      b = await server();
+    }
+    assert.ok(b.delta_checks > a.delta_checks, "it was checked");
+    assert.equal(b.delta_mismatches, a.delta_mismatches);
+    if (b.delta_revalidations === a.delta_revalidations) assert.equal(b.reruns, a.reruns, "a check is no rerun");
+    await reader.none(100);
+    assert.equal(live.repairs, 0);
+    // A query that took no change since is not checked again.
+    await sleep(1500);
+    const c = await server();
+    await sleep(1500);
+    assert.equal((await server()).delta_checks, c.delta_checks);
+    await live.close();
+  });
+
+  test("a result no commit corrects is found by the check, counted, and repaired", async () => {
+    const t = await table();
+    await sql.unsafe(`create type ${t}_state as enum ('open', 'shut')`);
+    await sql.unsafe(`alter table ${t} add column state ${t}_state default 'open'`);
+    const text = `select id, state from ${t} where owner = 27 order by id`;
+    const live = await sql.unsafe<{ id: number; state: string }[]>(text).watch({ key: (r) => r.id });
+    await live.sync();
+    await costs(live, () => sql.unsafe(`update ${t} set n = n + 1 where id = 27`), delta, "a change first, so that it is checked");
+    const a = await server();
+    // A rename writes no row of the table: no read set is reached, and a run alone can tell.
+    await sql.unsafe(`alter type ${t}_state rename value 'open' to 'opened'`);
+    const deadline = Date.now() + 10_000;
+    let b = await server();
+    while (b.delta_mismatches === a.delta_mismatches && Date.now() < deadline) {
+      await sleep(100);
+      b = await server();
+    }
+    assert.equal(b.delta_mismatches - a.delta_mismatches, 1, "counted");
+    await live.sync();
+    assert.ok(live.data.every((r) => r.state === "opened"), "repaired");
+    assert.deepEqual(live.data, await sql.unsafe(text));
     await live.close();
   });
 });

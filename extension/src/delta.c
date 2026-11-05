@@ -701,8 +701,8 @@ bool
 kyber_delta_seed(DeltaPlan *p, SPITupleTable *table, int nrows, char ***keys_out, Datum **sort_out, bool **sortnull_out)
 {
 	char	  **keys = palloc(sizeof(char *) * Max(nrows, 1));
-	Datum	   *sort = palloc(sizeof(Datum) * Max(nrows * p->nsort, 1));
-	bool	   *sortnull = palloc(sizeof(bool) * Max(nrows * p->nsort, 1));
+	Datum	   *sort = palloc(sizeof(Datum) * (Max(nrows, 1) * p->nsort + 1));
+	bool	   *sortnull = palloc(sizeof(bool) * (Max(nrows, 1) * p->nsort + 1));
 	FmgrInfo	send[INDEX_MAX_KEYS];
 	StringInfoData key;
 	int			i,
@@ -755,8 +755,9 @@ void
 kyber_delta_copy_seed(DeltaPlan *p, int nrows, char **keys, Datum *sort, bool *sortnull, char ***keys_out, Datum **sort_out, bool **sortnull_out)
 {
 	char	  **k = palloc(sizeof(char *) * Max(nrows, 1));
-	Datum	   *s = palloc(sizeof(Datum) * Max(nrows * p->nsort, 1));
-	bool	   *n = palloc(sizeof(bool) * Max(nrows * p->nsort, 1));
+	/* Room for a row even with none: the capacity the caller counts. */
+	Datum	   *s = palloc(sizeof(Datum) * (Max(nrows, 1) * p->nsort + 1));
+	bool	   *n = palloc(sizeof(bool) * (Max(nrows, 1) * p->nsort + 1));
 	int			i,
 				c;
 
@@ -816,8 +817,8 @@ kyber_delta_install(DeltaPlan *p, DeltaRows *from, DeltaRows *to, int *capacity,
 		to->rows = repalloc(to->rows, sizeof(char *) * cap);
 		to->hashes = repalloc(to->hashes, sizeof(uint64) * cap);
 		to->keys = repalloc(to->keys, sizeof(char *) * cap);
-		to->sort = repalloc(to->sort, sizeof(Datum) * Max(cap * stride, 1));
-		to->sortnull = repalloc(to->sortnull, sizeof(bool) * Max(cap * stride, 1));
+		to->sort = repalloc(to->sort, sizeof(Datum) * (cap * stride + 1));
+		to->sortnull = repalloc(to->sortnull, sizeof(bool) * (cap * stride + 1));
 		*capacity = cap;
 	}
 	memcpy(to->hashes, from->hashes, sizeof(uint64) * from->nrows);

@@ -51,6 +51,8 @@
 
 /* kyber.c */
 extern int kyber_max_result_rows;
+extern bool kyber_delta_path;
+extern int kyber_delta_check_seconds;
 
 /* observer.c */
 extern void kyber_observer_init(void);

@@ -60,6 +60,7 @@
 #include "port/atomics.h"
 #include "portability/instr_time.h"
 #include "postmaster/bgworker.h"
+#include "postmaster/interrupt.h"
 #include "replication/decode.h"
 #include "replication/logical.h"
 #include "replication/slot.h"
@@ -127,6 +128,10 @@ typedef struct KyberDb
 	uint64		reruns;
 	uint64		deltas;			/* changes of results made by applying commits, without a rerun */
 	int32		ndelta;			/* queries on the delta path */
+	uint64		delta_breaks;	/* turns a query ran because applying its changes would have cost more */
+	uint64		delta_checks;	/* runs that held a built result against a real one */
+	uint64		delta_mismatches;	/* of them, found to differ with no commit to explain it */
+	uint64		delta_revalidations;	/* runs because a cache invalidation made a classification stale */
 } KyberDb;
 
 /* A client's channel, and when it last called: its lease, kept without a lock on any row. */
@@ -229,6 +234,10 @@ claim_slot(KyberDb *db, Oid dboid)
 	db->reruns = 0;
 	db->deltas = 0;
 	db->ndelta = 0;
+	db->delta_breaks = 0;
+	db->delta_checks = 0;
+	db->delta_mismatches = 0;
+	db->delta_revalidations = 0;
 	return db;
 }
 
@@ -725,8 +734,9 @@ kyber_server(PG_FUNCTION_ARGS)
 	initStringInfo(&s);
 	db = find_db(MyDatabaseId, NULL);
 	SpinLockAcquire(&shared->mutex);
-	appendStringInfo(&s, "{\"preloaded\":true,\"worker\":%d,\"epoch\":" UINT64_FORMAT ",\"queries\":%d,\"subscriptions\":%d,\"reruns\":" UINT64_FORMAT ",\"deltas\":" UINT64_FORMAT ",\"delta_queries\":%d,\"processed\":\"%X/%X\"}",
+	appendStringInfo(&s, "{\"preloaded\":true,\"worker\":%d,\"epoch\":" UINT64_FORMAT ",\"queries\":%d,\"subscriptions\":%d,\"reruns\":" UINT64_FORMAT ",\"deltas\":" UINT64_FORMAT ",\"delta_queries\":%d,\"delta_breaks\":" UINT64_FORMAT ",\"delta_checks\":" UINT64_FORMAT ",\"delta_mismatches\":" UINT64_FORMAT ",\"delta_revalidations\":" UINT64_FORMAT ",\"processed\":\"%X/%X\"}",
 					 db ? (int) db->pid : 0, db ? db->epoch : 0, db ? db->nqueries : 0, db ? db->nsubs : 0, db ? db->reruns : 0, db ? db->deltas : 0, db ? db->ndelta : 0,
+					 db ? db->delta_breaks : 0, db ? db->delta_checks : 0, db ? db->delta_mismatches : 0, db ? db->delta_revalidations : 0,
 					 LSN_FORMAT_ARGS(db ? db->processed : InvalidXLogRecPtr));
 	SpinLockRelease(&shared->mutex);
 	PG_RETURN_TEXT_P(cstring_to_text(s.data));
@@ -795,6 +805,17 @@ typedef struct LiveQuery
 	bool		rerun;			/* something reached it that only a run can answer */
 	List	   *deltas;			/* the KyberChanges that reached it and are not applied yet, in commit order */
 	struct DeltaOutcome *outcome;	/* the result with the commits this batch's snapshot shows applied */
+	float8		change_cost;	/* what applying one change has cost it, in microseconds, on average */
+	float8		run_cost;		/* what its last run cost, in microseconds */
+	/* Holding the built result against a real one, every so often */
+	bool		check;			/* its next turn checks */
+	bool		check_queued;	/* on the queue of checks to come, took a change since its last */
+	dlist_node	check_node;
+	TimestampTz check_due;
+	bool		suspect;		/* its last check differed: is a commit it had not decoded yet the reason? */
+	bool		suspect_hit;	/* a commit reached it since, from before the check's position */
+	XLogRecPtr	suspect_lsn;	/* the check's position, past every commit its snapshot showed */
+	int			check_retries;	/* checks in a row that a commit could explain */
 } LiveQuery;
 
 /*
@@ -867,6 +888,12 @@ static XLogRecPtr confirmed = InvalidXLogRecPtr;
 static uint64 reruns = 0;
 static uint64 deltas = 0;
 static int	on_path = 0;
+static uint64 delta_breaks = 0;
+static uint64 delta_checks = 0;
+static uint64 delta_mismatches = 0;
+static uint64 delta_revalidations = 0;
+static dlist_head check_queue = DLIST_STATIC_INIT(check_queue);
+static List *suspects = NIL;
 static HTAB *kept_plans = NULL;
 
 /*
@@ -1098,6 +1125,10 @@ drop_query(LiveQuery *q)
 	delta_forget(q);
 	if (q->on_path)
 		on_path--;
+	if (q->check_queued)
+		dlist_delete(&q->check_node);
+	if (q->suspect)
+		suspects = list_delete_ptr(suspects, q);
 	release_kept(q);
 	kyber_decoder_drop(dctx, q->id);
 	hash_search(queries, &q->id, HASH_REMOVE, NULL);
@@ -1157,6 +1188,9 @@ on_hit(int64 id, TransactionId xid, XLogRecPtr lsn, bool delta)
 
 	if (q == NULL || q->dead)
 		return;
+	/* A commit a check had not decoded may be why it differed. */
+	if (q->suspect && lsn <= q->suspect_lsn)
+		q->suspect_hit = true;
 	if (q->result != NULL && snapshot_shows(q, xid))
 		return;
 	mark_dirty(q);
@@ -1690,7 +1724,7 @@ delta_after_run(LiveQuery *q, SPIPlanPtr plan, LiveResult *result, MemoryContext
 		return;
 	if (k->delta_stamp != stamp)
 	{
-		DeltaPlan  *fresh = kyber_delta_classify(plan, worker_cxt);
+		DeltaPlan  *fresh = kyber_delta_path ? kyber_delta_classify(plan, worker_cxt) : NULL;
 
 		/* The same again keeps its identity: the rows the queries on it hold still serve. */
 		if (fresh && k->delta && kyber_delta_same(k->delta, fresh))
@@ -2408,6 +2442,9 @@ delta_compute(LiveQuery *q, DeltaEval *ev, Snapshot snap)
 	DeltaRows	from = rows_of(q->result);
 	List	   *visible = NIL;
 	ListCell   *lc;
+	instr_time	started;
+	instr_time	ended;
+	float8		each;
 
 	foreach(lc, q->deltas)
 		if (!XidInMVCCSnapshot(((KyberChange *) lfirst(lc))->xid, snap))
@@ -2416,12 +2453,18 @@ delta_compute(LiveQuery *q, DeltaEval *ev, Snapshot snap)
 		return;
 	kyber_delta_working_copy(q->kept->delta, &from, list_length(visible), &o->rows);
 	initStringInfo(&o->edits);
+	INSTR_TIME_SET_CURRENT(started);
 	/* Past the limit a run ends the query with its error. */
 	if (kyber_delta_apply(ev, q->nparams, q->params, visible, &o->rows, &o->edits, &o->touched, &o->freed) &&
 		(q->max_rows <= 0 || o->rows.nrows <= q->max_rows))
 		q->outcome = o;
 	else
 		q->rerun = true;
+	INSTR_TIME_SET_CURRENT(ended);
+	INSTR_TIME_SUBTRACT(ended, started);
+	each = INSTR_TIME_GET_MICROSEC(ended) / list_length(visible);
+	/* It falls at once and rises slowly: a process descheduled mid-change says nothing of the change. */
+	q->change_cost = q->change_cost > 0 && each > q->change_cost ? 0.9 * q->change_cost + 0.1 * each : each;
 }
 
 /*
@@ -2572,6 +2615,133 @@ delta_finish(LiveQuery *q, Snapshot snap)
 		deliver(lfirst(lc), body.data, r);
 	list_free(named);
 	deltas++;
+	if (kyber_delta_check_seconds > 0 && !q->check_queued)
+	{
+		q->check_due = TimestampTzPlusMilliseconds(GetCurrentTimestamp(), kyber_delta_check_seconds * (int64) 1000);
+		q->check_queued = true;
+		dlist_push_tail(&check_queue, &q->check_node);
+	}
+}
+
+/*
+ * A delivered state on the delta path is a result worked out, not one Postgres returned, so every
+ * so often a run says whether they agree. It is a run like any other and changes nothing: the read
+ * set and the result stay as they are, and no client hears of it. Its snapshot can show a commit not
+ * decoded yet, and then it rightly differs from what was built, so a difference says nothing until
+ * decoding has passed the check's position: a commit that reached the query from before there is a
+ * reason, and the check comes again; with none, the result built is not the result, which is a bug
+ * or a change no commit reports (an enum's value renamed), and the query runs as the repair.
+ */
+static void
+delta_check(LiveQuery *q, MemoryContext batch)
+{
+	StringInfoData readset;
+	ErrorData  *error = NULL;
+	LiveResult *result;
+	LiveResult *held = q->result;
+	uint64		before;
+
+	AcceptInvalidationMessages();
+	before = invalidations;
+	q->check = false;
+	delta_checks++;
+	initStringInfo(&readset);
+	result = run_one(q, batch, &readset, &error);
+	/* It fails, or the plan moved under it: the query's own run says what is true now. */
+	if (result == NULL || invalidations != before)
+	{
+		q->rerun = true;
+		mark_dirty(q);
+		if (XLogRecPtrIsInvalid(q->pending))
+			q->pending = dctx->reader->EndRecPtr;
+		return;
+	}
+	if (held != NULL && same_columns(held, result) && held->nrows == result->nrows && memcmp(held->hashes, result->hashes, sizeof(uint64) * held->nrows) == 0)
+	{
+		q->check_retries = 0;
+		return;
+	}
+	q->suspect_lsn = GetXLogInsertEndRecPtr();
+	if (!RecoveryInProgress())
+		XLogFlush(q->suspect_lsn);
+	q->suspect_hit = false;
+	if (!q->suspect)
+	{
+		MemoryContext old = MemoryContextSwitchTo(worker_cxt);
+
+		q->suspect = true;
+		suspects = lappend(suspects, q);
+		MemoryContextSwitchTo(old);
+	}
+}
+
+/* The checks whose time has come: each happens at the query's next turn, one that makes it now. */
+static void
+delta_checks_due(void)
+{
+	TimestampTz now;
+
+	if (dlist_is_empty(&check_queue))
+		return;
+	now = GetCurrentTimestamp();
+	while (!dlist_is_empty(&check_queue))
+	{
+		LiveQuery  *q = dlist_container(LiveQuery, check_node, dlist_head_node(&check_queue));
+
+		if (q->check_due > now)
+			break;
+		dlist_delete(&q->check_node);
+		q->check_queued = false;
+		if (q->dead || !q->on_path)
+			continue;
+		q->check = true;
+		mark_dirty(q);
+		if (XLogRecPtrIsInvalid(q->pending))
+			q->pending = dctx->reader->EndRecPtr;
+	}
+}
+
+/* Decoding got past the position of a check that differed: what the difference was is known now. */
+static void
+delta_settle_suspects(XLogRecPtr decoded)
+{
+	ListCell   *lc;
+
+	foreach(lc, suspects)
+	{
+		LiveQuery  *q = lfirst(lc);
+
+		if (decoded < q->suspect_lsn)
+			continue;
+		suspects = foreach_delete_current(suspects, lc);
+		q->suspect = false;
+		if (q->dead)
+			continue;
+		if (q->suspect_hit)
+		{
+			/* Its own rows are busy. A check comes again soon, a few times, then in its time. */
+			if (++q->check_retries <= 3)
+			{
+				q->check = true;
+				mark_dirty(q);
+				if (XLogRecPtrIsInvalid(q->pending))
+					q->pending = decoded;
+			}
+			else
+				q->check_retries = 0;
+			continue;
+		}
+		q->check_retries = 0;
+		delta_mismatches++;
+		ereport(WARNING,
+				(errmsg("kyber: the result a live query's changes built is not the result a run of it returns; it is repaired by the run"),
+				 errdetail("Statement: %s", q->query),
+				 errhint("Either a change no commit reports (an enum's value renamed) or a bug in kyber's delta path, which kyber.delta_path = off avoids.")));
+		q->rerun = true;
+		mark_dirty(q);
+		if (XLogRecPtrIsInvalid(q->pending))
+			q->pending = decoded;
+	}
 }
 
 /* Registers what a run found about the path: a query on it from here on takes changes. */
@@ -2605,6 +2775,7 @@ run_batch(void)
 	bool		ran = false;
 	int			runs = 0;
 	instr_time	started;
+	instr_time	run_started;
 
 	/* The queries dirty now: one a run below makes dirty again waits for the next pass. */
 	dlist_foreach(iter, &dirty_queue)
@@ -2634,8 +2805,20 @@ run_batch(void)
 
 			if (n++ >= KYBER_BATCH_MAX_QUERIES)
 				break;
-			if (q->on_path && !q->rerun && q->deltas != NIL && q->kept && q->kept->delta)
-				q->kept->delta_batch = lappend(q->kept->delta_batch, q);
+			if (!q->on_path || q->rerun || q->deltas == NIL || q->kept == NULL || q->kept->delta == NULL)
+				continue;
+			/*
+			 * The breaker: a run costs the same however many commits it answers for, and each change
+			 * costs its own. Where these changes would cost more than the last run did, it runs; one
+			 * change never does, a run being at least that row's cost.
+			 */
+			if (list_length(q->deltas) > 1 && q->change_cost > 0 && q->run_cost > 0 && list_length(q->deltas) * q->change_cost > q->run_cost)
+			{
+				q->rerun = true;
+				delta_breaks++;
+				continue;
+			}
+			q->kept->delta_batch = lappend(q->kept->delta_batch, q);
 		}
 		MemoryContextSwitchTo(old);
 	}
@@ -2687,9 +2870,23 @@ run_batch(void)
 				delta_finish(q, snap);
 				MemoryContextSwitchTo(old);
 				wrote = true;
+				if (q->check && !q->dirty)
+					delta_check(q, batch);
 				continue;
 			}
 		}
+		/* A check's turn with no change to apply first: the result held is all that was ever decoded. */
+		if (q->check && q->on_path && !q->rerun && q->deltas == NIL && q->txids == NIL && !has_fresh(q))
+		{
+			clear_dirty(q);
+			q->pending = InvalidXLogRecPtr;
+			delta_check(q, batch);
+			continue;
+		}
+		INSTR_TIME_SET_CURRENT(run_started);
+		if (q->on_path && !q->rerun && q->deltas != NIL && !has_fresh(q) && q->kept && q->kept->delta && q->kept->delta_stamp != invalidations)
+			delta_revalidations++;
+		q->check = false;
 		delta_forget(q);
 		q->rerun = false;
 		q->outcome = NULL;
@@ -2741,6 +2938,13 @@ run_batch(void)
 		txids = shown;
 		kyber_decoder_set(dctx, q->id, readset.data, readset.len);
 		delta_register(q, result);
+		{
+			instr_time	ended;
+
+			INSTR_TIME_SET_CURRENT(ended);
+			INSTR_TIME_SUBTRACT(ended, run_started);
+			q->run_cost = INSTR_TIME_GET_MICROSEC(ended);
+		}
 
 		columns = q->result == NULL || !same_columns(q->result, result);
 		initStringInfo(&whole);
@@ -2815,6 +3019,7 @@ publish_progress(XLogRecPtr decoded)
 	bool		advanced = false;
 	bool		wanted;
 
+	delta_settle_suspects(decoded);
 	dlist_foreach(iter, &dirty_queue)
 	{
 		LiveQuery  *q = dlist_container(LiveQuery, dirty_node, iter.cur);
@@ -2842,6 +3047,10 @@ publish_progress(XLogRecPtr decoded)
 	my_db->reruns = reruns;
 	my_db->deltas = deltas;
 	my_db->ndelta = on_path;
+	my_db->delta_breaks = delta_breaks;
+	my_db->delta_checks = delta_checks;
+	my_db->delta_mismatches = delta_mismatches;
+	my_db->delta_revalidations = delta_revalidations;
 	SpinLockRelease(&shared->mutex);
 	if (advanced && wanted)
 		ConditionVariableBroadcast(&my_db->cv);
@@ -2881,6 +3090,7 @@ kyber_worker_main(Datum arg)
 	TimestampTz idle_since = 0;
 
 	pqsignal(SIGTERM, die);
+	pqsignal(SIGHUP, SignalHandlerForConfigReload);
 	BackgroundWorkerUnblockSignals();
 	BackgroundWorkerInitializeConnectionByOid(dboid, InvalidOid, 0);
 	my_db = find_db(dboid, NULL);
@@ -2947,6 +3157,12 @@ kyber_worker_main(Datum arg)
 		XLogRecPtr	decoded;
 
 		CHECK_FOR_INTERRUPTS();
+		if (ConfigReloadPending)
+		{
+			ConfigReloadPending = false;
+			ProcessConfigFile(PGC_SIGHUP);
+		}
+		delta_checks_due();
 		decode_available();
 		decoded = dctx->reader->EndRecPtr;
 		busy = decoded != before;

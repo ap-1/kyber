@@ -33,6 +33,10 @@ void		_PG_init(void);
 /* The most rows a live query's result may have inside the server; 0 for no limit. */
 int			kyber_max_result_rows = 10000;
 
+/* Whether the worker may apply changes to results it holds, and how often it holds one against a run. */
+bool		kyber_delta_path = true;
+int			kyber_delta_check_seconds = 300;
+
 void
 _PG_init(void)
 {
@@ -41,6 +45,14 @@ _PG_init(void)
 							"The most rows a live query's result may have inside the server; 0 for no limit.",
 							"A subscription keeps the limit in force when it subscribed; a result with more rows ends it with an error.",
 							&kyber_max_result_rows, 10000, 0, PG_INT32_MAX, PGC_SUSET, 0, NULL, NULL, NULL);
+	DefineCustomBoolVariable("kyber.delta_path",
+							 "Whether the worker applies a change to a result it holds, where a query's plan allows, instead of running the query.",
+							 "Read by the worker: per database with ALTER DATABASE, then a new worker; or in the configuration file, then a reload.",
+							 &kyber_delta_path, true, PGC_SUSET, 0, NULL, NULL, NULL);
+	DefineCustomIntVariable("kyber.delta_check_seconds",
+							"How often the worker runs a query that took changes since its last check, to hold the result it built against a real one; 0 for never.",
+							"Read by the worker. A difference is logged, counted in kyber.server() as delta_mismatches, and repaired.",
+							&kyber_delta_check_seconds, 300, 0, 86400, PGC_SUSET, GUC_UNIT_S, NULL, NULL, NULL);
 	kyber_observer_init();
 	kyber_worker_init();
 }
