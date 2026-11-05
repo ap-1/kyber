@@ -15,6 +15,13 @@
  * carries its snapshot, and every recent commit that snapshot does not show and that wrote a table
  * the query depends on is reported for it at once.
  *
+ * A transaction past logical_decoding_work_mem is streamed instead: its changes are matched as it
+ * writes, what they reached is kept by subtransaction, and only its commit reports it, so that
+ * decoding it does not hold up the commits behind it. A subtransaction's abort forgets what it
+ * reached, and the top-level abort everything. A read set registered while it is open missed the
+ * changes streamed before, so it counts as reached at the commit where the transaction wrote a
+ * table it depends on and its snapshot does not show the transaction.
+ *
  * A change reaches a subscription when the table is watched whole; or when its new row, or its old
  * row where the table logs whole old rows, satisfies every term of one of the table's ranges; or
  * when the key of the row it updated or deleted is one the scans returned. DDL on a relation a
@@ -221,6 +228,31 @@ typedef struct Recent
 	Oid			rels[RECENT_RELS];
 } Recent;
 
+/*
+ * What a streamed transaction's changes reached so far, one list for the top-level transaction and
+ * each subtransaction with a hit, so that an abort forgets its own. Ids, not read sets: a read set
+ * is replaced at every rerun, and dropped with its subscription, while the transaction stays open.
+ */
+typedef struct OpenHits
+{
+	TransactionId xid;			/* hash key: the subtransaction, or the top-level transaction */
+	struct OpenTxn *txn;
+	dlist_node	node;			/* in its transaction's list */
+	int			n;
+	int			sorted;			/* the first `sorted` are sorted, each once */
+	int			cap;
+	int64	   *ids;
+} OpenHits;
+
+/* A streamed transaction not yet committed or aborted, and the tables its streamed changes wrote. */
+typedef struct OpenTxn
+{
+	TransactionId xid;			/* hash key: the top-level transaction */
+	dlist_head	hits;			/* OpenHits */
+	int			nrels;
+	Oid			rels[RECENT_RELS];
+} OpenTxn;
+
 typedef struct State
 {
 	MemoryContext cxt;			/* the registry */
@@ -248,6 +280,12 @@ typedef struct State
 	/* relations whose cache was invalidated since the last commit */
 	List	   *invalidated;
 	bool		invalidated_all;
+	/* streamed transactions still open; between stream_start and stream_stop, `streaming` and its entry */
+	HTAB	   *open;			/* OpenTxn by xid */
+	HTAB	   *open_hits;		/* OpenHits by xid */
+	bool		streaming;
+	OpenTxn    *stream_txn;
+	OpenHits   *stream_hits;	/* the list of st->xid, once it has one */
 } State;
 
 /* The plugin's state in this process, for the relcache callback, which takes no argument of it. */
@@ -877,12 +915,48 @@ parse_readset(DSub *sub, Snap *snap, const char *p, const char *end)
 	return NULL;
 }
 
+/* A transaction's list of what the subtransaction `xid` reached, made if `txn` is given. */
+static OpenHits *
+open_hits_for(State *st, TransactionId xid, OpenTxn *txn)
+{
+	bool		found;
+	OpenHits   *h = hash_search(st->open_hits, &xid, txn ? HASH_ENTER : HASH_FIND, &found);
+
+	if (txn && !found)
+	{
+		h->txn = txn;
+		h->n = h->sorted = 0;
+		h->cap = 16;
+		h->ids = MemoryContextAlloc(st->cxt, sizeof(int64) * h->cap);
+		dlist_push_tail(&txn->hits, &h->node);
+	}
+	return h;
+}
+
+static void
+open_hits_add(State *st, OpenHits *h, int64 id)
+{
+	if (h->n == h->cap)
+	{
+		h->cap *= 2;
+		h->ids = repalloc(h->ids, sizeof(int64) * h->cap);
+	}
+	h->ids[h->n++] = id;
+}
+
 static void
 hit(State *st, DSub *sub)
 {
 	if (sub->hit_xid == st->xid)
 		return;
 	sub->hit_xid = st->xid;
+	if (st->streaming)
+	{
+		if (st->stream_hits == NULL || st->stream_hits->xid != st->xid)
+			st->stream_hits = open_hits_for(st, st->xid, st->stream_txn);
+		open_hits_add(st, st->stream_hits, sub->id);
+		return;
+	}
 	{
 		MemoryContext old = MemoryContextSwitchTo(st->txn_cxt);
 
@@ -932,6 +1006,35 @@ report_recent(LogicalDecodingContext *ctx, State *st, DSub *sub, Snap *snap)
 		OutputPluginPrepareWrite(ctx, true);
 		appendStringInfo(ctx->out, "H %u %X/%X " INT64_FORMAT, r->xid, LSN_FORMAT_ARGS(r->lsn), sub->id);
 		OutputPluginWrite(ctx, true);
+	}
+}
+
+/*
+ * A read set just registered, against the streamed transactions still open: the changes streamed
+ * before it were matched without it, so where the transaction wrote a table it depends on, and its
+ * snapshot does not show the transaction, it counts as reached at the commit. Changes not streamed
+ * yet are matched against it as they come. Provisional read sets carry no snapshot, and show nothing.
+ */
+static void
+report_open(State *st, DSub *sub, Snap *snap)
+{
+	HASH_SEQ_STATUS seq;
+	OpenTxn    *t;
+
+	if (hash_get_num_entries(st->open) == 0)
+		return;
+	hash_seq_init(&seq, st->open);
+	while ((t = hash_seq_search(&seq)) != NULL)
+	{
+		bool		reaches = t->nrels < 0;
+		int			j;
+
+		if (snap->present && snap_shows(snap, t->xid))
+			continue;
+		for (j = 0; j < t->nrels && !reaches; j++)
+			reaches = depends_on(sub, t->rels[j]);
+		if (reaches)
+			open_hits_add(st, open_hits_for(st, t->xid, t), sub->id);
 	}
 }
 
@@ -989,6 +1092,7 @@ apply_message(LogicalDecodingContext *ctx, State *st, const char *message, Size 
 		index_sub(st, sub);
 		if (snap.present)
 			report_recent(ctx, st, sub, &snap);
+		report_open(st, sub, &snap);
 	}
 }
 
@@ -1041,6 +1145,7 @@ kyber_decoder_set(LogicalDecodingContext *ctx, int64 id, const char *readset, Si
 		report_recent(ctx, st, sub, &snap);
 		ctx->accept_writes = accept;
 	}
+	report_open(st, sub, &snap);
 }
 
 void
@@ -1337,6 +1442,7 @@ apply_invalidations(State *st)
 		HASH_SEQ_STATUS seq;
 		SubEntry   *e;
 
+		st->nrels = -1;
 		hash_seq_init(&seq, st->subs);
 		while ((e = hash_seq_search(&seq)) != NULL)
 			hit(st, e->sub);
@@ -1348,6 +1454,7 @@ apply_invalidations(State *st)
 			ByRel	   *br = hash_search(st->byrel, &relid, HASH_FIND, NULL);
 			dlist_iter	iter;
 
+			note_written(st, relid);
 			if (br == NULL)
 				continue;
 			dlist_foreach(iter, &br->watchers)
@@ -1408,6 +1515,11 @@ kyber_startup(LogicalDecodingContext *ctx, OutputPluginOptions *opt, bool is_ini
 	st->by_value = hash_create("kyber index by value", 1024, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
 	ctl.keysize = sizeof(KeyKey);
 	st->by_key = hash_create("kyber index by key", 1024, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+	ctl.keysize = sizeof(TransactionId);
+	ctl.entrysize = sizeof(OpenTxn);
+	st->open = hash_create("kyber streamed transactions", 16, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+	ctl.entrysize = sizeof(OpenHits);
+	st->open_hits = hash_create("kyber streamed transactions' hits", 16, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
 	dlist_init(&st->all);
 	ctx->output_plugin_private = st;
 	opt->output_type = OUTPUT_PLUGIN_TEXTUAL_OUTPUT;
@@ -1586,6 +1698,27 @@ compare_subs(const ListCell *a, const ListCell *b)
 	return x < y ? -1 : x > y;
 }
 
+/* Keeps a commit, with the tables in st->rels, for a read set whose snapshot does not show it yet. */
+static void
+note_commit(State *st, TransactionId xid, XLogRecPtr end_lsn)
+{
+	Recent	   *r;
+	TransactionId before;
+
+	if (st->nrels == 0)
+		return;
+	r = &st->recent[st->recent_next];
+	before = st->recent_count > 0 ? st->recent[(st->recent_next - 1 + RECENT) % RECENT].newest : xid;
+	r->xid = xid;
+	r->newest = xid_precedes(before, xid) ? xid : before;
+	r->lsn = end_lsn;
+	r->nrels = st->nrels;
+	memcpy(r->rels, st->rels, sizeof(r->rels));
+	st->recent_next = (st->recent_next + 1) % RECENT;
+	if (st->recent_count < RECENT)
+		st->recent_count++;
+}
+
 static void
 kyber_commit(LogicalDecodingContext *ctx, ReorderBufferTXN *txn, XLogRecPtr commit_lsn)
 {
@@ -1597,20 +1730,7 @@ kyber_commit(LogicalDecodingContext *ctx, ReorderBufferTXN *txn, XLogRecPtr comm
 	if (st->invalidated != NIL || st->invalidated_all)
 		apply_invalidations(st);
 	st->replaying = false;
-	if (st->nrels != 0)
-	{
-		Recent	   *r = &st->recent[st->recent_next];
-		TransactionId before = st->recent_count > 0 ? st->recent[(st->recent_next - 1 + RECENT) % RECENT].newest : txn->xid;
-
-		r->xid = txn->xid;
-		r->newest = xid_precedes(before, txn->xid) ? txn->xid : before;
-		r->lsn = txn->end_lsn;
-		r->nrels = st->nrels;
-		memcpy(r->rels, st->rels, sizeof(r->rels));
-		st->recent_next = (st->recent_next + 1) % RECENT;
-		if (st->recent_count < RECENT)
-			st->recent_count++;
-	}
+	note_commit(st, txn->xid, txn->end_lsn);
 	if (st->hits == NIL)
 		return;
 	list_sort(st->hits, compare_subs);
@@ -1637,6 +1757,190 @@ kyber_message(LogicalDecodingContext *ctx, ReorderBufferTXN *txn, XLogRecPtr lsn
 	apply_message(ctx, st, message, size);
 }
 
+static int
+compare_ids(const void *a, const void *b)
+{
+	int64		x = *(const int64 *) a;
+	int64		y = *(const int64 *) b;
+
+	return x < y ? -1 : x > y;
+}
+
+/* Sorts a list, each id once: streams of several transactions interleave, and a hit repeats after each. */
+static void
+open_hits_compact(OpenHits *h)
+{
+	int			i;
+	int			kept = 0;
+
+	if (h->sorted == h->n)
+		return;
+	qsort(h->ids, h->n, sizeof(int64), compare_ids);
+	for (i = 0; i < h->n; i++)
+		if (kept == 0 || h->ids[kept - 1] != h->ids[i])
+			h->ids[kept++] = h->ids[i];
+	h->n = h->sorted = kept;
+}
+
+static void
+open_hits_forget(State *st, OpenHits *h)
+{
+	TransactionId xid = h->xid;
+
+	dlist_delete(&h->node);
+	pfree(h->ids);
+	hash_search(st->open_hits, &xid, HASH_REMOVE, NULL);
+}
+
+/* Forgets an open transaction and all it reached. */
+static void
+open_forget(State *st, OpenTxn *t)
+{
+	TransactionId xid = t->xid;
+	dlist_mutable_iter iter;
+
+	dlist_foreach_modify(iter, &t->hits)
+		open_hits_forget(st, dlist_container(OpenHits, node, iter.cur));
+	hash_search(st->open, &xid, HASH_REMOVE, NULL);
+}
+
+static void
+kyber_stream_start(LogicalDecodingContext *ctx, ReorderBufferTXN *txn)
+{
+	State	   *st = ctx->output_plugin_private;
+	bool		found;
+	OpenTxn    *t = hash_search(st->open, &txn->xid, HASH_ENTER, &found);
+
+	if (!found)
+	{
+		dlist_init(&t->hits);
+		t->nrels = 0;
+	}
+	st->streaming = true;
+	st->replaying = true;
+	st->stream_txn = t;
+	st->stream_hits = NULL;
+	st->xid = txn->xid;
+	st->nrels = t->nrels;
+	memcpy(st->rels, t->rels, sizeof(st->rels));
+}
+
+static void
+kyber_stream_stop(LogicalDecodingContext *ctx, ReorderBufferTXN *txn)
+{
+	State	   *st = ctx->output_plugin_private;
+	OpenTxn    *t = st->stream_txn;
+	dlist_iter	iter;
+
+	/* DDL streamed in this block counts in the transaction; a subtransaction's rollback may leave it reaching a query it no longer changes, which costs a rerun. */
+	st->xid = t->xid;
+	st->stream_hits = NULL;
+	if (st->invalidated != NIL || st->invalidated_all)
+		apply_invalidations(st);
+	t->nrels = st->nrels;
+	memcpy(t->rels, st->rels, sizeof(t->rels));
+	dlist_foreach(iter, &t->hits)
+		open_hits_compact(dlist_container(OpenHits, node, iter.cur));
+	st->streaming = false;
+	st->replaying = false;
+	st->stream_txn = NULL;
+}
+
+static void
+kyber_stream_change(LogicalDecodingContext *ctx, ReorderBufferTXN *txn, Relation relation, ReorderBufferChange *change)
+{
+	State	   *st = ctx->output_plugin_private;
+
+	/* Its own subtransaction's, which an abort of that subtransaction forgets. */
+	st->xid = change->txn->xid;
+	kyber_change(ctx, txn, relation, change);
+}
+
+static void
+kyber_stream_truncate(LogicalDecodingContext *ctx, ReorderBufferTXN *txn, int nrelations, Relation relations[], ReorderBufferChange *change)
+{
+	State	   *st = ctx->output_plugin_private;
+
+	st->xid = change->txn->xid;
+	kyber_truncate(ctx, txn, nrelations, relations, change);
+}
+
+/* A streamed transaction, or a subtransaction of one, aborted (the abort of a server that crashed included): what it reached no longer counts. */
+static void
+kyber_stream_abort(LogicalDecodingContext *ctx, ReorderBufferTXN *txn, XLogRecPtr abort_lsn)
+{
+	State	   *st = ctx->output_plugin_private;
+
+	if (txn->toptxn != NULL)
+	{
+		OpenHits   *h = open_hits_for(st, txn->xid, NULL);
+
+		if (h != NULL)
+			open_hits_forget(st, h);
+	}
+	else
+	{
+		OpenTxn    *t = hash_search(st->open, &txn->xid, HASH_FIND, NULL);
+
+		if (t != NULL)
+			open_forget(st, t);
+	}
+}
+
+/* A streamed transaction committed: only now does what it reached count. */
+static void
+kyber_stream_commit(LogicalDecodingContext *ctx, ReorderBufferTXN *txn, XLogRecPtr commit_lsn)
+{
+	State	   *st = ctx->output_plugin_private;
+	OpenTxn    *t = hash_search(st->open, &txn->xid, HASH_FIND, NULL);
+	OpenHits	all = {0};
+	dlist_iter	iter;
+	int			i;
+	bool		first = true;
+
+	if (t == NULL)
+		return;
+	st->nrels = t->nrels;
+	memcpy(st->rels, t->rels, sizeof(st->rels));
+	note_commit(st, txn->xid, txn->end_lsn);
+	dlist_foreach(iter, &t->hits)
+	{
+		OpenHits   *h = dlist_container(OpenHits, node, iter.cur);
+
+		all.cap += h->n;
+	}
+	if (all.cap > 0)
+	{
+		all.ids = palloc(sizeof(int64) * all.cap);
+		dlist_foreach(iter, &t->hits)
+		{
+			OpenHits   *h = dlist_container(OpenHits, node, iter.cur);
+
+			memcpy(all.ids + all.n, h->ids, sizeof(int64) * h->n);
+			all.n += h->n;
+		}
+		open_hits_compact(&all);
+		for (i = 0; i < all.n; i++)
+		{
+			/* A subscription dropped while the transaction was open is gone. */
+			if (hash_search(st->subs, &all.ids[i], HASH_FIND, NULL) == NULL)
+				continue;
+			if (first)
+			{
+				OutputPluginPrepareWrite(ctx, true);
+				appendStringInfo(ctx->out, "H %u %X/%X " INT64_FORMAT, txn->xid, LSN_FORMAT_ARGS(txn->end_lsn), all.ids[i]);
+			}
+			else
+				appendStringInfo(ctx->out, "," INT64_FORMAT, all.ids[i]);
+			first = false;
+		}
+		if (!first)
+			OutputPluginWrite(ctx, true);
+		pfree(all.ids);
+	}
+	open_forget(st, t);
+}
+
 void		_PG_output_plugin_init(OutputPluginCallbacks *cb);
 
 void
@@ -1649,4 +1953,11 @@ _PG_output_plugin_init(OutputPluginCallbacks *cb)
 	cb->commit_cb = kyber_commit;
 	cb->message_cb = kyber_message;
 	cb->shutdown_cb = kyber_shutdown;
+	/* Registering these is what streams a transaction past logical_decoding_work_mem, in any process that decodes. */
+	cb->stream_start_cb = kyber_stream_start;
+	cb->stream_stop_cb = kyber_stream_stop;
+	cb->stream_abort_cb = kyber_stream_abort;
+	cb->stream_commit_cb = kyber_stream_commit;
+	cb->stream_change_cb = kyber_stream_change;
+	cb->stream_truncate_cb = kyber_stream_truncate;
 }

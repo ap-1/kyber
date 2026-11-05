@@ -107,3 +107,59 @@ SELECT kyber.watch('kyber_regress2', '13', 'S ' || (:'before'::bigint + 1)::text
 SELECT kyber.watch('kyber_regress2', '14', 'S ' || (:'before'::bigint + 2)::text || ' ' || (:'before'::bigint + 2)::text || E'\nR ' || 'late'::regclass::oid || E' C\n');
 SELECT regexp_replace(data, '^H [0-9]+ [0-9A-F]+/[0-9A-F]+ ', 'H ') FROM pg_logical_slot_get_changes('kyber_regress2', NULL, NULL);
 SELECT pg_drop_replication_slot('kyber_regress2');
+
+-- Past logical_decoding_work_mem a transaction is streamed: its changes are matched as it writes,
+-- and only its commit reports what they reached. An abort forgets it, a subtransaction's its own.
+SET logical_decoding_work_mem = '64kB';
+CREATE TABLE streamed (id int PRIMARY KEY, k int NOT NULL);
+CREATE INDEX ON streamed (k);
+INSERT INTO streamed SELECT g, g % 10 FROM generate_series(1, 200) g;
+ANALYZE streamed;
+CREATE TABLE streamed_other (id int PRIMARY KEY);
+SELECT 'init' FROM pg_create_logical_replication_slot('kyber_stream', 'kyber');
+BEGIN;
+SET LOCAL enable_seqscan = off;
+SET LOCAL enable_bitmapscan = off;
+SELECT kyber.capture_begin();
+SELECT count(*) FROM streamed WHERE k = 3;
+SELECT kyber.capture_end('kyber_stream', '1') IS NOT NULL;
+COMMIT;
+SELECT kyber.watch('kyber_stream', '2', 'R ' || 'streamed'::regclass::oid || E' C\n');
+
+INSERT INTO streamed SELECT g, 3 FROM generate_series(1000, 6000) g;                     -- reaches 1 and 2
+INSERT INTO streamed SELECT g, 4 FROM generate_series(10000, 15000) g;                   -- reaches 2
+BEGIN; INSERT INTO streamed SELECT g, 3 FROM generate_series(20000, 25000) g; ROLLBACK;  -- rolled back: nothing
+BEGIN;
+INSERT INTO streamed_other VALUES (1);
+SAVEPOINT a;
+INSERT INTO streamed SELECT g, 3 FROM generate_series(30000, 35000) g;
+ROLLBACK TO a;
+INSERT INTO streamed VALUES (40000, 4);
+COMMIT;                                                                                  -- its savepoint's rows are gone: reaches 2
+BEGIN;
+SAVEPOINT a;
+SAVEPOINT b;
+INSERT INTO streamed SELECT g, 3 FROM generate_series(50000, 55000) g;
+RELEASE b;
+ROLLBACK TO a;
+INSERT INTO streamed_other VALUES (2);
+COMMIT;                                                                                  -- a child of a rolled-back savepoint: nothing
+BEGIN;
+SAVEPOINT a;
+INSERT INTO streamed SELECT g, 3 FROM generate_series(60000, 65000) g;
+RELEASE a;
+COMMIT;                                                                                  -- a released savepoint: reaches 1 and 2
+
+SELECT regexp_replace(data, '^H [0-9]+ [0-9A-F]+/[0-9A-F]+ ', 'H ') FROM pg_logical_slot_get_changes('kyber_stream', NULL, NULL);
+
+-- They were streamed: without that, every line above would be the same.
+DO $$ BEGIN
+  FOR i IN 1 .. 100 LOOP
+    EXIT WHEN (SELECT stream_txns > 0 FROM pg_stat_replication_slots WHERE slot_name = 'kyber_stream');
+    PERFORM pg_sleep(0.1);
+    PERFORM pg_stat_clear_snapshot();
+  END LOOP;
+END $$;
+SELECT stream_txns > 0 AS streamed FROM pg_stat_replication_slots WHERE slot_name = 'kyber_stream';
+SELECT pg_drop_replication_slot('kyber_stream');
+RESET logical_decoding_work_mem;

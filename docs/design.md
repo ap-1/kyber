@@ -92,6 +92,16 @@ Before the index, the same 10,000 cost 6.7 ms of worker CPU per write and 5.2 s 
 
 **The worker wakes at each commit.** Every backend loads the preloaded extension, and one that commits a transaction which wrote sets its database's worker's latch, once the commit is durable and visible. The worker reads the WAL at once, and a pass that did anything looks again at once, so its own commit is decoded and a client waiting for a position past it is answered without a wakeup. With nothing to do, it waits 100 ms; that covers an asynchronous commit, which the wakeup does not flush.
 
+**A large transaction is matched as it writes.** Decoding replays a transaction at its commit, in commit order, so a large one used to hold every commit behind it for as long as its replay took. Past `logical_decoding_work_mem` (64 MB by default) the plugin takes the transaction as a stream instead, as Postgres 14 and later offer any output plugin, in process too: its changes are matched while it writes, what they reached is kept by subtransaction, and nothing goes dirty until its commit, which only says which queries it reached. An abort forgets what the transaction reached, a subtransaction's abort its own. A read set registered while the transaction is open was never matched against the changes streamed before it, so it counts as reached at the commit where the transaction wrote a table it depends on, and its snapshot does not show the transaction: one rerun that may change nothing, rather than a miss. The replay also spilled 904 MB to disk, and the stream nothing.
+
+Measured on Postgres 18.6 at a load of 70 to 80 on this Mac, alternating builds in the same window, three rounds each, one unrelated live query while a 2,000,000-row update ran to a table nothing watches:
+
+| Commit to the unrelated query's edit | Replayed at commit | Streamed |
+| --- | --- | --- |
+| Before the update | 1 ms | 1 ms |
+| While it wrote, median (worst) | 10 to 13 ms (3.3 to 4.1 s) | 3 to 9 ms (32 to 134 ms) |
+| Right after its commit | 2.6 to 2.9 s | 1 to 6 ms |
+
 **DDL counts in its own transaction.** Decoding executes a transaction's invalidations as it replays the transaction, command by command, and then again after the commit callback, along with others (an `ANALYZE`'s statistics, which change no result). Only the first reach the queries that depend on the relation, at that transaction; the rest, counted, would reach them at whatever transaction came next, which made precision depend on when autovacuum ran.
 
 ## Refused, with the reason
