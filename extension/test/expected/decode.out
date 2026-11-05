@@ -313,6 +313,97 @@ SELECT kyber.unwatch('kyber_regress2', '23');
  
 (1 row)
 
+-- A term that names a function which does not take the column and the value counts as a match, and
+-- is not called: texteq on an int column read the int as a pointer. So does one that names a function
+-- anyone could have written, or an array function on a value that is not an array.
+CREATE TABLE named (id int PRIMARY KEY, k int NOT NULL);
+CREATE FUNCTION named_says(int, int) RETURNS boolean LANGUAGE plpgsql AS $$ BEGIN RAISE WARNING 'a function named in a read set ran'; RETURN false; END $$;
+SELECT kyber.watch('kyber_regress2', '30', 'R ' || 'named'::regclass::oid || E' K 1:23\nG\nT 2 23 ' || 'texteq'::regproc::oid || E' 0 25 v 2\n41\n');
+ watch 
+-------
+ 
+(1 row)
+
+SELECT kyber.watch('kyber_regress2', '31', 'R ' || 'named'::regclass::oid || E' K 1:23\nG\nT 2 23 ' || 'named_says'::regproc::oid || E' 0 23 v 8\n00000001\n');
+ watch 
+-------
+ 
+(1 row)
+
+SELECT kyber.watch('kyber_regress2', '32', 'R ' || 'named'::regclass::oid || E' K 1:23\nG\nT 2 23 ' || 'int4eq'::regproc::oid || E' 0 23 a 8\n00000001\n');
+ watch 
+-------
+ 
+(1 row)
+
+SELECT kyber.watch('kyber_regress2', '33', 'R ' || 'named'::regclass::oid || E' K 1:23\nG\nT 2 23 ' || 'int4eq'::regproc::oid || E' 0 23 v 8\n00000001\n');
+ watch 
+-------
+ 
+(1 row)
+
+INSERT INTO named VALUES (1, 2);  -- k = 2: 30, 31 and 32 count as matches, and 33 compares and does not
+SELECT regexp_replace(data, '^H [0-9]+ [0-9A-F]+/[0-9A-F]+ ', 'H ') FROM pg_logical_slot_get_changes('kyber_regress2', NULL, NULL);
+ regexp_replace 
+----------------
+ H 30,31,32
+(1 row)
+
+SELECT kyber.unwatch('kyber_regress2', g::text) FROM generate_series(30, 33) g;
+ unwatch 
+---------
+ 
+ 
+ 
+ 
+(4 rows)
+
+-- A value of a domain is read as its base type: reading it does not run the domain's check, which
+-- in the worker would be any role's function run as a superuser.
+CREATE FUNCTION checked_says(int[]) RETURNS boolean LANGUAGE plpgsql AS $$ BEGIN IF current_setting('kyber_regress.decoding', true) = 'on' THEN RAISE WARNING 'a domain check ran while decoding'; END IF; RETURN true; END $$;
+CREATE DOMAIN checked_ints AS int[] CHECK (checked_says(VALUE));
+CREATE TYPE checked_row AS (a checked_ints);
+CREATE TABLE checked (id int PRIMARY KEY, a checked_ints, r checked_row);
+CREATE INDEX ON checked USING gin (a);
+INSERT INTO checked SELECT g, ARRAY[g]::checked_ints FROM generate_series(1, 2000) g;
+ANALYZE checked;
+BEGIN;
+SET LOCAL enable_seqscan = off;
+SELECT kyber.capture_begin();
+ capture_begin 
+---------------
+ 
+(1 row)
+
+SELECT count(*) FROM checked WHERE a @> ARRAY[5];
+ count 
+-------
+     1
+(1 row)
+
+SELECT kyber.capture_end('kyber_regress2', '40')::jsonb -> 'refused';
+ ?column? 
+----------
+ null
+(1 row)
+
+COMMIT;
+SELECT kyber.watch('kyber_regress2', '41', 'R ' || 'checked'::regclass::oid || E' F\nG\nT 3 ' || 'checked_row'::regtype::oid || ' ' || 'record_eq'::regproc::oid || ' 0 ' || 'checked_row'::regtype::oid || ' v 0' || E'\n\n');
+ watch 
+-------
+ 
+(1 row)
+
+INSERT INTO checked VALUES (9001, ARRAY[6], NULL);   -- no 5: nothing for 40, whose term compares without the check
+INSERT INTO checked VALUES (9002, ARRAY[5], ROW(ARRAY[1]));   -- 5: reaches 40; 41 counts as a match
+SET kyber_regress.decoding = 'on';
+SELECT regexp_replace(data, '^H [0-9]+ [0-9A-F]+/[0-9A-F]+ ', 'H ') FROM pg_logical_slot_get_changes('kyber_regress2', NULL, NULL);
+ regexp_replace 
+----------------
+ H 40,41
+(1 row)
+
+RESET kyber_regress.decoding;
 SELECT pg_drop_replication_slot('kyber_regress2');
  pg_drop_replication_slot 
 --------------------------

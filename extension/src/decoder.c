@@ -29,16 +29,20 @@
 #include "access/detoast.h"
 #include "access/htup_details.h"
 #include "access/transam.h"
+#include "catalog/pg_language.h"
+#include "catalog/pg_proc.h"
 #include "catalog/pg_type.h"
 #include "common/hashfn.h"
 #include "fmgr.h"
 #include "lib/ilist.h"
 #include "miscadmin.h"
+#include "parser/parse_coerce.h"
 #include "port/pg_bswap.h"
 #include "replication/logical.h"
 #include "replication/output_plugin.h"
 #include "replication/reorderbuffer.h"
 #include "replication/slot.h"
+#include "utils/acl.h"
 #include "utils/array.h"
 #include "utils/builtins.h"
 #include "utils/fmgroids.h"
@@ -49,6 +53,7 @@
 #include "utils/rel.h"
 #include "utils/snapmgr.h"
 #include "utils/syscache.h"
+#include "utils/typcache.h"
 
 #include "kyber.h"
 
@@ -1083,13 +1088,87 @@ kyber_decoder_drop(LogicalDecodingContext *ctx, int64 id)
 	drop_sub(st, id);
 }
 
+/*
+ * Whether reading a value of this type runs nothing but C its type's creator had to be a superuser to
+ * write. A domain's check can call any function, which here would run as this process's role: a
+ * superuser's, in the worker. A domain at the top is read as its base type; one inside an array, a
+ * range or a composite cannot be stepped around.
+ */
+static bool
+receives_without_code(Oid type, int depth)
+{
+	char		kind;
+	Oid			inner;
+
+	if (depth > 8)
+		return false;
+	check_stack_depth();
+	kind = get_typtype(type);
+	if (kind == TYPTYPE_DOMAIN || kind == TYPTYPE_PSEUDO)
+		return false;
+	if (kind == TYPTYPE_COMPOSITE)
+	{
+		TupleDesc	desc = lookup_rowtype_tupdesc(type, -1);
+		bool		ok = true;
+		int			i;
+
+		for (i = 0; i < desc->natts && ok; i++)
+			if (!TupleDescAttr(desc, i)->attisdropped)
+				ok = receives_without_code(TupleDescAttr(desc, i)->atttypid, depth + 1);
+		ReleaseTupleDesc(desc);
+		return ok;
+	}
+	if (kind == TYPTYPE_MULTIRANGE)
+		return receives_without_code(get_multirange_range(type), depth + 1);
+	if (kind == TYPTYPE_RANGE)
+		return receives_without_code(get_range_subtype(type), depth + 1);
+	inner = get_element_type(type);
+	return OidIsValid(inner) ? receives_without_code(inner, depth + 1) : true;
+}
+
+/*
+ * Whether a term's function can be called on the column and the value, and by this slot's role. A
+ * read set that came through kyber.watch() names any function by number, and a wrong one would read
+ * the column's value as something else, or do anything: so it must take the two types and return a
+ * boolean, and be written in C, by a superuser, and not be volatile, as an operator of an index's
+ * operator class is. A function that is not is no loss: the term then counts as a match.
+ */
+static bool
+callable_term(DTerm *t, Oid value_type)
+{
+	HeapTuple	tp = SearchSysCache1(PROCOID, ObjectIdGetDatum(t->fn));
+	bool		ok;
+
+	if (!HeapTupleIsValid(tp))
+		return false;
+	{
+		Form_pg_proc p = (Form_pg_proc) GETSTRUCT(tp);
+
+		ok = p->prorettype == BOOLOID && p->pronargs == 2 && !p->proretset && p->prokind == PROKIND_FUNCTION &&
+			(p->prolang == INTERNALlanguageId || p->prolang == ClanguageId) &&
+			p->provolatile != PROVOLATILE_VOLATILE &&
+			OidIsValid(value_type) &&
+			IsBinaryCoercible(t->coltype, p->proargtypes.values[0]) &&
+			IsBinaryCoercible(value_type, p->proargtypes.values[1]);
+	}
+	ReleaseSysCache(tp);
+	if (!ok)
+		return false;
+#if PG_VERSION_NUM >= 160000
+	return object_aclcheck(ProcedureRelationId, t->fn, current->role, ACL_EXECUTE) == ACLCHECK_OK;
+#else
+	return pg_proc_aclcheck(t->fn, current->role, ACL_EXECUTE) == ACLCHECK_OK;
+#endif
+}
+
 /* A term's value, read at first use, inside a replayed transaction, where the catalog can be read. */
 static void
 prepare_term(DTerm *t, MemoryContext cxt)
 {
 	MemoryContext old = MemoryContextSwitchTo(cxt);
 	Oid			recv,
-				ioparam;
+				ioparam,
+				type;
 	StringInfoData buf;
 	size_t		len = strlen(t->hex) / 2;
 
@@ -1099,14 +1178,16 @@ prepare_term(DTerm *t, MemoryContext cxt)
 		MemoryContextSwitchTo(old);
 		return;
 	}
-	if (!has_receive(t->type))
+	type = has_receive(t->type) ? getBaseType(t->type) : InvalidOid;
+	if (!OidIsValid(type) || !receives_without_code(type, 0) ||
+		!callable_term(t, t->kind == 'a' ? get_element_type(type) : type))
 	{
 		t->unusable = true;
 		MemoryContextSwitchTo(old);
 		return;
 	}
 	fmgr_info_cxt(t->fn, &t->finfo, cxt);
-	getTypeBinaryInputInfo(t->type, &recv, &ioparam);
+	getTypeBinaryInputInfo(type, &recv, &ioparam);
 	initStringInfo(&buf);
 	enlargeStringInfo(&buf, len + 1);
 	buf.len = hex_decode(t->hex, len * 2, buf.data);
@@ -1114,7 +1195,7 @@ prepare_term(DTerm *t, MemoryContext cxt)
 	t->value = OidReceiveFunctionCall(recv, &buf, ioparam, -1);
 	if (t->kind == 'a')
 	{
-		Oid			elem = get_element_type(t->type);
+		Oid			elem = get_element_type(type);
 		int16		elen;
 		bool		byval;
 		char		align;
