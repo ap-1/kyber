@@ -167,6 +167,8 @@ typedef struct PlanVerdict
 
 static HTAB *plan_verdicts = NULL;
 
+static void refuse(const char *fmt,...) pg_attribute_printf(1, 2);
+
 static void
 refuse(const char *fmt,...)
 {
