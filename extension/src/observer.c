@@ -751,7 +751,8 @@ load_clock_oids(void)
 		"pg_current_snapshot", "txid_current_snapshot", "pg_backend_pid",
 		/* What these read changes with no message any read set is on: a grant on a table the query does not read, a table not there yet. */
 		"has_table_privilege", "has_column_privilege", "has_any_column_privilege", "has_sequence_privilege", "has_database_privilege",
-		"has_type_privilege", "has_largeobject_privilege", "has_parameter_privilege", "to_regclass", "to_regtype", "to_regtypemod",
+		"has_type_privilege", "has_largeobject_privilege", "has_parameter_privilege", "has_server_privilege", "has_foreign_data_wrapper_privilege",
+		"has_tablespace_privilege", "to_regclass", "to_regtype", "to_regtypemod",
 	};
 	MemoryContext old = MemoryContextSwitchTo(TopMemoryContext);
 	int			i;
