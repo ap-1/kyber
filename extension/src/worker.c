@@ -4770,6 +4770,12 @@ sweep_catalog_changes(XLogRecPtr decoded)
 			continue;
 		if (roles_changed)
 			q->recheck = true;
+		/* A change a run alone can answer, and the changes held for it are a run's to answer too: dirty already, a query can hold some. */
+		if (q->delta)
+		{
+			delta_forget(q);
+			q->delta->rerun = true;
+		}
 		/* As a commit that reached it would (on_hit): a query held for a new subscription's room owes its others this run. */
 		q->held = false;
 		if (XLogRecPtrIsInvalid(q->pending))
