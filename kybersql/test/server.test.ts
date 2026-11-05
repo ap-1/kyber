@@ -35,7 +35,7 @@ describe("on a server of its own", { skip }, () => {
       const added: number[] = [];
       const live = await db.watch<{ id: number }>("select id from sy order by id", [], { onAdded: (e) => added.push(e.row.id) });
       assert.deepEqual(live.initialData, [{ id: 0 }]);
-      await sleep(200);
+      // At once: sync() must wait for the rerun the commit needs, however soon it is asked.
       await stopWaiting();
       await writing;
       await live.sync({ timeout: 8000 });
@@ -108,7 +108,6 @@ describe("on a server of its own", { skip }, () => {
         await sleep(200);
         const live = await admin.watch<{ id: number }>(`select id, ${id} as round from many order by id`);
         assert.deepEqual(live.initialData.map((r) => r.id), committed);
-        await sleep(200);
         await stopWaiting();
         await writing;
         committed.push(id);

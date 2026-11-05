@@ -1771,6 +1771,16 @@ on_hit(int64 id, TransactionId xid, XLogRecPtr lsn, bool delta)
 	}
 	if (XLogRecPtrIsInvalid(q->pending) || lsn < q->pending)
 		q->pending = lsn;
+	/*
+	 * A commit decoded before this query's read set was registered, and reported now because its run
+	 * did not show it (report_recent in decoder.c): the worker said it was past that commit, and a
+	 * client that sees it now waits for this query's run. This comes before the run's result is
+	 * delivered, so no client that has it reads the position from before.
+	 */
+	SpinLockAcquire(&shared->mutex);
+	if (my_db->processed >= lsn)
+		my_db->processed = lsn - 1;
+	SpinLockRelease(&shared->mutex);
 	if (list_member_int(q->txids, (int) xid))
 		return;
 	old = MemoryContextSwitchTo(q->cxt);
