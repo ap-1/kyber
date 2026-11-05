@@ -800,23 +800,31 @@ typedef struct LiveQuery
 	int			nptypes;
 	Oid		   *ptypes;
 	struct KeptPlan *kept;
-	/* The delta path: the commits applied to `result` instead of a run */
-	bool		on_path;		/* its read set hands every change that reaches it over */
+	struct DeltaQuery *delta;	/* what the delta path holds of it: NULL off the path */
+} LiveQuery;
+
+/*
+ * What a query on the delta path holds beyond any other, out of its own memory so that a query off
+ * the path pays nothing for it, and one on it pays for no block of its own.
+ */
+typedef struct DeltaQuery
+{
+	struct LiveQuery *query;
 	bool		rerun;			/* something reached it that only a run can answer */
-	List	   *deltas;			/* the KyberChanges that reached it and are not applied yet, in commit order */
+	List	   *changes;		/* the KyberChanges that reached it and are not applied yet, in commit order */
 	struct DeltaOutcome *outcome;	/* the result with the commits this batch's snapshot shows applied */
-	float8		change_cost;	/* what applying one change has cost it, in microseconds, on average */
+	float8		change_cost;	/* what applying one change has cost it, in microseconds, at its least of late */
 	float8		run_cost;		/* what its last run cost, in microseconds */
 	/* Holding the built result against a real one, every so often */
 	bool		check;			/* its next turn checks */
-	bool		check_queued;	/* on the queue of checks to come, took a change since its last */
+	bool		check_queued;	/* on the queue of checks to come: it took a change since its last */
 	dlist_node	check_node;
 	TimestampTz check_due;
 	bool		suspect;		/* its last check differed: is a commit it had not decoded yet the reason? */
 	bool		suspect_hit;	/* a commit reached it since, from before the check's position */
 	XLogRecPtr	suspect_lsn;	/* the check's position, past every commit its snapshot showed */
 	int			check_retries;	/* checks in a row that a commit could explain */
-} LiveQuery;
+} DeltaQuery;
 
 /*
  * A plan kept across reruns (SPI_keepplan), shared by every query with the same statement, role,
@@ -888,6 +896,7 @@ static XLogRecPtr confirmed = InvalidXLogRecPtr;
 static uint64 reruns = 0;
 static uint64 deltas = 0;
 static int	on_path = 0;
+static MemoryContext delta_cxt = NULL;
 static uint64 delta_breaks = 0;
 static uint64 delta_checks = 0;
 static uint64 delta_mismatches = 0;
@@ -993,10 +1002,30 @@ delta_forget(LiveQuery *q)
 {
 	ListCell   *lc;
 
-	foreach(lc, q->deltas)
+	if (q->delta == NULL)
+		return;
+	foreach(lc, q->delta->changes)
 		kyber_change_release(lfirst(lc));
-	list_free(q->deltas);
-	q->deltas = NIL;
+	list_free(q->delta->changes);
+	q->delta->changes = NIL;
+}
+
+/* A query leaves the delta path, or goes. */
+static void
+delta_leave(LiveQuery *q)
+{
+	DeltaQuery *d = q->delta;
+
+	if (d == NULL)
+		return;
+	delta_forget(q);
+	if (d->check_queued)
+		dlist_delete(&d->check_node);
+	if (d->suspect)
+		suspects = list_delete_ptr(suspects, q);
+	pfree(d);
+	q->delta = NULL;
+	on_path--;
 }
 
 static uint64
@@ -1122,13 +1151,7 @@ drop_query(LiveQuery *q)
 			hash_search(keys, &hash, HASH_REMOVE, NULL);
 	}
 	clear_dirty(q);
-	delta_forget(q);
-	if (q->on_path)
-		on_path--;
-	if (q->check_queued)
-		dlist_delete(&q->check_node);
-	if (q->suspect)
-		suspects = list_delete_ptr(suspects, q);
+	delta_leave(q);
 	release_kept(q);
 	kyber_decoder_drop(dctx, q->id);
 	hash_search(queries, &q->id, HASH_REMOVE, NULL);
@@ -1189,15 +1212,15 @@ on_hit(int64 id, TransactionId xid, XLogRecPtr lsn, bool delta)
 	if (q == NULL || q->dead)
 		return;
 	/* A commit a check had not decoded may be why it differed. */
-	if (q->suspect && lsn <= q->suspect_lsn)
-		q->suspect_hit = true;
+	if (q->delta && q->delta->suspect && lsn <= q->delta->suspect_lsn)
+		q->delta->suspect_hit = true;
 	if (q->result != NULL && snapshot_shows(q, xid))
 		return;
 	mark_dirty(q);
-	if (!delta)
+	if (!delta && q->delta)
 	{
 		delta_forget(q);
-		q->rerun = true;
+		q->delta->rerun = true;
 	}
 	if (XLogRecPtrIsInvalid(q->pending) || lsn < q->pending)
 		q->pending = lsn;
@@ -2389,16 +2412,16 @@ kyber_delta_note(int64 id, KyberChange *change, TupleDesc desc)
 
 	if (q == NULL || q->dead)
 		return true;
-	if (q->rerun)
+	if (q->delta == NULL || q->delta->rerun)
 		return false;
 	if (q->result != NULL && snapshot_shows(q, change->xid))
 		return true;
 	plan = q->kept ? q->kept->delta : NULL;
-	if (!q->on_path || plan == NULL || q->result == NULL || q->result->keys == NULL || q->result->delta_gen != kyber_delta_gen(plan) ||
-		!kyber_delta_desc_ok(plan, desc) || list_length(q->deltas) >= DELTA_MAX_CHANGES || kyber_change_bytes() > DELTA_MAX_BYTES)
+	if (plan == NULL || q->result == NULL || q->result->keys == NULL || q->result->delta_gen != kyber_delta_gen(plan) ||
+		!kyber_delta_desc_ok(plan, desc) || list_length(q->delta->changes) >= DELTA_MAX_CHANGES || kyber_change_bytes() > DELTA_MAX_BYTES)
 		return false;
-	old = MemoryContextSwitchTo(q->cxt);
-	q->deltas = lappend(q->deltas, change);
+	old = MemoryContextSwitchTo(delta_cxt);
+	q->delta->changes = lappend(q->delta->changes, change);
 	MemoryContextSwitchTo(old);
 	change->refs++;
 	return true;
@@ -2410,7 +2433,7 @@ delta_usable(LiveQuery *q)
 {
 	KeptPlan   *k = q->kept;
 
-	if (!q->on_path || q->rerun || q->deltas == NIL || k == NULL || k->delta == NULL || q->result == NULL || q->result->keys == NULL || has_fresh(q))
+	if (q->delta == NULL || q->delta->rerun || q->delta->changes == NIL || k == NULL || k->delta == NULL || q->result == NULL || q->result->keys == NULL || has_fresh(q))
 		return false;
 	AcceptInvalidationMessages();
 	return k->delta_stamp == invalidations && q->result->delta_gen == kyber_delta_gen(k->delta);
@@ -2446,7 +2469,7 @@ delta_compute(LiveQuery *q, DeltaEval *ev, Snapshot snap)
 	instr_time	ended;
 	float8		each;
 
-	foreach(lc, q->deltas)
+	foreach(lc, q->delta->changes)
 		if (!XidInMVCCSnapshot(((KyberChange *) lfirst(lc))->xid, snap))
 			visible = lappend(visible, lfirst(lc));
 	if (visible == NIL)
@@ -2457,14 +2480,14 @@ delta_compute(LiveQuery *q, DeltaEval *ev, Snapshot snap)
 	/* Past the limit a run ends the query with its error. */
 	if (kyber_delta_apply(ev, q->nparams, q->params, visible, &o->rows, &o->edits, &o->touched, &o->freed) &&
 		(q->max_rows <= 0 || o->rows.nrows <= q->max_rows))
-		q->outcome = o;
+		q->delta->outcome = o;
 	else
-		q->rerun = true;
+		q->delta->rerun = true;
 	INSTR_TIME_SET_CURRENT(ended);
 	INSTR_TIME_SUBTRACT(ended, started);
 	each = INSTR_TIME_GET_MICROSEC(ended) / list_length(visible);
 	/* It falls at once and rises slowly: a process descheduled mid-change says nothing of the change. */
-	q->change_cost = q->change_cost > 0 && each > q->change_cost ? 0.9 * q->change_cost + 0.1 * each : each;
+	q->delta->change_cost = q->delta->change_cost > 0 && each > q->delta->change_cost ? 0.9 * q->delta->change_cost + 0.1 * each : each;
 }
 
 /*
@@ -2525,8 +2548,12 @@ delta_prepare(KeptPlan *k, Snapshot snap, MemoryContext batch)
 		MemoryContextSwitchTo(old);
 		CurrentResourceOwner = owner;
 		foreach(lc, members)
-			if (((LiveQuery *) lfirst(lc))->outcome == NULL)
-				((LiveQuery *) lfirst(lc))->rerun = true;
+		{
+			DeltaQuery *d = ((LiveQuery *) lfirst(lc))->delta;
+
+			if (d->outcome == NULL)
+				d->rerun = true;
+		}
 	}
 	PG_END_TRY();
 }
@@ -2538,7 +2565,8 @@ delta_prepare(KeptPlan *k, Snapshot snap, MemoryContext batch)
 static void
 delta_finish(LiveQuery *q, Snapshot snap)
 {
-	DeltaOutcome *o = q->outcome;
+	DeltaQuery *d = q->delta;
+	DeltaOutcome *o = d->outcome;
 	LiveResult *r = q->result;
 	DeltaRows	held = rows_of(r);
 	List	   *waiting = NIL;
@@ -2549,7 +2577,7 @@ delta_finish(LiveQuery *q, Snapshot snap)
 	ListCell   *lc;
 	MemoryContext old;
 
-	q->outcome = NULL;
+	d->outcome = NULL;
 	old = MemoryContextSwitchTo(q->result_cxt);
 	kyber_delta_install(q->kept->delta, &o->rows, &held, &r->capacity, o->freed);
 	MemoryContextSwitchTo(old);
@@ -2563,8 +2591,8 @@ delta_finish(LiveQuery *q, Snapshot snap)
 	r->first = held.first;
 	r->last = held.last;
 
-	old = MemoryContextSwitchTo(q->cxt);
-	foreach(lc, q->deltas)
+	old = MemoryContextSwitchTo(delta_cxt);
+	foreach(lc, d->changes)
 	{
 		KyberChange *c = lfirst(lc);
 
@@ -2577,15 +2605,16 @@ delta_finish(LiveQuery *q, Snapshot snap)
 		else
 			kyber_change_release(c);
 	}
+	MemoryContextSwitchTo(q->cxt);
 	foreach(lc, q->txids)
 		if (XidInMVCCSnapshot((TransactionId) lfirst_int(lc), snap))
 			unnamed = lappend_int(unnamed, lfirst_int(lc));
 		else
 			named = lappend_int(named, lfirst_int(lc));
 	MemoryContextSwitchTo(old);
-	list_free(q->deltas);
+	list_free(d->changes);
 	list_free(q->txids);
-	q->deltas = waiting;
+	d->changes = waiting;
 	q->txids = unnamed;
 	q->pending = pending;
 	if (waiting == NIL)
@@ -2611,15 +2640,20 @@ delta_finish(LiveQuery *q, Snapshot snap)
 	initStringInfo(&body);
 	appendStringInfo(&body, "{\"edits\":%s,", o->edits.data);
 	txids_json(&body, named);
-	foreach(lc, q->members)
-		deliver(lfirst(lc), body.data, r);
+	/*
+	 * Changes that left the result as it was write nothing: no state is new, and a client waiting on
+	 * one of these commits learns of it by how far the worker has gotten.
+	 */
+	if (strcmp(o->edits.data, "[]") != 0)
+		foreach(lc, q->members)
+			deliver(lfirst(lc), body.data, r);
 	list_free(named);
 	deltas++;
-	if (kyber_delta_check_seconds > 0 && !q->check_queued)
+	if (kyber_delta_check_seconds > 0 && !d->check_queued)
 	{
-		q->check_due = TimestampTzPlusMilliseconds(GetCurrentTimestamp(), kyber_delta_check_seconds * (int64) 1000);
-		q->check_queued = true;
-		dlist_push_tail(&check_queue, &q->check_node);
+		d->check_due = TimestampTzPlusMilliseconds(GetCurrentTimestamp(), kyber_delta_check_seconds * (int64) 1000);
+		d->check_queued = true;
+		dlist_push_tail(&check_queue, &d->check_node);
 	}
 }
 
@@ -2639,18 +2673,19 @@ delta_check(LiveQuery *q, MemoryContext batch)
 	ErrorData  *error = NULL;
 	LiveResult *result;
 	LiveResult *held = q->result;
+	DeltaQuery *d = q->delta;
 	uint64		before;
 
 	AcceptInvalidationMessages();
 	before = invalidations;
-	q->check = false;
+	d->check = false;
 	delta_checks++;
 	initStringInfo(&readset);
 	result = run_one(q, batch, &readset, &error);
 	/* It fails, or the plan moved under it: the query's own run says what is true now. */
 	if (result == NULL || invalidations != before)
 	{
-		q->rerun = true;
+		d->rerun = true;
 		mark_dirty(q);
 		if (XLogRecPtrIsInvalid(q->pending))
 			q->pending = dctx->reader->EndRecPtr;
@@ -2658,18 +2693,18 @@ delta_check(LiveQuery *q, MemoryContext batch)
 	}
 	if (held != NULL && same_columns(held, result) && held->nrows == result->nrows && memcmp(held->hashes, result->hashes, sizeof(uint64) * held->nrows) == 0)
 	{
-		q->check_retries = 0;
+		d->check_retries = 0;
 		return;
 	}
-	q->suspect_lsn = GetXLogInsertEndRecPtr();
+	d->suspect_lsn = GetXLogInsertEndRecPtr();
 	if (!RecoveryInProgress())
-		XLogFlush(q->suspect_lsn);
-	q->suspect_hit = false;
-	if (!q->suspect)
+		XLogFlush(d->suspect_lsn);
+	d->suspect_hit = false;
+	if (!d->suspect)
 	{
 		MemoryContext old = MemoryContextSwitchTo(worker_cxt);
 
-		q->suspect = true;
+		d->suspect = true;
 		suspects = lappend(suspects, q);
 		MemoryContextSwitchTo(old);
 	}
@@ -2686,15 +2721,16 @@ delta_checks_due(void)
 	now = GetCurrentTimestamp();
 	while (!dlist_is_empty(&check_queue))
 	{
-		LiveQuery  *q = dlist_container(LiveQuery, check_node, dlist_head_node(&check_queue));
+		DeltaQuery *d = dlist_container(DeltaQuery, check_node, dlist_head_node(&check_queue));
+		LiveQuery  *q = d->query;
 
-		if (q->check_due > now)
+		if (d->check_due > now)
 			break;
-		dlist_delete(&q->check_node);
-		q->check_queued = false;
-		if (q->dead || !q->on_path)
+		dlist_delete(&d->check_node);
+		d->check_queued = false;
+		if (q->dead)
 			continue;
-		q->check = true;
+		d->check = true;
 		mark_dirty(q);
 		if (XLogRecPtrIsInvalid(q->pending))
 			q->pending = dctx->reader->EndRecPtr;
@@ -2710,34 +2746,35 @@ delta_settle_suspects(XLogRecPtr decoded)
 	foreach(lc, suspects)
 	{
 		LiveQuery  *q = lfirst(lc);
+		DeltaQuery *d = q->delta;
 
-		if (decoded < q->suspect_lsn)
+		if (decoded < d->suspect_lsn)
 			continue;
 		suspects = foreach_delete_current(suspects, lc);
-		q->suspect = false;
+		d->suspect = false;
 		if (q->dead)
 			continue;
-		if (q->suspect_hit)
+		if (d->suspect_hit)
 		{
 			/* Its own rows are busy. A check comes again soon, a few times, then in its time. */
-			if (++q->check_retries <= 3)
+			if (++d->check_retries <= 3)
 			{
-				q->check = true;
+				d->check = true;
 				mark_dirty(q);
 				if (XLogRecPtrIsInvalid(q->pending))
 					q->pending = decoded;
 			}
 			else
-				q->check_retries = 0;
+				d->check_retries = 0;
 			continue;
 		}
-		q->check_retries = 0;
+		d->check_retries = 0;
 		delta_mismatches++;
 		ereport(WARNING,
 				(errmsg("kyber: the result a live query's changes built is not the result a run of it returns; it is repaired by the run"),
 				 errdetail("Statement: %s", q->query),
 				 errhint("Either a change no commit reports (an enum's value renamed) or a bug in kyber's delta path, which kyber.delta_path = off avoids.")));
-		q->rerun = true;
+		d->rerun = true;
 		mark_dirty(q);
 		if (XLogRecPtrIsInvalid(q->pending))
 			q->pending = decoded;
@@ -2751,10 +2788,17 @@ delta_register(LiveQuery *q, LiveResult *result)
 	bool		on = result->keys != NULL && kyber_decoder_delta(dctx, q->id, kyber_delta_relid(q->kept->delta));
 
 	if (!on)
+	{
 		result->keys = NULL;
-	if (on != q->on_path)
-		on_path += on ? 1 : -1;
-	q->on_path = on;
+		delta_leave(q);
+		return;
+	}
+	if (q->delta == NULL)
+	{
+		q->delta = MemoryContextAllocZero(delta_cxt, sizeof(DeltaQuery));
+		q->delta->query = q;
+		on_path++;
+	}
 }
 
 /*
@@ -2805,16 +2849,17 @@ run_batch(void)
 
 			if (n++ >= KYBER_BATCH_MAX_QUERIES)
 				break;
-			if (!q->on_path || q->rerun || q->deltas == NIL || q->kept == NULL || q->kept->delta == NULL)
+			if (q->delta == NULL || q->delta->rerun || q->delta->changes == NIL || q->kept == NULL || q->kept->delta == NULL)
 				continue;
 			/*
 			 * The breaker: a run costs the same however many commits it answers for, and each change
 			 * costs its own. Where these changes would cost more than the last run did, it runs; one
 			 * change never does, a run being at least that row's cost.
 			 */
-			if (list_length(q->deltas) > 1 && q->change_cost > 0 && q->run_cost > 0 && list_length(q->deltas) * q->change_cost > q->run_cost)
+			if (list_length(q->delta->changes) > 1 && q->delta->change_cost > 0 && q->delta->run_cost > 0 &&
+				list_length(q->delta->changes) * q->delta->change_cost > q->delta->run_cost)
 			{
-				q->rerun = true;
+				q->delta->rerun = true;
 				delta_breaks++;
 				continue;
 			}
@@ -2863,20 +2908,20 @@ run_batch(void)
 		{
 			if (q->kept->delta_batch != NIL)
 				delta_prepare(q->kept, snap, batch);
-			if (q->outcome != NULL && delta_usable(q))
+			if (q->delta->outcome != NULL && delta_usable(q))
 			{
 				MemoryContext old = MemoryContextSwitchTo(batch);
 
 				delta_finish(q, snap);
 				MemoryContextSwitchTo(old);
 				wrote = true;
-				if (q->check && !q->dirty)
+				if (q->delta->check && !q->dirty)
 					delta_check(q, batch);
 				continue;
 			}
 		}
 		/* A check's turn with no change to apply first: the result held is all that was ever decoded. */
-		if (q->check && q->on_path && !q->rerun && q->deltas == NIL && q->txids == NIL && !has_fresh(q))
+		if (q->delta && q->delta->check && !q->delta->rerun && q->delta->changes == NIL && q->txids == NIL && !has_fresh(q))
 		{
 			clear_dirty(q);
 			q->pending = InvalidXLogRecPtr;
@@ -2884,12 +2929,15 @@ run_batch(void)
 			continue;
 		}
 		INSTR_TIME_SET_CURRENT(run_started);
-		if (q->on_path && !q->rerun && q->deltas != NIL && !has_fresh(q) && q->kept && q->kept->delta && q->kept->delta_stamp != invalidations)
-			delta_revalidations++;
-		q->check = false;
-		delta_forget(q);
-		q->rerun = false;
-		q->outcome = NULL;
+		if (q->delta)
+		{
+			if (!q->delta->rerun && q->delta->changes != NIL && !has_fresh(q) && q->kept && q->kept->delta && q->kept->delta_stamp != invalidations)
+				delta_revalidations++;
+			delta_forget(q);
+			q->delta->check = false;
+			q->delta->rerun = false;
+			q->delta->outcome = NULL;
+		}
 		initStringInfo(&readset);
 		clear_dirty(q);
 		q->pending = InvalidXLogRecPtr;
@@ -2943,7 +2991,8 @@ run_batch(void)
 
 			INSTR_TIME_SET_CURRENT(ended);
 			INSTR_TIME_SUBTRACT(ended, run_started);
-			q->run_cost = INSTR_TIME_GET_MICROSEC(ended);
+			if (q->delta)
+				q->delta->run_cost = INSTR_TIME_GET_MICROSEC(ended);
 		}
 
 		columns = q->result == NULL || !same_columns(q->result, result);
@@ -2987,7 +3036,8 @@ run_batch(void)
 	{
 		LiveQuery  *q = lfirst(lc);
 
-		q->outcome = NULL;
+		if (q->delta)
+			q->delta->outcome = NULL;
 		if (q->kept)
 			q->kept->delta_batch = NIL;
 	}
@@ -3105,6 +3155,7 @@ kyber_worker_main(Datum arg)
 	SetConfigOption("application_name", "kyber worker", PGC_USERSET, PGC_S_SESSION);
 
 	worker_cxt = AllocSetContextCreate(TopMemoryContext, "kyber worker", ALLOCSET_DEFAULT_SIZES);
+	delta_cxt = AllocSetContextCreate(worker_cxt, "kyber delta queries", ALLOCSET_DEFAULT_SIZES);
 	ctl.keysize = sizeof(int64);
 	ctl.entrysize = sizeof(SubEntry);
 	ctl.hcxt = worker_cxt;

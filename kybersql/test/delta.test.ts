@@ -100,6 +100,9 @@ describe("the delta path", { skip: skip || (modes.includes("server") ? false : "
       [`select id, due from ${p} where owner = 2 and due is null order by due desc nulls last, id`, []],
       [`select id, n + 1 as m, upper(title) as t from ${p} where owner = 3 order by id`, []],
       [`select id, title from ${k} where owner = 4 order by id`, []],
+      [`select id, title from ${p} where owner = 1 order by id limit 2`, []],
+      [`select id, n from ${p} order by n desc, id limit $1`, [3]],
+      [`select id, title from ${p} where id = 3 limit 1`, []],
     ];
     const onPath = async (text: string, params: unknown[] = []) => {
       const live = await sql.unsafe(text, params as never).watch();
@@ -126,7 +129,10 @@ describe("the delta path", { skip: skip || (modes.includes("server") ? false : "
       `select owner, count(*)::int from ${p} where owner = 1 group by owner order by owner`, // an aggregate
       `select distinct id from ${p} where owner = 1 order by id`, // DISTINCT
       `select id, row_number() over (order by id) from ${p} where owner = 1 order by id`, // a window
-      `select id from ${p} where owner = 1 order by id limit 2`, // LIMIT
+      `select id from ${p} where owner = 1 limit 2`, // LIMIT with no order
+      `select id, title from ${p} where owner = 1 order by title limit 2`, // LIMIT on an order that is not total
+      `select id, n / 1 as m from ${p} where owner = 1 order by id limit 2`, // LIMIT, and a target that may fail on a row it discards
+      `select id from ${p} where owner = 1 order by id fetch first 2 rows with ties`, // WITH TIES
       `select id from ${p} where owner = 1 order by id offset 1`, // OFFSET
       `select id from ${p} where owner = 1 and lower(title) = 't1' order by id`, // a WHERE function that may fail
       `select id from ${p} where owner = 1 and title like 't%' order by id`, // a WHERE function that may fail
@@ -539,6 +545,71 @@ describe("the delta path", { skip: skip || (modes.includes("server") ? false : "
     await live.close();
   });
 
+  test("a LIMIT is a window: a row enters it, moves in it, leaves it, or cannot reach it", async () => {
+    const t = await table(", rank int not null default 0");
+    await sql.unsafe(`update ${t} set rank = id where owner = 32`);
+    const text = `select id, rank, title from ${t} where owner = 32 order by rank desc, id limit 3`;
+    const live = await sql.unsafe<{ id: number; rank: number }[]>(text).watch({ key: (r) => r.id });
+    const reader = new Reader(live);
+    await reader.next();
+    const ids = () => live.data.map((r) => r.id);
+    assert.equal(live.data.length, 3);
+    const [a, b, c] = ids() as [number, number, number];
+    const below = 32; // the lowest rank of the owner's rows
+    reader.drain();
+    await same(live, text, [], () => sql.unsafe(`update ${t} set title = 'changed' where id = ${b}`), delta, "a row in the window changes");
+    assert.equal(reader.drain().length, 1);
+    await same(live, text, [], () => sql.unsafe(`update ${t} set rank = rank + 1 where id = ${below}`), delta, "a row below it changes, still below");
+    await same(live, text, [], () => sql.unsafe(`insert into ${t} (id, owner, rank) values (800000, 32, 1)`), delta, "a row arrives below it");
+    assert.equal(reader.drain().length, 0, "and no client hears of either");
+    await same(live, text, [], () => sql.unsafe(`insert into ${t} (id, owner, rank) values (800001, 32, 100000)`), delta, "a row arrives at the top");
+    assert.deepEqual(ids(), [800001, a, b], "pushing the last out");
+    await same(live, text, [], () => sql.unsafe(`update ${t} set rank = ${c} where id = ${a}`), rerun, "a row in it falls below where the last stood");
+    await same(live, text, [], () => sql.unsafe(`update ${t} set rank = rank + 100000 where id = ${ids()[2]}`), delta, "the last moves to the top");
+    await same(live, text, [], () => sql.unsafe(`delete from ${t} where id = ${ids()[0]}`), rerun, "a row leaves a full window");
+    await same(live, text, [], () => sql.unsafe(`update ${t} set owner = 33 where id = ${ids()[1]}`), rerun, "a row moves out of a full window");
+    assert.equal(live.data.length, 3);
+    assert.equal(live.repairs, 0);
+    await live.close();
+  });
+
+  test("a window not full holds every row, and takes them as they come", async () => {
+    const t = await table(", rank int");
+    await sql.unsafe(`insert into ${t} (id, owner, rank) values (810000, 1001, 5), (810001, 1001, 7)`);
+    const text = `select id, rank from ${t} where owner = 1001 order by rank, id limit $1`;
+    const live = await sql.unsafe<{ id: number }[]>(text, [4]).watch({ key: (r) => r.id });
+    await same(live, text, [4], () => sql.unsafe(`delete from ${t} where id = 810000`), delta, "a row leaves");
+    assert.equal(live.data.length, 1);
+    for (const [id, rank] of [[810002, 1], [810003, 9], [810004, 4]] as const) await same(live, text, [4], () => sql.unsafe(`insert into ${t} (id, owner, rank) values (${id}, 1001, ${rank})`), delta, "a row arrives");
+    assert.equal(live.data.length, 4);
+    await same(live, text, [4], () => sql.unsafe(`insert into ${t} (id, owner, rank) values (810005, 1001, 2)`), delta, "the window fills, and pushes one out");
+    assert.deepEqual(live.data.map((r) => r.id), [810002, 810005, 810004, 810001]);
+    await live.close();
+    // A NULL limit is none at all. A window of none reads nothing, so nothing reaches it.
+    const unbounded = `select id, rank from ${t} where owner = 1001 order by rank, id limit $1::bigint`;
+    for (const [limit, id, cost] of [[null, 810006, delta], [0, 810007, { reruns: 0, deltas: 0 }]] as const) {
+      const other = await sql.unsafe<{ id: number }[]>(unbounded, [limit]).watch({ key: (r) => r.id });
+      await same(other, unbounded, [limit], () => sql.unsafe(`insert into ${t} (id, owner, rank) values (${id}, 1001, 0)`), cost, `limit ${limit}`);
+      await other.close();
+    }
+  });
+
+  test("a window with no WHERE, read through an ordered index: every write reaches it, and only one that enters costs a body", async () => {
+    await sql.unsafe("create table delta_feed (id int primary key, at int not null, body text) with (autovacuum_enabled = false)");
+    await sql.unsafe("create index on delta_feed (at desc, id desc)");
+    await sql.unsafe("insert into delta_feed select g, g, 'b' from generate_series(1, 2000) g");
+    await sql.unsafe("analyze delta_feed");
+    const text = "select id, at, body from delta_feed order by at desc, id desc limit 2";
+    const live = await sql.unsafe<{ id: number }[]>(text).watch({ key: (r) => r.id });
+    const reader = new Reader(live);
+    await reader.next();
+    await same(live, text, [], () => sql.unsafe("update delta_feed set body = 'x' where id = 10"), delta, "far below");
+    assert.equal(reader.drain().length, 0);
+    await same(live, text, [], () => sql.unsafe("insert into delta_feed values (3000, 3000, 'new')"), delta, "at the top");
+    assert.deepEqual(reader.drain().flatMap((b) => b.events.map((e) => e.kind)).sort(), ["added", "removed"]);
+    await live.close();
+  });
+
   test("a query that took changes is held against a run, which finds nothing, and no client hears of it", async () => {
     const t = await table();
     const text = `select id, title, n from ${t} where owner = 26 order by id`;
@@ -580,13 +651,16 @@ describe("the delta path", { skip: skip || (modes.includes("server") ? false : "
     const a = await server();
     // A rename writes no row of the table: no read set is reached, and a run alone can tell.
     await sql.unsafe(`alter type ${t}_state rename value 'open' to 'opened'`);
+    // A change after it, so that a check comes after it however long this has taken.
+    await sql.unsafe(`update ${t} set n = n + 1 where id = 27`);
     const deadline = Date.now() + 10_000;
     let b = await server();
-    while (b.delta_mismatches === a.delta_mismatches && Date.now() < deadline) {
+    while (b.delta_mismatches === a.delta_mismatches && b.delta_revalidations === a.delta_revalidations && Date.now() < deadline) {
       await sleep(100);
       b = await server();
     }
-    assert.equal(b.delta_mismatches - a.delta_mismatches, 1, "counted");
+    // Where an invalidation sent the query to a run first, the run repaired it before any check.
+    if (b.delta_revalidations === a.delta_revalidations) assert.equal(b.delta_mismatches - a.delta_mismatches, 1, "counted");
     await live.sync();
     assert.ok(live.data.every((r) => r.state === "opened"), "repaired");
     assert.deepEqual(live.data, await sql.unsafe(text));

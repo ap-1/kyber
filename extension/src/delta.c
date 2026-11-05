@@ -9,14 +9,19 @@
  *
  * - it is one SELECT of one ordinary table, with no row-level security, inheritance children or
  *   sampling, so that its rows are that table's and no policy filters them unseen;
- * - it has no aggregate, window, DISTINCT, GROUP BY, set operation, CTE, sublink, locking, OFFSET
- *   or LIMIT;
+ * - it has no aggregate, window, DISTINCT, GROUP BY, set operation, CTE, sublink, locking or OFFSET;
  * - its WHERE calls only built-in immutable functions that cannot fail on a value (leakproof, or
  *   named below), so that it gives the same answer whatever order a plan tests it in; its targets
  *   are columns, or built-in immutable expressions;
  * - its replica identity columns are among its targets, so that a change finds its row; and
  * - its order is total, its ORDER BY taking in those columns, or it has at most one row, a unique
  *   index pinned by equalities in its WHERE.
+ *
+ * A LIMIT on a total order is a window, and nothing beyond it is held. A row that arrives above the
+ * last of a full window pushes that one out; a row that sorts after it cannot enter, and changes
+ * nothing; a row leaving a full window, or falling to below where the last one stood, makes room for
+ * a row only a run can find, so the query runs. Its targets must then be unable to fail too, since a
+ * plan may project rows it then discards.
  *
  * Everything here is proved again by the query itself: the classification is made by a run that
  * succeeded and lasts only until the next cache invalidation (worker.c), so a permission revoked, a
@@ -81,6 +86,7 @@ struct DeltaPlan
 	Oid		   *sortcoll;
 	bool	   *nullsfirst;
 	bool		single;			/* at most one row, by a unique index its WHERE pins */
+	Expr	   *limit;			/* its LIMIT, planned; NULL for none */
 	Bitmapset  *needed;			/* the table's columns its WHERE and targets read */
 	bool		uses_params;
 };
@@ -93,6 +99,7 @@ struct DeltaEval
 	TupleTableSlot *slot;
 	ExprState  *qual;
 	ExprState **targets;
+	ExprState  *limit;
 	FmgrInfo   *out;
 	FmgrInfo	send[INDEX_MAX_KEYS];
 	SortSupport ssup;
@@ -330,7 +337,7 @@ simple_scan(Query *q)
 		q->hasDistinctOn || q->hasRecursive || q->hasModifyingCTE || q->hasForUpdate || q->hasRowSecurity ||
 		q->cteList != NIL || q->groupClause != NIL || q->groupingSets != NIL || q->havingQual != NULL ||
 		q->windowClause != NIL || q->distinctClause != NIL || q->setOperations != NULL || q->rowMarks != NIL ||
-		q->limitOffset != NULL || q->limitCount != NULL)
+		q->limitOffset != NULL || q->limitOption == LIMIT_OPTION_WITH_TIES)
 		return NULL;
 	if (list_length(q->rtable) != 1 || q->jointree == NULL || list_length(q->jointree->fromlist) != 1 || !IsA(linitial(q->jointree->fromlist), RangeTblRef))
 		return NULL;
@@ -499,7 +506,7 @@ classify(DeltaPlan *p, Query *q, RangeTblEntry *rte, Relation rel)
 		if (tle->resjunk)
 			continue;
 		expr = expression_planner(tle->expr);
-		if (!expr_ok(p, (Node *) expr, false))
+		if (!expr_ok(p, (Node *) expr, q->limitCount != NULL))
 			return false;
 		p->targets[i] = expr;
 		if (IsA(expr, Var))
@@ -559,6 +566,17 @@ classify(DeltaPlan *p, Query *q, RangeTblEntry *rte, Relation rel)
 		getTypeBinaryOutputInfo(p->keytypes[i], &send, &varlena);
 	}
 	p->single = pinned_unique(p, rel);
+	if (q->limitCount != NULL)
+	{
+		p->limit = expression_planner((Expr *) q->limitCount);
+		if (!expr_ok(p, (Node *) p->limit, false))
+			return false;
+		/* At most one row under any LIMIT of one or more is no window at all. */
+		if (p->single && IsA(p->limit, Const) && !((Const *) p->limit)->constisnull && DatumGetInt64(((Const *) p->limit)->constvalue) >= 1)
+			p->limit = NULL;
+		else if (!total)
+			return false;
+	}
 	return total || p->single;
 }
 
@@ -613,7 +631,7 @@ kyber_delta_same(DeltaPlan *a, DeltaPlan *b)
 
 	if (a->relid != b->relid || a->ncols != b->ncols || a->nkeys != b->nkeys || a->nsort != b->nsort || a->single != b->single)
 		return false;
-	if (!equalTupleDescs(a->desc, b->desc) || !equal(a->qual, b->qual))
+	if (!equalTupleDescs(a->desc, b->desc) || !equal(a->qual, b->qual) || !equal(a->limit, b->limit))
 		return false;
 	for (i = 0; i < a->ncols; i++)
 		if (!equal(a->targets[i], b->targets[i]))
@@ -864,6 +882,7 @@ kyber_delta_eval_begin(DeltaPlan *p, int nptypes, Oid *ptypes)
 	ev->econtext = CreateStandaloneExprContext();
 	ev->slot = MakeSingleTupleTableSlot(p->desc, &TTSOpsHeapTuple);
 	ev->qual = ExecInitQual(p->qual, NULL);
+	ev->limit = p->limit ? ExecInitExpr(p->limit, NULL) : NULL;
 	ev->targets = palloc0(sizeof(ExprState *) * Max(p->ncols, 1));
 	ev->out = palloc0(sizeof(FmgrInfo) * Max(p->ncols, 1));
 	for (i = 0; i < p->ncols; i++)
@@ -942,6 +961,24 @@ set_params(DeltaEval *ev, int nparams, char **params)
 		prm->value = params[i] ? InputFunctionCall(&ev->input[i], params[i], ev->ioparams[i], -1) : (Datum) 0;
 	}
 	MemoryContextSwitchTo(old);
+}
+
+/* This query's window: how many rows, or -1 for no limit; -2 for a LIMIT only a run can answer. */
+static int64
+window_size(DeltaEval *ev)
+{
+	bool		isnull;
+	Datum		d;
+	int64		k;
+
+	if (ev->limit == NULL)
+		return -1;
+	ResetExprContext(ev->econtext);
+	d = ExecEvalExprSwitchContext(ev->limit, ev->econtext, &isnull);
+	if (isnull)
+		return -1;
+	k = DatumGetInt64(d);
+	return k < 0 ? -2 : k;
 }
 
 /* A tuple's replica identity key, in the current memory; NULL when the change does not hold it. */
@@ -1053,9 +1090,27 @@ row_passes(DeltaEval *ev, HeapTuple tuple)
 	return ExecQual(ev->qual, ev->econtext);
 }
 
-/* The new row through the target list, as JSON text in ev->row; its hash. */
+/* The new row's values, through the target list. */
+static void
+project_values(DeltaEval *ev)
+{
+	DeltaPlan  *p = ev->plan;
+	MemoryContext old = MemoryContextSwitchTo(ev->econtext->ecxt_per_tuple_memory);
+	int			c;
+
+	for (c = 0; c < p->ncols; c++)
+	{
+		if (p->target_att[c] > 0)
+			ev->values[c] = slot_getattr(ev->slot, p->target_att[c], &ev->nulls[c]);
+		else
+			ev->values[c] = ExecEvalExpr(ev->targets[c], ev->econtext, &ev->nulls[c]);
+	}
+	MemoryContextSwitchTo(old);
+}
+
+/* Those values as JSON text in ev->row, through each type's output function; their hash. */
 static uint64
-project(DeltaEval *ev)
+row_text(DeltaEval *ev)
 {
 	DeltaPlan  *p = ev->plan;
 	MemoryContext old = MemoryContextSwitchTo(ev->econtext->ecxt_per_tuple_memory);
@@ -1065,16 +1120,7 @@ project(DeltaEval *ev)
 	resetStringInfo(ev->row);
 	appendStringInfoChar(ev->row, '[');
 	for (c = 0; c < p->ncols; c++)
-	{
-		char	   *text;
-
-		if (p->target_att[c] > 0)
-			ev->values[c] = slot_getattr(ev->slot, p->target_att[c], &ev->nulls[c]);
-		else
-			ev->values[c] = ExecEvalExpr(ev->targets[c], ev->econtext, &ev->nulls[c]);
-		text = ev->nulls[c] ? NULL : OutputFunctionCall(&ev->out[c], ev->values[c]);
-		hash = kyber_row_append(ev->row, hash, text, c == 0);
-	}
+		hash = kyber_row_append(ev->row, hash, ev->nulls[c] ? NULL : OutputFunctionCall(&ev->out[c], ev->values[c]), c == 0);
 	appendStringInfoChar(ev->row, ']');
 	MemoryContextSwitchTo(old);
 	return hash;
@@ -1092,10 +1138,20 @@ bool
 kyber_delta_apply(DeltaEval *ev, int nparams, char **params, List *changes, DeltaRows *w, StringInfo edits, List **touched, List **freed)
 {
 	DeltaPlan  *p = ev->plan;
+	Datum		sort[INDEX_MAX_KEYS * 4];
+	bool		sortnull[INDEX_MAX_KEYS * 4];
+	Datum		last[INDEX_MAX_KEYS * 4];
+	bool		lastnull[INDEX_MAX_KEYS * 4];
 	bool		first = true;
+	int64		window;
 	ListCell   *lc;
 
+	if (p->nsort > lengthof(sort))
+		return false;
 	set_params(ev, nparams, params);
+	window = window_size(ev);
+	if (window == -2)
+		return false;
 	appendStringInfoChar(edits, '[');
 	foreach(lc, changes)
 	{
@@ -1103,6 +1159,7 @@ kyber_delta_apply(DeltaEval *ev, int nparams, char **params, List *changes, Delt
 		char	   *oldkey = NULL;
 		char	   *newkey = NULL;
 		bool		member = false;
+		bool		full = window >= 0 && w->nrows >= window;
 		int			from = -1;
 		int			to;
 		uint64		hash;
@@ -1127,7 +1184,8 @@ kyber_delta_apply(DeltaEval *ev, int nparams, char **params, List *changes, Delt
 				return false;
 			if (oldkey == NULL && !c->insert)
 				oldkey = newkey;
-			member = row_passes(ev, c->newt);
+			/* A window of none holds no row whatever happens. */
+			member = window != 0 && row_passes(ev, c->newt);
 		}
 		else if (oldkey == NULL)
 			return false;
@@ -1141,50 +1199,70 @@ kyber_delta_apply(DeltaEval *ev, int nparams, char **params, List *changes, Delt
 		/* An insert of a row the result already holds is a result that is not what it should be. */
 		if (c->insert && find_key(w, newkey) >= 0)
 			return false;
+		/* The last row of a full window, as it stands: every row beyond the window sorts after it. */
+		if (full && window > 0)
+			for (s = 0; s < p->nsort; s++)
+			{
+				last[s] = w->sort[(w->nrows - 1) * p->nsort + s];
+				lastnull[s] = w->sortnull[(w->nrows - 1) * p->nsort + s];
+			}
+		if (!member)
+		{
+			if (from >= 0)
+			{
+				/* A row leaves a full window: what comes next is beyond what is held. */
+				if (full)
+					return false;
+				remove_row(p, w, from, freed);
+				appendStringInfo(edits, "%s[\"r\",%d]", first ? "" : ",", from);
+				first = false;
+			}
+			continue;
+		}
+		project_values(ev);
+		for (s = 0; s < p->nsort; s++)
+		{
+			int			col = p->sortcol[s];
+
+			sortnull[s] = ev->nulls[col];
+			sort[s] = ev->nulls[col] ? (Datum) 0 : sort_copy(p, col, ev->values[col]);
+		}
+		if (full)
+		{
+			int			cmp = 0;
+
+			for (s = 0; s < p->nsort && cmp == 0; s++)
+				cmp = ApplySortComparator(sort[s], sortnull[s], last[s], lastnull[s], &ev->ssup[s]);
+			if (cmp > 0)
+			{
+				/* A row of the window fell below where the last stood: a row beyond may come before it. */
+				if (from >= 0)
+					return false;
+				/* Below a full window, and it stays below. */
+				continue;
+			}
+		}
 		if (from >= 0)
 		{
 			fromhash = w->hashes[from];
 			fromrow = w->rows[from];
 			remove_row(p, w, from, freed);
 		}
-		if (!member)
-		{
-			if (from >= 0)
-			{
-				appendStringInfo(edits, "%s[\"r\",%d]", first ? "" : ",", from);
-				first = false;
-			}
-			continue;
-		}
-		hash = project(ev);
+		if (p->single && w->nrows > 0)
+			return false;
+		hash = row_text(ev);
 		row = pstrdup(ev->row->data);
+		to = p->nsort > 0 ? position_of(ev, w, sort, sortnull) : w->nrows;
+		memmove(&w->rows[to + 1], &w->rows[to], sizeof(char *) * (w->nrows - to));
+		memmove(&w->hashes[to + 1], &w->hashes[to], sizeof(uint64) * (w->nrows - to));
+		memmove(&w->keys[to + 1], &w->keys[to], sizeof(char *) * (w->nrows - to));
+		memmove(&w->isnew[to + 1], &w->isnew[to], sizeof(bool) * (w->nrows - to));
+		memmove(&w->sort[(to + 1) * p->nsort], &w->sort[to * p->nsort], sizeof(Datum) * (w->nrows - to) * p->nsort);
+		memmove(&w->sortnull[(to + 1) * p->nsort], &w->sortnull[to * p->nsort], sizeof(bool) * (w->nrows - to) * p->nsort);
+		for (s = 0; s < p->nsort; s++)
 		{
-			Datum		sort[INDEX_MAX_KEYS * 4];
-			bool		sortnull[INDEX_MAX_KEYS * 4];
-
-			if (p->nsort > lengthof(sort))
-				return false;
-			for (s = 0; s < p->nsort; s++)
-			{
-				int			col = p->sortcol[s];
-
-				sortnull[s] = ev->nulls[col];
-				sort[s] = ev->nulls[col] ? (Datum) 0 : sort_copy(p, col, ev->values[col]);
-			}
-			to = p->nsort > 0 ? position_of(ev, w, sort, sortnull) : w->nrows;
-			if (p->single && w->nrows > 0)
-				return false;
-			memmove(&w->rows[to + 1], &w->rows[to], sizeof(char *) * (w->nrows - to));
-			memmove(&w->hashes[to + 1], &w->hashes[to], sizeof(uint64) * (w->nrows - to));
-			memmove(&w->keys[to + 1], &w->keys[to], sizeof(char *) * (w->nrows - to));
-			memmove(&w->isnew[to + 1], &w->isnew[to], sizeof(bool) * (w->nrows - to));
-			memmove(&w->sort[(to + 1) * p->nsort], &w->sort[to * p->nsort], sizeof(Datum) * (w->nrows - to) * p->nsort);
-			memmove(&w->sortnull[(to + 1) * p->nsort], &w->sortnull[to * p->nsort], sizeof(bool) * (w->nrows - to) * p->nsort);
-			for (s = 0; s < p->nsort; s++)
-			{
-				w->sort[to * p->nsort + s] = sort[s];
-				w->sortnull[to * p->nsort + s] = sortnull[s];
-			}
+			w->sort[to * p->nsort + s] = sort[s];
+			w->sortnull[to * p->nsort + s] = sortnull[s];
 		}
 		w->rows[to] = row;
 		w->hashes[to] = hash;
@@ -1192,15 +1270,23 @@ kyber_delta_apply(DeltaEval *ev, int nparams, char **params, List *changes, Delt
 		w->isnew[to] = true;
 		w->xor ^= hash;
 		w->nrows++;
-		if (from == to && fromhash == hash && strcmp(fromrow, row) == 0)
-			continue;
-		if (from >= 0)
+		if (!(from == to && fromhash == hash && strcmp(fromrow, row) == 0))
 		{
-			appendStringInfo(edits, "%s[\"r\",%d]", first ? "" : ",", from);
+			if (from >= 0)
+			{
+				appendStringInfo(edits, "%s[\"r\",%d]", first ? "" : ",", from);
+				first = false;
+			}
+			appendStringInfo(edits, "%s[\"a\",%d,%s]", first ? "" : ",", to, row);
 			first = false;
 		}
-		appendStringInfo(edits, "%s[\"a\",%d,%s]", first ? "" : ",", to, row);
-		first = false;
+		/* A row that came into a full window pushes the last one out of it. */
+		if (from < 0 && full)
+		{
+			*touched = lappend(*touched, pstrdup(w->keys[w->nrows - 1]));
+			appendStringInfo(edits, "%s[\"r\",%d]", first ? "" : ",", w->nrows - 1);
+			remove_row(p, w, w->nrows - 1, freed);
+		}
 	}
 	appendStringInfoChar(edits, ']');
 	w->first = w->nrows > 0 ? w->hashes[0] : 0;
