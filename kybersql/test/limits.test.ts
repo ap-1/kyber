@@ -140,6 +140,56 @@ describe("a rerun's limits", { skip: server }, () => {
     await limits({ "kyber.rerun_timeout": "1000" });
   });
 
+  test("a rerun never queues behind a migration: its query stays dirty and catches up, and no subscriber's setting lifts the timeout", async () => {
+    const onA = await new Live().subscribe("select id, v from a where id = 3", { settings: ["lock_timeout", "0"] });
+    const onB = await new Live().subscribe("select id, v from b where id = 3");
+    assert.ok((await onA.next())?.rows);
+    assert.ok((await onB.next())?.rows);
+    const { worker } = await state();
+    // Held by a transaction that wrote, so that its commit dirties the query with the migration already waiting.
+    const open = (statement: string) => {
+      let commit!: () => void;
+      const held = new Promise<void>((r) => (commit = r));
+      let ready!: () => void;
+      const started = new Promise<void>((r) => (ready = r));
+      const done = sql.transaction(async (tx) => {
+        await tx.unsafe(statement);
+        ready();
+        await held;
+      });
+      return { started, commit: async () => (commit(), await done) };
+    };
+    const holder = open("select 1 from a limit 1");
+    const writer = open("update a set v = 100 where id = 3");
+    let migrating: Promise<unknown> | undefined;
+    try {
+      await holder.started;
+      await writer.started;
+      migrating = (async () => await sql.unsafe("alter table a add column added int"))();
+      for (let i = 0; i < 500 && (await sql.unsafe("select 1 from pg_locks where relation = 'a'::regclass and not granted")).length === 0; i++) await sleep(10);
+      await writer.commit();
+      await sleep(100);
+      await sql.unsafe("update b set v = 100 where id = 3");
+      assert.ok((await onB.next(1000))?.edits, "the other table's live query carried on");
+      assert.equal(onA.bodies.length, 0);
+      assert.equal(await onA.next(100), null, "the blocked query shows nothing odd");
+      await holder.commit();
+      await migrating;
+      const caught = await onA.next();
+      assert.equal(caught?.error, undefined);
+      assert.equal(caught?.code, undefined);
+      assert.match(JSON.stringify(caught), /"100"/, "it shows the commit");
+      assert.equal((await state()).worker, worker);
+    } finally {
+      await holder.commit();
+      await writer.commit();
+      await migrating;
+      await onA.close();
+      await onB.close();
+      await sql.unsafe("alter table a drop column if exists added");
+    }
+  });
+
   test("a query that catches its timeout's error ends the worker, and the next worker refuses it", { timeout: 60_000 }, async () => {
     await sql.unsafe("create function stubborn() returns int language plpgsql as $$ begin loop begin perform pg_sleep(1); exception when query_canceled then null; end; end loop; end $$");
     await limits({ "kyber.rerun_timeout": "100" });

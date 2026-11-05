@@ -65,6 +65,7 @@
 #include "storage/condition_variable.h"
 #include "storage/ipc.h"
 #include "storage/latch.h"
+#include "storage/lmgr.h"
 #include "storage/lwlock.h"
 #include "storage/proc.h"
 #include "storage/shmem.h"
@@ -111,6 +112,13 @@
 #define IDLE_EXIT_MS 60000
 /* How long past its limit a rerun that takes no notice of the cancel keeps the worker, before the worker ends. */
 #define RERUN_GRACE_MS 10000
+/* How soon a rerun that met a lock it would have to wait for tries again. */
+#define LOCK_RETRY_MS 200
+/* A query not known to be blocked until it waits (it has not run yet), the longest it is put off, each wait doubling it. */
+#define LOCK_RETRY_MAX_MS 5000
+/* For how long after a rerun met such a lock each rerun looks first (rerun_blocked), and waits for at most this long. */
+#define LOCK_WARY_MS 5000
+#define LOCK_WARY_TIMEOUT_MS 1
 
 /* Shared memory: a worker per database, and the condition variable its clients wait on. */
 typedef struct KyberDb
@@ -772,6 +780,8 @@ typedef struct LiveQuery
 	bool		dirty;			/* on the dirty queue: a commit reached it, or a subscription waits for its first result */
 	dlist_node	dirty_node;		/* its place on the dirty queue */
 	bool		dead;
+	TimestampTz not_before;		/* dirty, it does not run again until then */
+	int			lock_waits;		/* the reruns in a row that met a lock they would have to wait for */
 	XLogRecPtr	pending;		/* the earliest commit that reached it and that no run has shown */
 	/* the snapshot of the last run */
 	TransactionId xmin;
@@ -799,6 +809,8 @@ typedef struct KeptPlan
 	SPIPlanPtr	plan;			/* NULL until a run makes it */
 	uint64		verified;		/* the invalidations counted when a fresh parse last inferred its types; 0 for never */
 	int			refs;
+	int			nrelations;
+	Oid		   *relations;		/* the tables a fresh parse's plan depended on, for rerun_blocked */
 } KeptPlan;
 
 /* The kept plans whose keys share a hash. */
@@ -973,6 +985,8 @@ release_kept(LiveQuery *q)
 		if (b->plans == NIL)
 			hash_search(kept_plans, &k->hash, HASH_REMOVE, NULL);
 	}
+	if (k->relations)
+		pfree(k->relations);
 	pfree(k->key);
 	pfree(k);
 }
@@ -1646,9 +1660,15 @@ hold_cancel(void)
 
 /* The query running now, and its limit: when it passes it, 0 for no limit, and which setting that is. */
 static LiveQuery *rerun_query = NULL;
+static TimestampTz rerun_started = 0;
 static TimestampTz rerun_deadline = 0;
 static int	rerun_limit_ms = 0;
 static const char *rerun_limit_name = NULL;
+
+/* The lock_timeout outside a rerun, and in the one running; and until when reruns look before they wait. */
+static int	session_lock_timeout = 0;
+static int	rerun_lock_timeout = 0;
+static TimestampTz lock_wary_until = 0;
 
 /* A query that took no notice of its limit or broke the worker: it ended this worker, and the next refuses it. */
 static uint64 overran_key = 0;
@@ -1681,6 +1701,11 @@ arm_rerun_limits(LiveQuery *q)
 	rerun_query = q;
 	rerun_limit_ms = ms;
 	rerun_deadline = 0;
+	rerun_started = GetCurrentTimestamp();
+	/* The variable itself, not the setting: it is read at each wait, and this costs a rerun nothing. */
+	if (kyber_rerun_lock_timeout > 0)
+		LockTimeout = rerun_started < lock_wary_until ? Min(kyber_rerun_lock_timeout, LOCK_WARY_TIMEOUT_MS) : kyber_rerun_lock_timeout;
+	rerun_lock_timeout = LockTimeout;
 	allow_cancel();
 	if (ms > 0)
 	{
@@ -1692,7 +1717,7 @@ arm_rerun_limits(LiveQuery *q)
 		timeouts[1].id = USER_TIMEOUT;
 		timeouts[1].type = TMPARAM_AFTER;
 		timeouts[1].delay_ms = (ms > PG_INT32_MAX - RERUN_GRACE_MS - ms) ? PG_INT32_MAX : ms + Max(ms, RERUN_GRACE_MS);
-		rerun_deadline = TimestampTzPlusMilliseconds(GetCurrentTimestamp(), ms);
+		rerun_deadline = TimestampTzPlusMilliseconds(rerun_started, ms);
 		enable_timeouts(timeouts, 2);
 	}
 }
@@ -1712,6 +1737,7 @@ disarm_rerun_limits(void)
 		disable_timeouts(timeouts, 2);
 	}
 	rerun_query = NULL;
+	LockTimeout = session_lock_timeout;
 	QueryCancelPending = false;
 }
 
@@ -1731,6 +1757,54 @@ describe_cancel(ErrorData *error)
 {
 	if (error->sqlerrcode == ERRCODE_QUERY_CANCELED && rerun_deadline != 0 && GetCurrentTimestamp() >= rerun_deadline)
 		error->message = psprintf("The live query ran past %s (%d ms)", rerun_limit_name, rerun_limit_ms);
+}
+
+/* The error is the rerun's own lock_timeout, not one a function raised or a NOWAIT that fails at once. */
+static bool
+met_lock_timeout(ErrorData *error, TimestampTz started)
+{
+	return error != NULL && error->sqlerrcode == ERRCODE_LOCK_NOT_AVAILABLE && rerun_lock_timeout > 0 && TimestampDifferenceExceeds(started, GetCurrentTimestamp(), rerun_lock_timeout);
+}
+
+/*
+ * Whether a table the query's plan depends on has a lock it would queue behind. While a migration waits for its lock every query on the table queues behind it, so a thousand queries on that table would each wait out their lock_timeout and the worker would do nothing else: after one has met it, the rest look first, which costs them no wait.
+ */
+static bool
+rerun_blocked(LiveQuery *q)
+{
+	int			i;
+
+	if (q->kept == NULL)
+		return false;
+	for (i = 0; i < q->kept->nrelations; i++)
+	{
+		if (!ConditionalLockRelationOid(q->kept->relations[i], AccessShareLock))
+			return true;
+		UnlockRelationOid(q->kept->relations[i], AccessShareLock);
+	}
+	return false;
+}
+
+/* The tables a fresh parse's plan depends on, which every query sharing the kept plan looks at. */
+static void
+keep_relations(KeptPlan *k, SPIPlanPtr plan)
+{
+	ListCell   *lc;
+
+	if (k->relations)
+		return;
+	k->relations = MemoryContextAlloc(worker_cxt, sizeof(Oid));
+	foreach(lc, SPI_plan_get_plan_sources(plan))
+	{
+		CachedPlanSource *ps = lfirst(lc);
+		ListCell   *rc;
+
+		foreach(rc, ps->relationOids)
+		{
+			k->relations = repalloc(k->relations, sizeof(Oid) * (k->nrelations + 1));
+			k->relations[k->nrelations++] = lfirst_oid(rc);
+		}
+	}
 }
 
 /*
@@ -1922,7 +1996,10 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 		disarm_rerun_limits();
 		/* A fresh parse's types are kept, for the kept plan to run with from the next run. */
 		if (!kept)
+		{
 			keep_types(q, ntypes, types);
+			keep_relations(q->kept, plan);
+		}
 		SetUserIdAndSecContext(save_user, save_sec);
 		/* Nothing is kept of the subtransaction: its role and settings go with it. */
 		RollbackAndReleaseCurrentSubTransaction();
@@ -1937,8 +2014,8 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 		FlushErrorState();
 		describe_cancel(*error);
 		disarm_rerun_limits();
-		/* Canceled, it is not run again: the kept plan is not in doubt, and it has had its time. */
-		if ((*error)->sqlerrcode == ERRCODE_QUERY_CANCELED)
+		/* Canceled or blocked, it is not run again now: the kept plan is not in doubt, and it has had its time. */
+		if ((*error)->sqlerrcode == ERRCODE_QUERY_CANCELED || (*error)->sqlerrcode == ERRCODE_LOCK_NOT_AVAILABLE)
 			*redo = false;
 		kyber_capture_reset();
 		RollbackAndReleaseCurrentSubTransaction();
@@ -2339,6 +2416,28 @@ has_fresh(LiveQuery *q)
 	return false;
 }
 
+/* The soonest a query put off is due, 0 for none: the worker's wait ends then. */
+static TimestampTz next_due = 0;
+
+/* Whether a dirty query's time has not come. */
+static bool
+rerun_deferred(LiveQuery *q, TimestampTz now)
+{
+	if (q->not_before <= now)
+		return false;
+	if (next_due == 0 || q->not_before < next_due)
+		next_due = q->not_before;
+	return true;
+}
+
+static void
+defer_rerun(LiveQuery *q, int ms)
+{
+	q->not_before = TimestampTzPlusMilliseconds(GetCurrentTimestamp(), ms);
+	if (next_due == 0 || q->not_before < next_due)
+		next_due = q->not_before;
+}
+
 /*
  * Reruns the dirty queries, oldest first and up to the cap, in one REPEATABLE READ transaction,
  * registers what each read, and writes to each of its subscriptions: the whole result to one that
@@ -2356,14 +2455,19 @@ run_batch(void)
 	bool		ran = false;
 	int			runs = 0;
 	instr_time	started;
+	TimestampTz now = GetCurrentTimestamp();
 
-	/* The queries dirty now: one a run below makes dirty again waits for the next pass. */
+	/* The queries dirty now: one a run below makes dirty again waits for the next pass, and one put off waits for its time. */
+	next_due = 0;
 	dlist_foreach(iter, &dirty_queue)
 	{
 		LiveQuery  *q = dlist_container(LiveQuery, dirty_node, iter.cur);
 
-		if (!q->dead)
-			dirty = lappend(dirty, q);
+		if (q->dead)
+			continue;
+		if (rerun_deferred(q, now))
+			continue;
+		dirty = lappend(dirty, q);
 	}
 	if (dirty == NIL)
 		return false;
@@ -2389,6 +2493,8 @@ run_batch(void)
 		List	   *txids;
 		List	   *shown = NIL;
 		ListCell   *mc;
+		XLogRecPtr	pending;
+		TimestampTz run_started;
 
 		/*
 		 * A commit is decoded once its record is flushed, which can be before it is visible (while
@@ -2410,14 +2516,36 @@ run_batch(void)
 			if (INSTR_TIME_GET_MILLISEC(now) >= KYBER_BATCH_MAX_MS)
 				break;
 		}
+		/* While a rerun has lately met a lock: a query whose tables have one queued waits, without running. */
+		if (now < lock_wary_until && rerun_blocked(q))
+		{
+			defer_rerun(q, LOCK_RETRY_MS);
+			continue;
+		}
 		runs++;
 		ran = true;
 		initStringInfo(&readset);
 		clear_dirty(q);
+		pending = q->pending;
 		q->pending = InvalidXLogRecPtr;
 		txids = q->txids;
 		q->txids = NIL;
+		run_started = GetCurrentTimestamp();
 		result = run_one(q, batch, &readset, &error);
+		/*
+		 * It met a lock (a migration waits for one, and the table's queries queue behind it). That is no failure, and no rerun: the query stays dirty, with its commits, and its subscribers see nothing until it runs.
+		 */
+		if (result == NULL && met_lock_timeout(error, run_started))
+		{
+			q->txids = txids;
+			q->pending = pending;
+			mark_dirty(q);
+			defer_rerun(q, Min(LOCK_RETRY_MS << Min(q->lock_waits, 10), LOCK_RETRY_MAX_MS));
+			q->lock_waits++;
+			lock_wary_until = TimestampTzPlusMilliseconds(GetCurrentTimestamp(), LOCK_WARY_MS);
+			continue;
+		}
+		q->lock_waits = 0;
 		reruns++;
 		if (result == NULL)
 		{
@@ -2611,6 +2739,7 @@ kyber_worker_main(Datum arg)
 	SetConfigOption("IntervalStyle", "postgres", PGC_USERSET, PGC_S_SESSION);
 	SetConfigOption("default_transaction_isolation", "repeatable read", PGC_USERSET, PGC_S_SESSION);
 	SetConfigOption("application_name", "kyber worker", PGC_USERSET, PGC_S_SESSION);
+	session_lock_timeout = LockTimeout;
 
 	worker_cxt = AllocSetContextCreate(TopMemoryContext, "kyber worker", ALLOCSET_DEFAULT_SIZES);
 	ctl.keysize = sizeof(int64);
@@ -2671,6 +2800,7 @@ kyber_worker_main(Datum arg)
 		{
 			ConfigReloadPending = false;
 			ProcessConfigFile(PGC_SIGHUP);
+			session_lock_timeout = LockTimeout;
 		}
 		decode_available();
 		decoded = dctx->reader->EndRecPtr;
@@ -2717,7 +2847,14 @@ kyber_worker_main(Datum arg)
 		 */
 		if (busy)
 			continue;
-		(void) WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH, IDLE_WAIT_MS, PG_WAIT_EXTENSION);
+		{
+			long		wait = IDLE_WAIT_MS;
+
+			/* A query put off runs when its time comes, though no commit wakes the worker. */
+			if (next_due != 0)
+				wait = Min(wait, Max((next_due - GetCurrentTimestamp() + 999) / 1000, 1));
+			(void) WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH, wait, PG_WAIT_EXTENSION);
+		}
 		ResetLatch(MyLatch);
 	}
 }
