@@ -523,6 +523,22 @@ describe("the client against a server", { skip }, () => {
       }
     });
 
+    test("?prepare=false in the URL names none, and the option wins", async () => {
+      const text = "select 'named by the url'::text as t";
+      const off = new Postgres(`${dbUrl}?prepare=false`, { max: 1 });
+      const on = new Postgres(`${dbUrl}?prepare=false`, { max: 1, prepare: true });
+      try {
+        await off.query(text);
+        assert.equal(await named(off, text), 0);
+        await on.query(text);
+        assert.equal(await named(on, text), 1);
+      } finally {
+        await off.end();
+        await on.end();
+      }
+      assert.throws(() => new Postgres(`${dbUrl}?prepare=maybe`), /prepare "maybe"/);
+    });
+
     test("a cached statement's one RowDescription serves every way of reading its rows, pipelined, in order", async () => {
       const text = "select g::int4 as a, (g * 2)::int8 as b from generate_series(1, 40) g";
       const c = new Postgres(dbUrl, { max: 1 });

@@ -99,7 +99,7 @@ export function resolve(url: string | undefined, o: Options): ConnectionOptions 
     },
     connectTimeoutMs: o.connectTimeoutMs ?? fromUrl.connectTimeoutMs ?? (env.PGCONNECT_TIMEOUT ? Number(env.PGCONNECT_TIMEOUT) * 1000 : undefined),
     onnotice: o.onnotice,
-    prepare: o.prepare,
+    prepare: o.prepare ?? fromUrl.prepare,
     channelBinding: oneOf("channel_binding", fromUrl.channelBinding ?? env.PGCHANNELBINDING, ["disable", "prefer", "require"]),
     targetSessionAttrs: oneOf("target_session_attrs", fromUrl.targetSessionAttrs ?? env.PGTARGETSESSIONATTRS, ["any", "read-write", "read-only", "primary", "standby", "prefer-standby"]),
     sslNegotiation: oneOf("sslnegotiation", fromUrl.sslNegotiation ?? env.PGSSLNEGOTIATION, ["postgres", "direct"]),
@@ -200,6 +200,10 @@ function parseUrl(text: string): Parsed {
         break;
       case "sslnegotiation":
         out.sslNegotiation = v as ConnectionOptions["sslNegotiation"];
+        break;
+      case "prepare":
+        if (v !== "true" && v !== "false") throw new TypeError(`prepare "${v}" is not one of true, false`);
+        out.prepare = v === "true";
         break;
       case "sslrootcert":
       case "sslcert":

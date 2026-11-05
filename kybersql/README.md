@@ -34,7 +34,7 @@ Statements go through [postgres.js](https://github.com/porsager/postgres) 4.0, w
 Each statement is prepared on a connection the first time it runs there, named and cached by its text, so that every later run skips the parsing and planning and the description of its columns: about 1.4 to 1.6 times the throughput of unnamed statements for small queries in flight together, 1.1 to 1.4 times one at a time. `prepare: false` sends every statement unnamed instead, as libpq's `PQexecParams` does.
 
 ```ts
-const db = new Postgres(url, { prepare: false });   // for a pooler that hands each transaction another backend
+const db = new Postgres(url, { prepare: false });   // for a pooler that hands each transaction another backend; ?prepare=false in the URL too
 ```
 
 What it costs:
