@@ -27,7 +27,7 @@ const { values: args } = parseArgs({
     ddl: { type: "boolean", default: false },
     chaos: { type: "boolean", default: false },
     log: { type: "string" },
-    out: { type: "string", default: "." },
+    out: { type: "string", default: "/tmp/kyber-fuzz" },
     "only-query": { type: "string" },
     "max-failures": { type: "string", default: "50" },
   },
@@ -290,6 +290,7 @@ const runSeed = async (seed: number): Promise<number> => {
   const failures: unknown[] = [];
   const stats = { watched: 0, refused: 0, errored: 0, batches: 0, compared: 0, lateSync: 0, closed: 0, ddl: 0, writes: 0, kills: 0 };
   const logStart = args.log ? statSync(args.log).size : 0;
+  const startedAt = Date.now();
 
   const fail = (kind: string, t: Tracked | null, detail: unknown) => {
     const f = { kind, seed, statement: t?.text, settings: t?.settings, detail, writes: writes.slice(-40) };
@@ -364,13 +365,15 @@ const runSeed = async (seed: number): Promise<number> => {
     for (const t of lives) if (t.live.repairs > 0) fail("the stream needed a repair", t, `${when}: ${t.live.repairs} repairs`);
   };
 
+  // A write the grammar made may fail as any write can. Only losing the server is news, and the server's log says why.
+  const writeFailed = (e: Error) => {
+    if (/connection|terminat|shutting down|recovery mode/i.test(e.message)) fail("a write lost the server", null, e.message);
+  };
   const oneWrite = async () => {
     const w = write(r, p);
     writes.push(w);
     stats.writes++;
-    await admin.unsafe(w).catch((e: Error) => {
-      if (!/deadlock|duplicate|violates|could not serialize/.test(e.message)) throw e;
-    });
+    await admin.unsafe(w).catch(writeFailed);
     return w;
   };
   const transaction = async () => {
@@ -388,9 +391,7 @@ const runSeed = async (seed: number): Promise<number> => {
         await tx.unsafe(plan[2]!);
         if (rollback) throw new Error("rolled back");
       })
-      .catch((e: Error) => {
-        if (!/rolled back|deadlock|duplicate|violates|could not serialize/.test(e.message)) throw e;
-      });
+      .catch(writeFailed);
   };
 
   let ddlSeq = 1;
@@ -443,7 +444,7 @@ const runSeed = async (seed: number): Promise<number> => {
   for (const s of [`drop view if exists ${p}_v cascade`, `drop table if exists ${p}_a, ${p}_b, ${p}_c, ${p}_p, ${p}_dead cascade`, `drop table if exists ${p}_p2`, `drop function if exists ${p}_plpgsql(int)`, `drop type if exists ${p}_mood cascade`, `drop domain if exists ${p}_pos cascade`]) await admin.unsafe(s).catch(() => {});
   await admin.end();
   if (args.log) {
-    const state = scanServer(args.log, logStart);
+    const state = scanServer(args.log, logStart, startedAt);
     for (const t of [...state.traps, ...state.signals, ...state.sanitizer]) {
       failures.push(t);
       console.log(`SERVER: ${t}`);

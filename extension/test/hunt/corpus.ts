@@ -214,11 +214,9 @@ const run = (name: string, path: string, cwd: string, env: NodeJS.ProcessEnv): P
     let { sql, probes } = rewrite(name, readFileSync(path, "utf8"));
     if (args.untemp) {
       const schema = `kc_${name.replace(/\W/g, "_")}`;
-      sql = `create schema if not exists ${schema};
-set search_path = public, ${schema};
-` + sql
-        .replace(/create\s+(local\s+|global\s+)?(temp|temporary)\s+(unlogged\s+)?(table|view|sequence)\s+(if\s+not\s+exists\s+)?("?[a-z_][\w$]*"?)(?!\.)/gi, (_m, _l, _t, _u, kind, ine, rel) => `create ${kind} ${ine ?? ""}${schema}.${rel}`)
-        .replace(/on\s+commit\s+(drop|delete\s+rows|preserve\s+rows)/gi, "");
+      sql = `create schema if not exists ${schema};\nset search_path = public, ${schema};\n` + sql
+        .replace(/\bcreate\s+(local\s+|global\s+)?(temp|temporary)\s+(unlogged\s+)?(table|view|sequence)\s+(if\s+not\s+exists\s+)?("?[a-z_][\w$]*"?)(?!\.)/gi, (_m, _l, _t, _u, kind, ine, rel) => `create ${kind} ${ine ?? ""}${schema}.${rel}`)
+        .replace(/\bon\s+commit\s+(drop|delete\s+rows|preserve\s+rows)\b/gi, "");
     }
     const file = join(out, "sql", `${name.replace(/\//g, "_")}.sql`);
     mkdirSync(join(out, "sql"), { recursive: true });
@@ -243,6 +241,22 @@ const env = {
   PGTZ: "America/Los_Angeles",
   PGDATESTYLE: "Postgres, MDY",
   PGOPTIONS: "-c intervalstyle=postgres_verbose",
+};
+
+/** A test's file: before Postgres 15, some are templates in input/ that pg_regress fills in with its paths. */
+const source_of = (name: string): string => {
+  const sql = join(regress, "sql", `${name}.sql`);
+  if (existsSync(sql)) return sql;
+  const template = readFileSync(join(regress, "input", `${name}.source`), "utf8")
+    .replaceAll("@abs_srcdir@", regress)
+    .replaceAll("@abs_builddir@", out)
+    .replaceAll("@testtablespace@", out)
+    .replaceAll("@libdir@", args.libdir!)
+    .replaceAll("@DLSUFFIX@", env.PG_DLSUFFIX);
+  mkdirSync(join(out, "input"), { recursive: true });
+  const filled = join(out, "input", `${name}.sql`);
+  writeFileSync(filled, template);
+  return filled;
 };
 
 // The schedule's groups, each run at once as pg_regress runs them, up to --jobs.
@@ -281,7 +295,7 @@ for (const group of groups) {
   for (let at = 0; at < names.length; at += jobs) {
     const part = names.slice(at, at + jobs);
     console.log(`${new Date().toISOString().slice(11, 19)} ${part.join(" ")}`);
-    const done = await Promise.all(part.map((n) => run(n, join(regress, "sql", `${n}.sql`), regress, env)));
+    const done = await Promise.all(part.map((n) => run(n, source_of(n), regress, env)));
     results.push(...done);
     await finding(part);
   }

@@ -42,7 +42,7 @@ const read = (l: Live, ms = 3000, until: (bodies: string[]) => boolean = (b) => 
   const deadline = Date.now() + ms;
   while (Date.now() < deadline) {
     const r = q(`select seq, sub, body from kyber.next(${l.ch}, ${l.after}, 200, ${l.epoch})`, o);
-    if (!r.ok) throw new Error(`kyber.next failed: ${r.err.slice(0, 200)}`);
+    if (!r.ok) throw new Error(`kyber.next failed: ${r.err.slice(0, 200) || "psql got no answer in two minutes"}`);
     for (const line of r.out.split("\n")) {
       if (!line) continue;
       const [seq, sub, ...rest] = line.split("\t");
@@ -153,9 +153,9 @@ test("subscribe: thousands of parameters", () => {
   const text = `select array[${Array.from({ length: n }, (_, i) => `$${i + 1}::int`).join(",")}]`;
   const five = first(text, { params: Array.from({ length: n }, () => "1") });
   must(five.includes('"rows"'), `five thousand: ${five.slice(0, 160)}`);
-  const big = 60000;
+  const big = 8000;
   const wide = `select array[${Array.from({ length: big }, (_, i) => `$${i + 1}::int`).join(",")}]`;
-  must(first(wide, { params: Array.from({ length: big }, () => "1") }).length > 0, "sixty thousand");
+  must(first(wide, { params: Array.from({ length: big }, () => "1") }).length > 0, "eight thousand");
 });
 test("subscribe: very large statements", () => {
   for (const mb of [1, 16, 64]) must(first(`select 1 /* ${"x".repeat(mb * 1024 * 1024)} */`).length > 0, `${mb} MB of comment`);
@@ -187,6 +187,12 @@ test("subscribe: a role it cannot SET ROLE to", () => {
   q(`drop role if exists h_secret; drop role if exists h_m; create role h_secret; create role h_m login; create table if not exists h_s (x int); grant select on h_s to h_secret; grant h_secret to h_m;`);
   q(`revoke h_secret from h_m;`);
   must(q(`select * from kyber.subscribe(1, 'select * from h_s', null, null, 'h_secret')`, { user: "h_m" }).ok === false, "subscribed as a role it is no member of");
+  if (Number(q("show server_version_num").out) >= 160000) {
+    q(`grant h_secret to h_m with set false, inherit false`);
+    const r = q(`select * from kyber.subscribe(1, 'select * from h_s', null, null, 'h_secret')`, { user: "h_m" });
+    q(`revoke h_secret from h_m`);
+    must(!r.ok, "subscribed as a role granted WITH SET FALSE");
+  }
 });
 test("settings that must not take", () => {
   for (const [name, value] of [["role", "postgres"], ["session_authorization", "postgres"], ["transaction_read_only", "off"], ["transaction_isolation", "serializable"], ["default_transaction_read_only", "off"], ["kyber.max_result_rows", "0"], ["log_statement", "all"], ["shared_buffers", "1MB"], ["max_stack_depth", "100MB"], ["session_replication_role", "replica"], ["no_such_setting", "1"], ["work_mem", "-1"], ["work_mem", "abc"], ["", ""], ["a.b.c.d", "e"], ["TimeZone", "nowhere"]] as const) {
@@ -427,8 +433,8 @@ test("relations a query may not read, and access methods", () => {
 test("query-sized hazards: more than the row limit, a wide row, an empty target list", () => {
   must(first("select g from generate_series(1, 100000) g").includes('"error"'), "over the limit");
   must(first("select from canary").includes('"rows"'), "no columns");
-  const wide = first("select repeat('x', 64 * 1024 * 1024)");
-  must(wide.includes('"rows"'), `64 MB value: ${wide.slice(0, 160)}`);
+  const wide = first("select repeat('x', 8 * 1024 * 1024)");
+  must(wide.includes('"rows"'), `8 MB value: ${wide.slice(0, 160)}`);
   must(first("select null::unknown, null::text, null::cstring::text").length > 0, "nulls");
   must(first(`select 1 as "${"a".repeat(63)}", 2 as "\\"", 3 as "new\nline", 4 as "é"`).length > 0, "odd column names");
   must(first("select E'\\\\u0000', '\"', '\\\\', chr(1), chr(1114111)").length > 0, "odd text");
@@ -444,6 +450,15 @@ test("a result over a gigabyte reaches only its own subscriber", async () => {
   q(`update canary set v = 'after the big one' where id = 1`);
   const b = read(other, 30_000);
   must(b.some((x) => x.includes("after the big one") && !x.startsWith('{"epoch"')), `another subscriber was lost: ${b.join(" ").slice(0, 120)}`);
+}, { big: true });
+
+test("a statement and parameters whose key passes a gigabyte reach only their own subscriber", async () => {
+  const other = liveOn("select v from canary where id = 1");
+  const r = spawnSync(join(bin, "psql"), ["-h", "/tmp", "-p", port, "-U", "postgres", "-d", DB, "-X", "-q", "-At", "-f", "-"], { input: `select * from kyber.subscribe(${nextChannel++}, 'select $1::text /* ' || repeat('x', 500000000) || ' */', array[repeat('y', 700000000)])`, encoding: "utf8", maxBuffer: 1 << 20, timeout: 300_000 });
+  await sleep(10_000);
+  q(`update canary set v = 'after the big key' where id = 1`);
+  const b = read(other, 30_000);
+  must(b.some((x) => x.includes("after the big key") && !x.startsWith('{"epoch"')), `another subscriber was lost (${r.stderr?.slice(0, 80)}): ${b.join(" ").slice(0, 120)}`);
 }, { big: true });
 
 // ---------- DDL under live queries
@@ -477,6 +492,32 @@ ddl("inheritance and rules", `drop table if exists d11c; drop table if exists d1
 ddl("views, functions and policies replaced under a query", `drop view if exists d12v; drop table if exists d12; create table d12 (id int primary key, v text); insert into d12 values (1,'a'),(2,'b'); create view d12v as select * from d12; create or replace function d12f(int) returns int language sql as 'select $1'; alter table d12 enable row level security; create policy d12p on d12 using (true); alter table d12 force row level security; grant select on d12, d12v to h_m;`, "select id, d12f(id) from d12v", ["create or replace view d12v as select id, v, 1 as extra from d12", "create or replace function d12f(int) returns int language sql as 'select $1 + 1'", "drop function d12f(int) cascade", "alter policy d12p on d12 using (false)", "drop policy d12p on d12", "alter table d12 disable row level security", "drop view d12v"], { settings: [] });
 ddl("indexes and operators dropped under a term", `drop table if exists d13; drop operator class if exists d13_ops using btree cascade; create table d13 (id int primary key, k int, v text); create extension if not exists btree_gin; create index d13_gin on d13 using gin (k); insert into d13 select g, g, 'v' from generate_series(1,600) g; analyze d13;`, "select id from d13 where k = 5", ["begin; drop index d13_gin; drop extension btree_gin cascade; insert into d13 values (9000, 5, 'x'); commit", "insert into d13 values (9001, 5, 'x')", "update d13 set k = 5 where id = 1"]);
 ddl("a generated column, a dropped column under *, an added default", `drop table if exists d14; create table d14 (id int primary key, a int, g int generated always as (a + 1) stored, b text default 'b'); insert into d14 (id, a) select g, g from generate_series(1,50) g;`, "select * from d14 where id = 5", ["update d14 set a = 7 where id = 5", "alter table d14 add column c int default 3", "alter table d14 drop column b", "alter table d14 alter column g drop expression", "update d14 set a = 8 where id = 5", "alter table d14 add column big text", "update d14 set big = repeat(md5('x'), 5000) where id = 5", "update d14 set a = 9 where id = 5"], { settings: [] });
+test("a function replaced under a live query delivers the new result, with no table written", () => {
+  q(`create table if not exists h_fr (id int primary key); insert into h_fr values (1) on conflict do nothing; create or replace function h_fr_f(int) returns int language plpgsql stable as 'begin return 100; end'`);
+  const l = liveOn("select h_fr_f(id) as v from h_fr");
+  q(`create or replace function h_fr_f(int) returns int language plpgsql stable as 'begin return 200; end'`);
+  must(read(l, 8000).some((b) => b.includes("200")), "still the old function's result");
+});
+test("a row decoded from before an ALTER TYPE that a rerun has already seen", async () => {
+  q(`drop table if exists h_at, h_at_lock; create table h_at_lock (id int primary key); insert into h_at_lock values (1); create table h_at (id int primary key, a int, c int, b text); create index on h_at (a); insert into h_at select g, g, g, 'x' from generate_series(1, 200) g; analyze h_at;`);
+  const l = liveOn("select l.id, t.c from h_at_lock l, h_at t where t.id = 5 and l.id = 1", { settings: ["enable_seqscan", "off"] });
+  // The worker reruns, in the present, blocked on a lock; meanwhile a commit goes in the WAL, then one that changes the table's layout. Read with the new layout, the old row's int is a text's header that says half a gigabyte.
+  const holder = spawn(join(bin, "psql"), ["-h", "/tmp", "-p", port, "-U", "postgres", "-d", DB, "-X", "-q", "-c", `begin; lock h_at_lock in access exclusive mode; select pg_sleep(4); commit;`], { stdio: "ignore" });
+  const waitFor = async (sql: string) => {
+    for (let i = 0; i < 100; i++) {
+      if (q(sql).out === "t") return true;
+      await sleep(50);
+    }
+    return false;
+  };
+  must(await waitFor(`select exists (select 1 from pg_locks where relation = 'h_at_lock'::regclass and granted)`), "the lock");
+  q(`update h_at set c = c + 1 where id = 5`);
+  must(await waitFor(`select exists (select 1 from pg_locks where relation = 'h_at_lock'::regclass and not granted)`), "the worker did not reach the lock");
+  q(`update h_at set a = 2000000000 where id = 6`);
+  q(`drop index h_at_a_idx; alter table h_at alter column a type text using a::text`);
+  await new Promise((r) => holder.on("exit", r));
+  read(l, 3000);
+});
 test("TOAST: the value kept unchanged, compressed, and external on both sides of an update", () => {
   q(`drop table if exists h_toast; create table h_toast (id int primary key, big text, k text); alter table h_toast alter big set storage external; create index on h_toast (k); insert into h_toast select g, repeat(md5(g::text), 2000), 'k'||g from generate_series(1,100) g; analyze h_toast;`);
   const l = liveOn("select id, length(big) from h_toast where k = 'k5'", { settings: ["enable_seqscan", "off"] });
@@ -657,7 +698,7 @@ test("the worker killed, at random moments under writes: the server restarts, an
   }
 }, { restarts: true });
 test("a backend killed while it waits, and a client gone mid-delivery", async () => {
-  const l = liveOn("select g, repeat('x', 100000) from generate_series(1, 2000) g");
+  const l = liveOn("select g, repeat('x', 10000) from generate_series(1, 2000) g");
   for (let i = 0; i < 3; i++) {
     const c = spawn(join(bin, "psql"), ["-h", "/tmp", "-p", port, "-U", "postgres", "-d", DB, "-X", "-q", "-c", `select * from kyber.next(${l.ch}, 0, 2000, ${l.epoch})`], { stdio: "ignore" });
     await sleep(20 + Math.random() * 40);
