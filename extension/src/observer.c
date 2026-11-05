@@ -32,6 +32,7 @@
 #include "access/skey.h"
 #include "access/xact.h"
 #include "catalog/catalog.h"
+#include "catalog/namespace.h"
 #include "catalog/pg_class.h"
 #include "catalog/pg_namespace.h"
 #include "catalog/pg_proc.h"
@@ -134,6 +135,7 @@ static uint64 generation = 0;
 static MemoryContext cap_cxt = NULL;
 static List *cap_rels = NIL;
 static List *cap_depends = NIL;	/* every relation the plans depended on */
+static List *cap_watches = NIL;	/* catalog entries they depended on: a cache's id, then a hash value, in turn */
 static char *cap_refused = NULL;
 static StringInfo key_buf = NULL;
 
@@ -816,6 +818,52 @@ same_plan(PlanVerdict *v, PlannedStmt *stmt)
 		v->len == stmt->stmt_len;
 }
 
+static void
+note_watch(int cacheid, uint32 hash)
+{
+	cap_watches = lappend_int(cap_watches, cacheid);
+	cap_watches = lappend_int(cap_watches, (int) hash);
+}
+
+/*
+ * The catalog entries a plan depends on that a worker cannot sweep on: other sessions write those
+ * caches all the time, a CREATE TEMP TABLE among them. They are the domains a plan coerces to, and,
+ * for each relation, its name in each schema before its own on the search path, where a new relation
+ * of that name would take its place at the next parse.
+ */
+static void
+note_plan_watches(PlannedStmt *stmt)
+{
+	MemoryContext old = MemoryContextSwitchTo(cap_cxt);
+	List	   *path = fetch_search_path(false);
+	ListCell   *lc;
+
+	foreach(lc, stmt->invalItems)
+	{
+		PlanInvalItem *item = lfirst(lc);
+
+		if (item->cacheId == TYPEOID)
+			note_watch(TYPEOID, item->hashValue);
+	}
+	foreach(lc, stmt->relationOids)
+	{
+		Oid			relid = lfirst_oid(lc);
+		char	   *name = get_rel_name(relid);
+		Oid			own = get_rel_namespace(relid);
+		ListCell   *pc;
+
+		if (name == NULL)
+			continue;
+		foreach(pc, path)
+		{
+			if (lfirst_oid(pc) == own)
+				break;
+			note_watch(RELNAMENSP, GetSysCacheHashValue2(RELNAMENSP, CStringGetDatum(name), ObjectIdGetDatum(lfirst_oid(pc))));
+		}
+	}
+	MemoryContextSwitchTo(old);
+}
+
 /* Refuses a plan that reads something no write changes: searched once for as long as the plan lives. */
 static void
 check_plan(PlannedStmt *stmt)
@@ -848,6 +896,7 @@ check_plan(PlannedStmt *stmt)
 		char	   *why = plan_refusal(stmt);
 		MemoryContextCallback *cb;
 
+		note_plan_watches(stmt);
 		v = hash_search(plan_verdicts, &stmt, HASH_ENTER, &found);
 		v->tree = stmt->planTree;
 		v->tag = stmt->planTree ? nodeTag(stmt->planTree) : T_Invalid;
@@ -916,6 +965,7 @@ kyber_capture_reset(void)
 	capturing = false;
 	cap_rels = NIL;
 	cap_depends = NIL;
+	cap_watches = NIL;
 	cap_refused = NULL;
 	key_buf = NULL;
 	if (cap_cxt)
@@ -1068,6 +1118,16 @@ bool
 kyber_capture_refused(void)
 {
 	return cap_refused != NULL || !capturing;
+}
+
+/* Hands over the catalog entries this capture's plans depend on (note_plan_watches). */
+void
+kyber_capture_watches(void (*add) (int cacheid, uint32 hash))
+{
+	int			i;
+
+	for (i = 0; i + 1 < list_length(cap_watches); i += 2)
+		add(list_nth_int(cap_watches, i), (uint32) list_nth_int(cap_watches, i + 1));
 }
 
 /* Why the capture was refused, as kyber_capture_end's JSON says it, copied before the capture ends. */

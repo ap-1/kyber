@@ -1,0 +1,241 @@
+// Catalog changes under a live query inside the server, with no row written: each must leave the result equal to a fresh run of its statement once sync() says it caught up, and DDL nothing depends on must rerun nothing. Needs kyber preloaded.
+import assert from "node:assert/strict";
+import { after, before, describe, test } from "node:test";
+import { LiveError, Postgres } from "../src/index.ts";
+import { liveModes, Reader, sleep } from "./helpers.ts";
+
+const url = process.env.KYBER_TEST_PG;
+const { modes, skip } = await liveModes(url);
+const name = "kyber_test_catalog";
+// Roles are the cluster's: these names are this file's alone, and go with it.
+const role = (s: string) => `kybercat_${s}`;
+const R = role("r");
+
+/** A table of three rows, whose `n` a test writes to make a query run again without changing its result. */
+const table = (t: string) => `create table ${t} (id int primary key, owner int not null default 1, n int not null default 0); insert into ${t} (id) select generate_series(1, 3); grant select on ${t} to ${R}`;
+
+type Case = {
+  name: string;
+  setup: string;
+  text: string;
+  params?: string[];
+  settings?: Record<string, string>;
+  /** Run by the superuser when not as this file's role. */
+  superuser?: boolean;
+  /** The table a write reaches the query through. */
+  touch?: string;
+  change: string;
+};
+
+/** Runs several statements, split on the semicolons outside dollar quotes. */
+const run = async (on: { unsafe(text: string): PromiseLike<unknown> }, statements: string) => {
+  for (const s of statements.split(/;\s*(?=(?:[^$]|\$(?!\$))*(?:\$\$(?:[^$]|\$(?!\$))*\$\$(?:[^$]|\$(?!\$))*)*$)/)) if (s.trim()) await on.unsafe(s);
+};
+
+const fn = (f: string, body: string) => `create or replace function ${f}(int) returns boolean language plpgsql stable as $$ begin return ${body}; end $$`;
+const sqlfn = (f: string, body: string) => `create or replace function ${f}(int) returns boolean language sql stable as $$ select ${body} $$`;
+const list = (t: string, where = "") => `select id from ${t} ${where} order by id`;
+
+const cases: Case[] = [
+  // Functions: no relation's invalidation speaks for them.
+  { name: "a PL/pgSQL function in the statement replaced", setup: `${table("f1")}; ${fn("f1v", "true")}`, text: list("f1", "where f1v(id)"), change: fn("f1v", "false") },
+  { name: "an inlined SQL function replaced", setup: `${table("f2")}; ${sqlfn("f2v", "true")}`, text: list("f2", "where f2v(id)"), change: sqlfn("f2v", "false") },
+  { name: "a function only a function's simple expression calls replaced", setup: `${table("f3")}; ${fn("f3i", "true")}; ${fn("f3o", "f3i($1)")}`, text: list("f3", "where f3o(id)"), change: fn("f3i", "false") },
+  { name: "an immutable function folded into the plan replaced", setup: `${table("f4")}; create function f4c() returns int language plpgsql immutable as $$ begin return 1; end $$`, text: list("f4", "where id = f4c()"), change: `create or replace function f4c() returns int language plpgsql immutable as $$ begin return 2; end $$` },
+  { name: "a function in a row-level security policy replaced", setup: `${table("f5")}; ${fn("f5v", "true")}; alter table f5 enable row level security; create policy p on f5 to ${R} using (f5v(id))`, text: list("f5"), change: fn("f5v", "false") },
+  { name: "a function in a view's body replaced", setup: `${table("f6")}; ${fn("f6v", "true")}; create view f6w as select id from f6 where f6v(id); grant select on f6w to ${R}`, text: list("f6w"), touch: "f6", change: fn("f6v", "false") },
+  { name: "a function dropped", setup: `${table("f7")}; ${fn("f7v", "true")}`, text: list("f7", "where f7v(id)"), change: `drop function f7v(int)` },
+  { name: "an aggregate's transition function replaced", setup: `${table("f8")}; create function f8s(int, int) returns int language plpgsql immutable as $$ begin return coalesce($1, 0) + $2; end $$; create aggregate f8a(int) (sfunc = f8s, stype = int)`, text: `select f8a(id) as total from f8`, change: `create or replace function f8s(int, int) returns int language plpgsql immutable as $$ begin return coalesce($1, 0) + 10 * $2; end $$` },
+  { name: "execute on a function revoked", setup: `${table("f9")}; ${fn("f9v", "true")}`, text: list("f9", "where f9v(id)"), change: `revoke execute on function f9v(int) from public` },
+  { name: "a function made security definer", setup: `${table("f10")}; create function f10w() returns text language sql stable as $$ select current_user::text $$`, text: `select f10w() as who, id from f10 order by id`, change: `alter function f10w() security definer` },
+  { name: "a new overload a fresh parse prefers", setup: `${table("f11")}; create function f11o(bigint) returns text language sql immutable as $$ select 'big' $$`, text: `select f11o(id) as which, id from f11 order by id`, change: `create function f11o(int) returns text language sql immutable as $$ select 'int' $$` },
+  // What a parse chose, and what the plan cache keeps.
+  { name: "a new operator a fresh parse prefers", setup: `${table("o1")}; create function o1f(bigint, int) returns text language sql immutable as $$ select 'big' $$; create function o1g(int, int) returns text language sql immutable as $$ select 'int' $$; create operator ### (function = o1f, leftarg = bigint, rightarg = int)`, text: `select id ### 1 as which, id from o1 order by id`, change: `create operator ### (function = o1g, leftarg = int, rightarg = int)` },
+  { name: "a cast given another function", setup: `${table("c1")}; create type c1w as (x int); create function c1a(c1w) returns text language sql immutable as $$ select 'a' $$; create function c1b(c1w) returns text language sql immutable as $$ select 'b' $$; create cast (c1w as text) with function c1a(c1w)`, text: `select row(id)::c1w::text as v, id from c1 order by id`, change: `drop cast (c1w as text); create cast (c1w as text) with function c1b(c1w)` },
+  { name: "an enum label renamed", setup: `${table("e1")}; create type e1m as enum ('ok', 'bad'); alter table e1 add column m e1m not null default 'ok'`, text: `select id, m from e1 order by id`, change: `alter type e1m rename value 'ok' to 'fine'` },
+  { name: "a constraint added to a domain the statement coerces to", setup: `${table("d1")}; create domain d1d as int`, text: `select id::d1d as d from d1 order by id`, change: `alter domain d1d add constraint big check (value > 100)` },
+  { name: "a constraint added to a domain a parameter has", setup: `${table("d2")}; create domain d2d as int`, text: `select id from d2 where $1::d2d is not null order by id`, params: ["5"], change: `alter domain d2d add constraint big check (value > 100)` },
+  { name: "a text search configuration remapped", setup: `${table("t1")}; create text search configuration t1c (copy = simple)`, text: `select id, to_tsvector('t1c', 'the running dogs')::text as v from t1 order by id`, change: `alter text search configuration t1c alter mapping for asciiword with english_stem` },
+  // Schemas and the search path.
+  { name: "usage on a schema revoked", setup: `create schema n1; grant usage on schema n1 to ${R}; ${table("n1.t")}`, text: list("n1.t"), touch: "n1.t", change: `revoke usage on schema n1 from ${R}` },
+  { name: "a new table earlier on the search path", setup: `create schema n2a; create schema n2b; grant usage on schema n2a, n2b to ${R}; ${table("n2b.t")}`, settings: { search_path: "n2a, n2b" }, text: list("t"), touch: "n2b.t", change: `create table n2a.t (id int primary key); insert into n2a.t values (40); grant select on n2a.t to ${R}` },
+  { name: "a new view earlier on the search path than a view", setup: `create schema n3a; create schema n3b; grant usage on schema n3a, n3b to ${R}; ${table("n3b.t")}; create view n3b.v as select id from n3b.t; grant select on n3b.v to ${R}`, settings: { search_path: "n3a, n3b" }, text: list("v"), touch: "n3b.t", change: `create view n3a.v as select 40 as id; grant select on n3a.v to ${R}` },
+  { name: "a table renamed into place earlier on the search path", setup: `create schema n4a; create schema n4b; grant usage on schema n4a, n4b to ${R}; ${table("n4b.t")}; create table n4a.other (id int primary key); insert into n4a.other values (40); grant select on n4a.other to ${R}`, settings: { search_path: "n4a, n4b" }, text: list("t"), touch: "n4b.t", change: `alter table n4a.other rename to t` },
+  { name: "a schema on the search path renamed", setup: `create schema n5; grant usage on schema n5 to ${R}; ${table("n5.t")}`, settings: { search_path: "n5" }, text: list("t"), touch: "n5.t", change: `alter schema n5 rename to n5renamed` },
+  // Roles.
+  { name: "a role's membership revoked", setup: `${table("r1")}; grant ${role("g1")} to ${R}; grant select on r1 to ${role("g1")}; revoke select on r1 from ${R}`, text: list("r1"), change: `revoke ${role("g1")} from ${R}` },
+  { name: "a membership revoked further up a chain", setup: `${table("r2")}; grant ${role("g2m")} to ${R}; grant ${role("g2")} to ${role("g2m")}; grant select on r2 to ${role("g2")}; revoke select on r2 from ${R}`, text: list("r2"), change: `revoke ${role("g2")} from ${role("g2m")}` },
+  { name: "a membership a policy asks about granted", setup: `${table("r3")}; alter table r3 enable row level security; create policy p on r3 to ${R} using (pg_has_role(current_user, '${role("g3")}', 'member'))`, text: list("r3"), change: `grant ${role("g3")} to ${R}` },
+  { name: "BYPASSRLS given", setup: `${table("r4")}; alter table r4 enable row level security; create policy p on r4 to ${R} using (false)`, text: list("r4"), change: `alter role ${R} bypassrls` },
+  { name: "BYPASSRLS taken away", setup: `alter role ${R} bypassrls; ${table("r5")}; alter table r5 enable row level security; create policy p on r5 to ${R} using (false)`, text: list("r5"), change: `alter role ${R} nobypassrls` },
+  { name: "SUPERUSER given", setup: `alter role ${R} nobypassrls; ${table("r6")}; alter table r6 enable row level security; create policy p on r6 to ${R} using (false)`, text: list("r6"), change: `alter role ${R} superuser` },
+  { name: "BYPASSRLS given to a view's owner", setup: `alter role ${R} nosuperuser; ${table("r7")}; grant select on r7 to ${role("v7")}; alter table r7 enable row level security; create policy p on r7 to ${role("v7")} using (false); create view r7w as select id from r7; alter view r7w owner to ${role("v7")}; grant select on r7w to ${R}`, text: list("r7w"), touch: "r7", change: `alter role ${role("v7")} bypassrls` },
+  { name: "the database's owner changed", setup: `${table("r8")}; alter database ${name} owner to ${R}; revoke select on r8 from ${R}; grant select on r8 to pg_database_owner`, text: list("r8"), change: `alter database ${name} owner to postgres` },
+  // Relations, which decoding reaches through their own invalidation.
+  { name: "select on a table revoked", setup: table("a1"), text: list("a1"), change: `revoke select on a1 from ${R}` },
+  { name: "select on a column revoked", setup: `${table("a2")}; alter table a2 add column s int; revoke select on a2 from ${R}; grant select (id, s, n) on a2 to ${R}`, text: `select id, s from a2 order by id`, change: `revoke select (s) on a2 from ${R}` },
+  { name: "row-level security enabled", setup: table("a3"), text: list("a3"), change: `alter table a3 enable row level security` },
+  { name: "row-level security forced on the owner", setup: `${table("a4")}; alter table a4 owner to ${R}; alter table a4 enable row level security`, text: list("a4"), change: `alter table a4 force row level security` },
+  { name: "row-level security disabled", setup: `${table("a5")}; alter table a5 enable row level security`, text: list("a5"), change: `alter table a5 disable row level security` },
+  { name: "a policy created", setup: `${table("a6")}; alter table a6 enable row level security`, text: list("a6"), change: `create policy p on a6 to ${R} using (id < 3)` },
+  { name: "a policy altered", setup: `${table("a7")}; alter table a7 enable row level security; create policy p on a7 to ${R} using (id < 3)`, text: list("a7"), change: `alter policy p on a7 using (id = 1)` },
+  { name: "a policy dropped", setup: `${table("a8")}; alter table a8 enable row level security; create policy p on a8 to ${R} using (id < 3)`, text: list("a8"), change: `drop policy p on a8` },
+  { name: "a view replaced", setup: `${table("a9")}; create view a9w as select id from a9; grant select on a9w to ${R}`, text: list("a9w"), touch: "a9", change: `create or replace view a9w as select id from a9 where id = 1` },
+  { name: "a view made security invoker", setup: `${table("a10")}; alter table a10 enable row level security; create policy p on a10 to ${R} using (id = 1); create view a10w as select id from a10; grant select on a10w to ${R}`, text: list("a10w"), touch: "a10", superuser: false, change: `alter view a10w set (security_invoker = true)` },
+  { name: "a partition attached", setup: `create table a11 (id int, n int not null default 0, primary key (id)) partition by range (id); create table a11a partition of a11 for values from (0) to (10); create table a11b (id int primary key, n int not null default 0); insert into a11a (id) values (1); insert into a11b (id) values (20); grant select on a11 to ${R}`, text: list("a11"), touch: "a11", change: `alter table a11 attach partition a11b for values from (10) to (30)` },
+  { name: "a partition detached", setup: `create table a12 (id int, n int not null default 0, primary key (id)) partition by range (id); create table a12a partition of a12 for values from (0) to (10); create table a12b partition of a12 for values from (10) to (30); insert into a12 (id) values (1), (20); grant select on a12 to ${R}`, text: list("a12"), touch: "a12", change: `alter table a12 detach partition a12b` },
+  { name: "a child inheriting added", setup: `${table("a13")}; create table a13c (id int not null, owner int not null default 1, n int not null default 0); insert into a13c (id) values (40); grant select on a13c to ${R}`, text: list("a13"), change: `alter table a13c inherit a13` },
+  { name: "a child inheriting removed", setup: `${table("a14")}; create table a14c () inherits (a14); insert into a14c (id) values (40); grant select on a14c to ${R}`, text: list("a14"), change: `alter table a14c no inherit a14` },
+  { name: "a table renamed", setup: table("a15"), text: list("a15"), change: `alter table a15 rename to a15renamed` },
+  { name: "a table moved to another schema", setup: `create schema a16s; ${table("a16")}`, text: list("a16"), change: `alter table a16 set schema a16s` },
+  { name: "a column added with a default", setup: table("a17"), text: `select * from a17 order by id`, change: `alter table a17 add column extra int default 7` },
+  { name: "a column dropped", setup: `${table("a18")}; alter table a18 add column gone int`, text: `select * from a18 order by id`, change: `alter table a18 drop column gone` },
+];
+
+describe("catalog changes under a live query", { skip: skip || (!modes.includes("server") ? "kyber is not preloaded on the test server" : false) }, () => {
+  const db = url ? Object.assign(new URL(url), { pathname: `/${name}` }).href : "";
+  const admin = new Postgres(url!, { max: 1 });
+  const sql = new Postgres(db, { max: 6, live: { mode: "server" } });
+  const roles = ["r", "g1", "g2", "g2m", "g3", "v7", "app", "gone"].map(role);
+  const server = async () => JSON.parse(((await sql.unsafe<{ s: string }[]>("select kyber.server() as s")) as [{ s: string }])[0].s) as { reruns: number };
+  // The database's worker holds a logical slot, which keeps DROP DATABASE out even WITH (FORCE).
+  const drop = async () => {
+    await admin.unsafe(`select pg_terminate_backend(pid) from pg_stat_activity where datname = '${name}' and backend_type = 'kyber worker'`);
+    for (let i = 0; i < 100 && (await admin.unsafe(`select 1 from pg_replication_slots where database = '${name}' and active`)).length > 0; i++) await sleep(50);
+    await admin.unsafe(`drop database if exists ${name} with (force)`);
+    for (const r of roles) await admin.unsafe(`drop role if exists ${r}`);
+  };
+  before(async () => {
+    await drop();
+    await admin.unsafe(`create database ${name}`);
+    for (const r of roles) await admin.unsafe(`create role ${r} login`);
+    await sql.unsafe("create extension kyber");
+    await sql.unsafe("create table keep (id int primary key)");
+    // A worker that has read nothing yet: every case below finds it idle.
+    await (await sql.unsafe("select id from keep order by id").watch()).sync();
+  });
+  after(async () => {
+    try {
+      await sql.end();
+      await drop();
+    } finally {
+      await admin.end();
+    }
+  });
+
+  const fresh = async (c: Case) => {
+    try {
+      return await sql.transaction(async (tx) => {
+        for (const [k, v] of Object.entries(c.settings ?? {})) await tx.unsafe("select set_config($1, $2, true)", [k, v]);
+        if (!c.superuser) await tx.unsafe(`set local role ${R}`);
+        return await tx.unsafe<Record<string, unknown>[]>(c.text, c.params ?? []);
+      });
+    } catch (e) {
+      return { failed: true, code: (e as { code?: string }).code };
+    }
+  };
+
+  for (const c of cases) {
+    test(c.name, async () => {
+      await run(sql, c.setup);
+      const live = await sql.unsafe<Record<string, unknown>[]>(c.text, c.params ?? []).watch({ as: { ...(c.superuser ? {} : { role: R }), settings: c.settings ?? {} } });
+      try {
+        await live.sync();
+        // Two runs more, so that the query runs on a plan kept across its reruns.
+        const touch = c.touch ?? c.text.match(/from (\S+)/)![1];
+        for (let i = 0; i < 2; i++) {
+          await sql.unsafe(`update ${touch} set n = n + 1 where id = 1`);
+          await live.sync();
+        }
+        const before = await fresh(c);
+        assert.ok(Array.isArray(before), `the statement must run before the change: ${JSON.stringify(before)}`);
+        assert.deepEqual(live.data, before);
+        await sql.transaction((tx) => run(tx, c.change));
+        const after = await fresh(c);
+        assert.notDeepEqual(after, before, "the change must change a fresh run, or this case proves nothing");
+        if (Array.isArray(after)) {
+          await live.sync();
+          assert.deepEqual(live.data, after);
+        } else await assert.rejects(live.sync(), (e) => e instanceof LiveError);
+      } finally {
+        await live.close();
+      }
+    });
+  }
+
+  test("a subscriber that can no longer subscribe as its role stops getting rows, and another that can keeps them", async () => {
+    const app = new Postgres(Object.assign(new URL(db), { username: role("app") }).href, { max: 2, live: { mode: "server" } });
+    try {
+      await run(sql, `alter role ${R} nosuperuser nobypassrls; grant ${R} to ${role("app")}; ${table("s1")}`);
+      const text = list("s1");
+      const lost = new Reader(await app.unsafe<{ id: number }[]>(text).watch({ as: { role: R } }));
+      const kept = await sql.unsafe<{ id: number }[]>(text).watch({ as: { role: R } });
+      await lost.next();
+      await kept.sync();
+      await sql.unsafe(`revoke ${R} from ${role("app")}`);
+      await assert.rejects(lost.next(), (e) => e instanceof LiveError && /permission to subscribe as role/.test(e.message));
+      // The query goes on for the subscriber that may still have it.
+      await sql.unsafe(`insert into s1 (id) values (4)`);
+      await kept.sync();
+      assert.deepEqual(kept.data.map((r) => r.id), [1, 2, 3, 4]);
+      assert.equal(lost.drain().length, 0);
+      await kept.close();
+    } finally {
+      await app.end();
+    }
+  });
+
+  test("a role dropped under the live query that runs as it ends it", async () => {
+    await run(sql, `${table("g1")}; grant select on g1 to public`);
+    const live = new Reader(await sql.unsafe<{ id: number }[]>(list("g1")).watch({ as: { role: role("gone") } }));
+    await live.next();
+    await sql.unsafe(`drop role ${role("gone")}`);
+    await assert.rejects(live.next(), (e) => e instanceof LiveError);
+    await admin.unsafe(`create role ${role("gone")} login`);
+  });
+
+  test("with no write and no sync, a role changed from another database reaches the query within a bounded time", async () => {
+    await run(sql, `alter role ${R} nosuperuser nobypassrls; ${table("b1")}; alter table b1 enable row level security; create policy p on b1 to ${R} using (false)`);
+    const live = new Reader(await sql.unsafe<{ id: number }[]>(list("b1")).watch({ as: { role: R } }));
+    assert.deepEqual((await live.next()).value, []);
+    await sleep(300); // an idle worker
+    const started = Date.now();
+    await admin.unsafe(`alter role ${R} bypassrls`); // from the database `admin` is in
+    assert.deepEqual((await live.next(2000)).value.map((r) => r.id), [1, 2, 3]);
+    const took = Date.now() - started;
+    assert.ok(took < 2000, `${took} ms`);
+    await admin.unsafe(`alter role ${R} nobypassrls`);
+    assert.deepEqual((await live.next(2000)).value, []);
+  });
+
+  test("DDL no query depends on reruns nothing", async () => {
+    await run(sql, `${table("q1")}; create index on q1 (owner)`);
+    const live = await sql.unsafe<{ id: number }[]>(list("q1", "where owner = 1")).watch();
+    await live.sync();
+    // The temporary schema of a connection's first temporary table is a schema like any other; later ones are not.
+    await sql.transaction(async (tx) => tx.unsafe("create temp table warm (id int) on commit drop"));
+    await live.sync();
+    const before = (await server()).reruns;
+    const statements = [
+      "create temp table q2t (id int primary key, t text) on commit drop",
+      "create table q2 (id int primary key, t text); create index on q2 (t); analyze q2",
+      "alter table q2 add column more int; comment on table q2 is 'q'",
+      "create view q2v as select id from q2; drop view q2v",
+      "create type q2e as (a int); drop type q2e",
+      "drop table q2",
+      "analyze q1",
+      "vacuum q1",
+      `alter default privileges grant select on tables to ${R}`,
+    ];
+    for (let round = 0; round < 3; round++)
+      for (const s of statements) {
+        if (s.startsWith("vacuum")) await sql.unsafe(s);
+        else await sql.transaction((tx) => run(tx, s));
+      }
+    await live.sync();
+    await sleep(300);
+    assert.equal((await server()).reruns - before, 0, "unrelated DDL ran the query again");
+    await sql.unsafe(`alter default privileges revoke select on tables from ${R}`);
+    await live.close();
+  });
+});

@@ -44,6 +44,7 @@
 #include "access/xlogutils.h"
 #include "access/transam.h"
 #include "catalog/pg_authid.h"
+#include "catalog/pg_database.h"
 #include "catalog/pg_type.h"
 #include "common/hashfn.h"
 #include "executor/spi.h"
@@ -67,6 +68,7 @@
 #include "storage/lwlock.h"
 #include "storage/proc.h"
 #include "storage/shmem.h"
+#include "storage/sinval.h"
 #include "storage/spin.h"
 #include "tcop/tcopprot.h"
 #include "tcop/utility.h"
@@ -778,6 +780,7 @@ typedef struct LiveQuery
 	int			nptypes;
 	Oid		   *ptypes;
 	struct KeptPlan *kept;
+	bool		recheck;		/* a role changed: its subscribers are checked again before it runs */
 } LiveQuery;
 
 /*
@@ -854,27 +857,123 @@ static HTAB *kept_plans = NULL;
  */
 static uint64 invalidations = 1;
 
+/*
+ * A result can follow a catalog no relation's cache invalidation speaks for: a function's body, a
+ * role's membership. A message on one of these makes every query run again, since no read set says
+ * which of them a query reached: a PL/pgSQL body calls functions no plan names. They are DDL, so
+ * rare, and a transaction of them is one sweep. The relation's own DDL needs none of this: its
+ * invalidation reaches the queries that depend on it through decoding (decoder.c).
+ *
+ * The caches that CREATE TEMP TABLE and the like write on every run (pg_type, pg_class) are not
+ * among them: those are watched by value, for what a run said it depends on (catalog_watches).
+ */
+static const int catalog_caches[] = {
+	PROCOID, AGGFNOID, LANGOID,			/* a function's body, its grants, a new overload */
+	NAMESPACEOID,						/* a schema's grants, or a new one on a search path */
+	OPEROID, AMOPOPID, AMPROCNUM, CASTSOURCETARGET, COLLOID, RANGETYPE,	/* how a statement parses, what its operators do */
+	ENUMOID,							/* a label's text */
+	TSCONFIGOID, TSCONFIGMAP, TSDICTOID, TSPARSEROID, TSTEMPLATEOID,	/* what text search returns */
+};
+static const int role_caches[] = {AUTHOID, AUTHMEMROLEMEM};
+static const int watched_caches[] = {TYPEOID, RELNAMENSP};
+static const int plan_caches[] = {FOREIGNSERVEROID, FOREIGNDATAWRAPPEROID};
+
+/* Which of these this process has heard of, for the next pass. */
+static bool catalog_changed = false;
+static bool roles_changed = false;
+static bool database_changed = false;
+
+/* The position in the queue of messages other sessions sent, at the last message handled. */
+static uint64 messages_seen = 0;
+static uint32 database_hash = 0;
+static Oid	database_owner = InvalidOid;
+
+/* What a run said it depends on, by cache and hash value, kept while the worker lives: one nobody depends on any more costs at most a sweep. */
+static HTAB *catalog_watches = NULL;
+
+static inline uint64
+watch_key(int cacheid, uint32 hash)
+{
+	return ((uint64) (uint32) cacheid << 32) | hash;
+}
+
+static void
+add_catalog_watch(int cacheid, uint32 hash)
+{
+	uint64		key = watch_key(cacheid, hash);
+
+	(void) hash_search(catalog_watches, &key, HASH_ENTER, NULL);
+}
+
 static void
 count_relcache_invalidation(Datum arg, Oid relid)
 {
 	invalidations++;
 }
 
+/*
+ * Decoding replays each message again as it replays the DDL's transaction, from the commit record,
+ * which can be before the commit is visible. Only the queue's say anything here: a backend sends them
+ * after its commit is visible and before it reports the commit, so a snapshot taken after one shows
+ * the change, and a client that has seen the commit finds it here. A message from the queue moves
+ * the counter; a replayed one does not, so it is ignored, unless a message of another cache moved it
+ * since, which costs at most a sweep.
+ */
 static void
-count_syscache_invalidation(Datum arg, int cacheid, uint32 hashvalue)
+catalog_invalidation(Datum arg, int cacheid, uint32 hashvalue)
 {
+	bool		queued = SharedInvalidMessageCounter != messages_seen;
+	int			i;
+
 	invalidations++;
+	if (!queued)
+		return;
+	messages_seen = SharedInvalidMessageCounter;
+	/* Hash value 0: the queue overflowed, and every cache was reset. */
+	if (hashvalue == 0)
+	{
+		catalog_changed = roles_changed = true;
+		return;
+	}
+	if (cacheid == DATABASEOID)
+	{
+		if (hashvalue == database_hash)
+			database_changed = true;
+		return;
+	}
+	for (i = 0; i < lengthof(role_caches); i++)
+		if (cacheid == role_caches[i])
+			roles_changed = true;
+	for (i = 0; i < lengthof(catalog_caches); i++)
+		if (cacheid == catalog_caches[i])
+			catalog_changed = true;
+	for (i = 0; i < lengthof(watched_caches); i++)
+		if (cacheid == watched_caches[i])
+		{
+			uint64		key = watch_key(cacheid, hashvalue);
+
+			if (hash_search(catalog_watches, &key, HASH_FIND, NULL) != NULL)
+				catalog_changed = true;
+		}
 }
 
 static void
 count_invalidations(void)
 {
-	static const int caches[] = {PROCOID, TYPEOID, NAMESPACEOID, OPEROID, AMOPOPID, FOREIGNSERVEROID, FOREIGNDATAWRAPPEROID};
 	int			i;
 
 	CacheRegisterRelcacheCallback(count_relcache_invalidation, (Datum) 0);
-	for (i = 0; i < lengthof(caches); i++)
-		CacheRegisterSyscacheCallback(caches[i], count_syscache_invalidation, (Datum) 0);
+	for (i = 0; i < lengthof(catalog_caches); i++)
+		CacheRegisterSyscacheCallback(catalog_caches[i], catalog_invalidation, (Datum) 0);
+	for (i = 0; i < lengthof(role_caches); i++)
+		CacheRegisterSyscacheCallback(role_caches[i], catalog_invalidation, (Datum) 0);
+	for (i = 0; i < lengthof(watched_caches); i++)
+		CacheRegisterSyscacheCallback(watched_caches[i], catalog_invalidation, (Datum) 0);
+	for (i = 0; i < lengthof(plan_caches); i++)
+		CacheRegisterSyscacheCallback(plan_caches[i], catalog_invalidation, (Datum) 0);
+	/* A database's owner is a member of pg_database_owner. Vacuum writes the row too, so its owner is compared. */
+	CacheRegisterSyscacheCallback(DATABASEOID, catalog_invalidation, (Datum) 0);
+	database_hash = GetSysCacheHashValue1(DATABASEOID, ObjectIdGetDatum(MyDatabaseId));
 }
 
 /*
@@ -1720,6 +1819,9 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 				ereport(ERROR, (errmsg("the query takes %d parameters, and %d were given", vp.n, q->nparams)));
 			types = vp.types;
 			ntypes = vp.n;
+			/* A parameter's domain is checked as its value is read, which no plan names. */
+			for (i = 0; i < ntypes; i++)
+				add_catalog_watch(TYPEOID, GetSysCacheHashValue1(TYPEOID, ObjectIdGetDatum(types[i])));
 		}
 		{
 			ParamListInfo params = makeParamList(Max(ntypes, 1));
@@ -1767,6 +1869,7 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 
 			initStringInfo(&capture);
 			initStringInfo(&json);
+			kyber_capture_watches(add_catalog_watch);
 			kyber_capture_end(&capture, &json);
 			kyber_capture_reset();
 			if (refused)
@@ -2215,6 +2318,41 @@ has_fresh(LiveQuery *q)
 }
 
 /*
+ * A role changed. A subscriber keeps a live query only while it could still subscribe as the query's
+ * role: one that no longer can gets the reason, once, and nothing more. Returns false when none is left.
+ */
+static bool
+recheck_subscribers(LiveQuery *q)
+{
+	bool		exists = SearchSysCacheExists1(AUTHOID, ObjectIdGetDatum(q->role));
+	List	   *revoked = NIL;
+	ListCell   *lc;
+	StringInfoData body;
+
+	foreach(lc, q->members)
+	{
+		Sub		   *s = lfirst(lc);
+
+		if (!exists || !is_member_of_role(s->owner, q->role))
+			revoked = lappend(revoked, s);
+	}
+	if (revoked == NIL)
+		return true;
+	initStringInfo(&body);
+	appendStringInfoString(&body, "{\"error\":");
+	escape_json(&body, exists ? psprintf("permission to subscribe as role \"%s\" denied", GetUserNameFromId(q->role, false)) : "the role this live query runs as no longer exists");
+	appendStringInfoString(&body, ",\"code\":");
+	escape_json(&body, unpack_sql_state(ERRCODE_INSUFFICIENT_PRIVILEGE));
+	foreach(lc, revoked)
+		deliver(lfirst(lc), body.data, NULL);
+	if (list_length(revoked) == list_length(q->members))
+		return false;
+	foreach(lc, revoked)
+		drop_sub(lfirst(lc));
+	return true;
+}
+
+/*
  * Reruns the dirty queries, oldest first and up to the cap, in one REPEATABLE READ transaction,
  * registers what each read, and writes to each of its subscriptions: the whole result to one that
  * has none yet, else the edits, or only the commits it saw when nothing changed.
@@ -2292,6 +2430,17 @@ run_batch(void)
 		q->pending = InvalidXLogRecPtr;
 		txids = q->txids;
 		q->txids = NIL;
+		if (q->recheck)
+		{
+			q->recheck = false;
+			if (!recheck_subscribers(q))
+			{
+				wrote = true;
+				q->dead = true;
+				list_free(txids);
+				continue;
+			}
+		}
 		result = run_one(q, batch, &readset, &error);
 		reruns++;
 		if (result == NULL)
@@ -2384,6 +2533,86 @@ run_batch(void)
 			drop_query(lfirst(lc));
 	list_free(dirty);
 	return ran;
+}
+
+/* Whether this database's owner changed since the worker last looked. */
+static bool
+read_database_owner(void)
+{
+	Oid			owner = database_owner;
+	HeapTuple	tup;
+
+	SetCurrentStatementStartTimestamp();
+	StartTransactionCommand();
+	tup = SearchSysCache1(DATABASEOID, ObjectIdGetDatum(MyDatabaseId));
+	if (HeapTupleIsValid(tup))
+	{
+		owner = ((Form_pg_database) GETSTRUCT(tup))->datdba;
+		ReleaseSysCache(tup);
+	}
+	CommitTransactionCommand();
+	if (owner == database_owner)
+		return false;
+	database_owner = owner;
+	return true;
+}
+
+/*
+ * Takes in the messages other sessions sent; a change no relation's invalidation speaks for makes
+ * every query run again, behind those waiting already. It looks after the WAL is decoded, so that a
+ * client waiting for a position past a commit it has seen waits for these runs too (`pending`).
+ *
+ * The plan cache knows only the functions a plan names, and none of what a plan folded away (an
+ * immutable function's value) or of what a parse chose (a cast): the kept plans go, so that each
+ * result is the one a fresh parse gives.
+ */
+static void
+sweep_catalog_changes(XLogRecPtr decoded)
+{
+	HASH_SEQ_STATUS seq;
+	QueryEntry *qe;
+	PlanBucket *b;
+
+	AcceptInvalidationMessages();
+	messages_seen = SharedInvalidMessageCounter;
+	if (database_changed)
+	{
+		database_changed = false;
+		if (read_database_owner())
+			roles_changed = true;
+	}
+	if (!catalog_changed && !roles_changed)
+		return;
+	hash_seq_init(&seq, kept_plans);
+	while ((b = hash_seq_search(&seq)) != NULL)
+	{
+		ListCell   *lc;
+
+		foreach(lc, b->plans)
+		{
+			KeptPlan   *k = lfirst(lc);
+
+			if (k->plan)
+				SPI_freeplan(k->plan);
+			k->plan = NULL;
+			k->verified = 0;
+		}
+	}
+	hash_seq_init(&seq, queries);
+	while ((qe = hash_seq_search(&seq)) != NULL)
+	{
+		LiveQuery  *q = qe->query;
+
+		if (q->dead)
+			continue;
+		if (roles_changed)
+			q->recheck = true;
+		if (q->dirty)
+			continue;
+		q->pending = decoded;
+		mark_dirty(q);
+	}
+	catalog_changed = roles_changed = false;
 }
 
 /*
@@ -2488,9 +2717,13 @@ kyber_worker_main(Datum arg)
 	keys = hash_create("kyber worker query keys", 256, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
 	ctl.entrysize = sizeof(PlanBucket);
 	kept_plans = hash_create("kyber worker kept plans", 256, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+	ctl.keysize = sizeof(uint64);
+	ctl.entrysize = sizeof(uint64);
+	catalog_watches = hash_create("kyber worker catalog watches", 64, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
 	count_invalidations();
 
 	start_decoding();
+	(void) read_database_owner();
 
 	/*
 	 * A new worker knows no subscription: the requests, channels and results a previous one left
@@ -2538,6 +2771,7 @@ kyber_worker_main(Datum arg)
 		SpinLockRelease(&shared->mutex);
 		if (requests)
 			read_requests();
+		sweep_catalog_changes(decoded);
 		busy = run_batch() || requests || busy;
 		if (TimestampDifferenceExceeds(last_expire, GetCurrentTimestamp(), 1000))
 		{
