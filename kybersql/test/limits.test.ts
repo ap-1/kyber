@@ -219,7 +219,11 @@ describe("a rerun's limits", { skip: server }, () => {
   });
 
   test("a session advisory lock does not outlive its rerun", async () => {
-    assert.deepEqual((await first("select pg_advisory_lock(4242) is not null, id from a where id = 1", { role: "kyber_limits_a" })).rows, [["t", "1"]]);
+    // Called in the statement it is refused, as a function in C that reads what the executor does not; a PL/pgSQL simple expression, which the observer does not see, takes it.
+    assert.match((await first("select pg_advisory_lock(4242) is not null, id from a where id = 1", { role: "kyber_limits_a" })).error ?? "", /pg_advisory_lock\(\), which reads what the executor does not/);
+    await sql.query("create or replace function take_lock() returns boolean language plpgsql as $$ begin return pg_advisory_lock(4242) is not null; end $$");
+    const taken = await first("select take_lock(), id from a where id = 1", { role: "kyber_limits_a" });
+    assert.deepEqual(taken.rows, [["t", "1"]], taken.error);
     await sleep(50);
     assert.deepEqual(await sql.query("select objid from pg_locks where locktype = 'advisory' and objid = 4242"), []);
   });
