@@ -313,7 +313,8 @@ describe("kyber.max_worker_memory", { skip }, () => {
     await heldBelow(limit / 2);
     const before = (await server()).memory;
     // Ten results of 4 MB of text, 40 MB in all, on a worker with a limit of 6 MB.
-    const lives = await Promise.all(Array.from({ length: 10 }, (_, i) => sql.watch<{ id: number }>("select id, pad from wide where id > $1 order by id", [-1 - i])));
+    // OFFSET keeps them off the delta path, whose results hold each row's key and sort values too: these hold a hash a row and nothing else.
+    const lives = await Promise.all(Array.from({ length: 10 }, (_, i) => sql.watch<{ id: number }>("select id, pad from wide where id > $1 order by id offset 0", [-1 - i])));
     for (const live of lives) assert.equal(live.data.length, 2000);
     const held = (await server()).memory - before;
     assert.ok(held < 2 * 1024 * 1024, `ten results hold ${held} bytes`);

@@ -13,7 +13,7 @@ describe("the index by value", { skip }, () => {
   const db = url ? Object.assign(new URL(url), { pathname: `/${name}` }).href : "";
   const admin = new Postgres(url!, { max: 1 });
   const sql = new Postgres(db, { max: 6 });
-  const server = async () => JSON.parse(((await sql.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s) as { reruns: number; checks: number };
+  const server = async () => JSON.parse(((await sql.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s) as { reruns: number; deltas: number; checks: number };
   const drop = async () => {
     await admin.query(`select pg_terminate_backend(pid) from pg_stat_activity where datname = '${name}' and backend_type = 'kyber worker'`);
     for (let i = 0; i < 100 && (await admin.query(`select 1 from pg_replication_slots where database = '${name}' and active`)).length > 0; i++) await sleep(50);
@@ -49,11 +49,13 @@ describe("the index by value", { skip }, () => {
       for (let i = 0; i < 20; i++) await sql.query(shape.write);
       await lives[0]!.sync();
       const quiet = await server();
-      assert.equal(quiet.reruns - before.reruns, 0);
+      // A run or, on the delta path, a change applied to the result held: either is the query answering a commit.
+      assert.equal(quiet.reruns + quiet.deltas - before.reruns - before.deltas, 0);
       assert.ok(quiet.checks - before.checks <= 20, `${quiet.checks - before.checks} read sets checked for 20 writes that reach none`);
       await sql.query(shape.hit);
       await lives[0]!.sync();
-      assert.equal((await server()).reruns - quiet.reruns, 1, "the one query that read the row runs again");
+      const hit = await server();
+      assert.equal(hit.reruns + hit.deltas - quiet.reruns - quiet.deltas, 1, "the one query that read the row runs again, or takes the change");
       await Promise.all(lives.map((l) => l.close()));
     });
   }

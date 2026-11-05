@@ -142,7 +142,8 @@ describe("a rerun's limits", { skip: server }, () => {
   });
 
   test("a rerun never queues behind a migration: its query stays dirty and catches up, and no subscriber's setting lifts the timeout", async () => {
-    const onA = await new Live().subscribe("select id, v from a where id = 3", { settings: ["lock_timeout", "0"] });
+    // OFFSET keeps it off the delta path, which applies a change with no lock on the table: this is about a run, which must wait for one.
+    const onA = await new Live().subscribe("select id, v from a where id = 3 offset 0", { settings: ["lock_timeout", "0"] });
     const onB = await new Live().subscribe("select id, v from b where id = 3");
     assert.ok((await onA.next())?.rows);
     assert.ok((await onB.next())?.rows);

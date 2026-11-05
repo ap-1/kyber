@@ -47,6 +47,8 @@ describe("delivery in shared memory", { skip }, () => {
     await admin.query("alter database kyber_test_delivery set kyber.rerun_timeout = 0");
     // And past kyber.max_result_bytes, 8 MB by default, so that a result can meet delivery's own limits (memory.test.ts covers that one).
     await admin.query("alter database kyber_test_delivery set kyber.max_result_bytes = 0");
+    // And past kyber.max_worker_memory: three hundred statements each with a 100 kB literal hold 30 MB of plans, twice that with the delta path's classifications (memory.test.ts tests the limit).
+    await admin.query("alter database kyber_test_delivery set kyber.max_worker_memory = 0");
     await sql.query("create extension kyber");
     await sql.query("create table things (id int primary key, body text not null)");
     await sql.query("insert into things select g, 'start' from generate_series(1, 1000) g");
