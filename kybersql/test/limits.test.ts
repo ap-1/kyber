@@ -216,6 +216,58 @@ describe("a rerun's limits", { skip: server }, () => {
     await limits({ "kyber.rerun_timeout": "1000" });
   });
 
+  test("a session advisory lock does not outlive its rerun", async () => {
+    assert.deepEqual((await first("select pg_advisory_lock(4242) is not null, id from a where id = 1", { role: "kyber_limits_a" })).rows, [["t", "1"]]);
+    await sleep(50);
+    assert.deepEqual(await sql.unsafe("select objid from pg_locks where locktype = 'advisory' and objid = 4242"), []);
+  });
+
+  test("a statement one subscriber prepares is gone for the next", async () => {
+    await sql.unsafe("create or replace function run(statement text) returns int language plpgsql as $$ begin execute statement; return 1; end $$");
+    assert.ok((await first("select run('prepare left_behind as select 1'), id from a where id = 1", { role: "kyber_limits_a" })).rows);
+    assert.deepEqual((await first("select name, a.id from pg_prepared_statements, a where a.id = 1", { role: "kyber_limits_b" })).rows, []);
+    assert.match((await first("select run('execute left_behind'), id from a where id = 1", { role: "kyber_limits_b" })).error ?? "", /does not exist/);
+  });
+
+  test("the seed one subscriber sets does not reach the next", async () => {
+    await sql.unsafe("create or replace function read_random() returns float8 language plpgsql as $$ begin return random(); end $$");
+    const [, [{ random }]] = (await sql.transaction(async (tx) => [await tx.unsafe("select setseed(0.25)"), await tx.unsafe("select random()")])) as unknown as [unknown, [{ random: number }]];
+    assert.match((await first("select setseed(0.25), id from a where id = 1", { role: "kyber_limits_a" })).error ?? "", /setseed/);
+    const read = await first("select read_random(), id from a where id = 2", { role: "kyber_limits_b" });
+    assert.notEqual(Number(read.rows?.[0]?.[0]), random);
+  });
+
+  test("session_user and is_superuser read the subscriber, not the worker's superuser", async () => {
+    assert.deepEqual((await first("select session_user::text, current_user::text, current_setting('is_superuser'), id from a where id = 1", { role: "kyber_limits_a" })).rows, [["kyber_limits_a", "kyber_limits_a", "off", "1"]]);
+    assert.deepEqual((await first("select current_setting('is_superuser'), session_user::text, id from a where id = 2")).rows, [["on", "postgres", "2"]]);
+    assert.match((await first("select set_config('role', 'kyber_limits_b', false), id from a where id = 3", { role: "kyber_limits_a" })).error ?? "", /role/);
+    assert.match((await first("select set_config('session_authorization', 'postgres', false), id from a where id = 3", { role: "kyber_limits_a" })).error ?? "", /session_authorization/);
+  });
+
+  test("dblink is refused where it is called, so that no connection reaches another subscriber", async () => {
+    if ((await sql.unsafe("select 1 from pg_available_extensions where name = 'dblink'")).length === 0) return;
+    await sql.unsafe("create extension if not exists dblink");
+    await sql.unsafe("create or replace function hidden_dblink() returns text language plpgsql as $$ begin return dblink_connect('left_behind', 'dbname=none'); end $$");
+    assert.match((await first("select dblink_connect('left_behind', 'dbname=none'), id from a where id = 1", { role: "kyber_limits_a" })).error ?? "", /another server/);
+    assert.match((await first("select hidden_dblink(), id from a where id = 1", { role: "kyber_limits_a" })).error ?? "", /another server/);
+  });
+
+  test("a query that takes the worker's replication slot ends the worker, not the server, and the next worker refuses it", async () => {
+    const before = (await admin.unsafe("select pg_postmaster_start_time()::text as t")) as unknown as [{ t: string }];
+    const other = await new Live().subscribe("select id from a where id = 4");
+    assert.ok((await other.next())?.rows);
+    const { worker } = await state();
+    const [{ slot }] = (await sql.unsafe("select slot_name as slot from pg_replication_slots where database = current_database() and active")) as unknown as [{ slot: string }];
+    const statement = `select count(*), id from pg_logical_slot_peek_changes('${slot}', null, null), a where id = 1 group by id`;
+    await new Live().subscribe(statement, { role: "kyber_limits_repl" });
+    for (let i = 0; i < 200 && (await state()).worker === worker; i++) await sleep(50);
+    assert.notEqual((await state()).worker, worker);
+    assert.deepEqual(await admin.unsafe("select pg_postmaster_start_time()::text as t"), before);
+    assert.match((await first(statement, { role: "kyber_limits_repl" })).error ?? "", /refuses/);
+    assert.ok((await first("select id from a where id = 5")).rows, "every other query carries on");
+    await restart();
+  });
+
   test("a query that catches its timeout's error ends the worker, and the next worker refuses it", { timeout: 60_000 }, async () => {
     await sql.unsafe("create function stubborn() returns int language plpgsql as $$ begin loop begin perform pg_sleep(1); exception when query_canceled then null; end; end loop; end $$");
     await limits({ "kyber.rerun_timeout": "100" });

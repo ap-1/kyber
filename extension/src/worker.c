@@ -44,7 +44,10 @@
 #include "access/xlogutils.h"
 #include "access/transam.h"
 #include "catalog/pg_authid.h"
+#include "catalog/pg_language.h"
+#include "catalog/pg_proc.h"
 #include "catalog/pg_type.h"
+#include "commands/prepare.h"
 #include "common/hashfn.h"
 #include "executor/spi.h"
 #include "nodes/params.h"
@@ -64,6 +67,7 @@
 #include "replication/slot.h"
 #include "storage/condition_variable.h"
 #include "storage/ipc.h"
+#include "storage/lock.h"
 #include "storage/latch.h"
 #include "storage/lmgr.h"
 #include "storage/lwlock.h"
@@ -75,6 +79,7 @@
 #include "utils/acl.h"
 #include "utils/array.h"
 #include "utils/builtins.h"
+#include "utils/fmgrprotos.h"
 #include "utils/guc.h"
 #include "utils/hsearch.h"
 #include "utils/inval.h"
@@ -861,6 +866,7 @@ static HTAB *keys = NULL;
  */
 static dlist_head dirty_queue = DLIST_STATIC_INIT(dirty_queue);
 static LogicalDecodingContext *dctx = NULL;
+static ReplicationSlot *worker_slot = NULL;
 static XLogRecPtr confirmed = InvalidXLogRecPtr;
 static uint64 reruns = 0;
 static HTAB *kept_plans = NULL;
@@ -1226,6 +1232,7 @@ start_decoding(void)
 											.segment_close = wal_segment_close),
 								 worker_prepare_write, worker_write, NULL);
 	MemoryContextSwitchTo(old);
+	worker_slot = MyReplicationSlot;
 	XLogBeginRead(dctx->reader, MyReplicationSlot->data.restart_lsn);
 	clear_decoding_flag();
 }
@@ -1759,6 +1766,69 @@ describe_cancel(ErrorData *error)
 		error->message = psprintf("The live query ran past %s (%d ms)", rerun_limit_name, rerun_limit_ms);
 }
 
+/*
+ * What a rerun leaves in this process that rolling its subtransaction back does not undo. The worker is one session shared by every subscriber, so all of it would reach the next subscriber's rerun: session advisory locks, prepared statements (EXECUTE runs one as whoever calls it, and pg_prepared_statements shows its text), and random()'s seed. The settings a query changes, its cursors, its xact-level locks and its LISTEN go with the rollback.
+ *
+ * A function that takes the process's replication slot (pg_logical_slot_peek_changes, for a role with REPLICATION) leaves the worker unable to decode: the worker ends rather than crash, and the next one refuses that query.
+ */
+static void
+reset_session_state(LiveQuery *q)
+{
+	if (MyReplicationSlot != worker_slot)
+	{
+		overran_key = key_hash(q->key, q->keylen);
+		ereport(FATAL, (errmsg("a live query took kyber's replication slot")));
+	}
+	LockReleaseSession(USER_LOCKMETHOD);
+	DropAllPreparedStatements();
+	(void) DirectFunctionCall1(setseed, Float8GetDatum((double) (GetCurrentTimestamp() % 2000000) / 1000000.0 - 1.0));
+}
+
+/*
+ * A rerun runs as the query's role, and its session as that role too: session_user and is_superuser read what they would in the subscriber's own session, not the worker's superuser, whom a policy or a SECURITY DEFINER function that asks would take it for. Under SECURITY_LOCAL_USERID_CHANGE, Postgres refuses to let the query change either, with SET ROLE or SET SESSION AUTHORIZATION.
+ */
+static void
+enter_role(LiveQuery *q, Oid *save_user, int *save_sec)
+{
+	GetUserIdAndSecContext(save_user, save_sec);
+	SetSessionAuthorization(q->role, superuser_arg(q->role));
+	SetUserIdAndSecContext(q->role, *save_sec | SECURITY_LOCAL_USERID_CHANGE);
+}
+
+static void
+leave_role(void)
+{
+	SetSessionAuthorization(GetAuthenticatedUserId(), true);
+}
+
+/*
+ * dblink is refused where it is called, since it runs with no executor to watch it inside a PL/pgSQL expression. A connection it opens outlives the rollback, in the one process every subscriber shares: the next subscriber's dblink('name', …) would run as whoever logged that connection in. And what it reads, no commit here reports.
+ */
+static needs_fmgr_hook_type prev_needs_fmgr_hook = NULL;
+
+static bool
+refuse_dblink(Oid fn)
+{
+	if (rerun_query != NULL)
+	{
+		HeapTuple	tup = SearchSysCache1(PROCOID, ObjectIdGetDatum(fn));
+
+		if (HeapTupleIsValid(tup))
+		{
+			Form_pg_proc p = (Form_pg_proc) GETSTRUCT(tup);
+			bool		isnull = true;
+			Datum		bin = p->prolang == ClanguageId ? SysCacheGetAttr(PROCOID, tup, Anum_pg_proc_probin, &isnull) : (Datum) 0;
+
+			if (!isnull && strstr(TextDatumGetCString(bin), "dblink") != NULL)
+				ereport(ERROR,
+						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						 errmsg("The query calls %s(), which reads another server: no commit here reports its changes, and its connection would reach other subscribers", NameStr(p->proname))));
+			ReleaseSysCache(tup);
+		}
+	}
+	return prev_needs_fmgr_hook ? prev_needs_fmgr_hook(fn) : false;
+}
+
 /* The error is the rerun's own lock_timeout, not one a function raised or a NOWAIT that fails at once. */
 static bool
 met_lock_timeout(ErrorData *error, TimestampTz started)
@@ -1837,8 +1907,7 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 		int			i;
 		StringInfoData json;
 
-		GetUserIdAndSecContext(&save_user, &save_sec);
-		SetUserIdAndSecContext(q->role, save_sec | SECURITY_LOCAL_USERID_CHANGE);
+		enter_role(q, &save_user, &save_sec);
 		for (i = 0; i + 1 < q->nsettings; i += 2)
 			if (q->settings[i] && q->settings[i + 1])
 				(void) set_config_option(q->settings[i], q->settings[i + 1], PGC_USERSET, PGC_S_SESSION, GUC_ACTION_LOCAL, true, ERROR, false);
@@ -2000,11 +2069,13 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 			keep_types(q, ntypes, types);
 			keep_relations(q->kept, plan);
 		}
+		leave_role();
 		SetUserIdAndSecContext(save_user, save_sec);
 		/* Nothing is kept of the subtransaction: its role and settings go with it. */
 		RollbackAndReleaseCurrentSubTransaction();
 		MemoryContextSwitchTo(old);
 		CurrentResourceOwner = owner;
+		reset_session_state(q);
 	}
 	PG_CATCH();
 	{
@@ -2018,9 +2089,11 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 		if ((*error)->sqlerrcode == ERRCODE_QUERY_CANCELED || (*error)->sqlerrcode == ERRCODE_LOCK_NOT_AVAILABLE)
 			*redo = false;
 		kyber_capture_reset();
+		leave_role();
 		RollbackAndReleaseCurrentSubTransaction();
 		MemoryContextSwitchTo(old);
 		CurrentResourceOwner = owner;
+		reset_session_state(q);
 		result = NULL;
 	}
 	PG_END_TRY();
@@ -2729,6 +2802,8 @@ kyber_worker_main(Datum arg)
 	hold_cancel();
 	BackgroundWorkerInitializeConnectionByOid(dboid, InvalidOid, 0);
 	RegisterTimeout(USER_TIMEOUT, rerun_overran);
+	prev_needs_fmgr_hook = needs_fmgr_hook;
+	needs_fmgr_hook = refuse_dblink;
 	my_db = find_db(dboid, NULL);
 	if (my_db == NULL)
 		elog(ERROR, "kyber: no slot for this database's worker");
