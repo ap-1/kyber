@@ -2,8 +2,8 @@
 import assert from "node:assert/strict";
 import { setTimeout as sleep } from "node:timers/promises";
 import { after, before, describe, test } from "node:test";
-import { Postgres } from "../src/index.ts";
-import { liveModes, Reader } from "./helpers.ts";
+import { LiveError, Postgres } from "../src/index.ts";
+import { liveModes } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const { modes, skip } = await liveModes(url);
@@ -13,7 +13,7 @@ describe("queries that differ by parameters or identity", { skip: skip || (modes
   const db = url ? Object.assign(new URL(url), { pathname: "/kyber_test_family" }).href : "";
   const admin = new Postgres(url!, { max: 1 });
   const sql = new Postgres(db, { max: 4, live: { mode: "server" } });
-  const server = async () => JSON.parse(((await sql.unsafe<{ s: string }[]>("select kyber.server() as s")) as [{ s: string }])[0].s) as { queries: number; subscriptions: number; reruns: number; plans: number };
+  const server = async () => JSON.parse(((await sql.unsafe<{ s: string }[]>("select kyber.server() as s")) as [{ s: string }])[0].s) as { queries: number; subscriptions: number; reruns: number; plans: number; families: number; family_queries: number };
   // The database's worker holds a logical slot, which keeps DROP DATABASE out even WITH (FORCE).
   const drop = async () => {
     await admin.unsafe("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_family' and backend_type = 'kyber worker'");
@@ -114,5 +114,192 @@ describe("queries that differ by parameters or identity", { skip: skip || (modes
     } finally {
       await sql.unsafe("alter table notes enable row level security");
     }
+  });
+  // A family's plan is the plan cache's generic one, which it reaches after five custom plans and a generic one.
+  const warm = async (lives: { sync(): Promise<void> }[], write: string) => {
+    for (let i = 0; i < 8; i++) {
+      await sql.unsafe(write);
+      await Promise.all(lives.map((l) => l.sync()));
+    }
+  };
+  /** Runs one write, and how many families ran and how many queries they and the rest ran for it. */
+  const counted = async (lives: { sync(): Promise<void> }[], write: string) => {
+    const before = await server();
+    await sql.unsafe(write);
+    await Promise.all(lives.map((l) => l.sync()));
+    const now = await server();
+    return { families: now.families - before.families, queries: now.family_queries - before.family_queries, reruns: now.reruns - before.reruns };
+  };
+  const fresh = async (text: string, params: unknown[]) => JSON.stringify(await sql.unsafe(text, params as never));
+
+  describe("a family", () => {
+    before(async () => {
+      await sql.unsafe("create table rows_f (id int primary key, owner int not null, rank int not null, body text not null)");
+      await sql.unsafe("create index on rows_f (owner)");
+      await sql.unsafe("insert into rows_f select g, g % 40, 1000 - g, 'row ' || g from generate_series(1, 2000) g");
+      await sql.unsafe("analyze rows_f");
+    });
+
+    test("one write that reaches queries on one statement runs them as one family, each with its own rows, order and limit", async () => {
+      const text = "select id, rank from rows_f where owner = $1 order by rank desc, id limit $2";
+      const args = [[1, 3], [2, 1], [3, 5], [4, 2], [5, 4], [6, 50]];
+      const lives = await Promise.all(args.map((a) => sql.unsafe<{ id: number; rank: number }[]>(text, a as never).watch({ key: (r) => r.id })));
+      const write = `update rows_f set body = body || '.', rank = rank + 1 where owner between 1 and 6`;
+      await warm(lives, write);
+      const { families, queries, reruns } = await counted(lives, write);
+      assert.equal(families, 1);
+      assert.equal(queries, 6);
+      assert.equal(reruns, 6);
+      for (let i = 0; i < args.length; i++) assert.equal(JSON.stringify(lives[i]!.data), await fresh(text, args[i]!), `query ${i}`);
+      await Promise.all(lives.map((l) => l.close()));
+    });
+
+    test("each query's reads are its own: after a family, a write reruns only the query it reaches", async () => {
+      const text = "select id, body from rows_f where owner = $1 order by id";
+      const lives = await Promise.all([11, 12, 13, 14].map((o) => sql.unsafe<{ id: number; body: string }[]>(text, [o]).watch({ key: (r) => r.id })));
+      const write = "update rows_f set body = body || '.' where owner between 11 and 14";
+      await warm(lives, write);
+      assert.equal((await counted(lives, write)).queries, 4);
+      // By the row a scan returned, and by the range it covered.
+      for (const [i, owner] of [11, 12, 13, 14].entries()) {
+        assert.equal((await counted(lives, `update rows_f set body = 'a' where id = (select min(id) from rows_f where owner = ${owner})`)).reruns, 1);
+        assert.equal((await counted(lives, `insert into rows_f values (${100001 + i}, ${owner}, 0, 'new')`)).reruns, 1);
+        assert.ok(lives[i]!.data.some((r) => r.id === 100001 + i));
+      }
+      await Promise.all(lives.map((l) => l.close()));
+    });
+
+    test("a scan with the keys the last query's had records them for this query too", async () => {
+      const text = "select id from rows_f where owner = $1 and id >= $2 order by id";
+      // The index on owner bounds both, with one key: only a range the second query recorded can place a new row for it.
+      const lives = await Promise.all([1, 2].map((from) => sql.unsafe<{ id: number }[]>(text, [21, from]).watch({ key: (r) => r.id })));
+      await warm(lives, "update rows_f set body = body || '.' where owner = 21");
+      const { queries } = await counted(lives, "update rows_f set body = body || '.' where owner = 21");
+      assert.equal(queries, 2);
+      await sql.unsafe("insert into rows_f values (200001, 21, 0, 'for both')");
+      await Promise.all(lives.map((l) => l.sync()));
+      for (const l of lives) assert.ok(l.data.some((r) => r.id === 200001));
+      await Promise.all(lives.map((l) => l.close()));
+    });
+
+    test("identities on one plan run as a family, each seeing what its policy lets it", async () => {
+      const lives = await Promise.all([0, 1, 2, 3, 4].map((u) => watchAs(u)));
+      await warm(lives, "update notes set body = body || '.' where id <= 10");
+      const { queries } = await counted(lives, "update notes set body = body || '.' where id <= 10");
+      assert.equal(queries, 5);
+      lives.forEach((l, u) => assert.deepEqual(owners(l.data), [u]));
+      await Promise.all(lives.map((l) => l.close()));
+    });
+
+    test("a query that fails fails alone, with its reason, and the others go on", async () => {
+      await sql.unsafe("create table ratio (id int primary key, owner int not null, n int not null)");
+      await sql.unsafe("create index on ratio (owner)");
+      await sql.unsafe("insert into ratio select g, g % 6, 1 from generate_series(1, 600) g");
+      await sql.unsafe("analyze ratio");
+      const text = "select id, 100 / n as r from ratio where owner = $1 order by id";
+      const lives = await Promise.all([1, 2, 3, 4].map((o) => sql.unsafe<{ id: number; r: number }[]>(text, [o]).watch({ key: (r) => r.id })));
+      await warm(lives, "update ratio set id = id where owner between 1 and 4");
+      const before = await server();
+      await sql.unsafe("update ratio set n = case when owner = 3 then 0 else 2 end where owner between 1 and 4");
+      await assert.rejects(lives[2]!.sync(), (e) => e instanceof LiveError && /division by zero/.test(e.message));
+      for (const i of [0, 1, 3]) await lives[i]!.sync();
+      const now = await server();
+      assert.ok(now.family_queries - before.family_queries >= 1, "the write ran a family");
+      assert.equal(now.queries, before.queries - 1);
+      for (const i of [0, 1, 3]) assert.ok(lives[i]!.data.every((r) => r.r === 50));
+      await Promise.all([0, 1, 3].map((i) => lives[i]!.close()));
+    });
+
+    test("kyber.max_result_rows holds per query: the one past it ends, saying so", async () => {
+      const capped = new Postgres(db, { max: 2, live: { mode: "server" }, connection: { "kyber.max_result_rows": "60" } });
+      try {
+        await sql.unsafe("create table limited (id int primary key, owner int not null)");
+        await sql.unsafe("create index on limited (owner)");
+        await sql.unsafe("insert into limited select g, g % 4 from generate_series(1, 200) g");
+        await sql.unsafe("analyze limited");
+        const text = "select id from limited where owner = $1 order by id";
+        const lives = await Promise.all([1, 2, 3].map((o) => capped.unsafe<{ id: number }[]>(text, [o]).watch({ key: (r) => r.id })));
+        await warm(lives, "update limited set owner = owner where owner in (1, 2, 3)");
+        // One commit that reaches all three, so that they run as one family.
+        await sql.unsafe("with touched as (update limited set owner = owner where owner in (1, 3)) insert into limited select g, 2 from generate_series(1001, 1020) g");
+        await assert.rejects(lives[1]!.sync(), (e) => e instanceof LiveError && /max_result_rows/.test(e.message));
+        await lives[0]!.sync();
+        await lives[2]!.sync();
+        assert.equal(lives[0]!.data.length, 50);
+        await Promise.all([lives[0]!.close(), lives[2]!.close()]);
+      } finally {
+        await capped.end();
+      }
+    });
+
+    test("a function that could change the session keeps every query's run to itself: no identity sees what another's left", async () => {
+      // STABLE, so it passes for harmless, and PL/pgSQL may still call set_config: only a rollback undoes it.
+      await sql.unsafe(`create function leaves_a_mark() returns text stable language plpgsql as $$
+        declare seen text := current_setting('app.seen', true);
+        begin perform set_config('app.seen', current_setting('app.user'), false); return seen; end $$`);
+      const text = "select id, owner, leaves_a_mark() as seen from notes order by id";
+      const lives = await Promise.all([0, 1, 2].map((u) => sql.unsafe<(Note & { seen: string | null })[]>(text).watch({ key: (r) => r.id, as: { role: "family_user", settings: { "app.user": String(u) } } })));
+      const write = "update notes set body = body || '.' where id <= 15";
+      await warm(lives, write);
+      const { families } = await counted(lives, write);
+      assert.equal(families, 0);
+      for (let u = 0; u < 3; u++) {
+        // Within one run the mark is its own query's, and nothing crosses into another's. A setting rolled back reads as empty.
+        assert.ok(lives[u]!.data.every((r) => !r.seen || r.seen === String(u)), JSON.stringify(lives[u]!.data));
+      }
+      await Promise.all(lives.map((l) => l.close()));
+    });
+
+    test("a domain's check keeps a statement out of families: it can call anything", async () => {
+      await sql.unsafe("create domain positive_int as int check (value > 0)");
+      // Its parameter is read through the domain, or a value in the plan is cast to it.
+      for (const text of ["select id from rows_f where owner = $1::positive_int order by id", "select id::positive_int as id from rows_f where owner = $1 order by 1"]) {
+        const lives = await Promise.all([31, 32].map((o) => sql.unsafe<{ id: number }[]>(text, [o]).watch({ key: (r) => r.id })));
+        const write = "update rows_f set body = body || '.' where owner in (31, 32)";
+        await warm(lives, write);
+        assert.equal((await counted(lives, write)).families, 0, text);
+        await Promise.all(lives.map((l) => l.close()));
+      }
+    });
+
+    test("a plan whose partitions are pruned as the executor starts runs per query: they are pruned by its parameters", async () => {
+      await sql.unsafe("create table parted (id int, owner int not null, primary key (owner, id)) partition by list (owner)");
+      for (const o of [1, 2, 3]) await sql.unsafe(`create table parted_${o} partition of parted for values in (${o})`);
+      await sql.unsafe("insert into parted select g, g % 3 + 1 from generate_series(1, 60) g");
+      await sql.unsafe("analyze parted");
+      const text = "select id, owner from parted where owner = $1 order by id";
+      // Tiny partitions, so that the plan cache prefers its generic plan, which prunes as the executor starts.
+      const lives = await Promise.all([1, 2, 3].map((o) => sql.unsafe<{ id: number; owner: number }[]>(text, [o]).watch({ key: (r) => r.id })));
+      const write = "update parted set id = id where owner in (1, 2, 3)";
+      await warm(lives, write);
+      await warm(lives, write);
+      await sql.unsafe("update parted set id = id + 1000 where id % 10 = 0");
+      await Promise.all(lives.map((l) => l.sync()));
+      for (const [i, o] of [1, 2, 3].entries()) assert.equal(JSON.stringify(lives[i]!.data), await fresh(text, [o]));
+      assert.equal((await counted(lives, write)).families, 0);
+      await Promise.all(lives.map((l) => l.close()));
+    });
+
+    test("a statement the plan cache gives custom plans runs per query, on the plan it would have had alone", async () => {
+      const text = "select id from rows_f where owner = $1 order by id";
+      const lives = await Promise.all([33, 34].map((o) => sql.unsafe<{ id: number }[]>(text, [o]).watch({ key: (r) => r.id, as: { settings: { plan_cache_mode: "force_custom_plan" } } })));
+      const write = "update rows_f set body = body || '.' where owner in (33, 34)";
+      await warm(lives, write);
+      assert.equal((await counted(lives, write)).families, 0);
+      await Promise.all(lives.map((l) => l.close()));
+    });
+
+    test("the batch's time cap holds inside a family", async () => {
+      await sql.unsafe("create table flag (id int primary key, n int not null)");
+      await sql.unsafe("insert into flag values (1, 0)");
+      // About 10 ms each, so that 12 of them pass the 50 ms cap.
+      const text = "select count(*)::int8 as c, max(f.n) as n from generate_series(1, 300000 + $1) g, flag f";
+      const lives = await Promise.all(Array.from({ length: 12 }, (_, i) => sql.unsafe<{ c: string; n: number }[]>(text, [i]).watch()));
+      await warm(lives, "update flag set n = n + 1");
+      const { families, reruns } = await counted(lives, "update flag set n = n + 1");
+      assert.equal(reruns, 12);
+      assert.ok(families >= 2, `${families} families for 12 queries of about 10 ms`);
+      await Promise.all(lives.map((l) => l.close()));
+    });
   });
 });

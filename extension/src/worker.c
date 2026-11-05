@@ -13,7 +13,7 @@
  * Clients need no replication connection, no replication role and no slot of their own.
  *
  * Subscriptions to the same statement with the same parameters, role and settings share one query:
- * one rerun, one result kept, its edits written to each subscription.
+ * one rerun, one result kept, its edits written to each subscription. Queries that differ only by their parameters or placeholder settings (a family) share a plan, and where the plan allows, one execution of it per batch (run_family).
  *
  *   kyber.subscribe(channel, query, params, settings, as_role) -> (id, epoch)
  *   kyber.unsubscribe(id)
@@ -49,6 +49,7 @@
 #include "catalog/pg_proc.h"
 #include "catalog/pg_type.h"
 #include "common/hashfn.h"
+#include "executor/executor.h"
 #include "executor/spi.h"
 #include "nodes/nodeFuncs.h"
 #include "nodes/params.h"
@@ -111,6 +112,12 @@
 #ifndef KYBER_BATCH_MAX_MS
 #define KYBER_BATCH_MAX_MS 50
 #endif
+/*
+ * The most queries one family runs before the rows it holds are turned into edits and let go, so that a family holds no more than this many results.
+ */
+#ifndef KYBER_FAMILY_MAX_QUERIES
+#define KYBER_FAMILY_MAX_QUERIES 256
+#endif
 #define IDLE_EXIT_MS 60000
 
 /* Shared memory: a worker per database, and the condition variable its clients wait on. */
@@ -128,6 +135,8 @@ typedef struct KyberDb
 	int32		nqueries;
 	int32		nsubs;
 	uint64		reruns;
+	uint64		families;		/* runs of one executor state for more than one query */
+	uint64		family_queries;	/* the queries those ran */
 	int32		nplans;
 } KyberDb;
 
@@ -229,6 +238,8 @@ claim_slot(KyberDb *db, Oid dboid)
 	db->nqueries = 0;
 	db->nsubs = 0;
 	db->reruns = 0;
+	db->families = 0;
+	db->family_queries = 0;
 	db->nplans = 0;
 	return db;
 }
@@ -726,8 +737,8 @@ kyber_server(PG_FUNCTION_ARGS)
 	initStringInfo(&s);
 	db = find_db(MyDatabaseId, NULL);
 	SpinLockAcquire(&shared->mutex);
-	appendStringInfo(&s, "{\"preloaded\":true,\"worker\":%d,\"epoch\":" UINT64_FORMAT ",\"queries\":%d,\"subscriptions\":%d,\"reruns\":" UINT64_FORMAT ",\"plans\":%d,\"processed\":\"%X/%X\"}",
-					 db ? (int) db->pid : 0, db ? db->epoch : 0, db ? db->nqueries : 0, db ? db->nsubs : 0, db ? db->reruns : 0, db ? db->nplans : 0,
+	appendStringInfo(&s, "{\"preloaded\":true,\"worker\":%d,\"epoch\":" UINT64_FORMAT ",\"queries\":%d,\"subscriptions\":%d,\"reruns\":" UINT64_FORMAT ",\"families\":" UINT64_FORMAT ",\"family_queries\":" UINT64_FORMAT ",\"plans\":%d,\"processed\":\"%X/%X\"}",
+					 db ? (int) db->pid : 0, db ? db->epoch : 0, db ? db->nqueries : 0, db ? db->nsubs : 0, db ? db->reruns : 0, db ? db->families : 0, db ? db->family_queries : 0, db ? db->nplans : 0,
 					 LSN_FORMAT_ARGS(db ? db->processed : InvalidXLogRecPtr));
 	SpinLockRelease(&shared->mutex);
 	PG_RETURN_TEXT_P(cstring_to_text(s.data));
@@ -785,6 +796,7 @@ typedef struct LiveQuery
 	int			nptypes;
 	Oid		   *ptypes;
 	struct KeptPlan *kept;
+	uint64		last_batch;		/* the batch that last ran it */
 } LiveQuery;
 
 /*
@@ -804,6 +816,9 @@ typedef struct KeptPlan
 	uint64		verified;		/* the invalidations counted when a fresh parse last inferred its types; 0 for never */
 	int			refs;
 	bool		any_identity;	/* its key leaves out the values of placeholder settings */
+	uint64		runs_alone;		/* the invalidations counted when its plan was found to need a run per query; 0 for never */
+	uint64		family_batch;	/* the batch `family` was made for */
+	List	   *family;			/* that batch's queries on this plan, oldest first */
 } KeptPlan;
 
 /* The kept plans whose keys share a hash. */
@@ -856,6 +871,9 @@ static dlist_head dirty_queue = DLIST_STATIC_INIT(dirty_queue);
 static LogicalDecodingContext *dctx = NULL;
 static XLogRecPtr confirmed = InvalidXLogRecPtr;
 static uint64 reruns = 0;
+static uint64 families = 0;
+static uint64 family_queries = 0;
+static uint64 batch_number = 0;
 static HTAB *kept_plans = NULL;
 static int	nkept = 0;
 
@@ -1639,13 +1657,7 @@ row_json(StringInfo s, HeapTuple tup, TupleDesc desc)
 }
 
 /*
- * Whether planning this statement could fold a setting's value into the plan, so that a plan made
- * for one identity would answer for another: a function of the database's own that says it is
- * IMMUTABLE and reads a setting, which the planner calls once and replaces by what it returned.
- * Nothing shows that it did, so any such function reachable from the statement counts: in its
- * rewritten form, so views and row-level security policies are in it, and through the bodies of SQL
- * functions, which the planner inlines. An extension's function is taken at its word. A body that
- * cannot be read counts too.
+ * Whether planning this statement could fold a setting's value into the plan, so that a plan made for one identity would answer for another: a function of the database's own that says it is IMMUTABLE and reads a setting, which the planner calls once and replaces by what it returned. Nothing shows that it did, so any such function reachable from the statement counts: in its rewritten form, so views and row-level security policies are in it, and through the bodies of SQL functions, which the planner inlines. An extension's function is taken at its word. A body that cannot be read counts too.
  */
 typedef struct FoldCheck
 {
@@ -1816,7 +1828,6 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 		int			ntypes;
 		uint64		seen = 0;
 		int			i;
-		StringInfoData json;
 
 		GetUserIdAndSecContext(&save_user, &save_sec);
 		SetUserIdAndSecContext(q->role, save_sec | SECURITY_LOCAL_USERID_CHANGE);
@@ -1936,8 +1947,7 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 			StringInfoData capture;
 
 			initStringInfo(&capture);
-			initStringInfo(&json);
-			kyber_capture_end(&capture, &json);
+			kyber_capture_end(&capture, NULL);
 			kyber_capture_reset();
 			if (refused)
 				ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED), errmsg("%s", why)));
@@ -2384,10 +2394,478 @@ has_fresh(LiveQuery *q)
 	return false;
 }
 
+/* One query of a family, and what its turn gave. */
+typedef struct FamilyMember
+{
+	LiveQuery  *q;
+	LiveResult *result;
+	StringInfoData readset;
+} FamilyMember;
+
+/* How a family's run ended. */
+typedef enum FamilyEnd
+{
+	FAMILY_RAN,					/* every query it was given ran, or the time cap stopped it between two */
+	FAMILY_CANNOT,				/* none ran: its plan needs a run per query */
+	FAMILY_FAILED,				/* the query after those that ran failed */
+} FamilyEnd;
+
+/* Where a family's rows go: each to the result of the query whose turn it is. */
+typedef struct FamilyDest
+{
+	DestReceiver pub;
+	LiveResult *result;
+	int			room;
+	MemoryContext results;
+	MemoryContext row_cxt;
+	FmgrInfo   *out;
+} FamilyDest;
+
+/* A row as row_json makes it from SPI's tuple, into the result of the query whose turn it is. */
+static bool
+family_receive(TupleTableSlot *slot, DestReceiver *self)
+{
+	FamilyDest *d = (FamilyDest *) self;
+	LiveResult *r = d->result;
+	MemoryContext old = MemoryContextSwitchTo(d->row_cxt);
+	int			natts = slot->tts_tupleDescriptor->natts;
+	StringInfoData row;
+	uint64		h = FNV_OFFSET;
+	int			c;
+
+	slot_getallattrs(slot);
+	initStringInfo(&row);
+	appendStringInfoChar(&row, '[');
+	for (c = 0; c < natts; c++)
+	{
+		char	   *v = slot->tts_isnull[c] ? NULL : OutputFunctionCall(&d->out[c], slot->tts_values[c]);
+
+		if (c > 0)
+			appendStringInfoChar(&row, ',');
+		if (v == NULL)
+			appendStringInfoString(&row, "null");
+		else
+			escape_json(&row, v);
+		h = fnv_value(h, v);
+	}
+	appendStringInfoChar(&row, ']');
+	if (r->nrows == d->room)
+	{
+		int			room = Max(d->room * 2, 16);
+
+		r->rows = d->room ? repalloc(r->rows, sizeof(char *) * room) : MemoryContextAlloc(d->results, sizeof(char *) * room);
+		r->hashes = d->room ? repalloc(r->hashes, sizeof(uint64) * room) : MemoryContextAlloc(d->results, sizeof(uint64) * room);
+		d->room = room;
+	}
+	r->rows[r->nrows] = MemoryContextStrdup(d->results, row.data);
+	r->hashes[r->nrows] = h;
+	r->xor ^= h;
+	if (r->nrows == 0)
+		r->first = h;
+	r->last = h;
+	r->nrows++;
+	MemoryContextSwitchTo(old);
+	MemoryContextReset(d->row_cxt);
+	return true;
+}
+
+static void
+family_startup(DestReceiver *self, int operation, TupleDesc typeinfo)
+{
+}
+
+static void
+family_nothing(DestReceiver *self)
+{
+}
+
+/*
+ * Marks every node of a plan as having to run again, whatever it holds (a sort's rows, a hash table, a memoized scan, an InitPlan's value), under a parameter number no plan uses: a parameter of the statement is no executor parameter, so the executor would not know these depend on it, and a scan that did not run would record nothing for this query.
+ */
+static bool
+force_rescan(PlanState *ps, void *context)
+{
+	if (ps == NULL)
+		return false;
+	ps->chgParam = bms_add_member(ps->chgParam, *(int *) context);
+	return planstate_tree_walker(ps, force_rescan, context);
+}
+
+/*
+ * Whether reading a parameter of this type runs nothing but the type's input function: a domain's check can call anything, and a composite's or range's fields can be of a domain.
+ */
+static bool
+parameter_runs_no_check(Oid type)
+{
+	char		typtype;
+
+	if (type < FirstNormalObjectId)
+		return true;
+	typtype = get_typtype(type);
+	if (typtype == TYPTYPE_ENUM)
+		return true;
+	if (typtype != TYPTYPE_BASE)
+		return false;
+	return !OidIsValid(get_element_type(type)) || parameter_runs_no_check(get_element_type(type));
+}
+
+/* Whether the plan cache gives its generic plan to every run now, as choose_custom_plan says, whatever the values. */
+static bool
+generic_plan_chosen(CachedPlanSource *ps)
+{
+	if (plan_cache_mode == PLAN_CACHE_MODE_FORCE_CUSTOM_PLAN)
+		return false;
+	if (ps->num_params == 0 || plan_cache_mode == PLAN_CACHE_MODE_FORCE_GENERIC_PLAN)
+		return true;
+	return ps->num_custom_plans >= 5 && ps->generic_cost >= 0 && ps->generic_cost < ps->total_custom_cost / ps->num_custom_plans;
+}
+
+/*
+ * Reruns the queries of one kept plan on one executor state in one subtransaction: the executor starts once, then each query in turn sets its parameters and its placeholder settings, every node is told to run again, and its rows and what it read are its own. Each query runs exactly its statement on the plan the plan cache would give it, so its order, its LIMIT and its row limit are its own, and no statement is rewritten. A family saves starting an executor, a subtransaction, a capture and a lookup of the plan per query; each query still reads its own rows.
+ *
+ * An error ends the run: the queries that finished keep their results, which are in `results`, and the one it stopped at runs alone (*end), so that a failure is that query's, and says why.
+ */
+static int
+run_family(FamilyMember *members, int n, MemoryContext results, instr_time started, FamilyEnd *end)
+{
+	LiveQuery  *first = members[0].q;
+	KeptPlan   *k = first->kept;
+	MemoryContext old = CurrentMemoryContext;
+	ResourceOwner owner = CurrentResourceOwner;
+	MemoryContext cxt = AllocSetContextCreate(old, "kyber family", ALLOCSET_DEFAULT_SIZES);
+	bool		was_read_only = XactReadOnly;
+	volatile int done = 0;
+
+	*end = FAMILY_RAN;
+	XactReadOnly = true;
+	BeginInternalSubTransaction(NULL);
+	MemoryContextSwitchTo(cxt);
+	PG_TRY();
+	{
+		Oid			save_user;
+		int			save_sec;
+		int			i;
+		uint64		seen;
+		CachedPlanSource *ps;
+		CachedPlan *cplan;
+		PlannedStmt *stmt;
+		bool		can_share;
+
+		GetUserIdAndSecContext(&save_user, &save_sec);
+		SetUserIdAndSecContext(first->role, save_sec | SECURITY_LOCAL_USERID_CHANGE);
+		for (i = 0; i + 1 < first->nsettings; i += 2)
+			if (first->settings[i] && first->settings[i + 1])
+				(void) set_config_option(first->settings[i], first->settings[i + 1], PGC_USERSET, PGC_S_SESSION, GUC_ACTION_LOCAL, true, ERROR, false);
+		kyber_capture_begin();
+		AcceptInvalidationMessages();
+		seen = invalidations;
+		ps = linitial(SPI_plan_get_plan_sources(k->plan));
+		/* The query's own settings can say which plan it takes. */
+		cplan = k->verified == seen && generic_plan_chosen(ps) ? SPI_plan_get_cached_plan(k->plan) : NULL;
+		stmt = cplan && list_length(cplan->stmt_list) == 1 ? linitial_node(PlannedStmt, cplan->stmt_list) : NULL;
+		can_share = stmt != NULL && kyber_plan_shares_a_run(stmt);
+		for (i = 0; i < first->nptypes && can_share; i++)
+			can_share = parameter_runs_no_check(first->ptypes[i]);
+		if (!can_share)
+		{
+			if (k->verified == seen)
+				k->runs_alone = seen;
+			*end = FAMILY_CANNOT;
+		}
+		else
+		{
+			ParamListInfo params = makeParamList(Max(first->nptypes, 1));
+			FmgrInfo   *in = palloc(sizeof(FmgrInfo) * Max(first->nptypes, 1));
+			Oid		   *ioparams = palloc(sizeof(Oid) * Max(first->nptypes, 1));
+			int		   *identity = palloc(sizeof(int) * Max(first->nsettings, 1));
+			int			nidentity = 0;
+			FamilyDest	dest;
+			QueryDesc  *qd;
+			TupleDesc	desc;
+			int			no_param = list_length(stmt->paramExecTypes);
+			char	  **colnames;
+			Oid		   *coltypes;
+
+			params->numParams = first->nptypes;
+			for (i = 0; i < first->nptypes; i++)
+			{
+				Oid			input;
+
+				getTypeInputInfo(first->ptypes[i], &input, &ioparams[i]);
+				fmgr_info(input, &in[i]);
+				params->params[i].ptype = first->ptypes[i];
+				params->params[i].pflags = PARAM_FLAG_CONST;
+				params->params[i].isnull = first->params[i] == NULL;
+				params->params[i].value = first->params[i] ? InputFunctionCall(&in[i], first->params[i], ioparams[i], -1) : (Datum) 0;
+			}
+			if (k->any_identity)
+				for (i = 0; i + 1 < first->nsettings; i += 2)
+					if (first->settings[i] && first->settings[i + 1] && (GetConfigOptionFlags(first->settings[i], true) & GUC_CUSTOM_PLACEHOLDER))
+						identity[nidentity++] = i;
+			memset(&dest, 0, sizeof(dest));
+			dest.pub.receiveSlot = family_receive;
+			dest.pub.rStartup = family_startup;
+			dest.pub.rShutdown = family_nothing;
+			dest.pub.rDestroy = family_nothing;
+			dest.pub.mydest = DestNone;
+			dest.results = results;
+			dest.row_cxt = AllocSetContextCreate(cxt, "kyber family row", ALLOCSET_SMALL_SIZES);
+			qd = CreateQueryDesc(stmt, ps->query_string, GetActiveSnapshot(), InvalidSnapshot, &dest.pub, params, NULL, 0);
+			ExecutorStart(qd, EXEC_FLAG_REWIND);
+			desc = qd->tupDesc;
+			dest.out = palloc(sizeof(FmgrInfo) * Max(desc->natts, 1));
+			colnames = MemoryContextAlloc(results, sizeof(char *) * Max(desc->natts, 1));
+			coltypes = MemoryContextAlloc(results, sizeof(Oid) * Max(desc->natts, 1));
+			for (i = 0; i < desc->natts; i++)
+			{
+				Oid			output;
+				bool		varlena;
+
+				colnames[i] = MemoryContextStrdup(results, NameStr(TupleDescAttr(desc, i)->attname));
+				coltypes[i] = TupleDescAttr(desc, i)->atttypid;
+				getTypeOutputInfo(coltypes[i], &output, &varlena);
+				fmgr_info(output, &dest.out[i]);
+			}
+			for (i = 0; i < n; i++)
+			{
+				LiveQuery  *q = members[i].q;
+				LiveResult *r;
+				int			j;
+
+				if (i > 0)
+				{
+					instr_time	now;
+
+					/* The batch's time cap holds inside a family too: the rest stay dirty. */
+					INSTR_TIME_SET_CURRENT(now);
+					INSTR_TIME_SUBTRACT(now, started);
+					if (INSTR_TIME_GET_MILLISEC(now) >= KYBER_BATCH_MAX_MS)
+						break;
+					for (j = 0; j < q->nptypes; j++)
+					{
+						params->params[j].isnull = q->params[j] == NULL;
+						params->params[j].value = q->params[j] ? InputFunctionCall(&in[j], q->params[j], ioparams[j], -1) : (Datum) 0;
+					}
+					for (j = 0; j < nidentity; j++)
+						(void) set_config_option(q->settings[identity[j]], q->settings[identity[j] + 1], PGC_USERSET, PGC_S_SESSION, GUC_ACTION_LOCAL, true, ERROR, false);
+					kyber_capture_next_run();
+					MemoryContextSwitchTo(qd->estate->es_query_cxt);
+					(void) force_rescan(qd->planstate, &no_param);
+					MemoryContextSwitchTo(cxt);
+					ExecutorRewind(qd);
+				}
+				r = MemoryContextAllocZero(results, sizeof(LiveResult));
+				r->ncols = desc->natts;
+				r->colnames = colnames;
+				r->coltypes = coltypes;
+				r->rows = MemoryContextAlloc(results, sizeof(char *));
+				r->hashes = MemoryContextAlloc(results, sizeof(uint64));
+				dest.result = r;
+				dest.room = 1;
+				/* One row past the limit is enough to know it was passed. */
+				ExecutorRun(qd, ForwardScanDirection, q->max_rows > 0 ? (uint64) q->max_rows + 1 : 0
+#if PG_VERSION_NUM < 180000
+							,false
+#endif
+					);
+				/* These have their own reason when the query runs alone. */
+				if (invalidations != seen)
+					elog(ERROR, "kyber: an invalidation arrived during a family's run");
+				if (q->max_rows > 0 && r->nrows > q->max_rows)
+					elog(ERROR, "kyber: a family's query passed its limit on rows");
+				if (kyber_capture_refused())
+					elog(ERROR, "kyber: a family's query was refused");
+				{
+					MemoryContext here = MemoryContextSwitchTo(results);
+
+					initStringInfo(&members[i].readset);
+					MemoryContextSwitchTo(here);
+				}
+				kyber_capture_end(&members[i].readset, NULL);
+				members[i].result = r;
+				done = i + 1;
+			}
+			ExecutorFinish(qd);
+			ExecutorEnd(qd);
+			FreeQueryDesc(qd);
+		}
+		if (cplan)
+			ReleaseCachedPlan(cplan, CurrentResourceOwner);
+		kyber_capture_reset();
+		SetUserIdAndSecContext(save_user, save_sec);
+		/* Nothing is kept of the subtransaction: its role and settings go with it. */
+		RollbackAndReleaseCurrentSubTransaction();
+		MemoryContextSwitchTo(old);
+		CurrentResourceOwner = owner;
+	}
+	PG_CATCH();
+	{
+		MemoryContextSwitchTo(old);
+		FlushErrorState();
+		kyber_capture_reset();
+		RollbackAndReleaseCurrentSubTransaction();
+		MemoryContextSwitchTo(old);
+		CurrentResourceOwner = owner;
+		*end = FAMILY_FAILED;
+	}
+	PG_END_TRY();
+	XactReadOnly = was_read_only;
+	MemoryContextDelete(cxt);
+	return done;
+}
+
+/* A query's turn: what reached it is now this run's. */
+static List *
+take_turn(LiveQuery *q)
+{
+	List	   *txids = q->txids;
+
+	q->last_batch = batch_number;
+	clear_dirty(q);
+	q->pending = InvalidXLogRecPtr;
+	q->txids = NIL;
+	return txids;
+}
+
+/*
+ * What a run ended in. Failed, its subscribers get the reason; else what it read is registered, and each subscription gets the whole result, the edits, or only the commits it saw when nothing changed.
+ */
+static void
+finish_run(LiveQuery *q, LiveResult *result, ErrorData *error, StringInfo readset, List *txids, Snapshot snap, bool *wrote)
+{
+	StringInfoData whole;
+	StringInfoData edits;
+	bool		columns;
+	bool		changed = false;
+	MemoryContext old;
+	List	   *shown = NIL;
+	ListCell   *mc;
+
+	reruns++;
+	if (result == NULL)
+	{
+		StringInfoData body;
+
+		initStringInfo(&body);
+		appendStringInfoString(&body, "{\"error\":");
+		/* The run was read-only: a write it tried is the query's, refused as the observer refuses one. */
+		if (error && error->sqlerrcode == ERRCODE_READ_ONLY_SQL_TRANSACTION)
+			escape_json(&body, psprintf("A live query cannot write: %s", error->message ? error->message : "it tried to"));
+		else
+			escape_json(&body, error && error->message ? error->message : "the query failed");
+		appendStringInfoString(&body, ",\"code\":");
+		escape_json(&body, error ? unpack_sql_state(error->sqlerrcode) : "XX000");
+		foreach(mc, q->members)
+			deliver(lfirst(mc), body.data, NULL);
+		*wrote = true;
+		q->dead = true;
+		list_free(txids);
+		return;
+	}
+	/* The snapshot it ran in, then what it read: commits that snapshot does not show reach it. */
+	q->xmin = snap->xmin;
+	q->xmax = snap->xmax;
+	q->nxip = snap->xcnt;
+	old = MemoryContextSwitchTo(q->cxt);
+	if (q->xip)
+		pfree(q->xip);
+	q->xip = palloc(sizeof(TransactionId) * Max(snap->xcnt, 1));
+	memcpy(q->xip, snap->xip, sizeof(TransactionId) * snap->xcnt);
+	MemoryContextSwitchTo(old);
+	/*
+	 * The commits it names are the ones this run shows; one it does not show yet is reported again by kyber_decoder_set, and named by the run that shows it.
+	 */
+	foreach(mc, txids)
+		if (snapshot_shows(q, (TransactionId) lfirst_int(mc)))
+			shown = lappend_int(shown, lfirst_int(mc));
+	list_free(txids);
+	txids = shown;
+	kyber_decoder_set(dctx, q->id, readset->data, readset->len);
+
+	columns = q->result == NULL || !same_columns(q->result, result);
+	initStringInfo(&whole);
+	initStringInfo(&edits);
+	if (!columns)
+	{
+		StringInfoData list;
+
+		initStringInfo(&list);
+		edits_json(&list, q->result, result);
+		changed = strcmp(list.data, "[]") != 0;
+		appendStringInfo(&edits, "{\"edits\":%s,", list.data);
+		txids_json(&edits, txids);
+	}
+	foreach(mc, q->members)
+	{
+		Sub		   *s = lfirst(mc);
+
+		if (columns || s->fresh)
+		{
+			if (whole.len == 0)
+				result_json(&whole, result, txids);
+			deliver(s, whole.data, result);
+			s->fresh = false;
+			*wrote = true;
+		}
+		/* Unchanged, it names the commits it saw all the same, so that a client waiting on one knows. */
+		else if (changed || txids != NIL)
+		{
+			deliver(s, edits.data, result);
+			*wrote = true;
+		}
+	}
+	if (columns || changed)
+		keep_result(q, result);
+	list_free(txids);
+}
+
+/* Runs one query on its own. */
+static void
+run_alone(LiveQuery *q, MemoryContext batch, Snapshot snap, bool *wrote)
+{
+	StringInfoData readset;
+	ErrorData  *error = NULL;
+	List	   *txids = take_turn(q);
+	LiveResult *result;
+
+	initStringInfo(&readset);
+	result = run_one(q, batch, &readset, &error);
+	finish_run(q, result, error, &readset, txids, snap, wrote);
+}
+
+/*
+ * The first queries still to run on `q`'s kept plan, q among them, for a family of them; 0 when its plan is known to need a run per query. The batch's queries on a plan were listed before any ran.
+ */
+static int
+family_of(LiveQuery *q, FamilyMember *members)
+{
+	KeptPlan   *k = q->kept;
+	ListCell   *lc;
+	int			n = 0;
+
+	if (k == NULL || k->plan == NULL || k->family_batch != batch_number || k->runs_alone == invalidations ||
+		k->verified != invalidations || !generic_plan_chosen(linitial(SPI_plan_get_plan_sources(k->plan))))
+		return 0;
+	foreach(lc, k->family)
+	{
+		LiveQuery  *m = lfirst(lc);
+
+		if (m->last_batch != batch_number && !m->dead)
+		{
+			memset(&members[n], 0, sizeof(FamilyMember));
+			members[n++].q = m;
+			if (n == KYBER_FAMILY_MAX_QUERIES)
+				break;
+		}
+	}
+	return n;
+}
+
 /*
  * Reruns the dirty queries, oldest first and up to the cap, in one REPEATABLE READ transaction,
  * registers what each read, and writes to each of its subscriptions: the whole result to one that
- * has none yet, else the edits, or only the commits it saw when nothing changed.
+ * has none yet, else the edits, or only the commits it saw when nothing changed. Queries on one kept
+ * plan run together, as a family, when the first of them comes up.
  */
 static bool
 run_batch(void)
@@ -2396,57 +2874,65 @@ run_batch(void)
 	ListCell   *lc;
 	dlist_iter	iter;
 	MemoryContext batch;
+	MemoryContext results;
 	Snapshot	snap;
 	bool		wrote = false;
 	bool		ran = false;
-	int			runs = 0;
 	instr_time	started;
+	FamilyMember *members;
 
-	/* The queries dirty now: one a run below makes dirty again waits for the next pass. */
-	dlist_foreach(iter, &dirty_queue)
-	{
-		LiveQuery  *q = dlist_container(LiveQuery, dirty_node, iter.cur);
-
-		if (!q->dead)
-			dirty = lappend(dirty, q);
-	}
-	if (dirty == NIL)
+	if (dlist_is_empty(&dirty_queue))
 		return false;
-
 	batch = AllocSetContextCreate(worker_cxt, "kyber batch", ALLOCSET_DEFAULT_SIZES);
+	results = AllocSetContextCreate(batch, "kyber family results", ALLOCSET_DEFAULT_SIZES);
+	members = MemoryContextAlloc(batch, sizeof(FamilyMember) * KYBER_FAMILY_MAX_QUERIES);
 	SetCurrentStatementStartTimestamp();
 	StartTransactionCommand();
 	SPI_connect();
 	snap = GetTransactionSnapshot();
 	PushActiveSnapshot(snap);
 	INSTR_TIME_SET_CURRENT(started);
+	batch_number++;
+
+	/*
+	 * The oldest up to the cap: one a run below makes dirty again waits for the next pass, and the rest stay dirty, in their places at the front of the queue. A commit is decoded once its record is flushed, which can be before it is visible (while a synchronous standby has not answered): a run now could not show it. Such a query waits, still dirty, until a commit it waits for is visible, whose callback wakes this worker; unless a subscription that has no result yet needs its first.
+	 */
+	dlist_foreach(iter, &dirty_queue)
+	{
+		LiveQuery  *q = dlist_container(LiveQuery, dirty_node, iter.cur);
+
+		if (q->dead || (q->txids != NIL && !shows_any(snap, q->txids) && !has_fresh(q)))
+			continue;
+		{
+			MemoryContext old = MemoryContextSwitchTo(worker_cxt);
+			KeptPlan   *k = q->kept;
+
+			/* This list outlives the transaction and the batch; a kept plan's goes with the batch. */
+			dirty = lappend(dirty, q);
+			MemoryContextSwitchTo(batch);
+			if (k)
+			{
+				if (k->family_batch != batch_number)
+				{
+					k->family_batch = batch_number;
+					k->family = NIL;
+				}
+				k->family = lappend(k->family, q);
+			}
+			MemoryContextSwitchTo(old);
+		}
+		if (list_length(dirty) >= KYBER_BATCH_MAX_QUERIES)
+			break;
+	}
 	foreach(lc, dirty)
 	{
-		LiveQuery	   *q = lfirst(lc);
-		StringInfoData readset;
-		ErrorData  *error = NULL;
-		LiveResult *result;
-		StringInfoData whole;
-		StringInfoData edits;
-		bool		columns;
-		bool		changed = false;
-		MemoryContext old;
-		List	   *txids;
-		List	   *shown = NIL;
-		ListCell   *mc;
+		LiveQuery  *q = lfirst(lc);
+		int			n;
 
-		/*
-		 * A commit is decoded once its record is flushed, which can be before it is visible (while
-		 * a synchronous standby has not answered): a run now could not show it. The query waits,
-		 * still dirty, until a commit it waits for is visible, whose callback wakes this worker;
-		 * unless a subscription that has no result yet needs its first.
-		 */
-		if (q->txids != NIL && !shows_any(snap, q->txids) && !has_fresh(q))
+		/* It ran in its family's turn. */
+		if (q->last_batch == batch_number)
 			continue;
-		/* The cap: the rest stay dirty, in their places at the front of the queue. */
-		if (runs >= KYBER_BATCH_MAX_QUERIES)
-			break;
-		if (runs > 0)
+		if (ran)
 		{
 			instr_time	now;
 
@@ -2455,91 +2941,28 @@ run_batch(void)
 			if (INSTR_TIME_GET_MILLISEC(now) >= KYBER_BATCH_MAX_MS)
 				break;
 		}
-		runs++;
 		ran = true;
-		initStringInfo(&readset);
-		clear_dirty(q);
-		q->pending = InvalidXLogRecPtr;
-		txids = q->txids;
-		q->txids = NIL;
-		result = run_one(q, batch, &readset, &error);
-		reruns++;
-		if (result == NULL)
+		n = family_of(q, members);
+		if (n >= 2)
 		{
-			StringInfoData body;
+			FamilyEnd	end;
+			int			done = run_family(members, n, results, started, &end);
+			int			i;
 
-			initStringInfo(&body);
-			appendStringInfoString(&body, "{\"error\":");
-			/* The run was read-only: a write it tried is the query's, refused as the observer refuses one. */
-			if (error && error->sqlerrcode == ERRCODE_READ_ONLY_SQL_TRANSACTION)
-				escape_json(&body, psprintf("A live query cannot write: %s", error->message ? error->message : "it tried to"));
-			else
-				escape_json(&body, error && error->message ? error->message : "the query failed");
-			appendStringInfoString(&body, ",\"code\":");
-			escape_json(&body, error ? unpack_sql_state(error->sqlerrcode) : "XX000");
-			foreach(mc, q->members)
-				deliver(lfirst(mc), body.data, NULL);
-			wrote = true;
-			q->dead = true;
-			list_free(txids);
-			continue;
-		}
-		/* The snapshot it ran in, then what it read: commits that snapshot does not show reach it. */
-		q->xmin = snap->xmin;
-		q->xmax = snap->xmax;
-		q->nxip = snap->xcnt;
-		old = MemoryContextSwitchTo(q->cxt);
-		if (q->xip)
-			pfree(q->xip);
-		q->xip = palloc(sizeof(TransactionId) * Max(snap->xcnt, 1));
-		memcpy(q->xip, snap->xip, sizeof(TransactionId) * snap->xcnt);
-		MemoryContextSwitchTo(old);
-		/*
-		 * The commits it names are the ones this run shows; one it does not show yet is reported
-		 * again by kyber_decoder_set, and named by the run that shows it.
-		 */
-		foreach(mc, txids)
-			if (snapshot_shows(q, (TransactionId) lfirst_int(mc)))
-				shown = lappend_int(shown, lfirst_int(mc));
-		list_free(txids);
-		txids = shown;
-		kyber_decoder_set(dctx, q->id, readset.data, readset.len);
-
-		columns = q->result == NULL || !same_columns(q->result, result);
-		initStringInfo(&whole);
-		initStringInfo(&edits);
-		if (!columns)
-		{
-			StringInfoData list;
-
-			initStringInfo(&list);
-			edits_json(&list, q->result, result);
-			changed = strcmp(list.data, "[]") != 0;
-			appendStringInfo(&edits, "{\"edits\":%s,", list.data);
-			txids_json(&edits, txids);
-		}
-		foreach(mc, q->members)
-		{
-			Sub		   *s = lfirst(mc);
-
-			if (columns || s->fresh)
+			for (i = 0; i < done; i++)
+				finish_run(members[i].q, members[i].result, NULL, &members[i].readset, take_turn(members[i].q), snap, &wrote);
+			if (done > 0)
 			{
-				if (whole.len == 0)
-					result_json(&whole, result, txids);
-				deliver(s, whole.data, result);
-				s->fresh = false;
-				wrote = true;
+				families++;
+				family_queries += done;
 			}
-			/* Unchanged, it names the commits it saw all the same, so that a client waiting on one knows. */
-			else if (changed || txids != NIL)
-			{
-				deliver(s, edits.data, result);
-				wrote = true;
-			}
+			MemoryContextReset(results);
+			if (end == FAMILY_FAILED)
+				run_alone(members[done].q, batch, snap, &wrote);
+			if (q->last_batch == batch_number)
+				continue;
 		}
-		if (columns || changed)
-			keep_result(q, result);
-		list_free(txids);
+		run_alone(q, batch, snap, &wrote);
 	}
 	PopActiveSnapshot();
 	SPI_finish();
@@ -2594,6 +3017,8 @@ publish_progress(XLogRecPtr decoded)
 	my_db->nqueries = (int32) hash_get_num_entries(queries);
 	my_db->nsubs = (int32) hash_get_num_entries(subs);
 	my_db->reruns = reruns;
+	my_db->families = families;
+	my_db->family_queries = family_queries;
 	my_db->nplans = nkept;
 	SpinLockRelease(&shared->mutex);
 	if (advanced && wanted)

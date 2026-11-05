@@ -52,8 +52,11 @@ extern void kyber_observer_init(void);
 extern void kyber_capture_begin(void);
 extern void kyber_capture_end(StringInfo readset, StringInfo json);
 extern void kyber_capture_reset(void);
+extern void kyber_capture_next_run(void);
 extern bool kyber_capture_refused(void);
 extern char *kyber_capture_refusal(void);
+struct PlannedStmt;
+extern bool kyber_plan_shares_a_run(struct PlannedStmt *stmt);
 
 /* decoder.c, for the worker */
 struct LogicalDecodingContext;

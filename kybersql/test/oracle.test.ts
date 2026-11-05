@@ -36,7 +36,7 @@ for (const mode of modes) {
     after(() => sql.end());
 
     test(`${rounds} rounds of concurrent writes`, async () => {
-      const statements: { text: string; key?: (r: Record<string, unknown>) => unknown }[] = [
+      const statements: { text: string; params?: unknown[]; key?: (r: Record<string, unknown>) => unknown }[] = [
         { text: `select id, title, done from ${p}_tasks where project = 3 order by id`, key: (r) => r.id },
         { text: `select id, due from ${p}_tasks where project = 2 and due between '2026-01-10' and '2026-02-10' order by due, id` },
         { text: `select t.id, t.title from ${p}_members m join ${p}_tasks t on t.project = m.project where m.member = 1 and not t.done order by t.id`, key: (r) => r.id },
@@ -46,7 +46,26 @@ for (const mode of modes) {
         { text: `select p.id, ${p}_open(p.id) as open from ${p}_projects p where p.id in (1, 4) order by p.id` },
         { text: `select count(*)::int4 as n from ${p}_tasks where project = 5 and due is null` },
       ];
-      const lives = await Promise.all(statements.map((s) => sql.unsafe<Record<string, unknown>[]>(s.text).watch(s.key ? { key: s.key } : {})));
+      // The same statements with other parameters: inside the server these rerun as families, one executor state run again for each, so each node of each shape has to start over.
+      const family = (text: string, ...each: unknown[][]) => each.map((params) => ({ text, params }));
+      statements.push(
+        ...family(`select id, title, done from ${p}_tasks where project = $1 order by id`, [1], [4], [6]),
+        ...family(`select id, title from ${p}_tasks where not done and project = $1 order by due desc nulls last, id limit $2`, [2, 1], [3, 3], [5, 7]),
+        ...family(`select t.id, t.title from ${p}_members m join ${p}_tasks t on t.project = m.project where m.member = $1 and not t.done order by t.id`, [0], [3], [4]),
+        ...family(`select p.id, p.name from ${p}_projects p where not p.archived and exists (select 1 from ${p}_members m where m.project = p.id and m.member = $1) order by p.id`, [1], [3]),
+        ...family(`select project, count(*)::int4 as n from ${p}_tasks where due >= $1::date group by project order by project`, ["2026-01-20"], ["2026-02-10"]),
+        ...family(`select id, (select count(*)::int4 from ${p}_projects where archived) as archived from ${p}_tasks where project = $1 order by id`, [2], [7]),
+        ...family(`select id, row_number() over (order by due, id)::int4 as r from ${p}_tasks where project = $1 order by id`, [3], [8]),
+        ...family(`with x as materialized (select id, project from ${p}_tasks where project = $1) select x.id, m.member from x left join ${p}_members m on m.project = x.project order by 1, 2`, [1], [5]),
+        ...family(`select t.id, g from ${p}_tasks t, generate_series(1, $1::int) g where t.project = 2 order by t.id, g`, [1], [2]),
+        ...family(`select id from ${p}_tasks where project = $1 union select id from ${p}_tasks where project = $2 order by 1`, [1, 2], [3, 4]),
+        ...family(`select p.id, (select count(*)::int4 from ${p}_tasks t where t.project = p.id and t.done = $1) as n from ${p}_projects p order by p.id`, [true], [false]),
+        ...family(`with recursive r(n) as (select $1::int union all select n + 1 from r where n < $1::int + 2) select r.n, (select count(*)::int4 from ${p}_tasks t where t.project = r.n) as c from r order by r.n`, [1], [4]),
+        ...family(`select distinct on (project) project, id from ${p}_tasks where id > $1 order by project, id`, [5], [40]),
+        ...family(`select t.id, p.name from ${p}_tasks t join ${p}_projects p on p.id = t.project where t.id > $1 order by t.id`, [10], [50]),
+        ...family(`select id from ${p}_tasks where project = any($1::int[]) order by id`, ["{1,2}"], ["{3,4,5}"]),
+      );
+      const lives = await Promise.all(statements.map((s) => sql.unsafe<Record<string, unknown>[]>(s.text, s.params as never).watch(s.key ? { key: s.key } : {})));
       const readers = lives.map((l) => new Reader(l));
       const states: Record<string, unknown>[][] = [];
       for (const r of readers) states.push((await r.next(10_000)).value);
@@ -98,7 +117,7 @@ for (const mode of modes) {
       // rebuilding its value from the one before.
       const settle = async (when: string) => {
         for (let i = 0; i < statements.length; i++) {
-          const fresh = await sql.unsafe<Record<string, unknown>[]>(statements[i]!.text);
+          const fresh = await sql.unsafe<Record<string, unknown>[]>(statements[i]!.text, statements[i]!.params as never);
           const deadline = Date.now() + 3_000;
           for (;;) {
             for (const b of readers[i]!.drain()) {
@@ -127,6 +146,10 @@ for (const mode of modes) {
       }
       // A clean stream: no result was found to differ from the worker's.
       assert.deepEqual(lives.map((l) => l.repairs), lives.map(() => 0));
+      if (mode === "server") {
+        const [{ s }] = (await sql.unsafe<{ s: string }[]>("select kyber.server() as s")) as [{ s: string }];
+        assert.ok(JSON.parse(s).families > 0, "the statements with other parameters ran as families");
+      }
       await Promise.all(lives.map((l) => l.close()));
     });
   });

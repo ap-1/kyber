@@ -30,6 +30,7 @@
 #include "access/htup_details.h"
 #include "access/relscan.h"
 #include "access/skey.h"
+#include "access/transam.h"
 #include "access/xact.h"
 #include "catalog/catalog.h"
 #include "catalog/pg_class.h"
@@ -87,6 +88,7 @@ typedef struct CapRel
 	Oid			relid;
 	char	   *name;
 	bool		coarse;
+	bool		coarse_by_plan;	/* coarse by what the plan is, whichever run of it this is */
 	char		mode;			/* F: old rows are whole; K: by the keys of the rows read */
 	int			nkeyatts;
 	AttrNumber	keyatts[INDEX_MAX_KEYS];
@@ -132,6 +134,8 @@ static ExecutorStart_hook_type prev_ExecutorStart = NULL;
 static bool capturing = false;
 static uint64 generation = 0;
 static MemoryContext cap_cxt = NULL;
+static MemoryContext cap_run_cxt = NULL;	/* what one run recorded: its ranges, keys and scratch */
+static List *cap_sources = NIL;	/* the key sources hooked: arrays that end at a NULL ps */
 static List *cap_rels = NIL;
 static List *cap_depends = NIL;	/* every relation the plans depended on */
 static char *cap_refused = NULL;
@@ -160,6 +164,7 @@ typedef struct PlanVerdict
 	int			nrelations;
 	int			len;
 	char	   *refusal;		/* NULL when it reads nothing that changes with no write */
+	bool		cannot_share;	/* see kyber_plan_shares_a_run */
 } PlanVerdict;
 
 static HTAB *plan_verdicts = NULL;
@@ -264,6 +269,8 @@ note_rel(Relation relation, bool coarse)
 		{
 			if (coarse && !rel->coarse)
 				coarsen(rel);
+			if (coarse)
+				rel->coarse_by_plan = true;
 			return rel;
 		}
 	}
@@ -315,9 +322,10 @@ note_rel(Relation relation, bool coarse)
 
 		ctl.keysize = KYBER_KEY_SIZE;
 		ctl.entrysize = sizeof(KeyEntry);
-		ctl.hcxt = cap_cxt;
+		ctl.hcxt = cap_run_cxt;
 		rel->keys = hash_create("kyber row keys", 64, &ctl, HASH_ELEM | HASH_STRINGS | HASH_CONTEXT);
 	}
+	rel->coarse_by_plan = rel->coarse;
 	cap_rels = lappend(cap_rels, rel);
 	MemoryContextSwitchTo(old);
 	return rel;
@@ -568,7 +576,7 @@ observe(PlanState *node)
 	slot = h->original(node);
 	if (capturing && h->generation == generation && !h->rel->coarse)
 	{
-		MemoryContext old = MemoryContextSwitchTo(cap_cxt);
+		MemoryContext old = MemoryContextSwitchTo(cap_run_cxt);
 		Relation	heap = ((ScanState *) node)->ss_currentRelation;
 		int			i;
 
@@ -650,9 +658,10 @@ hook_node(PlanState *node, CapRel *rel, List *sources, EstateHooks *eh)
 	h->generation = generation;
 	h->rel = rel;
 	h->nsources = list_length(sources);
-	h->sources = MemoryContextAllocZero(cap_cxt, sizeof(KeySource) * Max(h->nsources, 1));
+	h->sources = MemoryContextAllocZero(cap_cxt, sizeof(KeySource) * (h->nsources + 1));
 	foreach(lc, sources)
 		key_source(&h->sources[i++], lfirst(lc), ((ScanState *) node)->ss_currentRelation);
+	cap_sources = lappend(cap_sources, h->sources);
 	ExecSetExecProcNode(node, observe);
 	{
 		MemoryContext old = MemoryContextSwitchTo(GetMemoryChunkContext(eh));
@@ -756,12 +765,30 @@ load_clock_oids(void)
 	clock_oids_ready = true;
 }
 
+/* Whether any function the plan's text names after this field is the database's own, or volatile. */
+static bool
+names_unsafe_function(const char *text, const char *field)
+{
+	size_t		len = strlen(field);
+	const char *p;
+
+	for (p = strstr(text, field); p; p = strstr(p + 1, field))
+	{
+		Oid			fn = (Oid) strtoul(p + len, NULL, 10);
+
+		if (fn >= FirstNormalObjectId || (OidIsValid(fn) && func_volatile(fn) == PROVOLATILE_VOLATILE))
+			return true;
+	}
+	return false;
+}
+
 /*
- * Why a plan reads something no write changes, or NULL. The plan's text is searched, so an
- * expression anywhere in it counts, a SQL function's inlined body included.
+ * Why a plan reads something no write changes, or NULL, and in *cannot_share whether its runs must
+ * each have a subtransaction of their own. The plan's text is searched, so an expression anywhere in
+ * it counts, a SQL function's inlined body included.
  */
 static char *
-plan_refusal(PlannedStmt *stmt)
+plan_refusal(PlannedStmt *stmt, bool *cannot_share)
 {
 	char	   *text;
 	char	   *p;
@@ -770,6 +797,12 @@ plan_refusal(PlannedStmt *stmt)
 	if (!clock_oids_ready)
 		load_clock_oids();
 	text = nodeToString(stmt);
+	*cannot_share = names_unsafe_function(text, ":funcid ") ||
+		names_unsafe_function(text, ":opfuncid ") ||
+		names_unsafe_function(text, ":aggfnoid ") ||
+		names_unsafe_function(text, ":winfnoid ") ||
+		strstr(text, "{COERCETODOMAIN") != NULL ||
+		strstr(text, "{PARTITIONPRUNEINFO") != NULL;
 	/* One pass over the text: each function the plan calls, looked up among the clock's. */
 	for (p = strstr(text, ":funcid "); p && !why; p = strstr(p + 1, ":funcid "))
 	{
@@ -816,18 +849,13 @@ same_plan(PlanVerdict *v, PlannedStmt *stmt)
 		v->len == stmt->stmt_len;
 }
 
-/* Refuses a plan that reads something no write changes: searched once for as long as the plan lives. */
-static void
-check_plan(PlannedStmt *stmt)
+/* What the plan's text says about it: searched once for as long as the plan lives. */
+static PlanVerdict *
+plan_verdict(PlannedStmt *stmt)
 {
 	PlanVerdict *v;
 	bool		found;
 
-	if (stmt->commandType != CMD_SELECT)
-	{
-		refuse("A live query cannot write");
-		return;
-	}
 	if (plan_verdicts == NULL)
 	{
 		HASHCTL		ctl;
@@ -845,7 +873,8 @@ check_plan(PlannedStmt *stmt)
 	}
 	if (v == NULL)
 	{
-		char	   *why = plan_refusal(stmt);
+		bool		cannot_share;
+		char	   *why = plan_refusal(stmt, &cannot_share);
 		MemoryContextCallback *cb;
 
 		v = hash_search(plan_verdicts, &stmt, HASH_ENTER, &found);
@@ -857,14 +886,39 @@ check_plan(PlannedStmt *stmt)
 		v->nrelations = list_length(stmt->relationOids);
 		v->len = stmt->stmt_len;
 		v->refusal = why ? MemoryContextStrdup(TopMemoryContext, why) : NULL;
+		v->cannot_share = cannot_share;
 		/* The entry goes with the plan's memory. */
 		cb = MemoryContextAllocZero(GetMemoryChunkContext(stmt), sizeof(MemoryContextCallback));
 		cb->func = forget_verdict;
 		cb->arg = stmt;
 		MemoryContextRegisterResetCallback(GetMemoryChunkContext(stmt), cb);
 	}
+	return v;
+}
+
+/* Refuses a plan that writes, or that reads something no write changes. */
+static void
+check_plan(PlannedStmt *stmt)
+{
+	PlanVerdict *v;
+
+	if (stmt->commandType != CMD_SELECT)
+	{
+		refuse("A live query cannot write");
+		return;
+	}
+	v = plan_verdict(stmt);
 	if (v->refusal)
 		refuse("%s", v->refusal);
+}
+
+/*
+ * Whether several queries, differing by parameters and placeholder settings, can run this plan one after another on one executor state in one subtransaction. Only a rollback undoes what a function did to the session, and a function need not be volatile to do it (a STABLE PL/pgSQL function can call set_config), so one query's turn could reach the next's, across identities: the plan calls only built-in functions that are not volatile, after inlining, so a policy's own count too, and no domain's check, which can call anything. Partitions pruned as the executor starts are pruned by the first query's parameters, so a plan that prunes that way runs for each query alone.
+ */
+bool
+kyber_plan_shares_a_run(PlannedStmt *stmt)
+{
+	return stmt->commandType == CMD_SELECT && !stmt->hasModifyingCTE && stmt->rowMarks == NIL && !plan_verdict(stmt)->cannot_share;
 }
 
 /* Every relation a plan depends on: DDL on any of them (a partition attached, a view replaced) reaches the query. */
@@ -917,11 +971,13 @@ kyber_capture_reset(void)
 	cap_rels = NIL;
 	cap_depends = NIL;
 	cap_refused = NULL;
+	cap_sources = NIL;
 	key_buf = NULL;
 	if (cap_cxt)
 	{
 		MemoryContextDelete(cap_cxt);
 		cap_cxt = NULL;
+		cap_run_cxt = NULL;
 	}
 }
 
@@ -946,6 +1002,7 @@ kyber_capture_begin(void)
 		node_hooks = hash_create("kyber plan nodes", 64, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
 	}
 	cap_cxt = AllocSetContextCreate(TopTransactionContext, "kyber capture", ALLOCSET_DEFAULT_SIZES);
+	cap_run_cxt = AllocSetContextCreate(cap_cxt, "kyber capture run", ALLOCSET_DEFAULT_SIZES);
 	{
 		MemoryContext old = MemoryContextSwitchTo(cap_cxt);
 
@@ -959,6 +1016,42 @@ kyber_capture_begin(void)
 	set_config_option("enable_indexonlyscan", "off", PGC_USERSET, PGC_S_SESSION, GUC_ACTION_LOCAL, true, 0, false);
 }
 
+/*
+ * The plans started so far run again, for another query: what the last run recorded goes, and each scan records its keys again, even keys equal to the last run's. What a plan is (a table it scans whole, a refusal, a relation it depends on) stays.
+ */
+void
+kyber_capture_next_run(void)
+{
+	ListCell   *lc;
+
+	MemoryContextReset(cap_run_cxt);
+	foreach(lc, cap_rels)
+	{
+		CapRel	   *rel = lfirst(lc);
+
+		rel->ranges = NIL;
+		rel->nkeys = 0;
+		rel->keys = NULL;
+		rel->coarse = rel->coarse_by_plan;
+		if (rel->mode == 'K' && !rel->coarse)
+		{
+			HASHCTL		ctl;
+
+			ctl.keysize = KYBER_KEY_SIZE;
+			ctl.entrysize = sizeof(KeyEntry);
+			ctl.hcxt = cap_run_cxt;
+			rel->keys = hash_create("kyber row keys", 64, &ctl, HASH_ELEM | HASH_STRINGS | HASH_CONTEXT);
+		}
+	}
+	foreach(lc, cap_sources)
+	{
+		KeySource  *src;
+
+		for (src = lfirst(lc); src->ps != NULL; src++)
+			src->seen = false;
+	}
+}
+
 static void
 append_bytes(StringInfo s, const char *tag, const char *value)
 {
@@ -970,7 +1063,7 @@ append_bytes(StringInfo s, const char *tag, const char *value)
 }
 
 /*
- * The read set as the decoder reads it, and as JSON for the driver. The read set opens with the
+ * The read set as the decoder reads it, and as JSON for the driver, unless `json` is NULL. The read set opens with the
  * snapshot the query ran in: the decoder reports every recent commit it does not show that wrote
  * a table the query read, since a commit can be in the WAL before the read set and still not be
  * visible to the query.
@@ -983,7 +1076,8 @@ kyber_capture_end(StringInfo readset, StringInfo json)
 
 	if (!capturing && cap_refused == NULL)
 	{
-		appendStringInfoString(json, "{\"relations\":[],\"refused\":\"No capture is active: kyber.capture_begin() starts one, in the same transaction\"}");
+		if (json)
+			appendStringInfoString(json, "{\"relations\":[],\"refused\":\"No capture is active: kyber.capture_begin() starts one, in the same transaction\"}");
 		return;
 	}
 	{
@@ -998,18 +1092,22 @@ kyber_capture_end(StringInfo readset, StringInfo json)
 	foreach(lc, cap_depends)
 		appendStringInfo(readset, "D %u\n", lfirst_oid(lc));
 
-	appendStringInfoString(json, "{\"relations\":[");
+	if (json)
+		appendStringInfoString(json, "{\"relations\":[");
 	foreach(lc, cap_rels)
 	{
 		CapRel	   *rel = lfirst(lc);
 
-		if (!first)
-			appendStringInfoChar(json, ',');
-		first = false;
-		appendStringInfo(json, "{\"oid\":%u,\"name\":", rel->relid);
-		escape_json(json, rel->name);
-		appendStringInfo(json, ",\"coarse\":%s,\"ranges\":%d,\"keys\":%ld}",
-						 rel->coarse ? "true" : "false", list_length(rel->ranges), rel->nkeys);
+		if (json)
+		{
+			if (!first)
+				appendStringInfoChar(json, ',');
+			first = false;
+			appendStringInfo(json, "{\"oid\":%u,\"name\":", rel->relid);
+			escape_json(json, rel->name);
+			appendStringInfo(json, ",\"coarse\":%s,\"ranges\":%d,\"keys\":%ld}",
+							 rel->coarse ? "true" : "false", list_length(rel->ranges), rel->nkeys);
+		}
 
 		if (rel->coarse)
 		{
@@ -1056,6 +1154,8 @@ kyber_capture_end(StringInfo readset, StringInfo json)
 				append_bytes(readset, "I", e->key);
 		}
 	}
+	if (json == NULL)
+		return;
 	appendStringInfoString(json, "],\"refused\":");
 	if (cap_refused)
 		escape_json(json, cap_refused);
