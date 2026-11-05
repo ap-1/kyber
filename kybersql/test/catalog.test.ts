@@ -98,6 +98,8 @@ describe("catalog changes under a live query", { skip }, () => {
   const db = url ? Object.assign(new URL(url), { pathname: `/${name}` }).href : "";
   const admin = new Postgres(url!, { max: 1 });
   const sql = new Postgres(db, { max: 6 });
+  // A fresh run is parsed afresh: a statement the client prepared keeps what its first parse chose (an overload, a cast, a table on the search path), and fails once its columns change.
+  const plain = new Postgres(db, { max: 2, prepare: false });
   const roles = ["r", "g1", "g2", "g2m", "g3", "v7", "app", "gone"].map(role);
   let version = 0;
   const server = async () => JSON.parse(((await sql.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s) as { reruns: number };
@@ -121,6 +123,7 @@ describe("catalog changes under a live query", { skip }, () => {
   after(async () => {
     try {
       await sql.end();
+      await plain.end();
       await drop();
     } finally {
       await admin.end();
@@ -129,7 +132,7 @@ describe("catalog changes under a live query", { skip }, () => {
 
   const fresh = async (c: Case) => {
     try {
-      return await sql.transaction(async (tx) => {
+      return await plain.transaction(async (tx) => {
         for (const [k, v] of Object.entries(c.settings ?? {})) await tx.query("select set_config($1, $2, true)", [k, v]);
         if (!c.superuser) await tx.query(`set local role ${R}`);
         return await tx.query<Record<string, unknown>>(c.text, c.params ?? []);
