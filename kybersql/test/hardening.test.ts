@@ -746,6 +746,23 @@ describe("the client against a server", { skip }, () => {
     });
   });
 
+  test("an error shows nothing of postgres.js, nor the values a statement was bound with", async () => {
+    const shown = (e: unknown, seen = new Set<unknown>()): string[] => {
+      if (typeof e !== "object" || e === null || seen.has(e)) return [];
+      seen.add(e);
+      return [...Object.getOwnPropertyNames(e), ...Object.getOwnPropertyNames(e).flatMap((k) => shown((e as Record<string, unknown>)[k], seen))];
+    };
+    const server = (await timed(sql.query("select $1::int4 / 0 as secret", ["42"]))).error as PostgresError;
+    assert.ok(server instanceof PostgresError && server.code === "22012");
+    assert.equal(server.cause, undefined);
+    for (const key of ["query", "parameters", "args", "types"]) assert.ok(!shown(server).includes(key), key);
+    const values = Array.from({ length: 65535 }, (_, i) => i);
+    const local = (await timed(sql.query(`select ${values.map((_, i) => `$${i + 1}::int4`).join(" + ")} as n`, values))).error as Error & { code?: string };
+    assert.equal(local.code, "MAX_PARAMETERS_EXCEEDED");
+    assert.ok(!local.message.startsWith("MAX_PARAMETERS_EXCEEDED"), local.message);
+    for (const key of ["query", "parameters", "args", "types"]) assert.ok(!shown(local).includes(key), key);
+  });
+
   test("several statements in one text are refused with the server's error, and the client goes on", async () => {
     const e = (await timed(sql.query("select 1; select 2"))).error;
     assert.ok(e instanceof PostgresError && e.code === "42601", String(e));
