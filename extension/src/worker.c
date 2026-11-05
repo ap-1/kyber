@@ -43,16 +43,21 @@
 #include "access/xlogreader.h"
 #include "access/xlogutils.h"
 #include "access/transam.h"
+#include "catalog/dependency.h"
 #include "catalog/pg_authid.h"
+#include "catalog/pg_language.h"
+#include "catalog/pg_proc.h"
 #include "catalog/pg_type.h"
 #include "common/hashfn.h"
 #include "executor/spi.h"
+#include "nodes/nodeFuncs.h"
 #include "nodes/params.h"
 #include "fmgr.h"
 #include "funcapi.h"
 #include "lib/ilist.h"
 #include "lib/stringinfo.h"
 #include "miscadmin.h"
+#include "executor/functions.h"
 #include "parser/parse_param.h"
 #include "pgstat.h"
 #include "port/atomics.h"
@@ -123,6 +128,7 @@ typedef struct KyberDb
 	int32		nqueries;
 	int32		nsubs;
 	uint64		reruns;
+	int32		nplans;
 } KyberDb;
 
 /* A client's channel, and when it last called: its lease, kept without a lock on any row. */
@@ -223,6 +229,7 @@ claim_slot(KyberDb *db, Oid dboid)
 	db->nqueries = 0;
 	db->nsubs = 0;
 	db->reruns = 0;
+	db->nplans = 0;
 	return db;
 }
 
@@ -719,8 +726,8 @@ kyber_server(PG_FUNCTION_ARGS)
 	initStringInfo(&s);
 	db = find_db(MyDatabaseId, NULL);
 	SpinLockAcquire(&shared->mutex);
-	appendStringInfo(&s, "{\"preloaded\":true,\"worker\":%d,\"epoch\":" UINT64_FORMAT ",\"queries\":%d,\"subscriptions\":%d,\"reruns\":" UINT64_FORMAT ",\"processed\":\"%X/%X\"}",
-					 db ? (int) db->pid : 0, db ? db->epoch : 0, db ? db->nqueries : 0, db ? db->nsubs : 0, db ? db->reruns : 0,
+	appendStringInfo(&s, "{\"preloaded\":true,\"worker\":%d,\"epoch\":" UINT64_FORMAT ",\"queries\":%d,\"subscriptions\":%d,\"reruns\":" UINT64_FORMAT ",\"plans\":%d,\"processed\":\"%X/%X\"}",
+					 db ? (int) db->pid : 0, db ? db->epoch : 0, db ? db->nqueries : 0, db ? db->nsubs : 0, db ? db->reruns : 0, db ? db->nplans : 0,
 					 LSN_FORMAT_ARGS(db ? db->processed : InvalidXLogRecPtr));
 	SpinLockRelease(&shared->mutex);
 	PG_RETURN_TEXT_P(cstring_to_text(s.data));
@@ -783,7 +790,10 @@ typedef struct LiveQuery
 /*
  * A plan kept across reruns (SPI_keepplan), shared by every query with the same statement, role,
  * settings and parameter types: the queries a thousand subscribers watch with a thousand parameters
- * hold one plan, which the plan cache keeps valid as tables change.
+ * hold one plan, which the plan cache keeps valid as tables change. A placeholder setting (one no
+ * module defines, as `request.jwt.claims` or `app.user`) counts by its name alone, so a thousand
+ * identities hold one plan too: Postgres itself reads no such setting, and a function that does runs
+ * after planning, unless it is folded into the plan (statement_folds_settings).
  */
 typedef struct KeptPlan
 {
@@ -793,6 +803,7 @@ typedef struct KeptPlan
 	SPIPlanPtr	plan;			/* NULL until a run makes it */
 	uint64		verified;		/* the invalidations counted when a fresh parse last inferred its types; 0 for never */
 	int			refs;
+	bool		any_identity;	/* its key leaves out the values of placeholder settings */
 } KeptPlan;
 
 /* The kept plans whose keys share a hash. */
@@ -846,6 +857,7 @@ static LogicalDecodingContext *dctx = NULL;
 static XLogRecPtr confirmed = InvalidXLogRecPtr;
 static uint64 reruns = 0;
 static HTAB *kept_plans = NULL;
+static int	nkept = 0;
 
 /*
  * Counts the cache invalidations this process has taken in: every kind that can make the plan cache
@@ -945,6 +957,7 @@ key_hash(const char *key, int len)
 }
 
 static void key_part(StringInfo k, const char *v);
+static bool statement_folds_settings(SPIPlanPtr plan);
 
 /* A query lets go of its kept plan; the last to hold one frees it. */
 static void
@@ -960,6 +973,7 @@ release_kept(LiveQuery *q)
 		return;
 	if (k->plan)
 		SPI_freeplan(k->plan);
+	nkept--;
 	b = hash_search(kept_plans, &k->hash, HASH_FIND, NULL);
 	if (b)
 	{
@@ -971,12 +985,40 @@ release_kept(LiveQuery *q)
 	pfree(k);
 }
 
+/* What identifies a kept plan. With `any_identity`, a placeholder setting counts by its name; returns whether one did. */
+static bool
+kept_key(StringInfo key, LiveQuery *q, int n, Oid *types, bool any_identity)
+{
+	bool		left_out = false;
+	int			i;
+
+	appendStringInfo(key, "%u;", q->role);
+	key_part(key, q->query);
+	appendStringInfo(key, "%d;", q->nsettings);
+	for (i = 0; i + 1 < q->nsettings; i += 2)
+	{
+		key_part(key, q->settings[i]);
+		if (any_identity && q->settings[i] && q->settings[i + 1] && (GetConfigOptionFlags(q->settings[i], true) & GUC_CUSTOM_PLACEHOLDER))
+		{
+			appendStringInfoString(key, "*;");
+			left_out = true;
+		}
+		else
+			key_part(key, q->settings[i + 1]);
+	}
+	appendStringInfo(key, "%d;", n);
+	for (i = 0; i < n; i++)
+		appendStringInfo(key, "%u;", types[i]);
+	return left_out;
+}
+
 /*
  * A fresh parse inferred these parameter types: the query keeps them, and holds the kept plan of
- * its statement, role and settings with these types, made at its next run.
+ * its statement, role and settings with these types, made at its next run. `plan` is that fresh
+ * parse: where it folds a setting's value, each value keeps a plan of its own.
  */
 static void
-keep_types(LiveQuery *q, int n, Oid *types)
+keep_types(LiveQuery *q, int n, Oid *types, SPIPlanPtr plan)
 {
 	StringInfoData key;
 	uint64		hash;
@@ -985,17 +1027,16 @@ keep_types(LiveQuery *q, int n, Oid *types)
 	ListCell   *lc;
 	KeptPlan   *k = NULL;
 	MemoryContext old;
-	int			i;
+	bool		any_identity;
 
 	initStringInfo(&key);
-	appendStringInfo(&key, "%u;", q->role);
-	key_part(&key, q->query);
-	appendStringInfo(&key, "%d;", q->nsettings);
-	for (i = 0; i < q->nsettings; i++)
-		key_part(&key, q->settings[i]);
-	appendStringInfo(&key, "%d;", n);
-	for (i = 0; i < n; i++)
-		appendStringInfo(&key, "%u;", types[i]);
+	any_identity = kept_key(&key, q, n, types, true);
+	if (any_identity && statement_folds_settings(plan))
+	{
+		any_identity = false;
+		resetStringInfo(&key);
+		(void) kept_key(&key, q, n, types, false);
+	}
 	if (q->kept && q->kept->keylen == key.len && memcmp(q->kept->key, key.data, key.len) == 0)
 	{
 		pfree(key.data);
@@ -1028,6 +1069,8 @@ keep_types(LiveQuery *q, int n, Oid *types)
 		memcpy(k->key, key.data, key.len);
 		k->keylen = key.len;
 		k->hash = hash;
+		k->any_identity = any_identity;
+		nkept++;
 		old = MemoryContextSwitchTo(worker_cxt);
 		b->plans = lappend(b->plans, k);
 		MemoryContextSwitchTo(old);
@@ -1596,6 +1639,130 @@ row_json(StringInfo s, HeapTuple tup, TupleDesc desc)
 }
 
 /*
+ * Whether planning this statement could fold a setting's value into the plan, so that a plan made
+ * for one identity would answer for another: a function of the database's own that says it is
+ * IMMUTABLE and reads a setting, which the planner calls once and replaces by what it returned.
+ * Nothing shows that it did, so any such function reachable from the statement counts: in its
+ * rewritten form, so views and row-level security policies are in it, and through the bodies of SQL
+ * functions, which the planner inlines. An extension's function is taken at its word. A body that
+ * cannot be read counts too.
+ */
+typedef struct FoldCheck
+{
+	List	   *seen;			/* the SQL functions already read */
+} FoldCheck;
+
+static bool fold_walker(Node *node, void *context);
+
+static bool
+sql_body_folds(HeapTuple proc, FoldCheck *check)
+{
+	MemoryContext old = CurrentMemoryContext;
+	ResourceOwner owner = CurrentResourceOwner;
+	volatile bool folds = true;
+
+	/* A body is read as the planner would read it, and reading one can fail: a subtransaction undoes it. */
+	BeginInternalSubTransaction(NULL);
+	MemoryContextSwitchTo(old);
+	PG_TRY();
+	{
+		bool		isnull;
+		Datum		body = SysCacheGetAttr(PROCOID, proc, Anum_pg_proc_prosqlbody, &isnull);
+
+		if (!isnull)
+			folds = fold_walker(stringToNode(TextDatumGetCString(body)), check);
+		else
+		{
+			char	   *src = TextDatumGetCString(SysCacheGetAttr(PROCOID, proc, Anum_pg_proc_prosrc, &isnull));
+			SQLFunctionParseInfoPtr pinfo = prepare_sql_fn_parse_info(proc, NULL, InvalidOid);
+			ListCell   *lc;
+			bool		any = false;
+
+			foreach(lc, pg_parse_query(src))
+			{
+				RawStmt    *raw = lfirst_node(RawStmt, lc);
+				List	   *rewritten;
+
+#if PG_VERSION_NUM >= 150000
+				rewritten = pg_analyze_and_rewrite_withcb(raw, src, (ParserSetupHook) sql_fn_parser_setup, pinfo, NULL);
+#else
+				rewritten = pg_analyze_and_rewrite_params(raw, src, (ParserSetupHook) sql_fn_parser_setup, pinfo, NULL);
+#endif
+				any = fold_walker((Node *) rewritten, check) || any;
+			}
+			folds = any;
+		}
+		RollbackAndReleaseCurrentSubTransaction();
+		MemoryContextSwitchTo(old);
+		CurrentResourceOwner = owner;
+	}
+	PG_CATCH();
+	{
+		FlushErrorState();
+		RollbackAndReleaseCurrentSubTransaction();
+		MemoryContextSwitchTo(old);
+		CurrentResourceOwner = owner;
+		folds = true;
+	}
+	PG_END_TRY();
+	return folds;
+}
+
+static bool
+function_folds(Oid func, void *context)
+{
+	FoldCheck  *check = context;
+	HeapTuple	proc;
+	Form_pg_proc form;
+	bool		folds = false;
+
+	if (func < FirstNormalObjectId || list_member_oid(check->seen, func))
+		return false;
+	proc = SearchSysCache1(PROCOID, ObjectIdGetDatum(func));
+	if (!HeapTupleIsValid(proc))
+		return true;
+	form = (Form_pg_proc) GETSTRUCT(proc);
+	check->seen = lappend_oid(check->seen, func);
+	if (!OidIsValid(getExtensionOfObject(ProcedureRelationId, func)))
+	{
+		if (form->provolatile == PROVOLATILE_IMMUTABLE)
+			folds = true;
+		else if (form->prolang == SQLlanguageId)
+			folds = sql_body_folds(proc, check);
+	}
+	ReleaseSysCache(proc);
+	return folds;
+}
+
+static bool
+fold_walker(Node *node, void *context)
+{
+	if (node == NULL)
+		return false;
+	if (check_functions_in_node(node, function_folds, context))
+		return true;
+	if (IsA(node, Query))
+		return query_tree_walker((Query *) node, fold_walker, context, 0);
+	return expression_tree_walker(node, fold_walker, context);
+}
+
+static bool
+statement_folds_settings(SPIPlanPtr plan)
+{
+	FoldCheck	check = {NIL};
+	ListCell   *lc;
+
+	foreach(lc, SPI_plan_get_plan_sources(plan))
+	{
+		CachedPlanSource *ps = lfirst(lc);
+
+		if (fold_walker((Node *) ps->query_list, &check))
+			return true;
+	}
+	return false;
+}
+
+/*
  * Refuses a statement that writes (a data-modifying statement or WITH, or SELECT FOR UPDATE) with the
  * error a read-only transaction gives, before SPI's read-only execution refuses it in terms of
  * non-volatile functions. A write inside a function is refused by the executor, the run being
@@ -1687,6 +1854,9 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 					elog(ERROR, "kyber: could not prepare the query: %s", SPI_result_code_string(SPI_result));
 				if (vp.n != q->nptypes || (vp.n > 0 && memcmp(vp.types, q->ptypes, sizeof(Oid) * vp.n) != 0))
 					elog(ERROR, "kyber: the parameters' types changed");
+				/* A function redefined since may now fold a setting: each value gets its own plan. */
+				if (k->any_identity && statement_folds_settings(fresh))
+					elog(ERROR, "kyber: the statement now folds a setting");
 				SPI_freeplan(fresh);
 				k->verified = seen;
 			}
@@ -1803,7 +1973,7 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 		MemoryContextSwitchTo(old);
 		/* A fresh parse's types are kept, for the kept plan to run with from the next run. */
 		if (!kept)
-			keep_types(q, ntypes, types);
+			keep_types(q, ntypes, types, plan);
 		SetUserIdAndSecContext(save_user, save_sec);
 		/* Nothing is kept of the subtransaction: its role and settings go with it. */
 		RollbackAndReleaseCurrentSubTransaction();
@@ -2424,6 +2594,7 @@ publish_progress(XLogRecPtr decoded)
 	my_db->nqueries = (int32) hash_get_num_entries(queries);
 	my_db->nsubs = (int32) hash_get_num_entries(subs);
 	my_db->reruns = reruns;
+	my_db->nplans = nkept;
 	SpinLockRelease(&shared->mutex);
 	if (advanced && wanted)
 		ConditionVariableBroadcast(&my_db->cv);
