@@ -24,6 +24,12 @@ void		_PG_init(void);
 /* The most rows a live query's result may have inside the server; 0 for no limit. */
 int			kyber_max_result_rows = 10000;
 
+/* The most bytes of JSON text a live query's rows may take inside the server; 0 for no limit. */
+int			kyber_max_result_bytes = 8 * 1024 * 1024;
+
+/* The most memory, in kB, one database's worker may hold in live queries; 0 for no limit. Its default is for the smallest instance a host runs, with 1 GB of RAM. */
+int			kyber_max_worker_memory = 64 * 1024;
+
 /* Whether this server runs a worker for live queries: off, a server preloads kyber and refuses them. */
 bool		kyber_worker_enabled = true;
 
@@ -44,6 +50,16 @@ _PG_init(void)
 							"The most rows a live query's result may have inside the server; 0 for no limit.",
 							"A subscription keeps the limit in force when it subscribed; a result with more rows ends it with an error.",
 							&kyber_max_result_rows, 10000, 0, PG_INT32_MAX, PGC_SUSET, 0, NULL, NULL, NULL);
+	/* Superuser-only for the same reason: a run holds its rows' text, and each subscriber that needs it a copy of it. */
+	DefineCustomIntVariable("kyber.max_result_bytes",
+							"The most bytes of JSON text a live query's rows may take inside the server; 0 for no limit.",
+							"A subscription keeps the limit in force when it subscribed; a larger result ends it with an error.",
+							&kyber_max_result_bytes, 8 * 1024 * 1024, 0, PG_INT32_MAX, PGC_SUSET, GUC_UNIT_BYTE, NULL, NULL, NULL);
+	/* Superuser-only, and read by the worker alone: from the server's configuration, at each reload, and from ALTER DATABASE … SET, when the worker starts. */
+	DefineCustomIntVariable("kyber.max_worker_memory",
+							"The most memory one database's worker may hold in live queries; 0 for no limit.",
+							"Past it, a new subscription is refused, and a query whose result grows past it ends, each with an error naming this setting.",
+							&kyber_max_worker_memory, 64 * 1024, 0, PG_INT32_MAX, PGC_SUSET, GUC_UNIT_KB, NULL, NULL, NULL);
 	DefineCustomBoolVariable("kyber.worker",
 							 "Whether live queries run inside this server.",
 							 "Off, kyber.subscribe refuses, and a worker running ends: preload kyber on a primary and a standby, and turn this off on the primary, so that live queries run only on the standby.",

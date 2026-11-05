@@ -17,12 +17,12 @@
  * The worker is one session every subscriber shares, and it reruns one query at a time, so a rerun is held to limits only a superuser can change (kyber.rerun_timeout, kyber.rerun_lock_timeout, kyber.rerun_max_share) and leaves nothing behind (reset_session_state); docs/design.md says what each is for.
  *
  * Subscriptions to the same statement with the same parameters, role and settings share one query:
- * one rerun, one result kept, its edits written to each subscription.
+ * one rerun, one result's hashes kept, its edits written to each subscription.
  *
  *   kyber.subscribe(channel, query, params, settings, as_role) -> (id, epoch)
  *   kyber.unsubscribe(id)
  *   kyber.next(channel, after, wait_ms, epoch, until_lsn) -> setof (seq, sub, body)
- *   kyber.server() -> text            whether the worker can run here, and its state
+ *   kyber.server() -> text            whether the worker can run here, and its state: what it holds against kyber.max_worker_memory among it
  *
  * A body is JSON: the first result of a subscription and any result after its columns changed are
  * `{"cols": [[name, type oid], …], "rows": [[text, …], …], "txids": […]}`; a later one is
@@ -42,6 +42,7 @@
  */
 #include "postgres.h"
 
+#include "access/detoast.h"
 #include "access/xact.h"
 #include "access/xlog.h"
 #include "access/xlogreader.h"
@@ -57,6 +58,7 @@
 #include "commands/prepare.h"
 #include "common/hashfn.h"
 #include "executor/spi.h"
+#include "executor/tuptable.h"
 #include "nodes/nodeFuncs.h"
 #include "nodes/params.h"
 #include "fmgr.h"
@@ -178,6 +180,9 @@ typedef struct KyberDb
 	uint64		checks;			/* the read sets changes were checked against one by one */
 	int32		ncoarse;		/* queries whose last run read a table whole, so that every write to it reruns them */
 	char		coarse[COARSE_REPORT_SIZE];	/* a JSON array of the commonest of them */
+	uint64		memory;			/* what its budget counts, in bytes */
+	uint64		max_memory;		/* the budget, in bytes; 0 for none */
+	uint64		decoding;		/* what the decoding of transactions holds beside it, in bytes */
 } KyberDb;
 
 typedef struct KyberShared
@@ -287,6 +292,9 @@ claim_slot(KyberDb *db, Oid dboid)
 	db->checks = 0;
 	db->ncoarse = 0;
 	strcpy(db->coarse, "[]");
+	db->memory = 0;
+	db->max_memory = 0;
+	db->decoding = 0;
 	return db;
 }
 
@@ -457,6 +465,7 @@ typedef struct KyberRequest
 	Oid			role;
 	Oid			owner;
 	int32		max_rows;
+	int32		max_bytes;
 	bool		drop;
 	int32		nparams;
 	int32		nsettings;
@@ -638,6 +647,7 @@ request(KyberDb *db, uint64 epoch, int64 id, int64 channel, Oid role, Oid owner,
 	r->role = role;
 	r->owner = owner;
 	r->max_rows = kyber_max_result_rows;
+	r->max_bytes = kyber_max_result_bytes;
 	r->drop = drop;
 	r->nparams = nparams;
 	r->nsettings = nsettings;
@@ -958,9 +968,10 @@ kyber_server(PG_FUNCTION_ARGS)
 	SpinLockAcquire(&shared->mutex);
 	if (db)
 		memcpy(coarse, db->coarse, COARSE_REPORT_SIZE);
-	appendStringInfo(&s, "{\"preloaded\":true,\"enabled\":%s,\"standby\":%s,\"worker\":%d,\"epoch\":" UINT64_FORMAT ",\"queries\":%d,\"subscriptions\":%d,\"reruns\":" UINT64_FORMAT ",\"checks\":" UINT64_FORMAT ",\"coarse\":%d,\"processed\":\"%X/%X\",\"undelivered_bytes\":" UINT64_FORMAT ",\"evictions\":" UINT64_FORMAT ",\"conflicts\":" UINT64_FORMAT,
+	appendStringInfo(&s, "{\"preloaded\":true,\"enabled\":%s,\"standby\":%s,\"worker\":%d,\"epoch\":" UINT64_FORMAT ",\"queries\":%d,\"subscriptions\":%d,\"reruns\":" UINT64_FORMAT ",\"checks\":" UINT64_FORMAT ",\"coarse\":%d,\"memory\":" UINT64_FORMAT ",\"max_memory\":" UINT64_FORMAT ",\"decoding\":" UINT64_FORMAT ",\"processed\":\"%X/%X\",\"undelivered_bytes\":" UINT64_FORMAT ",\"evictions\":" UINT64_FORMAT ",\"conflicts\":" UINT64_FORMAT,
 					 kyber_worker_enabled ? "true" : "false", RecoveryInProgress() ? "true" : "false",
 					 db ? (int) db->pid : 0, db ? db->epoch : 0, db ? db->nqueries : 0, db ? db->nsubs : 0, db ? db->reruns : 0, db ? db->checks : 0, db ? db->ncoarse : 0,
+					 db ? db->memory : 0, db ? db->max_memory : 0, db ? db->decoding : 0,
 					 LSN_FORMAT_ARGS(db ? db->processed : InvalidXLogRecPtr), bytes, evictions, db ? db->conflicts : 0);
 	SpinLockRelease(&shared->mutex);
 	appendStringInfo(&s, ",\"coarse_queries\":%s}", coarse);
@@ -971,7 +982,16 @@ kyber_server(PG_FUNCTION_ARGS)
  * The worker
  */
 
-/* A result: its columns, and each row as JSON text, `["1","x",null]`, and the digest of its rows. */
+/*
+ * What the diff knows a row by: SipHash-2-4 with 128 bits of output, of its JSON text, under a key this worker drew at random and never shows. A changed row must not read as unchanged, so a hash anyone can compute, whose collisions a row's author could craft, would hide a change from every viewer; with the key unknown, a chosen row meets another's hash with a chance of 2^-128.
+ */
+typedef struct RowHash
+{
+	uint64		a;
+	uint64		b;
+} RowHash;
+
+/* A run's result: its columns, and each row as JSON text, `["1","x",null]`, with what identifies it, and the digest of its rows. It lives until the run's edits are written. */
 typedef struct LiveResult
 {
 	int			ncols;
@@ -979,13 +999,25 @@ typedef struct LiveResult
 	Oid		   *coltypes;
 	int			nrows;
 	char	  **rows;
-	uint64	   *hashes;			/* each row's hash, which the diff matches rows by */
-	uint64		xor;			/* the XOR of every row's hash */
-	uint64		first;			/* the first row's hash, 0 for none */
-	uint64		last;			/* the last row's hash, 0 for none */
+	RowHash    *hashes;			/* each row's keyed hash, which the diff matches rows by */
+	uint64		xor;			/* the XOR of every row's digest hash */
+	uint64		first;			/* the first row's digest hash, 0 for none */
+	uint64		last;			/* the last row's digest hash, 0 for none */
 	Size		bytes;			/* every row's text */
 	char	   *coarse;			/* the tables this run read whole, in the batch's memory; not kept */
 } LiveResult;
+
+/*
+ * The last result delivered, as the next run's diff needs it: its columns and a hash per row, never the rows' text. The clients hold the rows, an edit needs only positions and the new run's rows, and a subscription with no result yet gets the whole of a new run.
+ */
+typedef struct KeptResult
+{
+	int			ncols;
+	char	  **colnames;
+	Oid		   *coltypes;
+	int			nrows;
+	RowHash    *hashes;
+} KeptResult;
 
 /*
  * A query the worker reruns: one statement with its parameters, role and settings, shared by every
@@ -1003,9 +1035,11 @@ typedef struct LiveQuery
 	int			nsettings;
 	char	  **settings;		/* name, value, name, value */
 	int			max_rows;		/* kyber.max_result_rows when it was subscribed; 0 for no limit */
+	int			max_bytes;		/* kyber.max_result_bytes when it was subscribed; 0 for no limit */
 	MemoryContext cxt;
-	MemoryContext result_cxt;
-	LiveResult *result;			/* the last delivered; NULL before the first */
+	KeptResult *result;			/* the last delivered; NULL before the first */
+	Size		bytes;			/* what it holds, itself and its read set, as last counted */
+	int			readset_len;	/* the text of the read set it last grew to, or shrank to */
 	bool		dirty;			/* on the dirty queue: a commit reached it, or a subscription waits for its first result */
 	bool		held;			/* dirty, but the only clients that wait on it have no room for a first result yet */
 	Size		need;			/* the size of a first result that found no room */
@@ -1107,6 +1141,7 @@ static HTAB *kept_plans = NULL;
 static int32 ncoarse = 0;
 static bool coarse_changed = false;
 static TimestampTz coarse_reported = 0;
+static MemoryContext row_cxt = NULL;
 
 /*
  * Counts the cache invalidations this process has taken in: every kind that can make the plan cache
@@ -1310,6 +1345,75 @@ get_query(int64 id)
 	return e ? e->query : NULL;
 }
 
+/*
+ * The budget, kyber.max_worker_memory: what the worker's memory contexts hold, the allocator's blocks with their free space, as the operator's limit on one database's worker. Each query's own memory is counted as it changes, at the cost of two contexts' sizes per run; everything else (the catalog caches, the subscriptions, the indexes of read sets, generic plans) is counted by a walk of every context, about 1 ms at 20,000 queries, once a second and each time the queries have grown by a thirty-second of the limit, which keeps a burst of subscriptions from passing it by more than a few percent; and between walks a kept plan is added as it is made. The decoding of transactions is left out and shown beside it: logical_decoding_work_mem bounds it, and a large transaction no live query read must not end one that grows.
+ */
+static Size held = 0;			/* every query's bytes */
+static Size rest = 0;			/* every other byte, as of the last walk */
+static Size grown = 0;			/* how much queries grew since the last walk */
+static Size decoding = 0;
+
+static Size
+budget_used(void)
+{
+	return held + rest;
+}
+
+static Size
+budget_limit(void)
+{
+	return (Size) kyber_max_worker_memory * 1024;
+}
+
+/* The walk, with no run or batch in memory: a query refused by it is refused for what lasts. */
+static void
+budget_walk(void)
+{
+	Size		all = MemoryContextMemAllocated(TopMemoryContext, true);
+
+	decoding = dctx ? MemoryContextMemAllocated(dctx->reorder->context, true) : 0;
+	all = all > decoding ? all - decoding : 0;
+	rest = all > held ? all - held : 0;
+	grown = 0;
+}
+
+/* Counts a query's own memory again. */
+static void
+budget_charge(LiveQuery *q)
+{
+	Size		now = MemoryContextMemAllocated(q->cxt, true) + kyber_decoder_bytes(dctx, q->id);
+
+	if (now > q->bytes)
+		grown += now - q->bytes;
+	held = held - q->bytes + now;
+	q->bytes = now;
+}
+
+/*
+ * Whether a run means the query grows: more rows to hash, or a read set longer by more than what the snapshot in it can add. Its bytes would not say: they move by a block from run to run with nothing changed, and a query that did not grow is not the one to end.
+ */
+#define READSET_SLACK 4096
+
+static bool
+budget_grew(LiveQuery *q, int nrows, int readset_len)
+{
+	bool		grew = q->result == NULL ? nrows > 0 : nrows > q->result->nrows;
+
+	if (readset_len > q->readset_len + READSET_SLACK)
+		grew = true;
+	if (readset_len > q->readset_len + READSET_SLACK || readset_len < q->readset_len)
+		q->readset_len = readset_len;
+	return grew;
+}
+
+/* The walk, if the queries grew enough for one, at a moment no result is in memory, which would count as lasting until the next. */
+static void
+budget_walk_if_due(void)
+{
+	if (budget_limit() > 0 && grown > budget_limit() / 32)
+		budget_walk();
+}
+
 /* Puts a query on the dirty queue, behind those already there; one already on it keeps its place. */
 static void
 mark_dirty(LiveQuery *q)
@@ -1460,6 +1564,7 @@ drop_query(LiveQuery *q)
 		coarse_changed = true;
 	}
 	kyber_decoder_drop(dctx, q->id);
+	held -= q->bytes;
 	hash_search(queries, &q->id, HASH_REMOVE, NULL);
 	MemoryContextDelete(q->cxt);
 }
@@ -1691,13 +1796,13 @@ key_part(StringInfo k, const char *v)
 		appendStringInfo(k, "%d:%s;", (int) strlen(v), v);
 }
 
-/* What makes two subscriptions one query: the role, the limit on rows, the statement, its parameters and settings. */
+/* What makes two subscriptions one query: the role, the limits on its result, the statement, its parameters and settings. */
 static void
-query_key(StringInfo k, Oid role, int max_rows, const char *query, int nparams, char **params, int nsettings, char **settings)
+query_key(StringInfo k, Oid role, int max_rows, int max_bytes, const char *query, int nparams, char **params, int nsettings, char **settings)
 {
 	int			i;
 
-	appendStringInfo(k, "%u;%d;", role, max_rows);
+	appendStringInfo(k, "%u;%d;%d;", role, max_rows, max_bytes);
 	key_part(k, query);
 	appendStringInfo(k, "%d;", nparams);
 	for (i = 0; i < nparams; i++)
@@ -1709,7 +1814,7 @@ query_key(StringInfo k, Oid role, int max_rows, const char *query, int nparams, 
 
 /* The query with this key, made when no subscription has it yet. */
 static LiveQuery *
-find_query(Oid role, int max_rows, const char *text, int nparams, char **params, int nsettings, char **settings)
+find_query(Oid role, int max_rows, int max_bytes, const char *text, int nparams, char **params, int nsettings, char **settings)
 {
 	StringInfoData key;
 	uint64		hash;
@@ -1721,7 +1826,7 @@ find_query(Oid role, int max_rows, const char *text, int nparams, char **params,
 				old;
 
 	initStringInfo(&key);
-	query_key(&key, role, max_rows, text, nparams, params, nsettings, settings);
+	query_key(&key, role, max_rows, max_bytes, text, nparams, params, nsettings, settings);
 	hash = key_hash(key.data, key.len);
 	k = hash_search(keys, &hash, HASH_ENTER, &found);
 	if (!found)
@@ -1736,12 +1841,12 @@ find_query(Oid role, int max_rows, const char *text, int nparams, char **params,
 	q = MemoryContextAllocZero(cxt, sizeof(LiveQuery));
 	q->id = (int64) pg_atomic_fetch_add_u64(&shared->next_id, 1);
 	q->cxt = cxt;
-	q->result_cxt = AllocSetContextCreate(cxt, "kyber result", ALLOCSET_SMALL_SIZES);
 	q->key = MemoryContextAlloc(cxt, key.len);
 	memcpy(q->key, key.data, key.len);
 	q->keylen = key.len;
 	q->role = role;
 	q->max_rows = max_rows;
+	q->max_bytes = max_bytes;
 	q->query = MemoryContextStrdup(cxt, text);
 	q->nparams = nparams;
 	q->params = copy_texts(cxt, nparams, params);
@@ -1754,6 +1859,9 @@ find_query(Oid role, int max_rows, const char *text, int nparams, char **params,
 	return q;
 }
 
+static void deliver_error(List *to, const char *message, int code);
+static void wake_clients(void);
+
 /*
  * The requests clients committed, in the order they did: a new subscription joins the query it
  * shares with others, or starts one, and the query runs again so that its first result is as new as
@@ -1764,6 +1872,7 @@ read_requests(void)
 {
 	dsa_pointer p;
 	List	   *newest_first = NIL;
+	List	   *refused = NIL;
 	MemoryContext cxt;
 	MemoryContext old;
 	int			i;
@@ -1794,6 +1903,17 @@ read_requests(void)
 			if (s && s->owner == r->owner)
 				drop_sub(s);
 		}
+		/* Past the budget, a new subscription is refused with the reason: what it would cost cannot be known until it has run. */
+		else if (budget_limit() > 0 && budget_used() >= budget_limit())
+		{
+			Sub		   *s = palloc0(sizeof(Sub));
+
+			s->id = r->id;
+			s->channel = r->channel;
+			s->owner = r->owner;
+			s->lease = kyber_channel_lease(r->channel, r->owner);
+			refused = lappend(refused, s);
+		}
 		else
 		{
 			const char *at = r->data;
@@ -1815,7 +1935,7 @@ read_requests(void)
 					at += strlen(at) + 1;
 				}
 			}
-			q = find_query(r->role, r->max_rows, query, r->nparams, params, r->nsettings, settings);
+			q = find_query(r->role, r->max_rows, r->max_bytes, query, r->nparams, params, r->nsettings, settings);
 			s = MemoryContextAllocZero(worker_cxt, sizeof(Sub));
 			s->id = r->id;
 			s->channel = r->channel;
@@ -1828,11 +1948,18 @@ read_requests(void)
 			MemoryContextSwitchTo(cxt);
 			mark_dirty(q);
 			((SubEntry *) hash_search(subs, &r->id, HASH_ENTER, NULL))->sub = s;
+			budget_charge(q);
 		}
 		kyber_delivery_free(r->self);
 	}
+	if (refused != NIL)
+	{
+		deliver_error(refused, psprintf("kyber's worker holds %zu kB of the %d kB kyber.max_worker_memory allows, so it takes no new live query: close some, or raise the setting", budget_used() / 1024, kyber_max_worker_memory), ERRCODE_CONFIGURATION_LIMIT_EXCEEDED);
+		wake_clients();
+	}
 	MemoryContextSwitchTo(old);
 	MemoryContextDelete(cxt);
+	budget_walk_if_due();
 	return true;
 }
 
@@ -1923,28 +2050,188 @@ fnv_value(uint64 h, const char *v)
 	return v ? fnv_bytes(h, (const unsigned char *) v, len) : h;
 }
 
-/* A row as JSON text, and its hash: FNV-1a 64 over its values' text (see the top of this file). */
-static uint64
-row_json(StringInfo s, HeapTuple tup, TupleDesc desc)
+/* The key of this worker's row hashes, drawn when it starts: they live and die in its memory. */
+static uint64 row_key[2];
+
+#define SIP_ROTL(x, b) (((x) << (b)) | ((x) >> (64 - (b))))
+#define SIP_ROUND() \
+	do { \
+		v0 += v1; v1 = SIP_ROTL(v1, 13); v1 ^= v0; v0 = SIP_ROTL(v0, 32); \
+		v2 += v3; v3 = SIP_ROTL(v3, 16); v3 ^= v2; \
+		v0 += v3; v3 = SIP_ROTL(v3, 21); v3 ^= v0; \
+		v2 += v1; v1 = SIP_ROTL(v1, 17); v1 ^= v2; v2 = SIP_ROTL(v2, 32); \
+	} while (0)
+
+/* SipHash-2-4 with 128 bits of output, as its authors' reference does it, little-endian on every machine. */
+static RowHash
+row_hash(const char *text, size_t len)
 {
-	int			c;
-	uint64		h = FNV_OFFSET;
+	const unsigned char *p = (const unsigned char *) text;
+	const unsigned char *end = p + (len & ~(size_t) 7);
+	uint64		v0 = row_key[0] ^ UINT64CONST(0x736f6d6570736575);
+	uint64		v1 = row_key[1] ^ UINT64CONST(0x646f72616e646f6d) ^ 0xee;
+	uint64		v2 = row_key[0] ^ UINT64CONST(0x6c7967656e657261);
+	uint64		v3 = row_key[1] ^ UINT64CONST(0x7465646279746573);
+	uint64		m = (uint64) len << 56;
+	RowHash		h;
+	int			i;
 
-	appendStringInfoChar(s, '[');
-	for (c = 1; c <= desc->natts; c++)
+	for (; p != end; p += 8)
 	{
-		char	   *v = SPI_getvalue(tup, desc, c);
+		uint64		w = 0;
 
-		if (c > 1)
-			appendStringInfoChar(s, ',');
+		for (i = 0; i < 8; i++)
+			w |= (uint64) p[i] << (i * 8);
+		v3 ^= w;
+		SIP_ROUND();
+		SIP_ROUND();
+		v0 ^= w;
+	}
+	for (i = 0; i < (int) (len & 7); i++)
+		m |= (uint64) p[i] << (i * 8);
+	v3 ^= m;
+	SIP_ROUND();
+	SIP_ROUND();
+	v0 ^= m;
+	v2 ^= 0xee;
+	SIP_ROUND();
+	SIP_ROUND();
+	SIP_ROUND();
+	SIP_ROUND();
+	h.a = v0 ^ v1 ^ v2 ^ v3;
+	v1 ^= 0xdd;
+	SIP_ROUND();
+	SIP_ROUND();
+	SIP_ROUND();
+	SIP_ROUND();
+	h.b = v0 ^ v1 ^ v2 ^ v3;
+	return h;
+}
+
+/*
+ * A value whose stored form is this many times kyber.max_result_bytes cannot print into the limit: no type's text is that much shorter than its binary form. It is refused before it is read back from TOAST, which would hold it whole.
+ */
+#define MAX_STORED_OVER_TEXT 8
+
+/*
+ * The receiver of a run's rows: each becomes its JSON text and its hashes as it arrives, and the executor's tuple goes, so a run holds one copy of its rows, and stops at kyber.max_result_bytes rather than holding them first and counting after.
+ */
+typedef struct RowsDest
+{
+	DestReceiver pub;
+	LiveResult *result;
+	MemoryContext keep;			/* what the result lives in */
+	MemoryContext row;			/* what one row's values take, reset for each */
+	FmgrInfo   *out;
+	int			room;
+	Size		bytes;			/* the JSON text of its rows */
+	Size		max_bytes;		/* 0 for no limit */
+	bool		over;			/* it passed max_bytes, and stopped */
+} RowsDest;
+
+static void
+rows_startup(DestReceiver *self, int operation, TupleDesc desc)
+{
+	RowsDest   *d = (RowsDest *) self;
+	MemoryContext old = MemoryContextSwitchTo(d->keep);
+	LiveResult *r = palloc0(sizeof(LiveResult));
+	int			i;
+
+	r->ncols = desc->natts;
+	r->colnames = palloc(sizeof(char *) * Max(r->ncols, 1));
+	r->coltypes = palloc(sizeof(Oid) * Max(r->ncols, 1));
+	d->out = palloc(sizeof(FmgrInfo) * Max(r->ncols, 1));
+	for (i = 0; i < r->ncols; i++)
+	{
+		Form_pg_attribute att = TupleDescAttr(desc, i);
+		Oid			out;
+		bool		varlena;
+
+		r->colnames[i] = pstrdup(NameStr(att->attname));
+		r->coltypes[i] = att->atttypid;
+		getTypeOutputInfo(att->atttypid, &out, &varlena);
+		fmgr_info_cxt(out, &d->out[i], d->keep);
+	}
+	d->result = r;
+	d->room = 0;
+	d->bytes = 0;
+	MemoryContextSwitchTo(old);
+}
+
+static bool
+rows_receive(TupleTableSlot *slot, DestReceiver *self)
+{
+	RowsDest   *d = (RowsDest *) self;
+	LiveResult *r = d->result;
+	MemoryContext old = MemoryContextSwitchTo(d->row);
+	TupleDesc	desc = slot->tts_tupleDescriptor;
+	StringInfoData row;
+	uint64		h = FNV_OFFSET;
+	int			c;
+
+	MemoryContextReset(d->row);
+	slot_getallattrs(slot);
+	initStringInfo(&row);
+	appendStringInfoChar(&row, '[');
+	for (c = 0; c < r->ncols; c++)
+	{
+		char	   *v = NULL;
+
+		if (!slot->tts_isnull[c])
+		{
+			if (d->max_bytes > 0 && TupleDescAttr(desc, c)->attlen == -1 &&
+				toast_raw_datum_size(slot->tts_values[c]) / MAX_STORED_OVER_TEXT > d->max_bytes)
+			{
+				d->over = true;
+				MemoryContextSwitchTo(old);
+				return false;
+			}
+			v = OutputFunctionCall(&d->out[c], slot->tts_values[c]);
+		}
+		if (c > 0)
+			appendStringInfoChar(&row, ',');
 		if (v == NULL)
-			appendStringInfoString(s, "null");
+			appendStringInfoString(&row, "null");
 		else
-			escape_json(s, v);
+			escape_json(&row, v);
 		h = fnv_value(h, v);
 	}
-	appendStringInfoChar(s, ']');
-	return h;
+	appendStringInfoChar(&row, ']');
+	d->bytes += row.len;
+	if (d->max_bytes > 0 && d->bytes > d->max_bytes)
+	{
+		d->over = true;
+		MemoryContextSwitchTo(old);
+		return false;
+	}
+	MemoryContextSwitchTo(d->keep);
+	if (r->nrows == d->room)
+	{
+		d->room = Max(d->room * 2, 16);
+		r->rows = r->nrows ? repalloc(r->rows, sizeof(char *) * d->room) : palloc(sizeof(char *) * d->room);
+		r->hashes = r->nrows ? repalloc(r->hashes, sizeof(RowHash) * d->room) : palloc(sizeof(RowHash) * d->room);
+	}
+	r->rows[r->nrows] = pnstrdup(row.data, row.len);
+	r->hashes[r->nrows] = row_hash(row.data, row.len);
+	r->xor ^= h;
+	if (r->nrows == 0)
+		r->first = h;
+	r->last = h;
+	r->nrows++;
+	MemoryContextSwitchTo(old);
+	return true;
+}
+
+/* The last row's values go with the run: one large value would otherwise stay in memory until the next. */
+static void
+rows_shutdown(DestReceiver *self)
+{
+	MemoryContextReset(((RowsDest *) self)->row);
+}
+
+static void
+rows_noop(DestReceiver *self)
+{
 }
 
 /*
@@ -1971,6 +2258,18 @@ refuse_writes(SPIPlanPtr plan)
 				PreventCommandIfReadOnly(GetCommandTagName(CreateCommandTag((Node *) query)));
 		}
 	}
+}
+
+/* What a kept plan's statement holds, parsed and planned. */
+static Size
+plan_bytes(SPIPlanPtr plan)
+{
+	Size		bytes = 0;
+	ListCell   *lc;
+
+	foreach(lc, SPI_plan_get_plan_sources(plan))
+		bytes += MemoryContextMemAllocated(((CachedPlanSource *) lfirst(lc))->context, true);
+	return bytes;
 }
 
 /*
@@ -2380,6 +2679,7 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 		int			i;
 		StringInfoData json;
 		char	   *coarse = NULL;
+		RowsDest	dest;
 
 		enter_role(q, &save_user, &save_sec);
 		for (i = 0; i + 1 < q->nsettings; i += 2)
@@ -2432,6 +2732,8 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 					elog(ERROR, "kyber: could not prepare the query: %s", SPI_result_code_string(SPI_result));
 				SPI_keepplan(plan);
 				k->plan = plan;
+				/* It lasts: counted now, not at the next walk, since a batch can make hundreds. */
+				rest += plan_bytes(plan);
 			}
 			plan = k->plan;
 			types = q->ptypes;
@@ -2483,9 +2785,20 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 				}
 			}
 			refuse_writes(plan);
+			memset(&dest, 0, sizeof(dest));
+			dest.pub.receiveSlot = rows_receive;
+			dest.pub.rStartup = rows_startup;
+			dest.pub.rShutdown = rows_shutdown;
+			dest.pub.rDestroy = rows_noop;
+			/* Any but DestNone, which SPI takes for a discarded result, and DestSPI, which it reads a table of tuples from. */
+			dest.pub.mydest = DestTuplestore;
+			dest.keep = batch;
+			dest.row = row_cxt;
+			dest.max_bytes = (Size) q->max_bytes;
 			memset(&eo, 0, sizeof(eo));
 			eo.params = params;
 			eo.read_only = true;
+			eo.dest = (DestReceiver *) &dest;
 			/* One row past the limit is enough to know it was passed. */
 			eo.tcount = q->max_rows > 0 ? (uint64) q->max_rows + 1 : 0;
 			if (SPI_execute_plan_extended(plan, &eo) != SPI_OK_SELECT)
@@ -2498,7 +2811,13 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 				ereport(ERROR,
 						(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
 						 errmsg("the live query's result has more than %d rows, the most kyber.max_result_rows allows", q->max_rows)));
+			if (dest.over)
+				ereport(ERROR,
+						(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+						 errmsg("the live query's result has more than %d bytes of rows, the most kyber.max_result_bytes allows", q->max_bytes)));
 		}
+		/* SPI left its own memory current, which lasts until the batch ends. */
+		MemoryContextSwitchTo(batch);
 		{
 			bool		refused = kyber_capture_refused();
 			char	   *why = refused ? kyber_capture_refusal() : NULL;
@@ -2514,35 +2833,9 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 				ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED), errmsg("%s", why)));
 			appendBinaryStringInfo(readset, capture.data, capture.len);
 		}
-		MemoryContextSwitchTo(batch);
-		result = palloc0(sizeof(LiveResult));
+		result = dest.result;
 		result->coarse = coarse;
-		result->ncols = SPI_tuptable->tupdesc->natts;
-		result->colnames = palloc(sizeof(char *) * Max(result->ncols, 1));
-		result->coltypes = palloc(sizeof(Oid) * Max(result->ncols, 1));
-		for (i = 0; i < result->ncols; i++)
-		{
-			result->colnames[i] = pstrdup(SPI_fname(SPI_tuptable->tupdesc, i + 1));
-			result->coltypes[i] = SPI_gettypeid(SPI_tuptable->tupdesc, i + 1);
-		}
-		result->nrows = (int) SPI_processed;
-		result->rows = palloc(sizeof(char *) * Max(result->nrows, 1));
-		result->hashes = palloc(sizeof(uint64) * Max(result->nrows, 1));
-		for (i = 0; i < result->nrows; i++)
-		{
-			StringInfoData row;
-			uint64		h;
-
-			initStringInfo(&row);
-			h = row_json(&row, SPI_tuptable->vals[i], SPI_tuptable->tupdesc);
-			result->rows[i] = row.data;
-			result->bytes += row.len;
-			result->hashes[i] = h;
-			result->xor ^= h;
-			if (i == 0)
-				result->first = h;
-			result->last = h;
-		}
+		result->bytes = dest.bytes;
 		MemoryContextSwitchTo(old);
 		disarm_rerun_limits();
 		/* A fresh parse's types are kept, for the kept plan to run with from the next run. */
@@ -2550,6 +2843,8 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 		{
 			keep_types(q, ntypes, types);
 			keep_relations(q->kept, plan);
+			/* Unsaved, it would last until the batch ends: a batch of first runs holds no plan of each. */
+			SPI_freeplan(plan);
 		}
 		leave_role();
 		SetUserIdAndSecContext(save_user, save_sec);
@@ -2647,13 +2942,11 @@ run_one(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **error
 }
 
 /*
- * The rows of a diff, grouped by content: an open-addressed table from a row's text to its group,
- * probed by the row's hash, and each group's counts and queue.
+ * The rows of a diff, grouped by content: an open-addressed table from a row's keyed hash to its group, and each group's counts and queue. The hash is the row's identity: the kept result has no text to confirm it by.
  */
 typedef struct DiffGroup
 {
-	const char *row;			/* its content */
-	uint64		hash;
+	RowHash		hash;
 	int			unclaimed;		/* rows of this content in the new list that no old row kept yet */
 	int			front;			/* the first kept row of this content not placed yet, -1 for none */
 } DiffGroup;
@@ -2668,16 +2961,12 @@ typedef struct DiffTable
 
 /* The group of a row's content: a new one when `add`, else -1 when there is none. */
 static int
-diff_group(DiffTable *t, const char *row, uint64 hash, bool add)
+diff_group(DiffTable *t, RowHash hash, bool add)
 {
-	/* The row hash's high bits mixed into its low ones (murmur3's finalizer), which pick the slot. */
-	uint64		h = hash;
 	uint64		i;
 
-	h ^= h >> 33;
-	h *= UINT64CONST(0xff51afd7ed558ccd);
-	h ^= h >> 33;
-	for (i = h & t->mask;; i = (i + 1) & t->mask)
+	/* Keyed, every bit of it is as good as random: its low bits pick the slot. */
+	for (i = hash.a & t->mask;; i = (i + 1) & t->mask)
 	{
 		int			g = t->slots[i];
 
@@ -2686,14 +2975,13 @@ diff_group(DiffTable *t, const char *row, uint64 hash, bool add)
 			if (!add)
 				return -1;
 			g = t->ngroups++;
-			t->groups[g].row = row;
 			t->groups[g].hash = hash;
 			t->groups[g].unclaimed = 0;
 			t->groups[g].front = -1;
 			t->slots[i] = g;
 			return g;
 		}
-		if (t->groups[g].hash == hash && strcmp(t->groups[g].row, row) == 0)
+		if (t->groups[g].hash.a == hash.a && t->groups[g].hash.b == hash.b)
 			return g;
 	}
 }
@@ -2717,8 +3005,8 @@ fenwick_remove(int *tree, int size, int k)
 }
 
 /*
- * The edits that turn one list of rows into another, rows matched by their content, a repeated row
- * by its occurrence: removals from the end, so each index is still the old one; then each new
+ * The edits that turn the kept result's rows into a run's, rows matched by their keyed hashes, a
+ * repeated row by its occurrence: removals from the end, so each index is still the old one; then each new
  * position in order, the old row of that content that comes first moved there, or the row added.
  *
  * Rows are matched through a hash table of their contents, and the rows kept wait in one queue
@@ -2726,7 +3014,7 @@ fenwick_remove(int *tree, int size, int k)
  * row's index, the rows not placed yet before it, which a Fenwick tree counts in log n.
  */
 static void
-edits_json(StringInfo s, LiveResult *before, LiveResult *after)
+edits_json(StringInfo s, KeptResult *before, LiveResult *after)
 {
 	int			nb = before->nrows;
 	int			na = after->nrows;
@@ -2750,7 +3038,7 @@ edits_json(StringInfo s, LiveResult *before, LiveResult *after)
 	t.ngroups = 0;
 	for (i = 0; i < na; i++)
 	{
-		after_group[i] = diff_group(&t, after->rows[i], after->hashes[i], true);
+		after_group[i] = diff_group(&t, after->hashes[i], true);
 		t.groups[after_group[i]].unclaimed++;
 	}
 
@@ -2758,7 +3046,7 @@ edits_json(StringInfo s, LiveResult *before, LiveResult *after)
 	/* From the end, each old row claims a new row of its content while one is left, else goes. */
 	for (i = nb - 1; i >= 0; i--)
 	{
-		int			g = diff_group(&t, before->rows[i], before->hashes[i], false);
+		int			g = diff_group(&t, before->hashes[i], false);
 
 		if (g >= 0 && t.groups[g].unclaimed > 0)
 		{
@@ -2830,7 +3118,7 @@ edits_json(StringInfo s, LiveResult *before, LiveResult *after)
 }
 
 static bool
-same_columns(LiveResult *a, LiveResult *b)
+same_columns(KeptResult *a, LiveResult *b)
 {
 	int			i;
 
@@ -2954,36 +3242,43 @@ refuse_too_big(Sub *s, Size len)
 	kyber_worker_wake(MyDatabaseId, true);
 }
 
-/* Keeps a result in the query's own memory, in place of the last. */
+/* Keeps what the next diff needs of a result, in the query's own memory, in place of the last. */
 static void
 keep_result(LiveQuery *q, LiveResult *result)
 {
-	MemoryContext keep = AllocSetContextCreate(q->cxt, "kyber result", ALLOCSET_SMALL_SIZES);
-	MemoryContext old = MemoryContextSwitchTo(keep);
-	LiveResult *copy = palloc0(sizeof(LiveResult));
+	MemoryContext old = MemoryContextSwitchTo(q->cxt);
+	KeptResult *kept = q->result;
 	int			i;
 
-	copy->ncols = result->ncols;
-	copy->colnames = palloc(sizeof(char *) * Max(result->ncols, 1));
-	copy->coltypes = palloc(sizeof(Oid) * Max(result->ncols, 1));
-	for (i = 0; i < result->ncols; i++)
+	if (kept == NULL)
+		kept = q->result = palloc0(sizeof(KeptResult));
+	if (kept->nrows != result->nrows || kept->hashes == NULL)
 	{
-		copy->colnames[i] = pstrdup(result->colnames[i]);
-		copy->coltypes[i] = result->coltypes[i];
+		if (kept->hashes)
+			pfree(kept->hashes);
+		kept->hashes = palloc(sizeof(RowHash) * Max(result->nrows, 1));
+		kept->nrows = result->nrows;
 	}
-	copy->nrows = result->nrows;
-	copy->xor = result->xor;
-	copy->first = result->first;
-	copy->last = result->last;
-	copy->rows = palloc(sizeof(char *) * Max(result->nrows, 1));
-	for (i = 0; i < result->nrows; i++)
-		copy->rows[i] = pstrdup(result->rows[i]);
-	copy->hashes = palloc(sizeof(uint64) * Max(result->nrows, 1));
-	memcpy(copy->hashes, result->hashes, sizeof(uint64) * result->nrows);
+	memcpy(kept->hashes, result->hashes, sizeof(RowHash) * result->nrows);
+	if (!same_columns(kept, result))
+	{
+		for (i = 0; i < kept->ncols; i++)
+			pfree(kept->colnames[i]);
+		if (kept->colnames)
+		{
+			pfree(kept->colnames);
+			pfree(kept->coltypes);
+		}
+		kept->ncols = result->ncols;
+		kept->colnames = palloc(sizeof(char *) * Max(result->ncols, 1));
+		kept->coltypes = palloc(sizeof(Oid) * Max(result->ncols, 1));
+		for (i = 0; i < result->ncols; i++)
+		{
+			kept->colnames[i] = pstrdup(result->colnames[i]);
+			kept->coltypes[i] = result->coltypes[i];
+		}
+	}
 	MemoryContextSwitchTo(old);
-	MemoryContextDelete(q->result_cxt);
-	q->result_cxt = keep;
-	q->result = copy;
 }
 
 /* Whether `snap` shows any of these committed xids. */
@@ -3232,6 +3527,32 @@ recheck_subscribers(LiveQuery *q)
 	return true;
 }
 
+/* An error body to each of these subscriptions, after which each is gone. */
+static void
+deliver_error(List *to, const char *message, int code)
+{
+	StringInfoData body;
+	SharedBody	one = NO_SHARED_BODY;
+	ListCell   *lc;
+
+	initStringInfo(&body);
+	appendStringInfoString(&body, "{\"error\":");
+	escape_json(&body, message);
+	appendStringInfoString(&body, ",\"code\":");
+	escape_json(&body, unpack_sql_state(code));
+	foreach(lc, to)
+		(void) deliver(lfirst(lc), body.data, NULL, false, &one);
+	release_body(&one);
+}
+
+/* Ends a query: each of its subscriptions gets the reason, and the batch drops it once it commits. */
+static void
+fail_query(LiveQuery *q, const char *message, int code)
+{
+	deliver_error(q->members, message, code);
+	q->dead = true;
+}
+
 /*
  * Reruns the dirty queries, oldest first and up to the cap, in one REPEATABLE READ transaction,
  * registers what each read, and queues for each of its subscriptions: the whole result to one that
@@ -3251,6 +3572,7 @@ run_batch(void)
 	dlist_iter	iter;
 	MemoryContext batch;
 	MemoryContext outer = CurrentMemoryContext;
+	MemoryContext run;
 	Snapshot	snap;
 	bool		wrote = false;
 	bool		ran = false;
@@ -3306,6 +3628,8 @@ run_batch(void)
 	full_owner = InvalidOid;
 	INSTR_TIME_SET_CURRENT(started);
 	woken = started;
+	/* What each run makes goes when the next begins: a batch holds one result at a time, not all it made. */
+	run = AllocSetContextCreate(batch, "kyber run", ALLOCSET_DEFAULT_SIZES);
 	foreach(lc, dirty)
 	{
 		LiveQuery	   *q = lfirst(lc);
@@ -3382,6 +3706,9 @@ run_batch(void)
 		}
 		runs++;
 		ran = true;
+		MemoryContextReset(run);
+		MemoryContextSwitchTo(run);
+		budget_walk_if_due();
 		initStringInfo(&readset);
 		clear_dirty(q);
 		q->held = false;
@@ -3404,7 +3731,7 @@ run_batch(void)
 		SetCurrentStatementStartTimestamp();
 		pgstat_report_activity(STATE_RUNNING, q->query);
 		INSTR_TIME_SET_CURRENT(run_time);
-		result = run_one(q, batch, &readset, &error);
+		result = run_one(q, run, &readset, &error);
 		snap = batch_snapshot;
 		INSTR_TIME_SET_CURRENT(run_ended);
 		/*
@@ -3443,26 +3770,12 @@ run_batch(void)
 		}
 		if (result == NULL)
 		{
-			StringInfoData body;
-
-			initStringInfo(&body);
-			appendStringInfoString(&body, "{\"error\":");
 			/* The run was read-only: a write it tried is the query's, refused as the observer refuses one. */
 			if (error && error->sqlerrcode == ERRCODE_READ_ONLY_SQL_TRANSACTION)
-				escape_json(&body, psprintf("A live query cannot write: %s", error->message ? error->message : "it tried to"));
+				fail_query(q, psprintf("A live query cannot write: %s", error->message ? error->message : "it tried to"), error->sqlerrcode);
 			else
-				escape_json(&body, error && error->message ? error->message : "the query failed");
-			appendStringInfoString(&body, ",\"code\":");
-			escape_json(&body, error ? unpack_sql_state(error->sqlerrcode) : "XX000");
-			{
-				SharedBody	one = NO_SHARED_BODY;
-
-				foreach(mc, q->members)
-					(void) deliver(lfirst(mc), body.data, NULL, false, &one);
-				release_body(&one);
-			}
+				fail_query(q, error && error->message ? error->message : "the query failed", error ? error->sqlerrcode : ERRCODE_INTERNAL_ERROR);
 			wrote = true;
-			q->dead = true;
 			list_free(txids);
 			continue;
 		}
@@ -3488,6 +3801,24 @@ run_batch(void)
 		txids = shown;
 		kyber_decoder_set(dctx, q->id, readset.data, readset.len);
 		note_coarse(q, result->coarse);
+
+		/*
+		 * Its read set is counted now, its hashes before they are kept: a query that grew past the budget is the one told, the others untouched, and what it held goes with it. One whose result and read set did not grow runs on, even if the setting was lowered under it.
+		 */
+		budget_charge(q);
+		if (budget_grew(q, result->nrows, readset.len) && budget_limit() > 0)
+		{
+			Size		hashes = sizeof(RowHash) * result->nrows;
+			Size		had = q->result ? sizeof(RowHash) * q->result->nrows : 0;
+
+			if (budget_used() + (hashes > had ? hashes - had : 0) > budget_limit())
+			{
+				fail_query(q, psprintf("the live query would take kyber's worker past kyber.max_worker_memory (%d kB, %zu kB in use): raise the setting, close other live queries, or read fewer rows", kyber_max_worker_memory, budget_used() / 1024), ERRCODE_CONFIGURATION_LIMIT_EXCEEDED);
+				wrote = true;
+				list_free(txids);
+				continue;
+			}
+		}
 
 		columns = q->result == NULL || !same_columns(q->result, result);
 		initStringInfo(&whole);
@@ -3535,7 +3866,10 @@ run_batch(void)
 		release_body(&one_whole);
 		release_body(&one_edit);
 		if (columns || changed)
+		{
 			keep_result(q, result);
+			budget_charge(q);
+		}
 		list_free(txids);
 		/* A first result that found no room: the query waits, and when there is room runs again. */
 		if (has_fresh(q))
@@ -3558,6 +3892,7 @@ run_batch(void)
 		if (((LiveQuery *) lfirst(lc))->dead)
 			drop_query(lfirst(lc));
 	list_free(dirty);
+	budget_walk_if_due();
 	return ran;
 }
 
@@ -3738,6 +4073,9 @@ publish_progress(XLogRecPtr decoded)
 	my_db->conflicts = conflicts;
 	my_db->checks = kyber_decoder_checks(dctx);
 	my_db->ncoarse = ncoarse;
+	my_db->memory = budget_used();
+	my_db->max_memory = budget_limit();
+	my_db->decoding = decoding;
 	SpinLockRelease(&shared->mutex);
 	if (advanced && wanted)
 		ConditionVariableBroadcast(&my_db->cv);
@@ -3766,6 +4104,8 @@ worker_exit(int code, Datum arg)
 		mine = true;
 		requests = db->requests;
 		db->requests = InvalidDsaPointer;
+		db->memory = 0;
+		db->decoding = 0;
 	}
 	if (db->latch == MyLatch)
 		db->latch = NULL;
@@ -3824,7 +4164,10 @@ kyber_worker_main(Datum arg)
 	SetConfigOption("client_encoding", GetDatabaseEncodingName(), PGC_USERSET, PGC_S_SESSION);
 	kyber_capture_in_server = true;
 
+	if (!pg_strong_random(row_key, sizeof(row_key)))
+		elog(ERROR, "kyber: could not draw the key of the worker's row hashes");
 	worker_cxt = AllocSetContextCreate(TopMemoryContext, "kyber worker", ALLOCSET_DEFAULT_SIZES);
+	row_cxt = AllocSetContextCreate(worker_cxt, "kyber row", ALLOCSET_DEFAULT_SIZES);
 	ctl.keysize = sizeof(int64);
 	ctl.entrysize = sizeof(SubEntry);
 	ctl.hcxt = worker_cxt;
@@ -3848,6 +4191,7 @@ kyber_worker_main(Datum arg)
 				 errhint("Clients subscribe again each time it does. Set hot_standby_feedback = on.")));
 	start_decoding();
 	(void) read_database_owner();
+	budget_walk();
 
 	/* A new worker knows no subscription: what a previous one left queued goes before any client can reach this one. */
 	kyber_delivery_set_limit();
@@ -3916,6 +4260,7 @@ kyber_worker_main(Datum arg)
 		if (sweep || TimestampDifferenceExceeds(last_expire, GetCurrentTimestamp(), 1000))
 		{
 			expire_channels();
+			budget_walk();
 			last_expire = GetCurrentTimestamp();
 		}
 		publish_progress(decoded);

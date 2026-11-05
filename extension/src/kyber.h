@@ -45,6 +45,8 @@
 
 /* kyber.c */
 extern int kyber_max_result_rows;
+extern int kyber_max_result_bytes;
+extern int kyber_max_worker_memory;
 extern bool kyber_worker_enabled;
 extern int kyber_rerun_timeout;
 extern int kyber_rerun_lock_timeout;
@@ -66,6 +68,7 @@ struct LogicalDecodingContext;
 extern void kyber_decoder_set(struct LogicalDecodingContext *ctx, int64 id, const char *readset, Size size);
 extern void kyber_decoder_drop(struct LogicalDecodingContext *ctx, int64 id);
 extern uint64 kyber_decoder_checks(struct LogicalDecodingContext *ctx);
+extern Size kyber_decoder_bytes(struct LogicalDecodingContext *ctx, int64 id);
 
 /* worker.c */
 extern void kyber_worker_init(void);

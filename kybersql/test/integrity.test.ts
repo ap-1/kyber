@@ -133,7 +133,8 @@ describe("the change stream", { skip }, () => {
     await live.sync();
     const batches = reader.drain();
     assert.equal(live.repairs, 1);
-    assert.ok(batches.at(-1)!.resynced, "the batch after the repair is marked resynced");
+    // An empty delivery can find the gap before the second write does, so the repair is not always the last batch.
+    assert.ok(batches.some((b) => b.resynced), "the batch after the repair is marked resynced");
     assert.deepEqual(
       batches.flatMap((b) => b.events.map((e) => [e.kind, (e as { row: { id: number } }).row.id])),
       [["added", 1], ["added", 2]],
@@ -185,6 +186,22 @@ describe("the change stream", { skip }, () => {
     assert.equal(live.repairs, 1);
     assert.deepEqual(live.data.map((r) => r.id), [30, 31, 32]);
     await live.close();
+  });
+
+  test("a row crafted to collide with the last under the digest's hash is delivered as the change it is", async () => {
+    // Found by a cycle search of FNV-1a 64 over these rows' encoding, as anyone who writes a row can find them.
+    const [from, to] = ["ilfgkknfenieokok", "mmgcjokmmlncnogl"];
+    assert.equal(hex(rowHash([from])), hex(rowHash([to])));
+    await sql.query("drop table if exists integ_collide");
+    await sql.query("create table integ_collide (id int primary key, v text not null)");
+    await sql.query("insert into integ_collide values (1, $1), (2, 'next')", [from]);
+    const live = await sql.watch<{ v: string }>("select v from integ_collide order by id", []);
+    await sql.query("update integ_collide set v = $1 where id = 1", [to]);
+    await live.sync();
+    assert.deepEqual(live.data.map((r) => r.v), [to, "next"]);
+    assert.equal(live.repairs, 0);
+    await live.close();
+    await sql.query("drop table integ_collide");
   });
 
   test("a clean stream needs no repair", async () => {

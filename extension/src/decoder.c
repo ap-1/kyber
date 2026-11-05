@@ -1061,6 +1061,16 @@ kyber_decoder_checks(LogicalDecodingContext *ctx)
 	return ((State *) ctx->output_plugin_private)->checks;
 }
 
+/* What a read set holds, for the worker's budget; the indexes' buckets it shares are counted with the rest. */
+Size
+kyber_decoder_bytes(LogicalDecodingContext *ctx, int64 id)
+{
+	State	   *st = ctx->output_plugin_private;
+	SubEntry   *e = hash_search(st->subs, &id, HASH_FIND, NULL);
+
+	return e ? MemoryContextMemAllocated(e->sub->cxt, true) : 0;
+}
+
 void
 kyber_decoder_drop(LogicalDecodingContext *ctx, int64 id)
 {
