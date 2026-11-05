@@ -372,6 +372,53 @@ describe("the Postgres client", { skip }, () => {
       assert.deepEqual(await ids(), [1, 3]);
     });
 
+    test("a statement issued as the transaction ends is refused, never run outside it", async () => {
+      await reset();
+      for (const fails of [true, false]) {
+        let late: Promise<unknown> | undefined;
+        const outcome = sql.transaction(async (tx) => {
+          // Pipelined ahead of the COMMIT or ROLLBACK, which then waits behind it while the late statement is issued.
+          void tx.query("select pg_sleep(0.2)").catch(() => {});
+          setTimeout(() => (late = tx.query("insert into t_nested values (1)").then(() => "ran", (e: { code?: string }) => e.code)), 50);
+          if (fails) throw new Error("no");
+        });
+        await outcome.catch(() => {});
+        assert.equal(await late, "UNSAFE_TRANSACTION");
+        assert.deepEqual(await ids(), []);
+      }
+    });
+
+    test("a nested transaction's handle ends with the transaction around it, and as its own function settles", async () => {
+      await reset();
+      let saved: Transaction | undefined;
+      let release!: () => void;
+      const released = new Promise<void>((r) => (release = r));
+      let inner: Promise<unknown> | undefined;
+      await sql.transaction(async (tx) => {
+        inner = tx.transaction(async (sp) => {
+          saved = sp;
+          await released;
+        });
+        await new Promise((r) => setTimeout(r, 20));
+      });
+      await assert.rejects(saved!.query("select 1"), (e: { code?: string; message: string }) => e.code === "UNSAFE_TRANSACTION" && !/reserve/.test(e.message));
+      release();
+      await assert.rejects(inner!, (e: { code?: string; message: string }) => e.code === "UNSAFE_TRANSACTION" && !/reserve/.test(e.message));
+      await sql.transaction(async (tx) => {
+        let late: Promise<unknown> | undefined;
+        await assert.rejects(
+          tx.transaction(async (sp) => {
+            void sp.query("select pg_sleep(0.1)").catch(() => {});
+            setTimeout(() => (late = sp.query("insert into t_nested values (9)").then(() => "ran", (e: { code?: string }) => e.code)), 20);
+            throw new Error("undone");
+          }),
+          /undone/,
+        );
+        assert.equal(await late, "UNSAFE_TRANSACTION");
+      });
+      assert.deepEqual(await ids(), []);
+    });
+
     test("the transaction around it rolling back takes it along", async () => {
       await reset();
       await assert.rejects(

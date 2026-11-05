@@ -248,6 +248,9 @@ function transactionMode(o: TransactionOptions): string {
   return `begin${mode.toLowerCase()}`;
 }
 
+/** What a statement on a transaction that has ended rejects with. */
+const ended = () => Object.assign(new Error("The transaction has ended"), { code: "UNSAFE_TRANSACTION" });
+
 /** A transaction's statements, on the connection it holds; a nested one's are the same connection's, inside a savepoint. */
 class Tx implements Transaction {
   readonly #h: PgHandle;
@@ -256,7 +259,8 @@ class Tx implements Transaction {
   /** How many savepoints the whole transaction has made, which names each. */
   readonly #made: { n: number };
   #ended = false;
-  #nested = false;
+  /** The nested transaction open on it, which ends with it. */
+  #inner: Tx | undefined;
 
   constructor(h: PgHandle, link: Link, rows: RowDecoder, made: { n: number } = { n: 0 }) {
     this.#h = h;
@@ -268,10 +272,11 @@ class Tx implements Transaction {
   /** From here it refuses statements: what it was for has committed or rolled back. */
   static end(tx: Tx): void {
     tx.#ended = true;
+    if (tx.#inner) Tx.end(tx.#inner);
   }
 
   query(q: unknown, input?: unknown, options?: QueryOptions): Promise<any> {
-    if (this.#ended) return Promise.reject(Object.assign(new Error("The transaction has ended"), { code: "UNSAFE_TRANSACTION" }));
+    if (this.#ended) return Promise.reject(ended());
     try {
       return run(this.#h, this.#link, statementOf(q, input, options?.signal, this.#rows), false);
     } catch (e) {
@@ -281,13 +286,13 @@ class Tx implements Transaction {
   }
 
   async transaction<T>(fn: (tx: Transaction) => Promise<T>): Promise<T> {
-    if (this.#ended) throw Object.assign(new Error("The transaction has ended"), { code: "UNSAFE_TRANSACTION" });
+    if (this.#ended) throw ended();
     // Savepoints are a stack on one connection: a second opened beside the first would end with it.
-    if (this.#nested) throw new TypeError("This transaction already has a nested transaction open: await it before starting another");
-    this.#nested = true;
+    if (this.#inner) throw new TypeError("This transaction already has a nested transaction open: await it before starting another");
     const name = `kybersql_${++this.#made.n}`;
     const h = this.#h;
     const inner = new Tx(h, this.#link, this.#rows, this.#made);
+    this.#inner = inner;
     const undo = async () => {
       await control(h, `rollback to savepoint ${name}`);
       await control(h, `release savepoint ${name}`);
@@ -298,9 +303,13 @@ class Tx implements Transaction {
       try {
         value = await fn(inner);
       } catch (e) {
-        await undo().catch(() => {});
+        // Ended before what ends it is sent: a statement issued behind it would run outside it.
+        Tx.end(inner);
+        if (!this.#ended) await undo().catch(() => {});
         throw e;
       }
+      Tx.end(inner);
+      if (this.#ended) throw ended();
       try {
         await control(h, `release savepoint ${name}`);
       } catch (e) {
@@ -312,7 +321,7 @@ class Tx implements Transaction {
       return value;
     } finally {
       Tx.end(inner);
-      this.#nested = false;
+      this.#inner = undefined;
     }
   }
 }
@@ -393,14 +402,16 @@ export class Postgres {
         await began;
         value = await fn(tx);
       } catch (e) {
+        // Ended before what ends it is sent: a statement issued behind it would run outside the transaction, and persist.
+        Tx.end(tx);
         await control(h, "rollback").catch(() => {});
         throw e;
       }
+      Tx.end(tx);
       // A COMMIT of a failed transaction answers ROLLBACK: it did not commit.
       if ((await control(h, "commit")) === "ROLLBACK") throw new Error("The transaction did not commit: a statement in it failed");
       return value;
     } finally {
-      Tx.end(tx);
       h.release();
     }
   }
