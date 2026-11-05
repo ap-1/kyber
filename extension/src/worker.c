@@ -213,7 +213,7 @@ require_shared(void)
 	if (shared == NULL)
 		ereport(ERROR,
 				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
-				 errmsg("live queries inside the server need kyber preloaded"),
+				 errmsg("live queries inside the server need kyber preloaded (shared_preload_libraries)"),
 				 errhint("Set shared_preload_libraries = 'kyber' and restart the server.")));
 }
 
@@ -2339,28 +2339,58 @@ result_json(StringInfo body, LiveResult *result, List *txids)
 	txids_json(body, txids);
 }
 
+/* One body's text in shared memory, shared by the subscriptions it goes to with the same delivery number. */
+typedef struct SharedBody
+{
+	dsa_pointer text;
+	Size		len;
+	int64		n;
+} SharedBody;
+
+#define NO_SHARED_BODY {InvalidDsaPointer, 0, 0}
+
+static void
+release_body(SharedBody *shared)
+{
+	kyber_text_release(shared->text, shared->len);
+	shared->text = InvalidDsaPointer;
+}
+
 /*
  * Queues a body for a subscription, its delivery number and, for a result, the result's digest
  * added: `body` is the JSON object without its closing brace. Says what became of it (delivery.c);
- * only a body queued takes the number.
+ * only a body queued takes the number. The same body at the same number is the same text, which
+ * goes into shared memory once.
  */
 static KyberQueued
-deliver(Sub *s, const char *body, LiveResult *result, bool first)
+deliver(Sub *s, const char *body, LiveResult *result, bool first, SharedBody *one)
 {
-	StringInfoData b;
+	int64		n = s->delivered + 1;
+	int64		seq = (int64) pg_atomic_fetch_add_u64(&shared->next_id, 1);
 	KyberQueued queued;
 
-	initStringInfo(&b);
-	appendStringInfoString(&b, body);
-	appendStringInfo(&b, ",\"n\":" INT64_FORMAT, s->delivered + 1);
-	if (result)
-		appendStringInfo(&b, ",\"digest\":\"%d:%016llx:%016llx:%016llx\"", result->nrows,
-						 (unsigned long long) result->xor, (unsigned long long) result->first, (unsigned long long) result->last);
-	appendStringInfoChar(&b, '}');
-	queued = kyber_channel_queue(s->channel, s->owner, s->lease, (int64) pg_atomic_fetch_add_u64(&shared->next_id, 1), s->id, b.data, b.len, first);
+	if (DsaPointerIsValid(one->text) && one->n != n)
+		release_body(one);
+	if (DsaPointerIsValid(one->text))
+		queued = kyber_channel_queue(s->channel, s->owner, s->lease, seq, s->id, NULL, one->len, first, &one->text);
+	else
+	{
+		StringInfoData b;
+
+		initStringInfo(&b);
+		appendStringInfoString(&b, body);
+		appendStringInfo(&b, ",\"n\":" INT64_FORMAT, n);
+		if (result)
+			appendStringInfo(&b, ",\"digest\":\"%d:%016llx:%016llx:%016llx\"", result->nrows,
+							 (unsigned long long) result->xor, (unsigned long long) result->first, (unsigned long long) result->last);
+		appendStringInfoChar(&b, '}');
+		queued = kyber_channel_queue(s->channel, s->owner, s->lease, seq, s->id, b.data, b.len, first, &one->text);
+		one->len = b.len;
+		one->n = n;
+		pfree(b.data);
+	}
 	if (queued == KYBER_QUEUED)
 		s->delivered++;
-	pfree(b.data);
 	return queued;
 }
 
@@ -2374,7 +2404,12 @@ refuse_too_big(Sub *s, Size len)
 	appendStringInfoString(&body, "{\"error\":");
 	escape_json(&body, psprintf("the live query's result needs %zu bytes, more than kyber's shared memory has room for (kyber.delivery_memory is %d MB)", len, kyber_delivery_memory));
 	appendStringInfoString(&body, ",\"code\":\"54000\"");
-	(void) deliver(s, body.data, NULL, false);
+	{
+		SharedBody	one = NO_SHARED_BODY;
+
+		(void) deliver(s, body.data, NULL, false, &one);
+		release_body(&one);
+	}
 	s->lease = 0;
 	kyber_worker_wake(MyDatabaseId, true);
 }
@@ -2545,6 +2580,8 @@ run_batch(void)
 		List	   *shown = NIL;
 		ListCell   *mc;
 		XLogRecPtr	pending;
+		SharedBody	one_whole;
+		SharedBody	one_edit;
 
 		/*
 		 * A commit is decoded once its record is flushed, which can be before it is visible (while
@@ -2631,8 +2668,13 @@ run_batch(void)
 				escape_json(&body, error && error->message ? error->message : "the query failed");
 			appendStringInfoString(&body, ",\"code\":");
 			escape_json(&body, error ? unpack_sql_state(error->sqlerrcode) : "XX000");
-			foreach(mc, q->members)
-				(void) deliver(lfirst(mc), body.data, NULL, false);
+			{
+				SharedBody	one = NO_SHARED_BODY;
+
+				foreach(mc, q->members)
+					(void) deliver(lfirst(mc), body.data, NULL, false, &one);
+				release_body(&one);
+			}
 			wrote = true;
 			q->dead = true;
 			list_free(txids);
@@ -2673,6 +2715,8 @@ run_batch(void)
 			appendStringInfo(&edits, "{\"edits\":%s,", list.data);
 			txids_json(&edits, txids);
 		}
+		one_whole = (SharedBody) NO_SHARED_BODY;
+		one_edit = (SharedBody) NO_SHARED_BODY;
 		foreach(mc, q->members)
 		{
 			Sub		   *s = lfirst(mc);
@@ -2684,7 +2728,7 @@ run_batch(void)
 				if (whole.len == 0)
 					result_json(&whole, result, txids);
 				len = whole.len;
-				queued = deliver(s, whole.data, result, s->fresh);
+				queued = deliver(s, whole.data, result, s->fresh, &one_whole);
 				if (queued == KYBER_QUEUED)
 					s->fresh = false;
 				else if (queued == KYBER_NO_ROOM)
@@ -2695,12 +2739,14 @@ run_batch(void)
 			else if (changed || txids != NIL)
 			{
 				len = edits.len;
-				queued = deliver(s, edits.data, result, false);
+				queued = deliver(s, edits.data, result, false, &one_edit);
 				wrote = true;
 			}
 			if (queued == KYBER_TOO_BIG)
 				refuse_too_big(s, len);
 		}
+		release_body(&one_whole);
+		release_body(&one_edit);
 		if (columns || changed)
 			keep_result(q, result);
 		list_free(txids);

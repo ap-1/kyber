@@ -132,6 +132,33 @@ describe("delivery in shared memory", { skip: skip || !modes.includes("server") 
     await Promise.all(lives.map((l) => l.close()));
   });
 
+  test("a first result going to many new subscribers of one query is stored once", { timeout: 120_000 }, async () => {
+    // Five times shared memory's size, were each given its own copy.
+    const channels = Array.from({ length: 40 }, (_, i) => String(7700001000 + i));
+    const query = `select repeat('y', ${8 * 1024 * 1024}) as body, id from things where id = 9`;
+    const before = await server();
+    const made = await Promise.all(channels.map((c) => subscribe(c, query)));
+    const deadline = Date.now() + 20_000;
+    let state = await server();
+    while (state.undelivered_bytes < 8 * 1024 * 1024 && Date.now() < deadline) {
+      await sleep(25);
+      state = await server();
+    }
+    await sleep(200);
+    state = await server();
+    assert.ok(state.undelivered_bytes < 9 * 1024 * 1024, `one copy: ${state.undelivered_bytes} bytes`);
+    assert.equal(state.reruns - before.reruns, 1, "and one run");
+    assert.equal(state.evictions, before.evictions);
+    for (const [i, c] of channels.entries()) {
+      const rows = await first(c, made[i]!.epoch);
+      assert.equal((JSON.parse(rows[0]!.body).rows as string[][])[0]![0]!.length, 8 * 1024 * 1024);
+      await next(c, rows[0]!.seq, 0, made[i]!.epoch);
+      await sql.unsafe("select kyber.unsubscribe($1)", [made[i]!.id]);
+    }
+    await sleep(100);
+    assert.ok((await server()).undelivered_bytes < 1024 * 1024, "the last to read it frees it");
+  });
+
   test("a result larger than a channel's budget still arrives, and one larger than shared memory is refused with the reason", { timeout: 120_000 }, async () => {
     const big = await sql.unsafe<{ body: string }[]>(`select repeat('x', ${20 * 1024 * 1024}) as body from things where id = 5`).watch();
     assert.equal(big.data[0]!.body.length, 20 * 1024 * 1024);

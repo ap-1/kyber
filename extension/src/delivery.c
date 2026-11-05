@@ -12,7 +12,7 @@
  * subscription. A server that preloads kyber and runs no live query reserves a few bytes at startup
  * and maps nothing, which is what lets a fleet of small instances preload it.
  *
- * Memory is bounded by kyber.delivery_memory, the size limit of the one area of the server. A
+ * Memory is bounded by kyber.delivery_memory, the most unread bodies may hold across the server. A
  * channel may hold a quarter of it. A channel past that loses its lease (evict_channel) as a silent
  * channel does: its bodies are freed, its subscriptions dropped, and its next kyber.next() says so,
  * and the client subscribes again. No other channel notices. A first result is the one body that
@@ -62,17 +62,27 @@ typedef struct ChannelKey
 	int64		channel;
 } ChannelKey;
 
+/* A body's text, in the area, once for every subscription it went to with the same delivery number: a whole result to many new subscribers costs one copy. */
+typedef struct KyberText
+{
+	pg_atomic_uint32 refs;
+	char		text[FLEXIBLE_ARRAY_MEMBER];
+} KyberText;
+
+#define TEXT_SIZE(len) (offsetof(KyberText, text) + (len))
+
 /* A body waiting to be read, in the area. */
 typedef struct KyberBody
 {
 	dsa_pointer next;
+	dsa_pointer text;
 	int64		seq;
 	int64		sub;
 	Size		len;
-	char		text[FLEXIBLE_ARRAY_MEMBER];
 } KyberBody;
 
-#define BODY_SIZE(len) (offsetof(KyberBody, text) + (len))
+/* What a body counts for against its channel's budget: its text in full, shared or not, so that a stalled client's share does not depend on who else reads it. */
+#define BODY_SIZE(len) (sizeof(KyberBody) + (len))
 
 struct KyberChannel
 {
@@ -107,7 +117,7 @@ typedef struct KyberDelivery
 	dsa_handle	area_handle;
 	dsa_pointer table;
 	pg_atomic_uint64 next_lease;
-	pg_atomic_uint64 bytes;		/* in every channel's queue */
+	pg_atomic_uint64 bytes;		/* of the area's bodies and texts */
 	pg_atomic_uint64 evictions;
 } KyberDelivery;
 
@@ -166,7 +176,7 @@ make_area(void)
 
 	area = dsa_create(delivery->tranche);
 	dsa_pin(area);
-	dsa_set_size_limit(area, area_limit());
+	dsa_set_size_limit(area, area_limit() * 2);
 	delivery->table = dsa_allocate_extended(area, sizeof(ChannelTable), DSA_ALLOC_ZERO);
 	table = dsa_get_address(area, delivery->table);
 	LWLockInitialize(&table->channels_lock, delivery->tranche);
@@ -228,13 +238,15 @@ void
 kyber_delivery_set_limit(void)
 {
 	kyber_delivery_attach();
-	dsa_set_size_limit(area, area_limit());
+	dsa_set_size_limit(area, area_limit() * 2);
 }
 
 /*
- * Memory from the area, or invalid when it has none. The area's limit answers invalid; a shared
- * memory device that is full (Docker's /dev/shm is 64 MB unless told otherwise) raises an error,
- * with the area's lock held, and is the same answer. The caller holds no lock of its own.
+ * Memory from the area, or invalid when what is held already leaves no room for it. The area maps
+ * twice that at most, since its segments grow by doubling and a large body needs one piece: the
+ * difference is what lets a body up to the limit fit while small ones pin parts of old segments.
+ * A shared memory device that is full (Docker's /dev/shm is 64 MB unless told otherwise) raises an
+ * error, with the area's lock held, and is the same answer. The caller holds no lock of its own.
  */
 static dsa_pointer
 try_allocate(Size size)
@@ -242,6 +254,8 @@ try_allocate(Size size)
 	MemoryContext cxt = CurrentMemoryContext;
 	volatile dsa_pointer p = InvalidDsaPointer;
 
+	if (pg_atomic_read_u64(&delivery->bytes) + size > area_limit())
+		return InvalidDsaPointer;
 	PG_TRY();
 	{
 		p = dsa_allocate_extended(area, size, DSA_ALLOC_HUGE | DSA_ALLOC_NO_OOM);
@@ -288,6 +302,35 @@ make_key(ChannelKey *key, int64 channel, Oid owner)
 	key->channel = channel;
 }
 
+/* Lets go of a body's text; the last to hold it frees it. */
+void
+kyber_text_release(dsa_pointer p, Size len)
+{
+	KyberText  *t;
+
+	if (!DsaPointerIsValid(p))
+		return;
+	t = dsa_get_address(area, p);
+	if (pg_atomic_fetch_sub_u32(&t->refs, 1) == 1)
+	{
+		pg_atomic_sub_fetch_u64(&delivery->bytes, TEXT_SIZE(len));
+		dsa_free(area, p);
+	}
+}
+
+/* Frees a body, and returns the next. */
+static dsa_pointer
+free_body(dsa_pointer p)
+{
+	KyberBody  *b = dsa_get_address(area, p);
+	dsa_pointer next = b->next;
+
+	kyber_text_release(b->text, b->len);
+	pg_atomic_sub_fetch_u64(&delivery->bytes, sizeof(KyberBody));
+	dsa_free(area, p);
+	return next;
+}
+
 /* Frees a channel's queue. With its lock exclusive. */
 static void
 free_queue(KyberChannel *c)
@@ -295,14 +338,7 @@ free_queue(KyberChannel *c)
 	dsa_pointer p = c->head;
 
 	while (DsaPointerIsValid(p))
-	{
-		KyberBody  *b = dsa_get_address(area, p);
-		dsa_pointer next = b->next;
-
-		pg_atomic_sub_fetch_u64(&delivery->bytes, BODY_SIZE(b->len));
-		dsa_free(area, p);
-		p = next;
-	}
+		p = free_body(p);
 	c->head = c->tail = InvalidDsaPointer;
 	c->bytes = 0;
 }
@@ -470,15 +506,11 @@ kyber_channel_touch(int64 channel, int64 after, Oid owner, bool reading, bool *t
 		while (DsaPointerIsValid(c->head))
 		{
 			KyberBody  *b = dsa_get_address(area, c->head);
-			dsa_pointer next = b->next;
-			Size		size = BODY_SIZE(b->len);
 
 			if (b->seq > after)
 				break;
-			dsa_free(area, c->head);
-			c->head = next;
-			c->bytes -= size;
-			pg_atomic_sub_fetch_u64(&delivery->bytes, size);
+			c->bytes -= BODY_SIZE(b->len);
+			c->head = free_body(c->head);
 		}
 		if (!DsaPointerIsValid(c->head))
 			c->tail = InvalidDsaPointer;
@@ -540,7 +572,7 @@ kyber_channel_read(KyberChannel *c, int64 channel, Oid owner, int64 after, int l
 				}
 				rows[n].seq = b->seq;
 				rows[n].sub = b->sub;
-				rows[n].body = cstring_to_text_with_len(b->text, (int) b->len);
+				rows[n].body = cstring_to_text_with_len(((KyberText *) dsa_get_address(area, b->text))->text, (int) b->len);
 				bytes += b->len;
 				n++;
 			}
@@ -621,9 +653,13 @@ kyber_channel_room(int64 channel, Oid owner, uint64 lease, Size need)
  * KYBER_QUEUED, KYBER_NO_ROOM (only for a first result: nothing was queued), KYBER_GONE (the
  * subscription's lease is over, and nothing more will reach it) or KYBER_TOO_BIG (the area could
  * not hold it, were it alone there).
+ *
+ * *shared_text is the same text already in the area, which this body shares, or invalid, when it
+ * is set to the copy made here. The caller holds a reference to it, and lets go with
+ * kyber_text_release when it has no more bodies to share it.
  */
 KyberQueued
-kyber_channel_queue(int64 channel, Oid owner, uint64 lease, int64 seq, int64 sub, const char *text, Size len, bool first)
+kyber_channel_queue(int64 channel, Oid owner, uint64 lease, int64 seq, int64 sub, const char *text, Size len, bool first, dsa_pointer *shared_text)
 {
 	ChannelKey	key;
 	KyberChannel *c;
@@ -665,33 +701,47 @@ kyber_channel_queue(int64 channel, Oid owner, uint64 lease, int64 seq, int64 sub
 	}
 
 	/* A first result waits for the area as it waits for its channel: it evicts nobody, and many of them at once would evict everybody. */
-	if (first)
+	if (!DsaPointerIsValid(*shared_text))
 	{
-		if (size > area_limit())
-			return KYBER_TOO_BIG;
-		p = try_allocate(size);
-		if (!DsaPointerIsValid(p))
-			return pg_atomic_read_u64(&delivery->bytes) > 0 ? KYBER_NO_ROOM : KYBER_TOO_BIG;
+		dsa_pointer t;
+
+		if (first)
+		{
+			if (TEXT_SIZE(len) > area_limit())
+				return KYBER_TOO_BIG;
+			t = try_allocate(TEXT_SIZE(len));
+			if (!DsaPointerIsValid(t))
+				return pg_atomic_read_u64(&delivery->bytes) > 0 ? KYBER_NO_ROOM : KYBER_TOO_BIG;
+		}
+		else
+		{
+			t = kyber_delivery_allocate(TEXT_SIZE(len));
+			if (!DsaPointerIsValid(t))
+				return KYBER_TOO_BIG;
+		}
+		pg_atomic_init_u32(&((KyberText *) dsa_get_address(area, t))->refs, 1);
+		memcpy(((KyberText *) dsa_get_address(area, t))->text, text, len);
+		pg_atomic_add_fetch_u64(&delivery->bytes, TEXT_SIZE(len));
+		*shared_text = t;
 	}
-	else
-	{
-		p = kyber_delivery_allocate(size);
-		if (!DsaPointerIsValid(p))
-			return KYBER_TOO_BIG;
-	}
+	p = first ? try_allocate(sizeof(KyberBody)) : kyber_delivery_allocate(sizeof(KyberBody));
+	if (!DsaPointerIsValid(p))
+		return first ? KYBER_NO_ROOM : KYBER_TOO_BIG;
 	b = dsa_get_address(area, p);
 	b->next = InvalidDsaPointer;
+	b->text = *shared_text;
 	b->seq = seq;
 	b->sub = sub;
 	b->len = len;
-	memcpy(b->text, text, len);
+	pg_atomic_fetch_add_u32(&((KyberText *) dsa_get_address(area, *shared_text))->refs, 1);
+	pg_atomic_add_fetch_u64(&delivery->bytes, sizeof(KyberBody));
 
 	/* Allocating may have evicted this very channel, and nothing else takes a body from under it. */
 	LWLockAcquire(&table->channels_lock, LW_SHARED);
 	if (lookup(&key) != c)
 	{
 		LWLockRelease(&table->channels_lock);
-		dsa_free(area, p);
+		(void) free_body(p);
 		return KYBER_GONE;
 	}
 	LWLockAcquire(&c->lock, LW_EXCLUSIVE);
@@ -699,7 +749,7 @@ kyber_channel_queue(int64 channel, Oid owner, uint64 lease, int64 seq, int64 sub
 	if (c->lease != lease)
 	{
 		LWLockRelease(&c->lock);
-		dsa_free(area, p);
+		(void) free_body(p);
 		return KYBER_GONE;
 	}
 	if (DsaPointerIsValid(c->tail))
@@ -708,7 +758,6 @@ kyber_channel_queue(int64 channel, Oid owner, uint64 lease, int64 seq, int64 sub
 		c->head = p;
 	c->tail = p;
 	c->bytes += size;
-	pg_atomic_add_fetch_u64(&delivery->bytes, size);
 	LWLockRelease(&c->lock);
 	if (!c->wake)
 	{

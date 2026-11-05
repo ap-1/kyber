@@ -39,13 +39,15 @@ Results and requests travel through shared memory, never a table (`extension/src
 | | |
 | --- | --- |
 | What holds it | One dynamic shared memory area for the server, made at its first subscription and growing on use. A server that preloads kyber and runs no live query reserves a few hundred bytes more at startup than it would otherwise, and maps nothing |
-| The limit | `kyber.delivery_memory`, 64 MB by default (`SIGHUP`): the area, over every database. A channel, one client process's, may hold a quarter of it |
+| The limit | `kyber.delivery_memory`, 64 MB by default (`SIGHUP`): what bodies may hold in the area, over every database. The area maps at most twice that, since it grows by doubling and a large body needs one piece. A channel, one client process's, may hold a quarter of the limit |
 | A channel past its share | Evicted, as a channel silent for a lease is: its bodies are freed, its subscriptions dropped, and its next `kyber.next` says `{"expired":true}`, once, so the client subscribes again and gets each result whole, as a resync. No other channel notices |
 | A first result | Waits for room rather than evicting anyone, and does not hold back the position others wait for. A client subscribing to more than a channel holds gets its results as fast as it reads them |
 | A result larger than a channel's share | Arrives alone, when its channel has nothing else queued |
 | A result larger than the area | Refused: the live query ends with the sizes in its `LiveError` |
 | The area is full | Any body but a first result evicts the channel holding the most. A full shared memory device (Docker's `/dev/shm` is 64 MB unless told otherwise) counts as a full area |
 | `kyber.server()` | `undelivered_bytes` and `evictions`, for watching it |
+
+A body's text is stored once for every subscription it goes to with the same delivery number, so a large result going to many new subscribers of one query costs one copy, though it counts in full against each channel's share.
 
 A channel belongs to the database and role that called it, so a role reads and acknowledges only its own, and another role's use of the same number is another channel.
 
@@ -58,7 +60,7 @@ Reruns only read and delivery writes nothing, so from Postgres 16, which can dec
 | | Primary | Standby |
 | --- | --- | --- |
 | Files | Installed: `CREATE EXTENSION kyber` runs here, and its catalogs replicate. Its validator loads the library into that session, which does nothing beyond defining the settings | Installed |
-| Settings | `wal_level = logical`, on Postgres 19 or `effective_wal_level` logical through a logical slot. Preload not needed: `kyber.subscribe` here says `live queries inside the server need kyber preloaded` and hints at `shared_preload_libraries`. Preloaded, `kyber.worker = off` keeps the worker off, and it says `live queries are turned off on this server (kyber.worker = off)` | `shared_preload_libraries = 'kyber'`, `wal_level = logical`, `hot_standby_feedback = on`, and a physical slot from the primary |
+| Settings | `wal_level = logical`, on Postgres 19 or `effective_wal_level` logical through a logical slot. Preload not needed: `kyber.subscribe` here says `live queries inside the server need kyber preloaded` and hints at `shared_preload_libraries`. Preloaded, `kyber.worker = off` keeps the worker off, and it says `live queries are turned off on this server (kyber.worker = off)` | `shared_preload_libraries = 'kyber'`, `output_plugin_libraries` naming `kyber`, `wal_level = logical`, `hot_standby_feedback = on`, and a physical slot from the primary |
 | Who talks to it | Everything else, and `sync()`'s position | `new Postgres(url, { live: liveUrl })`: `kyber.subscribe`, `kyber.unsubscribe`, `kyber.next` |
 
 What differs from a primary:
