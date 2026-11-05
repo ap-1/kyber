@@ -6375,6 +6375,11 @@ worker_exit(int code, Datum arg)
 	bool		kept = false;
 	TimestampTz keep_until = TimestampTzPlusMilliseconds(GetCurrentTimestamp(), IDLE_EXIT_MS);
 
+	/*
+	 * A SIGTERM that ends the worker while it makes its slot finds it waiting on a transaction's lock outside any transaction of its own, where nothing else takes it out of that lock's queue: its PGPROC would stay there for the lock's next holder to wake, and a build with assertions stops the server for it. Inside a transaction, ShutdownPostgres has done this already.
+	 */
+	LockErrorCleanup();
+	LockReleaseAll(DEFAULT_LOCKMETHOD, true);
 	/* An error may have left this process holding a lock that the rest of this takes. */
 	LWLockReleaseAll();
 	/* This runs before Postgres's own cleanup, which releases the slot: a slot not ready yet, ephemeral, goes with the release. */
