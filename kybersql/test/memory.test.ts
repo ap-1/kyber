@@ -34,9 +34,10 @@ describe("the worker keeps a hash per row", { skip }, () => {
   const transfer = async () => {
     const from = 1 + Math.floor(Math.random() * 50);
     const to = 1 + Math.floor(Math.random() * 50);
+    // Rows in one order, so that writers side by side cannot deadlock.
+    const moves = from < to ? [[from, -1], [to, 1]] : [[to, 1], [from, -1]];
     await sql.transaction(async (tx) => {
-      await tx.query("update mem_ledger set n = n - 1 where id = $1", [from]);
-      await tx.query("update mem_ledger set n = n + 1 where id = $1", [to]);
+      for (const [id, by] of moves) await tx.query("update mem_ledger set n = n + $2::int4 where id = $1::int4", [id, by]);
     });
   };
 
@@ -90,7 +91,7 @@ describe("the worker keeps a hash per row", { skip }, () => {
       return null;
     };
     await sql.query("update mem_ledger set n = n + 1 where id = 1");
-    await sleep(50);
+    for (let i = 0; i < 400 && !lost; i++) await sleep(25);
     faults.body = undefined;
     await sql.query("update mem_ledger set n = n - 1 where id = 1");
     await Promise.all([fine.sync(), hurt.sync()]);

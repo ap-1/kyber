@@ -16,6 +16,8 @@ const admin = new Postgres(url, { max: 4 });
 const server = async () => JSON.parse(((await admin.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s) as Record<string, number>;
 
 await admin.query(`alter database ${db} set kyber.delta_check_seconds = 5`);
+// Four shapes per owner, each row's key and sort values and each read set held: past the default kyber.max_worker_memory at the default owners.
+await admin.query(`alter database ${db} set kyber.max_worker_memory = '512MB'`);
 await admin.query("select pg_terminate_backend(pid) from pg_stat_activity where application_name = 'kyber worker' and datname = current_database()");
 await new Promise((r) => setTimeout(r, 500));
 await admin.query("drop table if exists delta_soak");

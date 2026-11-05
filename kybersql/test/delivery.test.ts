@@ -205,12 +205,20 @@ describe("delivery in shared memory", { skip }, () => {
           if (!state.inside) throw again;
           await sleep(300);
           const started = Date.now();
-          const rows = await tx.query<{ sub: string; body: string }>("select sub::text, body from kyber.next($1, $2, 15000, $3, $4::pg_lsn)", [channel, after, String(epoch), pos]);
+          // A body it has to send, as a rerun an autovacuum's ANALYZE causes, answers before the position does.
+          let from = after;
+          let processed = "0/0";
+          let past = false;
+          while (!past && Date.now() - started < 15_000) {
+            const rows = await tx.query<{ seq: string; sub: string; body: string }>("select seq::text, sub::text, body from kyber.next($1, $2, 15000, $3, $4::pg_lsn)", [channel, from, String(epoch), pos]);
+            const last = rows.at(-1)!;
+            assert.equal(last.sub, "-1");
+            from = rows.at(-2)?.seq ?? from;
+            processed = (JSON.parse(last.body) as { processed: string }).processed;
+            past = ((await admin.query<{ past: boolean }>("select $1::pg_lsn >= $2::pg_lsn as past", [processed, pos])) as [{ past: boolean }])[0].past;
+          }
           waited = Date.now() - started;
-          const last = rows.at(-1)!;
-          assert.equal(last.sub, "-1");
-          const processed = (JSON.parse(last.body) as { processed: string }).processed;
-          assert.ok(((await admin.query<{ past: boolean }>("select $1::pg_lsn >= $2::pg_lsn as past", [processed, pos])) as [{ past: boolean }])[0].past, `past the position: ${processed} for ${pos}`);
+          assert.ok(past, `past the position: ${processed} for ${pos}`);
         })
         .catch((e) => {
           if (e !== again) throw e;
@@ -255,7 +263,8 @@ describe("delivery in shared memory", { skip }, () => {
     const deadline = Date.now() + 20_000;
     while (seen.size < 4 && Date.now() < deadline) {
       for (const r of await next(channel, after, 200, slow.epoch)) {
-        seen.set(r.sub, JSON.parse(r.body));
+        // Each one's first: a rerun that changes nothing, as an autovacuum's ANALYZE causes, can follow it as an empty edit.
+        if (!seen.has(r.sub)) seen.set(r.sub, JSON.parse(r.body));
         after = r.seq;
       }
     }

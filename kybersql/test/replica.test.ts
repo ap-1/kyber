@@ -216,13 +216,13 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
   });
 
   test("a recovery conflict cancels a rerun, which runs again: no error, no restart, the right result", { timeout: 120_000 }, async () => {
-    run("psql", "-h", "/tmp", "-p", String(standbyPort), "-U", "postgres", "-d", "postgres", "-c", "alter system set max_standby_streaming_delay = '50ms'", "-c", "alter system set hot_standby_feedback = off", "-c", "select pg_reload_conf()");
+    run("psql", "-h", "/tmp", "-p", String(standbyPort), "-U", "postgres", "-d", "postgres", "-c", "alter system set max_standby_streaming_delay = '50ms'", "-c", "alter system set hot_standby_feedback = off", "-c", "alter system set kyber.rerun_max_share = 100", "-c", "select pg_reload_conf()");
     await sleep(300);
     const sql = client(primaryUrl, { max: 4, live: standbyUrl });
     await sql.query("create table slow (id int primary key, v int not null)");
     await sql.query("insert into slow select g, 0 from generate_series(1, 200) g");
     await replayed();
-    // Long enough for the primary's vacuum to arrive while it runs: a million rows of work for each row of the table.
+    // Long enough for the primary's vacuum to arrive while it runs: a million rows of work for each row of the table. A query this slow would run less often under kyber.rerun_max_share, and this needs it running.
     const live = await sql.watch<{ total: string }>("select sum(s.v)::text as total, (select count(*) from generate_series(1, 2000000)) as work from slow s", []);
     const before = await server(standby);
     let conflicts = before.conflicts;
@@ -266,7 +266,7 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
     assert.equal(live.data[0]!.title, "after the slot");
     await live.close();
     await sql.end();
-    run("psql", "-h", "/tmp", "-p", String(standbyPort), "-U", "postgres", "-d", "postgres", "-c", "alter system reset hot_standby_feedback", "-c", "alter system reset max_standby_streaming_delay", "-c", "select pg_reload_conf()");
+    run("psql", "-h", "/tmp", "-p", String(standbyPort), "-U", "postgres", "-d", "postgres", "-c", "alter system reset hot_standby_feedback", "-c", "alter system reset max_standby_streaming_delay", "-c", "alter system reset kyber.rerun_max_share", "-c", "select pg_reload_conf()");
     await sleep(300);
   });
 
