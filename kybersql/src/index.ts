@@ -320,6 +320,8 @@ class Tx implements Transaction {
 
   query(q: unknown, input?: unknown, options?: QueryOptions): Promise<any> {
     if (this.#ended) return Promise.reject(ended());
+    // It would run inside the nested transaction, and be undone with it after resolving.
+    if (this.#inner) return Promise.reject(new TypeError("This transaction has a nested transaction open: run the statement on that one, or await it first"));
     try {
       return run(this.#h, this.#link, statementOf(q, input, options?.signal, this.#rows), false);
     } catch (e) {

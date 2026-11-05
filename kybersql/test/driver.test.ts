@@ -419,6 +419,22 @@ describe("the Postgres client", { skip }, () => {
       assert.deepEqual(await ids(), []);
     });
 
+    test("a statement on the transaction around one still open is refused, not undone with it after resolving", async () => {
+      await reset();
+      await sql.transaction(async (tx) => {
+        await assert.rejects(
+          tx.transaction(async (sp) => {
+            await assert.rejects(tx.query("insert into t_nested values (1)"), /has a nested transaction open/);
+            await sp.query("insert into t_nested values (2)");
+            throw new Error("undone");
+          }),
+          /undone/,
+        );
+        await tx.query("insert into t_nested values (3)");
+      });
+      assert.deepEqual(await ids(), [3]);
+    });
+
     test("the transaction around it rolling back takes it along", async () => {
       await reset();
       await assert.rejects(
