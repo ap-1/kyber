@@ -5009,7 +5009,6 @@ kyber_worker_main(Datum arg)
 	pqsignal(SIGTERM, die);
 	pqsignal(SIGHUP, SignalHandlerForConfigReload);
 	BackgroundWorkerUnblockSignals();
-	hold_cancel();
 	my_db = find_db(dboid, NULL);
 	if (my_db == NULL)
 		elog(ERROR, "kyber: no slot for this database's worker");
@@ -5065,6 +5064,10 @@ kyber_worker_main(Datum arg)
 				(errmsg("kyber's worker runs on a standby without hot_standby_feedback: vacuum on the primary can invalidate its slot"),
 				 errhint("Clients subscribe again each time it does. Set hot_standby_feedback = on.")));
 	start_decoding();
+	/*
+	 * From here a cancel may only end a rerun. Until here no subscriber has anything to lose, and on a standby a cancel must get through: recovery that must invalidate the slot being made signals its holder and waits, while making the slot waits for WAL that recovery has stopped replaying.
+	 */
+	hold_cancel();
 	(void) read_database_owner();
 	budget_walk();
 
