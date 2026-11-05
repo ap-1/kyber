@@ -82,6 +82,8 @@ describe("a rerun's limits", { skip: server }, () => {
       "insert into a select g, 0 from generate_series(1, 10) g",
       "insert into b select g, 0 from generate_series(1, 10) g",
       "create function nap(seconds float8) returns int language plpgsql as $$ begin perform pg_sleep(seconds); return 1; end $$",
+      // A query that takes its time and still gives a result: the observer refuses pg_sleep, and reads no clock inside a PL/pgSQL expression.
+      "create function busy(seconds float8) returns int language plpgsql as $$ declare until_then timestamptz := clock_timestamp() + seconds * interval '1 second'; begin while clock_timestamp() < until_then loop null; end loop; return 1; end $$",
       "grant select on a, b to public",
     ])
       await sql.unsafe(statement);
@@ -266,6 +268,46 @@ describe("a rerun's limits", { skip: server }, () => {
     assert.match((await first(statement, { role: "kyber_limits_repl" })).error ?? "", /refuses/);
     assert.ok((await first("select id from a where id = 5")).rows, "every other query carries on");
     await restart();
+  });
+
+  test("commits that reach a query during its rerun cost one more rerun, not one each", async () => {
+    await limits({ "kyber.rerun_max_share": "100" });
+    const live = await new Live().subscribe("select busy(0.4), v from a where id = 6");
+    assert.ok((await live.next())?.rows);
+    const before = (await state()).reruns;
+    await sql.unsafe("update a set v = v + 1 where id = 6");
+    await sleep(100);
+    for (let i = 0; i < 10; i++) await sql.unsafe("update a set v = v + 1 where id = 6");
+    for (let i = 0; i < 300 && (await state()).reruns < before + 2; i++) await sleep(10);
+    await sleep(600);
+    assert.equal((await state()).reruns - before, 2);
+    await live.close();
+  });
+
+  test("kyber.rerun_max_share: a query that takes more than its share of the worker runs less often, and still shows the last commit", async () => {
+    const statement = (id: number) => `select busy(0.1), v from a where id = ${id}`;
+    const count = async (id: number) => {
+      const live = await new Live().subscribe(statement(id));
+      assert.ok((await live.next())?.rows);
+      const before = (await state()).reruns;
+      for (let i = 0; i < 30; i++) {
+        await sql.unsafe(`update a set v = ${i} where id = ${id}`);
+        await sleep(50);
+      }
+      const reruns = (await state()).reruns - before;
+      await sql.unsafe(`update a set v = 1000 where id = ${id}`);
+      let last = "";
+      for (let body = await live.next(5000); body; body = await live.next(1500)) last = JSON.stringify(body);
+      assert.match(last, /"1000"/, "the last commit reaches it");
+      await live.close();
+      return reruns;
+    };
+    await limits({ "kyber.rerun_max_share": "100" });
+    const unlimited = await count(7);
+    await limits({ "kyber.rerun_max_share": "10" });
+    const limited = await count(8);
+    assert.ok(unlimited >= 8, `${unlimited} reruns with no limit`);
+    assert.ok(limited <= 3, `${limited} reruns at a 10% share`);
   });
 
   test("a query that catches its timeout's error ends the worker, and the next worker refuses it", { timeout: 60_000 }, async () => {

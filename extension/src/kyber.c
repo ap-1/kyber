@@ -41,6 +41,9 @@ int			kyber_rerun_timeout = 1000;
 /* The longest a rerun waits for a lock, in milliseconds; 0 for as long as kyber.rerun_timeout allows. */
 int			kyber_rerun_lock_timeout = KYBER_RERUN_LOCK_TIMEOUT_DEFAULT;
 
+/* The most of the worker's time one query's reruns may take, in percent; 100 for no limit. */
+int			kyber_rerun_max_share = 10;
+
 void
 _PG_init(void)
 {
@@ -59,6 +62,11 @@ _PG_init(void)
 							"The longest a rerun of a live query waits for a lock; 0 for as long as kyber.rerun_timeout allows.",
 							"A rerun that waits this long is no failure: its live query stays dirty and runs again shortly. The worker reads it when it starts and at a reload.",
 							&kyber_rerun_lock_timeout, KYBER_RERUN_LOCK_TIMEOUT_DEFAULT, 0, PG_INT32_MAX, PGC_SUSET, GUC_UNIT_MS, NULL, NULL, NULL);
+	/* Superuser-only: it is what keeps one expensive query under constant writes from taking the worker from the others. */
+	DefineCustomIntVariable("kyber.rerun_max_share",
+							"The most of the worker's time one live query's reruns may take, in percent; 100 for no limit.",
+							"After a rerun, the query waits until this share holds: at 10, a rerun that took 100 ms runs again no sooner than 900 ms later, however many commits reached it. The worker reads it when it starts and at a reload.",
+							&kyber_rerun_max_share, 10, 1, 100, PGC_SUSET, 0, NULL, NULL, NULL);
 	kyber_observer_init();
 	kyber_worker_init();
 }

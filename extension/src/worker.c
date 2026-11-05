@@ -2503,6 +2503,15 @@ rerun_deferred(LiveQuery *q, TimestampTz now)
 	return true;
 }
 
+/*
+ * A query's reruns take at most kyber.rerun_max_share of the worker's time: after one, it waits until the share holds. The commits that reach it meanwhile make it dirty once, so one expensive query under constant writes runs at most this often, however many there are.
+ */
+static void
+charge_rerun(LiveQuery *q, double elapsed_ms)
+{
+	q->not_before = kyber_rerun_max_share >= 100 ? 0 : GetCurrentTimestamp() + (TimestampTz) (elapsed_ms * 1000 * (100 - kyber_rerun_max_share) / kyber_rerun_max_share);
+}
+
 static void
 defer_rerun(LiveQuery *q, int ms)
 {
@@ -2568,6 +2577,7 @@ run_batch(void)
 		ListCell   *mc;
 		XLogRecPtr	pending;
 		TimestampTz run_started;
+		instr_time	run_time;
 
 		/*
 		 * A commit is decoded once its record is flushed, which can be before it is visible (while
@@ -2606,7 +2616,15 @@ run_batch(void)
 		run_started = GetCurrentTimestamp();
 		SetCurrentStatementStartTimestamp();
 		pgstat_report_activity(STATE_RUNNING, q->query);
+		INSTR_TIME_SET_CURRENT(run_time);
 		result = run_one(q, batch, &readset, &error);
+		{
+			instr_time	ended;
+
+			INSTR_TIME_SET_CURRENT(ended);
+			INSTR_TIME_SUBTRACT(ended, run_time);
+			charge_rerun(q, INSTR_TIME_GET_MILLISEC(ended));
+		}
 		/*
 		 * It met a lock (a migration waits for one, and the table's queries queue behind it). That is no failure, and no rerun: the query stays dirty, with its commits, and its subscribers see nothing until it runs.
 		 */

@@ -48,6 +48,7 @@
 extern int kyber_max_result_rows;
 extern int kyber_rerun_timeout;
 extern int kyber_rerun_lock_timeout;
+extern int kyber_rerun_max_share;
 
 /* observer.c */
 extern void kyber_observer_init(void);
