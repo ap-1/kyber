@@ -140,7 +140,7 @@ flat_copy(HeapTuple tuple, TupleDesc desc)
 {
 	Datum	   *values;
 	bool	   *nulls;
-	bool		indirect = false;
+	List	   *flattened = NIL;
 	HeapTuple	out;
 	int			i;
 
@@ -153,9 +153,11 @@ flat_copy(HeapTuple tuple, TupleDesc desc)
 		if (!nulls[i] && TupleDescAttr(desc, i)->attlen == -1 && VARATT_IS_EXTERNAL_INDIRECT(DatumGetPointer(values[i])))
 		{
 			values[i] = PointerGetDatum(detoast_external_attr((struct varlena *) DatumGetPointer(values[i])));
-			indirect = true;
+			flattened = lappend(flattened, DatumGetPointer(values[i]));
 		}
-	out = indirect ? heap_form_tuple(desc, values, nulls) : heap_copytuple(tuple);
+	out = flattened != NIL ? heap_form_tuple(desc, values, nulls) : heap_copytuple(tuple);
+	/* The tuple holds its own copy of each, and the context they were made in outlives every change. */
+	list_free_deep(flattened);
 	pfree(values);
 	pfree(nulls);
 	return out;

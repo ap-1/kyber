@@ -10,7 +10,7 @@ import { liveSkip, Reader, sleep } from "./helpers.ts";
 const url = process.env.KYBER_TEST_PG;
 const skip = await liveSkip(url);
 
-type Server = { queries: number; subscriptions: number; reruns: number; deltas: number; delta_queries: number; delta_breaks: number; delta_checks: number; delta_mismatches: number; delta_revalidations: number };
+type Server = { memory: number; queries: number; subscriptions: number; reruns: number; deltas: number; delta_queries: number; delta_breaks: number; delta_checks: number; delta_mismatches: number; delta_revalidations: number };
 
 describe("the delta path", { skip }, () => {
   const db = url ? Object.assign(new URL(url), { pathname: "/kyber_test_delta" }).href : "";
@@ -320,6 +320,24 @@ describe("the delta path", { skip }, () => {
     assert.equal(reading.data.at(-1)!.body.length, 30000);
     await reading.close();
     await skipping.close();
+  });
+
+  test("a value decoding put together from its TOAST chunks leaves nothing behind in the worker", async () => {
+    const t = "delta_flat";
+    await sql.query(`create table ${t} (id int primary key, big text)`);
+    await sql.query(`alter table ${t} alter big set storage external`);
+    await sql.query(`insert into ${t} select g, repeat('a', 8000) from generate_series(1, 50) g`);
+    const live = await sql.watch<{ id: number }>(`select id from ${t} where id > 0 order by id`, [], { key: (r) => r.id });
+    await sleep(1100); // the worker's next count of its memory
+    const before = await server();
+    for (let i = 0; i < 80; i++) await sql.query(`update ${t} set big = repeat('b', 8000 + $1::int4)`, [i]);
+    await live.sync();
+    await sleep(1100);
+    const after = await server();
+    assert.ok(after.deltas > before.deltas, "the changes were held and applied");
+    // 80 writes of 50 rows of 8 kB: 32 MB, were each value left behind.
+    assert.ok(after.memory - before.memory < 8 * 1024 * 1024, `the worker grew by ${after.memory - before.memory} bytes`);
+    await live.close();
   });
 
   test("text comes through the type's output function, under the query's own settings", async () => {
