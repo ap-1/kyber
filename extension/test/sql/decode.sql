@@ -99,5 +99,7 @@ INSERT INTO late VALUES (1);
 -- whose xmin is past it does (14).
 SELECT kyber.watch('kyber_regress2', '13', 'S ' || (:'before'::bigint + 1)::text || ' ' || (:'before'::bigint + 1)::text || E'\nR ' || 'late'::regclass::oid || E' C\n');
 SELECT kyber.watch('kyber_regress2', '14', 'S ' || (:'before'::bigint + 2)::text || ' ' || (:'before'::bigint + 2)::text || E'\nR ' || 'late'::regclass::oid || E' C\n');
+-- However many transactions a snapshot lists: this one does not show the insert only by a list past 1,024 bytes (15).
+SELECT kyber.watch('kyber_regress2', '15', 'S ' || (:'before'::bigint + 1)::text || ' ' || (:'before'::bigint + 100000)::text || ' ' || (SELECT string_agg((:'before'::bigint + 1000 + g)::text, ',') FROM generate_series(1, 500) g) || ',' || (:'before'::bigint + 1)::text || E'\nR ' || 'late'::regclass::oid || E' C\n');
 SELECT regexp_replace(data, '^H [0-9]+ [0-9A-F]+/[0-9A-F]+ ', 'H ') FROM pg_logical_slot_get_changes('kyber_regress2', NULL, NULL);
 SELECT pg_drop_replication_slot('kyber_regress2');

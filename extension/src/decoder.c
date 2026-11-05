@@ -120,6 +120,8 @@ typedef struct DSub
 	List	   *rels;			/* DRel: the tables it read */
 	List	   *depends;		/* Oid: every relation its plans depended on */
 	TransactionId hit_xid;		/* the transaction it was last reached by */
+	char	   *readset;		/* the read set it was parsed from, past its snapshot; the worker's only */
+	Size		readset_len;
 	List	   *watchers;		/* its entries in the index by relation */
 	bool		indexed_all;	/* in the list of read sets that watch everything */
 	dlist_node	all_node;
@@ -733,12 +735,50 @@ sort_keys(DSub *sub)
 	}
 }
 
+/* A read set's snapshot, its first line, however many transactions it lists; *p ends past it. Returns what is wrong with it, or NULL. */
+static const char *
+read_snapshot(const char **p, const char *end, Snap *snap)
+{
+	const char *nl;
+	char	   *line;
+	char	   *s;
+	unsigned int xmin,
+				xmax;
+	int			off = 0;
+
+	if (*p >= end || **p != 'S')
+		return NULL;
+	nl = memchr(*p, '\n', end - *p);
+	if (nl == NULL)
+		nl = end;
+	line = pnstrdup(*p, nl - *p);
+	*p = nl < end ? nl + 1 : end;
+	if (sscanf(line, "S %u %u%n", &xmin, &xmax, &off) < 2)
+	{
+		pfree(line);
+		return "a malformed snapshot";
+	}
+	snap->present = true;
+	snap->xmin = xmin;
+	snap->xmax = xmax;
+	for (s = line + off; *s;)
+	{
+		while (*s == ' ' || *s == ',')
+			s++;
+		if (!*s)
+			break;
+		snap->xip = lappend_oid(snap->xip, (Oid) strtoul(s, &s, 10));
+	}
+	pfree(line);
+	return NULL;
+}
+
 /*
  * A read set, as observer.c writes it, into a subscription's own memory. A malformed one is not
  * an error: the caller watches every table instead, and says why.
  */
 static const char *
-parse_readset(DSub *sub, Snap *snap, const char *p, const char *end)
+parse_readset(DSub *sub, const char *p, const char *end)
 {
 	DRel	   *rel = NULL;
 	DRange	   *range = NULL;
@@ -757,28 +797,6 @@ parse_readset(DSub *sub, Snap *snap, const char *p, const char *end)
 			case 'A':
 				sub->all = true;
 				break;
-			case 'S':
-				{
-					unsigned int xmin,
-								xmax;
-					int			off = 0;
-					char	   *s;
-
-					if (sscanf(line, "S %u %u%n", &xmin, &xmax, &off) < 2)
-						return "a malformed snapshot";
-					snap->present = true;
-					snap->xmin = xmin;
-					snap->xmax = xmax;
-					for (s = line + off; *s;)
-					{
-						while (*s == ' ' || *s == ',')
-							s++;
-						if (!*s)
-							break;
-						snap->xip = lappend_oid(snap->xip, (Oid) strtoul(s, &s, 10));
-					}
-					break;
-				}
 			case 'D':
 				{
 					unsigned int relid;
@@ -975,7 +993,9 @@ apply_message(LogicalDecodingContext *ctx, State *st, const char *message, Size 
 		sub->id = id;
 		sub->cxt = cxt;
 		sub->hit_xid = InvalidTransactionId;
-		bad = parse_readset(sub, &snap, p, end);
+		bad = read_snapshot(&p, end, &snap);
+		if (bad == NULL)
+			bad = parse_readset(sub, p, end);
 		if (bad)
 		{
 			sub->all = true;
@@ -1018,29 +1038,50 @@ void
 kyber_decoder_set(LogicalDecodingContext *ctx, int64 id, const char *readset, Size size)
 {
 	State	   *st = ctx->output_plugin_private;
-	MemoryContext cxt = AllocSetContextCreate(st->cxt, "kyber subscription", ALLOCSET_SMALL_SIZES);
-	MemoryContext old = MemoryContextSwitchTo(cxt);
-	DSub	   *sub = palloc0(sizeof(DSub));
-	SubEntry   *e;
+	const char *p = readset;
+	const char *end = readset + size;
 	Snap		snap = {0};
+	const char *bad = read_snapshot(&p, end, &snap);
+	Size		len = end - p;
+	SubEntry   *e = hash_search(st->subs, &id, HASH_FIND, NULL);
+	DSub	   *sub;
 	bool		accept = ctx->accept_writes;
 
-	drop_sub(st, id);
-	sub->id = id;
-	sub->cxt = cxt;
-	sub->hit_xid = InvalidTransactionId;
-	if (parse_readset(sub, &snap, readset, readset + size))
-		sub->all = true;
-	MemoryContextSwitchTo(old);
-	e = hash_search(st->subs, &id, HASH_ENTER, NULL);
-	e->sub = sub;
-	index_sub(st, sub);
+	/*
+	 * Most reruns read what the last one read, and leave the read set as it was: only the commits this snapshot does not show are new. A read set is compared whole, so one that differs in any way is registered again.
+	 */
+	if (e != NULL && bad == NULL && e->sub->readset != NULL && e->sub->readset_len == len && memcmp(e->sub->readset, p, len) == 0)
+		sub = e->sub;
+	else
+	{
+		MemoryContext cxt = AllocSetContextCreate(st->cxt, "kyber subscription", ALLOCSET_SMALL_SIZES);
+		MemoryContext old = MemoryContextSwitchTo(cxt);
+
+		sub = palloc0(sizeof(DSub));
+		drop_sub(st, id);
+		sub->id = id;
+		sub->cxt = cxt;
+		sub->hit_xid = InvalidTransactionId;
+		if (bad != NULL || parse_readset(sub, p, end))
+			sub->all = true;
+		else
+		{
+			sub->readset = palloc(Max(len, 1));
+			memcpy(sub->readset, p, len);
+			sub->readset_len = len;
+		}
+		MemoryContextSwitchTo(old);
+		e = hash_search(st->subs, &id, HASH_ENTER, NULL);
+		e->sub = sub;
+		index_sub(st, sub);
+	}
 	if (snap.present)
 	{
 		ctx->accept_writes = true;
 		report_recent(ctx, st, sub, &snap);
 		ctx->accept_writes = accept;
 	}
+	list_free(snap.xip);
 }
 
 void

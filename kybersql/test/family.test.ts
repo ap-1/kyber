@@ -115,6 +115,25 @@ describe("queries that differ by parameters or identity", { skip: skip || (modes
       await sql.unsafe("alter table notes enable row level security");
     }
   });
+  test("a rerun whose read set differs only by a key of the same length is registered again", async () => {
+    await sql.unsafe("create table swapped (id int primary key, owner int not null)");
+    await sql.unsafe("create index on swapped (owner)");
+    await sql.unsafe("insert into swapped select g, 1000 + g from generate_series(1, 500) g");
+    await sql.unsafe("insert into swapped values (1001, 1), (1002, 2)");
+    await sql.unsafe("analyze swapped");
+    const live = await sql.unsafe<{ id: number }[]>("select id from swapped where owner = $1 order by id", [1]).watch({ key: (r) => r.id });
+    assert.deepEqual(live.data, [{ id: 1001 }]);
+    // The query's one row is another now: its read set has the other key, of the same length.
+    await sql.unsafe("update swapped set owner = case id when 1001 then 2 else 1 end where id in (1001, 1002)");
+    await live.sync();
+    assert.deepEqual(live.data, [{ id: 1002 }]);
+    // Only that key can say this row left: its new values are in no range the query read.
+    await sql.unsafe("update swapped set owner = 3 where id = 1002");
+    await live.sync();
+    assert.deepEqual(live.data, []);
+    await live.close();
+  });
+
   // A family's plan is the plan cache's generic one, which it reaches after five custom plans and a generic one.
   const warm = async (lives: { sync(): Promise<void> }[], write: string) => {
     for (let i = 0; i < 8; i++) {
