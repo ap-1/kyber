@@ -155,7 +155,7 @@ SELECT kyber.unwatch('kyber_regress2', '23');
 -- anyone could have written, or an array function on a value that is not an array.
 CREATE TABLE named (id int PRIMARY KEY, k int NOT NULL);
 CREATE FUNCTION named_says(int, int) RETURNS boolean LANGUAGE plpgsql AS $$ BEGIN RAISE WARNING 'a function named in a read set ran'; RETURN false; END $$;
-SELECT kyber.watch('kyber_regress2', '30', 'R ' || 'named'::regclass::oid || E' K 1:23\nG\nT 2 23 ' || 'texteq'::regproc::oid || E' 0 25 v 2\n41\n');
+SELECT kyber.watch('kyber_regress2', '30', 'R ' || 'named'::regclass::oid || E' K 1:23\nG\nT 2 23 ' || 'texteq'::regproc::oid || E' 100 25 v 2\n41\n');
 SELECT kyber.watch('kyber_regress2', '31', 'R ' || 'named'::regclass::oid || E' K 1:23\nG\nT 2 23 ' || 'named_says'::regproc::oid || E' 0 23 v 8\n00000001\n');
 SELECT kyber.watch('kyber_regress2', '32', 'R ' || 'named'::regclass::oid || E' K 1:23\nG\nT 2 23 ' || 'int4eq'::regproc::oid || E' 0 23 a 8\n00000001\n');
 SELECT kyber.watch('kyber_regress2', '33', 'R ' || 'named'::regclass::oid || E' K 1:23\nG\nT 2 23 ' || 'int4eq'::regproc::oid || E' 0 23 v 8\n00000001\n');
