@@ -1,7 +1,8 @@
 // The live oracle, heavier: many statement shapes, live at once, under concurrent transactions
 // with savepoints and rollbacks. After every round of writes, each live result must come to equal
 // a fresh run of its statement, and every batch's events must rebuild its value from the one
-// before. Runs with KYBER_ORACLE set (rounds), in every place the database lets live queries rerun.
+// before. Runs with KYBER_ORACLE set (rounds), in every place the database lets live queries rerun,
+// or with KYBER_TEST_LIVE also set, on the standby it names, with the writes on KYBER_TEST_PG.
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { Postgres } from "../src/index.ts";
@@ -9,7 +10,8 @@ import { apply, liveModes, Reader, replacer, sleep } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const rounds = Number(process.env.KYBER_ORACLE ?? 0);
-const { modes, skip: noLive } = rounds ? await liveModes(url) : { modes: [], skip: "KYBER_ORACLE is not set" };
+const standby = process.env.KYBER_TEST_LIVE;
+const { modes, skip: noLive } = !rounds ? { modes: [], skip: "KYBER_ORACLE is not set" } : standby ? { modes: ["server" as const], skip: false as const } : await liveModes(url);
 const skip = !url ? "KYBER_TEST_PG names no test database" : noLive;
 
 if (skip) describe("the live oracle", { skip }, () => {});
@@ -17,7 +19,7 @@ if (skip) describe("the live oracle", { skip }, () => {});
 for (const mode of modes) {
   describe(`the live oracle, ${mode}`, () => {
     // Nested loops, so that inner scans probe an index once per outer row.
-    const sql = new Postgres(url!, { max: 8, live: { mode }, connection: { enable_hashjoin: "off", enable_mergejoin: "off" } });
+    const sql = new Postgres(url!, { max: 8, live: standby ?? { mode }, connection: { enable_hashjoin: "off", enable_mergejoin: "off" } });
     const p = `oracle_${mode}`;
     before(async () => {
       await sql.unsafe(`drop table if exists ${p}_tasks, ${p}_members, ${p}_projects cascade`);

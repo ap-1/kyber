@@ -81,6 +81,7 @@
 #include "storage/proc.h"
 #include "storage/shmem.h"
 #include "storage/spin.h"
+#include "storage/standby.h"
 #include "tcop/tcopprot.h"
 #include "tcop/utility.h"
 #include "utils/acl.h"
@@ -841,6 +842,27 @@ kyber_position(PG_FUNCTION_ARGS)
 	position = GetXLogInsertEndRecPtr();
 	XLogFlush(position);
 	PG_RETURN_LSN(position);
+}
+
+/*
+ * Logs the running transactions, on a primary, for a logical slot being made on a standby: its slot
+ * is ready at the next such record, and a primary with no writes logs none. pg_log_standby_snapshot()
+ * does this for a superuser; this is for the ordinary role a client of a standby connects to the
+ * primary as. A record costs what a commit does, and this is no more than any role can cause.
+ */
+PG_FUNCTION_INFO_V1(kyber_log_standby_snapshot);
+Datum
+kyber_log_standby_snapshot(PG_FUNCTION_ARGS)
+{
+	if (RecoveryInProgress())
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("kyber.log_standby_snapshot() runs on the primary")));
+	if (!XLogStandbyInfoActive())
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("kyber.log_standby_snapshot() needs wal_level = replica or higher")));
+	PG_RETURN_LSN(LogStandbySnapshot());
 }
 
 PG_FUNCTION_INFO_V1(kyber_server);
@@ -2908,7 +2930,12 @@ kyber_worker_main(Datum arg)
 			idle_since = 0;
 		else if (idle_since == 0)
 			idle_since = GetCurrentTimestamp();
-		else if (TimestampDifferenceExceeds(idle_since, GetCurrentTimestamp(), IDLE_EXIT_MS))
+		/*
+		 * On a standby it stays: a new slot there waits for the primary to log its running
+		 * transactions, which a quiet primary does not, so a worker started once answers the next
+		 * subscription at once. It holds little: its slot follows the WAL it reads.
+		 */
+		else if (!in_recovery && TimestampDifferenceExceeds(idle_since, GetCurrentTimestamp(), IDLE_EXIT_MS))
 		{
 			bool		quiet;
 

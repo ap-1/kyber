@@ -358,7 +358,10 @@ function client(url: string | Options | undefined, options: Options): Sql {
 function over(link: Link, max: number, options: Options): Sql {
   const types = new Types();
   const rows = rowDecoder(types, link.text);
-  const manager = new LiveManager(link, max, types, options.live ?? {});
+  // Live queries on a server of their own, with this client's credentials unless its URL names others.
+  const { host: _host, port: _port, database: _database, ...credentials } = options;
+  const elsewhere = typeof options.live === "string" ? connect(resolve(options.live, credentials), max) : undefined;
+  const manager = new LiveManager(link, max, types, typeof options.live === "string" ? {} : (options.live ?? {}), elsewhere);
 
   const onPool = <T>(s: Statement<T>): Promise<T> => run(link.sql, link, s, true);
   const watch = <T>(s: Statement<T>, o: WatchOptions<T>): Promise<LiveQuery<T>> => manager.subscribe(s, o);
@@ -408,6 +411,7 @@ function over(link: Link, max: number, options: Options): Sql {
     },
     async end(): Promise<void> {
       await manager.end();
+      await elsewhere?.end();
       await link.end();
     },
   });

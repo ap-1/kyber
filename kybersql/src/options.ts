@@ -53,8 +53,12 @@ export interface Options {
   connection?: Record<string, string>;
   connectTimeoutMs?: number;
   onnotice?: (notice: Record<string, string>) => void;
-  /** Where live queries rerun. */
-  live?: LiveSettings;
+  /**
+   * Where live queries rerun. A URL sends them to a server of its own, a physical standby with kyber
+   * preloaded: every other statement stays on this client's connection, and `sync()` and
+   * `awaitTxId()` take their position from it, then wait for the standby to get there.
+   */
+  live?: LiveSettings | string;
 }
 
 /** Live queries need the kyber extension in the database; without it, one refuses to start. */

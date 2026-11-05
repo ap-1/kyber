@@ -134,6 +134,9 @@ export interface SyncOptions {
 }
 
 const SYNC_TIMEOUT_MS = 10_000;
+/** How often, and for how long, a client asks the primary to log what a slot on a standby waits for. */
+const NUDGE_EVERY_MS = 200;
+const NUDGE_MS = 60_000;
 /** How long a body for a subscription not known yet waits for the kyber.subscribe calls in flight. */
 const MAKING_WAIT_MS = 5_000;
 
@@ -470,6 +473,8 @@ export class LiveManager {
   readonly #max: number;
   readonly #types: Types;
   readonly #settings: LiveSettings;
+  /** Where live queries go when not where everything else does: a standby. */
+  readonly #elsewhere: Link | undefined;
   #feed: Feed | undefined;
   #starting: Promise<Feed> | undefined;
   #subs = new Map<number, Subscription<any>>();
@@ -484,8 +489,9 @@ export class LiveManager {
   #waiters = new Set<() => void>();
   #requested = 0;
 
-  constructor(link: Link, max: number, types: Types, settings: LiveSettings) {
+  constructor(link: Link, max: number, types: Types, settings: LiveSettings, elsewhere?: Link) {
     this.#link = link;
+    this.#elsewhere = elsewhere;
     this.#max = max;
     this.#types = types;
     this.#settings = settings;
@@ -605,22 +611,25 @@ export class LiveManager {
    */
   #mode(): Promise<"server" | "client"> {
     this.#resolvedMode ??= (async () => {
-      const wanted = this.#settings.mode ?? "auto";
-      const installed = (await this.#query("select 1 from pg_extension where extname = 'kyber'")).rows.length > 0;
+      const wanted = this.#elsewhere ? "server" : (this.#settings.mode ?? "auto");
+      const link = this.#elsewhere ?? this.#link;
+      const there: Query = (text, params = []) => execute(link.sql, link.text, text, params, true);
+      const installed = (await there("select 1 from pg_extension where extname = 'kyber'")).rows.length > 0;
       if (!installed)
         throw new LiveError(
           "Live queries need the kyber extension, which this database does not have: install it on the server, then CREATE EXTENSION kyber. Preloaded too (shared_preload_libraries = 'kyber'), it reruns them inside Postgres.",
         );
-      const preloaded = wanted !== "client" && (await this.#query("select kyber.server()")).rows[0]![0] !== null;
+      const preloaded = wanted !== "client" && (await there("select kyber.server()")).rows[0]![0] !== null;
       if (wanted === "server" && !preloaded)
         throw new LiveError("Live queries inside the server need the kyber extension preloaded: shared_preload_libraries = 'kyber', and a restart");
       const mode = preloaded ? "server" : "client";
       if (mode === "server")
         this.#server = new Server(
-          this.#link,
+          link,
           (sub, e) => this.#fail(sub, e),
           (sub, run, txids, resynced) => this.#serverDeliver(sub, run, txids, resynced),
           () => this.#wake(),
+          this.#elsewhere ? () => this.#query("select kyber.log_standby_snapshot()") : undefined,
         );
       return mode;
     })();
@@ -1060,14 +1069,21 @@ class Server {
   #applying: Promise<void> = Promise.resolve();
   /** The kyber.subscribe calls whose reply has not been read yet. */
   readonly #making = new Set<Promise<void>>();
+  /** On a standby: asks the primary to log what a new worker's slot waits for. */
+  readonly #nudge: (() => Promise<unknown>) | undefined;
+  #nudging = false;
+  /** Whether the worker of this epoch has answered: from then on its slot is ready. */
+  #heard = false;
 
   constructor(
     link: Link,
     fail: (sub: Subscription<any>, e: unknown) => void,
     deliver: (sub: Subscription<any>, run: Run, txids: string[], resynced: boolean) => void,
     wake: () => void,
+    nudge?: () => Promise<unknown>,
   ) {
     this.#link = link;
+    this.#nudge = nudge;
     this.#fail = fail;
     this.#deliver = deliver;
     this.#wake = wake;
@@ -1114,6 +1130,7 @@ class Server {
         await Promise.race([Promise.allSettled([...this.#making]), new Promise((r) => setTimeout(r, MAKING_WAIT_MS).unref())]);
       }
       const bodies = rows.map(([seq, id, body]) => [seq, id, JSON.parse(body) as Record<string, unknown>] as const);
+      if (rows.some(([, id]) => id !== "0" && id !== "-1")) this.#heard = true;
       for (const [, id, body] of bodies) {
         const sub = this.#byId.get(id);
         if (!sub || !Array.isArray(body.cols)) continue;
@@ -1155,8 +1172,25 @@ class Server {
     }
   }
 
+  /**
+   * A worker starting on a standby makes a logical slot, which is ready at the next record of the
+   * primary's running transactions, and a quiet primary logs none. A standby cannot ask, so this
+   * client does, on its connection to the primary, until the worker first answers.
+   */
+  async #nudgePrimary(): Promise<void> {
+    if (!this.#nudge || this.#nudging) return;
+    this.#nudging = true;
+    const deadline = Date.now() + NUDGE_MS;
+    while (!this.#heard && !this.#stopped && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, NUDGE_EVERY_MS).unref());
+      if (!this.#heard) await this.#nudge().catch(() => {});
+    }
+    this.#nudging = false;
+  }
+
   async #subscribe(sub: Subscription<any>): Promise<void> {
     this.#stopped = false;
+    void this.#nudgePrimary();
     try {
       // The worker reads timestamps in this client's zone, so their text is what a query here returns.
       const settings = ["TimeZone", this.#link.sql.parameters.TimeZone ?? "UTC", ...Object.entries(sub.options.as?.settings ?? {}).flat()];
@@ -1178,6 +1212,11 @@ class Server {
       this.#ids.set(sub, id);
       this.#listening ??= this.#listen();
     } catch (e) {
+      // On a standby, recovery may cancel any statement, and it can simply be made again.
+      if (this.#nudge && (e as { code?: string }).code === "40001" && !sub.closed) {
+        await new Promise((r) => setTimeout(r, 100).unref());
+        return this.#subscribe(sub);
+      }
       this.#fail(sub, e);
     }
   }
@@ -1191,6 +1230,7 @@ class Server {
     if (epoch === this.#epoch) return;
     const again = this.#epoch !== "0" ? [...this.#ids.keys()] : [];
     this.#epoch = epoch;
+    this.#heard = false;
     this.#after = "0";
     this.#processed = 0n;
     this.#byId.clear();

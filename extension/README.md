@@ -28,6 +28,10 @@ Results waiting to be read sit in shared memory, which grows on use from nothing
 
 The worker keeps each live query's latest result in memory. `kyber.max_result_rows` (10,000 by default, 0 for no limit) is the most rows one may have: a subscription keeps the limit in force when it subscribed, and a result with more rows ends it with an error naming the setting. Only a superuser may change it, for the server, a role (`ALTER ROLE … SET`) or a session, so a role cannot raise its own.
 
+### On a standby
+
+From Postgres 16, live queries can run on a physical standby instead of the primary: run `CREATE EXTENSION kyber` on the primary, with its files installed there and no need to preload it, and on the standby set `shared_preload_libraries = 'kyber'`, `wal_level = logical` and `hot_standby_feedback = on`, with a physical slot from the primary. The primary needs `wal_level = logical` too. If you preload kyber on both, `kyber.worker = off` on the primary keeps live queries on the standby. Point the driver's live traffic there with `new Postgres(url, { live: standbyUrl })`. With `hot_standby_feedback`, a slow rerun holds vacuum back on the primary while it runs, and the worker's slot keeps undecoded WAL on the standby's disk ([../docs/design.md](../docs/design.md#on-a-standby)).
+
 ## What it does
 
 - **The observer** (`src/observer.c`). Between `kyber.capture_begin()` and `kyber.capture_end(slot, sub)`, every plan the backend starts is walked. An index or bitmap heap scan records the range of its scan keys each time they change, as terms that apply the index operator's own function to the column (so any type an index orders: text with its collation, uuid, timestamptz), and the replica identity key of each row it returns. Any other scan records the whole table. Parallel plans and index-only scans are turned off for the capture. The clock, `random()`, sequences, catalogs, unlogged and temporary tables, materialized views, foreign tables and writes are refused, with the reason in the capture's JSON.
@@ -45,7 +49,8 @@ The worker keeps each live query's latest result in memory. `kyber.max_result_ro
 | `kyber.next(channel, after, wait_ms, epoch, until_lsn) → setof (seq, sub, body)` | The channel's results after `after`, waiting up to `wait_ms` for one, or, given `until_lsn`, until the worker has queued every result of every commit before it, which a last row for sub `-1` says (`{"processed": lsn}`); acknowledges everything up to `after`. A body is the first result (`cols`, `rows`), a change (`edits`, empty when commits reached it and changed nothing), or an `error`; with `txids` |
 | `kyber.unsubscribe(id)` | Ends a subscription |
 | `kyber.position() → pg_lsn` | A WAL position past the commit of every transaction visible now, flushed: a live query has caught up once the worker (or the stream) passes it |
-| `kyber.server() → text` | Whether the extension is preloaded here, and its worker for this database: its pid, epoch, queries, subscriptions, reruns so far and how far it has processed, and what waits in shared memory (`undelivered_bytes`, `evictions`) |
+| `kyber.log_standby_snapshot() → pg_lsn` | On a primary: logs its running transactions, which a logical slot being made on a standby waits for; `pg_log_standby_snapshot()` for any role |
+| `kyber.server() → text` | Whether the extension is preloaded here, and its worker for this database: its pid, epoch, queries, subscriptions, reruns so far and how far it has processed, what waits in shared memory (`undelivered_bytes`, `evictions`), whether it runs on a standby and is enabled here (`standby`, `enabled`), and the reruns a recovery conflict cancelled (`conflicts`) |
 | `kyber.version() → text` | The extension's version |
 
 The read set's text is documented in `src/kyber.h`; the protocol around it in [../docs/design.md](../docs/design.md).

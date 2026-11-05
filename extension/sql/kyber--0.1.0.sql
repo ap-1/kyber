@@ -43,6 +43,10 @@ CREATE FUNCTION kyber.position() RETURNS pg_lsn
   AS 'MODULE_PATHNAME', 'kyber_position' LANGUAGE C VOLATILE;
 COMMENT ON FUNCTION kyber.position() IS 'A WAL position past the commit of every transaction visible now, flushed: a live query has caught up once it passes it';
 
+CREATE FUNCTION kyber.log_standby_snapshot() RETURNS pg_lsn
+  AS 'MODULE_PATHNAME', 'kyber_log_standby_snapshot' LANGUAGE C VOLATILE;
+COMMENT ON FUNCTION kyber.log_standby_snapshot() IS 'On a primary: logs its running transactions, which a logical slot being made on a standby waits for';
+
 CREATE FUNCTION kyber.server() RETURNS text
   AS 'MODULE_PATHNAME', 'kyber_server' LANGUAGE C VOLATILE;
 COMMENT ON FUNCTION kyber.server() IS 'Whether live queries can rerun inside this server (kyber preloaded), and its worker';
