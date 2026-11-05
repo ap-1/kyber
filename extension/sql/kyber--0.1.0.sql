@@ -28,7 +28,7 @@ CREATE FUNCTION kyber.version() RETURNS text
 -- Live queries rerun inside the server, with kyber in shared_preload_libraries (worker.c). The
 -- tables are the worker's and its clients': unlogged, since nothing in them outlives the worker,
 -- and closed to everyone else (the functions reach them as their owner).
-CREATE UNLOGGED TABLE kyber.requests (id bigint NOT NULL, channel bigint NOT NULL, role oid NOT NULL, query text, params text[], settings text[], op text NOT NULL, owner oid NOT NULL, max_rows integer);
+CREATE UNLOGGED TABLE kyber.requests (id bigint NOT NULL, channel bigint NOT NULL, role oid NOT NULL, query text, params text[], settings text[], op text NOT NULL, owner oid NOT NULL, max_rows integer, max_bytes integer);
 CREATE UNLOGGED TABLE kyber.outbox (channel bigint NOT NULL, seq bigint NOT NULL, sub bigint NOT NULL, owner oid NOT NULL, body text NOT NULL, PRIMARY KEY (channel, seq));
 REVOKE ALL ON kyber.requests, kyber.outbox FROM PUBLIC;
 

@@ -33,6 +33,9 @@ void		_PG_init(void);
 /* The most rows a live query's result may have inside the server; 0 for no limit. */
 int			kyber_max_result_rows = 10000;
 
+/* The most bytes of JSON text a live query's rows may take inside the server; 0 for no limit. */
+int			kyber_max_result_bytes = 8 * 1024 * 1024;
+
 void
 _PG_init(void)
 {
@@ -41,6 +44,11 @@ _PG_init(void)
 							"The most rows a live query's result may have inside the server; 0 for no limit.",
 							"A subscription keeps the limit in force when it subscribed; a result with more rows ends it with an error.",
 							&kyber_max_result_rows, 10000, 0, PG_INT32_MAX, PGC_SUSET, 0, NULL, NULL, NULL);
+	/* Superuser-only for the same reason: a run holds its rows' text, and each subscriber that needs it a copy of it. */
+	DefineCustomIntVariable("kyber.max_result_bytes",
+							"The most bytes of JSON text a live query's rows may take inside the server; 0 for no limit.",
+							"A subscription keeps the limit in force when it subscribed; a larger result ends it with an error.",
+							&kyber_max_result_bytes, 8 * 1024 * 1024, 0, PG_INT32_MAX, PGC_SUSET, GUC_UNIT_BYTE, NULL, NULL, NULL);
 	kyber_observer_init();
 	kyber_worker_init();
 }

@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { after, afterEach, before, describe, test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
-import { Postgres } from "../src/index.ts";
+import { LiveError, Postgres } from "../src/index.ts";
 import { faults } from "../src/live.ts";
 import { liveModes, Reader } from "./helpers.ts";
 
@@ -133,5 +133,43 @@ describe("the worker keeps a hash per row", { skip: skip || (modes.includes("ser
     assert.deepEqual(live.data, [{ id: 7 }]);
     assert.equal(live.repairs, 0);
     await live.close();
+  });
+
+  test("a result past kyber.max_result_bytes ends its live query with the reason, whether at its first run or as it grows, and only that one", async () => {
+    await sql.unsafe("drop table if exists mem_grow");
+    await sql.unsafe("create table mem_grow (id int primary key, v text not null)");
+    await sql.unsafe("insert into mem_grow values (1, 'a')");
+    const capped = new Postgres(url!, { max: 2, live: { mode: "server" }, connection: { "kyber.max_result_bytes": "1kB" } });
+    const named = (e: unknown) => e instanceof LiveError && /max_result_bytes/.test(e.message);
+    try {
+      await assert.rejects(capped.unsafe("select id, repeat('x', 100) as pad from mem_ledger order by id").watch(), named);
+      const growing = await capped.unsafe<{ v: string }[]>("select v from mem_grow order by id").watch();
+      const other = await capped.unsafe<{ id: number }[]>("select id from mem_ledger where id <= 3 order by id").watch();
+      await sql.unsafe("insert into mem_grow select g, repeat('y', 100) from generate_series(2, 20) g");
+      await assert.rejects(growing.sync(), named);
+      await sql.unsafe("update mem_ledger set n = n where id = 1");
+      await other.sync();
+      assert.equal(other.data.length, 3);
+      await other.close();
+      // Refused from its size in storage, before it is read back from TOAST to be printed.
+      await sql.unsafe("insert into mem_grow values (100, repeat(md5(random()::text), 1000))");
+      await assert.rejects(capped.unsafe("select v from mem_grow where id = 100").watch(), named);
+    } finally {
+      await capped.end();
+      await sql.unsafe("drop table mem_grow");
+    }
+  });
+
+  test("a subscriber under another kyber.max_result_bytes has a query of its own", async () => {
+    const capped = new Postgres(url!, { max: 2, live: { mode: "server" }, connection: { "kyber.max_result_bytes": "1kB" } });
+    try {
+      const text = "select id, repeat('x', 100) as pad from mem_ledger order by id";
+      const free = await sql.unsafe<{ id: number }[]>(text).watch();
+      await assert.rejects(capped.unsafe(text).watch(), (e) => e instanceof LiveError && /max_result_bytes/.test(e.message));
+      assert.equal(free.data.length, 50);
+      await free.close();
+    } finally {
+      await capped.end();
+    }
   });
 });

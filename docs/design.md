@@ -100,7 +100,7 @@ A live query that reads something no commit can report ends with a `LiveError` n
 - system catalogs, unlogged and temporary tables, materialized views and foreign tables;
 - writes: every run is read-only, inside the server as in the client, so Postgres itself refuses a write anywhere in the query, in a function's body or through `nextval()`, and nothing is written.
 
-Sequences and sampled scans (`TABLESAMPLE`) are refused as well. Inside the server, a result with more rows than `kyber.max_result_rows` (10,000 by default) ends the live query too: the worker keeps every result in memory, and the setting, which only a superuser may change, bounds what one subscriber holds there.
+Sequences and sampled scans (`TABLESAMPLE`) are refused as well. Inside the server, a result with more rows than `kyber.max_result_rows` (10,000 by default), or whose rows' JSON text takes more than `kyber.max_result_bytes` (8 MB by default), ends the live query too: a run holds its rows' text until its edits are written, and a whole result goes to each subscriber that needs one. Only a superuser may change either, so they bound what one subscriber can make the server hold. The worker counts the bytes as each row arrives and stops the run at the limit, so a result past it is never held, and a value whose stored size is eight times the limit is refused before it is read back from TOAST.
 
 The observer detects the clock wherever the executor plans it, an inlined SQL function's body included. It does not see a clock read inside a PL/pgSQL simple expression, which PL/pgSQL evaluates without the executor, nor a literal such as `'now'::timestamptz`, which is a constant by the time it is planned.
 
@@ -130,4 +130,4 @@ An independent review on 2026-10-27 found three crashes (a bitmap `AND` stopping
 
 - **Browsers and serverless functions.** A gateway that holds WebSockets or SSE for browsers and subscribes for them (`as` each user), with grants that name a statement and `awaitTxId`. Inside the server a client needs only an ordinary connection, so the gateway is a thin process over `kybersql`; in the client, each driver process holds one temporary slot.
 - **An inferred result key.** Reylo's engine could infer which columns identify a row of a result, so that `key` is typed and needs no function.
-- **Coalescing and budgets under load.** Batching reruns of one statement across subscribers, conflation for slow readers, and a cap on result size.
+- **Coalescing under load.** Batching reruns of one statement across subscribers, and conflation for slow readers.

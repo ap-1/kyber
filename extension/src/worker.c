@@ -38,6 +38,7 @@
  */
 #include "postgres.h"
 
+#include "access/detoast.h"
 #include "access/xact.h"
 #include "access/xlog.h"
 #include "access/xlogreader.h"
@@ -47,6 +48,7 @@
 #include "catalog/pg_type.h"
 #include "common/hashfn.h"
 #include "executor/spi.h"
+#include "executor/tuptable.h"
 #include "nodes/params.h"
 #include "fmgr.h"
 #include "funcapi.h"
@@ -470,9 +472,9 @@ kyber_subscribe(PG_FUNCTION_ARGS)
 	db = ensure_worker();
 	id = (int64) pg_atomic_fetch_add_u64(&shared->next_id, 1);
 	{
-		Oid			types[9] = {INT8OID, INT8OID, OIDOID, TEXTOID, TEXTARRAYOID, TEXTARRAYOID, TEXTOID, OIDOID, INT4OID};
-		Datum		values[9];
-		char		nulls[10] = "         ";
+		Oid			types[10] = {INT8OID, INT8OID, OIDOID, TEXTOID, TEXTARRAYOID, TEXTARRAYOID, TEXTOID, OIDOID, INT4OID, INT4OID};
+		Datum		values[10];
+		char		nulls[11] = "          ";
 
 		values[0] = Int64GetDatum(id);
 		values[1] = Int64GetDatum(channel);
@@ -483,11 +485,12 @@ kyber_subscribe(PG_FUNCTION_ARGS)
 		values[6] = CStringGetTextDatum("set");
 		values[7] = ObjectIdGetDatum(GetUserId());
 		values[8] = Int32GetDatum(kyber_max_result_rows);
+		values[9] = Int32GetDatum(kyber_max_result_bytes);
 		if (PG_ARGISNULL(2))
 			nulls[4] = 'n';
 		if (PG_ARGISNULL(3))
 			nulls[5] = 'n';
-		request(db, "insert into kyber.requests (id, channel, role, query, params, settings, op, owner, max_rows) values ($1, $2, $3, $4, $5, $6, $7, $8, $9)", 9, types, values, nulls);
+		request(db, "insert into kyber.requests (id, channel, role, query, params, settings, op, owner, max_rows, max_bytes) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)", 10, types, values, nulls);
 	}
 	(void) touch_channel(channel, 0, GetUserId());
 	SpinLockAcquire(&shared->mutex);
@@ -781,6 +784,7 @@ typedef struct LiveQuery
 	int			nsettings;
 	char	  **settings;		/* name, value, name, value */
 	int			max_rows;		/* kyber.max_result_rows when it was subscribed; 0 for no limit */
+	int			max_bytes;		/* kyber.max_result_bytes when it was subscribed; 0 for no limit */
 	MemoryContext cxt;
 	KeptResult *result;			/* the last delivered; NULL before the first */
 	bool		dirty;			/* on the dirty queue: a commit reached it, or a subscription waits for its first result */
@@ -866,6 +870,7 @@ static LogicalDecodingContext *dctx = NULL;
 static XLogRecPtr confirmed = InvalidXLogRecPtr;
 static uint64 reruns = 0;
 static HTAB *kept_plans = NULL;
+static MemoryContext row_cxt = NULL;
 
 /*
  * Counts the cache invalidations this process has taken in: every kind that can make the plan cache
@@ -1308,13 +1313,13 @@ key_part(StringInfo k, const char *v)
 		appendStringInfo(k, "%d:%s;", (int) strlen(v), v);
 }
 
-/* What makes two subscriptions one query: the role, the limit on rows, the statement, its parameters and settings. */
+/* What makes two subscriptions one query: the role, the limits on its result, the statement, its parameters and settings. */
 static void
-query_key(StringInfo k, Oid role, int max_rows, const char *query, int nparams, char **params, int nsettings, char **settings)
+query_key(StringInfo k, Oid role, int max_rows, int max_bytes, const char *query, int nparams, char **params, int nsettings, char **settings)
 {
 	int			i;
 
-	appendStringInfo(k, "%u;%d;", role, max_rows);
+	appendStringInfo(k, "%u;%d;%d;", role, max_rows, max_bytes);
 	key_part(k, query);
 	appendStringInfo(k, "%d;", nparams);
 	for (i = 0; i < nparams; i++)
@@ -1326,7 +1331,7 @@ query_key(StringInfo k, Oid role, int max_rows, const char *query, int nparams, 
 
 /* The query with this key, made when no subscription has it yet. */
 static LiveQuery *
-find_query(Oid role, int max_rows, const char *text, int nparams, char **params, int nsettings, char **settings)
+find_query(Oid role, int max_rows, int max_bytes, const char *text, int nparams, char **params, int nsettings, char **settings)
 {
 	StringInfoData key;
 	uint64		hash;
@@ -1338,7 +1343,7 @@ find_query(Oid role, int max_rows, const char *text, int nparams, char **params,
 				old;
 
 	initStringInfo(&key);
-	query_key(&key, role, max_rows, text, nparams, params, nsettings, settings);
+	query_key(&key, role, max_rows, max_bytes, text, nparams, params, nsettings, settings);
 	hash = key_hash(key.data, key.len);
 	k = hash_search(keys, &hash, HASH_ENTER, &found);
 	if (!found)
@@ -1358,6 +1363,7 @@ find_query(Oid role, int max_rows, const char *text, int nparams, char **params,
 	q->keylen = key.len;
 	q->role = role;
 	q->max_rows = max_rows;
+	q->max_bytes = max_bytes;
 	q->query = MemoryContextStrdup(cxt, text);
 	q->nparams = nparams;
 	q->params = copy_texts(cxt, nparams, params);
@@ -1386,7 +1392,7 @@ read_requests(void)
 	StartTransactionCommand();
 	SPI_connect();
 	PushActiveSnapshot(GetTransactionSnapshot());
-	SPI_execute("with taken as (delete from kyber.requests returning id, channel, role, query, params, settings, op, owner, max_rows) "
+	SPI_execute("with taken as (delete from kyber.requests returning id, channel, role, query, params, settings, op, owner, max_rows, max_bytes) "
 				"select * from taken order by op = 'drop'", false, 0);
 	for (i = 0; i < SPI_processed; i++)
 	{
@@ -1416,11 +1422,15 @@ read_requests(void)
 			MemoryContext old;
 
 			int			max_rows = DatumGetInt32(SPI_getbinval(tup, desc, 9, &isnull));
+			int			max_bytes;
 
 			if (isnull)
 				max_rows = 0;
+			max_bytes = DatumGetInt32(SPI_getbinval(tup, desc, 10, &isnull));
+			if (isnull)
+				max_bytes = 0;
 			settings = text_array(SPI_getbinval(tup, desc, 6, &isnull), isnull, &nsettings, CurrentMemoryContext);
-			q = find_query(role, max_rows, SPI_getvalue(tup, desc, 4), nparams, params, nsettings, settings);
+			q = find_query(role, max_rows, max_bytes, SPI_getvalue(tup, desc, 4), nparams, params, nsettings, settings);
 			s = MemoryContextAllocZero(worker_cxt, sizeof(Sub));
 			s->id = id;
 			s->channel = DatumGetInt64(SPI_getbinval(tup, desc, 2, &isnull));
@@ -1648,28 +1658,123 @@ row_hash(const char *text, size_t len)
 	return h;
 }
 
-/* A row as JSON text, and its digest hash: FNV-1a 64 over its values' text (see the top of this file). */
-static uint64
-row_json(StringInfo s, HeapTuple tup, TupleDesc desc)
+/*
+ * A value whose stored form is this many times kyber.max_result_bytes cannot print into the limit: no type's text is that much shorter than its binary form. It is refused before it is read back from TOAST, which would hold it whole.
+ */
+#define MAX_STORED_OVER_TEXT 8
+
+/*
+ * The receiver of a run's rows: each becomes its JSON text and its hashes as it arrives, and the executor's tuple goes, so a run holds one copy of its rows, and stops at kyber.max_result_bytes rather than holding them first and counting after.
+ */
+typedef struct RowsDest
 {
-	int			c;
-	uint64		h = FNV_OFFSET;
+	DestReceiver pub;
+	LiveResult *result;
+	MemoryContext keep;			/* what the result lives in */
+	MemoryContext row;			/* what one row's values take, reset for each */
+	FmgrInfo   *out;
+	int			room;
+	Size		bytes;			/* the JSON text of its rows */
+	Size		max_bytes;		/* 0 for no limit */
+	bool		over;			/* it passed max_bytes, and stopped */
+} RowsDest;
 
-	appendStringInfoChar(s, '[');
-	for (c = 1; c <= desc->natts; c++)
+static void
+rows_startup(DestReceiver *self, int operation, TupleDesc desc)
+{
+	RowsDest   *d = (RowsDest *) self;
+	MemoryContext old = MemoryContextSwitchTo(d->keep);
+	LiveResult *r = palloc0(sizeof(LiveResult));
+	int			i;
+
+	r->ncols = desc->natts;
+	r->colnames = palloc(sizeof(char *) * Max(r->ncols, 1));
+	r->coltypes = palloc(sizeof(Oid) * Max(r->ncols, 1));
+	d->out = palloc(sizeof(FmgrInfo) * Max(r->ncols, 1));
+	for (i = 0; i < r->ncols; i++)
 	{
-		char	   *v = SPI_getvalue(tup, desc, c);
+		Form_pg_attribute att = TupleDescAttr(desc, i);
+		Oid			out;
+		bool		varlena;
 
-		if (c > 1)
-			appendStringInfoChar(s, ',');
+		r->colnames[i] = pstrdup(NameStr(att->attname));
+		r->coltypes[i] = att->atttypid;
+		getTypeOutputInfo(att->atttypid, &out, &varlena);
+		fmgr_info_cxt(out, &d->out[i], d->keep);
+	}
+	d->result = r;
+	d->room = 0;
+	d->bytes = 0;
+	MemoryContextSwitchTo(old);
+}
+
+static bool
+rows_receive(TupleTableSlot *slot, DestReceiver *self)
+{
+	RowsDest   *d = (RowsDest *) self;
+	LiveResult *r = d->result;
+	MemoryContext old = MemoryContextSwitchTo(d->row);
+	TupleDesc	desc = slot->tts_tupleDescriptor;
+	StringInfoData row;
+	uint64		h = FNV_OFFSET;
+	int			c;
+
+	MemoryContextReset(d->row);
+	slot_getallattrs(slot);
+	initStringInfo(&row);
+	appendStringInfoChar(&row, '[');
+	for (c = 0; c < r->ncols; c++)
+	{
+		char	   *v = NULL;
+
+		if (!slot->tts_isnull[c])
+		{
+			if (d->max_bytes > 0 && TupleDescAttr(desc, c)->attlen == -1 &&
+				toast_raw_datum_size(slot->tts_values[c]) / MAX_STORED_OVER_TEXT > d->max_bytes)
+			{
+				d->over = true;
+				MemoryContextSwitchTo(old);
+				return false;
+			}
+			v = OutputFunctionCall(&d->out[c], slot->tts_values[c]);
+		}
+		if (c > 0)
+			appendStringInfoChar(&row, ',');
 		if (v == NULL)
-			appendStringInfoString(s, "null");
+			appendStringInfoString(&row, "null");
 		else
-			escape_json(s, v);
+			escape_json(&row, v);
 		h = fnv_value(h, v);
 	}
-	appendStringInfoChar(s, ']');
-	return h;
+	appendStringInfoChar(&row, ']');
+	d->bytes += row.len;
+	if (d->max_bytes > 0 && d->bytes > d->max_bytes)
+	{
+		d->over = true;
+		MemoryContextSwitchTo(old);
+		return false;
+	}
+	MemoryContextSwitchTo(d->keep);
+	if (r->nrows == d->room)
+	{
+		d->room = Max(d->room * 2, 16);
+		r->rows = r->nrows ? repalloc(r->rows, sizeof(char *) * d->room) : palloc(sizeof(char *) * d->room);
+		r->hashes = r->nrows ? repalloc(r->hashes, sizeof(RowHash) * d->room) : palloc(sizeof(RowHash) * d->room);
+	}
+	r->rows[r->nrows] = pnstrdup(row.data, row.len);
+	r->hashes[r->nrows] = row_hash(row.data, row.len);
+	r->xor ^= h;
+	if (r->nrows == 0)
+		r->first = h;
+	r->last = h;
+	r->nrows++;
+	MemoryContextSwitchTo(old);
+	return true;
+}
+
+static void
+rows_noop(DestReceiver *self)
+{
 }
 
 /*
@@ -1727,6 +1832,7 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 		uint64		seen = 0;
 		int			i;
 		StringInfoData json;
+		RowsDest	dest;
 
 		GetUserIdAndSecContext(&save_user, &save_sec);
 		SetUserIdAndSecContext(q->role, save_sec | SECURITY_LOCAL_USERID_CHANGE);
@@ -1822,9 +1928,20 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 				}
 			}
 			refuse_writes(plan);
+			memset(&dest, 0, sizeof(dest));
+			dest.pub.receiveSlot = rows_receive;
+			dest.pub.rStartup = rows_startup;
+			dest.pub.rShutdown = rows_noop;
+			dest.pub.rDestroy = rows_noop;
+			/* Any but DestNone, which SPI takes for a discarded result, and DestSPI, which it reads a table of tuples from. */
+			dest.pub.mydest = DestTuplestore;
+			dest.keep = batch;
+			dest.row = row_cxt;
+			dest.max_bytes = (Size) q->max_bytes;
 			memset(&eo, 0, sizeof(eo));
 			eo.params = params;
 			eo.read_only = true;
+			eo.dest = (DestReceiver *) &dest;
 			/* One row past the limit is enough to know it was passed. */
 			eo.tcount = q->max_rows > 0 ? (uint64) q->max_rows + 1 : 0;
 			if (SPI_execute_plan_extended(plan, &eo) != SPI_OK_SELECT)
@@ -1836,7 +1953,13 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 				ereport(ERROR,
 						(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
 						 errmsg("the live query's result has more than %d rows, the most kyber.max_result_rows allows", q->max_rows)));
+			if (dest.over)
+				ereport(ERROR,
+						(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+						 errmsg("the live query's result has more than %d bytes of rows, the most kyber.max_result_bytes allows", q->max_bytes)));
 		}
+		/* SPI left its own memory current, which lasts until the batch ends. */
+		MemoryContextSwitchTo(batch);
 		{
 			bool		refused = kyber_capture_refused();
 			char	   *why = refused ? kyber_capture_refusal() : NULL;
@@ -1850,37 +1973,15 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 				ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED), errmsg("%s", why)));
 			appendBinaryStringInfo(readset, capture.data, capture.len);
 		}
-		MemoryContextSwitchTo(batch);
-		result = palloc0(sizeof(LiveResult));
-		result->ncols = SPI_tuptable->tupdesc->natts;
-		result->colnames = palloc(sizeof(char *) * Max(result->ncols, 1));
-		result->coltypes = palloc(sizeof(Oid) * Max(result->ncols, 1));
-		for (i = 0; i < result->ncols; i++)
-		{
-			result->colnames[i] = pstrdup(SPI_fname(SPI_tuptable->tupdesc, i + 1));
-			result->coltypes[i] = SPI_gettypeid(SPI_tuptable->tupdesc, i + 1);
-		}
-		result->nrows = (int) SPI_processed;
-		result->rows = palloc(sizeof(char *) * Max(result->nrows, 1));
-		result->hashes = palloc(sizeof(RowHash) * Max(result->nrows, 1));
-		for (i = 0; i < result->nrows; i++)
-		{
-			StringInfoData row;
-			uint64		h;
-
-			initStringInfo(&row);
-			h = row_json(&row, SPI_tuptable->vals[i], SPI_tuptable->tupdesc);
-			result->rows[i] = row.data;
-			result->hashes[i] = row_hash(row.data, row.len);
-			result->xor ^= h;
-			if (i == 0)
-				result->first = h;
-			result->last = h;
-		}
+		result = dest.result;
 		MemoryContextSwitchTo(old);
 		/* A fresh parse's types are kept, for the kept plan to run with from the next run. */
 		if (!kept)
+		{
 			keep_types(q, ntypes, types);
+			/* Unsaved, it would last until the batch ends: a batch of first runs holds no plan of each. */
+			SPI_freeplan(plan);
+		}
 		SetUserIdAndSecContext(save_user, save_sec);
 		/* Nothing is kept of the subtransaction: its role and settings go with it. */
 		RollbackAndReleaseCurrentSubTransaction();
@@ -2303,6 +2404,8 @@ run_batch(void)
 	ListCell   *lc;
 	dlist_iter	iter;
 	MemoryContext batch;
+	MemoryContext run;
+	MemoryContext spi_cxt;
 	Snapshot	snap;
 	bool		wrote = false;
 	bool		ran = false;
@@ -2324,9 +2427,12 @@ run_batch(void)
 	SetCurrentStatementStartTimestamp();
 	StartTransactionCommand();
 	SPI_connect();
+	spi_cxt = CurrentMemoryContext;
 	snap = GetTransactionSnapshot();
 	PushActiveSnapshot(snap);
 	INSTR_TIME_SET_CURRENT(started);
+	/* What each run makes goes when the next begins: a batch holds one result at a time, not all it made. */
+	run = AllocSetContextCreate(batch, "kyber run", ALLOCSET_DEFAULT_SIZES);
 	foreach(lc, dirty)
 	{
 		LiveQuery	   *q = lfirst(lc);
@@ -2364,12 +2470,14 @@ run_batch(void)
 		}
 		runs++;
 		ran = true;
+		MemoryContextReset(run);
+		MemoryContextSwitchTo(run);
 		initStringInfo(&readset);
 		clear_dirty(q);
 		q->pending = InvalidXLogRecPtr;
 		txids = q->txids;
 		q->txids = NIL;
-		result = run_one(q, batch, &readset, &error);
+		result = run_one(q, run, &readset, &error);
 		reruns++;
 		if (result == NULL)
 		{
@@ -2432,7 +2540,11 @@ run_batch(void)
 			if (columns || s->fresh)
 			{
 				if (whole.len == 0)
+				{
+					/* Writing to the outbox left SPI's memory current. */
+					MemoryContextSwitchTo(run);
 					result_json(&whole, result, txids);
+				}
 				deliver(s, whole.data, result);
 				s->fresh = false;
 				wrote = true;
@@ -2448,6 +2560,7 @@ run_batch(void)
 			keep_result(q, result);
 		list_free(txids);
 	}
+	MemoryContextSwitchTo(spi_cxt);
 	PopActiveSnapshot();
 	SPI_finish();
 	CommitTransactionCommand();
@@ -2556,6 +2669,7 @@ kyber_worker_main(Datum arg)
 	if (!pg_strong_random(row_key, sizeof(row_key)))
 		elog(ERROR, "kyber: could not draw the key of the worker's row hashes");
 	worker_cxt = AllocSetContextCreate(TopMemoryContext, "kyber worker", ALLOCSET_DEFAULT_SIZES);
+	row_cxt = AllocSetContextCreate(worker_cxt, "kyber row", ALLOCSET_DEFAULT_SIZES);
 	ctl.keysize = sizeof(int64);
 	ctl.entrysize = sizeof(SubEntry);
 	ctl.hcxt = worker_cxt;
