@@ -2716,9 +2716,13 @@ enter_role(LiveQuery *q, Oid *save_user, int *save_sec)
 	SetUserIdAndSecContext(q->role, *save_sec | SECURITY_LOCAL_USERID_CHANGE);
 }
 
+/*
+ * Back to the worker's own session: its user and security context first, since Postgres changes the session's user only outside a security-restricted context (an assertion in a build with them), then the session's user.
+ */
 static void
 leave_role(void)
 {
+	SetUserIdAndSecContext(GetAuthenticatedUserId(), 0);
 	SetSessionAuthorization(GetAuthenticatedUserId(), true);
 }
 
