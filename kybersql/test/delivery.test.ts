@@ -42,6 +42,9 @@ describe("delivery in shared memory", { skip }, () => {
   before(async () => {
     await drop();
     await admin.query("create database kyber_test_delivery");
+    // Delivery's limits alone: a query's share of the worker would fold the writes below into fewer bodies, and a result of tens of megabytes can take longer than a rerun's timeout (limits.test.ts covers both).
+    await admin.query("alter database kyber_test_delivery set kyber.rerun_max_share = 100");
+    await admin.query("alter database kyber_test_delivery set kyber.rerun_timeout = 0");
     await sql.query("create extension kyber");
     await sql.query("create table things (id int primary key, body text not null)");
     await sql.query("insert into things select g, 'start' from generate_series(1, 1000) g");
