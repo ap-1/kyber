@@ -310,6 +310,21 @@ describe("a rerun's limits", { skip: server }, () => {
     assert.ok(limited <= 3, `${limited} reruns at a 10% share`);
   });
 
+  test("CTEs the planner would spend minutes inlining, with no interrupt to stop it, are planned materialized", { timeout: 60_000 }, async () => {
+    const chain = "with c0 as (select id from a where id = 1), " + Array.from({ length: 999 }, (_, i) => `c${i + 1} as (select * from c${i})`).join(", ") + " select * from c999";
+    const doubling = "with c0 as (select id from a where id = 1), " + Array.from({ length: 39 }, (_, i) => `c${i + 1} as not materialized (select x.id from c${i} x, c${i} y)`).join(", ") + " select * from c39";
+    const other = await new Live().subscribe("select id, v from a where id = 9");
+    assert.ok((await other.next())?.rows);
+    for (const statement of [chain, doubling]) {
+      const live = await new Live().subscribe(statement);
+      assert.deepEqual((await live.next(30_000))?.rows, [["1"]]);
+      await sql.unsafe("update a set v = v + 1 where id = 9");
+      assert.ok((await other.next(5000))?.edits);
+      await live.close();
+    }
+    await other.close();
+  });
+
   test("a query that catches its timeout's error ends the worker, and the next worker refuses it", { timeout: 60_000 }, async () => {
     await sql.unsafe("create function stubborn() returns int language plpgsql as $$ begin loop begin perform pg_sleep(1); exception when query_canceled then null; end; end loop; end $$");
     await limits({ "kyber.rerun_timeout": "100" });

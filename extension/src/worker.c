@@ -50,12 +50,14 @@
 #include "commands/prepare.h"
 #include "common/hashfn.h"
 #include "executor/spi.h"
+#include "nodes/nodeFuncs.h"
 #include "nodes/params.h"
 #include "fmgr.h"
 #include "funcapi.h"
 #include "lib/ilist.h"
 #include "lib/stringinfo.h"
 #include "miscadmin.h"
+#include "optimizer/planner.h"
 #include "parser/parse_param.h"
 #include "pgstat.h"
 #include "port/atomics.h"
@@ -124,6 +126,8 @@
 /* For how long after a rerun met such a lock each rerun looks first (rerun_blocked), and waits for at most this long. */
 #define LOCK_WARY_MS 5000
 #define LOCK_WARY_TIMEOUT_MS 1
+/* The most copies of a CTE's query a rerun's planner may make; 100 chained CTEs plan in about 20 ms. */
+#define MAX_CTE_COPIES 100
 
 /* Shared memory: a worker per database, and the condition variable its clients wait on. */
 typedef struct KyberDb
@@ -1829,6 +1833,58 @@ refuse_dblink(Oid fn)
 	return prev_needs_fmgr_hook ? prev_needs_fmgr_hook(fn) : false;
 }
 
+/*
+ * What planning a statement will copy, by inlining its CTEs: each CTE is one, and NOT MATERIALIZED makes as many copies as it has references, each with the copies inside it. A chain of 1,000 takes minutes and gigabytes, and 30 that each read the last one twice take far longer, on a path of the planner that checks for no interrupt: no timeout, cancel or SIGTERM ends it, and only SIGKILL, which restarts the server, would. MATERIALIZED plans such a chain in milliseconds and changes no result.
+ */
+typedef struct CteCopies
+{
+	int			ctes;
+	double		copies;
+	bool		materialize;
+} CteCopies;
+
+static bool
+cte_walker(Node *node, void *arg)
+{
+	CteCopies  *c = arg;
+
+	if (node == NULL)
+		return false;
+	if (IsA(node, CommonTableExpr))
+	{
+		CommonTableExpr *cte = (CommonTableExpr *) node;
+
+		c->ctes++;
+		if (cte->ctematerialized == CTEMaterializeNever && cte->cterefcount > 1)
+			c->copies *= cte->cterefcount;
+		if (c->materialize)
+			cte->ctematerialized = CTEMaterializeAlways;
+	}
+	if (IsA(node, Query))
+		return query_tree_walker((Query *) node, cte_walker, arg, 0);
+	return expression_tree_walker(node, cte_walker, arg);
+}
+
+static planner_hook_type prev_planner_hook = NULL;
+
+static PlannedStmt *
+rerun_planner(Query *parse, const char *query_string, int cursor_options, ParamListInfo bound_params)
+{
+	if (rerun_query != NULL && parse->commandType == CMD_SELECT)
+	{
+		CteCopies	c = {0, 1, false};
+
+		(void) cte_walker((Node *) parse, &c);
+		if (c.ctes > MAX_CTE_COPIES || c.copies > MAX_CTE_COPIES)
+		{
+			/* The planner's copy of the statement, its own to scribble on. */
+			c.materialize = true;
+			(void) cte_walker((Node *) parse, &c);
+		}
+	}
+	return prev_planner_hook ? prev_planner_hook(parse, query_string, cursor_options, bound_params) : standard_planner(parse, query_string, cursor_options, bound_params);
+}
+
 /* The error is the rerun's own lock_timeout, not one a function raised or a NOWAIT that fails at once. */
 static bool
 met_lock_timeout(ErrorData *error, TimestampTz started)
@@ -2822,6 +2878,8 @@ kyber_worker_main(Datum arg)
 	RegisterTimeout(USER_TIMEOUT, rerun_overran);
 	prev_needs_fmgr_hook = needs_fmgr_hook;
 	needs_fmgr_hook = refuse_dblink;
+	prev_planner_hook = planner_hook;
+	planner_hook = rerun_planner;
 	my_db = find_db(dboid, NULL);
 	if (my_db == NULL)
 		elog(ERROR, "kyber: no slot for this database's worker");
