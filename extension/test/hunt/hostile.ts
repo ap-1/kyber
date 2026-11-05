@@ -61,7 +61,10 @@ const read = (l: Live, ms = 3000, until: (bodies: string[]) => boolean = (b) => 
 const first = (query: string, o: Parameters<typeof subscribe>[1] = {}): string => {
   const l = subscribe(query, o);
   if (!l) return "subscribe refused";
-  return read(l, 30_000, undefined, { user: o.user, db: o.db })[0] ?? "no result";
+  const body = read(l, 30_000, undefined, { user: o.user, db: o.db })[0] ?? "no result";
+  // What a live query holds counts against kyber.max_worker_memory until it ends: one left behind would refuse the next case's.
+  q(`select kyber.unsubscribe(${l.id})`, { user: o.user, db: o.db });
+  return body;
 };
 const liveOn = (query: string, o: Parameters<typeof subscribe>[1] = {}): Live => {
   const l = subscribe(query, o);
@@ -96,6 +99,7 @@ const stillDelivers = async (): Promise<string | null> => {
     const start = read(l, 10_000);
     if (start.length === 0) return "a fresh live query got no first result";
     if (start[0]!.startsWith('{"epoch"')) continue;
+    if (start[0]!.includes('"error"')) return `a fresh live query was refused: ${start[0]!.slice(0, 160)}`;
     q(`update canary set v = '${value}${attempt}' where id = 1`);
     const after = read(l, 10_000);
     q(`select kyber.unsubscribe(${l.id})`);
@@ -416,8 +420,11 @@ test("relations a query may not read, and access methods", () => {
 test("query-sized hazards: more than the row limit, a wide row, an empty target list", () => {
   must(first("select g from generate_series(1, 100000) g").includes('"error"'), "over the limit");
   must(first("select from canary").includes('"rows"'), "no columns");
-  const wide = first("select repeat('x', 8 * 1024 * 1024)");
-  must(wide.includes('"rows"'), `8 MB value: ${wide.slice(0, 160)}`);
+  const wide = first("select repeat('x', 2 * 1024 * 1024)");
+  must(wide.includes('"rows"'), `2 MB value: ${wide.slice(0, 160)}`);
+  // Past kyber.max_result_bytes, 8 MB by default, a result ends its live query with the reason; under a sanitizer kyber.rerun_timeout can come first.
+  const wider = first("select repeat('x', 8 * 1024 * 1024)");
+  must(/max_result_bytes|rerun_timeout/.test(wider), `8 MB value: ${wider.slice(0, 160)}`);
   must(first("select null::unknown, null::text, null::cstring::text").length > 0, "nulls");
   must(first(`select 1 as "${"a".repeat(63)}", 2 as "\\"", 3 as "new\nline", 4 as "é"`).length > 0, "odd column names");
   must(first("select E'\\\\u0000', '\"', '\\\\', chr(1), chr(1114111)").length > 0, "odd text");
@@ -482,24 +489,32 @@ test("a function replaced under a live query delivers the new result, with no ta
   must(read(l, 8000).some((b) => b.includes("200")), "still the old function's result");
 });
 test("a row decoded from before an ALTER TYPE that a rerun has already seen", async () => {
-  q(`drop table if exists h_at, h_at_lock; create table h_at_lock (id int primary key); insert into h_at_lock values (1); create table h_at (id int primary key, a int, c int, b text); create index on h_at (a); insert into h_at select g, g, g, 'x' from generate_series(1, 200) g; analyze h_at;`);
-  const l = liveOn("select l.id, t.c from h_at_lock l, h_at t where t.id = 5 and l.id = 1", { settings: ["enable_seqscan", "off"] });
-  // The worker reruns, in the present, blocked on a lock; meanwhile a commit goes in the WAL, then one that changes the table's layout. Read with the new layout, the old row's int is a text's header that says half a gigabyte.
-  const holder = spawn(join(bin, "psql"), ["-h", "/tmp", "-p", port, "-U", "postgres", "-d", DB, "-X", "-q", "-c", `begin; lock h_at_lock in access exclusive mode; select pg_sleep(4); commit;`], { stdio: "ignore" });
-  const waitFor = async (sql: string) => {
-    for (let i = 0; i < 100; i++) {
-      if (q(sql).out === "t") return true;
-      await sleep(50);
-    }
-    return false;
-  };
-  must(await waitFor(`select exists (select 1 from pg_locks where relation = 'h_at_lock'::regclass and granted)`), "the lock");
-  q(`update h_at set c = c + 1 where id = 5`);
-  must(await waitFor(`select exists (select 1 from pg_locks where relation = 'h_at_lock'::regclass and not granted)`), "the worker did not reach the lock");
-  q(`update h_at set a = 2000000000 where id = 6`);
-  q(`drop index h_at_a_idx; alter table h_at alter column a type text using a::text`);
-  await new Promise((r) => holder.on("exit", r));
-  read(l, 3000);
+  // A rerun gives up on a lock after kyber.rerun_lock_timeout and on its run after kyber.rerun_timeout: this one has to stay blocked.
+  q(`alter system set kyber.rerun_lock_timeout = 0; alter system set kyber.rerun_timeout = 0; select pg_reload_conf();`);
+  await sleep(300);
+  try {
+    q(`drop table if exists h_at, h_at_lock; create table h_at_lock (id int primary key); insert into h_at_lock values (1); create table h_at (id int primary key, a int, c int, b text); create index on h_at (a); insert into h_at select g, g, g, 'x' from generate_series(1, 200) g; analyze h_at;`);
+    const l = liveOn("select l.id, t.c from h_at_lock l, h_at t where t.id = 5 and l.id = 1", { settings: ["enable_seqscan", "off"] });
+    // The worker reruns, in the present, blocked on a lock; meanwhile a commit goes in the WAL, then one that changes the table's layout. Read with the new layout, the old row's int is a text's header that says half a gigabyte.
+    const holder = spawn(join(bin, "psql"), ["-h", "/tmp", "-p", port, "-U", "postgres", "-d", DB, "-X", "-q", "-c", `begin; lock h_at_lock in access exclusive mode; select pg_sleep(4); commit;`], { stdio: "ignore" });
+    const waitFor = async (sql: string) => {
+      for (let i = 0; i < 100; i++) {
+        if (q(sql).out === "t") return true;
+        await sleep(50);
+      }
+      return false;
+    };
+    must(await waitFor(`select exists (select 1 from pg_locks where relation = 'h_at_lock'::regclass and granted)`), "the lock");
+    q(`update h_at set c = c + 1 where id = 5`);
+    must(await waitFor(`select exists (select 1 from pg_locks where relation = 'h_at_lock'::regclass and not granted)`), "the worker did not reach the lock");
+    q(`update h_at set a = 2000000000 where id = 6`);
+    q(`drop index h_at_a_idx; alter table h_at alter column a type text using a::text`);
+    await new Promise((r) => holder.on("exit", r));
+    read(l, 3000);
+  } finally {
+    await up();
+    q(`alter system reset kyber.rerun_lock_timeout; alter system reset kyber.rerun_timeout; select pg_reload_conf();`);
+  }
 });
 test("TOAST: the value kept unchanged, compressed, and external on both sides of an update", () => {
   q(`drop table if exists h_toast; create table h_toast (id int primary key, big text, k text); alter table h_toast alter big set storage external; create index on h_toast (k); insert into h_toast select g, repeat(md5(g::text), 2000), 'k'||g from generate_series(1,100) g; analyze h_toast;`);
