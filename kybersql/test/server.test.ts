@@ -63,4 +63,17 @@ describe("on a server of its own", { skip }, () => {
       server.restart();
     }
   });
+
+  test("wal_level below logical: a live query refuses to start, saying what to set", async () => {
+    server.restart({ wal_level: "replica" });
+    const db = new Postgres(server.url, { max: 2 });
+    try {
+      await assert.rejects(db.watch("select 1 as one"), (e) => e instanceof LiveError && /wal_level = logical/.test(e.message) && /restart/.test(e.message));
+      await assert.rejects(db.query("select * from kyber.subscribe(1, 'select 1')"), /wal_level = logical/);
+      assert.deepEqual(await db.query("select 1 as one"), [{ one: 1 }]);
+    } finally {
+      await db.end();
+      server.restart();
+    }
+  });
 });

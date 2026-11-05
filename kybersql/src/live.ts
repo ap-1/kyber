@@ -551,7 +551,9 @@ export class LiveManager {
     this.#starting ??= (async () => {
       const installed = (await this.#query("select 1 from pg_extension where extname = 'kyber'")).rows.length > 0;
       if (!installed) throw new LiveError(NOT_INSTALLED);
-      if ((await this.#query("select kyber.server()")).rows[0]![0] === null) throw new LiveError(NOT_PRELOADED);
+      const [server, walLevel] = (await this.#query("select kyber.server(), current_setting('wal_level')")).rows[0]!;
+      if (server === null) throw new LiveError(NOT_PRELOADED);
+      if (walLevel !== "logical") throw new LiveError(`Live queries need wal_level = logical, and this server has wal_level = ${walLevel}: set it, and restart.`);
       return (this.#server = new Server(
         this.#link,
         (sub, e) => this.#fail(sub, e),

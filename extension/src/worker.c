@@ -462,6 +462,11 @@ kyber_subscribe(PG_FUNCTION_ARGS)
 	channel = PG_GETARG_INT64(0);
 	query = PG_GETARG_TEXT_PP(1);
 	require_shared();
+	if (!XLogLogicalInfoActive())
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("live queries need wal_level = logical"),
+				 errhint("Set wal_level = logical and restart the server.")));
 	/* A subscription runs as a role the caller could SET ROLE to: its policies are that role's. */
 	if (!is_member_of_role(GetUserId(), role))
 		ereport(ERROR,
