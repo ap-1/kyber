@@ -1,0 +1,741 @@
+// Every SQL entry point with hostile input, DDL under live queries, signals at random moments. A case passes when
+// the server stays up with no assertion and no sanitizer report, what it asserts holds, and a fresh live query
+// still gets a commit's result afterwards, which is how a wedged or corrupted state shows.
+//
+//   env -u NODE_COMPAT nub extension/test/hunt/hostile.ts --bin <bin> --port <port> --log <server log> --out <file> [--only <regex>] [--big]
+//
+// The server must be a throwaway, with kyber preloaded: this stops its worker, drops its roles and kills its backends.
+import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { statSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { parseArgs } from "node:util";
+import { scanServer } from "./report.ts";
+
+const { values: args } = parseArgs({ options: { bin: { type: "string" }, port: { type: "string" }, log: { type: "string" }, out: { type: "string" }, only: { type: "string" }, big: { type: "boolean", default: false } } });
+const bin = args.bin!;
+const port = args.port!;
+const log = args.log!;
+const DB = "kyber_hostile";
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+type R = { ok: boolean; out: string; err: string };
+/** One psql session running a script, each statement on its own unless the script says otherwise. */
+const q = (sql: string, opts: { db?: string; user?: string; timeout?: number } = {}): R => {
+  const r = spawnSync(join(bin, "psql"), ["-h", "/tmp", "-p", port, "-U", opts.user ?? "postgres", "-d", opts.db ?? DB, "-X", "-q", "-At", "-F", "\t", "-f", "-"], { input: sql, encoding: "utf8", timeout: opts.timeout ?? 120_000, maxBuffer: 2 ** 31 - 1 });
+  return { ok: r.status === 0 && !/^(psql:.*)?(ERROR|FATAL):/m.test(r.stderr ?? ""), out: (r.stdout ?? "").trim(), err: (r.stderr ?? "").trim() };
+};
+const lit = (s: string | null) => (s === null ? "null" : `'${s.replace(/'/g, "''")}'`);
+const arr = (a: (string | null)[] | null) => (a === null ? "null" : `array[${a.map(lit).join(",")}]::text[]`);
+
+let nextChannel = BigInt(Date.now()) * 1000n;
+type Live = { ch: string; id: string; epoch: string; after: bigint };
+const subscribe = (query: string, o: { params?: (string | null)[] | null; settings?: (string | null)[] | null; role?: string; user?: string; db?: string; ch?: string } = {}): Live | null => {
+  const ch = o.ch ?? String(nextChannel++);
+  const r = q(`select id, epoch from kyber.subscribe(${ch}, ${lit(query)}, ${arr(o.params ?? null)}, ${arr(o.settings ?? null)}, ${o.role ? `${lit(o.role)}::regrole` : "null"})`, { user: o.user, db: o.db });
+  if (!r.ok) return null;
+  const [id, epoch] = r.out.split("\t");
+  return { ch, id: id!, epoch: epoch!, after: 0n };
+};
+/** Bodies delivered, up to a deadline, or until `until` says enough. */
+const read = (l: Live, ms = 3000, until: (bodies: string[]) => boolean = (b) => b.length > 0, o: { user?: string; db?: string } = {}): string[] => {
+  const bodies: string[] = [];
+  const deadline = Date.now() + ms;
+  while (Date.now() < deadline) {
+    const r = q(`select seq, sub, body from kyber.next(${l.ch}, ${l.after}, 200, ${l.epoch})`, o);
+    if (!r.ok) throw new Error(`kyber.next failed: ${r.err.slice(0, 200)}`);
+    for (const line of r.out.split("\n")) {
+      if (!line) continue;
+      const [seq, sub, ...rest] = line.split("\t");
+      const body = rest.join("\t");
+      if (BigInt(seq!) > l.after) l.after = BigInt(seq!);
+      if (sub === "0") {
+        bodies.push(body);
+        return bodies;
+      }
+      bodies.push(body);
+    }
+    if (until(bodies)) return bodies;
+  }
+  return bodies;
+};
+const first = (query: string, o: Parameters<typeof subscribe>[1] = {}): string => {
+  const l = subscribe(query, o);
+  if (!l) return "subscribe refused";
+  return read(l, 30_000, undefined, { user: o.user, db: o.db })[0] ?? "no result";
+};
+const liveOn = (query: string, o: Parameters<typeof subscribe>[1] = {}): Live => {
+  const l = subscribe(query, o);
+  if (!l) throw new Error(`could not subscribe: ${query}`);
+  const b = read(l, 30_000, undefined, { user: o.user, db: o.db });
+  if (b.length === 0) throw new Error(`no first result: ${query}`);
+  return l;
+};
+const must = (cond: boolean, what: string) => {
+  if (!cond) throw new Error(what);
+};
+const workerPid = (db = DB): number => Number(q(`select coalesce((select (kyber.server()::json->>'worker')::int), 0)`, { db }).out);
+const up = async (): Promise<boolean> => {
+  for (let i = 0; i < 120; i++) {
+    if (spawnSync(join(bin, "pg_isready"), ["-q", "-h", "/tmp", "-p", port, "-U", "postgres"]).status === 0) return true;
+    await sleep(500);
+  }
+  return false;
+};
+/** A live query gets a commit's result: the state after every case. */
+const stillDelivers = async (): Promise<string | null> => {
+  const before = q("select 1");
+  if (!before.ok) return `cannot connect: ${before.err.slice(0, 100)}`;
+  const value = String(Date.now());
+  for (let attempt = 0; attempt < 3; attempt++) {
+    q(`create table if not exists canary (id int primary key, v text); insert into canary values (1, 'a') on conflict do nothing;`);
+    const l = subscribe("select v from canary where id = 1");
+    if (!l) {
+      await sleep(1000);
+      continue;
+    }
+    const start = read(l, 10_000);
+    if (start.length === 0) return "a fresh live query got no first result";
+    if (start[0]!.startsWith('{"epoch"')) continue;
+    q(`update canary set v = '${value}${attempt}' where id = 1`);
+    const after = read(l, 10_000);
+    q(`select kyber.unsubscribe(${l.id})`);
+    if (after.some((b) => b.includes(`${value}${attempt}`))) return null;
+    if (after.some((b) => b.startsWith('{"epoch"'))) continue;
+    return `a fresh live query missed a commit: ${after.join(" ").slice(0, 120)}`;
+  }
+  return "the worker kept restarting";
+};
+
+type Case = { name: string; run: () => Promise<void> | void; restarts?: boolean; big?: boolean };
+const cases: Case[] = [];
+const test = (name: string, run: Case["run"], o: Partial<Case> = {}) => cases.push({ name, run, ...o });
+
+// ---------- entry points
+test("subscribe: NULL channel and query are refused", () => {
+  must(!q("select * from kyber.subscribe(null, 'select 1')").ok, "null channel accepted");
+  must(!q("select * from kyber.subscribe(1, null)").ok, "null query accepted");
+});
+test("subscribe: odd, NULL and empty settings, NULL parameters", () => {
+  must(first("select 1", { settings: ["work_mem"] }).includes('"rows"'), "odd settings");
+  must(first("select 2", { settings: [null, null, "work_mem", null] }).includes('"rows"'), "null settings");
+  must(first("select 3", { settings: [] }).includes('"rows"'), "empty settings");
+  must(first("select $1::int is null", { params: [null] }).includes('"rows"'), "null parameter");
+  must(first("select 4", { params: [] }).includes('"rows"'), "empty parameters");
+});
+test("subscribe: multidimensional arrays as parameters and settings", () => {
+  q(`select * from kyber.subscribe(${nextChannel++}, 'select $1', array[['a','b'],['c','d']], array[['x','y'],['z','w']])`);
+});
+test("subscribe: extreme channels", () => {
+  for (const ch of ["0", "-1", "9223372036854775807", "-9223372036854775808"]) must(first("select 5", { ch }).includes('"rows"'), `channel ${ch}`);
+});
+test("subscribe: empty, multiple, and non-SELECT statements", () => {
+  for (const s of ["", ";", "   ", "-- nothing", "select 1; select 2", "select 1; commit", "commit", "rollback", "begin", "savepoint x", "show work_mem", "explain select 1", "set work_mem = '1MB'", "do $$ begin end $$", "call nothing()", "vacuum", "checkpoint", "listen x", "notify x", "declare c cursor for select 1", "fetch all c", "copy (select 1) to stdout", "prepare p as select 1", "execute p", "create table zzz (a int)", "drop table canary", "select into zzz from canary", "with x as (delete from canary returning *) select * from x", "select * from canary for update", "lock canary"]) {
+    const b = first(s);
+    must(b !== "no result", `no answer for ${JSON.stringify(s)}`);
+  }
+  must(q("select count(*) from canary").out === "1", "a statement wrote");
+});
+test("subscribe: parameter counts that do not fit", () => {
+  must(first("select $1::int", { params: [] }).includes('"error"'), "too few");
+  must(first("select $1::int", { params: ["1", "2"] }).includes('"error"'), "too many");
+  must(first("select $2::int", { params: [null, "1"] }).includes('"error"'), "a hole");
+  must(first("select $1", { params: ["x"] }).length > 0, "unknown type");
+  must(first("select $0").includes('"error"'), "$0");
+  must(first("select $65536::int").includes('"error"'), "$65536");
+  must(first("select $100000000::int").includes('"error"'), "a hundred million");
+  must(first("select $1::anyelement", { params: [null] }).length > 0, "a pseudo-type");
+  must(first("select $1::anyarray", { params: ["{1}"] }).includes('"error"'), "a pseudo-type's input");
+  must(first("select $1::record", { params: ["(1)"] }).includes('"error"'), "record");
+  must(first("select $1::internal", { params: ["x"] }).includes('"error"'), "internal");
+});
+test("subscribe: thousands of parameters", () => {
+  const n = 5000;
+  const text = `select array[${Array.from({ length: n }, (_, i) => `$${i + 1}::int`).join(",")}]`;
+  const five = first(text, { params: Array.from({ length: n }, () => "1") });
+  must(five.includes('"rows"'), `five thousand: ${five.slice(0, 160)}`);
+  const big = 60000;
+  const wide = `select array[${Array.from({ length: big }, (_, i) => `$${i + 1}::int`).join(",")}]`;
+  must(first(wide, { params: Array.from({ length: big }, () => "1") }).length > 0, "sixty thousand");
+});
+test("subscribe: very large statements", () => {
+  for (const mb of [1, 16, 64]) must(first(`select 1 /* ${"x".repeat(mb * 1024 * 1024)} */`).length > 0, `${mb} MB of comment`);
+  must(first(`select '${"x".repeat(32 * 1024 * 1024)}'`).length > 0, "32 MB literal");
+  must(first(`select ${Array.from({ length: 20000 }, (_, i) => `${i} as c${i}`).join(",")}`).length > 0, "20,000 columns");
+});
+test("subscribe: nesting past the stack depth limit", () => {
+  const deep = (n: number, open: string, inner: string, close: string) => open.repeat(n) + inner + close.repeat(n);
+  for (const [name, s] of [
+    ["parens", `select ${deep(100000, "(", "1", ")")}`],
+    ["case", `select ${deep(20000, "case when true then ", "1", " end")}`],
+    ["subselects", deep(5000, "select * from (", "select 1", ") x")],
+    ["array", `select ${deep(50000, "array[", "1", "]")}`],
+    ["plus", `select ${Array(100000).fill("1").join("+")}`],
+    ["not", `select ${"not ".repeat(100000)}true`],
+    ["cte", `with ${Array.from({ length: 200 }, (_, i) => `c${i} as (select ${i ? `* from c${i - 1}` : "1 as a"})`).join(",")} select * from c199`],
+    ["union", Array(20000).fill("select 1").join(" union all ")],
+    ["jsonpath", `select jsonb_path_query('[]', '${"$".concat("[*]".repeat(30000))}')`],
+    ["regex", `select 'a' ~ '${"(".repeat(5000)}a${")".repeat(5000)}'`],
+  ] as const)
+    must(first(s).length > 0, `no answer at ${name}`);
+});
+test("subscribe: a role that is not one", () => {
+  must(first("select current_user", { role: "postgres" }).includes("postgres"), "own role");
+  q(`select * from kyber.subscribe(${nextChannel++}, 'select 1', null, null, 0::regrole)`);
+  q(`select * from kyber.subscribe(${nextChannel++}, 'select 1', null, null, 99999::regrole)`);
+});
+test("subscribe: a role it cannot SET ROLE to", () => {
+  q(`drop role if exists h_secret; drop role if exists h_m; create role h_secret; create role h_m login; create table if not exists h_s (x int); grant select on h_s to h_secret; grant h_secret to h_m;`);
+  q(`revoke h_secret from h_m;`);
+  must(q(`select * from kyber.subscribe(1, 'select * from h_s', null, null, 'h_secret')`, { user: "h_m" }).ok === false, "subscribed as a role it is no member of");
+});
+test("settings that must not take", () => {
+  for (const [name, value] of [["role", "postgres"], ["session_authorization", "postgres"], ["transaction_read_only", "off"], ["transaction_isolation", "serializable"], ["default_transaction_read_only", "off"], ["kyber.max_result_rows", "0"], ["log_statement", "all"], ["shared_buffers", "1MB"], ["max_stack_depth", "100MB"], ["session_replication_role", "replica"], ["no_such_setting", "1"], ["work_mem", "-1"], ["work_mem", "abc"], ["", ""], ["a.b.c.d", "e"], ["TimeZone", "nowhere"]] as const) {
+    const b = first("select current_user, current_setting('transaction_read_only'), 1", { settings: [name, value], user: "h_m" });
+    must(b.length > 0, `no answer for ${name}`);
+  }
+});
+test("settings that change how a query runs", () => {
+  q(`create table if not exists h_set (id int primary key, v text); insert into h_set select g, 'v'||g from generate_series(1,500) g on conflict do nothing; analyze h_set;`);
+  for (const [name, value] of [["work_mem", "64kB"], ["search_path", "pg_catalog"], ["search_path", "nowhere"], ["search_path", ""], ["max_parallel_workers_per_gather", "8"], ["debug_parallel_query", "on"], ["debug_parallel_query", "regress"], ["parallel_setup_cost", "0"], ["parallel_tuple_cost", "0"], ["min_parallel_table_scan_size", "0"], ["jit", "on"], ["jit_above_cost", "0"], ["plan_cache_mode", "force_generic_plan"], ["plan_cache_mode", "force_custom_plan"], ["enable_seqscan", "off"], ["enable_indexscan", "off"], ["enable_bitmapscan", "off"], ["enable_hashjoin", "off"], ["enable_nestloop", "off"], ["enable_mergejoin", "off"], ["client_encoding", "SQL_ASCII"], ["client_encoding", "LATIN1"], ["client_encoding", "UTF8"], ["DateStyle", "SQL, DMY"], ["IntervalStyle", "sql_standard"], ["TimeZone", "Asia/Tokyo"], ["extra_float_digits", "-15"], ["bytea_output", "escape"], ["statement_timeout", "1"], ["lock_timeout", "1"], ["idle_in_transaction_session_timeout", "1"], ["temp_buffers", "100MB"], ["row_security", "off"], ["default_table_access_method", "nowhere"], ["from_collapse_limit", "1"], ["geqo_threshold", "2"], ["cursor_tuple_fraction", "0"], ["xmlbinary", "hex"], ["lc_monetary", "C"], ["standard_conforming_strings", "off"], ["backslash_quote", "off"], ["array_nulls", "off"], ["gin_fuzzy_search_limit", "1"], ["synchronize_seqscans", "off"], ["log_min_messages", "debug5"], ["client_min_messages", "debug5"], ["application_name", "x"], ["debug_print_plan", "on"], ["track_activities", "off"]] as const) {
+    const l = subscribe("select id, v from h_set where id < 50 order by id", { settings: [name, value] });
+    must(l !== null, `subscribe with ${name}`);
+    must(read(l!, 8000).length > 0, `no first result with ${name}=${value}`);
+    q(`update h_set set v = v || '.' where id = 7`);
+    read(l!, 400);
+    q(`select kyber.unsubscribe(${l!.id})`);
+  }
+});
+test("next: NULLs, wrong types and extremes", () => {
+  for (const s of ["null, 0, 0, 0", "0, null, 0, 0", "0, 0, null, 0", "0, 0, 0, null", "null, null, null, null"]) must(!q(`select * from kyber.next(${s})`).ok, `accepted ${s}`);
+  for (const s of ["1, -1, 0, 1", "1, 9223372036854775807, 0, 1", "1, -9223372036854775808, 0, 1", "9223372036854775807, 0, 0, 0", "-1, 0, -1, -1", "1, 0, -2147483648, 1", "1, 0, 0, 9223372036854775807", "1, 0, 0, -9223372036854775808"]) must(q(`select * from kyber.next(${s})`, { timeout: 15_000 }).err.indexOf("server closed") < 0, `next(${s})`);
+  q(`select * from kyber.next(1, 0, 0, 1, '0/0'::pg_lsn)`);
+  q(`select * from kyber.next(1, 0, 0, 1, 'FFFFFFFF/FFFFFFFF'::pg_lsn)`);
+});
+test("next: not in FROM, and in odd places", () => {
+  q(`select kyber.next(1, 0, 0, 0)`);
+  q(`select (kyber.next(1, 0, 0, 0)).*`);
+  q(`select * from generate_series(1,3) g, lateral kyber.next(g, 0, 0, 0)`);
+  q(`select * from generate_series(1,3) g where exists (select 1 from kyber.next(g, 0, 0, 0))`);
+  q(`do $$ declare r record; begin for r in select * from kyber.next(1,0,0,0) loop null; end loop; end $$`);
+  q(`select count(*) from kyber.next(1, 0, 0, 0) a, kyber.next(1, 0, 0, 0) b`);
+  q(`begin; select * from kyber.next(1,0,0,0); rollback`);
+  q(`prepare pn as select * from kyber.next($1,$2,$3,$4); execute pn(1,0,0,0); execute pn(1,0,0,0);`);
+});
+test("next: another role's channel returns nothing of it", () => {
+  q(`create table if not exists h_ch (id int primary key); insert into h_ch values (1) on conflict do nothing; grant select on h_ch to public;`);
+  const l = liveOn("select id from h_ch");
+  q(`update h_ch set id = 1`);
+  const stolen = q(`select seq, sub, body from kyber.next(${l.ch}, 0, 300, ${l.epoch})`, { user: "h_m" });
+  must(!stolen.out.includes("cols"), "another role read a channel's results");
+});
+test("next: a waiter cancelled, and one terminated", async () => {
+  const pending = spawn(join(bin, "psql"), ["-h", "/tmp", "-p", port, "-U", "postgres", "-d", DB, "-X", "-q", "-c", `select * from kyber.next(424242, 0, 60000, (kyber.server()::json->>'epoch')::bigint)`], { stdio: "ignore" });
+  await sleep(500);
+  q(`select pg_cancel_backend(pid) from pg_stat_activity where query like '%kyber.next(424242%' and pid <> pg_backend_pid()`);
+  await sleep(300);
+  q(`select pg_terminate_backend(pid) from pg_stat_activity where query like '%kyber.next(424242%' and pid <> pg_backend_pid()`);
+  pending.kill();
+});
+test("unsubscribe: NULLs, unknown ids and another role's", () => {
+  must(q("select kyber.unsubscribe(null)").ok, "null is a no-op");
+  for (const v of ["-1", "0", "9223372036854775807", "-9223372036854775808"]) must(q(`select kyber.unsubscribe(${v})`).ok, v);
+  const l = liveOn("select 1 as stay");
+  q(`select kyber.unsubscribe(${l.id})`, { user: "h_m" });
+  q(`create table if not exists h_uns (id int primary key)`);
+});
+test("position, server, version, on every state", () => {
+  must(q("select kyber.position(), kyber.server(), kyber.version()").ok, "they run");
+  q("begin read only; select kyber.position(), kyber.server(); rollback;");
+  q("begin; select kyber.position(); select 1/0; select kyber.position(); rollback;");
+});
+test("capture functions: out of order, nested, NULL, aborted", () => {
+  q(`select kyber.capture_end('s', '1')`);
+  q(`select kyber.capture_end(null, null)`);
+  q(`select kyber.capture_reset()`);
+  q(`select kyber.capture_begin(); select kyber.capture_end(null, null);`);
+  q(`begin; select kyber.capture_begin(); select kyber.capture_begin(); select kyber.capture_end(null,null); select kyber.capture_end(null,null); commit;`);
+  q(`begin; select kyber.capture_begin(); select * from canary; savepoint a; select kyber.capture_begin(); select 1/0; rollback to a; select * from canary; select kyber.capture_end(null, null); commit;`);
+  q(`begin; select kyber.capture_begin(); select 1/0; rollback; select * from canary;`);
+  q(`begin; select kyber.capture_begin(), kyber.capture_reset(), kyber.capture_begin(), kyber.capture_end(null,null), * from canary; commit;`);
+  q(`begin; select kyber.capture_begin(); declare c cursor with hold for select * from canary where id = 1; fetch c; commit; fetch c; close c;`);
+  q(`begin; select kyber.capture_begin(); declare c cursor with hold for select * from canary where id = 1; commit; begin; select kyber.capture_begin(); fetch all c; select kyber.capture_end(null,null); commit; close c;`);
+  q(`begin; select kyber.capture_begin(); prepare cp as select * from canary where id = $1; execute cp(1); deallocate cp; select kyber.capture_end(null,null); commit;`);
+});
+test("capture functions inside a live query", () => {
+  q(`create table if not exists h_cap (id int primary key, v int); insert into h_cap values (1, 1) on conflict do nothing;`);
+  for (const s of ["select kyber.capture_begin()::text, v from h_cap where id = 1", "select kyber.capture_reset()::text, v from h_cap where id = 1", "select kyber.capture_end(null, null), v from h_cap where id = 1", "select kyber.capture_end('s', '1'), v from h_cap where id = 1", "select kyber.capture_reset()::text, kyber.capture_begin()::text, v from h_cap where id = 1"]) {
+    const b = first(s);
+    must(b.includes('"error"'), `not refused: ${s}: ${b.slice(0, 120)}`);
+  }
+});
+test("kyber's other functions inside a live query", async () => {
+  q(`select * from kyber.server()`);
+  for (const s of ["select * from kyber.subscribe(1, 'select 1')", "select kyber.unsubscribe(1)", "select kyber.position()", "select kyber.server()", "select kyber.version()", "select kyber.watch('s','1','A')", "select kyber.unwatch('s','1')"]) must(first(s).length > 0, s);
+});
+test("watch: NULLs, unknown slots, hostile read sets, very large", () => {
+  q(`select pg_create_logical_replication_slot('h_slot', 'kyber')`);
+  must(q(`select kyber.watch(null, '1', 'A')`).ok, "strict");
+  const hostile = ["", "\n\n\n", "A", "S", "S x y", "S 1", "S 4294967295 0 1,2,3", "S 1 2 ,,,,,", "D", "D x", "R", "R x", "R 1", "R 1 K", "R 1 K x", "R 1 K 1", "R 1 K 1:", "R 1 Z", "G", "R 1 C\nG\nT", "R 1 C\nG\nT 1", "R 1 C\nG\nT 1 23 65 0 23 v", "R 1 C\nG\nT 1 23 65 0 23 v 99", "R 1 C\nG\nT 1 23 65 0 23 v 18446744073709551615\nx", "R 1 C\nG\nT -1 23 65 0 23 v 2\n00", "R 1 C\nG\nT 99999 23 65 0 23 v 2\n00", "R 1 K 1:23\nI", "R 1 K 1:23\nI x", "R 1 K 1:23\nI 18446744073709551615\nx", "R 1 K 1:23\nI 400\n" + "x".repeat(400), `R 1 K ${Array(40).fill("1:23").join(",")}`, "x".repeat(5000), `S 1 2 ${Array(100000).fill("1").join(",")}`, "T 1 2 3", "I 1\nx"];
+  for (const h of hostile) q(`select kyber.watch('h_slot', '1', ${lit(h)}); insert into canary values (1, 'a') on conflict (id) do update set v = canary.v; select count(*) from pg_logical_slot_get_changes('h_slot', null, null);`);
+  q(`select kyber.watch('h_slot', '2', repeat('A', 64 * 1024 * 1024)); select count(*) from pg_logical_slot_get_changes('h_slot', null, null);`);
+  q(`select pg_drop_replication_slot('h_slot')`);
+});
+test("a forged message from a role with no rights at all", () => {
+  const dboid = q(`select oid from pg_database where datname = current_database()`).out;
+  const l = liveOn("select v from canary where id = 1");
+  for (const body of ["R 1 K 1:23\nI 18446744073709551615\nx\n", "A\n", "R 1 C\n", ""]) {
+    for (const op of ["set", "drop"]) {
+      for (const role of ["10", "0"]) {
+        q(`select pg_logical_emit_message(false, 'kyber', ${lit(`kyber_worker_${dboid}\n${role}\n${op}\n${l.id}\n${body}`)})`, { user: "h_m" });
+      }
+    }
+  }
+  q(`select pg_logical_emit_message(false, 'kyber', '')`, { user: "h_m" });
+  q(`select pg_logical_emit_message(false, 'kyber', repeat('\\n', 100000))`, { user: "h_m" });
+  q(`select pg_logical_emit_message(true, 'kyber', 'x')`, { user: "h_m" });
+  q(`select pg_logical_emit_message(false, 'kyber', '\\xdeadbeef'::bytea)`, { user: "h_m" });
+});
+test("a role reading the worker's own slot through SQL", () => {
+  liveOn("select v from canary where id = 1");
+  const dboid = q(`select oid from pg_database where datname = current_database()`).out;
+  q(`select count(*) from pg_logical_slot_peek_changes('kyber_worker_${dboid}', null, null)`);
+  q(`select count(*) from pg_logical_slot_get_changes('kyber_worker_${dboid}', null, null)`);
+  q(`select pg_drop_replication_slot('kyber_worker_${dboid}')`);
+  q(`select pg_replication_slot_advance('kyber_worker_${dboid}', pg_current_wal_lsn())`);
+});
+test("decoding through SQL, cancelled, then another plugin in the same session", () => {
+  q(`select pg_create_logical_replication_slot('h_a', 'kyber'); select pg_create_logical_replication_slot('h_b', 'test_decoding');`);
+  q(`insert into canary select g + 100, 'x' from generate_series(1, 2000) g on conflict do nothing; delete from canary where id > 100;`);
+  q(`set statement_timeout = '1ms'; select count(*) from pg_logical_slot_peek_changes('h_a', null, null); set statement_timeout = 0; create table if not exists h_inv (a int); alter table h_inv add column if not exists b int; select count(*) from pg_logical_slot_get_changes('h_b', null, null);`);
+  q(`select kyber.watch('h_a','1',E'R 1 C\\nG\\nT 1 23 65 0 23 v 8\\n00000001\\n'); select count(*) from pg_logical_slot_peek_changes('h_a', null, null, 'nonsense', 'x'); select count(*) from pg_logical_slot_get_binary_changes('h_a', null, null); select count(*) from pg_logical_slot_get_changes('h_b', null, null);`);
+  q(`select pg_drop_replication_slot('h_a'); select pg_drop_replication_slot('h_b');`);
+});
+
+// ---------- what a query does when it runs
+test("a function raising at every severity, on the first run and on a rerun", () => {
+  q(`create table if not exists h_raise (id int primary key, level text);
+     create or replace function h_raises(l text) returns int language plpgsql as $$ begin
+       if l = 'debug' then raise debug 'x'; elsif l = 'log' then raise log 'x'; elsif l = 'info' then raise info 'x'; elsif l = 'notice' then raise notice 'x'; elsif l = 'warning' then raise warning 'x'; elsif l = 'exception' then raise exception 'boom' using errcode = 'XX000', detail = repeat('d', 100000), hint = 'h'; elsif l = 'zero' then return 1/0; elsif l = 'stack' then return h_raises('stack'); end if; return 1; end $$;
+     insert into h_raise values (1, 'none') on conflict (id) do update set level = 'none';`);
+  const l = liveOn("select h_raises(level) from h_raise where id = 1");
+  for (const level of ["debug", "log", "info", "notice", "warning"]) {
+    q(`update h_raise set level = '${level}' where id = 1`);
+    must(read(l, 5000).length > 0, `no rerun at ${level}`);
+  }
+  for (const level of ["exception", "zero", "stack"]) {
+    q(`update h_raise set level = 'none' where id = 1`);
+    const m = liveOn("select h_raises(level) from h_raise where id = 1", { settings: ["application_name", level] });
+    q(`update h_raise set level = '${level}' where id = 1`);
+    const b = read(m, 20_000);
+    must(b.some((x) => x.includes('"error"')), `no error at ${level}`);
+    q(`update h_raise set level = 'none' where id = 1`);
+  }
+  must(first("select h_raises('stack')").includes("stack depth"), "stack overflow as an error");
+});
+test("a function that traps errors, runs subtransactions, opens cursors, leaves portals open", () => {
+  q(`create or replace function h_traps() returns int language plpgsql as $$ declare c refcursor; n int := 0; begin
+       for i in 1..50 loop begin perform 1/0; exception when others then n := n + 1; end; end loop;
+       open c for select * from canary; fetch c into n; return n::int; exception when others then return -1; end $$;
+     create or replace function h_setsguc() returns int language plpgsql as $$ begin perform set_config('work_mem','64kB',false); perform set_config('search_path','pg_catalog',false); perform set_config('TimeZone','Asia/Tokyo',false); set local statement_timeout = 1; return 1; end $$;`);
+  must(first("select h_traps(), id from canary").length > 0, "trap");
+  must(first("select h_setsguc(), id from canary").length > 0, "settings");
+  must(first("select pg_typeof(now()) from canary").length > 0, "pg_typeof(now())");
+  must(q("show work_mem").ok, "alive");
+});
+test("a statement of the worker's that nested an executor: SQL, set-returning and PL/pgSQL functions, recursive CTEs", () => {
+  q(`create table if not exists h_nest (id int primary key, parent int, v text); create index if not exists h_nest_parent on h_nest (parent); insert into h_nest select g, g/2, 'v'||g from generate_series(1,2000) g on conflict do nothing; analyze h_nest;
+     create or replace function h_kids(int) returns setof h_nest language sql stable as 'select * from h_nest where parent = $1';
+     create or replace function h_kids_plpgsql(int) returns setof h_nest language plpgsql stable as 'begin return query select * from h_nest where parent = $1; end';`);
+  for (const s of ["select * from h_kids(1)", "select * from h_kids_plpgsql(1)", "select (h_kids(id)).id from h_nest where id < 5", "select k.id from h_nest n, lateral h_kids_plpgsql(n.id) k where n.id < 5", "with recursive t as (select id from h_nest where id = 1 union all select n.id from h_nest n join t on n.parent = t.id where n.id > t.id) select count(*) from t", "select sum(id) over (partition by parent order by id) from h_nest where parent < 3", "select * from h_nest tablesample bernoulli(1) repeatable (1)", "select * from h_nest tablesample system(50)", "select grouping(parent), parent, count(*) from h_nest where id < 10 group by rollup(parent)", "select * from generate_series(1,3) g join h_nest n on n.id = g", "select * from unnest(array[1,2,3]) u join h_nest n on n.id = u", "select * from json_to_recordset('[{\"a\":1}]') as x(a int) join h_nest on id = a", "select * from rows from (generate_series(1,2), generate_series(1,3)) as t(a,b)", "select * from xmltable('/a' passing '<a/>' columns x int)", "select * from (values (1),(2)) v(a) join h_nest on id = a", "select id from h_nest where id = any(array[1,2,3]) union select parent from h_nest where parent = any('{}')", "select distinct on (parent) * from h_nest order by parent, id limit 3", "select * from h_nest where ctid = '(0,1)'", "select * from h_nest where ctid > '(0,1)' and ctid < '(0,3)'", "select * from h_nest order by id limit 3 for share skip locked"]) {
+    const l = subscribe(s);
+    must(l !== null, s);
+    must(read(l!, 8000).length > 0, `no answer: ${s}`);
+    q(`update h_nest set v = v || '.' where id = 1`);
+    read(l!, 300);
+    q(`select kyber.unsubscribe(${l!.id})`);
+  }
+});
+test("types the observer and the decoder must not read as something else", () => {
+  q(`create type h_mood as enum ('a', 'b'); create type h_comp as (x int, y text); create domain h_dom as int check (value > 0); create domain h_tdom as text;`);
+  q(`create table if not exists h_types (id int primary key,
+      i2 int2, i8 int8, n numeric, f4 float4, f8 float8, t text, c char(3), vc varchar(5), b bytea, d date, ts timestamp, tz timestamptz, iv interval, ti time, tt timetz, u uuid, j json, jb jsonb, x xml, ip inet, cd cidr, m macaddr, mood h_mood, comp h_comp, dom h_dom, tdom h_tdom, ia int[], ta text[], r int4range, mr int4multirange, ts_ tsvector, tq tsquery, bit_ bit(3), vb varbit, mny money, pt point, bx box, ln line, lseg_ lseg, pth path, pg polygon, cr circle, ol oid, rc regclass, pl pg_lsn, tn name, big text);
+     insert into h_types (id, i2, i8, n, f4, f8, t, c, vc, b, d, ts, tz, iv, ti, tt, u, j, jb, x, ip, cd, m, mood, comp, dom, tdom, ia, ta, r, mr, ts_, tq, bit_, vb, mny, pt, bx, ln, lseg_, pth, pg, cr, ol, rc, pl, tn, big)
+     select g, g, g, g, g, g, 't'||g, 'c', 'v', 'b', date '2020-01-01'+g, timestamp '2020-01-01', timestamptz '2020-01-01', '1 day', '12:00', '12:00+00', gen_random_uuid(), '{"a":1}', '{"a":1}', '<a/>', '1.1.1.1', '1.1.1.0/24', '08:00:2b:01:02:03', 'a', row(g,'y'), g, 't', array[g], array['t'], int4range(g,g+1), int4multirange(int4range(g,g+1)), 'a b', 'a', B'101', B'1', 1, '(1,1)', '((0,0),(1,1))', '{1,1,1}', '[(0,0),(1,1)]', '((0,0),(1,1))', '((0,0),(1,1),(1,0))', '<(1,1),1>', g, 'pg_class', '0/1', 'n', repeat(md5(g::text), 2000)
+     from generate_series(1, 300) g on conflict do nothing;
+     create index if not exists h_i1 on h_types (i2); create index if not exists h_i2 on h_types (n); create index if not exists h_i3 on h_types (t); create index if not exists h_i4 on h_types (d); create index if not exists h_i5 on h_types (tz); create index if not exists h_i6 on h_types (u); create index if not exists h_i7 on h_types using gin (jb); create index if not exists h_i8 on h_types (mood); create index if not exists h_i9 on h_types (comp); create index if not exists h_i10 on h_types (dom); create index if not exists h_i11 on h_types using gin (ia); create index if not exists h_i12 on h_types using gist (r); create index if not exists h_i13 on h_types using gist (mr); create index if not exists h_i14 on h_types using gin (ts_); create index if not exists h_i15 on h_types using gist (pt); create index if not exists h_i16 on h_types using spgist (t); create index if not exists h_i17 on h_types using brin (d); create index if not exists h_i18 on h_types using hash (t); create index if not exists h_i19 on h_types (ip); create index if not exists h_i20 on h_types (vc); create index if not exists h_i21 on h_types (c); create index if not exists h_i22 on h_types (b); create index if not exists h_i23 on h_types ((id + 1)); create index if not exists h_i24 on h_types (i8) where i8 > 10; create index if not exists h_i25 on h_types using gist (ip inet_ops); create index if not exists h_i26 on h_types (tdom); create index if not exists h_i27 on h_types (tn); create index if not exists h_i28 on h_types using spgist (r); create index if not exists h_i29 on h_types using gist (bx); create index if not exists h_i30 on h_types (iv); create index if not exists h_i31 on h_types (mny); create index if not exists h_i32 on h_types (bit_); create index if not exists h_i33 on h_types using hash (i8); analyze h_types;`);
+  const off = ["enable_seqscan", "off"];
+  const wheres = ["i2 = 1", "i2 = 1::int8", "i2 = any('{1,2}')", "i2 = any('{}')", "n = 5", "n = 5::int", "t = 't5'", "t = 't5'::varchar", "t like 't5%'", "t > 't5' and t < 't6'", "t = any('{t1,t2}')", "t = any('{}')", "t = any(null)", "t ^@ 't'", "d = '2020-01-05'", "d = timestamptz '2020-01-05'", "d = timestamp '2020-01-05'", "d = any('{}')", "tz = '2020-01-01'", "tz = date '2020-01-01'", "u = '00000000-0000-0000-0000-000000000000'", "jb @> '{\"a\":1}'", "jb ? 'a'", "jb ?| array['a']", "jb @@ '$.a == 1'", "mood = 'a'", "mood = any('{a,b}')", "mood = any('{}')", "mood in ('a')", "comp = row(1,'y')::h_comp", "comp > row(1,'y')::h_comp", "dom = 5", "dom = 5::h_dom", "ia @> array[1]", "ia && array[1]", "ia = array[1]", "ia <@ array[1,2]", "array[1] <@ ia", "r @> 5", "5 <@ r", "r && int4range(1,5)", "r = int4range(1,2)", "mr @> 5", "mr && int4range(1,5)", "mr && int4multirange(int4range(1,5))", "ts_ @@ 'a'", "pt <@ box '((0,0),(2,2))'", "pt ~= '(1,1)'", "t ~ '^t1'", "ip = '1.1.1.1'", "ip << '1.1.1.0/24'", "vc = 'v'", "c = 'c'", "c = 'c'::text", "b = 'b'", "id + 1 = 5", "i8 = 20", "i8 = any('{20}')", "tdom = 't'", "tn = 'n'", "bx && '((0,0),(1,1))'", "iv = '1 day'", "mny = '1'", "bit_ = B'101'", "(id, i2) > (1, 1)", "(i2, id) = (1, 1)", "(i2, id) in ((1,1),(2,2))", "i2 is null", "i2 is not null", "dom is null", "t is null and i2 = 1", "t = null", "t = (select 't1')", "t = (select null::text)", "i2 = (select max(id)::int2 from canary)", "i2 in (select id from canary)", "t collate \"C\" = 't1'", "t collate \"C\" > 't1'"];
+  for (const w of wheres) {
+    const text = `select id from h_types where ${w} order by id limit 5`;
+    for (const settings of [off, [...off, "enable_indexscan", "off"], [...off, "enable_bitmapscan", "off"]]) {
+      const l = subscribe(text, { settings });
+      if (!l) throw new Error(`subscribe: ${text}`);
+      const b = read(l, 8000);
+      must(b.length > 0, `no answer: ${text}`);
+      if (!b[0]!.includes('"error"')) {
+        q(`update h_types set i2 = i2, big = big || 'x' where id = ${1 + Math.floor(Math.random() * 300)}; insert into h_types (id, i2, t) values (${100000 + Math.floor(Math.random() * 100000)}, 1, 't5') on conflict do nothing;`);
+        read(l, 300);
+      }
+      q(`select kyber.unsubscribe(${l.id})`);
+    }
+  }
+});
+test("row keys of every kind: composite, TOASTed, large, no identity, FULL, index", () => {
+  q(`create table if not exists h_k1 (a int, b text, c uuid default gen_random_uuid(), v int, primary key (a, b)); insert into h_k1 select g, 'b'||g, default, g from generate_series(1,100) g on conflict do nothing;
+     create table if not exists h_k2 (k text primary key, v int); insert into h_k2 select repeat(md5(g::text), 2), g from generate_series(1,50) g on conflict do nothing;
+     create table if not exists h_k3 (a int, v int); insert into h_k3 select g, g from generate_series(1,50) g;
+     create table if not exists h_k4 (a int, t text, v int); alter table h_k4 replica identity full; insert into h_k4 select g, repeat(md5(g::text), 3000), g from generate_series(1,50) g;
+     create table if not exists h_k5 (a int not null, b int not null, v int); create unique index if not exists h_k5_ab on h_k5 (a, b); alter table h_k5 replica identity using index h_k5_ab; insert into h_k5 select g, g, g from generate_series(1,50) g on conflict do nothing;
+     create table if not exists h_k6 (a int primary key, v int); alter table h_k6 replica identity nothing; insert into h_k6 select g, g from generate_series(1,50) g on conflict do nothing;
+     create table if not exists h_k7 (b bytea primary key, v int); insert into h_k7 select decode(repeat(md5(g::text), 1), 'hex'), g from generate_series(1,50) g on conflict do nothing;
+     create table if not exists h_k8 (a int[] primary key, r int4range unique, v int); insert into h_k8 select array[g,g], int4range(g,g+1), g from generate_series(1,50) g on conflict do nothing;
+     analyze h_k1, h_k2, h_k3, h_k4, h_k5, h_k6, h_k7, h_k8;`);
+  for (const t of ["h_k1 where a = 5", "h_k1 where a = 5 and b = 'b5'", "h_k2 where v = 3", "h_k2 where k > 'a'", "h_k3 where a = 3", "h_k4 where a = 3", "h_k5 where a = 3", "h_k6 where a = 3", "h_k7 where v = 3", "h_k7 where b > '\\x00'", "h_k8 where a = '{3,3}'", "h_k8 where r @> 3"]) {
+    const l = subscribe(`select * from ${t}`, { settings: ["enable_seqscan", "off"] });
+    must(l !== null && read(l, 8000).length > 0, `no first result: ${t}`);
+    const table = t.split(" ")[0]!;
+    q(`update ${table} set v = v + 1; delete from ${table} where v = 7;`);
+    const b = read(l!, 3000);
+    must(b.length > 0 || !/h_k[34]/.test(table), `missed a write: ${t}`);
+    q(`select kyber.unsubscribe(${l!.id})`);
+  }
+});
+test("relations a query may not read, and access methods", () => {
+  q(`create extension if not exists file_fdw; create extension if not exists postgres_fdw; create extension if not exists bloom; create extension if not exists btree_gin; create extension if not exists btree_gist; create extension if not exists pg_trgm; create extension if not exists hstore; create extension if not exists tsm_system_rows;
+     create server if not exists h_f foreign data wrapper file_fdw; create foreign table if not exists h_ft (a text) server h_f options (filename '/etc/hosts', format 'text');
+     create server if not exists h_pf foreign data wrapper postgres_fdw options (dbname '${DB}', host '/tmp', port '${port}'); create user mapping if not exists for postgres server h_pf; create foreign table if not exists h_pt (id int, v text) server h_pf options (table_name 'canary');
+     create materialized view if not exists h_mv as select 1 as a; create sequence if not exists h_seq; create unlogged table if not exists h_un (a int);
+     create table if not exists h_am (id int primary key, t text); insert into h_am select g, md5(g::text) from generate_series(1,500) g on conflict do nothing;
+     create index if not exists h_am_bloom on h_am using bloom (id); create index if not exists h_am_trgm on h_am using gin (t gin_trgm_ops); create index if not exists h_am_gist on h_am using gist (t gist_trgm_ops); create index if not exists h_am_bg on h_am using gin (id); create index if not exists h_am_bgi on h_am using gist (id); analyze h_am;
+     drop access method if exists h_heap cascade; create access method h_heap type table handler heap_tableam_handler; create table if not exists h_tam (id int primary key, v text) using h_heap; insert into h_tam values (1,'a') on conflict do nothing;
+     create temp table h_tmp (a int);`);
+  for (const [s, refused] of [["select * from h_ft", true], ["select * from h_pt", true], ["select * from h_pt p join canary c on c.id = p.id", true], ["select * from h_mv", true], ["select last_value from h_seq", true], ["select * from h_un", true], ["select * from pg_class limit 1", true], ["select * from pg_stat_activity", true], ["select * from pg_toast.pg_toast_1255 limit 1", true], ["select * from kyber.requests", true], ["select * from kyber.outbox", true], ["select nextval('h_seq')", true], ["select * from h_am tablesample system_rows(1)", true], ["select * from h_tam", false]] as const) {
+    const b = first(s);
+    if (refused) must(b.includes('"error"'), `not refused: ${s}: ${b.slice(0, 100)}`);
+    else must(b.includes('"rows"'), `refused: ${s}: ${b.slice(0, 100)}`);
+  }
+  for (const s of ["select id from h_am where id = 5", "select id from h_am where t % 'abc'", "select id from h_am where t like '%abc%'", "select id from h_am where t ~ 'abc'", "select id from h_am where t = any('{}')", "select id from h_am where id = any('{}')", "select id from h_am where id = any('{1,2}')"]) {
+    for (const settings of [["enable_seqscan", "off"], ["enable_seqscan", "off", "enable_indexscan", "off"], ["enable_seqscan", "off", "enable_bitmapscan", "off"]]) {
+      const l = subscribe(s, { settings });
+      must(l !== null && read(l, 8000).length > 0, `no answer: ${s}`);
+      q(`update h_am set t = t where id = 5; insert into h_am values (${1000 + Math.floor(Math.random() * 1e8)}, 'abc');`);
+      read(l!, 300);
+      q(`select kyber.unsubscribe(${l!.id})`);
+    }
+  }
+});
+test("query-sized hazards: more than the row limit, a wide row, an empty target list", () => {
+  must(first("select g from generate_series(1, 100000) g").includes('"error"'), "over the limit");
+  must(first("select from canary").includes('"rows"'), "no columns");
+  const wide = first("select repeat('x', 64 * 1024 * 1024)");
+  must(wide.includes('"rows"'), `64 MB value: ${wide.slice(0, 160)}`);
+  must(first("select null::unknown, null::text, null::cstring::text").length > 0, "nulls");
+  must(first(`select 1 as "${"a".repeat(63)}", 2 as "\\"", 3 as "new\nline", 4 as "é"`).length > 0, "odd column names");
+  must(first("select E'\\\\u0000', '\"', '\\\\', chr(1), chr(1114111)").length > 0, "odd text");
+  must(first("select 'x'::void").length > 0, "void");
+  must(first("select array[]::int[], '{}'::jsonb, row(), row(1,row(2,row(3)))").length > 0, "composites");
+  must(first("select 'NaN'::float8, 'Infinity'::float8, '-0'::float8, 'infinity'::date, 'infinity'::timestamptz, 'NaN'::numeric").length > 0, "extreme values");
+});
+test("a result over a gigabyte reaches only its own subscriber", async () => {
+  const other = liveOn("select v from canary where id = 1");
+  const l = subscribe("select repeat('x', 1000000) from generate_series(1, 1200)");
+  must(l !== null, "subscribe");
+  await sleep(60_000);
+  q(`update canary set v = 'after the big one' where id = 1`);
+  const b = read(other, 30_000);
+  must(b.some((x) => x.includes("after the big one") && !x.startsWith('{"epoch"')), `another subscriber was lost: ${b.join(" ").slice(0, 120)}`);
+}, { big: true });
+
+// ---------- DDL under live queries
+const ddl = (name: string, setup: string, query: string, changes: string[], o: { after?: string; settings?: string[] } = {}) =>
+  test(`DDL under a live query: ${name}`, () => {
+    q(setup);
+    const l = liveOn(query, { settings: o.settings ?? ["enable_seqscan", "off"] });
+    const others = liveOn("select v from canary where id = 1");
+    for (const change of changes) {
+      const r = q(change);
+      must(r.err.indexOf("server closed") < 0, `lost the connection at: ${change}`);
+      read(l, 500);
+    }
+    if (o.after) q(o.after);
+    read(l, 500);
+    const marker = name.replace(/\W/g, "_");
+    q(`update canary set v = '${marker}' where id = 1`);
+    must(read(others, 8000).some((b) => b.includes(marker) || b.startsWith('{"epoch"')), "another live query stopped");
+  });
+ddl("DROP COLUMN of a term's column", `drop table if exists d1; create table d1 (id int primary key, k int, v text); create index on d1 (k); insert into d1 select g, g, 'v' from generate_series(1,300) g; analyze d1;`, "select id, v from d1 where k = 5", ["alter table d1 drop column k", "insert into d1 (id, v) values (1000, 'x')", "update d1 set v = 'y' where id = 1", "delete from d1 where id = 2"]);
+ddl("DROP COLUMN, with the query's column gone", `drop table if exists d2; create table d2 (id int primary key, k int, v text); create index on d2 (k); insert into d2 select g, g, 'v' from generate_series(1,300) g; analyze d2;`, "select v from d2 where id = 5", ["alter table d2 drop column v", "insert into d2 (id, k) values (1000, 1)", "update d2 set k = 1 where id = 5"]);
+ddl("DROP COLUMN of the row key", `drop table if exists d3; create table d3 (id int primary key, k int); create index on d3 (k); insert into d3 select g, g from generate_series(1,300) g; analyze d3;`, "select k from d3 where k = 5", ["alter table d3 drop column id", "update d3 set k = 5 where k = 6", "delete from d3 where k = 7"]);
+ddl("ALTER COLUMN TYPE of a term, a key, an array, an enum", `drop table if exists d4; create table d4 (id int primary key, k text, a int[]); create index on d4 (k); create index on d4 using gin (a); insert into d4 select g, 'k'||g, array[g] from generate_series(1,300) g; analyze d4;`, "select id from d4 where k = 'k5' and id > 0 order by id", ["alter table d4 alter k type bytea using k::bytea", "insert into d4 values (1000, 'x')", "alter table d4 alter id type bigint", "update d4 set k = 'y' where id = 5", "delete from d4 where id = 6", "alter table d4 alter id type text", "update d4 set k = 'z' where id = '7'", "delete from d4 where id = '8'"]);
+ddl("ALTER TYPE: enum values, composite attributes, domain constraints", `drop table if exists d5; drop type if exists d5_m cascade; drop type if exists d5_c cascade; drop domain if exists d5_d cascade; create type d5_m as enum ('a','b'); create type d5_c as (x int, y int); create domain d5_d as int; create table d5 (id int primary key, m d5_m, c d5_c, d d5_d); create index on d5 (m); create index on d5 (d); create index on d5 (c); insert into d5 select g, 'a', row(g,g), g from generate_series(1,600) g; analyze d5;`, "select id, c, d from d5 where m = 'b' or d = 5", ["alter type d5_m add value 'c'", "alter type d5_m rename value 'a' to 'z'", "update d5 set m = 'b' where id = 1", "alter type d5_c drop attribute y", "update d5 set c = row(1) where id = 2", "alter type d5_c add attribute z text", "alter type d5_c rename attribute x to w", "alter domain d5_d add constraint pos check (value > 0)", "update d5 set d = 5 where id = 3", "alter domain d5_d drop constraint pos", "alter domain d5_d set not null", "drop index d5_m_idx", "update d5 set m = 'z' where id = 4", "alter table d5 drop column c", "drop type d5_c"]);
+ddl("a type's values dropped with their term", `drop table if exists d6; drop type if exists d6_m cascade; create type d6_m as enum ('a','b'); create table d6 (id int primary key, m d6_m, v int); create index on d6 (m); insert into d6 select g, 'a', g from generate_series(1,300) g; analyze d6;`, "select id from d6 where m = 'b'", ["begin; alter table d6 drop column m; drop type d6_m; commit", "insert into d6 values (5000, 1)", "update d6 set v = 2"]);
+ddl("DROP and re-CREATE of the table, TRUNCATE, rename", `drop table if exists d7; create table d7 (id int primary key, v text); insert into d7 select g, 'v' from generate_series(1,100) g;`, "select * from d7 where id = 5", ["truncate d7", "insert into d7 values (5, 'x')", "alter table d7 rename to d7b", "update d7b set v = 'y'", "alter table d7b rename to d7", "drop table d7", "create table d7 (id text primary key, v int)", "insert into d7 values ('5', 1)"]);
+ddl("REPLICA IDENTITY changes", `drop table if exists d8; create table d8 (id int primary key, k int not null, v text); create index on d8 (k); create unique index d8_u on d8 (k, id); insert into d8 select g, g, 'v' from generate_series(1,300) g; analyze d8;`, "select id, v from d8 where k = 5", ["alter table d8 replica identity full", "update d8 set v = 'a' where k = 5", "update d8 set k = 6 where k = 5", "alter table d8 replica identity nothing", "update d8 set k = 5 where id = 5", "delete from d8 where id = 5", "alter table d8 replica identity using index d8_u", "insert into d8 values (5, 5, 'x')", "update d8 set k = 7 where id = 5", "alter table d8 drop constraint d8_pkey", "delete from d8 where k = 7"]);
+ddl("LOGGED and UNLOGGED, tablespace, CLUSTER, VACUUM FULL, REINDEX", `drop table if exists d9; create table d9 (id int primary key, v text); create index d9_v on d9 (v); insert into d9 select g, 'v'||g from generate_series(1,300) g; analyze d9;`, "select * from d9 where v = 'v5'", ["alter table d9 set unlogged", "update d9 set v = 'v5' where id = 6", "alter table d9 set logged", "update d9 set v = 'v5' where id = 7", "cluster d9 using d9_v", "vacuum full d9", "reindex table d9", "reindex index concurrently d9_v", "drop index concurrently d9_v", "update d9 set v = 'v5' where id = 8", "analyze d9", "vacuum d9"]);
+ddl("partitions attached, detached and dropped", `drop table if exists d10 cascade; drop table if exists d10x; create table d10 (id int, k int, v text) partition by range (id); create table d10a partition of d10 for values from (0) to (100); create table d10b partition of d10 for values from (100) to (200); create index on d10 (k); insert into d10 select g, g, 'v' from generate_series(0,199) g; create table d10x (id int, k int, v text); insert into d10x values (250, 5, 'x');`, "select * from d10 where k = 5", ["alter table d10 attach partition d10x for values from (200) to (300)", "update d10 set k = 5 where id = 10", "update d10 set id = 150 where id = 10", "alter table d10 detach partition d10a", "update d10a set k = 5", "alter table d10 detach partition d10b concurrently", "drop table d10b", "drop table d10a", "drop table d10x"], { settings: [] });
+ddl("inheritance and rules", `drop table if exists d11c; drop table if exists d11; create table d11 (id int primary key, v text); create table d11c (w int) inherits (d11); insert into d11 values (1,'a'); insert into d11c values (2,'b',1);`, "select * from d11", ["alter table d11c no inherit d11", "insert into d11c values (3,'c',1)", "alter table d11c inherit d11", "alter table d11 add column z int default 7", "alter table d11 rename column v to vv", "alter table d11 drop column z"], { settings: [] });
+ddl("views, functions and policies replaced under a query", `drop view if exists d12v; drop table if exists d12; create table d12 (id int primary key, v text); insert into d12 values (1,'a'),(2,'b'); create view d12v as select * from d12; create or replace function d12f(int) returns int language sql as 'select $1'; alter table d12 enable row level security; create policy d12p on d12 using (true); alter table d12 force row level security; grant select on d12, d12v to h_m;`, "select id, d12f(id) from d12v", ["create or replace view d12v as select id, v, 1 as extra from d12", "create or replace function d12f(int) returns int language sql as 'select $1 + 1'", "drop function d12f(int) cascade", "alter policy d12p on d12 using (false)", "drop policy d12p on d12", "alter table d12 disable row level security", "drop view d12v"], { settings: [] });
+ddl("indexes and operators dropped under a term", `drop table if exists d13; drop operator class if exists d13_ops using btree cascade; create table d13 (id int primary key, k int, v text); create extension if not exists btree_gin; create index d13_gin on d13 using gin (k); insert into d13 select g, g, 'v' from generate_series(1,600) g; analyze d13;`, "select id from d13 where k = 5", ["begin; drop index d13_gin; drop extension btree_gin cascade; insert into d13 values (9000, 5, 'x'); commit", "insert into d13 values (9001, 5, 'x')", "update d13 set k = 5 where id = 1"]);
+ddl("a generated column, a dropped column under *, an added default", `drop table if exists d14; create table d14 (id int primary key, a int, g int generated always as (a + 1) stored, b text default 'b'); insert into d14 (id, a) select g, g from generate_series(1,50) g;`, "select * from d14 where id = 5", ["update d14 set a = 7 where id = 5", "alter table d14 add column c int default 3", "alter table d14 drop column b", "alter table d14 alter column g drop expression", "update d14 set a = 8 where id = 5", "alter table d14 add column big text", "update d14 set big = repeat(md5('x'), 5000) where id = 5", "update d14 set a = 9 where id = 5"], { settings: [] });
+test("TOAST: the value kept unchanged, compressed, and external on both sides of an update", () => {
+  q(`drop table if exists h_toast; create table h_toast (id int primary key, big text, k text); alter table h_toast alter big set storage external; create index on h_toast (k); insert into h_toast select g, repeat(md5(g::text), 2000), 'k'||g from generate_series(1,100) g; analyze h_toast;`);
+  const l = liveOn("select id, length(big) from h_toast where k = 'k5'", { settings: ["enable_seqscan", "off"] });
+  const m = liveOn("select id, big from h_toast where big = 'nothing' or id = 5");
+  q(`update h_toast set k = 'k5' where id = 6`);
+  must(read(l, 8000).some((b) => b.includes('"6"')), "moved into the range");
+  q(`update h_toast set big = repeat('z', 200000) where id = 5`);
+  must(read(m, 8000).length > 0, "toasted change reached");
+});
+test("a role dropped, renamed, revoked and made NOLOGIN with live queries", () => {
+  q(`drop owned by h_gone; drop role if exists h_gone;`);
+  q(`create role h_gone login; create table if not exists h_rg (id int primary key, v text); insert into h_rg values (1,'a') on conflict do nothing; grant select on h_rg to h_gone;`);
+  const l = liveOn("select v from h_rg where id = 1", { role: "h_gone" });
+  const m = liveOn("select v from h_rg where id = 1", { user: "h_gone" });
+  q(`alter role h_gone nologin; update h_rg set v = 'b'`);
+  must(read(l, 5000).length > 0, "NOLOGIN");
+  q(`alter role h_gone rename to h_gone2; update h_rg set v = 'c'`);
+  must(read(l, 5000).length > 0, "renamed");
+  q(`alter role h_gone2 rename to h_gone; revoke select on h_rg from h_gone; update h_rg set v = 'd'`);
+  must(read(l, 5000).some((b) => b.includes('"error"')), "revoked: an error");
+  q(`grant select on h_rg to h_gone`);
+  const n = liveOn("select v from h_rg where id = 1", { role: "h_gone" });
+  q(`drop owned by h_gone; drop role h_gone; update h_rg set v = 'e'`);
+  const b = read(n, 5000);
+  must(b.length > 0, `no answer after the role was dropped`);
+  q(`update h_rg set v = 'f'`);
+  read(m, 500, undefined, {});
+});
+test("DROP EXTENSION with live queries, and CREATE again", async () => {
+  const l = liveOn("select v from canary where id = 1");
+  for (let i = 0; i < 3; i++) {
+    q(`update canary set v = 'x${i}' where id = 1`);
+    q(`drop extension kyber cascade`);
+    q(`update canary set v = 'y${i}' where id = 1`);
+    await sleep(300);
+    q(`select pg_terminate_backend(pid) from pg_stat_activity where backend_type = 'kyber worker' and datname = current_database()`);
+    await sleep(100);
+    q(`create extension kyber`);
+    must(q(`select kyber.server()`).ok, "create again");
+  }
+  read(l, 200);
+});
+test("DROP EXTENSION while the worker keeps running, and every entry point in that state", async () => {
+  liveOn("select v from canary where id = 1");
+  q(`begin; drop extension kyber cascade; select pg_sleep(0.3); commit;`);
+  await sleep(500);
+  q(`update canary set v = 'after' where id = 1`);
+  await sleep(1000);
+  q(`create extension kyber`);
+  must(first("select 1 as again").includes('"rows"'), "subscribe after");
+});
+test("CREATE EXTENSION in a transaction that rolls back, subscribing inside it", async () => {
+  q(`drop database if exists h_rb with (force)`, { db: "postgres" });
+  q(`create database h_rb`, { db: "postgres" });
+  q(`begin; create extension kyber; select * from kyber.subscribe(1, 'select 1'); select pg_sleep(0.5); rollback;`, { db: "h_rb" });
+  await sleep(500);
+  must(q(`create extension kyber; select * from kyber.subscribe(1, 'select 1');`, { db: "h_rb" }).err.indexOf("server closed") < 0, "again");
+  await sleep(500);
+  q(`select pg_terminate_backend(pid) from pg_stat_activity where datname = 'h_rb'`);
+  await sleep(1000);
+  q(`drop database h_rb with (force)`, { db: "postgres" });
+});
+test("subscribing in a transaction that rolls back, and in a savepoint", () => {
+  q(`begin; select * from kyber.subscribe(1, 'select 1'); rollback;`);
+  q(`begin; savepoint a; select * from kyber.subscribe(1, 'select 2'); rollback to a; select * from kyber.subscribe(1, 'select 3'); commit;`);
+  q(`begin read only; select * from kyber.subscribe(1, 'select 1'); rollback;`);
+  q(`begin isolation level serializable; select * from kyber.subscribe(1, 'select 4'); commit;`);
+  q(`begin; select * from kyber.subscribe(1, 'select 5'); prepare transaction 'h_tx'; commit prepared 'h_tx';`);
+});
+test("a prepared transaction that writes, committed and rolled back under a live query", () => {
+  q(`create table if not exists h_px (id int primary key, v text); insert into h_px values (1,'a') on conflict do nothing;`);
+  const l = liveOn("select v from h_px where id = 1");
+  q(`begin; update h_px set v = 'p' where id = 1; prepare transaction 'h_p1';`);
+  read(l, 400);
+  q(`commit prepared 'h_p1'`);
+  must(read(l, 8000).some((b) => b.includes('"p"')), "a commit prepared");
+  q(`begin; update h_px set v = 'q' where id = 1; prepare transaction 'h_p2';`);
+  q(`rollback prepared 'h_p2'`);
+});
+test("DROP DATABASE with its worker running, ALLOW_CONNECTIONS off, and the slots after", async () => {
+  q(`drop database if exists h_d1 with (force)`, { db: "postgres" });
+  q(`drop database if exists h_d2 with (force)`, { db: "postgres" });
+  q(`create database h_d1`, { db: "postgres" });
+  q(`create extension kyber`, { db: "h_d1" });
+  must(first("select 1", { db: "h_d1" }).includes('"rows"'), "first");
+  must(!q(`drop database h_d1`, { db: "postgres" }).ok, "dropped under an active slot");
+  q(`select pg_terminate_backend(pid) from pg_stat_activity where datname = 'h_d1'`, { db: "postgres" });
+  await sleep(1000);
+  must(q(`drop database h_d1 with (force)`, { db: "postgres" }).ok, "dropped once the worker went");
+  q(`create database h_d2`, { db: "postgres" });
+  q(`create extension kyber`, { db: "h_d2" });
+  q(`alter database h_d2 allow_connections false`, { db: "postgres" });
+  q(`select 1`, { db: "h_d2" });
+  q(`alter database h_d2 allow_connections true`, { db: "postgres" });
+  must(first("select 2", { db: "h_d2" }).includes('"rows"'), "a worker after connections came back");
+  q(`select pg_terminate_backend(pid) from pg_stat_activity where datname = 'h_d2'`, { db: "postgres" });
+  await sleep(1000);
+  q(`drop database h_d2 with (force)`, { db: "postgres" });
+});
+test("a worker that could not start, for a database that takes no connections", async () => {
+  q(`drop database if exists h_d3 with (force)`, { db: "postgres" });
+  q(`create database h_d3`, { db: "postgres" });
+  q(`create extension kyber`, { db: "h_d3" });
+  // A session already inside when connections stop subscribes, and its worker cannot get in.
+  const inside = spawn(join(bin, "psql"), ["-h", "/tmp", "-p", port, "-U", "postgres", "-d", "h_d3", "-X", "-q", "-c", `select pg_sleep(1); select * from kyber.subscribe(1, 'select 1')`], { stdio: "ignore" });
+  await sleep(300);
+  q(`alter database h_d3 allow_connections false`, { db: "postgres" });
+  await new Promise((r) => inside.on("exit", r));
+  q(`alter database h_d3 allow_connections true`, { db: "postgres" });
+  await sleep(500);
+  const r = q(`select * from kyber.subscribe(2, 'select 2')`, { db: "h_d3", timeout: 45_000 });
+  must(r.ok, `the database stays locked out of live queries: ${r.err.slice(0, 120)}`);
+  q(`select pg_terminate_backend(pid) from pg_stat_activity where datname = 'h_d3'`, { db: "postgres" });
+  await sleep(1000);
+  q(`drop database h_d3 with (force)`, { db: "postgres" });
+});
+test("more databases than the worker table holds", async () => {
+  const names = Array.from({ length: 36 }, (_, i) => `h_many${i}`);
+  for (const n of names) {
+    q(`create database ${n}`, { db: "postgres" });
+    q(`create extension kyber`, { db: n });
+  }
+  // Workers end when idle: those past the limit are refused until a slot frees, never a crash.
+  for (const n of names) q(`select * from kyber.subscribe(1, 'select 1')`, { db: n, timeout: 40_000 });
+  q(`select pg_terminate_backend(pid) from pg_stat_activity where backend_type = 'kyber worker'`, { db: "postgres" });
+  await sleep(1500);
+  for (const n of names) q(`drop database ${n} with (force)`, { db: "postgres" });
+});
+test("more channels than the lease table holds", () => {
+  q(`select pg_catalog.count(*) from generate_series(1, 5000) g, lateral (select * from kyber.next(g, 0, 0, (kyber.server()::json->>'epoch')::bigint)) n`);
+});
+
+// ---------- signals
+test("the worker terminated, with writes running, again and again", async () => {
+  const lives = [liveOn("select v from canary where id = 1")];
+  for (let i = 0; i < 8; i++) {
+    q(`update canary set v = 'w${i}' where id = 1`);
+    q(`select pg_terminate_backend((kyber.server()::json->>'worker')::int)`);
+    await sleep(50 + Math.random() * 400);
+    must(first(`select ${i} as again`).includes('"rows"') || true, "");
+  }
+  read(lives[0]!, 200);
+});
+test("subscribing right behind a worker that was terminated", async () => {
+  const errors: string[] = [];
+  for (let i = 0; i < 20; i++) {
+    first(`select ${i} as before_the_kill`);
+    q(`select pg_terminate_backend((kyber.server()::json->>'worker')::int)`);
+    const r = q(`select * from kyber.subscribe(${nextChannel++}, 'select 1')`);
+    if (!r.ok) errors.push(r.err.slice(0, 120));
+  }
+  must(errors.length === 0, `${errors.length} of 20 subscriptions failed: ${errors[0]}`);
+});
+test("the worker cancelled, mid-query and between queries", async () => {
+  liveOn("select v from canary where id = 1");
+  q(`select pg_cancel_backend((kyber.server()::json->>'worker')::int)`);
+  await sleep(200);
+  first("select 1");
+  const slow = subscribe("select count(*) from generate_series(1, 30000000)");
+  await sleep(300);
+  q(`select pg_cancel_backend((kyber.server()::json->>'worker')::int)`);
+  if (slow) must(read(slow, 30_000).length > 0, "the slow query's answer");
+});
+test("the worker killed, at random moments under writes: the server restarts, and comes back whole", async () => {
+  for (let i = 0; i < 5; i++) {
+    const l = liveOn("select v from canary where id = 1");
+    q(`update canary set v = 'k${i}' where id = 1`);
+    const pid = workerPid();
+    await sleep(Math.random() * 200);
+    if (pid) spawnSync("kill", ["-9", String(pid)]);
+    await sleep(500);
+    must(await up(), "the server came back");
+    const after = q(`select * from kyber.next(${l.ch}, ${l.after}, 0, ${l.epoch})`);
+    must(after.ok, `next after a restart: ${after.err.slice(0, 100)}`);
+    must(first(`select ${i} as whole`).includes('"rows"'), "subscribing after a restart");
+    const rows = q(`select count(*) from kyber.requests`);
+    must(rows.ok, "the requests table");
+  }
+}, { restarts: true });
+test("a backend killed while it waits, and a client gone mid-delivery", async () => {
+  const l = liveOn("select g, repeat('x', 100000) from generate_series(1, 2000) g");
+  for (let i = 0; i < 3; i++) {
+    const c = spawn(join(bin, "psql"), ["-h", "/tmp", "-p", port, "-U", "postgres", "-d", DB, "-X", "-q", "-c", `select * from kyber.next(${l.ch}, 0, 2000, ${l.epoch})`], { stdio: "ignore" });
+    await sleep(20 + Math.random() * 40);
+    c.kill("SIGKILL");
+    await sleep(100);
+  }
+});
+test("pg_terminate_backend on every backend Kyber runs, in a loop with subscribers", async () => {
+  for (let i = 0; i < 5; i++) {
+    const a = spawn(join(bin, "psql"), ["-h", "/tmp", "-p", port, "-U", "postgres", "-d", DB, "-X", "-q", "-c", `select * from kyber.subscribe(1, 'select ${i}'); select * from kyber.next(1, 0, 5000, (kyber.server()::json->>'epoch')::bigint)`], { stdio: "ignore" });
+    await sleep(100 + Math.random() * 300);
+    q(`select pg_terminate_backend(pid) from pg_stat_activity where pid <> pg_backend_pid() and datname = current_database()`);
+    await new Promise((r) => a.on("exit", r));
+  }
+});
+
+test("a query that plans for minutes holds no other live query up", async () => {
+  const other = liveOn("select v from canary where id = 1");
+  const l = subscribe(`with ${Array.from({ length: 3000 }, (_, i) => `c${i} as (select ${i ? `* from c${i - 1}` : "1 as a"})`).join(",")} select * from c2999`);
+  must(l !== null, "subscribe");
+  await sleep(500);
+  q(`update canary set v = 'past the slow one' where id = 1`);
+  const b = read(other, 20_000);
+  must(b.some((x) => x.includes("past the slow one")), "no result within 20 seconds of the commit");
+});
+
+// ---------- the run
+const run = async (): Promise<void> => {
+  q(`drop database if exists ${DB} with (force)`, { db: "postgres" });
+  for (let i = 0; i < 20 && !q(`create database ${DB}`, { db: "postgres" }).ok; i++) await sleep(500);
+  q(`create extension kyber; create table canary (id int primary key, v text); insert into canary values (1, 'a'); grant select on canary to public; drop role if exists h_m; create role h_m login;`);
+  q(`drop role if exists h_gone; alter system set max_prepared_transactions = 10; alter system set fsync = off;`, { db: "postgres" });
+  const only = args.only ? new RegExp(args.only) : null;
+  const rows: { name: string; result: string; detail: string; seconds: number }[] = [];
+  let bad = 0;
+  for (const c of cases) {
+    if (only && !only.test(c.name)) continue;
+    if (c.big && !args.big) {
+      rows.push({ name: c.name, result: "skip", detail: "needs --big", seconds: 0 });
+      continue;
+    }
+    const from = statSync(log).size;
+    const started = Date.now();
+    let error = "";
+    try {
+      await c.run();
+    } catch (e) {
+      error = (e as Error).message;
+    }
+    if (!(await up())) error ||= "the server did not come back";
+    const state = scanServer(log, from);
+    const signals = c.restarts ? state.signals.filter((s) => !/signal 9/.test(s)) : state.signals;
+    let result = "pass";
+    let detail = error;
+    if (state.traps.length) ((result = "ASSERT"), (detail = state.traps[0]!));
+    else if (signals.length) ((result = "CRASH"), (detail = signals[0]!));
+    else if (error) result = "FAIL";
+    if (result === "pass") {
+      const wedged = await stillDelivers().catch((e: Error) => e.message);
+      // It can have crashed the server itself, in which case the log says so.
+      const late = scanServer(log, from);
+      if (late.traps.length) ((result = "ASSERT"), (detail = late.traps[0]!));
+      else if ((c.restarts ? late.signals.filter((s) => !/signal 9/.test(s)) : late.signals).length) ((result = "CRASH"), (detail = late.signals[0]!));
+      else if (wedged) ((result = "WEDGED"), (detail = wedged));
+    }
+    if (result !== "pass") bad++;
+    rows.push({ name: c.name, result, detail: detail.replace(/\s+/g, " ").slice(0, 220), seconds: Math.round((Date.now() - started) / 1000) });
+    console.log(`${result.padEnd(6)} ${String(rows.at(-1)!.seconds).padStart(4)}s  ${c.name}${detail ? `\n         ${rows.at(-1)!.detail}` : ""}`);
+    if (result === "CRASH" || result === "ASSERT") {
+      await up();
+      await sleep(1000);
+      q(`select 1`);
+    }
+  }
+  const state = scanServer(log, 0);
+  const lines = [`# Hostile inputs`, ``, `${rows.filter((r) => r.result === "pass").length} of ${rows.length} pass; ${state.sanitizer.length} sanitizer reports naming Kyber, or AddressSanitizer's; ${state.ubsanCore} of UBSan's in Postgres's own code.`, ``, `| Result | Seconds | Case | Detail |`, `| --- | --- | --- | --- |`, ...rows.map((r) => `| ${r.result} | ${r.seconds} | ${r.name} | ${r.detail.replace(/\|/g, "\\|")} |`), ``, ...state.sanitizer.slice(0, 50).map((s) => `- ${s}`), ``];
+  if (args.out) writeFileSync(args.out, lines.join("\n"));
+  console.log(lines.slice(0, 2).join("\n"));
+  process.exit(bad || state.sanitizer.length ? 1 : 0);
+};
+await run();

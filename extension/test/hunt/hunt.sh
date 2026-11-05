@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# Everything the hunt runs, on one Postgres version, from nothing: the sanitized server, the canaries that show it
+# catches what it should, Kyber's own suites on it, the regression corpus, hostile inputs, the soak and the fuzzer.
+# See README.md here for what each part does and does not prove.
+#
+#   extension/test/hunt/hunt.sh <version> <work directory> <free port> [results directory]
+#
+# HUNT_SOAK_SECONDS (300), HUNT_FUZZ_SEEDS (20) and HUNT_FUZZ_ROUNDS (10) set how long it runs. Exits nonzero on any finding.
+set -uo pipefail
+version="${1:?a Postgres version, as 18.6}"
+work="${2:?a work directory}"
+port="${3:?a free port}"
+here="$(cd "$(dirname "$0")" && pwd)"
+root="$(cd "$here/../../.." && pwd)"
+mkdir -p "$work"
+work="$(cd "$work" && pwd)"
+results="${4:-$work/results-$version}"
+mkdir -p "$results"
+export KYBER_HUNT_SANITIZER_LOG="/tmp/kyber-hunt-$port"
+. "$here/env.sh"
+export LANG=en_US.UTF-8
+rm -f "$KYBER_HUNT_SANITIZER_LOG".*
+bin="$("$here/build-postgres.sh" "$version" "$work")" || { echo "the server did not build: see $work/build-$version"; exit 2; }
+fail=0
+step() { printf '%s %s\n' "$(date +%H:%M:%S)" "$1" | tee -a "$results/summary.txt"; }
+check() { # name, then the command: its output goes to <name>.log
+  local name="$1"; shift
+  step "$name"
+  if "$@" > "$results/$name.log" 2>&1; then echo "  pass" | tee -a "$results/summary.txt"; else echo "  FAIL, see $results/$name.log" | tee -a "$results/summary.txt"; fail=1; fi
+}
+nub_() { env -u NODE_COMPAT nub "$@"; }
+
+check canaries "$here/canary.sh" "$bin" "$((port + 50))"
+"$here/install.sh" "$bin" "$work/ext-$version" > /dev/null
+(cd "$root/kybersql" && env -u NODE_COMPAT nub install > /dev/null 2>&1)
+"$root/scripts/cluster.sh" stop "$port" > /dev/null 2>&1
+KYBER_PRELOAD=1 "$root/scripts/cluster.sh" start "$bin" "$port" > /dev/null 2>&1
+psql_() { "$bin/psql" -h /tmp -p "$port" -U postgres -d postgres -X -q "$@"; }
+psql_ -c "alter system set fsync = off" -c "alter system set full_page_writes = off" -c "alter system set max_wal_size = '4GB'" -c "alter system set max_prepared_transactions = 10"
+"$bin/pg_ctl" -D "/tmp/kyber-cluster-$port" -o "-p $port -k /tmp" -l "/tmp/kyber-cluster-$port.log" -w restart > /dev/null
+psql_ -c "create extension kyber"
+log="/tmp/kyber-cluster-$port.log"
+url="postgres://postgres@127.0.0.1:$port/postgres"
+
+check regress make -C "$work/ext-$version" installcheck PG_CONFIG="$bin/pg_config" PGPORT="$port" PGHOST=/tmp PGUSER=postgres
+step "driver suite, with the oracle"
+if (cd "$root/kybersql" && KYBER_TEST_PG="$url" KYBER_ORACLE=3 nub_ run test) > "$results/driver.log" 2>&1; then echo "  pass" | tee -a "$results/summary.txt"; else echo "  FAIL, see $results/driver.log" | tee -a "$results/summary.txt"; fail=1; fi
+corpus=(--bin "$bin" --port "$port" --log "$log" --source "$work/src/postgresql-$version" --libdir "$work/build-$version/src/test/regress" --contrib)
+check corpus nub_ "$here/corpus.ts" "${corpus[@]}" --out "$results/corpus"
+check corpus-untemp nub_ "$here/corpus.ts" "${corpus[@]}" --untemp --out "$results/corpus-untemp"
+check hostile nub_ "$here/hostile.ts" --bin "$bin" --port "$port" --log "$log" --out "$results/hostile.md"
+check soak env SOAK_PG="$url" SOAK_SECONDS="${HUNT_SOAK_SECONDS:-300}" KYBERSQL="$root/kybersql/src/index.ts" env -u NODE_COMPAT nub "$here/soak.ts"
+check fuzz nub_ "$here/fuzz.ts" --url "$url" --seed 1 --seeds "${HUNT_FUZZ_SEEDS:-20}" --rounds "${HUNT_FUZZ_ROUNDS:-10}" --ddl --log "$log" --out "$results/fuzz"
+check fuzz-chaos nub_ "$here/fuzz.ts" --url "$url" --seed 1000 --seeds "${HUNT_FUZZ_SEEDS:-20}" --rounds "${HUNT_FUZZ_ROUNDS:-10}" --chaos --log "$log" --out "$results/fuzz-chaos"
+check fuzz-client nub_ "$here/fuzz.ts" --url "$url" --mode client --seed 2000 --seeds "${HUNT_FUZZ_SEEDS:-20}" --rounds "${HUNT_FUZZ_ROUNDS:-10}" --ddl --log "$log" --out "$results/fuzz-client"
+
+step "the server's log and the sanitizers, over the whole run"
+cat > "$results/scan.ts" <<SCAN
+import { scanServer } from "$here/report.ts";
+const s = scanServer("$log", 0);
+console.log(JSON.stringify({ assertions: s.traps.length, abnormal: s.signals.filter((x) => !/signal 9/.test(x)).length, killedOnPurpose: s.signals.filter((x) => /signal 9/.test(x)).length, sanitizerReports: s.sanitizer.length, ubsanInPostgres: s.ubsanCore, first: [...s.traps, ...s.sanitizer].slice(0, 5) }, null, 1));
+process.exit(s.traps.length + s.sanitizer.length ? 1 : 0);
+SCAN
+nub_ "$results/scan.ts" | tee -a "$results/summary.txt" || fail=1
+"$root/scripts/cluster.sh" stop "$port" > /dev/null 2>&1
+step "done: $([ "$fail" = 0 ] && echo no findings || echo FINDINGS)"
+exit "$fail"
