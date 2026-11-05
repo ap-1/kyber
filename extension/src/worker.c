@@ -2464,11 +2464,12 @@ kyber_worker_main(Datum arg)
 
 	pqsignal(SIGTERM, die);
 	BackgroundWorkerUnblockSignals();
-	BackgroundWorkerInitializeConnectionByOid(dboid, InvalidOid, 0);
 	my_db = find_db(dboid, NULL);
 	if (my_db == NULL)
 		elog(ERROR, "kyber: no slot for this database's worker");
+	/* Before the connection, which can refuse this worker (a database that takes none): the slot must not stay marked as starting, or no worker starts for it again. */
 	before_shmem_exit(worker_exit, PointerGetDatum(my_db));
+	BackgroundWorkerInitializeConnectionByOid(dboid, InvalidOid, 0);
 
 	/* Every rerun reads as the client would: ISO dates, the one interval style. */
 	SetConfigOption("DateStyle", "ISO", PGC_USERSET, PGC_S_SESSION);
