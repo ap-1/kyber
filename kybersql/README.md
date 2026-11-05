@@ -25,7 +25,7 @@ await db.end();
 
 `query` takes a Standard Query and its input, or a string with `$1`, `$2` placeholders, an array of values, and the row's type as its type argument. Each value is bound as a parameter, never written into the text.
 
-A nested transaction that throws, or in which a statement failed and was caught, is rolled back to its savepoint: the promise rejects, and the transaction around it goes on.
+A nested transaction that throws, or in which a statement failed and was caught, is rolled back to its savepoint: the promise rejects, and the transaction around it goes on. While one is open, statements go on it: one on the transaction around it is refused, since it would be undone with it. A transaction's handle refuses statements from the moment its function settles, and one that would end it (`rollback`, `commit`) is refused too: it ends with its function, committing when that resolves and rolling back when it throws. `rollback to savepoint` runs as written.
 
 Statements go through [postgres.js](https://github.com/porsager/postgres) 4.0, which kybersql depends on and does not show: pipelined, many in flight on few connections (`max`, 10 by default). Authentication is trust, cleartext, MD5 or SCRAM-SHA-256 (with channel binding over TLS where the server offers it); TLS follows libpq's `sslmode` (`prefer` by default), and the URL also takes `channel_binding`, `target_session_attrs` and `sslnegotiation`. A `BEGIN` sent outside `db.transaction` is rolled back and refused, since the connection it ran on is shared.
 
