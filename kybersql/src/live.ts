@@ -1028,7 +1028,11 @@ interface Held {
  * Faults for the tests to inject: `body` sees each body for a subscription inside the server before
  * it is applied, and may return it altered, or null to lose it. Never set outside the tests.
  */
-export const faults: { body?: ((sub: number, body: Record<string, unknown>) => Record<string, unknown> | null) | undefined } = {};
+export const faults: {
+  body?: ((sub: number, body: Record<string, unknown>) => Record<string, unknown> | null) | undefined;
+  /** Awaited before the listener's each kyber.next: a client that stops reading. */
+  listen?: (() => Promise<void>) | undefined;
+} = {};
 
 /**
  * Live queries rerun inside the server, by kyber's worker (shared_preload_libraries): each is one
@@ -1179,8 +1183,8 @@ class Server {
   }
 
   /**
-   * Takes the worker's epoch. Under a new one, the worker restarted: its outbox was emptied and its
-   * seq numbers began again, so this client reads from the beginning, and every query it made with
+   * Takes the worker's epoch. Under a new one, the worker restarted: what it had queued is gone,
+   * so this client reads from the beginning, and every query it made with
    * the old worker is made again (the first subscription of all has none to make again).
    */
   #adopt(epoch: string): void {
@@ -1199,10 +1203,13 @@ class Server {
 
   /**
    * This client's channel had lost its lease: it was silent for longer than a lease lasts (a
-   * process paused, a starved event loop), and the worker drops every subscription on it. Each is
-   * dropped for certain, in case the worker had not yet, then made again, its result read anew.
+   * process paused, a starved event loop) or fell behind by more than a channel may hold, and the
+   * worker drops every subscription on it. Each is dropped for certain, in case the worker had not
+   * yet, then made again, its result read anew. A subscription being made may have joined the lease
+   * that was lost, so those are waited for first, and made again with the rest.
    */
-  #renew(): void {
+  async #renew(): Promise<void> {
+    await Promise.allSettled([...this.#making]);
     const held = [...this.#ids];
     this.#byId.clear();
     this.#ids.clear();
@@ -1227,6 +1234,7 @@ class Server {
   async #listen(): Promise<void> {
     while (!this.#stopped) {
       try {
+        await faults.listen?.();
         // A client of one connection, which postgres.js opens again after one is lost.
         const conn = (this.#conn ??= this.#link.open({ application_name: "kybersql live" }));
         const r = await execute(conn, this.#link.text, "select seq::text, sub::text, body from kyber.next($1, $2, $3, $4)", [this.channel, this.#after, "5000", this.#epoch]);
@@ -1242,7 +1250,10 @@ class Server {
   #receive(seq: string, id: string, body: Record<string, unknown>): void {
     if (BigInt(seq) > BigInt(this.#after)) this.#after = seq;
     if (id === "0") {
-      if (body.expired === true) return this.#renew();
+      if (body.expired === true) {
+        void this.#renew();
+        return;
+      }
       // The worker restarted, or none runs: every query is made again.
       this.#adopt(String(body.epoch ?? "0"));
       return;

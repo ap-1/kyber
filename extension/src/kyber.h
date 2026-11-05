@@ -14,7 +14,12 @@
 #define PGKYBER_H
 
 #include "postgres.h"
+#include "access/tupdesc.h"
+#include "datatype/timestamp.h"
 #include "lib/stringinfo.h"
+#include "storage/condition_variable.h"
+#include "utils/dsa.h"
+#include "utils/tuplestore.h"
 #if PG_VERSION_NUM >= 160000
 #include "varatt.h"
 #endif
@@ -46,6 +51,7 @@
 
 /* kyber.c */
 extern int kyber_max_result_rows;
+extern bool kyber_worker_enabled;
 
 /* observer.c */
 extern void kyber_observer_init(void);
@@ -62,6 +68,43 @@ extern void kyber_decoder_drop(struct LogicalDecodingContext *ctx, int64 id);
 
 /* worker.c */
 extern void kyber_worker_init(void);
+extern void kyber_worker_wake(Oid dboid, bool sweep);
+
+/* delivery.c: each client's channel and what waits there, in shared memory */
+typedef struct KyberChannel KyberChannel;
+typedef enum KyberRoom
+{
+	KYBER_ROOM,
+	KYBER_ROOM_NONE,
+	KYBER_ROOM_GONE
+} KyberRoom;
+typedef enum KyberQueued
+{
+	KYBER_QUEUED,
+	KYBER_NO_ROOM,
+	KYBER_GONE,
+	KYBER_TOO_BIG
+} KyberQueued;
+extern int kyber_delivery_memory;
+extern Size kyber_delivery_shmem_size(void);
+extern void kyber_delivery_shmem_init(void);
+extern void kyber_delivery_attach(void);
+extern void kyber_delivery_set_limit(void);
+extern Size kyber_delivery_limit(void);
+extern dsa_pointer kyber_delivery_allocate(Size size);
+extern void *kyber_delivery_address(dsa_pointer p);
+extern void kyber_delivery_free(dsa_pointer p);
+extern void kyber_delivery_stats(uint64 *bytes, uint64 *evictions);
+extern KyberChannel *kyber_channel_touch(int64 channel, int64 after, Oid owner, bool reading, bool *tell);
+extern ConditionVariable *kyber_channel_cv(KyberChannel *c);
+extern int kyber_channel_read(KyberChannel *c, int64 channel, Oid owner, int64 after, int limit, Tuplestorestate *store, TupleDesc desc, int64 *last, bool *more);
+extern uint64 kyber_channel_lease(int64 channel, Oid owner);
+extern KyberRoom kyber_channel_room(int64 channel, Oid owner, uint64 lease, Size need);
+extern KyberQueued kyber_channel_queue(int64 channel, Oid owner, uint64 lease, int64 seq, int64 sub, const char *text, Size len, bool first);
+extern void kyber_channels_wake(void);
+extern int kyber_channels_max(void);
+extern int kyber_channels_expire(TimestampTz cutoff, uint64 *leases);
+extern void kyber_channels_reset(Oid dboid);
 
 /* a row key, one length-prefixed column at a time, each its binary form in hex (observer.c) */
 extern void kyber_append_key_part(StringInfo key, const char *hex);

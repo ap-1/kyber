@@ -25,13 +25,9 @@ CREATE FUNCTION kyber.unwatch(slot text, sub text) RETURNS void
 CREATE FUNCTION kyber.version() RETURNS text
   AS 'MODULE_PATHNAME', 'kyber_version' LANGUAGE C IMMUTABLE;
 
--- Live queries rerun inside the server, with kyber in shared_preload_libraries (worker.c). The
--- tables are the worker's and its clients': unlogged, since nothing in them outlives the worker,
--- and closed to everyone else (the functions reach them as their owner).
-CREATE UNLOGGED TABLE kyber.requests (id bigint NOT NULL, channel bigint NOT NULL, role oid NOT NULL, query text, params text[], settings text[], op text NOT NULL, owner oid NOT NULL, max_rows integer);
-CREATE UNLOGGED TABLE kyber.outbox (channel bigint NOT NULL, seq bigint NOT NULL, sub bigint NOT NULL, owner oid NOT NULL, body text NOT NULL, PRIMARY KEY (channel, seq));
-REVOKE ALL ON kyber.requests, kyber.outbox FROM PUBLIC;
-
+-- Live queries rerun inside the server, with kyber in shared_preload_libraries (worker.c). Results
+-- and requests travel through shared memory (delivery.c), so nothing here needs a table, and every
+-- function works on a hot standby.
 CREATE FUNCTION kyber.subscribe(channel bigint, query text, params text[] DEFAULT NULL, settings text[] DEFAULT NULL, as_role regrole DEFAULT NULL, OUT id bigint, OUT epoch bigint)
   AS 'MODULE_PATHNAME', 'kyber_subscribe' LANGUAGE C VOLATILE;
 COMMENT ON FUNCTION kyber.subscribe(bigint, text, text[], text[], regrole) IS 'Makes a query live inside the server, as the calling role or one it may SET ROLE to, with these settings (name, value, …); its results arrive through kyber.next(channel, …)';

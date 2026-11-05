@@ -33,6 +33,9 @@ void		_PG_init(void);
 /* The most rows a live query's result may have inside the server; 0 for no limit. */
 int			kyber_max_result_rows = 10000;
 
+/* Whether this server runs a worker for live queries: off, a server preloads kyber and refuses them. */
+bool		kyber_worker_enabled = true;
+
 void
 _PG_init(void)
 {
@@ -41,6 +44,14 @@ _PG_init(void)
 							"The most rows a live query's result may have inside the server; 0 for no limit.",
 							"A subscription keeps the limit in force when it subscribed; a result with more rows ends it with an error.",
 							&kyber_max_result_rows, 10000, 0, PG_INT32_MAX, PGC_SUSET, 0, NULL, NULL, NULL);
+	DefineCustomBoolVariable("kyber.worker",
+							 "Whether live queries run inside this server.",
+							 "Off, kyber.subscribe refuses, and a worker running ends: preload kyber on a primary and a standby, and turn this off on the primary, so that live queries run only on the standby.",
+							 &kyber_worker_enabled, true, PGC_SIGHUP, 0, NULL, NULL, NULL);
+	DefineCustomIntVariable("kyber.delivery_memory",
+							"The most shared memory results waiting to be read may hold, across the server.",
+							"It grows on use, from nothing. A channel may hold a quarter of it; a client that falls further behind is told, and subscribes again. A result larger than this is refused.",
+							&kyber_delivery_memory, 64, 8, MAX_KILOBYTES / 1024, PGC_SIGHUP, GUC_UNIT_MB, NULL, NULL, NULL);
 	kyber_observer_init();
 	kyber_worker_init();
 }
