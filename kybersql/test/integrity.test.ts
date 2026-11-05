@@ -181,6 +181,22 @@ describe("the change stream inside the server", { skip: skip || (modes.includes(
     await live.close();
   });
 
+  test("a row crafted to collide with the last under the digest's hash is delivered as the change it is", async () => {
+    // Found by a cycle search of FNV-1a 64 over these rows' encoding, as anyone who writes a row can find them.
+    const [from, to] = ["ilfgkknfenieokok", "mmgcjokmmlncnogl"];
+    assert.equal(hex(rowHash([from])), hex(rowHash([to])));
+    await sql.unsafe("drop table if exists integ_collide");
+    await sql.unsafe("create table integ_collide (id int primary key, v text not null)");
+    await sql.unsafe("insert into integ_collide values (1, $1), (2, 'next')", [from]);
+    const live = await sql.unsafe<{ v: string }[]>("select v from integ_collide order by id").watch();
+    await sql.unsafe("update integ_collide set v = $1 where id = 1", [to]);
+    await live.sync();
+    assert.deepEqual(live.data.map((r) => r.v), [to, "next"]);
+    assert.equal(live.repairs, 0);
+    await live.close();
+    await sql.unsafe("drop table integ_collide");
+  });
+
   test("a clean stream needs no repair", async () => {
     const { live } = await watch(5);
     for (let i = 0; i < 30; i++) await sql.unsafe("insert into integ_rows values ($1, 5, $2)", [100 + i, `t${i}`]);

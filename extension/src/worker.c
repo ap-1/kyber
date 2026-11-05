@@ -13,7 +13,7 @@
  * Clients need no replication connection, no replication role and no slot of their own.
  *
  * Subscriptions to the same statement with the same parameters, role and settings share one query:
- * one rerun, one result kept, its edits written to each subscription.
+ * one rerun, one result's hashes kept, its edits written to each subscription.
  *
  *   kyber.subscribe(channel, query, params, settings, as_role) -> (id, epoch)
  *   kyber.unsubscribe(id)
@@ -730,7 +730,16 @@ kyber_server(PG_FUNCTION_ARGS)
  * The worker
  */
 
-/* A result: its columns, and each row as JSON text, `["1","x",null]`, and the digest of its rows. */
+/*
+ * What the diff knows a row by: SipHash-2-4 with 128 bits of output, of its JSON text, under a key this worker drew at random and never shows. A changed row must not read as unchanged, so a hash anyone can compute, whose collisions a row's author could craft, would hide a change from every viewer; with the key unknown, a chosen row meets another's hash with a chance of 2^-128.
+ */
+typedef struct RowHash
+{
+	uint64		a;
+	uint64		b;
+} RowHash;
+
+/* A run's result: its columns, and each row as JSON text, `["1","x",null]`, with what identifies it, and the digest of its rows. It lives until the run's edits are written. */
 typedef struct LiveResult
 {
 	int			ncols;
@@ -738,11 +747,23 @@ typedef struct LiveResult
 	Oid		   *coltypes;
 	int			nrows;
 	char	  **rows;
-	uint64	   *hashes;			/* each row's hash, which the diff matches rows by */
-	uint64		xor;			/* the XOR of every row's hash */
-	uint64		first;			/* the first row's hash, 0 for none */
-	uint64		last;			/* the last row's hash, 0 for none */
+	RowHash    *hashes;			/* each row's keyed hash, which the diff matches rows by */
+	uint64		xor;			/* the XOR of every row's digest hash */
+	uint64		first;			/* the first row's digest hash, 0 for none */
+	uint64		last;			/* the last row's digest hash, 0 for none */
 } LiveResult;
+
+/*
+ * The last result delivered, as the next run's diff needs it: its columns and a hash per row, never the rows' text. The clients hold the rows, an edit needs only positions and the new run's rows, and a subscription with no result yet gets the whole of a new run.
+ */
+typedef struct KeptResult
+{
+	int			ncols;
+	char	  **colnames;
+	Oid		   *coltypes;
+	int			nrows;
+	RowHash    *hashes;
+} KeptResult;
 
 /*
  * A query the worker reruns: one statement with its parameters, role and settings, shared by every
@@ -761,8 +782,7 @@ typedef struct LiveQuery
 	char	  **settings;		/* name, value, name, value */
 	int			max_rows;		/* kyber.max_result_rows when it was subscribed; 0 for no limit */
 	MemoryContext cxt;
-	MemoryContext result_cxt;
-	LiveResult *result;			/* the last delivered; NULL before the first */
+	KeptResult *result;			/* the last delivered; NULL before the first */
 	bool		dirty;			/* on the dirty queue: a commit reached it, or a subscription waits for its first result */
 	dlist_node	dirty_node;		/* its place on the dirty queue */
 	bool		dead;
@@ -1333,7 +1353,6 @@ find_query(Oid role, int max_rows, const char *text, int nparams, char **params,
 	q = MemoryContextAllocZero(cxt, sizeof(LiveQuery));
 	q->id = (int64) pg_atomic_fetch_add_u64(&shared->next_id, 1);
 	q->cxt = cxt;
-	q->result_cxt = AllocSetContextCreate(cxt, "kyber result", ALLOCSET_SMALL_SIZES);
 	q->key = MemoryContextAlloc(cxt, key.len);
 	memcpy(q->key, key.data, key.len);
 	q->keylen = key.len;
@@ -1571,7 +1590,65 @@ fnv_value(uint64 h, const char *v)
 	return v ? fnv_bytes(h, (const unsigned char *) v, len) : h;
 }
 
-/* A row as JSON text, and its hash: FNV-1a 64 over its values' text (see the top of this file). */
+/* The key of this worker's row hashes, drawn when it starts: they live and die in its memory. */
+static uint64 row_key[2];
+
+#define SIP_ROTL(x, b) (((x) << (b)) | ((x) >> (64 - (b))))
+#define SIP_ROUND() \
+	do { \
+		v0 += v1; v1 = SIP_ROTL(v1, 13); v1 ^= v0; v0 = SIP_ROTL(v0, 32); \
+		v2 += v3; v3 = SIP_ROTL(v3, 16); v3 ^= v2; \
+		v0 += v3; v3 = SIP_ROTL(v3, 21); v3 ^= v0; \
+		v2 += v1; v1 = SIP_ROTL(v1, 17); v1 ^= v2; v2 = SIP_ROTL(v2, 32); \
+	} while (0)
+
+/* SipHash-2-4 with 128 bits of output, as its authors' reference does it, little-endian on every machine. */
+static RowHash
+row_hash(const char *text, size_t len)
+{
+	const unsigned char *p = (const unsigned char *) text;
+	const unsigned char *end = p + (len & ~(size_t) 7);
+	uint64		v0 = row_key[0] ^ UINT64CONST(0x736f6d6570736575);
+	uint64		v1 = row_key[1] ^ UINT64CONST(0x646f72616e646f6d) ^ 0xee;
+	uint64		v2 = row_key[0] ^ UINT64CONST(0x6c7967656e657261);
+	uint64		v3 = row_key[1] ^ UINT64CONST(0x7465646279746573);
+	uint64		m = (uint64) len << 56;
+	RowHash		h;
+	int			i;
+
+	for (; p != end; p += 8)
+	{
+		uint64		w = 0;
+
+		for (i = 0; i < 8; i++)
+			w |= (uint64) p[i] << (i * 8);
+		v3 ^= w;
+		SIP_ROUND();
+		SIP_ROUND();
+		v0 ^= w;
+	}
+	for (i = 0; i < (int) (len & 7); i++)
+		m |= (uint64) p[i] << (i * 8);
+	v3 ^= m;
+	SIP_ROUND();
+	SIP_ROUND();
+	v0 ^= m;
+	v2 ^= 0xee;
+	SIP_ROUND();
+	SIP_ROUND();
+	SIP_ROUND();
+	SIP_ROUND();
+	h.a = v0 ^ v1 ^ v2 ^ v3;
+	v1 ^= 0xdd;
+	SIP_ROUND();
+	SIP_ROUND();
+	SIP_ROUND();
+	SIP_ROUND();
+	h.b = v0 ^ v1 ^ v2 ^ v3;
+	return h;
+}
+
+/* A row as JSON text, and its digest hash: FNV-1a 64 over its values' text (see the top of this file). */
 static uint64
 row_json(StringInfo s, HeapTuple tup, TupleDesc desc)
 {
@@ -1785,7 +1862,7 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 		}
 		result->nrows = (int) SPI_processed;
 		result->rows = palloc(sizeof(char *) * Max(result->nrows, 1));
-		result->hashes = palloc(sizeof(uint64) * Max(result->nrows, 1));
+		result->hashes = palloc(sizeof(RowHash) * Max(result->nrows, 1));
 		for (i = 0; i < result->nrows; i++)
 		{
 			StringInfoData row;
@@ -1794,7 +1871,7 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 			initStringInfo(&row);
 			h = row_json(&row, SPI_tuptable->vals[i], SPI_tuptable->tupdesc);
 			result->rows[i] = row.data;
-			result->hashes[i] = h;
+			result->hashes[i] = row_hash(row.data, row.len);
 			result->xor ^= h;
 			if (i == 0)
 				result->first = h;
@@ -1878,13 +1955,11 @@ run_one(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **error
 }
 
 /*
- * The rows of a diff, grouped by content: an open-addressed table from a row's text to its group,
- * probed by the row's hash, and each group's counts and queue.
+ * The rows of a diff, grouped by content: an open-addressed table from a row's keyed hash to its group, and each group's counts and queue. The hash is the row's identity: the kept result has no text to confirm it by.
  */
 typedef struct DiffGroup
 {
-	const char *row;			/* its content */
-	uint64		hash;
+	RowHash		hash;
 	int			unclaimed;		/* rows of this content in the new list that no old row kept yet */
 	int			front;			/* the first kept row of this content not placed yet, -1 for none */
 } DiffGroup;
@@ -1899,16 +1974,12 @@ typedef struct DiffTable
 
 /* The group of a row's content: a new one when `add`, else -1 when there is none. */
 static int
-diff_group(DiffTable *t, const char *row, uint64 hash, bool add)
+diff_group(DiffTable *t, RowHash hash, bool add)
 {
-	/* The row hash's high bits mixed into its low ones (murmur3's finalizer), which pick the slot. */
-	uint64		h = hash;
 	uint64		i;
 
-	h ^= h >> 33;
-	h *= UINT64CONST(0xff51afd7ed558ccd);
-	h ^= h >> 33;
-	for (i = h & t->mask;; i = (i + 1) & t->mask)
+	/* Keyed, every bit of it is as good as random: its low bits pick the slot. */
+	for (i = hash.a & t->mask;; i = (i + 1) & t->mask)
 	{
 		int			g = t->slots[i];
 
@@ -1917,14 +1988,13 @@ diff_group(DiffTable *t, const char *row, uint64 hash, bool add)
 			if (!add)
 				return -1;
 			g = t->ngroups++;
-			t->groups[g].row = row;
 			t->groups[g].hash = hash;
 			t->groups[g].unclaimed = 0;
 			t->groups[g].front = -1;
 			t->slots[i] = g;
 			return g;
 		}
-		if (t->groups[g].hash == hash && strcmp(t->groups[g].row, row) == 0)
+		if (t->groups[g].hash.a == hash.a && t->groups[g].hash.b == hash.b)
 			return g;
 	}
 }
@@ -1948,8 +2018,8 @@ fenwick_remove(int *tree, int size, int k)
 }
 
 /*
- * The edits that turn one list of rows into another, rows matched by their content, a repeated row
- * by its occurrence: removals from the end, so each index is still the old one; then each new
+ * The edits that turn the kept result's rows into a run's, rows matched by their keyed hashes, a
+ * repeated row by its occurrence: removals from the end, so each index is still the old one; then each new
  * position in order, the old row of that content that comes first moved there, or the row added.
  *
  * Rows are matched through a hash table of their contents, and the rows kept wait in one queue
@@ -1957,7 +2027,7 @@ fenwick_remove(int *tree, int size, int k)
  * row's index, the rows not placed yet before it, which a Fenwick tree counts in log n.
  */
 static void
-edits_json(StringInfo s, LiveResult *before, LiveResult *after)
+edits_json(StringInfo s, KeptResult *before, LiveResult *after)
 {
 	int			nb = before->nrows;
 	int			na = after->nrows;
@@ -1981,7 +2051,7 @@ edits_json(StringInfo s, LiveResult *before, LiveResult *after)
 	t.ngroups = 0;
 	for (i = 0; i < na; i++)
 	{
-		after_group[i] = diff_group(&t, after->rows[i], after->hashes[i], true);
+		after_group[i] = diff_group(&t, after->hashes[i], true);
 		t.groups[after_group[i]].unclaimed++;
 	}
 
@@ -1989,7 +2059,7 @@ edits_json(StringInfo s, LiveResult *before, LiveResult *after)
 	/* From the end, each old row claims a new row of its content while one is left, else goes. */
 	for (i = nb - 1; i >= 0; i--)
 	{
-		int			g = diff_group(&t, before->rows[i], before->hashes[i], false);
+		int			g = diff_group(&t, before->hashes[i], false);
 
 		if (g >= 0 && t.groups[g].unclaimed > 0)
 		{
@@ -2061,7 +2131,7 @@ edits_json(StringInfo s, LiveResult *before, LiveResult *after)
 }
 
 static bool
-same_columns(LiveResult *a, LiveResult *b)
+same_columns(KeptResult *a, LiveResult *b)
 {
 	int			i;
 
@@ -2158,36 +2228,43 @@ deliver(Sub *s, const char *body, LiveResult *result)
 	pfree(b.data);
 }
 
-/* Keeps a result in the query's own memory, in place of the last. */
+/* Keeps what the next diff needs of a result, in the query's own memory, in place of the last. */
 static void
 keep_result(LiveQuery *q, LiveResult *result)
 {
-	MemoryContext keep = AllocSetContextCreate(q->cxt, "kyber result", ALLOCSET_SMALL_SIZES);
-	MemoryContext old = MemoryContextSwitchTo(keep);
-	LiveResult *copy = palloc0(sizeof(LiveResult));
+	MemoryContext old = MemoryContextSwitchTo(q->cxt);
+	KeptResult *kept = q->result;
 	int			i;
 
-	copy->ncols = result->ncols;
-	copy->colnames = palloc(sizeof(char *) * Max(result->ncols, 1));
-	copy->coltypes = palloc(sizeof(Oid) * Max(result->ncols, 1));
-	for (i = 0; i < result->ncols; i++)
+	if (kept == NULL)
+		kept = q->result = palloc0(sizeof(KeptResult));
+	if (kept->nrows != result->nrows || kept->hashes == NULL)
 	{
-		copy->colnames[i] = pstrdup(result->colnames[i]);
-		copy->coltypes[i] = result->coltypes[i];
+		if (kept->hashes)
+			pfree(kept->hashes);
+		kept->hashes = palloc(sizeof(RowHash) * Max(result->nrows, 1));
+		kept->nrows = result->nrows;
 	}
-	copy->nrows = result->nrows;
-	copy->xor = result->xor;
-	copy->first = result->first;
-	copy->last = result->last;
-	copy->rows = palloc(sizeof(char *) * Max(result->nrows, 1));
-	for (i = 0; i < result->nrows; i++)
-		copy->rows[i] = pstrdup(result->rows[i]);
-	copy->hashes = palloc(sizeof(uint64) * Max(result->nrows, 1));
-	memcpy(copy->hashes, result->hashes, sizeof(uint64) * result->nrows);
+	memcpy(kept->hashes, result->hashes, sizeof(RowHash) * result->nrows);
+	if (!same_columns(kept, result))
+	{
+		for (i = 0; i < kept->ncols; i++)
+			pfree(kept->colnames[i]);
+		if (kept->colnames)
+		{
+			pfree(kept->colnames);
+			pfree(kept->coltypes);
+		}
+		kept->ncols = result->ncols;
+		kept->colnames = palloc(sizeof(char *) * Max(result->ncols, 1));
+		kept->coltypes = palloc(sizeof(Oid) * Max(result->ncols, 1));
+		for (i = 0; i < result->ncols; i++)
+		{
+			kept->colnames[i] = pstrdup(result->colnames[i]);
+			kept->coltypes[i] = result->coltypes[i];
+		}
+	}
 	MemoryContextSwitchTo(old);
-	MemoryContextDelete(q->result_cxt);
-	q->result_cxt = keep;
-	q->result = copy;
 }
 
 /* Whether `snap` shows any of these committed xids. */
@@ -2476,6 +2553,8 @@ kyber_worker_main(Datum arg)
 	SetConfigOption("default_transaction_isolation", "repeatable read", PGC_USERSET, PGC_S_SESSION);
 	SetConfigOption("application_name", "kyber worker", PGC_USERSET, PGC_S_SESSION);
 
+	if (!pg_strong_random(row_key, sizeof(row_key)))
+		elog(ERROR, "kyber: could not draw the key of the worker's row hashes");
 	worker_cxt = AllocSetContextCreate(TopMemoryContext, "kyber worker", ALLOCSET_DEFAULT_SIZES);
 	ctl.keysize = sizeof(int64);
 	ctl.entrysize = sizeof(SubEntry);
