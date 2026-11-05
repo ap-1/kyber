@@ -1308,6 +1308,8 @@ on_hit(int64 id, TransactionId xid, XLogRecPtr lsn)
 		return;
 	if (q->result != NULL && snapshot_shows(q, xid))
 		return;
+	/* A subscription with a result may be waiting on this commit, so it no longer waits only for room. */
+	q->held = false;
 	mark_dirty(q);
 	if (XLogRecPtrIsInvalid(q->pending) || lsn < q->pending)
 		q->pending = lsn;

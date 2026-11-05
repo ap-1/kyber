@@ -490,6 +490,7 @@ kyber_channel_touch(int64 channel, int64 after, Oid owner, bool reading, bool *t
 			c->lease = pg_atomic_fetch_add_u64(&delivery->next_lease, 1);
 			c->tell = reading;
 			c->waiting = false;
+			c->wake = false;
 			c->head = c->tail = InvalidDsaPointer;
 			c->bytes = 0;
 			c->seen = GetCurrentTimestamp();
