@@ -373,6 +373,26 @@ for (const mode of modes) {
     });
 
     if (mode === "server")
+      test("a column retyped under a live query delivers its new type, beside a cached statement that reads the same", async () => {
+        await sql.query(`drop table if exists ${t}_retype`);
+        await sql.query(`create table ${t}_retype (id int primary key, v int)`);
+        await sql.query(`insert into ${t}_retype values (1, 7)`);
+        const text = `select * from ${t}_retype order by id`;
+        for (let i = 0; i < 3; i++) await sql.query(text);
+        const live = await sql.watch<{ id: number; v: unknown }>(text, [], { key: (r) => r.id });
+        assert.deepEqual(live.data, [{ id: 1, v: 7 }]);
+        await sql.query(`alter table ${t}_retype alter v type int8`);
+        await live.sync();
+        assert.deepEqual(live.data, [{ id: 1, v: 7n }]);
+        assert.deepEqual(await sql.query(text), [{ id: 1, v: 7n }]);
+        await sql.query(`alter table ${t}_retype alter v type text`);
+        await live.sync();
+        assert.deepEqual(live.data, [{ id: 1, v: "7" }]);
+        assert.equal(live.repairs, 0);
+        await live.close();
+      });
+
+    if (mode === "server")
       test("a result past kyber.max_result_rows ends the live query, saying so", async () => {
         const capped = new Postgres(url!, { max: 2, live: { mode }, connection: { "kyber.max_result_rows": "5" } });
         try {

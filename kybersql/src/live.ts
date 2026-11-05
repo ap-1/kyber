@@ -908,7 +908,9 @@ export class LiveManager {
   #deliver<T>(sub: Subscription<T>, run: Run, txids: string[], resynced: boolean): void {
     sub.saw(txids);
     const value = sub.statement.decode(run.rows, run.fields);
-    const sigs = run.rows.map((r) => JSON.stringify(r));
+    // Each row's signature names the columns too: the same text under a column retyped or renamed is another value.
+    const shape = JSON.stringify(run.fields.map((f) => [f.name, f.type]));
+    const sigs = run.rows.map((r) => shape + JSON.stringify(r));
     const list = Array.isArray(value);
     // A row's identity: the caller's key, else the query's own (a Standard Query's `key`, read from
     // those columns' text as the server wrote it), else the row's whole content.
