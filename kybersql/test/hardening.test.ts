@@ -617,6 +617,28 @@ describe("the client against a server", { skip }, () => {
       });
     });
 
+    test("a column renamed under load: outside a transaction no statement sees it, on any number of connections", async () => {
+      await sql.query("drop table if exists rename_load");
+      await sql.query("create table rename_load (a int, b int)");
+      await sql.query("insert into rename_load values (1, 2)");
+      for (const max of [2, 3, 10]) {
+        const c = new Postgres(dbUrl, { max });
+        try {
+          const text = "select * from rename_load";
+          await Promise.all(Array.from({ length: max * 4 }, () => c.query(text)));
+          const names = (await c.query<Record<string, unknown>>(text))[0]!;
+          const column = Object.keys(names)[1]!;
+          await sql.query(`alter table rename_load rename column ${column} to b${max}`);
+          const runs = await Promise.allSettled(Array.from({ length: max * 4 }, () => c.query(text)));
+          assert.deepEqual(runs.filter((r) => r.status === "rejected").map((r) => String((r as PromiseRejectedResult).reason)), [], `max ${max}`);
+          for (const r of runs) assert.deepEqual((r as PromiseFulfilledResult<unknown>).value, [{ a: 1, [`b${max}`]: 2 }]);
+        } finally {
+          await c.end();
+        }
+      }
+      await sql.query("drop table rename_load");
+    });
+
     test("a client of one connection cannot retry behind statements already sent, and fails once", async () => {
       await sql.query("drop table if exists hard_plan");
       await sql.query("create table hard_plan (a int)");
