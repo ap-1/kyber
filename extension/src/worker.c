@@ -3872,6 +3872,8 @@ kyber_worker_main(Datum arg)
 			ProcessConfigFile(PGC_SIGHUP);
 			kyber_delivery_set_limit();
 			session_lock_timeout = LockTimeout;
+			/* A reload can change a setting a result reads (search_path, a default the subscriber did not set): every query runs again, as after a catalog change. */
+			catalog_changed = true;
 		}
 		/* Turned off, it ends; its clients learn of it by the epoch, and from kyber.subscribe's refusal when they subscribe again. */
 		if (!kyber_worker_enabled)

@@ -52,6 +52,35 @@ describe("on a server of its own", { skip }, () => {
     }
   });
 
+  test("a reloaded setting a result reads reaches every live query, with no write", async () => {
+    const admin = new Postgres(server.url, { max: 2 });
+    try {
+      await admin.query("create schema later");
+      await admin.query("create table rl (id int primary key)");
+      await admin.query("create table later.rl (id int primary key)");
+      await admin.query("insert into rl values (1)");
+      await admin.query("insert into later.rl values (2)");
+      const live = await admin.watch<{ id: number }>("select id from rl order by id");
+      assert.deepEqual(live.initialData, [{ id: 1 }]);
+      await admin.query("alter system set search_path = later, public");
+      await admin.query("select pg_reload_conf()");
+      // A new session reads the file's search_path, and so does every rerun from the reload on.
+      const fresh = new Postgres(server.url, { max: 1, prepare: false });
+      try {
+        assert.deepEqual(await fresh.query("select id from rl order by id"), [{ id: 2 }]);
+      } finally {
+        await fresh.end();
+      }
+      for (let i = 0; i < 100 && live.data[0]?.id !== 2; i++) await sleep(50);
+      assert.deepEqual(live.data, [{ id: 2 }]);
+      await live.close();
+    } finally {
+      await admin.query("alter system reset search_path");
+      await admin.query("select pg_reload_conf()");
+      await admin.end();
+    }
+  });
+
   test("not preloaded: a live query refuses to start, saying what to set, while queries run", async () => {
     server.restart({ shared_preload_libraries: "" });
     const db = new Postgres(server.url, { max: 2 });
