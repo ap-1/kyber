@@ -1439,6 +1439,22 @@ free_kept_plan(SPIPlanPtr plan)
 	SPI_freeplan(plan);
 }
 
+/* A kept plan's classification for the delta path, which lasts as the plan does: counted as it is made, as the plan is, and uncounted as it goes. */
+static void
+count_delta_plan(DeltaPlan *p)
+{
+	rest += kyber_delta_bytes(p);
+}
+
+static void
+free_delta_plan(DeltaPlan *p)
+{
+	Size		bytes = kyber_delta_bytes(p);
+
+	rest = rest > bytes ? rest - bytes : 0;
+	kyber_delta_free(p);
+}
+
 static Size
 budget_limit(void)
 {
@@ -1569,7 +1585,7 @@ release_kept(LiveQuery *q)
 	if (k->plan)
 		free_kept_plan(k->plan);
 	if (k->delta)
-		kyber_delta_free(k->delta);
+		free_delta_plan(k->delta);
 	b = hash_search(kept_plans, &k->hash, HASH_FIND, NULL);
 	if (b)
 	{
@@ -2846,8 +2862,10 @@ delta_after_run(LiveQuery *q, SPIPlanPtr plan, LiveResult *result, uint64 stamp,
 		else
 		{
 			if (k->delta)
-				kyber_delta_free(k->delta);
+				free_delta_plan(k->delta);
 			k->delta = fresh;
+			if (fresh)
+				count_delta_plan(fresh);
 		}
 		k->delta_stamp = stamp;
 	}
@@ -4401,6 +4419,7 @@ run_batch(void)
 		TimestampTz run_started;
 		instr_time	run_time;
 		instr_time	run_ended;
+		bool		grew;
 
 		/*
 		 * A commit is decoded once its record is flushed, which can be before it is visible (while
@@ -4590,7 +4609,8 @@ run_batch(void)
 		 * Its read set is counted now, its hashes before they are kept: a query that grew past the budget is the one told, the others untouched, and what it held goes with it. One whose result and read set did not grow runs on, even if the setting was lowered under it.
 		 */
 		budget_charge(q);
-		if (budget_grew(q, result->nrows, readset.len) && budget_limit() > 0)
+		grew = budget_grew(q, result->nrows, readset.len);
+		if (grew && budget_limit() > 0)
 		{
 			Size		hashes = sizeof(RowHash) * result->nrows;
 			Size		had = q->result ? sizeof(RowHash) * q->result->nrows : 0;
@@ -4619,6 +4639,21 @@ run_batch(void)
 			changed = strcmp(list.data, "[]") != 0;
 			appendStringInfo(&edits, "{\"edits\":%s,", list.data);
 			txids_json(&edits, txids);
+		}
+		/*
+		 * Kept before anything goes out, now that the edits are made from the last: one on the delta path keeps its seeds even when nothing changed, and one that left it lets them go. The seeds, a key and sort values a row, are counted as they are kept, and a query that grew past the budget by them ends instead.
+		 */
+		if (columns || changed || result->keys || (q->result && q->result->seed_cxt))
+		{
+			keep_result(q, result);
+			budget_charge(q);
+			if (grew && result->keys && budget_limit() > 0 && budget_used() > budget_limit())
+			{
+				fail_query(q, psprintf("the live query would take kyber's worker past kyber.max_worker_memory (%d kB, %zu kB in use): raise the setting, close other live queries, or read fewer rows", kyber_max_worker_memory, budget_used() / 1024), ERRCODE_CONFIGURATION_LIMIT_EXCEEDED);
+				wrote = true;
+				list_free(txids);
+				continue;
+			}
 		}
 		one_whole = (SharedBody) NO_SHARED_BODY;
 		one_edit = (SharedBody) NO_SHARED_BODY;
@@ -4652,12 +4687,6 @@ run_batch(void)
 		}
 		release_body(&one_whole);
 		release_body(&one_edit);
-		/* One on the delta path keeps its seeds even when nothing changed, and one that left it lets them go. */
-		if (columns || changed || result->keys || (q->result && q->result->seed_cxt))
-		{
-			keep_result(q, result);
-			budget_charge(q);
-		}
 		list_free(txids);
 		/* A first result that found no room: the query waits, and when there is room runs again. */
 		if (has_fresh(q))

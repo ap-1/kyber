@@ -776,6 +776,13 @@ kyber_delta_seed_row(DeltaPlan *p, TupleTableSlot *slot, char **key_out, Datum *
 	return true;
 }
 
+/* What a classification holds, for the worker's budget. */
+Size
+kyber_delta_bytes(DeltaPlan *p)
+{
+	return MemoryContextMemAllocated(p->cxt, true);
+}
+
 /* How many sort values each row seeds. */
 int
 kyber_delta_nsort(DeltaPlan *p)

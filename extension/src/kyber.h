@@ -184,6 +184,7 @@ extern uint64 kyber_delta_gen(DeltaPlan *plan);
 extern bool kyber_delta_hidden_key(DeltaPlan *plan);
 extern bool kyber_delta_seed_row(DeltaPlan *plan, TupleTableSlot *slot, char **key, Datum *sort, bool *sortnull);
 extern int kyber_delta_nsort(DeltaPlan *plan);
+extern Size kyber_delta_bytes(DeltaPlan *plan);
 extern void kyber_delta_copy_seed(DeltaPlan *plan, int nrows, char **keys, Datum *sort, bool *sortnull, char ***keys_out, Datum **sort_out, bool **sortnull_out);
 extern void kyber_delta_working_copy(DeltaPlan *plan, DeltaRows *from, int extra, DeltaRows *to);
 extern void kyber_delta_install(DeltaPlan *plan, DeltaRows *from, DeltaRows *to, int *capacity, List *freed);
