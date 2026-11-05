@@ -76,6 +76,27 @@ ANALYZE moods;
 CALL live($$SELECT id FROM moods WHERE m = 'happy'$$, NULL, ARRAY['enable_seqscan', 'off']);
 CALL live($$SELECT id FROM moods WHERE tags @> ARRAY['t7']$$, NULL, ARRAY['enable_seqscan', 'off']);
 
+-- An array key the executor steps through, on an index that cannot search arrays: an empty or NULL
+-- array leaves the scan key with no value, and any other only its last element, so the table is watched
+-- whole: a row with the first element reaches the query.
+CREATE TABLE hashed (id int PRIMARY KEY, c text);
+CREATE INDEX ON hashed USING hash (c);
+INSERT INTO hashed SELECT g, 'v' || g FROM generate_series(1, 2000) g;
+ANALYZE hashed;
+CALL live($$SELECT id FROM hashed WHERE c = ANY ('{}'::text[])$$, NULL, ARRAY['enable_seqscan', 'off', 'enable_indexscan', 'off']);
+CALL live($$SELECT id FROM hashed WHERE c = ANY (NULL::text[])$$, NULL, ARRAY['enable_seqscan', 'off', 'enable_indexscan', 'off']);
+CALL live($$SELECT id FROM hashed WHERE c = ANY ('{v1,v2}'::text[])$$, NULL, ARRAY['enable_seqscan', 'off', 'enable_indexscan', 'off'], $$INSERT INTO hashed VALUES (5001, 'v1')$$);
+
+-- Refused: functions that read what the executor does not, which no commit reports. A large object's
+-- reader, a table's size, its statistics; a function in PL/pgSQL is not one, its reads being observed.
+SELECT lo_from_bytea(424242, 'x') > 0;
+CALL live($$SELECT lo_get(424242)$$);
+SELECT lo_unlink(424242);
+CALL live($$SELECT pg_relation_size('items')$$);
+CALL live($$SELECT pg_stat_get_live_tuples('items'::regclass)$$);
+CREATE FUNCTION volatile_reader() RETURNS bigint LANGUAGE plpgsql AS $$ BEGIN RETURN (SELECT count(*) FROM items WHERE owner = 'u1'); END $$;
+CALL live($$SELECT volatile_reader()$$);
+
 -- Refused: a sequence, a sample.
 CREATE SEQUENCE seq;
 CALL live($$SELECT last_value FROM seq$$);

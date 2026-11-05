@@ -121,6 +121,45 @@ SELECT reached();
 ALTER TABLE parent ATTACH PARTITION part2 FOR VALUES FROM (100) TO (200);
 SELECT reached();                                     -- parent
 
+-- A function replaced under a live query reaches it, with no table written. Every query runs again, and one whose result does not change sends nothing.
+CREATE TABLE replaced (id int PRIMARY KEY);
+INSERT INTO replaced VALUES (1);
+CREATE FUNCTION replaced_f(int) RETURNS int LANGUAGE plpgsql STABLE AS 'BEGIN RETURN $1; END';
+CREATE FUNCTION replaced_h(int) RETURNS int LANGUAGE plpgsql STABLE AS 'BEGIN RETURN $1; END';
+CALL watch('replaced', 'SELECT replaced_f(id) FROM replaced');
+SELECT reached();
+CREATE OR REPLACE FUNCTION replaced_h(int) RETURNS int LANGUAGE plpgsql STABLE AS 'BEGIN RETURN $1 + 1; END';
+SELECT reached();                                     -- no query calls it: nothing
+CREATE OR REPLACE FUNCTION replaced_f(int) RETURNS int LANGUAGE plpgsql STABLE AS 'BEGIN RETURN $1 + 1; END';
+SELECT reached();                                     -- replaced
+
+-- Any role can write a logical decoding message with kyber's prefix, naming any role, and the plugin reads none: one that would drop a live query leaves it live, and one whose length runs past its end crashes nothing.
+CREATE ROLE kyber_plain;
+SELECT 'kyber_worker_' || oid AS slot FROM pg_database WHERE datname = current_database() \gset
+SELECT id AS target FROM watching WHERE label = 'replaced' \gset
+SET ROLE kyber_plain;
+SELECT 'emitted' FROM pg_logical_emit_message(false, 'kyber', :'slot' || E'\n10\ndrop\n' || :'target' || E'\n');
+SELECT 'emitted' FROM pg_logical_emit_message(true, 'kyber', :'slot' || E'\n10\ndrop\n' || :'target' || E'\n');
+SELECT 'emitted' FROM pg_logical_emit_message(false, 'kyber', :'slot' || E'\n10\nset\n' || :'target' || E'\nR 1 K 1:23\nI 18446744073709551615\nx\n');
+RESET ROLE;
+DROP ROLE kyber_plain;
+UPDATE replaced SET id = 2;
+SELECT reached();                                     -- replaced, still live
+
+-- A value of a domain is read as its base type while decoding: reading it runs no check, which in the worker would be any role's function run as a superuser.
+CREATE FUNCTION checked_says(int[]) RETURNS boolean LANGUAGE plpgsql AS $$ BEGIN IF current_setting('application_name') = 'kyber worker' AND (SELECT rolsuper FROM pg_roles WHERE rolname = current_user) THEN RAISE EXCEPTION 'a domain check ran as a superuser in the worker'; END IF; RETURN true; END $$;
+CREATE DOMAIN checked_ints AS int[] CHECK (checked_says(VALUE));
+CREATE TABLE checked (id int PRIMARY KEY, a checked_ints);
+CREATE INDEX ON checked USING gin (a);
+INSERT INTO checked SELECT g, ARRAY[g]::checked_ints FROM generate_series(1, 2000) g;
+ANALYZE checked;
+CALL watch('checked', 'SELECT count(*) FROM checked WHERE a @> ARRAY[5]', ARRAY['enable_seqscan', 'off']);
+SELECT reached();
+INSERT INTO checked VALUES (9001, ARRAY[6]);
+SELECT reached();                                     -- no 5: nothing
+INSERT INTO checked VALUES (9002, ARRAY[5]);
+SELECT reached();                                     -- 5: checked
+
 -- Its slot would keep the next run's DROP DATABASE out.
 DO $$ BEGIN
   PERFORM pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = current_database() AND backend_type = 'kyber worker';

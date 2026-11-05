@@ -30,11 +30,14 @@
 #include "access/htup_details.h"
 #include "access/transam.h"
 #include "catalog/pg_collation.h"
+#include "catalog/pg_language.h"
+#include "catalog/pg_proc.h"
 #include "catalog/pg_type.h"
 #include "common/hashfn.h"
 #include "fmgr.h"
 #include "lib/ilist.h"
 #include "miscadmin.h"
+#include "parser/parse_coerce.h"
 #include "port/pg_bswap.h"
 #include "replication/logical.h"
 #include "replication/output_plugin.h"
@@ -49,6 +52,7 @@
 #include "utils/rel.h"
 #include "utils/snapmgr.h"
 #include "utils/syscache.h"
+#include "utils/typcache.h"
 
 #include "kyber.h"
 
@@ -688,7 +692,7 @@ read_value(const char **p, const char *end, size_t len)
 {
 	char	   *out;
 
-	if (*p + len > end)
+	if (len > (size_t) (end - *p))
 		return NULL;
 	out = palloc(len + 1);
 	memcpy(out, *p, len);
@@ -699,6 +703,7 @@ read_value(const char **p, const char *end, size_t len)
 	return out;
 }
 
+/* The next line, cut to fit: only the lines that cannot be longer are read this way. */
 static const char *
 next_line(const char **p, const char *end, char *buf, size_t size)
 {
@@ -809,6 +814,31 @@ sort_keys(DSub *sub)
 	}
 }
 
+/* `S <xmin> <xmax> <xip>,…`. */
+static bool
+read_snapshot(char *line, Snap *snap)
+{
+	unsigned int xmin,
+				xmax;
+	int			off = 0;
+	char	   *s;
+
+	if (sscanf(line, "S %u %u%n", &xmin, &xmax, &off) < 2)
+		return false;
+	snap->present = true;
+	snap->xmin = xmin;
+	snap->xmax = xmax;
+	for (s = line + off; *s;)
+	{
+		while (*s == ' ' || *s == ',')
+			s++;
+		if (!*s)
+			break;
+		snap->xip = lappend_oid(snap->xip, (Oid) strtoul(s, &s, 10));
+	}
+	return true;
+}
+
 /*
  * A read set, as observer.c writes it, into a subscription's own memory. A malformed one is not
  * an error: the caller watches every table instead, and says why.
@@ -823,6 +853,22 @@ parse_readset(DSub *sub, Snap *snap, const char *p, const char *end)
 
 	while (p < end)
 	{
+		/* A snapshot's line has every transaction in progress on it: any length. */
+		if (*p == 'S')
+		{
+			const char *nl = memchr(p, '\n', end - p);
+			size_t		n = nl ? (size_t) (nl - p) : (size_t) (end - p);
+			char	   *text = pnstrdup(p, n);
+			bool		ok = read_snapshot(text, snap);
+
+			pfree(text);
+			if (!ok)
+				return "a malformed snapshot";
+			p += n;
+			if (p < end)
+				p++;
+			continue;
+		}
 		next_line(&p, end, line, sizeof(line));
 		if (line[0] == '\0')
 			continue;
@@ -833,28 +879,6 @@ parse_readset(DSub *sub, Snap *snap, const char *p, const char *end)
 			case 'A':
 				sub->all = true;
 				break;
-			case 'S':
-				{
-					unsigned int xmin,
-								xmax;
-					int			off = 0;
-					char	   *s;
-
-					if (sscanf(line, "S %u %u%n", &xmin, &xmax, &off) < 2)
-						return "a malformed snapshot";
-					snap->present = true;
-					snap->xmin = xmin;
-					snap->xmax = xmax;
-					for (s = line + off; *s;)
-					{
-						while (*s == ' ' || *s == ',')
-							s++;
-						if (!*s)
-							break;
-						snap->xip = lappend_oid(snap->xip, (Oid) strtoul(s, &s, 10));
-					}
-					break;
-				}
 			case 'D':
 				{
 					unsigned int relid;
@@ -923,6 +947,8 @@ parse_readset(DSub *sub, Snap *snap, const char *p, const char *end)
 					t->hex = read_value(&p, end, len);
 					if (t->hex == NULL)
 						return "a term's value runs past the end";
+					if (t->kind != 'v' && t->kind != 'a' && t->kind != 'n' && t->kind != 'm')
+						return "a term's kind is unknown";
 					if ((t->kind == 'v' || t->kind == 'a') && !is_hex(t->hex))
 						return "a term's value is not hex";
 					terms = lappend(terms, t);
@@ -1182,13 +1208,82 @@ kyber_decoder_drop_key(LogicalDecodingContext *ctx, int64 id, const char *key)
 	rel->nkeys--;
 }
 
+/*
+ * Whether reading a value of this type runs nothing but C its type's creator had to be a superuser to
+ * write. A domain's check can call any function, which here would run as this process's role: a
+ * superuser's, in the worker. A domain at the top is read as its base type; one inside an array, a
+ * range or a composite cannot be stepped around.
+ */
+static bool
+receives_without_code(Oid type, int depth)
+{
+	char		kind;
+	Oid			inner;
+
+	if (depth > 8)
+		return false;
+	check_stack_depth();
+	kind = get_typtype(type);
+	if (kind == TYPTYPE_DOMAIN || kind == TYPTYPE_PSEUDO)
+		return false;
+	if (kind == TYPTYPE_COMPOSITE)
+	{
+		TupleDesc	desc = lookup_rowtype_tupdesc(type, -1);
+		bool		ok = true;
+		int			i;
+
+		for (i = 0; i < desc->natts && ok; i++)
+			if (!TupleDescAttr(desc, i)->attisdropped)
+				ok = receives_without_code(TupleDescAttr(desc, i)->atttypid, depth + 1);
+		ReleaseTupleDesc(desc);
+		return ok;
+	}
+	if (kind == TYPTYPE_MULTIRANGE)
+		return receives_without_code(get_multirange_range(type), depth + 1);
+	if (kind == TYPTYPE_RANGE)
+		return receives_without_code(get_range_subtype(type), depth + 1);
+	inner = get_element_type(type);
+	return OidIsValid(inner) ? receives_without_code(inner, depth + 1) : true;
+}
+
+/*
+ * Whether a term's function can be called on the column and the value. A read set names its function
+ * by number, and a wrong one would read the column's value as something else, or do anything: so it
+ * must take the two types and return a boolean, and be written in C, by a superuser, and not be
+ * volatile, as an operator of an index's operator class is. The worker's own capture names only
+ * those, and the subscriber's run had the right to call it; this holds a read set to that whatever
+ * wrote it. A function that is not one is no loss: the term then counts as a match.
+ */
+static bool
+callable_term(DTerm *t, Oid value_type)
+{
+	HeapTuple	tp = SearchSysCache1(PROCOID, ObjectIdGetDatum(t->fn));
+	bool		ok;
+
+	if (!HeapTupleIsValid(tp))
+		return false;
+	{
+		Form_pg_proc p = (Form_pg_proc) GETSTRUCT(tp);
+
+		ok = p->prorettype == BOOLOID && p->pronargs == 2 && !p->proretset && p->prokind == PROKIND_FUNCTION &&
+			(p->prolang == INTERNALlanguageId || p->prolang == ClanguageId) &&
+			p->provolatile != PROVOLATILE_VOLATILE &&
+			OidIsValid(value_type) &&
+			IsBinaryCoercible(t->coltype, p->proargtypes.values[0]) &&
+			IsBinaryCoercible(value_type, p->proargtypes.values[1]);
+	}
+	ReleaseSysCache(tp);
+	return ok;
+}
+
 /* A term's value, read at first use, inside a replayed transaction, where the catalog can be read. */
 static void
 prepare_term(DTerm *t, MemoryContext cxt)
 {
 	MemoryContext old = MemoryContextSwitchTo(cxt);
 	Oid			recv,
-				ioparam;
+				ioparam,
+				type;
 	StringInfoData buf;
 	size_t		len = strlen(t->hex) / 2;
 
@@ -1198,14 +1293,16 @@ prepare_term(DTerm *t, MemoryContext cxt)
 		MemoryContextSwitchTo(old);
 		return;
 	}
-	if (!has_receive(t->type))
+	type = has_receive(t->type) ? getBaseType(t->type) : InvalidOid;
+	if (!OidIsValid(type) || !receives_without_code(type, 0) ||
+		!callable_term(t, t->kind == 'a' ? get_element_type(type) : type))
 	{
 		t->unusable = true;
 		MemoryContextSwitchTo(old);
 		return;
 	}
 	fmgr_info_cxt(t->fn, &t->finfo, cxt);
-	getTypeBinaryInputInfo(t->type, &recv, &ioparam);
+	getTypeBinaryInputInfo(type, &recv, &ioparam);
 	initStringInfo(&buf);
 	enlargeStringInfo(&buf, len + 1);
 	buf.len = hex_decode(t->hex, len * 2, buf.data);
@@ -1213,7 +1310,7 @@ prepare_term(DTerm *t, MemoryContext cxt)
 	t->value = OidReceiveFunctionCall(recv, &buf, ioparam, -1);
 	if (t->kind == 'a')
 	{
-		Oid			elem = get_element_type(t->type);
+		Oid			elem = get_element_type(type);
 		int16		elen;
 		bool		byval;
 		char		align;
@@ -1514,12 +1611,27 @@ relcache_callback(Datum arg, Oid relid)
 	MemoryContextSwitchTo(old);
 }
 
+/*
+ * The plugin's state goes with its memory: decoding through SQL that ends in an error frees the
+ * context without the shutdown callback, and the relcache callback outlives it, in the same session.
+ */
+static void
+forget_current(void *arg)
+{
+	if (current == arg)
+		current = NULL;
+}
+
 static void
 kyber_startup(LogicalDecodingContext *ctx, OutputPluginOptions *opt, bool is_init)
 {
 	State	   *st = palloc0(sizeof(State));
+	MemoryContextCallback *gone = MemoryContextAllocZero(ctx->context, sizeof(MemoryContextCallback));
 	HASHCTL		ctl;
 
+	gone->func = forget_current;
+	gone->arg = st;
+	MemoryContextRegisterResetCallback(ctx->context, gone);
 	st->cxt = AllocSetContextCreate(ctx->context, "kyber registry", ALLOCSET_DEFAULT_SIZES);
 	st->change_cxt = AllocSetContextCreate(ctx->context, "kyber change", ALLOCSET_DEFAULT_SIZES);
 	st->txn_cxt = AllocSetContextCreate(ctx->context, "kyber transaction", ALLOCSET_SMALL_SIZES);

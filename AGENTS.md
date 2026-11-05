@@ -23,6 +23,7 @@ Kyber makes any Postgres query live: its result now, then again after every comm
 - `nub run typecheck` in `kybersql/`.
 - `KYBER_TEST_PG=<url> nub run test` in `kybersql/`: the driver, and live queries where the extension is created in that database and preloaded on its server. `KYBER_ORACLE=<rounds>` runs the oracle too. Some tests make and drop databases of their own on that server (`kyber_test_bare`, `kyber_test_precision`, `kyber_test_shared`, `kyber_test_prepared`, `kyber_test_types`, `kyber_test_catalog`, `kyber_test_matcher`, `kyber_test_delivery`, `kyber_test_limits`, `kyber_test_budget`, `kyber_test_budget_full`, `kyber_test_budget_reload`, `kyber_test_delta`, `kyber_test_delta_oracle`), and `test/server.test.ts` runs a throwaway cluster of its own, of that server's Postgres, on the first free port from 50 above it, for settings no other test may meet. The files run one at a time: a role changed in one reruns every live query in every database, in the others' counts.
 - `make -C extension installcheck PG_CONFIG=<pg_config>` against a running server with the extension installed and preloaded.
+- `extension/test/hunt/hunt.sh <version> <work directory> <port>`, the crash hunt, for a change to `extension/src` that could crash a server: assertions, sanitizers, Postgres's regression suite as a corpus, hostile inputs and a seeded fuzzer ([its README](extension/test/hunt/README.md)).
 
 ## Rules
 

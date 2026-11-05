@@ -34,6 +34,7 @@
 #include "catalog/catalog.h"
 #include "catalog/namespace.h"
 #include "catalog/pg_class.h"
+#include "catalog/pg_language.h"
 #include "catalog/pg_namespace.h"
 #include "catalog/pg_proc.h"
 #include "catalog/pg_type.h"
@@ -167,6 +168,8 @@ typedef struct PlanVerdict
 } PlanVerdict;
 
 static HTAB *plan_verdicts = NULL;
+
+static void refuse(const char *fmt,...) pg_attribute_printf(1, 2);
 
 static void
 refuse(const char *fmt,...)
@@ -439,14 +442,6 @@ record_range(CapRel *rel, KeySource *src, Relation heap)
 	Range	   *range;
 
 	source_keys(src, &keys, &index, &ready);
-	if (!IsA(src->ps, IndexScanState) && ((BitmapIndexScanState *) src->ps)->biss_NumArrayKeys > 0)
-	{
-		/* An array key on an index that cannot search arrays itself is stepped through by the
-		 * executor, and the scan key holds only its last element. */
-		coarsen(rel);
-		return;
-	}
-
 	terms = palloc0(sizeof(Term) * Max(src->nkeys, 1));
 	for (i = 0; i < src->nkeys; i++)
 	{
@@ -553,13 +548,17 @@ record_key(CapRel *rel, TupleTableSlot *slot)
 	{
 		bool		isnull;
 		Datum		d = slot_getattr(slot, rel->keyatts[i], &isnull);
+		char	   *hex;
 
 		if (isnull)
 		{
 			coarsen(rel);
 			return;
 		}
-		kyber_append_key_part(key_buf, binary_hex(rel->keysend[i], d));
+		hex = binary_hex(rel->keysend[i], d);
+		kyber_append_key_part(key_buf, hex);
+		/* Every row a scan returns comes through here, in the capture's memory, however few its keys. */
+		pfree(hex);
 	}
 	if (key_buf->len >= KYBER_KEY_SIZE)
 	{
@@ -650,6 +649,22 @@ collect_bitmap_sources(PlanState *ps, List **out)
 	}
 }
 
+/*
+ * Whether the executor steps through an array key of these scans, on an index that cannot search
+ * arrays itself: the scan key holds only its last element, and no value at all for an array that is
+ * empty or NULL, so it says nothing of the range the scan read.
+ */
+static bool
+steps_array_keys(List *sources)
+{
+	ListCell   *lc;
+
+	foreach(lc, sources)
+		if (((BitmapIndexScanState *) lfirst(lc))->biss_NumArrayKeys > 0)
+			return true;
+	return false;
+}
+
 static void
 hook_node(PlanState *node, CapRel *rel, List *sources, EstateHooks *eh)
 {
@@ -710,7 +725,7 @@ instrument(PlanState *ps, void *context)
 				List	   *sources = NIL;
 
 				collect_bitmap_sources(outerPlanState(ps), &sources);
-				if (sources == NIL)
+				if (sources == NIL || steps_array_keys(sources))
 					coarsen(rel);
 				if (!rel->coarse)
 					hook_node(ps, rel, sources, eh);
@@ -776,6 +791,32 @@ load_clock_oids(void)
 }
 
 /*
+ * Whether a function is one whose reads the observer cannot see: a volatile function in C, such as
+ * lo_get(), pg_relation_size() or dblink(), which reads tables, files or other servers with no plan,
+ * or a statistics function, which is only stable. A function in a procedural language is not: what
+ * it reads goes through the executor.
+ */
+static bool
+reads_unobserved(Oid fn)
+{
+	HeapTuple	tp = SearchSysCache1(PROCOID, ObjectIdGetDatum(fn));
+	bool		unobserved = false;
+
+	if (HeapTupleIsValid(tp))
+	{
+		Form_pg_proc p = (Form_pg_proc) GETSTRUCT(tp);
+
+		/* Kyber's own: a capture ends with a statement that calls one. */
+		if ((p->prolang == INTERNALlanguageId || p->prolang == ClanguageId) &&
+			strcmp(get_namespace_name(p->pronamespace), "kyber") != 0)
+			unobserved = p->provolatile == PROVOLATILE_VOLATILE ||
+				strncmp(NameStr(p->proname), "pg_stat_", strlen("pg_stat_")) == 0;
+		ReleaseSysCache(tp);
+	}
+	return unobserved;
+}
+
+/*
  * Why a plan reads something no write changes, or NULL. The plan's text is searched, so an
  * expression anywhere in it counts, a SQL function's inlined body included.
  */
@@ -796,6 +837,9 @@ plan_refusal(PlannedStmt *stmt)
 
 		if (list_member_oid(clock_oids, fn))
 			why = psprintf("The query calls %s(), whose value changes with no write, so no commit can say when its result changes",
+						   get_func_name(fn));
+		else if (reads_unobserved(fn))
+			why = psprintf("The query calls %s(), which reads what the executor does not, so no commit can say when its result changes",
 						   get_func_name(fn));
 	}
 	for (p = strstr(text, "{SQLVALUEFUNCTION :op "); p && !why; p = strstr(p + 1, "{SQLVALUEFUNCTION :op "))

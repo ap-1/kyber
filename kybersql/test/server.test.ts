@@ -81,6 +81,56 @@ describe("on a server of its own", { skip }, () => {
     }
   });
 
+  test("a commit decoded before a query subscribes reaches it, however many transactions the query's snapshot lists", async () => {
+    // Prepared transactions stay in progress with no session holding them, so a snapshot can list hundreds, and its line in the read set runs to thousands of bytes. A snapshot lists them after every session's transaction, in the order they were prepared or its reverse, so the first and the last are at either end.
+    server.restart({ max_prepared_transactions: "600" });
+    const local = { connection: { synchronous_commit: "local" } };
+    const admin = new Postgres(server.url, { max: 2, prepare: false, ...local });
+    const writer = new Postgres(server.url, { max: 1, prepare: false, connection: { synchronous_commit: "on" } });
+    const stopWaiting = () => admin.query("select pg_cancel_backend(pid) from pg_stat_activity where wait_event = 'SyncRep'");
+    let writing: Promise<unknown> = Promise.resolve();
+    try {
+      await admin.query("create table many (id int primary key)");
+      // The worker's slot first: making one waits for every transaction in progress to end.
+      const warm = await admin.watch("select count(*)::int4 as n from many where id < 0");
+      server.psql(Array.from({ length: 600 }, (_, i) => `begin; insert into many values (${i + 1}); prepare transaction 'many_${i + 1}';`).join("\n"));
+      // A transaction after them that ends: a snapshot lists only what is in progress below the newest that ended.
+      await admin.query("create table many_later (id int)");
+      await admin.query("insert into many_later values (1)");
+      const committed: number[] = [];
+      for (const id of [1, 600]) {
+        await admin.query("alter system set synchronous_standby_names = 'nobody'");
+        await admin.query("select pg_reload_conf()");
+        await sleep(300);
+        // In the WAL, so decoded, and not yet visible: COMMIT PREPARED waits for a standby before the transaction leaves the proc array.
+        writing = writer.query(`commit prepared 'many_${id}'`).catch(() => {});
+        for (let i = 0; i < 100 && (await admin.query("select 1 from pg_stat_activity where wait_event = 'SyncRep'")).length === 0; i++) await sleep(20);
+        await sleep(200);
+        const live = await admin.watch<{ id: number }>(`select id, ${id} as round from many order by id`);
+        assert.deepEqual(live.initialData.map((r) => r.id), committed);
+        await sleep(200);
+        await stopWaiting();
+        await writing;
+        committed.push(id);
+        await live.sync({ timeout: 8000 });
+        assert.deepEqual(live.data.map((r) => r.id), committed, `after the commit of ${id}`);
+        await live.close();
+        // A reload runs every live query again, so it comes only after: it would show the commit whether or not it reached the query.
+        await admin.query("alter system reset synchronous_standby_names");
+        await admin.query("select pg_reload_conf()");
+      }
+      await warm.close();
+    } finally {
+      await stopWaiting();
+      await writing;
+      await admin.query("alter system reset synchronous_standby_names");
+      await admin.query("select pg_reload_conf()");
+      server.psql("select 'rollback prepared ' || quote_literal(gid) from pg_prepared_xacts \\gexec");
+      await Promise.all([writer.end(), admin.end()]);
+      server.restart();
+    }
+  });
+
   test("not preloaded: a live query refuses to start, saying what to set, while queries run", async () => {
     server.restart({ shared_preload_libraries: "" });
     const db = new Postgres(server.url, { max: 2 });

@@ -131,6 +131,70 @@ CALL live($$SELECT id FROM moods WHERE tags @> ARRAY['t7']$$, NULL, ARRAY['enabl
  60 rows
 (1 row)
 
+-- An array key the executor steps through, on an index that cannot search arrays: an empty or NULL
+-- array leaves the scan key with no value, and any other only its last element, so the table is watched
+-- whole: a row with the first element reaches the query.
+CREATE TABLE hashed (id int PRIMARY KEY, c text);
+CREATE INDEX ON hashed USING hash (c);
+INSERT INTO hashed SELECT g, 'v' || g FROM generate_series(1, 2000) g;
+ANALYZE hashed;
+CALL live($$SELECT id FROM hashed WHERE c = ANY ('{}'::text[])$$, NULL, ARRAY['enable_seqscan', 'off', 'enable_indexscan', 'off']);
+ outcome 
+---------
+ 0 rows
+(1 row)
+
+CALL live($$SELECT id FROM hashed WHERE c = ANY (NULL::text[])$$, NULL, ARRAY['enable_seqscan', 'off', 'enable_indexscan', 'off']);
+ outcome 
+---------
+ 0 rows
+(1 row)
+
+CALL live($$SELECT id FROM hashed WHERE c = ANY ('{v1,v2}'::text[])$$, NULL, ARRAY['enable_seqscan', 'off', 'enable_indexscan', 'off'], $$INSERT INTO hashed VALUES (5001, 'v1')$$);
+ outcome 
+---------
+ 1 edits
+(1 row)
+
+-- Refused: functions that read what the executor does not, which no commit reports. A large object's
+-- reader, a table's size, its statistics; a function in PL/pgSQL is not one, its reads being observed.
+SELECT lo_from_bytea(424242, 'x') > 0;
+ ?column? 
+----------
+ t
+(1 row)
+
+CALL live($$SELECT lo_get(424242)$$);
+                                                    outcome                                                     
+----------------------------------------------------------------------------------------------------------------
+ The query calls lo_get(), which reads what the executor does not, so no commit can say when its result changes
+(1 row)
+
+SELECT lo_unlink(424242);
+ lo_unlink 
+-----------
+         1
+(1 row)
+
+CALL live($$SELECT pg_relation_size('items')$$);
+                                                         outcome                                                          
+--------------------------------------------------------------------------------------------------------------------------
+ The query calls pg_relation_size(), which reads what the executor does not, so no commit can say when its result changes
+(1 row)
+
+CALL live($$SELECT pg_stat_get_live_tuples('items'::regclass)$$);
+                                                             outcome                                                             
+---------------------------------------------------------------------------------------------------------------------------------
+ The query calls pg_stat_get_live_tuples(), which reads what the executor does not, so no commit can say when its result changes
+(1 row)
+
+CREATE FUNCTION volatile_reader() RETURNS bigint LANGUAGE plpgsql AS $$ BEGIN RETURN (SELECT count(*) FROM items WHERE owner = 'u1'); END $$;
+CALL live($$SELECT volatile_reader()$$);
+ outcome 
+---------
+ 1 rows
+(1 row)
+
 -- Refused: a sequence, a sample.
 CREATE SEQUENCE seq;
 CALL live($$SELECT last_value FROM seq$$);

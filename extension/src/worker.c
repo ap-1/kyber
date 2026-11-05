@@ -4598,7 +4598,8 @@ run_batch(void)
 		/* A standby's snapshot keeps every xid in progress among its subtransactions'. */
 		q->nxip = snap->takenDuringRecovery ? snap->subxcnt : snap->xcnt;
 		q->xip = palloc(sizeof(TransactionId) * Max(q->nxip, 1));
-		memcpy(q->xip, snap->takenDuringRecovery ? snap->subxip : snap->xip, sizeof(TransactionId) * q->nxip);
+		if (q->nxip > 0)		/* a snapshot with none has no array to copy from */
+			memcpy(q->xip, snap->takenDuringRecovery ? snap->subxip : snap->xip, sizeof(TransactionId) * q->nxip);
 		MemoryContextSwitchTo(old);
 		/*
 		 * The commits it names are the ones this run shows; one it does not show yet is reported
@@ -4987,16 +4988,17 @@ kyber_worker_main(Datum arg)
 	pqsignal(SIGHUP, SignalHandlerForConfigReload);
 	BackgroundWorkerUnblockSignals();
 	hold_cancel();
+	my_db = find_db(dboid, NULL);
+	if (my_db == NULL)
+		elog(ERROR, "kyber: no slot for this database's worker");
+	/* Before the connection, which can refuse this worker (a database that takes none): the slot must not stay marked as starting, or no worker starts for it again. */
+	before_shmem_exit(worker_exit, PointerGetDatum(my_db));
 	BackgroundWorkerInitializeConnectionByOid(dboid, InvalidOid, 0);
 	RegisterTimeout(USER_TIMEOUT, rerun_overran);
 	prev_needs_fmgr_hook = needs_fmgr_hook;
 	needs_fmgr_hook = refuse_dblink;
 	prev_planner_hook = planner_hook;
 	planner_hook = rerun_planner;
-	my_db = find_db(dboid, NULL);
-	if (my_db == NULL)
-		elog(ERROR, "kyber: no slot for this database's worker");
-	before_shmem_exit(worker_exit, PointerGetDatum(my_db));
 	SpinLockAcquire(&shared->mutex);
 	refused_key = my_db->overran;
 	SpinLockRelease(&shared->mutex);

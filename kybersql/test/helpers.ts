@@ -30,6 +30,8 @@ export interface OwnServer {
   url: string;
   /** Restarts it with these settings, until the next restart. */
   restart(settings?: Record<string, string>): void;
+  /** Runs a script through its psql, stopping at the first error, and returns what it printed. */
+  psql(script: string): string;
   stop(): void;
 }
 
@@ -81,6 +83,7 @@ export async function ownServer(testUrl: string): Promise<OwnServer> {
       const options = Object.entries(settings).map(([name, value]) => `-c ${name}=${value}`).join(" ");
       execFileSync(`${bin}/pg_ctl`, ["-D", dir, "-o", `-p ${port} -k /tmp ${options}`, "-l", `${dir}.log`, "-w", "restart"], { env: { ...process.env, LANG: "en_US.UTF-8" }, stdio: "ignore" });
     },
+    psql: (script) => execFileSync(`${bin}/psql`, ["-X", "-q", "-At", "-v", "ON_ERROR_STOP=1", url], { input: script, stdio: ["pipe", "pipe", "pipe"] }).toString(),
     stop: () => void run("stop", String(port)),
   };
 }
