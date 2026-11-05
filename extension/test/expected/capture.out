@@ -187,6 +187,45 @@ SELECT sum(total_bytes) < 1000000 AS bounded FROM pg_backend_memory_contexts WHE
 (1 row)
 
 ROLLBACK;
+-- Refused: functions that read what the executor does not, which no commit reports. A large object's
+-- reader, a table's size, its statistics; a function in PL/pgSQL is not one, its reads being observed.
+SELECT lo_from_bytea(424242, 'x') > 0;
+ ?column? 
+----------
+ t
+(1 row)
+
+SELECT captured($$SELECT lo_get(424242)$$);
+                                                                  captured                                                                   
+---------------------------------------------------------------------------------------------------------------------------------------------
+ {"relations":[],"refused":"The query calls lo_get(), which reads what the executor does not, so no commit can say when its result changes"}
+(1 row)
+
+SELECT lo_unlink(424242);
+ lo_unlink 
+-----------
+         1
+(1 row)
+
+SELECT captured($$SELECT pg_relation_size('items')$$);
+                                                                       captured                                                                        
+-------------------------------------------------------------------------------------------------------------------------------------------------------
+ {"relations":[],"refused":"The query calls pg_relation_size(), which reads what the executor does not, so no commit can say when its result changes"}
+(1 row)
+
+SELECT captured($$SELECT pg_stat_get_live_tuples('items'::regclass)$$);
+                                                                           captured                                                                           
+--------------------------------------------------------------------------------------------------------------------------------------------------------------
+ {"relations":[],"refused":"The query calls pg_stat_get_live_tuples(), which reads what the executor does not, so no commit can say when its result changes"}
+(1 row)
+
+CREATE FUNCTION volatile_reader() RETURNS bigint LANGUAGE plpgsql AS $$ BEGIN RETURN (SELECT count(*) FROM items WHERE owner = 'u1'); END $$;
+SELECT captured($$SELECT volatile_reader()$$);
+                                              captured                                              
+----------------------------------------------------------------------------------------------------
+ {"relations":[{"oid":_,"name":"public.items","coarse":false,"ranges":1,"keys":50}],"refused":null}
+(1 row)
+
 -- Refused: a sequence, a sample.
 CREATE SEQUENCE seq;
 SELECT captured($$SELECT last_value FROM seq$$);

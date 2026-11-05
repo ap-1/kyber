@@ -94,6 +94,16 @@ SELECT count(*) FROM generate_series(1, 100000) g JOIN hashed h ON h.id = g * 0 
 SELECT sum(total_bytes) < 1000000 AS bounded FROM pg_backend_memory_contexts WHERE name = 'kyber capture';
 ROLLBACK;
 
+-- Refused: functions that read what the executor does not, which no commit reports. A large object's
+-- reader, a table's size, its statistics; a function in PL/pgSQL is not one, its reads being observed.
+SELECT lo_from_bytea(424242, 'x') > 0;
+SELECT captured($$SELECT lo_get(424242)$$);
+SELECT lo_unlink(424242);
+SELECT captured($$SELECT pg_relation_size('items')$$);
+SELECT captured($$SELECT pg_stat_get_live_tuples('items'::regclass)$$);
+CREATE FUNCTION volatile_reader() RETURNS bigint LANGUAGE plpgsql AS $$ BEGIN RETURN (SELECT count(*) FROM items WHERE owner = 'u1'); END $$;
+SELECT captured($$SELECT volatile_reader()$$);
+
 -- Refused: a sequence, a sample.
 CREATE SEQUENCE seq;
 SELECT captured($$SELECT last_value FROM seq$$);

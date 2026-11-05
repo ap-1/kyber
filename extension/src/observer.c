@@ -33,6 +33,7 @@
 #include "access/xact.h"
 #include "catalog/catalog.h"
 #include "catalog/pg_class.h"
+#include "catalog/pg_language.h"
 #include "catalog/pg_namespace.h"
 #include "catalog/pg_proc.h"
 #include "catalog/pg_type.h"
@@ -769,6 +770,32 @@ load_clock_oids(void)
 }
 
 /*
+ * Whether a function is one whose reads the observer cannot see: a volatile function in C, such as
+ * lo_get(), pg_relation_size() or dblink(), which reads tables, files or other servers with no plan,
+ * or a statistics function, which is only stable. A function in a procedural language is not: what
+ * it reads goes through the executor.
+ */
+static bool
+reads_unobserved(Oid fn)
+{
+	HeapTuple	tp = SearchSysCache1(PROCOID, ObjectIdGetDatum(fn));
+	bool		unobserved = false;
+
+	if (HeapTupleIsValid(tp))
+	{
+		Form_pg_proc p = (Form_pg_proc) GETSTRUCT(tp);
+
+		/* Kyber's own: a capture ends with a statement that calls one. */
+		if ((p->prolang == INTERNALlanguageId || p->prolang == ClanguageId) &&
+			strcmp(get_namespace_name(p->pronamespace), "kyber") != 0)
+			unobserved = p->provolatile == PROVOLATILE_VOLATILE ||
+				strncmp(NameStr(p->proname), "pg_stat_", strlen("pg_stat_")) == 0;
+		ReleaseSysCache(tp);
+	}
+	return unobserved;
+}
+
+/*
  * Why a plan reads something no write changes, or NULL. The plan's text is searched, so an
  * expression anywhere in it counts, a SQL function's inlined body included.
  */
@@ -789,6 +816,9 @@ plan_refusal(PlannedStmt *stmt)
 
 		if (list_member_oid(clock_oids, fn))
 			why = psprintf("The query calls %s(), whose value changes with no write, so no commit can say when its result changes",
+						   get_func_name(fn));
+		else if (reads_unobserved(fn))
+			why = psprintf("The query calls %s(), which reads what the executor does not, so no commit can say when its result changes",
 						   get_func_name(fn));
 	}
 	for (p = strstr(text, "{SQLVALUEFUNCTION :op "); p && !why; p = strstr(p + 1, "{SQLVALUEFUNCTION :op "))

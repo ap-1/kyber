@@ -98,11 +98,12 @@ A live query that reads something no commit can report ends with a `LiveError` n
 
 - the clock and other values that change with no write: `now()`, `CURRENT_TIMESTAMP`, `random()`, `nextval()`;
 - system catalogs, unlogged and temporary tables, materialized views and foreign tables;
+- functions that read what the executor does not: any volatile function written in C (`lo_get()`, `pg_relation_size()`, `dblink()`), and the statistics functions (`pg_stat_*`). A function in a procedural language is not one of these, since what it reads goes through the executor;
 - writes: every run is read-only, inside the server as in the client, so Postgres itself refuses a write anywhere in the query, in a function's body or through `nextval()`, and nothing is written.
 
 Sequences and sampled scans (`TABLESAMPLE`) are refused as well. Inside the server, a result with more rows than `kyber.max_result_rows` (10,000 by default) ends the live query too: the worker keeps every result in memory, and the setting, which only a superuser may change, bounds what one subscriber holds there.
 
-The observer detects the clock wherever the executor plans it, an inlined SQL function's body included. It does not see a clock read inside a PL/pgSQL simple expression, which PL/pgSQL evaluates without the executor, nor a literal such as `'now'::timestamptz`, which is a constant by the time it is planned.
+The observer detects the clock wherever the executor plans it, an inlined SQL function's body included. It does not see a clock read inside a PL/pgSQL simple expression, which PL/pgSQL evaluates without the executor, nor a literal such as `'now'::timestamptz`, which is a constant by the time it is planned. Stable functions that read the catalog through its caches (`has_table_privilege()`, `pg_get_indexdef()`, `pg_table_is_visible()`) are not refused: a result that depends on one goes stale when a privilege or a definition changes with no change to a table the query reads.
 
 ## Measured
 
