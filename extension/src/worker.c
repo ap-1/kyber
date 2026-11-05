@@ -1350,7 +1350,10 @@ count_invalidations(void)
 		CacheRegisterSyscacheCallback(plan_caches[i], catalog_invalidation, (Datum) 0);
 	/* A database's owner is a member of pg_database_owner. Vacuum writes the row too, so its owner is compared. */
 	CacheRegisterSyscacheCallback(DATABASEOID, catalog_invalidation, (Datum) 0);
+	/* The cache opens its catalog the first time it is used, which takes a transaction. */
+	StartTransactionCommand();
 	database_hash = GetSysCacheHashValue1(DATABASEOID, ObjectIdGetDatum(MyDatabaseId));
+	CommitTransactionCommand();
 }
 
 /*
