@@ -8,7 +8,7 @@ import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
-import { ConnectionError, Postgres, PostgresError, type Transaction } from "../src/index.ts";
+import { ConnectionError, Postgres, PostgresError, type StandardQueryV1, type Transaction } from "../src/index.ts";
 import { Types } from "../src/values.ts";
 import { liveModes } from "./helpers.ts";
 import { auth, certificates, error, fakeServer, ready } from "./fake-server.ts";
@@ -414,23 +414,179 @@ describe("the client against a server", { skip }, () => {
     assert.deepEqual(await sql.query("select 3 as n"), [{ n: 3 }]);
   });
 
-  test("a statement prepared before its table changed runs again with the table's new columns", async () => {
-    await sql.query("drop table if exists hard_plan");
-    await sql.query("create table hard_plan (a int)");
-    await sql.query("insert into hard_plan values (1)");
-    for (let i = 0; i < 3; i++) assert.deepEqual(await sql.query("select * from hard_plan"), [{ a: 1 }]);
-    await sql.query("alter table hard_plan add column b text default 'new'");
-    assert.deepEqual(await sql.query("select * from hard_plan"), [{ a: 1, b: "new" }]);
-    // Inside a transaction, where a statement cached on the connection could not be retried.
-    const one = new Postgres(url!, { max: 1 });
-    try {
-      for (let i = 0; i < 3; i++) await one.transaction(async (tx) => tx.query("select * from hard_plan"));
-      await sql.query("alter table hard_plan add column c int default 3");
-      assert.deepEqual(await one.transaction(async (tx) => tx.query("select * from hard_plan")), [{ a: 1, b: "new", c: 3 }]);
-    } finally {
-      await one.end();
-    }
-    await sql.query("drop table hard_plan");
+  describe("statements are named and cached on each connection", () => {
+    // A database of its own, with no logical slot: these tests' DDL reaches nothing else's decoding.
+    const dbUrl = url ? Object.assign(new URL(url), { pathname: "/kyber_test_prepared" }).href : "";
+    const sql = new Postgres(dbUrl, { max: 4 });
+    before(async () => {
+      await admin.query("drop database if exists kyber_test_prepared with (force)");
+      await admin.query("create database kyber_test_prepared");
+    });
+    after(async () => {
+      await sql.end();
+      await admin.query("drop database if exists kyber_test_prepared with (force)");
+    });
+    const named = (c: Postgres, text: string) => c.query<{ n: number }>("select count(*)::int4 as n from pg_prepared_statements where statement = $1", [text]).then((r) => r[0]!.n);
+    /** A Standard Query that gives its columns' decoders, each tagging its value, so a cached statement's slots show whose decoders read it. */
+    const typed = (text: string, tag: string, names: string[]) =>
+      ({
+        "~standard": {
+          version: 1,
+          vendor: "test",
+          query: {
+            dialect: "postgres",
+            text,
+            encode: () => [],
+            decode: (rows: readonly (readonly (string | null)[])[]) => rows.map((r) => Object.fromEntries(names.map((n, i) => [n, `${tag}:text:${r[i]}`]))),
+            columns: names.map((name) => ({ name, decode: (v: string) => `${tag}:${v}` })),
+            output: (rows: readonly Record<string, unknown>[]) => rows,
+          },
+        },
+      }) as unknown as StandardQueryV1<{}, Record<string, unknown>[], "postgres">;
+    const textOnly = (text: string) =>
+      ({ "~standard": { version: 1, vendor: "test", query: { dialect: "postgres", text, encode: () => [], decode: (rows: unknown) => rows } } }) as unknown as StandardQueryV1<{}, (string | null)[][], "postgres">;
+
+    test("by default each statement is named on its connection, once; prepare: false names none", async () => {
+      const text = "select 'cached by its text'::text as t";
+      const on = new Postgres(dbUrl, { max: 1 });
+      const off = new Postgres(dbUrl, { max: 1, prepare: false });
+      try {
+        for (let i = 0; i < 3; i++) await on.query(text);
+        assert.equal(await named(on, text), 1);
+        for (let i = 0; i < 3; i++) await off.query(text);
+        assert.equal(await named(off, text), 0);
+      } finally {
+        await on.end();
+        await off.end();
+      }
+    });
+
+    test("a cached statement's one RowDescription serves every way of reading its rows, pipelined, in order", async () => {
+      const text = "select g::int4 as a, (g * 2)::int8 as b from generate_series(1, 40) g";
+      const c = new Postgres(dbUrl, { max: 1 });
+      try {
+        // The first run describes it; every later one on this connection is Bind and Execute alone.
+        await c.query(text);
+        const q1 = typed(text, "one", ["a", "b"]);
+        const q2 = typed(text, "two", ["a", "b"]);
+        const raw = textOnly(text);
+        for (let round = 0; round < 3; round++) {
+          const [hand, one, two, plain, again] = await Promise.all([c.query(text), c.query(q1), c.query(q2), c.query(raw), c.query(q1)]);
+          assert.deepEqual(hand[1], { a: 2, b: 4n });
+          assert.deepEqual(one[1], { a: "one:2", b: "one:4" });
+          assert.deepEqual(two[1], { a: "two:2", b: "two:4" });
+          assert.deepEqual(plain[1], ["2", "4"]);
+          assert.deepEqual(again[39], { a: "one:40", b: "one:80" });
+        }
+        assert.equal(await named(c, text), 1);
+      } finally {
+        await c.end();
+      }
+    });
+
+    test("outside a transaction, a statement whose table changed runs again with the table's new columns", async () => {
+      await sql.query("drop table if exists hard_plan");
+      await sql.query("create table hard_plan (a int)");
+      await sql.query("insert into hard_plan values (1)");
+      for (let i = 0; i < 3; i++) assert.deepEqual(await sql.query("select * from hard_plan"), [{ a: 1 }]);
+      await sql.query("alter table hard_plan add column b text default 'new'");
+      assert.deepEqual(await sql.query("select * from hard_plan"), [{ a: 1, b: "new" }]);
+      await sql.query("drop table hard_plan");
+    });
+
+    test("inside a transaction, it fails once on each connection with 0A000, and the next transaction reads the new columns", async () => {
+      await sql.query("drop table if exists hard_plan");
+      await sql.query("create table hard_plan (a int)");
+      await sql.query("insert into hard_plan values (1)");
+      const one = new Postgres(dbUrl, { max: 1 });
+      try {
+        for (let i = 0; i < 3; i++) await one.transaction(async (tx) => tx.query("select * from hard_plan"));
+        await sql.query("alter table hard_plan add column c int default 3");
+        await assert.rejects(
+          one.transaction(async (tx) => tx.query("select * from hard_plan")),
+          (e) => e instanceof PostgresError && e.code === "0A000" && /cached plan must not change result type/.test(e.message),
+        );
+        assert.deepEqual(await one.transaction(async (tx) => tx.query("select * from hard_plan")), [{ a: 1, c: 3 }]);
+      } finally {
+        await one.end();
+      }
+      await sql.query("drop table hard_plan");
+    });
+
+    test("a transaction with prepare: false never meets it", async () => {
+      await sql.query("drop table if exists hard_plan");
+      await sql.query("create table hard_plan (a int)");
+      await sql.query("insert into hard_plan values (1)");
+      const off = new Postgres(dbUrl, { max: 1, prepare: false });
+      try {
+        for (let i = 0; i < 3; i++) await off.transaction(async (tx) => tx.query("select * from hard_plan"));
+        await sql.query("alter table hard_plan add column c int default 3");
+        assert.deepEqual(await off.transaction(async (tx) => tx.query("select * from hard_plan")), [{ a: 1, c: 3 }]);
+      } finally {
+        await off.end();
+      }
+      await sql.query("drop table hard_plan");
+    });
+
+    test("a column whose type or name changed is read by its new type and name, whichever way its rows are read", async () => {
+      const text = "select * from hard_retype";
+      await sql.query("drop table if exists hard_retype");
+      await sql.query("create table hard_retype (a int, b int)");
+      await sql.query("insert into hard_retype values (1, 2)");
+      const c = new Postgres(dbUrl, { max: 2 });
+      const q = typed(text, "t", ["a", "b"]);
+      const raw = textOnly(text);
+      try {
+        for (let i = 0; i < 3; i++) {
+          assert.deepEqual(await c.query(text), [{ a: 1, b: 2 }]);
+          assert.deepEqual(await c.query(q), [{ a: "t:1", b: "t:2" }]);
+          assert.deepEqual(await c.query(raw), [["1", "2"]]);
+        }
+        await sql.query("alter table hard_retype alter a type int8");
+        assert.deepEqual(await c.query(text), [{ a: 1n, b: 2 }]);
+        await sql.query("alter table hard_retype alter a type text");
+        assert.deepEqual(await c.query(q), [{ a: "t:1", b: "t:2" }]);
+        assert.deepEqual(await c.query(text), [{ a: "1", b: 2 }]);
+        assert.deepEqual(await c.query(raw), [["1", "2"]]);
+        await sql.query("alter table hard_retype rename b to renamed");
+        assert.deepEqual(await c.query(text), [{ a: "1", renamed: 2 }]);
+        // A typed query's columns are no longer the result's: refused, as it was unnamed.
+        await assert.rejects(c.query(q), /has changed since the query was typed/);
+        assert.deepEqual(await c.query(raw), [["1", "2"]]);
+      } finally {
+        await c.end();
+      }
+      await sql.query("drop table hard_retype");
+    });
+
+    test("a client of one connection cannot retry behind statements already sent, and fails once", async () => {
+      await sql.query("drop table if exists hard_plan");
+      await sql.query("create table hard_plan (a int)");
+      const one = new Postgres(dbUrl, { max: 1 });
+      try {
+        await one.query("select * from hard_plan");
+        await sql.query("alter table hard_plan add column c int");
+        const [first, second] = await Promise.allSettled([one.query("select * from hard_plan"), one.query("select 1 as one")]);
+        assert.ok(first.status === "rejected" && (first.reason as PostgresError).code === "0A000", String((first as PromiseRejectedResult).reason));
+        assert.deepEqual((second as PromiseFulfilledResult<unknown>).value, [{ one: 1 }]);
+        assert.deepEqual(await one.query("select * from hard_plan"), []);
+      } finally {
+        await one.end();
+      }
+      await sql.query("drop table hard_plan");
+    });
+
+    test("past the thousand a connection caches, the oldest are closed, and each statement still runs", async () => {
+      const one = new Postgres(dbUrl, { max: 1 });
+      try {
+        for (let i = 0; i < 1100; i++) assert.deepEqual(await one.query(`select ${i}::int4 as n`), [{ n: i }]);
+        const [{ n }] = (await one.query<{ n: number }>("select count(*)::int4 as n from pg_prepared_statements")) as [{ n: number }];
+        assert.ok(n <= 1001, `${n} statements cached`);
+        assert.deepEqual(await one.query("select 0::int4 as n"), [{ n: 0 }]);
+      } finally {
+        await one.end();
+      }
+    });
   });
 
   test("several statements in one text are refused with the server's error, and the client goes on", async () => {

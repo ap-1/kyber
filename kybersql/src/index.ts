@@ -211,7 +211,7 @@ function run<T>(h: PgHandle, link: Link, s: Statement<T>, shared: boolean): Prom
       undefined,
       signal,
     );
-  return execute(h, link.text, s.text, s.params, shared, signal).then((r) => {
+  return execute(h, link.text, s.text, s.params, shared, signal, true).then((r) => {
     const learning = s.learn?.(r.fields, h, shared);
     if (!learning) return s.decode(r.rows, r.fields);
     return learning.then(

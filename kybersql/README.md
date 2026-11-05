@@ -29,6 +29,23 @@ A nested transaction that throws, or in which a statement failed and was caught,
 
 Statements go through [postgres.js](https://github.com/porsager/postgres) 4.0, which kybersql depends on and does not show: pipelined, many in flight on few connections (`max`, 10 by default). Authentication is trust, cleartext, MD5 or SCRAM-SHA-256 (with channel binding over TLS where the server offers it); TLS follows libpq's `sslmode` (`prefer` by default), and the URL also takes `channel_binding`, `target_session_attrs` and `sslnegotiation`. A `BEGIN` sent outside `db.transaction` is rolled back and refused, since the connection it ran on is shared.
 
+### Prepared statements
+
+Each statement is prepared on a connection the first time it runs there, named and cached by its text, so that every later run skips the parsing and planning and the description of its columns: about 1.4 to 1.6 times the throughput of unnamed statements for small queries in flight together, 1.1 to 1.4 times one at a time. `prepare: false` sends every statement unnamed instead, as libpq's `PQexecParams` does.
+
+```ts
+const db = new Postgres(url, { prepare: false });   // for a pooler that hands each transaction another backend
+```
+
+What it costs:
+
+- **A statement fails once in a transaction after a migration.** When a table changes what a cached statement returns (a column added under `select *`, a column retyped or renamed), the server refuses the statement's plan once on each connection: `cached plan must not change result type` (`PostgresError`, code `0A000`). Outside a transaction it is prepared again and run, unseen. In a transaction it fails, and the transaction with it, since the server has aborted it; the next one succeeds, so retry it as you would a serialization failure. A client of one connection (`max: 1`) with other statements already sent fails the same way, once, rather than reorder them. A migration that keeps what each statement returns costs nothing.
+- **Poolers.** A transaction-mode pooler without prepared-statement support (PgBouncer before 1.21, or `max_prepared_statements = 0`) hands the next transaction a backend that does not have the statement. Use `prepare: false` behind one.
+- **Plans.** After five runs Postgres may keep a generic plan for a statement, as with any prepared statement, which can be worse than a custom one on skewed data. `plan_cache_mode` is the setting (`{ connection: { plan_cache_mode: "force_custom_plan" } }`).
+- **Memory.** Each connection keeps the 1,000 statements used last, closing the oldest, and the client names 2,000 texts at most, so SQL with its values written into the text churns the cache. Bind them as parameters.
+
+Live queries are not affected: each runs inside the server, on a plan the worker keeps, and their calls are unnamed.
+
 ### Cancelling
 
 Every statement takes a signal in the options after its parameters or input, a query with no input taking `undefined` for it:

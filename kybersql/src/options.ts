@@ -21,6 +21,8 @@ export interface ConnectionOptions {
   params?: Record<string, string> | undefined;
   connectTimeoutMs?: number | undefined;
   onnotice?: ((notice: Record<string, string>) => void) | undefined;
+  /** Whether a caller's statements are named and cached on each connection. */
+  prepare?: boolean | undefined;
   /** libpq's `channel_binding`: whether SCRAM binds the login to the server's certificate. */
   channelBinding?: "disable" | "prefer" | "require" | undefined;
   /** libpq's `target_session_attrs`: which kind of server to settle on. */
@@ -53,6 +55,12 @@ export interface Options {
   connection?: Record<string, string>;
   connectTimeoutMs?: number;
   onnotice?: (notice: Record<string, string>) => void;
+  /**
+   * `false` sends every statement unnamed, planned for its own values and cached nowhere: for a
+   * pooler that hands each transaction another backend, and to rule out a statement failing once in
+   * a transaction after a migration changed what it returns. Named and cached per connection by default.
+   */
+  prepare?: boolean;
   /** Where live queries rerun. */
   live?: LiveSettings;
 }
@@ -107,6 +115,7 @@ export function resolve(url: string | undefined, o: Options): ConnectionOptions 
     },
     connectTimeoutMs: o.connectTimeoutMs ?? fromUrl.connectTimeoutMs ?? (env.PGCONNECT_TIMEOUT ? Number(env.PGCONNECT_TIMEOUT) * 1000 : undefined),
     onnotice: o.onnotice,
+    prepare: o.prepare,
     channelBinding: oneOf("channel_binding", fromUrl.channelBinding ?? env.PGCHANNELBINDING, ["disable", "prefer", "require"]),
     targetSessionAttrs: oneOf("target_session_attrs", fromUrl.targetSessionAttrs ?? env.PGTARGETSESSIONATTRS, ["any", "read-write", "read-only", "primary", "standby", "prefer-standby"]),
     sslNegotiation: oneOf("sslnegotiation", fromUrl.sslNegotiation ?? env.PGSSLNEGOTIATION, ["postgres", "direct"]),

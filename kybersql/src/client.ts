@@ -7,6 +7,9 @@
 //   parameter, and which postgres.js sends as the text it is given. Left undeclared, postgres.js
 //   would describe the statement first and rewrite each value for the type the server named (a
 //   string for a `json` parameter would be written again as a JSON string).
+// - A caller's statement is named and cached on each connection, as postgres.js does it, unless the
+//   client says `prepare: false`: its RowDescription arrives once per connection, and the columns
+//   it gave, each with its parser (`slot`), read every later run's rows (`execute`).
 // - Every value is decoded once, as postgres.js reads it. A client kybersql makes gives every
 //   column a parser of its own (`slot`), which reads the value as the row's query wants it: SQL
 //   written by hand, kybersql's value for the column's type (values.ts, one value per type), so its
@@ -72,30 +75,30 @@ const UNKNOWN = 705;
 
 /**
  * Runs one statement on a postgres.js handle: every parameter text (or null) the server reads as
- * the parameter's type, every value back as text. Every statement is unnamed, as libpq's
- * PQexecParams sends one: Parse, Bind, Describe, Execute and Sync in one round trip, planned for
- * its own values, never cached on the connection. So a transaction pooler that hands each
- * transaction another backend never meets a statement it does not have, and no DDL leaves a cached
- * plan whose result no longer fits ("cached plan must not change result type").
+ * the parameter's type, every value back as text. `named` says it is a caller's statement, named
+ * and cached on each connection by its text unless the client says `prepare: false`; the rest
+ * (the catalog's, and every live query's call) are unnamed, as libpq's PQexecParams sends one:
+ * Parse, Bind, Describe, Execute and Sync in one round trip, never cached on the connection.
  *
  * `shared` says `h` is the pool, shared by every caller: a statement that begins a transaction
  * there is refused before it is sent, whatever the pool's size, since the statements behind it on
  * that connection would run inside it.
  */
-export function execute(h: PgHandle, text: boolean, statement: string, params: readonly (string | null)[], shared = false, signal?: AbortSignal): Promise<Result> {
+export function execute(h: PgHandle, text: boolean, statement: string, params: readonly (string | null)[], shared = false, signal?: AbortSignal, named = false): Promise<Result> {
   const refusal = refuse(statement, shared);
   if (refusal) return Promise.reject(refusal);
   const args = new Array<unknown>(params.length);
   for (let i = 0; i < params.length; i++) args[i] = h.typed(params[i], UNKNOWN);
   let q: PgQuery;
   try {
-    q = h.unsafe(statement, args, EXTENDED);
+    q = h.unsafe(statement, args, named ? NAMED : UNNAMED);
     q = text ? readAs(q, TEXT) : q.raw();
   } catch (e) {
     return Promise.reject(translate(e));
   }
   // postgres.js's query is a Promise subclass, which `await` would resolve through one more job: then() is one hop.
-  return q.then(text ? textResult : rawResult, signal ? cancelled(q, signal) : rethrow);
+  const failed = signal ? cancelled(q, signal) : rethrow;
+  return q.then(text ? textResult : rawResult, named ? (e) => (renamed(q, e) ? execute(h, text, statement, params, shared, signal, named) : failed(e)) : failed);
 }
 
 /**
@@ -112,12 +115,34 @@ export function executeRows<T>(h: PgHandle, statement: string, params: readonly 
   for (let i = 0; i < params.length; i++) args[i] = h.typed(params[i], UNKNOWN);
   let q: PgQuery;
   try {
-    q = readAs(h.unsafe(statement, args, EXTENDED), typed ? TYPED_ROWS : OBJECTS, typed);
+    q = readAs(h.unsafe(statement, args, NAMED), typed ? TYPED_ROWS : OBJECTS, typed);
   } catch (e) {
     return Promise.reject(translate(e));
   }
   // `done` takes the rows in the same job that reads them: one hop fewer than a then() of its own.
-  return q.then((r) => done(objectResult(r)), signal ? cancelled(q, signal) : rethrow);
+  const failed = signal ? cancelled(q, signal) : rethrow;
+  return q.then(
+    (r) => done(objectResult(r)),
+    (e) => (renamed(q, e) ? executeRows(h, statement, params, shared, done, typed, signal) : failed(e)),
+  );
+}
+
+/**
+ * Whether a named statement failed because a column it returns was renamed, and can simply run
+ * again. The server refuses the cached plan (0A000, at Bind, so the statement never ran), and
+ * postgres.js describes it again to see whether it changed, comparing the columns' types alone: to
+ * it nothing did, so it reports the error and keeps the entry, and the statement would fail like
+ * this on that connection for as long as it lives. The entry is marked as postgres.js marks one it
+ * knows is stale, so that the statement is prepared again. Where postgres.js could not retry (in a
+ * transaction) it has marked the entry already, and the error stands. Pinned to postgres.js 4.0.0.
+ */
+function renamed(q: PgQuery, e: unknown): boolean {
+  if ((e as { routine?: string }).routine !== "RevalidateCachedQuery") return false;
+  const { connection, wire } = q as unknown as { connection?: { prepared: Map<string, { state: string }> }; wire?: { statement: { name: string } } };
+  const entry = wire && connection?.prepared.get(wire.statement.name);
+  if (entry?.state !== "ready") return false;
+  entry.state = "stale";
+  return true;
 }
 
 /**
@@ -144,8 +169,13 @@ export interface Rows {
   count: number | null;
 }
 
-/** An unnamed statement in the extended protocol (`execute`); postgres.js copies the options it is given. */
-const EXTENDED = { prepare: false, simple: false };
+/**
+ * A statement in the extended protocol, named where the client prepares (postgres.js names one only
+ * where its pool's option and the statement's both say so), and one never named; postgres.js copies
+ * the options it is given.
+ */
+const NAMED = { prepare: true, simple: false };
+const UNNAMED = { prepare: false, simple: false };
 
 /**
  * Runs a transaction's own statement (BEGIN, COMMIT, ROLLBACK, which take no parameters and return
@@ -171,20 +201,23 @@ function objectResult(r: PgRows): Rows {
   const f = fields(r);
   const command = r.command;
   const count = r.count;
+  return { fields: f, rows: plain(r) as unknown as Record<string, unknown>[], command, count };
+}
+
+/** postgres.js's Result as a plain array of its rows. Read its accessors first: a large one becomes that array. */
+function plain(r: PgRows): unknown[][] {
   const n = r.length;
-  let rows: Record<string, unknown>[];
   if (n <= COPIED) {
     // A few rows are copied into a plain array, which costs less than changing the result's prototype.
-    rows = new Array(n);
-    for (let i = 0; i < n; i++) rows[i] = r[i] as unknown as Record<string, unknown>;
-  } else {
-    // postgres.js's Result is an Array subclass whose fields are private: given Array's prototype,
-    // it is the plain array of rows kybersql returns, without a copy (a copy of 25,000 rows through
-    // its species took an eighth of a read).
-    rows = r as unknown as Record<string, unknown>[];
-    Object.setPrototypeOf(r, Array.prototype);
+    const rows = new Array<unknown[]>(n);
+    for (let i = 0; i < n; i++) rows[i] = r[i]!;
+    return rows;
   }
-  return { fields: f, rows, command, count };
+  // postgres.js's Result is an Array subclass whose fields are private: given Array's prototype,
+  // it is the plain array of rows kybersql returns, without a copy (a copy of 25,000 rows through
+  // its species took an eighth of a read).
+  Object.setPrototypeOf(r, Array.prototype);
+  return r;
 }
 
 /** The most rows `objectResult` copies rather than reusing postgres.js's array: below it a copy is cheaper (about 40 against 170 ns at ten rows). */
@@ -365,7 +398,10 @@ function fields(r: PgRows): Field[] {
 
 function textResult(r: PgRows): Result {
   if (!Array.isArray(r)) refuseCopy(r);
-  return { fields: fields(r), rows: r as (string | null)[][], command: r.command, count: r.count };
+  const f = fields(r);
+  const command = r.command;
+  const count = r.count;
+  return { fields: f, rows: plain(r) as (string | null)[][], command, count };
 }
 
 function rawResult(r: PgRows): Result {
@@ -441,8 +477,8 @@ function pgOptions(o: ConnectionOptions, max: number): postgres.Options<Record<s
     ...(o.targetSessionAttrs && o.targetSessionAttrs !== "any" ? { target_session_attrs: o.targetSessionAttrs } : {}),
     max,
     connect_timeout: (o.connectTimeoutMs ?? 30_000) / 1000,
-    // Unnamed statements: see `execute`.
-    prepare: false,
+    // Named statements unless the client says otherwise: see `execute`.
+    prepare: o.prepare !== false,
     fetch_types: false,
     // Every column's parser is kybersql's (`TYPES`), named as postgres.js names the column.
     ...({ shared_types: TYPES } as {}),
