@@ -53,6 +53,7 @@
 #include "funcapi.h"
 #include "lib/ilist.h"
 #include "lib/stringinfo.h"
+#include "mb/pg_wchar.h"
 #include "miscadmin.h"
 #include "parser/parse_param.h"
 #include "pgstat.h"
@@ -125,6 +126,7 @@ typedef struct KyberDb
 	int32		nqueries;
 	int32		nsubs;
 	uint64		reruns;
+	uint64		checks;			/* the read sets changes were checked against one by one */
 } KyberDb;
 
 /* A client's channel, and when it last called: its lease, kept without a lock on any row. */
@@ -225,6 +227,7 @@ claim_slot(KyberDb *db, Oid dboid)
 	db->nqueries = 0;
 	db->nsubs = 0;
 	db->reruns = 0;
+	db->checks = 0;
 	return db;
 }
 
@@ -721,8 +724,8 @@ kyber_server(PG_FUNCTION_ARGS)
 	initStringInfo(&s);
 	db = find_db(MyDatabaseId, NULL);
 	SpinLockAcquire(&shared->mutex);
-	appendStringInfo(&s, "{\"preloaded\":true,\"worker\":%d,\"epoch\":" UINT64_FORMAT ",\"queries\":%d,\"subscriptions\":%d,\"reruns\":" UINT64_FORMAT ",\"processed\":\"%X/%X\"}",
-					 db ? (int) db->pid : 0, db ? db->epoch : 0, db ? db->nqueries : 0, db ? db->nsubs : 0, db ? db->reruns : 0,
+	appendStringInfo(&s, "{\"preloaded\":true,\"worker\":%d,\"epoch\":" UINT64_FORMAT ",\"queries\":%d,\"subscriptions\":%d,\"reruns\":" UINT64_FORMAT ",\"checks\":" UINT64_FORMAT ",\"processed\":\"%X/%X\"}",
+					 db ? (int) db->pid : 0, db ? db->epoch : 0, db ? db->nqueries : 0, db ? db->nsubs : 0, db ? db->reruns : 0, db ? db->checks : 0,
 					 LSN_FORMAT_ARGS(db ? db->processed : InvalidXLogRecPtr));
 	SpinLockRelease(&shared->mutex);
 	PG_RETURN_TEXT_P(cstring_to_text(s.data));
@@ -2654,6 +2657,7 @@ publish_progress(XLogRecPtr decoded)
 	my_db->nqueries = (int32) hash_get_num_entries(queries);
 	my_db->nsubs = (int32) hash_get_num_entries(subs);
 	my_db->reruns = reruns;
+	my_db->checks = kyber_decoder_checks(dctx);
 	SpinLockRelease(&shared->mutex);
 	if (advanced && wanted)
 		ConditionVariableBroadcast(&my_db->cv);
@@ -2705,6 +2709,9 @@ kyber_worker_main(Datum arg)
 	SetConfigOption("IntervalStyle", "postgres", PGC_USERSET, PGC_S_SESSION);
 	SetConfigOption("default_transaction_isolation", "repeatable read", PGC_USERSET, PGC_S_SESSION);
 	SetConfigOption("application_name", "kyber worker", PGC_USERSET, PGC_S_SESSION);
+	/* Values travel between the observer and the plugin in the server's encoding, whatever ALTER DATABASE … SET said. */
+	SetConfigOption("client_encoding", GetDatabaseEncodingName(), PGC_USERSET, PGC_S_SESSION);
+	kyber_capture_in_server = true;
 
 	worker_cxt = AllocSetContextCreate(TopMemoryContext, "kyber worker", ALLOCSET_DEFAULT_SIZES);
 	ctl.keysize = sizeof(int64);

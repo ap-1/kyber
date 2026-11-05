@@ -29,6 +29,7 @@
 #include "access/detoast.h"
 #include "access/htup_details.h"
 #include "access/transam.h"
+#include "catalog/pg_collation.h"
 #include "catalog/pg_type.h"
 #include "common/hashfn.h"
 #include "fmgr.h"
@@ -122,6 +123,7 @@ typedef struct DSub
 	TransactionId hit_xid;		/* the transaction it was last reached by */
 	List	   *watchers;		/* its entries in the index by relation */
 	bool		indexed_all;	/* in the list of read sets that watch everything */
+	bool		in_process;		/* registered by the worker, so its values are in the server's encoding */
 	dlist_node	all_node;
 } DSub;
 
@@ -134,27 +136,32 @@ typedef struct SubEntry
 /*
  * The index by relation. Each read set has an entry per relation it read (a Watcher) on that
  * relation's list, which DDL and TRUNCATE reach whole. For the changes, a read set keyed by row
- * whose every range has an equality on a column of a type below is also put in two indexes: by
- * the value of that equality, and by each row key its scans returned. A change then checks the read
- * sets in its value's buckets and its key's, and those on the relation's scan list (every other read
- * set), rather than every read set on the relation. Each candidate is still checked whole, so a hash
- * that collides costs a check, never a miss.
+ * each of whose ranges has an equality on a column of a type below is also put in two indexes: by
+ * the values of all those equalities together, and by each row key its scans returned. A change then
+ * checks the read sets in its values' buckets and its key's, and those on the relation's scan list
+ * (every other read set), rather than every read set on the relation. Each candidate is still checked
+ * whole, so a hash that collides costs a check, never a miss; and leaving an equality out of the hash
+ * only makes a bucket larger, so a range can be indexed on any of its equalities.
  */
 
-/* A column the index by value has entries for, of the type its read sets compared it as. */
+/* The most equalities of a range the index by value hashes together. */
+#define MAX_GROUP_ATTS 8
+
+/* The columns the index by value has entries for, of the types its read sets compared them as. */
 typedef struct ValueGroup
 {
-	AttrNumber	att;
-	Oid			coltype;
+	int			natts;
+	AttrNumber	atts[MAX_GROUP_ATTS];	/* in order */
+	Oid			coltypes[MAX_GROUP_ATTS];
+	uint32		signature;		/* of the columns and types, in the bucket's key */
 	int			refs;
 } ValueGroup;
 
 typedef struct ValueKey
 {
 	Oid			relid;
-	Oid			coltype;
-	int32		att;
-	uint32		hash;
+	uint32		signature;
+	uint64		hash;
 } ValueKey;
 
 typedef struct KeyKey
@@ -231,6 +238,7 @@ typedef struct State
 	HTAB	   *by_value;		/* Bucket by ValueKey */
 	HTAB	   *by_key;			/* Bucket by KeyKey */
 	uint64		stamp;			/* counts the changes, so a read set is checked once per change */
+	uint64		checks;			/* the read sets changes were checked against one by one */
 	bool		replaying;		/* between a transaction's begin and commit callbacks */
 	dlist_head	all;			/* read sets that watch everything */
 	Oid			role;
@@ -356,18 +364,58 @@ binary_size(Oid type)
 	return 0;
 }
 
-/* A term the index by value can take: `column = value` with the column type's own equality. */
+/*
+ * Whether equality on a column is equality of its bytes, so that a value equal to the term's has the
+ * term's hash. It must never say so of a value equal with other bytes: that would be a missed change.
+ * The fixed-size types above are. `text` and `varchar` are under a deterministic collation, whose
+ * equality compares bytes, and whose values are in the server's encoding only where the worker
+ * captured them; a nondeterministic one makes 'a' equal 'A'. `bytea` is. Not `bpchar`, which ignores
+ * trailing spaces, `numeric` (1.0 = 1.00), `interval`, floats, `citext`, a domain or any other type,
+ * which stay on the scan list and are compared by their own operators.
+ */
 static bool
-index_term(DTerm *t, uint32 *hash)
+bytes_decide(DSub *sub, DTerm *t)
 {
-	unsigned char bytes[16];
-	int			size = binary_size(t->coltype);
+	switch (t->coltype)
+	{
+		case TEXTOID:
+		case VARCHAROID:
+			{
+				HeapTuple	tp;
+				bool		deterministic;
 
-	if (t->kind != 'v' || t->type != t->coltype || size == 0 || t->fn != equality_fn(t->coltype))
+				if (!sub->in_process || t->type != TEXTOID || t->fn != F_TEXTEQ)
+					return false;
+				tp = SearchSysCache1(COLLOID, ObjectIdGetDatum(t->coll));
+				if (!HeapTupleIsValid(tp))
+					return false;
+				deterministic = ((Form_pg_collation) GETSTRUCT(tp))->collisdeterministic;
+				ReleaseSysCache(tp);
+				return deterministic;
+			}
+		case BYTEAOID:
+			return t->type == BYTEAOID && t->fn == F_BYTEAEQ;
+	}
+	return t->type == t->coltype && binary_size(t->coltype) > 0 && t->fn == equality_fn(t->coltype);
+}
+
+/* A term the index by value can take: `column = value`, with its value's hash. */
+static bool
+index_term(DSub *sub, DTerm *t, uint64 *hash)
+{
+	size_t		hexlen = strlen(t->hex);
+	int			size = binary_size(t->coltype);
+	char	   *bytes;
+	Size		len;
+
+	if (t->kind != 'v' || !bytes_decide(sub, t))
 		return false;
-	if (strlen(t->hex) != (size_t) size * 2 || hex_decode(t->hex, size * 2, (char *) bytes) != size)
+	if (size > 0 && hexlen != (size_t) size * 2)
 		return false;
-	*hash = hash_bytes(bytes, size);
+	bytes = palloc(hexlen / 2 + 1);
+	len = hex_decode(t->hex, hexlen, bytes);
+	*hash = hash_bytes_extended((const unsigned char *) bytes, len, 0);
+	pfree(bytes);
 	return true;
 }
 
@@ -423,8 +471,8 @@ index_watcher(State *st, ByRel *br, Watcher *w)
 {
 	DRel	   *rel = w->rel;
 	int			nranges = list_length(rel->ranges);
-	DTerm	  **chosen;
-	uint32	   *hashes;
+	ValueGroup *chosen;
+	uint64	   *hashes;
 	ListCell   *lc;
 	int			i = 0;
 	MemoryContext old;
@@ -433,23 +481,49 @@ index_watcher(State *st, ByRel *br, Watcher *w)
 		return false;
 	if (br->nkeyed > 0 && !same_key_columns(br, rel))
 		return false;
-	chosen = palloc(sizeof(DTerm *) * Max(nranges, 1));
-	hashes = palloc(sizeof(uint32) * Max(nranges, 1));
+	chosen = palloc0(sizeof(ValueGroup) * Max(nranges, 1));
+	hashes = palloc0(sizeof(uint64) * Max(nranges, 1));
 	foreach(lc, rel->ranges)
 	{
 		DRange	   *range = lfirst(lc);
+		ValueGroup *g = &chosen[i];
+		uint64		values[MAX_GROUP_ATTS];
 		int			j;
 
-		chosen[i] = NULL;
-		for (j = 0; j < range->nterms && chosen[i] == NULL; j++)
-			if (index_term(&range->terms[j], &hashes[i]))
-				chosen[i] = &range->terms[j];
-		if (chosen[i] == NULL)
+		for (j = 0; j < range->nterms && g->natts < MAX_GROUP_ATTS; j++)
+		{
+			DTerm	   *t = &range->terms[j];
+			uint64		hash;
+			int			at = g->natts;
+			int			k;
+			bool		seen = false;
+
+			for (k = 0; k < g->natts; k++)
+				seen = seen || g->atts[k] == t->att;
+			if (seen || !index_term(w->sub, t, &hash))
+				continue;
+			/* In column order, as a change hashes them. */
+			while (at > 0 && g->atts[at - 1] > t->att)
+			{
+				g->atts[at] = g->atts[at - 1];
+				g->coltypes[at] = g->coltypes[at - 1];
+				values[at] = values[at - 1];
+				at--;
+			}
+			g->atts[at] = t->att;
+			g->coltypes[at] = t->coltype;
+			values[at] = hash;
+			g->natts++;
+		}
+		if (g->natts == 0)
 		{
 			pfree(chosen);
 			pfree(hashes);
 			return false;
 		}
+		g->signature = hash_bytes((const unsigned char *) g->atts, sizeof(AttrNumber) * g->natts) ^ hash_bytes((const unsigned char *) g->coltypes, sizeof(Oid) * g->natts);
+		for (j = 0; j < g->natts; j++)
+			hashes[i] = hash_combine64(hashes[i], values[j]);
 		i++;
 	}
 	if (br->nkeyed++ == 0)
@@ -466,22 +540,23 @@ index_watcher(State *st, ByRel *br, Watcher *w)
 
 		memset(&vk, 0, sizeof(vk));
 		vk.relid = br->relid;
-		vk.coltype = chosen[i]->coltype;
-		vk.att = chosen[i]->att;
+		vk.signature = chosen[i].signature;
 		vk.hash = hashes[i];
 		add_entry(st, w, st->by_value, &vk);
 		foreach(lc, br->groups)
 		{
 			ValueGroup *c = lfirst(lc);
 
-			if (c->att == chosen[i]->att && c->coltype == chosen[i]->coltype)
+			if (c->natts == chosen[i].natts &&
+				memcmp(c->atts, chosen[i].atts, sizeof(AttrNumber) * c->natts) == 0 &&
+				memcmp(c->coltypes, chosen[i].coltypes, sizeof(Oid) * c->natts) == 0)
 				g = c;
 		}
 		if (g == NULL)
 		{
-			g = MemoryContextAllocZero(st->cxt, sizeof(ValueGroup));
-			g->att = chosen[i]->att;
-			g->coltype = chosen[i]->coltype;
+			g = MemoryContextAlloc(st->cxt, sizeof(ValueGroup));
+			*g = chosen[i];
+			g->refs = 0;
 			old = MemoryContextSwitchTo(st->cxt);
 			br->groups = lappend(br->groups, g);
 			MemoryContextSwitchTo(old);
@@ -1029,6 +1104,7 @@ kyber_decoder_set(LogicalDecodingContext *ctx, int64 id, const char *readset, Si
 	sub->id = id;
 	sub->cxt = cxt;
 	sub->hit_xid = InvalidTransactionId;
+	sub->in_process = true;
 	if (parse_readset(sub, &snap, readset, readset + size))
 		sub->all = true;
 	MemoryContextSwitchTo(old);
@@ -1041,6 +1117,12 @@ kyber_decoder_set(LogicalDecodingContext *ctx, int64 id, const char *readset, Si
 		report_recent(ctx, st, sub, &snap);
 		ctx->accept_writes = accept;
 	}
+}
+
+uint64
+kyber_decoder_checks(LogicalDecodingContext *ctx)
+{
+	return ((State *) ctx->output_plugin_private)->checks;
 }
 
 void
@@ -1446,6 +1528,7 @@ check(State *st, Watcher *w, ChangeView *v)
 	if (w->rel == NULL || w->sub->hit_xid == st->xid || w->checked == st->stamp)
 		return;
 	w->checked = st->stamp;
+	st->checks++;
 	if (reaches(st, w->rel, v))
 		hit(st, w->sub);
 }
@@ -1461,6 +1544,53 @@ check_bucket(State *st, HTAB *table, const void *key, ChangeView *v)
 		return;
 	dlist_foreach(iter, &b->entries)
 		check(st, dlist_container(Entry, node, iter.cur)->w, v);
+}
+
+/*
+ * The hash of a new row's values on a group's columns, as index_watcher hashes a range's terms. False
+ * when the index cannot place the row: a column retyped since the capture, or an unchanged TOASTed
+ * value, which is not in the change and could be anything. *none when a column is NULL.
+ */
+static bool
+group_hash(ValueGroup *g, TupleDesc desc, Datum *values, bool *nulls, uint64 *hash, bool *none)
+{
+	int			i;
+
+	*hash = 0;
+	for (i = 0; i < g->natts; i++)
+	{
+		AttrNumber	att = g->atts[i];
+		Form_pg_attribute a;
+		unsigned char fixed[16];
+		const char *bytes = (const char *) fixed;
+		Size		len;
+
+		if (att < 1 || att > desc->natts)
+			return false;
+		a = TupleDescAttr(desc, att - 1);
+		if (a->attisdropped || a->atttypid != g->coltypes[i])
+			return false;
+		if (nulls[att - 1])
+		{
+			*none = true;
+			return true;
+		}
+		if (a->attlen == -1)
+		{
+			struct varlena *v = (struct varlena *) DatumGetPointer(values[att - 1]);
+
+			if (VARATT_IS_EXTERNAL_ONDISK(v))
+				return false;
+			/* Compressed, or reassembled from TOAST by decoding: its bytes are in the change. */
+			v = pg_detoast_datum_packed(v);
+			bytes = VARDATA_ANY(v);
+			len = VARSIZE_ANY_EXHDR(v);
+		}
+		else
+			len = binary_form(g->coltypes[i], values[att - 1], fixed);
+		*hash = hash_combine64(*hash, hash_bytes_extended((const unsigned char *) bytes, len, 0));
+	}
+	return true;
 }
 
 static void
@@ -1502,30 +1632,18 @@ kyber_change(LogicalDecodingContext *ctx, ReorderBufferTXN *txn, Relation relati
 			view_row(&view, false, &values, &nulls);
 			foreach(lc, br->groups)
 			{
-				ValueGroup *g = lfirst(lc);
-				Form_pg_attribute a;
-				unsigned char bytes[16];
 				ValueKey	vk;
+				bool		none = false;
 
-				if (g->att < 1 || g->att > view.desc->natts)
-				{
-					every = true;
-					break;
-				}
-				a = TupleDescAttr(view.desc, g->att - 1);
-				if (a->attisdropped || a->atttypid != g->coltype)
-				{
-					every = true;
-					break;
-				}
-				if (nulls[g->att - 1])
-					continue;
 				memset(&vk, 0, sizeof(vk));
 				vk.relid = relid;
-				vk.coltype = g->coltype;
-				vk.att = g->att;
-				vk.hash = hash_bytes(bytes, binary_form(g->coltype, values[g->att - 1], bytes));
-				check_bucket(st, st->by_value, &vk, &view);
+				vk.signature = ((ValueGroup *) lfirst(lc))->signature;
+				every = !group_hash(lfirst(lc), view.desc, values, nulls, &vk.hash, &none);
+				if (every)
+					break;
+				/* A NULL satisfies no equality, so no range of this group holds. */
+				if (!none)
+					check_bucket(st, st->by_value, &vk, &view);
 			}
 		}
 		if (!every && br->nkeyed > 0)
@@ -1550,6 +1668,16 @@ kyber_change(LogicalDecodingContext *ctx, ReorderBufferTXN *txn, Relation relati
 				if (w->indexed)
 					check(st, w, &view);
 			}
+#ifdef KYBER_CHECK_INDEX
+		/* A build for the oracle: the indexes never leave out a read set the change reaches. */
+		dlist_foreach(iter, &br->watchers)
+		{
+			Watcher    *w = dlist_container(Watcher, node, iter.cur);
+
+			if (w->indexed && w->sub->hit_xid != st->xid && reaches(st, w->rel, &view))
+				elog(PANIC, "kyber: the index by value left out read set " INT64_FORMAT, w->sub->id);
+		}
+#endif
 	}
 	MemoryContextSwitchTo(old);
 	MemoryContextReset(st->change_cxt);

@@ -43,7 +43,7 @@ The worker keeps each live query's latest result in memory. `kyber.max_result_ro
 | `kyber.next(channel, after, wait_ms, epoch, until_lsn) → setof (seq, sub, body)` | The channel's results after `after`, waiting up to `wait_ms` for one, or, given `until_lsn`, until the worker has written every result of every commit before it, which a last row for sub `-1` says (`{"processed": lsn}`); acknowledges everything up to `after`. A body is the first result (`cols`, `rows`), a change (`edits`, empty when commits reached it and changed nothing), or an `error`; with `txids` |
 | `kyber.unsubscribe(id)` | Ends a subscription |
 | `kyber.position() → pg_lsn` | A WAL position past the commit of every transaction visible now, flushed: a live query has caught up once the worker (or the stream) passes it |
-| `kyber.server() → text` | Whether the extension is preloaded here, and its worker for this database: its pid, epoch, queries, subscriptions, reruns so far, and how far it has processed |
+| `kyber.server() → text` | Whether the extension is preloaded here, and its worker for this database: its pid, epoch, queries, subscriptions, reruns so far, the read sets its changes were checked against one by one (`checks`), and how far it has processed |
 | `kyber.version() → text` | The extension's version |
 
 The read set's text is documented in `src/kyber.h`; the protocol around it in [../docs/design.md](../docs/design.md).

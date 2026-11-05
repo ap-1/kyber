@@ -39,6 +39,7 @@
 #include "catalog/pg_type.h"
 #include "executor/executor.h"
 #include "lib/stringinfo.h"
+#include "mb/pg_wchar.h"
 #include "nodes/execnodes.h"
 #include "nodes/nodeFuncs.h"
 #include "nodes/primnodes.h"
@@ -130,6 +131,7 @@ typedef struct EstateHooks
 
 static ExecutorStart_hook_type prev_ExecutorStart = NULL;
 
+bool		kyber_capture_in_server = false;
 static bool capturing = false;
 static uint64 generation = 0;
 static MemoryContext cap_cxt = NULL;
@@ -233,9 +235,20 @@ binary_io(Oid type, Oid *send)
 static char *
 binary_hex(Oid send, Datum value)
 {
-	bytea	   *b = OidSendFunctionCall(send, value);
-	size_t		len = VARSIZE(b) - VARHDRSZ;
-	char	   *hex = palloc(len * 2 + 1);
+	/* In the worker, in the server's encoding, which the plugin compares in, whatever a function's SET clause says. */
+	int			encoding = pg_get_client_encoding();
+	bool		convert = kyber_capture_in_server && encoding != GetDatabaseEncoding();
+	bytea	   *b;
+	size_t		len;
+	char	   *hex;
+
+	if (convert)
+		SetClientEncoding(GetDatabaseEncoding());
+	b = OidSendFunctionCall(send, value);
+	if (convert)
+		SetClientEncoding(encoding);
+	len = VARSIZE(b) - VARHDRSZ;
+	hex = palloc(len * 2 + 1);
 
 	hex[hex_encode(VARDATA(b), len, hex)] = '\0';
 	pfree(b);

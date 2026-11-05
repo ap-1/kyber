@@ -537,6 +537,15 @@ describe("inside the server, one rerun per shared query", { skip: skip || !modes
     assert.deepEqual(live.data, [{ id: 9000 }]);
     assert.equal(((await server()) as unknown as { worker: number }).worker, worker);
     await live.close();
+    // Nor can a function's own SET clause, around the scan the observer records.
+    await sql.unsafe("create function latin(text) returns setof messages language sql stable set client_encoding = 'LATIN1' as $$ select * from messages where body = $1 $$");
+    const inside = await sql.unsafe<{ id: number }[]>("select id from latin('ü') order by id").watch();
+    await inside.sync();
+    await sql.unsafe("insert into messages values (9001, 90, 'ü')");
+    await inside.sync();
+    assert.deepEqual(inside.data, [{ id: 9001 }]);
+    assert.equal(((await server()) as unknown as { worker: number }).worker, worker);
+    await inside.close();
   });
 
   test("kyber.subscribe and kyber.next refuse a missing argument", async () => {

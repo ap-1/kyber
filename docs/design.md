@@ -84,7 +84,23 @@ What this does not track: `ALTER ROLE … SET`, `ALTER DATABASE … SET` and a r
 
 ## Matching at scale
 
-The plugin keeps every registered read set in an index by relation, updated as each is registered and dropped. A read set keyed by row, whose every range has an equality on a column of `bool`, `int2`, `int4`, `int8`, `oid`, `date`, `timestamp`, `timestamptz` or `uuid` (`room = $1`, `owner_id = $1`), is also put in two indexes: by the value of that equality, and by each row key its scans returned. A change looks up its new row's values and its row key there, and checks only those read sets and the relation's others (whole-table scans, ranges without such an equality, `text` keys, `REPLICA IDENTITY FULL`) one by one. Each candidate is still checked whole, so a hash that collides costs a check, never a miss; a change the indexes cannot place (a column retyped since the capture, an unchanged TOASTed value, a key that cannot be made) is checked against every read set on the relation. These types' binary forms are equal exactly when their values are, and no session setting changes them, which is why `text` is not among them: its binary form follows the client's encoding.
+The plugin keeps every registered read set in an index by relation, updated as each is registered and dropped. A read set keyed by row, each of whose ranges has an equality on a column whose equality is equality of bytes (`room = $1`, `tenant = 1 and owner = $1`), is also put in two indexes: by the values of all those equalities together, and by each row key its scans returned. A change looks up its new row's values and its row key there, and checks only those read sets and the relation's others (whole-table scans, ranges without such an equality, `REPLICA IDENTITY FULL`) one by one. Each candidate is still checked whole by its own operators, so a hash that collides costs a check, never a miss; a change the indexes cannot place (a column retyped since the capture, an unchanged TOASTed value, a key that cannot be made) is checked against every read set on the relation.
+
+A value taken for a non-match would be a missed update, so the index takes a type only where equal values have equal bytes:
+
+| Column | Indexed | Why |
+| --- | --- | --- |
+| `bool`, `int2`, `int4`, `int8`, `oid`, `date`, `timestamp`, `timestamptz`, `uuid` | Yes | One representation per value |
+| `text`, `varchar`, under a deterministic collation | Yes | Their equality compares bytes; a compressed or TOASTed value is hashed as its bytes |
+| `bytea` | Yes | Its equality compares bytes |
+| `text`, `varchar`, under a nondeterministic collation | No | `'a' = 'A'` |
+| `citext` | No | `'a' = 'A'`, and no built-in type promises anything of an extension's |
+| `char(n)`, `bpchar` | No | `'a' = 'a  '` |
+| `numeric` | No | `1.0 = 1.00` |
+| `interval`, `float4`, `float8` | No | `'1 day' = '24 hours'`, `0 = -0` |
+| A domain, an enum, `name`, and any other type | No | Not checked; they stay on the scan list |
+
+A term dropped from the hash only makes a bucket larger, so a range with one equality on such a type and one on an indexed type is placed by the second. `= ANY` is not an equality here. Inside the server text terms are in the server's encoding: the worker sets `client_encoding` to it, and the observer writes values in it whatever a function's `SET` clause says. In the client a text value follows the client's encoding, so text stays on the scan list there.
 
 Measured inside the server on Postgres 18 (`kybersql/bench/scale.ts`), N live queries on the rows of one owner each, 300 single-row updates:
 
@@ -93,6 +109,18 @@ Measured inside the server on Postgres 18 (`kybersql/bench/scale.ts`), N live qu
 | 100 | 0.2 ms | 0.5 ms (2.7 ms) | 0.2 s |
 | 1,000 | 0.2 ms | 0.5 ms (1.3 ms) | 0.1 s |
 | 10,000 | 0.8 ms | 0.8 ms (1.3 ms) | 1.0 s |
+
+Worker CPU per write that reaches none of 10,000 live queries, on Postgres 18, a build before these keys and one with them alternating, 4 rounds of 10 s at 100 writes a second, load 38 to 117 (`kyber.server()`'s `checks` counts the read sets checked, which is exact where CPU is noisy):
+
+| Read set | Before | With every equality hashed, and text |
+| --- | --- | --- |
+| `owner = $1`, `int4` | 0.040 to 0.042 ms | 0.040 to 0.043 ms |
+| `owner = $1`, `text` | 3.0 to 3.9 ms | 0.040 to 0.051 ms |
+| `owner = $1`, `varchar` | 2.6 to 3.6 ms | 0.042 to 0.051 ms |
+| `tenant = 1 and owner = $1`, `int4`, index on both, one tenant | 5.0 to 5.5 ms | 0.039 to 0.051 ms |
+| `tenant = 1 and owner = $1`, `text` owner, one tenant | 5.8 to 6.7 ms | 0.041 to 0.050 ms |
+
+Three of the twenty rounds with the new build read 0.16 to 0.18 ms: a table's `ANALYZE` that changes its statistics runs every query on it again, on either build, about 0.09 s of CPU at 10,000 queries. A write that reaches one query reran it once in every shape.
 
 Before the index, the same 10,000 cost 6.7 ms of worker CPU per write and 5.2 s to subscribe: every change was checked against every read set on its table, and every registration rebuilt the index. Before the wakeup below, the median was 12 ms, most of it the worker's wait between looks at the WAL.
 
@@ -129,6 +157,7 @@ From commit to event, on the same machine: about 1 to 2 ms in the client (it rer
 ## Tested
 
 - `extension/test/`, pg_regress on Postgres 14, 17 and 18: what the observer records for each shape of query and each refusal (a bitmap `AND` that stops early, enum and array keys among them), and which commits the output plugin reports to which subscriptions. That includes a rollback, another role's read set (ignored), a date captured under another `DateStyle`, a column retyped under a watched query, a partition attached under one, and a commit its snapshot does not show reported for it at once.
+- `kybersql/test/matcher.test.ts`, against a preloaded server: a write that reaches no query checks no read set, on `text`, `varchar` and compound indexes, and one that reaches a query reruns it. With `KYBER_ORACLE`, a fuzz writes values equal under each column's operator with other bytes (a nondeterministic collation, `citext`, `bpchar`, `numeric`, `interval`, floats, a domain, compressed and TOASTed text, compound indexes) and holds every result equal to a fresh run. A build with `-DKYBER_CHECK_INDEX` also checks, at every change, that the indexes left out no read set the change reaches.
 - `kybersql/test/catalog.test.ts`, against a preloaded server: each of 48 catalog changes with no row written (functions in a statement, a policy, a view and another function's body; operators, casts, enums, domains, text search; schemas and the search path; roles, memberships and the database's owner; grants, policies, views, partitions and columns) leaves the result equal to a fresh run once `sync()` resolves; a subscriber that can no longer subscribe as its role stops getting rows; a role changed from another database arrives with no write and no `sync()`; and DDL nothing depends on reruns nothing.
 - `kybersql/test/`, against a server, on Postgres 14, 17 and 18: the driver on postgres.js, SCRAM and MD5, the client's hardening (`hardening.test.ts`: connect and TLS deadlines, verify-full against an IP address, SCRAM's server proof, channel binding, a NUL in a startup parameter, BEGIN on the shared pool, COPY, `end()`, large values, FATAL errors, several hosts, the types a database creates), a live query refused in a database without the extension, `sync()` and `awaitTxId()` (an asynchronous commit among them), one rerun per shared query inside the server, a worker restart, and every live test in both modes (109 tests with the oracle), row-level security per subscriber among them. Those cover keyed and unkeyed events, writes that change nothing, rollbacks, reads inside a PL/pgSQL function, refusals, and an oracle that runs four writers at once and checks that every delivered batch's events rebuild its value and that the final value equals a fresh run. Counting the client's reruns, in a database of their own, they add precision on text and timestamptz ranges, a row moved out of its range, nested-loop probes, `REPLICA IDENTITY FULL`, and tables without a replica identity.
 - `kybersql/test/oracle.test.ts`, with `KYBER_ORACLE=<rounds>`: eight statements live at once (an index range, a date window, a join probed by a nested loop, `EXISTS`, an aggregate, an `ORDER BY … LIMIT` window, a PL/pgSQL function, a count) under four concurrent writers. The writers run transactions with savepoints, some rolled back, followed in every round by single writes, each checked alone, so that a missed change cannot hide behind a later commit. It passed 20 rounds on Postgres 18 and 10 each on 14 and 17, in both modes. A driver, or a worker, that drops one commit in two fails it.
