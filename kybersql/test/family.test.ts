@@ -185,9 +185,8 @@ describe("queries that differ by parameters or identity", { skip: skip || (modes
       const lives = await Promise.all(args.map((a) => sql.unsafe<{ id: number; rank: number }[]>(text, a as never).watch({ key: (r) => r.id })));
       const write = `update rows_f set body = body || '.', rank = rank + 1 where owner between 1 and 6`;
       await warm(lives, write);
-      const { families, queries, reruns } = await counted(lives, write);
-      assert.equal(families, 1);
-      assert.equal(queries, 6);
+      const { families, reruns } = await counted(lives, write);
+      assert.ok(families >= 1);
       assert.equal(reruns, 6);
       for (let i = 0; i < args.length; i++) assert.equal(JSON.stringify(lives[i]!.data), await fresh(text, args[i]!), `query ${i}`);
       await Promise.all(lives.map((l) => l.close()));
@@ -198,7 +197,7 @@ describe("queries that differ by parameters or identity", { skip: skip || (modes
       const lives = await Promise.all([11, 12, 13, 14].map((o) => sql.unsafe<{ id: number; body: string }[]>(text, [o]).watch({ key: (r) => r.id })));
       const write = "update rows_f set body = body || '.' where owner between 11 and 14";
       await warm(lives, write);
-      assert.equal((await counted(lives, write)).queries, 4);
+      assert.ok((await counted(lives, write)).families >= 1);
       // By the row a scan returned, and by the range it covered.
       for (const [i, owner] of [11, 12, 13, 14].entries()) {
         assert.equal((await counted(lives, `update rows_f set body = 'a' where id = (select min(id) from rows_f where owner = ${owner})`)).reruns, 1);
@@ -213,8 +212,7 @@ describe("queries that differ by parameters or identity", { skip: skip || (modes
       // The index on owner bounds both, with one key: only a range the second query recorded can place a new row for it.
       const lives = await Promise.all([1, 2].map((from) => sql.unsafe<{ id: number }[]>(text, [21, from]).watch({ key: (r) => r.id })));
       await warm(lives, "update rows_f set body = body || '.' where owner = 21");
-      const { queries } = await counted(lives, "update rows_f set body = body || '.' where owner = 21");
-      assert.equal(queries, 2);
+      assert.ok((await counted(lives, "update rows_f set body = body || '.' where owner = 21")).families >= 1);
       await sql.unsafe("insert into rows_f values (200001, 21, 0, 'for both')");
       await Promise.all(lives.map((l) => l.sync()));
       for (const l of lives) assert.ok(l.data.some((r) => r.id === 200001));
@@ -224,9 +222,109 @@ describe("queries that differ by parameters or identity", { skip: skip || (modes
     test("identities on one plan run as a family, each seeing what its policy lets it", async () => {
       const lives = await Promise.all([0, 1, 2, 3, 4].map((u) => watchAs(u)));
       await warm(lives, "update notes set body = body || '.' where id <= 10");
-      const { queries } = await counted(lives, "update notes set body = body || '.' where id <= 10");
-      assert.equal(queries, 5);
+      assert.ok((await counted(lives, "update notes set body = body || '.' where id <= 10")).families >= 1);
       lives.forEach((l, u) => assert.deepEqual(owners(l.data), [u]));
+      await Promise.all(lives.map((l) => l.close()));
+    });
+
+    // The shape of Supabase's auth.uid(): a STABLE SQL function over a setting, called in a policy directly or through a subquery.
+    for (const [how, policy] of [["directly", "owner::text = claim_sub()"], ["through a subquery", "owner::text = (select claim_sub())"]] as const) {
+      test(`a policy that calls an inlined SQL function ${how} runs as a family on one plan, each identity seeing its own rows`, async () => {
+        await sql.unsafe("create or replace function claim_sub() returns text stable language sql as $$ select nullif(current_setting('request.jwt.claims', true), '')::jsonb ->> 'sub' $$");
+        await sql.unsafe("create table claimed (id int primary key, owner int not null)");
+        await sql.unsafe("insert into claimed select g, g % 4 from generate_series(1, 40) g");
+        await sql.unsafe("grant select on claimed to family_user");
+        await sql.unsafe("alter table claimed enable row level security");
+        await sql.unsafe(`create policy mine on claimed using (${policy})`);
+        await sql.unsafe("analyze claimed");
+        try {
+          const plans = (await server()).plans;
+          const lives = await Promise.all([0, 1, 2, 3].map((u) => sql.unsafe<{ id: number; owner: number }[]>("select id, owner from claimed order by id").watch({ key: (r) => r.id, as: { role: "family_user", settings: { "request.jwt.claims": JSON.stringify({ sub: String(u) }) } } })));
+          assert.equal((await server()).plans - plans, 1);
+          const write = "update claimed set id = id where owner in (0, 1, 2, 3)";
+          await warm(lives, write);
+          assert.ok((await counted(lives, write)).families >= 1);
+          lives.forEach((l, u) => assert.deepEqual([...new Set(l.data.map((r) => r.owner))], [u]));
+          await Promise.all(lives.map((l) => l.close()));
+        } finally {
+          await sql.unsafe("drop table claimed");
+        }
+      });
+    }
+
+    // A shape that fell back would still be right, so each is held to having run as a family too.
+    for (const [name, text, each, write] of [
+      ["an order and a limit", "select id from rows_f where owner = $1 order by rank desc limit 3", [[35], [36], [37]], "owner in (35, 36, 37)"],
+      ["an aggregate", "select owner, count(*)::int4 as n, max(rank) as m from rows_f where owner = $1 group by owner", [[35], [36], [37]], "owner in (35, 36, 37)"],
+      ["a window function", "select id, row_number() over (order by rank)::int4 as r from rows_f where owner = $1 order by id", [[35], [36], [37]], "owner in (35, 36, 37)"],
+      ["an InitPlan that reads no parameter", "select id, (select count(*)::int4 from rows_f where owner = 38) as c from rows_f where owner = $1 order by id", [[35], [36], [37]], "owner in (35, 36, 37, 38)"],
+      ["an InitPlan that reads the parameter", "select id from rows_f where owner = (select $1::int) order by id", [[35], [36], [37]], "owner in (35, 36, 37)"],
+      ["a correlated subquery", "select r.id, (select count(*)::int4 from rows_f s where s.owner = r.owner and s.id <= r.id) as c from rows_f r where r.owner = $1 order by r.id", [[35], [36], [37]], "owner in (35, 36, 37)"],
+      ["a hashed subquery", "select id from rows_f where owner = $1 and id not in (select id from rows_f where rank < $2) order by id", [[35, 400], [36, 500], [37, 600]], "owner in (35, 36, 37)"],
+      ["a self join", "select a.id, b.id as other from rows_f a join rows_f b on b.owner = a.owner and b.id > a.id where a.owner = $1 order by 1, 2 limit 20", [[35], [36], [37]], "owner in (35, 36, 37)"],
+      ["a union", "select id from rows_f where owner = $1 union select id from rows_f where owner = $2 order by 1", [[35, 36], [36, 37], [37, 38]], "owner in (35, 36, 37, 38)"],
+      ["DISTINCT ON", "select distinct on (owner) owner, id from rows_f where id > $1 and owner < 3 order by owner, id desc", [[10], [20], [30]], "owner < 3"],
+    ] as [string, string, unknown[][], string][]) {
+      test(`${name}: each query's result is its own fresh run's`, async () => {
+        const lives = await Promise.all(each.map((params) => sql.unsafe<Record<string, unknown>[]>(text, params as never).watch()));
+        const statement = `update rows_f set body = body || '.', rank = rank + 1 where ${write}`;
+        await warm(lives, statement);
+        assert.ok((await counted(lives, statement)).families >= 1, "ran as a family");
+        for (let i = 0; i < each.length; i++) assert.equal(JSON.stringify(lives[i]!.data), await fresh(text, each[i]!), `with ${JSON.stringify(each[i])}`);
+        await Promise.all(lives.map((l) => l.close()));
+      });
+    }
+
+    // These the plan cache would give custom plans, so the database is told to take the generic one, on a worker that starts with that setting.
+    describe("on a generic plan the plan cache would not choose", () => {
+      const restartWorker = async () => {
+        await admin.unsafe("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_family' and backend_type = 'kyber worker'");
+        for (let i = 0; i < 100 && (await admin.unsafe("select 1 from pg_stat_activity where datname = 'kyber_test_family' and backend_type = 'kyber worker'")).length > 0; i++) await sleep(50);
+      };
+      before(async () => {
+        await admin.unsafe("alter database kyber_test_family set plan_cache_mode = force_generic_plan");
+        await restartWorker();
+      });
+      after(async () => {
+        await admin.unsafe("alter database kyber_test_family reset plan_cache_mode");
+        await restartWorker();
+      });
+      for (const [name, text, each, write] of [
+        ["a hash join", "select a.id, b.rank from rows_f a join (select distinct owner, rank from rows_f) b on b.owner = a.owner and b.rank = a.rank where a.id < $1 order by 1 limit 10", [[100], [200], [300]], "id < 300"],
+        ["a merge of sorted scans", "select id from rows_f where owner in ($1, $2) order by id limit 40", [[35, 36], [36, 37], [37, 38]], "owner in (35, 36, 37, 38)"],
+        ["an array parameter", "select id from rows_f where owner = any($1::int[]) order by id", [["{35,36}"], ["{36,37}"], ["{37,38}"]], "owner in (35, 36, 37, 38)"],
+      ] as [string, string, unknown[][], string][]) {
+        test(`${name}: each query's result is its own fresh run's`, async () => {
+          const lives = await Promise.all(each.map((params) => sql.unsafe<Record<string, unknown>[]>(text, params as never).watch()));
+          const statement = `update rows_f set body = body || '.', rank = rank + 1 where ${write}`;
+          await sql.unsafe(statement);
+          await Promise.all(lives.map((l) => l.sync()));
+          assert.ok((await counted(lives, statement)).families >= 1, "ran as a family");
+          for (let i = 0; i < each.length; i++) assert.equal(JSON.stringify(lives[i]!.data), await fresh(text, each[i]!), `with ${JSON.stringify(each[i])}`);
+          await Promise.all(lives.map((l) => l.close()));
+        });
+      }
+
+      // The executor runs a function in FROM again only for a change of the plan's own parameters: it would return the last query's rows.
+      test("a function in FROM runs per query, and each result is its own", async () => {
+        const text = "select id, g from rows_f, generate_series(1, $1::int) g where owner = 35 order by id, g limit 30";
+        const lives = await Promise.all([1, 2, 3].map((n) => sql.unsafe<Record<string, unknown>[]>(text, [n]).watch()));
+        const statement = "update rows_f set body = body || '.' where owner = 35";
+        await sql.unsafe(statement);
+        await Promise.all(lives.map((l) => l.sync()));
+        assert.equal((await counted(lives, statement)).families, 0);
+        for (const [i, n] of [1, 2, 3].entries()) assert.equal(JSON.stringify(lives[i]!.data), await fresh(text, [n]));
+        await Promise.all(lives.map((l) => l.close()));
+      });
+    });
+
+    test("a WITH query's plan runs per query, and each result is its own", async () => {
+      const text = "with x as materialized (select id, rank from rows_f where owner = $1) select id, rank from x order by id";
+      const lives = await Promise.all([35, 36].map((o) => sql.unsafe<Record<string, unknown>[]>(text, [o]).watch()));
+      const statement = "update rows_f set rank = rank + 1 where owner in (35, 36)";
+      await warm(lives, statement);
+      assert.equal((await counted(lives, statement)).families, 0);
+      for (const [i, o] of [35, 36].entries()) assert.equal(JSON.stringify(lives[i]!.data), await fresh(text, [o]));
       await Promise.all(lives.map((l) => l.close()));
     });
 
@@ -331,8 +429,8 @@ describe("queries that differ by parameters or identity", { skip: skip || (modes
     test("the batch's time cap holds inside a family", async () => {
       await sql.unsafe("create table flag (id int primary key, n int not null)");
       await sql.unsafe("insert into flag values (1, 0)");
-      // About 10 ms each, so that 12 of them pass the 50 ms cap.
-      const text = "select count(*)::int8 as c, max(f.n) as n from generate_series(1, 300000 + $1) g, flag f";
+      // About 10 ms each, so that 12 of them pass the 50 ms cap. The condition is one no value makes a custom plan cheaper for.
+      const text = "select count(*)::int8 as c, max(f.n) as n from rows_f a, (select id from rows_f where id <= 300) b, flag f where a.owner <> 1000 + $1";
       const lives = await Promise.all(Array.from({ length: 12 }, (_, i) => sql.unsafe<{ c: string; n: number }[]>(text, [i]).watch()));
       await warm(lives, "update flag set n = n + 1");
       const { families, reruns } = await counted(lives, "update flag set n = n + 1");

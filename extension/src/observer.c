@@ -827,6 +827,11 @@ names_unsafe_function(const char *text, const char *field)
 
 		if (fn >= FirstNormalObjectId || (OidIsValid(fn) && func_volatile(fn) == PROVOLATILE_VOLATILE))
 			return true;
+#if PG_VERSION_NUM >= 160000
+		/* These keep what their type's name resolved to when a parameter names it, taking its value not to change during a statement. */
+		if (fn == F_PG_INPUT_IS_VALID || fn == F_PG_INPUT_ERROR_INFO)
+			return true;
+#endif
 	}
 	return false;
 }
@@ -851,7 +856,9 @@ plan_refusal(PlannedStmt *stmt, bool *cannot_share)
 		names_unsafe_function(text, ":aggfnoid ") ||
 		names_unsafe_function(text, ":winfnoid ") ||
 		strstr(text, "{COERCETODOMAIN") != NULL ||
-		strstr(text, "{PARTITIONPRUNEINFO") != NULL;
+		strstr(text, "{PARTITIONPRUNEINFO") != NULL ||
+		strstr(text, "{CTESCAN") != NULL ||
+		strstr(text, "{FUNCTIONSCAN") != NULL;
 	/* One pass over the text: each function the plan calls, looked up among the clock's. */
 	for (p = strstr(text, ":funcid "); p && !why; p = strstr(p + 1, ":funcid "))
 	{
@@ -962,7 +969,7 @@ check_plan(PlannedStmt *stmt)
 }
 
 /*
- * Whether several queries, differing by parameters and placeholder settings, can run this plan one after another on one executor state in one subtransaction. Only a rollback undoes what a function did to the session, and a function need not be volatile to do it (a STABLE PL/pgSQL function can call set_config), so one query's turn could reach the next's, across identities: the plan calls only built-in functions that are not volatile, after inlining, so a policy's own count too, and no domain's check, which can call anything. Partitions pruned as the executor starts are pruned by the first query's parameters, so a plan that prunes that way runs for each query alone.
+ * Whether several queries, differing by parameters and placeholder settings, can run this plan one after another on one executor state in one subtransaction. Only a rollback undoes what a function did to the session, and a function need not be volatile to do it (a STABLE PL/pgSQL function can call set_config), so one query's turn could reach the next's, across identities: the plan calls only built-in functions that are not volatile, after inlining, so a policy's own count too, and no domain's check, which can call anything. Partitions pruned as the executor starts are pruned by the first query's parameters, and a WITH query's plan and a function in FROM are run again only for a change of the plan's own parameters, so a plan with any of these runs for each query alone.
  */
 bool
 kyber_plan_shares_a_run(PlannedStmt *stmt)

@@ -50,6 +50,7 @@
 #include "catalog/pg_type.h"
 #include "common/hashfn.h"
 #include "executor/executor.h"
+#include "executor/nodeSubplan.h"
 #include "executor/spi.h"
 #include "nodes/nodeFuncs.h"
 #include "nodes/params.h"
@@ -2487,15 +2488,40 @@ family_nothing(DestReceiver *self)
 }
 
 /*
- * Marks every node of a plan as having to run again, whatever it holds (a sort's rows, a hash table, a memoized scan, an InitPlan's value), under a parameter number no plan uses: a parameter of the statement is no executor parameter, so the executor would not know these depend on it, and a scan that did not run would record nothing for this query.
+ * Marks every node of a plan as having to run again, whatever it holds (a sort's rows, a hash table, a memoized scan), under a parameter number no plan uses: a parameter of the statement is no executor parameter, so the executor would not know these depend on it, and a scan that did not run would record nothing for this query.
+ *
+ * An InitPlan's value is to be worked out again too, as ExecReScanSetParamPlan marks it: the executor refuses that for an InitPlan with no parameter of its own, so it is done here, its plan rewound now and its value marked as stale for the node that reads it. The plan's classification keeps out a WITH query's plan, which is run by its scans rather than by its value.
  */
 static bool
 force_rescan(PlanState *ps, void *context)
 {
+	List	   *initplans;
+	ListCell   *lc;
+
 	if (ps == NULL)
 		return false;
 	ps->chgParam = bms_add_member(ps->chgParam, *(int *) context);
-	return planstate_tree_walker(ps, force_rescan, context);
+	initplans = ps->initPlan;
+	foreach(lc, initplans)
+	{
+		SubPlanState *sstate = lfirst(lc);
+		ListCell   *pc;
+
+		(void) force_rescan(sstate->planstate, context);
+		ExecReScan(sstate->planstate);
+		foreach(pc, sstate->subplan->setParam)
+		{
+			int			paramid = lfirst_int(pc);
+
+			ps->state->es_param_exec_vals[paramid].execPlan = sstate;
+			ps->chgParam = bms_add_member(ps->chgParam, paramid);
+		}
+	}
+	/* The rest of the plan: its InitPlans are done, and marking one again would make the executor refuse it. */
+	ps->initPlan = NIL;
+	(void) planstate_tree_walker(ps, force_rescan, context);
+	ps->initPlan = initplans;
+	return false;
 }
 
 /*
