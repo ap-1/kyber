@@ -36,7 +36,7 @@ check canaries "$here/canary.sh" "$bin" "$((port + 50))"
 "$root/scripts/cluster.sh" stop "$port" > /dev/null 2>&1
 KYBER_PRELOAD=1 "$root/scripts/cluster.sh" start "$bin" "$port" > /dev/null 2>&1
 psql_() { "$bin/psql" -h /tmp -p "$port" -U postgres -d postgres -X -q "$@"; }
-psql_ -c "alter system set fsync = off" -c "alter system set full_page_writes = off" -c "alter system set max_wal_size = '4GB'" -c "alter system set max_prepared_transactions = 10"
+psql_ -c "alter system set fsync = off" -c "alter system set full_page_writes = off" -c "alter system set max_wal_size = '4GB'" -c "alter system set max_prepared_transactions = 10" -c "alter system set kyber.rerun_timeout = 30000"
 "$bin/pg_ctl" -D "/tmp/kyber-cluster-$port" -o "-p $port -k /tmp" -l "/tmp/kyber-cluster-$port.log" -w restart > /dev/null
 psql_ -c "create extension kyber"
 log="/tmp/kyber-cluster-$port.log"

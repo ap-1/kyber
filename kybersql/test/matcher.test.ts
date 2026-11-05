@@ -92,8 +92,14 @@ describe("the index by value", { skip }, () => {
   });
 
   test("fuzz: values equal under each column's operator with other bytes, every result equal to a fresh run", { skip: rounds ? false : "KYBER_ORACLE is not set" }, async () => {
-    const collation = (await sql.query<{ ok: boolean }>("select exists (select from pg_collation where collprovider = 'i') as ok"))[0]!.ok;
-    if (collation) await sql.query("create collation m_ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)");
+    // A build without ICU lists ICU's collations and refuses to make one.
+    const collation = await sql.query("create collation m_ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)").then(
+      () => true,
+      (e: { code?: string }) => {
+        if (e.code !== "0A000") throw e;
+        return false;
+      },
+    );
     await sql.query("create extension if not exists citext");
     await sql.query("create domain m_dom as text");
     const long = (c: string) => c.repeat(5000); // compressed inline

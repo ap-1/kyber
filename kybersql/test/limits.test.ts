@@ -258,7 +258,8 @@ describe("a rerun's limits", { skip: server }, () => {
     assert.match((await first("select hidden_dblink(), id from a where id = 1", { role: "kyber_limits_a" })).error ?? "", /another server/);
   });
 
-  test("a query that takes the worker's replication slot ends the worker, not the server, and the next worker refuses it", async () => {
+  test("a query that takes the worker's replication slot ends the worker, not the server, and the next worker refuses it", async (t) => {
+    if ((await sql.query<{ on: string }>("select current_setting('debug_assertions') as on"))[0]!.on === "on") return t.skip("Postgres asserts that a process acquiring a slot holds none, which on a build with assertions ends every session");
     const before = (await admin.query("select pg_postmaster_start_time()::text as t")) as unknown as [{ t: string }];
     const other = await new Live().subscribe("select id from a where id = 4");
     assert.ok((await other.next())?.rows);
