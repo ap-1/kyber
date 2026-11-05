@@ -82,6 +82,18 @@ SELECT captured($$SELECT id FROM hashed WHERE c = ANY ('{v1,v2}'::text[])$$);
 RESET enable_indexscan;
 RESET enable_seqscan;
 
+-- A capture's memory follows the keys it keeps, not the rows returned: here one key, a hundred thousand times.
+BEGIN;
+SET LOCAL enable_seqscan = off;
+SET LOCAL enable_hashjoin = off;
+SET LOCAL enable_mergejoin = off;
+SET LOCAL enable_material = off;
+SET LOCAL enable_memoize = off;
+SELECT kyber.capture_begin();
+SELECT count(*) FROM generate_series(1, 100000) g JOIN hashed h ON h.id = g * 0 + 1;
+SELECT sum(total_bytes) < 1000000 AS bounded FROM pg_backend_memory_contexts WHERE name = 'kyber capture';
+ROLLBACK;
+
 -- Refused: a sequence, a sample.
 CREATE SEQUENCE seq;
 SELECT captured($$SELECT last_value FROM seq$$);

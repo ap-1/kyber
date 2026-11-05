@@ -530,13 +530,17 @@ record_key(CapRel *rel, TupleTableSlot *slot)
 	{
 		bool		isnull;
 		Datum		d = slot_getattr(slot, rel->keyatts[i], &isnull);
+		char	   *hex;
 
 		if (isnull)
 		{
 			coarsen(rel);
 			return;
 		}
-		kyber_append_key_part(key_buf, binary_hex(rel->keysend[i], d));
+		hex = binary_hex(rel->keysend[i], d);
+		kyber_append_key_part(key_buf, hex);
+		/* Every row a scan returns comes through here, in the capture's memory, however few its keys. */
+		pfree(hex);
 	}
 	if (key_buf->len >= KYBER_KEY_SIZE)
 	{
