@@ -5,7 +5,7 @@
 // and sends the edits of each changed result (the Server class below). A server without it refuses
 // a live query, saying what to do.
 import { randomBytes } from "node:crypto";
-import { execute, type Field, type Link, type PgClient, type PgHandle, type Result, type Typed } from "./client.ts";
+import { type Cancel, execute, type Field, type Link, type PgClient, type PgHandle, type Result, type Typed } from "./client.ts";
 import { Digest } from "./digest.ts";
 import { diff } from "./diff.ts";
 import { encode } from "./values.ts";
@@ -22,8 +22,8 @@ export interface Statement<T> {
    * SQL written by hand, run once. Columns of a type the database created are their text there.
    */
   direct?(rows: Record<string, unknown>[], fields: Field[]): T;
-  /** Cancels the statement when aborted. */
-  signal?: AbortSignal | undefined;
+  /** Cancels the statement when its signal aborts. */
+  cancel?: Cancel | undefined;
   /** The names of the columns that identify each row, from a Standard Query's `key`. */
   key?: readonly string[];
   /**

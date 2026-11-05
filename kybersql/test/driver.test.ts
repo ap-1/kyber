@@ -500,6 +500,82 @@ describe("the Postgres client", { skip }, () => {
       }
     });
 
+    test("one caller's abort stops only its own statement, on a client of one connection", async () => {
+      const c = new Postgres(url!, { max: 1 });
+      await c.query("drop table if exists t_signal_cross");
+      await c.query("create table t_signal_cross (id serial primary key)");
+      try {
+        let written = 0;
+        let stopped = 0;
+        for (let i = 0; i < 30; i++) {
+          const controller = new AbortController();
+          const mine = c.query("select pg_sleep(0.02)", [], { signal: controller.signal }).catch(() => {});
+          const other = c.query("insert into t_signal_cross default values returning (select 1 from pg_sleep(0.03))").then(
+            () => written++,
+            () => stopped++,
+          );
+          await new Promise((r) => setTimeout(r, 15 + (i % 8)));
+          controller.abort(new Error("mine alone"));
+          await Promise.all([mine, other]);
+        }
+        assert.deepEqual([written, stopped], [30, 0]);
+        assert.deepEqual(await c.query("select count(*)::int4 as n from t_signal_cross"), [{ n: 30 }]);
+      } finally {
+        await c.query("drop table t_signal_cross");
+        await c.end();
+      }
+    });
+
+    test("behind a slow statement, aborted before its turn: it never runs", async () => {
+      const c = new Postgres(url!, { max: 1 });
+      await c.query("drop table if exists t_signal_behind");
+      await c.query("create table t_signal_behind (id int)");
+      try {
+        const slow = c.query("select pg_sleep(0.3)::text as s");
+        const controller = new AbortController();
+        const behind = c.query("insert into t_signal_behind values (1)", [], { signal: controller.signal });
+        setTimeout(() => controller.abort(new Error("before its turn")), 50);
+        const started = performance.now();
+        await assert.rejects(behind, /before its turn/);
+        assert.ok(performance.now() - started < 200, "it rejects while it waits, not at its turn");
+        await slow;
+        assert.deepEqual(await c.query("select id from t_signal_behind"), []);
+      } finally {
+        await c.query("drop table t_signal_behind");
+        await c.end();
+      }
+    });
+
+    test("waiting for a connection a transaction holds: it rejects, and the connection is not lost", async () => {
+      const c = new Postgres(url!, { max: 1 });
+      try {
+        let release!: () => void;
+        const held = new Promise<void>((r) => (release = r));
+        const tx = c.transaction(() => held);
+        await new Promise((r) => setTimeout(r, 20));
+        await assert.rejects(c.query("select 1", [], { signal: AbortSignal.timeout(30) }), (e: Error) => e.name === "TimeoutError");
+        release();
+        await tx;
+        assert.deepEqual(await c.query("select 1 as one"), [{ one: 1 }]);
+      } finally {
+        await c.end();
+      }
+    });
+
+    test("a statement with a signal is refused and read as one without", async () => {
+      const signal = new AbortController().signal;
+      await assert.rejects(sql.query("begin", [], { signal }), (e: { code?: string }) => e.code === "UNSAFE_TRANSACTION");
+      assert.deepEqual(await sql.query("select $1::int4 as n", [3], { signal }), [{ n: 3 }]);
+      await sql.query("drop type if exists t_signal_mood");
+      await sql.query("create type t_signal_mood as enum ('up')");
+      const c = new Postgres(url!, { max: 1 });
+      try {
+        assert.deepEqual(await c.query("select array['up']::t_signal_mood[] as m", [], { signal }), [{ m: ["up"] }]);
+      } finally {
+        await c.end();
+      }
+    });
+
     test("in a transaction: the statement stops, and what its failure means is the transaction's", async () => {
       await assert.rejects(
         sql.transaction(async (tx) => {

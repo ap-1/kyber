@@ -8,7 +8,7 @@
 //   await db.transaction(async (tx) => { await tx.query(addTodo, { owner, title }); });
 //   await using live = await db.watch(listTodos, { owner }, { onAdded(e) {} });           // the same query, live
 //   await db.end();
-import { connect, control, execute, executeRows, type Field, type Link, type PgHandle, type Typed } from "./client.ts";
+import { type Cancel, connect, control, execute, executeRows, refuse, type Field, type Link, type PgHandle, type Typed } from "./client.ts";
 import { LiveManager, type LiveQuery, type Statement, type WatchOptions } from "./live.ts";
 import { type Options, resolve } from "./options.ts";
 import { type PostgresQuery, type StandardQueryV1, standardQuery, type StandardTypedV1 } from "./standard.ts";
@@ -146,23 +146,24 @@ function postgresQuery(value: unknown): StandardQueryV1.Query {
 }
 
 /** A Standard Query and its input as a statement: `encode` binds, `decode` maps every row. */
-function fromStandard<T>(value: unknown, input: unknown, signal: AbortSignal | undefined): Statement<T> {
+function fromStandard<T>(value: unknown, input: unknown, cancel: Cancel | undefined): Statement<T> {
   const q = postgresQuery(value);
   const params = q.encode(input);
   for (const p of params)
     if (p !== null && typeof p !== "string") throw new TypeError(`A Postgres query's encode must return text or null, not ${typeof p}`);
-  return { text: q.text, params: params as (string | null)[], decode: (rows) => q.decode(rows) as T, signal, ...(q.key ? { key: q.key } : {}), ordered: q.ordered === true, ...typedOf<T>(q) };
+  return { text: q.text, params: params as (string | null)[], decode: (rows) => q.decode(rows) as T, cancel, ...(q.key ? { key: q.key } : {}), ordered: q.ordered === true, ...typedOf<T>(q) };
 }
 
 /** A statement as text and its parameters: each value bound as text, every row decoded by its columns' types. */
-function fromText(text: string, params: unknown, signal: AbortSignal | undefined, rows: RowDecoder): Statement<any> {
+function fromText(text: string, params: unknown, cancel: Cancel | undefined, rows: RowDecoder): Statement<any> {
   if (params !== undefined && !Array.isArray(params)) throw new TypeError("A statement's parameters are an array, one value per placeholder");
-  return { text, params: params === undefined ? [] : params.map(encode), decode: rows.decode, learn: rows.learn, direct: rows.direct, signal };
+  return { text, params: params === undefined ? [] : params.map(encode), decode: rows.decode, learn: rows.learn, direct: rows.direct, cancel };
 }
 
 /** What `query` and `watch` take, as a statement: a string with an array, or a Standard Query with its input. */
 function statementOf(q: unknown, input: unknown, signal: AbortSignal | undefined, rows: RowDecoder): Statement<any> {
-  return typeof q === "string" ? fromText(q, input, signal, rows) : fromStandard(q, input, signal);
+  const cancel = signal ? { signal } : undefined;
+  return typeof q === "string" ? fromText(q, input, cancel, rows) : fromStandard(q, input, cancel);
 }
 
 /** What a query's members give for decoding each value once, kept per query; none where two columns share a name, which rows keyed by name cannot hold. */
@@ -188,11 +189,11 @@ function typedOf<T>(q: StandardQueryV1.Query): { typed?: NonNullable<Statement<T
  * that failed. The next result with that type looks it up again.
  */
 function run<T>(h: PgHandle, link: Link, s: Statement<T>, shared: boolean): Promise<T> {
-  const signal = s.signal;
-  if (signal?.aborted) return Promise.reject(signal.reason);
+  const cancel = s.cancel;
+  if (cancel?.signal.aborted) return Promise.reject(cancel.signal.reason);
   const typed = s.typed;
   if (typed && link.decodes)
-    return executeRows(h, s.text, s.params, shared, (r) => typed.output(sameColumns(r.fields, typed.names) ? r.rows : stale(r.fields, typed.names)), typed.decoders, signal);
+    return executeRows(h, s.text, s.params, shared, (r) => typed.output(sameColumns(r.fields, typed.names) ? r.rows : stale(r.fields, typed.names)), typed.decoders, cancel);
   const direct = s.direct;
   if (direct && link.decodes)
     return executeRows(
@@ -209,9 +210,9 @@ function run<T>(h: PgHandle, link: Link, s: Statement<T>, shared: boolean): Prom
         );
       },
       undefined,
-      signal,
+      cancel,
     );
-  return execute(h, link.text, s.text, s.params, shared, signal, true).then((r) => {
+  return execute(h, link.text, s.text, s.params, shared, cancel, true).then((r) => {
     const learning = s.learn?.(r.fields, h, shared);
     if (!learning) return s.decode(r.rows, r.fields);
     return learning.then(
@@ -219,6 +220,46 @@ function run<T>(h: PgHandle, link: Link, s: Statement<T>, shared: boolean): Prom
       () => s.decode(r.rows, r.fields),
     );
   });
+}
+
+/** How long a connection waits for a cancel request to go out before it goes back to the pool. */
+const CANCEL_WAIT_MS = 5000;
+
+/**
+ * Runs a statement with a signal on a connection of its own. A cancel request names a backend, not a
+ * statement: pipelined, it could stop whatever runs next there, another caller's write among them,
+ * and a statement already on the wire behind a slow one could not be taken back. Here nothing is
+ * behind it, and the connection goes back to the pool only once the request has been answered.
+ */
+async function alone<T>(link: Link, s: Statement<T>): Promise<T> {
+  const cancel = s.cancel!;
+  const { signal } = cancel;
+  if (signal.aborted) throw signal.reason;
+  const refusal = refuse(s.text, true);
+  if (refusal) throw refusal;
+  const h = await new Promise<Awaited<ReturnType<Link["sql"]["reserve"]>>>((resolve, reject) => {
+    const abort = () => reject(signal.reason);
+    signal.addEventListener("abort", abort, { once: true });
+    link.sql.reserve().then(
+      (h) => {
+        signal.removeEventListener("abort", abort);
+        // Aborted while it waited for a connection: it has been told, and the connection was never used.
+        if (signal.aborted) h.release();
+        else resolve(h);
+      },
+      (e) => {
+        signal.removeEventListener("abort", abort);
+        reject(translate(e));
+      },
+    );
+  });
+  try {
+    return await run(h, link, s, false);
+  } finally {
+    const release = () => h.release();
+    if (cancel.request) void Promise.race([cancel.request, new Promise((r) => setTimeout(r, CANCEL_WAIT_MS).unref())]).then(release);
+    else release();
+  }
 }
 
 /** Whether a result's columns are a typed query's, by count and name in order: then each value was read by its own column's decoder. */
@@ -346,7 +387,8 @@ export class Postgres {
   query<Q extends PostgresQuery>(query: Q, ...args: [...StandardQueryV1.InferArgs<Q>, options?: QueryOptions]): Promise<StandardTypedV1.InferOutput<Q>>;
   query(q: unknown, input?: unknown, options?: QueryOptions): Promise<any> {
     try {
-      return run(this.#link.sql, this.#link, statementOf(q, input, options?.signal, this.#rows), true);
+      const s = statementOf(q, input, options?.signal, this.#rows);
+      return s.cancel ? alone(this.#link, s) : run(this.#link.sql, this.#link, s, true);
     } catch (e) {
       // A value that cannot be bound rejects the statement, as a server's error would, rather than throwing where it is written.
       return Promise.reject(e);

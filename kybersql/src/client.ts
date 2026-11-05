@@ -86,7 +86,7 @@ const UNKNOWN = 705;
  * there is refused before it is sent, whatever the pool's size, since the statements behind it on
  * that connection would run inside it.
  */
-export function execute(h: PgHandle, text: boolean, statement: string, params: readonly (string | null)[], shared = false, signal?: AbortSignal, named = false): Promise<Result> {
+export function execute(h: PgHandle, text: boolean, statement: string, params: readonly (string | null)[], shared = false, cancel?: Cancel, named = false): Promise<Result> {
   const refusal = refuse(statement, shared);
   if (refusal) return Promise.reject(refusal);
   const args = new Array<unknown>(params.length);
@@ -99,8 +99,8 @@ export function execute(h: PgHandle, text: boolean, statement: string, params: r
     return Promise.reject(translate(e));
   }
   // postgres.js's query is a Promise subclass, which `await` would resolve through one more job: then() is one hop.
-  const failed = signal ? cancelled(q, signal) : rethrow;
-  return q.then(text ? textResult : rawResult, named ? (e) => (runsAgain(h, q, e, statement) ? (signal?.aborted ? Promise.reject(signal.reason) : execute(h, text, statement, params, shared, signal)) : failed(e)) : failed);
+  const failed = cancel ? cancelled(q, cancel) : rethrow;
+  return q.then(text ? textResult : rawResult, named ? (e) => (runsAgain(h, q, e, statement) ? (cancel?.signal.aborted ? Promise.reject(cancel.signal.reason) : execute(h, text, statement, params, shared, cancel)) : failed(e)) : failed);
 }
 
 /**
@@ -110,7 +110,7 @@ export function execute(h: PgHandle, text: boolean, statement: string, params: r
  * the last wins. A column of a type the database created is its text, for the caller to decode.
  * Given `typed`, each column of that name is read by its decoder instead, and any other is its text.
  */
-export function executeRows<T>(h: PgHandle, statement: string, params: readonly (string | null)[], shared: boolean, done: (r: Rows) => T | PromiseLike<T>, typed?: Typed, signal?: AbortSignal, named = true): Promise<T> {
+export function executeRows<T>(h: PgHandle, statement: string, params: readonly (string | null)[], shared: boolean, done: (r: Rows) => T | PromiseLike<T>, typed?: Typed, cancel?: Cancel, named = true): Promise<T> {
   const refusal = refuse(statement, shared);
   if (refusal) return Promise.reject(refusal);
   const args = new Array<unknown>(params.length);
@@ -122,10 +122,10 @@ export function executeRows<T>(h: PgHandle, statement: string, params: readonly 
     return Promise.reject(translate(e));
   }
   // `done` takes the rows in the same job that reads them: one hop fewer than a then() of its own.
-  const failed = signal ? cancelled(q, signal) : rethrow;
+  const failed = cancel ? cancelled(q, cancel) : rethrow;
   return q.then(
     (r) => done(objectResult(r)),
-    named ? (e) => (runsAgain(h, q, e, statement) ? (signal?.aborted ? Promise.reject(signal.reason) : executeRows(h, statement, params, shared, done, typed, signal, false)) : failed(e)) : failed,
+    named ? (e) => (runsAgain(h, q, e, statement) ? (cancel?.signal.aborted ? Promise.reject(cancel.signal.reason) : executeRows(h, statement, params, shared, done, typed, cancel, false)) : failed(e)) : failed,
   );
 }
 
@@ -160,13 +160,22 @@ function runsAgain(h: PgHandle, q: PgQuery, e: unknown, statement: string): bool
   return true;
 }
 
+/** A statement's signal, and the cancel request its abort sent, which the connection's next statement must not meet. */
+export interface Cancel {
+  readonly signal: AbortSignal;
+  request?: Promise<void>;
+}
+
 /**
- * Cancels a query when `signal` aborts: on its way, it is never sent; running, the server is asked
- * to stop it. Returns what its rejection goes through: the signal's reason in place of the error
- * cancelling it gives, so that the caller sees what it asked for, once the statement has stopped.
+ * Cancels a query when its signal aborts: on its way, it is never sent; running, the server is asked
+ * to stop it. A cancel request names a backend, not a statement, so whoever sends one must hold the
+ * connection for it alone (`Postgres.query` does; in a transaction the statements are the caller's).
+ * Returns what its rejection goes through: the signal's reason in place of the error cancelling it
+ * gives, so that the caller sees what it asked for, once the statement has stopped.
  */
-function cancelled(q: PgQuery, signal: AbortSignal): (e: unknown) => never {
-  const abort = () => void q.cancel().catch(() => {});
+function cancelled(q: PgQuery, cancel: Cancel): (e: unknown) => never {
+  const { signal } = cancel;
+  const abort = () => void (cancel.request = q.cancel().catch(() => {}));
   signal.addEventListener("abort", abort, { once: true });
   const done = () => signal.removeEventListener("abort", abort);
   q.then(done, done);
@@ -389,7 +398,7 @@ const TYPES = {
 };
 
 /** Why a statement is refused before it is sent, if it is: COPY FROM STDIN, or a BEGIN on the shared pool. */
-function refuse(statement: string, shared: boolean): Error | undefined {
+export function refuse(statement: string, shared: boolean): Error | undefined {
   if (!LEADING.test(statement)) return undefined;
   if (COPY_IN.test(statement) && STDIN.test(statement)) return new TypeError(COPY_REFUSED);
   if (shared && BEGINS.test(statement))
