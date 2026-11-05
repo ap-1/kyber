@@ -379,13 +379,17 @@ export class Postgres {
   readonly #link: Link;
   readonly #rows: RowDecoder;
   readonly #manager: LiveManager;
+  /** The server live queries go to, when not this client's own. */
+  readonly #elsewhere: Link | undefined;
 
   /** A URL, or options, or both, the options winning; libpq's environment variables fill in what neither names. Connects at the first statement. */
   constructor(url?: string | Options, options: Options = {}) {
     if (typeof url === "object") [url, options] = [undefined, url];
     this.#link = connect(resolve(url, options), Math.max(1, options.max ?? 10));
     this.#rows = rowDecoder(new Types(), this.#link.text);
-    this.#manager = new LiveManager(this.#link);
+    const { host: _host, port: _port, database: _database, ...credentials } = options;
+    this.#elsewhere = options.live ? connect(resolve(options.live, credentials), Math.max(1, options.max ?? 10)) : undefined;
+    this.#manager = new LiveManager(this.#link, this.#elsewhere);
   }
 
   /** A statement as text, with `$1`, `$2` placeholders and its row typed by hand: every row the statement returned. */
@@ -468,6 +472,7 @@ export class Postgres {
   /** Closes every connection, the live queries' included, once what was sent is answered. */
   async end(): Promise<void> {
     await this.#manager.end();
+    await this.#elsewhere?.end();
     await this.#link.end();
   }
 }

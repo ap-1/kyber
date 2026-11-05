@@ -990,9 +990,13 @@ kyber_capture_end(StringInfo readset, StringInfo json)
 		Snapshot	snap = GetActiveSnapshot();
 		int			i;
 
+		/* A standby's snapshot keeps every xid in progress among its subtransactions'. */
+		int			nxip = snap->takenDuringRecovery ? snap->subxcnt : snap->xcnt;
+		TransactionId *xip = snap->takenDuringRecovery ? snap->subxip : snap->xip;
+
 		appendStringInfo(readset, "S %u %u ", snap->xmin, snap->xmax);
-		for (i = 0; i < snap->xcnt; i++)
-			appendStringInfo(readset, i ? ",%u" : "%u", snap->xip[i]);
+		for (i = 0; i < nxip; i++)
+			appendStringInfo(readset, i ? ",%u" : "%u", xip[i]);
 		appendStringInfoChar(readset, '\n');
 	}
 	foreach(lc, cap_depends)

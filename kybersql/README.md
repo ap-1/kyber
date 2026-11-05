@@ -107,6 +107,16 @@ await db.watch(listTodos, { owner }, { as: { role: "authenticated", settings: { 
 
 A live query refuses what no commit can report, with the reason: the clock (`now()`, `CURRENT_TIMESTAMP`), `random()`, sequences, system catalogs, unlogged and temporary tables, materialized views, foreign tables.
 
+### On a standby
+
+From Postgres 16, live queries can run on a physical standby, with kyber preloaded there and not on the primary:
+
+```ts
+const db = new Postgres(primaryUrl, { live: standbyUrl });
+```
+
+Every other statement stays on the primary. `sync()` and `awaitTxId()` take their position from the primary, then wait for the standby to get there, so a standby that falls behind makes them wait, and time out, while the result stays one Postgres returned. A restart, a promotion or a lost slot on the standby makes each live query subscribe again, delivered as a resync, not an error ([../docs/design.md](../docs/design.md#on-a-standby)).
+
 ## Tests
 
 ```sh

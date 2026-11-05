@@ -56,6 +56,12 @@ export interface Options {
   connectTimeoutMs?: number;
   onnotice?: (notice: Record<string, string>) => void;
   /**
+   * A URL to run live queries on, a physical standby with kyber preloaded: every other statement
+   * stays on this client's connection, and `sync()` and `awaitTxId()` take their position from it,
+   * then wait for the standby to get there. Live queries run where the client connects by default.
+   */
+  live?: string;
+  /**
    * `false` sends every statement unnamed, planned for its own values and cached nowhere: for a
    * pooler that hands each transaction another backend, and to rule out a statement failing once in
    * a transaction after a migration changed what it returns. Named and cached per connection by default.

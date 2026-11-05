@@ -1,0 +1,261 @@
+// Delivery inside the server, in shared memory: what bounds it, and what a client at the bound sees.
+// The defaults hold: kyber.delivery_memory is 64 MB, so a channel holds 16 MB.
+import assert from "node:assert/strict";
+import { after, afterEach, before, describe, test } from "node:test";
+import { Postgres } from "../src/index.ts";
+import { faults } from "../src/live.ts";
+import { liveSkip, Reader } from "./helpers.ts";
+
+const url = process.env.KYBER_TEST_PG;
+const skip = await liveSkip(url);
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const KB100 = 100_000;
+
+describe("delivery in shared memory", { skip }, () => {
+  const db = url ? Object.assign(new URL(url), { pathname: "/kyber_test_delivery" }).href : "";
+  const admin = new Postgres(url!, { max: 1 });
+  const sql = new Postgres(db, { max: 8 });
+  type State = { queries: number; subscriptions: number; reruns: number; epoch: number; undelivered_bytes: number; evictions: number };
+  const server = async () => JSON.parse(((await sql.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s) as State;
+  const drop = async () => {
+    await admin.query("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_delivery' and backend_type = 'kyber worker'");
+    for (let i = 0; i < 100 && (await admin.query("select 1 from pg_replication_slots where database = 'kyber_test_delivery' and active")).length > 0; i++) await sleep(50);
+    await admin.query("drop database if exists kyber_test_delivery with (force)");
+  };
+  /** Rewrites one row with a value 100 KB long, its edit about that long too. */
+  const rewrite = (owner: number, i: number) => sql.query("update things set body = repeat(chr(65 + $2::int % 26), $3) where id = $1", [owner, i, KB100]);
+  const next = (channel: string, after: string, wait: number, epoch: number) =>
+    sql.query<{ seq: string; sub: string; body: string }>("select seq::text, sub::text, body from kyber.next($1, $2, $3, $4)", [channel, after, wait, String(epoch)]);
+  const subscribe = async (channel: string, query: string) => {
+    const [row] = (await sql.query<{ id: string; epoch: string }>("select id::text, epoch::text from kyber.subscribe($1, $2)", [channel, query])) as [{ id: string; epoch: string }];
+    return { id: row.id, epoch: Number(row.epoch) };
+  };
+  const first = async (channel: string, epoch: number, after = "0") => {
+    const deadline = Date.now() + 10_000;
+    for (;;) {
+      const rows = await next(channel, after, 200, epoch);
+      if (rows.length > 0) return rows;
+      if (Date.now() > deadline) throw new Error("no body within 10 s");
+    }
+  };
+
+  before(async () => {
+    await drop();
+    await admin.query("create database kyber_test_delivery");
+    await sql.query("create extension kyber");
+    await sql.query("create table things (id int primary key, body text not null)");
+    await sql.query("insert into things select g, 'start' from generate_series(1, 1000) g");
+    await sql.query("alter table things alter body set storage external");
+  });
+  afterEach(() => {
+    faults.listen = undefined;
+  });
+  after(async () => {
+    try {
+      await sql.end();
+      await drop();
+    } finally {
+      await admin.end();
+    }
+  });
+
+  test("a channel that stops reading is told once past its budget, its memory is freed, and others never notice", { timeout: 120_000 }, async () => {
+    const stalled = "7700000001";
+    const { epoch } = await subscribe(stalled, "select id, body from things where id = 1");
+    await first(stalled, epoch);
+    const healthy = await sql.watch<{ id: number; body: string }>("select id, body from things where id = 2", []);
+    const before = await server();
+
+    // 16 MB at 100 KB an edit: past the channel's budget, while another query keeps being served.
+    let highest = 0;
+    for (let i = 0; i < 200; i++) {
+      await rewrite(1, i);
+      await rewrite(2, i);
+      if (i % 20 === 0) {
+        await healthy.sync();
+        assert.equal(healthy.data[0]!.body[0], String.fromCharCode(65 + (i % 26)));
+        highest = Math.max(highest, (await server()).undelivered_bytes);
+      }
+    }
+    await healthy.sync();
+    const deadline = Date.now() + 60_000;
+    let state = await server();
+    while (state.evictions === before.evictions && Date.now() < deadline) {
+      await sleep(50);
+      state = await server();
+    }
+    assert.equal(state.evictions, before.evictions + 1, "the stalled channel, once");
+    assert.ok(highest <= 17 * 1024 * 1024, `never much past a channel's budget: ${highest}`);
+    assert.ok(state.undelivered_bytes < 1024 * 1024, `its memory came back: ${state.undelivered_bytes}`);
+
+    assert.deepEqual((await next(stalled, "0", 10, epoch)).map((r) => [r.sub, JSON.parse(r.body)]), [["0", { expired: true, epoch }]]);
+    assert.deepEqual(await next(stalled, "0", 10, epoch), [], "told once");
+    while ((await server()).queries > 1 && Date.now() < deadline) await sleep(50);
+    assert.equal((await server()).queries, 1, "its subscription is gone");
+
+    assert.equal(healthy.repairs, 0);
+    await healthy.close();
+  });
+
+  test("a client told it lagged subscribes again and catches up, with a result Postgres returned", { timeout: 120_000 }, async () => {
+    const live = await sql.watch<{ id: number; body: string }>("select id, body from things where id = 3", []);
+    const reader = new Reader(live);
+    await reader.next();
+    const before = await server();
+    let resume!: () => void;
+    const paused = new Promise<void>((r) => (resume = r));
+    faults.listen = () => paused;
+    try {
+      // Its listener may be waiting in kyber.next: that call returns with a first edit, and the next waits here.
+      for (let i = 0; i < 200; i++) await rewrite(3, i);
+      const deadline = Date.now() + 60_000;
+      while ((await server()).evictions === before.evictions && Date.now() < deadline) await sleep(50);
+      assert.ok((await server()).evictions > before.evictions, "the channel that stopped reading lost its lease");
+    } finally {
+      resume();
+    }
+    await live.sync({ timeout: 20_000 });
+    const [fresh] = (await sql.query<{ id: number; body: string }>("select id, body from things where id = 3")) as [{ id: number; body: string }];
+    assert.equal(live.data[0]!.body, fresh.body);
+    const batches = reader.drain();
+    assert.ok(batches.some((b) => b.resynced), "delivered as a resync");
+    assert.equal(live.repairs, 0, "nothing was wrong with the stream");
+    await live.close();
+  });
+
+  test("first results larger than a channel holds arrive at the client's pace, and evict nobody", { timeout: 120_000 }, async () => {
+    const before = await server();
+    // 300 queries of 100 KB: 30 MB of first results, twice a channel's budget.
+    const lives = await Promise.all(
+      Array.from({ length: 300 }, (_, i) => sql.watch<{ n: number; body: string }>(`select ${i} as n, repeat('x', ${KB100}) as body from things where id = ${100 + i}`, [])),
+    );
+    lives.forEach((l, i) => assert.equal(l.data[0]!.n, i));
+    assert.equal((await server()).evictions, before.evictions);
+    assert.ok(lives.every((l) => l.repairs === 0));
+    await Promise.all(lives.map((l) => l.close()));
+  });
+
+  test("a first result going to many new subscribers of one query is stored once", { timeout: 120_000 }, async () => {
+    // Five times shared memory's size, were each given its own copy.
+    const channels = Array.from({ length: 40 }, (_, i) => String(7700001000 + i));
+    const query = `select repeat('y', ${8 * 1024 * 1024}) as body, id from things where id = 9`;
+    const before = await server();
+    const made = await Promise.all(channels.map((c) => subscribe(c, query)));
+    const deadline = Date.now() + 20_000;
+    let state = await server();
+    while (state.undelivered_bytes < 8 * 1024 * 1024 && Date.now() < deadline) {
+      await sleep(25);
+      state = await server();
+    }
+    await sleep(200);
+    state = await server();
+    assert.ok(state.undelivered_bytes < 9 * 1024 * 1024, `one copy: ${state.undelivered_bytes} bytes`);
+    assert.equal(state.reruns - before.reruns, 1, "and one run");
+    assert.equal(state.evictions, before.evictions);
+    for (const [i, c] of channels.entries()) {
+      const rows = await first(c, made[i]!.epoch);
+      assert.equal((JSON.parse(rows[0]!.body).rows as string[][])[0]![0]!.length, 8 * 1024 * 1024);
+      await next(c, rows[0]!.seq, 0, made[i]!.epoch);
+      await sql.query("select kyber.unsubscribe($1)", [made[i]!.id]);
+    }
+    await sleep(100);
+    assert.ok((await server()).undelivered_bytes < 1024 * 1024, "the last to read it frees it");
+  });
+
+  test("a result larger than a channel's budget still arrives, and one larger than shared memory is refused with the reason", { timeout: 120_000 }, async () => {
+    const big = await sql.watch<{ body: string }>(`select repeat('x', ${20 * 1024 * 1024}) as body from things where id = 5`, []);
+    assert.equal(big.data[0]!.body.length, 20 * 1024 * 1024);
+    await big.close();
+    await assert.rejects(async () => await sql.watch(`select repeat('x', ${70 * 1024 * 1024}) as body from things where id = 5`), /kyber\.delivery_memory/);
+    // The worker went on.
+    const after = await sql.watch<{ id: number }>("select id from things where id = 5", []);
+    assert.deepEqual(after.data, [{ id: 5 }]);
+    await after.close();
+  });
+
+  test("a subscription follows its transaction: rolled back it never was, and its first result shows what the commit wrote", async () => {
+    const channel = "7700000002";
+    const rollback = new Error("rolled back");
+    await assert.rejects(
+      sql.transaction(async (tx) => {
+        await tx.query("select * from kyber.subscribe($1, 'select 1 as rolled_back')", [channel]);
+        throw rollback;
+      }),
+      (e) => e === rollback,
+    );
+    await sql.transaction(async (tx) => {
+      await tx.query("savepoint s");
+      await tx.query("select * from kyber.subscribe($1, 'select 2 as to_savepoint')", [channel]);
+      await tx.query("rollback to s");
+      await tx.query("update things set body = 'in the transaction' where id = 6");
+      await tx.query("select * from kyber.subscribe($1, 'select body from things where id = 6')", [channel]);
+    });
+    const epoch = (await server()).epoch;
+    const rows = await first(channel, epoch);
+    assert.equal(rows.length, 1, "one subscription was made");
+    assert.deepEqual(JSON.parse(rows[0]!.body).rows, [["in the transaction"]]);
+    assert.deepEqual(await next(channel, rows[0]!.seq, 100, epoch), []);
+  });
+
+  test("a request made while the worker is in a slow batch is answered, and one that fails says why on the channel", { timeout: 60_000 }, async () => {
+    const channel = "7700000003";
+    const slow = await subscribe(channel, "select count(*) from generate_series(1, 5000000) g, things where id = 7");
+    const good = await subscribe(channel, "select id from things where id = 8");
+    const bad = await subscribe(channel, "select from nowhere_at_all");
+    const clock = await subscribe(channel, "select now()");
+    const seen = new Map<string, Record<string, unknown>>();
+    let after = "0";
+    const deadline = Date.now() + 20_000;
+    while (seen.size < 4 && Date.now() < deadline) {
+      for (const r of await next(channel, after, 200, slow.epoch)) {
+        seen.set(r.sub, JSON.parse(r.body));
+        after = r.seq;
+      }
+    }
+    assert.deepEqual(seen.get(good.id)!.rows, [["8"]]);
+    assert.match(seen.get(bad.id)!.error as string, /nowhere_at_all/);
+    assert.equal(seen.get(bad.id)!.code, "42P01");
+    assert.match(seen.get(clock.id)!.error as string, /now/);
+    assert.ok(seen.get(slow.id)!.rows);
+    await sql.query("select kyber.unsubscribe($1)", [slow.id]);
+    await sql.query("select kyber.unsubscribe($1)", [good.id]);
+  });
+
+  test("a role reads only its own channel, and its own use of the number has no bearing on another's", async () => {
+    await sql.query("do $$ begin if not exists (select from pg_roles where rolname = 'kyber_delivery_other') then create role kyber_delivery_other; end if; end $$");
+    await sql.query("grant usage on schema kyber to kyber_delivery_other");
+    const channel = "7700000004";
+    const mine = await subscribe(channel, "select 41 as answer");
+    const rows = await first(channel, mine.epoch);
+    await sql.transaction(async (tx) => {
+      await tx.query("set local role kyber_delivery_other");
+      const theirs = await tx.query<{ sub: string; body: string }>("select sub::text, body from kyber.next($1, 0, 10, $2)", [channel, String(mine.epoch)]);
+      assert.ok(theirs.every((r) => r.sub === "0"), "another role reads none of its bodies");
+      await tx.query("select from kyber.next($1, $2, 10, $3)", [channel, rows[0]!.seq, String(mine.epoch)]);
+    });
+    assert.deepEqual((await next(channel, "0", 10, mine.epoch)).map((r) => r.seq), [rows[0]!.seq], "nor acknowledges them");
+    await sql.query("select kyber.unsubscribe($1)", [mine.id]);
+  });
+
+  test("a subscription runs only as a role the caller could SET ROLE to, one that exists, and a live query cannot call kyber's functions", async () => {
+    const [{ v }] = (await sql.query<{ v: number }>("select current_setting('server_version_num')::int as v")) as [{ v: number }];
+    await sql.query("do $$ begin if not exists (select from pg_roles where rolname = 'kyber_delivery_member') then create role kyber_delivery_member; end if; if not exists (select from pg_roles where rolname = 'kyber_delivery_secret') then create role kyber_delivery_secret; end if; end $$");
+    await sql.query("grant usage on schema kyber to kyber_delivery_member");
+    await assert.rejects(async () => await sql.query("select * from kyber.subscribe(7700000005, 'select 1', null, null, 99999::oid::regrole)"), /role with OID 99999 does not exist/);
+    if (v >= 160000) {
+      await sql.query("grant kyber_delivery_secret to kyber_delivery_member with set false, inherit false");
+      await assert.rejects(
+        sql.transaction(async (tx) => {
+          await tx.query("set local role kyber_delivery_member");
+          await tx.query("select * from kyber.subscribe(7700000005, 'select 1', null, null, 'kyber_delivery_secret')");
+        }),
+        /permission to subscribe as role/,
+      );
+    }
+    const channel = "7700000006";
+    const { id, epoch } = await subscribe(channel, "select * from kyber.next(1, 0, 2147483647, 0)");
+    const rows = await first(channel, epoch);
+    assert.equal(rows[0]!.sub, id);
+    assert.match(JSON.parse(rows[0]!.body).error, /cannot call kyber's own functions/);
+  });
+});
