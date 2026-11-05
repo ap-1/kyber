@@ -50,7 +50,7 @@ From Postgres 16, live queries can run on a physical standby instead of the prim
 | `kyber.unsubscribe(id)` | Ends a subscription |
 | `kyber.position() → pg_lsn` | A WAL position past the commit of every transaction visible now, flushed: a live query has caught up once the worker passes it |
 | `kyber.log_standby_snapshot() → pg_lsn` | On a primary: logs its running transactions, which a logical slot being made on a standby waits for; `pg_log_standby_snapshot()` for any role |
-| `kyber.server() → text` | Whether the extension is preloaded here, and its worker for this database: its pid, epoch, queries, subscriptions, reruns so far and how far it has processed, what waits in shared memory (`undelivered_bytes`, `evictions`), whether it runs on a standby and is enabled here (`standby`, `enabled`), and the reruns a recovery conflict cancelled (`conflicts`) |
+| `kyber.server() → text` | Whether the extension is preloaded here, and its worker for this database: its pid, epoch, queries, subscriptions, reruns so far, the read sets its changes were checked against one by one (`checks`) and how far it has processed, what waits in shared memory (`undelivered_bytes`, `evictions`), whether it runs on a standby and is enabled here (`standby`, `enabled`), the reruns a recovery conflict cancelled (`conflicts`), and the queries whose last run read a table whole, so that every write to it reruns them: their count (`coarse`) and the commonest statements (`coarse_queries`, each with its tables and how many queries run it) |
 | `kyber.version() → text` | The extension's version |
 
 The read set's text is documented in `src/kyber.h`; how it is used in [../docs/design.md](../docs/design.md).

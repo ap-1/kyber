@@ -529,14 +529,16 @@ export class LiveManager {
     const deadline = Date.now() + timeout;
     const target = parseLsn((await this.#query("select kyber.position()::text")).rows[0]![0]!);
     const server = await this.#start();
+    let reached = false;
     for (;;) {
       if (sub.error !== undefined) throw sub.error;
       if (sub.closed) throw new LiveError("The live query closed before it caught up");
       const left = deadline - Date.now();
       const current = sub.started && !sub.resync;
-      if (current && server.processed >= target) return;
+      if (current && reached) return;
       if (left <= 0) throw new LiveError(`The live query did not catch up within ${timeout} ms`);
-      if (current) await server.wait(target, Math.min(left, 5000));
+      // The worker is asked every time, though it may have said it passed the target: it knows of a catalog change only from a queue of messages, sent after the commit it decoded.
+      if (current) reached = await server.wait(target, Math.min(left, 5000));
       else await this.#progress(Math.min(left, 50));
     }
   }
@@ -730,7 +732,6 @@ class Server {
   #listening: Promise<void> | undefined;
   #conn: PgClient | undefined;
   #stopped = false;
-  #processed = 0n;
   /** The results being applied, in the order they were read. */
   #applying: Promise<void> = Promise.resolve();
   /** The kyber.subscribe calls whose reply has not been read yet. */
@@ -757,16 +758,12 @@ class Server {
     this.#wake = wake;
   }
 
-  /** How far the worker had gotten when this client last asked: every result before it is applied. */
-  get processed(): bigint {
-    return this.#processed;
-  }
-
   /**
    * Waits in kyber.next, on a connection of the pool's, until the worker passes `target` or `ms`
    * pass, applying the results it returns. The listener may read the same rows; each is applied once.
+   * Returns whether it passed.
    */
-  async wait(target: bigint, ms: number): Promise<void> {
+  async wait(target: bigint, ms: number): Promise<boolean> {
     const h = await this.#link.sql.reserve();
     try {
       const r = await execute(h, this.#link.text, "select seq::text, sub::text, body from kyber.next($1, $2, $3, $4, $5::pg_lsn)", [
@@ -776,11 +773,15 @@ class Server {
         this.#epoch,
         formatLsn(target),
       ]);
-      await this.#apply(r.rows as [string, string, string][], h);
+      const rows = r.rows as [string, string, string][];
+      await this.#apply(rows, h);
+      const last = rows[rows.length - 1];
+      return last !== undefined && last[1] === "-1" && parseLsn((JSON.parse(last[2]) as { processed: string }).processed) >= target;
     } catch (e) {
       // Recovery cancelled the wait, or the server restarted: the caller looks again, within its own deadline.
       if (!transient(e)) throw e;
       await new Promise((r) => setTimeout(r, 50).unref());
+      return false;
     } finally {
       h.release();
     }
@@ -817,11 +818,7 @@ class Server {
         }
       }
       for (const [seq, id, original] of bodies) {
-        if (id === "-1") {
-          const at = parseLsn((original as { processed: string }).processed);
-          if (at > this.#processed) this.#processed = at;
-          continue;
-        }
+        if (id === "-1") continue;
         if (id !== "0" && BigInt(seq) <= BigInt(this.#after)) continue;
         // The tests' faults: a body lost or altered on its way.
         const body = id !== "0" && faults.body ? faults.body(Number(id), original) : original;
@@ -909,7 +906,6 @@ class Server {
     this.#epoch = epoch;
     this.#heard = false;
     this.#after = "0";
-    this.#processed = 0n;
     this.#byId.clear();
     this.#ids.clear();
     for (const sub of again) {
@@ -930,7 +926,6 @@ class Server {
     const held = [...this.#ids];
     this.#byId.clear();
     this.#ids.clear();
-    this.#processed = 0n;
     for (const [sub, id] of held) {
       sub.resync = true;
       void execute(this.#link.sql, this.#link.text, "select kyber.unsubscribe($1)", [id])

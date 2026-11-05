@@ -51,17 +51,21 @@ extern int kyber_rerun_lock_timeout;
 extern int kyber_rerun_max_share;
 
 /* observer.c */
+extern bool kyber_capture_in_server;
 extern void kyber_observer_init(void);
 extern void kyber_capture_begin(void);
 extern void kyber_capture_end(StringInfo readset, StringInfo json);
 extern void kyber_capture_reset(void);
 extern bool kyber_capture_refused(void);
 extern char *kyber_capture_refusal(void);
+extern void kyber_capture_watches(void (*add) (int cacheid, uint32 hash));
+extern char *kyber_capture_coarse(MemoryContext cxt);
 
 /* decoder.c, for the worker */
 struct LogicalDecodingContext;
 extern void kyber_decoder_set(struct LogicalDecodingContext *ctx, int64 id, const char *readset, Size size);
 extern void kyber_decoder_drop(struct LogicalDecodingContext *ctx, int64 id);
+extern uint64 kyber_decoder_checks(struct LogicalDecodingContext *ctx);
 
 /* worker.c */
 extern void kyber_worker_init(void);

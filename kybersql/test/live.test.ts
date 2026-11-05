@@ -269,6 +269,8 @@ describe("live queries", { skip }, () => {
       [`select id from ${t}_todos where current_date > '2020-01-01'`, /CURRENT_DATE/],
       [`select count(*) from pg_class`, /system catalog/],
       [`select last_value from ${t}_seq`, /sequence/],
+      [`select id from ${t}_todos where has_table_privilege(current_user, '${t}_other', 'select')`, /has_table_privilege/],
+      [`select id, to_regclass('${t}_other') is null as gone from ${t}_todos`, /to_regclass/],
     ] as const) {
       await assert.rejects(sql.watch(text), (e) => e instanceof LiveError && reason.test(e.message) && !e.message.trimStart().startsWith("{"), text);
     }
@@ -551,6 +553,27 @@ describe("one rerun per shared query", { skip }, () => {
     await live.sync();
     assert.deepEqual(live.data.map((r) => r.id), [...ids, 5, 6]);
     await live.close();
+  });
+
+  test("a query's client_encoding changes nothing, and cannot end the worker for everyone", async () => {
+    await sql.query("create index on messages (body)");
+    const live = await sql.watch<{ id: number }>("select id from messages where body = 'é' order by id", [], { as: { settings: { client_encoding: "LATIN1" } } });
+    await live.sync();
+    const { worker } = (await server()) as unknown as { worker: number };
+    await sql.query("insert into messages values (9000, 90, 'é')");
+    await live.sync();
+    assert.deepEqual(live.data, [{ id: 9000 }]);
+    assert.equal(((await server()) as unknown as { worker: number }).worker, worker);
+    await live.close();
+    // Nor can a function's own SET clause, around the scan the observer records.
+    await sql.query("create function latin(text) returns setof messages language sql stable set client_encoding = 'LATIN1' as $$ select * from messages where body = $1 $$");
+    const inside = await sql.watch<{ id: number }>("select id from latin('ü') order by id");
+    await inside.sync();
+    await sql.query("insert into messages values (9001, 90, 'ü')");
+    await inside.sync();
+    assert.deepEqual(inside.data, [{ id: 9001 }]);
+    assert.equal(((await server()) as unknown as { worker: number }).worker, worker);
+    await inside.close();
   });
 
   test("kyber.subscribe and kyber.next refuse a missing argument", async () => {

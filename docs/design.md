@@ -126,9 +126,33 @@ A row in a range that no scan returned failed the scan's other conditions, so ch
 
 DDL changes results without changing rows: a partition attached with rows in it, a column added with a default, a view replaced, a column retyped. The observer records every relation each plan depends on (`relationOids`: partitioned parents and views included). The plugin learns of DDL through the relation cache invalidations that decoding replays with the DDL's transaction, and reaches every query that depends on the relation. A term or key whose column changed type since the capture counts as a match rather than being compared.
 
+Some catalogs change results with no relation's invalidation to say so: a function's body, a role's memberships and attributes, a schema's grants, an operator or cast a fresh parse would choose, an enum's labels, a text search configuration. No read set can say which of these a query reached, since a PL/pgSQL body calls functions no plan names, so a message on one of them makes every query run again, on new plans: the plan cache knows only the functions a plan names, nothing of an immutable function folded into it, and, on Postgres 18.6 and earlier, nothing of a role's `BYPASSRLS`. A role changing also ends a subscription whose subscriber could no longer subscribe as the query's role.
+
+These are read from the queue of invalidation messages, on each pass of the worker, not from decoding. A backend sends them after its commit is visible and before it reports the commit, so a run after one shows the change; a commit record can come before visibility, and a role changed from another database is not in this database's decoding at all. An idle worker looks every 100 ms. Decoding can pass a commit before its message is sent, so the position alone does not cover `sync()`: a client asking `kyber.next` for a position takes a number, and is answered only once the worker has read the queue after that number and rerun every query that sweep queued. By then its message is in the queue, since the client saw the commit first. Catalogs that other sessions write all the time are compared instead of swept on: `pg_type` and `pg_class` messages count only for a domain a plan coerces to or a parameter has, and a relation's name in a schema before its own on the search path, so `CREATE TEMP TABLE` costs nothing.
+
+Measured with 10,000 live queries on Postgres 18 (each kind of DDL for 8 s, alternating with a build without this, load 40 to 53): temporary tables at 50 a second, tables created and dropped, and `ANALYZE` rerun nothing and cost under 0.1 s of worker CPU, but for one sweep the first time a connection slot makes its temporary schema, so at most one per `max_connections` over a database's life. A sweep costs about 0.09 s: an unrelated function replaced once a second takes 6 to 8 percent of a core, and ten times a second 45 percent. Queries already waiting are not queued twice, so a transaction of function changes is one sweep and a burst of them never queues more than the queries there are.
+
+What this does not track: `ALTER ROLE … SET`, `ALTER DATABASE … SET` and a reloaded `postgresql.conf`, which the worker reads only when it starts, so a first run and a rerun agree until it restarts; and a new table taking a name on the search path that a function's body resolved, a plan PL/pgSQL keeps. In the client, where no worker takes in the queue, only the relations' invalidations reach a query.
+
 ## Matching at scale
 
-The plugin keeps every registered read set in an index by relation, updated as each is registered and dropped. A read set keyed by row, whose every range has an equality on a column of `bool`, `int2`, `int4`, `int8`, `oid`, `date`, `timestamp`, `timestamptz` or `uuid` (`room = $1`, `owner_id = $1`), is also put in two indexes: by the value of that equality, and by each row key its scans returned. A change looks up its new row's values and its row key there, and checks only those read sets and the relation's others (whole-table scans, ranges without such an equality, `text` keys, `REPLICA IDENTITY FULL`) one by one. Each candidate is still checked whole, so a hash that collides costs a check, never a miss; a change the indexes cannot place (a column retyped since the capture, an unchanged TOASTed value, a key that cannot be made) is checked against every read set on the relation. These types' binary forms are equal exactly when their values are, and no session setting changes them, which is why `text` is not among them: its binary form follows the client's encoding.
+The plugin keeps every registered read set in an index by relation, updated as each is registered and dropped. A read set keyed by row, each of whose ranges has an equality on a column whose equality is equality of bytes (`room = $1`, `tenant = 1 and owner = $1`), is also put in two indexes: by the values of all those equalities together, and by each row key its scans returned. A change looks up its new row's values and its row key there, and checks only those read sets and the relation's others (whole-table scans, ranges without such an equality, `REPLICA IDENTITY FULL`) one by one. Each candidate is still checked whole by its own operators, so a hash that collides costs a check, never a miss; a change the indexes cannot place (a column retyped since the capture, an unchanged TOASTed value, a key that cannot be made) is checked against every read set on the relation.
+
+A value taken for a non-match would be a missed update, so the index takes a type only where equal values have equal bytes:
+
+| Column | Indexed | Why |
+| --- | --- | --- |
+| `bool`, `int2`, `int4`, `int8`, `oid`, `date`, `timestamp`, `timestamptz`, `uuid` | Yes | One representation per value |
+| `text`, `varchar`, under a deterministic collation | Yes | Their equality compares bytes; a compressed or TOASTed value is hashed as its bytes |
+| `bytea` | Yes | Its equality compares bytes |
+| `text`, `varchar`, under a nondeterministic collation | No | `'a' = 'A'` |
+| `citext` | No | `'a' = 'A'`, and no built-in type promises anything of an extension's |
+| `char(n)`, `bpchar` | No | `'a' = 'a  '` |
+| `numeric` | No | `1.0 = 1.00` |
+| `interval`, `float4`, `float8` | No | `'1 day' = '24 hours'`, `0 = -0` |
+| A domain, an enum, `name`, and any other type | No | Not checked; they stay on the scan list |
+
+A term dropped from the hash only makes a bucket larger, so a range with one equality on such a type and one on an indexed type is placed by the second. `= ANY` is not an equality here. Inside the server text terms are in the server's encoding: the worker sets `client_encoding` to it, and the observer writes values in it whatever a function's `SET` clause says. In the client a text value follows the client's encoding, so text stays on the scan list there.
 
 Measured on Postgres 18 (`kybersql/bench/scale.ts`), N live queries on the rows of one owner each, 300 single-row updates:
 
@@ -137,6 +161,20 @@ Measured on Postgres 18 (`kybersql/bench/scale.ts`), N live queries on the rows 
 | 100 | 0.2 ms | 0.5 ms (2.7 ms) | 0.2 s |
 | 1,000 | 0.2 ms | 0.5 ms (1.3 ms) | 0.1 s |
 | 10,000 | 0.8 ms | 0.8 ms (1.3 ms) | 1.0 s |
+
+Worker CPU per write that reaches none of 10,000 live queries, on Postgres 18, a build before these keys and one with them alternating, 4 rounds of 10 s at 100 writes a second, load 38 to 117 (`kyber.server()`'s `checks` counts the read sets checked, which is exact where CPU is noisy):
+
+| Read set | Before | With every equality hashed, and text |
+| --- | --- | --- |
+| `owner = $1`, `int4` | 0.040 to 0.042 ms | 0.040 to 0.043 ms |
+| `owner = $1`, `text` | 3.0 to 3.9 ms | 0.040 to 0.051 ms |
+| `owner = $1`, `varchar` | 2.6 to 3.6 ms | 0.042 to 0.051 ms |
+| `tenant = 1 and owner = $1`, `int4`, index on both, one tenant | 5.0 to 5.5 ms | 0.039 to 0.051 ms |
+| `tenant = 1 and owner = $1`, `text` owner, one tenant | 5.8 to 6.7 ms | 0.041 to 0.050 ms |
+
+Precision follows the plan, so a plan change can move a query from row-level to table-level with no sign in its result. A query that loses it is never refused, but `kyber.server()` says so: `coarse` counts the queries whose last run read a table whole, and `coarse_queries` names the commonest statements, with their tables and how many queries run each, the first 200 bytes of each, as many as fit in 2 kB. The report is made again at most once a second.
+
+Three of the twenty rounds with the new build read 0.16 to 0.18 ms: a table's `ANALYZE` that changes its statistics runs every query on it again, on either build, about 0.09 s of CPU at 10,000 queries. A write that reaches one query reran it once in every shape.
 
 Before the index, the same 10,000 cost 6.7 ms of worker CPU per write and 5.2 s to subscribe: every change was checked against every read set on its table, and every registration rebuilt the index. Before the wakeup below, the median was 12 ms, most of it the worker's wait between looks at the WAL.
 
@@ -149,6 +187,7 @@ Before the index, the same 10,000 cost 6.7 ms of worker CPU per write and 5.2 s 
 A live query that reads something no commit can report ends with a `LiveError` naming it. That covers:
 
 - the clock and other values that change with no write: `now()`, `CURRENT_TIMESTAMP`, `random()`, `nextval()`;
+- catalog reads no message reaches it through: `has_table_privilege()` and the like on an object the query does not read, `to_regclass()` of a table not there yet;
 - system catalogs, unlogged and temporary tables, materialized views and foreign tables;
 - dblink, inside the server: what it reads is another server's, and its connection would reach other subscribers;
 - writes: every run is read-only, so Postgres itself refuses a write anywhere in the query, in a function's body or through `nextval()`, and nothing is written.
@@ -173,6 +212,8 @@ From commit to event, on the same machine: under 1 ms at the median (the commit 
 ## Tested
 
 - `extension/test/`, pg_regress on Postgres 14, 17 and 18, through `kyber.subscribe` and `kyber.next`: what each shape of query returns or is refused for (a bitmap `AND` that stops early on a rerun's generic plan, enum and array keys among them), and which commits reach which queries. That includes a rollback, a date read under another `DateStyle`, a column retyped under a query, in the same transaction as a change to it, and a partition attached under one.
+- `kybersql/test/matcher.test.ts`, against a preloaded server: a write that reaches no query checks no read set, on `text`, `varchar` and compound indexes, and one that reaches a query reruns it. With `KYBER_ORACLE`, a fuzz writes values equal under each column's operator with other bytes (a nondeterministic collation, `citext`, `bpchar`, `numeric`, `interval`, floats, a domain, compressed and TOASTed text, compound indexes) and holds every result equal to a fresh run. A build with `-DKYBER_CHECK_INDEX` also checks, at every change, that the indexes left out no read set the change reaches.
+- `kybersql/test/catalog.test.ts`, against a preloaded server: each of 48 catalog changes with no row written (functions in a statement, a policy, a view and another function's body; operators, casts, enums, domains, text search; schemas and the search path; roles, memberships and the database's owner; grants, policies, views, partitions and columns) leaves the result equal to a fresh run once `sync()` resolves; a subscriber that can no longer subscribe as its role stops getting rows; a role changed from another database arrives with no write and no `sync()`; and DDL nothing depends on reruns nothing.
 - `kybersql/test/`, against a server, on Postgres 14, 17 and 18: the driver on postgres.js, SCRAM and MD5, the client's hardening (`hardening.test.ts`: connect and TLS deadlines, verify-full against an IP address, SCRAM's server proof, channel binding, a NUL in a startup parameter, BEGIN on the shared pool, COPY, `end()`, large values, FATAL errors, several hosts, the types a database creates, named statements across a migration), a live query refused in a database without the extension and on a server that does not preload it, `sync()` and `awaitTxId()` (an asynchronous commit among them), one rerun per shared query, a worker restart, delivery at its limits (`delivery.test.ts`: a channel that stops reading, first results past a channel's share, a result past the area, a request in a transaction, another role's use of a channel), and every live test, row-level security per subscriber among them. Those cover keyed and unkeyed events, writes that change nothing, rollbacks, reads inside a PL/pgSQL function, refusals, a column retyped under a live query, and an oracle that runs four writers at once and checks that every delivered batch's events rebuild its value and that the final value equals a fresh run. Counting the reruns, in a database of their own, they add precision on text and timestamptz ranges, a row moved out of its range, nested-loop probes, `REPLICA IDENTITY FULL`, and tables without a replica identity.
 - `kybersql/test/limits.test.ts`, inside the server: a rerun's timeout, a real `ALTER TABLE` waiting behind a long transaction, a cancel on an idle worker and on a rerun, `pg_stat_activity`, each thing a rerun could leave behind, the query share, and a query that takes no notice of its timeout.
 - `kybersql/test/oracle.test.ts`, with `KYBER_ORACLE=<rounds>`: eight statements live at once (an index range, a date window, a join probed by a nested loop, `EXISTS`, an aggregate, an `ORDER BY … LIMIT` window, a PL/pgSQL function, a count) under four concurrent writers. The writers run transactions with savepoints, some rolled back, followed in every round by single writes, each checked alone, so that a missed change cannot hide behind a later commit. A worker that drops one commit in two fails it.

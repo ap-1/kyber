@@ -50,6 +50,7 @@
 #include "access/xlogrecovery.h"
 #endif
 #include "access/transam.h"
+#include "catalog/pg_database.h"
 #include "catalog/pg_language.h"
 #include "catalog/pg_proc.h"
 #include "catalog/pg_type.h"
@@ -62,6 +63,7 @@
 #include "funcapi.h"
 #include "lib/ilist.h"
 #include "lib/stringinfo.h"
+#include "mb/pg_wchar.h"
 #include "miscadmin.h"
 #include "optimizer/planner.h"
 #include "parser/parse_param.h"
@@ -89,6 +91,7 @@
 #include "storage/proclist.h"
 #include "storage/proc.h"
 #include "storage/shmem.h"
+#include "storage/sinval.h"
 #include "storage/spin.h"
 #include "storage/standby.h"
 #include "tcop/tcopprot.h"
@@ -147,6 +150,10 @@
 #define EXPENSIVE_WAIT_MS 1000
 /* The most copies of a CTE's query a rerun's planner may make; 100 chained CTEs plan in about 20 ms. */
 #define MAX_CTE_COPIES 100
+/* How often kyber.server()'s report of the queries read whole is made again, at most, and its size. */
+#define COARSE_REPORT_MS 1000
+#define COARSE_REPORT_SIZE 2048
+#define COARSE_STATEMENT_BYTES 200
 
 /* Shared memory: a worker per database, and the condition variable its clients wait on. */
 typedef struct KyberDb
@@ -161,11 +168,16 @@ typedef struct KyberDb
 	ConditionVariable cv;		/* a client that waits for a position: the worker got further, or queued results */
 	XLogRecPtr	processed;		/* every commit before it is decoded, and its reruns' results written */
 	XLogRecPtr	sync_wanted;	/* the furthest position a client waits in kyber.next for */
+	uint64		sync_asked;		/* counts the clients that asked for a position */
+	uint64		sync_done;		/* the worker took in the queue of messages after this many asked, and reran what it said */
 	int32		nqueries;
 	int32		nsubs;
 	uint64		reruns;
 	uint64		conflicts;		/* reruns a recovery conflict cancelled, and that ran again */
 	uint64		overran;		/* the key's hash of the query that ended the last worker; 0 for none */
+	uint64		checks;			/* the read sets changes were checked against one by one */
+	int32		ncoarse;		/* queries whose last run read a table whole, so that every write to it reruns them */
+	char		coarse[COARSE_REPORT_SIZE];	/* a JSON array of the commonest of them */
 } KyberDb;
 
 typedef struct KyberShared
@@ -265,11 +277,16 @@ claim_slot(KyberDb *db, Oid dboid)
 	db->sweep = false;
 	db->processed = InvalidXLogRecPtr;
 	db->sync_wanted = InvalidXLogRecPtr;
+	db->sync_asked = 0;
+	db->sync_done = 0;
 	db->nqueries = 0;
 	db->nsubs = 0;
 	db->reruns = 0;
 	db->conflicts = 0;
 	db->overran = 0;
+	db->checks = 0;
+	db->ncoarse = 0;
+	strcpy(db->coarse, "[]");
 	return db;
 }
 
@@ -734,6 +751,8 @@ kyber_next(PG_FUNCTION_ARGS)
 	uint64		current;
 	TimestampTz deadline;
 	Oid			role = GetUserId();
+	uint64		asked = 0;
+	bool		caught_up = false;
 
 	require_shared();
 	refuse_in_worker();
@@ -775,11 +794,21 @@ kyber_next(PG_FUNCTION_ARGS)
 		ours = db != NULL && db->dboid == MyDatabaseId;
 		current = ours && db->pid != 0 ? db->epoch : 0;
 		processed = ours ? db->processed : InvalidXLogRecPtr;
-		if (current != 0 && !XLogRecPtrIsInvalid(until) && processed < until)
+		if (current != 0 && !XLogRecPtrIsInvalid(until))
 		{
-			if (db->sync_wanted < until)
+			/*
+			 * A catalog change is known from the queue of messages, not the WAL, and its message is
+			 * sent after its commit record is decoded: the position alone can pass it. This caller
+			 * has seen the commit, so its message is in the queue now, and the worker takes it in
+			 * before it answers this number.
+			 */
+			if (asked == 0)
+				asked = ++db->sync_asked;
+			caught_up = processed >= until && db->sync_done >= asked;
+			if (processed < until && db->sync_wanted < until)
 				db->sync_wanted = until;
-			worker = db->latch;
+			if (!caught_up)
+				worker = db->latch;
 		}
 		SpinLockRelease(&shared->mutex);
 		/*
@@ -828,7 +857,7 @@ kyber_next(PG_FUNCTION_ARGS)
 		if (XLogRecPtrIsInvalid(until))
 			ConditionVariablePrepareToSleep(cv);
 		count = kyber_channel_read(c, channel, role, after, 1000, store, tupdesc, &last, &more);
-		if (count > 0 || GetCurrentTimestamp() >= deadline || (!XLogRecPtrIsInvalid(until) && processed >= until))
+		if (count > 0 || GetCurrentTimestamp() >= deadline || caught_up)
 			break;
 		{
 			long		left = (long) ((deadline - GetCurrentTimestamp()) / 1000);
@@ -849,6 +878,9 @@ kyber_next(PG_FUNCTION_ARGS)
 		bool		nulls[3] = {false, false, false};
 		char		body[64];
 
+		/* Short of the catalog's messages, it says nothing yet of the position asked for. */
+		if (!caught_up && processed >= until)
+			processed = until - 1;
 		snprintf(body, sizeof(body), "{\"processed\":\"%X/%X\"}", LSN_FORMAT_ARGS(processed));
 		values[0] = Int64GetDatum(last);
 		values[1] = Int64GetDatum(-1);
@@ -909,18 +941,23 @@ kyber_server(PG_FUNCTION_ARGS)
 	StringInfoData s;
 	uint64		bytes;
 	uint64		evictions;
+	char		coarse[COARSE_REPORT_SIZE];
 
 	if (shared == NULL)
 		PG_RETURN_NULL();
 	initStringInfo(&s);
 	db = find_db(MyDatabaseId, NULL);
 	kyber_delivery_stats(&bytes, &evictions);
+	strcpy(coarse, "[]");
 	SpinLockAcquire(&shared->mutex);
-	appendStringInfo(&s, "{\"preloaded\":true,\"enabled\":%s,\"standby\":%s,\"worker\":%d,\"epoch\":" UINT64_FORMAT ",\"queries\":%d,\"subscriptions\":%d,\"reruns\":" UINT64_FORMAT ",\"processed\":\"%X/%X\",\"undelivered_bytes\":" UINT64_FORMAT ",\"evictions\":" UINT64_FORMAT ",\"conflicts\":" UINT64_FORMAT "}",
+	if (db)
+		memcpy(coarse, db->coarse, COARSE_REPORT_SIZE);
+	appendStringInfo(&s, "{\"preloaded\":true,\"enabled\":%s,\"standby\":%s,\"worker\":%d,\"epoch\":" UINT64_FORMAT ",\"queries\":%d,\"subscriptions\":%d,\"reruns\":" UINT64_FORMAT ",\"checks\":" UINT64_FORMAT ",\"coarse\":%d,\"processed\":\"%X/%X\",\"undelivered_bytes\":" UINT64_FORMAT ",\"evictions\":" UINT64_FORMAT ",\"conflicts\":" UINT64_FORMAT,
 					 kyber_worker_enabled ? "true" : "false", RecoveryInProgress() ? "true" : "false",
-					 db ? (int) db->pid : 0, db ? db->epoch : 0, db ? db->nqueries : 0, db ? db->nsubs : 0, db ? db->reruns : 0,
+					 db ? (int) db->pid : 0, db ? db->epoch : 0, db ? db->nqueries : 0, db ? db->nsubs : 0, db ? db->reruns : 0, db ? db->checks : 0, db ? db->ncoarse : 0,
 					 LSN_FORMAT_ARGS(db ? db->processed : InvalidXLogRecPtr), bytes, evictions, db ? db->conflicts : 0);
 	SpinLockRelease(&shared->mutex);
+	appendStringInfo(&s, ",\"coarse_queries\":%s}", coarse);
 	PG_RETURN_TEXT_P(cstring_to_text(s.data));
 }
 
@@ -941,6 +978,7 @@ typedef struct LiveResult
 	uint64		first;			/* the first row's hash, 0 for none */
 	uint64		last;			/* the last row's hash, 0 for none */
 	Size		bytes;			/* every row's text */
+	char	   *coarse;			/* the tables this run read whole, in the batch's memory; not kept */
 } LiveResult;
 
 /*
@@ -966,6 +1004,7 @@ typedef struct LiveQuery
 	bool		held;			/* dirty, but the only clients that wait on it have no room for a first result yet */
 	Size		need;			/* the size of a first result that found no room */
 	dlist_node	dirty_node;		/* its place on the dirty queue */
+	uint64		queued;			/* when it joined the queue */
 	bool		dead;
 	TimestampTz not_before;		/* dirty, it does not run again until then */
 	double		last_ms;		/* how long its last rerun took */
@@ -982,6 +1021,8 @@ typedef struct LiveQuery
 	int			nptypes;
 	Oid		   *ptypes;
 	struct KeptPlan *kept;
+	bool		recheck;		/* a role changed: its subscribers are checked again before it runs */
+	char	   *coarse;			/* the tables its last run read whole, by name; NULL for none */
 } LiveQuery;
 
 /*
@@ -1048,6 +1089,7 @@ static HTAB *keys = NULL;
  * the queries a pass has to run, not the number held.
  */
 static dlist_head dirty_queue = DLIST_STATIC_INIT(dirty_queue);
+static uint64 dirty_queued = 0;
 static LogicalDecodingContext *dctx = NULL;
 static ReplicationSlot *worker_slot = NULL;
 static XLogRecPtr confirmed = InvalidXLogRecPtr;
@@ -1056,6 +1098,9 @@ static uint64 conflicts = 0;
 /* On a standby: decoding reads what was replayed, and a recovery conflict must not meet a subtransaction. */
 static bool in_recovery = false;
 static HTAB *kept_plans = NULL;
+static int32 ncoarse = 0;
+static bool coarse_changed = false;
+static TimestampTz coarse_reported = 0;
 
 /*
  * Counts the cache invalidations this process has taken in: every kind that can make the plan cache
@@ -1064,27 +1109,136 @@ static HTAB *kept_plans = NULL;
  */
 static uint64 invalidations = 1;
 
+/*
+ * A result can follow a catalog no relation's cache invalidation speaks for: a function's body, a
+ * role's membership. A message on one of these makes every query run again, since no read set says
+ * which of them a query reached: a PL/pgSQL body calls functions no plan names. They are DDL, so
+ * rare, and a transaction of them is one sweep. The relation's own DDL needs none of this: its
+ * invalidation reaches the queries that depend on it through decoding (decoder.c).
+ *
+ * The caches that CREATE TEMP TABLE and the like write on every run (pg_type, pg_class) are not
+ * among them: those are watched by value, for what a run said it depends on (catalog_watches).
+ */
+static const int catalog_caches[] = {
+	PROCOID, AGGFNOID, LANGOID,			/* a function's body, its grants, a new overload */
+	NAMESPACEOID,						/* a schema's grants, or a new one on a search path */
+	OPEROID, AMOPOPID, AMPROCNUM, CASTSOURCETARGET, COLLOID, RANGETYPE,	/* how a statement parses, what its operators do */
+	ENUMOID,							/* a label's text */
+	TSCONFIGOID, TSCONFIGMAP, TSDICTOID, TSPARSEROID, TSTEMPLATEOID,	/* what text search returns */
+};
+static const int role_caches[] = {AUTHOID, AUTHMEMROLEMEM};
+static const int watched_caches[] = {TYPEOID, RELNAMENSP};
+static const int plan_caches[] = {FOREIGNSERVEROID, FOREIGNDATAWRAPPEROID};
+
+/* Which of these this process has heard of, for the next pass. */
+static bool catalog_changed = false;
+static bool roles_changed = false;
+static bool database_changed = false;
+
+/* The position in the queue of messages other sessions sent, at the last message handled. */
+static uint64 messages_seen = 0;
+static uint32 database_hash = 0;
+static Oid	database_owner = InvalidOid;
+
+/* A sweep, while a client that asked for a position by `asked` waits for what it queued, up to `queued`. */
+typedef struct Sweep
+{
+	bool		active;
+	uint64		asked;
+	uint64		queued;
+} Sweep;
+
+static Sweep sweep_waited = {false, 0, 0};
+static Sweep sweep_next = {false, 0, 0};
+static uint64 sync_read = 0;	/* the clients that had asked when this pass took in the queue */
+static uint64 sync_done = 0;	/* those it has answered */
+
+/* What a run said it depends on, by cache and hash value, kept while the worker lives: one nobody depends on any more costs at most a sweep. */
+static HTAB *catalog_watches = NULL;
+
+static inline uint64
+watch_key(int cacheid, uint32 hash)
+{
+	return ((uint64) (uint32) cacheid << 32) | hash;
+}
+
+static void
+add_catalog_watch(int cacheid, uint32 hash)
+{
+	uint64		key = watch_key(cacheid, hash);
+
+	(void) hash_search(catalog_watches, &key, HASH_ENTER, NULL);
+}
+
 static void
 count_relcache_invalidation(Datum arg, Oid relid)
 {
 	invalidations++;
 }
 
+/*
+ * Decoding replays each message again as it replays the DDL's transaction, from the commit record,
+ * which can be before the commit is visible. Only the queue's say anything here: a backend sends them
+ * after its commit is visible and before it reports the commit, so a snapshot taken after one shows
+ * the change, and a client that has seen the commit finds it here. A message from the queue moves
+ * the counter; a replayed one does not, so it is ignored, unless a message of another cache moved it
+ * since, which costs at most a sweep.
+ */
 static void
-count_syscache_invalidation(Datum arg, int cacheid, uint32 hashvalue)
+catalog_invalidation(Datum arg, int cacheid, uint32 hashvalue)
 {
+	bool		queued = SharedInvalidMessageCounter != messages_seen;
+	int			i;
+
 	invalidations++;
+	if (!queued)
+		return;
+	messages_seen = SharedInvalidMessageCounter;
+	/* Hash value 0: the queue overflowed, and every cache was reset. */
+	if (hashvalue == 0)
+	{
+		catalog_changed = roles_changed = true;
+		return;
+	}
+	if (cacheid == DATABASEOID)
+	{
+		if (hashvalue == database_hash)
+			database_changed = true;
+		return;
+	}
+	for (i = 0; i < lengthof(role_caches); i++)
+		if (cacheid == role_caches[i])
+			roles_changed = true;
+	for (i = 0; i < lengthof(catalog_caches); i++)
+		if (cacheid == catalog_caches[i])
+			catalog_changed = true;
+	for (i = 0; i < lengthof(watched_caches); i++)
+		if (cacheid == watched_caches[i])
+		{
+			uint64		key = watch_key(cacheid, hashvalue);
+
+			if (hash_search(catalog_watches, &key, HASH_FIND, NULL) != NULL)
+				catalog_changed = true;
+		}
 }
 
 static void
 count_invalidations(void)
 {
-	static const int caches[] = {PROCOID, TYPEOID, NAMESPACEOID, OPEROID, AMOPOPID, FOREIGNSERVEROID, FOREIGNDATAWRAPPEROID};
 	int			i;
 
 	CacheRegisterRelcacheCallback(count_relcache_invalidation, (Datum) 0);
-	for (i = 0; i < lengthof(caches); i++)
-		CacheRegisterSyscacheCallback(caches[i], count_syscache_invalidation, (Datum) 0);
+	for (i = 0; i < lengthof(catalog_caches); i++)
+		CacheRegisterSyscacheCallback(catalog_caches[i], catalog_invalidation, (Datum) 0);
+	for (i = 0; i < lengthof(role_caches); i++)
+		CacheRegisterSyscacheCallback(role_caches[i], catalog_invalidation, (Datum) 0);
+	for (i = 0; i < lengthof(watched_caches); i++)
+		CacheRegisterSyscacheCallback(watched_caches[i], catalog_invalidation, (Datum) 0);
+	for (i = 0; i < lengthof(plan_caches); i++)
+		CacheRegisterSyscacheCallback(plan_caches[i], catalog_invalidation, (Datum) 0);
+	/* A database's owner is a member of pg_database_owner. Vacuum writes the row too, so its owner is compared. */
+	CacheRegisterSyscacheCallback(DATABASEOID, catalog_invalidation, (Datum) 0);
+	database_hash = GetSysCacheHashValue1(DATABASEOID, ObjectIdGetDatum(MyDatabaseId));
 }
 
 /*
@@ -1157,6 +1311,7 @@ mark_dirty(LiveQuery *q)
 	if (q->dirty)
 		return;
 	q->dirty = true;
+	q->queued = ++dirty_queued;
 	dlist_push_tail(&dirty_queue, &q->dirty_node);
 }
 
@@ -1293,6 +1448,11 @@ drop_query(LiveQuery *q)
 	}
 	clear_dirty(q);
 	release_kept(q);
+	if (q->coarse)
+	{
+		ncoarse--;
+		coarse_changed = true;
+	}
 	kyber_decoder_drop(dctx, q->id);
 	hash_search(queries, &q->id, HASH_REMOVE, NULL);
 	MemoryContextDelete(q->cxt);
@@ -2196,10 +2356,12 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 		uint64		seen = 0;
 		int			i;
 		StringInfoData json;
+		char	   *coarse = NULL;
 
 		enter_role(q, &save_user, &save_sec);
 		for (i = 0; i + 1 < q->nsettings; i += 2)
-			if (q->settings[i] && q->settings[i + 1])
+			/* A value's binary form follows the client's encoding, and read sets and rows are compared in the server's. Nothing here reaches a client but through kyber.next. */
+			if (q->settings[i] && q->settings[i + 1] && pg_strcasecmp(q->settings[i], "client_encoding") != 0)
 				(void) set_config_option(q->settings[i], q->settings[i + 1], PGC_USERSET, PGC_S_SESSION, GUC_ACTION_LOCAL, true, ERROR, false);
 
 		if (refused_key != 0 && key_hash(q->key, q->keylen) == refused_key)
@@ -2270,6 +2432,9 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 				ereport(ERROR, (errmsg("the query takes %d parameters, and %d were given", vp.n, q->nparams)));
 			types = vp.types;
 			ntypes = vp.n;
+			/* A parameter's domain is checked as its value is read, which no plan names. */
+			for (i = 0; i < ntypes; i++)
+				add_catalog_watch(TYPEOID, GetSysCacheHashValue1(TYPEOID, ObjectIdGetDatum(types[i])));
 		}
 		{
 			ParamListInfo params = makeParamList(Max(ntypes, 1));
@@ -2318,6 +2483,8 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 
 			initStringInfo(&capture);
 			initStringInfo(&json);
+			coarse = kyber_capture_coarse(batch);
+			kyber_capture_watches(add_catalog_watch);
 			kyber_capture_end(&capture, &json);
 			kyber_capture_reset();
 			if (refused)
@@ -2326,6 +2493,7 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 		}
 		MemoryContextSwitchTo(batch);
 		result = palloc0(sizeof(LiveResult));
+		result->coarse = coarse;
 		result->ncols = SPI_tuptable->tupdesc->natts;
 		result->colnames = palloc(sizeof(char *) * Max(result->ncols, 1));
 		result->coltypes = palloc(sizeof(Oid) * Max(result->ncols, 1));
@@ -2909,6 +3077,136 @@ defer_rerun(LiveQuery *q, int ms)
 		next_due = q->not_before;
 }
 
+/* What a run read whole, if it is not what the last run read: a plan can change, and cost a query its precision. */
+static void
+note_coarse(LiveQuery *q, const char *coarse)
+{
+	if (q->coarse == NULL ? coarse == NULL : (coarse != NULL && strcmp(q->coarse, coarse) == 0))
+		return;
+	ncoarse += (coarse != NULL) - (q->coarse != NULL);
+	if (q->coarse)
+		pfree(q->coarse);
+	q->coarse = coarse ? MemoryContextStrdup(q->cxt, coarse) : NULL;
+	coarse_changed = true;
+}
+
+/*
+ * The report kyber.server() reads: the most common statements read whole, with their tables and how
+ * many queries run each, as many as fit. It costs a pass over the queries, so it follows a change, at
+ * most once a second. The queries are in the worker's memory, where no other process can read them.
+ */
+static void
+report_coarse(void)
+{
+	typedef struct Row
+	{
+		const char *statement;
+		const char *tables;
+		int			queries;
+	} Row;
+	Row			rows[16];
+	int			nrows = 0;
+	HASH_SEQ_STATUS seq;
+	QueryEntry *qe;
+	StringInfoData json;
+	int			i;
+
+	if (!coarse_changed || !TimestampDifferenceExceeds(coarse_reported, GetCurrentTimestamp(), COARSE_REPORT_MS))
+		return;
+	coarse_changed = false;
+	coarse_reported = GetCurrentTimestamp();
+	hash_seq_init(&seq, queries);
+	while ((qe = hash_seq_search(&seq)) != NULL)
+	{
+		LiveQuery  *q = qe->query;
+
+		if (q->coarse == NULL || q->dead)
+			continue;
+		for (i = 0; i < nrows; i++)
+			if (strcmp(rows[i].statement, q->query) == 0 && strcmp(rows[i].tables, q->coarse) == 0)
+				break;
+		if (i < nrows)
+			rows[i].queries++;
+		else if (nrows < lengthof(rows))
+			rows[nrows++] = (Row) {q->query, q->coarse, 1};
+	}
+	initStringInfo(&json);
+	appendStringInfoChar(&json, '[');
+	for (i = 0; i < nrows; i++)
+	{
+		Row			row = rows[i];
+		int			best = i;
+		int			j;
+		int			before = json.len;
+		char	   *statement;
+
+		for (j = i + 1; j < nrows; j++)
+			if (rows[j].queries > rows[best].queries)
+				best = j;
+		rows[i] = rows[best];
+		rows[best] = row;
+		statement = pnstrdup(rows[i].statement, pg_mbcliplen(rows[i].statement, strlen(rows[i].statement), COARSE_STATEMENT_BYTES));
+		appendStringInfoString(&json, i ? ",{\"statement\":" : "{\"statement\":");
+		escape_json(&json, statement);
+		appendStringInfoString(&json, ",\"tables\":");
+		escape_json(&json, rows[i].tables);
+		appendStringInfo(&json, ",\"queries\":%d}", rows[i].queries);
+		pfree(statement);
+		/* Room left for the closing bracket and the terminator. */
+		if (json.len + 2 > COARSE_REPORT_SIZE)
+		{
+			json.len = before;
+			break;
+		}
+	}
+	appendStringInfoChar(&json, ']');
+	json.data[json.len] = '\0';
+	SpinLockAcquire(&shared->mutex);
+	memcpy(my_db->coarse, json.data, json.len + 1);
+	SpinLockRelease(&shared->mutex);
+	pfree(json.data);
+}
+
+/*
+ * A role changed. A subscriber keeps a live query only while it could still subscribe as the query's
+ * role: one that no longer can gets the reason, once, and nothing more. Returns false when none is left.
+ */
+static bool
+recheck_subscribers(LiveQuery *q)
+{
+	bool		exists = SearchSysCacheExists1(AUTHOID, ObjectIdGetDatum(q->role));
+	List	   *revoked = NIL;
+	ListCell   *lc;
+	StringInfoData body;
+
+	foreach(lc, q->members)
+	{
+		Sub		   *s = lfirst(lc);
+
+		if (!exists || !is_member_of_role(s->owner, q->role))
+			revoked = lappend(revoked, s);
+	}
+	if (revoked == NIL)
+		return true;
+	initStringInfo(&body);
+	appendStringInfoString(&body, "{\"error\":");
+	escape_json(&body, exists ? psprintf("permission to subscribe as role \"%s\" denied", GetUserNameFromId(q->role, false)) : "the role this live query runs as no longer exists");
+	appendStringInfoString(&body, ",\"code\":");
+	escape_json(&body, unpack_sql_state(ERRCODE_INSUFFICIENT_PRIVILEGE));
+	{
+		SharedBody	one = NO_SHARED_BODY;
+
+		foreach(lc, revoked)
+			(void) deliver(lfirst(lc), body.data, NULL, false, &one);
+		release_body(&one);
+	}
+	if (list_length(revoked) == list_length(q->members))
+		return false;
+	foreach(lc, revoked)
+		drop_sub(lfirst(lc));
+	return true;
+}
+
 /*
  * Reruns the dirty queries, oldest first and up to the cap, in one REPEATABLE READ transaction,
  * registers what each read, and queues for each of its subscriptions: the whole result to one that
@@ -3066,6 +3364,17 @@ run_batch(void)
 		q->pending = InvalidXLogRecPtr;
 		txids = q->txids;
 		q->txids = NIL;
+		if (q->recheck)
+		{
+			q->recheck = false;
+			if (!recheck_subscribers(q))
+			{
+				wrote = true;
+				q->dead = true;
+				list_free(txids);
+				continue;
+			}
+		}
 		run_started = GetCurrentTimestamp();
 		SetCurrentStatementStartTimestamp();
 		pgstat_report_activity(STATE_RUNNING, q->query);
@@ -3153,6 +3462,7 @@ run_batch(void)
 		list_free(txids);
 		txids = shown;
 		kyber_decoder_set(dctx, q->id, readset.data, readset.len);
+		note_coarse(q, result->coarse);
 
 		columns = q->result == NULL || !same_columns(q->result, result);
 		initStringInfo(&whole);
@@ -3226,6 +3536,116 @@ run_batch(void)
 	return ran;
 }
 
+/* Whether this database's owner changed since the worker last looked. */
+static bool
+read_database_owner(void)
+{
+	Oid			owner = database_owner;
+	HeapTuple	tup;
+
+	SetCurrentStatementStartTimestamp();
+	StartTransactionCommand();
+	tup = SearchSysCache1(DATABASEOID, ObjectIdGetDatum(MyDatabaseId));
+	if (HeapTupleIsValid(tup))
+	{
+		owner = ((Form_pg_database) GETSTRUCT(tup))->datdba;
+		ReleaseSysCache(tup);
+	}
+	CommitTransactionCommand();
+	if (owner == database_owner)
+		return false;
+	database_owner = owner;
+	return true;
+}
+
+/*
+ * Takes in the messages other sessions sent; a change no relation's invalidation speaks for makes
+ * every query run again, behind those waiting already. It looks after the WAL is decoded, so that a
+ * client waiting for a position past a commit it has seen waits for these runs too (`pending`).
+ *
+ * The plan cache knows only the functions a plan names, and none of what a plan folded away (an
+ * immutable function's value) or of what a parse chose (a cast): the kept plans go, so that each
+ * result is the one a fresh parse gives.
+ */
+static void
+sweep_catalog_changes(XLogRecPtr decoded)
+{
+	HASH_SEQ_STATUS seq;
+	QueryEntry *qe;
+	PlanBucket *b;
+
+	/* Read before the queue, so that whoever asked by now has sent all it saw committed. */
+	SpinLockAcquire(&shared->mutex);
+	sync_read = my_db->sync_asked;
+	SpinLockRelease(&shared->mutex);
+	AcceptInvalidationMessages();
+	messages_seen = SharedInvalidMessageCounter;
+	if (database_changed)
+	{
+		database_changed = false;
+		if (read_database_owner())
+			roles_changed = true;
+	}
+	if (!catalog_changed && !roles_changed)
+		return;
+	hash_seq_init(&seq, kept_plans);
+	while ((b = hash_seq_search(&seq)) != NULL)
+	{
+		ListCell   *lc;
+
+		foreach(lc, b->plans)
+		{
+			KeptPlan   *k = lfirst(lc);
+
+			if (k->plan)
+				SPI_freeplan(k->plan);
+			k->plan = NULL;
+			k->verified = 0;
+		}
+	}
+	hash_seq_init(&seq, queries);
+	while ((qe = hash_seq_search(&seq)) != NULL)
+	{
+		LiveQuery  *q = qe->query;
+
+		if (q->dead)
+			continue;
+		if (roles_changed)
+			q->recheck = true;
+		if (q->dirty)
+			continue;
+		q->pending = decoded;
+		mark_dirty(q);
+	}
+	catalog_changed = roles_changed = false;
+	/* A newer sweep takes the waiting one's place, but never the one being waited on: a client waits for two at most. */
+	if (!sweep_waited.active)
+		sweep_waited = (Sweep) {true, sync_read, dirty_queued};
+	else
+		sweep_next = (Sweep) {true, sync_read, dirty_queued};
+}
+
+/*
+ * How many clients that asked for a position the worker has answered: it took in the queue after they
+ * asked, and every query a sweep put on the queue by then has run. The queue is first in, first out.
+ */
+static uint64
+sync_answered(void)
+{
+	uint64		answered = sync_done;
+
+	while (sweep_waited.active)
+	{
+		if (!dlist_is_empty(&dirty_queue) &&
+			dlist_head_element(LiveQuery, dirty_node, &dirty_queue)->queued <= sweep_waited.queued)
+			return answered;
+		answered = Max(answered, sweep_waited.asked);
+		sweep_waited = sweep_next;
+		sweep_next.active = false;
+	}
+	return Max(answered, sync_read);
+}
+
 /*
  * How far this worker has gotten: every commit up to `decoded` was decoded, and every query it
  * reached ran again and wrote its results, but for the queries still waiting on one. Clients
@@ -3238,6 +3658,7 @@ publish_progress(XLogRecPtr decoded)
 	dlist_iter	iter;
 	bool		advanced = false;
 	bool		wanted;
+	uint64		answered = sync_done = sync_answered();
 
 	dlist_foreach(iter, &dirty_queue)
 	{
@@ -3264,10 +3685,17 @@ publish_progress(XLogRecPtr decoded)
 	wanted = my_db->sync_wanted != InvalidXLogRecPtr;
 	if (advanced && my_db->processed >= my_db->sync_wanted)
 		my_db->sync_wanted = InvalidXLogRecPtr;
+	if (answered > my_db->sync_done)
+	{
+		my_db->sync_done = answered;
+		advanced = wanted = true;
+	}
 	my_db->nqueries = (int32) hash_get_num_entries(queries);
 	my_db->nsubs = (int32) hash_get_num_entries(subs);
 	my_db->reruns = reruns;
 	my_db->conflicts = conflicts;
+	my_db->checks = kyber_decoder_checks(dctx);
+	my_db->ncoarse = ncoarse;
 	SpinLockRelease(&shared->mutex);
 	if (advanced && wanted)
 		ConditionVariableBroadcast(&my_db->cv);
@@ -3350,6 +3778,9 @@ kyber_worker_main(Datum arg)
 	SetConfigOption("default_transaction_isolation", "repeatable read", PGC_USERSET, PGC_S_SESSION);
 	SetConfigOption("application_name", "kyber worker", PGC_USERSET, PGC_S_SESSION);
 	session_lock_timeout = LockTimeout;
+	/* Values travel between the observer and the plugin in the server's encoding, whatever ALTER DATABASE … SET said. */
+	SetConfigOption("client_encoding", GetDatabaseEncodingName(), PGC_USERSET, PGC_S_SESSION);
+	kyber_capture_in_server = true;
 
 	worker_cxt = AllocSetContextCreate(TopMemoryContext, "kyber worker", ALLOCSET_DEFAULT_SIZES);
 	ctl.keysize = sizeof(int64);
@@ -3363,6 +3794,9 @@ kyber_worker_main(Datum arg)
 	keys = hash_create("kyber worker query keys", 256, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
 	ctl.entrysize = sizeof(PlanBucket);
 	kept_plans = hash_create("kyber worker kept plans", 256, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+	ctl.keysize = sizeof(uint64);
+	ctl.entrysize = sizeof(uint64);
+	catalog_watches = hash_create("kyber worker catalog watches", 64, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
 	count_invalidations();
 
 	in_recovery = RecoveryInProgress();
@@ -3371,6 +3805,7 @@ kyber_worker_main(Datum arg)
 				(errmsg("kyber's worker runs on a standby without hot_standby_feedback: vacuum on the primary can invalidate its slot"),
 				 errhint("Clients subscribe again each time it does. Set hot_standby_feedback = on.")));
 	start_decoding();
+	(void) read_database_owner();
 
 	/* A new worker knows no subscription: what a previous one left queued goes before any client can reach this one. */
 	kyber_delivery_set_limit();
@@ -3390,6 +3825,9 @@ kyber_worker_main(Datum arg)
 	my_db->sweep = false;
 	my_db->processed = InvalidXLogRecPtr;
 	my_db->sync_wanted = InvalidXLogRecPtr;
+	sync_read = sync_done = my_db->sync_done = my_db->sync_asked;
+	my_db->ncoarse = 0;
+	strcpy(my_db->coarse, "[]");
 	SpinLockRelease(&shared->mutex);
 
 	for (;;)
@@ -3425,6 +3863,7 @@ kyber_worker_main(Datum arg)
 		decoded = dctx->reader->EndRecPtr;
 		busy = decoded != before;
 		requests = read_requests();
+		sweep_catalog_changes(decoded);
 		busy = run_batch() || requests || busy;
 		SpinLockAcquire(&shared->mutex);
 		sweep = my_db->sweep;
@@ -3436,6 +3875,7 @@ kyber_worker_main(Datum arg)
 			last_expire = GetCurrentTimestamp();
 		}
 		publish_progress(decoded);
+		report_coarse();
 		pgstat_report_stat(false);
 
 		/*

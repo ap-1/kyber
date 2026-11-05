@@ -32,12 +32,14 @@
 #include "access/skey.h"
 #include "access/xact.h"
 #include "catalog/catalog.h"
+#include "catalog/namespace.h"
 #include "catalog/pg_class.h"
 #include "catalog/pg_namespace.h"
 #include "catalog/pg_proc.h"
 #include "catalog/pg_type.h"
 #include "executor/executor.h"
 #include "lib/stringinfo.h"
+#include "mb/pg_wchar.h"
 #include "nodes/execnodes.h"
 #include "nodes/nodeFuncs.h"
 #include "nodes/primnodes.h"
@@ -129,11 +131,13 @@ typedef struct EstateHooks
 
 static ExecutorStart_hook_type prev_ExecutorStart = NULL;
 
+bool		kyber_capture_in_server = false;
 static bool capturing = false;
 static uint64 generation = 0;
 static MemoryContext cap_cxt = NULL;
 static List *cap_rels = NIL;
 static List *cap_depends = NIL;	/* every relation the plans depended on */
+static List *cap_watches = NIL;	/* catalog entries they depended on: a cache's id, then a hash value, in turn */
 static char *cap_refused = NULL;
 static StringInfo key_buf = NULL;
 
@@ -231,9 +235,20 @@ binary_io(Oid type, Oid *send)
 static char *
 binary_hex(Oid send, Datum value)
 {
-	bytea	   *b = OidSendFunctionCall(send, value);
-	size_t		len = VARSIZE(b) - VARHDRSZ;
-	char	   *hex = palloc(len * 2 + 1);
+	/* In the worker, in the server's encoding, which the plugin compares in, whatever a function's SET clause says. */
+	int			encoding = pg_get_client_encoding();
+	bool		convert = kyber_capture_in_server && encoding != GetDatabaseEncoding();
+	bytea	   *b;
+	size_t		len;
+	char	   *hex;
+
+	if (convert)
+		SetClientEncoding(GetDatabaseEncoding());
+	b = OidSendFunctionCall(send, value);
+	if (convert)
+		SetClientEncoding(encoding);
+	len = VARSIZE(b) - VARHDRSZ;
+	hex = palloc(len * 2 + 1);
 
 	hex[hex_encode(VARDATA(b), len, hex)] = '\0';
 	pfree(b);
@@ -734,6 +749,10 @@ load_clock_oids(void)
 		"nextval", "currval", "lastval", "setval", "txid_current", "pg_current_xact_id",
 		"txid_current_if_assigned", "pg_current_xact_id_if_assigned", "pg_sleep",
 		"pg_current_snapshot", "txid_current_snapshot", "pg_backend_pid",
+		/* What these read changes with no message any read set is on: a grant on a table the query does not read, a table not there yet. */
+		"has_table_privilege", "has_column_privilege", "has_any_column_privilege", "has_sequence_privilege", "has_database_privilege",
+		"has_type_privilege", "has_largeobject_privilege", "has_parameter_privilege", "has_server_privilege", "has_foreign_data_wrapper_privilege",
+		"has_tablespace_privilege", "to_regclass", "to_regtype", "to_regtypemod",
 	};
 	MemoryContext old = MemoryContextSwitchTo(TopMemoryContext);
 	int			i;
@@ -816,6 +835,52 @@ same_plan(PlanVerdict *v, PlannedStmt *stmt)
 		v->len == stmt->stmt_len;
 }
 
+static void
+note_watch(int cacheid, uint32 hash)
+{
+	cap_watches = lappend_int(cap_watches, cacheid);
+	cap_watches = lappend_int(cap_watches, (int) hash);
+}
+
+/*
+ * The catalog entries a plan depends on that a worker cannot sweep on: other sessions write those
+ * caches all the time, a CREATE TEMP TABLE among them. They are the domains a plan coerces to, and,
+ * for each relation, its name in each schema before its own on the search path, where a new relation
+ * of that name would take its place at the next parse.
+ */
+static void
+note_plan_watches(PlannedStmt *stmt)
+{
+	MemoryContext old = MemoryContextSwitchTo(cap_cxt);
+	List	   *path = fetch_search_path(false);
+	ListCell   *lc;
+
+	foreach(lc, stmt->invalItems)
+	{
+		PlanInvalItem *item = lfirst(lc);
+
+		if (item->cacheId == TYPEOID)
+			note_watch(TYPEOID, item->hashValue);
+	}
+	foreach(lc, stmt->relationOids)
+	{
+		Oid			relid = lfirst_oid(lc);
+		char	   *name = get_rel_name(relid);
+		Oid			own = get_rel_namespace(relid);
+		ListCell   *pc;
+
+		if (name == NULL)
+			continue;
+		foreach(pc, path)
+		{
+			if (lfirst_oid(pc) == own)
+				break;
+			note_watch(RELNAMENSP, GetSysCacheHashValue2(RELNAMENSP, CStringGetDatum(name), ObjectIdGetDatum(lfirst_oid(pc))));
+		}
+	}
+	MemoryContextSwitchTo(old);
+}
+
 /* Refuses a plan that reads something no write changes: searched once for as long as the plan lives. */
 static void
 check_plan(PlannedStmt *stmt)
@@ -848,6 +913,7 @@ check_plan(PlannedStmt *stmt)
 		char	   *why = plan_refusal(stmt);
 		MemoryContextCallback *cb;
 
+		note_plan_watches(stmt);
 		v = hash_search(plan_verdicts, &stmt, HASH_ENTER, &found);
 		v->tree = stmt->planTree;
 		v->tag = stmt->planTree ? nodeTag(stmt->planTree) : T_Invalid;
@@ -916,6 +982,7 @@ kyber_capture_reset(void)
 	capturing = false;
 	cap_rels = NIL;
 	cap_depends = NIL;
+	cap_watches = NIL;
 	cap_refused = NULL;
 	key_buf = NULL;
 	if (cap_cxt)
@@ -1072,6 +1139,42 @@ bool
 kyber_capture_refused(void)
 {
 	return cap_refused != NULL || !capturing;
+}
+
+/* The tables this capture read whole, which every write to them reaches, by name; NULL for none. */
+char *
+kyber_capture_coarse(MemoryContext cxt)
+{
+	ListCell   *lc;
+	StringInfoData names;
+
+	names.data = NULL;
+	foreach(lc, cap_rels)
+	{
+		CapRel	   *rel = lfirst(lc);
+		MemoryContext old;
+
+		if (!rel->coarse)
+			continue;
+		old = MemoryContextSwitchTo(cxt);
+		if (names.data == NULL)
+			initStringInfo(&names);
+		else
+			appendStringInfoString(&names, ", ");
+		appendStringInfoString(&names, rel->name);
+		MemoryContextSwitchTo(old);
+	}
+	return names.data;
+}
+
+/* Hands over the catalog entries this capture's plans depend on (note_plan_watches). */
+void
+kyber_capture_watches(void (*add) (int cacheid, uint32 hash))
+{
+	int			i;
+
+	for (i = 0; i + 1 < list_length(cap_watches); i += 2)
+		add(list_nth_int(cap_watches, i), (uint32) list_nth_int(cap_watches, i + 1));
 }
 
 /* Why the capture was refused, as kyber_capture_end's JSON says it, copied before the capture ends. */
