@@ -299,10 +299,17 @@ describe("delivery in shared memory", { skip }, () => {
         /permission to subscribe as role/,
       );
     }
-    const channel = "7700000006";
-    const { id, epoch } = await subscribe(channel, "select * from kyber.next(1, 0, 2147483647, 0)");
-    const rows = await first(channel, epoch);
-    assert.equal(rows[0]!.sub, id);
-    assert.match(JSON.parse(rows[0]!.body).error, /cannot call kyber's own functions/);
+    // Each would have the worker wait on itself, or reads what changes with no write.
+    for (const [channel, text] of [
+      ["7700000006", "select * from kyber.next(1, 0, 2147483647, 0)"],
+      ["7700000007", "select kyber.position()"],
+      ["7700000008", "select kyber.server()"],
+      ["7700000010", "select kyber.log_standby_snapshot()"],
+    ] as const) {
+      const { id, epoch } = await subscribe(channel, text);
+      const rows = await first(channel, epoch);
+      assert.equal(rows[0]!.sub, id, text);
+      assert.match(JSON.parse(rows[0]!.body).error, /cannot call kyber's own functions/, text);
+    }
   });
 });

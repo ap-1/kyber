@@ -806,7 +806,7 @@ reads_unobserved(Oid fn)
 	{
 		Form_pg_proc p = (Form_pg_proc) GETSTRUCT(tp);
 
-		/* Kyber's own: a capture ends with a statement that calls one. */
+		/* Kyber's own: each refuses a live query that calls it, saying so (refuse_in_worker in worker.c). */
 		if ((p->prolang == INTERNALlanguageId || p->prolang == ClanguageId) &&
 			strcmp(get_namespace_name(p->pronamespace), "kyber") != 0)
 			unobserved = p->provolatile == PROVOLATILE_VOLATILE ||

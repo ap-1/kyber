@@ -270,7 +270,7 @@ require_shared(void)
 
 static KyberDb *my_db = NULL;
 
-/* A live query that calls kyber's own functions would have the worker wait on itself, or subscribe in its own batch. */
+/* A live query that calls kyber's own functions would have the worker wait on itself, or subscribe in its own batch; and what the others read (the worker's state, the WAL's end) changes with no write. */
 static void
 refuse_in_worker(void)
 {
@@ -935,6 +935,7 @@ kyber_position(PG_FUNCTION_ARGS)
 {
 	XLogRecPtr	position;
 
+	refuse_in_worker();
 	if (RecoveryInProgress())
 		PG_RETURN_LSN(GetXLogReplayRecPtr(NULL));
 	position = GetXLogInsertEndRecPtr();
@@ -952,6 +953,7 @@ PG_FUNCTION_INFO_V1(kyber_log_standby_snapshot);
 Datum
 kyber_log_standby_snapshot(PG_FUNCTION_ARGS)
 {
+	refuse_in_worker();
 	if (RecoveryInProgress())
 		ereport(ERROR,
 				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
@@ -973,6 +975,7 @@ kyber_server(PG_FUNCTION_ARGS)
 	uint64		evictions;
 	char		coarse[COARSE_REPORT_SIZE];
 
+	refuse_in_worker();
 	if (shared == NULL)
 		PG_RETURN_NULL();
 	initStringInfo(&s);

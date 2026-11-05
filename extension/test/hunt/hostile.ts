@@ -266,7 +266,8 @@ test("client mode's functions are gone", () => {
 });
 test("kyber's other functions inside a live query", async () => {
   q(`select * from kyber.server()`);
-  for (const s of ["select * from kyber.subscribe(1, 'select 1')", "select kyber.unsubscribe(1)", "select kyber.position()", "select kyber.server()", "select kyber.version()"]) must(first(s).length > 0, s);
+  for (const s of ["select * from kyber.subscribe(1, 'select 1')", "select kyber.unsubscribe(1)", "select kyber.position()", "select kyber.server()", "select kyber.log_standby_snapshot()"]) must(first(s).includes("cannot call kyber's own functions"), s);
+  must(first("select kyber.version()").includes('"rows"'), "kyber.version(), which never changes");
 });
 test("a forged message from a role with no rights at all", () => {
   const dboid = q(`select oid from pg_database where datname = current_database()`).out;

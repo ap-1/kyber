@@ -238,6 +238,7 @@ A live query that reads something no commit can report ends with a `LiveError` n
 - system catalogs, unlogged and temporary tables, materialized views and foreign tables;
 - functions that read what the executor does not: any volatile function written in C (`lo_get()`, `pg_relation_size()`), and the statistics functions (`pg_stat_*`). A function in a procedural language is not one of these, since what it reads goes through the executor;
 - dblink, wherever it is called, a PL/pgSQL body included: what it reads is another server's, and its connection would reach other subscribers;
+- kyber's own functions but `kyber.version()`: `kyber.next()` would have the worker wait on itself, and what the others read changes with no write;
 - writes: every run is read-only, so Postgres itself refuses a write anywhere in the query, in a function's body or through `nextval()`, and nothing is written.
 
 Sequences and sampled scans (`TABLESAMPLE`) are refused as well. A result with more rows than `kyber.max_result_rows` (10,000 by default), or whose rows' JSON text takes more than `kyber.max_result_bytes` (8 MB by default), ends the live query too: a run holds its rows' text until its edits are written, and a whole result goes to each subscriber that needs one. Only a superuser may change either, so they bound what one subscriber can make the server hold. The worker counts the bytes as each row arrives and stops the run at the limit, so a result past it is never held, and a value whose stored size is eight times the limit is refused before it is read back from TOAST.
