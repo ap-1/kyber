@@ -126,6 +126,9 @@
 /* For how long after a rerun met such a lock each rerun looks first (rerun_blocked), and waits for at most this long. */
 #define LOCK_WARY_MS 5000
 #define LOCK_WARY_TIMEOUT_MS 1
+/* A rerun this long or longer is an expensive query's: the cheap ones go first, and one that has waited this long past its time leads every other batch. */
+#define EXPENSIVE_RERUN_MS 10
+#define EXPENSIVE_WAIT_MS 1000
 /* The most copies of a CTE's query a rerun's planner may make; 100 chained CTEs plan in about 20 ms. */
 #define MAX_CTE_COPIES 100
 
@@ -790,6 +793,7 @@ typedef struct LiveQuery
 	dlist_node	dirty_node;		/* its place on the dirty queue */
 	bool		dead;
 	TimestampTz not_before;		/* dirty, it does not run again until then */
+	double		last_ms;		/* how long its last rerun took */
 	int			lock_waits;		/* the reruns in a row that met a lock they would have to wait for */
 	XLogRecPtr	pending;		/* the earliest commit that reached it and that no run has shown */
 	/* the snapshot of the last run */
@@ -2565,6 +2569,7 @@ rerun_deferred(LiveQuery *q, TimestampTz now)
 static void
 charge_rerun(LiveQuery *q, double elapsed_ms)
 {
+	q->last_ms = elapsed_ms;
 	q->not_before = kyber_rerun_max_share >= 100 ? 0 : GetCurrentTimestamp() + (TimestampTz) (elapsed_ms * 1000 * (100 - kyber_rerun_max_share) / kyber_rerun_max_share);
 }
 
@@ -2585,6 +2590,10 @@ static bool
 run_batch(void)
 {
 	List	   *dirty = NIL;
+	List	   *unknown = NIL;
+	List	   *expensive = NIL;
+	static bool expensive_led = false;
+	bool		ran_cheap = false;
 	ListCell   *lc;
 	dlist_iter	iter;
 	MemoryContext batch;
@@ -2605,7 +2614,32 @@ run_batch(void)
 			continue;
 		if (rerun_deferred(q, now))
 			continue;
-		dirty = lappend(dirty, q);
+		if (q->last_ms >= EXPENSIVE_RERUN_MS)
+			expensive = lappend(expensive, q);
+		else if (q->last_ms == 0)
+			unknown = lappend(unknown, q);
+		else
+			dirty = lappend(dirty, q);
+	}
+	dirty = list_concat(dirty, unknown);
+	list_free(unknown);
+
+	/*
+	 * The cheap queries first, then those that have not run yet, of no known cost, then the expensive: so a cheap query waits for at most the rerun running when its commit came, however many others are dirty. Each batch ends after an expensive one (the 50 ms), and cheap queries alone could fill every batch, so every other batch the oldest expensive query leads, once it has waited.
+	 */
+	if (expensive != NIL)
+	{
+		LiveQuery  *oldest = linitial(expensive);
+		bool		lead = !expensive_led && TimestampDifferenceExceeds(oldest->not_before, now, EXPENSIVE_WAIT_MS);
+
+		if (lead)
+		{
+			dirty = lcons(oldest, dirty);
+			expensive = list_delete_first(expensive);
+		}
+		expensive_led = lead;
+		dirty = list_concat(dirty, expensive);
+		list_free(expensive);
 	}
 	if (dirty == NIL)
 		return false;
@@ -2646,6 +2680,10 @@ run_batch(void)
 		/* The cap: the rest stay dirty, in their places at the front of the queue. */
 		if (runs >= KYBER_BATCH_MAX_QUERIES)
 			break;
+		/* An expensive query, or one of no known cost after cheap ones, waits for the next batch: the results before it reach their clients at this commit, not after it. */
+		if (runs > 0 && (q->last_ms >= EXPENSIVE_RERUN_MS || (q->last_ms == 0 && ran_cheap)))
+			break;
+		ran_cheap = q->last_ms != 0;
 		if (runs > 0)
 		{
 			instr_time	now;

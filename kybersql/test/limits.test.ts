@@ -325,6 +325,40 @@ describe("a rerun's limits", { skip: server }, () => {
     await other.close();
   });
 
+  test("a cheap query does not wait behind every dirty expensive one, and they still run", async () => {
+    await limits({ "kyber.rerun_max_share": "100" });
+    const cheap = await new Live().subscribe("select id, v from a where id = 10");
+    assert.ok((await cheap.next())?.rows);
+    const hogs = new Live();
+    const statements = 6;
+    for (let i = 0; i < statements; i++) await hogs.subscribe(`select busy(0.3), count(*) + ${i} as n from b`);
+    const before = (await state()).reruns;
+    let stop = false;
+    const writer = (async () => {
+      while (!stop) {
+        await sql.unsafe("update b set v = v + 1 where id = 10");
+        await sleep(20);
+      }
+    })();
+    try {
+      await sleep(4000);
+      const waits: number[] = [];
+      for (let i = 0; i < 7; i++) {
+        const started = Date.now();
+        await sql.unsafe("update a set v = v + 1 where id = 10");
+        assert.ok((await cheap.next(15_000))?.edits);
+        waits.push(Date.now() - started);
+      }
+      waits.sort((x, y) => x - y);
+      assert.ok(waits[3]! < 1000, `the cheap query's middle wait was ${waits[3]} ms, with six expensive queries of 300 ms dirty`);
+      assert.ok((await state()).reruns - before >= statements * 2, "the expensive queries still run");
+    } finally {
+      stop = true;
+      await writer;
+    }
+    await limits({ "kyber.rerun_max_share": "10" });
+  });
+
   test("a query that catches its timeout's error ends the worker, and the next worker refuses it", { timeout: 60_000 }, async () => {
     await sql.unsafe("create function stubborn() returns int language plpgsql as $$ begin loop begin perform pg_sleep(1); exception when query_canceled then null; end; end loop; end $$");
     await limits({ "kyber.rerun_timeout": "100" });
