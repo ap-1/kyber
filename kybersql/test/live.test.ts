@@ -258,6 +258,19 @@ for (const mode of modes) {
       }
     });
 
+    if (mode === "server") {
+      test("a live query that calls the capture functions is refused, not left watching nothing", async () => {
+        for (const text of [
+          `select kyber.capture_begin()::text as c, id from ${t}_todos`,
+          `select kyber.capture_reset()::text as c, id from ${t}_todos`,
+          `select kyber.capture_reset()::text as a, kyber.capture_begin()::text as b, id from ${t}_todos`,
+          `select kyber.capture_end(null, null) as c, id from ${t}_todos`,
+        ]) {
+          await assert.rejects(sql.unsafe(text).watch(), (e) => e instanceof LiveError && /cannot call kyber\.capture_/.test(e.message), text);
+        }
+      });
+    }
+
     test("a query that writes, inside a function or through nextval(), fails, and writes nothing", async () => {
       await sql.unsafe(`drop table if exists ${t}_log cascade`);
       await sql.unsafe(`create table ${t}_log (id int primary key, note text not null)`);

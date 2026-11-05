@@ -109,10 +109,25 @@ emit(text *slot, text *sub, const char *op, const char *body, size_t len)
 	pfree(msg.data);
 }
 
+/*
+ * The worker captures each rerun itself. A live query that called these would end or restart the
+ * capture of its own run, and register a read set that watches nothing: stale for good, and past
+ * every refusal.
+ */
+static void
+refuse_in_worker(const char *name)
+{
+	if (MyBackendType == B_BG_WORKER)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("A live query cannot call %s", name)));
+}
+
 PG_FUNCTION_INFO_V1(kyber_capture_begin_sql);
 Datum
 kyber_capture_begin_sql(PG_FUNCTION_ARGS)
 {
+	refuse_in_worker("kyber.capture_begin()");
 	kyber_capture_begin();
 	PG_RETURN_VOID();
 }
@@ -123,8 +138,10 @@ kyber_capture_end_sql(PG_FUNCTION_ARGS)
 {
 	StringInfoData readset;
 	StringInfoData json;
-	bool		refused = kyber_capture_refused();
+	bool		refused;
 
+	refuse_in_worker("kyber.capture_end()");
+	refused = kyber_capture_refused();
 	initStringInfo(&readset);
 	initStringInfo(&json);
 	kyber_capture_end(&readset, &json);
@@ -147,6 +164,7 @@ PG_FUNCTION_INFO_V1(kyber_capture_reset_sql);
 Datum
 kyber_capture_reset_sql(PG_FUNCTION_ARGS)
 {
+	refuse_in_worker("kyber.capture_reset()");
 	kyber_capture_reset();
 	PG_RETURN_VOID();
 }
