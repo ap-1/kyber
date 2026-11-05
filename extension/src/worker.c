@@ -1171,7 +1171,7 @@ append_full_xid(StringInfo s, TransactionId xid)
  * again while a run's snapshot does not show it yet, so each is kept once.
  */
 static void
-on_hit(int64 id, TransactionId xid, XLogRecPtr lsn)
+reached(int64 id, TransactionId xid, XLogRecPtr lsn, bool reported)
 {
 	LiveQuery	   *q = get_query(id);
 	MemoryContext old;
@@ -1183,11 +1183,18 @@ on_hit(int64 id, TransactionId xid, XLogRecPtr lsn)
 	mark_dirty(q);
 	if (XLogRecPtrIsInvalid(q->pending) || lsn < q->pending)
 		q->pending = lsn;
-	if (list_member_int(q->txids, (int) xid))
+	if (reported && list_member_int(q->txids, (int) xid))
 		return;
 	old = MemoryContextSwitchTo(q->cxt);
 	q->txids = lappend_int(q->txids, (int) xid);
 	MemoryContextSwitchTo(old);
+}
+
+/* A commit as it is decoded reaches a query once, before any report of it: a report follows its decoding. */
+static void
+on_commit_hit(int64 id, TransactionId xid, XLogRecPtr lsn)
+{
+	reached(id, xid, lsn, false);
 }
 
 static void
@@ -1222,7 +1229,7 @@ worker_write(LogicalDecodingContext *ctx, XLogRecPtr lsn, TransactionId xid, boo
 		if (!*p)
 			break;
 		id = strtoll(p, &p, 10);
-		on_hit(id, hit, end);
+		reached(id, hit, end, true);
 	}
 }
 
@@ -3085,6 +3092,7 @@ kyber_worker_main(Datum arg)
 	ctl.entrysize = sizeof(PlanBucket);
 	kept_plans = hash_create("kyber worker kept plans", 256, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
 	count_invalidations();
+	kyber_commit_hit = on_commit_hit;
 
 	start_decoding();
 

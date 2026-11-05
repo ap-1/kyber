@@ -45,6 +45,7 @@
 #include "utils/builtins.h"
 #include "utils/catcache.h"
 #include "utils/datum.h"
+#include "utils/fmgroids.h"
 #include "utils/guc.h"
 #include "utils/hsearch.h"
 #include "utils/json.h"
@@ -54,6 +55,7 @@
 #include "utils/relcache.h"
 #include "utils/snapmgr.h"
 #include "utils/syscache.h"
+#include "utils/uuid.h"
 
 #include "kyber.h"
 
@@ -249,6 +251,53 @@ void
 kyber_append_key_part(StringInfo key, const char *hex)
 {
 	appendStringInfo(key, "%zu:%s", strlen(hex), hex);
+}
+
+/* A value's part of a row key: as binary_hex and kyber_append_key_part make it, without a call of the send function for the integers and uuids most keys are. */
+void
+kyber_append_key_value(StringInfo key, Oid send, Datum value)
+{
+	unsigned char bytes[16];
+	char		part[3 + sizeof(bytes) * 2 + 1];
+	int			n;
+	int			at;
+	uint64		v;
+	int			i;
+
+	switch (send)
+	{
+		case F_INT2SEND:
+			n = 2;
+			v = (uint64) (uint16) DatumGetInt16(value);
+			break;
+		case F_INT4SEND:
+			n = 4;
+			v = (uint64) (uint32) DatumGetInt32(value);
+			break;
+		case F_INT8SEND:
+			n = 8;
+			v = (uint64) DatumGetInt64(value);
+			break;
+		case F_UUID_SEND:
+			n = 16;
+			v = 0;
+			memcpy(bytes, DatumGetUUIDP(value)->data, 16);
+			break;
+		default:
+			{
+				char	   *hex = binary_hex(send, value);
+
+				kyber_append_key_part(key, hex);
+				pfree(hex);
+				return;
+			}
+	}
+	if (n < 16)
+		for (i = 0; i < n; i++)
+			bytes[i] = (unsigned char) (v >> (8 * (n - 1 - i)));
+	at = snprintf(part, 4, "%d:", n * 2);
+	at += hex_encode((const char *) bytes, n, part + at);
+	appendBinaryStringInfo(key, part, at);
 }
 
 /* The dependency on a table, validated: a table the stream cannot report is refused. */
@@ -552,7 +601,7 @@ record_key(CapRel *rel, TupleTableSlot *slot)
 			coarsen(rel);
 			return;
 		}
-		kyber_append_key_part(key_buf, binary_hex(rel->keysend[i], d));
+		kyber_append_key_value(key_buf, rel->keysend[i], d);
 	}
 	if (key_buf->len >= KYBER_KEY_SIZE)
 	{

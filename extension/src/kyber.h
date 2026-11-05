@@ -61,6 +61,8 @@ extern bool kyber_plan_shares_a_run(struct PlannedStmt *stmt);
 /* decoder.c, for the worker */
 struct LogicalDecodingContext;
 extern void kyber_decoder_set(struct LogicalDecodingContext *ctx, int64 id, const char *readset, Size size);
+/* Where a commit's hits go in the worker, which decodes in its own process and need not read them from text. */
+extern void (*kyber_commit_hit) (int64 id, TransactionId xid, XLogRecPtr lsn);
 extern void kyber_decoder_drop(struct LogicalDecodingContext *ctx, int64 id);
 
 /* worker.c */
@@ -68,5 +70,6 @@ extern void kyber_worker_init(void);
 
 /* a row key, one length-prefixed column at a time, each its binary form in hex (observer.c) */
 extern void kyber_append_key_part(StringInfo key, const char *hex);
+extern void kyber_append_key_value(StringInfo key, Oid send, Datum value);
 
 #endif

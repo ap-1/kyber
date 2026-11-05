@@ -134,6 +134,26 @@ describe("queries that differ by parameters or identity", { skip: skip || (modes
     await live.close();
   });
 
+  // Only the row's key can say it left: its new values are in no range the query read.
+  for (const [type, ...ids] of [["int2", "7", "-7"], ["int8", "9000000000", "-9000000000"], ["uuid", "00000000-0000-0000-0000-00000000000a", "ffffffff-0000-4000-8000-00000000000b"], ["text", "alpha", "beta"]] as const) {
+    test(`a row with a ${type} key that leaves the query's range reaches it`, async () => {
+      const t = `keyed_${type}`;
+      await sql.unsafe(`create table ${t} (id ${type} primary key, owner int not null)`);
+      await sql.unsafe(`create index on ${t} (owner)`);
+      await sql.unsafe(`insert into ${t} select ${type === "int2" ? "(g + 100)::int2" : type === "int8" ? "g::int8 + 100" : type === "uuid" ? "gen_random_uuid()" : "'k' || g"}, 1000 + g from generate_series(1, 300) g`);
+      for (const id of ids) await sql.unsafe(`insert into ${t} values ('${id}', 1)`);
+      await sql.unsafe(`analyze ${t}`);
+      const live = await sql.unsafe<{ id: unknown }[]>(`select id::text as id from ${t} where owner = $1 order by 1`, [1]).watch({ key: (r) => r.id });
+      assert.equal(live.data.length, 2);
+      for (const [i, id] of ids.entries()) {
+        await sql.unsafe(`update ${t} set owner = 2 where id = '${id}'`);
+        await live.sync();
+        assert.equal(live.data.length, 1 - i);
+      }
+      await live.close();
+    });
+  }
+
   // A family's plan is the plan cache's generic one, which it reaches after five custom plans and a generic one.
   const warm = async (lives: { sync(): Promise<void> }[], write: string) => {
     for (let i = 0; i < 8; i++) {

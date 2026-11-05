@@ -254,6 +254,8 @@ typedef struct State
 
 /* The plugin's state in this process, for the relcache callback, which takes no argument of it. */
 static State *current = NULL;
+
+void		(*kyber_commit_hit) (int64 id, TransactionId xid, XLogRecPtr lsn) = NULL;
 static bool callback_registered = false;
 
 /*
@@ -1270,20 +1272,13 @@ compute_key(State *st, ChangeView *v, int n, const AttrNumber *atts, const Oid *
 	{
 		AttrNumber	att = atts[i];
 		Datum		d;
-		bytea	   *b;
-		char	   *hex;
-		size_t		len;
 
 		if (nulls[att - 1])
 			return false;
 		d = values[att - 1];
 		if (TupleDescAttr(desc, att - 1)->attlen == -1 && VARATT_IS_EXTERNAL_ONDISK(DatumGetPointer(d)))
 			return false;
-		b = OidSendFunctionCall(send[i], d);
-		len = VARSIZE(b) - VARHDRSZ;
-		hex = palloc(len * 2 + 1);
-		hex[hex_encode(VARDATA(b), len, hex)] = '\0';
-		kyber_append_key_part(st->key, hex);
+		kyber_append_key_value(st->key, send[i], d);
 	}
 	return st->key->len < KYBER_KEY_SIZE;
 }
@@ -1655,6 +1650,14 @@ kyber_commit(LogicalDecodingContext *ctx, ReorderBufferTXN *txn, XLogRecPtr comm
 	if (st->hits == NIL)
 		return;
 	list_sort(st->hits, compare_subs);
+	if (kyber_commit_hit != NULL)
+	{
+		foreach(lc, st->hits)
+			kyber_commit_hit(((DSub *) lfirst(lc))->id, txn->xid, txn->end_lsn);
+		st->hits = NIL;
+		MemoryContextReset(st->txn_cxt);
+		return;
+	}
 	OutputPluginPrepareWrite(ctx, true);
 	appendStringInfo(ctx->out, "H %u %X/%X ", txn->xid, LSN_FORMAT_ARGS(txn->end_lsn));
 	foreach(lc, st->hits)
