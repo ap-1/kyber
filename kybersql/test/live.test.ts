@@ -29,20 +29,6 @@ describe("live queries without kyber", { skip: url ? false : "KYBER_TEST_PG name
       await sql.end();
     }
   });
-
-  test("refuse to start where the extension is created but not preloaded, saying so", async (t) => {
-    const sql = new Postgres(bare, { max: 2 });
-    try {
-      if ((await sql.query("select 1 from pg_available_extensions where name = 'kyber'")).length === 0) return t.skip("kyber is not installed on the test server");
-      // kyber.server() answers as it does on a server that did not preload the library.
-      await sql.query("create extension kyber");
-      await sql.query("create or replace function kyber.server() returns text language sql as 'select null::text'");
-      await assert.rejects(sql.watch("select 1::int4 as one"), (e) => e instanceof LiveError && /shared_preload_libraries = 'kyber'/.test(e.message) && /restart/.test(e.message));
-      assert.deepEqual(await sql.query("select 1::int4 as one"), [{ one: 1 }]);
-    } finally {
-      await sql.end();
-    }
-  });
 });
 
 describe("live queries", { skip }, () => {

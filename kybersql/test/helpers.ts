@@ -1,3 +1,6 @@
+import { execFileSync } from "node:child_process";
+import { existsSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { Postgres, type LiveBatch, type LiveEvent, type LiveQuery } from "../src/index.ts";
 
 /** Why the live tests skip on the test database: unless kyber is created in it and preloaded on its server. */
@@ -19,6 +22,53 @@ export async function dropWithWorker(admin: Postgres, name: string): Promise<voi
   await admin.query("select pg_terminate_backend(pid) from pg_stat_activity where datname = $1 and backend_type = 'kyber worker'", [name]);
   for (let i = 0; i < 100 && (await admin.query("select 1 from pg_replication_slots where database = $1 and active", [name])).length > 0; i++) await sleep(50);
   await admin.query(`drop database if exists ${name} with (force)`);
+}
+
+/** A throwaway cluster of a test's own, of the test server's Postgres, its kyber installed and preloaded, for what a shared server's other tests must not meet. */
+export interface OwnServer {
+  url: string;
+  /** Restarts it with these settings, until the next restart. */
+  restart(settings?: Record<string, string>): void;
+  stop(): void;
+}
+
+/** Why a test cannot have a server of its own: unless the test server's Postgres can be run from here. */
+export async function ownServerSkip(url: string | undefined): Promise<string | false> {
+  const skip = await liveSkip(url);
+  if (skip) return skip;
+  const bin = await bindir(url!);
+  return existsSync(`${bin}/initdb`) ? false : `the test server's Postgres is not on this machine (${bin})`;
+}
+
+async function bindir(url: string): Promise<string> {
+  const sql = new Postgres(url, { max: 1 });
+  try {
+    return (await sql.query<{ setting: string }>("select setting from pg_config where name = 'BINDIR'"))[0]!.setting;
+  } finally {
+    await sql.end();
+  }
+}
+
+/** Starts one on the port 50 above the test server's. */
+export async function ownServer(testUrl: string): Promise<OwnServer> {
+  const bin = await bindir(testUrl);
+  const port = Number(new URL(testUrl).port) + 50;
+  const cluster = fileURLToPath(new URL("../../scripts/cluster.sh", import.meta.url));
+  const run = (...args: string[]) => execFileSync("bash", [cluster, ...args], { env: { ...process.env, KYBER_PRELOAD: "1" }, stdio: ["ignore", "pipe", "ignore"] }).toString().trim();
+  run("stop", String(port));
+  const url = run("start", bin, String(port));
+  const dir = `/tmp/kyber-cluster-${port}`;
+  const admin = new Postgres(url, { max: 1 });
+  await admin.query("create extension kyber");
+  await admin.end();
+  return {
+    url,
+    restart(settings = {}) {
+      const options = Object.entries(settings).map(([name, value]) => `-c ${name}=${value}`).join(" ");
+      execFileSync(`${bin}/pg_ctl`, ["-D", dir, "-o", `-p ${port} -k /tmp ${options}`, "-l", `${dir}.log`, "-w", "restart"], { env: { ...process.env, LANG: "en_US.UTF-8" }, stdio: "ignore" });
+    },
+    stop: () => void run("stop", String(port)),
+  };
 }
 
 /** Reads a live query's batches in the background, for a test to await one at a time. */
