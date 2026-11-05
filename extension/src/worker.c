@@ -2878,6 +2878,19 @@ delta_after_run(LiveQuery *q, SPIPlanPtr plan, LiveResult *result, uint64 stamp,
 }
 
 /*
+ * A query's settings, for the subtransaction a run or the delta path works in. A value's binary form follows the client's encoding, and read sets, rows and the delta path's keys are compared in the server's: client_encoding stays as the worker set it. Nothing here reaches a client but through kyber.next.
+ */
+static void
+apply_settings(LiveQuery *q)
+{
+	int			i;
+
+	for (i = 0; i + 1 < q->nsettings; i += 2)
+		if (q->settings[i] && q->settings[i + 1] && pg_strcasecmp(q->settings[i], "client_encoding") != 0)
+			(void) set_config_option(q->settings[i], q->settings[i + 1], PGC_USERSET, PGC_S_SESSION, GUC_ACTION_LOCAL, true, ERROR, false);
+}
+
+/*
  * One attempt at a run, inside the batch's transaction, as the query's role, with its settings; the
  * observer captures what it read. Fresh, it parses the statement and infers its parameters' types,
  * as the extended protocol does, and keeps the types. Kept, it runs the plan kept for those types,
@@ -2913,10 +2926,7 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 		RowsDest	dest;
 
 		enter_role(q, &save_user, &save_sec);
-		for (i = 0; i + 1 < q->nsettings; i += 2)
-			/* A value's binary form follows the client's encoding, and read sets and rows are compared in the server's. Nothing here reaches a client but through kyber.next. */
-			if (q->settings[i] && q->settings[i + 1] && pg_strcasecmp(q->settings[i], "client_encoding") != 0)
-				(void) set_config_option(q->settings[i], q->settings[i + 1], PGC_USERSET, PGC_S_SESSION, GUC_ACTION_LOCAL, true, ERROR, false);
+		apply_settings(q);
 
 		if (refused_key != 0 && key_hash(q->key, q->keylen) == refused_key)
 			ereport(ERROR,
@@ -3965,13 +3975,10 @@ delta_prepare(KeptPlan *k, Snapshot snap, MemoryContext batch)
 		int			save_sec;
 		DeltaEval  *ev;
 		ListCell   *lc;
-		int			i;
 
 		GetUserIdAndSecContext(&save_user, &save_sec);
 		SetUserIdAndSecContext(any->role, save_sec | SECURITY_LOCAL_USERID_CHANGE);
-		for (i = 0; i + 1 < any->nsettings; i += 2)
-			if (any->settings[i] && any->settings[i + 1])
-				(void) set_config_option(any->settings[i], any->settings[i + 1], PGC_USERSET, PGC_S_SESSION, GUC_ACTION_LOCAL, true, ERROR, false);
+		apply_settings(any);
 		ev = kyber_delta_eval_begin(k->delta, any->nptypes, any->ptypes);
 		foreach(lc, members)
 		{
