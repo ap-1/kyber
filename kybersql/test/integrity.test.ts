@@ -68,12 +68,18 @@ describe("the change stream inside the server", { skip: skip || (modes.includes(
     const channel = String(1_000_000 + Math.floor(Math.random() * 1_000_000));
     const [{ id, epoch }] = (await sql.query<{ id: string; epoch: string }>("select id::text, epoch::text from kyber.subscribe($1, 'select v from integ_dup order by pos, id')", [channel])) as [{ id: string; epoch: string }];
     let after = "0";
+    const bodies: { rows?: string[][]; edits?: unknown[]; digest?: string }[] = [];
+    // The next body with something in it: a rerun that changed nothing is an empty edit, which a commit elsewhere can cause (DDL that invalidates every relation).
     const next = async () => {
       for (let i = 0; i < 50; i++) {
+        const body = bodies.shift();
+        if (body) {
+          if (body.edits?.length === 0) continue;
+          return body;
+        }
         const rows = await sql.query<{ seq: string; sub: string; body: string }>("select seq::text, sub::text, body from kyber.next($1, $2, 200, $3)", [channel, after, epoch]);
-        const mine = rows.find((r) => r.sub === id);
+        for (const r of rows) if (r.sub === id) bodies.push(JSON.parse(r.body));
         if (rows.length) after = rows.at(-1)!.seq;
-        if (mine) return JSON.parse(mine.body) as { rows?: string[][]; edits?: unknown[]; digest?: string };
       }
       throw new Error("no body arrived");
     };
