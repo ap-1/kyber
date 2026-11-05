@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
+import net from "node:net";
 import { fileURLToPath } from "node:url";
 import { Postgres, type LiveBatch, type LiveEvent, type LiveQuery } from "../src/index.ts";
 
@@ -49,10 +50,23 @@ async function bindir(url: string): Promise<string> {
   }
 }
 
-/** Starts one on the port 50 above the test server's. */
+/** The first port from `start` nothing listens on. */
+async function freePort(start: number): Promise<number> {
+  for (let port = start; port < start + 30; port++) {
+    const free = await new Promise<boolean>((resolve) => {
+      const s = net.createServer();
+      s.once("error", () => resolve(false));
+      s.listen(port, "127.0.0.1", () => s.close(() => resolve(true)));
+    });
+    if (free) return port;
+  }
+  throw new Error(`No free port from ${start}`);
+}
+
+/** Starts one on the first free port from 50 above the test server's. */
 export async function ownServer(testUrl: string): Promise<OwnServer> {
   const bin = await bindir(testUrl);
-  const port = Number(new URL(testUrl).port) + 50;
+  const port = await freePort(Number(new URL(testUrl).port) + 50);
   const cluster = fileURLToPath(new URL("../../scripts/cluster.sh", import.meta.url));
   const run = (...args: string[]) => execFileSync("bash", [cluster, ...args], { env: { ...process.env, KYBER_PRELOAD: "1" }, stdio: ["ignore", "pipe", "ignore"] }).toString().trim();
   run("stop", String(port));

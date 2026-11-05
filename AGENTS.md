@@ -21,7 +21,7 @@ Kyber makes any Postgres query live: its result now, then again after every comm
 ## Checks
 
 - `nub run typecheck` in `kybersql/`.
-- `KYBER_TEST_PG=<url> nub run test` in `kybersql/`: the driver, and live queries where the extension is created in that database and preloaded on its server. `KYBER_ORACLE=<rounds>` runs the oracle too. Some tests make and drop databases of their own on that server (`kyber_test_bare`, `kyber_test_precision`, `kyber_test_shared`, `kyber_test_prepared`, `kyber_test_types`), and `test/server.test.ts` runs a throwaway cluster of its own, of that server's Postgres, on the port 50 above it, for settings no other test may meet.
+- `KYBER_TEST_PG=<url> nub run test` in `kybersql/`: the driver, and live queries where the extension is created in that database and preloaded on its server. `KYBER_ORACLE=<rounds>` runs the oracle too. Some tests make and drop databases of their own on that server (`kyber_test_bare`, `kyber_test_precision`, `kyber_test_shared`, `kyber_test_prepared`, `kyber_test_types`), and `test/server.test.ts` runs a throwaway cluster of its own, of that server's Postgres, on the first free port from 50 above it, for settings no other test may meet.
 - `make -C extension installcheck PG_CONFIG=<pg_config>` against a running server with the extension installed and preloaded.
 
 ## Rules
