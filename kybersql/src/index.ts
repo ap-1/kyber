@@ -149,6 +149,8 @@ function postgresQuery(value: unknown): StandardQueryV1.Query {
 function fromStandard<T>(value: unknown, input: unknown, cancel: Cancel | undefined): Statement<T> {
   const q = postgresQuery(value);
   const params = q.encode(input);
+  if (params.length === 0 && typeof input === "object" && input !== null && Object.keys(input).length > 0)
+    throw new TypeError("This query takes no input, so what was passed for it would be dropped: options go after it, as query(q, undefined, { signal })");
   for (const p of params)
     if (p !== null && typeof p !== "string") throw new TypeError(`A Postgres query's encode must return text or null, not ${typeof p}`);
   return { text: q.text, params: params as (string | null)[], decode: (rows) => q.decode(rows) as T, cancel, ...(q.key ? { key: q.key } : {}), ordered: q.ordered === true, ...typedOf<T>(q) };

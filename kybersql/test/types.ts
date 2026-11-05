@@ -14,6 +14,16 @@ declare const unordered: Query<Todo[]>;
 declare const count: Query<{ open: bigint }>;
 declare const maybe: Query<Todo | null>;
 declare const noInput: StandardQueryV1<{}, Todo[], "postgres">;
+// As Reylo types a query with no parameters.
+declare const reyloEmpty: StandardQueryV1<Record<never, never>, Todo[], "postgres">;
+declare const emptyOrdered: StandardQueryV1<Record<never, never>, Todo[], "postgres"> & { readonly "~standard": { readonly query: { readonly ordered: true } } };
+declare const emptyOne: StandardQueryV1<Record<never, never>, { n: bigint }, "postgres">;
+declare const undefinedInput: StandardQueryV1<undefined, Todo[], "postgres">;
+declare const voidInput: StandardQueryV1<void, Todo[], "postgres">;
+declare const orUndefined: StandardQueryV1<{ owner: string } | undefined, Todo[], "postgres">;
+declare const optional: StandardQueryV1<{ owner?: string }, Todo[], "postgres">;
+declare const anyInput: StandardQueryV1<any, Todo[], "postgres">;
+declare const unknownInput: StandardQueryV1<unknown, Todo[], "postgres">;
 
 /** Holds only where the two types are the same, in both directions, `any` apart. */
 type Equal<A, B> = (<X>() => X extends A ? 1 : 2) extends <X>() => X extends B ? 1 : 2 ? true : false;
@@ -59,6 +69,41 @@ export async function queries() {
   await sql.query<{ n: bigint }>(ordered, { owner: "ada" });
   // @ts-expect-error: a statement is a string or a Standard Query
   await sql.query(1);
+
+  // A query that takes nothing: an object in the input's place is refused, options meant for the next argument above all.
+  await sql.query(reyloEmpty);
+  await sql.query(reyloEmpty, undefined);
+  await sql.query(reyloEmpty, undefined, { signal });
+  // @ts-expect-error: the options go after the input
+  await sql.query(reyloEmpty, { signal });
+  // @ts-expect-error: it takes nothing
+  await sql.query(reyloEmpty, { nonsense: 1 });
+  // @ts-expect-error: the options go after the input
+  await sql.query(noInput, { signal });
+  // @ts-expect-error: the options go after the input
+  await sql.watch(emptyOrdered, { onAdded() {}, signal });
+  // @ts-expect-error: the options go after the input
+  await sql.watch(emptyOne, { onValue() {} });
+  await sql.watch(emptyOrdered, undefined, { onAdded: (e) => e.row.id satisfies string });
+  await sql.watch(emptyOne, undefined, { onValue: (v) => v.n satisfies bigint });
+
+  // An input that may be undefined is optional as it is.
+  await sql.query(undefinedInput);
+  await sql.query(undefinedInput, undefined, { signal });
+  await sql.query(voidInput);
+  await sql.query(orUndefined);
+  await sql.query(orUndefined, { owner: "ada" });
+  // @ts-expect-error: owner is text
+  await sql.query(orUndefined, { owner: 1 });
+  // An input with optional keys alone is optional, and options are not one.
+  await sql.query(optional);
+  await sql.query(optional, { owner: "ada" }, { signal });
+  // @ts-expect-error: the options go after the input
+  await sql.query(optional, { signal });
+  // Any and unknown take anything.
+  await sql.query(anyInput, { anything: 1 });
+  await sql.query(unknownInput, { anything: 1 });
+  await sql.query(unknownInput);
 }
 
 export async function transactions() {

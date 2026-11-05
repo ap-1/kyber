@@ -474,6 +474,11 @@ describe("the Postgres client", { skip }, () => {
       }
     });
 
+    test("options in the place of a query's input are refused, where it takes none", async () => {
+      await assert.rejects(sql.query(q, { signal: new AbortController().signal } as never), /takes no input/);
+      await assert.rejects(sql.watch(q, { onValue() {} } as never), /takes no input/);
+    });
+
     test("AbortSignal.timeout is a timeout for one call", async () => {
       await assert.rejects(sql.query(slow, [], { signal: AbortSignal.timeout(50) }), (e: Error) => e.name === "TimeoutError");
     });
