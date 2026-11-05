@@ -71,9 +71,10 @@ describe("the change stream inside the server", { skip: skip || (modes.includes(
     const next = async () => {
       for (let i = 0; i < 50; i++) {
         const rows = await sql.unsafe<{ seq: string; sub: string; body: string }[]>("select seq::text, sub::text, body from kyber.next($1, $2, 200, $3)", [channel, after, epoch]);
-        const mine = rows.find((r) => r.sub === id);
+        const mine = rows.map((r) => (r.sub === id ? (JSON.parse(r.body) as { rows?: string[][]; edits?: unknown[]; digest?: string }) : undefined)).find((b) => b && !(b.edits && b.edits.length === 0));
         if (rows.length) after = rows.at(-1)!.seq;
-        if (mine) return JSON.parse(mine.body) as { rows?: string[][]; edits?: unknown[]; digest?: string };
+        // A rerun that changes nothing delivers an empty edit, whenever one happens: the bodies this test reads are those with something in them.
+        if (mine) return mine;
       }
       throw new Error("no body arrived");
     };
@@ -127,7 +128,8 @@ describe("the change stream inside the server", { skip: skip || (modes.includes(
     await live.sync();
     const batches = reader.drain();
     assert.equal(live.repairs, 1);
-    assert.ok(batches.at(-1)!.resynced, "the batch after the repair is marked resynced");
+    // An empty delivery can find the gap before the second write does, so the repair is not always the last batch.
+    assert.ok(batches.some((b) => b.resynced), "the batch after the repair is marked resynced");
     assert.deepEqual(
       batches.flatMap((b) => b.events.map((e) => [e.kind, (e as { row: { id: number } }).row.id])),
       [["added", 1], ["added", 2]],
