@@ -1,135 +1,131 @@
 // The live oracle, heavier: many statement shapes, live at once, under concurrent transactions
 // with savepoints and rollbacks. After every round of writes, each live result must come to equal
 // a fresh run of its statement, and every batch's events must rebuild its value from the one
-// before. Runs with KYBER_ORACLE set (rounds), in every place the database lets live queries rerun,
-// or with KYBER_TEST_LIVE also set, on the standby it names, with the writes on KYBER_TEST_PG.
+// before. Runs with KYBER_ORACLE set (rounds), and with KYBER_TEST_LIVE also set, on the standby it
+// names, with the writes on KYBER_TEST_PG.
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { Postgres } from "../src/index.ts";
-import { apply, liveModes, Reader, replacer, sleep } from "./helpers.ts";
+import { apply, liveSkip, Reader, replacer, sleep } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const rounds = Number(process.env.KYBER_ORACLE ?? 0);
 const standby = process.env.KYBER_TEST_LIVE;
-const { modes, skip: noLive } = !rounds ? { modes: [], skip: "KYBER_ORACLE is not set" } : standby ? { modes: ["server" as const], skip: false as const } : await liveModes(url);
-const skip = !url ? "KYBER_TEST_PG names no test database" : noLive;
+const skip = rounds ? await liveSkip(standby ?? url) : "KYBER_ORACLE is not set";
 
-if (skip) describe("the live oracle", { skip }, () => {});
+describe("the live oracle", { skip }, () => {
+  const sql = new Postgres(url!, standby ? { max: 8, live: standby } : { max: 8 });
+  // Nested loops, so that inner scans probe an index once per outer row: the worker runs each query with the settings it subscribed with.
+  const as = { settings: { enable_hashjoin: "off", enable_mergejoin: "off" } };
+  const p = "oracle";
+  before(async () => {
+    await sql.query(`drop table if exists ${p}_tasks, ${p}_members, ${p}_projects cascade`);
+    await sql.query(`create table ${p}_projects (id int primary key, name text not null, archived bool not null default false)`);
+    await sql.query(`create table ${p}_members (project int not null, member int not null, primary key (project, member))`);
+    await sql.query(`create table ${p}_tasks (id int primary key, project int not null, title text not null, done bool not null, due date)`);
+    await sql.query(`create index on ${p}_tasks (project, due)`);
+    await sql.query(`create index on ${p}_members (member)`);
+    await sql.query(`create or replace function ${p}_open(project int) returns bigint language plpgsql stable as $$
+      begin return (select count(*) from ${p}_tasks t where t.project = $1 and not t.done); end $$`);
+    await sql.query(`insert into ${p}_projects select g, 'p' || g, false from generate_series(1, 8) g`);
+    await sql.query(`insert into ${p}_members select g % 8 + 1, g % 5 from generate_series(1, 20) g on conflict do nothing`);
+    await sql.query(`insert into ${p}_tasks select g, g % 8 + 1, 't' || g, g % 3 = 0, date '2026-01-01' + g from generate_series(1, 60) g`);
+    await sql.query(`analyze ${p}_projects, ${p}_members, ${p}_tasks`);
+  });
+  after(() => sql.end());
 
-for (const mode of modes) {
-  describe(`the live oracle, ${mode}`, () => {
-    // Nested loops, so that inner scans probe an index once per outer row.
-    const sql = new Postgres(url!, { max: 8, live: standby ?? { mode }, connection: { enable_hashjoin: "off", enable_mergejoin: "off" } });
-    const p = `oracle_${mode}`;
-    before(async () => {
-      await sql.unsafe(`drop table if exists ${p}_tasks, ${p}_members, ${p}_projects cascade`);
-      await sql.unsafe(`create table ${p}_projects (id int primary key, name text not null, archived bool not null default false)`);
-      await sql.unsafe(`create table ${p}_members (project int not null, member int not null, primary key (project, member))`);
-      await sql.unsafe(`create table ${p}_tasks (id int primary key, project int not null, title text not null, done bool not null, due date)`);
-      await sql.unsafe(`create index on ${p}_tasks (project, due)`);
-      await sql.unsafe(`create index on ${p}_members (member)`);
-      await sql.unsafe(`create or replace function ${p}_open(project int) returns bigint language plpgsql stable as $$
-        begin return (select count(*) from ${p}_tasks t where t.project = $1 and not t.done); end $$`);
-      await sql.unsafe(`insert into ${p}_projects select g, 'p' || g, false from generate_series(1, 8) g`);
-      await sql.unsafe(`insert into ${p}_members select g % 8 + 1, g % 5 from generate_series(1, 20) g on conflict do nothing`);
-      await sql.unsafe(`insert into ${p}_tasks select g, g % 8 + 1, 't' || g, g % 3 = 0, date '2026-01-01' + g from generate_series(1, 60) g`);
-      await sql.unsafe(`analyze ${p}_projects, ${p}_members, ${p}_tasks`);
-    });
-    after(() => sql.end());
+  test(`${rounds} rounds of concurrent writes`, async () => {
+    const statements: { text: string; key?: (r: Record<string, unknown>) => unknown }[] = [
+      { text: `select id, title, done from ${p}_tasks where project = 3 order by id`, key: (r) => r.id },
+      { text: `select id, due from ${p}_tasks where project = 2 and due between '2026-01-10' and '2026-02-10' order by due, id` },
+      { text: `select t.id, t.title from ${p}_members m join ${p}_tasks t on t.project = m.project where m.member = 1 and not t.done order by t.id`, key: (r) => r.id },
+      { text: `select p.id, p.name from ${p}_projects p where not p.archived and exists (select 1 from ${p}_members m where m.project = p.id and m.member = 2) order by p.id`, key: (r) => r.id },
+      { text: `select project, count(*)::int4 as n, count(*) filter (where done)::int4 as finished from ${p}_tasks group by project order by project` },
+      { text: `select id, title from ${p}_tasks where not done order by due desc, id limit 5`, key: (r) => r.id },
+      { text: `select p.id, ${p}_open(p.id) as open from ${p}_projects p where p.id in (1, 4) order by p.id` },
+      { text: `select count(*)::int4 as n from ${p}_tasks where project = 5 and due is null` },
+    ];
+    const lives = await Promise.all(statements.map((s) => sql.watch<Record<string, unknown>>(s.text, [], s.key ? { key: s.key, as } : { as })));
+    const readers = lives.map((l) => new Reader(l));
+    const states: Record<string, unknown>[][] = [];
+    for (const r of readers) states.push((await r.next(10_000)).value);
 
-    test(`${rounds} rounds of concurrent writes`, async () => {
-      const statements: { text: string; key?: (r: Record<string, unknown>) => unknown }[] = [
-        { text: `select id, title, done from ${p}_tasks where project = 3 order by id`, key: (r) => r.id },
-        { text: `select id, due from ${p}_tasks where project = 2 and due between '2026-01-10' and '2026-02-10' order by due, id` },
-        { text: `select t.id, t.title from ${p}_members m join ${p}_tasks t on t.project = m.project where m.member = 1 and not t.done order by t.id`, key: (r) => r.id },
-        { text: `select p.id, p.name from ${p}_projects p where not p.archived and exists (select 1 from ${p}_members m where m.project = p.id and m.member = 2) order by p.id`, key: (r) => r.id },
-        { text: `select project, count(*)::int4 as n, count(*) filter (where done)::int4 as finished from ${p}_tasks group by project order by project` },
-        { text: `select id, title from ${p}_tasks where not done order by due desc, id limit 5`, key: (r) => r.id },
-        { text: `select p.id, ${p}_open(p.id) as open from ${p}_projects p where p.id in (1, 4) order by p.id` },
-        { text: `select count(*)::int4 as n from ${p}_tasks where project = 5 and due is null` },
-      ];
-      const lives = await Promise.all(statements.map((s) => sql.unsafe<Record<string, unknown>[]>(s.text).watch(s.key ? { key: s.key } : {})));
-      const readers = lives.map((l) => new Reader(l));
-      const states: Record<string, unknown>[][] = [];
-      for (const r of readers) states.push((await r.next(10_000)).value);
+    let seed = 12345;
+    const rand = (n: number) => ((seed = (seed * 1103515245 + 12345) % 2 ** 31), seed % n);
+    const write = (): string => {
+      switch (rand(9)) {
+        case 0:
+          return `insert into ${p}_tasks values (${100 + rand(200)}, ${1 + rand(8)}, 'n${rand(50)}', ${rand(2) === 1}, ${rand(4) === 0 ? "null" : `date '2026-01-01' + ${rand(90)}`}) on conflict (id) do update set title = excluded.title, due = excluded.due`;
+        case 1:
+          return `update ${p}_tasks set project = ${1 + rand(8)} where id = ${1 + rand(80)}`;
+        case 2:
+          return `update ${p}_tasks set done = not done where id = ${1 + rand(80)}`;
+        case 3:
+          return `update ${p}_tasks set due = ${rand(3) === 0 ? "null" : `date '2026-01-01' + ${rand(90)}`} where id = ${1 + rand(80)}`;
+        case 4:
+          return `delete from ${p}_tasks where id = ${1 + rand(300)}`;
+        case 5:
+          return `insert into ${p}_members values (${1 + rand(8)}, ${rand(5)}) on conflict do nothing`;
+        case 6:
+          return `delete from ${p}_members where project = ${1 + rand(8)} and member = ${rand(5)}`;
+        case 7:
+          return `update ${p}_projects set archived = not archived where id = ${1 + rand(8)}`;
+        default:
+          return `update ${p}_tasks set title = title || '.' where project = ${1 + rand(8)} and id % 7 = ${rand(7)}`;
+      }
+    };
+    // A transaction of a few writes, with a savepoint rolled back half the time, and the whole
+    // transaction rolled back one time in five.
+    const writer = async () => {
+      for (let i = 0; i < 15; i++) {
+        await sql
+          .transaction(async (tx) => {
+            await tx.query(write());
+            await tx.query("savepoint s");
+            await tx.query(write());
+            if (rand(2) === 0) await tx.query("rollback to savepoint s");
+            await tx.query(write());
+            if (rand(5) === 0) throw new Error("rolled back");
+          })
+          .catch((e: Error) => {
+            if (e.message !== "rolled back" && !/deadlock|could not serialize/.test(e.message)) throw e;
+          });
+      }
+    };
 
-      let seed = 12345;
-      const rand = (n: number) => ((seed = (seed * 1103515245 + 12345) % 2 ** 31), seed % n);
-      const write = (): string => {
-        switch (rand(9)) {
-          case 0:
-            return `insert into ${p}_tasks values (${100 + rand(200)}, ${1 + rand(8)}, 'n${rand(50)}', ${rand(2) === 1}, ${rand(4) === 0 ? "null" : `date '2026-01-01' + ${rand(90)}`}) on conflict (id) do update set title = excluded.title, due = excluded.due`;
-          case 1:
-            return `update ${p}_tasks set project = ${1 + rand(8)} where id = ${1 + rand(80)}`;
-          case 2:
-            return `update ${p}_tasks set done = not done where id = ${1 + rand(80)}`;
-          case 3:
-            return `update ${p}_tasks set due = ${rand(3) === 0 ? "null" : `date '2026-01-01' + ${rand(90)}`} where id = ${1 + rand(80)}`;
-          case 4:
-            return `delete from ${p}_tasks where id = ${1 + rand(300)}`;
-          case 5:
-            return `insert into ${p}_members values (${1 + rand(8)}, ${rand(5)}) on conflict do nothing`;
-          case 6:
-            return `delete from ${p}_members where project = ${1 + rand(8)} and member = ${rand(5)}`;
-          case 7:
-            return `update ${p}_projects set archived = not archived where id = ${1 + rand(8)}`;
-          default:
-            return `update ${p}_tasks set title = title || '.' where project = ${1 + rand(8)} and id % 7 = ${rand(7)}`;
-        }
-      };
-      // A transaction of a few writes, with a savepoint rolled back half the time, and the whole
-      // transaction rolled back one time in five.
-      const writer = async () => {
-        for (let i = 0; i < 15; i++) {
-          await sql
-            .transaction(async (tx) => {
-              await tx.unsafe(write());
-              await tx.unsafe("savepoint s");
-              await tx.unsafe(write());
-              if (rand(2) === 0) await tx.unsafe("rollback to savepoint s");
-              await tx.unsafe(write());
-              if (rand(5) === 0) throw new Error("rolled back");
-            })
-            .catch((e: Error) => {
-              if (e.message !== "rolled back" && !/deadlock|could not serialize/.test(e.message)) throw e;
-            });
-        }
-      };
-
-      // Every live result must come to equal a fresh run of its statement, each batch's events
-      // rebuilding its value from the one before.
-      const settle = async (when: string) => {
-        for (let i = 0; i < statements.length; i++) {
-          const fresh = await sql.unsafe<Record<string, unknown>[]>(statements[i]!.text);
-          const deadline = Date.now() + 3_000;
-          for (;;) {
-            for (const b of readers[i]!.drain()) {
-              const rebuilt = apply(states[i]!, b.events as never);
-              assert.equal(JSON.stringify(rebuilt, replacer), JSON.stringify(b.value, replacer), `${when}: a batch's events rebuild its value (${statements[i]!.text})`);
-              states[i] = b.value;
-            }
-            if (readers[i]!.error) throw readers[i]!.error;
-            if (JSON.stringify(states[i], replacer) === JSON.stringify(fresh, replacer)) break;
-            if (Date.now() > deadline) assert.deepEqual(states[i], fresh, `${when}: ${statements[i]!.text}`);
-            await sleep(20);
+    // Every live result must come to equal a fresh run of its statement, each batch's events
+    // rebuilding its value from the one before.
+    const settle = async (when: string) => {
+      for (let i = 0; i < statements.length; i++) {
+        const fresh = await sql.query<Record<string, unknown>>(statements[i]!.text);
+        const deadline = Date.now() + 3_000;
+        for (;;) {
+          for (const b of readers[i]!.drain()) {
+            const rebuilt = apply(states[i]!, b.events as never);
+            assert.equal(JSON.stringify(rebuilt, replacer), JSON.stringify(b.value, replacer), `${when}: a batch's events rebuild its value (${statements[i]!.text})`);
+            states[i] = b.value;
           }
-        }
-      };
-
-      for (let round = 0; round < rounds; round++) {
-        // Concurrent transactions, for the races; a change one of them misses can hide behind a
-        // later commit that reruns the query anyway, so then single writes, each checked alone.
-        await Promise.all([writer(), writer(), writer(), writer()]);
-        await settle(`round ${round}`);
-        for (let step = 0; step < 6; step++) {
-          const w = write();
-          await sql.unsafe(w);
-          await settle(`round ${round}, after ${w}`);
+          if (readers[i]!.error) throw readers[i]!.error;
+          if (JSON.stringify(states[i], replacer) === JSON.stringify(fresh, replacer)) break;
+          if (Date.now() > deadline) assert.deepEqual(states[i], fresh, `${when}: ${statements[i]!.text}`);
+          await sleep(20);
         }
       }
-      // A clean stream: no result was found to differ from the worker's.
-      assert.deepEqual(lives.map((l) => l.repairs), lives.map(() => 0));
-      await Promise.all(lives.map((l) => l.close()));
-    });
+    };
+
+    for (let round = 0; round < rounds; round++) {
+      // Concurrent transactions, for the races; a change one of them misses can hide behind a
+      // later commit that reruns the query anyway, so then single writes, each checked alone.
+      await Promise.all([writer(), writer(), writer(), writer()]);
+      await settle(`round ${round}`);
+      for (let step = 0; step < 6; step++) {
+        const w = write();
+        await sql.query(w);
+        await settle(`round ${round}, after ${w}`);
+      }
+    }
+    // A clean stream: no result was found to differ from the worker's.
+    assert.deepEqual(lives.map((l) => l.repairs), lives.map(() => 0));
+    await Promise.all(lives.map((l) => l.close()));
   });
-}
+});

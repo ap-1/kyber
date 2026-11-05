@@ -1,4 +1,4 @@
--- What the observer records for each shape of query. Oids vary, so they are blanked.
+-- What the observer refuses and runs, for each shape of query: through kyber.subscribe and kyber.next, as a client's are.
 CREATE TABLE items (id int PRIMARY KEY, owner text NOT NULL, at timestamptz NOT NULL, title text);
 CREATE INDEX ON items (owner, at);
 INSERT INTO items SELECT g, 'u' || (g % 10), timestamptz '2026-01-01 00:00+00' + g * interval '1 hour', 't' || g FROM generate_series(1, 500) g;
@@ -6,55 +6,65 @@ CREATE TABLE notes (id int, body text);
 CREATE UNLOGGED TABLE scratch (id int);
 CREATE MATERIALIZED VIEW counts AS SELECT owner, count(*) FROM items GROUP BY owner;
 ANALYZE items;
+CREATE SEQUENCE channels;
 
-CREATE FUNCTION captured(q text) RETURNS text LANGUAGE plpgsql AS $$
-DECLARE r text;
+-- A query made live on a channel of its own: its error, or how many rows its first result has. Given
+-- a write, the write commits after that, and the outcome is the error, or how many edits the next
+-- result has. The channel's nextval commits first: a worker starting waits for every transaction with
+-- an xid to end, and kyber.subscribe waits for the worker. The subscription has to commit before the
+-- worker can read it.
+CREATE PROCEDURE live(q text, params text[] DEFAULT NULL, settings text[] DEFAULT NULL, write text DEFAULT NULL, INOUT outcome text DEFAULT NULL) LANGUAGE plpgsql AS $$
+DECLARE
+  channel bigint;
+  s record;
+  r record;
+  seen bigint := 0;
 BEGIN
-  PERFORM kyber.capture_begin();
-  EXECUTE q;
-  r := kyber.capture_end(NULL, NULL);
-  RETURN regexp_replace(r, '"oid":[0-9]+', '"oid":_', 'g');
+  channel := nextval('channels');
+  COMMIT;
+  SELECT * INTO s FROM kyber.subscribe(channel, q, params, settings);
+  COMMIT;
+  FOR i IN 1..100 LOOP
+    outcome := NULL;
+    FOR r IN SELECT seq, sub, body::jsonb AS body FROM kyber.next(channel, seen, 200, s.epoch) LOOP
+      seen := greatest(seen, r.seq);
+      IF r.sub = s.id AND r.body ? 'error' THEN
+        outcome := r.body->>'error';
+      ELSIF r.sub = s.id AND r.body ? 'rows' AND write IS NULL THEN
+        outcome := jsonb_array_length(r.body->'rows') || ' rows';
+      ELSIF r.sub = s.id AND r.body ? 'rows' THEN
+        EXECUTE write;
+        COMMIT;
+      ELSIF r.sub = s.id AND r.body ? 'edits' THEN
+        outcome := jsonb_array_length(r.body->'edits') || ' edits';
+      END IF;
+    END LOOP;
+    EXIT WHEN outcome IS NOT NULL;
+  END LOOP;
+  PERFORM kyber.unsubscribe(s.id);
 END $$;
 
 -- A range on an index, and the keys of the rows returned.
-SELECT captured($$SELECT id FROM items WHERE owner = 'u3' AND at < '2026-01-05' ORDER BY at$$);
+CALL live($$SELECT id FROM items WHERE owner = 'u3' AND at < '2026-01-05' ORDER BY at$$);
 -- A sequential scan: the whole table.
-SELECT captured($$SELECT count(*) FROM items$$);
+CALL live($$SELECT count(*) FROM items$$);
 -- A table without a replica identity: the whole table, even through an index.
-SELECT captured($$SELECT * FROM notes$$);
+CALL live($$SELECT * FROM notes$$);
 -- Refused: the clock, a random value, a sequence, an unlogged table, a materialized view, a catalog.
-SELECT captured($$SELECT id FROM items WHERE at > now()$$);
-SELECT captured($$SELECT id FROM items WHERE at > CURRENT_TIMESTAMP$$);
-SELECT captured($$SELECT random()$$);
-SELECT captured($$SELECT * FROM scratch$$);
-SELECT captured($$SELECT * FROM counts$$);
-SELECT captured($$SELECT count(*) FROM pg_class$$);
--- After a capture, an ordinary query records nothing.
-SELECT count(*) FROM items WHERE owner = 'u1';
-SELECT kyber.capture_end(NULL, NULL);
+CALL live($$SELECT id FROM items WHERE at > now()$$);
+CALL live($$SELECT id FROM items WHERE at > CURRENT_TIMESTAMP$$);
+CALL live($$SELECT random()$$);
+CALL live($$SELECT * FROM scratch$$);
+CALL live($$SELECT * FROM counts$$);
+CALL live($$SELECT count(*) FROM pg_class$$);
 
--- A bitmap AND that stops at its first child: the children after it never computed their keys.
+-- A bitmap AND that stops at its first child, on the generic plan a rerun keeps: the children after it never computed their keys.
 CREATE TABLE w (id int PRIMARY KEY, a int, c text);
 CREATE INDEX ON w (a);
 CREATE INDEX ON w (c);
 INSERT INTO w SELECT g, g % 7, 'v' || (g % 5) FROM generate_series(1, 2000) g;
 ANALYZE w;
-SET plan_cache_mode = force_generic_plan;
-SET enable_indexscan = off;
-SET enable_seqscan = off;
-PREPARE wq(int, text) AS SELECT count(*) FROM w WHERE a = $1 AND c = $2;
-CREATE FUNCTION captured_wq() RETURNS text LANGUAGE plpgsql AS $$
-DECLARE r text;
-BEGIN
-  PERFORM kyber.capture_begin();
-  EXECUTE 'EXECUTE wq(99999, ''v1'')';
-  r := kyber.capture_end(NULL, NULL);
-  RETURN regexp_replace(r, '"oid":[0-9]+', '"oid":_', 'g');
-END $$;
-SELECT captured_wq();
-RESET plan_cache_mode;
-RESET enable_indexscan;
-RESET enable_seqscan;
+CALL live('SELECT count(*) FROM w WHERE a = $1 AND c = $2', ARRAY['99999', 'v1'], ARRAY['plan_cache_mode', 'force_generic_plan', 'enable_indexscan', 'off', 'enable_seqscan', 'off'], $$INSERT INTO w VALUES (5000, 99999, 'v1')$$);
 
 -- Keys on an enum and on an array, whose operator classes give pseudo-types.
 CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');
@@ -63,14 +73,10 @@ CREATE INDEX ON moods (m);
 CREATE INDEX ON moods USING gin (tags);
 INSERT INTO moods SELECT g, (ARRAY['sad','ok','happy'])[g % 3 + 1]::mood, ARRAY['t' || (g % 50)] FROM generate_series(1, 3000) g;
 ANALYZE moods;
-SET enable_seqscan = off;
-SELECT captured($$SELECT id FROM moods WHERE m = 'happy'$$);
-SELECT captured($$SELECT id FROM moods WHERE tags @> ARRAY['t7']$$);
-RESET enable_seqscan;
+CALL live($$SELECT id FROM moods WHERE m = 'happy'$$, NULL, ARRAY['enable_seqscan', 'off']);
+CALL live($$SELECT id FROM moods WHERE tags @> ARRAY['t7']$$, NULL, ARRAY['enable_seqscan', 'off']);
 
 -- Refused: a sequence, a sample.
 CREATE SEQUENCE seq;
-SELECT captured($$SELECT last_value FROM seq$$);
-SELECT captured($$SELECT count(*) FROM items TABLESAMPLE SYSTEM (50)$$);
--- No capture is active.
-SELECT kyber.capture_end('s', '1');
+CALL live($$SELECT last_value FROM seq$$);
+CALL live($$SELECT count(*) FROM items TABLESAMPLE SYSTEM (50)$$);

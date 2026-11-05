@@ -1,19 +1,16 @@
 /*
- * The output plugin: every committed change, matched against the read sets the driver registered,
- * inside the server. What leaves is one line per committed transaction that reached at least one
- * subscription:
+ * The output plugin: every committed change, matched against the read sets the worker registered
+ * (kyber_decoder_set), in the worker's own process, between the records it decodes. What leaves, to
+ * the worker's writer, is one line per committed transaction that reached at least one query:
  *
  *   H <xid> <end of commit lsn> <sub>,<sub>,…
  *
- * and, when a registration is malformed, `X <sub> <reason>`.
- *
- * Read sets arrive as non-transactional logical decoding messages (kyber.c writes them), decoded
- * at their place in the WAL. A transaction is replayed at its commit, so it is matched against
- * every read set written before its commit record. A commit can be in the WAL before a read set
- * and still not be visible to the snapshot the query ran in (its backend leaves the proc array
- * after its commit record), so the plugin keeps the tables each recent commit wrote: a read set
- * carries its snapshot, and every recent commit that snapshot does not show and that wrote a table
- * the query depends on is reported for it at once.
+ * A transaction is replayed at its commit, so it is matched against every read set registered before
+ * its commit is decoded. A commit can be decoded before a read set is registered and still not be
+ * visible to the snapshot the query ran in (its backend leaves the proc array after its commit
+ * record), so the plugin keeps the tables each recent commit wrote: a read set carries its snapshot,
+ * and every recent commit that snapshot does not show and that wrote a table the query depends on is
+ * reported for it at once.
  *
  * A change reaches a subscription when the table is watched whole; or when its new row, or its old
  * row where the table logs whole old rows, satisfies every term of one of the table's ranges; or
@@ -38,7 +35,6 @@
 #include "replication/logical.h"
 #include "replication/output_plugin.h"
 #include "replication/reorderbuffer.h"
-#include "replication/slot.h"
 #include "utils/array.h"
 #include "utils/builtins.h"
 #include "utils/fmgroids.h"
@@ -233,8 +229,6 @@ typedef struct State
 	uint64		stamp;			/* counts the changes, so a read set is checked once per change */
 	bool		replaying;		/* between a transaction's begin and commit callbacks */
 	dlist_head	all;			/* read sets that watch everything */
-	Oid			role;
-	char	   *slot;
 	TransactionId xid;
 	List	   *hits;			/* the subscriptions the current transaction reached */
 	StringInfo	key;
@@ -935,63 +929,6 @@ report_recent(LogicalDecodingContext *ctx, State *st, DSub *sub, Snap *snap)
 	}
 }
 
-/* The message's header: `<slot>\n<role>\n<op>\n<sub>\n`, then the read set. */
-static void
-apply_message(LogicalDecodingContext *ctx, State *st, const char *message, Size size)
-{
-	const char *p = message;
-	const char *end = message + size;
-	char		slot[NAMEDATALEN + 1];
-	char		role[32];
-	char		op[16];
-	char		subtext[32];
-	int64		id;
-
-	next_line(&p, end, slot, sizeof(slot));
-	if (strcmp(slot, st->slot) != 0)
-		return;
-	next_line(&p, end, role, sizeof(role));
-	next_line(&p, end, op, sizeof(op));
-	next_line(&p, end, subtext, sizeof(subtext));
-	id = strtoll(subtext, NULL, 10);
-
-	/* Only the slot's own login role registers read sets on it; another role's are ignored. */
-	if ((Oid) strtoul(role, NULL, 10) != st->role)
-	{
-		elog(DEBUG1, "kyber: ignored a read set for slot %s written by another role", st->slot);
-		return;
-	}
-
-	drop_sub(st, id);
-	if (strcmp(op, "set") == 0)
-	{
-		MemoryContext cxt = AllocSetContextCreate(st->cxt, "kyber subscription", ALLOCSET_SMALL_SIZES);
-		MemoryContext old = MemoryContextSwitchTo(cxt);
-		DSub	   *sub = palloc0(sizeof(DSub));
-		SubEntry   *e;
-		Snap		snap = {0};
-		const char *bad;
-
-		sub->id = id;
-		sub->cxt = cxt;
-		sub->hit_xid = InvalidTransactionId;
-		bad = parse_readset(sub, &snap, p, end);
-		if (bad)
-		{
-			sub->all = true;
-			OutputPluginPrepareWrite(ctx, true);
-			appendStringInfo(ctx->out, "X " INT64_FORMAT " the read set is malformed: %s", id, bad);
-			OutputPluginWrite(ctx, true);
-		}
-		MemoryContextSwitchTo(old);
-		e = hash_search(st->subs, &id, HASH_ENTER, NULL);
-		e->sub = sub;
-		index_sub(st, sub);
-		if (snap.present)
-			report_recent(ctx, st, sub, &snap);
-	}
-}
-
 /* Whether values of a type can be read back from their binary form. */
 static bool
 has_receive(Oid type)
@@ -1010,9 +947,8 @@ has_receive(Oid type)
 }
 
 /*
- * Registers a read set directly, for the worker that runs decoding in its own process: no message
- * goes through the WAL, since the worker registers between the records it decodes. Hits it
- * reports (recent commits its snapshot does not show) go through the context's writer.
+ * Registers a read set, between the records the worker decodes. Hits it reports (recent commits its
+ * snapshot does not show) go through the context's writer.
  */
 void
 kyber_decoder_set(LogicalDecodingContext *ctx, int64 id, const char *readset, Size size)
@@ -1395,8 +1331,6 @@ kyber_startup(LogicalDecodingContext *ctx, OutputPluginOptions *opt, bool is_ini
 	ctl.entrysize = sizeof(SubEntry);
 	ctl.hcxt = st->cxt;
 	st->subs = hash_create("kyber subscriptions", 64, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
-	st->role = GetSessionUserId();
-	st->slot = pstrdup(NameStr(MyReplicationSlot->data.name));
 	st->key = makeStringInfo();
 	st->recent = MemoryContextAllocZero(st->cxt, sizeof(Recent) * RECENT);
 	ctl.keysize = sizeof(Oid);
@@ -1626,17 +1560,6 @@ kyber_commit(LogicalDecodingContext *ctx, ReorderBufferTXN *txn, XLogRecPtr comm
 	MemoryContextReset(st->txn_cxt);
 }
 
-static void
-kyber_message(LogicalDecodingContext *ctx, ReorderBufferTXN *txn, XLogRecPtr lsn, bool transactional,
-			  const char *prefix, Size size, const char *message)
-{
-	State	   *st = ctx->output_plugin_private;
-
-	if (transactional || strcmp(prefix, KYBER_MESSAGE_PREFIX) != 0)
-		return;
-	apply_message(ctx, st, message, size);
-}
-
 void		_PG_output_plugin_init(OutputPluginCallbacks *cb);
 
 void
@@ -1647,6 +1570,5 @@ _PG_output_plugin_init(OutputPluginCallbacks *cb)
 	cb->change_cb = kyber_change;
 	cb->truncate_cb = kyber_truncate;
 	cb->commit_cb = kyber_commit;
-	cb->message_cb = kyber_message;
 	cb->shutdown_cb = kyber_shutdown;
 }

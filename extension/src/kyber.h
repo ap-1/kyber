@@ -3,12 +3,9 @@
  *
  * The observer (observer.c) records what a live query read as it runs: for each table, the index
  * ranges its scans covered and the keys of the rows they returned, or the whole table where a scan
- * covered no range. The output plugin (decoder.c) matches every committed change against the read
- * sets the driver registered, and sends the driver only which subscriptions a transaction reached.
- *
- * A read set travels from the driver's session to the walsender as a logical decoding message,
- * not as a table: it is decoded in WAL order with the commits around it, so the plugin applies
- * each read set from exactly the point it was written.
+ * covered no range. The output plugin (decoder.c), which the worker (worker.c) runs in its own
+ * process, matches every committed change against those read sets, and reports which queries a
+ * transaction reached. The worker reruns them.
  */
 #ifndef PGKYBER_H
 #define PGKYBER_H
@@ -24,16 +21,13 @@
 #include "varatt.h"
 #endif
 
-/* The prefix of every logical decoding message kyber writes. */
-#define KYBER_MESSAGE_PREFIX "kyber"
-
 /* The longest row key, its columns' binary forms in hex: a longer one watches the table whole. */
 #define KYBER_KEY_SIZE 320
 
 /*
  * The read set text, one line per record. Values are length-prefixed, so any bytes may follow.
  *
- *   A                                every table (a provisional read set)
+ *   A                                every table
  *   S <xmin> <xmax> <xip>,…          the snapshot the query ran in
  *   D <relid>                        a relation the plans depended on: DDL on it reaches the query
  *   R <relid> C                      a table, every change to it
