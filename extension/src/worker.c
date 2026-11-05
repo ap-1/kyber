@@ -1622,6 +1622,23 @@ refuse_writes(SPIPlanPtr plan)
 }
 
 /*
+ * A cancel may only end a rerun. Outside one an error would have nothing to catch it and would end the worker, for every subscriber, so the worker holds cancels off for its whole life but for the reruns themselves, and one that arrives meanwhile (pg_cancel_backend on an idle worker) is dropped. An error zeroes the holdoff count on its way out, so the count is assigned here rather than counted.
+ */
+static void
+allow_cancel(void)
+{
+	QueryCancelPending = false;
+	QueryCancelHoldoffCount = 0;
+}
+
+static void
+hold_cancel(void)
+{
+	QueryCancelHoldoffCount = 1;
+	QueryCancelPending = false;
+}
+
+/*
  * One attempt at a run, inside the batch's transaction, as the query's role, with its settings; the
  * observer captures what it read. Fresh, it parses the statement and infers its parameters' types,
  * as the extended protocol does, and keeps the types. Kept, it runs the plan kept for those types,
@@ -1657,6 +1674,7 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 			if (q->settings[i] && q->settings[i + 1])
 				(void) set_config_option(q->settings[i], q->settings[i + 1], PGC_USERSET, PGC_S_SESSION, GUC_ACTION_LOCAL, true, ERROR, false);
 
+		allow_cancel();
 		kyber_capture_begin();
 		if (kept)
 		{
@@ -1801,6 +1819,7 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 			result->last = h;
 		}
 		MemoryContextSwitchTo(old);
+		hold_cancel();
 		/* A fresh parse's types are kept, for the kept plan to run with from the next run. */
 		if (!kept)
 			keep_types(q, ntypes, types);
@@ -1812,9 +1831,13 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 	}
 	PG_CATCH();
 	{
+		hold_cancel();
 		MemoryContextSwitchTo(batch);
 		*error = CopyErrorData();
 		FlushErrorState();
+		/* Canceled, it is not run again: the kept plan is not in doubt. */
+		if ((*error)->sqlerrcode == ERRCODE_QUERY_CANCELED)
+			*redo = false;
 		kyber_capture_reset();
 		RollbackAndReleaseCurrentSubTransaction();
 		MemoryContextSwitchTo(old);
@@ -2464,6 +2487,7 @@ kyber_worker_main(Datum arg)
 
 	pqsignal(SIGTERM, die);
 	BackgroundWorkerUnblockSignals();
+	hold_cancel();
 	BackgroundWorkerInitializeConnectionByOid(dboid, InvalidOid, 0);
 	my_db = find_db(dboid, NULL);
 	if (my_db == NULL)
@@ -2529,6 +2553,8 @@ kyber_worker_main(Datum arg)
 		XLogRecPtr	decoded;
 
 		CHECK_FOR_INTERRUPTS();
+		/* A cancel with no rerun running does nothing. */
+		QueryCancelPending = false;
 		decode_available();
 		decoded = dctx->reader->EndRecPtr;
 		busy = decoded != before;
