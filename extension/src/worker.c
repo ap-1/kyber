@@ -1753,7 +1753,8 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 		GetUserIdAndSecContext(&save_user, &save_sec);
 		SetUserIdAndSecContext(q->role, save_sec | SECURITY_LOCAL_USERID_CHANGE);
 		for (i = 0; i + 1 < q->nsettings; i += 2)
-			if (q->settings[i] && q->settings[i + 1])
+			/* A value's binary form follows the client's encoding, and read sets and rows are compared in the server's. Nothing here reaches a client but through kyber.next. */
+			if (q->settings[i] && q->settings[i + 1] && pg_strcasecmp(q->settings[i], "client_encoding") != 0)
 				(void) set_config_option(q->settings[i], q->settings[i + 1], PGC_USERSET, PGC_S_SESSION, GUC_ACTION_LOCAL, true, ERROR, false);
 
 		kyber_capture_begin();

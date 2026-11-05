@@ -525,6 +525,18 @@ describe("inside the server, one rerun per shared query", { skip: skip || !modes
     await live.close();
   });
 
+  test("a query's client_encoding changes nothing, and cannot end the worker for everyone", async () => {
+    await sql.unsafe("create index on messages (body)");
+    const live = await sql.unsafe<{ id: number }[]>("select id from messages where body = 'é' order by id").watch({ as: { settings: { client_encoding: "LATIN1" } } });
+    await live.sync();
+    const { worker } = (await server()) as unknown as { worker: number };
+    await sql.unsafe("insert into messages values (9000, 90, 'é')");
+    await live.sync();
+    assert.deepEqual(live.data, [{ id: 9000 }]);
+    assert.equal(((await server()) as unknown as { worker: number }).worker, worker);
+    await live.close();
+  });
+
   test("kyber.subscribe and kyber.next refuse a missing argument", async () => {
     await assert.rejects(async () => await sql.unsafe("select * from kyber.subscribe(1, null)"), /takes a channel and a query/);
     await assert.rejects(async () => await sql.unsafe("select * from kyber.subscribe(null, 'select 1')"), /takes a channel and a query/);
