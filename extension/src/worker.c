@@ -1601,9 +1601,11 @@ add_catalog_watch(int cacheid, uint32 hash)
 static void
 count_relcache_invalidation(Datum arg, Oid relid)
 {
+	/* Emptying the caches changes no catalog: what changed one came as its own message. */
+	if (emptying_caches)
+		return;
 	invalidations++;
-	if (!emptying_caches)
-		catalog_moved = true;
+	catalog_moved = true;
 }
 
 /*
@@ -1620,11 +1622,10 @@ catalog_invalidation(Datum arg, int cacheid, uint32 hashvalue)
 	bool		queued = SharedInvalidMessageCounter != messages_seen;
 	int			i;
 
-	invalidations++;
-	if (!emptying_caches)
-		catalog_moved = true;
 	if (emptying_caches)
 		return;
+	invalidations++;
+	catalog_moved = true;
 	if (!queued)
 		return;
 	messages_seen = SharedInvalidMessageCounter;
