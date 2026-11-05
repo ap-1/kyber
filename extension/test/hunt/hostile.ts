@@ -602,10 +602,9 @@ test("DROP DATABASE with its worker running, ALLOW_CONNECTIONS off, and the slot
   q(`create database h_d1`, { db: "postgres" });
   q(`create extension kyber`, { db: "h_d1" });
   must(first("select 1", { db: "h_d1" }).includes('"rows"'), "first");
-  must(!q(`drop database h_d1`, { db: "postgres" }).ok, "dropped under an active slot");
-  q(`select pg_terminate_backend(pid) from pg_stat_activity where datname = 'h_d1'`, { db: "postgres" });
-  await sleep(1000);
-  must(q(`drop database h_d1 with (force)`, { db: "postgres" }).ok, "dropped once the worker went");
+  // A hook stops the worker first, whose active slot would keep the statement out even WITH (FORCE).
+  must(q(`drop database h_d1`, { db: "postgres" }).ok, "dropped with its worker running");
+  must(q(`select 1 from pg_replication_slots where database = 'h_d1'`, { db: "postgres" }).out === "", "no slot left");
   q(`create database h_d2`, { db: "postgres" });
   q(`create extension kyber`, { db: "h_d2" });
   q(`alter database h_d2 allow_connections false`, { db: "postgres" });
