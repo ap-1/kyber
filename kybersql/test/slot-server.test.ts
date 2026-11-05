@@ -28,6 +28,13 @@ describe("the worker's slot, on a server of its own", { skip: skipped, concurren
   let dir = "";
   let port = 0;
   let admin: Postgres;
+  // Every client a test makes, ended at the end, so that a test that fails midway leaves nothing to keep the process alive.
+  const clients: Postgres[] = [];
+  const client = (...args: ConstructorParameters<typeof Postgres>): Postgres => {
+    const c = new Postgres(...args);
+    clients.push(c);
+    return c;
+  };
   const pgOn = (data: string, on: number, args: string[], tolerate = false) => {
     try {
       execFileSync(join(bin, "pg_ctl"), ["-D", data, "-o", `-p ${on} -k /tmp`, "-l", `${data}.log`, "-w", ...args], { stdio: "ignore", env: { ...process.env, LANG: "en_US.UTF-8" } });
@@ -37,7 +44,7 @@ describe("the worker's slot, on a server of its own", { skip: skipped, concurren
   };
   const pg = (args: string[], tolerate = false) => pgOn(dir, port, args, tolerate);
   const at = (db: string) => `postgres://postgres@127.0.0.1:${port}/${db}`;
-  const open = (db: string, max = 4) => new Postgres(at(db), { max, live: { mode: "server" } });
+  const open = (db: string, max = 4) => client(at(db), { max, live: { mode: "server" } });
   let n = 0;
   /** A database of its own for a test, with the extension and one table. */
   const fresh = async (): Promise<{ name: string; sql: Postgres }> => {
@@ -55,7 +62,7 @@ describe("the worker's slot, on a server of its own", { skip: skipped, concurren
     (await admin.unsafe<{ pid: number }[]>(`select pid from pg_stat_activity where datname = '${name}' and backend_type = 'kyber worker'`))[0]?.pid;
   /** Holds a transaction with an xid open, in another database, until the returned function is called. */
   const holdOpen = async (): Promise<() => Promise<void>> => {
-    const conn = new Postgres(at("postgres"), { max: 1 });
+    const conn = client(at("postgres"), { max: 1 });
     let release!: () => void;
     const released = new Promise<void>((r) => (release = r));
     const opened = new Promise<void>((r, reject) => {
@@ -75,7 +82,7 @@ describe("the worker's slot, on a server of its own", { skip: skipped, concurren
   };
 
   before(async () => {
-    const test = new Postgres(url!, { max: 1 });
+    const test = client(url!, { max: 1 });
     const [row] = (await test.unsafe<{ bindir: string; v: number }[]>("select (select setting from pg_config where name = 'BINDIR') as bindir, current_setting('server_version_num')::int / 10000 as v")) as [{ bindir: string; v: number }];
     await test.end();
     bin = row.bindir;
@@ -87,10 +94,10 @@ describe("the worker's slot, on a server of its own", { skip: skipped, concurren
     execFileSync(join(bin, "initdb"), ["-D", dir, "-U", "postgres", "--auth=trust", "-E", "UTF8", "--locale=C"], { stdio: "ignore", env: { ...process.env, LANG: "en_US.UTF-8" } });
     appendFileSync(join(dir, "postgresql.conf"), `shared_preload_libraries = 'kyber'\n${version < 19 ? "wal_level = logical\n" : ""}`);
     pg(["start"]);
-    admin = new Postgres(at("postgres"), { max: 2 });
+    admin = client(at("postgres"), { max: 2 });
   });
   after(async () => {
-    await admin?.end().catch(() => {});
+    for (const c of clients) await c.end().catch(() => {});
     pg(["-m", "immediate", "stop"], true);
     rmSync(dir, { recursive: true, force: true });
     rmSync(`${dir}.log`, { force: true });
@@ -170,7 +177,7 @@ describe("the worker's slot, on a server of its own", { skip: skipped, concurren
   test("a worker that restarts resumes its slot, with no wait on a transaction open now, and misses no commit", async () => {
     const { name, sql } = await fresh();
     const live = await sql.unsafe<{ v: number }[]>("select v from t where id = 1").watch();
-    const writer = new Postgres(at(name), { max: 1 });
+    const writer = client(at(name), { max: 1 });
     const before = (await slot(name))!;
     // A transaction whose first change the old worker decoded, and whose commit only the new one will.
     let commit!: () => void;
@@ -207,14 +214,14 @@ describe("the worker's slot, on a server of its own", { skip: skipped, concurren
   test("a resumed slot misses no commit that is behind its position but not yet visible", async () => {
     const { name, sql } = await fresh();
     const live = await sql.unsafe<{ v: number }[]>("select v from t where id = 2").watch();
-    const writer = new Postgres(at(name), { max: 1 });
+    const writer = client(at(name), { max: 1 });
     const closing: (() => Promise<unknown>)[] = [];
     try {
       // A commit in the WAL that no snapshot shows, for as long as a synchronous standby does not answer.
       await admin.unsafe("alter system set synchronous_standby_names = 'nobody'");
       await admin.unsafe("select pg_reload_conf()");
       // The setting reaches backends through the checkpointer: writes to another row until one waits.
-      const probe = new Postgres(at(name), { max: 1 });
+      const probe = client(at(name), { max: 1 });
       void (async () => {
         for (;;) await probe.unsafe("update t set v = v + 1 where id = 99");
       })().catch(() => {});
@@ -259,7 +266,7 @@ describe("the worker's slot, on a server of its own", { skip: skipped, concurren
     const live = await sql.unsafe<{ v: number }[]>("select v from t where id = 3").watch();
     // A rerun blocked on a lock, so that the worker stops confirming while WAL goes past what the slot may keep.
     const slow = await sql.unsafe<{ v: number }[]>("select pg_advisory_xact_lock(42)::text as l, v from t where id = 10").watch();
-    const holder = new Postgres(at(name), { max: 1 });
+    const holder = client(at(name), { max: 1 });
     let unlock!: () => void;
     const unlocked = new Promise<void>((r) => (unlock = r));
     let locked!: () => void;
@@ -380,7 +387,7 @@ describe("the worker's slot, on a server of its own", { skip: skipped, concurren
     assert.equal((await slot(name))?.active, true);
     await admin.end().catch(() => {});
     pg(["-m", "fast", "restart"]);
-    admin = new Postgres(at("postgres"), { max: 2 });
+    admin = client(at("postgres"), { max: 2 });
     assert.equal((await slot(name))?.active === undefined, false, "the slot outlived the restart");
     const release = await holdOpen();
     try {
@@ -400,7 +407,7 @@ describe("the worker's slot, on a server of its own", { skip: skipped, concurren
     await admin.end().catch(() => {});
     pg(["-m", "fast", "restart"]);
     await second.sql.end().catch(() => {});
-    admin = new Postgres(at("postgres"), { max: 2 });
+    admin = client(at("postgres"), { max: 2 });
     assert.notEqual(await slot(second.name), undefined, "the slot waits for its clients");
     await until("the first transaction after the minute dropped it", 90_000, async () => (await slot(second.name)) === undefined);
     assert.equal(await workerPid(second.name), undefined, "and it took no worker");
@@ -416,7 +423,7 @@ describe("the worker's slot, on a server of its own", { skip: skipped, concurren
     process.kill(pid, "SIGKILL");
     await until("the server is back", 20_000, async () => {
       try {
-        const probe = new Postgres(at("postgres"), { max: 1 });
+        const probe = client(at("postgres"), { max: 1 });
         await probe.unsafe("select 1");
         await probe.end();
         return true;
@@ -424,7 +431,7 @@ describe("the worker's slot, on a server of its own", { skip: skipped, concurren
         return false;
       }
     });
-    admin = new Postgres(at("postgres"), { max: 2 });
+    admin = client(at("postgres"), { max: 2 });
     assert.notEqual(await slot(name), undefined, "the slot outlived the crash");
     const release = await holdOpen();
     try {
@@ -475,15 +482,15 @@ describe("the worker's slot, on a server of its own", { skip: skipped, concurren
     cpSync(dir, copyDir, { recursive: true });
     rmSync(join(copyDir, "postmaster.pid"), { force: true });
     pg(["start"]);
-    admin = new Postgres(at("postgres"), { max: 2 });
+    admin = client(at("postgres"), { max: 2 });
     pgOn(copyDir, copyPort, ["start"]);
     const on = (db: string) => `postgres://postgres@127.0.0.1:${copyPort}/${db}`;
-    const copy = new Postgres(on("postgres"), { max: 1 });
+    const copy = client(on("postgres"), { max: 1 });
     try {
       // Connecting is a transaction: nothing in the copy is left holding its WAL or its catalog_xmin.
       await until("the inherited slot went", 5000, async () => (await copy.unsafe("select 1 from pg_replication_slots")).length === 0);
       assert.equal((await copy.unsafe("select 1 from pg_stat_activity where backend_type = 'kyber worker'")).length, 0, "nothing on disk starts a worker in a copy");
-      const there = new Postgres(on(name), { max: 2, live: { mode: "server" } });
+      const there = client(on(name), { max: 2, live: { mode: "server" } });
       const copied = await there.unsafe<{ v: number }[]>("select v from t where id = 7").watch();
       const [{ slot_name: own }] = (await copy.unsafe<{ slot_name: string }[]>("select slot_name from pg_replication_slots")) as [{ slot_name: string }];
       assert.match(own, /^kyber_worker_/);
@@ -517,7 +524,7 @@ describe("the worker's slot, on a server of its own", { skip: skipped, concurren
     writeFileSync(join(dir, "recovery.signal"), "");
     appendFileSync(join(dir, "postgresql.conf"), "restore_command = '/usr/bin/false'\n");
     pg(["start"]);
-    admin = new Postgres(at("postgres"), { max: 2 });
+    admin = client(at("postgres"), { max: 2 });
     await until("the stale slot went", 5000, async () => (await admin.unsafe(`select 1 from pg_replication_slots where slot_name = '${original}'`)).length === 0);
     await sql.unsafe("update t set v = 1 where id = 8");
     await until("the client read again on a slot of this timeline", 20_000, async () => live.data[0]?.v === 1);
@@ -538,7 +545,7 @@ describe("the worker's slot, on a server of its own", { skip: skipped, concurren
     await sql.unsafe("analyze at_row");
     const live = await sql.unsafe<{ c: number }[]>("select t.c from at_lock l, at_row t where t.id = 5 and l.id = 1").watch();
     const pid = (await workerPid(name))!;
-    const holder = new Postgres(at(name), { max: 1 });
+    const holder = client(at(name), { max: 1 });
     let unlock!: () => void;
     const unlocked = new Promise<void>((r) => (unlock = r));
     const held = holder.transaction(async (tx) => {
