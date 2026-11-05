@@ -21,7 +21,7 @@
 //   value's bytes (`.raw()`), past its parsers (`Link.decodes` false).
 //
 // A `Link` is a postgres.js client and what kybersql needs of it: the pool, its row form, a way to
-// open a connection of its own (a live query's listener or replication stream) and an end. Today
+// open a connection of its own (the live queries' listener) and an end. Today
 // every Link is one kybersql made from its URL and options (`connect`).
 import tls from "node:tls";
 import postgres from "postgres";
@@ -513,8 +513,8 @@ function ssl(o: ConnectionOptions): postgres.Options<{}>["ssl"] {
 }
 
 /**
- * A client of one connection, kybersql's own, from connection options: a live query's listener or
- * replication stream, which lives as long as it is used.
+ * A client of one connection, kybersql's own, from connection options: the live queries' listener,
+ * which lives as long as it is used.
  */
 export function single(o: ConnectionOptions, params: Record<string, string>): PgClient {
   const options = pgOptions(o, 1);

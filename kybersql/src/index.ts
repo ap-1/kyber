@@ -18,7 +18,7 @@ import { translate } from "./errors.ts";
 export { ConnectionError, PostgresError } from "./errors.ts";
 export type { LiveBatch, LiveEvent, LiveQuery, LiveQueryOptions, LiveStatus, RowEvent, SyncOptions, ValueEvent, WatchHandlers, WatchOptions } from "./live.ts";
 export { LiveError } from "./live.ts";
-export type { LiveSettings, Options } from "./options.ts";
+export type { Options } from "./options.ts";
 export type { PostgresQuery, StandardQueryV1, StandardTypedV1 } from "./standard.ts";
 
 /** A row of SQL written by hand: each column by name, decoded by its type. */
@@ -326,11 +326,9 @@ export class Postgres {
   /** A URL, or options, or both, the options winning; libpq's environment variables fill in what neither names. Connects at the first statement. */
   constructor(url?: string | Options, options: Options = {}) {
     if (typeof url === "object") [url, options] = [undefined, url];
-    const max = Math.max(1, options.max ?? 10);
-    this.#link = connect(resolve(url, options), max);
-    const types = new Types();
-    this.#rows = rowDecoder(types, this.#link.text);
-    this.#manager = new LiveManager(this.#link, max, types, options.live ?? {});
+    this.#link = connect(resolve(url, options), Math.max(1, options.max ?? 10));
+    this.#rows = rowDecoder(new Types(), this.#link.text);
+    this.#manager = new LiveManager(this.#link);
   }
 
   /** A statement as text, with `$1`, `$2` placeholders and its row typed by hand: every row the statement returned. */

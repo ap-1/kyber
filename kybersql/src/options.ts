@@ -61,22 +61,6 @@ export interface Options {
    * a transaction after a migration changed what it returns. Named and cached per connection by default.
    */
   prepare?: boolean;
-  /** Where live queries rerun. */
-  live?: LiveSettings;
-}
-
-/** Live queries need the kyber extension in the database; without it, one refuses to start. */
-export interface LiveSettings {
-  /**
-   * `server`: reruns inside Postgres, by kyber's worker; the extension must be preloaded
-   * (shared_preload_libraries), and the client opens no replication stream.
-   * `client`: reruns in this client, when a commit reaches what a query read, which a replication
-   * stream filtered by kyber's output plugin reports.
-   * `auto`, the default: `server` where the extension is preloaded, else `client`.
-   */
-  mode?: "auto" | "server" | "client";
-  /** In `client` mode, where the replication connection goes, when not where the queries go: a direct, unpooled URL. */
-  url?: string;
 }
 
 const SSL_MODES = new Set(["disable", "allow", "prefer", "require", "verify-ca", "verify-full"]);

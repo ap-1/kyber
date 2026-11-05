@@ -90,10 +90,7 @@ A result that is a list gets row events, in Firestore's shape, each index counte
 
 A watched list needs a total order, so that each row's position is the result's own: a Standard Query whose output is a list says so with `ordered: true` (Reylo sets it when the ORDER BY ends with a column unique among the rows), and one that does not is refused, by the type check and at run time, saying to end the ORDER BY with a unique column. Plain SQL is not checked: end its `ORDER BY` with a unique column yourself.
 
-Live queries need the [kyber](../extension/README.md) extension in the database; without it, one refuses to start and says what to install. Where it reruns, set with `live: { mode }`; `auto`, the default, picks `server` where the extension is preloaded, else `client`:
-
-- `server`: the extension's worker reruns each live query inside Postgres and sends only the edits of each changed result. The client opens no replication connection: one `kyber.subscribe` per query, and one connection waiting in `kyber.next`.
-- `client`: the server matches each commit against the ranges and rows the query read, and the client reruns the query when one reaches it. Each client holds one replication connection, on a temporary slot that ends with it, opened at the first live query and closed after the last; it needs `wal_level = logical` and a role with `REPLICATION`. `live: { url }` sends it somewhere else than the queries, such as a direct URL when the queries go through a pooler, which does not carry replication.
+Live queries need the [kyber](../extension/README.md) extension, preloaded on the server and created in the database (`shared_preload_libraries = 'kyber'`, then `CREATE EXTENSION kyber`); without it, one refuses to start and says what to do. The extension's worker reruns each live query inside Postgres and sends only the edits of each changed result: one `kyber.subscribe` per query and one connection waiting in `kyber.next`, an ordinary connection each.
 
 Read-your-writes: after a write commits, `await live.awaitTxId(txid)` (or `live.sync()`) resolves once `live.data` reflects it, whether the write changed the result, changed nothing in it, or touched nothing it read. It rejects for a transaction that rolled back, and after `timeout` (10 seconds by default).
 
@@ -110,9 +107,9 @@ A live query refuses what no commit can report, with the reason: the clock (`now
 ```sh
 KYBER_PRELOAD=1 ../scripts/cluster.sh start /opt/homebrew/opt/postgresql@18/bin 56410        # kyber installed for that Postgres first
 psql -h 127.0.0.1 -p 56410 -U postgres -c "create extension kyber"
-KYBER_TEST_PG=postgres://postgres@127.0.0.1:56410/postgres nub run test                    # the driver, and live queries in each mode the database allows
+KYBER_TEST_PG=postgres://postgres@127.0.0.1:56410/postgres nub run test                    # the driver and live queries
 KYBER_ORACLE=20 KYBER_TEST_PG=… nub run test                                                # and the oracle, 20 rounds
-node bench/bytes.ts                                                                         # what each mode sends (KYBER_BENCH_PG, KYBER_BENCH_WIDTH)
+node bench/bytes.ts                                                                         # what a live query sends (KYBER_BENCH_PG, KYBER_BENCH_WIDTH)
 ```
 
-The live tests run in `client` mode where the extension is created in the test database, and in `server` mode too where it is also preloaded; without it they skip, saying so.
+The live tests skip, saying so, without the extension created in the test database and preloaded on its server.

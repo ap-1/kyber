@@ -1,4 +1,4 @@
-// How live queries inside the server scale with their number: N live queries, each on the rows of
+// How live queries scale with their number: N live queries, each on the rows of
 // one owner, then single-row updates, each timed from its commit until the query it changed reflects
 // it (awaitTxId). KYBER_BENCH_PG names a database with kyber created and preloaded;
 // KYBER_BENCH_N the number of live queries (1000), KYBER_BENCH_WRITES the updates (200).
@@ -8,7 +8,7 @@ import { Postgres } from "../src/index.ts";
 const url = process.env.KYBER_BENCH_PG ?? "postgres://postgres@127.0.0.1:56410/postgres";
 const n = Number(process.env.KYBER_BENCH_N ?? 1000);
 const writes = Number(process.env.KYBER_BENCH_WRITES ?? 200);
-const sql = new Postgres(url, { max: 4, live: { mode: "server" } });
+const sql = new Postgres(url, { max: 4 });
 const server = async () => JSON.parse(((await sql.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s);
 /** CPU seconds a process has used, from ps. */
 const cpu = (pid: number) => {

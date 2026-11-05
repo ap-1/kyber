@@ -1,23 +1,21 @@
-// kyber's precision, counted in the client's reruns: a write that falls outside every range a
-// live query scanned, and touches no row it returned, does not run the query again. Needs the
-// extension created in the test database.
+// kyber's precision, counted in the worker's reruns: a write that falls outside every range a
+// live query scanned, and touches no row it returned, does not run the query again.
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { Postgres, LiveError } from "../src/index.ts";
-import { liveModes, Reader } from "./helpers.ts";
+import { dropWithWorker, liveSkip, Reader } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
-const { skip } = await liveModes(url);
-// A database of its own: these tests count reruns, and another test file's writes reach a query
-// while its first run watches every table, rerunning it at a moment no test here chose.
+const skip = await liveSkip(url);
+// A database of its own: these tests count reruns, and DDL elsewhere in the database can rerun a query at a moment no test here chose.
 const db = url ? Object.assign(new URL(url), { pathname: "/kyber_test_precision" }).href : "";
 
 describe("kyber's precision", { skip }, () => {
   const admin = new Postgres(url!, { max: 1 });
-  const sql = new Postgres(db, { max: 6, live: { mode: "client" } });
+  const sql = new Postgres(db, { max: 6 });
 
   before(async () => {
-    await admin.query("drop database if exists kyber_test_precision with (force)");
+    await dropWithWorker(admin, "kyber_test_precision");
     await admin.query("create database kyber_test_precision");
     await sql.query("create extension kyber");
     await sql.query(`drop table if exists px_items, px_tags, px_full, px_nokey cascade`);
@@ -36,7 +34,7 @@ describe("kyber's precision", { skip }, () => {
   });
   after(async () => {
     await sql.end();
-    await admin.query("drop database if exists kyber_test_precision with (force)");
+    await dropWithWorker(admin, "kyber_test_precision");
     await admin.end();
   });
 
@@ -85,29 +83,23 @@ describe("kyber's precision", { skip }, () => {
   });
 
   test("a nested loop's probes: only the keys it probed reach it", async () => {
-    // A client whose planner must use a nested loop, so each outer row probes the inner index.
-    const nested = new Postgres(db, { max: 3, live: { mode: "client" }, connection: { enable_hashjoin: "off", enable_mergejoin: "off" } });
-    try {
-      await sql.query(`insert into px_tags select id, 'seed' from px_items on conflict do nothing`);
-      await sql.query(`analyze px_tags`);
-      const items = await sql.query<{ id: string }>(`select id from px_items where owner = 'user5' and at < '2026-02-01' order by at`);
-      const outside = await sql.query<{ id: string }>(`select id from px_items where owner = 'user6' order by at limit 1`);
-      const live = await nested
-        .watch(`select i.id, t.tag from px_items i join px_tags t on t.item = i.id where i.owner = 'user5' and i.at < '2026-02-01' order by 1, 2`);
-      const reader = new Reader(live);
-      const first = await reader.next();
-      assert.equal(first.value.length, items.length);
-      const runs = await settled(live);
-      await sql.query(`insert into px_tags values ($1, 'elsewhere')`, [outside[0]!.id]);
-      await reader.none(400);
-      assert.equal(await settled(live), runs, "a tag on an item the loop never probed ran the query again");
-      await sql.query(`insert into px_tags values ($1, 'probed')`, [items[1]!.id]);
-      const b = await reader.next();
-      assert.deepEqual(b.events.map((e) => e.kind), ["added"]);
-      await live.close();
-    } finally {
-      await nested.end();
-    }
+    // A planner that must use a nested loop, so each outer row probes the inner index: the worker runs the query with the settings it subscribed with.
+    await sql.query(`insert into px_tags select id, 'seed' from px_items on conflict do nothing`);
+    await sql.query(`analyze px_tags`);
+    const items = await sql.query<{ id: string }>(`select id from px_items where owner = 'user5' and at < '2026-02-01' order by at`);
+    const outside = await sql.query<{ id: string }>(`select id from px_items where owner = 'user6' order by at limit 1`);
+    const live = await sql.watch(`select i.id, t.tag from px_items i join px_tags t on t.item = i.id where i.owner = 'user5' and i.at < '2026-02-01' order by 1, 2`, [], { as: { settings: { enable_hashjoin: "off", enable_mergejoin: "off" } } });
+    const reader = new Reader(live);
+    const first = await reader.next();
+    assert.equal(first.value.length, items.length);
+    const runs = await settled(live);
+    await sql.query(`insert into px_tags values ($1, 'elsewhere')`, [outside[0]!.id]);
+    await reader.none(400);
+    assert.equal(await settled(live), runs, "a tag on an item the loop never probed ran the query again");
+    await sql.query(`insert into px_tags values ($1, 'probed')`, [items[1]!.id]);
+    const b = await reader.next();
+    assert.deepEqual(b.events.map((e) => e.kind), ["added"]);
+    await live.close();
   });
 
   test("REPLICA IDENTITY FULL: old rows are whole, and leaving the range is seen from them", async () => {
@@ -132,17 +124,6 @@ describe("kyber's precision", { skip }, () => {
     await sql.query(`update px_nokey set v = 'w' where k = 4`);
     assert.equal(await settled(live), runs + 1, "an update to any row reruns it: nothing says which row it was");
     await live.close();
-  });
-
-  test("a replication role other than the queries' is refused, since kyber takes read sets only from the stream's own role", async () => {
-    const port = new URL(url!).port;
-    await sql.query("alter role kyber_scram replication");
-    const other = new Postgres(db, { live: { mode: "client", url: `postgres://kyber_scram:secret@127.0.0.1:${port}/kyber_test_precision` } });
-    try {
-      await assert.rejects(other.watch("select 1 as one"), (e) => e instanceof LiveError && /own role/.test(e.message));
-    } finally {
-      await other.end();
-    }
   });
 
   test("many live queries on one table: a write reruns only those whose ranges or rows it touches", async () => {

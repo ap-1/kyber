@@ -1,20 +1,24 @@
 import { Postgres, type LiveBatch, type LiveEvent, type LiveQuery } from "../src/index.ts";
 
-/**
- * Where live queries can rerun on the test database: in the client where kyber is created in it,
- * and inside the server too where it is also preloaded. With neither, why the live tests skip.
- */
-export async function liveModes(url: string | undefined): Promise<{ modes: ("client" | "server")[]; skip: string | false }> {
-  if (!url) return { modes: [], skip: "KYBER_TEST_PG names no test database" };
+/** Why the live tests skip on the test database: unless kyber is created in it and preloaded on its server. */
+export async function liveSkip(url: string | undefined): Promise<string | false> {
+  if (!url) return "KYBER_TEST_PG names no test database";
   const sql = new Postgres(url, { max: 1 });
   try {
     const installed = (await sql.query("select 1 from pg_extension where extname = 'kyber'")).length > 0;
-    if (!installed) return { modes: [], skip: "kyber is not created in the test database (CREATE EXTENSION kyber)" };
+    if (!installed) return "kyber is not created in the test database (CREATE EXTENSION kyber)";
     const [{ server }] = (await sql.query<{ server: string | null }>("select kyber.server() as server")) as [{ server: string | null }];
-    return { modes: server === null ? ["client"] : ["client", "server"], skip: false };
+    return server === null ? "kyber is not preloaded on the test server (shared_preload_libraries = 'kyber')" : false;
   } finally {
     await sql.end();
   }
+}
+
+/** Drops a database with a kyber worker: its logical slot keeps DROP DATABASE out even WITH (FORCE). */
+export async function dropWithWorker(admin: Postgres, name: string): Promise<void> {
+  await admin.query("select pg_terminate_backend(pid) from pg_stat_activity where datname = $1 and backend_type = 'kyber worker'", [name]);
+  for (let i = 0; i < 100 && (await admin.query("select 1 from pg_replication_slots where database = $1 and active", [name])).length > 0; i++) await sleep(50);
+  await admin.query(`drop database if exists ${name} with (force)`);
 }
 
 /** Reads a live query's batches in the background, for a test to await one at a time. */

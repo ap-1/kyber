@@ -1,4 +1,4 @@
-// The change stream inside the server, checked: a body a client misses or sees twice, or edits that
+// The change stream, checked: a body a client misses or sees twice, or edits that
 // rebuild another result than the worker's, are caught by the delivery numbers and the digest, and
 // the subscription is made again. Faults are injected in the driver (`faults` in src/live.ts).
 import assert from "node:assert/strict";
@@ -6,10 +6,10 @@ import { after, afterEach, before, describe, test } from "node:test";
 import { Digest, rowHash } from "../src/digest.ts";
 import { Postgres } from "../src/index.ts";
 import { faults } from "../src/live.ts";
-import { liveModes, Reader } from "./helpers.ts";
+import { liveSkip, Reader } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
-const { modes, skip } = await liveModes(url);
+const skip = await liveSkip(url);
 const hex = (h: [number, number]) => h[0].toString(16).padStart(8, "0") + h[1].toString(16).padStart(8, "0");
 
 test("a row's hash is FNV-1a 64 over its values, each with its length in front, NULL its own marker", () => {
@@ -23,8 +23,8 @@ test("a row's hash is FNV-1a 64 over its values, each with its length in front, 
   assert.notEqual(hex(rowHash(["ab", "c"])), hex(rowHash(["a", "bc"])));
 });
 
-describe("the change stream inside the server", { skip: skip || (modes.includes("server") ? false : "kyber is not preloaded on the test server") }, () => {
-  const sql = new Postgres(url!, { max: 4, live: { mode: "server" } });
+describe("the change stream", { skip }, () => {
+  const sql = new Postgres(url!, { max: 4 });
   before(async () => {
     await sql.query("drop table if exists integ_rows, integ_hash");
     await sql.query("create table integ_rows (id int primary key, owner int not null, title text not null)");

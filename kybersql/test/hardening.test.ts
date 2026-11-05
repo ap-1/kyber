@@ -10,12 +10,13 @@ import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
 import { ConnectionError, Postgres, PostgresError, type StandardQueryV1, type Transaction } from "../src/index.ts";
 import { Types } from "../src/values.ts";
-import { liveModes } from "./helpers.ts";
+import { dropWithWorker, liveSkip } from "./helpers.ts";
 import { auth, certificates, error, fakeServer, ready } from "./fake-server.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skip = url ? false : "KYBER_TEST_PG names no test database";
 const port = url ? Number(new URL(url).port) : 0;
+const live = await liveSkip(url);
 
 /** How long `p` takes to settle, and how. */
 async function timed(p: PromiseLike<unknown>): Promise<{ ms: number; error: unknown }> {
@@ -688,7 +689,7 @@ describe("types a database creates", { skip }, () => {
   let sql: Postgres;
   let vector = false;
   before(async () => {
-    await admin.query("drop database if exists kyber_test_types with (force)");
+    await dropWithWorker(admin, "kyber_test_types");
     await admin.query("create database kyber_test_types");
     sql = new Postgres(db, { max: 2 });
     await sql.query("create extension hstore");
@@ -700,7 +701,7 @@ describe("types a database creates", { skip }, () => {
   });
   after(async () => {
     await sql?.end();
-    await admin.query("drop database if exists kyber_test_types with (force)");
+    await dropWithWorker(admin, "kyber_test_types");
     await admin.end();
   });
 
@@ -773,13 +774,11 @@ describe("types a database creates", { skip }, () => {
     assert.deepEqual(types.decoder(oid)("{happy,sad}"), ["happy", "sad"]);
   });
 
-  test("a live query decodes them too", async () => {
-    const installed = (await sql.query("select 1 from pg_available_extensions where name = 'kyber'")).length > 0;
-    if (!installed) return;
+  test("a live query decodes them too", { skip: live }, async () => {
     await sql.query("create extension if not exists kyber");
     await sql.query("create table moods (id int primary key, m mood[] not null, h hstore)");
     await sql.query("insert into moods values (1, '{happy}', 'k=>v')");
-    const fresh = new Postgres(db, { max: 2, live: { mode: "client" } });
+    const fresh = new Postgres(db, { max: 2 });
     try {
       const live = await fresh.watch("select id, m, h from moods order by id", [], { key: (r) => r.id });
       assert.deepEqual(live.initialData, [{ id: 1, m: ["happy"], h: { k: "v" } }]);
@@ -789,33 +788,6 @@ describe("types a database creates", { skip }, () => {
       await live.close();
     } finally {
       await fresh.end();
-    }
-  });
-});
-
-const live = await liveModes(url);
-
-describe("a replication stream starting as the client ends", { skip: live.skip || (live.modes.includes("client") ? false : "kyber is not created in the test database") }, () => {
-  test("no replication connection, and no slot, outlives end()", async () => {
-    const admin = new Postgres(url!, { max: 1 });
-    await admin.query("create table if not exists hard_feed (id int primary key)");
-    try {
-      for (const delay of [2, 4, 6, 8, 12, 20, 40]) {
-        const app = `kybersql-feed-${delay}`;
-        const c = new Postgres(url!, { max: 2, applicationName: app, live: { mode: "client" } });
-        c.watch("select id from hard_feed").catch(() => {});
-        await new Promise((r) => setTimeout(r, delay));
-        await c.end();
-        let left = 1;
-        for (let i = 0; i < 40 && left > 0; i++) {
-          left = (await admin.query<{ n: number }>("select count(*)::int4 as n from pg_stat_activity where application_name = $1", [app]))[0]!.n;
-          if (left > 0) await new Promise((r) => setTimeout(r, 50));
-        }
-        assert.equal(left, 0, `end() after ${delay} ms left a connection of the client's open`);
-      }
-    } finally {
-      await admin.query("drop table if exists hard_feed");
-      await admin.end();
     }
   });
 });
