@@ -190,6 +190,32 @@ describe("a rerun's limits", { skip: server }, () => {
     }
   });
 
+  test("pg_stat_activity shows the query the worker is running, to those who may read it, and idle after", async () => {
+    await limits({ "kyber.rerun_timeout": "2000" });
+    const statement = "select nap(1.5), id from b where id = 5";
+    await new Live().subscribe(statement);
+    const activity = () => admin.unsafe<{ query: string; state: string; wait_event_type: string | null }[]>(`select query, state, wait_event_type from pg_stat_activity where datname = '${name}' and backend_type = 'kyber worker'`);
+    let seen: { query: string; state: string } | undefined;
+    for (let i = 0; i < 200 && seen?.query !== statement; i++) {
+      seen = (await activity())[0];
+      await sleep(10);
+    }
+    assert.equal(seen?.query, statement);
+    assert.equal(seen?.state, "active");
+    const [other] = (await sql.transaction(async (tx) => {
+      await tx.unsafe("set local role kyber_limits_a");
+      return await tx.unsafe("select query from pg_stat_activity where backend_type = 'kyber worker'");
+    })) as unknown as { query: string | null }[];
+    assert.notEqual(other?.query, statement, "another role does not read the statement");
+    let state = "";
+    for (let i = 0; i < 500 && state !== "idle"; i++) {
+      state = (await activity())[0]?.state ?? "";
+      await sleep(10);
+    }
+    assert.equal(state, "idle");
+    await limits({ "kyber.rerun_timeout": "1000" });
+  });
+
   test("a query that catches its timeout's error ends the worker, and the next worker refuses it", { timeout: 60_000 }, async () => {
     await sql.unsafe("create function stubborn() returns int language plpgsql as $$ begin loop begin perform pg_sleep(1); exception when query_canceled then null; end; end loop; end $$");
     await limits({ "kyber.rerun_timeout": "100" });

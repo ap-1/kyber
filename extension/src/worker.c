@@ -2531,6 +2531,8 @@ run_batch(void)
 		txids = q->txids;
 		q->txids = NIL;
 		run_started = GetCurrentTimestamp();
+		SetCurrentStatementStartTimestamp();
+		pgstat_report_activity(STATE_RUNNING, q->query);
 		result = run_one(q, batch, &readset, &error);
 		/*
 		 * It met a lock (a migration waits for one, and the table's queries queue behind it). That is no failure, and no rerun: the query stays dirty, with its commits, and its subscribers see nothing until it runs.
@@ -2627,6 +2629,7 @@ run_batch(void)
 	PopActiveSnapshot();
 	SPI_finish();
 	CommitTransactionCommand();
+	pgstat_report_activity(STATE_IDLE, NULL);
 	MemoryContextDelete(batch);
 	if (wrote)
 		ConditionVariableBroadcast(&my_db->cv);
