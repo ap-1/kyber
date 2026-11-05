@@ -320,6 +320,60 @@ describe("kyber.max_worker_memory", { skip: skip || (modes.includes("server") ? 
     await Promise.all(lives.map((l) => l.close()));
   });
 
+  test("a limit lowered by a reload below what a worker holds refuses what is new, tells what grows, and leaves the rest running", async () => {
+    // Another database, whose worker takes the setting from the server's configuration. The other tests' workers hold far less than the 20 MB this sets for all of them.
+    const reloaded = Object.assign(new URL(url!), { pathname: "/kyber_test_budget_reload" }).href;
+    const end = async () => {
+      await admin.unsafe("alter system reset kyber.max_worker_memory");
+      await admin.unsafe("select pg_reload_conf()");
+      await admin.unsafe("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_budget_reload' and backend_type = 'kyber worker'");
+      for (let i = 0; i < 100 && (await admin.unsafe("select 1 from pg_replication_slots where database = 'kyber_test_budget_reload' and active")).length > 0; i++) await sleep(50);
+      await admin.unsafe("drop database if exists kyber_test_budget_reload with (force)");
+    };
+    await end();
+    await admin.unsafe("create database kyber_test_budget_reload");
+    const there = new Postgres(reloaded, { max: 6, live: { mode: "server" } });
+    const state = async () => JSON.parse(((await there.unsafe<{ s: string }[]>("select kyber.server() as s")) as [{ s: string }])[0].s) as State;
+    try {
+      await there.unsafe("create extension kyber");
+      await there.unsafe("create table t (id int primary key, n int not null default 0)");
+      await there.unsafe("insert into t select generate_series(1, 9000)");
+      await there.unsafe("create table small (id int primary key)");
+      await there.unsafe("insert into small values (1)");
+      const lives = await Promise.all(Array.from({ length: 60 }, (_, i) => there.unsafe<{ id: number; n: number }[]>("select id, n from t where id > $1 order by id", [-1 - i]).watch({ key: (r) => r.id })));
+      const growing = await there.unsafe<{ id: number }[]>("select id from small order by id").watch({ key: (r) => r.id });
+      await sleep(1100);
+      const full = await state();
+      assert.ok(full.memory > 24 * 1024 * 1024, `the worker holds ${full.memory} bytes`);
+      await admin.unsafe("alter system set kyber.max_worker_memory = '20MB'");
+      await admin.unsafe("select pg_reload_conf()");
+      const deadline = Date.now() + 10_000;
+      while ((await state()).max_memory !== 20 * 1024 * 1024 && Date.now() < deadline) await sleep(50);
+      assert.equal((await state()).max_memory, 20 * 1024 * 1024);
+      assert.equal((await state()).worker, full.worker, "the same worker, with no restart");
+      await assert.rejects(there.unsafe("select 1 as x").watch(), (e) => e instanceof LiveError && /takes no new live query/.test(e.message) && named(e));
+      await there.unsafe("insert into small select generate_series(2, 50)");
+      await assert.rejects(growing.sync({ timeout: 30_000 }), named);
+      await there.unsafe("update t set n = 1 where id = 5");
+      for (const live of lives) {
+        await live.sync({ timeout: 30_000 });
+        assert.equal(live.data.find((r) => r.id === 5)!.n, 1);
+        assert.equal(live.repairs, 0);
+      }
+      assert.equal((await state()).queries, 60, "every query that did not grow runs on");
+      // Closing brings it under the limit, and what is new is taken again.
+      await Promise.all(lives.map((l) => l.close()));
+      const freed = Date.now() + 10_000;
+      while ((await state()).memory >= 20 * 1024 * 1024 && Date.now() < freed) await sleep(100);
+      const again = await there.unsafe<{ x: number }[]>("select 1 as x").watch();
+      assert.deepEqual(again.data, [{ x: 1 }]);
+      await again.close();
+    } finally {
+      await there.end();
+      await end();
+    }
+  });
+
   test("a burst of subscriptions stays within a few percent of the limit, the indexes of their read sets counted", async () => {
     await heldBelow(limit / 2);
     await sql.unsafe("create table rooms (id int primary key, room int not null)");

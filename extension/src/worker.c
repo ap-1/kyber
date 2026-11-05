@@ -796,6 +796,7 @@ typedef struct LiveQuery
 	MemoryContext cxt;
 	KeptResult *result;			/* the last delivered; NULL before the first */
 	Size		bytes;			/* what it holds, itself and its read set, as last counted */
+	int			readset_len;	/* the text of the read set it last grew to, or shrank to */
 	bool		dirty;			/* on the dirty queue: a commit reached it, or a subscription waits for its first result */
 	dlist_node	dirty_node;		/* its place on the dirty queue */
 	bool		dead;
@@ -985,16 +986,32 @@ budget_walk(void)
 	grown = 0;
 }
 
-/* Counts a query's own memory again. Returns how much it grew by. */
-static Size
+/* Counts a query's own memory again. */
+static void
 budget_charge(LiveQuery *q)
 {
 	Size		now = MemoryContextMemAllocated(q->cxt, true) + kyber_decoder_bytes(dctx, q->id);
-	Size		grew = now > q->bytes ? now - q->bytes : 0;
 
+	if (now > q->bytes)
+		grown += now - q->bytes;
 	held = held - q->bytes + now;
 	q->bytes = now;
-	grown += grew;
+}
+
+/*
+ * Whether a run means the query grows: more rows to hash, or a read set longer by more than what the snapshot in it can add. Its bytes would not say: they move by a block from run to run with nothing changed, and a query that did not grow is not the one to end.
+ */
+#define READSET_SLACK 4096
+
+static bool
+budget_grew(LiveQuery *q, int nrows, int readset_len)
+{
+	bool		grew = q->result == NULL ? nrows > 0 : nrows > q->result->nrows;
+
+	if (readset_len > q->readset_len + READSET_SLACK)
+		grew = true;
+	if (readset_len > q->readset_len + READSET_SLACK || readset_len < q->readset_len)
+		q->readset_len = readset_len;
 	return grew;
 }
 
@@ -1524,7 +1541,7 @@ read_requests(void)
 			MemoryContextSwitchTo(old);
 			mark_dirty(q);
 			((SubEntry *) hash_search(subs, &id, HASH_ENTER, NULL))->sub = s;
-			(void) budget_charge(q);
+			budget_charge(q);
 		}
 	}
 	foreach(lc, refused)
@@ -2648,16 +2665,15 @@ run_batch(void)
 		kyber_decoder_set(dctx, q->id, readset.data, readset.len);
 
 		/*
-		 * Its read set is counted now, its hashes before they are kept: a query that grew past the budget is the one told, the others untouched, and what it held goes with it. One that did not grow runs on, even if the setting was lowered under it.
+		 * Its read set is counted now, its hashes before they are kept: a query that grew past the budget is the one told, the others untouched, and what it held goes with it. One whose result and read set did not grow runs on, even if the setting was lowered under it.
 		 */
+		budget_charge(q);
+		if (budget_grew(q, result->nrows, readset.len) && budget_limit() > 0)
 		{
-			Size		grew = budget_charge(q);
 			Size		hashes = sizeof(RowHash) * result->nrows;
 			Size		had = q->result ? sizeof(RowHash) * q->result->nrows : 0;
 
-			if (hashes > had)
-				grew += hashes - had;
-			if (budget_limit() > 0 && grew > 0 && budget_used() + hashes - Min(had, hashes) > budget_limit())
+			if (budget_used() + (hashes > had ? hashes - had : 0) > budget_limit())
 			{
 				fail_query(q, psprintf("the live query would take kyber's worker past kyber.max_worker_memory (%d kB, %zu kB in use): raise the setting, close other live queries, or read fewer rows", kyber_max_worker_memory, budget_used() / 1024), ERRCODE_CONFIGURATION_LIMIT_EXCEEDED);
 				wrote = true;
@@ -2705,7 +2721,7 @@ run_batch(void)
 		if (columns || changed)
 		{
 			keep_result(q, result);
-			(void) budget_charge(q);
+			budget_charge(q);
 		}
 		list_free(txids);
 	}
