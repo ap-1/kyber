@@ -124,6 +124,7 @@ typedef struct DSub
 	bool		all;
 	List	   *rels;			/* DRel: the tables it read */
 	List	   *depends;		/* Oid: every relation its plans depended on */
+	List	   *items;			/* ItemWatcher: every function and domain they depended on */
 	TransactionId hit_xid;		/* the transaction it was last reached by */
 	List	   *watchers;		/* its entries in the index by relation */
 	bool		indexed_all;	/* in the list of read sets that watch everything */
@@ -135,6 +136,26 @@ typedef struct SubEntry
 	int64		id;
 	DSub	   *sub;
 } SubEntry;
+
+/* A catalog entry plans depend on, as the plan cache names it, and the read sets that do. */
+typedef struct ItemKey
+{
+	int32		cache;
+	uint32		hash;
+} ItemKey;
+
+typedef struct ItemWatchers
+{
+	ItemKey		key;
+	dlist_head	watchers;
+} ItemWatchers;
+
+typedef struct ItemWatcher
+{
+	dlist_node	node;
+	ItemKey		key;
+	DSub	   *sub;
+} ItemWatcher;
 
 /*
  * The index by relation. Each read set has an entry per relation it read (a Watcher) on that
@@ -235,6 +256,7 @@ typedef struct State
 	HTAB	   *byrel;			/* the index by relation: each read set's entries, kept as it is registered and dropped */
 	HTAB	   *by_value;		/* Bucket by ValueKey */
 	HTAB	   *by_key;			/* Bucket by KeyKey */
+	HTAB	   *by_item;		/* ItemWatchers by ItemKey */
 	uint64		stamp;			/* counts the changes, so a read set is checked once per change */
 	bool		replaying;		/* between a transaction's begin and commit callbacks */
 	dlist_head	all;			/* read sets that watch everything */
@@ -252,6 +274,8 @@ typedef struct State
 	int			recent_count;
 	/* relations whose cache was invalidated since the last commit */
 	List	   *invalidated;
+	/* catalog entries likewise: ItemKey */
+	List	   *invalidated_items;
 	bool		invalidated_all;
 } State;
 
@@ -552,6 +576,17 @@ index_sub(State *st, DSub *sub)
 		add_watcher(st, sub, ((DRel *) lfirst(lc))->relid, lfirst(lc));
 	foreach(lc, sub->depends)
 		add_watcher(st, sub, lfirst_oid(lc), NULL);
+	foreach(lc, sub->items)
+	{
+		ItemWatcher *w = lfirst(lc);
+		bool		found;
+		ItemWatchers *all = hash_search(st->by_item, &w->key, HASH_ENTER, &found);
+
+		if (!found)
+			dlist_init(&all->watchers);
+		w->sub = sub;
+		dlist_push_tail(&all->watchers, &w->node);
+	}
 }
 
 static void
@@ -597,6 +632,17 @@ unindex_sub(State *st, DSub *sub)
 		}
 	}
 	sub->watchers = NIL;
+	foreach(lc, sub->items)
+	{
+		ItemWatcher *w = lfirst(lc);
+		ItemWatchers *all;
+
+		dlist_delete(&w->node);
+		all = hash_search(st->by_item, &w->key, HASH_FIND, NULL);
+		if (all && dlist_is_empty(&all->watchers))
+			hash_search(st->by_item, &w->key, HASH_REMOVE, NULL);
+	}
+	sub->items = NIL;
 }
 
 static void
@@ -811,6 +857,20 @@ parse_readset(DSub *sub, Snap *snap, const char *p, const char *end)
 					if (sscanf(line, "D %u", &relid) < 1)
 						return "a malformed dependency";
 					sub->depends = lappend_oid(sub->depends, relid);
+					break;
+				}
+			case 'P':
+				{
+					int			cache;
+					unsigned int hash;
+					ItemWatcher *w;
+
+					if (sscanf(line, "P %d %u", &cache, &hash) < 2)
+						return "a malformed catalog entry";
+					w = palloc0(sizeof(ItemWatcher));
+					w->key.cache = cache;
+					w->key.hash = hash;
+					sub->items = lappend(sub->items, w);
 					break;
 				}
 			case 'R':
@@ -1466,6 +1526,18 @@ apply_invalidations(State *st)
 			dlist_foreach(iter, &br->watchers)
 				hit(st, dlist_container(Watcher, node, iter.cur)->sub);
 		}
+	foreach(lc, st->invalidated_items)
+	{
+		ItemWatchers *all = hash_search(st->by_item, lfirst(lc), HASH_FIND, NULL);
+		dlist_iter	iter;
+
+		if (all == NULL)
+			continue;
+		dlist_foreach(iter, &all->watchers)
+			hit(st, dlist_container(ItemWatcher, node, iter.cur)->sub);
+	}
+	list_free_deep(st->invalidated_items);
+	st->invalidated_items = NIL;
 	list_free(st->invalidated);
 	st->invalidated = NIL;
 	st->invalidated_all = false;
@@ -1506,6 +1578,28 @@ forget_current(void *arg)
 		current = NULL;
 }
 
+/* As the relcache callback: a function or a domain changed by the transaction being replayed. */
+static void
+syscache_callback(Datum arg, int cache, uint32 hash)
+{
+	MemoryContext old;
+	ItemKey    *key;
+
+	if (current == NULL || !HistoricSnapshotActive() || !current->replaying)
+		return;
+	if (hash == 0 || list_length(current->invalidated_items) >= MAX_INVALIDATED)
+	{
+		current->invalidated_all = true;
+		return;
+	}
+	old = MemoryContextSwitchTo(current->cxt);
+	key = palloc(sizeof(ItemKey));
+	key->cache = cache;
+	key->hash = hash;
+	current->invalidated_items = lappend(current->invalidated_items, key);
+	MemoryContextSwitchTo(old);
+}
+
 static void
 kyber_startup(LogicalDecodingContext *ctx, OutputPluginOptions *opt, bool is_init)
 {
@@ -1536,6 +1630,9 @@ kyber_startup(LogicalDecodingContext *ctx, OutputPluginOptions *opt, bool is_ini
 	st->by_value = hash_create("kyber index by value", 1024, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
 	ctl.keysize = sizeof(KeyKey);
 	st->by_key = hash_create("kyber index by key", 1024, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+	ctl.keysize = sizeof(ItemKey);
+	ctl.entrysize = sizeof(ItemWatchers);
+	st->by_item = hash_create("kyber catalog entries", 64, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
 	dlist_init(&st->all);
 	ctx->output_plugin_private = st;
 	opt->output_type = OUTPUT_PLUGIN_TEXTUAL_OUTPUT;
@@ -1544,6 +1641,8 @@ kyber_startup(LogicalDecodingContext *ctx, OutputPluginOptions *opt, bool is_ini
 	if (!callback_registered)
 	{
 		CacheRegisterRelcacheCallback(relcache_callback, (Datum) 0);
+		CacheRegisterSyscacheCallback(PROCOID, syscache_callback, (Datum) 0);
+		CacheRegisterSyscacheCallback(TYPEOID, syscache_callback, (Datum) 0);
 		callback_registered = true;
 	}
 }
@@ -1722,7 +1821,7 @@ kyber_commit(LogicalDecodingContext *ctx, ReorderBufferTXN *txn, XLogRecPtr comm
 	bool		first = true;
 
 	/* DDL replayed in this transaction reaches the queries that depend on it. */
-	if (st->invalidated != NIL || st->invalidated_all)
+	if (st->invalidated != NIL || st->invalidated_items != NIL || st->invalidated_all)
 		apply_invalidations(st);
 	st->replaying = false;
 	if (st->nrels != 0)

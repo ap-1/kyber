@@ -41,6 +41,7 @@
 #include "lib/stringinfo.h"
 #include "nodes/execnodes.h"
 #include "nodes/nodeFuncs.h"
+#include "nodes/plannodes.h"
 #include "nodes/primnodes.h"
 #include "utils/builtins.h"
 #include "utils/catcache.h"
@@ -135,6 +136,7 @@ static uint64 generation = 0;
 static MemoryContext cap_cxt = NULL;
 static List *cap_rels = NIL;
 static List *cap_depends = NIL;	/* every relation the plans depended on */
+static List *cap_items = NIL;	/* PlanInvalItem: every function and domain they depended on */
 static char *cap_refused = NULL;
 static StringInfo key_buf = NULL;
 
@@ -909,7 +911,7 @@ check_plan(PlannedStmt *stmt)
 		refuse("%s", v->refusal);
 }
 
-/* Every relation a plan depends on: DDL on any of them (a partition attached, a view replaced) reaches the query. */
+/* Every relation, function and domain a plan depends on: DDL on any of them (a partition attached, a view or a function replaced) reaches the query. */
 static void
 note_depends(PlannedStmt *stmt)
 {
@@ -923,6 +925,22 @@ note_depends(PlannedStmt *stmt)
 			break;
 		if (!list_member_oid(cap_depends, relid))
 			cap_depends = lappend_oid(cap_depends, relid);
+	}
+	foreach(lc, stmt->invalItems)
+	{
+		PlanInvalItem *item = lfirst(lc);
+		ListCell   *kc;
+		bool		known = false;
+
+		foreach(kc, cap_items)
+		{
+			PlanInvalItem *k = lfirst(kc);
+
+			if (k->cacheId == item->cacheId && k->hashValue == item->hashValue)
+				known = true;
+		}
+		if (!known)
+			cap_items = lappend(cap_items, copyObject(item));
 	}
 }
 
@@ -958,6 +976,7 @@ kyber_capture_reset(void)
 	capturing = false;
 	cap_rels = NIL;
 	cap_depends = NIL;
+	cap_items = NIL;
 	cap_refused = NULL;
 	key_buf = NULL;
 	if (cap_cxt)
@@ -1039,6 +1058,12 @@ kyber_capture_end(StringInfo readset, StringInfo json)
 	}
 	foreach(lc, cap_depends)
 		appendStringInfo(readset, "D %u\n", lfirst_oid(lc));
+	foreach(lc, cap_items)
+	{
+		PlanInvalItem *item = lfirst(lc);
+
+		appendStringInfo(readset, "P %d %u\n", item->cacheId, item->hashValue);
+	}
 
 	appendStringInfoString(json, "{\"relations\":[");
 	foreach(lc, cap_rels)

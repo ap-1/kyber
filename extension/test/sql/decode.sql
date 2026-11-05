@@ -37,6 +37,28 @@ SELECT pg_drop_replication_slot('kyber_regress');
 REVOKE USAGE ON SCHEMA kyber FROM kyber_other;
 DROP ROLE kyber_other;
 
+-- A function replaced under a read set reaches it, with no table written. One the query does not call does not.
+CREATE TABLE replaced (id int PRIMARY KEY, k int);
+INSERT INTO replaced VALUES (1, 1);
+CREATE FUNCTION replaced_f(int) RETURNS int LANGUAGE plpgsql STABLE AS 'BEGIN RETURN $1; END';
+CREATE FUNCTION replaced_g(int) RETURNS int LANGUAGE plpgsql STABLE AS 'BEGIN RETURN $1; END';
+CREATE FUNCTION replaced_h(int) RETURNS int LANGUAGE plpgsql STABLE AS 'BEGIN RETURN $1; END';
+SELECT 'init' FROM pg_create_logical_replication_slot('kyber_regress_f', 'kyber');
+BEGIN;
+SELECT kyber.capture_begin();
+SELECT replaced_f(id) FROM replaced;
+SELECT kyber.capture_end('kyber_regress_f', '1')::jsonb -> 'refused';
+COMMIT;
+BEGIN;
+SELECT kyber.capture_begin();
+SELECT replaced_g(id) FROM replaced;
+SELECT kyber.capture_end('kyber_regress_f', '2')::jsonb -> 'refused';
+COMMIT;
+CREATE OR REPLACE FUNCTION replaced_h(int) RETURNS int LANGUAGE plpgsql STABLE AS 'BEGIN RETURN $1 + 1; END';  -- nothing
+CREATE OR REPLACE FUNCTION replaced_f(int) RETURNS int LANGUAGE plpgsql STABLE AS 'BEGIN RETURN $1 + 1; END';  -- 1
+SELECT regexp_replace(data, '^H [0-9]+ [0-9A-F]+/[0-9A-F]+ ', 'H ') FROM pg_logical_slot_get_changes('kyber_regress_f', NULL, NULL);
+SELECT pg_drop_replication_slot('kyber_regress_f');
+
 -- Values that a session's settings would print differently travel in binary: a date captured
 -- under DateStyle 'SQL, DMY' still matches the same date.
 CREATE TABLE days (id int PRIMARY KEY, d date NOT NULL);

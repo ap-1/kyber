@@ -34,6 +34,8 @@
  *   A                                every table (a provisional read set)
  *   S <xmin> <xmax> <xip>,…          the snapshot the query ran in
  *   D <relid>                        a relation the plans depended on: DDL on it reaches the query
+ *   P <cache> <hash>                 a catalog entry the plans depended on (a function, a domain), as the
+ *                                    plan cache names it: an invalidation of it reaches the query
  *   R <relid> C                      a table, every change to it
  *   R <relid> F                      a table, by range; its old rows are whole (REPLICA IDENTITY FULL)
  *   R <relid> K <att>:<type>[,…]     a table, by range and by the keys of the rows read, these columns
