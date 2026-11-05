@@ -1,5 +1,5 @@
 // The worker's logical slot, on a server of the test's own with default settings but for the preload
-// and wal_level = logical: restarts, crashes, invalidation and the settings they
+// (and wal_level = logical before Postgres 19): restarts, crashes, invalidation and the settings they
 // change would reach every other test on a shared server. Its binaries are those of the test server,
 // and its port the test server's plus 50.
 import assert from "node:assert/strict";
@@ -24,6 +24,7 @@ const until = async (what: string, ms: number, check: () => Promise<boolean>): P
 
 describe("the worker's slot, on a server of its own", { skip: skipped, concurrency: false }, () => {
   let bin = "";
+  let version = 0;
   let dir = "";
   let port = 0;
   let admin: Postgres;
@@ -75,15 +76,16 @@ describe("the worker's slot, on a server of its own", { skip: skipped, concurren
 
   before(async () => {
     const test = new Postgres(url!, { max: 1 });
-    const [row] = (await test.unsafe<{ bindir: string }[]>("select setting as bindir from pg_config where name = 'BINDIR'")) as [{ bindir: string }];
+    const [row] = (await test.unsafe<{ bindir: string; v: number }[]>("select (select setting from pg_config where name = 'BINDIR') as bindir, current_setting('server_version_num')::int / 10000 as v")) as [{ bindir: string; v: number }];
     await test.end();
     bin = row.bindir;
+    version = row.v;
     port = Number(new URL(url!).port) + 50;
     dir = `/tmp/kyber-slot-${port}`;
     pg(["-m", "immediate", "stop"], true);
     rmSync(dir, { recursive: true, force: true });
     execFileSync(join(bin, "initdb"), ["-D", dir, "-U", "postgres", "--auth=trust", "-E", "UTF8", "--locale=C"], { stdio: "ignore", env: { ...process.env, LANG: "en_US.UTF-8" } });
-    appendFileSync(join(dir, "postgresql.conf"), "shared_preload_libraries = 'kyber'\nwal_level = logical\n");
+    appendFileSync(join(dir, "postgresql.conf"), `shared_preload_libraries = 'kyber'\n${version < 19 ? "wal_level = logical\n" : ""}`);
     pg(["start"]);
     admin = new Postgres(at("postgres"), { max: 2 });
   });
@@ -560,5 +562,26 @@ describe("the worker's slot, on a server of its own", { skip: skipped, concurren
     await live.close();
     await sql.end();
     await admin.unsafe(`drop database ${name} with (force)`);
+  });
+
+  test("Postgres 19 at wal_level = replica: the first slot switches logical WAL on with no restart, the last slot's end switches it off", { timeout: 180_000 }, async () => {
+    if (version < 19) return;
+    const effective = async () => (await admin.unsafe<{ effective_wal_level: string }[]>("show effective_wal_level"))[0]!.effective_wal_level;
+    // The slots of the tests before are gone, and the checkpointer switches logical WAL off lazily.
+    await until("no slot is left", 120_000, async () => (await admin.unsafe("select 1 from pg_replication_slots")).length === 0);
+    await admin.unsafe("checkpoint");
+    await until("logical WAL off before the test", 30_000, async () => (await effective()) === "replica");
+    const { name, sql } = await fresh();
+    const live = await sql.unsafe<{ v: number }[]>("select v from t where id = 1").watch();
+    assert.equal(await effective(), "logical");
+    await sql.unsafe("update t set v = 1 where id = 1");
+    await live.sync();
+    assert.deepEqual(live.data, [{ v: 1 }]);
+    await live.close();
+    await until("the worker ended and dropped its slot", 90_000, async () => (await slot(name)) === undefined);
+    await admin.unsafe("checkpoint");
+    await until("logical WAL off", 30_000, async () => (await effective()) === "replica");
+    await sql.end();
+    await admin.unsafe(`drop database ${name}`);
   });
 });

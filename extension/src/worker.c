@@ -37,7 +37,7 @@
  * subscription lives in the worker's memory. While the worker waits to make its slot (a first
  * subscription in a database, with a transaction open anywhere in the server), kyber.next and
  * kyber.server say so: at the end of a wait with nothing to read, a row for sub 0,
- * `{"waiting": {"for": "transactions", "seconds": n, "blockers": [{"pid": n,
+ * `{"waiting": {"for": "transactions" | "logical_wal", "seconds": n, "blockers": [{"pid": n,
  * "application_name": text, "xact_seconds": n} | {"prepared": true}, …]}, "epoch": n}`, naming what
  * it waits for. A worker that could not make one ends, and kyber.next says why, once for each
  * client, `{"failed": message}`.
@@ -79,6 +79,9 @@
 #include "postmaster/bgworker.h"
 #include "replication/decode.h"
 #include "replication/logical.h"
+#if PG_VERSION_NUM >= 190000
+#include "replication/logicalctl.h"
+#endif
 #include "replication/slot.h"
 #include "storage/condition_variable.h"
 #include "storage/fd.h"
@@ -136,7 +139,11 @@
 #define CLOSE_MARK_MS 60000
 /* A slot's name, every part of which says whose it is: the database, the timeline, and this copy of the cluster. */
 #define SLOT_PREFIX "kyber_worker_"
+#if PG_VERSION_NUM >= 190000
+#define SLOT_ACTIVE(s) ((s)->active_proc != INVALID_PROC_NUMBER)
+#else
 #define SLOT_ACTIVE(s) ((s)->active_pid != 0)
+#endif
 #if PG_VERSION_NUM >= 160000
 #define SLOT_INVALID(s) ((s)->data.invalidated != RS_INVAL_NONE)
 #else
@@ -147,6 +154,7 @@
 typedef enum SlotState
 {
 	SLOT_NONE,					/* no slot yet */
+	SLOT_ENABLING,				/* waiting for every process to write logical WAL (Postgres 19, wal_level = replica) */
 	SLOT_MAKING,				/* waiting for the transactions running now to end, which a new slot must */
 	SLOT_READY
 } SlotState;
@@ -702,9 +710,10 @@ slot_wait_json(StringInfo s, pid_t worker, SlotState slot, TimestampTz since)
 	int			nbackends;
 	int			i;
 
-	appendStringInfo(s, "{\"for\":\"transactions\",\"seconds\":%.1f,\"blockers\":[", (double) (now - since) / USECS_PER_SEC);
+	appendStringInfo(s, "{\"for\":\"%s\",\"seconds\":%.1f,\"blockers\":[", slot == SLOT_ENABLING ? "logical_wal" : "transactions", (double) (now - since) / USECS_PER_SEC);
 	pgstat_clear_snapshot();
 	nbackends = pgstat_fetch_stat_numbackends();
+	if (slot == SLOT_MAKING)
 	{
 		ArrayType  *pids = DatumGetArrayTypeP(DirectFunctionCall1(pg_blocking_pids, Int32GetDatum(worker)));
 		int			npids = ArrayGetNItems(ARR_NDIM(pids), ARR_DIMS(pids));
@@ -735,6 +744,24 @@ slot_wait_json(StringInfo s, pid_t worker, SlotState slot, TimestampTz since)
 					appendStringInfo(s, ",\"xact_seconds\":%.1f", (double) (now - b->st_xact_start_timestamp) / USECS_PER_SEC);
 				break;
 			}
+			appendStringInfoChar(s, '}');
+		}
+	}
+	else
+	{
+		/* A barrier is absorbed at an interrupt, which a backend blocked writing to a client that stopped reading never reaches. */
+		for (i = 1; i <= nbackends; i++)
+		{
+			PgBackendStatus *b = backend_status(i);
+			PGPROC	   *proc = b ? BackendPidGetProc(b->st_procpid) : NULL;
+
+			if (proc == NULL || proc->wait_event_info != WAIT_EVENT_CLIENT_WRITE)
+				continue;
+			if (!first)
+				appendStringInfoChar(s, ',');
+			first = false;
+			appendStringInfo(s, "{\"pid\":%d,\"application_name\":", b->st_procpid);
+			escape_json(s, b->st_appname ? b->st_appname : "");
 			appendStringInfoChar(s, '}');
 		}
 	}
@@ -917,7 +944,7 @@ kyber_next(PG_FUNCTION_ARGS)
 	}
 	ConditionVariableCancelSleep();
 	/* Nothing to read, since the worker has no slot yet: the client is told what it waits for. */
-	if (count == 0 && (slot == SLOT_MAKING))
+	if (count == 0 && (slot == SLOT_MAKING || slot == SLOT_ENABLING))
 	{
 		Datum		values[3];
 		bool		nulls[3] = {false, false, false};
@@ -991,7 +1018,7 @@ kyber_server(PG_FUNCTION_ARGS)
 					 db ? (int) db->pid : 0, db ? db->epoch : 0, db ? db->nqueries : 0, db ? db->nsubs : 0, db ? db->reruns : 0,
 					 LSN_FORMAT_ARGS(db ? db->processed : InvalidXLogRecPtr));
 	SpinLockRelease(&shared->mutex);
-	if (slot == SLOT_MAKING)
+	if (slot == SLOT_MAKING || slot == SLOT_ENABLING)
 	{
 		appendStringInfoString(&s, ",\"waiting\":");
 		slot_wait_json(&s, worker_pid, slot, slot_since);
@@ -1658,8 +1685,9 @@ static char resume_note[MAXPGPATH];
 static bool
 resume_failed_before(const char *name, XLogRecPtr position)
 {
-	char		line[64] = "";
 	char		want[64];
+	unsigned int hi,
+				lo;
 	FILE	   *f;
 
 	snprintf(resume_note, sizeof(resume_note), "pg_replslot/%s/kyber_resuming", name);
@@ -1667,10 +1695,10 @@ resume_failed_before(const char *name, XLogRecPtr position)
 	f = AllocateFile(resume_note, "r");
 	if (f != NULL)
 	{
-		if (fgets(line, sizeof(line), f) == NULL)
-			line[0] = '\0';
+		bool		same = fscanf(f, "%X/%X", &hi, &lo) == 2 && (((uint64) hi << 32) | lo) == position;
+
 		FreeFile(f);
-		if (strcmp(line, want) == 0)
+		if (same)
 		{
 			resume_note[0] = '\0';
 			return true;
@@ -1778,17 +1806,33 @@ make_slot(const char *name)
 
 	abandon_timeout = RegisterTimeout(USER_TIMEOUT, abandon_check);
 	enable_timeout_after(abandon_timeout, 1000);
-#if PG_VERSION_NUM >= 170000
+#if PG_VERSION_NUM >= 190000
+	ReplicationSlotCreate(name, true, RS_EPHEMERAL, false, false, false, false);
+	/*
+	 * At wal_level = replica the first logical slot switches logical WAL on, and nothing errors if it
+	 * is not asked to: it waits for every process to absorb a barrier.
+	 */
+	set_slot_state(SLOT_ENABLING);
+	EnsureLogicalDecodingEnabled();
+#elif PG_VERSION_NUM >= 170000
 	ReplicationSlotCreate(name, true, RS_EPHEMERAL, false, false, false);
 #else
 	ReplicationSlotCreate(name, true, RS_EPHEMERAL, false);
 #endif
 	set_slot_state(SLOT_MAKING);
+#if PG_VERSION_NUM >= 190000
+	init = CreateInitDecodingContext("kyber", NIL, false, false, InvalidXLogRecPtr,
+									 XL_ROUTINE(.page_read = read_local_xlog_page,
+												.segment_open = wal_segment_open,
+												.segment_close = wal_segment_close),
+									 NULL, NULL, NULL);
+#else
 	init = CreateInitDecodingContext("kyber", NIL, false, InvalidXLogRecPtr,
 									 XL_ROUTINE(.page_read = read_local_xlog_page,
 												.segment_open = wal_segment_open,
 												.segment_close = wal_segment_close),
 									 NULL, NULL, NULL);
+#endif
 	DecodingContextFindStartpoint(init);
 	FreeDecodingContext(init);
 	ReplicationSlotPersist();
@@ -1861,7 +1905,11 @@ start_decoding(void)
 	char	   *plugin_list;
 	bool		resumed;
 
+#if PG_VERSION_NUM >= 190000
+	CheckLogicalDecodingRequirements(false);
+#else
 	CheckLogicalDecodingRequirements();
+#endif
 	plugin_list = allow_plugin();
 	slot_name(name, MyDatabaseId);
 	resumed = acquire_kept_slot(name);

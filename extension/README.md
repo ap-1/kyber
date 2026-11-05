@@ -5,11 +5,11 @@ A Postgres extension for live queries: it records what each live query read, and
 ## Install
 
 ```sh
-make PG_CONFIG=/path/to/pg_config && make install PG_CONFIG=/path/to/pg_config     # Postgres 14 to 18
+make PG_CONFIG=/path/to/pg_config && make install PG_CONFIG=/path/to/pg_config     # Postgres 14 to 19
 ```
 
 ```sql
--- wal_level = logical, then, as a superuser:
+-- wal_level = logical (from Postgres 19, replica will do for live queries inside the server), then, as a superuser:
 CREATE EXTENSION kyber;
 -- Replication connections may load only the output plugins this setting lists:
 ALTER SYSTEM SET output_plugin_libraries = 'pgoutput', 'test_decoding', 'kyber';
