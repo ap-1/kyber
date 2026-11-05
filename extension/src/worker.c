@@ -123,6 +123,8 @@ typedef struct KyberDb
 	ConditionVariable cv;		/* the outbox was written, or the worker got further */
 	XLogRecPtr	processed;		/* every commit before it is decoded, and its reruns' results written */
 	XLogRecPtr	sync_wanted;	/* the furthest position a client waits in kyber.next for */
+	uint64		sync_asked;		/* counts the clients that asked for a position */
+	uint64		sync_done;		/* the worker took in the queue of messages after this many asked, and reran what it said */
 	int32		nqueries;
 	int32		nsubs;
 	uint64		reruns;
@@ -224,6 +226,8 @@ claim_slot(KyberDb *db, Oid dboid)
 	db->requests = false;
 	db->processed = InvalidXLogRecPtr;
 	db->sync_wanted = InvalidXLogRecPtr;
+	db->sync_asked = 0;
+	db->sync_done = 0;
 	db->nqueries = 0;
 	db->nsubs = 0;
 	db->reruns = 0;
@@ -545,6 +549,8 @@ kyber_next(PG_FUNCTION_ARGS)
 	uint64		current;
 	TimestampTz deadline;
 	Oid			role = GetUserId();
+	uint64		asked = 0;
+	bool		caught_up = false;
 
 	require_shared();
 	if (PG_ARGISNULL(0) || PG_ARGISNULL(1) || PG_ARGISNULL(2) || PG_ARGISNULL(3))
@@ -581,11 +587,21 @@ kyber_next(PG_FUNCTION_ARGS)
 		ours = db != NULL && db->dboid == MyDatabaseId;
 		current = ours && db->pid != 0 ? db->epoch : 0;
 		processed = ours ? db->processed : InvalidXLogRecPtr;
-		if (current != 0 && !XLogRecPtrIsInvalid(until) && processed < until)
+		if (current != 0 && !XLogRecPtrIsInvalid(until))
 		{
-			if (db->sync_wanted < until)
+			/*
+			 * A catalog change is known from the queue of messages, not the WAL, and its message is
+			 * sent after its commit record is decoded: the position alone can pass it. This caller
+			 * has seen the commit, so its message is in the queue now, and the worker takes it in
+			 * before it answers this number.
+			 */
+			if (asked == 0)
+				asked = ++db->sync_asked;
+			caught_up = processed >= until && db->sync_done >= asked;
+			if (processed < until && db->sync_wanted < until)
 				db->sync_wanted = until;
-			worker = db->latch;
+			if (!caught_up)
+				worker = db->latch;
 		}
 		SpinLockRelease(&shared->mutex);
 		/*
@@ -664,7 +680,7 @@ kyber_next(PG_FUNCTION_ARGS)
 			SPI_finish();
 			as_caller(caller);
 		}
-		if (count > 0 || GetCurrentTimestamp() >= deadline || (!XLogRecPtrIsInvalid(until) && processed >= until))
+		if (count > 0 || GetCurrentTimestamp() >= deadline || caught_up)
 			break;
 		{
 			long		left = (long) ((deadline - GetCurrentTimestamp()) / 1000);
@@ -685,6 +701,9 @@ kyber_next(PG_FUNCTION_ARGS)
 		bool		nulls[3] = {false, false, false};
 		char		body[64];
 
+		/* Short of the catalog's messages, it says nothing yet of the position asked for. */
+		if (!caught_up && processed >= until)
+			processed = until - 1;
 		snprintf(body, sizeof(body), "{\"processed\":\"%X/%X\"}", LSN_FORMAT_ARGS(processed));
 		values[0] = Int64GetDatum(last);
 		values[1] = Int64GetDatum(-1);
@@ -770,6 +789,7 @@ typedef struct LiveQuery
 	LiveResult *result;			/* the last delivered; NULL before the first */
 	bool		dirty;			/* on the dirty queue: a commit reached it, or a subscription waits for its first result */
 	dlist_node	dirty_node;		/* its place on the dirty queue */
+	uint64		queued;			/* when it joined the queue */
 	bool		dead;
 	XLogRecPtr	pending;		/* the earliest commit that reached it and that no run has shown */
 	/* the snapshot of the last run */
@@ -848,6 +868,7 @@ static HTAB *keys = NULL;
  * the queries a pass has to run, not the number held.
  */
 static dlist_head dirty_queue = DLIST_STATIC_INIT(dirty_queue);
+static uint64 dirty_queued = 0;
 static LogicalDecodingContext *dctx = NULL;
 static XLogRecPtr confirmed = InvalidXLogRecPtr;
 static uint64 reruns = 0;
@@ -890,6 +911,19 @@ static bool database_changed = false;
 static uint64 messages_seen = 0;
 static uint32 database_hash = 0;
 static Oid	database_owner = InvalidOid;
+
+/* A sweep, while a client that asked for a position by `asked` waits for what it queued, up to `queued`. */
+typedef struct Sweep
+{
+	bool		active;
+	uint64		asked;
+	uint64		queued;
+} Sweep;
+
+static Sweep sweep_waited = {false, 0, 0};
+static Sweep sweep_next = {false, 0, 0};
+static uint64 sync_read = 0;	/* the clients that had asked when this pass took in the queue */
+static uint64 sync_done = 0;	/* those it has answered */
 
 /* What a run said it depends on, by cache and hash value, kept while the worker lives: one nobody depends on any more costs at most a sweep. */
 static HTAB *catalog_watches = NULL;
@@ -1028,6 +1062,7 @@ mark_dirty(LiveQuery *q)
 	if (q->dirty)
 		return;
 	q->dirty = true;
+	q->queued = ++dirty_queued;
 	dlist_push_tail(&dirty_queue, &q->dirty_node);
 }
 
@@ -2577,6 +2612,10 @@ sweep_catalog_changes(XLogRecPtr decoded)
 	QueryEntry *qe;
 	PlanBucket *b;
 
+	/* Read before the queue, so that whoever asked by now has sent all it saw committed. */
+	SpinLockAcquire(&shared->mutex);
+	sync_read = my_db->sync_asked;
+	SpinLockRelease(&shared->mutex);
 	AcceptInvalidationMessages();
 	messages_seen = SharedInvalidMessageCounter;
 	if (database_changed)
@@ -2617,6 +2656,32 @@ sweep_catalog_changes(XLogRecPtr decoded)
 		mark_dirty(q);
 	}
 	catalog_changed = roles_changed = false;
+	/* A newer sweep takes the waiting one's place, but never the one being waited on: a client waits for two at most. */
+	if (!sweep_waited.active)
+		sweep_waited = (Sweep) {true, sync_read, dirty_queued};
+	else
+		sweep_next = (Sweep) {true, sync_read, dirty_queued};
+}
+
+/*
+ * How many clients that asked for a position the worker has answered: it took in the queue after they
+ * asked, and every query a sweep put on the queue by then has run. The queue is first in, first out.
+ */
+static uint64
+sync_answered(void)
+{
+	uint64		answered = sync_done;
+
+	while (sweep_waited.active)
+	{
+		if (!dlist_is_empty(&dirty_queue) &&
+			dlist_head_element(LiveQuery, dirty_node, &dirty_queue)->queued <= sweep_waited.queued)
+			return answered;
+		answered = Max(answered, sweep_waited.asked);
+		sweep_waited = sweep_next;
+		sweep_next.active = false;
+	}
+	return Max(answered, sync_read);
 }
 
 /*
@@ -2631,6 +2696,7 @@ publish_progress(XLogRecPtr decoded)
 	dlist_iter	iter;
 	bool		advanced = false;
 	bool		wanted;
+	uint64		answered = sync_done = sync_answered();
 
 	dlist_foreach(iter, &dirty_queue)
 	{
@@ -2654,6 +2720,11 @@ publish_progress(XLogRecPtr decoded)
 	wanted = my_db->sync_wanted != InvalidXLogRecPtr;
 	if (advanced && my_db->processed >= my_db->sync_wanted)
 		my_db->sync_wanted = InvalidXLogRecPtr;
+	if (answered > my_db->sync_done)
+	{
+		my_db->sync_done = answered;
+		advanced = wanted = true;
+	}
 	my_db->nqueries = (int32) hash_get_num_entries(queries);
 	my_db->nsubs = (int32) hash_get_num_entries(subs);
 	my_db->reruns = reruns;
@@ -2760,6 +2831,7 @@ kyber_worker_main(Datum arg)
 	my_db->requests = true;
 	my_db->processed = InvalidXLogRecPtr;
 	my_db->sync_wanted = InvalidXLogRecPtr;
+	sync_read = sync_done = my_db->sync_done = my_db->sync_asked;
 	SpinLockRelease(&shared->mutex);
 
 	for (;;)
