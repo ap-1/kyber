@@ -1,0 +1,377 @@
+// What one live query can do to the others inside the server: a rerun's limits, and what it leaves behind in the worker, the one session every subscriber shares.
+import assert from "node:assert/strict";
+import { after, before, describe, test } from "node:test";
+import { Postgres } from "../src/index.ts";
+import { liveSkip, sleep } from "./helpers.ts";
+
+const url = process.env.KYBER_TEST_PG;
+const server = await liveSkip(url);
+
+describe("a rerun's limits", { skip: server }, () => {
+  // A database of its own: its settings are the worker's, and only these queries count on its worker.
+  const name = "kyber_test_limits";
+  const db = url ? Object.assign(new URL(url), { pathname: `/${name}` }).href : "";
+  const admin = new Postgres(url!, { max: 1 });
+  const sql = new Postgres(db, { max: 8, onnotice: () => {} });
+  let nextChannel = 1;
+
+  type Body = { error?: string; code?: string; rows?: string[][]; edits?: unknown[]; cols?: unknown[]; n?: number };
+  const state = async () => JSON.parse(((await sql.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s) as { worker: number; epoch: number; reruns: number; queries: number };
+
+  // One subscription, read through kyber.next.
+  class Live {
+    channel = nextChannel++;
+    after = 0;
+    id = 0;
+    epoch = 0;
+    readonly bodies: Body[] = [];
+    async subscribe(query: string, options: { role?: string; settings?: string[]; params?: string[] } = {}): Promise<this> {
+      const [r] = (await sql.query("select id::text, epoch::text from kyber.subscribe($1::bigint, $2, $3::text[], $4::text[], $5::regrole)", [this.channel, query, options.params ?? null, options.settings ?? null, options.role ?? null])) as unknown as [{ id: string; epoch: string }];
+      this.id = Number(r.id);
+      this.epoch = Number(r.epoch);
+      return this;
+    }
+    /** The next body, or null when none comes within `ms`. */
+    async next(ms = 5000): Promise<Body | null> {
+      const deadline = Date.now() + ms;
+      for (;;) {
+        const left = deadline - Date.now();
+        if (left <= 0) return null;
+        const rows = (await sql.query("select seq::text, sub::text, body from kyber.next($1::bigint, $2::bigint, $3::int4, $4::bigint)", [this.channel, this.after, Math.min(left, 500), this.epoch])) as unknown as { seq: string; sub: string; body: string }[];
+        for (const r of rows) {
+          this.after = Number(r.seq);
+          if (Number(r.sub) > 0) this.bodies.push(JSON.parse(r.body));
+        }
+        const body = this.bodies.shift();
+        if (body) return body;
+      }
+    }
+    async close() {
+      await sql.query("select kyber.unsubscribe($1::bigint)", [this.id]);
+    }
+  }
+  const first = async (query: string, options: Parameters<Live["subscribe"]>[1] = {}) => {
+    const live = await new Live().subscribe(query, options);
+    const body = await live.next(10_000);
+    await live.close();
+    assert.ok(body, `no result of ${query}`);
+    return body;
+  };
+  // The worker takes its limits when it starts: a setting of the database's, then a new worker.
+  const limits = async (settings: Record<string, string>) => {
+    for (const [k, v] of Object.entries(settings)) await admin.query(`alter database ${name} set ${k} = '${v}'`);
+    await restart();
+  };
+  const restart = async () => {
+    await admin.query(`select pg_terminate_backend(pid) from pg_stat_activity where datname = '${name}' and backend_type = 'kyber worker'`);
+    for (let i = 0; i < 100 && (await admin.query(`select 1 from pg_replication_slots where database = '${name}'`)).length > 0; i++) await sleep(50);
+  };
+  const drop = async () => {
+    await restart();
+    await admin.query(`drop database if exists ${name} with (force)`);
+  };
+
+  before(async () => {
+    await drop();
+    await admin.query(`create database ${name}`);
+    await sql.query("create extension kyber");
+    for (const statement of [
+      "create table a (id int primary key, v int not null)",
+      "create table b (id int primary key, v int not null)",
+      "insert into a select g, 0 from generate_series(1, 10) g",
+      "insert into b select g, 0 from generate_series(1, 10) g",
+      "create function nap(seconds float8) returns int language plpgsql as $$ begin perform pg_sleep(seconds); return 1; end $$",
+      // A query that takes its time and still gives a result: the observer refuses pg_sleep, and reads no clock inside a PL/pgSQL expression.
+      "create function busy(seconds float8) returns int language plpgsql as $$ declare until_then timestamptz := clock_timestamp() + seconds * interval '1 second'; begin while clock_timestamp() < until_then loop null; end loop; return 1; end $$",
+      "grant select on a, b to public",
+    ])
+      await sql.query(statement);
+    await sql.query("do $$ begin if not exists (select from pg_roles where rolname = 'kyber_limits_a') then create role kyber_limits_a; end if; if not exists (select from pg_roles where rolname = 'kyber_limits_b') then create role kyber_limits_b; end if; if not exists (select from pg_roles where rolname = 'kyber_limits_repl') then create role kyber_limits_repl replication; end if; end $$");
+  });
+  after(async () => {
+    await sql.end();
+    await drop();
+    await admin.end();
+  });
+
+  test("pg_cancel_backend on an idle worker does nothing, and on a rerun ends that live query alone", async () => {
+    const fast = await new Live().subscribe("select id, v from a where id = 1");
+    assert.deepEqual((await fast.next())?.rows, [["1", "0"]]);
+    const { worker } = await state();
+    await admin.query("select pg_cancel_backend($1)", [worker]);
+    await sleep(200);
+    await sql.query("update a set v = v + 1 where id = 1");
+    assert.ok((await fast.next())?.edits, "the live query carried on");
+    assert.equal((await state()).worker, worker);
+
+    const slow = await new Live().subscribe("select nap(30), id from b where id = 1");
+    await sleep(300);
+    await admin.query("select pg_cancel_backend($1)", [worker]);
+    const canceled = await slow.next();
+    assert.equal(canceled?.code, "57014");
+    assert.match(canceled?.error ?? "", /cancel/);
+    await sql.query("update a set v = v + 1 where id = 1");
+    assert.ok((await fast.next())?.edits, "the other live query carried on");
+    assert.equal((await state()).worker, worker);
+    await fast.close();
+  });
+
+  test("kyber.rerun_timeout ends the live query that passes it, naming it, and no subscriber's setting lifts it", async () => {
+    await limits({ "kyber.rerun_timeout": "300" });
+    const fast = await new Live().subscribe("select id, v from a where id = 1");
+    assert.ok((await fast.next())?.rows);
+    const { worker } = await state();
+    const started = Date.now();
+    const slow = await new Live().subscribe("select nap(30), id from b where id = 1");
+    await sql.query("update a set v = v + 1 where id = 1");
+    const failed = await slow.next();
+    assert.equal(failed?.code, "57014");
+    assert.match(failed?.error ?? "", /kyber\.rerun_timeout \(300 ms\)/);
+    assert.ok(Date.now() - started < 3000);
+    assert.ok((await fast.next())?.edits, "the other live query carried on");
+    assert.equal((await state()).worker, worker);
+
+    const lifted = await first("select nap(30), id from b where id = 2", { settings: ["statement_timeout", "0"] });
+    assert.match(lifted.error ?? "", /kyber\.rerun_timeout/);
+    const denied = await first("select nap(30), id from b where id = 3", { role: "kyber_limits_a", settings: ["kyber.rerun_timeout", "0"] });
+    assert.equal(denied.code, "42501");
+    const lower = await first("select nap(30), id from b where id = 4", { settings: ["statement_timeout", "50"] });
+    assert.match(lower.error ?? "", /statement_timeout \(50 ms\)/);
+    await fast.close();
+    await limits({ "kyber.rerun_timeout": "1000" });
+  });
+
+  test("a rerun never queues behind a migration: its query stays dirty and catches up, and no subscriber's setting lifts the timeout", async () => {
+    const onA = await new Live().subscribe("select id, v from a where id = 3", { settings: ["lock_timeout", "0"] });
+    const onB = await new Live().subscribe("select id, v from b where id = 3");
+    assert.ok((await onA.next())?.rows);
+    assert.ok((await onB.next())?.rows);
+    const { worker } = await state();
+    // Held by a transaction that wrote, so that its commit dirties the query with the migration already waiting.
+    const open = (statement: string) => {
+      let commit!: () => void;
+      const held = new Promise<void>((r) => (commit = r));
+      let ready!: () => void;
+      const started = new Promise<void>((r) => (ready = r));
+      const done = sql.transaction(async (tx) => {
+        await tx.query(statement);
+        ready();
+        await held;
+      });
+      return { started, commit: async () => (commit(), await done) };
+    };
+    const holder = open("select 1 from a limit 1");
+    const writer = open("update a set v = 100 where id = 3");
+    let migrating: Promise<unknown> | undefined;
+    try {
+      await holder.started;
+      await writer.started;
+      migrating = (async () => await sql.query("alter table a add column added int"))();
+      for (let i = 0; i < 500 && (await sql.query("select 1 from pg_locks where relation = 'a'::regclass and not granted")).length === 0; i++) await sleep(10);
+      await writer.commit();
+      await sleep(100);
+      await sql.query("update b set v = 100 where id = 3");
+      assert.ok((await onB.next(1000))?.edits, "the other table's live query carried on");
+      assert.equal(onA.bodies.length, 0);
+      assert.equal(await onA.next(100), null, "the blocked query shows nothing odd");
+      await holder.commit();
+      await migrating;
+      const caught = await onA.next();
+      assert.equal(caught?.error, undefined);
+      assert.equal(caught?.code, undefined);
+      assert.match(JSON.stringify(caught), /"100"/, "it shows the commit");
+      assert.equal((await state()).worker, worker);
+    } finally {
+      await holder.commit();
+      await writer.commit();
+      await migrating;
+      await onA.close();
+      await onB.close();
+      await sql.query("alter table a drop column if exists added");
+    }
+  });
+
+  test("pg_stat_activity shows the query the worker is running, to those who may read it, and idle after", async () => {
+    await limits({ "kyber.rerun_timeout": "2000" });
+    const statement = "select nap(1.5), id from b where id = 5";
+    await new Live().subscribe(statement);
+    const activity = () => admin.query<{ query: string; state: string; wait_event_type: string | null }>(`select query, state, wait_event_type from pg_stat_activity where datname = '${name}' and backend_type = 'kyber worker'`);
+    let seen: { query: string; state: string } | undefined;
+    for (let i = 0; i < 200 && seen?.query !== statement; i++) {
+      seen = (await activity())[0];
+      await sleep(10);
+    }
+    assert.equal(seen?.query, statement);
+    assert.equal(seen?.state, "active");
+    const [other] = (await sql.transaction(async (tx) => {
+      await tx.query("set local role kyber_limits_a");
+      return await tx.query("select query from pg_stat_activity where backend_type = 'kyber worker'");
+    })) as unknown as { query: string | null }[];
+    assert.notEqual(other?.query, statement, "another role does not read the statement");
+    let state = "";
+    for (let i = 0; i < 500 && state !== "idle"; i++) {
+      state = (await activity())[0]?.state ?? "";
+      await sleep(10);
+    }
+    assert.equal(state, "idle");
+    await limits({ "kyber.rerun_timeout": "1000" });
+  });
+
+  test("a session advisory lock does not outlive its rerun", async () => {
+    assert.deepEqual((await first("select pg_advisory_lock(4242) is not null, id from a where id = 1", { role: "kyber_limits_a" })).rows, [["t", "1"]]);
+    await sleep(50);
+    assert.deepEqual(await sql.query("select objid from pg_locks where locktype = 'advisory' and objid = 4242"), []);
+  });
+
+  test("a statement one subscriber prepares is gone for the next", async () => {
+    await sql.query("create or replace function run(statement text) returns int language plpgsql as $$ begin execute statement; return 1; end $$");
+    assert.ok((await first("select run('prepare left_behind as select 1'), id from a where id = 1", { role: "kyber_limits_a" })).rows);
+    assert.deepEqual((await first("select name, a.id from pg_prepared_statements, a where a.id = 1", { role: "kyber_limits_b" })).rows, []);
+    assert.match((await first("select run('execute left_behind'), id from a where id = 1", { role: "kyber_limits_b" })).error ?? "", /does not exist/);
+  });
+
+  test("the seed one subscriber sets does not reach the next", async () => {
+    await sql.query("create or replace function read_random() returns float8 language plpgsql as $$ begin return random(); end $$");
+    const [, [{ random }]] = (await sql.transaction(async (tx) => [await tx.query("select setseed(0.25)"), await tx.query("select random()")])) as unknown as [unknown, [{ random: number }]];
+    assert.match((await first("select setseed(0.25), id from a where id = 1", { role: "kyber_limits_a" })).error ?? "", /setseed/);
+    const read = await first("select read_random(), id from a where id = 2", { role: "kyber_limits_b" });
+    assert.notEqual(Number(read.rows?.[0]?.[0]), random);
+  });
+
+  test("session_user and is_superuser read the subscriber, not the worker's superuser", async () => {
+    assert.deepEqual((await first("select session_user::text, current_user::text, current_setting('is_superuser'), id from a where id = 1", { role: "kyber_limits_a" })).rows, [["kyber_limits_a", "kyber_limits_a", "off", "1"]]);
+    assert.deepEqual((await first("select current_setting('is_superuser'), session_user::text, id from a where id = 2")).rows, [["on", "postgres", "2"]]);
+    assert.match((await first("select set_config('role', 'kyber_limits_b', false), id from a where id = 3", { role: "kyber_limits_a" })).error ?? "", /role/);
+    assert.match((await first("select set_config('session_authorization', 'postgres', false), id from a where id = 3", { role: "kyber_limits_a" })).error ?? "", /session_authorization/);
+  });
+
+  test("dblink is refused where it is called, so that no connection reaches another subscriber", async () => {
+    if ((await sql.query("select 1 from pg_available_extensions where name = 'dblink'")).length === 0) return;
+    await sql.query("create extension if not exists dblink");
+    await sql.query("create or replace function hidden_dblink() returns text language plpgsql as $$ begin return dblink_connect('left_behind', 'dbname=none'); end $$");
+    assert.match((await first("select dblink_connect('left_behind', 'dbname=none'), id from a where id = 1", { role: "kyber_limits_a" })).error ?? "", /another server/);
+    assert.match((await first("select hidden_dblink(), id from a where id = 1", { role: "kyber_limits_a" })).error ?? "", /another server/);
+  });
+
+  test("a query that takes the worker's replication slot ends the worker, not the server, and the next worker refuses it", async () => {
+    const before = (await admin.query("select pg_postmaster_start_time()::text as t")) as unknown as [{ t: string }];
+    const other = await new Live().subscribe("select id from a where id = 4");
+    assert.ok((await other.next())?.rows);
+    const { worker } = await state();
+    const [{ slot }] = (await sql.query("select slot_name as slot from pg_replication_slots where database = current_database() and active")) as unknown as [{ slot: string }];
+    const statement = `select count(*), id from pg_logical_slot_peek_changes('${slot}', null, null), a where id = 1 group by id`;
+    await new Live().subscribe(statement, { role: "kyber_limits_repl" });
+    for (let i = 0; i < 200 && (await state()).worker === worker; i++) await sleep(50);
+    assert.notEqual((await state()).worker, worker);
+    assert.deepEqual(await admin.query("select pg_postmaster_start_time()::text as t"), before);
+    assert.match((await first(statement, { role: "kyber_limits_repl" })).error ?? "", /refuses/);
+    assert.ok((await first("select id from a where id = 5")).rows, "every other query carries on");
+    await restart();
+  });
+
+  test("commits that reach a query during its rerun cost one more rerun, not one each", async () => {
+    await limits({ "kyber.rerun_max_share": "100" });
+    const live = await new Live().subscribe("select busy(0.4), v from a where id = 6");
+    assert.ok((await live.next())?.rows);
+    const before = (await state()).reruns;
+    await sql.query("update a set v = v + 1 where id = 6");
+    await sleep(100);
+    for (let i = 0; i < 10; i++) await sql.query("update a set v = v + 1 where id = 6");
+    for (let i = 0; i < 300 && (await state()).reruns < before + 2; i++) await sleep(10);
+    await sleep(600);
+    assert.equal((await state()).reruns - before, 2);
+    await live.close();
+  });
+
+  test("kyber.rerun_max_share: a query that takes more than its share of the worker runs less often, and still shows the last commit", async () => {
+    const statement = (id: number) => `select busy(0.1), v from a where id = ${id}`;
+    const count = async (id: number) => {
+      const live = await new Live().subscribe(statement(id));
+      assert.ok((await live.next())?.rows);
+      const before = (await state()).reruns;
+      for (let i = 0; i < 30; i++) {
+        await sql.query(`update a set v = ${i} where id = ${id}`);
+        await sleep(50);
+      }
+      const reruns = (await state()).reruns - before;
+      await sql.query(`update a set v = 1000 where id = ${id}`);
+      let last = "";
+      for (let body = await live.next(5000); body; body = await live.next(1500)) last = JSON.stringify(body);
+      assert.match(last, /"1000"/, "the last commit reaches it");
+      await live.close();
+      return reruns;
+    };
+    await limits({ "kyber.rerun_max_share": "100" });
+    const unlimited = await count(7);
+    await limits({ "kyber.rerun_max_share": "10" });
+    const limited = await count(8);
+    assert.ok(unlimited >= 8, `${unlimited} reruns with no limit`);
+    assert.ok(limited <= 3, `${limited} reruns at a 10% share`);
+  });
+
+  test("CTEs the planner would spend minutes inlining, with no interrupt to stop it, are planned materialized", { timeout: 60_000 }, async () => {
+    const chain = "with c0 as (select id from a where id = 1), " + Array.from({ length: 999 }, (_, i) => `c${i + 1} as (select * from c${i})`).join(", ") + " select * from c999";
+    const doubling = "with c0 as (select id from a where id = 1), " + Array.from({ length: 39 }, (_, i) => `c${i + 1} as not materialized (select x.id from c${i} x, c${i} y)`).join(", ") + " select * from c39";
+    const other = await new Live().subscribe("select id, v from a where id = 9");
+    assert.ok((await other.next())?.rows);
+    for (const statement of [chain, doubling]) {
+      const live = await new Live().subscribe(statement);
+      assert.deepEqual((await live.next(30_000))?.rows, [["1"]]);
+      await sql.query("update a set v = v + 1 where id = 9");
+      assert.ok((await other.next(5000))?.edits);
+      await live.close();
+    }
+    await other.close();
+  });
+
+  test("a cheap query does not wait behind every dirty expensive one, and they still run", async () => {
+    await limits({ "kyber.rerun_max_share": "100" });
+    const cheap = await new Live().subscribe("select id, v from a where id = 10");
+    assert.ok((await cheap.next())?.rows);
+    const hogs = new Live();
+    const statements = 6;
+    for (let i = 0; i < statements; i++) await hogs.subscribe(`select busy(0.3), count(*) + ${i} as n from b`);
+    const before = (await state()).reruns;
+    let stop = false;
+    const writer = (async () => {
+      while (!stop) {
+        await sql.query("update b set v = v + 1 where id = 10");
+        await sleep(20);
+      }
+    })();
+    try {
+      await sleep(4000);
+      const waits: number[] = [];
+      for (let i = 0; i < 7; i++) {
+        const started = Date.now();
+        await sql.query("update a set v = v + 1 where id = 10");
+        assert.ok((await cheap.next(15_000))?.edits);
+        waits.push(Date.now() - started);
+      }
+      waits.sort((x, y) => x - y);
+      assert.ok(waits[3]! < 1000, `the cheap query's middle wait was ${waits[3]} ms, with six expensive queries of 300 ms dirty`);
+      assert.ok((await state()).reruns - before >= statements * 2, "the expensive queries still run");
+    } finally {
+      stop = true;
+      await writer;
+    }
+    await limits({ "kyber.rerun_max_share": "10" });
+  });
+
+  test("a query that catches its timeout's error ends the worker, and the next worker refuses it", { timeout: 60_000 }, async () => {
+    await sql.query("create function stubborn() returns int language plpgsql as $$ begin loop begin perform pg_sleep(1); exception when query_canceled then null; end; end loop; end $$");
+    await limits({ "kyber.rerun_timeout": "100" });
+    const statement = "select stubborn(), id from b where id = 1";
+    const before = await new Live().subscribe("select id from a where id = 1");
+    assert.ok((await before.next())?.rows);
+    const { worker } = await state();
+    await new Live().subscribe(statement);
+    for (let i = 0; i < 300 && (await state()).worker === worker; i++) await sleep(100);
+    assert.notEqual((await state()).worker, worker);
+    const refused = await first(statement);
+    assert.equal(refused.code, "57014");
+    assert.match(refused.error ?? "", /refuses/);
+    assert.ok((await first("select id from a where id = 2")).rows, "every other query carries on");
+    await limits({ "kyber.rerun_timeout": "1000" });
+  });
+});

@@ -23,6 +23,16 @@ Results waiting to be read sit in shared memory, which grows on use from nothing
 
 The worker keeps each live query's latest result in memory. `kyber.max_result_rows` (10,000 by default, 0 for no limit) is the most rows one may have: a subscription keeps the limit in force when it subscribed, and a result with more rows ends it with an error naming the setting. Only a superuser may change it, for the server, a role (`ALTER ROLE … SET`) or a session, so a role cannot raise its own.
 
+A rerun runs inside your server, so one live query's reruns are limited, by settings only a superuser may change (for the server with `ALTER SYSTEM` and a reload, or for a database with `ALTER DATABASE … SET`, which its next worker reads):
+
+| Setting | Default | What it limits |
+| --- | --- | --- |
+| `kyber.rerun_timeout` | 1 s, 0 for none | How long one rerun may take. One that passes it ends its live query with an error naming the setting; the others carry on. |
+| `kyber.rerun_lock_timeout` | 50 ms, 0 for none | How long a rerun waits for a lock, so that none queues behind a migration. One that waits this long is no failure: its live query catches up afterward. |
+| `kyber.rerun_max_share` | 10 %, 100 for none | How much of the worker's time one live query's reruns may take. At 10, a rerun of 100 ms runs again no sooner than 900 ms later, however many commits reached it. |
+
+`pg_stat_activity` shows the statement the worker is running (`backend_type = 'kyber worker'`). `pg_cancel_backend` on the worker ends that rerun and its live query, and does nothing when none runs; the worker carries on. A rerun that takes no notice of its timeout for 10 s more (it catches `query_canceled`, or Postgres never checks for interrupts) ends the worker, and every client subscribes again; the next worker refuses that query. dblink is refused inside the server.
+
 ### On a standby
 
 From Postgres 16, live queries can run on a physical standby instead of the primary: run `CREATE EXTENSION kyber` on the primary, with its files installed there and no need to preload it, and on the standby set `shared_preload_libraries = 'kyber'`, `output_plugin_libraries` with `kyber` in it, `wal_level = logical` and `hot_standby_feedback = on`, with a physical slot from the primary (these are the standby's own settings: `ALTER SYSTEM` does not replicate). The primary needs `wal_level = logical` too. If you preload kyber on both, `kyber.worker = off` on the primary keeps live queries on the standby. Point the driver's live traffic there with `new Postgres(url, { live: standbyUrl })`. With `hot_standby_feedback`, a slow rerun holds vacuum back on the primary while it runs, and the worker's slot keeps undecoded WAL on the standby's disk ([../docs/design.md](../docs/design.md#on-a-standby)).

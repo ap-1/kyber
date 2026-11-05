@@ -19,11 +19,22 @@ PG_MODULE_MAGIC;
 
 void		_PG_init(void);
 
+#define KYBER_RERUN_LOCK_TIMEOUT_DEFAULT 50
+
 /* The most rows a live query's result may have inside the server; 0 for no limit. */
 int			kyber_max_result_rows = 10000;
 
 /* Whether this server runs a worker for live queries: off, a server preloads kyber and refuses them. */
 bool		kyber_worker_enabled = true;
+
+/* The longest one rerun may take, in milliseconds; 0 for no limit. */
+int			kyber_rerun_timeout = 1000;
+
+/* The longest a rerun waits for a lock, in milliseconds; 0 for as long as kyber.rerun_timeout allows. */
+int			kyber_rerun_lock_timeout = KYBER_RERUN_LOCK_TIMEOUT_DEFAULT;
+
+/* The most of the worker's time one query's reruns may take, in percent; 100 for no limit. */
+int			kyber_rerun_max_share = 10;
 
 void
 _PG_init(void)
@@ -41,6 +52,21 @@ _PG_init(void)
 							"The most results waiting to be read may hold in shared memory, across the server.",
 							"It grows on use, from nothing. A channel may hold a quarter of it; a client that falls further behind is told, and subscribes again. A result larger than this is refused. Its area maps at most twice this, when fragmented.",
 							&kyber_delivery_memory, 64, 8, MAX_KILOBYTES / 1024, PGC_SIGHUP, GUC_UNIT_MB, NULL, NULL, NULL);
+	/* Superuser-only: the worker is every live query's, so a subscriber's settings may not lift it. */
+	DefineCustomIntVariable("kyber.rerun_timeout",
+							"The longest one rerun of a live query may take; 0 for no limit.",
+							"A rerun that takes longer ends its live query with an error naming this setting. The worker reads it when it starts and at a reload.",
+							&kyber_rerun_timeout, 1000, 0, PG_INT32_MAX, PGC_SUSET, GUC_UNIT_MS, NULL, NULL, NULL);
+	/* Superuser-only too: while a migration waits for its lock, every query on the table queues behind it, and a rerun there holds up the worker. */
+	DefineCustomIntVariable("kyber.rerun_lock_timeout",
+							"The longest a rerun of a live query waits for a lock; 0 for as long as kyber.rerun_timeout allows.",
+							"A rerun that waits this long is no failure: its live query stays dirty and runs again shortly. The worker reads it when it starts and at a reload.",
+							&kyber_rerun_lock_timeout, KYBER_RERUN_LOCK_TIMEOUT_DEFAULT, 0, PG_INT32_MAX, PGC_SUSET, GUC_UNIT_MS, NULL, NULL, NULL);
+	/* Superuser-only: it is what keeps one expensive query under constant writes from taking the worker from the others. */
+	DefineCustomIntVariable("kyber.rerun_max_share",
+							"The most of the worker's time one live query's reruns may take, in percent; 100 for no limit.",
+							"After a rerun, the query waits until this share holds: at 10, a rerun that took 100 ms runs again no sooner than 900 ms later, however many commits reached it. The worker reads it when it starts and at a reload.",
+							&kyber_rerun_max_share, 10, 1, 100, PGC_SUSET, 0, NULL, NULL, NULL);
 	kyber_observer_init();
 	kyber_worker_init();
 }
