@@ -2673,6 +2673,7 @@ run_batch(void)
 		XLogRecPtr	pending;
 		TimestampTz run_started;
 		instr_time	run_time;
+		instr_time	run_ended;
 
 		/*
 		 * A commit is decoded once its record is flushed, which can be before it is visible (while
@@ -2717,13 +2718,7 @@ run_batch(void)
 		pgstat_report_activity(STATE_RUNNING, q->query);
 		INSTR_TIME_SET_CURRENT(run_time);
 		result = run_one(q, batch, &readset, &error);
-		{
-			instr_time	ended;
-
-			INSTR_TIME_SET_CURRENT(ended);
-			INSTR_TIME_SUBTRACT(ended, run_time);
-			charge_rerun(q, INSTR_TIME_GET_MILLISEC(ended));
-		}
+		INSTR_TIME_SET_CURRENT(run_ended);
 		/*
 		 * It met a lock (a migration waits for one, and the table's queries queue behind it). That is no failure, and no rerun: the query stays dirty, with its commits, and its subscribers see nothing until it runs.
 		 */
@@ -2737,6 +2732,8 @@ run_batch(void)
 			lock_wary_until = TimestampTzPlusMilliseconds(GetCurrentTimestamp(), LOCK_WARY_MS);
 			continue;
 		}
+		INSTR_TIME_SUBTRACT(run_ended, run_time);
+		charge_rerun(q, INSTR_TIME_GET_MILLISEC(run_ended));
 		q->lock_waits = 0;
 		reruns++;
 		if (result == NULL)
