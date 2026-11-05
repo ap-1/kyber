@@ -623,6 +623,7 @@ read_value(const char **p, const char *end, size_t len)
 	return out;
 }
 
+/* The next line, cut to fit: only the lines that cannot be longer are read this way. */
 static const char *
 next_line(const char **p, const char *end, char *buf, size_t size)
 {
@@ -733,6 +734,31 @@ sort_keys(DSub *sub)
 	}
 }
 
+/* `S <xmin> <xmax> <xip>,…`. */
+static bool
+read_snapshot(char *line, Snap *snap)
+{
+	unsigned int xmin,
+				xmax;
+	int			off = 0;
+	char	   *s;
+
+	if (sscanf(line, "S %u %u%n", &xmin, &xmax, &off) < 2)
+		return false;
+	snap->present = true;
+	snap->xmin = xmin;
+	snap->xmax = xmax;
+	for (s = line + off; *s;)
+	{
+		while (*s == ' ' || *s == ',')
+			s++;
+		if (!*s)
+			break;
+		snap->xip = lappend_oid(snap->xip, (Oid) strtoul(s, &s, 10));
+	}
+	return true;
+}
+
 /*
  * A read set, as observer.c writes it, into a subscription's own memory. A malformed one is not
  * an error: the caller watches every table instead, and says why.
@@ -747,6 +773,22 @@ parse_readset(DSub *sub, Snap *snap, const char *p, const char *end)
 
 	while (p < end)
 	{
+		/* A snapshot's line has every transaction in progress on it: any length. */
+		if (*p == 'S')
+		{
+			const char *nl = memchr(p, '\n', end - p);
+			size_t		n = nl ? (size_t) (nl - p) : (size_t) (end - p);
+			char	   *text = pnstrdup(p, n);
+			bool		ok = read_snapshot(text, snap);
+
+			pfree(text);
+			if (!ok)
+				return "a malformed snapshot";
+			p += n;
+			if (p < end)
+				p++;
+			continue;
+		}
 		next_line(&p, end, line, sizeof(line));
 		if (line[0] == '\0')
 			continue;
@@ -757,28 +799,6 @@ parse_readset(DSub *sub, Snap *snap, const char *p, const char *end)
 			case 'A':
 				sub->all = true;
 				break;
-			case 'S':
-				{
-					unsigned int xmin,
-								xmax;
-					int			off = 0;
-					char	   *s;
-
-					if (sscanf(line, "S %u %u%n", &xmin, &xmax, &off) < 2)
-						return "a malformed snapshot";
-					snap->present = true;
-					snap->xmin = xmin;
-					snap->xmax = xmax;
-					for (s = line + off; *s;)
-					{
-						while (*s == ' ' || *s == ',')
-							s++;
-						if (!*s)
-							break;
-						snap->xip = lappend_oid(snap->xip, (Oid) strtoul(s, &s, 10));
-					}
-					break;
-				}
 			case 'D':
 				{
 					unsigned int relid;

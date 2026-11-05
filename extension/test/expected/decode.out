@@ -228,6 +228,22 @@ SELECT regexp_replace(data, '^H [0-9]+ [0-9A-F]+/[0-9A-F]+ ', 'H ') FROM pg_logi
  H 13
 (1 row)
 
+-- A snapshot with more transactions in progress than fit on a line of a thousand bytes: the one that
+-- counts comes last, and is still read.
+SELECT pg_current_xact_id()::text AS before \gset
+INSERT INTO late VALUES (2);
+SELECT kyber.watch('kyber_regress2', '15', 'S ' || (:'before'::bigint - 500)::text || ' ' || (:'before'::bigint + 2)::text || ' ' || (SELECT string_agg((:'before'::bigint - g)::text, ',') FROM generate_series(1, 400) g) || ',' || (:'before'::bigint + 1)::text || E'\nR ' || 'late'::regclass::oid || E' C\n');
+ watch 
+-------
+ 
+(1 row)
+
+SELECT regexp_replace(data, '^H [0-9]+ [0-9A-F]+/[0-9A-F]+ ', 'H ') FROM pg_logical_slot_get_changes('kyber_regress2', NULL, NULL);
+ regexp_replace 
+----------------
+ H 15
+(1 row)
+
 -- Any role can write a logical decoding message with kyber's prefix, naming any role, and it is
 -- ignored unless kyber wrote it: here one that would crash the server if it were read.
 CREATE ROLE kyber_plain;
