@@ -15,7 +15,7 @@ import { type Decoder, encode, FIRST_CREATED_OID, Types } from "./values.ts";
 export type { Field } from "./client.ts";
 import { translate } from "./errors.ts";
 export { ConnectionError, PostgresError } from "./errors.ts";
-export type { LiveBatch, LiveEvent, LiveQuery, LiveQueryOptions, LiveStatus, RowEvent, SyncOptions, ValueEvent, WatchHandlers, WatchOptions } from "./live.ts";
+export type { LiveBatch, LiveEvent, LiveQuery, LiveQueryOptions, LiveStatus, LiveWait, RowEvent, SyncOptions, ValueEvent, WatchHandlers, WatchOptions } from "./live.ts";
 export { LiveError } from "./live.ts";
 export type { LiveSettings, Options } from "./options.ts";
 export type { StandardQueryV1, StandardTypedV1 } from "./standard.ts";

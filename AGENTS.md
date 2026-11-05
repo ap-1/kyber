@@ -21,7 +21,7 @@ Kyber makes any Postgres query live: its result now, then again after every comm
 ## Checks
 
 - `nub run typecheck` in `kybersql/`.
-- `KYBER_TEST_PG=<url> nub run test` in `kybersql/`: the driver, and live queries rerun in the client where the extension is created in that database, and inside the server too where it is also preloaded. `KYBER_ORACLE=<rounds>` runs the oracle in each of those modes. Some tests make and drop databases of their own on that server (`kyber_test_bare`, `kyber_test_precision`, `kyber_test_shared`).
+- `KYBER_TEST_PG=<url> nub run test` in `kybersql/`: the driver, and live queries rerun in the client where the extension is created in that database, and inside the server too where it is also preloaded. `KYBER_ORACLE=<rounds>` runs the oracle in each of those modes. Some tests make and drop databases of their own on that server (`kyber_test_bare`, `kyber_test_precision`, `kyber_test_shared`). `test/slot-server.test.ts` takes that server's binaries from `pg_config` and starts a cluster of its own on the server's port plus 50 (and plus 60 for a copy of it), which it deletes: restarts, crashes, invalidation and the settings they need would reach every other test on a shared server. It takes about five minutes.
 - `make -C extension installcheck PG_CONFIG=<pg_config>` against a running server with the extension installed.
 
 ## Rules

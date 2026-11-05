@@ -91,6 +91,16 @@ export interface LiveBatch<T> {
 
 export type LiveStatus = "connecting" | "live" | "closed" | "error";
 
+/** What a live query's first result waits for: the database's worker making its slot. */
+export interface LiveWait {
+  /** `transactions`: a new slot waits for every transaction running now to end. `logical_wal`: Postgres 19 at `wal_level = replica`, for every process to start writing logical WAL. */
+  for: "transactions" | "logical_wal";
+  /** How long it has waited. */
+  seconds: number;
+  /** The sessions it waits on, with how long each one's transaction has been open; a prepared transaction has none to name. */
+  blockers: { pid?: number; application_name?: string; xact_seconds?: number; prepared?: boolean }[];
+}
+
 export interface LiveQueryOptions<T> {
   /** What identifies a row of a list, so a row that changed in place is `changed` rather than removed and added. */
   key?: (row: RowOf<T>) => unknown;
@@ -102,6 +112,12 @@ export interface LiveQueryOptions<T> {
   as?: { role?: string; settings?: Record<string, string> };
   /** Ends the live query when aborted. */
   signal?: AbortSignal;
+  /**
+   * Called every few seconds while its first result waits on the database's worker making its slot,
+   * which takes as long as a transaction stays open anywhere in the server. Without it, the client
+   * emits a process warning.
+   */
+  onWaiting?: (wait: LiveWait) => void;
 }
 
 type Of<E, K> = Extract<E, { kind: K }>;
@@ -1243,6 +1259,15 @@ class Server {
     if (BigInt(seq) > BigInt(this.#after)) this.#after = seq;
     if (id === "0") {
       if (body.expired === true) return this.#renew();
+      if (body.waiting) return this.#waiting(body.waiting as LiveWait);
+      // The worker could not make its slot, and another would only say the same.
+      if (typeof body.failed === "string") {
+        const held = [...this.#ids.keys()];
+        this.#byId.clear();
+        this.#ids.clear();
+        for (const sub of held) this.#fail(sub, new LiveError(`kyber's worker could not start: ${body.failed}`));
+        return;
+      }
       // The worker restarted, or none runs: every query is made again.
       this.#adopt(String(body.epoch ?? "0"));
       return;
@@ -1290,6 +1315,24 @@ class Server {
     const resynced = sub.resync;
     sub.resync = false;
     this.#deliver(sub, { rows: held.rows, fields: held.fields, snapshot: { xmin: 0n, xmax: 0n, xip: new Set() }, relids: new Set() }, txids, resynced);
+  }
+
+  /** Says what the subscriptions still without a first result wait for: to their handlers, else as a warning. */
+  #waiting(wait: LiveWait): void {
+    let told = false;
+    for (const sub of this.#ids.keys()) {
+      if (!sub.options.onWaiting) continue;
+      sub.options.onWaiting(wait);
+      told = true;
+    }
+    if (told || this.#ids.size === 0) return;
+    const who = wait.blockers.map((b) => (b.prepared ? "a prepared transaction" : `session ${b.pid}${b.application_name ? ` (${b.application_name})` : ""}, its transaction open ${Math.round(b.xact_seconds ?? 0)} s`)).join("; ");
+    process.emitWarning(
+      wait.for === "logical_wal"
+        ? `A live query has waited ${Math.round(wait.seconds)} s for every Postgres process to start writing logical WAL${who ? `; a backend blocked writing to its client holds that up: ${who}` : ""}.`
+        : `A live query has waited ${Math.round(wait.seconds)} s for its worker's slot, which waits for the transactions running now to end${who ? `: ${who}` : ""}.`,
+      "KyberWarning",
+    );
   }
 
   /**

@@ -34,17 +34,36 @@
  * sees a gap in `n`, or rebuilds a result whose digest is not this one, subscribes again. Given `until_lsn`, kyber.next also returns when the worker gets that far, and ends with a
  * row for sub -1, `{"processed": lsn}`: every result of every commit before that position is in
  * the rows before it. A client that misses the epoch (the worker restarted) subscribes again: every
- * subscription lives in the worker's memory.
+ * subscription lives in the worker's memory. While the worker waits to make its slot (a first
+ * subscription in a database, with a transaction open anywhere in the server), kyber.next and
+ * kyber.server say so: at the end of a wait with nothing to read, a row for sub 0,
+ * `{"waiting": {"for": "transactions", "seconds": n, "blockers": [{"pid": n,
+ * "application_name": text, "xact_seconds": n} | {"prepared": true}, …]}, "epoch": n}`, naming what
+ * it waits for. A worker that could not make one ends, and kyber.next says why, once for each
+ * client, `{"failed": message}`.
  */
 #include "postgres.h"
+
+#include <signal.h>
+#include <unistd.h>
+#include <sys/stat.h>
+#if defined(__APPLE__)
+#include <sys/sysctl.h>
+#endif
 
 #include "access/xact.h"
 #include "access/xlog.h"
 #include "access/xlogreader.h"
+#if PG_VERSION_NUM >= 150000
+#include "access/xlogrecovery.h"
+#endif
 #include "access/xlogutils.h"
 #include "access/transam.h"
 #include "catalog/pg_authid.h"
+#include "catalog/pg_database.h"
 #include "catalog/pg_type.h"
+#include "commands/dbcommands.h"
+#include "commands/defrem.h"
 #include "common/hashfn.h"
 #include "executor/spi.h"
 #include "nodes/params.h"
@@ -62,16 +81,19 @@
 #include "replication/logical.h"
 #include "replication/slot.h"
 #include "storage/condition_variable.h"
+#include "storage/fd.h"
 #include "storage/ipc.h"
 #include "storage/latch.h"
 #include "storage/lwlock.h"
 #include "storage/proc.h"
+#include "storage/procarray.h"
 #include "storage/shmem.h"
 #include "storage/spin.h"
 #include "tcop/tcopprot.h"
 #include "tcop/utility.h"
 #include "utils/acl.h"
 #include "utils/array.h"
+#include "utils/backend_status.h"
 #include "utils/builtins.h"
 #include "utils/guc.h"
 #include "utils/hsearch.h"
@@ -83,6 +105,7 @@
 #include "utils/plancache.h"
 #include "utils/snapmgr.h"
 #include "utils/syscache.h"
+#include "utils/timeout.h"
 #include "utils/timestamp.h"
 #include "utils/tuplestore.h"
 #include "utils/varlena.h"
@@ -108,6 +131,25 @@
 #define KYBER_BATCH_MAX_MS 50
 #endif
 #define IDLE_EXIT_MS 60000
+/* How long a statement that needs a database's worker gone waits for it; and how long the mark that keeps another from starting outlives a backend that died. */
+#define CLOSE_WAIT_MS 10000
+#define CLOSE_MARK_MS 60000
+/* A slot's name, every part of which says whose it is: the database, the timeline, and this copy of the cluster. */
+#define SLOT_PREFIX "kyber_worker_"
+#define SLOT_ACTIVE(s) ((s)->active_pid != 0)
+#if PG_VERSION_NUM >= 160000
+#define SLOT_INVALID(s) ((s)->data.invalidated != RS_INVAL_NONE)
+#else
+#define SLOT_INVALID(s) (!XLogRecPtrIsInvalid((s)->data.invalidated_at))
+#endif
+
+/* What a database's worker is doing about its slot. */
+typedef enum SlotState
+{
+	SLOT_NONE,					/* no slot yet */
+	SLOT_MAKING,				/* waiting for the transactions running now to end, which a new slot must */
+	SLOT_READY
+} SlotState;
 
 /* Shared memory: a worker per database, and the condition variable its clients wait on. */
 typedef struct KyberDb
@@ -116,6 +158,11 @@ typedef struct KyberDb
 	pid_t		pid;
 	bool		starting;
 	uint64		epoch;
+	SlotState	slot;
+	TimestampTz slot_since;		/* when it began waiting */
+	pg_atomic_uint64 client_seen;	/* when a client last called: a wait for a slot nobody wants ends */
+	char		failure[256];	/* why the last worker could not make its slot */
+	TimestampTz closing_until;	/* no worker may start: its database is on its way out */
 	Latch	   *latch;
 	bool		requests;		/* a client committed a request since the worker last read them */
 	ConditionVariable cv;		/* the outbox was written, or the worker got further */
@@ -141,6 +188,11 @@ typedef struct KyberShared
 {
 	slock_t		mutex;
 	pg_atomic_uint64 next_id;
+	/* A slot may have nobody to come back for it: a server started, or a worker with subscriptions ended. */
+	bool		sweep_needed;
+	TimestampTz sweep_after;
+	TimestampTz keep_until;		/* a slot of this copy of the cluster waits this long for its clients; 0 when not reckoned yet */
+	uint64		slot_tag;		/* this copy of the cluster, in its slots' names */
 	KyberDb		dbs[KYBER_MAX_DBS];
 	KyberChannel channels[KYBER_MAX_CHANNELS];
 } KyberShared;
@@ -162,6 +214,52 @@ kyber_shmem_request(void)
 }
 #endif
 
+/*
+ * What tells this copy of a cluster from another, which holds the same system identifier and the same
+ * files: its directory's identity on disk, and the machine's boot. A copy, a clone of its volume or a
+ * restore has another of one or the other; a restart, or a crash, neither. A reboot looks like a
+ * copy, which costs one wait for a new slot.
+ */
+static uint64
+cluster_tag(void)
+{
+	struct
+	{
+		uint64		dev;
+		uint64		ino;
+		char		boot[64];
+	}			id;
+	struct stat st;
+
+	memset(&id, 0, sizeof(id));
+	if (stat(DataDir, &st) == 0)
+	{
+		id.dev = (uint64) st.st_dev;
+		id.ino = (uint64) st.st_ino;
+	}
+#if defined(__APPLE__)
+	{
+		struct timeval boot;
+		size_t		size = sizeof(boot);
+
+		if (sysctlbyname("kern.boottime", &boot, &size, NULL, 0) == 0)
+			memcpy(id.boot, &boot, Min(size, sizeof(id.boot)));
+	}
+#else
+	{
+		FILE	   *f = fopen("/proc/sys/kernel/random/boot_id", "r");
+
+		if (f != NULL)
+		{
+			if (fgets(id.boot, sizeof(id.boot), f) == NULL)
+				id.boot[0] = '\0';
+			fclose(f);
+		}
+	}
+#endif
+	return hash_bytes_extended((const unsigned char *) &id, sizeof(id), 0);
+}
+
 static void
 kyber_shmem_startup(void)
 {
@@ -178,13 +276,20 @@ kyber_shmem_startup(void)
 		memset(shared, 0, sizeof(KyberShared));
 		SpinLockInit(&shared->mutex);
 		pg_atomic_init_u64(&shared->next_id, 1);
+		shared->sweep_needed = true;
+		shared->slot_tag = cluster_tag();
 		for (i = 0; i < KYBER_MAX_DBS; i++)
+		{
 			ConditionVariableInit(&shared->dbs[i].cv);
+			pg_atomic_init_u64(&shared->dbs[i].client_seen, 0);
+		}
 	}
 	LWLockRelease(AddinShmemInitLock);
 }
 
 static void wake_callback(XactEvent event, void *arg);
+static void kyber_process_utility(PlannedStmt *pstmt, const char *queryString, bool readOnlyTree, ProcessUtilityContext context, ParamListInfo params, QueryEnvironment *queryEnv, DestReceiver *dest, QueryCompletion *qc);
+static ProcessUtility_hook_type prev_process_utility = NULL;
 
 void
 kyber_worker_init(void)
@@ -192,6 +297,8 @@ kyber_worker_init(void)
 	if (!process_shared_preload_libraries_in_progress)
 		return;
 	RegisterXactCallback(wake_callback, NULL);
+	prev_process_utility = ProcessUtility_hook;
+	ProcessUtility_hook = kyber_process_utility;
 #if PG_VERSION_NUM >= 150000
 	prev_shmem_request = shmem_request_hook;
 	shmem_request_hook = kyber_shmem_request;
@@ -217,6 +324,9 @@ static KyberDb *
 claim_slot(KyberDb *db, Oid dboid)
 {
 	db->dboid = dboid;
+	db->slot = SLOT_NONE;
+	db->failure[0] = '\0';
+	db->closing_until = 0;
 	db->latch = NULL;
 	db->requests = false;
 	db->processed = InvalidXLogRecPtr;
@@ -239,6 +349,7 @@ static KyberDb *
 find_db(Oid dboid, bool *launch)
 {
 	KyberDb    *db = NULL;
+	TimestampTz now = launch ? GetCurrentTimestamp() : 0;
 	int			i;
 
 	SpinLockAcquire(&shared->mutex);
@@ -249,11 +360,13 @@ find_db(Oid dboid, bool *launch)
 		if (shared->dbs[i].dboid == InvalidOid)
 			db = claim_slot(&shared->dbs[i], dboid);
 	for (i = 0; i < KYBER_MAX_DBS && db == NULL && launch; i++)
-		if (shared->dbs[i].pid == 0 && !shared->dbs[i].starting)
+		if (shared->dbs[i].pid == 0 && !shared->dbs[i].starting && shared->dbs[i].closing_until <= now)
 			db = claim_slot(&shared->dbs[i], dboid);
-	if (db != NULL && launch && db->pid == 0 && !db->starting)
+	if (db != NULL && launch && db->pid == 0 && !db->starting && db->closing_until <= now)
 	{
 		db->starting = true;
+		db->failure[0] = '\0';
+		pg_atomic_write_u64(&db->client_seen, (uint64) now);
 		*launch = true;
 	}
 	SpinLockRelease(&shared->mutex);
@@ -290,7 +403,11 @@ as_caller(Caller c)
  * The client's side
  */
 
-/* Starts the worker for this database when none runs, and waits until it is ready. */
+/*
+ * Starts the worker for this database when none runs, and waits until it has said so, which it does
+ * before it makes its slot: that may take as long as a transaction stays open, and it goes on in the
+ * background while kyber.next and kyber.server say what it waits for.
+ */
 static KyberDb *
 ensure_worker(void)
 {
@@ -300,6 +417,7 @@ ensure_worker(void)
 
 	if (db == NULL)
 		ereport(ERROR, (errmsg("kyber runs workers for at most %d databases at once", KYBER_MAX_DBS)));
+	pg_atomic_write_u64(&db->client_seen, (uint64) GetCurrentTimestamp());
 	if (launch)
 	{
 		BackgroundWorker w;
@@ -326,18 +444,22 @@ ensure_worker(void)
 					 errhint("Raise max_worker_processes: each database with live queries runs one worker.")));
 		}
 	}
-	/* Ready once it has its slot: it says so by its pid. */
+	/* Ready once it has said so, by its pid. */
 	for (;;)
 	{
 		pid_t		pid;
 		bool		starting;
+		char		failure[sizeof(db->failure)];
 
 		SpinLockAcquire(&shared->mutex);
 		pid = db->pid;
 		starting = db->starting;
+		memcpy(failure, db->failure, sizeof(failure));
 		SpinLockRelease(&shared->mutex);
 		if (pid != 0)
 			break;
+		if (failure[0] != '\0')
+			ereport(ERROR, (errmsg("kyber's worker could not start: %s", failure)));
 		if (!starting || waited > 30000)
 			ereport(ERROR, (errmsg("kyber's worker did not start; the server log says why")));
 		(void) WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH, 10, PG_WAIT_EXTENSION);
@@ -442,6 +564,37 @@ request(KyberDb *db, const char *sql, int nargs, Oid *types, Datum *values, cons
 	signal_at_commit = db;
 }
 
+static void slot_name(char *name, Oid dboid);
+
+/*
+ * A worker with no slot yet waits for every transaction with an xid to end, and a slot it has to make
+ * waits for this one too: its first result could only come after a commit that is waiting for it.
+ */
+static void
+refuse_waiting_on_self(void)
+{
+	KyberDb    *db;
+	char		name[NAMEDATALEN];
+	bool		ready = false;
+
+	if (!TransactionIdIsValid(GetTopTransactionIdIfAny()))
+		return;
+	db = find_db(MyDatabaseId, NULL);
+	if (db != NULL)
+	{
+		SpinLockAcquire(&shared->mutex);
+		ready = db->dboid == MyDatabaseId && db->pid != 0 && db->slot == SLOT_READY;
+		SpinLockRelease(&shared->mutex);
+	}
+	slot_name(name, MyDatabaseId);
+	if (!ready && SearchNamedReplicationSlot(name, true) == NULL)
+		ereport(ERROR,
+				(errcode(ERRCODE_ACTIVE_SQL_TRANSACTION),
+				 errmsg("the first live query in a database cannot start in a transaction that has written"),
+				 errdetail("Its worker makes a logical slot, which waits for every transaction with an xid to end, this one included."),
+				 errhint("Commit first, or call kyber.subscribe outside this transaction.")));
+}
+
 PG_FUNCTION_INFO_V1(kyber_subscribe);
 Datum
 kyber_subscribe(PG_FUNCTION_ARGS)
@@ -468,6 +621,7 @@ kyber_subscribe(PG_FUNCTION_ARGS)
 		ereport(ERROR,
 				(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
 				 errmsg("permission to subscribe as role \"%s\" denied", GetUserNameFromId(role, false))));
+	refuse_waiting_on_self();
 	db = ensure_worker();
 	id = (int64) pg_atomic_fetch_add_u64(&shared->next_id, 1);
 	{
@@ -521,10 +675,79 @@ kyber_unsubscribe(PG_FUNCTION_ARGS)
 	PG_RETURN_VOID();
 }
 
+/* Every backend's status as this backend last read it: the entry at a 1-based index. */
+static PgBackendStatus *
+backend_status(int i)
+{
+#if PG_VERSION_NUM >= 160000
+	LocalPgBackendStatus *local = pgstat_get_local_beentry_by_index(i);
+#else
+	LocalPgBackendStatus *local = pgstat_fetch_stat_local_beentry(i);
+#endif
+
+	return local ? &local->backendStatus : NULL;
+}
+
+/*
+ * What the worker waits for, as JSON: the sessions a new slot waits on, each with how long its
+ * transaction has been open. The worker cannot say while it waits, so whoever asks works it out, from
+ * the lock manager and the backends' status: the pid and name pg_stat_activity shows anyone, and the age
+ * of the transaction, never its statement.
+ */
+static void
+slot_wait_json(StringInfo s, pid_t worker, SlotState slot, TimestampTz since)
+{
+	TimestampTz now = GetCurrentTimestamp();
+	bool		first = true;
+	int			nbackends;
+	int			i;
+
+	appendStringInfo(s, "{\"for\":\"transactions\",\"seconds\":%.1f,\"blockers\":[", (double) (now - since) / USECS_PER_SEC);
+	pgstat_clear_snapshot();
+	nbackends = pgstat_fetch_stat_numbackends();
+	{
+		ArrayType  *pids = DatumGetArrayTypeP(DirectFunctionCall1(pg_blocking_pids, Int32GetDatum(worker)));
+		int			npids = ArrayGetNItems(ARR_NDIM(pids), ARR_DIMS(pids));
+		int32	   *pid = (int32 *) ARR_DATA_PTR(pids);
+		int			n;
+
+		for (n = 0; n < npids; n++)
+		{
+			if (!first)
+				appendStringInfoChar(s, ',');
+			first = false;
+			/* A prepared transaction blocks with no session to name. */
+			if (pid[n] == 0)
+			{
+				appendStringInfoString(s, "{\"prepared\":true}");
+				continue;
+			}
+			appendStringInfo(s, "{\"pid\":%d", pid[n]);
+			for (i = 1; i <= nbackends; i++)
+			{
+				PgBackendStatus *b = backend_status(i);
+
+				if (b == NULL || b->st_procpid != pid[n])
+					continue;
+				appendStringInfoString(s, ",\"application_name\":");
+				escape_json(s, b->st_appname ? b->st_appname : "");
+				if (b->st_xact_start_timestamp != 0)
+					appendStringInfo(s, ",\"xact_seconds\":%.1f", (double) (now - b->st_xact_start_timestamp) / USECS_PER_SEC);
+				break;
+			}
+			appendStringInfoChar(s, '}');
+		}
+	}
+	appendStringInfoString(s, "]}");
+}
+
 PG_FUNCTION_INFO_V1(kyber_next);
 Datum
 kyber_next(PG_FUNCTION_ARGS)
 {
+	SlotState	slot = SLOT_NONE;
+	TimestampTz slot_since = 0;
+	pid_t		worker_pid = 0;
 	int64		channel;
 	int64		after;
 	int32		wait_ms;
@@ -568,15 +791,28 @@ kyber_next(PG_FUNCTION_ARGS)
 	{
 		Latch	   *worker = NULL;
 		bool		ours;
+		char		failure[sizeof(db->failure)];
 
+		failure[0] = '\0';
 		if (db != NULL)
+		{
 			ConditionVariablePrepareToSleep(&db->cv);
+			pg_atomic_write_u64(&db->client_seen, (uint64) GetCurrentTimestamp());
+		}
 		/* How far the worker got, read before the outbox: every result before it is there. */
 		SpinLockAcquire(&shared->mutex);
 		/* A slot another database took over (find_db) runs no worker of this one's. */
 		ours = db != NULL && db->dboid == MyDatabaseId;
 		current = ours && db->pid != 0 ? db->epoch : 0;
 		processed = ours ? db->processed : InvalidXLogRecPtr;
+		if (ours)
+		{
+			slot = db->slot;
+			slot_since = db->slot_since;
+			worker_pid = db->pid;
+			if (current == 0)
+				memcpy(failure, db->failure, sizeof(failure));
+		}
 		if (current != 0 && !XLogRecPtrIsInvalid(until) && processed < until)
 		{
 			if (db->sync_wanted < until)
@@ -592,14 +828,23 @@ kyber_next(PG_FUNCTION_ARGS)
 		{
 			Datum		values[3];
 			bool		nulls[3] = {false, false, false};
-			char		body[64];
+			StringInfoData body;
 
 			if (db != NULL)
 				ConditionVariableCancelSleep();
-			snprintf(body, sizeof(body), "{\"epoch\":" UINT64_FORMAT "}", current);
+			initStringInfo(&body);
+			/* It could not make its slot, and the next subscription starts another: this one is told why, rather than subscribing again for the same answer. */
+			if (failure[0] != '\0')
+			{
+				appendStringInfoString(&body, "{\"failed\":");
+				escape_json(&body, failure);
+				appendStringInfoChar(&body, '}');
+			}
+			else
+				appendStringInfo(&body, "{\"epoch\":" UINT64_FORMAT "}", current);
 			values[0] = Int64GetDatum(0);
 			values[1] = Int64GetDatum(0);
-			values[2] = CStringGetTextDatum(body);
+			values[2] = CStringGetTextDatum(body.data);
 			tuplestore_putvalues(store, tupdesc, values, nulls);
 			return (Datum) 0;
 		}
@@ -671,6 +916,22 @@ kyber_next(PG_FUNCTION_ARGS)
 		CHECK_FOR_INTERRUPTS();
 	}
 	ConditionVariableCancelSleep();
+	/* Nothing to read, since the worker has no slot yet: the client is told what it waits for. */
+	if (count == 0 && (slot == SLOT_MAKING))
+	{
+		Datum		values[3];
+		bool		nulls[3] = {false, false, false};
+		StringInfoData body;
+
+		initStringInfo(&body);
+		appendStringInfoString(&body, "{\"waiting\":");
+		slot_wait_json(&body, worker_pid, slot, slot_since);
+		appendStringInfo(&body, ",\"epoch\":" UINT64_FORMAT "}", current);
+		values[0] = Int64GetDatum(0);
+		values[1] = Int64GetDatum(0);
+		values[2] = CStringGetTextDatum(body.data);
+		tuplestore_putvalues(store, tupdesc, values, nulls);
+	}
 	/*
 	 * Asked for a position, the last row says how far the worker had gotten when these rows were
 	 * read: every result before it is among them, unless the limit cut them short.
@@ -714,16 +975,28 @@ kyber_server(PG_FUNCTION_ARGS)
 {
 	KyberDb    *db;
 	StringInfoData s;
+	SlotState	slot;
+	TimestampTz slot_since;
+	pid_t		worker_pid;
 
 	if (shared == NULL)
 		PG_RETURN_NULL();
 	initStringInfo(&s);
 	db = find_db(MyDatabaseId, NULL);
 	SpinLockAcquire(&shared->mutex);
-	appendStringInfo(&s, "{\"preloaded\":true,\"worker\":%d,\"epoch\":" UINT64_FORMAT ",\"queries\":%d,\"subscriptions\":%d,\"reruns\":" UINT64_FORMAT ",\"processed\":\"%X/%X\"}",
+	slot = db && db->pid != 0 ? db->slot : SLOT_NONE;
+	slot_since = db ? db->slot_since : 0;
+	worker_pid = db ? db->pid : 0;
+	appendStringInfo(&s, "{\"preloaded\":true,\"worker\":%d,\"epoch\":" UINT64_FORMAT ",\"queries\":%d,\"subscriptions\":%d,\"reruns\":" UINT64_FORMAT ",\"processed\":\"%X/%X\"",
 					 db ? (int) db->pid : 0, db ? db->epoch : 0, db ? db->nqueries : 0, db ? db->nsubs : 0, db ? db->reruns : 0,
 					 LSN_FORMAT_ARGS(db ? db->processed : InvalidXLogRecPtr));
 	SpinLockRelease(&shared->mutex);
+	if (slot == SLOT_MAKING)
+	{
+		appendStringInfoString(&s, ",\"waiting\":");
+		slot_wait_json(&s, worker_pid, slot, slot_since);
+	}
+	appendStringInfoChar(&s, '}');
 	PG_RETURN_TEXT_P(cstring_to_text(s.data));
 }
 
@@ -844,6 +1117,8 @@ static HTAB *keys = NULL;
  */
 static dlist_head dirty_queue = DLIST_STATIC_INIT(dirty_queue);
 static LogicalDecodingContext *dctx = NULL;
+/* Whether the persistent slot is this worker's to keep or drop. */
+static bool slot_held = false;
 static XLogRecPtr confirmed = InvalidXLogRecPtr;
 static uint64 reruns = 0;
 static HTAB *kept_plans = NULL;
@@ -878,6 +1153,128 @@ count_invalidations(void)
 		CacheRegisterSyscacheCallback(caches[i], count_syscache_invalidation, (Datum) 0);
 }
 
+/* The timeline this server writes, or replays on a standby. */
+static TimeLineID
+current_timeline(void)
+{
+	TimeLineID	tli;
+
+	if (RecoveryInProgress())
+		(void) GetXLogReplayRecPtr(&tli);
+	else
+#if PG_VERSION_NUM >= 150000
+		tli = GetWALInsertionTimeLine();
+#else
+		tli = ThisTimeLineID;
+#endif
+	return tli;
+}
+
+/* The name of a database's slot, here and now: a slot under any other was left by another copy of the cluster or another timeline. */
+static void
+slot_name(char *name, Oid dboid)
+{
+	snprintf(name, NAMEDATALEN, SLOT_PREFIX "%u_%u_%016llx", dboid, current_timeline(), (unsigned long long) shared->slot_tag);
+}
+
+/*
+ * Drops the slots nobody will come back for, in whichever transaction first ends once one may exist,
+ * never in a process of its own, and never by starting a worker: a server with no live queries runs
+ * nothing for this, and nothing kept on disk starts anything in a copy of a cluster. A slot under
+ * another name is another copy's or another timeline's, and goes at once. This cluster's waits a
+ * minute for its clients, whose next kyber.subscribe resumes it. While no transaction ends, little
+ * WAL is written for a slot to hold.
+ */
+static void
+sweep_slots(void)
+{
+	TimestampTz now = GetCurrentTimestamp();
+	NameData	found[64];
+	Oid			dbs[64];
+	bool		stale[64];
+	int			nfound = 0;
+	int			i;
+	bool		again = false;
+	bool		keep;
+	TimestampTz keep_until;
+
+	SpinLockAcquire(&shared->mutex);
+	if (!shared->sweep_needed || shared->sweep_after > now)
+	{
+		SpinLockRelease(&shared->mutex);
+		return;
+	}
+	shared->sweep_needed = false;
+	if (shared->keep_until == 0)
+		shared->keep_until = TimestampTzPlusMilliseconds(now, IDLE_EXIT_MS);
+	keep_until = shared->keep_until;
+	SpinLockRelease(&shared->mutex);
+	keep = now < keep_until;
+
+	LWLockAcquire(ReplicationSlotControlLock, LW_SHARED);
+	for (i = 0; i < max_replication_slots && nfound < lengthof(found); i++)
+	{
+		ReplicationSlot *slot = &ReplicationSlotCtl->replication_slots[i];
+		unsigned int dboid;
+		bool		active;
+		char		own[NAMEDATALEN];
+
+		if (!slot->in_use || sscanf(NameStr(slot->data.name), SLOT_PREFIX "%u", &dboid) != 1)
+			continue;
+		SpinLockAcquire(&slot->mutex);
+		active = SLOT_ACTIVE(slot);
+		SpinLockRelease(&slot->mutex);
+		if (active)
+			continue;
+		slot_name(own, dboid);
+		if (keep && strcmp(own, NameStr(slot->data.name)) == 0)
+		{
+			again = true;
+			continue;
+		}
+		stale[nfound] = strcmp(own, NameStr(slot->data.name)) != 0;
+		namestrcpy(&found[nfound], NameStr(slot->data.name));
+		dbs[nfound++] = (Oid) dboid;
+	}
+	LWLockRelease(ReplicationSlotControlLock);
+
+	for (i = 0; i < nfound; i++)
+	{
+		KyberDb    *db = find_db(dbs[i], NULL);
+		MemoryContext cxt = CurrentMemoryContext;
+		bool		worker = false;
+
+		/* A slot of this copy that a worker is about to resume is that worker's. */
+		if (db != NULL && !stale[i])
+		{
+			SpinLockAcquire(&shared->mutex);
+			worker = db->pid != 0 || db->starting;
+			SpinLockRelease(&shared->mutex);
+		}
+		if (worker)
+			continue;
+		/* It is another process's a moment later, and a failure here is no failure of this transaction's. */
+		PG_TRY();
+		{
+			ReplicationSlotDrop(NameStr(found[i]), true);
+		}
+		PG_CATCH();
+		{
+			MemoryContextSwitchTo(cxt);
+			FlushErrorState();
+		}
+		PG_END_TRY();
+	}
+	if (again)
+	{
+		/* Looked at again soon: recovery may end, and the timeline with it, before the minute does. */
+		SpinLockAcquire(&shared->mutex);
+		shared->sweep_needed = true;
+		shared->sweep_after = TimestampTzPlusMilliseconds(now, 1000);
+		SpinLockRelease(&shared->mutex);
+	}
+}
+
 /*
  * Wakes this database's worker when a transaction that wrote commits, so that it reads the WAL as
  * soon as there is something in it, rather than on a timer. It runs in every backend at every
@@ -889,7 +1286,12 @@ wake_callback(XactEvent event, void *arg)
 {
 	int			i;
 
-	if (event != XACT_EVENT_COMMIT || shared == NULL || my_db != NULL)
+	if (shared == NULL || my_db != NULL)
+		return;
+	/* Before the commit, where a failure would be an error of this transaction's rather than a panic; never with a slot of its own in use. */
+	if (event == XACT_EVENT_PRE_COMMIT && shared->sweep_needed && MyReplicationSlot == NULL)
+		sweep_slots();
+	if (event != XACT_EVENT_COMMIT)
 		return;
 	if (!TransactionIdIsValid(GetTopTransactionIdIfAny()))
 		return;
@@ -1203,22 +1605,154 @@ allow_plugin(void)
 	return pstrdup(list);
 }
 
+/* What the worker does about its slot, for whoever asks. */
 static void
-start_decoding(void)
+set_slot_state(SlotState state)
 {
-	char		name[NAMEDATALEN];
-	LogicalDecodingContext *init;
-	MemoryContext old;
-	char	   *plugin_list;
+	SpinLockAcquire(&shared->mutex);
+	my_db->slot = state;
+	my_db->slot_since = GetCurrentTimestamp();
+	SpinLockRelease(&shared->mutex);
+}
 
-	CheckLogicalDecodingRequirements();
-	plugin_list = allow_plugin();
-	snprintf(name, sizeof(name), "kyber_worker_%u", MyDatabaseId);
-#if PG_VERSION_NUM >= 170000
-	ReplicationSlotCreate(name, true, RS_TEMPORARY, false, false, false);
+/*
+ * A worker that crashes on a commit it decodes takes the server with it, and a kept slot would bring
+ * it back to the same commit each time clients returned, which a temporary slot never did. So a worker
+ * resuming a slot leaves a note of the position in the slot's directory until its first decoding has
+ * finished. A note of this same position means the last worker to resume from it got no further:
+ * the next makes a new slot, past that commit, and every query reads again. Drop removes the note.
+ */
+static char resume_note[MAXPGPATH];
+
+static bool
+resume_failed_before(const char *name, XLogRecPtr position)
+{
+	char		line[64] = "";
+	char		want[64];
+	FILE	   *f;
+
+	snprintf(resume_note, sizeof(resume_note), "pg_replslot/%s/kyber_resuming", name);
+	snprintf(want, sizeof(want), "%X/%X\n", LSN_FORMAT_ARGS(position));
+	f = AllocateFile(resume_note, "r");
+	if (f != NULL)
+	{
+		if (fgets(line, sizeof(line), f) == NULL)
+			line[0] = '\0';
+		FreeFile(f);
+		if (strcmp(line, want) == 0)
+		{
+			resume_note[0] = '\0';
+			return true;
+		}
+	}
+	f = AllocateFile(resume_note, "w");
+	if (f != NULL)
+	{
+		fputs(want, f);
+		FreeFile(f);
+	}
+	return false;
+}
+
+/*
+ * The slot a previous worker of this database on this copy of the cluster, on this timeline, kept,
+ * acquired: a server restart, a crash or a worker that was stopped leaves it for the clients that come
+ * back, with no wait on the transactions running now. Its name says it is this one's. False when there
+ * is none to resume: never one, or one Postgres invalidated (max_slot_wal_keep_size), or one ahead of
+ * this server's WAL, which are dropped: what it needs is gone. Clients subscribe again either way: the
+ * epoch changed.
+ */
+static bool
+acquire_kept_slot(const char *name)
+{
+	ReplicationSlot *slot;
+	bool		usable;
+
+	for (;;)
+	{
+		bool		active = false;
+		bool		acquired = true;
+		MemoryContext cxt = CurrentMemoryContext;
+
+		LWLockAcquire(ReplicationSlotControlLock, LW_SHARED);
+		slot = SearchNamedReplicationSlot(name, false);
+		if (slot != NULL)
+		{
+			SpinLockAcquire(&slot->mutex);
+			active = SLOT_ACTIVE(slot);
+			SpinLockRelease(&slot->mutex);
+		}
+		LWLockRelease(ReplicationSlotControlLock);
+		if (slot == NULL)
+			return false;
+		/* Otherwise the worker before this one on its way out, Postgres keeping it to invalidate it, or a sweep dropping it. */
+		if (!active)
+		{
+			PG_TRY();
+			{
+#if PG_VERSION_NUM >= 180000
+				ReplicationSlotAcquire(name, true, false);
 #else
-	ReplicationSlotCreate(name, true, RS_TEMPORARY, false);
+				ReplicationSlotAcquire(name, true);
 #endif
+			}
+			PG_CATCH();
+			{
+				MemoryContextSwitchTo(cxt);
+				FlushErrorState();
+				acquired = false;
+			}
+			PG_END_TRY();
+			if (acquired)
+				break;
+		}
+		(void) WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH, 10, PG_WAIT_EXTENSION);
+		ResetLatch(MyLatch);
+		CHECK_FOR_INTERRUPTS();
+	}
+	slot = MyReplicationSlot;
+	usable = !SLOT_INVALID(slot) && slot->data.database == MyDatabaseId && strcmp(NameStr(slot->data.plugin), "kyber") == 0 && slot->data.confirmed_flush <= flush_ptr();
+	if (usable && !resume_failed_before(name, slot->data.confirmed_flush))
+		return true;
+	elog(LOG, "kyber: making a new slot: \"%s\" was invalidated, or the last worker to resume it did not get past its first decoding", name);
+	ReplicationSlotRelease();
+	ReplicationSlotDrop(name, true);
+	return false;
+}
+
+/* A wait for a slot that no client has asked after for a lease ends: nobody wants it, and it holds WAL. */
+static TimeoutId abandon_timeout;
+
+static void
+abandon_check(void)
+{
+	int			save_errno = errno;
+
+	if (GetCurrentTimestamp() - (TimestampTz) pg_atomic_read_u64(&my_db->client_seen) > LEASE_SECONDS * USECS_PER_SEC)
+		kill(MyProcPid, SIGTERM);
+	else
+		enable_timeout_after(abandon_timeout, 1000);
+	errno = save_errno;
+}
+
+/*
+ * A new slot. Ephemeral until decoding can start from it, so that a worker stopped while it waits
+ * leaves nothing; kept from then on. Making it waits for every transaction running now to end,
+ * which only a transaction left open makes long, and clients can see.
+ */
+static void
+make_slot(const char *name)
+{
+	LogicalDecodingContext *init;
+
+	abandon_timeout = RegisterTimeout(USER_TIMEOUT, abandon_check);
+	enable_timeout_after(abandon_timeout, 1000);
+#if PG_VERSION_NUM >= 170000
+	ReplicationSlotCreate(name, true, RS_EPHEMERAL, false, false, false);
+#else
+	ReplicationSlotCreate(name, true, RS_EPHEMERAL, false);
+#endif
+	set_slot_state(SLOT_MAKING);
 	init = CreateInitDecodingContext("kyber", NIL, false, InvalidXLogRecPtr,
 									 XL_ROUTINE(.page_read = read_local_xlog_page,
 												.segment_open = wal_segment_open,
@@ -1226,7 +1760,82 @@ start_decoding(void)
 									 NULL, NULL, NULL);
 	DecodingContextFindStartpoint(init);
 	FreeDecodingContext(init);
+	ReplicationSlotPersist();
+	disable_timeout(abandon_timeout, false);
+}
 
+/* Every transaction running when decoding resumed: its commit may be behind the position a resumed slot starts from. */
+static TransactionId *running_at_resume = NULL;
+static int	nrunning_at_resume = 0;
+
+static void
+note_running_at_resume(void)
+{
+	Snapshot	snap;
+
+	SetCurrentStatementStartTimestamp();
+	StartTransactionCommand();
+	snap = GetLatestSnapshot();
+	/* On a standby a commit is visible before decoding reaches it, and a snapshot's running transactions are in another list. */
+	if (!snap->takenDuringRecovery && snap->xcnt > 0)
+	{
+		running_at_resume = MemoryContextAlloc(worker_cxt, sizeof(TransactionId) * snap->xcnt);
+		memcpy(running_at_resume, snap->xip, sizeof(TransactionId) * snap->xcnt);
+		nrunning_at_resume = snap->xcnt;
+	}
+	CommitTransactionCommand();
+}
+
+/*
+ * A resumed slot starts from the position the last worker confirmed, so decoding never reports a
+ * commit before it. Such a commit can still be invisible to a run's snapshot, for as long as a
+ * synchronous standby does not answer, which leaves nothing to report it to the query. So each
+ * transaction running at the resume counts, once it has ended and if it committed, as reaching every
+ * query whose snapshot does not show it. A transaction whose commit decoding does report costs a
+ * rerun that changes nothing.
+ */
+static void
+check_running_at_resume(XLogRecPtr decoded)
+{
+	int			i;
+	int			kept = 0;
+
+	for (i = 0; i < nrunning_at_resume; i++)
+	{
+		TransactionId xid = running_at_resume[i];
+
+		if (TransactionIdIsInProgress(xid))
+		{
+			running_at_resume[kept++] = xid;
+			continue;
+		}
+		if (TransactionIdDidCommit(xid))
+		{
+			HASH_SEQ_STATUS seq;
+			QueryEntry *e;
+
+			hash_seq_init(&seq, queries);
+			while ((e = hash_seq_search(&seq)) != NULL)
+				on_hit(e->query->id, xid, decoded);
+		}
+	}
+	nrunning_at_resume = kept;
+}
+
+static void
+start_decoding(void)
+{
+	char		name[NAMEDATALEN];
+	MemoryContext old;
+	char	   *plugin_list;
+	bool		resumed;
+
+	CheckLogicalDecodingRequirements();
+	plugin_list = allow_plugin();
+	slot_name(name, MyDatabaseId);
+	resumed = acquire_kept_slot(name);
+	if (!resumed)
+		make_slot(name);
 	old = MemoryContextSwitchTo(worker_cxt);
 	dctx = CreateDecodingContext(InvalidXLogRecPtr, NIL, false,
 								 XL_ROUTINE(.page_read = read_local_xlog_page,
@@ -1236,8 +1845,13 @@ start_decoding(void)
 	MemoryContextSwitchTo(old);
 	if (plugin_list != NULL)
 		SetConfigOption("output_plugin_libraries", plugin_list, PGC_SUSET, PGC_S_SESSION);
+	slot_held = true;
+	confirmed = MyReplicationSlot->data.confirmed_flush;
 	XLogBeginRead(dctx->reader, MyReplicationSlot->data.restart_lsn);
 	clear_decoding_flag();
+	if (resumed)
+		note_running_at_resume();
+	set_slot_state(SLOT_READY);
 }
 
 /*
@@ -1261,7 +1875,6 @@ static void
 decode_available(void)
 {
 	XLogRecPtr	end = flush_ptr();
-
 	while (dctx->reader->EndRecPtr < end)
 	{
 		char	   *errm = NULL;
@@ -2463,15 +3076,36 @@ publish_progress(XLogRecPtr decoded)
 static bool announced = false;
 
 /*
- * Leaves the database's slot to the next worker: only what is still this one's is cleared, since
- * an idle exit gives the slot up first, and a subscriber may launch another before this runs.
+ * A worker with subscriptions leaves its logical slot for the clients that will subscribe again, with
+ * no wait on the transactions running then. One with none leaves nothing: no slot holds WAL, no slot
+ * keeps logical WAL on (Postgres 19), and no slot counts against max_replication_slots, for a
+ * database no one is watching. Postgres has released the slot by now.
+ *
+ * Then it leaves the database's entry to the next worker: only what is still this one's is cleared,
+ * since an idle exit gives the entry up first, and a subscriber may launch another before this runs.
  */
 static void
 worker_exit(int code, Datum arg)
 {
 	KyberDb    *db = (KyberDb *) DatumGetPointer(arg);
+	char		name[NAMEDATALEN];
+	bool		kept = false;
+	TimestampTz keep_until = TimestampTzPlusMilliseconds(GetCurrentTimestamp(), IDLE_EXIT_MS);
 
+	if (slot_held)
+	{
+		kept = hash_get_num_entries(subs) > 0;
+		LWLockReleaseAll();
+		slot_name(name, MyDatabaseId);
+		if (!kept && SearchNamedReplicationSlot(name, true) != NULL)
+			ReplicationSlotDrop(name, true);
+	}
 	SpinLockAcquire(&shared->mutex);
+	if (kept)
+	{
+		shared->sweep_needed = true;
+		shared->sweep_after = shared->keep_until = keep_until;
+	}
 	if (db->pid == MyProcPid)
 		db->pid = 0;
 	if (db->latch == MyLatch)
@@ -2480,6 +3114,104 @@ worker_exit(int code, Datum arg)
 		db->starting = false;
 	SpinLockRelease(&shared->mutex);
 	ConditionVariableBroadcast(&db->cv);
+}
+
+/*
+ * Stops a database's worker for a statement that needs it gone, and keeps another from starting until
+ * the statement ends: DROP DATABASE refuses a database with an active logical slot, even WITH (FORCE),
+ * and counts the worker among the sessions in it. What the worker leaves is inactive, which DROP
+ * DATABASE removes with the database. NULL when there was nothing to do.
+ */
+static KyberDb *
+close_worker(const char *name, bool idle_only)
+{
+	Oid			dboid = get_database_oid(name, true);
+	TimestampTz now = GetCurrentTimestamp();
+	KyberDb    *db = NULL;
+	int			i;
+	int			waited = 0;
+
+	if (!OidIsValid(dboid))
+		return NULL;
+#if PG_VERSION_NUM >= 160000
+	if (!object_ownercheck(DatabaseRelationId, dboid, GetUserId()))
+		return NULL;
+#else
+	if (!pg_database_ownercheck(dboid, GetUserId()))
+		return NULL;
+#endif
+	SpinLockAcquire(&shared->mutex);
+	for (i = 0; i < KYBER_MAX_DBS && db == NULL; i++)
+		if (shared->dbs[i].dboid == dboid)
+			db = &shared->dbs[i];
+	for (i = 0; i < KYBER_MAX_DBS && db == NULL; i++)
+		if (shared->dbs[i].pid == 0 && !shared->dbs[i].starting && shared->dbs[i].closing_until <= now)
+			db = claim_slot(&shared->dbs[i], dboid);
+	if (db != NULL && idle_only && db->nsubs > 0)
+		db = NULL;
+	if (db != NULL)
+		db->closing_until = TimestampTzPlusMilliseconds(now, CLOSE_MARK_MS);
+	SpinLockRelease(&shared->mutex);
+	if (db == NULL)
+		return NULL;
+	while (waited < CLOSE_WAIT_MS)
+	{
+		pid_t		pid;
+		bool		starting;
+
+		SpinLockAcquire(&shared->mutex);
+		pid = db->pid;
+		starting = db->starting;
+		SpinLockRelease(&shared->mutex);
+		if (pid == 0 && !starting)
+			break;
+		if (pid != 0)
+			kill(pid, SIGTERM);
+		(void) WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH, 10, PG_WAIT_EXTENSION);
+		ResetLatch(MyLatch);
+		waited += 10;
+		CHECK_FOR_INTERRUPTS();
+	}
+	return db;
+}
+
+static void
+kyber_process_utility(PlannedStmt *pstmt, const char *queryString, bool readOnlyTree, ProcessUtilityContext context, ParamListInfo params, QueryEnvironment *queryEnv, DestReceiver *dest, QueryCompletion *qc)
+{
+	Node	   *stmt = pstmt->utilityStmt;
+	KyberDb    *closing = NULL;
+
+	if (shared != NULL && context == PROCESS_UTILITY_TOPLEVEL && !IsInTransactionBlock(true))
+	{
+		if (IsA(stmt, DropdbStmt))
+			closing = close_worker(((DropdbStmt *) stmt)->dbname, false);
+		else if (IsA(stmt, CreatedbStmt))
+		{
+			ListCell   *lc;
+
+			/* Its source may have no other session: only a worker with no subscriptions is in the way alone. */
+			foreach(lc, ((CreatedbStmt *) stmt)->options)
+				if (strcmp(((DefElem *) lfirst(lc))->defname, "template") == 0)
+					closing = close_worker(defGetString(lfirst(lc)), true);
+		}
+	}
+	PG_TRY();
+	{
+		if (prev_process_utility)
+			prev_process_utility(pstmt, queryString, readOnlyTree, context, params, queryEnv, dest, qc);
+		else
+			standard_ProcessUtility(pstmt, queryString, readOnlyTree, context, params, queryEnv, dest, qc);
+	}
+	PG_FINALLY();
+	{
+		if (closing != NULL)
+		{
+			SpinLockAcquire(&shared->mutex);
+			closing->closing_until = 0;
+			SpinLockRelease(&shared->mutex);
+		}
+	}
+	PG_END_TRY();
 }
 
 PGDLLEXPORT void kyber_worker_main(Datum arg);
@@ -2494,11 +3226,12 @@ kyber_worker_main(Datum arg)
 
 	pqsignal(SIGTERM, die);
 	BackgroundWorkerUnblockSignals();
-	BackgroundWorkerInitializeConnectionByOid(dboid, InvalidOid, 0);
 	my_db = find_db(dboid, NULL);
 	if (my_db == NULL)
 		elog(ERROR, "kyber: no slot for this database's worker");
+	/* Before it connects: a database that went away must not leave its entry marked as starting. */
 	before_shmem_exit(worker_exit, PointerGetDatum(my_db));
+	BackgroundWorkerInitializeConnectionByOid(dboid, InvalidOid, 0);
 
 	/* Every rerun reads as the client would: ISO dates, the one interval style. */
 	SetConfigOption("DateStyle", "ISO", PGC_USERSET, PGC_S_SESSION);
@@ -2519,8 +3252,6 @@ kyber_worker_main(Datum arg)
 	ctl.entrysize = sizeof(PlanBucket);
 	kept_plans = hash_create("kyber worker kept plans", 256, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
 	count_invalidations();
-
-	start_decoding();
 
 	/*
 	 * A new worker knows no subscription: the requests, channels and results a previous one left
@@ -2549,7 +3280,31 @@ kyber_worker_main(Datum arg)
 	my_db->requests = true;
 	my_db->processed = InvalidXLogRecPtr;
 	my_db->sync_wanted = InvalidXLogRecPtr;
+	my_db->slot = SLOT_NONE;
+	my_db->failure[0] = '\0';
 	SpinLockRelease(&shared->mutex);
+
+	/*
+	 * After it says it is running: making a slot can wait for as long as a transaction stays open, and
+	 * its clients wait in kyber.next meanwhile, where they are told what for, their requests kept until
+	 * it reads them. What stops it making one, it tells them too.
+	 */
+	PG_TRY();
+	{
+		start_decoding();
+	}
+	PG_CATCH();
+	{
+		MemoryContext old = MemoryContextSwitchTo(TopMemoryContext);
+		ErrorData  *e = CopyErrorData();
+
+		MemoryContextSwitchTo(old);
+		SpinLockAcquire(&shared->mutex);
+		strlcpy(my_db->failure, e->message ? e->message : "the slot could not be made", sizeof(my_db->failure));
+		SpinLockRelease(&shared->mutex);
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
 
 	for (;;)
 	{
@@ -2561,6 +3316,11 @@ kyber_worker_main(Datum arg)
 		CHECK_FOR_INTERRUPTS();
 		decode_available();
 		decoded = dctx->reader->EndRecPtr;
+		if (resume_note[0] != '\0')
+		{
+			unlink(resume_note);
+			resume_note[0] = '\0';
+		}
 		busy = decoded != before;
 		SpinLockAcquire(&shared->mutex);
 		requests = my_db->requests;
@@ -2568,6 +3328,8 @@ kyber_worker_main(Datum arg)
 		SpinLockRelease(&shared->mutex);
 		if (requests)
 			read_requests();
+		if (nrunning_at_resume > 0)
+			check_running_at_resume(decoded);
 		busy = run_batch() || requests || busy;
 		if (TimestampDifferenceExceeds(last_expire, GetCurrentTimestamp(), 1000))
 		{
@@ -2578,9 +3340,9 @@ kyber_worker_main(Datum arg)
 		pgstat_report_stat(false);
 
 		/*
-		 * With no subscription for a while, the worker ends, and its slot with it: it holds no WAL
-		 * and does not keep the database from being dropped. A client still waiting sees the epoch
-		 * change and subscribes again, which starts another.
+		 * With no subscription for a while, the worker ends and drops its slot (worker_exit): a
+		 * database with no live queries runs no process, holds no WAL and writes no more of it. A
+		 * client still waiting sees the epoch change and subscribes again, which starts another.
 		 */
 		if (hash_get_num_entries(subs) > 0)
 			idle_since = 0;
@@ -2592,8 +3354,6 @@ kyber_worker_main(Datum arg)
 
 			SpinLockAcquire(&shared->mutex);
 			quiet = !my_db->requests;
-			if (quiet)
-				my_db->pid = 0;
 			SpinLockRelease(&shared->mutex);
 			if (quiet)
 				proc_exit(0);

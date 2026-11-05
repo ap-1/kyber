@@ -12,12 +12,7 @@ const at = (db: string) => Object.assign(new URL(url!), { pathname: `/${db}` }).
 
 describe("the worker's slot", { skip: skipped }, () => {
   const admin = new Postgres(url ?? "", { max: 2 });
-  // The worker's slot, active, keeps a database from being dropped.
-  const dropDatabase = async (name: string): Promise<void> => {
-    await admin.unsafe(`select pg_terminate_backend(pid) from pg_stat_activity where datname = '${name}' and backend_type = 'kyber worker'`);
-    for (let i = 0; i < 100 && (await admin.unsafe(`select 1 from pg_replication_slots where database = '${name}' and active`)).length > 0; i++) await sleep(50);
-    await admin.unsafe(`drop database if exists ${name} with (force)`);
-  };
+  const dropDatabase = (name: string) => admin.unsafe(`drop database if exists ${name} with (force)`);
   const fresh = async (name: string): Promise<Postgres> => {
     await dropDatabase(name);
     await admin.unsafe(`create database ${name}`);

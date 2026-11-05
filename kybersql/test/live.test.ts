@@ -456,12 +456,7 @@ describe("inside the server, one rerun per shared query", { skip: skip || !modes
   const admin = new Postgres(url!, { max: 1 });
   const sql = new Postgres(db, { max: 4, live: { mode: "server" } });
   const server = async () => JSON.parse(((await sql.unsafe<{ s: string }[]>("select kyber.server() as s")) as [{ s: string }])[0].s) as { queries: number; subscriptions: number; reruns: number };
-  // The database's worker holds a logical slot, which keeps DROP DATABASE out even WITH (FORCE).
-  const drop = async () => {
-    await admin.unsafe("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_shared' and backend_type = 'kyber worker'");
-    for (let i = 0; i < 100 && (await admin.unsafe("select 1 from pg_replication_slots where database = 'kyber_test_shared' and active")).length > 0; i++) await sleep(50);
-    await admin.unsafe("drop database if exists kyber_test_shared with (force)");
-  };
+  const drop = () => admin.unsafe("drop database if exists kyber_test_shared with (force)");
   before(async () => {
     await drop();
     await admin.unsafe("create database kyber_test_shared");
@@ -558,9 +553,14 @@ describe("inside the server, one rerun per shared query", { skip: skip || !modes
       } finally {
         await there.end();
       }
-      await admin.unsafe(`select pg_terminate_backend(pid) from pg_stat_activity where datname = '${name}' and backend_type = 'kyber worker'`);
-      for (let t = 0; t < 100 && (await admin.unsafe(`select 1 from pg_replication_slots where database = '${name}' and active`)).length > 0; t++) await sleep(50);
+      // Half with the worker still running, half with it ended and its slot kept: neither leaves a slot behind.
+      if (i % 2 === 0) {
+        await admin.unsafe(`select pg_terminate_backend(pid) from pg_stat_activity where datname = '${name}' and backend_type = 'kyber worker'`);
+        for (let t = 0; t < 100 && (await admin.unsafe(`select 1 from pg_replication_slots where database = '${name}' and active`)).length > 0; t++) await sleep(50);
+      }
       await admin.unsafe(`drop database ${name} with (force)`);
+      assert.equal((await admin.unsafe(`select 1 from pg_replication_slots where slot_name like 'kyber_worker_%' and database = '${name}'`)).length, 0);
     }
+    assert.equal((await admin.unsafe("select 1 from pg_replication_slots where database is null and slot_name like 'kyber_worker_%'")).length, 0);
   });
 });
