@@ -560,6 +560,63 @@ describe("the client against a server", { skip }, () => {
       await sql.query("drop table hard_retype");
     });
 
+    describe("a statement whose plan was refused runs again once, and only if nothing can have executed", () => {
+      const count = async (c: Postgres, table: string) => (await c.query<{ n: number }>(`select count(*)::int4 as n from ${table}`))[0]!.n;
+      before(async () => {
+        await sql.query("drop table if exists again_t, again_log");
+        await sql.query("create table again_t (a int, b int)");
+        await sql.query("create table again_log (n serial)");
+      });
+      /** A client of one connection holding a session's PREPARE of `select * from again_t`, whose result a rename then changes. */
+      const prepared = async (name: string, column: string) => {
+        const c = new Postgres(dbUrl, { max: 1 });
+        await c.query(`prepare ${name} as select * from again_t`);
+        await sql.query(`alter table again_t rename column ${column} to ${column}_`);
+        return c;
+      };
+      const settled = (p: Promise<unknown>) => Promise.race([p.then(() => "resolved", (e: { code?: string }) => e.code ?? "rejected"), new Promise((r) => setTimeout(() => r("never settled"), 2000))]);
+
+      test("EXECUTE stands, with no loop", async () => {
+        const c = await prepared("again_p1", "b");
+        assert.equal(await settled(c.query("execute again_p1")), "0A000");
+        await c.end();
+      });
+
+      test("a procedure that commits and then meets a refused plan writes once, and its error stands", async () => {
+        await sql.query(`create or replace procedure again_proc() language plpgsql as $$ begin insert into again_log default values; commit; execute 'execute again_p2'; end $$`);
+        const c = await prepared("again_p2", "a");
+        const before = await count(sql, "again_log");
+        assert.equal(await settled(c.query("call again_proc()")), "0A000");
+        assert.equal((await count(sql, "again_log")) - before, 1);
+        await c.end();
+      });
+
+      test("DO, after a comment, stands too", async () => {
+        const c = new Postgres(dbUrl, { max: 1 });
+        await c.query("prepare again_p3 as select * from again_t");
+        await sql.query("alter table again_t rename column a_ to a2");
+        const before = await count(sql, "again_log");
+        const text = `/* a /* nested */ comment */ do $$ begin insert into again_log default values; commit; execute 'execute again_p3'; end $$`;
+        assert.equal(await settled(c.query(text)), "0A000");
+        assert.equal((await count(sql, "again_log")) - before, 1);
+        await c.end();
+      });
+
+      test("a function that meets a refused plan inside a statement stands, by the error's context", async () => {
+        await sql.query("create sequence if not exists again_seq");
+        await sql.query(`create or replace function again_fn() returns int language plpgsql as $$ begin perform nextval('again_seq'); execute 'execute again_p4'; return 1; end $$`);
+        const c = new Postgres(dbUrl, { max: 1 });
+        await c.query("prepare again_p4 as select * from again_t");
+        await sql.query("alter table again_t rename column b_ to b2");
+        const last = async () => Number((await sql.query<{ n: string }>("select last_value::text as n from again_seq"))[0]!.n);
+        await sql.query("select nextval('again_seq')");
+        const before = await last();
+        assert.equal(await settled(c.query("select again_fn()")), "0A000");
+        assert.equal((await last()) - before, 1);
+        await c.end();
+      });
+    });
+
     test("a client of one connection cannot retry behind statements already sent, and fails once", async () => {
       await sql.query("drop table if exists hard_plan");
       await sql.query("create table hard_plan (a int)");

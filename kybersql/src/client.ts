@@ -60,6 +60,8 @@ type PgRows = unknown[][] & { columns?: { name: string; table: number; number: n
 export interface PgHandle {
   unsafe(text: string, args?: unknown[], options?: { prepare?: boolean; simple?: boolean }): PgQuery;
   typed(value: unknown, type: number): unknown;
+  /** The client's options, on the pool. */
+  readonly options?: { readonly max: number };
 }
 
 /** A postgres.js client: the pool, plus what kybersql calls on the pool alone. */
@@ -98,7 +100,7 @@ export function execute(h: PgHandle, text: boolean, statement: string, params: r
   }
   // postgres.js's query is a Promise subclass, which `await` would resolve through one more job: then() is one hop.
   const failed = signal ? cancelled(q, signal) : rethrow;
-  return q.then(text ? textResult : rawResult, named ? (e) => (renamed(q, e) ? execute(h, text, statement, params, shared, signal, named) : failed(e)) : failed);
+  return q.then(text ? textResult : rawResult, named ? (e) => (runsAgain(h, q, e, statement) ? (signal?.aborted ? Promise.reject(signal.reason) : execute(h, text, statement, params, shared, signal)) : failed(e)) : failed);
 }
 
 /**
@@ -108,14 +110,14 @@ export function execute(h: PgHandle, text: boolean, statement: string, params: r
  * the last wins. A column of a type the database created is its text, for the caller to decode.
  * Given `typed`, each column of that name is read by its decoder instead, and any other is its text.
  */
-export function executeRows<T>(h: PgHandle, statement: string, params: readonly (string | null)[], shared: boolean, done: (r: Rows) => T | PromiseLike<T>, typed?: Typed, signal?: AbortSignal): Promise<T> {
+export function executeRows<T>(h: PgHandle, statement: string, params: readonly (string | null)[], shared: boolean, done: (r: Rows) => T | PromiseLike<T>, typed?: Typed, signal?: AbortSignal, named = true): Promise<T> {
   const refusal = refuse(statement, shared);
   if (refusal) return Promise.reject(refusal);
   const args = new Array<unknown>(params.length);
   for (let i = 0; i < params.length; i++) args[i] = h.typed(params[i], UNKNOWN);
   let q: PgQuery;
   try {
-    q = readAs(h.unsafe(statement, args, NAMED), typed ? TYPED_ROWS : OBJECTS, typed);
+    q = readAs(h.unsafe(statement, args, named ? NAMED : UNNAMED), typed ? TYPED_ROWS : OBJECTS, typed);
   } catch (e) {
     return Promise.reject(translate(e));
   }
@@ -123,24 +125,37 @@ export function executeRows<T>(h: PgHandle, statement: string, params: readonly 
   const failed = signal ? cancelled(q, signal) : rethrow;
   return q.then(
     (r) => done(objectResult(r)),
-    (e) => (renamed(q, e) ? executeRows(h, statement, params, shared, done, typed, signal) : failed(e)),
+    named ? (e) => (runsAgain(h, q, e, statement) ? (signal?.aborted ? Promise.reject(signal.reason) : executeRows(h, statement, params, shared, done, typed, signal, false)) : failed(e)) : failed,
   );
 }
 
 /**
- * Whether a named statement failed because a column it returns was renamed, and can simply run
- * again. The server refuses the cached plan (0A000, at Bind, so the statement never ran), and
- * postgres.js describes it again to see whether it changed, comparing the columns' types alone: to
- * it nothing did, so it reports the error and keeps the entry, and the statement would fail like
- * this on that connection for as long as it lives. The entry is marked as postgres.js marks one it
- * knows is stale, so that the statement is prepared again. Where postgres.js could not retry (in a
- * transaction) it has marked the entry already, and the error stands. Pinned to postgres.js 4.0.0.
+ * Whether a named statement whose plan the server refused, on a connection outside a transaction,
+ * can run again, unnamed. The server refuses the cached plan (0A000, from RevalidateCachedQuery)
+ * before the statement executes, and postgres.js reports the error in the cases it does not retry:
+ * it describes the statement again and compares the columns' types alone, so a column renamed is no
+ * change to it; and every statement pipelined behind the first to fail finds the entry stale.
+ *
+ * It runs again once, unnamed, which no cached plan can refuse, so nothing with effects can run twice:
+ * - an error with a `where` came from a statement nested in the one sent, which may have run for a
+ *   while, committing in a procedure or calling out of the database, and stands;
+ * - a statement that begins CALL, DO or EXECUTE can run others of its own, and stands, whatever the error says;
+ * - in a transaction the error stands, since the server has aborted it.
+ *
+ * An entry postgres.js kept is marked as it marks one it knows is stale, so that the next run there
+ * prepares the statement again. One it left stale means it could not retry: a client of one
+ * connection, with statements behind this one whose order it keeps, and there the error stands.
+ * Pinned to postgres.js 4.0.0.
  */
-function renamed(q: PgQuery, e: unknown): boolean {
-  if ((e as { routine?: string }).routine !== "RevalidateCachedQuery") return false;
-  const { connection, wire } = q as unknown as { connection?: { prepared: Map<string, { state: string }> }; wire?: { statement: { name: string } } };
-  const entry = wire && connection?.prepared.get(wire.statement.name);
-  if (entry?.state !== "ready") return false;
+function runsAgain(h: PgHandle, q: PgQuery, e: unknown, statement: string): boolean {
+  const { routine, where } = e as { routine?: string; where?: string };
+  if (routine !== "RevalidateCachedQuery" || where) return false;
+  const { connection, wire } = q as unknown as { connection?: { status: string; prepared: Map<string, { state: string }> }; wire?: { statement: { name: string } } };
+  if (!connection || !wire || connection.status !== "I") return false;
+  const word = leadingWord(statement);
+  if (word === "call" || word === "do" || word === "execute") return false;
+  const entry = connection.prepared.get(wire.statement.name);
+  if (entry?.state !== "ready") return (h.options?.max ?? 1) > 1;
   entry.state = "stale";
   return true;
 }
@@ -419,6 +434,46 @@ function rawResult(r: PgRows): Result {
     rows[i] = out;
   }
   return { fields: fields(r), rows, command: r.command, count: r.count };
+}
+
+/**
+ * A statement's first word, lowercased, past what the server skips to find it: whitespace, empty
+ * statements, line comments and block comments, which nest.
+ */
+export function leadingWord(text: string): string {
+  const n = text.length;
+  let i = 0;
+  while (i < n) {
+    const c = text.charCodeAt(i);
+    if (c === 32 || (c >= 9 && c <= 13) || c === 59) i++;
+    else if (c === 45 && text.charCodeAt(i + 1) === 45) {
+      i = text.indexOf("\n", i);
+      if (i < 0) return "";
+    } else if (c === 47 && text.charCodeAt(i + 1) === 42) i = pastComment(text, i);
+    else break;
+  }
+  let j = i;
+  while (j < n) {
+    const c = text.charCodeAt(j) | 32;
+    if (c < 97 || c > 122) break;
+    j++;
+  }
+  return text.slice(i, j).toLowerCase();
+}
+
+/** Past the block comment that starts at `i`, those inside it included. */
+function pastComment(text: string, i: number): number {
+  let depth = 0;
+  while (i < text.length) {
+    if (text.startsWith("/*", i)) {
+      depth++;
+      i += 2;
+    } else if (text.startsWith("*/", i)) {
+      i += 2;
+      if (--depth === 0) return i;
+    } else i++;
+  }
+  return i;
 }
 
 /** Statements whose first word asks for a closer look: COPY, BEGIN, START. */
