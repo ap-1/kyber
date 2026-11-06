@@ -97,7 +97,7 @@ Results and requests travel through shared memory, never a table (`extension/src
 | A first result | Waits for room rather than evicting anyone, and does not hold back the position others wait for. A client subscribing to more than a channel holds gets its results as fast as it reads them |
 | A result larger than a channel's share | Arrives alone, when its channel has nothing else queued; with `kyber.max_result_bytes` at its 8 MB default, no result is that large |
 | A result larger than the area | Refused: the live query ends with the sizes in its `LiveError` |
-| The area is full | Any body but a first result evicts the channel holding the most. A full shared memory device (Docker's `/dev/shm` is 64 MB unless told otherwise) counts as a full area |
+| The area is full | Any body but a first result evicts the channel silent longest, past 5 seconds, else the one holding the most. So does an area with room in bytes and no piece that fits: one small body keeps a superblock of 64 kB, so a client that stopped reading can leave a fragmented area refusing with most of it free, which only its eviction, or its lease lapsing, gives back. A full shared memory device (Docker's `/dev/shm` is 64 MB unless told otherwise) counts as a full area |
 | `kyber.server()` | `undelivered_bytes` and `evictions`, for watching it |
 
 A body's text is stored once for every subscription it goes to with the same delivery number, so a large result going to many new subscribers of one query costs one copy, though it counts in full against each channel's share.

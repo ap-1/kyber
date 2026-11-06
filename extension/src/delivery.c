@@ -19,7 +19,7 @@
  * waits for room rather than evicting, since it is what a client that subscribes to a lot at once
  * receives while it is reading as fast as it can: dropping it would have it subscribe again forever.
  * When the area itself is full, a first result waits for it too, and any other body evicts the
- * channel holding the most, whichever it is. A channel with nothing queued takes one body of any
+ * channel silent longest, else the one holding the most. A channel with nothing queued takes one body of any
  * size that fits in the area, so a result larger than a channel's budget still arrives; one larger
  * than the area is refused with the reason.
  *
@@ -51,6 +51,9 @@
 
 #define KYBER_MAX_CHANNELS 4096
 #define CHANNEL_BUCKETS 8192
+
+/* How long since it last called kyber.next(), which comes back within seconds even with nothing to read, a channel counts as having stopped reading: a client waiting in it renews its lease each second. */
+#define SILENT_SECONDS 5
 
 /* The most one kyber.next() copies out beyond its first body: what the worker may wait on, and what a client holds per call. */
 #define READ_BYTES (8 * 1024 * 1024)
@@ -380,11 +383,15 @@ evict_channel(KyberChannel *c)
 			(errmsg("kyber: a live query client fell behind by %zu bytes, past what kyber.delivery_memory allows; it will subscribe again", bytes)));
 }
 
-/* The channel holding the most, or NULL when none holds anything. */
+/*
+ * The channel to evict for room, or NULL when none holds anything: the one silent longest, past SILENT_SECONDS, else the one holding the most. A silent channel may hold little and still be what stops a body fitting: one small body keeps a whole superblock of the area's, so a client that stopped reading can leave no room with most of the area free, and the clients evicted for it were reading.
+ */
 static KyberChannel *
-fullest_channel(void)
+channel_to_evict(void)
 {
-	KyberChannel *best = NULL;
+	TimestampTz silent_since = TimestampTzPlusMilliseconds(GetCurrentTimestamp(), -SILENT_SECONDS * 1000);
+	KyberChannel *fullest = NULL;
+	KyberChannel *silent = NULL;
 	Size		most = 0;
 	int			i;
 
@@ -393,21 +400,22 @@ fullest_channel(void)
 	{
 		KyberChannel *c = &table->channels[i];
 
-		if (!OidIsValid(c->key.dboid))
+		if (!OidIsValid(c->key.dboid) || c->bytes == 0)
 			continue;
 		if (c->bytes > most)
 		{
-			best = c;
+			fullest = c;
 			most = c->bytes;
 		}
+		if (c->seen < silent_since && (silent == NULL || c->seen < silent->seen))
+			silent = c;
 	}
 	LWLockRelease(&table->channels_lock);
-	return best;
+	return silent ? silent : fullest;
 }
 
 /*
- * Memory from the area, the fullest channels evicted until it fits: a client that holds the most
- * unread is the one that lags. Invalid when nothing is left to evict.
+ * Memory from the area, channels evicted until it fits (channel_to_evict). Invalid when nothing is left to evict.
  */
 dsa_pointer
 kyber_delivery_allocate(Size size)
@@ -422,7 +430,7 @@ kyber_delivery_allocate(Size size)
 
 		if (DsaPointerIsValid(p))
 			return p;
-		victim = fullest_channel();
+		victim = channel_to_evict();
 		if (victim == NULL)
 			return InvalidDsaPointer;
 		evict_channel(victim);

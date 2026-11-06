@@ -104,6 +104,65 @@ describe("delivery in shared memory", { skip }, () => {
     await healthy.close();
   });
 
+  test("the area full, a channel that stopped reading gives way before those that are reading, though it holds the least", { timeout: 180_000 }, async () => {
+    await admin.query("alter system set kyber.delivery_memory = '8MB'");
+    await admin.query("select pg_reload_conf()");
+    // The worker takes the setting at its next pass.
+    await sql.query("update things set body = body where id = 200");
+    await sleep(500);
+    const reading: { channel: string; epoch: number; after: string; row: number }[] = [];
+    const ids: string[] = [];
+    let touching = true;
+    let toucher: Promise<void> | undefined;
+    try {
+      const make = async (channel: string, row: number) => {
+        const { id, epoch } = await subscribe(channel, `select id, body from things where id = ${row}`);
+        ids.push(id);
+        const rows = await first(channel, epoch);
+        return { channel, epoch, after: rows.at(-1)!.seq, row };
+      };
+      for (let i = 0; i < 4; i++) reading.push(await make(String(7700000200n + BigInt(i)), 201 + i));
+      const silent = await make("7700000210", 210);
+      const late = await make("7700000211", 211);
+      // The reading ones keep calling, and acknowledge nothing.
+      toucher = (async () => {
+        while (touching) {
+          for (const r of reading) assert.ok(!(await next(r.channel, r.after, 1, r.epoch)).some((b) => b.sub === "0"), "a reading channel was evicted");
+          await sleep(200);
+        }
+      })();
+      // A body at a time, each waited for, since commits a batch finds together make one: the four up to most of their 2 MB shares, the silent one a tenth of that.
+      const one = async (row: number, i: number) => {
+        const held = (await server()).undelivered_bytes;
+        await rewrite(row, i);
+        const until = Date.now() + 30_000;
+        while ((await server()).undelivered_bytes === held && Date.now() < until) await sleep(5);
+      };
+      for (let i = 0; i < 3; i++) await one(silent.row, i);
+      for (const r of reading) for (let i = 0; i < 19; i++) await one(r.row, i);
+      await sleep(5500);
+      const before = await server();
+      // Past the limit with this one, by less than the silent channel holds: a channel with nothing queued takes it whatever its size.
+      const over = 8 * 1024 * 1024 - before.undelivered_bytes + 50_000;
+      await sql.query("update things set body = repeat('L', $2) where id = $1", [late.row, over]);
+      const deadline = Date.now() + 60_000;
+      while ((await server()).evictions === before.evictions && Date.now() < deadline) await sleep(50);
+      assert.equal((await server()).evictions, before.evictions + 1, "the silent channel alone");
+      assert.deepEqual((await next(silent.channel, silent.after, 10, silent.epoch)).map((b) => JSON.parse(b.body)), [{ expired: true, epoch: silent.epoch }]);
+      touching = false;
+      await toucher;
+      assert.ok((await next(late.channel, late.after, 100, late.epoch)).some((b) => b.body.length >= over), "the body it made room for arrived");
+    } finally {
+      touching = false;
+      await toucher?.catch(() => {});
+      for (const id of ids) await sql.query("select kyber.unsubscribe($1)", [id]);
+      await admin.query("alter system reset kyber.delivery_memory");
+      await admin.query("select pg_reload_conf()");
+      await sql.query("update things set body = body where id = 200");
+      await sleep(500);
+    }
+  });
+
   test("a client told it lagged subscribes again and catches up, with a result Postgres returned", { timeout: 120_000 }, async () => {
     const live = await sql.watch<{ id: number; body: string }>("select id, body from things where id = 3", []);
     const reader = new Reader(live);
@@ -113,10 +172,9 @@ describe("delivery in shared memory", { skip }, () => {
     const paused = new Promise<void>((r) => (resume = r));
     faults.listen = () => paused;
     try {
-      // Its listener may be waiting in kyber.next: that call returns with a first edit, and the next waits here.
-      for (let i = 0; i < 200; i++) await rewrite(3, i);
+      // Its listener may be waiting in kyber.next: that call returns with a first edit, and the next waits here. Until it lags: commits a batch finds together make one body, so no number of writes is enough for certain.
       const deadline = Date.now() + 60_000;
-      while ((await server()).evictions === before.evictions && Date.now() < deadline) await sleep(50);
+      for (let i = 0; (await server()).evictions === before.evictions && Date.now() < deadline; i++) await rewrite(3, i);
       assert.ok((await server()).evictions > before.evictions, "the channel that stopped reading lost its lease");
     } finally {
       resume();
