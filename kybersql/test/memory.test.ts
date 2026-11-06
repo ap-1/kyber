@@ -200,6 +200,9 @@ describe("what a client lets go of", { skip }, () => {
     await sql.query("create table mem_gone (id int primary key, x int not null, pad text not null)");
     await sql.query("insert into mem_gone select g, 1, repeat('p', 100) from generate_series(1, 20) g");
   });
+  afterEach(() => {
+    faults.readerMaxBytes = undefined;
+  });
   after(async () => {
     await sql.query("drop table if exists mem_gone");
     await sql.end();
@@ -235,6 +238,36 @@ describe("what a client lets go of", { skip }, () => {
     assert.deepEqual(next.data, [{ x: 2 }]);
     await sql.query("update mem_gone set x = 1 where id = 1");
     await next.close();
+  });
+
+  test("a reader that stops reading ends past its limit, and the live query goes on; one that keeps up never does", async () => {
+    const live = await sql.watch<{ id: number; x: number }>("select id, x from mem_gone where id <= 5 order by id", [], { key: (r) => r.id });
+    faults.readerMaxBytes = 64 * 1024;
+    const events = live[Symbol.asyncIterator]();
+    const batches = live.batches()[Symbol.asyncIterator]();
+    let read = 0;
+    const steady = (async () => {
+      for await (const _ of live) read++;
+    })();
+    // A delivery each, so that each is a batch; past the limit for both by the end.
+    const writes = 90;
+    for (let i = 1; i <= writes; i++) {
+      await sql.query("update mem_gone set x = $1 where id = 2", [i + 1]);
+      await live.sync({ timeout: 60_000 });
+    }
+    assert.equal(live.status, "live");
+    assert.deepEqual(live.data[1], { id: 2, x: writes + 1 });
+    assert.equal(read, writes, "the reader that kept up saw every change");
+    await assert.rejects(events.next(), /fell behind/);
+    assert.deepEqual(await events.next(), { done: true, value: undefined });
+    await assert.rejects(batches.next(), /fell behind/);
+    // A new reader takes it from there.
+    const again = live[Symbol.asyncIterator]();
+    await sql.query("update mem_gone set x = 1 where id = 2");
+    assert.equal(((await again.next()).value as { row: { x: number } }).row.x, 1);
+    await again.return!();
+    await live.close();
+    await steady;
   });
 });
 

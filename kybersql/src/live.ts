@@ -166,9 +166,20 @@ function deepFreeze<T>(value: T): T {
 
 // ---------------------------------------------------------------------------------------------
 
+/**
+ * The most a reader that does not keep up may hold in unread changes, by estimate. Past it, that reader ends with an error, which it meets at its next read, and everything queued for it goes: nothing else would bound a loop stuck on an await, or an iterator asked for and never read, and a whole result queued per delivery would end the process in a few thousand of them. The live query goes on, `data` with it.
+ */
+const READER_MAX_BYTES = 256 * 1024 * 1024;
+/** What an event holds beyond its rows' text, and a row of a batch's whole result beyond its own: measured by bench/leak-soak.ts. */
+const EVENT_BYTES = 1024;
+const ROW_BYTES = 64;
+
 interface Consumer {
   mode: "events" | "batches";
   queue: unknown[];
+  /** What each thing queued holds, by estimate, and all of it. */
+  costs: number[];
+  held: number;
   wake: (() => void) | undefined;
   error: unknown;
   done: boolean;
@@ -290,7 +301,7 @@ class LiveHandle<T> implements LiveQuery<T> {
   }
 
   #iterate(mode: Consumer["mode"]): AsyncIterator<any> {
-    const consumer: Consumer = { mode, queue: [], wake: undefined, error: this.#error, done: this.#closed && this.#error === undefined };
+    const consumer: Consumer = { mode, queue: [], costs: [], held: 0, wake: undefined, error: this.#error, done: this.#closed && this.#error === undefined };
     if (!this.#closed) this.#consumers.add(consumer);
     const finish = async () => {
       consumer.done = true;
@@ -300,7 +311,10 @@ class LiveHandle<T> implements LiveQuery<T> {
     return {
       next: async () => {
         for (;;) {
-          if (consumer.queue.length) return { done: false, value: consumer.queue.shift() };
+          if (consumer.queue.length) {
+            consumer.held -= consumer.costs.shift()!;
+            return { done: false, value: consumer.queue.shift() };
+          }
           if (consumer.error !== undefined) {
             const e = consumer.error;
             consumer.error = undefined;
@@ -341,14 +355,10 @@ class LiveHandle<T> implements LiveQuery<T> {
     this.#settle = undefined;
   }
 
-  /** Called by the subscription with each delivery of changes. */
-  deliver(batch: LiveBatch<T>): void {
+  /** Called by the subscription with each delivery of changes, and its rows' text. */
+  deliver(batch: LiveBatch<T>, texts: readonly string[]): void {
     this.#apply(batch);
-    for (const c of this.#consumers) {
-      if (c.mode === "batches") c.queue.push(batch);
-      else c.queue.push(...batch.events);
-      c.wake?.();
-    }
+    if (this.#consumers.size > 0) this.#enqueue(batch, texts);
     if (batch.events.length === 0) return;
     const o = this.#options as WatchHandlers<unknown[]> & WatchHandlers<{}>;
     for (const e of batch.events as { kind: string }[]) {
@@ -356,6 +366,35 @@ class LiveHandle<T> implements LiveQuery<T> {
       if (handler) call(handler as (e: unknown) => void, e);
     }
     if (o.onValue) call(o.onValue as (v: unknown) => void, batch.value);
+  }
+
+  /** Queues a delivery for each reader, and ends one that holds too much. */
+  #enqueue(batch: LiveBatch<T>, texts: readonly string[]): void {
+    let text = 0;
+    for (const t of texts) text += t.length;
+    const eachEvent = EVENT_BYTES + (texts.length > 0 ? (2 * text) / texts.length : 0);
+    const whole = EVENT_BYTES + text + ROW_BYTES * texts.length;
+    const limit = faults.readerMaxBytes ?? READER_MAX_BYTES;
+    for (const c of this.#consumers) {
+      if (c.mode === "batches") {
+        c.queue.push(batch);
+        c.costs.push(whole);
+        c.held += whole;
+      } else
+        for (const e of batch.events) {
+          c.queue.push(e);
+          c.costs.push(eachEvent);
+          c.held += eachEvent;
+        }
+      if (c.held > limit) {
+        c.queue = [];
+        c.costs = [];
+        c.held = 0;
+        c.error = new LiveError(`This reader of the live query fell behind by more than ${Math.round(limit / (1024 * 1024))} MB of changes it had not read, so it ended and they were dropped. The live query goes on: its data is current, and a new loop reads the changes from there.`);
+        this.#consumers.delete(c);
+      }
+      c.wake?.();
+    }
   }
 
   /** `data` brought up to date by a batch's events, in order; a list is changed in place. */
@@ -694,7 +733,7 @@ export class LiveManager {
       events.push({ kind: "changed", value, previous: prev!.value, txids } as LiveEvent<T>);
     }
     if (events.length === 0 && !resynced) return;
-    sub.query.deliver({ events, value, txids, resynced });
+    sub.query.deliver({ events, value, txids, resynced }, sigs);
   }
 
   async end(): Promise<void> {
@@ -728,6 +767,8 @@ export const faults: {
   body?: ((sub: number, body: Record<string, unknown>) => Record<string, unknown> | null) | undefined;
   /** Awaited before the listener's each kyber.next: a client that stops reading. */
   listen?: (() => Promise<void>) | undefined;
+  /** In place of READER_MAX_BYTES. */
+  readerMaxBytes?: number | undefined;
 } = {};
 
 /**
