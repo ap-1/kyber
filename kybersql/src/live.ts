@@ -635,6 +635,8 @@ export class LiveManager {
     this.#subs.delete(sub.id);
     sub.query.fail(e);
     void this.#server?.unsubscribe(sub);
+    // A handle that failed need never be closed: nothing else would let go of the listener's connection.
+    if (this.#subs.size === 0) void this.#server?.stop();
   }
 
   #deliver<T>(sub: Subscription<T>, run: Run, txids: string[], resynced: boolean): void {

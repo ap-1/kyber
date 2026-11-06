@@ -193,6 +193,7 @@ describe("what a client lets go of", { skip }, () => {
     await sleep(10);
     return refs.filter((r) => r.deref() !== undefined).length;
   };
+  const listeners = async () => (await sql.query<{ n: number }>("select count(*)::int as n from pg_stat_activity where application_name = 'kybersql live' and datname = current_database()"))[0]!.n;
 
   before(async () => {
     await sql.query("drop table if exists mem_gone");
@@ -216,6 +217,24 @@ describe("what a client lets go of", { skip }, () => {
     const refs = await fail();
     await sql.query("update mem_gone set x = 1 where id = 20");
     assert.equal(await collected(refs), 0, "what a failed live query held is still held");
+  });
+
+  test("a client whose last live query failed lets go of the listener's connection, with no close", async () => {
+    const before = await listeners();
+    const live = await sql.watch("select 1 / x as v from mem_gone where id = 1", []);
+    assert.equal(await listeners(), before + 1);
+    await sql.query("update mem_gone set x = 0 where id = 1");
+    await assert.rejects(live.sync({ timeout: 60_000 }), /division by zero/);
+    await sql.query("update mem_gone set x = 1 where id = 1");
+    for (let i = 0; i < 200 && (await listeners()) > before; i++) await sleep(25);
+    assert.equal(await listeners(), before);
+    // And a live query after it starts the listener again.
+    const next = await sql.watch<{ x: number }>("select x from mem_gone where id = 1", []);
+    await sql.query("update mem_gone set x = 2 where id = 1");
+    await next.sync({ timeout: 60_000 });
+    assert.deepEqual(next.data, [{ x: 2 }]);
+    await sql.query("update mem_gone set x = 1 where id = 1");
+    await next.close();
   });
 });
 
