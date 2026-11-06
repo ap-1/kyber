@@ -775,6 +775,59 @@ describe("the delta path", { skip }, () => {
     }
   });
 
+  test("a slow target on the path is held to the limits of a run, and holds no other query up", async () => {
+    const t = await table();
+    await sql.query(`create table ${t}_other (id int primary key, n int not null)`);
+    await sql.query(`insert into ${t}_other values (1, 0)`);
+    const expr = `length(regexp_replace(title, '^(a+)\\1(a+)\\2(a+)\\3(a+)\\4b$', 'z'))`;
+    const text = `select id, ${expr} as n from ${t} where owner = 36 order by id`;
+    const slow = await sql.watch<{ id: number; n: number }>(text, [], { key: (r) => r.id, as: { settings: { statement_timeout: "200" } } });
+    const reader = new Reader(slow);
+    await reader.next();
+    await same(slow, text, [], () => sql.query(`update ${t} set n = 1 where id = 36`), delta, "while it is cheap");
+    const other = await sql.watch<{ id: number; n: number }>(`select id, n from ${t}_other where id = 1`);
+    const started = Date.now();
+    await sql.query(`update ${t} set title = repeat('a', 341) || 'b' where id = 36`);
+    await sleep(50);
+    await sql.query(`update ${t}_other set n = 1`);
+    await other.sync({ timeout: 30_000 });
+    assert.equal(other.data[0]!.n, 1);
+    // Twice the limit at most: the delta's turn, and the run that follows it, a grace on a machine this may share.
+    assert.ok(Date.now() - started < 5000, `another query waited ${Date.now() - started} ms`);
+    await assert.rejects(async () => {
+      for (;;) await reader.next(10_000);
+    }, (e) => e instanceof LiveError && /ran past statement_timeout/.test(e.message));
+    await other.close();
+  });
+
+  test("a target that fails on one query's row ends that query, and the others on its statement apply their changes", async () => {
+    const t = await table();
+    const text = `select id, 100 / (n - 7) as x from ${t} where owner = $1 order by id`;
+    const lives = await Promise.all([37, 38, 39].map((o) => sql.watch<{ id: number; x: number }>(text, [o], { key: (r) => r.id })));
+    const readers = lives.map((l) => new Reader(l));
+    for (const r of readers) await r.next();
+    await Promise.all(lives.map((l) => l.sync()));
+    // Warm, so that each of them has taken a change since the setup's invalidations.
+    await sql.query(`update ${t} set n = 1 where id in (37, 38, 39)`);
+    await Promise.all(lives.map((l) => l.sync()));
+    const a = await server();
+    await sql.transaction(async (tx) => {
+      await tx.query(`update ${t} set n = 2 where id = 37`);
+      await tx.query(`update ${t} set n = 7 where id = 38`);
+      await tx.query(`update ${t} set n = 3 where id = 39`);
+    });
+    await assert.rejects(async () => {
+      for (;;) await readers[1]!.next(10_000);
+    }, (e) => e instanceof LiveError && /division by zero/.test(e.message));
+    await lives[0]!.sync();
+    await lives[2]!.sync();
+    const b = await server();
+    if (b.delta_revalidations === a.delta_revalidations) assert.deepEqual([b.reruns - a.reruns, b.deltas - a.deltas], [1, 2], "the one that failed ran, alone");
+    assert.deepEqual(lives[0]!.data, await sql.query(text, [37]));
+    assert.deepEqual(lives[2]!.data, await sql.query(text, [39]));
+    await Promise.all([lives[0]!.close(), lives[2]!.close()]);
+  });
+
   test("a query that took changes is held against a run, which finds nothing, and no client hears of it", async () => {
     const t = await table();
     const text = `select id, title, n from ${t} where owner = 26 order by id`;
@@ -783,9 +836,12 @@ describe("the delta path", { skip }, () => {
     await reader.next();
     await live.sync();
     const a = await server();
-    await sql.query(`update ${t} set n = n + 1 where id = 26`);
-    await live.sync();
-    assert.equal(reader.drain().length, 1);
+    // A delta queues the check: a write an invalidation from elsewhere sent to a run does not, so it writes until one took.
+    for (let i = 0; i < 5 && (await server()).deltas === a.deltas; i++) {
+      await sql.query(`update ${t} set n = n + 1 where id = 26`);
+      await live.sync();
+    }
+    assert.ok(reader.drain().length >= 1);
     const deadline = Date.now() + 10_000;
     let b = await server();
     while (b.delta_checks === a.delta_checks && Date.now() < deadline) {
@@ -793,8 +849,10 @@ describe("the delta path", { skip }, () => {
       b = await server();
     }
     assert.ok(b.delta_checks > a.delta_checks, "it was checked");
+    const ran = await server();
+    await sleep(300);
+    assert.equal((await server()).reruns, ran.reruns, "a check is no rerun");
     assert.equal(b.delta_mismatches, a.delta_mismatches);
-    if (b.delta_revalidations === a.delta_revalidations) assert.equal(b.reruns, a.reruns, "a check is no rerun");
     await reader.none(100);
     assert.equal(live.repairs, 0);
     // A query that took no change since is not checked again.

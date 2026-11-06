@@ -4814,7 +4814,9 @@ fail_query(LiveQuery *q, const char *message, int code)
  * Applying is two steps around the subtransaction: a query's rows are worked out inside it, as its
  * role and with its settings, where any failure leaves its result as it was and sends it to a run;
  * and outside it the new result is installed and delivered. The first is done for every query of
- * one kept plan at once, since they share a role, settings and compiled expressions.
+ * one kept plan at once, since they share a role, settings and compiled expressions, under one rerun
+ * limit: what it may cost the worker is what one run may. A limit reached sends the query it reached
+ * to a run, whose own limit says whether that query is what is slow; the rest take their turns.
  */
 
 /* More changes than these on one query before its turn cost more to apply than one run. */
@@ -4921,6 +4923,9 @@ delta_compute(LiveQuery *q, DeltaEval *ev, Snapshot snap)
 	INSTR_TIME_SET_CURRENT(ended);
 	INSTR_TIME_SUBTRACT(ended, started);
 	each = INSTR_TIME_GET_MICROSEC(ended) / list_length(visible);
+	/* What reads as no cost is not worth the clock; what does cost counts toward kyber.rerun_max_share as a run's would. */
+	if (INSTR_TIME_GET_MILLISEC(ended) >= 1)
+		charge_rerun(q, INSTR_TIME_GET_MILLISEC(ended));
 	/* It falls at once and rises slowly: a process descheduled mid-change says nothing of the change. */
 	q->delta->change_cost = q->delta->change_cost > 0 && each > q->delta->change_cost ? 0.9 * q->delta->change_cost + 0.1 * each : each;
 }
@@ -4928,8 +4933,8 @@ delta_compute(LiveQuery *q, DeltaEval *ev, Snapshot snap)
 /*
  * Works out the next state of every query of one kept plan this batch can apply changes to, in one
  * subtransaction, as their role and with their settings. It is read-only: nothing it calls may
- * write, as in a run. On any failure, the query it was on and those after it run instead, and the
- * query's own run says what is wrong.
+ * write, as in a run. On any failure, the query it was on runs instead, whose own run says what is
+ * wrong, and those after it are left for the next query's turn to work out.
  */
 static void
 delta_prepare(KeptPlan *k, Snapshot snap, MemoryContext batch)
@@ -4939,6 +4944,7 @@ delta_prepare(KeptPlan *k, Snapshot snap, MemoryContext batch)
 	List	   *members = k->delta_batch;
 	LiveQuery  *any = linitial(members);
 	bool		was_read_only = XactReadOnly;
+	volatile int working = 0;
 
 	k->delta_batch = NIL;
 	BeginInternalSubTransaction(NULL);
@@ -4954,15 +4960,19 @@ delta_prepare(KeptPlan *k, Snapshot snap, MemoryContext batch)
 		GetUserIdAndSecContext(&save_user, &save_sec);
 		SetUserIdAndSecContext(any->role, save_sec | SECURITY_LOCAL_USERID_CHANGE);
 		apply_settings(any);
+		arm_rerun_limits(any);
 		ev = kyber_delta_eval_begin(k->delta, any->nptypes, any->ptypes);
 		foreach(lc, members)
 		{
 			LiveQuery  *q = lfirst(lc);
 
+			working = foreach_current_index(lc);
+			rerun_query = q;
 			if (delta_usable(q))
 				delta_compute(q, ev, snap);
 		}
 		kyber_delta_eval_end(ev);
+		disarm_rerun_limits();
 		SetUserIdAndSecContext(save_user, save_sec);
 		XactReadOnly = was_read_only;
 		RollbackAndReleaseCurrentSubTransaction();
@@ -4971,20 +4981,20 @@ delta_prepare(KeptPlan *k, Snapshot snap, MemoryContext batch)
 	}
 	PG_CATCH();
 	{
-		ListCell   *lc;
-
+		hold_cancel();
 		XactReadOnly = was_read_only;
 		MemoryContextSwitchTo(batch);
 		FlushErrorState();
+		disarm_rerun_limits();
 		RollbackAndReleaseCurrentSubTransaction();
 		MemoryContextSwitchTo(old);
 		CurrentResourceOwner = owner;
-		foreach(lc, members)
+		((LiveQuery *) list_nth(members, working))->delta->rerun = true;
 		{
-			DeltaQuery *d = ((LiveQuery *) lfirst(lc))->delta;
+			MemoryContext cxt = MemoryContextSwitchTo(batch);
 
-			if (d->outcome == NULL)
-				d->rerun = true;
+			k->delta_batch = list_copy_tail(members, working + 1);
+			MemoryContextSwitchTo(cxt);
 		}
 	}
 	PG_END_TRY();

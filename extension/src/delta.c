@@ -47,6 +47,7 @@
 #include "catalog/pg_proc.h"
 #include "catalog/pg_type.h"
 #include "executor/executor.h"
+#include "miscadmin.h"
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
 #include "nodes/parsenodes.h"
@@ -1242,6 +1243,8 @@ kyber_delta_apply(DeltaEval *ev, int nparams, char **params, List *changes, Delt
 		KyberRowHash fromkeyed = {0, 0};
 		int			s;
 
+		/* A limit set on the turn takes effect between changes as well as within what they call. */
+		CHECK_FOR_INTERRUPTS();
 		ResetExprContext(ev->econtext);
 		if (c->oldt)
 		{
