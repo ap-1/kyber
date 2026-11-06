@@ -102,6 +102,35 @@ describe("kyber's precision", { skip }, () => {
     await live.close();
   });
 
+  test("a VACUUM's message, taken in while another transaction replays, reaches no query", async () => {
+    const live = await sql.watch<{ id: number }>(`select id from px_full where k = 11 order by id`, [], { key: (r) => r.id });
+    const reader = new Reader(live);
+    await reader.next();
+    const runs = await settled(live);
+    const end = Date.now() + 3000;
+    let vacuums = 0;
+    await Promise.all([
+      // Goes out through the queue of messages, in no transaction's record.
+      (async () => {
+        while (Date.now() < end) {
+          await sql.query(`insert into px_full select g, 100000 + g, 'v' from generate_series(100000, 100500 + ${vacuums % 7}) g`);
+          await sql.query(`delete from px_full where id >= 100000`);
+          await sql.query(`vacuum px_full`);
+          vacuums++;
+        }
+      })(),
+      // A replay that reads the catalogs takes that queue in as it goes.
+      (async () => {
+        while (Date.now() < end) {
+          await sql.query(`create table px_other (id int primary key, a text, b text)`);
+          await sql.query(`drop table px_other`);
+        }
+      })(),
+    ]);
+    assert.equal(await settled(live), runs, "another session's message ran the query again");
+    await live.close();
+  });
+
   test("REPLICA IDENTITY FULL: old rows are whole, and leaving the range is seen from them", async () => {
     const live = await sql.watch<{ id: number }>(`select id from px_full where k = 7 order by id`, [], { key: (r) => r.id });
     const reader = new Reader(live);

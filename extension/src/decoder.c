@@ -26,7 +26,7 @@
  * row where the table logs whole old rows, satisfies every term of one of the table's ranges; or
  * when the key of the row it updated or deleted is one the scans returned. DDL on a relation a
  * query depends on (a partition attached, a column retyped, a view replaced) reaches it through
- * the relation's cache invalidation, which decoding runs as it replays the DDL's transaction.
+ * the relation's cache invalidation, among the messages the DDL's transaction logged.
  *
  * Nothing registered can make the plugin fail, which would end the stream for every subscription:
  * a malformed read set watches everything, a value of a type the column no longer has is a match.
@@ -74,8 +74,6 @@
 /* Recent commits kept, and the tables kept for each before it counts as writing every table. */
 #define RECENT 16384
 #define RECENT_RELS 6
-/* Invalidated relations held before they count as all of them. */
-#define MAX_INVALIDATED 1024
 
 typedef struct DTerm
 {
@@ -265,6 +263,7 @@ typedef struct OpenTxn
 	dlist_head	hits;			/* OpenHits */
 	int			nrels;
 	Oid			rels[RECENT_RELS];
+	uint32		invalidations_read;	/* how many of its logged messages a block has read */
 } OpenTxn;
 
 typedef struct State
@@ -278,7 +277,6 @@ typedef struct State
 	HTAB	   *by_key;			/* Bucket by KeyKey */
 	uint64		stamp;			/* counts the changes, so a read set is checked once per change */
 	uint64		checks;			/* the read sets changes were checked against one by one */
-	bool		replaying;		/* between a transaction's begin and commit callbacks */
 	ReorderBufferTXN *txn;		/* the transaction being replayed */
 	StringInfo	new_key;		/* a change's new row's key, for a read set on the delta path */
 	dlist_head	all;			/* read sets that watch everything */
@@ -292,9 +290,6 @@ typedef struct State
 	Recent	   *recent;
 	int			recent_next;
 	int			recent_count;
-	/* relations whose cache was invalidated since the last commit */
-	List	   *invalidated;
-	bool		invalidated_all;
 	/* streamed transactions still open; between stream_start and stream_stop, `streaming` and its entry */
 	HTAB	   *open;			/* OpenTxn by xid */
 	HTAB	   *open_hits;		/* OpenHits by xid */
@@ -304,8 +299,6 @@ typedef struct State
 } State;
 
 /* The plugin's state in this process, for the relcache callback, which takes no argument of it. */
-static State *current = NULL;
-static bool callback_registered = false;
 
 /*
  * A value's binary form, as its type's send function writes it, for the types whose equal values
@@ -1695,88 +1688,77 @@ note_written(State *st, Oid relid)
 		st->rels[st->nrels++] = relid;
 }
 
-/* The subscriptions that depend on relations whose cache was invalidated are reached. */
-static void
-apply_invalidations(State *st)
+static int
+compare_oids(const void *a, const void *b)
 {
-	ListCell   *lc;
+	Oid			x = *(const Oid *) a;
+	Oid			y = *(const Oid *) b;
 
-	if (st->invalidated_all)
-	{
-		HASH_SEQ_STATUS seq;
-		SubEntry   *e;
-
-		if (st->streaming)
-			st->nrels = -1;
-		hash_seq_init(&seq, st->subs);
-		while ((e = hash_seq_search(&seq)) != NULL)
-			hit(st, e->sub);
-	}
-	else
-		foreach(lc, st->invalidated)
-		{
-			Oid			relid = lfirst_oid(lc);
-			ByRel	   *br = hash_search(st->byrel, &relid, HASH_FIND, NULL);
-			dlist_iter	iter;
-
-			/* A read set registered before the commit of a transaction still open has to hear of its DDL too. */
-			if (st->streaming)
-				note_written(st, relid);
-			if (br == NULL)
-				continue;
-			dlist_foreach(iter, &br->watchers)
-				hit(st, dlist_container(Watcher, node, iter.cur)->sub);
-		}
-	list_free(st->invalidated);
-	st->invalidated = NIL;
-	st->invalidated_all = false;
-}
-
-static void
-relcache_callback(Datum arg, Oid relid)
-{
-	MemoryContext old;
-
-	/*
-	 * Only the invalidations a transaction's replay executes, under its historic snapshot: its
-	 * DDL, logged command by command. Decoding runs them again after the commit callback, and runs
-	 * others there (a statistics update's, which changes no result), and the ones this process
-	 * accepts from other sessions say nothing about the WAL; counted, they would reach the queries
-	 * at whatever transaction came next.
-	 */
-	if (current == NULL || !HistoricSnapshotActive() || !current->replaying)
-		return;
-	if (!OidIsValid(relid) || list_length(current->invalidated) >= MAX_INVALIDATED)
-	{
-		current->invalidated_all = true;
-		return;
-	}
-	old = MemoryContextSwitchTo(current->cxt);
-	current->invalidated = list_append_unique_oid(current->invalidated, relid);
-	MemoryContextSwitchTo(old);
+	return x < y ? -1 : x > y;
 }
 
 /*
- * The plugin's state goes with its memory: decoding through SQL that ends in an error frees the
- * context without the shutdown callback, and the relcache callback outlives it, in the same session.
+ * The subscriptions that depend on a relation this transaction's DDL invalidated are reached, by the
+ * messages the transaction logged, from `from` on, all of them in its own record of them. Never by
+ * what this process's relcache callback sees: decoding runs the messages of every transaction there,
+ * at any time, and so do other sessions' through the queue. None of those says anything of this commit.
  */
 static void
-forget_current(void *arg)
+reach_invalidated(State *st, ReorderBufferTXN *txn, uint32 from)
 {
-	if (current == arg)
-		current = NULL;
+	Oid		   *relids;
+	int			n = 0;
+	int			i;
+	uint32		m;
+
+	if (txn->ninvalidations <= from)
+		return;
+	relids = palloc(sizeof(Oid) * (txn->ninvalidations - from));
+	for (m = from; m < txn->ninvalidations; m++)
+	{
+		SharedInvalidationMessage *msg = &txn->invalidations[m];
+
+		if (msg->id == SHAREDINVALRELCACHE_ID)
+			relids[n++] = msg->rc.relId;
+	}
+	if (n > 1)
+		qsort(relids, n, sizeof(Oid), compare_oids);
+	for (i = 0; i < n; i++)
+	{
+		ByRel	   *br;
+		dlist_iter	iter;
+
+		if (i > 0 && relids[i] == relids[i - 1])
+			continue;
+		/* A message for every relation (a publication FOR ALL TABLES). */
+		if (!OidIsValid(relids[i]))
+		{
+			HASH_SEQ_STATUS seq;
+			SubEntry   *e;
+
+			st->nrels = -1;
+			hash_seq_init(&seq, st->subs);
+			while ((e = hash_seq_search(&seq)) != NULL)
+				hit(st, e->sub);
+			break;
+		}
+		/* A read set registered while this commit is not visible to its snapshot has to hear of its DDL too. */
+		note_written(st, relids[i]);
+		br = hash_search(st->byrel, &relids[i], HASH_FIND, NULL);
+		if (br == NULL)
+			continue;
+		dlist_foreach(iter, &br->watchers)
+			hit(st, dlist_container(Watcher, node, iter.cur)->sub);
+	}
+	pfree(relids);
 }
 
 static void
 kyber_startup(LogicalDecodingContext *ctx, OutputPluginOptions *opt, bool is_init)
 {
 	State	   *st = palloc0(sizeof(State));
-	MemoryContextCallback *gone = MemoryContextAllocZero(ctx->context, sizeof(MemoryContextCallback));
 	HASHCTL		ctl;
 
-	gone->func = forget_current;
-	gone->arg = st;
-	MemoryContextRegisterResetCallback(ctx->context, gone);
 	st->cxt = AllocSetContextCreate(ctx->context, "kyber registry", ALLOCSET_DEFAULT_SIZES);
 	st->change_cxt = AllocSetContextCreate(ctx->context, "kyber change", ALLOCSET_DEFAULT_SIZES);
 	st->txn_cxt = AllocSetContextCreate(ctx->context, "kyber transaction", ALLOCSET_SMALL_SIZES);
@@ -1805,19 +1787,6 @@ kyber_startup(LogicalDecodingContext *ctx, OutputPluginOptions *opt, bool is_ini
 	ctx->output_plugin_private = st;
 	opt->output_type = OUTPUT_PLUGIN_TEXTUAL_OUTPUT;
 	opt->receive_rewrites = false;
-	current = st;
-	if (!callback_registered)
-	{
-		CacheRegisterRelcacheCallback(relcache_callback, (Datum) 0);
-		callback_registered = true;
-	}
-}
-
-static void
-kyber_shutdown(LogicalDecodingContext *ctx)
-{
-	if (current == ctx->output_plugin_private)
-		current = NULL;
 }
 
 static void
@@ -1830,7 +1799,6 @@ kyber_begin(LogicalDecodingContext *ctx, ReorderBufferTXN *txn)
 	st->xid = txn->xid;
 	st->txn = txn;
 	st->nrels = 0;
-	st->replaying = true;
 }
 
 /*
@@ -2126,10 +2094,8 @@ kyber_commit(LogicalDecodingContext *ctx, ReorderBufferTXN *txn, XLogRecPtr comm
 	ListCell   *lc;
 	bool		first = true;
 
-	/* DDL replayed in this transaction reaches the queries that depend on it. */
-	if (st->invalidated != NIL || st->invalidated_all)
-		apply_invalidations(st);
-	st->replaying = false;
+	/* This transaction's DDL reaches the queries that depend on it. */
+	reach_invalidated(st, txn, 0);
 	note_commit(st, txn->xid, txn->end_lsn);
 	if (st->hits == NIL)
 		return;
@@ -2206,9 +2172,9 @@ kyber_stream_start(LogicalDecodingContext *ctx, ReorderBufferTXN *txn)
 	{
 		dlist_init(&t->hits);
 		t->nrels = 0;
+		t->invalidations_read = 0;
 	}
 	st->streaming = true;
-	st->replaying = true;
 	st->stream_txn = t;
 	st->stream_hits = NULL;
 	st->xid = txn->xid;
@@ -2226,14 +2192,13 @@ kyber_stream_stop(LogicalDecodingContext *ctx, ReorderBufferTXN *txn)
 	/* DDL streamed in this block counts in the transaction; a subtransaction's rollback may leave it reaching a query it no longer changes, which costs a rerun. */
 	st->xid = t->xid;
 	st->stream_hits = NULL;
-	if (st->invalidated != NIL || st->invalidated_all)
-		apply_invalidations(st);
+	reach_invalidated(st, txn, t->invalidations_read);
+	t->invalidations_read = txn->ninvalidations;
 	t->nrels = st->nrels;
 	memcpy(t->rels, st->rels, sizeof(t->rels));
 	dlist_foreach(iter, &t->hits)
 		open_hits_compact(dlist_container(OpenHits, node, iter.cur));
 	st->streaming = false;
-	st->replaying = false;
 	st->stream_txn = NULL;
 }
 
@@ -2342,7 +2307,6 @@ _PG_output_plugin_init(OutputPluginCallbacks *cb)
 	cb->change_cb = kyber_change;
 	cb->truncate_cb = kyber_truncate;
 	cb->commit_cb = kyber_commit;
-	cb->shutdown_cb = kyber_shutdown;
 	/* Registering these is what streams a transaction past logical_decoding_work_mem, in any process that decodes. */
 	cb->stream_start_cb = kyber_stream_start;
 	cb->stream_stop_cb = kyber_stream_stop;
