@@ -8,6 +8,7 @@ import { randomBytes } from "node:crypto";
 import { type Cancel, execute, type Field, type Link, type PgClient, type PgHandle, type Result, type Typed } from "./client.ts";
 import { Digest } from "./digest.ts";
 import { diff } from "./diff.ts";
+import type { StandardQueryV1 } from "./standard.ts";
 import { encode } from "./values.ts";
 
 /** A statement, its parameters as text, and how its rows become its output. */
@@ -31,6 +32,8 @@ export interface Statement<T> {
    * with `ordered: true`. Undefined for SQL written by hand, whose order nothing reports.
    */
   ordered?: boolean;
+  /** How many rows the statement returns, from a Standard Query's `cardinality`. Undefined where nothing says. */
+  cardinality?: StandardQueryV1.Cardinality;
   /**
    * A Standard Query's own columns, where it gives them with an `output`: each column's decoder by
    * its name, which postgres.js runs as it reads each value, and the output of the rows built so.
@@ -39,6 +42,14 @@ export interface Statement<T> {
 }
 
 type RowOf<T> = T extends readonly (infer R)[] ? R : never;
+
+/** Whether an output is a list of rows by its type alone, where nothing says how many rows its statement returns. */
+type ListOf<T> = [T] extends [readonly unknown[]] ? true : false;
+
+/** Whether a result is a list of rows: by the statement's cardinality, since one row's value may be an array, else by what it is. */
+function isList<T>(statement: Statement<T>, value: T): boolean {
+  return statement.cardinality === undefined ? Array.isArray(value) : statement.cardinality === "many";
+}
 
 /** The positions of a key's columns among a result's; undefined when there is no key, or a name is missing or repeated. */
 function keyColumns(key: readonly string[] | undefined, fields: readonly Field[]): number[] | undefined {
@@ -78,12 +89,15 @@ export type RowEvent<R> =
 /** A change to a live result that is one value: an object, `null`, a count. */
 export type ValueEvent<T> = { kind: "changed"; value: T; previous: T; txids: string[] };
 
-/** The events of a live query: row events for a list, value events for anything else. Changes only. */
-export type LiveEvent<T> = [T] extends [readonly unknown[]] ? RowEvent<RowOf<T>> : ValueEvent<T>;
+/**
+ * The events of a live query: row events for a list, value events for anything else. Changes only.
+ * `L` says which: a Standard Query's cardinality where its type gives one, else what `T` is.
+ */
+export type LiveEvent<T, L extends boolean = ListOf<T>> = [L] extends [true] ? RowEvent<RowOf<T>> : ValueEvent<T>;
 
 /** One delivery: the events that bring the result up to date, and the result after them. */
-export interface LiveBatch<T> {
-  events: LiveEvent<T>[];
+export interface LiveBatch<T, L extends boolean = ListOf<T>> {
+  events: LiveEvent<T, L>[];
   value: T;
   /** The committed transactions this batch is the first to show, as `pg_current_xact_id()::text` prints them. */
   txids: string[];
@@ -103,9 +117,9 @@ export interface LiveWait {
   blockers: { pid?: number; application_name?: string; xact_seconds?: number; prepared?: boolean }[];
 }
 
-export interface LiveQueryOptions<T> {
+export interface LiveQueryOptions<T, L extends boolean = ListOf<T>> {
   /** What identifies a row of a list, so a row that changed in place is `changed` rather than removed and added. */
-  key?: (row: RowOf<T>) => unknown;
+  key?: [L] extends [true] ? (row: RowOf<T>) => unknown : never;
   /** Ends the live query when aborted. */
   signal?: AbortSignal;
   /**
@@ -130,7 +144,7 @@ type Of<E, K> = Extract<E, { kind: K }>;
  * handlers for a list (none for a one-row or value query, a type error there), and `onValue` with
  * the whole result after each delivery that changed it. None is called for the first result.
  */
-export type WatchHandlers<T> = [T] extends [readonly unknown[]]
+export type WatchHandlers<T, L extends boolean = ListOf<T>> = [L] extends [true]
   ? {
       onAdded?(e: Of<RowEvent<RowOf<T>>, "added">): void;
       onChanged?(e: Of<RowEvent<RowOf<T>>, "changed">): void;
@@ -145,7 +159,7 @@ export type WatchHandlers<T> = [T] extends [readonly unknown[]]
     };
 
 /** What `watch()` takes: the live query's options and its handlers. */
-export type WatchOptions<T> = LiveQueryOptions<T> & WatchHandlers<T>;
+export type WatchOptions<T, L extends boolean = ListOf<T>> = LiveQueryOptions<T, L> & WatchHandlers<T, L>;
 
 /** Whom a live query runs as, every time it runs, as `db.as()` gave it. */
 export type Subscribed<T> = LiveQueryOptions<T> & { as?: { role?: string; settings?: Record<string, string> } };
@@ -223,7 +237,7 @@ interface Consumer {
  * through the options' handlers, as an async iterable of events, and as batches. `close()` ends it,
  * as do `await using` and the options' `signal`.
  */
-export interface LiveQuery<T> extends AsyncIterable<LiveEvent<T>>, AsyncDisposable {
+export interface LiveQuery<T, L extends boolean = ListOf<T>> extends AsyncIterable<LiveEvent<T, L>>, AsyncDisposable {
   readonly status: LiveStatus;
   /** The first result, frozen: never mutated, whatever changes after it. */
   readonly initialData: Readonly<T>;
@@ -237,9 +251,9 @@ export interface LiveQuery<T> extends AsyncIterable<LiveEvent<T>>, AsyncDisposab
    */
   readonly repairCount: number;
   /** The changes, as they are delivered after the iteration starts; begun as soon as `watch()` resolves, every change since `initialData`. Ending a loop ends only that loop. */
-  [Symbol.asyncIterator](): AsyncIterator<LiveEvent<T>>;
+  [Symbol.asyncIterator](): AsyncIterator<LiveEvent<T, L>>;
   /** One batch per delivery of changes, with the txids it covers. */
-  batches(): AsyncIterable<LiveBatch<T>>;
+  batches(): AsyncIterable<LiveBatch<T, L>>;
   /**
    * Resolves once the result reflects every transaction committed before the call: each one that
    * changed it is in `data`, and was delivered.
@@ -378,7 +392,7 @@ class LiveHandle<T> implements LiveQuery<T> {
    * order totally is refused here, since its rows' positions would not be the result's.
    */
   start(value: T, again: () => T): void {
-    if (this.#sub.statement.ordered === false && Array.isArray(value)) {
+    if (this.#sub.statement.ordered === false && isList(this.#sub.statement, value)) {
       this.#manager.fail(
         this.#sub,
         new LiveError(
@@ -453,7 +467,7 @@ class LiveHandle<T> implements LiveQuery<T> {
   /** `data` brought up to date by a batch's events, in order; a list is changed in place. */
   #apply(batch: LiveBatch<T>): void {
     const data = this.#data;
-    if (!Array.isArray(data) || !Array.isArray(batch.value)) {
+    if (!isList(this.#sub.statement, batch.value) || !Array.isArray(data)) {
       this.#data = changeable(batch.value);
       return;
     }
@@ -467,7 +481,7 @@ class LiveHandle<T> implements LiveQuery<T> {
         }
       }
     // The events rebuild the result by construction; a result read again after a lost stream is taken whole, row by row, since as arguments a large one would overflow the stack.
-    if (data.length !== batch.value.length || batch.resynced) {
+    if (data.length !== (batch.value as unknown[]).length || batch.resynced) {
       data.length = 0;
       for (const row of batch.value as unknown[]) data.push(row);
     }
@@ -759,7 +773,8 @@ export class LiveManager {
     // Each row's signature names the columns too: the same text under a column retyped or renamed is another value.
     const shape = JSON.stringify(run.fields.map((f) => [f.name, f.type]));
     const sigs = run.rows.map((r) => shape + JSON.stringify(r));
-    const list = Array.isArray(value);
+    const list = isList(sub.statement, value);
+    if (list && !Array.isArray(value)) throw new LiveError("A live query whose cardinality is many returned something other than a list from its decode");
     // A row's identity: the caller's key, else the query's own (a Standard Query's `key`, read from
     // those columns' text as the server wrote it), else the row's whole content.
     const columns = list && !sub.options.key ? keyColumns(sub.statement.key, run.fields) : undefined;

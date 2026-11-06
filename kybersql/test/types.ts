@@ -13,6 +13,10 @@ declare const ordered: Query<Todo[], { readonly ordered: true }>;
 declare const unordered: Query<Todo[]>;
 declare const count: Query<{ open: bigint }>;
 declare const maybe: Query<Todo | null>;
+// One row whose value is an array, and a list of bare values.
+declare const oneArray: Query<number[], { readonly cardinality: "one" }>;
+declare const bareList: Query<string[], { readonly cardinality: "many"; readonly ordered: true }>;
+declare const bareListUnordered: Query<string[], { readonly cardinality: "many" }>;
 declare const noInput: StandardQueryV1<{}, Todo[], "postgres">;
 // As Reylo types a query with no parameters.
 declare const reyloEmpty: StandardQueryV1<Record<never, never>, Todo[], "postgres">;
@@ -209,6 +213,21 @@ export async function live() {
   await sql.watch(count, { owner: "ada" }, { onAdded() {} });
   // @ts-expect-error: no row handlers on a one-row query
   await sql.watch(maybe, { owner: "ada" }, { onRemoved() {} });
+
+  // One row whose value is an array: a value, by its cardinality, with no order to say and no row handlers.
+  const ids = await sql.watch(oneArray, { owner: "ada" }, { onChanged: (e) => e.value satisfies number[], onValue: (v) => v satisfies number[] });
+  ids satisfies LiveQuery<number[], false>;
+  ids.data satisfies number[];
+  for await (const e of ids) e.previous satisfies number[];
+  // @ts-expect-error: no row handlers on a one-row query
+  await sql.watch(oneArray, { owner: "ada" }, { onAdded() {} });
+  // @ts-expect-error: no key on a one-row query, whose value is not rows
+  await sql.watch(oneArray, { owner: "ada" }, { key: (r: number) => r });
+  // A list of bare values: rows, by its cardinality, each a value.
+  const names = await sql.watch(bareList, { owner: "ada" }, { onAdded: (e) => e.row satisfies string });
+  for await (const e of names) if (e.kind === "added") e.row satisfies string;
+  // @ts-expect-error: a list whose query does not say its order is total
+  await sql.watch(bareListUnordered, { owner: "ada" });
 
   // A statement as text, its row named: handlers and the handle have that row, and no order is checked.
   const named = await sql.watch<Todo>("select id, title from todos where owner = $1 order by id", ["ada"], {
