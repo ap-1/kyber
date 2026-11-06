@@ -521,3 +521,76 @@ describe("kyber.max_worker_memory", { skip }, () => {
     await sql.query("drop table rooms");
   });
 });
+
+describe("what a relation leaves behind in the worker", { skip }, () => {
+  // A database of its own: the entries are reused, so another test's relations would hide the growth.
+  const db = url ? Object.assign(new URL(url), { pathname: "/kyber_test_relations" }).href : "";
+  const admin = new Postgres(url!, { max: 1 });
+  const sql = new Postgres(db, { max: 8 });
+  const memory = async () => (JSON.parse(((await sql.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s) as { memory: number }).memory;
+  const drop = async () => {
+    await admin.query("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_relations' and backend_type = 'kyber worker'");
+    for (let i = 0; i < 100 && (await admin.query("select 1 from pg_replication_slots where database = 'kyber_test_relations' and active")).length > 0; i++) await sleep(50);
+    await admin.query("drop database if exists kyber_test_relations with (force)");
+  };
+  before(async () => {
+    await drop();
+    await admin.query("create database kyber_test_relations");
+    await sql.query("create extension kyber");
+    await sql.query("create table anchor (id int primary key, n int)");
+    await sql.query("insert into anchor values (1, 0)");
+  });
+  after(async () => {
+    try {
+      await sql.end();
+      await drop();
+    } finally {
+      await admin.end();
+    }
+  });
+
+  test("relations read once and dropped cost the worker nothing that lasts, and the one read again is heard", async () => {
+    const anchor = await sql.watch<{ id: number; n: number }>("select id, n from anchor where id = 1", []);
+    const perRound = 400;
+    let made = 0;
+    /** A batch of tables that a live query each reads and leaves, then all dropped. */
+    const round = async () => {
+      const names = Array.from({ length: perRound }, () => `rel_${++made}`);
+      await sql.query(`do $$ begin ${names.map((n) => `create table ${n} (id int primary key, n int); insert into ${n} values (1, 0);`).join(" ")} end $$`);
+      for (let at = 0; at < names.length; at += 8) {
+        await Promise.all(
+          names.slice(at, at + 8).map(async (n) => {
+            const live = await sql.watch(`select id, n from ${n} where id = 1`, []);
+            await live.close();
+          }),
+        );
+      }
+      await sql.query(`drop table ${names.join(", ")}`);
+    };
+    /** What the worker holds at its next walk, once a second, the rounds' DDL taken in. */
+    const settled = async () => {
+      await sql.query("update anchor set n = n + 1");
+      await anchor.sync({ timeout: 120_000 });
+      await sleep(1200);
+      return memory();
+    };
+    // Postgres's statistics hold a hash of what they saw, which takes a few rounds of this to reach its size.
+    for (let i = 0; i < 4; i++) await round();
+    const first = await settled();
+    for (let i = 0; i < 3; i++) await round();
+    const last = await settled();
+    // Their entries, 400 bytes each and never freed, came to about 770 kB here; the rest of the worker keeps to within a few blocks.
+    assert.ok(last - first < 256 * 1024, `${3 * perRound} relations gone added ${last - first} bytes to the worker`);
+
+    await sql.query("create table again (id int primary key, n int)");
+    await sql.query("insert into again values (1, 0)");
+    for (let i = 1; i <= 3; i++) {
+      const live = await sql.watch<{ n: number }>("select n from again where id = 1", []);
+      await sql.query("update again set n = n + 1");
+      await live.sync({ timeout: 60_000 });
+      assert.deepEqual(live.data, [{ n: i }], "a relation whose entry went is heard again");
+      await live.close();
+    }
+    await anchor.close();
+  });
+});

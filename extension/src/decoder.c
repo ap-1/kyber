@@ -708,6 +708,9 @@ unindex_sub(State *st, DSub *sub)
 				pfree(g);
 			}
 		}
+		/* The last read set on a relation takes its entry along: the relation may be gone for good. */
+		if (dlist_is_empty(&w->br->watchers))
+			hash_search(st->byrel, &w->br->relid, HASH_REMOVE, NULL);
 	}
 	sub->watchers = NIL;
 }
