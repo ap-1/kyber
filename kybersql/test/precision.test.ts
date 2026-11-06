@@ -16,7 +16,7 @@ describe("kyber's precision", { skip }, () => {
 
   before(async () => {
     await dropWithWorker(admin, "kyber_test_precision");
-    await admin.query("create database kyber_test_precision");
+    await admin.query("create database kyber_test_precision template template0");
     await sql.query("create extension kyber");
     await sql.query(`drop table if exists px_items, px_tags, px_full, px_nokey cascade`);
     await sql.query(`create table px_items (id uuid primary key, owner text not null, at timestamptz not null, title text)`);
@@ -99,6 +99,54 @@ describe("kyber's precision", { skip }, () => {
     await sql.query(`insert into px_tags values ($1, 'probed')`, [items[1]!.id]);
     const b = await reader.next();
     assert.deepEqual(b.events.map((e) => e.kind), ["added"]);
+    await live.close();
+  });
+
+  test("a VACUUM's message, taken in while another transaction replays, reaches no query", async () => {
+    const live = await sql.watch<{ id: number }>(`select id from px_full where k = 11 order by id`, [], { key: (r) => r.id });
+    const reader = new Reader(live);
+    await reader.next();
+    const runs = await settled(live);
+    const end = Date.now() + 3000;
+    let vacuums = 0;
+    await Promise.all([
+      // Goes out through the queue of messages, in no transaction's record.
+      (async () => {
+        while (Date.now() < end) {
+          await sql.query(`insert into px_full select g, 100000 + g, 'v' from generate_series(100000, 100500 + ${vacuums % 7}) g`);
+          await sql.query(`delete from px_full where id >= 100000`);
+          await sql.query(`vacuum px_full`);
+          vacuums++;
+        }
+      })(),
+      // A replay that reads the catalogs takes that queue in as it goes.
+      (async () => {
+        while (Date.now() < end) {
+          await sql.query(`create table px_other (id int primary key, a text, b text)`);
+          await sql.query(`drop table px_other`);
+        }
+      })(),
+    ]);
+    assert.equal(await settled(live), runs, "another session's message ran the query again");
+    await live.close();
+  });
+
+  test("an ANALYZE that moves a table's statistics runs no query on it, and a later write still reaches it", async () => {
+    const live = await sql.watch<{ id: number }>(`select id from px_full where k = 9 order by id`, [], { key: (r) => r.id });
+    const reader = new Reader(live);
+    await reader.next();
+    const runs = await settled(live);
+    const stats = async () => (await sql.query<{ reltuples: number }>(`select reltuples from pg_class where relname = 'px_full'`))[0]!.reltuples;
+    const before = await stats();
+    await sql.query(`insert into px_full select g, 100000 + g, 'v' from generate_series(100000, 110000 + (random() * 1000)::int) g`);
+    await sql.query(`analyze px_full`);
+    assert.notEqual(await stats(), before, "the statistics moved");
+    await reader.none(400);
+    assert.equal(await settled(live), runs, "the ANALYZE ran the query again");
+    await sql.query(`insert into px_full values (200000 + (random() * 100000)::int, 9, 'after')`);
+    await reader.next();
+    assert.deepEqual(live.data, await sql.query(`select id from px_full where k = 9 order by id`));
+    await sql.query(`delete from px_full where id >= 100000`);
     await live.close();
   });
 

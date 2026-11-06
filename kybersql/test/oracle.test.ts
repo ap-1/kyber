@@ -109,6 +109,11 @@ describe("the live oracle", { skip }, () => {
       }
     };
 
+    // Statistics moving under the runs: a plan can change, and no read set or result may depend on it.
+    const analyzer = async () => {
+      for (let i = 0; i < 5; i++) await sql.query(`analyze ${p}_projects, ${p}_members, ${p}_tasks`);
+    };
+
     // Every live result must come to equal a fresh run of its statement, each batch's events
     // rebuilding its value from the one before.
     const settle = async (when: string) => {
@@ -132,7 +137,7 @@ describe("the live oracle", { skip }, () => {
     for (let round = 0; round < rounds; round++) {
       // Concurrent transactions, for the races; a change one of them misses can hide behind a
       // later commit that reruns the query anyway, so then single writes, each checked alone.
-      await Promise.all([writer(), writer(), writer(), writer()]);
+      await Promise.all([writer(), writer(), writer(), writer(), analyzer()]);
       await settle(`round ${round}`);
       for (let step = 0; step < 6; step++) {
         const w = write();
@@ -169,7 +174,7 @@ describe("the live oracle, the delta path", { skip: skip || (standby ? "the delt
     const tables: Record<string, string[]> = { items: ["id"], full_rows: ["id"], pairs: ["a", "b"] };
     before(async () => {
       await drop();
-      await admin.query("create database kyber_test_delta_oracle");
+      await admin.query("create database kyber_test_delta_oracle template template0");
       await sql.query("create extension kyber");
       await sql.query(`create table items (id int primary key, owner int not null, rank int, title text collate "C", at timestamptz, flag bool not null default false, big text)`);
       await sql.query("alter table items alter big set storage external");

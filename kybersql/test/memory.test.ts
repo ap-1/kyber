@@ -202,7 +202,7 @@ describe("kyber.max_worker_memory", { skip }, () => {
   };
   before(async () => {
     await drop();
-    await admin.query("create database kyber_test_budget");
+    await admin.query("create database kyber_test_budget template template0");
     await admin.query(`alter database kyber_test_budget set kyber.max_worker_memory = '${limit / 1024}kB'`);
     await sql.query("create extension kyber");
     await sql.query("create table big (id int primary key, pad text)");
@@ -230,7 +230,7 @@ describe("kyber.max_worker_memory", { skip }, () => {
       await admin.query("drop database if exists kyber_test_budget_full with (force)");
     };
     await end();
-    await admin.query("create database kyber_test_budget_full");
+    await admin.query("create database kyber_test_budget_full template template0");
     // Less than a worker holds with no query at all.
     await admin.query("alter database kyber_test_budget_full set kyber.max_worker_memory = '100kB'");
     const there = new Postgres(full, { max: 2 });
@@ -310,6 +310,21 @@ describe("kyber.max_worker_memory", { skip }, () => {
     }
   });
 
+  test("a statement's text is held once, however many queries run it", async () => {
+    const pad = "x".repeat(40_000);
+    const text = `select id from grow where id = $1 /*${pad}*/`;
+    // Each query's own copies would come to more than the limit.
+    const watch = (from: number) => Promise.all(Array.from({ length: 100 }, (_, i) => sql.watch(text, [from + i])));
+    const first = await watch(0);
+    await sleep(1100);
+    const before = (await server()).memory;
+    const second = await watch(100);
+    await sleep(1100);
+    const added = ((await server()).memory - before) / second.length;
+    assert.ok(added < text.length / 2, `each query adds ${Math.round(added)} bytes on a statement of ${text.length}`);
+    await Promise.all([...first, ...second].map((l) => l.close()));
+  });
+
   test("the limit counts what is held, which is not the rows' text", async () => {
     await heldBelow(limit / 2);
     const before = (await server()).memory;
@@ -333,7 +348,10 @@ describe("kyber.max_worker_memory", { skip }, () => {
       await admin.query("drop database if exists kyber_test_budget_reload with (force)");
     };
     await end();
-    await admin.query("create database kyber_test_budget_reload");
+    await admin.query("create database kyber_test_budget_reload template template0");
+    // Room for all of them first, on any build: a build with assertions holds more than the 64 MB default.
+    await admin.query("alter system set kyber.max_worker_memory = '1GB'");
+    await admin.query("select pg_reload_conf()");
     const there = new Postgres(reloaded, { max: 6 });
     const state = async () => JSON.parse(((await there.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s) as State;
     try {

@@ -1306,10 +1306,11 @@ typedef struct KeptResult
 typedef struct LiveQuery
 {
 	int64		id;				/* its read set's name in the decoder */
-	char	   *key;			/* what identifies it: role, statement, parameters, settings */
+	char	   *key;			/* what identifies it, with its statement: role, limits, the statement's hash, parameters, settings */
 	int			keylen;
 	Oid			role;			/* the role it runs as */
-	char	   *query;
+	struct Statement *statement;	/* its statement's text, shared with every query that runs it */
+	char	   *query;			/* that text */
 	int			nparams;
 	char	  **params;			/* NULL for a NULL */
 	int			nsettings;
@@ -1424,6 +1425,25 @@ typedef struct QueryEntry
 	int64		id;
 	LiveQuery	   *query;
 } QueryEntry;
+
+/*
+ * A statement's text, held once however many queries run it: ten thousand queries on one long statement, each with its own parameters, would otherwise each hold it. A query's key names it by a hash that means the same to the next worker, which refuses a query by its key's hash, and a query is found by its statement and its key, so that no two statements whose hashes collide can be taken for one.
+ */
+typedef struct Statement
+{
+	uint64		hash;
+	int			refs;
+	char		text[FLEXIBLE_ARRAY_MEMBER];
+} Statement;
+
+/* The statements whose text shares a hash. */
+typedef struct StatementEntry
+{
+	uint64		hash;
+	List	   *statements;
+} StatementEntry;
+
+static HTAB *statements = NULL;
 
 /* The queries whose keys share a hash. */
 typedef struct KeyEntry
@@ -1867,6 +1887,53 @@ key_hash(const char *key, int len)
 	return hash_bytes_extended((const unsigned char *) key, len, 0);
 }
 
+/* The statement with this text, made when no query runs it yet; the caller holds a reference to it. */
+static Statement *
+statement_ref(const char *text)
+{
+	Size		len = strlen(text);
+	uint64		hash = key_hash(text, len);
+	bool		found;
+	StatementEntry *e = hash_search(statements, &hash, HASH_ENTER, &found);
+	ListCell   *lc;
+	MemoryContext old;
+	Statement  *st;
+
+	if (!found)
+		e->statements = NIL;
+	foreach(lc, e->statements)
+	{
+		st = lfirst(lc);
+		if (strcmp(st->text, text) == 0)
+		{
+			st->refs++;
+			return st;
+		}
+	}
+	old = MemoryContextSwitchTo(worker_cxt);
+	st = palloc(offsetof(Statement, text) + len + 1);
+	st->hash = hash;
+	st->refs = 1;
+	memcpy(st->text, text, len + 1);
+	e->statements = lappend(e->statements, st);
+	MemoryContextSwitchTo(old);
+	return st;
+}
+
+static void
+statement_unref(Statement *st)
+{
+	StatementEntry *e;
+
+	if (--st->refs > 0)
+		return;
+	e = hash_search(statements, &st->hash, HASH_FIND, NULL);
+	e->statements = list_delete_ptr(e->statements, st);
+	if (e->statements == NIL)
+		hash_search(statements, &st->hash, HASH_REMOVE, NULL);
+	pfree(st);
+}
+
 static void key_part(StringInfo k, const char *v);
 static bool statement_folds_settings(SPIPlanPtr plan);
 
@@ -2025,6 +2092,7 @@ drop_query(LiveQuery *q)
 	kyber_decoder_drop(dctx, q->id);
 	held -= q->bytes;
 	hash_search(queries, &q->id, HASH_REMOVE, NULL);
+	statement_unref(q->statement);
 	MemoryContextDelete(q->cxt);
 }
 
@@ -2416,14 +2484,13 @@ key_part(StringInfo k, const char *v)
 		appendStringInfo(k, "%d:%s;", (int) strlen(v), v);
 }
 
-/* What makes two subscriptions one query: the role, the limits on its result, the statement, its parameters and settings. */
+/* What makes two subscriptions one query, with their statement: the role, the limits on its result, its parameters and settings. */
 static void
-query_key(StringInfo k, Oid role, int max_rows, int max_bytes, const char *query, int nparams, char **params, int nsettings, char **settings)
+query_key(StringInfo k, Oid role, int max_rows, int max_bytes, Statement *statement, int nparams, char **params, int nsettings, char **settings)
 {
 	int			i;
 
-	appendStringInfo(k, "%u;%d;%d;", role, max_rows, max_bytes);
-	key_part(k, query);
+	appendStringInfo(k, "%u;%d;%d;" UINT64_FORMAT ";", role, max_rows, max_bytes, statement->hash);
 	appendStringInfo(k, "%d;", nparams);
 	for (i = 0; i < nparams; i++)
 		key_part(k, params[i]);
@@ -2442,11 +2509,12 @@ find_query(Oid role, int max_rows, int max_bytes, const char *text, int nparams,
 	bool		found;
 	ListCell   *lc;
 	LiveQuery	   *q;
+	Statement  *statement = statement_ref(text);
 	MemoryContext cxt,
 				old;
 
 	initStringInfo(&key);
-	query_key(&key, role, max_rows, max_bytes, text, nparams, params, nsettings, settings);
+	query_key(&key, role, max_rows, max_bytes, statement, nparams, params, nsettings, settings);
 	hash = key_hash(key.data, key.len);
 	k = hash_search(keys, &hash, HASH_ENTER, &found);
 	if (!found)
@@ -2454,8 +2522,11 @@ find_query(Oid role, int max_rows, int max_bytes, const char *text, int nparams,
 	foreach(lc, k->queries)
 	{
 		q = lfirst(lc);
-		if (!q->dead && q->keylen == key.len && memcmp(q->key, key.data, key.len) == 0)
+		if (!q->dead && q->statement == statement && q->keylen == key.len && memcmp(q->key, key.data, key.len) == 0)
+		{
+			statement_unref(statement);
 			return q;
+		}
 	}
 	cxt = AllocSetContextCreate(worker_cxt, "kyber query", ALLOCSET_SMALL_SIZES);
 	q = MemoryContextAllocZero(cxt, sizeof(LiveQuery));
@@ -2467,7 +2538,8 @@ find_query(Oid role, int max_rows, int max_bytes, const char *text, int nparams,
 	q->role = role;
 	q->max_rows = max_rows;
 	q->max_bytes = max_bytes;
-	q->query = MemoryContextStrdup(cxt, text);
+	q->statement = statement;
+	q->query = statement->text;
 	q->nparams = nparams;
 	q->params = copy_texts(cxt, nparams, params);
 	q->nsettings = nsettings;
@@ -2762,6 +2834,7 @@ typedef struct RowsDest
 	Size		bytes;			/* the JSON text of its rows */
 	Size		max_bytes;		/* 0 for no limit */
 	bool		over;			/* it passed max_bytes, and stopped */
+	int			ncols;			/* of the descriptor `out` was made for */
 	DeltaPlan  *seed;			/* the classification each row is seeded for; NULL for none */
 	SPIPlanPtr	plan;			/* the plan that runs, to classify once it has been made current */
 	bool		classify;		/* no classification is current: one is made at the start, from the plan */
@@ -2796,6 +2869,17 @@ rows_startup(DestReceiver *self, int operation, TupleDesc desc)
 			getTypeOutputInfo(att->atttypid, &out, &varlena);
 			fmgr_info_cxt(out, &d->out[i], d->keep);
 		}
+		d->ncols = r->ncols;
+	}
+	else
+	{
+		/* Another descriptor's values read with these output functions would be misread, a pointer taken for a number or a number for a pointer. */
+		bool		same = d->ncols == r->ncols;
+
+		for (i = 0; same && i < r->ncols; i++)
+			same = d->coltypes[i] == TupleDescAttr(desc, i)->atttypid && strcmp(d->colnames[i], NameStr(TupleDescAttr(desc, i)->attname)) == 0;
+		if (!same)
+			ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED), errmsg("a live query is one SELECT")));
 	}
 	r->colnames = d->colnames;
 	r->coltypes = d->coltypes;
@@ -3188,6 +3272,21 @@ static uint64 overran_key = 0;
 static uint64 refused_key = 0;
 
 /*
+ * A function in a rerun set what makes an error, or a transaction's age, end the session, as a subscriber's settings cannot, and the worker starts with neither. Without a mark, its client's next subscribe would end the next worker too. Runs before the transaction's abort, which puts what it set back: it is registered after the connection, whose own callback aborts it.
+ */
+static void
+note_session_ended(int code, Datum arg)
+{
+	bool		ending = ExitOnAnyError;
+
+#if PG_VERSION_NUM >= 170000
+	ending = ending || TransactionTimeout > 0;
+#endif
+	if (overran_key == 0 && rerun_query != NULL && ending)
+		overran_key = key_hash(rerun_query->key, rerun_query->keylen);
+}
+
+/*
  * A function may catch a timeout's error (`EXCEPTION WHEN query_canceled`) and carry on, and only an end to the process stops it then. It is the signal `die` takes, so the error takes effect where any other would.
  */
 static void
@@ -3380,6 +3479,8 @@ rerun_planner(Query *parse, const char *query_string, int cursor_options, ParamL
 rerun_planner(Query *parse, const char *query_string, int cursor_options, ParamListInfo bound_params)
 #endif
 {
+	PlannedStmt *stmt;
+
 	if (rerun_query != NULL && parse->commandType == CMD_SELECT)
 	{
 		CteCopies	c = {0, 1, false};
@@ -3393,10 +3494,13 @@ rerun_planner(Query *parse, const char *query_string, int cursor_options, ParamL
 		}
 	}
 #if PG_VERSION_NUM >= 190000
-	return prev_planner_hook ? prev_planner_hook(parse, query_string, cursor_options, bound_params, es) : standard_planner(parse, query_string, cursor_options, bound_params, es);
+	stmt = prev_planner_hook ? prev_planner_hook(parse, query_string, cursor_options, bound_params, es) : standard_planner(parse, query_string, cursor_options, bound_params, es);
 #else
-	return prev_planner_hook ? prev_planner_hook(parse, query_string, cursor_options, bound_params) : standard_planner(parse, query_string, cursor_options, bound_params);
+	stmt = prev_planner_hook ? prev_planner_hook(parse, query_string, cursor_options, bound_params) : standard_planner(parse, query_string, cursor_options, bound_params);
 #endif
+	if (rerun_query != NULL && kyber_plan_emits_message(stmt))
+		ereport(ERROR, (errcode(ERRCODE_READ_ONLY_SQL_TRANSACTION), errmsg("cannot execute pg_logical_emit_message() in a read-only transaction")));
+	return stmt;
 }
 
 /* The error is the rerun's own lock_timeout, not one a function raised or a NOWAIT that fails at once. */
@@ -3491,16 +3595,53 @@ delta_after_run(LiveQuery *q, SPIPlanPtr plan, LiveResult *result, uint64 stamp,
 }
 
 /*
- * A query's settings, for the subtransaction a run or the delta path works in. A value's binary form follows the client's encoding, and read sets, rows and the delta path's keys are compared in the server's: client_encoding stays as the worker set it. Nothing here reaches a client but through kyber.next.
+ * Settings a subscriber's array does not change. A value's binary form follows the client's encoding, and read sets, rows and the delta path's keys are compared in the server's: client_encoding stays as the worker set it, and nothing here reaches a client but through kyber.next. transaction_timeout and exit_on_error end the session, which here is the worker every subscriber in the database shares; its own limits on a run are kyber.rerun_timeout and a statement_timeout.
  */
+static bool
+setting_stays_the_workers(const char *name)
+{
+	return pg_strcasecmp(name, "client_encoding") == 0 || pg_strcasecmp(name, "transaction_timeout") == 0 || pg_strcasecmp(name, "exit_on_error") == 0;
+}
+
+/* A query's settings, for the subtransaction a run or the delta path works in. */
 static void
 apply_settings(LiveQuery *q)
 {
+	int			worker_work_mem = work_mem;
+	double		worker_hash_mem = hash_mem_multiplier;
 	int			i;
 
 	for (i = 0; i + 1 < q->nsettings; i += 2)
-		if (q->settings[i] && q->settings[i + 1] && pg_strcasecmp(q->settings[i], "client_encoding") != 0)
+		if (q->settings[i] && q->settings[i + 1] && !setting_stays_the_workers(q->settings[i]))
 			(void) set_config_option(q->settings[i], q->settings[i + 1], PGC_USERSET, PGC_S_SESSION, GUC_ACTION_LOCAL, true, ERROR, false);
+	/*
+	 * As with a timeout, a subscriber's settings can only tighten: this one process is every subscriber's, and one run in progress is outside kyber.max_worker_memory.
+	 */
+	if (work_mem > worker_work_mem)
+		(void) set_config_option("work_mem", psprintf("%d", worker_work_mem), PGC_USERSET, PGC_S_SESSION, GUC_ACTION_LOCAL, true, ERROR, false);
+	if (hash_mem_multiplier > worker_hash_mem)
+		(void) set_config_option("hash_mem_multiplier", psprintf("%.17g", worker_hash_mem), PGC_USERSET, PGC_S_SESSION, GUC_ACTION_LOCAL, true, ERROR, false);
+}
+
+/*
+ * A live query is one SELECT, known before any of it runs: SPI runs every statement of a text through one receiver, and a utility statement does what it does whatever comes back. Rules leave a SELECT one SELECT, so a text that is one stays one each time the plan cache parses it again.
+ */
+static void
+refuse_but_one_select(SPIPlanPtr plan)
+{
+	List	   *sources = SPI_plan_get_plan_sources(plan);
+	CachedPlanSource *ps = list_length(sources) == 1 ? linitial(sources) : NULL;
+	bool		one = ps != NULL && list_length(ps->query_list) == 1;
+
+	/* One write is refused as a write, by refuse_writes. */
+	if (one)
+	{
+		CmdType		command = linitial_node(Query, ps->query_list)->commandType;
+
+		one = command != CMD_UTILITY && command != CMD_NOTHING;
+	}
+	if (!one)
+		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED), errmsg("a live query is one SELECT")));
 }
 
 /*
@@ -3543,7 +3684,7 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 		if (refused_key != 0 && key_hash(q->key, q->keylen) == refused_key)
 			ereport(ERROR,
 					(errcode(ERRCODE_QUERY_CANCELED),
-					 errmsg("The live query ended kyber's last worker, by taking no notice of kyber.rerun_timeout or by taking its replication slot, so this one refuses it")));
+					 errmsg("The live query ended kyber's last worker, by taking no notice of kyber.rerun_timeout, by taking its replication slot or by what its functions set (transaction_timeout, exit_on_error), so this one refuses it")));
 		arm_rerun_limits(q);
 		kyber_capture_begin();
 		AcceptInvalidationMessages();
@@ -3573,6 +3714,7 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 				fresh = SPI_prepare_extended(q->query, &opts);
 				if (fresh == NULL)
 					elog(ERROR, "kyber: could not prepare the query: %s", SPI_result_code_string(SPI_result));
+				refuse_but_one_select(fresh);
 				if (vp.n != q->nptypes || (vp.n > 0 && memcmp(vp.types, q->ptypes, sizeof(Oid) * vp.n) != 0))
 					elog(ERROR, "kyber: the parameters' types changed");
 				/* A function redefined since may now fold a setting: each value gets its own plan. */
@@ -3586,6 +3728,7 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 				plan = SPI_prepare(q->query, q->nptypes, q->ptypes);
 				if (plan == NULL)
 					elog(ERROR, "kyber: could not prepare the query: %s", SPI_result_code_string(SPI_result));
+				refuse_but_one_select(plan);
 				SPI_keepplan(plan);
 				k->plan = plan;
 				/* It lasts: counted now, not at the next walk, since a batch can make hundreds. */
@@ -3608,6 +3751,7 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 			plan = SPI_prepare_extended(q->query, &opts);
 			if (plan == NULL)
 				elog(ERROR, "kyber: could not prepare the query: %s", SPI_result_code_string(SPI_result));
+			refuse_but_one_select(plan);
 			/* The parameters' types are the ones the parse inferred, as the extended protocol infers them. */
 			if (vp.n != q->nparams)
 				ereport(ERROR, (errmsg("the query takes %d parameters, and %d were given", vp.n, q->nparams)));
@@ -3691,7 +3835,7 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 			initStringInfo(&capture);
 			coarse = kyber_capture_coarse(batch);
 			kyber_capture_watches(add_catalog_watch);
-			kyber_capture_end(&capture, NULL);
+			kyber_capture_end(&capture);
 			kyber_capture_reset();
 			if (refused)
 				ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED), errmsg("%s", why)));
@@ -4468,6 +4612,19 @@ fail_query(LiveQuery *q, const char *message, int code)
 /* The changes held at once for all queries. Past it, queries run instead. */
 #define DELTA_MAX_BYTES (64 * 1024 * 1024)
 
+/*
+ * This process's CPU time, in microseconds. The delta path's breaker weighs a change against a run by this: what it weighs is the worker's work, and a process descheduled mid-run, or waiting for a lock, says nothing of that.
+ */
+static double
+worker_cpu_us(void)
+{
+	struct timespec ts;
+
+	if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) != 0)
+		return 0;
+	return ts.tv_sec * 1000000.0 + ts.tv_nsec / 1000.0;
+}
+
 typedef struct DeltaOutcome
 {
 	DeltaRows	rows;			/* the result as these commits leave it */
@@ -4539,8 +4696,7 @@ delta_compute(LiveQuery *q, DeltaEval *ev, Snapshot snap)
 	DeltaRows	from = rows_of(q->result);
 	List	   *visible = NIL;
 	ListCell   *lc;
-	instr_time	started;
-	instr_time	ended;
+	double		started;
 	float8		each;
 
 	foreach(lc, q->delta->changes)
@@ -4550,17 +4706,15 @@ delta_compute(LiveQuery *q, DeltaEval *ev, Snapshot snap)
 		return;
 	kyber_delta_working_copy(q->kept->delta, &from, list_length(visible), &o->rows);
 	initStringInfo(&o->edits);
-	INSTR_TIME_SET_CURRENT(started);
+	started = worker_cpu_us();
 	/* Past the limit a run ends the query with its error. */
 	if (kyber_delta_apply(ev, q->nparams, q->params, visible, &o->rows, &o->edits, &o->touched, &o->freed) &&
 		(q->max_rows <= 0 || o->rows.nrows <= q->max_rows))
 		q->delta->outcome = o;
 	else
 		q->delta->rerun = true;
-	INSTR_TIME_SET_CURRENT(ended);
-	INSTR_TIME_SUBTRACT(ended, started);
-	each = INSTR_TIME_GET_MICROSEC(ended) / list_length(visible);
-	/* It falls at once and rises slowly: a process descheduled mid-change says nothing of the change. */
+	each = (worker_cpu_us() - started) / list_length(visible);
+	/* It falls at once and rises slowly: one change's cost says little of the next's. */
 	q->delta->change_cost = q->delta->change_cost > 0 && each > q->delta->change_cost ? 0.9 * q->delta->change_cost + 0.1 * each : each;
 }
 
@@ -4949,10 +5103,10 @@ take_turn(LiveQuery *q)
 }
 
 /*
- * What a query's run ended in, in a batch's transaction that reads as `snap`: on a failure its subscribers get the reason; else what it read is registered, and each of its subscriptions gets the whole result if it has none yet, else the edits, or only the commits it saw when nothing changed. `elapsed_us` is what the run itself took.
+ * What a query's run ended in, in a batch's transaction that reads as `snap`: on a failure its subscribers get the reason; else what it read is registered, and each of its subscriptions gets the whole result if it has none yet, else the edits, or only the commits it saw when nothing changed. `elapsed_us` is what the run itself took, and `cpu_us` the CPU it used.
  */
 static void
-finish_run(LiveQuery *q, RunTurn turn, LiveResult *result, ErrorData *error, StringInfo readset, TimestampTz run_started, double elapsed_us, Snapshot snap, bool *wrote)
+finish_run(LiveQuery *q, RunTurn turn, LiveResult *result, ErrorData *error, StringInfo readset, TimestampTz run_started, double elapsed_us, double cpu_us, Snapshot snap, bool *wrote)
 {
 	StringInfoData whole;
 	StringInfoData edits;
@@ -5054,7 +5208,7 @@ finish_run(LiveQuery *q, RunTurn turn, LiveResult *result, ErrorData *error, Str
 	}
 	delta_register(q, result);
 	if (q->delta)
-		q->delta->run_cost = elapsed_us;
+		q->delta->run_cost = cpu_us;
 
 	columns = q->result == NULL || !same_columns(q->result, result);
 	initStringInfo(&whole);
@@ -5138,6 +5292,7 @@ run_alone(LiveQuery *q, MemoryContext run, Snapshot *snap, bool *wrote)
 	TimestampTz run_started;
 	instr_time	run_time;
 	instr_time	run_ended;
+	double		cpu_started = worker_cpu_us();
 
 	initStringInfo(&readset);
 	run_started = GetCurrentTimestamp();
@@ -5148,7 +5303,7 @@ run_alone(LiveQuery *q, MemoryContext run, Snapshot *snap, bool *wrote)
 	*snap = batch_snapshot;
 	INSTR_TIME_SET_CURRENT(run_ended);
 	INSTR_TIME_SUBTRACT(run_ended, run_time);
-	finish_run(q, turn, result, error, &readset, run_started, INSTR_TIME_GET_MICROSEC(run_ended), *snap, wrote);
+	finish_run(q, turn, result, error, &readset, run_started, INSTR_TIME_GET_MICROSEC(run_ended), worker_cpu_us() - cpu_started, *snap, wrote);
 }
 
 /*
@@ -5224,6 +5379,7 @@ typedef struct FamilyMember
 	LiveResult *result;
 	StringInfoData readset;
 	double		elapsed_us;
+	double		cpu_us;
 } FamilyMember;
 
 /* What a family's run left to do about the query it stopped at, if any. */
@@ -5339,6 +5495,7 @@ run_family(FamilyMember *members, int n, MemoryContext results, instr_time batch
 				LiveQuery  *q = members[i].q;
 				instr_time	member_started;
 				instr_time	member_ended;
+				double		member_cpu = worker_cpu_us();
 				int			j;
 
 				if (i > 0)
@@ -5398,7 +5555,7 @@ run_family(FamilyMember *members, int n, MemoryContext results, instr_time batch
 				}
 				if (i == 0)
 					kyber_capture_watches(add_catalog_watch);
-				kyber_capture_end(&members[i].readset, NULL);
+				kyber_capture_end(&members[i].readset);
 				/* The query's turn is done, and its time: nothing after this is its to answer for. */
 				disarm_rerun_limits();
 				delta_after_run(q, k->plan, dest.result, seen, dest.seed);
@@ -5407,6 +5564,7 @@ run_family(FamilyMember *members, int n, MemoryContext results, instr_time batch
 				INSTR_TIME_SET_CURRENT(member_ended);
 				INSTR_TIME_SUBTRACT(member_ended, member_started);
 				members[i].elapsed_us = INSTR_TIME_GET_MICROSEC(member_ended);
+				members[i].cpu_us = worker_cpu_us() - member_cpu;
 				done = i + 1;
 			}
 			ExecutorFinish(qd);
@@ -5741,7 +5899,7 @@ run_batch(void)
 			{
 				LiveQuery  *m = members[i].q;
 
-				finish_run(m, take_turn(m), members[i].result, NULL, &members[i].readset, 0, members[i].elapsed_us, snap, &wrote);
+				finish_run(m, take_turn(m), members[i].result, NULL, &members[i].readset, 0, members[i].elapsed_us, members[i].cpu_us, snap, &wrote);
 			}
 			if (done > 0)
 			{
@@ -5753,7 +5911,7 @@ run_batch(void)
 			{
 				LiveQuery  *m = members[done].q;
 
-				finish_run(m, take_turn(m), NULL, error, NULL, stopped_started, (double) (GetCurrentTimestamp() - stopped_started), snap, &wrote);
+				finish_run(m, take_turn(m), NULL, error, NULL, stopped_started, (double) (GetCurrentTimestamp() - stopped_started), 0, snap, &wrote);
 				runs++;
 			}
 			else if (done < n && end == FAMILY_FAILED && members[done].q != q)
@@ -6186,7 +6344,13 @@ kyber_worker_main(Datum arg)
 	/* Before the connection, which can refuse this worker (a database that takes none): the slot must not stay marked as starting, or no worker starts for it again. */
 	before_shmem_exit(worker_exit, PointerGetDatum(my_db));
 	BackgroundWorkerInitializeConnectionByOid(dboid, InvalidOid, 0);
+	before_shmem_exit(note_session_ended, (Datum) 0);
 	RegisterTimeout(USER_TIMEOUT, rerun_overran);
+	/* From the file or ALTER DATABASE too: a rerun's error is its query's, and a batch is no client's transaction. */
+	SetConfigOption("exit_on_error", "off", PGC_SUSET, PGC_S_OVERRIDE);
+#if PG_VERSION_NUM >= 170000
+	SetConfigOption("transaction_timeout", "0", PGC_SUSET, PGC_S_OVERRIDE);
+#endif
 	prev_needs_fmgr_hook = needs_fmgr_hook;
 	needs_fmgr_hook = refuse_dblink;
 	prev_planner_hook = planner_hook;
@@ -6203,7 +6367,6 @@ kyber_worker_main(Datum arg)
 	session_lock_timeout = LockTimeout;
 	/* Values travel between the observer and the plugin in the server's encoding, whatever ALTER DATABASE … SET said. */
 	SetConfigOption("client_encoding", GetDatabaseEncodingName(), PGC_USERSET, PGC_S_SESSION);
-	kyber_capture_in_server = true;
 
 	if (!pg_strong_random(row_key, sizeof(row_key)))
 		elog(ERROR, "kyber: could not draw the key of the worker's row hashes");
@@ -6222,6 +6385,8 @@ kyber_worker_main(Datum arg)
 	ctl.keysize = sizeof(uint64);
 	ctl.entrysize = sizeof(KeyEntry);
 	keys = hash_create("kyber worker query keys", 256, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+	ctl.entrysize = sizeof(StatementEntry);
+	statements = hash_create("kyber worker statements", 64, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
 	ctl.entrysize = sizeof(PlanBucket);
 	kept_plans = hash_create("kyber worker kept plans", 256, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
 	ctl.keysize = sizeof(uint64);
