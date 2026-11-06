@@ -376,6 +376,42 @@ describe("the worker's slot, on a server of its own", { skip: skipped, concurren
     }
   });
 
+  test("a first run that does not show a DDL commit yet, decoded already, hears of it, and sync waits for it", { timeout: 60_000 }, async () => {
+    const { name, sql } = await fresh();
+    await sql.query("create table parent (id int primary key, v text) partition by range (id)");
+    await sql.query("create table p1 partition of parent for values from (0) to (100)");
+    await sql.query("create table p2 (id int primary key, v text)");
+    await sql.query("insert into parent values (1, 'in p1')");
+    await sql.query("insert into p2 values (150, 'in p2')");
+    // The worker is decoding already, for another query.
+    const warm = await sql.watch<{ v: number }>("select v from t where id = 1", []);
+    const ddl = client(at(name), { max: 1 });
+    try {
+      // A commit in the WAL that no snapshot shows, for as long as a synchronous standby does not answer. ATTACH takes a lock a read passes.
+      await admin.query("alter system set synchronous_standby_names = 'nobody'");
+      await admin.query("select pg_reload_conf()");
+      await sleep(300);
+      const attaching = ddl.query("alter table parent attach partition p2 for values from (100) to (200)").then(() => {});
+      await until("the commit waits for the standby", 10_000, async () => (await admin.query(`select 1 from pg_stat_activity where datname = '${name}' and wait_event = 'SyncRep'`)).length > 0);
+      await warm.sync({ timeout: 5000 }).catch(() => {});
+      const live = await sql.watch<{ id: number }>("select id from parent order by id", [], { key: (r) => r.id });
+      assert.deepEqual(live.data, [{ id: 1 }]);
+      // Let go by a cancel, which leaves the commit in place: a reload would rerun every query, and hide what this is for.
+      await admin.query(`select pg_cancel_backend(pid) from pg_stat_activity where datname = '${name}' and wait_event = 'SyncRep'`);
+      await attaching;
+      await live.sync();
+      assert.deepEqual(live.data, [{ id: 1 }, { id: 150 }]);
+      await live.close();
+    } finally {
+      await admin.query("alter system reset synchronous_standby_names");
+      await admin.query("select pg_reload_conf()");
+      await warm.close();
+    }
+    await sql.end();
+    await ddl.end();
+    await admin.query(`drop database ${name} with (force)`);
+  });
+
   test("CREATE DATABASE with TEMPLATE = DEFAULT", async () => {
     await admin.query("create database slot_default_template template = default");
     await admin.query("drop database slot_default_template");

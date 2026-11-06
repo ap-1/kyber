@@ -1706,8 +1706,7 @@ apply_invalidations(State *st)
 		HASH_SEQ_STATUS seq;
 		SubEntry   *e;
 
-		if (st->streaming)
-			st->nrels = -1;
+		st->nrels = -1;
 		hash_seq_init(&seq, st->subs);
 		while ((e = hash_seq_search(&seq)) != NULL)
 			hit(st, e->sub);
@@ -1719,9 +1718,8 @@ apply_invalidations(State *st)
 			ByRel	   *br = hash_search(st->byrel, &relid, HASH_FIND, NULL);
 			dlist_iter	iter;
 
-			/* A read set registered before the commit of a transaction still open has to hear of its DDL too. */
-			if (st->streaming)
-				note_written(st, relid);
+			/* A read set registered later, whose snapshot does not show this commit yet, has to hear of its DDL too: it has no row to hear of it by. */
+			note_written(st, relid);
 			if (br == NULL)
 				continue;
 			dlist_foreach(iter, &br->watchers)
