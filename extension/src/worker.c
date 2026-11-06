@@ -663,7 +663,7 @@ request_xact_callback(XactEvent event, void *arg)
 			{
 				PendingRequest *p = lfirst(lc);
 				Size		size = offsetof(KyberRequest, data) + p->local->size;
-				dsa_pointer d = kyber_delivery_allocate(size);
+				dsa_pointer d = kyber_delivery_allocate_request(size);
 
 				if (!DsaPointerIsValid(d))
 					ereport(ERROR,

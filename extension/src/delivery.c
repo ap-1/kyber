@@ -431,6 +431,18 @@ kyber_delivery_allocate(Size size)
 	}
 }
 
+/*
+ * Memory for a request. A small one may evict, as a body may, since clients that lag should not keep the next one from subscribing; one the size of a channel's budget or more only takes what is free, or any role could evict every client with one long statement.
+ */
+dsa_pointer
+kyber_delivery_allocate_request(Size size)
+{
+	if (size < channel_budget())
+		return kyber_delivery_allocate(size);
+	kyber_delivery_attach();
+	return AllocHugeSizeIsValid(size) ? try_allocate(size) : InvalidDsaPointer;
+}
+
 static int
 compare_holders(const void *a, const void *b)
 {

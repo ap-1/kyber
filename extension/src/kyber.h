@@ -118,6 +118,7 @@ extern void kyber_delivery_attach(void);
 extern void kyber_delivery_set_limit(void);
 extern Size kyber_delivery_limit(void);
 extern dsa_pointer kyber_delivery_allocate(Size size);
+extern dsa_pointer kyber_delivery_allocate_request(Size size);
 extern void *kyber_delivery_address(dsa_pointer p);
 extern void kyber_delivery_free(dsa_pointer p);
 extern void kyber_delivery_stats(uint64 *bytes, uint64 *evictions);
