@@ -490,11 +490,19 @@ test("kyber.max_worker_memory crossed in one burst: those past it are told, the 
   q(`drop table if exists h_burst; create table h_burst (id int primary key, v int); insert into h_burst select g, g from generate_series(1, 2000) g;`);
   try {
     const worker = (liveOn("select count(*) from h_burst"), workerPid());
-    // One transaction, so that they all reach the worker at once: plans of different statements, each its own memory, and results it keeps digests of.
+    // Transactions as large as requests may hold in a database, so that they reach the worker in bursts: plans of different statements, each its own memory, and results it keeps digests of.
     const statements = Array.from({ length: 800 }, (_, i) => `select id, v + ${i} as w, '${"p".repeat(20_000)}' as pad from h_burst where id <= ${i % 7} order by id`);
     const channel = nextChannel++;
-    const r = q(`begin; ${statements.map((t) => `select id from kyber.subscribe(${channel}, $$${t}$$);`).join(" ")} commit;`);
-    must(r.ok, `the burst failed: ${r.err.slice(0, 160)}`);
+    for (let from = 0; from < statements.length; from += 200) {
+      const burst = `begin; ${statements.slice(from, from + 200).map((t) => `select id from kyber.subscribe(${channel}, $$${t}$$);`).join(" ")} commit;`;
+      let r = q(burst);
+      // Past that it is told to try again, once the worker has read those waiting.
+      for (let i = 0; i < 100 && !r.ok && r.err.includes("no room"); i++) {
+        await sleep(100);
+        r = q(burst);
+      }
+      must(r.ok, `the burst failed: ${r.err.slice(0, 160)}`);
+    }
     q(`update h_burst set v = v + 1 where id <= 7`);
     const seen = new Set<string>();
     const deadline = Date.now() + 120_000;

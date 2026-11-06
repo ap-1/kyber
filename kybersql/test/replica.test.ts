@@ -170,8 +170,8 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
     });
     const seconds = (Date.now() - t0) / 1000;
     const [{ bytes }] = (await primary.query<{ bytes: string }>("select (pg_current_wal_insert_lsn() - $1::pg_lsn)::text as bytes", [before])) as [{ bytes: string }];
-    // A record of running transactions is about 50 bytes: 20,000 of them would be a megabyte.
-    assert.ok(Number(bytes) < 2000 * (seconds + 2), `${bytes} bytes of WAL in ${seconds} s`);
+    // A record of running transactions is about 50 bytes: 20,000 of them would be a megabyte. The rest of the server may write some in that time, an autovacuum or a checkpoint.
+    assert.ok(Number(bytes) < 100_000 + 2000 * seconds, `${bytes} bytes of WAL in ${seconds} s`);
 
     const sql = client(primaryUrl, { max: 2, live: standbyUrl });
     // Its worker is up and its slot made, so a further watch waits for neither.

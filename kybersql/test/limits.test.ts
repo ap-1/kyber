@@ -64,7 +64,8 @@ describe("a rerun's limits", { skip: server }, () => {
   };
   const restart = async () => {
     await admin.query(`select pg_terminate_backend(pid) from pg_stat_activity where datname = '${name}' and backend_type = 'kyber worker'`);
-    for (let i = 0; i < 100 && (await admin.query(`select 1 from pg_replication_slots where database = '${name}'`)).length > 0; i++) await sleep(50);
+    // The worker too: its slot goes first, and a subscription made as it ends goes with it, which a client that reads hears, and these may not read.
+    for (let i = 0; i < 400 && (await admin.query(`select 1 from pg_replication_slots where database = '${name}' union all select 1 from pg_stat_activity where datname = '${name}' and backend_type = 'kyber worker'`)).length > 0; i++) await sleep(50);
   };
   const drop = async () => {
     await restart();
