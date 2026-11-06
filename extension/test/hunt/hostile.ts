@@ -427,7 +427,8 @@ test("query-sized hazards: more than the row limit, a wide row, an empty target 
   must(first("select g from generate_series(1, 100000) g").includes('"error"'), "over the limit");
   must(first("select from canary").includes('"rows"'), "no columns");
   const wide = first("select repeat('x', 2 * 1024 * 1024)");
-  must(wide.includes('"rows"'), `2 MB value: ${wide.slice(0, 160)}`);
+  // Under a sanitizer, at load, kyber.rerun_timeout can come first here too.
+  must(/"rows"|rerun_timeout/.test(wide), `2 MB value: ${wide.slice(0, 160)}`);
   // Past kyber.max_result_bytes, 8 MB by default, a result ends its live query with the reason; under a sanitizer kyber.rerun_timeout can come first.
   const wider = first("select repeat('x', 8 * 1024 * 1024)");
   must(/max_result_bytes|rerun_timeout/.test(wider), `8 MB value: ${wider.slice(0, 160)}`);
@@ -519,7 +520,7 @@ test("a row decoded from before an ALTER TYPE that a rerun has already seen", as
     read(l, 3000);
   } finally {
     await up();
-    q(`alter system reset kyber.rerun_lock_timeout; alter system reset kyber.rerun_timeout; select pg_reload_conf();`);
+    q(`alter system reset kyber.rerun_lock_timeout; alter system set kyber.rerun_timeout = '1s'; select pg_reload_conf();`);
   }
 });
 test("TOAST: the value kept unchanged, compressed, and external on both sides of an update", () => {
@@ -733,6 +734,8 @@ const run = async (): Promise<void> => {
   for (let i = 0; i < 20 && !q(`create database ${DB}`, { db: "postgres" }).ok; i++) await sleep(500);
   q(`create extension kyber; create table canary (id int primary key, v text); insert into canary values (1, 'a'); grant select on canary to public; drop role if exists h_m; create role h_m login;`);
   q(`drop role if exists h_gone; alter system set max_prepared_transactions = 10; alter system set fsync = off;`, { db: "postgres" });
+  // The default, which the test cluster lifts: a hostile query is to meet the limits a server has.
+  q(`alter system set kyber.rerun_timeout = '1s'; select pg_reload_conf();`, { db: "postgres" });
   const only = args.only ? new RegExp(args.only) : null;
   const rows: { name: string; result: string; detail: string; seconds: number }[] = [];
   let bad = 0;

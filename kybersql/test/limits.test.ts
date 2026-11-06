@@ -138,7 +138,7 @@ describe("a rerun's limits", { skip: server }, () => {
     const lower = await first("select nap(30), id from b where id = 4", { settings: ["statement_timeout", "50"] });
     assert.match(lower.error ?? "", /statement_timeout \(50 ms\)/);
     await fast.close();
-    await limits({ "kyber.rerun_timeout": "1000" });
+    await limits({ "kyber.rerun_timeout": "0" });
   });
 
   test("a rerun never queues behind a migration: its query stays dirty and catches up, and no subscriber's setting lifts the timeout", async () => {
@@ -213,7 +213,7 @@ describe("a rerun's limits", { skip: server }, () => {
       await sleep(10);
     }
     assert.equal(state, "idle");
-    await limits({ "kyber.rerun_timeout": "1000" });
+    await limits({ "kyber.rerun_timeout": "0" });
   });
 
   test("a session advisory lock does not outlive its rerun", async () => {
@@ -346,7 +346,7 @@ describe("a rerun's limits", { skip: server }, () => {
     const cheap = await new Live().subscribe("select id, v from a where id = 10");
     assert.ok((await cheap.next())?.rows);
     const hogs = new Live();
-    const statements = 6;
+    const statements = 12;
     for (let i = 0; i < statements; i++) await hogs.subscribe(`select busy(0.3), count(*) + ${i} as n from b`);
     const before = (await state()).reruns;
     let stop = false;
@@ -366,7 +366,8 @@ describe("a rerun's limits", { skip: server }, () => {
         waits.push(Date.now() - started);
       }
       waits.sort((x, y) => x - y);
-      assert.ok(waits[3]! < 1000, `the cheap query's middle wait was ${waits[3]} ms, with six expensive queries of 300 ms dirty`);
+      // Behind every one of them it would wait 3.6 s.
+      assert.ok(waits[3]! < 2000, `the cheap query's middle wait was ${waits[3]} ms, with twelve expensive queries of 300 ms dirty`);
       // Each takes 300 ms of the clock: how soon says nothing at load, only that they do.
       for (const deadline = Date.now() + 60_000; (await state()).reruns - before < statements * 2 && Date.now() < deadline; await sleep(50));
       assert.ok((await state()).reruns - before >= statements * 2, "the expensive queries still run");
@@ -391,7 +392,7 @@ describe("a rerun's limits", { skip: server }, () => {
     assert.equal(refused.code, "57014");
     assert.match(refused.error ?? "", /refuses/);
     assert.ok((await first("select id from a where id = 2")).rows, "every other query carries on");
-    await limits({ "kyber.rerun_timeout": "1000" });
+    await limits({ "kyber.rerun_timeout": "0" });
   });
 
   test("a subscriber's settings tighten what a run may use, and cannot end the worker", { timeout: 60_000 }, async () => {
@@ -464,7 +465,7 @@ describe("a rerun's limits", { skip: server }, () => {
       assert.match(refused.error ?? "", /refuses/);
     } finally {
       await held.end();
-      await limits({ "kyber.rerun_timeout": "1000" });
+      await limits({ "kyber.rerun_timeout": "0" });
     }
   });
 });
