@@ -272,6 +272,64 @@ describe("a live query's handle", { skip }, () => {
     });
   });
 
+  describe("a database in another encoding", () => {
+    /** A database of an encoding, and a table; the worker's digests must be of what the client reads, UTF-8. */
+    const encoded = async (name: string, encoding: string, run: (c: Postgres) => Promise<void>) => {
+      await dropWithWorker(admin, name);
+      await admin.query(`create database ${name} encoding '${encoding}' locale 'C' template template0`);
+      const c = new Postgres(dbUrl(name), { max: 3 });
+      try {
+        await c.query("create extension kyber");
+        await c.query("create table t (id int primary key, owner int not null, s text not null)");
+        await c.query("create index on t (owner)");
+        await run(c);
+      } finally {
+        await c.end();
+        await dropWithWorker(admin, name);
+      }
+    };
+    const text = "select id, s from t where owner = 1 order by id";
+    /** Every way a result reaches the client: whole, and as edits from a rerun and from the delta path. */
+    const delivers = async (c: Postgres, values: string[]) => {
+      await c.query("insert into t values (1, 1, $1)", [values[0]]);
+      const live = await c.watch<{ id: number; s: string }>(text, [], { key: (r) => r.id });
+      assert.deepEqual(live.data, await c.query(text));
+      assert.equal(live.data[0]!.s, values[0]);
+      for (let i = 0; i < 3; i++) {
+        await c.query("insert into t values ($1, 1, $2)", [10 + i, values[(i + 1) % values.length]]);
+        await c.query("update t set s = $1 where id = 1", [values[i % values.length]]);
+        await live.sync();
+        assert.deepEqual(live.data, await c.query(text));
+      }
+      // A rerun, off the delta path.
+      const count = await c.watch<{ n: string; m: string }>("select count(*)::text as n, max(s) as m from t where owner = 1");
+      await c.query("update t set s = $1 where id = 10", [`${values[0]}!`]);
+      await count.sync();
+      assert.deepEqual(count.data, await c.query("select count(*)::text as n, max(s) as m from t where owner = 1"));
+      assert.equal(live.status, "live");
+      assert.equal(live.repairs, 0);
+      assert.equal(count.repairs, 0);
+      await live.close();
+      await count.close();
+    };
+
+    test("LATIN1: every result reaches the client, none repaired", { timeout: 30_000 }, () => encoded("kyber_test_latin1", "LATIN1", (c) => delivers(c, ["é", "plain", "Ünï çødé ñ"])));
+
+    test("EUC_JP, whose characters are several bytes, and others in UTF-8", { timeout: 30_000 }, () => encoded("kyber_test_eucjp", "EUC_JP", (c) => delivers(c, ["日本語", "plain", "カナ"])));
+
+    test("SQL_ASCII: what is UTF-8 is read as itself, and what is not is refused, since a client would read another value", { timeout: 30_000 }, () =>
+      encoded("kyber_test_sqlascii", "SQL_ASCII", async (c) => {
+        await delivers(c, ["é", "plain", "日本語"]);
+        const live = await c.watch<{ id: number; s: string }>(text, [], { key: (r) => r.id });
+        const reading = live[Symbol.asyncIterator]().next();
+        await c.query(`update t set s = E'\\xE9' where id = 1`);
+        await assert.rejects(reading, /invalid byte sequence for encoding "UTF8"/);
+        assert.equal(live.status, "error");
+        await assert.rejects(c.watch(text), /invalid byte sequence for encoding "UTF8"/);
+      }),
+    );
+  });
+
   describe("a typed Standard Query, as query() does, refuses a result whose columns are not its own", () => {
     const typed = (names: string[]) =>
       ({
