@@ -315,6 +315,19 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
     await sleep(300);
   });
 
+  test("with no live query left, a standby's worker ends and its slot goes, and the next watch starts another", { timeout: 180_000 }, async () => {
+    const sql = client(primaryUrl, { max: 4, live: standbyUrl });
+    const live = await sql.watch<{ id: number }>("select id from items where id = 11");
+    await live.sync();
+    await live.close();
+    await until("the worker ends", async () => (await server(standby)).worker === 0, 120_000);
+    assert.deepEqual(await standby.query("select slot_name from pg_replication_slots where slot_type = 'logical'"), []);
+    const again = await sql.watch<{ id: number }>("select id from items where id = 12");
+    assert.deepEqual(again.data, [{ id: 12 }]);
+    await again.close();
+    await sql.end();
+  });
+
   test("a standby restart reaches the driver as subscribing again, not an error", { timeout: 120_000 }, async () => {
     const sql = client(primaryUrl, { max: 4, live: standbyUrl });
     const live = await sql.watch<{ id: number; title: string }>("select id, title from items where owner = 7 order by id", [], { key: (r) => r.id });

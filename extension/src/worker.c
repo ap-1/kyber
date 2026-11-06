@@ -6823,12 +6823,7 @@ kyber_worker_main(Datum arg)
 			idle_since = 0;
 		else if (idle_since == 0)
 			idle_since = GetCurrentTimestamp();
-		/*
-		 * On a standby it stays: a new slot there waits for the primary to log its running
-		 * transactions, which a quiet primary does not, so a worker started once answers the next
-		 * subscription at once. It holds little: its slot follows the WAL it reads.
-		 */
-		else if (!in_recovery && TimestampDifferenceExceeds(idle_since, GetCurrentTimestamp(), IDLE_EXIT_MS))
+		else if (TimestampDifferenceExceeds(idle_since, GetCurrentTimestamp(), IDLE_EXIT_MS))
 		{
 			bool		quiet;
 
