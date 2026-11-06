@@ -51,7 +51,6 @@
 #include "utils/fmgroids.h"
 #include "utils/guc.h"
 #include "utils/hsearch.h"
-#include "utils/json.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/rel.h"
@@ -135,7 +134,6 @@ typedef struct EstateHooks
 
 static ExecutorStart_hook_type prev_ExecutorStart = NULL;
 
-bool		kyber_capture_in_server = false;
 static bool capturing = false;
 static uint64 generation = 0;
 static MemoryContext cap_cxt = NULL;
@@ -244,9 +242,9 @@ binary_io(Oid type, Oid *send)
 static char *
 binary_hex(Oid send, Datum value)
 {
-	/* In the worker, in the server's encoding, which the plugin compares in, whatever a function's SET clause says. */
+	/* In the server's encoding, which the plugin compares in, whatever a function's SET clause says. */
 	int			encoding = pg_get_client_encoding();
-	bool		convert = kyber_capture_in_server && encoding != GetDatabaseEncoding();
+	bool		convert = encoding != GetDatabaseEncoding();
 	bytea	   *b;
 	size_t		len;
 	char	   *hex;
@@ -1182,23 +1180,18 @@ append_bytes(StringInfo s, const char *tag, const char *value)
 }
 
 /*
- * The read set as the decoder reads it, and as JSON for the driver. The read set opens with the
+ * The read set as the decoder reads it. The read set opens with the
  * snapshot the query ran in: the decoder reports every recent commit it does not show that wrote
  * a table the query read, since a commit can be in the WAL before the read set and still not be
  * visible to the query.
  */
 void
-kyber_capture_end(StringInfo readset, StringInfo json)
+kyber_capture_end(StringInfo readset)
 {
 	ListCell   *lc;
-	bool		first = true;
 
 	if (!capturing && cap_refused == NULL)
-	{
-		if (json)
-			appendStringInfoString(json, "{\"relations\":[],\"refused\":\"No capture is active\"}");
 		return;
-	}
 	{
 		Snapshot	snap = GetActiveSnapshot();
 		int			i;
@@ -1215,22 +1208,9 @@ kyber_capture_end(StringInfo readset, StringInfo json)
 	foreach(lc, cap_depends)
 		appendStringInfo(readset, "D %u\n", lfirst_oid(lc));
 
-	if (json)
-		appendStringInfoString(json, "{\"relations\":[");
 	foreach(lc, cap_rels)
 	{
 		CapRel	   *rel = lfirst(lc);
-
-		if (json)
-		{
-			if (!first)
-				appendStringInfoChar(json, ',');
-			first = false;
-			appendStringInfo(json, "{\"oid\":%u,\"name\":", rel->relid);
-			escape_json(json, rel->name);
-			appendStringInfo(json, ",\"coarse\":%s,\"ranges\":%d,\"keys\":%ld}",
-							 rel->coarse ? "true" : "false", list_length(rel->ranges), rel->nkeys);
-		}
 
 		if (rel->coarse)
 		{
@@ -1277,14 +1257,6 @@ kyber_capture_end(StringInfo readset, StringInfo json)
 				append_bytes(readset, "I", e->key);
 		}
 	}
-	if (json == NULL)
-		return;
-	appendStringInfoString(json, "],\"refused\":");
-	if (cap_refused)
-		escape_json(json, cap_refused);
-	else
-		appendStringInfoString(json, "null");
-	appendStringInfoChar(json, '}');
 }
 
 bool
@@ -1329,7 +1301,7 @@ kyber_capture_watches(void (*add) (int cacheid, uint32 hash))
 		add(list_nth_int(cap_watches, i), (uint32) list_nth_int(cap_watches, i + 1));
 }
 
-/* Why the capture was refused, as kyber_capture_end's JSON says it, copied before the capture ends. */
+/* Why the capture was refused, copied before the capture ends. */
 char *
 kyber_capture_refusal(void)
 {

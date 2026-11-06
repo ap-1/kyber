@@ -140,7 +140,6 @@ typedef struct DSub
 	bool		hit_delta;		/* the worker holds every change of hit_xid that reached it */
 	List	   *watchers;		/* its entries in the index by relation */
 	bool		indexed_all;	/* in the list of read sets that watch everything */
-	bool		in_process;		/* registered by the worker, so its values are in the server's encoding */
 	bool		has_text;		/* text says what it was parsed from, and nothing has changed it since */
 	KyberRowHash text;			/* its read set past the snapshot, keyed as a result's rows are */
 	dlist_node	all_node;
@@ -413,13 +412,13 @@ binary_size(Oid type)
  * Whether equality on a column is equality of its bytes, so that a value equal to the term's has the
  * term's hash. It must never say so of a value equal with other bytes: that would be a missed change.
  * The fixed-size types above are. `text` and `varchar` are under a deterministic collation, whose
- * equality compares bytes, and whose values are in the server's encoding only where the worker
- * captured them; a nondeterministic one makes 'a' equal 'A'. `bytea` is. Not `bpchar`, which ignores
+ * equality compares bytes, and whose values are in the server's encoding;
+ * a nondeterministic one makes 'a' equal 'A'. `bytea` is. Not `bpchar`, which ignores
  * trailing spaces, `numeric` (1.0 = 1.00), `interval`, floats, `citext`, a domain or any other type,
  * which stay on the scan list and are compared by their own operators.
  */
 static bool
-bytes_decide(DSub *sub, DTerm *t)
+bytes_decide(DTerm *t)
 {
 	switch (t->coltype)
 	{
@@ -429,7 +428,7 @@ bytes_decide(DSub *sub, DTerm *t)
 				HeapTuple	tp;
 				bool		deterministic;
 
-				if (!sub->in_process || t->type != TEXTOID || t->fn != F_TEXTEQ)
+				if (t->type != TEXTOID || t->fn != F_TEXTEQ)
 					return false;
 				tp = SearchSysCache1(COLLOID, ObjectIdGetDatum(t->coll));
 				if (!HeapTupleIsValid(tp))
@@ -453,7 +452,7 @@ index_term(DSub *sub, DTerm *t, uint64 *hash)
 	char	   *bytes;
 	Size		len;
 
-	if (t->kind != 'v' || !bytes_decide(sub, t))
+	if (t->kind != 'v' || !bytes_decide(t))
 		return false;
 	if (size > 0 && hexlen != (size_t) size * 2)
 		return false;
@@ -1204,7 +1203,6 @@ kyber_decoder_set(LogicalDecodingContext *ctx, int64 id, const char *readset, Si
 		sub->id = id;
 		sub->cxt = cxt;
 		sub->hit_xid = InvalidTransactionId;
-		sub->in_process = true;
 		if (!good || parse_readset(sub, p, end))
 			sub->all = true;
 		else

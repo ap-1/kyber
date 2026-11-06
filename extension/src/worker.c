@@ -4080,7 +4080,7 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 			initStringInfo(&capture);
 			coarse = kyber_capture_coarse(batch);
 			kyber_capture_watches(add_catalog_watch);
-			kyber_capture_end(&capture, NULL);
+			kyber_capture_end(&capture);
 			kyber_capture_reset();
 			if (refused)
 				ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED), errmsg("%s", why)));
@@ -5787,7 +5787,7 @@ run_family(FamilyMember *members, int n, MemoryContext results, instr_time batch
 				}
 				if (i == 0)
 					kyber_capture_watches(add_catalog_watch);
-				kyber_capture_end(&members[i].readset, NULL);
+				kyber_capture_end(&members[i].readset);
 				/* The query's turn is done, and its time: nothing after this is its to answer for. */
 				disarm_rerun_limits();
 				delta_after_run(q, k->plan, dest.result, seen, dest.seed);
@@ -6599,7 +6599,6 @@ kyber_worker_main(Datum arg)
 	session_lock_timeout = LockTimeout;
 	/* Values travel between the observer and the plugin in the server's encoding, whatever ALTER DATABASE … SET said. */
 	SetConfigOption("client_encoding", GetDatabaseEncodingName(), PGC_USERSET, PGC_S_SESSION);
-	kyber_capture_in_server = true;
 
 	if (!pg_strong_random(row_key, sizeof(row_key)))
 		elog(ERROR, "kyber: could not draw the key of the worker's row hashes");
