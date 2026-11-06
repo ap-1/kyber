@@ -293,6 +293,37 @@ describe("delivery in shared memory", { skip }, () => {
     await sql.query("select kyber.unsubscribe($1)", [mine.id]);
   });
 
+  test("a reader begun as watch() resolves sees every change since initialData, even one in the reply that held it", async () => {
+    await sql.query("create table if not exists early (id int primary key, v int)");
+    await sql.query("truncate early");
+    await sql.query("insert into early values (1, 1)");
+    let release!: () => void;
+    const paused = new Promise<void>((r) => (release = r));
+    faults.listen = () => paused;
+    const client = new Postgres(db, { max: 4 });
+    try {
+      const reruns = (await server()).reruns;
+      const watching = client.watch<{ id: number; v: number }>("select id, v from early order by id", []);
+      for (let i = 0; i < 100 && (await server()).reruns === reruns; i++) await sleep(50);
+      await sql.query("insert into early values (2, 2)");
+      const [{ pos }] = (await sql.query<{ pos: string }>("select kyber.position()::text as pos")) as [{ pos: string }];
+      for (let i = 0; i < 100 && (await sql.query("select 1 where ((kyber.server()::json)->>'processed')::pg_lsn >= $1::pg_lsn", [pos])).length === 0; i++) await sleep(50);
+      release();
+      const live = await watching;
+      const reader = new Reader(live);
+      await live.sync();
+      assert.deepEqual(live.initialData, [{ id: 1, v: 1 }]);
+      assert.deepEqual(live.data, [{ id: 1, v: 1 }, { id: 2, v: 2 }]);
+      await reader.next();
+      assert.equal((await reader.next(2000)).events.length, 1, "the change in the reply with the first result reached the reader");
+      await live.close();
+    } finally {
+      release();
+      faults.listen = undefined;
+      await client.end();
+    }
+  });
+
   test("a worker that ended holds nothing, and kyber.server() says so", async () => {
     const mine = await subscribe("7700000098", "select 43 as answer");
     await first("7700000098", mine.epoch);

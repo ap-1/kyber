@@ -193,7 +193,7 @@ export interface LiveQuery<T> extends AsyncIterable<LiveEvent<T>>, AsyncDisposab
    * worker's (a delivery missed or seen twice, or a digest that differs) and was made again.
    */
   readonly repairs: number;
-  /** The changes, as they are delivered after the iteration starts. Ending a loop ends only that loop. */
+  /** The changes, as they are delivered after the iteration starts; begun as soon as `watch()` resolves, every change since `initialData`. Ending a loop ends only that loop. */
   [Symbol.asyncIterator](): AsyncIterator<LiveEvent<T>>;
   /** One batch per delivery of changes, with the txids it covers. */
   batches(): AsyncIterable<LiveBatch<T>>;
@@ -218,6 +218,8 @@ class LiveHandle<T> implements LiveQuery<T> {
   readonly #options: WatchOptions<T>;
   readonly #sub: Subscription<T>;
   #consumers = new Set<Consumer>();
+  /** What was delivered in the reply that held the first result, while whoever awaits `watch()` could not yet read it. */
+  #early: LiveBatch<T>[] | undefined;
   #closed = false;
   #error: unknown;
   #initial: T | undefined;
@@ -291,6 +293,10 @@ class LiveHandle<T> implements LiveQuery<T> {
 
   #iterate(mode: Consumer["mode"]): AsyncIterator<any> {
     const consumer: Consumer = { mode, queue: [], wake: undefined, error: this.#error, done: this.#closed && this.#error === undefined };
+    for (const batch of this.#early ?? []) {
+      if (mode === "batches") consumer.queue.push(batch);
+      else consumer.queue.push(...batch.events);
+    }
     if (!this.#closed) this.#consumers.add(consumer);
     const finish = async () => {
       consumer.done = true;
@@ -337,6 +343,9 @@ class LiveHandle<T> implements LiveQuery<T> {
     }
     this.#initial = deepFreeze(value);
     this.#data = again();
+    // A reply can hold the first result and what came next. Whoever awaits watch() runs only after this reply is read, and reads from `initialData`, so what came next waits for its reader until then.
+    this.#early = [];
+    setImmediate(() => (this.#early = undefined));
     this.#settle?.resolve(this);
     this.#settle = undefined;
   }
@@ -344,6 +353,7 @@ class LiveHandle<T> implements LiveQuery<T> {
   /** Called by the subscription with each delivery of changes. */
   deliver(batch: LiveBatch<T>): void {
     this.#apply(batch);
+    this.#early?.push(batch);
     for (const c of this.#consumers) {
       if (c.mode === "batches") c.queue.push(batch);
       else c.queue.push(...batch.events);
