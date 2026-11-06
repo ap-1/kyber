@@ -91,6 +91,8 @@ extern bool kyber_decoder_delta(struct LogicalDecodingContext *ctx, int64 id, Oi
 extern const char *kyber_decoder_sole_key(struct LogicalDecodingContext *ctx, int64 id);
 extern void kyber_decoder_drop_key(struct LogicalDecodingContext *ctx, int64 id, const char *key);
 extern void kyber_decoder_forget_text(struct LogicalDecodingContext *ctx, int64 id);
+extern void kyber_decoder_settle(struct LogicalDecodingContext *ctx, TransactionId xmin, XLogRecPtr lsn);
+extern void kyber_empty_caches_in_replay(void);
 
 /* worker.c */
 extern void kyber_worker_init(void);

@@ -1806,6 +1806,15 @@ empty_caches(void)
 	CommitTransactionCommand();
 }
 
+/* The same inside a replay, whose transaction is open and whose catalog reads are historic: what it read of the catalog may not be what is true now. */
+void
+kyber_empty_caches_in_replay(void)
+{
+	emptying_caches = true;
+	InvalidateSystemCaches();
+	emptying_caches = false;
+}
+
 static void
 count_invalidations(void)
 {
@@ -2561,6 +2570,7 @@ start_decoding(void)
 {
 	char		name[NAMEDATALEN];
 	MemoryContext old;
+	TransactionId settled_xmin;
 
 #if PG_VERSION_NUM >= 190000
 	CheckLogicalDecodingRequirements(false);
@@ -2580,6 +2590,14 @@ start_decoding(void)
 	disallow_plugin();
 	confirmed = MyReplicationSlot->data.confirmed_flush;
 	worker_slot = MyReplicationSlot;
+	/*
+	 * The oldest transaction running now, on a standby too: whatever the snapshot builder missed had ended before its consistent point, which took every transaction older than it ending.
+	 */
+	SetCurrentStatementStartTimestamp();
+	StartTransactionCommand();
+	settled_xmin = GetLatestSnapshot()->xmin;
+	CommitTransactionCommand();
+	kyber_decoder_settle(dctx, settled_xmin, confirmed);
 	XLogBeginRead(dctx->reader, MyReplicationSlot->data.restart_lsn);
 	clear_decoding_flag();
 	set_slot_state(SLOT_READY);
