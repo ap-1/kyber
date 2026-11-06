@@ -1,6 +1,6 @@
 // The delta path against every column type, session setting and TOAST case: a state it works out must be, byte for byte, the state a run prints. Each statement is held live, reading the worker's own text, with kyber.delta_check_seconds at 0 so that nothing repairs a difference; writes go by; then a new subscription to the same query makes a run, whose whole result is compared with the rows the edits built.
 //
-//   env -u NODE_COMPAT nub extension/test/hunt/delta.ts --url <url of a throwaway server's database> [--bin <its bin directory, for prepared transactions, which the driver does not send>] [--only <regex>] [--out <file>]
+//   env -u NODE_COMPAT nub extension/test/hunt/delta.ts --url <url of a throwaway server's database> [--bin <its bin directory, for prepared transactions, which the driver does not send>] [--only <regex>] [--out <file>] [--wait <ms a statement may take to catch up, 20000>]
 //
 // It says, per type, how many changes took the path: a type that never does proved nothing.
 import { execFileSync } from "node:child_process";
@@ -9,7 +9,7 @@ import { join } from "node:path";
 import { parseArgs } from "node:util";
 import { Postgres } from "../../../kybersql/src/index.ts";
 
-const { values: args } = parseArgs({ options: { url: { type: "string" }, bin: { type: "string" }, only: { type: "string" }, out: { type: "string" } } });
+const { values: args } = parseArgs({ options: { url: { type: "string" }, bin: { type: "string" }, only: { type: "string" }, out: { type: "string" }, wait: { type: "string", default: "20000" } } });
 const sql = new Postgres(args.url!, { max: 4 });
 const q = <T = Record<string, string>>(text: string, params: unknown[] = []) => sql.query<T>(text, params as never) as unknown as Promise<T[]>;
 const server = async () => JSON.parse((await q<{ s: string }>("select kyber.server() as s"))[0]!.s) as Record<string, number>;
@@ -33,7 +33,7 @@ class Raw {
     return this;
   }
   /** Everything up to every commit so far. */
-  async catchUp(ms = 20_000) {
+  async catchUp(ms = Number(args.wait)) {
     const [{ pos }] = (await q<{ pos: string }>("select kyber.position()::text as pos")) as [{ pos: string }];
     const deadline = Date.now() + ms;
     while (Date.now() < deadline) {
@@ -48,6 +48,13 @@ class Raw {
             return (BigInt(`0x${a}`) << 32n) | BigInt(`0x${b}`);
           };
           reached = n(processed) >= n(pos);
+          continue;
+        }
+        // Left unread past a lease, as a slow build leaves a statement while the others are compared: its channel starts over, as a client's would.
+        if (r.body.startsWith('{"expired"')) {
+          await this.open();
+          this.after = "0";
+          this.whole = 0;
           continue;
         }
         if (r.sub !== this.id) continue;
@@ -106,6 +113,8 @@ const check = async (name: string, statements: string[], batches: (string | (() 
       if (JSON.stringify(run.rows) !== JSON.stringify(l.rows)) res.failures.push(`after ${batch.join("; ").slice(0, 200)}: ${l.text} [${settings.join(",")}]\n   built ${JSON.stringify(l.rows).slice(0, 500)}\n   run   ${JSON.stringify(run.rows).slice(0, 500)}`);
     }
   }
+  // A group whose statements all failed compared nothing, which must not read as a pass.
+  if (res.compared === 0) res.failures.push(`nothing compared: ${lives[0]?.error ?? "no statement"}`);
   for (const l of lives) await l.close();
   const after = await server();
   // A worker that started during the group counts from nothing.
@@ -185,7 +194,7 @@ const types: [string, string[]][] = [
 ];
 const styles: [string, string[]][] = [
   ["", []],
-  [" under other settings", ["TimeZone", "Asia/Tokyo", "DateStyle", "SQL, DMY", "IntervalStyle", "sql_standard", "extra_float_digits", "-5", "bytea_output", "escape", "lc_monetary", "C", "xmlbinary", "hex", "standard_conforming_strings", "off"]],
+  [" under other settings", ["TimeZone", "Asia/Tokyo", "DateStyle", "SQL, DMY", "IntervalStyle", "sql_standard", "extra_float_digits", "-5", "bytea_output", "escape", "lc_monetary", "C", "xmlbinary", "hex", ...(version >= 190000 ? [] : ["standard_conforming_strings", "off"])]],
 ];
 let table = 0;
 for (const [type, values] of types) {

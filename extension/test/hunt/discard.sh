@@ -21,7 +21,7 @@ for flags in "--ddl" "--chaos"; do
   if env -u NODE_COMPAT nub "$here/fuzz.ts" --url "$url" --seed 1 --seeds "$seeds" --rounds 3 --queries 12 --writers 2 --sync-timeout 900000 $flags --log "$log" --out "$results/$name" --max-failures 20 > "$results/$name.log" 2>&1; then echo "$name pass"; else echo "$name FAIL, see $results/$name.log"; fail=1; fi
   grep -hE "seeds from|left behind" "$results/$name.log" | cut -c1-120
 done
-if env -u NODE_COMPAT nub "$here/delta.ts" --url "$url" --only '^(int4|text|jsonb|timestamptz|numeric|toast|generated.*)$' --out "$results/delta.json" > "$results/delta.log" 2>&1; then echo "delta pass"; else echo "delta FAIL, see $results/delta.log"; fail=1; fi
+if env -u NODE_COMPAT nub "$here/delta.ts" --url "$url" --wait 600000 --only '^(int4|text|jsonb|timestamptz|numeric|toast|generated.*)$' --out "$results/delta.json" > "$results/delta.log" 2>&1; then echo "delta pass"; else echo "delta FAIL, see $results/delta.log"; fail=1; fi
 tail -1 "$results/delta.log" | cut -c1-200
 psql_ -Atc "select kyber.server()" | cut -c1-400
 cp "$log" "$results/server.log"
