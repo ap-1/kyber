@@ -164,6 +164,11 @@ function deepFreeze<T>(value: T): T {
   return value;
 }
 
+/** A result as `data` keeps it: a list is changed in place, so one a decode froze is copied. */
+function changeable<T>(value: T): T {
+  return Array.isArray(value) && Object.isFrozen(value) ? ([...value] as T) : value;
+}
+
 // ---------------------------------------------------------------------------------------------
 
 interface Consumer {
@@ -336,7 +341,7 @@ class LiveHandle<T> implements LiveQuery<T> {
       return;
     }
     this.#initial = deepFreeze(value);
-    this.#data = again();
+    this.#data = changeable(again());
     this.#settle?.resolve(this);
     this.#settle = undefined;
   }
@@ -362,7 +367,7 @@ class LiveHandle<T> implements LiveQuery<T> {
   #apply(batch: LiveBatch<T>): void {
     const data = this.#data;
     if (!Array.isArray(data) || !Array.isArray(batch.value)) {
-      this.#data = batch.value;
+      this.#data = changeable(batch.value);
       return;
     }
     if (!batch.resynced)
@@ -665,7 +670,8 @@ export class LiveManager {
     sub.state = next;
     if (!sub.started) {
       sub.started = true;
-      sub.query.start(value, () => sub.statement.decode(run.rows, run.fields));
+      // Decoded again from a copy: a decode may return the rows it was given, and the first is frozen.
+      sub.query.start(value, () => sub.statement.decode(run.rows.map((r) => r.slice()), run.fields));
       return;
     }
     const events: LiveEvent<T>[] = [];

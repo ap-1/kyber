@@ -43,4 +43,38 @@ describe("a live query's handle", { skip }, () => {
     await live.close();
     await db.query("drop table big");
   });
+
+  describe("a Standard Query's decode may return what it was given, or anything frozen", () => {
+    const standard = (text: string, decode: (rows: readonly (readonly (string | null)[])[]) => unknown) =>
+      ({ "~standard": { version: 1, vendor: "test", query: { dialect: "postgres", text, encode: () => [], decode, ordered: true } } }) as unknown as StandardQueryV1<{}, (string | null)[][], "postgres"> & { readonly "~standard": { readonly query: { readonly ordered: true } } };
+    before(async () => {
+      await db.query("create table raw (id int primary key, v text not null)");
+    });
+
+    for (const [name, decode] of [
+      ["its rows as they are", (rows) => rows],
+      ["a new list of the same rows", (rows) => rows.map((r) => r)],
+      ["a frozen list", (rows) => Object.freeze(rows.map((r) => [...r]))],
+    ] as [string, (rows: readonly (readonly (string | null)[])[]) => unknown][])
+      test(name, async () => {
+        await db.query("truncate raw");
+        await db.query("insert into raw values (1, 'a'), (2, 'b')");
+        const live = await db.watch(standard("select id::text, v from raw order by id", decode));
+        const first = [["1", "a"], ["2", "b"]];
+        assert.deepEqual(live.data, first);
+        assert.ok(Object.isFrozen(live.initialData));
+        // An edit, a row added and one removed, and each reaches data, and never the first result.
+        await db.query("update raw set v = 'x' where id = 2");
+        await live.sync();
+        assert.deepEqual(live.data, [["1", "a"], ["2", "x"]]);
+        await db.query("insert into raw values (3, 'c')");
+        await db.query("delete from raw where id = 1");
+        await live.sync();
+        assert.deepEqual(live.data, [["2", "x"], ["3", "c"]]);
+        assert.equal(live.status, "live");
+        assert.deepEqual(live.initialData, first);
+        assert.equal(live.repairs, 0);
+        await live.close();
+      });
+  });
 });
