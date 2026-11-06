@@ -3692,8 +3692,19 @@ rerun_planner(Query *parse, const char *query_string, int cursor_options, ParamL
 #else
 	stmt = prev_planner_hook ? prev_planner_hook(parse, query_string, cursor_options, bound_params) : standard_planner(parse, query_string, cursor_options, bound_params);
 #endif
-	if (rerun_query != NULL && kyber_plan_emits_message(stmt))
-		ereport(ERROR, (errcode(ERRCODE_READ_ONLY_SQL_TRANSACTION), errmsg("cannot execute pg_logical_emit_message() in a read-only transaction")));
+	/* A built-in function never reaches a call-time hook, and a PL/pgSQL simple expression never reaches the executor, but every plan comes through here. */
+	if (rerun_query != NULL)
+	{
+		bool		emits = false;
+		const char *slot_call = kyber_plan_refused_call(stmt, &emits);
+
+		if (emits)
+			ereport(ERROR, (errcode(ERRCODE_READ_ONLY_SQL_TRANSACTION), errmsg("cannot execute pg_logical_emit_message() in a read-only transaction")));
+		if (slot_call)
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("The query calls %s(), which works on replication slots: the worker that runs live queries holds one", slot_call)));
+	}
 	return stmt;
 }
 
@@ -6599,6 +6610,11 @@ worker_exit(int code, Datum arg)
 		db->requests = InvalidDsaPointer;
 		db->memory = 0;
 		db->decoding = 0;
+		db->nqueries = 0;
+		db->nsubs = 0;
+		db->nplans = 0;
+		db->ndelta = 0;
+		db->ncoarse = 0;
 	}
 	if (db->latch == MyLatch)
 		db->latch = NULL;

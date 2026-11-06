@@ -51,7 +51,7 @@ $jit
 CONF
 printf 'host all kyber_scram 127.0.0.1/32 scram-sha-256\nhost all kyber_md5 127.0.0.1/32 md5\n' | cat - "$data/pg_hba.conf" > "$data/h" && mv "$data/h" "$data/pg_hba.conf"
 [ "$(id -u)" = 0 ] && chown postgres "$data"/*
-log=/tmp/hunt.log; touch "$log"; chmod 666 "$log"
+log="$results/server.log"; touch "$log"; chmod 666 "$log"
 pg "$bin/pg_ctl" -D "$data" -o "-p $port -k /tmp" -l "$log" -w start > /dev/null
 psql_() { "$bin/psql" -h /tmp -p "$port" -U postgres -d postgres -X -q "$@"; }
 psql_ -c "create extension kyber" -c "set password_encryption='scram-sha-256'" -c "create role kyber_scram login password 'secret'" -c "set password_encryption='md5'" -c "create role kyber_md5 login password 'secret'" 2>/dev/null
@@ -65,8 +65,9 @@ if want suites; then
 fi
 want corpus && run corpus n "$here/corpus.ts" --bin "$bin" --port "$port" --log "$log" --source "$source" --libdir "$libdir" --contrib --out "$results/corpus"
 want hostile && run hostile n "$here/hostile.ts" --bin "$bin" --port "$port" --log "$log" --out "$results/hostile.md"
-want fuzz && run fuzz n "$here/fuzz.ts" --url "$url" --seed 1 --seeds 8 --rounds 6 --ddl --log "$log" --out "$results/fuzz"
-cp "$log" "$results/server.log"; cp /tmp/kyber-hunt.* "$results/" 2>/dev/null
+want fuzz && run fuzz n "$here/fuzz.ts" --url "$url" --seed 1 --seeds "${HUNT_FUZZ_SEEDS:-8}" --rounds 6 --ddl --log "$log" --out "$results/fuzz"
+want chaos && run fuzz-chaos n "$here/fuzz.ts" --url "$url" --seed 1000 --seeds "${HUNT_FUZZ_SEEDS:-8}" --rounds 6 --chaos --log "$log" --out "$results/fuzz-chaos"
+cp /tmp/kyber-hunt.* "$results/" 2>/dev/null
 pg "$bin/pg_ctl" -D "$data" -m fast stop > /dev/null 2>&1
 echo "traps: $(grep -c TRAP: "$results/server.log"), abnormal exits: $(grep -cE 'terminated by signal' "$results/server.log"), sanitizer files: $(ls "$results"/kyber-hunt.* 2>/dev/null | wc -l)"
 exit "$fail"

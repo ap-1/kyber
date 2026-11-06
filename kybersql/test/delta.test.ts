@@ -930,4 +930,41 @@ describe("the delta path", { skip }, () => {
       await restart();
     }
   });
+
+  test("a virtual generated column is worked out by a run: a change holds NULL for it", async () => {
+    const [{ v }] = (await sql.query<{ v: number }>("select current_setting('server_version_num')::int as v")) as [{ v: number }];
+    if (v < 180000) return;
+    await sql.query("create table delta_virtual (id int primary key, a int, g int generated always as (a * 2) virtual, s int generated always as (a * 3) stored)");
+    await sql.query("insert into delta_virtual (id, a) values (1, 1)");
+    for (const text of ["select id, g from delta_virtual order by id", "select id, s from delta_virtual where g > 0 order by id", "select id, g, s from delta_virtual order by g, id"]) {
+      const live = await sql.watch<Record<string, number>>(text, []);
+      await sql.query("insert into delta_virtual (id, a) values (2, 2)");
+      await live.sync();
+      assert.deepEqual(live.data, await sql.query(text), text);
+      await sql.query("delete from delta_virtual where id = 2");
+      await live.sync();
+      await live.close();
+    }
+    // A stored one needs no run.
+    const live = await sql.watch<Record<string, number>>("select id, s from delta_virtual order by id", []);
+    await sql.query("insert into delta_virtual (id, a) values (2, 2)");
+    await live.sync();
+    assert.deepEqual(live.data, await sql.query("select id, s from delta_virtual order by id"));
+    await live.close();
+  });
+
+  test("kyber.max_result_bytes holds as changes add to a result: the run they send it to ends it", async () => {
+    await sql.query("create table delta_bytes (id int primary key, t text)");
+    await sql.query("insert into delta_bytes values (1, 'x')");
+    const limited = new Postgres(db, { max: 2, connection: { "kyber.max_result_bytes": "1MB" } });
+    try {
+      const live = await limited.watch<{ id: number; t: string }>("select id, t from delta_bytes order by id", []);
+      const reader = new Reader(live);
+      for (let i = 2; i < 6; i++) await sql.query("insert into delta_bytes values ($1, repeat('y', 400000))", [i]);
+      await assert.rejects(async () => await live.sync({ timeout: 20_000 }), /max_result_bytes/);
+      assert.match(String((reader.error as Error | undefined)?.message), /max_result_bytes/);
+    } finally {
+      await limited.end();
+    }
+  });
 });

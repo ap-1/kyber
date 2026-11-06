@@ -224,7 +224,7 @@ export interface LiveQuery<T> extends AsyncIterable<LiveEvent<T>>, AsyncDisposab
    * worker's (a delivery missed or seen twice, or a digest that differs) and was made again.
    */
   readonly repairs: number;
-  /** The changes, as they are delivered after the iteration starts. Ending a loop ends only that loop. */
+  /** The changes, as they are delivered after the iteration starts; begun as soon as `watch()` resolves, every change since `initialData`. Ending a loop ends only that loop. */
   [Symbol.asyncIterator](): AsyncIterator<LiveEvent<T>>;
   /** One batch per delivery of changes, with the txids it covers. */
   batches(): AsyncIterable<LiveBatch<T>>;

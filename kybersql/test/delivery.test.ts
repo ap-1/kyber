@@ -299,6 +299,66 @@ describe("delivery in shared memory", { skip }, () => {
     await sql.query("select kyber.unsubscribe($1)", [mine.id]);
   });
 
+  test("a reader begun as watch() resolves sees every change since initialData, even one in the reply that held it", async () => {
+    await sql.query("create table if not exists early (id int primary key, v int)");
+    await sql.query("truncate early");
+    await sql.query("insert into early values (1, 1)");
+    let release!: () => void;
+    const paused = new Promise<void>((r) => (release = r));
+    faults.listen = () => paused;
+    const client = new Postgres(db, { max: 4 });
+    try {
+      const reruns = (await server()).reruns;
+      const watching = client.watch<{ id: number; v: number }>("select id, v from early order by id", []);
+      for (let i = 0; i < 100 && (await server()).reruns === reruns; i++) await sleep(50);
+      await sql.query("insert into early values (2, 2)");
+      const [{ pos }] = (await sql.query<{ pos: string }>("select kyber.position()::text as pos")) as [{ pos: string }];
+      for (let i = 0; i < 100 && (await sql.query("select 1 where ((kyber.server()::json)->>'processed')::pg_lsn >= $1::pg_lsn", [pos])).length === 0; i++) await sleep(50);
+      release();
+      const live = await watching;
+      const reader = new Reader(live);
+      await live.sync();
+      assert.deepEqual(live.initialData, [{ id: 1, v: 1 }]);
+      assert.deepEqual(live.data, [{ id: 1, v: 1 }, { id: 2, v: 2 }]);
+      await reader.next();
+      assert.equal((await reader.next(2000)).events.length, 1, "the change in the reply with the first result reached the reader");
+      await live.close();
+    } finally {
+      release();
+      faults.listen = undefined;
+      await client.end();
+    }
+  });
+
+  test("a worker that ended holds nothing, and kyber.server() says so", async () => {
+    const mine = await subscribe("7700000098", "select 43 as answer");
+    await first("7700000098", mine.epoch);
+    assert.ok((await server()).subscriptions > 0);
+    const [{ pid }] = (await sql.query<{ pid: number }>("select (kyber.server()::json->>'worker')::int as pid")) as [{ pid: number }];
+    await sql.query("select pg_terminate_backend($1)", [pid]);
+    let state = await server();
+    for (let i = 0; i < 100 && (state as State & { worker: number }).worker === pid; i++) {
+      await sleep(50);
+      state = await server();
+    }
+    assert.equal(state.subscriptions, 0);
+    assert.equal(state.queries, 0);
+  });
+
+  test("a role that names thousands of channels pushes out its own, not another role's", async () => {
+    await sql.query("do $$ begin if not exists (select from pg_roles where rolname = 'kyber_delivery_many') then create role kyber_delivery_many; end if; end $$");
+    await sql.query("grant usage on schema kyber to kyber_delivery_many");
+    const channel = "7700000099";
+    const mine = await subscribe(channel, "select 42 as answer");
+    const rows = await first(channel, mine.epoch);
+    await sql.transaction(async (tx) => {
+      await tx.query("set local role kyber_delivery_many");
+      await tx.query("select count(*) from generate_series(8000000001, 8000005000) g, lateral (select * from kyber.next(g, 0, 0, $1)) n", [String(mine.epoch)]);
+    });
+    assert.deepEqual(await next(channel, rows[0]!.seq, 10, mine.epoch), [], "it still holds its lease");
+    await sql.query("select kyber.unsubscribe($1)", [mine.id]);
+  });
+
   test("a subscription runs only as a role the caller could SET ROLE to, one that exists, and a live query cannot call kyber's functions", async () => {
     const [{ v }] = (await sql.query<{ v: number }>("select current_setting('server_version_num')::int as v")) as [{ v: number }];
     await sql.query("do $$ begin if not exists (select from pg_roles where rolname = 'kyber_delivery_member') then create role kyber_delivery_member; end if; if not exists (select from pg_roles where rolname = 'kyber_delivery_secret') then create role kyber_delivery_secret; end if; end $$");

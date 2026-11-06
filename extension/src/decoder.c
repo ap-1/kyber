@@ -1420,7 +1420,9 @@ callable_term(DTerm *t, Oid value_type)
 	return ok;
 }
 
-/* A term's value, read at first use, inside a replayed transaction, where the catalog can be read. */
+/*
+ * A term's value, read at first use, inside a replayed transaction, where the catalog can be read. It is ready only at the end: a catalog read fails if a streamed transaction has rolled back, and Postgres takes that failure for the rollback and goes on, so the next change comes back here.
+ */
 static void
 prepare_term(DTerm *t, MemoryContext cxt)
 {
@@ -1431,9 +1433,9 @@ prepare_term(DTerm *t, MemoryContext cxt)
 	StringInfoData buf;
 	size_t		len = strlen(t->hex) / 2;
 
-	t->ready = true;
 	if (t->kind == 'n' || t->kind == 'm')
 	{
+		t->ready = true;
 		MemoryContextSwitchTo(old);
 		return;
 	}
@@ -1442,6 +1444,7 @@ prepare_term(DTerm *t, MemoryContext cxt)
 		!callable_term(t, t->kind == 'a' ? get_element_type(type) : type))
 	{
 		t->unusable = true;
+		t->ready = true;
 		MemoryContextSwitchTo(old);
 		return;
 	}
@@ -1462,6 +1465,7 @@ prepare_term(DTerm *t, MemoryContext cxt)
 		get_typlenbyvalalign(elem, &elen, &byval, &align);
 		deconstruct_array(DatumGetArrayTypeP(t->value), elem, elen, byval, align, &t->elems, &t->elemnulls, &t->nelems);
 	}
+	t->ready = true;
 	MemoryContextSwitchTo(old);
 }
 

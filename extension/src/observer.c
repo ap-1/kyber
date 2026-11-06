@@ -964,24 +964,64 @@ note_plan_watches(PlannedStmt *stmt)
 	MemoryContextSwitchTo(old);
 }
 
+static List *slot_oids = NIL;
+static bool slot_oids_ready = false;
+
 /*
- * Whether a plan calls pg_logical_emit_message(), the one function open to any role that writes WAL in a read-only run: its message is non-transactional, so no rollback takes it back. A plan the executor starts is refused anyway, as any volatile C function is, but a PL/pgSQL simple expression never reaches the executor: only the planner sees what it calls. An error there means no plan is kept.
+ * What a plan calls that a rerun must not, whichever role asks, or NULL. pg_logical_emit_message() is open to any role and writes WAL in a read-only run: its message is non-transactional, so no rollback takes it back. A function that works on replication slots takes one, and the worker holds one: most assert first that a process holds none, some before they look at who is calling, so on a build with assertions any role's call would end every session, and on any build a role with REPLICATION would take the worker's own. The plan's text is searched, since a plan is made rarely, and an inlined SQL function's body is in it by then. An operator's function counts as a call; one reached only through an aggregate's support functions does not, and the worker's check of its slot after each run ends that.
  */
-bool
-kyber_plan_emits_message(PlannedStmt *stmt)
+const char *
+kyber_plan_refused_call(PlannedStmt *stmt, bool *emits_message)
 {
-	char	   *text = nodeToString(stmt);
-	const char *p;
-	bool		emits = false;
+	static const char *const keys[] = {":funcid ", ":opfuncid "};
+	char	   *text;
+	const char *name = NULL;
+	int			k;
 
-	for (p = strstr(text, ":funcid "); p && !emits; p = strstr(p + 1, ":funcid "))
+	if (!slot_oids_ready)
 	{
-		Oid			fn = (Oid) strtoul(p + strlen(":funcid "), NULL, 10);
+		static const char *const names[] = {
+			"pg_logical_slot_get_changes", "pg_logical_slot_peek_changes", "pg_logical_slot_get_binary_changes", "pg_logical_slot_peek_binary_changes",
+			"pg_replication_slot_advance", "pg_create_physical_replication_slot", "pg_create_logical_replication_slot", "pg_drop_replication_slot",
+			"pg_copy_physical_replication_slot", "pg_copy_logical_replication_slot", "pg_sync_replication_slots",
+		};
+		MemoryContext old = MemoryContextSwitchTo(TopMemoryContext);
+		int			i;
 
-		emits = fn == 3577 || fn == 3578;	/* its text and bytea forms, whose names in fmgroids.h differ by version */
+		for (i = 0; i < lengthof(names); i++)
+		{
+			CatCList   *list = SearchSysCacheList1(PROCNAMEARGSNSP, CStringGetDatum(names[i]));
+			int			j;
+
+			for (j = 0; j < list->n_members; j++)
+			{
+				Form_pg_proc f = (Form_pg_proc) GETSTRUCT(&list->members[j]->tuple);
+
+				if (f->pronamespace == PG_CATALOG_NAMESPACE)
+					slot_oids = lappend_oid(slot_oids, f->oid);
+			}
+			ReleaseSysCacheList(list);
+		}
+		MemoryContextSwitchTo(old);
+		slot_oids_ready = true;
+	}
+	text = nodeToString(stmt);
+	for (k = 0; k < lengthof(keys); k++)
+	{
+		const char *p;
+
+		for (p = strstr(text, keys[k]); p; p = strstr(p + 1, keys[k]))
+		{
+			Oid			fn = (Oid) strtoul(p + strlen(keys[k]), NULL, 10);
+
+			if (fn == 3577 || fn == 3578)	/* its text and bytea forms, whose names in fmgroids.h differ by version */
+				*emits_message = true;
+			else if (name == NULL && list_member_oid(slot_oids, fn))
+				name = get_func_name(fn);
+		}
 	}
 	pfree(text);
-	return emits;
+	return name;
 }
 
 /* What the plan's text says about it: searched once for as long as the plan lives. */

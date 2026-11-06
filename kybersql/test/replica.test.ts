@@ -331,6 +331,41 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
     await sql.end();
   });
 
+  test("a recovery conflict while the worker makes its slot fails no live query: they subscribe again", { timeout: 300_000 }, async () => {
+    const sql = client(primaryUrl, { max: 4, live: standbyUrl });
+    run("psql", "-h", "/tmp", "-p", String(standbyPort), "-U", "postgres", "-d", "postgres", "-c", "alter system set max_standby_streaming_delay = '50ms'", "-c", "alter system set hot_standby_feedback = off", "-c", "select pg_reload_conf()");
+    await sleep(300);
+    const live = await sql.watch<{ id: number; title: string }>("select id, title from items where owner = 9 order by id", [], { key: (r) => r.id });
+    await live.sync();
+    let churn = true;
+    let n = 0;
+    const churning = (async () => {
+      while (churn) {
+        n++;
+        await sql.query(`create table conflict_${n} (a int)`);
+        await sql.query(`drop table conflict_${n}`);
+        await sql.query("vacuum pg_class, pg_attribute, pg_type");
+      }
+    })();
+    try {
+      // Each worker ended makes the next one's slot, under the vacuums that cancel what holds them back.
+      for (let round = 0; round < 40 && live.status !== "error"; round++) {
+        const { worker } = await server(standby);
+        if (worker !== 0) run("psql", "-h", "/tmp", "-p", String(standbyPort), "-U", "postgres", "-d", "postgres", "-Atqc", `select pg_terminate_backend(${worker})`);
+        await sleep(150);
+      }
+    } finally {
+      churn = false;
+      await churning;
+    }
+    assert.notEqual(live.status, "error");
+    await sql.query("update items set title = 'after the conflicts' where id = 9");
+    await replayed();
+    await until("it comes back", () => live.data[0]?.title === "after the conflicts", 60_000);
+    await live.close();
+    await sql.end();
+  });
+
   test("a slot that recovery must invalidate: replay goes on, and clients subscribe again", { timeout: 120_000 }, async () => {
     // hot_standby_feedback stays off from the last test, so vacuum on the primary can remove what the slot still needs.
     const sql = client(primaryUrl, { max: 4, live: standbyUrl });
