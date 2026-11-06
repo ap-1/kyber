@@ -41,7 +41,7 @@ describe("delivery in shared memory", { skip }, () => {
 
   before(async () => {
     await drop();
-    await admin.query("create database kyber_test_delivery");
+    await admin.query("create database kyber_test_delivery template template0");
     // Delivery's limits alone: a query's share of the worker would fold the writes below into fewer bodies, and a result of tens of megabytes can take longer than a rerun's timeout (limits.test.ts covers both).
     await admin.query("alter database kyber_test_delivery set kyber.rerun_max_share = 100");
     await admin.query("alter database kyber_test_delivery set kyber.rerun_timeout = 0");
@@ -144,7 +144,15 @@ describe("delivery in shared memory", { skip }, () => {
     const channels = Array.from({ length: 40 }, (_, i) => String(7700001000 + i));
     const query = `select repeat('y', ${8 * 1024 * 1024}) as body, id from things where id = 9`;
     const before = await server();
-    const made = await Promise.all(channels.map((c) => subscribe(c, query)));
+    // One transaction, whose requests reach the worker together at its commit: a subscription that arrives once the query has run causes a run of its own, for a first result as new as it is.
+    const made = await sql.transaction(async (tx) => {
+      const rows: { id: string; epoch: number }[] = [];
+      for (const c of channels) {
+        const [row] = (await tx.query<{ id: string; epoch: string }>("select id::text, epoch::text from kyber.subscribe($1, $2)", [c, query])) as [{ id: string; epoch: string }];
+        rows.push({ id: row.id, epoch: Number(row.epoch) });
+      }
+      return rows;
+    });
     const deadline = Date.now() + 20_000;
     let state = await server();
     while (state.undelivered_bytes < 8 * 1024 * 1024 && Date.now() < deadline) {

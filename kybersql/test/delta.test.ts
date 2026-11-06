@@ -24,7 +24,7 @@ describe("the delta path", { skip }, () => {
   };
   before(async () => {
     await drop();
-    await admin.query("create database kyber_test_delta");
+    await admin.query("create database kyber_test_delta template template0");
     await sql.query("create extension kyber");
     // The worker this database starts holds its results against runs each second.
     await sql.query("alter database kyber_test_delta set kyber.delta_check_seconds = 1");
@@ -46,7 +46,7 @@ describe("the delta path", { skip }, () => {
   /** A table of its own for a test: `id`, `owner` (indexed), `title`, `n`, filled for a few owners so that the index is used. */
   const table = async (extra = "") => {
     const t = `delta_${++tables}`;
-    // No autovacuum: its ANALYZE reaches every query on the table, which then runs.
+    // No autovacuum: its message makes a classification stale, which costs one run.
     await sql.query(`create table ${t} (id int primary key, owner int not null, title text, n int not null default 0 ${extra}) with (autovacuum_enabled = false)`);
     await sql.query(`create index on ${t} (owner)`);
     await sql.query(`insert into ${t} (id, owner, title) select g, g % 40, 't' || g from generate_series(1, 2000) g`);

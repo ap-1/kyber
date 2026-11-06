@@ -21,7 +21,7 @@ describe("the index by value", { skip }, () => {
   };
   before(async () => {
     await drop();
-    await admin.query(`create database ${name}`);
+    await admin.query(`create database ${name} template template0`);
     await sql.query("create extension kyber");
   });
   after(async () => {

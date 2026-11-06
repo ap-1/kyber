@@ -66,10 +66,10 @@ extern int kyber_exit_delay;
 #endif
 
 /* observer.c */
-extern bool kyber_capture_in_server;
 extern void kyber_observer_init(void);
 extern void kyber_capture_begin(void);
-extern void kyber_capture_end(StringInfo readset, StringInfo json);
+extern void kyber_capture_end(StringInfo readset);
+extern bool kyber_plan_emits_message(struct PlannedStmt *stmt);
 extern void kyber_capture_reset(void);
 extern void kyber_capture_next_run(void);
 extern bool kyber_capture_refused(void);
