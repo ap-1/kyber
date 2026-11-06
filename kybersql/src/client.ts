@@ -1,4 +1,4 @@
-// The connection to Postgres: kybersql sends every statement through postgres.js 4.0, which owns the
+// The connection to Postgres: kybersql sends every statement through postgres.js 4.1, which owns the
 // sockets, TLS, authentication, the pool, pipelining and the protocol. What kybersql keeps is how a
 // statement goes in and how its rows come out:
 //
@@ -145,7 +145,7 @@ export function executeRows<T>(h: PgHandle, statement: string, params: readonly 
  * An entry postgres.js kept is marked as it marks one it knows is stale, so that the next run there
  * prepares the statement again. One it left stale means it could not retry: a client of one
  * connection, with statements behind this one whose order it keeps, and there the error stands.
- * Pinned to postgres.js 4.0.0.
+ * Pinned to postgres.js 4.1.0.
  */
 function runsAgain(h: PgHandle, q: PgQuery, e: unknown, statement: string): boolean {
   const { routine, where } = e as { routine?: string; where?: string };
@@ -256,7 +256,7 @@ const COPIED = 32;
  * column's parser reads for that row's values (`slot`), which postgres.js then reads synchronously:
  * the server's text; kybersql's value for each type; or, for a typed query, its own columns'
  * decoders. One pool serves them all, row by row, whatever runs on its connections at once, and no
- * query's decoders reach another's rows. Pinned to postgres.js 4.0.0, and held to it by the tests.
+ * query's decoders reach another's rows. Pinned to postgres.js 4.1.0, and held to it by the tests.
  */
 function readAs(q: PgQuery, m: Mode, typed?: Typed): PgQuery {
   const proto = Object.getPrototypeOf(q) as object;
@@ -384,7 +384,7 @@ function byteDecoder(oid: number, parse: Slot): ((x: Bytes, i: number, end: numb
 /**
  * postgres.js's types, as its option `shared_types` takes them (index.js, `Postgres`): a parser of
  * its own for each column, which reads by the row's mode; parameters, every one declared `unknown`,
- * sent as they are. Pinned to postgres.js 4.0.0.
+ * sent as they are. Pinned to postgres.js 4.1.0.
  */
 const TYPES = {
   parser: slot,
@@ -392,6 +392,12 @@ const TYPES = {
   serializer: () => asIs,
   resolve: (type: unknown) => type,
   load: () => Promise.resolve(),
+  // Binary reads go to its own parsers, and a statement it could run before describing would take a value as its own.
+  binary: () => null,
+  plain: false,
+  known: () => true,
+  unknown: () => false,
+  infer: () => 0,
   named: false,
   parsers: {},
   serializers: {},
