@@ -62,13 +62,16 @@ type Rng = ReturnType<typeof prng>;
 
 const schema = (p: string) => `
 drop view if exists ${p}_v cascade;
-drop table if exists ${p}_a, ${p}_b, ${p}_c, ${p}_p, ${p}_dead, ${p}_n cascade;
+drop table if exists ${p}_a, ${p}_b, ${p}_c, ${p}_p, ${p}_dead, ${p}_n, ${p}_e cascade;
 drop type if exists ${p}_mood cascade;
 drop domain if exists ${p}_pos cascade;
 create type ${p}_mood as enum ('sad', 'ok', 'happy');
 create domain ${p}_pos as int check (value >= 0);
 create table ${p}_a (id int primary key, g int not null, t text, d date, ts timestamptz, j jsonb, n numeric, tags text[], r int4range, flag bool not null default false, m ${p}_mood, pos ${p}_pos, u uuid, big text, gen int generated always as (g * 2) stored);
 alter table ${p}_a alter big set storage external;
+create table ${p}_e (g int, w int);
+insert into ${p}_e select g, g from generate_series(0, 9) g;
+analyze ${p}_e;
 create index on ${p}_a (g);
 create index on ${p}_a (g, d);
 create index on ${p}_a (t);
@@ -336,6 +339,13 @@ const family = (r: Rng, p: string): Watchable[] => {
     () => each(() => ({ text: `select id, g from ${p}_a where g = (select max(x) from ${p}_c where y = $1::int) order by id limit 10`, params: [r.int(8)], settings: generic })),
     () => each(() => ({ text: `select a.id, b.w from ${p}_a a join ${p}_b b on b.a_id = a.id and b.w = $1::int order by 1, 2 limit 15`, params: [r.int(11)], settings: hashed })),
     () => each(() => ({ text: `select a.id, b.w from ${p}_a a join ${p}_b b on b.a_id = a.id and a.g = $1::int order by 1, 2 limit 15`, params: [g()], settings: merged })),
+    // An error partway through a node that holds state: the next member must not start from what it left. On a table no write reaches, so that a fresh run says whether the error was the statement's.
+    () => each(() => ({ text: `select a.id, e.w from ${p}_a a join ${p}_e e on e.g = a.g where 100 / (e.w - $1::int) > -1000 order by 1, 2 limit 15`, params: [r.int(40)], settings: hashed })),
+    () => each(() => ({ text: `select a.id, e.w from ${p}_a a join ${p}_e e on e.g = a.g where 100 / (e.w - $1::int) > -1000 order by 1, 2 limit 15`, params: [r.int(40)], settings: merged })),
+    () => each(() => ({ text: `select a.id, e.w, 100 / (e.w - $1::int) as q from ${p}_a a, ${p}_e e order by 1, 2, 3 limit 15`, params: [r.int(40)], settings: material })),
+    () => each(() => ({ text: `with s as materialized (select a.g, 100 / (e.w - $1::int) as q from ${p}_a a, ${p}_e e) select g, q from s order by 1, 2 limit 10`, params: [r.int(40)], settings: generic })),
+    () => each(() => ({ text: `select a.id, (select sum(100 / (e.w - $1::int)) from ${p}_e e) as s from ${p}_a a where a.id < 200 order by 1 limit 20`, params: [r.int(40)], settings: generic })),
+    () => each(() => ({ text: `select a.g, sum(100 / (e.w - $1::int)) as s from ${p}_a a, ${p}_e e group by a.g order by 1`, params: [r.int(40)], settings: generic })),
     () => each(() => ({ text: `select a.id, b.w from ${p}_a a join ${p}_b b on b.a_id = a.id and a.g = $1::int order by 1, 2 limit 15`, params: [g()], settings: nested })),
     () => each(() => ({ text: `select a.id, c.y from ${p}_a a, ${p}_c c where c.x = a.g and c.y = $1::int and a.id < 60 order by 1, 2 limit 15`, params: [r.int(8)], settings: material })),
     () => each(() => ({ text: `select a.id, s.w from ${p}_a a cross join lateral (select b.w from ${p}_b b where b.a_id = a.id and b.w >= $1::int order by b.w limit 1) s where a.id < 80 order by 1, 2`, params: [r.int(11)], settings: nested })),

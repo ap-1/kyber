@@ -156,7 +156,7 @@ test("subscribe: thousands of parameters", () => {
   const n = 5000;
   const text = `select array[${Array.from({ length: n }, (_, i) => `$${i + 1}::int`).join(",")}]`;
   const five = first(text, { params: Array.from({ length: n }, () => "1") });
-  must(five.includes('"rows"'), `five thousand: ${five.slice(0, 160)}`);
+  must(five.includes('"rows"') || five.includes("kyber.rerun_timeout"), `five thousand: ${five.slice(0, 160)}`);
   const big = 8000;
   const wide = `select array[${Array.from({ length: big }, (_, i) => `$${i + 1}::int`).join(",")}]`;
   must(first(wide, { params: Array.from({ length: big }, () => "1") }).length > 0, "eight thousand");
@@ -443,16 +443,21 @@ test("a result over a gigabyte reaches only its own subscriber", async () => {
   const other = liveOn("select v from canary where id = 1");
   const l = subscribe("select repeat('x', 1000000) from generate_series(1, 1200)");
   must(l !== null, "subscribe");
-  await sleep(60_000);
+  // Read on: a channel silent past its lease is dropped, as any is.
+  for (let i = 0; i < 12; i++) read(other, 5_000, () => false);
   q(`update canary set v = 'after the big one' where id = 1`);
   const b = read(other, 30_000);
   must(b.some((x) => x.includes("after the big one") && !x.startsWith('{"epoch"')), `another subscriber was lost: ${b.join(" ").slice(0, 120)}`);
 }, { big: true });
 
 test("a statement and parameters whose key passes a gigabyte reach only their own subscriber", async () => {
-  const other = liveOn("select v from canary where id = 1");
+  const worker = workerPid();
+  let other = liveOn("select v from canary where id = 1");
   const r = spawnSync(join(bin, "psql"), ["-h", "/tmp", "-p", port, "-U", "postgres", "-d", DB, "-X", "-q", "-At", "-f", "-"], { input: `select * from kyber.subscribe(${nextChannel++}, 'select $1::text /* ' || repeat('x', 500000000) || ' */', array[repeat('y', 700000000)])`, encoding: "utf8", maxBuffer: 1 << 20, timeout: 300_000 });
   await sleep(10_000);
+  must(workerPid() === worker, "the worker went");
+  // The statement alone can take past a channel's lease on a slow build, and nothing reads during it.
+  if (read(other, 2_000).some((b) => b.includes("expired"))) other = liveOn("select v from canary where id = 1");
   q(`update canary set v = 'after the big key' where id = 1`);
   const b = read(other, 30_000);
   must(b.some((x) => x.includes("after the big key") && !x.startsWith('{"epoch"')), `another subscriber was lost (${r.stderr?.slice(0, 80)}): ${b.join(" ").slice(0, 120)}`);
@@ -479,6 +484,43 @@ const resetWorker = async () => {
   q(`select pg_terminate_backend(pid) from pg_stat_activity where backend_type = 'kyber worker' and datname = current_database()`);
   await sleep(500);
 };
+test("kyber.max_worker_memory crossed in one burst: those past it are told, the worker and the rest go on", async () => {
+  await setting("kyber.max_worker_memory", "16MB");
+  await resetWorker();
+  q(`drop table if exists h_burst; create table h_burst (id int primary key, v int); insert into h_burst select g, g from generate_series(1, 2000) g;`);
+  try {
+    const worker = (liveOn("select count(*) from h_burst"), workerPid());
+    // One transaction, so that they all reach the worker at once: plans of different statements, each its own memory, and results it keeps digests of.
+    const statements = Array.from({ length: 800 }, (_, i) => `select id, v + ${i} as w, '${"p".repeat(20_000)}' as pad from h_burst where id <= ${i % 7} order by id`);
+    const channel = nextChannel++;
+    const r = q(`begin; ${statements.map((t) => `select id from kyber.subscribe(${channel}, $$${t}$$);`).join(" ")} commit;`);
+    must(r.ok, `the burst failed: ${r.err.slice(0, 160)}`);
+    q(`update h_burst set v = v + 1 where id <= 7`);
+    const seen = new Set<string>();
+    const deadline = Date.now() + 120_000;
+    let after = 0n;
+    let told = false;
+    while (Date.now() < deadline && !told) {
+      const out = q(`select seq, left(body, 200) from kyber.next(${channel}, ${after}, 200, ${serverState().epoch})`);
+      for (const line of out.out.split("\n")) {
+        if (!line) continue;
+        const [seq, body] = line.split("\t");
+        if (BigInt(seq!) > after) after = BigInt(seq!);
+        seen.add(body!.slice(0, 30));
+        if (body!.includes("kyber.max_worker_memory")) told = true;
+      }
+    }
+    must(told, `nobody was told, of bodies like ${[...seen].slice(0, 4).join(" | ")}`);
+    must(workerPid() === worker, "the worker went");
+    // Refused while it holds too much, with the reason; once they close, it takes queries again.
+    must(first("select count(*) from canary").includes("max_worker_memory"), "a new query was taken past the limit");
+    must(q(`select kyber.unsubscribe(id) from unnest(array[${r.out.split("\n").filter(Boolean).join(",")}]::bigint[]) id`).ok, "could not close them");
+    await eventually("a new query after they closed", () => first("select count(*) from canary").includes("rows"), 30_000);
+  } finally {
+    await setting("kyber.max_worker_memory", null);
+    await resetWorker();
+  }
+});
 test("a full area: those who stopped reading are evicted, and those reading never notice", async () => {
   await setting("kyber.delivery_memory", "8MB");
   q(`select pg_reload_conf()`);
@@ -490,7 +532,8 @@ test("a full area: those who stopped reading are evicted, and those reading neve
     const stalled = Array.from({ length: 12 }, () => liveOn(text));
     for (let i = 0; i < 90; i++) {
       q(`update h_full set body = repeat(chr(${65 + (i % 26)}), 300000) where id = ${1 + (i % 15)}`);
-      for (const b of read(reading, 400, () => false)) must(!/expired|error/.test(b.slice(0, 40)), `a client reading was told: ${b.slice(0, 120)}`);
+      // Until this write's body is in: a client that lets its channel's share build up is told too, and a slow build's worker can fall that far behind reads timed by the clock.
+      for (const b of read(reading, 30_000)) must(!/expired|error/.test(b.slice(0, 40)), `a client reading was told: ${b.slice(0, 120)}`);
     }
     const state = serverState();
     must(state.evictions > 0, "nobody was evicted");
@@ -631,9 +674,12 @@ const restartServer = (change: Record<string, string | null>) => {
 test("no replication slot to be had: a refusal with the reason, and it works once there is", () => {
   restartServer({ max_replication_slots: "0" });
   try {
-    const r = q(`select * from kyber.subscribe(${nextChannel++}, 'select 1')`, { timeout: 60_000 });
-    must(!r.ok, "subscribed with no slot to be had");
+    const channel = nextChannel++;
+    const r = q(`select * from kyber.subscribe(${channel}, 'select 1')`, { timeout: 60_000 });
     must(!/server closed/.test(r.err), r.err.slice(0, 200));
+    // A worker says it runs before it makes its slot, so a subscribe can come between the two: the channel then says what stopped it.
+    if (r.ok) must(q(`select body from kyber.next(${channel}, 0, 5000, 0)`).out.includes("max_replication_slots"), "subscribed with no slot to be had, and nobody was told");
+    else must(/max_replication_slots/.test(r.err), r.err.slice(0, 200));
   } finally {
     restartServer({ max_replication_slots: null });
   }

@@ -1,13 +1,15 @@
 // The delta path against every column type, session setting and TOAST case: a state it works out must be, byte for byte, the state a run prints. Each statement is held live, reading the worker's own text, with kyber.delta_check_seconds at 0 so that nothing repairs a difference; writes go by; then a new subscription to the same query makes a run, whose whole result is compared with the rows the edits built.
 //
-//   env -u NODE_COMPAT nub extension/test/hunt/delta.ts --url <url of a throwaway server's database> [--only <regex>] [--out <file>]
+//   env -u NODE_COMPAT nub extension/test/hunt/delta.ts --url <url of a throwaway server's database> [--bin <its bin directory, for prepared transactions, which the driver does not send>] [--only <regex>] [--out <file>]
 //
 // It says, per type, how many changes took the path: a type that never does proved nothing.
+import { execFileSync } from "node:child_process";
 import { writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { parseArgs } from "node:util";
 import { Postgres } from "../../../kybersql/src/index.ts";
 
-const { values: args } = parseArgs({ options: { url: { type: "string" }, only: { type: "string" }, out: { type: "string" } } });
+const { values: args } = parseArgs({ options: { url: { type: "string" }, bin: { type: "string" }, only: { type: "string" }, out: { type: "string" } } });
 const sql = new Postgres(args.url!, { max: 4 });
 const q = <T = Record<string, string>>(text: string, params: unknown[] = []) => sql.query<T>(text, params as never) as unknown as Promise<T[]>;
 const server = async () => JSON.parse((await q<{ s: string }>("select kyber.server() as s"))[0]!.s) as Record<string, number>;
@@ -77,7 +79,7 @@ const results: { name: string; deltas: number; breaks: number; compared: number;
 const only = args.only ? new RegExp(args.only) : null;
 
 /** Statements live through writes, each then compared with a run; each batch of writes one comparison. */
-const check = async (name: string, statements: string[], batches: string[][], settings: string[] = []) => {
+const check = async (name: string, statements: string[], batches: (string | (() => Promise<unknown>))[][], settings: string[] = []) => {
   if (only && !only.test(name)) return;
   const before = await server();
   const res = { name, deltas: 0, breaks: 0, compared: 0, failures: [] as string[] };
@@ -85,7 +87,7 @@ const check = async (name: string, statements: string[], batches: string[][], se
   for (const s of statements) lives.push(await new Raw(s, settings).open());
   for (const l of lives) if (!(await l.catchUp())) res.failures.push(`no first result: ${l.text}`);
   for (const batch of batches) {
-    for (const w of batch) await q(w).catch((e: Error) => res.failures.push(`the write failed: ${w}: ${e.message}`));
+    for (const w of batch) await (typeof w === "string" ? q(w) : w()).catch((e: Error) => res.failures.push(`the write failed: ${w}: ${e.message}`));
     for (const l of lives) {
       if (l.error) continue;
       if (!(await l.catchUp())) {
@@ -106,8 +108,10 @@ const check = async (name: string, statements: string[], batches: string[][], se
   }
   for (const l of lives) await l.close();
   const after = await server();
-  res.deltas = (after.deltas ?? 0) - (before.deltas ?? 0);
-  res.breaks = (after.delta_breaks ?? 0) - (before.delta_breaks ?? 0);
+  // A worker that started during the group counts from nothing.
+  const since = (k: string) => ((after[k] ?? 0) < (before[k] ?? 0) ? (after[k] ?? 0) : (after[k] ?? 0) - (before[k] ?? 0));
+  res.deltas = since("deltas");
+  res.breaks = since("delta_breaks");
   results.push(res);
   console.log(`${res.failures.length ? "FAIL" : "ok  "} ${name}: ${res.deltas} changes on the path, ${res.breaks} sent to a run, ${res.compared} compared${res.failures.length ? `\n  ${res.failures.join("\n  ")}` : ""}`);
 };
@@ -260,6 +264,97 @@ for (const [type, values] of types) {
   await q(`alter table dt.gen add column gone int`);
   await q(`alter table dt.gen drop column gone`);
   await check("generated, defaulted, dropped and added columns", [`select id, s, d, late from dt.gen order by id`, `select id, a, s + 1 as t from dt.gen where s > 0 order by id`].concat(version >= 180000 ? [`select id, v from dt.gen order by id`, `select id from dt.gen where v > 0 order by id`, `select id, v, s from dt.gen order by v, id`] : []), [[`insert into dt.gen (id, a) values (2, 2)`], [`update dt.gen set a = 5 where id = 1`], [`update dt.gen set late = 1 where id = 2`], [`delete from dt.gen where id = 2`]]);
+}
+
+// What one transaction can do to a row, and what several can do to each other.
+{
+  await q(`create table dt.tx (id int primary key, g int not null, v text not null)`);
+  await q(`insert into dt.tx select i, i % 3, 'v' || i from generate_series(1, 30) i`);
+  await q(`create table dt.child (id int primary key, parent int references dt.tx (id) on delete cascade on update cascade, v text)`);
+  await q(`insert into dt.child select i, i, 'c' || i from generate_series(1, 30) i`);
+  await q(`create or replace function dt.stamp() returns trigger language plpgsql as $$ begin new.v := new.v || '!'; return new; end $$`);
+  await q(`create table dt.trg (id int primary key, v text)`);
+  await q(`create trigger stamp before insert or update on dt.trg for each row execute function dt.stamp()`);
+  await q(`insert into dt.trg values (1, 'a'), (2, 'b')`);
+  const statements = [`select id, g, v from dt.tx order by id`, `select id, v from dt.tx where g = 1 order by id`, `select id, v from dt.tx where id = 3`, `select id, v from dt.tx order by v, id limit 5`, `select id, parent, v from dt.child order by id`, `select id, v from dt.child where parent = 4 order by id`, `select id, v from dt.trg order by id`];
+  const sub = (body: string) => `begin ${body} exception when others then null; end;`;
+  const both = async (first: (string | null)[], second: (string | null)[]) => {
+    // Two transactions at once, the one that wrote first committing last.
+    let later!: () => void;
+    const waiting = new Promise<void>((r) => (later = r));
+    let wrote!: () => void;
+    const written = new Promise<void>((r) => (wrote = r));
+    const one = sql.transaction(async (tx) => {
+      for (const w of first) if (w) await tx.query(w);
+      wrote();
+      await waiting;
+    });
+    await written;
+    await sql.transaction(async (tx) => {
+      for (const w of second) if (w) await tx.query(w);
+    });
+    later();
+    await one;
+  };
+  await check("a transaction's own shapes", statements, [
+    [`do $$ begin update dt.tx set v = 'kept' where id = 1; ${sub(`update dt.tx set v = 'gone' where id = 1; update dt.tx set v = 'gone' where id = 2; raise exception 'x';`)} update dt.tx set g = 1 where id = 2; end $$`],
+    [`do $$ begin ${sub(`insert into dt.tx values (100, 1, 'gone'); raise exception 'x';`)} ${sub(`${sub(`delete from dt.tx where id = 4; raise exception 'x';`)} update dt.tx set v = 'nested' where id = 4; raise exception 'x';`)} update dt.tx set v = 'last' where id = 4; end $$`],
+    [`update dt.tx set id = id + 1000 where id = 3`],
+    [`update dt.tx set id = id - 1000 where id = 1003`],
+    [`do $$ begin update dt.tx set id = -5 where id = 5; update dt.tx set id = 5 where id = 6; update dt.tx set id = 6 where id = -5; end $$`],
+    [`do $$ begin delete from dt.tx where id = 7; insert into dt.tx values (7, 1, 'back'); end $$`],
+    [`do $$ begin insert into dt.tx values (200, 1, 'brief'); update dt.tx set v = 'briefer' where id = 200; delete from dt.tx where id = 200; end $$`],
+    [`do $$ begin for i in 1..50 loop update dt.tx set v = 'turn' || i where id = 8; end loop; end $$`],
+    [`do $$ begin for i in 1..50 loop update dt.tx set g = i % 3 where id = 9; end loop; end $$`],
+    [`insert into dt.tx values (9, 2, 'conflict'), (300, 1, 'new') on conflict (id) do update set v = excluded.v, g = excluded.g`],
+    [`insert into dt.tx values (9, 2, 'nothing') on conflict (id) do nothing`],
+    ...(version >= 150000 ? [[`merge into dt.tx t using (values (10, 'merged'), (301, 'merged new')) as m (id, v) on t.id = m.id when matched then update set v = m.v when not matched then insert values (m.id, 1, m.v)`]] : []),
+    [`delete from dt.tx where id = 11`],
+    [`update dt.tx set id = 1012 where id = 12`],
+    [`insert into dt.trg values (3, 'c')`, `update dt.trg set v = 'd' where id = 1`],
+    [`delete from dt.tx where id >= 20`, `insert into dt.tx select i, i % 3, 'again' || i from generate_series(20, 25) i`],
+    [`do $$ begin delete from dt.child; delete from dt.tx where id < 15; insert into dt.tx select i, 1, 'whole' || i from generate_series(1, 10) i; insert into dt.child select i, i, 'cc' || i from generate_series(1, 5) i; end $$`],
+    [() => both([`update dt.tx set v = 'early' where id = 1`], [`update dt.tx set v = 'late' where id = 2`])],
+    [() => both([`insert into dt.tx values (400, 1, 'early')`], [`insert into dt.tx values (401, 1, 'late')`])],
+    [() => both([`delete from dt.tx where id = 2`], [`insert into dt.tx values (402, 1, 'beside')`, `update dt.tx set g = 1 where id = 3`])],
+    [`truncate dt.child`, `insert into dt.child values (1, 1, 'after truncate')`],
+    [`do $$ begin truncate dt.child; insert into dt.child values (2, 1, 'truncated in'); end $$`],
+    [`do $$ begin insert into dt.child values (3, 1, 'written'); truncate dt.child; insert into dt.child values (4, 4, 'past it'); end $$`],
+  ]);
+  // A write in a statement that ends in nothing: a rolled-back transaction must change nothing.
+  await check("a rollback, and DDL beside the changes", statements.slice(0, 4), [
+    [() => sql.transaction(async (tx) => { await tx.query(`update dt.tx set v = 'rolled back'`); throw new Error("rolled back"); }).catch(() => {})],
+    [`alter table dt.tx replica identity full`, `update dt.tx set v = 'full' where id = 1`],
+    [`alter table dt.tx replica identity default`, `update dt.tx set v = 'default' where id = 1`],
+    [`alter table dt.tx add column extra int default 7`, `update dt.tx set v = 'added' where id = 1`],
+    [`alter table dt.tx drop column extra`, `update dt.tx set v = 'dropped' where id = 1`],
+    [`alter table dt.tx alter v type varchar(100)`, `update dt.tx set v = 'typed' where id = 1`],
+    [`alter table dt.tx alter v type text`, `update dt.tx set v = 'typed back' where id = 1`],
+    [`do $$ begin alter table dt.tx add column inside int; update dt.tx set v = 'inside', inside = 1 where id = 1; alter table dt.tx drop column inside; end $$`],
+    [`vacuum full dt.tx`, `update dt.tx set v = 'vacuumed' where id = 1`],
+    [`cluster dt.tx using tx_pkey`, `update dt.tx set v = 'clustered' where id = 1`],
+    [`reindex table dt.tx`, `update dt.tx set v = 'reindexed' where id = 1`],
+    [`alter table dt.tx add constraint tx_alt unique (id, g)`, `alter table dt.tx drop constraint tx_alt`, `update dt.tx set v = 'unique' where id = 1`],
+    [`alter table dt.tx replica identity using index tx_pkey`, `update dt.tx set v = 'by index' where id = 1`],
+    [`alter table dt.tx replica identity nothing`, `delete from dt.tx where id = 9999`],
+    [`alter table dt.tx replica identity default`, `update dt.tx set v = 'back' where id = 1`],
+    [`create index tx_g on dt.tx (g)`, `update dt.tx set g = g where id = 1`],
+    [`drop index dt.tx_g`, `update dt.tx set g = 1 where id = 1`],
+  ]);
+  const prepared = (await q<{ setting: string }>("select setting from pg_settings where name = 'max_prepared_transactions'"))[0]!.setting !== "0";
+  if (prepared && args.bin) {
+    const twoPhase = (name: string, write: string, end: string) => async () => {
+      execFileSync(join(args.bin!, "psql"), [args.url!, "-X", "-q", "-v", "ON_ERROR_STOP=1", "-c", `begin; ${write}; prepare transaction '${name}';`]);
+      // Decoded at its commit, so the worker sees it at the end, not where it was written: another commit goes between.
+      await q(`update dt.tx set v = 'between' where id = 2`);
+      await q(end);
+    };
+    await check("prepared transactions", statements.slice(0, 4), [
+      [twoPhase("kyber_delta_a", `update dt.tx set v = 'prepared' where id = 1`, `commit prepared 'kyber_delta_a'`)],
+      [twoPhase("kyber_delta_b", `update dt.tx set v = 'never' where id = 1`, `rollback prepared 'kyber_delta_b'`)],
+      [twoPhase("kyber_delta_c", `delete from dt.tx where id = 6; insert into dt.tx values (6, 2, 'whole again')`, `commit prepared 'kyber_delta_c'`)],
+    ]);
+  } else console.log(`not run: prepared transactions (max_prepared_transactions ${prepared ? "is set, but no --bin" : "is 0"})`);
 }
 
 await q("alter system reset kyber.delta_check_seconds");

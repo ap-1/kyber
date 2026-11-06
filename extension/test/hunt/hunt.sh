@@ -25,6 +25,8 @@ fail=0
 step() { printf '%s %s\n' "$(date +%H:%M:%S)" "$1" | tee -a "$results/summary.txt"; }
 check() { # name, then the command: its output goes to <name>.log
   local name="$1"; shift
+  # HUNT_ONLY names the parts to run, as a regular expression, for a part to run again.
+  if [ -n "${HUNT_ONLY:-}" ] && ! [[ "$name" =~ $HUNT_ONLY ]]; then return; fi
   step "$name"
   if "$@" > "$results/$name.log" 2>&1; then echo "  pass" | tee -a "$results/summary.txt"; else echo "  FAIL, see $results/$name.log" | tee -a "$results/summary.txt"; fail=1; fi
 }
@@ -43,13 +45,15 @@ log="/tmp/kyber-cluster-$port.log"
 url="postgres://postgres@127.0.0.1:$port/postgres"
 
 check regress make -C "$work/ext-$version" installcheck PG_CONFIG="$bin/pg_config" PGPORT="$port" PGHOST=/tmp PGUSER=postgres
-step "driver suite, with the oracle"
-if (cd "$root/kybersql" && KYBER_TEST_PG="$url" KYBER_ORACLE=3 nub_ run test) > "$results/driver.log" 2>&1; then echo "  pass" | tee -a "$results/summary.txt"; else echo "  FAIL, see $results/driver.log" | tee -a "$results/summary.txt"; fail=1; fi
+if [ -z "${HUNT_ONLY:-}" ] || [[ driver =~ $HUNT_ONLY ]]; then
+  step "driver suite, with the oracle"
+  if (cd "$root/kybersql" && KYBER_TEST_PG="$url" KYBER_ORACLE=3 nub_ run test) > "$results/driver.log" 2>&1; then echo "  pass" | tee -a "$results/summary.txt"; else echo "  FAIL, see $results/driver.log" | tee -a "$results/summary.txt"; fail=1; fi
+fi
 corpus=(--bin "$bin" --port "$port" --log "$log" --source "$work/src/postgresql-$version" --libdir "$work/build-$version/src/test/regress" --contrib)
 check corpus nub_ "$here/corpus.ts" "${corpus[@]}" --out "$results/corpus"
 check corpus-untemp nub_ "$here/corpus.ts" "${corpus[@]}" --untemp --out "$results/corpus-untemp"
 check hostile nub_ "$here/hostile.ts" --bin "$bin" --port "$port" --log "$log" --out "$results/hostile.md" --big
-check delta nub_ "$here/delta.ts" --url "$url" --out "$results/delta.json"
+check delta nub_ "$here/delta.ts" --url "$url" --bin "$bin" --out "$results/delta.json"
 check soak env SOAK_PG="$url" SOAK_SECONDS="${HUNT_SOAK_SECONDS:-300}" KYBERSQL="$root/kybersql/src/index.ts" env -u NODE_COMPAT nub "$here/soak.ts"
 check fuzz nub_ "$here/fuzz.ts" --url "$url" --seed 1 --seeds "${HUNT_FUZZ_SEEDS:-20}" --rounds "${HUNT_FUZZ_ROUNDS:-10}" --ddl --log "$log" --out "$results/fuzz"
 check fuzz-chaos nub_ "$here/fuzz.ts" --url "$url" --seed 1000 --seeds "${HUNT_FUZZ_SEEDS:-20}" --rounds "${HUNT_FUZZ_ROUNDS:-10}" --chaos --log "$log" --out "$results/fuzz-chaos"
