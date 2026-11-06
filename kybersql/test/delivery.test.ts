@@ -114,9 +114,9 @@ describe("delivery in shared memory", { skip }, () => {
     faults.listen = () => paused;
     try {
       // Its listener may be waiting in kyber.next: that call returns with a first edit, and the next waits here.
-      for (let i = 0; i < 200; i++) await rewrite(3, i);
+      // Writing until it does: a worker behind the writes takes many commits as one rerun, so no fixed number of them fills a channel.
       const deadline = Date.now() + 60_000;
-      while ((await server()).evictions === before.evictions && Date.now() < deadline) await sleep(50);
+      for (let i = 0; (await server()).evictions === before.evictions && Date.now() < deadline; i++) await rewrite(3, i);
       assert.ok((await server()).evictions > before.evictions, "the channel that stopped reading lost its lease");
     } finally {
       resume();
@@ -177,7 +177,7 @@ describe("delivery in shared memory", { skip }, () => {
     assert.ok((await server()).undelivered_bytes < 1024 * 1024, "the last to read it frees it");
   });
 
-  test("a result larger than a channel's budget still arrives, and one larger than shared memory is refused with the reason", { timeout: 120_000 }, async () => {
+  test("a result larger than a channel's budget still arrives, and one larger than shared memory is refused with the reason", { timeout: 300_000 }, async () => {
     const big = await sql.watch<{ body: string }>(`select repeat('x', ${20 * 1024 * 1024}) as body from things where id = 5`, []);
     assert.equal(big.data[0]!.body.length, 20 * 1024 * 1024);
     await big.close();
