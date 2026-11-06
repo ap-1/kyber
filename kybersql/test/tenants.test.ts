@@ -163,6 +163,29 @@ describe("tenants of one server", { skip, concurrency: false }, () => {
     void epoch;
   });
 
+  test("a lease renews on progress: reading without acknowledging, or subscribing, does not keep what a client holds", { timeout: 150_000 }, async () => {
+    await fresh();
+    const honest = open("vic", "victim");
+    const bad = open("bad", "hostile");
+    const held = await subscribe(bad, 500, "select repeat('x', 100000) as body");
+    await first(bad, 500, held.epoch);
+    const reader = await subscribe(honest, 600, "select id from t where id = 3");
+    let after = (await first(honest, 600, reader.epoch)).at(-1)!.seq;
+    const deadline = Date.now() + 80_000;
+    let told = false;
+    let i = 0;
+    while (!told && Date.now() < deadline) {
+      told = expired(await next(bad, 500, "0", 0, held.epoch));
+      if (!told && i++ % 2 === 0) await subscribe(bad, 500, `select ${i} as also`);
+      // A client with nothing unread stays, however long it has nothing to read.
+      const rows = await next(honest, 600, after, 0, reader.epoch);
+      assert.ok(!expired(rows), "a client with nothing unread keeps its lease");
+      if (rows.length > 0) after = rows.at(-1)!.seq;
+      await sleep(5000);
+    }
+    assert.ok(told, "it lost its lease");
+  });
+
   test("kyber.log_standby_snapshot writes nothing with no standby to hear it", async () => {
     await fresh();
     const bad = open("bad", "victim");

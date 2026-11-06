@@ -638,8 +638,10 @@ take_slot(const ChannelKey *me, bool *taken)
 }
 
 /*
- * Renews a channel's lease, and frees what its client acknowledged. A channel with no lease starts
- * one. For a client reading (`reading`), *tell says its subscriptions were dropped since it last
+ * Renews a channel's lease, and frees what its client acknowledged. A lease renews only on progress:
+ * when the client acknowledges something, or has nothing unread. A client that reads without
+ * acknowledging, or only subscribes, would otherwise hold what it never reads for good. A channel with
+ * no lease starts one. For a client reading (`reading`), *tell says its subscriptions were dropped since it last
  * read, and it is told once: a channel new to the table was, as far as anyone knows, dropped and
  * forgotten. A client subscribing is not told here: its new subscription joins the new lease, and
  * its next read tells it about the others.
@@ -683,7 +685,8 @@ kyber_channel_touch(int64 channel, int64 after, Oid owner, bool reading, bool *t
 	}
 	LWLockAcquire(&c->lock, LW_EXCLUSIVE);
 	LWLockRelease(&table->channels_lock);
-	c->seen = GetCurrentTimestamp();
+	if (!DsaPointerIsValid(c->head))
+		c->seen = GetCurrentTimestamp();
 	if (reading)
 	{
 		*tell = c->tell;
@@ -696,6 +699,7 @@ kyber_channel_touch(int64 channel, int64 after, Oid owner, bool reading, bool *t
 				break;
 			c->bytes -= BODY_SIZE(b->len);
 			c->head = free_body(c->head);
+			c->seen = GetCurrentTimestamp();
 		}
 		if (!DsaPointerIsValid(c->head))
 			c->tail = InvalidDsaPointer;
