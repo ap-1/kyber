@@ -1249,17 +1249,24 @@ kyber_decoder_drop(LogicalDecodingContext *ctx, int64 id)
 }
 
 /*
- * Puts a read set just registered on the delta path, when it is what the plan said: one table, and
- * no other relation. From here on every change that reaches it goes to kyber_delta_note.
+ * Puts a read set just registered on the delta path, when it is what the plan said: one table, no
+ * other relation, and a row's key made of the same columns in the same order as the plan's, so that
+ * a key one makes is a key the other holds. From here on every change that reaches it goes to
+ * kyber_delta_note.
  */
 bool
-kyber_decoder_delta(LogicalDecodingContext *ctx, int64 id, Oid relid)
+kyber_decoder_delta(LogicalDecodingContext *ctx, int64 id, Oid relid, int nkeys, const AttrNumber *keyatts, const Oid *keytypes)
 {
 	State	   *st = ctx->output_plugin_private;
 	SubEntry   *e = hash_search(st->subs, &id, HASH_FIND, NULL);
+	DRel	   *rel;
 	ListCell   *lc;
 
 	if (e == NULL || e->sub->all || list_length(e->sub->rels) != 1 || ((DRel *) linitial(e->sub->rels))->relid != relid)
+		return false;
+	rel = linitial(e->sub->rels);
+	if (rel->mode == 'K' &&
+		(rel->nkeyatts != nkeys || memcmp(rel->keyatts, keyatts, sizeof(AttrNumber) * nkeys) != 0 || memcmp(rel->keytypes, keytypes, sizeof(Oid) * nkeys) != 0))
 		return false;
 	foreach(lc, e->sub->depends)
 		if (lfirst_oid(lc) != relid)

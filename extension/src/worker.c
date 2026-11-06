@@ -1455,6 +1455,7 @@ typedef struct KeptResult
 	uint64		first;
 	uint64		last;
 	uint64		delta_gen;
+	Size		bytes;			/* at least its rows' text: the last run's, and every row a change added since, none taken off for what changes removed */
 } KeptResult;
 
 /*
@@ -4580,6 +4581,7 @@ keep_result(LiveQuery *q, LiveResult *result)
 		kept->hashes = palloc(sizeof(RowHash) * kept->capacity);
 	}
 	kept->nrows = result->nrows;
+	kept->bytes = result->bytes;
 	memcpy(kept->hashes, result->hashes, sizeof(RowHash) * result->nrows);
 	if (!same_columns(kept, result))
 	{
@@ -4912,7 +4914,9 @@ fail_query(LiveQuery *q, const char *message, int code)
  * Applying is two steps around the subtransaction: a query's rows are worked out inside it, as its
  * role and with its settings, where any failure leaves its result as it was and sends it to a run;
  * and outside it the new result is installed and delivered. The first is done for every query of
- * one kept plan at once, since they share a role, settings and compiled expressions.
+ * one kept plan at once, since they share a role, settings and compiled expressions, under one rerun
+ * limit: what it may cost the worker is what one run may. A limit reached sends the query it reached
+ * to a run, whose own limit says whether that query is what is slow; the rest take their turns.
  */
 
 /* More changes than these on one query before its turn cost more to apply than one run. */
@@ -4956,6 +4960,9 @@ kyber_delta_note(int64 id, KyberChange *change, TupleDesc desc)
 	if (q->result != NULL && snapshot_shows(q, change->xid))
 		return true;
 	plan = q->kept ? q->kept->delta : NULL;
+	/* A row too large for the limit is not printed to find that out, as a run's is not. */
+	if (q->max_bytes > 0 && change->size / MAX_STORED_OVER_TEXT > (Size) q->max_bytes)
+		return false;
 	if (plan == NULL || q->result == NULL || q->result->keys == NULL || q->result->delta_gen != kyber_delta_gen(plan) ||
 		!kyber_delta_desc_ok(plan, desc) || list_length(q->delta->changes) >= DELTA_MAX_CHANGES || kyber_change_bytes() > DELTA_MAX_BYTES)
 		return false;
@@ -5005,6 +5012,7 @@ delta_compute(LiveQuery *q, DeltaEval *ev, Snapshot snap)
 	List	   *visible = NIL;
 	ListCell   *lc;
 	double		started;
+	double		spent;
 	float8		each;
 
 	foreach(lc, q->delta->changes)
@@ -5015,13 +5023,21 @@ delta_compute(LiveQuery *q, DeltaEval *ev, Snapshot snap)
 	kyber_delta_working_copy(q->kept->delta, &from, list_length(visible), &o->rows);
 	initStringInfo(&o->edits);
 	started = worker_cpu_us();
-	/* Past the limit a run ends the query with its error. */
+	/*
+	 * Past a limit, a run says what the result holds, and ends the query with its reason if it is over. The rows' text is counted from above: rows a change removed are not taken off, the held result having no text to measure them by, so a run may also find it is within the limit, and the count starts again from that.
+	 */
 	if (kyber_delta_apply(ev, q->nparams, q->params, visible, &o->rows, &o->edits, &o->touched, &o->freed) &&
-		(q->max_rows <= 0 || o->rows.nrows <= q->max_rows))
+		(q->max_rows <= 0 || o->rows.nrows <= q->max_rows) &&
+		(q->max_bytes <= 0 || q->result->bytes + o->edits.len <= (Size) q->max_bytes) &&
+		q->result->bytes + o->edits.len < kyber_delivery_limit())
 		q->delta->outcome = o;
 	else
 		q->delta->rerun = true;
-	each = (worker_cpu_us() - started) / list_length(visible);
+	spent = worker_cpu_us() - started;
+	each = spent / list_length(visible);
+	/* What reads as no cost is not worth the clock; what does cost counts toward kyber.rerun_max_share as a run's would. */
+	if (spent >= 1000)
+		charge_rerun(q, spent / 1000.0);
 	/* It falls at once and rises slowly: one change's cost says little of the next's. */
 	q->delta->change_cost = q->delta->change_cost > 0 && each > q->delta->change_cost ? 0.9 * q->delta->change_cost + 0.1 * each : each;
 }
@@ -5029,8 +5045,8 @@ delta_compute(LiveQuery *q, DeltaEval *ev, Snapshot snap)
 /*
  * Works out the next state of every query of one kept plan this batch can apply changes to, in one
  * subtransaction, as their role and with their settings. It is read-only: nothing it calls may
- * write, as in a run. On any failure, the query it was on and those after it run instead, and the
- * query's own run says what is wrong.
+ * write, as in a run. On any failure, the query it was on runs instead, whose own run says what is
+ * wrong, and those after it are left for the next query's turn to work out.
  */
 static void
 delta_prepare(KeptPlan *k, Snapshot snap, MemoryContext batch)
@@ -5040,6 +5056,7 @@ delta_prepare(KeptPlan *k, Snapshot snap, MemoryContext batch)
 	List	   *members = k->delta_batch;
 	LiveQuery  *any = linitial(members);
 	bool		was_read_only = XactReadOnly;
+	volatile int working = 0;
 
 	k->delta_batch = NIL;
 	BeginInternalSubTransaction(NULL);
@@ -5055,15 +5072,19 @@ delta_prepare(KeptPlan *k, Snapshot snap, MemoryContext batch)
 		GetUserIdAndSecContext(&save_user, &save_sec);
 		SetUserIdAndSecContext(any->role, save_sec | SECURITY_LOCAL_USERID_CHANGE);
 		apply_settings(any);
+		arm_rerun_limits(any);
 		ev = kyber_delta_eval_begin(k->delta, any->nptypes, any->ptypes);
 		foreach(lc, members)
 		{
 			LiveQuery  *q = lfirst(lc);
 
+			working = foreach_current_index(lc);
+			rerun_query = q;
 			if (delta_usable(q))
 				delta_compute(q, ev, snap);
 		}
 		kyber_delta_eval_end(ev);
+		disarm_rerun_limits();
 		SetUserIdAndSecContext(save_user, save_sec);
 		XactReadOnly = was_read_only;
 		RollbackAndReleaseCurrentSubTransaction();
@@ -5072,20 +5093,20 @@ delta_prepare(KeptPlan *k, Snapshot snap, MemoryContext batch)
 	}
 	PG_CATCH();
 	{
-		ListCell   *lc;
-
+		hold_cancel();
 		XactReadOnly = was_read_only;
 		MemoryContextSwitchTo(batch);
 		FlushErrorState();
+		disarm_rerun_limits();
 		RollbackAndReleaseCurrentSubTransaction();
 		MemoryContextSwitchTo(old);
 		CurrentResourceOwner = owner;
-		foreach(lc, members)
+		((LiveQuery *) list_nth(members, working))->delta->rerun = true;
 		{
-			DeltaQuery *d = ((LiveQuery *) lfirst(lc))->delta;
+			MemoryContext cxt = MemoryContextSwitchTo(batch);
 
-			if (d->outcome == NULL)
-				d->rerun = true;
+			k->delta_batch = list_copy_tail(members, working + 1);
+			MemoryContextSwitchTo(cxt);
 		}
 	}
 	PG_END_TRY();
@@ -5116,6 +5137,7 @@ delta_finish(LiveQuery *q, Snapshot snap)
 	old = MemoryContextSwitchTo(r->seed_cxt);
 	kyber_delta_install(q->kept->delta, &o->rows, &held, &r->capacity, o->freed);
 	MemoryContextSwitchTo(old);
+	r->bytes += o->edits.len;
 	r->nrows = held.nrows;
 	r->hashes = held.keyed;
 	r->digests = held.hashes;
@@ -5362,7 +5384,14 @@ delta_register(LiveQuery *q, LiveResult *result)
 		else
 			on = false;
 	}
-	on = on && kyber_decoder_delta(dctx, q->id, kyber_delta_relid(q->kept->delta));
+	if (on)
+	{
+		const AttrNumber *keyatts;
+		const Oid  *keytypes;
+		int			nkeys = kyber_delta_key(q->kept->delta, &keyatts, &keytypes);
+
+		on = kyber_decoder_delta(dctx, q->id, kyber_delta_relid(q->kept->delta), nkeys, keyatts, keytypes);
+	}
 	if (!on)
 	{
 		result->keys = NULL;
@@ -6916,8 +6945,9 @@ kyber_worker_main(Datum arg)
 #ifdef KYBER_FAULTS
 			kyber_delta_faults_left = kyber_delta_faults;
 #endif
-			/* A reload can change a setting a result reads (search_path, a default the subscriber did not set): every query runs again, as after a catalog change. */
+			/* A reload can change a setting a result reads (search_path, a default the subscriber did not set): every query runs again, as after a catalog change. A setting the parser folds is in the delta path's classification too, so it is made again. */
 			catalog_changed = true;
+			invalidations++;
 		}
 		/* Turned off, it ends; its clients learn of it by the epoch, and from kyber.subscribe's refusal when they subscribe again. */
 		if (!kyber_worker_enabled)

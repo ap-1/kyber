@@ -12,9 +12,12 @@
  * - it has no aggregate, window, DISTINCT, GROUP BY, set operation, CTE, sublink, locking or OFFSET;
  * - its WHERE calls only built-in immutable functions that cannot fail on a value (leakproof, or
  *   named below), so that it gives the same answer whatever order a plan tests it in; its targets
- *   are columns, or built-in immutable expressions;
- * - its replica identity columns are among its targets, so that a change finds its row, or it has
- *   at most one row, whose key its read set says; and
+ *   are columns, or built-in immutable expressions; every column it reads is one a row holds, which
+ *   a virtual generated column is not;
+ * - its replica identity is an immediate unique index, of built-in or enum types, so that the bytes
+ *   of a key say which row at every step of a statement;
+ * - those columns are among its targets, so that a change finds its row, or it has at most one row,
+ *   whose key its read set says; and
  * - its order is total, its ORDER BY taking in those columns, or it has at most one row, a unique
  *   index pinned by equalities in its WHERE.
  *
@@ -25,8 +28,8 @@
  * plan may project rows it then discards.
  *
  * Everything here is proved again by the query itself: the classification is made by a run that
- * succeeded and lasts only until the next cache invalidation (worker.c), so a permission revoked, a
- * policy added or a column retyped sends the query back through a run, which fails or classifies it
+ * succeeded and lasts only until the next cache invalidation or configuration reload (worker.c), so
+ * a permission revoked, a setting folded into it at parse time, a policy added or a column retyped sends the query back through a run, which fails or classifies it
  * anew. A change that cannot be applied (an unchanged TOASTed value the query needs, a tuple of
  * another shape, an evaluation that fails) also sends it back: the delta path never answers what it
  * cannot prove, and a rerun is always there to answer instead.
@@ -40,12 +43,14 @@
 #include "access/table.h"
 #include "access/transam.h"
 #include "catalog/index.h"
+#include "catalog/pg_attribute.h"
 #include "catalog/pg_class.h"
 #include "catalog/pg_index.h"
 #include "catalog/pg_opclass.h"
 #include "catalog/pg_proc.h"
 #include "catalog/pg_type.h"
 #include "executor/executor.h"
+#include "miscadmin.h"
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
 #include "nodes/parsenodes.h"
@@ -263,7 +268,13 @@ unsafe_expr(Node *node, void *context)
 			{
 				Var		   *var = (Var *) node;
 
-				if (var->varlevelsup != 0 || var->varattno <= 0)
+				Form_pg_attribute att;
+
+				if (var->varlevelsup != 0 || var->varattno <= 0 || var->varattno > check->plan->desc->natts)
+					return true;
+				att = TupleDescAttr(check->plan->desc, var->varattno - 1);
+				/* Only a value a row holds, or a stored generated one: a virtual column is computed where it is read, and a change's tuple holds NULL for it. */
+				if (att->attisdropped || (att->attgenerated != '\0' && att->attgenerated != ATTRIBUTE_GENERATED_STORED))
 					return true;
 				check->plan->needed = bms_add_member(check->plan->needed, var->varattno);
 				return false;
@@ -560,11 +571,26 @@ classify(DeltaPlan *p, Query *q, RangeTblEntry *rte, Relation rel)
 	}
 
 	index = index_open(identity, AccessShareLock);
+	/* A change finds its row by this key, so it must say which row at every step: a deferrable index lets two rows hold one key within a statement, and REPLICA IDENTITY FULL has one as its primary key. */
+	if (!index->rd_index->indimmediate || !index->rd_index->indisvalid)
+	{
+		index_close(index, AccessShareLock);
+		return false;
+	}
 	p->nkeys = index->rd_index->indnkeyatts;
 	total = order_is_total(p, index);
+	/* A row's key is its columns in the order of their numbers, whatever the index's: as the observer writes the keys a read set holds, which a hidden key is seeded from and every change is matched against. */
 	for (i = 0; i < p->nkeys; i++)
 	{
-		p->keyatts[i] = index->rd_index->indkey.values[i];
+		AttrNumber	att = index->rd_index->indkey.values[i];
+		int			at = i;
+
+		for (; at > 0 && p->keyatts[at - 1] > att; at--)
+			p->keyatts[at] = p->keyatts[at - 1];
+		p->keyatts[at] = att;
+	}
+	for (i = 0; i < p->nkeys; i++)
+	{
 		p->keycols[i] = target_of(p, p->keyatts[i]);
 		p->keytypes[i] = TupleDescAttr(RelationGetDescr(rel), p->keyatts[i] - 1)->atttypid;
 	}
@@ -574,7 +600,11 @@ classify(DeltaPlan *p, Query *q, RangeTblEntry *rte, Relation rel)
 	{
 		Oid			send;
 		bool		varlena;
+		/* Two keys of the same bytes are one row only where a value's binary form says all its equality reads: a built-in type's does, and an enum's; a database's own type need not. */
+		Oid			base = getBaseType(p->keytypes[i]);
 
+		if (base >= FirstNormalObjectId && !type_is_enum(base))
+			return false;
 		if (p->keycols[i] < 0)
 		{
 			if (!p->single)
@@ -684,6 +714,15 @@ bool
 kyber_delta_hidden_key(DeltaPlan *plan)
 {
 	return plan->hidden_key;
+}
+
+/* The columns of a row's key, by number, and their types. */
+int
+kyber_delta_key(DeltaPlan *plan, const AttrNumber **atts, const Oid **types)
+{
+	*atts = plan->keyatts;
+	*types = plan->keytypes;
+	return plan->nkeys;
 }
 
 /* Whether a decoded tuple has the shape of the table this plan was made for. */
@@ -1211,6 +1250,8 @@ kyber_delta_apply(DeltaEval *ev, int nparams, char **params, List *changes, Delt
 		KyberRowHash fromkeyed = {0, 0};
 		int			s;
 
+		/* A limit set on the turn takes effect between changes as well as within what they call. */
+		CHECK_FOR_INTERRUPTS();
 		ResetExprContext(ev->econtext);
 		if (c->oldt)
 		{
@@ -1239,8 +1280,8 @@ kyber_delta_apply(DeltaEval *ev, int nparams, char **params, List *changes, Delt
 		}
 		if (newkey)
 			*touched = lappend(*touched, newkey);
-		/* An insert of a row the result already holds is a result that is not what it should be. */
-		if (c->insert && find_key(w, newkey) >= 0)
+		/* A row that takes a key the result holds is not what a key promises: a run says which row is which. */
+		if (newkey && (c->insert || (oldkey && strcmp(oldkey, newkey) != 0)) && find_key(w, newkey) >= 0)
 			return false;
 		/* The last row of a full window, as it stands: every row beyond the window sorts after it. */
 		if (full && window > 0)
