@@ -349,6 +349,9 @@ describe("kyber.max_worker_memory", { skip }, () => {
     };
     await end();
     await admin.query("create database kyber_test_budget_reload");
+    // Room for all of them first, on any build: a build with assertions holds more than the 64 MB default.
+    await admin.query("alter system set kyber.max_worker_memory = '1GB'");
+    await admin.query("select pg_reload_conf()");
     const there = new Postgres(reloaded, { max: 6 });
     const state = async () => JSON.parse(((await there.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s) as State;
     try {
