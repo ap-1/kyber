@@ -122,6 +122,7 @@ typedef struct KyberDelivery
 	dsa_pointer table;
 	pg_atomic_uint64 next_lease;
 	pg_atomic_uint64 bytes;		/* of the area's bodies and texts */
+	pg_atomic_uint64 request_bytes; /* of requests the workers have not read yet */
 	pg_atomic_uint64 evictions;
 	pg_atomic_uint64 evictions_logged;	/* when a line last said so */
 } KyberDelivery;
@@ -160,6 +161,7 @@ kyber_delivery_shmem_init(void)
 		LWLockInitialize(&delivery->area_lock, delivery->tranche);
 		pg_atomic_init_u64(&delivery->next_lease, 1);
 		pg_atomic_init_u64(&delivery->bytes, 0);
+		pg_atomic_init_u64(&delivery->request_bytes, 0);
 		pg_atomic_init_u64(&delivery->evictions, 0);
 		pg_atomic_init_u64(&delivery->evictions_logged, 0);
 	}
@@ -239,12 +241,6 @@ kyber_delivery_address(dsa_pointer p)
 	return dsa_get_address(area, p);
 }
 
-void
-kyber_delivery_free(dsa_pointer p)
-{
-	dsa_free(area, p);
-}
-
 /* kyber.delivery_memory, read again: the worker calls this after a reload. */
 void
 kyber_delivery_set_limit(void)
@@ -254,20 +250,16 @@ kyber_delivery_set_limit(void)
 }
 
 /*
- * Memory from the area, or invalid when what is held already leaves no room for it. The area maps
- * twice that at most, since its segments grow by doubling and a large body needs one piece: the
- * difference is what lets a body up to the limit fit while small ones pin parts of old segments.
- * A shared memory device that is full (Docker's /dev/shm is 64 MB unless told otherwise) raises an
- * error, with the area's lock held, and is the same answer. The caller holds no lock of its own.
+ * Memory from the area, or invalid. A shared memory device that is full (Docker's /dev/shm is 64 MB
+ * unless told otherwise) raises an error, with the area's lock held, and is the same answer. The
+ * caller holds no lock of its own.
  */
 static dsa_pointer
-try_allocate(Size size)
+try_map(Size size)
 {
 	MemoryContext cxt = CurrentMemoryContext;
 	volatile dsa_pointer p = InvalidDsaPointer;
 
-	if (pg_atomic_read_u64(&delivery->bytes) + size > area_limit())
-		return InvalidDsaPointer;
 	PG_TRY();
 	{
 		p = dsa_allocate_extended(area, size, DSA_ALLOC_HUGE | DSA_ALLOC_NO_OOM);
@@ -280,11 +272,27 @@ try_allocate(Size size)
 		e = CopyErrorData();
 		FlushErrorState();
 		LWLockReleaseAll();
+		HOLD_INTERRUPTS();
 		ereport(LOG, (errmsg("kyber: could not grow its shared memory: %s", e->message)));
+		RESUME_INTERRUPTS();
 		FreeErrorData(e);
 	}
 	PG_END_TRY();
 	return p;
+}
+
+/*
+ * Memory for a body, or invalid when what bodies hold already leaves no room for it. The area maps
+ * twice that at most, since its segments grow by doubling and a large body needs one piece: the
+ * difference is what lets a body up to the limit fit while small ones pin parts of old segments, and
+ * holds the requests, which have limits of their own and so never take a body's room.
+ */
+static dsa_pointer
+try_allocate(Size size)
+{
+	if (pg_atomic_read_u64(&delivery->bytes) + size > area_limit())
+		return InvalidDsaPointer;
+	return try_map(size);
 }
 
 static uint32
@@ -550,17 +558,46 @@ allocate_for(const ChannelKey *me, Size size, bool first)
 	}
 }
 
-/* Backends' requests take memory here, and never evict: past their limits, a transaction fails for its own role. */
-dsa_pointer
-kyber_delivery_allocate(Size size)
+/*
+ * What requests may hold, as parts of kyber.delivery_memory: one request, all a database's that its
+ * worker has not read, and all the server's. A worker reads them with each pass, so they are small and
+ * brief even when thousands of clients subscribe at once.
+ */
+Size
+kyber_request_limit(void)
 {
-	ChannelKey	me;
+	return area_limit() / 16;
+}
+
+Size
+kyber_request_database_limit(void)
+{
+	return area_limit() / 8;
+}
+
+/* Memory for a request. A backend evicts nobody: past the limits, its transaction fails with the reason. */
+dsa_pointer
+kyber_request_allocate(Size size)
+{
+	dsa_pointer p;
 
 	kyber_delivery_attach();
-	if (size > area_limit() || !AllocHugeSizeIsValid(size))
+	if (pg_atomic_add_fetch_u64(&delivery->request_bytes, size) > area_limit() / 4)
+	{
+		pg_atomic_sub_fetch_u64(&delivery->request_bytes, size);
 		return InvalidDsaPointer;
-	make_key(&me, 0, GetUserId());
-	return allocate_for(&me, size, false);
+	}
+	p = try_map(size);
+	if (!DsaPointerIsValid(p))
+		pg_atomic_sub_fetch_u64(&delivery->request_bytes, size);
+	return p;
+}
+
+void
+kyber_request_free(dsa_pointer p, Size size)
+{
+	dsa_free(area, p);
+	pg_atomic_sub_fetch_u64(&delivery->request_bytes, size);
 }
 
 /*
@@ -1011,8 +1048,9 @@ kyber_channels_reset(Oid dboid)
 }
 
 void
-kyber_delivery_stats(uint64 *bytes, uint64 *evictions)
+kyber_delivery_stats(uint64 *bytes, uint64 *request_bytes, uint64 *evictions)
 {
 	*bytes = pg_atomic_read_u64(&delivery->bytes);
+	*request_bytes = pg_atomic_read_u64(&delivery->request_bytes);
 	*evictions = pg_atomic_read_u64(&delivery->evictions);
 }

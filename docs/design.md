@@ -96,7 +96,7 @@ Results and requests travel through shared memory, never a table (`extension/src
 | A result larger than a channel's share | Arrives alone, when its channel has nothing else queued; with `kyber.max_result_bytes` at its 8 MB default, no result is that large |
 | A result larger than the area | Refused: the live query ends with the sizes in its `LiveError` |
 | The area is full | See below. A full shared memory device (Docker's `/dev/shm` is 64 MB unless told otherwise) counts as a full area |
-| `kyber.server()` | `undelivered_bytes` and `evictions`, for watching it |
+| `kyber.server()` | `undelivered_bytes`, `request_bytes` and `evictions`, for watching it |
 
 The server's table of channels (4,096) and the area are shared by tenants that need not trust each other: a role in a database. No tenant has a quota while there is room, so one using a server alone may use all of it, and an honest one on a small instance never meets these rules. When either runs short, the tenant that needs more takes from whoever holds more than it would then hold itself: first the database holding the most, then that database's role holding the most. If nobody does, it is the one holding the most, and it takes from itself. A channel is taken as above: its client is told, and subscribes again.
 
@@ -109,7 +109,7 @@ A body's text is stored once for every subscription it goes to with the same del
 
 A channel belongs to the database and role that called it, so a role reads and acknowledges only its own, and another role's use of the same number is another channel.
 
-A request (`kyber.subscribe`, `kyber.unsubscribe`) follows its transaction: it gets its shared memory before the commit, where a lack of room can still abort the transaction with the reason, and reaches the worker after the commit, so a first result shows what its transaction wrote. A savepoint rolled back takes its requests with it. A request carries the worker's epoch: another worker knows nothing of the client's channel, and the client learns the new epoch first. A transaction holding a request cannot be prepared.
+A request (`kyber.subscribe`, `kyber.unsubscribe`) follows its transaction: it gets its shared memory before the commit, where a lack of room can still abort the transaction with the reason, and never at another client's cost: a backend evicts nobody, and requests do not count against what bodies may hold. A request may take a sixteenth of `kyber.delivery_memory`, which `kyber.subscribe` refuses past at once, and those waiting for a worker an eighth in a database and a quarter in the server, past which a commit fails (SQLSTATE 53200), and the driver tries again for a while, since a worker reads them with each pass. It reaches the worker after the commit, so a first result shows what its transaction wrote. A savepoint rolled back takes its requests with it. A request carries the worker's epoch: another worker knows nothing of the client's channel, and the client learns the new epoch first. A transaction holding a request cannot be prepared.
 
 ## On a standby
 

@@ -914,7 +914,9 @@ class Server {
       this.#listening ??= this.#listen();
     } catch (e) {
       // The server restarted, or on a standby recovery cancelled the statement, and it can simply be made again: a live query it has served goes on waiting, as its listener does; a new one on a standby waits a while for it.
-      if (transient(e) && !sub.closed && (sub.resync || (this.#nudge && Date.now() < (this.#makingUntil ??= Date.now() + NUDGE_MS)))) {
+      // No room for its request yet is the same: a worker reads those waiting with each pass.
+      const noRoom = (e as { code?: string }).code === "53200";
+      if ((transient(e) || noRoom) && !sub.closed && ((sub.resync && !noRoom) || ((this.#nudge || noRoom) && Date.now() < (this.#makingUntil ??= Date.now() + NUDGE_MS)))) {
         await new Promise((r) => setTimeout(r, 200).unref());
         return this.#subscribe(sub);
       }

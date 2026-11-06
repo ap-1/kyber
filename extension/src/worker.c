@@ -227,6 +227,7 @@ typedef struct KyberDb
 	uint64		epoch;
 	SlotState	slot;
 	TimestampTz slot_since;		/* when it began waiting */
+	pg_atomic_uint64 request_bytes;	/* of requests here its worker has not read */
 	pg_atomic_uint64 client_seen;	/* when a client last called: a wait for a slot nobody wants ends */
 	char		failure[256];	/* why the last worker could not make its slot */
 	TimestampTz closing_until;	/* no worker may start: its database is on its way out */
@@ -357,6 +358,7 @@ kyber_shmem_startup(void)
 		{
 			ConditionVariableInit(&shared->dbs[i].cv);
 			pg_atomic_init_u64(&shared->dbs[i].client_seen, 0);
+			pg_atomic_init_u64(&shared->dbs[i].request_bytes, 0);
 		}
 	}
 	kyber_delivery_shmem_init();
@@ -632,14 +634,23 @@ typedef struct PendingRequest
 static List *pending_requests = NIL;
 
 static void
-free_requests(dsa_pointer p)
+free_request(KyberDb *db, KyberRequest *r)
+{
+	Size		size = offsetof(KyberRequest, data) + r->size;
+
+	pg_atomic_sub_fetch_u64(&db->request_bytes, size);
+	kyber_request_free(r->self, size);
+}
+
+static void
+free_requests(KyberDb *db, dsa_pointer p)
 {
 	while (DsaPointerIsValid(p))
 	{
 		KyberRequest *r = kyber_delivery_address(p);
 		dsa_pointer next = r->next;
 
-		kyber_delivery_free(p);
+		free_request(db, r);
 		p = next;
 	}
 }
@@ -663,12 +674,17 @@ request_xact_callback(XactEvent event, void *arg)
 			{
 				PendingRequest *p = lfirst(lc);
 				Size		size = offsetof(KyberRequest, data) + p->local->size;
-				dsa_pointer d = kyber_delivery_allocate(size);
+				dsa_pointer d = InvalidDsaPointer;
 
+				if (pg_atomic_add_fetch_u64(&p->db->request_bytes, size) <= kyber_request_database_limit())
+					d = kyber_request_allocate(size);
 				if (!DsaPointerIsValid(d))
+				{
+					pg_atomic_sub_fetch_u64(&p->db->request_bytes, size);
 					ereport(ERROR,
 							(errcode(ERRCODE_OUT_OF_MEMORY),
-							 errmsg("kyber's shared memory has no room for this request (kyber.delivery_memory is %d MB)", kyber_delivery_memory)));
+							 errmsg("kyber has no room for this transaction's live query requests until its worker reads those waiting (they may hold %zu bytes in a database, an eighth of kyber.delivery_memory, which is %d MB)", kyber_request_database_limit(), kyber_delivery_memory)));
+				}
 				p->in_shared = kyber_delivery_address(d);
 				memcpy(p->in_shared, p->local, size);
 				p->in_shared->self = d;
@@ -695,7 +711,7 @@ request_xact_callback(XactEvent event, void *arg)
 				}
 				latch = db->latch;
 				SpinLockRelease(&shared->mutex);
-				free_requests(unused);
+				free_requests(db, unused);
 				if (latch)
 					SetLatch(latch);
 				pending_requests = NIL;
@@ -707,7 +723,7 @@ request_xact_callback(XactEvent event, void *arg)
 				PendingRequest *p = lfirst(lc);
 
 				if (p->in_shared)
-					kyber_delivery_free(p->in_shared->self);
+					free_request(p->db, p->in_shared);
 			}
 			pending_requests = NIL;
 			break;
@@ -788,6 +804,10 @@ request(KyberDb *db, uint64 epoch, int64 id, int64 channel, Oid role, Oid owner,
 		appendBinaryStringInfo(&data, query, strlen(query) + 1);
 	nparams = append_items(&data, params, noparams);
 	nsettings = append_items(&data, settings, nosettings);
+	if (data.len > kyber_request_limit())
+		ereport(ERROR,
+				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+				 errmsg("this live query's request takes %d bytes, with its statement, parameters and settings, more than the %zu a request may, a sixteenth of kyber.delivery_memory (%d MB)", data.len, kyber_request_limit(), kyber_delivery_memory)));
 	r = palloc0(offsetof(KyberRequest, data) + data.len);
 	r->id = id;
 	r->channel = channel;
@@ -1325,6 +1345,7 @@ kyber_server(PG_FUNCTION_ARGS)
 	TimestampTz slot_since;
 	pid_t		worker_pid;
 	uint64		bytes;
+	uint64		request_bytes;
 	uint64		evictions;
 	char		coarse[COARSE_REPORT_SIZE];
 
@@ -1333,7 +1354,7 @@ kyber_server(PG_FUNCTION_ARGS)
 		PG_RETURN_NULL();
 	initStringInfo(&s);
 	db = find_db(MyDatabaseId, NULL);
-	kyber_delivery_stats(&bytes, &evictions);
+	kyber_delivery_stats(&bytes, &request_bytes, &evictions);
 	strcpy(coarse, "[]");
 	SpinLockAcquire(&shared->mutex);
 	slot = db && db->pid != 0 ? db->slot : SLOT_NONE;
@@ -1341,13 +1362,13 @@ kyber_server(PG_FUNCTION_ARGS)
 	worker_pid = db ? db->pid : 0;
 	if (db)
 		memcpy(coarse, db->coarse, COARSE_REPORT_SIZE);
-	appendStringInfo(&s, "{\"preloaded\":true,\"enabled\":%s,\"standby\":%s,\"worker\":%d,\"epoch\":" UINT64_FORMAT ",\"queries\":%d,\"subscriptions\":%d,\"reruns\":" UINT64_FORMAT ",\"families\":" UINT64_FORMAT ",\"family_queries\":" UINT64_FORMAT ",\"plans\":%d,\"deltas\":" UINT64_FORMAT ",\"delta_queries\":%d,\"delta_breaks\":" UINT64_FORMAT ",\"delta_checks\":" UINT64_FORMAT ",\"delta_mismatches\":" UINT64_FORMAT ",\"delta_revalidations\":" UINT64_FORMAT ",\"checks\":" UINT64_FORMAT ",\"coarse\":%d,\"memory\":" UINT64_FORMAT ",\"max_memory\":" UINT64_FORMAT ",\"decoding\":" UINT64_FORMAT ",\"processed\":\"%X/%X\",\"undelivered_bytes\":" UINT64_FORMAT ",\"evictions\":" UINT64_FORMAT ",\"conflicts\":" UINT64_FORMAT,
+	appendStringInfo(&s, "{\"preloaded\":true,\"enabled\":%s,\"standby\":%s,\"worker\":%d,\"epoch\":" UINT64_FORMAT ",\"queries\":%d,\"subscriptions\":%d,\"reruns\":" UINT64_FORMAT ",\"families\":" UINT64_FORMAT ",\"family_queries\":" UINT64_FORMAT ",\"plans\":%d,\"deltas\":" UINT64_FORMAT ",\"delta_queries\":%d,\"delta_breaks\":" UINT64_FORMAT ",\"delta_checks\":" UINT64_FORMAT ",\"delta_mismatches\":" UINT64_FORMAT ",\"delta_revalidations\":" UINT64_FORMAT ",\"checks\":" UINT64_FORMAT ",\"coarse\":%d,\"memory\":" UINT64_FORMAT ",\"max_memory\":" UINT64_FORMAT ",\"decoding\":" UINT64_FORMAT ",\"processed\":\"%X/%X\",\"undelivered_bytes\":" UINT64_FORMAT ",\"request_bytes\":" UINT64_FORMAT ",\"evictions\":" UINT64_FORMAT ",\"conflicts\":" UINT64_FORMAT,
 					 kyber_worker_enabled ? "true" : "false", RecoveryInProgress() ? "true" : "false",
 					 db ? (int) db->pid : 0, db ? db->epoch : 0, db ? db->nqueries : 0, db ? db->nsubs : 0, db ? db->reruns : 0, db ? db->families : 0, db ? db->family_queries : 0, db ? db->nplans : 0,
 					 db ? db->deltas : 0, db ? db->ndelta : 0, db ? db->delta_breaks : 0, db ? db->delta_checks : 0, db ? db->delta_mismatches : 0, db ? db->delta_revalidations : 0,
 					 db ? db->checks : 0, db ? db->ncoarse : 0,
 					 db ? db->memory : 0, db ? db->max_memory : 0, db ? db->decoding : 0,
-					 LSN_FORMAT_ARGS(db ? db->processed : InvalidXLogRecPtr), bytes, evictions, db ? db->conflicts : 0);
+					 LSN_FORMAT_ARGS(db ? db->processed : InvalidXLogRecPtr), bytes, request_bytes, evictions, db ? db->conflicts : 0);
 	SpinLockRelease(&shared->mutex);
 	if (slot == SLOT_MAKING || slot == SLOT_ENABLING)
 	{
@@ -2970,7 +2991,7 @@ read_requests(void)
 			((SubEntry *) hash_search(subs, &r->id, HASH_ENTER, NULL))->sub = s;
 			budget_charge(q);
 		}
-		kyber_delivery_free(r->self);
+		free_request(my_db, r);
 	}
 	if (refused != NIL)
 	{
@@ -6466,7 +6487,7 @@ worker_exit(int code, Datum arg)
 	/* Nothing queued outlives the worker, whose clients subscribe again; a worker that gave its slot up has nothing left. */
 	if (mine)
 	{
-		free_requests(requests);
+		free_requests(db, requests);
 		kyber_channels_reset(MyDatabaseId);
 	}
 	if (overran_key != 0)

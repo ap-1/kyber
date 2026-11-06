@@ -103,6 +103,32 @@ describe("tenants of one server", { skip, concurrency: false }, () => {
       assert.ok(!expired(await next(victim, 42, rows.at(-1)!.seq, 0, made.epoch)));
     });
 
+  test("a backend evicts nobody: a request past its size, or a commit past what a database may have waiting, fails for its own role, with the reason", { timeout: 120_000 }, async () => {
+    await fresh();
+    const victim = open("vic", "victim");
+    const bad = open("bad", "hostile");
+    const a = await subscribe(victim, 301, "select id, v from t order by id");
+    const b = await subscribe(victim, 302, "select id from t where id = 2");
+    await first(victim, 301, a.epoch);
+    await first(victim, 302, b.epoch);
+    const before = await state(victim);
+    await assert.rejects(async () => await bad.query(`select * from kyber.subscribe(9001, '/*' || repeat('x', 60000000) || '*/ select 1')`), /request .*kyber\.delivery_memory/);
+    await assert.rejects(
+      bad.transaction(async (tx) => {
+        for (const ch of [9001, 9002, 9003]) await tx.query(`select * from kyber.subscribe(${ch}, '/*' || repeat('x', 3900000) || '*/ select 1')`);
+      }),
+      /no room for .*kyber\.delivery_memory/,
+    );
+    const after = await state(victim);
+    assert.equal(after.evictions, before.evictions);
+    assert.equal(after.request_bytes, 0, "what it had taken is back");
+    assert.ok(!expired(await next(victim, 301, "0", 0, a.epoch)));
+    assert.ok(!expired(await next(victim, 302, "0", 0, b.epoch)));
+    // Honest requests go on, even large ones.
+    const large = await subscribe(bad, 9004, `/*${"x".repeat(1_000_000)}*/ select 3 as three`);
+    assert.equal((await first(bad, 9004, large.epoch))[0]!.sub, large.id);
+  });
+
   test("memory another role holds does not keep a first result waiting: the role holding the most loses a channel, and is told", { timeout: 120_000 }, async () => {
     await fresh({ "kyber.delivery_memory": "8" });
     const victim = open("vic", "victim");
