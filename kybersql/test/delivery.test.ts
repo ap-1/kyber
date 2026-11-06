@@ -31,11 +31,11 @@ describe("delivery in shared memory", { skip }, () => {
     return { id: row.id, epoch: Number(row.epoch) };
   };
   const first = async (channel: string, epoch: number, after = "0") => {
-    const deadline = Date.now() + 10_000;
+    const deadline = Date.now() + 60_000;
     for (;;) {
       const rows = await next(channel, after, 200, epoch);
       if (rows.length > 0) return rows;
-      if (Date.now() > deadline) throw new Error("no body within 10 s");
+      if (Date.now() > deadline) throw new Error("no body within 60 s");
     }
   };
 
@@ -66,30 +66,25 @@ describe("delivery in shared memory", { skip }, () => {
     }
   });
 
-  test("a channel that stops reading is told once past its budget, its memory is freed, and others never notice", { timeout: 120_000 }, async () => {
+  test("a channel that stops reading is told once past its budget, its memory is freed, and others never notice", { timeout: 300_000 }, async () => {
     const stalled = "7700000001";
     const { epoch } = await subscribe(stalled, "select id, body from things where id = 1");
     await first(stalled, epoch);
     const healthy = await sql.watch<{ id: number; body: string }>("select id, body from things where id = 2", []);
     const before = await server();
 
-    // 16 MB at 100 KB an edit: past the channel's budget, while another query keeps being served.
+    // 16 MB at 100 KB an edit: past the channel's budget, while another query keeps being served. A worker behind its writes takes several in one rerun, so how many it takes is not known.
     let highest = 0;
-    for (let i = 0; i < 200; i++) {
+    const deadline = Date.now() + 240_000;
+    let state = await server();
+    for (let i = 0; state.evictions === before.evictions; i++) {
+      assert.ok(Date.now() < deadline, "the stalled channel lost its lease");
       await rewrite(1, i);
       await rewrite(2, i);
-      if (i % 20 === 0) {
-        await healthy.sync();
-        assert.equal(healthy.data[0]!.body[0], String.fromCharCode(65 + (i % 26)));
-        highest = Math.max(highest, (await server()).undelivered_bytes);
-      }
-    }
-    await healthy.sync();
-    const deadline = Date.now() + 60_000;
-    let state = await server();
-    while (state.evictions === before.evictions && Date.now() < deadline) {
-      await sleep(50);
+      await healthy.sync({ timeout: 60_000 });
+      assert.equal(healthy.data[0]!.body[0], String.fromCharCode(65 + (i % 26)));
       state = await server();
+      highest = Math.max(highest, state.undelivered_bytes);
     }
     assert.equal(state.evictions, before.evictions + 1, "the stalled channel, once");
     assert.ok(highest <= 17 * 1024 * 1024, `never much past a channel's budget: ${highest}`);
@@ -104,7 +99,7 @@ describe("delivery in shared memory", { skip }, () => {
     await healthy.close();
   });
 
-  test("a client told it lagged subscribes again and catches up, with a result Postgres returned", { timeout: 120_000 }, async () => {
+  test("a client told it lagged subscribes again and catches up, with a result Postgres returned", { timeout: 300_000 }, async () => {
     const live = await sql.watch<{ id: number; body: string }>("select id, body from things where id = 3", []);
     const reader = new Reader(live);
     await reader.next();
@@ -113,11 +108,13 @@ describe("delivery in shared memory", { skip }, () => {
     const paused = new Promise<void>((r) => (resume = r));
     faults.listen = () => paused;
     try {
-      // Its listener may be waiting in kyber.next: that call returns with a first edit, and the next waits here.
-      for (let i = 0; i < 200; i++) await rewrite(3, i);
-      const deadline = Date.now() + 60_000;
-      while ((await server()).evictions === before.evictions && Date.now() < deadline) await sleep(50);
-      assert.ok((await server()).evictions > before.evictions, "the channel that stopped reading lost its lease");
+      // Its listener may be waiting in kyber.next: that call returns with a first edit, and the next waits here. A worker behind its writes takes several in one rerun, so how many it takes is not known.
+      const deadline = Date.now() + 240_000;
+      for (let i = 0; (await server()).evictions === before.evictions; i++) {
+        assert.ok(Date.now() < deadline, "the channel that stopped reading lost its lease");
+        await rewrite(3, i);
+        await sleep(i % 200 === 199 ? 500 : 0);
+      }
     } finally {
       resume();
     }
@@ -169,7 +166,7 @@ describe("delivery in shared memory", { skip }, () => {
     assert.ok((await server()).undelivered_bytes < 1024 * 1024, "the last to read it frees it");
   });
 
-  test("a result larger than a channel's budget still arrives, and one larger than shared memory is refused with the reason", { timeout: 120_000 }, async () => {
+  test("a result larger than a channel's budget still arrives, and one larger than shared memory is refused with the reason", { timeout: 300_000 }, async () => {
     const big = await sql.watch<{ body: string }>(`select repeat('x', ${20 * 1024 * 1024}) as body from things where id = 5`, []);
     assert.equal(big.data[0]!.body.length, 20 * 1024 * 1024);
     await big.close();

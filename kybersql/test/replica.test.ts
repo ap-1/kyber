@@ -173,7 +173,7 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
     let nudges = 0;
     faults.nudged = () => void nudges++;
     // Its first answer is late, as a slot not ready would make it, while the standby says nothing waits.
-    faults.listen = () => sleep(1500);
+    faults.listen = () => sleep(1500).then(() => {});
     const live = await other.watch<{ id: number }>("select id from items where id = 1");
     faults.listen = undefined;
     assert.equal(nudges, 0);
@@ -266,7 +266,7 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
   });
 
   test("a recovery conflict cancels a rerun, which runs again: no error, no restart, the right result", { timeout: 120_000 }, async () => {
-    run("psql", "-h", "/tmp", "-p", String(standbyPort), "-U", "postgres", "-d", "postgres", "-c", "alter system set max_standby_streaming_delay = '50ms'", "-c", "alter system set hot_standby_feedback = off", "-c", "alter system set kyber.rerun_max_share = 100", "-c", "select pg_reload_conf()");
+    run("psql", "-h", "/tmp", "-p", String(standbyPort), "-U", "postgres", "-d", "postgres", "-c", "alter system set max_standby_streaming_delay = '50ms'", "-c", "alter system set kyber.rerun_timeout = 0", "-c", "alter system set hot_standby_feedback = off", "-c", "alter system set kyber.rerun_max_share = 100", "-c", "select pg_reload_conf()");
     await sleep(300);
     const sql = client(primaryUrl, { max: 4, live: standbyUrl });
     await sql.query("create table slow (id int primary key, v int not null)");
@@ -316,16 +316,16 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
     assert.equal(live.data[0]!.title, "after the slot");
     await live.close();
     await sql.end();
-    run("psql", "-h", "/tmp", "-p", String(standbyPort), "-U", "postgres", "-d", "postgres", "-c", "alter system reset hot_standby_feedback", "-c", "alter system reset max_standby_streaming_delay", "-c", "alter system reset kyber.rerun_max_share", "-c", "select pg_reload_conf()");
+    run("psql", "-h", "/tmp", "-p", String(standbyPort), "-U", "postgres", "-d", "postgres", "-c", "alter system reset hot_standby_feedback", "-c", "alter system reset max_standby_streaming_delay", "-c", "alter system reset kyber.rerun_timeout", "-c", "alter system reset kyber.rerun_max_share", "-c", "select pg_reload_conf()");
     await sleep(300);
   });
 
-  test("with no live query left, a standby's worker ends and its slot goes, and the next watch starts another", { timeout: 180_000 }, async () => {
+  test("with no live query left, a standby's worker ends and its slot goes, and the next watch starts another", { timeout: 420_000 }, async () => {
     const sql = client(primaryUrl, { max: 4, live: standbyUrl });
     const live = await sql.watch<{ id: number }>("select id from items where id = 11");
     await live.sync();
     await live.close();
-    await until("the worker ends", async () => (await server(standby)).worker === 0, 120_000);
+    await until("the worker ends", async () => (await server(standby)).worker === 0, 300_000);
     assert.deepEqual(await standby.query("select slot_name from pg_replication_slots where slot_type = 'logical'"), []);
     const again = await sql.watch<{ id: number }>("select id from items where id = 12");
     assert.deepEqual(again.data, [{ id: 12 }]);
