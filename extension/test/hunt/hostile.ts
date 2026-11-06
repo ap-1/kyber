@@ -493,6 +493,7 @@ test("kyber.max_worker_memory crossed in one burst: those past it are told, the 
     // Transactions as large as requests may hold in a database, so that they reach the worker in bursts: plans of different statements, each its own memory, and results it keeps digests of.
     const statements = Array.from({ length: 800 }, (_, i) => `select id, v + ${i} as w, '${"p".repeat(20_000)}' as pad from h_burst where id <= ${i % 7} order by id`);
     const channel = nextChannel++;
+    const ids: string[] = [];
     for (let from = 0; from < statements.length; from += 200) {
       const burst = `begin; ${statements.slice(from, from + 200).map((t) => `select id from kyber.subscribe(${channel}, $$${t}$$);`).join(" ")} commit;`;
       let r = q(burst);
@@ -502,6 +503,7 @@ test("kyber.max_worker_memory crossed in one burst: those past it are told, the 
         r = q(burst);
       }
       must(r.ok, `the burst failed: ${r.err.slice(0, 160)}`);
+      ids.push(...r.out.split("\n").filter(Boolean));
     }
     q(`update h_burst set v = v + 1 where id <= 7`);
     const seen = new Set<string>();
@@ -522,7 +524,7 @@ test("kyber.max_worker_memory crossed in one burst: those past it are told, the 
     must(workerPid() === worker, "the worker went");
     // Refused while it holds too much, with the reason; once they close, it takes queries again.
     must(first("select count(*) from canary").includes("max_worker_memory"), "a new query was taken past the limit");
-    must(q(`select kyber.unsubscribe(id) from unnest(array[${r.out.split("\n").filter(Boolean).join(",")}]::bigint[]) id`).ok, "could not close them");
+    must(q(`select kyber.unsubscribe(id) from unnest(array[${ids.join(",")}]::bigint[]) id`).ok, "could not close them");
     await eventually("a new query after they closed", () => first("select count(*) from canary").includes("rows"), 30_000);
   } finally {
     await setting("kyber.max_worker_memory", null);
