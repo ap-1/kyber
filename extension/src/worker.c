@@ -6416,6 +6416,11 @@ worker_exit(int code, Datum arg)
 		db->requests = InvalidDsaPointer;
 		db->memory = 0;
 		db->decoding = 0;
+		db->nqueries = 0;
+		db->nsubs = 0;
+		db->nplans = 0;
+		db->ndelta = 0;
+		db->ncoarse = 0;
 	}
 	if (db->latch == MyLatch)
 		db->latch = NULL;

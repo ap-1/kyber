@@ -293,6 +293,21 @@ describe("delivery in shared memory", { skip }, () => {
     await sql.query("select kyber.unsubscribe($1)", [mine.id]);
   });
 
+  test("a worker that ended holds nothing, and kyber.server() says so", async () => {
+    const mine = await subscribe("7700000098", "select 43 as answer");
+    await first("7700000098", mine.epoch);
+    assert.ok((await server()).subscriptions > 0);
+    const [{ pid }] = (await sql.query<{ pid: number }>("select (kyber.server()::json->>'worker')::int as pid")) as [{ pid: number }];
+    await sql.query("select pg_terminate_backend($1)", [pid]);
+    let state = await server();
+    for (let i = 0; i < 100 && (state as State & { worker: number }).worker === pid; i++) {
+      await sleep(50);
+      state = await server();
+    }
+    assert.equal(state.subscriptions, 0);
+    assert.equal(state.queries, 0);
+  });
+
   test("a role that names thousands of channels pushes out its own, not another role's", async () => {
     await sql.query("do $$ begin if not exists (select from pg_roles where rolname = 'kyber_delivery_many') then create role kyber_delivery_many; end if; end $$");
     await sql.query("grant usage on schema kyber to kyber_delivery_many");
