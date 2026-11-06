@@ -23,6 +23,8 @@
  * size that fits in the area, so a result larger than a channel's budget still arrives; one larger
  * than the area is refused with the reason.
  *
+ * The table is shared by every role and database on the server, and any role can name a channel, so a role that names thousands loses its own. When the table is full, a new channel takes the slot of the longest silent one past its lease, which holds nothing any client is waiting for; with none, the oldest of whichever role holds the most, so that a role can push another out only down to an equal share.
+ *
  * A slot's lease number changes each time its subscriptions are dropped. A subscription keeps the
  * number it joined under: under any other, it is gone, even though the client has since called
  * again or subscribed something new on the same channel.
@@ -429,10 +431,54 @@ kyber_delivery_allocate(Size size)
 	}
 }
 
-/* A free slot, or the one of the longest silent channel, which loses it. With channels_lock exclusive. */
+static int
+compare_holders(const void *a, const void *b)
+{
+	const KyberChannel *x = *(KyberChannel *const *) a;
+	const KyberChannel *y = *(KyberChannel *const *) b;
+
+	if (x->key.dboid != y->key.dboid)
+		return x->key.dboid < y->key.dboid ? -1 : 1;
+	if (x->key.owner != y->key.owner)
+		return x->key.owner < y->key.owner ? -1 : 1;
+	return 0;
+}
+
+/* The oldest channel of the role, in its database, that holds the most. The table is full, so every slot has a channel. */
+static KyberChannel *
+oldest_of_most(void)
+{
+	KyberChannel **all = palloc(sizeof(KyberChannel *) * KYBER_MAX_CHANNELS);
+	KyberChannel *oldest = NULL;
+	int			most = 0;
+	int			i = 0;
+
+	for (i = 0; i < KYBER_MAX_CHANNELS; i++)
+		all[i] = &table->channels[i];
+	qsort(all, KYBER_MAX_CHANNELS, sizeof(KyberChannel *), compare_holders);
+	for (i = 0; i < KYBER_MAX_CHANNELS;)
+	{
+		KyberChannel *group_oldest = all[i];
+		int			from = i;
+
+		for (i++; i < KYBER_MAX_CHANNELS && compare_holders(&all[from], &all[i]) == 0; i++)
+			if (all[i]->seen < group_oldest->seen)
+				group_oldest = all[i];
+		if (i - from > most)
+		{
+			most = i - from;
+			oldest = group_oldest;
+		}
+	}
+	pfree(all);
+	return oldest;
+}
+
+/* A free slot, or one a channel loses (see the top of this file). With channels_lock exclusive. */
 static KyberChannel *
 take_slot(void)
 {
+	TimestampTz lapsed = TimestampTzPlusMilliseconds(GetCurrentTimestamp(), -KYBER_LEASE_SECONDS * 1000);
 	KyberChannel *oldest = NULL;
 	int32	   *link;
 	Oid			dboid;
@@ -447,6 +493,8 @@ take_slot(void)
 		if (oldest == NULL || c->seen < oldest->seen)
 			oldest = c;
 	}
+	if (oldest->seen >= lapsed)
+		oldest = oldest_of_most();
 	dboid = oldest->key.dboid;
 	LWLockAcquire(&oldest->lock, LW_EXCLUSIVE);
 	free_queue(oldest);

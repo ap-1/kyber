@@ -152,7 +152,6 @@
 #include "kyber.h"
 
 #define KYBER_MAX_DBS 32
-#define LEASE_SECONDS 60
 /* How often a clients' wakeups go out while a batch runs: bodies are readable as soon as they are queued. */
 #define WAKE_EVERY_MS 2
 /* How long the worker waits for a commit, or on a standby a replayed record, to wake it before it looks at the WAL anyway. */
@@ -2533,7 +2532,7 @@ abandon_check(void)
 {
 	int			save_errno = errno;
 
-	if (GetCurrentTimestamp() - (TimestampTz) pg_atomic_read_u64(&my_db->client_seen) > LEASE_SECONDS * USECS_PER_SEC)
+	if (GetCurrentTimestamp() - (TimestampTz) pg_atomic_read_u64(&my_db->client_seen) > KYBER_LEASE_SECONDS * USECS_PER_SEC)
 		kill(MyProcPid, SIGTERM);
 	else
 		enable_timeout_after(abandon_timeout, 1000);
@@ -2954,7 +2953,7 @@ static void
 expire_channels(void)
 {
 	static uint64 *leases = NULL;
-	TimestampTz cutoff = TimestampTzPlusMilliseconds(GetCurrentTimestamp(), -LEASE_SECONDS * 1000);
+	TimestampTz cutoff = TimestampTzPlusMilliseconds(GetCurrentTimestamp(), -KYBER_LEASE_SECONDS * 1000);
 	int			nleases;
 	List	   *dead = NIL;
 	HASH_SEQ_STATUS seq;

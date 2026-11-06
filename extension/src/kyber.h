@@ -29,6 +29,9 @@
 /* The longest row key, its columns' binary forms in hex: a longer one watches the table whole. */
 #define KYBER_KEY_SIZE 320
 
+/* How long a channel's client may stay silent before its subscriptions are dropped. */
+#define KYBER_LEASE_SECONDS 60
+
 /*
  * The read set text, one line per record. Values are length-prefixed, so any bytes may follow.
  *

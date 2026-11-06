@@ -293,6 +293,20 @@ describe("delivery in shared memory", { skip }, () => {
     await sql.query("select kyber.unsubscribe($1)", [mine.id]);
   });
 
+  test("a role that names thousands of channels pushes out its own, not another role's", async () => {
+    await sql.query("do $$ begin if not exists (select from pg_roles where rolname = 'kyber_delivery_many') then create role kyber_delivery_many; end if; end $$");
+    await sql.query("grant usage on schema kyber to kyber_delivery_many");
+    const channel = "7700000099";
+    const mine = await subscribe(channel, "select 42 as answer");
+    const rows = await first(channel, mine.epoch);
+    await sql.transaction(async (tx) => {
+      await tx.query("set local role kyber_delivery_many");
+      await tx.query("select count(*) from generate_series(8000000001, 8000005000) g, lateral (select * from kyber.next(g, 0, 0, $1)) n", [String(mine.epoch)]);
+    });
+    assert.deepEqual(await next(channel, rows[0]!.seq, 10, mine.epoch), [], "it still holds its lease");
+    await sql.query("select kyber.unsubscribe($1)", [mine.id]);
+  });
+
   test("a subscription runs only as a role the caller could SET ROLE to, one that exists, and a live query cannot call kyber's functions", async () => {
     const [{ v }] = (await sql.query<{ v: number }>("select current_setting('server_version_num')::int as v")) as [{ v: number }];
     await sql.query("do $$ begin if not exists (select from pg_roles where rolname = 'kyber_delivery_member') then create role kyber_delivery_member; end if; if not exists (select from pg_roles where rolname = 'kyber_delivery_secret') then create role kyber_delivery_secret; end if; end $$");
