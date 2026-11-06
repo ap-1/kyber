@@ -597,7 +597,11 @@ classify(DeltaPlan *p, Query *q, RangeTblEntry *rte, Relation rel)
 	{
 		Oid			send;
 		bool		varlena;
+		/* Two keys of the same bytes are one row only where a value's binary form says all its equality reads: a built-in type's does, and an enum's; a database's own type need not. */
+		Oid			base = getBaseType(p->keytypes[i]);
 
+		if (base >= FirstNormalObjectId && !type_is_enum(base))
+			return false;
 		if (p->keycols[i] < 0)
 		{
 			if (!p->single)

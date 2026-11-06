@@ -91,7 +91,12 @@ describe("the delta path", { skip }, () => {
     await sql.query(`create table ${k}_part_1 partition of ${k}_part for values from (0) to (100000)`);
     await sql.query(`create view ${k}_v as select id, owner from ${p} where owner = 1`);
     await sql.query(`create function ${k}_f(int) returns int language plpgsql immutable as 'begin return $1; end'`);
+    await sql.query(`create type ${k}_span as range (subtype = int4)`);
+    await sql.query(`create table ${k}_custom (id ${k}_span primary key, owner int not null)`);
+    await sql.query(`create type ${k}_state as enum ('a', 'b')`);
+    await sql.query(`create table ${k}_enum (id ${k}_state primary key, owner int not null)`);
     const on: [string, unknown[]][] = [
+      [`select id, owner from ${k}_enum where owner = 1 order by id`, []],
       [`select * from ${p} where id = $1`, [5]],
       [`select id, title from ${p} where email = $1`, ["x"]],
       [`select title, n from ${p} where id = $1`, [6]],
@@ -116,6 +121,7 @@ describe("the delta path", { skip }, () => {
     };
     for (const [text, params] of on) assert.equal(await onPath(text, params), 1, `on the path: ${text}`);
     const off: string[] = [
+      `select id, owner from ${k}_custom where owner = 1 order by id`, // a key of a type of the database's own
       `select id, title from ${p} where owner = 1`, // no total order
       `select id, title from ${p} where owner = 1 order by title`, // no total order
       `select title from ${p} where owner = 1 order by id`, // neither the key nor the sort column shown
