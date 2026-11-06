@@ -86,6 +86,8 @@
 #include "executor/tuptable.h"
 #include "nodes/nodeFuncs.h"
 #include "nodes/params.h"
+#include "nodes/plannodes.h"
+#include "optimizer/optimizer.h"
 #include "fmgr.h"
 #include "funcapi.h"
 #include "lib/ilist.h"
@@ -125,6 +127,7 @@
 #include "storage/sinval.h"
 #include "storage/spin.h"
 #include "storage/standby.h"
+#include "tcop/pquery.h"
 #include "tcop/tcopprot.h"
 #include "tcop/utility.h"
 #include "utils/acl.h"
@@ -140,6 +143,7 @@
 #include "utils/memutils.h"
 #include "utils/pg_lsn.h"
 #include "utils/plancache.h"
+#include "utils/portal.h"
 #include "utils/snapmgr.h"
 #include "utils/syscache.h"
 #include "utils/timeout.h"
@@ -1041,6 +1045,39 @@ slot_wait_json(StringInfo s, pid_t worker, SlotState slot, TimestampTz since)
 	appendStringInfoString(s, "]}");
 }
 
+/*
+ * Lets go of this statement's xmin for a wait, where nothing can read with its snapshot afterwards: a
+ * waiting client would otherwise hold vacuum back for as long as it waits, on the primary too through a
+ * standby's feedback, and meet recovery conflicts. Postgres has no way to release a snapshot its
+ * portal holds, so this takes it from the proc array, as SnapshotResetXmin would with none registered.
+ * That is safe only for the statement a client waits with, one call of kyber.next with its results
+ * taken from memory: the snapshot is never read again. Any other (in a transaction block, or under an
+ * isolation level that reads on with it, or reading anything else) keeps its xmin.
+ */
+static void
+release_xmin_for_wait(FunctionCallInfo fcinfo)
+{
+	PlannedStmt *stmt;
+	Plan	   *plan;
+	RangeTblFunction *rtf;
+
+	if (IsTransactionBlock() || IsolationUsesXactSnapshot() || ActivePortal == NULL || list_length(ActivePortal->stmts) != 1)
+		return;
+	stmt = linitial_node(PlannedStmt, ActivePortal->stmts);
+	plan = stmt->planTree;
+	if (stmt->commandType != CMD_SELECT || stmt->subplans != NIL || list_length(stmt->rtable) != 1 || !IsA(plan, FunctionScan))
+		return;
+	if (plan->initPlan != NIL || plan->qual != NIL || contain_mutable_functions((Node *) plan->targetlist))
+		return;
+	if (list_length(((FunctionScan *) plan)->functions) != 1)
+		return;
+	rtf = linitial_node(RangeTblFunction, ((FunctionScan *) plan)->functions);
+	if (!IsA(rtf->funcexpr, FuncExpr) || ((FuncExpr *) rtf->funcexpr)->funcid != fcinfo->flinfo->fn_oid || contain_mutable_functions((Node *) ((FuncExpr *) rtf->funcexpr)->args))
+		return;
+	InvalidateCatalogSnapshot();
+	MyProc->xmin = InvalidTransactionId;
+}
+
 PG_FUNCTION_INFO_V1(kyber_next);
 Datum
 kyber_next(PG_FUNCTION_ARGS)
@@ -1057,6 +1094,7 @@ kyber_next(PG_FUNCTION_ARGS)
 	int64		last;
 	int			count = 0;
 	bool		more = false;
+	bool		released = false;
 	ReturnSetInfo *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
 	TupleDesc	tupdesc;
 	Tuplestorestate *store;
@@ -1198,7 +1236,14 @@ kyber_next(PG_FUNCTION_ARGS)
 			long		left = (long) ((deadline - GetCurrentTimestamp()) / 1000);
 
 			if (left > 0)
+			{
+				if (!released)
+				{
+					release_xmin_for_wait(fcinfo);
+					released = true;
+				}
 				(void) ConditionVariableTimedSleep(cv, Min(left, 1000), PG_WAIT_EXTENSION);
+			}
 		}
 		CHECK_FOR_INTERRUPTS();
 	}

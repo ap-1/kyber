@@ -279,6 +279,42 @@ describe("tenants of one server", { skip, concurrency: false }, () => {
     }
   });
 
+  test("a client waiting in kyber.next holds vacuum back only where its statement could read with its snapshot", { timeout: 60_000 }, async () => {
+    await fresh();
+    const db = open("postgres", "victim");
+    const watcher = open("postgres", "victim", { application_name: "kyber_waiter" });
+    const made = await subscribe(db, 950, "select id from t where id = 6");
+    await first(db, 950, made.epoch);
+    const xminOf = async (statement: Promise<unknown>) => {
+      let xmin: string | null | undefined;
+      await until("it waits", async () => {
+        const rows = await db.query<{ xmin: string | null }>("select backend_xmin::text as xmin from pg_stat_activity where application_name = 'kyber_waiter' and wait_event_type = 'Extension' and state = 'active'");
+        if (rows.length === 0) return false;
+        xmin = rows[0]!.xmin;
+        return true;
+      });
+      await statement;
+      return xmin;
+    };
+    const epoch = made.epoch;
+    const drain = (await next(db, 950, "0", 0, epoch)).at(-1)!.seq;
+    // As the driver asks.
+    assert.equal(await xminOf(watcher.query("select seq::text, sub::text, body from kyber.next($1, $2, $3, $4)", ["950", drain, "1500", epoch])), null);
+    assert.equal(await xminOf(watcher.query("select seq::text, sub::text, body from kyber.next($1, $2, $3, $4, $5::pg_lsn)", ["950", drain, "1500", epoch, "FFFFFFFF/0"])), null);
+    // Its snapshot reads on after the wait, so it keeps it.
+    assert.notEqual(await xminOf(watcher.query("select n.seq::text, (select count(*) from t) from kyber.next($1, $2, $3, $4) n", ["950", drain, "1500", epoch])), null);
+    assert.notEqual(await xminOf(watcher.query("select n.seq::text, c.relname from kyber.next($1, $2, $3, $4) n, pg_class c", ["950", drain, "1500", epoch])), null);
+    assert.notEqual(
+      await xminOf(
+        watcher.transaction(async (tx) => {
+          await tx.query("select count(*) from t");
+          await tx.query("select seq::text from kyber.next($1, $2, $3, $4)", ["950", drain, "1500", epoch]);
+        }),
+      ),
+      null,
+    );
+  });
+
   test("kyber.log_standby_snapshot writes nothing with no standby to hear it", async () => {
     await fresh();
     const bad = open("bad", "victim");
