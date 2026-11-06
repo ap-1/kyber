@@ -252,6 +252,33 @@ describe("tenants of one server", { skip, concurrency: false }, () => {
     await other.close();
   });
 
+  test("a worker's late cleanup leaves the next worker's first result alone", { timeout: 60_000 }, async (t) => {
+    await fresh();
+    const db = open("postgres", "victim");
+    if ((await db.query<{ d: string | null }>("select current_setting('kyber.exit_delay', true) as d"))[0]!.d === null) return t.skip("kyber was built without -DKYBER_FAULTS, which this test needs");
+    await db.query("alter system set kyber.exit_delay = 1500");
+    await db.query("select pg_reload_conf()");
+    try {
+      await sleep(200);
+      const made = await subscribe(db, 901, "select id from t where id = 5");
+      await first(db, 901, made.epoch);
+      const { worker } = await state(db);
+      await db.query("select pg_terminate_backend($1)", [String(worker)]);
+      // As soon as a new worker can start: the old one is asleep in its exit, its pid given up.
+      let again: { id: string; epoch: string } | undefined;
+      for (let i = 0; i < 100 && (again === undefined || again.epoch === made.epoch); i++) {
+        again = await subscribe(db, 901, "select id from t where id = 5").catch(() => undefined);
+        if (again?.epoch === made.epoch) await sleep(10);
+      }
+      await sleep(2500);
+      const rows = await first(db, 901, again!.epoch, 3000);
+      assert.ok(rows.some((r) => r.sub === again!.id), "its first result is still there");
+    } finally {
+      await db.query("alter system reset kyber.exit_delay");
+      await db.query("select pg_reload_conf()");
+    }
+  });
+
   test("kyber.log_standby_snapshot writes nothing with no standby to hear it", async () => {
     await fresh();
     const bad = open("bad", "victim");

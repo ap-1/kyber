@@ -62,6 +62,7 @@ extern int kyber_delta_check_seconds;
 /* A build for tests only (-DKYBER_FAULTS): how many values the delta path builds wrong, from kyber.delta_faults. */
 extern int kyber_delta_faults;
 extern int kyber_delta_faults_left;
+extern int kyber_exit_delay;
 #endif
 
 /* observer.c */

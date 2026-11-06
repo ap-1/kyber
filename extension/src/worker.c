@@ -6480,6 +6480,12 @@ worker_exit(int code, Datum arg)
 		if (!kept && SearchNamedReplicationSlot(my_slot_name, true) != NULL)
 			ReplicationSlotDrop(my_slot_name, true);
 	}
+	/* What it queued goes while its pid still says it is running: a client could otherwise start the next worker first, whose first results this would wipe. */
+	SpinLockAcquire(&shared->mutex);
+	mine = db->pid == MyProcPid;
+	SpinLockRelease(&shared->mutex);
+	if (mine)
+		kyber_channels_reset(MyDatabaseId);
 	SpinLockAcquire(&shared->mutex);
 	if (kept)
 	{
@@ -6487,10 +6493,9 @@ worker_exit(int code, Datum arg)
 		shared->sweep_after = 0;
 		shared->keep_until = keep_until;
 	}
-	if (db->pid == MyProcPid)
+	if (mine)
 	{
 		db->pid = 0;
-		mine = true;
 		requests = db->requests;
 		db->requests = InvalidDsaPointer;
 		db->memory = 0;
@@ -6504,12 +6509,13 @@ worker_exit(int code, Datum arg)
 	if (slot_held)
 		db->overran = overran_key;
 	SpinLockRelease(&shared->mutex);
+#ifdef KYBER_FAULTS
+	if (mine && kyber_exit_delay > 0)
+		pg_usleep(kyber_exit_delay * 1000L);
+#endif
 	/* Nothing queued outlives the worker, whose clients subscribe again; a worker that gave its slot up has nothing left. */
 	if (mine)
-	{
 		free_requests(db, requests);
-		kyber_channels_reset(MyDatabaseId);
-	}
 	if (overran_key != 0)
 		ereport(LOG,
 				(errmsg("kyber's worker ended because a live query took no notice of kyber.rerun_timeout or took its replication slot"),
