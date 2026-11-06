@@ -4945,15 +4945,19 @@ delta_prepare(KeptPlan *k, Snapshot snap, MemoryContext batch)
 		GetUserIdAndSecContext(&save_user, &save_sec);
 		SetUserIdAndSecContext(any->role, save_sec | SECURITY_LOCAL_USERID_CHANGE);
 		apply_settings(any);
+		/* Held to a run's limits: an expression can take as long here as in a run, and the worker serves every other query. Past them the queries left run, and a run says what is wrong. */
+		arm_rerun_limits(any);
 		ev = kyber_delta_eval_begin(k->delta, any->nptypes, any->ptypes);
 		foreach(lc, members)
 		{
 			LiveQuery  *q = lfirst(lc);
 
+			rerun_query = q;
 			if (delta_usable(q))
 				delta_compute(q, ev, snap);
 		}
 		kyber_delta_eval_end(ev);
+		disarm_rerun_limits();
 		SetUserIdAndSecContext(save_user, save_sec);
 		XactReadOnly = was_read_only;
 		RollbackAndReleaseCurrentSubTransaction();
@@ -4964,9 +4968,11 @@ delta_prepare(KeptPlan *k, Snapshot snap, MemoryContext batch)
 	{
 		ListCell   *lc;
 
+		hold_cancel();
 		XactReadOnly = was_read_only;
 		MemoryContextSwitchTo(batch);
 		FlushErrorState();
+		disarm_rerun_limits();
 		RollbackAndReleaseCurrentSubTransaction();
 		MemoryContextSwitchTo(old);
 		CurrentResourceOwner = owner;
