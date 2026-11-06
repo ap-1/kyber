@@ -754,6 +754,27 @@ describe("the delta path", { skip }, () => {
     await live.close();
   });
 
+  test("a result that grows past kyber.max_result_bytes through changes ends as a run's does, with the reason", async () => {
+    const t = await table();
+    const capped = new Postgres(db, { max: 2, connection: { "kyber.max_result_bytes": "1kB" } });
+    try {
+      const text = `select id, title from ${t} where owner = 1000 order by id`;
+      const live = await capped.watch<{ id: number; title: string }>(text, [], { key: (r) => r.id });
+      const insert = (id: number) => () => sql.query(`insert into ${t} (id, owner, title) values (${id}, 1000, repeat('x', 400))`);
+      await same(live, text, [], insert(900001), delta, "the first row fits");
+      await same(live, text, [], insert(900002), delta, "the second row fits");
+      // What a change takes away is not counted, so a run says what the result holds, and it is within the limit.
+      await sql.query(`delete from ${t} where id = 900002`);
+      await live.sync();
+      await same(live, text, [], insert(900003), rerun, "a row that may not fit runs, and does");
+      assert.equal(live.data.length, 2);
+      await insert(900004)();
+      await assert.rejects(live.sync(), (e) => e instanceof LiveError && /max_result_bytes/.test(e.message));
+    } finally {
+      await capped.end();
+    }
+  });
+
   test("a query that took changes is held against a run, which finds nothing, and no client hears of it", async () => {
     const t = await table();
     const text = `select id, title, n from ${t} where owner = 26 order by id`;

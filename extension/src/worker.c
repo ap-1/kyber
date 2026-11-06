@@ -1365,6 +1365,7 @@ typedef struct KeptResult
 	uint64		first;
 	uint64		last;
 	uint64		delta_gen;
+	Size		bytes;			/* at least its rows' text: the last run's, and every row a change added since, none taken off for what changes removed */
 } KeptResult;
 
 /*
@@ -4480,6 +4481,7 @@ keep_result(LiveQuery *q, LiveResult *result)
 		kept->hashes = palloc(sizeof(RowHash) * kept->capacity);
 	}
 	kept->nrows = result->nrows;
+	kept->bytes = result->bytes;
 	memcpy(kept->hashes, result->hashes, sizeof(RowHash) * result->nrows);
 	if (!same_columns(kept, result))
 	{
@@ -4843,6 +4845,9 @@ kyber_delta_note(int64 id, KyberChange *change, TupleDesc desc)
 	if (q->result != NULL && snapshot_shows(q, change->xid))
 		return true;
 	plan = q->kept ? q->kept->delta : NULL;
+	/* A row too large for the limit is not printed to find that out, as a run's is not. */
+	if (q->max_bytes > 0 && change->size / MAX_STORED_OVER_TEXT > (Size) q->max_bytes)
+		return false;
 	if (plan == NULL || q->result == NULL || q->result->keys == NULL || q->result->delta_gen != kyber_delta_gen(plan) ||
 		!kyber_delta_desc_ok(plan, desc) || list_length(q->delta->changes) >= DELTA_MAX_CHANGES || kyber_change_bytes() > DELTA_MAX_BYTES)
 		return false;
@@ -4903,9 +4908,13 @@ delta_compute(LiveQuery *q, DeltaEval *ev, Snapshot snap)
 	kyber_delta_working_copy(q->kept->delta, &from, list_length(visible), &o->rows);
 	initStringInfo(&o->edits);
 	INSTR_TIME_SET_CURRENT(started);
-	/* Past the limit a run ends the query with its error. */
+	/*
+	 * Past a limit, a run says what the result holds, and ends the query with its reason if it is over. The rows' text is counted from above: rows a change removed are not taken off, the held result having no text to measure them by, so a run may also find it is within the limit, and the count starts again from that.
+	 */
 	if (kyber_delta_apply(ev, q->nparams, q->params, visible, &o->rows, &o->edits, &o->touched, &o->freed) &&
-		(q->max_rows <= 0 || o->rows.nrows <= q->max_rows))
+		(q->max_rows <= 0 || o->rows.nrows <= q->max_rows) &&
+		(q->max_bytes <= 0 || q->result->bytes + o->edits.len <= (Size) q->max_bytes) &&
+		q->result->bytes + o->edits.len < kyber_delivery_limit())
 		q->delta->outcome = o;
 	else
 		q->delta->rerun = true;
@@ -5006,6 +5015,7 @@ delta_finish(LiveQuery *q, Snapshot snap)
 	old = MemoryContextSwitchTo(r->seed_cxt);
 	kyber_delta_install(q->kept->delta, &o->rows, &held, &r->capacity, o->freed);
 	MemoryContextSwitchTo(old);
+	r->bytes += o->edits.len;
 	r->nrows = held.nrows;
 	r->hashes = held.keyed;
 	r->digests = held.hashes;
