@@ -1365,6 +1365,7 @@ typedef struct KeptResult
 	uint64		first;
 	uint64		last;
 	uint64		delta_gen;
+	Size		text_bytes;		/* its rows' text when it last ran, and what the delta path has added since */
 } KeptResult;
 
 /*
@@ -4472,6 +4473,7 @@ keep_result(LiveQuery *q, LiveResult *result)
 
 	if (kept == NULL)
 		kept = q->result = palloc0(sizeof(KeptResult));
+	kept->text_bytes = result->bytes;
 	if (kept->hashes == NULL || kept->capacity != Max(result->nrows, 1))
 	{
 		if (kept->hashes)
@@ -4904,8 +4906,10 @@ delta_compute(LiveQuery *q, DeltaEval *ev, Snapshot snap)
 	initStringInfo(&o->edits);
 	INSTR_TIME_SET_CURRENT(started);
 	/* Past the limit a run ends the query with its error. */
+	/* Rows that left are not counted, so a run says exactly: it is what ends a query past the limit. */
 	if (kyber_delta_apply(ev, q->nparams, q->params, visible, &o->rows, &o->edits, &o->touched, &o->freed) &&
-		(q->max_rows <= 0 || o->rows.nrows <= q->max_rows))
+		(q->max_rows <= 0 || o->rows.nrows <= q->max_rows) &&
+		(q->max_bytes <= 0 || q->result->text_bytes + o->rows.added <= (Size) q->max_bytes))
 		q->delta->outcome = o;
 	else
 		q->delta->rerun = true;
@@ -5021,6 +5025,7 @@ delta_finish(LiveQuery *q, Snapshot snap)
 	r->xor = held.xor;
 	r->first = held.first;
 	r->last = held.last;
+	r->text_bytes += o->rows.added;
 
 	/* What the changes added is counted as a run's rows are: a query that grows past the budget ends, here as at a run. */
 	budget_charge(q);

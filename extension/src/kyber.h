@@ -163,6 +163,7 @@ typedef struct DeltaRows
 	Datum	   *sort;			/* each row's sort columns' values */
 	bool	   *sortnull;
 	bool	   *isnew;			/* a working copy's: made by this apply, in its memory */
+	Size		added;			/* a working copy's: the text of the rows it added */
 	uint64		xor;
 	uint64		first;
 	uint64		last;

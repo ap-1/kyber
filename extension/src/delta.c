@@ -837,6 +837,7 @@ kyber_delta_working_copy(DeltaPlan *p, DeltaRows *from, int extra, DeltaRows *to
 	int			stride = p->nsort;
 
 	*to = *from;
+	to->added = 0;
 	to->keyed = palloc(sizeof(KyberRowHash) * Max(cap, 1));
 	to->hashes = palloc(sizeof(uint64) * Max(cap, 1));
 	to->keys = palloc(sizeof(char *) * Max(cap, 1));
@@ -1319,6 +1320,7 @@ kyber_delta_apply(DeltaEval *ev, int nparams, char **params, List *changes, Delt
 		w->hashes[to] = hash;
 		w->keys[to] = newkey;
 		w->isnew[to] = true;
+		w->added += ev->row->len;
 		w->xor ^= hash;
 		w->nrows++;
 		/* The keyed hash is a row's identity, as in a run's diff: the held result has no text to compare. */

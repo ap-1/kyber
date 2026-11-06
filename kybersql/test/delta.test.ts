@@ -759,4 +759,18 @@ describe("the delta path", { skip }, () => {
     await live.close();
   });
 
+  test("kyber.max_result_bytes holds as changes add to a result: the run they send it to ends it", async () => {
+    await sql.query("create table delta_bytes (id int primary key, t text)");
+    await sql.query("insert into delta_bytes values (1, 'x')");
+    const limited = new Postgres(db, { max: 2, connection: { "kyber.max_result_bytes": "1MB" } });
+    try {
+      const live = await limited.watch<{ id: number; t: string }>("select id, t from delta_bytes order by id", []);
+      const reader = new Reader(live);
+      for (let i = 2; i < 6; i++) await sql.query("insert into delta_bytes values ($1, repeat('y', 400000))", [i]);
+      await assert.rejects(async () => await live.sync({ timeout: 20_000 }), /max_result_bytes/);
+      assert.match(String((reader.error as Error | undefined)?.message), /max_result_bytes/);
+    } finally {
+      await limited.end();
+    }
+  });
 });
