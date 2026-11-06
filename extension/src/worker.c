@@ -3832,6 +3832,8 @@ rerun_planner(Query *parse, const char *query_string, int cursor_options, ParamL
 rerun_planner(Query *parse, const char *query_string, int cursor_options, ParamListInfo bound_params)
 #endif
 {
+	PlannedStmt *stmt;
+
 	if (rerun_query != NULL && parse->commandType == CMD_SELECT)
 	{
 		CteCopies	c = {0, 1, false};
@@ -3845,10 +3847,13 @@ rerun_planner(Query *parse, const char *query_string, int cursor_options, ParamL
 		}
 	}
 #if PG_VERSION_NUM >= 190000
-	return prev_planner_hook ? prev_planner_hook(parse, query_string, cursor_options, bound_params, es) : standard_planner(parse, query_string, cursor_options, bound_params, es);
+	stmt = prev_planner_hook ? prev_planner_hook(parse, query_string, cursor_options, bound_params, es) : standard_planner(parse, query_string, cursor_options, bound_params, es);
 #else
-	return prev_planner_hook ? prev_planner_hook(parse, query_string, cursor_options, bound_params) : standard_planner(parse, query_string, cursor_options, bound_params);
+	stmt = prev_planner_hook ? prev_planner_hook(parse, query_string, cursor_options, bound_params) : standard_planner(parse, query_string, cursor_options, bound_params);
 #endif
+	if (rerun_query != NULL && kyber_plan_emits_message(stmt))
+		ereport(ERROR, (errcode(ERRCODE_READ_ONLY_SQL_TRANSACTION), errmsg("cannot execute pg_logical_emit_message() in a read-only transaction")));
+	return stmt;
 }
 
 /* The error is the rerun's own lock_timeout, not one a function raised or a NOWAIT that fails at once. */

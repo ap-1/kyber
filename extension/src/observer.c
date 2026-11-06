@@ -964,6 +964,26 @@ note_plan_watches(PlannedStmt *stmt)
 	MemoryContextSwitchTo(old);
 }
 
+/*
+ * Whether a plan calls pg_logical_emit_message(), the one function open to any role that writes WAL in a read-only run: its message is non-transactional, so no rollback takes it back. A plan the executor starts is refused anyway, as any volatile C function is, but a PL/pgSQL simple expression never reaches the executor: only the planner sees what it calls. An error there means no plan is kept.
+ */
+bool
+kyber_plan_emits_message(PlannedStmt *stmt)
+{
+	char	   *text = nodeToString(stmt);
+	const char *p;
+	bool		emits = false;
+
+	for (p = strstr(text, ":funcid "); p && !emits; p = strstr(p + 1, ":funcid "))
+	{
+		Oid			fn = (Oid) strtoul(p + strlen(":funcid "), NULL, 10);
+
+		emits = fn == 3577 || fn == 3578;	/* its text and bytea forms, whose names in fmgroids.h differ by version */
+	}
+	pfree(text);
+	return emits;
+}
+
 /* What the plan's text says about it: searched once for as long as the plan lives. */
 static PlanVerdict *
 plan_verdict(PlannedStmt *stmt)

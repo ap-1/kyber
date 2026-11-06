@@ -291,7 +291,11 @@ describe("live queries", { skip }, () => {
       plpgsql_insert: `language plpgsql as $$ begin insert into ${t}_log values (2, 'plpgsql'); return 1; end $$`,
       plpgsql_update: `language plpgsql as $$ begin update ${t}_log set note = 'plpgsql' where id = 0; return 1; end $$`,
       plpgsql_nextval: `language plpgsql as $$ declare v int; begin v := nextval('${t}_wseq'); return v; end $$`,
+      plpgsql_message: `language plpgsql as $$ declare v pg_lsn; begin v := pg_logical_emit_message(false, 'kyber_test', 'x'); return 1; end $$`,
+      plpgsql_inlined_message: `language plpgsql as $$ declare v pg_lsn; begin v := ${t}_message(); return 1; end $$`,
     };
+    // A message is written whatever becomes of the transaction, so no rollback takes it back.
+    await sql.query(`create or replace function ${t}_message() returns pg_lsn language sql as $$ select pg_logical_emit_message(false, 'kyber_test', 'x') $$`);
     for (const [name, body] of Object.entries(fns)) await sql.query(`create or replace function ${t}_${name}() returns int ${body}`);
     const writes = [
       ...Object.keys(fns).map((name) => `select ${t}_${name}() as v from ${t}_log where id = 0`),

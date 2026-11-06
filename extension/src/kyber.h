@@ -68,6 +68,7 @@ extern int kyber_delta_faults_left;
 extern void kyber_observer_init(void);
 extern void kyber_capture_begin(void);
 extern void kyber_capture_end(StringInfo readset);
+extern bool kyber_plan_emits_message(struct PlannedStmt *stmt);
 extern void kyber_capture_reset(void);
 extern void kyber_capture_next_run(void);
 extern bool kyber_capture_refused(void);
