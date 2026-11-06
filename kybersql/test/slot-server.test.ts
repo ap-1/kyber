@@ -7,7 +7,7 @@ import { execFileSync } from "node:child_process";
 import { appendFileSync, cpSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
-import { Postgres, type LiveWait } from "../src/index.ts";
+import { Postgres, type LiveQuery, type LiveWait } from "../src/index.ts";
 import { freePort, liveSkip, Reader } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
@@ -470,6 +470,100 @@ describe("the worker's slot, on a server of its own", { skip: skipped, concurren
     });
     await live.close();
     await sql.end();
+    await admin.query(`drop database ${name} with (force)`);
+  });
+
+  /**
+   * Starts a database's worker with `during` committed while its slot's snapshot builder is in BUILDING_SNAPSHOT, and `straddle` written after that and left open at the consistent point. A slot in the server that already decodes would leave saved snapshots a new one starts from, so none does. Returns its first live query, and the function that commits what was left open.
+   */
+  const throughTheWindow = async (name: string, sql: Postgres, during: string[], straddle: string): Promise<{ first: LiveQuery<{ id: number }[]>; commit: () => Promise<void> }> => {
+    // Autovacuum's ANALYZE is a catalog commit, the one thing that ends the builder's use of its snapshot.
+    await admin.query("alter system set autovacuum = off");
+    await admin.query("select pg_reload_conf()");
+    await until("no autovacuum worker is left", 20_000, async () => (await admin.query("select 1 from pg_stat_activity where backend_type = 'autovacuum worker'")).length === 0);
+    await admin.query("select pg_terminate_backend(pid) from pg_stat_activity where backend_type = 'kyber worker'");
+    await until("no slot is left", 20_000, async () => (await admin.query("select 1 from pg_replication_slots")).length === 0);
+    const session = async (): Promise<{ query: (text: string) => Promise<unknown>; commit: () => Promise<void> }> => {
+      let release!: () => void;
+      const released = new Promise<void>((r) => (release = r));
+      let done!: Promise<void>;
+      const tx = await new Promise<{ query: (text: string) => Promise<unknown> }>((resolve, reject) => {
+        done = open(name, 1)
+          .transaction(async (t) => {
+            resolve(t);
+            await released;
+          })
+          .then(() => {}, reject);
+      });
+      return {
+        query: (text) => tx.query(text) as Promise<unknown>,
+        commit: () => {
+          release();
+          return done;
+        },
+      };
+    };
+    const xid = async (s: Awaited<ReturnType<typeof session>>) => ((await s.query("select pg_current_xact_id()::text as x")) as { x: string }[])[0]!.x;
+    const waitsOn = (x: string) =>
+      until(`the worker waits on ${x}`, 20_000, async () => (await admin.query(`select 1 from pg_locks l join pg_stat_activity s using (pid) where s.backend_type = 'kyber worker' and not l.granted and l.locktype = 'transactionid' and l.transactionid::text = '${x}'`)).length === 1);
+    const a = await session();
+    const held = await xid(a);
+    const started = sql.watch<{ id: number }>("select id from started order by id", []);
+    await waitsOn(held);
+    const b = await session();
+    const second = await xid(b);
+    for (const statement of during) await sql.query(statement);
+    await a.commit();
+    await waitsOn(second);
+    const c = await session();
+    await c.query(straddle);
+    await b.commit();
+    const first = await started;
+    await first.sync();
+    return { first, commit: () => c.commit() };
+  };
+
+  test("a column added while the slot is built is there for every query after, and every write reaches them", { timeout: 90_000 }, async () => {
+    const { name, sql } = await fresh();
+    await sql.query("create table started (id int primary key)");
+    await sql.query("create table w (id int primary key, a text)");
+    await sql.query("insert into w values (0, 'seed')");
+    const { first, commit } = await throughTheWindow(name, sql, ["alter table w add column b int"], "insert into w values (1, 'open at the consistent point', 2)");
+    await commit();
+    await sql.query("insert into w values (2, 'after it', 3)");
+    await first.sync();
+    const star = await sql.watch<Record<string, unknown>>("select * from w order by id", []);
+    assert.deepEqual(star.data[0], { id: 0, a: "seed", b: null }, "the catalog as it is, not as decoding read it");
+    const named = await sql.watch<{ id: number; b: number | null }>("select id, b from w where b = 4 order by id", []);
+    assert.deepEqual(named.data, []);
+    await sql.query("insert into w values (3, 'and after', 4)");
+    await star.sync();
+    await named.sync();
+    assert.equal(star.data.length, 4);
+    assert.deepEqual(star.data[3], { id: 3, a: "and after", b: 4 });
+    assert.deepEqual(named.data, [{ id: 3, b: 4 }]);
+    for (const live of [star, named, first]) await live.close();
+    await sql.end();
+    await admin.query(`drop database ${name} with (force)`);
+  });
+
+  test("a DELETE with no tuple logged, on a table rewritten while the slot is built, reaches its query, and so does one open at the consistent point", { timeout: 90_000 }, async () => {
+    const { name, sql } = await fresh();
+    await sql.query("create table started (id int primary key)");
+    await sql.query("create table nk (id int, a text)");
+    const { first, commit } = await throughTheWindow(name, sql, ["truncate nk", "insert into nk values (1, 'stays'), (2, 'open at the consistent point'), (3, 'after it')"], "delete from nk where id = 2");
+    const live = await sql.watch<{ id: number }>("select id from nk order by id", []);
+    assert.deepEqual(live.data.map((r) => r.id), [1, 2, 3]);
+    await commit();
+    await live.sync();
+    assert.deepEqual(live.data.map((r) => r.id), [1, 3]);
+    await sql.query("delete from nk where id = 3");
+    await live.sync();
+    assert.deepEqual(live.data.map((r) => r.id), [1], "no catalog commit since, and the change still counts");
+    for (const l of [live, first]) await l.close();
+    await sql.end();
+    await admin.query("alter system reset autovacuum");
+    await admin.query("select pg_reload_conf()");
     await admin.query(`drop database ${name} with (force)`);
   });
 

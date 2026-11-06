@@ -30,6 +30,8 @@
  *
  * Nothing registered can make the plugin fail, which would end the stream for every subscription:
  * a malformed read set watches everything, a value of a type the column no longer has is a match.
+ *
+ * What a new slot's snapshot builder misses, the plugin makes up for (kyber_decoder_settle). The builder reads no catalog change while it is in BUILDING_SNAPSHOT, so a catalog commit then is in no historic snapshot it builds in FULL_SNAPSHOT, and it keeps handing out the last one it built until the next catalog commit it decodes, long past the consistent point. Under such a snapshot a table has no column added then, and a file rewritten then belongs to no table: a change to it is an error, but a DELETE with no replica identity, having no tuple, is dropped without a word. So every replay starts with its snapshot's xmin at or past the oldest transaction running once the slot was made: everything older has ended, and is read from the commit log. A snapshot given to a transaction before the consistent point cannot be so mended, since one queued later in its changes takes its place: such a transaction reaches every query, and the caches it filled are emptied.
  */
 #include "postgres.h"
 
@@ -270,6 +272,7 @@ typedef struct OpenTxn
 	int			nrels;
 	Oid			rels[RECENT_RELS];
 	uint32		invalidations_read;	/* how many of its logged messages a block has read */
+	bool		unsettled;		/* it had its snapshot before the slot's consistent point */
 } OpenTxn;
 
 typedef struct State
@@ -302,6 +305,10 @@ typedef struct State
 	bool		streaming;
 	OpenTxn    *stream_txn;
 	OpenHits   *stream_hits;	/* the list of st->xid, once it has one */
+	/* see kyber_decoder_settle */
+	TransactionId settled_xmin;
+	XLogRecPtr	settled_lsn;
+	bool		unsettled;		/* the transaction being replayed had its snapshot before settled_lsn */
 } State;
 
 
@@ -1692,6 +1699,19 @@ note_written(State *st, Oid relid)
 		st->rels[st->nrels++] = relid;
 }
 
+/* Every query, for a transaction whose changes the plugin cannot have been shown truly. */
+static void
+reach_everything(State *st)
+{
+	HASH_SEQ_STATUS seq;
+	SubEntry   *e;
+
+	st->nrels = -1;
+	hash_seq_init(&seq, st->subs);
+	while ((e = hash_seq_search(&seq)) != NULL)
+		hit(st, e->sub);
+}
+
 static int
 compare_oids(const void *a, const void *b)
 {
@@ -1762,13 +1782,7 @@ reach_invalidated(State *st, ReorderBufferTXN *txn, uint32 from)
 		/* A message for every relation (a publication FOR ALL TABLES). */
 		if (!OidIsValid(relids[i]))
 		{
-			HASH_SEQ_STATUS seq;
-			SubEntry   *e;
-
-			st->nrels = -1;
-			hash_seq_init(&seq, st->subs);
-			while ((e = hash_seq_search(&seq)) != NULL)
-				hit(st, e->sub);
+			reach_everything(st);
 			break;
 		}
 		/* A read set registered while this commit is not visible to its snapshot has to hear of its DDL too. */
@@ -1818,6 +1832,19 @@ kyber_startup(LogicalDecodingContext *ctx, OutputPluginOptions *opt, bool is_ini
 	opt->receive_rewrites = false;
 }
 
+/*
+ * The first thing a replay does, before it reads the catalog: see the top of this file. It returns whether the transaction has had its snapshot since before the consistent point.
+ */
+static bool
+settle_snapshot(State *st, ReorderBufferTXN *txn)
+{
+	Snapshot	historic = GetCatalogSnapshot(InvalidOid);
+
+	if (TransactionIdIsValid(st->settled_xmin) && TransactionIdPrecedes(historic->xmin, st->settled_xmin))
+		historic->xmin = st->settled_xmin;
+	return txn->base_snapshot_lsn < st->settled_lsn;
+}
+
 static void
 kyber_begin(LogicalDecodingContext *ctx, ReorderBufferTXN *txn)
 {
@@ -1828,6 +1855,7 @@ kyber_begin(LogicalDecodingContext *ctx, ReorderBufferTXN *txn)
 	st->xid = txn->xid;
 	st->txn = txn;
 	st->nrels = 0;
+	st->unsettled = settle_snapshot(st, txn);
 }
 
 /*
@@ -2126,6 +2154,11 @@ kyber_commit(LogicalDecodingContext *ctx, ReorderBufferTXN *txn, XLogRecPtr comm
 	/* This transaction's DDL reaches the queries that depend on it. A stream never takes this short cut: an ANALYZE is never so large. */
 	if (txn->ninvalidations > 0 && !wrote_only_statistics(txn))
 		reach_invalidated(st, txn, 0);
+	if (st->unsettled)
+	{
+		reach_everything(st);
+		kyber_empty_caches_in_replay();
+	}
 	note_commit(st, txn->xid, txn->end_lsn);
 	if (st->hits == NIL)
 		return;
@@ -2203,7 +2236,10 @@ kyber_stream_start(LogicalDecodingContext *ctx, ReorderBufferTXN *txn)
 		dlist_init(&t->hits);
 		t->nrels = 0;
 		t->invalidations_read = 0;
+		t->unsettled = false;
 	}
+	if (settle_snapshot(st, txn))
+		t->unsettled = true;
 	st->streaming = true;
 	st->stream_txn = t;
 	st->stream_hits = NULL;
@@ -2224,6 +2260,12 @@ kyber_stream_stop(LogicalDecodingContext *ctx, ReorderBufferTXN *txn)
 	st->stream_hits = NULL;
 	reach_invalidated(st, txn, t->invalidations_read);
 	t->invalidations_read = txn->ninvalidations;
+	if (t->unsettled)
+	{
+		/* Whoever registers next hears of it too, and what is reached counts at its commit, as for any change it streamed. */
+		reach_everything(st);
+		kyber_empty_caches_in_replay();
+	}
 	t->nrels = st->nrels;
 	memcpy(t->rels, st->rels, sizeof(t->rels));
 	dlist_foreach(iter, &t->hits)
@@ -2325,6 +2367,18 @@ kyber_stream_commit(LogicalDecodingContext *ctx, ReorderBufferTXN *txn, XLogRecP
 		pfree(all.ids);
 	}
 	open_forget(st, t);
+}
+
+/*
+ * From here on, a replay's catalog reads see every transaction older than `xmin` by the commit log, and a transaction with a snapshot from before `lsn` counts as one the plugin cannot read truly. The worker calls this once, with the slot just made.
+ */
+void
+kyber_decoder_settle(LogicalDecodingContext *ctx, TransactionId xmin, XLogRecPtr lsn)
+{
+	State	   *st = ctx->output_plugin_private;
+
+	st->settled_xmin = xmin;
+	st->settled_lsn = lsn;
 }
 
 void		_PG_output_plugin_init(OutputPluginCallbacks *cb);
