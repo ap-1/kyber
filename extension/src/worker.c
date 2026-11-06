@@ -3973,6 +3973,7 @@ typedef struct RoleSettings
 
 static MemoryContext settings_cxt = NULL;
 static HTAB *role_settings = NULL;
+static uint64 settings_counter = 0;	/* the queue's position at the last read */
 static char *settings_read = NULL;	/* the rows as read, to compare the next read with */
 static Size settings_read_len = 0;
 
@@ -6498,6 +6499,18 @@ sweep_catalog_changes(XLogRecPtr decoded)
 	SpinLockRelease(&shared->mutex);
 	AcceptInvalidationMessages();
 	messages_seen = SharedInvalidMessageCounter;
+	/*
+	 * ALTER ROLE … SET and ALTER DATABASE … SET send only a snapshot's invalidation, which calls no callback, so any message makes the worker read the catalog again, and only a difference sweeps. A backend sends its messages after its commit is visible, so this read shows what a client that saw the commit is waiting for.
+	 */
+	if (SharedInvalidMessageCounter != settings_counter)
+	{
+		settings_counter = SharedInvalidMessageCounter;
+		if (read_role_settings())
+		{
+			catalog_changed = true;
+			invalidations++;
+		}
+	}
 	if (database_changed)
 	{
 		database_changed = false;
@@ -6995,6 +7008,7 @@ kyber_worker_main(Datum arg)
 				(errmsg("kyber's worker runs on a standby without hot_standby_feedback: vacuum on the primary can invalidate its slot"),
 				 errhint("Clients subscribe again each time it does. Set hot_standby_feedback = on.")));
 	(void) read_database_owner();
+	settings_counter = SharedInvalidMessageCounter;
 	(void) read_role_settings();
 	budget_walk();
 

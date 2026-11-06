@@ -195,6 +195,64 @@ describe("a live query's settings", { skip }, () => {
     }
   });
 
+  test("with no write, ALTER ROLE and ALTER DATABASE reach a running query, from this database or another, once sync() resolves", async () => {
+    await session(R, async (c) => {
+      const live = await c.watch<{ who: string }>("select id, who from t order by id");
+      // Two runs, so that it runs on a kept plan.
+      for (let i = 0; i < 2; i++) {
+        await sql.query("update public.t set who = 'public'");
+        await live.sync();
+      }
+      const steps: [Postgres, string, string][] = [
+        [sql, `alter role ${R} set search_path = app`, "public"],
+        [sql, `alter role ${R} reset search_path`, "app"],
+        [sql, `alter database ${name} set search_path = other`, "public"],
+        [sql, `alter role ${R} in database ${name} set search_path = app`, "other"],
+        [sql, `alter role ${R} in database ${name} reset search_path`, "app"],
+        [sql, `alter database ${name} reset search_path`, "other"],
+        [sql, `alter role all set search_path = other`, "public"],
+        [sql, `alter role all reset search_path`, "other"],
+        [admin, `alter role ${R} set search_path = app`, "public"],
+        [admin, `alter role ${R} reset all`, "app"],
+      ];
+      try {
+        for (const [on, statement, before] of steps) {
+          assert.equal(live.data[0]!.who, before, statement);
+          await on.query(statement);
+          // A connection's settings are read at its login: a new one is the session to hold it against.
+          const session = new Postgres(at(R), { max: 1 });
+          const expected = await session.query<{ id: number; who: string }>("select id, who from t order by id");
+          await session.end();
+          await live.sync();
+          assert.deepEqual(live.data, [...expected], statement);
+        }
+      } finally {
+        await live.close();
+      }
+    });
+  });
+
+  test("a read that finds nothing changed reruns nothing", async () => {
+    const live = await sql.watch<{ id: number }>("select id from public.t order by id");
+    await live.sync();
+    const reruns = async () => JSON.parse((await sql.query<{ s: string }>("select kyber.server() as s"))[0]!.s).reruns as number;
+    // The first temporary table of a connection makes its schema, which is a catalog change of its own.
+    const temp = new Postgres(at(), { max: 1 });
+    const table = () => temp.transaction((tx) => tx.query("create temp table settings_tmp (id int) on commit drop"));
+    await table();
+    await live.sync();
+    const before = await reruns();
+    for (let i = 0; i < 10; i++) await table();
+    await temp.end();
+    await live.sync();
+    assert.equal(await reruns(), before);
+    await sql.query(`alter role ${R} set app.other = 'x'`);
+    await live.sync();
+    assert.equal(await reruns(), before + 1, "a change to the catalog is a sweep");
+    await sql.query(`alter role ${R} reset app.other`);
+    await live.close();
+  });
+
   test("transaction_timeout does not end the worker, a role's or a subscriber's", { timeout: 30_000 }, async () => {
     const slow = "select count(*)::int4 as n, id from generate_series(1, 200000) g, public.t group by id";
     // Before Postgres 17 the setting does not exist: a role cannot have it, and a subscriber's is refused.

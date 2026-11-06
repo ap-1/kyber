@@ -240,7 +240,7 @@ These are read from the queue of invalidation messages, on each pass of the work
 
 Measured with 10,000 live queries on Postgres 18 (each kind of DDL for 8 s, alternating with a build without this, load 40 to 53): temporary tables at 50 a second, tables created and dropped, and an `ANALYZE` rerun nothing and cost under 0.1 s of worker CPU, but for one sweep the first time a connection slot makes its temporary schema, so at most one per `max_connections` over a database's life. A sweep costs about 0.09 s: an unrelated function replaced once a second takes 6 to 8 percent of a core, and ten times a second 45 percent. Queries already waiting are not queued twice, so a transaction of function changes is one sweep and a burst of them never queues more than the queries there are.
 
-A reloaded `postgresql.conf` reruns every query too, on new plans, for what a plan folded and for any setting a result reads. What this does not track: a new table taking a name on the search path that a function's body resolved, a plan PL/pgSQL keeps.
+A reloaded `postgresql.conf` reruns every query too, on new plans, for what a plan folded and for any setting a result reads. A change through `ALTER ROLE … SET` or `ALTER DATABASE … SET` reruns every query too, with no write, and `sync()` covers it. They send no message with a callback, only a snapshot's invalidation, so any message from the queue makes the worker read `pg_db_role_setting` again, one catalog scan, and a difference sweeps: a role nobody here runs as sweeps too, since these are DDL and rare. What this does not track: a new table taking a name on the search path that a function's body resolved, a plan PL/pgSQL keeps.
 
 ## Matching at scale
 
