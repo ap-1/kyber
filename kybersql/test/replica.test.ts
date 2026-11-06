@@ -183,6 +183,38 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
     await sql.end();
   });
 
+  test("a commit reaches a client of the standby by replay's wake, not a timer, with no one asking for a position", { timeout: 120_000 }, async () => {
+    await primary.query("create table woken (id int primary key, v int not null)");
+    await primary.query("insert into woken values (1, 0)");
+    await replayed();
+    const [{ id, epoch }] = (await standby.query<{ id: string; epoch: string }>("select id::text, epoch::text from kyber.subscribe(7700000020, 'select v from woken')")) as [{ id: string; epoch: string }];
+    const read = (after: string, wait: number) => standby.query<{ seq: string; sub: string; body: string }>("select seq::text, sub::text, body from kyber.next(7700000020, $1, $2, $3)", [after, String(wait), epoch]);
+    let after = "0";
+    for (let rows = await read(after, 1000); ; rows = await read(after, 1000)) {
+      if (rows.some((r) => r.sub === id)) {
+        after = rows.at(-1)!.seq;
+        break;
+      }
+    }
+    // The worker's timer is 100 ms, so a commit it finds by the timer takes about 50 at the median, however fast the machine. Most of a slow machine's delay falls on a few probes.
+    const took: number[] = [];
+    for (let i = 1; i <= 40; i++) {
+      const t0 = performance.now();
+      await primary.query("update woken set v = $1 where id = 1", [String(i)]);
+      for (;;) {
+        const rows = await read(after, 5000);
+        if (rows.length === 0) continue;
+        after = rows.at(-1)!.seq;
+        if (rows.some((r) => r.sub === id)) break;
+      }
+      took.push(performance.now() - t0);
+      await sleep(7 + i % 13);
+    }
+    took.sort((a, b) => a - b);
+    assert.ok(took[20]! < 35, `commit to event, median: ${took[20]} ms`);
+    await standby.query("select kyber.unsubscribe($1)", [id]);
+  });
+
   test("reads on the standby: a write on the primary reaches it, sync waits for replay, and the transaction is named", async () => {
     const sql = client(primaryUrl, { max: 4, live: standbyUrl });
     const live = await sql.watch<{ id: number; title: string }>("select id, title from items where owner = 2 order by id", [], { key: (r) => r.id });

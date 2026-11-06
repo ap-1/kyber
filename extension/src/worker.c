@@ -7100,20 +7100,19 @@ kyber_worker_main(Datum arg)
 		}
 		/*
 		 * A pass that did something looks again at once: commits arrived while it ran. A backend
-		 * that commits wakes the worker by its latch; on a standby no backend commits, and replay
-		 * wakes it by the condition variable it wakes a logical walsender's with.
+		 * that commits wakes the worker by its latch. On a standby no backend commits, and an
+		 * asynchronous commit on a primary is not in what the worker may read when its backend wakes
+		 * it: there the WAL's reaching where it may be read wakes the worker, by the condition variable
+		 * it wakes a logical walsender with (from Postgres 16; before that, the timer).
 		 */
 		if (busy)
 			continue;
 #if PG_VERSION_NUM >= 160000
-		if (in_recovery)
+		ConditionVariablePrepareToSleep(&WalSndCtl->wal_replay_cv);
+		if (flush_ptr() > dctx->reader->EndRecPtr)
 		{
-			ConditionVariablePrepareToSleep(&WalSndCtl->wal_replay_cv);
-			if (GetXLogReplayRecPtr(NULL) > dctx->reader->EndRecPtr)
-			{
-				ConditionVariableCancelSleep();
-				continue;
-			}
+			ConditionVariableCancelSleep();
+			continue;
 		}
 #endif
 		{
@@ -7126,8 +7125,7 @@ kyber_worker_main(Datum arg)
 		}
 		ResetLatch(MyLatch);
 #if PG_VERSION_NUM >= 160000
-		if (in_recovery)
-			ConditionVariableCancelSleep();
+		ConditionVariableCancelSleep();
 #endif
 	}
 }

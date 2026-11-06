@@ -207,7 +207,8 @@ describe("delivery in shared memory", { skip }, () => {
             await sleep(25);
             state = await flushed(start, end);
           }
-          if (!state.inside) throw again;
+          // Past it, the worker may have read the part flushed and flushed the rest itself, which is what this is about, and what it answers next is the same.
+          if (!state.inside && !state.past) throw again;
           await sleep(300);
           const started = Date.now();
           // A body it has to send, as a rerun an autovacuum's ANALYZE causes, answers before the position does.
