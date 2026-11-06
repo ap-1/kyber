@@ -418,6 +418,11 @@ test("relations a query may not read, and access methods", () => {
     }
   }
 });
+test("a text of anything but one SELECT: the first statement's output functions must never read the second's values", () => {
+  for (const text of ["select 'x'::text as a; select 1234567::bigint as b", "select 1::bigint as a; select 'hello'::text as b", "select 1 as a; select 42 as b", "", ";", "show work_mem", "select 1 as a; create table hunt_made (id int)"]) {
+    must(first(text).includes("one SELECT"), `refused: ${text}`);
+  }
+});
 test("query-sized hazards: more than the row limit, a wide row, an empty target list", () => {
   must(first("select g from generate_series(1, 100000) g").includes('"error"'), "over the limit");
   must(first("select from canary").includes('"rows"'), "no columns");
