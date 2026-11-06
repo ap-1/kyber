@@ -202,7 +202,7 @@ describe("kyber.max_worker_memory", { skip }, () => {
   };
   before(async () => {
     await drop();
-    await admin.query("create database kyber_test_budget");
+    await admin.query("create database kyber_test_budget template template0");
     await admin.query(`alter database kyber_test_budget set kyber.max_worker_memory = '${limit / 1024}kB'`);
     await sql.query("create extension kyber");
     await sql.query("create table big (id int primary key, pad text)");
@@ -230,7 +230,7 @@ describe("kyber.max_worker_memory", { skip }, () => {
       await admin.query("drop database if exists kyber_test_budget_full with (force)");
     };
     await end();
-    await admin.query("create database kyber_test_budget_full");
+    await admin.query("create database kyber_test_budget_full template template0");
     // Less than a worker holds with no query at all.
     await admin.query("alter database kyber_test_budget_full set kyber.max_worker_memory = '100kB'");
     const there = new Postgres(full, { max: 2 });
@@ -348,7 +348,7 @@ describe("kyber.max_worker_memory", { skip }, () => {
       await admin.query("drop database if exists kyber_test_budget_reload with (force)");
     };
     await end();
-    await admin.query("create database kyber_test_budget_reload");
+    await admin.query("create database kyber_test_budget_reload template template0");
     // Room for all of them first, on any build: a build with assertions holds more than the 64 MB default.
     await admin.query("alter system set kyber.max_worker_memory = '1GB'");
     await admin.query("select pg_reload_conf()");

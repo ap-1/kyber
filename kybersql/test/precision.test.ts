@@ -16,7 +16,7 @@ describe("kyber's precision", { skip }, () => {
 
   before(async () => {
     await dropWithWorker(admin, "kyber_test_precision");
-    await admin.query("create database kyber_test_precision");
+    await admin.query("create database kyber_test_precision template template0");
     await sql.query("create extension kyber");
     await sql.query(`drop table if exists px_items, px_tags, px_full, px_nokey cascade`);
     await sql.query(`create table px_items (id uuid primary key, owner text not null, at timestamptz not null, title text)`);

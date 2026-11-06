@@ -488,7 +488,7 @@ describe("the client against a server", { skip }, () => {
     const sql = new Postgres(dbUrl, { max: 4 });
     before(async () => {
       await admin.query("drop database if exists kyber_test_prepared with (force)");
-      await admin.query("create database kyber_test_prepared");
+      await admin.query("create database kyber_test_prepared template template0");
     });
     after(async () => {
       await sql.end();
@@ -869,7 +869,7 @@ describe("types a database creates", { skip }, () => {
   let vector = false;
   before(async () => {
     await dropWithWorker(admin, "kyber_test_types");
-    await admin.query("create database kyber_test_types");
+    await admin.query("create database kyber_test_types template template0");
     sql = new Postgres(db, { max: 2 });
     await sql.query("create extension hstore");
     vector = (await sql.query("select 1 from pg_available_extensions where name = 'vector'")).length > 0;

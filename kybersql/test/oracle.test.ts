@@ -174,7 +174,7 @@ describe("the live oracle, the delta path", { skip: skip || (standby ? "the delt
     const tables: Record<string, string[]> = { items: ["id"], full_rows: ["id"], pairs: ["a", "b"] };
     before(async () => {
       await drop();
-      await admin.query("create database kyber_test_delta_oracle");
+      await admin.query("create database kyber_test_delta_oracle template template0");
       await sql.query("create extension kyber");
       await sql.query(`create table items (id int primary key, owner int not null, rank int, title text collate "C", at timestamptz, flag bool not null default false, big text)`);
       await sql.query("alter table items alter big set storage external");

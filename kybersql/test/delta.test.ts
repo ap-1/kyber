@@ -24,7 +24,7 @@ describe("the delta path", { skip }, () => {
   };
   before(async () => {
     await drop();
-    await admin.query("create database kyber_test_delta");
+    await admin.query("create database kyber_test_delta template template0");
     await sql.query("create extension kyber");
     // The worker this database starts holds its results against runs each second.
     await sql.query("alter database kyber_test_delta set kyber.delta_check_seconds = 1");

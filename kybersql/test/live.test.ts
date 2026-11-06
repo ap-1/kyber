@@ -14,7 +14,7 @@ describe("live queries without kyber", { skip: url ? false : "KYBER_TEST_PG name
   const admin = new Postgres(url!, { max: 1 });
   before(async () => {
     await dropWithWorker(admin, "kyber_test_bare");
-    await admin.query("create database kyber_test_bare");
+    await admin.query("create database kyber_test_bare template template0");
   });
   after(async () => {
     await dropWithWorker(admin, "kyber_test_bare");
@@ -540,7 +540,7 @@ describe("one rerun per shared query", { skip }, () => {
   const drop = () => dropWithWorker(admin, "kyber_test_shared");
   before(async () => {
     await drop();
-    await admin.query("create database kyber_test_shared");
+    await admin.query("create database kyber_test_shared template template0");
     await sql.query("create extension kyber");
     await sql.query("create table messages (id int primary key, room int not null, body text not null)");
     await sql.query("create index on messages (room)");
@@ -648,7 +648,7 @@ describe("one rerun per shared query", { skip }, () => {
       const name = `kyber_test_slot_${i}`;
       const one = Object.assign(new URL(url!), { pathname: `/${name}` }).href;
       await admin.query(`drop database if exists ${name} with (force)`);
-      await admin.query(`create database ${name}`);
+      await admin.query(`create database ${name} template template0`);
       const there = new Postgres(one, { max: 1 });
       try {
         await there.query("create extension kyber");

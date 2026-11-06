@@ -32,7 +32,7 @@ describe("queries that differ by parameters or identity", { skip }, () => {
   before(async () => {
     slowBuild = ((await admin.query<{ debug_assertions: string }>("show debug_assertions")) as [{ debug_assertions: string }])[0].debug_assertions === "on";
     await drop();
-    await admin.query("create database kyber_test_family");
+    await admin.query("create database kyber_test_family template template0");
     await sql.query("create extension kyber");
     // Its worker holds no query on the delta path, which would answer these writes with no run, and puts none off for the share of its time it took.
     await sql.query("alter database kyber_test_family set kyber.delta_path = off");

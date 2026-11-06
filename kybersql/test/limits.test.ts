@@ -73,7 +73,7 @@ describe("a rerun's limits", { skip: server }, () => {
 
   before(async () => {
     await drop();
-    await admin.query(`create database ${name}`);
+    await admin.query(`create database ${name} template template0`);
     await sql.query("create extension kyber");
     for (const statement of [
       "create table a (id int primary key, v int not null)",
