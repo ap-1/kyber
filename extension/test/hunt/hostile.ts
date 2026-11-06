@@ -613,6 +613,10 @@ test("kyber.log_standby_snapshot from any role, in a loop", () => {
 
 // ---------- the server's own limits and settings
 const restartServer = (change: Record<string, string | null>) => {
+  // A slot a stopped worker left would keep a server with fewer slots from starting.
+  q(`select pg_terminate_backend(pid) from pg_stat_activity where backend_type = 'kyber worker'`, { db: "postgres" });
+  for (let i = 0; i < 20 && q(`select 1 from pg_replication_slots where active limit 1`, { db: "postgres" }).out !== ""; i++) spawnSync("sleep", ["0.2"]);
+  q(`select pg_drop_replication_slot(slot_name) from pg_replication_slots where slot_name like 'kyber_worker%' and not active`, { db: "postgres" });
   for (const [name, value] of Object.entries(change)) q(value === null ? `alter system reset ${name}` : `alter system set ${name} = '${value}'`, { db: "postgres" });
   const data = q(`show data_directory`, { db: "postgres" }).out;
   const r = spawnSync(join(bin, "pg_ctl"), ["-D", data, "-m", "fast", "-w", "restart", "-o", `-p ${port} -k /tmp`, "-l", log], { encoding: "utf8" });
