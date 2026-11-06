@@ -58,6 +58,10 @@ A query whose plan shows that a change alone says what its new result is does no
 
 The read set's text is documented in `src/kyber.h`; how it is used in [../docs/design.md](../docs/design.md).
 
+## Upgrading with pg_upgrade
+
+The worker's slot outlives a clean shutdown for a minute of clients coming back, so a server stopped with live queries can hold a logical slot named `kyber_worker_…`, which `pg_upgrade` from Postgres 17 on takes to the new cluster and checks. On a new cluster with `output_plugin_libraries`, `pg_upgrade --check` then says the slot's plugin is not allowed, and a slot with WAL it has not decoded fails its check too. Before upgrading, stop every client of live queries, wait a minute, or drop the slot with `pg_drop_replication_slot`, and confirm `pg_replication_slots` has no row for it. A slot carried over anyway is stale on the new cluster: its first transaction drops it, and live queries make a new one.
+
 ## Test
 
 ```sh

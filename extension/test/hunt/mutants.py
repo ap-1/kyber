@@ -14,6 +14,16 @@ mutants={
  'truncate reaches nobody':('decoder.c','		note_written(st, relid);\n		if (br == NULL)\n			continue;\n		dlist_foreach(iter, &br->watchers)','		note_written(st, relid);\n		if (br == NULL || true)\n			continue;\n		dlist_foreach(iter, &br->watchers)'),
  'an array term compares only the first element':('decoder.c','		for (i = 0; i < t->nelems; i++)\n			if (!t->elemnulls[i]','		for (i = 0; i < Min(t->nelems, 1); i++)\n			if (!t->elemnulls[i]'),
  'a NULL column counts as not null for IS NULL':('decoder.c',"	if (t->kind == 'n')\n		return nulls[t->att - 1];","	if (t->kind == 'n')\n		return false;"),
+ 'delta: a row that left a full window takes nothing in its place':('delta.c','				/* A row leaves a full window: what comes next is beyond what is held. */\n				if (full)\n					return false;\n','				/* mutant */\n'),
+ 'delta: a row that fell below a full window stays':('delta.c','				if (from >= 0)\n					return false;\n				/* Below a full window, and it stays below. */','				/* Below a full window, and it stays below. */'),
+ 'delta: an unchanged TOASTed value counts as present':('delta.c','			if (!values_present(ev, c->newt))\n				return false;\n',''),
+ 'delta: a row goes one place too far':('delta.c','		to = p->nsort > 0 ? position_of(ev, w, sort, sortnull) : w->nrows;','		to = p->nsort > 0 ? Min(position_of(ev, w, sort, sortnull) + (w->nrows > 1 ? 1 : 0), w->nrows) : w->nrows;'),
+ 'delta: the WHERE is not tested':('delta.c','member = window != 0 && row_passes(ev, c->newt);','member = window != 0 && (row_passes(ev, c->newt) || true);'),
+ 'family: a member keeps the first parameters':('worker.c','						params->params[j].value = q->params[j] ? InputFunctionCall(&in[j], q->params[j], ioparams[j], -1) : (Datum) 0;\n					}\n					kyber_capture_next_run();','					}\n					kyber_capture_next_run();'),
+ 'family: a member keeps the first identity':('worker.c','					for (j = 0; j < nidentity; j++)\n						(void) set_config_option(q->settings[identity[j]]','					for (j = 0; j < 0; j++)\n						(void) set_config_option(q->settings[identity[j]]'),
+ 'family: nodes are not told to run again':('worker.c','					(void) force_rescan(qd->planstate, &no_param);\n',''),
+ 'family: a member sees the first query\'s row limit':('worker.c','				ExecutorRun(qd, ForwardScanDirection, q->max_rows > 0 ? (uint64) q->max_rows + 1 : 0','				ExecutorRun(qd, ForwardScanDirection, q->max_rows > 0 ? (uint64) (i > 0 ? 3 : q->max_rows + 1) : 0'),
+ 'observer: a nested loop records only its first key':('observer.c','			if (ready && keys_changed(&h->sources[i]))','			if (ready && !h->sources[i].seen && keys_changed(&h->sources[i]))'),
 }
 res=[]
 import re as _r
@@ -36,4 +46,4 @@ for name,m in mutants.items():
     for f in os.listdir(f'/tmp/kyber-mutant-{port}-out') if os.path.isdir(f'/tmp/kyber-mutant-{port}-out') else []:
         k=json.load(open(f'/tmp/kyber-mutant-{port}-out/{f}'))['kind']; kinds[k]=kinds.get(k,0)+1
     tail=r.stdout.strip().split('\n')[-1][:100] if r.stdout else r.stderr[-200:]
-    print(f'{name}: {"CAUGHT" if kinds or r.returncode else "missed"} {kinds} | {tail}',flush=True)
+    print(f'{name}: {"CAUGHT" if kinds else ("HARNESS FAILED" if r.returncode else "missed")} {kinds} | {tail}',flush=True)
