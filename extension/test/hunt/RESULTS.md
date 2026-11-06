@@ -19,7 +19,7 @@ Ordered by how bad. Every crash below ends every session on the server. Each has
 | 9 | Limit not held | Any subscriber | `kyber.max_result_bytes` counted only runs, so changes on the delta path could grow a result past it | Fixed |
 | 10 | Reporting | None | `kyber.server()` went on counting the queries of a worker that had ended by an error | Fixed |
 
-New for an operator: a slot the worker kept across a clean shutdown fails `pg_upgrade --check`, or is refused by `output_plugin_libraries`, unless it is dropped or a minute has passed ([extension/README.md](../../README.md#upgrading-with-pg_upgrade)).
+Merged since with the branches beside it. Where they fixed the same thing, theirs stayed and both tests did: #3, #8 and #9 are the delta path's own fixes, which go further (any column not stored, one limit a turn, delivery's limit too), #4 the driver's hold of everything until the handle is out, #5 the slot's test of where the error was raised, and #6 and #7 delivery's fair sharing, under which no request evicts anyone. The slot is temporary since this run, so a slot kept across a shutdown, and what it did to `pg_upgrade`, are gone. The numbers below are this branch's own run; see the end of this page for what ran again on the merged tree.
 
 ## What ran
 
