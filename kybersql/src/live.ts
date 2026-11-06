@@ -172,6 +172,8 @@ const retriable = (e: unknown): boolean => {
   const code = (e as { code?: string }).code;
   return transient(e) || (code !== undefined && /^(57014|40P01|53)/.test(code));
 };
+/** How many whole results in a row may disagree with their digests before a live query ends. */
+const WHOLE_MISMATCHES = 3;
 /** How long a body for a subscription not known yet waits for the kyber.subscribe calls in flight. */
 const MAKING_WAIT_MS = 5_000;
 
@@ -513,6 +515,8 @@ class Subscription<T> {
   named = new Set<string>();
   /** How many times its result was found not to be the worker's, and made again. */
   repairs = 0;
+  /** How many whole results in a row had another digest than the worker's. */
+  wholeMismatches = 0;
 
   constructor(id: number, statement: Statement<T>, options: LiveQueryOptions<T>, query: LiveHandle<T>) {
     this.id = id;
@@ -1117,7 +1121,14 @@ class Server {
       held = { rows, fields: held.fields, n, digest };
     } else return;
     // The result as rebuilt is the worker's: its row count, its rows' hashes, its first and last.
-    if (typeof body.digest === "string" && held.digest.of(held.rows) !== body.digest) return this.#repair(sub);
+    if (typeof body.digest === "string" && held.digest.of(held.rows) !== body.digest) {
+      // A whole result has no edits to have gone wrong, so making it again gets the same: past a few, this client and the worker do not read it alike, and it ends rather than runs for ever.
+      if (Array.isArray(body.cols) && ++sub.wholeMismatches >= WHOLE_MISMATCHES) {
+        return this.#fail(sub, new LiveError(`The digest of the live query's whole result, read ${WHOLE_MISMATCHES} times, is never the worker's: this client does not read its values as the worker wrote them.`));
+      }
+      return this.#repair(sub);
+    }
+    sub.wholeMismatches = 0;
     this.#rows.set(sub, held);
     const resynced = sub.resync;
     sub.resync = false;
