@@ -952,11 +952,12 @@ class Server {
   }
 
   async unsubscribe(sub: Subscription<any>): Promise<void> {
+    // Whatever else has gone: a live query that failed left the other two already, and this holds its rows and, through its key, its handle.
+    this.#rows.delete(sub);
     const id = this.#ids.get(sub);
     if (id === undefined) return;
     this.#ids.delete(sub);
     this.#byId.delete(id);
-    this.#rows.delete(sub);
     await execute(this.#link.sql, this.#link.text, "select kyber.unsubscribe($1)", [id]).catch(() => {});
   }
 

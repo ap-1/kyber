@@ -2,6 +2,8 @@
 import assert from "node:assert/strict";
 import { after, afterEach, before, describe, test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
+import { setFlagsFromString } from "node:v8";
+import { runInNewContext } from "node:vm";
 import { LiveError, Postgres } from "../src/index.ts";
 import { faults } from "../src/live.ts";
 import { liveSkip, Reader } from "./helpers.ts";
@@ -172,6 +174,48 @@ describe("the worker keeps a hash per row", { skip }, () => {
     } finally {
       await capped.end();
     }
+  });
+});
+
+describe("what a client lets go of", { skip }, () => {
+  const sql = new Postgres(url!, { max: 4 });
+  const collect = (() => {
+    setFlagsFromString("--expose-gc");
+    return runInNewContext("gc") as () => void;
+  })();
+  /** Whether nothing holds what these refer to any more. */
+  const collected = async (refs: WeakRef<object>[]) => {
+    // A WeakRef read keeps its target until the job ends, so a collection comes in a job after any read.
+    for (let i = 0; i < 20; i++) {
+      await sleep(10);
+      collect();
+    }
+    await sleep(10);
+    return refs.filter((r) => r.deref() !== undefined).length;
+  };
+
+  before(async () => {
+    await sql.query("drop table if exists mem_gone");
+    await sql.query("create table mem_gone (id int primary key, x int not null, pad text not null)");
+    await sql.query("insert into mem_gone select g, 1, repeat('p', 100) from generate_series(1, 20) g");
+  });
+  after(async () => {
+    await sql.query("drop table if exists mem_gone");
+    await sql.end();
+  });
+
+  test("a live query that failed after its first result leaves neither its handle nor its rows behind", async () => {
+    // In a function of its own, so that nothing of it stays on this one's frame.
+    const fail = async () => {
+      const lives = await Promise.all([0, 1, 2].map((i) => sql.watch<{ id: number }>("select id, pad, 1 / x as v from mem_gone where id > $1 order by id", [i])));
+      await sql.query("update mem_gone set x = 0 where id = 20");
+      for (const l of lives) await assert.rejects(l.sync({ timeout: 60_000 }), /division by zero/);
+      await Promise.all(lives.map((l) => l.close()));
+      return lives.flatMap((l) => [new WeakRef(l), new WeakRef(l.data)]);
+    };
+    const refs = await fail();
+    await sql.query("update mem_gone set x = 1 where id = 20");
+    assert.equal(await collected(refs), 0, "what a failed live query held is still held");
   });
 });
 
