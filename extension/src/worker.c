@@ -1375,10 +1375,11 @@ typedef struct KeptResult
 typedef struct LiveQuery
 {
 	int64		id;				/* its read set's name in the decoder */
-	char	   *key;			/* what identifies it: role, statement, parameters, settings */
+	char	   *key;			/* what identifies it, with its statement: role, limits, the statement's hash, parameters, settings */
 	int			keylen;
 	Oid			role;			/* the role it runs as */
-	char	   *query;
+	struct Statement *statement;	/* its statement's text, shared with every query that runs it */
+	char	   *query;			/* that text */
 	int			nparams;
 	char	  **params;			/* NULL for a NULL */
 	int			nsettings;
@@ -1493,6 +1494,25 @@ typedef struct QueryEntry
 	int64		id;
 	LiveQuery	   *query;
 } QueryEntry;
+
+/*
+ * A statement's text, held once however many queries run it: ten thousand queries on one long statement, each with its own parameters, would otherwise each hold it. A query's key names it by a hash that means the same to the next worker, which refuses a query by its key's hash, and a query is found by its statement and its key, so that no two statements whose hashes collide can be taken for one.
+ */
+typedef struct Statement
+{
+	uint64		hash;
+	int			refs;
+	char		text[FLEXIBLE_ARRAY_MEMBER];
+} Statement;
+
+/* The statements whose text shares a hash. */
+typedef struct StatementEntry
+{
+	uint64		hash;
+	List	   *statements;
+} StatementEntry;
+
+static HTAB *statements = NULL;
 
 /* The queries whose keys share a hash. */
 typedef struct KeyEntry
@@ -2066,6 +2086,53 @@ key_hash(const char *key, int len)
 	return hash_bytes_extended((const unsigned char *) key, len, 0);
 }
 
+/* The statement with this text, made when no query runs it yet; the caller holds a reference to it. */
+static Statement *
+statement_ref(const char *text)
+{
+	Size		len = strlen(text);
+	uint64		hash = key_hash(text, len);
+	bool		found;
+	StatementEntry *e = hash_search(statements, &hash, HASH_ENTER, &found);
+	ListCell   *lc;
+	MemoryContext old;
+	Statement  *st;
+
+	if (!found)
+		e->statements = NIL;
+	foreach(lc, e->statements)
+	{
+		st = lfirst(lc);
+		if (strcmp(st->text, text) == 0)
+		{
+			st->refs++;
+			return st;
+		}
+	}
+	old = MemoryContextSwitchTo(worker_cxt);
+	st = palloc(offsetof(Statement, text) + len + 1);
+	st->hash = hash;
+	st->refs = 1;
+	memcpy(st->text, text, len + 1);
+	e->statements = lappend(e->statements, st);
+	MemoryContextSwitchTo(old);
+	return st;
+}
+
+static void
+statement_unref(Statement *st)
+{
+	StatementEntry *e;
+
+	if (--st->refs > 0)
+		return;
+	e = hash_search(statements, &st->hash, HASH_FIND, NULL);
+	e->statements = list_delete_ptr(e->statements, st);
+	if (e->statements == NIL)
+		hash_search(statements, &st->hash, HASH_REMOVE, NULL);
+	pfree(st);
+}
+
 static void key_part(StringInfo k, const char *v);
 static bool statement_folds_settings(SPIPlanPtr plan);
 
@@ -2224,6 +2291,7 @@ drop_query(LiveQuery *q)
 	kyber_decoder_drop(dctx, q->id);
 	held -= q->bytes;
 	hash_search(queries, &q->id, HASH_REMOVE, NULL);
+	statement_unref(q->statement);
 	MemoryContextDelete(q->cxt);
 }
 
@@ -2769,14 +2837,13 @@ key_part(StringInfo k, const char *v)
 		appendStringInfo(k, "%d:%s;", (int) strlen(v), v);
 }
 
-/* What makes two subscriptions one query: the role, the limits on its result, the statement, its parameters and settings. */
+/* What makes two subscriptions one query, with their statement: the role, the limits on its result, its parameters and settings. */
 static void
-query_key(StringInfo k, Oid role, int max_rows, int max_bytes, const char *query, int nparams, char **params, int nsettings, char **settings)
+query_key(StringInfo k, Oid role, int max_rows, int max_bytes, Statement *statement, int nparams, char **params, int nsettings, char **settings)
 {
 	int			i;
 
-	appendStringInfo(k, "%u;%d;%d;", role, max_rows, max_bytes);
-	key_part(k, query);
+	appendStringInfo(k, "%u;%d;%d;" UINT64_FORMAT ";", role, max_rows, max_bytes, statement->hash);
 	appendStringInfo(k, "%d;", nparams);
 	for (i = 0; i < nparams; i++)
 		key_part(k, params[i]);
@@ -2795,11 +2862,12 @@ find_query(Oid role, int max_rows, int max_bytes, const char *text, int nparams,
 	bool		found;
 	ListCell   *lc;
 	LiveQuery	   *q;
+	Statement  *statement = statement_ref(text);
 	MemoryContext cxt,
 				old;
 
 	initStringInfo(&key);
-	query_key(&key, role, max_rows, max_bytes, text, nparams, params, nsettings, settings);
+	query_key(&key, role, max_rows, max_bytes, statement, nparams, params, nsettings, settings);
 	hash = key_hash(key.data, key.len);
 	k = hash_search(keys, &hash, HASH_ENTER, &found);
 	if (!found)
@@ -2807,8 +2875,11 @@ find_query(Oid role, int max_rows, int max_bytes, const char *text, int nparams,
 	foreach(lc, k->queries)
 	{
 		q = lfirst(lc);
-		if (!q->dead && q->keylen == key.len && memcmp(q->key, key.data, key.len) == 0)
+		if (!q->dead && q->statement == statement && q->keylen == key.len && memcmp(q->key, key.data, key.len) == 0)
+		{
+			statement_unref(statement);
 			return q;
+		}
 	}
 	cxt = AllocSetContextCreate(worker_cxt, "kyber query", ALLOCSET_SMALL_SIZES);
 	q = MemoryContextAllocZero(cxt, sizeof(LiveQuery));
@@ -2820,7 +2891,8 @@ find_query(Oid role, int max_rows, int max_bytes, const char *text, int nparams,
 	q->role = role;
 	q->max_rows = max_rows;
 	q->max_bytes = max_bytes;
-	q->query = MemoryContextStrdup(cxt, text);
+	q->statement = statement;
+	q->query = statement->text;
 	q->nparams = nparams;
 	q->params = copy_texts(cxt, nparams, params);
 	q->nsettings = nsettings;
@@ -6617,6 +6689,8 @@ kyber_worker_main(Datum arg)
 	ctl.keysize = sizeof(uint64);
 	ctl.entrysize = sizeof(KeyEntry);
 	keys = hash_create("kyber worker query keys", 256, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+	ctl.entrysize = sizeof(StatementEntry);
+	statements = hash_create("kyber worker statements", 64, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
 	ctl.entrysize = sizeof(PlanBucket);
 	kept_plans = hash_create("kyber worker kept plans", 256, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
 	ctl.keysize = sizeof(uint64);

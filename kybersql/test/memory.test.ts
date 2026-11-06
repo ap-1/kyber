@@ -310,6 +310,21 @@ describe("kyber.max_worker_memory", { skip }, () => {
     }
   });
 
+  test("a statement's text is held once, however many queries run it", async () => {
+    const pad = "x".repeat(40_000);
+    const text = `select id from grow where id = $1 /*${pad}*/`;
+    // Each query's own copies would come to more than the limit.
+    const watch = (from: number) => Promise.all(Array.from({ length: 100 }, (_, i) => sql.watch(text, [from + i])));
+    const first = await watch(0);
+    await sleep(1100);
+    const before = (await server()).memory;
+    const second = await watch(100);
+    await sleep(1100);
+    const added = ((await server()).memory - before) / second.length;
+    assert.ok(added < text.length / 2, `each query adds ${Math.round(added)} bytes on a statement of ${text.length}`);
+    await Promise.all([...first, ...second].map((l) => l.close()));
+  });
+
   test("the limit counts what is held, which is not the rows' text", async () => {
     await heldBelow(limit / 2);
     const before = (await server()).memory;
