@@ -46,7 +46,7 @@ describe("the delta path", { skip }, () => {
   /** A table of its own for a test: `id`, `owner` (indexed), `title`, `n`, filled for a few owners so that the index is used. */
   const table = async (extra = "") => {
     const t = `delta_${++tables}`;
-    // No autovacuum: its ANALYZE reaches every query on the table, which then runs.
+    // No autovacuum: its message makes a classification stale, which costs one run.
     await sql.query(`create table ${t} (id int primary key, owner int not null, title text, n int not null default 0 ${extra}) with (autovacuum_enabled = false)`);
     await sql.query(`create index on ${t} (owner)`);
     await sql.query(`insert into ${t} (id, owner, title) select g, g % 40, 't' || g from generate_series(1, 2000) g`);
