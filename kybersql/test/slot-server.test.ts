@@ -8,11 +8,22 @@ import { appendFileSync, cpSync, readdirSync, readFileSync, rmSync, writeFileSyn
 import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
 import { Postgres, type LiveWait } from "../src/index.ts";
+import { faults } from "../src/live.ts";
 import { freePort, liveSkip, Reader } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skipped = await liveSkip(url);
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+/** Holds every listener back until the function it returns is called: one that read on a server without kyber would be told so, and end its live query. */
+const readNothing = () => {
+  let open!: () => void;
+  const gate = new Promise<void>((r) => (open = r));
+  faults.listen = () => gate;
+  return () => {
+    faults.listen = undefined;
+    open();
+  };
+};
 const until = async (what: string, ms: number, check: () => Promise<boolean>): Promise<void> => {
   const deadline = Date.now() + ms;
   while (!(await check())) {
@@ -375,6 +386,7 @@ describe("the worker's slot, on a server of its own", { skip: skipped, concurren
     const conf = join(dir, "postgresql.conf");
     const settings = readFileSync(conf, "utf8");
     await admin.end().catch(() => {});
+    const resume = readNothing();
     pg(["-m", "fast", "stop"]);
     try {
       assert.deepEqual(slots(), [], "nothing is left on disk by a clean stop");
@@ -389,10 +401,41 @@ describe("the worker's slot, on a server of its own", { skip: skipped, concurren
       writeFileSync(conf, settings);
     }
     pg(["start"]);
+    resume();
     admin = client(at("postgres"), { max: 2 });
     await sql.query("update t set v = 9 where id = 5").catch(() => sql.query("update t set v = 9 where id = 5"));
     await until("the query read again", 20_000, async () => live.data[0]?.v === 9);
     await live.close();
+    await sql.end();
+    await until("no slot a minute after the last subscription", 90_000, async () => (await slot(name)) === undefined);
+    await admin.query(`drop database ${name} with (force)`);
+  });
+
+  test("a client that reads while the server runs without kyber is told so, rather than going stale in silence", { timeout: 120_000 }, async () => {
+    const { name, sql } = await fresh();
+    const errors: unknown[] = [];
+    const live = await sql.watch<{ v: number }>("select v from t where id = 5", [], { onError: (e) => errors.push(e) });
+    const conf = join(dir, "postgresql.conf");
+    const settings = readFileSync(conf, "utf8");
+    await admin.end().catch(() => {});
+    pg(["-m", "fast", "stop"]);
+    try {
+      appendFileSync(conf, "shared_preload_libraries = ''\n");
+      pg(["start"]);
+      await until("the live query is told", 30_000, async () => live.status === "error");
+      assert.match(String(errors[0]), /preloaded/);
+      assert.equal(errors.length, 1);
+      pg(["-m", "fast", "stop"]);
+    } finally {
+      writeFileSync(conf, settings);
+    }
+    pg(["start"]);
+    admin = client(at("postgres"), { max: 2 });
+    // Asked again, with kyber back, it runs: a connection the restart ended fails its statement once, as any statement's would.
+    const again = await sql.watch<{ v: number }>("select v from t where id = 5", []).catch(() => sql.watch<{ v: number }>("select v from t where id = 5", []));
+    assert.equal(again.status, "live");
+    await again.close();
+    await live.close().catch(() => {});
     await sql.end();
     await until("no slot a minute after the last subscription", 90_000, async () => (await slot(name)) === undefined);
     await admin.query(`drop database ${name} with (force)`);
@@ -404,6 +447,7 @@ describe("the worker's slot, on a server of its own", { skip: skipped, concurren
     const conf = join(dir, "postgresql.conf");
     const settings = readFileSync(conf, "utf8");
     await admin.end().catch(() => {});
+    const resume = readNothing();
     pg(["-m", "immediate", "stop"]);
     try {
       assert.ok(readdirSync(join(dir, "pg_replslot")).length > 0, "a crash leaves the slot's directory");
@@ -417,6 +461,7 @@ describe("the worker's slot, on a server of its own", { skip: skipped, concurren
       writeFileSync(conf, settings);
     }
     pg(["start"]);
+    resume();
     admin = client(at("postgres"), { max: 2 });
     await until("the update reached it", 30_000, async () => {
       await sql.query("update t set v = v + 1 where id = 6").catch(() => {});

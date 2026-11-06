@@ -288,9 +288,12 @@ describe("tenants of one server", { skip, concurrency: false }, () => {
     await first(db, 950, made.epoch);
     const xminOf = async (statement: Promise<unknown>) => {
       let xmin: string | null | undefined;
+      let waiting = false;
       await until("it waits", async () => {
         const rows = await db.query<{ xmin: string | null }>("select backend_xmin::text as xmin from pg_stat_activity where application_name = 'kyber_waiter' and wait_event_type = 'Extension' and state = 'active'");
-        if (rows.length === 0) return false;
+        if (rows.length === 0) return (waiting = false);
+        // A second look: one row's xmin and wait event are not read at one moment, so the first can pair the xmin from before its wait with the wait.
+        if (!waiting) return !(waiting = true);
         xmin = rows[0]!.xmin;
         return true;
       });
