@@ -92,11 +92,18 @@ Results and requests travel through shared memory, never a table (`extension/src
 | What holds it | One dynamic shared memory area for the server, made at its first subscription and growing on use. A server that preloads kyber and runs no live query reserves a few hundred bytes more at startup than it would otherwise, and maps nothing |
 | The limit | `kyber.delivery_memory`, 64 MB by default (`SIGHUP`): what bodies may hold in the area, over every database. The area maps at most twice that, since it grows by doubling and a large body needs one piece. A channel, one client process's, may hold a quarter of the limit |
 | A channel past its share | Evicted, as a channel silent for a lease is: its bodies are freed, its subscriptions dropped, and its next `kyber.next` says `{"expired":true}`, once, so the client subscribes again and gets each result whole, as a resync. No other channel notices |
-| A first result | Waits for room rather than evicting anyone, and does not hold back the position others wait for. A client subscribing to more than a channel holds gets its results as fast as it reads them |
+| A first result | Waits for its channel's room, and does not hold back the position others wait for. A client subscribing to more than a channel holds gets its results as fast as it reads them |
 | A result larger than a channel's share | Arrives alone, when its channel has nothing else queued; with `kyber.max_result_bytes` at its 8 MB default, no result is that large |
 | A result larger than the area | Refused: the live query ends with the sizes in its `LiveError` |
-| The area is full | Any body but a first result evicts the channel holding the most. A full shared memory device (Docker's `/dev/shm` is 64 MB unless told otherwise) counts as a full area |
+| The area is full | See below. A full shared memory device (Docker's `/dev/shm` is 64 MB unless told otherwise) counts as a full area |
 | `kyber.server()` | `undelivered_bytes` and `evictions`, for watching it |
+
+The server's table of channels (4,096) and the area are shared by tenants that need not trust each other: a role in a database. No tenant has a quota while there is room, so one using a server alone may use all of it, and an honest one on a small instance never meets these rules. When either runs short, the tenant that needs more takes from whoever holds more than it would then hold itself: first the database holding the most, then that database's role holding the most. If nobody does, it is the one holding the most, and it takes from itself. A channel is taken as above: its client is told, and subscribes again.
+
+- **The table is full:** a new channel takes the tenant's longest silent channel. A role that makes channels by the thousand takes its own.
+- **The area is full:** a body takes the tenant's fullest channel. A first result that would take from its own tenant waits for its client to read instead, since a client subscribing to a lot at once would only evict itself.
+
+Every channel taken counts in `evictions`, and the log says why at most every 10 seconds, since a client can have this happen as often as it likes.
 
 A body's text is stored once for every subscription it goes to with the same delivery number, so a large result going to many new subscribers of one query costs one copy, though it counts in full against each channel's share.
 

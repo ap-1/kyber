@@ -18,10 +18,14 @@
  * and the client subscribes again. No other channel notices. A first result is the one body that
  * waits for room rather than evicting, since it is what a client that subscribes to a lot at once
  * receives while it is reading as fast as it can: dropping it would have it subscribe again forever.
- * When the area itself is full, a first result waits for it too, and any other body evicts the
- * channel holding the most, whichever it is. A channel with nothing queued takes one body of any
- * size that fits in the area, so a result larger than a channel's budget still arrives; one larger
- * than the area is refused with the reason.
+ * A channel with nothing queued takes one body of any size that fits in the area, so a result larger
+ * than a channel's budget still arrives; one larger than the area is refused with the reason.
+ *
+ * The server's table of channels and its bytes are shared by tenants that need not trust each other: a
+ * role, in a database. There is no quota while there is room, so one tenant alone may use it all. When
+ * either runs short, the tenant needing more takes from the one holding more than it would then hold
+ * itself, or else from itself (choose_channel), so a noisy tenant loses its own channels, and at worst
+ * another resubscribes once it holds more than its share.
  *
  * A slot's lease number changes each time its subscriptions are dropped. A subscription keeps the
  * number it joined under: under any other, it is gone, even though the client has since called
@@ -119,6 +123,7 @@ typedef struct KyberDelivery
 	pg_atomic_uint64 next_lease;
 	pg_atomic_uint64 bytes;		/* of the area's bodies and texts */
 	pg_atomic_uint64 evictions;
+	pg_atomic_uint64 evictions_logged;	/* when a line last said so */
 } KyberDelivery;
 
 int			kyber_delivery_memory = 64;
@@ -156,6 +161,7 @@ kyber_delivery_shmem_init(void)
 		pg_atomic_init_u64(&delivery->next_lease, 1);
 		pg_atomic_init_u64(&delivery->bytes, 0);
 		pg_atomic_init_u64(&delivery->evictions, 0);
+		pg_atomic_init_u64(&delivery->evictions_logged, 0);
 	}
 #if PG_VERSION_NUM < 190000
 	LWLockRegisterTranche(delivery->tranche, "kyber");
@@ -359,81 +365,214 @@ lose_lease(KyberChannel *c)
 	c->waiting = false;
 }
 
+/*
+ * Counts a channel taken from its client, and says so in the log at most every ten seconds, since a
+ * client can have this happen as often as it likes. Interrupts wait: logging checks for them, and the
+ * worker may be holding a body's text here. No lock of a channel's may be held.
+ */
 static void
-evict_channel(KyberChannel *c)
+note_eviction(const char *why)
 {
-	Oid			dboid;
-	Size		bytes;
+	uint64		total = pg_atomic_add_fetch_u64(&delivery->evictions, 1);
+	TimestampTz now = GetCurrentTimestamp();
+	uint64		logged = pg_atomic_read_u64(&delivery->evictions_logged);
 
-	LWLockAcquire(&c->lock, LW_EXCLUSIVE);
-	dboid = c->key.dboid;
-	bytes = c->bytes;
-	if (OidIsValid(dboid))
-		lose_lease(c);
-	LWLockRelease(&c->lock);
-	if (!OidIsValid(dboid))
+	if (now - (TimestampTz) logged < 10 * USECS_PER_SEC || !pg_atomic_compare_exchange_u64(&delivery->evictions_logged, &logged, (uint64) now))
 		return;
-	pg_atomic_fetch_add_u64(&delivery->evictions, 1);
-	ConditionVariableBroadcast(&c->cv);
-	kyber_worker_wake(dboid, true);
+	HOLD_INTERRUPTS();
 	ereport(LOG,
-			(errmsg("kyber: a live query client fell behind by %zu bytes, past what kyber.delivery_memory allows; it will subscribe again", bytes)));
+			(errmsg("kyber took a channel from a live query client, which will subscribe again: %s (%llu so far, in kyber.server(); this line at most every 10 seconds)", why, (unsigned long long) total)));
+	RESUME_INTERRUPTS();
 }
 
-/* The channel holding the most, or NULL when none holds anything. */
+/* Takes a channel from its client, if the slot still holds it. */
+static void
+evict_channel(KyberChannel *c, const ChannelKey *key, const char *why)
+{
+	bool		same;
+
+	LWLockAcquire(&c->lock, LW_EXCLUSIVE);
+	same = memcmp(&c->key, key, sizeof(ChannelKey)) == 0;
+	if (same)
+		lose_lease(c);
+	LWLockRelease(&c->lock);
+	if (!same)
+		return;
+	ConditionVariableBroadcast(&c->cv);
+	kyber_worker_wake(key->dboid, true);
+	note_eviction(why);
+}
+
+/*
+ * What each database, and each of its roles, holds of what the server shares, added up when it runs
+ * short: nothing is kept per tenant while there is room, and nothing is reserved for one. An open
+ * table with a generation, so that using it clears nothing. Roles and databases together are fewer
+ * than twice the channels. In this process's own memory, untouched unless it is used.
+ */
+#define TALLY_SLOTS (4 * KYBER_MAX_CHANNELS)
+
+typedef struct Tally
+{
+	uint32		generation;
+	Oid			db;
+	Oid			role;			/* invalid for the database's total */
+	uint64		held;
+} Tally;
+
+static Tally tallies[TALLY_SLOTS];
+static int32 tally_used[TALLY_SLOTS];
+static int	ntally_used = 0;
+static uint32 tally_generation = 0;
+
+static Tally *
+tally_of(Oid db, Oid role)
+{
+	uint32		i = (db * UINT64CONST(2654435761) + role * UINT64CONST(40503)) % TALLY_SLOTS;
+
+	for (;; i = (i + 1) % TALLY_SLOTS)
+	{
+		Tally	   *t = &tallies[i];
+
+		if (t->generation != tally_generation)
+		{
+			t->generation = tally_generation;
+			t->db = db;
+			t->role = role;
+			t->held = 0;
+			tally_used[ntally_used++] = (int32) i;
+			return t;
+		}
+		if (t->db == db && t->role == role)
+			return t;
+	}
+}
+
+/*
+ * The channel to take when `me` needs `need` more of what the server shares, slots or bytes: from the
+ * database holding the most, then its role holding the most, so that a tenant gets what it needs from
+ * whoever holds more than it would then hold itself, and otherwise from itself (*mine). In that
+ * tenant, the channel holding the most bytes, or for a slot the longest silent. NULL when no channel
+ * holds any. A role is its own tenant wherever it runs, and a tenant with room to spare is never
+ * asked for any. With channels_lock, in either mode. Its cost is one pass over the table, and only
+ * when the server has run short.
+ */
 static KyberChannel *
-fullest_channel(void)
+choose_channel(const ChannelKey *me, bool by_bytes, Size need, ChannelKey *chosen, bool *mine)
 {
 	KyberChannel *best = NULL;
-	Size		most = 0;
+	Oid			db = me->dboid;
+	Oid			role = me->owner;
+	uint64		my_db;
+	uint64		my_role;
+	uint64		most;
 	int			i;
 
-	LWLockAcquire(&table->channels_lock, LW_SHARED);
+	tally_generation++;
+	ntally_used = 0;
+	for (i = 0; i < KYBER_MAX_CHANNELS; i++)
+	{
+		KyberChannel *c = &table->channels[i];
+		uint64		held = by_bytes ? c->bytes : 1;
+
+		if (!OidIsValid(c->key.dboid) || held == 0)
+			continue;
+		tally_of(c->key.dboid, InvalidOid)->held += held;
+		tally_of(c->key.dboid, c->key.owner)->held += held;
+	}
+	my_db = tally_of(me->dboid, InvalidOid)->held;
+	my_role = tally_of(me->dboid, me->owner)->held;
+
+	/* The database holding the most: this one, unless another holds more than it would. */
+	most = my_db + need;
+	for (i = 0; i < ntally_used; i++)
+	{
+		Tally	   *t = &tallies[tally_used[i]];
+
+		if (!OidIsValid(t->role) && t->held >= most && t->db != me->dboid)
+		{
+			db = t->db;
+			most = t->held + 1;
+		}
+	}
+	/* In it, the role holding the most: in another database, whichever; in this one, this role, unless another holds more than it would. */
+	most = db == me->dboid ? my_role + need : 0;
+	for (i = 0; i < ntally_used; i++)
+	{
+		Tally	   *t = &tallies[tally_used[i]];
+
+		if (t->db == db && OidIsValid(t->role) && t->held >= most && (db != me->dboid || t->role != me->owner))
+		{
+			role = t->role;
+			most = t->held + 1;
+		}
+	}
+
 	for (i = 0; i < KYBER_MAX_CHANNELS; i++)
 	{
 		KyberChannel *c = &table->channels[i];
 
-		if (!OidIsValid(c->key.dboid))
+		if (c->key.dboid != db || c->key.owner != role || (by_bytes && c->bytes == 0))
 			continue;
-		if (c->bytes > most)
-		{
+		if (best == NULL || (by_bytes ? c->bytes > best->bytes : c->seen < best->seen))
 			best = c;
-			most = c->bytes;
-		}
 	}
-	LWLockRelease(&table->channels_lock);
+	if (best == NULL)
+		return NULL;
+	*chosen = best->key;
+	*mine = db == me->dboid && role == me->owner;
 	return best;
 }
 
 /*
- * Memory from the area, the fullest channels evicted until it fits: a client that holds the most
- * unread is the one that lags. Invalid when nothing is left to evict.
+ * Memory from the area for `me`'s body. When there is none, a tenant holding more than `me` would
+ * loses its fullest channel. A first result (`first`) goes no further, and waits for its own client to
+ * read: a client subscribing to a lot at once would otherwise only evict itself. Any other body takes
+ * the tenant's own fullest channel. Invalid when it found nothing to take.
  */
-dsa_pointer
-kyber_delivery_allocate(Size size)
+static dsa_pointer
+allocate_for(const ChannelKey *me, Size size, bool first)
 {
-	kyber_delivery_attach();
-	if (size > area_limit() || !AllocHugeSizeIsValid(size))
-		return InvalidDsaPointer;
 	for (;;)
 	{
 		dsa_pointer p = try_allocate(size);
 		KyberChannel *victim;
+		ChannelKey	key;
+		bool		mine = false;
 
 		if (DsaPointerIsValid(p))
 			return p;
-		victim = fullest_channel();
-		if (victim == NULL)
+		LWLockAcquire(&table->channels_lock, LW_SHARED);
+		victim = choose_channel(me, true, size, &key, &mine);
+		LWLockRelease(&table->channels_lock);
+		if (victim == NULL || (mine && first))
 			return InvalidDsaPointer;
-		evict_channel(victim);
+		evict_channel(victim, &key, mine ? "shared memory is full and its role holds the most" : "shared memory is full and another role, holding less, needs room");
 	}
 }
 
-/* A free slot, or the one of the longest silent channel, which loses it. With channels_lock exclusive. */
-static KyberChannel *
-take_slot(void)
+/* Backends' requests take memory here, and never evict: past their limits, a transaction fails for its own role. */
+dsa_pointer
+kyber_delivery_allocate(Size size)
 {
-	KyberChannel *oldest = NULL;
+	ChannelKey	me;
+
+	kyber_delivery_attach();
+	if (size > area_limit() || !AllocHugeSizeIsValid(size))
+		return InvalidDsaPointer;
+	make_key(&me, 0, GetUserId());
+	return allocate_for(&me, size, false);
+}
+
+/*
+ * A free slot, or one taken from the tenant holding the most slots. *taken says so, for the caller to
+ * count once it holds no lock. With channels_lock exclusive.
+ */
+static KyberChannel *
+take_slot(const ChannelKey *me, bool *taken)
+{
+	KyberChannel *oldest;
+	ChannelKey	key;
+	bool		mine;
 	int32	   *link;
 	Oid			dboid;
 	int			i;
@@ -444,9 +583,10 @@ take_slot(void)
 
 		if (!OidIsValid(c->key.dboid))
 			return c;
-		if (oldest == NULL || c->seen < oldest->seen)
-			oldest = c;
 	}
+	/* The table is full, so someone holds a slot: `me`, if nobody else holds more than `me` would. */
+	oldest = choose_channel(me, false, 1, &key, &mine);
+	*taken = true;
 	dboid = oldest->key.dboid;
 	LWLockAcquire(&oldest->lock, LW_EXCLUSIVE);
 	free_queue(oldest);
@@ -473,6 +613,7 @@ kyber_channel_touch(int64 channel, int64 after, Oid owner, bool reading, bool *t
 	ChannelKey	key;
 	KyberChannel *c;
 	bool		wake = false;
+	bool		taken = false;
 
 	make_key(&key, channel, owner);
 	kyber_delivery_attach();
@@ -488,7 +629,7 @@ kyber_channel_touch(int64 channel, int64 after, Oid owner, bool reading, bool *t
 		{
 			uint32		bucket = bucket_of(&key);
 
-			c = take_slot();
+			c = take_slot(&key, &taken);
 			LWLockAcquire(&c->lock, LW_EXCLUSIVE);
 			c->key = key;
 			c->chain = table->buckets[bucket];
@@ -530,6 +671,8 @@ kyber_channel_touch(int64 channel, int64 after, Oid owner, bool reading, bool *t
 	LWLockRelease(&c->lock);
 	if (wake)
 		kyber_worker_wake(MyDatabaseId, false);
+	if (taken)
+		note_eviction("the table of channels is full and its role holds the most");
 	return c;
 }
 
@@ -623,7 +766,8 @@ kyber_channel_lease(int64 channel, Oid owner)
 
 /*
  * Whether a first result `need` bytes long (0 when it is not known yet) may be made for this
- * channel now. Told no, the worker holds it, and the client's next acknowledgement wakes the worker.
+ * channel now. Told no, the worker holds it. Its channel's own room comes back as its client reads,
+ * which wakes the worker. The server's, it may take from a tenant holding more than its own would.
  */
 KyberRoom
 kyber_channel_room(int64 channel, Oid owner, uint64 lease, Size need)
@@ -640,7 +784,7 @@ kyber_channel_room(int64 channel, Oid owner, uint64 lease, Size need)
 		LWLockAcquire(&c->lock, LW_EXCLUSIVE);
 		if (c->lease == lease)
 		{
-			if ((c->bytes == 0 || c->bytes + need < channel_budget()) && pg_atomic_read_u64(&delivery->bytes) + need <= area_limit())
+			if (c->bytes == 0 || c->bytes + need < channel_budget())
 				room = KYBER_ROOM;
 			else
 			{
@@ -651,6 +795,20 @@ kyber_channel_room(int64 channel, Oid owner, uint64 lease, Size need)
 		LWLockRelease(&c->lock);
 	}
 	LWLockRelease(&table->channels_lock);
+	while (room == KYBER_ROOM && pg_atomic_read_u64(&delivery->bytes) + need > area_limit())
+	{
+		ChannelKey	victim_key;
+		KyberChannel *victim;
+		bool		mine = false;
+
+		LWLockAcquire(&table->channels_lock, LW_SHARED);
+		victim = choose_channel(&key, true, need, &victim_key, &mine);
+		LWLockRelease(&table->channels_lock);
+		if (victim == NULL || mine)
+			room = KYBER_ROOM_NONE;
+		else
+			evict_channel(victim, &victim_key, "shared memory is full and another role, holding less, needs room");
+	}
 	return room;
 }
 
@@ -703,37 +861,38 @@ kyber_channel_queue(int64 channel, Oid owner, uint64 lease, int64 seq, int64 sub
 	LWLockRelease(&c->lock);
 	if (evict)
 	{
-		evict_channel(c);
+		evict_channel(c, &key, "it fell behind by more than a channel may hold");
 		return KYBER_GONE;
 	}
 
-	/* A first result waits for the area as it waits for its channel: it evicts nobody, and many of them at once would evict everybody. */
 	if (!DsaPointerIsValid(*shared_text))
 	{
 		dsa_pointer t;
 
-		if (first)
+		if (TEXT_SIZE(len) > area_limit())
+			return KYBER_TOO_BIG;
+		t = allocate_for(&key, TEXT_SIZE(len), first);
+		if (!DsaPointerIsValid(t))
 		{
-			if (TEXT_SIZE(len) > area_limit())
-				return KYBER_TOO_BIG;
-			t = try_allocate(TEXT_SIZE(len));
-			if (!DsaPointerIsValid(t))
+			if (first)
 				return pg_atomic_read_u64(&delivery->bytes) > 0 ? KYBER_NO_ROOM : KYBER_TOO_BIG;
-		}
-		else
-		{
-			t = kyber_delivery_allocate(TEXT_SIZE(len));
-			if (!DsaPointerIsValid(t))
-				return KYBER_TOO_BIG;
+			/* It fits, but not now, with nothing left to take: its client subscribes again, and waits as a first result does. */
+			evict_channel(c, &key, "shared memory is full, with nothing left to take");
+			return KYBER_GONE;
 		}
 		pg_atomic_init_u32(&((KyberText *) dsa_get_address(area, t))->refs, 1);
 		memcpy(((KyberText *) dsa_get_address(area, t))->text, text, len);
 		pg_atomic_add_fetch_u64(&delivery->bytes, TEXT_SIZE(len));
 		*shared_text = t;
 	}
-	p = first ? try_allocate(sizeof(KyberBody)) : kyber_delivery_allocate(sizeof(KyberBody));
+	p = allocate_for(&key, sizeof(KyberBody), first);
 	if (!DsaPointerIsValid(p))
-		return first ? KYBER_NO_ROOM : KYBER_TOO_BIG;
+	{
+		if (first)
+			return KYBER_NO_ROOM;
+		evict_channel(c, &key, "shared memory is full, with nothing left to take");
+		return KYBER_GONE;
+	}
 	b = dsa_get_address(area, p);
 	b->next = InvalidDsaPointer;
 	b->text = *shared_text;

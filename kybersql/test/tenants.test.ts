@@ -72,6 +72,71 @@ describe("tenants of one server", { skip, concurrency: false }, () => {
     server?.stop();
   });
 
+  for (const [where, database] of [["another database", "hostile"], ["the same database", "victim"]] as const)
+    test(`a role making channels by the thousand from ${where} takes them from itself, and a newcomer takes them from it`, { timeout: 240_000 }, async () => {
+      await fresh();
+      const victim = open("vic", "victim");
+      const bad = open("bad", database);
+      const made = await subscribe(victim, 42, "select id, v from t where id = 1");
+      const [body] = (await first(victim, 42, made.epoch)) as [Body];
+      const before = await state(victim);
+      const rollback = new Error("rolled back");
+      for (let round = 0; round < 2; round++)
+        await assert.rejects(
+          bad.transaction(async (tx) => {
+            await tx.query("select count(*) from generate_series(1, 4100) g, lateral kyber.subscribe(g + $1::bigint, 'select 1') s", [String(round * 10_000)]);
+            throw rollback;
+          }),
+          (e) => e === rollback,
+        );
+      assert.deepEqual(await next(victim, 42, body.seq, 100, made.epoch), [], "the victim's channel is as it was");
+      assert.ok((await state(victim)).evictions > before.evictions, "what it lost is counted");
+      assert.equal((await state(victim)).subscriptions, 1);
+      await victim.query("update t set v = $1 where id = 1", [`changed from ${database}`]);
+      const rows = await first(victim, 42, made.epoch, 15_000, body.seq);
+      assert.ok(!expired(rows));
+      assert.match(rows[0]!.body, new RegExp(`changed from ${database}`));
+
+      // A newcomer on the full table takes the role holding the most's longest silent channel, not a smaller one's.
+      const another = await subscribe(victim, 43, "select 2 as two");
+      assert.equal((await first(victim, 43, another.epoch))[0]!.sub, another.id);
+      assert.ok(!expired(await next(victim, 42, rows.at(-1)!.seq, 0, made.epoch)));
+    });
+
+  test("memory another role holds does not keep a first result waiting: the role holding the most loses a channel, and is told", { timeout: 120_000 }, async () => {
+    await fresh({ "kyber.delivery_memory": "8" });
+    const victim = open("vic", "victim");
+    const bad = open("bad", "hostile");
+    let epoch = "";
+    for (let ch = 1; ch <= 5; ch++) epoch = (await subscribe(bad, ch, `select repeat('x', 1900000), ${ch}`)).epoch;
+    await until("the role holds nearly all of it", async () => (await state(bad)).undelivered_bytes > 7_500_000);
+    const before = await state(victim);
+    const made = await subscribe(victim, 78, "select repeat('y', 900000) as body");
+    const t0 = Date.now();
+    const rows = await first(victim, 78, made.epoch, 10_000);
+    assert.equal(rows[0]!.sub, made.id);
+    assert.ok(Date.now() - t0 < 10_000);
+    assert.ok((await state(victim)).evictions > before.evictions, "the channel it took is counted");
+    const told = (await Promise.all([1, 2, 3, 4, 5].map((ch) => next(bad, ch, "0", 0, epoch)))).filter(expired);
+    assert.ok(told.length >= 1, "and its client is told");
+  });
+
+  test("the role holding the most waits for itself: its own first results take nothing from a smaller role", { timeout: 120_000 }, async () => {
+    await fresh({ "kyber.delivery_memory": "8" });
+    const victim = open("vic", "victim");
+    const bad = open("bad", "hostile");
+    const small = await subscribe(victim, 79, "select repeat('y', 300000) as body");
+    const rows = await first(victim, 79, small.epoch);
+    let epoch = "";
+    for (let ch = 1; ch <= 6; ch++) epoch = (await subscribe(bad, ch, `select repeat('x', 1900000), ${ch}`)).epoch;
+    await until("the role holds what it can", async () => (await state(bad)).undelivered_bytes > 7_000_000);
+    await sleep(500);
+    assert.ok((await state(bad)).undelivered_bytes <= 8 * 1024 * 1024);
+    assert.ok(!expired(await next(victim, 79, "0", 0, small.epoch)), "the smaller role keeps what it has");
+    assert.equal((await next(victim, 79, "0", 0, small.epoch))[0]!.seq, rows[0]!.seq);
+    void epoch;
+  });
+
   test("kyber.log_standby_snapshot writes nothing with no standby to hear it", async () => {
     await fresh();
     const bad = open("bad", "victim");
