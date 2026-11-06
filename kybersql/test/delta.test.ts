@@ -344,6 +344,28 @@ describe("the delta path", { skip }, () => {
     await live.close();
   });
 
+  test("a deferrable key can repeat within a transaction, so it says nothing of which row a change is", async () => {
+    for (const [name, order, immediate] of [["delta_defer", "x, id", false], ["delta_defer2", "id desc", false], ["delta_immediate", "x, id", true]] as const) {
+      await sql.query(`create table ${name} (id int primary key ${immediate ? "" : "deferrable initially immediate"}, x int, owner int) with (autovacuum_enabled = false)`);
+      await sql.query(`alter table ${name} replica identity full`);
+      await sql.query(`create index on ${name} (owner)`);
+      await sql.query(`insert into ${name} select g, g, g % 40 from generate_series(1, 2000) g`);
+      await sql.query(`analyze ${name}`);
+      const text = `select id, x from ${name} where owner = 1 order by ${order}`;
+      const live = await sql.watch<{ id: number }>(text, [], { key: (r) => r.id });
+      await same(live, text, [], () => sql.query(`update ${name} set x = x where id = 1`), immediate ? delta : rerun, "a change");
+      if (immediate) await live.close();
+      if (immediate) continue;
+      await same(live, text, [], () => sql.query(`update ${name} set id = case id when 1 then 41 when 41 then 1 end where id in (1, 41)`), rerun, "two rows swap their keys in one statement");
+      await same(live, text, [], () => sql.transaction(async (tx) => {
+        await tx.query("set constraints all deferred");
+        await tx.query(`update ${name} set id = 41 where x = 1`);
+        await tx.query(`update ${name} set id = 1 where x = 41`);
+      }), rerun, "and across a transaction");
+      await live.close();
+    }
+  });
+
   test("a transaction too big to apply reruns the query, and the result is still one state", async () => {
     const t = await table();
     const text = `select id, title, n from ${t} where owner = 12 order by id`;

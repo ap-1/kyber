@@ -567,6 +567,12 @@ classify(DeltaPlan *p, Query *q, RangeTblEntry *rte, Relation rel)
 	}
 
 	index = index_open(identity, AccessShareLock);
+	/* A change finds its row by this key, so it must say which row at every step: a deferrable index lets two rows hold one key within a statement, and REPLICA IDENTITY FULL has one as its primary key. */
+	if (!index->rd_index->indimmediate || !index->rd_index->indisvalid)
+	{
+		index_close(index, AccessShareLock);
+		return false;
+	}
 	p->nkeys = index->rd_index->indnkeyatts;
 	total = order_is_total(p, index);
 	/* A row's key is its columns in the order of their numbers, whatever the index's: as the observer writes the keys a read set holds, which a hidden key is seeded from and every change is matched against. */
@@ -1264,8 +1270,8 @@ kyber_delta_apply(DeltaEval *ev, int nparams, char **params, List *changes, Delt
 		}
 		if (newkey)
 			*touched = lappend(*touched, newkey);
-		/* An insert of a row the result already holds is a result that is not what it should be. */
-		if (c->insert && find_key(w, newkey) >= 0)
+		/* A row that takes a key the result holds is not what a key promises: a run says which row is which. */
+		if (newkey && (c->insert || (oldkey && strcmp(oldkey, newkey) != 0)) && find_key(w, newkey) >= 0)
 			return false;
 		/* The last row of a full window, as it stands: every row beyond the window sorts after it. */
 		if (full && window > 0)
