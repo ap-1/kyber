@@ -52,6 +52,7 @@
 extern int kyber_max_result_rows;
 extern int kyber_max_result_bytes;
 extern int kyber_max_worker_memory;
+extern int kyber_max_databases;
 extern bool kyber_worker_enabled;
 extern int kyber_rerun_timeout;
 extern int kyber_rerun_lock_timeout;
@@ -62,6 +63,7 @@ extern int kyber_delta_check_seconds;
 /* A build for tests only (-DKYBER_FAULTS): how many values the delta path builds wrong, from kyber.delta_faults. */
 extern int kyber_delta_faults;
 extern int kyber_delta_faults_left;
+extern int kyber_exit_delay;
 #endif
 
 /* observer.c */
@@ -114,10 +116,12 @@ extern void kyber_delivery_shmem_init(void);
 extern void kyber_delivery_attach(void);
 extern void kyber_delivery_set_limit(void);
 extern Size kyber_delivery_limit(void);
-extern dsa_pointer kyber_delivery_allocate(Size size);
+extern Size kyber_request_limit(void);
+extern Size kyber_request_database_limit(void);
+extern dsa_pointer kyber_request_allocate(Size size);
+extern void kyber_request_free(dsa_pointer p, Size size);
 extern void *kyber_delivery_address(dsa_pointer p);
-extern void kyber_delivery_free(dsa_pointer p);
-extern void kyber_delivery_stats(uint64 *bytes, uint64 *evictions);
+extern void kyber_delivery_stats(uint64 *bytes, uint64 *request_bytes, uint64 *evictions);
 extern KyberChannel *kyber_channel_touch(int64 channel, int64 after, Oid owner, bool reading, bool *tell);
 extern ConditionVariable *kyber_channel_cv(KyberChannel *c);
 extern int kyber_channel_read(KyberChannel *c, int64 channel, Oid owner, int64 after, int limit, Tuplestorestate *store, TupleDesc desc, int64 *last, bool *more);
@@ -125,6 +129,8 @@ extern uint64 kyber_channel_lease(int64 channel, Oid owner);
 extern KyberRoom kyber_channel_room(int64 channel, Oid owner, uint64 lease, Size need);
 extern KyberQueued kyber_channel_queue(int64 channel, Oid owner, uint64 lease, int64 seq, int64 sub, const char *text, Size len, bool first, dsa_pointer *shared_text);
 extern void kyber_text_release(dsa_pointer p, Size len);
+extern void kyber_text_let_go(dsa_pointer p, Size len);
+extern void kyber_texts_let_go_all(void);
 extern void kyber_channels_wake(void);
 extern int kyber_channels_max(void);
 extern int kyber_channels_expire(TimestampTz cutoff, uint64 *leases);

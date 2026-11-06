@@ -86,6 +86,8 @@
 #include "executor/tuptable.h"
 #include "nodes/nodeFuncs.h"
 #include "nodes/params.h"
+#include "nodes/plannodes.h"
+#include "optimizer/optimizer.h"
 #include "fmgr.h"
 #include "funcapi.h"
 #include "lib/ilist.h"
@@ -106,9 +108,8 @@
 #endif
 #include "replication/slot.h"
 #include "replication/walreceiver.h"
-#if PG_VERSION_NUM >= 160000
+#include "replication/walsender.h"
 #include "replication/walsender_private.h"
-#endif
 #if PG_VERSION_NUM >= 190000
 #include "replication/logicalctl.h"
 #endif
@@ -126,6 +127,7 @@
 #include "storage/sinval.h"
 #include "storage/spin.h"
 #include "storage/standby.h"
+#include "tcop/pquery.h"
 #include "tcop/tcopprot.h"
 #include "tcop/utility.h"
 #include "utils/acl.h"
@@ -141,6 +143,7 @@
 #include "utils/memutils.h"
 #include "utils/pg_lsn.h"
 #include "utils/plancache.h"
+#include "utils/portal.h"
 #include "utils/snapmgr.h"
 #include "utils/syscache.h"
 #include "utils/timeout.h"
@@ -151,7 +154,6 @@
 
 #include "kyber.h"
 
-#define KYBER_MAX_DBS 32
 #define LEASE_SECONDS 60
 /* How often a clients' wakeups go out while a batch runs: bodies are readable as soon as they are queued. */
 #define WAKE_EVERY_MS 2
@@ -228,6 +230,7 @@ typedef struct KyberDb
 	uint64		epoch;
 	SlotState	slot;
 	TimestampTz slot_since;		/* when it began waiting */
+	pg_atomic_uint64 request_bytes;	/* of requests here its worker has not read */
 	pg_atomic_uint64 client_seen;	/* when a client last called: a wait for a slot nobody wants ends */
 	char		failure[256];	/* why the last worker could not make its slot */
 	TimestampTz closing_until;	/* no worker may start: its database is on its way out */
@@ -265,13 +268,16 @@ typedef struct KyberShared
 {
 	slock_t		mutex;
 	pg_atomic_uint64 next_id;
+	pg_atomic_uint64 claims;	/* how many times a database has taken a slot */
 	/* A slot may have nobody to come back for it: a server started, or a worker with subscriptions ended. */
 	bool		sweep_needed;
 	TimestampTz sweep_after;
 	TimestampTz keep_until;		/* a slot of this copy of the cluster waits this long for its clients; 0 when not reckoned yet */
 	uint64		slot_tag;		/* this copy of the cluster, in its slots' names */
-	KyberDb		dbs[KYBER_MAX_DBS];
+	KyberDb		dbs[FLEXIBLE_ARRAY_MEMBER];	/* kyber.max_databases of them */
 } KyberShared;
+
+#define KYBER_SHARED_SIZE() add_size(offsetof(KyberShared, dbs), mul_size(kyber_max_databases, sizeof(KyberDb)))
 
 static KyberShared *shared = NULL;
 
@@ -286,7 +292,7 @@ kyber_shmem_request(void)
 {
 	if (prev_shmem_request)
 		prev_shmem_request();
-	RequestAddinShmemSpace(add_size(MAXALIGN(sizeof(KyberShared)), kyber_delivery_shmem_size()));
+	RequestAddinShmemSpace(add_size(MAXALIGN(KYBER_SHARED_SIZE()), kyber_delivery_shmem_size()));
 }
 #endif
 
@@ -345,20 +351,22 @@ kyber_shmem_startup(void)
 	if (prev_shmem_startup)
 		prev_shmem_startup();
 	LWLockAcquire(AddinShmemInitLock, LW_EXCLUSIVE);
-	shared = ShmemInitStruct("kyber", sizeof(KyberShared), &found);
+	shared = ShmemInitStruct("kyber", KYBER_SHARED_SIZE(), &found);
 	if (!found)
 	{
 		int			i;
 
-		memset(shared, 0, sizeof(KyberShared));
+		memset(shared, 0, KYBER_SHARED_SIZE());
 		SpinLockInit(&shared->mutex);
 		pg_atomic_init_u64(&shared->next_id, 1);
+		pg_atomic_init_u64(&shared->claims, 1);
 		shared->sweep_needed = true;
 		shared->slot_tag = cluster_tag();
-		for (i = 0; i < KYBER_MAX_DBS; i++)
+		for (i = 0; i < kyber_max_databases; i++)
 		{
 			ConditionVariableInit(&shared->dbs[i].cv);
 			pg_atomic_init_u64(&shared->dbs[i].client_seen, 0);
+			pg_atomic_init_u64(&shared->dbs[i].request_bytes, 0);
 		}
 	}
 	kyber_delivery_shmem_init();
@@ -381,7 +389,7 @@ kyber_worker_init(void)
 	prev_shmem_request = shmem_request_hook;
 	shmem_request_hook = kyber_shmem_request;
 #else
-	RequestAddinShmemSpace(add_size(MAXALIGN(sizeof(KyberShared)), kyber_delivery_shmem_size()));
+	RequestAddinShmemSpace(add_size(MAXALIGN(KYBER_SHARED_SIZE()), kyber_delivery_shmem_size()));
 #endif
 	prev_shmem_startup = shmem_startup_hook;
 	shmem_startup_hook = kyber_shmem_startup;
@@ -414,6 +422,7 @@ static KyberDb *
 claim_slot(KyberDb *db, Oid dboid)
 {
 	db->dboid = dboid;
+	pg_atomic_fetch_add_u64(&shared->claims, 1);
 	db->slot = SLOT_NONE;
 	db->failure[0] = '\0';
 	db->closing_until = 0;
@@ -463,17 +472,17 @@ find_db(Oid dboid, bool *launch)
 	int			i;
 
 	SpinLockAcquire(&shared->mutex);
-	for (i = 0; i < KYBER_MAX_DBS && db == NULL; i++)
+	for (i = 0; i < kyber_max_databases && db == NULL; i++)
 		if (shared->dbs[i].dboid == dboid)
 			db = &shared->dbs[i];
-	for (i = 0; i < KYBER_MAX_DBS && db == NULL && launch; i++)
+	for (i = 0; i < kyber_max_databases && db == NULL && launch; i++)
 		if (shared->dbs[i].dboid == InvalidOid)
 			db = claim_slot(&shared->dbs[i], dboid);
 	/* One whose last worker ended over a query goes last: its mark is what makes that database's next worker refuse the query. */
-	for (i = 0; i < KYBER_MAX_DBS && db == NULL && launch; i++)
+	for (i = 0; i < kyber_max_databases && db == NULL && launch; i++)
 		if (shared->dbs[i].pid == 0 && !shared->dbs[i].starting && shared->dbs[i].overran == 0)
 			db = claim_slot(&shared->dbs[i], dboid);
-	for (i = 0; i < KYBER_MAX_DBS && db == NULL && launch; i++)
+	for (i = 0; i < kyber_max_databases && db == NULL && launch; i++)
 		if (shared->dbs[i].pid == 0 && !shared->dbs[i].starting && shared->dbs[i].closing_until <= now)
 			db = claim_slot(&shared->dbs[i], dboid);
 	if (db != NULL && launch && db->pid == 0 && !db->starting && db->closing_until <= now)
@@ -545,7 +554,10 @@ ensure_worker(void)
 	refuse_no_worker();
 	db = find_db(MyDatabaseId, &launch);
 	if (db == NULL)
-		ereport(ERROR, (errmsg("kyber runs workers for at most %d databases at once", KYBER_MAX_DBS)));
+		ereport(ERROR,
+				(errcode(ERRCODE_CONFIGURATION_LIMIT_EXCEEDED),
+				 errmsg("live queries are running in %d databases, the most kyber.max_databases allows", kyber_max_databases),
+				 errhint("Close them in a database with none to spare, or raise kyber.max_databases and restart: each takes a little over 2 kB of shared memory, and a worker, so max_worker_processes must allow for it too.")));
 	pg_atomic_write_u64(&db->client_seen, (uint64) GetCurrentTimestamp());
 	if (launch)
 	{
@@ -564,14 +576,41 @@ ensure_worker(void)
 		snprintf(w.bgw_function_name, BGW_MAXLEN, "kyber_worker_main");
 		w.bgw_main_arg = ObjectIdGetDatum(MyDatabaseId);
 		w.bgw_notify_pid = MyProcPid;
-		if (!RegisterDynamicBackgroundWorker(&w, &handle) || WaitForBackgroundWorkerStartup(handle, &pid) != BGWH_STARTED)
 		{
-			SpinLockAcquire(&shared->mutex);
-			db->starting = false;
-			SpinLockRelease(&shared->mutex);
-			ereport(ERROR,
-					(errmsg("could not start kyber's worker"),
-					 errhint("Raise max_worker_processes: each database with live queries runs one worker.")));
+			BgwHandleStatus status = BGWH_STOPPED;
+
+			if (RegisterDynamicBackgroundWorker(&w, &handle))
+			{
+				/*
+				 * Cancelled here, this backend is the one that would learn the worker never started
+				 * (the postmaster could not fork it), and the slot would stay marked as starting, with
+				 * every later subscriber waiting on it. So the worker goes too, and the next subscriber
+				 * starts another.
+				 */
+				PG_TRY();
+				{
+					status = WaitForBackgroundWorkerStartup(handle, &pid);
+				}
+				PG_CATCH();
+				{
+					TerminateBackgroundWorker(handle);
+					SpinLockAcquire(&shared->mutex);
+					db->starting = false;
+					SpinLockRelease(&shared->mutex);
+					PG_RE_THROW();
+				}
+				PG_END_TRY();
+			}
+			if (status != BGWH_STARTED)
+			{
+				SpinLockAcquire(&shared->mutex);
+				db->starting = false;
+				SpinLockRelease(&shared->mutex);
+				ereport(ERROR,
+						(errcode(ERRCODE_CONFIGURATION_LIMIT_EXCEEDED),
+						 errmsg("could not start kyber's worker: every worker max_worker_processes (%d) allows is in use", max_worker_processes),
+						 errhint("Raise max_worker_processes and restart: each database with live queries runs one worker, beside the server's others.")));
+			}
 		}
 	}
 	/* Ready once it has said so, by its pid. */
@@ -634,14 +673,23 @@ typedef struct PendingRequest
 static List *pending_requests = NIL;
 
 static void
-free_requests(dsa_pointer p)
+free_request(KyberDb *db, KyberRequest *r)
+{
+	Size		size = offsetof(KyberRequest, data) + r->size;
+
+	pg_atomic_sub_fetch_u64(&db->request_bytes, size);
+	kyber_request_free(r->self, size);
+}
+
+static void
+free_requests(KyberDb *db, dsa_pointer p)
 {
 	while (DsaPointerIsValid(p))
 	{
 		KyberRequest *r = kyber_delivery_address(p);
 		dsa_pointer next = r->next;
 
-		kyber_delivery_free(p);
+		free_request(db, r);
 		p = next;
 	}
 }
@@ -665,12 +713,17 @@ request_xact_callback(XactEvent event, void *arg)
 			{
 				PendingRequest *p = lfirst(lc);
 				Size		size = offsetof(KyberRequest, data) + p->local->size;
-				dsa_pointer d = kyber_delivery_allocate(size);
+				dsa_pointer d = InvalidDsaPointer;
 
+				if (pg_atomic_add_fetch_u64(&p->db->request_bytes, size) <= kyber_request_database_limit())
+					d = kyber_request_allocate(size);
 				if (!DsaPointerIsValid(d))
+				{
+					pg_atomic_sub_fetch_u64(&p->db->request_bytes, size);
 					ereport(ERROR,
 							(errcode(ERRCODE_OUT_OF_MEMORY),
-							 errmsg("kyber's shared memory has no room for this request (kyber.delivery_memory is %d MB)", kyber_delivery_memory)));
+							 errmsg("kyber has no room for this transaction's live query requests until its worker reads those waiting (they may hold %zu bytes in a database, an eighth of kyber.delivery_memory, which is %d MB)", kyber_request_database_limit(), kyber_delivery_memory)));
+				}
 				p->in_shared = kyber_delivery_address(d);
 				memcpy(p->in_shared, p->local, size);
 				p->in_shared->self = d;
@@ -697,7 +750,7 @@ request_xact_callback(XactEvent event, void *arg)
 				}
 				latch = db->latch;
 				SpinLockRelease(&shared->mutex);
-				free_requests(unused);
+				free_requests(db, unused);
 				if (latch)
 					SetLatch(latch);
 				pending_requests = NIL;
@@ -709,7 +762,7 @@ request_xact_callback(XactEvent event, void *arg)
 				PendingRequest *p = lfirst(lc);
 
 				if (p->in_shared)
-					kyber_delivery_free(p->in_shared->self);
+					free_request(p->db, p->in_shared);
 			}
 			pending_requests = NIL;
 			break;
@@ -790,6 +843,10 @@ request(KyberDb *db, uint64 epoch, int64 id, int64 channel, Oid role, Oid owner,
 		appendBinaryStringInfo(&data, query, strlen(query) + 1);
 	nparams = append_items(&data, params, noparams);
 	nsettings = append_items(&data, settings, nosettings);
+	if (data.len > kyber_request_limit())
+		ereport(ERROR,
+				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+				 errmsg("this live query's request takes %d bytes, with its statement, parameters and settings, more than the %zu a request may, a sixteenth of kyber.delivery_memory (%d MB)", data.len, kyber_request_limit(), kyber_delivery_memory)));
 	r = palloc0(offsetof(KyberRequest, data) + data.len);
 	r->id = id;
 	r->channel = channel;
@@ -1023,6 +1080,39 @@ slot_wait_json(StringInfo s, pid_t worker, SlotState slot, TimestampTz since)
 	appendStringInfoString(s, "]}");
 }
 
+/*
+ * Lets go of this statement's xmin for a wait, where nothing can read with its snapshot afterwards: a
+ * waiting client would otherwise hold vacuum back for as long as it waits, on the primary too through a
+ * standby's feedback, and meet recovery conflicts. Postgres has no way to release a snapshot its
+ * portal holds, so this takes it from the proc array, as SnapshotResetXmin would with none registered.
+ * That is safe only for the statement a client waits with, one call of kyber.next with its results
+ * taken from memory: the snapshot is never read again. Any other (in a transaction block, or under an
+ * isolation level that reads on with it, or reading anything else) keeps its xmin.
+ */
+static void
+release_xmin_for_wait(FunctionCallInfo fcinfo)
+{
+	PlannedStmt *stmt;
+	Plan	   *plan;
+	RangeTblFunction *rtf;
+
+	if (IsTransactionBlock() || IsolationUsesXactSnapshot() || ActivePortal == NULL || list_length(ActivePortal->stmts) != 1)
+		return;
+	stmt = linitial_node(PlannedStmt, ActivePortal->stmts);
+	plan = stmt->planTree;
+	if (stmt->commandType != CMD_SELECT || stmt->subplans != NIL || list_length(stmt->rtable) != 1 || !IsA(plan, FunctionScan))
+		return;
+	if (plan->initPlan != NIL || plan->qual != NIL || contain_mutable_functions((Node *) plan->targetlist))
+		return;
+	if (list_length(((FunctionScan *) plan)->functions) != 1)
+		return;
+	rtf = linitial_node(RangeTblFunction, ((FunctionScan *) plan)->functions);
+	if (!IsA(rtf->funcexpr, FuncExpr) || ((FuncExpr *) rtf->funcexpr)->funcid != fcinfo->flinfo->fn_oid || contain_mutable_functions((Node *) ((FuncExpr *) rtf->funcexpr)->args))
+		return;
+	InvalidateCatalogSnapshot();
+	MyProc->xmin = InvalidTransactionId;
+}
+
 PG_FUNCTION_INFO_V1(kyber_next);
 Datum
 kyber_next(PG_FUNCTION_ARGS)
@@ -1039,6 +1129,7 @@ kyber_next(PG_FUNCTION_ARGS)
 	int64		last;
 	int			count = 0;
 	bool		more = false;
+	bool		released = false;
 	ReturnSetInfo *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
 	TupleDesc	tupdesc;
 	Tuplestorestate *store;
@@ -1180,7 +1271,14 @@ kyber_next(PG_FUNCTION_ARGS)
 			long		left = (long) ((deadline - GetCurrentTimestamp()) / 1000);
 
 			if (left > 0)
+			{
+				if (!released)
+				{
+					release_xmin_for_wait(fcinfo);
+					released = true;
+				}
 				(void) ConditionVariableTimedSleep(cv, Min(left, 1000), PG_WAIT_EXTENSION);
+			}
 		}
 		CHECK_FOR_INTERRUPTS();
 	}
@@ -1250,8 +1348,55 @@ kyber_position(PG_FUNCTION_ARGS)
  * Logs the running transactions, on a primary, for a logical slot being made on a standby: its slot
  * is ready at the next such record, and a primary with no writes logs none. pg_log_standby_snapshot()
  * does this for a superuser; this is for the ordinary role a client of a standby connects to the
- * primary as. A record costs what a commit does, and this is no more than any role can cause.
+ * primary as. Each record costs every logical slot on the server a file and two fsyncs, so any role
+ * may have one written at most once a second, across the server, and only with a standby there to
+ * hear it. Otherwise it writes nothing and says where the WAL is.
  */
+static bool
+standby_connected(void)
+{
+	int			i;
+
+	for (i = 0; i < max_wal_senders; i++)
+	{
+		WalSnd	   *w = &WalSndCtl->walsnds[i];
+		pid_t		pid;
+		WalSndState state;
+
+		SpinLockAcquire(&w->mutex);
+		pid = w->pid;
+		state = w->state;
+		SpinLockRelease(&w->mutex);
+		if (pid != 0 && state >= WALSNDSTATE_CATCHUP)
+			return true;
+	}
+	return false;
+}
+
+/* When one was last written, in shared memory: a primary that does not preload kyber has none reserved, so it comes from what Postgres keeps spare, and costs a few bytes on the first call. */
+static bool
+standby_snapshot_due(void)
+{
+	static pg_atomic_uint64 *written = NULL;
+	TimestampTz now = GetCurrentTimestamp();
+	uint64		last;
+
+	if (written == NULL)
+	{
+		bool		found;
+		pg_atomic_uint64 *p;
+
+		LWLockAcquire(AddinShmemInitLock, LW_EXCLUSIVE);
+		p = ShmemInitStruct("kyber standby snapshot", sizeof(pg_atomic_uint64), &found);
+		if (!found)
+			pg_atomic_init_u64(p, 0);
+		LWLockRelease(AddinShmemInitLock);
+		written = p;
+	}
+	last = pg_atomic_read_u64(written);
+	return now - (TimestampTz) last >= USECS_PER_SEC && pg_atomic_compare_exchange_u64(written, &last, (uint64) now);
+}
+
 PG_FUNCTION_INFO_V1(kyber_log_standby_snapshot);
 Datum
 kyber_log_standby_snapshot(PG_FUNCTION_ARGS)
@@ -1265,6 +1410,8 @@ kyber_log_standby_snapshot(PG_FUNCTION_ARGS)
 		ereport(ERROR,
 				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
 				 errmsg("kyber.log_standby_snapshot() needs wal_level = replica or higher")));
+	if (!standby_connected() || !standby_snapshot_due())
+		PG_RETURN_LSN(GetXLogInsertRecPtr());
 	PG_RETURN_LSN(LogStandbySnapshot());
 }
 
@@ -1273,11 +1420,13 @@ Datum
 kyber_server(PG_FUNCTION_ARGS)
 {
 	KyberDb    *db;
+	KyberDb		copy;
 	StringInfoData s;
 	SlotState	slot;
 	TimestampTz slot_since;
 	pid_t		worker_pid;
 	uint64		bytes;
+	uint64		request_bytes;
 	uint64		evictions;
 	char		coarse[COARSE_REPORT_SIZE];
 
@@ -1286,22 +1435,26 @@ kyber_server(PG_FUNCTION_ARGS)
 		PG_RETURN_NULL();
 	initStringInfo(&s);
 	db = find_db(MyDatabaseId, NULL);
-	kyber_delivery_stats(&bytes, &evictions);
+	kyber_delivery_stats(&bytes, &request_bytes, &evictions);
 	strcpy(coarse, "[]");
+	/* Copied under the lock and written out after it: an allocation that fails under a spinlock would leave it held. */
+	memset(&copy, 0, sizeof(copy));
 	SpinLockAcquire(&shared->mutex);
-	slot = db && db->pid != 0 ? db->slot : SLOT_NONE;
-	slot_since = db ? db->slot_since : 0;
-	worker_pid = db ? db->pid : 0;
 	if (db)
-		memcpy(coarse, db->coarse, COARSE_REPORT_SIZE);
-	appendStringInfo(&s, "{\"preloaded\":true,\"enabled\":%s,\"standby\":%s,\"worker\":%d,\"epoch\":" UINT64_FORMAT ",\"queries\":%d,\"subscriptions\":%d,\"reruns\":" UINT64_FORMAT ",\"families\":" UINT64_FORMAT ",\"family_queries\":" UINT64_FORMAT ",\"plans\":%d,\"deltas\":" UINT64_FORMAT ",\"delta_queries\":%d,\"delta_breaks\":" UINT64_FORMAT ",\"delta_checks\":" UINT64_FORMAT ",\"delta_mismatches\":" UINT64_FORMAT ",\"delta_revalidations\":" UINT64_FORMAT ",\"checks\":" UINT64_FORMAT ",\"coarse\":%d,\"memory\":" UINT64_FORMAT ",\"max_memory\":" UINT64_FORMAT ",\"decoding\":" UINT64_FORMAT ",\"processed\":\"%X/%X\",\"undelivered_bytes\":" UINT64_FORMAT ",\"evictions\":" UINT64_FORMAT ",\"conflicts\":" UINT64_FORMAT,
-					 kyber_worker_enabled ? "true" : "false", RecoveryInProgress() ? "true" : "false",
-					 db ? (int) db->pid : 0, db ? db->epoch : 0, db ? db->nqueries : 0, db ? db->nsubs : 0, db ? db->reruns : 0, db ? db->families : 0, db ? db->family_queries : 0, db ? db->nplans : 0,
-					 db ? db->deltas : 0, db ? db->ndelta : 0, db ? db->delta_breaks : 0, db ? db->delta_checks : 0, db ? db->delta_mismatches : 0, db ? db->delta_revalidations : 0,
-					 db ? db->checks : 0, db ? db->ncoarse : 0,
-					 db ? db->memory : 0, db ? db->max_memory : 0, db ? db->decoding : 0,
-					 LSN_FORMAT_ARGS(db ? db->processed : InvalidXLogRecPtr), bytes, evictions, db ? db->conflicts : 0);
+		copy = *db;
 	SpinLockRelease(&shared->mutex);
+	slot = db && copy.pid != 0 ? copy.slot : SLOT_NONE;
+	slot_since = copy.slot_since;
+	worker_pid = copy.pid;
+	if (db)
+		memcpy(coarse, copy.coarse, COARSE_REPORT_SIZE);
+	appendStringInfo(&s, "{\"preloaded\":true,\"enabled\":%s,\"standby\":%s,\"worker\":%d,\"epoch\":" UINT64_FORMAT ",\"queries\":%d,\"subscriptions\":%d,\"reruns\":" UINT64_FORMAT ",\"families\":" UINT64_FORMAT ",\"family_queries\":" UINT64_FORMAT ",\"plans\":%d,\"deltas\":" UINT64_FORMAT ",\"delta_queries\":%d,\"delta_breaks\":" UINT64_FORMAT ",\"delta_checks\":" UINT64_FORMAT ",\"delta_mismatches\":" UINT64_FORMAT ",\"delta_revalidations\":" UINT64_FORMAT ",\"checks\":" UINT64_FORMAT ",\"coarse\":%d,\"memory\":" UINT64_FORMAT ",\"max_memory\":" UINT64_FORMAT ",\"decoding\":" UINT64_FORMAT ",\"processed\":\"%X/%X\",\"undelivered_bytes\":" UINT64_FORMAT ",\"request_bytes\":" UINT64_FORMAT ",\"evictions\":" UINT64_FORMAT ",\"conflicts\":" UINT64_FORMAT,
+					 kyber_worker_enabled ? "true" : "false", RecoveryInProgress() ? "true" : "false",
+					 (int) copy.pid, copy.epoch, copy.nqueries, copy.nsubs, copy.reruns, copy.families, copy.family_queries, copy.nplans,
+					 copy.deltas, copy.ndelta, copy.delta_breaks, copy.delta_checks, copy.delta_mismatches, copy.delta_revalidations,
+					 copy.checks, copy.ncoarse,
+					 copy.memory, copy.max_memory, copy.decoding,
+					 LSN_FORMAT_ARGS(copy.processed), bytes, request_bytes, evictions, copy.conflicts);
 	if (slot == SLOT_MAKING || slot == SLOT_ENABLING)
 	{
 		appendStringInfoString(&s, ",\"waiting\":");
@@ -1872,6 +2025,9 @@ sweep_slots(void)
 static void
 wake_callback(XactEvent event, void *arg)
 {
+	static KyberDb *commit_db = NULL;
+	static uint64 commit_claims = 0;
+	uint64		claims;
 	int			i;
 
 	if (shared == NULL || my_db != NULL)
@@ -1883,15 +2039,23 @@ wake_callback(XactEvent event, void *arg)
 		return;
 	if (!TransactionIdIsValid(GetTopTransactionIdIfAny()))
 		return;
-	for (i = 0; i < KYBER_MAX_DBS; i++)
-		if (shared->dbs[i].dboid == MyDatabaseId)
-		{
-			Latch	   *latch = shared->dbs[i].latch;
+	/* Every commit in every backend comes here, and there may be thousands of slots: each backend remembers its database's until a slot changes hands. */
+	claims = pg_atomic_read_u64(&shared->claims);
+	if (claims != commit_claims)
+	{
+		commit_db = NULL;
+		for (i = 0; i < kyber_max_databases && commit_db == NULL; i++)
+			if (shared->dbs[i].dboid == MyDatabaseId)
+				commit_db = &shared->dbs[i];
+		commit_claims = claims;
+	}
+	if (commit_db != NULL)
+	{
+		Latch	   *latch = commit_db->latch;
 
-			if (latch)
-				SetLatch(latch);
-			return;
-		}
+		if (latch)
+			SetLatch(latch);
+	}
 }
 
 /* Wakes a database's worker, for a channel with room again or, with `sweep`, one that lost its lease. */
@@ -1902,7 +2066,7 @@ kyber_worker_wake(Oid dboid, bool sweep)
 	int			i;
 
 	SpinLockAcquire(&shared->mutex);
-	for (i = 0; i < KYBER_MAX_DBS; i++)
+	for (i = 0; i < kyber_max_databases; i++)
 		if (shared->dbs[i].dboid == dboid)
 		{
 			if (sweep)
@@ -2995,7 +3159,7 @@ read_requests(void)
 			((SubEntry *) hash_search(subs, &r->id, HASH_ENTER, NULL))->sub = s;
 			budget_charge(q);
 		}
-		kyber_delivery_free(r->self);
+		free_request(my_db, r);
 	}
 	if (refused != NIL)
 	{
@@ -4545,7 +4709,7 @@ typedef struct SharedBody
 static void
 release_body(SharedBody *shared)
 {
-	kyber_text_release(shared->text, shared->len);
+	kyber_text_let_go(shared->text, shared->len);
 	shared->text = InvalidDsaPointer;
 }
 
@@ -6409,10 +6573,31 @@ sweep_catalog_changes(XLogRecPtr decoded)
 }
 
 /*
+ * Whether a query on the dirty queue holds nobody's position back. One held for a new subscription's
+ * room is passed over when no client is owed anything by its next run: it has no commit pending, or
+ * only subscriptions with no result yet, whose first is whole and made when it runs. One that has
+ * both a client it has served and a commit pending runs whatever the new one's room (can_run), and
+ * until it has, the worker has not got past that commit. Without the last condition, a client that
+ * does not read would hold back every other client's sync() on the database.
+ */
+static bool
+owes_no_one(LiveQuery *q)
+{
+	ListCell   *lc;
+
+	if (!q->held)
+		return false;
+	if (XLogRecPtrIsInvalid(q->pending))
+		return true;
+	foreach(lc, q->members)
+		if (!((Sub *) lfirst(lc))->fresh)
+			return false;
+	return true;
+}
+
+/*
  * How many clients that asked for a position the worker has answered: it took in the queue after they
  * asked, and every query a sweep put on the queue by then has run. The queue is first in, first out.
- * A query held for a new subscription's room is passed over: it holds no result anyone has, and its
- * first is whole, made when it runs.
  */
 static uint64
 sync_answered(void)
@@ -6430,7 +6615,7 @@ sync_answered(void)
 
 			if (q->queued > sweep_waited.queued)
 				break;
-			if (!q->held)
+			if (!owes_no_one(q))
 			{
 				waiting = true;
 				break;
@@ -6464,8 +6649,7 @@ publish_progress(XLogRecPtr decoded)
 	{
 		LiveQuery  *q = dlist_container(LiveQuery, dirty_node, iter.cur);
 
-		/* Its clients have no first result yet, and do not take a position for one. */
-		if (q->held)
+		if (owes_no_one(q))
 			continue;
 		/*
 		 * A query dirty with no commit pending has a subscription that has no result yet: until it
@@ -6550,6 +6734,14 @@ worker_exit(int code, Datum arg)
 		if (!kept && SearchNamedReplicationSlot(my_slot_name, true) != NULL)
 			ReplicationSlotDrop(my_slot_name, true);
 	}
+	/* A body's text it was in the midst of queuing, which nothing else knows of. */
+	kyber_texts_let_go_all();
+	/* What it queued goes while its pid still says it is running: a client could otherwise start the next worker first, whose first results this would wipe. */
+	SpinLockAcquire(&shared->mutex);
+	mine = db->pid == MyProcPid;
+	SpinLockRelease(&shared->mutex);
+	if (mine)
+		kyber_channels_reset(MyDatabaseId);
 	SpinLockAcquire(&shared->mutex);
 	if (kept)
 	{
@@ -6557,10 +6749,9 @@ worker_exit(int code, Datum arg)
 		shared->sweep_after = 0;
 		shared->keep_until = keep_until;
 	}
-	if (db->pid == MyProcPid)
+	if (mine)
 	{
 		db->pid = 0;
-		mine = true;
 		requests = db->requests;
 		db->requests = InvalidDsaPointer;
 		db->memory = 0;
@@ -6574,12 +6765,13 @@ worker_exit(int code, Datum arg)
 	if (slot_held)
 		db->overran = overran_key;
 	SpinLockRelease(&shared->mutex);
+#ifdef KYBER_FAULTS
+	if (mine && kyber_exit_delay > 0)
+		pg_usleep(kyber_exit_delay * 1000L);
+#endif
 	/* Nothing queued outlives the worker, whose clients subscribe again; a worker that gave its slot up has nothing left. */
 	if (mine)
-	{
-		free_requests(requests);
-		kyber_channels_reset(MyDatabaseId);
-	}
+		free_requests(db, requests);
 	if (overran_key != 0)
 		ereport(LOG,
 				(errmsg("kyber's worker ended because a live query took no notice of kyber.rerun_timeout or took its replication slot"),
@@ -6612,10 +6804,10 @@ close_worker(const char *name, bool idle_only)
 		return NULL;
 #endif
 	SpinLockAcquire(&shared->mutex);
-	for (i = 0; i < KYBER_MAX_DBS && db == NULL; i++)
+	for (i = 0; i < kyber_max_databases && db == NULL; i++)
 		if (shared->dbs[i].dboid == dboid)
 			db = &shared->dbs[i];
-	for (i = 0; i < KYBER_MAX_DBS && db == NULL; i++)
+	for (i = 0; i < kyber_max_databases && db == NULL; i++)
 		if (shared->dbs[i].pid == 0 && !shared->dbs[i].starting && shared->dbs[i].closing_until <= now)
 			db = claim_slot(&shared->dbs[i], dboid);
 	if (db != NULL && idle_only && db->nsubs > 0)
@@ -6894,12 +7086,7 @@ kyber_worker_main(Datum arg)
 			idle_since = 0;
 		else if (idle_since == 0)
 			idle_since = GetCurrentTimestamp();
-		/*
-		 * On a standby it stays: a new slot there waits for the primary to log its running
-		 * transactions, which a quiet primary does not, so a worker started once answers the next
-		 * subscription at once. It holds little: its slot follows the WAL it reads.
-		 */
-		else if (!in_recovery && TimestampDifferenceExceeds(idle_since, GetCurrentTimestamp(), IDLE_EXIT_MS))
+		else if (TimestampDifferenceExceeds(idle_since, GetCurrentTimestamp(), IDLE_EXIT_MS))
 		{
 			bool		quiet;
 
@@ -6913,20 +7100,19 @@ kyber_worker_main(Datum arg)
 		}
 		/*
 		 * A pass that did something looks again at once: commits arrived while it ran. A backend
-		 * that commits wakes the worker by its latch; on a standby no backend commits, and replay
-		 * wakes it by the condition variable it wakes a logical walsender's with.
+		 * that commits wakes the worker by its latch. On a standby no backend commits, and an
+		 * asynchronous commit on a primary is not in what the worker may read when its backend wakes
+		 * it: there the WAL's reaching where it may be read wakes the worker, by the condition variable
+		 * it wakes a logical walsender with (from Postgres 16; before that, the timer).
 		 */
 		if (busy)
 			continue;
 #if PG_VERSION_NUM >= 160000
-		if (in_recovery)
+		ConditionVariablePrepareToSleep(&WalSndCtl->wal_replay_cv);
+		if (flush_ptr() > dctx->reader->EndRecPtr)
 		{
-			ConditionVariablePrepareToSleep(&WalSndCtl->wal_replay_cv);
-			if (GetXLogReplayRecPtr(NULL) > dctx->reader->EndRecPtr)
-			{
-				ConditionVariableCancelSleep();
-				continue;
-			}
+			ConditionVariableCancelSleep();
+			continue;
 		}
 #endif
 		{
@@ -6939,8 +7125,7 @@ kyber_worker_main(Datum arg)
 		}
 		ResetLatch(MyLatch);
 #if PG_VERSION_NUM >= 160000
-		if (in_recovery)
-			ConditionVariableCancelSleep();
+		ConditionVariableCancelSleep();
 #endif
 	}
 }
