@@ -736,4 +736,27 @@ describe("the delta path", { skip }, () => {
       await restart();
     }
   });
+
+  test("a virtual generated column is worked out by a run: a change holds NULL for it", async () => {
+    const [{ v }] = (await sql.query<{ v: number }>("select current_setting('server_version_num')::int as v")) as [{ v: number }];
+    if (v < 180000) return;
+    await sql.query("create table delta_virtual (id int primary key, a int, g int generated always as (a * 2) virtual, s int generated always as (a * 3) stored)");
+    await sql.query("insert into delta_virtual (id, a) values (1, 1)");
+    for (const text of ["select id, g from delta_virtual order by id", "select id, s from delta_virtual where g > 0 order by id", "select id, g, s from delta_virtual order by g, id"]) {
+      const live = await sql.watch<Record<string, number>>(text, []);
+      await sql.query("insert into delta_virtual (id, a) values (2, 2)");
+      await live.sync();
+      assert.deepEqual(live.data, await sql.query(text), text);
+      await sql.query("delete from delta_virtual where id = 2");
+      await live.sync();
+      await live.close();
+    }
+    // A stored one needs no run.
+    const live = await sql.watch<Record<string, number>>("select id, s from delta_virtual order by id", []);
+    await sql.query("insert into delta_virtual (id, a) values (2, 2)");
+    await live.sync();
+    assert.deepEqual(live.data, await sql.query("select id, s from delta_virtual order by id"));
+    await live.close();
+  });
+
 });

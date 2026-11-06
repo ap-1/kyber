@@ -594,6 +594,13 @@ classify(DeltaPlan *p, Query *q, RangeTblEntry *rte, Relation rel)
 		else if (!total)
 			return false;
 	}
+#if PG_VERSION_NUM >= 180000
+	/* A virtual generated column is NULL in the change: only a plan works it out. */
+	i = -1;
+	while ((i = bms_next_member(p->needed, i)) >= 0)
+		if (TupleDescAttr(RelationGetDescr(rel), i - 1)->attgenerated == ATTRIBUTE_GENERATED_VIRTUAL)
+			return false;
+#endif
 	return total || p->single;
 }
 
