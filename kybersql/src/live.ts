@@ -164,7 +164,9 @@ const NUDGE_EVERY_MS = 200;
 const NUDGE_MS = 60_000;
 /** A statement that failed through no fault of its own: a connection lost, a server restarting, a recovery conflict. */
 const transient = (e: unknown): boolean => {
-  const { name, code } = e as { name?: string; code?: string };
+  const { name, code, severity } = e as { name?: string; code?: string; severity?: string };
+  // A FATAL ended that connection alone, and the next is another, but for a login refused.
+  if (severity === "FATAL") return !/^(28|3D)/.test(code ?? "");
   return name === "ConnectionError" || (code !== undefined && /^(40001|57P0[123]|08|CONNECT|ECONN)/.test(code));
 };
 /** A read of a live query's results that may succeed if asked again: as `transient`, or cancelled (a statement_timeout shorter than its wait), or the server out of something for now. */

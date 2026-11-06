@@ -76,7 +76,7 @@ export function fieldsByCode(named: Record<string, unknown>): Record<string, str
 }
 
 /** postgres.js's codes for a connection that could not be opened, or was lost or ended. */
-const CONNECTION = /^(CONNECTION_|CONNECT_TIMEOUT$|SSL_NOT_SUPPORTED$|E[A-Z]+$)/;
+const CONNECTION = /^(CONNECTION_|CONNECT_TIMEOUT$|CANCEL_UNANSWERED$|SSL_NOT_SUPPORTED$|E[A-Z]+$)/;
 
 /** What postgres.js adds to a statement's error, the values it was bound with among them. */
 const STATEMENT = ["query", "parameters", "args", "types"];
@@ -99,6 +99,10 @@ export function translate(e: unknown, system = true): unknown {
   for (const key of STATEMENT) delete (e as unknown as Record<string, unknown>)[key];
   const code = (e as { code?: unknown }).code;
   if (typeof code !== "string") return e;
+  // A connection that closed says why as its cause: the server's FATAL, which ended a transaction (a timeout, a termination), is the error; and a cancel the server never answered is its own.
+  const { cause } = e as { cause?: { code?: unknown; severity?: unknown } };
+  if (code.startsWith("CONNECTION_") && cause instanceof postgres.PostgresError && cause.severity === "FATAL") return translate(cause, system);
+  if (code.startsWith("CONNECTION_") && cause?.code === "CANCEL_UNANSWERED") return translate(cause, system);
   if (CONNECTION.test(code) && (system || !code.startsWith("E"))) return new ConnectionError(connectionMessage(e, code), { cause: e, code });
   // postgres.js writes its own code in front of its message.
   if (e.message.startsWith(`${code}: `)) return Object.assign(new Error(e.message.slice(code.length + 2)), { code });
@@ -120,6 +124,8 @@ function connectionMessage(e: Error, code: string): string {
       return `The client has ended${at}`;
     case "SSL_NOT_SUPPORTED":
       return "The server does not accept TLS, and the sslmode requires it";
+    case "CANCEL_UNANSWERED":
+      return "The server did not answer after a statement was cancelled, so the connection was closed, and whether the statement ran is unknown";
     default:
       return e.message;
   }

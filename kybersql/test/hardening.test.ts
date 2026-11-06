@@ -72,6 +72,35 @@ describe("connecting has a deadline", () => {
   });
 });
 
+describe("a cancel a server never answers", () => {
+  test("ends the statement within postgres.js's cancel_timeout, as a lost connection whose statement's fate is unknown", { timeout: 20_000 }, async () => {
+    // A server that takes the statement and says nothing more.
+    const server = await fakeServer(async (peer) => {
+      const first = await peer.next();
+      if (first.body.length === 12 || first.body.length === 8) return; // a cancel request, or an SSL request it would not get
+      peer.write(Buffer.concat([auth(0), ready()]));
+      await new Promise(() => {});
+    });
+    const c = new Postgres({ host: "127.0.0.1", port: server.port, user: "u", database: "d", ssl: "disable", max: 1 });
+    try {
+      const controller = new AbortController();
+      const { ms, error: e } = await timed(
+        (async () => {
+          const running = c.query("select pg_sleep(100)", [], { signal: controller.signal });
+          setTimeout(() => controller.abort(new Error("enough")), 100);
+          await running;
+        })(),
+      );
+      assert.ok(e instanceof ConnectionError && e.code === "CANCEL_UNANSWERED", String(e));
+      assert.ok(/whether the statement ran is unknown/.test((e as Error).message));
+      assert.ok(ms < 15_000, `took ${ms} ms`);
+    } finally {
+      await c.end();
+      await server.close();
+    }
+  });
+});
+
 describe("TLS", () => {
   const certs = certificates();
   after(() => certs.cleanup());
@@ -277,6 +306,23 @@ describe("the client against a server", { skip }, () => {
     });
     assert.equal(value, "committed");
     assert.deepEqual(await sql.query("select v from hard_t where id = 90"), [{ v: "kept" }]);
+  });
+
+  test("a transaction the server ends rejects with the server's error, not a lost connection", async () => {
+    const c = new Postgres(url!, { max: 1 });
+    try {
+      await assert.rejects(
+        c.transaction(async (tx) => {
+          await tx.query("set local idle_in_transaction_session_timeout = 50");
+          await new Promise((r) => setTimeout(r, 300));
+          await tx.query("select 1");
+        }),
+        (e: unknown) => e instanceof PostgresError && e.code === "25P03",
+      );
+      assert.deepEqual(await c.query("select 1 as one"), [{ one: 1 }]);
+    } finally {
+      await c.end();
+    }
   });
 
   test("a caught error a transaction does not recover from fails at COMMIT", async () => {
