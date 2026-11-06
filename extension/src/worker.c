@@ -4965,6 +4965,19 @@ fail_query(LiveQuery *q, const char *message, int code)
 /* The changes held at once for all queries. Past it, queries run instead. */
 #define DELTA_MAX_BYTES (64 * 1024 * 1024)
 
+/*
+ * This process's CPU time, in microseconds. The delta path's breaker weighs a change against a run by this: what it weighs is the worker's work, and a process descheduled mid-run, or waiting for a lock, says nothing of that.
+ */
+static double
+worker_cpu_us(void)
+{
+	struct timespec ts;
+
+	if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) != 0)
+		return 0;
+	return ts.tv_sec * 1000000.0 + ts.tv_nsec / 1000.0;
+}
+
 typedef struct DeltaOutcome
 {
 	DeltaRows	rows;			/* the result as these commits leave it */
@@ -5036,8 +5049,7 @@ delta_compute(LiveQuery *q, DeltaEval *ev, Snapshot snap)
 	DeltaRows	from = rows_of(q->result);
 	List	   *visible = NIL;
 	ListCell   *lc;
-	instr_time	started;
-	instr_time	ended;
+	double		started;
 	float8		each;
 
 	foreach(lc, q->delta->changes)
@@ -5047,17 +5059,15 @@ delta_compute(LiveQuery *q, DeltaEval *ev, Snapshot snap)
 		return;
 	kyber_delta_working_copy(q->kept->delta, &from, list_length(visible), &o->rows);
 	initStringInfo(&o->edits);
-	INSTR_TIME_SET_CURRENT(started);
+	started = worker_cpu_us();
 	/* Past the limit a run ends the query with its error. */
 	if (kyber_delta_apply(ev, q->nparams, q->params, visible, &o->rows, &o->edits, &o->touched, &o->freed) &&
 		(q->max_rows <= 0 || o->rows.nrows <= q->max_rows))
 		q->delta->outcome = o;
 	else
 		q->delta->rerun = true;
-	INSTR_TIME_SET_CURRENT(ended);
-	INSTR_TIME_SUBTRACT(ended, started);
-	each = INSTR_TIME_GET_MICROSEC(ended) / list_length(visible);
-	/* It falls at once and rises slowly: a process descheduled mid-change says nothing of the change. */
+	each = (worker_cpu_us() - started) / list_length(visible);
+	/* It falls at once and rises slowly: one change's cost says little of the next's. */
 	q->delta->change_cost = q->delta->change_cost > 0 && each > q->delta->change_cost ? 0.9 * q->delta->change_cost + 0.1 * each : each;
 }
 
@@ -5446,10 +5456,10 @@ take_turn(LiveQuery *q)
 }
 
 /*
- * What a query's run ended in, in a batch's transaction that reads as `snap`: on a failure its subscribers get the reason; else what it read is registered, and each of its subscriptions gets the whole result if it has none yet, else the edits, or only the commits it saw when nothing changed. `elapsed_us` is what the run itself took.
+ * What a query's run ended in, in a batch's transaction that reads as `snap`: on a failure its subscribers get the reason; else what it read is registered, and each of its subscriptions gets the whole result if it has none yet, else the edits, or only the commits it saw when nothing changed. `elapsed_us` is what the run itself took, and `cpu_us` the CPU it used.
  */
 static void
-finish_run(LiveQuery *q, RunTurn turn, LiveResult *result, ErrorData *error, StringInfo readset, TimestampTz run_started, double elapsed_us, Snapshot snap, bool *wrote)
+finish_run(LiveQuery *q, RunTurn turn, LiveResult *result, ErrorData *error, StringInfo readset, TimestampTz run_started, double elapsed_us, double cpu_us, Snapshot snap, bool *wrote)
 {
 	StringInfoData whole;
 	StringInfoData edits;
@@ -5551,7 +5561,7 @@ finish_run(LiveQuery *q, RunTurn turn, LiveResult *result, ErrorData *error, Str
 	}
 	delta_register(q, result);
 	if (q->delta)
-		q->delta->run_cost = elapsed_us;
+		q->delta->run_cost = cpu_us;
 
 	columns = q->result == NULL || !same_columns(q->result, result);
 	initStringInfo(&whole);
@@ -5635,6 +5645,7 @@ run_alone(LiveQuery *q, MemoryContext run, Snapshot *snap, bool *wrote)
 	TimestampTz run_started;
 	instr_time	run_time;
 	instr_time	run_ended;
+	double		cpu_started = worker_cpu_us();
 
 	initStringInfo(&readset);
 	run_started = GetCurrentTimestamp();
@@ -5645,7 +5656,7 @@ run_alone(LiveQuery *q, MemoryContext run, Snapshot *snap, bool *wrote)
 	*snap = batch_snapshot;
 	INSTR_TIME_SET_CURRENT(run_ended);
 	INSTR_TIME_SUBTRACT(run_ended, run_time);
-	finish_run(q, turn, result, error, &readset, run_started, INSTR_TIME_GET_MICROSEC(run_ended), *snap, wrote);
+	finish_run(q, turn, result, error, &readset, run_started, INSTR_TIME_GET_MICROSEC(run_ended), worker_cpu_us() - cpu_started, *snap, wrote);
 }
 
 /*
@@ -5721,6 +5732,7 @@ typedef struct FamilyMember
 	LiveResult *result;
 	StringInfoData readset;
 	double		elapsed_us;
+	double		cpu_us;
 } FamilyMember;
 
 /* What a family's run left to do about the query it stopped at, if any. */
@@ -5836,6 +5848,7 @@ run_family(FamilyMember *members, int n, MemoryContext results, instr_time batch
 				LiveQuery  *q = members[i].q;
 				instr_time	member_started;
 				instr_time	member_ended;
+				double		member_cpu = worker_cpu_us();
 				int			j;
 
 				if (i > 0)
@@ -5904,6 +5917,7 @@ run_family(FamilyMember *members, int n, MemoryContext results, instr_time batch
 				INSTR_TIME_SET_CURRENT(member_ended);
 				INSTR_TIME_SUBTRACT(member_ended, member_started);
 				members[i].elapsed_us = INSTR_TIME_GET_MICROSEC(member_ended);
+				members[i].cpu_us = worker_cpu_us() - member_cpu;
 				done = i + 1;
 			}
 			ExecutorFinish(qd);
@@ -6238,7 +6252,7 @@ run_batch(void)
 			{
 				LiveQuery  *m = members[i].q;
 
-				finish_run(m, take_turn(m), members[i].result, NULL, &members[i].readset, 0, members[i].elapsed_us, snap, &wrote);
+				finish_run(m, take_turn(m), members[i].result, NULL, &members[i].readset, 0, members[i].elapsed_us, members[i].cpu_us, snap, &wrote);
 			}
 			if (done > 0)
 			{
@@ -6250,7 +6264,7 @@ run_batch(void)
 			{
 				LiveQuery  *m = members[done].q;
 
-				finish_run(m, take_turn(m), NULL, error, NULL, stopped_started, (double) (GetCurrentTimestamp() - stopped_started), snap, &wrote);
+				finish_run(m, take_turn(m), NULL, error, NULL, stopped_started, (double) (GetCurrentTimestamp() - stopped_started), 0, snap, &wrote);
 				runs++;
 			}
 			else if (done < n && end == FAMILY_FAILED && members[done].q != q)
