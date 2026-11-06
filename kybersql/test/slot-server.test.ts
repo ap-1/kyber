@@ -441,10 +441,10 @@ describe("the worker's slot, on a server of its own", { skip: skipped, concurren
       rmSync(join(copyDir, "postmaster.pid"), { force: true });
       pg(["start"]);
       admin = client(at("postgres"), { max: 2 });
-      pgOn(copyDir, copyPort, ["start"]);
       const on = (db: string) => `postgres://postgres@127.0.0.1:${copyPort}/${db}`;
       const copy = client(on("postgres"), { max: 1 });
       try {
+        pgOn(copyDir, copyPort, ["start"]);
         assert.deepEqual(await copy.query("select slot_name from pg_replication_slots"), [], "nothing holds the copy's WAL or catalog_xmin");
         assert.equal((await copy.query("select 1 from pg_stat_activity where backend_type = 'kyber worker'")).length, 0, "nothing on disk starts a worker in a copy");
         const there = client(on(name), { max: 2 });
