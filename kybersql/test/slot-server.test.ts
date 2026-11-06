@@ -521,7 +521,7 @@ describe("the worker's slot, on a server of its own", { skip: skipped, concurren
   /**
    * Starts a database's worker with `during` committed while its slot's snapshot builder is in BUILDING_SNAPSHOT, and `straddle` written after that and left open at the consistent point. A slot in the server that already decodes would leave saved snapshots a new one starts from, so none does. Returns its first live query, and the function that commits what was left open.
    */
-  const throughTheWindow = async (name: string, sql: Postgres, during: string[], straddle: string): Promise<{ first: LiveQuery<{ id: number }[]>; commit: () => Promise<void> }> => {
+  const throughTheWindow = async (name: string, sql: Postgres, during: string[], straddle: string): Promise<{ first: LiveQuery<{ id: number }[]>; commit: () => Promise<void>; more: (text: string) => Promise<unknown> }> => {
     // Autovacuum's ANALYZE is a catalog commit, the one thing that ends the builder's use of its snapshot.
     await admin.query("alter system set autovacuum = off");
     await admin.query("select pg_reload_conf()");
@@ -565,7 +565,7 @@ describe("the worker's slot, on a server of its own", { skip: skipped, concurren
     await b.commit();
     const first = await started;
     await first.sync();
-    return { first, commit: () => c.commit() };
+    return { first, commit: () => c.commit(), more: (text) => c.query(text) };
   };
 
   test("a column added while the slot is built is there for every query after, and every write reaches them", { timeout: 90_000 }, async () => {
@@ -588,6 +588,85 @@ describe("the worker's slot, on a server of its own", { skip: skipped, concurren
     assert.deepEqual(star.data[3], { id: 3, a: "and after", b: 4 });
     assert.deepEqual(named.data, [{ id: 3, b: 4 }]);
     for (const live of [star, named, first]) await live.close();
+    await sql.end();
+    await admin.query(`drop database ${name} with (force)`);
+  });
+
+  test("a transaction open at the consistent point has a query on the delta path run, with what it holds of another's, and what follows takes deltas on the catalog as it is", { timeout: 90_000 }, async () => {
+    const { name, sql } = await fresh();
+    await sql.query("create table started (id int primary key)");
+    const { first, commit } = await throughTheWindow(name, sql, ["alter table t add column b int"], "update t set v = 1 where id = 2");
+    const server = async () => JSON.parse(((await sql.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0]!.s) as { reruns: number; deltas: number; delta_queries: number };
+    const text = "select id, v, b from t where id <= 3 order by id";
+    const onPath = (await server()).delta_queries;
+    const live = await sql.watch<{ id: number; v: number; b: number | null }>(text, []);
+    assert.equal((await server()).delta_queries, onPath + 1, "the query takes the path");
+    const fresh_ = () => sql.query<{ id: number; v: number; b: number | null }>(text);
+    const before = await server();
+    // Decoded together or not, the commit that cannot be read truly leaves nothing of the other's for a delta to apply on its own.
+    await Promise.all([sql.query("update t set v = 5 where id = 1"), commit()]);
+    await live.sync();
+    await first.sync();
+    const after = await server();
+    assert.deepEqual(live.data, await fresh_());
+    assert.deepEqual(live.data.map((r) => r.v), [5, 1, 0]);
+    assert.ok(after.reruns - before.reruns >= 2, `the query and the one that reads nothing it wrote: ${after.reruns - before.reruns} reruns`);
+    assert.equal(live.repairs, 0);
+    // No catalog commit since, so the builder hands out the same snapshot, and a replay reads the column through what it mends. A cached plan's first use after the window may cost a run, so it writes until one takes.
+    let took = false;
+    for (let i = 0; i < 5 && !took; i++) {
+      const a = await server();
+      await sql.query(`update t set b = ${10 + i} where id = 3`);
+      await live.sync();
+      const b = await server();
+      took = b.deltas > a.deltas;
+      assert.deepEqual(live.data, await fresh_());
+      assert.equal(live.data[2]!.b, 10 + i);
+    }
+    assert.ok(took, "a change decoded after the consistent point goes down the delta path");
+    assert.equal(live.repairs, 0);
+    for (const l of [live, first]) await l.close();
+    await sql.end();
+    await admin.query(`drop database ${name} with (force)`);
+  });
+
+  test("a transaction open at the consistent point and streamed after it reaches every query at its commit", { timeout: 90_000 }, async () => {
+    const { name, sql } = await fresh();
+    await sql.query("create table started (id int primary key)");
+    await sql.query("create table nk (id int, a text)");
+    await sql.query("create table big (id int, a text)");
+    await sql.query("create table other (id int primary key)");
+    await admin.query("alter system set logical_decoding_work_mem = '64kB'");
+    await admin.query("select pg_reload_conf()");
+    try {
+      const { first, commit, more } = await throughTheWindow(name, sql, ["truncate nk", "insert into nk values (1, 'stays'), (2, 'open at the consistent point')"], "delete from nk where id = 2");
+      const live = await sql.watch<{ id: number }>("select id from nk order by id", []);
+      const elsewhere = await sql.watch<{ id: number }>("select id from other order by id", []);
+      const streamed = async () => Number(((await admin.query<{ n: string }>("select coalesce(sum(stream_txns), 0)::text as n from pg_stat_replication_slots")) as [{ n: string }])[0].n);
+      const had = await streamed();
+      await more("insert into big select g, repeat('x', 200) from generate_series(1, 5000) g");
+      await until("the transaction is streamed", 30_000, async () => (await streamed()) > had);
+      // Only its commit counts: nothing it has written shows yet.
+      await live.sync();
+      assert.deepEqual(live.data.map((r) => r.id), [1, 2]);
+      // Registered after its last block, this one hears of it only through the transaction's record of what it reached.
+      const late = await sql.watch<{ id: number }>("select count(*)::int as id from big", []);
+      assert.deepEqual(late.data, [{ id: 0 }]);
+      const reran = async () => (JSON.parse(((await sql.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0]!.s) as { reruns: number }).reruns;
+      const before = await reran();
+      await commit();
+      for (const l of [live, elsewhere, late]) await l.sync();
+      assert.deepEqual(live.data.map((r) => r.id), [1]);
+      assert.deepEqual(late.data, [{ id: 5000 }]);
+      assert.ok((await reran()) - before >= 4, "each query runs, the one that reads nothing it wrote too");
+      await sql.query("delete from nk where id = 1");
+      await live.sync();
+      assert.deepEqual(live.data, [], "no catalog commit since, and the change still counts");
+      for (const l of [live, elsewhere, late, first]) await l.close();
+    } finally {
+      await admin.query("alter system reset logical_decoding_work_mem");
+      await admin.query("select pg_reload_conf()");
+    }
     await sql.end();
     await admin.query(`drop database ${name} with (force)`);
   });
