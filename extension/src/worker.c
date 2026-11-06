@@ -6442,9 +6442,13 @@ kyber_worker_main(Datum arg)
 		ErrorData  *e = CopyErrorData();
 
 		MemoryContextSwitchTo(old);
-		SpinLockAcquire(&shared->mutex);
-		strlcpy(my_db->failure, e->message ? e->message : "the slot could not be made", sizeof(my_db->failure));
-		SpinLockRelease(&shared->mutex);
+		/* Recovery invalidating the slot while it is made says nothing of the next one: this worker ends, and its clients subscribe again as for any other. */
+		if (!is_recovery_conflict(e))
+		{
+			SpinLockAcquire(&shared->mutex);
+			strlcpy(my_db->failure, e->message ? e->message : "the slot could not be made", sizeof(my_db->failure));
+			SpinLockRelease(&shared->mutex);
+		}
 		PG_RE_THROW();
 	}
 	PG_END_TRY();

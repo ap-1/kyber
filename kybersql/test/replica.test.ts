@@ -1,7 +1,7 @@
 // Topologies, on clusters this file makes and deletes: a primary that never loads kyber with a physical standby that runs it, and a preloaded server to crash. Runs with KYBER_TEST_BIN, a Postgres install's bin directory with kyber installed, and KYBER_TEST_PORT, the first of four free ports.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { appendFileSync, cpSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { appendFileSync, cpSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
@@ -14,7 +14,14 @@ const skip = !bin || !base ? "KYBER_TEST_BIN and KYBER_TEST_PORT name no Postgre
 
 const run = (tool: string, ...args: string[]) => execFileSync(`${bin}/${tool}`, args, { env: { ...process.env, LANG: "en_US.UTF-8" }, stdio: ["ignore", "pipe", "pipe"] }).toString();
 const urlOf = (port: number, db = "postgres") => `postgres://postgres@127.0.0.1:${port}/${db}`;
-const start = (dir: string, port: number) => run("pg_ctl", "-D", dir, "-o", `-p ${port} -k /tmp`, "-l", `${dir}.log`, "-w", "start");
+const start = (dir: string, port: number) => {
+  try {
+    return run("pg_ctl", "-D", dir, "-o", `-p ${port} -k /tmp`, "-l", `${dir}.log`, "-w", "start");
+  } catch (e) {
+    // What stopped it is in its log, which the suite's cleanup deletes.
+    throw new Error(`${dir} did not start: ${readFileSync(`${dir}.log`, "utf8").split("\n").slice(-6).join("\n")}`, { cause: e });
+  }
+};
 const stop = (dir: string, mode = "fast") => run("pg_ctl", "-D", dir, "-m", mode, "-w", "stop");
 const conf = (dir: string, ...lines: string[]) => appendFileSync(join(dir, "postgresql.conf"), lines.join("\n") + "\n");
 const initdb = (dir: string) => {
@@ -284,6 +291,43 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
     await sql.end();
     run("psql", "-h", "/tmp", "-p", String(standbyPort), "-U", "postgres", "-d", "postgres", "-c", "alter system reset hot_standby_feedback", "-c", "alter system reset max_standby_streaming_delay", "-c", "alter system reset kyber.rerun_max_share", "-c", "select pg_reload_conf()");
     await sleep(300);
+  });
+
+  test("recovery invalidating a slot while it is made is no failure: the client hears the worker ended, and subscribes again", { timeout: 120_000 }, async () => {
+    const setting = (statement: string) => run("psql", "-h", "/tmp", "-p", String(standbyPort), "-U", "postgres", "-d", "postgres", "-c", statement, "-c", "select pg_reload_conf()");
+    setting("alter system set hot_standby_feedback = off");
+    setting("alter system set max_standby_streaming_delay = '50ms'");
+    await sleep(300);
+    try {
+      const channel = 7001;
+      let ended = false;
+      // A quiet primary logs what a new slot waits for only every 15 s, so most tries find the slot still being made; one that does not, finishes making it, and goes round again.
+      for (let attempt = 0; attempt < 10 && !ended; attempt++) {
+        const worker = (await server(standby)).worker;
+        if (worker !== 0) {
+          await standby.query("select pg_terminate_backend($1)", [worker]);
+          await until("the worker has gone", async () => (await server(standby)).worker === 0);
+        }
+        await replayed();
+        await until("a worker making a slot", async () => {
+          await standby.query(`select * from kyber.subscribe(${channel}, 'select 1')`).catch(() => {});
+          return (await server(standby)).worker !== 0;
+        });
+        for (let i = 0; i < 100 && !ended; i++) {
+          await primary.query(`create table churn_making_${i} (a int)`);
+          await primary.query(`drop table churn_making_${i}`);
+          await primary.query("vacuum pg_class, pg_attribute, pg_type");
+          ended = (await server(standby)).worker === 0;
+        }
+      }
+      assert.ok(ended, "recovery ended a worker");
+      const rows = await standby.query<{ body: string }>(`select body from kyber.next(${channel}, 0, 0, 0)`);
+      assert.deepEqual(rows.map((r) => Object.keys(JSON.parse(r.body) as object)), [["epoch"]], "told to subscribe again, not told it failed");
+    } finally {
+      setting("alter system reset hot_standby_feedback");
+      setting("alter system reset max_standby_streaming_delay");
+      await sleep(300);
+    }
   });
 
   test("a standby restart reaches the driver as subscribing again, not an error", { timeout: 120_000 }, async () => {
