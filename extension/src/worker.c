@@ -5252,7 +5252,14 @@ delta_register(LiveQuery *q, LiveResult *result)
 		else
 			on = false;
 	}
-	on = on && kyber_decoder_delta(dctx, q->id, kyber_delta_relid(q->kept->delta));
+	if (on)
+	{
+		const AttrNumber *keyatts;
+		const Oid  *keytypes;
+		int			nkeys = kyber_delta_key(q->kept->delta, &keyatts, &keytypes);
+
+		on = kyber_decoder_delta(dctx, q->id, kyber_delta_relid(q->kept->delta), nkeys, keyatts, keytypes);
+	}
 	if (!on)
 	{
 		result->keys = NULL;

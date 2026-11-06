@@ -84,7 +84,7 @@ extern void kyber_decoder_set(struct LogicalDecodingContext *ctx, int64 id, cons
 extern void kyber_decoder_drop(struct LogicalDecodingContext *ctx, int64 id);
 extern uint64 kyber_decoder_checks(struct LogicalDecodingContext *ctx);
 extern Size kyber_decoder_bytes(struct LogicalDecodingContext *ctx, int64 id);
-extern bool kyber_decoder_delta(struct LogicalDecodingContext *ctx, int64 id, Oid relid);
+extern bool kyber_decoder_delta(struct LogicalDecodingContext *ctx, int64 id, Oid relid, int nkeys, const AttrNumber *keyatts, const Oid *keytypes);
 extern const char *kyber_decoder_sole_key(struct LogicalDecodingContext *ctx, int64 id);
 extern void kyber_decoder_drop_key(struct LogicalDecodingContext *ctx, int64 id, const char *key);
 extern void kyber_decoder_forget_text(struct LogicalDecodingContext *ctx, int64 id);
@@ -186,6 +186,7 @@ extern Oid kyber_delta_relid(DeltaPlan *plan);
 extern bool kyber_delta_desc_ok(DeltaPlan *plan, TupleDesc desc);
 extern uint64 kyber_delta_gen(DeltaPlan *plan);
 extern bool kyber_delta_hidden_key(DeltaPlan *plan);
+extern int kyber_delta_key(DeltaPlan *plan, const AttrNumber **atts, const Oid **types);
 extern bool kyber_delta_seed_row(DeltaPlan *plan, TupleTableSlot *slot, char **key, Datum *sort, bool *sortnull);
 extern int kyber_delta_nsort(DeltaPlan *plan);
 extern Size kyber_delta_bytes(DeltaPlan *plan);

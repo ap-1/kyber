@@ -175,6 +175,32 @@ describe("the delta path", { skip }, () => {
     }
   });
 
+  test("a key of several columns, its index's order not theirs: a row whose key is hidden, shown, or named by another index", async () => {
+    await sql.query("create table delta_rev (a int, b int, email text unique, owner int, v text, primary key (b, a)) with (autovacuum_enabled = false)");
+    await sql.query("create index on delta_rev (owner)");
+    await sql.query("insert into delta_rev select g, g + 1000, 'e' || g, g % 40, 'v' || g from generate_series(1, 5000) g");
+    await sql.query("analyze delta_rev");
+    const hidden = "select v from delta_rev where b = 1007 and a = 7";
+    const live = await sql.watch<{ v: string }>(hidden);
+    await same(live, hidden, [], () => sql.query("update delta_rev set v = 'changed' where a = 7"), delta, "changed");
+    await same(live, hidden, [], () => sql.query("delete from delta_rev where a = 7"), delta, "gone");
+    assert.equal(live.data.length, 0);
+    await same(live, hidden, [], () => sql.query("insert into delta_rev (a, b, email, owner, v) values (7, 1007, 'e7', 7, 'back')"), delta, "back");
+    await same(live, hidden, [], () => sql.query("update delta_rev set a = 8000 where a = 7"), delta, "a new key");
+    assert.equal(live.data.length, 0);
+    await live.close();
+    const named = "select v from delta_rev where email = 'e8'";
+    const other = await sql.watch<{ v: string }>(named);
+    await same(other, named, [], () => sql.query("delete from delta_rev where a = 8"), delta, "gone, found by the key its read set says");
+    assert.equal(other.data.length, 0);
+    await other.close();
+    const shown = "select a, b, v from delta_rev where owner = 11 order by b, a";
+    const list = await sql.watch<{ a: number }>(shown, [], { key: (r) => r.a });
+    await same(list, shown, [], () => sql.query("update delta_rev set owner = 12 where a = 11"), delta, "out of the range");
+    await same(list, shown, [], () => sql.query("update delta_rev set v = 'still out' where a = 11"), { reruns: 0, deltas: 0 }, "its key left the read set");
+    await list.close();
+  });
+
   test("a row moves out of the filter, into it, and to another place in the order", async () => {
     const t = await table();
     const text = `select id, title, n from ${t} where owner = $1 and n >= 0 order by n desc, id`;

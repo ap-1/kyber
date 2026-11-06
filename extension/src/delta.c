@@ -562,9 +562,18 @@ classify(DeltaPlan *p, Query *q, RangeTblEntry *rte, Relation rel)
 	index = index_open(identity, AccessShareLock);
 	p->nkeys = index->rd_index->indnkeyatts;
 	total = order_is_total(p, index);
+	/* A row's key is its columns in the order of their numbers, whatever the index's: as the observer writes the keys a read set holds, which a hidden key is seeded from and every change is matched against. */
 	for (i = 0; i < p->nkeys; i++)
 	{
-		p->keyatts[i] = index->rd_index->indkey.values[i];
+		AttrNumber	att = index->rd_index->indkey.values[i];
+		int			at = i;
+
+		for (; at > 0 && p->keyatts[at - 1] > att; at--)
+			p->keyatts[at] = p->keyatts[at - 1];
+		p->keyatts[at] = att;
+	}
+	for (i = 0; i < p->nkeys; i++)
+	{
 		p->keycols[i] = target_of(p, p->keyatts[i]);
 		p->keytypes[i] = TupleDescAttr(RelationGetDescr(rel), p->keyatts[i] - 1)->atttypid;
 	}
@@ -684,6 +693,15 @@ bool
 kyber_delta_hidden_key(DeltaPlan *plan)
 {
 	return plan->hidden_key;
+}
+
+/* The columns of a row's key, by number, and their types. */
+int
+kyber_delta_key(DeltaPlan *plan, const AttrNumber **atts, const Oid **types)
+{
+	*atts = plan->keyatts;
+	*types = plan->keytypes;
+	return plan->nkeys;
 }
 
 /* Whether a decoded tuple has the shape of the table this plan was made for. */
