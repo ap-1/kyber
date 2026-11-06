@@ -801,6 +801,8 @@ export const faults: {
   nudged?: (() => void) | undefined;
   /** Awaited before the listener's each kyber.next: a client that stops reading. */
   listen?: (() => Promise<void>) | undefined;
+  /** Called with the channel of each subscription this client makes. */
+  channel?: ((channel: string) => void) | undefined;
 } = {};
 
 /**
@@ -835,6 +837,8 @@ class Server {
   #makingUntil: number | undefined;
   /** Whether the worker of this epoch has answered: from then on its slot is ready. */
   #heard = false;
+  /** The lost lease this client last heard of. */
+  #told = 0;
 
   constructor(
     link: Link,
@@ -868,7 +872,11 @@ class Server {
       const rows = r.rows as [string, string, string][];
       await this.#apply(rows, h);
       const last = rows[rows.length - 1];
-      return last !== undefined && last[1] === "-1" && parseLsn((JSON.parse(last[2]) as { processed: string }).processed) >= target;
+      if (last === undefined || last[1] !== "-1") return false;
+      const { processed, told } = JSON.parse(last[2]) as { processed: string; told: number };
+      // Another of this client's reads was told its subscriptions were dropped, and that reply has not come, or was lost: the position says nothing of a result this client no longer has.
+      if (this.#expired(told)) return false;
+      return parseLsn(processed) >= target;
     } catch (e) {
       // Recovery cancelled the wait, or the server restarted: the caller looks again, within its own deadline.
       if (!retriable(e)) throw e;
@@ -964,6 +972,7 @@ class Server {
 
   async #subscribe(sub: Subscription<any>): Promise<void> {
     this.#stopped = false;
+    faults.channel?.(this.channel);
     void this.#nudgePrimary();
     try {
       // The worker runs under a session's settings: this client's, and its zone, as the server reports it, so that their text is what a query here returns.
@@ -1010,6 +1019,7 @@ class Server {
     if (epoch === this.#epoch) return;
     const again = this.#epoch !== "0" ? [...this.#ids.keys()] : [];
     this.#epoch = epoch;
+    this.#told = 0;
     this.#heard = false;
     this.#after = "0";
     this.#byId.clear();
@@ -1020,6 +1030,14 @@ class Server {
     }
   }
 
+  /** Whether this says of a lost lease this client had not heard of: it then makes its subscriptions again, once for each. */
+  #expired(told: number): boolean {
+    if (told <= this.#told) return false;
+    this.#told = told;
+    void this.#renew();
+    return true;
+  }
+
   /**
    * This client's channel had lost its lease: it was silent for longer than a lease lasts (a
    * process paused, a starved event loop) or fell behind by more than a channel may hold, and the
@@ -1028,6 +1046,8 @@ class Server {
    * that was lost, so those are waited for first, and made again with the rest.
    */
   async #renew(): Promise<void> {
+    // At once, for a sync() that reads this as it returns.
+    for (const sub of this.#ids.keys()) sub.resync = true;
     await Promise.allSettled([...this.#making]);
     const held = [...this.#ids];
     this.#byId.clear();
@@ -1081,7 +1101,7 @@ class Server {
     if (BigInt(seq) > BigInt(this.#after)) this.#after = seq;
     if (id === "0") {
       if (body.expired === true) {
-        void this.#renew();
+        this.#expired(body.told as number);
         return;
       }
       if (body.waiting) return this.#waiting(body.waiting as LiveWait);

@@ -90,7 +90,7 @@ describe("delivery in shared memory", { skip }, () => {
     assert.ok(highest <= 17 * 1024 * 1024, `never much past a channel's budget: ${highest}`);
     assert.ok(state.undelivered_bytes < 1024 * 1024, `its memory came back: ${state.undelivered_bytes}`);
 
-    assert.deepEqual((await next(stalled, "0", 10, epoch)).map((r) => [r.sub, JSON.parse(r.body)]), [["0", { expired: true, epoch }]]);
+    assert.deepEqual((await next(stalled, "0", 10, epoch)).map((r) => [r.sub, { ...JSON.parse(r.body), told: undefined }]), [["0", { expired: true, told: undefined, epoch }]]);
     assert.deepEqual(await next(stalled, "0", 10, epoch), [], "told once");
     while ((await server()).queries > 1 && Date.now() < deadline) await sleep(50);
     assert.equal((await server()).queries, 1, "its subscription is gone");
@@ -123,6 +123,36 @@ describe("delivery in shared memory", { skip }, () => {
     assert.equal(live.data[0]!.body, fresh.body);
     const batches = reader.drain();
     assert.ok(batches.some((b) => b.resynced), "delivered as a resync");
+    assert.equal(live.repairs, 0, "nothing was wrong with the stream");
+    await live.close();
+  });
+
+  test("a sync() that reads a position before it hears its channel was evicted waits for the result made again", { timeout: 300_000 }, async () => {
+    let channel = "";
+    faults.channel = (c) => void (channel = c);
+    const live = await sql.watch<{ id: number; body: string }>("select id, body from things where id = 4", []);
+    faults.channel = undefined;
+    const before = await server();
+    let resume!: () => void;
+    const paused = new Promise<void>((r) => (resume = r));
+    faults.listen = () => paused;
+    try {
+      const deadline = Date.now() + 240_000;
+      for (let i = 0; (await server()).evictions === before.evictions; i++) {
+        assert.ok(Date.now() < deadline, "the channel that stopped reading lost its lease");
+        await rewrite(4, i);
+        await sleep(i % 200 === 199 ? 500 : 0);
+      }
+      // Another of the client's reads takes the notice: its reply is still on its way when the position's comes, or never comes.
+      const reply = await sql.query<{ body: string }>("select body from kyber.next($1::bigint, 0, 0, $2::bigint)", [channel, String((await server()).epoch)]);
+      assert.equal(JSON.parse(reply[0]!.body).expired, true);
+    } finally {
+      faults.listen = undefined;
+      resume();
+    }
+    await live.sync({ timeout: 30_000 });
+    const [fresh] = (await sql.query<{ id: number; body: string }>("select id, body from things where id = 4")) as [{ id: number; body: string }];
+    assert.equal(live.data[0]!.body, fresh.body);
     assert.equal(live.repairs, 0, "nothing was wrong with the stream");
     await live.close();
   });

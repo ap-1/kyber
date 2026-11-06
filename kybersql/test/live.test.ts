@@ -636,7 +636,7 @@ describe("one rerun per shared query", { skip }, () => {
     // A channel no client has called on stands for one whose lease lapsed: the worker drops what was on it.
     const lapsed = "4242424242424";
     const next = () => sql.query<{ sub: string; body: string }>("select sub::text, body from kyber.next($1, 7, 10, $2)", [lapsed, String(epoch)]);
-    assert.deepEqual((await next()).map((r) => [r.sub, JSON.parse(r.body)]), [["0", { expired: true, epoch }]]);
+    assert.deepEqual((await next()).map((r) => [r.sub, { ...JSON.parse(r.body), told: undefined }]), [["0", { expired: true, epoch, told: undefined }]]);
     assert.deepEqual(await next(), [], "the lease is renewed by the first call, so a second is not told again");
     await live.close();
   });

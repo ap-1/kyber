@@ -38,8 +38,8 @@
  * row's hash is FNV-1a 64 over its values in order, each as its length in four bytes,
  * little-endian, and its text's UTF-8 bytes, a NULL as the length 0xFFFFFFFF alone. A client that
  * sees a gap in `n`, or rebuilds a result whose digest is not this one, subscribes again. Given `until_lsn`, kyber.next also returns when the worker gets that far, and ends with a
- * row for sub -1, `{"processed": lsn}`: every result of every commit before that position is in
- * the rows before it. A client that misses the epoch (the worker restarted) subscribes again: every
+ * row for sub -1, `{"processed": lsn, "told": n}`: every result of every commit before that position is in
+ * the rows before it, for a client that has heard of the lost lease `n` (kyber_channel_told, which `{"expired": true}` names too). A client that misses the epoch (the worker restarted) subscribes again: every
  * subscription lives in the worker's memory. While the worker waits to make its slot (a first
  * subscription in a database, with a transaction open anywhere in the server), kyber.next and
  * kyber.server say so: at the end of a wait with nothing to read, a row for sub 0,
@@ -1185,10 +1185,10 @@ kyber_next(PG_FUNCTION_ARGS)
 		{
 			Datum		values[3];
 			bool		nulls[3] = {false, false, false};
-			char		body[80];
+			char		body[96];
 
 			ConditionVariableCancelSleep();
-			snprintf(body, sizeof(body), "{\"expired\":true,\"epoch\":" UINT64_FORMAT "}", current);
+			snprintf(body, sizeof(body), "{\"expired\":true,\"epoch\":" UINT64_FORMAT ",\"told\":" UINT64_FORMAT "}", current, kyber_channel_told(channel, role));
 			values[0] = Int64GetDatum(0);
 			values[1] = Int64GetDatum(0);
 			values[2] = CStringGetTextDatum(body);
@@ -1244,12 +1244,12 @@ kyber_next(PG_FUNCTION_ARGS)
 	{
 		Datum		values[3];
 		bool		nulls[3] = {false, false, false};
-		char		body[64];
+		char		body[96];
 
 		/* Short of the catalog's messages, it says nothing yet of the position asked for. */
 		if (!caught_up && processed >= until)
 			processed = until - 1;
-		snprintf(body, sizeof(body), "{\"processed\":\"%X/%X\"}", LSN_FORMAT_ARGS(processed));
+		snprintf(body, sizeof(body), "{\"processed\":\"%X/%X\",\"told\":" UINT64_FORMAT "}", LSN_FORMAT_ARGS(processed), kyber_channel_told(channel, role));
 		values[0] = Int64GetDatum(last);
 		values[1] = Int64GetDatum(-1);
 		values[2] = CStringGetTextDatum(body);

@@ -124,6 +124,7 @@ extern void kyber_request_free(dsa_pointer p, Size size);
 extern void *kyber_delivery_address(dsa_pointer p);
 extern void kyber_delivery_stats(uint64 *bytes, uint64 *request_bytes, uint64 *evictions);
 extern KyberChannel *kyber_channel_touch(int64 channel, int64 after, Oid owner, bool reading, bool *tell);
+extern uint64 kyber_channel_told(int64 channel, Oid owner);
 extern ConditionVariable *kyber_channel_cv(KyberChannel *c);
 extern int kyber_channel_read(KyberChannel *c, int64 channel, Oid owner, int64 after, int limit, Tuplestorestate *store, TupleDesc desc, int64 *last, bool *more);
 extern uint64 kyber_channel_lease(int64 channel, Oid owner);

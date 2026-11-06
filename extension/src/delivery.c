@@ -96,6 +96,7 @@ struct KyberChannel
 	ConditionVariable cv;		/* bodies arrived, or the lease was lost */
 	uint64		lease;
 	bool		tell;			/* its subscriptions were dropped and its client does not know yet */
+	uint64		told;			/* the lease it was last told of having lost; 0 for never */
 	bool		waiting;		/* the worker holds a first result for room here: an acknowledgement wakes it */
 	bool		wake;			/* the worker's own: on its list of channels to wake */
 	TimestampTz seen;
@@ -715,6 +716,7 @@ kyber_channel_touch(int64 channel, int64 after, Oid owner, bool reading, bool *t
 			table->buckets[bucket] = (int32) (c - table->channels);
 			c->lease = pg_atomic_fetch_add_u64(&delivery->next_lease, 1);
 			c->tell = reading;
+			c->told = 0;
 			c->waiting = false;
 			c->wake = false;
 			c->head = c->tail = InvalidDsaPointer;
@@ -730,6 +732,8 @@ kyber_channel_touch(int64 channel, int64 after, Oid owner, bool reading, bool *t
 	if (reading)
 	{
 		*tell = c->tell;
+		if (c->tell)
+			c->told = c->lease;
 		c->tell = false;
 		while (DsaPointerIsValid(c->head))
 		{
@@ -822,6 +826,29 @@ kyber_channel_read(KyberChannel *c, int64 channel, Oid owner, int64 after, int l
 	}
 	pfree(rows);
 	return n;
+}
+
+/*
+ * The lease this channel was last told of having lost; 0 for never. A client reads with several connections, so one read's reply saying it lost its subscriptions can come after another's saying a position has passed: the second says this too, so that the client does not take the position for its result. Numbers only rise, so a channel that lost its slot and came back says so as well.
+ */
+uint64
+kyber_channel_told(int64 channel, Oid owner)
+{
+	ChannelKey	key;
+	KyberChannel *c;
+	uint64		told = 0;
+
+	make_key(&key, channel, owner);
+	LWLockAcquire(&table->channels_lock, LW_SHARED);
+	c = lookup(&key);
+	if (c != NULL)
+	{
+		LWLockAcquire(&c->lock, LW_SHARED);
+		told = c->told;
+		LWLockRelease(&c->lock);
+	}
+	LWLockRelease(&table->channels_lock);
+	return told;
 }
 
 /* A channel's lease number as the worker takes in a subscription; 0 for none. */
