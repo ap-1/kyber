@@ -6828,9 +6828,13 @@ kyber_worker_main(Datum arg)
 		ErrorData  *e = CopyErrorData();
 
 		MemoryContextSwitchTo(old);
-		SpinLockAcquire(&shared->mutex);
-		strlcpy(my_db->failure, e->message ? e->message : "the slot could not be made", sizeof(my_db->failure));
-		SpinLockRelease(&shared->mutex);
+		/* A recovery conflict passes with the replay that caused it: clients see the worker gone, and the next one starts it again. Anything else stops the next worker too, so they are told. */
+		if (!(RecoveryInProgress() && e->sqlerrcode == ERRCODE_T_R_SERIALIZATION_FAILURE))
+		{
+			SpinLockAcquire(&shared->mutex);
+			strlcpy(my_db->failure, e->message ? e->message : "the slot could not be made", sizeof(my_db->failure));
+			SpinLockRelease(&shared->mutex);
+		}
 		PG_RE_THROW();
 	}
 	PG_END_TRY();
