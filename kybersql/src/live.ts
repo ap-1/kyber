@@ -242,6 +242,10 @@ class LiveHandle<T> implements LiveQuery<T> {
   #settle: { resolve(q: LiveQuery<T>): void; reject(e: unknown): void } | undefined;
   /** Takes its listener off the options' signal, which may outlive it, holding it and its rows. */
   #unlisten: (() => void) | undefined;
+  /** What arrived after the first result and before the handle was out, in order. */
+  #held: (() => void)[] | undefined;
+  /** Settles once what was held has been delivered. */
+  #out: Promise<void> | undefined;
   /** Settles once the first result is in, or the live query failed or closed before it. */
   readonly ready: Promise<LiveQuery<T>>;
 
@@ -295,12 +299,14 @@ class LiveHandle<T> implements LiveQuery<T> {
   }
 
   sync(options: SyncOptions = {}): Promise<void> {
+    if (this.#out) return this.#out.then(() => this.sync(options));
     if (this.#error !== undefined) return Promise.reject(this.#error);
     if (this.#closed) return Promise.reject(new LiveError("The live query is closed"));
     return this.#manager.sync(this.#sub, options.timeout ?? SYNC_TIMEOUT_MS);
   }
 
   awaitTxId(txid: string | bigint, options: SyncOptions = {}): Promise<void> {
+    if (this.#out) return this.#out.then(() => this.awaitTxId(txid, options));
     if (this.#error !== undefined) return Promise.reject(this.#error);
     if (this.#closed) return Promise.reject(new LiveError("The live query is closed"));
     return this.#manager.awaitTxId(this.#sub, String(txid), options.timeout ?? SYNC_TIMEOUT_MS);
@@ -354,12 +360,27 @@ class LiveHandle<T> implements LiveQuery<T> {
     }
     this.#initial = deepFreeze(value);
     this.#data = changeable(again());
+    // `await watch()` goes on in a microtask of this turn, and everything after the first result waits for the next turn: the changes come after the handle, which a handler may use.
+    this.#held = [];
+    this.#out = new Promise((resolve) =>
+      setImmediate(() => {
+        const held = this.#held!;
+        this.#held = undefined;
+        this.#out = undefined;
+        for (const f of held) if (!this.#closed) f();
+        resolve();
+      }),
+    );
     this.#settle?.resolve(this);
     this.#settle = undefined;
   }
 
   /** Called by the subscription with each delivery of changes. */
   deliver(batch: LiveBatch<T>): void {
+    if (this.#held) {
+      this.#held.push(() => this.deliver(batch));
+      return;
+    }
     this.#apply(batch);
     for (const c of this.#consumers) {
       if (c.mode === "batches") c.queue.push(batch);
@@ -400,6 +421,10 @@ class LiveHandle<T> implements LiveQuery<T> {
 
   /** Called by the subscription when it fails: `watch()` rejects if it had not resolved, and every reader's next step throws. */
   fail(e: unknown): void {
+    if (this.#held) {
+      this.#held.push(() => this.fail(e));
+      return;
+    }
     this.#error = e;
     this.#unlisten?.();
     this.#settle?.reject(e);
@@ -989,6 +1014,7 @@ class Server {
     while (!this.#stopped) {
       try {
         await faults.listen?.();
+        if (this.#stopped) break;
         // A client of one connection, which postgres.js opens again after one is lost.
         const conn = (this.#conn ??= this.#link.open({ application_name: "kybersql live" }));
         const r = await execute(conn, this.#link.text, "select seq::text, sub::text, body from kyber.next($1, $2, $3, $4)", [this.channel, this.#after, "5000", this.#epoch]);
