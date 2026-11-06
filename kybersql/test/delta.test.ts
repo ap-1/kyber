@@ -570,6 +570,33 @@ describe("the delta path", { skip }, () => {
     await Promise.all(lives.map((l) => l.close()));
   });
 
+  test("a setting a reload changes, which the classification had folded, classifies it anew", async () => {
+    const t = await table();
+    await sql.query(`update ${t} set title = 'x' where owner = 35`);
+    const text = `select id, title from ${t} where owner = 35 and title = any('{a,NULL}'::text[]) order by id`;
+    const live = await sql.watch<{ id: number; title: string }>(text, [], { key: (r) => r.id });
+    await same(live, text, [], () => sql.query(`update ${t} set title = 'a' where id = 35`), delta, "before");
+    const fresh = new Postgres(db, { max: 1 });
+    try {
+      await admin.query("alter system set array_nulls = off");
+      await admin.query("select pg_reload_conf()");
+      // The sweep a reload causes is a run: it has happened once the worker has gotten past a position after it.
+      const a = await server();
+      const deadline = Date.now() + 5000;
+      while ((await server()).reruns === a.reruns && Date.now() < deadline) await sleep(20);
+      await live.sync();
+      await costs(live, () => sql.query(`update ${t} set title = 'NULL' where id = 75`), delta, "after, by the new classification");
+      // A connection of after the reload parses the literal as the worker now does.
+      assert.deepEqual(live.data.map((r) => r.id), [35, 75], "'NULL' is an element now");
+      assert.deepEqual(live.data, await fresh.query(text));
+    } finally {
+      await admin.query("alter system reset array_nulls");
+      await admin.query("select pg_reload_conf()");
+      await fresh.end();
+    }
+    await live.close();
+  });
+
   test("TRUNCATE, and kyber.max_result_rows, go through a rerun", async () => {
     const t = await table();
     const text = `select id from ${t} where owner = 19 order by id`;

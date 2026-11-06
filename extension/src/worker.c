@@ -6674,8 +6674,9 @@ kyber_worker_main(Datum arg)
 #ifdef KYBER_FAULTS
 			kyber_delta_faults_left = kyber_delta_faults;
 #endif
-			/* A reload can change a setting a result reads (search_path, a default the subscriber did not set): every query runs again, as after a catalog change. */
+			/* A reload can change a setting a result reads (search_path, a default the subscriber did not set): every query runs again, as after a catalog change. A setting the parser folds is in the delta path's classification too, so it is made again. */
 			catalog_changed = true;
+			invalidations++;
 		}
 		/* Turned off, it ends; its clients learn of it by the epoch, and from kyber.subscribe's refusal when they subscribe again. */
 		if (!kyber_worker_enabled)
