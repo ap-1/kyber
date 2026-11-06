@@ -5,7 +5,7 @@
 #
 #   extension/test/hunt/hunt.sh <version> <work directory> <free port> [results directory]
 #
-# HUNT_SOAK_SECONDS (300), HUNT_FUZZ_SEEDS (20) and HUNT_FUZZ_ROUNDS (10) set how long it runs. Exits nonzero on any finding.
+# HUNT_SOAK_SECONDS (300), HUNT_LEAK_ROUNDS (12), HUNT_FUZZ_SEEDS (20) and HUNT_FUZZ_ROUNDS (10) set how long it runs. Exits nonzero on any finding.
 set -uo pipefail
 version="${1:?a Postgres version, as 18.6}"
 work="${2:?a work directory}"
@@ -50,6 +50,7 @@ check corpus nub_ "$here/corpus.ts" "${corpus[@]}" --out "$results/corpus"
 check corpus-untemp nub_ "$here/corpus.ts" "${corpus[@]}" --untemp --out "$results/corpus-untemp"
 check hostile nub_ "$here/hostile.ts" --bin "$bin" --port "$port" --log "$log" --out "$results/hostile.md"
 check soak env SOAK_PG="$url" SOAK_SECONDS="${HUNT_SOAK_SECONDS:-300}" KYBERSQL="$root/kybersql/src/index.ts" env -u NODE_COMPAT nub "$here/soak.ts"
+check leak env KYBERSQL="$root/kybersql/src/index.ts" LEAK_PG="$url" LEAK_LOG="$log" env -u NODE_COMPAT nub "$here/leak.ts" --rounds "${HUNT_LEAK_ROUNDS:-12}" --warmup 3 --sanitized --out "$results/leak.json"
 check fuzz nub_ "$here/fuzz.ts" --url "$url" --seed 1 --seeds "${HUNT_FUZZ_SEEDS:-20}" --rounds "${HUNT_FUZZ_ROUNDS:-10}" --ddl --log "$log" --out "$results/fuzz"
 check fuzz-chaos nub_ "$here/fuzz.ts" --url "$url" --seed 1000 --seeds "${HUNT_FUZZ_SEEDS:-20}" --rounds "${HUNT_FUZZ_ROUNDS:-10}" --chaos --log "$log" --out "$results/fuzz-chaos"
 
