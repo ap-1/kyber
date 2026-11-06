@@ -568,14 +568,40 @@ ensure_worker(void)
 		snprintf(w.bgw_function_name, BGW_MAXLEN, "kyber_worker_main");
 		w.bgw_main_arg = ObjectIdGetDatum(MyDatabaseId);
 		w.bgw_notify_pid = MyProcPid;
-		if (!RegisterDynamicBackgroundWorker(&w, &handle) || WaitForBackgroundWorkerStartup(handle, &pid) != BGWH_STARTED)
 		{
-			SpinLockAcquire(&shared->mutex);
-			db->starting = false;
-			SpinLockRelease(&shared->mutex);
-			ereport(ERROR,
-					(errmsg("could not start kyber's worker"),
-					 errhint("Raise max_worker_processes: each database with live queries runs one worker.")));
+			BgwHandleStatus status = BGWH_STOPPED;
+
+			if (RegisterDynamicBackgroundWorker(&w, &handle))
+			{
+				/*
+				 * Cancelled here, this backend is the one that would learn the worker never started
+				 * (the postmaster could not fork it), and the slot would stay marked as starting, with
+				 * every later subscriber waiting on it. So the worker goes too, and the next subscriber
+				 * starts another.
+				 */
+				PG_TRY();
+				{
+					status = WaitForBackgroundWorkerStartup(handle, &pid);
+				}
+				PG_CATCH();
+				{
+					TerminateBackgroundWorker(handle);
+					SpinLockAcquire(&shared->mutex);
+					db->starting = false;
+					SpinLockRelease(&shared->mutex);
+					PG_RE_THROW();
+				}
+				PG_END_TRY();
+			}
+			if (status != BGWH_STARTED)
+			{
+				SpinLockAcquire(&shared->mutex);
+				db->starting = false;
+				SpinLockRelease(&shared->mutex);
+				ereport(ERROR,
+						(errmsg("could not start kyber's worker"),
+						 errhint("Raise max_worker_processes: each database with live queries runs one worker.")));
+			}
 		}
 	}
 	/* Ready once it has said so, by its pid. */
@@ -1385,6 +1411,7 @@ Datum
 kyber_server(PG_FUNCTION_ARGS)
 {
 	KyberDb    *db;
+	KyberDb		copy;
 	StringInfoData s;
 	SlotState	slot;
 	TimestampTz slot_since;
@@ -1401,20 +1428,24 @@ kyber_server(PG_FUNCTION_ARGS)
 	db = find_db(MyDatabaseId, NULL);
 	kyber_delivery_stats(&bytes, &request_bytes, &evictions);
 	strcpy(coarse, "[]");
+	/* Copied under the lock and written out after it: an allocation that fails under a spinlock would leave it held. */
+	memset(&copy, 0, sizeof(copy));
 	SpinLockAcquire(&shared->mutex);
-	slot = db && db->pid != 0 ? db->slot : SLOT_NONE;
-	slot_since = db ? db->slot_since : 0;
-	worker_pid = db ? db->pid : 0;
 	if (db)
-		memcpy(coarse, db->coarse, COARSE_REPORT_SIZE);
+		copy = *db;
+	SpinLockRelease(&shared->mutex);
+	slot = db && copy.pid != 0 ? copy.slot : SLOT_NONE;
+	slot_since = copy.slot_since;
+	worker_pid = copy.pid;
+	if (db)
+		memcpy(coarse, copy.coarse, COARSE_REPORT_SIZE);
 	appendStringInfo(&s, "{\"preloaded\":true,\"enabled\":%s,\"standby\":%s,\"worker\":%d,\"epoch\":" UINT64_FORMAT ",\"queries\":%d,\"subscriptions\":%d,\"reruns\":" UINT64_FORMAT ",\"families\":" UINT64_FORMAT ",\"family_queries\":" UINT64_FORMAT ",\"plans\":%d,\"deltas\":" UINT64_FORMAT ",\"delta_queries\":%d,\"delta_breaks\":" UINT64_FORMAT ",\"delta_checks\":" UINT64_FORMAT ",\"delta_mismatches\":" UINT64_FORMAT ",\"delta_revalidations\":" UINT64_FORMAT ",\"checks\":" UINT64_FORMAT ",\"coarse\":%d,\"memory\":" UINT64_FORMAT ",\"max_memory\":" UINT64_FORMAT ",\"decoding\":" UINT64_FORMAT ",\"processed\":\"%X/%X\",\"undelivered_bytes\":" UINT64_FORMAT ",\"request_bytes\":" UINT64_FORMAT ",\"evictions\":" UINT64_FORMAT ",\"conflicts\":" UINT64_FORMAT,
 					 kyber_worker_enabled ? "true" : "false", RecoveryInProgress() ? "true" : "false",
-					 db ? (int) db->pid : 0, db ? db->epoch : 0, db ? db->nqueries : 0, db ? db->nsubs : 0, db ? db->reruns : 0, db ? db->families : 0, db ? db->family_queries : 0, db ? db->nplans : 0,
-					 db ? db->deltas : 0, db ? db->ndelta : 0, db ? db->delta_breaks : 0, db ? db->delta_checks : 0, db ? db->delta_mismatches : 0, db ? db->delta_revalidations : 0,
-					 db ? db->checks : 0, db ? db->ncoarse : 0,
-					 db ? db->memory : 0, db ? db->max_memory : 0, db ? db->decoding : 0,
-					 LSN_FORMAT_ARGS(db ? db->processed : InvalidXLogRecPtr), bytes, request_bytes, evictions, db ? db->conflicts : 0);
-	SpinLockRelease(&shared->mutex);
+					 (int) copy.pid, copy.epoch, copy.nqueries, copy.nsubs, copy.reruns, copy.families, copy.family_queries, copy.nplans,
+					 copy.deltas, copy.ndelta, copy.delta_breaks, copy.delta_checks, copy.delta_mismatches, copy.delta_revalidations,
+					 copy.checks, copy.ncoarse,
+					 copy.memory, copy.max_memory, copy.decoding,
+					 LSN_FORMAT_ARGS(copy.processed), bytes, request_bytes, evictions, copy.conflicts);
 	if (slot == SLOT_MAKING || slot == SLOT_ENABLING)
 	{
 		appendStringInfoString(&s, ",\"waiting\":");
@@ -4514,7 +4545,7 @@ typedef struct SharedBody
 static void
 release_body(SharedBody *shared)
 {
-	kyber_text_release(shared->text, shared->len);
+	kyber_text_let_go(shared->text, shared->len);
 	shared->text = InvalidDsaPointer;
 }
 
@@ -6525,6 +6556,8 @@ worker_exit(int code, Datum arg)
 		if (!kept && SearchNamedReplicationSlot(my_slot_name, true) != NULL)
 			ReplicationSlotDrop(my_slot_name, true);
 	}
+	/* A body's text it was in the midst of queuing, which nothing else knows of. */
+	kyber_texts_let_go_all();
 	/* What it queued goes while its pid still says it is running: a client could otherwise start the next worker first, whose first results this would wipe. */
 	SpinLockAcquire(&shared->mutex);
 	mine = db->pid == MyProcPid;

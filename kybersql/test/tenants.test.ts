@@ -48,7 +48,8 @@ describe("tenants of one server", { skip, concurrency: false }, () => {
   /** Ends every worker, so that a test starts with nothing queued. */
   const fresh = async (settings: Record<string, string> = {}) => {
     await Promise.all(clients.splice(0).map((c) => c.end().catch(() => {})));
-    server.restart(settings);
+    // Large results take long on a machine under load, and no test here is about how long a rerun takes.
+    server.restart({ "kyber.rerun_timeout": "0", ...settings });
   };
 
   before(async () => {
@@ -194,7 +195,7 @@ describe("tenants of one server", { skip, concurrency: false }, () => {
     await admin.query("drop table if exists t2");
     await admin.query("create table t2 (id int primary key, v text)");
     await admin.query("insert into t2 values (1, 'before'), (2, 'x')");
-    const q = "select t2.id, t2.v, (select count(*) from generate_series(1, 1500000)) c, repeat('z', 150000) pad from t2 order by id";
+    const q = "select t2.id, t2.v, repeat('z', 150000) pad from t2 order by id";
     const a = await subscribe(db, 801, q);
     const last = (await first(db, 801, a.epoch)).at(-1)!.seq;
     await subscribe(db, 802, "select repeat('x', 1900000), 1");

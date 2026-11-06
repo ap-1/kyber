@@ -128,6 +128,8 @@ extern uint64 kyber_channel_lease(int64 channel, Oid owner);
 extern KyberRoom kyber_channel_room(int64 channel, Oid owner, uint64 lease, Size need);
 extern KyberQueued kyber_channel_queue(int64 channel, Oid owner, uint64 lease, int64 seq, int64 sub, const char *text, Size len, bool first, dsa_pointer *shared_text);
 extern void kyber_text_release(dsa_pointer p, Size len);
+extern void kyber_text_let_go(dsa_pointer p, Size len);
+extern void kyber_texts_let_go_all(void);
 extern void kyber_channels_wake(void);
 extern int kyber_channels_max(void);
 extern int kyber_channels_expire(TimestampTz cutoff, uint64 *leases);

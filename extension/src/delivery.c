@@ -338,6 +338,46 @@ kyber_text_release(dsa_pointer p, Size len)
 	}
 }
 
+/*
+ * The texts this worker holds a reference of its own to, between making one and letting go of it: an
+ * error or a signal between the two would otherwise leave it counted in shared memory, and reachable
+ * from nothing, until the server restarts.
+ */
+#define MAX_HELD_TEXTS 16
+static struct
+{
+	dsa_pointer text;
+	Size		len;
+}			held_texts[MAX_HELD_TEXTS];
+static int	nheld_texts = 0;
+
+/* Lets go of the worker's own reference to a text it made. */
+void
+kyber_text_let_go(dsa_pointer p, Size len)
+{
+	int			i;
+
+	if (!DsaPointerIsValid(p))
+		return;
+	for (i = 0; i < nheld_texts; i++)
+		if (held_texts[i].text == p)
+		{
+			held_texts[i] = held_texts[--nheld_texts];
+			break;
+		}
+	kyber_text_release(p, len);
+}
+
+void
+kyber_texts_let_go_all(void)
+{
+	while (nheld_texts > 0)
+	{
+		nheld_texts--;
+		kyber_text_release(held_texts[nheld_texts].text, held_texts[nheld_texts].len);
+	}
+}
+
 /* Frees a body, and returns the next. */
 static dsa_pointer
 free_body(dsa_pointer p)
@@ -925,6 +965,12 @@ kyber_channel_queue(int64 channel, Oid owner, uint64 lease, int64 seq, int64 sub
 		memcpy(((KyberText *) dsa_get_address(area, t))->text, text, len);
 		pg_atomic_add_fetch_u64(&delivery->bytes, TEXT_SIZE(len));
 		*shared_text = t;
+		if (nheld_texts < MAX_HELD_TEXTS)
+		{
+			held_texts[nheld_texts].text = t;
+			held_texts[nheld_texts].len = len;
+			nheld_texts++;
+		}
 	}
 	p = allocate_for(&key, sizeof(KyberBody), first);
 	if (!DsaPointerIsValid(p))

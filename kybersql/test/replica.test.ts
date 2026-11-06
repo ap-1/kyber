@@ -167,14 +167,19 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
     assert.ok(Number(bytes) < 2000 * (seconds + 2), `${bytes} bytes of WAL in ${seconds} s`);
 
     const sql = client(primaryUrl, { max: 2, live: standbyUrl });
-    const warm = await standby.query("select 1 from pg_stat_activity where backend_type = 'kyber worker'");
-    assert.equal(warm.length, 1, "its worker is up, its slot made");
+    // Its worker is up and its slot made, so a further watch waits for neither.
+    const warm = await sql.watch<{ id: number }>("select id from items where id = 2");
+    const other = client(primaryUrl, { max: 2, live: standbyUrl });
     let nudges = 0;
     faults.nudged = () => void nudges++;
-    const live = await sql.watch<{ id: number }>("select id from items where id = 1");
-    await sleep(1500);
+    // Its first answer is late, as a slot not ready would make it, while the standby says nothing waits.
+    faults.listen = () => sleep(1500);
+    const live = await other.watch<{ id: number }>("select id from items where id = 1");
+    faults.listen = undefined;
     assert.equal(nudges, 0);
     await live.close();
+    await warm.close();
+    await other.end();
     await sql.end();
   });
 
