@@ -3114,6 +3114,7 @@ typedef struct RowsDest
 	Size		bytes;			/* the JSON text of its rows */
 	Size		max_bytes;		/* 0 for no limit */
 	bool		over;			/* it passed max_bytes, and stopped */
+	int			ncols;			/* of the descriptor `out` was made for */
 	DeltaPlan  *seed;			/* the classification each row is seeded for; NULL for none */
 	SPIPlanPtr	plan;			/* the plan that runs, to classify once it has been made current */
 	bool		classify;		/* no classification is current: one is made at the start, from the plan */
@@ -3148,6 +3149,17 @@ rows_startup(DestReceiver *self, int operation, TupleDesc desc)
 			getTypeOutputInfo(att->atttypid, &out, &varlena);
 			fmgr_info_cxt(out, &d->out[i], d->keep);
 		}
+		d->ncols = r->ncols;
+	}
+	else
+	{
+		/* Another descriptor's values read with these output functions would be misread, a pointer taken for a number or a number for a pointer. */
+		bool		same = d->ncols == r->ncols;
+
+		for (i = 0; same && i < r->ncols; i++)
+			same = d->coltypes[i] == TupleDescAttr(desc, i)->atttypid && strcmp(d->colnames[i], NameStr(TupleDescAttr(desc, i)->attname)) == 0;
+		if (!same)
+			ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED), errmsg("a live query is one SELECT")));
 	}
 	r->colnames = d->colnames;
 	r->coltypes = d->coltypes;
@@ -3856,6 +3868,27 @@ apply_settings(LiveQuery *q)
 }
 
 /*
+ * A live query is one SELECT, known before any of it runs: SPI runs every statement of a text through one receiver, and a utility statement does what it does whatever comes back. Rules leave a SELECT one SELECT, so a text that is one stays one each time the plan cache parses it again.
+ */
+static void
+refuse_but_one_select(SPIPlanPtr plan)
+{
+	List	   *sources = SPI_plan_get_plan_sources(plan);
+	CachedPlanSource *ps = list_length(sources) == 1 ? linitial(sources) : NULL;
+	bool		one = ps != NULL && list_length(ps->query_list) == 1;
+
+	/* One write is refused as a write, by refuse_writes. */
+	if (one)
+	{
+		CmdType		command = linitial_node(Query, ps->query_list)->commandType;
+
+		one = command != CMD_UTILITY && command != CMD_NOTHING;
+	}
+	if (!one)
+		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED), errmsg("a live query is one SELECT")));
+}
+
+/*
  * One attempt at a run, inside the batch's transaction, as the query's role, with its settings; the
  * observer captures what it read. Fresh, it parses the statement and infers its parameters' types,
  * as the extended protocol does, and keeps the types. Kept, it runs the plan kept for those types,
@@ -3925,6 +3958,7 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 				fresh = SPI_prepare_extended(q->query, &opts);
 				if (fresh == NULL)
 					elog(ERROR, "kyber: could not prepare the query: %s", SPI_result_code_string(SPI_result));
+				refuse_but_one_select(fresh);
 				if (vp.n != q->nptypes || (vp.n > 0 && memcmp(vp.types, q->ptypes, sizeof(Oid) * vp.n) != 0))
 					elog(ERROR, "kyber: the parameters' types changed");
 				/* A function redefined since may now fold a setting: each value gets its own plan. */
@@ -3938,6 +3972,7 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 				plan = SPI_prepare(q->query, q->nptypes, q->ptypes);
 				if (plan == NULL)
 					elog(ERROR, "kyber: could not prepare the query: %s", SPI_result_code_string(SPI_result));
+				refuse_but_one_select(plan);
 				SPI_keepplan(plan);
 				k->plan = plan;
 				/* It lasts: counted now, not at the next walk, since a batch can make hundreds. */
@@ -3960,6 +3995,7 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 			plan = SPI_prepare_extended(q->query, &opts);
 			if (plan == NULL)
 				elog(ERROR, "kyber: could not prepare the query: %s", SPI_result_code_string(SPI_result));
+			refuse_but_one_select(plan);
 			/* The parameters' types are the ones the parse inferred, as the extended protocol infers them. */
 			if (vp.n != q->nparams)
 				ereport(ERROR, (errmsg("the query takes %d parameters, and %d were given", vp.n, q->nparams)));

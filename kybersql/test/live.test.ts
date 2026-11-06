@@ -316,6 +316,48 @@ describe("live queries", { skip }, () => {
     await live.close();
   });
 
+  test("a text of anything but one SELECT is refused before any of it runs, and the worker goes on", { timeout: 60_000 }, async () => {
+    await sql.query(`drop table if exists ${t}_one, ${t}_made`);
+    await sql.query(`create table ${t}_one (id int primary key)`);
+    await sql.query(`insert into ${t}_one values (1), (2)`);
+    const state = async () => (await sql.query<{ worker: number; started: string }>(`select (kyber.server()::json->>'worker')::int as worker, pg_postmaster_start_time()::text as started`))[0]!;
+    const keep = await sql.watch<{ id: number }>(`select id from ${t}_one order by id`);
+    const before = await state();
+    for (const text of [
+      // The first statement's output functions on the second's values: a number read as a pointer, a pointer read as a number, a row under another's column.
+      `select 'x'::text as a; select 1234567::bigint as b`,
+      `select 1::bigint as a; select 'hello'::text as b`,
+      `select 1 as a; select 42 as b`,
+      `select id from ${t}_one; select id::text as v from ${t}_one`,
+      ``,
+      `;`,
+      `-- nothing`,
+      `select 1 as a; create table ${t}_made (id int)`,
+      `create table ${t}_made (id int); select 1 as a`,
+      `select 1 as a; delete from ${t}_one`,
+      `delete from ${t}_one; select 1 as a`,
+      `select 1 as a; set work_mem = '1GB'`,
+      `show work_mem`,
+      `explain select 1`,
+      `create table ${t}_made (id int)`,
+    ]) {
+      await assert.rejects(sql.watch(text), (e) => e instanceof LiveError && /^a live query is one SELECT$/.test(e.message), JSON.stringify(text));
+    }
+    // A semicolon or two after it leave one statement, as the parser reads it.
+    for (const text of [`select 1 as a;`, `select 1 as a;;`, `;select 1 as a`]) {
+      const one = await sql.watch<{ a: number }>(text);
+      assert.deepEqual(one.data, [{ a: 1 }], text);
+      await one.close();
+    }
+    assert.deepEqual(await state(), before);
+    assert.deepEqual(await sql.query(`select to_regclass('${t}_made') is null as gone, (select count(*)::int from ${t}_one) as n`), [{ gone: true, n: 2 }]);
+    await sql.query(`insert into ${t}_one values (3)`);
+    await keep.sync();
+    assert.equal(keep.data.length, 3);
+    await keep.close();
+    await sql.query(`drop table ${t}_one`);
+  });
+
   test("as a subscriber: row-level security filters the query as that role's own, with its settings", async () => {
     await sql.query(`do $$ begin
       if not exists (select from pg_roles where rolname = 'kyber_alice') then create role kyber_alice; end if;
