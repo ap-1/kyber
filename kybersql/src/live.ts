@@ -120,6 +120,13 @@ export interface LiveQueryOptions<T> {
    * emits a process warning.
    */
   onWaiting?: (wait: LiveWait) => void;
+  /**
+   * Called when the live query ends with an error after `watch()` resolved, as `status` becomes
+   * `error` and every reader's next step throws it: the statement failed, or its connection cannot
+   * read its results. Without it and with no reader, the client emits a process warning. Never
+   * called for a `close()`, or for the client's `end()`.
+   */
+  onError?: (error: unknown) => void;
 }
 
 type Of<E, K> = Extract<E, { kind: K }>;
@@ -159,6 +166,11 @@ const NUDGE_MS = 60_000;
 const transient = (e: unknown): boolean => {
   const { name, code } = e as { name?: string; code?: string };
   return name === "ConnectionError" || (code !== undefined && /^(40001|57P0[123]|08|CONNECT|ECONN)/.test(code));
+};
+/** A read of a live query's results that may succeed if asked again: as `transient`, or cancelled (a statement_timeout shorter than its wait), or the server out of something for now. */
+const retriable = (e: unknown): boolean => {
+  const code = (e as { code?: string }).code;
+  return transient(e) || (code !== undefined && /^(57014|40P01|53)/.test(code));
 };
 /** How long a body for a subscription not known yet waits for the kyber.subscribe calls in flight. */
 const MAKING_WAIT_MS = 5_000;
@@ -420,13 +432,16 @@ class LiveHandle<T> implements LiveQuery<T> {
   }
 
   /** Called by the subscription when it fails: `watch()` rejects if it had not resolved, and every reader's next step throws. */
-  fail(e: unknown): void {
+  fail(e: unknown, quietly = false): void {
     if (this.#held) {
-      this.#held.push(() => this.fail(e));
+      this.#held.push(() => this.fail(e, quietly));
       return;
     }
     this.#error = e;
     this.#unlisten?.();
+    // watch() rejecting says it, to whoever called it.
+    const told = this.#settle !== undefined || quietly;
+    const readers = this.#consumers.size;
     this.#settle?.reject(e);
     this.#settle = undefined;
     for (const c of this.#consumers) {
@@ -434,6 +449,10 @@ class LiveHandle<T> implements LiveQuery<T> {
       c.wake?.();
     }
     this.#consumers.clear();
+    if (told) return;
+    const { onError } = this.#options;
+    if (onError) call(onError, e);
+    else if (readers === 0) process.emitWarning(`A live query ended: ${(e as Error).message}`, "KyberWarning");
   }
 
   async close(): Promise<void> {
@@ -749,7 +768,7 @@ export class LiveManager {
     for (const sub of this.#subs.values()) {
       sub.closed = true;
       sub.status = "closed";
-      sub.query.fail(new LiveError("The client ended"));
+      sub.query.fail(new LiveError("The client ended"), true);
     }
     this.#subs.clear();
     await this.#server?.stop();
@@ -846,7 +865,7 @@ class Server {
       return last !== undefined && last[1] === "-1" && parseLsn((JSON.parse(last[2]) as { processed: string }).processed) >= target;
     } catch (e) {
       // Recovery cancelled the wait, or the server restarted: the caller looks again, within its own deadline.
-      if (!transient(e)) throw e;
+      if (!retriable(e)) throw e;
       await new Promise((r) => setTimeout(r, 50).unref());
       return false;
     } finally {
@@ -1021,10 +1040,21 @@ class Server {
         await this.#apply(r.rows as [string, string, string][], conn);
       } catch (e) {
         if (this.#stopped) break;
+        if (!retriable(e)) {
+          this.#cannotRead(e);
+          break;
+        }
         await new Promise((resolve) => setTimeout(resolve, 200));
       }
     }
     this.#listening = undefined;
+  }
+
+  /** The listener cannot read, and asking again would not help (its role lost the right, the extension was dropped): every live query it serves would go stale in silence, so each ends, with the reason. */
+  #cannotRead(e: unknown): void {
+    const error = new LiveError(`The live query cannot read its results: ${(e as Error).message}`, { cause: e });
+    for (const sub of [...this.#ids.keys()]) this.#fail(sub, error);
+    void this.stop();
   }
 
   #receive(seq: string, id: string, body: Record<string, unknown>): void {
@@ -1097,7 +1127,7 @@ class Server {
     let told = false;
     for (const sub of this.#ids.keys()) {
       if (!sub.options.onWaiting) continue;
-      sub.options.onWaiting(wait);
+      call(sub.options.onWaiting as (x: unknown) => void, wait);
       told = true;
     }
     if (told || this.#ids.size === 0) return;

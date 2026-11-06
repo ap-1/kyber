@@ -139,6 +139,124 @@ describe("a live query's handle", { skip }, () => {
     });
   });
 
+  describe("a live query that ends says so", () => {
+    /** A database of a test's own, with a table, and a client on it that a test ends. */
+    const own = async (name: string, user?: string) => {
+      await dropWithWorker(admin, name);
+      await admin.query(`create database ${name}`);
+      const owner = new Postgres(dbUrl(name), { max: 2 });
+      await owner.query("create extension kyber");
+      await owner.query("create table t (id int primary key, v text not null)");
+      await owner.query("insert into t values (1, 'a')");
+      const client = user ? new Postgres(Object.assign(new URL(dbUrl(name)), { username: user }).href, { max: 3 }) : owner;
+      return { owner, client, done: async () => {
+        if (user) await client.end();
+        await owner.end();
+        await dropWithWorker(admin, name);
+      } };
+    };
+    /** Watches `t`, with a reader of its events and its errors. */
+    const watched = async (client: Postgres) => {
+      const errors: unknown[] = [];
+      const live = await client.watch<{ id: number; v: string }>("select id, v from t order by id", [], { key: (r) => r.id, onError: (e) => errors.push(e) });
+      const reading = live[Symbol.asyncIterator]().next();
+      reading.catch(() => {});
+      return { live, errors, reading };
+    };
+    const ended = async ({ live, errors, reading }: Awaited<ReturnType<typeof watched>>, reason: RegExp) => {
+      await assert.rejects(reading, (e: Error) => e.name === "LiveError" && reason.test(e.message));
+      assert.equal(live.status, "error");
+      assert.equal(errors.length, 1);
+      assert.ok(errors[0] instanceof Error && reason.test(errors[0].message), String(errors[0]));
+      await assert.rejects(live.sync({ timeout: 1000 }), reason);
+    };
+
+    test("the listener's role loses the right to read: status, the handler and the iterator", async () => {
+      await admin.query("do $$ begin if not exists (select from pg_roles where rolname = 'kyber_listener') then create role kyber_listener login; end if; end $$");
+      const { owner, client, done } = await own("kyber_test_revoked", "kyber_listener");
+      try {
+        await owner.query("grant select on t to kyber_listener");
+        const w = await watched(client);
+        await owner.query("revoke execute on function kyber.next from public");
+        await owner.query("select pg_terminate_backend(pid) from pg_stat_activity where application_name = 'kybersql live' and usename = 'kyber_listener'");
+        await ended(w, /permission denied for function next/);
+      } finally {
+        await done();
+      }
+    });
+
+    test("the extension is dropped under it, past the wait in flight", async () => {
+      const { client, done } = await own("kyber_test_dropped");
+      try {
+        const w = await watched(client);
+        await client.query("drop extension kyber cascade");
+        await ended(w, /kyber|next/);
+      } finally {
+        await done();
+      }
+    });
+
+    test("a statement_timeout shorter than the listener's wait ends nothing", async () => {
+      const { owner, done } = await own("kyber_test_timeout");
+      const client = new Postgres(dbUrl("kyber_test_timeout"), { max: 3, connection: { statement_timeout: "100" } });
+      try {
+        const w = await watched(client);
+        await sleep(600);
+        assert.equal(w.live.status, "live");
+        await owner.query("insert into t values (2, 'b')");
+        assert.equal((await w.reading).value.kind, "added");
+        await w.live.sync();
+        assert.equal(w.live.data.length, 2);
+        assert.deepEqual(w.errors, []);
+      } finally {
+        await client.end();
+        await done();
+      }
+    });
+
+    test("any other failure after the first result reaches the handler, and a query nobody reads warns", async () => {
+      const { client, done } = await own("kyber_test_failed");
+      try {
+        const w = await watched(client);
+        const warned = new Promise<Error>((resolve) => process.once("warning", resolve));
+        await client.watch("select id, v from t order by id");
+        await client.query("drop table t");
+        await ended(w, /does not exist/);
+        assert.match((await warned).message, /A live query ended: .*does not exist/);
+      } finally {
+        await done();
+      }
+    });
+
+    test("the handler is for a failure alone: not a refused watch(), a close or the client's end", async () => {
+      const { client, done } = await own("kyber_test_quiet");
+      const other = new Postgres(dbUrl("kyber_test_quiet"), { max: 2 });
+      try {
+        const errors: unknown[] = [];
+        const onError = (e: unknown) => errors.push(e);
+        const warnings: Error[] = [];
+        const warn = (w: Error) => warnings.push(w);
+        process.on("warning", warn);
+        await assert.rejects(client.watch("select * from missing", [], { onError }), /does not exist/);
+        const live = await client.watch("select id from t order by id", [], { onError });
+        await live.close();
+        const unread = await client.watch("select id from t order by id");
+        await unread.close();
+        const ending = await other.watch("select id from t order by id", [], { onError });
+        const unreadEnding = await other.watch("select id from t order by id");
+        await other.end();
+        assert.equal(ending.status, "closed");
+        assert.equal(unreadEnding.status, "closed");
+        await sleep(20);
+        process.off("warning", warn);
+        assert.deepEqual(errors, []);
+        assert.deepEqual(warnings.filter((w) => /live query ended/.test(w.message)), []);
+      } finally {
+        await done();
+      }
+    });
+  });
+
   describe("a typed Standard Query, as query() does, refuses a result whose columns are not its own", () => {
     const typed = (names: string[]) =>
       ({
