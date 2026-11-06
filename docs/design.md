@@ -252,6 +252,21 @@ Three of the twenty rounds with the new build read 0.16 to 0.18 ms: a table's `A
 
 Before the index, the same 10,000 cost 6.7 ms of worker CPU per write and 5.2 s to subscribe: every change was checked against every read set on its table, and every registration rebuilt the index. Before the wakeup below, the median was 12 ms, most of it the worker's wait between looks at the WAL.
 
+**What a family gains.** The worker's CPU per rerun on Postgres 18, all-in (decoding, the run, the read set, the diff, the delivery), medians of three runs against the build without families, at a machine load of 200 to 260: 10,000 live queries of a join off the delta path, and a commit that makes 100 or 10,000 of them dirty; a burst is one write to a table every query joins. A family runs each query's own scan, so it merges what is around the scan, not the scan:
+
+| Shape | One execution each | Family, and a read set left as it was |
+| --- | --- | --- |
+| 1 row, 100 dirty | 17.1 µs | 8.4 µs |
+| 10 rows, 100 dirty | 32.8 µs | 19.0 µs |
+| 20 rows, 100 dirty | 44.0 µs | 27.8 µs |
+| 1 row, 10,000 dirty | 16.6 µs | 6.7 µs |
+| 10 rows, 10,000 dirty | 31.6 µs | 18.0 µs |
+| 20 rows, 10,000 dirty | 44.5 µs | 29.2 µs |
+| Burst, 10 rows, each changed | 28.8 µs | 16.6 µs |
+| Burst, 1 row, none changed | 15.2 µs | 5.3 µs |
+
+One chat room under row-level security, 5,000 identities, one new message, on analyzed tables: 78 µs per rerun and 151 MB counted with a plan per identity, 18 µs and 45 MB with one plan and a family. On tables with no statistics the plan sorts every message and probes the members for each, the executor is most of a rerun, and the same room goes from 1,920 ms to 1,470 ms of CPU a message. A statement on the delta path gains nothing: it does not run. The one statement over a set of parameter rows (`LATERAL`, `unnest`) costs the same in the executor within noise, and needs a rewrite.
+
 **The worker wakes at each commit.** Every backend loads the preloaded extension, and one that commits a transaction which wrote sets its database's worker's latch, once the commit is durable and visible. The worker reads the WAL at once, and a pass that did anything looks again at once, so its own commit is decoded and a client waiting for a position past it is answered without a wakeup. With nothing to do, it waits 100 ms; that covers an asynchronous commit, which the wakeup does not flush.
 
 **A large transaction is matched as it writes.** Decoding replays a transaction at its commit, in commit order, so a large one used to hold every commit behind it for as long as its replay took. Past `logical_decoding_work_mem` (64 MB by default) the plugin takes the transaction as a stream instead, as Postgres 14 and later offer any output plugin, in process too: its changes are matched while it writes, what they reached is kept by subtransaction, and nothing goes dirty until its commit, which only says which queries it reached. An abort forgets what the transaction reached, a subtransaction's abort its own. A read set registered while the transaction is open was never matched against the changes streamed before it, so it counts as reached at the commit where the transaction wrote a table it depends on, and its snapshot does not show the transaction: one rerun that may change nothing, rather than a miss. The replay also spilled 904 MB to disk, and the stream nothing.
