@@ -982,6 +982,8 @@ class Server {
         return this.subscribe(sub);
       }
       this.#adopt(epoch);
+      // Asked before this reply, a client that had heard the last worker did not look: this may be a new one, making a slot.
+      void this.#nudgePrimary();
       this.#byId.set(id, sub);
       this.#ids.set(sub, id);
       // Closed while it was being made: nothing else would end it.

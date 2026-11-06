@@ -366,8 +366,26 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
     await live.close();
     await until("the worker ends", async () => (await server(standby)).worker === 0, 300_000);
     assert.deepEqual(await standby.query("select slot_name from pg_replication_slots where slot_type = 'logical'"), []);
+    // A primary gone quiet, as after its clean restart: the next slot starts at this restartpoint, and no record of running transactions follows it unless this client asks for one. A worker that heard this client before is no reason not to.
+    stop(primaryDir);
+    start(primaryDir, primaryPort);
+    await until("the primary answers, and the standby is following it", async () => {
+      try {
+        await replayed();
+        return (await standby.query("select 1 from pg_stat_wal_receiver where status = 'streaming'")).length > 0;
+      } catch {
+        return false;
+      }
+    });
+    await standby.query("checkpoint");
+    let nudges = 0;
+    faults.nudged = () => void nudges++;
+    const t0 = Date.now();
     const again = await sql.watch<{ id: number }>("select id from items where id = 12");
+    faults.nudged = undefined;
     assert.deepEqual(again.data, [{ id: 12 }]);
+    assert.ok(Date.now() - t0 < 10_000, `in ${Date.now() - t0} ms, well short of the 15 s the primary's own snapshots come at, if it logged any`);
+    assert.ok(nudges > 0, "it asked");
     await again.close();
     await sql.end();
   });
@@ -629,6 +647,9 @@ describe("a preloaded server, crashing and copied", { skip }, () => {
     assert.deepEqual(await clone.query("select slot_name from pg_replication_slots"), []);
     assert.equal((await server(clone)).worker, 0);
     assert.deepEqual(await clone.query("select pid from pg_stat_activity where backend_type = 'kyber worker'"), []);
+    const delivered = await clone.query<{ sub: string; body: string }>("select sub::text, body from kyber.next(9, 0, 0, 0)");
+    assert.deepEqual(delivered.map((r) => [r.sub, JSON.parse(r.body)]), [["0", { epoch: 0 }]], "nothing but that no worker runs");
+    assert.deepEqual(await clone.query("select pid from pg_stat_activity where backend_type = 'kyber worker'"), [], "reading started none");
     await clone.end();
     stop(copy, "immediate");
     await live.close().catch(() => {});
