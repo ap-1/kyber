@@ -75,7 +75,7 @@ await using live = await db.watch(listTodos, { owner: "ada" }, {   // a Standard
   onChanged(e) {},                                                 // { row, previous, oldIndex, newIndex, key, txids }
   onRemoved(e) {},                                                 // { row, oldIndex, key, txids }
   onValue(value) {},                                               // the whole result after each change, never for the first
-  key: (t) => t.id,                                                // and as, signal
+  key: (t) => t.id,                                                // and as, signal, onWaiting
 });
 await using live2 = await db.watch<Row>("select id, title from todos where owner = $1 order by id", ["ada"], { key: (r) => r.id, onAdded(e) {} });   // plain SQL
 
@@ -105,7 +105,9 @@ Read-your-writes: after a write commits, `await live.awaitTxId(txid)` (or `live.
 await db.watch(listTodos, { owner }, { as: { role: "authenticated", settings: { "request.jwt.claims": JSON.stringify(claims) } } });
 ```
 
-A live query refuses what no commit can report, with the reason: the clock (`now()`, `CURRENT_TIMESTAMP`), `random()`, sequences, system catalogs, unlogged and temporary tables, materialized views, foreign tables.
+A live query is one `SELECT`, and refuses what no commit can report, with the reason: the clock (`now()`, `CURRENT_TIMESTAMP`), `random()`, sequences, system catalogs, unlogged and temporary tables, materialized views, foreign tables.
+
+The worker's first slot in a database waits for every transaction running then to end. `onWaiting` hears what it waits for while that lasts, with the blockers it may name; without it, the wait is a process warning.
 
 ### On a standby
 
@@ -127,4 +129,4 @@ KYBER_ORACLE=20 KYBER_TEST_PG=… nub run test                                  
 node bench/bytes.ts                                                                         # what a live query sends (KYBER_BENCH_PG, KYBER_BENCH_WIDTH)
 ```
 
-The live tests skip, saying so, without the extension created in the test database and preloaded on its server.
+The live tests skip, saying so, without the extension created in the test database and preloaded on its server. `KYBER_TEST_BIN` and `KYBER_TEST_PORT` turn on `test/replica.test.ts`, on clusters of its own.

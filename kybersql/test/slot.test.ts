@@ -14,7 +14,7 @@ describe("the worker's slot", { skip: skipped }, () => {
   const dropDatabase = (name: string) => admin.query(`drop database if exists ${name} with (force)`);
   const fresh = async (name: string): Promise<Postgres> => {
     await dropDatabase(name);
-    await admin.query(`create database ${name}`);
+    await admin.query(`create database ${name} template template0`);
     const sql = new Postgres(at(name), { max: 4 });
     await sql.query("create extension kyber");
     return sql;

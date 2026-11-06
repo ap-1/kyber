@@ -68,12 +68,11 @@ extern int kyber_delta_faults_left;
 #endif
 
 /* observer.c */
-extern bool kyber_capture_in_server;
 extern void kyber_observer_init(void);
 extern void kyber_capture_begin(void);
+extern void kyber_capture_end(StringInfo readset);
 struct PlannedStmt;
-extern const char *kyber_plan_takes_slot(struct PlannedStmt *stmt);
-extern void kyber_capture_end(StringInfo readset, StringInfo json);
+extern const char *kyber_plan_refused_call(struct PlannedStmt *stmt, bool *emits_message);
 extern void kyber_capture_reset(void);
 extern void kyber_capture_next_run(void);
 extern bool kyber_capture_refused(void);
