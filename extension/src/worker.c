@@ -3166,7 +3166,8 @@ rows_startup(DestReceiver *self, int operation, TupleDesc desc)
 			bool		varlena;
 
 			d->colnames[i] = pstrdup(NameStr(att->attname));
-			d->coltypes[i] = att->atttypid;
+			/* A domain by its base type, as a server's RowDescription names it, so that a column reads here as it does in a query. */
+			d->coltypes[i] = getBaseType(att->atttypid);
 			getTypeOutputInfo(att->atttypid, &out, &varlena);
 			fmgr_info_cxt(out, &d->out[i], d->keep);
 		}

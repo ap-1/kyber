@@ -272,6 +272,24 @@ describe("a live query's handle", { skip }, () => {
     });
   });
 
+  test("a domain's column reads as a query reads it", async () => {
+    await db.query("create domain dom_ints as int[]");
+    await db.query("create domain dom_big as int8");
+    await db.query("create domain dom_json as jsonb");
+    await db.query("create type dom_mood as enum ('up')");
+    await db.query("create domain dom_moods as dom_mood[]");
+    await db.query("create table doms (id int primary key, a dom_ints, b dom_big, j dom_json, m dom_moods)");
+    await db.query(`insert into doms values (1, '{5,6}', 7, '{"x": 1}', '{up}')`);
+    const text = "select id, a, b, j, m from doms order by id";
+    const live = await db.watch(text, [], { key: (r) => r.id });
+    assert.deepEqual(live.data, await db.query(text));
+    assert.deepEqual(live.data, [{ id: 1, a: [5, 6], b: 7n, j: { x: 1 }, m: ["up"] }]);
+    await db.query(`insert into doms values (2, '{8}', 9, '[]', '{}')`);
+    await live.sync();
+    assert.deepEqual(live.data, await db.query(text));
+    await live.close();
+  });
+
   describe("a database in another encoding", () => {
     /** A database of an encoding, and a table; the worker's digests must be of what the client reads, UTF-8. */
     const encoded = async (name: string, encoding: string, run: (c: Postgres) => Promise<void>) => {
