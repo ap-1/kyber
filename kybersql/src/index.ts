@@ -8,7 +8,7 @@
 //   await db.transaction(async (tx) => { await tx.query(addTodo, { owner, title }); });
 //   await using live = await db.watch(listTodos, { owner }, { onAdded(e) {} });           // the same query, live
 //   await db.end();
-import { type Cancel, connect, control, endsTransaction, execute, executeRows, refuse, type Field, type Link, type PgHandle, type Typed } from "./client.ts";
+import { type Cancel, connect, control, endsTransaction, execute, executeRows, refuse, type Field, type Link, type Naming, type PgHandle, type Typed } from "./client.ts";
 import { LiveManager, type LiveQuery, sameColumns, staleColumns, type Statement, type WatchOptions } from "./live.ts";
 import { type Options, resolve } from "./options.ts";
 import { type PostgresQuery, type StandardQueryV1, standardQuery, type StandardTypedV1 } from "./standard.ts";
@@ -102,7 +102,7 @@ function builder(fields: Field[]): RowBuilder {
   return b;
 }
 
-function rowDecoder(types: Types, text: boolean): RowDecoder {
+function rowDecoder(types: Types): RowDecoder {
   return {
     /** Rows written by hand, as objects whose values are decoded by each column's type. */
     decode(rows, fields) {
@@ -132,7 +132,7 @@ function rowDecoder(types: Types, text: boolean): RowDecoder {
     learn(fields, h, shared) {
       const oids = fields.map((f) => f.type);
       if (types.missing(oids).length === 0) return undefined;
-      return types.learn(oids, (q) => execute(h, text, q, []).then((r) => r.rows), shared);
+      return types.learn(oids, (q) => execute(h, q, []).then((r) => r.rows), shared);
     },
   };
 }
@@ -168,6 +168,12 @@ function statementOf(q: unknown, input: unknown, signal: AbortSignal | undefined
   return typeof q === "string" ? fromText(q, input, cancel, rows) : fromStandard(q, input, cancel);
 }
 
+/** A typed query's columns as parsers, one function for the query, each column by its name. */
+function parsersOf(columns: readonly StandardQueryV1.Column[]): Typed {
+  const decoders = new Map(columns.map((c) => [c.name, c.decode.bind(c) as (text: string) => unknown]));
+  return { parsers: (c) => decoders.get(c.name) ?? null };
+}
+
 /** What a query's members give for decoding each value once, kept per query; none where two columns share a name, which rows keyed by name cannot hold. */
 const typings = new WeakMap<object, { decoders: Typed; names: readonly string[] } | null>();
 function typedOf<T>(q: StandardQueryV1.Query): { typed?: NonNullable<Statement<T>["typed"]> } {
@@ -177,7 +183,7 @@ function typedOf<T>(q: StandardQueryV1.Query): { typed?: NonNullable<Statement<T
   let t = typings.get(q);
   if (t === undefined) {
     const names = columns.map((c) => c.name);
-    t = new Set(names).size === names.length ? { decoders: { decoders: new Map(columns.map((c) => [c.name, c.decode.bind(c) as (text: string) => unknown])) }, names } : null;
+    t = new Set(names).size === names.length ? { decoders: parsersOf(columns), names } : null;
     typings.set(q, t);
   }
   return t ? { typed: { ...t, output: (rows) => output.call(q, rows) as T } } : {};
@@ -190,14 +196,15 @@ function typedOf<T>(q: StandardQueryV1.Query): { typed?: NonNullable<Statement<T
  * every other type the client does not know is, rather than reporting a statement that ran as one
  * that failed. The next result with that type looks it up again.
  */
-function run<T>(h: PgHandle, link: Link, s: Statement<T>, shared: boolean): Promise<T> {
+function run<T>(h: PgHandle, link: Link, s: Statement<T>, where: Naming["where"]): Promise<T> {
   const cancel = s.cancel;
   if (cancel?.signal.aborted) return Promise.reject(cancel.signal.reason);
+  const shared = where === "pool";
+  const naming = link.naming[where];
   const typed = s.typed;
-  if (typed && link.decodes)
-    return executeRows(h, s.text, s.params, shared, (r) => typed.output(sameColumns(r.fields, typed.names) ? r.rows : stale(r.fields, typed.names)), typed.decoders, cancel);
+  if (typed) return executeRows(h, s.text, s.params, shared, (r) => typed.output(sameColumns(r.fields, typed.names) ? r.rows : stale(r.fields, typed.names)), typed.decoders, cancel, naming);
   const direct = s.direct;
-  if (direct && link.decodes)
+  if (direct)
     return executeRows(
       h,
       s.text,
@@ -213,8 +220,9 @@ function run<T>(h: PgHandle, link: Link, s: Statement<T>, shared: boolean): Prom
       },
       undefined,
       cancel,
+      naming,
     );
-  return execute(h, link.text, s.text, s.params, shared, cancel, true).then((r) => {
+  return execute(h, s.text, s.params, shared, cancel, naming).then((r) => {
     const learning = s.learn?.(r.fields, h, shared);
     if (!learning) return s.decode(r.rows, r.fields);
     return learning.then(
@@ -256,7 +264,7 @@ async function alone<T>(link: Link, s: Statement<T>): Promise<T> {
     );
   });
   try {
-    return await run(h, link, s, false);
+    return await run(h, link, s, "alone");
   } finally {
     const release = () => h.release();
     if (cancel.request) void Promise.race([cancel.request, new Promise((r) => setTimeout(r, CANCEL_WAIT_MS).unref())]).then(release);
@@ -319,7 +327,7 @@ class Tx implements Transaction {
       const s = statementOf(q, input, options?.signal, this.#rows);
       // The COMMIT that follows would answer COMMIT with nothing open, and the function's writes would read as committed.
       if (endsTransaction(s.text)) throw new TypeError("A transaction ends with its function: it commits when the function resolves, and rolls back when it throws");
-      return run(this.#h, this.#link, s, false);
+      return run(this.#h, this.#link, s, "transaction");
     } catch (e) {
       // A value that cannot be bound rejects the statement, as a server's error would, rather than throwing where it is written.
       return Promise.reject(e);
@@ -379,7 +387,7 @@ export class Postgres {
   constructor(url?: string | Options, options: Options = {}) {
     if (typeof url === "object") [url, options] = [undefined, url];
     this.#link = connect(resolve(url, options), Math.max(1, options.max ?? 10));
-    this.#rows = rowDecoder(new Types(), this.#link.text);
+    this.#rows = rowDecoder(new Types());
     const { host: _host, port: _port, database: _database, ...credentials } = options;
     this.#elsewhere = options.live ? connect(resolve(options.live, credentials), Math.max(1, options.max ?? 10)) : undefined;
     this.#manager = new LiveManager(this.#link, this.#elsewhere);
@@ -392,7 +400,7 @@ export class Postgres {
   query(q: unknown, input?: unknown, options?: QueryOptions): Promise<any> {
     try {
       const s = statementOf(q, input, options?.signal, this.#rows);
-      return s.cancel ? alone(this.#link, s) : run(this.#link.sql, this.#link, s, true);
+      return s.cancel ? alone(this.#link, s) : run(this.#link.sql, this.#link, s, "pool");
     } catch (e) {
       // A value that cannot be bound rejects the statement, as a server's error would, rather than throwing where it is written.
       return Promise.reject(e);

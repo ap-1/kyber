@@ -716,6 +716,24 @@ describe("the client against a server", { skip }, () => {
       await sql.query("drop table rename_load");
     });
 
+    test("a statement retried after its table changed binds a json parameter as the text it was given", async () => {
+      await sql.query("drop table if exists retried_json");
+      await sql.query("create table retried_json (a int)");
+      await sql.query("insert into retried_json values (1)");
+      const text = "select $1::jsonb as j, $2::json as k, r.* from retried_json r";
+      const c = new Postgres(dbUrl, { max: 2 });
+      try {
+        const args = ['{"x":1}', '{"y":2}'];
+        for (let i = 0; i < 3; i++) assert.deepEqual(await c.query(text, args), [{ j: { x: 1 }, k: { y: 2 }, a: 1 }]);
+        await sql.query("alter table retried_json add column b int default 5");
+        // Here postgres.js learns the parameters' types from the server, and writes each for its type.
+        assert.deepEqual(await c.query(text, args), [{ j: { x: 1 }, k: { y: 2 }, a: 1, b: 5 }]);
+      } finally {
+        await c.end();
+      }
+      await sql.query("drop table retried_json");
+    });
+
     test("a client of one connection cannot retry behind statements already sent, and fails once", async () => {
       await sql.query("drop table if exists hard_plan");
       await sql.query("create table hard_plan (a int)");

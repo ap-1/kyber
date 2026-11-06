@@ -570,7 +570,7 @@ export class LiveManager {
 
   /** One statement on the shared pool. */
   #query(text: string, params: readonly (string | null)[] = []): Promise<Result> {
-    return execute(this.#link.sql, this.#link.text, text, params, true);
+    return execute(this.#link.sql, text, params, true);
   }
 
   /** A live query of `statement`, once its first result is in. */
@@ -656,7 +656,7 @@ export class LiveManager {
   #start(): Promise<Server> {
     this.#starting ??= (async () => {
       const link = this.#elsewhere ?? this.#link;
-      const there = (text: string): Promise<Result> => execute(link.sql, link.text, text, [], true);
+      const there = (text: string): Promise<Result> => execute(link.sql, text, [], true);
       const installed = (await there("select 1 from pg_extension where extname = 'kyber'")).rows.length > 0;
       if (!installed) throw new LiveError(NOT_INSTALLED);
       const [server, walLevel, version] = (await there("select kyber.server(), current_setting('wal_level'), current_setting('server_version_num')::int")).rows[0]!;
@@ -856,7 +856,7 @@ class Server {
   async wait(target: bigint, ms: number): Promise<boolean> {
     const h = await this.#link.sql.reserve();
     try {
-      const r = await execute(h, this.#link.text, "select seq::text, sub::text, body from kyber.next($1, $2, $3, $4, $5::pg_lsn)", [
+      const r = await execute(h, "select seq::text, sub::text, body from kyber.next($1, $2, $3, $4, $5::pg_lsn)", [
         this.channel,
         this.#after,
         String(Math.max(1, Math.round(ms))),
@@ -958,7 +958,7 @@ class Server {
     try {
       // The worker reads timestamps in this client's zone, so their text is what a query here returns.
       const settings = ["TimeZone", this.#link.sql.parameters.TimeZone ?? "UTC", ...Object.entries(sub.options.as?.settings ?? {}).flat()];
-      const r = await execute(this.#link.sql, this.#link.text, "select id::text, epoch::text from kyber.subscribe($1, $2, $3::text[], $4::text[], $5::regrole)", [
+      const r = await execute(this.#link.sql, "select id::text, epoch::text from kyber.subscribe($1, $2, $3::text[], $4::text[], $5::regrole)", [
         this.channel,
         sub.statement.text,
         encode([...sub.statement.params]),
@@ -1020,7 +1020,7 @@ class Server {
     this.#ids.clear();
     for (const [sub, id] of held) {
       sub.resync = true;
-      void execute(this.#link.sql, this.#link.text, "select kyber.unsubscribe($1)", [id])
+      void execute(this.#link.sql, "select kyber.unsubscribe($1)", [id])
         .catch(() => {})
         .then(() => this.subscribe(sub));
     }
@@ -1032,7 +1032,7 @@ class Server {
     this.#ids.delete(sub);
     this.#byId.delete(id);
     this.#rows.delete(sub);
-    await execute(this.#link.sql, this.#link.text, "select kyber.unsubscribe($1)", [id]).catch(() => {});
+    await execute(this.#link.sql, "select kyber.unsubscribe($1)", [id]).catch(() => {});
   }
 
   async #listen(): Promise<void> {
@@ -1042,7 +1042,7 @@ class Server {
         if (this.#stopped) break;
         // A client of one connection, which postgres.js opens again after one is lost.
         const conn = (this.#conn ??= this.#link.open({ application_name: "kybersql live" }));
-        const r = await execute(conn, this.#link.text, "select seq::text, sub::text, body from kyber.next($1, $2, $3, $4)", [this.channel, this.#after, "5000", this.#epoch]);
+        const r = await execute(conn, "select seq::text, sub::text, body from kyber.next($1, $2, $3, $4)", [this.channel, this.#after, "5000", this.#epoch]);
         await this.#apply(r.rows as [string, string, string][], conn);
       } catch (e) {
         if (this.#stopped) break;
@@ -1169,7 +1169,7 @@ class Server {
     this.#ids.delete(sub);
     this.#byId.delete(id);
     this.#rows.delete(sub);
-    void execute(this.#link.sql, this.#link.text, "select kyber.unsubscribe($1)", [id]).catch(() => {});
+    void execute(this.#link.sql, "select kyber.unsubscribe($1)", [id]).catch(() => {});
     void this.subscribe(sub);
   }
 
