@@ -6319,10 +6319,31 @@ sweep_catalog_changes(XLogRecPtr decoded)
 }
 
 /*
+ * Whether a query on the dirty queue holds nobody's position back. One held for a new subscription's
+ * room is passed over when no client is owed anything by its next run: it has no commit pending, or
+ * only subscriptions with no result yet, whose first is whole and made when it runs. One that has
+ * both a client it has served and a commit pending runs whatever the new one's room (can_run), and
+ * until it has, the worker has not got past that commit. Without the last condition, a client that
+ * does not read would hold back every other client's sync() on the database.
+ */
+static bool
+owes_no_one(LiveQuery *q)
+{
+	ListCell   *lc;
+
+	if (!q->held)
+		return false;
+	if (XLogRecPtrIsInvalid(q->pending))
+		return true;
+	foreach(lc, q->members)
+		if (!((Sub *) lfirst(lc))->fresh)
+			return false;
+	return true;
+}
+
+/*
  * How many clients that asked for a position the worker has answered: it took in the queue after they
  * asked, and every query a sweep put on the queue by then has run. The queue is first in, first out.
- * A query held for a new subscription's room is passed over: it holds no result anyone has, and its
- * first is whole, made when it runs.
  */
 static uint64
 sync_answered(void)
@@ -6340,7 +6361,7 @@ sync_answered(void)
 
 			if (q->queued > sweep_waited.queued)
 				break;
-			if (!q->held)
+			if (!owes_no_one(q))
 			{
 				waiting = true;
 				break;
@@ -6374,8 +6395,7 @@ publish_progress(XLogRecPtr decoded)
 	{
 		LiveQuery  *q = dlist_container(LiveQuery, dirty_node, iter.cur);
 
-		/* Its clients have no first result yet, and do not take a position for one. */
-		if (q->held)
+		if (owes_no_one(q))
 			continue;
 		/*
 		 * A query dirty with no commit pending has a subscription that has no result yet: until it

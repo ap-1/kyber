@@ -186,6 +186,72 @@ describe("tenants of one server", { skip, concurrency: false }, () => {
     assert.ok(told, "it lost its lease");
   });
 
+  test("a sync does not pass a commit whose rerun waits behind another client's room", { timeout: 120_000 }, async () => {
+    await fresh({ "kyber.delivery_memory": "8" });
+    const local = { synchronous_commit: "local" };
+    const admin = open("postgres", "victim", local);
+    const db = open("postgres", "victim", local);
+    await admin.query("drop table if exists t2");
+    await admin.query("create table t2 (id int primary key, v text)");
+    await admin.query("insert into t2 values (1, 'before'), (2, 'x')");
+    const q = "select t2.id, t2.v, (select count(*) from generate_series(1, 1500000)) c, repeat('z', 150000) pad from t2 order by id";
+    const a = await subscribe(db, 801, q);
+    const last = (await first(db, 801, a.epoch)).at(-1)!.seq;
+    await subscribe(db, 802, "select repeat('x', 1900000), 1");
+    await until("the other channel is full", async () => (await state(db)).undelivered_bytes > 1_900_000);
+    await admin.query("alter system set synchronous_standby_names = 'nobody'");
+    await admin.query("select pg_reload_conf()");
+    await sleep(300);
+    const writer = open("postgres", "victim", { synchronous_commit: "on" });
+    const writing = writer.query("update t2 set v = 'after' where id = 1").catch(() => {});
+    try {
+      await until("the commit waits", async () => (await admin.query("select 1 from pg_stat_activity where wait_event = 'SyncRep'")).length > 0);
+      await sleep(300);
+      const [{ position }] = (await db.query<{ position: string }>("select kyber.position()::text as position")) as [{ position: string }];
+      // The same statement, on the channel with no room: held, and the commit reported to it again.
+      await subscribe(db, 802, q);
+      await sleep(1500);
+      assert.ok(lsn((await state(db)).processed) < lsn(position), "the worker says it has got past a commit whose rerun has not run");
+    } finally {
+      await admin.query("alter system reset synchronous_standby_names");
+      await admin.query("select pg_reload_conf()");
+      await admin.query("select pg_cancel_backend(pid) from pg_stat_activity where wait_event = 'SyncRep'");
+    }
+    await writing;
+    await until("the commit is visible", async () => (await admin.query<{ v: string }>("select v from t2 where id = 1"))[0]!.v === "after");
+    let edited = false;
+    let after = last;
+    const deadline = Date.now() + 20_000;
+    for (;;) {
+      const [{ position }] = (await db.query<{ position: string }>("select kyber.position()::text as position")) as [{ position: string }];
+      const rows = await db.query<Body>("select seq::text, sub::text, body from kyber.next($1, $2, 5, $3, $4::pg_lsn)", ["801", after, a.epoch, position]);
+      for (const r of rows) {
+        if (r.sub === a.id && /after/.test(r.body)) edited = true;
+        if (r.sub === a.id) after = r.seq;
+        if (r.sub === "-1" && lsn(JSON.parse(r.body).processed) >= lsn(position)) assert.ok(edited, "the worker said it had got past a commit whose rerun had not run");
+      }
+      if (edited) break;
+      assert.ok(Date.now() < deadline, "the rerun never came");
+    }
+  });
+
+  test("a query held for a new client's room, which no client has a result of, holds nobody's sync back", { timeout: 120_000 }, async () => {
+    await fresh({ "kyber.delivery_memory": "8" });
+    const db = open("postgres", "victim");
+    await db.query("drop table if exists t3");
+    await db.query("create table t3 (id int primary key, v text)");
+    await db.query("insert into t3 values (1, 'a')");
+    const other = await db.watch<{ id: number }>("select id from t where id = 4");
+    await subscribe(db, 811, "select repeat('x', 1900000), 1");
+    await until("the channel is full", async () => (await state(db)).undelivered_bytes > 1_900_000);
+    // Runs, finds no room, and is held with what it read registered: this write then reaches it.
+    await subscribe(db, 811, "select t3.id, t3.v, repeat('z', 300000) pad from t3");
+    await sleep(500);
+    await db.query("update t3 set v = 'b' where id = 1");
+    await other.sync({ timeout: 5000 });
+    await other.close();
+  });
+
   test("kyber.log_standby_snapshot writes nothing with no standby to hear it", async () => {
     await fresh();
     const bad = open("bad", "victim");
