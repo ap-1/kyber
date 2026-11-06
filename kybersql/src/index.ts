@@ -200,7 +200,8 @@ function run<T>(h: PgHandle, link: Link, s: Statement<T>, where: Naming["where"]
   const cancel = s.cancel;
   if (cancel?.signal.aborted) return Promise.reject(cancel.signal.reason);
   const shared = where === "pool";
-  const naming = link.naming[where];
+  const unnamed = link.naming[where].unnamed;
+  const naming = unnamed.size > 0 && unnamed.has(s.text) ? undefined : link.naming[where];
   const typed = s.typed;
   if (typed) return executeRows(h, s.text, s.params, shared, (r) => typed.output(sameColumns(r.fields, typed.names) ? r.rows : stale(r.fields, typed.names)), typed.decoders, cancel, naming);
   const direct = s.direct;

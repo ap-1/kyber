@@ -102,7 +102,7 @@ export function execute(h: PgHandle, statement: string, params: readonly (string
   }
   // postgres.js's query is a Promise subclass, which `await` would resolve through one more job: then() is one hop.
   const failed = cancel ? cancelled(q, cancel) : rethrow;
-  return q.then(textResult, naming ? (e) => (runsAgain(e, statement, naming, q) ? (cancel?.signal.aborted ? Promise.reject(cancel.signal.reason) : execute(h, statement, params, shared, cancel)) : failed(e)) : failed);
+  return q.then(textResult, naming ? (e) => (runsAgain(e, statement, naming) ? (cancel?.signal.aborted ? Promise.reject(cancel.signal.reason) : execute(h, statement, params, shared, cancel)) : failed(e)) : failed);
 }
 
 /**
@@ -127,7 +127,7 @@ export function executeRows<T>(h: PgHandle, statement: string, params: readonly 
   const failed = cancel ? cancelled(q, cancel) : rethrow;
   return q.then(
     (r) => done(objectResult(r)),
-    naming ? (e) => (runsAgain(e, statement, naming, q) ? (cancel?.signal.aborted ? Promise.reject(cancel.signal.reason) : executeRows(h, statement, params, shared, done, typed, cancel)) : failed(e)) : failed,
+    naming ? (e) => (runsAgain(e, statement, naming) ? (cancel?.signal.aborted ? Promise.reject(cancel.signal.reason) : executeRows(h, statement, params, shared, done, typed, cancel)) : failed(e)) : failed,
   );
 }
 
@@ -161,17 +161,14 @@ const UNNAMED_TEXTS = 1000;
  * connection, and gives no way to drop one: so the client names that text no more, on any of its
  * connections, until it has forgotten a thousand others.
  */
-function runsAgain(e: unknown, statement: string, naming: Naming, q: PgQuery): boolean {
+function runsAgain(e: unknown, statement: string, naming: Naming): boolean {
   const { routine, where } = e as { routine?: string; where?: string };
-  if (routine !== "RevalidateCachedQuery" || where) return false;
-  const { connection, wire } = q as unknown as { connection?: { status: string; prepared: Map<string, { state: string }> }; wire?: { statement: { name: string } } };
-  if (!connection || !wire || connection.status !== "I") return false;
+  if (routine !== "RevalidateCachedQuery" || where || naming.where === "transaction") return false;
   const word = leadingWord(statement);
   if (word === "call" || word === "do" || word === "execute") return false;
-  const entry = connection.prepared.get(wire.statement.name);
-  if (entry?.state !== "ready") return naming.max > 1;
-  entry.state = "stale";
-  return true;
+  if (naming.unnamed.size >= UNNAMED_TEXTS) naming.unnamed.clear();
+  naming.unnamed.add(statement);
+  return naming.where === "alone" || naming.max > 1;
 }
 
 /** A statement's signal, and the cancel request its abort sent, which the connection's next statement must not meet. */

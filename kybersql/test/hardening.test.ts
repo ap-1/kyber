@@ -734,6 +734,29 @@ describe("the client against a server", { skip }, () => {
       await sql.query("drop table retried_json");
     });
 
+    test("a column renamed: every later run works, on a statement the client no longer names", async () => {
+      await sql.query("drop table if exists renamed_once");
+      await sql.query("create table renamed_once (a int, b int)");
+      await sql.query("insert into renamed_once values (1, 2)");
+      const text = "select * from renamed_once";
+      for (const max of [2, 1]) {
+        const c = new Postgres(dbUrl, { max });
+        const b = max === 2 ? "b" : "c2";
+        try {
+          for (let i = 0; i < 3; i++) await c.query(text);
+          await sql.query(`alter table renamed_once rename column ${b} to c${max}`);
+          // A pool of one connection reports it once, since statements behind it may have run.
+          if (max === 1) await assert.rejects(c.query(text), (e: { code?: string }) => e.code === "0A000");
+          for (let i = 0; i < 5; i++) assert.deepEqual(await c.query(text), [{ a: 1, [`c${max}`]: 2 }]);
+          // In a transaction too, which the statement still named would fail for that connection's life.
+          assert.deepEqual(await c.transaction((tx) => tx.query(text)), [{ a: 1, [`c${max}`]: 2 }]);
+        } finally {
+          await c.end();
+        }
+      }
+      await sql.query("drop table renamed_once");
+    });
+
     test("a client of one connection cannot retry behind statements already sent, and fails once", async () => {
       await sql.query("drop table if exists hard_plan");
       await sql.query("create table hard_plan (a int)");
