@@ -1,7 +1,7 @@
 // Topologies, on clusters this file makes and deletes: a primary that never loads kyber with a physical standby that runs it, and a preloaded server to crash. Runs with KYBER_TEST_BIN, a Postgres install's bin directory with kyber installed, and KYBER_TEST_PORT, the first of four free ports.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { appendFileSync, cpSync, mkdtempSync, rmSync } from "node:fs";
+import { appendFileSync, cpSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
@@ -15,7 +15,14 @@ const skip = !bin || !base ? "KYBER_TEST_BIN and KYBER_TEST_PORT name no Postgre
 
 const run = (tool: string, ...args: string[]) => execFileSync(`${bin}/${tool}`, args, { env: { ...process.env, LANG: "en_US.UTF-8" }, stdio: ["ignore", "pipe", "pipe"] }).toString();
 const urlOf = (port: number, db = "postgres") => `postgres://postgres@127.0.0.1:${port}/${db}`;
-const start = (dir: string, port: number) => run("pg_ctl", "-D", dir, "-o", `-p ${port} -k /tmp`, "-l", `${dir}.log`, "-w", "start");
+const start = (dir: string, port: number) => {
+  try {
+    return run("pg_ctl", "-D", dir, "-o", `-p ${port} -k /tmp`, "-l", `${dir}.log`, "-w", "start");
+  } catch (e) {
+    // What stopped it is in its log, which the suite's cleanup deletes.
+    throw new Error(`${dir} did not start: ${readFileSync(`${dir}.log`, "utf8").split("\n").slice(-6).join("\n")}`, { cause: e });
+  }
+};
 const stop = (dir: string, mode = "fast") => run("pg_ctl", "-D", dir, "-m", mode, "-w", "stop");
 const conf = (dir: string, ...lines: string[]) => appendFileSync(join(dir, "postgresql.conf"), lines.join("\n") + "\n");
 const initdb = (dir: string) => {
@@ -365,6 +372,43 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
     await sql.end();
   });
 
+  test("recovery invalidating a slot while it is made is no failure: the client hears the worker ended, and subscribes again", { timeout: 120_000 }, async () => {
+    const setting = (statement: string) => run("psql", "-h", "/tmp", "-p", String(standbyPort), "-U", "postgres", "-d", "postgres", "-c", statement, "-c", "select pg_reload_conf()");
+    setting("alter system set hot_standby_feedback = off");
+    setting("alter system set max_standby_streaming_delay = '50ms'");
+    await sleep(300);
+    try {
+      const channel = 7001;
+      let ended = false;
+      // A quiet primary logs what a new slot waits for only every 15 s, so most tries find the slot still being made; one that does not, finishes making it, and goes round again.
+      for (let attempt = 0; attempt < 10 && !ended; attempt++) {
+        const worker = (await server(standby)).worker;
+        if (worker !== 0) {
+          await standby.query("select pg_terminate_backend($1)", [worker]);
+          await until("the worker has gone", async () => (await server(standby)).worker === 0);
+        }
+        await replayed();
+        await until("a worker making a slot", async () => {
+          await standby.query(`select * from kyber.subscribe(${channel}, 'select 1')`).catch(() => {});
+          return (await server(standby)).worker !== 0;
+        });
+        for (let i = 0; i < 100 && !ended; i++) {
+          await primary.query(`create table churn_making_${i} (a int)`);
+          await primary.query(`drop table churn_making_${i}`);
+          await primary.query("vacuum pg_class, pg_attribute, pg_type");
+          ended = (await server(standby)).worker === 0;
+        }
+      }
+      assert.ok(ended, "recovery ended a worker");
+      const rows = await standby.query<{ body: string }>(`select body from kyber.next(${channel}, 0, 0, 0)`);
+      assert.deepEqual(rows.map((r) => Object.keys(JSON.parse(r.body) as object)), [["epoch"]], "told to subscribe again, not told it failed");
+    } finally {
+      setting("alter system reset hot_standby_feedback");
+      setting("alter system reset max_standby_streaming_delay");
+      await sleep(300);
+    }
+  });
+
   test("a standby restart reaches the driver as subscribing again, not an error", { timeout: 120_000 }, async () => {
     const sql = client(primaryUrl, { max: 4, live: standbyUrl });
     const live = await sql.watch<{ id: number; title: string }>("select id, title from items where owner = 7 order by id", [], { key: (r) => r.id });
@@ -377,6 +421,20 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
     await live.sync({ timeout: 30_000 });
     assert.equal(live.data[0]!.title, "and after");
     assert.equal(live.status, "live");
+    await live.close();
+    await sql.end();
+  });
+
+  test("a standby restarted with a live query holds no slot, with nobody connected to end a transaction", { timeout: 60_000 }, async () => {
+    const sql = client(primaryUrl, { max: 2, live: standbyUrl });
+    const live = await sql.watch<{ id: number }>("select id from items where owner = 2 and id < 50 order by id", [], { key: (r) => r.id });
+    stop(standbyDir);
+    assert.deepEqual(readdirSync(join(standbyDir, "pg_replslot")), [], "nothing on disk to pin its WAL and the primary's catalog_xmin");
+    start(standbyDir, standbyPort);
+    await until("the client is back", async () => {
+      await primary.query("update items set title = title where id = 12");
+      return (await server(standby).catch(() => ({ worker: 0 }))).worker !== 0;
+    });
     await live.close();
     await sql.end();
   });
@@ -444,7 +502,7 @@ describe("a standby that follows a timeline switch", { skip: skip || (version < 
     rmSync(root, { recursive: true, force: true });
   });
 
-  test("the switch reaches a running worker, and the next worker replaces the slot named for the old timeline", { timeout: 180_000 }, async () => {
+  test("the switch reaches a running worker, and the next worker makes a slot of its own", { timeout: 180_000 }, async () => {
     const primary = client(urlOf(aPort), { max: 2 });
     const db = client(urlOf(aPort), { max: 2, live: urlOf(bPort) });
     const b = client(urlOf(bPort), { max: 2 });
@@ -452,7 +510,6 @@ describe("a standby that follows a timeline switch", { skip: skip || (version < 
     const live = await db.watch<{ v: number }>("select v from t where id = 1", []);
     const before = await slots();
     assert.equal(before.length, 1);
-    assert.match(before[0]!.slot_name, /^kyber_worker_\d+_1_/);
     await primary.query("update t set v = 1 where id = 1");
     await until("the update reached the standby's query", () => live.data[0]?.v === 1);
 
@@ -473,19 +530,9 @@ describe("a standby that follows a timeline switch", { skip: skip || (version < 
     await until("a write after the switch reached the running worker's query", () => live.data[0]?.v === 2, 60_000);
     assert.equal((await server(b)).worker, pid);
 
-    // The next worker looks for a slot of this timeline, and finds none: the old one goes with the next transaction, and a new one takes its place.
+    // The next worker makes a slot of its own.
     await b.query(`select pg_terminate_backend(${pid})`);
     const onNew = client(urlOf(cPort), { max: 2, live: urlOf(bPort) });
-    let moved = false;
-    await until("a slot of timeline 2, and no other", async () => {
-      await promoted.query("select pg_log_standby_snapshot()").catch(() => {});
-      await promoted.query("update t set v = v where id = 3");
-      const now = await slots();
-      moved = now.length === 1 && /^kyber_worker_\d+_2_/.test(now[0]!.slot_name);
-      return moved;
-    }, 60_000).catch(async (e) => {
-      throw new Error(`${(e as Error).message}: ${JSON.stringify(await slots())}`);
-    });
     await promoted.query("update t set v = 3 where id = 1");
     const after = await onNew.watch<{ v: number }>("select v from t where id = 1", []);
     await until("a query on the new slot", () => after.data[0]?.v === 3, 30_000);
