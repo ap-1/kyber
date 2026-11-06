@@ -1,7 +1,7 @@
 // Topologies, on clusters this file makes and deletes: a primary that never loads kyber with a physical standby that runs it, and a preloaded server to crash. Runs with KYBER_TEST_BIN, a Postgres install's bin directory with kyber installed, and KYBER_TEST_PORT, the first of four free ports.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { appendFileSync, cpSync, mkdtempSync, rmSync } from "node:fs";
+import { appendFileSync, cpSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
@@ -302,6 +302,20 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
     await sql.end();
   });
 
+  test("a standby restarted with a live query holds no slot, with nobody connected to end a transaction", { timeout: 60_000 }, async () => {
+    const sql = client(primaryUrl, { max: 2, live: standbyUrl });
+    const live = await sql.watch<{ id: number }>("select id from items where owner = 2 and id < 50 order by id", [], { key: (r) => r.id });
+    stop(standbyDir);
+    assert.deepEqual(readdirSync(join(standbyDir, "pg_replslot")), [], "nothing on disk to pin its WAL and the primary's catalog_xmin");
+    start(standbyDir, standbyPort);
+    await until("the client is back", async () => {
+      await primary.query("update items set title = title where id = 12");
+      return (await server(standby).catch(() => ({ worker: 0 }))).worker !== 0;
+    });
+    await live.close();
+    await sql.end();
+  });
+
   test("kyber.worker = off refuses, naming the setting, and a worker running ends", { timeout: 60_000 }, async () => {
     const sql = client(primaryUrl, { max: 4, live: standbyUrl });
     const live = await sql.watch<{ id: number }>("select id from items where id = 8", []);
@@ -365,7 +379,7 @@ describe("a standby that follows a timeline switch", { skip: skip || (version < 
     rmSync(root, { recursive: true, force: true });
   });
 
-  test("the switch reaches a running worker, and the next worker replaces the slot named for the old timeline", { timeout: 180_000 }, async () => {
+  test("the switch reaches a running worker, and the next worker makes a slot of its own", { timeout: 180_000 }, async () => {
     const primary = client(urlOf(aPort), { max: 2 });
     const db = client(urlOf(aPort), { max: 2, live: urlOf(bPort) });
     const b = client(urlOf(bPort), { max: 2 });
@@ -373,7 +387,6 @@ describe("a standby that follows a timeline switch", { skip: skip || (version < 
     const live = await db.watch<{ v: number }>("select v from t where id = 1", []);
     const before = await slots();
     assert.equal(before.length, 1);
-    assert.match(before[0]!.slot_name, /^kyber_worker_\d+_1_/);
     await primary.query("update t set v = 1 where id = 1");
     await until("the update reached the standby's query", () => live.data[0]?.v === 1);
 
@@ -394,19 +407,9 @@ describe("a standby that follows a timeline switch", { skip: skip || (version < 
     await until("a write after the switch reached the running worker's query", () => live.data[0]?.v === 2, 60_000);
     assert.equal((await server(b)).worker, pid);
 
-    // The next worker looks for a slot of this timeline, and finds none: the old one goes with the next transaction, and a new one takes its place.
+    // The next worker makes a slot of its own.
     await b.query(`select pg_terminate_backend(${pid})`);
     const onNew = client(urlOf(cPort), { max: 2, live: urlOf(bPort) });
-    let moved = false;
-    await until("a slot of timeline 2, and no other", async () => {
-      await promoted.query("select pg_log_standby_snapshot()").catch(() => {});
-      await promoted.query("update t set v = v where id = 3");
-      const now = await slots();
-      moved = now.length === 1 && /^kyber_worker_\d+_2_/.test(now[0]!.slot_name);
-      return moved;
-    }, 60_000).catch(async (e) => {
-      throw new Error(`${(e as Error).message}: ${JSON.stringify(await slots())}`);
-    });
     await promoted.query("update t set v = 3 where id = 1");
     const after = await onNew.watch<{ v: number }>("select v from t where id = 1", []);
     await until("a query on the new slot", () => after.data[0]?.v === 3, 30_000);
