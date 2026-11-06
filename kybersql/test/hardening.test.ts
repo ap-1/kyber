@@ -398,13 +398,19 @@ describe("the client against a server", { skip }, () => {
   });
 
   test("a 64 MiB value arrives whole, in linear time", async () => {
-    const { ms } = await timed(
-      (async () => {
-        const [row] = await sql.query<{ n: number; big: string }>("select repeat('x', 64 * 1024 * 1024) as big");
-        assert.equal(row!.big.length, 64 * 1024 * 1024);
-      })(),
-    );
-    assert.ok(ms < 5000, `took ${ms} ms`);
+    const take = async (mib: number) => {
+      const { ms } = await timed(
+        (async () => {
+          const [row] = await sql.query<{ n: number; big: string }>(`select repeat('x', ${mib} * 1024 * 1024) as big`);
+          assert.equal(row!.big.length, mib * 1024 * 1024);
+        })(),
+      );
+      return ms;
+    };
+    // Against the same work at an eighth of the size, since a loaded machine moves any time by more than a factor: quadratic would be 64 times, and twice that for noise still falls short of it.
+    const small = Math.max(await take(8), 1);
+    const large = await take(64);
+    assert.ok(large / small < 32, `64 MiB took ${large} ms, and 8 MiB ${small} ms`);
   });
 
   test("statement_timeout as a connection setting cancels a statement, and the connection goes on", async () => {
