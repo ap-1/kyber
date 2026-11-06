@@ -52,6 +52,18 @@ function keyColumns(key: readonly string[] | undefined, fields: readonly Field[]
   return positions;
 }
 
+/** Whether a result's columns are a typed query's, by count and name in order: then each value is the column's it was typed for. */
+export function sameColumns(fields: readonly Field[], names: readonly string[]): boolean {
+  if (fields.length !== names.length) return false;
+  for (let i = 0; i < names.length; i++) if (fields[i]!.name !== names[i]) return false;
+  return true;
+}
+
+/** Why a result whose columns are not its typed query's is refused. */
+export function staleColumns(fields: readonly Field[], names: readonly string[]): string {
+  return `The statement returned the columns ${fields.map((f) => f.name).join(", ") || "(none)"} where its query was typed for ${names.join(", ") || "(none)"}: the database has changed since the query was typed.`;
+}
+
 /**
  * A change to a live result that is a list, in Firestore's shape: `newIndex` into the list as the
  * earlier events of its batch left it with this one applied, `oldIndex` into it before this one.
@@ -647,6 +659,9 @@ export class LiveManager {
   }
 
   #deliver<T>(sub: Subscription<T>, run: Run, txids: string[], resynced: boolean): void {
+    // A statement's own `decode` reads its rows by position, so another set of columns would be misread under the names it was typed for.
+    const typed = sub.statement.typed;
+    if (typed && !sameColumns(run.fields, typed.names)) throw new LiveError(staleColumns(run.fields, typed.names));
     sub.saw(txids);
     const value = sub.statement.decode(run.rows, run.fields);
     // Each row's signature names the columns too: the same text under a column retyped or renamed is another value.

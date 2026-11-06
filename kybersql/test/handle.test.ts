@@ -44,6 +44,50 @@ describe("a live query's handle", { skip }, () => {
     await db.query("drop table big");
   });
 
+  describe("a typed Standard Query, as query() does, refuses a result whose columns are not its own", () => {
+    const typed = (names: string[]) =>
+      ({
+        "~standard": {
+          version: 1,
+          vendor: "test",
+          query: {
+            dialect: "postgres",
+            text: "select * from typed order by id",
+            encode: () => [],
+            decode: (rows: readonly (readonly (string | null)[])[]) => rows.map((r) => Object.fromEntries(names.map((n, i) => [n, r[i]]))),
+            columns: names.map((name) => ({ name, decode: (v: string) => v })),
+            output: (rows: readonly Record<string, unknown>[]) => rows,
+            key: ["id"],
+            ordered: true,
+          },
+        },
+      }) as unknown as StandardQueryV1<{}, Record<string, unknown>[], "postgres"> & { readonly "~standard": { readonly query: { readonly ordered: true } } };
+    const changes: [string, string][] = [
+      ["a column dropped", "alter table typed drop column a"],
+      ["a column added", "alter table typed add column c text default 'C'"],
+      ["a column renamed", "alter table typed rename column a to z"],
+    ];
+    for (const [name, ddl] of changes)
+      test(name, async () => {
+        await db.query("drop table if exists typed");
+        await db.query("create table typed (id int primary key, a text, b text)");
+        await db.query("insert into typed values (1, 'A', 'B')");
+        const q = typed(["id", "a", "b"]);
+        const live = await db.watch(q);
+        assert.deepEqual(live.data, [{ id: "1", a: "A", b: "B" }]);
+        const reading = live[Symbol.asyncIterator]().next();
+        await db.query(ddl);
+        const reason = /returned the columns .* where its query was typed for id, a, b: the database has changed/;
+        await assert.rejects(reading, (e: Error) => e.name === "LiveError" && reason.test(e.message));
+        assert.equal(live.status, "error");
+        assert.deepEqual(live.data, [{ id: "1", a: "A", b: "B" }], "what it delivered last stands, and nothing misaligned followed");
+        await assert.rejects(live.sync(), reason);
+        await assert.rejects(db.query(q), reason);
+        // Started on the changed table, it never resolves.
+        await assert.rejects(db.watch(q), reason);
+      });
+  });
+
   describe("a Standard Query's decode may return what it was given, or anything frozen", () => {
     const standard = (text: string, decode: (rows: readonly (readonly (string | null)[])[]) => unknown) =>
       ({ "~standard": { version: 1, vendor: "test", query: { dialect: "postgres", text, encode: () => [], decode, ordered: true } } }) as unknown as StandardQueryV1<{}, (string | null)[][], "postgres"> & { readonly "~standard": { readonly query: { readonly ordered: true } } };
