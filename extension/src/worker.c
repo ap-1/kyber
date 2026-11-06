@@ -58,6 +58,9 @@
 #endif
 
 #include "access/detoast.h"
+#include "access/genam.h"
+#include "access/htup_details.h"
+#include "access/table.h"
 #include "access/xact.h"
 #include "access/xlog.h"
 #include "access/xlogreader.h"
@@ -72,6 +75,7 @@
 #include "catalog/dependency.h"
 #include "catalog/pg_authid.h"
 #include "catalog/pg_database.h"
+#include "catalog/pg_db_role_setting.h"
 #include "catalog/pg_language.h"
 #include "catalog/pg_proc.h"
 #include "catalog/pg_type.h"
@@ -134,6 +138,7 @@
 #include "utils/builtins.h"
 #include "utils/fmgrprotos.h"
 #include "utils/guc.h"
+#include "utils/guc_tables.h"
 #include "utils/hsearch.h"
 #include "utils/inval.h"
 #include "utils/json.h"
@@ -1452,6 +1457,7 @@ typedef struct KeptPlan
 	uint64		hash;
 	SPIPlanPtr	plan;			/* NULL until a run makes it */
 	uint64		verified;		/* the invalidations counted when a fresh parse last inferred its types; 0 for never */
+	int			plan_mode;		/* plan_cache_mode under its settings, as of then: the worker's session has no role's */
 	int			refs;
 	int			nrelations;
 	Oid		   *relations;		/* the tables a fresh parse's plan depended on, for rerun_blocked */
@@ -3956,7 +3962,141 @@ setting_stays_the_workers(const char *name)
 	return pg_strcasecmp(name, "client_encoding") == 0 || pg_strcasecmp(name, "transaction_timeout") == 0 || pg_strcasecmp(name, "exit_on_error") == 0;
 }
 
-/* A query's settings, for the subtransaction a run or the delta path works in. */
+/*
+ * What a login to this database applies from pg_db_role_setting (process_settings), kept per role, the role InvalidOid for everyone: the catalog's rows for this database and for all, in the index's order, which is the order a later one overrides an earlier in. A run is a session of its query's role, whichever role the worker logged in as.
+ */
+typedef struct RoleSettings
+{
+	Oid			role;
+	List	   *settings;		/* name, value, name, value, in settings_cxt */
+} RoleSettings;
+
+static MemoryContext settings_cxt = NULL;
+static HTAB *role_settings = NULL;
+static char *settings_read = NULL;	/* the rows as read, to compare the next read with */
+static Size settings_read_len = 0;
+
+/*
+ * Settings a run does not take from a role or database, besides those no subscriber's array changes. Kyber's own limit the worker, as a database's are read at its login, not a session; a subscribing role's are read by kyber.subscribe. The role is the query's own, which a subscriber who logged in with `ALTER ROLE … SET role` already has.
+ */
+static bool
+setting_not_taken(const char *name)
+{
+	return setting_stays_the_workers(name) || pg_strncasecmp(name, "kyber.", 6) == 0 || pg_strcasecmp(name, "role") == 0 || pg_strcasecmp(name, "session_authorization") == 0;
+}
+
+/* Reads pg_db_role_setting: true when what this database's logins take from it is not what the last read found. */
+static bool
+read_role_settings(void)
+{
+	typedef struct Row
+	{
+		Oid			role;
+		ArrayType  *config;
+	} Row;
+	Relation	rel;
+	Snapshot	snapshot;
+	SysScanDesc scan;
+	HeapTuple	tup;
+	StringInfoData raw;
+	List	   *rows = NIL;
+	ListCell   *lc;
+	bool		changed;
+
+	SetCurrentStatementStartTimestamp();
+	StartTransactionCommand();
+	initStringInfo(&raw);
+	rel = table_open(DbRoleSettingRelationId, AccessShareLock);
+	snapshot = RegisterSnapshot(GetCatalogSnapshot(DbRoleSettingRelationId));
+	scan = systable_beginscan(rel, DbRoleSettingDatidRolidIndexId, true, snapshot, 0, NULL);
+	while (HeapTupleIsValid(tup = systable_getnext(scan)))
+	{
+		Form_pg_db_role_setting form = (Form_pg_db_role_setting) GETSTRUCT(tup);
+		bool		isnull;
+		Datum		config;
+		Row		   *row;
+
+		if (OidIsValid(form->setdatabase) && form->setdatabase != MyDatabaseId)
+			continue;
+		config = heap_getattr(tup, Anum_pg_db_role_setting_setconfig, RelationGetDescr(rel), &isnull);
+		if (isnull)
+			continue;
+		row = palloc(sizeof(Row));
+		row->role = form->setrole;
+		row->config = DatumGetArrayTypePCopy(config);
+		rows = lappend(rows, row);
+		appendBinaryStringInfo(&raw, (char *) &row->role, sizeof(Oid));
+		appendBinaryStringInfo(&raw, (char *) row->config, VARSIZE(row->config));
+	}
+	systable_endscan(scan);
+	UnregisterSnapshot(snapshot);
+	table_close(rel, AccessShareLock);
+	changed = settings_read == NULL || settings_read_len != (Size) raw.len || memcmp(settings_read, raw.data, raw.len) != 0;
+	if (changed)
+	{
+		HASHCTL		ctl;
+		MemoryContext old;
+
+		if (settings_cxt)
+			MemoryContextDelete(settings_cxt);
+		settings_cxt = AllocSetContextCreate(worker_cxt, "kyber role settings", ALLOCSET_SMALL_SIZES);
+		old = MemoryContextSwitchTo(settings_cxt);
+		ctl.keysize = sizeof(Oid);
+		ctl.entrysize = sizeof(RoleSettings);
+		ctl.hcxt = settings_cxt;
+		role_settings = hash_create("kyber role settings", 16, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+		settings_read = palloc(Max(raw.len, 1));
+		memcpy(settings_read, raw.data, raw.len);
+		settings_read_len = raw.len;
+		foreach(lc, rows)
+		{
+			Row		   *row = lfirst(lc);
+			Datum	   *elems;
+			bool	   *nulls;
+			int			n;
+			int			i;
+			bool		found;
+			RoleSettings *rs = hash_search(role_settings, &row->role, HASH_ENTER, &found);
+
+			if (!found)
+				rs->settings = NIL;
+			deconstruct_array(row->config, TEXTOID, -1, false, TYPALIGN_INT, &elems, &nulls, &n);
+			for (i = 0; i < n; i++)
+			{
+				char	   *name;
+				char	   *value;
+
+				if (nulls[i])
+					continue;
+				ParseLongOption(TextDatumGetCString(elems[i]), &name, &value);
+				if (value == NULL || setting_not_taken(name))
+					continue;
+				rs->settings = lappend(rs->settings, name);
+				rs->settings = lappend(rs->settings, value);
+			}
+		}
+		MemoryContextSwitchTo(old);
+	}
+	CommitTransactionCommand();
+	return changed;
+}
+
+/* As a login does: a value no longer valid is passed over, where a login warns, and the run goes on. */
+static void
+apply_role_settings(Oid role)
+{
+	RoleSettings *rs = role_settings ? hash_search(role_settings, &role, HASH_FIND, NULL) : NULL;
+	ListCell   *lc;
+
+	if (rs == NULL)
+		return;
+	for (lc = list_head(rs->settings); lc; lc = lnext(rs->settings, lnext(rs->settings, lc)))
+		(void) set_config_option(lfirst(lc), lfirst(lnext(rs->settings, lc)), PGC_SUSET, PGC_S_SESSION, GUC_ACTION_LOCAL, true, DEBUG1, false);
+}
+
+/*
+ * A query's settings, for the subtransaction a run or the delta path works in: what a login of its role to this database would take, then the subscriber's own over them.
+ */
 static void
 apply_settings(LiveQuery *q)
 {
@@ -3964,6 +4104,8 @@ apply_settings(LiveQuery *q)
 	double		worker_hash_mem = hash_mem_multiplier;
 	int			i;
 
+	apply_role_settings(InvalidOid);
+	apply_role_settings(q->role);
 	for (i = 0; i + 1 < q->nsettings; i += 2)
 		if (q->settings[i] && q->settings[i + 1] && !setting_stays_the_workers(q->settings[i]))
 			(void) set_config_option(q->settings[i], q->settings[i + 1], PGC_USERSET, PGC_S_SESSION, GUC_ACTION_LOCAL, true, ERROR, false);
@@ -4075,6 +4217,7 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 					elog(ERROR, "kyber: the statement now folds a setting");
 				SPI_freeplan(fresh);
 				k->verified = seen;
+				k->plan_mode = plan_cache_mode;
 			}
 			if (k->plan == NULL)
 			{
@@ -5714,13 +5857,13 @@ parameter_runs_no_check(Oid type)
 	return !OidIsValid(get_element_type(type)) || parameter_runs_no_check(get_element_type(type));
 }
 
-/* Whether the plan cache gives its generic plan to every run now, as choose_custom_plan says, whatever the values. */
+/* Whether the plan cache gives its generic plan to every run now, as choose_custom_plan says under this plan_cache_mode, whatever the values. */
 static bool
-generic_plan_chosen(CachedPlanSource *ps)
+generic_plan_chosen(CachedPlanSource *ps, int mode)
 {
-	if (plan_cache_mode == PLAN_CACHE_MODE_FORCE_CUSTOM_PLAN)
+	if (mode == PLAN_CACHE_MODE_FORCE_CUSTOM_PLAN)
 		return false;
-	if (ps->num_params == 0 || plan_cache_mode == PLAN_CACHE_MODE_FORCE_GENERIC_PLAN)
+	if (ps->num_params == 0 || mode == PLAN_CACHE_MODE_FORCE_GENERIC_PLAN)
 		return true;
 	return ps->num_custom_plans >= 5 && ps->generic_cost >= 0 && ps->generic_cost < ps->total_custom_cost / ps->num_custom_plans;
 }
@@ -5786,7 +5929,7 @@ run_family(FamilyMember *members, int n, MemoryContext results, instr_time batch
 		seen = invalidations;
 		ps = linitial(SPI_plan_get_plan_sources(k->plan));
 		/* It plans inside the limits, if the plan cache finds it stale. */
-		cplan = k->verified == seen && generic_plan_chosen(ps) ? SPI_plan_get_cached_plan(k->plan) : NULL;
+		cplan = k->verified == seen && generic_plan_chosen(ps, plan_cache_mode) ? SPI_plan_get_cached_plan(k->plan) : NULL;
 		stmt = cplan && list_length(cplan->stmt_list) == 1 ? linitial_node(PlannedStmt, cplan->stmt_list) : NULL;
 		can_share = stmt != NULL && kyber_plan_shares_a_run(stmt);
 		for (i = 0; i < first->nptypes && can_share; i++)
@@ -5999,7 +6142,7 @@ family_of(LiveQuery *q, FamilyMember *members, int room, Snapshot snap, Timestam
 
 	room = Min(room, KYBER_FAMILY_MAX_QUERIES);
 	if (in_recovery || room < 2 || k == NULL || k->plan == NULL || k->family_batch != batch_number || list_length(k->family) < 2 || now < lock_wary_until ||
-		k->runs_alone == invalidations || k->verified != invalidations || !generic_plan_chosen(linitial(SPI_plan_get_plan_sources(k->plan))) || !family_ready(q, k, snap))
+		k->runs_alone == invalidations || k->verified != invalidations || !generic_plan_chosen(linitial(SPI_plan_get_plan_sources(k->plan)), k->plan_mode) || !family_ready(q, k, snap))
 		return 0;
 	memset(&members[n], 0, sizeof(FamilyMember));
 	members[n++].q = q;
@@ -6685,6 +6828,96 @@ kyber_process_utility(PlannedStmt *pstmt, const char *queryString, bool readOnly
 	PG_END_TRY();
 }
 
+/*
+ * The server's own settings, as this process had them before its login added the bootstrap role's and the database's from pg_db_role_setting. The worker's session holds only these: a run takes the catalog's for its own role (apply_settings), and no subscriber's result may follow the role the worker logged in as, or a database's setting since reset.
+ */
+typedef struct ServerSetting
+{
+	char	   *name;
+	char	   *value;
+	GucSource	source;
+} ServerSetting;
+
+static ServerSetting *server_settings = NULL;
+static int	nserver_settings = 0;
+
+static struct config_generic **
+every_setting(int *n)
+{
+#if PG_VERSION_NUM >= 160000
+	return get_guc_variables(n);
+#else
+	*n = GetNumConfigOptions();
+	return get_guc_variables();
+#endif
+}
+
+static void
+remember_server_settings(void)
+{
+	MemoryContext old = MemoryContextSwitchTo(TopMemoryContext);
+	struct config_generic **vars = every_setting(&nserver_settings);
+	int			i;
+
+	server_settings = palloc(sizeof(ServerSetting) * Max(nserver_settings, 1));
+	for (i = 0; i < nserver_settings; i++)
+	{
+		const char *value = GetConfigOption(vars[i]->name, false, false);
+
+		server_settings[i].name = pstrdup(vars[i]->name);
+		/* A string setting with no value yet, before Postgres 16. */
+		server_settings[i].value = pstrdup(value ? value : "");
+		server_settings[i].source = vars[i]->source;
+	}
+	MemoryContextSwitchTo(old);
+}
+
+/*
+ * Takes the login's settings back. A setting's source is what lets a reload reach it, and a login's outranks the file's, so the source goes back too: set_config_option has no way to lower one. PGC_S_DEFAULT stands as PGC_S_DYNAMIC_DEFAULT, since a source of PGC_S_DEFAULT also means not being on a list of Postgres's own. A placeholder stays, empty, as one does in a session after a local value: nothing removes one.
+ */
+static void
+forget_login_settings(void)
+{
+	MemoryContext old = MemoryContextSwitchTo(TopMemoryContext);
+	int			n;
+	struct config_generic **vars = every_setting(&n);
+	int			i;
+
+	for (i = 0; i < n; i++)
+	{
+		struct config_generic *var = vars[i];
+		const char *value = "";
+		GucSource	source = PGC_S_DYNAMIC_DEFAULT;
+		int			j;
+
+		if (var->source != PGC_S_GLOBAL && var->source != PGC_S_DATABASE && var->source != PGC_S_USER && var->source != PGC_S_DATABASE_USER)
+			continue;
+		/* Kyber's own limit this worker, and a database's are how it is given them; so with what its decoding reads, which no run does. */
+		if (strcmp(var->name, "session_authorization") == 0 || pg_strncasecmp(var->name, "kyber.", 6) == 0 ||
+			strcmp(var->name, "logical_decoding_work_mem") == 0 || strcmp(var->name, "debug_logical_replication_streaming") == 0)
+			continue;
+		for (j = 0; j < nserver_settings; j++)
+			if (strcmp(server_settings[j].name, var->name) == 0)
+			{
+				value = server_settings[j].value;
+				if (server_settings[j].source != PGC_S_DEFAULT)
+					source = server_settings[j].source;
+				break;
+			}
+		var->source = source;
+		var->reset_source = source;
+		(void) set_config_option(var->name, value, PGC_SUSET, source, GUC_ACTION_SET, true, WARNING, false);
+	}
+	for (i = 0; i < nserver_settings; i++)
+	{
+		pfree(server_settings[i].name);
+		pfree(server_settings[i].value);
+	}
+	pfree(server_settings);
+	server_settings = NULL;
+	MemoryContextSwitchTo(old);
+}
+
 PGDLLEXPORT void kyber_worker_main(Datum arg);
 
 void
@@ -6703,8 +6936,10 @@ kyber_worker_main(Datum arg)
 		elog(ERROR, "kyber: no slot for this database's worker");
 	/* Before the connection, which can refuse this worker (a database that takes none): the slot must not stay marked as starting, or no worker starts for it again. */
 	before_shmem_exit(worker_exit, PointerGetDatum(my_db));
+	remember_server_settings();
 	BackgroundWorkerInitializeConnectionByOid(dboid, InvalidOid, 0);
 	before_shmem_exit(note_session_ended, (Datum) 0);
+	forget_login_settings();
 	RegisterTimeout(USER_TIMEOUT, rerun_overran);
 	/* From the file or ALTER DATABASE too: a rerun's error is its query's, and a batch is no client's transaction. */
 	SetConfigOption("exit_on_error", "off", PGC_SUSET, PGC_S_OVERRIDE);
@@ -6760,6 +6995,7 @@ kyber_worker_main(Datum arg)
 				(errmsg("kyber's worker runs on a standby without hot_standby_feedback: vacuum on the primary can invalidate its slot"),
 				 errhint("Clients subscribe again each time it does. Set hot_standby_feedback = on.")));
 	(void) read_database_owner();
+	(void) read_role_settings();
 	budget_walk();
 
 	/* A new worker knows no subscription: what a previous one left queued goes before any client can reach this one. */
