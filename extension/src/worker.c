@@ -3625,6 +3625,21 @@ static uint64 overran_key = 0;
 static uint64 refused_key = 0;
 
 /*
+ * A function in a rerun set what makes an error, or a transaction's age, end the session, as a subscriber's settings cannot, and the worker starts with neither. Without a mark, its client's next subscribe would end the next worker too. Runs before the transaction's abort, which puts what it set back: it is registered after the connection, whose own callback aborts it.
+ */
+static void
+note_session_ended(int code, Datum arg)
+{
+	bool		ending = ExitOnAnyError;
+
+#if PG_VERSION_NUM >= 170000
+	ending = ending || TransactionTimeout > 0;
+#endif
+	if (overran_key == 0 && rerun_query != NULL && ending)
+		overran_key = key_hash(rerun_query->key, rerun_query->keylen);
+}
+
+/*
  * A function may catch a timeout's error (`EXCEPTION WHEN query_canceled`) and carry on, and only an end to the process stops it then. It is the signal `die` takes, so the error takes effect where any other would.
  */
 static void
@@ -3928,16 +3943,32 @@ delta_after_run(LiveQuery *q, SPIPlanPtr plan, LiveResult *result, uint64 stamp,
 }
 
 /*
- * A query's settings, for the subtransaction a run or the delta path works in. A value's binary form follows the client's encoding, and read sets, rows and the delta path's keys are compared in the server's: client_encoding stays as the worker set it. Nothing here reaches a client but through kyber.next.
+ * Settings a subscriber's array does not change. A value's binary form follows the client's encoding, and read sets, rows and the delta path's keys are compared in the server's: client_encoding stays as the worker set it, and nothing here reaches a client but through kyber.next. transaction_timeout and exit_on_error end the session, which here is the worker every subscriber in the database shares; its own limits on a run are kyber.rerun_timeout and a statement_timeout.
  */
+static bool
+setting_stays_the_workers(const char *name)
+{
+	return pg_strcasecmp(name, "client_encoding") == 0 || pg_strcasecmp(name, "transaction_timeout") == 0 || pg_strcasecmp(name, "exit_on_error") == 0;
+}
+
+/* A query's settings, for the subtransaction a run or the delta path works in. */
 static void
 apply_settings(LiveQuery *q)
 {
+	int			worker_work_mem = work_mem;
+	double		worker_hash_mem = hash_mem_multiplier;
 	int			i;
 
 	for (i = 0; i + 1 < q->nsettings; i += 2)
-		if (q->settings[i] && q->settings[i + 1] && pg_strcasecmp(q->settings[i], "client_encoding") != 0)
+		if (q->settings[i] && q->settings[i + 1] && !setting_stays_the_workers(q->settings[i]))
 			(void) set_config_option(q->settings[i], q->settings[i + 1], PGC_USERSET, PGC_S_SESSION, GUC_ACTION_LOCAL, true, ERROR, false);
+	/*
+	 * As with a timeout, a subscriber's settings can only tighten: this one process is every subscriber's, and one run in progress is outside kyber.max_worker_memory.
+	 */
+	if (work_mem > worker_work_mem)
+		(void) set_config_option("work_mem", psprintf("%d", worker_work_mem), PGC_USERSET, PGC_S_SESSION, GUC_ACTION_LOCAL, true, ERROR, false);
+	if (hash_mem_multiplier > worker_hash_mem)
+		(void) set_config_option("hash_mem_multiplier", psprintf("%.17g", worker_hash_mem), PGC_USERSET, PGC_S_SESSION, GUC_ACTION_LOCAL, true, ERROR, false);
 }
 
 /*
@@ -4001,7 +4032,7 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 		if (refused_key != 0 && key_hash(q->key, q->keylen) == refused_key)
 			ereport(ERROR,
 					(errcode(ERRCODE_QUERY_CANCELED),
-					 errmsg("The live query ended kyber's last worker, by taking no notice of kyber.rerun_timeout or by taking its replication slot, so this one refuses it")));
+					 errmsg("The live query ended kyber's last worker, by taking no notice of kyber.rerun_timeout, by taking its replication slot or by what its functions set (transaction_timeout, exit_on_error), so this one refuses it")));
 		arm_rerun_limits(q);
 		kyber_capture_begin();
 		AcceptInvalidationMessages();
@@ -6654,7 +6685,13 @@ kyber_worker_main(Datum arg)
 	/* Before the connection, which can refuse this worker (a database that takes none): the slot must not stay marked as starting, or no worker starts for it again. */
 	before_shmem_exit(worker_exit, PointerGetDatum(my_db));
 	BackgroundWorkerInitializeConnectionByOid(dboid, InvalidOid, 0);
+	before_shmem_exit(note_session_ended, (Datum) 0);
 	RegisterTimeout(USER_TIMEOUT, rerun_overran);
+	/* From the file or ALTER DATABASE too: a rerun's error is its query's, and a batch is no client's transaction. */
+	SetConfigOption("exit_on_error", "off", PGC_SUSET, PGC_S_OVERRIDE);
+#if PG_VERSION_NUM >= 170000
+	SetConfigOption("transaction_timeout", "0", PGC_SUSET, PGC_S_OVERRIDE);
+#endif
 	prev_needs_fmgr_hook = needs_fmgr_hook;
 	needs_fmgr_hook = refuse_dblink;
 	prev_planner_hook = planner_hook;

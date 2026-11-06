@@ -1,7 +1,7 @@
 // What one live query can do to the others inside the server: a rerun's limits, and what it leaves behind in the worker, the one session every subscriber shares.
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
-import { Postgres } from "../src/index.ts";
+import { LiveError, Postgres } from "../src/index.ts";
 import { liveSkip, sleep } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
@@ -392,6 +392,51 @@ describe("a rerun's limits", { skip: server }, () => {
     assert.match(refused.error ?? "", /refuses/);
     assert.ok((await first("select id from a where id = 2")).rows, "every other query carries on");
     await limits({ "kyber.rerun_timeout": "1000" });
+  });
+
+  test("a subscriber's settings tighten what a run may use, and cannot end the worker", { timeout: 60_000 }, async () => {
+    const [worker] = (await sql.query<{ w: string; h: string }>("select current_setting('work_mem') as w, current_setting('hash_mem_multiplier') as h")) as [{ w: string; h: string }];
+    const read = async (settings: Record<string, string>) => {
+      const live = await sql.watch<{ w: string; h: string }>("select current_setting('work_mem') as w, current_setting('hash_mem_multiplier') as h", [], { as: { settings } });
+      const row = live.data[0]!;
+      await live.close();
+      return row;
+    };
+    assert.deepEqual(await read({ work_mem: "1GB", hash_mem_multiplier: "1000" }), worker, "raised: the worker's own");
+    assert.deepEqual(await read({ work_mem: "64kB", hash_mem_multiplier: "1.5" }), { w: "64kB", h: "1.5" }, "lowered: as asked");
+    const before = (await state()).worker;
+    const settings = { exit_on_error: "on", ...(Number((await sql.query<{ v: string }>("show server_version_num"))[0]!.v) >= 170000 ? { transaction_timeout: "1" } : {}) };
+    await assert.rejects(sql.watch("select 1 / (id - id) as x from generate_series(1, 200000) id", [], { as: { settings } }), (e) => e instanceof LiveError && /division by zero/.test(e.message));
+    assert.equal((await state()).worker, before);
+  });
+
+  test("a function that sets what ends a session ends the worker once, and the next refuses its query", { timeout: 60_000 }, async () => {
+    await sql.query(`create or replace function ends_a_session() returns int language plpgsql set exit_on_error = on as $$ begin raise exception 'gone'; end $$`);
+    const statement = "select ends_a_session(), id from b where id = 3";
+    const before = await new Live().subscribe("select id from a where id = 3");
+    assert.ok((await before.next())?.rows);
+    const { worker } = await state();
+    await new Live().subscribe(statement);
+    for (let i = 0; i < 300 && (await state()).worker === worker; i++) await sleep(100);
+    assert.notEqual((await state()).worker, worker);
+    assert.match((await first(statement)).error ?? "", /refuses/);
+    assert.ok((await first("select id from a where id = 4")).rows, "every other query carries on");
+    await sql.query("drop function ends_a_session() cascade");
+  });
+
+  test("a worker takes neither setting from its database: a rerun's error stays its query's", { timeout: 120_000 }, async () => {
+    await admin.query(`alter database ${name} set exit_on_error = on`);
+    try {
+      await admin.query(`select pg_terminate_backend(pid) from pg_stat_activity where datname = '${name}' and backend_type = 'kyber worker'`);
+      for (let i = 0; i < 100 && (await admin.query(`select 1 from pg_replication_slots where database = '${name}' and active`)).length > 0; i++) await sleep(50);
+      const live = await sql.watch<{ x: number }>("select 1 as x");
+      const before = (await state()).worker;
+      await assert.rejects(sql.watch("select 1 / (x - x) as y from (values (1)) v (x)"), (e) => e instanceof LiveError && /division by zero/.test(e.message));
+      assert.equal((await state()).worker, before);
+      await live.close();
+    } finally {
+      await admin.query(`alter database ${name} reset exit_on_error`);
+    }
   });
 
   test("the query that ended the last worker is refused by the next that runs, past one whose connection was refused", { timeout: 60_000 }, async () => {
