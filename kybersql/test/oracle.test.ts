@@ -109,6 +109,11 @@ describe("the live oracle", { skip }, () => {
       }
     };
 
+    // Statistics moving under the runs: a plan can change, and no read set or result may depend on it.
+    const analyzer = async () => {
+      for (let i = 0; i < 5; i++) await sql.query(`analyze ${p}_projects, ${p}_members, ${p}_tasks`);
+    };
+
     // Every live result must come to equal a fresh run of its statement, each batch's events
     // rebuilding its value from the one before.
     const settle = async (when: string) => {
@@ -132,7 +137,7 @@ describe("the live oracle", { skip }, () => {
     for (let round = 0; round < rounds; round++) {
       // Concurrent transactions, for the races; a change one of them misses can hide behind a
       // later commit that reruns the query anyway, so then single writes, each checked alone.
-      await Promise.all([writer(), writer(), writer(), writer()]);
+      await Promise.all([writer(), writer(), writer(), writer(), analyzer()]);
       await settle(`round ${round}`);
       for (let step = 0; step < 6; step++) {
         const w = write();

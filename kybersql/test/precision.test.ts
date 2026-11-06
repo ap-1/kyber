@@ -131,6 +131,25 @@ describe("kyber's precision", { skip }, () => {
     await live.close();
   });
 
+  test("an ANALYZE that moves a table's statistics runs no query on it, and a later write still reaches it", async () => {
+    const live = await sql.watch<{ id: number }>(`select id from px_full where k = 9 order by id`, [], { key: (r) => r.id });
+    const reader = new Reader(live);
+    await reader.next();
+    const runs = await settled(live);
+    const stats = async () => (await sql.query<{ reltuples: number }>(`select reltuples from pg_class where relname = 'px_full'`))[0]!.reltuples;
+    const before = await stats();
+    await sql.query(`insert into px_full select g, 100000 + g, 'v' from generate_series(100000, 110000 + (random() * 1000)::int) g`);
+    await sql.query(`analyze px_full`);
+    assert.notEqual(await stats(), before, "the statistics moved");
+    await reader.none(400);
+    assert.equal(await settled(live), runs, "the ANALYZE ran the query again");
+    await sql.query(`insert into px_full values (200000 + (random() * 100000)::int, 9, 'after')`);
+    await reader.next();
+    assert.deepEqual(live.data, await sql.query(`select id from px_full where k = 9 order by id`));
+    await sql.query(`delete from px_full where id >= 100000`);
+    await live.close();
+  });
+
   test("REPLICA IDENTITY FULL: old rows are whole, and leaving the range is seen from them", async () => {
     const live = await sql.watch<{ id: number }>(`select id from px_full where k = 7 order by id`, [], { key: (r) => r.id });
     const reader = new Reader(live);

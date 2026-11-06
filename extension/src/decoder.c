@@ -39,6 +39,8 @@
 #include "catalog/pg_collation.h"
 #include "catalog/pg_language.h"
 #include "catalog/pg_proc.h"
+#include "catalog/pg_statistic.h"
+#include "catalog/pg_statistic_ext_data.h"
 #include "catalog/pg_type.h"
 #include "common/hashfn.h"
 #include "fmgr.h"
@@ -57,6 +59,11 @@
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/rel.h"
+#if PG_VERSION_NUM >= 160000
+#include "utils/relfilenumbermap.h"
+#else
+#include "utils/relfilenodemap.h"
+#endif
 #include "utils/snapmgr.h"
 #include "utils/syscache.h"
 #include "utils/typcache.h"
@@ -1697,6 +1704,40 @@ compare_oids(const void *a, const void *b)
 	return x < y ? -1 : x > y;
 }
 
+/* The TOAST tables of the catalogs ANALYZE writes, whose OIDs are fixed and have no name in the headers. */
+#define PG_STATISTIC_TOAST 2840
+#define PG_STATISTIC_EXT_DATA_TOAST 3430
+
+/*
+ * Whether every catalog row this transaction wrote is a statistics row, or it wrote none. ANALYZE's
+ * transaction is one: pg_statistic, and relpages and reltuples written in place into pg_class, which
+ * logs no version of the row but logs the relation's message all the same, for decoding's caches.
+ * No result reads a statistic, since a live query is refused the catalogs and the functions that
+ * would show one: it changes what a plan costs, and a run's read set speaks for that run whichever
+ * plan ran. All DDL writes some other catalog's row, and logs that row's command ids here, under the
+ * top-level transaction whichever subtransaction wrote it.
+ */
+static bool
+wrote_only_statistics(ReorderBufferTXN *txn)
+{
+	dlist_iter	iter;
+
+	dlist_foreach(iter, &txn->tuplecids)
+	{
+		ReorderBufferChange *change = dlist_container(ReorderBufferChange, node, iter.cur);
+		Oid			relid;
+
+#if PG_VERSION_NUM >= 160000
+		relid = RelidByRelfilenumber(change->data.tuplecid.locator.spcOid, change->data.tuplecid.locator.relNumber);
+#else
+		relid = RelidByRelfilenode(change->data.tuplecid.node.spcNode, change->data.tuplecid.node.relNode);
+#endif
+		if (relid != StatisticRelationId && relid != StatisticExtDataRelationId && relid != PG_STATISTIC_TOAST && relid != PG_STATISTIC_EXT_DATA_TOAST)
+			return false;
+	}
+	return true;
+}
+
 /*
  * The subscriptions that depend on a relation this transaction's DDL invalidated are reached, by the
  * messages the transaction logged, from `from` on, all of them in its own record of them. Never by
@@ -2094,8 +2135,9 @@ kyber_commit(LogicalDecodingContext *ctx, ReorderBufferTXN *txn, XLogRecPtr comm
 	ListCell   *lc;
 	bool		first = true;
 
-	/* This transaction's DDL reaches the queries that depend on it. */
-	reach_invalidated(st, txn, 0);
+	/* This transaction's DDL reaches the queries that depend on it. A stream never takes this short cut: an ANALYZE is never so large. */
+	if (txn->ninvalidations > 0 && !wrote_only_statistics(txn))
+		reach_invalidated(st, txn, 0);
 	note_commit(st, txn->xid, txn->end_lsn);
 	if (st->hits == NIL)
 		return;
