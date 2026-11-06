@@ -201,6 +201,40 @@ describe("the delta path", { skip }, () => {
     await list.close();
   });
 
+  test("columns a change's tuple holds, and one it does not: stored generated, added with a default, after a dropped one; virtual", async () => {
+    await sql.query("create table delta_gen (id int primary key, gone text, owner int not null, a int, s int generated always as (a * 2) stored) with (autovacuum_enabled = false)");
+    await sql.query("create index on delta_gen (owner)");
+    await sql.query("insert into delta_gen (id, gone, owner, a) select g, 'g', g % 40, g from generate_series(1, 2000) g");
+    await sql.query("alter table delta_gen add column added text default 'was missing'");
+    await sql.query("alter table delta_gen drop column gone");
+    await sql.query("analyze delta_gen");
+    const text = "select id, a, s, added from delta_gen where owner = 1 order by s, id";
+    const live = await sql.watch<{ id: number; s: number; added: string }>(text, [], { key: (r) => r.id });
+    await live.sync();
+    assert.equal(live.data[0]!.added, "was missing");
+    await same(live, text, [], () => sql.query("update delta_gen set a = 100000 where id = 1"), delta, "a row of before the column: the stored value, and the default");
+    assert.deepEqual([live.data.at(-1)!.s, live.data.at(-1)!.added], [200000, "was missing"]);
+    await same(live, text, [], () => sql.query("insert into delta_gen (id, owner, a, added) values (5001, 1, 0, 'mine')"), delta, "a new row");
+    assert.equal(live.data[0]!.s, 0);
+    await same(live, text, [], () => sql.query("delete from delta_gen where id = 41"), delta, "a row of before the column leaves by its key");
+    await live.close();
+    const [{ version }] = (await sql.query<{ version: number }>("select current_setting('server_version_num')::int4 as version")) as [{ version: number }];
+    if (version < 180000) return;
+    await sql.query("create table delta_virt (id int primary key, owner int not null, a int, v int generated always as (a * 2) virtual) with (autovacuum_enabled = false)");
+    await sql.query("create index on delta_virt (owner)");
+    await sql.query("insert into delta_virt select g, g % 40, g from generate_series(1, 2000) g");
+    await sql.query("analyze delta_virt");
+    for (const virt of ["select id, a, v from delta_virt where owner = 1 order by id", "select id, a from delta_virt where owner = 2 and v > 0 order by id", "select id, v + 1 as w from delta_virt where owner = 3 order by id", "select id, v from delta_virt where owner = 4 order by v, id", "select * from delta_virt where id = 5"]) {
+      const off = await sql.watch<Record<string, unknown>>(virt);
+      await same(off, virt, [], () => sql.query("update delta_virt set a = a + 1 where owner in (1, 2, 3, 4) or id = 5"), rerun, `it runs: ${virt}`);
+      await off.close();
+    }
+    const unread = "select id, a from delta_virt where owner = 6 order by id";
+    const fine = await sql.watch<Record<string, unknown>>(unread);
+    await same(fine, unread, [], () => sql.query("update delta_virt set a = a + 1 where id = 6"), delta, "a virtual column it does not read is no matter");
+    await fine.close();
+  });
+
   test("a row moves out of the filter, into it, and to another place in the order", async () => {
     const t = await table();
     const text = `select id, title, n from ${t} where owner = $1 and n >= 0 order by n desc, id`;

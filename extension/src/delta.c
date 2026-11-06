@@ -40,6 +40,7 @@
 #include "access/table.h"
 #include "access/transam.h"
 #include "catalog/index.h"
+#include "catalog/pg_attribute.h"
 #include "catalog/pg_class.h"
 #include "catalog/pg_index.h"
 #include "catalog/pg_opclass.h"
@@ -263,7 +264,13 @@ unsafe_expr(Node *node, void *context)
 			{
 				Var		   *var = (Var *) node;
 
-				if (var->varlevelsup != 0 || var->varattno <= 0)
+				Form_pg_attribute att;
+
+				if (var->varlevelsup != 0 || var->varattno <= 0 || var->varattno > check->plan->desc->natts)
+					return true;
+				att = TupleDescAttr(check->plan->desc, var->varattno - 1);
+				/* Only a value a row holds, or a stored generated one: a virtual column is computed where it is read, and a change's tuple holds NULL for it. */
+				if (att->attisdropped || (att->attgenerated != '\0' && att->attgenerated != ATTRIBUTE_GENERATED_STORED))
 					return true;
 				check->plan->needed = bms_add_member(check->plan->needed, var->varattno);
 				return false;
