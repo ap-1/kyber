@@ -304,7 +304,6 @@ typedef struct State
 	OpenHits   *stream_hits;	/* the list of st->xid, once it has one */
 } State;
 
-/* The plugin's state in this process, for the relcache callback, which takes no argument of it. */
 
 /*
  * A value's binary form, as its type's send function writes it, for the types whose equal values
@@ -1707,13 +1706,7 @@ compare_oids(const void *a, const void *b)
 #define PG_STATISTIC_EXT_DATA_TOAST 3430
 
 /*
- * Whether every catalog row this transaction wrote is a statistics row, or it wrote none. ANALYZE's
- * transaction is one: pg_statistic, and relpages and reltuples written in place into pg_class, which
- * logs no version of the row but logs the relation's message all the same, for decoding's caches.
- * No result reads a statistic, since a live query is refused the catalogs and the functions that
- * would show one: it changes what a plan costs, and a run's read set speaks for that run whichever
- * plan ran. All DDL writes some other catalog's row, and logs that row's command ids here, under the
- * top-level transaction whichever subtransaction wrote it.
+ * Whether every catalog row this transaction wrote is a statistics row, or it wrote none. ANALYZE's transaction is one: pg_statistic, and relpages and reltuples written in place into pg_class, which logs no version of the row but logs the relation's message all the same, for decoding's caches. No result reads a statistic, since a live query is refused the catalogs and the functions that would show one: it changes what a plan costs, and a run's read set speaks for that run whichever plan ran. All DDL writes some other catalog's row, and logs that row's command ids here, under the top-level transaction whichever subtransaction wrote it.
  */
 static bool
 wrote_only_statistics(ReorderBufferTXN *txn)
@@ -1737,10 +1730,7 @@ wrote_only_statistics(ReorderBufferTXN *txn)
 }
 
 /*
- * The subscriptions that depend on a relation this transaction's DDL invalidated are reached, by the
- * messages the transaction logged, from `from` on, all of them in its own record of them. Never by
- * what this process's relcache callback sees: decoding runs the messages of every transaction there,
- * at any time, and so do other sessions' through the queue. None of those says anything of this commit.
+ * The subscriptions that depend on a relation this transaction's DDL invalidated are reached, by the messages the transaction logged, from `from` on, all of them in its own record of them. Never by the messages this process executes: decoding runs every transaction's there, at any time, and other sessions' come in through the queue. None of those says anything of this commit.
  */
 static void
 reach_invalidated(State *st, ReorderBufferTXN *txn, uint32 from)
