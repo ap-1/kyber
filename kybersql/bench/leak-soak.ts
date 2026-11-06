@@ -152,9 +152,10 @@ const longWatch = (name: string, rows: number, perRound: number, open: (c: Ctx, 
     st.live = await open(c, st, `select id, n, title from ${st.t} order by id`);
   },
   async round(_c, st) {
-    await writes(st.w, st.t, perRound, rows);
+    // A commit that changes every row: so many events a commit that a run reaches millions, and a value query has one row to change.
+    for (let i = 0; i < perRound; i++) await st.w.query(`update ${st.t} set n = n + 1`);
     await st.live.sync({ timeout: LONG });
-    return after ? after(st) : perRound;
+    return after ? after(st) : perRound * rows;
   },
   async done(_c, st) {
     await st.live.close();
@@ -163,7 +164,7 @@ const longWatch = (name: string, rows: number, perRound: number, open: (c: Ctx, 
 });
 
 const scenarios: Scenario[] = [
-  longWatch("watch-list-handlers", 100, 500, (c, st, text) => {
+  longWatch("watch-list-handlers", 100, 50, (c, st, text) => {
     st.seen = 0;
     return (st.c ??= c.client({ max: 2 })).watch(text, [], {
       key: (r: { id: number }) => r.id,
@@ -177,7 +178,7 @@ const scenarios: Scenario[] = [
     st.c ??= c.client({ max: 2 });
     return st.c.watch(standardOne(`select id, n from ${st.t} where id = $1`), { id: 1 } as never, {} as never) as never;
   }),
-  longWatch("watch-iterator", 100, 500, async (c, st, text) => {
+  longWatch("watch-iterator", 100, 50, async (c, st, text) => {
     st.c ??= c.client({ max: 2 });
     const live = await st.c.watch(text, [], { key: (r: { id: number }) => r.id });
     st.seen = 0;
@@ -186,7 +187,7 @@ const scenarios: Scenario[] = [
     })();
     return live;
   }),
-  longWatch("watch-batches", 100, 500, async (c, st, text) => {
+  longWatch("watch-batches", 100, 50, async (c, st, text) => {
     st.c ??= c.client({ max: 2 });
     const live: LiveQuery<any> = await st.c.watch(text, [], { key: (r: { id: number }) => r.id });
     st.seen = 0;
@@ -478,6 +479,15 @@ async function costs(c: Ctx): Promise<Record<string, number>> {
     out.plain_query_bytes_per_row = ((await heapNow()) - empty) / rows.length;
     rows.length = 0;
   }
+  // What a live query keeps of the commits deliveries named, for awaitTxId: the latest thousand, each a string of its own.
+  {
+    const one = await sql.watch("select id, n from lk_cost where id = 1", []);
+    const before = await heapNow();
+    await caughtUp(c, "lk_cost", { id: 1, rows: 1 }, one, w, 1500);
+    out.named_txids_bytes_per_live_query = (await heapNow()) - before;
+    await one.close();
+  }
+
   const base = await heapNow();
   const live = await sql.watch(text, [], { key: (r: { id: number }) => r.id });
   out.watch_10000_rows_bytes_per_row = ((await heapNow()) - base) / 10_000;
@@ -487,15 +497,6 @@ async function costs(c: Ctx): Promise<Record<string, number>> {
   await w.query("update lk_cost set n = n + 1");
   await live.sync({ timeout: LONG });
   out.watch_10000_rows_after_every_row_changed_bytes_per_row = ((await heapNow()) - base) / 10_000;
-
-  // What a live query keeps of the commits deliveries named, for awaitTxId: the latest thousand, each a string of its own.
-  {
-    const one = await sql.watch("select id, n from lk_cost where id = 1", []);
-    const before = await heapNow();
-    await caughtUp(c, "lk_cost", { id: 1, rows: 1 }, one, w, 1500);
-    out.named_txids_bytes_per_live_query = (await heapNow()) - before;
-    await one.close();
-  }
 
   // A reader that stopped: it asked for an iterator, and took nothing more.
   const small = await sql.watch("select id, n, title from lk_cost where id <= 100 order by id", [], { key: (r: { id: number }) => r.id });

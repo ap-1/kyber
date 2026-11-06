@@ -430,6 +430,99 @@ const scenarios: Scenario[] = [
     },
   },
   {
+    // The worst of it: channels that stop reading on every size class in turn, sparsely, while others fill the area and free it, so that a few small bodies keep every superblock. A reader that keeps up, taking large bodies, must never be the one evicted.
+    name: "shm-fragmentation-worst",
+    perOp: 1024 * 1024,
+    floor: 256 * 1024 * 1024,
+    async setup(c, st) {
+      await c.root.query("alter system set kyber.delivery_memory = '8MB'");
+      await c.root.query("select pg_reload_conf()");
+      await sleep(200);
+      await c.admin.query("drop table if exists lk_worst");
+      await c.admin.query("create table lk_worst (id int primary key, n int not null, pad text not null)");
+      await c.admin.query("alter table lk_worst alter pad set storage external");
+      st.widths = [96, 160, 240, 400, 640, 1000, 1600, 2600, 4000, 6000];
+      await c.admin.query("insert into lk_worst select i, 0, repeat('w', s) from unnest($1::int[]) with ordinality t(s, i)", [`{${st.widths.join(",")}}`]);
+      await c.admin.query("insert into lk_worst select 100 + i, 0, repeat('w', s) from unnest($1::int[]) with ordinality t(s, i)", [`{${st.widths.join(",")}}`]);
+      await c.admin.query("insert into lk_worst values (500, 0, repeat('B', 1500000))");
+      st.w = c.client({ max: 2 });
+      st.k = 0;
+      const sub = async (x: any, text: string, params: string[] = []) => {
+        const r = await x.c.query("select id::text, epoch::text from kyber.subscribe($1::bigint, $2, $3::text[], null, null)", [x.ch, text, lit(params)]);
+        x.epoch = r[0].epoch;
+      };
+      st.sub = sub;
+      st.read = async (x: any, ms: number) => {
+        for (;;) {
+          const rows = await x.c.query("select seq::text, sub::text, length(body) as l, left(body, 30) as head from kyber.next($1::bigint, $2::bigint, $3::int, $4::bigint)", [x.ch, x.after, ms, x.epoch]);
+          for (const r of rows) if (BigInt(r.seq) > BigInt(x.after)) x.after = r.seq;
+          if (rows.length < 1000) return rows;
+        }
+      };
+      st.big = { c: c.client({ max: 1 }), ch: channelOf(), epoch: "0", after: "0" };
+      await sub(st.big, "select id, n, pad from lk_worst where id = 500");
+      st.lost = 0;
+      st.large = 0;
+      st.stopping = false;
+      st.reader = (async () => {
+        while (!st.stopping) {
+          const rows = await st.big.c.query("select seq::text, sub::text, length(body) as l, left(body, 30) as head from kyber.next($1::bigint, $2::bigint, 200, $3::bigint)", [st.big.ch, st.big.after, st.big.epoch]);
+          for (const r of rows) {
+            if (BigInt(r.seq) > BigInt(st.big.after)) st.big.after = r.seq;
+            if (r.l > 1_000_000) st.large++;
+            if (r.head.includes('"expired"')) {
+              st.lost++;
+              await sub(st.big, "select id, n, pad from lk_worst where id = 500");
+            }
+          }
+        }
+      })();
+      st.before = await server(c.admin);
+    },
+    async round(c, st) {
+      const k = st.k++ % st.widths.length;
+      const id = k + 1;
+      const width = st.widths[k];
+      const open = () => ({ c: new Postgres(c.url, { max: 1 }), ch: channelOf(), epoch: "0", after: "0" });
+      const straggler = open();
+      await st.sub(straggler, "select id, n, pad from lk_worst where id = $1", [String(100 + id)]);
+      await st.read(straggler, 2000);
+      const fast = [open(), open(), open(), open()];
+      for (let i = 0; i < 4; i++) await st.sub(fast[i], "select id, n, pad, $1::int as who from lk_worst where id = $2", [String(i), String(id)]);
+      for (const f of fast) await st.read(f, 2000);
+      const body = width + 150;
+      const bodies = Math.floor((1.8 * 1024 * 1024) / body);
+      const every = Math.max(1, Math.floor(65536 / body / 5));
+      for (let i = 0; i < bodies; i++) {
+        await st.w.query("update lk_worst set n = n + 1 where id = $1", [id]);
+        if (i % every === 0) await st.w.query("update lk_worst set n = n + 1 where id = $1", [100 + id]);
+      }
+      await sleep(300);
+      for (const f of fast) await st.read(f, 50).catch(() => []);
+      await st.w.query("update lk_worst set n = n + 1 where id = 500");
+      await sleep(200);
+      await Promise.allSettled(fast.map((f) => f.c.end()));
+      // The straggler stays silent for its lease, as a paused process would.
+      (st.stragglers ??= []).push(straggler.c);
+      while (st.stragglers.length > 10) await st.stragglers.shift().end();
+      return bodies;
+    },
+    async measure(c, st) {
+      const s = await server(c.admin);
+      return { value: mapped(s.worker!) ?? 0, series: { undelivered: s.undelivered_bytes!, evictions: s.evictions! - st.before.evictions, reader_evicted: st.lost, large_read: st.large } };
+    },
+    async done(c, st) {
+      st.stopping = true;
+      await st.reader.catch(() => {});
+      await Promise.allSettled((st.stragglers ?? []).map((x: Postgres) => x.end()));
+      await c.root.query("alter system reset kyber.delivery_memory");
+      await c.root.query("select pg_reload_conf()");
+    },
+    judge(_samples, st) {
+      return st.lost > 0 ? `the reader that kept up was evicted ${st.lost} times` : null;
+    },
+  },
+  {
     // What decoding leaves on disk, with streamed transactions that commit and that abort: past a checkpoint, only what the slot still needs.
     name: "disk-streaming",
     perOp: 1024,
