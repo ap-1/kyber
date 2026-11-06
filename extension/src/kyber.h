@@ -52,6 +52,7 @@
 extern int kyber_max_result_rows;
 extern int kyber_max_result_bytes;
 extern int kyber_max_worker_memory;
+extern int kyber_max_databases;
 extern bool kyber_worker_enabled;
 extern int kyber_rerun_timeout;
 extern int kyber_rerun_lock_timeout;

@@ -154,7 +154,6 @@
 
 #include "kyber.h"
 
-#define KYBER_MAX_DBS 32
 #define LEASE_SECONDS 60
 /* How often a clients' wakeups go out while a batch runs: bodies are readable as soon as they are queued. */
 #define WAKE_EVERY_MS 2
@@ -269,13 +268,16 @@ typedef struct KyberShared
 {
 	slock_t		mutex;
 	pg_atomic_uint64 next_id;
+	pg_atomic_uint64 claims;	/* how many times a database has taken a slot */
 	/* A slot may have nobody to come back for it: a server started, or a worker with subscriptions ended. */
 	bool		sweep_needed;
 	TimestampTz sweep_after;
 	TimestampTz keep_until;		/* a slot of this copy of the cluster waits this long for its clients; 0 when not reckoned yet */
 	uint64		slot_tag;		/* this copy of the cluster, in its slots' names */
-	KyberDb		dbs[KYBER_MAX_DBS];
+	KyberDb		dbs[FLEXIBLE_ARRAY_MEMBER];	/* kyber.max_databases of them */
 } KyberShared;
+
+#define KYBER_SHARED_SIZE() add_size(offsetof(KyberShared, dbs), mul_size(kyber_max_databases, sizeof(KyberDb)))
 
 static KyberShared *shared = NULL;
 
@@ -290,7 +292,7 @@ kyber_shmem_request(void)
 {
 	if (prev_shmem_request)
 		prev_shmem_request();
-	RequestAddinShmemSpace(add_size(MAXALIGN(sizeof(KyberShared)), kyber_delivery_shmem_size()));
+	RequestAddinShmemSpace(add_size(MAXALIGN(KYBER_SHARED_SIZE()), kyber_delivery_shmem_size()));
 }
 #endif
 
@@ -349,17 +351,18 @@ kyber_shmem_startup(void)
 	if (prev_shmem_startup)
 		prev_shmem_startup();
 	LWLockAcquire(AddinShmemInitLock, LW_EXCLUSIVE);
-	shared = ShmemInitStruct("kyber", sizeof(KyberShared), &found);
+	shared = ShmemInitStruct("kyber", KYBER_SHARED_SIZE(), &found);
 	if (!found)
 	{
 		int			i;
 
-		memset(shared, 0, sizeof(KyberShared));
+		memset(shared, 0, KYBER_SHARED_SIZE());
 		SpinLockInit(&shared->mutex);
 		pg_atomic_init_u64(&shared->next_id, 1);
+		pg_atomic_init_u64(&shared->claims, 1);
 		shared->sweep_needed = true;
 		shared->slot_tag = cluster_tag();
-		for (i = 0; i < KYBER_MAX_DBS; i++)
+		for (i = 0; i < kyber_max_databases; i++)
 		{
 			ConditionVariableInit(&shared->dbs[i].cv);
 			pg_atomic_init_u64(&shared->dbs[i].client_seen, 0);
@@ -386,7 +389,7 @@ kyber_worker_init(void)
 	prev_shmem_request = shmem_request_hook;
 	shmem_request_hook = kyber_shmem_request;
 #else
-	RequestAddinShmemSpace(add_size(MAXALIGN(sizeof(KyberShared)), kyber_delivery_shmem_size()));
+	RequestAddinShmemSpace(add_size(MAXALIGN(KYBER_SHARED_SIZE()), kyber_delivery_shmem_size()));
 #endif
 	prev_shmem_startup = shmem_startup_hook;
 	shmem_startup_hook = kyber_shmem_startup;
@@ -419,6 +422,7 @@ static KyberDb *
 claim_slot(KyberDb *db, Oid dboid)
 {
 	db->dboid = dboid;
+	pg_atomic_fetch_add_u64(&shared->claims, 1);
 	db->slot = SLOT_NONE;
 	db->failure[0] = '\0';
 	db->closing_until = 0;
@@ -468,17 +472,17 @@ find_db(Oid dboid, bool *launch)
 	int			i;
 
 	SpinLockAcquire(&shared->mutex);
-	for (i = 0; i < KYBER_MAX_DBS && db == NULL; i++)
+	for (i = 0; i < kyber_max_databases && db == NULL; i++)
 		if (shared->dbs[i].dboid == dboid)
 			db = &shared->dbs[i];
-	for (i = 0; i < KYBER_MAX_DBS && db == NULL && launch; i++)
+	for (i = 0; i < kyber_max_databases && db == NULL && launch; i++)
 		if (shared->dbs[i].dboid == InvalidOid)
 			db = claim_slot(&shared->dbs[i], dboid);
 	/* One whose last worker ended over a query goes last: its mark is what makes that database's next worker refuse the query. */
-	for (i = 0; i < KYBER_MAX_DBS && db == NULL && launch; i++)
+	for (i = 0; i < kyber_max_databases && db == NULL && launch; i++)
 		if (shared->dbs[i].pid == 0 && !shared->dbs[i].starting && shared->dbs[i].overran == 0)
 			db = claim_slot(&shared->dbs[i], dboid);
-	for (i = 0; i < KYBER_MAX_DBS && db == NULL && launch; i++)
+	for (i = 0; i < kyber_max_databases && db == NULL && launch; i++)
 		if (shared->dbs[i].pid == 0 && !shared->dbs[i].starting && shared->dbs[i].closing_until <= now)
 			db = claim_slot(&shared->dbs[i], dboid);
 	if (db != NULL && launch && db->pid == 0 && !db->starting && db->closing_until <= now)
@@ -550,7 +554,10 @@ ensure_worker(void)
 	refuse_no_worker();
 	db = find_db(MyDatabaseId, &launch);
 	if (db == NULL)
-		ereport(ERROR, (errmsg("kyber runs workers for at most %d databases at once", KYBER_MAX_DBS)));
+		ereport(ERROR,
+				(errcode(ERRCODE_CONFIGURATION_LIMIT_EXCEEDED),
+				 errmsg("live queries are running in %d databases, the most kyber.max_databases allows", kyber_max_databases),
+				 errhint("Close them in a database with none to spare, or raise kyber.max_databases and restart: each takes a little over 2 kB of shared memory, and a worker, so max_worker_processes must allow for it too.")));
 	pg_atomic_write_u64(&db->client_seen, (uint64) GetCurrentTimestamp());
 	if (launch)
 	{
@@ -600,8 +607,9 @@ ensure_worker(void)
 				db->starting = false;
 				SpinLockRelease(&shared->mutex);
 				ereport(ERROR,
-						(errmsg("could not start kyber's worker"),
-						 errhint("Raise max_worker_processes: each database with live queries runs one worker.")));
+						(errcode(ERRCODE_CONFIGURATION_LIMIT_EXCEEDED),
+						 errmsg("could not start kyber's worker: every worker max_worker_processes (%d) allows is in use", max_worker_processes),
+						 errhint("Raise max_worker_processes and restart: each database with live queries runs one worker, beside the server's others.")));
 			}
 		}
 	}
@@ -2017,6 +2025,9 @@ sweep_slots(void)
 static void
 wake_callback(XactEvent event, void *arg)
 {
+	static KyberDb *commit_db = NULL;
+	static uint64 commit_claims = 0;
+	uint64		claims;
 	int			i;
 
 	if (shared == NULL || my_db != NULL)
@@ -2028,15 +2039,23 @@ wake_callback(XactEvent event, void *arg)
 		return;
 	if (!TransactionIdIsValid(GetTopTransactionIdIfAny()))
 		return;
-	for (i = 0; i < KYBER_MAX_DBS; i++)
-		if (shared->dbs[i].dboid == MyDatabaseId)
-		{
-			Latch	   *latch = shared->dbs[i].latch;
+	/* Every commit in every backend comes here, and there may be thousands of slots: each backend remembers its database's until a slot changes hands. */
+	claims = pg_atomic_read_u64(&shared->claims);
+	if (claims != commit_claims)
+	{
+		commit_db = NULL;
+		for (i = 0; i < kyber_max_databases && commit_db == NULL; i++)
+			if (shared->dbs[i].dboid == MyDatabaseId)
+				commit_db = &shared->dbs[i];
+		commit_claims = claims;
+	}
+	if (commit_db != NULL)
+	{
+		Latch	   *latch = commit_db->latch;
 
-			if (latch)
-				SetLatch(latch);
-			return;
-		}
+		if (latch)
+			SetLatch(latch);
+	}
 }
 
 /* Wakes a database's worker, for a channel with room again or, with `sweep`, one that lost its lease. */
@@ -2047,7 +2066,7 @@ kyber_worker_wake(Oid dboid, bool sweep)
 	int			i;
 
 	SpinLockAcquire(&shared->mutex);
-	for (i = 0; i < KYBER_MAX_DBS; i++)
+	for (i = 0; i < kyber_max_databases; i++)
 		if (shared->dbs[i].dboid == dboid)
 		{
 			if (sweep)
@@ -6785,10 +6804,10 @@ close_worker(const char *name, bool idle_only)
 		return NULL;
 #endif
 	SpinLockAcquire(&shared->mutex);
-	for (i = 0; i < KYBER_MAX_DBS && db == NULL; i++)
+	for (i = 0; i < kyber_max_databases && db == NULL; i++)
 		if (shared->dbs[i].dboid == dboid)
 			db = &shared->dbs[i];
-	for (i = 0; i < KYBER_MAX_DBS && db == NULL; i++)
+	for (i = 0; i < kyber_max_databases && db == NULL; i++)
 		if (shared->dbs[i].pid == 0 && !shared->dbs[i].starting && shared->dbs[i].closing_until <= now)
 			db = claim_slot(&shared->dbs[i], dboid);
 	if (db != NULL && idle_only && db->nsubs > 0)

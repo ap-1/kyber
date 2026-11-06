@@ -91,7 +91,7 @@ Results and requests travel through shared memory, never a table (`extension/src
 
 | | |
 | --- | --- |
-| What holds it | One dynamic shared memory area for the server, made at its first subscription and growing on use. A server that preloads kyber and runs no live query reserves 82 kB more at startup than it would otherwise (82,432 bytes of its fixed shared memory measured on 18 and 19, its table of databases nearly all of it), and maps nothing |
+| What holds it | One dynamic shared memory area for the server, made at its first subscription and growing on use. A server that preloads kyber and runs no live query reserves 83 kB more at startup than it would otherwise (82,688 bytes of its fixed shared memory measured on 18, nearly all of it its table of databases: `kyber.max_databases`, 32 by default, at 2,560 bytes each), and maps nothing |
 | The limit | `kyber.delivery_memory`, 64 MB by default (`SIGHUP`): what bodies may hold in the area, over every database. The area maps at most twice that, since it grows by doubling and a large body needs one piece. A channel, one client process's, may hold a quarter of the limit |
 | A channel past its share | Evicted, as a channel silent for a lease is: its bodies are freed, its subscriptions dropped, and its next `kyber.next` says `{"expired":true}`, once, so the client subscribes again and gets each result whole, as a resync. No other channel notices |
 | A first result | Waits for its channel's room, and does not hold back the position others wait for. A client subscribing to more than a channel holds gets its results as fast as it reads them |

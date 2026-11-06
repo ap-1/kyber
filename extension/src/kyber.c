@@ -7,6 +7,8 @@
  */
 #include "postgres.h"
 
+#include "miscadmin.h"
+
 #include "fmgr.h"
 #include "utils/builtins.h"
 #include "utils/guc.h"
@@ -29,6 +31,9 @@ int			kyber_max_result_bytes = 8 * 1024 * 1024;
 
 /* The most memory, in kB, one database's worker may hold in live queries; 0 for no limit. Its default is for the smallest instance a host runs, with 1 GB of RAM. */
 int			kyber_max_worker_memory = 64 * 1024;
+
+/* How many databases may have a worker for live queries at once. */
+int			kyber_max_databases = 32;
 
 /* Whether this server runs a worker for live queries: off, a server preloads kyber and refuses them. */
 bool		kyber_worker_enabled = true;
@@ -71,6 +76,12 @@ _PG_init(void)
 							"The most memory one database's worker may hold in live queries; 0 for no limit.",
 							"Past it, a new subscription is refused, and a query whose result grows past it ends, each with an error naming this setting.",
 							&kyber_max_worker_memory, 64 * 1024, 0, PG_INT32_MAX, PGC_SUSET, GUC_UNIT_KB, NULL, NULL, NULL);
+	/* Sizes shared memory, so only when preloaded: Postgres ends a session that defines such a setting later, and a CREATE EXTENSION loads this library into its session without preload. */
+	if (process_shared_preload_libraries_in_progress)
+		DefineCustomIntVariable("kyber.max_databases",
+								"How many databases may have a worker for live queries at once.",
+								"Each takes a little over 2 kB of shared memory at startup whether it is used or not, and a running worker takes one of max_worker_processes.",
+								&kyber_max_databases, 32, 1, 4096, PGC_POSTMASTER, 0, NULL, NULL, NULL);
 	DefineCustomBoolVariable("kyber.worker",
 							 "Whether live queries run inside this server.",
 							 "Off, kyber.subscribe refuses, and a worker running ends: preload kyber on a primary and a standby, and turn this off on the primary, so that live queries run only on the standby.",

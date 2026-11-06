@@ -316,6 +316,34 @@ describe("tenants of one server", { skip, concurrency: false }, () => {
     );
   });
 
+  test("past 32 databases: as many as kyber.max_databases says run at once, and past it, or past max_worker_processes, a subscriber is told which", { timeout: 600_000 }, async () => {
+    await fresh({ "kyber.max_databases": "36", max_worker_processes: "48" });
+    const admin = open("postgres", "postgres");
+    const names = Array.from({ length: 37 }, (_, i) => `many_${i}`);
+    for (const name of names) {
+      await admin.query(`create database ${name}`);
+      await open("postgres", name).query("create extension kyber");
+    }
+    const lives = [];
+    for (const name of names.slice(0, 36)) lives.push(await open("postgres", name).watch<{ n: number }>("select 1 as n"));
+    assert.equal((await admin.query<{ n: number }>("select count(*)::int as n from pg_stat_activity where backend_type = 'kyber worker'"))[0]!.n, 36);
+    await assert.rejects(async () => await open("postgres", names[36]!).query("select * from kyber.subscribe(1, 'select 1')"), /kyber\.max_databases/);
+    await Promise.all(lives.map((l) => l.close()));
+
+    await fresh({ "kyber.max_databases": "36", max_worker_processes: "3" });
+    let refusal: Error | undefined;
+    for (const name of names) {
+      try {
+        await open("postgres", name).query("select * from kyber.subscribe(1, 'select 1')");
+      } catch (e) {
+        refusal = e as Error;
+        break;
+      }
+    }
+    assert.ok(refusal, "workers ran out");
+    assert.match(refusal.message, /max_worker_processes/);
+  });
+
   test("kyber.log_standby_snapshot writes nothing with no standby to hear it", async () => {
     await fresh();
     const bad = open("bad", "victim");
