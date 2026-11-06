@@ -106,9 +106,8 @@
 #endif
 #include "replication/slot.h"
 #include "replication/walreceiver.h"
-#if PG_VERSION_NUM >= 160000
+#include "replication/walsender.h"
 #include "replication/walsender_private.h"
-#endif
 #if PG_VERSION_NUM >= 190000
 #include "replication/logicalctl.h"
 #endif
@@ -1249,8 +1248,55 @@ kyber_position(PG_FUNCTION_ARGS)
  * Logs the running transactions, on a primary, for a logical slot being made on a standby: its slot
  * is ready at the next such record, and a primary with no writes logs none. pg_log_standby_snapshot()
  * does this for a superuser; this is for the ordinary role a client of a standby connects to the
- * primary as. A record costs what a commit does, and this is no more than any role can cause.
+ * primary as. Each record costs every logical slot on the server a file and two fsyncs, so any role
+ * may have one written at most once a second, across the server, and only with a standby there to
+ * hear it. Otherwise it writes nothing and says where the WAL is.
  */
+static bool
+standby_connected(void)
+{
+	int			i;
+
+	for (i = 0; i < max_wal_senders; i++)
+	{
+		WalSnd	   *w = &WalSndCtl->walsnds[i];
+		pid_t		pid;
+		WalSndState state;
+
+		SpinLockAcquire(&w->mutex);
+		pid = w->pid;
+		state = w->state;
+		SpinLockRelease(&w->mutex);
+		if (pid != 0 && state >= WALSNDSTATE_CATCHUP)
+			return true;
+	}
+	return false;
+}
+
+/* When one was last written, in shared memory: a primary that does not preload kyber has none reserved, so it comes from what Postgres keeps spare, and costs a few bytes on the first call. */
+static bool
+standby_snapshot_due(void)
+{
+	static pg_atomic_uint64 *written = NULL;
+	TimestampTz now = GetCurrentTimestamp();
+	uint64		last;
+
+	if (written == NULL)
+	{
+		bool		found;
+		pg_atomic_uint64 *p;
+
+		LWLockAcquire(AddinShmemInitLock, LW_EXCLUSIVE);
+		p = ShmemInitStruct("kyber standby snapshot", sizeof(pg_atomic_uint64), &found);
+		if (!found)
+			pg_atomic_init_u64(p, 0);
+		LWLockRelease(AddinShmemInitLock);
+		written = p;
+	}
+	last = pg_atomic_read_u64(written);
+	return now - (TimestampTz) last >= USECS_PER_SEC && pg_atomic_compare_exchange_u64(written, &last, (uint64) now);
+}
+
 PG_FUNCTION_INFO_V1(kyber_log_standby_snapshot);
 Datum
 kyber_log_standby_snapshot(PG_FUNCTION_ARGS)
@@ -1264,6 +1310,8 @@ kyber_log_standby_snapshot(PG_FUNCTION_ARGS)
 		ereport(ERROR,
 				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
 				 errmsg("kyber.log_standby_snapshot() needs wal_level = replica or higher")));
+	if (!standby_connected() || !standby_snapshot_due())
+		PG_RETURN_LSN(GetXLogInsertRecPtr());
 	PG_RETURN_LSN(LogStandbySnapshot());
 }
 

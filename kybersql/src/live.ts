@@ -141,7 +141,7 @@ export interface SyncOptions {
 
 const SYNC_TIMEOUT_MS = 10_000;
 /** How often, and for how long, a client asks the primary to log what a slot on a standby waits for. */
-const NUDGE_EVERY_MS = 200;
+const NUDGE_EVERY_MS = 500;
 const NUDGE_MS = 60_000;
 /** A statement that failed through no fault of its own: a connection lost, a server restarting, a recovery conflict. */
 const transient = (e: unknown): boolean => {
@@ -724,6 +724,8 @@ interface Held {
  */
 export const faults: {
   body?: ((sub: number, body: Record<string, unknown>) => Record<string, unknown> | null) | undefined;
+  /** Called each time this client asks a primary to log what a standby's new slot waits for. */
+  nudged?: (() => void) | undefined;
   /** Awaited before the listener's each kyber.next: a client that stops reading. */
   listen?: (() => Promise<void>) | undefined;
 } = {};
@@ -864,7 +866,8 @@ class Server {
   /**
    * A worker starting on a standby makes a logical slot, which is ready at the next record of the
    * primary's running transactions, and a quiet primary logs none. A standby cannot ask, so this
-   * client does, on its connection to the primary, until the worker first answers.
+   * client does, on its connection to the primary, while the standby says its worker waits for its
+   * slot, and until the worker first answers.
    */
   async #nudgePrimary(): Promise<void> {
     if (!this.#nudge || this.#nudging) return;
@@ -872,7 +875,14 @@ class Server {
     const deadline = Date.now() + NUDGE_MS;
     while (!this.#heard && !this.#stopped && Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, NUDGE_EVERY_MS).unref());
-      if (!this.#heard) await this.#nudge().catch(() => {});
+      if (this.#heard) break;
+      const waiting = await execute(this.#link.sql, this.#link.text, "select kyber.server()", [], true).then(
+        (r) => (JSON.parse(r.rows[0]![0] ?? "{}") as { waiting?: unknown }).waiting !== undefined,
+        () => false,
+      );
+      if (!waiting) continue;
+      faults.nudged?.();
+      await this.#nudge().catch(() => {});
     }
     this.#nudging = false;
   }

@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
 import { Postgres } from "../src/index.ts";
+import { faults } from "../src/live.ts";
 import { Reader, sleep } from "./helpers.ts";
 
 const bin = process.env.KYBER_TEST_BIN;
@@ -140,11 +141,39 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
     });
     await standby.query("checkpoint");
     const sql = client(primaryUrl, { max: 2, live: standbyUrl });
+    let nudges = 0;
+    faults.nudged = () => void nudges++;
     const t0 = Date.now();
     const live = await sql.watch<{ id: number }>("select id from items where owner = 1 and id < 50 order by id", [], { key: (r) => r.id });
     assert.ok(Date.now() - t0 < 10_000, `in ${Date.now() - t0} ms, well short of the 15 s the primary's own snapshots come at, if it logged any`);
     assert.deepEqual(live.data.slice(0, 2), [{ id: 1 }, { id: 11 }]);
     assert.equal((await server(standby)).standby, true);
+    assert.ok(nudges > 0, "it asked");
+    await live.close();
+    await sql.end();
+  });
+
+  test("an ordinary role's calls of kyber.log_standby_snapshot write one record a second at most, and the driver makes none while no slot is waited for", { timeout: 60_000 }, async () => {
+    await replayed();
+    const before = (await primary.query<{ lsn: string }>("select pg_current_wal_insert_lsn() as lsn"))[0]!.lsn;
+    const t0 = Date.now();
+    await primary.transaction(async (tx) => {
+      await tx.query("set local role kyber_plain");
+      await tx.query("select count(kyber.log_standby_snapshot()) from generate_series(1, 20000)");
+    });
+    const seconds = (Date.now() - t0) / 1000;
+    const [{ bytes }] = (await primary.query<{ bytes: string }>("select (pg_current_wal_insert_lsn() - $1::pg_lsn)::text as bytes", [before])) as [{ bytes: string }];
+    // A record of running transactions is about 50 bytes: 20,000 of them would be a megabyte.
+    assert.ok(Number(bytes) < 2000 * (seconds + 2), `${bytes} bytes of WAL in ${seconds} s`);
+
+    const sql = client(primaryUrl, { max: 2, live: standbyUrl });
+    const warm = await standby.query("select 1 from pg_stat_activity where backend_type = 'kyber worker'");
+    assert.equal(warm.length, 1, "its worker is up, its slot made");
+    let nudges = 0;
+    faults.nudged = () => void nudges++;
+    const live = await sql.watch<{ id: number }>("select id from items where id = 1");
+    await sleep(1500);
+    assert.equal(nudges, 0);
     await live.close();
     await sql.end();
   });
