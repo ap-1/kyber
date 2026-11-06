@@ -346,7 +346,7 @@ class LiveHandle<T> implements LiveQuery<T> {
     this.#apply(batch);
     for (const c of this.#consumers) {
       if (c.mode === "batches") c.queue.push(batch);
-      else c.queue.push(...batch.events);
+      else for (const e of batch.events) c.queue.push(e);
       c.wake?.();
     }
     if (batch.events.length === 0) return;
@@ -365,16 +365,20 @@ class LiveHandle<T> implements LiveQuery<T> {
       this.#data = batch.value;
       return;
     }
-    for (const e of batch.events as RowEvent<unknown>[]) {
-      if (e.kind === "added") data.splice(e.newIndex, 0, e.row);
-      else if (e.kind === "removed") data.splice(e.oldIndex, 1);
-      else {
-        data.splice(e.oldIndex, 1);
-        data.splice(e.newIndex, 0, e.row);
+    if (!batch.resynced)
+      for (const e of batch.events as RowEvent<unknown>[]) {
+        if (e.kind === "added") data.splice(e.newIndex, 0, e.row);
+        else if (e.kind === "removed") data.splice(e.oldIndex, 1);
+        else {
+          data.splice(e.oldIndex, 1);
+          data.splice(e.newIndex, 0, e.row);
+        }
       }
+    // The events rebuild the result by construction; a result read again after a lost stream is taken whole, row by row, since as arguments a large one would overflow the stack.
+    if (data.length !== batch.value.length || batch.resynced) {
+      data.length = 0;
+      for (const row of batch.value as unknown[]) data.push(row);
     }
-    // The events rebuild the result by construction; a result read again after a lost stream is taken whole.
-    if (data.length !== batch.value.length || batch.resynced) data.splice(0, data.length, ...(batch.value as unknown[]));
   }
 
   /** Called by the subscription when it fails: `watch()` rejects if it had not resolved, and every reader's next step throws. */
