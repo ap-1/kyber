@@ -139,6 +139,21 @@ describe("a live query's handle", { skip }, () => {
     });
   });
 
+  test("a watch() right after an un-awaited close() of the last one, its columns' type to be learned", async () => {
+    // Each its own type, so that each result has one to learn, on the connection its results came on, which that close() is ending.
+    const failed: string[] = [];
+    for (let i = 0; i < 100; i++) {
+      await db.query(`create type close_race_${i} as enum ('x')`);
+      await db.query("select 1");
+      const live = await db.watch(`select array['x']::close_race_${i}[] as v`).catch((e: Error) => void failed.push(e.message));
+      if (live) {
+        assert.deepEqual(live.data, [{ v: ["x"] }]);
+        void live.close();
+      }
+    }
+    assert.deepEqual(failed, []);
+  });
+
   describe("a live query that ends says so", () => {
     /** A database of a test's own, with a table, and a client on it that a test ends. */
     const own = async (name: string, user?: string) => {

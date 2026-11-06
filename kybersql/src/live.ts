@@ -900,6 +900,8 @@ class Server {
         try {
           await sub.statement.learn?.(fields, h, false);
         } catch (e) {
+          // The connection went, as close() ends the listener's: nothing of this read is applied, so the caller reads it again.
+          if (transient(e)) throw e;
           this.#fail(sub, new LiveError(`The types of the live query's columns could not be read from the catalog: ${(e as Error).message}`, { cause: e }));
         }
       }
