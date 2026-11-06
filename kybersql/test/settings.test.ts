@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { Postgres } from "../src/index.ts";
+import { sessionSettings } from "../src/options.ts";
 import { dropWithWorker, liveSkip, sleep } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
@@ -251,6 +252,123 @@ describe("a live query's settings", { skip }, () => {
     assert.equal(await reruns(), before + 1, "a change to the catalog is a sweep");
     await sql.query(`alter role ${R} reset app.other`);
     await live.close();
+  });
+
+  const whole = "select id, d, d::text as dt, ts::text as tst, iv, iv::text as ivt, f, f::text as ft, y::text as yt, m from settings_values order by id";
+  const values = async () => {
+    await sql.query("create table if not exists settings_values (id int primary key, d date, ts timestamptz, iv interval, f float8, y bytea, m money)");
+    await sql.query("insert into settings_values values (1, '2026-02-03', '2026-02-03 04:05:06+00', '1 day 2 hours', 1.23456789012, '\\x00ff', 1.5) on conflict do nothing");
+  };
+
+  for (const [k, v] of [["search_path", "app"], ["DateStyle", "German"], ["DateStyle", "SQL, DMY"], ["IntervalStyle", "iso_8601"], ["extra_float_digits", "-5"], ["bytea_output", "escape"], ["TimeZone", "Asia/Tokyo"], ["lc_monetary", "en_US.UTF-8"]] as const) {
+    test(`a client's connection option: ${k} = ${v}`, async (t) => {
+      await values();
+      // A locale only some systems have.
+      if (k === "lc_monetary" && !(await sql.transaction((tx) => tx.query(`set local lc_monetary = '${v}'`)).then(() => true, () => false))) return t.skip(`this system has no locale ${v}`);
+      await session(undefined, (c) => same(c, k === "search_path" ? "select id, who from t order by id" : whole), { connection: { [k]: v } });
+    });
+  }
+
+  test("a URL's options, and PGOPTIONS's, a value with a space in it, and a parameter over them", async () => {
+    const text = "select current_setting('search_path') as path, current_setting('app.spaced', true) as spaced, who from t";
+    const options = "-c search_path=app --app.spaced=a\\ b";
+    const url2 = (extra: string) => `${at()}?options=${encodeURIComponent(options)}${extra}`;
+    await session(undefined, async () => {
+      const c = new Postgres(url2(""), { max: 2 });
+      await same(c, text);
+      await c.end();
+      const over = new Postgres(url2("&search_path=other"), { max: 2 });
+      const live = await over.watch<{ who: string; spaced: string }>(text);
+      assert.deepEqual([live.data[0]!.who, live.data[0]!.spaced], ["other", "a b"]);
+      await same(over, text);
+      await live.close();
+      await over.end();
+    });
+    const before = process.env.PGOPTIONS;
+    process.env.PGOPTIONS = "-c search_path=app";
+    try {
+      await session(undefined, (c) => same(c, "select who from t"));
+    } finally {
+      if (before === undefined) delete process.env.PGOPTIONS;
+      else process.env.PGOPTIONS = before;
+    }
+  });
+
+  test("what startup parameters give a session", () => {
+    assert.deepEqual(sessionSettings({ application_name: "x", client_encoding: "LATIN1", role: "r", options: "-csearch_path=a --lock-timeout=1s -c a.b=c\\ d" }), { search_path: "a", lock_timeout: "1s", "a.b": "c d", DateStyle: "ISO" });
+    assert.deepEqual(sessionSettings({ "kyber.max_result_rows": "5" }), { DateStyle: "ISO" });
+    assert.deepEqual(sessionSettings({ DateStyle: "German", options: "-c DateStyle=SQL" }), { DateStyle: "German" });
+    assert.deepEqual(sessionSettings({ options: "-c DateStyle=SQL" }), { DateStyle: "ISO" });
+    assert.throws(() => sessionSettings({ options: "-B 100" }), /-c name=value/);
+  });
+
+  test("a role's DateStyle under the one a client pins, and a role's text settings", async () => {
+    await values();
+    await sql.query(`grant select on settings_values to ${R}`);
+    await sql.query(`alter role ${R} set DateStyle = 'German'`);
+    await sql.query(`alter role ${R} set IntervalStyle = 'sql_standard'`);
+    await sql.query(`alter role ${R} set extra_float_digits = -3`);
+    try {
+      await session(R, (c) => same(c, whole));
+    } finally {
+      await sql.query(`alter role ${R} reset all`);
+    }
+  });
+
+  test("a reload reaches a running query, a value folded into its plan and one the worker's login had set", async () => {
+    await sql.query("create or replace function folded_digits() returns text language sql immutable as $$ select current_setting('extra_float_digits') $$");
+    const text = "select current_setting('extra_float_digits') as now, folded_digits() as folded, id from public.t order by id";
+    const until = async (live: { data: { now: string; folded: string }[] }, want: string) => {
+      for (let i = 0; i < 200 && (live.data[0]!.now !== want || live.data[0]!.folded !== want); i++) await sleep(25);
+      assert.deepEqual([live.data[0]!.now, live.data[0]!.folded], [want, want]);
+    };
+    const reload = async (value: string | null) => {
+      await admin.query(value === null ? "alter system reset extra_float_digits" : `alter system set extra_float_digits = ${value}`);
+      await admin.query("select pg_reload_conf()");
+    };
+    await sql.query(`alter role postgres in database ${name} set extra_float_digits = 2`);
+    try {
+      await session(R, async (c) => {
+        const live = await c.watch<{ now: string; folded: string }>(text);
+        try {
+          assert.equal(live.data[0]!.now, "1");
+          for (let i = 0; i < 2; i++) {
+            await sql.query("update public.t set who = who");
+            await live.sync();
+          }
+          await reload("-1");
+          await until(live, "-1");
+          await reload(null);
+          await until(live, "1");
+        } finally {
+          await live.close();
+        }
+      });
+    } finally {
+      await reload(null);
+      await sql.query(`alter role postgres in database ${name} reset extra_float_digits`);
+    }
+  });
+
+  test("the server's own IntervalStyle, which the worker's session does not hide", async () => {
+    await values();
+    const text = "select iv::text as ivt, id from settings_values order by id";
+    await admin.query("alter system set IntervalStyle = 'iso_8601'");
+    await admin.query("select pg_reload_conf()");
+    try {
+      await stopWorker();
+      for (let i = 0; i < 200; i++) {
+        const c = new Postgres(at(), { max: 2 });
+        const [row] = await c.query<{ ivt: string }>(text);
+        await c.end();
+        if (row!.ivt === "P1DT2H") break;
+        await sleep(25);
+      }
+      await session(undefined, (c) => same(c, text));
+    } finally {
+      await admin.query("alter system reset IntervalStyle");
+      await admin.query("select pg_reload_conf()");
+    }
   });
 
   test("transaction_timeout does not end the worker, a role's or a subscriber's", { timeout: 30_000 }, async () => {

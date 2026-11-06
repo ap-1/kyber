@@ -881,8 +881,8 @@ class Server {
     this.#stopped = false;
     void this.#nudgePrimary();
     try {
-      // The worker reads timestamps in this client's zone, so their text is what a query here returns.
-      const settings = ["TimeZone", this.#link.sql.parameters.TimeZone ?? "UTC", ...Object.entries(sub.options.as?.settings ?? {}).flat()];
+      // The worker runs under a session's settings: this client's, and its zone, as the server reports it, so that their text is what a query here returns.
+      const settings = Object.entries({ TimeZone: this.#link.sql.parameters.TimeZone ?? "UTC", ...this.#link.session?.(), ...sub.options.as?.settings }).flat();
       const r = await execute(this.#link.sql, this.#link.text, "select id::text, epoch::text from kyber.subscribe($1, $2, $3::text[], $4::text[], $5::regrole)", [
         this.channel,
         sub.statement.text,

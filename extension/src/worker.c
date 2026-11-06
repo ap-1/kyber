@@ -6967,9 +6967,6 @@ kyber_worker_main(Datum arg)
 	refused_key = my_db->overran;
 	SpinLockRelease(&shared->mutex);
 
-	/* Every rerun reads as the client would: ISO dates, the one interval style. */
-	SetConfigOption("DateStyle", "ISO", PGC_USERSET, PGC_S_SESSION);
-	SetConfigOption("IntervalStyle", "postgres", PGC_USERSET, PGC_S_SESSION);
 	SetConfigOption("default_transaction_isolation", "repeatable read", PGC_USERSET, PGC_S_SESSION);
 	SetConfigOption("application_name", "kyber worker", PGC_USERSET, PGC_S_SESSION);
 	session_lock_timeout = LockTimeout;

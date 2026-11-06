@@ -105,6 +105,8 @@ Read-your-writes: after a write commits, `await live.awaitTxId(txid)` (or `live.
 await db.watch(listTodos, { owner }, { as: { role: "authenticated", settings: { "request.jwt.claims": JSON.stringify(claims) } } });
 ```
 
+A live query runs under the settings a query on this client would have: what the role and database set with `ALTER ROLE … SET` and `ALTER DATABASE … SET`, then this client's `connection` options and the URL's `options`, then `as.settings`. A `SET` run on one connection is not among them, so put it in `connection` or `as.settings`. A client made elsewhere and handed to `Postgres` says only what `as.settings` says.
+
 A live query is one `SELECT`, and refuses what no commit can report, with the reason: the clock (`now()`, `CURRENT_TIMESTAMP`), `random()`, sequences, system catalogs, unlogged and temporary tables, materialized views, foreign tables.
 
 The worker's first slot in a database waits for every transaction running then to end. `onWaiting` hears what it waits for while that lasts, with the blockers it may name; without it, the wait is a process warning.

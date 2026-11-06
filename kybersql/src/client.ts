@@ -26,7 +26,7 @@
 import tls from "node:tls";
 import postgres from "postgres";
 import { fieldsByCode, translate } from "./errors.ts";
-import type { ConnectionOptions } from "./options.ts";
+import { type ConnectionOptions, sessionSettings } from "./options.ts";
 import { decoderFor } from "./values.ts";
 
 /** A column of a result. */
@@ -542,6 +542,8 @@ export interface Link {
   readonly text: boolean;
   /** Whether its parsers are kybersql's decoders, so that `executeRows` gives kybersql's values. */
   readonly decodes: boolean;
+  /** The settings its connections' startup parameters give them, for a live query; none known for a client made elsewhere. */
+  session?(): Record<string, string>;
   /** A client of one connection of its own, its startup parameters with `params` added. */
   open(params: Record<string, string>): PgClient;
   end(): Promise<void>;
@@ -626,5 +628,5 @@ function create(options: postgres.Options<Record<string, postgres.PostgresType>>
 /** A Link to a client kybersql makes, from its connection options; `max` connections at most. */
 export function connect(o: ConnectionOptions, max: number): Link {
   const sql = create(pgOptions(o, max));
-  return { sql, text: true, decodes: true, open: (params) => single(o, params), end: () => sql.end() };
+  return { sql, text: true, decodes: true, session: () => sessionSettings(o.params), open: (params) => single(o, params), end: () => sql.end() };
 }

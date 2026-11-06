@@ -37,20 +37,28 @@ Creating a decoding context flags the process as one that decodes (`PROC_IN_LOGI
 
 ## The settings a rerun runs under
 
-A rerun runs under the settings a session of its role and database would have, so that a live query and a query of the same role return the same rows. The worker logs in as the bootstrap role, and takes back what that login read from `pg_db_role_setting`, so its session holds only the server's own configuration and no subscriber's result follows the bootstrap role's `search_path`. Each run then applies, locally, what `process_settings` applies at a login, later ones winning: `ALTER ROLE ALL`, `ALTER DATABASE`, `ALTER ROLE`, `ALTER ROLE … IN DATABASE`, for the query's role, and over them the subscriber's own (`kyber.subscribe`'s `settings`). A value no longer valid is passed over, as a login passes over it with a warning.
+A rerun runs under the settings a session of its role and database would have, so that `watch()` and a query return the same rows. The worker logs in as the bootstrap role, and takes back what that login read from `pg_db_role_setting`, so its session holds only the server's own configuration and no subscriber's result follows the bootstrap role's `search_path`. Each run then applies, locally, what `process_settings` applies at a login, later ones winning: `ALTER ROLE ALL`, `ALTER DATABASE`, `ALTER ROLE`, `ALTER ROLE … IN DATABASE`, for the query's role, and over them the subscriber's own (`kyber.subscribe`'s `settings`). A value no longer valid is passed over, as a login passes over it with a warning.
 
 The worker keeps the catalog's rows for its database in memory, so a role with no settings costs a run one hash lookup. A plan is kept per role, and its key has the subscriber's settings, so two roles with different `search_path`s never share one. With `as: { role }`, a query takes that role's settings as a login would, which `SET ROLE` does not do.
+
+The driver sends what its connections' startup parameters set, through `settings`, since the worker cannot read another session's: `connection: { search_path: "app" }`, a URL's parameters and its `options` (`-c name=value`, `--name=value`), and `PGOPTIONS`, in the order a server takes them, with the `DateStyle` it pins for its decoders and the `TimeZone` the server reports. The worker pins no date or interval style of its own, so a value's text is the text a query returns, `::text` and `lc_monetary` included. Two clients with the same options share a query, and one with others does not.
+
+A reload reaches a running query: the worker's session holds the server's settings with the sources they had before its login, so `ProcessConfigFile` updates them. A reload has no commit, so `sync()` does not wait for one.
 
 What is not honored, and why:
 
 | Setting | What happens | Why |
 | --- | --- | --- |
+| `SET` run on a connection (`sql.query("set search_path = app")`) | Not seen | A pool's connections differ and the driver does not parse statements; say it in `connection` or `as.settings` |
+| The startup parameters of a postgres.js client made elsewhere | Not seen | The driver did not make it; say them in `as.settings` |
 | `role` and `session_authorization`, from the catalog | Not applied | The query's role is fixed at `kyber.subscribe`, which a login with `ALTER ROLE … SET role` has already taken |
 | `kyber.*`, from the catalog | Not applied to a run | They limit the worker, not a session: a database's are read when its worker starts, and a role's by `kyber.subscribe` |
 | `client_encoding` | Ignored | Values are compared in the server's encoding; rows reach a client through `kyber.next`, in that connection's |
 | `transaction_timeout`, `exit_on_error` | Ignored | They end the session, which here is the worker every subscriber in the database shares; `kyber.rerun_timeout` and `statement_timeout` bound each run |
 | `work_mem`, `hash_mem_multiplier` above the server's | The server's | A run's settings can only tighten what the worker holds |
 | `session_preload_libraries`, `local_preload_libraries` | Not loaded | A login loads them once; a role's would stay in the worker for every other role |
+| A setting only a login can take (`log_connections`), in `connection` | The live query is refused, with the server's reason | It cannot be changed after a connection starts |
+| An option other than `-c` in `options` | The live query is refused | It has no setting to send |
 | `SET x TO DEFAULT` or `RESET` in a function's body | The server's value, not the role's | A run's role settings are local; a login's are its session's default |
 | `current_setting('app.x', true)` where nothing sets it, once any run in this worker has set `app.x` | `''` where a new session reads `NULL` | Postgres cannot remove a placeholder setting from a process. An ordinary session has this after its first `SET LOCAL`, and policies usually write `nullif(current_setting('app.x', true), '')` for it |
 
