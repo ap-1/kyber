@@ -12,9 +12,12 @@
  * - it has no aggregate, window, DISTINCT, GROUP BY, set operation, CTE, sublink, locking or OFFSET;
  * - its WHERE calls only built-in immutable functions that cannot fail on a value (leakproof, or
  *   named below), so that it gives the same answer whatever order a plan tests it in; its targets
- *   are columns, or built-in immutable expressions;
- * - its replica identity columns are among its targets, so that a change finds its row, or it has
- *   at most one row, whose key its read set says; and
+ *   are columns, or built-in immutable expressions; every column it reads is one a row holds, which
+ *   a virtual generated column is not;
+ * - its replica identity is an immediate unique index, of built-in or enum types, so that the bytes
+ *   of a key say which row at every step of a statement;
+ * - those columns are among its targets, so that a change finds its row, or it has at most one row,
+ *   whose key its read set says; and
  * - its order is total, its ORDER BY taking in those columns, or it has at most one row, a unique
  *   index pinned by equalities in its WHERE.
  *
@@ -25,8 +28,8 @@
  * plan may project rows it then discards.
  *
  * Everything here is proved again by the query itself: the classification is made by a run that
- * succeeded and lasts only until the next cache invalidation (worker.c), so a permission revoked, a
- * policy added or a column retyped sends the query back through a run, which fails or classifies it
+ * succeeded and lasts only until the next cache invalidation or configuration reload (worker.c), so
+ * a permission revoked, a setting folded into it at parse time, a policy added or a column retyped sends the query back through a run, which fails or classifies it
  * anew. A change that cannot be applied (an unchanged TOASTed value the query needs, a tuple of
  * another shape, an evaluation that fails) also sends it back: the delta path never answers what it
  * cannot prove, and a rerun is always there to answer instead.
