@@ -73,7 +73,7 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
     await primary.query("create index on items (owner)");
     await primary.query("insert into items select g, g % 10, 'item ' || g from generate_series(1, 1000) g");
     run("pg_basebackup", "-h", "127.0.0.1", "-p", String(primaryPort), "-U", "postgres", "-D", standbyDir, "-R", "-S", "standby");
-    conf(standbyDir, "hot_standby = on", "shared_preload_libraries = 'kyber'", "hot_standby_feedback = on");
+    conf(standbyDir, "hot_standby = on", "shared_preload_libraries = 'kyber'", "hot_standby_feedback = on", "kyber.rerun_timeout = 0");
     start(standbyDir, standbyPort);
     standby = new Postgres(standbyUrl, { max: 4 });
     replayed = async () => {
@@ -352,7 +352,7 @@ describe("a standby that follows a timeline switch", { skip: skip || (version < 
     run("pg_basebackup", "-h", "/tmp", "-p", String(aPort), "-U", "postgres", "-D", cDir, "-R", "-X", "stream");
     start(cDir, cPort);
     run("pg_basebackup", "-h", "/tmp", "-p", String(cPort), "-U", "postgres", "-D", bDir, "-R", "-X", "stream");
-    conf(bDir, "shared_preload_libraries = 'kyber'", "hot_standby_feedback = on");
+    conf(bDir, "shared_preload_libraries = 'kyber'", "hot_standby_feedback = on", "kyber.rerun_timeout = 0");
     start(bDir, bPort);
   });
   after(async () => {
@@ -426,7 +426,7 @@ describe("a preloaded server, crashing and copied", { skip }, () => {
 
   before(async () => {
     initdb(dir);
-    conf(dir, "shared_preload_libraries = 'kyber'");
+    conf(dir, "shared_preload_libraries = 'kyber'", "kyber.rerun_timeout = 0");
     start(dir, port);
     sql = new Postgres(urlOf(port), { max: 4 });
     await sql.query("create extension kyber");

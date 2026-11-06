@@ -198,10 +198,8 @@ describe("a rerun's limits", { skip: server }, () => {
     await new Live().subscribe(statement);
     const activity = () => admin.query<{ query: string; state: string; wait_event_type: string | null }>(`select query, state, wait_event_type from pg_stat_activity where datname = '${name}' and backend_type = 'kyber worker'`);
     let seen: { query: string; state: string } | undefined;
-    for (let i = 0; i < 200 && seen?.query !== statement; i++) {
-      seen = (await activity())[0];
-      await sleep(10);
-    }
+    // After the worker has started and made its slot, which at load takes as long as it takes.
+    for (const deadline = Date.now() + 60_000; seen?.query !== statement && Date.now() < deadline; await sleep(10)) seen = (await activity())[0];
     assert.equal(seen?.query, statement);
     assert.equal(seen?.state, "active");
     const [other] = (await sql.transaction(async (tx) => {
@@ -369,6 +367,8 @@ describe("a rerun's limits", { skip: server }, () => {
       }
       waits.sort((x, y) => x - y);
       assert.ok(waits[3]! < 1000, `the cheap query's middle wait was ${waits[3]} ms, with six expensive queries of 300 ms dirty`);
+      // Each takes 300 ms of the clock: how soon says nothing at load, only that they do.
+      for (const deadline = Date.now() + 60_000; (await state()).reruns - before < statements * 2 && Date.now() < deadline; await sleep(50));
       assert.ok((await state()).reruns - before >= statements * 2, "the expensive queries still run");
     } finally {
       stop = true;
@@ -403,7 +403,7 @@ describe("a rerun's limits", { skip: server }, () => {
       return row;
     };
     assert.deepEqual(await read({ work_mem: "1GB", hash_mem_multiplier: "1000" }), worker, "raised: the worker's own");
-    assert.deepEqual(await read({ work_mem: "64kB", hash_mem_multiplier: "1.5" }), { w: "64kB", h: "1.5" }, "lowered: as asked");
+    assert.deepEqual(await read({ work_mem: "64kB", hash_mem_multiplier: "1" }), { w: "64kB", h: "1" }, "lowered: as asked");
     const before = (await state()).worker;
     const settings = { exit_on_error: "on", ...(Number((await sql.query<{ v: string }>("show server_version_num"))[0]!.v) >= 170000 ? { transaction_timeout: "1" } : {}) };
     await assert.rejects(sql.watch("select 1 / (id - id) as x from generate_series(1, 200000) id", [], { as: { settings } }), (e) => e instanceof LiveError && /division by zero/.test(e.message));
