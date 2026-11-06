@@ -376,6 +376,11 @@ describe("the worker's slot, on a server of its own", { skip: skipped, concurren
     }
   });
 
+  test("CREATE DATABASE with TEMPLATE = DEFAULT", async () => {
+    await admin.query("create database slot_default_template template = default");
+    await admin.query("drop database slot_default_template");
+  });
+
   test("CREATE DATABASE from a template whose worker has no subscription", async () => {
     const { name, sql } = await fresh();
     const live = await sql.watch<{ v: number }>("select v from t where id = 1", []);

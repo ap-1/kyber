@@ -6503,8 +6503,13 @@ kyber_process_utility(PlannedStmt *pstmt, const char *queryString, bool readOnly
 
 			/* Its source may have no other session: only a worker with no subscriptions is in the way alone. */
 			foreach(lc, ((CreatedbStmt *) stmt)->options)
-				if (strcmp(((DefElem *) lfirst(lc))->defname, "template") == 0)
-					closing = close_worker(defGetString(lfirst(lc)), true);
+			{
+				DefElem    *option = lfirst(lc);
+
+				/* TEMPLATE = DEFAULT has no argument: it means template1, as with no option. */
+				if (strcmp(option->defname, "template") == 0 && option->arg != NULL)
+					closing = close_worker(defGetString(option), true);
+			}
 		}
 	}
 	PG_TRY();
