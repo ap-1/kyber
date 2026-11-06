@@ -315,14 +315,15 @@ cluster_tag(void)
 	}
 #if defined(__APPLE__)
 	{
-		struct timeval boot;
-		size_t		size = sizeof(boot);
+		/* Not kern.boottime: that is derived from the clock, and moves when the clock is stepped. */
+		size_t		size = sizeof(id.boot);
 
-		if (sysctlbyname("kern.boottime", &boot, &size, NULL, 0) == 0)
-			memcpy(id.boot, &boot, Min(size, sizeof(id.boot)));
+		if (sysctlbyname("kern.bootsessionuuid", id.boot, &size, NULL, 0) != 0)
+			id.boot[0] = '\0';
 	}
 #else
 	{
+		/* Drawn once per boot, with nothing of the clock in it. */
 		FILE	   *f = fopen("/proc/sys/kernel/random/boot_id", "r");
 
 		if (f != NULL)
