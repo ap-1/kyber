@@ -197,6 +197,25 @@ describe("the change stream", { skip }, () => {
     await sql.query("drop table integ_collide");
   });
 
+  test("a whole result whose digest never agrees ends the live query with the reason, where it would be made again for ever", async () => {
+    const wrongDigest = (_: number, body: Record<string, unknown>) => (Array.isArray(body.cols) ? { ...body, digest: "0:0:0:0" } : body);
+    faults.body = wrongDigest;
+    await assert.rejects(sql.watch("select id, title from integ_rows where owner = 90 order by id"), /digest/);
+    faults.body = undefined;
+    // Once it is live too, when it comes to read its result whole again.
+    const live = await sql.watch<{ id: number; title: string }>("select id, title from integ_rows where owner = 91 order by id");
+    const errors: unknown[] = [];
+    const reading = live[Symbol.asyncIterator]().next();
+    reading.catch((e) => errors.push(e));
+    faults.body = (_, body) => (Array.isArray(body.edits) ? { ...body, digest: "0:0:0:0" } : wrongDigest(_, body));
+    await sql.query("insert into integ_rows values (9100, 91, 'x')");
+    await assert.rejects(reading, /digest/);
+    assert.equal(live.status, "error");
+    assert.ok(live.repairs >= 1);
+    faults.body = undefined;
+    await sql.query("delete from integ_rows where owner = 91");
+  });
+
   test("a clean stream needs no repair", async () => {
     const { live } = await watch(5);
     for (let i = 0; i < 30; i++) await sql.query("insert into integ_rows values ($1, 5, $2)", [100 + i, `t${i}`]);

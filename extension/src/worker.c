@@ -78,6 +78,7 @@
 #include "commands/defrem.h"
 #include "commands/prepare.h"
 #include "common/hashfn.h"
+#include "common/string.h"
 #include "executor/executor.h"
 #include "executor/functions.h"
 #include "executor/nodeSubplan.h"
@@ -2901,15 +2902,36 @@ fnv_bytes(uint64 h, const unsigned char *b, size_t n)
 	return h;
 }
 
-/* A value's part of its row's hash: its length in four bytes, little-endian, then its bytes; NULL the length 0xFFFFFFFF. */
-static inline uint64
+/*
+ * A value's part of its row's hash: its length in four bytes, little-endian, then its bytes; NULL
+ * the length 0xFFFFFFFF. The bytes are UTF-8's, whatever the database's encoding: that is what a
+ * client reads and can hash, since postgres.js asks for UTF-8 and no client could know every server
+ * encoding. A value that does not convert fails its run, as it fails a client reading it, except in
+ * a SQL_ASCII database, whose server sends its bytes as they are: there, one that is not UTF-8 is
+ * refused too, since a client would read another value.
+ */
+static uint64
 fnv_value(uint64 h, const char *v)
 {
 	uint32		len = v ? (uint32) strlen(v) : UINT32_MAX;
-	unsigned char prefix[4] = {len & 0xff, (len >> 8) & 0xff, (len >> 16) & 0xff, (len >> 24) & 0xff};
+	unsigned char prefix[4];
+	const char *utf8 = v;
 
+	if (v && GetDatabaseEncoding() != PG_UTF8 && !pg_is_ascii(v))
+	{
+		utf8 = pg_server_to_any(v, (int) len, PG_UTF8);
+		len = (uint32) strlen(utf8);
+	}
+	prefix[0] = len & 0xff;
+	prefix[1] = (len >> 8) & 0xff;
+	prefix[2] = (len >> 16) & 0xff;
+	prefix[3] = (len >> 24) & 0xff;
 	h = fnv_bytes(h, prefix, 4);
-	return v ? fnv_bytes(h, (const unsigned char *) v, len) : h;
+	if (utf8)
+		h = fnv_bytes(h, (const unsigned char *) utf8, len);
+	if (utf8 != v)
+		pfree(unconstify(char *, utf8));
+	return h;
 }
 
 /*
@@ -3036,7 +3058,8 @@ rows_startup(DestReceiver *self, int operation, TupleDesc desc)
 			bool		varlena;
 
 			d->colnames[i] = pstrdup(NameStr(att->attname));
-			d->coltypes[i] = att->atttypid;
+			/* A domain by its base type, as a server's RowDescription names it, so that a column reads here as it does in a query. */
+			d->coltypes[i] = getBaseType(att->atttypid);
 			getTypeOutputInfo(att->atttypid, &out, &varlena);
 			fmgr_info_cxt(out, &d->out[i], d->keep);
 		}

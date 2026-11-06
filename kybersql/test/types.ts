@@ -162,6 +162,7 @@ export async function live() {
     onValue(value) {
       value satisfies Todo[];
     },
+    onError: (e) => e satisfies unknown,
     signal,
   });
   todos satisfies LiveQuery<Todo[]>;

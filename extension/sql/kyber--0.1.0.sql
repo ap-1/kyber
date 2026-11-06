@@ -1,4 +1,4 @@
--- kyber 0.1.0
+-- kyber 0.1.0. ASCII alone: a character another encoding lacks would keep the script from running in a database of that encoding.
 \echo Use "CREATE EXTENSION kyber" to load this file. \quit
 
 -- Any role a live query runs as calls these: the functions check what they must themselves.
@@ -12,7 +12,7 @@ CREATE FUNCTION kyber.version() RETURNS text
 -- function works on a hot standby.
 CREATE FUNCTION kyber.subscribe(channel bigint, query text, params text[] DEFAULT NULL, settings text[] DEFAULT NULL, as_role regrole DEFAULT NULL, OUT id bigint, OUT epoch bigint)
   AS 'MODULE_PATHNAME', 'kyber_subscribe' LANGUAGE C VOLATILE;
-COMMENT ON FUNCTION kyber.subscribe(bigint, text, text[], text[], regrole) IS 'Makes a query live inside the server, as the calling role or one it may SET ROLE to, with these settings (name, value, …); its results arrive through kyber.next(channel, …)';
+COMMENT ON FUNCTION kyber.subscribe(bigint, text, text[], text[], regrole) IS 'Makes a query live inside the server, as the calling role or one it may SET ROLE to, with these settings (name, value, ...); its results arrive through kyber.next(channel, ...)';
 
 CREATE FUNCTION kyber.unsubscribe(id bigint) RETURNS void
   AS 'MODULE_PATHNAME', 'kyber_unsubscribe' LANGUAGE C VOLATILE STRICT;

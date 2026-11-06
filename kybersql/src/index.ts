@@ -9,7 +9,7 @@
 //   await using live = await db.watch(listTodos, { owner }, { onAdded(e) {} });           // the same query, live
 //   await db.end();
 import { type Cancel, connect, control, endsTransaction, execute, executeRows, refuse, type Field, type Link, type PgHandle, type Typed } from "./client.ts";
-import { LiveManager, type LiveQuery, type Statement, type WatchOptions } from "./live.ts";
+import { LiveManager, type LiveQuery, sameColumns, staleColumns, type Statement, type WatchOptions } from "./live.ts";
 import { type Options, resolve } from "./options.ts";
 import { type PostgresQuery, type StandardQueryV1, standardQuery, type StandardTypedV1 } from "./standard.ts";
 import { type Decoder, encode, FIRST_CREATED_OID, Types } from "./values.ts";
@@ -264,16 +264,9 @@ async function alone<T>(link: Link, s: Statement<T>): Promise<T> {
   }
 }
 
-/** Whether a result's columns are a typed query's, by count and name in order: then each value was read by its own column's decoder. */
-function sameColumns(fields: readonly Field[], names: readonly string[]): boolean {
-  if (fields.length !== names.length) return false;
-  for (let i = 0; i < names.length; i++) if (fields[i]!.name !== names[i]) return false;
-  return true;
-}
-
 /** A result whose columns are not the ones its query was typed for: the database changed since. */
 function stale(fields: readonly Field[], names: readonly string[]): never {
-  throw new TypeError(`The statement returned the columns ${fields.map((f) => f.name).join(", ") || "(none)"} where its query was typed for ${names.join(", ") || "(none)"}: the database has changed since the query was typed.`);
+  throw new TypeError(staleColumns(fields, names));
 }
 
 const ISOLATION = { ReadUncommitted: "READ UNCOMMITTED", ReadCommitted: "READ COMMITTED", RepeatableRead: "REPEATABLE READ", Serializable: "SERIALIZABLE" };
