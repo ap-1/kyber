@@ -281,33 +281,30 @@ describe("a rerun's limits", { skip: server }, () => {
     assert.match((await first("select hidden_dblink(), id from a where id = 1", { role: "kyber_limits_a" })).error ?? "", /another server/);
   });
 
-  test("a query that takes the worker's replication slot ends the worker, not the server, and the next worker refuses it", async (t) => {
-    if ((await sql.query<{ on: string }>("select current_setting('debug_assertions') as on"))[0]!.on === "on") return t.skip("Postgres asserts that a process acquiring a slot holds none, which on a build with assertions ends every session");
-    const before = (await admin.query("select pg_postmaster_start_time()::text as t")) as unknown as [{ t: string }];
+  test("a query that works on replication slots is refused where it calls one, whoever asks, and the worker goes on", async () => {
     const other = await new Live().subscribe("select id from a where id = 4");
     assert.ok((await other.next())?.rows);
     const { worker } = await state();
     const [{ slot }] = (await sql.query("select slot_name as slot from pg_replication_slots where database = current_database() and active")) as unknown as [{ slot: string }];
-    const statement = `select count(*), id from pg_logical_slot_peek_changes('${slot}', null, null), a where id = 1 group by id`;
-    // Refused by the server's own list, which the worker extends only for its own decoding contexts; a list that names the plugin lets the query reach the slot.
-    const list = (await admin.query("select 1 from pg_settings where name = 'output_plugin_libraries'")).length > 0;
-    if (list) {
-      assert.match((await first(statement.replace("id = 1", "id = 7"), { role: "kyber_limits_repl" })).error ?? "", /may not be used as an output plugin/);
-      await admin.query("alter system set output_plugin_libraries = 'pgoutput', 'test_decoding', 'kyber'");
-      await admin.query("select pg_reload_conf()");
-      await sleep(300);
-    }
-    await new Live().subscribe(statement, { role: "kyber_limits_repl" });
-    for (let i = 0; i < 200 && (await state()).worker === worker; i++) await sleep(50);
-    assert.notEqual((await state()).worker, worker);
-    assert.deepEqual(await admin.query("select pg_postmaster_start_time()::text as t"), before);
-    assert.match((await first(statement, { role: "kyber_limits_repl" })).error ?? "", /refuses/);
+    await admin.query("alter system set output_plugin_libraries = 'pgoutput', 'test_decoding', 'kyber'").catch(() => {});
+    await admin.query("select pg_reload_conf()");
+    await sleep(300);
+    for (const call of [`pg_logical_slot_peek_changes('${slot}', null, null)`, `pg_logical_slot_get_changes('${slot}', null, null)`, `pg_logical_slot_peek_binary_changes('${slot}', null, null)`, `pg_replication_slot_advance('${slot}', pg_current_wal_lsn())`, `pg_create_logical_replication_slot('kyber_limits_made', 'test_decoding')`, `pg_drop_replication_slot('${slot}')`, `pg_copy_logical_replication_slot('${slot}', 'kyber_limits_copied')`])
+      for (const role of ["kyber_limits_repl", "kyber_limits_a"]) {
+        const failed = await first(`select count(*), id from ${call}, a where id = 1 group by id`, { role });
+        assert.match(failed.error ?? "", /works on replication slots/, `${call} as ${role}: ${JSON.stringify(failed)}`);
+      }
+    // Through a function too, its plan made as it first runs: PL/pgSQL's simple expression, and SQL's, inlined or not.
+    await sql.query(`create or replace function takes_plpgsql() returns bigint language plpgsql as $$ begin perform pg_replication_slot_advance('${slot}', pg_current_wal_lsn()); return 1; end $$`);
+    await sql.query(`create or replace function takes_sql() returns setof record language sql as $$ select * from pg_logical_slot_peek_changes('${slot}', null, null) $$`);
+    assert.match((await first("select takes_plpgsql(), id from a where id = 1", { role: "kyber_limits_repl" })).error ?? "", /works on replication slots/);
+    assert.match((await first("select * from takes_sql() as t(l pg_lsn, x xid, d text)", { role: "kyber_limits_repl" })).error ?? "", /works on replication slots/);
+    assert.equal((await state()).worker, worker);
+    await sql.query("update a set v = v + 1 where id = 4");
     assert.ok((await first("select id from a where id = 5")).rows, "every other query carries on");
-    if (list) {
-      await admin.query("alter system reset output_plugin_libraries");
-      await admin.query("select pg_reload_conf()");
-    }
-    await restart();
+    await admin.query("alter system reset output_plugin_libraries").catch(() => {});
+    await admin.query("select pg_reload_conf()");
+    await other.close();
   });
 
   test("commits that reach a query during its rerun cost one more rerun, not one each", async () => {

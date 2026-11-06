@@ -848,6 +848,58 @@ names_unsafe_function(const char *text, const char *field)
 	return false;
 }
 
+static List *slot_oids = NIL;
+static bool slot_oids_ready = false;
+
+/*
+ * The name of a function in this plan that takes a replication slot, or NULL: the plan's text is searched, since a plan is made rarely, and an inlined SQL function's body is in it by then.
+ */
+const char *
+kyber_plan_takes_slot(PlannedStmt *stmt)
+{
+	char	   *text;
+	char	   *p;
+	const char *name = NULL;
+
+	if (!slot_oids_ready)
+	{
+		static const char *const names[] = {
+			"pg_logical_slot_get_changes", "pg_logical_slot_peek_changes", "pg_logical_slot_get_binary_changes", "pg_logical_slot_peek_binary_changes",
+			"pg_replication_slot_advance", "pg_create_physical_replication_slot", "pg_create_logical_replication_slot", "pg_drop_replication_slot",
+			"pg_copy_physical_replication_slot", "pg_copy_logical_replication_slot", "pg_sync_replication_slots",
+		};
+		MemoryContext old = MemoryContextSwitchTo(TopMemoryContext);
+		int			i;
+
+		for (i = 0; i < lengthof(names); i++)
+		{
+			CatCList   *list = SearchSysCacheList1(PROCNAMEARGSNSP, CStringGetDatum(names[i]));
+			int			j;
+
+			for (j = 0; j < list->n_members; j++)
+			{
+				Form_pg_proc f = (Form_pg_proc) GETSTRUCT(&list->members[j]->tuple);
+
+				if (f->pronamespace == PG_CATALOG_NAMESPACE)
+					slot_oids = lappend_oid(slot_oids, f->oid);
+			}
+			ReleaseSysCacheList(list);
+		}
+		MemoryContextSwitchTo(old);
+		slot_oids_ready = true;
+	}
+	text = nodeToString(stmt);
+	for (p = strstr(text, ":funcid "); p && !name; p = strstr(p + 1, ":funcid "))
+	{
+		Oid			fn = (Oid) strtoul(p + strlen(":funcid "), NULL, 10);
+
+		if (list_member_oid(slot_oids, fn))
+			name = get_func_name(fn);
+	}
+	pfree(text);
+	return name;
+}
+
 /*
  * Why a plan reads something no write changes, or NULL. The plan's text is searched, so an
  * expression anywhere in it counts, a SQL function's inlined body included.

@@ -3744,11 +3744,27 @@ rerun_planner(Query *parse, const char *query_string, int cursor_options, ParamL
 			(void) cte_walker((Node *) parse, &c);
 		}
 	}
+	{
 #if PG_VERSION_NUM >= 190000
-	return prev_planner_hook ? prev_planner_hook(parse, query_string, cursor_options, bound_params, es) : standard_planner(parse, query_string, cursor_options, bound_params, es);
+		PlannedStmt *planned = prev_planner_hook ? prev_planner_hook(parse, query_string, cursor_options, bound_params, es) : standard_planner(parse, query_string, cursor_options, bound_params, es);
 #else
-	return prev_planner_hook ? prev_planner_hook(parse, query_string, cursor_options, bound_params) : standard_planner(parse, query_string, cursor_options, bound_params);
+		PlannedStmt *planned = prev_planner_hook ? prev_planner_hook(parse, query_string, cursor_options, bound_params) : standard_planner(parse, query_string, cursor_options, bound_params);
 #endif
+
+		/*
+		 * The worker holds a slot, and these functions take one. Most assert first that a process holds none, some before they look at who is calling, so on a build with assertions any role's call would end every session; and on any build, a role with REPLICATION would take the worker's own. A built-in function never reaches a call-time hook, and a PL/pgSQL simple expression never reaches the executor, but every plan comes through here.
+		 */
+		if (rerun_query != NULL)
+		{
+			const char *takes = kyber_plan_takes_slot(planned);
+
+			if (takes)
+				ereport(ERROR,
+						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						 errmsg("The query calls %s(), which works on replication slots: the worker that runs live queries holds one", takes)));
+		}
+		return planned;
+	}
 }
 
 /* The error is the rerun's own lock_timeout, not one a function raised or a NOWAIT that fails at once. */
