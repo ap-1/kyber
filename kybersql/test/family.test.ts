@@ -32,7 +32,7 @@ describe("queries that differ by parameters or identity", { skip }, () => {
   before(async () => {
     slowBuild = ((await admin.query<{ debug_assertions: string }>("show debug_assertions")) as [{ debug_assertions: string }])[0].debug_assertions === "on";
     await drop();
-    await admin.query("create database kyber_test_family");
+    await admin.query("create database kyber_test_family template template0");
     await sql.query("create extension kyber");
     // Its worker holds no query on the delta path, which would answer these writes with no run, and puts none off for the share of its time it took.
     await sql.query("alter database kyber_test_family set kyber.delta_path = off");
@@ -489,8 +489,15 @@ describe("queries that differ by parameters or identity", { skip }, () => {
         await sql.query("insert into comes_back select g, g % 500 + 10 from generate_series(1001, 5000) g");
         await sql.query("insert into comes_back values (1, 1), (2, 1)");
         await sql.query("analyze comes_back");
+        // The worker takes in the ANALYZE's message first: one that arrives during a run leaves that run unclassified.
+        const first = await sql.watch("select id from comes_back where id = 1");
+        await first.sync();
+        await first.close();
         const live = await sql.watch<{ id: number }>("select id from comes_back where owner = 1 order by id", [], { key: (r) => r.id });
-        assert.equal(((await server()) as unknown as { delta_queries: number }).delta_queries, 1);
+        // A result is delivered before the worker publishes its counts.
+        const onPath = async () => ((await server()) as unknown as { delta_queries: number }).delta_queries;
+        for (const deadline = Date.now() + 10_000; (await onPath()) !== 1 && Date.now() < deadline; await sleep(50));
+        assert.equal(await onPath(), 1);
         // Out, by the change alone, which takes its key from what the worker holds.
         await sql.query("update comes_back set owner = 2 where id = 2");
         await live.sync();
