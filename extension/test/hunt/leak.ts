@@ -310,9 +310,12 @@ const syncAll = (lives: Live[]) => Promise.allSettled(lives.map((l) => l.sync({ 
 const SKIP = /max_worker_memory/;
 /** A live query, waiting while the budget refuses one: another workload holds it, in the mixed run. */
 async function watch(c: Client, text: string, params: unknown[] = [], options: any = {}): Promise<Live> {
+  // An identity goes through as(), which the driver takes it by.
+  const { as, ...rest } = options;
+  const on = as ? c.as(as) : c;
   for (let i = 0; ; i++) {
     try {
-      return await c.watch(text, params as never, options);
+      return await on.watch(text, params as never, rest);
     } catch (e) {
       if (!SKIP.test(String(e)) || i >= 60) throw e;
       await sleep(1000);
@@ -569,7 +572,7 @@ const workloads: Workload[] = [
       const text = "select id, created from (select id, timestamptz '2020-01-01' as created from lk_z where owner = $1) x order by id";
       for (let i = 0; i < 10; i++) await refused(c, "refused-zone", st.c, text, [String(i)], /TimeZone/, { as: { settings: { TimeZone: `${letters(c.next())}+3` } } });
       // A few each round, the same few in each run, so that what Postgres keeps of them saturates.
-      const named = await settled(Array.from({ length: 10 }, (_, i) => (st.c as Client).watch(text, [String(i)] as never, { as: { settings: { TimeZone: st.zones[(c.next() * 7) % Math.min(st.zones.length, c.mixed ? 200 : 40)] } } } as never)));
+      const named = await settled(Array.from({ length: 10 }, (_, i) => (st.c as Client).as({ settings: { TimeZone: st.zones[(c.next() * 7) % Math.min(st.zones.length, c.mixed ? 200 : 40)]! } }).watch(text, [String(i)] as never)));
       await syncAll(named.slice(0, 1));
       await closeAll(named);
       return 20;
@@ -1200,11 +1203,11 @@ const workloads: Workload[] = [
       ops++;
       // The driver's connections killed under it: it reconnects, and what it missed is still queued for its channel.
       const lives = await settled(Array.from({ length: 10 }, (_, i) => watch(st.d, "select id, n from lk_rs2 where owner = $1 order by id", [i])));
-      const runs = lives.reduce((s, l) => s + l.runs, 0);
+      const runs = lives.reduce((s, l) => s + l.runCount, 0);
       await st.c.query("select pg_terminate_backend(pid) from pg_stat_activity where application_name = 'lk_resync'");
       await st.c.query("update lk_rs2 set n = 1 - n where id = 1");
       await syncAll(lives);
-      if (lives.reduce((s, l) => s + l.runs, 0) > runs) c.hit("client-killed");
+      if (lives.reduce((s, l) => s + l.runCount, 0) > runs) c.hit("client-killed");
       await closeAll(lives);
       ops += 10;
       return ops;

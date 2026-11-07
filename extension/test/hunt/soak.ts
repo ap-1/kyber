@@ -93,7 +93,7 @@ for (let o = 0; o < owners; o++) {
   const fresh = JSON.stringify(await admin.query(text, [o]));
   for (const c of [0, 1]) if (JSON.stringify(lives[c]![o]!.data) !== fresh) mismatches++;
 }
-console.log(`mismatches: ${mismatches} of ${owners * 2} live results; repairs: ${lives.flat().reduce((n, l) => n + ((l as { repairs?: number }).repairs ?? 0), 0)}; worker: ${JSON.stringify(await server())}`);
+console.log(`mismatches: ${mismatches} of ${owners * 2} live results; repairs: ${lives.flat().reduce((n, l) => n + ((l as { repairCount?: number }).repairCount ?? 0), 0)}; worker: ${JSON.stringify(await server())}`);
 await Promise.all(lives.flat().map((l) => l.close()));
 await Promise.all(clients.map((c) => c.end()));
 await admin.query("drop table soak_items");

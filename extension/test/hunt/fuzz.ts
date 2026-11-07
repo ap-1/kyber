@@ -422,7 +422,7 @@ const runSeed = async (seed: number): Promise<number> => {
             return await tx.query(text, params as never);
           });
     try {
-      const live = await client.watch<Record<string, unknown>>(text, params, { as: { ...(role ? { role } : {}), settings: asSettings } } as never);
+      const live = await client.as({ ...(role ? { role } : {}), settings: asSettings }).watch<Record<string, unknown>>(text, params as never);
       stats.watched++;
       lives.push({ text, settings, live, reader: new Reader(live), state: live.initialData as Record<string, unknown>[], fresh });
     } catch (e) {
@@ -489,7 +489,7 @@ const runSeed = async (seed: number): Promise<number> => {
         fail("sync() resolved before the result caught up", t, when);
       } else fail("the result is not a fresh run's", t, `${when}: live ${canon(t.live.data).slice(0, 600)} fresh ${fresh.slice(0, 600)}`);
     }
-    for (const t of lives) if (t.live.repairs > 0) fail("the stream needed a repair", t, `${when}: ${t.live.repairs} repairs`);
+    for (const t of lives) if (t.live.repairCount > 0) fail("the stream needed a repair", t, `${when}: ${t.live.repairCount} repairs`);
   };
 
   // A write the grammar made may fail as any write can. Only losing the server is news, and the server's log says why.
