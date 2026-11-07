@@ -224,9 +224,10 @@ describe("the live oracle, the delta path", { skip: skip || (standby ? "the delt
     });
 
     test(`${rounds} rounds, every delivered state a real query's`, { timeout: 1_800_000 }, async (t) => {
-      const statements: { table: string; text: string; params?: unknown[]; as?: { settings: Record<string, string> } }[] = [
-        { table: "items", text: "select * from {} where id = 7" },
-        { table: "items", text: "select id, owner, rank, title, at, flag from {} where id = $1", params: [8] },
+      // `runs`: at most one row by a unique index, which a run answers as a probe would.
+      const statements: { table: string; text: string; params?: unknown[]; as?: { settings: Record<string, string> }; runs?: boolean }[] = [
+        { table: "items", text: "select * from {} where id = 7", runs: true },
+        { table: "items", text: "select id, owner, rank, title, at, flag from {} where id = $1", params: [8], runs: true },
         { table: "items", text: "select id, owner, rank from {} where owner = $1 order by rank, id", params: [3] },
         { table: "items", text: "select id, rank, title from {} where owner = any($1::int[]) and rank > 5 order by rank desc nulls last, id desc", params: [[1, 2]] },
         { table: "items", text: "select id, title, at from {} where flag order by title, id" },
@@ -234,17 +235,17 @@ describe("the live oracle, the delta path", { skip: skip || (standby ? "the delt
         { table: "items", text: "select id, at from {} where at >= '2026-02-01 00:00:00+00' and at < '2026-03-15 00:00:00+00' and rank is not null order by at, id" },
         { table: "items", text: "select id, owner, big from {} where owner = 5 order by id" },
         // By its index: a sequential scan says nothing of which row it returned, and this result does not show its key.
-        { table: "items", text: "select owner, rank, title from {} where id = 21", as: { settings: { enable_seqscan: "off" } } },
+        { table: "items", text: "select owner, rank, title from {} where id = 21", as: { settings: { enable_seqscan: "off" } }, runs: true },
         { table: "items", text: "select id, rank, title from {} where owner = $1 order by rank desc nulls last, id limit 3", params: [6] },
         { table: "items", text: "select id, at, flag from {} order by at desc, id limit 5" },
         { table: "items", text: "select id, title from {} where flag order by title, id desc limit $1", params: [4] },
         { table: "full_rows", text: "select id, owner, v from {} where owner = 2 order by id" },
         { table: "pairs", text: "select a, b, v from {} where owner = 1 order by b, a" },
-        { table: "pairs", text: "select a, b, v from {} where a = 3 and b = 3" },
-        { table: "rev", text: "select v, s, added from {} where b = 3 and a = 3", as: { settings: { enable_seqscan: "off" } } },
+        { table: "pairs", text: "select a, b, v from {} where a = 3 and b = 3", runs: true },
+        { table: "rev", text: "select v, s, added from {} where b = 3 and a = 3", as: { settings: { enable_seqscan: "off" } }, runs: true },
         { table: "rev", text: "select a, b, s, added from {} where owner = 1 order by s, b, a" },
         { table: "rev", text: "select a, b, v from {} where owner = 2 order by b desc, a limit 2" },
-        { table: "uidx", text: "select v from {} where d = 2 and c = 'c2'", as: { settings: { enable_seqscan: "off" } } },
+        { table: "uidx", text: "select v from {} where d = 2 and c = 'c2'", as: { settings: { enable_seqscan: "off" } }, runs: true },
         { table: "uidx", text: "select c, d, v from {} where owner = 1 order by d, c" },
         { table: "full_rev", text: "select a, b, v from {} where owner = 1 order by b, a" },
       ];
@@ -254,7 +255,7 @@ describe("the live oracle, the delta path", { skip: skip || (standby ? "the delt
       const readers = lives.map((l) => new Reader(l));
       await Promise.all(lives.map((l) => l.sync()));
       const server = async () => JSON.parse(((await sql.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s) as { reruns: number; deltas: number; delta_queries: number };
-      assert.equal((await server()).delta_queries - before.delta_queries, statements.length, "every statement is on the path");
+      assert.equal((await server()).delta_queries - before.delta_queries, statements.filter((s) => !s.runs).length, "every statement but those of one row is on the path");
 
       const rand = randomFrom(987654321);
       const value = (n: number, each: number) => (rand(each) === 0 ? "null" : String(rand(n)));
@@ -405,6 +406,50 @@ describe("the live oracle, the delta path", { skip: skip || (standby ? "the delt
       t.diagnostic(`${state.deltas} deltas, ${state.reruns} reruns, ${checked} states checked`);
       assert.ok(state.deltas > state.reruns, `the writes went through the delta path: ${state.deltas} deltas, ${state.reruns} reruns`);
       assert.deepEqual(lives.map((l) => l.repairs), lives.map(() => 0), "no repair");
+      await Promise.all(lives.map((l) => l.close()));
+    });
+
+    // A probe reads the batch's snapshot, which can show a commit decoding has not reached yet: a state that showed the rows that commit's changes named, and not the rest, would be half of it.
+    test(`${rounds * 2} s of transfers, no delivered state half of a commit`, { timeout: 600_000 }, async (t) => {
+      const groups = 100;
+      await sql.query("create table transfers (id int primary key, grp int not null, bal int not null)");
+      await sql.query("create index on transfers (grp)");
+      await sql.query(`insert into transfers select g, g % ${groups}, 100 from generate_series(0, ${groups * 4 - 1}) g`);
+      await sql.query("analyze transfers");
+      let states = 0;
+      const torn: string[] = [];
+      const lives = await Promise.all(Array.from({ length: groups }, (_, g) => sql.watch<{ id: number; bal: number }>("select id, bal from transfers where grp = $1 order by id", [g], {
+        key: (r) => r.id,
+        onValue: (rows) => {
+          states++;
+          const sum = rows.reduce((n, r) => n + r.bal, 0);
+          if (sum !== 400) torn.push(`group ${g} sums to ${sum}: ${JSON.stringify(rows)}`);
+        },
+      })));
+      await Promise.all(lives.map((l) => l.sync()));
+      let stop = false;
+      const writer = async (w: number) => {
+        const rand = randomFrom(4242 + w);
+        while (!stop) {
+          // Two rows of one group, in id order, so that writers do not deadlock.
+          const g = rand(groups);
+          const [x, y] = [g + groups * rand(2), g + groups * (2 + rand(2))];
+          await sql.transaction(async (tx) => {
+            await tx.query("update transfers set bal = bal - 1 where id = $1", [x]);
+            await tx.query("update transfers set bal = bal + 1 where id = $1", [y]);
+          });
+        }
+      };
+      const writers = Array.from({ length: 6 }, (_, w) => writer(w));
+      await sleep(rounds * 2000);
+      stop = true;
+      await Promise.all(writers);
+      await Promise.all(lives.map((l) => l.sync()));
+      for (const [g, l] of lives.entries()) assert.deepEqual(l.data, await sql.query("select id, bal from transfers where grp = $1 order by id", [g]));
+      const state = JSON.parse(((await sql.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s) as { probes: number };
+      t.diagnostic(`${states} states, ${state.probes} probes`);
+      assert.deepEqual(torn.slice(0, 3), [], `${torn.length} of ${states} states were half of a commit`);
+      assert.ok(state.probes > 0, "the transfers went through probes");
       await Promise.all(lives.map((l) => l.close()));
     });
   });

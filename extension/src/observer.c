@@ -100,6 +100,7 @@ typedef struct CapRel
 	List	   *ranges;
 	HTAB	   *keys;
 	long		nkeys;
+	int			nscans;			/* the scans of it started in this capture, a function's body's among them */
 } CapRel;
 
 /* One index whose scan keys bound a hooked node, and the keys it had when last recorded. */
@@ -284,6 +285,7 @@ note_rel(Relation relation, bool coarse)
 		rel = lfirst(lc);
 		if (rel->relid == relid)
 		{
+			rel->nscans++;
 			if (coarse && !rel->coarse)
 				coarsen(rel);
 			if (coarse)
@@ -308,6 +310,7 @@ note_rel(Relation relation, bool coarse)
 
 	rel = palloc0(sizeof(CapRel));
 	rel->relid = relid;
+	rel->nscans = 1;
 	rel->name = name;
 	rel->coarse = coarse;
 	if (relation->rd_rel->relreplident == REPLICA_IDENTITY_FULL)
@@ -1052,7 +1055,9 @@ plan_verdict(PlannedStmt *stmt)
 		char	   *why = plan_refusal(stmt, &cannot_share);
 		MemoryContextCallback *cb;
 
-		note_plan_watches(stmt);
+		/* A keyed probe's plan may come here with no capture: what it watches is what the statement's run registered. */
+		if (cap_cxt)
+			note_plan_watches(stmt);
 		v = hash_search(plan_verdicts, &stmt, HASH_ENTER, &found);
 		v->tree = stmt->planTree;
 		v->tag = stmt->planTree ? nodeTag(stmt->planTree) : T_Invalid;
@@ -1239,6 +1244,25 @@ append_bytes(StringInfo s, const char *tag, const char *value)
 	appendStringInfoChar(s, '\n');
 }
 
+/* The snapshot a read set opens with: the decoder reports every recent commit it does not show that wrote a table the query read. */
+void
+kyber_capture_snapshot(StringInfo readset)
+{
+	Snapshot	snap = GetActiveSnapshot();
+	int			i;
+
+	/* A standby's snapshot keeps every xid in progress among its subtransactions'. */
+	int			nxip = snap->takenDuringRecovery ? snap->subxcnt : snap->xcnt;
+	TransactionId *xip = snap->takenDuringRecovery ? snap->subxip : snap->xip;
+
+	appendStringInfo(readset, "S %u %u ", snap->xmin, snap->xmax);
+	for (i = 0; i < nxip; i++)
+		appendStringInfo(readset, i ? ",%u" : "%u", xip[i]);
+	appendStringInfoChar(readset, '\n');
+}
+
+static void capture_rels(StringInfo readset, Oid except);
+
 /*
  * The read set as the decoder reads it. The read set opens with the
  * snapshot the query ran in: the decoder reports every recent commit it does not show that wrote
@@ -1252,26 +1276,43 @@ kyber_capture_end(StringInfo readset)
 
 	if (!capturing && cap_refused == NULL)
 		return;
-	{
-		Snapshot	snap = GetActiveSnapshot();
-		int			i;
-
-		/* A standby's snapshot keeps every xid in progress among its subtransactions'. */
-		int			nxip = snap->takenDuringRecovery ? snap->subxcnt : snap->xcnt;
-		TransactionId *xip = snap->takenDuringRecovery ? snap->subxip : snap->xip;
-
-		appendStringInfo(readset, "S %u %u ", snap->xmin, snap->xmax);
-		for (i = 0; i < nxip; i++)
-			appendStringInfo(readset, i ? ",%u" : "%u", xip[i]);
-		appendStringInfoChar(readset, '\n');
-	}
+	kyber_capture_snapshot(readset);
 	foreach(lc, cap_depends)
 		appendStringInfo(readset, "D %u\n", lfirst_oid(lc));
+	capture_rels(readset, InvalidOid);
+}
+
+/* What a run read of every relation but one, the driving table's: a keyed probe's own read set, beside the run's. */
+void
+kyber_capture_others(StringInfo readset, Oid driving)
+{
+	if (capturing)
+		capture_rels(readset, driving);
+}
+
+/* How many scans of this table have started in this capture, a function's body's among them. */
+int
+kyber_capture_scans(Oid relid)
+{
+	ListCell   *lc;
+
+	foreach(lc, cap_rels)
+		if (((CapRel *) lfirst(lc))->relid == relid)
+			return ((CapRel *) lfirst(lc))->nscans;
+	return 0;
+}
+
+static void
+capture_rels(StringInfo readset, Oid except)
+{
+	ListCell   *lc;
 
 	foreach(lc, cap_rels)
 	{
 		CapRel	   *rel = lfirst(lc);
 
+		if (rel->relid == except)
+			continue;
 		if (rel->coarse)
 		{
 			appendStringInfo(readset, "R %u C\n", rel->relid);

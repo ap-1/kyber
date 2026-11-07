@@ -95,11 +95,9 @@ describe("the delta path", { skip }, () => {
     await sql.query(`create table ${k}_custom (id ${k}_span primary key, owner int not null)`);
     await sql.query(`create type ${k}_state as enum ('a', 'b')`);
     await sql.query(`create table ${k}_enum (id ${k}_state primary key, owner int not null)`);
+    await sql.query(`create function ${k}_vol(int) returns int language sql volatile as 'select $1'`);
     const on: [string, unknown[]][] = [
       [`select id, owner from ${k}_enum where owner = 1 order by id`, []],
-      [`select * from ${p} where id = $1`, [5]],
-      [`select id, title from ${p} where email = $1`, ["x"]],
-      [`select title, n from ${p} where id = $1`, [6]],
       [`select id, title, n from ${p} where owner = $1 order by id`, [1]],
       [`select id, title from ${p} where owner = $1 order by id desc`, [1]],
       [`select id, title from ${p} where owner = any($1::int[]) order by title, id`, [[1, 2]]],
@@ -108,10 +106,21 @@ describe("the delta path", { skip }, () => {
       [`select id, title from ${k} where owner = 4 order by id`, []],
       [`select id, title from ${p} where owner = 1 order by id limit 2`, []],
       [`select id, n from ${p} order by n desc, id limit $1`, [3]],
-      [`select id, title from ${p} where id = 3 limit 1`, []],
+      [`select id, title from ${p} where owner = 1 order by title`, []], // total by the rows it returns
+      [`select id from ${k}_ri where owner = 1 order by id`, []], // row-level security
+      [`select a.id, b.title from ${p} a join ${k} b using (id) where a.owner = 1 order by a.id`, []], // a join
+      [`select id from ${p} where owner = 1 and id in (select id from ${k}) order by id`, []], // a sublink
+      [`select id, n / 1 as m from ${p} where owner = 1 order by id limit 2`, []], // a target that may fail, under a LIMIT
+      [`select id from ${p} where owner = 1 and lower(title) = 't1' order by id`, []],
+      [`select id from ${p} where owner = 1 and title like 't%' order by id`, []],
+      [`select id, due::text from ${p} where owner = 1 order by id`, []], // not immutable: it follows TimeZone
     ];
+    // Each statement takes a write that reaches it, so that a classification a probe's plan cannot serve is found out.
+    const touch = [`update ${p} set n = n where owner <= 4 or id in (3, 5, 6)`, `update ${k} set n = n where owner <= 4 or id <= 6`, `update ${k}_ri set owner = owner where owner <= 4`, `update ${k}_enum set owner = owner`, `update ${t} set n = n where owner = 1`, `update ${k}_nopk set owner = owner where owner = 1`, `update ${k}_custom set owner = owner`];
     const onPath = async (text: string, params: unknown[] = []) => {
       const live = await sql.watch(text, params as never);
+      await live.sync();
+      for (const write of touch) await sql.query(write);
       await live.sync();
       const { delta_queries } = await server();
       await live.close();
@@ -120,84 +129,82 @@ describe("the delta path", { skip }, () => {
       return delta_queries;
     };
     for (const [text, params] of on) assert.equal(await onPath(text, params), 1, `on the path: ${text}`);
-    const off: string[] = [
-      `select id, owner from ${k}_custom where owner = 1 order by id`, // a key of a type of the database's own
-      `select id, title from ${p} where owner = 1`, // no total order
-      `select id, title from ${p} where owner = 1 order by title`, // no total order
-      `select title from ${p} where owner = 1 order by id`, // neither the key nor the sort column shown
-      `select id from ${p} where owner = 1 order by title, id`, // a sort column not shown
-      `select id, title from ${t} where owner = 1 order by id`, // inheritance children
-      `select id from ${k}_nopk where owner = 1 order by id`, // no replica identity
-      `select id from ${k}_ri where owner = 1 order by id`, // row-level security
-      `select id from ${k}_part where owner = 1 order by id`, // partitioned
-      `select id, owner from ${k}_v order by id`, // a view
-      `select a.id from ${p} a join ${k} b using (id) where a.owner = 1 order by a.id`, // a join
-      `select id from ${p} where owner = 1 and id in (select id from ${k}) order by id`, // a sublink
-      `select owner, count(*)::int from ${p} where owner = 1 group by owner order by owner`, // an aggregate
-      `select distinct id from ${p} where owner = 1 order by id`, // DISTINCT
-      `select id, row_number() over (order by id) from ${p} where owner = 1 order by id`, // a window
-      `select id from ${p} where owner = 1 limit 2`, // LIMIT with no order
-      `select id, title from ${p} where owner = 1 order by title limit 2`, // LIMIT on an order that is not total
-      `select id, n / 1 as m from ${p} where owner = 1 order by id limit 2`, // LIMIT, and a target that may fail on a row it discards
-      `select id from ${p} where owner = 1 order by id fetch first 2 rows with ties`, // WITH TIES
-      `select id from ${p} where owner = 1 order by id offset 1`, // OFFSET
-      `select id from ${p} where owner = 1 and lower(title) = 't1' order by id`, // a WHERE function that may fail
-      `select id from ${p} where owner = 1 and title like 't%' order by id`, // a WHERE function that may fail
-      `select id, ${k}_f(n) from ${p} where owner = 1 order by id`, // a function that is not built in
-      `select id, due::text from ${p} where owner = 1 order by id`, // not immutable: it follows TimeZone
+    const off: [string, unknown[]][] = [
+      [`select id, owner from ${k}_custom where owner = 1 order by id`, []], // a key of a type of the database's own
+      [`select id, title from ${p} where owner = 1`, []], // no order
+      [`select id, title from ${p} where owner = 1 order by n`, []], // no total order: rows that tie
+      [`select title from ${p} where owner = 1 order by id`, []], // the key not shown
+      [`select id from ${p} where owner = 1 order by title, id`, []], // a sort column not shown
+      [`select id, title from ${t} where owner = 1 order by id`, []], // inheritance children
+      [`select id from ${k}_nopk where owner = 1 order by id`, []], // no replica identity
+      [`select id from ${k}_part where owner = 1 order by id`, []], // partitioned
+      [`select id, owner from ${k}_v order by id`, []], // a view
+      [`select a.id from ${p} a join ${p} b on b.id = a.id + 1 where a.owner = 1 order by a.id`, []], // the table read twice
+      [`select owner, count(*)::int from ${p} where owner = 1 group by owner order by owner`, []], // an aggregate
+      [`select distinct id from ${p} where owner = 1 order by id`, []], // DISTINCT
+      [`select id, row_number() over (order by id) from ${p} where owner = 1 order by id`, []], // a window
+      [`select id from ${p} where owner = 1 limit 2`, []], // LIMIT with no order
+      [`select id from ${p} where owner = 1 order by id fetch first 2 rows with ties`, []], // WITH TIES
+      [`select id from ${p} where owner = 1 order by id offset 1`, []], // OFFSET
+      [`select id, ${k}_f(n) from ${p} where owner = 1 order by id`, []], // a function of the database's own: its probe cannot share an executor
+      [`select id, ${k}_vol(n) from ${p} where owner = 1 order by id`, []], // a volatile function
+      [`select * from ${p} where id = $1`, [5]], // at most one row, by its key: the run is the probe
+      [`select id, title from ${p} where email = $1`, ["x"]], // and by a unique column
+      [`select title, n from ${p} where id = $1`, [6]],
+      [`select id, title from ${p} where id = 3 limit 1`, []],
     ];
-    for (const text of off) assert.equal(await onPath(text), 0, `stays on reruns: ${text}`);
+    for (const [text, params] of off) assert.equal(await onPath(text, params), 0, `stays on reruns: ${text}`);
   });
 
-  test("a row's change is the result: one row, by its key or by a unique column", async () => {
+  test("at most one row, by its key or a unique column: the run is the probe, and it runs", async () => {
     const t = await table(", email text unique");
     await sql.query(`update ${t} set email = 'a@x' where id = 5`);
     for (const [text, params] of [[`select * from ${t} where id = $1`, [5]], [`select id, title, email from ${t} where email = $1`, ["a@x"]]] as const) {
       const live = await sql.watch<Record<string, unknown>>(text, params as never);
       assert.equal(live.data.length, 1);
-      await same(live, text, [...params], () => sql.query(`update ${t} set title = 'changed ' || n, n = n + 1 where id = 5`), delta, "changed");
+      await same(live, text, [...params], () => sql.query(`update ${t} set title = 'changed ' || n, n = n + 1 where id = 5`), rerun, "changed");
       await same(live, text, [...params], () => sql.query(`update ${t} set title = title where id = 6`), { reruns: 0, deltas: 0 }, "another row");
-      await same(live, text, [...params], () => sql.query(`delete from ${t} where id = 5`), delta, "deleted");
+      await same(live, text, [...params], () => sql.query(`delete from ${t} where id = 5`), rerun, "deleted");
       assert.equal(live.data.length, 0);
-      await same(live, text, [...params], () => sql.query(`insert into ${t} (id, owner, title, email) values (5, 1, 'back', 'a@x')`), delta, "back");
+      await same(live, text, [...params], () => sql.query(`insert into ${t} (id, owner, title, email) values (5, 1, 'back', 'a@x')`), rerun, "back");
       assert.equal(live.data.length, 1);
       await live.close();
     }
   });
 
-  test("one row whose key the result does not show: its read set says it", async () => {
+  test("one row whose key the result does not show runs, as any one row does", async () => {
     const t = await table(", email text unique");
     await sql.query(`update ${t} set email = 'b@x' where id = 34`);
     for (const [text, params] of [[`select title, n from ${t} where id = $1`, [34]], [`select title, n, email from ${t} where email = $1`, ["b@x"]]] as const) {
       const live = await sql.watch<Record<string, unknown>>(text, params as never);
       assert.equal(live.data.length, 1);
-      await same(live, text, [...params], () => sql.query(`update ${t} set title = 'changed' || n, n = n + 1 where id = 34`), delta, "changed");
+      await same(live, text, [...params], () => sql.query(`update ${t} set title = 'changed' || n, n = n + 1 where id = 34`), rerun, "changed");
       await same(live, text, [...params], () => sql.query(`update ${t} set title = 'nearby' where id = 35`), { reruns: 0, deltas: 0 }, "another row");
-      await same(live, text, [...params], () => sql.query(`delete from ${t} where id = 34`), delta, "gone");
+      await same(live, text, [...params], () => sql.query(`delete from ${t} where id = 34`), rerun, "gone");
       assert.equal(live.data.length, 0);
-      await same(live, text, [...params], () => sql.query(`insert into ${t} (id, owner, title, email) values (34, 34, 'back', 'b@x')`), delta, "back");
+      await same(live, text, [...params], () => sql.query(`insert into ${t} (id, owner, title, email) values (34, 34, 'back', 'b@x')`), rerun, "back");
       assert.equal(live.data.length, 1);
       await live.close();
     }
   });
 
-  test("a key of several columns, its index's order not theirs: a row whose key is hidden, shown, or named by another index", async () => {
+  test("a key of several columns, its index's order not theirs: one row by it or by another index runs, and a list of them probes", async () => {
     await sql.query("create table delta_rev (a int, b int, email text unique, owner int, v text, primary key (b, a)) with (autovacuum_enabled = false)");
     await sql.query("create index on delta_rev (owner)");
     await sql.query("insert into delta_rev select g, g + 1000, 'e' || g, g % 40, 'v' || g from generate_series(1, 5000) g");
     await sql.query("analyze delta_rev");
     const hidden = "select v from delta_rev where b = 1007 and a = 7";
     const live = await sql.watch<{ v: string }>(hidden);
-    await same(live, hidden, [], () => sql.query("update delta_rev set v = 'changed' where a = 7"), delta, "changed");
-    await same(live, hidden, [], () => sql.query("delete from delta_rev where a = 7"), delta, "gone");
+    await same(live, hidden, [], () => sql.query("update delta_rev set v = 'changed' where a = 7"), rerun, "changed");
+    await same(live, hidden, [], () => sql.query("delete from delta_rev where a = 7"), rerun, "gone");
     assert.equal(live.data.length, 0);
-    await same(live, hidden, [], () => sql.query("insert into delta_rev (a, b, email, owner, v) values (7, 1007, 'e7', 7, 'back')"), delta, "back");
-    await same(live, hidden, [], () => sql.query("update delta_rev set a = 8000 where a = 7"), delta, "a new key");
+    await same(live, hidden, [], () => sql.query("insert into delta_rev (a, b, email, owner, v) values (7, 1007, 'e7', 7, 'back')"), rerun, "back");
+    await same(live, hidden, [], () => sql.query("update delta_rev set a = 8000 where a = 7"), rerun, "a new key");
     assert.equal(live.data.length, 0);
     await live.close();
     const named = "select v from delta_rev where email = 'e8'";
     const other = await sql.watch<{ v: string }>(named);
-    await same(other, named, [], () => sql.query("delete from delta_rev where a = 8"), delta, "gone, found by the key its read set says");
+    await same(other, named, [], () => sql.query("delete from delta_rev where a = 8"), rerun, "gone");
     assert.equal(other.data.length, 0);
     await other.close();
     const shown = "select a, b, v from delta_rev where owner = 11 order by b, a";
@@ -230,10 +237,11 @@ describe("the delta path", { skip }, () => {
     await sql.query("create index on delta_virt (owner)");
     await sql.query("insert into delta_virt select g, g % 40, g from generate_series(1, 2000) g");
     await sql.query("analyze delta_virt");
-    for (const virt of ["select id, a, v from delta_virt where owner = 1 order by id", "select id, a from delta_virt where owner = 2 and v > 0 order by id", "select id, v + 1 as w from delta_virt where owner = 3 order by id", "select id, v from delta_virt where owner = 4 order by v, id", "select * from delta_virt where id = 5"]) {
-      const off = await sql.watch<Record<string, unknown>>(virt);
-      await same(off, virt, [], () => sql.query("update delta_virt set a = a + 1 where owner in (1, 2, 3, 4) or id = 5"), rerun, `it runs: ${virt}`);
-      await off.close();
+    // The executor computes a virtual column where the probe reads it, as a run does.
+    for (const virt of ["select id, a, v from delta_virt where owner = 1 order by id", "select id, a from delta_virt where owner = 2 and v > 0 order by id", "select id, v + 1 as w from delta_virt where owner = 3 order by id", "select id, v from delta_virt where owner = 4 order by v, id"]) {
+      const on = await sql.watch<Record<string, unknown>>(virt);
+      await same(on, virt, [], () => sql.query("update delta_virt set a = a + 1 where owner in (1, 2, 3, 4) and id < 200"), delta, `it probes: ${virt}`);
+      await on.close();
     }
     const unread = "select id, a from delta_virt where owner = 6 order by id";
     const fine = await sql.watch<Record<string, unknown>>(unread);
@@ -350,7 +358,7 @@ describe("the delta path", { skip }, () => {
     await live.close();
   });
 
-  test("a deferrable key can repeat within a transaction, so it says nothing of which row a change is", async () => {
+  test("a deferrable key can repeat within a transaction, and a probe reads it where it names one row", async () => {
     for (const [name, order, immediate] of [["delta_defer", "x, id", false], ["delta_defer2", "id desc", false], ["delta_immediate", "x, id", true]] as const) {
       await sql.query(`create table ${name} (id int primary key ${immediate ? "" : "deferrable initially immediate"}, x int, owner int) with (autovacuum_enabled = false)`);
       await sql.query(`alter table ${name} replica identity full`);
@@ -359,15 +367,16 @@ describe("the delta path", { skip }, () => {
       await sql.query(`analyze ${name}`);
       const text = `select id, x from ${name} where owner = 1 order by ${order}`;
       const live = await sql.watch<{ id: number }>(text, [], { key: (r) => r.id });
-      await same(live, text, [], () => sql.query(`update ${name} set x = x where id = 1`), immediate ? delta : rerun, "a change");
+      await same(live, text, [], () => sql.query(`update ${name} set x = x where id = 1`), delta, "a change");
       if (immediate) await live.close();
       if (immediate) continue;
-      await same(live, text, [], () => sql.query(`update ${name} set id = case id when 1 then 41 when 41 then 1 end where id in (1, 41)`), rerun, "two rows swap their keys in one statement");
+      // A probe reads each key at a snapshot, where a key names one row whatever happened within the statement.
+      await same(live, text, [], () => sql.query(`update ${name} set id = case id when 1 then 41 when 41 then 1 end where id in (1, 41)`), delta, "two rows swap their keys in one statement");
       await same(live, text, [], () => sql.transaction(async (tx) => {
         await tx.query("set constraints all deferred");
         await tx.query(`update ${name} set id = 41 where x = 1`);
         await tx.query(`update ${name} set id = 1 where x = 41`);
-      }), rerun, "and across a transaction");
+      }), delta, "and across a transaction");
       await live.close();
     }
   });
@@ -384,7 +393,7 @@ describe("the delta path", { skip }, () => {
     await live.close();
   });
 
-  test("a value TOAST keeps out of the change sends the query that reads it to a rerun, and no other", async () => {
+  test("a value TOAST keeps out of the change is read by the probe", async () => {
     const t = await table(", body text");
     await sql.query(`alter table ${t} alter body set storage external`);
     const big = `repeat('x', 20000)`;
@@ -401,7 +410,7 @@ describe("the delta path", { skip }, () => {
       assert.deepEqual(skipping.data, await sql.query(skips), what);
       assert.equal(reading.repairs + skipping.repairs, 0);
     };
-    await check(`update ${t} set n = n + 1 where id = ${id}`, "the TOASTed value not in the change", { reruns: 1, deltas: 1 });
+    await check(`update ${t} set n = n + 1 where id = ${id}`, "the TOASTed value not in the change", { reruns: 0, deltas: 2 });
     await check(`update ${t} set body = repeat('y', 30000) where id = ${id}`, "a new TOASTed value, whole in the change", { reruns: 0, deltas: 2 });
     assert.equal(reading.data[0]!.body[0], "y");
     await check(`insert into ${t} (id, owner, body) values (500000, 13, repeat('z', 30000))`, "a new row's TOASTed value", { reruns: 0, deltas: 2 });
@@ -500,7 +509,7 @@ describe("the delta path", { skip }, () => {
     }, (e) => e instanceof LiveError && /permission denied/.test(e.message));
   });
 
-  test("row-level security enabled on a watched table takes the query off the path", async () => {
+  test("row-level security enabled on a watched table: the probe runs under the policy", async () => {
     const t = await table();
     await sql.query(`grant usage on schema public to kyber_delta_reader`);
     await sql.query(`grant select on ${t} to kyber_delta_reader`);
@@ -513,7 +522,10 @@ describe("the delta path", { skip }, () => {
     await live.sync();
     assert.deepEqual(live.data.map((r) => r.id), [16], "the policy filters it");
     assert.ok(ids.length > 1);
-    await costs(live, () => sql.query(`update ${t} set title = 'b' where id = 16`), rerun, "after the policy");
+    await costs(live, () => sql.query(`update ${t} set title = 'b' where id = 16`), delta, "after the policy");
+    assert.deepEqual(live.data.map((r) => r.id), [16]);
+    await costs(live, () => sql.query(`update ${t} set title = 'c' where id = 56`), { reruns: 0, deltas: 0 }, "a row the policy keeps out reaches nothing");
+    assert.deepEqual(live.data.map((r) => r.id), [16]);
     await live.close();
   });
 
@@ -559,7 +571,7 @@ describe("the delta path", { skip }, () => {
     await live.close();
   });
 
-  test("a cache invalidation costs each statement one run, and the queries that share it apply their changes", async () => {
+  test("another table's cache invalidation costs these statements nothing: the plan cache holds their plan, and its analysis, as it was", async () => {
     const t = await table();
     const text = `select id, title, n from ${t} where owner = $1 order by id`;
     const lives = await Promise.all([28, 29, 30, 31].map((o) => sql.watch<{ id: number }>(text, [o], { key: (r) => r.id })));
@@ -571,7 +583,7 @@ describe("the delta path", { skip }, () => {
     await sql.query(`update ${t} set n = n + 1 where owner in (28, 29, 30, 31) and id < 100`);
     await Promise.all(lives.map((l) => l.sync()));
     const b = await server();
-    assert.deepEqual([b.reruns - a.reruns, b.deltas - a.deltas], [1, 3]);
+    assert.deepEqual([b.reruns - a.reruns, b.deltas - a.deltas], [0, 4]);
     for (const [i, o] of [28, 29, 30, 31].entries()) assert.deepEqual(lives[i]!.data, await sql.query(text, [o]));
     await Promise.all(lives.map((l) => l.close()));
   });
@@ -678,17 +690,17 @@ describe("the delta path", { skip }, () => {
 
   test("a storm on one query's rows costs more to apply than to run, and it runs", async () => {
     const t = await table();
-    // A costly target evaluated for each change of the row, once by a run.
-    const text = `select id, md5(repeat(title, 300000)) as sum, n from ${t} where id = 25`;
-    const live = await sql.watch<{ n: number }>(text, []);
+    // A costly target, evaluated for each row a change names, and by a run only for the first row an ordered index gives it.
+    await sql.query(`create index on ${t} (owner, id)`);
+    await sql.query(`analyze ${t}`);
+    const text = `select id, md5(repeat(title, 300000)) as sum, n from ${t} where owner = 25 order by id limit 1`;
+    const live = await sql.watch<{ n: number }>(text, [], { key: (r: any) => r.id });
     await same(live, text, [], () => sql.query(`update ${t} set n = n + 1 where id = 25`), delta, "one change costs less than a run");
     const a = await server();
-    await sql.transaction(async (tx) => {
-      for (let i = 0; i < 40; i++) await tx.query(`update ${t} set n = n + 1 where id = 25`);
-    });
+    await sql.query(`update ${t} set n = n + 1 where owner = 25`);
     await live.sync();
     const b = await server();
-    assert.deepEqual([b.reruns - a.reruns, b.deltas - a.deltas], [1, 0], "forty cost more");
+    assert.deepEqual([b.reruns - a.reruns, b.deltas - a.deltas], [1, 0], "every row of its range costs more");
     if (b.delta_revalidations === a.delta_revalidations) assert.equal(b.delta_breaks - a.delta_breaks, 1, "the breaker says so");
     assert.deepEqual(live.data, await sql.query(text));
     await same(live, text, [], () => sql.query(`update ${t} set n = n + 1 where id = 25`), delta, "back to one change");
@@ -951,6 +963,87 @@ describe("the delta path", { skip }, () => {
     await live.sync();
     assert.deepEqual(live.data, await sql.query("select id, s from delta_virtual order by id"));
     await live.close();
+  });
+
+  test("a join: the probe reads a new partner, and its read set hears of that partner's changes", async () => {
+    await sql.query("create table delta_org (id int primary key, name text) with (autovacuum_enabled = false)");
+    await sql.query("create table delta_item (id int primary key, owner int not null, org int) with (autovacuum_enabled = false)");
+    await sql.query("create index on delta_item (owner)");
+    await sql.query("insert into delta_org select g, 'org' || g from generate_series(1, 2000) g");
+    await sql.query("insert into delta_item select g, g % 3, 1 from generate_series(1, 300) g");
+    await sql.query("analyze delta_org, delta_item");
+    const text = "select i.id, o.name from delta_item i join delta_org o on o.id = i.org where i.owner = 1 order by i.id";
+    // A nested loop: the partners a run reads are the ones its rows probed, by key.
+    const live = await sql.watch<{ id: number }>(text, [], { key: (r) => r.id, as: { settings: { enable_hashjoin: "off", enable_mergejoin: "off", enable_seqscan: "off" } } });
+    await same(live, text, [], () => sql.query("update delta_item set org = 2 where id = 1"), delta, "a row of the driving table, to a partner its run read");
+    await same(live, text, [], () => sql.query("update delta_item set org = 3 where id = 4"), delta, "to a partner no run read");
+    await same(live, text, [], () => sql.query("update delta_org set name = 'drei' where id = 3"), rerun, "that partner changed");
+    await same(live, text, [], () => sql.query("update delta_org set name = 'zwei' where id = 2"), rerun, "a partner its run read, changed");
+    await same(live, text, [], () => sql.query("update delta_org set name = 'far' where id = 1500"), { reruns: 0, deltas: 0 }, "a partner nobody read");
+    await same(live, text, [], () => sql.query("delete from delta_org where id = 3"), rerun, "a partner gone");
+    await same(live, text, [], () => sql.query("update delta_item set org = 9 where id = 7"), delta, "to no partner");
+    await live.close();
+  });
+
+  test("a policy's subquery under a family of identities: each probe is its own identity's", async () => {
+    await sql.query("create table delta_member (room int, u int, primary key (room, u)) with (autovacuum_enabled = false)");
+    await sql.query("create table delta_msg (id int primary key, room int not null, body text) with (autovacuum_enabled = false)");
+    await sql.query("create index on delta_msg (room, id)");
+    await sql.query("alter table delta_msg enable row level security");
+    await sql.query("create policy member on delta_msg using (exists (select 1 from delta_member m where m.room = delta_msg.room and m.u = current_setting('app.user')::int))");
+    await sql.query("insert into delta_member select 1, g from generate_series(1, 40) g where g % 2 = 1");
+    await sql.query("insert into delta_msg select g, 1, 'm' || g from generate_series(1, 50) g");
+    await sql.query("grant usage on schema public to kyber_delta_reader");
+    await sql.query("grant select on delta_member, delta_msg to kyber_delta_reader");
+    await sql.query("analyze delta_member, delta_msg");
+    const text = "select id, body from delta_msg where room = 1 order by id desc limit 5";
+    const lives = await Promise.all(Array.from({ length: 20 }, (_, i) => sql.watch<{ id: number }>(text, [], { key: (r) => r.id, as: { role: "kyber_delta_reader", settings: { "app.user": String(i + 1) } } })));
+    await Promise.all(lives.map((l) => l.sync()));
+    const check = async (what: string) => {
+      await Promise.all(lives.map((l) => l.sync()));
+      const all = await sql.query<{ id: number }>("select id, body from delta_msg where room = 1 order by id desc limit 5");
+      const members = new Set((await sql.query<{ u: number }>("select u from delta_member where room = 1")).map((r) => r.u));
+      for (const [i, l] of lives.entries()) assert.deepEqual(l.data, members.has(i + 1) ? all : [], `${what}: identity ${i + 1}`);
+    };
+    // The first change ties the classification to the plan; from the second the probes serve.
+    await sql.query("insert into delta_msg values (51, 1, 'new')");
+    await check("a message");
+    const a = await server();
+    for (let i = 52; i < 55; i++) await sql.query("insert into delta_msg values ($1, 1, 'new')", [i]);
+    await check("three more");
+    const b = await server();
+    assert.equal(b.reruns - a.reruns, 0, "no identity ran");
+    assert.ok(b.deltas - a.deltas >= 10, `the members' windows took the messages: ${b.deltas - a.deltas} deltas`);
+    await sql.query("delete from delta_member where u = 1");
+    await check("a member gone");
+    await sql.query("insert into delta_member values (1, 2)");
+    await sql.query("insert into delta_msg values (60, 1, 'after')");
+    await check("a member come");
+    await Promise.all(lives.map((l) => l.close()));
+  });
+
+  test("a correlated subquery: the probe reads what the row reaches, and its read set hears of it", async () => {
+    await sql.query("create table delta_tag (item int, w int, primary key (item, w)) with (autovacuum_enabled = false)");
+    const t = await table();
+    const text = `select i.id, i.n from ${t} i where i.owner = 1 and exists (select 1 from delta_tag g where g.item = i.id and g.w > 0) order by i.id`;
+    const live = await sql.watch<{ id: number }>(text, [], { key: (r) => r.id });
+    await same(live, text, [], () => sql.query("insert into delta_tag values (1, 1)"), rerun, "a row tagged");
+    await same(live, text, [], () => sql.query(`update ${t} set n = 1 where id = 1`), delta, "a tagged row changed");
+    await same(live, text, [], () => sql.query(`update ${t} set owner = 1 where id = 2`), delta, "a row into the range, untagged");
+    await same(live, text, [], () => sql.query("insert into delta_tag values (2, 5)"), rerun, "that row tagged: its probe read the tag's range");
+    await same(live, text, [], () => sql.query("delete from delta_tag where item = 1"), rerun, "an untag");
+    await live.close();
+  });
+
+  test("the driving table read twice, by a self join or a function's body, runs", async () => {
+    const t = await table(", parent int");
+    await sql.query(`create function ${t}_sum(o int) returns bigint language plpgsql stable as 'begin return (select sum(n) from ${t} where owner = o); end'`);
+    for (const text of [`select a.id, b.title from ${t} a left join ${t} b on b.id = a.parent where a.owner = 2 order by a.id`, `select id, ${t}_sum(owner) as s from ${t} where owner = 2 order by id`]) {
+      const live = await sql.watch<{ id: number }>(text, [], { key: (r) => r.id });
+      await same(live, text, [], () => sql.query(`update ${t} set n = n + 1, parent = 42 where id = 2`), rerun, text);
+      await same(live, text, [], () => sql.query(`update ${t} set n = n + 1 where id = 42`), rerun, `${text}: again`);
+      await live.close();
+    }
   });
 
   test("kyber.max_result_bytes holds as changes add to a result: the run they send it to ends it", async () => {

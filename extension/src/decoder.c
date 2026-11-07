@@ -140,6 +140,7 @@ typedef struct DSub
 	TransactionId hit_xid;		/* the transaction it was last reached by */
 	bool		delta;			/* on the worker's delta path: every change that reaches it is handed over */
 	bool		hit_delta;		/* the worker holds every change of hit_xid that reached it */
+	Oid			delta_relid;	/* the table whose changes it takes; a change to anything else it read runs it */
 	List	   *watchers;		/* its entries in the index by relation */
 	bool		indexed_all;	/* in the list of read sets that watch everything */
 	bool		has_text;		/* text says what it was parsed from, and nothing has changed it since */
@@ -1231,6 +1232,52 @@ kyber_decoder_set(LogicalDecodingContext *ctx, int64 id, const char *readset, Si
 	list_free(snap.xip);
 }
 
+/*
+ * What a keyed probe read beside its driving table, added to a read set: a row's new join partner, or the policy's scan of a row no run reached. A commit its snapshot does not show is reported at once, as for any read set.
+ */
+void
+kyber_decoder_extend(LogicalDecodingContext *ctx, int64 id, const char *readset, Size size)
+{
+	State	   *st = ctx->output_plugin_private;
+	const char *p = readset;
+	const char *end = readset + size;
+	Snap		snap = {0};
+	bool		good = read_snapshot(&p, end, &snap);
+	SubEntry   *e = hash_search(st->subs, &id, HASH_FIND, NULL);
+	DSub	   *sub;
+	bool		accept = ctx->accept_writes;
+	int			had;
+	int			i = 0;
+	ListCell   *lc;
+	MemoryContext old;
+
+	if (e == NULL)
+		return;
+	sub = e->sub;
+	had = list_length(sub->rels);
+	old = MemoryContextSwitchTo(sub->cxt);
+	if (!good || parse_readset(sub, p, end))
+		sub->all = true;
+	MemoryContextSwitchTo(old);
+	sub->has_text = false;
+	if (sub->all && !sub->indexed_all)
+	{
+		dlist_push_tail(&st->all, &sub->all_node);
+		sub->indexed_all = true;
+	}
+	foreach(lc, sub->rels)
+		if (i++ >= had)
+			add_watcher(st, sub, ((DRel *) lfirst(lc))->relid, lfirst(lc));
+	if (snap.present)
+	{
+		ctx->accept_writes = true;
+		report_recent(ctx, st, sub, &snap);
+		ctx->accept_writes = accept;
+	}
+	report_open(st, sub, &snap);
+	list_free(snap.xip);
+}
+
 uint64
 kyber_decoder_checks(LogicalDecodingContext *ctx)
 {
@@ -1256,44 +1303,48 @@ kyber_decoder_drop(LogicalDecodingContext *ctx, int64 id)
 }
 
 /*
- * Puts a read set just registered on the delta path, when it is what the plan said: one table, no
- * other relation, and a row's key made of the same columns in the same order as the plan's, so that
- * a key one makes is a key the other holds. From here on every change that reaches it goes to
- * kyber_delta_note.
+ * Puts a read set just registered on the delta path, when it is what the plan said: the driving table among what it read, and its row keys made of the same columns in the same order as the plan's, so that a key one makes is a key the other holds. From here on every change to that table that reaches it goes to kyber_delta_note; a change to anything else it read runs it.
  */
 bool
 kyber_decoder_delta(LogicalDecodingContext *ctx, int64 id, Oid relid, int nkeys, const AttrNumber *keyatts, const Oid *keytypes)
 {
 	State	   *st = ctx->output_plugin_private;
 	SubEntry   *e = hash_search(st->subs, &id, HASH_FIND, NULL);
-	DRel	   *rel;
+	DRel	   *rel = NULL;
 	ListCell   *lc;
 
-	if (e == NULL || e->sub->all || list_length(e->sub->rels) != 1 || ((DRel *) linitial(e->sub->rels))->relid != relid)
+	if (e == NULL || e->sub->all)
 		return false;
-	rel = linitial(e->sub->rels);
+	foreach(lc, e->sub->rels)
+		if (((DRel *) lfirst(lc))->relid == relid)
+		{
+			/* A table read twice is not a driving table: a run's capture refuses it before this. */
+			if (rel != NULL)
+				return false;
+			rel = lfirst(lc);
+		}
+	if (rel == NULL)
+		return false;
 	if (rel->mode == 'K' &&
 		(rel->nkeyatts != nkeys || memcmp(rel->keyatts, keyatts, sizeof(AttrNumber) * nkeys) != 0 || memcmp(rel->keytypes, keytypes, sizeof(Oid) * nkeys) != 0))
 		return false;
-	foreach(lc, e->sub->depends)
-		if (lfirst_oid(lc) != relid)
-			return false;
 	e->sub->delta = true;
+	e->sub->delta_relid = relid;
 	return true;
 }
 
-/* The key of the one row a read set's scans returned; NULL when they returned another number, or say nothing of keys. */
-const char *
-kyber_decoder_sole_key(LogicalDecodingContext *ctx, int64 id)
+/* The read set's entry for its driving table, on the delta path; NULL off it. */
+static DRel *
+driving_rel(DSub *sub)
 {
-	State	   *st = ctx->output_plugin_private;
-	SubEntry   *e = hash_search(st->subs, &id, HASH_FIND, NULL);
-	DRel	   *rel;
+	ListCell   *lc;
 
-	if (e == NULL || e->sub->all || list_length(e->sub->rels) != 1)
+	if (!sub->delta)
 		return NULL;
-	rel = linitial(e->sub->rels);
-	return !rel->coarse && rel->keyed && rel->nkeys == 1 ? rel->keys[0] : NULL;
+	foreach(lc, sub->rels)
+		if (((DRel *) lfirst(lc))->relid == sub->delta_relid)
+			return lfirst(lc);
+	return NULL;
 }
 
 /* A key a query on the delta path no longer holds a row of: a later change to it reaches it no more. */
@@ -1321,8 +1372,8 @@ kyber_decoder_drop_key(LogicalDecodingContext *ctx, int64 id, const char *key)
 		return;
 	/* What it holds is no longer what its text says: the next run's read set is registered whatever it says. */
 	e->sub->has_text = false;
-	rel = linitial(e->sub->rels);
-	if (rel->coarse || !rel->keyed || rel->nkeys == 0)
+	rel = driving_rel(e->sub);
+	if (rel == NULL || rel->coarse || !rel->keyed || rel->nkeys == 0)
 		return;
 	found = bsearch(&key, rel->keys, rel->nkeys, sizeof(char *), compare_keys);
 	if (found == NULL)
@@ -1948,7 +1999,7 @@ check(State *st, Watcher *w, ChangeView *v)
 	w->checked = st->stamp;
 	st->checks++;
 	if (reaches(st, w->rel, v))
-		hit_as(st, sub, sub->delta && !st->streaming && hand_over(st, w, v));
+		hit_as(st, sub, sub->delta && !st->streaming && w->rel->relid == sub->delta_relid && hand_over(st, w, v));
 }
 
 /* Checks the read sets in a bucket of an index. */

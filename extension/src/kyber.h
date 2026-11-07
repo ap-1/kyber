@@ -72,6 +72,9 @@ extern void kyber_capture_begin(void);
 extern void kyber_capture_end(StringInfo readset);
 struct PlannedStmt;
 extern const char *kyber_plan_refused_call(struct PlannedStmt *stmt, bool *emits_message);
+extern void kyber_capture_snapshot(StringInfo readset);
+extern void kyber_capture_others(StringInfo readset, Oid driving);
+extern int kyber_capture_scans(Oid relid);
 extern void kyber_capture_reset(void);
 extern void kyber_capture_next_run(void);
 extern bool kyber_capture_refused(void);
@@ -88,7 +91,7 @@ extern void kyber_decoder_drop(struct LogicalDecodingContext *ctx, int64 id);
 extern uint64 kyber_decoder_checks(struct LogicalDecodingContext *ctx);
 extern Size kyber_decoder_bytes(struct LogicalDecodingContext *ctx, int64 id);
 extern bool kyber_decoder_delta(struct LogicalDecodingContext *ctx, int64 id, Oid relid, int nkeys, const AttrNumber *keyatts, const Oid *keytypes);
-extern const char *kyber_decoder_sole_key(struct LogicalDecodingContext *ctx, int64 id);
+extern void kyber_decoder_extend(struct LogicalDecodingContext *ctx, int64 id, const char *readset, Size size);
 extern void kyber_decoder_drop_key(struct LogicalDecodingContext *ctx, int64 id, const char *key);
 extern void kyber_decoder_forget_text(struct LogicalDecodingContext *ctx, int64 id);
 extern void kyber_decoder_settle(struct LogicalDecodingContext *ctx, TransactionId xmin, XLogRecPtr lsn);
@@ -170,6 +173,7 @@ typedef struct DeltaRows
 	KyberRowHash *keyed;		/* each row's keyed hash */
 	uint64	   *hashes;			/* each row's FNV-1a, which the digest is made of */
 	char	  **keys;			/* each row's replica identity key */
+	uint64	   *keyhash;		/* a hash of each, so that finding a row reads one flat array */
 	Datum	   *sort;			/* each row's sort columns' values */
 	bool	   *sortnull;
 	bool	   *isnew;			/* a working copy's: made by this apply, in its memory */
@@ -190,22 +194,46 @@ extern KyberChange *kyber_change_make(TupleDesc desc, HeapTuple newt, HeapTuple 
 extern void kyber_change_release(KyberChange *change);
 extern Size kyber_change_bytes(void);
 extern DeltaPlan *kyber_delta_classify(SPIPlanPtr plan, MemoryContext parent);
+extern bool kyber_delta_current(DeltaPlan *plan, SPIPlanPtr spi);
+extern void kyber_delta_untie(DeltaPlan *plan);
+extern bool kyber_delta_tie(DeltaPlan *plan, SPIPlanPtr spi);
+extern void kyber_delta_unprobeable(DeltaPlan *plan);
+extern bool kyber_delta_probeable(DeltaPlan *plan);
 extern bool kyber_delta_same(DeltaPlan *a, DeltaPlan *b);
+extern void kyber_delta_succeed(DeltaPlan *fresh, DeltaPlan *old);
 extern void kyber_delta_free(DeltaPlan *plan);
 extern Oid kyber_delta_relid(DeltaPlan *plan);
 extern bool kyber_delta_desc_ok(DeltaPlan *plan, TupleDesc desc);
 extern uint64 kyber_delta_gen(DeltaPlan *plan);
-extern bool kyber_delta_hidden_key(DeltaPlan *plan);
 extern int kyber_delta_key(DeltaPlan *plan, const AttrNumber **atts, const Oid **types);
 extern bool kyber_delta_seed_row(DeltaPlan *plan, TupleTableSlot *slot, char **key, Datum *sort, bool *sortnull);
+extern bool kyber_delta_rows_ordered(DeltaPlan *plan, int nrows, Datum *sort, bool *sortnull);
 extern int kyber_delta_nsort(DeltaPlan *plan);
 extern Size kyber_delta_bytes(DeltaPlan *plan);
-extern void kyber_delta_copy_seed(DeltaPlan *plan, int nrows, char **keys, Datum *sort, bool *sortnull, char ***keys_out, Datum **sort_out, bool **sortnull_out);
+extern void kyber_delta_copy_seed(DeltaPlan *plan, int nrows, char **keys, Datum *sort, bool *sortnull, char ***keys_out, uint64 **keyhash_out, Datum **sort_out, bool **sortnull_out);
 extern void kyber_delta_working_copy(DeltaPlan *plan, DeltaRows *from, int extra, DeltaRows *to);
 extern void kyber_delta_install(DeltaPlan *plan, DeltaRows *from, DeltaRows *to, int *capacity, List *freed);
 extern DeltaEval *kyber_delta_eval_begin(DeltaPlan *plan, int nptypes, Oid *ptypes);
 extern void kyber_delta_eval_end(DeltaEval *ev);
-extern bool kyber_delta_apply(DeltaEval *ev, int nparams, char **params, List *changes, DeltaRows *rows, StringInfo edits, List **touched, List **freed);
+
+/* A key a commit named, and the rows the statement's own plan returned for it at the batch's snapshot. */
+typedef struct KyberProbed
+{
+	char	   *key;
+	Datum		values[INDEX_MAX_KEYS];
+	int			nrows;
+	char	  **rows;
+	KyberRowHash *keyed;
+	uint64	   *hashes;
+	char	  **keys;
+	Datum	   *sort;
+	bool	   *sortnull;
+	bool		same;
+} KyberProbed;
+
+extern struct PlannedStmt *kyber_probe_stmt(DeltaPlan *plan, SPIPlanPtr spi, int nparams);
+extern int kyber_probe_keys(DeltaEval *ev, List *changes, KyberProbed **out);
+extern bool kyber_probe_merge(DeltaEval *ev, int nparams, char **params, int nkeys, KyberProbed *keys, DeltaRows *rows, StringInfo edits, List **touched, List **freed);
 
 /* a row key, one length-prefixed column at a time, each its binary form in hex (observer.c) */
 extern void kyber_append_key_part(StringInfo key, const char *hex);
