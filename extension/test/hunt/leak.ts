@@ -359,8 +359,8 @@ async function endedWith(c: Ctx, label: string, lives: Live[], re: RegExp, ms = 
   for (const m of messages) if (m !== null && re.test(m)) c.hit(label);
 }
 /** A statement that a first run refuses, with a message matching: says so under `label`. */
-async function refused(c: Ctx, label: string, client: Client, text: string, params: unknown[], re: RegExp) {
-  await watch(client, text, params).then(
+async function refused(c: Ctx, label: string, client: Client, text: string, params: unknown[], re: RegExp, options: any = {}) {
+  await watch(client, text, params, options).then(
     (l) => l.close(),
     (e: unknown) => {
       if (re.test(String(e))) c.hit(label);
@@ -549,22 +549,27 @@ const workloads: Workload[] = [
     },
   },
   {
-    // A TimeZone of a new spelling each time: Postgres keeps every zone it has loaded for the process's life.
+    // A TimeZone of a new spelling each time, which Postgres would keep for the process's life: refused, and so free. And the time zone database's own names, a few hundred, which it keeps.
     name: "churn-timezone",
-    known: { perOp: 200_000, why: "Postgres's timezone cache (pg_tzset) never lets go of a zone, and a POSIX spec is any string: any subscriber can name a new one" },
+    known: { perOp: 30_000, why: "a zone the time zone database names is kept for the worker's life, about 24 kB, and there are a few hundred: the mixed run takes them from a pool, which saturates" },
+    must: ["refused-zone"],
     async setup(c) {
       await ownerTable(c, "lk_z", 20, 5);
     },
     async round(c, st) {
       st.c ??= c.client(4);
+      st.zones ??= ((await c.admin.query<{ name: string }>("select name from pg_timezone_names order by name")) as { name: string }[]).map((r) => r.name);
       const letters = (n: number) => {
         let out = "";
         for (let i = 0; i < 6; i++, n = Math.floor(n / 26)) out += String.fromCharCode(65 + (n % 26));
         return out;
       };
-      const lives = await settled(Array.from({ length: 20 }, (_, i) => watch(st.c, "select id, created from (select id, timestamptz '2020-01-01' as created from lk_z where owner = $1) x order by id", [i], { as: { settings: { TimeZone: `${letters(c.next())}+3` } } })));
-      await syncAll(lives.slice(0, 1));
-      await closeAll(lives);
+      const text = "select id, created from (select id, timestamptz '2020-01-01' as created from lk_z where owner = $1) x order by id";
+      for (let i = 0; i < 10; i++) await refused(c, "refused-zone", st.c, text, [String(i)], /TimeZone/, { as: { settings: { TimeZone: `${letters(c.next())}+3` } } });
+      // A few each round, the same few in each run, so that what Postgres keeps of them saturates.
+      const named = await settled(Array.from({ length: 10 }, (_, i) => (st.c as Client).watch(text, [String(i)] as never, { as: { settings: { TimeZone: st.zones[(c.next() * 7) % Math.min(st.zones.length, c.mixed ? 200 : 40)] } } } as never)));
+      await syncAll(named.slice(0, 1));
+      await closeAll(named);
       return 20;
     },
   },

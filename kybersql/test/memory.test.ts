@@ -522,6 +522,44 @@ describe("kyber.max_worker_memory", { skip }, () => {
   });
 });
 
+describe("what Postgres keeps in the worker for good", { skip }, () => {
+  // A database of its own, with a budget small enough to fill with time zones.
+  const db = url ? Object.assign(new URL(url), { pathname: "/kyber_test_recycle" }).href : "";
+  const admin = new Postgres(url!, { max: 1 });
+  const sql = new Postgres(db, { max: 4 });
+  const limit = 8 * 1024 * 1024;
+  before(async () => {
+    await admin.query("drop database if exists kyber_test_recycle with (force)");
+    await admin.query("create database kyber_test_recycle");
+    await admin.query(`alter database kyber_test_recycle set kyber.max_worker_memory = '${limit / 1024}kB'`);
+    await sql.query("create extension kyber");
+    await sql.query("create table zoned (id int primary key, at timestamptz not null)");
+    await sql.query("insert into zoned values (1, '2026-01-01 12:00:00+00')");
+  });
+  after(async () => {
+    try {
+      await sql.end();
+      await admin.query("drop database if exists kyber_test_recycle with (force)");
+    } finally {
+      await admin.end();
+    }
+  });
+
+  test("a subscriber's TimeZone is a zone's name or a quarter-hour offset, of which there are a few hundred: any other is refused", async () => {
+    const at = (zone: string) => sql.watch<{ at: string }>("select at::text as at from zoned where id = 1", [], { as: { settings: { TimeZone: zone } } });
+    for (const zone of ["ABCDEF+3", "<+05:31>-05:31", "<+05:30>-05:00", "localtime-ish"]) await assert.rejects(at(zone), (e) => e instanceof LiveError && /TimeZone/.test(e.message), zone);
+    for (const [zone, text] of [
+      ["asia/kathmandu", "2026-01-01 17:45:00+05:45"],
+      ["<+05:30>-05:30", "2026-01-01 17:30:00+05:30"],
+      ["UTC", "2026-01-01 12:00:00+00"],
+    ] as const) {
+      const live = await at(zone);
+      assert.deepEqual(live.data, [{ at: text }], zone);
+      await live.close();
+    }
+  });
+});
+
 describe("what a relation leaves behind in the worker", { skip }, () => {
   // A database of its own: the entries are reused, so another test's relations would hide the growth.
   const db = url ? Object.assign(new URL(url), { pathname: "/kyber_test_relations" }).href : "";

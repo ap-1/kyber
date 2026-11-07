@@ -147,6 +147,7 @@
 #include "utils/timestamp.h"
 #include "utils/tuplestore.h"
 #include "utils/varlena.h"
+#include "pgtime.h"
 #include "utils/wait_event.h"
 
 #include "kyber.h"
@@ -2907,6 +2908,109 @@ find_query(Oid role, int max_rows, int max_bytes, const char *text, int nparams,
 static void deliver_error(List *to, const char *message, int code);
 static void wake_clients(void);
 
+/* Every zone Postgres knows by name, upper-cased and sorted, read once: a subscriber's TimeZone names one of these. */
+static char **zone_names = NULL;
+static int	nzone_names = 0;
+
+static int
+compare_names(const void *a, const void *b)
+{
+	return strcmp(*(char *const *) a, *(char *const *) b);
+}
+
+static void
+load_zone_names(void)
+{
+	MemoryContext old = MemoryContextSwitchTo(worker_cxt);
+	pg_tzenum  *dir = pg_tzenumerate_start();
+	pg_tz	   *tz;
+	int			room = 1024;
+
+	zone_names = palloc(sizeof(char *) * room);
+	while ((tz = pg_tzenumerate_next(dir)) != NULL)
+	{
+		char	   *name = pstrdup(pg_get_timezone_name(tz));
+		char	   *c;
+
+		for (c = name; *c; c++)
+			*c = pg_toupper((unsigned char) *c);
+		if (nzone_names == room)
+			zone_names = repalloc(zone_names, sizeof(char *) * (room *= 2));
+		zone_names[nzone_names++] = name;
+	}
+	pg_tzenumerate_end(dir);
+	qsort(zone_names, nzone_names, sizeof(char *), compare_names);
+	MemoryContextSwitchTo(old);
+}
+
+/* An offset as `+03`, `-05:30` or `+05:45:00`, in seconds east; false for anything else. */
+static bool
+parse_offset(const char **p, int *seconds)
+{
+	const char *s = *p;
+	int			sign;
+	int			parts[3] = {0, 0, 0};
+	int			i;
+
+	if (*s != '+' && *s != '-')
+		return false;
+	sign = *s++ == '-' ? -1 : 1;
+	for (i = 0; i < 3; i++)
+	{
+		if (i > 0 && *s != ':')
+			break;
+		if (i > 0)
+			s++;
+		if (!isdigit((unsigned char) s[0]) || !isdigit((unsigned char) s[1]))
+			return false;
+		parts[i] = (s[0] - '0') * 10 + (s[1] - '0');
+		s += 2;
+	}
+	*seconds = sign * (parts[0] * 3600 + parts[1] * 60 + parts[2]);
+	*p = s;
+	return true;
+}
+
+/*
+ * Why a subscription's TimeZone is refused, or NULL. Postgres keeps every zone a process loads for its life, about 24 kB each, and a POSIX zone is any string, so a subscriber naming a new one each time would fill the worker for good. A name from the time zone database is one of a few hundred, whatever its case, and so is a fixed offset in whole quarter hours, as Postgres names one a session sets (`<+05:30>-05:30`): every real zone's offset is one.
+ */
+static const char *
+zone_refusal(int nsettings, char **settings)
+{
+	int			i;
+
+	for (i = 0; i + 1 < nsettings; i += 2)
+	{
+		const char *value = settings[i + 1];
+		char	   *upper;
+		char	   *c;
+		bool		known;
+
+		if (settings[i] == NULL || value == NULL || pg_strcasecmp(settings[i], "timezone") != 0)
+			continue;
+		if (zone_names == NULL)
+			load_zone_names();
+		upper = pstrdup(value);
+		for (c = upper; *c; c++)
+			*c = pg_toupper((unsigned char) *c);
+		known = strcmp(upper, "UTC") == 0 || strcmp(upper, "GMT") == 0 ||
+			bsearch(&upper, zone_names, nzone_names, sizeof(char *), compare_names) != NULL;
+		pfree(upper);
+		if (!known && value[0] == '<')
+		{
+			const char *p = value + 1;
+			int			east;
+			int			west;
+
+			known = parse_offset(&p, &east) && *p++ == '>' && parse_offset(&p, &west) && *p == '\0' &&
+				west == -east && east % 900 == 0 && east > -16 * 3600 && east < 16 * 3600;
+		}
+		if (!known)
+			return psprintf("the live query's TimeZone \"%s\" is not a time zone Postgres knows by name (pg_timezone_names), nor an offset of whole quarter hours: kyber's worker keeps every zone it loads for its life, so it takes only those", value);
+	}
+	return NULL;
+}
+
 /*
  * The requests clients committed, in the order they did: a new subscription joins the query it
  * shares with others, or starts one, and the query runs again so that its first result is as new as
@@ -2978,6 +3082,22 @@ read_requests(void)
 				{
 					*to = (char *) at;
 					at += strlen(at) + 1;
+				}
+			}
+			{
+				const char *why = zone_refusal(r->nsettings, settings);
+
+				if (why != NULL)
+				{
+					s = palloc0(sizeof(Sub));
+					s->id = r->id;
+					s->channel = r->channel;
+					s->owner = r->owner;
+					s->lease = kyber_channel_lease(r->channel, r->owner);
+					deliver_error(list_make1(s), why, ERRCODE_INVALID_PARAMETER_VALUE);
+					wake_clients();
+					kyber_delivery_free(r->self);
+					continue;
 				}
 			}
 			q = find_query(r->role, r->max_rows, r->max_bytes, query, r->nparams, params, r->nsettings, settings);
@@ -6515,6 +6635,7 @@ publish_progress(XLogRecPtr decoded)
 
 /* Whether this worker said it is running: from then on a launch flag in shared memory is another's. */
 static bool announced = false;
+
 
 /*
  * A worker with subscriptions leaves its logical slot for the clients that will subscribe again, with
