@@ -41,7 +41,7 @@ The worker reruns one query at a time, inside the customer's Postgres, and it is
 
 | Setting | Default | What it does |
 | --- | --- | --- |
-| `kyber.rerun_timeout` | 1 s, 0 for none | A rerun that passes it ends its live query with an error naming the setting. A lower `statement_timeout` in the subscriber's settings applies too; none lifts it. |
+| `kyber.rerun_timeout` | none (0) | A rerun that passes it ends its live query with an error naming the setting. A lower `statement_timeout` in the subscriber's settings applies too; none lifts it. |
 | `kyber.rerun_lock_timeout` | 50 ms, 0 for none | The longest a rerun waits for a lock. A rerun that waits this long is no failure: the query stays dirty, tries again 200 ms later, twice that each time after up to 5 s, and its subscribers see nothing until it runs. |
 | `kyber.rerun_max_share` | 10 %, 100 for none | The most of the worker's time one query's reruns may take: at 10, a rerun of 100 ms runs again no sooner than 900 ms later, however many commits reached it. |
 
@@ -57,7 +57,7 @@ What cannot be reset: a custom setting any rerun has named stays defined, empty,
 
 **What the timer cannot reach.** A timeout takes effect where Postgres checks for interrupts. The planner's CTE inlining does not check: 1,000 chained CTEs take minutes and gigabytes, and 30 that each read the last one twice take far longer, and nothing but SIGKILL, which restarts the server, ends it. So a rerun's planner gets such CTEs materialized, past 100 of them or 100 copies, which changes no result. The other shapes measured (nested subqueries, `UNION ALL`, sublinks, joins, long `OR`s and `IN` lists) each reached a 300 ms timeout within about 100 ms of it. A statement of 30,000 CTEs, a megabyte of text, spends about 17 s without a check. A query that has passed its limit by 10 s or by as much again, whichever is more, whether it caught the error (`EXCEPTION WHEN query_canceled`) or never saw it, ends the worker, cleanly, and the next worker refuses it. Every client subscribes again.
 
-**What is left.** With one serial worker, a query just under the timeout delays every other query by that long when it runs. Measured with queries of 700 ms under constant writes, beside a cheap one: its median stays at 1 ms with one of them and with five, and from ten on, when they fill the worker's time between them, it is 600 ms; its worst wait is about 1.4 s with twenty, two of their runs, not their sum. `kyber.rerun_timeout` is that bound, and a host that wants a tighter one lowers it. `sync()` waits for every dirty query, so a query put off by its share or a lock holds up `sync()` on the others until it runs.
+**What is left.** With one serial worker, a query just under the timeout delays every other query by that long when it runs. Measured with queries of 700 ms under constant writes, beside a cheap one: its median stays at 1 ms with one of them and with five, and from ten on, when they fill the worker's time between them, it is 600 ms; its worst wait is about 1.4 s with twenty, two of their runs, not their sum. With no `kyber.rerun_timeout`, the default, there is no bound: a rerun of 30 s holds every other query in the database for 30 s. A host that wants a bound sets the timeout, and the query that passes it ends with an error naming it; without one, a query that would have ended takes as long as it takes, and a rerun shows no error a plain query would not. `sync()` waits for every dirty query, so a query put off by its share or a lock holds up `sync()` on the others until it runs.
 
 ## The delta path
 

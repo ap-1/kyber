@@ -33,8 +33,8 @@ int			kyber_max_worker_memory = 64 * 1024;
 /* Whether this server runs a worker for live queries: off, a server preloads kyber and refuses them. */
 bool		kyber_worker_enabled = true;
 
-/* The longest one rerun may take, in milliseconds; 0 for no limit. */
-int			kyber_rerun_timeout = 1000;
+/* The longest one rerun may take, in milliseconds; 0, the default, for no limit: a host that wants one sets it, and a slow rerun is warned of (kyber.rerun_warn_after) either way. */
+int			kyber_rerun_timeout = 0;
 
 /* The longest a rerun waits for a lock, in milliseconds; 0 for as long as kyber.rerun_timeout allows. */
 int			kyber_rerun_lock_timeout = KYBER_RERUN_LOCK_TIMEOUT_DEFAULT;
@@ -81,7 +81,7 @@ _PG_init(void)
 	DefineCustomIntVariable("kyber.rerun_timeout",
 							"The longest one rerun of a live query may take; 0 for no limit.",
 							"A rerun that takes longer ends its live query with an error naming this setting. The worker reads it when it starts and at a reload.",
-							&kyber_rerun_timeout, 1000, 0, PG_INT32_MAX, PGC_SUSET, GUC_UNIT_MS, NULL, NULL, NULL);
+							&kyber_rerun_timeout, 0, 0, PG_INT32_MAX, PGC_SUSET, GUC_UNIT_MS, NULL, NULL, NULL);
 	/* Superuser-only too: while a migration waits for its lock, every query on the table queues behind it, and a rerun there holds up the worker. */
 	DefineCustomIntVariable("kyber.rerun_lock_timeout",
 							"The longest a rerun of a live query waits for a lock; 0 for as long as kyber.rerun_timeout allows.",

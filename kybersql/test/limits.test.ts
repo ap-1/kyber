@@ -116,6 +116,14 @@ describe("a rerun's limits", { skip: server }, () => {
     await fast.close();
   });
 
+  test("with no setting, a rerun takes as long as it takes", async () => {
+    await admin.query(`alter database ${name} reset kyber.rerun_timeout`);
+    await restart();
+    const slow = await first("select busy(1.5), id from b where id = 9");
+    assert.equal(slow.error, undefined, JSON.stringify(slow));
+    assert.deepEqual(slow.rows, [["1", "9"]]);
+  });
+
   test("kyber.rerun_timeout ends the live query that passes it, naming it, and no subscriber's setting lifts it", async () => {
     await limits({ "kyber.rerun_timeout": "300" });
     const fast = await new Live().subscribe("select id, v from a where id = 1");
