@@ -80,6 +80,8 @@ extern const char *kyber_plan_refused_call(struct PlannedStmt *stmt, bool *emits
 extern void kyber_capture_snapshot(StringInfo readset);
 extern void kyber_capture_others(StringInfo readset, const Oid *driving, int ndriving);
 extern int kyber_capture_scans(const Oid *relids, int nrelids);
+extern void kyber_capture_count_starts(bool on);
+extern int kyber_capture_starts(void);
 extern void kyber_capture_reset(void);
 extern void kyber_capture_next_run(void);
 extern bool kyber_capture_refused(void);
@@ -272,6 +274,8 @@ extern void kyber_delta_apply(DeltaPlan *plan, const DeltaMerge *merge, DeltaRow
 extern void kyber_delta_merged(const DeltaMerge *merge, const DeltaRows *rows, KyberRowHash *keyed, uint64 *hashes);
 extern int kyber_delta_on_probation(DeltaPlan *plan);
 extern void kyber_delta_passed(DeltaPlan *plan);
+extern void kyber_delta_must_capture(DeltaPlan *plan);
+extern bool kyber_delta_captures(DeltaPlan *plan);
 
 /* a row key, one length-prefixed column at a time, each its binary form in hex (observer.c) */
 extern void kyber_append_key_part(StringInfo key, const char *hex);

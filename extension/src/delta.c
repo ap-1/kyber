@@ -90,6 +90,7 @@ struct DeltaPlan
 	int			stmt_params;
 	bool		unprobeable;	/* its probe's plan cannot serve several keys on one executor: its queries run */
 	int			probation;		/* how many more of its changes are run as well as worked out (kyber.delta_probation) */
+	bool		capture;		/* its probes read through executors of their own, which only a capture sees */
 };
 
 /* A plan's probe made ready for a batch: what the merge compares by, and how a change's key is made. */
@@ -815,6 +816,7 @@ kyber_delta_succeed(DeltaPlan *fresh, DeltaPlan *old)
 {
 	fresh->gen = old->gen;
 	fresh->probation = old->probation;
+	fresh->capture = old->capture;
 }
 
 /* How many more of its changes are run as well as worked out. */
@@ -822,6 +824,19 @@ int
 kyber_delta_on_probation(DeltaPlan *plan)
 {
 	return plan->probation;
+}
+
+/* Its probes start executors of their own, which only a capture accounts for: each is captured from now on. */
+void
+kyber_delta_must_capture(DeltaPlan *plan)
+{
+	plan->capture = true;
+}
+
+bool
+kyber_delta_captures(DeltaPlan *plan)
+{
+	return plan->capture;
 }
 
 /* A change worked out as its run returned it. */

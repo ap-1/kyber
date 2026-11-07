@@ -101,6 +101,14 @@ describe("the delta path's hazards", { skip }, () => {
       true,
     ));
 
+  test("a built-in that reads a table through an executor of its own, table_to_xml of a regclass column: what it reads reaches the query", () =>
+    scenario(
+      ["create table p13 (id int primary key, v text)", "insert into p13 values (1, 'before')", "create table t13 (id int primary key, owner int not null, src regclass, show bool not null default false)", "create index on t13 (owner)", "insert into t13 select g, g % 50, 'p13', false from generate_series(1, 2000) g", "analyze p13, t13"],
+      "select id, case when show then table_to_xml(src, false, false, '') end as x from t13 where owner = 1 order by id",
+      ["update t13 set show = false where id = 51", "update t13 set show = true where id = 51", "update p13 set v = 'after'", "insert into p13 values (2, 'two')", "update t13 set owner = 1 where id = 2", "update p13 set v = 'again'"],
+      true,
+    ));
+
   test("keys swapped under a deferrable key, which no replica identity takes rows by: it runs", () =>
     scenario(
       ["create table i5 (id int primary key deferrable initially immediate, owner int, x int)", "create index on i5 (owner)", "insert into i5 select g, g % 3, g from generate_series(1, 30) g", "analyze i5"],

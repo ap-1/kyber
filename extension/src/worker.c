@@ -6638,8 +6638,10 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 			elog(ERROR, "kyber: this probe's plan needs an executor per run");
 		}
 		whole = false;
-		/* A plan of the driving table alone, which calls only built-in functions, reads nothing a read set has to hear of. */
-		capture = !(list_length(stmt->relationOids) == 1 && linitial_oid(stmt->relationOids) == relid);
+		/*
+		 * A plan of the driving table alone, which calls only built-in functions, reads nothing else through its own nodes, and a capture of it would record only what the merge reads from its rows: it goes uncaptured, which costs a probe less. A built-in function can still read a table through an executor of its own (table_to_xml of a regclass column, over SPI), which no plan names: every executor started under an uncaptured probe is counted, and one sends its query to a run and the statement's probes to capturing.
+		 */
+		capture = kyber_delta_captures(k->delta) || !(list_length(stmt->relationOids) == 1 && linitial_oid(stmt->relationOids) == relid);
 		if (!capture)
 			kyber_capture_reset();
 		nkeys = kyber_delta_key(k->delta, &keyatts, &keytypes);
@@ -6686,6 +6688,8 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 		ev = kyber_delta_eval_begin(k->delta, q->nptypes, q->ptypes);
 		qd = CreateQueryDesc(stmt, q->query, GetActiveSnapshot(), InvalidSnapshot, &dest.pub, params, NULL, 0);
 		ExecutorStart(qd, EXEC_FLAG_REWIND);
+		if (!capture)
+			kyber_capture_count_starts(true);
 		no_param = list_length(stmt->paramExecTypes);
 		initStringInfo(&others);
 		INSTR_TIME_SET_CURRENT(probes_started);
@@ -6765,6 +6769,12 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 					elog(ERROR, "kyber: an invalidation arrived during a probe");
 				if (capture && kyber_capture_refused())
 					elog(ERROR, "kyber: a probe was refused");
+				if (!capture && kyber_capture_starts() > 0)
+				{
+					kyber_delta_must_capture(k->delta);
+					answered = false;
+					break;
+				}
 				/* Past a limit, a key a probe cannot make, or the driving table read twice: a run says what is so. */
 				if (dest.over || dest.result->seed_failed || (capture && kyber_capture_scans(driving, ndriving) > 1))
 				{
@@ -6845,6 +6855,7 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 			members_cpu += turns[nturns].cpu_us;
 			nturns++;
 		}
+		kyber_capture_count_starts(false);
 		ExecutorFinish(qd);
 		ExecutorEnd(qd);
 		FreeQueryDesc(qd);
@@ -6883,6 +6894,7 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 		bool		blocked;
 
 		hold_cancel();
+		kyber_capture_count_starts(false);
 		MemoryContextSwitchTo(batch);
 		e = CopyErrorData();
 		blocked = met_lock_timeout(e, rerun_started);
