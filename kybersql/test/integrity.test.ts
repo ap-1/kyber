@@ -223,6 +223,30 @@ describe("the change stream", { skip }, () => {
     await sql.query("delete from integ_rows where owner = 91");
   });
 
+  test("a warning the worker sends about a query is a process warning, once a minute, and the query goes on", async () => {
+    const live = await sql.watch<{ id: number; title: string }>("select id, title from integ_rows where owner = 92 order by id");
+    const warnings: Error[] = [];
+    const onWarning = (w: Error) => w.name === "KyberWarning" && warnings.push(w);
+    process.on("warning", onWarning);
+    // As the worker sends one: no delivery number and no result, so the stream's checks never see it.
+    faults.body = (_, body) => (Array.isArray(body.edits) ? { warning: { kind: "slow", ms: 1234, message: "its rerun took 1234 ms" } } : body);
+    try {
+      for (let i = 0; i < 3; i++) {
+        await sql.query("insert into integ_rows values ($1, 92, 'w')", [9200 + i]);
+        await live.sync();
+      }
+      await new Promise((r) => setImmediate(r));
+    } finally {
+      faults.body = undefined;
+      process.off("warning", onWarning);
+    }
+    assert.deepEqual(warnings.map((w) => w.message), ["A live query (select id, title from integ_rows where owner = 92 order by id): its rerun took 1234 ms"]);
+    assert.equal(live.status, "live");
+    assert.equal(live.repairCount, 0);
+    await sql.query("delete from integ_rows where owner = 92");
+    await live.close();
+  });
+
   test("a clean stream needs no repair", async () => {
     const { live } = await watch(5);
     for (let i = 0; i < 30; i++) await sql.query("insert into integ_rows values ($1, 5, $2)", [100 + i, `t${i}`]);

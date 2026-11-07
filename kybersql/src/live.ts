@@ -171,6 +171,8 @@ const retriable = (e: unknown): boolean => {
   const code = (e as { code?: string }).code;
   return transient(e) || (code !== undefined && /^(57014|40P01|53)/.test(code));
 };
+/** How often one live query may warn that its reruns are slow or held back. */
+const WARN_EVERY_MS = 60_000;
 /** How many whole results in a row may disagree with their digests before a live query ends. */
 const WHOLE_MISMATCHES = 3;
 /** How long a body for a subscription not known yet waits for the kyber.subscribe calls in flight. */
@@ -1084,6 +1086,7 @@ class Server {
     }
     const sub = this.#byId.get(id);
     if (!sub) return;
+    if (body.warning) return this.#warn(sub, body.warning as { message?: unknown });
     if (typeof body.error === "string") {
       this.#ids.delete(sub);
       this.#byId.delete(id);
@@ -1132,6 +1135,18 @@ class Server {
     const resynced = sub.resync;
     sub.resync = false;
     this.#deliver(sub, { rows: held.rows, fields: held.fields }, txids, resynced);
+  }
+
+  /** When each subscription was last warned about, so that a query slow at every rerun warns once a minute. */
+  readonly #warned = new WeakMap<Subscription<any>, number>();
+
+  /** A warning the worker sent about a query (a rerun that took long, a query its share of the worker held back), as a process warning: the query goes on. */
+  #warn(sub: Subscription<any>, warning: { message?: unknown }): void {
+    const now = Date.now();
+    if (now - (this.#warned.get(sub) ?? -Infinity) < WARN_EVERY_MS || typeof warning.message !== "string") return;
+    this.#warned.set(sub, now);
+    const text = sub.statement.text.replace(/\s+/g, " ").trim();
+    process.emitWarning(`A live query (${text.length > 80 ? `${text.slice(0, 79)}…` : text}): ${warning.message}`, "KyberWarning");
   }
 
   /** Says what the subscriptions still without a first result wait for: to their handlers, else as a warning. */
