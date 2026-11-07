@@ -246,8 +246,12 @@ typedef struct Recent
 	TransactionId newest;
 	XLogRecPtr	lsn;
 	int			nrels;
+	uint16		chain;			/* the commit before it in its bucket of recent_heads, as its slot + 1; 0 ends the bucket */
 	Oid			rels[RECENT_RELS];
 } Recent;
+
+/* A slot + 1 of the ring fits recent_heads and `chain`, and a bucket is the low bits of a hash. */
+StaticAssertDecl(RECENT < PG_UINT16_MAX && (RECENT & (RECENT - 1)) == 0, "RECENT is a power of two that fits a uint16");
 
 /*
  * What a streamed transaction's changes reached so far, one list for the top-level transaction and
@@ -301,6 +305,7 @@ typedef struct State
 	Recent	   *recent;
 	int			recent_next;
 	int			recent_count;
+	uint16	   *recent_heads;	/* the ring's commits by a hash of their xids, RECENT buckets each of the newest one's slot + 1 (0: none), the rest chained through `chain` */
 	/* the newest xid, and the end of the last, of the commits the ring has let go of to make room; invalid while it has let go of none */
 	TransactionId dropped_newest;
 	XLogRecPtr	dropped_lsn;
@@ -1112,15 +1117,29 @@ report_hit(LogicalDecodingContext *ctx, DSub *sub, TransactionId xid, XLogRecPtr
 	OutputPluginWrite(ctx, true);
 }
 
+/* Which bucket of recent_heads a commit's xid falls in. */
+static inline int
+recent_bucket(TransactionId xid)
+{
+	return murmurhash32(xid) & (RECENT - 1);
+}
+
+/* The slot of the recent ring that holds a commit, or -1 when the ring does not hold it. */
+static int
+recent_slot(State *st, TransactionId xid)
+{
+	int			v;
+
+	for (v = st->recent_heads[recent_bucket(xid)]; v != 0; v = st->recent[v - 1].chain)
+		if (st->recent[v - 1].xid == xid)
+			return v - 1;
+	return -1;
+}
+
 static bool
 in_ring(State *st, TransactionId xid)
 {
-	int			i;
-
-	for (i = 0; i < st->recent_count; i++)
-		if (st->recent[i].xid == xid)
-			return true;
-	return false;
+	return recent_slot(st, xid) >= 0;
 }
 
 /*
@@ -1923,6 +1942,7 @@ kyber_startup(LogicalDecodingContext *ctx, OutputPluginOptions *opt, bool is_ini
 	st->key = makeStringInfo();
 	st->new_key = makeStringInfo();
 	st->recent = MemoryContextAllocZero(st->cxt, sizeof(Recent) * RECENT);
+	st->recent_heads = MemoryContextAllocZero(st->cxt, sizeof(uint16) * RECENT);
 	ctl.keysize = sizeof(Oid);
 	ctl.entrysize = sizeof(ByRel);
 	ctl.hcxt = st->cxt;
@@ -2247,11 +2267,19 @@ note_commit(State *st, TransactionId xid, XLogRecPtr end_lsn)
 	if (st->recent_count == RECENT)
 	{
 		/* Its `newest` covers every commit before it, so it is the newest of all the ring has let go of. */
+		uint16	   *link = &st->recent_heads[recent_bucket(r->xid)];
+
 		st->dropped_newest = r->newest;
 		st->dropped_lsn = r->lsn;
+		while (*link != 0 && *link != st->recent_next + 1)
+			link = &st->recent[*link - 1].chain;
+		if (*link != 0)
+			*link = r->chain;
 	}
 	before = st->recent_count > 0 ? st->recent[(st->recent_next - 1 + RECENT) % RECENT].newest : xid;
 	r->xid = xid;
+	r->chain = st->recent_heads[recent_bucket(xid)];
+	st->recent_heads[recent_bucket(xid)] = st->recent_next + 1;
 	r->newest = xid_precedes(before, xid) ? xid : before;
 	r->lsn = end_lsn;
 	r->nrels = st->nrels;
