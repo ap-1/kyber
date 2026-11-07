@@ -658,6 +658,40 @@ describe("as an identity", { skip }, () => {
     assert.deepEqual(bodies(await one.query<{ body: string }>("select body from as_notes order by id")), ["a1", "b1", "r1"]);
   });
 
+  test("what COMMIT runs, a deferred trigger and a WITH HOLD cursor's query, runs as the identity, and what it sets goes too", async () => {
+    await sql.query("drop table if exists as_items, as_audit, as_secrets");
+    await sql.query("create table as_items (id int primary key)");
+    await sql.query("create table as_audit (seq serial, kind text, who text, app text, visible bigint)");
+    await sql.query("create table as_secrets (id int primary key, owner text not null)");
+    await sql.query("insert into as_secrets values (1, 'alice'), (2, 'bob'), (3, 'carol')");
+    await sql.query("alter table as_secrets enable row level security");
+    await sql.query("create policy own on as_secrets using (owner = current_setting('app.user', true))");
+    await sql.query("grant select, insert on as_items, as_secrets to kyber_as_alice");
+    await sql.query("grant insert on as_audit to kyber_as_alice");
+    await sql.query("grant usage on sequence as_audit_seq_seq to kyber_as_alice");
+    // SECURITY INVOKER, as an audit trigger usually is: it runs as whoever wrote, under their settings and policies. Its body also sets something for the session.
+    await sql.query(`create or replace function as_note() returns trigger language plpgsql as $$ begin
+      insert into as_audit (kind, who, app, visible) values (tg_argv[0], current_user, coalesce(current_setting('app.user', true), ''), (select count(*) from as_secrets));
+      perform set_config('app.leak', 'at commit', false);
+      return null; end $$`);
+    await sql.query("create trigger now_ after insert on as_items for each row execute function as_note('immediate')");
+    await sql.query("create constraint trigger later after insert on as_items deferrable initially deferred for each row execute function as_note('deferred')");
+    const c = new Postgres(url!, { max: 1 });
+    try {
+      const alice = c.as({ role: "kyber_as_alice", settings: { "app.user": "alice" } });
+      await alice.query("insert into as_items values (1)");
+      await alice.transaction(async (tx) => {
+        await tx.query("insert into as_items values (2)");
+      });
+      const audit = await sql.query<{ kind: string; who: string; app: string; visible: bigint }>("select kind, who, app, visible from as_audit order by seq");
+      const alices = { who: "kyber_as_alice", app: "alice", visible: 1n };
+      assert.deepEqual(audit, [{ kind: "immediate", ...alices }, { kind: "deferred", ...alices }, { kind: "immediate", ...alices }, { kind: "deferred", ...alices }]);
+      assert.deepEqual(await c.query("select coalesce(current_setting('app.leak', true), '') as leak, current_user::text as role"), [{ leak: "", role: "postgres" }]);
+    } finally {
+      await c.end();
+    }
+  });
+
   test("what a statement as an identity sets for the session stays with it, and never reaches the next on the connection", async () => {
     await sql.query(`create or replace function as_definer_set(v text) returns text language plpgsql security definer as $$ begin perform set_config('app.user', v, false); return v; end $$`);
     const c = new Postgres(url!, { max: 1, connection: { search_path: "public, pg_catalog", work_mem: "5MB" } });

@@ -155,24 +155,28 @@ export function as(names: readonly string[], values: readonly string[]): As {
 
 /**
  * Sends `q` behind the identity's role and settings, in one batch: outside a transaction one implicit
- * transaction, whose end ends them, so they reach this statement and nothing else on the connection.
- * A role refused fails the statement with the refusal, and it does not run. The batch ends by
- * putting back what the statement may have set for the session (a `SET`, a `SET ROLE`, a
- * `set_config(…, false)`, in a function's body too), which would otherwise outlive it on a pooled
- * connection: committed with it, and rolled back with it where it fails.
+ * transaction, whose end ends them. A role refused fails the statement with the refusal, and it does
+ * not run. What the statement leaves on the session is taken back by SESSION_RESET, which its caller
+ * sends on the same connection right behind it.
  */
 function behind(h: PgHandle, as: As, q: PgQuery): void {
   const set = h.unsafe(as.text, as.params.map((p) => h.typed(p, UNKNOWN)), NAMED).values().parsers(asText);
   // The batch rejects as its queries do, each with its own error.
-  h.batch([set, q, ...SESSION_RESET.map((text) => h.unsafe(text, [], NAMED).values().parsers(asText))]).catch(() => {});
+  h.batch([set, q]).catch(() => {});
 }
 
 /**
- * What puts a session back as it started: RESET ALL takes every setting back to its value at the
- * connection's start, its startup options and kybersql's DateStyle among them, and a custom name to
- * empty; it leaves the role, which RESET SESSION AUTHORIZATION takes back, the session's role too.
+ * What puts a session back as it started, after an identity's transaction has ended, so that what
+ * the transaction's COMMIT runs (a deferred trigger, the rest of a WITH HOLD cursor's query) still
+ * runs as the identity. One message, in the order that lets the rest run as the connection's own
+ * role: RESET SESSION AUTHORIZATION, the role too; RESET ALL, every setting to its value at the
+ * connection's start, its startup options and kybersql's DateStyle among them, a custom name to
+ * empty.
  */
-export const SESSION_RESET = ["reset all", "reset session authorization"];
+export const SESSION_RESET = [
+  "reset session authorization",
+  "reset all",
+].join("; ");
 
 /** Where a named statement runs, which says whether it can run again, and the texts its client no longer names. */
 export interface Naming {

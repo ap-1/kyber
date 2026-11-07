@@ -300,35 +300,64 @@ const CANCEL_WAIT_MS = 5000;
  * behind it, and the connection goes back to the pool only once the request has been answered.
  */
 async function alone<T>(link: Link, s: Statement<T>, as?: As): Promise<T> {
-  const cancel = s.cancel!;
-  const { signal } = cancel;
-  if (signal.aborted) throw signal.reason;
+  const cancel = s.cancel;
+  const signal = cancel?.signal;
+  if (signal?.aborted) throw signal.reason;
   const refusal = refuse(s.text, true);
   if (refusal) throw refusal;
   const h = await new Promise<Awaited<ReturnType<Link["sql"]["reserve"]>>>((resolve, reject) => {
-    const abort = () => reject(signal.reason);
-    signal.addEventListener("abort", abort, { once: true });
+    const abort = () => reject(signal!.reason);
+    signal?.addEventListener("abort", abort, { once: true });
     link.sql.reserve().then(
       (h) => {
-        signal.removeEventListener("abort", abort);
+        signal?.removeEventListener("abort", abort);
         // Aborted while it waited for a connection: it has been told, and the connection was never used.
-        if (signal.aborted) h.release();
+        if (signal?.aborted) h.release();
         else resolve(h);
       },
       (e) => {
-        signal.removeEventListener("abort", abort);
+        signal?.removeEventListener("abort", abort);
         reject(translate(e));
       },
     );
   });
+  const ran = run(h, link, s, "alone", as);
+  // As an identity, the session is put back once the statement's transaction has ended, pipelined right behind it on this connection, whatever its outcome.
+  const reset = as ? settled(control(h, SESSION_RESET)) : undefined;
+  const ranAt = settled(ran);
   try {
-    return await run(h, link, s, "alone", as);
+    return await ran;
   } finally {
+    if (reset) await putBack(h, reset, (await ranAt).at);
     const release = () => h.release();
-    if (cancel.request) void Promise.race([cancel.request, new Promise((r) => setTimeout(r, CANCEL_WAIT_MS).unref())]).then(release);
+    if (cancel?.request) void Promise.race([cancel.request, new Promise((r) => setTimeout(r, CANCEL_WAIT_MS).unref())]).then(release);
     else release();
   }
 }
+
+/** A promise's outcome, and when it came: rejecting never. */
+function settled(p: Promise<unknown>): Promise<{ ok: boolean; at: number }> {
+  return p.then(
+    () => ({ ok: true, at: performance.now() }),
+    () => ({ ok: false, at: performance.now() }),
+  );
+}
+
+/**
+ * Waits for a reset sent behind a statement as an identity, and sends it again where it did not
+ * take: it failed (a cancel can land on it, since a cancel names the backend), or something of the
+ * statement's ran on the connection after it (a refused plan's rerun). A connection whose session
+ * could not be put back is not given back to the pool as it is: it is left in a transaction, which
+ * postgres.js closes on release.
+ */
+async function putBack(h: PgHandle, reset: Promise<{ ok: boolean; at: number }>, after: number): Promise<void> {
+  const first = await reset;
+  if (first.ok && first.at >= after) return;
+  for (let i = 0; i < 2; i++) if ((await settled(control(h, SESSION_RESET))).ok) return;
+  await control(h, "begin").catch(() => {});
+}
+
+
 
 /** A result whose columns are not the ones its query was typed for: the database changed since. */
 function stale(fields: readonly Field[], names: readonly string[]): never {
@@ -453,7 +482,7 @@ class Scope implements Queryable {
   query(q: unknown, input?: unknown, options?: QueryOptions): Promise<any> {
     try {
       const s = statementOf(q, input, options?.signal, this.#rows);
-      return s.cancel ? alone(this.#link, s, this.#as) : run(this.#link.sql, this.#link, s, "pool", this.#as);
+      return s.cancel || this.#as ? alone(this.#link, s, this.#as) : run(this.#link.sql, this.#link, s, "pool");
     } catch (e) {
       // A value that cannot be bound rejects the statement, as a server's error would, rather than throwing where it is written.
       return Promise.reject(e);
@@ -496,14 +525,24 @@ class Scope implements Queryable {
       } catch (e) {
         // Ended before what ends it is sent: a statement issued behind it would run outside the transaction, and persist.
         Tx.end(tx);
-        await control(h, "rollback").catch(() => {});
+        const rolledBack = control(h, "rollback").catch(() => {});
+        // As an identity, the session is put back once the transaction has ended: what a rollback leaves (a session's advisory lock, a statement prepared in SQL) too.
+        const reset = this.#as ? settled(control(h, SESSION_RESET)) : undefined;
+        await rolledBack;
+        if (reset) await putBack(h, reset, 0);
         throw e;
       }
       Tx.end(tx);
-      // What a statement in it set for the session, as the identity, is put back before it commits, and commits with it. In a failed transaction the reset fails as every statement does, and the COMMIT answers ROLLBACK, which undoes it all.
-      if (this.#as) await control(h, SESSION_RESET.join("; ")).catch(() => {});
-      // A COMMIT of a failed transaction answers ROLLBACK: it did not commit.
-      if ((await control(h, "commit")) === "ROLLBACK") throw new Error("The transaction did not commit: a statement in it failed");
+      // A COMMIT of a failed transaction answers ROLLBACK: it did not commit. What COMMIT runs (a deferred trigger, a WITH HOLD cursor's query) runs as the identity, and the session is put back behind it.
+      const committed = control(h, "commit");
+      const reset = this.#as ? settled(control(h, SESSION_RESET)) : undefined;
+      let tag: string;
+      try {
+        tag = await committed;
+      } finally {
+        if (reset) await putBack(h, reset, 0);
+      }
+      if (tag === "ROLLBACK") throw new Error("The transaction did not commit: a statement in it failed");
       return value;
     } finally {
       h.release();
