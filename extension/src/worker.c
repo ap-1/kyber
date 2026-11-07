@@ -37,7 +37,9 @@
  * hexadecimal digits the XOR of every row's hash, the first row's and the last's (0 for none). A
  * row's hash is FNV-1a 64 over its values in order, each as its length in four bytes,
  * little-endian, and its text's UTF-8 bytes, a NULL as the length 0xFFFFFFFF alone. A client that
- * sees a gap in `n`, or rebuilds a result whose digest is not this one, subscribes again. Given `until_lsn`, kyber.next also returns when the worker gets that far, and ends with a
+ * sees a gap in `n`, or rebuilds a result whose digest is not this one, subscribes again. A warning,
+ * `{"warning": {"kind": "slow"|"delayed", "ms": …, "message": …}}`, carries no `n` and no result: the
+ * client logs it, and one that does not know it skips it. Given `until_lsn`, kyber.next also returns when the worker gets that far, and ends with a
  * row for sub -1, `{"processed": lsn}`: every result of every commit before that position is in
  * the rows before it. A client that misses the epoch (the worker restarted) subscribes again: every
  * subscription lives in the worker's memory. While the worker waits to make its slot (a first
@@ -1481,6 +1483,7 @@ typedef struct Sub
 	LiveQuery	   *query;
 	bool		fresh;			/* has no result yet: the next run sends it the whole one */
 	int64		delivered;		/* the bodies written to it: the next is number delivered + 1 */
+	TimestampTz warned[2];		/* when it was last warned of each kind (WarningKind) */
 } Sub;
 
 typedef struct SubEntry
@@ -1502,6 +1505,7 @@ typedef struct Statement
 {
 	uint64		hash;
 	int			refs;
+	TimestampTz logged_slow;	/* when the server's log was last told a rerun of it was slow */
 	char		text[FLEXIBLE_ARRAY_MEMBER];
 } Statement;
 
@@ -2113,6 +2117,7 @@ statement_ref(const char *text)
 	st = palloc(offsetof(Statement, text) + len + 1);
 	st->hash = hash;
 	st->refs = 1;
+	st->logged_slow = 0;
 	memcpy(st->text, text, len + 1);
 	e->statements = lappend(e->statements, st);
 	MemoryContextSwitchTo(old);
@@ -4933,6 +4938,73 @@ deliver_error(List *to, const char *message, int code)
 	release_body(&one);
 }
 
+typedef enum WarningKind
+{
+	WARN_SLOW,
+	WARN_DELAYED,
+} WarningKind;
+
+/*
+ * A warning to each of a query's subscriptions: `{"warning":{"kind":…,"ms":…,"message":…}}`, which takes no delivery number and holds no result, so the numbering and the digest go on as before and a client that does not know it skips it. It waits for no room and evicts no channel: one that has none goes without.
+ */
+static void
+deliver_warning(LiveQuery *q, WarningKind kind, int64 ms, const char *message)
+{
+	StringInfoData body;
+	ListCell   *lc;
+	TimestampTz now = GetCurrentTimestamp();
+
+	initStringInfo(&body);
+	appendStringInfo(&body, "{\"warning\":{\"kind\":\"%s\",\"ms\":" INT64_FORMAT ",\"message\":", kind == WARN_SLOW ? "slow" : "delayed", ms);
+	escape_json(&body, message);
+	appendStringInfoString(&body, "}}");
+	foreach(lc, q->members)
+	{
+		Sub		   *s = lfirst(lc);
+		dsa_pointer text = InvalidDsaPointer;
+
+		/* Each subscription once a minute for each kind: for every rerun, a query under constant writes would say it ten times a second. */
+		if (s->warned[kind] != 0 && !TimestampDifferenceExceeds(s->warned[kind], now, 60000))
+			continue;
+		s->warned[kind] = now;
+		(void) kyber_channel_queue(s->channel, s->owner, s->lease, (int64) pg_atomic_fetch_add_u64(&shared->next_id, 1), s->id, body.data, body.len, true, &text);
+		if (DsaPointerIsValid(text))
+			kyber_text_release(text, body.len);
+	}
+	pfree(body.data);
+}
+
+/* The statement as the server's log names it: its hash, which means the same to the next worker, and the start of its text, cut between characters. */
+#define LOGGED_TEXT 200
+
+static int
+logged_length(const char *text)
+{
+	return pg_mbcliplen(text, strlen(text), LOGGED_TEXT);
+}
+
+/*
+ * A rerun took kyber.rerun_warn_after or longer. With one worker per database, every other live query in it waited as long, so its subscribers are told, each at most once a minute, and the server's log, at most once a minute for each statement.
+ */
+static void
+warn_if_slow(LiveQuery *q, double elapsed_ms)
+{
+	TimestampTz now;
+
+	if (kyber_rerun_warn_after <= 0 || elapsed_ms < kyber_rerun_warn_after)
+		return;
+	now = GetCurrentTimestamp();
+	deliver_warning(q, WARN_SLOW, (int64) elapsed_ms, psprintf("Its rerun took %ld ms, and no other live query in its database reruns while one does (kyber.rerun_warn_after is %d ms).", (long) elapsed_ms, kyber_rerun_warn_after));
+	if (q->statement->logged_slow == 0 || TimestampDifferenceExceeds(q->statement->logged_slow, now, 60000))
+	{
+		q->statement->logged_slow = now;
+		ereport(WARNING,
+				(errmsg("kyber: a rerun of statement %016llx took %ld ms, and no other live query in its database reruns while one does", (unsigned long long) q->statement->hash, (long) elapsed_ms),
+				 errdetail("Statement %016llx: %.*s", (unsigned long long) q->statement->hash, logged_length(q->statement->text), q->statement->text),
+				 errhint("kyber.rerun_warn_after is %d ms. kyber.rerun_timeout ends a rerun that runs too long, and kyber.rerun_max_share runs it less often.", kyber_rerun_warn_after)));
+	}
+}
+
 /* Ends a query: each of its subscriptions gets the reason, and the batch drops it once it commits. */
 static void
 fail_query(LiveQuery *q, const char *message, int code)
@@ -5624,6 +5696,7 @@ finish_run(LiveQuery *q, RunTurn turn, LiveResult *result, ErrorData *error, Str
 	release_body(&one_whole);
 	release_body(&one_edit);
 	list_free(txids);
+	warn_if_slow(q, elapsed_us / 1000.0);
 	/* A first result that found no room: the query waits, and when there is room runs again. */
 	if (has_fresh(q))
 	{

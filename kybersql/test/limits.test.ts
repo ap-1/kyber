@@ -16,6 +16,7 @@ describe("a rerun's limits", { skip: server }, () => {
   let nextChannel = 1;
 
   type Body = { error?: string; code?: string; rows?: string[][]; edits?: unknown[]; cols?: unknown[]; n?: number };
+  type Warning = { kind: "slow" | "delayed"; ms: number; message: string };
   const state = async () => JSON.parse(((await sql.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s) as { worker: number; epoch: number; reruns: number; queries: number };
 
   // One subscription, read through kyber.next.
@@ -25,6 +26,8 @@ describe("a rerun's limits", { skip: server }, () => {
     id = 0;
     epoch = 0;
     readonly bodies: Body[] = [];
+    /** The warnings, which are no result and take no delivery number. */
+    readonly warnings: (Warning & { raw: Record<string, unknown> })[] = [];
     async subscribe(query: string, options: { role?: string; settings?: string[]; params?: string[] } = {}): Promise<this> {
       const [r] = (await sql.query("select id::text, epoch::text from kyber.subscribe($1::bigint, $2, $3::text[], $4::text[], $5::regrole)", [this.channel, query, options.params ?? null, options.settings ?? null, options.role ?? null])) as unknown as [{ id: string; epoch: string }];
       this.id = Number(r.id);
@@ -40,7 +43,10 @@ describe("a rerun's limits", { skip: server }, () => {
         const rows = (await sql.query("select seq::text, sub::text, body from kyber.next($1::bigint, $2::bigint, $3::int4, $4::bigint)", [this.channel, this.after, Math.min(left, 500), this.epoch])) as unknown as { seq: string; sub: string; body: string }[];
         for (const r of rows) {
           this.after = Number(r.seq);
-          if (Number(r.sub) > 0) this.bodies.push(JSON.parse(r.body));
+          if (Number(r.sub) <= 0) continue;
+          const body = JSON.parse(r.body) as Record<string, unknown>;
+          if (body.warning) this.warnings.push({ ...(body.warning as Warning), raw: body });
+          else this.bodies.push(body as Body);
         }
         const body = this.bodies.shift();
         if (body) return body;
@@ -122,6 +128,45 @@ describe("a rerun's limits", { skip: server }, () => {
     const slow = await first("select busy(1.5), id from b where id = 9");
     assert.equal(slow.error, undefined, JSON.stringify(slow));
     assert.deepEqual(slow.rows, [["1", "9"]]);
+  });
+
+  test("a slow rerun warns its subscribers once a minute, outside the numbering, and the result still comes", async () => {
+    await limits({ "kyber.rerun_warn_after": "300" });
+    const statement = "select busy(0.4), v from a where id = 7";
+    const one = await new Live().subscribe(statement);
+    const two = await new Live().subscribe(statement);
+    const quick = await new Live().subscribe("select id, v from b where id = 7");
+    const firstOne = await one.next();
+    assert.deepEqual(firstOne?.rows, [["1", "0"]]);
+    assert.equal(firstOne?.n, 1);
+    assert.deepEqual((await two.next())?.rows, [["1", "0"]]);
+    assert.ok((await quick.next())?.rows);
+    for (let i = 0; i < 20 && one.warnings.length === 0; i++) await one.next(100);
+    assert.equal(one.warnings.length, 1, "the first slow rerun warns");
+    const [w] = one.warnings;
+    assert.equal(w!.kind, "slow");
+    assert.ok(w!.ms >= 300 && w!.ms < 30_000, String(w!.ms));
+    assert.match(w!.message, /kyber\.rerun_warn_after is 300 ms/);
+    assert.deepEqual(Object.keys(w!.raw), ["warning"], "a warning holds no delivery number, digest or rows");
+    for (let i = 0; i < 20 && two.warnings.length === 0; i++) await two.next(100);
+    assert.equal(two.warnings[0]?.kind, "slow", "every subscription of the query is told");
+    await sql.query("update a set v = 1 where id = 7");
+    const second = await one.next();
+    assert.equal(second?.n, 2, "the numbering goes on as if no warning had come");
+    await one.next(500);
+    assert.equal(one.warnings.length, 1, "at most once a minute");
+    await sql.query("update b set v = 1 where id = 7");
+    assert.ok((await quick.next())?.edits);
+    assert.equal(quick.warnings.length, 0, "a fast query is not warned");
+    await Promise.all([one.close(), two.close(), quick.close()]);
+    await limits({ "kyber.rerun_warn_after": "0" });
+    const off = await new Live().subscribe("select busy(0.4), v from a where id = 8");
+    assert.ok((await off.next())?.rows);
+    await off.next(500);
+    assert.equal(off.warnings.length, 0, "0 turns it off");
+    await off.close();
+    await admin.query(`alter database ${name} reset kyber.rerun_warn_after`);
+    await restart();
   });
 
   test("kyber.rerun_timeout ends the live query that passes it, naming it, and no subscriber's setting lifts it", async () => {
