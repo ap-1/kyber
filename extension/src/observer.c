@@ -1261,7 +1261,7 @@ kyber_capture_snapshot(StringInfo readset)
 	appendStringInfoChar(readset, '\n');
 }
 
-static void capture_rels(StringInfo readset, Oid except);
+static void capture_rels(StringInfo readset, const Oid *except, int nexcept);
 
 /*
  * The read set as the decoder reads it. The read set opens with the
@@ -1279,39 +1279,45 @@ kyber_capture_end(StringInfo readset)
 	kyber_capture_snapshot(readset);
 	foreach(lc, cap_depends)
 		appendStringInfo(readset, "D %u\n", lfirst_oid(lc));
-	capture_rels(readset, InvalidOid);
+	capture_rels(readset, NULL, 0);
 }
 
-/* What a run read of every relation but one, the driving table's: a keyed probe's own read set, beside the run's. */
+/* What a run read of every relation but the driving table, or its partitions: a keyed probe's own read set, beside the run's. */
 void
-kyber_capture_others(StringInfo readset, Oid driving)
+kyber_capture_others(StringInfo readset, const Oid *driving, int ndriving)
 {
 	if (capturing)
-		capture_rels(readset, driving);
+		capture_rels(readset, driving, ndriving);
 }
 
-/* How many scans of this table have started in this capture, a function's body's among them. */
+/* How many scans of one of these relations have started in this capture, a function's body's among them: the most of any. */
 int
-kyber_capture_scans(Oid relid)
+kyber_capture_scans(const Oid *relids, int nrelids)
 {
 	ListCell   *lc;
+	int			most = 0;
+	int			i;
 
 	foreach(lc, cap_rels)
-		if (((CapRel *) lfirst(lc))->relid == relid)
-			return ((CapRel *) lfirst(lc))->nscans;
-	return 0;
+		for (i = 0; i < nrelids; i++)
+			if (((CapRel *) lfirst(lc))->relid == relids[i])
+				most = Max(most, ((CapRel *) lfirst(lc))->nscans);
+	return most;
 }
 
 static void
-capture_rels(StringInfo readset, Oid except)
+capture_rels(StringInfo readset, const Oid *except, int nexcept)
 {
 	ListCell   *lc;
 
 	foreach(lc, cap_rels)
 	{
 		CapRel	   *rel = lfirst(lc);
+		int			ex;
 
-		if (rel->relid == except)
+		for (ex = 0; ex < nexcept && except[ex] != rel->relid; ex++)
+			;
+		if (ex < nexcept)
 			continue;
 		if (rel->coarse)
 		{

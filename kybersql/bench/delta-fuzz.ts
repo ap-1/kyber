@@ -1,8 +1,8 @@
 // A fuzz of statements on the delta path across table layouts: keys of many types, their index's column order against their numbers, a dropped column, stored and virtual generated columns, columns added with a default, each replica identity. After each round of transactions every result must equal a fresh run. It found what the oracle's fixed statements did not.
 //
-//   FUZZ_PG=postgres://… env -u NODE_COMPAT nub bench/delta-fuzz.ts <seed> <rounds>
+//   FUZZ_PG=postgres://… [FUZZ_SHAPE=table|partitioned|view] env -u NODE_COMPAT nub bench/delta-fuzz.ts <seed> <rounds>
 //
-// FUZZ_PG names a server with kyber preloaded; it makes and drops a database of its own. A seed picks one layout. It exits nonzero on a difference.
+// FUZZ_PG names a server with kyber preloaded; it makes and drops a database of its own. A seed picks one layout. FUZZ_SHAPE makes the table one partitioned by hash of its key's first column, or has the statements read it through a view. It exits nonzero on a difference.
 import { Postgres } from "../src/index.ts";
 
 const base = process.env.FUZZ_PG;
@@ -53,13 +53,17 @@ const moreKeys = [
 ];
 const allKeys = [...keyKinds, ...moreKeys] as readonly { def: string; keys: readonly string[]; val: (i: number) => string; order: readonly string[] }[];
 const kk = allKeys[seed % allKeys.length]!;
-const ident = pick(["", "", "", "alter table t replica identity full", "using"]);
+const shape = process.env.FUZZ_SHAPE ?? "table";
+// A partitioned table's replica identity is each partition's own: this sets it on each.
+const ident = pick(shape === "partitioned" ? ["", "", "full"] : ["", "", "", "alter table t replica identity full", "using"]);
 const pg18 = Number(((await db.query<{ v: string }>("select current_setting('server_version_num') as v")) as [{ v: string }])[0].v) >= 180000;
-await db.query(`create table t (${kk.def}, owner int not null, i int, f float8, n numeric, tx text, tsv text collate sv, tci text collate ci, c char(3), m mood, big text, d date, ts timestamptz, gen int generated always as (i * 2) stored, j jsonb, arr int[], p posint, b bool, y bytea)`);
+await db.query(`create table t (${kk.def}, owner int not null, i int, f float8, n numeric, tx text, tsv text collate sv, tci text collate ci, c char(3), m mood, big text, d date, ts timestamptz, gen int generated always as (i * 2) stored, j jsonb, arr int[], p posint, b bool, y bytea)${shape === "partitioned" ? ` partition by hash (${kk.keys[0]})` : ""}`);
+if (shape === "partitioned") for (let r = 0; r < 3; r++) await db.query(`create table t_${r} partition of t for values with (modulus 3, remainder ${r})`);
 await db.query("create index on t (owner)");
 await db.query("create index on t (tx)");
 await db.query("create index on t (owner, i)");
 if (ident === "using") { await db.query(`create unique index tu on t (${[...kk.keys].reverse().join(", ")})`); await db.query("alter table t replica identity using index tu"); }
+else if (ident === "full") for (const r of ["t", "t_0", "t_1", "t_2"]) await db.query(`alter table ${r} replica identity full`);
 else if (ident) await db.query(ident);
 if (kk.def.includes("gone")) await db.query("alter table t drop column gone");
 await db.query("alter table t add column st int generated always as (coalesce(i, 0) * 2) stored");
@@ -78,6 +82,8 @@ for (let i = 1; i <= 200; i++) await db.query(ins(i));
 await db.query("alter table t add column dflt text default 'was missing'");
 await db.query("alter table t add column dfln int default 7");
 await db.query("analyze t");
+if (shape === "view") await db.query(`create view v ${maybe(0.5) ? "with (security_barrier) " : ""}as select * from t where coalesce(i, 0) > -100`);
+const from = shape === "view" ? "v" : "t";
 const exprs = ["st + 1", "dfln + 1", "upper(dflt)", ...(pg18 ? ["vt + 1"] : []), "i + 1", "upper(tx)", "coalesce(tx, 'none')", "nullif(i, 3)", "case when i > 3 then 'big' when i is null then 'null' else 'small' end", "greatest(i, 3)", "i::text", "f::text", "n::text", "array[i, 5]", "length(big)", "md5(big)", "tx || '-'", "i is null", "not b", "lower(tci)", "m::text", "d::text", "ts::text", "(i * 2)::float8", "abs(i)", "j::text", "left(tx, 1)"];
 const sortable = ["st", "dflt", "dfln", ...(pg18 ? ["vt"] : []), "i", "f", "n", "tx", "tsv", "tci", "c", "m", "d", "ts", "gen", "b", "arr", "p"];
 const quals = ["st >= 0", "dfln = 7", "dflt = 'was missing'", ...(pg18 ? ["vt > 0"] : []), "i > 2", "i <= 5", "i is null", "i is not null", "f >= 0", "f = 0", "n > 1", "n = 1", "tx > 'B'", "tx = 'a'", "tx <> 'a'", "tsv < 'b'", "tci = 'a'", "c = 'a'", "m >= 'ok'", "b", "not b", "b is true", "gen > 2", "p > 1", "d >= '2024-01-01'", "ts >= '2024-01-01'", "i = any('{1,2,3}')", "i in (1, 2)", "tx is distinct from 'a'", "coalesce(i, 0) = 0"];
@@ -101,7 +107,7 @@ const stmt = () => {
   order.push(...kk.keys.map((c) => `${c}${pick(["", " desc"])}`));
   if (maybe(0.15) && order.length > 1) order.reverse();
   const lim = maybe(0.3) ? ` limit ${pick(["1", "2", "3", "7"])}` : "";
-  return `select ${targets.join(", ")} from t ${w.length ? "where " + w.join(" and ") : ""} order by ${order.join(", ")}${lim}`;
+  return `select ${targets.join(", ")} from ${from} ${w.length ? "where " + w.join(" and ") : ""} order by ${order.join(", ")}${lim}`;
 };
 const singles = () => {
   const i = 1 + rnd(200);
@@ -165,7 +171,7 @@ for (let r = 0; r < rounds; r++) {
   }
 }
 const after = await server(db);
-console.log(`seed ${seed} key "${kk.def}" ident "${ident}" queries ${lives.length} failed ${lives.filter((l) => l.live.status === "error").length} bad ${bad}; deltas ${after.deltas - before.deltas} reruns ${after.reruns - before.reruns} mismatches ${after.delta_mismatches} on path ${after.delta_queries}`);
+console.log(`seed ${seed} shape ${shape} key "${kk.def}" ident "${ident}" queries ${lives.length} failed ${lives.filter((l) => l.live.status === "error").length} bad ${bad}; deltas ${after.deltas - before.deltas} reruns ${after.reruns - before.reruns} mismatches ${after.delta_mismatches} on path ${after.delta_queries}`);
 for (const l of lives) await l.live.close().catch(() => {});
 await db.end().catch(() => {});
 {

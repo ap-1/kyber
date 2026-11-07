@@ -88,8 +88,18 @@ describe("the delta path", { skip }, () => {
     await sql.query(`alter table ${k}_ri enable row level security`);
     await sql.query(`create policy everyone on ${k}_ri using (true)`);
     await sql.query(`create table ${k}_part (id int primary key, owner int not null) partition by range (id)`);
-    await sql.query(`create table ${k}_part_1 partition of ${k}_part for values from (0) to (100000)`);
+    await sql.query(`create table ${k}_part_1 partition of ${k}_part for values from (0) to (1000)`);
+    await sql.query(`create table ${k}_part_2 partition of ${k}_part for values from (1000) to (100000)`);
+    await sql.query(`insert into ${k}_part select g, g % 40 from generate_series(1, 2000) g`);
+    await sql.query(`create index on ${k}_part (owner)`);
+    await sql.query(`create table ${k}_pmix (id int primary key, owner int not null) partition by range (id)`);
+    await sql.query(`create table ${k}_pmix_1 (owner int not null, id int primary key)`);
+    await sql.query(`alter table ${k}_pmix attach partition ${k}_pmix_1 for values from (0) to (100000)`);
     await sql.query(`create view ${k}_v as select id, owner from ${p} where owner = 1`);
+    await sql.query(`create view ${k}_sb with (security_barrier) as select id, owner, title from ${p} where owner = 3`);
+    await sql.query(`create view ${k}_vj as select a.id, a.title, b.n from ${p} a join ${k} b on b.id = a.id where a.owner = 1`);
+    await sql.query(`create view ${k}_vc as select id + 0 as id, owner from ${p}`);
+    await sql.query(`create view ${k}_v7 as select id, owner from ${p} where id = 7`);
     await sql.query(`create function ${k}_f(int) returns int language plpgsql immutable as 'begin return $1; end'`);
     await sql.query(`create type ${k}_span as range (subtype = int4)`);
     await sql.query(`create table ${k}_custom (id ${k}_span primary key, owner int not null)`);
@@ -114,9 +124,15 @@ describe("the delta path", { skip }, () => {
       [`select id from ${p} where owner = 1 and lower(title) = 't1' order by id`, []],
       [`select id from ${p} where owner = 1 and title like 't%' order by id`, []],
       [`select id, due::text from ${p} where owner = 1 order by id`, []], // not immutable: it follows TimeZone
+      [`select id, owner from ${k}_v order by id`, []], // a view
+      [`select id from ${k}_part where owner = 1 order by id`, []], // partitioned
+      [`select id, title from ${k}_sb order by id`, []], // a security barrier view
+      [`select id, title, n from ${k}_vj order by id`, []], // a view of a join
+      [`select s.id, s.title from (select id, title from ${p} where owner = 2) s order by s.id`, []], // a subquery in FROM
+      [`select v.id, b.title from ${k}_v v join ${k} b on b.id = v.id order by v.id limit 3`, []], // a view joined
     ];
     // Each statement takes a write that reaches it, so that a classification a probe's plan cannot serve is found out.
-    const touch = [`update ${p} set n = n where owner <= 4 or id in (3, 5, 6)`, `update ${k} set n = n where owner <= 4 or id <= 6`, `update ${k}_ri set owner = owner where owner <= 4`, `update ${k}_enum set owner = owner`, `update ${t} set n = n where owner = 1`, `update ${k}_nopk set owner = owner where owner = 1`, `update ${k}_custom set owner = owner`];
+    const touch = [`update ${p} set n = n where owner <= 4 or id in (3, 5, 6)`, `update ${k} set n = n where owner <= 4 or id <= 6`, `update ${k}_ri set owner = owner where owner <= 4`, `update ${k}_enum set owner = owner`, `update ${t} set n = n where owner = 1`, `update ${k}_nopk set owner = owner where owner = 1`, `update ${k}_custom set owner = owner`, `update ${k}_part set owner = owner where owner = 1 and id in (1, 1001)`];
     const onPath = async (text: string, params: unknown[] = []) => {
       const live = await sql.watch(text, params as never);
       await live.sync();
@@ -137,8 +153,11 @@ describe("the delta path", { skip }, () => {
       [`select id from ${p} where owner = 1 order by title, id`, []], // a sort column not shown
       [`select id, title from ${t} where owner = 1 order by id`, []], // inheritance children
       [`select id from ${k}_nopk where owner = 1 order by id`, []], // no replica identity
-      [`select id from ${k}_part where owner = 1 order by id`, []], // partitioned
-      [`select id, owner from ${k}_v order by id`, []], // a view
+      [`select id from ${k}_pmix where owner = 1 order by id`, []], // a partition of another shape than its table
+      [`select id from ${k}_vc where owner = 1 order by id`, []], // a view whose key is not the column
+      [`select id from (select id from ${p} where owner = 1 order by id limit 3) s order by id`, []], // a subquery with a LIMIT
+      [`select id, owner from ${k}_v where id = $1 order by id`, [5]], // at most one row, by its key through a view
+      [`select id, owner from ${k}_v7 order by id`, []], // and by the view's own
       [`select a.id from ${p} a join ${p} b on b.id = a.id + 1 where a.owner = 1 order by a.id`, []], // the table read twice
       [`select owner, count(*)::int from ${p} where owner = 1 group by owner order by owner`, []], // an aggregate
       [`select distinct id from ${p} where owner = 1 order by id`, []], // DISTINCT
@@ -247,6 +266,50 @@ describe("the delta path", { skip }, () => {
     const fine = await sql.watch<Record<string, unknown>>(unread);
     await same(fine, unread, [], () => sql.query("update delta_virt set a = a + 1 where id = 6"), delta, "a virtual column it does not read is no matter");
     await fine.close();
+  });
+
+  test("a view: a row enters its filter, moves in it and leaves it, under a window and a security barrier", async () => {
+    const t = await table();
+    await sql.query(`update ${t} set n = id where owner = 29`);
+    await sql.query(`create view ${t}_v with (security_barrier) as select id, title, n, owner from ${t} where n > 100`);
+    const text = `select id, title, n from ${t}_v where owner = 29 order by n desc, id limit 4`;
+    const live = await sql.watch<{ id: number }>(text, [], { key: (r) => r.id });
+    await live.sync();
+    await same(live, text, [], () => sql.query(`update ${t} set n = 5000 where id = 69`), delta, "a row enters the view and the window");
+    await same(live, text, [], () => sql.query(`update ${t} set title = 'x' where id = 69`), delta, "a row changes in place");
+    await same(live, text, [], () => sql.query(`update ${t} set n = 2 where id = 69`), rerun, "it leaves the view, and the full window has room only a run can fill");
+    await same(live, text, [], () => sql.query(`insert into ${t} (id, owner, title, n) values (3001, 29, 'y', 6000)`), delta, "a new row");
+    await same(live, text, [], () => sql.query(`delete from ${t} where id = 3001`), rerun, "it goes, and the window has room again");
+    await same(live, text, [], () => sql.query(`update ${t} set n = 50 where id = 29`), delta, "a row outside the window stays out");
+    await live.close();
+    const one = `select id, title from ${t}_v where id = $1`;
+    const single = await sql.watch(one, [1989]);
+    await same(single, one, [1989], () => sql.query(`update ${t} set title = 'z' where id = 1989`), rerun, "one row through the view by its key runs");
+    await single.close();
+  });
+
+  test("a partitioned table: a row changes in its partition, moves to another, comes and goes, and a partition is attached", async () => {
+    await sql.query("create table delta_pt (tenant int not null, id int not null, title text, primary key (tenant, id)) partition by list (tenant)");
+    for (const n of [1, 2, 3]) await sql.query(`create table delta_pt_${n} partition of delta_pt for values in (${n}) with (autovacuum_enabled = false)`);
+    await sql.query("insert into delta_pt select g % 3 + 1, g, 't' || g from generate_series(1, 600) g");
+    await sql.query("create index on delta_pt (title)");
+    await sql.query("analyze delta_pt");
+    const text = "select tenant, id, title from delta_pt where title like 'x%' order by id, tenant";
+    const one = "select tenant, id, title from delta_pt where tenant = 2 and title like 'x%' order by id";
+    const live = await sql.watch(text, []);
+    const pruned = await sql.watch(one, []);
+    await Promise.all([live.sync(), pruned.sync()]);
+    const both = { reruns: 0, deltas: 2 };
+    await same(live, text, [], () => sql.query("update delta_pt set title = 'x1' where id = 3"), delta, "a row enters, in its partition");
+    await same(live, text, [], () => sql.query("update delta_pt set tenant = 2 where id = 3"), both, "it moves to another partition, which the pruned query reads");
+    assert.deepEqual(pruned.data, await sql.query(one), "the pruned query took it");
+    await same(live, text, [], () => sql.query("insert into delta_pt values (3, 601, 'x2')"), delta, "a new row in a third");
+    await same(live, text, [], () => sql.query("delete from delta_pt where id = 601"), delta, "it goes");
+    await same(live, text, [], () => sql.query("create table delta_pt_4 partition of delta_pt for values in (4)"), { reruns: 2, deltas: 0 }, "a partition attached runs both");
+    await same(live, text, [], () => sql.query("insert into delta_pt values (4, 602, 'x3')"), delta, "and its rows are probed after");
+    await same(live, text, [], () => sql.query("update delta_pt set title = 'x4' where id = 602"), delta, "and changed");
+    await live.close();
+    await pruned.close();
   });
 
   test("a row moves out of the filter, into it, and to another place in the order", async () => {

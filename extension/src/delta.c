@@ -22,6 +22,7 @@
 #include "access/table.h"
 #include "access/transam.h"
 #include "catalog/index.h"
+#include "catalog/pg_inherits.h"
 #include "catalog/pg_attribute.h"
 #include "catalog/pg_class.h"
 #include "catalog/pg_index.h"
@@ -39,6 +40,7 @@
 #include "tcop/tcopprot.h"
 #include "utils/builtins.h"
 #include "utils/datum.h"
+#include "utils/guc.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/plancache.h"
@@ -57,8 +59,11 @@ struct DeltaPlan
 	List	   *queries;		/* the plan source's query list when last found the same */
 	int			generation;		/* the plan source's generation then */
 	Query	   *query;			/* a copy of the rewritten query */
-	int			rtindex;		/* the driving table's, in the query's range table */
+	int			outer;			/* the subquery in FROM (a view) the driving table is in, in the query's range table; 0 for none */
+	int			rtindex;		/* the driving table's, in its query's range table: the subquery's, where there is one */
 	Oid			relid;
+	int			ndriving;		/* the relations whose changes are its changes: the table, or each partition of a partitioned table */
+	Oid		   *driving;
 	Oid			keyindex;		/* its replica identity's index */
 	TupleDesc	desc;			/* the table's, when classified */
 	int			ncols;
@@ -257,9 +262,22 @@ preserved_rels(Node *node, List **out)
 	}
 }
 
-/* The result column that is exactly this column of the driving table, or -1. */
+/* What a column of a subquery in FROM is, as its target: the driving table's column it shows as it is, or 0. */
+static AttrNumber
+through(Query *sq, int rtindex, AttrNumber attv)
+{
+	TargetEntry *tle = get_tle_by_resno(sq->targetList, attv);
+	Var		   *var;
+
+	if (tle == NULL || tle->resjunk || !IsA(tle->expr, Var))
+		return 0;
+	var = (Var *) tle->expr;
+	return var->varno == rtindex && var->varlevelsup == 0 ? var->varattno : 0;
+}
+
+/* The result column that is exactly this column of the driving table, directly or through the subquery it is in, or -1. */
 static int
-target_of(Query *q, int rtindex, AttrNumber att)
+target_of(Query *q, int outer, Query *dq, int rtindex, AttrNumber att)
 {
 	ListCell   *lc;
 	int			col = 0;
@@ -271,35 +289,81 @@ target_of(Query *q, int rtindex, AttrNumber att)
 
 		if (tle->resjunk)
 			continue;
-		if (IsA(var, Var) && var->varno == rtindex && var->varattno == att && var->varlevelsup == 0)
+		if (IsA(var, Var) && var->varlevelsup == 0 &&
+			(outer == 0 ? var->varno == rtindex && var->varattno == att : var->varno == outer && var->varattno > 0 && through(dq, rtindex, var->varattno) == att))
 			return col;
 		col++;
 	}
 	return -1;
 }
 
-/* The Var of the driving table an operand is, through casts that change nothing; NULL for anything else. */
-static Var *
-driving_var(Node *node, int rtindex)
+/* An equality a WHERE pins a column of the driving table with, to a constant or a parameter. */
+typedef struct Pin
 {
-	if (node && IsA(node, RelabelType))
-		node = (Node *) ((RelabelType *) node)->arg;
-	if (node && IsA(node, Var) && ((Var *) node)->varno == rtindex && ((Var *) node)->varlevelsup == 0)
-		return (Var *) node;
-	return NULL;
+	AttrNumber	att;
+	Oid			opno;
+} Pin;
+
+/* The equalities among these quals that pin a column of the driving table: its own Vars, or with `sq`, the columns of the subquery `varno` that show one as it is. */
+static List *
+pins_of(List *quals, Query *sq, int varno, int rtindex)
+{
+	List	   *pins = NIL;
+	ListCell   *qc;
+
+	foreach(qc, quals)
+	{
+		OpExpr	   *op = lfirst(qc);
+		int			side;
+
+		if (!IsA(op, OpExpr) || list_length(op->args) != 2)
+			continue;
+		for (side = 0; side < 2; side++)
+		{
+			Node	   *operand = list_nth(op->args, side);
+			Node	   *other = list_nth(op->args, 1 - side);
+			Var		   *var;
+			AttrNumber	att = 0;
+
+			if (operand && IsA(operand, RelabelType))
+				operand = (Node *) ((RelabelType *) operand)->arg;
+			if (other && IsA(other, RelabelType))
+				other = (Node *) ((RelabelType *) other)->arg;
+			if (operand == NULL || !IsA(operand, Var) || other == NULL || !(IsA(other, Const) || IsA(other, Param)))
+				continue;
+			var = (Var *) operand;
+			if (var->varlevelsup != 0 || var->varattno <= 0)
+				continue;
+			if (sq == NULL && var->varno == rtindex)
+				att = var->varattno;
+			else if (sq != NULL && var->varno == varno)
+				att = through(sq, rtindex, var->varattno);
+			if (att > 0)
+			{
+				Pin		   *pin = palloc(sizeof(Pin));
+
+				pin->att = att;
+				pin->opno = op->opno;
+				pins = lappend(pins, pin);
+			}
+		}
+	}
+	return pins;
 }
 
 /*
- * Whether a unique index of the driving table has every key column pinned by an equality in the WHERE to a constant or a parameter: at most one row. A run answers such a statement as cheaply as a probe, with nothing to merge, order or window; this decides only which way a query goes, never what it delivers.
+ * Whether a unique index of the driving table has every key column pinned by an equality in the WHERE to a constant or a parameter, the subquery's it is in or the statement's through it: at most one row. A run answers such a statement as cheaply as a probe, with nothing to merge, order or window; this decides only which way a query goes, never what it delivers.
  */
 static bool
-one_row(Query *q, int rtindex, Relation rel)
+one_row(Query *q, int outer, Query *dq, int rtindex, Relation rel)
 {
-	List	   *quals = make_ands_implicit((Expr *) q->jointree->quals);
+	List	   *pins = pins_of(make_ands_implicit((Expr *) dq->jointree->quals), NULL, 0, rtindex);
 	List	   *indexes = RelationGetIndexList(rel);
 	ListCell   *lc;
 	bool		found = false;
 
+	if (outer != 0)
+		pins = list_concat(pins, pins_of(make_ands_implicit((Expr *) q->jointree->quals), dq, outer, rtindex));
 	foreach(lc, indexes)
 	{
 		Relation	index = index_open(lfirst_oid(lc), AccessShareLock);
@@ -311,28 +375,14 @@ one_row(Query *q, int rtindex, Relation rel)
 
 		for (k = 0; all && k < form->indnkeyatts; k++)
 		{
-			ListCell   *qc;
+			ListCell   *pc;
 			bool		pinned = false;
 
-			foreach(qc, quals)
+			foreach(pc, pins)
 			{
-				OpExpr	   *op = lfirst(qc);
-				Var		   *var;
-				Node	   *other;
+				Pin		   *pin = lfirst(pc);
 
-				if (!IsA(op, OpExpr) || list_length(op->args) != 2)
-					continue;
-				var = driving_var(linitial(op->args), rtindex);
-				other = lsecond(op->args);
-				if (var == NULL)
-				{
-					var = driving_var(lsecond(op->args), rtindex);
-					other = linitial(op->args);
-				}
-				if (other && IsA(other, RelabelType))
-					other = (Node *) ((RelabelType *) other)->arg;
-				if (var && var->varattno == form->indkey.values[k] && other && (IsA(other, Const) || IsA(other, Param)) &&
-					get_op_opfamily_strategy(op->opno, index->rd_opfamily[k]) == BTEqualStrategyNumber)
+				if (pin->att == form->indkey.values[k] && get_op_opfamily_strategy(pin->opno, index->rd_opfamily[k]) == BTEqualStrategyNumber)
 					pinned = true;
 			}
 			all = pinned;
@@ -348,11 +398,78 @@ one_row(Query *q, int rtindex, Relation rel)
 	return found;
 }
 
-/* Whether this table can drive: each result row comes from one row of it, whose key the result shows. */
+/* Whether two tables' rows are read by the same column numbers, as the same types. */
 static bool
-classify_driving(DeltaPlan *p, Query *q, int rtindex)
+same_shape(TupleDesc a, TupleDesc b)
 {
-	RangeTblEntry *rte = rt_fetch(rtindex, q->rtable);
+	int			i;
+
+	if (a->natts != b->natts)
+		return false;
+	for (i = 0; i < a->natts; i++)
+	{
+		Form_pg_attribute x = TupleDescAttr(a, i);
+		Form_pg_attribute y = TupleDescAttr(b, i);
+
+		if (x->atttypid != y->atttypid || x->atttypmod != y->atttypmod || x->attisdropped != y->attisdropped ||
+			x->attcollation != y->attcollation || x->attlen != y->attlen || x->attbyval != y->attbyval || x->attalign != y->attalign)
+			return false;
+	}
+	return true;
+}
+
+/*
+ * The relations a driving table's changes come from: the table itself, or every partition with storage of a partitioned table, sorted, each with the table's own columns, by the same numbers, as `desc` has them. A partition of another shape, or one whose rows decoding does not see (a foreign table's), and NIL: its changes could not be read by the classification's numbers.
+ */
+static List *
+driving_relations(Relation rel)
+{
+	List	   *all;
+	List	   *out = NIL;
+	ListCell   *lc;
+
+	if (rel->rd_rel->relkind != RELKIND_PARTITIONED_TABLE)
+		return list_make1_oid(RelationGetRelid(rel));
+	all = find_all_inheritors(RelationGetRelid(rel), AccessShareLock, NULL);
+	foreach(lc, all)
+	{
+		Oid			child = lfirst_oid(lc);
+		char		kind = get_rel_relkind(child);
+		Relation	part;
+		bool		same;
+		int			i;
+
+		if (kind == RELKIND_PARTITIONED_TABLE)
+			continue;
+		if (kind != RELKIND_RELATION)
+		{
+			list_free(out);
+			return NIL;
+		}
+		part = table_open(child, NoLock);
+		same = part->rd_rel->relpersistence == RELPERSISTENCE_PERMANENT && same_shape(RelationGetDescr(part), RelationGetDescr(rel));
+		/* A partition's columns are its table's by name: the same names at the same numbers, or a change's columns are not where the classification reads them. */
+		for (i = 0; same && i < RelationGetDescr(rel)->natts; i++)
+			same = TupleDescAttr(RelationGetDescr(rel), i)->attisdropped ||
+				strcmp(NameStr(TupleDescAttr(RelationGetDescr(part), i)->attname), NameStr(TupleDescAttr(RelationGetDescr(rel), i)->attname)) == 0;
+		table_close(part, NoLock);
+		if (!same)
+		{
+			list_free(out);
+			return NIL;
+		}
+		out = lappend_oid(out, child);
+	}
+	list_free(all);
+	list_sort(out, list_oid_cmp);
+	return out;
+}
+
+/* Whether this table can drive: each result row comes from one row of it, whose key the result shows. `dq` is the query it is in: the statement's, or with `outer`, the subquery in FROM that is that entry of the statement's range table. */
+static bool
+classify_driving(DeltaPlan *p, Query *q, int outer, Query *dq, int rtindex)
+{
+	RangeTblEntry *rte = rt_fetch(rtindex, dq->rtable);
 	Relation	rel;
 	Relation	index;
 	Oid			identity;
@@ -360,7 +477,7 @@ classify_driving(DeltaPlan *p, Query *q, int rtindex)
 	bool		ok;
 	int			i;
 
-	if (rte->rtekind != RTE_RELATION || rte->relkind != RELKIND_RELATION || rte->tablesample != NULL)
+	if (rte->rtekind != RTE_RELATION || (rte->relkind != RELKIND_RELATION && rte->relkind != RELKIND_PARTITIONED_TABLE) || rte->tablesample != NULL)
 		return false;
 	count.relid = rte->relid;
 	count.n = 0;
@@ -369,7 +486,21 @@ classify_driving(DeltaPlan *p, Query *q, int rtindex)
 		return false;
 	rel = table_open(rte->relid, AccessShareLock);
 	identity = identity_index(rel);
-	ok = rel->rd_rel->relpersistence == RELPERSISTENCE_PERMANENT && !(rte->inh && rel->rd_rel->relhassubclass) && OidIsValid(identity) && !one_row(q, rtindex, rel);
+	/* A partitioned table's rows are its partitions', each of its shape; an inheritance child's need not be its parent's. */
+	ok = rel->rd_rel->relpersistence == RELPERSISTENCE_PERMANENT && OidIsValid(identity) && !one_row(q, outer, dq, rtindex, rel) &&
+		(rel->rd_rel->relkind == RELKIND_PARTITIONED_TABLE ? rte->inh : !(rte->inh && rel->rd_rel->relhassubclass));
+	if (ok)
+	{
+		List	   *rels = driving_relations(rel);
+		ListCell   *lc;
+
+		ok = rels != NIL;
+		p->ndriving = list_length(rels);
+		p->driving = palloc(sizeof(Oid) * Max(p->ndriving, 1));
+		foreach(lc, rels)
+			p->driving[foreach_current_index(lc)] = lfirst_oid(lc);
+		list_free(rels);
+	}
 	if (ok)
 	{
 		index = index_open(identity, AccessShareLock);
@@ -394,7 +525,7 @@ classify_driving(DeltaPlan *p, Query *q, int rtindex)
 		/* Two keys of the same bytes are one row only where a value's binary form says all its equality reads: a built-in type's does, and an enum's; a database's own type need not. */
 		Oid			base;
 
-		p->keycols[i] = target_of(q, rtindex, p->keyatts[i]);
+		p->keycols[i] = target_of(q, outer, dq, rtindex, p->keyatts[i]);
 		p->keytypes[i] = TupleDescAttr(RelationGetDescr(rel), p->keyatts[i] - 1)->atttypid;
 		base = getBaseType(p->keytypes[i]);
 		if (p->keycols[i] < 0 || (base >= FirstNormalObjectId && !type_is_enum(base)))
@@ -403,6 +534,7 @@ classify_driving(DeltaPlan *p, Query *q, int rtindex)
 	if (ok)
 	{
 		p->relid = rte->relid;
+		p->outer = outer;
 		p->rtindex = rtindex;
 		p->keyindex = identity;
 		p->desc = CreateTupleDescCopyConstr(RelationGetDescr(rel));
@@ -411,14 +543,14 @@ classify_driving(DeltaPlan *p, Query *q, int rtindex)
 	return ok;
 }
 
-/* The statement's shape allows a probe: nothing makes one row of its result depend on another of its driving table. */
+/* The statement's shape allows a probe: nothing makes one row of its result depend on another of its driving table. A subquery in FROM is held to the same, with no LIMIT and no need of an ORDER BY. */
 static bool
-probe_shape(Query *q)
+probe_shape(Query *q, bool sub)
 {
 	if (q->commandType != CMD_SELECT || q->hasAggs || q->hasWindowFuncs || q->hasTargetSRFs || q->hasDistinctOn || q->hasRecursive || q->hasModifyingCTE || q->hasForUpdate ||
 		q->cteList != NIL || q->groupClause != NIL || q->groupingSets != NIL || q->havingQual != NULL ||
 		q->windowClause != NIL || q->distinctClause != NIL || q->setOperations != NULL || q->rowMarks != NIL ||
-		q->limitOffset != NULL || q->limitOption == LIMIT_OPTION_WITH_TIES || q->jointree == NULL || q->sortClause == NIL)
+		q->limitOffset != NULL || q->limitOption == LIMIT_OPTION_WITH_TIES || q->jointree == NULL || (sub ? q->limitCount != NULL : q->sortClause == NIL))
 		return false;
 	/* A volatile function can answer for how many rows came before, or for a call before. */
 	return !contain_volatile_functions((Node *) q);
@@ -486,9 +618,33 @@ classify(DeltaPlan *p, Query *q)
 	}
 	preserved_rels((Node *) q->jointree, &candidates);
 	foreach(lc, candidates)
-		if (classify_driving(p, q, lfirst_int(lc)))
+	{
+		RangeTblEntry *rte = rt_fetch(lfirst_int(lc), q->rtable);
+		List	   *inner = NIL;
+		ListCell   *ic;
+
+		if (rte->rtekind == RTE_RELATION && classify_driving(p, q, 0, q, lfirst_int(lc)))
 			return true;
+		/* A view, or a subquery in FROM, whose rows are row by row a function of one table's: the table drives through it. */
+		if (rte->rtekind != RTE_SUBQUERY || rte->lateral || !probe_shape(rte->subquery, true))
+			continue;
+		preserved_rels((Node *) rte->subquery->jointree, &inner);
+		foreach(ic, inner)
+			if (rt_fetch(lfirst_int(ic), rte->subquery->rtable)->rtekind == RTE_RELATION && classify_driving(p, q, lfirst_int(lc), rte->subquery, lfirst_int(ic)))
+				return true;
+	}
 	return false;
+}
+
+/* The driving table's entry in a copy of the classified query, and the query it is in. */
+static RangeTblEntry *
+driving_rte(DeltaPlan *p, Query *q, Query **in)
+{
+	if (p->outer != 0)
+		q = rt_fetch(p->outer, q->rtable)->subquery;
+	if (in)
+		*in = q;
+	return rt_fetch(p->rtindex, q->rtable);
 }
 
 /*
@@ -512,7 +668,7 @@ kyber_delta_classify(SPIPlanPtr spi, MemoryContext parent)
 	if (list_length(ps->query_list) != 1)
 		return NULL;
 	q = linitial_node(Query, ps->query_list);
-	if (!probe_shape(q))
+	if (!probe_shape(q, false))
 		return NULL;
 	cxt = AllocSetContextCreate(parent, "kyber delta plan", ALLOCSET_SMALL_SIZES);
 	old = MemoryContextSwitchTo(cxt);
@@ -539,14 +695,27 @@ kyber_delta_classify(SPIPlanPtr spi, MemoryContext parent)
 static bool
 driving_unchanged(DeltaPlan *p)
 {
-	RangeTblEntry *rte = rt_fetch(p->rtindex, p->query->rtable);
+	RangeTblEntry *rte = driving_rte(p, p->query, NULL);
 	Relation	rel = try_table_open(p->relid, AccessShareLock);
 	bool		same;
 
 	if (rel == NULL)
 		return false;
-	same = rel->rd_rel->relpersistence == RELPERSISTENCE_PERMANENT && !(rte->inh && rel->rd_rel->relhassubclass) &&
+	same = rel->rd_rel->relpersistence == RELPERSISTENCE_PERMANENT &&
+		(rel->rd_rel->relkind == RELKIND_PARTITIONED_TABLE || !(rte->inh && rel->rd_rel->relhassubclass)) &&
 		identity_index(rel) == p->keyindex && kyber_delta_desc_ok(p, RelationGetDescr(rel));
+	/* A partition attached or detached since, or one changed in shape. */
+	if (same)
+	{
+		List	   *rels = driving_relations(rel);
+		ListCell   *lc;
+
+		same = list_length(rels) == p->ndriving;
+		foreach(lc, rels)
+			if (same && p->driving[foreach_current_index(lc)] != lfirst_oid(lc))
+				same = false;
+		list_free(rels);
+	}
 	table_close(rel, AccessShareLock);
 	if (same)
 	{
@@ -632,7 +801,8 @@ kyber_delta_probeable(DeltaPlan *p)
 bool
 kyber_delta_same(DeltaPlan *a, DeltaPlan *b)
 {
-	return a->relid == b->relid && a->keyindex == b->keyindex && a->rtindex == b->rtindex && a->nkeys == b->nkeys &&
+	return a->relid == b->relid && a->keyindex == b->keyindex && a->outer == b->outer && a->rtindex == b->rtindex && a->nkeys == b->nkeys &&
+		a->ndriving == b->ndriving && memcmp(a->driving, b->driving, sizeof(Oid) * a->ndriving) == 0 &&
 		memcmp(a->keyatts, b->keyatts, sizeof(AttrNumber) * a->nkeys) == 0 && memcmp(a->keytypes, b->keytypes, sizeof(Oid) * a->nkeys) == 0 &&
 		equalTupleDescs(a->desc, b->desc) && equal(a->query, b->query);
 }
@@ -656,6 +826,14 @@ kyber_delta_relid(DeltaPlan *plan)
 	return plan->relid;
 }
 
+/* The relations whose changes are the driving table's: it, or its partitions. */
+int
+kyber_delta_driving(DeltaPlan *plan, const Oid **relids)
+{
+	*relids = plan->driving;
+	return plan->ndriving;
+}
+
 uint64
 kyber_delta_gen(DeltaPlan *plan)
 {
@@ -675,20 +853,7 @@ kyber_delta_key(DeltaPlan *plan, const AttrNumber **atts, const Oid **types)
 bool
 kyber_delta_desc_ok(DeltaPlan *plan, TupleDesc desc)
 {
-	int			i;
-
-	if (desc->natts != plan->desc->natts)
-		return false;
-	for (i = 0; i < desc->natts; i++)
-	{
-		Form_pg_attribute a = TupleDescAttr(desc, i);
-		Form_pg_attribute b = TupleDescAttr(plan->desc, i);
-
-		if (a->atttypid != b->atttypid || a->atttypmod != b->atttypmod || a->attisdropped != b->attisdropped ||
-			a->attcollation != b->attcollation || a->attlen != b->attlen || a->attbyval != b->attbyval || a->attalign != b->attalign)
-			return false;
-	}
-	return true;
+	return same_shape(plan->desc, desc);
 }
 
 /* ---------------------------------------------------------------------------------------------
@@ -705,7 +870,8 @@ lock_rels_walker(Node *node, void *context)
 	{
 		RangeTblEntry *rte = (RangeTblEntry *) node;
 
-		if (rte->rtekind == RTE_RELATION && rte->rellockmode != NoLock)
+		/* A view's entry, a subquery from Postgres 16, keeps its relation to be locked by. */
+		if ((rte->rtekind == RTE_RELATION || (rte->rtekind == RTE_SUBQUERY && OidIsValid(rte->relid))) && rte->rellockmode != NoLock)
 			LockRelationOid(rte->relid, rte->rellockmode);
 		return false;
 	}
@@ -797,12 +963,22 @@ kyber_probe_stmt(DeltaPlan *p, SPIPlanPtr plan, int nparams)
 	scratch = AllocSetContextCreate(CurrentMemoryContext, "kyber probe plan", ALLOCSET_DEFAULT_SIZES);
 	old = MemoryContextSwitchTo(scratch);
 	q = copyObject(p->query);
-	rte = rt_fetch(p->rtindex, q->rtable);
+	rte = driving_rte(p, q, NULL);
 	rte->securityQuals = lcons(key_quals(p, nparams), rte->securityQuals);
 	q->sortClause = NIL;
 	q->limitCount = NULL;
 	q->limitOption = LIMIT_OPTION_COUNT;
-	stmt = plan_probe(q, ps->query_string);
+	/* Partitions pruned as the executor starts would be pruned by the first key alone: a probe of a partitioned table reads each partition's index for its key instead. */
+	if (get_rel_relkind(p->relid) == RELKIND_PARTITIONED_TABLE)
+	{
+		int			level = NewGUCNestLevel();
+
+		(void) set_config_option("enable_partition_pruning", "off", PGC_USERSET, PGC_S_SESSION, GUC_ACTION_SAVE, true, 0, false);
+		stmt = plan_probe(q, ps->query_string);
+		AtEOXact_GUC(true, level);
+	}
+	else
+		stmt = plan_probe(q, ps->query_string);
 	p->stmt_cxt = AllocSetContextCreate(p->cxt, "kyber probe", ALLOCSET_SMALL_SIZES);
 	MemoryContextSwitchTo(p->stmt_cxt);
 	p->stmt = copyObject(stmt);

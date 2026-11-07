@@ -4047,15 +4047,18 @@ static void
 note_probe_run(LiveResult *r, DeltaPlan *seed)
 {
 	StringInfoData others;
+	const Oid  *driving;
+	int			ndriving;
 
 	if (seed == NULL)
 		return;
+	ndriving = kyber_delta_driving(seed, &driving);
 	initStringInfo(&others);
-	kyber_capture_others(&others, kyber_delta_relid(seed));
+	kyber_capture_others(&others, driving, ndriving);
 	if (others.len > 0)
 		r->others = kyber_row_hash(others.data, others.len);
 	pfree(others.data);
-	r->driving_scans = kyber_capture_scans(kyber_delta_relid(seed));
+	r->driving_scans = kyber_capture_scans(driving, ndriving);
 }
 
 /*
@@ -5395,9 +5398,11 @@ delta_register(LiveQuery *q, LiveResult *result)
 	{
 		const AttrNumber *keyatts;
 		const Oid  *keytypes;
+		const Oid  *driving;
 		int			nkeys = kyber_delta_key(q->kept->delta, &keyatts, &keytypes);
+		int			ndriving = kyber_delta_driving(q->kept->delta, &driving);
 
-		on = kyber_decoder_delta(dctx, q->id, kyber_delta_relid(q->kept->delta), nkeys, keyatts, keytypes);
+		on = kyber_decoder_delta(dctx, q->id, driving, ndriving, nkeys, keyatts, keytypes);
 	}
 	if (!on)
 	{
@@ -6060,6 +6065,8 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 		const Oid  *keytypes;
 		int			nkeys;
 		Oid			relid = kyber_delta_relid(k->delta);
+		const Oid  *driving;
+		int			ndriving = kyber_delta_driving(k->delta, &driving);
 		StringInfoData others;
 		ProbeTurn  *turns = palloc0(sizeof(ProbeTurn) * list_length(members));
 		int			nturns = 0;
@@ -6088,7 +6095,7 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 		{
 			RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
 
-			if (rte->rtekind == RTE_RELATION && rte->rellockmode != NoLock)
+			if ((rte->rtekind == RTE_RELATION || (rte->rtekind == RTE_SUBQUERY && OidIsValid(rte->relid))) && rte->rellockmode != NoLock)
 				LockRelationOid(rte->relid, rte->rellockmode);
 		}
 		can_share = invalidations == seen && kyber_plan_shares_a_run(stmt);
@@ -6228,7 +6235,7 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 				if (capture && kyber_capture_refused())
 					elog(ERROR, "kyber: a probe was refused");
 				/* Past a limit, a key a probe cannot make, or the driving table read twice: a run says what is so. */
-				if (dest.over || dest.result->seed_failed || (capture && kyber_capture_scans(relid) > 1))
+				if (dest.over || dest.result->seed_failed || (capture && kyber_capture_scans(driving, ndriving) > 1))
 				{
 					answered = false;
 					break;
@@ -6244,7 +6251,7 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 				if (capture)
 				{
 					resetStringInfo(&others);
-					kyber_capture_others(&others, relid);
+					kyber_capture_others(&others, driving, ndriving);
 					if (others.len > 0)
 					{
 						RowHash		h = kyber_row_hash(others.data, others.len);

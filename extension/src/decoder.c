@@ -128,6 +128,7 @@ typedef struct DRel
 	int			nkeys;
 	char	  **keys;
 	List	   *pending;		/* the keys while the read set is parsed */
+	bool		driving;		/* on the delta path, its query's driving table, or one of its partitions: its changes are handed over */
 } DRel;
 
 typedef struct DSub
@@ -140,7 +141,6 @@ typedef struct DSub
 	TransactionId hit_xid;		/* the transaction it was last reached by */
 	bool		delta;			/* on the worker's delta path: every change that reaches it is handed over */
 	bool		hit_delta;		/* the worker holds every change of hit_xid that reached it */
-	Oid			delta_relid;	/* the table whose changes it takes; a change to anything else it read runs it */
 	List	   *watchers;		/* its entries in the index by relation */
 	bool		indexed_all;	/* in the list of read sets that watch everything */
 	bool		has_text;		/* text says what it was parsed from, and nothing has changed it since */
@@ -1306,45 +1306,45 @@ kyber_decoder_drop(LogicalDecodingContext *ctx, int64 id)
  * Puts a read set just registered on the delta path, when it is what the plan said: the driving table among what it read, and its row keys made of the same columns in the same order as the plan's, so that a key one makes is a key the other holds. From here on every change to that table that reaches it goes to kyber_delta_note; a change to anything else it read runs it.
  */
 bool
-kyber_decoder_delta(LogicalDecodingContext *ctx, int64 id, Oid relid, int nkeys, const AttrNumber *keyatts, const Oid *keytypes)
+kyber_decoder_delta(LogicalDecodingContext *ctx, int64 id, const Oid *relids, int nrelids, int nkeys, const AttrNumber *keyatts, const Oid *keytypes)
 {
 	State	   *st = ctx->output_plugin_private;
 	SubEntry   *e = hash_search(st->subs, &id, HASH_FIND, NULL);
-	DRel	   *rel = NULL;
 	ListCell   *lc;
+	int			found = 0;
+	int			i;
 
 	if (e == NULL || e->sub->all)
 		return false;
 	foreach(lc, e->sub->rels)
-		if (((DRel *) lfirst(lc))->relid == relid)
-		{
-			/* A table read twice is not a driving table: a run's capture refuses it before this. */
-			if (rel != NULL)
-				return false;
-			rel = lfirst(lc);
-		}
-	if (rel == NULL)
-		return false;
-	if (rel->mode == 'K' &&
-		(rel->nkeyatts != nkeys || memcmp(rel->keyatts, keyatts, sizeof(AttrNumber) * nkeys) != 0 || memcmp(rel->keytypes, keytypes, sizeof(Oid) * nkeys) != 0))
-		return false;
-	e->sub->delta = true;
-	e->sub->delta_relid = relid;
-	return true;
-}
+		((DRel *) lfirst(lc))->driving = false;
+	foreach(lc, e->sub->rels)
+	{
+		DRel	   *rel = lfirst(lc);
+		ListCell   *oc;
 
-/* The read set's entry for its driving table, on the delta path; NULL off it. */
-static DRel *
-driving_rel(DSub *sub)
-{
-	ListCell   *lc;
-
-	if (!sub->delta)
-		return NULL;
-	foreach(lc, sub->rels)
-		if (((DRel *) lfirst(lc))->relid == sub->delta_relid)
-			return lfirst(lc);
-	return NULL;
+		for (i = 0; i < nrelids && relids[i] != rel->relid; i++)
+			;
+		if (i == nrelids)
+			continue;
+		/* A table read twice is not a driving table: a run's capture refuses it before this. */
+		foreach(oc, e->sub->rels)
+			if (lfirst(oc) != rel && ((DRel *) lfirst(oc))->driving && ((DRel *) lfirst(oc))->relid == rel->relid)
+				found = -1;
+		/* Each partition's key is the classification's: the same columns, by the same numbers. */
+		if (rel->mode == 'K' &&
+			(rel->nkeyatts != nkeys || memcmp(rel->keyatts, keyatts, sizeof(AttrNumber) * nkeys) != 0 || memcmp(rel->keytypes, keytypes, sizeof(Oid) * nkeys) != 0))
+			found = -1;
+		if (found < 0)
+			break;
+		rel->driving = true;
+		found++;
+	}
+	if (found <= 0)
+		foreach(lc, e->sub->rels)
+			((DRel *) lfirst(lc))->driving = false;
+	e->sub->delta = found > 0;
+	return e->sub->delta;
 }
 
 /* A key a query on the delta path no longer holds a row of: a later change to it reaches it no more. */
@@ -1372,10 +1372,16 @@ kyber_decoder_drop_key(LogicalDecodingContext *ctx, int64 id, const char *key)
 		return;
 	/* What it holds is no longer what its text says: the next run's read set is registered whatever it says. */
 	e->sub->has_text = false;
-	rel = driving_rel(e->sub);
-	if (rel == NULL || rel->coarse || !rel->keyed || rel->nkeys == 0)
-		return;
-	found = bsearch(&key, rel->keys, rel->nkeys, sizeof(char *), compare_keys);
+	/* The key is a row of one of the driving relations: a partition's, of a partitioned table. */
+	found = NULL;
+	rel = NULL;
+	foreach(lc, e->sub->rels)
+	{
+		rel = lfirst(lc);
+		if (rel->driving && !rel->coarse && rel->keyed && rel->nkeys > 0 &&
+			(found = bsearch(&key, rel->keys, rel->nkeys, sizeof(char *), compare_keys)) != NULL)
+			break;
+	}
 	if (found == NULL)
 		return;
 	foreach(lc, e->sub->watchers)
@@ -1999,7 +2005,7 @@ check(State *st, Watcher *w, ChangeView *v)
 	w->checked = st->stamp;
 	st->checks++;
 	if (reaches(st, w->rel, v))
-		hit_as(st, sub, sub->delta && !st->streaming && w->rel->relid == sub->delta_relid && hand_over(st, w, v));
+		hit_as(st, sub, sub->delta && !st->streaming && w->rel->driving && hand_over(st, w, v));
 }
 
 /* Checks the read sets in a bucket of an index. */
