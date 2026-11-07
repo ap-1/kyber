@@ -176,7 +176,6 @@ typedef struct DeltaRows
 	uint64	   *keyhash;		/* a hash of each, so that finding a row reads one flat array */
 	Datum	   *sort;			/* each row's sort columns' values */
 	bool	   *sortnull;
-	bool	   *isnew;			/* a working copy's: made by this apply, in its memory */
 	uint64		xor;
 	uint64		first;
 	uint64		last;
@@ -212,8 +211,6 @@ extern int kyber_delta_nsort(DeltaPlan *plan);
 extern int kyber_delta_count_keys(DeltaPlan *plan, List *changes);
 extern Size kyber_delta_bytes(DeltaPlan *plan);
 extern void kyber_delta_copy_seed(DeltaPlan *plan, int nrows, char **keys, Datum *sort, bool *sortnull, char ***keys_out, uint64 **keyhash_out, Datum **sort_out, bool **sortnull_out);
-extern void kyber_delta_working_copy(DeltaPlan *plan, DeltaRows *from, int extra, DeltaRows *to);
-extern void kyber_delta_install(DeltaPlan *plan, DeltaRows *from, DeltaRows *to, int *capacity, List *freed);
 extern DeltaEval *kyber_delta_eval_begin(DeltaPlan *plan, int nptypes, Oid *ptypes);
 extern void kyber_delta_eval_end(DeltaEval *ev);
 
@@ -234,7 +231,33 @@ typedef struct KyberProbed
 
 extern struct PlannedStmt *kyber_probe_stmt(DeltaPlan *plan, SPIPlanPtr spi, int nparams);
 extern int kyber_probe_keys(DeltaEval *ev, List *changes, KyberProbed **out);
-extern bool kyber_probe_merge(DeltaEval *ev, int nparams, char **params, int nkeys, KyberProbed *keys, DeltaRows *rows, StringInfo edits, List **touched, List **freed);
+/* A row a merge adds: where it goes in the result as merged, and what it is, in the probe's memory. */
+typedef struct DeltaAdd
+{
+	int			at;
+	KyberRowHash keyed;
+	uint64		hash;
+	char	   *key;
+	char	   *row;			/* its JSON text, for the edit */
+	Datum	   *sort;
+	bool	   *sortnull;
+} DeltaAdd;
+
+/* What a probe's rows do to the result held, worked out without touching it: the rows held that go, ascending, and the rows that come, by where they go. */
+typedef struct DeltaMerge
+{
+	int			nremove;
+	int		   *remove;
+	int			nadd;
+	DeltaAdd   *add;
+	int			nrows;
+	uint64		xor;
+	uint64		first;
+	uint64		last;
+} DeltaMerge;
+
+extern bool kyber_probe_merge(DeltaEval *ev, int nparams, char **params, int nkeys, KyberProbed *keys, const DeltaRows *held, DeltaMerge *out, StringInfo edits, List **touched);
+extern void kyber_delta_apply(DeltaPlan *plan, const DeltaMerge *merge, DeltaRows *rows, int *capacity);
 
 /* a row key, one length-prefixed column at a time, each its binary form in hex (observer.c) */
 extern void kyber_append_key_part(StringInfo key, const char *hex);

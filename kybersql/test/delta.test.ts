@@ -10,7 +10,7 @@ import { liveSkip, Reader, sleep } from "./helpers.ts";
 const url = process.env.KYBER_TEST_PG;
 const skip = await liveSkip(url);
 
-type Server = { memory: number; queries: number; subscriptions: number; reruns: number; deltas: number; delta_queries: number; delta_breaks: number; delta_checks: number; delta_mismatches: number; delta_revalidations: number };
+type Server = { memory: number; queries: number; subscriptions: number; reruns: number; deltas: number; delta_queries: number; delta_breaks: number; delta_checks: number; delta_mismatches: number; delta_revalidations: number; probes: number };
 
 describe("the delta path", { skip }, () => {
   const db = url ? Object.assign(new URL(url), { pathname: "/kyber_test_delta" }).href : "";
@@ -844,7 +844,7 @@ describe("the delta path", { skip }, () => {
     await other.close();
   });
 
-  test("a target that fails on one query's row ends that query, and the others on its statement apply their changes", async () => {
+  test("a target that fails on one query's row ends that query, and the others on its statement apply their changes, each probed once", async () => {
     const t = await table();
     const text = `select id, 100 / (n - 7) as x from ${t} where owner = $1 order by id`;
     const lives = await Promise.all([37, 38, 39].map((o) => sql.watch<{ id: number; x: number }>(text, [o], { key: (r) => r.id })));
@@ -854,22 +854,33 @@ describe("the delta path", { skip }, () => {
     // Warm, so that each of them has taken a change since the setup's invalidations.
     await sql.query(`update ${t} set n = 1 where id in (37, 38, 39)`);
     await Promise.all(lives.map((l) => l.sync()));
+    // A run that holds the worker while two commits arrive, so that one batch takes both, the first commit's queries before the second's.
+    await sql.query(`create table ${t}_slow (id int primary key)`);
+    const slow = await sql.watch(`select id, length(md5(repeat('x', 100000000 + id))) as s from ${t}_slow`, []);
+    await slow.sync();
     const a = await server();
+    await sql.query(`insert into ${t}_slow values (1)`);
+    await sleep(50);
     await sql.transaction(async (tx) => {
       await tx.query(`update ${t} set n = 2 where id = 37`);
-      await tx.query(`update ${t} set n = 7 where id = 38`);
       await tx.query(`update ${t} set n = 3 where id = 39`);
     });
+    await sql.query(`update ${t} set n = 7 where id = 38`);
     await assert.rejects(async () => {
       for (;;) await readers[1]!.next(10_000);
     }, (e) => e instanceof LiveError && /division by zero/.test(e.message));
     await lives[0]!.sync();
     await lives[2]!.sync();
+    await slow.sync();
     const b = await server();
-    if (b.delta_revalidations === a.delta_revalidations) assert.deepEqual([b.reruns - a.reruns, b.deltas - a.deltas], [1, 2], "the one that failed ran, alone");
+    if (b.delta_revalidations === a.delta_revalidations) {
+      assert.deepEqual([b.reruns - a.reruns, b.deltas - a.deltas], [2, 2], "the one that failed ran, alone, and the slow one ran");
+      // The queries probed before the one that failed keep what their probes found: each row is probed once.
+      assert.equal(b.probes - a.probes, 2, "no probe again");
+    }
     assert.deepEqual(lives[0]!.data, await sql.query(text, [37]));
     assert.deepEqual(lives[2]!.data, await sql.query(text, [39]));
-    await Promise.all([lives[0]!.close(), lives[2]!.close()]);
+    await Promise.all([lives[0]!.close(), lives[2]!.close(), slow.close()]);
   });
 
   test("a query that took changes is held against a run, which finds nothing, and no client hears of it", async () => {

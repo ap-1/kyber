@@ -5069,10 +5069,9 @@ worker_cpu_us(void)
 
 typedef struct DeltaOutcome
 {
-	DeltaRows	rows;			/* the result as these commits leave it */
+	DeltaMerge	merge;			/* what these commits do to the result held, made so when its turn writes it */
 	StringInfoData edits;
 	List	   *touched;		/* every key they named */
-	List	   *freed;			/* what the held result no longer needs */
 } DeltaOutcome;
 
 /* A change reached a query on the path. False when only a run can answer it; the commit then says so. */
@@ -5126,7 +5125,6 @@ rows_of(KeptResult *r)
 	v.keyhash = r->keyhash;
 	v.sort = r->sort;
 	v.sortnull = r->sortnull;
-	v.isnew = NULL;
 	v.xor = r->xor;
 	v.first = r->first;
 	v.last = r->last;
@@ -5156,7 +5154,7 @@ delta_finish(LiveQuery *q, Snapshot snap)
 
 	d->outcome = NULL;
 	old = MemoryContextSwitchTo(r->seed_cxt);
-	kyber_delta_install(q->kept->delta, &o->rows, &held, &r->capacity, o->freed);
+	kyber_delta_apply(q->kept->delta, &o->merge, &held, &r->capacity);
 	MemoryContextSwitchTo(old);
 	r->bytes += o->edits.len;
 	r->nrows = held.nrows;
@@ -6003,19 +6001,15 @@ probe_catch_up(bool *advanced)
 }
 
 /*
- * Works out the next state of the queries of one kept plan this batch can apply changes to, by running the statement itself: its plan with one more restriction, a changed row's key, each key's run on one executor in one subtransaction, as their role and with their settings, as a family runs (run_family). Every row a new state gains came from that executor. The kept plan is revalidated first, by the plan cache, which takes its locks: a classification its analysis no longer bears out sends every query to a run, which classifies it again. The probes go first and the merges after, so that the executor's pages and nodes stay in the cache from one query to the next.
+ * Works out the next state of the queries of one kept plan this batch can apply changes to, by running the statement itself: its plan with one more restriction, a changed row's key, each key's run on one executor in one subtransaction, as their role and with their settings, as a family runs (run_family). Every row a new state gains came from that executor. The kept plan is revalidated first, by the plan cache, which takes its locks: a classification its analysis no longer bears out sends every query to a run, which classifies it again. Each query's rows are merged right after its probes, so that one query's failure leaves those before it their outcomes.
  *
  * `q` is the query whose turn it is, which goes first. On an error the query it was on runs, whose run says what is wrong, and the others not yet worked out wait for their own turns; q's turn calls this again while it is among them.
  */
+/* A query a batch's probes worked out, for what its keys cost. */
 typedef struct ProbeTurn
 {
 	LiveQuery  *q;
-	int			index;			/* its place among the members */
 	int			nkeys;
-	KyberProbed *keys;
-	int			rows;			/* how many rows the probes returned */
-	List	   *extend;			/* what the probes read beside the driving table that its read set has not seen, as read sets */
-	List	   *extend_len;
 	double		cpu_us;
 } ProbeTurn;
 
@@ -6163,7 +6157,6 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 			ListCell   *cc;
 			KyberProbed *keys = NULL;
 			int			nprobed;
-			int			rows = 0;
 			bool		answered = true;
 			List	   *extend = NIL;
 			List	   *extend_len = NIL;
@@ -6245,7 +6238,6 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 				keys[i].keys = dest.result->keys;
 				keys[i].sort = dest.result->sort;
 				keys[i].sortnull = dest.result->sortnull;
-				rows += dest.result->nrows;
 				/* What it read beside the driving table: a later change there must reach this query, as it does what its last run read. */
 				if (capture)
 				{
@@ -6278,57 +6270,43 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 					}
 				}
 			}
-			disarm_rerun_limits();
 			if (!answered)
 			{
+				disarm_rerun_limits();
 				m->delta->rerun = true;
 				continue;
 			}
+			/* Its rows put together with what it holds, still as its role and under its limits, the comparators being the statement's; held as an outcome until its turn writes it, so that a later query's failure leaves it be. */
+			{
+				DeltaOutcome *o;
+				DeltaRows	held = rows_of(m->result);
+				ListCell   *ec;
+
+				MemoryContextSwitchTo(batch);
+				o = palloc0(sizeof(DeltaOutcome));
+				initStringInfo(&o->edits);
+				if (kyber_probe_merge(ev, m->nparams, m->params, nprobed, keys, &held, &o->merge, &o->edits, &o->touched) &&
+					(m->max_rows <= 0 || o->merge.nrows <= m->max_rows) &&
+					(m->max_bytes <= 0 || m->result->bytes + o->edits.len <= (Size) m->max_bytes) &&
+					m->result->bytes + o->edits.len < kyber_delivery_limit())
+					m->delta->outcome = o;
+				else
+					m->delta->rerun = true;
+				MemoryContextSwitchTo(cxt);
+				disarm_rerun_limits();
+				/* Registered once the changes are worked out: a commit it reports sends the query to a run, which lets go of them. */
+				forboth(cc, extend, ec, extend_len)
+					kyber_decoder_extend(dctx, m->id, lfirst(cc), lfirst_int(ec));
+			}
 			turns[nturns].q = m;
-			turns[nturns].index = working;
 			turns[nturns].nkeys = nprobed;
-			turns[nturns].keys = keys;
-			turns[nturns].rows = rows;
-			turns[nturns].extend = extend;
-			turns[nturns].extend_len = extend_len;
 			turns[nturns].cpu_us = worker_cpu_us() - member_cpu;
+			members_cpu += turns[nturns].cpu_us;
 			nturns++;
 		}
 		ExecutorFinish(qd);
 		ExecutorEnd(qd);
 		FreeQueryDesc(qd);
-		/* Each query's rows put together with what it holds, still as its role: the comparators are the statement's. */
-		for (i = 0; i < nturns; i++)
-		{
-			ProbeTurn  *t = &turns[i];
-			LiveQuery  *m = t->q;
-			DeltaOutcome *o;
-			DeltaRows	from;
-			ListCell   *cc;
-			ListCell   *ec;
-			double		member_cpu = worker_cpu_us();
-
-			working = t->index;
-			rerun_query = m;
-			MemoryContextSwitchTo(batch);
-			o = palloc0(sizeof(DeltaOutcome));
-			from = rows_of(m->result);
-			kyber_delta_working_copy(k->delta, &from, t->rows, &o->rows);
-			initStringInfo(&o->edits);
-			if (kyber_probe_merge(ev, m->nparams, m->params, t->nkeys, t->keys, &o->rows, &o->edits, &o->touched, &o->freed) &&
-				(m->max_rows <= 0 || o->rows.nrows <= m->max_rows) &&
-				(m->max_bytes <= 0 || m->result->bytes + o->edits.len <= (Size) m->max_bytes) &&
-				m->result->bytes + o->edits.len < kyber_delivery_limit())
-				m->delta->outcome = o;
-			else
-				m->delta->rerun = true;
-			MemoryContextSwitchTo(cxt);
-			/* Registered once the changes are applied: a commit it reports sends the query to a run, which lets go of them. */
-			forboth(cc, t->extend, ec, t->extend_len)
-				kyber_decoder_extend(dctx, m->id, lfirst(cc), lfirst_int(ec));
-			t->cpu_us += worker_cpu_us() - member_cpu;
-			members_cpu += t->cpu_us;
-		}
 		kyber_delta_eval_end(ev);
 		ReleaseCachedPlan(cplan, CurrentResourceOwner);
 		/* What a key cost: its own probes and merge, and its share of what the batch's probes share, as a family's runs are counted (run_batch). It falls at once and rises slowly: a process descheduled mid-probe says nothing of the probe. */
