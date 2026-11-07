@@ -1438,6 +1438,7 @@ typedef struct LiveResult
 	Datum	   *sort;
 	bool	   *sortnull;
 	bool		seed_failed;	/* a row's key could not be made */
+	bool		cold;			/* it did work a statement does once, so its cost is not a run's */
 	uint64		delta_gen;		/* the classification they serve, once the run is done; keys is NULL when none */
 	RowHash		others;			/* a keyed hash of what it read beside its driving table */
 	int			driving_scans;	/* the scans of its driving table */
@@ -1529,8 +1530,9 @@ typedef struct DeltaQuery
 	bool		rerun;			/* something reached it that only a run can answer */
 	List	   *changes;		/* the KyberChanges that reached it and are not applied yet, in commit order */
 	struct DeltaOutcome *outcome;	/* the result with the commits this batch's snapshot shows applied */
-	float8		change_cost;	/* what applying one change has cost it, in microseconds, at its least of late */
-	float8		run_cost;		/* what its last run cost, in microseconds */
+	float8		change_cost;	/* what probing one key has cost it, in microseconds of the worker's CPU, at its least of late */
+	float8		run_cost;		/* what its last run cost, likewise */
+	int			cost_runs;		/* the turns in a row its probes' cost sent to runs */
 	/* Holding the built result against a real one, every so often */
 	bool		check;			/* its next turn checks */
 	bool		check_queued;	/* on the queue of checks to come: it took a change since its last */
@@ -3721,6 +3723,9 @@ cte_walker(Node *node, void *arg)
 
 static planner_hook_type prev_planner_hook = NULL;
 
+/* Work a statement does once rather than for each change: a plan made, a parse that verifies its types, a kept plan prepared. A run's or a probe's cost measured across one is not what the next would cost, so the cost rule does not take it. */
+static uint64 one_offs = 0;
+
 static PlannedStmt *
 #if PG_VERSION_NUM >= 190000
 rerun_planner(Query *parse, const char *query_string, int cursor_options, ParamListInfo bound_params, ExplainState *es)
@@ -3730,6 +3735,7 @@ rerun_planner(Query *parse, const char *query_string, int cursor_options, ParamL
 {
 	PlannedStmt *stmt;
 
+	one_offs++;
 	if (rerun_query != NULL && parse->commandType == CMD_SELECT)
 	{
 		CteCopies	c = {0, 1, false};
@@ -4063,6 +4069,7 @@ verify_kept_types(LiveQuery *q, MemoryContext batch, uint64 seen)
 	SPIPlanPtr	fresh;
 	VarParams	vp = {NULL, 0};
 
+	one_offs++;
 	memset(&opts, 0, sizeof(opts));
 	opts.parserSetup = varparams_setup;
 	opts.parserSetupArg = &vp;
@@ -4092,6 +4099,7 @@ prepare_kept_plan(LiveQuery *q)
 
 	if (k->plan != NULL)
 		return;
+	one_offs++;
 	plan = SPI_prepare(q->query, q->nptypes, q->ptypes);
 	if (plan == NULL)
 		elog(ERROR, "kyber: could not prepare the query: %s", SPI_result_code_string(SPI_result));
@@ -4134,6 +4142,7 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 		int			i;
 		char	   *coarse = NULL;
 		RowsDest	dest;
+		uint64		offs = one_offs;
 
 		enter_role(q, &save_user, &save_sec);
 		apply_settings(q);
@@ -4266,6 +4275,7 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 		result = dest.result;
 		result->coarse = coarse;
 		result->bytes = dest.bytes;
+		result->cold = one_offs != offs;
 		MemoryContextSwitchTo(old);
 		disarm_rerun_limits();
 		/* A fresh parse's types are kept, for the kept plan to run with from the next run. */
@@ -5542,7 +5552,8 @@ finish_run(LiveQuery *q, RunTurn turn, LiveResult *result, ErrorData *error, Str
 		}
 	}
 	delta_register(q, result);
-	if (q->delta)
+	/* A run that planned costs more than the next will, which errs toward probing; a probe that planned is not taken at all (probe_prepare), since its error would send the statement to runs. */
+	if (q->delta && (!result->cold || q->delta->run_cost == 0))
 		q->delta->run_cost = cpu_us;
 
 	columns = q->result == NULL || !same_columns(q->result, result);
@@ -6057,6 +6068,9 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 		ProbeTurn  *turns = palloc0(sizeof(ProbeTurn) * list_length(members));
 		int			nturns = 0;
 		instr_time	probes_started;
+		double		batch_cpu = worker_cpu_us();
+		double		members_cpu = 0;
+		uint64		offs = one_offs;
 
 		enter_role(q, &save_user, &save_sec);
 		apply_settings(q);
@@ -6313,10 +6327,23 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 			forboth(cc, t->extend, ec, t->extend_len)
 				kyber_decoder_extend(dctx, m->id, lfirst(cc), lfirst_int(ec));
 			t->cpu_us += worker_cpu_us() - member_cpu;
-			m->delta->change_cost = t->cpu_us / Max(list_length(m->delta->changes), 1);
+			members_cpu += t->cpu_us;
 		}
 		kyber_delta_eval_end(ev);
 		ReleaseCachedPlan(cplan, CurrentResourceOwner);
+		/* What a key cost: its own probes and merge, and its share of what the batch's probes share, as a family's runs are counted (run_batch). It falls at once and rises slowly: a process descheduled mid-probe says nothing of the probe. */
+		if (nturns > 0 && one_offs == offs)
+		{
+			double		shared = Max(worker_cpu_us() - batch_cpu - members_cpu, 0) / nturns;
+
+			for (i = 0; i < nturns; i++)
+			{
+				DeltaQuery *d = turns[i].q->delta;
+				double		each = (turns[i].cpu_us + shared) / Max(turns[i].nkeys, 1);
+
+				d->change_cost = d->change_cost > 0 && each > d->change_cost ? 0.9 * d->change_cost + 0.1 * each : each;
+			}
+		}
 		disarm_rerun_limits();
 		kyber_capture_reset();
 		leave_role();
@@ -6519,16 +6546,25 @@ run_batch(void)
 			if (q->delta == NULL || q->delta->rerun || q->delta->changes == NIL || q->kept == NULL || q->kept->delta == NULL)
 				continue;
 			/*
-			 * The breaker: a run costs the same however many commits it answers for, and each change
-			 * costs its own. Where these changes would cost more than the last run did, it runs; one
-			 * change never does, a run being at least that row's cost.
+			 * The breaker: a run costs the same however many commits it answers for, and each key a probe runs for costs its own. Where these keys would cost more than the last run did, it runs: a statement whose run is cheaper than one probe stays on runs, a window whose probe returns more rows than it shows among them. Every sixteenth such turn probes all the same, so that what a probe costs is measured again.
 			 */
-			if (list_length(q->delta->changes) > 1 && q->delta->change_cost > 0 && q->delta->run_cost > 0 &&
-				list_length(q->delta->changes) * q->delta->change_cost > q->delta->run_cost)
+			if (q->delta->change_cost > 0 && q->delta->run_cost > 0)
 			{
-				q->delta->rerun = true;
-				delta_breaks++;
-				continue;
+				int			nkeys = kyber_delta_count_keys(q->kept->delta, q->delta->changes);
+
+				if (nkeys < 0)
+				{
+					q->delta->rerun = true;
+					continue;
+				}
+				if (nkeys * q->delta->change_cost > q->delta->run_cost && ++q->delta->cost_runs % 16 != 0)
+				{
+					q->delta->rerun = true;
+					delta_breaks++;
+					continue;
+				}
+				if (nkeys * q->delta->change_cost <= q->delta->run_cost)
+					q->delta->cost_runs = 0;
 			}
 			q->kept->delta_batch = lappend(q->kept->delta_batch, q);
 			will_probe = true;
@@ -6658,9 +6694,26 @@ run_batch(void)
 			int			done;
 			int			i;
 
+			double		family_cpu = worker_cpu_us();
+			uint64		offs = one_offs;
+
 			SetCurrentStatementStartTimestamp();
 			pgstat_report_activity(STATE_RUNNING, q->query);
 			done = run_family(members, n, run, started, &end, &error, &stopped_started);
+			/* Each run's cost takes its share of what the family's runs share, as a probe's does. */
+			if (done > 0)
+			{
+				double		shared = worker_cpu_us() - family_cpu;
+
+				for (i = 0; i < done; i++)
+					shared -= members[i].cpu_us;
+				for (i = 0; i < done; i++)
+				{
+					members[i].cpu_us += Max(shared, 0) / done;
+					if (members[i].result)
+						members[i].result->cold = one_offs != offs;
+				}
+			}
 			for (i = 0; i < done; i++)
 			{
 				LiveQuery  *m = members[i].q;

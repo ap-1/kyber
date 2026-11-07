@@ -690,11 +690,13 @@ describe("the delta path", { skip }, () => {
 
   test("a storm on one query's rows costs more to apply than to run, and it runs", async () => {
     const t = await table();
-    // A costly target, evaluated for each row a change names, and by a run only for the first row an ordered index gives it.
+    // A costly target, evaluated by a probe for each row a change names, and by a run for the three rows an ordered index gives it.
     await sql.query(`create index on ${t} (owner, id)`);
     await sql.query(`analyze ${t}`);
-    const text = `select id, md5(repeat(title, 300000)) as sum, n from ${t} where owner = 25 order by id limit 1`;
+    const text = `select id, md5(repeat(title, 300000)) as sum, n from ${t} where owner = 25 order by id limit 3`;
     const live = await sql.watch<{ n: number }>(text, [], { key: (r: any) => r.id });
+    // The first probe plans the probe, which a statement does once, so the second is the one measured.
+    await same(live, text, [], () => sql.query(`update ${t} set n = n + 1 where id = 25`), delta, "the first change is probed");
     await same(live, text, [], () => sql.query(`update ${t} set n = n + 1 where id = 25`), delta, "one change costs less than a run");
     const a = await server();
     await sql.query(`update ${t} set n = n + 1 where owner = 25`);
@@ -704,6 +706,30 @@ describe("the delta path", { skip }, () => {
     if (b.delta_revalidations === a.delta_revalidations) assert.equal(b.delta_breaks - a.delta_breaks, 1, "the breaker says so");
     assert.deepEqual(live.data, await sql.query(text));
     await same(live, text, [], () => sql.query(`update ${t} set n = n + 1 where id = 25`), delta, "back to one change");
+    await live.close();
+  });
+
+  test("a statement whose run costs less than one probe stays on runs, and its probe is measured again every sixteenth change", async () => {
+    // A window of three rows whose driving row has 5000 partners: a run reads three of them, a probe for that row all 5000.
+    await sql.query("create table delta_items (id int primary key, title text not null) with (autovacuum_enabled = false)");
+    await sql.query("create table delta_tags (item int not null, name text not null, primary key (item, name)) with (autovacuum_enabled = false)");
+    await sql.query("insert into delta_items select g, 'i' || g from generate_series(1, 100) g");
+    await sql.query("insert into delta_tags select 1, 'n' || lpad(g::text, 5, '0') from generate_series(1, 5000) g");
+    await sql.query("insert into delta_tags select g, 'n' from generate_series(2, 100) g");
+    await sql.query("analyze delta_items, delta_tags");
+    const text = "select i.id, i.title, t.name from delta_items i join delta_tags t on t.item = i.id order by i.id, t.name limit 3";
+    const live = await sql.watch(text, []);
+    // A change to the other table runs, so that the last run's cost is a kept plan's.
+    await same(live, text, [], () => sql.query("update delta_tags set name = name where item = 2"), rerun, "the other table's change");
+    // The first probe plans the probe, which a statement does once, so the second is the one measured.
+    await same(live, text, [], () => sql.query("update delta_items set title = title || 'x' where id = 1"), delta, "the first change is probed");
+    await same(live, text, [], () => sql.query("update delta_items set title = title || 'x' where id = 1"), delta, "the second is probed, and its cost measured");
+    const a = await server();
+    for (let i = 0; i < 15; i++) await same(live, text, [], () => sql.query("update delta_items set title = title || 'x' where id = 1"), rerun, `change ${i + 3} runs`);
+    const b = await server();
+    if (b.delta_revalidations === a.delta_revalidations) assert.equal(b.delta_breaks - a.delta_breaks, 15, "the breaker says so");
+    await same(live, text, [], () => sql.query("update delta_items set title = title || 'x' where id = 1"), delta, "the sixteenth is probed again");
+    await same(live, text, [], () => sql.query("update delta_items set title = title || 'x' where id = 1"), rerun, "and runs after it, the probe still costing more");
     await live.close();
   });
 

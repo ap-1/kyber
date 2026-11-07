@@ -78,7 +78,8 @@ struct DeltaPlan
 	bool	   *nullsfirst;
 	SortSupport order;			/* its comparators, made once, for a run's rows */
 	Expr	   *limit;			/* its LIMIT, planned: a constant or one of its parameters; NULL for none */
-	/* The probe, once planned, and the generic plan it was planned beside */
+	/* The probe, once planned, in a memory of its own, and the generic plan it was planned beside */
+	MemoryContext stmt_cxt;
 	PlannedStmt *stmt;
 	int			stmt_generation;
 	int			stmt_params;
@@ -91,7 +92,6 @@ struct DeltaEval
 	DeltaPlan  *plan;
 	ExprContext *econtext;
 	ExprState  *limit;
-	FmgrInfo	send[INDEX_MAX_KEYS];
 	SortSupport ssup;
 	ParamListInfo params;
 	FmgrInfo   *input;
@@ -788,11 +788,11 @@ kyber_probe_stmt(DeltaPlan *p, SPIPlanPtr plan, int nparams)
 		elog(ERROR, "kyber: the statement has no generic plan to probe beside");
 	if (p->stmt && p->stmt_generation == ps->gplan->generation && p->stmt_params == nparams)
 		return p->stmt;
-	if (p->stmt)
-	{
-		pfree(p->stmt);
-		p->stmt = NULL;
-	}
+	/* A plan replaced goes whole: a classification that outlives many invalidations holds one. */
+	if (p->stmt_cxt)
+		MemoryContextDelete(p->stmt_cxt);
+	p->stmt_cxt = NULL;
+	p->stmt = NULL;
 	(void) query_tree_walker(p->query, lock_rels_walker, NULL, QTW_EXAMINE_RTES_BEFORE);
 	scratch = AllocSetContextCreate(CurrentMemoryContext, "kyber probe plan", ALLOCSET_DEFAULT_SIZES);
 	old = MemoryContextSwitchTo(scratch);
@@ -803,7 +803,8 @@ kyber_probe_stmt(DeltaPlan *p, SPIPlanPtr plan, int nparams)
 	q->limitCount = NULL;
 	q->limitOption = LIMIT_OPTION_COUNT;
 	stmt = plan_probe(q, ps->query_string);
-	MemoryContextSwitchTo(p->cxt);
+	p->stmt_cxt = AllocSetContextCreate(p->cxt, "kyber probe", ALLOCSET_SMALL_SIZES);
+	MemoryContextSwitchTo(p->stmt_cxt);
 	p->stmt = copyObject(stmt);
 	p->stmt_generation = ps->gplan->generation;
 	p->stmt_params = nparams;
@@ -866,6 +867,25 @@ sort_copy(DeltaPlan *p, int col, Datum value)
 	return datumCopy(value, false, p->target_len[col]);
 }
 
+/* The key columns' send functions, found once per classification. */
+static void
+ready_keysend(DeltaPlan *p)
+{
+	int			k;
+
+	if (p->keysend_ready)
+		return;
+	for (k = 0; k < p->nkeys; k++)
+	{
+		Oid			fn;
+		bool		varlena;
+
+		getTypeBinaryOutputInfo(p->keytypes[k], &fn, &varlena);
+		fmgr_info_cxt(fn, &p->keysend[k], p->cxt);
+	}
+	p->keysend_ready = true;
+}
+
 static void
 append_key_value(StringInfo key, FmgrInfo *send, Datum value)
 {
@@ -879,6 +899,26 @@ append_key_value(StringInfo key, FmgrInfo *send, Datum value)
 	pfree(b);
 }
 
+/* A changed tuple's replica identity key, into `key`; false when the change does not hold it. */
+static bool
+change_key(DeltaPlan *p, StringInfo key, HeapTuple tuple)
+{
+	int			k;
+
+	ready_keysend(p);
+	resetStringInfo(key);
+	for (k = 0; k < p->nkeys; k++)
+	{
+		bool		isnull;
+		Datum		d = heap_getattr(tuple, p->keyatts[k], p->desc, &isnull);
+
+		if (isnull || (TupleDescAttr(p->desc, p->keyatts[k] - 1)->attlen == -1 && VARATT_IS_EXTERNAL(DatumGetPointer(d))))
+			return false;
+		append_key_value(key, &p->keysend[k], d);
+	}
+	return key->len < KYBER_KEY_SIZE;
+}
+
 /*
  * What one row of a run's or a probe's result needs on the path, read from the slot the receiver was handed: its key and its sort columns, in the current memory. False when a key cannot be made.
  */
@@ -888,18 +928,7 @@ kyber_delta_seed_row(DeltaPlan *p, TupleTableSlot *slot, char **key_out, Datum *
 	StringInfoData key;
 	int			k;
 
-	if (!p->keysend_ready)
-	{
-		for (k = 0; k < p->nkeys; k++)
-		{
-			Oid			fn;
-			bool		varlena;
-
-			getTypeBinaryOutputInfo(p->keytypes[k], &fn, &varlena);
-			fmgr_info_cxt(fn, &p->keysend[k], p->cxt);
-		}
-		p->keysend_ready = true;
-	}
+	ready_keysend(p);
 	initStringInfo(&key);
 	for (k = 0; k < p->nkeys; k++)
 	{
@@ -966,6 +995,45 @@ kyber_delta_copy_seed(DeltaPlan *p, int nrows, char **keys, Datum *sort, bool *s
 	*keyhash_out = h;
 	*sort_out = s;
 	*sortnull_out = n;
+}
+
+/* How many keys these changes name, old and new: what probing them would take. -1 when one cannot be made, which a probe could not make either. */
+int
+kyber_delta_count_keys(DeltaPlan *p, List *changes)
+{
+	List	   *seen = NIL;
+	StringInfoData key;
+	ListCell   *lc;
+	int			n = 0;
+
+	initStringInfo(&key);
+	foreach(lc, changes)
+	{
+		KyberChange *c = lfirst(lc);
+		HeapTuple	tuples[2] = {c->oldt, c->newt};
+		int			t;
+
+		for (t = 0; t < 2; t++)
+		{
+			if (tuples[t] == NULL)
+				continue;
+			if (!change_key(p, &key, tuples[t]))
+			{
+				n = -1;
+				break;
+			}
+			if (!list_member(seen, makeString(key.data)))
+			{
+				seen = lappend(seen, makeString(pstrdup(key.data)));
+				n++;
+			}
+		}
+		if (n < 0)
+			break;
+	}
+	list_free(seen);
+	pfree(key.data);
+	return n;
 }
 
 /* A shallow copy of a result's rows in the current memory, with room for `extra` more: what a merge works on. */
@@ -1054,14 +1122,6 @@ kyber_delta_eval_begin(DeltaPlan *p, int nptypes, Oid *ptypes)
 	ev->plan = p;
 	ev->econtext = CreateStandaloneExprContext();
 	ev->limit = p->limit ? ExecInitExpr(p->limit, NULL) : NULL;
-	for (i = 0; i < p->nkeys; i++)
-	{
-		Oid			send;
-		bool		varlena;
-
-		getTypeBinaryOutputInfo(p->keytypes[i], &send, &varlena);
-		fmgr_info(send, &ev->send[i]);
-	}
 	ev->ssup = palloc0(sizeof(SortSupportData) * p->nsort);
 	for (i = 0; i < p->nsort; i++)
 	{
@@ -1141,22 +1201,7 @@ window_size(DeltaEval *ev)
 static char *
 tuple_key(DeltaEval *ev, HeapTuple tuple)
 {
-	DeltaPlan  *p = ev->plan;
-	int			k;
-
-	resetStringInfo(ev->key);
-	for (k = 0; k < p->nkeys; k++)
-	{
-		bool		isnull;
-		Datum		d = heap_getattr(tuple, p->keyatts[k], p->desc, &isnull);
-
-		if (isnull || (TupleDescAttr(p->desc, p->keyatts[k] - 1)->attlen == -1 && VARATT_IS_EXTERNAL(DatumGetPointer(d))))
-			return NULL;
-		append_key_value(ev->key, &ev->send[k], d);
-	}
-	if (ev->key->len >= KYBER_KEY_SIZE)
-		return NULL;
-	return pstrdup(ev->key->data);
+	return change_key(ev->plan, ev->key, tuple) ? pstrdup(ev->key->data) : NULL;
 }
 
 static int
