@@ -8,7 +8,7 @@
 //   await db.transaction(async (tx) => { await tx.query(addTodo, { owner, title }); });
 //   await using live = await db.watch(listTodos, { owner }, { onAdded(e) {} });           // the same query, live
 //   await db.end();
-import { type As, as as identityAs, type Cancel, connect, control, endsTransaction, execute, executeRows, refuse, writes, type Field, type Link, type Naming, type PgHandle, type Typed } from "./client.ts";
+import { type As, as as identityAs, type Cancel, connect, control, endsTransaction, execute, executeRows, refuse, SESSION_RESET, writes, type Field, type Link, type Naming, type PgHandle, type Typed } from "./client.ts";
 import { LiveManager, type LiveQuery, sameColumns, staleColumns, type Statement, type WatchOptions } from "./live.ts";
 import { type Options, resolve } from "./options.ts";
 import { type PostgresQuery, type StandardQueryV1, standardQuery, type StandardTypedV1 } from "./standard.ts";
@@ -500,6 +500,8 @@ class Scope implements Queryable {
         throw e;
       }
       Tx.end(tx);
+      // What a statement in it set for the session, as the identity, is put back before it commits, and commits with it. In a failed transaction the reset fails as every statement does, and the COMMIT answers ROLLBACK, which undoes it all.
+      if (this.#as) await control(h, SESSION_RESET.join("; ")).catch(() => {});
       // A COMMIT of a failed transaction answers ROLLBACK: it did not commit.
       if ((await control(h, "commit")) === "ROLLBACK") throw new Error("The transaction did not commit: a statement in it failed");
       return value;
