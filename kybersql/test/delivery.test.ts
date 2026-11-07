@@ -112,6 +112,7 @@ describe("delivery in shared memory", { skip }, () => {
     await sleep(500);
     const reading: { channel: string; epoch: number; after: string; row: number }[] = [];
     const ids: string[] = [];
+    const made: { channel: string; epoch: number; after: string }[] = [];
     let touching = true;
     let toucher: Promise<void> | undefined;
     try {
@@ -124,6 +125,7 @@ describe("delivery in shared memory", { skip }, () => {
       for (let i = 0; i < 4; i++) reading.push(await make(String(7700000200n + BigInt(i)), 201 + i));
       const silent = await make("7700000210", 210);
       const late = await make("7700000211", 211);
+      made.push(late);
       // The reading ones keep calling, and acknowledge nothing.
       toucher = (async () => {
         while (touching) {
@@ -156,6 +158,10 @@ describe("delivery in shared memory", { skip }, () => {
       touching = false;
       await toucher?.catch(() => {});
       for (const id of ids) await sql.query("select kyber.unsubscribe($1)", [id]);
+      // What is queued stays until its client acknowledges it, or for a lease: each is read to its end and acknowledged, for the tests after this one.
+      for (const c of [...reading, ...made]) {
+        for (let rows = await next(c.channel, c.after, 1, c.epoch); rows.length > 0; rows = await next(c.channel, c.after, 1, c.epoch)) c.after = rows.at(-1)!.seq;
+      }
       await admin.query("alter system reset kyber.delivery_memory");
       await admin.query("select pg_reload_conf()");
       await sql.query("update things set body = body where id = 200");
