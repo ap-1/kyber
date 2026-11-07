@@ -2099,6 +2099,7 @@ budget_used(void)
 
 static Size plan_bytes(SPIPlanPtr plan);
 static bool off_the_path(LiveQuery *q);
+static void statement_leaves_path(LiveQuery *failed);
 
 /* A kept plan goes, and what the budget counted for it when it was made: a sweep frees every plan at once, and the reruns after it make each again. */
 static void
@@ -6233,9 +6234,40 @@ probation_turn(LiveQuery *q, MemoryContext run, Snapshot *snap, bool *wrote)
 			 errdetail("Statement: %s", q->query),
 			 errhint("A bug in kyber's delta path, or a change no commit reports; the run's result was delivered, and kyber.delta_path = off avoids the path altogether.")));
 	put_off_path(q);
-	/* Every query on its plan runs from its next turn: none has a classification to probe by. */
-	free_delta_plan(k->delta);
-	k->delta = NULL;
+	statement_leaves_path(q);
+}
+
+/*
+ * A probation failure says what it says of the statement, not of one kept plan: every other role, set of settings and of parameter types holds a kept plan of its own, classified alike and past its probation perhaps. Each leaves the path at once, with every query on it, and those queries run now, since what they hold may have been built by the same rules; the one that failed has just run.
+ */
+static void
+statement_leaves_path(LiveQuery *failed)
+{
+	HASH_SEQ_STATUS seq;
+	QueryEntry *e;
+
+	hash_seq_init(&seq, queries);
+	while ((e = hash_seq_search(&seq)) != NULL)
+	{
+		LiveQuery  *m = e->query;
+
+		if (m->kept == NULL || m->dead || strcmp(m->query, failed->query) != 0)
+			continue;
+		if (m->kept->delta)
+		{
+			free_delta_plan(m->kept->delta);
+			m->kept->delta = NULL;
+		}
+		if (m->delta == NULL)
+			continue;
+		delta_leave(m);
+		if (m != failed)
+		{
+			mark_dirty(m);
+			if (XLogRecPtrIsInvalid(m->pending))
+				m->pending = dctx->reader->EndRecPtr;
+		}
+	}
 }
 
 /*

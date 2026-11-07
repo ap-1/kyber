@@ -1181,6 +1181,55 @@ describe("the delta path", { skip }, () => {
     }
   });
 
+  test("a result built wrong on probation for one role takes the statement off the path for every role at once", { timeout: 60_000 }, async (t) => {
+    const [{ faults }] = (await sql.query<{ faults: string | null }>("select current_setting('kyber.delta_faults', true) as faults")) as [{ faults: string | null }];
+    if (faults === null) return t.skip("kyber was built without -DKYBER_FAULTS, which plants the wrong result this needs");
+    const restart = async () => {
+      await admin.query("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_delta' and backend_type = 'kyber worker'");
+      for (let i = 0; i < 100 && (await admin.query("select 1 from pg_replication_slots where database = 'kyber_test_delta' and active")).length > 0; i++) await sleep(50);
+    };
+    const tab = await table();
+    // The reader sees only rows with no title, so no probe of its finds a text value to build wrong; the member sees them all.
+    await sql.query(`update ${tab} set title = null where owner = 21 and id % 80 = 21`);
+    await sql.query(`alter table ${tab} enable row level security`);
+    await sql.query(`create policy titles on ${tab} using (title is null or current_user <> 'kyber_delta_reader')`);
+    await sql.query("grant usage on schema public to kyber_delta_reader, kyber_delta_member");
+    await sql.query(`grant select on ${tab} to kyber_delta_reader, kyber_delta_member`);
+    const text = `select id, title from ${tab} where owner = 21 order by id`;
+    const asReader = sql.as({ role: "kyber_delta_reader" });
+    const asMember = sql.as({ role: "kyber_delta_member" });
+    await admin.query("alter database kyber_test_delta set kyber.delta_faults = 1");
+    await admin.query("alter database kyber_test_delta set kyber.delta_probation = 2");
+    await restart();
+    try {
+      const b = await asReader.watch<{ id: number; title: string | null }>(text, []);
+      await b.sync();
+      // Two changes the reader sees, on rows with no title: its probation passes, and no fault is spent.
+      for (const id of [21, 101]) await costs(b, () => sql.query(`update ${tab} set title = null where id = ${id}`), rerun, `the reader's probation, ${id}`);
+      assert.deepEqual(b.data, await asReader.query(text));
+      const a = await asMember.watch<{ id: number; title: string | null }>(text, []);
+      await a.sync();
+      const before = await server();
+      // A change the member sees with its title: the member's probation finds the planted fault.
+      await sql.query(`update ${tab} set title = 'changed' where id = 61`);
+      await a.sync();
+      await b.sync();
+      let after = await server();
+      for (const deadline = Date.now() + 5000; after.delta_queries > 0 && Date.now() < deadline; await sleep(20)) after = await server();
+      assert.equal(after.probation_failures - before.probation_failures, 1, "the member's probation caught it");
+      assert.equal(after.delta_queries, 0, "and neither query is on the path, the reader's no more than the member's");
+      await costs(b, () => sql.query(`update ${tab} set title = null where id = 181`), { reruns: 2, deltas: 0 }, "a change both read runs for both");
+      await a.sync();
+      assert.deepEqual(b.data, await asReader.query(text));
+      assert.deepEqual(a.data, await asMember.query(text));
+      await Promise.all([a.close(), b.close()]);
+    } finally {
+      await admin.query("alter database kyber_test_delta reset kyber.delta_faults");
+      await admin.query("alter database kyber_test_delta set kyber.delta_probation = 0");
+      await restart();
+    }
+  });
+
   test("the scrub goes round again: a query checked once is checked again each period, with no change since", { timeout: 60_000 }, async () => {
     const restart = async () => {
       await admin.query("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_delta' and backend_type = 'kyber worker'");
