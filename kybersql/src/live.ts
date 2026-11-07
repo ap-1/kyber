@@ -623,7 +623,7 @@ export class LiveManager {
       if (current && reached) return;
       if (left <= 0) throw new LiveError(`The live query did not catch up within ${timeout} ms`);
       // The worker is asked every time, though it may have said it passed the target: it knows of a catalog change only from a queue of messages, sent after the commit it decoded.
-      if (current) reached = await server.wait(target, Math.min(left, 5000));
+      if (current) reached = await server.wait(target, Math.min(left, 5000), sub);
       else await this.#progress(Math.min(left, 50));
     }
   }
@@ -859,15 +859,17 @@ class Server {
    * pass, applying the results it returns. The listener may read the same rows; each is applied once.
    * Returns whether it passed.
    */
-  async wait(target: bigint, ms: number): Promise<boolean> {
+  async wait(target: bigint, ms: number, sub?: Subscription<any>): Promise<boolean> {
     const h = await this.#link.sql.reserve();
     try {
-      const r = await execute(h, this.#link.text, "select seq::text, sub::text, body from kyber.next($1, $2, $3, $4, $5::pg_lsn)", [
+      // Named, the subscription is answered for alone: a query of this client's that the worker put off holds back only its own.
+      const r = await execute(h, this.#link.text, "select seq::text, sub::text, body from kyber.next($1, $2, $3, $4, $5::pg_lsn, $6::int8)", [
         this.channel,
         this.#after,
         String(Math.max(1, Math.round(ms))),
         this.#epoch,
         formatLsn(target),
+        (sub && this.#ids.get(sub)) ?? null,
       ]);
       const rows = r.rows as [string, string, string][];
       await this.#apply(rows, h);

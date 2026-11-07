@@ -299,6 +299,14 @@ try_allocate(Size size)
 	return try_map(size);
 }
 
+/* Memory from the area that no body's budget counts, or invalid: a few kilobytes per database, kept for the server's life (worker.c's floors of subscriptions). */
+dsa_pointer
+kyber_delivery_allocate_fixed(Size size)
+{
+	kyber_delivery_attach();
+	return try_map(size);
+}
+
 static uint32
 bucket_of(const ChannelKey *key)
 {

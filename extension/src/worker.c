@@ -23,7 +23,7 @@
  *
  *   kyber.subscribe(channel, query, params, settings, as_role) -> (id, epoch)
  *   kyber.unsubscribe(id)
- *   kyber.next(channel, after, wait_ms, epoch, until_lsn) -> setof (seq, sub, body)
+ *   kyber.next(channel, after, wait_ms, epoch, until_lsn, for_sub) -> setof (seq, sub, body)
  *   kyber.server() -> text            whether the worker can run here, and its state: what it holds against kyber.max_worker_memory among it
  *
  * A body is JSON: the first result of a subscription and any result after its columns changed are
@@ -156,6 +156,18 @@
 
 #include "kyber.h"
 
+/* A subscription whose query the worker put off, and how far it has gotten: the floors in KyberDb.sub_floors, by id. */
+typedef struct SubFloor
+{
+	int64		sub;
+	int64		channel;
+	Oid			owner;
+	XLogRecPtr	floor;
+} SubFloor;
+
+/* The most of them a database's worker keeps: past it, a subscription not among them goes by its channel's floor. */
+#define MAX_SUB_FLOORS 512
+
 #define LEASE_SECONDS 60
 /* How often a clients' wakeups go out while a batch runs: bodies are readable as soon as they are queued. */
 #define WAKE_EVERY_MS 2
@@ -239,6 +251,9 @@ typedef struct KyberDb
 	XLogRecPtr	processed_free;	/* as far, but for the queries put off (their share, a lock), whose channels have floors */
 	uint64		floors_gen;		/* the generation of those floors (kyber_channel_set_floor) */
 	bool		floors_writing;	/* the worker is writing the next generation: none holds */
+	dsa_pointer sub_floors;		/* the subscriptions put off, and their floors, by id (SubFloor); kept from one worker to the next */
+	int32		nsub_floors;
+	bool		sub_floors_all;	/* every subscription put off is among them */
 	XLogRecPtr	sync_wanted;	/* the furthest position a client waits in kyber.next for */
 	uint64		sync_asked;		/* counts the clients that asked for a position */
 	uint64		sync_done;		/* the worker took in the queue of messages after this many asked, and reran what it said */
@@ -1069,6 +1084,8 @@ kyber_next(PG_FUNCTION_ARGS)
 	int32		wait_ms;
 	int64		epoch;
 	XLogRecPtr	until = PG_ARGISNULL(4) ? InvalidXLogRecPtr : PG_GETARG_LSN(4);
+	/* A driver that names the subscription it waits for is answered for that subscription alone. */
+	int64		for_sub = PG_NARGS() > 5 && !PG_ARGISNULL(5) ? PG_GETARG_INT64(5) : 0;
 	XLogRecPtr	processed = InvalidXLogRecPtr;
 	int64		last;
 	int			count = 0;
@@ -1087,6 +1104,9 @@ kyber_next(PG_FUNCTION_ARGS)
 	XLogRecPtr	processed_free = InvalidXLogRecPtr;
 	uint64		floors_gen = 0;
 	bool		floors_held = false;
+	dsa_pointer sub_floors = InvalidDsaPointer;
+	int32		nsub_floors = 0;
+	bool		sub_floors_all = false;
 
 	require_shared();
 	refuse_in_worker();
@@ -1155,6 +1175,9 @@ kyber_next(PG_FUNCTION_ARGS)
 			processed_free = db->sync_done >= asked ? db->processed_free : InvalidXLogRecPtr;
 			floors_gen = db->floors_gen;
 			floors_held = !db->floors_writing;
+			sub_floors = db->sub_floors;
+			nsub_floors = db->nsub_floors;
+			sub_floors_all = db->sub_floors_all;
 			if (processed < until && db->sync_wanted < until)
 				db->sync_wanted = until;
 			if (!caught_up)
@@ -1210,21 +1233,64 @@ kyber_next(PG_FUNCTION_ARGS)
 			return (Datum) 0;
 		}
 		/*
-		 * The worker has gotten past the position for every query but those it put off (their share, a lock): this channel has caught up unless one of its own is among them, which its floor says. The floors and the position are of one generation, read as the worker left them, not while it wrote the next.
+		 * The worker has gotten past the position for every query but those it put off (their share, a lock): a subscription named has caught up unless it is among them, which its own floor says, and a channel unless one of its own is, which its floor says. The floors and the position are of one generation, read as the worker left them, not while it wrote the next. A subscription not among them, while the worker keeps every one put off, was not put off.
 		 */
 		if (!caught_up && floors_held && !XLogRecPtrIsInvalid(until) && processed_free >= until)
 		{
 			XLogRecPtr	floor;
 			bool		has = kyber_channel_floor(c, floors_gen, &floor);
+			SubFloor	mine = {0, 0, InvalidOid, InvalidXLogRecPtr};
+			bool		found = false;
 			bool		same;
 
+			/* Its subscription's own floor, when the worker keeps every one put off: one not among them was not put off. */
+			if (for_sub != 0 && DsaPointerIsValid(sub_floors))
+			{
+				SubFloor   *floors = kyber_delivery_address(sub_floors);
+				int			lo = 0,
+							hi = Min(nsub_floors, MAX_SUB_FLOORS) - 1;
+
+				while (lo <= hi)
+				{
+					int			mid = (lo + hi) / 2;
+					SubFloor	f = floors[mid];
+
+					if (f.sub == for_sub)
+					{
+						mine = f;
+						found = true;
+						break;
+					}
+					if (f.sub < for_sub)
+						lo = mid + 1;
+					else
+						hi = mid - 1;
+				}
+			}
+			/* What was read is of the generation read before it only if the worker began no other meanwhile. */
+			pg_memory_barrier();
 			SpinLockAcquire(&shared->mutex);
 			same = db->floors_gen == floors_gen && !db->floors_writing && db->dboid == MyDatabaseId;
 			SpinLockRelease(&shared->mutex);
-			if (same && (!has || floor >= until))
+			if (same)
 			{
-				caught_up = true;
-				processed = has ? Min(processed_free, floor) : processed_free;
+				bool		own = for_sub != 0 && sub_floors_all && (!found || (mine.channel == channel && mine.owner == role));
+
+				if (own && found && mine.floor >= until)
+				{
+					caught_up = true;
+					processed = Min(processed_free, mine.floor);
+				}
+				else if (own && !found)
+				{
+					caught_up = true;
+					processed = processed_free;
+				}
+				else if (!own && (!has || floor >= until))
+				{
+					caught_up = true;
+					processed = has ? Min(processed_free, floor) : processed_free;
+				}
 			}
 		}
 		/* A client waits for a position: the worker looks at the WAL now rather than at its next tick. */
@@ -6636,6 +6702,27 @@ owes_no_one(LiveQuery *q)
 	return true;
 }
 
+/* A query put off for longer than this holds back only its own channels and subscriptions (publish_progress): a shorter wait is no longer than a batch's. */
+#define PUT_OFF_MS 50
+
+static int
+compare_sub_floor(const void *a, const void *b)
+{
+	int64		x = ((const SubFloor *) a)->sub;
+	int64		y = ((const SubFloor *) b)->sub;
+
+	return x < y ? -1 : x > y;
+}
+
+/* How far a dirty query has gotten: to its earliest commit not shown. */
+static XLogRecPtr
+query_upto(LiveQuery *q)
+{
+	if (XLogRecPtrIsInvalid(q->pending))
+		return InvalidXLogRecPtr;
+	return q->pending - 1;
+}
+
 /*
  * How many clients that asked for a position the worker has answered: it took in the queue after they
  * asked, and every query a sweep put on the queue by then has run. The queue is first in, first out.
@@ -6670,9 +6757,6 @@ sync_answered(void)
 	}
 	return Max(answered, sync_read);
 }
-
-/* A query put off for longer than this holds back only its own channels (publish_progress): a shorter wait is no longer than a batch's. */
-#define PUT_OFF_MS 50
 
 /* What the floors published last were made of, exactly: each query put off, where it had gotten, and its subscriptions. */
 static StringInfo floors_made_of = NULL;
@@ -6716,7 +6800,7 @@ publish_progress(XLogRecPtr decoded)
 		 * A query dirty with no commit pending has a subscription that has no result yet: until it
 		 * runs, the worker has gotten no further for anyone.
 		 */
-		upto = XLogRecPtrIsInvalid(q->pending) ? InvalidXLogRecPtr : q->pending - 1;
+		upto = query_upto(q);
 		processed = Min(processed, upto);
 		/* Put off for a while, by its share or a lock: it holds back its own channels, not every channel's. */
 		if (q->not_before > put_off_after)
@@ -6739,21 +6823,46 @@ publish_progress(XLogRecPtr decoded)
 	if (made_of.len != floors_made_of->len || memcmp(made_of.data, floors_made_of->data, made_of.len) != 0)
 	{
 		uint64		gen = pg_atomic_fetch_add_u64(&shared->next_id, 1);
+		int			n = 0;
+		SubFloor   *floors = NULL;
+		bool		all;
 
+		foreach(lc, put_off)
+			n += list_length(((LiveQuery *) lfirst(lc))->members);
+		/* Kept for the server's life, from the first time this database's worker puts a query off. */
+		if (n > 0 && !DsaPointerIsValid(my_db->sub_floors))
+			my_db->sub_floors = kyber_delivery_allocate_fixed(sizeof(SubFloor) * MAX_SUB_FLOORS);
+		all = n <= MAX_SUB_FLOORS && (n == 0 || DsaPointerIsValid(my_db->sub_floors));
 		SpinLockAcquire(&shared->mutex);
 		my_db->floors_writing = true;
 		SpinLockRelease(&shared->mutex);
+		/* No client reads what follows as a generation until the flag is seen, and it is seen first. */
+		pg_memory_barrier();
+		if (all && n > 0)
+			floors = kyber_delivery_address(my_db->sub_floors);
+		n = 0;
 		foreach(lc, put_off)
 		{
 			LiveQuery  *q = lfirst(lc);
-			XLogRecPtr	upto = XLogRecPtrIsInvalid(q->pending) ? InvalidXLogRecPtr : q->pending - 1;
+			XLogRecPtr	upto = query_upto(q);
 			ListCell   *mc;
 
 			foreach(mc, q->members)
-				kyber_channel_set_floor(((Sub *) lfirst(mc))->channel, ((Sub *) lfirst(mc))->owner, gen, upto);
+			{
+				Sub		   *s = lfirst(mc);
+
+				kyber_channel_set_floor(s->channel, s->owner, gen, upto);
+				if (floors)
+					floors[n++] = (SubFloor) {s->id, s->channel, s->owner, upto};
+			}
 		}
+		if (floors)
+			qsort(floors, n, sizeof(SubFloor), compare_sub_floor);
+		pg_memory_barrier();
 		SpinLockAcquire(&shared->mutex);
 		my_db->processed_free = processed_free;
+		my_db->nsub_floors = floors ? n : 0;
+		my_db->sub_floors_all = all;
 		my_db->floors_gen = gen;
 		my_db->floors_writing = false;
 		SpinLockRelease(&shared->mutex);

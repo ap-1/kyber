@@ -17,9 +17,9 @@ COMMENT ON FUNCTION kyber.subscribe(bigint, text, text[], text[], regrole) IS 'M
 CREATE FUNCTION kyber.unsubscribe(id bigint) RETURNS void
   AS 'MODULE_PATHNAME', 'kyber_unsubscribe' LANGUAGE C VOLATILE STRICT;
 
-CREATE FUNCTION kyber.next(channel bigint, after bigint, wait_ms integer, epoch bigint, until_lsn pg_lsn DEFAULT NULL, OUT seq bigint, OUT sub bigint, OUT body text) RETURNS SETOF record
+CREATE FUNCTION kyber.next(channel bigint, after bigint, wait_ms integer, epoch bigint, until_lsn pg_lsn DEFAULT NULL, for_sub bigint DEFAULT NULL, OUT seq bigint, OUT sub bigint, OUT body text) RETURNS SETOF record
   AS 'MODULE_PATHNAME', 'kyber_next' LANGUAGE C VOLATILE;
-COMMENT ON FUNCTION kyber.next(bigint, bigint, integer, bigint, pg_lsn) IS 'The results of this channel''s live queries after seq, waiting up to wait_ms for one, or until the worker has written every result of every commit before until_lsn; acknowledges everything up to after';
+COMMENT ON FUNCTION kyber.next(bigint, bigint, integer, bigint, pg_lsn, bigint) IS 'The results of this channel''s live queries after seq, waiting up to wait_ms for one, or until the worker has written every result of every commit before until_lsn, of every live query on the channel or, given for_sub, of that subscription''s; acknowledges everything up to after';
 
 CREATE FUNCTION kyber.position() RETURNS pg_lsn
   AS 'MODULE_PATHNAME', 'kyber_position' LANGUAGE C VOLATILE;
