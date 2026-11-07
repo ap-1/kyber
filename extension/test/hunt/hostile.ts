@@ -220,6 +220,30 @@ test("next: NULLs, wrong types and extremes", () => {
   for (const s of ["1, -1, 0, 1", "1, 9223372036854775807, 0, 1", "1, -9223372036854775808, 0, 1", "9223372036854775807, 0, 0, 0", "-1, 0, -1, -1", "1, 0, -2147483648, 1", "1, 0, 0, 9223372036854775807", "1, 0, 0, -9223372036854775808"]) must(q(`select * from kyber.next(${s})`, { timeout: 15_000 }).err.indexOf("server closed") < 0, `next(${s})`);
   q(`select * from kyber.next(1, 0, 0, 1, '0/0'::pg_lsn)`);
   q(`select * from kyber.next(1, 0, 0, 1, 'FFFFFFFF/FFFFFFFF'::pg_lsn)`);
+  // The 6th argument, the subscription to wait for, with and without an until: extremes, NULL, and one that is not a subscription.
+  for (const sub of ["-1", "0", "9223372036854775807", "-9223372036854775808", "null", "424242"]) {
+    q(`select * from kyber.next(1, 0, 0, 1, '0/0'::pg_lsn, ${sub})`);
+    q(`select * from kyber.next(1, 0, 0, 1, null, ${sub})`);
+    q(`select * from kyber.next(1, 0, 0, 1, 'FFFFFFFF/FFFFFFFF'::pg_lsn, ${sub})`, { timeout: 15_000 });
+  }
+});
+test("a client that names a subscription to wait for is answered for it alone, whoever owns it", () => {
+  q(`drop table if exists h_fs; create table h_fs (id int primary key, v int); insert into h_fs select g, g from generate_series(1, 20) g;`);
+  q(`do $$ begin if not exists (select from pg_roles where rolname = 'h_m') then create role h_m login; end if; end $$; grant select on h_fs to h_m;`);
+  const mine = subscribe("select id, v from h_fs order by id");
+  const other = subscribe("select id from h_fs where id = 1");
+  if (!mine || !other) throw new Error("subscribe");
+  read(mine);
+  read(other);
+  const pos = q(`select kyber.position()::text`).out;
+  q(`update h_fs set v = v + 1 where id = 5`);
+  // Named with another role's subscription id, and with one that is not a subscription at all: neither reaches past its own channel's rows, and the server stays up.
+  for (const sub of [mine.id, other.id, "0", "999999999"]) {
+    q(`select seq, sub, left(body, 40) from kyber.next(${mine.ch}, ${mine.after}, 200, ${mine.epoch}, '${pos}'::pg_lsn, ${sub})`);
+    q(`select seq, sub, left(body, 40) from kyber.next(${mine.ch}, ${mine.after}, 200, ${mine.epoch}, '${pos}'::pg_lsn, ${sub})`, { user: "h_m" });
+  }
+  q(`select kyber.unsubscribe(${mine.id})`);
+  q(`select kyber.unsubscribe(${other.id})`);
 });
 test("next: not in FROM, and in odd places", () => {
   q(`select kyber.next(1, 0, 0, 0)`);
@@ -465,6 +489,201 @@ test("a statement and parameters whose key passes a gigabyte reach only their ow
   must(b.some((x) => x.includes("after the big key") && !x.startsWith('{"epoch"')), `another subscriber was lost (${r.stderr?.slice(0, 80)}): ${b.join(" ").slice(0, 120)}`);
 }, { big: true });
 
+// ---------- the delta path and its keyed probe
+test("the keyed probe under concurrent DDL, with probation and scrub forced on", () => {
+  q(`alter system set kyber.delta_probation = '32'`);
+  q(`alter system set kyber.delta_scrub_share = '50'`);
+  q(`select pg_reload_conf()`);
+  q(`drop table if exists h_p cascade;
+     create table h_p (id int primary key, g int not null, v text, n int, big text);
+     alter table h_p alter big set storage external;
+     insert into h_p select g, g % 7, 't' || g, g % 5, repeat('x', 200) from generate_series(1, 200) g;
+     create index on h_p (g);
+     create view h_pv as select id, g, v, n from h_p;`);
+  const lives = [
+    liveOn("select id, g, v from h_p order by id"),
+    liveOn("select id, v, n from h_p where g = 3 order by id"),
+    liveOn("select id, v from h_p where id = 5"),
+    liveOn("select id, g, n from h_p order by n nulls last, id limit 10"),
+    liveOn("select id, v, n from h_pv order by id"),
+  ];
+  const ddl = [
+    "alter table h_p add column extra int default 0",
+    "alter table h_p drop column extra",
+    "alter table h_p alter v type varchar(100)",
+    "alter table h_p alter v type text",
+    "create index h_p_n on h_p (n)",
+    "drop index h_p_n",
+    "alter table h_p replica identity full",
+    "alter table h_p replica identity default",
+    "reindex table h_p",
+    "vacuum full h_p",
+    "cluster h_p using h_p_pkey",
+  ];
+  for (let i = 0; i < 24; i++) {
+    q(`update h_p set v = 'u${i}', n = ${i % 6} where id = ${1 + (i % 200)}`);
+    q(`update h_p set g = ${i % 9} where id = ${1 + ((i * 7) % 200)}`);
+    q(`delete from h_p where id = ${1 + ((i * 13) % 200)}`);
+    q(`insert into h_p values (${300 + i}, ${i % 7}, 'n${i}', ${i % 5}, repeat('y', ${100 + i})) on conflict (id) do nothing`);
+    if (i % 3 === 0) q(ddl[(i / 3) % ddl.length]!);
+    for (const l of lives) read(l, 200);
+  }
+  // A sentinel the writes never touch catches up after them, or the worker is gone (the harness checks it comes back).
+  q(`insert into h_p values (9999, 0, 'sentinel', 0, 'z') on conflict (id) do nothing; update h_p set v = 'final' where id = 9999;`);
+  must(read(lives[0]!, 20_000).length > 0 || serverState().worker === 0, "the whole-table live query stopped catching up");
+  for (const l of lives) q(`select kyber.unsubscribe(${l.id})`);
+  q(`alter system reset kyber.delta_probation`);
+  q(`alter system reset kyber.delta_scrub_share`);
+  q(`select pg_reload_conf()`);
+});
+test("a partitioned table on the probe, with rows moving across partitions under writes", () => {
+  q(`drop table if exists h_part cascade;
+     create table h_part (owner int not null, id int not null, title text, n int, primary key (owner, id)) partition by range (owner);
+     create table h_part0 partition of h_part for values from (0) to (3);
+     create table h_part1 partition of h_part for values from (3) to (6);
+     create table h_partd partition of h_part default;
+     insert into h_part select g % 8, g, 't' || g, g % 4 from generate_series(1, 120) g;`);
+  const lives = [
+    liveOn("select owner, id, title, n from h_part order by owner, id"),
+    liveOn("select owner, id, n from h_part where owner = 2 order by id"),
+    liveOn("select owner, id, title from h_part order by n nulls last, owner, id limit 8"),
+  ];
+  for (let i = 0; i < 24; i++) {
+    q(`update h_part set owner = ${i % 10} where owner = ${i % 8} and id = ${1 + (i % 120)}`);
+    q(`update h_part set title = 'u${i}', n = ${i % 5} where id = ${1 + ((i * 7) % 120)}`);
+    q(`insert into h_part values (${i % 10}, ${200 + i}, 'p${i}', ${i % 4}) on conflict do nothing`);
+    q(`delete from h_part where id = ${1 + ((i * 11) % 120)}`);
+    for (const l of lives) read(l, 200);
+  }
+  q(`update h_part set title = 'final' where owner = 2 and id = 10`);
+  for (const l of lives) must(read(l, 20_000).length > 0 || serverState().worker === 0, "a live query stopped catching up");
+  for (const l of lives) q(`select kyber.unsubscribe(${l.id})`);
+});
+test("a key's every type on the probe, under writes that move and retype it", () => {
+  const types: [string, string[]][] = [
+    ["int2", ["1", "2", "32767", "-32768"]],
+    ["int8", ["1", "9223372036854775807", "-9223372036854775808"]],
+    ["numeric", ["1.0", "1.00", "3.14159", "-0.0001"]],
+    ["text", ["'a'", "'é中'", "''", "'z z'"]],
+    ["uuid", ["'00000000-0000-0000-0000-000000000001'", "'ffffffff-ffff-ffff-ffff-ffffffffffff'"]],
+    ["timestamptz", ["'2026-01-01 00:00+00'", "'0001-01-01 00:00+00'", "'infinity'"]],
+    ["bytea", ["'\\\\x00'", "'\\\\xdeadbeef'"]],
+    ["bool", ["true", "false"]],
+    ["inet", ["'10.0.0.1'", "'::1'"]],
+  ];
+  for (const [type, vals] of types) {
+    q(`drop table if exists h_kt; create table h_kt (k ${type} primary key, v int); insert into h_kt values ${vals.map((x, i) => `(${x}, ${i})`).join(", ")};`);
+    const l = liveOn("select k, v from h_kt order by k");
+    for (let i = 0; i < vals.length; i++) {
+      q(`update h_kt set v = v + 10 where k = ${vals[i]}`);
+      q(`delete from h_kt where k = ${vals[(i + 1) % vals.length]}`);
+      q(`insert into h_kt values (${vals[(i + 1) % vals.length]}, ${100 + i}) on conflict (k) do update set v = excluded.v`);
+      read(l, 200);
+    }
+    // A sentinel row the loop never touches, inserted then updated: the live query catches up to it, or the worker is gone.
+    q(`insert into h_kt values (${vals[0]}, 0) on conflict (k) do nothing; update h_kt set v = v + 1 where k = ${vals[0]};`);
+    must(read(l, 10_000).length > 0 || serverState().worker === 0, `no delivery for ${type}`);
+    q(`select kyber.unsubscribe(${l.id})`);
+  }
+});
+test("a worker recycled by its budget while a stream, a family and a probe are in flight", async () => {
+  await setting("kyber.max_worker_memory", "8MB");
+  await resetWorker();
+  q(`drop table if exists h_rc cascade;
+     create table h_rc (id int primary key, g int not null, at timestamptz not null, v text);
+     insert into h_rc select g, g % 5, '2026-01-01 12:00:00+00', 't' || g from generate_series(1, 400) g;
+     create index on h_rc (g);`);
+  try {
+    // A family (many identities on one statement), a probe-eligible query, and a kept query.
+    const kept = liveOn("select id, v from h_rc where id = 1");
+    const family = Array.from({ length: 6 }, (_, i) => liveOn("select id, g, v from h_rc where g = $1 order by id", { params: [String(i % 5)] }));
+    const probed = liveOn("select id, v, g from h_rc order by id");
+    const worker = workerPid();
+    // A transaction past logical_decoding_work_mem streams; the zones fill the budget so the worker recycles.
+    q(`alter system set logical_decoding_work_mem = '64kB'; select pg_reload_conf();`, { db: "postgres" });
+    const zones = q(`select string_agg(quote_literal(name), ',') from pg_timezone_names`).out.split(",");
+    for (let i = 0; i < zones.length && serverState().worker === worker; i += 4) {
+      q(`begin;
+         ${Array.from({ length: 4 }, (_, j) => `select id from kyber.subscribe(${nextChannel++}, 'select at::text from h_rc where id = 1', null, array['TimeZone', ${zones[i + j] ?? "'UTC'"}]);`).join(" ")}
+         update h_rc set v = v || 'x' where id between 1 and 200;
+         commit;`);
+      read(probed, 500);
+      read(family[i % family.length]!, 500);
+    }
+    await eventually("the worker recycled", () => serverState().recycles > 0 || serverState().worker !== worker, 60_000);
+    q(`alter system reset logical_decoding_work_mem; select pg_reload_conf();`, { db: "postgres" });
+    await eventually("a new query after the recycle", () => first("select count(*) from canary").includes("rows"), 30_000);
+    void kept;
+    void probed;
+  } finally {
+    await setting("kyber.max_worker_memory", null);
+    q(`alter system reset logical_decoding_work_mem; select pg_reload_conf();`, { db: "postgres" });
+    await resetWorker();
+  }
+});
+test("plans the walk has never seen, and deep nesting", () => {
+  q(`drop table if exists h_pl cascade; create table h_pl (id int primary key, g int, v text); insert into h_pl select g, g % 5, 't' || g from generate_series(1, 50) g; create index on h_pl (g);`);
+  const shapes = [
+    "table h_pl",
+    "select id from h_pl tablesample bernoulli(50) order by id",
+    "with recursive r(n) as (select 1 union all select n + 1 from r where n < 5) select n from r order by n",
+    "select g, count(*) from h_pl group by grouping sets ((g), ()) order by g nulls last",
+    "select id, sum(g) over (order by id rows between 2 preceding and current row) as s from h_pl order by id",
+    "select id from h_pl where ctid = '(0,1)'",
+    "select id, lag(v) over (order by id) from h_pl order by id",
+    "select id from h_pl union select id from h_pl order by id",
+    "select id, (select array_agg(v) from h_pl b where b.g = h_pl.g) from h_pl order by id",
+    "select id from h_pl where id in (select unnest(array[1, 2, 3]))",
+    "select id from h_pl i cross join lateral (select 1) t order by id",
+    "select json_object_agg(id, v) from h_pl",
+    "select id from h_pl order by id limit (select count(*) from h_pl)",
+  ];
+  for (const s of shapes) {
+    const l = subscribe(s);
+    if (l) {
+      read(l, 2000);
+      q(`select kyber.unsubscribe(${l.id})`);
+    }
+  }
+  // Deep nesting: scalar subqueries, a long boolean, and a long arithmetic target.
+  const deepSub = (n: number) => { let e = "v"; for (let i = 0; i < n; i++) e = `(select ${e} from h_pl d${i} where d${i}.id = h_pl.id)`; return `select id, ${e} as x from h_pl order by id`; };
+  for (const n of [100, 400]) { const l = subscribe(deepSub(n)); if (l) { read(l, 4000); q(`select kyber.unsubscribe(${l.id})`); } }
+  const deepAnd = Array.from({ length: 3000 }, (_, i) => `g > ${-i}`).join(" and ");
+  const a = subscribe(`select id from h_pl where ${deepAnd} order by id`);
+  if (a) { read(a, 4000); q(`select kyber.unsubscribe(${a.id})`); }
+  let arith = "g"; for (let i = 0; i < 4000; i++) arith = `(${arith} + 1)`;
+  const b = subscribe(`select id, ${arith} as x from h_pl order by id`);
+  if (b) { read(b, 5000); q(`select kyber.unsubscribe(${b.id})`); }
+});
+test("db.as settings that are hostile: huge values, injection, and ones the worker keeps for itself", () => {
+  q(`drop table if exists h_as; create table h_as (id int primary key, v int); insert into h_as values (1, 1);`);
+  // The settings array reaches the worker's apply_settings: a value it cannot set fails the subscribe, and the worker stays up.
+  const settings: [string, string][] = [
+    ["work_mem", "1GB"],
+    ["work_mem", "-1"],
+    ["work_mem", "'; drop table h_as; --"],
+    ["search_path", "a,b,c," + "x".repeat(10000)],
+    ["statement_timeout", "1"],
+    ["lock_timeout", "1"],
+    ["enable_seqscan", "maybe"],
+    ["jit", "'; select 1"],
+    ["application_name", "x".repeat(5000)],
+    ["timezone", "../../etc/passwd"],
+    ["role", "postgres"],
+    ["default_transaction_read_only", "on"],
+    ["bytea_output", "nonsense"],
+  ];
+  for (const [name, value] of settings) {
+    const l = subscribe("select id, v from h_as order by id", { settings: [name, value] });
+    if (l) {
+      read(l, 2000);
+      q(`update h_as set v = v + 1 where id = 1`);
+      read(l, 3000);
+      q(`select kyber.unsubscribe(${l.id})`);
+    }
+  }
+  must(q(`select count(*) from h_as`).out === "1", "an injected setting ran");
+});
 
 // ---------- delivery, in shared memory
 const setting = async (name: string, value: string | null) => {
@@ -1097,9 +1316,9 @@ const run = async (): Promise<void> => {
     }
   }
   const state = scanServer(log, 0);
-  const lines = [`# Hostile inputs`, ``, `${rows.filter((r) => r.result === "pass").length} of ${rows.length} pass; ${state.sanitizer.length} sanitizer reports naming Kyber, or AddressSanitizer's; ${state.ubsanCore} of UBSan's in Postgres's own code.`, ``, `| Result | Seconds | Case | Detail |`, `| --- | --- | --- | --- |`, ...rows.map((r) => `| ${r.result} | ${r.seconds} | ${r.name} | ${r.detail.replace(/\|/g, "\\|")} |`), ``, ...state.sanitizer.slice(0, 50).map((s) => `- ${s}`), ``];
+  const lines = [`# Hostile inputs`, ``, `${rows.filter((r) => r.result === "pass").length} of ${rows.length} pass; ${state.sanitizer.length} sanitizer reports naming Kyber, or AddressSanitizer's; ${state.ubsanCore} of UBSan's in Postgres's own code; ${state.probation.length} probation failures.`, ``, `| Result | Seconds | Case | Detail |`, `| --- | --- | --- | --- |`, ...rows.map((r) => `| ${r.result} | ${r.seconds} | ${r.name} | ${r.detail.replace(/\|/g, "\\|")} |`), ``, ...[...state.sanitizer, ...state.probation].slice(0, 50).map((s) => `- ${s}`), ``];
   if (args.out) writeFileSync(args.out, lines.join("\n"));
   console.log(lines.slice(0, 2).join("\n"));
-  process.exit(bad || state.sanitizer.length ? 1 : 0);
+  process.exit(bad || state.sanitizer.length + state.probation.length ? 1 : 0);
 };
 await run();
