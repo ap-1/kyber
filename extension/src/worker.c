@@ -6735,44 +6735,127 @@ outside_bytes(Size *plans)
 /* outside_bytes() once the worker first ran a batch. */
 static Size outside_base = 0;
 
+/* With no budget, what Postgres's caches may grow by before the worker ends; and where malloc's memory outside any context is read, past what it may be. */
+#define RECYCLE_NO_LIMIT ((Size) 1024 * 1024 * 1024)
+#define RECYCLE_ANON_FLOOR ((Size) 256 * 1024 * 1024)
+
+/* Linux says what anonymous memory a process has resident. A sanitizer's shadow memory and quarantine are anonymous too, and would read as lost. */
+#ifdef __linux__
+#define KYBER_READS_ANON
+#endif
+#ifdef __SANITIZE_ADDRESS__
+#undef KYBER_READS_ANON
+#endif
+#ifdef __has_feature
+#if __has_feature(address_sanitizer)
+#undef KYBER_READS_ANON
+#endif
+#endif
+
+#ifdef KYBER_READS_ANON
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
+
+/* The anonymous memory this process has resident; 0 where the kernel does not say. */
+static Size
+anonymous_bytes(void)
+{
+	FILE	   *f = AllocateFile("/proc/self/status", "r");
+	char		line[128];
+	unsigned long kb = 0;
+
+	if (f == NULL)
+		return 0;
+	while (fgets(line, sizeof(line), f) != NULL)
+		if (sscanf(line, "RssAnon: %lu", &kb) == 1)
+			break;
+	FreeFile(f);
+	return (Size) kb * 1024;
+}
+#endif
 
 /*
- * Postgres keeps some of what a rerun makes for the life of the process, whatever the live query: every time zone a subscriber's TimeZone names, every custom setting's name, every compiled function that is dropped, every anonymous row type. The budget counts it, as it must, and nothing gives it back, so a worker past its budget by what no live query holds would refuse every new one until it restarted, and nothing restarts it while it has subscriptions. So it ends, as a pooler retires an old connection, between batches and once its clients have read what it queued: the budget full, more than half of it held outside the live queries and grown by a quarter of it since the worker first ran them, so that what a successor would hold again (catalog caches for the tables they read) is not taken for it, and at most once in RECYCLE_EVERY_MS for the database. Its clients see the new epoch and subscribe again, as after any restart, each result delivered whole.
+ * Postgres keeps some of what a rerun makes for the life of the process, whatever the live query: every time zone a subscriber's TimeZone names, every custom setting's name, every compiled function that is dropped, every anonymous row type. The budget counts it, as it must, and nothing gives it back, so a worker past its budget by what no live query holds would refuse every new one until it restarted, and nothing restarts it while it has subscriptions. So it ends, as a pooler retires an old connection, between batches and once its clients have read what it queued: the budget full, more than half of it held outside the live queries and grown by a quarter of it since the worker first ran them, so that what a successor would hold again (catalog caches for the tables they read) is not taken for it; with no budget, grown by a gigabyte; or, on Linux, malloc's memory outside every context past the larger of the budget and 256 MB, which no walk of the contexts sees. At most once in RECYCLE_EVERY_MS for the database. Its clients see the new epoch and subscribe again, as after any restart, each result delivered whole.
  */
 static void
 recycle_if_due(void)
 {
+#ifdef KYBER_READS_ANON
+	static TimestampTz checked = 0;
+#endif
+	static TimestampTz refused = 0;
 	Size		limit = budget_limit();
-	Size		plans;
-	Size		outside;
+	Size		plans = 0;
+	Size		outside = 0;
+	Size		unaccounted = 0;
 	TimestampTz now = GetCurrentTimestamp();
 	TimestampTz last;
 	TimestampTz until;
 
-	if (limit == 0)
-		return;
 	/* What a worker holds outside its queries once it has run some, which a successor would hold too: catalog caches for the tables they read. */
 	if (outside_base == 0 && batch_number > 0)
 		outside_base = Max(outside_bytes(&plans), 1);
 	/* A worker that has run nothing holds nothing a successor would not. */
-	if (outside_base == 0 || budget_used() < limit)
+	if (outside_base == 0)
 		return;
 	SpinLockAcquire(&shared->mutex);
 	last = my_db->recycled_at;
 	SpinLockRelease(&shared->mutex);
 	if (last != 0 && !TimestampDifferenceExceeds(last, now, RECYCLE_EVERY_MS))
 		return;
-	budget_walk();
-	outside = outside_bytes(&plans);
-	if (budget_used() < limit || outside <= limit / 2 || outside < outside_base + limit / 4)
+	/* Postgres's caches: past half a full budget and a quarter of it grown, or with no budget, a gigabyte grown. */
+	/* As soon as the budget is full, before the requests it would refuse; once it was found not to be due, a look a second. */
+	if ((limit > 0 ? budget_used() >= limit : rest >= RECYCLE_NO_LIMIT) && TimestampDifferenceExceeds(refused, now, 1000))
+	{
+		budget_walk();
+		outside = outside_bytes(&plans);
+		if (limit > 0 ? (budget_used() < limit || outside <= limit / 2 || outside < outside_base + limit / 4) : outside < outside_base + RECYCLE_NO_LIMIT)
+		{
+			outside = 0;
+			refused = now;
+		}
+	}
+#ifdef KYBER_READS_ANON
+	/* Memory that no context holds, which no walk sees: malloc's, past every context and the larger of the budget and 256 MB, once malloc has given back what it can. Read once a second. */
+	if (outside == 0 && TimestampDifferenceExceeds(checked, now, 1000))
+	{
+		checked = now;
+		Size		contexts = rest + held + decoding;
+		Size		line = limit > 0 ? Max(limit, RECYCLE_ANON_FLOOR) : RECYCLE_NO_LIMIT;
+		Size		anon = anonymous_bytes();
+
+		if (anon > contexts + line)
+		{
+#ifdef __GLIBC__
+			malloc_trim(0);
+			anon = anonymous_bytes();
+#endif
+			if (anon > contexts + line)
+				unaccounted = anon - contexts;
+		}
+	}
+#endif
+	if (outside == 0 && unaccounted == 0)
 		return;
-	ereport(WARNING,
-			(errmsg("kyber's worker ends to give back memory Postgres keeps for a process's life: %zu kB of the %d kB kyber.max_worker_memory allows is held outside its live queries, which hold %zu kB", outside / 1024, kyber_max_worker_memory, (held + plans) / 1024),
-			 errdetail("Time zones, custom settings' names and compiled functions a rerun used are kept for good. Its clients subscribe again, each result delivered whole; another worker ends this way no sooner than %d minutes from now.", RECYCLE_EVERY_MS / 60000)));
+	if (outside > 0)
+		ereport(WARNING,
+				(errmsg("kyber's worker ends to give back memory Postgres keeps for a process's life: %zu kB of the %d kB kyber.max_worker_memory allows is held outside its live queries, which hold %zu kB", outside / 1024, kyber_max_worker_memory, (held + plans) / 1024),
+				 errdetail("Time zones, custom settings' names and compiled functions a rerun used are kept for good. Its clients subscribe again, each result delivered whole; another worker ends this way no sooner than %d minutes from now.", RECYCLE_EVERY_MS / 60000)));
+	else
+		ereport(WARNING,
+				(errmsg("kyber's worker ends: it holds %zu kB outside any memory context, past the %zu kB its contexts hold", unaccounted / 1024, (rest + held + decoding) / 1024),
+				 errdetail("Its clients subscribe again, each result delivered whole; another worker ends this way no sooner than %d minutes from now. Its memory contexts follow in this log.", RECYCLE_EVERY_MS / 60000)));
 	SpinLockAcquire(&shared->mutex);
 	my_db->recycles++;
 	my_db->recycled_at = now;
 	SpinLockRelease(&shared->mutex);
+	if (unaccounted > 0)
+#if PG_VERSION_NUM >= 170000
+		MemoryContextStatsDetail(TopMemoryContext, 100, 100, false);
+#else
+		MemoryContextStatsDetail(TopMemoryContext, 100, false);
+#endif
 	/* What is queued goes with the worker: its clients have a few seconds to read it first. */
 	wake_clients();
 	until = TimestampTzPlusMilliseconds(now, RECYCLE_DRAIN_MS);
