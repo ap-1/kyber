@@ -2762,40 +2762,8 @@ find_query(Oid role, int max_rows, int max_bytes, const char *text, int nparams,
 static void deliver_error(List *to, const char *message, int code);
 static void wake_clients(void);
 
-/* Every zone Postgres knows by name, upper-cased and sorted, read once: a subscriber's TimeZone names one of these. */
-static char **zone_names = NULL;
-static int	nzone_names = 0;
-
-static int
-compare_names(const void *a, const void *b)
-{
-	return strcmp(*(char *const *) a, *(char *const *) b);
-}
-
-static void
-load_zone_names(void)
-{
-	MemoryContext old = MemoryContextSwitchTo(worker_cxt);
-	pg_tzenum  *dir = pg_tzenumerate_start();
-	pg_tz	   *tz;
-	int			room = 1024;
-
-	zone_names = palloc(sizeof(char *) * room);
-	while ((tz = pg_tzenumerate_next(dir)) != NULL)
-	{
-		char	   *name = pstrdup(pg_get_timezone_name(tz));
-		char	   *c;
-
-		for (c = name; *c; c++)
-			*c = pg_toupper((unsigned char) *c);
-		if (nzone_names == room)
-			zone_names = repalloc(zone_names, sizeof(char *) * (room *= 2));
-		zone_names[nzone_names++] = name;
-	}
-	pg_tzenumerate_end(dir);
-	qsort(zone_names, nzone_names, sizeof(char *), compare_names);
-	MemoryContextSwitchTo(old);
-}
+/* Postgres's own lookup of a zone's file, case-insensitively, under its time zone directory: exported, though declared in no header it installs. */
+extern int	pg_open_tzfile(const char *name, char *canonname);
 
 /* An offset as `+03`, `-05:30` or `+05:45:00`, in seconds east; false for anything else. */
 static bool
@@ -2826,7 +2794,7 @@ parse_offset(const char **p, int *seconds)
 }
 
 /*
- * Why a subscription's TimeZone is refused, or NULL. Postgres keeps every zone a process loads for its life, about 24 kB each, and a POSIX zone is any string, so a subscriber naming a new one each time would fill the worker for good. A name from the time zone database is one of a few hundred, whatever its case, and so is a fixed offset in whole quarter hours, as Postgres names one a session sets (`<+05:30>-05:30`): every real zone's offset is one.
+ * Why a subscription's TimeZone is refused, or NULL. Postgres keeps every zone a process loads for its life, about 24 kB each, and a POSIX zone is any string, so a subscriber naming a new one each time would fill the worker for good. A zone with a file in the time zone directory is one of a few hundred, whatever its case (Postgres's cache knows a zone by its name upper-cased), and so is a fixed offset in whole quarter hours, as Postgres names one a session sets (`<+05:30>-05:30`): every real zone's offset is one.
  */
 static const char *
 zone_refusal(int nsettings, char **settings)
@@ -2836,20 +2804,23 @@ zone_refusal(int nsettings, char **settings)
 	for (i = 0; i + 1 < nsettings; i += 2)
 	{
 		const char *value = settings[i + 1];
-		char	   *upper;
-		char	   *c;
 		bool		known;
 
 		if (settings[i] == NULL || value == NULL || pg_strcasecmp(settings[i], "timezone") != 0)
 			continue;
-		if (zone_names == NULL)
-			load_zone_names();
-		upper = pstrdup(value);
-		for (c = upper; *c; c++)
-			*c = pg_toupper((unsigned char) *c);
-		known = strcmp(upper, "UTC") == 0 || strcmp(upper, "GMT") == 0 ||
-			bsearch(&upper, zone_names, nzone_names, sizeof(char *), compare_names) != NULL;
-		pfree(upper);
+		known = pg_strcasecmp(value, "UTC") == 0 || pg_strcasecmp(value, "GMT") == 0;
+		/* With a buffer for the canonical name it looks each part up in its directory's listing, which no `..` is in. */
+		if (!known && strlen(value) <= TZ_STRLEN_MAX)
+		{
+			char		canonical[TZ_STRLEN_MAX + 1];
+			int			fd = pg_open_tzfile(value, canonical);
+
+			if (fd >= 0)
+			{
+				close(fd);
+				known = true;
+			}
+		}
 		if (!known && value[0] == '<')
 		{
 			const char *p = value + 1;
