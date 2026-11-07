@@ -359,7 +359,10 @@ describe("the delta path", { skip }, () => {
   });
 
   test("a deferrable key can repeat within a transaction, and a probe reads it where it names one row", async () => {
+    const [{ version }] = (await sql.query<{ version: number }>("select current_setting('server_version_num')::int4 as version")) as [{ version: number }];
     for (const [name, order, immediate] of [["delta_defer", "x, id", false], ["delta_defer2", "id desc", false], ["delta_immediate", "x, id", true]] as const) {
+      // Before Postgres 18 the relation cache names no deferrable primary key, which REPLICA IDENTITY FULL takes rows by: such a table stays on runs.
+      const way = immediate || version >= 180000 ? delta : rerun;
       await sql.query(`create table ${name} (id int primary key ${immediate ? "" : "deferrable initially immediate"}, x int, owner int) with (autovacuum_enabled = false)`);
       await sql.query(`alter table ${name} replica identity full`);
       await sql.query(`create index on ${name} (owner)`);
@@ -367,16 +370,16 @@ describe("the delta path", { skip }, () => {
       await sql.query(`analyze ${name}`);
       const text = `select id, x from ${name} where owner = 1 order by ${order}`;
       const live = await sql.watch<{ id: number }>(text, [], { key: (r) => r.id });
-      await same(live, text, [], () => sql.query(`update ${name} set x = x where id = 1`), delta, "a change");
+      await same(live, text, [], () => sql.query(`update ${name} set x = x where id = 1`), way, "a change");
       if (immediate) await live.close();
       if (immediate) continue;
       // A probe reads each key at a snapshot, where a key names one row whatever happened within the statement.
-      await same(live, text, [], () => sql.query(`update ${name} set id = case id when 1 then 41 when 41 then 1 end where id in (1, 41)`), delta, "two rows swap their keys in one statement");
+      await same(live, text, [], () => sql.query(`update ${name} set id = case id when 1 then 41 when 41 then 1 end where id in (1, 41)`), way, "two rows swap their keys in one statement");
       await same(live, text, [], () => sql.transaction(async (tx) => {
         await tx.query("set constraints all deferred");
         await tx.query(`update ${name} set id = 41 where x = 1`);
         await tx.query(`update ${name} set id = 1 where x = 41`);
-      }), delta, "and across a transaction");
+      }), way, "and across a transaction");
       await live.close();
     }
   });
