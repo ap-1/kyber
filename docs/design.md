@@ -43,6 +43,7 @@ The worker reruns one query at a time, inside the customer's Postgres, and it is
 | --- | --- | --- |
 | `kyber.rerun_timeout` | none (0) | A rerun that passes it ends its live query with an error naming the setting. A lower `statement_timeout` in the subscriber's settings applies too; none lifts it. |
 | `kyber.rerun_warn_after` | 1 s, 0 for never | A rerun that takes this long warns its subscribers, which the driver logs, and the server's log, as a `WARNING` naming the statement's hash, its time and the start of its text. Each subscription hears it at most once a minute, and the log at most once a minute for each statement. |
+| `kyber.rerun_delay_warn_after` | 5 s, 0 for never | A query a commit reached that its share or a lock has held back this long warns its subscribers while it waits, and the server's log, as for a slow rerun: its result is that far behind its commits. |
 | `kyber.rerun_lock_timeout` | 50 ms, 0 for none | The longest a rerun waits for a lock. A rerun that waits this long is no failure: the query stays dirty, tries again 200 ms later, twice that each time after up to 5 s, and its subscribers see nothing until it runs. |
 | `kyber.rerun_max_share` | 10 %, 100 for none | The most of the worker's time one query's reruns may take: at 10, a rerun of 100 ms runs again no sooner than 900 ms later, however many commits reached it. |
 

@@ -1401,6 +1401,9 @@ typedef struct LiveQuery
 	TimestampTz not_before;		/* dirty, it does not run again until then */
 	double		last_ms;		/* how long its last rerun took */
 	int			lock_waits;		/* the reruns in a row that met a lock they would have to wait for */
+	bool		lock_deferred;	/* put off by a lock, not by its share */
+	TimestampTz dirty_since;	/* when it became dirty, which a run that met a lock does not change */
+	TimestampTz delay_checked;	/* when warn_if_delayed last looked at its subscriptions */
 	XLogRecPtr	pending;		/* the earliest commit that reached it and that no run has shown */
 	/* the snapshot of the last run */
 	TransactionId xmin;
@@ -1505,7 +1508,7 @@ typedef struct Statement
 {
 	uint64		hash;
 	int			refs;
-	TimestampTz logged_slow;	/* when the server's log was last told a rerun of it was slow */
+	TimestampTz logged[2];		/* when the server's log was last told of each kind (WarningKind) */
 	char		text[FLEXIBLE_ARRAY_MEMBER];
 } Statement;
 
@@ -2039,6 +2042,7 @@ mark_dirty(LiveQuery *q)
 	if (q->dirty)
 		return;
 	q->dirty = true;
+	q->dirty_since = GetCurrentTimestamp();
 	q->queued = ++dirty_queued;
 	dlist_push_tail(&dirty_queue, &q->dirty_node);
 }
@@ -2117,7 +2121,7 @@ statement_ref(const char *text)
 	st = palloc(offsetof(Statement, text) + len + 1);
 	st->hash = hash;
 	st->refs = 1;
-	st->logged_slow = 0;
+	st->logged[0] = st->logged[1] = 0;
 	memcpy(st->text, text, len + 1);
 	e->statements = lappend(e->statements, st);
 	MemoryContextSwitchTo(old);
@@ -4779,6 +4783,7 @@ charge_rerun(LiveQuery *q, double elapsed_ms)
 	double		charged = Min(elapsed_ms, 2 * q->last_ms + 10);
 
 	q->last_ms = elapsed_ms;
+	q->lock_deferred = false;
 	q->not_before = kyber_rerun_max_share >= 100 ? 0 : GetCurrentTimestamp() + (TimestampTz) (charged * 1000 * (100 - kyber_rerun_max_share) / kyber_rerun_max_share);
 }
 
@@ -4983,6 +4988,16 @@ logged_length(const char *text)
 	return pg_mbcliplen(text, strlen(text), LOGGED_TEXT);
 }
 
+/* Whether the server's log is to be told of this statement now: once a minute for each kind. */
+static bool
+log_due(Statement *st, WarningKind kind, TimestampTz now)
+{
+	if (st->logged[kind] != 0 && !TimestampDifferenceExceeds(st->logged[kind], now, 60000))
+		return false;
+	st->logged[kind] = now;
+	return true;
+}
+
 /*
  * A rerun took kyber.rerun_warn_after or longer. With one worker per database, every other live query in it waited as long, so its subscribers are told, each at most once a minute, and the server's log, at most once a minute for each statement.
  */
@@ -4995,14 +5010,41 @@ warn_if_slow(LiveQuery *q, double elapsed_ms)
 		return;
 	now = GetCurrentTimestamp();
 	deliver_warning(q, WARN_SLOW, (int64) elapsed_ms, psprintf("Its rerun took %ld ms, and no other live query in its database reruns while one does (kyber.rerun_warn_after is %d ms).", (long) elapsed_ms, kyber_rerun_warn_after));
-	if (q->statement->logged_slow == 0 || TimestampDifferenceExceeds(q->statement->logged_slow, now, 60000))
+	if (log_due(q->statement, WARN_SLOW, now))
 	{
-		q->statement->logged_slow = now;
 		ereport(WARNING,
 				(errmsg("kyber: a rerun of statement %016llx took %ld ms, and no other live query in its database reruns while one does", (unsigned long long) q->statement->hash, (long) elapsed_ms),
 				 errdetail("Statement %016llx: %.*s", (unsigned long long) q->statement->hash, logged_length(q->statement->text), q->statement->text),
 				 errhint("kyber.rerun_warn_after is %d ms. kyber.rerun_timeout ends a rerun that runs too long, and kyber.rerun_max_share runs it less often.", kyber_rerun_warn_after)));
 	}
+}
+
+/*
+ * A query a commit reached has been put off for kyber.rerun_delay_warn_after or longer, by its share (kyber.rerun_max_share) or a lock: its result is that far behind, which its subscribers hear while it waits, rather than with the late result.
+ */
+static void
+warn_if_delayed(LiveQuery *q, TimestampTz now)
+{
+	long		waited;
+	char	   *why;
+
+	if (kyber_rerun_delay_warn_after <= 0 || q->held || q->dirty_since == 0 || !TimestampDifferenceExceeds(q->dirty_since, now, kyber_rerun_delay_warn_after))
+		return;
+	/* Each pass meets it while it waits: its subscriptions are looked at once a second, not at every pass. */
+	if (q->delay_checked != 0 && !TimestampDifferenceExceeds(q->delay_checked, now, 1000))
+		return;
+	q->delay_checked = now;
+	waited = (long) ((now - q->dirty_since) / 1000);
+	why = q->lock_deferred
+		? psprintf("for a lock on a table it reads (a migration waits for one, or a transaction holds one)")
+		: psprintf("because its reruns take long, and kyber.rerun_max_share (%d%%) runs it at most this often", kyber_rerun_max_share);
+	deliver_warning(q, WARN_DELAYED, waited, psprintf("It has waited %ld ms to rerun, %s, so its result is that far behind its commits (kyber.rerun_delay_warn_after is %d ms).", waited, why, kyber_rerun_delay_warn_after));
+	kyber_channels_wake();
+	if (log_due(q->statement, WARN_DELAYED, now))
+		ereport(WARNING,
+				(errmsg("kyber: a live query of statement %016llx has waited %ld ms to rerun, %s", (unsigned long long) q->statement->hash, waited, why),
+				 errdetail("Statement %016llx: %.*s", (unsigned long long) q->statement->hash, logged_length(q->statement->text), q->statement->text),
+				 errhint("kyber.rerun_delay_warn_after is %d ms.", kyber_rerun_delay_warn_after)));
 }
 
 /* Ends a query: each of its subscriptions gets the reason, and the batch drops it once it commits. */
@@ -5501,6 +5543,7 @@ typedef struct RunTurn
 {
 	List	   *txids;
 	XLogRecPtr	pending;
+	TimestampTz dirty_since;
 } RunTurn;
 
 static RunTurn
@@ -5524,6 +5567,7 @@ take_turn(LiveQuery *q)
 	q->pending = InvalidXLogRecPtr;
 	turn.txids = q->txids;
 	q->txids = NIL;
+	turn.dirty_since = q->dirty_since;
 	return turn;
 }
 
@@ -5553,8 +5597,10 @@ finish_run(LiveQuery *q, RunTurn turn, LiveResult *result, ErrorData *error, Str
 		q->txids = txids;
 		q->pending = turn.pending;
 		mark_dirty(q);
+		q->dirty_since = turn.dirty_since;
 		defer_rerun(q, Min(LOCK_RETRY_MS << Min(q->lock_waits, 10), LOCK_RETRY_MAX_MS));
 		q->lock_waits++;
+		q->lock_deferred = true;
 		lock_wary_until = TimestampTzPlusMilliseconds(GetCurrentTimestamp(), LOCK_WARY_MS);
 		return;
 	}
@@ -5569,6 +5615,7 @@ finish_run(LiveQuery *q, RunTurn turn, LiveResult *result, ErrorData *error, Str
 		q->pending = turn.pending;
 		q->txids = txids;
 		mark_dirty(q);
+		q->dirty_since = turn.dirty_since;
 		return;
 	}
 	if (result != NULL && result->bytes >= kyber_delivery_limit())
@@ -6129,7 +6176,10 @@ run_batch(void)
 		if (q->dead)
 			continue;
 		if (rerun_deferred(q, now))
+		{
+			warn_if_delayed(q, now);
 			continue;
+		}
 		if (q->last_ms >= EXPENSIVE_RERUN_MS)
 			expensive = lappend(expensive, q);
 		else if (q->last_ms == 0)
@@ -6267,6 +6317,7 @@ run_batch(void)
 		if (now < lock_wary_until && rerun_blocked(q))
 		{
 			defer_rerun(q, LOCK_RETRY_MS);
+			q->lock_deferred = true;
 			continue;
 		}
 		runs++;

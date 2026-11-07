@@ -57,6 +57,7 @@ extern int kyber_rerun_timeout;
 extern int kyber_rerun_lock_timeout;
 extern int kyber_rerun_max_share;
 extern int kyber_rerun_warn_after;
+extern int kyber_rerun_delay_warn_after;
 extern bool kyber_delta_path;
 extern int kyber_delta_check_seconds;
 #ifdef KYBER_FAULTS

@@ -169,6 +169,77 @@ describe("a rerun's limits", { skip: server }, () => {
     await restart();
   });
 
+  test("a query its share holds back warns its subscribers while it waits, and its result still comes", async () => {
+    await limits({ "kyber.rerun_max_share": "10", "kyber.rerun_delay_warn_after": "1000", "kyber.rerun_warn_after": "0" });
+    try {
+      const live = await new Live().subscribe("select busy(0.3), v from a where id = 9");
+      assert.deepEqual((await live.next())?.rows, [["1", "0"]]);
+      // A first run is charged little, as one stall would be: the second is charged in full, and puts off the third for 2.7 s.
+      await sql.query("update a set v = 1 where id = 9");
+      assert.ok((await live.next())?.edits);
+      await sql.query("update a set v = 2 where id = 9");
+      let body: Body | null = null;
+      for (let i = 0; i < 100 && live.warnings.length === 0 && !body; i++) body = await live.next(100);
+      assert.equal(body, null, "the warning comes while the query waits, before its result");
+      const [w] = live.warnings;
+      assert.equal(w?.kind, "delayed");
+      assert.ok(w!.ms >= 1000, String(w!.ms));
+      assert.match(w!.message, /kyber\.rerun_max_share \(10%\)/);
+      const late = await live.next(10_000);
+      assert.equal(late?.n, 3, "the numbering goes on as if no warning had come");
+      assert.match(JSON.stringify(late), /"2"\]/);
+      assert.equal(live.warnings.length, 1, "at most once a minute");
+      await live.close();
+    } finally {
+      await admin.query(`alter database ${name} reset kyber.rerun_delay_warn_after`);
+      await admin.query(`alter database ${name} reset kyber.rerun_warn_after`);
+      await restart();
+    }
+  });
+
+  test("a query a lock holds back warns its subscribers, naming the lock", async () => {
+    await limits({ "kyber.rerun_delay_warn_after": "1000" });
+    // OFFSET keeps it off the delta path, which applies a change with no lock on the table.
+    const live = await new Live().subscribe("select id, v from a where id = 10 offset 0");
+    assert.ok((await live.next())?.rows);
+    const open = (statement: string) => {
+      let commit!: () => void;
+      const held = new Promise<void>((r) => (commit = r));
+      let ready!: () => void;
+      const started = new Promise<void>((r) => (ready = r));
+      const done = sql.transaction(async (tx) => {
+        await tx.query(statement);
+        ready();
+        await held;
+      });
+      return { started, commit: async () => (commit(), await done) };
+    };
+    const holder = open("select 1 from a limit 1");
+    const writer = open("update a set v = 5 where id = 10");
+    let migrating: Promise<unknown> | undefined;
+    try {
+      await holder.started;
+      await writer.started;
+      migrating = (async () => await sql.query("alter table a add column waits int"))();
+      for (let i = 0; i < 500 && (await sql.query("select 1 from pg_locks where relation = 'a'::regclass and not granted")).length === 0; i++) await sleep(10);
+      await writer.commit();
+      for (let i = 0; i < 50 && live.warnings.length === 0; i++) assert.equal(await live.next(100), null);
+      assert.equal(live.warnings[0]?.kind, "delayed");
+      assert.match(live.warnings[0]!.message, /lock/);
+      await holder.commit();
+      await migrating;
+      assert.match(JSON.stringify(await live.next(10_000)), /"5"/, "it shows the commit once the lock is gone");
+    } finally {
+      await holder.commit();
+      await writer.commit();
+      await migrating;
+      await live.close();
+      await sql.query("alter table a drop column if exists waits");
+      await admin.query(`alter database ${name} reset kyber.rerun_delay_warn_after`);
+      await restart();
+    }
+  });
+
   test("kyber.rerun_timeout ends the live query that passes it, naming it, and no subscriber's setting lifts it", async () => {
     await limits({ "kyber.rerun_timeout": "300" });
     const fast = await new Live().subscribe("select id, v from a where id = 1");
