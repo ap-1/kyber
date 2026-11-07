@@ -374,8 +374,8 @@ describe("live queries", { skip }, () => {
     await sql.query(`grant select on ${t}_notes to kyber_alice, kyber_bob`);
     await sql.query(`insert into ${t}_notes values (1, 'kyber_alice', null, 'a1'), (2, 'kyber_bob', null, 'b1'), (3, 'kyber_carol', 'red', 'r1')`);
     const text = `select id, body from ${t}_notes order by id`;
-    const alice = new Reader(await sql.watch<{ id: number; body: string }>(text, [], { key: (r) => r.id, as: { role: "kyber_alice" } }));
-    const bob = new Reader(await sql.watch<{ id: number; body: string }>(text, [], { key: (r) => r.id, as: { role: "kyber_bob", settings: { "app.team": "red" } } }));
+    const alice = new Reader(await sql.as({ role: "kyber_alice" }).watch<{ id: number; body: string }>(text, [], { key: (r) => r.id }));
+    const bob = new Reader(await sql.as({ role: "kyber_bob", settings: { "app.team": "red" } }).watch<{ id: number; body: string }>(text, [], { key: (r) => r.id }));
     assert.deepEqual((await alice.next()).value, [{ id: 1, body: "a1" }]);
     assert.deepEqual((await bob.next()).value, [{ id: 2, body: "b1" }, { id: 3, body: "r1" }]);
     await sql.query(`insert into ${t}_notes values (4, 'kyber_bob', null, 'b2')`);
@@ -451,7 +451,7 @@ describe("live queries", { skip }, () => {
       await sql.query(`alter table ${t}_retype alter v type text`);
       await live.sync();
       assert.deepEqual(live.data, [{ id: 1, v: "7" }]);
-      assert.equal(live.repairs, 0);
+      assert.equal(live.repairCount, 0);
       await live.close();
     });
 
@@ -526,7 +526,7 @@ describe("live queries", { skip }, () => {
       }
     }
     // A clean stream: no result was found to differ from the worker's.
-    assert.deepEqual(lives.map((l) => l.repairs), lives.map(() => 0));
+    assert.deepEqual(lives.map((l) => l.repairCount), lives.map(() => 0));
     await Promise.all(lives.map((l) => l.close()));
   });
 });
@@ -604,13 +604,17 @@ describe("one rerun per shared query", { skip }, () => {
 
   test("a query's client_encoding changes nothing, and cannot end the worker for everyone", async () => {
     await sql.query("create index on messages (body)");
-    const live = await sql.watch<{ id: number }>("select id from messages where body = 'é' order by id", [], { as: { settings: { client_encoding: "LATIN1" } } });
+    // The driver refuses it in an identity, so a subscription is made by hand, as any client of the extension may.
+    assert.throws(() => sql.as({ settings: { client_encoding: "LATIN1" } }), /client_encoding/);
+    const live = await sql.watch<{ id: number }>("select id from messages where body = 'é' order by id");
+    const [{ sub }] = (await sql.query<{ sub: string }>("select id::text as sub from kyber.subscribe(4242424, 'select id from messages where body = ''é'' order by id', null, '{client_encoding,LATIN1}')")) as [{ sub: string }];
     await live.sync();
     const { worker } = (await server()) as unknown as { worker: number };
     await sql.query("insert into messages values (9000, 90, 'é')");
     await live.sync();
     assert.deepEqual(live.data, [{ id: 9000 }]);
     assert.equal(((await server()) as unknown as { worker: number }).worker, worker);
+    await sql.query("select kyber.unsubscribe($1)", [sub]);
     await live.close();
     // Nor can a function's own SET clause, around the scan the observer records.
     await sql.query("create function latin(text) returns setof messages language sql stable set client_encoding = 'LATIN1' as $$ select * from messages where body = $1 $$");

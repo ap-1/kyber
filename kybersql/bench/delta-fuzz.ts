@@ -115,7 +115,7 @@ for (let i = 0; i < 40; i++) {
   const text = i % 4 === 3 ? singles() : stmt();
   if (texts.has(text)) continue;
   texts.add(text);
-  try { lives.push({ text, live: await db.watch(text, [], maybe(0.5) ? { as: { settings: { enable_seqscan: "off" } } } : {}) }); } catch (e) { console.log("refused", (e as Error).message.slice(0,100), text); }
+  try { lives.push({ text, live: await (maybe(0.5) ? db.as({ settings: { enable_seqscan: "off" } }) : db).watch(text, []) }); } catch (e) { console.log("refused", (e as Error).message.slice(0,100), text); }
 }
 const hist: string[] = [];
 const write = () => {

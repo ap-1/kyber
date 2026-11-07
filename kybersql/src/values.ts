@@ -53,7 +53,7 @@ export function arrayLiteral(values: readonly unknown[]): string {
 export type Decoder = (text: string) => unknown;
 
 const number: Decoder = (x) => Number(x);
-// Marked as postgres.js marks its own, so that its row reader keeps the text without a call.
+// Marked, so that a column it reads keeps its text without a call.
 const identity: Decoder = Object.assign((x: string) => x, { identity: true });
 
 /** Days from 1970-01-01 to a date of the proleptic Gregorian calendar (H. Hinnant's days_from_civil). */

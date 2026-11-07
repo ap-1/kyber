@@ -174,7 +174,7 @@ describe("a live query's settings", { skip }, () => {
         });
       }
       await session(R, async (c) => {
-        const live = await c.watch<{ level: string }>(who, [], { as: { settings: { "app.level": "mine" } } });
+        const live = await c.as({ settings: { "app.level": "mine" } }).watch<{ level: string }>(who, []);
         assert.equal(live.data[0]!.level, "mine");
         await live.close();
       });
@@ -380,7 +380,7 @@ describe("a live query's settings", { skip }, () => {
     try {
       for (const as of [{ role: R }, { settings: { transaction_timeout: "20ms" } }]) {
         await stopWorker();
-        const live = await sql.watch<{ n: number }>(slow, [], { as });
+        const live = await sql.as(as).watch<{ n: number }>(slow, []);
         const { worker } = await server();
         await sql.query("update public.t set who = who");
         await live.sync();

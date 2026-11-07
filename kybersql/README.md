@@ -27,7 +27,23 @@ await db.end();
 
 A nested transaction that throws, or in which a statement failed and was caught, is rolled back to its savepoint: the promise rejects, and the transaction around it goes on. While one is open, statements go on it: one on the transaction around it is refused, since it would be undone with it. A transaction's handle refuses statements from the moment its function settles, and one that would end it (`rollback`, `commit`) is refused too: it ends with its function, committing when that resolves and rolling back when it throws. `rollback to savepoint` runs as written.
 
-Statements go through [postgres.js](https://github.com/porsager/postgres) 4.0, which kybersql depends on and does not show: pipelined, many in flight on few connections (`max`, 10 by default). Authentication is trust, cleartext, MD5 or SCRAM-SHA-256 (with channel binding over TLS where the server offers it); TLS follows libpq's `sslmode` (`prefer` by default), and the URL also takes `channel_binding`, `target_session_attrs` and `sslnegotiation`. A `BEGIN` sent outside `db.transaction` is rolled back and refused, since the connection it ran on is shared.
+### As an identity
+
+`db.as(identity)` is the client run as someone else, over the same pool, with no connection of its own: a role the client's own may `SET ROLE` to, and settings for it, so that row-level security filters each statement as that user's own. A gateway that serves its users is the case.
+
+```ts
+const userDb = db.as({ role: "authenticated", settings: { "request.jwt.claims": JSON.stringify(claims) } });
+
+await userDb.query(listTodos, { owner });                            // as that user, and nothing after it on the connection
+await userDb.transaction(async (tx) => {});                          // every statement in it as that user, savepoints included
+await using live = await userDb.watch(listTodos, { owner });         // the live query reruns as that user, every time
+```
+
+A statement as an identity is sent with its role and settings in one round trip, as one implicit transaction: `set_config(…, true)` for each, then the statement, so they end with it and never reach the next statement on the connection. A role it may not take refuses the statement, which does not run. It costs a second statement in the same round trip: about 1.6 times the time of a plain one with few in flight, and 2.5 times with 200 in flight. Being a transaction, it cannot run a procedure that commits (`invalid transaction termination`). A transaction as an identity sets them once, after its `BEGIN`. A setting that changes the text a value is read from is refused, with a `TypeError` naming it: `DateStyle`, `IntervalStyle`, `extra_float_digits` and `client_encoding`. `bytea_output` and `TimeZone` are taken, since both forms of a `bytea` and every zone's offset are read the same.
+
+Live queries with the same statement, parameters, role and settings share one rerun in the worker. So a role that row-level security does not filter (the table's owner, or `BYPASSRLS`), watched with no per-user settings, reruns once for every subscriber, while a role a policy filters by a user's settings reruns once per user, each on one plan where it can.
+
+Statements go through [postgres.js](https://github.com/porsager/postgres) 4.1, which kybersql depends on and does not show: pipelined, many in flight on few connections (`max`, 10 by default). Authentication is trust, cleartext, MD5 or SCRAM-SHA-256 (with channel binding over TLS where the server offers it); TLS follows libpq's `sslmode` (`prefer` by default), and the URL also takes `channel_binding`, `target_session_attrs` and `sslnegotiation`. A `BEGIN` sent outside `db.transaction` is rolled back and refused, since the connection it ran on is shared.
 
 ### Prepared statements
 
@@ -39,8 +55,11 @@ const db = new Postgres(url, { prepare: false });   // for a pooler that hands e
 
 What it costs:
 
-- **A statement fails once in a transaction after a migration.** When a table changes what a cached statement returns (a column added under `select *`, a column retyped or renamed), the server refuses the statement's plan once on each connection: `cached plan must not change result type` (`PostgresError`, code `0A000`). Outside a transaction it runs again, unseen. In a transaction it fails, and the transaction with it, since the server has aborted it; the next one succeeds, so retry it as you would a serialization failure. Three other cases fail the same way, once on each connection: a client of one connection (`max: 1`) with other statements already sent, rather than reorder them; `CALL`, `DO` and `EXECUTE`, which may have run other statements already; and any statement whose refusal came from a statement nested in it, such as a function's.
-- **A cached write can store different data after a column is retyped.** The server fixes a named statement's parameter types when it is first prepared, and analyzing it again after a migration keeps them. A value that still fits the old type is read as that type, then cast to the new one, with no error. Run `insert into t (zip) values ($1)` while `zip` is `int`, then `alter table t alter zip type text`: on a connection that has the statement, `'01234'` stores `'1234'`, while a new connection stores `'01234'`. From `timestamp` to `timestamptz`, `'2026-06-01 12:00:00+05'` is read without its zone and stores 12:00 UTC, not 07:00 UTC. To be sure of a new type, restart the client after such a migration, or use `prepare: false`, which never has this.
+- **A statement fails once in a transaction after a migration.** When a table changes what a cached statement returns (a column added under `select *`, a column retyped or renamed), the server refuses the statement's plan once on each connection: `cached plan must not change result type` (`PostgresError`, code `0A000`). Outside a transaction it runs again, unseen. In a transaction it fails, and the transaction with it, since the server has aborted it; the next one succeeds, so retry it as you would a serialization failure. Three other cases fail the same way, once: a rename on a client of one connection (`max: 1`), which would otherwise run behind statements already sent; `CALL`, `DO` and `EXECUTE`, which may have run other statements already; and any statement whose refusal came from a statement nested in it, such as a function's.
+- **A statement keeps its parameters' types from its first parse.** Analyzing it again after a migration keeps them, so a value that still fits the old type is read as that type and cast to the new one, with no error. So a statement that writes and has parameters is never named: it is parsed afresh every time, which costs a write about 0 to 15% of its throughput. A statement counts as writing when `INSERT`, `UPDATE`, `DELETE` or `MERGE` is a word anywhere in it outside strings, quoted names and comments, a `WITH` that writes included. What is left:
+  - A read keeps them too. Run `select count(*) from t where at < $1` while `at` is a `timestamp`, then retype it to `timestamptz`: on that connection, `'2026-06-01 12:00:00+05'` is still read as a `timestamp`, its offset dropped, while a new connection compares the instant. It lasts until the connection is replaced, which postgres.js does after 30 to 60 minutes of its life; restart the client after such a migration to be sure sooner.
+  - A write inside a function, which the statement calls (`select add_todo($1)`), is read as a read, and stays named.
+  - `prepare: false` names nothing, and has neither.
 - **Poolers.** A transaction-mode pooler without prepared-statement support (PgBouncer before 1.21, or `max_prepared_statements = 0`) hands the next transaction a backend that does not have the statement. Use `prepare: false` behind one.
 - **Plans.** After five runs Postgres may keep a generic plan for a statement, as with any prepared statement, which can be worse than a custom one on skewed data. `plan_cache_mode` is the setting (`{ connection: { plan_cache_mode: "force_custom_plan" } }`).
 - **Memory.** Each connection keeps 1,000 statements, closing the one it prepared longest ago however often it is used, and the client names 2,000 texts at most, so SQL with its values written into the text churns the cache, and a statement in constant use with it. Bind them as parameters.
@@ -84,7 +103,7 @@ live.initialData;                                 // the first result, frozen: n
 live.data;                                        // the result now, kept current by every change (a list in place)
 for await (const e of live) …                     // the changes, from when the loop starts; ending it ends only the loop
 for await (const b of live.batches()) …           // { events, value, txids, resynced } per delivery of changes
-live.runs; live.status; live.repairs;             // how many times it ran, its state, how often its result was made again
+live.runCount; live.status; live.repairCount;             // how many times it ran, its state, how often its result was made again
 await live.sync();                                // the result reflects every transaction committed before the call
 await live.awaitTxId(txid);                       // …and this one, once it commits (pg_current_xact_id()::text)
 await live.close();                               // or `await using`, or the signal
@@ -104,11 +123,7 @@ Live queries need the [kyber](../extension/README.md) extension, preloaded on th
 
 Read-your-writes: after a write commits, `await live.awaitTxId(txid)` (or `live.sync()`) resolves once `live.data` reflects it, whether the write changed the result, changed nothing in it, or touched nothing it read. It rejects for a transaction that rolled back, and after `timeout` (10 seconds by default).
 
-`as` runs a live query as someone else, every time it runs: a role this client's own may `SET ROLE` to, and settings for it, so that row-level security filters it as that subscriber's own query. A gateway subscribing for its users is the case:
-
-```ts
-await db.watch(listTodos, { owner }, { as: { role: "authenticated", settings: { "request.jwt.claims": JSON.stringify(claims) } } });
-```
+A warning the worker sends about a live query, that its reruns take long or that its share of the worker holds it back, is a process warning (`KyberWarning`), at most once a minute for each, and the query goes on.
 
 Live queries run on a database of any encoding. In a `SQL_ASCII` database, whose server sends its bytes as they are, a value that is not UTF-8 ends the live query that reads it, since a client would read another value.
 

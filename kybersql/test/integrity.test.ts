@@ -126,7 +126,7 @@ describe("the change stream", { skip }, () => {
     await sql.query("insert into integ_rows values (2, 1, 'after')");
     await live.sync();
     const batches = reader.drain();
-    assert.equal(live.repairs, 1);
+    assert.equal(live.repairCount, 1);
     assert.ok(batches.at(-1)!.resynced, "the batch after the repair is marked resynced");
     assert.deepEqual(
       batches.flatMap((b) => b.events.map((e) => [e.kind, (e as { row: { id: number } }).row.id])),
@@ -141,7 +141,7 @@ describe("the change stream", { skip }, () => {
     once((body) => ({ ...body, n: (body.n as number) - 1 }));
     await sql.query("insert into integ_rows values (10, 2, 'twice')");
     await live.sync();
-    assert.equal(live.repairs, 1);
+    assert.equal(live.repairCount, 1);
     assert.deepEqual(live.data, await fresh(2));
     assert.ok(reader.drain().at(-1)!.resynced);
     await live.close();
@@ -161,7 +161,7 @@ describe("the change stream", { skip }, () => {
     await sql.query("insert into integ_rows values (20, 3, 'right')");
     await live.sync();
     await tracker.sync();
-    assert.equal(live.repairs + tracker.repairs, 1);
+    assert.equal(live.repairCount + tracker.repairCount, 1);
     assert.deepEqual(live.data, [{ id: 20, title: "right" }]);
     assert.deepEqual(tracker.data, [{ id: 20, title: "right" }]);
     assert.deepEqual(seen, ["added right"]);
@@ -176,7 +176,7 @@ describe("the change stream", { skip }, () => {
     once((body) => ({ ...body, edits: (body.edits as [string, number, unknown][]).map((e) => (e[0] === "a" ? [e[0], 0, e[2]] : e)) }));
     await sql.query("insert into integ_rows values (32, 4, 'c')");
     await live.sync();
-    assert.equal(live.repairs, 1);
+    assert.equal(live.repairCount, 1);
     assert.deepEqual(live.data.map((r) => r.id), [30, 31, 32]);
     await live.close();
   });
@@ -192,7 +192,7 @@ describe("the change stream", { skip }, () => {
     await sql.query("update integ_collide set v = $1 where id = 1", [to]);
     await live.sync();
     assert.deepEqual(live.data.map((r) => r.v), [to, "next"]);
-    assert.equal(live.repairs, 0);
+    assert.equal(live.repairCount, 0);
     await live.close();
     await sql.query("drop table integ_collide");
   });
@@ -211,9 +211,33 @@ describe("the change stream", { skip }, () => {
     await sql.query("insert into integ_rows values (9100, 91, 'x')");
     await assert.rejects(reading, /digest/);
     assert.equal(live.status, "error");
-    assert.ok(live.repairs >= 1);
+    assert.ok(live.repairCount >= 1);
     faults.body = undefined;
     await sql.query("delete from integ_rows where owner = 91");
+  });
+
+  test("a warning the worker sends about a query is a process warning, once a minute, and the query goes on", async () => {
+    const live = await sql.watch<{ id: number; title: string }>("select id, title from integ_rows where owner = 92 order by id");
+    const warnings: Error[] = [];
+    const onWarning = (w: Error) => w.name === "KyberWarning" && warnings.push(w);
+    process.on("warning", onWarning);
+    // As the worker sends one: no delivery number and no result, so the stream's checks never see it.
+    faults.body = (_, body) => (Array.isArray(body.edits) ? { warning: { kind: "slow", ms: 1234, message: "its rerun took 1234 ms" } } : body);
+    try {
+      for (let i = 0; i < 3; i++) {
+        await sql.query("insert into integ_rows values ($1, 92, 'w')", [9200 + i]);
+        await live.sync();
+      }
+      await new Promise((r) => setImmediate(r));
+    } finally {
+      faults.body = undefined;
+      process.off("warning", onWarning);
+    }
+    assert.deepEqual(warnings.map((w) => w.message), ["A live query (select id, title from integ_rows where owner = 92 order by id): its rerun took 1234 ms"]);
+    assert.equal(live.status, "live");
+    assert.equal(live.repairCount, 0);
+    await sql.query("delete from integ_rows where owner = 92");
+    await live.close();
   });
 
   test("a clean stream needs no repair", async () => {
@@ -222,7 +246,7 @@ describe("the change stream", { skip }, () => {
     await sql.query("update integ_rows set title = title || '!' where owner = 5 and id % 3 = 0");
     await sql.query("delete from integ_rows where owner = 5 and id % 4 = 0");
     await live.sync();
-    assert.equal(live.repairs, 0);
+    assert.equal(live.repairCount, 0);
     assert.deepEqual(live.data, await fresh(5));
     await live.close();
   });

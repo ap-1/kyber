@@ -24,7 +24,7 @@ async function measure(): Promise<{ bytes: number; deliveries: number }> {
     socket: (o, host, port) => {
       const s = o.path ? net.connect(o.path) : net.connect(port, host);
       s.on("data", (d: Buffer) => (received += d.length));
-      return new Promise((resolve, reject) => s.once("connect", () => resolve(s)).once("error", reject));
+      return new Promise((resolve, reject) => s.once("connect", () => resolve(s as never)).once("error", reject));
     },
   });
   const channel = String(Math.floor(Math.random() * 2 ** 48) + 1);

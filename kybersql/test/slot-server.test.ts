@@ -611,7 +611,7 @@ describe("the worker's slot, on a server of its own", { skip: skipped, concurren
     assert.deepEqual(live.data, await fresh_());
     assert.deepEqual(live.data.map((r) => r.v), [5, 1, 0]);
     assert.ok(after.reruns - before.reruns >= 2, `the query and the one that reads nothing it wrote: ${after.reruns - before.reruns} reruns`);
-    assert.equal(live.repairs, 0);
+    assert.equal(live.repairCount, 0);
     // No catalog commit since, so the builder hands out the same snapshot, and a replay reads the column through what it mends. A cached plan's first use after the window may cost a run, so it writes until one takes.
     let took = false;
     for (let i = 0; i < 5 && !took; i++) {
@@ -624,7 +624,7 @@ describe("the worker's slot, on a server of its own", { skip: skipped, concurren
       assert.equal(live.data[2]!.b, 10 + i);
     }
     assert.ok(took, "a change decoded after the consistent point goes down the delta path");
-    assert.equal(live.repairs, 0);
+    assert.equal(live.repairCount, 0);
     for (const l of [live, first]) await l.close();
     await sql.end();
     await admin.query(`drop database ${name} with (force)`);

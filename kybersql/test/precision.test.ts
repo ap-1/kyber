@@ -39,9 +39,9 @@ describe("kyber's precision", { skip }, () => {
   });
 
   /** How many runs the query has had once every commit so far has reached it, or not, and its reruns are done. */
-  const settled = async (live: { runs: number; sync(): Promise<void> }) => {
+  const settled = async (live: { runCount: number; sync(): Promise<void> }) => {
     await live.sync();
-    return live.runs;
+    return live.runCount;
   };
 
   test("text and timestamptz ranges: a write outside them does not rerun, one inside does", async () => {
@@ -88,7 +88,7 @@ describe("kyber's precision", { skip }, () => {
     await sql.query(`analyze px_tags`);
     const items = await sql.query<{ id: string }>(`select id from px_items where owner = 'user5' and at < '2026-02-01' order by at`);
     const outside = await sql.query<{ id: string }>(`select id from px_items where owner = 'user6' order by at limit 1`);
-    const live = await sql.watch(`select i.id, t.tag from px_items i join px_tags t on t.item = i.id where i.owner = 'user5' and i.at < '2026-02-01' order by 1, 2`, [], { as: { settings: { enable_hashjoin: "off", enable_mergejoin: "off" } } });
+    const live = await sql.as({ settings: { enable_hashjoin: "off", enable_mergejoin: "off" } }).watch(`select i.id, t.tag from px_items i join px_tags t on t.item = i.id where i.owner = 'user5' and i.at < '2026-02-01' order by 1, 2`, []);
     const reader = new Reader(live);
     const first = await reader.next();
     assert.equal(first.value.length, items.length);
@@ -183,7 +183,7 @@ describe("kyber's precision", { skip }, () => {
     await sql.query("analyze px_rooms");
     const lives = await Promise.all(Array.from({ length: 300 }, (_, room) => sql.watch<{ id: number }>("select id from px_rooms where room = $1 order by id", [room], { key: (r) => r.id })));
     await Promise.all(lives.map((l) => l.sync()));
-    const runs = () => lives.map((l) => l.runs);
+    const runs = () => lives.map((l) => l.runCount);
     const before = runs();
     // A message to room 7 reruns room 7's query alone.
     await sql.query("insert into px_rooms values (7001, 7, 'new')");

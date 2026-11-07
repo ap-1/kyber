@@ -104,7 +104,7 @@ for (let o = 0; o < owners; o++)
     const fresh = JSON.stringify(await admin.query(s.text, [s.param(o)]));
     if (JSON.stringify(lives[i++]!.data) !== fresh) mismatches++;
   }
-const repairs = lives.reduce((n, l) => n + l.repairs, 0);
+const repairs = lives.reduce((n, l) => n + l.repairCount, 0);
 const end = await server();
 const deltas = end.deltas! - start.deltas!;
 const reruns = end.reruns! - start.reruns!;

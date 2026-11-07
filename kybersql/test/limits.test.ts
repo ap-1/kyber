@@ -685,7 +685,7 @@ describe("a rerun's limits", { skip: server }, () => {
   test("a subscriber's settings tighten what a run may use, and cannot end the worker", { timeout: 60_000 }, async () => {
     const [worker] = (await sql.query<{ w: string; h: string }>("select current_setting('work_mem') as w, current_setting('hash_mem_multiplier') as h")) as [{ w: string; h: string }];
     const read = async (settings: Record<string, string>) => {
-      const live = await sql.watch<{ w: string; h: string }>("select current_setting('work_mem') as w, current_setting('hash_mem_multiplier') as h", [], { as: { settings } });
+      const live = await sql.as({ settings }).watch<{ w: string; h: string }>("select current_setting('work_mem') as w, current_setting('hash_mem_multiplier') as h", []);
       const row = live.data[0]!;
       await live.close();
       return row;
@@ -694,7 +694,7 @@ describe("a rerun's limits", { skip: server }, () => {
     assert.deepEqual(await read({ work_mem: "64kB", hash_mem_multiplier: "1" }), { w: "64kB", h: "1" }, "lowered: as asked");
     const before = (await state()).worker;
     const settings = { exit_on_error: "on", ...(Number((await sql.query<{ v: string }>("show server_version_num"))[0]!.v) >= 170000 ? { transaction_timeout: "1" } : {}) };
-    await assert.rejects(sql.watch("select 1 / (id - id) as x from generate_series(1, 200000) id", [], { as: { settings } }), (e) => e instanceof LiveError && /division by zero/.test(e.message));
+    await assert.rejects(sql.as({ settings }).watch("select 1 / (id - id) as x from generate_series(1, 200000) id", []), (e) => e instanceof LiveError && /division by zero/.test(e.message));
     assert.equal((await state()).worker, before);
   });
 

@@ -106,12 +106,6 @@ export interface LiveWait {
 export interface LiveQueryOptions<T> {
   /** What identifies a row of a list, so a row that changed in place is `changed` rather than removed and added. */
   key?: (row: RowOf<T>) => unknown;
-  /**
-   * Whom the query runs as, every time it runs: a role this client's own may SET ROLE to, and
-   * settings for it (`{ "request.jwt.claims": … }`), so that row-level security filters it as
-   * that subscriber's own query.
-   */
-  as?: { role?: string; settings?: Record<string, string> };
   /** Ends the live query when aborted. */
   signal?: AbortSignal;
   /**
@@ -153,6 +147,9 @@ export type WatchHandlers<T> = [T] extends [readonly unknown[]]
 /** What `watch()` takes: the live query's options and its handlers. */
 export type WatchOptions<T> = LiveQueryOptions<T> & WatchHandlers<T>;
 
+/** Whom a live query runs as, every time it runs, as `db.as()` gave it. */
+export type Subscribed<T> = LiveQueryOptions<T> & { as?: { role?: string; settings?: Record<string, string> } };
+
 export interface SyncOptions {
   /** How long to wait, in milliseconds; 10 seconds by default. */
   timeout?: number;
@@ -164,7 +161,9 @@ const NUDGE_EVERY_MS = 500;
 const NUDGE_MS = 60_000;
 /** A statement that failed through no fault of its own: a connection lost, a server restarting, a recovery conflict. */
 const transient = (e: unknown): boolean => {
-  const { name, code } = e as { name?: string; code?: string };
+  const { name, code, severity } = e as { name?: string; code?: string; severity?: string };
+  // A FATAL ended that connection alone, and the next is another, but for a login refused.
+  if (severity === "FATAL") return !/^(28|3D)/.test(code ?? "");
   return name === "ConnectionError" || (code !== undefined && /^(40001|57P0[123]|08|CONNECT|ECONN)/.test(code));
 };
 /** A read of a live query's results that may succeed if asked again: as `transient`, or cancelled (a statement_timeout shorter than its wait), or the server out of something for now. */
@@ -172,6 +171,8 @@ const retriable = (e: unknown): boolean => {
   const code = (e as { code?: string }).code;
   return transient(e) || (code !== undefined && /^(57014|40P01|53)/.test(code));
 };
+/** How often one live query may warn that its reruns are slow or held back. */
+const WARN_EVERY_MS = 60_000;
 /** How many whole results in a row may disagree with their digests before a live query ends. */
 const WHOLE_MISMATCHES = 3;
 /** How long a body for a subscription not known yet waits for the kyber.subscribe calls in flight. */
@@ -229,12 +230,12 @@ export interface LiveQuery<T> extends AsyncIterable<LiveEvent<T>>, AsyncDisposab
   /** The result now: the first, then kept current by every change delivered (a list is changed in place). */
   readonly data: T;
   /** How many times the statement has run: once for the first result, then once per rerun. */
-  readonly runs: number;
+  readonly runCount: number;
   /**
    * How many times the result this client rebuilt from the worker's edits was found not to be the
    * worker's (a delivery missed or seen twice, or a digest that differs) and was made again.
    */
-  readonly repairs: number;
+  readonly repairCount: number;
   /** The changes, as they are delivered after the iteration starts; begun as soon as `watch()` resolves, every change since `initialData`. Ending a loop ends only that loop. */
   [Symbol.asyncIterator](): AsyncIterator<LiveEvent<T>>;
   /** One batch per delivery of changes, with the txids it covers. */
@@ -308,11 +309,11 @@ class LiveHandle<T> implements LiveQuery<T> {
     return this.#data as T;
   }
 
-  get runs(): number {
+  get runCount(): number {
     return this.#sub.runs;
   }
 
-  get repairs(): number {
+  get repairCount(): number {
     return this.#sub.repairs;
   }
 
@@ -539,7 +540,7 @@ interface State<T> {
 class Subscription<T> {
   readonly id: number;
   readonly statement: Statement<T>;
-  readonly options: LiveQueryOptions<T>;
+  readonly options: Subscribed<T>;
   readonly query: LiveHandle<T>;
   status: LiveStatus = "connecting";
   started = false;
@@ -557,7 +558,7 @@ class Subscription<T> {
   /** How many whole results in a row had another digest than the worker's. */
   wholeMismatches = 0;
 
-  constructor(id: number, statement: Statement<T>, options: LiveQueryOptions<T>, query: LiveHandle<T>) {
+  constructor(id: number, statement: Statement<T>, options: Subscribed<T>, query: LiveHandle<T>) {
     this.id = id;
     this.statement = statement;
     this.options = options;
@@ -609,11 +610,11 @@ export class LiveManager {
 
   /** One statement on the shared pool. */
   #query(text: string, params: readonly (string | null)[] = []): Promise<Result> {
-    return execute(this.#link.sql, this.#link.text, text, params, true);
+    return execute(this.#link.sql, text, params, true);
   }
 
   /** A live query of `statement`, once its first result is in. */
-  subscribe<T>(statement: Statement<T>, options: WatchOptions<T>): Promise<LiveQuery<T>> {
+  subscribe<T>(statement: Statement<T>, options: WatchOptions<T> & Subscribed<T>): Promise<LiveQuery<T>> {
     return new LiveHandle(this, statement, options).ready;
   }
 
@@ -681,7 +682,7 @@ export class LiveManager {
     }
   }
 
-  open<T>(statement: Statement<T>, options: LiveQueryOptions<T>, query: LiveHandle<T>): Subscription<T> {
+  open<T>(statement: Statement<T>, options: Subscribed<T>, query: LiveHandle<T>): Subscription<T> {
     const sub = new Subscription(this.#nextId++, statement, options, query);
     this.#subs.set(sub.id, sub);
     void this.#start().then(
@@ -695,7 +696,7 @@ export class LiveManager {
   #start(): Promise<Server> {
     this.#starting ??= (async () => {
       const link = this.#elsewhere ?? this.#link;
-      const there = (text: string): Promise<Result> => execute(link.sql, link.text, text, [], true);
+      const there = (text: string): Promise<Result> => execute(link.sql, text, [], true);
       const installed = (await there("select 1 from pg_extension where extname = 'kyber'")).rows.length > 0;
       if (!installed) throw new LiveError(NOT_INSTALLED);
       const [server, walLevel, version] = (await there("select kyber.server(), current_setting('wal_level'), current_setting('server_version_num')::int")).rows[0]!;
@@ -906,7 +907,7 @@ class Server {
     const h = await this.#link.sql.reserve();
     try {
       // Named, the subscription is answered for alone: a query of this client's that the worker put off holds back only its own.
-      const r = await execute(h, this.#link.text, "select seq::text, sub::text, body from kyber.next($1, $2, $3, $4, $5::pg_lsn, $6::int8)", [
+      const r = await execute(h, "select seq::text, sub::text, body from kyber.next($1, $2, $3, $4, $5::pg_lsn, $6::int8)", [
         this.channel,
         this.#after,
         String(Math.max(1, Math.round(ms))),
@@ -1004,7 +1005,7 @@ class Server {
     while (!this.#heard && !this.#stopped && Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, NUDGE_EVERY_MS).unref());
       if (this.#heard) break;
-      const waiting = await execute(this.#link.sql, this.#link.text, "select kyber.server()", [], true).then(
+      const waiting = await execute(this.#link.sql, "select kyber.server()", [], true).then(
         (r) => (JSON.parse(r.rows[0]![0] ?? "{}") as { waiting?: unknown }).waiting !== undefined,
         () => false,
       );
@@ -1020,9 +1021,9 @@ class Server {
     faults.channel?.(this.channel);
     void this.#nudgePrimary();
     try {
-      // The worker runs under a session's settings: this client's, and its zone, as the server reports it, so that their text is what a query here returns.
+      // The worker runs under a session's settings: this client's, and its zone, as the server reports it, so that their text is what a query here returns; an identity's, from db.as(), over them.
       const settings = Object.entries({ TimeZone: this.#link.sql.parameters.TimeZone ?? "UTC", ...this.#link.session?.(), ...sub.options.as?.settings }).flat();
-      const r = await execute(this.#link.sql, this.#link.text, "select id::text, epoch::text from kyber.subscribe($1, $2, $3::text[], $4::text[], $5::regrole)", [
+      const r = await execute(this.#link.sql, "select id::text, epoch::text from kyber.subscribe($1, $2, $3::text[], $4::text[], $5::regrole)", [
         this.channel,
         sub.statement.text,
         encode([...sub.statement.params]),
@@ -1099,7 +1100,7 @@ class Server {
     this.#ids.clear();
     for (const [sub, id] of held) {
       sub.resync = true;
-      void execute(this.#link.sql, this.#link.text, "select kyber.unsubscribe($1)", [id])
+      void execute(this.#link.sql, "select kyber.unsubscribe($1)", [id])
         .catch(() => {})
         .then(() => this.subscribe(sub));
     }
@@ -1112,7 +1113,7 @@ class Server {
     if (id === undefined) return;
     this.#ids.delete(sub);
     this.#byId.delete(id);
-    await execute(this.#link.sql, this.#link.text, "select kyber.unsubscribe($1)", [id]).catch(() => {});
+    await execute(this.#link.sql, "select kyber.unsubscribe($1)", [id]).catch(() => {});
   }
 
   async #listen(): Promise<void> {
@@ -1122,7 +1123,7 @@ class Server {
         if (this.#stopped) break;
         // A client of one connection, which postgres.js opens again after one is lost.
         const conn = (this.#conn ??= this.#link.open({ application_name: "kybersql live" }));
-        const r = await execute(conn, this.#link.text, "select seq::text, sub::text, body from kyber.next($1, $2, $3, $4)", [this.channel, this.#after, "5000", this.#epoch]);
+        const r = await execute(conn, "select seq::text, sub::text, body from kyber.next($1, $2, $3, $4)", [this.channel, this.#after, "5000", this.#epoch]);
         await this.#apply(r.rows as [string, string, string][], conn);
       } catch (e) {
         if (this.#stopped) break;
@@ -1165,6 +1166,7 @@ class Server {
     }
     const sub = this.#byId.get(id);
     if (!sub) return;
+    if (body.warning) return this.#warn(sub, body.warning as { message?: unknown });
     if (typeof body.error === "string") {
       this.#ids.delete(sub);
       this.#byId.delete(id);
@@ -1215,6 +1217,18 @@ class Server {
     this.#deliver(sub, { rows: held.rows, fields: held.fields }, txids, resynced);
   }
 
+  /** When each subscription was last warned about, so that a query slow at every rerun warns once a minute. */
+  readonly #warned = new WeakMap<Subscription<any>, number>();
+
+  /** A warning the worker sent about a query (a rerun that took long, a query its share of the worker held back), as a process warning: the query goes on. */
+  #warn(sub: Subscription<any>, warning: { message?: unknown }): void {
+    const now = Date.now();
+    if (now - (this.#warned.get(sub) ?? -Infinity) < WARN_EVERY_MS || typeof warning.message !== "string") return;
+    this.#warned.set(sub, now);
+    const text = sub.statement.text.replace(/\s+/g, " ").trim();
+    process.emitWarning(`A live query (${text.length > 80 ? `${text.slice(0, 79)}…` : text}): ${warning.message}`, "KyberWarning");
+  }
+
   /** Says what the subscriptions still without a first result wait for: to their handlers, else as a warning. */
   #waiting(wait: LiveWait): void {
     let told = false;
@@ -1249,7 +1263,7 @@ class Server {
     this.#ids.delete(sub);
     this.#byId.delete(id);
     this.#rows.delete(sub);
-    void execute(this.#link.sql, this.#link.text, "select kyber.unsubscribe($1)", [id]).catch(() => {});
+    void execute(this.#link.sql, "select kyber.unsubscribe($1)", [id]).catch(() => {});
     void this.subscribe(sub);
   }
 

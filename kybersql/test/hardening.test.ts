@@ -72,6 +72,35 @@ describe("connecting has a deadline", () => {
   });
 });
 
+describe("a cancel a server never answers", () => {
+  test("ends the statement within postgres.js's cancel_timeout, as a lost connection whose statement's fate is unknown", { timeout: 20_000 }, async () => {
+    // A server that takes the statement and says nothing more.
+    const server = await fakeServer(async (peer) => {
+      const first = await peer.next();
+      if (first.body.length === 12 || first.body.length === 8) return; // a cancel request, or an SSL request it would not get
+      peer.write(Buffer.concat([auth(0), ready()]));
+      await new Promise(() => {});
+    });
+    const c = new Postgres({ host: "127.0.0.1", port: server.port, user: "u", database: "d", ssl: "disable", max: 1 });
+    try {
+      const controller = new AbortController();
+      const { ms, error: e } = await timed(
+        (async () => {
+          const running = c.query("select pg_sleep(100)", [], { signal: controller.signal });
+          setTimeout(() => controller.abort(new Error("enough")), 100);
+          await running;
+        })(),
+      );
+      assert.ok(e instanceof ConnectionError && e.code === "CANCEL_UNANSWERED", String(e));
+      assert.ok(/whether the statement ran is unknown/.test((e as Error).message));
+      assert.ok(ms < 15_000, `took ${ms} ms`);
+    } finally {
+      await c.end();
+      await server.close();
+    }
+  });
+});
+
 describe("TLS", () => {
   const certs = certificates();
   after(() => certs.cleanup());
@@ -277,6 +306,23 @@ describe("the client against a server", { skip }, () => {
     });
     assert.equal(value, "committed");
     assert.deepEqual(await sql.query("select v from hard_t where id = 90"), [{ v: "kept" }]);
+  });
+
+  test("a transaction the server ends rejects with the server's error, not a lost connection", async () => {
+    const c = new Postgres(url!, { max: 1 });
+    try {
+      await assert.rejects(
+        c.transaction(async (tx) => {
+          await tx.query("set local idle_in_transaction_session_timeout = 50");
+          await new Promise((r) => setTimeout(r, 300));
+          await tx.query("select 1");
+        }),
+        (e: unknown) => e instanceof PostgresError && e.code === "25P03",
+      );
+      assert.deepEqual(await c.query("select 1 as one"), [{ one: 1 }]);
+    } finally {
+      await c.end();
+    }
   });
 
   test("a caught error a transaction does not recover from fails at COMMIT", async () => {
@@ -725,6 +771,80 @@ describe("the client against a server", { skip }, () => {
         }
       }
       await sql.query("drop table rename_load");
+    });
+
+    test("a statement retried after its table changed binds a json parameter as the text it was given", async () => {
+      await sql.query("drop table if exists retried_json");
+      await sql.query("create table retried_json (a int)");
+      await sql.query("insert into retried_json values (1)");
+      const text = "select $1::jsonb as j, $2::json as k, r.* from retried_json r";
+      const c = new Postgres(dbUrl, { max: 2 });
+      try {
+        const args = ['{"x":1}', '{"y":2}'];
+        for (let i = 0; i < 3; i++) assert.deepEqual(await c.query(text, args), [{ j: { x: 1 }, k: { y: 2 }, a: 1 }]);
+        await sql.query("alter table retried_json add column b int default 5");
+        // Here postgres.js learns the parameters' types from the server, and writes each for its type.
+        assert.deepEqual(await c.query(text, args), [{ j: { x: 1 }, k: { y: 2 }, a: 1, b: 5 }]);
+      } finally {
+        await c.end();
+      }
+      await sql.query("drop table retried_json");
+    });
+
+    test("a column renamed: every later run works, on a statement the client no longer names", async () => {
+      await sql.query("drop table if exists renamed_once");
+      await sql.query("create table renamed_once (a int, b int)");
+      await sql.query("insert into renamed_once values (1, 2)");
+      const text = "select * from renamed_once";
+      for (const max of [2, 1]) {
+        const c = new Postgres(dbUrl, { max });
+        const b = max === 2 ? "b" : "c2";
+        try {
+          for (let i = 0; i < 3; i++) await c.query(text);
+          await sql.query(`alter table renamed_once rename column ${b} to c${max}`);
+          // A pool of one connection reports it once, since statements behind it may have run.
+          if (max === 1) await assert.rejects(c.query(text), (e: { code?: string }) => e.code === "0A000");
+          for (let i = 0; i < 5; i++) assert.deepEqual(await c.query(text), [{ a: 1, [`c${max}`]: 2 }]);
+          // In a transaction too, which the statement still named would fail for that connection's life.
+          assert.deepEqual(await c.transaction((tx) => tx.query(text)), [{ a: 1, [`c${max}`]: 2 }]);
+        } finally {
+          await c.end();
+        }
+      }
+      await sql.query("drop table renamed_once");
+    });
+
+    test("a write with parameters is parsed afresh: a column retyped under it stores what a new connection would", async () => {
+      const c = new Postgres(dbUrl, { max: 1, connection: { TimeZone: "UTC" } });
+      try {
+        await sql.query("drop table if exists fresh_zip");
+        await sql.query("create table fresh_zip (id serial primary key, zip int, at timestamp)");
+        const ins = "insert into fresh_zip (zip) values ($1)";
+        const at = "with w as (insert into fresh_zip (at) values ($1) returning id) select id from w";
+        const up = "update fresh_zip set zip = $1 where id = $2";
+        for (let i = 0; i < 3; i++) {
+          await c.query(ins, ["1234"]);
+          await c.query(at, ["2026-01-01 00:00:00"]);
+          await c.query(up, ["1", "1"]);
+        }
+        await sql.query("alter table fresh_zip alter zip type text, alter at type timestamptz");
+        const [{ id }] = (await c.query<{ id: number }>("insert into fresh_zip (zip) values ($1) returning id", ["01234"])) as [{ id: number }];
+        await c.query(ins, ["01234"]);
+        const [{ id: atId }] = (await c.query<{ id: number }>(at, ["2026-06-01 12:00:00+05"])) as [{ id: number }];
+        await c.query(up, ["00042", String(id)]);
+        assert.deepEqual(await sql.query("select zip from fresh_zip where zip like '0%' order by id"), [{ zip: "00042" }, { zip: "01234" }]);
+        assert.deepEqual(await c.query("select at::text as at from fresh_zip where id = $1", [atId]), [{ at: "2026-06-01 07:00:00+00" }]);
+        // Reads stay named and cached, as do writes with no parameters, whose text has no type to keep.
+        const read = "select count(*)::int4 as n from fresh_zip where zip = $1";
+        for (let i = 0; i < 2; i++) await c.query(read, ["01234"]);
+        await c.query("update fresh_zip set at = null where id = 0");
+        const prepared = (await c.query<{ statement: string }>("select statement from pg_prepared_statements order by statement")).map((r) => r.statement);
+        assert.ok(prepared.includes(read) && prepared.includes("update fresh_zip set at = null where id = 0"), String(prepared));
+        for (const w of [ins, at, up]) assert.ok(!prepared.includes(w), w);
+      } finally {
+        await c.end();
+      }
+      await sql.query("drop table fresh_zip");
     });
 
     test("a client of one connection cannot retry behind statements already sent, and fails once", async () => {

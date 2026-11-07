@@ -26,7 +26,7 @@ describe("queries that differ by parameters or identity", { skip }, () => {
   };
   type Note = { id: number; owner: number; body: string };
   /** A live list of `notes` as an identity: the role `family_user`, with `app.user` set to it. */
-  const watchAs = (user: number, text = "select id, owner, body from notes order by id") => sql.watch<Note>(text, [], { key: (r) => r.id, as: { role: "family_user", settings: { "app.user": String(user) } } });
+  const watchAs = (user: number, text = "select id, owner, body from notes order by id") => sql.as({ role: "family_user", settings: { "app.user": String(user) } }).watch<Note>(text, [], { key: (r) => r.id });
   const owners = (rows: readonly Note[]) => [...new Set(rows.map((r) => r.owner))];
 
   before(async () => {
@@ -70,7 +70,7 @@ describe("queries that differ by parameters or identity", { skip }, () => {
   });
 
   test("a setting Postgres itself reads keeps a plan per value: it can change what the statement parses to", async () => {
-    const at = (zone: string) => sql.watch<{ t: string }>("select '2020-01-01 00:00'::timestamptz::text as t from notes limit 1", [], { as: { settings: { TimeZone: zone } } });
+    const at = (zone: string) => sql.as({ settings: { TimeZone: zone } }).watch<{ t: string }>("select '2020-01-01 00:00'::timestamptz::text as t from notes limit 1", []);
     const lives = await Promise.all([at("UTC"), at("Asia/Tokyo")]);
     assert.equal((await server()).plans, 2);
     assert.notDeepEqual(lives[0]!.data, lives[1]!.data);
@@ -232,7 +232,7 @@ describe("queries that differ by parameters or identity", { skip }, () => {
         await sql.query("analyze claimed");
         try {
           const plans = (await server()).plans;
-          const lives = await Promise.all([0, 1, 2, 3].map((u) => sql.watch<{ id: number; owner: number }>("select id, owner from claimed order by id", [], { key: (r) => r.id, as: { role: "family_user", settings: { "request.jwt.claims": JSON.stringify({ sub: String(u) }) } } })));
+          const lives = await Promise.all([0, 1, 2, 3].map((u) => sql.as({ role: "family_user", settings: { "request.jwt.claims": JSON.stringify({ sub: String(u) }) } }).watch<{ id: number; owner: number }>("select id, owner from claimed order by id", [], { key: (r) => r.id })));
           assert.equal((await server()).plans - plans, 1);
           const write = "update claimed set id = id where owner in (0, 1, 2, 3)";
           await warm(lives, write);
@@ -364,7 +364,7 @@ describe("queries that differ by parameters or identity", { skip }, () => {
         declare seen text := current_setting('app.seen', true); ignored text;
         begin ignored := set_config('app.seen', current_setting('app.user'), false); return seen; end $$`);
       const text = "select id, owner, leaves_a_mark() as seen from notes order by id";
-      const lives = await Promise.all([0, 1, 2].map((u) => sql.watch<Note & { seen: string | null }>(text, [], { key: (r) => r.id, as: { role: "family_user", settings: { "app.user": String(u) } } })));
+      const lives = await Promise.all([0, 1, 2].map((u) => sql.as({ role: "family_user", settings: { "app.user": String(u) } }).watch<Note & { seen: string | null }>(text, [], { key: (r) => r.id })));
       const write = "update notes set body = body || '.' where id <= 15";
       await warm(lives, write);
       const { families } = await counted(lives, write);
@@ -408,7 +408,7 @@ describe("queries that differ by parameters or identity", { skip }, () => {
 
     test("a statement the plan cache gives custom plans runs per query, on the plan it would have had alone", async () => {
       const text = "select id from rows_f where owner = $1 order by id";
-      const lives = await Promise.all([33, 34].map((o) => sql.watch<{ id: number }>(text, [o], { key: (r) => r.id, as: { settings: { plan_cache_mode: "force_custom_plan" } } })));
+      const lives = await Promise.all([33, 34].map((o) => sql.as({ settings: { plan_cache_mode: "force_custom_plan" } }).watch<{ id: number }>(text, [o], { key: (r) => r.id })));
       const write = "update rows_f set body = body || '.' where owner in (33, 34)";
       await warm(lives, write);
       assert.equal((await counted(lives, write)).families, 0);

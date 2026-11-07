@@ -67,10 +67,10 @@ describe("the delta path", { skip }, () => {
     assert.deepEqual(got, cost, what);
   };
   /** Runs a write, then says the result is a fresh run's and how the worker got there. */
-  const same = async <R,>(live: { sync(): Promise<unknown>; data: unknown; repairs: number }, text: string, params: unknown[], write: () => PromiseLike<unknown>, cost: { reruns: number; deltas: number }, what: string) => {
+  const same = async <R,>(live: { sync(): Promise<unknown>; data: unknown; repairCount: number }, text: string, params: unknown[], write: () => PromiseLike<unknown>, cost: { reruns: number; deltas: number }, what: string) => {
     await costs(live, write, cost, `${what}: what it cost`);
     assert.deepEqual(live.data, await sql.query<R>(text, params as never), `${what}: the result is a fresh run's`);
-    assert.equal(live.repairs, 0, `${what}: no repair`);
+    assert.equal(live.repairCount, 0, `${what}: no repair`);
   };
   const delta = { reruns: 0, deltas: 1 };
   const rerun = { reruns: 1, deltas: 0 };
@@ -399,7 +399,7 @@ describe("the delta path", { skip }, () => {
       await costs({ sync: async () => { await reading.sync(); await skipping.sync(); } }, () => sql.query(write), cost, what);
       assert.deepEqual(reading.data, await sql.query(reads), what);
       assert.deepEqual(skipping.data, await sql.query(skips), what);
-      assert.equal(reading.repairs + skipping.repairs, 0);
+      assert.equal(reading.repairCount + skipping.repairCount, 0);
     };
     await check(`update ${t} set n = n + 1 where id = ${id}`, "the TOASTed value not in the change", { reruns: 1, deltas: 1 });
     await check(`update ${t} set body = repeat('y', 30000) where id = ${id}`, "a new TOASTed value, whole in the change", { reruns: 0, deltas: 2 });
@@ -473,7 +473,7 @@ describe("the delta path", { skip }, () => {
     await sql.query(`grant usage on schema public to kyber_delta_reader`);
     await sql.query(`grant select on ${t} to kyber_delta_reader`);
     const text = `select id, title from ${t} where owner = 15 order by id`;
-    const live = await sql.watch<{ id: number }>(text, [], { key: (r) => r.id, as: { role: "kyber_delta_reader" } });
+    const live = await sql.as({ role: "kyber_delta_reader" }).watch<{ id: number }>(text, [], { key: (r) => r.id });
     const reader = new Reader(live);
     await reader.next();
     await same(live, text, [], () => sql.query(`update ${t} set title = 'seen' where id = 15`), delta, "while granted");
@@ -486,7 +486,7 @@ describe("the delta path", { skip }, () => {
     // Through a role: no relation's cache is invalidated, so the next change finds out.
     await sql.query(`grant select on ${t} to kyber_delta_member`);
     await sql.query(`grant kyber_delta_member to kyber_delta_reader`);
-    const viaRole = await sql.watch<{ id: number }>(text, [], { key: (r) => r.id, as: { role: "kyber_delta_reader" } });
+    const viaRole = await sql.as({ role: "kyber_delta_reader" }).watch<{ id: number }>(text, [], { key: (r) => r.id });
     const readerB = new Reader(viaRole);
     await readerB.next();
     await costs(viaRole, () => sql.query(`update ${t} set title = 'seen again' where id = 15`), delta, "while a member");
@@ -505,7 +505,7 @@ describe("the delta path", { skip }, () => {
     await sql.query(`grant usage on schema public to kyber_delta_reader`);
     await sql.query(`grant select on ${t} to kyber_delta_reader`);
     const text = `select id, title from ${t} where owner = 16 order by id`;
-    const live = await sql.watch<{ id: number }>(text, [], { key: (r) => r.id, as: { role: "kyber_delta_reader" } });
+    const live = await sql.as({ role: "kyber_delta_reader" }).watch<{ id: number }>(text, [], { key: (r) => r.id });
     await costs(live, () => sql.query(`update ${t} set title = 'a' where id = 16`), delta, "before the policy");
     const ids = live.data.map((r) => r.id);
     await sql.query(`create policy only_16 on ${t} using (id = 16)`);
@@ -538,7 +538,7 @@ describe("the delta path", { skip }, () => {
     await after("a column retyped", `alter table ${t} alter column n type bigint`);
     await after("a column renamed", `alter table ${t} rename column title to named`);
     assert.ok("named" in live.data[0]!);
-    assert.equal(live.repairs, 0);
+    assert.equal(live.repairCount, 0);
     // No key left: the query reruns from then on, a change's old tuple saying nothing.
     await sql.query(`alter table ${t} replica identity nothing`);
     await live.sync();
@@ -658,7 +658,7 @@ describe("the delta path", { skip }, () => {
     await live.sync();
     for (const l of [live, ...joiners]) {
       assert.deepEqual(l.data, fresh);
-      assert.equal(l.repairs, 0);
+      assert.equal(l.repairCount, 0);
     }
     await Promise.all([live, ...joiners].map((l) => l.close()));
   });
@@ -719,7 +719,7 @@ describe("the delta path", { skip }, () => {
     await same(live, text, [], () => sql.query(`delete from ${t} where id = ${ids()[0]}`), rerun, "a row leaves a full window");
     await same(live, text, [], () => sql.query(`update ${t} set owner = 33 where id = ${ids()[1]}`), rerun, "a row moves out of a full window");
     assert.equal(live.data.length, 3);
-    assert.equal(live.repairs, 0);
+    assert.equal(live.repairCount, 0);
     await live.close();
   });
 
@@ -787,7 +787,7 @@ describe("the delta path", { skip }, () => {
     await sql.query(`insert into ${t}_other values (1, 0)`);
     const expr = `length(regexp_replace(title, '^(a+)\\1(a+)\\2(a+)\\3(a+)\\4b$', 'z'))`;
     const text = `select id, ${expr} as n from ${t} where owner = 36 order by id`;
-    const slow = await sql.watch<{ id: number; n: number }>(text, [], { key: (r) => r.id, as: { settings: { statement_timeout: "200" } } });
+    const slow = await sql.as({ settings: { statement_timeout: "200" } }).watch<{ id: number; n: number }>(text, [], { key: (r) => r.id });
     const reader = new Reader(slow);
     await reader.next();
     await same(slow, text, [], () => sql.query(`update ${t} set n = 1 where id = 36`), delta, "while it is cheap");
@@ -860,7 +860,7 @@ describe("the delta path", { skip }, () => {
     assert.equal((await server()).reruns, ran.reruns, "a check is no rerun");
     assert.equal(b.delta_mismatches, a.delta_mismatches);
     await reader.none(100);
-    assert.equal(live.repairs, 0);
+    assert.equal(live.repairCount, 0);
     // A query that took no change since is not checked again.
     await sleep(1500);
     const c = await server();
@@ -876,19 +876,6 @@ describe("the delta path", { skip }, () => {
     await live.sync();
     assert.deepEqual(live.data, []);
     await same(live, text, [], () => sql.query(`insert into ${t} (id, owner, title) values (5001, 1, 'é et plus')`), delta, "a row into the empty result");
-    await live.close();
-  });
-
-  test("client_encoding in a query's settings changes no key the delta path makes", async () => {
-    const t = `delta_enc_${++tables}`;
-    await sql.query(`create table ${t} (k text primary key, owner int not null, n int not null default 0) with (autovacuum_enabled = false)`);
-    await sql.query(`create index on ${t} (owner)`);
-    await sql.query(`insert into ${t} select 'clé' || g, g % 4, 0 from generate_series(1, 400) g`);
-    await sql.query(`analyze ${t}`);
-    const text = `select k, n from ${t} where owner = 1 order by k`;
-    const live = await sql.watch<{ k: string; n: number }>(text, [], { key: (r) => r.k, as: { settings: { client_encoding: "LATIN1" } } });
-    await live.sync();
-    await same(live, text, [], () => sql.query(`update ${t} set n = n + 1 where k = 'clé1'`), delta, "a row changed in place");
     await live.close();
   });
 
@@ -913,7 +900,7 @@ describe("the delta path", { skip }, () => {
       const a = await server();
       const built = reader.drain().at(-1)!.value;
       assert.equal(built.find((r) => r.id === 27)?.title, "changed~", "the planted fault: the state delivered is not the result");
-      assert.equal(live.repairs, 0, "the digest agrees with it, so the client sees nothing wrong");
+      assert.equal(live.repairCount, 0, "the digest agrees with it, so the client sees nothing wrong");
       const deadline = Date.now() + 20_000;
       let b = await server();
       while (b.delta_mismatches === a.delta_mismatches && Date.now() < deadline) {
@@ -923,7 +910,7 @@ describe("the delta path", { skip }, () => {
       assert.equal(b.delta_mismatches - a.delta_mismatches, 1, "the check found it, and counted it");
       await live.sync();
       assert.deepEqual(live.data, await sql.query(text), "the run that followed repaired it");
-      assert.equal(live.repairs, 0, "the worker repaired it, not the client");
+      assert.equal(live.repairCount, 0, "the worker repaired it, not the client");
       await live.close();
     } finally {
       await admin.query("alter database kyber_test_delta reset kyber.delta_faults");

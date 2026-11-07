@@ -8,7 +8,7 @@
 //   await db.transaction(async (tx) => { await tx.query(addTodo, { owner, title }); });
 //   await using live = await db.watch(listTodos, { owner }, { onAdded(e) {} });           // the same query, live
 //   await db.end();
-import { type Cancel, connect, control, endsTransaction, execute, executeRows, refuse, type Field, type Link, type PgHandle, type Typed } from "./client.ts";
+import { type As, as as identityAs, type Cancel, connect, control, endsTransaction, execute, executeRows, refuse, writes, type Field, type Link, type Naming, type PgHandle, type Typed } from "./client.ts";
 import { LiveManager, type LiveQuery, sameColumns, staleColumns, type Statement, type WatchOptions } from "./live.ts";
 import { type Options, resolve } from "./options.ts";
 import { type PostgresQuery, type StandardQueryV1, standardQuery, type StandardTypedV1 } from "./standard.ts";
@@ -47,6 +47,32 @@ export type Watchable<Q extends PostgresQuery> = 0 extends 1 & StandardTypedV1.I
       ? Q
       : WatchNeedsATotalOrder
     : Q;
+
+/**
+ * Whom statements run as: a role the client's own may `SET ROLE` to, and settings for it
+ * (`{ "request.jwt.claims": … }`), so that row-level security filters each as that user's own.
+ */
+export interface Identity {
+  role?: string;
+  settings?: Record<string, string>;
+}
+
+/** What `db.as()` gives: the client's statements, live queries and transactions, each run as an identity, over the client's own pool. */
+export interface Queryable {
+  /** A statement as text, with `$1`, `$2` placeholders and its row typed by hand: every row the statement returned. */
+  query<R = Row>(text: string, params?: readonly unknown[], options?: QueryOptions): Promise<R[]>;
+  /** A Standard Query, such as a Reylo `.sql` import: its input in, its output back. */
+  query<Q extends PostgresQuery>(query: Q, ...args: [...StandardQueryV1.InferArgs<Q>, options?: QueryOptions]): Promise<StandardTypedV1.InferOutput<Q>>;
+  /** A statement as text, live, its row typed by hand. */
+  watch<R = Row>(text: string, params?: readonly unknown[], options?: WatchOptions<R[]>): Promise<LiveQuery<R[]>>;
+  /** A Standard Query, live. */
+  watch<Q extends PostgresQuery>(
+    query: Watchable<Q>,
+    ...args: [...StandardQueryV1.InferArgs<Q>, options?: WatchOptions<StandardTypedV1.InferOutput<Q>>]
+  ): Promise<LiveQuery<StandardTypedV1.InferOutput<Q>>>;
+  /** An interactive transaction, every statement in it as the identity. */
+  transaction<T>(fn: (tx: Transaction) => Promise<T>, options?: TransactionOptions): Promise<T>;
+}
 
 /** A transaction, or a savepoint inside one: the statements it runs, and transactions nested in it. */
 export interface Transaction {
@@ -102,7 +128,7 @@ function builder(fields: Field[]): RowBuilder {
   return b;
 }
 
-function rowDecoder(types: Types, text: boolean): RowDecoder {
+function rowDecoder(types: Types): RowDecoder {
   return {
     /** Rows written by hand, as objects whose values are decoded by each column's type. */
     decode(rows, fields) {
@@ -132,7 +158,7 @@ function rowDecoder(types: Types, text: boolean): RowDecoder {
     learn(fields, h, shared) {
       const oids = fields.map((f) => f.type);
       if (types.missing(oids).length === 0) return undefined;
-      return types.learn(oids, (q) => execute(h, text, q, []).then((r) => r.rows), shared);
+      return types.learn(oids, (q) => execute(h, q, []).then((r) => r.rows), shared);
     },
   };
 }
@@ -168,6 +194,12 @@ function statementOf(q: unknown, input: unknown, signal: AbortSignal | undefined
   return typeof q === "string" ? fromText(q, input, cancel, rows) : fromStandard(q, input, cancel);
 }
 
+/** A typed query's columns as parsers, one function for the query, each column by its name. */
+function parsersOf(columns: readonly StandardQueryV1.Column[]): Typed {
+  const decoders = new Map(columns.map((c) => [c.name, c.decode.bind(c) as (text: string) => unknown]));
+  return { parsers: (c) => decoders.get(c.name) ?? null };
+}
+
 /** What a query's members give for decoding each value once, kept per query; none where two columns share a name, which rows keyed by name cannot hold. */
 const typings = new WeakMap<object, { decoders: Typed; names: readonly string[] } | null>();
 function typedOf<T>(q: StandardQueryV1.Query): { typed?: NonNullable<Statement<T>["typed"]> } {
@@ -177,7 +209,7 @@ function typedOf<T>(q: StandardQueryV1.Query): { typed?: NonNullable<Statement<T
   let t = typings.get(q);
   if (t === undefined) {
     const names = columns.map((c) => c.name);
-    t = new Set(names).size === names.length ? { decoders: { decoders: new Map(columns.map((c) => [c.name, c.decode.bind(c) as (text: string) => unknown])) }, names } : null;
+    t = new Set(names).size === names.length ? { decoders: parsersOf(columns), names } : null;
     typings.set(q, t);
   }
   return t ? { typed: { ...t, output: (rows) => output.call(q, rows) as T } } : {};
@@ -190,14 +222,17 @@ function typedOf<T>(q: StandardQueryV1.Query): { typed?: NonNullable<Statement<T
  * every other type the client does not know is, rather than reporting a statement that ran as one
  * that failed. The next result with that type looks it up again.
  */
-function run<T>(h: PgHandle, link: Link, s: Statement<T>, shared: boolean): Promise<T> {
+function run<T>(h: PgHandle, link: Link, s: Statement<T>, where: Naming["where"], as?: As): Promise<T> {
   const cancel = s.cancel;
   if (cancel?.signal.aborted) return Promise.reject(cancel.signal.reason);
+  const shared = where === "pool";
+  const unnamed = link.naming[where].unnamed;
+  // A statement that writes with parameters is parsed afresh each time: a named one keeps the parameter types of its first parse, so after a column is retyped a value could be stored as another.
+  const naming = (unnamed.size > 0 && unnamed.has(s.text)) || (s.params.length > 0 && writes(s.text)) ? undefined : link.naming[where];
   const typed = s.typed;
-  if (typed && link.decodes)
-    return executeRows(h, s.text, s.params, shared, (r) => typed.output(sameColumns(r.fields, typed.names) ? r.rows : stale(r.fields, typed.names)), typed.decoders, cancel);
+  if (typed) return executeRows(h, s.text, s.params, shared, (r) => typed.output(sameColumns(r.fields, typed.names) ? r.rows : stale(r.fields, typed.names)), typed.decoders, cancel, naming, as);
   const direct = s.direct;
-  if (direct && link.decodes)
+  if (direct)
     return executeRows(
       h,
       s.text,
@@ -213,8 +248,10 @@ function run<T>(h: PgHandle, link: Link, s: Statement<T>, shared: boolean): Prom
       },
       undefined,
       cancel,
+      naming,
+      as,
     );
-  return execute(h, link.text, s.text, s.params, shared, cancel, true).then((r) => {
+  return execute(h, s.text, s.params, shared, cancel, naming, as).then((r) => {
     const learning = s.learn?.(r.fields, h, shared);
     if (!learning) return s.decode(r.rows, r.fields);
     return learning.then(
@@ -222,6 +259,35 @@ function run<T>(h: PgHandle, link: Link, s: Statement<T>, shared: boolean): Prom
       () => s.decode(r.rows, r.fields),
     );
   });
+}
+
+/**
+ * The settings that change the text of a value this client decodes (values.ts), so that a value
+ * would read as another, or as its text: DateStyle (dates and timestamps), IntervalStyle
+ * (intervals), extra_float_digits (a float's digits, below 1 fewer than it holds), and
+ * client_encoding (every value, read as UTF-8). bytea_output is not among them: both of its forms
+ * are read. TimeZone is not either: a timestamptz is read as the instant its offset says.
+ */
+const DECODING = new Set(["datestyle", "intervalstyle", "extra_float_digits", "client_encoding"]);
+
+/** An identity as set_config's names and values, refused where it is not one; undefined where it sets nothing. */
+function identityOf(identity: unknown): As | undefined {
+  if (identity === null || typeof identity !== "object") throw new TypeError("as() takes an identity: { role, settings }");
+  const { role, settings, ...rest } = identity as Identity;
+  const extra = Object.keys(rest);
+  if (extra.length) throw new TypeError(`An identity has a role and settings, not ${extra.join(", ")}`);
+  if (role !== undefined && (typeof role !== "string" || role === "")) throw new TypeError("An identity's role is a role's name");
+  const names: string[] = [];
+  const values: string[] = [];
+  if (role !== undefined) names.push("role"), values.push(role);
+  for (const [name, value] of Object.entries(settings ?? {})) {
+    if (typeof value !== "string") throw new TypeError(`An identity's setting ${name} is text, not ${typeof value}`);
+    if (name.toLowerCase() === "role" || name.toLowerCase() === "session_authorization") throw new TypeError(`An identity's role is its role, not the setting ${name}`);
+    if (DECODING.has(name.toLowerCase())) throw new TypeError(`An identity cannot set ${name}, which changes the text this client reads a value from`);
+    names.push(name);
+    values.push(value);
+  }
+  return names.length ? identityAs(names, values) : undefined;
 }
 
 /** How long a connection waits for a cancel request to go out before it goes back to the pool. */
@@ -233,7 +299,7 @@ const CANCEL_WAIT_MS = 5000;
  * and a statement already on the wire behind a slow one could not be taken back. Here nothing is
  * behind it, and the connection goes back to the pool only once the request has been answered.
  */
-async function alone<T>(link: Link, s: Statement<T>): Promise<T> {
+async function alone<T>(link: Link, s: Statement<T>, as?: As): Promise<T> {
   const cancel = s.cancel!;
   const { signal } = cancel;
   if (signal.aborted) throw signal.reason;
@@ -256,7 +322,7 @@ async function alone<T>(link: Link, s: Statement<T>): Promise<T> {
     );
   });
   try {
-    return await run(h, link, s, false);
+    return await run(h, link, s, "alone", as);
   } finally {
     const release = () => h.release();
     if (cancel.request) void Promise.race([cancel.request, new Promise((r) => setTimeout(r, CANCEL_WAIT_MS).unref())]).then(release);
@@ -319,7 +385,7 @@ class Tx implements Transaction {
       const s = statementOf(q, input, options?.signal, this.#rows);
       // The COMMIT that follows would answer COMMIT with nothing open, and the function's writes would read as committed.
       if (endsTransaction(s.text)) throw new TypeError("A transaction ends with its function: it commits when the function resolves, and rolls back when it throws");
-      return run(this.#h, this.#link, s, false);
+      return run(this.#h, this.#link, s, "transaction");
     } catch (e) {
       // A value that cannot be bound rejects the statement, as a server's error would, rather than throwing where it is written.
       return Promise.reject(e);
@@ -368,10 +434,87 @@ class Tx implements Transaction {
 }
 
 /** A Postgres client: a pool of connections, statements as text or Standard Queries, transactions and live queries. */
+/** The client's statements, live queries and transactions, as an identity or as the client's own role. */
+class Scope implements Queryable {
+  readonly #link: Link;
+  readonly #rows: RowDecoder;
+  readonly #manager: LiveManager;
+  readonly #as: As | undefined;
+  readonly #identity: Identity | undefined;
+
+  constructor(link: Link, rows: RowDecoder, manager: LiveManager, identity?: Identity) {
+    this.#link = link;
+    this.#rows = rows;
+    this.#manager = manager;
+    this.#as = identity && identityOf(identity);
+    this.#identity = this.#as && identity;
+  }
+
+  query(q: unknown, input?: unknown, options?: QueryOptions): Promise<any> {
+    try {
+      const s = statementOf(q, input, options?.signal, this.#rows);
+      return s.cancel ? alone(this.#link, s, this.#as) : run(this.#link.sql, this.#link, s, "pool", this.#as);
+    } catch (e) {
+      // A value that cannot be bound rejects the statement, as a server's error would, rather than throwing where it is written.
+      return Promise.reject(e);
+    }
+  }
+
+  watch(q: unknown, input?: unknown, options?: WatchOptions<any>): Promise<LiveQuery<any>> {
+    try {
+      if (options && "as" in options) throw new TypeError("A live query runs as an identity through as(): db.as({ role, settings }).watch(…)");
+      const identity = this.#identity;
+      return this.#manager.subscribe(statementOf(q, input, undefined, this.#rows), identity ? { ...(options ?? {}), as: { ...identity } } : (options ?? {}));
+    } catch (e) {
+      return Promise.reject(e);
+    }
+  }
+
+  async transaction<T>(fn: (tx: Transaction) => Promise<T>, options: TransactionOptions = {}): Promise<T> {
+    const begin = transactionMode(options);
+    const link = this.#link;
+    // A connection of the pool's for this transaction alone, with kybersql's own BEGIN and COMMIT:
+    // a statement that failed and that the function caught (and recovered from, with a
+    // savepoint) is the function's business, and only the server's answer to COMMIT says whether
+    // the transaction committed. Released, postgres.js closes a connection left in a transaction.
+    let h: Awaited<ReturnType<Link["sql"]["reserve"]>>;
+    try {
+      h = await link.sql.reserve();
+    } catch (e) {
+      throw translate(e);
+    }
+    const tx = new Tx(h, link, this.#rows);
+    try {
+      const began = control(h, begin);
+      // The identity for the whole transaction, its savepoints included: local to it, so it ends with it.
+      const as = this.#as ? execute(h, this.#as.text, this.#as.params) : undefined;
+      let value: T;
+      try {
+        await began;
+        await as;
+        value = await fn(tx);
+      } catch (e) {
+        // Ended before what ends it is sent: a statement issued behind it would run outside the transaction, and persist.
+        Tx.end(tx);
+        await control(h, "rollback").catch(() => {});
+        throw e;
+      }
+      Tx.end(tx);
+      // A COMMIT of a failed transaction answers ROLLBACK: it did not commit.
+      if ((await control(h, "commit")) === "ROLLBACK") throw new Error("The transaction did not commit: a statement in it failed");
+      return value;
+    } finally {
+      h.release();
+    }
+  }
+}
+
 export class Postgres {
   readonly #link: Link;
   readonly #rows: RowDecoder;
   readonly #manager: LiveManager;
+  /** The client's own statements, as its own role. */
+  readonly #own: Scope;
   /** The server live queries go to, when not this client's own. */
   readonly #elsewhere: Link | undefined;
 
@@ -379,10 +522,11 @@ export class Postgres {
   constructor(url?: string | Options, options: Options = {}) {
     if (typeof url === "object") [url, options] = [undefined, url];
     this.#link = connect(resolve(url, options), Math.max(1, options.max ?? 10));
-    this.#rows = rowDecoder(new Types(), this.#link.text);
+    this.#rows = rowDecoder(new Types());
     const { host: _host, port: _port, database: _database, ...credentials } = options;
     this.#elsewhere = options.live ? connect(resolve(options.live, credentials), Math.max(1, options.max ?? 10)) : undefined;
     this.#manager = new LiveManager(this.#link, this.#elsewhere);
+    this.#own = new Scope(this.#link, this.#rows, this.#manager);
   }
 
   /** A statement as text, with `$1`, `$2` placeholders and its row typed by hand: every row the statement returned. */
@@ -390,13 +534,7 @@ export class Postgres {
   /** A Standard Query, such as a Reylo `.sql` import: its input in, its output back. */
   query<Q extends PostgresQuery>(query: Q, ...args: [...StandardQueryV1.InferArgs<Q>, options?: QueryOptions]): Promise<StandardTypedV1.InferOutput<Q>>;
   query(q: unknown, input?: unknown, options?: QueryOptions): Promise<any> {
-    try {
-      const s = statementOf(q, input, options?.signal, this.#rows);
-      return s.cancel ? alone(this.#link, s) : run(this.#link.sql, this.#link, s, true);
-    } catch (e) {
-      // A value that cannot be bound rejects the statement, as a server's error would, rather than throwing where it is written.
-      return Promise.reject(e);
-    }
+    return this.#own.query(q, input, options);
   }
 
   /**
@@ -416,50 +554,25 @@ export class Postgres {
     ...args: [...StandardQueryV1.InferArgs<Q>, options?: WatchOptions<StandardTypedV1.InferOutput<Q>>]
   ): Promise<LiveQuery<StandardTypedV1.InferOutput<Q>>>;
   watch(q: unknown, input?: unknown, options?: WatchOptions<any>): Promise<LiveQuery<any>> {
-    try {
-      return this.#manager.subscribe(statementOf(q, input, undefined, this.#rows), options ?? {});
-    } catch (e) {
-      return Promise.reject(e);
-    }
+    return this.#own.watch(q, input, options);
   }
 
   /**
    * An interactive transaction: BEGIN, then `fn` with a transaction to run statements on, then
    * COMMIT when it resolves and ROLLBACK when it throws.
    */
-  async transaction<T>(fn: (tx: Transaction) => Promise<T>, options: TransactionOptions = {}): Promise<T> {
-    const begin = transactionMode(options);
-    const link = this.#link;
-    // A connection of the pool's for this transaction alone, with kybersql's own BEGIN and COMMIT:
-    // a statement that failed and that the function caught (and recovered from, with a
-    // savepoint) is the function's business, and only the server's answer to COMMIT says whether
-    // the transaction committed. Released, postgres.js closes a connection left in a transaction.
-    let h: Awaited<ReturnType<Link["sql"]["reserve"]>>;
-    try {
-      h = await link.sql.reserve();
-    } catch (e) {
-      throw translate(e);
-    }
-    const tx = new Tx(h, link, this.#rows);
-    try {
-      const began = control(h, begin);
-      let value: T;
-      try {
-        await began;
-        value = await fn(tx);
-      } catch (e) {
-        // Ended before what ends it is sent: a statement issued behind it would run outside the transaction, and persist.
-        Tx.end(tx);
-        await control(h, "rollback").catch(() => {});
-        throw e;
-      }
-      Tx.end(tx);
-      // A COMMIT of a failed transaction answers ROLLBACK: it did not commit.
-      if ((await control(h, "commit")) === "ROLLBACK") throw new Error("The transaction did not commit: a statement in it failed");
-      return value;
-    } finally {
-      h.release();
-    }
+  transaction<T>(fn: (tx: Transaction) => Promise<T>, options?: TransactionOptions): Promise<T> {
+    return this.#own.transaction(fn, options);
+  }
+
+  /**
+   * The client's statements, live queries and transactions, each run as `identity`: its role, which
+   * the client's own must be able to `SET ROLE` to, and its settings, each local to the statement or
+   * transaction it is for, over this client's pool. Live queries with the same statement,
+   * parameters, role and settings share one rerun.
+   */
+  as(identity: Identity): Queryable {
+    return new Scope(this.#link, this.#rows, this.#manager, identity);
   }
 
   /** Closes every connection, the live queries' included, once what was sent is answered. */

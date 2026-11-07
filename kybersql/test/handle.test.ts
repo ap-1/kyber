@@ -27,9 +27,10 @@ describe("a live query's handle", { skip }, () => {
     await admin.end();
   });
 
-  test("a resync of more rows and events than a call takes as arguments", { timeout: 120_000 }, async () => {
+  // Past what a call takes as arguments (about 125,000 on Node 26), and no more, since the client diffs every row: 40 s of CPU for 200,000 under a loaded machine.
+  test("a resync of more rows and events than a call takes as arguments", { timeout: 400_000 }, async () => {
     await db.query("create table big (id int primary key, v int not null)");
-    await db.query("insert into big select g, 0 from generate_series(1, 200000) g");
+    await db.query("insert into big select g, 0 from generate_series(1, 150000) g");
     const live = await db.watch<{ id: number; v: number }>("select id, v from big order by id", [], { key: (r) => r.id });
     const events = live[Symbol.asyncIterator]();
     // The worker restarts, and every row changes while none runs: the result made again is the whole, and every row is an event. The change is open as the worker ends, and a new worker's slot waits for it, so no run comes before it, however fast the client subscribes again: a run first would send it as edits, a splice each over 200,000 rows.
@@ -37,10 +38,10 @@ describe("a live query's handle", { skip }, () => {
       await tx.query("update big set v = 1");
       await db.query("select pg_terminate_backend((kyber.server()::json->>'worker')::int)");
     });
-    await live.sync({ timeout: 100_000 });
+    await live.sync({ timeout: 380_000 });
     assert.equal(live.status, "live");
-    assert.equal(live.data.length, 200000);
-    assert.deepEqual(live.data[199999], { id: 200000, v: 1 });
+    assert.equal(live.data.length, 150000);
+    assert.deepEqual(live.data[149999], { id: 150000, v: 1 });
     const first = (await events.next()).value;
     assert.equal(first.kind, "changed");
     await live.close();
@@ -331,8 +332,8 @@ describe("a live query's handle", { skip }, () => {
       await count.sync();
       assert.deepEqual(count.data, await c.query("select count(*)::text as n, max(s) as m from t where owner = 1"));
       assert.equal(live.status, "live");
-      assert.equal(live.repairs, 0);
-      assert.equal(count.repairs, 0);
+      assert.equal(live.repairCount, 0);
+      assert.equal(count.repairCount, 0);
       await live.close();
       await count.close();
     };
@@ -427,7 +428,7 @@ describe("a live query's handle", { skip }, () => {
         assert.deepEqual(live.data, [["2", "x"], ["3", "c"]]);
         assert.equal(live.status, "live");
         assert.deepEqual(live.initialData, first);
-        assert.equal(live.repairs, 0);
+        assert.equal(live.repairCount, 0);
         await live.close();
       });
   });

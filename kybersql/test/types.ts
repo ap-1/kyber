@@ -1,6 +1,6 @@
 // What the type check shows of the client's calls: nothing here runs. The typecheck holds each line,
 // and each expected error to the line below it.
-import type { LiveQuery, Postgres, Row, StandardQueryV1, Transaction } from "../src/index.ts";
+import type { LiveQuery, Postgres, Queryable, Row, StandardQueryV1, Transaction } from "../src/index.ts";
 
 declare const sql: Postgres;
 declare const tx: Transaction;
@@ -104,6 +104,28 @@ export async function queries() {
   await sql.query(anyInput, { anything: 1 });
   await sql.query(unknownInput, { anything: 1 });
   await sql.query(unknownInput);
+}
+
+export async function identities() {
+  const user = sql.as({ role: "authenticated", settings: { "request.jwt.claims": "{}" } });
+  user satisfies Queryable;
+  const todos = await user.query(ordered, { owner: "ada" });
+  same<typeof todos, Todo[]>(true);
+  const n = await user.query<{ n: bigint }>("select count(*) as n from todos");
+  same<typeof n, { n: bigint }[]>(true);
+  const live = await user.watch(ordered, { owner: "ada" }, { onAdded: (e) => e.row.title satisfies string });
+  same<typeof live, LiveQuery<Todo[]>>(true);
+  await user.transaction(async (tx) => tx satisfies Transaction);
+  // @ts-expect-error: a live query's identity comes from as()
+  await sql.watch(ordered, { owner: "ada" }, { as: { role: "authenticated" } });
+  // @ts-expect-error: an identity's settings are text
+  sql.as({ settings: { n: 1 } });
+  // @ts-expect-error: an identity has a role and settings
+  sql.as({ user: "x" });
+  // @ts-expect-error: as() is the client's alone
+  user.as({});
+  // @ts-expect-error: only the client ends
+  user.end;
 }
 
 export async function transactions() {
