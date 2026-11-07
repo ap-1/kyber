@@ -62,7 +62,7 @@ describe("the live oracle", { skip }, () => {
       ...family(`select t.id, p.name from ${p}_tasks t join ${p}_projects p on p.id = t.project where t.id > $1 order by t.id`, [10], [50]),
       ...family(`select id from ${p}_tasks where project = any($1::int[]) order by id offset 0`, ["{1,2}"], ["{3,4,5}"]),
     );
-    const lives = await Promise.all(statements.map((s) => sql.watch<Record<string, unknown>>(s.text, s.params ?? [], s.key ? { key: s.key, as } : { as })));
+    const lives = await Promise.all(statements.map((s) => sql.as(as).watch<Record<string, unknown>>(s.text, s.params ?? [], s.key ? { key: s.key } : {})));
     const readers = lives.map((l) => new Reader(l));
     const states: Record<string, unknown>[][] = [];
     for (const r of readers) states.push((await r.next(10_000)).value);
@@ -223,7 +223,7 @@ describe("the live oracle, the delta path", { skip: skip || (standby ? "the delt
       ];
       const on = (s: { text: string; table: string }) => s.text.replaceAll("{}", s.table);
       const before = JSON.parse(((await sql.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s);
-      const lives = await Promise.all(statements.map((s) => sql.watch<Record<string, unknown>>(on(s), (s.params ?? []) as never, s.as ? { as: s.as } : {})));
+      const lives = await Promise.all(statements.map((s) => (s.as ? sql.as(s.as) : sql).watch<Record<string, unknown>>(on(s), (s.params ?? []) as never)));
       const readers = lives.map((l) => new Reader(l));
       await Promise.all(lives.map((l) => l.sync()));
       const server = async () => JSON.parse(((await sql.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s) as { reruns: number; deltas: number; delta_queries: number };

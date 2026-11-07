@@ -315,6 +315,6 @@ An independent review on 2026-10-27 found three crashes (a bitmap `AND` stopping
 
 ## Not built yet
 
-- **Browsers and serverless functions.** A gateway that holds WebSockets or SSE for browsers and subscribes for them (`as` each user), with grants that name a statement and `awaitTxId`. A client needs only an ordinary connection, so the gateway is a thin process over `kybersql`.
+- **Browsers and serverless functions.** A gateway that holds WebSockets or SSE for browsers and subscribes for them (`db.as()` each user), with grants that name a statement and `awaitTxId`. A client needs only an ordinary connection, so the gateway is a thin process over `kybersql`.
 - **An inferred result key.** Reylo's engine could infer which columns identify a row of a result, so that `key` is typed and needs no function.
 - **Decoding in its own process.** A long rerun holds the slot's position back, since one process does both.

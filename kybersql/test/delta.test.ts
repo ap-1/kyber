@@ -385,7 +385,7 @@ describe("the delta path", { skip }, () => {
     await sql.query(`grant usage on schema public to kyber_delta_reader`);
     await sql.query(`grant select on ${t} to kyber_delta_reader`);
     const text = `select id, title from ${t} where owner = 15 order by id`;
-    const live = await sql.watch<{ id: number }>(text, [], { key: (r) => r.id, as: { role: "kyber_delta_reader" } });
+    const live = await sql.as({ role: "kyber_delta_reader" }).watch<{ id: number }>(text, [], { key: (r) => r.id });
     const reader = new Reader(live);
     await reader.next();
     await same(live, text, [], () => sql.query(`update ${t} set title = 'seen' where id = 15`), delta, "while granted");
@@ -398,7 +398,7 @@ describe("the delta path", { skip }, () => {
     // Through a role: no relation's cache is invalidated, so the next change finds out.
     await sql.query(`grant select on ${t} to kyber_delta_member`);
     await sql.query(`grant kyber_delta_member to kyber_delta_reader`);
-    const viaRole = await sql.watch<{ id: number }>(text, [], { key: (r) => r.id, as: { role: "kyber_delta_reader" } });
+    const viaRole = await sql.as({ role: "kyber_delta_reader" }).watch<{ id: number }>(text, [], { key: (r) => r.id });
     const readerB = new Reader(viaRole);
     await readerB.next();
     await costs(viaRole, () => sql.query(`update ${t} set title = 'seen again' where id = 15`), delta, "while a member");
@@ -417,7 +417,7 @@ describe("the delta path", { skip }, () => {
     await sql.query(`grant usage on schema public to kyber_delta_reader`);
     await sql.query(`grant select on ${t} to kyber_delta_reader`);
     const text = `select id, title from ${t} where owner = 16 order by id`;
-    const live = await sql.watch<{ id: number }>(text, [], { key: (r) => r.id, as: { role: "kyber_delta_reader" } });
+    const live = await sql.as({ role: "kyber_delta_reader" }).watch<{ id: number }>(text, [], { key: (r) => r.id });
     await costs(live, () => sql.query(`update ${t} set title = 'a' where id = 16`), delta, "before the policy");
     const ids = live.data.map((r) => r.id);
     await sql.query(`create policy only_16 on ${t} using (id = 16)`);
@@ -692,7 +692,7 @@ describe("the delta path", { skip }, () => {
     await sql.query(`insert into ${t} select 'clé' || g, g % 4, 0 from generate_series(1, 400) g`);
     await sql.query(`analyze ${t}`);
     const text = `select k, n from ${t} where owner = 1 order by k`;
-    const live = await sql.watch<{ k: string; n: number }>(text, [], { key: (r) => r.k, as: { settings: { client_encoding: "LATIN1" } } });
+    const live = await sql.as({ settings: { client_encoding: "LATIN1" } }).watch<{ k: string; n: number }>(text, [], { key: (r) => r.k });
     await live.sync();
     await same(live, text, [], () => sql.query(`update ${t} set n = n + 1 where k = 'clé1'`), delta, "a row changed in place");
     await live.close();

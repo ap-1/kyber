@@ -13,7 +13,7 @@ describe("the Postgres client", { skip }, () => {
   test("a client has query, watch, transaction and end, and a transaction query and transaction", async () => {
     assert.ok(sql instanceof Postgres);
     assert.equal(typeof sql, "object");
-    assert.deepEqual(Object.getOwnPropertyNames(Postgres.prototype).filter((n) => n !== "constructor").sort(), ["end", "query", "transaction", "watch"]);
+    assert.deepEqual(Object.getOwnPropertyNames(Postgres.prototype).filter((n) => n !== "constructor").sort(), ["as", "end", "query", "transaction", "watch"]);
     await sql.transaction(async (tx) => {
       assert.deepEqual(Object.getOwnPropertyNames(Object.getPrototypeOf(tx)).filter((n) => n !== "constructor").sort(), ["query", "transaction"]);
     });
@@ -616,6 +616,122 @@ describe("the Postgres client", { skip }, () => {
       assert.deepEqual(await sql.query("select 1 as one", [], { signal: controller.signal }), [{ one: 1 }]);
       controller.abort();
     });
+  });
+});
+
+describe("as an identity", { skip }, () => {
+  const port = url ? new URL(url).port : "";
+  const sql = new Postgres(url!, { max: 2 });
+  /** A client of one connection, so that a statement after one as an identity runs on the same connection. */
+  const one = new Postgres(url!, { max: 1 });
+  const who = "select current_user::text as role, coalesce(current_setting('app.team', true), '') as team";
+  before(async () => {
+    await sql.query(`do $$ begin
+      if not exists (select from pg_roles where rolname = 'kyber_as_alice') then create role kyber_as_alice; end if;
+      if not exists (select from pg_roles where rolname = 'kyber_as_bob') then create role kyber_as_bob; end if;
+    end $$`);
+    await sql.query("drop table if exists as_notes");
+    await sql.query("create table as_notes (id serial primary key, owner text not null default current_user, team text, body text)");
+    await sql.query("alter table as_notes enable row level security");
+    await sql.query("create policy mine on as_notes using (owner = current_user or team = current_setting('app.team', true)) with check (owner = current_user)");
+    await sql.query("grant select, insert, update on as_notes to kyber_as_alice, kyber_as_bob");
+    await sql.query("grant usage on sequence as_notes_id_seq to kyber_as_alice, kyber_as_bob");
+    await sql.query("insert into as_notes (owner, team, body) values ('kyber_as_alice', null, 'a1'), ('kyber_as_bob', null, 'b1'), ('kyber_as_carol', 'red', 'r1')");
+  });
+  after(async () => {
+    await sql.query("drop table if exists as_notes");
+    await sql.end();
+    await one.end();
+  });
+  const bodies = (rows: { body: string }[]) => rows.map((r) => r.body);
+
+  test("a statement runs as its role and with its settings, and the next on that connection as the client's own", async () => {
+    const alice = one.as({ role: "kyber_as_alice" });
+    const bob = one.as({ role: "kyber_as_bob", settings: { "app.team": "red" } });
+    assert.deepEqual(await alice.query(who), [{ role: "kyber_as_alice", team: "" }]);
+    assert.deepEqual(await one.query(who), [{ role: "postgres", team: "" }]);
+    assert.deepEqual(await bob.query(who), [{ role: "kyber_as_bob", team: "red" }]);
+    assert.deepEqual(await one.query(who), [{ role: "postgres", team: "" }]);
+    // Row-level security filters each as that identity's own.
+    assert.deepEqual(bodies(await alice.query<{ body: string }>("select body from as_notes order by id")), ["a1"]);
+    assert.deepEqual(bodies(await bob.query<{ body: string }>("select body from as_notes order by id")), ["b1", "r1"]);
+    assert.deepEqual(bodies(await one.query<{ body: string }>("select body from as_notes order by id")), ["a1", "b1", "r1"]);
+  });
+
+  test("statements as identities and as the client's own, pipelined on one connection, each run as its own", async () => {
+    const as = [one, one.as({ role: "kyber_as_alice" }), one.as({ role: "kyber_as_bob", settings: { "app.team": "red" } })];
+    const want = [{ role: "postgres", team: "" }, { role: "kyber_as_alice", team: "" }, { role: "kyber_as_bob", team: "red" }];
+    const runs = await Promise.all(Array.from({ length: 60 }, (_, i) => as[i % 3]!.query(who)));
+    runs.forEach((rows, i) => assert.deepEqual(rows, [want[i % 3]], String(i)));
+  });
+
+  test("a write commits as the identity, and one its policy refuses does not run", async () => {
+    const alice = sql.as({ role: "kyber_as_alice" });
+    const [{ owner }] = (await alice.query<{ owner: string }>("insert into as_notes (body) values ('a2') returning owner")) as [{ owner: string }];
+    assert.equal(owner, "kyber_as_alice");
+    await assert.rejects(alice.query("insert into as_notes (owner, body) values ('kyber_as_bob', 'forged')"), (e: unknown) => e instanceof PostgresError && e.code === "42501");
+    assert.deepEqual(await sql.query("select count(*)::int4 as n from as_notes where body in ('a2', 'forged')"), [{ n: 1 }]);
+  });
+
+  test("a role the client's own cannot SET ROLE to is refused, and the statement does not run", async () => {
+    const c = new Postgres(`postgres://kyber_scram:secret@127.0.0.1:${port}/postgres`, { max: 1 });
+    try {
+      await sql.query("grant insert on as_notes to kyber_scram");
+      await sql.query("grant usage on sequence as_notes_id_seq to kyber_scram");
+      await assert.rejects(c.as({ role: "kyber_as_alice" }).query("insert into as_notes (owner, body) values ('kyber_as_alice', 'never')"), (e: unknown) => e instanceof PostgresError && e.code === "42501" && /set role|permission denied/i.test(e.message));
+      assert.deepEqual(await sql.query("select count(*)::int4 as n from as_notes where body = 'never'"), [{ n: 0 }]);
+      assert.deepEqual(await c.query("select current_user::text as role"), [{ role: "kyber_scram" }]);
+    } finally {
+      await c.end();
+    }
+  });
+
+  test("a transaction runs every statement as the identity, savepoints included, and ends with it", async () => {
+    const bob = one.as({ role: "kyber_as_bob", settings: { "app.team": "red" } });
+    const seen = await bob.transaction(async (tx) => {
+      const before = await tx.query(who);
+      const inner = await tx.transaction((sp) => sp.query(who));
+      await assert.rejects(tx.transaction(async (sp) => {
+        await sp.query("insert into as_notes (body) values ('undone')");
+        throw new Error("undone");
+      }), /undone/);
+      const after = await tx.query(who);
+      const rows = await tx.query<{ body: string }>("select body from as_notes where body in ('b1', 'r1', 'a1', 'undone') order by id");
+      return [before, inner, after, bodies(rows)];
+    }, { isolationLevel: "RepeatableRead" });
+    assert.deepEqual(seen, [[{ role: "kyber_as_bob", team: "red" }], [{ role: "kyber_as_bob", team: "red" }], [{ role: "kyber_as_bob", team: "red" }], ["b1", "r1"]]);
+    assert.deepEqual(await one.query(who), [{ role: "postgres", team: "" }]);
+    await assert.rejects(one.as({ role: "kyber_as_nobody" }).transaction(async () => "ran"), (e: unknown) => e instanceof PostgresError && e.code === "22023");
+  });
+
+  test("a signal cancels a statement as an identity, as any other", async () => {
+    const alice = sql.as({ role: "kyber_as_alice" });
+    await assert.rejects(alice.query("select pg_sleep(10)", [], { signal: AbortSignal.timeout(50) }), (e: Error) => e.name === "TimeoutError");
+    assert.deepEqual(await alice.query(who, [], { signal: new AbortController().signal }), [{ role: "kyber_as_alice", team: "" }]);
+  });
+
+  test("an identity is a role and settings of text, and a client_encoding is refused where it would change how rows are read", async () => {
+    assert.throws(() => sql.as({ user: "x" } as never), /a role and settings, not user/);
+    assert.throws(() => sql.as({ role: "" }), /role's name/);
+    assert.throws(() => sql.as({ settings: { "app.n": 1 as never } }), /is text/);
+    assert.throws(() => sql.as({ settings: { role: "kyber_as_alice" } }), /role is its role/);
+    const latin = sql.as({ settings: { client_encoding: "LATIN1" } });
+    await assert.rejects(latin.query("select 1"), /client_encoding/);
+    await assert.rejects(latin.transaction(async () => {}), /client_encoding/);
+    // No identity at all is the client's own.
+    assert.deepEqual(await sql.as({}).query(who), [{ role: "postgres", team: "" }]);
+  });
+
+  test("a live query takes its identity from as(), and its options take none", async () => {
+    await assert.rejects(sql.watch("select 1", [], { as: { role: "kyber_as_alice" } } as never), /through as\(\)/);
+    const live = await sql.as({ role: "kyber_as_alice" }).watch<{ body: string }>("select body from as_notes order by id").catch((e: Error) => e);
+    if (live instanceof Error) {
+      // Without kyber, a live query refuses to start, saying so; the identity is not why.
+      assert.match(live.message, /kyber/);
+      return;
+    }
+    assert.deepEqual(bodies(live.data), bodies(await sql.as({ role: "kyber_as_alice" }).query<{ body: string }>("select body from as_notes order by id")));
+    await live.close();
   });
 });
 

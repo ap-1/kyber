@@ -146,7 +146,7 @@ describe("catalog changes under a live query", { skip }, () => {
     test(c.name, async (t) => {
       if (c.since && version < c.since) return t.skip(`needs server_version_num ${c.since}`);
       await run(sql, c.setup);
-      const live = await sql.watch<Record<string, unknown>>(c.text, c.params ?? [], { as: { ...(c.superuser ? {} : { role: R }), settings: c.settings ?? {} } });
+      const live = await sql.as({ ...(c.superuser ? {} : { role: R }), settings: c.settings ?? {} }).watch<Record<string, unknown>>(c.text, c.params ?? []);
       try {
         await live.sync();
         // Two runs more, so that the query runs on a plan kept across its reruns.
@@ -176,8 +176,8 @@ describe("catalog changes under a live query", { skip }, () => {
     try {
       await run(sql, `alter role ${R} nosuperuser nobypassrls; grant ${R} to ${role("app")}; ${table("s1")}`);
       const text = list("s1");
-      const lost = new Reader(await app.watch<{ id: number }>(text, [], { as: { role: R } }));
-      const kept = await sql.watch<{ id: number }>(text, [], { as: { role: R } });
+      const lost = new Reader(await app.as({ role: R }).watch<{ id: number }>(text, []));
+      const kept = await sql.as({ role: R }).watch<{ id: number }>(text, []);
       await lost.next();
       await kept.sync();
       await sql.query(`revoke ${R} from ${role("app")}`);
@@ -195,7 +195,7 @@ describe("catalog changes under a live query", { skip }, () => {
 
   test("a role dropped under the live query that runs as it ends it", async () => {
     await run(sql, `${table("g1")}; grant select on g1 to public`);
-    const live = new Reader(await sql.watch<{ id: number }>(list("g1"), [], { as: { role: role("gone") } }));
+    const live = new Reader(await sql.as({ role: role("gone") }).watch<{ id: number }>(list("g1"), []));
     await live.next();
     await sql.query(`drop role ${role("gone")}`);
     await assert.rejects(live.next(), (e) => e instanceof LiveError);
@@ -204,7 +204,7 @@ describe("catalog changes under a live query", { skip }, () => {
 
   test("with no write and no sync, a role changed from another database reaches the query within a bounded time", async () => {
     await run(sql, `alter role ${R} nosuperuser nobypassrls; ${table("b1")}; alter table b1 enable row level security; create policy p on b1 to ${R} using (false)`);
-    const live = new Reader(await sql.watch<{ id: number }>(list("b1"), [], { as: { role: R } }));
+    const live = new Reader(await sql.as({ role: R }).watch<{ id: number }>(list("b1"), []));
     assert.deepEqual((await live.next()).value, []);
     await sleep(300); // an idle worker
     const started = Date.now();

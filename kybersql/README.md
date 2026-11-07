@@ -27,6 +27,22 @@ await db.end();
 
 A nested transaction that throws, or in which a statement failed and was caught, is rolled back to its savepoint: the promise rejects, and the transaction around it goes on. While one is open, statements go on it: one on the transaction around it is refused, since it would be undone with it. A transaction's handle refuses statements from the moment its function settles, and one that would end it (`rollback`, `commit`) is refused too: it ends with its function, committing when that resolves and rolling back when it throws. `rollback to savepoint` runs as written.
 
+### As an identity
+
+`db.as(identity)` is the client run as someone else, over the same pool, with no connection of its own: a role the client's own may `SET ROLE` to, and settings for it, so that row-level security filters each statement as that user's own. A gateway that serves its users is the case.
+
+```ts
+const userDb = db.as({ role: "authenticated", settings: { "request.jwt.claims": JSON.stringify(claims) } });
+
+await userDb.query(listTodos, { owner });                            // as that user, and nothing after it on the connection
+await userDb.transaction(async (tx) => {});                          // every statement in it as that user, savepoints included
+await using live = await userDb.watch(listTodos, { owner });         // the live query reruns as that user, every time
+```
+
+A statement as an identity is sent with its role and settings in one round trip, as one implicit transaction: `set_config(…, true)` for each, then the statement, so they end with it and never reach the next statement on the connection. A role it may not take refuses the statement, which does not run. It costs a second statement in the same round trip: about 1.6 times the time of a plain one with few in flight, and 2.5 times with 200 in flight. Being a transaction, it cannot run a procedure that commits (`invalid transaction termination`). A transaction as an identity sets them once, after its `BEGIN`. A `client_encoding` in the settings is refused for statements and transactions, since this client reads rows as UTF-8, and a live query ignores it.
+
+Live queries with the same statement, parameters, role and settings share one rerun in the worker. So a role that row-level security does not filter (the table's owner, or `BYPASSRLS`), watched with no per-user settings, reruns once for every subscriber, while a role a policy filters by a user's settings reruns once per user, each on one plan where it can.
+
 Statements go through [postgres.js](https://github.com/porsager/postgres) 4.1, which kybersql depends on and does not show: pipelined, many in flight on few connections (`max`, 10 by default). Authentication is trust, cleartext, MD5 or SCRAM-SHA-256 (with channel binding over TLS where the server offers it); TLS follows libpq's `sslmode` (`prefer` by default), and the URL also takes `channel_binding`, `target_session_attrs` and `sslnegotiation`. A `BEGIN` sent outside `db.transaction` is rolled back and refused, since the connection it ran on is shared.
 
 ### Prepared statements
@@ -101,12 +117,6 @@ A watched list needs a total order, so that each row's position is the result's 
 Live queries need the [kyber](../extension/README.md) extension, preloaded on the server and created in the database (`shared_preload_libraries = 'kyber'`, then `CREATE EXTENSION kyber`); without it, one refuses to start and says what to do. The extension's worker reruns each live query inside Postgres and sends only the edits of each changed result: one `kyber.subscribe` per query and one connection waiting in `kyber.next`, an ordinary connection each.
 
 Read-your-writes: after a write commits, `await live.awaitTxId(txid)` (or `live.sync()`) resolves once `live.data` reflects it, whether the write changed the result, changed nothing in it, or touched nothing it read. It rejects for a transaction that rolled back, and after `timeout` (10 seconds by default).
-
-`as` runs a live query as someone else, every time it runs: a role this client's own may `SET ROLE` to, and settings for it, so that row-level security filters it as that subscriber's own query. A gateway subscribing for its users is the case:
-
-```ts
-await db.watch(listTodos, { owner }, { as: { role: "authenticated", settings: { "request.jwt.claims": JSON.stringify(claims) } } });
-```
 
 Live queries run on a database of any encoding. In a `SQL_ASCII` database, whose server sends its bytes as they are, a value that is not UTF-8 ends the live query that reads it, since a client would read another value.
 

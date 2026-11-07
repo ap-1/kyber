@@ -328,8 +328,8 @@ describe("live queries", { skip }, () => {
     await sql.query(`grant select on ${t}_notes to kyber_alice, kyber_bob`);
     await sql.query(`insert into ${t}_notes values (1, 'kyber_alice', null, 'a1'), (2, 'kyber_bob', null, 'b1'), (3, 'kyber_carol', 'red', 'r1')`);
     const text = `select id, body from ${t}_notes order by id`;
-    const alice = new Reader(await sql.watch<{ id: number; body: string }>(text, [], { key: (r) => r.id, as: { role: "kyber_alice" } }));
-    const bob = new Reader(await sql.watch<{ id: number; body: string }>(text, [], { key: (r) => r.id, as: { role: "kyber_bob", settings: { "app.team": "red" } } }));
+    const alice = new Reader(await sql.as({ role: "kyber_alice" }).watch<{ id: number; body: string }>(text, [], { key: (r) => r.id }));
+    const bob = new Reader(await sql.as({ role: "kyber_bob", settings: { "app.team": "red" } }).watch<{ id: number; body: string }>(text, [], { key: (r) => r.id }));
     assert.deepEqual((await alice.next()).value, [{ id: 1, body: "a1" }]);
     assert.deepEqual((await bob.next()).value, [{ id: 2, body: "b1" }, { id: 3, body: "r1" }]);
     await sql.query(`insert into ${t}_notes values (4, 'kyber_bob', null, 'b2')`);
@@ -558,7 +558,7 @@ describe("one rerun per shared query", { skip }, () => {
 
   test("a query's client_encoding changes nothing, and cannot end the worker for everyone", async () => {
     await sql.query("create index on messages (body)");
-    const live = await sql.watch<{ id: number }>("select id from messages where body = 'é' order by id", [], { as: { settings: { client_encoding: "LATIN1" } } });
+    const live = await sql.as({ settings: { client_encoding: "LATIN1" } }).watch<{ id: number }>("select id from messages where body = 'é' order by id", []);
     await live.sync();
     const { worker } = (await server()) as unknown as { worker: number };
     await sql.query("insert into messages values (9000, 90, 'é')");

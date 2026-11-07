@@ -64,6 +64,8 @@ type PgRows = unknown[][] & { columns?: { name: string; table: number; number: n
 export interface PgHandle {
   unsafe(text: string, args?: unknown[], options?: { prepare?: boolean; simple?: boolean }): PgQuery;
   typed(value: unknown, type: number): unknown;
+  /** Sends queries in one round trip with one Sync: outside a transaction, one implicit transaction. */
+  batch(queries: PgQuery[]): Promise<unknown>;
 }
 
 /** A postgres.js client: the pool, plus what kybersql calls on the pool alone. */
@@ -89,7 +91,7 @@ const asIs = (x: string) => x;
  * there is refused before it is sent, whatever the pool's size, since the statements behind it on
  * that connection would run inside it.
  */
-export function execute(h: PgHandle, statement: string, params: readonly (string | null)[], shared = false, cancel?: Cancel, naming?: Naming): Promise<Result> {
+export function execute(h: PgHandle, statement: string, params: readonly (string | null)[], shared = false, cancel?: Cancel, naming?: Naming, as?: As): Promise<Result> {
   const refusal = refuse(statement, shared);
   if (refusal) return Promise.reject(refusal);
   const args = new Array<unknown>(params.length);
@@ -97,12 +99,13 @@ export function execute(h: PgHandle, statement: string, params: readonly (string
   let q: PgQuery;
   try {
     q = h.unsafe(statement, args, naming ? NAMED : UNNAMED).values().parsers(asText);
+    if (as) behind(h, as, q);
   } catch (e) {
     return Promise.reject(translate(e));
   }
   // postgres.js's query is a Promise subclass, which `await` would resolve through one more job: then() is one hop.
   const failed = cancel ? cancelled(q, cancel) : rethrow;
-  return q.then(textResult, naming ? (e) => (runsAgain(e, statement, naming) ? (cancel?.signal.aborted ? Promise.reject(cancel.signal.reason) : execute(h, statement, params, shared, cancel)) : failed(e)) : failed);
+  return q.then(textResult, naming ? (e) => (runsAgain(e, statement, naming) ? (cancel?.signal.aborted ? Promise.reject(cancel.signal.reason) : execute(h, statement, params, shared, cancel, undefined, as)) : failed(e)) : failed);
 }
 
 /**
@@ -112,7 +115,7 @@ export function execute(h: PgHandle, statement: string, params: readonly (string
  * created is its text, for the caller to decode. Given `typed`, each column of a name it knows is
  * read by that column's decoder instead, and any other is its text.
  */
-export function executeRows<T>(h: PgHandle, statement: string, params: readonly (string | null)[], shared: boolean, done: (r: Rows) => T | PromiseLike<T>, typed?: Typed, cancel?: Cancel, naming?: Naming): Promise<T> {
+export function executeRows<T>(h: PgHandle, statement: string, params: readonly (string | null)[], shared: boolean, done: (r: Rows) => T | PromiseLike<T>, typed?: Typed, cancel?: Cancel, naming?: Naming, as?: As): Promise<T> {
   const refusal = refuse(statement, shared);
   if (refusal) return Promise.reject(refusal);
   const args = new Array<unknown>(params.length);
@@ -120,6 +123,7 @@ export function executeRows<T>(h: PgHandle, statement: string, params: readonly 
   let q: PgQuery;
   try {
     q = h.unsafe(statement, args, naming ? NAMED : UNNAMED).parsers(typed ? typed.parsers : asValues);
+    if (as) behind(h, as, q);
   } catch (e) {
     return Promise.reject(translate(e));
   }
@@ -127,8 +131,37 @@ export function executeRows<T>(h: PgHandle, statement: string, params: readonly 
   const failed = cancel ? cancelled(q, cancel) : rethrow;
   return q.then(
     (r) => done(objectResult(r)),
-    naming ? (e) => (runsAgain(e, statement, naming) ? (cancel?.signal.aborted ? Promise.reject(cancel.signal.reason) : executeRows(h, statement, params, shared, done, typed, cancel)) : failed(e)) : failed,
+    naming ? (e) => (runsAgain(e, statement, naming) ? (cancel?.signal.aborted ? Promise.reject(cancel.signal.reason) : executeRows(h, statement, params, shared, done, typed, cancel, undefined, as)) : failed(e)) : failed,
   );
+}
+
+/** An identity a statement runs as: a role, and settings, as `set_config`'s names and values, the role first; the statement that sets them, and its parameters. */
+export interface As {
+  readonly names: readonly string[];
+  readonly values: readonly string[];
+  readonly text: string;
+  readonly params: readonly (string | null)[];
+}
+
+/** An identity of these names and values: one `set_config` each, local to the transaction it runs in, in one statement. */
+export function as(names: readonly string[], values: readonly string[]): As {
+  const params: string[] = [];
+  const sets = names.map((n, i) => {
+    params.push(n, values[i]!);
+    return `set_config($${2 * i + 1}, $${2 * i + 2}, true)`;
+  });
+  return { names, values, text: `select ${sets.join(", ")}`, params };
+}
+
+/**
+ * Sends `q` behind the identity's role and settings, in one batch: outside a transaction one implicit
+ * transaction, whose end ends them, so they reach this statement and nothing else on the connection.
+ * A role refused fails the statement with the refusal, and it does not run.
+ */
+function behind(h: PgHandle, as: As, q: PgQuery): void {
+  const set = h.unsafe(as.text, as.params.map((p) => h.typed(p, UNKNOWN)), NAMED).values().parsers(asText);
+  // The batch rejects as its queries do, each with its own error.
+  h.batch([set, q]).catch(() => {});
 }
 
 /** Where a named statement runs, which says whether it can run again, and the texts its client no longer names. */

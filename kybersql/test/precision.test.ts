@@ -88,7 +88,7 @@ describe("kyber's precision", { skip }, () => {
     await sql.query(`analyze px_tags`);
     const items = await sql.query<{ id: string }>(`select id from px_items where owner = 'user5' and at < '2026-02-01' order by at`);
     const outside = await sql.query<{ id: string }>(`select id from px_items where owner = 'user6' order by at limit 1`);
-    const live = await sql.watch(`select i.id, t.tag from px_items i join px_tags t on t.item = i.id where i.owner = 'user5' and i.at < '2026-02-01' order by 1, 2`, [], { as: { settings: { enable_hashjoin: "off", enable_mergejoin: "off" } } });
+    const live = await sql.as({ settings: { enable_hashjoin: "off", enable_mergejoin: "off" } }).watch(`select i.id, t.tag from px_items i join px_tags t on t.item = i.id where i.owner = 'user5' and i.at < '2026-02-01' order by 1, 2`, []);
     const reader = new Reader(live);
     const first = await reader.next();
     assert.equal(first.value.length, items.length);

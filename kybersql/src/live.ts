@@ -106,12 +106,6 @@ export interface LiveWait {
 export interface LiveQueryOptions<T> {
   /** What identifies a row of a list, so a row that changed in place is `changed` rather than removed and added. */
   key?: (row: RowOf<T>) => unknown;
-  /**
-   * Whom the query runs as, every time it runs: a role this client's own may SET ROLE to, and
-   * settings for it (`{ "request.jwt.claims": … }`), so that row-level security filters it as
-   * that subscriber's own query.
-   */
-  as?: { role?: string; settings?: Record<string, string> };
   /** Ends the live query when aborted. */
   signal?: AbortSignal;
   /**
@@ -152,6 +146,9 @@ export type WatchHandlers<T> = [T] extends [readonly unknown[]]
 
 /** What `watch()` takes: the live query's options and its handlers. */
 export type WatchOptions<T> = LiveQueryOptions<T> & WatchHandlers<T>;
+
+/** Whom a live query runs as, every time it runs, as `db.as()` gave it. */
+export type Subscribed<T> = LiveQueryOptions<T> & { as?: { role?: string; settings?: Record<string, string> } };
 
 export interface SyncOptions {
   /** How long to wait, in milliseconds; 10 seconds by default. */
@@ -502,7 +499,7 @@ interface State<T> {
 class Subscription<T> {
   readonly id: number;
   readonly statement: Statement<T>;
-  readonly options: LiveQueryOptions<T>;
+  readonly options: Subscribed<T>;
   readonly query: LiveHandle<T>;
   status: LiveStatus = "connecting";
   started = false;
@@ -520,7 +517,7 @@ class Subscription<T> {
   /** How many whole results in a row had another digest than the worker's. */
   wholeMismatches = 0;
 
-  constructor(id: number, statement: Statement<T>, options: LiveQueryOptions<T>, query: LiveHandle<T>) {
+  constructor(id: number, statement: Statement<T>, options: Subscribed<T>, query: LiveHandle<T>) {
     this.id = id;
     this.statement = statement;
     this.options = options;
@@ -576,7 +573,7 @@ export class LiveManager {
   }
 
   /** A live query of `statement`, once its first result is in. */
-  subscribe<T>(statement: Statement<T>, options: WatchOptions<T>): Promise<LiveQuery<T>> {
+  subscribe<T>(statement: Statement<T>, options: WatchOptions<T> & Subscribed<T>): Promise<LiveQuery<T>> {
     return new LiveHandle(this, statement, options).ready;
   }
 
@@ -644,7 +641,7 @@ export class LiveManager {
     }
   }
 
-  open<T>(statement: Statement<T>, options: LiveQueryOptions<T>, query: LiveHandle<T>): Subscription<T> {
+  open<T>(statement: Statement<T>, options: Subscribed<T>, query: LiveHandle<T>): Subscription<T> {
     const sub = new Subscription(this.#nextId++, statement, options, query);
     this.#subs.set(sub.id, sub);
     void this.#start().then(
