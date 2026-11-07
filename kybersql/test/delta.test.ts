@@ -803,6 +803,36 @@ describe("the delta path", { skip }, () => {
     await live.close();
   });
 
+  test("a probe's time counts toward kyber.rerun_max_share: a slow probe's query waits its turn, as a slow run's does", async () => {
+    await sql.query("create table delta_slow (id int primary key, owner int not null, s text) with (autovacuum_enabled = false)");
+    await sql.query("create index on delta_slow (owner)");
+    await sql.query("insert into delta_slow select g, case when g <= 10 then 1 else 2 + g % 50 end, repeat('a', 81) || 'b' from generate_series(1, 2000) g");
+    await sql.query("analyze delta_slow");
+    // A target that backtracks for tens of milliseconds a row: a probe costs one row's, a run ten, so the cost rule keeps it on probes.
+    const text = "select id, length(regexp_replace(s, '^(a+)\\1(a+)\\2(a+)\\3(a+)\\4b$', 'z')) as l from delta_slow where owner = 1 order by id";
+    const live = await sql.watch(text, []);
+    await live.sync();
+    const write = async (id: number) => {
+      const started = Date.now();
+      await sql.query(`update delta_slow set s = s where id = ${id}`);
+      await live.sync();
+      return Date.now() - started;
+    };
+    // The first probe plans; then each is measured and charged.
+    await write(1);
+    await write(2);
+    // Past the turn the last probe was charged for, a change is reflected in about a probe's time; right after one, it waits.
+    await sleep(1500);
+    const a = await server();
+    const alone = await write(3);
+    const next = await write(4);
+    const b = await server();
+    assert.equal(b.deltas - a.deltas, 2, "both were probed");
+    assert.ok(next >= 3 * alone, `the change right after a slow probe waited its turn: ${next} ms against ${alone} ms`);
+    assert.deepEqual(live.data, await sql.query(text));
+    await live.close();
+  });
+
   test("a LIMIT is a window: a row enters it, moves in it, leaves it, or cannot reach it", async () => {
     const t = await table(", rank int not null default 0");
     await sql.query(`update ${t} set rank = id where owner = 32`);

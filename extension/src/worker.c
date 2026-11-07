@@ -5433,6 +5433,7 @@ typedef struct DeltaOutcome
 	StringInfoData edits;
 	List	   *touched;		/* every key they named */
 	uint64		seen;			/* the invalidations the probes ran under */
+	double		elapsed_ms;		/* what its probes and merge took, with its share of what the batch's probes shared: what kyber.rerun_max_share charges it */
 } DeltaOutcome;
 
 /* A statement's text hashed, as the list of those off the path knows it. */
@@ -5561,6 +5562,7 @@ delta_finish(LiveQuery *q, Snapshot snap)
 
 	d->outcome = NULL;
 	q->lock_waits = 0;
+	charge_rerun(q, o->elapsed_ms);
 	old = MemoryContextSwitchTo(r->seed_cxt);
 	kyber_delta_apply(q->kept->delta, &o->merge, &held, &r->capacity);
 	MemoryContextSwitchTo(old);
@@ -6631,6 +6633,7 @@ typedef struct ProbeTurn
 	LiveQuery  *q;
 	int			nkeys;
 	double		cpu_us;
+	double		elapsed_us;
 } ProbeTurn;
 
 static bool
@@ -6685,10 +6688,13 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 		ProbeTurn  *turns = palloc0(sizeof(ProbeTurn) * list_length(members));
 		int			nturns = 0;
 		instr_time	probes_started;
+		instr_time	prepare_started;
+		double		members_elapsed = 0;
 		double		batch_cpu = worker_cpu_us();
 		double		members_cpu = 0;
 		uint64		offs = one_offs;
 
+		INSTR_TIME_SET_CURRENT(prepare_started);
 		enter_role(q, &save_user, &save_sec);
 		apply_settings(q);
 		arm_rerun_limits(q);
@@ -6788,8 +6794,10 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 			List	   *extend = NIL;
 			List	   *extend_len = NIL;
 			double		member_cpu = worker_cpu_us();
+			instr_time	member_started;
 			int			j;
 
+			INSTR_TIME_SET_CURRENT(member_started);
 			if (nturns >= KYBER_FAMILY_MAX_QUERIES)
 				break;
 			if (nturns > 0)
@@ -6936,6 +6944,14 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 			turns[nturns].nkeys = nprobed;
 			turns[nturns].cpu_us = worker_cpu_us() - member_cpu;
 			members_cpu += turns[nturns].cpu_us;
+			{
+				instr_time	member_ended;
+
+				INSTR_TIME_SET_CURRENT(member_ended);
+				INSTR_TIME_SUBTRACT(member_ended, member_started);
+				turns[nturns].elapsed_us = INSTR_TIME_GET_MICROSEC(member_ended);
+				members_elapsed += turns[nturns].elapsed_us;
+			}
 			nturns++;
 		}
 		kyber_capture_count_starts(false);
@@ -6944,6 +6960,19 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 		FreeQueryDesc(qd);
 		kyber_delta_eval_end(ev);
 		ReleaseCachedPlan(cplan, CurrentResourceOwner);
+		/* What each query's turn took, with its share of what the batch's probes shared: a probe is held to kyber.rerun_max_share as a run is, when its outcome is written (delta_finish). */
+		if (nturns > 0)
+		{
+			instr_time	prepare_ended;
+			double		shared;
+
+			INSTR_TIME_SET_CURRENT(prepare_ended);
+			INSTR_TIME_SUBTRACT(prepare_ended, prepare_started);
+			shared = Max(INSTR_TIME_GET_MICROSEC(prepare_ended) - members_elapsed, 0) / nturns;
+			for (i = 0; i < nturns; i++)
+				if (turns[i].q->delta->outcome)
+					turns[i].q->delta->outcome->elapsed_ms = (turns[i].elapsed_us + shared) / 1000.0;
+		}
 		/* What a key cost: its own probes and merge, and its share of what the batch's probes share, as a family's runs are counted (run_batch). It falls at once and rises slowly: a process descheduled mid-probe says nothing of the probe. */
 		if (nturns > 0 && one_offs == offs)
 		{
@@ -7144,7 +7173,8 @@ run_batch(void)
 
 		if (q->dead)
 			continue;
-		if (rerun_deferred(q, now))
+		/* A check is held to the scrub's share or to its period, not to kyber.rerun_max_share: it is not the query's turn, and a probe's charge would otherwise part the checks of one plan that came due together. */
+		if (!check_turn(q) && rerun_deferred(q, now))
 		{
 			warn_if_delayed(q, now);
 			continue;
