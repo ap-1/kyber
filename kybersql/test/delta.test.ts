@@ -765,9 +765,9 @@ describe("the delta path", { skip }, () => {
     await sql.query(`analyze ${t}`);
     const text = `select id, md5(repeat(title, 300000)) as sum, n from ${t} where owner = 25 order by id limit 3`;
     const live = await sql.watch<{ n: number }>(text, [], { key: (r: any) => r.id });
-    // The first probe plans the probe, which a statement does once, so the second is the one measured.
+    // The first probe plans the probe, which a statement does once; the rule weighs probes once three more are measured.
     await same(live, text, [], () => sql.query(`update ${t} set n = n + 1 where id = 25`), delta, "the first change is probed");
-    await same(live, text, [], () => sql.query(`update ${t} set n = n + 1 where id = 25`), delta, "one change costs less than a run");
+    for (let i = 0; i < 3; i++) await same(live, text, [], () => sql.query(`update ${t} set n = n + 1 where id = 25`), delta, `one change costs less than a run, measured ${i + 1}`);
     const a = await server();
     await sql.query(`update ${t} set n = n + 1 where owner = 25`);
     await live.sync();
@@ -791,11 +791,11 @@ describe("the delta path", { skip }, () => {
     const live = await sql.watch(text, []);
     // A change to the other table runs, so that the last run's cost is a kept plan's.
     await same(live, text, [], () => sql.query("update delta_tags set name = name where item = 2"), rerun, "the other table's change");
-    // The first probe plans the probe, which a statement does once, so the second is the one measured.
+    // The first probe plans the probe, which a statement does once; the rule weighs probes once three more are measured.
     await same(live, text, [], () => sql.query("update delta_items set title = title || 'x' where id = 1"), delta, "the first change is probed");
-    await same(live, text, [], () => sql.query("update delta_items set title = title || 'x' where id = 1"), delta, "the second is probed, and its cost measured");
+    for (let i = 0; i < 3; i++) await same(live, text, [], () => sql.query("update delta_items set title = title || 'x' where id = 1"), delta, `change ${i + 2} is probed, and its cost measured`);
     const a = await server();
-    for (let i = 0; i < 15; i++) await same(live, text, [], () => sql.query("update delta_items set title = title || 'x' where id = 1"), rerun, `change ${i + 3} runs`);
+    for (let i = 0; i < 15; i++) await same(live, text, [], () => sql.query("update delta_items set title = title || 'x' where id = 1"), rerun, `change ${i + 5} runs`);
     const b = await server();
     if (b.delta_revalidations === a.delta_revalidations) assert.equal(b.delta_breaks - a.delta_breaks, 15, "the breaker says so");
     await same(live, text, [], () => sql.query("update delta_items set title = title || 'x' where id = 1"), delta, "the sixteenth is probed again");

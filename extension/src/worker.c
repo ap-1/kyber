@@ -1669,6 +1669,7 @@ typedef struct DeltaQuery
 	float8		change_cost;	/* what probing one key has cost it, in microseconds of the worker's CPU, at its least of late */
 	float8		run_cost;		/* what its last run cost, likewise */
 	int			cost_runs;		/* the turns in a row its probes' cost sent to runs */
+	int			cost_probes;	/* the probes change_cost has taken in */
 	/* Holding the built result against a real one, every so often */
 	bool		check;			/* its next turn checks */
 	bool		check_queued;	/* on the queue of checks to come: it took a change since its last */
@@ -6010,6 +6011,8 @@ finish_run(LiveQuery *q, RunTurn turn, LiveResult *result, ErrorData *error, Str
 	SharedBody	one_whole;
 	SharedBody	one_edit;
 	bool		grew;
+	bool		take_cost;
+	double		own_started = worker_cpu_us();
 
 	/*
 	 * It met a lock (a migration waits for one, and the table's queries queue behind it). That is no failure, and no rerun: the query stays dirty, with its commits, and its subscribers see nothing until it runs.
@@ -6101,9 +6104,8 @@ finish_run(LiveQuery *q, RunTurn turn, LiveResult *result, ErrorData *error, Str
 		}
 	}
 	delta_register(q, result);
-	/* A run that planned costs more than the next will, which errs toward probing; a probe that planned is not taken at all (probe_prepare), since its error would send the statement to runs. */
-	if (q->delta && (!result->cold || q->delta->run_cost == 0))
-		q->delta->run_cost = cpu_us;
+	/* A run that planned costs more than the next will, which errs toward probing; a probe that planned is not taken at all (probe_prepare), since its error would send the statement to runs. What a run costs is all it costs, its read set, diff and delivery with its execution, as a probe's is its merge and edits with its probes: taken once it is delivered. */
+	take_cost = q->delta && (!result->cold || q->delta->run_cost == 0);
 
 	columns = q->result == NULL || !same_columns(q->result, result);
 	initStringInfo(&whole);
@@ -6166,6 +6168,8 @@ finish_run(LiveQuery *q, RunTurn turn, LiveResult *result, ErrorData *error, Str
 	release_body(&one_whole);
 	release_body(&one_edit);
 	list_free(txids);
+	if (take_cost && q->delta)
+		q->delta->run_cost = cpu_us + (worker_cpu_us() - own_started);
 	warn_if_slow(q, elapsed_us / 1000.0);
 	/* A first result that found no room: the query waits, and when there is room runs again. */
 	if (has_fresh(q))
@@ -6984,6 +6988,7 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 				double		each = (turns[i].cpu_us + shared) / Max(turns[i].nkeys, 1);
 
 				d->change_cost = d->change_cost > 0 && each > d->change_cost ? 0.9 * d->change_cost + 0.1 * each : each;
+				d->cost_probes++;
 			}
 		}
 		disarm_rerun_limits();
@@ -7242,9 +7247,9 @@ run_batch(void)
 			if (q->delta == NULL || q->delta->rerun || q->delta->changes == NIL || q->kept == NULL || q->kept->delta == NULL)
 				continue;
 			/*
-			 * The breaker: a run costs the same however many commits it answers for, and each key a probe runs for costs its own. Where these keys would cost more than the last run did, it runs: a statement whose run is cheaper than one probe stays on runs, a window whose probe returns more rows than it shows among them. Every sixteenth such turn probes all the same, so that what a probe costs is measured again.
+			 * The breaker: a run costs the same however many commits it answers for, and each key a probe runs for costs its own. Where these keys would cost more than the last run did, it runs: a statement whose run is cheaper than one probe stays on runs, a window whose probe returns more rows than it shows among them. Every sixteenth such turn probes all the same, so that what a probe costs is measured again. It weighs a probe only once three have been measured: a statement's first probes pay for caches warming that its later ones do not, and one of them alone would send a statement whose probes cost what its runs do to runs.
 			 */
-			if (q->delta->change_cost > 0 && q->delta->run_cost > 0)
+			if (q->delta->change_cost > 0 && q->delta->run_cost > 0 && q->delta->cost_probes >= 3)
 			{
 				int			nkeys = kyber_delta_count_keys(q->kept->delta, q->delta->changes);
 
