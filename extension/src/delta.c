@@ -1253,6 +1253,7 @@ kyber_delta_merged(const DeltaMerge *m, const DeltaRows *held, KyberRowHash *key
 			r++;
 			i++;
 		}
+		Assert(i < held->nrows);
 		keyed[to] = held->keyed[i];
 		hashes[to] = held->hashes[i];
 		i++;
@@ -1286,6 +1287,13 @@ kyber_delta_apply(DeltaPlan *p, const DeltaMerge *m, DeltaRows *w, int *capacity
 				to,
 				c;
 
+#ifdef USE_ASSERT_CHECKING
+	/* What a merge works out it works out against these rows: the rows that go in order and held, the rows that come in order and within what it leaves. */
+	for (j = 0; j < m->nremove; j++)
+		Assert(m->remove[j] >= 0 && m->remove[j] < n && (j == 0 || m->remove[j - 1] < m->remove[j]));
+	for (j = 0; j < m->nadd; j++)
+		Assert(m->add[j].at >= 0 && m->add[j].at < m->nrows && (j == 0 || m->add[j - 1].at < m->add[j].at));
+#endif
 	if (m->nremove > 0)
 	{
 		j = 0;

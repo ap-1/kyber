@@ -287,6 +287,7 @@ typedef struct State
 	HTAB	   *by_key;			/* Bucket by KeyKey */
 	uint64		stamp;			/* counts the changes, so a read set is checked once per change */
 	uint64		checks;			/* the read sets changes were checked against one by one */
+	uint64		commits;		/* the transactions with changes decoded */
 	ReorderBufferTXN *txn;		/* the transaction being replayed */
 	StringInfo	new_key;		/* a change's new row's key, for a read set on the delta path */
 	dlist_head	all;			/* read sets that watch everything */
@@ -1284,6 +1285,13 @@ kyber_decoder_checks(LogicalDecodingContext *ctx)
 	return ((State *) ctx->output_plugin_private)->checks;
 }
 
+/* How many transactions with changes it has decoded, streamed ones aside: what the pass gap measures the rate of commits by. */
+uint64
+kyber_decoder_commits(LogicalDecodingContext *ctx)
+{
+	return ((State *) ctx->output_plugin_private)->commits;
+}
+
 /* What a read set holds, for the worker's budget; the indexes' buckets it shares are counted with the rest. */
 Size
 kyber_decoder_bytes(LogicalDecodingContext *ctx, int64 id)
@@ -2228,6 +2236,7 @@ kyber_commit(LogicalDecodingContext *ctx, ReorderBufferTXN *txn, XLogRecPtr comm
 		kyber_empty_caches_in_replay();
 	}
 	note_commit(st, txn->xid, txn->end_lsn);
+	st->commits++;
 	if (st->hits == NIL)
 		return;
 	list_sort(st->hits, compare_subs);

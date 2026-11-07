@@ -52,6 +52,7 @@ bool		kyber_delta_path = true;
 int			kyber_delta_check_seconds = 60;
 int			kyber_delta_probation = 64;
 int			kyber_delta_scrub_share = 2;
+int			kyber_pass_gap_ms = 0;
 
 #ifdef KYBER_FAULTS
 /* A build for tests only: how many values the delta path is to build wrong, so that a test can see the check find them. */
@@ -123,6 +124,10 @@ _PG_init(void)
 							"The share of the worker's time, in percent, it spends holding results the delta path built against runs before their kyber.delta_check_seconds come, while it has nothing else to do; 0 for none.",
 							"Read by the worker. The queries that took changes longest ago go first, those of one statement together.",
 							&kyber_delta_scrub_share, 2, 0, 100, PGC_SUSET, 0, NULL, NULL, NULL);
+	DefineCustomIntVariable("kyber.pass_gap_ms",
+							"The most the worker waits after a pass that did something before the next, while commits come at two or more to such a gap, so that they share one batch; 0 for never.",
+							"Read by the worker. Each commit waits at most this long more to be reflected; with commits fewer than that, nothing waits.",
+							&kyber_pass_gap_ms, 0, 0, 1000, PGC_SUSET, GUC_UNIT_MS, NULL, NULL, NULL);
 #ifdef KYBER_FAULTS
 	/* Only in a build made with -DKYBER_FAULTS, for its tests: a release build has no such setting. */
 	DefineCustomIntVariable("kyber.delta_faults",

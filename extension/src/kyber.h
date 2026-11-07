@@ -61,6 +61,7 @@ extern bool kyber_delta_path;
 extern int kyber_delta_check_seconds;
 extern int kyber_delta_probation;
 extern int kyber_delta_scrub_share;
+extern int kyber_pass_gap_ms;
 #ifdef KYBER_FAULTS
 /* A build for tests only (-DKYBER_FAULTS): how many values the delta path builds wrong, from kyber.delta_faults. */
 extern int kyber_delta_faults;
@@ -91,6 +92,7 @@ struct LogicalDecodingContext;
 extern void kyber_decoder_set(struct LogicalDecodingContext *ctx, int64 id, const char *readset, Size size);
 extern void kyber_decoder_drop(struct LogicalDecodingContext *ctx, int64 id);
 extern uint64 kyber_decoder_checks(struct LogicalDecodingContext *ctx);
+extern uint64 kyber_decoder_commits(struct LogicalDecodingContext *ctx);
 extern Size kyber_decoder_bytes(struct LogicalDecodingContext *ctx, int64 id);
 extern bool kyber_decoder_delta(struct LogicalDecodingContext *ctx, int64 id, const Oid *relids, int nrelids, int nkeys, const AttrNumber *keyatts, const Oid *keytypes);
 extern void kyber_decoder_extend(struct LogicalDecodingContext *ctx, int64 id, const char *readset, Size size);

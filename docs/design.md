@@ -77,6 +77,23 @@ The worker reruns one query at a time, inside the customer's Postgres, and it is
 
 The timeout is Postgres's own, armed around each rerun after the subscriber's settings. It is wall-clock time, so a machine with no core free ends a run that would have finished, with the same error. A cancel (`pg_cancel_backend` on the worker) ends the rerun running, as the timeout does, and does nothing when none runs: outside a rerun the worker holds cancels off, since an error there would end it. `pg_stat_activity` shows the statement it is running, with no parameters, to those who may read another role's queries, and `idle` between batches. Commits that reach a query during its rerun make it dirty once.
 
+**The pass gap.** Each pass has a cost of its own that the commits in it share: a transaction, a snapshot, the catch-up before probes, each kept plan's revalidation. While commits come at two or more to `kyber.pass_gap_ms` (0, off, by default), a pass that did something waits until that long after it began, so that those arriving meanwhile share the next batch; each commit then waits at most that long more to be reflected. With fewer, there is nothing to gather and nothing waits, so a quiet server's commits are reflected as soon as before. The rate is that of the transactions with changes decoded, a count that decays over ten gaps. `batches` in `kyber.server()` counts batches. It trades latency for the worker's CPU, so it is off until an operator sets it. Measured on Postgres 18.6 on the M1 Max at a load of 20 to 40, 10,000 live 10-row lists on the delta path unless said, each write reaching one, two runs each:
+
+| Writes a second | Gap | Worker CPU per write | Commit to reflected, p50 / p99 |
+| --- | --- | --- | --- |
+| 200 | 0 | 62-69 µs | 1.0 / 5-8 ms |
+| 200 | 5 ms | 61 µs (nothing to gather, nothing waits) | 1.0 / 6 ms |
+| 1,000 | 0 | 41-42 µs | 0.9 / 5 ms |
+| 1,000 | 5 ms | 26-28 µs | 4.7-5.2 / 10-13 ms |
+| 5,000 | 0 | 32.5-32.7 µs | 0.9-1.0 / 15-50 ms |
+| 5,000 | 5 ms | 17.4-17.8 µs | 5.3 / 13-23 ms |
+| 1,000, off the path | 0 | 60-61 µs | 0.9 / 8-21 ms |
+| 1,000, off the path | 5 ms | 43-45 µs | 4.6-4.9 / 9-17 ms |
+| 1,000, `LIMIT 10` of 30 | 0 | 40-42 µs | 0.9-1.0 / 6-20 ms |
+| 1,000, `LIMIT 10` of 30 | 5 ms | 30 µs | 4.9-5.1 / 15-18 ms |
+
+So from about a thousand writes a second, 5 ms takes a third to nearly half off the worker's CPU and adds about the gap to the median.
+
 **A migration.** While an `ALTER TABLE` waits for its lock, every new query on the table queues behind it. Measured on Postgres 18 with the migration behind a long transaction: a rerun queued there does not delay the migration, which ran about 1 ms after the transaction ended at every lock timeout, 0 included, since it is first in the queue. What a queued rerun stops is the worker: with no lock timeout, a live query on another table got no edit for as long as the migration waited; at 50 ms its median stayed at 0.6 ms. The first rerun to meet the timeout makes the next 5 seconds' reruns look first (each kept plan's tables, by a conditional lock, which fails while a migration is queued), so 2,000 queries on the blocked table cost no wait each. 1 to 1,000 ms all keep the other table's median under a millisecond and bound its worst wait by about the value; 50 ms lets an ordinary brief lock pass without a retry. A probe on the delta path meets the same lock and is put off the same way ([The delta path](#the-delta-path)).
 
 **What a rerun leaves behind.** Every run's subtransaction rolls back, which undoes the settings it changed (`set_config(…, false)`, `search_path` among them), its cursors, its transaction's advisory locks and its `NOTIFY`s. `LISTEN` is refused in a background worker, a write by the read-only run, and `SET ROLE` and `SET SESSION AUTHORIZATION` by Postgres, which refuses both under a changed user id. What a rollback leaves is reset after each run: session advisory locks (`LockReleaseSession`), prepared statements, and `random()`'s seed. `session_user` and `is_superuser` read the query's role, not the worker's superuser. dblink is refused where it is called: its connection would outlive the rollback, and the next subscriber's `dblink('name', …)` would run as whoever logged it in. A function that works on replication slots is refused where it is called, whoever asks: the worker holds a slot, and those functions take one, some asserting first that the process holds none, before they look at who is calling. Anything else that takes the process's slot would crash the server: the worker ends cleanly instead, and the next worker refuses that query.

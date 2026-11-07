@@ -536,7 +536,7 @@ describe("one rerun per shared query", { skip }, () => {
   const db = url ? Object.assign(new URL(url), { pathname: "/kyber_test_shared" }).href : "";
   const admin = new Postgres(url!, { max: 1 });
   const sql = new Postgres(db, { max: 4 });
-  const server = async () => JSON.parse(((await sql.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s) as { queries: number; subscriptions: number; reruns: number; deltas: number };
+  const server = async () => JSON.parse(((await sql.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s) as { queries: number; subscriptions: number; reruns: number; deltas: number; batches: number };
   const drop = () => dropWithWorker(admin, "kyber_test_shared");
   before(async () => {
     await drop();
@@ -585,6 +585,41 @@ describe("one rerun per shared query", { skip }, () => {
     const deadline = Date.now() + 5000;
     while ((state = await server()).subscriptions > 0 && Date.now() < deadline) await sleep(50);
     assert.deepEqual([state.subscriptions, state.queries], [0, 0]);
+  });
+
+  test("commits faster than the pass gap share batches, and a commit alone waits for nothing", { timeout: 60_000 }, async () => {
+    const restart = async () => {
+      await admin.query("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_shared' and backend_type = 'kyber worker'");
+      for (let i = 0; i < 100 && (await admin.query("select 1 from pg_replication_slots where database = 'kyber_test_shared' and active")).length > 0; i++) await sleep(50);
+    };
+    // A gap no batch could miss: what it gathers is plain, and so is a commit it holds.
+    await admin.query("alter database kyber_test_shared set kyber.pass_gap_ms = 200");
+    await restart();
+    try {
+      const text = "select id, body from messages where room = 2 order by id";
+      const live = await sql.watch<{ id: number }>(text, [], { key: (r) => r.id });
+      await live.sync();
+      const txid = async (id: number, body: string) => ((await sql.query<{ x: string }>("insert into messages values ($1, 2, $2) returning pg_current_xact_id()::text as x", [id, body])) as [{ x: string }])[0].x;
+      let slowest = 0;
+      for (let i = 0; i < 4; i++) {
+        await sleep(500);
+        const started = Date.now();
+        await live.awaitTxId(await txid(10100 + i, "alone"));
+        slowest = Math.max(slowest, Date.now() - started);
+      }
+      assert.ok(slowest < 150, `a commit every half second waits for no gap: the slowest took ${slowest} ms`);
+      const a = await server();
+      for (let i = 0; i < 300; i++) await txid(10200 + i, "burst");
+      await live.sync();
+      const b = await server();
+      assert.ok(b.batches - a.batches < 40, `300 commits in ${b.batches - a.batches} batches`);
+      assert.deepEqual(live.data, await sql.query(text));
+      await live.close();
+      await sql.query("delete from messages where id >= 10100 and id < 10500");
+    } finally {
+      await admin.query("alter database kyber_test_shared reset kyber.pass_gap_ms");
+      await restart();
+    }
   });
 
   test("after the worker restarts, a live query is made again, and sync waits for its new result", async () => {

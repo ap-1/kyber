@@ -50,6 +50,8 @@
  */
 #include "postgres.h"
 
+#include <math.h>
+
 #include <signal.h>
 
 #include "access/detoast.h"
@@ -265,6 +267,7 @@ typedef struct KyberDb
 	uint64		probation_passes;	/* changes on probation that a run's result agreed with */
 	uint64		probation_failures;	/* and those it did not, each taking its statement off the path */
 	uint64		scrubs;			/* checks made before their time, while the worker had nothing else to do */
+	uint64		batches;		/* batches run: what a pass gap saves is batches */
 	/* The statements a probation failure took off the path, by a hash of their text: they stay on runs while the server is up, whatever worker runs them, the oldest replaced when it is full. The worker writes it, and reads it when it starts. */
 	int32		noff_path;
 	uint64		off_path[KYBER_OFF_PATH];
@@ -412,6 +415,7 @@ claim_slot(KyberDb *db, Oid dboid)
 	db->probation_passes = 0;
 	db->probation_failures = 0;
 	db->scrubs = 0;
+	db->batches = 0;
 	db->noff_path = 0;
 	return db;
 }
@@ -1404,11 +1408,11 @@ kyber_server(PG_FUNCTION_ARGS)
 	worker_pid = copy.pid;
 	if (db)
 		memcpy(coarse, copy.coarse, COARSE_REPORT_SIZE);
-	appendStringInfo(&s, "{\"preloaded\":true,\"enabled\":%s,\"standby\":%s,\"worker\":%d,\"epoch\":" UINT64_FORMAT ",\"queries\":%d,\"subscriptions\":%d,\"reruns\":" UINT64_FORMAT ",\"families\":" UINT64_FORMAT ",\"family_queries\":" UINT64_FORMAT ",\"plans\":%d,\"deltas\":" UINT64_FORMAT ",\"delta_queries\":%d,\"delta_breaks\":" UINT64_FORMAT ",\"delta_checks\":" UINT64_FORMAT ",\"delta_mismatches\":" UINT64_FORMAT ",\"delta_revalidations\":" UINT64_FORMAT ",\"probes\":" UINT64_FORMAT ",\"probation_passes\":" UINT64_FORMAT ",\"probation_failures\":" UINT64_FORMAT ",\"off_path\":%d,\"scrubs\":" UINT64_FORMAT ",\"checks\":" UINT64_FORMAT ",\"coarse\":%d,\"memory\":" UINT64_FORMAT ",\"max_memory\":" UINT64_FORMAT ",\"decoding\":" UINT64_FORMAT ",\"processed\":\"%X/%X\",\"undelivered_bytes\":" UINT64_FORMAT ",\"request_bytes\":" UINT64_FORMAT ",\"evictions\":" UINT64_FORMAT ",\"conflicts\":" UINT64_FORMAT,
+	appendStringInfo(&s, "{\"preloaded\":true,\"enabled\":%s,\"standby\":%s,\"worker\":%d,\"epoch\":" UINT64_FORMAT ",\"queries\":%d,\"subscriptions\":%d,\"reruns\":" UINT64_FORMAT ",\"families\":" UINT64_FORMAT ",\"family_queries\":" UINT64_FORMAT ",\"plans\":%d,\"deltas\":" UINT64_FORMAT ",\"delta_queries\":%d,\"delta_breaks\":" UINT64_FORMAT ",\"delta_checks\":" UINT64_FORMAT ",\"delta_mismatches\":" UINT64_FORMAT ",\"delta_revalidations\":" UINT64_FORMAT ",\"probes\":" UINT64_FORMAT ",\"probation_passes\":" UINT64_FORMAT ",\"probation_failures\":" UINT64_FORMAT ",\"off_path\":%d,\"scrubs\":" UINT64_FORMAT ",\"batches\":" UINT64_FORMAT ",\"checks\":" UINT64_FORMAT ",\"coarse\":%d,\"memory\":" UINT64_FORMAT ",\"max_memory\":" UINT64_FORMAT ",\"decoding\":" UINT64_FORMAT ",\"processed\":\"%X/%X\",\"undelivered_bytes\":" UINT64_FORMAT ",\"request_bytes\":" UINT64_FORMAT ",\"evictions\":" UINT64_FORMAT ",\"conflicts\":" UINT64_FORMAT,
 					 kyber_worker_enabled ? "true" : "false", RecoveryInProgress() ? "true" : "false",
 					 (int) copy.pid, copy.epoch, copy.nqueries, copy.nsubs, copy.reruns, copy.families, copy.family_queries, copy.nplans,
 					 copy.deltas, copy.ndelta, copy.delta_breaks, copy.delta_checks, copy.delta_mismatches, copy.delta_revalidations,
-					 copy.probes, copy.probation_passes, copy.probation_failures, (int) copy.noff_path, copy.scrubs,
+					 copy.probes, copy.probation_passes, copy.probation_failures, (int) copy.noff_path, copy.scrubs, copy.batches,
 					 copy.checks, copy.ncoarse,
 					 copy.memory, copy.max_memory, copy.decoding,
 					 LSN_FORMAT_ARGS(copy.processed), bytes, request_bytes, evictions, copy.conflicts);
@@ -5469,6 +5473,37 @@ scrub_due(void)
 	return scrubbing;
 }
 
+/*
+ * The pass gap: each pass has a cost of its own (a transaction, a snapshot, the catch-up, each kept plan's revalidation) that the commits in it share. While commits come at two or more to kyber.pass_gap_ms, a pass that did something waits until that long after it began, so that those arriving meanwhile share the next; each waits at most that long more to be reflected. With fewer, there is nothing to gather, and nothing waits. The rate is of the transactions with changes decoded, as a count that decays over ten gaps, so that it follows the commits' arrival, not how often the worker passes.
+ */
+static double recent_commits = 0;
+static uint64 commits_seen = 0;
+static TimestampTz commits_at = 0;
+
+static void
+pass_gap(TimestampTz pass_started)
+{
+	uint64		commits = kyber_decoder_commits(dctx);
+	TimestampTz now = GetCurrentTimestamp();
+	double		window_us = 10000.0 * Max(kyber_pass_gap_ms, 1);
+	TimestampTz until;
+
+	recent_commits = recent_commits * (commits_at == 0 ? 0 : exp(-(double) (now - commits_at) / window_us)) + (double) (commits - commits_seen);
+	commits_seen = commits;
+	commits_at = now;
+	/* Commits to a gap: the recent count is about a window's worth, ten gaps. */
+	if (kyber_pass_gap_ms <= 0 || in_recovery || recent_commits / 10.0 < 2)
+		return;
+	until = TimestampTzPlusMilliseconds(pass_started, kyber_pass_gap_ms);
+	while (now < until && !ConfigReloadPending && !ProcDiePending)
+	{
+		(void) WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH, Max((until - now + 999) / 1000, 1), PG_WAIT_EXTENSION);
+		ResetLatch(MyLatch);
+		CHECK_FOR_INTERRUPTS();
+		now = GetCurrentTimestamp();
+	}
+}
+
 /* Decoding got past the position of a check that differed: what the difference was is known now. */
 static void
 delta_settle_suspects(XLogRecPtr decoded)
@@ -7257,6 +7292,7 @@ publish_progress(XLogRecPtr decoded)
 	my_db->delta_revalidations = delta_revalidations;
 	my_db->probation_passes = probation_passes;
 	my_db->scrubs = scrubs;
+	my_db->batches = batch_number;
 	my_db->probation_failures = probation_failures;
 	SpinLockRelease(&shared->mutex);
 	if (advanced && wanted)
@@ -7671,6 +7707,7 @@ kyber_worker_main(Datum arg)
 		bool		sweep;
 		XLogRecPtr	before = dctx->reader->EndRecPtr;
 		XLogRecPtr	decoded;
+		TimestampTz pass_started = GetCurrentTimestamp();
 
 		CHECK_FOR_INTERRUPTS();
 		/* A cancel with no rerun running does nothing. */
@@ -7762,7 +7799,10 @@ kyber_worker_main(Datum arg)
 		 * it wakes a logical walsender with (from Postgres 16; before that, the timer).
 		 */
 		if (busy)
+		{
+			pass_gap(pass_started);
 			continue;
+		}
 #if PG_VERSION_NUM >= 160000
 		ConditionVariablePrepareToSleep(&WalSndCtl->wal_replay_cv);
 		if (flush_ptr() > dctx->reader->EndRecPtr)
