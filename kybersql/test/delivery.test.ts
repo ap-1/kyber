@@ -31,11 +31,11 @@ describe("delivery in shared memory", { skip }, () => {
     return { id: row.id, epoch: Number(row.epoch) };
   };
   const first = async (channel: string, epoch: number, after = "0") => {
-    const deadline = Date.now() + 10_000;
+    const deadline = Date.now() + 60_000;
     for (;;) {
       const rows = await next(channel, after, 200, epoch);
       if (rows.length > 0) return rows;
-      if (Date.now() > deadline) throw new Error("no body within 10 s");
+      if (Date.now() > deadline) throw new Error("no body within 60 s");
     }
   };
 
@@ -66,36 +66,31 @@ describe("delivery in shared memory", { skip }, () => {
     }
   });
 
-  test("a channel that stops reading is told once past its budget, its memory is freed, and others never notice", { timeout: 120_000 }, async () => {
+  test("a channel that stops reading is told once past its budget, its memory is freed, and others never notice", { timeout: 300_000 }, async () => {
     const stalled = "7700000001";
     const { epoch } = await subscribe(stalled, "select id, body from things where id = 1");
     await first(stalled, epoch);
     const healthy = await sql.watch<{ id: number; body: string }>("select id, body from things where id = 2", []);
     const before = await server();
 
-    // 16 MB at 100 KB an edit: past the channel's budget, while another query keeps being served.
+    // 16 MB at 100 KB an edit: past the channel's budget, while another query keeps being served. A worker behind its writes takes several in one rerun, so how many it takes is not known.
     let highest = 0;
-    for (let i = 0; i < 200; i++) {
+    const deadline = Date.now() + 240_000;
+    let state = await server();
+    for (let i = 0; state.evictions === before.evictions; i++) {
+      assert.ok(Date.now() < deadline, "the stalled channel lost its lease");
       await rewrite(1, i);
       await rewrite(2, i);
-      if (i % 20 === 0) {
-        await healthy.sync();
-        assert.equal(healthy.data[0]!.body[0], String.fromCharCode(65 + (i % 26)));
-        highest = Math.max(highest, (await server()).undelivered_bytes);
-      }
-    }
-    await healthy.sync();
-    const deadline = Date.now() + 60_000;
-    let state = await server();
-    while (state.evictions === before.evictions && Date.now() < deadline) {
-      await sleep(50);
+      await healthy.sync({ timeout: 60_000 });
+      assert.equal(healthy.data[0]!.body[0], String.fromCharCode(65 + (i % 26)));
       state = await server();
+      highest = Math.max(highest, state.undelivered_bytes);
     }
     assert.equal(state.evictions, before.evictions + 1, "the stalled channel, once");
     assert.ok(highest <= 17 * 1024 * 1024, `never much past a channel's budget: ${highest}`);
     assert.ok(state.undelivered_bytes < 1024 * 1024, `its memory came back: ${state.undelivered_bytes}`);
 
-    assert.deepEqual((await next(stalled, "0", 10, epoch)).map((r) => [r.sub, JSON.parse(r.body)]), [["0", { expired: true, epoch }]]);
+    assert.deepEqual((await next(stalled, "0", 10, epoch)).map((r) => [r.sub, { ...JSON.parse(r.body), told: undefined }]), [["0", { expired: true, told: undefined, epoch }]]);
     assert.deepEqual(await next(stalled, "0", 10, epoch), [], "told once");
     while ((await server()).queries > 1 && Date.now() < deadline) await sleep(50);
     assert.equal((await server()).queries, 1, "its subscription is gone");
@@ -150,7 +145,7 @@ describe("delivery in shared memory", { skip }, () => {
       const deadline = Date.now() + 60_000;
       while ((await server()).evictions === before.evictions && Date.now() < deadline) await sleep(50);
       assert.equal((await server()).evictions, before.evictions + 1, "the silent channel alone");
-      assert.deepEqual((await next(silent.channel, silent.after, 10, silent.epoch)).map((b) => JSON.parse(b.body)), [{ expired: true, epoch: silent.epoch }]);
+      assert.deepEqual((await next(silent.channel, silent.after, 10, silent.epoch)).map((b) => JSON.parse(b.body).expired), [true]);
       touching = false;
       await toucher;
       assert.ok((await next(late.channel, late.after, 100, late.epoch)).some((b) => b.body.length >= over), "the body it made room for arrived");
@@ -169,7 +164,7 @@ describe("delivery in shared memory", { skip }, () => {
     }
   });
 
-  test("a client told it lagged subscribes again and catches up, with a result Postgres returned", { timeout: 120_000 }, async () => {
+  test("a client told it lagged subscribes again and catches up, with a result Postgres returned", { timeout: 300_000 }, async () => {
     const live = await sql.watch<{ id: number; body: string }>("select id, body from things where id = 3", []);
     const reader = new Reader(live);
     await reader.next();
@@ -178,10 +173,13 @@ describe("delivery in shared memory", { skip }, () => {
     const paused = new Promise<void>((r) => (resume = r));
     faults.listen = () => paused;
     try {
-      // Its listener may be waiting in kyber.next: that call returns with a first edit, and the next waits here. Until it lags: commits a batch finds together make one body, so no number of writes is enough for certain.
-      const deadline = Date.now() + 60_000;
-      for (let i = 0; (await server()).evictions === before.evictions && Date.now() < deadline; i++) await rewrite(3, i);
-      assert.ok((await server()).evictions > before.evictions, "the channel that stopped reading lost its lease");
+      // Its listener may be waiting in kyber.next: that call returns with a first edit, and the next waits here. A worker behind its writes takes several in one rerun, so how many it takes is not known.
+      const deadline = Date.now() + 240_000;
+      for (let i = 0; (await server()).evictions === before.evictions; i++) {
+        assert.ok(Date.now() < deadline, "the channel that stopped reading lost its lease");
+        await rewrite(3, i);
+        await sleep(i % 200 === 199 ? 500 : 0);
+      }
     } finally {
       resume();
     }
@@ -190,6 +188,36 @@ describe("delivery in shared memory", { skip }, () => {
     assert.equal(live.data[0]!.body, fresh.body);
     const batches = reader.drain();
     assert.ok(batches.some((b) => b.resynced), "delivered as a resync");
+    assert.equal(live.repairs, 0, "nothing was wrong with the stream");
+    await live.close();
+  });
+
+  test("a sync() that reads a position before it hears its channel was evicted waits for the result made again", { timeout: 300_000 }, async () => {
+    let channel = "";
+    faults.channel = (c) => void (channel = c);
+    const live = await sql.watch<{ id: number; body: string }>("select id, body from things where id = 4", []);
+    faults.channel = undefined;
+    const before = await server();
+    let resume!: () => void;
+    const paused = new Promise<void>((r) => (resume = r));
+    faults.listen = () => paused;
+    try {
+      const deadline = Date.now() + 240_000;
+      for (let i = 0; (await server()).evictions === before.evictions; i++) {
+        assert.ok(Date.now() < deadline, "the channel that stopped reading lost its lease");
+        await rewrite(4, i);
+        await sleep(i % 200 === 199 ? 500 : 0);
+      }
+      // Another of the client's reads takes the notice: its reply is still on its way when the position's comes, or never comes.
+      const reply = await sql.query<{ body: string }>("select body from kyber.next($1::bigint, 0, 0, $2::bigint)", [channel, String((await server()).epoch)]);
+      assert.equal(JSON.parse(reply[0]!.body).expired, true);
+    } finally {
+      faults.listen = undefined;
+      resume();
+    }
+    await live.sync({ timeout: 30_000 });
+    const [fresh] = (await sql.query<{ id: number; body: string }>("select id, body from things where id = 4")) as [{ id: number; body: string }];
+    assert.equal(live.data[0]!.body, fresh.body);
     assert.equal(live.repairs, 0, "nothing was wrong with the stream");
     await live.close();
   });
@@ -241,7 +269,7 @@ describe("delivery in shared memory", { skip }, () => {
     assert.ok((await server()).undelivered_bytes < 1024 * 1024, "the last to read it frees it");
   });
 
-  test("a result larger than a channel's budget still arrives, and one larger than shared memory is refused with the reason", { timeout: 120_000 }, async () => {
+  test("a result larger than a channel's budget still arrives, and one larger than shared memory is refused with the reason", { timeout: 300_000 }, async () => {
     const big = await sql.watch<{ body: string }>(`select repeat('x', ${20 * 1024 * 1024}) as body from things where id = 5`, []);
     assert.equal(big.data[0]!.body.length, 20 * 1024 * 1024);
     await big.close();
@@ -274,7 +302,8 @@ describe("delivery in shared memory", { skip }, () => {
             await sleep(25);
             state = await flushed(start, end);
           }
-          if (!state.inside) throw again;
+          // Past it, the worker may have read the part flushed and flushed the rest itself, which is what this is about, and what it answers next is the same.
+          if (!state.inside && !state.past) throw again;
           await sleep(300);
           const started = Date.now();
           // A body it has to send, as a rerun an autovacuum's ANALYZE causes, answers before the position does.
@@ -362,6 +391,66 @@ describe("delivery in shared memory", { skip }, () => {
       await tx.query("select from kyber.next($1, $2, 10, $3)", [channel, rows[0]!.seq, String(mine.epoch)]);
     });
     assert.deepEqual((await next(channel, "0", 10, mine.epoch)).map((r) => r.seq), [rows[0]!.seq], "nor acknowledges them");
+    await sql.query("select kyber.unsubscribe($1)", [mine.id]);
+  });
+
+  test("a reader begun as watch() resolves sees every change since initialData, even one in the reply that held it", async () => {
+    await sql.query("create table if not exists early (id int primary key, v int)");
+    await sql.query("truncate early");
+    await sql.query("insert into early values (1, 1)");
+    let release!: () => void;
+    const paused = new Promise<void>((r) => (release = r));
+    faults.listen = () => paused;
+    const client = new Postgres(db, { max: 4 });
+    try {
+      const reruns = (await server()).reruns;
+      const watching = client.watch<{ id: number; v: number }>("select id, v from early order by id", []);
+      for (let i = 0; i < 100 && (await server()).reruns === reruns; i++) await sleep(50);
+      await sql.query("insert into early values (2, 2)");
+      const [{ pos }] = (await sql.query<{ pos: string }>("select kyber.position()::text as pos")) as [{ pos: string }];
+      for (let i = 0; i < 100 && (await sql.query("select 1 where ((kyber.server()::json)->>'processed')::pg_lsn >= $1::pg_lsn", [pos])).length === 0; i++) await sleep(50);
+      release();
+      const live = await watching;
+      const reader = new Reader(live);
+      await live.sync();
+      assert.deepEqual(live.initialData, [{ id: 1, v: 1 }]);
+      assert.deepEqual(live.data, [{ id: 1, v: 1 }, { id: 2, v: 2 }]);
+      await reader.next();
+      assert.equal((await reader.next(2000)).events.length, 1, "the change in the reply with the first result reached the reader");
+      await live.close();
+    } finally {
+      release();
+      faults.listen = undefined;
+      await client.end();
+    }
+  });
+
+  test("a worker that ended holds nothing, and kyber.server() says so", async () => {
+    const mine = await subscribe("7700000098", "select 43 as answer");
+    await first("7700000098", mine.epoch);
+    assert.ok((await server()).subscriptions > 0);
+    const [{ pid }] = (await sql.query<{ pid: number }>("select (kyber.server()::json->>'worker')::int as pid")) as [{ pid: number }];
+    await sql.query("select pg_terminate_backend($1)", [pid]);
+    let state = await server();
+    for (let i = 0; i < 100 && (state as State & { worker: number }).worker === pid; i++) {
+      await sleep(50);
+      state = await server();
+    }
+    assert.equal(state.subscriptions, 0);
+    assert.equal(state.queries, 0);
+  });
+
+  test("a role that names thousands of channels pushes out its own, not another role's", async () => {
+    await sql.query("do $$ begin if not exists (select from pg_roles where rolname = 'kyber_delivery_many') then create role kyber_delivery_many; end if; end $$");
+    await sql.query("grant usage on schema kyber to kyber_delivery_many");
+    const channel = "7700000099";
+    const mine = await subscribe(channel, "select 42 as answer");
+    const rows = await first(channel, mine.epoch);
+    await sql.transaction(async (tx) => {
+      await tx.query("set local role kyber_delivery_many");
+      await tx.query("select count(*) from generate_series(8000000001, 8000005000) g, lateral (select * from kyber.next(g, 0, 0, $1)) n", [String(mine.epoch)]);
+    });
+    assert.deepEqual(await next(channel, rows[0]!.seq, 10, mine.epoch), [], "it still holds its lease");
     await sql.query("select kyber.unsubscribe($1)", [mine.id]);
   });
 

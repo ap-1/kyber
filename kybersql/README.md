@@ -75,6 +75,7 @@ await using live = await db.watch(listTodos, { owner: "ada" }, {   // a Standard
   onChanged(e) {},                                                 // { row, previous, oldIndex, newIndex, key, txids }
   onRemoved(e) {},                                                 // { row, oldIndex, key, txids }
   onValue(value) {},                                               // the whole result after each change, never for the first
+  onError(e) {},                                                   // the live query failed, after it resolved
   key: (t) => t.id,                                                // and as, signal, onWaiting
 });
 await using live2 = await db.watch<Row>("select id, title from todos where owner = $1 order by id", ["ada"], { key: (r) => r.id, onAdded(e) {} });   // plain SQL
@@ -89,7 +90,9 @@ await live.awaitTxId(txid);                       // …and this one, once it co
 await live.close();                               // or `await using`, or the signal
 ```
 
-`watch()` resolves once the first result is in, and rejects with the query's error, or with a refusal (below). Then every commit that changes the result is delivered, in order, to the handlers, to `data`, and to the handle's readers; the first result is no event.
+`watch()` resolves once the first result is in, and rejects with the query's error, or with a refusal (below). Then every commit that changes the result is delivered, in order, to the handlers, to `data`, and to the handle's readers; the first result is no event. Nothing is delivered before the handle is out, so a handler can use it, and a reader started on it misses no change. With several `watch()`es awaited together (`Promise.all`), a handler can run before the others resolve.
+
+A live query that fails after that (its statement fails or is refused, a typed query's columns change, or its connection cannot read its results, as when its role loses the right or the extension is dropped) ends: `status` becomes `error`, `onError` is called, and every reader's next step, `sync()` and `awaitTxId()` throw the `LiveError`. With no `onError` and no reader, the client emits a process warning. A connection that is lost is not a failure: it connects again, and what it missed is read again as a resync, for as long as that takes.
 
 A reader that stops reading holds what it has not read, so that a `for await` stuck on an `await` of its own, or an iterator asked for and never read, cannot fill the process: at about 256 MB behind, its changes are dropped and its next read throws a `LiveError`. The live query goes on, and `data` with it; a new loop reads the changes from there. A handler has no queue, since it runs as each change arrives.
 
@@ -106,6 +109,10 @@ Read-your-writes: after a write commits, `await live.awaitTxId(txid)` (or `live.
 ```ts
 await db.watch(listTodos, { owner }, { as: { role: "authenticated", settings: { "request.jwt.claims": JSON.stringify(claims) } } });
 ```
+
+Live queries run on a database of any encoding. In a `SQL_ASCII` database, whose server sends its bytes as they are, a value that is not UTF-8 ends the live query that reads it, since a client would read another value.
+
+A live query runs under the settings a query on this client would have: what the role and database set with `ALTER ROLE … SET` and `ALTER DATABASE … SET`, then this client's `connection` options and the URL's `options`, then `as.settings`. A `SET` run on one connection is not among them, so put it in `connection` or `as.settings`. A client made elsewhere and handed to `Postgres` says only what `as.settings` says.
 
 A live query is one `SELECT`, and refuses what no commit can report, with the reason: the clock (`now()`, `CURRENT_TIMESTAMP`), `random()`, sequences, system catalogs, unlogged and temporary tables, materialized views, foreign tables.
 

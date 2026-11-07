@@ -52,6 +52,18 @@ function keyColumns(key: readonly string[] | undefined, fields: readonly Field[]
   return positions;
 }
 
+/** Whether a result's columns are a typed query's, by count and name in order: then each value is the column's it was typed for. */
+export function sameColumns(fields: readonly Field[], names: readonly string[]): boolean {
+  if (fields.length !== names.length) return false;
+  for (let i = 0; i < names.length; i++) if (fields[i]!.name !== names[i]) return false;
+  return true;
+}
+
+/** Why a result whose columns are not its typed query's is refused. */
+export function staleColumns(fields: readonly Field[], names: readonly string[]): string {
+  return `The statement returned the columns ${fields.map((f) => f.name).join(", ") || "(none)"} where its query was typed for ${names.join(", ") || "(none)"}: the database has changed since the query was typed.`;
+}
+
 /**
  * A change to a live result that is a list, in Firestore's shape: `newIndex` into the list as the
  * earlier events of its batch left it with this one applied, `oldIndex` into it before this one.
@@ -108,6 +120,13 @@ export interface LiveQueryOptions<T> {
    * emits a process warning.
    */
   onWaiting?: (wait: LiveWait) => void;
+  /**
+   * Called when the live query ends with an error after `watch()` resolved, as `status` becomes
+   * `error` and every reader's next step throws it: the statement failed, or its connection cannot
+   * read its results. Without it and with no reader, the client emits a process warning. Never
+   * called for a `close()`, or for the client's `end()`.
+   */
+  onError?: (error: unknown) => void;
 }
 
 type Of<E, K> = Extract<E, { kind: K }>;
@@ -141,13 +160,20 @@ export interface SyncOptions {
 
 const SYNC_TIMEOUT_MS = 10_000;
 /** How often, and for how long, a client asks the primary to log what a slot on a standby waits for. */
-const NUDGE_EVERY_MS = 200;
+const NUDGE_EVERY_MS = 500;
 const NUDGE_MS = 60_000;
 /** A statement that failed through no fault of its own: a connection lost, a server restarting, a recovery conflict. */
 const transient = (e: unknown): boolean => {
   const { name, code } = e as { name?: string; code?: string };
   return name === "ConnectionError" || (code !== undefined && /^(40001|57P0[123]|08|CONNECT|ECONN)/.test(code));
 };
+/** A read of a live query's results that may succeed if asked again: as `transient`, or cancelled (a statement_timeout shorter than its wait), or the server out of something for now. */
+const retriable = (e: unknown): boolean => {
+  const code = (e as { code?: string }).code;
+  return transient(e) || (code !== undefined && /^(57014|40P01|53)/.test(code));
+};
+/** How many whole results in a row may disagree with their digests before a live query ends. */
+const WHOLE_MISMATCHES = 3;
 /** How long a body for a subscription not known yet waits for the kyber.subscribe calls in flight. */
 const MAKING_WAIT_MS = 5_000;
 
@@ -162,6 +188,11 @@ function deepFreeze<T>(value: T): T {
   Object.freeze(value);
   for (const v of Object.values(value as object)) deepFreeze(v);
   return value;
+}
+
+/** A result as `data` keeps it: a list is changed in place, so one a decode froze is copied. */
+function changeable<T>(value: T): T {
+  return Array.isArray(value) && Object.isFrozen(value) ? ([...value] as T) : value;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -204,7 +235,7 @@ export interface LiveQuery<T> extends AsyncIterable<LiveEvent<T>>, AsyncDisposab
    * worker's (a delivery missed or seen twice, or a digest that differs) and was made again.
    */
   readonly repairs: number;
-  /** The changes, as they are delivered after the iteration starts. Ending a loop ends only that loop. */
+  /** The changes, as they are delivered after the iteration starts; begun as soon as `watch()` resolves, every change since `initialData`. Ending a loop ends only that loop. */
   [Symbol.asyncIterator](): AsyncIterator<LiveEvent<T>>;
   /** One batch per delivery of changes, with the txids it covers. */
   batches(): AsyncIterable<LiveBatch<T>>;
@@ -236,6 +267,10 @@ class LiveHandle<T> implements LiveQuery<T> {
   #settle: { resolve(q: LiveQuery<T>): void; reject(e: unknown): void } | undefined;
   /** Takes its listener off the options' signal, which may outlive it, holding it and its rows. */
   #unlisten: (() => void) | undefined;
+  /** What arrived after the first result and before the handle was out, in order. */
+  #held: (() => void)[] | undefined;
+  /** Settles once what was held has been delivered. */
+  #out: Promise<void> | undefined;
   /** Settles once the first result is in, or the live query failed or closed before it. */
   readonly ready: Promise<LiveQuery<T>>;
 
@@ -289,12 +324,14 @@ class LiveHandle<T> implements LiveQuery<T> {
   }
 
   sync(options: SyncOptions = {}): Promise<void> {
+    if (this.#out) return this.#out.then(() => this.sync(options));
     if (this.#error !== undefined) return Promise.reject(this.#error);
     if (this.#closed) return Promise.reject(new LiveError("The live query is closed"));
     return this.#manager.sync(this.#sub, options.timeout ?? SYNC_TIMEOUT_MS);
   }
 
   awaitTxId(txid: string | bigint, options: SyncOptions = {}): Promise<void> {
+    if (this.#out) return this.#out.then(() => this.awaitTxId(txid, options));
     if (this.#error !== undefined) return Promise.reject(this.#error);
     if (this.#closed) return Promise.reject(new LiveError("The live query is closed"));
     return this.#manager.awaitTxId(this.#sub, String(txid), options.timeout ?? SYNC_TIMEOUT_MS);
@@ -350,13 +387,28 @@ class LiveHandle<T> implements LiveQuery<T> {
       return;
     }
     this.#initial = deepFreeze(value);
-    this.#data = again();
+    this.#data = changeable(again());
+    // `await watch()` goes on in a microtask of this turn, and everything after the first result waits for the next turn: the changes come after the handle, which a handler may use.
+    this.#held = [];
+    this.#out = new Promise((resolve) =>
+      setImmediate(() => {
+        const held = this.#held!;
+        this.#held = undefined;
+        this.#out = undefined;
+        for (const f of held) if (!this.#closed) f();
+        resolve();
+      }),
+    );
     this.#settle?.resolve(this);
     this.#settle = undefined;
   }
 
   /** Called by the subscription with each delivery of changes, and its rows' text. */
   deliver(batch: LiveBatch<T>, texts: readonly string[]): void {
+    if (this.#held) {
+      this.#held.push(() => this.deliver(batch, texts));
+      return;
+    }
     this.#apply(batch);
     if (this.#consumers.size > 0) this.#enqueue(batch, texts);
     if (batch.events.length === 0) return;
@@ -401,25 +453,36 @@ class LiveHandle<T> implements LiveQuery<T> {
   #apply(batch: LiveBatch<T>): void {
     const data = this.#data;
     if (!Array.isArray(data) || !Array.isArray(batch.value)) {
-      this.#data = batch.value;
+      this.#data = changeable(batch.value);
       return;
     }
-    for (const e of batch.events as RowEvent<unknown>[]) {
-      if (e.kind === "added") data.splice(e.newIndex, 0, e.row);
-      else if (e.kind === "removed") data.splice(e.oldIndex, 1);
-      else {
-        data.splice(e.oldIndex, 1);
-        data.splice(e.newIndex, 0, e.row);
+    if (!batch.resynced)
+      for (const e of batch.events as RowEvent<unknown>[]) {
+        if (e.kind === "added") data.splice(e.newIndex, 0, e.row);
+        else if (e.kind === "removed") data.splice(e.oldIndex, 1);
+        else {
+          data.splice(e.oldIndex, 1);
+          data.splice(e.newIndex, 0, e.row);
+        }
       }
+    // The events rebuild the result by construction; a result read again after a lost stream is taken whole, row by row, since as arguments a large one would overflow the stack.
+    if (data.length !== batch.value.length || batch.resynced) {
+      data.length = 0;
+      for (const row of batch.value as unknown[]) data.push(row);
     }
-    // The events rebuild the result by construction; a result read again after a lost stream is taken whole.
-    if (data.length !== batch.value.length || batch.resynced) data.splice(0, data.length, ...(batch.value as unknown[]));
   }
 
   /** Called by the subscription when it fails: `watch()` rejects if it had not resolved, and every reader's next step throws. */
-  fail(e: unknown): void {
+  fail(e: unknown, quietly = false): void {
+    if (this.#held) {
+      this.#held.push(() => this.fail(e, quietly));
+      return;
+    }
     this.#error = e;
     this.#unlisten?.();
+    // watch() rejecting says it, to whoever called it.
+    const told = this.#settle !== undefined || quietly;
+    const readers = this.#consumers.size;
     this.#settle?.reject(e);
     this.#settle = undefined;
     for (const c of this.#consumers) {
@@ -427,6 +490,10 @@ class LiveHandle<T> implements LiveQuery<T> {
       c.wake?.();
     }
     this.#consumers.clear();
+    if (told) return;
+    const { onError } = this.#options;
+    if (onError) call(onError, e);
+    else if (readers === 0) process.emitWarning(`A live query ended: ${(e as Error).message}`, "KyberWarning");
   }
 
   async close(): Promise<void> {
@@ -487,6 +554,8 @@ class Subscription<T> {
   named = new Set<string>();
   /** How many times its result was found not to be the worker's, and made again. */
   repairs = 0;
+  /** How many whole results in a row had another digest than the worker's. */
+  wholeMismatches = 0;
 
   constructor(id: number, statement: Statement<T>, options: LiveQueryOptions<T>, query: LiveHandle<T>) {
     this.id = id;
@@ -679,6 +748,9 @@ export class LiveManager {
   }
 
   #deliver<T>(sub: Subscription<T>, run: Run, txids: string[], resynced: boolean): void {
+    // A statement's own `decode` reads its rows by position, so another set of columns would be misread under the names it was typed for.
+    const typed = sub.statement.typed;
+    if (typed && !sameColumns(run.fields, typed.names)) throw new LiveError(staleColumns(run.fields, typed.names));
     sub.saw(txids);
     const value = sub.statement.decode(run.rows, run.fields);
     // Each row's signature names the columns too: the same text under a column retyped or renamed is another value.
@@ -702,7 +774,8 @@ export class LiveManager {
     sub.state = next;
     if (!sub.started) {
       sub.started = true;
-      sub.query.start(value, () => sub.statement.decode(run.rows, run.fields));
+      // Decoded again from a copy: a decode may return the rows it was given, and the first is frozen.
+      sub.query.start(value, () => sub.statement.decode(run.rows.map((r) => r.slice()), run.fields));
       return;
     }
     const events: LiveEvent<T>[] = [];
@@ -740,7 +813,7 @@ export class LiveManager {
     for (const sub of this.#subs.values()) {
       sub.closed = true;
       sub.status = "closed";
-      sub.query.fail(new LiveError("The client ended"));
+      sub.query.fail(new LiveError("The client ended"), true);
     }
     this.#subs.clear();
     await this.#server?.stop();
@@ -765,10 +838,14 @@ interface Held {
  */
 export const faults: {
   body?: ((sub: number, body: Record<string, unknown>) => Record<string, unknown> | null) | undefined;
+  /** Called each time this client asks a primary to log what a standby's new slot waits for. */
+  nudged?: (() => void) | undefined;
   /** Awaited before the listener's each kyber.next: a client that stops reading. */
   listen?: (() => Promise<void>) | undefined;
   /** In place of READER_MAX_BYTES. */
   readerMaxBytes?: number | undefined;
+  /** Called with the channel of each subscription this client makes. */
+  channel?: ((channel: string) => void) | undefined;
 } = {};
 
 /**
@@ -803,6 +880,8 @@ class Server {
   #makingUntil: number | undefined;
   /** Whether the worker of this epoch has answered: from then on its slot is ready. */
   #heard = false;
+  /** The lost lease this client last heard of. */
+  #told = 0;
 
   constructor(
     link: Link,
@@ -836,10 +915,14 @@ class Server {
       const rows = r.rows as [string, string, string][];
       await this.#apply(rows, h);
       const last = rows[rows.length - 1];
-      return last !== undefined && last[1] === "-1" && parseLsn((JSON.parse(last[2]) as { processed: string }).processed) >= target;
+      if (last === undefined || last[1] !== "-1") return false;
+      const { processed, told } = JSON.parse(last[2]) as { processed: string; told: number };
+      // Another of this client's reads was told its subscriptions were dropped, and that reply has not come, or was lost: the position says nothing of a result this client no longer has.
+      if (this.#expired(told)) return false;
+      return parseLsn(processed) >= target;
     } catch (e) {
       // Recovery cancelled the wait, or the server restarted: the caller looks again, within its own deadline.
-      if (!transient(e)) throw e;
+      if (!retriable(e)) throw e;
       await new Promise((r) => setTimeout(r, 50).unref());
       return false;
     } finally {
@@ -874,6 +957,8 @@ class Server {
         try {
           await sub.statement.learn?.(fields, h, false);
         } catch (e) {
+          // The connection went, as close() ends the listener's: nothing of this read is applied, so the caller reads it again.
+          if (transient(e)) throw e;
           this.#fail(sub, new LiveError(`The types of the live query's columns could not be read from the catalog: ${(e as Error).message}`, { cause: e }));
         }
       }
@@ -907,7 +992,8 @@ class Server {
   /**
    * A worker starting on a standby makes a logical slot, which is ready at the next record of the
    * primary's running transactions, and a quiet primary logs none. A standby cannot ask, so this
-   * client does, on its connection to the primary, until the worker first answers.
+   * client does, on its connection to the primary, while the standby says its worker waits for its
+   * slot, and until the worker first answers.
    */
   async #nudgePrimary(): Promise<void> {
     if (!this.#nudge || this.#nudging) return;
@@ -915,17 +1001,25 @@ class Server {
     const deadline = Date.now() + NUDGE_MS;
     while (!this.#heard && !this.#stopped && Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, NUDGE_EVERY_MS).unref());
-      if (!this.#heard) await this.#nudge().catch(() => {});
+      if (this.#heard) break;
+      const waiting = await execute(this.#link.sql, this.#link.text, "select kyber.server()", [], true).then(
+        (r) => (JSON.parse(r.rows[0]![0] ?? "{}") as { waiting?: unknown }).waiting !== undefined,
+        () => false,
+      );
+      if (!waiting) continue;
+      faults.nudged?.();
+      await this.#nudge().catch(() => {});
     }
     this.#nudging = false;
   }
 
   async #subscribe(sub: Subscription<any>): Promise<void> {
     this.#stopped = false;
+    faults.channel?.(this.channel);
     void this.#nudgePrimary();
     try {
-      // The worker reads timestamps in this client's zone, so their text is what a query here returns.
-      const settings = ["TimeZone", this.#link.sql.parameters.TimeZone ?? "UTC", ...Object.entries(sub.options.as?.settings ?? {}).flat()];
+      // The worker runs under a session's settings: this client's, and its zone, as the server reports it, so that their text is what a query here returns.
+      const settings = Object.entries({ TimeZone: this.#link.sql.parameters.TimeZone ?? "UTC", ...this.#link.session?.(), ...sub.options.as?.settings }).flat();
       const r = await execute(this.#link.sql, this.#link.text, "select id::text, epoch::text from kyber.subscribe($1, $2, $3::text[], $4::text[], $5::regrole)", [
         this.channel,
         sub.statement.text,
@@ -940,6 +1034,8 @@ class Server {
         return this.subscribe(sub);
       }
       this.#adopt(epoch);
+      // Asked before this reply, a client that had heard the last worker did not look: this may be a new one, making a slot.
+      void this.#nudgePrimary();
       this.#byId.set(id, sub);
       this.#ids.set(sub, id);
       // Closed while it was being made: nothing else would end it.
@@ -947,7 +1043,9 @@ class Server {
       this.#listening ??= this.#listen();
     } catch (e) {
       // The server restarted, or on a standby recovery cancelled the statement, and it can simply be made again: a live query it has served goes on waiting, as its listener does; a new one on a standby waits a while for it.
-      if (transient(e) && !sub.closed && (sub.resync || (this.#nudge && Date.now() < (this.#makingUntil ??= Date.now() + NUDGE_MS)))) {
+      // No room for its request yet is the same: a worker reads those waiting with each pass.
+      const noRoom = (e as { code?: string }).code === "53200";
+      if ((transient(e) || noRoom) && !sub.closed && ((sub.resync && !noRoom) || ((this.#nudge || noRoom) && Date.now() < (this.#makingUntil ??= Date.now() + NUDGE_MS)))) {
         await new Promise((r) => setTimeout(r, 200).unref());
         return this.#subscribe(sub);
       }
@@ -964,6 +1062,7 @@ class Server {
     if (epoch === this.#epoch) return;
     const again = this.#epoch !== "0" ? [...this.#ids.keys()] : [];
     this.#epoch = epoch;
+    this.#told = 0;
     this.#heard = false;
     this.#after = "0";
     this.#byId.clear();
@@ -974,6 +1073,14 @@ class Server {
     }
   }
 
+  /** Whether this says of a lost lease this client had not heard of: it then makes its subscriptions again, once for each. */
+  #expired(told: number): boolean {
+    if (told <= this.#told) return false;
+    this.#told = told;
+    void this.#renew();
+    return true;
+  }
+
   /**
    * This client's channel had lost its lease: it was silent for longer than a lease lasts (a
    * process paused, a starved event loop) or fell behind by more than a channel may hold, and the
@@ -982,6 +1089,8 @@ class Server {
    * that was lost, so those are waited for first, and made again with the rest.
    */
   async #renew(): Promise<void> {
+    // At once, for a sync() that reads this as it returns.
+    for (const sub of this.#ids.keys()) sub.resync = true;
     await Promise.allSettled([...this.#making]);
     const held = [...this.#ids];
     this.#byId.clear();
@@ -1008,23 +1117,35 @@ class Server {
     while (!this.#stopped) {
       try {
         await faults.listen?.();
+        if (this.#stopped) break;
         // A client of one connection, which postgres.js opens again after one is lost.
         const conn = (this.#conn ??= this.#link.open({ application_name: "kybersql live" }));
         const r = await execute(conn, this.#link.text, "select seq::text, sub::text, body from kyber.next($1, $2, $3, $4)", [this.channel, this.#after, "5000", this.#epoch]);
         await this.#apply(r.rows as [string, string, string][], conn);
       } catch (e) {
         if (this.#stopped) break;
+        if (!retriable(e)) {
+          this.#cannotRead(e);
+          break;
+        }
         await new Promise((resolve) => setTimeout(resolve, 200));
       }
     }
     this.#listening = undefined;
   }
 
+  /** The listener cannot read, and asking again would not help (its role lost the right, the extension was dropped): every live query it serves would go stale in silence, so each ends, with the reason. */
+  #cannotRead(e: unknown): void {
+    const error = new LiveError(`The live query cannot read its results: ${(e as Error).message}`, { cause: e });
+    for (const sub of [...this.#ids.keys()]) this.#fail(sub, error);
+    void this.stop();
+  }
+
   #receive(seq: string, id: string, body: Record<string, unknown>): void {
     if (BigInt(seq) > BigInt(this.#after)) this.#after = seq;
     if (id === "0") {
       if (body.expired === true) {
-        void this.#renew();
+        this.#expired(body.told as number);
         return;
       }
       if (body.waiting) return this.#waiting(body.waiting as LiveWait);
@@ -1078,7 +1199,14 @@ class Server {
       held = { rows, fields: held.fields, n, digest };
     } else return;
     // The result as rebuilt is the worker's: its row count, its rows' hashes, its first and last.
-    if (typeof body.digest === "string" && held.digest.of(held.rows) !== body.digest) return this.#repair(sub);
+    if (typeof body.digest === "string" && held.digest.of(held.rows) !== body.digest) {
+      // A whole result has no edits to have gone wrong, so making it again gets the same: past a few, this client and the worker do not read it alike, and it ends rather than runs for ever.
+      if (Array.isArray(body.cols) && ++sub.wholeMismatches >= WHOLE_MISMATCHES) {
+        return this.#fail(sub, new LiveError(`The digest of the live query's whole result, read ${WHOLE_MISMATCHES} times, is never the worker's: this client does not read its values as the worker wrote them.`));
+      }
+      return this.#repair(sub);
+    }
+    sub.wholeMismatches = 0;
     this.#rows.set(sub, held);
     const resynced = sub.resync;
     sub.resync = false;
@@ -1090,7 +1218,7 @@ class Server {
     let told = false;
     for (const sub of this.#ids.keys()) {
       if (!sub.options.onWaiting) continue;
-      sub.options.onWaiting(wait);
+      call(sub.options.onWaiting as (x: unknown) => void, wait);
       told = true;
     }
     if (told || this.#ids.size === 0) return;

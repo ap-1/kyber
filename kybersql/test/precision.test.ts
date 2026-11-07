@@ -135,10 +135,12 @@ describe("kyber's precision", { skip }, () => {
     const live = await sql.watch<{ id: number }>(`select id from px_full where k = 9 order by id`, [], { key: (r) => r.id });
     const reader = new Reader(live);
     await reader.next();
-    const runs = await settled(live);
     const stats = async () => (await sql.query<{ reltuples: number }>(`select reltuples from pg_class where relname = 'px_full'`))[0]!.reltuples;
     const before = await stats();
+    // On a table a vacuum has emptied, the query may be a scan of the whole table, which this insert reaches, as it should.
     await sql.query(`insert into px_full select g, 100000 + g, 'v' from generate_series(100000, 110000 + (random() * 1000)::int) g`);
+    const runs = await settled(live);
+    reader.drain();
     await sql.query(`analyze px_full`);
     assert.notEqual(await stats(), before, "the statistics moved");
     await reader.none(400);

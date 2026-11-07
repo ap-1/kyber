@@ -407,9 +407,14 @@ describe("the client against a server", { skip }, () => {
       );
       return ms;
     };
-    // Against the same work at an eighth of the size, since a loaded machine moves any time by more than a factor: quadratic would be 64 times, and twice that for noise still falls short of it.
-    const small = Math.max(await take(8), 1);
-    const large = await take(64);
+    // Against the same work at an eighth of the size, since a loaded machine moves any time by more than a factor: quadratic would be 64 times, and twice that for noise still falls short of it. The best of several, taken in turns, since a spell of other work moved one sample of either by more than 30 times.
+    let small = Infinity;
+    let large = Infinity;
+    for (let i = 0; i < 7; i++) {
+      small = Math.min(small, await take(8));
+      large = Math.min(large, await take(64));
+    }
+    small = Math.max(small, 1);
     assert.ok(large / small < 32, `64 MiB took ${large} ms, and 8 MiB ${small} ms`);
   });
 

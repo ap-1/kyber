@@ -636,7 +636,7 @@ describe("one rerun per shared query", { skip }, () => {
     // A channel no client has called on stands for one whose lease lapsed: the worker drops what was on it.
     const lapsed = "4242424242424";
     const next = () => sql.query<{ sub: string; body: string }>("select sub::text, body from kyber.next($1, 7, 10, $2)", [lapsed, String(epoch)]);
-    assert.deepEqual((await next()).map((r) => [r.sub, JSON.parse(r.body)]), [["0", { expired: true, epoch }]]);
+    assert.deepEqual((await next()).map((r) => [r.sub, { ...JSON.parse(r.body), told: undefined }]), [["0", { expired: true, epoch, told: undefined }]]);
     assert.deepEqual(await next(), [], "the lease is renewed by the first call, so a second is not told again");
     await live.close();
   });
@@ -656,7 +656,7 @@ describe("one rerun per shared query", { skip }, () => {
       } finally {
         await there.end();
       }
-      // Half with the worker still running, half with it ended and its slot kept: neither leaves a slot behind.
+      // Half with the worker still running, half with it ended: neither leaves a slot behind.
       if (i % 2 === 0) {
         await admin.query(`select pg_terminate_backend(pid) from pg_stat_activity where datname = '${name}' and backend_type = 'kyber worker'`);
         for (let t = 0; t < 100 && (await admin.query(`select 1 from pg_replication_slots where database = '${name}' and active`)).length > 0; t++) await sleep(50);

@@ -7,6 +7,8 @@
  */
 #include "postgres.h"
 
+#include "miscadmin.h"
+
 #include "fmgr.h"
 #include "utils/builtins.h"
 #include "utils/guc.h"
@@ -30,6 +32,9 @@ int			kyber_max_result_bytes = 8 * 1024 * 1024;
 /* The most memory, in kB, one database's worker may hold in live queries; 0 for no limit. Its default is for the smallest instance a host runs, with 1 GB of RAM. */
 int			kyber_max_worker_memory = 64 * 1024;
 
+/* How many databases may have a worker for live queries at once. */
+int			kyber_max_databases = 32;
+
 /* Whether this server runs a worker for live queries: off, a server preloads kyber and refuses them. */
 bool		kyber_worker_enabled = true;
 
@@ -44,11 +49,13 @@ int			kyber_rerun_max_share = 10;
 
 /* Whether the worker may apply changes to results it holds, and how often it holds one against a run. */
 bool		kyber_delta_path = true;
-int			kyber_delta_check_seconds = 300;
+int			kyber_delta_check_seconds = 60;
 
 #ifdef KYBER_FAULTS
 /* A build for tests only: how many values the delta path is to build wrong, so that a test can see the check find them. */
 int			kyber_delta_faults = 0;
+/* How long, in ms, a worker that is ending sleeps once it has given up its pid: a descheduled process, made long. */
+int			kyber_exit_delay = 0;
 #endif
 
 void
@@ -69,6 +76,12 @@ _PG_init(void)
 							"The most memory one database's worker may hold in live queries; 0 for no limit.",
 							"Past it, a new subscription is refused, and a query whose result grows past it ends, each with an error naming this setting.",
 							&kyber_max_worker_memory, 64 * 1024, 0, PG_INT32_MAX, PGC_SUSET, GUC_UNIT_KB, NULL, NULL, NULL);
+	/* Sizes shared memory, so only when preloaded: Postgres ends a session that defines such a setting later, and a CREATE EXTENSION loads this library into its session without preload. */
+	if (process_shared_preload_libraries_in_progress)
+		DefineCustomIntVariable("kyber.max_databases",
+								"How many databases may have a worker for live queries at once.",
+								"Each takes a little over 2 kB of shared memory at startup whether it is used or not, and a running worker takes one of max_worker_processes.",
+								&kyber_max_databases, 32, 1, 4096, PGC_POSTMASTER, 0, NULL, NULL, NULL);
 	DefineCustomBoolVariable("kyber.worker",
 							 "Whether live queries run inside this server.",
 							 "Off, kyber.subscribe refuses, and a worker running ends: preload kyber on a primary and a standby, and turn this off on the primary, so that live queries run only on the standby.",
@@ -99,13 +112,17 @@ _PG_init(void)
 	DefineCustomIntVariable("kyber.delta_check_seconds",
 							"How often the worker runs a query that took changes since its last check, to hold the result it built against a real one; 0 for never.",
 							"Read by the worker. A difference is logged, counted in kyber.server() as delta_mismatches, and repaired.",
-							&kyber_delta_check_seconds, 300, 0, 86400, PGC_SUSET, GUC_UNIT_S, NULL, NULL, NULL);
+							&kyber_delta_check_seconds, 60, 0, 86400, PGC_SUSET, GUC_UNIT_S, NULL, NULL, NULL);
 #ifdef KYBER_FAULTS
 	/* Only in a build made with -DKYBER_FAULTS, for its tests: a release build has no such setting. */
 	DefineCustomIntVariable("kyber.delta_faults",
 							"A build for tests only: how many values the worker's delta path builds wrong, with digests that agree, after it starts or reloads.",
 							"Corrupts live query results on purpose, so that a test sees kyber.delta_check_seconds find and repair them. Never in a release build.",
 							&kyber_delta_faults, 0, 0, PG_INT32_MAX, PGC_SUSET, GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE, NULL, NULL, NULL);
+	DefineCustomIntVariable("kyber.exit_delay",
+							"A build for tests only: how long, in ms, a worker that is ending sleeps once it has given up its pid.",
+							NULL,
+							&kyber_exit_delay, 0, 0, PG_INT32_MAX, PGC_SIGHUP, GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE, NULL, NULL, NULL);
 #endif
 	kyber_observer_init();
 	kyber_worker_init();

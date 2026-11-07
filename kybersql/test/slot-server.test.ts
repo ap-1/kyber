@@ -4,15 +4,26 @@
 // and its port free from the test server's plus 60.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { appendFileSync, cpSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, cpSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
-import { Postgres, type LiveWait } from "../src/index.ts";
+import { Postgres, type LiveQuery, type LiveWait } from "../src/index.ts";
+import { faults } from "../src/live.ts";
 import { freePort, liveSkip, Reader } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skipped = await liveSkip(url);
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+/** Holds every listener back until the function it returns is called: one that read on a server without kyber would be told so, and end its live query. */
+const readNothing = () => {
+  let open!: () => void;
+  const gate = new Promise<void>((r) => (open = r));
+  faults.listen = () => gate;
+  return () => {
+    faults.listen = undefined;
+    open();
+  };
+};
 const until = async (what: string, ms: number, check: () => Promise<boolean>): Promise<void> => {
   const deadline = Date.now() + ms;
   while (!(await check())) {
@@ -174,11 +185,10 @@ describe("the worker's slot, on a server of its own", { skip: skipped, concurren
     await admin.query(`drop database ${name} with (force)`);
   });
 
-  test("a worker that restarts resumes its slot, with no wait on a transaction open now, and misses no commit", async () => {
+  test("a worker that ends takes its slot with it: the next waits on a transaction open now, says so, and misses no commit", async () => {
     const { name, sql } = await fresh();
     const live = await sql.watch<{ v: number }>("select v from t where id = 1", []);
     const writer = client(at(name), { max: 1 });
-    const before = (await slot(name))!;
     // A transaction whose first change the old worker decoded, and whose commit only the new one will.
     let commit!: () => void;
     const committed = new Promise<void>((r) => (commit = r));
@@ -193,68 +203,20 @@ describe("the worker's slot, on a server of its own", { skip: skipped, concurren
     await live.sync();
     const pid = (await workerPid(name))!;
     await admin.query(`select pg_terminate_backend(${pid})`);
-    await until("a new worker has its slot", 10_000, async () => {
+    await until("the next worker says what it waits for", 10_000, async () => {
       const [{ s }] = (await sql.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }];
       const server = JSON.parse(s);
-      return server.worker !== 0 && server.worker !== pid && server.waiting === undefined && (await slot(name))?.active === true;
+      return server.worker !== 0 && server.worker !== pid && server.waiting?.blockers?.length > 0;
     });
-    assert.ok((await slot(name))!.restart_lsn! >= before.restart_lsn!, "the same slot, resumed");
-    await live.sync({ timeout: 5000 });
     assert.deepEqual(live.data, [{ v: 0 }]);
     commit();
     await open;
+    await until("the commit reached it", 20_000, async () => live.data[0]?.v === 5);
     await live.sync();
     assert.deepEqual(live.data, [{ v: 5 }]);
     await live.close();
     await writer.end();
     await sql.end();
-    await admin.query(`drop database ${name} with (force)`);
-  });
-
-  test("a resumed slot misses no commit that is behind its position but not yet visible", async () => {
-    const { name, sql } = await fresh();
-    const live = await sql.watch<{ v: number }>("select v from t where id = 2", []);
-    const writer = client(at(name), { max: 1 });
-    const closing: (() => Promise<unknown>)[] = [];
-    try {
-      // A commit in the WAL that no snapshot shows, for as long as a synchronous standby does not answer.
-      await admin.query("alter system set synchronous_standby_names = 'nobody'");
-      await admin.query("select pg_reload_conf()");
-      // The setting reaches backends through the checkpointer: writes to another row until one waits.
-      const probe = client(at(name), { max: 1 });
-      void (async () => {
-        for (;;) await probe.query("update t set v = v + 1 where id = 99");
-      })().catch(() => {});
-      await until("a commit waits for the standby", 10_000, async () => (await admin.query(`select 1 from pg_stat_activity where datname = '${name}' and wait_event = 'SyncRep'`)).length > 0);
-      const writing = writer.query("update t set v = 7 where id = 2").then(() => {});
-      await until("this commit does too", 5000, async () => (await admin.query(`select 1 from pg_stat_activity where datname = '${name}' and wait_event = 'SyncRep'`)).length > 1);
-      closing.push(() => probe.end());
-      // The worker confirms past it, and a new one resumes from there.
-      await until("the worker confirmed past the commit", 5000, async () => {
-        const [row] = (await admin.query<{ ok: boolean }>(`select confirmed_flush_lsn >= pg_current_wal_flush_lsn() as ok from pg_replication_slots where database = '${name}'`)) as [{ ok: boolean }];
-        return row.ok;
-      });
-      const pid = (await workerPid(name))!;
-      await admin.query(`select pg_terminate_backend(${pid})`);
-      await until("the query ran again under a new worker", 10_000, async () => {
-        const [{ s }] = (await sql.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }];
-        const server = JSON.parse(s);
-        return server.worker !== 0 && server.worker !== pid && server.reruns > 0;
-      });
-      assert.deepEqual(live.data, [{ v: 0 }]);
-      await admin.query("alter system reset synchronous_standby_names");
-      await admin.query("select pg_reload_conf()");
-      await writing;
-      await live.sync();
-      assert.deepEqual(live.data, [{ v: 7 }]);
-    } finally {
-      await admin.query("alter system reset synchronous_standby_names");
-      await admin.query("select pg_reload_conf()");
-      await live.close();
-      await writer.end();
-      await sql.end();
-      for (const close of closing) await close().catch(() => {});
-    }
     await admin.query(`drop database ${name} with (force)`);
   });
 
@@ -327,7 +289,7 @@ describe("the worker's slot, on a server of its own", { skip: skipped, concurren
     await admin.query(`drop database ${name}`);
   });
 
-  test("DROP DATABASE, promptly, with its worker running, with no subscription, waiting for its slot, and with its slot kept and nobody there", async () => {
+  test("DROP DATABASE, promptly, with its worker running, with no subscription, and waiting for its slot", async () => {
     const drops = async (name: string, sql: Postgres, force = true) => {
       await sql.end().catch(() => {});
       const started = Date.now();
@@ -362,18 +324,47 @@ describe("the worker's slot, on a server of its own", { skip: skipped, concurren
       await drops(name, sql);
       await release();
     }
-    // Its slot kept, no worker.
-    {
-      const { name, sql } = await fresh();
-      const keep = open(name);
-      await keep.watch<{ v: number }>("select v from t where id = 1", []);
-      const pid = (await workerPid(name))!;
-      await keep.end().catch(() => {});
-      await admin.query(`select pg_terminate_backend(${pid})`);
-      await until("the worker ended", 5000, async () => (await workerPid(name)) === undefined);
-      assert.equal((await slot(name))?.active, false);
-      await drops(name, sql);
+  });
+
+  test("a first run that does not show a DDL commit yet, decoded already, hears of it, and sync waits for it", { timeout: 60_000 }, async () => {
+    const { name, sql } = await fresh();
+    await sql.query("create table parent (id int primary key, v text) partition by range (id)");
+    await sql.query("create table p1 partition of parent for values from (0) to (100)");
+    await sql.query("create table p2 (id int primary key, v text)");
+    await sql.query("insert into parent values (1, 'in p1')");
+    await sql.query("insert into p2 values (150, 'in p2')");
+    // The worker is decoding already, for another query.
+    const warm = await sql.watch<{ v: number }>("select v from t where id = 1", []);
+    const ddl = client(at(name), { max: 1 });
+    try {
+      // A commit in the WAL that no snapshot shows, for as long as a synchronous standby does not answer. ATTACH takes a lock a read passes.
+      await admin.query("alter system set synchronous_standby_names = 'nobody'");
+      await admin.query("select pg_reload_conf()");
+      await sleep(300);
+      const attaching = ddl.query("alter table parent attach partition p2 for values from (100) to (200)").then(() => {});
+      await until("the commit waits for the standby", 10_000, async () => (await admin.query(`select 1 from pg_stat_activity where datname = '${name}' and wait_event = 'SyncRep'`)).length > 0);
+      await warm.sync({ timeout: 5000 }).catch(() => {});
+      const live = await sql.watch<{ id: number }>("select id from parent order by id", [], { key: (r) => r.id });
+      assert.deepEqual(live.data, [{ id: 1 }]);
+      // Let go by a cancel, which leaves the commit in place: a reload would rerun every query, and hide what this is for.
+      await admin.query(`select pg_cancel_backend(pid) from pg_stat_activity where datname = '${name}' and wait_event = 'SyncRep'`);
+      await attaching;
+      await live.sync();
+      assert.deepEqual(live.data, [{ id: 1 }, { id: 150 }]);
+      await live.close();
+    } finally {
+      await admin.query("alter system reset synchronous_standby_names");
+      await admin.query("select pg_reload_conf()");
+      await warm.close();
     }
+    await sql.end();
+    await ddl.end();
+    await admin.query(`drop database ${name} with (force)`);
+  });
+
+  test("CREATE DATABASE with TEMPLATE = DEFAULT", async () => {
+    await admin.query("create database slot_default_template template = default");
+    await admin.query("drop database slot_default_template");
   });
 
   test("CREATE DATABASE from a template whose worker has no subscription", async () => {
@@ -387,159 +378,316 @@ describe("the worker's slot, on a server of its own", { skip: skipped, concurren
     await admin.query(`drop database ${name}`);
   });
 
-  test("a server restart: the slot is kept for the clients that come back, with no wait on a transaction open by then; with none back, it goes", { timeout: 300_000 }, async () => {
+  test("a server stopped with a live query keeps no slot, without kyber or wal_level = logical too, and the client comes back after a restart", { timeout: 120_000 }, async () => {
     const { name, sql } = await fresh();
     const live = await sql.watch<{ v: number }>("select v from t where id = 5", []);
-    const reader = new Reader(live);
-    await reader.next();
     assert.equal((await slot(name))?.active, true);
+    const slots = () => readdirSync(join(dir, "pg_replslot"));
+    const conf = join(dir, "postgresql.conf");
+    const settings = readFileSync(conf, "utf8");
     await admin.end().catch(() => {});
-    pg(["-m", "fast", "restart"]);
-    admin = client(at("postgres"), { max: 2 });
-    assert.equal((await slot(name))?.active === undefined, false, "the slot outlived the restart");
-    const release = await holdOpen();
+    const resume = readNothing();
+    pg(["-m", "fast", "stop"]);
     try {
-      await sql.query("update t set v = 9 where id = 5");
-      // The driver reconnects, sees a new epoch, and reads again while the transaction stays open.
-      await until("the query read again", 20_000, async () => live.data[0]?.v === 9);
-      await live.close();
+      assert.deepEqual(slots(), [], "nothing is left on disk by a clean stop");
+      // What a host does: take the preload out, and wal_level down, and start.
+      appendFileSync(conf, "shared_preload_libraries = ''\nwal_level = replica\n");
+      pg(["start"]);
+      const bare = client(at("postgres"), { max: 1 });
+      assert.deepEqual(await bare.query("select slot_name from pg_replication_slots"), []);
+      await bare.end();
+      pg(["-m", "fast", "stop"]);
     } finally {
-      await release();
-      await sql.end().catch(() => {});
+      writeFileSync(conf, settings);
     }
-    await until("the worker dropped it, a minute after the last subscription", 90_000, async () => (await slot(name)) === undefined);
-
-    // Again, and this time no client comes back: no worker starts, and the first transaction a minute on drops it.
-    const second = await fresh();
-    await second.sql.watch<{ v: number }>("select v from t where id = 5", []);
-    await admin.end().catch(() => {});
-    pg(["-m", "fast", "restart"]);
-    await second.sql.end().catch(() => {});
+    pg(["start"]);
+    resume();
     admin = client(at("postgres"), { max: 2 });
-    assert.notEqual(await slot(second.name), undefined, "the slot waits for its clients");
-    await until("the first transaction after the minute dropped it", 90_000, async () => (await slot(second.name)) === undefined);
-    assert.equal(await workerPid(second.name), undefined, "and it took no worker");
-    await admin.query(`drop database ${name}`);
-    await admin.query(`drop database ${second.name}`);
+    await sql.query("update t set v = 9 where id = 5").catch(() => sql.query("update t set v = 9 where id = 5"));
+    await until("the query read again", 20_000, async () => live.data[0]?.v === 9);
+    await live.close();
+    await sql.end();
+    await until("no slot a minute after the last subscription", 90_000, async () => (await slot(name)) === undefined);
+    await admin.query(`drop database ${name} with (force)`);
   });
 
-  test("a crash: the worker killed, the server restarts, and the slot resumes for the client that comes back", { timeout: 60_000 }, async () => {
+  test("a client that reads while the server runs without kyber is told so, rather than going stale in silence", { timeout: 120_000 }, async () => {
+    const { name, sql } = await fresh();
+    const errors: unknown[] = [];
+    const live = await sql.watch<{ v: number }>("select v from t where id = 5", [], { onError: (e) => errors.push(e) });
+    const conf = join(dir, "postgresql.conf");
+    const settings = readFileSync(conf, "utf8");
+    await admin.end().catch(() => {});
+    pg(["-m", "fast", "stop"]);
+    try {
+      appendFileSync(conf, "shared_preload_libraries = ''\n");
+      pg(["start"]);
+      await until("the live query is told", 30_000, async () => live.status === "error");
+      assert.match(String(errors[0]), /preloaded/);
+      assert.equal(errors.length, 1);
+      pg(["-m", "fast", "stop"]);
+    } finally {
+      writeFileSync(conf, settings);
+    }
+    pg(["start"]);
+    admin = client(at("postgres"), { max: 2 });
+    // Asked again, with kyber back, it runs: a connection the restart ended fails its statement once, as any statement's would.
+    const again = await sql.watch<{ v: number }>("select v from t where id = 5", []).catch(() => sql.watch<{ v: number }>("select v from t where id = 5", []));
+    assert.equal(again.status, "live");
+    await again.close();
+    await live.close().catch(() => {});
+    await sql.end();
+    await until("no slot a minute after the last subscription", 90_000, async () => (await slot(name)) === undefined);
+    await admin.query(`drop database ${name} with (force)`);
+  });
+
+  test("a crash leaves no slot, with or without kyber on the next start, and the client comes back", { timeout: 90_000 }, async () => {
     const { name, sql } = await fresh();
     const live = await sql.watch<{ v: number }>("select v from t where id = 6", []);
-    const pid = (await workerPid(name))!;
+    const conf = join(dir, "postgresql.conf");
+    const settings = readFileSync(conf, "utf8");
     await admin.end().catch(() => {});
-    process.kill(pid, "SIGKILL");
-    await until("the server is back", 20_000, async () => {
-      try {
-        const probe = client(at("postgres"), { max: 1 });
-        await probe.query("select 1");
-        await probe.end();
-        return true;
-      } catch {
-        return false;
-      }
-    });
-    admin = client(at("postgres"), { max: 2 });
-    assert.notEqual(await slot(name), undefined, "the slot outlived the crash");
-    const release = await holdOpen();
+    const resume = readNothing();
+    pg(["-m", "immediate", "stop"]);
     try {
-      await until("the update reached it", 30_000, async () => {
-        await sql.query("update t set v = v + 1 where id = 6").catch(() => {});
-        await sleep(200);
-        return (live.data[0]?.v ?? 0) > 0;
-      });
-      await live.close();
+      assert.ok(readdirSync(join(dir, "pg_replslot")).length > 0, "a crash leaves the slot's directory");
+      appendFileSync(conf, "shared_preload_libraries = ''\nwal_level = replica\n");
+      pg(["start"]);
+      const bare = client(at("postgres"), { max: 1 });
+      assert.deepEqual(await bare.query("select slot_name from pg_replication_slots"), [], "and the start removes it");
+      await bare.end();
+      pg(["-m", "fast", "stop"]);
     } finally {
-      await release();
-      await sql.end().catch(() => {});
+      writeFileSync(conf, settings);
     }
-    await admin.query(`drop database ${name} with (force)`);
-  });
-
-  test("a slot whose last resume never finished its first decoding is replaced, not resumed: a commit that crashes a worker must not crash every next one", { timeout: 60_000 }, async () => {
-    const { name, sql } = await fresh();
-    const keep = open(name);
-    await keep.watch<{ v: number }>("select v from t where id = 9", []);
-    const pid = (await workerPid(name))!;
-    await keep.end().catch(() => {});
-    await admin.query(`select pg_terminate_backend(${pid})`);
-    await until("the worker ended, leaving its slot", 5000, async () => (await workerPid(name)) === undefined);
-    const [{ slot_name, confirmed }] = (await admin.query<{ slot_name: string; confirmed: string }>(`select slot_name, confirmed_flush_lsn::text as confirmed from pg_replication_slots where database = '${name}' and not active`)) as [{ slot_name: string; confirmed: string }];
-    // What a worker that crashes in its first decoding leaves: a note of the position it resumed from.
-    writeFileSync(join(dir, "pg_replslot", slot_name, "kyber_resuming"), `${confirmed}\n`);
-    const live = await sql.watch<{ v: number }>("select v from t where id = 9", []);
-    assert.match(readFileSync(`${dir}.log`, "utf8"), new RegExp(`making a new slot: "${slot_name}"`));
-    await sql.query("update t set v = 2 where id = 9");
-    await live.sync();
-    assert.deepEqual(live.data, [{ v: 2 }]);
+    pg(["start"]);
+    resume();
+    admin = client(at("postgres"), { max: 2 });
+    await until("the update reached it", 30_000, async () => {
+      await sql.query("update t set v = v + 1 where id = 6").catch(() => {});
+      await sleep(200);
+      return (live.data[0]?.v ?? 0) > 0;
+    });
     await live.close();
-    await sql.end();
+    await sql.end().catch(() => {});
     await admin.query(`drop database ${name} with (force)`);
   });
 
-  test("a copy of the stopped cluster: its first transaction drops the slot it inherited, no worker starts, and its own first subscribe makes its own", { timeout: 300_000 }, async () => {
+  test("a copy of a cluster stopped with a live query, or crashed with one, starts with no slot and no worker, and its own first subscribe makes its own", { timeout: 90_000 }, async () => {
     const { name, sql } = await fresh();
     const live = await sql.watch<{ v: number }>("select v from t where id = 7", []);
-    const original = (await admin.query<{ slot_name: string }>(`select slot_name from pg_replication_slots where database = '${name}'`))[0]!.slot_name;
-    assert.match(original, /^kyber_worker_/);
-    await admin.end().catch(() => {});
-    pg(["-m", "fast", "stop"]);
-    const copyDir = `${dir}-copy`;
-    const copyPort = await freePort(port + 1);
-    rmSync(copyDir, { recursive: true, force: true });
-    cpSync(dir, copyDir, { recursive: true });
-    rmSync(join(copyDir, "postmaster.pid"), { force: true });
-    pg(["start"]);
-    admin = client(at("postgres"), { max: 2 });
-    pgOn(copyDir, copyPort, ["start"]);
-    const on = (db: string) => `postgres://postgres@127.0.0.1:${copyPort}/${db}`;
-    const copy = client(on("postgres"), { max: 1 });
-    try {
-      // Connecting is a transaction: nothing in the copy is left holding its WAL or its catalog_xmin.
-      await until("the inherited slot went", 5000, async () => (await copy.query("select 1 from pg_replication_slots")).length === 0);
-      assert.equal((await copy.query("select 1 from pg_stat_activity where backend_type = 'kyber worker'")).length, 0, "nothing on disk starts a worker in a copy");
-      const there = client(on(name), { max: 2 });
-      const copied = await there.watch<{ v: number }>("select v from t where id = 7", []);
-      const [{ slot_name: own }] = (await copy.query<{ slot_name: string }>("select slot_name from pg_replication_slots")) as [{ slot_name: string }];
-      assert.match(own, /^kyber_worker_/);
-      assert.notEqual(own, original, "its own slot");
-      await there.query("update t set v = 8 where id = 7");
-      await copied.sync();
-      assert.deepEqual(copied.data, [{ v: 8 }]);
-      await copied.close();
-      await there.end();
-    } finally {
-      await copy.end().catch(() => {});
-      pgOn(copyDir, copyPort, ["-m", "immediate", "stop"], true);
+    for (const mode of ["fast", "immediate"]) {
+      await admin.end().catch(() => {});
+      pg(["-m", mode, "stop"]);
+      const copyDir = `${dir}-copy`;
+      const copyPort = await freePort(port + 1);
       rmSync(copyDir, { recursive: true, force: true });
-      rmSync(`${copyDir}.log`, { force: true });
+      cpSync(dir, copyDir, { recursive: true });
+      rmSync(join(copyDir, "postmaster.pid"), { force: true });
+      pg(["start"]);
+      admin = client(at("postgres"), { max: 2 });
+      const on = (db: string) => `postgres://postgres@127.0.0.1:${copyPort}/${db}`;
+      const copy = client(on("postgres"), { max: 1 });
+      try {
+        pgOn(copyDir, copyPort, ["start"]);
+        assert.deepEqual(await copy.query("select slot_name from pg_replication_slots"), [], "nothing holds the copy's WAL or catalog_xmin");
+        assert.equal((await copy.query("select 1 from pg_stat_activity where backend_type = 'kyber worker'")).length, 0, "nothing on disk starts a worker in a copy");
+        const there = client(on(name), { max: 2 });
+        const copied = await there.watch<{ v: number }>("select v from t where id = 7", []);
+        assert.equal((await copy.query("select 1 from pg_replication_slots")).length, 1, "its own slot");
+        const v = copied.data[0]!.v + 1;
+        await there.query(`update t set v = ${v} where id = 7`);
+        await copied.sync();
+        assert.deepEqual(copied.data, [{ v }]);
+        await copied.close();
+        await there.end();
+      } finally {
+        await copy.end().catch(() => {});
+        pgOn(copyDir, copyPort, ["-m", "immediate", "stop"], true);
+        rmSync(copyDir, { recursive: true, force: true });
+        rmSync(`${copyDir}.log`, { force: true });
+      }
     }
-    // The cluster itself still has its slot for the client that comes back.
-    assert.equal((await admin.query<{ slot_name: string }>(`select slot_name from pg_replication_slots where database = '${name}'`))[0]?.slot_name, original);
-    await sql.query("update t set v = 9 where id = 7");
-    await until("the client came back to the original", 20_000, async () => live.data[0]?.v === 9);
+    await until("the original goes on", 20_000, async () => {
+      await sql.query("update t set v = 100 where id = 7").catch(() => {});
+      await sleep(200);
+      return live.data[0]?.v === 100;
+    });
     await live.close();
     await sql.end();
     await admin.query(`drop database ${name} with (force)`);
   });
 
-  test("another timeline: a slot kept before an archive recovery is stale", { timeout: 60_000 }, async () => {
+  /**
+   * Starts a database's worker with `during` committed while its slot's snapshot builder is in BUILDING_SNAPSHOT, and `straddle` written after that and left open at the consistent point. A slot in the server that already decodes would leave saved snapshots a new one starts from, so none does. Returns its first live query, and the function that commits what was left open.
+   */
+  const throughTheWindow = async (name: string, sql: Postgres, during: string[], straddle: string): Promise<{ first: LiveQuery<{ id: number }[]>; commit: () => Promise<void>; more: (text: string) => Promise<unknown> }> => {
+    // Autovacuum's ANALYZE is a catalog commit, the one thing that ends the builder's use of its snapshot.
+    await admin.query("alter system set autovacuum = off");
+    await admin.query("select pg_reload_conf()");
+    await until("no autovacuum worker is left", 20_000, async () => (await admin.query("select 1 from pg_stat_activity where backend_type = 'autovacuum worker'")).length === 0);
+    await admin.query("select pg_terminate_backend(pid) from pg_stat_activity where backend_type = 'kyber worker'");
+    await until("no slot is left", 20_000, async () => (await admin.query("select 1 from pg_replication_slots")).length === 0);
+    const session = async (): Promise<{ query: (text: string) => Promise<unknown>; commit: () => Promise<void> }> => {
+      let release!: () => void;
+      const released = new Promise<void>((r) => (release = r));
+      let done!: Promise<void>;
+      const tx = await new Promise<{ query: (text: string) => Promise<unknown> }>((resolve, reject) => {
+        done = open(name, 1)
+          .transaction(async (t) => {
+            resolve(t);
+            await released;
+          })
+          .then(() => {}, reject);
+      });
+      return {
+        query: (text) => tx.query(text) as Promise<unknown>,
+        commit: () => {
+          release();
+          return done;
+        },
+      };
+    };
+    const xid = async (s: Awaited<ReturnType<typeof session>>) => ((await s.query("select pg_current_xact_id()::text as x")) as { x: string }[])[0]!.x;
+    const waitsOn = (x: string) =>
+      until(`the worker waits on ${x}`, 20_000, async () => (await admin.query(`select 1 from pg_locks l join pg_stat_activity s using (pid) where s.backend_type = 'kyber worker' and not l.granted and l.locktype = 'transactionid' and l.transactionid::text = '${x}'`)).length === 1);
+    const a = await session();
+    const held = await xid(a);
+    const started = sql.watch<{ id: number }>("select id from started order by id", []);
+    await waitsOn(held);
+    const b = await session();
+    const second = await xid(b);
+    for (const statement of during) await sql.query(statement);
+    await a.commit();
+    await waitsOn(second);
+    const c = await session();
+    await c.query(straddle);
+    await b.commit();
+    const first = await started;
+    await first.sync();
+    return { first, commit: () => c.commit(), more: (text) => c.query(text) };
+  };
+
+  test("a column added while the slot is built is there for every query after, and every write reaches them", { timeout: 90_000 }, async () => {
     const { name, sql } = await fresh();
-    const live = await sql.watch<{ v: number }>("select v from t where id = 8", []);
-    const original = (await admin.query<{ slot_name: string }>(`select slot_name from pg_replication_slots where database = '${name}'`))[0]!.slot_name;
-    await admin.end().catch(() => {});
-    pg(["-m", "fast", "stop"]);
-    writeFileSync(join(dir, "recovery.signal"), "");
-    appendFileSync(join(dir, "postgresql.conf"), "restore_command = '/usr/bin/false'\n");
-    pg(["start"]);
-    admin = client(at("postgres"), { max: 2 });
-    await until("the stale slot went", 5000, async () => (await admin.query(`select 1 from pg_replication_slots where slot_name = '${original}'`)).length === 0);
-    await sql.query("update t set v = 1 where id = 8");
-    await until("the client read again on a slot of this timeline", 20_000, async () => live.data[0]?.v === 1);
-    const [{ slot_name: now }] = (await admin.query<{ slot_name: string }>(`select slot_name from pg_replication_slots where database = '${name}'`)) as [{ slot_name: string }];
-    assert.notEqual(now, original);
-    await live.close();
+    await sql.query("create table started (id int primary key)");
+    await sql.query("create table w (id int primary key, a text)");
+    await sql.query("insert into w values (0, 'seed')");
+    const { first, commit } = await throughTheWindow(name, sql, ["alter table w add column b int"], "insert into w values (1, 'open at the consistent point', 2)");
+    await commit();
+    await sql.query("insert into w values (2, 'after it', 3)");
+    await first.sync();
+    const star = await sql.watch<Record<string, unknown>>("select * from w order by id", []);
+    assert.deepEqual(star.data[0], { id: 0, a: "seed", b: null }, "the catalog as it is, not as decoding read it");
+    const named = await sql.watch<{ id: number; b: number | null }>("select id, b from w where b = 4 order by id", []);
+    assert.deepEqual(named.data, []);
+    await sql.query("insert into w values (3, 'and after', 4)");
+    await star.sync();
+    await named.sync();
+    assert.equal(star.data.length, 4);
+    assert.deepEqual(star.data[3], { id: 3, a: "and after", b: 4 });
+    assert.deepEqual(named.data, [{ id: 3, b: 4 }]);
+    for (const live of [star, named, first]) await live.close();
     await sql.end();
+    await admin.query(`drop database ${name} with (force)`);
+  });
+
+  test("a transaction open at the consistent point has a query on the delta path run, with what it holds of another's, and what follows takes deltas on the catalog as it is", { timeout: 90_000 }, async () => {
+    const { name, sql } = await fresh();
+    await sql.query("create table started (id int primary key)");
+    const { first, commit } = await throughTheWindow(name, sql, ["alter table t add column b int"], "update t set v = 1 where id = 2");
+    const server = async () => JSON.parse(((await sql.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0]!.s) as { reruns: number; deltas: number; delta_queries: number };
+    const text = "select id, v, b from t where id <= 3 order by id";
+    const onPath = (await server()).delta_queries;
+    const live = await sql.watch<{ id: number; v: number; b: number | null }>(text, []);
+    assert.equal((await server()).delta_queries, onPath + 1, "the query takes the path");
+    const fresh_ = () => sql.query<{ id: number; v: number; b: number | null }>(text);
+    const before = await server();
+    // Decoded together or not, the commit that cannot be read truly leaves nothing of the other's for a delta to apply on its own.
+    await Promise.all([sql.query("update t set v = 5 where id = 1"), commit()]);
+    await live.sync();
+    await first.sync();
+    const after = await server();
+    assert.deepEqual(live.data, await fresh_());
+    assert.deepEqual(live.data.map((r) => r.v), [5, 1, 0]);
+    assert.ok(after.reruns - before.reruns >= 2, `the query and the one that reads nothing it wrote: ${after.reruns - before.reruns} reruns`);
+    assert.equal(live.repairs, 0);
+    // No catalog commit since, so the builder hands out the same snapshot, and a replay reads the column through what it mends. A cached plan's first use after the window may cost a run, so it writes until one takes.
+    let took = false;
+    for (let i = 0; i < 5 && !took; i++) {
+      const a = await server();
+      await sql.query(`update t set b = ${10 + i} where id = 3`);
+      await live.sync();
+      const b = await server();
+      took = b.deltas > a.deltas;
+      assert.deepEqual(live.data, await fresh_());
+      assert.equal(live.data[2]!.b, 10 + i);
+    }
+    assert.ok(took, "a change decoded after the consistent point goes down the delta path");
+    assert.equal(live.repairs, 0);
+    for (const l of [live, first]) await l.close();
+    await sql.end();
+    await admin.query(`drop database ${name} with (force)`);
+  });
+
+  test("a transaction open at the consistent point and streamed after it reaches every query at its commit", { timeout: 90_000 }, async () => {
+    const { name, sql } = await fresh();
+    await sql.query("create table started (id int primary key)");
+    await sql.query("create table nk (id int, a text)");
+    await sql.query("create table big (id int, a text)");
+    await sql.query("create table other (id int primary key)");
+    await admin.query("alter system set logical_decoding_work_mem = '64kB'");
+    await admin.query("select pg_reload_conf()");
+    try {
+      const { first, commit, more } = await throughTheWindow(name, sql, ["truncate nk", "insert into nk values (1, 'stays'), (2, 'open at the consistent point')"], "delete from nk where id = 2");
+      const live = await sql.watch<{ id: number }>("select id from nk order by id", []);
+      const elsewhere = await sql.watch<{ id: number }>("select id from other order by id", []);
+      const streamed = async () => Number(((await admin.query<{ n: string }>("select coalesce(sum(stream_txns), 0)::text as n from pg_stat_replication_slots")) as [{ n: string }])[0].n);
+      const had = await streamed();
+      await more("insert into big select g, repeat('x', 200) from generate_series(1, 5000) g");
+      await until("the transaction is streamed", 30_000, async () => (await streamed()) > had);
+      // Only its commit counts: nothing it has written shows yet.
+      await live.sync();
+      assert.deepEqual(live.data.map((r) => r.id), [1, 2]);
+      // Registered after its last block, this one hears of it only through the transaction's record of what it reached.
+      const late = await sql.watch<{ id: number }>("select count(*)::int as id from big", []);
+      assert.deepEqual(late.data, [{ id: 0 }]);
+      const reran = async () => (JSON.parse(((await sql.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0]!.s) as { reruns: number }).reruns;
+      const before = await reran();
+      await commit();
+      for (const l of [live, elsewhere, late]) await l.sync();
+      assert.deepEqual(live.data.map((r) => r.id), [1]);
+      assert.deepEqual(late.data, [{ id: 5000 }]);
+      assert.ok((await reran()) - before >= 4, "each query runs, the one that reads nothing it wrote too");
+      await sql.query("delete from nk where id = 1");
+      await live.sync();
+      assert.deepEqual(live.data, [], "no catalog commit since, and the change still counts");
+      for (const l of [live, elsewhere, late, first]) await l.close();
+    } finally {
+      await admin.query("alter system reset logical_decoding_work_mem");
+      await admin.query("select pg_reload_conf()");
+    }
+    await sql.end();
+    await admin.query(`drop database ${name} with (force)`);
+  });
+
+  test("a DELETE with no tuple logged, on a table rewritten while the slot is built, reaches its query, and so does one open at the consistent point", { timeout: 90_000 }, async () => {
+    const { name, sql } = await fresh();
+    await sql.query("create table started (id int primary key)");
+    await sql.query("create table nk (id int, a text)");
+    const { first, commit } = await throughTheWindow(name, sql, ["truncate nk", "insert into nk values (1, 'stays'), (2, 'open at the consistent point'), (3, 'after it')"], "delete from nk where id = 2");
+    const live = await sql.watch<{ id: number }>("select id from nk order by id", []);
+    assert.deepEqual(live.data.map((r) => r.id), [1, 2, 3]);
+    await commit();
+    await live.sync();
+    assert.deepEqual(live.data.map((r) => r.id), [1, 3]);
+    await sql.query("delete from nk where id = 3");
+    await live.sync();
+    assert.deepEqual(live.data.map((r) => r.id), [1], "no catalog commit since, and the change still counts");
+    for (const l of [live, first]) await l.close();
+    await sql.end();
+    await admin.query("alter system reset autovacuum");
+    await admin.query("select pg_reload_conf()");
     await admin.query(`drop database ${name} with (force)`);
   });
 
