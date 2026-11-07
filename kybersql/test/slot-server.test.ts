@@ -363,6 +363,49 @@ describe("the worker's slot, on a server of its own", { skip: skipped, concurren
     await admin.query(`drop database ${name} with (force)`);
   });
 
+  test("a commit a synchronous standby holds back past the last 16,384 decoded still reaches a rerun and a first run", { timeout: 180_000 }, async () => {
+    const { name, sql } = await fresh();
+    await sql.query("create table held (id int primary key, v text not null)");
+    await sql.query("insert into held values (2, 'two')");
+    await sql.query("create table busy (id int)");
+    // An aggregate, so that a run answers each commit: the delta path applies changes in commit order, and would wait for the held one.
+    const rerun = await sql.watch<{ vs: string }>("select string_agg(id || ' ' || v, ', ' order by id) as vs from held", []);
+    const held = client(at(name), { max: 1 });
+    const others = client(at(name), { max: 1 });
+    try {
+      await admin.query("alter system set synchronous_standby_names = 'nobody'");
+      await admin.query("select pg_reload_conf()");
+      await sleep(300);
+      const inserting = held.query("insert into held values (1, 'held back')").then(() => {});
+      await until("the commit waits for the standby", 10_000, async () => (await admin.query(`select 1 from pg_stat_activity where datname = '${name}' and wait_event = 'SyncRep'`)).length > 0);
+      // More commits that write than the decoder keeps, none of them waiting for the standby.
+      await others.query("set synchronous_commit = local");
+      await others.query("do $$ begin for i in 1..17000 loop insert into busy values (i); commit; end loop; end $$");
+      await others.query("update held set v = 'two, after' where id = 2");
+      const [{ end }] = (await admin.query<{ end: string }>("select pg_current_wal_insert_lsn()::text as end")) as [{ end: string }];
+      await until("the worker decoded them", 60_000, async () => (await admin.query(`select 1 from pg_replication_slots where database = '${name}' and confirmed_flush_lsn >= '${end}'`)).length > 0);
+      // The rerun for the update, which does not show the held commit, and a first run that does not either.
+      await until("the update reached the rerun", 30_000, async () => rerun.data[0]?.vs === "2 two, after");
+      const first = await sql.watch<{ id: number }>("select id from held where v <> '' order by id", [], { key: (r) => r.id });
+      assert.deepEqual(first.data, [{ id: 2 }]);
+      // Let go by a cancel, which keeps the commit: a reload would rerun every query.
+      await admin.query(`select pg_cancel_backend(pid) from pg_stat_activity where datname = '${name}' and wait_event = 'SyncRep'`);
+      await inserting;
+      await rerun.sync();
+      await first.sync();
+      assert.deepEqual({ rerun: rerun.data, first: first.data }, { rerun: [{ vs: "1 held back, 2 two, after" }], first: [{ id: 1 }, { id: 2 }] });
+      await first.close();
+    } finally {
+      await admin.query("alter system reset synchronous_standby_names");
+      await admin.query("select pg_reload_conf()");
+      await rerun.close();
+    }
+    await sql.end();
+    await held.end();
+    await others.end();
+    await admin.query(`drop database ${name} with (force)`);
+  });
+
   test("CREATE DATABASE with TEMPLATE = DEFAULT", async () => {
     await admin.query("create database slot_default_template template = default");
     await admin.query("drop database slot_default_template");

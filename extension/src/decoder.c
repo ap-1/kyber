@@ -301,6 +301,9 @@ typedef struct State
 	Recent	   *recent;
 	int			recent_next;
 	int			recent_count;
+	/* the newest xid, and the end of the last, of the commits the ring has let go of to make room; invalid while it has let go of none */
+	TransactionId dropped_newest;
+	XLogRecPtr	dropped_lsn;
 	/* streamed transactions still open; between stream_start and stream_stop, `streaming` and its entry */
 	HTAB	   *open;			/* OpenTxn by xid */
 	HTAB	   *open_hits;		/* OpenHits by xid */
@@ -1101,16 +1104,38 @@ depends_on(DSub *sub, Oid relid)
 	return list_member_oid(sub->depends, relid);
 }
 
+static void
+report_hit(LogicalDecodingContext *ctx, DSub *sub, TransactionId xid, XLogRecPtr lsn)
+{
+	OutputPluginPrepareWrite(ctx, true);
+	appendStringInfo(ctx->out, "H %u %X/%X " INT64_FORMAT, xid, LSN_FORMAT_ARGS(lsn), sub->id);
+	OutputPluginWrite(ctx, true);
+}
+
+static bool
+in_ring(State *st, TransactionId xid)
+{
+	int			i;
+
+	for (i = 0; i < st->recent_count; i++)
+		if (st->recent[i].xid == xid)
+			return true;
+	return false;
+}
+
 /*
  * Reports, for a read set just registered, every recent commit its snapshot does not show that
  * wrote a relation it depends on: one line per commit, as a hit of that commit. A snapshot shows
  * every xid before its xmin, so the scan back from the newest commit ends at the first whose
  * `newest` precedes the xmin: it and every commit before it are shown.
+ *
+ * The ring keeps the last RECENT commits that wrote anything. A commit decoded before them that the snapshot does not show (one a synchronous standby holds back while that many others commit without waiting for it; a query it reached already counts on this too, since its rerun leaves a commit it does not show to be reported again here) is in the snapshot's list of transactions in progress and has committed by the commit log: each such one the ring no longer holds reaches the read set, whatever it wrote, which costs a rerun once it shows. Its commit ended before the last commit the ring let go of, so reporting it there lowers how far the worker says it got below every position a client that saw it could hold.
  */
 static void
 report_recent(LogicalDecodingContext *ctx, State *st, DSub *sub, Snap *snap)
 {
 	int			i;
+	ListCell   *lc;
 
 	for (i = 0; i < st->recent_count; i++)
 	{
@@ -1119,16 +1144,23 @@ report_recent(LogicalDecodingContext *ctx, State *st, DSub *sub, Snap *snap)
 		int			j;
 
 		if (xid_precedes(r->newest, snap->xmin))
-			break;
+			return;
 		if (snap_shows(snap, r->xid))
 			continue;
 		for (j = 0; j < r->nrels && !reaches; j++)
 			reaches = depends_on(sub, r->rels[j]);
-		if (!reaches)
+		if (reaches)
+			report_hit(ctx, sub, r->xid, r->lsn);
+	}
+	if (!TransactionIdIsValid(st->dropped_newest) || xid_precedes(st->dropped_newest, snap->xmin))
+		return;
+	foreach(lc, snap->xip)
+	{
+		TransactionId xid = (TransactionId) lfirst_oid(lc);
+
+		if (xid_precedes(st->dropped_newest, xid) || !TransactionIdDidCommit(xid) || in_ring(st, xid))
 			continue;
-		OutputPluginPrepareWrite(ctx, true);
-		appendStringInfo(ctx->out, "H %u %X/%X " INT64_FORMAT, r->xid, LSN_FORMAT_ARGS(r->lsn), sub->id);
-		OutputPluginWrite(ctx, true);
+		report_hit(ctx, sub, xid, st->dropped_lsn);
 	}
 }
 
@@ -2212,6 +2244,12 @@ note_commit(State *st, TransactionId xid, XLogRecPtr end_lsn)
 	if (st->nrels == 0)
 		return;
 	r = &st->recent[st->recent_next];
+	if (st->recent_count == RECENT)
+	{
+		/* Its `newest` covers every commit before it, so it is the newest of all the ring has let go of. */
+		st->dropped_newest = r->newest;
+		st->dropped_lsn = r->lsn;
+	}
 	before = st->recent_count > 0 ? st->recent[(st->recent_next - 1 + RECENT) % RECENT].newest : xid;
 	r->xid = xid;
 	r->newest = xid_precedes(before, xid) ? xid : before;
