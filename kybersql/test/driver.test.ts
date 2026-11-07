@@ -687,6 +687,61 @@ describe("as an identity", { skip }, () => {
       const alices = { who: "kyber_as_alice", app: "alice", visible: 1n };
       assert.deepEqual(audit, [{ kind: "immediate", ...alices }, { kind: "deferred", ...alices }, { kind: "immediate", ...alices }, { kind: "deferred", ...alices }]);
       assert.deepEqual(await c.query("select coalesce(current_setting('app.leak', true), '') as leak, current_user::text as role"), [{ leak: "", role: "postgres" }]);
+      // A cursor WITH HOLD is filled in at COMMIT: as the identity, then closed with its session.
+      await alice.query("declare held cursor with hold for select current_user::text as who, current_setting('app.user', true) as app");
+      await assert.rejects(alice.query("fetch all from held"), (e: unknown) => e instanceof PostgresError && e.code === "34000");
+      await alice.transaction(async (tx) => {
+        await tx.query("declare held2 cursor with hold for select current_user::text as who, (select count(*) from as_secrets) as n");
+        assert.deepEqual(await tx.query("fetch all from held2"), [{ who: "kyber_as_alice", n: 1n }]);
+      });
+      // The statement's own portal is unnamed.
+      assert.deepEqual(await c.query("select count(*)::int4 as n from pg_cursors where name <> ''"), [{ n: 0 }]);
+    } finally {
+      await c.end();
+    }
+  });
+
+  test("what an identity's statement leaves on the session, beyond its settings, never reaches the next: temporary tables, advisory locks, prepared statements, cursors, LISTEN", async () => {
+    await sql.query("drop table if exists as_todos");
+    await sql.query("create table as_todos (id int primary key, title text not null)");
+    await sql.query("insert into as_todos values (1, 'real')");
+    await sql.query("grant select, insert on as_todos to kyber_as_alice, kyber_as_bob");
+    const c = new Postgres(url!, { max: 1 });
+    try {
+      const alice = c.as({ role: "kyber_as_alice" });
+      const bob = c.as({ role: "kyber_as_bob" });
+      const left = "select (select count(*) from pg_prepared_statements where from_sql)::int4 as prepared, (select count(*) from pg_cursors where name <> '')::int4 as cursors, (select count(*) from pg_listening_channels())::int4 as listening, (select count(*) from pg_locks where locktype = 'advisory' and pid = pg_backend_pid())::int4 as locks, (select count(*) from pg_class where relnamespace = pg_my_temp_schema())::int4 as temp";
+      const nothing = [{ prepared: 0, cursors: 0, listening: 0, locks: 0, temp: 0 }];
+      // A temporary table that would shadow the real one, for the next identity and the client.
+      await alice.transaction(async (tx) => {
+        await tx.query("create temp table as_todos (id int, title text)");
+        await tx.query("grant all on pg_temp.as_todos to public");
+        await tx.query("insert into as_todos values (99, 'planted')");
+      });
+      assert.deepEqual(await bob.query("select title from as_todos order by id"), [{ title: "real" }]);
+      await alice.query("create temp table as_alone (id int)");
+      await alice.query("select pg_advisory_lock(42)");
+      await alice.query("prepare mine (text) as select * from as_todos where title = $1");
+      await alice.query("do $$ begin execute 'prepare also as select 1'; end $$");
+      await alice.query("declare open_one cursor with hold for select 1");
+      await alice.query("listen alice_channel");
+      await sql.query("create sequence if not exists as_seq");
+      await sql.query("grant usage on sequence as_seq to kyber_as_alice, kyber_as_bob");
+      await alice.query("select nextval('as_seq')");
+      await assert.rejects(bob.query("select currval('as_seq')"), (e: unknown) => e instanceof PostgresError && e.code === "55000");
+      assert.deepEqual(await bob.query(left), nothing);
+      assert.deepEqual(await c.query(left), nothing);
+      // One that fails takes its session's advisory lock with it all the same, and one in a transaction that rolls back.
+      await assert.rejects(alice.query("select pg_advisory_lock(43), 1 / 0"));
+      await assert.rejects(alice.transaction(async (tx) => {
+        await tx.query("select pg_advisory_lock(44)");
+        await tx.query("prepare in_tx as select 2");
+        throw new Error("rolled back");
+      }), /rolled back/);
+      assert.deepEqual(await c.query(left), nothing);
+      // The client's own statements are kept: postgres.js's named statements still run.
+      assert.deepEqual(await c.query("select title from as_todos where id = $1", [1]), [{ title: "real" }]);
+      assert.deepEqual(await c.query("select title from as_todos where id = $1", [1]), [{ title: "real" }]);
     } finally {
       await c.end();
     }

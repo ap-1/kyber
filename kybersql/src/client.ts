@@ -171,11 +171,19 @@ function behind(h: PgHandle, as: As, q: PgQuery): void {
  * runs as the identity. One message, in the order that lets the rest run as the connection's own
  * role: RESET SESSION AUTHORIZATION, the role too; RESET ALL, every setting to its value at the
  * connection's start, its startup options and kybersql's DateStyle among them, a custom name to
- * empty.
+ * empty; then the session's cursors, notifications, advisory locks, temporary tables, sequences'
+ * last values (currval, lastval), and its prepared statements made in SQL, by name, which leaves
+ * postgres.js's own, made in the protocol.
  */
 export const SESSION_RESET = [
   "reset session authorization",
   "reset all",
+  "close all",
+  "unlisten *",
+  "select pg_advisory_unlock_all()",
+  "discard temp",
+  "discard sequences",
+  "do $kybersql$ declare n text; begin for n in select name from pg_prepared_statements where from_sql loop execute format('deallocate %I', n); end loop; end $kybersql$",
 ].join("; ");
 
 /** Where a named statement runs, which says whether it can run again, and the texts its client no longer names. */
