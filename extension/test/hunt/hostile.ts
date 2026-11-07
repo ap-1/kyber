@@ -424,8 +424,10 @@ test("a text of anything but one SELECT: the first statement's output functions 
   }
 });
 test("query-sized hazards: more than the row limit, a wide row, an empty target list", () => {
-  must(first("select g from generate_series(1, 100000) g").includes('"error"'), "over the limit");
-  must(first("select from canary").includes('"rows"'), "no columns");
+  const over = first("select g from generate_series(1, 100000) g");
+  must(over.includes('"error"'), `over the limit: ${over.slice(0, 160)}`);
+  const none = first("select from canary");
+  must(none.includes('"rows"'), `no columns: ${none.slice(0, 160)}`);
   const wide = first("select repeat('x', 2 * 1024 * 1024)");
   // Under a sanitizer, at load, kyber.rerun_timeout can come first here too.
   must(/"rows"|rerun_timeout/.test(wide), `2 MB value: ${wide.slice(0, 160)}`);
@@ -486,6 +488,8 @@ const resetWorker = async () => {
 };
 test("kyber.max_worker_memory crossed in one burst: those past it are told, the worker and the rest go on", async () => {
   await setting("kyber.max_worker_memory", "16MB");
+  // Room in the channel for every first result the worker takes, which this reads only after the bursts: otherwise how many reach it before the limit decides whether the channel falls behind first, and is taken.
+  await setting("kyber.delivery_memory", "512MB");
   await resetWorker();
   q(`drop table if exists h_burst; create table h_burst (id int primary key, v int); insert into h_burst select g, g from generate_series(1, 2000) g;`);
   try {
@@ -528,6 +532,7 @@ test("kyber.max_worker_memory crossed in one burst: those past it are told, the 
     await eventually("a new query after they closed", () => first("select count(*) from canary").includes("rows"), 30_000);
   } finally {
     await setting("kyber.max_worker_memory", null);
+    await setting("kyber.delivery_memory", null);
     await resetWorker();
   }
 });
@@ -833,7 +838,7 @@ test("a row decoded from before an ALTER TYPE that a rerun has already seen", as
     read(l, 3000);
   } finally {
     await up();
-    q(`alter system reset kyber.rerun_lock_timeout; alter system set kyber.rerun_timeout = '1s'; select pg_reload_conf();`);
+    q(`alter system reset kyber.rerun_lock_timeout; alter system set kyber.rerun_timeout = '5s'; select pg_reload_conf();`);
   }
 });
 test("TOAST: the value kept unchanged, compressed, and external on both sides of an update", () => {
@@ -1047,8 +1052,8 @@ const run = async (): Promise<void> => {
   for (let i = 0; i < 20 && !q(`create database ${DB}`, { db: "postgres" }).ok; i++) await sleep(500);
   q(`create extension kyber; create table canary (id int primary key, v text); insert into canary values (1, 'a'); grant select on canary to public; drop role if exists h_m; create role h_m login;`);
   q(`drop role if exists h_gone; alter system set max_prepared_transactions = 10; alter system set fsync = off;`, { db: "postgres" });
-  // The default, which the test cluster lifts: a hostile query is to meet the limits a server has.
-  q(`alter system set kyber.rerun_timeout = '1s'; select pg_reload_conf();`, { db: "postgres" });
+  // A limit the test cluster lifts, for a hostile query to meet: 5 s, since the timeout is wall-clock time, and on a sanitized build at load even a query of no rows took more than a second.
+  q(`alter system set kyber.rerun_timeout = '5s'; select pg_reload_conf();`, { db: "postgres" });
   const only = args.only ? new RegExp(args.only) : null;
   const rows: { name: string; result: string; detail: string; seconds: number }[] = [];
   let bad = 0;

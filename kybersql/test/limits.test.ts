@@ -306,26 +306,23 @@ describe("a rerun's limits", { skip: server }, () => {
     await other.close();
   });
 
-  test("a slot taken where no plan says so ends the worker, not the server, and the next worker refuses the query", async (t) => {
-    if ((await sql.query<{ on: string }>("select current_setting('debug_assertions') as on"))[0]!.on === "on") return t.skip("Postgres asserts that a process acquiring a slot holds none, which on such a build ends every session.");
-    const before = (await admin.query("select pg_postmaster_start_time()::text as t")) as unknown as [{ t: string }];
+  test("a slot function reached only through an aggregate's final function is refused where it is planned, and the worker goes on", async () => {
     const other = await new Live().subscribe("select id from a where id = 4");
     assert.ok((await other.next())?.rows);
     const { worker } = await state();
     const [{ slot }] = (await sql.query("select slot_name as slot from pg_replication_slots where database = current_database() and active")) as unknown as [{ slot: string }];
     await sql.query("create or replace function keep_name(name, int) returns name language sql as 'select $1'");
-    // An aggregate's final function is in no plan's text.
+    // An aggregate's final function is in no expression of the plan: the aggregate's catalog row names it.
     await sql.query("drop aggregate if exists take_slot(int)");
     await sql.query(`create aggregate take_slot(int) (sfunc = keep_name, stype = name, finalfunc = pg_drop_replication_slot, initcond = '${slot}')`);
-    const statement = "select take_slot(id)::text, count(*) from a where id = 1";
-    await new Live().subscribe(statement, { role: "kyber_limits_repl" });
-    for (let i = 0; i < 200 && (await state()).worker === worker; i++) await sleep(50);
-    assert.notEqual((await state()).worker, worker);
-    assert.deepEqual(await admin.query("select pg_postmaster_start_time()::text as t"), before);
-    assert.match((await first(statement, { role: "kyber_limits_repl" })).error ?? "", /refuses/);
+    for (const role of ["kyber_limits_repl", "kyber_limits_a"]) {
+      assert.match((await first("select take_slot(id)::text, count(*) from a where id = 1", { role })).error ?? "", /pg_drop_replication_slot\(\), which works on replication slots/, role);
+      assert.match((await first("select take_slot(id) over ()::text, id from a where id = 1", { role })).error ?? "", /works on replication slots/, `${role}, as a window function`);
+    }
+    assert.equal((await state()).worker, worker);
     assert.ok((await first("select id from a where id = 5")).rows, "every other query carries on");
     await sql.query("drop aggregate take_slot(int)");
-    await restart();
+    await other.close();
   });
 
   test("commits that reach a query during its rerun cost one more rerun, not one each", async () => {
@@ -382,6 +379,31 @@ describe("a rerun's limits", { skip: server }, () => {
       await live.close();
     }
     await other.close();
+  });
+
+  test("a constant of 128 MB costs a rerun what reading it does, and kyber.rerun_timeout still ends a run on time", { timeout: 120_000 }, async () => {
+    // A literal the planner folds into the plan, as it folds a parameter into a custom plan: only the plan holds it.
+    const big = "repeat('x', 134217728)";
+    await admin.query(`alter database ${name} set kyber.max_worker_memory = 0`);
+    await admin.query(`alter database ${name} set kyber.max_result_bytes = 0`);
+    try {
+      await limits({ "kyber.rerun_timeout": "5000" });
+      const cheap = await first(`select id, length(${big} || v::text) as n from a where id = 1`);
+      assert.deepEqual(cheap.rows, [["1", "134217729"]], JSON.stringify(cheap).slice(0, 200));
+      await limits({ "kyber.rerun_timeout": "1000" });
+      assert.ok((await first("select id from a where id = 2")).rows);
+      const { worker } = await state();
+      const started = Date.now();
+      // Each row's work reads the constant again, past the limit, where the executor checks for interrupts.
+      const long = await first(`select count(*) from generate_series(1, 100000) g where length(${big} || g::text) > 0`);
+      assert.match(long.error ?? "", /kyber\.rerun_timeout/, JSON.stringify(long).slice(0, 200));
+      assert.ok(Date.now() - started < 10_000, `the timeout of 1 s ended it after ${Date.now() - started} ms`);
+      assert.equal((await state()).worker, worker, "the worker goes on");
+    } finally {
+      await admin.query(`alter database ${name} reset kyber.max_worker_memory`);
+      await admin.query(`alter database ${name} reset kyber.max_result_bytes`);
+      await limits({ "kyber.rerun_timeout": "0" });
+    }
   });
 
   test("a cheap query does not wait behind every dirty expensive one, and they still run", async () => {
