@@ -164,6 +164,37 @@ describe("the delta path's hazards", { skip }, () => {
       true,
     ));
 
+  test("a sort value that moves while its row prints the same: at extra_float_digits 0, 0.3 and 0.30000000000000004 print alike", async () => {
+    // A role's own setting, which a subscriber's identity cannot set: the worker takes it as a login would.
+    await sql.query("do $$ begin if not exists (select from pg_roles where rolname = 'kyber_hazard_floats') then create role kyber_hazard_floats nologin; end if; end $$");
+    await sql.query("alter role kyber_hazard_floats set extra_float_digits = 0");
+    for (const q of ["create table f18 (id int primary key, owner int not null, x float8)", "create index on f18 (owner)", "insert into f18 values (100001, 1, 0.3), (100002, 1, 0.3), (100003, 2, 0.3)", "insert into f18 select g, 3, 1 from generate_series(1, 2000) g", "analyze f18", "grant select on f18 to kyber_hazard_floats"]) await sql.query(q);
+    const text = "select id, x from f18 where owner = 1 and x < 1 order by x";
+    const fresh = () => sql.transaction(async (tx) => {
+      await tx.query("set local extra_float_digits = 0");
+      await tx.query("set local role kyber_hazard_floats");
+      return await tx.query(text);
+    });
+    const live = await sql.as({ role: "kyber_hazard_floats" }).watch(text, []);
+    await live.sync();
+    const a = await server();
+    for (const write of ["update f18 set x = 0.30000000000000004 where id = 100002", "update f18 set x = 0.3000000000000001 where id = 100001", "update f18 set x = 0.30000000000000004 where id = 100002", "update f18 set x = 0.3 where id = 100001"]) {
+      await sql.query(write);
+      await live.sync();
+      assert.deepEqual(live.data, await fresh(), `after ${write}`);
+    }
+    assert.ok((await server()).deltas > a.deltas, "the path took some of them");
+    await live.close();
+  });
+
+  test("a sort value that moves while its row prints the same: two overloads of one name as regproc", () =>
+    scenario(
+      ["create function f19(int) returns int language sql immutable as 'select 1'", "create function f19(text) returns int language sql immutable as 'select 2'", "create table r19 (id int primary key, owner int not null, fn regproc)", "create index on r19 (owner)", "insert into r19 select g, g % 50, (select min(oid) from pg_proc where proname = 'f19') from generate_series(1, 2000) g", "update r19 set fn = (select max(oid) from pg_proc where proname = 'f19') where id = 50", "analyze r19"],
+      "select id, fn from r19 where owner = 0 order by fn, id",
+      ["update r19 set fn = (select max(oid) from pg_proc where proname = 'f19') where id = 100", "update r19 set fn = (select min(oid) from pg_proc where proname = 'f19') where id = 50", "update r19 set fn = (select max(oid) from pg_proc where proname = 'f19') where id = 150"],
+      true,
+    ));
+
   test("one row by a unique column, with no order: it runs", () =>
     scenario(
       ["create table i8 (id int primary key, email text unique, v text)", "insert into i8 select g, 'e' || g, 'v' from generate_series(1, 30) g", "analyze i8"],

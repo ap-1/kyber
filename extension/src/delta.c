@@ -1671,9 +1671,17 @@ kyber_probe_merge(DeltaEval *ev, int nparams, char **params, int nkeys, KyberPro
 
 		*touched = lappend(*touched, pk->key);
 		room += pk->nrows;
-		/* The row came back as it was: its place follows from its values, and no edit says so. */
+		/*
+		 * The row came back as it was: its place follows from its values, and no edit says so. Its text alone does not say its place: values that print alike can sort apart (0.3 and 0.30000000000000004 at extra_float_digits 0, two overloads of one regproc name, a repeated hour under one zone abbreviation), so its sort values must also compare equal under the statement's own operators to the ones held.
+		 */
 		if (own && from >= 0 && pk->nrows == 1 && h->keyed[from].a == pk->keyed[0].a && h->keyed[from].b == pk->keyed[0].b && h->hashes[from] == pk->hashes[0] && count_key(h, pk->key) == 1)
-			pk->same = true;
+		{
+			int			cmp = 0;
+
+			for (s = 0; s < stride && cmp == 0; s++)
+				cmp = ApplySortComparator(pk->sort[s], pk->sortnull[s], h->sort[from * stride + s], h->sortnull[from * stride + s], &ev->ssup[s]);
+			pk->same = cmp == 0;
+		}
 	}
 	for (k = 0; k < nkeys; k++)
 	{
