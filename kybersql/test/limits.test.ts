@@ -16,6 +16,7 @@ describe("a rerun's limits", { skip: server }, () => {
   let nextChannel = 1;
 
   type Body = { error?: string; code?: string; rows?: string[][]; edits?: unknown[]; cols?: unknown[]; n?: number };
+  type Warning = { kind: "slow" | "delayed"; ms: number; message: string };
   const state = async () => JSON.parse(((await sql.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s) as { worker: number; epoch: number; reruns: number; queries: number };
 
   // One subscription, read through kyber.next.
@@ -25,6 +26,8 @@ describe("a rerun's limits", { skip: server }, () => {
     id = 0;
     epoch = 0;
     readonly bodies: Body[] = [];
+    /** The warnings, which are no result and take no delivery number. */
+    readonly warnings: (Warning & { raw: Record<string, unknown> })[] = [];
     async subscribe(query: string, options: { role?: string; settings?: string[]; params?: string[] } = {}): Promise<this> {
       const [r] = (await sql.query("select id::text, epoch::text from kyber.subscribe($1::bigint, $2, $3::text[], $4::text[], $5::regrole)", [this.channel, query, options.params ?? null, options.settings ?? null, options.role ?? null])) as unknown as [{ id: string; epoch: string }];
       this.id = Number(r.id);
@@ -40,7 +43,10 @@ describe("a rerun's limits", { skip: server }, () => {
         const rows = (await sql.query("select seq::text, sub::text, body from kyber.next($1::bigint, $2::bigint, $3::int4, $4::bigint)", [this.channel, this.after, Math.min(left, 500), this.epoch])) as unknown as { seq: string; sub: string; body: string }[];
         for (const r of rows) {
           this.after = Number(r.seq);
-          if (Number(r.sub) > 0) this.bodies.push(JSON.parse(r.body));
+          if (Number(r.sub) <= 0) continue;
+          const body = JSON.parse(r.body) as Record<string, unknown>;
+          if (body.warning) this.warnings.push({ ...(body.warning as Warning), raw: body });
+          else this.bodies.push(body as Body);
         }
         const body = this.bodies.shift();
         if (body) return body;
@@ -117,6 +123,151 @@ describe("a rerun's limits", { skip: server }, () => {
     await fast.close();
   });
 
+  test("with no setting, a rerun takes as long as it takes", async () => {
+    await admin.query(`alter database ${name} reset kyber.rerun_timeout`);
+    await restart();
+    const slow = await first("select busy(1.5), id from b where id = 9");
+    assert.equal(slow.error, undefined, JSON.stringify(slow));
+    assert.deepEqual(slow.rows, [["1", "9"]]);
+  });
+
+  test("a slow rerun warns its subscribers once a minute, outside the numbering, and the result still comes", async () => {
+    await limits({ "kyber.rerun_warn_after": "300" });
+    const statement = "select busy(0.4), v from a where id = 7";
+    const one = await new Live().subscribe(statement);
+    const two = await new Live().subscribe(statement);
+    const quick = await new Live().subscribe("select id, v from b where id = 7");
+    const firstOne = await one.next();
+    assert.deepEqual(firstOne?.rows, [["1", "0"]]);
+    assert.equal(firstOne?.n, 1);
+    assert.deepEqual((await two.next())?.rows, [["1", "0"]]);
+    assert.ok((await quick.next())?.rows);
+    for (let i = 0; i < 20 && one.warnings.length === 0; i++) await one.next(100);
+    assert.equal(one.warnings.length, 1, "the first slow rerun warns");
+    const [w] = one.warnings;
+    assert.equal(w!.kind, "slow");
+    assert.ok(w!.ms >= 300 && w!.ms < 30_000, String(w!.ms));
+    assert.match(w!.message, /kyber\.rerun_warn_after is 300 ms/);
+    assert.deepEqual(Object.keys(w!.raw), ["warning"], "a warning holds no delivery number, digest or rows");
+    for (let i = 0; i < 20 && two.warnings.length === 0; i++) await two.next(100);
+    assert.equal(two.warnings[0]?.kind, "slow", "every subscription of the query is told");
+    await sql.query("update a set v = 1 where id = 7");
+    const second = await one.next();
+    assert.equal(second?.n, 2, "the numbering goes on as if no warning had come");
+    await one.next(500);
+    assert.equal(one.warnings.length, 1, "at most once a minute");
+    await sql.query("update b set v = 1 where id = 7");
+    assert.ok((await quick.next())?.edits);
+    assert.equal(quick.warnings.length, 0, "a fast query is not warned");
+    await Promise.all([one.close(), two.close(), quick.close()]);
+    await limits({ "kyber.rerun_warn_after": "0" });
+    const off = await new Live().subscribe("select busy(0.4), v from a where id = 8");
+    assert.ok((await off.next())?.rows);
+    await off.next(500);
+    assert.equal(off.warnings.length, 0, "0 turns it off");
+    await off.close();
+    await admin.query(`alter database ${name} reset kyber.rerun_warn_after`);
+    await restart();
+  });
+
+  test("a query its share holds back warns its subscribers while it waits, and its result still comes", async () => {
+    await limits({ "kyber.rerun_max_share": "10", "kyber.rerun_delay_warn_after": "1000", "kyber.rerun_warn_after": "0" });
+    try {
+      const live = await new Live().subscribe("select busy(0.3), v from a where id = 9");
+      assert.deepEqual((await live.next())?.rows, [["1", "0"]]);
+      // A first run is charged little, as one stall would be: the second is charged in full, and puts off the third for 2.7 s.
+      await sql.query("update a set v = 1 where id = 9");
+      assert.ok((await live.next())?.edits);
+      await sql.query("update a set v = 2 where id = 9");
+      let body: Body | null = null;
+      for (let i = 0; i < 100 && live.warnings.length === 0 && !body; i++) body = await live.next(100);
+      assert.equal(body, null, "the warning comes while the query waits, before its result");
+      const [w] = live.warnings;
+      assert.equal(w?.kind, "delayed");
+      assert.ok(w!.ms >= 1000, String(w!.ms));
+      assert.match(w!.message, /kyber\.rerun_max_share \(10%\)/);
+      const late = await live.next(10_000);
+      assert.equal(late?.n, 3, "the numbering goes on as if no warning had come");
+      assert.match(JSON.stringify(late), /"2"\]/);
+      assert.equal(live.warnings.length, 1, "at most once a minute");
+      await live.close();
+    } finally {
+      await admin.query(`alter database ${name} reset kyber.rerun_delay_warn_after`);
+      await admin.query(`alter database ${name} reset kyber.rerun_warn_after`);
+      await restart();
+    }
+  });
+
+  test("a query a lock holds back warns its subscribers, naming the lock", async () => {
+    await limits({ "kyber.rerun_delay_warn_after": "1000" });
+    // OFFSET keeps it off the delta path, which applies a change with no lock on the table.
+    const live = await new Live().subscribe("select id, v from a where id = 10 offset 0");
+    assert.ok((await live.next())?.rows);
+    const open = (statement: string) => {
+      let commit!: () => void;
+      const held = new Promise<void>((r) => (commit = r));
+      let ready!: () => void;
+      const started = new Promise<void>((r) => (ready = r));
+      const done = sql.transaction(async (tx) => {
+        await tx.query(statement);
+        ready();
+        await held;
+      });
+      return { started, commit: async () => (commit(), await done) };
+    };
+    const holder = open("select 1 from a limit 1");
+    const writer = open("update a set v = 5 where id = 10");
+    let migrating: Promise<unknown> | undefined;
+    try {
+      await holder.started;
+      await writer.started;
+      migrating = (async () => await sql.query("alter table a add column waits int"))();
+      for (let i = 0; i < 500 && (await sql.query("select 1 from pg_locks where relation = 'a'::regclass and not granted")).length === 0; i++) await sleep(10);
+      await writer.commit();
+      for (let i = 0; i < 50 && live.warnings.length === 0; i++) assert.equal(await live.next(100), null);
+      assert.equal(live.warnings[0]?.kind, "delayed");
+      assert.match(live.warnings[0]!.message, /lock/);
+      await holder.commit();
+      await migrating;
+      assert.match(JSON.stringify(await live.next(10_000)), /"5"/, "it shows the commit once the lock is gone");
+    } finally {
+      await holder.commit();
+      await writer.commit();
+      await migrating;
+      await live.close();
+      await sql.query("alter table a drop column if exists waits");
+      await admin.query(`alter database ${name} reset kyber.rerun_delay_warn_after`);
+      await restart();
+    }
+  });
+
+  test("sync() on one client does not wait for a query another client holds that its share put off, and on that query waits for its rerun", { timeout: 60_000 }, async () => {
+    await limits({ "kyber.rerun_max_share": "10", "kyber.rerun_delay_warn_after": "0", "kyber.rerun_warn_after": "0" });
+    const other = new Postgres(db, { max: 4, onnotice: () => {} });
+    try {
+      const slow = await other.watch<{ b: number; v: number }>("select busy(0.4) as b, v from a where id = 6 offset 0");
+      // Charged in full from its second run: its third is put off for 3.6 s.
+      await sql.query("update a set v = 1 where id = 6");
+      await slow.sync({ timeout: 10_000 });
+      const cheap = await sql.watch<{ v: number }>("select v from b where id = 6");
+      await sql.query("update a set v = 2 where id = 6");
+      await sql.query("update b set v = 2 where id = 6");
+      const started = Date.now();
+      await cheap.sync({ timeout: 10_000 });
+      const waited = Date.now() - started;
+      assert.deepEqual(cheap.data, [{ v: 2 }]);
+      assert.ok(waited < 1500, `the cheap query's sync() waited ${waited} ms, behind another client's query put off for 3.6 s`);
+      await slow.sync({ timeout: 10_000 });
+      assert.equal(slow.data[0]?.v, 2, "the query put off still shows the commit once its own sync() returns");
+      await cheap.close();
+      await slow.close();
+    } finally {
+      await other.end();
+      for (const k of ["kyber.rerun_delay_warn_after", "kyber.rerun_warn_after"]) await admin.query(`alter database ${name} reset ${k}`);
+      await restart();
+    }
+  });
+
   test("a change that takes past kyber.rerun_timeout to apply ends its query, and the worker goes on", async () => {
     await limits({ "kyber.rerun_timeout": "300" });
     await sql.query("drop table if exists heavy");
@@ -138,6 +289,77 @@ describe("a rerun's limits", { skip: server }, () => {
     assert.ok((await fast.next())?.edits, "the other live query carried on");
     assert.equal((await state()).worker, worker);
     await fast.close();
+  });
+
+  test("sync() on one client does not wait for a query of its own that its share put off, and on that query waits for its rerun", { timeout: 60_000 }, async () => {
+    await limits({ "kyber.rerun_max_share": "10", "kyber.rerun_delay_warn_after": "0", "kyber.rerun_warn_after": "0" });
+    const one = new Postgres(db, { max: 4, onnotice: () => {} });
+    try {
+      const slow = await one.watch<{ b: number; v: number }>("select busy(0.4) as b, v from a where id = 5 offset 0");
+      // Charged in full from its second run: its third is put off for 3.6 s.
+      await sql.query("update a set v = 1 where id = 5");
+      await slow.sync({ timeout: 10_000 });
+      const cheap = await one.watch<{ v: number }>("select v from b where id = 5");
+      await sql.query("update a set v = 2 where id = 5");
+      await sql.query("update b set v = 2 where id = 5");
+      const started = Date.now();
+      await cheap.sync({ timeout: 10_000 });
+      const waited = Date.now() - started;
+      assert.deepEqual(cheap.data, [{ v: 2 }]);
+      assert.ok(waited < 1500, `the cheap query's sync() waited ${waited} ms, behind its own client's query put off for 3.6 s`);
+      await slow.sync({ timeout: 10_000 });
+      assert.equal(slow.data[0]?.v, 2, "the query put off still shows the commit once its own sync() returns");
+      await cheap.close();
+      await slow.close();
+    } finally {
+      await one.end();
+      for (const k of ["kyber.rerun_delay_warn_after", "kyber.rerun_warn_after"]) await admin.query(`alter database ${name} reset ${k}`);
+      await restart();
+    }
+  });
+
+  test("after a catalog change that reaches every query, sync() waits for its own query's rerun, not for one its share put off", { timeout: 60_000 }, async () => {
+    await limits({ "kyber.rerun_max_share": "10", "kyber.rerun_delay_warn_after": "0", "kyber.rerun_warn_after": "0" });
+    await sql.query("create or replace function label() returns int language sql stable as $$ select 1 $$");
+    await sql.query("create or replace function tag() returns int language plpgsql stable as $$ begin return 1; end $$");
+    await sql.query("create table if not exists noise (id int primary key, v int)");
+    await sql.query("insert into noise values (1, 0) on conflict do nothing");
+    const one = new Postgres(db, { max: 4, onnotice: () => {} });
+    // Commits nothing reads, all the while: the worker decodes past the position a client asks for before it takes in the catalog's messages.
+    let noisy = true;
+    const noise = (async () => {
+      while (noisy) await sql.query("update noise set v = v + 1 where id = 1");
+    })();
+    try {
+      const slow = await one.watch<{ b: number; v: number; l: number }>("select busy(0.4) as b, v, label() as l from a where id = 4 offset 0");
+      await sql.query("update a set v = 1 where id = 4");
+      await slow.sync({ timeout: 10_000 });
+      // Put off now with no commit of its own pending: the sweep alone makes it dirty, after the position the clients ask for.
+      const cheap = await one.watch<{ t: number }>("select tag() as t, v from b where id = 4");
+      // A rerun of a second that the worker is in when the catalog changes: it takes in the messages after it has decoded past the position the clients ask for.
+      const holding = sql.watch<{ b: number }>("select busy(1.0) as b from noise where id = 1 offset 0");
+      await sleep(300);
+      // A function's body: no read set says which query calls it, so every query runs again.
+      await sql.query("create or replace function tag() returns int language plpgsql stable as $$ begin return 2; end $$");
+      await sql.query("create or replace function label() returns int language sql stable as $$ select 2 $$");
+      const slowSynced = slow.sync({ timeout: 10_000 });
+      const started = Date.now();
+      await cheap.sync({ timeout: 10_000 });
+      const waited = Date.now() - started;
+      assert.equal(cheap.data[0]?.t, 2, "the cheap query ran again on the new function");
+      assert.ok(waited < 2500, `the cheap query's sync() waited ${waited} ms, behind a query put off for 3.6 s and the second of the one running`);
+      await slowSynced;
+      assert.equal(slow.data[0]?.l, 2, "the query put off shows the new function once its own sync() returns");
+      await (await holding).close();
+      await cheap.close();
+      await slow.close();
+    } finally {
+      noisy = false;
+      await noise;
+      await one.end();
+      for (const k of ["kyber.rerun_delay_warn_after", "kyber.rerun_warn_after"]) await admin.query(`alter database ${name} reset ${k}`);
+      await restart();
+    }
   });
 
   test("kyber.rerun_timeout ends the live query that passes it, naming it, and no subscriber's setting lifts it", async () => {

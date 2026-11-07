@@ -42,6 +42,7 @@
 #include "funcapi.h"
 #include "miscadmin.h"
 #include "port/atomics.h"
+#include "access/xlogdefs.h"
 #include "storage/condition_variable.h"
 #include "storage/lwlock.h"
 #include "storage/shmem.h"
@@ -103,6 +104,8 @@ struct KyberChannel
 	dsa_pointer head;
 	dsa_pointer tail;
 	Size		bytes;
+	uint64		floor_gen;		/* the worker's floors this one is of (kyber_channel_set_floor) */
+	XLogRecPtr	floor;			/* how far its subscriptions the worker put off have gotten */
 };
 
 /* In the area. */
@@ -293,6 +296,14 @@ try_allocate(Size size)
 {
 	if (pg_atomic_read_u64(&delivery->bytes) + size > area_limit())
 		return InvalidDsaPointer;
+	return try_map(size);
+}
+
+/* Memory from the area that no body's budget counts, or invalid: a few kilobytes per database, kept for the server's life (worker.c's floors of subscriptions). */
+dsa_pointer
+kyber_delivery_allocate_fixed(Size size)
+{
+	kyber_delivery_attach();
 	return try_map(size);
 }
 
@@ -1045,6 +1056,42 @@ kyber_channel_queue(int64 channel, Oid owner, uint64 lease, int64 seq, int64 sub
 		touched[ntouched++] = c;
 	}
 	return KYBER_QUEUED;
+}
+
+/*
+ * The worker's floors: a channel with a subscription whose query it put off (its share, a lock) has gotten only as far as that query, though the database's worker has gotten further. Floors are of one generation, `gen`: a channel of another has none. The first floor of a generation replaces the last; the next lowers it.
+ */
+void
+kyber_channel_set_floor(int64 channel, Oid owner, uint64 gen, XLogRecPtr floor)
+{
+	ChannelKey	key;
+	KyberChannel *c;
+
+	make_key(&key, channel, owner);
+	LWLockAcquire(&table->channels_lock, LW_SHARED);
+	c = lookup(&key);
+	if (c != NULL)
+	{
+		LWLockAcquire(&c->lock, LW_EXCLUSIVE);
+		if (c->floor_gen != gen || floor < c->floor)
+			c->floor = floor;
+		c->floor_gen = gen;
+		LWLockRelease(&c->lock);
+	}
+	LWLockRelease(&table->channels_lock);
+}
+
+/* A channel's floor of generation `gen`, if it has one. */
+bool
+kyber_channel_floor(KyberChannel *c, uint64 gen, XLogRecPtr *floor)
+{
+	bool		has;
+
+	LWLockAcquire(&c->lock, LW_SHARED);
+	has = c->floor_gen == gen;
+	*floor = c->floor;
+	LWLockRelease(&c->lock);
+	return has;
 }
 
 /* Wakes the clients of the channels this worker queued to, once for any number of bodies. */

@@ -27,7 +27,9 @@ A rerun runs inside your server, so one live query's reruns are limited, by sett
 
 | Setting | Default | What it limits |
 | --- | --- | --- |
-| `kyber.rerun_timeout` | 1 s, 0 for none | How long one rerun may take. One that passes it ends its live query with an error naming the setting; the others carry on. |
+| `kyber.rerun_timeout` | none (0) | How long one rerun may take. One that passes it ends its live query with an error naming the setting; the others carry on. With none, a slow rerun holds every other live query in the database for as long as it runs. |
+| `kyber.rerun_warn_after` | 1 s, 0 for never | How long a rerun takes before it is warned of: its subscribers' driver logs a warning, and so does the server's log, naming the statement's hash and its time, each at most once a minute. |
+| `kyber.rerun_delay_warn_after` | 5 s, 0 for never | How long a live query is held back from rerunning, by `kyber.rerun_max_share` or a lock, before it is warned of in the same way: its result is that far behind its commits. |
 | `kyber.rerun_lock_timeout` | 50 ms, 0 for none | How long a rerun waits for a lock, so that none queues behind a migration. One that waits this long is no failure: its live query catches up afterward. |
 | `kyber.rerun_max_share` | 10 %, 100 for none | How much of the worker's time one live query's reruns may take. At 10, a rerun of 100 ms runs again no sooner than 900 ms later, however many commits reached it. |
 
@@ -56,7 +58,7 @@ Nothing of the worker outlives it: its slot is temporary, so a stopped server ha
 | Function | What it does |
 | --- | --- |
 | `kyber.subscribe(channel, query, params, settings, as_role) → (id, epoch)` | Makes a query live inside the server, as the caller or a role it may `SET ROLE` to, with settings (`{name, value, …}`), which can only tighten what the worker allows ([design](../docs/design.md#what-one-live-query-can-do-to-the-others)); its results go to the channel |
-| `kyber.next(channel, after, wait_ms, epoch, until_lsn) → setof (seq, sub, body)` | The channel's results after `after`, waiting up to `wait_ms` for one, or, given `until_lsn`, until the worker has queued every result of every commit before it, which a last row for sub `-1` says (`{"processed": lsn}`); acknowledges everything up to `after`. A body is the first result (`cols`, `rows`), a change (`edits`, empty when commits reached it and changed nothing), or an `error`; with `txids` |
+| `kyber.next(channel, after, wait_ms, epoch, until_lsn, for_sub) → setof (seq, sub, body)` | The channel's results after `after`, waiting up to `wait_ms` for one, or, given `until_lsn`, until the worker has queued every result of every commit before it, of every live query on the channel or, given `for_sub`, of that subscription's, which a last row for sub `-1` says (`{"processed": lsn}`); acknowledges everything up to `after`. A body is the first result (`cols`, `rows`), a change (`edits`, empty when commits reached it and changed nothing), or an `error`; with `txids` |
 | `kyber.unsubscribe(id)` | Ends a subscription |
 | `kyber.position() → pg_lsn` | A WAL position past the commit of every transaction visible now, flushed: a live query has caught up once the worker passes it |
 | `kyber.log_standby_snapshot() → pg_lsn` | On a primary: logs its running transactions, which a logical slot being made on a standby waits for; `pg_log_standby_snapshot()` for any role, at most once a second across the server and only with a standby connected |

@@ -26,8 +26,6 @@ max_replication_slots = 40
 max_wal_senders = 40
 max_connections = 200
 password_encryption = 'scram-sha-256'
-# A rerun's limit is wall-clock time, and on a loaded machine a process waits for a core: the tests of the limit set it themselves.
-kyber.rerun_timeout = 0
 EOF
       # Live queries need kyber preloaded; it must be installed first.
       if [ -n "${KYBER_PRELOAD:-}" ]; then echo "shared_preload_libraries = 'kyber'" >> "$DIR/postgresql.conf"; fi

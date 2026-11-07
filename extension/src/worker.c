@@ -23,7 +23,7 @@
  *
  *   kyber.subscribe(channel, query, params, settings, as_role) -> (id, epoch)
  *   kyber.unsubscribe(id)
- *   kyber.next(channel, after, wait_ms, epoch, until_lsn) -> setof (seq, sub, body)
+ *   kyber.next(channel, after, wait_ms, epoch, until_lsn, for_sub) -> setof (seq, sub, body)
  *   kyber.server() -> text            whether the worker can run here, and its state: what it holds against kyber.max_worker_memory among it
  *
  * A body is JSON: the first result of a subscription and any result after its columns changed are
@@ -37,7 +37,9 @@
  * hexadecimal digits the XOR of every row's hash, the first row's and the last's (0 for none). A
  * row's hash is FNV-1a 64 over its values in order, each as its length in four bytes,
  * little-endian, and its text's UTF-8 bytes, a NULL as the length 0xFFFFFFFF alone. A client that
- * sees a gap in `n`, or rebuilds a result whose digest is not this one, subscribes again. Given `until_lsn`, kyber.next also returns when the worker gets that far, and ends with a
+ * sees a gap in `n`, or rebuilds a result whose digest is not this one, subscribes again. A warning,
+ * `{"warning": {"kind": "slow"|"delayed", "ms": …, "message": …}}`, carries no `n` and no result: the
+ * client logs it, and one that does not know it skips it. Given `until_lsn`, kyber.next also returns when the worker gets that far, and ends with a
  * row for sub -1, `{"processed": lsn, "told": n}`: every result of every commit before that position is in
  * the rows before it, for a client that has heard of the lost lease `n` (kyber_channel_told, which `{"expired": true}` names too). A client that misses the epoch (the worker restarted) subscribes again: every
  * subscription lives in the worker's memory. While the worker waits to make its slot (a first
@@ -154,6 +156,18 @@
 
 #include "kyber.h"
 
+/* A subscription whose query the worker put off, and how far it has gotten: the floors in KyberDb.sub_floors, by id. */
+typedef struct SubFloor
+{
+	int64		sub;
+	int64		channel;
+	Oid			owner;
+	XLogRecPtr	floor;
+} SubFloor;
+
+/* The most of them a database's worker keeps: past it, a subscription not among them goes by its channel's floor. */
+#define MAX_SUB_FLOORS 512
+
 #define LEASE_SECONDS 60
 /* How often a clients' wakeups go out while a batch runs: bodies are readable as soon as they are queued. */
 #define WAKE_EVERY_MS 2
@@ -234,6 +248,12 @@ typedef struct KyberDb
 	bool		sweep;			/* a channel lost its lease: its subscriptions are to be dropped at once */
 	ConditionVariable cv;		/* a client that waits for a position: the worker got further, or queued results */
 	XLogRecPtr	processed;		/* every commit before it is decoded, and its reruns' results written */
+	XLogRecPtr	processed_free;	/* as far, but for the queries put off (their share, a lock), whose channels have floors */
+	uint64		floors_gen;		/* the generation of those floors (kyber_channel_set_floor) */
+	bool		floors_writing;	/* the worker is writing the next generation: none holds */
+	dsa_pointer sub_floors;		/* the subscriptions put off, and their floors, by id (SubFloor); kept from one worker to the next */
+	int32		nsub_floors;
+	bool		sub_floors_all;	/* every subscription put off is among them */
 	XLogRecPtr	sync_wanted;	/* the furthest position a client waits in kyber.next for */
 	uint64		sync_asked;		/* counts the clients that asked for a position */
 	uint64		sync_done;		/* the worker took in the queue of messages after this many asked, and reran what it said */
@@ -371,6 +391,8 @@ claim_slot(KyberDb *db, Oid dboid)
 	db->requests = InvalidDsaPointer;
 	db->sweep = false;
 	db->processed = InvalidXLogRecPtr;
+	db->processed_free = InvalidXLogRecPtr;
+	db->floors_writing = false;
 	db->sync_wanted = InvalidXLogRecPtr;
 	db->sync_asked = 0;
 	db->sync_done = 0;
@@ -1062,6 +1084,8 @@ kyber_next(PG_FUNCTION_ARGS)
 	int32		wait_ms;
 	int64		epoch;
 	XLogRecPtr	until = PG_ARGISNULL(4) ? InvalidXLogRecPtr : PG_GETARG_LSN(4);
+	/* A driver that names the subscription it waits for is answered for that subscription alone. */
+	int64		for_sub = PG_NARGS() > 5 && !PG_ARGISNULL(5) ? PG_GETARG_INT64(5) : 0;
 	XLogRecPtr	processed = InvalidXLogRecPtr;
 	int64		last;
 	int			count = 0;
@@ -1077,6 +1101,12 @@ kyber_next(PG_FUNCTION_ARGS)
 	Oid			role = GetUserId();
 	uint64		asked = 0;
 	bool		caught_up = false;
+	XLogRecPtr	processed_free = InvalidXLogRecPtr;
+	uint64		floors_gen = 0;
+	bool		floors_held = false;
+	dsa_pointer sub_floors = InvalidDsaPointer;
+	int32		nsub_floors = 0;
+	bool		sub_floors_all = false;
 
 	require_shared();
 	refuse_in_worker();
@@ -1141,6 +1171,13 @@ kyber_next(PG_FUNCTION_ARGS)
 			if (asked == 0)
 				asked = ++db->sync_asked;
 			caught_up = processed >= until && db->sync_done >= asked;
+			/* Short of it only for a query put off, which may not be this channel's: its floor says (below). */
+			processed_free = db->sync_done >= asked ? db->processed_free : InvalidXLogRecPtr;
+			floors_gen = db->floors_gen;
+			floors_held = !db->floors_writing;
+			sub_floors = db->sub_floors;
+			nsub_floors = db->nsub_floors;
+			sub_floors_all = db->sub_floors_all;
 			if (processed < until && db->sync_wanted < until)
 				db->sync_wanted = until;
 			if (!caught_up)
@@ -1194,6 +1231,67 @@ kyber_next(PG_FUNCTION_ARGS)
 			values[2] = CStringGetTextDatum(body);
 			tuplestore_putvalues(store, tupdesc, values, nulls);
 			return (Datum) 0;
+		}
+		/*
+		 * The worker has gotten past the position for every query but those it put off (their share, a lock): a subscription named has caught up unless it is among them, which its own floor says, and a channel unless one of its own is, which its floor says. The floors and the position are of one generation, read as the worker left them, not while it wrote the next. A subscription not among them, while the worker keeps every one put off, was not put off.
+		 */
+		if (!caught_up && floors_held && !XLogRecPtrIsInvalid(until) && processed_free >= until)
+		{
+			XLogRecPtr	floor;
+			bool		has = kyber_channel_floor(c, floors_gen, &floor);
+			SubFloor	mine = {0, 0, InvalidOid, InvalidXLogRecPtr};
+			bool		found = false;
+			bool		same;
+
+			/* Its subscription's own floor, when the worker keeps every one put off: one not among them was not put off. */
+			if (for_sub != 0 && DsaPointerIsValid(sub_floors))
+			{
+				SubFloor   *floors = kyber_delivery_address(sub_floors);
+				int			lo = 0,
+							hi = Min(nsub_floors, MAX_SUB_FLOORS) - 1;
+
+				while (lo <= hi)
+				{
+					int			mid = (lo + hi) / 2;
+					SubFloor	f = floors[mid];
+
+					if (f.sub == for_sub)
+					{
+						mine = f;
+						found = true;
+						break;
+					}
+					if (f.sub < for_sub)
+						lo = mid + 1;
+					else
+						hi = mid - 1;
+				}
+			}
+			/* What was read is of the generation read before it only if the worker began no other meanwhile. */
+			pg_memory_barrier();
+			SpinLockAcquire(&shared->mutex);
+			same = db->floors_gen == floors_gen && !db->floors_writing && db->dboid == MyDatabaseId;
+			SpinLockRelease(&shared->mutex);
+			if (same)
+			{
+				bool		own = for_sub != 0 && sub_floors_all && (!found || (mine.channel == channel && mine.owner == role));
+
+				if (own && found && mine.floor >= until)
+				{
+					caught_up = true;
+					processed = Min(processed_free, mine.floor);
+				}
+				else if (own && !found)
+				{
+					caught_up = true;
+					processed = processed_free;
+				}
+				else if (!own && (!has || floor >= until))
+				{
+					caught_up = true;
+					processed = has ? Min(processed_free, floor) : processed_free;
+				}
+			}
 		}
 		/* A client waits for a position: the worker looks at the WAL now rather than at its next tick. */
 		if (worker != NULL)
@@ -1490,6 +1588,10 @@ typedef struct LiveQuery
 	TimestampTz not_before;		/* dirty, it does not run again until then */
 	double		last_ms;		/* how long its last rerun took */
 	int			lock_waits;		/* the reruns in a row that met a lock they would have to wait for */
+	bool		lock_deferred;	/* put off by a lock, not by its share */
+	bool		owes_sweep;		/* put off when a catalog sweep reached it, which was answered without it: until it runs, it has gotten nowhere */
+	TimestampTz dirty_since;	/* when it became dirty, which a run that met a lock does not change */
+	TimestampTz delay_checked;	/* when warn_if_delayed last looked at its subscriptions */
 	XLogRecPtr	pending;		/* the earliest commit that reached it and that no run has shown */
 	/* the snapshot of the last run */
 	TransactionId xmin;
@@ -1573,6 +1675,7 @@ typedef struct Sub
 	LiveQuery	   *query;
 	bool		fresh;			/* has no result yet: the next run sends it the whole one */
 	int64		delivered;		/* the bodies written to it: the next is number delivered + 1 */
+	TimestampTz warned[2];		/* when it was last warned of each kind (WarningKind) */
 } Sub;
 
 typedef struct SubEntry
@@ -1594,6 +1697,7 @@ typedef struct Statement
 {
 	uint64		hash;
 	int			refs;
+	TimestampTz logged[2];		/* when the server's log was last told of each kind (WarningKind) */
 	char		text[FLEXIBLE_ARRAY_MEMBER];
 } Statement;
 
@@ -2017,6 +2121,7 @@ mark_dirty(LiveQuery *q)
 	if (q->dirty)
 		return;
 	q->dirty = true;
+	q->dirty_since = GetCurrentTimestamp();
 	q->queued = ++dirty_queued;
 	dlist_push_tail(&dirty_queue, &q->dirty_node);
 }
@@ -2095,6 +2200,7 @@ statement_ref(const char *text)
 	st = palloc(offsetof(Statement, text) + len + 1);
 	st->hash = hash;
 	st->refs = 1;
+	st->logged[0] = st->logged[1] = 0;
 	memcpy(st->text, text, len + 1);
 	e->statements = lappend(e->statements, st);
 	MemoryContextSwitchTo(old);
@@ -2354,6 +2460,9 @@ on_hit(int64 id, TransactionId xid, XLogRecPtr lsn, bool delta)
 	SpinLockAcquire(&shared->mutex);
 	if (my_db->processed >= lsn)
 		my_db->processed = lsn - 1;
+	/* The floors were made from where it was: until the next are, no channel goes by them past this commit. */
+	if (my_db->processed_free >= lsn)
+		my_db->processed_free = lsn - 1;
 	SpinLockRelease(&shared->mutex);
 	if (list_member_int(q->txids, (int) xid))
 		return;
@@ -4783,6 +4892,7 @@ charge_rerun(LiveQuery *q, double elapsed_ms)
 	double		charged = Min(elapsed_ms, 2 * q->last_ms + 10);
 
 	q->last_ms = elapsed_ms;
+	q->lock_deferred = false;
 	q->not_before = kyber_rerun_max_share >= 100 ? 0 : GetCurrentTimestamp() + (TimestampTz) (charged * 1000 * (100 - kyber_rerun_max_share) / kyber_rerun_max_share);
 }
 
@@ -4940,6 +5050,110 @@ deliver_error(List *to, const char *message, int code)
 	foreach(lc, to)
 		(void) deliver(lfirst(lc), body.data, NULL, false, &one);
 	release_body(&one);
+}
+
+typedef enum WarningKind
+{
+	WARN_SLOW,
+	WARN_DELAYED,
+} WarningKind;
+
+/*
+ * A warning to each of a query's subscriptions: `{"warning":{"kind":…,"ms":…,"message":…}}`, which takes no delivery number and holds no result, so the numbering and the digest go on as before and a client that does not know it skips it. It waits for no room and evicts no channel: one that has none goes without.
+ */
+static void
+deliver_warning(LiveQuery *q, WarningKind kind, int64 ms, const char *message)
+{
+	StringInfoData body;
+	ListCell   *lc;
+	TimestampTz now = GetCurrentTimestamp();
+
+	initStringInfo(&body);
+	appendStringInfo(&body, "{\"warning\":{\"kind\":\"%s\",\"ms\":" INT64_FORMAT ",\"message\":", kind == WARN_SLOW ? "slow" : "delayed", ms);
+	escape_json(&body, message);
+	appendStringInfoString(&body, "}}");
+	foreach(lc, q->members)
+	{
+		Sub		   *s = lfirst(lc);
+		dsa_pointer text = InvalidDsaPointer;
+
+		/* Each subscription once a minute for each kind: for every rerun, a query under constant writes would say it ten times a second. */
+		if (s->warned[kind] != 0 && !TimestampDifferenceExceeds(s->warned[kind], now, 60000))
+			continue;
+		s->warned[kind] = now;
+		(void) kyber_channel_queue(s->channel, s->owner, s->lease, (int64) pg_atomic_fetch_add_u64(&shared->next_id, 1), s->id, body.data, body.len, true, &text);
+		if (DsaPointerIsValid(text))
+			kyber_text_let_go(text, body.len);
+	}
+	pfree(body.data);
+}
+
+/* The statement as the server's log names it: its hash, which means the same to the next worker, and the start of its text, cut between characters. */
+#define LOGGED_TEXT 200
+
+static int
+logged_length(const char *text)
+{
+	return pg_mbcliplen(text, strlen(text), LOGGED_TEXT);
+}
+
+/* Whether the server's log is to be told of this statement now: once a minute for each kind. */
+static bool
+log_due(Statement *st, WarningKind kind, TimestampTz now)
+{
+	if (st->logged[kind] != 0 && !TimestampDifferenceExceeds(st->logged[kind], now, 60000))
+		return false;
+	st->logged[kind] = now;
+	return true;
+}
+
+/*
+ * A rerun took kyber.rerun_warn_after or longer. With one worker per database, every other live query in it waited as long, so its subscribers are told, each at most once a minute, and the server's log, at most once a minute for each statement.
+ */
+static void
+warn_if_slow(LiveQuery *q, double elapsed_ms)
+{
+	TimestampTz now;
+
+	if (kyber_rerun_warn_after <= 0 || elapsed_ms < kyber_rerun_warn_after)
+		return;
+	now = GetCurrentTimestamp();
+	deliver_warning(q, WARN_SLOW, (int64) elapsed_ms, psprintf("Its rerun took %ld ms, and no other live query in its database reruns while one does (kyber.rerun_warn_after is %d ms).", (long) elapsed_ms, kyber_rerun_warn_after));
+	if (log_due(q->statement, WARN_SLOW, now))
+	{
+		ereport(WARNING,
+				(errmsg("kyber: a rerun of statement %016llx took %ld ms, and no other live query in its database reruns while one does", (unsigned long long) q->statement->hash, (long) elapsed_ms),
+				 errdetail("Statement %016llx: %.*s", (unsigned long long) q->statement->hash, logged_length(q->statement->text), q->statement->text),
+				 errhint("kyber.rerun_warn_after is %d ms. kyber.rerun_timeout ends a rerun that runs too long, and kyber.rerun_max_share runs it less often.", kyber_rerun_warn_after)));
+	}
+}
+
+/*
+ * A query a commit reached has been put off for kyber.rerun_delay_warn_after or longer, by its share (kyber.rerun_max_share) or a lock: its result is that far behind, which its subscribers hear while it waits, rather than with the late result.
+ */
+static void
+warn_if_delayed(LiveQuery *q, TimestampTz now)
+{
+	long		waited;
+	char	   *why;
+
+	if (kyber_rerun_delay_warn_after <= 0 || q->held || q->dirty_since == 0 || !TimestampDifferenceExceeds(q->dirty_since, now, kyber_rerun_delay_warn_after))
+		return;
+	/* Each pass meets it while it waits: its subscriptions are looked at once a second, not at every pass. */
+	if (q->delay_checked != 0 && !TimestampDifferenceExceeds(q->delay_checked, now, 1000))
+		return;
+	q->delay_checked = now;
+	waited = (long) ((now - q->dirty_since) / 1000);
+	why = q->lock_deferred
+		? psprintf("for a lock on a table it reads (a migration waits for one, or a transaction holds one)")
+		: psprintf("because its reruns take long, and kyber.rerun_max_share (%d%%) runs it at most this often", kyber_rerun_max_share);
+	deliver_warning(q, WARN_DELAYED, waited, psprintf("It has waited %ld ms to rerun, %s, so its result is that far behind its commits (kyber.rerun_delay_warn_after is %d ms).", waited, why, kyber_rerun_delay_warn_after));
+	kyber_channels_wake();
+	if (log_due(q->statement, WARN_DELAYED, now))
+		ereport(WARNING,
+				(errmsg("kyber: a live query of statement %016llx has waited %ld ms to rerun, %s", (unsigned long long) q->statement->hash, waited, why),
+				 errdetail("Statement %016llx: %.*s", (unsigned long long) q->statement->hash, logged_length(q->statement->text), q->statement->text),
+				 errhint("kyber.rerun_delay_warn_after is %d ms.", kyber_rerun_delay_warn_after)));
 }
 
 /* Ends a query: each of its subscriptions gets the reason, and the batch drops it once it commits. */
@@ -5465,6 +5679,7 @@ typedef struct RunTurn
 {
 	List	   *txids;
 	XLogRecPtr	pending;
+	TimestampTz dirty_since;
 } RunTurn;
 
 static RunTurn
@@ -5488,6 +5703,8 @@ take_turn(LiveQuery *q)
 	q->pending = InvalidXLogRecPtr;
 	turn.txids = q->txids;
 	q->txids = NIL;
+	turn.dirty_since = q->dirty_since;
+	q->owes_sweep = false;
 	return turn;
 }
 
@@ -5517,8 +5734,10 @@ finish_run(LiveQuery *q, RunTurn turn, LiveResult *result, ErrorData *error, Str
 		q->txids = txids;
 		q->pending = turn.pending;
 		mark_dirty(q);
+		q->dirty_since = turn.dirty_since;
 		defer_rerun(q, Min(LOCK_RETRY_MS << Min(q->lock_waits, 10), LOCK_RETRY_MAX_MS));
 		q->lock_waits++;
+		q->lock_deferred = true;
 		lock_wary_until = TimestampTzPlusMilliseconds(GetCurrentTimestamp(), LOCK_WARY_MS);
 		return;
 	}
@@ -5533,6 +5752,7 @@ finish_run(LiveQuery *q, RunTurn turn, LiveResult *result, ErrorData *error, Str
 		q->pending = turn.pending;
 		q->txids = txids;
 		mark_dirty(q);
+		q->dirty_since = turn.dirty_since;
 		return;
 	}
 	if (result != NULL && result->bytes >= kyber_delivery_limit())
@@ -5660,6 +5880,7 @@ finish_run(LiveQuery *q, RunTurn turn, LiveResult *result, ErrorData *error, Str
 	release_body(&one_whole);
 	release_body(&one_edit);
 	list_free(txids);
+	warn_if_slow(q, elapsed_us / 1000.0);
 	/* A first result that found no room: the query waits, and when there is room runs again. */
 	if (has_fresh(q))
 	{
@@ -6092,7 +6313,10 @@ run_batch(void)
 		if (q->dead)
 			continue;
 		if (rerun_deferred(q, now))
+		{
+			warn_if_delayed(q, now);
 			continue;
+		}
 		if (q->last_ms >= EXPENSIVE_RERUN_MS)
 			expensive = lappend(expensive, q);
 		else if (q->last_ms == 0)
@@ -6230,6 +6454,7 @@ run_batch(void)
 		if (now < lock_wary_until && rerun_blocked(q))
 		{
 			defer_rerun(q, LOCK_RETRY_MS);
+			q->lock_deferred = true;
 			continue;
 		}
 		runs++;
@@ -6479,6 +6704,30 @@ owes_no_one(LiveQuery *q)
 	return true;
 }
 
+/* A query put off for longer than this holds back only its own channels and subscriptions (publish_progress): a shorter wait is no longer than a batch's. */
+#define PUT_OFF_MS 50
+
+/* A sweep was answered without a query it reached that was put off: the position published is to come down to it. */
+static bool owing_sweep = false;
+
+static int
+compare_sub_floor(const void *a, const void *b)
+{
+	int64		x = ((const SubFloor *) a)->sub;
+	int64		y = ((const SubFloor *) b)->sub;
+
+	return x < y ? -1 : x > y;
+}
+
+/* How far a dirty query has gotten: to its earliest commit not shown, or nowhere while it owes a sweep. */
+static XLogRecPtr
+query_upto(LiveQuery *q)
+{
+	if (q->owes_sweep || XLogRecPtrIsInvalid(q->pending))
+		return InvalidXLogRecPtr;
+	return q->pending - 1;
+}
+
 /*
  * How many clients that asked for a position the worker has answered: it took in the queue after they
  * asked, and every query a sweep put on the queue by then has run. The queue is first in, first out.
@@ -6487,6 +6736,7 @@ static uint64
 sync_answered(void)
 {
 	uint64		answered = sync_done;
+	TimestampTz put_off_after = TimestampTzPlusMilliseconds(GetCurrentTimestamp(), PUT_OFF_MS);
 
 	while (sweep_waited.active)
 	{
@@ -6499,11 +6749,17 @@ sync_answered(void)
 
 			if (q->queued > sweep_waited.queued)
 				break;
-			if (!owes_no_one(q))
+			if (owes_no_one(q))
+				continue;
+			/* Put off, it holds back only its own subscriptions, which wait for it as for a commit it has not shown (query_upto). */
+			if (q->not_before > put_off_after)
 			{
-				waiting = true;
-				break;
+				q->owes_sweep = true;
+				owing_sweep = true;
+				continue;
 			}
+			waiting = true;
+			break;
 		}
 		if (waiting)
 			return answered;
@@ -6514,6 +6770,9 @@ sync_answered(void)
 	return Max(answered, sync_read);
 }
 
+/* What the floors published last were made of, exactly: each query put off, where it had gotten, and its subscriptions. */
+static StringInfo floors_made_of = NULL;
+
 /*
  * How far this worker has gotten: every commit up to `decoded` was decoded, and every query it
  * reached ran again and wrote its results, but for the queries still waiting on one. Clients
@@ -6523,15 +6782,29 @@ static void
 publish_progress(XLogRecPtr decoded)
 {
 	XLogRecPtr	processed = decoded;
+	XLogRecPtr	processed_free = decoded;
 	dlist_iter	iter;
 	bool		advanced = false;
 	bool		wanted;
 	uint64		answered = sync_done = sync_answered();
+	TimestampTz put_off_after = TimestampTzPlusMilliseconds(GetCurrentTimestamp(), PUT_OFF_MS);
+	List	   *put_off = NIL;
+	StringInfoData made_of;
+	ListCell   *lc;
 
 	delta_settle_suspects(decoded);
+	if (floors_made_of == NULL)
+	{
+		MemoryContext old = MemoryContextSwitchTo(worker_cxt);
+
+		floors_made_of = makeStringInfo();
+		MemoryContextSwitchTo(old);
+	}
+	initStringInfo(&made_of);
 	dlist_foreach(iter, &dirty_queue)
 	{
 		LiveQuery  *q = dlist_container(LiveQuery, dirty_node, iter.cur);
+		XLogRecPtr	upto;
 
 		if (owes_no_one(q))
 			continue;
@@ -6539,15 +6812,91 @@ publish_progress(XLogRecPtr decoded)
 		 * A query dirty with no commit pending has a subscription that has no result yet: until it
 		 * runs, the worker has gotten no further for anyone.
 		 */
-		if (XLogRecPtrIsInvalid(q->pending))
-			processed = InvalidXLogRecPtr;
-		else if (q->pending <= processed)
-			processed = q->pending - 1;
+		upto = query_upto(q);
+		processed = Min(processed, upto);
+		/* Put off for a while, by its share or a lock: it holds back its own channels, not every channel's. */
+		if (q->not_before > put_off_after)
+		{
+			int			nmembers = list_length(q->members);
+
+			put_off = lappend(put_off, q);
+			appendBinaryStringInfo(&made_of, (char *) &q->id, sizeof(int64));
+			appendBinaryStringInfo(&made_of, (char *) &upto, sizeof(XLogRecPtr));
+			appendBinaryStringInfo(&made_of, (char *) &nmembers, sizeof(int));
+			foreach(lc, q->members)
+				appendBinaryStringInfo(&made_of, (char *) &((Sub *) lfirst(lc))->id, sizeof(int64));
+		}
+		else
+			processed_free = Min(processed_free, upto);
 	}
+	/*
+	 * Another set of queries put off, or another place for one: the next generation of floors, which no client goes by until it is whole, along with where every other query has gotten.
+	 */
+	if (made_of.len != floors_made_of->len || memcmp(made_of.data, floors_made_of->data, made_of.len) != 0)
+	{
+		uint64		gen = pg_atomic_fetch_add_u64(&shared->next_id, 1);
+		int			n = 0;
+		SubFloor   *floors = NULL;
+		bool		all;
+
+		foreach(lc, put_off)
+			n += list_length(((LiveQuery *) lfirst(lc))->members);
+		/* Kept for the server's life, from the first time this database's worker puts a query off. */
+		if (n > 0 && !DsaPointerIsValid(my_db->sub_floors))
+			my_db->sub_floors = kyber_delivery_allocate_fixed(sizeof(SubFloor) * MAX_SUB_FLOORS);
+		all = n <= MAX_SUB_FLOORS && (n == 0 || DsaPointerIsValid(my_db->sub_floors));
+		SpinLockAcquire(&shared->mutex);
+		my_db->floors_writing = true;
+		SpinLockRelease(&shared->mutex);
+		/* No client reads what follows as a generation until the flag is seen, and it is seen first. */
+		pg_memory_barrier();
+		if (all && n > 0)
+			floors = kyber_delivery_address(my_db->sub_floors);
+		n = 0;
+		foreach(lc, put_off)
+		{
+			LiveQuery  *q = lfirst(lc);
+			XLogRecPtr	upto = query_upto(q);
+			ListCell   *mc;
+
+			foreach(mc, q->members)
+			{
+				Sub		   *s = lfirst(mc);
+
+				kyber_channel_set_floor(s->channel, s->owner, gen, upto);
+				if (floors)
+					floors[n++] = (SubFloor) {s->id, s->channel, s->owner, upto};
+			}
+		}
+		if (floors)
+			qsort(floors, n, sizeof(SubFloor), compare_sub_floor);
+		pg_memory_barrier();
+		SpinLockAcquire(&shared->mutex);
+		my_db->processed_free = processed_free;
+		my_db->nsub_floors = floors ? n : 0;
+		my_db->sub_floors_all = all;
+		my_db->floors_gen = gen;
+		my_db->floors_writing = false;
+		SpinLockRelease(&shared->mutex);
+		resetStringInfo(floors_made_of);
+		appendBinaryStringInfo(floors_made_of, made_of.data, made_of.len);
+		advanced = true;
+	}
+	list_free(put_off);
+	pfree(made_of.data);
 	SpinLockAcquire(&shared->mutex);
+	/* A sweep answered without a query it reached: until that query runs, the database's own position does not pass it. */
+	if (owing_sweep && processed < my_db->processed)
+		my_db->processed = processed;
+	owing_sweep = false;
 	if (processed > my_db->processed)
 	{
 		my_db->processed = processed;
+		advanced = true;
+	}
+	if (processed_free > my_db->processed_free)
+	{
+		my_db->processed_free = processed_free;
 		advanced = true;
 	}
 	wanted = my_db->sync_wanted != InvalidXLogRecPtr;
@@ -6944,6 +7293,9 @@ kyber_worker_main(Datum arg)
 	my_db->requests = InvalidDsaPointer;
 	my_db->sweep = false;
 	my_db->processed = InvalidXLogRecPtr;
+	my_db->processed_free = InvalidXLogRecPtr;
+	my_db->floors_gen = pg_atomic_fetch_add_u64(&shared->next_id, 1);
+	my_db->floors_writing = false;
 	my_db->sync_wanted = InvalidXLogRecPtr;
 	my_db->slot = SLOT_NONE;
 	my_db->failure[0] = '\0';
