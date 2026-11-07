@@ -95,7 +95,7 @@ await using live = await db.watch(listTodos, { owner: "ada" }, {   // a Standard
   onRemoved(e) {},                                                 // { row, oldIndex, key, txids }
   onValue(value) {},                                               // the whole result after each change, never for the first
   onError(e) {},                                                   // the live query failed, after it resolved
-  key: (t) => t.id,                                                // and as, signal
+  key: (t) => t.id,                                                // and as, signal, onWaiting
 });
 await using live2 = await db.watch<Row>("select id, title from todos where owner = $1 order by id", ["ada"], { key: (r) => r.id, onAdded(e) {} });   // plain SQL
 
@@ -125,7 +125,11 @@ A warning the worker sends about a live query, that its reruns take long or that
 
 Live queries run on a database of any encoding. In a `SQL_ASCII` database, whose server sends its bytes as they are, a value that is not UTF-8 ends the live query that reads it, since a client would read another value.
 
-A live query refuses what no commit can report, with the reason: the clock (`now()`, `CURRENT_TIMESTAMP`), `random()`, sequences, system catalogs, unlogged and temporary tables, materialized views, foreign tables.
+A live query runs under the settings a query on this client would have: what the role and database set with `ALTER ROLE … SET` and `ALTER DATABASE … SET`, then this client's `connection` options and the URL's `options`, then `as.settings`. A `SET` run on one connection is not among them, so put it in `connection` or `as.settings`. A client made elsewhere and handed to `Postgres` says only what `as.settings` says.
+
+A live query is one `SELECT`, and refuses what no commit can report, with the reason: the clock (`now()`, `CURRENT_TIMESTAMP`), `random()`, sequences, system catalogs, unlogged and temporary tables, materialized views, foreign tables.
+
+The worker's first slot in a database waits for every transaction running then to end. `onWaiting` hears what it waits for while that lasts, with the blockers it may name; without it, the wait is a process warning.
 
 ### On a standby
 
@@ -147,4 +151,4 @@ KYBER_ORACLE=20 KYBER_TEST_PG=… nub run test                                  
 node bench/bytes.ts                                                                         # what a live query sends (KYBER_BENCH_PG, KYBER_BENCH_WIDTH)
 ```
 
-The live tests skip, saying so, without the extension created in the test database and preloaded on its server.
+The live tests skip, saying so, without the extension created in the test database and preloaded on its server. `KYBER_TEST_BIN` and `KYBER_TEST_PORT` turn on `test/replica.test.ts`, on clusters of its own.

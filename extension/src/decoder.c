@@ -26,10 +26,12 @@
  * row where the table logs whole old rows, satisfies every term of one of the table's ranges; or
  * when the key of the row it updated or deleted is one the scans returned. DDL on a relation a
  * query depends on (a partition attached, a column retyped, a view replaced) reaches it through
- * the relation's cache invalidation, which decoding runs as it replays the DDL's transaction.
+ * the relation's cache invalidation, among the messages the DDL's transaction logged.
  *
  * Nothing registered can make the plugin fail, which would end the stream for every subscription:
  * a malformed read set watches everything, a value of a type the column no longer has is a match.
+ *
+ * What a new slot's snapshot builder misses, the plugin makes up for (kyber_decoder_settle). The builder reads no catalog change while it is in BUILDING_SNAPSHOT, so a catalog commit then is in no historic snapshot it builds in FULL_SNAPSHOT, and it keeps handing out the last one it built until the next catalog commit it decodes, long past the consistent point. Under such a snapshot a table has no column added then, and a file rewritten then belongs to no table: a change to it is an error, but a DELETE with no replica identity, having no tuple, is dropped without a word. So every replay starts with its snapshot's xmin at or past the oldest transaction running once the slot was made: everything older has ended, and is read from the commit log. A snapshot given to a transaction before the consistent point cannot be so mended, since one queued later in its changes takes its place: such a transaction reaches every query, and the caches it filled are emptied.
  */
 #include "postgres.h"
 
@@ -39,6 +41,8 @@
 #include "catalog/pg_collation.h"
 #include "catalog/pg_language.h"
 #include "catalog/pg_proc.h"
+#include "catalog/pg_statistic.h"
+#include "catalog/pg_statistic_ext_data.h"
 #include "catalog/pg_type.h"
 #include "common/hashfn.h"
 #include "fmgr.h"
@@ -57,6 +61,11 @@
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/rel.h"
+#if PG_VERSION_NUM >= 160000
+#include "utils/relfilenumbermap.h"
+#else
+#include "utils/relfilenodemap.h"
+#endif
 #include "utils/snapmgr.h"
 #include "utils/syscache.h"
 #include "utils/typcache.h"
@@ -74,8 +83,6 @@
 /* Recent commits kept, and the tables kept for each before it counts as writing every table. */
 #define RECENT 16384
 #define RECENT_RELS 6
-/* Invalidated relations held before they count as all of them. */
-#define MAX_INVALIDATED 1024
 
 typedef struct DTerm
 {
@@ -135,7 +142,6 @@ typedef struct DSub
 	bool		hit_delta;		/* the worker holds every change of hit_xid that reached it */
 	List	   *watchers;		/* its entries in the index by relation */
 	bool		indexed_all;	/* in the list of read sets that watch everything */
-	bool		in_process;		/* registered by the worker, so its values are in the server's encoding */
 	bool		has_text;		/* text says what it was parsed from, and nothing has changed it since */
 	KyberRowHash text;			/* its read set past the snapshot, keyed as a result's rows are */
 	dlist_node	all_node;
@@ -265,6 +271,8 @@ typedef struct OpenTxn
 	dlist_head	hits;			/* OpenHits */
 	int			nrels;
 	Oid			rels[RECENT_RELS];
+	uint32		invalidations_read;	/* how many of its logged messages a block has read */
+	bool		unsettled;		/* it had its snapshot before the slot's consistent point */
 } OpenTxn;
 
 typedef struct State
@@ -278,7 +286,6 @@ typedef struct State
 	HTAB	   *by_key;			/* Bucket by KeyKey */
 	uint64		stamp;			/* counts the changes, so a read set is checked once per change */
 	uint64		checks;			/* the read sets changes were checked against one by one */
-	bool		replaying;		/* between a transaction's begin and commit callbacks */
 	ReorderBufferTXN *txn;		/* the transaction being replayed */
 	StringInfo	new_key;		/* a change's new row's key, for a read set on the delta path */
 	dlist_head	all;			/* read sets that watch everything */
@@ -292,20 +299,18 @@ typedef struct State
 	Recent	   *recent;
 	int			recent_next;
 	int			recent_count;
-	/* relations whose cache was invalidated since the last commit */
-	List	   *invalidated;
-	bool		invalidated_all;
 	/* streamed transactions still open; between stream_start and stream_stop, `streaming` and its entry */
 	HTAB	   *open;			/* OpenTxn by xid */
 	HTAB	   *open_hits;		/* OpenHits by xid */
 	bool		streaming;
 	OpenTxn    *stream_txn;
 	OpenHits   *stream_hits;	/* the list of st->xid, once it has one */
+	/* see kyber_decoder_settle */
+	TransactionId settled_xmin;
+	XLogRecPtr	settled_lsn;
+	bool		unsettled;		/* the transaction being replayed had its snapshot before settled_lsn */
 } State;
 
-/* The plugin's state in this process, for the relcache callback, which takes no argument of it. */
-static State *current = NULL;
-static bool callback_registered = false;
 
 /*
  * A value's binary form, as its type's send function writes it, for the types whose equal values
@@ -413,13 +418,13 @@ binary_size(Oid type)
  * Whether equality on a column is equality of its bytes, so that a value equal to the term's has the
  * term's hash. It must never say so of a value equal with other bytes: that would be a missed change.
  * The fixed-size types above are. `text` and `varchar` are under a deterministic collation, whose
- * equality compares bytes, and whose values are in the server's encoding only where the worker
- * captured them; a nondeterministic one makes 'a' equal 'A'. `bytea` is. Not `bpchar`, which ignores
+ * equality compares bytes, and whose values are in the server's encoding;
+ * a nondeterministic one makes 'a' equal 'A'. `bytea` is. Not `bpchar`, which ignores
  * trailing spaces, `numeric` (1.0 = 1.00), `interval`, floats, `citext`, a domain or any other type,
  * which stay on the scan list and are compared by their own operators.
  */
 static bool
-bytes_decide(DSub *sub, DTerm *t)
+bytes_decide(DTerm *t)
 {
 	switch (t->coltype)
 	{
@@ -429,7 +434,7 @@ bytes_decide(DSub *sub, DTerm *t)
 				HeapTuple	tp;
 				bool		deterministic;
 
-				if (!sub->in_process || t->type != TEXTOID || t->fn != F_TEXTEQ)
+				if (t->type != TEXTOID || t->fn != F_TEXTEQ)
 					return false;
 				tp = SearchSysCache1(COLLOID, ObjectIdGetDatum(t->coll));
 				if (!HeapTupleIsValid(tp))
@@ -453,7 +458,7 @@ index_term(DSub *sub, DTerm *t, uint64 *hash)
 	char	   *bytes;
 	Size		len;
 
-	if (t->kind != 'v' || !bytes_decide(sub, t))
+	if (t->kind != 'v' || !bytes_decide(t))
 		return false;
 	if (size > 0 && hexlen != (size_t) size * 2)
 		return false;
@@ -1204,7 +1209,6 @@ kyber_decoder_set(LogicalDecodingContext *ctx, int64 id, const char *readset, Si
 		sub->id = id;
 		sub->cxt = cxt;
 		sub->hit_xid = InvalidTransactionId;
-		sub->in_process = true;
 		if (!good || parse_readset(sub, p, end))
 			sub->all = true;
 		else
@@ -1252,17 +1256,24 @@ kyber_decoder_drop(LogicalDecodingContext *ctx, int64 id)
 }
 
 /*
- * Puts a read set just registered on the delta path, when it is what the plan said: one table, and
- * no other relation. From here on every change that reaches it goes to kyber_delta_note.
+ * Puts a read set just registered on the delta path, when it is what the plan said: one table, no
+ * other relation, and a row's key made of the same columns in the same order as the plan's, so that
+ * a key one makes is a key the other holds. From here on every change that reaches it goes to
+ * kyber_delta_note.
  */
 bool
-kyber_decoder_delta(LogicalDecodingContext *ctx, int64 id, Oid relid)
+kyber_decoder_delta(LogicalDecodingContext *ctx, int64 id, Oid relid, int nkeys, const AttrNumber *keyatts, const Oid *keytypes)
 {
 	State	   *st = ctx->output_plugin_private;
 	SubEntry   *e = hash_search(st->subs, &id, HASH_FIND, NULL);
+	DRel	   *rel;
 	ListCell   *lc;
 
 	if (e == NULL || e->sub->all || list_length(e->sub->rels) != 1 || ((DRel *) linitial(e->sub->rels))->relid != relid)
+		return false;
+	rel = linitial(e->sub->rels);
+	if (rel->mode == 'K' &&
+		(rel->nkeyatts != nkeys || memcmp(rel->keyatts, keyatts, sizeof(AttrNumber) * nkeys) != 0 || memcmp(rel->keytypes, keytypes, sizeof(Oid) * nkeys) != 0))
 		return false;
 	foreach(lc, e->sub->depends)
 		if (lfirst_oid(lc) != relid)
@@ -1416,7 +1427,9 @@ callable_term(DTerm *t, Oid value_type)
 	return ok;
 }
 
-/* A term's value, read at first use, inside a replayed transaction, where the catalog can be read. */
+/*
+ * A term's value, read at first use, inside a replayed transaction, where the catalog can be read. It is ready only at the end: a catalog read fails if a streamed transaction has rolled back, and Postgres takes that failure for the rollback and goes on, so the next change comes back here.
+ */
 static void
 prepare_term(DTerm *t, MemoryContext cxt)
 {
@@ -1427,9 +1440,9 @@ prepare_term(DTerm *t, MemoryContext cxt)
 	StringInfoData buf;
 	size_t		len = strlen(t->hex) / 2;
 
-	t->ready = true;
 	if (t->kind == 'n' || t->kind == 'm')
 	{
+		t->ready = true;
 		MemoryContextSwitchTo(old);
 		return;
 	}
@@ -1438,6 +1451,7 @@ prepare_term(DTerm *t, MemoryContext cxt)
 		!callable_term(t, t->kind == 'a' ? get_element_type(type) : type))
 	{
 		t->unusable = true;
+		t->ready = true;
 		MemoryContextSwitchTo(old);
 		return;
 	}
@@ -1458,6 +1472,7 @@ prepare_term(DTerm *t, MemoryContext cxt)
 		get_typlenbyvalalign(elem, &elen, &byval, &align);
 		deconstruct_array(DatumGetArrayTypeP(t->value), elem, elen, byval, align, &t->elems, &t->elemnulls, &t->nelems);
 	}
+	t->ready = true;
 	MemoryContextSwitchTo(old);
 }
 
@@ -1695,88 +1710,109 @@ note_written(State *st, Oid relid)
 		st->rels[st->nrels++] = relid;
 }
 
-/* The subscriptions that depend on relations whose cache was invalidated are reached. */
+/* Every query, for a transaction whose changes the plugin cannot have been shown truly. */
 static void
-apply_invalidations(State *st)
+reach_everything(State *st)
 {
-	ListCell   *lc;
+	HASH_SEQ_STATUS seq;
+	SubEntry   *e;
 
-	if (st->invalidated_all)
-	{
-		HASH_SEQ_STATUS seq;
-		SubEntry   *e;
-
-		if (st->streaming)
-			st->nrels = -1;
-		hash_seq_init(&seq, st->subs);
-		while ((e = hash_seq_search(&seq)) != NULL)
-			hit(st, e->sub);
-	}
-	else
-		foreach(lc, st->invalidated)
-		{
-			Oid			relid = lfirst_oid(lc);
-			ByRel	   *br = hash_search(st->byrel, &relid, HASH_FIND, NULL);
-			dlist_iter	iter;
-
-			/* A read set registered before the commit of a transaction still open has to hear of its DDL too. */
-			if (st->streaming)
-				note_written(st, relid);
-			if (br == NULL)
-				continue;
-			dlist_foreach(iter, &br->watchers)
-				hit(st, dlist_container(Watcher, node, iter.cur)->sub);
-		}
-	list_free(st->invalidated);
-	st->invalidated = NIL;
-	st->invalidated_all = false;
+	st->nrels = -1;
+	hash_seq_init(&seq, st->subs);
+	while ((e = hash_seq_search(&seq)) != NULL)
+		hit(st, e->sub);
 }
 
-static void
-relcache_callback(Datum arg, Oid relid)
+static int
+compare_oids(const void *a, const void *b)
 {
-	MemoryContext old;
+	Oid			x = *(const Oid *) a;
+	Oid			y = *(const Oid *) b;
 
-	/*
-	 * Only the invalidations a transaction's replay executes, under its historic snapshot: its
-	 * DDL, logged command by command. Decoding runs them again after the commit callback, and runs
-	 * others there (a statistics update's, which changes no result), and the ones this process
-	 * accepts from other sessions say nothing about the WAL; counted, they would reach the queries
-	 * at whatever transaction came next.
-	 */
-	if (current == NULL || !HistoricSnapshotActive() || !current->replaying)
-		return;
-	if (!OidIsValid(relid) || list_length(current->invalidated) >= MAX_INVALIDATED)
+	return x < y ? -1 : x > y;
+}
+
+/* The TOAST tables of the catalogs ANALYZE writes, whose OIDs are fixed and have no name in the headers. */
+#define PG_STATISTIC_TOAST 2840
+#define PG_STATISTIC_EXT_DATA_TOAST 3430
+
+/*
+ * Whether every catalog row this transaction wrote is a statistics row, or it wrote none. ANALYZE's transaction is one: pg_statistic, and relpages and reltuples written in place into pg_class, which logs no version of the row but logs the relation's message all the same, for decoding's caches. No result reads a statistic, since a live query is refused the catalogs and the functions that would show one: it changes what a plan costs, and a run's read set speaks for that run whichever plan ran. All DDL writes some other catalog's row, and logs that row's command ids here, under the top-level transaction whichever subtransaction wrote it.
+ */
+static bool
+wrote_only_statistics(ReorderBufferTXN *txn)
+{
+	dlist_iter	iter;
+
+	dlist_foreach(iter, &txn->tuplecids)
 	{
-		current->invalidated_all = true;
-		return;
+		ReorderBufferChange *change = dlist_container(ReorderBufferChange, node, iter.cur);
+		Oid			relid;
+
+#if PG_VERSION_NUM >= 160000
+		relid = RelidByRelfilenumber(change->data.tuplecid.locator.spcOid, change->data.tuplecid.locator.relNumber);
+#else
+		relid = RelidByRelfilenode(change->data.tuplecid.node.spcNode, change->data.tuplecid.node.relNode);
+#endif
+		if (relid != StatisticRelationId && relid != StatisticExtDataRelationId && relid != PG_STATISTIC_TOAST && relid != PG_STATISTIC_EXT_DATA_TOAST)
+			return false;
 	}
-	old = MemoryContextSwitchTo(current->cxt);
-	current->invalidated = list_append_unique_oid(current->invalidated, relid);
-	MemoryContextSwitchTo(old);
+	return true;
 }
 
 /*
- * The plugin's state goes with its memory: decoding through SQL that ends in an error frees the
- * context without the shutdown callback, and the relcache callback outlives it, in the same session.
+ * The subscriptions that depend on a relation this transaction's DDL invalidated are reached, by the messages the transaction logged, from `from` on, all of them in its own record of them. Never by the messages this process executes: decoding runs every transaction's there, at any time, and other sessions' come in through the queue. None of those says anything of this commit.
  */
 static void
-forget_current(void *arg)
+reach_invalidated(State *st, ReorderBufferTXN *txn, uint32 from)
 {
-	if (current == arg)
-		current = NULL;
+	Oid		   *relids;
+	int			n = 0;
+	int			i;
+	uint32		m;
+
+	if (txn->ninvalidations <= from)
+		return;
+	relids = palloc(sizeof(Oid) * (txn->ninvalidations - from));
+	for (m = from; m < txn->ninvalidations; m++)
+	{
+		SharedInvalidationMessage *msg = &txn->invalidations[m];
+
+		if (msg->id == SHAREDINVALRELCACHE_ID)
+			relids[n++] = msg->rc.relId;
+	}
+	if (n > 1)
+		qsort(relids, n, sizeof(Oid), compare_oids);
+	for (i = 0; i < n; i++)
+	{
+		ByRel	   *br;
+		dlist_iter	iter;
+
+		if (i > 0 && relids[i] == relids[i - 1])
+			continue;
+		/* A message for every relation (a publication FOR ALL TABLES). */
+		if (!OidIsValid(relids[i]))
+		{
+			reach_everything(st);
+			break;
+		}
+		/* A read set registered while this commit is not visible to its snapshot has to hear of its DDL too. */
+		note_written(st, relids[i]);
+		br = hash_search(st->byrel, &relids[i], HASH_FIND, NULL);
+		if (br == NULL)
+			continue;
+		dlist_foreach(iter, &br->watchers)
+			hit(st, dlist_container(Watcher, node, iter.cur)->sub);
+	}
+	pfree(relids);
 }
 
 static void
 kyber_startup(LogicalDecodingContext *ctx, OutputPluginOptions *opt, bool is_init)
 {
 	State	   *st = palloc0(sizeof(State));
-	MemoryContextCallback *gone = MemoryContextAllocZero(ctx->context, sizeof(MemoryContextCallback));
 	HASHCTL		ctl;
 
-	gone->func = forget_current;
-	gone->arg = st;
-	MemoryContextRegisterResetCallback(ctx->context, gone);
 	st->cxt = AllocSetContextCreate(ctx->context, "kyber registry", ALLOCSET_DEFAULT_SIZES);
 	st->change_cxt = AllocSetContextCreate(ctx->context, "kyber change", ALLOCSET_DEFAULT_SIZES);
 	st->txn_cxt = AllocSetContextCreate(ctx->context, "kyber transaction", ALLOCSET_SMALL_SIZES);
@@ -1805,19 +1841,19 @@ kyber_startup(LogicalDecodingContext *ctx, OutputPluginOptions *opt, bool is_ini
 	ctx->output_plugin_private = st;
 	opt->output_type = OUTPUT_PLUGIN_TEXTUAL_OUTPUT;
 	opt->receive_rewrites = false;
-	current = st;
-	if (!callback_registered)
-	{
-		CacheRegisterRelcacheCallback(relcache_callback, (Datum) 0);
-		callback_registered = true;
-	}
 }
 
-static void
-kyber_shutdown(LogicalDecodingContext *ctx)
+/*
+ * The first thing a replay does, before it reads the catalog: see the top of this file. It returns whether the transaction has had its snapshot since before the consistent point.
+ */
+static bool
+settle_snapshot(State *st, ReorderBufferTXN *txn)
 {
-	if (current == ctx->output_plugin_private)
-		current = NULL;
+	Snapshot	historic = GetCatalogSnapshot(InvalidOid);
+
+	if (TransactionIdIsValid(st->settled_xmin) && TransactionIdPrecedes(historic->xmin, st->settled_xmin))
+		historic->xmin = st->settled_xmin;
+	return txn->base_snapshot_lsn < st->settled_lsn;
 }
 
 static void
@@ -1830,7 +1866,7 @@ kyber_begin(LogicalDecodingContext *ctx, ReorderBufferTXN *txn)
 	st->xid = txn->xid;
 	st->txn = txn;
 	st->nrels = 0;
-	st->replaying = true;
+	st->unsettled = settle_snapshot(st, txn);
 }
 
 /*
@@ -2126,10 +2162,14 @@ kyber_commit(LogicalDecodingContext *ctx, ReorderBufferTXN *txn, XLogRecPtr comm
 	ListCell   *lc;
 	bool		first = true;
 
-	/* DDL replayed in this transaction reaches the queries that depend on it. */
-	if (st->invalidated != NIL || st->invalidated_all)
-		apply_invalidations(st);
-	st->replaying = false;
+	/* This transaction's DDL reaches the queries that depend on it. A stream never takes this short cut: an ANALYZE is never so large. */
+	if (txn->ninvalidations > 0 && !wrote_only_statistics(txn))
+		reach_invalidated(st, txn, 0);
+	if (st->unsettled)
+	{
+		reach_everything(st);
+		kyber_empty_caches_in_replay();
+	}
 	note_commit(st, txn->xid, txn->end_lsn);
 	if (st->hits == NIL)
 		return;
@@ -2206,9 +2246,12 @@ kyber_stream_start(LogicalDecodingContext *ctx, ReorderBufferTXN *txn)
 	{
 		dlist_init(&t->hits);
 		t->nrels = 0;
+		t->invalidations_read = 0;
+		t->unsettled = false;
 	}
+	if (settle_snapshot(st, txn))
+		t->unsettled = true;
 	st->streaming = true;
-	st->replaying = true;
 	st->stream_txn = t;
 	st->stream_hits = NULL;
 	st->xid = txn->xid;
@@ -2226,14 +2269,19 @@ kyber_stream_stop(LogicalDecodingContext *ctx, ReorderBufferTXN *txn)
 	/* DDL streamed in this block counts in the transaction; a subtransaction's rollback may leave it reaching a query it no longer changes, which costs a rerun. */
 	st->xid = t->xid;
 	st->stream_hits = NULL;
-	if (st->invalidated != NIL || st->invalidated_all)
-		apply_invalidations(st);
+	reach_invalidated(st, txn, t->invalidations_read);
+	t->invalidations_read = txn->ninvalidations;
+	if (t->unsettled)
+	{
+		/* Whoever registers next hears of it too, and what is reached counts at its commit, as for any change it streamed. */
+		reach_everything(st);
+		kyber_empty_caches_in_replay();
+	}
 	t->nrels = st->nrels;
 	memcpy(t->rels, st->rels, sizeof(t->rels));
 	dlist_foreach(iter, &t->hits)
 		open_hits_compact(dlist_container(OpenHits, node, iter.cur));
 	st->streaming = false;
-	st->replaying = false;
 	st->stream_txn = NULL;
 }
 
@@ -2332,6 +2380,18 @@ kyber_stream_commit(LogicalDecodingContext *ctx, ReorderBufferTXN *txn, XLogRecP
 	open_forget(st, t);
 }
 
+/*
+ * From here on, a replay's catalog reads see every transaction older than `xmin` by the commit log, and a transaction with a snapshot from before `lsn` counts as one the plugin cannot read truly. The worker calls this once, with the slot just made.
+ */
+void
+kyber_decoder_settle(LogicalDecodingContext *ctx, TransactionId xmin, XLogRecPtr lsn)
+{
+	State	   *st = ctx->output_plugin_private;
+
+	st->settled_xmin = xmin;
+	st->settled_lsn = lsn;
+}
+
 void		_PG_output_plugin_init(OutputPluginCallbacks *cb);
 
 void
@@ -2342,7 +2402,6 @@ _PG_output_plugin_init(OutputPluginCallbacks *cb)
 	cb->change_cb = kyber_change;
 	cb->truncate_cb = kyber_truncate;
 	cb->commit_cb = kyber_commit;
-	cb->shutdown_cb = kyber_shutdown;
 	/* Registering these is what streams a transaction past logical_decoding_work_mem, in any process that decodes. */
 	cb->stream_start_cb = kyber_stream_start;
 	cb->stream_stop_cb = kyber_stream_stop;

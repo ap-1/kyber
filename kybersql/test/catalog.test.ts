@@ -112,7 +112,7 @@ describe("catalog changes under a live query", { skip }, () => {
   };
   before(async () => {
     await drop();
-    await admin.query(`create database ${name}`);
+    await admin.query(`create database ${name} template template0`);
     for (const r of roles) await admin.query(`create role ${r} login`);
     await sql.query("create extension kyber");
     version = (await sql.query<{ v: number }>("select current_setting('server_version_num')::int4 as v"))[0]!.v;

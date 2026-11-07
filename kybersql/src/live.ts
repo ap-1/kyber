@@ -157,7 +157,7 @@ export interface SyncOptions {
 
 const SYNC_TIMEOUT_MS = 10_000;
 /** How often, and for how long, a client asks the primary to log what a slot on a standby waits for. */
-const NUDGE_EVERY_MS = 200;
+const NUDGE_EVERY_MS = 500;
 const NUDGE_MS = 60_000;
 /** A statement that failed through no fault of its own: a connection lost, a server restarting, a recovery conflict. */
 const transient = (e: unknown): boolean => {
@@ -225,7 +225,7 @@ export interface LiveQuery<T> extends AsyncIterable<LiveEvent<T>>, AsyncDisposab
    * worker's (a delivery missed or seen twice, or a digest that differs) and was made again.
    */
   readonly repairCount: number;
-  /** The changes, as they are delivered after the iteration starts. Ending a loop ends only that loop. */
+  /** The changes, as they are delivered after the iteration starts; begun as soon as `watch()` resolves, every change since `initialData`. Ending a loop ends only that loop. */
   [Symbol.asyncIterator](): AsyncIterator<LiveEvent<T>>;
   /** One batch per delivery of changes, with the txids it covers. */
   batches(): AsyncIterable<LiveBatch<T>>;
@@ -798,8 +798,12 @@ interface Held {
  */
 export const faults: {
   body?: ((sub: number, body: Record<string, unknown>) => Record<string, unknown> | null) | undefined;
+  /** Called each time this client asks a primary to log what a standby's new slot waits for. */
+  nudged?: (() => void) | undefined;
   /** Awaited before the listener's each kyber.next: a client that stops reading. */
   listen?: (() => Promise<void>) | undefined;
+  /** Called with the channel of each subscription this client makes. */
+  channel?: ((channel: string) => void) | undefined;
 } = {};
 
 /**
@@ -834,6 +838,8 @@ class Server {
   #makingUntil: number | undefined;
   /** Whether the worker of this epoch has answered: from then on its slot is ready. */
   #heard = false;
+  /** The lost lease this client last heard of. */
+  #told = 0;
 
   constructor(
     link: Link,
@@ -867,7 +873,11 @@ class Server {
       const rows = r.rows as [string, string, string][];
       await this.#apply(rows, h);
       const last = rows[rows.length - 1];
-      return last !== undefined && last[1] === "-1" && parseLsn((JSON.parse(last[2]) as { processed: string }).processed) >= target;
+      if (last === undefined || last[1] !== "-1") return false;
+      const { processed, told } = JSON.parse(last[2]) as { processed: string; told: number };
+      // Another of this client's reads was told its subscriptions were dropped, and that reply has not come, or was lost: the position says nothing of a result this client no longer has.
+      if (this.#expired(told)) return false;
+      return parseLsn(processed) >= target;
     } catch (e) {
       // Recovery cancelled the wait, or the server restarted: the caller looks again, within its own deadline.
       if (!retriable(e)) throw e;
@@ -940,7 +950,8 @@ class Server {
   /**
    * A worker starting on a standby makes a logical slot, which is ready at the next record of the
    * primary's running transactions, and a quiet primary logs none. A standby cannot ask, so this
-   * client does, on its connection to the primary, until the worker first answers.
+   * client does, on its connection to the primary, while the standby says its worker waits for its
+   * slot, and until the worker first answers.
    */
   async #nudgePrimary(): Promise<void> {
     if (!this.#nudge || this.#nudging) return;
@@ -948,17 +959,25 @@ class Server {
     const deadline = Date.now() + NUDGE_MS;
     while (!this.#heard && !this.#stopped && Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, NUDGE_EVERY_MS).unref());
-      if (!this.#heard) await this.#nudge().catch(() => {});
+      if (this.#heard) break;
+      const waiting = await execute(this.#link.sql, "select kyber.server()", [], true).then(
+        (r) => (JSON.parse(r.rows[0]![0] ?? "{}") as { waiting?: unknown }).waiting !== undefined,
+        () => false,
+      );
+      if (!waiting) continue;
+      faults.nudged?.();
+      await this.#nudge().catch(() => {});
     }
     this.#nudging = false;
   }
 
   async #subscribe(sub: Subscription<any>): Promise<void> {
     this.#stopped = false;
+    faults.channel?.(this.channel);
     void this.#nudgePrimary();
     try {
-      // The worker reads timestamps in this client's zone, so their text is what a query here returns.
-      const settings = ["TimeZone", this.#link.sql.parameters.TimeZone ?? "UTC", ...Object.entries(sub.options.as?.settings ?? {}).flat()];
+      // The worker runs under a session's settings: this client's, and its zone, as the server reports it, so that their text is what a query here returns; an identity's, from db.as(), over them.
+      const settings = Object.entries({ TimeZone: this.#link.sql.parameters.TimeZone ?? "UTC", ...this.#link.session?.(), ...sub.options.as?.settings }).flat();
       const r = await execute(this.#link.sql, "select id::text, epoch::text from kyber.subscribe($1, $2, $3::text[], $4::text[], $5::regrole)", [
         this.channel,
         sub.statement.text,
@@ -973,6 +992,8 @@ class Server {
         return this.subscribe(sub);
       }
       this.#adopt(epoch);
+      // Asked before this reply, a client that had heard the last worker did not look: this may be a new one, making a slot.
+      void this.#nudgePrimary();
       this.#byId.set(id, sub);
       this.#ids.set(sub, id);
       // Closed while it was being made: nothing else would end it.
@@ -980,7 +1001,9 @@ class Server {
       this.#listening ??= this.#listen();
     } catch (e) {
       // The server restarted, or on a standby recovery cancelled the statement, and it can simply be made again: a live query it has served goes on waiting, as its listener does; a new one on a standby waits a while for it.
-      if (transient(e) && !sub.closed && (sub.resync || (this.#nudge && Date.now() < (this.#makingUntil ??= Date.now() + NUDGE_MS)))) {
+      // No room for its request yet is the same: a worker reads those waiting with each pass.
+      const noRoom = (e as { code?: string }).code === "53200";
+      if ((transient(e) || noRoom) && !sub.closed && ((sub.resync && !noRoom) || ((this.#nudge || noRoom) && Date.now() < (this.#makingUntil ??= Date.now() + NUDGE_MS)))) {
         await new Promise((r) => setTimeout(r, 200).unref());
         return this.#subscribe(sub);
       }
@@ -997,6 +1020,7 @@ class Server {
     if (epoch === this.#epoch) return;
     const again = this.#epoch !== "0" ? [...this.#ids.keys()] : [];
     this.#epoch = epoch;
+    this.#told = 0;
     this.#heard = false;
     this.#after = "0";
     this.#byId.clear();
@@ -1007,6 +1031,14 @@ class Server {
     }
   }
 
+  /** Whether this says of a lost lease this client had not heard of: it then makes its subscriptions again, once for each. */
+  #expired(told: number): boolean {
+    if (told <= this.#told) return false;
+    this.#told = told;
+    void this.#renew();
+    return true;
+  }
+
   /**
    * This client's channel had lost its lease: it was silent for longer than a lease lasts (a
    * process paused, a starved event loop) or fell behind by more than a channel may hold, and the
@@ -1015,6 +1047,8 @@ class Server {
    * that was lost, so those are waited for first, and made again with the rest.
    */
   async #renew(): Promise<void> {
+    // At once, for a sync() that reads this as it returns.
+    for (const sub of this.#ids.keys()) sub.resync = true;
     await Promise.allSettled([...this.#making]);
     const held = [...this.#ids];
     this.#byId.clear();
@@ -1068,7 +1102,7 @@ class Server {
     if (BigInt(seq) > BigInt(this.#after)) this.#after = seq;
     if (id === "0") {
       if (body.expired === true) {
-        void this.#renew();
+        this.#expired(body.told as number);
         return;
       }
       if (body.waiting) return this.#waiting(body.waiting as LiveWait);

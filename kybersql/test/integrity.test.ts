@@ -68,18 +68,12 @@ describe("the change stream", { skip }, () => {
     const channel = String(1_000_000 + Math.floor(Math.random() * 1_000_000));
     const [{ id, epoch }] = (await sql.query<{ id: string; epoch: string }>("select id::text, epoch::text from kyber.subscribe($1, 'select v from integ_dup order by pos, id')", [channel])) as [{ id: string; epoch: string }];
     let after = "0";
-    const bodies: { rows?: string[][]; edits?: unknown[]; digest?: string }[] = [];
-    // The next body with something in it: a rerun that changed nothing is an empty edit, which a commit elsewhere can cause (DDL that invalidates every relation).
     const next = async () => {
       for (let i = 0; i < 50; i++) {
-        const body = bodies.shift();
-        if (body) {
-          if (body.edits?.length === 0) continue;
-          return body;
-        }
         const rows = await sql.query<{ seq: string; sub: string; body: string }>("select seq::text, sub::text, body from kyber.next($1, $2, 200, $3)", [channel, after, epoch]);
-        for (const r of rows) if (r.sub === id) bodies.push(JSON.parse(r.body));
+        const mine = rows.find((r) => r.sub === id);
         if (rows.length) after = rows.at(-1)!.seq;
+        if (mine) return JSON.parse(mine.body) as { rows?: string[][]; edits?: unknown[]; digest?: string };
       }
       throw new Error("no body arrived");
     };
@@ -133,8 +127,7 @@ describe("the change stream", { skip }, () => {
     await live.sync();
     const batches = reader.drain();
     assert.equal(live.repairCount, 1);
-    // An empty delivery can find the gap before the second write does, so the repair is not always the last batch.
-    assert.ok(batches.some((b) => b.resynced), "the batch after the repair is marked resynced");
+    assert.ok(batches.at(-1)!.resynced, "the batch after the repair is marked resynced");
     assert.deepEqual(
       batches.flatMap((b) => b.events.map((e) => [e.kind, (e as { row: { id: number } }).row.id])),
       [["added", 1], ["added", 2]],

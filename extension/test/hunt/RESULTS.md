@@ -1,67 +1,112 @@
 # Results of the last full hunt
 
-Run 2026-11-04 on the `crash-hunt` branch (`next` at a1119f2 plus the fixes below), macOS on arm64 and Linux in a container, on a machine shared with other builds: load averages of 40 to 290 on ten cores, so timings say little. How to run it again is in [README.md](./README.md). This branch does not hold the work of the branches landing beside it (shared-memory delivery, rerun limits, memory budgets, slots and streaming, the fast path, query families). The hunt must run again over those, since most of the code that had findings is rewritten there.
+Run 2026-11-05 and 2026-11-06 on the `hunt-2` branch (`next` at 4bd02ea, with the query families, the delta path, shared-memory delivery, the kept slot and the limits all merged, plus the fixes below), on macOS on arm64, on a machine shared with other builds: load averages of 40 to 410 on ten cores, so timings say little. How to run it again is in [README.md](./README.md).
 
 ## What it found
 
-Ordered by how bad. "Next" is `next` at a1119f2. Every crash below ends every session on the server.
+Ordered by how bad. Every crash below ends every session on the server. Each has a regression test that fails without its fix.
 
 | # | Severity | Who can do it | What | Status |
 | --- | --- | --- | --- | --- |
-| 1 | Server crash | Any role that can log in, with no rights on anything, whenever a worker runs | `pg_logical_emit_message` is open to `PUBLIC`, and the plugin believed the message's role, slot and lengths: a forged length overflowed a pointer in `read_value` | Fixed: messages are signed, lengths checked |
-| 2 | Server crash | Any subscriber | `c = any('{}'::text[])`, or a NULL array, on a hash or other index that cannot search arrays: `datumCopy` of a null pointer. Also an ordinary session inside a capture | Fixed |
-| 3 | Server crash | Anyone running DDL under live queries, by timing | A rerun rebuilds a table's descriptor in the present, and decoding then reads a row from before an `ALTER TYPE` with it. The fuzzer found this; `hostile.ts` reproduces it every time | Fix on the slots branch; **still crashes on this branch** |
-| 4 | Superuser's code by any role | A role with `CREATE` on a schema | `kyber.next` ran SPI as the bootstrap superuser with the caller's `search_path`: an operator in the caller's schema ran as superuser. Verified: the role came out `rolsuper` | Gone with SPI on the shared-memory branch; **still open on this branch** |
-| 5 | Superuser's code by any role | A role that can create a domain and an index | Reading a domain value while decoding ran its check as the worker's superuser role | Fixed |
-| 6 | Server crash, or any function run | A role with `REPLICATION`, through `kyber.watch` | A read set could name any function: one of the wrong types read an int as a pointer | Fixed |
-| 7 | Bad read | A session that decodes through SQL | An error in decoding left the plugin's state pointer dangling, read at the next plugin's invalidations (heap use after free under AddressSanitizer) | Fixed |
-| 8 | Wrong result | Past about 120 transactions in progress | A read set's snapshot line was cut at 1,024 bytes, so a commit it did not show counted as shown | Fixed |
-| 9 | Wrong result | Any subscriber | A function replaced under a live query, with no table written, did not rerun it. The fuzzer found this | Fixed |
-| 10 | Wrong result | Any subscriber | `lo_get()`, `pg_relation_size()`, `pg_stat_*` read through no plan: the query stayed on its first result, unrefused | Fixed: refused |
-| 11 | Wrong result | Any subscriber | `kyber.capture_begin()` inside a live query restarted its own capture, so it watched nothing, past every refusal | Fixed: refused |
-| 12 | Privilege | A role granted another `WITH SET FALSE` | `kyber.subscribe` checked membership, not `SET`: it read what that role can read (16 and later) | For the shared-memory branch; **open here** |
-| 13 | Assertion | A superuser | `as_role` of 0 trips an assertion in the worker. On a production build it does not crash | For the shared-memory branch; **open here** |
-| 14 | Memory | Any subscriber | A capture's memory grew with every row returned, 32 bytes each, however few its keys: a nested loop returning one row a hundred million times takes gigabytes, and an out-of-memory kill ends every session | Fixed |
-| 15 | Wedged | Any subscriber | A chain of thousands of CTEs plans for minutes with no interrupt check, ignoring SIGTERM and timeouts, and holds every live query in the database | Limited on the rerun-limits branch; **open here** |
-| 16 | Lost subscribers | Any subscriber | A result over a gigabyte ends the worker, and every subscriber in the database loses it, and a client that resubscribes would end it again | Capped on the memory-budget branch; **open here**, in `--big` |
-| 17 | Wedged | A database with connections off for a moment | A worker refused its connection left the slot marked as starting: no live query in that database until the server restarted | Fixed |
-| 18 | Error | At a worker's restart | A new worker can start before the old one's temporary slot is gone: `replication slot already exists`, and subscribers get `kyber's worker did not start` | Sent to the slots branch; **open here** |
-| 19 | Hang | A subscribe on a hot standby | Waits forever for a worker that never starts | Fixed on the shared-memory branch; **open here** |
-| 20 | Undefined behavior | Every rerun on a snapshot with no transactions in progress | `memcpy` from a null array. Harmless on these compilers | Fixed |
+| 1 | Server crash, on production builds of Postgres 14 to 18 | Any session that can write a table with a live query on it, with a transaction past `logical_decoding_work_mem` (64 MB by default) that rolls back while the worker is behind | A term of a read set was marked ready before its catalog reads. A streamed transaction that has rolled back fails a catalog read, Postgres takes that failure for the rollback and goes on, and the next change to reach the term called a null function pointer. From 18, Postgres drops a transaction it already knows rolled back, so there it takes a rollback during the stream. The fuzzer found it once it streamed every transaction; `slot.test.ts` reproduces it on a build without sanitizers | Fixed |
+| 2 | Server crash on a build with assertions; on a production build, the worker ends | A subscriber, or on a production build one with `REPLICATION` | `pg_replication_slot_advance`, `pg_logical_slot_*` and the rest take a slot, and the worker holds one: Postgres asserts it holds none, some before it looks at who is calling | Fixed: refused where it is planned. A call reached only through an aggregate's final function still crashes a build with assertions; on a production build its worker ends, and the next refuses the query |
+| 3 | Wrong result | Any subscriber, Postgres 18 and later | A virtual generated column on the delta path: a change holds NULL for it, and the digest agreed | Fixed: not on the path |
+| 4 | Wrong result | A client of the driver | A reply can hold a first result and the edits after it, which were applied before the caller of `watch()` could run: a reader begun at once did not rebuild the result. The fuzzer found it on a standby | Fixed |
+| 5 | Every live query on a standby lost for good | Timing, under vacuums on the primary | A recovery conflict while the worker made its slot told every client it could not start. Seen first as a flaky driver test | Fixed: they subscribe again |
+| 6 | Isolation | Any role that can log in, with no rights | `kyber.next` naming about 4,200 channels in a loop filled the table all roles and databases share, which took the longest silent, and ended every other client on the server | Fixed: a role pushes out its own, and another's only down to an equal share |
+| 7 | Isolation | Any role that can log in | One statement the size of `kyber.delivery_memory` passed to `kyber.subscribe` evicted channels until it fit | Fixed: it takes what is free |
+| 8 | Wedged | Any subscriber | Working out one change on the delta path ran outside `kyber.rerun_timeout`: one expensive target held the worker 68 s, with every query in the database behind it | Fixed |
+| 9 | Limit not held | Any subscriber | `kyber.max_result_bytes` counted only runs, so changes on the delta path could grow a result past it | Fixed |
+| 10 | Reporting | None | `kyber.server()` went on counting the queries of a worker that had ended by an error | Fixed |
+
+Merged since with the branches beside it. Where they fixed the same thing, theirs stayed and both tests did: #3, #8 and #9 are the delta path's own fixes, which go further (any column not stored, one limit a turn, delivery's limit too), #4 the driver's hold of everything until the handle is out, #5 the slot's test of where the error was raised, and #6 and #7 delivery's fair sharing, under which no request evicts anyone. The slot is temporary since this run, so a slot kept across a shutdown, and what it did to `pg_upgrade`, are gone. The numbers below are this branch's own run; [Again on the merged tree](#again-on-the-merged-tree) says what ran again after.
 
 ## What ran
 
-| Part | Postgres 18.6 on macOS | Postgres 14.24 on macOS | Postgres 18.6 on Linux | Postgres 18.6 on Linux, JIT on every statement, no sanitizer |
-| --- | --- | --- | --- | --- |
-| Canaries, each kind of bug reported | 5 of 5 | 5 of 5 | 5 of 5 | n/a |
-| pg_regress | 3 of 3 | 3 of 3 | 3 of 3 | 3 of 3 |
-| Driver suite with the oracle | 125 of 125 | 125 of 125 | 125 of 125 | 125 of 125 |
-| Corpus, statements fed through `kyber.subscribe` (files) | 24,316 (320) | 19,359 (296) | 24,316 (320) | 24,316 (320) |
-| Corpus with temporary tables made ordinary | 24,316 | 19,359 | not run | not run |
-| Corpus: assertions, abnormal exits, reports in Kyber | 0, 0, 0 | 0, 0, 0 | 0, 0, 1 (#20, 34 times) | 0, 0, no sanitizer |
-| Hostile cases passing, of 67 | 63 (#3, #12, #13, #15) | 64 (#3, #13, #15) | 63 (#12, #13, #15, and an out-of-memory kill) | 64 (#3, a SIGSEGV on a production build; #12, #15) |
-| Soak: two thousand live queries, eight writers, 10 minutes | 566,897 writes, 0 mismatches, 0 repairs | 722,611 writes, 0 mismatches, 0 repairs | not run | not run |
-| Fuzz, server, with DDL | 30 seeds with #3's fix: 0 failures. Without: crashes at seed 3 | 30 seeds: 0 failures | 8 seeds: stopped by an out-of-memory kill, see below | seed 1 of 8 before the time limit: 3 `sync()` timeouts at 60 s and 1 lost connection, not explained |
-| Fuzz, server, worker terminated at random | 30 seeds with #3's fix: 0 failures | 30 seeds: 1 `sync()` timed out at 60 s (see below) | not run | not run |
-| Fuzz, client, with DDL | 30 seeds with #3's fix: 0 failures | 30 seeds: 0 failures | not run | not run |
+Under AddressSanitizer and UBSan, with assertions, the whole server and the extension, with Postgres's memory contexts reporting each chunk (see [README.md](./README.md)).
 
-On `next` itself, the same hostile suite on Postgres 18.6: 57 of 67 pass; 5 cases crash the server (reports: `read_value` 7 times, SEGV twice, BUS once), 1 trips an assertion, and 4 fail. That run predates the `WITH SET FALSE` check, which would fail too.
+| Part | 18.6 | 14.24 | 17.11 | 16.15 | 19 RC1 |
+| --- | --- | --- | --- | --- | --- |
+| Canaries, each kind of bug reported | 5 of 5 | 5 of 5 | 5 of 5 | 5 of 5 | 5 of 5 |
+| pg_regress | 3 of 3 | 3 of 3 | 3 of 3 | 3 of 3 | 3 of 3 |
+| Driver suite with the oracle, the run alone | 352 of 352 | 351 of 351 | 352 of 352 | 351 of 352 (a) | 350 of 352 (b) |
+| Corpus, and again with temporary tables made ordinary: sanitizer reports in Kyber | 0, 0 | 0, 0 | 0, 0 | 0, 0 | 0, 0 |
+| Hostile cases passing, with `--big`, of 85 | 84 (c) | 84 (c) | 85 | 85 | 85 |
+| Delta oracle: compared with a run, changes on the path, failures | 15,052, 15,077, 0 | 15,021, 15,027, 0 | 15,028, 15,011, 0 | 15,040, 15,032, 0 | 15,052, 15,059, 0 |
+| Soak: two thousand live queries, eight writers | 10 min, 1,048,892 writes | 10 min, 925,312 writes | 5 min, 394,216 writes | 5 min, 490,848 writes | 5 min, 603,731 writes |
+| Soak: mismatches, repairs | 0, 0 | 0, 0 | 0, 0 | 0, 0 | 0, 0 |
+| Fuzz with DDL: seeds, comparisons | 100, 651,474 | 100, 651,444 | 20, 133,224 | 20, 133,956 | 20, 133,374 |
+| Fuzz, worker killed and reruns cancelled: seeds, kills, cancels | 100, 399, 1,572 | 100, 411, 1,644 | 20, 72, 340 | 20, 73, 280 | 20, 75, 340 |
+| Fuzz, every transaction streamed: seeds | 51 with #1's fix; found #1 without it | no such setting | 15 with the fix; found #1 without it | 11 | 11 |
+| Fuzz, server crashed: seeds, crashes | 51, 200 | 51, 200 | 11, 40 | 11, 47 | 11, 41 |
+| Fuzz, every limit tight: seeds | 51 | 51 | 11 | 11 | 11 |
+| Fuzz on standbys, chains and promotions: seeds, promotions | 126, 3 | no such thing before 16 | 26, 3 | 30, 3 | 30, 3 |
+| Fuzz failures, past #1 and the one below | 0 | 0 | 0 | 0 | 0 |
+| Assertions, abnormal exits, reports in Kyber, past #1 | 0, 0, 0 | 0, 0, 0 | 0, 0, 0 | 0, 0, 0 | 0, 0, 0 |
 
-Across the 180 seeds of fuzzing: 448,177 comparisons of a live result with a fresh run, 111,589 writes, 97,672 batches rebuilt, and 1,325 DDL statements.
+(a) A test that weighs the delta path's CPU time against a run's: AddressSanitizer changes the two by different amounts. (b) Two tests that first wait for a worker to hold under 3 MB: a sanitized worker on 19 holds 3.16 MB doing nothing. (c) One case failed on each, on what a slow build does, and each was then made to take it: on 18, `kyber.rerun_timeout` passed by a statement with five thousand parameters; on 14, a subscribe that came between a worker saying it runs and making its slot, where its channel says why.
 
-In the corpus on Postgres 18.6, of 24,316 statements: 16,076 ran and were written under, 5,363 failed as they fail anywhere (most of them meant to, or reading a session's temporary table, which `--untemp` brings to 4,193), 1,870 were refused with a reason, 12 did not finish within 10 seconds under AddressSanitizer and were cancelled. A statement's failure is not a finding; a crash, an assertion or a report is.
+On a build without sanitizers, on Postgres 18, 14 and 17: the same driver suite with the oracle at five rounds, 367 of 369, 356 of 357 and 368 of 369, and the delta path's fault-injection test on 18. Each of the four that failed is a measure of time, under a load average of about 170 (`a storm on one query's rows…`, `a cheap query does not wait…`, `a 64 MiB value arrives whole, in linear time`, `a client told it lagged…`, whose client goes silent near its lease), and each passed three times of three alone.
 
-`mutants.py`: 9 of 9 rules broken on purpose were caught by the fuzzer in 6 seeds, the unbroken control clean. The first version of the grammar caught 5 of 9, which is what the mutants are for: it had no row that moves with its content unchanged, too few array terms, and always a write behind each DDL.
+`mutants.py`: 17 of 17 rules broken on purpose were caught by the fuzzer in 6 seeds, the unbroken control clean. They now include the delta path's window and `WHERE`, and what a family's next member could inherit from the last. Two more were left out: nothing a result shows follows from them, as the file says.
+
+### `debug_discard_caches = 1`
+
+On Postgres 18.6 with assertions and no sanitizers, set for the worker's role and confirmed by reading it through a live query. Ten and a half hours under load: the fuzzer with DDL and with chaos, 6 seeds each, 1,479 live queries, 23,779 comparisons of a result with a fresh run, 1,599 writes and 26 DDL statements, with no crash, no assertion and no wrong result. One `sync()` passed 15 minutes, on a worker still working through reruns of 130 live queries. The delta oracle's types and TOAST cases agree with a run too, 1,452 comparisons, but with every cache gone at every chance the path never holds a classification, so **the delta path itself did not run under this setting**.
+
+### JIT
+
+On Postgres 18 in Linux, on the release image, with `jit_above_cost = 0` and no sanitizer (LLVM and AddressSanitizer refuse to share a process), the server's log kept: the fuzzer with DDL and with chaos, 6 seeds each, on `next` at 661f7da with the fixes of that moment. 58,829 comparisons, 0 failures, 0 `sync()` timeouts, no signal. The earlier run's 3 `sync()` timeouts and 1 lost connection did not come back. That run's virtual machine had 3.8 GB and this one 10 GB, and it kept no log, so I did not establish their cause; memory is the likely one, not a proven one.
 
 ## What this does and does not prove
 
-- **A clean corpus says every query shape in Postgres's own suite and 19 contrib modules ran through the observer, the worker, the decoder and the diff with no crash, assertion or report.** It says nothing of whether their results were right: it writes under each, but the only check of results is that the worker kept running. The fuzzer checks results, on its own grammar of about 50 statement shapes and 50 predicates, over one small schema. A wrong result on a shape only the corpus reaches would not be seen.
-- **Statements that use a session's state reach the worker less than they appear to.** Inside a transaction block a statement cannot see that block's tables, and a prepared statement's `EXECUTE` is not fed. Statements with psql variables are skipped, and so are those that take advisory locks, sleep, or kill backends.
-- **No sanitizer sees a logic error, and the sanitizers see only what runs.** The worker's branches for a full channel table, a lost slot, and running out of disk were reached rarely or never.
-- **The soak's latency numbers mean little here:** the machine's load average was over 200 for much of it, and one probe on Postgres 14 took 263 seconds. I did not establish why, and I cannot rule out a real stall. The one `sync()` timeout in the worker-terminated fuzz on Postgres 14 is in the same position: it may be load, and it may be #18.
-- **Races were found by running them, not by proving them absent.** Two races (#3 and #18) came up only under the fuzzer's concurrency, and the same seed that crashed on #3 in one run had passed in an earlier one. A clean run of a race proves little about the next.
-- **`debug_discard_caches = 1`** ran only the live tests and the oracle, on Postgres 18.6, cut off at its time limit: no crash, assertion or report, and most tests timed out. That is a weak result.
-- **Postgres 15, 16 and 17 did not run sanitized.** 17 ran the matrix without sanitizers: in two runs of it, one test of the worker's edits failed once on 17 (`the worker's edits match rows by content…`, `kybersql/test/integrity.test.ts`) and passed in three more runs of the suite and six of the test alone. Its output was filtered away, so the cause is unknown; that test waits at most 10 seconds for a body, and the machine's load was high. 15 and 16 did not run at all.
-- **JIT:** the Linux run with `jit_above_cost = 0` compiled every statement, the worker's reruns included, with LLVM, on a server without sanitizers (LLVM and AddressSanitizer refuse to share a process), so a bug there shows only as a signal. Its one crash was #3. Its fuzz was cut off by the time limit after one seed, with three `sync()` timeouts and a lost connection whose server log was not kept: unexplained, and worth running again with the log.
-- **Not run:** Linux beyond the columns above, x86-64, a server under real memory pressure with a production `shared_buffers`, or a client gone at every instant of delivery (only three at random moments, per case).
-- **Linux's virtual machine had 3.8 GB.** An out-of-memory kill of a sanitized worker (2.2 GB and 1.5 GB resident, against about 36 MB for the same fuzz seeds on a build without sanitizers on macOS) ended the Linux fuzz, and a hostile case. It reads as the sanitizer's overhead, not a leak, from those samples alone.
+- **A clean corpus says every query shape in Postgres's own suite and 19 contrib modules ran through the observer, the worker, the decoder and the diff with no crash, assertion or report.** It says nothing of whether their results were right: it writes under each and does not compare. The fuzzer compares, on its own grammar, which the mutants test.
+- **What found #1 was a new setting, not more seeds.** 200 seeds without `debug_logical_replication_streaming = immediate` on 18 did not reach it; with it, the fuzzer did within three. Other paths that only a setting reaches may still be there.
+- **Fixes came during the runs.** 14.24's whole run, and 18.6's corpus, hostile cases, soak and first two fuzz parts, ran before #1 and #5 were fixed, which those parts do not reach; 16.15 and 19 RC1 ran with #1 fixed and #5 not. The driver suite, on every version, and 18.6's streaming, crash, limit and standby parts ran with both.
+- **The delta path through a TOASTed transaction that streams was never reached**: that group runs at the smallest `logical_decoding_work_mem`, and a streamed transaction is not on the path, so it says only that a run is right.
+- **Once, on 17.11, with #1 not fixed and the worker crashing around it, a live query ended with `expected partdefid N, but got 0`**, which a fresh run did not give. It has not come back in 67 seeds streamed on 17 since, sanitized and not. I did not establish its cause.
+- **No sanitizer sees a logic error, and the sanitizers see only what runs.** The worker's branches for running out of disk were never reached.
+- **The soak's latency numbers mean little here:** load averages over 200 for much of it.
+- **Races were found by running them, not by proving them absent.** #1 and #5 need a transaction and the worker in a certain order; their tests arrange it, and without their fix they fail most runs, not all.
+- **Not run:** Postgres 15; Linux with sanitizers on the merged code, which ran only on the code of the earlier hunt; x86-64; a server under real memory pressure with a production `shared_buffers`; a client gone at every instant of delivery; connection poolers in front of a client.
+
+## Again on the merged tree
+
+The merged tree, with the guard for a new slot's stale snapshot too, ran again on 2026-11-06 at load averages of 30 to 240 on 10 cores.
+
+| Part | 18.6 | 14.24 |
+| --- | --- | --- |
+| `pg_regress` | pass | pass |
+| Driver suite, with the oracle | 419 of 422, 3 skipped, none failed | not run |
+| Hostile inputs | 85 of 85 | 85 of 85 at a load of 40 to 60, 84 of 85 at 160 to 240 |
+| Streaming fuzz, with `debug_logical_replication_streaming = immediate` | 21 seeds from 4000, no failure | not run: the setting needs 16 |
+| The server's log and the sanitizers | no assertion, abnormal exit or report | no assertion, abnormal exit or report |
+
+- **The one hostile failure comes from load, and from what the observer costs on a large constant.** `query-sized hazards` subscribes `select repeat('x', 8 * 1024 * 1024)`, which the planner folds into an 8 MB constant. The observer prints the whole plan with `nodeToString` twice, once for what it refuses and once for the slot functions, and searches each text, with no interrupt check: about 1.5 s of CPU on the sanitized build. At a load over about 150 that ran past `kyber.rerun_timeout` and its 10 s of grace, and the limit's last resort ended the worker. On a production build of 17 at a load of 75 it took 0.7 s of CPU for 8 MB and 5.5 s for 64 MB, and 128 MB ended the worker at the default limit of 1 s.
+
+## The earlier hunt
+
+Run 2026-11-04, before the branches merged. All are fixed in the code above; each has its test.
+
+| # | Severity | What |
+| --- | --- | --- |
+| 1 | Server crash, by any role that can log in | `pg_logical_emit_message` is open to `PUBLIC`, and the plugin believed the message's role, slot and lengths |
+| 2 | Server crash, by any subscriber | `c = any('{}'::text[])`, or a NULL array, on an index that cannot search arrays |
+| 3 | Server crash, under DDL by timing | A rerun rebuilt a table's descriptor in the present, and decoding read a row from before an `ALTER TYPE` with it |
+| 4 | Superuser's code by any role with `CREATE` on a schema | `kyber.next` ran SPI as the bootstrap superuser with the caller's `search_path` |
+| 5 | Superuser's code by a role that can create a domain and an index | Reading a domain value while decoding ran its check as the worker's superuser role |
+| 6 | Server crash, or any function run, by a role with `REPLICATION` | A read set could name any function |
+| 7 | Bad read | An error in decoding left the plugin's state pointer dangling |
+| 8 | Wrong result past about 120 transactions in progress | A read set's snapshot line was cut at 1,024 bytes |
+| 9 | Wrong result | A function replaced under a live query did not rerun it |
+| 10 | Wrong result | `lo_get()`, `pg_relation_size()`, `pg_stat_*` read through no plan and stayed on their first result |
+| 11 | Wrong result | `kyber.capture_begin()` inside a live query restarted its own capture |
+| 12 | Privilege | `kyber.subscribe` checked membership, not `SET`, for a role granted `WITH SET FALSE` |
+| 13 | Assertion | `as_role` of 0 |
+| 14 | Memory | A capture's memory grew with every row returned |
+| 15 | Wedged | A chain of thousands of CTEs planned for minutes with no interrupt check |
+| 16 | Lost subscribers | A result over a gigabyte ended the worker |
+| 17 | Wedged | A worker refused its connection left the slot marked as starting |
+| 18 | Error | A new worker could start before the old one's temporary slot was gone |
+| 19 | Hang | A subscribe on a hot standby waited for a worker that never starts |
+| 20 | Undefined behavior | `memcpy` from a null array |

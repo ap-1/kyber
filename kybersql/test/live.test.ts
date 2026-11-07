@@ -14,7 +14,7 @@ describe("live queries without kyber", { skip: url ? false : "KYBER_TEST_PG name
   const admin = new Postgres(url!, { max: 1 });
   before(async () => {
     await dropWithWorker(admin, "kyber_test_bare");
-    await admin.query("create database kyber_test_bare");
+    await admin.query("create database kyber_test_bare template template0");
   });
   after(async () => {
     await dropWithWorker(admin, "kyber_test_bare");
@@ -291,7 +291,11 @@ describe("live queries", { skip }, () => {
       plpgsql_insert: `language plpgsql as $$ begin insert into ${t}_log values (2, 'plpgsql'); return 1; end $$`,
       plpgsql_update: `language plpgsql as $$ begin update ${t}_log set note = 'plpgsql' where id = 0; return 1; end $$`,
       plpgsql_nextval: `language plpgsql as $$ declare v int; begin v := nextval('${t}_wseq'); return v; end $$`,
+      plpgsql_message: `language plpgsql as $$ declare v pg_lsn; begin v := pg_logical_emit_message(false, 'kyber_test', 'x'); return 1; end $$`,
+      plpgsql_inlined_message: `language plpgsql as $$ declare v pg_lsn; begin v := ${t}_message(); return 1; end $$`,
     };
+    // A message is written whatever becomes of the transaction, so no rollback takes it back.
+    await sql.query(`create or replace function ${t}_message() returns pg_lsn language sql as $$ select pg_logical_emit_message(false, 'kyber_test', 'x') $$`);
     for (const [name, body] of Object.entries(fns)) await sql.query(`create or replace function ${t}_${name}() returns int ${body}`);
     const writes = [
       ...Object.keys(fns).map((name) => `select ${t}_${name}() as v from ${t}_log where id = 0`),
@@ -314,6 +318,48 @@ describe("live queries", { skip }, () => {
     assert.deepEqual((await reader.next()).value, [{ n: 2 }]);
     assert.equal(Number((await sql.query<{ n: string }>(`select nextval('${t}_wseq') as n`))[0]!.n), 1);
     await live.close();
+  });
+
+  test("a text of anything but one SELECT is refused before any of it runs, and the worker goes on", { timeout: 60_000 }, async () => {
+    await sql.query(`drop table if exists ${t}_one, ${t}_made`);
+    await sql.query(`create table ${t}_one (id int primary key)`);
+    await sql.query(`insert into ${t}_one values (1), (2)`);
+    const state = async () => (await sql.query<{ worker: number; started: string }>(`select (kyber.server()::json->>'worker')::int as worker, pg_postmaster_start_time()::text as started`))[0]!;
+    const keep = await sql.watch<{ id: number }>(`select id from ${t}_one order by id`);
+    const before = await state();
+    for (const text of [
+      // The first statement's output functions on the second's values: a number read as a pointer, a pointer read as a number, a row under another's column.
+      `select 'x'::text as a; select 1234567::bigint as b`,
+      `select 1::bigint as a; select 'hello'::text as b`,
+      `select 1 as a; select 42 as b`,
+      `select id from ${t}_one; select id::text as v from ${t}_one`,
+      ``,
+      `;`,
+      `-- nothing`,
+      `select 1 as a; create table ${t}_made (id int)`,
+      `create table ${t}_made (id int); select 1 as a`,
+      `select 1 as a; delete from ${t}_one`,
+      `delete from ${t}_one; select 1 as a`,
+      `select 1 as a; set work_mem = '1GB'`,
+      `show work_mem`,
+      `explain select 1`,
+      `create table ${t}_made (id int)`,
+    ]) {
+      await assert.rejects(sql.watch(text), (e) => e instanceof LiveError && /^a live query is one SELECT$/.test(e.message), JSON.stringify(text));
+    }
+    // A semicolon or two after it leave one statement, as the parser reads it.
+    for (const text of [`select 1 as a;`, `select 1 as a;;`, `;select 1 as a`]) {
+      const one = await sql.watch<{ a: number }>(text);
+      assert.deepEqual(one.data, [{ a: 1 }], text);
+      await one.close();
+    }
+    assert.deepEqual(await state(), before);
+    assert.deepEqual(await sql.query(`select to_regclass('${t}_made') is null as gone, (select count(*)::int from ${t}_one) as n`), [{ gone: true, n: 2 }]);
+    await sql.query(`insert into ${t}_one values (3)`);
+    await keep.sync();
+    assert.equal(keep.data.length, 3);
+    await keep.close();
+    await sql.query(`drop table ${t}_one`);
   });
 
   test("as a subscriber: row-level security filters the query as that role's own, with its settings", async () => {
@@ -494,7 +540,7 @@ describe("one rerun per shared query", { skip }, () => {
   const drop = () => dropWithWorker(admin, "kyber_test_shared");
   before(async () => {
     await drop();
-    await admin.query("create database kyber_test_shared");
+    await admin.query("create database kyber_test_shared template template0");
     await sql.query("create extension kyber");
     await sql.query("create table messages (id int primary key, room int not null, body text not null)");
     await sql.query("create index on messages (room)");
@@ -590,7 +636,7 @@ describe("one rerun per shared query", { skip }, () => {
     // A channel no client has called on stands for one whose lease lapsed: the worker drops what was on it.
     const lapsed = "4242424242424";
     const next = () => sql.query<{ sub: string; body: string }>("select sub::text, body from kyber.next($1, 7, 10, $2)", [lapsed, String(epoch)]);
-    assert.deepEqual((await next()).map((r) => [r.sub, JSON.parse(r.body)]), [["0", { expired: true, epoch }]]);
+    assert.deepEqual((await next()).map((r) => [r.sub, { ...JSON.parse(r.body), told: undefined }]), [["0", { expired: true, epoch, told: undefined }]]);
     assert.deepEqual(await next(), [], "the lease is renewed by the first call, so a second is not told again");
     await live.close();
   });
@@ -602,7 +648,7 @@ describe("one rerun per shared query", { skip }, () => {
       const name = `kyber_test_slot_${i}`;
       const one = Object.assign(new URL(url!), { pathname: `/${name}` }).href;
       await admin.query(`drop database if exists ${name} with (force)`);
-      await admin.query(`create database ${name}`);
+      await admin.query(`create database ${name} template template0`);
       const there = new Postgres(one, { max: 1 });
       try {
         await there.query("create extension kyber");
@@ -610,7 +656,7 @@ describe("one rerun per shared query", { skip }, () => {
       } finally {
         await there.end();
       }
-      // Half with the worker still running, half with it ended and its slot kept: neither leaves a slot behind.
+      // Half with the worker still running, half with it ended: neither leaves a slot behind.
       if (i % 2 === 0) {
         await admin.query(`select pg_terminate_backend(pid) from pg_stat_activity where datname = '${name}' and backend_type = 'kyber worker'`);
         for (let t = 0; t < 100 && (await admin.query(`select 1 from pg_replication_slots where database = '${name}' and active`)).length > 0; t++) await sleep(50);

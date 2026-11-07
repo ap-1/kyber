@@ -14,7 +14,7 @@ describe("the worker's slot", { skip: skipped }, () => {
   const dropDatabase = (name: string) => admin.query(`drop database if exists ${name} with (force)`);
   const fresh = async (name: string): Promise<Postgres> => {
     await dropDatabase(name);
-    await admin.query(`create database ${name}`);
+    await admin.query(`create database ${name} template template0`);
     const sql = new Postgres(at(name), { max: 4 });
     await sql.query("create extension kyber");
     return sql;
@@ -60,6 +60,8 @@ describe("the worker's slot", { skip: skipped }, () => {
     before(async () => {
       sql = await fresh(name);
       await admin.query(`alter database ${name} set logical_decoding_work_mem = '64kB'`);
+      await admin.query(`alter database ${name} set kyber.rerun_timeout = 10000`);
+      await admin.query(`alter database ${name} set kyber.rerun_max_share = 100`);
       await sql.end();
       sql = new Postgres(at(name), { max: 4 });
       await sql.query("create table t (id int primary key, v int not null)");
@@ -86,6 +88,48 @@ describe("the worker's slot", { skip: skipped }, () => {
       );
       await live.sync();
       assert.equal(live.data[0]!.v, before + 1);
+      await live.close();
+    });
+
+    test("a transaction that rolled back before its changes are read costs a catalog read nothing later", async () => {
+      await sql.query("create type mood as enum ('sad', 'ok', 'happy')");
+      await sql.query("create table m (id int primary key, mood mood not null, pad text)");
+      await sql.query("insert into m select g, 'ok', '' from generate_series(1, 2000) g");
+      await sql.query("create index on m (mood)");
+      await sql.query("create table slow (id int primary key, v int)");
+      await sql.query("insert into slow values (1, 0)");
+      await sql.query("analyze m");
+      const [{ t }] = (await admin.query("select pg_postmaster_start_time()::text as t")) as unknown as [{ t: string }];
+      // From 18, Postgres drops a transaction it finds rolled back rather than stream it.
+      const server18 = Number((await admin.query<{ v: string }>("select current_setting('server_version_num') as v"))[0]!.v) >= 180000;
+      const live = await sql.as({ settings: { enable_seqscan: "off", enable_bitmapscan: "off" } }).watch<{ id: number }>("select id from m where mood = 'sad' order by id", []);
+      // A rerun holds the worker from reading the WAL, so that all of what follows is behind it when it reads again.
+      await sql.query("create or replace function hold(seconds float8) returns int language plpgsql as $$ declare until_then timestamptz := clock_timestamp() + seconds * interval '1 second'; begin while clock_timestamp() < until_then loop null; end loop; return 1; end $$");
+      const held = await sql.watch("select hold(3), v from slow where id = 1", []);
+      await sql.query("update slow set v = v + 1");
+      const inRun = () => admin.query("select 1 from pg_stat_activity where backend_type = 'kyber worker' and state = 'active' and query like '%hold(3)%'");
+      for (let i = 0; i < 400 && (await inRun()).length === 0; i++) await sleep(5);
+      // The catalog moved, so the worker reads what is behind it with empty caches; and this finds the table again, in a change that looks at no term.
+      await sql.query("alter table slow add column z int");
+      await sql.query("delete from m where id = 1");
+      const was = await streams();
+      const rolledBack = new Error("rolled back");
+      await sql
+        .transaction(async (tx) => {
+          await tx.query("update m set pad = repeat('x', 50), mood = 'sad'");
+          throw rolledBack;
+        })
+        .catch((e) => {
+          if (e !== rolledBack) throw e;
+        });
+      // Rolled back before the worker reads it, so its first look in the catalog for the term fails, and Postgres takes that failure for the rollback it is. The next row to reach the term must not use what the look left half done.
+      await sql.query("update m set mood = 'sad' where id = 7");
+      await live.sync({ timeout: 30_000 });
+      assert.deepEqual(live.data, [{ id: 7 }]);
+      assert.deepEqual(await admin.query("select pg_postmaster_start_time()::text as t"), [{ t }], "the server did not restart");
+      for (let i = 0; i < 200 && (await streams()) === was; i++) await sleep(50);
+      assert.ok((await streams()) > was || server18, "the worker streamed the transaction");
+      await held.close();
       await live.close();
     });
 

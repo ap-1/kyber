@@ -109,6 +109,11 @@ describe("the live oracle", { skip }, () => {
       }
     };
 
+    // Statistics moving under the runs: a plan can change, and no read set or result may depend on it.
+    const analyzer = async () => {
+      for (let i = 0; i < 5; i++) await sql.query(`analyze ${p}_projects, ${p}_members, ${p}_tasks`);
+    };
+
     // Every live result must come to equal a fresh run of its statement, each batch's events
     // rebuilding its value from the one before.
     const settle = async (when: string) => {
@@ -132,7 +137,7 @@ describe("the live oracle", { skip }, () => {
     for (let round = 0; round < rounds; round++) {
       // Concurrent transactions, for the races; a change one of them misses can hide behind a
       // later commit that reruns the query anyway, so then single writes, each checked alone.
-      await Promise.all([writer(), writer(), writer(), writer()]);
+      await Promise.all([writer(), writer(), writer(), writer(), analyzer()]);
       await settle(`round ${round}`);
       for (let step = 0; step < 6; step++) {
         const w = write();
@@ -166,10 +171,10 @@ describe("the live oracle, the delta path", { skip: skip || (standby ? "the delt
       for (let i = 0; i < 100 && (await admin.query("select 1 from pg_replication_slots where database = 'kyber_test_delta_oracle' and active")).length > 0; i++) await sleep(50);
       await admin.query("drop database if exists kyber_test_delta_oracle with (force)");
     };
-    const tables: Record<string, string[]> = { items: ["id"], full_rows: ["id"], pairs: ["a", "b"] };
+    const tables: Record<string, string[]> = { items: ["id"], full_rows: ["id"], pairs: ["a", "b"], rev: ["a", "b"], uidx: ["c", "d"], full_rev: ["a", "b"] };
     before(async () => {
       await drop();
-      await admin.query("create database kyber_test_delta_oracle");
+      await admin.query("create database kyber_test_delta_oracle template template0");
       await sql.query("create extension kyber");
       await sql.query(`create table items (id int primary key, owner int not null, rank int, title text collate "C", at timestamptz, flag bool not null default false, big text)`);
       await sql.query("alter table items alter big set storage external");
@@ -179,6 +184,17 @@ describe("the live oracle, the delta path", { skip: skip || (standby ? "the delt
       await sql.query("alter table full_rows replica identity full");
       await sql.query("create table pairs (a int, b int, owner int not null, v text, primary key (a, b))");
       await sql.query("create index on pairs (owner)");
+      // Keys whose index lists its columns against their numbers, one of them after a dropped column; a stored generated column; a column added with a default after the rows were written.
+      // Few rows, so that the writes keep reaching the one row a statement reads.
+      await sql.query("create table rev (a int, gone text, b int, owner int not null, v text, s int generated always as (owner * 2) stored, primary key (b, a))");
+      await sql.query("create index on rev (owner)");
+      await sql.query("create table uidx (id int, c text collate \"C\" not null, d int not null, owner int not null, v text)");
+      await sql.query("create unique index uidx_key on uidx (d, c)");
+      await sql.query("alter table uidx replica identity using index uidx_key");
+      await sql.query("create index on uidx (owner)");
+      await sql.query("create table full_rev (a int, b int, owner int not null, v text, primary key (b, a))");
+      await sql.query("alter table full_rev replica identity full");
+      await sql.query("create index on full_rev (owner)");
       await sql.query("create table audit (seq bigserial primary key, xid text not null, tab text not null, old_row jsonb, new_row jsonb)");
       await sql.query("create table commits (xid text primary key, ord bigint not null)");
       await sql.query("create sequence commit_order");
@@ -189,7 +205,12 @@ describe("the live oracle, the delta path", { skip: skip || (standby ? "the delt
       await sql.query(`insert into items select g, g % 8, case when g % 5 > 0 then g % 17 end, 't' || (g % 13), timestamptz '2026-01-01 00:00:00+00' + g * interval '1 day', g % 3 = 0, case when g % 20 = 0 then repeat('b', 9000) end from generate_series(1, 120) g`);
       await sql.query(`insert into full_rows select g, g % 6, 'v' || g from generate_series(1, 60) g`);
       await sql.query(`insert into pairs select g % 7, g, g % 4, 'p' || g from generate_series(1, 60) g`);
-      await sql.query("analyze items, full_rows, pairs");
+      await sql.query("insert into rev (a, b, owner, v) select a, b, (a + b) % 4, 'r' || a || b from generate_series(1, 4) a, generate_series(1, 3) b");
+      await sql.query("alter table rev add column added text default 'was missing'");
+      await sql.query("alter table rev drop column gone");
+      await sql.query("insert into uidx select c * 10 + d, 'c' || c, d, (c + d) % 4, 'u' || c || d from generate_series(0, 2) c, generate_series(1, 3) d");
+      await sql.query("insert into full_rev select a, b, (a + b) % 4, 'f' || a || b from generate_series(1, 10) a, generate_series(1, 6) b");
+      await sql.query("analyze items, full_rows, pairs, rev, uidx, full_rev");
       for (const t of Object.keys(tables)) await shadow.query(`create temp table shadow_${t} (like ${t} including defaults)`);
     });
     after(async () => {
@@ -220,6 +241,12 @@ describe("the live oracle, the delta path", { skip: skip || (standby ? "the delt
         { table: "full_rows", text: "select id, owner, v from {} where owner = 2 order by id" },
         { table: "pairs", text: "select a, b, v from {} where owner = 1 order by b, a" },
         { table: "pairs", text: "select a, b, v from {} where a = 3 and b = 3" },
+        { table: "rev", text: "select v, s, added from {} where b = 3 and a = 3", as: { settings: { enable_seqscan: "off" } } },
+        { table: "rev", text: "select a, b, s, added from {} where owner = 1 order by s, b, a" },
+        { table: "rev", text: "select a, b, v from {} where owner = 2 order by b desc, a limit 2" },
+        { table: "uidx", text: "select v from {} where d = 2 and c = 'c2'", as: { settings: { enable_seqscan: "off" } } },
+        { table: "uidx", text: "select c, d, v from {} where owner = 1 order by d, c" },
+        { table: "full_rev", text: "select a, b, v from {} where owner = 1 order by b, a" },
       ];
       const on = (s: { text: string; table: string }) => s.text.replaceAll("{}", s.table);
       const before = JSON.parse(((await sql.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s);
@@ -233,7 +260,23 @@ describe("the live oracle, the delta path", { skip: skip || (standby ? "the delt
       const value = (n: number, each: number) => (rand(each) === 0 ? "null" : String(rand(n)));
       const write = (): string => {
         const id = 1 + rand(140);
-        switch (rand(16)) {
+        switch (rand(24)) {
+          case 16:
+            return `insert into rev (a, b, owner, v) values (${1 + rand(4)}, ${1 + rand(3)}, ${rand(4)}, 'n${rand(50)}') on conflict (b, a) do update set v = excluded.v, owner = excluded.owner`;
+          case 17:
+            return `update rev set a = ${1 + rand(4)}, b = ${1 + rand(3)} where a = ${1 + rand(4)} and b = ${1 + rand(3)}`;
+          case 18:
+            return `delete from rev where a = ${1 + rand(4)} and b = ${1 + rand(3)}`;
+          case 19:
+            return `update rev set v = v || '.', owner = ${rand(4)} where a = ${1 + rand(4)} and b = ${1 + rand(3)}`;
+          case 20:
+            return `insert into uidx values (${rand(90)}, 'c${rand(3)}', ${1 + rand(3)}, ${rand(4)}, 'n${rand(50)}') on conflict (d, c) do update set v = excluded.v, owner = excluded.owner`;
+          case 21:
+            return `update uidx set c = 'c${rand(3)}', v = v || '.' where d = ${1 + rand(3)} and c = 'c${rand(3)}'`;
+          case 22:
+            return `delete from uidx where d = ${1 + rand(3)} and c = 'c${rand(3)}'`;
+          case 23:
+            return rand(2) === 0 ? `update full_rev set a = ${1 + rand(10)}, owner = ${rand(4)} where a = ${1 + rand(10)} and b = ${1 + rand(6)}` : `insert into full_rev values (${1 + rand(10)}, ${1 + rand(6)}, ${rand(4)}, 'n') on conflict (b, a) do update set v = excluded.v || '.'`;
           case 0:
             return `insert into items (id, owner, rank, title, at, flag) values (${id}, ${rand(8)}, ${value(17, 4)}, 'n${rand(13)}', timestamptz '2026-01-01 00:00:00+00' + ${rand(120)} * interval '1 day', ${rand(2) === 0}) on conflict (id) do update set rank = excluded.rank, title = excluded.title`;
           case 1:

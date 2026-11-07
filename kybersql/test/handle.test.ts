@@ -33,9 +33,11 @@ describe("a live query's handle", { skip }, () => {
     await db.query("insert into big select g, 0 from generate_series(1, 150000) g");
     const live = await db.watch<{ id: number; v: number }>("select id, v from big order by id", [], { key: (r) => r.id });
     const events = live[Symbol.asyncIterator]();
-    // The worker restarts, and every row changes while none runs: the result made again is the whole, and every row is an event.
-    await db.query("select pg_terminate_backend((kyber.server()::json->>'worker')::int)");
-    await db.query("update big set v = 1");
+    // The worker restarts, and every row changes while none runs: the result made again is the whole, and every row is an event. The change is open as the worker ends, and a new worker's slot waits for it, so no run comes before it, however fast the client subscribes again: a run first would send it as edits, a splice each over 200,000 rows.
+    await db.transaction(async (tx) => {
+      await tx.query("update big set v = 1");
+      await db.query("select pg_terminate_backend((kyber.server()::json->>'worker')::int)");
+    });
     await live.sync({ timeout: 380_000 });
     assert.equal(live.status, "live");
     assert.equal(live.data.length, 150000);
@@ -50,36 +52,27 @@ describe("a live query's handle", { skip }, () => {
     before(async () => {
       await db.query("create table early (id int primary key, v text not null)");
     });
-    /** How many results the worker has made, by a run or from changes. */
-    const made = async () => {
-      const s = JSON.parse((await db.query<{ s: string }>("select kyber.server() as s"))[0]!.s) as { reruns?: number; deltas?: number };
-      return (s.reruns ?? 0) + (s.deltas ?? 0);
-    };
-    const until = async (cond: () => Promise<boolean>) => {
-      for (let i = 0; i < 1000 && !(await cond()); i++) await sleep(10);
-    };
-    /** Holds the listener back until the worker has made the first result and then the write's, so that its first read brings both. */
-    const held = async <T>(watch: () => Promise<T>, write: () => Promise<unknown>) => {
+    /** Holds the listener back until `write` has come after the worker's first run of what `watch` makes, so that its first read brings the first result and a change after it. */
+    const heldBack = async <T, W>(watch: () => Promise<T>, write: () => PromiseLike<W>) => {
+      const runs = async () => JSON.parse((await db.query<{ s: string }>("select kyber.server() as s"))[0]!.s) as { reruns: number; worker: number };
+      const before = await runs();
       let open!: () => void;
       const gate = new Promise<void>((r) => (open = r));
       faults.listen = () => gate;
       try {
-        const before = await made();
         const watching = watch();
-        await until(async () => (await made()) > before);
-        await write();
-        const first = await made();
-        await until(async () => (await made()) > first);
-        faults.listen = undefined;
+        // A worker that was ended counts its runs from none.
+        for (let state = await runs(); state.worker === 0 || (state.worker === before.worker && state.reruns <= before.reruns) || (state.worker !== before.worker && state.reruns === 0); state = await runs()) await sleep(10);
+        const wrote = await write();
         open();
-        return await watching;
+        return { live: await watching, wrote };
       } finally {
         faults.listen = undefined;
         open();
       }
     };
     const late = async <T>(watch: () => Promise<T>, write: string, then: (live: T) => void | Promise<void>) => {
-      const live = await held(watch, () => db.query(write));
+      const { live } = await heldBack(watch, () => db.query(write));
       await then(live);
       return live;
     };
@@ -130,12 +123,11 @@ describe("a live query's handle", { skip }, () => {
     test("awaitTxId, on a transaction a held delivery names, resolves with it in data", async () => {
       await db.query("truncate early");
       await db.query("insert into early values (1, 'a')");
-      let txid = "";
-      const live = await held(
+      const { live, wrote } = await heldBack(
         () => db.watch<{ id: number; v: string }>("select id, v from early order by id"),
-        async () => (txid = (await db.query<{ t: string }>("insert into early values (2, 'b') returning pg_current_xact_id()::text as t"))[0]!.t),
+        () => db.query<{ t: string }>("insert into early values (2, 'b') returning pg_current_xact_id()::text as t"),
       );
-      await live.awaitTxId(txid);
+      await live.awaitTxId(wrote[0]!.t);
       assert.deepEqual(live.data, [{ id: 1, v: "a" }, { id: 2, v: "b" }]);
       await live.close();
     });

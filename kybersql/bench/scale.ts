@@ -52,7 +52,7 @@ console.log(
     workerCpuSecondsPerWrite: Math.round(((cpu(worker) - cpu0) / writes) * 10000) / 10000,
     rerunsPerWrite: Math.round(((state.reruns - reruns0) / writes) * 100) / 100,
     wallSeconds: Math.round(writeMs / 100) / 10,
-    repairs: lives.reduce((sum, l) => sum + ((l as { repairs?: number }).repairCount ?? 0), 0),
+    repairs: lives.reduce((sum, l) => sum + ((l as { repairCount?: number }).repairCount ?? 0), 0),
   }),
 );
 await Promise.all(lives.map((l) => l.close()));

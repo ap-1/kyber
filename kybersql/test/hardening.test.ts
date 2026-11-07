@@ -444,13 +444,24 @@ describe("the client against a server", { skip }, () => {
   });
 
   test("a 64 MiB value arrives whole, in linear time", async () => {
-    const { ms } = await timed(
-      (async () => {
-        const [row] = await sql.query<{ n: number; big: string }>("select repeat('x', 64 * 1024 * 1024) as big");
-        assert.equal(row!.big.length, 64 * 1024 * 1024);
-      })(),
-    );
-    assert.ok(ms < 5000, `took ${ms} ms`);
+    const take = async (mib: number) => {
+      const { ms } = await timed(
+        (async () => {
+          const [row] = await sql.query<{ n: number; big: string }>(`select repeat('x', ${mib} * 1024 * 1024) as big`);
+          assert.equal(row!.big.length, mib * 1024 * 1024);
+        })(),
+      );
+      return ms;
+    };
+    // Against the same work at an eighth of the size, since a loaded machine moves any time by more than a factor: quadratic would be 64 times, and twice that for noise still falls short of it. The best of several, taken in turns, since a spell of other work moved one sample of either by more than 30 times.
+    let small = Infinity;
+    let large = Infinity;
+    for (let i = 0; i < 7; i++) {
+      small = Math.min(small, await take(8));
+      large = Math.min(large, await take(64));
+    }
+    small = Math.max(small, 1);
+    assert.ok(large / small < 32, `64 MiB took ${large} ms, and 8 MiB ${small} ms`);
   });
 
   test("statement_timeout as a connection setting cancels a statement, and the connection goes on", async () => {
@@ -528,7 +539,7 @@ describe("the client against a server", { skip }, () => {
     const sql = new Postgres(dbUrl, { max: 4 });
     before(async () => {
       await admin.query("drop database if exists kyber_test_prepared with (force)");
-      await admin.query("create database kyber_test_prepared");
+      await admin.query("create database kyber_test_prepared template template0");
     });
     after(async () => {
       await sql.end();
@@ -983,7 +994,7 @@ describe("types a database creates", { skip }, () => {
   let vector = false;
   before(async () => {
     await dropWithWorker(admin, "kyber_test_types");
-    await admin.query("create database kyber_test_types");
+    await admin.query("create database kyber_test_types template template0");
     sql = new Postgres(db, { max: 2 });
     await sql.query("create extension hstore");
     vector = (await sql.query("select 1 from pg_available_extensions where name = 'vector'")).length > 0;

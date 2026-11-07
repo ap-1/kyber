@@ -25,12 +25,14 @@ fail=0
 step() { printf '%s %s\n' "$(date +%H:%M:%S)" "$1" | tee -a "$results/summary.txt"; }
 check() { # name, then the command: its output goes to <name>.log
   local name="$1"; shift
+  # HUNT_ONLY names the parts to run, as a regular expression, for a part to run again.
+  if [ -n "${HUNT_ONLY:-}" ] && ! [[ "$name" =~ $HUNT_ONLY ]]; then return; fi
   step "$name"
   if "$@" > "$results/$name.log" 2>&1; then echo "  pass" | tee -a "$results/summary.txt"; else echo "  FAIL, see $results/$name.log" | tee -a "$results/summary.txt"; fail=1; fi
 }
 nub_() { env -u NODE_COMPAT nub "$@"; }
 
-check canaries "$here/canary.sh" "$bin" "$((port + 50))"
+check canaries "$here/canary.sh" "$bin" "$((port + 1))"
 "$here/install.sh" "$bin" "$work/ext-$version" > /dev/null
 (cd "$root/kybersql" && env -u NODE_COMPAT nub install > /dev/null 2>&1)
 "$root/scripts/cluster.sh" stop "$port" > /dev/null 2>&1
@@ -43,15 +45,35 @@ log="/tmp/kyber-cluster-$port.log"
 url="postgres://postgres@127.0.0.1:$port/postgres"
 
 check regress make -C "$work/ext-$version" installcheck PG_CONFIG="$bin/pg_config" PGPORT="$port" PGHOST=/tmp PGUSER=postgres
-step "driver suite, with the oracle"
-if (cd "$root/kybersql" && KYBER_TEST_PG="$url" KYBER_ORACLE=3 nub_ run test) > "$results/driver.log" 2>&1; then echo "  pass" | tee -a "$results/summary.txt"; else echo "  FAIL, see $results/driver.log" | tee -a "$results/summary.txt"; fail=1; fi
+if [ -z "${HUNT_ONLY:-}" ] || [[ driver =~ $HUNT_ONLY ]]; then
+  step "driver suite, with the oracle"
+  if (cd "$root/kybersql" && KYBER_TEST_PG="$url" KYBER_ORACLE=3 nub_ run test) > "$results/driver.log" 2>&1; then echo "  pass" | tee -a "$results/summary.txt"; else echo "  FAIL, see $results/driver.log" | tee -a "$results/summary.txt"; fail=1; fi
+fi
 corpus=(--bin "$bin" --port "$port" --log "$log" --source "$work/src/postgresql-$version" --libdir "$work/build-$version/src/test/regress" --contrib)
 check corpus nub_ "$here/corpus.ts" "${corpus[@]}" --out "$results/corpus"
 check corpus-untemp nub_ "$here/corpus.ts" "${corpus[@]}" --untemp --out "$results/corpus-untemp"
-check hostile nub_ "$here/hostile.ts" --bin "$bin" --port "$port" --log "$log" --out "$results/hostile.md"
+check hostile nub_ "$here/hostile.ts" --bin "$bin" --port "$port" --log "$log" --out "$results/hostile.md" --big
+check delta nub_ "$here/delta.ts" --url "$url" --bin "$bin" --out "$results/delta.json"
 check soak env SOAK_PG="$url" SOAK_SECONDS="${HUNT_SOAK_SECONDS:-300}" KYBERSQL="$root/kybersql/src/index.ts" env -u NODE_COMPAT nub "$here/soak.ts"
 check fuzz nub_ "$here/fuzz.ts" --url "$url" --seed 1 --seeds "${HUNT_FUZZ_SEEDS:-20}" --rounds "${HUNT_FUZZ_ROUNDS:-10}" --ddl --log "$log" --out "$results/fuzz"
 check fuzz-chaos nub_ "$here/fuzz.ts" --url "$url" --seed 1000 --seeds "${HUNT_FUZZ_SEEDS:-20}" --rounds "${HUNT_FUZZ_ROUNDS:-10}" --chaos --log "$log" --out "$results/fuzz-chaos"
+
+# Every transaction streamed as it is written, its changes reaching the plugin before its commit does.
+if [ "${version%%.*}" -ge 16 ] 2> /dev/null || [ "${version:0:2}" = 19 ]; then
+  psql_ -c "alter system set debug_logical_replication_streaming = immediate" -c "select pg_reload_conf()" > /dev/null
+  check fuzz-streaming nub_ "$here/fuzz.ts" --url "$url" --seed 4000 --seeds "$(( ${HUNT_FUZZ_SEEDS:-20} / 2 + 1 ))" --rounds "${HUNT_FUZZ_ROUNDS:-10}" --ddl --log "$log" --out "$results/fuzz-streaming"
+  psql_ -c "alter system reset debug_logical_replication_streaming" -c "select pg_reload_conf()" > /dev/null
+fi
+check fuzz-crash nub_ "$here/fuzz.ts" --url "$url" --seed 2000 --seeds "$(( ${HUNT_FUZZ_SEEDS:-20} / 2 + 1 ))" --rounds "${HUNT_FUZZ_ROUNDS:-10}" --crash --chaos --out "$results/fuzz-crash"
+for _ in $(seq 1 120); do "$bin/pg_isready" -q -h /tmp -p "$port" -U postgres && break; sleep 1; done
+# Every limit tight, so that bursts cross them: a query they end is told, and the rest go on.
+psql_ -c "alter system set kyber.max_worker_memory = '16MB'" -c "alter system set kyber.delivery_memory = '8MB'" -c "alter system set kyber.max_result_rows = 200" -c "alter system set kyber.rerun_max_share = 50" -c "select pg_reload_conf()" > /dev/null
+check fuzz-limits nub_ "$here/fuzz.ts" --url "$url" --seed 3000 --seeds "$(( ${HUNT_FUZZ_SEEDS:-20} / 2 + 1 ))" --rounds "${HUNT_FUZZ_ROUNDS:-10}" --ddl --log "$log" --out "$results/fuzz-limits"
+psql_ -c "alter system reset kyber.max_worker_memory" -c "alter system reset kyber.delivery_memory" -c "alter system reset kyber.max_result_rows" -c "alter system reset kyber.rerun_max_share" -c "select pg_reload_conf()" > /dev/null
+case "$version" in
+  14*|15*) ;;
+  *) check standby "$here/standby.sh" "$bin" "$((port + 2))" "$results/standby" "$(( ${HUNT_FUZZ_SEEDS:-20} / 5 + 1 ))" ;;
+esac
 
 step "the server's log and the sanitizers, over the whole run"
 cat > "$results/scan.ts" <<SCAN

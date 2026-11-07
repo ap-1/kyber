@@ -195,4 +195,43 @@ describe("on a server of its own", { skip }, () => {
       server.restart();
     }
   });
+
+  test("an asynchronous commit reaches a client when the WAL does, not at the worker's next look", { timeout: 120_000 }, async (t) => {
+    server.restart({ wal_writer_delay: "1ms" });
+    const db = new Postgres(server.url, { max: 2, connection: { synchronous_commit: "off" } });
+    try {
+      if (Number((await db.query<{ v: string }>("select current_setting('server_version_num') as v"))[0]!.v) < 160000) return t.skip("before Postgres 16, the worker's timer finds it");
+      await db.query("drop table if exists flushed");
+      await db.query("create table flushed (id int primary key, v int not null)");
+      await db.query("insert into flushed values (1, 0)");
+      const [{ id, epoch }] = (await db.query<{ id: string; epoch: string }>("select id::text, epoch::text from kyber.subscribe(7700000021, 'select v from flushed')")) as [{ id: string; epoch: string }];
+      const read = (after: string, wait: number) => db.query<{ seq: string; sub: string }>("select seq::text, sub::text from kyber.next(7700000021, $1, $2, $3)", [after, String(wait), epoch]);
+      let after = "0";
+      for (let rows = await read(after, 1000); ; rows = await read(after, 1000)) {
+        if (rows.some((r) => r.sub === id)) {
+          after = rows.at(-1)!.seq;
+          break;
+        }
+      }
+      // Its backend's wake comes before the flush, so without one from the flush the commit waits for the worker's 100 ms timer: about 50 at the median.
+      const took: number[] = [];
+      for (let i = 1; i <= 40; i++) {
+        const t0 = performance.now();
+        await db.query("update flushed set v = $1 where id = 1", [String(i)]);
+        for (;;) {
+          const rows = await read(after, 5000);
+          if (rows.length === 0) continue;
+          after = rows.at(-1)!.seq;
+          if (rows.some((r) => r.sub === id)) break;
+        }
+        took.push(performance.now() - t0);
+        await sleep(7 + i % 13);
+      }
+      took.sort((a, b) => a - b);
+      assert.ok(took[20]! < 35, `commit to event, median: ${took[20]} ms`);
+    } finally {
+      await db.end();
+      server.restart();
+    }
+  });
 });

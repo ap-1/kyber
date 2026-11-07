@@ -51,7 +51,6 @@
 #include "utils/fmgroids.h"
 #include "utils/guc.h"
 #include "utils/hsearch.h"
-#include "utils/json.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/rel.h"
@@ -135,7 +134,6 @@ typedef struct EstateHooks
 
 static ExecutorStart_hook_type prev_ExecutorStart = NULL;
 
-bool		kyber_capture_in_server = false;
 static bool capturing = false;
 static uint64 generation = 0;
 static MemoryContext cap_cxt = NULL;
@@ -244,9 +242,9 @@ binary_io(Oid type, Oid *send)
 static char *
 binary_hex(Oid send, Datum value)
 {
-	/* In the worker, in the server's encoding, which the plugin compares in, whatever a function's SET clause says. */
+	/* In the server's encoding, which the plugin compares in, whatever a function's SET clause says. */
 	int			encoding = pg_get_client_encoding();
-	bool		convert = kyber_capture_in_server && encoding != GetDatabaseEncoding();
+	bool		convert = encoding != GetDatabaseEncoding();
 	bytea	   *b;
 	size_t		len;
 	char	   *hex;
@@ -966,6 +964,66 @@ note_plan_watches(PlannedStmt *stmt)
 	MemoryContextSwitchTo(old);
 }
 
+static List *slot_oids = NIL;
+static bool slot_oids_ready = false;
+
+/*
+ * What a plan calls that a rerun must not, whichever role asks, or NULL. pg_logical_emit_message() is open to any role and writes WAL in a read-only run: its message is non-transactional, so no rollback takes it back. A function that works on replication slots takes one, and the worker holds one: most assert first that a process holds none, some before they look at who is calling, so on a build with assertions any role's call would end every session, and on any build a role with REPLICATION would take the worker's own. The plan's text is searched, since a plan is made rarely, and an inlined SQL function's body is in it by then. An operator's function counts as a call; one reached only through an aggregate's support functions does not, and the worker's check of its slot after each run ends that.
+ */
+const char *
+kyber_plan_refused_call(PlannedStmt *stmt, bool *emits_message)
+{
+	static const char *const keys[] = {":funcid ", ":opfuncid "};
+	char	   *text;
+	const char *name = NULL;
+	int			k;
+
+	if (!slot_oids_ready)
+	{
+		static const char *const names[] = {
+			"pg_logical_slot_get_changes", "pg_logical_slot_peek_changes", "pg_logical_slot_get_binary_changes", "pg_logical_slot_peek_binary_changes",
+			"pg_replication_slot_advance", "pg_create_physical_replication_slot", "pg_create_logical_replication_slot", "pg_drop_replication_slot",
+			"pg_copy_physical_replication_slot", "pg_copy_logical_replication_slot", "pg_sync_replication_slots",
+		};
+		MemoryContext old = MemoryContextSwitchTo(TopMemoryContext);
+		int			i;
+
+		for (i = 0; i < lengthof(names); i++)
+		{
+			CatCList   *list = SearchSysCacheList1(PROCNAMEARGSNSP, CStringGetDatum(names[i]));
+			int			j;
+
+			for (j = 0; j < list->n_members; j++)
+			{
+				Form_pg_proc f = (Form_pg_proc) GETSTRUCT(&list->members[j]->tuple);
+
+				if (f->pronamespace == PG_CATALOG_NAMESPACE)
+					slot_oids = lappend_oid(slot_oids, f->oid);
+			}
+			ReleaseSysCacheList(list);
+		}
+		MemoryContextSwitchTo(old);
+		slot_oids_ready = true;
+	}
+	text = nodeToString(stmt);
+	for (k = 0; k < lengthof(keys); k++)
+	{
+		const char *p;
+
+		for (p = strstr(text, keys[k]); p; p = strstr(p + 1, keys[k]))
+		{
+			Oid			fn = (Oid) strtoul(p + strlen(keys[k]), NULL, 10);
+
+			if (fn == 3577 || fn == 3578)	/* its text and bytea forms, whose names in fmgroids.h differ by version */
+				*emits_message = true;
+			else if (name == NULL && list_member_oid(slot_oids, fn))
+				name = get_func_name(fn);
+		}
+	}
+	pfree(text);
+	return name;
+}
+
 /* What the plan's text says about it: searched once for as long as the plan lives. */
 static PlanVerdict *
 plan_verdict(PlannedStmt *stmt)
@@ -1182,23 +1240,18 @@ append_bytes(StringInfo s, const char *tag, const char *value)
 }
 
 /*
- * The read set as the decoder reads it, and as JSON for the driver. The read set opens with the
+ * The read set as the decoder reads it. The read set opens with the
  * snapshot the query ran in: the decoder reports every recent commit it does not show that wrote
  * a table the query read, since a commit can be in the WAL before the read set and still not be
  * visible to the query.
  */
 void
-kyber_capture_end(StringInfo readset, StringInfo json)
+kyber_capture_end(StringInfo readset)
 {
 	ListCell   *lc;
-	bool		first = true;
 
 	if (!capturing && cap_refused == NULL)
-	{
-		if (json)
-			appendStringInfoString(json, "{\"relations\":[],\"refused\":\"No capture is active\"}");
 		return;
-	}
 	{
 		Snapshot	snap = GetActiveSnapshot();
 		int			i;
@@ -1215,22 +1268,9 @@ kyber_capture_end(StringInfo readset, StringInfo json)
 	foreach(lc, cap_depends)
 		appendStringInfo(readset, "D %u\n", lfirst_oid(lc));
 
-	if (json)
-		appendStringInfoString(json, "{\"relations\":[");
 	foreach(lc, cap_rels)
 	{
 		CapRel	   *rel = lfirst(lc);
-
-		if (json)
-		{
-			if (!first)
-				appendStringInfoChar(json, ',');
-			first = false;
-			appendStringInfo(json, "{\"oid\":%u,\"name\":", rel->relid);
-			escape_json(json, rel->name);
-			appendStringInfo(json, ",\"coarse\":%s,\"ranges\":%d,\"keys\":%ld}",
-							 rel->coarse ? "true" : "false", list_length(rel->ranges), rel->nkeys);
-		}
 
 		if (rel->coarse)
 		{
@@ -1277,14 +1317,6 @@ kyber_capture_end(StringInfo readset, StringInfo json)
 				append_bytes(readset, "I", e->key);
 		}
 	}
-	if (json == NULL)
-		return;
-	appendStringInfoString(json, "],\"refused\":");
-	if (cap_refused)
-		escape_json(json, cap_refused);
-	else
-		appendStringInfoString(json, "null");
-	appendStringInfoChar(json, '}');
 }
 
 bool
@@ -1329,7 +1361,7 @@ kyber_capture_watches(void (*add) (int cacheid, uint32 hash))
 		add(list_nth_int(cap_watches, i), (uint32) list_nth_int(cap_watches, i + 1));
 }
 
-/* Why the capture was refused, as kyber_capture_end's JSON says it, copied before the capture ends. */
+/* Why the capture was refused, copied before the capture ends. */
 char *
 kyber_capture_refusal(void)
 {

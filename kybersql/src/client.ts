@@ -22,7 +22,7 @@
 import tls from "node:tls";
 import postgres from "postgres";
 import { fieldsByCode, translate } from "./errors.ts";
-import type { ConnectionOptions } from "./options.ts";
+import { type ConnectionOptions, sessionSettings } from "./options.ts";
 import { decoderFor } from "./values.ts";
 
 /** A column of a result. */
@@ -490,6 +490,8 @@ export interface Link {
   readonly sql: PgClient;
   /** How a statement of a caller's is named, by where it runs, and the texts this client no longer names. */
   readonly naming: { readonly [W in Naming["where"]]: Naming };
+  /** The settings its connections' startup parameters give them, for a live query; none known for a client made elsewhere. */
+  session?(): Record<string, string>;
   /** A client of one connection of its own, its startup parameters with `params` added. */
   open(params: Record<string, string>): PgClient;
   end(): Promise<void>;
@@ -575,5 +577,5 @@ export function connect(o: ConnectionOptions, max: number): Link {
   const sql = create(pgOptions(o, max));
   const unnamed = new Set<string>();
   const naming = (where: Naming["where"]): Naming => ({ where, max, unnamed });
-  return { sql, naming: { pool: naming("pool"), alone: naming("alone"), transaction: naming("transaction") }, open: (params) => single(o, params), end: () => sql.end() };
+  return { sql, naming: { pool: naming("pool"), alone: naming("alone"), transaction: naming("transaction") }, session: () => sessionSettings(o.params), open: (params) => single(o, params), end: () => sql.end() };
 }
