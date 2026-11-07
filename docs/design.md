@@ -139,6 +139,21 @@ Probing is held to what a run is: under `kyber.rerun_timeout` and the query's `s
 
 `kyber.server()` counts `deltas` beside `reruns`, `probes` (keys run), `probation_passes` and `probation_failures`, and says `delta_queries` (on the path now), `off_path` (statements a probation failure keeps on runs), `delta_breaks`, `delta_revalidations` (runs because a classification was no longer the kept plan's), `delta_checks` and `delta_mismatches`.
 
+**What it costs.** Worker CPU per write on Postgres 18.6 on the M1 Max at a load of 20 to 35, against the build before the probe, whose delta path evaluated a change's tuple by its own rules, at 1,000 writes a second, 10,000 live queries, each write reaching one (two for a row moved), two runs each, the pass gap off:
+
+| Shape | Reruns and families | The tuple evaluator | The probe |
+| --- | --- | --- | --- |
+| 10-row list | 63-72 µs | 35-37 µs | 44-46 µs |
+| `LIMIT 10` of 30 | 90-103 µs | 34-36 µs | 47-54 µs |
+| 10-row list, a row moved to another | 84-86 µs | 37-38 µs | 46 µs |
+| 1,000-row list, 100 queries, 200 writes a second | 1,032-1,075 µs | 69-78 µs | 69-77 µs |
+| Join, 10 rows, a write to the driving table | 65-73 µs | runs, 65-72 µs | 53-57 µs |
+| Per-user list under row-level security, 10 rows | 63-68 µs | runs, 64-65 µs | 47-53 µs |
+| One row, no order | 46-53 µs | runs | runs, 52-53 µs |
+
+Memory per query: 12.5 kB for a 10-row list on the path against 11.3 kB under the tuple evaluator and 10.1 kB off the path; 325 kB for 1,000 rows against 317 kB and 260 kB. The median commit to reflected was 0.9 to 1.2 ms in every mode, 1.8 to 3.2 ms for the 1,000-row lists, and no result differed from a fresh run.
+
+
 
 ## Delivery
 
