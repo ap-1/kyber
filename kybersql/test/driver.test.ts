@@ -1,6 +1,7 @@
 // The driver against a real server: KYBER_TEST_PG names a throwaway one (scripts/cluster.sh).
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
+import { MARK_KEY } from "../src/client.ts";
 import { Postgres, PostgresError, type StandardQueryV1, type Transaction } from "../src/index.ts";
 
 const url = process.env.KYBER_TEST_PG;
@@ -791,6 +792,106 @@ describe("as an identity", { skip }, () => {
     const want = [{ role: "postgres", team: "" }, { role: "kyber_as_alice", team: "" }, { role: "kyber_as_bob", team: "red" }];
     const runs = await Promise.all(Array.from({ length: 60 }, (_, i) => as[i % 3]!.query(who)));
     runs.forEach((rows, i) => assert.deepEqual(rows, [want[i % 3]], String(i)));
+  });
+
+  test("many identities' statements pipelined on one connection, failures and a reset that fails among them, each run as its own on a session put back", async () => {
+    // Of two connections, identities' statements take one at most, on which they are pipelined.
+    const c = new Postgres(url!, { max: 2 });
+    try {
+      const ids = [c.as({ role: "kyber_as_alice", settings: { "app.team": "blue" } }), c.as({ role: "kyber_as_bob", settings: { "app.team": "red" } }), c.as({ role: "kyber_as_alice" })];
+      const want = [{ role: "kyber_as_alice", team: "blue" }, { role: "kyber_as_bob", team: "red" }, { role: "kyber_as_alice", team: "" }];
+      // Who it runs as, and what of a session's own it sees: a setting, prepared statements, cursors, channels, advisory locks, temporary tables. It leaves the setting itself, for whatever runs next on its session.
+      const look = "select current_user::text as role, coalesce(current_setting('app.team', true), '') as team, coalesce(current_setting('app.left', true), '') as left, (select count(*) from pg_prepared_statements where from_sql)::int4 + (select count(*) from pg_cursors where name <> '')::int4 + (select count(*) from pg_listening_channels())::int4 + (select count(*) from pg_locks where locktype = 'advisory' and pid = pg_backend_pid())::int4 + (select count(*) from pg_class where relnamespace = pg_my_temp_schema())::int4 as leftovers, pg_backend_pid() as pid, set_config('app.left', 'yes', false) <> '' as leaves";
+      const leaves = (i: number) => ["select set_config('app.left', 'yes', false)", `select pg_advisory_lock(${i})`, `prepare left_${i} as select 1`, `listen left_${i}`, `declare left_${i} cursor with hold for select 1`, `create temp table left_${i} (x int)`][i % 6]!;
+      type Look = { role: string; team: string; left: string; leftovers: number; pid: number; leaves: boolean };
+      const runs: { i: number; kind: string; run: PromiseSettledResult<Look[]> }[] = [];
+      let next = 0;
+      let stop = false;
+      const workers = Array.from({ length: 40 }, async () => {
+        while (!stop) {
+          const i = next++;
+          const kind = i % 10 === 3 ? "fails" : i % 10 === 7 ? "leaves" : "look";
+          const [run] = await Promise.allSettled([ids[i % 3]!.query<Look>(kind === "fails" ? "select 1 / 0" : kind === "leaves" ? leaves(i) : look)]);
+          runs.push({ i, kind, run });
+        }
+      });
+      const until = async (done: () => boolean | Promise<boolean>) => {
+        for (let t = 0; t < 500; t++) {
+          if (await done()) return true;
+          await new Promise((r) => setTimeout(r, 10));
+        }
+        return false;
+      };
+      try {
+        assert.ok(await until(() => runs.length >= 200));
+        const pidsOf = (some: typeof runs) => new Set(some.flatMap((r) => (r.kind === "look" && r.run.status === "fulfilled" ? [r.run.value[0]!.pid] : [])));
+        // Every one so far went down one connection.
+        const first = pidsOf(runs);
+        assert.equal(first.size, 1);
+        const [pid] = first as unknown as [number];
+        // The lane's reset waits on its mark, which another session holds against it, and a cancel ends it there: the reset fails having taken nothing back.
+        let release!: () => void;
+        const held = new Promise<void>((r) => (release = r));
+        const blocking = sql.transaction(async (tx) => {
+          await tx.query("select pg_advisory_xact_lock($1, $2)", [MARK_KEY, pid]);
+          await held;
+        });
+        assert.ok(await until(async () => (await sql.query<{ n: number }>("select count(*)::int4 as n from pg_stat_activity where pid = $1 and wait_event_type = 'Lock'", [pid]))[0]!.n > 0));
+        await sql.query("select pg_cancel_backend($1)", [pid]);
+        release();
+        await blocking;
+        const at = runs.length;
+        assert.ok(await until(() => runs.length >= at + 200));
+        stop = true;
+        await Promise.all(workers);
+        const pids = new Set<number>();
+        for (const { i, kind, run } of runs) {
+          if (kind === "fails") {
+            assert.ok(run.status === "rejected" && run.reason instanceof PostgresError && run.reason.code === "22012", String(i));
+            continue;
+          }
+          assert.equal(run.status, "fulfilled", `${i}: ${run.status === "rejected" ? run.reason : ""}`);
+          if (kind !== "look" || run.status !== "fulfilled") continue;
+          const { pid, leaves: _, ...row } = run.value[0]!;
+          assert.deepEqual(row, { ...want[i % 3], left: "", leftovers: 0 }, String(i));
+          pids.add(pid);
+        }
+        // The connection whose session could not be put back is closed, not given back to the pool, and the statements sent behind it went on another.
+        assert.ok(pids.size >= 2);
+        assert.ok(pidsOf(runs.slice(at)).size >= 1 && !pidsOf(runs.slice(at + 100)).has(pid));
+        await until(async () => (await sql.query<{ n: number }>("select count(*)::int4 as n from pg_stat_activity where pid = $1", [pid]))[0]!.n === 0);
+        assert.deepEqual(await sql.query("select count(*)::int4 as n from pg_stat_activity where pid = $1", [pid]), [{ n: 0 }]);
+        assert.deepEqual(await c.query(look.replace(/, pg_backend_pid\(\) as pid.*/, "")), [{ role: "postgres", team: "", left: "", leftovers: 0 }]);
+      } finally {
+        stop = true;
+        await Promise.all(workers);
+      }
+    } finally {
+      await c.end();
+    }
+  });
+
+  test("identities' statements and the client's own share the pool: neither waits out the other", async () => {
+    const c = new Postgres(url!, { max: 1 });
+    const alice = c.as({ role: "kyber_as_alice" });
+    const soon = <T>(p: Promise<T>) => Promise.race([p, new Promise<never>((_, reject) => setTimeout(() => reject(new Error("still waiting")), 5000).unref())]);
+    try {
+      for (const [flood, one, role] of [[alice, c, "postgres"], [c, alice, "kyber_as_alice"]] as const) {
+        let stop = false;
+        const busy = Array.from({ length: 20 }, async () => {
+          while (!stop) await flood.query("select 1");
+        });
+        await new Promise((r) => setTimeout(r, 50));
+        try {
+          assert.deepEqual(await soon(one.query("select current_user::text as role")), [{ role }]);
+        } finally {
+          stop = true;
+          await Promise.all(busy);
+        }
+      }
+    } finally {
+      await c.end();
+    }
   });
 
   test("a write commits as the identity, and one its policy refuses does not run", async () => {

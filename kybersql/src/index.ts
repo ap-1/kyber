@@ -9,6 +9,7 @@
 //   await using live = await db.watch(listTodos, { owner }, { onAdded(e) {} });           // the same query, live
 //   await db.end();
 import { type As, as as identityAs, type Cancel, connect, control, endsTransaction, execute, executeRows, refuse, SESSION_RESET, writes, type Field, type Link, type Naming, type PgHandle, type Typed } from "./client.ts";
+import { Lanes } from "./lanes.ts";
 import { LiveManager, type LiveQuery, sameColumns, staleColumns, type Statement, type WatchOptions } from "./live.ts";
 import { type Options, resolve } from "./options.ts";
 import { type PostgresQuery, type StandardQueryV1, standardQuery, type StandardTypedV1 } from "./standard.ts";
@@ -335,6 +336,13 @@ async function alone<T>(link: Link, s: Statement<T>, as?: As): Promise<T> {
   }
 }
 
+/** Runs a statement as an identity on one of the client's lanes (lanes.ts), pipelined with others' there. */
+function onLane<T>(lanes: Lanes, link: Link, s: Statement<T>, as: As): Promise<T> {
+  const refusal = refuse(s.text, true);
+  if (refusal) return Promise.reject(refusal);
+  return lanes.run(as, (h, as) => run(h, link, s, "alone", as), () => alone(link, s, as));
+}
+
 /** A promise's outcome, and when it came: rejecting never. */
 function settled(p: Promise<unknown>): Promise<{ ok: boolean; at: number }> {
   return p.then(
@@ -468,13 +476,15 @@ class Scope implements Queryable {
   readonly #link: Link;
   readonly #rows: RowDecoder;
   readonly #manager: LiveManager;
+  readonly #lanes: Lanes;
   readonly #as: As | undefined;
   readonly #identity: Identity | undefined;
 
-  constructor(link: Link, rows: RowDecoder, manager: LiveManager, identity?: Identity) {
+  constructor(link: Link, rows: RowDecoder, manager: LiveManager, lanes: Lanes, identity?: Identity) {
     this.#link = link;
     this.#rows = rows;
     this.#manager = manager;
+    this.#lanes = lanes;
     this.#as = identity && identityOf(identity);
     this.#identity = this.#as && identity;
   }
@@ -482,7 +492,8 @@ class Scope implements Queryable {
   query(q: unknown, input?: unknown, options?: QueryOptions): Promise<any> {
     try {
       const s = statementOf(q, input, options?.signal, this.#rows);
-      return s.cancel || this.#as ? alone(this.#link, s, this.#as) : run(this.#link.sql, this.#link, s, "pool");
+      if (s.cancel) return alone(this.#link, s, this.#as);
+      return this.#as ? onLane(this.#lanes, this.#link, s, this.#as) : run(this.#link.sql, this.#link, s, "pool");
     } catch (e) {
       // A value that cannot be bound rejects the statement, as a server's error would, rather than throwing where it is written.
       return Promise.reject(e);
@@ -554,6 +565,8 @@ export class Postgres {
   readonly #link: Link;
   readonly #rows: RowDecoder;
   readonly #manager: LiveManager;
+  /** The connections identities' statements are pipelined on. */
+  readonly #lanes: Lanes;
   /** The client's own statements, as its own role. */
   readonly #own: Scope;
   /** The server live queries go to, when not this client's own. */
@@ -562,12 +575,14 @@ export class Postgres {
   /** A URL, or options, or both, the options winning; libpq's environment variables fill in what neither names. Connects at the first statement. */
   constructor(url?: string | Options, options: Options = {}) {
     if (typeof url === "object") [url, options] = [undefined, url];
-    this.#link = connect(resolve(url, options), Math.max(1, options.max ?? 10));
+    const max = Math.max(1, options.max ?? 10);
+    this.#link = connect(resolve(url, options), max);
+    this.#lanes = new Lanes(this.#link.sql, max);
     this.#rows = rowDecoder(new Types());
     const { host: _host, port: _port, database: _database, ...credentials } = options;
     this.#elsewhere = options.live ? connect(resolve(options.live, credentials), Math.max(1, options.max ?? 10)) : undefined;
     this.#manager = new LiveManager(this.#link, this.#elsewhere);
-    this.#own = new Scope(this.#link, this.#rows, this.#manager);
+    this.#own = new Scope(this.#link, this.#rows, this.#manager, this.#lanes);
   }
 
   /** A statement as text, with `$1`, `$2` placeholders and its row typed by hand: every row the statement returned. */
@@ -613,13 +628,14 @@ export class Postgres {
    * parameters, role and settings share one rerun.
    */
   as(identity: Identity): Queryable {
-    return new Scope(this.#link, this.#rows, this.#manager, identity);
+    return new Scope(this.#link, this.#rows, this.#manager, this.#lanes, identity);
   }
 
   /** Closes every connection, the live queries' included, once what was sent is answered. */
   async end(): Promise<void> {
     await this.#manager.end();
     await this.#elsewhere?.end();
+    await this.#lanes.end();
     await this.#link.end();
   }
 }
