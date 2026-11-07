@@ -270,25 +270,30 @@ describe("a rerun's limits", { skip: server }, () => {
 
   test("a change that takes past kyber.rerun_timeout to apply ends its query, and the worker goes on", async () => {
     await limits({ "kyber.rerun_timeout": "300" });
-    await sql.query("drop table if exists heavy");
-    await sql.query("create table heavy (id int primary key, s text)");
-    await sql.query("insert into heavy select g, 'x' from generate_series(1, 3) g");
-    const fast = await new Live().subscribe("select id, v from a where id = 1");
-    assert.ok((await fast.next())?.rows);
-    // Quick on what the table holds now, and many seconds on the row to come: on the delta path, no run would have noticed.
-    const heavy = await new Live().subscribe(`select id, ${Array(40).fill("md5(repeat(s, 2000))").join(" || ")} as h from heavy order by id`);
-    assert.ok((await heavy.next())?.rows);
-    const { worker } = await state();
-    const started = Date.now();
-    await sql.query("update heavy set s = repeat('y', 30000) where id = 1");
-    const failed = await heavy.next();
-    assert.equal(failed?.code, "57014");
-    assert.match(failed?.error ?? "", /kyber\.rerun_timeout/);
-    assert.ok(Date.now() - started < 4000, `it took ${Date.now() - started} ms`);
-    await sql.query("update a set v = v + 1 where id = 1");
-    assert.ok((await fast.next())?.edits, "the other live query carried on");
-    assert.equal((await state()).worker, worker);
-    await fast.close();
+    try {
+      await sql.query("drop table if exists heavy");
+      await sql.query("create table heavy (id int primary key, s text)");
+      await sql.query("insert into heavy select g, 'x' from generate_series(1, 3) g");
+      const fast = await new Live().subscribe("select id, v from a where id = 1");
+      assert.ok((await fast.next())?.rows);
+      // Quick on what the table holds now, and many seconds on the row to come: on the delta path, no run would have noticed.
+      const heavy = await new Live().subscribe(`select id, ${Array(40).fill("md5(repeat(s, 2000))").join(" || ")} as h from heavy order by id`);
+      assert.ok((await heavy.next())?.rows);
+      const { worker } = await state();
+      const started = Date.now();
+      await sql.query("update heavy set s = repeat('y', 30000) where id = 1");
+      const failed = await heavy.next();
+      assert.equal(failed?.code, "57014");
+      assert.match(failed?.error ?? "", /kyber\.rerun_timeout/);
+      assert.ok(Date.now() - started < 4000, `it took ${Date.now() - started} ms`);
+      await sql.query("update a set v = v + 1 where id = 1");
+      assert.ok((await fast.next())?.edits, "the other live query carried on");
+      assert.equal((await state()).worker, worker);
+      await fast.close();
+    } finally {
+      // The tests after this one run with no timeout, as a database with no setting does.
+      await limits({ "kyber.rerun_timeout": "0" });
+    }
   });
 
   test("sync() on one client does not wait for a query of its own that its share put off, and on that query waits for its rerun", { timeout: 60_000 }, async () => {
