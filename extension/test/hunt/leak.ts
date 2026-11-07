@@ -1017,7 +1017,7 @@ const workloads: Workload[] = [
       await st.h.ensure(st.c);
       st.sub ??= new Postgres(Object.assign(new URL(c.url), { username: "lk_sub" }).href, { max: 2 });
       const before = (await c.probe.server()).reruns;
-      const r = `lk_role_${c.next()}`;
+      const r = `${DB}_role_${c.next()}`;
       const q = (s: string) => st.w.query(s);
       await q(`create role ${r} nologin`);
       await q(`grant select on lk_role to ${r}`);
