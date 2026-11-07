@@ -486,6 +486,8 @@ const resetWorker = async () => {
 };
 test("kyber.max_worker_memory crossed in one burst: those past it are told, the worker and the rest go on", async () => {
   await setting("kyber.max_worker_memory", "16MB");
+  // Room in the channel for every first result the worker takes, which this reads only after the bursts: otherwise how many reach it before the limit decides whether the channel falls behind first, and is taken.
+  await setting("kyber.delivery_memory", "512MB");
   await resetWorker();
   q(`drop table if exists h_burst; create table h_burst (id int primary key, v int); insert into h_burst select g, g from generate_series(1, 2000) g;`);
   try {
@@ -528,6 +530,7 @@ test("kyber.max_worker_memory crossed in one burst: those past it are told, the 
     await eventually("a new query after they closed", () => first("select count(*) from canary").includes("rows"), 30_000);
   } finally {
     await setting("kyber.max_worker_memory", null);
+    await setting("kyber.delivery_memory", null);
     await resetWorker();
   }
 });
