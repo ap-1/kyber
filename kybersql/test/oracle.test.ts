@@ -141,7 +141,7 @@ describe("the live oracle", { skip }, () => {
       }
     }
     // A clean stream: no result was found to differ from the worker's.
-    assert.deepEqual(lives.map((l) => l.repairs), lives.map(() => 0));
+    assert.deepEqual(lives.map((l) => l.repairCount), lives.map(() => 0));
     if (!standby) {
       const [{ s }] = (await sql.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }];
       assert.ok(JSON.parse(s).families > 0, "the statements with other parameters ran as families");
@@ -361,7 +361,7 @@ describe("the live oracle, the delta path", { skip: skip || (standby ? "the delt
       const state = await server();
       t.diagnostic(`${state.deltas} deltas, ${state.reruns} reruns, ${checked} states checked`);
       assert.ok(state.deltas > state.reruns, `the writes went through the delta path: ${state.deltas} deltas, ${state.reruns} reruns`);
-      assert.deepEqual(lives.map((l) => l.repairs), lives.map(() => 0), "no repair");
+      assert.deepEqual(lives.map((l) => l.repairCount), lives.map(() => 0), "no repair");
       await Promise.all(lives.map((l) => l.close()));
     });
   });

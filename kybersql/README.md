@@ -100,7 +100,7 @@ live.initialData;                                 // the first result, frozen: n
 live.data;                                        // the result now, kept current by every change (a list in place)
 for await (const e of live) …                     // the changes, from when the loop starts; ending it ends only the loop
 for await (const b of live.batches()) …           // { events, value, txids, resynced } per delivery of changes
-live.runs; live.status; live.repairs;             // how many times it ran, its state, how often its result was made again
+live.runCount; live.status; live.repairCount;             // how many times it ran, its state, how often its result was made again
 await live.sync();                                // the result reflects every transaction committed before the call
 await live.awaitTxId(txid);                       // …and this one, once it commits (pg_current_xact_id()::text)
 await live.close();                               // or `await using`, or the signal

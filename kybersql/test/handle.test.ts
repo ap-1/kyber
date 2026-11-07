@@ -340,8 +340,8 @@ describe("a live query's handle", { skip }, () => {
       await count.sync();
       assert.deepEqual(count.data, await c.query("select count(*)::text as n, max(s) as m from t where owner = 1"));
       assert.equal(live.status, "live");
-      assert.equal(live.repairs, 0);
-      assert.equal(count.repairs, 0);
+      assert.equal(live.repairCount, 0);
+      assert.equal(count.repairCount, 0);
       await live.close();
       await count.close();
     };
@@ -436,7 +436,7 @@ describe("a live query's handle", { skip }, () => {
         assert.deepEqual(live.data, [["2", "x"], ["3", "c"]]);
         assert.equal(live.status, "live");
         assert.deepEqual(live.initialData, first);
-        assert.equal(live.repairs, 0);
+        assert.equal(live.repairCount, 0);
         await live.close();
       });
   });

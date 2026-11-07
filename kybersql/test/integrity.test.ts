@@ -132,7 +132,7 @@ describe("the change stream", { skip }, () => {
     await sql.query("insert into integ_rows values (2, 1, 'after')");
     await live.sync();
     const batches = reader.drain();
-    assert.equal(live.repairs, 1);
+    assert.equal(live.repairCount, 1);
     // An empty delivery can find the gap before the second write does, so the repair is not always the last batch.
     assert.ok(batches.some((b) => b.resynced), "the batch after the repair is marked resynced");
     assert.deepEqual(
@@ -148,7 +148,7 @@ describe("the change stream", { skip }, () => {
     once((body) => ({ ...body, n: (body.n as number) - 1 }));
     await sql.query("insert into integ_rows values (10, 2, 'twice')");
     await live.sync();
-    assert.equal(live.repairs, 1);
+    assert.equal(live.repairCount, 1);
     assert.deepEqual(live.data, await fresh(2));
     assert.ok(reader.drain().at(-1)!.resynced);
     await live.close();
@@ -168,7 +168,7 @@ describe("the change stream", { skip }, () => {
     await sql.query("insert into integ_rows values (20, 3, 'right')");
     await live.sync();
     await tracker.sync();
-    assert.equal(live.repairs + tracker.repairs, 1);
+    assert.equal(live.repairCount + tracker.repairCount, 1);
     assert.deepEqual(live.data, [{ id: 20, title: "right" }]);
     assert.deepEqual(tracker.data, [{ id: 20, title: "right" }]);
     assert.deepEqual(seen, ["added right"]);
@@ -183,7 +183,7 @@ describe("the change stream", { skip }, () => {
     once((body) => ({ ...body, edits: (body.edits as [string, number, unknown][]).map((e) => (e[0] === "a" ? [e[0], 0, e[2]] : e)) }));
     await sql.query("insert into integ_rows values (32, 4, 'c')");
     await live.sync();
-    assert.equal(live.repairs, 1);
+    assert.equal(live.repairCount, 1);
     assert.deepEqual(live.data.map((r) => r.id), [30, 31, 32]);
     await live.close();
   });
@@ -199,7 +199,7 @@ describe("the change stream", { skip }, () => {
     await sql.query("update integ_collide set v = $1 where id = 1", [to]);
     await live.sync();
     assert.deepEqual(live.data.map((r) => r.v), [to, "next"]);
-    assert.equal(live.repairs, 0);
+    assert.equal(live.repairCount, 0);
     await live.close();
     await sql.query("drop table integ_collide");
   });
@@ -218,7 +218,7 @@ describe("the change stream", { skip }, () => {
     await sql.query("insert into integ_rows values (9100, 91, 'x')");
     await assert.rejects(reading, /digest/);
     assert.equal(live.status, "error");
-    assert.ok(live.repairs >= 1);
+    assert.ok(live.repairCount >= 1);
     faults.body = undefined;
     await sql.query("delete from integ_rows where owner = 91");
   });
@@ -229,7 +229,7 @@ describe("the change stream", { skip }, () => {
     await sql.query("update integ_rows set title = title || '!' where owner = 5 and id % 3 = 0");
     await sql.query("delete from integ_rows where owner = 5 and id % 4 = 0");
     await live.sync();
-    assert.equal(live.repairs, 0);
+    assert.equal(live.repairCount, 0);
     assert.deepEqual(live.data, await fresh(5));
     await live.close();
   });

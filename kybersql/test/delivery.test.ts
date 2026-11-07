@@ -100,7 +100,7 @@ describe("delivery in shared memory", { skip }, () => {
     while ((await server()).queries > 1 && Date.now() < deadline) await sleep(50);
     assert.equal((await server()).queries, 1, "its subscription is gone");
 
-    assert.equal(healthy.repairs, 0);
+    assert.equal(healthy.repairCount, 0);
     await healthy.close();
   });
 
@@ -126,7 +126,7 @@ describe("delivery in shared memory", { skip }, () => {
     assert.equal(live.data[0]!.body, fresh.body);
     const batches = reader.drain();
     assert.ok(batches.some((b) => b.resynced), "delivered as a resync");
-    assert.equal(live.repairs, 0, "nothing was wrong with the stream");
+    assert.equal(live.repairCount, 0, "nothing was wrong with the stream");
     await live.close();
   });
 
@@ -138,7 +138,7 @@ describe("delivery in shared memory", { skip }, () => {
     );
     lives.forEach((l, i) => assert.equal(l.data[0]!.n, i));
     assert.equal((await server()).evictions, before.evictions);
-    assert.ok(lives.every((l) => l.repairs === 0));
+    assert.ok(lives.every((l) => l.repairCount === 0));
     await Promise.all(lives.map((l) => l.close()));
   });
 

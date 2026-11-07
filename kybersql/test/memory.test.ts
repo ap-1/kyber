@@ -71,7 +71,7 @@ describe("the worker keeps a hash per row", { skip }, () => {
     for (const live of [first, ...joiners]) {
       await live.sync();
       assert.deepEqual(live.data, [...final]);
-      assert.equal(live.repairs, 0);
+      assert.equal(live.repairCount, 0);
     }
     for (const b of firstReader.batches) assert.ok(whole(b.value));
     for (const r of readers) for (const b of r.batches) assert.ok(whole(b.value));
@@ -98,7 +98,7 @@ describe("the worker keeps a hash per row", { skip }, () => {
     const final = await sql.query<Row>(ledger);
     assert.deepEqual(fine.data, [...final]);
     assert.deepEqual(hurt.data, [...final]);
-    assert.equal(fine.repairs + hurt.repairs, 1);
+    assert.equal(fine.repairCount + hurt.repairCount, 1);
     await Promise.all([fine.close(), hurt.close()]);
   });
 
@@ -114,7 +114,7 @@ describe("the worker keeps a hash per row", { skip }, () => {
     await Promise.all(lives.map((l) => l.sync()));
     for (const l of lives) {
       assert.deepEqual(l.data, [{ id: 1, b: "new" }, { id: 2, b: "changed" }]);
-      assert.equal(l.repairs, 0);
+      assert.equal(l.repairCount, 0);
     }
     await Promise.all(lives.map((l) => l.close()));
   });
@@ -132,7 +132,7 @@ describe("the worker keeps a hash per row", { skip }, () => {
     await sql.query("insert into mem_shape (id) values (7)");
     await live.sync();
     assert.deepEqual(live.data, [{ id: 7 }]);
-    assert.equal(live.repairs, 0);
+    assert.equal(live.repairCount, 0);
     await live.close();
   });
 
@@ -277,7 +277,7 @@ describe("kyber.max_worker_memory", { skip }, () => {
     for (const live of lives) {
       await live.sync();
       assert.deepEqual(live.data.find((r) => r.id === 7), row);
-      assert.equal(live.repairs, 0);
+      assert.equal(live.repairCount, 0);
     }
     assert.equal((await server()).worker, worker, "the worker lived through it");
     // What the closed ones held is free again.
@@ -301,7 +301,7 @@ describe("kyber.max_worker_memory", { skip }, () => {
       await sql.query("update big set pad = 'still here' where id = 1");
       await other.sync();
       assert.equal(other.data[0]!.pad, "still here");
-      assert.equal(other.repairs, 0);
+      assert.equal(other.repairCount, 0);
       await heldBelow(limit);
       await other.close();
     } finally {
@@ -360,7 +360,7 @@ describe("kyber.max_worker_memory", { skip }, () => {
       for (const live of lives) {
         await live.sync({ timeout: 30_000 });
         assert.equal(live.data.find((r) => r.id === 5)!.n, 1);
-        assert.equal(live.repairs, 0);
+        assert.equal(live.repairCount, 0);
       }
       assert.equal((await state()).queries, 60, "every query that did not grow runs on");
       // Closing brings it under the limit, and what is new is taken again.

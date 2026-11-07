@@ -217,12 +217,12 @@ export interface LiveQuery<T> extends AsyncIterable<LiveEvent<T>>, AsyncDisposab
   /** The result now: the first, then kept current by every change delivered (a list is changed in place). */
   readonly data: T;
   /** How many times the statement has run: once for the first result, then once per rerun. */
-  readonly runs: number;
+  readonly runCount: number;
   /**
    * How many times the result this client rebuilt from the worker's edits was found not to be the
    * worker's (a delivery missed or seen twice, or a digest that differs) and was made again.
    */
-  readonly repairs: number;
+  readonly repairCount: number;
   /** The changes, as they are delivered after the iteration starts. Ending a loop ends only that loop. */
   [Symbol.asyncIterator](): AsyncIterator<LiveEvent<T>>;
   /** One batch per delivery of changes, with the txids it covers. */
@@ -296,11 +296,11 @@ class LiveHandle<T> implements LiveQuery<T> {
     return this.#data as T;
   }
 
-  get runs(): number {
+  get runCount(): number {
     return this.#sub.runs;
   }
 
-  get repairs(): number {
+  get repairCount(): number {
     return this.#sub.repairs;
   }
 

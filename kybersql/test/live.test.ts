@@ -405,7 +405,7 @@ describe("live queries", { skip }, () => {
       await sql.query(`alter table ${t}_retype alter v type text`);
       await live.sync();
       assert.deepEqual(live.data, [{ id: 1, v: "7" }]);
-      assert.equal(live.repairs, 0);
+      assert.equal(live.repairCount, 0);
       await live.close();
     });
 
@@ -480,7 +480,7 @@ describe("live queries", { skip }, () => {
       }
     }
     // A clean stream: no result was found to differ from the worker's.
-    assert.deepEqual(lives.map((l) => l.repairs), lives.map(() => 0));
+    assert.deepEqual(lives.map((l) => l.repairCount), lives.map(() => 0));
     await Promise.all(lives.map((l) => l.close()));
   });
 });

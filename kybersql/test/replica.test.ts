@@ -253,7 +253,7 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
     const [{ total }] = (await sql.query<{ total: string }>("select sum(v)::text as total from slow")) as [{ total: string }];
     assert.equal(live.data[0]!.total, total);
     assert.equal((await server(standby)).epoch, before.epoch, "the worker went on");
-    assert.equal(live.repairs, 0);
+    assert.equal(live.repairCount, 0);
     await live.close();
     await sql.end();
   });
