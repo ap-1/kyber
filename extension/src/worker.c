@@ -1684,17 +1684,20 @@ typedef struct PlanBucket
 } PlanBucket;
 
 /* A subscription: one client's channel on a query. */
+/* In this order it is 64 bytes, which the allocator gives it exactly; one more would take a chunk of 128, for every subscription. */
 typedef struct Sub
 {
 	int64		id;
 	int64		channel;
-	Oid			owner;			/* the role that subscribed, which reads its results */
 	uint64		lease;			/* the channel's lease it joined under: under another, it is gone */
 	LiveQuery	   *query;
-	bool		fresh;			/* has no result yet: the next run sends it the whole one */
 	int64		delivered;		/* the bodies written to it: the next is number delivered + 1 */
 	TimestampTz warned[2];		/* when it was last warned of each kind (WarningKind) */
+	Oid			owner;			/* the role that subscribed, which reads its results */
+	bool		fresh;			/* has no result yet: the next run sends it the whole one */
 } Sub;
+
+StaticAssertDecl(sizeof(Sub) <= 64, "a subscription fits the allocator's chunk of 64 bytes");
 
 typedef struct SubEntry
 {
