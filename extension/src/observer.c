@@ -139,6 +139,8 @@ typedef struct EstateHooks
 static ExecutorStart_hook_type prev_ExecutorStart = NULL;
 
 static bool capturing = false;
+/* Executors started while a probe runs uncaptured, which only a capture could account for; -1 while none is counted. */
+static int	uncaptured_starts = -1;
 static uint64 generation = 0;
 static MemoryContext cap_cxt = NULL;
 static MemoryContext cap_run_cxt = NULL;	/* what one run recorded: its ranges, keys and scratch */
@@ -1509,6 +1511,8 @@ kyber_ExecutorStart(QueryDesc *queryDesc, int eflags)
 	else
 		standard_ExecutorStart(queryDesc, eflags);
 
+	if (uncaptured_starts >= 0)
+		uncaptured_starts++;
 	if (!capturing || (eflags & EXEC_FLAG_EXPLAIN_ONLY))
 		return;
 	check_plan(queryDesc->plannedstmt);
@@ -1525,6 +1529,18 @@ kyber_ExecutorStart(QueryDesc *queryDesc, int eflags)
 		instrument(queryDesc->planstate, eh);
 		MemoryContextSwitchTo(old);
 	}
+}
+
+void
+kyber_capture_count_starts(bool on)
+{
+	uncaptured_starts = on ? 0 : -1;
+}
+
+int
+kyber_capture_starts(void)
+{
+	return uncaptured_starts;
 }
 
 void

@@ -30,6 +30,8 @@ describe("the delta path", { skip }, () => {
     await sql.query("alter database kyber_test_delta set kyber.delta_check_seconds = 1");
     // What these tests count is the path's own: no change is run on probation but where a test asks for it.
     await sql.query("alter database kyber_test_delta set kyber.delta_probation = 0");
+    // Nor checked in spare time, but where a test asks: a check that meets an invalidation sends its query to a run, which a test counting costs would count.
+    await sql.query("alter database kyber_test_delta set kyber.delta_scrub_share = 0");
     await sql.query(`do $$ begin
       if not exists (select from pg_roles where rolname = 'kyber_delta_reader') then create role kyber_delta_reader; end if;
       if not exists (select from pg_roles where rolname = 'kyber_delta_member') then create role kyber_delta_member; end if;
@@ -763,9 +765,9 @@ describe("the delta path", { skip }, () => {
     await sql.query(`analyze ${t}`);
     const text = `select id, md5(repeat(title, 300000)) as sum, n from ${t} where owner = 25 order by id limit 3`;
     const live = await sql.watch<{ n: number }>(text, [], { key: (r: any) => r.id });
-    // The first probe plans the probe, which a statement does once, so the second is the one measured.
+    // The first probe plans the probe, which a statement does once; the rule weighs probes once three more are measured.
     await same(live, text, [], () => sql.query(`update ${t} set n = n + 1 where id = 25`), delta, "the first change is probed");
-    await same(live, text, [], () => sql.query(`update ${t} set n = n + 1 where id = 25`), delta, "one change costs less than a run");
+    for (let i = 0; i < 3; i++) await same(live, text, [], () => sql.query(`update ${t} set n = n + 1 where id = 25`), delta, `one change costs less than a run, measured ${i + 1}`);
     const a = await server();
     await sql.query(`update ${t} set n = n + 1 where owner = 25`);
     await live.sync();
@@ -789,15 +791,45 @@ describe("the delta path", { skip }, () => {
     const live = await sql.watch(text, []);
     // A change to the other table runs, so that the last run's cost is a kept plan's.
     await same(live, text, [], () => sql.query("update delta_tags set name = name where item = 2"), rerun, "the other table's change");
-    // The first probe plans the probe, which a statement does once, so the second is the one measured.
+    // The first probe plans the probe, which a statement does once; the rule weighs probes once three more are measured.
     await same(live, text, [], () => sql.query("update delta_items set title = title || 'x' where id = 1"), delta, "the first change is probed");
-    await same(live, text, [], () => sql.query("update delta_items set title = title || 'x' where id = 1"), delta, "the second is probed, and its cost measured");
+    for (let i = 0; i < 3; i++) await same(live, text, [], () => sql.query("update delta_items set title = title || 'x' where id = 1"), delta, `change ${i + 2} is probed, and its cost measured`);
     const a = await server();
-    for (let i = 0; i < 15; i++) await same(live, text, [], () => sql.query("update delta_items set title = title || 'x' where id = 1"), rerun, `change ${i + 3} runs`);
+    for (let i = 0; i < 15; i++) await same(live, text, [], () => sql.query("update delta_items set title = title || 'x' where id = 1"), rerun, `change ${i + 5} runs`);
     const b = await server();
     if (b.delta_revalidations === a.delta_revalidations) assert.equal(b.delta_breaks - a.delta_breaks, 15, "the breaker says so");
     await same(live, text, [], () => sql.query("update delta_items set title = title || 'x' where id = 1"), delta, "the sixteenth is probed again");
     await same(live, text, [], () => sql.query("update delta_items set title = title || 'x' where id = 1"), rerun, "and runs after it, the probe still costing more");
+    await live.close();
+  });
+
+  test("a probe's time counts toward kyber.rerun_max_share: a slow probe's query waits its turn, as a slow run's does", async () => {
+    await sql.query("create table delta_slow (id int primary key, owner int not null, s text) with (autovacuum_enabled = false)");
+    await sql.query("create index on delta_slow (owner)");
+    await sql.query("insert into delta_slow select g, case when g <= 10 then 1 else 2 + g % 50 end, repeat('a', 81) || 'b' from generate_series(1, 2000) g");
+    await sql.query("analyze delta_slow");
+    // A target that backtracks for tens of milliseconds a row: a probe costs one row's, a run ten, so the cost rule keeps it on probes.
+    const text = "select id, length(regexp_replace(s, '^(a+)\\1(a+)\\2(a+)\\3(a+)\\4b$', 'z')) as l from delta_slow where owner = 1 order by id";
+    const live = await sql.watch(text, []);
+    await live.sync();
+    const write = async (id: number) => {
+      const started = Date.now();
+      await sql.query(`update delta_slow set s = s where id = ${id}`);
+      await live.sync();
+      return Date.now() - started;
+    };
+    // The first probe plans; then each is measured and charged.
+    await write(1);
+    await write(2);
+    // Past the turn the last probe was charged for, a change is reflected in about a probe's time; right after one, it waits.
+    await sleep(1500);
+    const a = await server();
+    const alone = await write(3);
+    const next = await write(4);
+    const b = await server();
+    assert.equal(b.deltas - a.deltas, 2, "both were probed");
+    assert.ok(next >= 3 * alone, `the change right after a slow probe waited its turn: ${next} ms against ${alone} ms`);
+    assert.deepEqual(live.data, await sql.query(text));
     await live.close();
   });
 
@@ -1173,8 +1205,87 @@ describe("the delta path", { skip }, () => {
       await Promise.all(lives.map((l) => l.close()));
     } finally {
       await admin.query("alter database kyber_test_delta set kyber.delta_check_seconds = 1");
-      await admin.query("alter database kyber_test_delta reset kyber.delta_scrub_share");
+      await admin.query("alter database kyber_test_delta set kyber.delta_scrub_share = 0");
       await admin.query("alter database kyber_test_delta reset plan_cache_mode");
+      await restart();
+    }
+  });
+
+  test("a result built wrong on probation for one role takes the statement off the path for every role at once", { timeout: 60_000 }, async (t) => {
+    const [{ faults }] = (await sql.query<{ faults: string | null }>("select current_setting('kyber.delta_faults', true) as faults")) as [{ faults: string | null }];
+    if (faults === null) return t.skip("kyber was built without -DKYBER_FAULTS, which plants the wrong result this needs");
+    const restart = async () => {
+      await admin.query("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_delta' and backend_type = 'kyber worker'");
+      for (let i = 0; i < 100 && (await admin.query("select 1 from pg_replication_slots where database = 'kyber_test_delta' and active")).length > 0; i++) await sleep(50);
+    };
+    const tab = await table();
+    // The reader sees only rows with no title, so no probe of its finds a text value to build wrong; the member sees them all.
+    await sql.query(`update ${tab} set title = null where owner = 21 and id % 80 = 21`);
+    await sql.query(`alter table ${tab} enable row level security`);
+    await sql.query(`create policy titles on ${tab} using (title is null or current_user <> 'kyber_delta_reader')`);
+    await sql.query("grant usage on schema public to kyber_delta_reader, kyber_delta_member");
+    await sql.query(`grant select on ${tab} to kyber_delta_reader, kyber_delta_member`);
+    const text = `select id, title from ${tab} where owner = 21 order by id`;
+    const asReader = sql.as({ role: "kyber_delta_reader" });
+    const asMember = sql.as({ role: "kyber_delta_member" });
+    await admin.query("alter database kyber_test_delta set kyber.delta_faults = 1");
+    await admin.query("alter database kyber_test_delta set kyber.delta_probation = 2");
+    await restart();
+    try {
+      const b = await asReader.watch<{ id: number; title: string | null }>(text, []);
+      await b.sync();
+      // Two changes the reader sees, on rows with no title: its probation passes, and no fault is spent.
+      for (const id of [21, 101]) await costs(b, () => sql.query(`update ${tab} set title = null where id = ${id}`), rerun, `the reader's probation, ${id}`);
+      assert.deepEqual(b.data, await asReader.query(text));
+      const a = await asMember.watch<{ id: number; title: string | null }>(text, []);
+      await a.sync();
+      const before = await server();
+      // A change the member sees with its title: the member's probation finds the planted fault.
+      await sql.query(`update ${tab} set title = 'changed' where id = 61`);
+      await a.sync();
+      await b.sync();
+      let after = await server();
+      for (const deadline = Date.now() + 5000; after.delta_queries > 0 && Date.now() < deadline; await sleep(20)) after = await server();
+      assert.equal(after.probation_failures - before.probation_failures, 1, "the member's probation caught it");
+      assert.equal(after.delta_queries, 0, "and neither query is on the path, the reader's no more than the member's");
+      await costs(b, () => sql.query(`update ${tab} set title = null where id = 181`), { reruns: 2, deltas: 0 }, "a change both read runs for both");
+      await a.sync();
+      assert.deepEqual(b.data, await asReader.query(text));
+      assert.deepEqual(a.data, await asMember.query(text));
+      await Promise.all([a.close(), b.close()]);
+    } finally {
+      await admin.query("alter database kyber_test_delta reset kyber.delta_faults");
+      await admin.query("alter database kyber_test_delta set kyber.delta_probation = 0");
+      await restart();
+    }
+  });
+
+  test("the scrub goes round again: a query checked once is checked again each period, with no change since", { timeout: 60_000 }, async () => {
+    const restart = async () => {
+      await admin.query("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_delta' and backend_type = 'kyber worker'");
+      for (let i = 0; i < 100 && (await admin.query("select 1 from pg_replication_slots where database = 'kyber_test_delta' and active")).length > 0; i++) await sleep(50);
+    };
+    const tab = await table();
+    const text = `select id, title from ${tab} where owner = 23 order by id`;
+    // A missed change leaves no change to queue a check by: only going round finds what it left.
+    await admin.query("alter database kyber_test_delta set kyber.delta_scrub_share = 5");
+    await restart();
+    try {
+      const live = await sql.watch(text, []);
+      await live.sync();
+      const a = await server();
+      await sql.query(`update ${tab} set title = 'once' where id = 23`);
+      await live.sync();
+      let b = await server();
+      for (const deadline = Date.now() + 10_000; b.delta_checks - a.delta_checks < 1 && Date.now() < deadline; await sleep(20)) b = await server();
+      assert.equal(b.deltas - a.deltas, 1);
+      await sleep(3500);
+      const c = await server();
+      assert.ok(c.delta_checks - b.delta_checks >= 2, `checked ${c.delta_checks - b.delta_checks} times more in 3.5 s of a 1 s period, with no change`);
+      assert.equal(c.delta_mismatches, a.delta_mismatches);
+      await live.close();
+    } finally {
+      await admin.query("alter database kyber_test_delta set kyber.delta_scrub_share = 0");
       await restart();
     }
   });
@@ -1208,7 +1319,7 @@ describe("the delta path", { skip }, () => {
     } finally {
       await admin.query("alter database kyber_test_delta reset kyber.delta_faults");
       await admin.query("alter database kyber_test_delta set kyber.delta_check_seconds = 1");
-      await admin.query("alter database kyber_test_delta reset kyber.delta_scrub_share");
+      await admin.query("alter database kyber_test_delta set kyber.delta_scrub_share = 0");
       await restart();
     }
   });

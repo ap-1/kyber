@@ -101,6 +101,37 @@ describe("the delta path's hazards", { skip }, () => {
       true,
     ));
 
+  test("a built-in that reads a table through an executor of its own, table_to_xml of a regclass column: what it reads reaches the query", () =>
+    scenario(
+      ["create table p13 (id int primary key, v text)", "insert into p13 values (1, 'before')", "create table t13 (id int primary key, owner int not null, src regclass, show bool not null default false)", "create index on t13 (owner)", "insert into t13 select g, g % 50, 'p13', false from generate_series(1, 2000) g", "analyze p13, t13"],
+      "select id, case when show then table_to_xml(src, false, false, '') end as x from t13 where owner = 1 order by id",
+      ["update t13 set show = false where id = 51", "update t13 set show = true where id = 51", "update p13 set v = 'after'", "insert into p13 values (2, 'two')", "update t13 set owner = 1 where id = 2", "update p13 set v = 'again'"],
+      true,
+    ));
+
+  test("a partition whose replica identity does not carry the key, NOTHING or an index of part of it: it runs", async () => {
+    await scenario(
+      ["create table a14 (id int not null, owner int not null, x int, primary key (id, owner)) partition by list (owner)", "create table a14_a partition of a14 for values in (1, 2)", "create table a14_b partition of a14 for values in (3, 4)", "insert into a14 select g, 1 + g % 4, g % 100 from generate_series(1, 400) g", "alter table a14_b replica identity nothing", "analyze a14"],
+      "select id, owner, x from a14 where x < 10 order by x, id, owner",
+      ["update a14 set x = 5 where id = 300", "update a14 set id = id + 10000 where id = 303", "update a14 set owner = 3 where id = 301"],
+      false,
+    );
+    await scenario(
+      ["create table a15 (id int not null, owner int not null, x int, primary key (id, owner)) partition by list (owner)", "create table a15_a partition of a15 for values in (1, 2)", "create table a15_b partition of a15 for values in (3, 4)", "insert into a15 select g, 1 + g % 4, g % 100 from generate_series(1, 400) g", "create unique index a15_a_id on a15_a (id)", "alter table a15_a replica identity using index a15_a_id", "analyze a15"],
+      "select id, owner, x from a15 where x < 10 order by x, id, owner",
+      ["update a15 set x = 5 where id = 300", "update a15 set owner = 2 where id = 304"],
+      false,
+    );
+  });
+
+  test("a partition's replica identity set to NOTHING under a live query on the path", () =>
+    scenario(
+      ["create table a16 (id int not null, owner int not null, x int, primary key (id, owner)) partition by list (owner)", "create table a16_a partition of a16 for values in (1, 2)", "create table a16_b partition of a16 for values in (3, 4)", "insert into a16 select g, 1 + g % 4, g % 100 from generate_series(1, 400) g", "analyze a16"],
+      "select id, owner, x from a16 where x < 10 order by x, id, owner",
+      ["update a16 set x = 5 where id = 300", "alter table a16_b replica identity nothing", "update a16 set id = id + 10000 where id = 303", "update a16 set x = 7 where id = 300", "update a16 set id = id + 10000 where id = 307"],
+      true,
+    ));
+
   test("keys swapped under a deferrable key, which no replica identity takes rows by: it runs", () =>
     scenario(
       ["create table i5 (id int primary key deferrable initially immediate, owner int, x int)", "create index on i5 (owner)", "insert into i5 select g, g % 3, g from generate_series(1, 30) g", "analyze i5"],
@@ -130,6 +161,37 @@ describe("the delta path's hazards", { skip }, () => {
       ["create table i12 (id int primary key, owner int, n int)", "create index on i12 (owner)", "insert into i12 select g, 1, g * 10 from generate_series(1, 10) g", "analyze i12"],
       "select id, n from i12 where owner = 1 order by n",
       ["update i12 set n = 35 where id = 1", "update i12 set n = 50 where id = 2", "update i12 set n = 50 where id = 9", "insert into i12 values (11, 1, 70)", "update i12 set n = 1000 where id = 5"],
+      true,
+    ));
+
+  test("a sort value that moves while its row prints the same: at extra_float_digits 0, 0.3 and 0.30000000000000004 print alike", async () => {
+    // A role's own setting, which a subscriber's identity cannot set: the worker takes it as a login would.
+    await sql.query("do $$ begin if not exists (select from pg_roles where rolname = 'kyber_hazard_floats') then create role kyber_hazard_floats nologin; end if; end $$");
+    await sql.query("alter role kyber_hazard_floats set extra_float_digits = 0");
+    for (const q of ["create table f18 (id int primary key, owner int not null, x float8)", "create index on f18 (owner)", "insert into f18 values (100001, 1, 0.3), (100002, 1, 0.3), (100003, 2, 0.3)", "insert into f18 select g, 3, 1 from generate_series(1, 2000) g", "analyze f18", "grant select on f18 to kyber_hazard_floats"]) await sql.query(q);
+    const text = "select id, x from f18 where owner = 1 and x < 1 order by x";
+    const fresh = () => sql.transaction(async (tx) => {
+      await tx.query("set local extra_float_digits = 0");
+      await tx.query("set local role kyber_hazard_floats");
+      return await tx.query(text);
+    });
+    const live = await sql.as({ role: "kyber_hazard_floats" }).watch(text, []);
+    await live.sync();
+    const a = await server();
+    for (const write of ["update f18 set x = 0.30000000000000004 where id = 100002", "update f18 set x = 0.3000000000000001 where id = 100001", "update f18 set x = 0.30000000000000004 where id = 100002", "update f18 set x = 0.3 where id = 100001"]) {
+      await sql.query(write);
+      await live.sync();
+      assert.deepEqual(live.data, await fresh(), `after ${write}`);
+    }
+    assert.ok((await server()).deltas > a.deltas, "the path took some of them");
+    await live.close();
+  });
+
+  test("a sort value that moves while its row prints the same: two overloads of one name as regproc", () =>
+    scenario(
+      ["create function f19(int) returns int language sql immutable as 'select 1'", "create function f19(text) returns int language sql immutable as 'select 2'", "create table r19 (id int primary key, owner int not null, fn regproc)", "create index on r19 (owner)", "insert into r19 select g, g % 50, (select min(oid) from pg_proc where proname = 'f19') from generate_series(1, 2000) g", "update r19 set fn = (select max(oid) from pg_proc where proname = 'f19') where id = 50", "analyze r19"],
+      "select id, fn from r19 where owner = 0 order by fn, id",
+      ["update r19 set fn = (select max(oid) from pg_proc where proname = 'f19') where id = 100", "update r19 set fn = (select min(oid) from pg_proc where proname = 'f19') where id = 50", "update r19 set fn = (select max(oid) from pg_proc where proname = 'f19') where id = 150"],
       true,
     ));
 

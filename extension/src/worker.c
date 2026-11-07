@@ -1669,11 +1669,15 @@ typedef struct DeltaQuery
 	float8		change_cost;	/* what probing one key has cost it, in microseconds of the worker's CPU, at its least of late */
 	float8		run_cost;		/* what its last run cost, likewise */
 	int			cost_runs;		/* the turns in a row its probes' cost sent to runs */
+	int			cost_probes;	/* the probes change_cost has taken in */
 	/* Holding the built result against a real one, every so often */
 	bool		check;			/* its next turn checks */
 	bool		check_queued;	/* on the queue of checks to come: it took a change since its last */
 	dlist_node	check_node;
 	TimestampTz check_due;
+	bool		in_rounds;		/* on the scrub's rounds: it has taken a change on the path */
+	dlist_node	rounds_node;
+	TimestampTz checked;		/* when it was last checked */
 	bool		suspect;		/* its last check differed: is a commit it had not decoded yet the reason? */
 	bool		suspect_hit;	/* a commit reached it since, from before the check's position */
 	XLogRecPtr	suspect_lsn;	/* the check's position, past every commit its snapshot showed */
@@ -1804,6 +1808,8 @@ static uint64 kept_results = 0;	/* results runs kept: tells a turn that ran from
 static uint64 off_path[KYBER_OFF_PATH];
 static int	noff_path = -1;
 static dlist_head check_queue = DLIST_STATIC_INIT(check_queue);
+/* Every query that has taken a change on the path, the one checked longest ago first: the scrub's rounds. */
+static dlist_head scrub_rounds = DLIST_STATIC_INIT(scrub_rounds);
 static List *suspects = NIL;
 static HTAB *kept_plans = NULL;
 static int32 ncoarse = 0;
@@ -2094,6 +2100,7 @@ budget_used(void)
 
 static Size plan_bytes(SPIPlanPtr plan);
 static bool off_the_path(LiveQuery *q);
+static void statement_leaves_path(LiveQuery *failed);
 
 /* A kept plan goes, and what the budget counted for it when it was made: a sweep frees every plan at once, and the reruns after it make each again. */
 static void
@@ -2222,6 +2229,8 @@ delta_leave(LiveQuery *q)
 	delta_forget(q);
 	if (d->check_queued)
 		dlist_delete(&d->check_node);
+	if (d->in_rounds)
+		dlist_delete(&d->rounds_node);
 	if (d->suspect)
 		suspects = list_delete_ptr(suspects, q);
 	pfree(d);
@@ -5425,6 +5434,7 @@ typedef struct DeltaOutcome
 	StringInfoData edits;
 	List	   *touched;		/* every key they named */
 	uint64		seen;			/* the invalidations the probes ran under */
+	double		elapsed_ms;		/* what its probes and merge took, with its share of what the batch's probes shared: what kyber.rerun_max_share charges it */
 } DeltaOutcome;
 
 /* A statement's text hashed, as the list of those off the path knows it. */
@@ -5553,6 +5563,7 @@ delta_finish(LiveQuery *q, Snapshot snap)
 
 	d->outcome = NULL;
 	q->lock_waits = 0;
+	charge_rerun(q, o->elapsed_ms);
 	old = MemoryContextSwitchTo(r->seed_cxt);
 	kyber_delta_apply(q->kept->delta, &o->merge, &held, &r->capacity);
 	MemoryContextSwitchTo(old);
@@ -5651,6 +5662,12 @@ delta_finish(LiveQuery *q, Snapshot snap)
 	}
 	list_free(named);
 	deltas++;
+	if (!d->in_rounds)
+	{
+		d->in_rounds = true;
+		d->checked = GetCurrentTimestamp();
+		dlist_push_tail(&scrub_rounds, &d->rounds_node);
+	}
 	if (kyber_delta_check_seconds > 0 && !d->check_queued)
 	{
 		d->check_due = TimestampTzPlusMilliseconds(GetCurrentTimestamp(), kyber_delta_check_seconds * (int64) 1000);
@@ -5694,6 +5711,12 @@ delta_check_judge(LiveQuery *q, LiveResult *result, uint64 before)
 
 	d->check = false;
 	delta_checks++;
+	d->checked = GetCurrentTimestamp();
+	if (d->in_rounds)
+	{
+		dlist_delete(&d->rounds_node);
+		dlist_push_tail(&scrub_rounds, &d->rounds_node);
+	}
 	/* It fails, or the plan moved under it: the query's own run says what is true now. */
 	if (result == NULL || invalidations != before)
 	{
@@ -5751,12 +5774,36 @@ delta_checks_due(void)
 }
 
 /*
- * Scrubbing: while the worker has nothing else to do, the queries that took changes longest ago are checked now rather than at their time, within kyber.delta_scrub_share of the worker's time, so a wrong state lasts milliseconds on a quiet server rather than a check period. Each turn takes the oldest query's statement whole, every query of its kept plan queued for a check, which then run as one family (run_batch). A query whose last run took a batch's time (KYBER_BATCH_MAX_MS) or more waits for its time: a commit that comes while it is checked waits for it.
+ * Scrubbing: while the worker has nothing else to do, queries on the path are checked before their time, within kyber.delta_scrub_share of the worker's time, so a wrong state lasts milliseconds on a quiet server rather than a check period. Those that took a change since their last check go first, oldest first. When none waits, the scrub goes on round every query that has ever taken a change, the one checked longest ago first, each at most once a check period: a change no commit reported (a miss of the path's or the decoder's) leaves no change to queue a check by, and a query found right once can go wrong later. Each turn takes one statement whole, every query of its kept plan the turn finds, which then run as one family (run_batch). A query whose last run took a batch's time (KYBER_BATCH_MAX_MS) or more waits for its time: a commit that comes while it is checked waits for it.
  */
 static double scrub_tokens_us = 0;
 static TimestampTz scrub_last = 0;
 static bool scrubbing = false;
 static uint64 scrubs = 0;
+
+/* A query the scrub may take now. */
+static bool
+scrubbable(LiveQuery *q, KeptPlan *k)
+{
+	return !q->dead && !q->dirty && !q->delta->suspect && q->last_ms < KYBER_BATCH_MAX_MS && (k == NULL || q->kept == k);
+}
+
+static void
+scrub_take(LiveQuery *q)
+{
+	DeltaQuery *d = q->delta;
+
+	if (d->check_queued)
+	{
+		dlist_delete(&d->check_node);
+		d->check_queued = false;
+	}
+	d->check = true;
+	mark_dirty(q);
+	if (XLogRecPtrIsInvalid(q->pending))
+		q->pending = dctx->reader->EndRecPtr;
+	scrubs++;
+}
 
 static bool
 scrub_due(void)
@@ -5765,8 +5812,9 @@ scrub_due(void)
 	dlist_mutable_iter iter;
 	KeptPlan   *k = NULL;
 	int			n = 0;
+	int			looked = 0;
 
-	if (kyber_delta_scrub_share <= 0 || dlist_is_empty(&check_queue))
+	if (kyber_delta_scrub_share <= 0 || kyber_delta_check_seconds <= 0 || (dlist_is_empty(&check_queue) && dlist_is_empty(&scrub_rounds)))
 		return false;
 	now = GetCurrentTimestamp();
 	/* Time earns a share of itself, up to 50 ms of it; a scrub's batch spends what it cost. */
@@ -5778,22 +5826,29 @@ scrub_due(void)
 	dlist_foreach_modify(iter, &check_queue)
 	{
 		DeltaQuery *d = dlist_container(DeltaQuery, check_node, iter.cur);
-		LiveQuery  *q = d->query;
 
-		if (q->dead || q->dirty || d->suspect || q->last_ms >= KYBER_BATCH_MAX_MS || (k != NULL && q->kept != k))
+		if (!scrubbable(d->query, k))
 			continue;
-		if (k == NULL)
-			k = q->kept;
-		dlist_delete(&d->check_node);
-		d->check_queued = false;
-		d->check = true;
-		mark_dirty(q);
-		if (XLogRecPtrIsInvalid(q->pending))
-			q->pending = dctx->reader->EndRecPtr;
-		scrubs++;
+		k = d->query->kept;
+		scrub_take(d->query);
 		if (++n == KYBER_FAMILY_MAX_QUERIES || k == NULL)
 			break;
 	}
+	/* The rounds, checked longest ago first: a query checked within the period is not due, nor is any after it. */
+	if (n == 0)
+		dlist_foreach_modify(iter, &scrub_rounds)
+		{
+			DeltaQuery *d = dlist_container(DeltaQuery, rounds_node, iter.cur);
+
+			if (d->checked > TimestampTzPlusMilliseconds(now, -(int64) kyber_delta_check_seconds * 1000) || ++looked > 4 * KYBER_FAMILY_MAX_QUERIES)
+				break;
+			if (!scrubbable(d->query, k))
+				continue;
+			k = d->query->kept;
+			scrub_take(d->query);
+			if (++n == KYBER_FAMILY_MAX_QUERIES || k == NULL)
+				break;
+		}
 	scrubbing = n > 0;
 	return scrubbing;
 }
@@ -5956,6 +6011,8 @@ finish_run(LiveQuery *q, RunTurn turn, LiveResult *result, ErrorData *error, Str
 	SharedBody	one_whole;
 	SharedBody	one_edit;
 	bool		grew;
+	bool		take_cost;
+	double		own_started = worker_cpu_us();
 
 	/*
 	 * It met a lock (a migration waits for one, and the table's queries queue behind it). That is no failure, and no rerun: the query stays dirty, with its commits, and its subscribers see nothing until it runs.
@@ -6047,9 +6104,8 @@ finish_run(LiveQuery *q, RunTurn turn, LiveResult *result, ErrorData *error, Str
 		}
 	}
 	delta_register(q, result);
-	/* A run that planned costs more than the next will, which errs toward probing; a probe that planned is not taken at all (probe_prepare), since its error would send the statement to runs. */
-	if (q->delta && (!result->cold || q->delta->run_cost == 0))
-		q->delta->run_cost = cpu_us;
+	/* A run that planned costs more than the next will, which errs toward probing; a probe that planned is not taken at all (probe_prepare), since its error would send the statement to runs. What a run costs is all it costs, its read set, diff and delivery with its execution, as a probe's is its merge and edits with its probes: taken once it is delivered. */
+	take_cost = q->delta && (!result->cold || q->delta->run_cost == 0);
 
 	columns = q->result == NULL || !same_columns(q->result, result);
 	initStringInfo(&whole);
@@ -6112,6 +6168,8 @@ finish_run(LiveQuery *q, RunTurn turn, LiveResult *result, ErrorData *error, Str
 	release_body(&one_whole);
 	release_body(&one_edit);
 	list_free(txids);
+	if (take_cost && q->delta)
+		q->delta->run_cost = cpu_us + (worker_cpu_us() - own_started);
 	warn_if_slow(q, elapsed_us / 1000.0);
 	/* A first result that found no room: the query waits, and when there is room runs again. */
 	if (has_fresh(q))
@@ -6182,9 +6240,40 @@ probation_turn(LiveQuery *q, MemoryContext run, Snapshot *snap, bool *wrote)
 			 errdetail("Statement: %s", q->query),
 			 errhint("A bug in kyber's delta path, or a change no commit reports; the run's result was delivered, and kyber.delta_path = off avoids the path altogether.")));
 	put_off_path(q);
-	/* Every query on its plan runs from its next turn: none has a classification to probe by. */
-	free_delta_plan(k->delta);
-	k->delta = NULL;
+	statement_leaves_path(q);
+}
+
+/*
+ * A probation failure says what it says of the statement, not of one kept plan: every other role, set of settings and of parameter types holds a kept plan of its own, classified alike and past its probation perhaps. Each leaves the path at once, with every query on it, and those queries run now, since what they hold may have been built by the same rules; the one that failed has just run.
+ */
+static void
+statement_leaves_path(LiveQuery *failed)
+{
+	HASH_SEQ_STATUS seq;
+	QueryEntry *e;
+
+	hash_seq_init(&seq, queries);
+	while ((e = hash_seq_search(&seq)) != NULL)
+	{
+		LiveQuery  *m = e->query;
+
+		if (m->kept == NULL || m->dead || strcmp(m->query, failed->query) != 0)
+			continue;
+		if (m->kept->delta)
+		{
+			free_delta_plan(m->kept->delta);
+			m->kept->delta = NULL;
+		}
+		if (m->delta == NULL)
+			continue;
+		delta_leave(m);
+		if (m != failed)
+		{
+			mark_dirty(m);
+			if (XLogRecPtrIsInvalid(m->pending))
+				m->pending = dctx->reader->EndRecPtr;
+		}
+	}
 }
 
 /*
@@ -6548,6 +6637,7 @@ typedef struct ProbeTurn
 	LiveQuery  *q;
 	int			nkeys;
 	double		cpu_us;
+	double		elapsed_us;
 } ProbeTurn;
 
 static bool
@@ -6602,10 +6692,13 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 		ProbeTurn  *turns = palloc0(sizeof(ProbeTurn) * list_length(members));
 		int			nturns = 0;
 		instr_time	probes_started;
+		instr_time	prepare_started;
+		double		members_elapsed = 0;
 		double		batch_cpu = worker_cpu_us();
 		double		members_cpu = 0;
 		uint64		offs = one_offs;
 
+		INSTR_TIME_SET_CURRENT(prepare_started);
 		enter_role(q, &save_user, &save_sec);
 		apply_settings(q);
 		arm_rerun_limits(q);
@@ -6638,8 +6731,10 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 			elog(ERROR, "kyber: this probe's plan needs an executor per run");
 		}
 		whole = false;
-		/* A plan of the driving table alone, which calls only built-in functions, reads nothing a read set has to hear of. */
-		capture = !(list_length(stmt->relationOids) == 1 && linitial_oid(stmt->relationOids) == relid);
+		/*
+		 * A plan of the driving table alone, which calls only built-in functions, reads nothing else through its own nodes, and a capture of it would record only what the merge reads from its rows: it goes uncaptured, which costs a probe less. A built-in function can still read a table through an executor of its own (table_to_xml of a regclass column, over SPI), which no plan names: every executor started under an uncaptured probe is counted, and one sends its query to a run and the statement's probes to capturing.
+		 */
+		capture = kyber_delta_captures(k->delta) || !(list_length(stmt->relationOids) == 1 && linitial_oid(stmt->relationOids) == relid);
 		if (!capture)
 			kyber_capture_reset();
 		nkeys = kyber_delta_key(k->delta, &keyatts, &keytypes);
@@ -6686,6 +6781,8 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 		ev = kyber_delta_eval_begin(k->delta, q->nptypes, q->ptypes);
 		qd = CreateQueryDesc(stmt, q->query, GetActiveSnapshot(), InvalidSnapshot, &dest.pub, params, NULL, 0);
 		ExecutorStart(qd, EXEC_FLAG_REWIND);
+		if (!capture)
+			kyber_capture_count_starts(true);
 		no_param = list_length(stmt->paramExecTypes);
 		initStringInfo(&others);
 		INSTR_TIME_SET_CURRENT(probes_started);
@@ -6701,8 +6798,10 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 			List	   *extend = NIL;
 			List	   *extend_len = NIL;
 			double		member_cpu = worker_cpu_us();
+			instr_time	member_started;
 			int			j;
 
+			INSTR_TIME_SET_CURRENT(member_started);
 			if (nturns >= KYBER_FAMILY_MAX_QUERIES)
 				break;
 			if (nturns > 0)
@@ -6765,6 +6864,12 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 					elog(ERROR, "kyber: an invalidation arrived during a probe");
 				if (capture && kyber_capture_refused())
 					elog(ERROR, "kyber: a probe was refused");
+				if (!capture && kyber_capture_starts() > 0)
+				{
+					kyber_delta_must_capture(k->delta);
+					answered = false;
+					break;
+				}
 				/* Past a limit, a key a probe cannot make, or the driving table read twice: a run says what is so. */
 				if (dest.over || dest.result->seed_failed || (capture && kyber_capture_scans(driving, ndriving) > 1))
 				{
@@ -6843,13 +6948,35 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 			turns[nturns].nkeys = nprobed;
 			turns[nturns].cpu_us = worker_cpu_us() - member_cpu;
 			members_cpu += turns[nturns].cpu_us;
+			{
+				instr_time	member_ended;
+
+				INSTR_TIME_SET_CURRENT(member_ended);
+				INSTR_TIME_SUBTRACT(member_ended, member_started);
+				turns[nturns].elapsed_us = INSTR_TIME_GET_MICROSEC(member_ended);
+				members_elapsed += turns[nturns].elapsed_us;
+			}
 			nturns++;
 		}
+		kyber_capture_count_starts(false);
 		ExecutorFinish(qd);
 		ExecutorEnd(qd);
 		FreeQueryDesc(qd);
 		kyber_delta_eval_end(ev);
 		ReleaseCachedPlan(cplan, CurrentResourceOwner);
+		/* What each query's turn took, with its share of what the batch's probes shared: a probe is held to kyber.rerun_max_share as a run is, when its outcome is written (delta_finish). */
+		if (nturns > 0)
+		{
+			instr_time	prepare_ended;
+			double		shared;
+
+			INSTR_TIME_SET_CURRENT(prepare_ended);
+			INSTR_TIME_SUBTRACT(prepare_ended, prepare_started);
+			shared = Max(INSTR_TIME_GET_MICROSEC(prepare_ended) - members_elapsed, 0) / nturns;
+			for (i = 0; i < nturns; i++)
+				if (turns[i].q->delta->outcome)
+					turns[i].q->delta->outcome->elapsed_ms = (turns[i].elapsed_us + shared) / 1000.0;
+		}
 		/* What a key cost: its own probes and merge, and its share of what the batch's probes share, as a family's runs are counted (run_batch). It falls at once and rises slowly: a process descheduled mid-probe says nothing of the probe. */
 		if (nturns > 0 && one_offs == offs)
 		{
@@ -6861,6 +6988,7 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 				double		each = (turns[i].cpu_us + shared) / Max(turns[i].nkeys, 1);
 
 				d->change_cost = d->change_cost > 0 && each > d->change_cost ? 0.9 * d->change_cost + 0.1 * each : each;
+				d->cost_probes++;
 			}
 		}
 		disarm_rerun_limits();
@@ -6883,6 +7011,7 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 		bool		blocked;
 
 		hold_cancel();
+		kyber_capture_count_starts(false);
 		MemoryContextSwitchTo(batch);
 		e = CopyErrorData();
 		blocked = met_lock_timeout(e, rerun_started);
@@ -7049,7 +7178,8 @@ run_batch(void)
 
 		if (q->dead)
 			continue;
-		if (rerun_deferred(q, now))
+		/* A check is held to the scrub's share or to its period, not to kyber.rerun_max_share: it is not the query's turn, and a probe's charge would otherwise part the checks of one plan that came due together. */
+		if (!check_turn(q) && rerun_deferred(q, now))
 		{
 			warn_if_delayed(q, now);
 			continue;
@@ -7117,9 +7247,9 @@ run_batch(void)
 			if (q->delta == NULL || q->delta->rerun || q->delta->changes == NIL || q->kept == NULL || q->kept->delta == NULL)
 				continue;
 			/*
-			 * The breaker: a run costs the same however many commits it answers for, and each key a probe runs for costs its own. Where these keys would cost more than the last run did, it runs: a statement whose run is cheaper than one probe stays on runs, a window whose probe returns more rows than it shows among them. Every sixteenth such turn probes all the same, so that what a probe costs is measured again.
+			 * The breaker: a run costs the same however many commits it answers for, and each key a probe runs for costs its own. Where these keys would cost more than the last run did, it runs: a statement whose run is cheaper than one probe stays on runs, a window whose probe returns more rows than it shows among them. Every sixteenth such turn probes all the same, so that what a probe costs is measured again. It weighs a probe only once three have been measured: a statement's first probes pay for caches warming that its later ones do not, and one of them alone would send a statement whose probes cost what its runs do to runs.
 			 */
-			if (q->delta->change_cost > 0 && q->delta->run_cost > 0)
+			if (q->delta->change_cost > 0 && q->delta->run_cost > 0 && q->delta->cost_probes >= 3)
 			{
 				int			nkeys = kyber_delta_count_keys(q->kept->delta, q->delta->changes);
 

@@ -90,6 +90,7 @@ struct DeltaPlan
 	int			stmt_params;
 	bool		unprobeable;	/* its probe's plan cannot serve several keys on one executor: its queries run */
 	int			probation;		/* how many more of its changes are run as well as worked out (kyber.delta_probation) */
+	bool		capture;		/* its probes read through executors of their own, which only a capture sees */
 };
 
 /* A plan's probe made ready for a batch: what the merge compares by, and how a change's key is made. */
@@ -420,10 +421,44 @@ same_shape(TupleDesc a, TupleDesc b)
 }
 
 /*
+ * Whether a partition's changes carry the key the classification reads: an update logs the old row's identity only when the identity's own columns change, and a delete only those, so a key column outside the identity changes with no old key to probe for, and the old row would stay. Under FULL the old row is whole; NOTHING logs none.
+ */
+static bool
+logs_key(Relation part, int nkeys, const AttrNumber *keyatts)
+{
+	Oid			ri;
+	Relation	index;
+	bool		all = true;
+	int			k;
+	int			c;
+
+	if (part->rd_rel->relreplident == REPLICA_IDENTITY_FULL)
+		return true;
+	if (part->rd_rel->relreplident == REPLICA_IDENTITY_NOTHING)
+		return false;
+	(void) RelationGetIndexList(part);
+	ri = RelationGetReplicaIndex(part);
+	if (!OidIsValid(ri))
+		return false;
+	index = index_open(ri, AccessShareLock);
+	for (k = 0; all && k < nkeys; k++)
+	{
+		bool		found = false;
+
+		for (c = 0; c < index->rd_index->indnkeyatts; c++)
+			if (index->rd_index->indkey.values[c] == keyatts[k])
+				found = true;
+		all = found;
+	}
+	index_close(index, AccessShareLock);
+	return all;
+}
+
+/*
  * The relations a driving table's changes come from: the table itself, or every partition with storage of a partitioned table, sorted, each with the table's own columns, by the same numbers, as `desc` has them. A partition of another shape, or one whose rows decoding does not see (a foreign table's), and NIL: its changes could not be read by the classification's numbers.
  */
 static List *
-driving_relations(Relation rel)
+driving_relations(Relation rel, int nkeys, const AttrNumber *keyatts)
 {
 	List	   *all;
 	List	   *out = NIL;
@@ -453,6 +488,7 @@ driving_relations(Relation rel)
 		for (i = 0; same && i < RelationGetDescr(rel)->natts; i++)
 			same = TupleDescAttr(RelationGetDescr(rel), i)->attisdropped ||
 				strcmp(NameStr(TupleDescAttr(RelationGetDescr(part), i)->attname), NameStr(TupleDescAttr(RelationGetDescr(rel), i)->attname)) == 0;
+		same = same && logs_key(part, nkeys, keyatts);
 		table_close(part, NoLock);
 		if (!same)
 		{
@@ -492,18 +528,6 @@ classify_driving(DeltaPlan *p, Query *q, int outer, Query *dq, int rtindex)
 		(rel->rd_rel->relkind == RELKIND_PARTITIONED_TABLE ? rte->inh : !(rte->inh && rel->rd_rel->relhassubclass));
 	if (ok)
 	{
-		List	   *rels = driving_relations(rel);
-		ListCell   *lc;
-
-		ok = rels != NIL;
-		p->ndriving = list_length(rels);
-		p->driving = palloc(sizeof(Oid) * Max(p->ndriving, 1));
-		foreach(lc, rels)
-			p->driving[foreach_current_index(lc)] = lfirst_oid(lc);
-		list_free(rels);
-	}
-	if (ok)
-	{
 		index = index_open(identity, AccessShareLock);
 		ok = index->rd_index->indisvalid && index->rd_index->indnkeyatts <= INDEX_MAX_KEYS;
 		p->nkeys = ok ? index->rd_index->indnkeyatts : 0;
@@ -520,6 +544,19 @@ classify_driving(DeltaPlan *p, Query *q, int outer, Query *dq, int rtindex)
 			p->keyatts[at] = att;
 		}
 		index_close(index, AccessShareLock);
+	}
+	/* The relations its changes come from, each of whose changes carries the key. */
+	if (ok)
+	{
+		List	   *rels = driving_relations(rel, p->nkeys, p->keyatts);
+		ListCell   *lc;
+
+		ok = rels != NIL;
+		p->ndriving = list_length(rels);
+		p->driving = palloc(sizeof(Oid) * Max(p->ndriving, 1));
+		foreach(lc, rels)
+			p->driving[foreach_current_index(lc)] = lfirst_oid(lc);
+		list_free(rels);
 	}
 	for (i = 0; ok && i < p->nkeys; i++)
 	{
@@ -706,10 +743,10 @@ driving_unchanged(DeltaPlan *p)
 	same = rel->rd_rel->relpersistence == RELPERSISTENCE_PERMANENT &&
 		(rel->rd_rel->relkind == RELKIND_PARTITIONED_TABLE || !(rte->inh && rel->rd_rel->relhassubclass)) &&
 		identity_index(rel) == p->keyindex && kyber_delta_desc_ok(p, RelationGetDescr(rel));
-	/* A partition attached or detached since, or one changed in shape. */
+	/* A partition attached or detached since, one changed in shape, or one whose replica identity no longer carries the key. */
 	if (same)
 	{
-		List	   *rels = driving_relations(rel);
+		List	   *rels = driving_relations(rel, p->nkeys, p->keyatts);
 		ListCell   *lc;
 
 		same = list_length(rels) == p->ndriving;
@@ -815,6 +852,7 @@ kyber_delta_succeed(DeltaPlan *fresh, DeltaPlan *old)
 {
 	fresh->gen = old->gen;
 	fresh->probation = old->probation;
+	fresh->capture = old->capture;
 }
 
 /* How many more of its changes are run as well as worked out. */
@@ -822,6 +860,19 @@ int
 kyber_delta_on_probation(DeltaPlan *plan)
 {
 	return plan->probation;
+}
+
+/* Its probes start executors of their own, which only a capture accounts for: each is captured from now on. */
+void
+kyber_delta_must_capture(DeltaPlan *plan)
+{
+	plan->capture = true;
+}
+
+bool
+kyber_delta_captures(DeltaPlan *plan)
+{
+	return plan->capture;
 }
 
 /* A change worked out as its run returned it. */
@@ -1620,9 +1671,17 @@ kyber_probe_merge(DeltaEval *ev, int nparams, char **params, int nkeys, KyberPro
 
 		*touched = lappend(*touched, pk->key);
 		room += pk->nrows;
-		/* The row came back as it was: its place follows from its values, and no edit says so. */
+		/*
+		 * The row came back as it was: its place follows from its values, and no edit says so. Its text alone does not say its place: values that print alike can sort apart (0.3 and 0.30000000000000004 at extra_float_digits 0, two overloads of one regproc name, a repeated hour under one zone abbreviation), so its sort values must also compare equal under the statement's own operators to the ones held.
+		 */
 		if (own && from >= 0 && pk->nrows == 1 && h->keyed[from].a == pk->keyed[0].a && h->keyed[from].b == pk->keyed[0].b && h->hashes[from] == pk->hashes[0] && count_key(h, pk->key) == 1)
-			pk->same = true;
+		{
+			int			cmp = 0;
+
+			for (s = 0; s < stride && cmp == 0; s++)
+				cmp = ApplySortComparator(pk->sort[s], pk->sortnull[s], h->sort[from * stride + s], h->sortnull[from * stride + s], &ev->ssup[s]);
+			pk->same = cmp == 0;
+		}
 	}
 	for (k = 0; k < nkeys; k++)
 	{
