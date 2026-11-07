@@ -318,6 +318,50 @@ describe("a rerun's limits", { skip: server }, () => {
     }
   });
 
+  test("after a catalog change that reaches every query, sync() waits for its own query's rerun, not for one its share put off", { timeout: 60_000 }, async () => {
+    await limits({ "kyber.rerun_max_share": "10", "kyber.rerun_delay_warn_after": "0", "kyber.rerun_warn_after": "0" });
+    await sql.query("create or replace function label() returns int language sql stable as $$ select 1 $$");
+    await sql.query("create or replace function tag() returns int language plpgsql stable as $$ begin return 1; end $$");
+    await sql.query("create table if not exists noise (id int primary key, v int)");
+    await sql.query("insert into noise values (1, 0) on conflict do nothing");
+    const one = new Postgres(db, { max: 4, onnotice: () => {} });
+    // Commits nothing reads, all the while: the worker decodes past the position a client asks for before it takes in the catalog's messages.
+    let noisy = true;
+    const noise = (async () => {
+      while (noisy) await sql.query("update noise set v = v + 1 where id = 1");
+    })();
+    try {
+      const slow = await one.watch<{ b: number; v: number; l: number }>("select busy(0.4) as b, v, label() as l from a where id = 4 offset 0");
+      await sql.query("update a set v = 1 where id = 4");
+      await slow.sync({ timeout: 10_000 });
+      // Put off now with no commit of its own pending: the sweep alone makes it dirty, after the position the clients ask for.
+      const cheap = await one.watch<{ t: number }>("select tag() as t, v from b where id = 4");
+      // A rerun of a second that the worker is in when the catalog changes: it takes in the messages after it has decoded past the position the clients ask for.
+      const holding = sql.watch<{ b: number }>("select busy(1.0) as b from noise where id = 1 offset 0");
+      await sleep(300);
+      // A function's body: no read set says which query calls it, so every query runs again.
+      await sql.query("create or replace function tag() returns int language plpgsql stable as $$ begin return 2; end $$");
+      await sql.query("create or replace function label() returns int language sql stable as $$ select 2 $$");
+      const slowSynced = slow.sync({ timeout: 10_000 });
+      const started = Date.now();
+      await cheap.sync({ timeout: 10_000 });
+      const waited = Date.now() - started;
+      assert.equal(cheap.data[0]?.t, 2, "the cheap query ran again on the new function");
+      assert.ok(waited < 2500, `the cheap query's sync() waited ${waited} ms, behind a query put off for 3.6 s and the second of the one running`);
+      await slowSynced;
+      assert.equal(slow.data[0]?.l, 2, "the query put off shows the new function once its own sync() returns");
+      await (await holding).close();
+      await cheap.close();
+      await slow.close();
+    } finally {
+      noisy = false;
+      await noise;
+      await one.end();
+      for (const k of ["kyber.rerun_delay_warn_after", "kyber.rerun_warn_after"]) await admin.query(`alter database ${name} reset ${k}`);
+      await restart();
+    }
+  });
+
   test("kyber.rerun_timeout ends the live query that passes it, naming it, and no subscriber's setting lifts it", async () => {
     await limits({ "kyber.rerun_timeout": "300" });
     const fast = await new Live().subscribe("select id, v from a where id = 1");

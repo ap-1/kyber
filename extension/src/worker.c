@@ -1589,6 +1589,7 @@ typedef struct LiveQuery
 	double		last_ms;		/* how long its last rerun took */
 	int			lock_waits;		/* the reruns in a row that met a lock they would have to wait for */
 	bool		lock_deferred;	/* put off by a lock, not by its share */
+	bool		owes_sweep;		/* put off when a catalog sweep reached it, which was answered without it: until it runs, it has gotten nowhere */
 	TimestampTz dirty_since;	/* when it became dirty, which a run that met a lock does not change */
 	TimestampTz delay_checked;	/* when warn_if_delayed last looked at its subscriptions */
 	XLogRecPtr	pending;		/* the earliest commit that reached it and that no run has shown */
@@ -5703,6 +5704,7 @@ take_turn(LiveQuery *q)
 	turn.txids = q->txids;
 	q->txids = NIL;
 	turn.dirty_since = q->dirty_since;
+	q->owes_sweep = false;
 	return turn;
 }
 
@@ -6705,6 +6707,9 @@ owes_no_one(LiveQuery *q)
 /* A query put off for longer than this holds back only its own channels and subscriptions (publish_progress): a shorter wait is no longer than a batch's. */
 #define PUT_OFF_MS 50
 
+/* A sweep was answered without a query it reached that was put off: the position published is to come down to it. */
+static bool owing_sweep = false;
+
 static int
 compare_sub_floor(const void *a, const void *b)
 {
@@ -6714,11 +6719,11 @@ compare_sub_floor(const void *a, const void *b)
 	return x < y ? -1 : x > y;
 }
 
-/* How far a dirty query has gotten: to its earliest commit not shown. */
+/* How far a dirty query has gotten: to its earliest commit not shown, or nowhere while it owes a sweep. */
 static XLogRecPtr
 query_upto(LiveQuery *q)
 {
-	if (XLogRecPtrIsInvalid(q->pending))
+	if (q->owes_sweep || XLogRecPtrIsInvalid(q->pending))
 		return InvalidXLogRecPtr;
 	return q->pending - 1;
 }
@@ -6731,6 +6736,7 @@ static uint64
 sync_answered(void)
 {
 	uint64		answered = sync_done;
+	TimestampTz put_off_after = TimestampTzPlusMilliseconds(GetCurrentTimestamp(), PUT_OFF_MS);
 
 	while (sweep_waited.active)
 	{
@@ -6743,11 +6749,17 @@ sync_answered(void)
 
 			if (q->queued > sweep_waited.queued)
 				break;
-			if (!owes_no_one(q))
+			if (owes_no_one(q))
+				continue;
+			/* Put off, it holds back only its own subscriptions, which wait for it as for a commit it has not shown (query_upto). */
+			if (q->not_before > put_off_after)
 			{
-				waiting = true;
-				break;
+				q->owes_sweep = true;
+				owing_sweep = true;
+				continue;
 			}
+			waiting = true;
+			break;
 		}
 		if (waiting)
 			return answered;
@@ -6873,6 +6885,10 @@ publish_progress(XLogRecPtr decoded)
 	list_free(put_off);
 	pfree(made_of.data);
 	SpinLockAcquire(&shared->mutex);
+	/* A sweep answered without a query it reached: until that query runs, the database's own position does not pass it. */
+	if (owing_sweep && processed < my_db->processed)
+		my_db->processed = processed;
+	owing_sweep = false;
 	if (processed > my_db->processed)
 	{
 		my_db->processed = processed;
