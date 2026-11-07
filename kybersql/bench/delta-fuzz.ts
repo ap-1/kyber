@@ -15,8 +15,9 @@ const freshDb = async (name: string) => {
   const admin = new Postgres(base, { max: 1 });
   await admin.query(`drop database if exists ${name} with (force)`);
   await admin.query(`create database ${name}`);
-  // What is held against a fresh run is the path's own work: no change is run on probation.
+  // What is held against a fresh run is the path's own work: no change is run on probation, and no scrub repairs a result first.
   await admin.query(`alter database ${name} set kyber.delta_probation = 0`);
+  await admin.query(`alter database ${name} set kyber.delta_scrub_share = 0`);
   await admin.end();
   const db = new Postgres(dbUrl(name), { max: 6 });
   await db.query("create extension kyber");

@@ -10,7 +10,7 @@ import { liveSkip, Reader, sleep } from "./helpers.ts";
 const url = process.env.KYBER_TEST_PG;
 const skip = await liveSkip(url);
 
-type Server = { memory: number; queries: number; subscriptions: number; reruns: number; deltas: number; delta_queries: number; delta_breaks: number; delta_checks: number; delta_mismatches: number; delta_revalidations: number; probes: number; probation_passes: number; probation_failures: number; off_path: number };
+type Server = { memory: number; queries: number; subscriptions: number; reruns: number; deltas: number; delta_queries: number; delta_breaks: number; delta_checks: number; delta_mismatches: number; delta_revalidations: number; probes: number; probation_passes: number; probation_failures: number; off_path: number; scrubs: number; families: number };
 
 describe("the delta path", { skip }, () => {
   const db = url ? Object.assign(new URL(url), { pathname: "/kyber_test_delta" }).href : "";
@@ -1152,6 +1152,76 @@ describe("the delta path", { skip }, () => {
     } finally {
       await admin.query("alter database kyber_test_delta reset kyber.delta_faults");
       await admin.query("alter database kyber_test_delta set kyber.delta_probation = 0");
+      await restart();
+    }
+  });
+
+  test("a worker with nothing else to do checks what took changes before its time, a statement's queries as one family", { timeout: 60_000 }, async () => {
+    const restart = async () => {
+      await admin.query("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_delta' and backend_type = 'kyber worker'");
+      for (let i = 0; i < 100 && (await admin.query("select 1 from pg_replication_slots where database = 'kyber_test_delta' and active")).length > 0; i++) await sleep(50);
+    };
+    const tab = await table();
+    const text = `select id, title from ${tab} where owner = $1 order by id`;
+    // A check period no test waits out: what checks these results is the scrub.
+    await admin.query("alter database kyber_test_delta set kyber.delta_check_seconds = 600");
+    await admin.query("alter database kyber_test_delta set kyber.delta_scrub_share = 5");
+    // A family runs the generic plan, which the plan cache would choose only after five runs.
+    await admin.query("alter database kyber_test_delta set plan_cache_mode = force_generic_plan");
+    await restart();
+    try {
+      const lives = await Promise.all([21, 22, 23].map((o) => sql.watch(text, [o])));
+      await Promise.all(lives.map((l) => l.sync()));
+      const a = await server();
+      await sql.query(`update ${tab} set title = title || '.' where id in (21, 22, 23)`);
+      await Promise.all(lives.map((l) => l.sync()));
+      // The scrub can come before the sync returns: everything is counted from before the change.
+      let c = await server();
+      assert.equal(c.deltas - a.deltas, 3, "each took its change on the path");
+      for (const deadline = Date.now() + 10_000; c.delta_checks - a.delta_checks < 3 && Date.now() < deadline; await sleep(20)) c = await server();
+      assert.equal(c.delta_checks - a.delta_checks, 3, "each was checked, long before its period");
+      assert.ok(c.scrubs - a.scrubs >= 3, "by the scrub");
+      assert.ok(c.families - a.families >= 1, "those due together in one family");
+      assert.equal(c.delta_mismatches, a.delta_mismatches);
+      await Promise.all(lives.map((l) => l.close()));
+    } finally {
+      await admin.query("alter database kyber_test_delta set kyber.delta_check_seconds = 1");
+      await admin.query("alter database kyber_test_delta reset kyber.delta_scrub_share");
+      await admin.query("alter database kyber_test_delta reset plan_cache_mode");
+      await restart();
+    }
+  });
+
+  test("a result built wrong is repaired by the scrub within moments, not a check period", { timeout: 60_000 }, async (t) => {
+    const [{ faults }] = (await sql.query<{ faults: string | null }>("select current_setting('kyber.delta_faults', true) as faults")) as [{ faults: string | null }];
+    if (faults === null) return t.skip("kyber was built without -DKYBER_FAULTS, which plants the wrong result this needs");
+    const restart = async () => {
+      await admin.query("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_delta' and backend_type = 'kyber worker'");
+      for (let i = 0; i < 100 && (await admin.query("select 1 from pg_replication_slots where database = 'kyber_test_delta' and active")).length > 0; i++) await sleep(50);
+    };
+    const tab = await table();
+    const text = `select id, title from ${tab} where owner = 24 order by id`;
+    await admin.query("alter database kyber_test_delta set kyber.delta_faults = 1");
+    await admin.query("alter database kyber_test_delta set kyber.delta_check_seconds = 600");
+    await admin.query("alter database kyber_test_delta set kyber.delta_scrub_share = 5");
+    await restart();
+    try {
+      const live = await sql.watch<{ id: number; title: string }>(text, [], { key: (r) => r.id });
+      await live.sync();
+      const a = await server();
+      const started = Date.now();
+      await sql.query(`update ${tab} set title = 'changed' where id = 24`);
+      let b = a;
+      for (const deadline = Date.now() + 20_000; b.delta_mismatches === a.delta_mismatches && Date.now() < deadline; await sleep(20)) b = await server();
+      assert.equal(b.delta_mismatches - a.delta_mismatches, 1, "a scrub found it");
+      assert.ok(Date.now() - started < 10_000, `within moments: ${Date.now() - started} ms`);
+      await live.sync();
+      assert.deepEqual(live.data, await sql.query(text), "and the run that followed repaired it");
+      await live.close();
+    } finally {
+      await admin.query("alter database kyber_test_delta reset kyber.delta_faults");
+      await admin.query("alter database kyber_test_delta set kyber.delta_check_seconds = 1");
+      await admin.query("alter database kyber_test_delta reset kyber.delta_scrub_share");
       await restart();
     }
   });

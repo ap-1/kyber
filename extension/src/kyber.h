@@ -60,6 +60,7 @@ extern int kyber_rerun_max_share;
 extern bool kyber_delta_path;
 extern int kyber_delta_check_seconds;
 extern int kyber_delta_probation;
+extern int kyber_delta_scrub_share;
 #ifdef KYBER_FAULTS
 /* A build for tests only (-DKYBER_FAULTS): how many values the delta path builds wrong, from kyber.delta_faults. */
 extern int kyber_delta_faults;

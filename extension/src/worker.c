@@ -264,6 +264,7 @@ typedef struct KyberDb
 	uint64		delta_revalidations;	/* runs because a cache invalidation made a classification stale */
 	uint64		probation_passes;	/* changes on probation that a run's result agreed with */
 	uint64		probation_failures;	/* and those it did not, each taking its statement off the path */
+	uint64		scrubs;			/* checks made before their time, while the worker had nothing else to do */
 	/* The statements a probation failure took off the path, by a hash of their text: they stay on runs while the server is up, whatever worker runs them, the oldest replaced when it is full. The worker writes it, and reads it when it starts. */
 	int32		noff_path;
 	uint64		off_path[KYBER_OFF_PATH];
@@ -410,6 +411,7 @@ claim_slot(KyberDb *db, Oid dboid)
 	db->delta_revalidations = 0;
 	db->probation_passes = 0;
 	db->probation_failures = 0;
+	db->scrubs = 0;
 	db->noff_path = 0;
 	return db;
 }
@@ -1402,11 +1404,11 @@ kyber_server(PG_FUNCTION_ARGS)
 	worker_pid = copy.pid;
 	if (db)
 		memcpy(coarse, copy.coarse, COARSE_REPORT_SIZE);
-	appendStringInfo(&s, "{\"preloaded\":true,\"enabled\":%s,\"standby\":%s,\"worker\":%d,\"epoch\":" UINT64_FORMAT ",\"queries\":%d,\"subscriptions\":%d,\"reruns\":" UINT64_FORMAT ",\"families\":" UINT64_FORMAT ",\"family_queries\":" UINT64_FORMAT ",\"plans\":%d,\"deltas\":" UINT64_FORMAT ",\"delta_queries\":%d,\"delta_breaks\":" UINT64_FORMAT ",\"delta_checks\":" UINT64_FORMAT ",\"delta_mismatches\":" UINT64_FORMAT ",\"delta_revalidations\":" UINT64_FORMAT ",\"probes\":" UINT64_FORMAT ",\"probation_passes\":" UINT64_FORMAT ",\"probation_failures\":" UINT64_FORMAT ",\"off_path\":%d,\"checks\":" UINT64_FORMAT ",\"coarse\":%d,\"memory\":" UINT64_FORMAT ",\"max_memory\":" UINT64_FORMAT ",\"decoding\":" UINT64_FORMAT ",\"processed\":\"%X/%X\",\"undelivered_bytes\":" UINT64_FORMAT ",\"request_bytes\":" UINT64_FORMAT ",\"evictions\":" UINT64_FORMAT ",\"conflicts\":" UINT64_FORMAT,
+	appendStringInfo(&s, "{\"preloaded\":true,\"enabled\":%s,\"standby\":%s,\"worker\":%d,\"epoch\":" UINT64_FORMAT ",\"queries\":%d,\"subscriptions\":%d,\"reruns\":" UINT64_FORMAT ",\"families\":" UINT64_FORMAT ",\"family_queries\":" UINT64_FORMAT ",\"plans\":%d,\"deltas\":" UINT64_FORMAT ",\"delta_queries\":%d,\"delta_breaks\":" UINT64_FORMAT ",\"delta_checks\":" UINT64_FORMAT ",\"delta_mismatches\":" UINT64_FORMAT ",\"delta_revalidations\":" UINT64_FORMAT ",\"probes\":" UINT64_FORMAT ",\"probation_passes\":" UINT64_FORMAT ",\"probation_failures\":" UINT64_FORMAT ",\"off_path\":%d,\"scrubs\":" UINT64_FORMAT ",\"checks\":" UINT64_FORMAT ",\"coarse\":%d,\"memory\":" UINT64_FORMAT ",\"max_memory\":" UINT64_FORMAT ",\"decoding\":" UINT64_FORMAT ",\"processed\":\"%X/%X\",\"undelivered_bytes\":" UINT64_FORMAT ",\"request_bytes\":" UINT64_FORMAT ",\"evictions\":" UINT64_FORMAT ",\"conflicts\":" UINT64_FORMAT,
 					 kyber_worker_enabled ? "true" : "false", RecoveryInProgress() ? "true" : "false",
 					 (int) copy.pid, copy.epoch, copy.nqueries, copy.nsubs, copy.reruns, copy.families, copy.family_queries, copy.nplans,
 					 copy.deltas, copy.ndelta, copy.delta_breaks, copy.delta_checks, copy.delta_mismatches, copy.delta_revalidations,
-					 copy.probes, copy.probation_passes, copy.probation_failures, (int) copy.noff_path,
+					 copy.probes, copy.probation_passes, copy.probation_failures, (int) copy.noff_path, copy.scrubs,
 					 copy.checks, copy.ncoarse,
 					 copy.memory, copy.max_memory, copy.decoding,
 					 LSN_FORMAT_ARGS(copy.processed), bytes, request_bytes, evictions, copy.conflicts);
@@ -5328,6 +5330,8 @@ delta_finish(LiveQuery *q, Snapshot snap)
 	}
 }
 
+static void delta_check_judge(LiveQuery *q, LiveResult *result, uint64 before);
+
 /*
  * A delivered state on the delta path is a result worked out, not one Postgres returned, so every
  * so often a run says whether they agree. It is a run like any other and changes nothing: the read
@@ -5343,16 +5347,24 @@ delta_check(LiveQuery *q, MemoryContext batch)
 	StringInfoData readset;
 	ErrorData  *error = NULL;
 	LiveResult *result;
-	KeptResult *held = q->result;
-	DeltaQuery *d = q->delta;
 	uint64		before;
 
 	AcceptInvalidationMessages();
 	before = invalidations;
-	d->check = false;
-	delta_checks++;
 	initStringInfo(&readset);
 	result = run_one(q, batch, &readset, &error);
+	delta_check_judge(q, result, before);
+}
+
+/* What a check's run says of the result held: the same, or a difference that waits until decoding has passed where the check ran. */
+static void
+delta_check_judge(LiveQuery *q, LiveResult *result, uint64 before)
+{
+	KeptResult *held = q->result;
+	DeltaQuery *d = q->delta;
+
+	d->check = false;
+	delta_checks++;
 	/* It fails, or the plan moved under it: the query's own run says what is true now. */
 	if (result == NULL || invalidations != before)
 	{
@@ -5407,6 +5419,54 @@ delta_checks_due(void)
 		if (XLogRecPtrIsInvalid(q->pending))
 			q->pending = dctx->reader->EndRecPtr;
 	}
+}
+
+/*
+ * Scrubbing: while the worker has nothing else to do, the queries that took changes longest ago are checked now rather than at their time, within kyber.delta_scrub_share of the worker's time, so a wrong state lasts milliseconds on a quiet server rather than a check period. Each turn takes the oldest query's statement whole, every query of its kept plan queued for a check, which then run as one family (run_batch). A query whose last run took a batch's time (KYBER_BATCH_MAX_MS) or more waits for its time: a commit that comes while it is checked waits for it.
+ */
+static double scrub_tokens_us = 0;
+static TimestampTz scrub_last = 0;
+static bool scrubbing = false;
+static uint64 scrubs = 0;
+
+static bool
+scrub_due(void)
+{
+	TimestampTz now;
+	dlist_mutable_iter iter;
+	KeptPlan   *k = NULL;
+	int			n = 0;
+
+	if (kyber_delta_scrub_share <= 0 || dlist_is_empty(&check_queue))
+		return false;
+	now = GetCurrentTimestamp();
+	/* Time earns a share of itself, up to 50 ms of it; a scrub's batch spends what it cost. */
+	if (scrub_last != 0)
+		scrub_tokens_us = Min(scrub_tokens_us + (double) (now - scrub_last) * kyber_delta_scrub_share / 100.0, 50000.0);
+	scrub_last = now;
+	if (scrub_tokens_us <= 0)
+		return false;
+	dlist_foreach_modify(iter, &check_queue)
+	{
+		DeltaQuery *d = dlist_container(DeltaQuery, check_node, iter.cur);
+		LiveQuery  *q = d->query;
+
+		if (q->dead || q->dirty || d->suspect || q->last_ms >= KYBER_BATCH_MAX_MS || (k != NULL && q->kept != k))
+			continue;
+		if (k == NULL)
+			k = q->kept;
+		dlist_delete(&d->check_node);
+		d->check_queued = false;
+		d->check = true;
+		mark_dirty(q);
+		if (XLogRecPtrIsInvalid(q->pending))
+			q->pending = dctx->reader->EndRecPtr;
+		scrubs++;
+		if (++n == KYBER_FAMILY_MAX_QUERIES || k == NULL)
+			break;
+	}
+	scrubbing = n > 0;
+	return scrubbing;
 }
 
 /* Decoding got past the position of a check that differed: what the difference was is known now. */
@@ -6517,6 +6577,42 @@ family_ready(LiveQuery *m, KeptPlan *k, Snapshot snap)
 	return can_run(m);
 }
 
+/* Whether a dirty query's turn is a check and nothing else: no change of its to apply, no commit to show, no subscription waiting for a first result. */
+static bool
+check_turn(LiveQuery *q)
+{
+	return q->delta && q->delta->check && !q->delta->rerun && q->delta->changes == NIL && q->txids == NIL && !has_fresh(q);
+}
+
+/* The checks to run with `q`'s as a family, q first, as family_of makes runs': every query of its kept plan whose turn is a check in this batch. */
+static int
+check_family_of(LiveQuery *q, FamilyMember *members, int room, TimestampTz now)
+{
+	KeptPlan   *k = q->kept;
+	ListCell   *lc;
+	int			n = 0;
+
+	room = Min(room, KYBER_FAMILY_MAX_QUERIES);
+	if (in_recovery || room < 2 || k == NULL || k->plan == NULL || k->family_batch != batch_number || list_length(k->family) < 2 || now < lock_wary_until ||
+		k->runs_alone == invalidations || k->verified != invalidations || !generic_plan_chosen(linitial(SPI_plan_get_plan_sources(k->plan)), k->plan_mode))
+		return 0;
+	memset(&members[n], 0, sizeof(FamilyMember));
+	members[n++].q = q;
+	foreach(lc, k->family)
+	{
+		LiveQuery  *m = lfirst(lc);
+
+		if (n == room)
+			break;
+		if (m != q && m->kept == k && !m->dead && m->dirty && m->last_batch != batch_number && !m->recheck && m->last_ms > 0 && m->last_ms < EXPENSIVE_RERUN_MS && check_turn(m))
+		{
+			memset(&members[n], 0, sizeof(FamilyMember));
+			members[n++].q = m;
+		}
+	}
+	return n;
+}
+
 /*
  * The queries to run with `q` as a family, q first; fewer than two when it runs alone. A standby runs each rerun in a transaction of its own, since a recovery conflict that meets a subtransaction ends the process. While a rerun has lately met a lock, each looks for itself before it waits.
  */
@@ -6791,12 +6887,46 @@ run_batch(void)
 				continue;
 			}
 		}
-		/* A check's turn with no change to apply first: the result held is all that was ever decoded. */
-		if (q->delta && q->delta->check && !q->delta->rerun && q->delta->changes == NIL && q->txids == NIL && !has_fresh(q))
+		/* A check's turn with no change to apply first: the result held is all that was ever decoded. The checks of the queries of its plan due in this batch run with it, as a family, where they can. */
+		if (check_turn(q))
 		{
-			clear_dirty(q);
-			q->pending = InvalidXLogRecPtr;
-			delta_check(q, run);
+			int			done = 0;
+
+			n = check_family_of(q, members, KYBER_BATCH_MAX_QUERIES - runs + 1, now);
+			if (n >= 2)
+			{
+				FamilyEnd	end;
+				ErrorData  *error = NULL;
+				TimestampTz stopped_started = 0;
+				uint64		before;
+				int			i;
+
+				AcceptInvalidationMessages();
+				before = invalidations;
+				done = run_family(members, n, run, started, &end, &error, &stopped_started);
+				for (i = 0; i < done; i++)
+				{
+					LiveQuery  *m = members[i].q;
+
+					m->last_batch = batch_number;
+					clear_dirty(m);
+					m->pending = InvalidXLogRecPtr;
+					delta_check_judge(m, members[i].result, before);
+				}
+				if (done > 0)
+				{
+					families++;
+					family_queries += done;
+					runs += done - 1;
+				}
+				/* One that met its limit, or failed, is checked again alone in its turn; those after it stay dirty, in their places. */
+			}
+			if (done == 0)
+			{
+				clear_dirty(q);
+				q->pending = InvalidXLogRecPtr;
+				delta_check(q, run);
+			}
 			continue;
 		}
 		n = family_of(q, members, KYBER_BATCH_MAX_QUERIES - runs + 1, snap, now);
@@ -7126,6 +7256,7 @@ publish_progress(XLogRecPtr decoded)
 	my_db->delta_mismatches = delta_mismatches;
 	my_db->delta_revalidations = delta_revalidations;
 	my_db->probation_passes = probation_passes;
+	my_db->scrubs = scrubs;
 	my_db->probation_failures = probation_failures;
 	SpinLockRelease(&shared->mutex);
 	if (advanced && wanted)
@@ -7574,7 +7705,20 @@ kyber_worker_main(Datum arg)
 		busy = decoded != before;
 		requests = read_requests();
 		sweep_catalog_changes(decoded);
-		busy = run_batch() || requests || busy;
+		{
+			double		before_cpu = scrubbing ? worker_cpu_us() : 0;
+			bool		was_scrubbing = scrubbing;
+
+			busy = run_batch() || requests || busy;
+			if (was_scrubbing)
+			{
+				scrub_tokens_us -= worker_cpu_us() - before_cpu;
+				scrubbing = false;
+			}
+		}
+		/* Nothing came, and the time is free. */
+		if (!busy && scrub_due())
+			busy = true;
 		SpinLockAcquire(&shared->mutex);
 		sweep = my_db->sweep;
 		my_db->sweep = false;
