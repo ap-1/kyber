@@ -1674,6 +1674,9 @@ typedef struct DeltaQuery
 	bool		check_queued;	/* on the queue of checks to come: it took a change since its last */
 	dlist_node	check_node;
 	TimestampTz check_due;
+	bool		in_rounds;		/* on the scrub's rounds: it has taken a change on the path */
+	dlist_node	rounds_node;
+	TimestampTz checked;		/* when it was last checked */
 	bool		suspect;		/* its last check differed: is a commit it had not decoded yet the reason? */
 	bool		suspect_hit;	/* a commit reached it since, from before the check's position */
 	XLogRecPtr	suspect_lsn;	/* the check's position, past every commit its snapshot showed */
@@ -1804,6 +1807,8 @@ static uint64 kept_results = 0;	/* results runs kept: tells a turn that ran from
 static uint64 off_path[KYBER_OFF_PATH];
 static int	noff_path = -1;
 static dlist_head check_queue = DLIST_STATIC_INIT(check_queue);
+/* Every query that has taken a change on the path, the one checked longest ago first: the scrub's rounds. */
+static dlist_head scrub_rounds = DLIST_STATIC_INIT(scrub_rounds);
 static List *suspects = NIL;
 static HTAB *kept_plans = NULL;
 static int32 ncoarse = 0;
@@ -2222,6 +2227,8 @@ delta_leave(LiveQuery *q)
 	delta_forget(q);
 	if (d->check_queued)
 		dlist_delete(&d->check_node);
+	if (d->in_rounds)
+		dlist_delete(&d->rounds_node);
 	if (d->suspect)
 		suspects = list_delete_ptr(suspects, q);
 	pfree(d);
@@ -5651,6 +5658,12 @@ delta_finish(LiveQuery *q, Snapshot snap)
 	}
 	list_free(named);
 	deltas++;
+	if (!d->in_rounds)
+	{
+		d->in_rounds = true;
+		d->checked = GetCurrentTimestamp();
+		dlist_push_tail(&scrub_rounds, &d->rounds_node);
+	}
 	if (kyber_delta_check_seconds > 0 && !d->check_queued)
 	{
 		d->check_due = TimestampTzPlusMilliseconds(GetCurrentTimestamp(), kyber_delta_check_seconds * (int64) 1000);
@@ -5694,6 +5707,12 @@ delta_check_judge(LiveQuery *q, LiveResult *result, uint64 before)
 
 	d->check = false;
 	delta_checks++;
+	d->checked = GetCurrentTimestamp();
+	if (d->in_rounds)
+	{
+		dlist_delete(&d->rounds_node);
+		dlist_push_tail(&scrub_rounds, &d->rounds_node);
+	}
 	/* It fails, or the plan moved under it: the query's own run says what is true now. */
 	if (result == NULL || invalidations != before)
 	{
@@ -5751,12 +5770,36 @@ delta_checks_due(void)
 }
 
 /*
- * Scrubbing: while the worker has nothing else to do, the queries that took changes longest ago are checked now rather than at their time, within kyber.delta_scrub_share of the worker's time, so a wrong state lasts milliseconds on a quiet server rather than a check period. Each turn takes the oldest query's statement whole, every query of its kept plan queued for a check, which then run as one family (run_batch). A query whose last run took a batch's time (KYBER_BATCH_MAX_MS) or more waits for its time: a commit that comes while it is checked waits for it.
+ * Scrubbing: while the worker has nothing else to do, queries on the path are checked before their time, within kyber.delta_scrub_share of the worker's time, so a wrong state lasts milliseconds on a quiet server rather than a check period. Those that took a change since their last check go first, oldest first. When none waits, the scrub goes on round every query that has ever taken a change, the one checked longest ago first, each at most once a check period: a change no commit reported (a miss of the path's or the decoder's) leaves no change to queue a check by, and a query found right once can go wrong later. Each turn takes one statement whole, every query of its kept plan the turn finds, which then run as one family (run_batch). A query whose last run took a batch's time (KYBER_BATCH_MAX_MS) or more waits for its time: a commit that comes while it is checked waits for it.
  */
 static double scrub_tokens_us = 0;
 static TimestampTz scrub_last = 0;
 static bool scrubbing = false;
 static uint64 scrubs = 0;
+
+/* A query the scrub may take now. */
+static bool
+scrubbable(LiveQuery *q, KeptPlan *k)
+{
+	return !q->dead && !q->dirty && !q->delta->suspect && q->last_ms < KYBER_BATCH_MAX_MS && (k == NULL || q->kept == k);
+}
+
+static void
+scrub_take(LiveQuery *q)
+{
+	DeltaQuery *d = q->delta;
+
+	if (d->check_queued)
+	{
+		dlist_delete(&d->check_node);
+		d->check_queued = false;
+	}
+	d->check = true;
+	mark_dirty(q);
+	if (XLogRecPtrIsInvalid(q->pending))
+		q->pending = dctx->reader->EndRecPtr;
+	scrubs++;
+}
 
 static bool
 scrub_due(void)
@@ -5765,8 +5808,9 @@ scrub_due(void)
 	dlist_mutable_iter iter;
 	KeptPlan   *k = NULL;
 	int			n = 0;
+	int			looked = 0;
 
-	if (kyber_delta_scrub_share <= 0 || dlist_is_empty(&check_queue))
+	if (kyber_delta_scrub_share <= 0 || kyber_delta_check_seconds <= 0 || (dlist_is_empty(&check_queue) && dlist_is_empty(&scrub_rounds)))
 		return false;
 	now = GetCurrentTimestamp();
 	/* Time earns a share of itself, up to 50 ms of it; a scrub's batch spends what it cost. */
@@ -5778,22 +5822,29 @@ scrub_due(void)
 	dlist_foreach_modify(iter, &check_queue)
 	{
 		DeltaQuery *d = dlist_container(DeltaQuery, check_node, iter.cur);
-		LiveQuery  *q = d->query;
 
-		if (q->dead || q->dirty || d->suspect || q->last_ms >= KYBER_BATCH_MAX_MS || (k != NULL && q->kept != k))
+		if (!scrubbable(d->query, k))
 			continue;
-		if (k == NULL)
-			k = q->kept;
-		dlist_delete(&d->check_node);
-		d->check_queued = false;
-		d->check = true;
-		mark_dirty(q);
-		if (XLogRecPtrIsInvalid(q->pending))
-			q->pending = dctx->reader->EndRecPtr;
-		scrubs++;
+		k = d->query->kept;
+		scrub_take(d->query);
 		if (++n == KYBER_FAMILY_MAX_QUERIES || k == NULL)
 			break;
 	}
+	/* The rounds, checked longest ago first: a query checked within the period is not due, nor is any after it. */
+	if (n == 0)
+		dlist_foreach_modify(iter, &scrub_rounds)
+		{
+			DeltaQuery *d = dlist_container(DeltaQuery, rounds_node, iter.cur);
+
+			if (d->checked > TimestampTzPlusMilliseconds(now, -(int64) kyber_delta_check_seconds * 1000) || ++looked > 4 * KYBER_FAMILY_MAX_QUERIES)
+				break;
+			if (!scrubbable(d->query, k))
+				continue;
+			k = d->query->kept;
+			scrub_take(d->query);
+			if (++n == KYBER_FAMILY_MAX_QUERIES || k == NULL)
+				break;
+		}
 	scrubbing = n > 0;
 	return scrubbing;
 }

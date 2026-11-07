@@ -30,6 +30,8 @@ describe("the delta path", { skip }, () => {
     await sql.query("alter database kyber_test_delta set kyber.delta_check_seconds = 1");
     // What these tests count is the path's own: no change is run on probation but where a test asks for it.
     await sql.query("alter database kyber_test_delta set kyber.delta_probation = 0");
+    // Nor checked in spare time, but where a test asks: a check that meets an invalidation sends its query to a run, which a test counting costs would count.
+    await sql.query("alter database kyber_test_delta set kyber.delta_scrub_share = 0");
     await sql.query(`do $$ begin
       if not exists (select from pg_roles where rolname = 'kyber_delta_reader') then create role kyber_delta_reader; end if;
       if not exists (select from pg_roles where rolname = 'kyber_delta_member') then create role kyber_delta_member; end if;
@@ -1173,8 +1175,38 @@ describe("the delta path", { skip }, () => {
       await Promise.all(lives.map((l) => l.close()));
     } finally {
       await admin.query("alter database kyber_test_delta set kyber.delta_check_seconds = 1");
-      await admin.query("alter database kyber_test_delta reset kyber.delta_scrub_share");
+      await admin.query("alter database kyber_test_delta set kyber.delta_scrub_share = 0");
       await admin.query("alter database kyber_test_delta reset plan_cache_mode");
+      await restart();
+    }
+  });
+
+  test("the scrub goes round again: a query checked once is checked again each period, with no change since", { timeout: 60_000 }, async () => {
+    const restart = async () => {
+      await admin.query("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_delta' and backend_type = 'kyber worker'");
+      for (let i = 0; i < 100 && (await admin.query("select 1 from pg_replication_slots where database = 'kyber_test_delta' and active")).length > 0; i++) await sleep(50);
+    };
+    const tab = await table();
+    const text = `select id, title from ${tab} where owner = 23 order by id`;
+    // A missed change leaves no change to queue a check by: only going round finds what it left.
+    await admin.query("alter database kyber_test_delta set kyber.delta_scrub_share = 5");
+    await restart();
+    try {
+      const live = await sql.watch(text, []);
+      await live.sync();
+      const a = await server();
+      await sql.query(`update ${tab} set title = 'once' where id = 23`);
+      await live.sync();
+      let b = await server();
+      for (const deadline = Date.now() + 10_000; b.delta_checks - a.delta_checks < 1 && Date.now() < deadline; await sleep(20)) b = await server();
+      assert.equal(b.deltas - a.deltas, 1);
+      await sleep(3500);
+      const c = await server();
+      assert.ok(c.delta_checks - b.delta_checks >= 2, `checked ${c.delta_checks - b.delta_checks} times more in 3.5 s of a 1 s period, with no change`);
+      assert.equal(c.delta_mismatches, a.delta_mismatches);
+      await live.close();
+    } finally {
+      await admin.query("alter database kyber_test_delta set kyber.delta_scrub_share = 0");
       await restart();
     }
   });
@@ -1208,7 +1240,7 @@ describe("the delta path", { skip }, () => {
     } finally {
       await admin.query("alter database kyber_test_delta reset kyber.delta_faults");
       await admin.query("alter database kyber_test_delta set kyber.delta_check_seconds = 1");
-      await admin.query("alter database kyber_test_delta reset kyber.delta_scrub_share");
+      await admin.query("alter database kyber_test_delta set kyber.delta_scrub_share = 0");
       await restart();
     }
   });
