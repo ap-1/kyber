@@ -2,6 +2,8 @@
 import assert from "node:assert/strict";
 import { after, afterEach, before, describe, test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
+import { setFlagsFromString } from "node:v8";
+import { runInNewContext } from "node:vm";
 import { LiveError, Postgres } from "../src/index.ts";
 import { faults } from "../src/live.ts";
 import { liveSkip, Reader } from "./helpers.ts";
@@ -172,6 +174,100 @@ describe("the worker keeps a hash per row", { skip }, () => {
     } finally {
       await capped.end();
     }
+  });
+});
+
+describe("what a client lets go of", { skip }, () => {
+  const sql = new Postgres(url!, { max: 4 });
+  const collect = (() => {
+    setFlagsFromString("--expose-gc");
+    return runInNewContext("gc") as () => void;
+  })();
+  /** Whether nothing holds what these refer to any more. */
+  const collected = async (refs: WeakRef<object>[]) => {
+    // A WeakRef read keeps its target until the job ends, so a collection comes in a job after any read.
+    for (let i = 0; i < 20; i++) {
+      await sleep(10);
+      collect();
+    }
+    await sleep(10);
+    return refs.filter((r) => r.deref() !== undefined).length;
+  };
+  const listeners = async () => (await sql.query<{ n: number }>("select count(*)::int as n from pg_stat_activity where application_name = 'kybersql live' and datname = current_database()"))[0]!.n;
+
+  before(async () => {
+    await sql.query("drop table if exists mem_gone");
+    await sql.query("create table mem_gone (id int primary key, x int not null, pad text not null)");
+    await sql.query("insert into mem_gone select g, 1, repeat('p', 100) from generate_series(1, 20) g");
+  });
+  afterEach(() => {
+    faults.readerMaxBytes = undefined;
+  });
+  after(async () => {
+    await sql.query("drop table if exists mem_gone");
+    await sql.end();
+  });
+
+  test("a live query that failed after its first result leaves neither its handle nor its rows behind", async () => {
+    // In a function of its own, so that nothing of it stays on this one's frame.
+    const fail = async () => {
+      const lives = await Promise.all([0, 1, 2].map((i) => sql.watch<{ id: number }>("select id, pad, 1 / x as v from mem_gone where id > $1 order by id", [i])));
+      await sql.query("update mem_gone set x = 0 where id = 20");
+      for (const l of lives) await assert.rejects(l.sync({ timeout: 60_000 }), /division by zero/);
+      await Promise.all(lives.map((l) => l.close()));
+      return lives.flatMap((l) => [new WeakRef(l), new WeakRef(l.data)]);
+    };
+    const refs = await fail();
+    await sql.query("update mem_gone set x = 1 where id = 20");
+    assert.equal(await collected(refs), 0, "what a failed live query held is still held");
+  });
+
+  test("a client whose last live query failed lets go of the listener's connection, with no close", async () => {
+    const before = await listeners();
+    const live = await sql.watch("select 1 / x as v from mem_gone where id = 1", []);
+    assert.equal(await listeners(), before + 1);
+    await sql.query("update mem_gone set x = 0 where id = 1");
+    await assert.rejects(live.sync({ timeout: 60_000 }), /division by zero/);
+    await sql.query("update mem_gone set x = 1 where id = 1");
+    for (let i = 0; i < 200 && (await listeners()) > before; i++) await sleep(25);
+    assert.equal(await listeners(), before);
+    // And a live query after it starts the listener again.
+    const next = await sql.watch<{ x: number }>("select x from mem_gone where id = 1", []);
+    await sql.query("update mem_gone set x = 2 where id = 1");
+    await next.sync({ timeout: 60_000 });
+    assert.deepEqual(next.data, [{ x: 2 }]);
+    await sql.query("update mem_gone set x = 1 where id = 1");
+    await next.close();
+  });
+
+  test("a reader that stops reading ends past its limit, and the live query goes on; one that keeps up never does", async () => {
+    const live = await sql.watch<{ id: number; x: number }>("select id, x from mem_gone where id <= 5 order by id", [], { key: (r) => r.id });
+    faults.readerMaxBytes = 64 * 1024;
+    const events = live[Symbol.asyncIterator]();
+    const batches = live.batches()[Symbol.asyncIterator]();
+    let read = 0;
+    const steady = (async () => {
+      for await (const _ of live) read++;
+    })();
+    // A delivery each, so that each is a batch; past the limit for both by the end.
+    const writes = 90;
+    for (let i = 1; i <= writes; i++) {
+      await sql.query("update mem_gone set x = $1 where id = 2", [i + 1]);
+      await live.sync({ timeout: 60_000 });
+    }
+    assert.equal(live.status, "live");
+    assert.deepEqual(live.data[1], { id: 2, x: writes + 1 });
+    assert.equal(read, writes, "the reader that kept up saw every change");
+    await assert.rejects(events.next(), /fell behind/);
+    assert.deepEqual(await events.next(), { done: true, value: undefined });
+    await assert.rejects(batches.next(), /fell behind/);
+    // A new reader takes it from there.
+    const again = live[Symbol.asyncIterator]();
+    await sql.query("update mem_gone set x = 1 where id = 2");
+    assert.equal(((await again.next()).value as { row: { x: number } }).row.x, 1);
+    await again.return!();
+    await live.close();
+    await steady;
   });
 });
 
@@ -424,5 +520,145 @@ describe("kyber.max_worker_memory", { skip }, () => {
     assert.ok(memory <= limit * 1.1, `the worker holds ${memory} bytes after a burst, against a limit of ${limit}`);
     await sql.query("select kyber.unsubscribe(x::bigint) from unnest($1::text[]) x", [[id, ...ids.map((r) => r.id)]]);
     await sql.query("drop table rooms");
+  });
+});
+
+describe("what Postgres keeps in the worker for good", { skip }, () => {
+  // A database of its own, with a budget small enough to fill with time zones.
+  const db = url ? Object.assign(new URL(url), { pathname: "/kyber_test_recycle" }).href : "";
+  const admin = new Postgres(url!, { max: 1 });
+  const sql = new Postgres(db, { max: 4 });
+  const limit = 8 * 1024 * 1024;
+  type State = { worker: number; memory: number; recycles: number; last_recycle: string | null };
+  const server = async () => JSON.parse(((await sql.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s) as State;
+  before(async () => {
+    await admin.query("drop database if exists kyber_test_recycle with (force)");
+    await admin.query("create database kyber_test_recycle");
+    await admin.query(`alter database kyber_test_recycle set kyber.max_worker_memory = '${limit / 1024}kB'`);
+    await sql.query("create extension kyber");
+    await sql.query("create table zoned (id int primary key, at timestamptz not null)");
+    await sql.query("insert into zoned values (1, '2026-01-01 12:00:00+00')");
+  });
+  after(async () => {
+    try {
+      await sql.end();
+      await admin.query("drop database if exists kyber_test_recycle with (force)");
+    } finally {
+      await admin.end();
+    }
+  });
+
+  test("a subscriber's TimeZone is a zone's name or a quarter-hour offset, of which there are a few hundred: any other is refused", async () => {
+    const at = (zone: string) => sql.watch<{ at: string }>("select at::text as at from zoned where id = 1", [], { as: { settings: { TimeZone: zone } } });
+    for (const zone of ["ABCDEF+3", "<+05:31>-05:31", "<+05:30>-05:00", "localtime-ish"]) await assert.rejects(at(zone), (e) => e instanceof LiveError && /TimeZone/.test(e.message), zone);
+    for (const [zone, text] of [
+      ["asia/kathmandu", "2026-01-01 17:45:00+05:45"],
+      ["<+05:30>-05:30", "2026-01-01 17:30:00+05:30"],
+      ["UTC", "2026-01-01 12:00:00+00"],
+    ] as const) {
+      const live = await at(zone);
+      assert.deepEqual(live.data, [{ at: text }], zone);
+      await live.close();
+    }
+  });
+
+  test("a worker whose budget fills with what no live query holds ends, and its successor takes new live queries", { timeout: 300_000 }, async () => {
+    const kept = await sql.watch<{ at: string }>("select at::text as at from zoned where id = 1", []);
+    const before = await server();
+    assert.equal(before.recycles, 0);
+    // Each a zone Postgres loads and keeps for the worker's life, about 24 kB: past the budget well before the time zone database runs out.
+    const zones = (await sql.query<{ name: string }>("select name from pg_timezone_names order by name")).map((r) => r.name);
+    let used = 0;
+    for (const zone of zones) {
+      const live = await sql.watch("select at::text as at from zoned where id = 1", [], { as: { settings: { TimeZone: zone } } });
+      await live.close();
+      used++;
+      if (used % 20 === 0 && (await server()).recycles > 0) break;
+    }
+    for (let i = 0; i < 100 && (await server()).recycles === 0; i++) await sleep(100);
+    const after = await server();
+    assert.equal(after.recycles, 1, `${used} zones, ${after.memory} bytes held`);
+    assert.ok(after.last_recycle !== null && after.worker !== before.worker);
+    assert.ok(after.memory < limit / 2, `the new worker holds ${after.memory} bytes`);
+    // A new live query is taken, and one held across it was made again, whole, and goes on.
+    const fresh = await sql.watch<{ id: number }>("select id from zoned where id = 1", []);
+    await sql.query("update zoned set at = at + interval '1 hour' where id = 1");
+    await kept.sync({ timeout: 60_000 });
+    assert.equal((await sql.query<{ at: string }>("select at::text as at from zoned where id = 1"))[0]!.at, kept.data[0]!.at);
+    assert.equal(kept.repairs, 0);
+    await Promise.all([fresh.close(), kept.close()]);
+  });
+});
+
+describe("what a relation leaves behind in the worker", { skip }, () => {
+  // A database of its own: the entries are reused, so another test's relations would hide the growth.
+  const db = url ? Object.assign(new URL(url), { pathname: "/kyber_test_relations" }).href : "";
+  const admin = new Postgres(url!, { max: 1 });
+  const sql = new Postgres(db, { max: 8 });
+  const memory = async () => (JSON.parse(((await sql.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s) as { memory: number }).memory;
+  const drop = async () => {
+    await admin.query("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_relations' and backend_type = 'kyber worker'");
+    for (let i = 0; i < 100 && (await admin.query("select 1 from pg_replication_slots where database = 'kyber_test_relations' and active")).length > 0; i++) await sleep(50);
+    await admin.query("drop database if exists kyber_test_relations with (force)");
+  };
+  before(async () => {
+    await drop();
+    await admin.query("create database kyber_test_relations");
+    await sql.query("create extension kyber");
+    await sql.query("create table anchor (id int primary key, n int)");
+    await sql.query("insert into anchor values (1, 0)");
+  });
+  after(async () => {
+    try {
+      await sql.end();
+      await drop();
+    } finally {
+      await admin.end();
+    }
+  });
+
+  test("relations read once and dropped cost the worker nothing that lasts, and the one read again is heard", async () => {
+    const anchor = await sql.watch<{ id: number; n: number }>("select id, n from anchor where id = 1", []);
+    const perRound = 400;
+    let made = 0;
+    /** A batch of tables that a live query each reads and leaves, then all dropped. */
+    const round = async () => {
+      const names = Array.from({ length: perRound }, () => `rel_${++made}`);
+      await sql.query(`do $$ begin ${names.map((n) => `create table ${n} (id int primary key, n int); insert into ${n} values (1, 0);`).join(" ")} end $$`);
+      for (let at = 0; at < names.length; at += 8) {
+        await Promise.all(
+          names.slice(at, at + 8).map(async (n) => {
+            const live = await sql.watch(`select id, n from ${n} where id = 1`, []);
+            await live.close();
+          }),
+        );
+      }
+      await sql.query(`drop table ${names.join(", ")}`);
+    };
+    /** What the worker holds at its next walk, once a second, the rounds' DDL taken in. */
+    const settled = async () => {
+      await sql.query("update anchor set n = n + 1");
+      await anchor.sync({ timeout: 120_000 });
+      await sleep(1200);
+      return memory();
+    };
+    // Postgres's statistics hold a hash of what they saw, which takes a few rounds of this to reach its size.
+    for (let i = 0; i < 4; i++) await round();
+    const first = await settled();
+    for (let i = 0; i < 3; i++) await round();
+    const last = await settled();
+    // Their entries, 400 bytes each and never freed, came to about 770 kB here; the rest of the worker keeps to within a few blocks.
+    assert.ok(last - first < 256 * 1024, `${3 * perRound} relations gone added ${last - first} bytes to the worker`);
+
+    await sql.query("create table again (id int primary key, n int)");
+    await sql.query("insert into again values (1, 0)");
+    for (let i = 1; i <= 3; i++) {
+      const live = await sql.watch<{ n: number }>("select n from again where id = 1", []);
+      await sql.query("update again set n = n + 1");
+      await live.sync({ timeout: 60_000 });
+      assert.deepEqual(live.data, [{ n: i }], "a relation whose entry went is heard again");
+      await live.close();
+    }
+    await anchor.close();
   });
 });

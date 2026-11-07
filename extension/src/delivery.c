@@ -57,6 +57,9 @@
 #define KYBER_MAX_CHANNELS 4096
 #define CHANNEL_BUCKETS 8192
 
+/* How long a channel holding bodies may go with its client acknowledging none before it counts as one that stopped reading (`seen` moves with each acknowledgement, and while nothing is queued). */
+#define SILENT_SECONDS 5
+
 /* The most one kyber.next() copies out beyond its first body: what the worker may wait on, and what a client holds per call. */
 #define READ_BYTES (8 * 1024 * 1024)
 
@@ -511,7 +514,7 @@ tally_of(Oid db, Oid role)
  * The channel to take when `me` needs `need` more of what the server shares, slots or bytes: from the
  * database holding the most, then its role holding the most, so that a tenant gets what it needs from
  * whoever holds more than it would then hold itself, and otherwise from itself (*mine). In that
- * tenant, the channel holding the most bytes, or for a slot the longest silent. NULL when no channel
+ * tenant, the channel that has acknowledged nothing for longest, past SILENT_SECONDS, else the one holding the most bytes, or for a slot the longest silent. NULL when no channel
  * holds any. A role is its own tenant wherever it runs, and a tenant with room to spare is never
  * asked for any. With channels_lock, in either mode. Its cost is one pass over the table, and only
  * when the server has run short.
@@ -519,7 +522,9 @@ tally_of(Oid db, Oid role)
 static KyberChannel *
 choose_channel(const ChannelKey *me, bool by_bytes, Size need, ChannelKey *chosen, bool *mine)
 {
+	TimestampTz silent_since = TimestampTzPlusMilliseconds(GetCurrentTimestamp(), -SILENT_SECONDS * 1000);
 	KyberChannel *best = NULL;
+	KyberChannel *silent = NULL;
 	Oid			db = me->dboid;
 	Oid			role = me->owner;
 	uint64		my_db;
@@ -575,7 +580,14 @@ choose_channel(const ChannelKey *me, bool by_bytes, Size need, ChannelKey *chose
 			continue;
 		if (best == NULL || (by_bytes ? c->bytes > best->bytes : c->seen < best->seen))
 			best = c;
+		if (by_bytes && c->seen < silent_since && (silent == NULL || c->seen < silent->seen))
+			silent = c;
 	}
+	/*
+	 * For bytes, the tenant's channel that stopped reading goes before its fullest: one small body keeps a whole superblock of the area's, so a client that stopped reading can leave no piece that fits with most of the area free, and evicting those that were reading would not give it back.
+	 */
+	if (silent != NULL)
+		best = silent;
 	if (best == NULL)
 		return NULL;
 	*chosen = best->key;
@@ -1169,6 +1181,21 @@ kyber_channels_reset(Oid dboid)
 	}
 	LWLockRelease(&table->channels_lock);
 	ntouched = 0;
+}
+
+/* What a database's channels hold, unread. */
+Size
+kyber_channels_bytes(Oid dboid)
+{
+	Size		bytes = 0;
+	int			i;
+
+	LWLockAcquire(&table->channels_lock, LW_SHARED);
+	for (i = 0; i < KYBER_MAX_CHANNELS; i++)
+		if (table->channels[i].key.dboid == dboid)
+			bytes += table->channels[i].bytes;
+	LWLockRelease(&table->channels_lock);
+	return bytes;
 }
 
 void

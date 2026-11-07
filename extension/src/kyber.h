@@ -144,6 +144,7 @@ extern bool kyber_channel_floor(KyberChannel *c, uint64 gen, XLogRecPtr *floor);
 extern int kyber_channels_max(void);
 extern int kyber_channels_expire(TimestampTz cutoff, uint64 *leases);
 extern void kyber_channels_reset(Oid dboid);
+extern Size kyber_channels_bytes(Oid dboid);
 
 /* delta.c: a change the worker applies to a result instead of running the query again. */
 

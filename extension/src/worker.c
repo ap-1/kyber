@@ -53,6 +53,7 @@
 #include "postgres.h"
 
 #include <signal.h>
+#include <unistd.h>
 
 #include "access/detoast.h"
 #include "access/genam.h"
@@ -152,6 +153,7 @@
 #include "utils/timestamp.h"
 #include "utils/tuplestore.h"
 #include "utils/varlena.h"
+#include "pgtime.h"
 #include "utils/wait_event.h"
 
 #include "kyber.h"
@@ -213,6 +215,9 @@ typedef struct SubFloor
 /* How long a statement that needs a database's worker gone waits for it; and how long the mark that keeps another from starting outlives a backend that died. */
 #define CLOSE_WAIT_MS 10000
 #define CLOSE_MARK_MS 60000
+/* How often a database's worker may end to give its memory back, at most; and how long it waits for its clients to read what it has queued first. */
+#define RECYCLE_EVERY_MS (10 * 60 * 1000)
+#define RECYCLE_DRAIN_MS 5000
 /* A database's slot is this and its oid. */
 #define SLOT_PREFIX "kyber_worker_"
 #if PG_VERSION_NUM >= 190000
@@ -277,6 +282,8 @@ typedef struct KyberDb
 	uint64		delta_checks;	/* runs that held a built result against a real one */
 	uint64		delta_mismatches;	/* of them, found to differ with no commit to explain it */
 	uint64		delta_revalidations;	/* runs because a cache invalidation made a classification stale */
+	uint64		recycles;		/* workers that ended to give back what Postgres keeps for a process's life (recycle_if_due) */
+	TimestampTz recycled_at;	/* when the last did; 0 for never */
 } KyberDb;
 
 typedef struct KyberShared
@@ -416,6 +423,8 @@ claim_slot(KyberDb *db, Oid dboid)
 	db->delta_checks = 0;
 	db->delta_mismatches = 0;
 	db->delta_revalidations = 0;
+	db->recycles = 0;
+	db->recycled_at = 0;
 	return db;
 }
 
@@ -1464,6 +1473,8 @@ kyber_server(PG_FUNCTION_ARGS)
 	uint64		request_bytes;
 	uint64		evictions;
 	char		coarse[COARSE_REPORT_SIZE];
+	uint64		recycles;
+	TimestampTz recycled_at;
 
 	refuse_in_worker();
 	if (shared == NULL)
@@ -1483,6 +1494,8 @@ kyber_server(PG_FUNCTION_ARGS)
 	worker_pid = copy.pid;
 	if (db)
 		memcpy(coarse, copy.coarse, COARSE_REPORT_SIZE);
+	recycles = db ? copy.recycles : 0;
+	recycled_at = db ? copy.recycled_at : 0;
 	appendStringInfo(&s, "{\"preloaded\":true,\"enabled\":%s,\"standby\":%s,\"worker\":%d,\"epoch\":" UINT64_FORMAT ",\"queries\":%d,\"subscriptions\":%d,\"reruns\":" UINT64_FORMAT ",\"families\":" UINT64_FORMAT ",\"family_queries\":" UINT64_FORMAT ",\"plans\":%d,\"deltas\":" UINT64_FORMAT ",\"delta_queries\":%d,\"delta_breaks\":" UINT64_FORMAT ",\"delta_checks\":" UINT64_FORMAT ",\"delta_mismatches\":" UINT64_FORMAT ",\"delta_revalidations\":" UINT64_FORMAT ",\"checks\":" UINT64_FORMAT ",\"coarse\":%d,\"memory\":" UINT64_FORMAT ",\"max_memory\":" UINT64_FORMAT ",\"decoding\":" UINT64_FORMAT ",\"processed\":\"%X/%X\",\"undelivered_bytes\":" UINT64_FORMAT ",\"request_bytes\":" UINT64_FORMAT ",\"evictions\":" UINT64_FORMAT ",\"conflicts\":" UINT64_FORMAT,
 					 kyber_worker_enabled ? "true" : "false", RecoveryInProgress() ? "true" : "false",
 					 (int) copy.pid, copy.epoch, copy.nqueries, copy.nsubs, copy.reruns, copy.families, copy.family_queries, copy.nplans,
@@ -1495,6 +1508,11 @@ kyber_server(PG_FUNCTION_ARGS)
 		appendStringInfoString(&s, ",\"waiting\":");
 		slot_wait_json(&s, worker_pid, slot, slot_since);
 	}
+	appendStringInfo(&s, ",\"recycles\":" UINT64_FORMAT ",\"last_recycle\":", recycles);
+	if (recycled_at != 0)
+		escape_json(&s, timestamptz_to_str(recycled_at));
+	else
+		appendStringInfoString(&s, "null");
 	appendStringInfo(&s, ",\"coarse_queries\":%s}", coarse);
 	PG_RETURN_TEXT_P(cstring_to_text(s.data));
 }
@@ -2853,6 +2871,80 @@ find_query(Oid role, int max_rows, int max_bytes, const char *text, int nparams,
 static void deliver_error(List *to, const char *message, int code);
 static void wake_clients(void);
 
+/* Postgres's own lookup of a zone's file, case-insensitively, under its time zone directory: exported, though declared in no header it installs. */
+extern int	pg_open_tzfile(const char *name, char *canonname);
+
+/* An offset as `+03`, `-05:30` or `+05:45:00`, in seconds east; false for anything else. */
+static bool
+parse_offset(const char **p, int *seconds)
+{
+	const char *s = *p;
+	int			sign;
+	int			parts[3] = {0, 0, 0};
+	int			i;
+
+	if (*s != '+' && *s != '-')
+		return false;
+	sign = *s++ == '-' ? -1 : 1;
+	for (i = 0; i < 3; i++)
+	{
+		if (i > 0 && *s != ':')
+			break;
+		if (i > 0)
+			s++;
+		if (!isdigit((unsigned char) s[0]) || !isdigit((unsigned char) s[1]))
+			return false;
+		parts[i] = (s[0] - '0') * 10 + (s[1] - '0');
+		s += 2;
+	}
+	*seconds = sign * (parts[0] * 3600 + parts[1] * 60 + parts[2]);
+	*p = s;
+	return true;
+}
+
+/*
+ * Why a subscription's TimeZone is refused, or NULL. Postgres keeps every zone a process loads for its life, about 24 kB each, and a POSIX zone is any string, so a subscriber naming a new one each time would fill the worker for good. A zone with a file in the time zone directory is one of a few hundred, whatever its case (Postgres's cache knows a zone by its name upper-cased), and so is a fixed offset in whole quarter hours, as Postgres names one a session sets (`<+05:30>-05:30`): every real zone's offset is one.
+ */
+static const char *
+zone_refusal(int nsettings, char **settings)
+{
+	int			i;
+
+	for (i = 0; i + 1 < nsettings; i += 2)
+	{
+		const char *value = settings[i + 1];
+		bool		known;
+
+		if (settings[i] == NULL || value == NULL || pg_strcasecmp(settings[i], "timezone") != 0)
+			continue;
+		known = pg_strcasecmp(value, "UTC") == 0 || pg_strcasecmp(value, "GMT") == 0;
+		/* With a buffer for the canonical name it looks each part up in its directory's listing, which no `..` is in. */
+		if (!known && strlen(value) <= TZ_STRLEN_MAX)
+		{
+			char		canonical[TZ_STRLEN_MAX + 1];
+			int			fd = pg_open_tzfile(value, canonical);
+
+			if (fd >= 0)
+			{
+				close(fd);
+				known = true;
+			}
+		}
+		if (!known && value[0] == '<')
+		{
+			const char *p = value + 1;
+			int			east;
+			int			west;
+
+			known = parse_offset(&p, &east) && *p++ == '>' && parse_offset(&p, &west) && *p == '\0' &&
+				west == -east && east % 900 == 0 && east > -16 * 3600 && east < 16 * 3600;
+		}
+		if (!known)
+			return psprintf("the live query's TimeZone \"%s\" is not a time zone Postgres knows by name (pg_timezone_names), nor an offset of whole quarter hours: kyber's worker keeps every zone it loads for its life, so it takes only those", value);
+	}
+	return NULL;
+}
+
 /*
  * The requests clients committed, in the order they did: a new subscription joins the query it
  * shares with others, or starts one, and the query runs again so that its first result is as new as
@@ -2924,6 +3016,22 @@ read_requests(void)
 				{
 					*to = (char *) at;
 					at += strlen(at) + 1;
+				}
+			}
+			{
+				const char *why = zone_refusal(r->nsettings, settings);
+
+				if (why != NULL)
+				{
+					s = palloc0(sizeof(Sub));
+					s->id = r->id;
+					s->channel = r->channel;
+					s->owner = r->owner;
+					s->lease = kyber_channel_lease(r->channel, r->owner);
+					deliver_error(list_make1(s), why, ERRCODE_INVALID_PARAMETER_VALUE);
+					wake_clients();
+					free_request(my_db, r);
+					continue;
 				}
 			}
 			q = find_query(r->role, r->max_rows, r->max_bytes, query, r->nparams, params, r->nsettings, settings);
@@ -6933,6 +7041,183 @@ publish_progress(XLogRecPtr decoded)
 /* Whether this worker said it is running: from then on a launch flag in shared memory is another's. */
 static bool announced = false;
 
+/* What the kept plans and their classifications hold: memory of the live queries', though the budget counts it with the rest. */
+static Size
+kept_bytes(void)
+{
+	HASH_SEQ_STATUS seq;
+	PlanBucket *b;
+	Size		bytes = 0;
+
+	hash_seq_init(&seq, kept_plans);
+	while ((b = hash_seq_search(&seq)) != NULL)
+	{
+		ListCell   *lc;
+
+		foreach(lc, b->plans)
+		{
+			KeptPlan   *k = lfirst(lc);
+
+			if (k->plan)
+				bytes += plan_bytes(k->plan);
+			if (k->delta)
+				bytes += kyber_delta_bytes(k->delta);
+		}
+	}
+	return bytes;
+}
+
+/*
+ * What the worker holds that is neither its own (its queries, their read sets and indexes, decoding) nor its queries' kept plans and changes: Postgres's caches. *plans says what the plans hold.
+ */
+static Size
+outside_bytes(Size *plans)
+{
+	Size		all = MemoryContextMemAllocated(TopMemoryContext, true);
+	Size		mine = MemoryContextMemAllocated(worker_cxt, true) + kyber_change_bytes();
+
+	*plans = kept_bytes();
+	mine += *plans;
+	return all > mine ? all - mine : 0;
+}
+
+/* outside_bytes() once the worker first ran a batch. */
+static Size outside_base = 0;
+
+/* With no budget, what Postgres's caches may grow by before the worker ends; and where malloc's memory outside any context is read, past what it may be. */
+#define RECYCLE_NO_LIMIT ((Size) 1024 * 1024 * 1024)
+#define RECYCLE_ANON_FLOOR ((Size) 256 * 1024 * 1024)
+
+/* Linux says what anonymous memory a process has resident. A sanitizer's shadow memory and quarantine are anonymous too, and would read as lost. */
+#ifdef __linux__
+#define KYBER_READS_ANON
+#endif
+#ifdef __SANITIZE_ADDRESS__
+#undef KYBER_READS_ANON
+#endif
+#ifdef __has_feature
+#if __has_feature(address_sanitizer)
+#undef KYBER_READS_ANON
+#endif
+#endif
+
+#ifdef KYBER_READS_ANON
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
+
+/* The anonymous memory this process has resident; 0 where the kernel does not say. */
+static Size
+anonymous_bytes(void)
+{
+	FILE	   *f = AllocateFile("/proc/self/status", "r");
+	char		line[128];
+	unsigned long kb = 0;
+
+	if (f == NULL)
+		return 0;
+	while (fgets(line, sizeof(line), f) != NULL)
+		if (sscanf(line, "RssAnon: %lu", &kb) == 1)
+			break;
+	FreeFile(f);
+	return (Size) kb * 1024;
+}
+#endif
+
+/*
+ * Postgres keeps some of what a rerun makes for the life of the process, whatever the live query: every time zone a subscriber's TimeZone names, every custom setting's name, every compiled function that is dropped, every anonymous row type. The budget counts it, as it must, and nothing gives it back, so a worker past its budget by what no live query holds would refuse every new one until it restarted, and nothing restarts it while it has subscriptions. So it ends, as a pooler retires an old connection, between batches and once its clients have read what it queued: the budget full, more than half of it held outside the live queries and grown by a quarter of it since the worker first ran them, so that what a successor would hold again (catalog caches for the tables they read) is not taken for it; with no budget, grown by a gigabyte; or, on Linux, malloc's memory outside every context past the larger of the budget and 256 MB, which no walk of the contexts sees. At most once in RECYCLE_EVERY_MS for the database. Its clients see the new epoch and subscribe again, as after any restart, each result delivered whole.
+ */
+static void
+recycle_if_due(void)
+{
+#ifdef KYBER_READS_ANON
+	static TimestampTz checked = 0;
+#endif
+	static TimestampTz refused = 0;
+	Size		limit = budget_limit();
+	Size		plans = 0;
+	Size		outside = 0;
+	Size		unaccounted = 0;
+	TimestampTz now = GetCurrentTimestamp();
+	TimestampTz last;
+	TimestampTz until;
+
+	/* What a worker holds outside its queries once it has run some, which a successor would hold too: catalog caches for the tables they read. */
+	if (outside_base == 0 && batch_number > 0)
+		outside_base = Max(outside_bytes(&plans), 1);
+	/* A worker that has run nothing holds nothing a successor would not. */
+	if (outside_base == 0)
+		return;
+	SpinLockAcquire(&shared->mutex);
+	last = my_db->recycled_at;
+	SpinLockRelease(&shared->mutex);
+	if (last != 0 && !TimestampDifferenceExceeds(last, now, RECYCLE_EVERY_MS))
+		return;
+	/* Postgres's caches: past half a full budget and a quarter of it grown, or with no budget, a gigabyte grown. */
+	/* As soon as the budget is full, before the requests it would refuse; once it was found not to be due, a look a second. */
+	if ((limit > 0 ? budget_used() >= limit : rest >= RECYCLE_NO_LIMIT) && TimestampDifferenceExceeds(refused, now, 1000))
+	{
+		budget_walk();
+		outside = outside_bytes(&plans);
+		if (limit > 0 ? (budget_used() < limit || outside <= limit / 2 || outside < outside_base + limit / 4) : outside < outside_base + RECYCLE_NO_LIMIT)
+		{
+			outside = 0;
+			refused = now;
+		}
+	}
+#ifdef KYBER_READS_ANON
+	/* Memory that no context holds, which no walk sees: malloc's, past every context and the larger of the budget and 256 MB, once malloc has given back what it can. Read once a second. */
+	if (outside == 0 && TimestampDifferenceExceeds(checked, now, 1000))
+	{
+		checked = now;
+		Size		contexts = rest + held + decoding;
+		Size		line = limit > 0 ? Max(limit, RECYCLE_ANON_FLOOR) : RECYCLE_NO_LIMIT;
+		Size		anon = anonymous_bytes();
+
+		if (anon > contexts + line)
+		{
+#ifdef __GLIBC__
+			malloc_trim(0);
+			anon = anonymous_bytes();
+#endif
+			if (anon > contexts + line)
+				unaccounted = anon - contexts;
+		}
+	}
+#endif
+	if (outside == 0 && unaccounted == 0)
+		return;
+	if (outside > 0)
+		ereport(WARNING,
+				(errmsg("kyber's worker ends to give back memory Postgres keeps for a process's life: %zu kB of the %d kB kyber.max_worker_memory allows is held outside its live queries, which hold %zu kB", outside / 1024, kyber_max_worker_memory, (held + plans) / 1024),
+				 errdetail("Time zones, custom settings' names and compiled functions a rerun used are kept for good. Its clients subscribe again, each result delivered whole; another worker ends this way no sooner than %d minutes from now.", RECYCLE_EVERY_MS / 60000)));
+	else
+		ereport(WARNING,
+				(errmsg("kyber's worker ends: it holds %zu kB outside any memory context, past the %zu kB its contexts hold", unaccounted / 1024, (rest + held + decoding) / 1024),
+				 errdetail("Its clients subscribe again, each result delivered whole; another worker ends this way no sooner than %d minutes from now. Its memory contexts follow in this log.", RECYCLE_EVERY_MS / 60000)));
+	SpinLockAcquire(&shared->mutex);
+	my_db->recycles++;
+	my_db->recycled_at = now;
+	SpinLockRelease(&shared->mutex);
+	if (unaccounted > 0)
+#if PG_VERSION_NUM >= 170000
+		MemoryContextStatsDetail(TopMemoryContext, 100, 100, false);
+#else
+		MemoryContextStatsDetail(TopMemoryContext, 100, false);
+#endif
+	/* What is queued goes with the worker: its clients have a few seconds to read it first. */
+	wake_clients();
+	until = TimestampTzPlusMilliseconds(now, RECYCLE_DRAIN_MS);
+	while (kyber_channels_bytes(MyDatabaseId) > 0 && GetCurrentTimestamp() < until)
+	{
+		(void) WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH, 20, PG_WAIT_EXTENSION);
+		ResetLatch(MyLatch);
+		CHECK_FOR_INTERRUPTS();
+		QueryCancelPending = false;
+	}
+	proc_exit(0);
+}
+
 /*
  * Drops the worker's slot, before anyone can start the next worker, who would find its name taken;
  * Postgres's own cleanup runs after this. A temporary slot's removal only warns if it fails, so nothing
@@ -7373,6 +7658,8 @@ kyber_worker_main(Datum arg)
 		leave_if_slot_wanted();
 		decoded = dctx->reader->EndRecPtr;
 		busy = decoded != before;
+		/* Between batches, before it reads requests it would have to refuse. */
+		recycle_if_due();
 		requests = read_requests();
 		sweep_catalog_changes(decoded);
 		busy = run_batch() || requests || busy;
