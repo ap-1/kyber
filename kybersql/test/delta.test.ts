@@ -879,19 +879,6 @@ describe("the delta path", { skip }, () => {
     await live.close();
   });
 
-  test("client_encoding in a query's settings changes no key the delta path makes", async () => {
-    const t = `delta_enc_${++tables}`;
-    await sql.query(`create table ${t} (k text primary key, owner int not null, n int not null default 0) with (autovacuum_enabled = false)`);
-    await sql.query(`create index on ${t} (owner)`);
-    await sql.query(`insert into ${t} select 'clé' || g, g % 4, 0 from generate_series(1, 400) g`);
-    await sql.query(`analyze ${t}`);
-    const text = `select k, n from ${t} where owner = 1 order by k`;
-    const live = await sql.as({ settings: { client_encoding: "LATIN1" } }).watch<{ k: string; n: number }>(text, [], { key: (r) => r.k });
-    await live.sync();
-    await same(live, text, [], () => sql.query(`update ${t} set n = n + 1 where k = 'clé1'`), delta, "a row changed in place");
-    await live.close();
-  });
-
   // A wrong built result is a bug of the delta path's: no change a commit or a catalog sweep misses can make one here. So a build for tests (-DKYBER_FAULTS) plants one, a text value built with a character too and a digest that agrees with it, which only the check can find.
   test("a result built wrong is found by the check, counted, and repaired", { timeout: 60_000 }, async (t) => {
     const [{ faults }] = (await sql.query<{ faults: string | null }>("select current_setting('kyber.delta_faults', true) as faults")) as [{ faults: string | null }];

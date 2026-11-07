@@ -261,6 +261,15 @@ function run<T>(h: PgHandle, link: Link, s: Statement<T>, where: Naming["where"]
   });
 }
 
+/**
+ * The settings that change the text of a value this client decodes (values.ts), so that a value
+ * would read as another, or as its text: DateStyle (dates and timestamps), IntervalStyle
+ * (intervals), extra_float_digits (a float's digits, below 1 fewer than it holds), and
+ * client_encoding (every value, read as UTF-8). bytea_output is not among them: both of its forms
+ * are read. TimeZone is not either: a timestamptz is read as the instant its offset says.
+ */
+const DECODING = new Set(["datestyle", "intervalstyle", "extra_float_digits", "client_encoding"]);
+
 /** An identity as set_config's names and values, refused where it is not one; undefined where it sets nothing. */
 function identityOf(identity: unknown): As | undefined {
   if (identity === null || typeof identity !== "object") throw new TypeError("as() takes an identity: { role, settings }");
@@ -274,6 +283,7 @@ function identityOf(identity: unknown): As | undefined {
   for (const [name, value] of Object.entries(settings ?? {})) {
     if (typeof value !== "string") throw new TypeError(`An identity's setting ${name} is text, not ${typeof value}`);
     if (name.toLowerCase() === "role" || name.toLowerCase() === "session_authorization") throw new TypeError(`An identity's role is its role, not the setting ${name}`);
+    if (DECODING.has(name.toLowerCase())) throw new TypeError(`An identity cannot set ${name}, which changes the text this client reads a value from`);
     names.push(name);
     values.push(value);
   }
@@ -431,8 +441,6 @@ class Scope implements Queryable {
   readonly #manager: LiveManager;
   readonly #as: As | undefined;
   readonly #identity: Identity | undefined;
-  /** Why the identity cannot run a statement here, if it cannot: a client_encoding, which would change how its rows are read. */
-  readonly #refused: string | undefined;
 
   constructor(link: Link, rows: RowDecoder, manager: LiveManager, identity?: Identity) {
     this.#link = link;
@@ -440,14 +448,10 @@ class Scope implements Queryable {
     this.#manager = manager;
     this.#as = identity && identityOf(identity);
     this.#identity = this.#as && identity;
-    this.#refused = this.#as?.names.some((n) => n.toLowerCase() === "client_encoding")
-      ? "An identity's client_encoding would change how a statement's rows are read, which this client reads as UTF-8: a live query ignores it, and a statement or a transaction refuses it"
-      : undefined;
   }
 
   query(q: unknown, input?: unknown, options?: QueryOptions): Promise<any> {
     try {
-      if (this.#refused) throw new TypeError(this.#refused);
       const s = statementOf(q, input, options?.signal, this.#rows);
       return s.cancel ? alone(this.#link, s, this.#as) : run(this.#link.sql, this.#link, s, "pool", this.#as);
     } catch (e) {
@@ -467,7 +471,6 @@ class Scope implements Queryable {
   }
 
   async transaction<T>(fn: (tx: Transaction) => Promise<T>, options: TransactionOptions = {}): Promise<T> {
-    if (this.#refused) throw new TypeError(this.#refused);
     const begin = transactionMode(options);
     const link = this.#link;
     // A connection of the pool's for this transaction alone, with kybersql's own BEGIN and COMMIT:

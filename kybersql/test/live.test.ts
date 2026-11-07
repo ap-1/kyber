@@ -604,13 +604,17 @@ describe("one rerun per shared query", { skip }, () => {
 
   test("a query's client_encoding changes nothing, and cannot end the worker for everyone", async () => {
     await sql.query("create index on messages (body)");
-    const live = await sql.as({ settings: { client_encoding: "LATIN1" } }).watch<{ id: number }>("select id from messages where body = 'é' order by id", []);
+    // The driver refuses it in an identity, so a subscription is made by hand, as any client of the extension may.
+    assert.throws(() => sql.as({ settings: { client_encoding: "LATIN1" } }), /client_encoding/);
+    const live = await sql.watch<{ id: number }>("select id from messages where body = 'é' order by id");
+    const [{ sub }] = (await sql.query<{ sub: string }>("select id::text as sub from kyber.subscribe(4242424, 'select id from messages where body = ''é'' order by id', null, '{client_encoding,LATIN1}')")) as [{ sub: string }];
     await live.sync();
     const { worker } = (await server()) as unknown as { worker: number };
     await sql.query("insert into messages values (9000, 90, 'é')");
     await live.sync();
     assert.deepEqual(live.data, [{ id: 9000 }]);
     assert.equal(((await server()) as unknown as { worker: number }).worker, worker);
+    await sql.query("select kyber.unsubscribe($1)", [sub]);
     await live.close();
     // Nor can a function's own SET clause, around the scan the observer records.
     await sql.query("create function latin(text) returns setof messages language sql stable set client_encoding = 'LATIN1' as $$ select * from messages where body = $1 $$");

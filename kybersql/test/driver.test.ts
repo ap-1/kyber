@@ -710,14 +710,24 @@ describe("as an identity", { skip }, () => {
     assert.deepEqual(await alice.query(who, [], { signal: new AbortController().signal }), [{ role: "kyber_as_alice", team: "" }]);
   });
 
-  test("an identity is a role and settings of text, and a client_encoding is refused where it would change how rows are read", async () => {
+  test("an identity is a role and settings of text, none that changes the text a value is read from", async () => {
     assert.throws(() => sql.as({ user: "x" } as never), /a role and settings, not user/);
     assert.throws(() => sql.as({ role: "" }), /role's name/);
     assert.throws(() => sql.as({ settings: { "app.n": 1 as never } }), /is text/);
     assert.throws(() => sql.as({ settings: { role: "kyber_as_alice" } }), /role is its role/);
-    const latin = sql.as({ settings: { client_encoding: "LATIN1" } });
-    await assert.rejects(latin.query("select 1"), /client_encoding/);
-    await assert.rejects(latin.transaction(async () => {}), /client_encoding/);
+    for (const name of ["DateStyle", "datestyle", "IntervalStyle", "extra_float_digits", "client_encoding"])
+      assert.throws(() => sql.as({ settings: { [name]: "x" } }), (e: Error) => e instanceof TypeError && e.message.includes(name) && /changes the text/.test(e.message), name);
+    // What each would do: a date or an interval read as its text, and a float that is not what was stored.
+    const read = "select date '2026-10-22' as d, interval '1 day' as i, 0.1::float8 + 0.2::float8 as f";
+    assert.deepEqual(await sql.query(read), [{ d: "2026-10-22", i: "P1D", f: 0.30000000000000004 }]);
+    assert.notDeepEqual(await sql.transaction(async (tx) => {
+      await tx.query("set local datestyle = 'SQL, DMY'");
+      await tx.query("set local intervalstyle = 'sql_standard'");
+      await tx.query("set local extra_float_digits = 0");
+      return tx.query(read);
+    }), [{ d: "2026-10-22", i: "P1D", f: 0.30000000000000004 }]);
+    // Ones that do not are taken.
+    assert.deepEqual(await sql.as({ settings: { bytea_output: "escape", TimeZone: "Asia/Tokyo" } }).query("select '\\x00ff'::bytea as b, timestamptz '2026-01-01 00:00+00' as at"), [{ b: new Uint8Array([0, 255]), at: "2026-01-01T00:00:00Z" }]);
     // No identity at all is the client's own.
     assert.deepEqual(await sql.as({}).query(who), [{ role: "postgres", team: "" }]);
   });
