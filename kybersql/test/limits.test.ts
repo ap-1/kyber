@@ -240,6 +240,33 @@ describe("a rerun's limits", { skip: server }, () => {
     }
   });
 
+  test("sync() on one client does not wait for a query another client holds that its share put off, and on that query waits for its rerun", { timeout: 60_000 }, async () => {
+    await limits({ "kyber.rerun_max_share": "10", "kyber.rerun_delay_warn_after": "0", "kyber.rerun_warn_after": "0" });
+    const other = new Postgres(db, { max: 4, onnotice: () => {} });
+    try {
+      const slow = await other.watch<{ b: number; v: number }>("select busy(0.4) as b, v from a where id = 6 offset 0");
+      // Charged in full from its second run: its third is put off for 3.6 s.
+      await sql.query("update a set v = 1 where id = 6");
+      await slow.sync({ timeout: 10_000 });
+      const cheap = await sql.watch<{ v: number }>("select v from b where id = 6");
+      await sql.query("update a set v = 2 where id = 6");
+      await sql.query("update b set v = 2 where id = 6");
+      const started = Date.now();
+      await cheap.sync({ timeout: 10_000 });
+      const waited = Date.now() - started;
+      assert.deepEqual(cheap.data, [{ v: 2 }]);
+      assert.ok(waited < 1500, `the cheap query's sync() waited ${waited} ms, behind another client's query put off for 3.6 s`);
+      await slow.sync({ timeout: 10_000 });
+      assert.equal(slow.data[0]?.v, 2, "the query put off still shows the commit once its own sync() returns");
+      await cheap.close();
+      await slow.close();
+    } finally {
+      await other.end();
+      for (const k of ["kyber.rerun_delay_warn_after", "kyber.rerun_warn_after"]) await admin.query(`alter database ${name} reset ${k}`);
+      await restart();
+    }
+  });
+
   test("kyber.rerun_timeout ends the live query that passes it, naming it, and no subscriber's setting lifts it", async () => {
     await limits({ "kyber.rerun_timeout": "300" });
     const fast = await new Live().subscribe("select id, v from a where id = 1");

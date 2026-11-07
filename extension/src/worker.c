@@ -238,6 +238,9 @@ typedef struct KyberDb
 	bool		sweep;			/* a channel lost its lease: its subscriptions are to be dropped at once */
 	ConditionVariable cv;		/* a client that waits for a position: the worker got further, or queued results */
 	XLogRecPtr	processed;		/* every commit before it is decoded, and its reruns' results written */
+	XLogRecPtr	processed_free;	/* as far, but for the queries put off (their share, a lock), whose channels have floors */
+	uint64		floors_gen;		/* the generation of those floors (kyber_channel_set_floor) */
+	bool		floors_writing;	/* the worker is writing the next generation: none holds */
 	XLogRecPtr	sync_wanted;	/* the furthest position a client waits in kyber.next for */
 	uint64		sync_asked;		/* counts the clients that asked for a position */
 	uint64		sync_done;		/* the worker took in the queue of messages after this many asked, and reran what it said */
@@ -423,6 +426,8 @@ claim_slot(KyberDb *db, Oid dboid)
 	db->requests = InvalidDsaPointer;
 	db->sweep = false;
 	db->processed = InvalidXLogRecPtr;
+	db->processed_free = InvalidXLogRecPtr;
+	db->floors_writing = false;
 	db->sync_wanted = InvalidXLogRecPtr;
 	db->sync_asked = 0;
 	db->sync_done = 0;
@@ -1051,6 +1056,9 @@ kyber_next(PG_FUNCTION_ARGS)
 	Oid			role = GetUserId();
 	uint64		asked = 0;
 	bool		caught_up = false;
+	XLogRecPtr	processed_free = InvalidXLogRecPtr;
+	uint64		floors_gen = 0;
+	bool		floors_held = false;
 
 	require_shared();
 	refuse_in_worker();
@@ -1115,6 +1123,10 @@ kyber_next(PG_FUNCTION_ARGS)
 			if (asked == 0)
 				asked = ++db->sync_asked;
 			caught_up = processed >= until && db->sync_done >= asked;
+			/* Short of it only for a query put off, which may not be this channel's: its floor says (below). */
+			processed_free = db->sync_done >= asked ? db->processed_free : InvalidXLogRecPtr;
+			floors_gen = db->floors_gen;
+			floors_held = !db->floors_writing;
 			if (processed < until && db->sync_wanted < until)
 				db->sync_wanted = until;
 			if (!caught_up)
@@ -1168,6 +1180,24 @@ kyber_next(PG_FUNCTION_ARGS)
 			values[2] = CStringGetTextDatum(body);
 			tuplestore_putvalues(store, tupdesc, values, nulls);
 			return (Datum) 0;
+		}
+		/*
+		 * The worker has gotten past the position for every query but those it put off (their share, a lock): this channel has caught up unless one of its own is among them, which its floor says. The floors and the position are of one generation, read as the worker left them, not while it wrote the next.
+		 */
+		if (!caught_up && floors_held && !XLogRecPtrIsInvalid(until) && processed_free >= until)
+		{
+			XLogRecPtr	floor;
+			bool		has = kyber_channel_floor(c, floors_gen, &floor);
+			bool		same;
+
+			SpinLockAcquire(&shared->mutex);
+			same = db->floors_gen == floors_gen && !db->floors_writing && db->dboid == MyDatabaseId;
+			SpinLockRelease(&shared->mutex);
+			if (same && (!has || floor >= until))
+			{
+				caught_up = true;
+				processed = has ? Min(processed_free, floor) : processed_free;
+			}
 		}
 		/* A client waits for a position: the worker looks at the WAL now rather than at its next tick. */
 		if (worker != NULL)
@@ -2381,6 +2411,9 @@ on_hit(int64 id, TransactionId xid, XLogRecPtr lsn, bool delta)
 	SpinLockAcquire(&shared->mutex);
 	if (my_db->processed >= lsn)
 		my_db->processed = lsn - 1;
+	/* The floors were made from where it was: until the next are, no channel goes by them past this commit. */
+	if (my_db->processed_free >= lsn)
+		my_db->processed_free = lsn - 1;
 	SpinLockRelease(&shared->mutex);
 	if (list_member_int(q->txids, (int) xid))
 		return;
@@ -6569,6 +6602,12 @@ sync_answered(void)
 	return Max(answered, sync_read);
 }
 
+/* A query put off for longer than this holds back only its own channels (publish_progress): a shorter wait is no longer than a batch's. */
+#define PUT_OFF_MS 50
+
+/* What the floors published last were made of, exactly: each query put off, where it had gotten, and its subscriptions. */
+static StringInfo floors_made_of = NULL;
+
 /*
  * How far this worker has gotten: every commit up to `decoded` was decoded, and every query it
  * reached ran again and wrote its results, but for the queries still waiting on one. Clients
@@ -6578,15 +6617,29 @@ static void
 publish_progress(XLogRecPtr decoded)
 {
 	XLogRecPtr	processed = decoded;
+	XLogRecPtr	processed_free = decoded;
 	dlist_iter	iter;
 	bool		advanced = false;
 	bool		wanted;
 	uint64		answered = sync_done = sync_answered();
+	TimestampTz put_off_after = TimestampTzPlusMilliseconds(GetCurrentTimestamp(), PUT_OFF_MS);
+	List	   *put_off = NIL;
+	StringInfoData made_of;
+	ListCell   *lc;
 
 	delta_settle_suspects(decoded);
+	if (floors_made_of == NULL)
+	{
+		MemoryContext old = MemoryContextSwitchTo(worker_cxt);
+
+		floors_made_of = makeStringInfo();
+		MemoryContextSwitchTo(old);
+	}
+	initStringInfo(&made_of);
 	dlist_foreach(iter, &dirty_queue)
 	{
 		LiveQuery  *q = dlist_container(LiveQuery, dirty_node, iter.cur);
+		XLogRecPtr	upto;
 
 		/* Its clients have no first result yet, and do not take a position for one. */
 		if (q->held)
@@ -6595,15 +6648,62 @@ publish_progress(XLogRecPtr decoded)
 		 * A query dirty with no commit pending has a subscription that has no result yet: until it
 		 * runs, the worker has gotten no further for anyone.
 		 */
-		if (XLogRecPtrIsInvalid(q->pending))
-			processed = InvalidXLogRecPtr;
-		else if (q->pending <= processed)
-			processed = q->pending - 1;
+		upto = XLogRecPtrIsInvalid(q->pending) ? InvalidXLogRecPtr : q->pending - 1;
+		processed = Min(processed, upto);
+		/* Put off for a while, by its share or a lock: it holds back its own channels, not every channel's. */
+		if (q->not_before > put_off_after)
+		{
+			int			nmembers = list_length(q->members);
+
+			put_off = lappend(put_off, q);
+			appendBinaryStringInfo(&made_of, (char *) &q->id, sizeof(int64));
+			appendBinaryStringInfo(&made_of, (char *) &upto, sizeof(XLogRecPtr));
+			appendBinaryStringInfo(&made_of, (char *) &nmembers, sizeof(int));
+			foreach(lc, q->members)
+				appendBinaryStringInfo(&made_of, (char *) &((Sub *) lfirst(lc))->id, sizeof(int64));
+		}
+		else
+			processed_free = Min(processed_free, upto);
 	}
+	/*
+	 * Another set of queries put off, or another place for one: the next generation of floors, which no client goes by until it is whole, along with where every other query has gotten.
+	 */
+	if (made_of.len != floors_made_of->len || memcmp(made_of.data, floors_made_of->data, made_of.len) != 0)
+	{
+		uint64		gen = pg_atomic_fetch_add_u64(&shared->next_id, 1);
+
+		SpinLockAcquire(&shared->mutex);
+		my_db->floors_writing = true;
+		SpinLockRelease(&shared->mutex);
+		foreach(lc, put_off)
+		{
+			LiveQuery  *q = lfirst(lc);
+			XLogRecPtr	upto = XLogRecPtrIsInvalid(q->pending) ? InvalidXLogRecPtr : q->pending - 1;
+			ListCell   *mc;
+
+			foreach(mc, q->members)
+				kyber_channel_set_floor(((Sub *) lfirst(mc))->channel, ((Sub *) lfirst(mc))->owner, gen, upto);
+		}
+		SpinLockAcquire(&shared->mutex);
+		my_db->processed_free = processed_free;
+		my_db->floors_gen = gen;
+		my_db->floors_writing = false;
+		SpinLockRelease(&shared->mutex);
+		resetStringInfo(floors_made_of);
+		appendBinaryStringInfo(floors_made_of, made_of.data, made_of.len);
+		advanced = true;
+	}
+	list_free(put_off);
+	pfree(made_of.data);
 	SpinLockAcquire(&shared->mutex);
 	if (processed > my_db->processed)
 	{
 		my_db->processed = processed;
+		advanced = true;
+	}
+	if (processed_free > my_db->processed_free)
+	{
+		my_db->processed_free = processed_free;
 		advanced = true;
 	}
 	wanted = my_db->sync_wanted != InvalidXLogRecPtr;
@@ -6903,6 +7003,9 @@ kyber_worker_main(Datum arg)
 	my_db->requests = InvalidDsaPointer;
 	my_db->sweep = false;
 	my_db->processed = InvalidXLogRecPtr;
+	my_db->processed_free = InvalidXLogRecPtr;
+	my_db->floors_gen = pg_atomic_fetch_add_u64(&shared->next_id, 1);
+	my_db->floors_writing = false;
 	my_db->sync_wanted = InvalidXLogRecPtr;
 	my_db->slot = SLOT_NONE;
 	my_db->failure[0] = '\0';
