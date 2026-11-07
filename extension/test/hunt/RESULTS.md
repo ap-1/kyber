@@ -19,7 +19,7 @@ Ordered by how bad. Every crash below ends every session on the server. Each has
 | 9 | Limit not held | Any subscriber | `kyber.max_result_bytes` counted only runs, so changes on the delta path could grow a result past it | Fixed |
 | 10 | Reporting | None | `kyber.server()` went on counting the queries of a worker that had ended by an error | Fixed |
 
-Merged since with the branches beside it. Where they fixed the same thing, theirs stayed and both tests did: #3, #8 and #9 are the delta path's own fixes, which go further (any column not stored, one limit a turn, delivery's limit too), #4 the driver's hold of everything until the handle is out, #5 the slot's test of where the error was raised, and #6 and #7 delivery's fair sharing, under which no request evicts anyone. The slot is temporary since this run, so a slot kept across a shutdown, and what it did to `pg_upgrade`, are gone. The numbers below are this branch's own run; see the end of this page for what ran again on the merged tree.
+Merged since with the branches beside it. Where they fixed the same thing, theirs stayed and both tests did: #3, #8 and #9 are the delta path's own fixes, which go further (any column not stored, one limit a turn, delivery's limit too), #4 the driver's hold of everything until the handle is out, #5 the slot's test of where the error was raised, and #6 and #7 delivery's fair sharing, under which no request evicts anyone. The slot is temporary since this run, so a slot kept across a shutdown, and what it did to `pg_upgrade`, are gone. The numbers below are this branch's own run; [Again on the merged tree](#again-on-the-merged-tree) says what ran again after.
 
 ## What ran
 
@@ -69,6 +69,20 @@ On Postgres 18 in Linux, on the release image, with `jit_above_cost = 0` and no 
 - **The soak's latency numbers mean little here:** load averages over 200 for much of it.
 - **Races were found by running them, not by proving them absent.** #1 and #5 need a transaction and the worker in a certain order; their tests arrange it, and without their fix they fail most runs, not all.
 - **Not run:** Postgres 15; Linux with sanitizers on the merged code, which ran only on the code of the earlier hunt; x86-64; a server under real memory pressure with a production `shared_buffers`; a client gone at every instant of delivery; connection poolers in front of a client.
+
+## Again on the merged tree
+
+The merged tree, with the guard for a new slot's stale snapshot too, ran again on 2026-11-06 at load averages of 30 to 240 on 10 cores.
+
+| Part | 18.6 | 14.24 |
+| --- | --- | --- |
+| `pg_regress` | pass | pass |
+| Driver suite, with the oracle | 419 of 422, 3 skipped, none failed | not run |
+| Hostile inputs | 85 of 85 | 85 of 85 at a load of 40 to 60, 84 of 85 at 160 to 240 |
+| Streaming fuzz, with `debug_logical_replication_streaming = immediate` | 21 seeds from 4000, no failure | not run: the setting needs 16 |
+| The server's log and the sanitizers | no assertion, abnormal exit or report | no assertion, abnormal exit or report |
+
+- **The one hostile failure comes from load, and from what the observer costs on a large constant.** `query-sized hazards` subscribes `select repeat('x', 8 * 1024 * 1024)`, which the planner folds into an 8 MB constant. The observer prints the whole plan with `nodeToString` twice, once for what it refuses and once for the slot functions, and searches each text, with no interrupt check: about 1.5 s of CPU on the sanitized build. At a load over about 150 that ran past `kyber.rerun_timeout` and its 10 s of grace, and the limit's last resort ended the worker. On a production build of 17 at a load of 75 it took 0.7 s of CPU for 8 MB and 5.5 s for 64 MB, and 128 MB ended the worker at the default limit of 1 s.
 
 ## The earlier hunt
 
