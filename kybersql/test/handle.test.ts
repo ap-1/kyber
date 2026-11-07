@@ -27,18 +27,19 @@ describe("a live query's handle", { skip }, () => {
     await admin.end();
   });
 
-  test("a resync of more rows and events than a call takes as arguments", { timeout: 120_000 }, async () => {
+  // Past what a call takes as arguments (about 125,000 on Node 26), and no more, since the client diffs every row: 40 s of CPU for 200,000 under a loaded machine.
+  test("a resync of more rows and events than a call takes as arguments", { timeout: 400_000 }, async () => {
     await db.query("create table big (id int primary key, v int not null)");
-    await db.query("insert into big select g, 0 from generate_series(1, 200000) g");
+    await db.query("insert into big select g, 0 from generate_series(1, 150000) g");
     const live = await db.watch<{ id: number; v: number }>("select id, v from big order by id", [], { key: (r) => r.id });
     const events = live[Symbol.asyncIterator]();
     // The worker restarts, and every row changes while none runs: the result made again is the whole, and every row is an event.
     await db.query("select pg_terminate_backend((kyber.server()::json->>'worker')::int)");
     await db.query("update big set v = 1");
-    await live.sync({ timeout: 100_000 });
+    await live.sync({ timeout: 380_000 });
     assert.equal(live.status, "live");
-    assert.equal(live.data.length, 200000);
-    assert.deepEqual(live.data[199999], { id: 200000, v: 1 });
+    assert.equal(live.data.length, 150000);
+    assert.deepEqual(live.data[149999], { id: 150000, v: 1 });
     const first = (await events.next()).value;
     assert.equal(first.kind, "changed");
     await live.close();
@@ -49,19 +50,38 @@ describe("a live query's handle", { skip }, () => {
     before(async () => {
       await db.query("create table early (id int primary key, v text not null)");
     });
-    /** Watches with the listener held back, so that its first read brings the first result and a change after it. */
-    const late = async <T>(watch: () => Promise<T>, write: string, then: (live: T) => void | Promise<void>) => {
-      faults.listen = async () => void (await sleep(300));
+    /** How many results the worker has made, by a run or from changes. */
+    const made = async () => {
+      const s = JSON.parse((await db.query<{ s: string }>("select kyber.server() as s"))[0]!.s) as { reruns?: number; deltas?: number };
+      return (s.reruns ?? 0) + (s.deltas ?? 0);
+    };
+    const until = async (cond: () => Promise<boolean>) => {
+      for (let i = 0; i < 1000 && !(await cond()); i++) await sleep(10);
+    };
+    /** Holds the listener back until the worker has made the first result and then the write's, so that its first read brings both. */
+    const held = async <T>(watch: () => Promise<T>, write: () => Promise<unknown>) => {
+      let open!: () => void;
+      const gate = new Promise<void>((r) => (open = r));
+      faults.listen = () => gate;
       try {
+        const before = await made();
         const watching = watch();
-        await sleep(100);
-        await db.query(write);
-        const live = await watching;
-        await then(live);
-        return live;
+        await until(async () => (await made()) > before);
+        await write();
+        const first = await made();
+        await until(async () => (await made()) > first);
+        faults.listen = undefined;
+        open();
+        return await watching;
       } finally {
         faults.listen = undefined;
+        open();
       }
+    };
+    const late = async <T>(watch: () => Promise<T>, write: string, then: (live: T) => void | Promise<void>) => {
+      const live = await held(watch, () => db.query(write));
+      await then(live);
+      return live;
     };
 
     test("no handler runs before watch() has resolved, and one can use the handle", async () => {
@@ -111,18 +131,13 @@ describe("a live query's handle", { skip }, () => {
       await db.query("truncate early");
       await db.query("insert into early values (1, 'a')");
       let txid = "";
-      faults.listen = async () => void (await sleep(300));
-      try {
-        const watching = db.watch<{ id: number; v: string }>("select id, v from early order by id");
-        await sleep(100);
-        txid = (await db.query<{ t: string }>("insert into early values (2, 'b') returning pg_current_xact_id()::text as t"))[0]!.t;
-        const live = await watching;
-        await live.awaitTxId(txid);
-        assert.deepEqual(live.data, [{ id: 1, v: "a" }, { id: 2, v: "b" }]);
-        await live.close();
-      } finally {
-        faults.listen = undefined;
-      }
+      const live = await held(
+        () => db.watch<{ id: number; v: string }>("select id, v from early order by id"),
+        async () => (txid = (await db.query<{ t: string }>("insert into early values (2, 'b') returning pg_current_xact_id()::text as t"))[0]!.t),
+      );
+      await live.awaitTxId(txid);
+      assert.deepEqual(live.data, [{ id: 1, v: "a" }, { id: 2, v: "b" }]);
+      await live.close();
     });
 
     test("closed as it comes out, nothing held reaches its handlers", async () => {
