@@ -859,6 +859,21 @@ kyber_channels_reset(Oid dboid)
 	ntouched = 0;
 }
 
+/* What a database's channels hold, unread. */
+Size
+kyber_channels_bytes(Oid dboid)
+{
+	Size		bytes = 0;
+	int			i;
+
+	LWLockAcquire(&table->channels_lock, LW_SHARED);
+	for (i = 0; i < KYBER_MAX_CHANNELS; i++)
+		if (table->channels[i].key.dboid == dboid)
+			bytes += table->channels[i].bytes;
+	LWLockRelease(&table->channels_lock);
+	return bytes;
+}
+
 void
 kyber_delivery_stats(uint64 *bytes, uint64 *evictions)
 {

@@ -528,6 +528,8 @@ describe("what Postgres keeps in the worker for good", { skip }, () => {
   const admin = new Postgres(url!, { max: 1 });
   const sql = new Postgres(db, { max: 4 });
   const limit = 8 * 1024 * 1024;
+  type State = { worker: number; memory: number; recycles: number; last_recycle: string | null };
+  const server = async () => JSON.parse(((await sql.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s) as State;
   before(async () => {
     await admin.query("drop database if exists kyber_test_recycle with (force)");
     await admin.query("create database kyber_test_recycle");
@@ -557,6 +559,33 @@ describe("what Postgres keeps in the worker for good", { skip }, () => {
       assert.deepEqual(live.data, [{ at: text }], zone);
       await live.close();
     }
+  });
+
+  test("a worker whose budget fills with what no live query holds ends, and its successor takes new live queries", { timeout: 300_000 }, async () => {
+    const kept = await sql.watch<{ at: string }>("select at::text as at from zoned where id = 1", []);
+    const before = await server();
+    assert.equal(before.recycles, 0);
+    // Each a zone Postgres loads and keeps for the worker's life, about 24 kB: past the budget well before the time zone database runs out.
+    const zones = (await sql.query<{ name: string }>("select name from pg_timezone_names order by name")).map((r) => r.name);
+    let used = 0;
+    for (const zone of zones) {
+      const live = await sql.watch("select at::text as at from zoned where id = 1", [], { as: { settings: { TimeZone: zone } } });
+      await live.close();
+      used++;
+      if (used % 20 === 0 && (await server()).recycles > 0) break;
+    }
+    for (let i = 0; i < 100 && (await server()).recycles === 0; i++) await sleep(100);
+    const after = await server();
+    assert.equal(after.recycles, 1, `${used} zones, ${after.memory} bytes held`);
+    assert.ok(after.last_recycle !== null && after.worker !== before.worker);
+    assert.ok(after.memory < limit / 2, `the new worker holds ${after.memory} bytes`);
+    // A new live query is taken, and one held across it was made again, whole, and goes on.
+    const fresh = await sql.watch<{ id: number }>("select id from zoned where id = 1", []);
+    await sql.query("update zoned set at = at + interval '1 hour' where id = 1");
+    await kept.sync({ timeout: 60_000 });
+    assert.equal((await sql.query<{ at: string }>("select at::text as at from zoned where id = 1"))[0]!.at, kept.data[0]!.at);
+    assert.equal(kept.repairs, 0);
+    await Promise.all([fresh.close(), kept.close()]);
   });
 });
 

@@ -198,6 +198,9 @@
 /* How long a statement that needs a database's worker gone waits for it; and how long the mark that keeps another from starting outlives a backend that died. */
 #define CLOSE_WAIT_MS 10000
 #define CLOSE_MARK_MS 60000
+/* How often a database's worker may end to give its memory back, at most; and how long it waits for its clients to read what it has queued first. */
+#define RECYCLE_EVERY_MS (10 * 60 * 1000)
+#define RECYCLE_DRAIN_MS 5000
 /* A slot's name, every part of which says whose it is: the database, the timeline, and this copy of the cluster. */
 #define SLOT_PREFIX "kyber_worker_"
 #if PG_VERSION_NUM >= 190000
@@ -260,6 +263,8 @@ typedef struct KyberDb
 	uint64		delta_checks;	/* runs that held a built result against a real one */
 	uint64		delta_mismatches;	/* of them, found to differ with no commit to explain it */
 	uint64		delta_revalidations;	/* runs because a cache invalidation made a classification stale */
+	uint64		recycles;		/* workers that ended to give back what Postgres keeps for a process's life (recycle_if_due) */
+	TimestampTz recycled_at;	/* when the last did; 0 for never */
 } KyberDb;
 
 typedef struct KyberShared
@@ -445,6 +450,8 @@ claim_slot(KyberDb *db, Oid dboid)
 	db->delta_checks = 0;
 	db->delta_mismatches = 0;
 	db->delta_revalidations = 0;
+	db->recycles = 0;
+	db->recycled_at = 0;
 	return db;
 }
 
@@ -1281,6 +1288,8 @@ kyber_server(PG_FUNCTION_ARGS)
 	uint64		bytes;
 	uint64		evictions;
 	char		coarse[COARSE_REPORT_SIZE];
+	uint64		recycles;
+	TimestampTz recycled_at;
 
 	refuse_in_worker();
 	if (shared == NULL)
@@ -1295,6 +1304,8 @@ kyber_server(PG_FUNCTION_ARGS)
 	worker_pid = db ? db->pid : 0;
 	if (db)
 		memcpy(coarse, db->coarse, COARSE_REPORT_SIZE);
+	recycles = db ? db->recycles : 0;
+	recycled_at = db ? db->recycled_at : 0;
 	appendStringInfo(&s, "{\"preloaded\":true,\"enabled\":%s,\"standby\":%s,\"worker\":%d,\"epoch\":" UINT64_FORMAT ",\"queries\":%d,\"subscriptions\":%d,\"reruns\":" UINT64_FORMAT ",\"families\":" UINT64_FORMAT ",\"family_queries\":" UINT64_FORMAT ",\"plans\":%d,\"deltas\":" UINT64_FORMAT ",\"delta_queries\":%d,\"delta_breaks\":" UINT64_FORMAT ",\"delta_checks\":" UINT64_FORMAT ",\"delta_mismatches\":" UINT64_FORMAT ",\"delta_revalidations\":" UINT64_FORMAT ",\"checks\":" UINT64_FORMAT ",\"coarse\":%d,\"memory\":" UINT64_FORMAT ",\"max_memory\":" UINT64_FORMAT ",\"decoding\":" UINT64_FORMAT ",\"processed\":\"%X/%X\",\"undelivered_bytes\":" UINT64_FORMAT ",\"evictions\":" UINT64_FORMAT ",\"conflicts\":" UINT64_FORMAT,
 					 kyber_worker_enabled ? "true" : "false", RecoveryInProgress() ? "true" : "false",
 					 db ? (int) db->pid : 0, db ? db->epoch : 0, db ? db->nqueries : 0, db ? db->nsubs : 0, db ? db->reruns : 0, db ? db->families : 0, db ? db->family_queries : 0, db ? db->nplans : 0,
@@ -1308,6 +1319,11 @@ kyber_server(PG_FUNCTION_ARGS)
 		appendStringInfoString(&s, ",\"waiting\":");
 		slot_wait_json(&s, worker_pid, slot, slot_since);
 	}
+	appendStringInfo(&s, ",\"recycles\":" UINT64_FORMAT ",\"last_recycle\":", recycles);
+	if (recycled_at != 0)
+		escape_json(&s, timestamptz_to_str(recycled_at));
+	else
+		appendStringInfoString(&s, "null");
 	appendStringInfo(&s, ",\"coarse_queries\":%s}", coarse);
 	PG_RETURN_TEXT_P(cstring_to_text(s.data));
 }
@@ -6636,6 +6652,76 @@ publish_progress(XLogRecPtr decoded)
 /* Whether this worker said it is running: from then on a launch flag in shared memory is another's. */
 static bool announced = false;
 
+/* What the kept plans and their classifications hold: memory of the live queries', though the budget counts it with the rest. */
+static Size
+kept_bytes(void)
+{
+	HASH_SEQ_STATUS seq;
+	PlanBucket *b;
+	Size		bytes = 0;
+
+	hash_seq_init(&seq, kept_plans);
+	while ((b = hash_seq_search(&seq)) != NULL)
+	{
+		ListCell   *lc;
+
+		foreach(lc, b->plans)
+		{
+			KeptPlan   *k = lfirst(lc);
+
+			if (k->plan)
+				bytes += plan_bytes(k->plan);
+			if (k->delta)
+				bytes += kyber_delta_bytes(k->delta);
+		}
+	}
+	return bytes;
+}
+
+/*
+ * Postgres keeps some of what a rerun makes for the life of the process, whatever the live query: every time zone a subscriber's TimeZone names, every custom setting's name, every compiled function that is dropped, every anonymous row type. The budget counts it, as it must, and nothing gives it back, so a worker past its budget by what no live query holds would refuse every new one until it restarted, and nothing restarts it while it has subscriptions. So it ends, as a pooler retires an old connection, between batches and once its clients have read what it queued: the budget full, more than half of it held outside the live queries, and at most once in RECYCLE_EVERY_MS for the database. Its clients see the new epoch and subscribe again, as after any restart, each result delivered whole.
+ */
+static void
+recycle_if_due(void)
+{
+	Size		limit = budget_limit();
+	Size		plans;
+	Size		outside;
+	TimestampTz now = GetCurrentTimestamp();
+	TimestampTz last;
+	TimestampTz until;
+
+	if (limit == 0 || budget_used() < limit)
+		return;
+	SpinLockAcquire(&shared->mutex);
+	last = my_db->recycled_at;
+	SpinLockRelease(&shared->mutex);
+	if (last != 0 && !TimestampDifferenceExceeds(last, now, RECYCLE_EVERY_MS))
+		return;
+	budget_walk();
+	plans = kept_bytes();
+	outside = rest > plans ? rest - plans : 0;
+	if (budget_used() < limit || outside <= limit / 2)
+		return;
+	ereport(WARNING,
+			(errmsg("kyber's worker ends to give back memory Postgres keeps for a process's life: %zu kB of the %d kB kyber.max_worker_memory allows is held outside its live queries, which hold %zu kB", outside / 1024, kyber_max_worker_memory, (held + plans) / 1024),
+			 errdetail("Time zones, custom settings' names and compiled functions a rerun used are kept for good. Its clients subscribe again, each result delivered whole; another worker ends this way no sooner than %d minutes from now.", RECYCLE_EVERY_MS / 60000)));
+	SpinLockAcquire(&shared->mutex);
+	my_db->recycles++;
+	my_db->recycled_at = now;
+	SpinLockRelease(&shared->mutex);
+	/* What is queued goes with the worker: its clients have a few seconds to read it first. */
+	wake_clients();
+	until = TimestampTzPlusMilliseconds(now, RECYCLE_DRAIN_MS);
+	while (kyber_channels_bytes(MyDatabaseId) > 0 && GetCurrentTimestamp() < until)
+	{
+		(void) WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH, 20, PG_WAIT_EXTENSION);
+		ResetLatch(MyLatch);
+		CHECK_FOR_INTERRUPTS();
+		QueryCancelPending = false;
+	}
+	proc_exit(0);
+}
 
 /*
  * A worker with subscriptions leaves its logical slot for the clients that will subscribe again, with
@@ -6986,6 +7072,8 @@ kyber_worker_main(Datum arg)
 			resume_note[0] = '\0';
 		}
 		busy = decoded != before;
+		/* Between batches, before it reads requests it would have to refuse. */
+		recycle_if_due();
 		requests = read_requests();
 		sweep_catalog_changes(decoded);
 		/* After the sweep reads who has asked for a position: a commit such a client saw has ended by now, so this reaches it. */
