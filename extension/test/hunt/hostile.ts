@@ -1267,6 +1267,9 @@ test("a query that plans for minutes holds no other live query up", async () => 
 
 // ---------- the run
 const run = async (): Promise<void> => {
+  // What the server logged before this run is an earlier one's: a reused cluster's log holds, say, a faults build's planted probation failures.
+  const logStart = statSync(log).size;
+  const startedAt = Date.now();
   q(`drop database if exists ${DB} with (force)`, { db: "postgres" });
   for (let i = 0; i < 20 && !q(`create database ${DB}`, { db: "postgres" }).ok; i++) await sleep(500);
   q(`create extension kyber; create table canary (id int primary key, v text); insert into canary values (1, 'a'); grant select on canary to public; drop role if exists h_m; create role h_m login;`);
@@ -1315,7 +1318,7 @@ const run = async (): Promise<void> => {
       q(`select 1`);
     }
   }
-  const state = scanServer(log, 0);
+  const state = scanServer(log, logStart, startedAt);
   const lines = [`# Hostile inputs`, ``, `${rows.filter((r) => r.result === "pass").length} of ${rows.length} pass; ${state.sanitizer.length} sanitizer reports naming Kyber, or AddressSanitizer's; ${state.ubsanCore} of UBSan's in Postgres's own code; ${state.probation.length} probation failures.`, ``, `| Result | Seconds | Case | Detail |`, `| --- | --- | --- | --- |`, ...rows.map((r) => `| ${r.result} | ${r.seconds} | ${r.name} | ${r.detail.replace(/\|/g, "\\|")} |`), ``, ...[...state.sanitizer, ...state.probation].slice(0, 50).map((s) => `- ${s}`), ``];
   if (args.out) writeFileSync(args.out, lines.join("\n"));
   console.log(lines.slice(0, 2).join("\n"));
