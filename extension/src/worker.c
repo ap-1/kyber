@@ -1636,6 +1636,7 @@ typedef struct LiveQuery
 	bool		dead;
 	TimestampTz not_before;		/* dirty, it does not run again until then */
 	double		last_ms;		/* how long its last rerun took */
+	double		last_probe_ms;	/* how long its last probe turn took, which says nothing of its runs */
 	int			lock_waits;		/* the reruns in a row that met a lock they would have to wait for */
 	bool		lock_deferred;	/* put off by a lock, not by its share */
 	bool		owes_sweep;		/* put off when a catalog sweep reached it, which was answered without it: until it runs, it has gotten nowhere */
@@ -5124,6 +5125,23 @@ charge_rerun(LiveQuery *q, double elapsed_ms)
 	q->not_before = kyber_rerun_max_share >= 100 ? 0 : GetCurrentTimestamp() + (TimestampTz) (charged * 1000 * (100 - kyber_rerun_max_share) / kyber_rerun_max_share);
 }
 
+/*
+ * A query's probes are held to the same share, apart from its runs: a probe turn waits off nine times what it took at 10 percent, capped at twice the last probe turn's plus 10 ms as a run is at its last run's. What a run took stays the query's measure for everything that judges its runs (which batch, which family, whether the scrub takes it), and for the next run's cap: a cheap probe turn says nothing of a run.
+ */
+static void
+charge_probe(LiveQuery *q, double elapsed_ms)
+{
+	double		charged = Min(elapsed_ms, 2 * q->last_probe_ms + 10);
+	TimestampTz until;
+
+	q->last_probe_ms = elapsed_ms;
+	if (kyber_rerun_max_share >= 100)
+		return;
+	until = GetCurrentTimestamp() + (TimestampTz) (charged * 1000 * (100 - kyber_rerun_max_share) / kyber_rerun_max_share);
+	if (until > q->not_before)
+		q->not_before = until;
+}
+
 static void
 defer_rerun(LiveQuery *q, int ms)
 {
@@ -5566,7 +5584,7 @@ delta_finish(LiveQuery *q, Snapshot snap)
 
 	d->outcome = NULL;
 	q->lock_waits = 0;
-	charge_rerun(q, o->elapsed_ms);
+	charge_probe(q, o->elapsed_ms);
 	old = MemoryContextSwitchTo(r->seed_cxt);
 	kyber_delta_apply(q->kept->delta, &o->merge, &held, &r->capacity);
 	MemoryContextSwitchTo(old);
@@ -6958,6 +6976,9 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 				INSTR_TIME_SUBTRACT(member_ended, member_started);
 				turns[nturns].elapsed_us = INSTR_TIME_GET_MICROSEC(member_ended);
 				members_elapsed += turns[nturns].elapsed_us;
+				/* Its own time at once, so that a later member's error leaves it charged for what it took; the share of what the batch shared is added once every member is done. */
+				if (m->delta->outcome)
+					m->delta->outcome->elapsed_ms = turns[nturns].elapsed_us / 1000.0;
 			}
 			nturns++;
 		}
@@ -6978,7 +6999,7 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 			shared = Max(INSTR_TIME_GET_MICROSEC(prepare_ended) - members_elapsed, 0) / nturns;
 			for (i = 0; i < nturns; i++)
 				if (turns[i].q->delta->outcome)
-					turns[i].q->delta->outcome->elapsed_ms = (turns[i].elapsed_us + shared) / 1000.0;
+					turns[i].q->delta->outcome->elapsed_ms += shared / 1000.0;
 		}
 		/* What a key cost: its own probes and merge, and its share of what the batch's probes share, as a family's runs are counted (run_batch). It falls at once and rises slowly: a process descheduled mid-probe says nothing of the probe. */
 		if (nturns > 0 && one_offs == offs)
