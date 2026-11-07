@@ -50,6 +50,7 @@ int			kyber_rerun_max_share = 10;
 /* Whether the worker may apply changes to results it holds, and how often it holds one against a run. */
 bool		kyber_delta_path = true;
 int			kyber_delta_check_seconds = 60;
+int			kyber_delta_probation = 64;
 
 #ifdef KYBER_FAULTS
 /* A build for tests only: how many values the delta path is to build wrong, so that a test can see the check find them. */
@@ -113,6 +114,10 @@ _PG_init(void)
 							"How often the worker runs a query that took changes since its last check, to hold the result it built against a real one; 0 for never.",
 							"Read by the worker. A difference is logged, counted in kyber.server() as delta_mismatches, and repaired.",
 							&kyber_delta_check_seconds, 60, 0, 86400, PGC_SUSET, GUC_UNIT_S, NULL, NULL, NULL);
+	DefineCustomIntVariable("kyber.delta_probation",
+							"How many of a statement's changes, after each time it is classified for the delta path, are both worked out and run, the run's result delivered and the two held against each other; 0 for none.",
+							"Read by the worker. A difference keeps the statement on runs until the server restarts, with a warning, counted in kyber.server() as probation_failures.",
+							&kyber_delta_probation, 64, 0, PG_INT32_MAX, PGC_SUSET, 0, NULL, NULL, NULL);
 #ifdef KYBER_FAULTS
 	/* Only in a build made with -DKYBER_FAULTS, for its tests: a release build has no such setting. */
 	DefineCustomIntVariable("kyber.delta_faults",

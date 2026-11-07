@@ -37,6 +37,8 @@ describe("queries that differ by parameters or identity", { skip }, () => {
     // Its worker holds no query on the delta path, which would answer these writes with no run, and puts none off for the share of its time it took.
     await sql.query("alter database kyber_test_family set kyber.delta_path = off");
     await sql.query("alter database kyber_test_family set kyber.rerun_max_share = 100");
+    // Where a test turns the delta path on, it counts the path's own changes: none is run on probation as well.
+    await sql.query("alter database kyber_test_family set kyber.delta_probation = 0");
     await sql.query("do $$ begin if not exists (select from pg_roles where rolname = 'family_user') then create role family_user nologin; end if; end $$");
     await sql.query("create table notes (id int primary key, owner int not null, body text not null)");
     await sql.query("create index on notes (owner)");

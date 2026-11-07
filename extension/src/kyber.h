@@ -59,6 +59,7 @@ extern int kyber_rerun_lock_timeout;
 extern int kyber_rerun_max_share;
 extern bool kyber_delta_path;
 extern int kyber_delta_check_seconds;
+extern int kyber_delta_probation;
 #ifdef KYBER_FAULTS
 /* A build for tests only (-DKYBER_FAULTS): how many values the delta path builds wrong, from kyber.delta_faults. */
 extern int kyber_delta_faults;
@@ -259,6 +260,9 @@ typedef struct DeltaMerge
 
 extern bool kyber_probe_merge(DeltaEval *ev, int nparams, char **params, int nkeys, KyberProbed *keys, const DeltaRows *held, DeltaMerge *out, StringInfo edits, List **touched);
 extern void kyber_delta_apply(DeltaPlan *plan, const DeltaMerge *merge, DeltaRows *rows, int *capacity);
+extern void kyber_delta_merged(const DeltaMerge *merge, const DeltaRows *rows, KyberRowHash *keyed, uint64 *hashes);
+extern int kyber_delta_on_probation(DeltaPlan *plan);
+extern void kyber_delta_passed(DeltaPlan *plan);
 
 /* a row key, one length-prefixed column at a time, each its binary form in hex (observer.c) */
 extern void kyber_append_key_part(StringInfo key, const char *hex);

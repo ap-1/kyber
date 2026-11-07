@@ -10,7 +10,7 @@ import { liveSkip, Reader, sleep } from "./helpers.ts";
 const url = process.env.KYBER_TEST_PG;
 const skip = await liveSkip(url);
 
-type Server = { memory: number; queries: number; subscriptions: number; reruns: number; deltas: number; delta_queries: number; delta_breaks: number; delta_checks: number; delta_mismatches: number; delta_revalidations: number; probes: number };
+type Server = { memory: number; queries: number; subscriptions: number; reruns: number; deltas: number; delta_queries: number; delta_breaks: number; delta_checks: number; delta_mismatches: number; delta_revalidations: number; probes: number; probation_passes: number; probation_failures: number; off_path: number };
 
 describe("the delta path", { skip }, () => {
   const db = url ? Object.assign(new URL(url), { pathname: "/kyber_test_delta" }).href : "";
@@ -28,6 +28,8 @@ describe("the delta path", { skip }, () => {
     await sql.query("create extension kyber");
     // The worker this database starts holds its results against runs each second.
     await sql.query("alter database kyber_test_delta set kyber.delta_check_seconds = 1");
+    // What these tests count is the path's own: no change is run on probation but where a test asks for it.
+    await sql.query("alter database kyber_test_delta set kyber.delta_probation = 0");
     await sql.query(`do $$ begin
       if not exists (select from pg_roles where rolname = 'kyber_delta_reader') then create role kyber_delta_reader; end if;
       if not exists (select from pg_roles where rolname = 'kyber_delta_member') then create role kyber_delta_member; end if;
@@ -1104,6 +1106,52 @@ describe("the delta path", { skip }, () => {
       await live.close();
     } finally {
       await admin.query("alter database kyber_test_delta reset kyber.delta_faults");
+      await restart();
+    }
+  });
+
+  test("a result built wrong on probation is never delivered: the run's is, and its statement stays on runs while the server is up", { timeout: 60_000 }, async (t) => {
+    const [{ faults }] = (await sql.query<{ faults: string | null }>("select current_setting('kyber.delta_faults', true) as faults")) as [{ faults: string | null }];
+    if (faults === null) return t.skip("kyber was built without -DKYBER_FAULTS, which plants the wrong result this needs");
+    const restart = async () => {
+      await admin.query("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_delta' and backend_type = 'kyber worker'");
+      for (let i = 0; i < 100 && (await admin.query("select 1 from pg_replication_slots where database = 'kyber_test_delta' and active")).length > 0; i++) await sleep(50);
+    };
+    const tab = await table();
+    const text = `select id, title from ${tab} where owner = 26 order by id`;
+    // The worker reads the settings when it starts: one value built wrong, and each statement's first three changes on probation.
+    await admin.query("alter database kyber_test_delta set kyber.delta_faults = 1");
+    await admin.query("alter database kyber_test_delta set kyber.delta_probation = 3");
+    await restart();
+    try {
+      const live = await sql.watch<{ id: number; title: string }>(text, [], { key: (r) => r.id });
+      const reader = new Reader(live);
+      await live.sync();
+      reader.drain();
+      const a = await server();
+      await same(live, text, [], () => sql.query(`update ${tab} set title = 'changed' where id = 26`), rerun, "the change built wrong is run");
+      const b = await server();
+      assert.equal(reader.drain().at(-1)!.value.find((r) => r.id === 26)?.title, "changed", "the state delivered is the run's");
+      assert.deepEqual([b.probation_failures - a.probation_failures, b.off_path - a.off_path], [1, 1], "counted, and the statement is off the path");
+      await same(live, text, [], () => sql.query(`update ${tab} set title = 'again' where id = 66`), rerun, "off the path, it runs");
+      // A new worker, with no fault planted: the statement stays off, and another goes through its probation and onto the path.
+      await admin.query("alter database kyber_test_delta reset kyber.delta_faults");
+      await restart();
+      await live.sync();
+      await same(live, text, [], () => sql.query(`update ${tab} set title = 'still' where id = 106`), rerun, "a new worker keeps it off");
+      const other = `select id, title from ${tab} where owner = 25 order by id`;
+      const second = await sql.watch(other, []);
+      await second.sync();
+      const c = await server();
+      for (const id of [25, 65, 105]) await same(second, other, [], () => sql.query(`update ${tab} set title = 'p${id}' where id = ${id}`), rerun, `change ${id} on probation`);
+      const d = await server();
+      assert.deepEqual([d.probation_passes - c.probation_passes, d.probation_failures - c.probation_failures], [3, 0], "each agreed with its run");
+      await same(second, other, [], () => sql.query(`update ${tab} set title = 'on' where id = 145`), delta, "after its probation, it is on the path");
+      await second.close();
+      await live.close();
+    } finally {
+      await admin.query("alter database kyber_test_delta reset kyber.delta_faults");
+      await admin.query("alter database kyber_test_delta set kyber.delta_probation = 0");
       await restart();
     }
   });

@@ -89,6 +89,7 @@ struct DeltaPlan
 	int			stmt_generation;
 	int			stmt_params;
 	bool		unprobeable;	/* its probe's plan cannot serve several keys on one executor: its queries run */
+	int			probation;		/* how many more of its changes are run as well as worked out (kyber.delta_probation) */
 };
 
 /* A plan's probe made ready for a batch: what the merge compares by, and how a change's key is made. */
@@ -679,6 +680,7 @@ kyber_delta_classify(SPIPlanPtr spi, MemoryContext parent)
 	p->queries = ps->query_list;
 	p->generation = ps->generation;
 	p->query = copyObject(q);
+	p->probation = kyber_delta_probation;
 	ok = classify(p, p->query);
 	MemoryContextSwitchTo(old);
 	if (!ok)
@@ -812,6 +814,22 @@ void
 kyber_delta_succeed(DeltaPlan *fresh, DeltaPlan *old)
 {
 	fresh->gen = old->gen;
+	fresh->probation = old->probation;
+}
+
+/* How many more of its changes are run as well as worked out. */
+int
+kyber_delta_on_probation(DeltaPlan *plan)
+{
+	return plan->probation;
+}
+
+/* A change worked out as its run returned it. */
+void
+kyber_delta_passed(DeltaPlan *plan)
+{
+	if (plan->probation > 0)
+		plan->probation--;
 }
 
 void
@@ -1210,6 +1228,35 @@ kyber_delta_count_keys(DeltaPlan *p, List *changes)
 	list_free(seen);
 	pfree(key.data);
 	return n;
+}
+
+/* What a merge would leave, each row's keyed and digest hash in order, without touching the rows held: what probation holds a run's result against. */
+void
+kyber_delta_merged(const DeltaMerge *m, const DeltaRows *held, KyberRowHash *keyed, uint64 *hashes)
+{
+	int			i = 0;
+	int			r = 0;
+	int			a = 0;
+	int			to;
+
+	for (to = 0; to < m->nrows; to++)
+	{
+		if (a < m->nadd && m->add[a].at == to)
+		{
+			keyed[to] = m->add[a].keyed;
+			hashes[to] = m->add[a].hash;
+			a++;
+			continue;
+		}
+		while (r < m->nremove && m->remove[r] == i)
+		{
+			r++;
+			i++;
+		}
+		keyed[to] = held->keyed[i];
+		hashes[to] = held->hashes[i];
+		i++;
+	}
 }
 
 /* One held row moved to another place in its arrays. */

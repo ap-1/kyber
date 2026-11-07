@@ -103,7 +103,8 @@ describe("the worker's slot, on a server of its own", { skip: skipped, concurren
     pg(["-m", "immediate", "stop"], true);
     rmSync(dir, { recursive: true, force: true });
     execFileSync(join(bin, "initdb"), ["-D", dir, "-U", "postgres", "--auth=trust", "-E", "UTF8", "--locale=C"], { stdio: "ignore", env: { ...process.env, LANG: "en_US.UTF-8" } });
-    appendFileSync(join(dir, "postgresql.conf"), `shared_preload_libraries = 'kyber'\n${version < 19 ? "wal_level = logical\n" : ""}`);
+    // Its tests count the delta path's own changes: none is run on probation as well.
+    appendFileSync(join(dir, "postgresql.conf"), `shared_preload_libraries = 'kyber'\nkyber.delta_probation = 0\n${version < 19 ? "wal_level = logical\n" : ""}`);
     pg(["start"]);
     admin = client(at("postgres"), { max: 2 });
   });

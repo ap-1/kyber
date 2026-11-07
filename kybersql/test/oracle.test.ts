@@ -175,6 +175,8 @@ describe("the live oracle, the delta path", { skip: skip || (standby ? "the delt
     before(async () => {
       await drop();
       await admin.query("create database kyber_test_delta_oracle template template0");
+      // Each statement's first two changes are run as well as probed, each held against the other; the rest take the path alone.
+      await admin.query("alter database kyber_test_delta_oracle set kyber.delta_probation = 2");
       await sql.query("create extension kyber");
       await sql.query(`create table items (id int primary key, owner int not null, rank int, title text collate "C", at timestamptz, flag bool not null default false, big text)`);
       await sql.query("alter table items alter big set storage external");
@@ -254,7 +256,7 @@ describe("the live oracle, the delta path", { skip: skip || (standby ? "the delt
       const lives = await Promise.all(statements.map((s) => sql.watch<Record<string, unknown>>(on(s), (s.params ?? []) as never, s.as ? { as: s.as } : {})));
       const readers = lives.map((l) => new Reader(l));
       await Promise.all(lives.map((l) => l.sync()));
-      const server = async () => JSON.parse(((await sql.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s) as { reruns: number; deltas: number; delta_queries: number };
+      const server = async () => JSON.parse(((await sql.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s) as { reruns: number; deltas: number; delta_queries: number; probation_passes: number; probation_failures: number };
       assert.equal((await server()).delta_queries - before.delta_queries, statements.filter((s) => !s.runs).length, "every statement but those of one row is on the path");
 
       const rand = randomFrom(987654321);
@@ -403,8 +405,10 @@ describe("the live oracle, the delta path", { skip: skip || (standby ? "the delt
         if (round % 3 === 0) await sql.query("analyze items");
       }
       const state = await server();
-      t.diagnostic(`${state.deltas} deltas, ${state.reruns} reruns, ${checked} states checked`);
+      t.diagnostic(`${state.deltas} deltas, ${state.reruns} reruns, ${state.probation_passes} changes through probation, ${checked} states checked`);
       assert.ok(state.deltas > state.reruns, `the writes went through the delta path: ${state.deltas} deltas, ${state.reruns} reruns`);
+      assert.ok(state.probation_passes > 0, "changes went through probation");
+      assert.equal(state.probation_failures, 0, "and every one agreed with its run");
       assert.deepEqual(lives.map((l) => l.repairs), lives.map(() => 0), "no repair");
       await Promise.all(lives.map((l) => l.close()));
     });

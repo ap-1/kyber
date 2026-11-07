@@ -187,6 +187,8 @@
  * The most queries one family runs, and the longest, before their rows are turned into edits and go out: a family holds its results, and what it delivers waits for its end. Of these rows, a batch holds no more than this many bytes.
  */
 #define KYBER_FAMILY_MAX_QUERIES 256
+/* The statements one database keeps off the delta path after a probation failure. */
+#define KYBER_OFF_PATH 256
 #define KYBER_FAMILY_MAX_MS 5
 #define KYBER_FAMILY_MAX_BYTES (4 * 1024 * 1024)
 #define EXPENSIVE_WAIT_MS 1000
@@ -260,6 +262,11 @@ typedef struct KyberDb
 	uint64		delta_checks;	/* runs that held a built result against a real one */
 	uint64		delta_mismatches;	/* of them, found to differ with no commit to explain it */
 	uint64		delta_revalidations;	/* runs because a cache invalidation made a classification stale */
+	uint64		probation_passes;	/* changes on probation that a run's result agreed with */
+	uint64		probation_failures;	/* and those it did not, each taking its statement off the path */
+	/* The statements a probation failure took off the path, by a hash of their text: they stay on runs while the server is up, whatever worker runs them, the oldest replaced when it is full. The worker writes it, and reads it when it starts. */
+	int32		noff_path;
+	uint64		off_path[KYBER_OFF_PATH];
 } KyberDb;
 
 typedef struct KyberShared
@@ -401,6 +408,9 @@ claim_slot(KyberDb *db, Oid dboid)
 	db->delta_checks = 0;
 	db->delta_mismatches = 0;
 	db->delta_revalidations = 0;
+	db->probation_passes = 0;
+	db->probation_failures = 0;
+	db->noff_path = 0;
 	return db;
 }
 
@@ -1392,11 +1402,11 @@ kyber_server(PG_FUNCTION_ARGS)
 	worker_pid = copy.pid;
 	if (db)
 		memcpy(coarse, copy.coarse, COARSE_REPORT_SIZE);
-	appendStringInfo(&s, "{\"preloaded\":true,\"enabled\":%s,\"standby\":%s,\"worker\":%d,\"epoch\":" UINT64_FORMAT ",\"queries\":%d,\"subscriptions\":%d,\"reruns\":" UINT64_FORMAT ",\"families\":" UINT64_FORMAT ",\"family_queries\":" UINT64_FORMAT ",\"plans\":%d,\"deltas\":" UINT64_FORMAT ",\"delta_queries\":%d,\"delta_breaks\":" UINT64_FORMAT ",\"delta_checks\":" UINT64_FORMAT ",\"delta_mismatches\":" UINT64_FORMAT ",\"delta_revalidations\":" UINT64_FORMAT ",\"probes\":" UINT64_FORMAT ",\"checks\":" UINT64_FORMAT ",\"coarse\":%d,\"memory\":" UINT64_FORMAT ",\"max_memory\":" UINT64_FORMAT ",\"decoding\":" UINT64_FORMAT ",\"processed\":\"%X/%X\",\"undelivered_bytes\":" UINT64_FORMAT ",\"request_bytes\":" UINT64_FORMAT ",\"evictions\":" UINT64_FORMAT ",\"conflicts\":" UINT64_FORMAT,
+	appendStringInfo(&s, "{\"preloaded\":true,\"enabled\":%s,\"standby\":%s,\"worker\":%d,\"epoch\":" UINT64_FORMAT ",\"queries\":%d,\"subscriptions\":%d,\"reruns\":" UINT64_FORMAT ",\"families\":" UINT64_FORMAT ",\"family_queries\":" UINT64_FORMAT ",\"plans\":%d,\"deltas\":" UINT64_FORMAT ",\"delta_queries\":%d,\"delta_breaks\":" UINT64_FORMAT ",\"delta_checks\":" UINT64_FORMAT ",\"delta_mismatches\":" UINT64_FORMAT ",\"delta_revalidations\":" UINT64_FORMAT ",\"probes\":" UINT64_FORMAT ",\"probation_passes\":" UINT64_FORMAT ",\"probation_failures\":" UINT64_FORMAT ",\"off_path\":%d,\"checks\":" UINT64_FORMAT ",\"coarse\":%d,\"memory\":" UINT64_FORMAT ",\"max_memory\":" UINT64_FORMAT ",\"decoding\":" UINT64_FORMAT ",\"processed\":\"%X/%X\",\"undelivered_bytes\":" UINT64_FORMAT ",\"request_bytes\":" UINT64_FORMAT ",\"evictions\":" UINT64_FORMAT ",\"conflicts\":" UINT64_FORMAT,
 					 kyber_worker_enabled ? "true" : "false", RecoveryInProgress() ? "true" : "false",
 					 (int) copy.pid, copy.epoch, copy.nqueries, copy.nsubs, copy.reruns, copy.families, copy.family_queries, copy.nplans,
 					 copy.deltas, copy.ndelta, copy.delta_breaks, copy.delta_checks, copy.delta_mismatches, copy.delta_revalidations,
-					 copy.probes,
+					 copy.probes, copy.probation_passes, copy.probation_failures, (int) copy.noff_path,
 					 copy.checks, copy.ncoarse,
 					 copy.memory, copy.max_memory, copy.decoding,
 					 LSN_FORMAT_ARGS(copy.processed), bytes, request_bytes, evictions, copy.conflicts);
@@ -1656,6 +1666,12 @@ static uint64 delta_breaks = 0;
 static uint64 delta_checks = 0;
 static uint64 delta_mismatches = 0;
 static uint64 delta_revalidations = 0;
+static uint64 probation_passes = 0;
+static uint64 probation_failures = 0;
+static uint64 kept_results = 0;	/* results runs kept: tells a turn that ran from one that failed or waited */
+/* This database's statements off the path, as read from shared memory when the worker started, with those it added since. */
+static uint64 off_path[KYBER_OFF_PATH];
+static int	noff_path = -1;
 static dlist_head check_queue = DLIST_STATIC_INIT(check_queue);
 static List *suspects = NIL;
 static HTAB *kept_plans = NULL;
@@ -1946,6 +1962,7 @@ budget_used(void)
 }
 
 static Size plan_bytes(SPIPlanPtr plan);
+static bool off_the_path(LiveQuery *q);
 
 /* A kept plan goes, and what the budget counted for it when it was made: a sweep frees every plan at once, and the reruns after it make each again. */
 static void
@@ -3832,7 +3849,7 @@ delta_after_run(LiveQuery *q, SPIPlanPtr plan, LiveResult *result, uint64 stamp,
 	}
 	if ((plan == k->plan && (k->delta == NULL || !kyber_delta_tie(k->delta, plan))) || (plan != k->plan && k->delta == NULL))
 	{
-		DeltaPlan  *fresh = kyber_delta_classify(plan, worker_cxt);
+		DeltaPlan  *fresh = off_the_path(q) ? NULL : kyber_delta_classify(plan, worker_cxt);
 
 		/* A fresh parse's waits to be tied to the plan when one is made. */
 		if (fresh && plan != k->plan)
@@ -4235,7 +4252,7 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 			dest.max_bytes = (Size) q->max_bytes;
 			/* Each row is seeded for the delta path as it arrives, under the kept plan's classification while it is current, else under one made as the run starts. */
 			dest.plan = plan;
-			dest.want_seed = kyber_delta_path && !in_recovery;
+			dest.want_seed = kyber_delta_path && !in_recovery && !off_the_path(q);
 			dest.candidate = q->kept ? q->kept->delta : NULL;
 			memset(&eo, 0, sizeof(eo));
 			eo.params = params;
@@ -4703,6 +4720,7 @@ keep_result(LiveQuery *q, LiveResult *result)
 	KeptResult *kept = q->result;
 	int			i;
 
+	kept_results++;
 	if (kept == NULL)
 		kept = q->result = palloc0(sizeof(KeptResult));
 	if (kept->hashes == NULL || kept->capacity != Max(result->nrows, 1))
@@ -5075,7 +5093,54 @@ typedef struct DeltaOutcome
 	DeltaMerge	merge;			/* what these commits do to the result held, made so when its turn writes it */
 	StringInfoData edits;
 	List	   *touched;		/* every key they named */
+	uint64		seen;			/* the invalidations the probes ran under */
 } DeltaOutcome;
+
+/* A statement's text hashed, as the list of those off the path knows it. */
+static uint64
+statement_hash(LiveQuery *q)
+{
+	return hash_bytes_extended((const unsigned char *) q->query, strlen(q->query), 0);
+}
+
+/* Whether a probation failure took this statement off the path while the server is up. */
+static bool
+off_the_path(LiveQuery *q)
+{
+	uint64		h;
+	int			i;
+
+	if (noff_path < 0)
+	{
+		SpinLockAcquire(&shared->mutex);
+		noff_path = my_db->noff_path;
+		memcpy(off_path, my_db->off_path, sizeof(uint64) * Min(noff_path, KYBER_OFF_PATH));
+		SpinLockRelease(&shared->mutex);
+	}
+	if (noff_path == 0)
+		return false;
+	h = statement_hash(q);
+	for (i = 0; i < Min(noff_path, KYBER_OFF_PATH); i++)
+		if (off_path[i] == h)
+			return true;
+	return false;
+}
+
+/* Takes a statement off the path while the server is up, for this worker and any after it. */
+static void
+put_off_path(LiveQuery *q)
+{
+	uint64		h = statement_hash(q);
+
+	if (off_the_path(q))
+		return;
+	off_path[noff_path % KYBER_OFF_PATH] = h;
+	noff_path++;
+	SpinLockAcquire(&shared->mutex);
+	my_db->off_path[my_db->noff_path % KYBER_OFF_PATH] = h;
+	my_db->noff_path = noff_path;
+	SpinLockRelease(&shared->mutex);
+}
 
 /* A change reached a query on the path. False when only a run can answer it; the commit then says so. */
 bool
@@ -5654,6 +5719,45 @@ run_alone(LiveQuery *q, MemoryContext run, Snapshot *snap, bool *wrote)
 	INSTR_TIME_SET_CURRENT(run_ended);
 	INSTR_TIME_SUBTRACT(run_ended, run_time);
 	finish_run(q, turn, result, error, &readset, run_started, INSTR_TIME_GET_MICROSEC(run_ended), worker_cpu_us() - cpu_started, *snap, wrote);
+}
+
+/*
+ * A classification's first changes (kyber.delta_probation) are worked out and run both, in one batch's snapshot: the run's result is the one delivered, and what the probes built is held against it, row by row by its hashes. A difference keeps the statement on runs while the server is up (put_off_path), with a warning, so a classification wrong for it, or a bug of the path's, reaches no client. A run that failed, waited, or ran under another plan than the probes is no evidence either way.
+ */
+static void
+probation_turn(LiveQuery *q, MemoryContext run, Snapshot *snap, bool *wrote)
+{
+	DeltaOutcome *o = q->delta->outcome;
+	KeptPlan   *k = q->kept;
+	DeltaPlan  *p = k->delta;
+	DeltaRows	held = rows_of(q->result);
+	int			nrows = o->merge.nrows;
+	KyberRowHash *keyed = palloc(sizeof(KyberRowHash) * Max(nrows, 1));
+	uint64	   *hashes = palloc(sizeof(uint64) * Max(nrows, 1));
+	uint64		kept = kept_results;
+	uint64		seen = o->seen;
+	bool		same;
+
+	kyber_delta_merged(&o->merge, &held, keyed, hashes);
+	run_alone(q, run, snap, wrote);
+	if (q->dead || kept_results == kept || invalidations != seen || k->delta != p || q->result == NULL)
+		return;
+	same = q->result->nrows == nrows && memcmp(q->result->hashes, keyed, sizeof(KyberRowHash) * nrows) == 0 && memcmp(q->result->digests, hashes, sizeof(uint64) * nrows) == 0;
+	if (same)
+	{
+		probation_passes++;
+		kyber_delta_passed(p);
+		return;
+	}
+	probation_failures++;
+	ereport(WARNING,
+			(errmsg("kyber: what the delta path built for a live query on probation is not what a run of it returns; the statement stays on runs while the server is up"),
+			 errdetail("Statement: %s", q->query),
+			 errhint("A bug in kyber's delta path, or a change no commit reports; the run's result was delivered, and kyber.delta_path = off avoids the path altogether.")));
+	put_off_path(q);
+	/* Every query on its plan runs from its next turn: none has a classification to probe by. */
+	free_delta_plan(k->delta);
+	k->delta = NULL;
 }
 
 /*
@@ -6293,6 +6397,7 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 
 				MemoryContextSwitchTo(batch);
 				o = palloc0(sizeof(DeltaOutcome));
+				o->seen = seen;
 				initStringInfo(&o->edits);
 				if (kyber_probe_merge(ev, m->nparams, m->params, nprobed, keys, &held, &o->merge, &o->edits, &o->touched) &&
 					(m->max_rows <= 0 || o->merge.nrows <= m->max_rows) &&
@@ -6669,6 +6774,11 @@ run_batch(void)
 				probed = probe_prepare(q->kept, q, snap, batch);
 			if (!probed)
 				continue;
+			if (q->delta->outcome != NULL && delta_usable(q) && kyber_delta_on_probation(q->kept->delta) > 0)
+			{
+				probation_turn(q, run, &snap, &wrote);
+				continue;
+			}
 			if (q->delta->outcome != NULL && delta_usable(q))
 			{
 				MemoryContext old = MemoryContextSwitchTo(batch);
@@ -7015,6 +7125,8 @@ publish_progress(XLogRecPtr decoded)
 	my_db->delta_checks = delta_checks;
 	my_db->delta_mismatches = delta_mismatches;
 	my_db->delta_revalidations = delta_revalidations;
+	my_db->probation_passes = probation_passes;
+	my_db->probation_failures = probation_failures;
 	SpinLockRelease(&shared->mutex);
 	if (advanced && wanted)
 		ConditionVariableBroadcast(&my_db->cv);
