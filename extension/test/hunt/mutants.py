@@ -23,7 +23,12 @@ mutants={
  'family: nodes are not told to run again':('worker.c','					(void) force_rescan(qd->planstate, &no_param);\n',''),
  'family: a member sees the first query\'s row limit':('worker.c','				ExecutorRun(qd, ForwardScanDirection, q->max_rows > 0 ? (uint64) q->max_rows + 1 : 0','				ExecutorRun(qd, ForwardScanDirection, q->max_rows > 0 ? (uint64) (i > 0 ? 3 : q->max_rows + 1) : 0'),
  'observer: a nested loop records only its first key':('observer.c','			if (ready && keys_changed(&h->sources[i]))','			if (ready && !h->sources[i].seen && keys_changed(&h->sources[i]))'),
+ 'probe: a row that comes is placed before the rows that came before it':('delta.c','		add[i].at = stays[add[i].at] + i;','		add[i].at = stays[add[i].at];'),
+ 'probe: a row that goes leaves the digest unchanged':('delta.c','			out->xor ^= h->hashes[i];','			/* mutant */'),
+ 'probe: a row that comes leaves the digest unchanged':('delta.c','		out->xor ^= add[i].hash;','		/* mutant */'),
 }
+# The probe's merge is what the delta and probe fuzzers drive; the general fuzzer reaches it less surely.
+probe_fuzzers=['probe: ','delta: ']
 # What the delta path builds shows in what it delivers only with no change run on probation as well and no scrub to repair it first.
 subprocess.run(f'{M}/psql -h /tmp -p {port} -U postgres -d postgres -qc "alter system set kyber.delta_probation = 0" -c "alter system set kyber.delta_scrub_share = 0"',shell=True)
 res=[]
@@ -49,4 +54,12 @@ for name,m in mutants.items():
     for f in os.listdir(f'/tmp/kyber-mutant-{port}-out') if os.path.isdir(f'/tmp/kyber-mutant-{port}-out') else []:
         k=json.load(open(f'/tmp/kyber-mutant-{port}-out/{f}'))['kind']; kinds[k]=kinds.get(k,0)+1
     tail=r.stdout.strip().split('\n')[-1][:100] if r.stdout else r.stderr[-200:]
+    # The merge lives in the probe's own path: for a delta or probe mutant the general fuzzer missed, the delta and probe fuzzers, which drive it on every change, say.
+    if not kinds and any(name.startswith(t) for t in probe_fuzzers):
+        for tool,env in [('delta-fuzz.ts',{'FUZZ_SHAPE':'table'}),('delta-fuzz.ts',{'FUZZ_SHAPE':'partitioned'}),('delta-fuzz.ts',{'FUZZ_SHAPE':'view'}),('probe-fuzz.ts',{})]:
+            fr=subprocess.run(['env','-u','NODE_COMPAT','nub',f'{W}/kybersql/bench/{tool}','7','25'],capture_output=True,text=True,timeout=3000,env={**os.environ,'FUZZ_PG':f'postgres://postgres@127.0.0.1:{port}/postgres',**env})
+            if fr.returncode:
+                kinds[f'{tool} {env.get("FUZZ_SHAPE","")}'.strip()]=1
+                tail=fr.stdout.strip().split('\n')[-1][:120]
+                break
     print(f'{name}: {"CAUGHT" if kinds else ("HARNESS FAILED" if r.returncode else "missed")} {kinds} | {tail}',flush=True)

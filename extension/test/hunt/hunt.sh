@@ -65,6 +65,28 @@ if [ "${version%%.*}" -ge 16 ] 2> /dev/null || [ "${version:0:2}" = 19 ]; then
   check fuzz-streaming nub_ "$here/fuzz.ts" --url "$url" --seed 4000 --seeds "$(( ${HUNT_FUZZ_SEEDS:-20} / 2 + 1 ))" --rounds "${HUNT_FUZZ_ROUNDS:-10}" --ddl --log "$log" --out "$results/fuzz-streaming"
   psql_ -c "alter system reset debug_logical_replication_streaming" -c "select pg_reload_conf()" > /dev/null
 fi
+# The delta path's own fuzzers: keyed probes across table layouts, and the shapes a probe reaches beyond one table. Each seed makes a database of its own.
+delta_fuzz() { # first seed, seeds, rounds
+  local n=0
+  for seed in $(seq "$1" $(( $1 + $2 - 1 ))); do
+    for shape in table partitioned view; do
+      FUZZ_PG="$url" FUZZ_SHAPE="$shape" env -u NODE_COMPAT nub "$root/kybersql/bench/delta-fuzz.ts" "$seed" "$3" || { echo "delta fuzz failed: seed $seed, $shape"; n=$((n + 1)); }
+    done
+    FUZZ_PG="$url" env -u NODE_COMPAT nub "$root/kybersql/bench/probe-fuzz.ts" "$seed" "$3" || { echo "probe fuzz failed: seed $seed"; n=$((n + 1)); }
+  done
+  echo "delta and probe fuzz: $2 seeds from $1, $n failed"
+  [ "$n" = 0 ]
+}
+check delta-fuzz delta_fuzz 1 "${HUNT_DELTA_SEEDS:-10}" 20
+# The same, streamed: before 16 by the smallest logical_decoding_work_mem, which streams every transaction past 64 kB.
+if [ "${version%%.*}" -ge 16 ] 2> /dev/null || [ "${version:0:2}" = 19 ]; then
+  psql_ -c "alter system set debug_logical_replication_streaming = immediate" -c "select pg_reload_conf()" > /dev/null
+else
+  psql_ -c "alter system set logical_decoding_work_mem = '64kB'" -c "select pg_reload_conf()" > /dev/null
+  check fuzz-streaming nub_ "$here/fuzz.ts" --url "$url" --seed 4000 --seeds "$(( ${HUNT_FUZZ_SEEDS:-20} / 2 + 1 ))" --rounds "${HUNT_FUZZ_ROUNDS:-10}" --ddl --log "$log" --out "$results/fuzz-streaming"
+fi
+check delta-fuzz-streaming delta_fuzz 100 "$(( ${HUNT_DELTA_SEEDS:-10} / 2 + 1 ))" 20
+psql_ -c "alter system reset debug_logical_replication_streaming" -c "alter system reset logical_decoding_work_mem" -c "select pg_reload_conf()" > /dev/null 2>&1
 check fuzz-crash nub_ "$here/fuzz.ts" --url "$url" --seed 2000 --seeds "$(( ${HUNT_FUZZ_SEEDS:-20} / 2 + 1 ))" --rounds "${HUNT_FUZZ_ROUNDS:-10}" --crash --chaos --out "$results/fuzz-crash"
 for _ in $(seq 1 120); do "$bin/pg_isready" -q -h /tmp -p "$port" -U postgres && break; sleep 1; done
 # Every limit tight, so that bursts cross them: a query they end is told, and the rest go on.
@@ -80,8 +102,8 @@ step "the server's log and the sanitizers, over the whole run"
 cat > "$results/scan.ts" <<SCAN
 import { scanServer } from "$here/report.ts";
 const s = scanServer("$log", 0);
-console.log(JSON.stringify({ assertions: s.traps.length, abnormal: s.signals.filter((x) => !/signal 9/.test(x)).length, killedOnPurpose: s.signals.filter((x) => /signal 9/.test(x)).length, sanitizerReports: s.sanitizer.length, ubsanInPostgres: s.ubsanCore, first: [...s.traps, ...s.sanitizer].slice(0, 5) }, null, 1));
-process.exit(s.traps.length + s.sanitizer.length ? 1 : 0);
+console.log(JSON.stringify({ assertions: s.traps.length, abnormal: s.signals.filter((x) => !/signal 9/.test(x)).length, killedOnPurpose: s.signals.filter((x) => /signal 9/.test(x)).length, sanitizerReports: s.sanitizer.length, ubsanInPostgres: s.ubsanCore, probationFailures: s.probation.length, first: [...s.traps, ...s.sanitizer, ...s.probation].slice(0, 5) }, null, 1));
+process.exit(s.traps.length + s.sanitizer.length + s.probation.length ? 1 : 0);
 SCAN
 nub_ "$results/scan.ts" | tee -a "$results/summary.txt" || fail=1
 "$root/scripts/cluster.sh" stop "$port" > /dev/null 2>&1
