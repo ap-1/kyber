@@ -350,6 +350,60 @@ function textResult(r: PgRows): Result {
 }
 
 /**
+ * Whether a statement may write: the word INSERT, UPDATE, DELETE or MERGE anywhere in it outside
+ * string literals, quoted identifiers and comments, so that a WITH that writes counts too. An
+ * unquoted name that is one of those words counts as well: it errs toward a write.
+ */
+export function writes(text: string): boolean {
+  const n = text.length;
+  let i = 0;
+  while (i < n) {
+    const c = text.charCodeAt(i);
+    if (c === 39) i = pastQuote(text, i, "'", text.charCodeAt(i - 1) === 69 || text.charCodeAt(i - 1) === 101);
+    else if (c === 34) i = pastQuote(text, i, '"', false);
+    else if (c === 45 && text.charCodeAt(i + 1) === 45) {
+      i = text.indexOf("\n", i);
+      if (i < 0) return false;
+    } else if (c === 47 && text.charCodeAt(i + 1) === 42) i = pastComment(text, i);
+    else if (c === 36) i = pastDollar(text, i);
+    else if ((c | 32) >= 97 && (c | 32) <= 122 || c === 95) {
+      let j = i + 1;
+      while (j < n && isWordChar(text.charCodeAt(j))) j++;
+      const word = j - i <= 6 ? text.slice(i, j).toLowerCase() : "";
+      if (word === "insert" || word === "update" || word === "delete" || word === "merge") return true;
+      i = j;
+    } else if (isWordChar(c)) {
+      // A number, or a parameter: no keyword starts inside one.
+      while (i < n && isWordChar(text.charCodeAt(i))) i++;
+    } else i++;
+  }
+  return false;
+}
+
+const isWordChar = (c: number) => ((c | 32) >= 97 && (c | 32) <= 122) || (c >= 48 && c <= 57) || c === 95 || c === 36 || c > 127;
+
+/** Past a literal or identifier quoted with `q`, which a doubled quote continues, and in an E'' string a backslash too. */
+function pastQuote(text: string, i: number, q: string, escapes: boolean): number {
+  for (i++; i < text.length; i++) {
+    const c = text[i];
+    if (escapes && c === "\\") i++;
+    else if (c === q) {
+      if (text[i + 1] === q) i++;
+      else return i + 1;
+    }
+  }
+  return i;
+}
+
+/** Past a dollar-quoted string that starts at `i`, or past the `$` alone where none does (a parameter, `$1`). */
+function pastDollar(text: string, i: number): number {
+  const m = /^\$([A-Za-z_\u0080-\uffff][\w\u0080-\uffff]*)?\$/.exec(text.slice(i, i + 64));
+  if (!m) return i + 1;
+  const end = text.indexOf(m[0], i + m[0].length);
+  return end < 0 ? text.length : end + m[0].length;
+}
+
+/**
  * A statement's first word, lowercased, past what the server skips to find it: whitespace, empty
  * statements, line comments and block comments, which nest.
  */

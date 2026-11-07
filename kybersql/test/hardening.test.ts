@@ -803,6 +803,39 @@ describe("the client against a server", { skip }, () => {
       await sql.query("drop table renamed_once");
     });
 
+    test("a write with parameters is parsed afresh: a column retyped under it stores what a new connection would", async () => {
+      const c = new Postgres(dbUrl, { max: 1, connection: { TimeZone: "UTC" } });
+      try {
+        await sql.query("drop table if exists fresh_zip");
+        await sql.query("create table fresh_zip (id serial primary key, zip int, at timestamp)");
+        const ins = "insert into fresh_zip (zip) values ($1)";
+        const at = "with w as (insert into fresh_zip (at) values ($1) returning id) select id from w";
+        const up = "update fresh_zip set zip = $1 where id = $2";
+        for (let i = 0; i < 3; i++) {
+          await c.query(ins, ["1234"]);
+          await c.query(at, ["2026-01-01 00:00:00"]);
+          await c.query(up, ["1", "1"]);
+        }
+        await sql.query("alter table fresh_zip alter zip type text, alter at type timestamptz");
+        const [{ id }] = (await c.query<{ id: number }>("insert into fresh_zip (zip) values ($1) returning id", ["01234"])) as [{ id: number }];
+        await c.query(ins, ["01234"]);
+        const [{ id: atId }] = (await c.query<{ id: number }>(at, ["2026-06-01 12:00:00+05"])) as [{ id: number }];
+        await c.query(up, ["00042", String(id)]);
+        assert.deepEqual(await sql.query("select zip from fresh_zip where zip like '0%' order by id"), [{ zip: "00042" }, { zip: "01234" }]);
+        assert.deepEqual(await c.query("select at::text as at from fresh_zip where id = $1", [atId]), [{ at: "2026-06-01 07:00:00+00" }]);
+        // Reads stay named and cached, as do writes with no parameters, whose text has no type to keep.
+        const read = "select count(*)::int4 as n from fresh_zip where zip = $1";
+        for (let i = 0; i < 2; i++) await c.query(read, ["01234"]);
+        await c.query("update fresh_zip set at = null where id = 0");
+        const prepared = (await c.query<{ statement: string }>("select statement from pg_prepared_statements order by statement")).map((r) => r.statement);
+        assert.ok(prepared.includes(read) && prepared.includes("update fresh_zip set at = null where id = 0"), String(prepared));
+        for (const w of [ins, at, up]) assert.ok(!prepared.includes(w), w);
+      } finally {
+        await c.end();
+      }
+      await sql.query("drop table fresh_zip");
+    });
+
     test("a client of one connection cannot retry behind statements already sent, and fails once", async () => {
       await sql.query("drop table if exists hard_plan");
       await sql.query("create table hard_plan (a int)");

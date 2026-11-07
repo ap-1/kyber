@@ -8,7 +8,7 @@
 //   await db.transaction(async (tx) => { await tx.query(addTodo, { owner, title }); });
 //   await using live = await db.watch(listTodos, { owner }, { onAdded(e) {} });           // the same query, live
 //   await db.end();
-import { type As, as as identityAs, type Cancel, connect, control, endsTransaction, execute, executeRows, refuse, type Field, type Link, type Naming, type PgHandle, type Typed } from "./client.ts";
+import { type As, as as identityAs, type Cancel, connect, control, endsTransaction, execute, executeRows, refuse, writes, type Field, type Link, type Naming, type PgHandle, type Typed } from "./client.ts";
 import { LiveManager, type LiveQuery, sameColumns, staleColumns, type Statement, type WatchOptions } from "./live.ts";
 import { type Options, resolve } from "./options.ts";
 import { type PostgresQuery, type StandardQueryV1, standardQuery, type StandardTypedV1 } from "./standard.ts";
@@ -227,7 +227,8 @@ function run<T>(h: PgHandle, link: Link, s: Statement<T>, where: Naming["where"]
   if (cancel?.signal.aborted) return Promise.reject(cancel.signal.reason);
   const shared = where === "pool";
   const unnamed = link.naming[where].unnamed;
-  const naming = unnamed.size > 0 && unnamed.has(s.text) ? undefined : link.naming[where];
+  // A statement that writes with parameters is parsed afresh each time: a named one keeps the parameter types of its first parse, so after a column is retyped a value could be stored as another.
+  const naming = (unnamed.size > 0 && unnamed.has(s.text)) || (s.params.length > 0 && writes(s.text)) ? undefined : link.naming[where];
   const typed = s.typed;
   if (typed) return executeRows(h, s.text, s.params, shared, (r) => typed.output(sameColumns(r.fields, typed.names) ? r.rows : stale(r.fields, typed.names)), typed.decoders, cancel, naming, as);
   const direct = s.direct;
