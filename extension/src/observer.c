@@ -34,6 +34,7 @@
 #include "access/xact.h"
 #include "catalog/catalog.h"
 #include "catalog/namespace.h"
+#include "catalog/pg_aggregate.h"
 #include "catalog/pg_class.h"
 #include "catalog/pg_language.h"
 #include "catalog/pg_namespace.h"
@@ -835,6 +836,7 @@ typedef struct PlanCalls
 	List	   *opfuncs;		/* each operator's function, those of = ANY's hashing and negation included */
 	List	   *aggs;			/* each Aggref's aggregate */
 	List	   *wins;			/* each WindowFunc's function */
+	List	   *support;		/* the support functions of each aggregate, its final function among them, which no expression names */
 	bool		clock;			/* CURRENT_DATE, CURRENT_TIMESTAMP, LOCALTIME and the like */
 	bool		domain;			/* a domain's check */
 	bool		pruning;		/* partitions pruned as the executor starts or runs */
@@ -843,6 +845,28 @@ typedef struct PlanCalls
 	bool		custom;
 	NodeTag		unknown;		/* a plan node this walk does not know: T_Invalid for none */
 } PlanCalls;
+
+static void
+note_aggregate(PlanCalls *c, Oid agg)
+{
+	HeapTuple	tp;
+
+	if (list_member_oid(c->aggs, agg))
+		return;
+	c->aggs = lappend_oid(c->aggs, agg);
+	tp = SearchSysCache1(AGGFNOID, ObjectIdGetDatum(agg));
+	if (HeapTupleIsValid(tp))
+	{
+		Form_pg_aggregate a = (Form_pg_aggregate) GETSTRUCT(tp);
+		Oid			fns[] = {a->aggtransfn, a->aggfinalfn, a->aggcombinefn, a->aggserialfn, a->aggdeserialfn, a->aggmtransfn, a->aggminvtransfn, a->aggmfinalfn};
+		int			i;
+
+		for (i = 0; i < lengthof(fns); i++)
+			if (OidIsValid(fns[i]))
+				c->support = list_append_unique_oid(c->support, fns[i]);
+		ReleaseSysCache(tp);
+	}
+}
 
 static bool
 calls_walker(Node *node, void *context)
@@ -879,10 +903,12 @@ calls_walker(Node *node, void *context)
 			}
 			break;
 		case T_Aggref:
-			c->aggs = list_append_unique_oid(c->aggs, ((Aggref *) node)->aggfnoid);
+			note_aggregate(c, ((Aggref *) node)->aggfnoid);
 			break;
 		case T_WindowFunc:
 			c->wins = list_append_unique_oid(c->wins, ((WindowFunc *) node)->winfnoid);
+			if (((WindowFunc *) node)->winagg)
+				note_aggregate(c, ((WindowFunc *) node)->winfnoid);
 			break;
 		case T_SQLValueFunction:
 			if (((SQLValueFunction *) node)->op <= SVFOP_LOCALTIMESTAMP_N)
@@ -1120,6 +1146,7 @@ free_plan_calls(PlanCalls *c)
 	list_free(c->opfuncs);
 	list_free(c->aggs);
 	list_free(c->wins);
+	list_free(c->support);
 }
 
 /* Whether any of these functions is the database's own, or volatile. */
@@ -1221,7 +1248,7 @@ check_plan_walk(PlannedStmt *stmt, PlanCalls *c)
 #endif
 
 /*
- * Why a plan reads something no write changes, or NULL. Every expression of the plan counts, a SQL function's inlined body included.
+ * Why a plan reads something no write changes, or NULL. Every expression of the plan counts, a SQL function's inlined body included, and an aggregate's support functions.
  */
 static char *
 plan_refusal(PlannedStmt *stmt, bool *cannot_share)
@@ -1238,6 +1265,8 @@ plan_refusal(PlannedStmt *stmt, bool *cannot_share)
 	*cannot_share = c.unknown != T_Invalid || any_unsafe_function(c.funcs) || any_unsafe_function(c.opfuncs) || any_unsafe_function(c.aggs) || any_unsafe_function(c.wins) ||
 		c.domain || c.pruning || c.cte || c.function_scan || c.custom;
 	why = unobserved_call(c.funcs);
+	if (why == NULL)
+		why = unobserved_call(c.support);
 	if (why == NULL && c.clock)
 		why = pstrdup("The query reads the clock (CURRENT_DATE, CURRENT_TIMESTAMP, LOCALTIME), which changes with no write");
 	if (why == NULL && c.unknown != T_Invalid)
@@ -1322,7 +1351,7 @@ static List *slot_oids = NIL;
 static bool slot_oids_ready = false;
 
 /*
- * What a plan calls that a rerun must not, whichever role asks, or NULL. pg_logical_emit_message() is open to any role and writes WAL in a read-only run: its message is non-transactional, so no rollback takes it back. A function that works on replication slots takes one, and the worker holds one: most assert first that a process holds none, some before they look at who is calling, so on a build with assertions any role's call would end every session, and on any build a role with REPLICATION would take the worker's own. Every expression of the plan counts, an inlined SQL function's body among them, and an operator's function; one reached only through an aggregate's support functions does not, and the worker's check of its slot after each run ends that.
+ * What a plan calls that a rerun must not, whichever role asks, or NULL. pg_logical_emit_message() is open to any role and writes WAL in a read-only run: its message is non-transactional, so no rollback takes it back. A function that works on replication slots takes one, and the worker holds one: most assert first that a process holds none, some before they look at who is calling, so on a build with assertions any role's call would end every session, and on any build a role with REPLICATION would take the worker's own. Every expression of the plan counts, an inlined SQL function's body among them, and an operator's function and an aggregate's support functions, its final function included.
  */
 const char *
 kyber_plan_refused_call(PlannedStmt *stmt, bool *emits_message)
@@ -1359,11 +1388,11 @@ kyber_plan_refused_call(PlannedStmt *stmt, bool *emits_message)
 		slot_oids_ready = true;
 	}
 	plan_calls(stmt, &c);
-	for (k = 0; k < 2; k++)
+	for (k = 0; k < 3; k++)
 	{
 		ListCell   *lc;
 
-		foreach(lc, k == 0 ? c.funcs : c.opfuncs)
+		foreach(lc, k == 0 ? c.funcs : k == 1 ? c.opfuncs : c.support)
 		{
 			Oid			fn = lfirst_oid(lc);
 
