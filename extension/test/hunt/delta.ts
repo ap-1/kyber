@@ -126,6 +126,9 @@ const check = async (name: string, statements: string[], batches: (string | (() 
 };
 
 await q("alter system set kyber.delta_check_seconds = 0");
+// Nothing but the path answers a change: none is run on probation as well, and no scrub checks it first.
+await q("alter system set kyber.delta_probation = 0");
+await q("alter system set kyber.delta_scrub_share = 0");
 await q("select pg_reload_conf()");
 await sleep(300);
 const version = Number((await q<{ v: string }>("show server_version_num"))[0]!.server_version_num ?? 0);
@@ -367,10 +370,13 @@ for (const [type, values] of types) {
 }
 
 await q("alter system reset kyber.delta_check_seconds");
+await q("alter system reset kyber.delta_probation");
+await q("alter system reset kyber.delta_scrub_share");
 await q("select pg_reload_conf()");
 const failed = results.filter((r) => r.failures.length);
 const summary = `${results.length} groups, ${results.reduce((a, r) => a + r.compared, 0)} compared with a run, ${results.reduce((a, r) => a + r.deltas, 0)} changes on the path, ${failed.length} failed; never on the path: ${results.filter((r) => r.deltas === 0).map((r) => r.name).join(", ") || "none"}`;
 console.log(summary);
 if (args.out) writeFileSync(args.out, JSON.stringify(results, null, 1));
 await sql.end();
-process.exit(failed.length ? 1 : 0);
+// A run in which no change took the path compared runs with runs: it found nothing because it tested nothing.
+process.exit(failed.length || results.every((r) => r.deltas === 0) ? 1 : 0);

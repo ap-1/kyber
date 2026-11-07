@@ -14,16 +14,18 @@ mutants={
  'a repeated row is dropped from the diff':('worker.c','		if (g >= 0 && t.groups[g].unclaimed > 0)','		if (g >= 0)'),
  'an array term compares only the first element':('decoder.c','		for (i = 0; i < t->nelems; i++)\n			if (!t->elemnulls[i]','		for (i = 0; i < Min(t->nelems, 1); i++)\n			if (!t->elemnulls[i]'),
  'a NULL column counts as not null for IS NULL':('decoder.c',"	if (t->kind == 'n')\n		return nulls[t->att - 1];","	if (t->kind == 'n')\n		return false;"),
- 'delta: a row that left a full window takes nothing in its place':('delta.c','				/* A row leaves a full window: what comes next is beyond what is held. */\n				if (full)\n					return false;\n','				/* mutant */\n'),
- 'delta: a row that fell below a full window stays':('delta.c','				if (from >= 0)\n					return false;\n				/* Below a full window, and it stays below. */','				/* Below a full window, and it stays below. */'),
- 'delta: a row goes one place too far':('delta.c','		to = p->nsort > 0 ? position_of(ev, w, sort, sortnull) : w->nrows;','		to = p->nsort > 0 ? Min(position_of(ev, w, sort, sortnull) + (w->nrows > 1 ? 1 : 0), w->nrows) : w->nrows;'),
- 'delta: the WHERE is not tested':('delta.c','member = window != 0 && row_passes(ev, c->newt);','member = window != 0 && (row_passes(ev, c->newt) || true);'),
+ 'delta: a full window left short is not refilled':('delta.c','	if (full && total < window)\n		return false;\n','	/* mutant */\n'),
+ 'delta: a row goes one place too far':('delta.c','			add[nadd].at = lo;','			add[nadd].at = Min(lo + 1, h->nrows);'),
+ 'delta: a probed key\'s old rows stay':('delta.c','		mark_key(h, keys[k].key, gone);\n','		/* mutant */\n'),
+ 'delta: a tie with a row that stays is placed, not run':('delta.c','					if (!gone[mid])\n						return false;\n','					/* mutant */\n'),
  'family: a member keeps the first parameters':('worker.c','						params->params[j].value = q->params[j] ? InputFunctionCall(&in[j], q->params[j], ioparams[j], -1) : (Datum) 0;\n					}\n					kyber_capture_next_run();','					}\n					kyber_capture_next_run();'),
  'family: a member keeps the first identity':('worker.c','					for (j = 0; j < nidentity; j++)\n						(void) set_config_option(q->settings[identity[j]]','					for (j = 0; j < 0; j++)\n						(void) set_config_option(q->settings[identity[j]]'),
  'family: nodes are not told to run again':('worker.c','					(void) force_rescan(qd->planstate, &no_param);\n',''),
  'family: a member sees the first query\'s row limit':('worker.c','				ExecutorRun(qd, ForwardScanDirection, q->max_rows > 0 ? (uint64) q->max_rows + 1 : 0','				ExecutorRun(qd, ForwardScanDirection, q->max_rows > 0 ? (uint64) (i > 0 ? 3 : q->max_rows + 1) : 0'),
  'observer: a nested loop records only its first key':('observer.c','			if (ready && keys_changed(&h->sources[i]))','			if (ready && !h->sources[i].seen && keys_changed(&h->sources[i]))'),
 }
+# What the delta path builds shows in what it delivers only with no change run on probation as well and no scrub to repair it first.
+subprocess.run(f'{M}/psql -h /tmp -p {port} -U postgres -d postgres -qc "alter system set kyber.delta_probation = 0" -c "alter system set kyber.delta_scrub_share = 0"',shell=True)
 res=[]
 import re as _r
 only=sys.argv[3] if len(sys.argv)>3 else None
@@ -37,7 +39,9 @@ for name,m in mutants.items():
         p=f'{d}/src/{m[0]}'; s=open(p).read()
         if m[1] not in s: print('NO MATCH',name); continue
         open(p,'w').write(s.replace(m[1],m[2],1))
-    subprocess.run(f'make -s -C {d} -j4 PG_CONFIG={M}/pg_config >/dev/null 2>&1 && make -s -C {d} install PG_CONFIG={M}/pg_config >/dev/null 2>&1',shell=True,check=True)
+    # Objects a build for another server left in the checkout must not be linked into this one, as install.sh says; KYBER_HUNT_MAKE adds make's arguments, as there.
+    mk=os.environ.get('KYBER_HUNT_MAKE','')
+    subprocess.run(f'make -s -C {d} clean PG_CONFIG={M}/pg_config >/dev/null 2>&1; make -s -C {d} -j4 PG_CONFIG={M}/pg_config {mk} >/dev/null 2>&1 && make -s -C {d} install PG_CONFIG={M}/pg_config {mk} >/dev/null 2>&1',shell=True,check=True)
     subprocess.run(f'LANG=en_US.UTF-8 {M}/pg_ctl -D /tmp/kyber-cluster-{port} -m fast -o "-p {port} -k /tmp" -l /tmp/kyber-cluster-{port}.log -w restart >/dev/null',shell=True)
     shutil.rmtree(f'/tmp/kyber-mutant-{port}-out',ignore_errors=True)
     r=subprocess.run(['env','-u','NODE_COMPAT','nub',f'{W}/extension/test/hunt/fuzz.ts','--url',f'postgres://postgres@127.0.0.1:{port}/postgres','--seed','200','--seeds','6','--rounds','8','--queries','60','--ddl','--max-failures','3','--out',f'/tmp/kyber-mutant-{port}-out'],capture_output=True,text=True,timeout=3000)
