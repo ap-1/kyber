@@ -439,6 +439,8 @@ describe("the live oracle, the delta path", { skip: skip || (standby ? "the delt
           const g = rand(groups);
           const [x, y] = [g + groups * rand(2), g + groups * (2 + rand(2))];
           await sql.transaction(async (tx) => {
+            // Half the writers commit asynchronously: such a commit can be visible before its record is flushed, which decoding stops at.
+            if (w % 2 === 1) await tx.query("set local synchronous_commit = off");
             await tx.query("update transfers set bal = bal - 1 where id = $1", [x]);
             await tx.query("update transfers set bal = bal + 1 where id = $1", [y]);
           });
