@@ -4,7 +4,7 @@
 // worker is measured, a slope is fitted against the operations run, and the context that grew is named. Exits nonzero
 // on a slope past its limit, or on a workload that did not reach what it is there to reach.
 //
-//   env -u NODE_COMPAT nub extension/test/hunt/leak.ts --url <url> --log <server log> [--workloads a,b] [--rounds 24] [--warmup 6] [--mixed-minutes 60] [--out <file.json>] [--sanitized]
+//   env -u NODE_COMPAT nub extension/test/hunt/leak.ts --url <url> --log <server log> [--workloads a,b] [--rounds 24] [--warmup 6] [--mixed-minutes 60] [--mixed-workloads a,b] [--out <file.json>] [--sanitized]
 //
 // --sanitized is for a server under AddressSanitizer, whose quarantine holds what is freed: nothing is asked of its
 // allocator, and the contexts and descriptors alone are judged.
@@ -47,6 +47,7 @@ const { values: args } = parseArgs({
     rounds: { type: "string", default: "24" },
     warmup: { type: "string", default: "6" },
     "mixed-minutes": { type: "string", default: "0" },
+    "mixed-workloads": { type: "string" },
     "cycle-seconds": { type: "string", default: "75" },
     out: { type: "string" },
     list: { type: "boolean", default: false },
@@ -94,6 +95,7 @@ type Sample = {
   deltaQueries: number;
   subscriptions: number;
   plans: number;
+  recycles: number;
   footprint: number | null;
   peak: number | null;
   malloc: number | null;
@@ -1446,6 +1448,7 @@ async function measure(probe: Probe, sentinel: Live, keep: Client, round: number
     deltaQueries: s.delta_queries,
     subscriptions: s.subscriptions,
     plans: s.plans,
+    recycles: s.recycles ?? 0,
     footprint: vm?.footprint ?? null,
     peak: vm?.peak ?? null,
     malloc: vm?.malloc ?? null,
@@ -1563,7 +1566,8 @@ async function runOne(w: Workload, admin: Client, log: string): Promise<Result> 
 /** Every workload at once, on one worker, each going round until a cycle ends; measured between cycles. */
 async function runMixed(wanted: Workload[], admin: Client, log: string, minutes: number): Promise<Result> {
   const started = performance.now();
-  const chosen = wanted.filter((w) => w.name !== "idle");
+  const only = args["mixed-workloads"]?.split(",");
+  const chosen = wanted.filter((w) => w.name !== "idle" && (!only || only.includes(w.name)));
   say(`[mixed] ${chosen.map((w) => w.name).join(", ")}, ${minutes} min`);
   const names = await serverSettings(admin, [{ name: "x", server: { "kyber.delivery_memory": "16MB" }, setup: async () => {}, round: async () => 0 }]);
   const url = await databaseUrl(admin, chosen, true);
@@ -1604,7 +1608,7 @@ async function runMixed(wanted: Workload[], admin: Client, log: string, minutes:
     if (s.pid !== pid) {
       restarts++;
       pid = s.pid;
-      say(`[mixed] the worker restarted at cycle ${cycle}`);
+      say(`[mixed] the worker restarted at cycle ${cycle}, ${s.recycles} recycles so far`);
       samples.length = 0;
     }
     if (cycle >= warmup) samples.push(s);
