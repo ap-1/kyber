@@ -417,6 +417,9 @@ claim_slot(KyberDb *db, Oid dboid)
 	db->processed = InvalidXLogRecPtr;
 	db->processed_free = InvalidXLogRecPtr;
 	db->floors_writing = false;
+	/* None of the last database's floors: the table itself is kept, to be written by the next. */
+	db->nsub_floors = 0;
+	db->sub_floors_all = true;
 	db->sync_wanted = InvalidXLogRecPtr;
 	db->sync_asked = 0;
 	db->sync_done = 0;
@@ -8302,6 +8305,9 @@ kyber_worker_main(Datum arg)
 	my_db->processed_free = InvalidXLogRecPtr;
 	my_db->floors_gen = pg_atomic_fetch_add_u64(&shared->next_id, 1);
 	my_db->floors_writing = false;
+	/* The last worker's floors would be read under this one's generation, which they are not of: it has none until it writes its first. */
+	my_db->nsub_floors = 0;
+	my_db->sub_floors_all = true;
 	my_db->sync_wanted = InvalidXLogRecPtr;
 	my_db->slot = SLOT_NONE;
 	my_db->failure[0] = '\0';
