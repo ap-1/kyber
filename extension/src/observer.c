@@ -43,7 +43,9 @@
 #include "lib/stringinfo.h"
 #include "mb/pg_wchar.h"
 #include "nodes/execnodes.h"
+#include "miscadmin.h"
 #include "nodes/nodeFuncs.h"
+#include "nodes/plannodes.h"
 #include "nodes/primnodes.h"
 #include "utils/builtins.h"
 #include "utils/catcache.h"
@@ -824,16 +826,311 @@ reads_unobserved(Oid fn)
 	return unobserved;
 }
 
-/* Whether any function the plan's text names after this field is the database's own, or volatile. */
-static bool
-names_unsafe_function(const char *text, const char *field)
+/*
+ * What a plan calls and holds, found by walking its trees. Never by printing them: a constant the planner folded (a literal, or a parameter in a custom plan) would be printed byte by byte, megabytes of it, where nothing checks for an interrupt.
+ */
+typedef struct PlanCalls
 {
-	size_t		len = strlen(field);
-	const char *p;
+	List	   *funcs;			/* each FuncExpr's function */
+	List	   *opfuncs;		/* each operator's function, those of = ANY's hashing and negation included */
+	List	   *aggs;			/* each Aggref's aggregate */
+	List	   *wins;			/* each WindowFunc's function */
+	bool		clock;			/* CURRENT_DATE, CURRENT_TIMESTAMP, LOCALTIME and the like */
+	bool		domain;			/* a domain's check */
+	bool		pruning;		/* partitions pruned as the executor starts or runs */
+	bool		cte;
+	bool		function_scan;
+	bool		custom;
+	NodeTag		unknown;		/* a plan node this walk does not know: T_Invalid for none */
+} PlanCalls;
 
-	for (p = strstr(text, field); p; p = strstr(p + 1, field))
+static bool
+calls_walker(Node *node, void *context)
+{
+	PlanCalls  *c = context;
+
+	if (node == NULL)
+		return false;
+	/* A plan of millions of nodes takes its time too, and a rerun's timeout ends it. */
+	CHECK_FOR_INTERRUPTS();
+	switch (nodeTag(node))
 	{
-		Oid			fn = (Oid) strtoul(p + len, NULL, 10);
+		case T_Const:
+			return false;
+		case T_FuncExpr:
+			c->funcs = list_append_unique_oid(c->funcs, ((FuncExpr *) node)->funcid);
+			break;
+		case T_OpExpr:
+		case T_DistinctExpr:
+		case T_NullIfExpr:
+			c->opfuncs = list_append_unique_oid(c->opfuncs, ((OpExpr *) node)->opfuncid);
+			break;
+		case T_ScalarArrayOpExpr:
+			{
+				ScalarArrayOpExpr *e = (ScalarArrayOpExpr *) node;
+
+				c->opfuncs = list_append_unique_oid(c->opfuncs, e->opfuncid);
+				if (OidIsValid(e->hashfuncid))
+					c->opfuncs = list_append_unique_oid(c->opfuncs, e->hashfuncid);
+#if PG_VERSION_NUM >= 150000
+				if (OidIsValid(e->negfuncid))
+					c->opfuncs = list_append_unique_oid(c->opfuncs, e->negfuncid);
+#endif
+			}
+			break;
+		case T_Aggref:
+			c->aggs = list_append_unique_oid(c->aggs, ((Aggref *) node)->aggfnoid);
+			break;
+		case T_WindowFunc:
+			c->wins = list_append_unique_oid(c->wins, ((WindowFunc *) node)->winfnoid);
+			break;
+		case T_SQLValueFunction:
+			if (((SQLValueFunction *) node)->op <= SVFOP_LOCALTIMESTAMP_N)
+				c->clock = true;
+			break;
+		case T_CoerceToDomain:
+			c->domain = true;
+			break;
+		default:
+			break;
+	}
+	return expression_tree_walker(node, calls_walker, context);
+}
+
+static void
+walk_exprs(void *node, PlanCalls *c)
+{
+	(void) calls_walker((Node *) node, c);
+}
+
+static void walk_plan(Plan *plan, PlanCalls *c);
+
+static void
+walk_plans(List *plans, PlanCalls *c)
+{
+	ListCell   *lc;
+
+	foreach(lc, plans)
+		walk_plan(lfirst(lc), c);
+}
+
+/* The expressions run-time pruning compares partitions' bounds with. */
+static void
+walk_pruning(PartitionPruneInfo *info, PlanCalls *c)
+{
+	ListCell   *lc;
+
+	if (info == NULL)
+		return;
+	c->pruning = true;
+	foreach(lc, info->prune_infos)
+	{
+		ListCell   *rc;
+
+		foreach(rc, (List *) lfirst(lc))
+		{
+			PartitionedRelPruneInfo *rel = lfirst(rc);
+			List	   *steps = list_concat_copy(rel->initial_pruning_steps, rel->exec_pruning_steps);
+			ListCell   *sc;
+
+			foreach(sc, steps)
+				if (IsA(lfirst(sc), PartitionPruneStepOp))
+					walk_exprs(((PartitionPruneStepOp *) lfirst(sc))->exprs, c);
+			list_free(steps);
+		}
+	}
+}
+
+/*
+ * Every expression of a plan node and of the nodes below it. A node of a kind this does not know is noted, and the plan is refused: what it holds is not looked at. Nothing in a ModifyTable runs in a read-only run, which the executor refuses before it starts.
+ */
+static void
+walk_plan(Plan *plan, PlanCalls *c)
+{
+	if (plan == NULL)
+		return;
+	check_stack_depth();
+	walk_exprs(plan->targetlist, c);
+	walk_exprs(plan->qual, c);
+	walk_exprs(plan->initPlan, c);
+	switch (nodeTag(plan))
+	{
+		case T_Result:
+			walk_exprs(((Result *) plan)->resconstantqual, c);
+			break;
+		case T_ProjectSet:
+		case T_ModifyTable:
+		case T_RecursiveUnion:
+		case T_SeqScan:
+		case T_NamedTuplestoreScan:
+		case T_WorkTableScan:
+		case T_Material:
+		case T_Sort:
+		case T_IncrementalSort:
+		case T_Group:
+		case T_Unique:
+		case T_Gather:
+		case T_GatherMerge:
+		case T_SetOp:
+		case T_LockRows:
+			break;
+		case T_Append:
+			walk_plans(((Append *) plan)->appendplans, c);
+#if PG_VERSION_NUM < 180000
+			walk_pruning(((Append *) plan)->part_prune_info, c);
+#endif
+			break;
+		case T_MergeAppend:
+			walk_plans(((MergeAppend *) plan)->mergeplans, c);
+#if PG_VERSION_NUM < 180000
+			walk_pruning(((MergeAppend *) plan)->part_prune_info, c);
+#endif
+			break;
+		case T_BitmapAnd:
+			walk_plans(((BitmapAnd *) plan)->bitmapplans, c);
+			break;
+		case T_BitmapOr:
+			walk_plans(((BitmapOr *) plan)->bitmapplans, c);
+			break;
+		case T_SampleScan:
+			walk_exprs(((SampleScan *) plan)->tablesample, c);
+			break;
+		case T_IndexScan:
+			walk_exprs(((IndexScan *) plan)->indexqual, c);
+			walk_exprs(((IndexScan *) plan)->indexqualorig, c);
+			walk_exprs(((IndexScan *) plan)->indexorderby, c);
+			walk_exprs(((IndexScan *) plan)->indexorderbyorig, c);
+			break;
+		case T_IndexOnlyScan:
+			walk_exprs(((IndexOnlyScan *) plan)->indexqual, c);
+			walk_exprs(((IndexOnlyScan *) plan)->recheckqual, c);
+			walk_exprs(((IndexOnlyScan *) plan)->indexorderby, c);
+			walk_exprs(((IndexOnlyScan *) plan)->indextlist, c);
+			break;
+		case T_BitmapIndexScan:
+			walk_exprs(((BitmapIndexScan *) plan)->indexqual, c);
+			walk_exprs(((BitmapIndexScan *) plan)->indexqualorig, c);
+			break;
+		case T_BitmapHeapScan:
+			walk_exprs(((BitmapHeapScan *) plan)->bitmapqualorig, c);
+			break;
+		case T_TidScan:
+			walk_exprs(((TidScan *) plan)->tidquals, c);
+			break;
+		case T_TidRangeScan:
+			walk_exprs(((TidRangeScan *) plan)->tidrangequals, c);
+			break;
+		case T_SubqueryScan:
+			walk_plan(((SubqueryScan *) plan)->subplan, c);
+			break;
+		case T_FunctionScan:
+			c->function_scan = true;
+			walk_exprs(((FunctionScan *) plan)->functions, c);
+			break;
+		case T_ValuesScan:
+			walk_exprs(((ValuesScan *) plan)->values_lists, c);
+			break;
+		case T_TableFuncScan:
+			walk_exprs(((TableFuncScan *) plan)->tablefunc, c);
+			break;
+		case T_CteScan:
+			c->cte = true;
+			break;
+		case T_ForeignScan:
+			walk_exprs(((ForeignScan *) plan)->fdw_exprs, c);
+			walk_exprs(((ForeignScan *) plan)->fdw_scan_tlist, c);
+			walk_exprs(((ForeignScan *) plan)->fdw_recheck_quals, c);
+			break;
+		case T_CustomScan:
+			c->custom = true;
+			walk_exprs(((CustomScan *) plan)->custom_exprs, c);
+			walk_exprs(((CustomScan *) plan)->custom_scan_tlist, c);
+			walk_plans(((CustomScan *) plan)->custom_plans, c);
+			break;
+		case T_NestLoop:
+			{
+				ListCell   *lc;
+
+				walk_exprs(((Join *) plan)->joinqual, c);
+				foreach(lc, ((NestLoop *) plan)->nestParams)
+					walk_exprs(((NestLoopParam *) lfirst(lc))->paramval, c);
+			}
+			break;
+		case T_MergeJoin:
+			walk_exprs(((Join *) plan)->joinqual, c);
+			walk_exprs(((MergeJoin *) plan)->mergeclauses, c);
+			break;
+		case T_HashJoin:
+			walk_exprs(((Join *) plan)->joinqual, c);
+			walk_exprs(((HashJoin *) plan)->hashclauses, c);
+			walk_exprs(((HashJoin *) plan)->hashkeys, c);
+			break;
+		case T_Memoize:
+			walk_exprs(((Memoize *) plan)->param_exprs, c);
+			break;
+		case T_Agg:
+			walk_plans(((Agg *) plan)->chain, c);
+			break;
+		case T_WindowAgg:
+			walk_exprs(((WindowAgg *) plan)->startOffset, c);
+			walk_exprs(((WindowAgg *) plan)->endOffset, c);
+#if PG_VERSION_NUM >= 150000
+			walk_exprs(((WindowAgg *) plan)->runCondition, c);
+			walk_exprs(((WindowAgg *) plan)->runConditionOrig, c);
+#endif
+			break;
+		case T_Hash:
+			walk_exprs(((Hash *) plan)->hashkeys, c);
+			break;
+		case T_Limit:
+			walk_exprs(((Limit *) plan)->limitOffset, c);
+			walk_exprs(((Limit *) plan)->limitCount, c);
+			break;
+		default:
+			if (c->unknown == T_Invalid)
+				c->unknown = nodeTag(plan);
+			return;
+	}
+	walk_plan(plan->lefttree, c);
+	walk_plan(plan->righttree, c);
+}
+
+/* The whole statement: its plan, and every subplan, InitPlans and CTEs' plans among them. */
+static void
+plan_calls(PlannedStmt *stmt, PlanCalls *c)
+{
+	memset(c, 0, sizeof(PlanCalls));
+	c->unknown = T_Invalid;
+	walk_plan(stmt->planTree, c);
+	walk_plans(stmt->subplans, c);
+#if PG_VERSION_NUM >= 180000
+	{
+		ListCell   *lc;
+
+		foreach(lc, stmt->partPruneInfos)
+			walk_pruning(lfirst(lc), c);
+	}
+#endif
+}
+
+static void
+free_plan_calls(PlanCalls *c)
+{
+	list_free(c->funcs);
+	list_free(c->opfuncs);
+	list_free(c->aggs);
+	list_free(c->wins);
+}
+
+/* Whether any of these functions is the database's own, or volatile. */
+static bool
+any_unsafe_function(List *fns)
+{
+	ListCell   *lc;
+
+	foreach(lc, fns)
+	{
+		Oid			fn = lfirst_oid(lc);
 
 		if (fn >= FirstNormalObjectId || (OidIsValid(fn) && func_volatile(fn) == PROVOLATILE_VOLATILE))
 			return true;
@@ -846,49 +1143,106 @@ names_unsafe_function(const char *text, const char *field)
 	return false;
 }
 
+/* The first of these functions whose value changes with no write, or that reads what the executor does not, as the reason; NULL for none. */
+static char *
+unobserved_call(List *fns)
+{
+	ListCell   *lc;
+
+	foreach(lc, fns)
+	{
+		Oid			fn = lfirst_oid(lc);
+
+		if (list_member_oid(clock_oids, fn))
+			return psprintf("The query calls %s(), whose value changes with no write, so no commit can say when its result changes", get_func_name(fn));
+		if (reads_unobserved(fn))
+			return psprintf("The query calls %s(), which reads what the executor does not, so no commit can say when its result changes", get_func_name(fn));
+	}
+	return NULL;
+}
+
+#ifdef KYBER_CHECK_PLAN_WALK
+#include "tcop/tcopprot.h"
+
 /*
- * Why a plan reads something no write changes, or NULL. The plan's text is searched, so an
- * expression anywhere in it counts, a SQL function's inlined body included.
+ * A build for tests holds the walk against the plan's text, which names every function and node the walk is to find: a function or a node the text names and the walk did not is a gap in the walk, logged as a warning for the tests to find.
+ */
+static void
+check_plan_walk(PlannedStmt *stmt, PlanCalls *c)
+{
+	static const struct
+	{
+		const char *field;
+		int			list;
+	}			fields[] = {{":funcid ", 0}, {":opfuncid ", 1}, {":aggfnoid ", 2}, {":winfnoid ", 3}};
+	static const struct
+	{
+		const char *tag;
+		int			flag;
+	}			tags[] = {{"{COERCETODOMAIN", 0}, {"{PARTITIONPRUNEINFO", 1}, {"{CTESCAN", 2}, {"{FUNCTIONSCAN", 3}, {"{CUSTOMSCAN", 4}};
+	char	   *text;
+	int			i;
+
+	if (stmt->commandType != CMD_SELECT || stmt->hasModifyingCTE || c->unknown != T_Invalid)
+		return;
+	text = nodeToString(stmt);
+	for (i = 0; i < lengthof(fields); i++)
+	{
+		List	   *found = fields[i].list == 0 ? c->funcs : fields[i].list == 1 ? c->opfuncs : fields[i].list == 2 ? c->aggs : c->wins;
+		const char *p;
+
+		for (p = strstr(text, fields[i].field); p; p = strstr(p + 1, fields[i].field))
+		{
+			Oid			fn = (Oid) strtoul(p + strlen(fields[i].field), NULL, 10);
+
+			if (OidIsValid(fn) && !list_member_oid(found, fn))
+				elog(WARNING, "kyber: the plan walk missed %s%u in: %s", fields[i].field, fn, debug_query_string ? debug_query_string : "");
+		}
+	}
+	for (i = 0; i < lengthof(tags); i++)
+	{
+		bool		walked = tags[i].flag == 0 ? c->domain : tags[i].flag == 1 ? c->pruning : tags[i].flag == 2 ? c->cte : tags[i].flag == 3 ? c->function_scan : c->custom;
+
+		if ((strstr(text, tags[i].tag) != NULL) != walked)
+			elog(WARNING, "kyber: the plan walk and the text disagree on %s in: %s", tags[i].tag, debug_query_string ? debug_query_string : "");
+	}
+	{
+		const char *p;
+		bool		clock = false;
+
+		for (p = strstr(text, "{SQLVALUEFUNCTION :op "); p; p = strstr(p + 1, "{SQLVALUEFUNCTION :op "))
+			if (atoi(p + strlen("{SQLVALUEFUNCTION :op ")) <= SVFOP_LOCALTIMESTAMP_N)
+				clock = true;
+		if (clock != c->clock)
+			elog(WARNING, "kyber: the plan walk and the text disagree on the clock in: %s", debug_query_string ? debug_query_string : "");
+	}
+	pfree(text);
+}
+#endif
+
+/*
+ * Why a plan reads something no write changes, or NULL. Every expression of the plan counts, a SQL function's inlined body included.
  */
 static char *
 plan_refusal(PlannedStmt *stmt, bool *cannot_share)
 {
-	char	   *text;
-	char	   *p;
-	char	   *why = NULL;
+	PlanCalls	c;
+	char	   *why;
 
 	if (!clock_oids_ready)
 		load_clock_oids();
-	text = nodeToString(stmt);
-	*cannot_share = names_unsafe_function(text, ":funcid ") ||
-		names_unsafe_function(text, ":opfuncid ") ||
-		names_unsafe_function(text, ":aggfnoid ") ||
-		names_unsafe_function(text, ":winfnoid ") ||
-		strstr(text, "{COERCETODOMAIN") != NULL ||
-		strstr(text, "{PARTITIONPRUNEINFO") != NULL ||
-		strstr(text, "{CTESCAN") != NULL ||
-		strstr(text, "{FUNCTIONSCAN") != NULL ||
-		strstr(text, "{CUSTOMSCAN") != NULL;
-	/* One pass over the text: each function the plan calls, looked up among the clock's. */
-	for (p = strstr(text, ":funcid "); p && !why; p = strstr(p + 1, ":funcid "))
-	{
-		Oid			fn = (Oid) strtoul(p + strlen(":funcid "), NULL, 10);
-
-		if (list_member_oid(clock_oids, fn))
-			why = psprintf("The query calls %s(), whose value changes with no write, so no commit can say when its result changes",
-						   get_func_name(fn));
-		else if (reads_unobserved(fn))
-			why = psprintf("The query calls %s(), which reads what the executor does not, so no commit can say when its result changes",
-						   get_func_name(fn));
-	}
-	for (p = strstr(text, "{SQLVALUEFUNCTION :op "); p && !why; p = strstr(p + 1, "{SQLVALUEFUNCTION :op "))
-	{
-		int			op = atoi(p + strlen("{SQLVALUEFUNCTION :op "));
-
-		if (op <= SVFOP_LOCALTIMESTAMP_N)
-			why = pstrdup("The query reads the clock (CURRENT_DATE, CURRENT_TIMESTAMP, LOCALTIME), which changes with no write");
-	}
-	pfree(text);
+	plan_calls(stmt, &c);
+#ifdef KYBER_CHECK_PLAN_WALK
+	check_plan_walk(stmt, &c);
+#endif
+	*cannot_share = c.unknown != T_Invalid || any_unsafe_function(c.funcs) || any_unsafe_function(c.opfuncs) || any_unsafe_function(c.aggs) || any_unsafe_function(c.wins) ||
+		c.domain || c.pruning || c.cte || c.function_scan || c.custom;
+	why = unobserved_call(c.funcs);
+	if (why == NULL && c.clock)
+		why = pstrdup("The query reads the clock (CURRENT_DATE, CURRENT_TIMESTAMP, LOCALTIME), which changes with no write");
+	if (why == NULL && c.unknown != T_Invalid)
+		why = psprintf("The query's plan has a node kyber does not know (%d), so it cannot say what the query reads", (int) c.unknown);
+	free_plan_calls(&c);
 	return why;
 }
 
@@ -968,13 +1322,12 @@ static List *slot_oids = NIL;
 static bool slot_oids_ready = false;
 
 /*
- * What a plan calls that a rerun must not, whichever role asks, or NULL. pg_logical_emit_message() is open to any role and writes WAL in a read-only run: its message is non-transactional, so no rollback takes it back. A function that works on replication slots takes one, and the worker holds one: most assert first that a process holds none, some before they look at who is calling, so on a build with assertions any role's call would end every session, and on any build a role with REPLICATION would take the worker's own. The plan's text is searched, since a plan is made rarely, and an inlined SQL function's body is in it by then. An operator's function counts as a call; one reached only through an aggregate's support functions does not, and the worker's check of its slot after each run ends that.
+ * What a plan calls that a rerun must not, whichever role asks, or NULL. pg_logical_emit_message() is open to any role and writes WAL in a read-only run: its message is non-transactional, so no rollback takes it back. A function that works on replication slots takes one, and the worker holds one: most assert first that a process holds none, some before they look at who is calling, so on a build with assertions any role's call would end every session, and on any build a role with REPLICATION would take the worker's own. Every expression of the plan counts, an inlined SQL function's body among them, and an operator's function; one reached only through an aggregate's support functions does not, and the worker's check of its slot after each run ends that.
  */
 const char *
 kyber_plan_refused_call(PlannedStmt *stmt, bool *emits_message)
 {
-	static const char *const keys[] = {":funcid ", ":opfuncid "};
-	char	   *text;
+	PlanCalls	c;
 	const char *name = NULL;
 	int			k;
 
@@ -1005,14 +1358,14 @@ kyber_plan_refused_call(PlannedStmt *stmt, bool *emits_message)
 		MemoryContextSwitchTo(old);
 		slot_oids_ready = true;
 	}
-	text = nodeToString(stmt);
-	for (k = 0; k < lengthof(keys); k++)
+	plan_calls(stmt, &c);
+	for (k = 0; k < 2; k++)
 	{
-		const char *p;
+		ListCell   *lc;
 
-		for (p = strstr(text, keys[k]); p; p = strstr(p + 1, keys[k]))
+		foreach(lc, k == 0 ? c.funcs : c.opfuncs)
 		{
-			Oid			fn = (Oid) strtoul(p + strlen(keys[k]), NULL, 10);
+			Oid			fn = lfirst_oid(lc);
 
 			if (fn == 3577 || fn == 3578)	/* its text and bytea forms, whose names in fmgroids.h differ by version */
 				*emits_message = true;
@@ -1020,7 +1373,7 @@ kyber_plan_refused_call(PlannedStmt *stmt, bool *emits_message)
 				name = get_func_name(fn);
 		}
 	}
-	pfree(text);
+	free_plan_calls(&c);
 	return name;
 }
 

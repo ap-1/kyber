@@ -384,6 +384,31 @@ describe("a rerun's limits", { skip: server }, () => {
     await other.close();
   });
 
+  test("a constant of 128 MB costs a rerun what reading it does, and kyber.rerun_timeout still ends a run on time", { timeout: 120_000 }, async () => {
+    // A literal the planner folds into the plan, as it folds a parameter into a custom plan: only the plan holds it.
+    const big = "repeat('x', 134217728)";
+    await admin.query(`alter database ${name} set kyber.max_worker_memory = 0`);
+    await admin.query(`alter database ${name} set kyber.max_result_bytes = 0`);
+    try {
+      await limits({ "kyber.rerun_timeout": "5000" });
+      const cheap = await first(`select id, length(${big} || v::text) as n from a where id = 1`);
+      assert.deepEqual(cheap.rows, [["1", "134217729"]], JSON.stringify(cheap).slice(0, 200));
+      await limits({ "kyber.rerun_timeout": "1000" });
+      assert.ok((await first("select id from a where id = 2")).rows);
+      const { worker } = await state();
+      const started = Date.now();
+      // Each row's work reads the constant again, past the limit, where the executor checks for interrupts.
+      const long = await first(`select count(*) from generate_series(1, 100000) g where length(${big} || g::text) > 0`);
+      assert.match(long.error ?? "", /kyber\.rerun_timeout/, JSON.stringify(long).slice(0, 200));
+      assert.ok(Date.now() - started < 10_000, `the timeout of 1 s ended it after ${Date.now() - started} ms`);
+      assert.equal((await state()).worker, worker, "the worker goes on");
+    } finally {
+      await admin.query(`alter database ${name} reset kyber.max_worker_memory`);
+      await admin.query(`alter database ${name} reset kyber.max_result_bytes`);
+      await limits({ "kyber.rerun_timeout": "0" });
+    }
+  });
+
   test("a cheap query does not wait behind every dirty expensive one, and they still run", async () => {
     await limits({ "kyber.rerun_max_share": "100" });
     const cheap = await new Live().subscribe("select id, v from a where id = 10");
