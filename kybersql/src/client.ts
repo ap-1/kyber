@@ -156,13 +156,23 @@ export function as(names: readonly string[], values: readonly string[]): As {
 /**
  * Sends `q` behind the identity's role and settings, in one batch: outside a transaction one implicit
  * transaction, whose end ends them, so they reach this statement and nothing else on the connection.
- * A role refused fails the statement with the refusal, and it does not run.
+ * A role refused fails the statement with the refusal, and it does not run. The batch ends by
+ * putting back what the statement may have set for the session (a `SET`, a `SET ROLE`, a
+ * `set_config(…, false)`, in a function's body too), which would otherwise outlive it on a pooled
+ * connection: committed with it, and rolled back with it where it fails.
  */
 function behind(h: PgHandle, as: As, q: PgQuery): void {
   const set = h.unsafe(as.text, as.params.map((p) => h.typed(p, UNKNOWN)), NAMED).values().parsers(asText);
   // The batch rejects as its queries do, each with its own error.
-  h.batch([set, q]).catch(() => {});
+  h.batch([set, q, ...SESSION_RESET.map((text) => h.unsafe(text, [], NAMED).values().parsers(asText))]).catch(() => {});
 }
+
+/**
+ * What puts a session back as it started: RESET ALL takes every setting back to its value at the
+ * connection's start, its startup options and kybersql's DateStyle among them, and a custom name to
+ * empty; it leaves the role, which RESET SESSION AUTHORIZATION takes back, the session's role too.
+ */
+export const SESSION_RESET = ["reset all", "reset session authorization"];
 
 /** Where a named statement runs, which says whether it can run again, and the texts its client no longer names. */
 export interface Naming {

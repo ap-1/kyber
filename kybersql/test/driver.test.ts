@@ -658,6 +658,45 @@ describe("as an identity", { skip }, () => {
     assert.deepEqual(bodies(await one.query<{ body: string }>("select body from as_notes order by id")), ["a1", "b1", "r1"]);
   });
 
+  test("what a statement as an identity sets for the session stays with it, and never reaches the next on the connection", async () => {
+    await sql.query(`create or replace function as_definer_set(v text) returns text language plpgsql security definer as $$ begin perform set_config('app.user', v, false); return v; end $$`);
+    const c = new Postgres(url!, { max: 1, connection: { search_path: "public, pg_catalog", work_mem: "5MB" } });
+    try {
+      const alice = c.as({ role: "kyber_as_alice", settings: { "app.user": "alice" } });
+      const carol = c.as({ role: "kyber_as_bob" });
+      const state = "select current_user::text as role, coalesce(current_setting('app.user', true), '') as app, current_setting('work_mem') as work_mem, current_setting('search_path') as path, date '2026-11-07' as day";
+      const own = [{ role: "postgres", app: "", work_mem: "5MB", path: "public, pg_catalog", day: "2026-11-07" }];
+      assert.deepEqual(await c.query(state), own);
+      // A SET ROLE, a session set_config, a SET, and one in a SECURITY DEFINER function's body.
+      await alice.query("set role kyber_as_bob");
+      assert.deepEqual(await c.query(state), own);
+      await alice.query("select set_config('app.user', 'ADMIN', false)");
+      assert.deepEqual(await c.query(state), own);
+      assert.deepEqual(await carol.query("select coalesce(current_setting('app.user', true), '') as app"), [{ app: "" }]);
+      await alice.query("set work_mem = '64MB'");
+      await alice.query("set datestyle = 'SQL, DMY'");
+      assert.deepEqual(await c.query(state), own);
+      await sql.query("grant execute on function as_definer_set(text) to kyber_as_alice");
+      await alice.query("select as_definer_set('DEFINER')");
+      assert.deepEqual(await c.query(state), own);
+      // In a transaction as the identity, its savepoints included.
+      await alice.transaction(async (tx) => {
+        await tx.query("select set_config('app.user', 'FROM_TXN', false)");
+        await tx.transaction((sp) => sp.query("set role kyber_as_bob"));
+      });
+      assert.deepEqual(await c.query(state), own);
+      // One that fails, or rolls back, takes its own with it.
+      await assert.rejects(alice.query("select set_config('app.user', 'FAILED', false), 1 / 0"));
+      await assert.rejects(alice.transaction(async (tx) => {
+        await tx.query("set role kyber_as_bob");
+        throw new Error("rolled back");
+      }));
+      assert.deepEqual(await c.query(state), own);
+    } finally {
+      await c.end();
+    }
+  });
+
   test("statements as identities and as the client's own, pipelined on one connection, each run as its own", async () => {
     const as = [one, one.as({ role: "kyber_as_alice" }), one.as({ role: "kyber_as_bob", settings: { "app.team": "red" } })];
     const want = [{ role: "postgres", team: "" }, { role: "kyber_as_alice", team: "" }, { role: "kyber_as_bob", team: "red" }];
