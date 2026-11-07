@@ -6679,7 +6679,24 @@ kept_bytes(void)
 }
 
 /*
- * Postgres keeps some of what a rerun makes for the life of the process, whatever the live query: every time zone a subscriber's TimeZone names, every custom setting's name, every compiled function that is dropped, every anonymous row type. The budget counts it, as it must, and nothing gives it back, so a worker past its budget by what no live query holds would refuse every new one until it restarted, and nothing restarts it while it has subscriptions. So it ends, as a pooler retires an old connection, between batches and once its clients have read what it queued: the budget full, more than half of it held outside the live queries, and at most once in RECYCLE_EVERY_MS for the database. Its clients see the new epoch and subscribe again, as after any restart, each result delivered whole.
+ * What the worker holds that is neither its own (its queries, their read sets and indexes, decoding) nor its queries' kept plans and changes: Postgres's caches. *plans says what the plans hold.
+ */
+static Size
+outside_bytes(Size *plans)
+{
+	Size		all = MemoryContextMemAllocated(TopMemoryContext, true);
+	Size		mine = MemoryContextMemAllocated(worker_cxt, true) + kyber_change_bytes();
+
+	*plans = kept_bytes();
+	mine += *plans;
+	return all > mine ? all - mine : 0;
+}
+
+/* outside_bytes() once the worker first ran a batch. */
+static Size outside_base = 0;
+
+/*
+ * Postgres keeps some of what a rerun makes for the life of the process, whatever the live query: every time zone a subscriber's TimeZone names, every custom setting's name, every compiled function that is dropped, every anonymous row type. The budget counts it, as it must, and nothing gives it back, so a worker past its budget by what no live query holds would refuse every new one until it restarted, and nothing restarts it while it has subscriptions. So it ends, as a pooler retires an old connection, between batches and once its clients have read what it queued: the budget full, more than half of it held outside the live queries and grown by a quarter of it since the worker first ran them, so that what a successor would hold again (catalog caches for the tables they read) is not taken for it, and at most once in RECYCLE_EVERY_MS for the database. Its clients see the new epoch and subscribe again, as after any restart, each result delivered whole.
  */
 static void
 recycle_if_due(void)
@@ -6691,7 +6708,13 @@ recycle_if_due(void)
 	TimestampTz last;
 	TimestampTz until;
 
-	if (limit == 0 || budget_used() < limit)
+	if (limit == 0)
+		return;
+	/* What a worker holds outside its queries once it has run some, which a successor would hold too: catalog caches for the tables they read. */
+	if (outside_base == 0 && batch_number > 0)
+		outside_base = Max(outside_bytes(&plans), 1);
+	/* A worker that has run nothing holds nothing a successor would not. */
+	if (outside_base == 0 || budget_used() < limit)
 		return;
 	SpinLockAcquire(&shared->mutex);
 	last = my_db->recycled_at;
@@ -6699,9 +6722,8 @@ recycle_if_due(void)
 	if (last != 0 && !TimestampDifferenceExceeds(last, now, RECYCLE_EVERY_MS))
 		return;
 	budget_walk();
-	plans = kept_bytes();
-	outside = rest > plans ? rest - plans : 0;
-	if (budget_used() < limit || outside <= limit / 2)
+	outside = outside_bytes(&plans);
+	if (budget_used() < limit || outside <= limit / 2 || outside < outside_base + limit / 4)
 		return;
 	ereport(WARNING,
 			(errmsg("kyber's worker ends to give back memory Postgres keeps for a process's life: %zu kB of the %d kB kyber.max_worker_memory allows is held outside its live queries, which hold %zu kB", outside / 1024, kyber_max_worker_memory, (held + plans) / 1024),
