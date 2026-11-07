@@ -207,6 +207,14 @@ typedef struct SubFloor
 #define KYBER_FAMILY_MAX_QUERIES 256
 /* The statements one database keeps off the delta path after a probation failure. */
 #define KYBER_OFF_PATH 256
+/* The most entries of its rounds one turn of the scrub looks at; a build for tests looks at four, so that a test can fill that many. */
+#ifndef KYBER_SCRUB_LOOK
+#ifdef KYBER_FAULTS
+#define KYBER_SCRUB_LOOK 4
+#else
+#define KYBER_SCRUB_LOOK (4 * KYBER_FAMILY_MAX_QUERIES)
+#endif
+#endif
 #define KYBER_FAMILY_MAX_MS 5
 #define KYBER_FAMILY_MAX_BYTES (4 * 1024 * 1024)
 #define EXPENSIVE_WAIT_MS 1000
@@ -5802,11 +5810,11 @@ static TimestampTz scrub_last = 0;
 static bool scrubbing = false;
 static uint64 scrubs = 0;
 
-/* A query the scrub may take now. */
+/* A query the scrub may take now, whatever plan it is on. */
 static bool
-scrubbable(LiveQuery *q, KeptPlan *k)
+scrubbable(LiveQuery *q)
 {
-	return !q->dead && !q->dirty && !q->delta->suspect && q->last_ms < KYBER_BATCH_MAX_MS && (k == NULL || q->kept == k);
+	return !q->dead && !q->dirty && !q->delta->suspect && q->last_ms < KYBER_BATCH_MAX_MS;
 }
 
 static void
@@ -5848,22 +5856,31 @@ scrub_due(void)
 	{
 		DeltaQuery *d = dlist_container(DeltaQuery, check_node, iter.cur);
 
-		if (!scrubbable(d->query, k))
+		if (!scrubbable(d->query) || (k != NULL && d->query->kept != k))
 			continue;
 		k = d->query->kept;
 		scrub_take(d->query);
 		if (++n == KYBER_FAMILY_MAX_QUERIES || k == NULL)
 			break;
 	}
-	/* The rounds, checked longest ago first: a query checked within the period is not due, nor is any after it. */
+	/*
+	 * The rounds, checked longest ago first: a query checked within the period is not due, nor is any after it. One the scrub cannot take (slow, suspect, or about to take its own turn) has had its round, and goes to the back as if checked, so that queries it will not take never stand between the scrub and those it would.
+	 */
 	if (n == 0)
 		dlist_foreach_modify(iter, &scrub_rounds)
 		{
 			DeltaQuery *d = dlist_container(DeltaQuery, rounds_node, iter.cur);
 
-			if (d->checked > TimestampTzPlusMilliseconds(now, -(int64) kyber_delta_check_seconds * 1000) || ++looked > 4 * KYBER_FAMILY_MAX_QUERIES)
+			if (d->checked > TimestampTzPlusMilliseconds(now, -(int64) kyber_delta_check_seconds * 1000) || ++looked > KYBER_SCRUB_LOOK)
 				break;
-			if (!scrubbable(d->query, k))
+			if (!scrubbable(d->query))
+			{
+				d->checked = now;
+				dlist_delete(&d->rounds_node);
+				dlist_push_tail(&scrub_rounds, &d->rounds_node);
+				continue;
+			}
+			if (k != NULL && d->query->kept != k)
 				continue;
 			k = d->query->kept;
 			scrub_take(d->query);
