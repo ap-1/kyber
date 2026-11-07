@@ -125,6 +125,14 @@ describe("the delta path's hazards", { skip }, () => {
       true,
     ));
 
+  test("an order that ties once a change comes: the change runs, and the plan says which row is first", () =>
+    scenario(
+      ["create table i12 (id int primary key, owner int, n int)", "create index on i12 (owner)", "insert into i12 select g, 1, g * 10 from generate_series(1, 10) g", "analyze i12"],
+      "select id, n from i12 where owner = 1 order by n",
+      ["update i12 set n = 35 where id = 1", "update i12 set n = 50 where id = 2", "update i12 set n = 50 where id = 9", "insert into i12 values (11, 1, 70)", "update i12 set n = 1000 where id = 5"],
+      true,
+    ));
+
   test("one row by a unique column, with no order: it runs", () =>
     scenario(
       ["create table i8 (id int primary key, email text unique, v text)", "insert into i8 select g, 'e' || g, 'v' from generate_series(1, 30) g", "analyze i8"],
