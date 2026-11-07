@@ -326,7 +326,8 @@ describe("kyber.max_worker_memory", { skip }, () => {
   });
 
   test("the limit counts what is held, which is not the rows' text", async () => {
-    await heldBelow(limit / 2);
+    // Room for what this holds, under 2 MB, with the worker's own caches and what the last test left in its contexts.
+    await heldBelow(limit - 2.5 * 1024 * 1024);
     const before = (await server()).memory;
     // Ten results of 4 MB of text, 40 MB in all, on a worker with a limit of 6 MB.
     // OFFSET keeps them off the delta path, whose results hold each row's key and sort values too: these hold a hash a row and nothing else.

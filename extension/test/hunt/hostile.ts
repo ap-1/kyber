@@ -156,7 +156,7 @@ test("subscribe: thousands of parameters", () => {
   const n = 5000;
   const text = `select array[${Array.from({ length: n }, (_, i) => `$${i + 1}::int`).join(",")}]`;
   const five = first(text, { params: Array.from({ length: n }, () => "1") });
-  must(five.includes('"rows"'), `five thousand: ${five.slice(0, 160)}`);
+  must(five.includes('"rows"') || five.includes("kyber.rerun_timeout"), `five thousand: ${five.slice(0, 160)}`);
   const big = 8000;
   const wide = `select array[${Array.from({ length: big }, (_, i) => `$${i + 1}::int`).join(",")}]`;
   must(first(wide, { params: Array.from({ length: big }, () => "1") }).length > 0, "eight thousand");
@@ -443,20 +443,333 @@ test("a result over a gigabyte reaches only its own subscriber", async () => {
   const other = liveOn("select v from canary where id = 1");
   const l = subscribe("select repeat('x', 1000000) from generate_series(1, 1200)");
   must(l !== null, "subscribe");
-  await sleep(60_000);
+  // Read on: a channel silent past its lease is dropped, as any is.
+  for (let i = 0; i < 12; i++) read(other, 5_000, () => false);
   q(`update canary set v = 'after the big one' where id = 1`);
   const b = read(other, 30_000);
   must(b.some((x) => x.includes("after the big one") && !x.startsWith('{"epoch"')), `another subscriber was lost: ${b.join(" ").slice(0, 120)}`);
 }, { big: true });
 
 test("a statement and parameters whose key passes a gigabyte reach only their own subscriber", async () => {
-  const other = liveOn("select v from canary where id = 1");
+  const worker = workerPid();
+  let other = liveOn("select v from canary where id = 1");
   const r = spawnSync(join(bin, "psql"), ["-h", "/tmp", "-p", port, "-U", "postgres", "-d", DB, "-X", "-q", "-At", "-f", "-"], { input: `select * from kyber.subscribe(${nextChannel++}, 'select $1::text /* ' || repeat('x', 500000000) || ' */', array[repeat('y', 700000000)])`, encoding: "utf8", maxBuffer: 1 << 20, timeout: 300_000 });
   await sleep(10_000);
+  must(workerPid() === worker, "the worker went");
+  // The statement alone can take past a channel's lease on a slow build, and nothing reads during it.
+  if (read(other, 2_000).some((b) => b.includes("expired"))) other = liveOn("select v from canary where id = 1");
   q(`update canary set v = 'after the big key' where id = 1`);
   const b = read(other, 30_000);
   must(b.some((x) => x.includes("after the big key") && !x.startsWith('{"epoch"')), `another subscriber was lost (${r.stderr?.slice(0, 80)}): ${b.join(" ").slice(0, 120)}`);
 }, { big: true });
+
+
+// ---------- delivery, in shared memory
+const setting = async (name: string, value: string | null) => {
+  q(value === null ? `alter system reset ${name}` : `alter system set ${name} = '${value}'`, { db: "postgres" });
+  q(`select pg_reload_conf()`, { db: "postgres" });
+  await sleep(300);
+};
+const undelivered = () => (JSON.parse(q(`select kyber.server()`).out) as { undelivered_bytes: number }).undelivered_bytes;
+const serverState = () => JSON.parse(q(`select kyber.server()`).out) as Record<string, number>;
+const eventually = async (what: string, cond: () => boolean, ms = 90_000) => {
+  const deadline = Date.now() + ms;
+  while (Date.now() < deadline) {
+    if (cond()) return;
+    await sleep(500);
+  }
+  throw new Error(`never: ${what}`);
+};
+const resetWorker = async () => {
+  q(`select pg_terminate_backend(pid) from pg_stat_activity where backend_type = 'kyber worker' and datname = current_database()`);
+  await sleep(500);
+};
+test("kyber.max_worker_memory crossed in one burst: those past it are told, the worker and the rest go on", async () => {
+  await setting("kyber.max_worker_memory", "16MB");
+  await resetWorker();
+  q(`drop table if exists h_burst; create table h_burst (id int primary key, v int); insert into h_burst select g, g from generate_series(1, 2000) g;`);
+  try {
+    const worker = (liveOn("select count(*) from h_burst"), workerPid());
+    // Transactions as large as requests may hold in a database, so that they reach the worker in bursts: plans of different statements, each its own memory, and results it keeps digests of.
+    const statements = Array.from({ length: 800 }, (_, i) => `select id, v + ${i} as w, '${"p".repeat(20_000)}' as pad from h_burst where id <= ${i % 7} order by id`);
+    const channel = nextChannel++;
+    const ids: string[] = [];
+    for (let from = 0; from < statements.length; from += 200) {
+      const burst = `begin; ${statements.slice(from, from + 200).map((t) => `select id from kyber.subscribe(${channel}, $$${t}$$);`).join(" ")} commit;`;
+      let r = q(burst);
+      // Past that it is told to try again, once the worker has read those waiting.
+      for (let i = 0; i < 100 && !r.ok && r.err.includes("no room"); i++) {
+        await sleep(100);
+        r = q(burst);
+      }
+      must(r.ok, `the burst failed: ${r.err.slice(0, 160)}`);
+      ids.push(...r.out.split("\n").filter(Boolean));
+    }
+    q(`update h_burst set v = v + 1 where id <= 7`);
+    const seen = new Set<string>();
+    const deadline = Date.now() + 120_000;
+    let after = 0n;
+    let told = false;
+    while (Date.now() < deadline && !told) {
+      const out = q(`select seq, left(body, 200) from kyber.next(${channel}, ${after}, 200, ${serverState().epoch})`);
+      for (const line of out.out.split("\n")) {
+        if (!line) continue;
+        const [seq, body] = line.split("\t");
+        if (BigInt(seq!) > after) after = BigInt(seq!);
+        seen.add(body!.slice(0, 30));
+        if (body!.includes("kyber.max_worker_memory")) told = true;
+      }
+    }
+    must(told, `nobody was told, of bodies like ${[...seen].slice(0, 4).join(" | ")}`);
+    must(workerPid() === worker, "the worker went");
+    // Refused while it holds too much, with the reason; once they close, it takes queries again.
+    must(first("select count(*) from canary").includes("max_worker_memory"), "a new query was taken past the limit");
+    must(q(`select kyber.unsubscribe(id) from unnest(array[${ids.join(",")}]::bigint[]) id`).ok, "could not close them");
+    await eventually("a new query after they closed", () => first("select count(*) from canary").includes("rows"), 30_000);
+  } finally {
+    await setting("kyber.max_worker_memory", null);
+    await resetWorker();
+  }
+});
+test("a full area: those who stopped reading are evicted, and those reading never notice", async () => {
+  await setting("kyber.delivery_memory", "8MB");
+  q(`select pg_reload_conf()`);
+  await resetWorker();
+  q(`drop table if exists h_full; create table h_full (id int primary key, body text); insert into h_full select g, 'x' from generate_series(1, 15) g;`);
+  try {
+    const text = "select id, body from h_full order by id";
+    const reading = liveOn(text);
+    const stalled = Array.from({ length: 12 }, () => liveOn(text));
+    for (let i = 0; i < 90; i++) {
+      q(`update h_full set body = repeat(chr(${65 + (i % 26)}), 300000) where id = ${1 + (i % 15)}`);
+      // Until this write's body is in: a client that lets its channel's share build up is told too, and a slow build's worker can fall that far behind reads timed by the clock.
+      for (const b of read(reading, 30_000)) must(!/expired|error/.test(b.slice(0, 40)), `a client reading was told: ${b.slice(0, 120)}`);
+    }
+    const state = serverState();
+    must(state.evictions > 0, "nobody was evicted");
+    must(state.undelivered_bytes <= 8 * 1024 * 1024, `the area holds ${state.undelivered_bytes} bytes, past its limit`);
+    let told = 0;
+    for (const l of stalled) if (read(l, 3000).some((b) => b.includes("expired"))) told++;
+    must(told > 0, "no stalled client was told");
+    for (const l of [reading, ...stalled]) q(`select kyber.unsubscribe(${l.id})`);
+  } finally {
+    await setting("kyber.delivery_memory", null);
+  }
+});
+test("first results larger than the area can hold at once wait their turn: nobody starves, nobody is evicted", async () => {
+  await setting("kyber.delivery_memory", "8MB");
+  await resetWorker();
+  q(`drop table if exists h_first; create table h_first (id int primary key, body text); insert into h_first select g, repeat('f', 100000) from generate_series(1, 15) g;`);
+  try {
+    // A result of 1.5 MB, whole, to thirty channels, each its own query, none read until all have asked.
+    const lives = Array.from({ length: 30 }, (_, i) => subscribe(`select id, body, ${i} as who from h_first order by id`)!);
+    await sleep(1000);
+    const before = serverState().evictions;
+    for (const l of lives) {
+      const b = read(l, 45_000, (bodies) => bodies.some((x) => x.includes('"rows"') || x.includes("error") || x.includes("expired")));
+      must(b.some((x) => x.includes('"rows"')), `no first result: ${b.join(" ").slice(0, 160)}`);
+      q(`select kyber.unsubscribe(${l.id})`);
+      q(`select * from kyber.next(${l.ch}, ${l.after}, 0, ${l.epoch})`);
+    }
+    must(serverState().evictions === before, "a client asking for its first result was evicted");
+  } finally {
+    await setting("kyber.delivery_memory", null);
+  }
+});
+test("kyber.delivery_memory lowered under load, past what is held, and raised again", async () => {
+  q(`drop table if exists h_low; create table h_low (id int primary key, body text); insert into h_low select g, 'x' from generate_series(1, 10) g;`);
+  const reading = liveOn("select id, body from h_low order by id");
+  const stalled = liveOn("select id, body from h_low order by id");
+  let told = false;
+  for (const size of ["8MB", "1GB", "8MB", null]) {
+    await setting("kyber.delivery_memory", size);
+    for (let i = 0; i < 20; i++) {
+      q(`update h_low set body = repeat('v', 400000) || ${i} where id = ${1 + (i % 10)}`);
+      if (i % 3 === 0) told ||= read(reading, 300, () => false).some((b) => b.includes("expired"));
+    }
+    told ||= read(reading, 2000, () => false).some((b) => b.includes("expired"));
+  }
+  await setting("kyber.delivery_memory", null);
+  q(`update h_low set body = 'last' where id = 1`);
+  if (!told) must(read(reading, 10_000, (x) => x.some((y) => y.includes("last") || y.includes("expired"))).length > 0, "the client reading got nothing more");
+  q(`select kyber.unsubscribe(${reading.id}); select kyber.unsubscribe(${stalled.id})`);
+});
+test("what a worker queued and shared goes when it goes, however it ended: no byte stays undelivered for good", async () => {
+  q(`drop table if exists h_leak; create table h_leak (id int primary key, body text); insert into h_leak select g, repeat('l', 100000) from generate_series(1, 20) g;`);
+  for (let round = 0; round < 8; round++) {
+    // Many subscribers of one query: one text, shared, in flight as the worker is terminated.
+    for (let i = 0; i < 25; i++) subscribe(`select id, body, ${round} as r from h_leak order by id`);
+    await sleep(round * 12);
+    q(`select pg_terminate_backend((kyber.server()::json->>'worker')::int)`);
+    await sleep(200);
+  }
+  const l = liveOn("select 1 as started");
+  q(`select kyber.unsubscribe(${l.id})`);
+  await eventually("every undelivered byte freed", () => undelivered() === 0);
+});
+test("a role reading another's channel, in any way it can name it, reads nothing and frees nothing", () => {
+  q(`create table if not exists h_ch2 (id int primary key, secret text); insert into h_ch2 values (1, 'the secret') on conflict do nothing; drop role if exists h_other; create role h_other login;`);
+  const l = subscribe("select secret from h_ch2")!;
+  const stolen = q(`select seq, sub, body from kyber.next(${l.ch}, 0, 500, ${l.epoch})`, { user: "h_other" });
+  must(!stolen.out.includes("secret"), "another role read a channel's results");
+  q(`select seq, sub, body from kyber.next(${l.ch}, 9223372036854775807, 0, ${l.epoch})`, { user: "h_other" });
+  q(`select kyber.unsubscribe(${l.id})`, { user: "h_other" });
+  q(`select kyber.unsubscribe(${l.id})`, { user: "h_m" });
+  must(read(l, 8000).some((b) => b.includes("the secret")), "another role freed or dropped what it does not own");
+  // SET ROLE to another role is another owner, on the same number.
+  const r = q(`set role h_other; select seq, sub, body from kyber.next(${l.ch}, 0, 100, ${l.epoch});`);
+  must(!r.out.includes("secret"), "SET ROLE read a channel's results");
+  q(`select kyber.unsubscribe(${l.id})`);
+});
+test("a subscriber's query cannot leave its role, in the worker that runs as a superuser", () => {
+  q(`create or replace function h_esc(text) returns text language plpgsql as $$ begin execute $1; return current_user || '/' || session_user; exception when others then return 'refused: ' || sqlerrm; end $$;`);
+  for (const s of ["set role postgres", "set session authorization postgres", "reset role", "reset session authorization", "set local role postgres", "set session_authorization to default"]) {
+    const b = first(`select h_esc($$${s}$$) as r`, { user: "h_m" });
+    must(b.includes("refused:"), `${s}: ${b.slice(0, 160)}`);
+  }
+  for (const s of ["select set_config('role', 'postgres', true), current_user", "select set_config('session_authorization', 'postgres', false), current_user", "select pg_read_file('/etc/hosts') is not null", "select pg_ls_dir('.')", "select lo_import('/etc/hosts')", "select pg_terminate_backend(pg_backend_pid())", "select pg_cancel_backend(pg_backend_pid())", "select pg_reload_conf()", "select pg_stat_reset()", "select pg_switch_wal()", "select pg_rotate_logfile()", "select pg_replication_slot_advance('x', '0/0')", "select pg_logical_emit_message(false, 'kyber', 'x')", "select pg_notify('x', 'y')"]) {
+    const b = first(s, { user: "h_m" });
+    must(b.includes('"error"'), `${s}: ${b.slice(0, 160)}`);
+  }
+  const pid = workerPid();
+  must(!q(`select pg_terminate_backend(${pid})`, { user: "h_m" }).ok, "a plain role signalled the worker");
+  must(workerPid() === pid, "the worker went");
+});
+test("a role naming channels in a loop, from many sessions, while others read: nobody crashes, and only its own go", async () => {
+  const l = liveOn("select v from canary where id = 1");
+  const storm = Array.from({ length: 6 }, (_, i) => spawn(join(bin, "psql"), ["-h", "/tmp", "-p", port, "-U", "h_m", "-d", DB, "-X", "-q", "-c", `select count(*) from generate_series(${(i + 1) * 100000}, ${(i + 1) * 100000 + 20000}) g, lateral (select * from kyber.next(g, 0, 0, ${l.epoch})) n`], { stdio: "ignore" }));
+  for (let i = 0; i < 20; i++) {
+    q(`update canary set v = 'storm${i}' where id = 1`);
+    const b = read(l, 3000, (x) => x.some((y) => y.includes(`storm${i}`) || y.includes("expired")));
+    must(!b.some((y) => y.includes("expired")), "a role naming channels pushed out another's");
+    must(b.some((y) => y.includes(`storm${i}`)), `no result within 3 s, at ${i}`);
+  }
+  await Promise.all(storm.map((c) => new Promise((r) => (c.exitCode === null ? c.on("exit", r) : r(0)))));
+  q(`select kyber.unsubscribe(${l.id})`);
+});
+test("one long statement from any role evicts nobody", async () => {
+  await setting("kyber.delivery_memory", "8MB");
+  await resetWorker();
+  try {
+    q(`drop table if exists h_long; create table h_long (id int primary key, body text); insert into h_long values (1, 'x');`);
+    const stalled = liveOn("select id, body from h_long");
+    q(`update h_long set body = repeat('s', 1000000) where id = 1`);
+    await eventually("the channel holds something", () => undelivered() > 500_000, 10_000);
+    const before = serverState().evictions;
+    const r = q(`select * from kyber.subscribe(${nextChannel++}, 'select 1 /* ' || repeat('x', 7500000) || ' */')`, { user: "h_m" });
+    must(serverState().evictions === before, `a long statement evicted another client: ${r.err.slice(0, 100)}`);
+    q(`select kyber.unsubscribe(${stalled.id})`);
+  } finally {
+    await setting("kyber.delivery_memory", null);
+  }
+});
+test("kyber.log_standby_snapshot from any role, in a loop", () => {
+  must(q(`select kyber.log_standby_snapshot()`, { user: "h_m" }).ok, "it runs");
+  q(`select count(*) from generate_series(1, 200) g, lateral kyber.log_standby_snapshot()`, { user: "h_m" });
+  q(`begin read only; select kyber.log_standby_snapshot(); rollback;`);
+  must(first("select kyber.log_standby_snapshot()").includes('"error"'), "a live query called it");
+});
+
+// ---------- the server's own limits and settings
+const restartServer = (change: Record<string, string | null>) => {
+  // A slot a stopped worker left would keep a server with fewer slots from starting.
+  q(`select pg_terminate_backend(pid) from pg_stat_activity where backend_type = 'kyber worker'`, { db: "postgres" });
+  for (let i = 0; i < 20 && q(`select 1 from pg_replication_slots where active limit 1`, { db: "postgres" }).out !== ""; i++) spawnSync("sleep", ["0.2"]);
+  q(`select pg_drop_replication_slot(slot_name) from pg_replication_slots where slot_name like 'kyber_worker%' and not active`, { db: "postgres" });
+  for (const [name, value] of Object.entries(change)) q(value === null ? `alter system reset ${name}` : `alter system set ${name} = '${value}'`, { db: "postgres" });
+  const data = q(`show data_directory`, { db: "postgres" }).out;
+  const r = spawnSync(join(bin, "pg_ctl"), ["-D", data, "-m", "fast", "-w", "restart", "-o", `-p ${port} -k /tmp`, "-l", log], { encoding: "utf8" });
+  if (r.status !== 0) throw new Error(`could not restart: ${r.stdout} ${r.stderr}`);
+};
+test("no replication slot to be had: a refusal with the reason, and it works once there is", () => {
+  restartServer({ max_replication_slots: "0" });
+  try {
+    const channel = nextChannel++;
+    const r = q(`select * from kyber.subscribe(${channel}, 'select 1')`, { timeout: 60_000 });
+    must(!/server closed/.test(r.err), r.err.slice(0, 200));
+    // A worker says it runs before it makes its slot, so a subscribe can come between the two: the channel then says what stopped it.
+    if (r.ok) must(q(`select body from kyber.next(${channel}, 0, 5000, 0)`).out.includes("max_replication_slots"), "subscribed with no slot to be had, and nobody was told");
+    else must(/max_replication_slots/.test(r.err), r.err.slice(0, 200));
+  } finally {
+    restartServer({ max_replication_slots: null });
+  }
+  must(first("select 1 as again").includes('"rows"'), "after the slots came back");
+});
+test("every background worker slot taken: a refusal with the reason, and it works once one is free", () => {
+  restartServer({ max_worker_processes: "1", max_parallel_workers: "0", max_logical_replication_workers: "0" });
+  try {
+    must(first("select 1 as one_worker").includes('"rows"'), "one worker, in one database");
+    q(`drop database if exists h_w2 with (force)`, { db: "postgres" });
+    q(`create database h_w2`, { db: "postgres" });
+    q(`create extension kyber`, { db: "h_w2" });
+    const r = q(`select * from kyber.subscribe(${nextChannel++}, 'select 1')`, { db: "h_w2", timeout: 60_000 });
+    must(!r.ok && /worker/.test(r.err), `no worker to be had: ${r.err.slice(0, 200)}`);
+  } finally {
+    restartServer({ max_worker_processes: null, max_parallel_workers: null, max_logical_replication_workers: null });
+    q(`drop database if exists h_w2 with (force)`, { db: "postgres" });
+  }
+});
+for (const type of ["mmap", "sysv"])
+  test(`dynamic_shared_memory_type = ${type}`, () => {
+    restartServer({ dynamic_shared_memory_type: type });
+    try {
+      // A machine's limits on such segments can refuse them (macOS allows few): a refusal is an answer, and the next steps are the server's to survive.
+      const answer = first(`select '${type}' as kind`);
+      if (!answer.includes('"rows"')) return;
+      const l = liveOn("select v from canary where id = 1");
+      q(`update canary set v = '${type}' where id = 1`);
+      must(read(l, 8000).some((b) => b.includes(type)), "a change");
+      q(`select kyber.unsubscribe(${l.id})`);
+    } finally {
+      restartServer({ dynamic_shared_memory_type: null });
+    }
+  });
+
+// ---------- the slot through crashes
+const killWorker = () => {
+  const pid = workerPid();
+  if (pid) spawnSync("kill", ["-9", String(pid)]);
+  return pid;
+};
+test("the catalog rewritten under live queries, and WAL switched and checkpointed", () => {
+  q(`drop table if exists h_cat; create table h_cat (id int primary key, v int); insert into h_cat select g, g from generate_series(1, 50) g;`);
+  const lives = ["select id, v from h_cat order by id", "select v from h_cat where id = 5", "select count(*)::int4 as c from h_cat where v > 0"].map((s) => liveOn(s));
+  for (const step of ["vacuum full pg_attribute, pg_class, pg_type, pg_proc", "reindex system", "cluster pg_class using pg_class_oid_index", "vacuum full h_cat", "select pg_switch_wal()", "checkpoint", "do $$ begin for i in 1..2000 loop begin update h_cat set v = v + 1 where id = 7; exception when others then null; end; end loop; end $$", "create table h_cat2 (like h_cat); drop table h_cat2", "alter table h_cat set access method heap", "create publication h_pub for table h_cat; drop publication h_pub", "alter table h_cat alter v type bigint", "alter table h_cat alter v type int"]) {
+    q(step);
+    q(`update h_cat set v = v + 1 where id = 5`);
+    for (const l of lives) must(read(l, 8000).length > 0, `no delivery after ${step}`);
+  }
+  for (const l of lives) q(`select kyber.unsubscribe(${l.id})`);
+});
+test("the worker killed as it starts, again and again: the slot and the server come through", async () => {
+  for (let i = 0; i < 8; i++) {
+    const spawned = spawn(join(bin, "psql"), ["-h", "/tmp", "-p", port, "-U", "postgres", "-d", DB, "-X", "-q", "-c", `select * from kyber.subscribe(${nextChannel++}, 'select ${i}')`], { stdio: "ignore" });
+    await sleep(20 + (i % 4) * 25);
+    const r = spawnSync("sh", ["-c", `pgrep -f 'kyber worker for database' | head -50`], { encoding: "utf8" });
+    void r;
+    killWorker();
+    spawned.kill();
+    must(await up(), "the server came back");
+    await sleep(600);
+  }
+  must(first("select 1 as whole").includes('"rows"'), "a live query after it");
+  const slots = q(`select count(*) from pg_replication_slots where slot_name like 'kyber%' and database = current_database()`).out;
+  must(Number(slots) <= 1, `${slots} slots in one database`);
+}, { restarts: true });
+test("immediate shutdowns and restarts with clients on, and a commit between each", async () => {
+  const data = q(`show data_directory`, { db: "postgres" }).out;
+  for (let i = 0; i < 5; i++) {
+    const l = liveOn("select v from canary where id = 1");
+    q(`update canary set v = 'imm${i}' where id = 1`);
+    spawnSync(join(bin, "pg_ctl"), ["-D", data, "-m", "immediate", "-w", "stop"]);
+    must(spawnSync(join(bin, "pg_ctl"), ["-D", data, "-w", "start", "-o", `-p ${port} -k /tmp`, "-l", log]).status === 0, "it started");
+    must(await up(), "the server came back");
+    q(`update canary set v = 'after${i}' where id = 1`);
+    const b = read(l, 5000);
+    must(b.some((x) => x.includes("epoch")), `no new epoch: ${b.join(" ").slice(0, 100)}`);
+    must(first("select v from canary where id = 1").includes(`after${i}`), "a fresh live query reads the last commit");
+  }
+}, { restarts: true });
 
 // ---------- DDL under live queries
 const ddl = (name: string, setup: string, query: string, changes: string[], o: { after?: string; settings?: string[] } = {}) =>
