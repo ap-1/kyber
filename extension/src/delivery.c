@@ -744,6 +744,9 @@ kyber_channel_touch(int64 channel, int64 after, Oid owner, bool reading, bool *t
 			c->wake = false;
 			c->head = c->tail = InvalidDsaPointer;
 			c->bytes = 0;
+			/* None of the last channel's floors: generation 0 is no worker's, so this one has none until the worker sets its first. */
+			c->floor_gen = 0;
+			c->floor = InvalidXLogRecPtr;
 			c->seen = GetCurrentTimestamp();
 			LWLockRelease(&c->lock);
 		}
