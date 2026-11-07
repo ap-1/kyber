@@ -109,6 +109,29 @@ describe("the delta path's hazards", { skip }, () => {
       true,
     ));
 
+  test("a partition whose replica identity does not carry the key, NOTHING or an index of part of it: it runs", async () => {
+    await scenario(
+      ["create table a14 (id int not null, owner int not null, x int, primary key (id, owner)) partition by list (owner)", "create table a14_a partition of a14 for values in (1, 2)", "create table a14_b partition of a14 for values in (3, 4)", "insert into a14 select g, 1 + g % 4, g % 100 from generate_series(1, 400) g", "alter table a14_b replica identity nothing", "analyze a14"],
+      "select id, owner, x from a14 where x < 10 order by x, id, owner",
+      ["update a14 set x = 5 where id = 300", "update a14 set id = id + 10000 where id = 303", "update a14 set owner = 3 where id = 301"],
+      false,
+    );
+    await scenario(
+      ["create table a15 (id int not null, owner int not null, x int, primary key (id, owner)) partition by list (owner)", "create table a15_a partition of a15 for values in (1, 2)", "create table a15_b partition of a15 for values in (3, 4)", "insert into a15 select g, 1 + g % 4, g % 100 from generate_series(1, 400) g", "create unique index a15_a_id on a15_a (id)", "alter table a15_a replica identity using index a15_a_id", "analyze a15"],
+      "select id, owner, x from a15 where x < 10 order by x, id, owner",
+      ["update a15 set x = 5 where id = 300", "update a15 set owner = 2 where id = 304"],
+      false,
+    );
+  });
+
+  test("a partition's replica identity set to NOTHING under a live query on the path", () =>
+    scenario(
+      ["create table a16 (id int not null, owner int not null, x int, primary key (id, owner)) partition by list (owner)", "create table a16_a partition of a16 for values in (1, 2)", "create table a16_b partition of a16 for values in (3, 4)", "insert into a16 select g, 1 + g % 4, g % 100 from generate_series(1, 400) g", "analyze a16"],
+      "select id, owner, x from a16 where x < 10 order by x, id, owner",
+      ["update a16 set x = 5 where id = 300", "alter table a16_b replica identity nothing", "update a16 set id = id + 10000 where id = 303", "update a16 set x = 7 where id = 300", "update a16 set id = id + 10000 where id = 307"],
+      true,
+    ));
+
   test("keys swapped under a deferrable key, which no replica identity takes rows by: it runs", () =>
     scenario(
       ["create table i5 (id int primary key deferrable initially immediate, owner int, x int)", "create index on i5 (owner)", "insert into i5 select g, g % 3, g from generate_series(1, 30) g", "analyze i5"],
