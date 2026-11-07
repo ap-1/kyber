@@ -883,6 +883,68 @@ describe("the delta path", { skip }, () => {
     await Promise.all([lives[0]!.close(), lives[2]!.close(), slow.close()]);
   });
 
+  test("a probe that meets a lock a migration waits for puts its query off, its changes kept, and probes once the lock is gone", async () => {
+    const t = await table();
+    const text = `select id, title from ${t} where owner = 33 order by id`;
+    const live = await sql.watch<{ id: number }>(text, [], { key: (r) => r.id });
+    const reader = new Reader(live);
+    await reader.next();
+    await same(live, text, [], () => sql.query(`update ${t} set title = 'a' where id = 33`), delta, "warm");
+    reader.drain();
+    const other = await table();
+    const otherText = `select id, title from ${other} where owner = 33 order by id`;
+    const onOther = await sql.watch(otherText, []);
+    const otherReader = new Reader(onOther);
+    await otherReader.next();
+    await onOther.sync();
+    const side = new Postgres(db, { max: 4 });
+    // Held by a transaction, so that its commit dirties the query with the lock already waiting.
+    const open = (statement: string) => {
+      let commit!: () => void;
+      const held = new Promise<void>((r) => (commit = r));
+      let ready!: () => void;
+      const started = new Promise<void>((r) => (ready = r));
+      const done = side.transaction(async (tx) => {
+        await tx.query(statement);
+        ready();
+        await held;
+      });
+      return { started, commit: async () => (commit(), await done) };
+    };
+    const holder = open(`select 1 from ${t} limit 1`);
+    const writer = open(`update ${t} set title = 'b' where id = 73`);
+    let locking: Promise<unknown> | undefined;
+    try {
+      await holder.started;
+      await writer.started;
+      const a = await server();
+      locking = side.transaction(async (tx) => await tx.query(`lock table ${t} in access exclusive mode`));
+      for (let i = 0; i < 500 && (await sql.query(`select 1 from pg_locks where relation = '${t}'::regclass and not granted`)).length === 0; i++) await sleep(10);
+      await writer.commit();
+      await sleep(200);
+      await sql.query(`update ${other} set title = 'c' where id = 33`);
+      // Its sync would wait for the blocked one's commit, which comes first.
+      await otherReader.next(5000);
+      assert.deepEqual(onOther.data, await sql.query(otherText), "the other table's live query carried on");
+      assert.equal(reader.drain().length, 0, "the blocked query shows nothing");
+      await holder.commit();
+      await locking;
+      await live.sync();
+      const b = await server();
+      // The other table's query probed its change too.
+      if (b.delta_revalidations === a.delta_revalidations) assert.deepEqual([b.reruns - a.reruns, b.deltas - a.deltas], [0, 2], "the change was probed once the lock was gone, not run");
+      assert.deepEqual(live.data, await sql.query(text));
+      assert.equal(live.repairs, 0);
+    } finally {
+      await holder.commit();
+      await writer.commit();
+      await locking;
+      await side.end();
+      await live.close();
+      await onOther.close();
+    }
+  });
+
   test("a query that took changes is held against a run, which finds nothing, and no client hears of it", async () => {
     const t = await table();
     const text = `select id, title, n from ${t} where owner = 26 order by id`;

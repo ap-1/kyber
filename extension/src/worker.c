@@ -5153,6 +5153,7 @@ delta_finish(LiveQuery *q, Snapshot snap)
 	MemoryContext old;
 
 	d->outcome = NULL;
+	q->lock_waits = 0;
 	old = MemoryContextSwitchTo(r->seed_cxt);
 	kyber_delta_apply(q->kept->delta, &o->merge, &held, &r->capacity);
 	MemoryContextSwitchTo(old);
@@ -6013,7 +6014,7 @@ typedef struct ProbeTurn
 	double		cpu_us;
 } ProbeTurn;
 
-static void
+static bool
 probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 {
 	MemoryContext old = CurrentMemoryContext;
@@ -6023,6 +6024,7 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 	volatile int working = 0;
 	volatile int consumed = 0;
 	volatile bool whole = true;
+	bool		put_off = false;
 	MemoryContext cxt = AllocSetContextCreate(batch, "kyber probes", ALLOCSET_DEFAULT_SIZES);
 
 	MemoryContextSwitchTo(batch);
@@ -6338,15 +6340,15 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 	{
 		LiveQuery  *failed = list_nth(members, working);
 		ListCell   *lc;
+		ErrorData  *e;
+		bool		blocked;
 
 		hold_cancel();
 		MemoryContextSwitchTo(batch);
-		if (message_level_is_interesting(DEBUG1))
-		{
-			ErrorData  *e = CopyErrorData();
-
+		e = CopyErrorData();
+		blocked = met_lock_timeout(e, rerun_started);
+		if (!blocked)
 			elog(DEBUG1, "kyber: a probe gave way to a run: %s", e->message);
-		}
 		FlushErrorState();
 		disarm_rerun_limits();
 		kyber_capture_reset();
@@ -6354,14 +6356,26 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 		RollbackAndReleaseCurrentSubTransaction();
 		CurrentResourceOwner = owner;
 		reset_session_state(q);
-		/* A plan that cannot be probed sends every query to its run; else the one it was on runs, and the rest not worked out wait for their turns. */
+		/*
+		 * It met a lock, a migration's that waits for its own: no failure, and no run, as for a run that meets one (finish_run). The queries not worked out keep their changes, the one whose turn this is waits, and each other looks first in its turn. Else a plan that cannot be probed sends every query to its run, or the one it was on runs, and the rest not worked out wait for their turns.
+		 */
+		if (blocked)
+			lock_wary_until = TimestampTzPlusMilliseconds(GetCurrentTimestamp(), LOCK_WARY_MS);
 		foreach(lc, members)
 		{
 			LiveQuery  *m = lfirst(lc);
 
-			if (whole || m == failed)
+			if (m->delta->outcome != NULL || m->delta->rerun)
+				continue;
+			if (blocked && m == q)
+			{
+				defer_rerun(q, Min(LOCK_RETRY_MS << Min(q->lock_waits, 10), LOCK_RETRY_MAX_MS));
+				q->lock_waits++;
+				put_off = true;
+			}
+			else if (!blocked && (whole || m == failed))
 				m->delta->rerun = true;
-			else if (m->delta->outcome == NULL && !m->delta->rerun)
+			else
 				k->delta_batch = lappend(k->delta_batch, m);
 		}
 		MemoryContextSwitchTo(old);
@@ -6369,6 +6383,7 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 	PG_END_TRY();
 	XactReadOnly = was_read_only;
 	MemoryContextSwitchTo(old);
+	return !put_off;
 }
 
 /*
@@ -6640,9 +6655,13 @@ run_batch(void)
 		}
 		if (delta_usable(q))
 		{
-			/* Each call works out q, sends it to its run, or finds no change of its visible; one that stopped at another's error leaves q to try again. */
-			while (q->delta->outcome == NULL && delta_usable(q) && list_member_ptr(q->kept->delta_batch, q))
-				probe_prepare(q->kept, q, snap, batch);
+			bool		probed = true;
+
+			/* Each call works out q, sends it to its run, finds no change of its visible, or puts it off behind a lock; one that stopped at another's error leaves q to try again. */
+			while (probed && q->delta->outcome == NULL && delta_usable(q) && list_member_ptr(q->kept->delta_batch, q))
+				probed = probe_prepare(q->kept, q, snap, batch);
+			if (!probed)
+				continue;
 			if (q->delta->outcome != NULL && delta_usable(q))
 			{
 				MemoryContext old = MemoryContextSwitchTo(batch);
