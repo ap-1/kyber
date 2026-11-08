@@ -1,6 +1,7 @@
 // The driver against a real server: KYBER_TEST_PG names a throwaway one (scripts/cluster.sh).
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
+import { MARK_KEY } from "../src/client.ts";
 import { Postgres, PostgresError, type StandardQueryV1, type Transaction } from "../src/index.ts";
 
 const url = process.env.KYBER_TEST_PG;
@@ -658,6 +659,95 @@ describe("as an identity", { skip }, () => {
     assert.deepEqual(bodies(await one.query<{ body: string }>("select body from as_notes order by id")), ["a1", "b1", "r1"]);
   });
 
+  test("what COMMIT runs, a deferred trigger and a WITH HOLD cursor's query, runs as the identity, and what it sets goes too", async () => {
+    await sql.query("drop table if exists as_items, as_audit, as_secrets");
+    await sql.query("create table as_items (id int primary key)");
+    await sql.query("create table as_audit (seq serial, kind text, who text, app text, visible bigint)");
+    await sql.query("create table as_secrets (id int primary key, owner text not null)");
+    await sql.query("insert into as_secrets values (1, 'alice'), (2, 'bob'), (3, 'carol')");
+    await sql.query("alter table as_secrets enable row level security");
+    await sql.query("create policy own on as_secrets using (owner = current_setting('app.user', true))");
+    await sql.query("grant select, insert on as_items, as_secrets to kyber_as_alice");
+    await sql.query("grant insert on as_audit to kyber_as_alice");
+    await sql.query("grant usage on sequence as_audit_seq_seq to kyber_as_alice");
+    // SECURITY INVOKER, as an audit trigger usually is: it runs as whoever wrote, under their settings and policies. Its body also sets something for the session.
+    await sql.query(`create or replace function as_note() returns trigger language plpgsql as $$ begin
+      insert into as_audit (kind, who, app, visible) values (tg_argv[0], current_user, coalesce(current_setting('app.user', true), ''), (select count(*) from as_secrets));
+      perform set_config('app.leak', 'at commit', false);
+      return null; end $$`);
+    await sql.query("create trigger now_ after insert on as_items for each row execute function as_note('immediate')");
+    await sql.query("create constraint trigger later after insert on as_items deferrable initially deferred for each row execute function as_note('deferred')");
+    const c = new Postgres(url!, { max: 1 });
+    try {
+      const alice = c.as({ role: "kyber_as_alice", settings: { "app.user": "alice" } });
+      await alice.query("insert into as_items values (1)");
+      await alice.transaction(async (tx) => {
+        await tx.query("insert into as_items values (2)");
+      });
+      const audit = await sql.query<{ kind: string; who: string; app: string; visible: bigint }>("select kind, who, app, visible from as_audit order by seq");
+      const alices = { who: "kyber_as_alice", app: "alice", visible: 1n };
+      assert.deepEqual(audit, [{ kind: "immediate", ...alices }, { kind: "deferred", ...alices }, { kind: "immediate", ...alices }, { kind: "deferred", ...alices }]);
+      assert.deepEqual(await c.query("select coalesce(current_setting('app.leak', true), '') as leak, current_user::text as role"), [{ leak: "", role: "postgres" }]);
+      // A cursor WITH HOLD is filled in at COMMIT: as the identity, then closed with its session.
+      await alice.query("declare held cursor with hold for select current_user::text as who, current_setting('app.user', true) as app");
+      await assert.rejects(alice.query("fetch all from held"), (e: unknown) => e instanceof PostgresError && e.code === "34000");
+      await alice.transaction(async (tx) => {
+        await tx.query("declare held2 cursor with hold for select current_user::text as who, (select count(*) from as_secrets) as n");
+        assert.deepEqual(await tx.query("fetch all from held2"), [{ who: "kyber_as_alice", n: 1n }]);
+      });
+      // The statement's own portal is unnamed.
+      assert.deepEqual(await c.query("select count(*)::int4 as n from pg_cursors where name <> ''"), [{ n: 0 }]);
+    } finally {
+      await c.end();
+    }
+  });
+
+  test("what an identity's statement leaves on the session, beyond its settings, never reaches the next: temporary tables, advisory locks, prepared statements, cursors, LISTEN", async () => {
+    await sql.query("drop table if exists as_todos");
+    await sql.query("create table as_todos (id int primary key, title text not null)");
+    await sql.query("insert into as_todos values (1, 'real')");
+    await sql.query("grant select, insert on as_todos to kyber_as_alice, kyber_as_bob");
+    const c = new Postgres(url!, { max: 1 });
+    try {
+      const alice = c.as({ role: "kyber_as_alice" });
+      const bob = c.as({ role: "kyber_as_bob" });
+      const left = "select (select count(*) from pg_prepared_statements where from_sql)::int4 as prepared, (select count(*) from pg_cursors where name <> '')::int4 as cursors, (select count(*) from pg_listening_channels())::int4 as listening, (select count(*) from pg_locks where locktype = 'advisory' and pid = pg_backend_pid())::int4 as locks, (select count(*) from pg_class where relnamespace = pg_my_temp_schema())::int4 as temp";
+      const nothing = [{ prepared: 0, cursors: 0, listening: 0, locks: 0, temp: 0 }];
+      // A temporary table that would shadow the real one, for the next identity and the client.
+      await alice.transaction(async (tx) => {
+        await tx.query("create temp table as_todos (id int, title text)");
+        await tx.query("grant all on pg_temp.as_todos to public");
+        await tx.query("insert into as_todos values (99, 'planted')");
+      });
+      assert.deepEqual(await bob.query("select title from as_todos order by id"), [{ title: "real" }]);
+      await alice.query("create temp table as_alone (id int)");
+      await alice.query("select pg_advisory_lock(42)");
+      await alice.query("prepare mine (text) as select * from as_todos where title = $1");
+      await alice.query("do $$ begin execute 'prepare also as select 1'; end $$");
+      await alice.query("declare open_one cursor with hold for select 1");
+      await alice.query("listen alice_channel");
+      await sql.query("create sequence if not exists as_seq");
+      await sql.query("grant usage on sequence as_seq to kyber_as_alice, kyber_as_bob");
+      await alice.query("select nextval('as_seq')");
+      await assert.rejects(bob.query("select currval('as_seq')"), (e: unknown) => e instanceof PostgresError && e.code === "55000");
+      assert.deepEqual(await bob.query(left), nothing);
+      assert.deepEqual(await c.query(left), nothing);
+      // One that fails takes its session's advisory lock with it all the same, and one in a transaction that rolls back.
+      await assert.rejects(alice.query("select pg_advisory_lock(43), 1 / 0"));
+      await assert.rejects(alice.transaction(async (tx) => {
+        await tx.query("select pg_advisory_lock(44)");
+        await tx.query("prepare in_tx as select 2");
+        throw new Error("rolled back");
+      }), /rolled back/);
+      assert.deepEqual(await c.query(left), nothing);
+      // The client's own statements are kept: postgres.js's named statements still run.
+      assert.deepEqual(await c.query("select title from as_todos where id = $1", [1]), [{ title: "real" }]);
+      assert.deepEqual(await c.query("select title from as_todos where id = $1", [1]), [{ title: "real" }]);
+    } finally {
+      await c.end();
+    }
+  });
+
   test("what a statement as an identity sets for the session stays with it, and never reaches the next on the connection", async () => {
     await sql.query(`create or replace function as_definer_set(v text) returns text language plpgsql security definer as $$ begin perform set_config('app.user', v, false); return v; end $$`);
     const c = new Postgres(url!, { max: 1, connection: { search_path: "public, pg_catalog", work_mem: "5MB" } });
@@ -702,6 +792,106 @@ describe("as an identity", { skip }, () => {
     const want = [{ role: "postgres", team: "" }, { role: "kyber_as_alice", team: "" }, { role: "kyber_as_bob", team: "red" }];
     const runs = await Promise.all(Array.from({ length: 60 }, (_, i) => as[i % 3]!.query(who)));
     runs.forEach((rows, i) => assert.deepEqual(rows, [want[i % 3]], String(i)));
+  });
+
+  test("many identities' statements pipelined on one connection, failures and a reset that fails among them, each run as its own on a session put back", async () => {
+    // Of two connections, identities' statements take one at most, on which they are pipelined.
+    const c = new Postgres(url!, { max: 2 });
+    try {
+      const ids = [c.as({ role: "kyber_as_alice", settings: { "app.team": "blue" } }), c.as({ role: "kyber_as_bob", settings: { "app.team": "red" } }), c.as({ role: "kyber_as_alice" })];
+      const want = [{ role: "kyber_as_alice", team: "blue" }, { role: "kyber_as_bob", team: "red" }, { role: "kyber_as_alice", team: "" }];
+      // Who it runs as, and what of a session's own it sees: a setting, prepared statements, cursors, channels, advisory locks, temporary tables. It leaves the setting itself, for whatever runs next on its session.
+      const look = "select current_user::text as role, coalesce(current_setting('app.team', true), '') as team, coalesce(current_setting('app.left', true), '') as left, (select count(*) from pg_prepared_statements where from_sql)::int4 + (select count(*) from pg_cursors where name <> '')::int4 + (select count(*) from pg_listening_channels())::int4 + (select count(*) from pg_locks where locktype = 'advisory' and pid = pg_backend_pid())::int4 + (select count(*) from pg_class where relnamespace = pg_my_temp_schema())::int4 as leftovers, pg_backend_pid() as pid, set_config('app.left', 'yes', false) <> '' as leaves";
+      const leaves = (i: number) => ["select set_config('app.left', 'yes', false)", `select pg_advisory_lock(${i})`, `prepare left_${i} as select 1`, `listen left_${i}`, `declare left_${i} cursor with hold for select 1`, `create temp table left_${i} (x int)`][i % 6]!;
+      type Look = { role: string; team: string; left: string; leftovers: number; pid: number; leaves: boolean };
+      const runs: { i: number; kind: string; run: PromiseSettledResult<Look[]> }[] = [];
+      let next = 0;
+      let stop = false;
+      const workers = Array.from({ length: 40 }, async () => {
+        while (!stop) {
+          const i = next++;
+          const kind = i % 10 === 3 ? "fails" : i % 10 === 7 ? "leaves" : "look";
+          const [run] = await Promise.allSettled([ids[i % 3]!.query<Look>(kind === "fails" ? "select 1 / 0" : kind === "leaves" ? leaves(i) : look)]);
+          runs.push({ i, kind, run });
+        }
+      });
+      const until = async (done: () => boolean | Promise<boolean>) => {
+        for (let t = 0; t < 500; t++) {
+          if (await done()) return true;
+          await new Promise((r) => setTimeout(r, 10));
+        }
+        return false;
+      };
+      try {
+        assert.ok(await until(() => runs.length >= 200));
+        const pidsOf = (some: typeof runs) => new Set(some.flatMap((r) => (r.kind === "look" && r.run.status === "fulfilled" ? [r.run.value[0]!.pid] : [])));
+        // Every one so far went down one connection.
+        const first = pidsOf(runs);
+        assert.equal(first.size, 1);
+        const [pid] = first as unknown as [number];
+        // The lane's reset waits on its mark, which another session holds against it, and a cancel ends it there: the reset fails having taken nothing back.
+        let release!: () => void;
+        const held = new Promise<void>((r) => (release = r));
+        const blocking = sql.transaction(async (tx) => {
+          await tx.query("select pg_advisory_xact_lock($1, $2)", [MARK_KEY, pid]);
+          await held;
+        });
+        assert.ok(await until(async () => (await sql.query<{ n: number }>("select count(*)::int4 as n from pg_stat_activity where pid = $1 and wait_event_type = 'Lock'", [pid]))[0]!.n > 0));
+        await sql.query("select pg_cancel_backend($1)", [pid]);
+        release();
+        await blocking;
+        const at = runs.length;
+        assert.ok(await until(() => runs.length >= at + 200));
+        stop = true;
+        await Promise.all(workers);
+        const pids = new Set<number>();
+        for (const { i, kind, run } of runs) {
+          if (kind === "fails") {
+            assert.ok(run.status === "rejected" && run.reason instanceof PostgresError && run.reason.code === "22012", String(i));
+            continue;
+          }
+          assert.equal(run.status, "fulfilled", `${i}: ${run.status === "rejected" ? run.reason : ""}`);
+          if (kind !== "look" || run.status !== "fulfilled") continue;
+          const { pid, leaves: _, ...row } = run.value[0]!;
+          assert.deepEqual(row, { ...want[i % 3], left: "", leftovers: 0 }, String(i));
+          pids.add(pid);
+        }
+        // The connection whose session could not be put back is closed, not given back to the pool, and the statements sent behind it went on another.
+        assert.ok(pids.size >= 2);
+        assert.ok(pidsOf(runs.slice(at)).size >= 1 && !pidsOf(runs.slice(at + 100)).has(pid));
+        await until(async () => (await sql.query<{ n: number }>("select count(*)::int4 as n from pg_stat_activity where pid = $1", [pid]))[0]!.n === 0);
+        assert.deepEqual(await sql.query("select count(*)::int4 as n from pg_stat_activity where pid = $1", [pid]), [{ n: 0 }]);
+        assert.deepEqual(await c.query(look.replace(/, pg_backend_pid\(\) as pid.*/, "")), [{ role: "postgres", team: "", left: "", leftovers: 0 }]);
+      } finally {
+        stop = true;
+        await Promise.all(workers);
+      }
+    } finally {
+      await c.end();
+    }
+  });
+
+  test("identities' statements and the client's own share the pool: neither waits out the other", async () => {
+    const c = new Postgres(url!, { max: 1 });
+    const alice = c.as({ role: "kyber_as_alice" });
+    const soon = <T>(p: Promise<T>) => Promise.race([p, new Promise<never>((_, reject) => setTimeout(() => reject(new Error("still waiting")), 5000).unref())]);
+    try {
+      for (const [flood, one, role] of [[alice, c, "postgres"], [c, alice, "kyber_as_alice"]] as const) {
+        let stop = false;
+        const busy = Array.from({ length: 20 }, async () => {
+          while (!stop) await flood.query("select 1");
+        });
+        await new Promise((r) => setTimeout(r, 50));
+        try {
+          assert.deepEqual(await soon(one.query("select current_user::text as role")), [{ role }]);
+        } finally {
+          stop = true;
+          await Promise.all(busy);
+        }
+      }
+    } finally {
+      await c.end();
+    }
   });
 
   test("a write commits as the identity, and one its policy refuses does not run", async () => {

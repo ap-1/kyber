@@ -74,6 +74,8 @@ export interface PgClient extends PgHandle {
   begin<T>(mode: string, fn: (tx: PgHandle) => Promise<T>): Promise<T>;
   end(options?: { timeout?: number | null }): Promise<void>;
   readonly parameters: Record<string, string>;
+  /** The pool's queue: how many statements and reservations wait for a connection. */
+  readonly stats: { readonly waiting: number };
 }
 
 /** The type postgres.js declares each parameter as, so that the server resolves it, and sends as it is. */
@@ -141,6 +143,10 @@ export interface As {
   readonly values: readonly string[];
   readonly text: string;
   readonly params: readonly (string | null)[];
+  /** The statement that sets them on a lane (lanes.ts): it runs only where the session holds the mark of a reset that took, and takes the mark. */
+  readonly marked: string;
+  /** Told of each statement that sets them, once it is sent with the statement it is for. */
+  readonly sent?: (set: Promise<unknown>) => void;
 }
 
 /** An identity of these names and values: one `set_config` each, local to the transaction it runs in, in one statement. */
@@ -150,29 +156,60 @@ export function as(names: readonly string[], values: readonly string[]): As {
     params.push(n, values[i]!);
     return `set_config($${2 * i + 1}, $${2 * i + 2}, true)`;
   });
-  return { names, values, text: `select ${sets.join(", ")}`, params };
+  const text = `select ${sets.join(", ")}`;
+  return { names, values, text, params, marked: `${text} where case when pg_advisory_unlock_shared(${MARK_KEY}, pg_backend_pid()) then true else current_setting('${NOT_RESET}')::boolean end` };
 }
 
 /**
  * Sends `q` behind the identity's role and settings, in one batch: outside a transaction one implicit
- * transaction, whose end ends them, so they reach this statement and nothing else on the connection.
- * A role refused fails the statement with the refusal, and it does not run. The batch ends by
- * putting back what the statement may have set for the session (a `SET`, a `SET ROLE`, a
- * `set_config(…, false)`, in a function's body too), which would otherwise outlive it on a pooled
- * connection: committed with it, and rolled back with it where it fails.
+ * transaction, whose end ends them. A role refused fails the statement with the refusal, and it does
+ * not run. What the statement leaves on the session is taken back by SESSION_RESET, which its caller
+ * sends on the same connection right behind it.
  */
 function behind(h: PgHandle, as: As, q: PgQuery): void {
   const set = h.unsafe(as.text, as.params.map((p) => h.typed(p, UNKNOWN)), NAMED).values().parsers(asText);
   // The batch rejects as its queries do, each with its own error.
-  h.batch([set, q, ...SESSION_RESET.map((text) => h.unsafe(text, [], NAMED).values().parsers(asText))]).catch(() => {});
+  h.batch([set, q]).catch(() => {});
+  as.sent?.(set);
 }
 
 /**
- * What puts a session back as it started: RESET ALL takes every setting back to its value at the
- * connection's start, its startup options and kybersql's DateStyle among them, and a custom name to
- * empty; it leaves the role, which RESET SESSION AUTHORIZATION takes back, the session's role too.
+ * What puts a session back as it started, after an identity's transaction has ended, so that what
+ * the transaction's COMMIT runs (a deferred trigger, the rest of a WITH HOLD cursor's query) still
+ * runs as the identity. One message, in the order that lets the rest run as the connection's own
+ * role: RESET SESSION AUTHORIZATION, the role too; RESET ALL, every setting to its value at the
+ * connection's start, its startup options and kybersql's DateStyle among them, a custom name to
+ * empty; then the session's cursors, notifications, advisory locks, temporary tables, sequences'
+ * last values (currval, lastval), and its prepared statements made in SQL, by name, which leaves
+ * postgres.js's own, made in the protocol.
  */
-export const SESSION_RESET = ["reset all", "reset session authorization"];
+export const SESSION_RESET = [
+  "reset session authorization",
+  "reset all",
+  "close all",
+  "unlisten *",
+  "select pg_advisory_unlock_all()",
+  "discard temp",
+  "discard sequences",
+  "do $kybersql$ declare n text; begin for n in select name from pg_prepared_statements where from_sql loop execute format('deallocate %I', n); end loop; end $kybersql$",
+].join("; ");
+
+/** The key of a lane's mark (lanes.ts): an advisory lock, shared, keyed too by the backend's own pid, so that no two sessions' marks meet. */
+export const MARK_KEY = 0x6b796265;
+/** The setting As.marked reads where the mark is not held, which nothing defines: its error is the refusal. */
+const NOT_RESET = "kybersql.session_not_reset";
+/** SESSION_RESET, then a lane's mark, taken only once everything before it in the message has run. */
+export const LANE_RESET = `${SESSION_RESET}; select pg_advisory_lock_shared(${MARK_KEY}, pg_backend_pid())`;
+/** A lane's mark, taken on a connection as it becomes a lane. */
+export const MARK = `select pg_advisory_lock_shared(${MARK_KEY}, pg_backend_pid())`;
+/** A lane's mark, given up before its connection goes back to the pool: refused where it is not held. */
+export const UNMARK = `select case when pg_advisory_unlock_shared(${MARK_KEY}, pg_backend_pid()) then true else current_setting('${NOT_RESET}')::boolean end`;
+
+/** Whether an error is As.marked's refusal: the session it was sent on was not put back. */
+export function notReset(e: unknown): boolean {
+  const { code, message } = e as { code?: unknown; message?: unknown };
+  return code === "42704" && typeof message === "string" && message.includes(`"${NOT_RESET}"`);
+}
 
 /** Where a named statement runs, which says whether it can run again, and the texts its client no longer names. */
 export interface Naming {
