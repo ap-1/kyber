@@ -551,13 +551,19 @@ refuse_no_worker(void)
  * before it makes its slot: that may take as long as a transaction stays open, and it goes on in the
  * background while kyber.next and kyber.server say what it waits for.
  */
+/* How many workers a subscription starts, each ended before it said it runs, before that is a failure. */
+#define START_ATTEMPTS 5
+
 static KyberDb *
 ensure_worker(void)
 {
-	bool		launch = false;
+	bool		launch;
 	KyberDb    *db;
+	int			attempts = 0;
 
 	refuse_no_worker();
+again:
+	launch = false;
 	db = find_db(MyDatabaseId, &launch);
 	if (db == NULL)
 		ereport(ERROR,
@@ -635,6 +641,11 @@ ensure_worker(void)
 			break;
 		if (failure[0] != '\0')
 			ereport(ERROR, (errmsg("kyber's worker could not start: %s", failure)));
+		/*
+		 * Ended before it said it runs, with no failure of its own to report: the backend that started it was cancelled and took it down (on a standby, by a recovery conflict), or it was ended, or a conflict met it as it read the catalogs. None of that is this subscription's: another worker starts, a few times before it is called a failure.
+		 */
+		if (!starting && ++attempts < START_ATTEMPTS)
+			goto again;
 		if (!starting)
 			ereport(ERROR, (errmsg("kyber's worker did not start; the server log says why")));
 		(void) WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH, 10, PG_WAIT_EXTENSION);
