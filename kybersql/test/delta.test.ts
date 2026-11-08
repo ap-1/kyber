@@ -649,6 +649,8 @@ describe("the delta path", { skip }, () => {
     // Another table's DDL reaches none of them, and moves the worker's count of invalidations.
     await sql.query(`create table ${t}_other (a int)`);
     await sql.query(`alter table ${t}_other add column b int`);
+    // Decoded before the update is written, as by a worker that keeps up: a change decoded in the same pass as a catalog change runs, since decoding and running must not share caches then, and a loaded worker can decode the two together. The caches it empties after the DDL still have the plan cache analyze these statements again at the update.
+    await Promise.all(lives.map((l) => l.sync()));
     const a = await server();
     await sql.query(`update ${t} set n = n + 1 where owner in (28, 29, 30, 31) and id < 100`);
     await Promise.all(lives.map((l) => l.sync()));
