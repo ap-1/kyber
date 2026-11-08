@@ -833,6 +833,39 @@ describe("the delta path", { skip }, () => {
     await live.close();
   });
 
+  test("a cheap probe turn between slow runs leaves the runs held to kyber.rerun_max_share", { timeout: 60_000 }, async () => {
+    await sql.query("create table delta_share (id int primary key, owner int not null, s text) with (autovacuum_enabled = false)");
+    await sql.query("create index on delta_share (owner)");
+    await sql.query("insert into delta_share select g, case when g <= 100 then 1 else 2 + g % 50 end, repeat('a', 51) || 'b' from generate_series(1, 2000) g");
+    await sql.query("create table delta_share_u (id int primary key, v int not null default 0)");
+    await sql.query("insert into delta_share_u select g, 0 from generate_series(1, 10) g");
+    await sql.query("analyze delta_share, delta_share_u");
+    // A hundred rows of a target that backtracks for milliseconds each: a run takes a hundred times a probe. A write to the other table it reads runs it.
+    const text = "select t.id, length(regexp_replace(t.s, '^(a+)\\1(a+)\\2(a+)\\3(a+)\\4b$', 'z')) as l from delta_share t where t.owner = 1 and exists (select 1 from delta_share_u u where u.id = 1 and u.v >= 0) order by t.id";
+    const live = await sql.watch(text, []);
+    await live.sync();
+    for (let i = 1; i <= 4; i++) {
+      await sql.query(`update delta_share set s = s where id = ${i}`);
+      await live.sync();
+    }
+    // A probe turn, then a run, and again: each run must be charged its own time, not the probe's.
+    const a = await server();
+    const started = Date.now();
+    for (let i = 5; Date.now() - started < 6000; i++) {
+      await sql.query(`update delta_share set s = s where id = ${i}`);
+      await live.sync();
+      await sql.query("update delta_share_u set v = v + 1 where id = 1");
+      await live.sync();
+    }
+    const b = await server();
+    const seconds = (Date.now() - started) / 1000;
+    const runs = (b.reruns - a.reruns) / seconds;
+    assert.ok(runs < 0.8, `${runs.toFixed(2)} runs a second, where a tenth of the worker allows about 0.4`);
+    assert.ok(b.deltas > a.deltas, "the probe turns took the path");
+    assert.deepEqual(live.data, await sql.query(text));
+    await live.close();
+  });
+
   test("a LIMIT is a window: a row enters it, moves in it, leaves it, or cannot reach it", async () => {
     const t = await table(", rank int not null default 0");
     await sql.query(`update ${t} set rank = id where owner = 32`);
@@ -1284,6 +1317,42 @@ describe("the delta path", { skip }, () => {
       assert.ok(c.delta_checks - b.delta_checks >= 2, `checked ${c.delta_checks - b.delta_checks} times more in 3.5 s of a 1 s period, with no change`);
       assert.equal(c.delta_mismatches, a.delta_mismatches);
       await live.close();
+    } finally {
+      await admin.query("alter database kyber_test_delta set kyber.delta_scrub_share = 0");
+      await restart();
+    }
+  });
+
+  test("the scrub's rounds go past queries they cannot take, which a build with -DKYBER_FAULTS looks at four of", { timeout: 60_000 }, async (t) => {
+    const [{ faults }] = (await sql.query<{ faults: string | null }>("select current_setting('kyber.delta_faults', true) as faults")) as [{ faults: string | null }];
+    if (faults === null) return t.skip("kyber was built without -DKYBER_FAULTS, whose scrub looks at four entries of its rounds a turn");
+    const restart = async () => {
+      await admin.query("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_delta' and backend_type = 'kyber worker'");
+      for (let i = 0; i < 100 && (await admin.query("select 1 from pg_replication_slots where database = 'kyber_test_delta' and active")).length > 0; i++) await sleep(50);
+    };
+    const tab = await table();
+    // Five queries whose runs take a batch's time or more, which the scrub never takes, ahead of a cheap one in the rounds.
+    const slow = `select id, length(md5(repeat(title, 200000))) as l from ${tab} where owner = $1 order by id`;
+    const cheap = `select id, title from ${tab} where owner = 30 order by id`;
+    await admin.query("alter database kyber_test_delta set kyber.delta_scrub_share = 5");
+    await restart();
+    try {
+      const slows = await Promise.all([31, 32, 33, 34, 35].map((o) => sql.watch(slow, [o])));
+      await Promise.all(slows.map((l) => l.sync()));
+      for (const o of [31, 32, 33, 34, 35]) await sql.query(`update ${tab} set n = n + 1 where id = ${o}`);
+      await Promise.all(slows.map((l) => l.sync()));
+      // Their checks come in their period, after which they stand at the head of the rounds, due again in a second.
+      await sleep(1500);
+      const live = await sql.watch(cheap, []);
+      await live.sync();
+      await sql.query(`update ${tab} set n = n + 1 where id = 30`);
+      await live.sync();
+      await sleep(1000);
+      const a = await server();
+      await sleep(3000);
+      const b = await server();
+      assert.ok(b.delta_checks - a.delta_checks >= 2, `the cheap query was checked ${b.delta_checks - a.delta_checks} times in 3 s of a 1 s period, behind five the scrub cannot take`);
+      await Promise.all([live.close(), ...slows.map((l) => l.close())]);
     } finally {
       await admin.query("alter database kyber_test_delta set kyber.delta_scrub_share = 0");
       await restart();
