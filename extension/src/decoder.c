@@ -1136,50 +1136,55 @@ recent_slot(State *st, TransactionId xid)
 	return -1;
 }
 
+/* Whether a recent commit wrote a relation the read set depends on. */
 static bool
-in_ring(State *st, TransactionId xid)
+recent_reaches(DSub *sub, Recent *r)
 {
-	return recent_slot(st, xid) >= 0;
+	bool		reaches = r->nrels < 0;
+	int			j;
+
+	for (j = 0; j < r->nrels && !reaches; j++)
+		reaches = depends_on(sub, r->rels[j]);
+	return reaches;
 }
 
 /*
  * Reports, for a read set just registered, every recent commit its snapshot does not show that
- * wrote a relation it depends on: one line per commit, as a hit of that commit. A snapshot shows
- * every xid before its xmin, so the scan back from the newest commit ends at the first whose
- * `newest` precedes the xmin: it and every commit before it are shown.
+ * wrote a relation it depends on: one line per commit, as a hit of that commit.
+ *
+ * The ring is in commit order. A commit the snapshot shows had ended when the snapshot was taken, and so had every commit before it, which the snapshot shows too but those still in progress for it: committed and not yet visible, held back by a synchronous standby. So the scan goes newest first only as far as the first commit the snapshot shows, and the commits before it that it does not show are found from the other end, each xid of the snapshot's list in progress looked up in the ring by its xid. Under a long transaction, whose xid keeps the snapshot's xmin far back, this reads the commits since the snapshot rather than the whole ring.
  *
  * The ring keeps the last RECENT commits that wrote anything. A commit decoded before them that the snapshot does not show (one a synchronous standby holds back while that many others commit without waiting for it; a query it reached already counts on this too, since its rerun leaves a commit it does not show to be reported again here) is in the snapshot's list of transactions in progress and has committed by the commit log: each such one the ring no longer holds reaches the read set, whatever it wrote, which costs a rerun once it shows. Its commit ended before the last commit the ring let go of, so reporting it there lowers how far the worker says it got below every position a client that saw it could hold.
  */
 static void
 report_recent(LogicalDecodingContext *ctx, State *st, DSub *sub, Snap *snap)
 {
-	int			i;
+	int			scanned;
 	ListCell   *lc;
 
-	for (i = 0; i < st->recent_count; i++)
+	for (scanned = 0; scanned < st->recent_count; scanned++)
 	{
-		Recent	   *r = &st->recent[(st->recent_next - 1 - i + RECENT) % RECENT];
-		bool		reaches = r->nrels < 0;
-		int			j;
+		Recent	   *r = &st->recent[(st->recent_next - 1 - scanned + RECENT) % RECENT];
 
-		if (xid_precedes(r->newest, snap->xmin))
-			return;
 		if (snap_shows(snap, r->xid))
-			continue;
-		for (j = 0; j < r->nrels && !reaches; j++)
-			reaches = depends_on(sub, r->rels[j]);
-		if (reaches)
+			break;
+		if (recent_reaches(sub, r))
 			report_hit(ctx, sub, r->xid, r->lsn);
 	}
-	if (!TransactionIdIsValid(st->dropped_newest) || xid_precedes(st->dropped_newest, snap->xmin))
-		return;
 	foreach(lc, snap->xip)
 	{
 		TransactionId xid = (TransactionId) lfirst_oid(lc);
+		int			slot = recent_slot(st, xid);
 
-		if (xid_precedes(st->dropped_newest, xid) || !TransactionIdDidCommit(xid) || in_ring(st, xid))
+		if (slot >= 0)
+		{
+			/* One the scan above did not reach: older than the first commit the snapshot shows. */
+			if ((st->recent_next - 1 - slot + RECENT) % RECENT >= scanned && recent_reaches(sub, &st->recent[slot]))
+				report_hit(ctx, sub, xid, st->recent[slot].lsn);
 			continue;
-		report_hit(ctx, sub, xid, st->dropped_lsn);
+		}
+		if (TransactionIdIsValid(st->dropped_newest) && !xid_precedes(st->dropped_newest, xid) && TransactionIdDidCommit(xid))
+			report_hit(ctx, sub, xid, st->dropped_lsn);
 	}
 }
 
