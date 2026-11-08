@@ -291,14 +291,22 @@ function identityOf(identity: unknown): As | undefined {
   return names.length ? identityAs(names, values) : undefined;
 }
 
-/** How long a connection waits for a cancel request to go out before it goes back to the pool. */
-const CANCEL_WAIT_MS = 5000;
+/**
+ * Gives a reserved connection back closed: left in a transaction, postgres.js closes it on release.
+ * `cancels` is how many cancel requests may still reach it, each of which can stop one BEGIN.
+ */
+async function close(h: PgHandle & { release(): void }, cancels = 0): Promise<void> {
+  for (let i = 0; i <= cancels; i++) if (await control(h, "begin").then(() => true, () => false)) break;
+  h.release();
+}
 
 /**
  * Runs a statement with a signal on a connection of its own. A cancel request names a backend, not a
  * statement: pipelined, it could stop whatever runs next there, another caller's write among them,
  * and a statement already on the wire behind a slow one could not be taken back. Here nothing is
- * behind it, and the connection goes back to the pool only once the request has been answered.
+ * behind it. Once its abort has sent one, the connection is closed rather than given back: the
+ * request can still arrive after the statement has ended (postgres.js stops waiting for the server
+ * to take it after its cancel_timeout), and would stop whatever ran there next.
  */
 async function alone<T>(link: Link, s: Statement<T>, as?: As): Promise<T> {
   const cancel = s.cancel;
@@ -329,10 +337,12 @@ async function alone<T>(link: Link, s: Statement<T>, as?: As): Promise<T> {
   try {
     return await ran;
   } finally {
-    if (reset) await putBack(h, reset, (await ranAt).at);
-    const release = () => h.release();
-    if (cancel?.request) void Promise.race([cancel.request, new Promise((r) => setTimeout(r, CANCEL_WAIT_MS).unref())]).then(release);
-    else release();
+    // Closed, the session goes with it: nothing to put back.
+    if (cancel?.request) void close(h, 1);
+    else {
+      if (reset) await putBack(h, reset, (await ranAt).at);
+      h.release();
+    }
   }
 }
 
@@ -395,13 +405,13 @@ class Tx implements Transaction {
   readonly #h: PgHandle;
   readonly #link: Link;
   readonly #rows: RowDecoder;
-  /** How many savepoints the whole transaction has made, which names each. */
-  readonly #made: { n: number };
+  /** How many savepoints the whole transaction has made, which names each, and its statements' signals. */
+  readonly #made: { n: number; cancels: Cancel[] };
   #ended = false;
   /** The nested transaction open on it, which ends with it. */
   #inner: Tx | undefined;
 
-  constructor(h: PgHandle, link: Link, rows: RowDecoder, made: { n: number } = { n: 0 }) {
+  constructor(h: PgHandle, link: Link, rows: RowDecoder, made: { n: number; cancels: Cancel[] } = { n: 0, cancels: [] }) {
     this.#h = h;
     this.#link = link;
     this.#rows = rows;
@@ -414,6 +424,11 @@ class Tx implements Transaction {
     if (tx.#inner) Tx.end(tx.#inner);
   }
 
+  /** How many cancel requests its statements' aborts sent: each may reach the connection yet. */
+  static cancels(tx: Tx): number {
+    return tx.#made.cancels.filter((c) => c.request).length;
+  }
+
   query(q: unknown, input?: unknown, options?: QueryOptions): Promise<any> {
     if (this.#ended) return Promise.reject(ended());
     // It would run inside the nested transaction, and be undone with it after resolving.
@@ -422,6 +437,7 @@ class Tx implements Transaction {
       const s = statementOf(q, input, options?.signal, this.#rows);
       // The COMMIT that follows would answer COMMIT with nothing open, and the function's writes would read as committed.
       if (endsTransaction(s.text)) throw new TypeError("A transaction ends with its function: it commits when the function resolves, and rolls back when it throws");
+      if (s.cancel) this.#made.cancels.push(s.cancel);
       return run(this.#h, this.#link, s, "transaction");
     } catch (e) {
       // A value that cannot be bound rejects the statement, as a server's error would, rather than throwing where it is written.
@@ -556,7 +572,10 @@ class Scope implements Queryable {
       if (tag === "ROLLBACK") throw new Error("The transaction did not commit: a statement in it failed");
       return value;
     } finally {
-      h.release();
+      // A cancel request a statement's abort sent may arrive yet, and would stop whatever ran there next: the connection is closed instead.
+      const cancels = Tx.cancels(tx);
+      if (cancels) void close(h, cancels);
+      else h.release();
     }
   }
 }
