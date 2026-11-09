@@ -99,7 +99,7 @@ await using live = await db.watch(listTodos, { owner: "ada" }, {   // a Standard
   onRemoved(e) {},                                                 // { row, oldIndex, key, txids }
   onValue(value) {},                                               // the whole result after each change, never for the first
   onError(e) {},                                                   // the live query failed, after it resolved
-  key: (t) => t.id,                                                // and as, signal, onWaiting
+  key: (t) => t.id,                                                // and signal, onWaiting; for a role, db.as(identity).watch(…)
 });
 await using live2 = await db.watch<Row>("select id, title from todos where owner = $1 order by id", ["ada"], { key: (r) => r.id, onAdded(e) {} });   // plain SQL
 
