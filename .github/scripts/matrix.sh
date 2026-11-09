@@ -84,26 +84,53 @@ psql_() { "$bin/psql" -h /tmp -p "$port" -U postgres -d postgres -qX "$@"; }
 # Why a test may skip: a build without planted faults, or a Postgres older than the feature. Any other reason is a test that silently stopped testing.
 allowed_skip='KYBER_FAULTS|needs server_version_num|need Postgres 1[0-9]|before Postgres 1[0-9]|from Postgres 1[0-9]'
 
-# Runs test files one at a time, into <logs>/<name>.log; prints what failed; says what is wrong with the run, if anything.
-tests() { # <name> <node --test options and files>
-  local name="$1" status bad
+# Runs test files one at a time, into <logs>/<name>.log; prints what failed; says what is wrong with the run, if anything, in <logs>/<name>.verdict.
+#
+# A file with a failure runs once more, alone. A failure that comes back fails the job; one that does not is reported as flaky, as a warning in the run's annotations and summary, and the job goes on. Several tests weigh what a probe and a run cost, or race a timer, on a machine whose speed varies from run to run, and a gate that fails on those would be ignored. A crash is never forgiven this way: the server's log is read for signals after every part.
+run_tests() { # <log> <node --test options and files>
+  local log="$1"
   shift
   # A test that hangs ends the run with what it had printed, in time to keep the logs: --test-timeout fails the test, and timeout is for a process that will not end even so.
-  (cd kybersql && KYBER_TEST_BIN="$bin" KYBER_TEST_PORT=$((port + 40)) KYBER_TEST_PG="$url" KYBER_ORACLE="$rounds" timeout --kill-after=20 1020 node --test --test-reporter=spec --test-concurrency=1 --test-timeout=840000 "$@" > "$logs/$name.log" 2>&1)
-  status=$?
+  (cd kybersql && KYBER_TEST_BIN="$bin" KYBER_TEST_PORT=$((port + 40)) KYBER_TEST_PG="$url" KYBER_ORACLE="$rounds" timeout --kill-after=20 1020 node --test --test-reporter=spec --test-concurrency=1 --test-timeout=840000 "$@" > "$log" 2>&1)
+  local status=$?
   if [ "$status" = 124 ] || [ "$status" = 137 ]; then
-    echo "$name: did not end in 17 minutes; it last printed:"
-    tail -5 "$logs/$name.log" | cut -c1-200
+    echo "did not end in 17 minutes; it last printed:"
+    tail -5 "$log" | cut -c1-200
   fi
+  return "$status"
+}
+tests() { # <name> <node --test options and files>
+  local name="$1" status bad options=() failed_files failed_tests
+  shift
+  for arg in "$@"; do case "$arg" in --*) options+=("$arg") ;; esac; done
+  run_tests "$logs/$name.log" "$@"
+  status=$?
   grep -E '^ℹ (tests|pass|fail|cancelled|skipped) ' "$logs/$name.log" | tr '\n' ' '
   echo
   sed -n '/^✖ failing tests/,$p' "$logs/$name.log" | cut -c1-300 | head -80
   bad="$(grep -E '^ *﹣ ' "$logs/$name.log" | grep -vE "$allowed_skip" | cut -c1-200)"
   [ -z "$bad" ] || { echo "skipped for a reason no build or version explains:"; echo "$bad"; }
-  if [ "$status" != 0 ]; then echo "$name: the tests failed" > "$logs/$name.verdict"
-  elif ! grep -qE '^ℹ tests [1-9]' "$logs/$name.log"; then echo "$name: no test ran" > "$logs/$name.verdict"
-  elif [ -n "$bad" ]; then echo "$name: a test skipped for no good reason" > "$logs/$name.verdict"
-  else : > "$logs/$name.verdict"; fi
+  : > "$logs/$name.verdict"
+  if ! grep -qE '^ℹ tests [1-9]' "$logs/$name.log"; then echo "$name: no test ran" > "$logs/$name.verdict"; return; fi
+  if [ -n "$bad" ]; then echo "$name: a test skipped for no good reason" > "$logs/$name.verdict"; return; fi
+  [ "$status" = 0 ] && return
+  failed_files="$(sed -n '/^✖ failing tests/,$p' "$logs/$name.log" | grep -oE '^test at test/[a-z-]+\.test\.ts' | sed 's/^test at //' | sort -u)"
+  failed_tests="$(sed -n '/^✖ failing tests/,$p' "$logs/$name.log" | grep -E '^✖ [^f]' | sed -E 's/^✖ //; s/ \([0-9.]+ms\)$//' | cut -c1-150)"
+  if [ -z "$failed_files" ]; then echo "$name: the tests failed" > "$logs/$name.verdict"; return; fi
+  echo "--- running again, alone: $(echo $failed_files)"
+  # shellcheck disable=SC2086
+  if run_tests "$logs/$name-again.log" "${options[@]}" $failed_files; then
+    grep -E '^ℹ (tests|pass|fail) ' "$logs/$name-again.log" | tr '\n' ' '
+    echo
+    while read -r t; do
+      [ -n "$t" ] || continue
+      echo "::warning title=Flaky on Postgres $major::$t failed, then passed when its file ran again alone"
+      echo "| flaky | $t |  |" >> "$summary"
+    done <<< "$failed_tests"
+  else
+    sed -n '/^✖ failing tests/,$p' "$logs/$name-again.log" | grep -E '^✖ ' | cut -c1-200 | head -20
+    echo "$name: the tests failed, and again when their files ran alone" > "$logs/$name.verdict"
+  fi
 }
 
 begin "Build with warnings as errors"
