@@ -479,7 +479,8 @@ describe("the client against a server", { skip }, () => {
     const c = new Postgres(url!, { max: 1 });
     try {
       const [{ pid }] = (await c.query<{ pid: number }>("select pg_backend_pid() as pid")) as [{ pid: number }];
-      const running = c.query("select pg_sleep(5)");
+      // Watched from the start: the backend can be gone before the reply to the statement that ended it comes.
+      const running = timed(c.query("select pg_sleep(5)"));
       // Terminated once it runs, not while it is still on its way.
       for (let i = 0; i < 100; i++) {
         const [{ n }] = (await admin.query<{ n: number }>("select count(*)::int4 as n from pg_stat_activity where pid = $1 and state = 'active'", [pid])) as [{ n: number }];
@@ -487,7 +488,7 @@ describe("the client against a server", { skip }, () => {
         await new Promise((r) => setTimeout(r, 20));
       }
       await admin.query("select pg_terminate_backend($1)", [pid]);
-      const e = (await timed(running)).error;
+      const e = (await running).error;
       assert.ok(e instanceof PostgresError && e.code === "57P01", String(e));
       assert.deepEqual(await c.query("select 1 as one"), [{ one: 1 }]);
     } finally {
