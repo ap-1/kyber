@@ -351,7 +351,12 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
       // Each worker ended makes the next one's slot, under the vacuums that cancel what holds them back.
       for (let round = 0; round < 40 && live.status !== "error"; round++) {
         const { worker } = await server(standby);
-        if (worker !== 0) run("psql", "-h", "/tmp", "-p", String(standbyPort), "-U", "postgres", "-d", "postgres", "-Atqc", `select pg_terminate_backend(${worker})`);
+        // The same conflicts can cancel this session as it connects, which is the standby doing its work, not the test's failure.
+        try {
+          if (worker !== 0) run("psql", "-h", "/tmp", "-p", String(standbyPort), "-U", "postgres", "-d", "postgres", "-Atqc", `select pg_terminate_backend(${worker})`);
+        } catch (e) {
+          if (!/conflict with recovery/.test(String((e as { stderr?: unknown }).stderr))) throw e;
+        }
         await sleep(150);
       }
     } finally {
