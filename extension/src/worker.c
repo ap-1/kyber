@@ -8072,11 +8072,11 @@ recycle_if_due(void)
 	/* Memory that no context holds, which no walk sees: malloc's, past every context and the larger of the budget and 256 MB, once malloc has given back what it can. Read once a second. */
 	if (outside == 0 && TimestampDifferenceExceeds(checked, now, 1000))
 	{
-		checked = now;
 		Size		contexts = rest + held + decoding;
 		Size		line = limit > 0 ? Max(limit, RECYCLE_ANON_FLOOR) : RECYCLE_NO_LIMIT;
 		Size		anon = anonymous_bytes();
 
+		checked = now;
 		if (anon > contexts + line)
 		{
 #ifdef __GLIBC__
