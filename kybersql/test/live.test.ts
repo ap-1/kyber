@@ -637,6 +637,50 @@ describe("one rerun per shared query", { skip }, () => {
     await live.close();
   });
 
+  test("a worker ended before it says it runs is no failure of the subscription waiting on it: another starts", { timeout: 60_000 }, async () => {
+    const workers = () => admin.query<{ pid: number }>("select pid from pg_stat_activity where datname = 'kyber_test_shared' and backend_type = 'kyber worker'");
+    await admin.query("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_shared' and backend_type = 'kyber worker'");
+    for (const deadline = Date.now() + 10_000; (await workers()).length > 0 && Date.now() < deadline; await sleep(50));
+    // Connected first: a backend reads pg_db_role_setting as it starts, as the worker does, and this holds it.
+    const subscriber = new Postgres(db, { max: 1 });
+    const holder = new Postgres(url!, { max: 1 });
+    await subscriber.query("select 1");
+    await holder.query("select 1");
+    let release!: () => void;
+    const released = new Promise<void>((r) => (release = r));
+    let locked!: () => void;
+    const isLocked = new Promise<void>((r) => (locked = r));
+    const holding = holder.transaction(async (tx) => {
+      await tx.query("lock table pg_db_role_setting in access exclusive mode");
+      locked();
+      await released;
+    });
+    try {
+      await isLocked;
+      const since = (await admin.query<{ now: string }>("select now()::text as now"))[0]!.now;
+      const subscribing = subscriber.query<{ id: string }>("select id::text from kyber.subscribe(7700000099, 'select 1 as x')");
+      subscribing.catch(() => {});
+      // The worker it starts waits on the lock before it says it runs; this ends it there, as a recovery conflict or the end of the backend that started it would.
+      let ended = false;
+      for (const deadline = Date.now() + 20_000; !ended && Date.now() < deadline; await sleep(25)) {
+        const [w] = await admin.query<{ pid: number }>(`select pid from pg_stat_activity where backend_type = 'kyber worker' and wait_event_type = 'Lock' and backend_start >= $1::timestamptz`, [since]);
+        if (w) ended = (await admin.query<{ ok: boolean }>("select pg_terminate_backend($1) as ok", [w.pid]))[0]!.ok;
+      }
+      assert.ok(ended, "a worker waited on the lock");
+      await sleep(200);
+      release();
+      await holding;
+      const [row] = await subscribing;
+      assert.ok(Number(row!.id) > 0, "the subscription was taken");
+      await subscriber.query("select kyber.unsubscribe($1::bigint)", [row!.id]);
+    } finally {
+      release();
+      await holding.catch(() => {});
+      await subscriber.end();
+      await holder.end();
+    }
+  });
+
   test("a query's client_encoding changes nothing, and cannot end the worker for everyone", async () => {
     await sql.query("create index on messages (body)");
     // The driver refuses it in an identity, so a subscription is made by hand, as any client of the extension may.

@@ -219,6 +219,14 @@ typedef struct SubFloor
 #define KYBER_FAMILY_MAX_QUERIES 256
 /* The statements one database keeps off the delta path after a probation failure. */
 #define KYBER_OFF_PATH 256
+/* The most entries of its rounds one turn of the scrub looks at; a build for tests looks at four, so that a test can fill that many. */
+#ifndef KYBER_SCRUB_LOOK
+#ifdef KYBER_FAULTS
+#define KYBER_SCRUB_LOOK 4
+#else
+#define KYBER_SCRUB_LOOK (4 * KYBER_FAMILY_MAX_QUERIES)
+#endif
+#endif
 #define KYBER_FAMILY_MAX_MS 5
 #define KYBER_FAMILY_MAX_BYTES (4 * 1024 * 1024)
 #define EXPENSIVE_WAIT_MS 1000
@@ -648,13 +656,19 @@ refuse_no_worker(void)
  * before it makes its slot: that may take as long as a transaction stays open, and it goes on in the
  * background while kyber.next and kyber.server say what it waits for.
  */
+/* How many workers a subscription starts, each ended before it said it runs, before that is a failure. */
+#define START_ATTEMPTS 5
+
 static KyberDb *
 ensure_worker(void)
 {
-	bool		launch = false;
+	bool		launch;
 	KyberDb    *db;
+	int			attempts = 0;
 
 	refuse_no_worker();
+again:
+	launch = false;
 	db = find_db(MyDatabaseId, &launch);
 	if (db == NULL)
 		ereport(ERROR,
@@ -737,6 +751,11 @@ ensure_worker(void)
 			break;
 		if (failure[0] != '\0')
 			ereport(ERROR, (errmsg("kyber's worker could not start: %s", failure)));
+		/*
+		 * Ended before it said it runs, with no failure of its own to report: the backend that started it was cancelled and took it down (on a standby, by a recovery conflict), or it was ended, or a conflict met it as it read the catalogs. None of that is this subscription's: another worker starts, a few times before it is called a failure.
+		 */
+		if (!starting && ++attempts < START_ATTEMPTS)
+			goto again;
 		if (!starting)
 			ereport(ERROR, (errmsg("kyber's worker did not start; the server log says why")));
 		(void) WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH, 10, PG_WAIT_EXTENSION);
@@ -1746,6 +1765,7 @@ typedef struct LiveQuery
 	bool		dead;
 	TimestampTz not_before;		/* dirty, it does not run again until then */
 	double		last_ms;		/* how long its last rerun took */
+	double		last_probe_ms;	/* how long its last probe turn took, which says nothing of its runs */
 	int			lock_waits;		/* the reruns in a row that met a lock they would have to wait for */
 	bool		lock_deferred;	/* put off by a lock, not by its share */
 	bool		owes_sweep;		/* put off when a catalog sweep reached it, which was answered without it: until it runs, it has gotten nowhere */
@@ -5248,6 +5268,23 @@ charge_rerun(LiveQuery *q, double elapsed_ms)
 	q->not_before = kyber_rerun_max_share >= 100 ? 0 : GetCurrentTimestamp() + (TimestampTz) (charged * 1000 * (100 - kyber_rerun_max_share) / kyber_rerun_max_share);
 }
 
+/*
+ * A query's probes are held to the same share, apart from its runs: a probe turn waits off nine times what it took at 10 percent, capped at twice the last probe turn's plus 10 ms as a run is at its last run's. What a run took stays the query's measure for everything that judges its runs (which batch, which family, whether the scrub takes it), and for the next run's cap: a cheap probe turn says nothing of a run.
+ */
+static void
+charge_probe(LiveQuery *q, double elapsed_ms)
+{
+	double		charged = Min(elapsed_ms, 2 * q->last_probe_ms + 10);
+	TimestampTz until;
+
+	q->last_probe_ms = elapsed_ms;
+	if (kyber_rerun_max_share >= 100)
+		return;
+	until = GetCurrentTimestamp() + (TimestampTz) (charged * 1000 * (100 - kyber_rerun_max_share) / kyber_rerun_max_share);
+	if (until > q->not_before)
+		q->not_before = until;
+}
+
 static void
 defer_rerun(LiveQuery *q, int ms)
 {
@@ -5690,7 +5727,7 @@ delta_finish(LiveQuery *q, Snapshot snap)
 
 	d->outcome = NULL;
 	q->lock_waits = 0;
-	charge_rerun(q, o->elapsed_ms);
+	charge_probe(q, o->elapsed_ms);
 	old = MemoryContextSwitchTo(r->seed_cxt);
 	kyber_delta_apply(q->kept->delta, &o->merge, &held, &r->capacity);
 	MemoryContextSwitchTo(old);
@@ -5908,11 +5945,11 @@ static TimestampTz scrub_last = 0;
 static bool scrubbing = false;
 static uint64 scrubs = 0;
 
-/* A query the scrub may take now. */
+/* A query the scrub may take now, whatever plan it is on. */
 static bool
-scrubbable(LiveQuery *q, KeptPlan *k)
+scrubbable(LiveQuery *q)
 {
-	return !q->dead && !q->dirty && !q->delta->suspect && q->last_ms < KYBER_BATCH_MAX_MS && (k == NULL || q->kept == k);
+	return !q->dead && !q->dirty && !q->delta->suspect && q->last_ms < KYBER_BATCH_MAX_MS;
 }
 
 static void
@@ -5954,22 +5991,31 @@ scrub_due(void)
 	{
 		DeltaQuery *d = dlist_container(DeltaQuery, check_node, iter.cur);
 
-		if (!scrubbable(d->query, k))
+		if (!scrubbable(d->query) || (k != NULL && d->query->kept != k))
 			continue;
 		k = d->query->kept;
 		scrub_take(d->query);
 		if (++n == KYBER_FAMILY_MAX_QUERIES || k == NULL)
 			break;
 	}
-	/* The rounds, checked longest ago first: a query checked within the period is not due, nor is any after it. */
+	/*
+	 * The rounds, checked longest ago first: a query checked within the period is not due, nor is any after it. One the scrub cannot take (slow, suspect, or about to take its own turn) has had its round, and goes to the back as if checked, so that queries it will not take never stand between the scrub and those it would.
+	 */
 	if (n == 0)
 		dlist_foreach_modify(iter, &scrub_rounds)
 		{
 			DeltaQuery *d = dlist_container(DeltaQuery, rounds_node, iter.cur);
 
-			if (d->checked > TimestampTzPlusMilliseconds(now, -(int64) kyber_delta_check_seconds * 1000) || ++looked > 4 * KYBER_FAMILY_MAX_QUERIES)
+			if (d->checked > TimestampTzPlusMilliseconds(now, -(int64) kyber_delta_check_seconds * 1000) || ++looked > KYBER_SCRUB_LOOK)
 				break;
-			if (!scrubbable(d->query, k))
+			if (!scrubbable(d->query))
+			{
+				d->checked = now;
+				dlist_delete(&d->rounds_node);
+				dlist_push_tail(&scrub_rounds, &d->rounds_node);
+				continue;
+			}
+			if (k != NULL && d->query->kept != k)
 				continue;
 			k = d->query->kept;
 			scrub_take(d->query);
@@ -7085,6 +7131,9 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 				INSTR_TIME_SUBTRACT(member_ended, member_started);
 				turns[nturns].elapsed_us = INSTR_TIME_GET_MICROSEC(member_ended);
 				members_elapsed += turns[nturns].elapsed_us;
+				/* Its own time at once, so that a later member's error leaves it charged for what it took; the share of what the batch shared is added once every member is done. */
+				if (m->delta->outcome)
+					m->delta->outcome->elapsed_ms = turns[nturns].elapsed_us / 1000.0;
 			}
 			nturns++;
 		}
@@ -7105,7 +7154,7 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 			shared = Max(INSTR_TIME_GET_MICROSEC(prepare_ended) - members_elapsed, 0) / nturns;
 			for (i = 0; i < nturns; i++)
 				if (turns[i].q->delta->outcome)
-					turns[i].q->delta->outcome->elapsed_ms = (turns[i].elapsed_us + shared) / 1000.0;
+					turns[i].q->delta->outcome->elapsed_ms += shared / 1000.0;
 		}
 		/* What a key cost: its own probes and merge, and its share of what the batch's probes share, as a family's runs are counted (run_batch). It falls at once and rises slowly: a process descheduled mid-probe says nothing of the probe. */
 		if (nturns > 0 && one_offs == offs)

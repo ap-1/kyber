@@ -237,8 +237,8 @@ typedef struct ByRel
 
 /*
  * A committed transaction, and the tables it wrote (nrels -1: more than RECENT_RELS). `newest` is
- * the newest xid of every commit recorded up to this one, so that a scan from the newest commit
- * back stops where every older commit is one a snapshot shows by its xmin alone. Both are in 64
+ * the newest xid of every commit recorded up to this one, so that the newest of the commits the ring
+ * has let go of is the `newest` of the last it let go of. Both are in 64
  * bits: a database no commit writes keeps its last commits here for longer than 32 can compare.
  */
 typedef struct Recent
@@ -247,8 +247,12 @@ typedef struct Recent
 	uint64		newest;
 	XLogRecPtr	lsn;
 	int			nrels;
+	uint16		chain;			/* the commit before it in its bucket of recent_heads, as its slot + 1; 0 ends the bucket */
 	Oid			rels[RECENT_RELS];
 } Recent;
+
+/* A slot + 1 of the ring fits recent_heads and `chain`, and a bucket is the low bits of a hash. */
+StaticAssertDecl(RECENT < PG_UINT16_MAX && (RECENT & (RECENT - 1)) == 0, "RECENT is a power of two that fits a uint16");
 
 /*
  * What a streamed transaction's changes reached so far, one list for the top-level transaction and
@@ -303,6 +307,7 @@ typedef struct State
 	Recent	   *recent;
 	int			recent_next;
 	int			recent_count;
+	uint16	   *recent_heads;	/* the ring's commits by a hash of their xids, RECENT buckets each of the newest one's slot + 1 (0: none), the rest chained through `chain` */
 	/* the newest xid, in 64 bits, and the end of the last, of the commits the ring has let go of to make room; 0 while it has let go of none */
 	uint64		dropped_newest;
 	XLogRecPtr	dropped_lsn;
@@ -1134,22 +1139,42 @@ report_hit(LogicalDecodingContext *ctx, DSub *sub, TransactionId xid, XLogRecPtr
 	OutputPluginWrite(ctx, true);
 }
 
-static bool
-in_ring(State *st, uint64 xid)
+/* Which bucket of recent_heads a commit's xid falls in: the low 32 bits are enough to spread them. */
+static inline int
+recent_bucket(uint64 xid)
 {
-	int			i;
+	return murmurhash32((uint32) xid) & (RECENT - 1);
+}
 
-	for (i = 0; i < st->recent_count; i++)
-		if (st->recent[i].xid == xid)
-			return true;
-	return false;
+/* The slot of the recent ring that holds a commit, by its xid in 64 bits, or -1 when the ring does not hold it. */
+static int
+recent_slot(State *st, uint64 xid)
+{
+	int			v;
+
+	for (v = st->recent_heads[recent_bucket(xid)]; v != 0; v = st->recent[v - 1].chain)
+		if (st->recent[v - 1].xid == xid)
+			return v - 1;
+	return -1;
+}
+
+/* Whether a recent commit wrote a relation the read set depends on. */
+static bool
+recent_reaches(DSub *sub, Recent *r)
+{
+	bool		reaches = r->nrels < 0;
+	int			j;
+
+	for (j = 0; j < r->nrels && !reaches; j++)
+		reaches = depends_on(sub, r->rels[j]);
+	return reaches;
 }
 
 /*
  * Reports, for a read set just registered, every recent commit its snapshot does not show that
- * wrote a relation it depends on: one line per commit, as a hit of that commit. A snapshot shows
- * every xid before its xmin, so the scan back from the newest commit ends at the first whose
- * `newest` precedes the xmin: it and every commit before it are shown.
+ * wrote a relation it depends on: one line per commit, as a hit of that commit.
+ *
+ * The ring is in commit order. A commit the snapshot shows had ended when the snapshot was taken, and so had every commit before it, which the snapshot shows too but those still in progress for it: committed and not yet visible, held back by a synchronous standby. So the scan goes newest first only as far as the first commit the snapshot shows, and the commits before it that it does not show are found from the other end, each xid of the snapshot's list in progress looked up in the ring by its xid. Under a long transaction, whose xid keeps the snapshot's xmin far back, this reads the commits since the snapshot rather than the whole ring.
  *
  * The ring keeps the last RECENT commits that wrote anything. A commit decoded before them that the snapshot does not show (one a synchronous standby holds back while that many others commit without waiting for it; a query it reached already counts on this too, since its rerun leaves a commit it does not show to be reported again here) is in the snapshot's list of transactions in progress and has committed by the commit log: each such one the ring no longer holds reaches the read set, whatever it wrote, which costs a rerun once it shows. Its commit ended before the last commit the ring let go of, so reporting it there lowers how far the worker says it got below every position a client that saw it could hold.
  */
@@ -1157,34 +1182,34 @@ static void
 report_recent(LogicalDecodingContext *ctx, State *st, DSub *sub, Snap *snap)
 {
 	uint64		xmin = full_xid(snap->xmin);
-	int			i;
+	int			scanned;
 	ListCell   *lc;
 
-	for (i = 0; i < st->recent_count; i++)
+	for (scanned = 0; scanned < st->recent_count; scanned++)
 	{
-		Recent	   *r = &st->recent[(st->recent_next - 1 - i + RECENT) % RECENT];
-		bool		reaches = r->nrels < 0;
-		int			j;
+		Recent	   *r = &st->recent[(st->recent_next - 1 - scanned + RECENT) % RECENT];
 
-		if (r->newest < xmin)
-			return;
+		/* Older than the xmin in 64 bits, where 32 could not tell after a long quiet. */
 		if (r->xid < xmin || snap_shows(snap, (TransactionId) r->xid))
-			continue;
-		for (j = 0; j < r->nrels && !reaches; j++)
-			reaches = depends_on(sub, r->rels[j]);
-		if (reaches)
+			break;
+		if (recent_reaches(sub, r))
 			report_hit(ctx, sub, (TransactionId) r->xid, r->lsn);
 	}
-	if (st->dropped_newest == 0 || st->dropped_newest < xmin)
-		return;
 	foreach(lc, snap->xip)
 	{
 		TransactionId xid = (TransactionId) lfirst_oid(lc);
 		uint64		full = full_xid(xid);
+		int			slot = recent_slot(st, full);
 
-		if (st->dropped_newest < full || !TransactionIdDidCommit(xid) || in_ring(st, full))
+		if (slot >= 0)
+		{
+			/* One the scan above did not reach: older than the first commit the snapshot shows. */
+			if ((st->recent_next - 1 - slot + RECENT) % RECENT >= scanned && recent_reaches(sub, &st->recent[slot]))
+				report_hit(ctx, sub, xid, st->recent[slot].lsn);
 			continue;
-		report_hit(ctx, sub, xid, st->dropped_lsn);
+		}
+		if (st->dropped_newest != 0 && full <= st->dropped_newest && TransactionIdDidCommit(xid))
+			report_hit(ctx, sub, xid, st->dropped_lsn);
 	}
 }
 
@@ -1947,6 +1972,7 @@ kyber_startup(LogicalDecodingContext *ctx, OutputPluginOptions *opt, bool is_ini
 	st->key = makeStringInfo();
 	st->new_key = makeStringInfo();
 	st->recent = MemoryContextAllocZero(st->cxt, sizeof(Recent) * RECENT);
+	st->recent_heads = MemoryContextAllocZero(st->cxt, sizeof(uint16) * RECENT);
 	ctl.keysize = sizeof(Oid);
 	ctl.entrysize = sizeof(ByRel);
 	ctl.hcxt = st->cxt;
@@ -2272,10 +2298,18 @@ note_commit(State *st, TransactionId xid, XLogRecPtr end_lsn)
 	if (st->recent_count == RECENT)
 	{
 		/* Its `newest` covers every commit before it, so it is the newest of all the ring has let go of. */
+		uint16	   *link = &st->recent_heads[recent_bucket(r->xid)];
+
 		st->dropped_newest = r->newest;
 		st->dropped_lsn = r->lsn;
+		while (*link != 0 && *link != st->recent_next + 1)
+			link = &st->recent[*link - 1].chain;
+		if (*link != 0)
+			*link = r->chain;
 	}
 	r->xid = full;
+	r->chain = st->recent_heads[recent_bucket(full)];
+	st->recent_heads[recent_bucket(full)] = st->recent_next + 1;
 	r->newest = st->recent_count > 0 ? Max(full, st->recent[(st->recent_next - 1 + RECENT) % RECENT].newest) : full;
 	r->lsn = end_lsn;
 	r->nrels = st->nrels;

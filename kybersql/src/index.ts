@@ -9,6 +9,7 @@
 //   await using live = await db.watch(listTodos, { owner }, { onAdded(e) {} });           // the same query, live
 //   await db.end();
 import { type As, as as identityAs, type Cancel, connect, control, endsTransaction, execute, executeRows, refuse, SESSION_RESET, writes, type Field, type Link, type Naming, type PgHandle, type Typed } from "./client.ts";
+import { Lanes } from "./lanes.ts";
 import { LiveManager, type LiveQuery, sameColumns, staleColumns, type Statement, type WatchOptions } from "./live.ts";
 import { type Options, resolve } from "./options.ts";
 import { type PostgresQuery, type StandardQueryV1, standardQuery, type StandardTypedV1 } from "./standard.ts";
@@ -290,45 +291,91 @@ function identityOf(identity: unknown): As | undefined {
   return names.length ? identityAs(names, values) : undefined;
 }
 
-/** How long a connection waits for a cancel request to go out before it goes back to the pool. */
-const CANCEL_WAIT_MS = 5000;
+/**
+ * Gives a reserved connection back closed: left in a transaction, postgres.js closes it on release.
+ * `cancels` is how many cancel requests may still reach it, each of which can stop one BEGIN.
+ */
+async function close(h: PgHandle & { release(): void }, cancels = 0): Promise<void> {
+  for (let i = 0; i <= cancels; i++) if (await control(h, "begin").then(() => true, () => false)) break;
+  h.release();
+}
 
 /**
  * Runs a statement with a signal on a connection of its own. A cancel request names a backend, not a
  * statement: pipelined, it could stop whatever runs next there, another caller's write among them,
  * and a statement already on the wire behind a slow one could not be taken back. Here nothing is
- * behind it, and the connection goes back to the pool only once the request has been answered.
+ * behind it. Once its abort has sent one, the connection is closed rather than given back: the
+ * request can still arrive after the statement has ended (postgres.js stops waiting for the server
+ * to take it after its cancel_timeout), and would stop whatever ran there next.
  */
 async function alone<T>(link: Link, s: Statement<T>, as?: As): Promise<T> {
-  const cancel = s.cancel!;
-  const { signal } = cancel;
-  if (signal.aborted) throw signal.reason;
+  const cancel = s.cancel;
+  const signal = cancel?.signal;
+  if (signal?.aborted) throw signal.reason;
   const refusal = refuse(s.text, true);
   if (refusal) throw refusal;
   const h = await new Promise<Awaited<ReturnType<Link["sql"]["reserve"]>>>((resolve, reject) => {
-    const abort = () => reject(signal.reason);
-    signal.addEventListener("abort", abort, { once: true });
+    const abort = () => reject(signal!.reason);
+    signal?.addEventListener("abort", abort, { once: true });
     link.sql.reserve().then(
       (h) => {
-        signal.removeEventListener("abort", abort);
+        signal?.removeEventListener("abort", abort);
         // Aborted while it waited for a connection: it has been told, and the connection was never used.
-        if (signal.aborted) h.release();
+        if (signal?.aborted) h.release();
         else resolve(h);
       },
       (e) => {
-        signal.removeEventListener("abort", abort);
+        signal?.removeEventListener("abort", abort);
         reject(translate(e));
       },
     );
   });
+  const ran = run(h, link, s, "alone", as);
+  // As an identity, the session is put back once the statement's transaction has ended, pipelined right behind it on this connection, whatever its outcome.
+  const reset = as ? settled(control(h, SESSION_RESET)) : undefined;
+  const ranAt = settled(ran);
   try {
-    return await run(h, link, s, "alone", as);
+    return await ran;
   } finally {
-    const release = () => h.release();
-    if (cancel.request) void Promise.race([cancel.request, new Promise((r) => setTimeout(r, CANCEL_WAIT_MS).unref())]).then(release);
-    else release();
+    // Closed, the session goes with it: nothing to put back.
+    if (cancel?.request) void close(h, 1);
+    else {
+      if (reset) await putBack(h, reset, (await ranAt).at);
+      h.release();
+    }
   }
 }
+
+/** Runs a statement as an identity on one of the client's lanes (lanes.ts), pipelined with others' there. */
+function onLane<T>(lanes: Lanes, link: Link, s: Statement<T>, as: As): Promise<T> {
+  const refusal = refuse(s.text, true);
+  if (refusal) return Promise.reject(refusal);
+  return lanes.run(as, (h, as) => run(h, link, s, "alone", as), () => alone(link, s, as));
+}
+
+/** A promise's outcome, and when it came: rejecting never. */
+function settled(p: Promise<unknown>): Promise<{ ok: boolean; at: number }> {
+  return p.then(
+    () => ({ ok: true, at: performance.now() }),
+    () => ({ ok: false, at: performance.now() }),
+  );
+}
+
+/**
+ * Waits for a reset sent behind a statement as an identity, and sends it again where it did not
+ * take: it failed (a cancel can land on it, since a cancel names the backend), or something of the
+ * statement's ran on the connection after it (a refused plan's rerun). A connection whose session
+ * could not be put back is not given back to the pool as it is: it is left in a transaction, which
+ * postgres.js closes on release.
+ */
+async function putBack(h: PgHandle, reset: Promise<{ ok: boolean; at: number }>, after: number): Promise<void> {
+  const first = await reset;
+  if (first.ok && first.at >= after) return;
+  for (let i = 0; i < 2; i++) if ((await settled(control(h, SESSION_RESET))).ok) return;
+  await control(h, "begin").catch(() => {});
+}
+
+
 
 /** A result whose columns are not the ones its query was typed for: the database changed since. */
 function stale(fields: readonly Field[], names: readonly string[]): never {
@@ -358,13 +405,13 @@ class Tx implements Transaction {
   readonly #h: PgHandle;
   readonly #link: Link;
   readonly #rows: RowDecoder;
-  /** How many savepoints the whole transaction has made, which names each. */
-  readonly #made: { n: number };
+  /** How many savepoints the whole transaction has made, which names each, and its statements' signals. */
+  readonly #made: { n: number; cancels: Cancel[] };
   #ended = false;
   /** The nested transaction open on it, which ends with it. */
   #inner: Tx | undefined;
 
-  constructor(h: PgHandle, link: Link, rows: RowDecoder, made: { n: number } = { n: 0 }) {
+  constructor(h: PgHandle, link: Link, rows: RowDecoder, made: { n: number; cancels: Cancel[] } = { n: 0, cancels: [] }) {
     this.#h = h;
     this.#link = link;
     this.#rows = rows;
@@ -377,6 +424,11 @@ class Tx implements Transaction {
     if (tx.#inner) Tx.end(tx.#inner);
   }
 
+  /** How many cancel requests its statements' aborts sent: each may reach the connection yet. */
+  static cancels(tx: Tx): number {
+    return tx.#made.cancels.filter((c) => c.request).length;
+  }
+
   query(q: unknown, input?: unknown, options?: QueryOptions): Promise<any> {
     if (this.#ended) return Promise.reject(ended());
     // It would run inside the nested transaction, and be undone with it after resolving.
@@ -385,6 +437,7 @@ class Tx implements Transaction {
       const s = statementOf(q, input, options?.signal, this.#rows);
       // The COMMIT that follows would answer COMMIT with nothing open, and the function's writes would read as committed.
       if (endsTransaction(s.text)) throw new TypeError("A transaction ends with its function: it commits when the function resolves, and rolls back when it throws");
+      if (s.cancel) this.#made.cancels.push(s.cancel);
       return run(this.#h, this.#link, s, "transaction");
     } catch (e) {
       // A value that cannot be bound rejects the statement, as a server's error would, rather than throwing where it is written.
@@ -439,13 +492,15 @@ class Scope implements Queryable {
   readonly #link: Link;
   readonly #rows: RowDecoder;
   readonly #manager: LiveManager;
+  readonly #lanes: Lanes;
   readonly #as: As | undefined;
   readonly #identity: Identity | undefined;
 
-  constructor(link: Link, rows: RowDecoder, manager: LiveManager, identity?: Identity) {
+  constructor(link: Link, rows: RowDecoder, manager: LiveManager, lanes: Lanes, identity?: Identity) {
     this.#link = link;
     this.#rows = rows;
     this.#manager = manager;
+    this.#lanes = lanes;
     this.#as = identity && identityOf(identity);
     this.#identity = this.#as && identity;
   }
@@ -453,7 +508,8 @@ class Scope implements Queryable {
   query(q: unknown, input?: unknown, options?: QueryOptions): Promise<any> {
     try {
       const s = statementOf(q, input, options?.signal, this.#rows);
-      return s.cancel ? alone(this.#link, s, this.#as) : run(this.#link.sql, this.#link, s, "pool", this.#as);
+      if (s.cancel) return alone(this.#link, s, this.#as);
+      return this.#as ? onLane(this.#lanes, this.#link, s, this.#as) : run(this.#link.sql, this.#link, s, "pool");
     } catch (e) {
       // A value that cannot be bound rejects the statement, as a server's error would, rather than throwing where it is written.
       return Promise.reject(e);
@@ -496,17 +552,30 @@ class Scope implements Queryable {
       } catch (e) {
         // Ended before what ends it is sent: a statement issued behind it would run outside the transaction, and persist.
         Tx.end(tx);
-        await control(h, "rollback").catch(() => {});
+        const rolledBack = control(h, "rollback").catch(() => {});
+        // As an identity, the session is put back once the transaction has ended: what a rollback leaves (a session's advisory lock, a statement prepared in SQL) too.
+        const reset = this.#as ? settled(control(h, SESSION_RESET)) : undefined;
+        await rolledBack;
+        if (reset) await putBack(h, reset, 0);
         throw e;
       }
       Tx.end(tx);
-      // What a statement in it set for the session, as the identity, is put back before it commits, and commits with it. In a failed transaction the reset fails as every statement does, and the COMMIT answers ROLLBACK, which undoes it all.
-      if (this.#as) await control(h, SESSION_RESET.join("; ")).catch(() => {});
-      // A COMMIT of a failed transaction answers ROLLBACK: it did not commit.
-      if ((await control(h, "commit")) === "ROLLBACK") throw new Error("The transaction did not commit: a statement in it failed");
+      // A COMMIT of a failed transaction answers ROLLBACK: it did not commit. What COMMIT runs (a deferred trigger, a WITH HOLD cursor's query) runs as the identity, and the session is put back behind it.
+      const committed = control(h, "commit");
+      const reset = this.#as ? settled(control(h, SESSION_RESET)) : undefined;
+      let tag: string;
+      try {
+        tag = await committed;
+      } finally {
+        if (reset) await putBack(h, reset, 0);
+      }
+      if (tag === "ROLLBACK") throw new Error("The transaction did not commit: a statement in it failed");
       return value;
     } finally {
-      h.release();
+      // A cancel request a statement's abort sent may arrive yet, and would stop whatever ran there next: the connection is closed instead.
+      const cancels = Tx.cancels(tx);
+      if (cancels) void close(h, cancels);
+      else h.release();
     }
   }
 }
@@ -515,6 +584,8 @@ export class Postgres {
   readonly #link: Link;
   readonly #rows: RowDecoder;
   readonly #manager: LiveManager;
+  /** The connections identities' statements are pipelined on. */
+  readonly #lanes: Lanes;
   /** The client's own statements, as its own role. */
   readonly #own: Scope;
   /** The server live queries go to, when not this client's own. */
@@ -523,12 +594,14 @@ export class Postgres {
   /** A URL, or options, or both, the options winning; libpq's environment variables fill in what neither names. Connects at the first statement. */
   constructor(url?: string | Options, options: Options = {}) {
     if (typeof url === "object") [url, options] = [undefined, url];
-    this.#link = connect(resolve(url, options), Math.max(1, options.max ?? 10));
+    const max = Math.max(1, options.max ?? 10);
+    this.#link = connect(resolve(url, options), max);
+    this.#lanes = new Lanes(this.#link.sql, max);
     this.#rows = rowDecoder(new Types());
     const { host: _host, port: _port, database: _database, ...credentials } = options;
     this.#elsewhere = options.live ? connect(resolve(options.live, credentials), Math.max(1, options.max ?? 10)) : undefined;
     this.#manager = new LiveManager(this.#link, this.#elsewhere);
-    this.#own = new Scope(this.#link, this.#rows, this.#manager);
+    this.#own = new Scope(this.#link, this.#rows, this.#manager, this.#lanes);
   }
 
   /** A statement as text, with `$1`, `$2` placeholders and its row typed by hand: every row the statement returned. */
@@ -574,13 +647,14 @@ export class Postgres {
    * parameters, role and settings share one rerun.
    */
   as(identity: Identity): Queryable {
-    return new Scope(this.#link, this.#rows, this.#manager, identity);
+    return new Scope(this.#link, this.#rows, this.#manager, this.#lanes, identity);
   }
 
   /** Closes every connection, the live queries' included, once what was sent is answered. */
   async end(): Promise<void> {
     await this.#manager.end();
     await this.#elsewhere?.end();
+    await this.#lanes.end();
     await this.#link.end();
   }
 }
