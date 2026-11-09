@@ -2,7 +2,7 @@
 # PGDG's apt repository (apt.postgresql.org) on Debian or Ubuntu, as root, as in a container: Postgres servers to install kyber into, or what building kyber against one takes.
 #
 #   packaging/pgdg.sh server <major>...   # postgresql-<major>, with no cluster made by the package
-#   packaging/pgdg.sh build <major>...    # pg_config, the headers and PGXS, and a C compiler
+#   packaging/pgdg.sh build <major>...    # pg_config (from postgresql-client-<major>), the headers and PGXS, and a C compiler
 #
 # A major still in testing (19, until its release) comes from PGDG's component of its own, which apt takes as it would a release. The build leaves out the clang and LLVM postgresql-server-dev asks for, which only build bitcode, and the build turns that off (with_llvm=no).
 set -euo pipefail
@@ -29,7 +29,10 @@ case "$what" in
     done
     ;;
   build)
-    apt-get install -y -qq --no-install-recommends build-essential libpq-dev libssl-dev libkrb5-dev git > /dev/null
+    # pg_config for each major comes with its client.
+    clients=()
+    for major in "$@"; do clients+=("postgresql-client-$major"); done
+    apt-get install -y -qq --no-install-recommends build-essential libpq-dev libssl-dev libkrb5-dev git postgresql-common "${clients[@]}" > /dev/null
     dir="$(mktemp -d)"
     for major in "$@"; do (cd "$dir" && apt-get download -qq "postgresql-server-dev-$major"); done
     # Last, since apt takes nothing more once a package is in with dependencies missing.
