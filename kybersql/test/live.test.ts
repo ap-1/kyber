@@ -657,17 +657,23 @@ describe("one rerun per shared query", { skip }, () => {
     });
     try {
       await isLocked;
-      const since = (await admin.query<{ now: string }>("select now()::text as now"))[0]!.now;
       const subscribing = subscriber.query<{ id: string }>("select id::text from kyber.subscribe(7700000099, 'select 1 as x')");
       subscribing.catch(() => {});
+      // What waits on the lock as a worker starts. Before Postgres 18 a backend is not in pg_stat_activity until it has finished starting, so it is the one with no row there; from 18 its row says what it is, with no database yet, which a running worker has.
+      const startingWorker = async (other?: number) =>
+        (await admin.query<{ pid: number }>("select l.pid from pg_locks l left join pg_stat_activity a using (pid) where l.relation = 'pg_db_role_setting'::regclass and not l.granted and (a.pid is null or (a.backend_type = 'kyber worker' and a.datname is null))")).map((w) => w.pid).find((pid) => pid !== other);
+      const appears = async (other?: number) => {
+        for (const deadline = Date.now() + 20_000; Date.now() < deadline; await sleep(25)) {
+          const pid = await startingWorker(other);
+          if (pid !== undefined) return pid;
+        }
+        return undefined;
+      };
       // The worker it starts waits on the lock before it says it runs; this ends it there, as a recovery conflict or the end of the backend that started it would.
-      let ended = false;
-      for (const deadline = Date.now() + 20_000; !ended && Date.now() < deadline; await sleep(25)) {
-        const [w] = await admin.query<{ pid: number }>(`select pid from pg_stat_activity where backend_type = 'kyber worker' and wait_event_type = 'Lock' and backend_start >= $1::timestamptz`, [since]);
-        if (w) ended = (await admin.query<{ ok: boolean }>("select pg_terminate_backend($1) as ok", [w.pid]))[0]!.ok;
-      }
-      assert.ok(ended, "a worker waited on the lock");
-      await sleep(200);
+      const first = await appears();
+      assert.ok(first !== undefined, "a worker waited on the lock");
+      assert.equal((await admin.query<{ ok: boolean }>("select pg_terminate_backend($1) as ok", [first]))[0]!.ok, true);
+      assert.ok((await appears(first)) !== undefined, "another worker started");
       release();
       await holding;
       const [row] = await subscribing;
