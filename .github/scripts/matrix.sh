@@ -1,12 +1,15 @@
 #!/usr/bin/env bash
 # What each push runs on one Postgres major: the extension built with warnings as errors, pg_regress, the driver's whole suite with the oracle, the slot tests with every transaction streamed, and the tests that need a build with faults planted.
 #
-#   .github/scripts/matrix.sh <major> [oracle rounds]
+#   .github/scripts/matrix.sh <major> <part> [oracle rounds]
+#
+# <part> is `shared`, the tests that use the one server, after pg_regress; or `own`, the tests that start servers of their own, then the streaming pass and the faults build's tests. Each takes about six minutes, and run on one machine they slow each other down: a delta test's choice of a probe or a run follows what each costs, so they run on two machines.
 #
 # Expects Postgres under /usr/lib/postgresql/<major>/bin (install-postgres.sh) and kybersql/node_modules. For a throwaway machine: it installs into that Postgres with sudo and leaves its cluster behind. It runs every stage it can and exits nonzero if any failed; a failed build ends it, since nothing after one would test this code.
 set -uo pipefail
 major="${1:?a Postgres major version}"
-rounds="${2:-3}"
+part="${2:?shared or own}"
+rounds="${3:-3}"
 cd "$(dirname "$0")/../.." || exit 2
 root="$PWD"
 bin="/usr/lib/postgresql/$major/bin"
@@ -17,7 +20,7 @@ logs="${RUNNER_TEMP:-/tmp}/kyber-matrix"
 mkdir -p "$logs"
 failures=()
 summary="${GITHUB_STEP_SUMMARY:-/dev/null}"
-echo "| Postgres $major | Result | Seconds |" >> "$summary"
+echo "| Postgres $major, $part | Result | Seconds |" >> "$summary"
 echo "| --- | --- | --- |" >> "$summary"
 
 stage_began=0
@@ -110,29 +113,27 @@ begin "Start a cluster"
 if restart; then finish start ""; else cat "$log" | tail -20; finish start "the server did not start"; give_up; fi
 psql_ -c "drop extension if exists kyber cascade" -c "create extension kyber" 2>&1 | grep -v NOTICE
 
-begin "pg_regress"
-if make -C extension installcheck PG_CONFIG="$bin/pg_config" PGPORT="$port" PGHOST=/tmp PGUSER=postgres with_llvm=no > "$logs/regress.log" 2>&1; then
-  tail -2 "$logs/regress.log"
-  finish regress ""
-else
-  tail -20 "$logs/regress.log"
-  cat extension/test/regression.diffs 2> /dev/null | head -150
-  finish regress "make installcheck failed"
+if [ "$part" = shared ]; then
+  begin "pg_regress"
+  if make -C extension installcheck PG_CONFIG="$bin/pg_config" PGPORT="$port" PGHOST=/tmp PGUSER=postgres with_llvm=no > "$logs/regress.log" 2>&1; then
+    tail -2 "$logs/regress.log"
+    finish regress ""
+  else
+    tail -20 "$logs/regress.log"
+    cat extension/test/regression.diffs 2> /dev/null | head -150
+    finish regress "make installcheck failed"
+  fi
 fi
 
-# The tests that start servers of their own run beside the rest: most of their time is waiting for those servers, and each half is about six minutes run alone.
 own=(test/replica.test.ts test/slot-server.test.ts test/server.test.ts)
-shared=()
+files=()
 for file in kybersql/test/*.test.ts; do
   file="${file#kybersql/}"
-  case " ${own[*]} " in *" $file "*) ;; *) shared+=("$file") ;; esac
+  case " ${own[*]} " in *" $file "*) [ "$part" = own ] && files+=("$file") ;; *) [ "$part" = shared ] && files+=("$file") ;; esac
 done
-begin "The driver's suite, with the oracle ($rounds rounds)"
-tests own "${own[@]}" &
-tests shared "${shared[@]}" &
-wait
-verdict="$(cat "$logs/own.verdict" "$logs/shared.verdict")"
-finish suite "$(echo "$verdict" | paste -sd ';' -)"
+begin "The driver's tests: $part ($rounds rounds of the oracle)"
+tests "$part" "${files[@]}"
+finish suite "$(cat "$logs/$part.verdict")"
 crashes="$(grep 'terminated by signal' "$log" | grep -v 'signal 9' | sed -E 's/^.* (background worker|server process)/\1/' | sort | uniq -c | head -5)"
 if [ -n "$crashes" ]; then
   stage_began=$SECONDS
@@ -141,7 +142,7 @@ if [ -n "$crashes" ]; then
   finish crashes "a process of the shared server died of a signal: $(echo "$crashes" | head -1 | cut -c1-160)"
 fi
 
-if [ "$major" -ge 16 ]; then
+if [ "$part" = own ] && [ "$major" -ge 16 ]; then
   begin "The slot tests, every transaction streamed as it is written"
   psql_ -c "alter system set debug_logical_replication_streaming = immediate" -c "select pg_reload_conf()" > /dev/null
   sleep 1
@@ -150,8 +151,10 @@ if [ "$major" -ge 16 ]; then
   finish streaming "$(cat "$logs/streaming.verdict")"
 fi
 
-begin "A build with faults planted, and the tests that need one"
-if build "-DKYBER_FAULTS" && restart; then
+[ "$part" = own ] && begin "A build with faults planted, and the tests that need one"
+if [ "$part" != own ]; then
+  :
+elif build "-DKYBER_FAULTS" && restart; then
   allowed_skip='KYBER_FAULTS has no skip here'
   tests faults --test-name-pattern="built wrong|late cleanup|KYBER_FAULTS" test/delta.test.ts test/tenants.test.ts
   finish faults "$(cat "$logs/faults.verdict")"
@@ -160,8 +163,8 @@ else
 fi
 
 if [ "${#failures[@]}" -gt 0 ]; then
-  echo "=== Postgres $major failed:"
+  echo "=== Postgres $major, $part, failed:"
   printf '%s\n' "${failures[@]}"
   exit 1
 fi
-echo "=== Postgres $major passed"
+echo "=== Postgres $major, $part, passed"

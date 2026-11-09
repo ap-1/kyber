@@ -5,24 +5,26 @@ on:
     branches:
       - next
       - ci
+      - "integration-*"
 
 permissions:
   contents: read
 
-# A newer push to the branch this work happens on replaces the run of the last one; every push to next is tested.
+# A newer push to a working branch replaces the run of the last one; every push to next is tested.
 concurrency:
   group: matrix-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref_name == 'ci' }}
+  cancel-in-progress: ${{ github.ref_name != 'next' }}
 
 jobs:
   postgres:
-    name: Postgres ${{ matrix.postgres }}
+    name: Postgres ${{ matrix.postgres }}, ${{ matrix.part }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
         postgres: [14, 15, 16, 17, 18, 19]
+        part: [shared, own]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -36,12 +38,12 @@ jobs:
       - name: Install Postgres ${{ matrix.postgres }}
         run: .github/scripts/install-postgres.sh ${{ matrix.postgres }}
       - name: Build and test
-        run: .github/scripts/matrix.sh ${{ matrix.postgres }} 3
+        run: .github/scripts/matrix.sh ${{ matrix.postgres }} ${{ matrix.part }} 3
       - name: Keep the logs of a failure
         if: ${{ !success() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: logs-${{ matrix.postgres }}
+          name: logs-${{ matrix.postgres }}-${{ matrix.part }}
           retention-days: 7
           path: |
             ${{ runner.temp }}/kyber-matrix/
