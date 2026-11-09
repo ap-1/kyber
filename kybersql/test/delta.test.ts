@@ -10,7 +10,7 @@ import { dropWithWorker, liveSkip, Reader, sleep } from "./helpers.ts";
 const url = process.env.KYBER_TEST_PG;
 const skip = await liveSkip(url);
 
-type Server = { memory: number; queries: number; subscriptions: number; reruns: number; deltas: number; delta_queries: number; delta_breaks: number; delta_checks: number; delta_mismatches: number; delta_revalidations: number; probes: number; probe_ms: number; probe_wait_ms: number; run_ms: number; run_wait_ms: number; probation_passes: number; probation_failures: number; off_path: number; scrubs: number; families: number };
+type Server = { memory: number; queries: number; subscriptions: number; reruns: number; deltas: number; delta_queries: number; delta_breaks: number; delta_checks: number; delta_mismatches: number; delta_revalidations: number; probes: number; probe_ms: number; probe_wait_ms: number; run_ms: number; run_wait_ms: number; probation_passes: number; probation_failures: number; off_path: number; off_path_statements: { statement: string; why: string }[]; scrubs: number; families: number };
 
 describe("the delta path", { skip }, () => {
   const db = url ? Object.assign(new URL(url), { pathname: "/kyber_test_delta" }).href : "";
@@ -1149,7 +1149,7 @@ describe("the delta path", { skip }, () => {
   });
 
   // A wrong built result is a bug of the delta path's: no change a commit or a catalog sweep misses can make one here. So a build for tests (-DKYBER_FAULTS) plants one, a text value built with a character too and a digest that agrees with it, which only the check can find.
-  test("a result built wrong is found by the check, counted, and repaired", { timeout: 60_000 }, async (t) => {
+  test("a result built wrong is found by the check, counted and repaired, and its statement stays on runs while the server is up", { timeout: 60_000 }, async (t) => {
     const [{ faults }] = (await sql.query<{ faults: string | null }>("select current_setting('kyber.delta_faults', true) as faults")) as [{ faults: string | null }];
     if (faults === null) return t.skip("kyber was built without -DKYBER_FAULTS, which plants the wrong result this needs");
     const restart = async () => {
@@ -1177,9 +1177,12 @@ describe("the delta path", { skip }, () => {
         b = await server();
       }
       assert.equal(b.delta_mismatches - a.delta_mismatches, 1, "the check found it, and counted it");
+      assert.equal(b.off_path - a.off_path, 1, "and took the statement off the path");
+      assert.deepEqual(b.off_path_statements[0], { statement: text, why: "check" }, "which kyber.server() names, with what found it");
       await live.sync();
       assert.deepEqual(live.data, await sql.query(text), "the run that followed repaired it");
       assert.equal(live.repairCount, 0, "the worker repaired it, not the client");
+      await same(live, text, [], () => sql.query(`update ${tab} set title = 'again' where id = 67`), rerun, "off the path, its next change runs");
       await live.close();
     } finally {
       await admin.query("alter database kyber_test_delta reset kyber.delta_faults");
@@ -1210,6 +1213,7 @@ describe("the delta path", { skip }, () => {
       const b = await server();
       assert.equal(reader.drain().at(-1)!.value.find((r) => r.id === 26)?.title, "changed", "the state delivered is the run's");
       assert.deepEqual([b.probation_failures - a.probation_failures, b.off_path - a.off_path], [1, 1], "counted, and the statement is off the path");
+      assert.deepEqual(b.off_path_statements[0], { statement: text, why: "probation" }, "which kyber.server() names, with what found it");
       await same(live, text, [], () => sql.query(`update ${tab} set title = 'again' where id = 66`), rerun, "off the path, it runs");
       // A new worker, with no fault planted: the statement stays off, and another goes through its probation and onto the path.
       await admin.query("alter database kyber_test_delta reset kyber.delta_faults");
@@ -1384,7 +1388,7 @@ describe("the delta path", { skip }, () => {
     }
   });
 
-  test("a result built wrong is repaired by the scrub within moments, not a check period", { timeout: 60_000 }, async (t) => {
+  test("a result built wrong is repaired by the scrub within moments, not a check period, and its statement stays on runs", { timeout: 60_000 }, async (t) => {
     const [{ faults }] = (await sql.query<{ faults: string | null }>("select current_setting('kyber.delta_faults', true) as faults")) as [{ faults: string | null }];
     if (faults === null) return t.skip("kyber was built without -DKYBER_FAULTS, which plants the wrong result this needs");
     const restart = async () => {
@@ -1407,8 +1411,11 @@ describe("the delta path", { skip }, () => {
       for (const deadline = Date.now() + 20_000; b.delta_mismatches === a.delta_mismatches && Date.now() < deadline; await sleep(20)) b = await server();
       assert.equal(b.delta_mismatches - a.delta_mismatches, 1, "a scrub found it");
       assert.ok(Date.now() - started < 10_000, `within moments: ${Date.now() - started} ms`);
+      assert.equal(b.off_path - a.off_path, 1, "and took the statement off the path");
+      assert.deepEqual(b.off_path_statements[0], { statement: text, why: "scrub" }, "which kyber.server() names, with what found it");
       await live.sync();
       assert.deepEqual(live.data, await sql.query(text), "and the run that followed repaired it");
+      await same(live, text, [], () => sql.query(`update ${tab} set title = 'again' where id = 64`), rerun, "off the path, its next change runs");
       await live.close();
     } finally {
       await admin.query("alter database kyber_test_delta reset kyber.delta_faults");

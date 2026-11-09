@@ -12,7 +12,7 @@ const [A, A2, R, MEMBER, RMEMBER, STATS, NOBODY] = ["a", "a2", "r", "member", "r
 const roles = [MEMBER, RMEMBER, A, A2, R, STATS, NOBODY];
 const HIDDEN = "<insufficient privilege>";
 const secret = "TENANT_B_SECRET_LITERAL";
-type Report = { coarse: number; coarse_queries: { statement: string; tables: string; queries: number }[] };
+type Report = { coarse: number; coarse_queries: { statement: string; tables: string; queries: number }[]; off_path: number; off_path_statements: { statement: string; why: string }[] };
 
 describe("what kyber.server() shows of another role's statements", { skip }, () => {
   const at = (user?: string) => Object.assign(new URL(url!), { pathname: `/${name}`, ...(user ? { username: user } : {}) }).href;
@@ -106,5 +106,41 @@ describe("what kyber.server() shows of another role's statements", { skip }, () 
       await first.close();
     }
     await until(sql, (r) => r.coarse_queries.length === 0);
+  });
+  test("a statement a result built wrong takes off the delta path is named only to who could read its text", { timeout: 60_000 }, async (t) => {
+    const [{ faults }] = (await sql.query<{ faults: string | null }>("select current_setting('kyber.delta_faults', true) as faults")) as [{ faults: string | null }];
+    if (faults === null) return t.skip("kyber was built without -DKYBER_FAULTS, which plants the wrong result that takes a statement off the path");
+    const restart = async () => {
+      await admin.query(`select pg_terminate_backend(pid) from pg_stat_activity where datname = '${name}' and backend_type = 'kyber worker'`);
+      for (let i = 0; i < 100 && (await admin.query(`select 1 from pg_replication_slots where database = '${name}' and active`)).length > 0; i++) await sleep(50);
+    };
+    // One value built wrong, and each statement's first change on probation, where a run finds it.
+    await admin.query(`alter database ${name} set kyber.delta_faults = 1`);
+    await admin.query(`alter database ${name} set kyber.delta_probation = 1`);
+    await restart();
+    const offText = `select id, note from dz where note <> '${secret}' order by id`;
+    try {
+      const live = await as(A).watch<{ id: number; note: string }>(offText, [], { key: (r) => r.id });
+      const before = (await report(sql)).off_path;
+      await sql.query("update dz set note = 'y' where id = 1");
+      await live.sync();
+      await until(sql, (r) => r.off_path === before + 1);
+      const shown = { statement: offText, why: "probation" };
+      for (const who of [A, MEMBER, STATS]) assert.deepEqual((await report(as(who))).off_path_statements[0], shown, who);
+      assert.deepEqual((await report(sql)).off_path_statements[0], shown, "a superuser");
+      for (const who of [NOBODY, A2, R]) {
+        assert.deepEqual((await report(as(who))).off_path_statements[0], { statement: HIDDEN, why: "probation" }, who);
+        assert.ok(!(await raw(as(who))).includes(secret), who);
+      }
+      await live.close();
+      // Nobody subscribes to it now: still only those who could read it then, and pg_read_all_stats.
+      await until(sql, (r) => r.coarse_queries.length === 0);
+      assert.equal((await report(as(A))).off_path_statements[0]!.statement, offText);
+      assert.equal((await report(as(NOBODY))).off_path_statements[0]!.statement, HIDDEN);
+    } finally {
+      await admin.query(`alter database ${name} reset kyber.delta_faults`);
+      await admin.query(`alter database ${name} reset kyber.delta_probation`);
+      await restart();
+    }
   });
 });
