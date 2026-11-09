@@ -2,7 +2,7 @@
 
 Most apps do not need live queries. This page lays out what people use today to keep a view current, and where Kyber sits among those options, so you can tell whether it fits your case.
 
-## What Kyber is
+## Kyber in brief
 
 Kyber makes a Postgres `SELECT` live on a server you run. It has a few defining traits:
 
@@ -12,7 +12,7 @@ Kyber makes a Postgres `SELECT` live on a server you run. It has a few defining 
 - **Self-hosted and server-side.** It is a C extension in your Postgres and a Node driver in your server. Your app serves the results to its own clients.
 - **A preview**, for Postgres 14 to 19.
 
-## When something else fits better
+## Cases for other tools
 
 | Your situation | Consider |
 | --- | --- |
@@ -71,10 +71,10 @@ On Neon, in public beta since October 2026, [Neon Realtime](https://neon.com/doc
 
 [Hasura](https://hasura.io/docs/2.0/subscriptions/postgres/livequery/execution/) serves GraphQL subscriptions over any Postgres by polling: it batches subscriptions that differ only in their variables into one SQL query, run every second by default.
 
-## What adopting Kyber takes
+## The cost of adopting Kyber
 
 - Building the extension for your Postgres and running `CREATE EXTENSION kyber` in each database, as a superuser.
-- `wal_level = logical` before Postgres 19, which takes a restart, and adds WAL on updates of wide rows ([measured](design.md#the-slot)).
+- Setting `wal_level = logical` before Postgres 19, which takes a restart, and adds WAL on updates of wide rows ([measured](design.md#the-slot)).
 - One background worker and one logical replication slot per database with live queries.
-- Its worker runs inside your server. A crash of that process makes Postgres restart every session, as for any extension's crash ([Production](production.md#what-a-worker-crash-does)).
+- Its worker runs inside your server. A crash of that process makes Postgres restart every session, as for any extension's crash ([Production](production.md#worker-crashes)).
 - Your own way to carry results from your server to its clients.

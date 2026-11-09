@@ -23,7 +23,7 @@ await using live = await db.watch<{ id: number; title: string }>(
 console.log("first result", live.data); // live.data stays current as commits change it
 ```
 
-With that running, these writes in `psql`:
+With that running, these writes in `psql` print the lines below. Bob's row is outside the result, so it prints nothing.
 
 ```sql
 insert into todos values (2, 'ada', 'Ship it');
@@ -31,8 +31,6 @@ update todos set title = 'Write the quickstart' where id = 1;
 insert into todos values (3, 'bob', 'Not for ada');
 delete from todos where id = 2;
 ```
-
-print the lines below. Bob's row is outside the result, so it prints nothing.
 
 ```
 first result [ { id: 1, title: 'Write the docs' } ]

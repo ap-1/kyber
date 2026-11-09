@@ -2,7 +2,7 @@
 
 A Postgres client whose queries can also be read live.
 
-It is part of [Kyber](../README.md), a preview for self-hosted Postgres 14 to 19, and runs in a server process, on Node 24 or later. Live queries need the [kyber](../extension/README.md) extension in the database; every other query runs on any Postgres.
+It is part of [Kyber](../README.md), a preview for self-hosted Postgres 14 to 19, and runs in a server process, on Node 18.18 or later in the 18 line and 20.4 or later. A file that uses `await using`, as these examples do, needs Node 24 to run as written; for older Node, compile it with TypeScript to ES2022 or lower. Live queries need the [kyber](../extension/README.md) extension in the database; every other query runs on any Postgres.
 
 ```ts
 import { Postgres } from "kybersql";
