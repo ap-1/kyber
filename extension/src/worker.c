@@ -224,6 +224,8 @@ typedef struct SubFloor
 #define COARSE_REPORT_MS 1000
 #define COARSE_REPORT_SIZE 2048
 #define COARSE_STATEMENT_BYTES 200
+#define COARSE_ROWS 16
+#define COARSE_ROW_OWNERS 8
 /* How long a statement that needs a database's worker gone waits for it; and how long the mark that keeps another from starting outlives a backend that died. */
 #define CLOSE_WAIT_MS 10000
 #define CLOSE_MARK_MS 60000
@@ -248,6 +250,18 @@ typedef enum SlotState
 } SlotState;
 
 /* Shared memory: a worker per database, and the condition variable its clients wait on. */
+/*
+ * A row of kyber.server()'s report of the queries read whole: its JSON in the report's text, and the roles that subscribed to its statement, each of which may read it (nowners -1: more than fit, so only a role that reads all statistics may).
+ */
+typedef struct CoarseRow
+{
+	uint16		off;
+	uint16		len;
+	int32		queries;
+	int32		nowners;
+	Oid			owners[COARSE_ROW_OWNERS];
+} CoarseRow;
+
 typedef struct KyberDb
 {
 	Oid			dboid;
@@ -281,7 +295,9 @@ typedef struct KyberDb
 	uint64		overran;		/* the key's hash of the query that ended the last worker; 0 for none */
 	uint64		checks;			/* the read sets changes were checked against one by one */
 	int32		ncoarse;		/* queries whose last run read a table whole, so that every write to it reruns them */
-	char		coarse[COARSE_REPORT_SIZE];	/* a JSON array of the commonest of them */
+	int32		ncoarse_rows;
+	CoarseRow	coarse_rows[COARSE_ROWS];	/* the commonest of them */
+	char		coarse[COARSE_REPORT_SIZE];	/* their rows' JSON */
 	uint64		memory;			/* what its budget counts, in bytes */
 	uint64		max_memory;		/* the budget, in bytes; 0 for none */
 	uint64		decoding;		/* what the decoding of transactions holds beside it, in bytes */
@@ -438,7 +454,7 @@ claim_slot(KyberDb *db, Oid dboid)
 	db->overran = 0;
 	db->checks = 0;
 	db->ncoarse = 0;
-	strcpy(db->coarse, "[]");
+	db->ncoarse_rows = 0;
 	db->memory = 0;
 	db->max_memory = 0;
 	db->decoding = 0;
@@ -1082,6 +1098,9 @@ slot_wait_json(StringInfo s, pid_t worker, SlotState slot, TimestampTz since)
 
 			if (proc == NULL || proc->wait_event_info != WAIT_EVENT_CLIENT_WRITE)
 				continue;
+			/* What a backend waits on is shown as pg_stat_activity shows it. */
+			if (!has_privs_of_role(GetUserId(), ROLE_PG_READ_ALL_STATS) && !has_privs_of_role(GetUserId(), b->st_userid))
+				continue;
 			if (!first)
 				appendStringInfoChar(s, ',');
 			first = false;
@@ -1504,6 +1523,34 @@ kyber_log_standby_snapshot(PG_FUNCTION_ARGS)
 	PG_RETURN_LSN(LogStandbySnapshot());
 }
 
+/*
+ * The report of the queries read whole, each statement and its tables only to a role pg_stat_activity would show them to: one with the privileges of a role that subscribed to it, as it shows a session's query to one with the privileges of that session's role, or one that reads all statistics. Any other gets Postgres's own placeholder, and the count.
+ */
+static void
+coarse_json(StringInfo s, const KyberDb *db)
+{
+	bool		all = has_privs_of_role(GetUserId(), ROLE_PG_READ_ALL_STATS);
+	int			i;
+
+	appendStringInfoChar(s, '[');
+	for (i = 0; i < db->ncoarse_rows; i++)
+	{
+		const CoarseRow *row = &db->coarse_rows[i];
+		bool		visible = all;
+		int			j;
+
+		for (j = 0; j < row->nowners && !visible; j++)
+			visible = has_privs_of_role(GetUserId(), row->owners[j]);
+		if (i > 0)
+			appendStringInfoChar(s, ',');
+		if (visible)
+			appendBinaryStringInfo(s, db->coarse + row->off, row->len);
+		else
+			appendStringInfo(s, "{\"statement\":\"<insufficient privilege>\",\"tables\":\"<insufficient privilege>\",\"queries\":%d}", row->queries);
+	}
+	appendStringInfoChar(s, ']');
+}
+
 PG_FUNCTION_INFO_V1(kyber_server);
 Datum
 kyber_server(PG_FUNCTION_ARGS)
@@ -1517,7 +1564,6 @@ kyber_server(PG_FUNCTION_ARGS)
 	uint64		bytes;
 	uint64		request_bytes;
 	uint64		evictions;
-	char		coarse[COARSE_REPORT_SIZE];
 	uint64		recycles;
 	TimestampTz recycled_at;
 
@@ -1527,7 +1573,6 @@ kyber_server(PG_FUNCTION_ARGS)
 	initStringInfo(&s);
 	db = find_db(MyDatabaseId, NULL);
 	kyber_delivery_stats(&bytes, &request_bytes, &evictions);
-	strcpy(coarse, "[]");
 	/* Copied under the lock and written out after it: an allocation that fails under a spinlock would leave it held. */
 	memset(&copy, 0, sizeof(copy));
 	SpinLockAcquire(&shared->mutex);
@@ -1537,8 +1582,6 @@ kyber_server(PG_FUNCTION_ARGS)
 	slot = db && copy.pid != 0 ? copy.slot : SLOT_NONE;
 	slot_since = copy.slot_since;
 	worker_pid = copy.pid;
-	if (db)
-		memcpy(coarse, copy.coarse, COARSE_REPORT_SIZE);
 	recycles = db ? copy.recycles : 0;
 	recycled_at = db ? copy.recycled_at : 0;
 	appendStringInfo(&s, "{\"preloaded\":true,\"enabled\":%s,\"standby\":%s,\"worker\":%d,\"epoch\":" UINT64_FORMAT ",\"queries\":%d,\"subscriptions\":%d,\"reruns\":" UINT64_FORMAT ",\"families\":" UINT64_FORMAT ",\"family_queries\":" UINT64_FORMAT ",\"plans\":%d,\"deltas\":" UINT64_FORMAT ",\"delta_queries\":%d,\"delta_breaks\":" UINT64_FORMAT ",\"delta_checks\":" UINT64_FORMAT ",\"delta_mismatches\":" UINT64_FORMAT ",\"delta_revalidations\":" UINT64_FORMAT ",\"probes\":" UINT64_FORMAT ",\"probation_passes\":" UINT64_FORMAT ",\"probation_failures\":" UINT64_FORMAT ",\"off_path\":%d,\"scrubs\":" UINT64_FORMAT ",\"batches\":" UINT64_FORMAT ",\"checks\":" UINT64_FORMAT ",\"coarse\":%d,\"memory\":" UINT64_FORMAT ",\"max_memory\":" UINT64_FORMAT ",\"decoding\":" UINT64_FORMAT ",\"processed\":\"%X/%X\",\"undelivered_bytes\":" UINT64_FORMAT ",\"request_bytes\":" UINT64_FORMAT ",\"evictions\":" UINT64_FORMAT ",\"conflicts\":" UINT64_FORMAT,
@@ -1559,7 +1602,9 @@ kyber_server(PG_FUNCTION_ARGS)
 		escape_json(&s, timestamptz_to_str(recycled_at));
 	else
 		appendStringInfoString(&s, "null");
-	appendStringInfo(&s, ",\"coarse_queries\":%s}", coarse);
+	appendStringInfoString(&s, ",\"coarse_queries\":");
+	coarse_json(&s, &copy);
+	appendStringInfoChar(&s, '}');
 	PG_RETURN_TEXT_P(cstring_to_text(s.data));
 }
 
@@ -2486,6 +2531,9 @@ drop_sub(Sub *s)
 	hash_search(subs, &s->id, HASH_REMOVE, NULL);
 	q->members = list_delete_ptr(q->members, s);
 	pfree(s);
+	/* Who may read its statement in the report follows who subscribes. */
+	if (q->coarse)
+		coarse_changed = true;
 	if (q->members == NIL)
 		drop_query(q);
 }
@@ -3121,6 +3169,8 @@ read_requests(void)
 			MemoryContextSwitchTo(q->cxt);
 			q->members = lappend(q->members, s);
 			MemoryContextSwitchTo(cxt);
+			if (q->coarse)
+				coarse_changed = true;
 			mark_dirty(q);
 			((SubEntry *) hash_search(subs, &r->id, HASH_ENTER, NULL))->sub = s;
 			budget_charge(q);
@@ -5195,8 +5245,12 @@ report_coarse(void)
 		const char *statement;
 		const char *tables;
 		int			queries;
+		int			nowners;
+		Oid			owners[COARSE_ROW_OWNERS];
 	} Row;
-	Row			rows[16];
+	Row			rows[COARSE_ROWS];
+	CoarseRow	out[COARSE_ROWS];
+	int			nout = 0;
 	int			nrows = 0;
 	HASH_SEQ_STATUS seq;
 	QueryEntry *qe;
@@ -5211,19 +5265,38 @@ report_coarse(void)
 	while ((qe = hash_seq_search(&seq)) != NULL)
 	{
 		LiveQuery  *q = qe->query;
+		ListCell   *lc;
 
 		if (q->coarse == NULL || q->dead)
 			continue;
 		for (i = 0; i < nrows; i++)
 			if (strcmp(rows[i].statement, q->query) == 0 && strcmp(rows[i].tables, q->coarse) == 0)
 				break;
-		if (i < nrows)
-			rows[i].queries++;
-		else if (nrows < lengthof(rows))
-			rows[nrows++] = (Row) {q->query, q->coarse, 1};
+		if (i == nrows)
+		{
+			if (nrows == lengthof(rows))
+				continue;
+			rows[nrows++] = (Row) {q->query, q->coarse, 0, 0};
+		}
+		rows[i].queries++;
+		foreach(lc, q->members)
+		{
+			Oid			owner = ((Sub *) lfirst(lc))->owner;
+			int			j;
+
+			for (j = 0; j < rows[i].nowners; j++)
+				if (rows[i].owners[j] == owner)
+					break;
+			if (rows[i].nowners >= 0 && j == rows[i].nowners)
+			{
+				if (j == COARSE_ROW_OWNERS)
+					rows[i].nowners = -1;
+				else
+					rows[i].owners[rows[i].nowners++] = owner;
+			}
+		}
 	}
 	initStringInfo(&json);
-	appendStringInfoChar(&json, '[');
 	for (i = 0; i < nrows; i++)
 	{
 		Row			row = rows[i];
@@ -5238,23 +5311,28 @@ report_coarse(void)
 		rows[i] = rows[best];
 		rows[best] = row;
 		statement = pnstrdup(rows[i].statement, pg_mbcliplen(rows[i].statement, strlen(rows[i].statement), COARSE_STATEMENT_BYTES));
-		appendStringInfoString(&json, i ? ",{\"statement\":" : "{\"statement\":");
+		appendStringInfoString(&json, "{\"statement\":");
 		escape_json(&json, statement);
 		appendStringInfoString(&json, ",\"tables\":");
 		escape_json(&json, rows[i].tables);
 		appendStringInfo(&json, ",\"queries\":%d}", rows[i].queries);
 		pfree(statement);
-		/* Room left for the closing bracket and the terminator. */
-		if (json.len + 2 > COARSE_REPORT_SIZE)
+		if (json.len > COARSE_REPORT_SIZE)
 		{
 			json.len = before;
 			break;
 		}
+		out[nout].off = before;
+		out[nout].len = json.len - before;
+		out[nout].queries = rows[i].queries;
+		out[nout].nowners = rows[i].nowners;
+		memcpy(out[nout].owners, rows[i].owners, sizeof(rows[i].owners));
+		nout++;
 	}
-	appendStringInfoChar(&json, ']');
-	json.data[json.len] = '\0';
 	SpinLockAcquire(&shared->mutex);
-	memcpy(my_db->coarse, json.data, json.len + 1);
+	memcpy(my_db->coarse, json.data, json.len);
+	memcpy(my_db->coarse_rows, out, sizeof(CoarseRow) * nout);
+	my_db->ncoarse_rows = nout;
 	SpinLockRelease(&shared->mutex);
 	pfree(json.data);
 }
@@ -8492,7 +8570,7 @@ kyber_worker_main(Datum arg)
 	my_db->failure[0] = '\0';
 	sync_read = sync_done = my_db->sync_done = my_db->sync_asked;
 	my_db->ncoarse = 0;
-	strcpy(my_db->coarse, "[]");
+	my_db->ncoarse_rows = 0;
 	SpinLockRelease(&shared->mutex);
 
 	/*

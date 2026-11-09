@@ -351,7 +351,7 @@ Worker CPU per write that reaches none of 10,000 live queries, on Postgres 18, a
 | `tenant = 1 and owner = $1`, `int4`, index on both, one tenant | 5.0 to 5.5 ms | 0.039 to 0.051 ms |
 | `tenant = 1 and owner = $1`, `text` owner, one tenant | 5.8 to 6.7 ms | 0.041 to 0.050 ms |
 
-Precision follows the plan, so a plan change can move a query from row-level to table-level with no sign in its result. A query that loses it is never refused, but `kyber.server()` says so: `coarse` counts the queries whose last run read a table whole, and `coarse_queries` names the commonest statements, with their tables and how many queries run each, the first 200 bytes of each, as many as fit in 2 kB. The report is made again at most once a second.
+Precision follows the plan, so a plan change can move a query from row-level to table-level with no sign in its result. A query that loses it is never refused, but `kyber.server()` says so: `coarse` counts the queries whose last run read a table whole, and `coarse_queries` names the commonest statements, with their tables and how many queries run each, the first 200 bytes of each, as many as fit in 2 kB. The report is made again at most once a second. A statement can hold a literal, so its text and tables are shown as `pg_stat_activity` shows a session's query: to a role with the privileges of a role that subscribed to it, or that reads all statistics (`pg_read_all_stats`). Any other role gets `<insufficient privilege>` in their place, and the count.
 
 Three of the twenty rounds with the new build read 0.16 to 0.18 ms: an autoanalyze fell in them, which then ran every query on the table again, as it no longer does. A write that reaches one query reran it once in every shape.
 
