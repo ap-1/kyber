@@ -1,7 +1,7 @@
 // Live queries. A live query is its statement's result, read again after every commit that can
 // change it and compared with the last one, so every state it delivers is one Postgres returned.
 //
-// Live queries need the kyber extension, preloaded: its worker reruns each query inside the server
+// Live queries need the kyber extension: its worker reruns each query inside the server
 // and sends the edits of each changed result (the Server class below). A server without it refuses
 // a live query, saying what to do.
 import { randomBytes } from "node:crypto";
@@ -589,8 +589,7 @@ function parseLsn(text: string): bigint {
   return (BigInt(`0x${hi}`) << 32n) | BigInt(`0x${lo}`);
 }
 
-const NOT_INSTALLED = "Live queries need the kyber extension, which this database does not have: install it on the server, add it to the server's preloaded libraries (shared_preload_libraries = 'kyber', and a restart), then CREATE EXTENSION kyber.";
-const NOT_PRELOADED = "Live queries need the kyber extension preloaded, which it is not on this server: shared_preload_libraries = 'kyber', and a restart. CREATE EXTENSION kyber is done.";
+const NOT_INSTALLED = "Live queries need the kyber extension, which this database does not have: install its files on the server, then CREATE EXTENSION kyber.";
 
 export class LiveManager {
   readonly #link: Link;
@@ -664,7 +663,11 @@ export class LiveManager {
       if (left <= 0) throw new LiveError(`The live query did not catch up within ${timeout} ms`);
       // The worker is asked every time, though it may have said it passed the target: it knows of a catalog change only from a queue of messages, sent after the commit it decoded.
       if (current) reached = await server.wait(target, Math.min(left, 5000), sub);
-      else await this.#progress(Math.min(left, 50));
+      else {
+        // Made again since: its new result is what has to reach the target.
+        reached = false;
+        await this.#progress(Math.min(left, 50));
+      }
     }
   }
 
@@ -692,15 +695,14 @@ export class LiveManager {
     return sub;
   }
 
-  /** This client's way to the worker, once the server is known to have one: without the extension, preloaded, a live query refuses to start. */
+  /** This client's way to the worker, once the server is known to have one: without the extension, a live query refuses to start. */
   #start(): Promise<Server> {
     this.#starting ??= (async () => {
       const link = this.#elsewhere ?? this.#link;
       const there = (text: string): Promise<Result> => execute(link.sql, text, [], true);
       const installed = (await there("select 1 from pg_extension where extname = 'kyber'")).rows.length > 0;
       if (!installed) throw new LiveError(NOT_INSTALLED);
-      const [server, walLevel, version] = (await there("select kyber.server(), current_setting('wal_level'), current_setting('server_version_num')::int")).rows[0]!;
-      if (server === null) throw new LiveError(NOT_PRELOADED);
+      const [walLevel, version] = (await there("select current_setting('wal_level'), current_setting('server_version_num')::int")).rows[0]!;
       // From Postgres 19, the worker's slot switches logical WAL on at replica, with no restart.
       if (walLevel !== "logical" && !(walLevel === "replica" && Number(version) >= 190000)) throw new LiveError(`Live queries need wal_level = logical, and this server has wal_level = ${walLevel}: set it, and restart.`);
       return (this.#server = new Server(

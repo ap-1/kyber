@@ -4,7 +4,7 @@
 //
 //   env -u NODE_COMPAT nub extension/test/hunt/hostile.ts --bin <bin> --port <port> --log <server log> --out <file> [--only <regex>] [--big]
 //
-// The server must be a throwaway, with kyber preloaded: this stops its worker, drops its roles and kills its backends.
+// The server must be a throwaway: this stops its worker, drops its roles and kills its backends.
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -58,20 +58,28 @@ const read = (l: Live, ms = 3000, until: (bodies: string[]) => boolean = (b) => 
   }
   return bodies;
 };
+/** A worker that ends as its idle time runs out takes with it a request it had not read, and says so by its epoch: a client subscribes again. */
+const workerWent = (body: string | undefined) => body !== undefined && /^\{"epoch":\d+\}$/.test(body);
 const first = (query: string, o: Parameters<typeof subscribe>[1] = {}): string => {
-  const l = subscribe(query, o);
-  if (!l) return "subscribe refused";
-  const body = read(l, 30_000, undefined, { user: o.user, db: o.db })[0] ?? "no result";
-  // What a live query holds counts against kyber.max_worker_memory until it ends: one left behind would refuse the next case's.
-  q(`select kyber.unsubscribe(${l.id})`, { user: o.user, db: o.db });
-  return body;
+  for (let i = 0; ; i++) {
+    const l = subscribe(query, o);
+    if (!l) return "subscribe refused";
+    const body = read(l, 30_000, undefined, { user: o.user, db: o.db })[0] ?? "no result";
+    // What a live query holds counts against kyber.max_worker_memory until it ends: one left behind would refuse the next case's.
+    q(`select kyber.unsubscribe(${l.id})`, { user: o.user, db: o.db });
+    if (i < 3 && workerWent(body)) continue;
+    return body;
+  }
 };
 const liveOn = (query: string, o: Parameters<typeof subscribe>[1] = {}): Live => {
-  const l = subscribe(query, o);
-  if (!l) throw new Error(`could not subscribe: ${query}`);
-  const b = read(l, 30_000, undefined, { user: o.user, db: o.db });
-  if (b.length === 0) throw new Error(`no first result: ${query}`);
-  return l;
+  for (let i = 0; ; i++) {
+    const l = subscribe(query, o);
+    if (!l) throw new Error(`could not subscribe: ${query}`);
+    const b = read(l, 30_000, undefined, { user: o.user, db: o.db });
+    if (b.length === 0) throw new Error(`no first result: ${query}`);
+    if (i < 3 && workerWent(b[0])) continue;
+    return l;
+  }
 };
 const must = (cond: boolean, what: string) => {
   if (!cond) throw new Error(what);
@@ -1145,8 +1153,16 @@ test("DROP DATABASE with its worker running, ALLOW_CONNECTIONS off, and the slot
   q(`create database h_d1`, { db: "postgres" });
   q(`create extension kyber`, { db: "h_d1" });
   must(first("select 1", { db: "h_d1" }).includes('"rows"'), "first");
-  // A hook stops the worker first, whose active slot would keep the statement out even WITH (FORCE).
-  must(q(`drop database h_d1`, { db: "postgres" }).ok, "dropped with its worker running");
+  if (JSON.parse(q(`select kyber.server()`).out).preloaded) {
+    // A hook stops the worker first, whose active slot would keep the statement out even WITH (FORCE).
+    must(q(`drop database h_d1`, { db: "postgres" }).ok, "dropped with its worker running");
+  } else {
+    // No hook: the statement is refused, and closing the database ends the worker.
+    must(!q(`drop database h_d1 with (force)`, { db: "postgres" }).ok, "refused with its worker running");
+    q(`alter database h_d1 allow_connections false`, { db: "postgres" });
+    for (let i = 0; i < 100 && q(`select 1 from pg_replication_slots where database = 'h_d1'`, { db: "postgres" }).out !== ""; i++) await sleep(50);
+    must(q(`drop database h_d1 with (force)`, { db: "postgres" }).ok, "dropped once closed");
+  }
   must(q(`select 1 from pg_replication_slots where database = 'h_d1'`, { db: "postgres" }).out === "", "no slot left");
   q(`create database h_d2`, { db: "postgres" });
   q(`create extension kyber`, { db: "h_d2" });

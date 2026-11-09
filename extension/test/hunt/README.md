@@ -1,10 +1,11 @@
 # The crash hunt
 
-Kyber is a preloaded C extension. Postgres treats any child that dies abnormally as possible shared-memory corruption: a SIGSEGV or SIGABRT in its worker, or in a backend running its observer, ends every session on the server and reinitializes it. So every remaining bug in its C is an outage of the customer's whole database, and this directory is how they are looked for. [RESULTS.md](./RESULTS.md) is the last full run, what it found, and what it does not prove.
+Kyber is a C extension. Postgres treats any child that dies abnormally as possible shared-memory corruption: a SIGSEGV or SIGABRT in its worker, or in a backend running its observer, ends every session on the server and reinitializes it. So every remaining bug in its C is an outage of the customer's whole database, and this directory is how they are looked for. [RESULTS.md](./RESULTS.md) is the last full run, what it found, and what it does not prove.
 
 ```sh
 extension/test/hunt/hunt.sh 18.6 <work directory> <free port>
 extension/test/hunt/hunt.sh 14.24 <work directory> <free port>
+HUNT_NO_PRELOAD=1 extension/test/hunt/hunt.sh 19rc1 <work directory> <free port>   # with nothing preloaded
 ```
 
 That builds everything from the release tarball and runs every part below on one version, exiting nonzero on any finding. Each part also runs alone; its first lines say how. On a throwaway machine only: it stops and kills what it starts, and its servers are unprotected.

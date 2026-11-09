@@ -42,7 +42,7 @@ wal_level = logical
 max_replication_slots = 40
 max_wal_senders = 40
 max_connections = 200
-shared_preload_libraries = 'kyber'
+${HUNT_NO_PRELOAD:+#}shared_preload_libraries = 'kyber'
 fsync = off
 full_page_writes = off
 max_wal_size = 4GB
@@ -61,7 +61,7 @@ url="postgres://postgres@127.0.0.1:$port/postgres"
 n() { node --experimental-strip-types --no-warnings "$@"; }
 if want suites; then
   run regress make -C /tmp/ext installcheck PG_CONFIG="$bin/pg_config" PGPORT="$port" PGHOST=/tmp PGUSER=postgres
-  run driver bash -c "cd /kyber/kybersql && KYBER_TEST_PG='$url' KYBER_ORACLE=2 node --experimental-strip-types --no-warnings --test 'test/**/*.test.ts'"
+  run driver bash -c "cd /kyber/kybersql && KYBER_TEST_PG='$url' KYBER_ORACLE=2 node --experimental-strip-types --no-warnings --test --test-force-exit --test-concurrency=1 'test/**/*.test.ts'"
 fi
 want corpus && run corpus n "$here/corpus.ts" --bin "$bin" --port "$port" --log "$log" --source "$source" --libdir "$libdir" --contrib --out "$results/corpus"
 want hostile && run hostile n "$here/hostile.ts" --bin "$bin" --port "$port" --log "$log" --out "$results/hostile.md"

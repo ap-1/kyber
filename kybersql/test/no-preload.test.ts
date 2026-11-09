@@ -1,0 +1,288 @@
+// A server that does not preload kyber: a cluster of the test's own at Postgres's defaults, where
+// CREATE EXTENSION is the whole install. Its binaries are those of the test server, its port free from the test
+// server's plus 70. On 19 its wal_level is the default, replica; before 19 it is logical, as Postgres needs.
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { appendFileSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import { after, afterEach, before, describe, test } from "node:test";
+import { Postgres } from "../src/index.ts";
+import { freePort, liveSkip, Reader, sleep } from "./helpers.ts";
+
+const url = process.env.KYBER_TEST_PG;
+const skipped = await liveSkip(url);
+const until = async (what: string, ms: number, check: () => Promise<boolean>): Promise<void> => {
+  const deadline = Date.now() + ms;
+  while (!(await check())) {
+    if (Date.now() > deadline) assert.fail(`Not within ${ms} ms: ${what}`);
+    await sleep(20);
+  }
+};
+
+describe("no preload: CREATE EXTENSION is the whole install", { skip: skipped, concurrency: false }, () => {
+  let bin = "";
+  let version = 0;
+  let dir = "";
+  let port = 0;
+  let admin: Postgres;
+  const clients: Postgres[] = [];
+  const databases: string[] = [];
+  const client = (...args: ConstructorParameters<typeof Postgres>): Postgres => {
+    const c = new Postgres(...args);
+    clients.push(c);
+    return c;
+  };
+  const pg = (args: string[]) => execFileSync(join(bin, "pg_ctl"), ["-D", dir, "-o", `-p ${port} -k /tmp`, "-l", `${dir}.log`, "-w", ...args], { stdio: "ignore", env: { ...process.env, LANG: "en_US.UTF-8" } });
+  const at = (db: string) => `postgres://postgres@127.0.0.1:${port}/${db}`;
+  let n = 0;
+  const fresh = async (): Promise<{ name: string; sql: Postgres }> => {
+    const name = `np_${++n}`;
+    await admin.query(`create database ${name}`);
+    databases.push(name);
+    const sql = client(at(name), { max: 4 });
+    await sql.query("create extension kyber");
+    await sql.query("create table t (id int primary key, v int not null)");
+    await sql.query("insert into t select g, 0 from generate_series(1, 100) g");
+    return { name, sql };
+  };
+  const server = async (sql: Postgres) => JSON.parse((await sql.query<{ s: string }>("select kyber.server() as s"))[0]!.s);
+  const slots = async () => (await admin.query<{ slot_name: string; temporary: boolean; active: boolean; database: string }>("select slot_name, temporary, active, database from pg_replication_slots"));
+  const effective = async () => (await admin.query<{ effective_wal_level: string }>("show effective_wal_level"))[0]!.effective_wal_level;
+  const workers = async (db?: string) => (await admin.query<{ pid: number }>(`select pid from pg_stat_activity where backend_type = 'kyber worker'${db ? ` and datname = '${db}'` : ""}`)).map((r) => r.pid);
+  /** Drops a database closed to connections: the worker's slot outlasts it by a moment, and only the statement can say the slot has gone. */
+  const dropClosed = async (name: string) => {
+    await until(`the worker of ${name} ended`, 10_000, async () => (await workers(name)).length === 0);
+    await until(`${name} dropped`, 10_000, async () => {
+      try {
+        await admin.query(`drop database if exists ${name} with (force)`);
+        return true;
+      } catch (e) {
+        if ((e as { code?: string }).code !== "55006") throw e;
+        return false;
+      }
+    });
+  };
+  const endWorkers = async () => {
+    await admin.query("select pg_terminate_backend(pid) from pg_stat_activity where backend_type = 'kyber worker'");
+    await until("no worker, no slot", 30_000, async () => (await workers()).length === 0 && (await slots()).length === 0);
+  };
+
+  before(async () => {
+    const probe = new Postgres(url!, { max: 1 });
+    bin = (await probe.query<{ setting: string }>("select setting from pg_config where name = 'BINDIR'"))[0]!.setting;
+    version = Number((await probe.query<{ v: string }>("select current_setting('server_version_num') as v"))[0]!.v) / 10000 | 0;
+    await probe.end();
+    port = await freePort(Number(new URL(url!).port) + 70);
+    dir = `/tmp/kyber-no-preload-${port}`;
+    rmSync(dir, { recursive: true, force: true });
+    execFileSync(join(bin, "initdb"), ["-D", dir, "-U", "postgres", "--auth=trust", "-E", "UTF8", "--locale=C"], { stdio: "ignore", env: { ...process.env, LANG: "en_US.UTF-8" } });
+    if (version < 19) appendFileSync(join(dir, "postgresql.conf"), "wal_level = logical\n");
+    pg(["start"]);
+    admin = client(at("postgres"), { max: 2 });
+  });
+
+  // What a test left, gone before the next: a client still open would subscribe again and start another worker.
+  afterEach(async () => {
+    if (!dir) return;
+    await Promise.allSettled(clients.splice(0).map((c) => c.end()));
+    admin = client(at("postgres"), { max: 2 });
+    for (const name of databases.splice(0)) {
+      await admin.query(`alter database ${name} allow_connections false`).catch(() => {});
+      await dropClosed(name);
+    }
+    await endWorkers();
+    if (version >= 19) await until("logical WAL off", 60_000, async () => (await effective()) === "replica");
+  });
+
+  after(async () => {
+    await Promise.allSettled(clients.map((c) => c.end()));
+    if (dir) {
+      try {
+        pg(["-m", "immediate", "stop"]);
+      } catch {}
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(`${dir}.log`, { force: true });
+    }
+  });
+
+  test("a live query on a default install: a temporary slot, logical WAL on, and nothing reserved at startup", { timeout: 120_000 }, async (t) => {
+    assert.equal((await admin.query<{ s: string }>("select current_setting('shared_preload_libraries') as s"))[0]!.s, "");
+    assert.equal((await admin.query("select 1 from pg_shmem_allocations where name like 'kyber%'")).length, 0);
+    const { name, sql } = await fresh();
+    assert.equal((await admin.query("select 1 from pg_stat_activity where backend_type = 'kyber worker'")).length, 0, "nothing runs for an install with no live query");
+    // Connected before the first live query: it never loads the library, and its commits still reach the query.
+    const writer = client(at(name), { max: 1 });
+    await writer.query("select 1");
+    const live = await sql.watch<{ v: number }>("select v from t where id = 1", []);
+    assert.deepEqual(live.data, [{ v: 0 }]);
+    if (version >= 19) assert.equal(await effective(), "logical");
+    const [slot] = await slots();
+    assert.equal(slot?.temporary, true);
+    assert.equal(slot?.active, true);
+    assert.equal((await server(sql)).preloaded, false);
+    const reader = new Reader(live);
+    await reader.next();
+    await writer.query("update t set v = 1 where id = 1");
+    assert.deepEqual((await reader.next()).value, [{ v: 1 }]);
+    await live.close();
+    await sql.end();
+    await writer.end();
+    await endWorkers();
+    if (version >= 19) await until("logical WAL off", 30_000, async () => (await effective()) === "replica");
+  });
+
+  test("a restart: no slot is left, logical WAL is off, and clients come back to their results", { timeout: 120_000 }, async (t) => {
+    const { name, sql } = await fresh();
+    const live = await sql.watch<{ v: number }>("select v from t where id = 5", []);
+    const held = new Postgres(at(name), { max: 1 });
+    await held.query("select 1");
+    await admin.end().catch(() => {});
+    await held.end().catch(() => {});
+    pg(["-m", "fast", "restart"]);
+    admin = client(at("postgres"), { max: 2 });
+    await until("the query read again", 30_000, async () => {
+      await sql.query("update t set v = 9 where id = 5").catch(() => {});
+      return live.data[0]?.v === 9;
+    });
+    await live.close();
+    await sql.end();
+    await endWorkers();
+    // And with no client: the first thing the restarted server shows is no slot, and logical WAL off.
+    const second = await fresh();
+    const gone = await second.sql.watch<{ v: number }>("select v from t where id = 5", []);
+    assert.equal((await slots()).length, 1);
+    await admin.end().catch(() => {});
+    pg(["-m", "fast", "restart"]);
+    void gone.close().catch(() => {});
+    await second.sql.end().catch(() => {});
+    admin = client(at("postgres"), { max: 2 });
+    assert.equal((await slots()).length, 0, "no slot outlives the restart");
+    assert.equal((await workers()).length, 0, "and no worker starts");
+    if (version >= 19) assert.equal(await effective(), "replica");
+  });
+
+  test("a crash: Postgres forgets the worker, no slot is left, and clients come back", { timeout: 120_000 }, async (t) => {
+    const { name, sql } = await fresh();
+    const live = await sql.watch<{ v: number }>("select v from t where id = 7", []);
+    const pid = (await server(sql)).worker as number;
+    process.kill(pid, "SIGKILL");
+    await sleep(500);
+    await until("the server is back", 60_000, async () => {
+      try {
+        await admin.query("select 1");
+        return true;
+      } catch {
+        return false;
+      }
+    });
+    await until("the update reached the query", 60_000, async () => {
+      await sql.query("update t set v = v + 1 where id = 7").catch(() => {});
+      return (live.data[0]?.v ?? 0) > 0;
+    });
+    await live.close();
+  });
+
+  test("a commit decoded before it is visible, with no commit callback to say when: it reaches the query once visible, with no write after it", { timeout: 120_000 }, async (t) => {
+    const { name, sql } = await fresh();
+    const local = client(at(name), { max: 2, connection: { synchronous_commit: "local" } });
+    const live = await sql.watch<{ v: number }>("select v from t where id = 9", []);
+    const reader = new Reader(live);
+    await reader.next();
+    await local.query("alter system set synchronous_standby_names = 'nobody'");
+    await local.query("select pg_reload_conf()");
+    await sleep(300);
+    const writer = client(at(name), { max: 1, connection: { synchronous_commit: "on" } });
+    try {
+      const writing = writer.query("update t set v = 1 where id = 9").catch(() => {});
+      for (let i = 0; i < 200 && (await local.query("select 1 from pg_stat_activity where wait_event = 'SyncRep'")).length === 0; i++) await sleep(20);
+      await sleep(1300);
+      assert.deepEqual(live.data, [{ v: 0 }], "not visible, so not shown");
+      await local.query("select pg_cancel_backend(pid) from pg_stat_activity where wait_event = 'SyncRep'");
+      await writing;
+      assert.deepEqual((await reader.next()).value, [{ v: 1 }]);
+    } finally {
+      // A statement left waiting would hold everything after it.
+      await local.query("alter system reset synchronous_standby_names");
+      await local.query("select pg_reload_conf()");
+    }
+    await live.close();
+  });
+
+  test("an asynchronous commit reaches the query when the WAL writer flushes it", { timeout: 60_000 }, async (t) => {
+    const { name, sql } = await fresh();
+    const lazy = client(at(name), { max: 1, connection: { synchronous_commit: "off" } });
+    const live = await sql.watch<{ v: number }>("select v from t where id = 11", []);
+    const reader = new Reader(live);
+    await reader.next();
+    await lazy.query("update t set v = 1 where id = 11");
+    assert.deepEqual((await reader.next()).value, [{ v: 1 }]);
+    await live.close();
+  });
+
+  test("DROP DATABASE: refused while the worker holds its slot, even WITH (FORCE); ALLOW_CONNECTIONS false ends the worker first", { timeout: 60_000 }, async (t) => {
+    const { name, sql } = await fresh();
+    const live = await sql.watch<{ v: number }>("select v from t where id = 1", []);
+    await assert.rejects(admin.query(`drop database ${name} with (force)`), /is used by an active logical replication slot/);
+    await assert.rejects(admin.query(`drop database ${name}`), /is used by an active logical replication slot/);
+    assert.deepEqual(live.data, [{ v: 0 }], "the refused statement ended nothing");
+    await admin.query(`alter database ${name} allow_connections false`);
+    await dropClosed(name);
+    assert.equal((await slots()).length, 0);
+    await live.close().catch(() => {});
+  });
+
+  test("CREATE DATABASE … TEMPLATE, from a database whose worker has no subscription: Postgres ends the worker", { timeout: 60_000 }, async (t) => {
+    if (version < 19) return t.skip("BGWORKER_INTERRUPTIBLE is from Postgres 19");
+    const { name, sql } = await fresh();
+    const live = await sql.watch<{ v: number }>("select v from t where id = 1", []);
+    await live.close();
+    await sql.end();
+    assert.equal((await workers(name)).length, 1, "it stays a minute for the next subscription");
+    await admin.query(`create database ${name}_copy template ${name}`);
+    assert.equal((await workers(name)).length, 0);
+    databases.push(`${name}_copy`);
+  });
+
+  test("a role cannot lift a superuser's limit by naming it before the library loads", { timeout: 60_000 }, async (t) => {
+    const { name, sql } = await fresh();
+    await sql.query("create role np_plain login");
+    const plain = client(at(name), { max: 1 });
+    const seen = await plain.transaction(async (tx) => {
+      await tx.query("set role np_plain");
+      await tx.query("set kyber.max_result_rows = 0");
+      await tx.query("select kyber.version()");
+      return (await tx.query<{ s: string }>("select current_setting('kyber.max_result_rows') as s"))[0]!.s;
+    });
+    assert.equal(seen, "10000");
+    await plain.end();
+    await sql.query("drop role np_plain");
+  });
+
+  test("max_worker_processes full: a live query is refused with what to raise, and starts once there is room", { timeout: 120_000 }, async (t) => {
+    const { name, sql } = await fresh();
+    const made: Postgres[] = [];
+    const lives = [];
+    let refused: Error | undefined;
+    for (let i = 0; i < 10 && !refused; i++) {
+      const db = `${name}_w${i}`;
+      await admin.query(`create database ${db}`);
+      databases.push(db);
+      const c = client(at(db), { max: 2 });
+      made.push(c);
+      await c.query("create extension kyber");
+      try {
+        lives.push(await c.watch("select 1 as one"));
+      } catch (e) {
+        refused = e as Error;
+      }
+    }
+    assert.ok(refused, "a default server has eight worker processes, shared with parallel query");
+    assert.match(refused!.message, /could not start kyber's worker/);
+    assert.equal(lives.length, 7, "eight less the logical replication launcher");
+    await Promise.all(lives.map((l) => l.close()));
+    await Promise.all(made.map((c) => c.end()));
+    await endWorkers();
+    const again = await sql.watch("select 1 as one");
+    await again.close();
+  });
+});

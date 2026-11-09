@@ -538,12 +538,12 @@ describe("the client against a server", { skip }, () => {
     const dbUrl = url ? Object.assign(new URL(url), { pathname: "/kyber_test_prepared" }).href : "";
     const sql = new Postgres(dbUrl, { max: 4 });
     before(async () => {
-      await admin.query("drop database if exists kyber_test_prepared with (force)");
+      await dropWithWorker(admin, "kyber_test_prepared");
       await admin.query("create database kyber_test_prepared template template0");
     });
     after(async () => {
       await sql.end();
-      await admin.query("drop database if exists kyber_test_prepared with (force)");
+      await dropWithWorker(admin, "kyber_test_prepared");
     });
     const named = (c: Postgres, text: string) => c.query<{ n: number }>("select count(*)::int4 as n from pg_prepared_statements where statement = $1", [text]).then((r) => r[0]!.n);
     /** A Standard Query that gives its columns' decoders, each tagging its value, so a cached statement's slots show whose decoders read it. */

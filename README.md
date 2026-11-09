@@ -27,6 +27,6 @@ Plain SQL works too, its row typed by hand: `db.query<Todo>("select id, title fr
 | [`examples/reylo/`](examples/reylo/README.md) | Reylo's `.sql` imports on `kybersql`, typed from the database, run and live |
 | [`docs/design.md`](docs/design.md) | How it works, what it refuses, and what was measured |
 
-Live queries need `kyber`, preloaded and created in the database (`shared_preload_libraries = 'kyber'`, then `CREATE EXTENSION kyber`): it reruns them inside Postgres, and the client needs only an ordinary connection. Without it a live query refuses to start, saying what to do, and every other query runs on any Postgres.
+Live queries need `kyber`, created in the database (`CREATE EXTENSION kyber`, with `wal_level = logical` before Postgres 19): it reruns them inside Postgres, and the client needs only an ordinary connection. Without it a live query refuses to start, saying what to do, and every other query runs on any Postgres.
 
 MIT.

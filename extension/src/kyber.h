@@ -69,6 +69,8 @@ extern int kyber_pass_gap_ms;
 extern int kyber_delta_faults;
 extern int kyber_delta_faults_left;
 extern int kyber_exit_delay;
+/* How many MB the worker loses outside any memory context each second, from kyber.memory_faults, so that a test sees it notice. */
+extern int kyber_memory_faults;
 #endif
 
 /* observer.c */
@@ -127,6 +129,7 @@ typedef enum KyberQueued
 extern int kyber_delivery_memory;
 extern Size kyber_delivery_shmem_size(void);
 extern void kyber_delivery_shmem_init(void);
+extern void kyber_delivery_bind(void *memory, bool init);
 extern void kyber_delivery_attach(void);
 extern void kyber_delivery_set_limit(void);
 extern Size kyber_delivery_limit(void);

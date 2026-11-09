@@ -4,22 +4,38 @@ import net from "node:net";
 import { fileURLToPath } from "node:url";
 import { Postgres, type LiveBatch, type LiveEvent, type LiveQuery } from "../src/index.ts";
 
-/** Why the live tests skip on the test database: unless kyber is created in it and preloaded on its server. */
+/** Why the live tests skip on the test database: unless kyber is created in it. */
 export async function liveSkip(url: string | undefined): Promise<string | false> {
   if (!url) return "KYBER_TEST_PG names no test database";
   const sql = new Postgres(url, { max: 1 });
   try {
     const installed = (await sql.query("select 1 from pg_extension where extname = 'kyber'")).length > 0;
-    if (!installed) return "kyber is not created in the test database (CREATE EXTENSION kyber)";
-    const [{ server }] = (await sql.query<{ server: string | null }>("select kyber.server() as server")) as [{ server: string | null }];
-    return server === null ? "kyber is not preloaded on the test server (shared_preload_libraries = 'kyber')" : false;
+    return installed ? false : "kyber is not created in the test database (CREATE EXTENSION kyber)";
   } finally {
     await sql.end();
   }
 }
 
-/** Drops a test's database: a hook stops its worker first, whose active slot would keep DROP DATABASE out even WITH (FORCE). */
+/**
+ * Drops a test's database. Its worker's active slot keeps DROP DATABASE out even WITH (FORCE): preloaded, a hook stops the
+ * worker first; without the preload there is no hook, and closing the database to connections is what ends it.
+ */
 export async function dropWithWorker(admin: Postgres, name: string): Promise<void> {
+  const [{ server }] = (await admin.query<{ server: string }>("select kyber.server() as server")) as [{ server: string }];
+  const exists = (await admin.query(`select 1 from pg_database where datname = '${name}'`)).length > 0;
+  if (exists && !JSON.parse(server).preloaded) {
+    await admin.query(`alter database ${name} allow_connections false`);
+    // A worker may not have its slot yet, and its slot outlasts it by a moment: only the statement can say the slot has gone.
+    for (let t = 0; t < 600; t++) {
+      try {
+        await admin.query(`drop database ${name} with (force)`);
+        return;
+      } catch (e) {
+        if ((e as { code?: string }).code !== "55006") throw e;
+        await sleep(50);
+      }
+    }
+  }
   await admin.query(`drop database if exists ${name} with (force)`);
 }
 

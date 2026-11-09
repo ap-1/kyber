@@ -45,7 +45,7 @@ BEGIN
 END $$;
 
 -- A range on an index, and the keys of the rows returned.
-CALL live($$SELECT id FROM items WHERE owner = 'u3' AND at < '2026-01-05' ORDER BY at$$);
+CALL live($$SELECT id FROM items WHERE owner = 'u3' AND at < '2026-01-05 00:00+00' ORDER BY at$$);
 -- A sequential scan: the whole table.
 CALL live($$SELECT count(*) FROM items$$);
 -- A table without a replica identity: the whole table, even through an index.

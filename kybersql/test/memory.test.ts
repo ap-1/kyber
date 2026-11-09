@@ -6,7 +6,7 @@ import { setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
 import { LiveError, Postgres } from "../src/index.ts";
 import { faults } from "../src/live.ts";
-import { liveSkip, Reader } from "./helpers.ts";
+import { dropWithWorker, liveSkip, Reader } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skip = await liveSkip(url);
@@ -277,13 +277,15 @@ describe("kyber.max_worker_memory", { skip }, () => {
   const admin = new Postgres(url!, { max: 1 });
   const sql = new Postgres(db, { max: 6 });
   const limit = 6 * 1024 * 1024;
+  /** What a worker with nothing to speak of holds, on any build, a sanitized one with assertions among them. */
+  const atRest = (limit * 3) / 5;
   type State = { worker: number; queries: number; subscriptions: number; memory: number; max_memory: number; decoding: number };
   const server = async () => JSON.parse(((await sql.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s) as State;
   const named = (e: unknown) => e instanceof LiveError && /kyber\.max_worker_memory/.test(e.message);
   const drop = async () => {
     await admin.query("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_budget' and backend_type = 'kyber worker'");
     for (let i = 0; i < 100 && (await admin.query("select 1 from pg_replication_slots where database = 'kyber_test_budget' and active")).length > 0; i++) await sleep(50);
-    await admin.query("drop database if exists kyber_test_budget with (force)");
+    await dropWithWorker(admin, "kyber_test_budget");
   };
   /** Until the worker holds at most `bytes` by its next walk, once a second. */
   const heldBelow = async (bytes: number) => {
@@ -323,7 +325,7 @@ describe("kyber.max_worker_memory", { skip }, () => {
     const end = async () => {
       await admin.query("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_budget_full' and backend_type = 'kyber worker'");
       for (let i = 0; i < 100 && (await admin.query("select 1 from pg_replication_slots where database = 'kyber_test_budget_full' and active")).length > 0; i++) await sleep(50);
-      await admin.query("drop database if exists kyber_test_budget_full with (force)");
+      await dropWithWorker(admin, "kyber_test_budget_full");
     };
     await end();
     await admin.query("create database kyber_test_budget_full template template0");
@@ -378,11 +380,11 @@ describe("kyber.max_worker_memory", { skip }, () => {
     assert.equal((await server()).worker, worker, "the worker lived through it");
     // What the closed ones held is free again.
     await Promise.all(lives.splice(0).map((l) => l.close()));
-    await heldBelow(limit / 2);
+    await heldBelow(atRest);
     const again = await open(0);
     assert.equal(again.data.length, 4000);
     await again.close();
-    await heldBelow(limit / 2);
+    await heldBelow(atRest);
     await sql.query("update big set pad = repeat('x', 100) where id = 7");
   });
 
@@ -442,7 +444,7 @@ describe("kyber.max_worker_memory", { skip }, () => {
       await admin.query("select pg_reload_conf()");
       await admin.query("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_budget_reload' and backend_type = 'kyber worker'");
       for (let i = 0; i < 100 && (await admin.query("select 1 from pg_replication_slots where database = 'kyber_test_budget_reload' and active")).length > 0; i++) await sleep(50);
-      await admin.query("drop database if exists kyber_test_budget_reload with (force)");
+      await dropWithWorker(admin, "kyber_test_budget_reload");
     };
     await end();
     await admin.query("create database kyber_test_budget_reload template template0");
@@ -492,7 +494,7 @@ describe("kyber.max_worker_memory", { skip }, () => {
   });
 
   test("a burst of subscriptions stays within a few percent of the limit, the indexes of their read sets counted", async () => {
-    await heldBelow(limit / 2);
+    await heldBelow(atRest);
     await sql.query("create table rooms (id int primary key, room int not null)");
     await sql.query("create index on rooms (room)");
     await sql.query("insert into rooms select g, g % 3000 from generate_series(1, 60000) g");
@@ -532,7 +534,7 @@ describe("what Postgres keeps in the worker for good", { skip }, () => {
   type State = { worker: number; memory: number; recycles: number; last_recycle: string | null };
   const server = async () => JSON.parse(((await sql.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s) as State;
   before(async () => {
-    await admin.query("drop database if exists kyber_test_recycle with (force)");
+    await dropWithWorker(admin, "kyber_test_recycle");
     await admin.query("create database kyber_test_recycle");
     await admin.query(`alter database kyber_test_recycle set kyber.max_worker_memory = '${limit / 1024}kB'`);
     await sql.query("create extension kyber");
@@ -542,7 +544,7 @@ describe("what Postgres keeps in the worker for good", { skip }, () => {
   after(async () => {
     try {
       await sql.end();
-      await admin.query("drop database if exists kyber_test_recycle with (force)");
+      await dropWithWorker(admin, "kyber_test_recycle");
     } finally {
       await admin.end();
     }
@@ -599,7 +601,7 @@ describe("what a relation leaves behind in the worker", { skip }, () => {
   const drop = async () => {
     await admin.query("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_relations' and backend_type = 'kyber worker'");
     for (let i = 0; i < 100 && (await admin.query("select 1 from pg_replication_slots where database = 'kyber_test_relations' and active")).length > 0; i++) await sleep(50);
-    await admin.query("drop database if exists kyber_test_relations with (force)");
+    await dropWithWorker(admin, "kyber_test_relations");
   };
   before(async () => {
     await drop();
@@ -660,5 +662,54 @@ describe("what a relation leaves behind in the worker", { skip }, () => {
       await live.close();
     }
     await anchor.close();
+  });
+});
+
+// A worker runs for months, and memory a library's malloc keeps outside every context no walk of them sees.
+describe("a worker that holds memory outside any context", { skip }, () => {
+  type State = { worker: number; epoch: string; memory: number; recycles: number };
+  const databases: [Postgres, string][] = [];
+  const admin = new Postgres(url!, { max: 1 });
+  const stateOf = async (sql: Postgres) => JSON.parse(((await sql.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s) as State;
+  const until = async (what: string, ok: () => boolean | Promise<boolean>, ms: number) => {
+    const deadline = Date.now() + ms;
+    while (!(await ok())) {
+      if (Date.now() > deadline) throw new Error(`Not within ${ms} ms: ${what}`);
+      await sleep(100);
+    }
+  };
+  const database = async (name: string, settings: string[] = []) => {
+    await dropWithWorker(admin, name);
+    await admin.query(`create database ${name} template template0`);
+    for (const setting of settings) await admin.query(`alter database ${name} set ${setting}`);
+    const sql = new Postgres(Object.assign(new URL(url!), { pathname: `/${name}` }).href, { max: 6 });
+    databases.push([sql, name]);
+    await sql.query("create extension kyber");
+    await sql.query("create table recycled (id int primary key, n int not null)");
+    await sql.query("insert into recycled values (1, 1)");
+    return sql;
+  };
+  after(async () => {
+    for (const [sql, name] of databases) {
+      await sql.end();
+      await dropWithWorker(admin, name);
+    }
+    await admin.end();
+  });
+
+  // No SQL leaks outside a memory context on purpose, so a build for tests (-DKYBER_FAULTS) does. The kernel reports it only on Linux.
+  test("memory outside any context counts too, where the kernel reports it", { timeout: 300_000 }, async (t) => {
+    // A session knows kyber's settings once the library is loaded, which without the preload is only when it asks.
+    await admin.query("load 'kyber'");
+    const [{ faults }] = (await admin.query<{ faults: string | null }>("select current_setting('kyber.memory_faults', true) as faults")) as [{ faults: string | null }];
+    if (faults === null) return t.skip("kyber was built without -DKYBER_FAULTS, which plants the leak this needs");
+    if (process.platform !== "linux") return t.skip("reads /proc");
+    const sql = await database("kyber_test_recycle_anon", ["kyber.memory_faults = 32"]);
+    const live = await sql.watch<{ n: number }>("select n from recycled where id = 1", []);
+    await live.sync();
+    await until("the worker ends", async () => (await stateOf(sql)).recycles === 1, 120_000);
+    await sql.query("update recycled set n = 2 where id = 1");
+    await until("the live query subscribes again and sees the commit", () => live.data[0]!.n === 2, 30_000);
+    await live.close();
   });
 });

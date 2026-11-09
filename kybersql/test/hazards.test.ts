@@ -4,7 +4,7 @@ import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { after, before, describe, test } from "node:test";
 import { Postgres } from "../src/index.ts";
-import { liveSkip, sleep } from "./helpers.ts";
+import { dropWithWorker, liveSkip, sleep } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skip = await liveSkip(url);
@@ -21,7 +21,7 @@ describe("the delta path's hazards", { skip }, () => {
   const drop = async () => {
     await admin.query(`select pg_terminate_backend(pid) from pg_stat_activity where datname = '${name}' and backend_type = 'kyber worker'`);
     for (let i = 0; i < 100 && (await admin.query(`select 1 from pg_replication_slots where database = '${name}' and active`)).length > 0; i++) await sleep(50);
-    await admin.query(`drop database if exists ${name} with (force)`);
+    await dropWithWorker(admin, name);
   };
   before(async () => {
     await drop();
@@ -101,13 +101,16 @@ describe("the delta path's hazards", { skip }, () => {
       true,
     ));
 
-  test("a built-in that reads a table through an executor of its own, table_to_xml of a regclass column: what it reads reaches the query", () =>
-    scenario(
+  test("a built-in that reads a table through an executor of its own, table_to_xml of a regclass column: what it reads reaches the query", async (t) => {
+    // A Postgres built without libxml has no XML functions at all.
+    if (await admin.query("select '<a/>'::xml").then(() => false, () => true)) return t.skip("this Postgres was built without libxml");
+    await scenario(
       ["create table p13 (id int primary key, v text)", "insert into p13 values (1, 'before')", "create table t13 (id int primary key, owner int not null, src regclass, show bool not null default false)", "create index on t13 (owner)", "insert into t13 select g, g % 50, 'p13', false from generate_series(1, 2000) g", "analyze p13, t13"],
       "select id, case when show then table_to_xml(src, false, false, '') end as x from t13 where owner = 1 order by id",
       ["update t13 set show = false where id = 51", "update t13 set show = true where id = 51", "update p13 set v = 'after'", "insert into p13 values (2, 'two')", "update t13 set owner = 1 where id = 2", "update p13 set v = 'again'"],
       true,
-    ));
+    );
+  });
 
   test("a partition whose replica identity does not carry the key, NOTHING or an index of part of it: it runs", async () => {
     await scenario(

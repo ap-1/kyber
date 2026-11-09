@@ -14,7 +14,7 @@ import { freePort, liveSkip, Reader } from "./helpers.ts";
 const url = process.env.KYBER_TEST_PG;
 const skipped = await liveSkip(url);
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-/** Holds every listener back until the function it returns is called: one that read on a server without kyber would be told so, and end its live query. */
+/** Holds every listener back until the function it returns is called: one that read on a server started without kyber's settings would subscribe again, or be told it cannot, and end its live query. */
 const readNothing = () => {
   let open!: () => void;
   const gate = new Promise<void>((r) => (open = r));
@@ -455,7 +455,7 @@ describe("the worker's slot, on a server of its own", { skip: skipped, concurren
     await admin.query(`drop database ${name} with (force)`);
   });
 
-  test("a client that reads while the server runs without kyber is told so, rather than going stale in silence", { timeout: 120_000 }, async () => {
+  test("a client whose server restarts without the preload comes back, its live query running without it", { timeout: 120_000 }, async () => {
     const { name, sql } = await fresh();
     const errors: unknown[] = [];
     const live = await sql.watch<{ v: number }>("select v from t where id = 5", [], { onError: (e) => errors.push(e) });
@@ -466,22 +466,22 @@ describe("the worker's slot, on a server of its own", { skip: skipped, concurren
     try {
       appendFileSync(conf, "shared_preload_libraries = ''\n");
       pg(["start"]);
-      await until("the live query is told", 30_000, async () => live.status === "error");
-      assert.match(String(errors[0]), /preloaded/);
-      assert.equal(errors.length, 1);
+      // A connection the restart ended fails its statement once, as any statement's would.
+      await sql.query("update t set v = 11 where id = 5").catch(() => sql.query("update t set v = 11 where id = 5"));
+      await until("the query read again", 30_000, async () => live.data[0]?.v === 11);
+      assert.equal(live.status, "live");
+      assert.deepEqual(errors, []);
+      const [row] = (await sql.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }];
+      assert.equal(JSON.parse(row.s).preloaded, false);
+      await live.close();
       pg(["-m", "fast", "stop"]);
     } finally {
       writeFileSync(conf, settings);
     }
     pg(["start"]);
     admin = client(at("postgres"), { max: 2 });
-    // Asked again, with kyber back, it runs: a connection the restart ended fails its statement once, as any statement's would.
-    const again = await sql.watch<{ v: number }>("select v from t where id = 5", []).catch(() => sql.watch<{ v: number }>("select v from t where id = 5", []));
-    assert.equal(again.status, "live");
-    await again.close();
-    await live.close().catch(() => {});
     await sql.end();
-    await until("no slot a minute after the last subscription", 90_000, async () => (await slot(name)) === undefined);
+    await until("no slot once the server is back", 30_000, async () => (await slot(name)) === undefined);
     await admin.query(`drop database ${name} with (force)`);
   });
 

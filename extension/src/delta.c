@@ -708,7 +708,8 @@ kyber_delta_classify(SPIPlanPtr spi, MemoryContext parent)
 	q = linitial_node(Query, ps->query_list);
 	if (!probe_shape(q, false))
 		return NULL;
-	cxt = AllocSetContextCreate(parent, "kyber delta plan", ALLOCSET_SMALL_SIZES);
+	/* Under the context it was called in until it is whole: an error takes it along. */
+	cxt = AllocSetContextCreate(CurrentMemoryContext, "kyber delta plan", ALLOCSET_SMALL_SIZES);
 	old = MemoryContextSwitchTo(cxt);
 	p = palloc0(sizeof(DeltaPlan));
 	p->cxt = cxt;
@@ -725,6 +726,7 @@ kyber_delta_classify(SPIPlanPtr spi, MemoryContext parent)
 		MemoryContextDelete(cxt);
 		return NULL;
 	}
+	MemoryContextSetParent(cxt, parent);
 	return p;
 }
 

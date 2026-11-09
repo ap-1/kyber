@@ -121,7 +121,7 @@ A result that is a list gets row events, in Firestore's shape, each index counte
 
 A watched list needs a total order, so that each row's position is the result's own: a Standard Query whose output is a list says so with `ordered: true` (Reylo sets it when the ORDER BY ends with a column unique among the rows), and one that does not is refused, by the type check and at run time, saying to end the ORDER BY with a unique column. Plain SQL is not checked: end its `ORDER BY` with a unique column yourself.
 
-Live queries need the [kyber](../extension/README.md) extension, preloaded on the server and created in the database (`shared_preload_libraries = 'kyber'`, then `CREATE EXTENSION kyber`); without it, one refuses to start and says what to do. The extension's worker reruns each live query inside Postgres and sends only the edits of each changed result: one `kyber.subscribe` per query and one connection waiting in `kyber.next`, an ordinary connection each.
+Live queries need the [kyber](../extension/README.md) extension, created in the database (`CREATE EXTENSION kyber`, with `wal_level = logical` before Postgres 19); without it, one refuses to start and says what to do. The extension's worker reruns each live query inside Postgres and sends only the edits of each changed result: one `kyber.subscribe` per query and one connection waiting in `kyber.next`, an ordinary connection each.
 
 Read-your-writes: after a write commits, `await live.awaitTxId(txid)` (or `live.sync()`) resolves once `live.data` reflects it, whether the write changed the result, changed nothing in it, or touched nothing it read. It rejects for a transaction that rolled back, and after `timeout` (10 seconds by default).
 
@@ -137,7 +137,7 @@ The worker's first slot in a database waits for every transaction running then t
 
 ### On a standby
 
-From Postgres 16, live queries can run on a physical standby, with kyber preloaded there and not on the primary:
+From Postgres 16, live queries can run on a physical standby, with kyber's files installed there:
 
 ```ts
 const db = new Postgres(primaryUrl, { live: standbyUrl });
@@ -155,4 +155,4 @@ KYBER_ORACLE=20 KYBER_TEST_PG=… nub run test                                  
 node bench/bytes.ts                                                                         # what a live query sends (KYBER_BENCH_PG, KYBER_BENCH_WIDTH)
 ```
 
-The live tests skip, saying so, without the extension created in the test database and preloaded on its server. `KYBER_TEST_BIN` and `KYBER_TEST_PORT` turn on `test/replica.test.ts`, on clusters of its own.
+The live tests skip, saying so, without the extension created in the test database. `KYBER_TEST_BIN` and `KYBER_TEST_PORT` turn on `test/replica.test.ts`, on clusters of its own.

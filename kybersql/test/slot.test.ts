@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { Postgres } from "../src/index.ts";
-import { liveSkip, Reader } from "./helpers.ts";
+import { dropWithWorker, liveSkip, Reader } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skipped = await liveSkip(url);
@@ -11,7 +11,7 @@ const at = (db: string) => Object.assign(new URL(url!), { pathname: `/${db}` }).
 
 describe("the worker's slot", { skip: skipped }, () => {
   const admin = new Postgres(url ?? "", { max: 2 });
-  const dropDatabase = (name: string) => admin.query(`drop database if exists ${name} with (force)`);
+  const dropDatabase = (name: string) => dropWithWorker(admin, name);
   const fresh = async (name: string): Promise<Postgres> => {
     await dropDatabase(name);
     await admin.query(`create database ${name} template template0`);
