@@ -133,7 +133,7 @@ Live queries run on a database of any encoding. In a `SQL_ASCII` database, whose
 
 A live query runs under the settings a query on this client would have: what the role and database set with `ALTER ROLE … SET` and `ALTER DATABASE … SET`, then this client's `connection` options and the URL's `options`, then `as.settings`. A `SET` run on one connection is not among them, so put it in `connection` or `as.settings`. A client made elsewhere and handed to `Postgres` says only what `as.settings` says.
 
-A live query is one `SELECT`, and refuses what no commit can report, with the reason: the clock (`now()`, `CURRENT_TIMESTAMP`), `random()`, sequences, system catalogs, unlogged and temporary tables, materialized views, foreign tables.
+A live query is one `SELECT`, and refuses what no commit can report, with the reason: the clock (`now()`, `CURRENT_TIMESTAMP`, and the literals `'now'`, `'today'`, `'tomorrow'` and `'yesterday'` cast to a date or time) and `random()`, in the statement, a view, a SQL function or a PL/pgSQL function's body; sequences, system catalogs, unlogged and temporary tables, materialized views, foreign tables. What it cannot see goes stale silently: a clock read by PL/Python and its like, and a column's text cast to a time at run time, such as `label::timestamptz` where `label` is `'now'`.
 
 The worker's first slot in a database waits for every transaction running then to end. `onWaiting` hears what it waits for while that lasts, with the blockers it may name; without it, the wait is a process warning.
 

@@ -48,6 +48,7 @@
 #include "nodes/nodeFuncs.h"
 #include "nodes/plannodes.h"
 #include "nodes/primnodes.h"
+#include "parser/parser.h"
 #include "utils/builtins.h"
 #include "utils/catcache.h"
 #include "utils/datum.h"
@@ -60,6 +61,7 @@
 #include "utils/relcache.h"
 #include "utils/snapmgr.h"
 #include "utils/syscache.h"
+#include "utils/typcache.h"
 
 #include "kyber.h"
 
@@ -155,6 +157,7 @@ static StringInfo key_buf = NULL;
 static HTAB *node_hooks = NULL;
 
 static List *clock_oids = NIL;
+static List *moving_oids = NIL;
 static bool clock_oids_ready = false;
 
 /*
@@ -773,10 +776,15 @@ instrument(PlanState *ps, void *context)
 static void
 load_clock_oids(void)
 {
-	static const char *const names[] = {
+	/* Values that move with time or from call to call, refused wherever they are planned, a PL/pgSQL expression included (kyber_plan_refused_call). Called by name, the input functions read the clock from a word in their text, 'now' among them. */
+	static const char *const moving[] = {
 		"now", "statement_timestamp", "transaction_timestamp", "clock_timestamp", "timeofday",
 		"current_date", "current_time", "current_timestamp", "localtime", "localtimestamp",
 		"random", "random_normal", "setseed", "gen_random_uuid", "uuidv4", "uuidv7",
+		"date_in", "time_in", "timetz_in", "timestamp_in", "timestamptz_in",
+	};
+	/* And these, refused where the executor plans them. */
+	static const char *const others[] = {
 		"nextval", "currval", "lastval", "setval", "txid_current", "pg_current_xact_id",
 		"txid_current_if_assigned", "pg_current_xact_id_if_assigned", "pg_sleep",
 		"pg_current_snapshot", "txid_current_snapshot", "pg_backend_pid",
@@ -788,17 +796,21 @@ load_clock_oids(void)
 	MemoryContext old = MemoryContextSwitchTo(TopMemoryContext);
 	int			i;
 
-	for (i = 0; i < lengthof(names); i++)
+	for (i = 0; i < lengthof(moving) + lengthof(others); i++)
 	{
-		CatCList   *list = SearchSysCacheList1(PROCNAMEARGSNSP, CStringGetDatum(names[i]));
+		const char *name = i < lengthof(moving) ? moving[i] : others[i - lengthof(moving)];
+		CatCList   *list = SearchSysCacheList1(PROCNAMEARGSNSP, CStringGetDatum(name));
 		int			j;
 
 		for (j = 0; j < list->n_members; j++)
 		{
 			Form_pg_proc p = (Form_pg_proc) GETSTRUCT(&list->members[j]->tuple);
 
-			if (p->pronamespace == PG_CATALOG_NAMESPACE)
-				clock_oids = lappend_oid(clock_oids, p->oid);
+			if (p->pronamespace != PG_CATALOG_NAMESPACE)
+				continue;
+			clock_oids = lappend_oid(clock_oids, p->oid);
+			if (i < lengthof(moving))
+				moving_oids = lappend_oid(moving_oids, p->oid);
 		}
 		ReleaseSysCacheList(list);
 	}
@@ -1193,6 +1205,18 @@ unobserved_call(List *fns)
 	return NULL;
 }
 
+/* The clock or a random value among these functions, said as unobserved_call says it. */
+static char *
+moving_call(List *fns)
+{
+	ListCell   *lc;
+
+	foreach(lc, fns)
+		if (list_member_oid(moving_oids, lfirst_oid(lc)))
+			return psprintf("The query calls %s(), whose value changes with no write, so no commit can say when its result changes", get_func_name(lfirst_oid(lc)));
+	return NULL;
+}
+
 #ifdef KYBER_CHECK_PLAN_WALK
 #include "tcop/tcopprot.h"
 
@@ -1359,7 +1383,7 @@ static bool slot_oids_ready = false;
  * What a plan calls that a rerun must not, whichever role asks, or NULL. pg_logical_emit_message() is open to any role and writes WAL in a read-only run: its message is non-transactional, so no rollback takes it back. A function that works on replication slots takes one, and the worker holds one: most assert first that a process holds none, some before they look at who is calling, so on a build with assertions any role's call would end every session, and on any build a role with REPLICATION would take the worker's own. Every expression of the plan counts, an inlined SQL function's body among them, and an operator's function and an aggregate's support functions, its final function included.
  */
 const char *
-kyber_plan_refused_call(PlannedStmt *stmt, bool *emits_message)
+kyber_plan_refused_call(PlannedStmt *stmt, bool *emits_message, char **unobserved)
 {
 	PlanCalls	c;
 	const char *name = NULL;
@@ -1392,7 +1416,14 @@ kyber_plan_refused_call(PlannedStmt *stmt, bool *emits_message)
 		MemoryContextSwitchTo(old);
 		slot_oids_ready = true;
 	}
+	if (!clock_oids_ready)
+		load_clock_oids();
 	plan_calls(stmt, &c);
+	*unobserved = moving_call(c.funcs);
+	if (*unobserved == NULL)
+		*unobserved = moving_call(c.support);
+	if (*unobserved == NULL && c.clock)
+		*unobserved = pstrdup("The query reads the clock (CURRENT_DATE, CURRENT_TIMESTAMP, LOCALTIME), which changes with no write");
 	for (k = 0; k < 3; k++)
 	{
 		ListCell   *lc;
@@ -1475,6 +1506,264 @@ check_plan(PlannedStmt *stmt)
 	v = plan_verdict(stmt);
 	if (v->refusal)
 		refuse("%s", v->refusal);
+}
+
+/* Whether a text holds one of the words a date or time's input reads as the clock: 'now', 'today', 'tomorrow', 'yesterday', alone or among other words, as 'today 12:00'. */
+static bool
+has_clock_word(const char *s)
+{
+	static const char *const words[] = {"now", "today", "tomorrow", "yesterday"};
+
+	while (*s)
+	{
+		size_t		n = 0;
+		int			i;
+
+		while (s[n] != '\0' && isalpha((unsigned char) s[n]))
+			n++;
+		for (i = 0; i < lengthof(words) && n > 0; i++)
+			if (strlen(words[i]) == n && pg_strncasecmp(s, words[i], n) == 0)
+				return true;
+		s += Max(n, 1);
+	}
+	return false;
+}
+
+/* Whether a value of this type is, or holds, a date or a time: its input reads the words above. */
+static bool
+holds_dates(Oid type)
+{
+	Oid			base = getBaseType(type);
+	Oid			element;
+
+	switch (base)
+	{
+		case DATEOID:
+		case TIMEOID:
+		case TIMETZOID:
+		case TIMESTAMPOID:
+		case TIMESTAMPTZOID:
+			return true;
+	}
+	element = get_element_type(base);
+	if (OidIsValid(element))
+		return holds_dates(element);
+	if (type_is_range(base))
+		return holds_dates(get_range_subtype(base));
+	if (type_is_multirange(base))
+		return holds_dates(get_range_subtype(get_multirange_range(base)));
+	if (base != RECORDOID && type_is_rowtype(base))
+	{
+		TupleDesc	desc = lookup_rowtype_tupdesc(base, -1);
+		bool		holds = false;
+		int			i;
+
+		for (i = 0; i < desc->natts && !holds; i++)
+			holds = !TupleDescAttr(desc, i)->attisdropped && holds_dates(TupleDescAttr(desc, i)->atttypid);
+		ReleaseTupleDesc(desc);
+		return holds;
+	}
+	return false;
+}
+
+bool
+kyber_value_reads_clock(Oid type, const char *value)
+{
+	return has_clock_word(value) && holds_dates(type);
+}
+
+/* The text of the string constant that starts here, escapes undone but for those of an E string's bytes; NULL for anything else. */
+static char *
+literal_at(const char *p)
+{
+	bool		backslash = false;
+	StringInfoData out;
+
+	if (*p == 'e' || *p == 'E')
+	{
+		backslash = true;
+		p++;
+	}
+	else if ((*p == 'u' || *p == 'U') && p[1] == '&')
+		p += 2;
+	if (*p == '$')
+	{
+		const char *close = strchr(p + 1, '$');
+		const char *body;
+		const char *end;
+
+		if (close == NULL)
+			return NULL;
+		body = close + 1;
+		for (end = body; *end && strncmp(end, p, close - p + 1) != 0; end++)
+			;
+		return pnstrdup(body, end - body);
+	}
+	if (*p != '\'')
+		return NULL;
+	initStringInfo(&out);
+	for (p++; *p; p++)
+	{
+		if (*p == '\'')
+		{
+			if (p[1] != '\'')
+				break;
+			p++;
+		}
+		else if (backslash && *p == '\\' && p[1])
+			p++;
+		appendStringInfoChar(&out, *p);
+	}
+	return out.data;
+}
+
+/* Whether a text with no type to go by is only a date input's word, or the word and a time: 'today', 'today 12:00', and not a label such as 'now open'. */
+static bool
+is_date_word(const char *value)
+{
+	const char *p = value;
+	size_t		n;
+	char	   *word;
+	bool		is;
+
+	while (*p == ' ')
+		p++;
+	for (n = 0; isalpha((unsigned char) p[n]); n++)
+		;
+	if (n == 0 || !(p[n] == '\0' || (p[n] == ' ' && isdigit((unsigned char) p[n + 1]))))
+		return false;
+	word = pnstrdup(p, n);
+	is = has_clock_word(word);
+	pfree(word);
+	return is;
+}
+
+typedef struct ClockLiterals
+{
+	const char *source;
+	int			length;
+	char	   *found;
+} ClockLiterals;
+
+static bool
+clock_literal_walker(Node *node, void *context)
+{
+	ClockLiterals *c = context;
+
+	if (node == NULL)
+		return false;
+	if (IsA(node, Const))
+	{
+		Const	   *k = (Const *) node;
+
+		if (k->location >= 0 && k->location < c->length && !k->constisnull && holds_dates(k->consttype))
+		{
+			char	   *text = literal_at(c->source + k->location);
+
+			if (text != NULL && has_clock_word(text))
+			{
+				c->found = text;
+				return true;
+			}
+		}
+		return false;
+	}
+	/* 'now'::text::timestamptz: a text constant whose cast reads it at each run. */
+	if (IsA(node, CoerceViaIO) && IsA(((CoerceViaIO *) node)->arg, Const) && holds_dates(((CoerceViaIO *) node)->resulttype))
+	{
+		Const	   *k = (Const *) ((CoerceViaIO *) node)->arg;
+
+		if (!k->constisnull && (k->consttype == TEXTOID || k->consttype == VARCHAROID || k->consttype == BPCHAROID))
+		{
+			char	   *value = TextDatumGetCString(k->constvalue);
+
+			if (has_clock_word(value))
+			{
+				c->found = value;
+				return true;
+			}
+		}
+	}
+	if (IsA(node, Query))
+		return query_tree_walker((Query *) node, clock_literal_walker, context, 0);
+	return expression_tree_walker(node, clock_literal_walker, context);
+}
+
+/*
+ * A literal a date or time's input read as the clock in a statement just parsed, or NULL. The parser has turned it into a constant, but the constant still says where in the text it came from, and the text says what it was. A constant with no place in this text is one a view or a BEGIN ATOMIC body stored when it was made, whose value does not move.
+ */
+char *
+kyber_clock_literal(Query *parse, const char *source)
+{
+	ClockLiterals c = {source, source ? (int) strlen(source) : 0, NULL};
+
+	if (source == NULL)
+		return NULL;
+	(void) clock_literal_walker((Node *) parse, &c);
+	/*
+	 * A PL/pgSQL expression that is only a string, as in `v timestamptz := 'now'` or `return 'now'`, is cast when it is assigned, by PL/pgSQL, with no plan: its type here is text, so only a string that is nothing but the word is taken for a date.
+	 */
+	if (c.found == NULL && parse->commandType == CMD_SELECT && parse->rtable == NIL && list_length(parse->targetList) == 1 && IsA(linitial_node(TargetEntry, parse->targetList)->expr, Const))
+	{
+		const char *p = source;
+		size_t		n;
+
+		while (isspace((unsigned char) *p))
+			p++;
+		n = strlen(p);
+		while (n > 0 && isspace((unsigned char) p[n - 1]))
+			n--;
+		if (n >= 2 && p[0] == '\'' && p[n - 1] == '\'' && memchr(p + 1, '\'', n - 2) == NULL)
+		{
+			char	   *value = pnstrdup(p + 1, n - 2);
+
+			if (is_date_word(value))
+				c.found = value;
+		}
+	}
+	return c.found;
+}
+
+static bool
+raw_clock_walker(Node *node, void *context)
+{
+	if (node == NULL)
+		return false;
+	if (IsA(node, A_Const) && IsA(&((A_Const *) node)->val, String))
+	{
+		const char *value = strVal(&((A_Const *) node)->val);
+
+		if (is_date_word(value))
+		{
+			*(char **) context = pstrdup(value);
+			return true;
+		}
+		return false;
+	}
+	return raw_expression_tree_walker(node, raw_clock_walker, context);
+}
+
+/*
+ * A literal the clock would be read from in the text of a SQL function's body, or NULL. The planner parses a body it inlines where no hook sees the constants, so the body's text is read before: a string that is only a date input's word is taken for a date, which refuses the odd function that returns the text 'today' as well.
+ */
+char *
+kyber_sql_body_clock_literal(const char *source)
+{
+	char	   *found = NULL;
+	List	   *statements;
+	ListCell   *lc;
+
+	if (!has_clock_word(source))
+		return NULL;
+	statements = raw_parser(source, RAW_PARSE_DEFAULT);
+	foreach(lc, statements)
+	{
+		Node	   *statement = lfirst_node(RawStmt, lc)->stmt;
+
+		if (IsA(statement, SelectStmt) && raw_clock_walker(statement, &found))
+			break;
+	}
+	return found;
 }
 
 /*

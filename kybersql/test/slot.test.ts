@@ -104,7 +104,7 @@ describe("the worker's slot", { skip: skipped }, () => {
       const server18 = Number((await admin.query<{ v: string }>("select current_setting('server_version_num') as v"))[0]!.v) >= 180000;
       const live = await sql.as({ settings: { enable_seqscan: "off", enable_bitmapscan: "off" } }).watch<{ id: number }>("select id from m where mood = 'sad' order by id", []);
       // A rerun holds the worker from reading the WAL, so that all of what follows is behind it when it reads again.
-      await sql.query("create or replace function hold(seconds float8) returns int language plpgsql as $$ declare until_then timestamptz := clock_timestamp() + seconds * interval '1 second'; begin while clock_timestamp() < until_then loop null; end loop; return 1; end $$");
+      await sql.query("create or replace function hold(seconds float8) returns int language plpgsql as $$ declare slept text; begin slept := pg_sleep(seconds)::text; return 1; end $$");
       const held = await sql.watch("select hold(3), v from slow where id = 1", []);
       await sql.query("update slow set v = v + 1");
       const inRun = () => admin.query("select 1 from pg_stat_activity where backend_type = 'kyber worker' and state = 'active' and query like '%hold(3)%'");

@@ -3992,7 +3992,7 @@ leave_role(void)
 static needs_fmgr_hook_type prev_needs_fmgr_hook = NULL;
 
 static bool
-refuse_dblink(Oid fn)
+refuse_at_call(Oid fn)
 {
 	if (rerun_query != NULL)
 	{
@@ -4008,6 +4008,20 @@ refuse_dblink(Oid fn)
 				ereport(ERROR,
 						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 						 errmsg("The query calls %s(), which reads another server: no commit here reports its changes, and its connection would reach other subscribers", NameStr(p->proname))));
+			/* The planner asks this of a SQL function before it inlines it; a BEGIN ATOMIC body was parsed when it was made, so its constants do not move. */
+			if (p->prolang == SQLlanguageId)
+			{
+				(void) SysCacheGetAttr(PROCOID, tup, Anum_pg_proc_prosqlbody, &isnull);
+				if (isnull)
+				{
+					char	   *literal = kyber_sql_body_clock_literal(TextDatumGetCString(SysCacheGetAttr(PROCOID, tup, Anum_pg_proc_prosrc, &isnull)));
+
+					if (literal != NULL)
+						ereport(ERROR,
+								(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+								 errmsg("The query calls %s(), whose body reads the clock through the literal '%s', which Postgres turns into a time as it plans the statement, so no commit can say when its result changes", NameStr(p->proname), literal)));
+				}
+			}
 			ReleaseSysCache(tup);
 		}
 	}
@@ -4048,6 +4062,24 @@ cte_walker(Node *node, void *arg)
 
 static planner_hook_type prev_planner_hook = NULL;
 
+/* The function a statement being planned is in, for a refusal to name: the innermost line of the error context stack that is not the text of a statement or expression, which end in a quote. */
+static const char *
+refused_in(void)
+{
+	char	   *line = GetErrorContextStack();
+
+	while (line != NULL && *line)
+	{
+		char	   *end = strchr(line, '\n');
+		size_t		n = end ? (size_t) (end - line) : strlen(line);
+
+		if (n > 0 && line[n - 1] != '"')
+			return psprintf(" (in %.*s)", (int) n, line);
+		line = end ? end + 1 : NULL;
+	}
+	return "";
+}
+
 /* Work a statement does once rather than for each change: a plan made, a parse that verifies its types, a kept plan prepared. A run's or a probe's cost measured across one is not what the next would cost, so the cost rule does not take it. */
 static uint64 one_offs = 0;
 
@@ -4061,6 +4093,15 @@ rerun_planner(Query *parse, const char *query_string, int cursor_options, ParamL
 	PlannedStmt *stmt;
 
 	one_offs++;
+	if (rerun_query != NULL)
+	{
+		char	   *literal = kyber_clock_literal(parse, query_string);
+
+		if (literal != NULL)
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("The query reads the clock through the literal '%s', which Postgres turns into a time as it plans the statement, so no commit can say when its result changes%s", literal, refused_in())));
+	}
 	if (rerun_query != NULL && parse->commandType == CMD_SELECT)
 	{
 		CteCopies	c = {0, 1, false};
@@ -4082,7 +4123,8 @@ rerun_planner(Query *parse, const char *query_string, int cursor_options, ParamL
 	if (rerun_query != NULL)
 	{
 		bool		emits = false;
-		const char *slot_call = kyber_plan_refused_call(stmt, &emits);
+		char	   *unobserved = NULL;
+		const char *slot_call = kyber_plan_refused_call(stmt, &emits, &unobserved);
 
 		if (emits)
 			ereport(ERROR, (errcode(ERRCODE_READ_ONLY_SQL_TRANSACTION), errmsg("cannot execute pg_logical_emit_message() in a read-only transaction")));
@@ -4090,6 +4132,9 @@ rerun_planner(Query *parse, const char *query_string, int cursor_options, ParamL
 			ereport(ERROR,
 					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 					 errmsg("The query calls %s(), which works on replication slots: the worker that runs live queries holds one", slot_call)));
+		/* Raised here, the plan is never kept, so a PL/pgSQL function's cached expression cannot read the clock unseen in a later run. */
+		if (unobserved)
+			ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED), errmsg("%s%s", unobserved, refused_in())));
 	}
 	return stmt;
 }
@@ -4518,6 +4563,11 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 			/* The parameters' types are the ones the parse inferred, as the extended protocol infers them. */
 			if (vp.n != q->nparams)
 				ereport(ERROR, (errmsg("the query takes %d parameters, and %d were given", vp.n, q->nparams)));
+			for (i = 0; i < vp.n; i++)
+				if (q->params[i] && kyber_value_reads_clock(vp.types[i], q->params[i]))
+					ereport(ERROR,
+							(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+							 errmsg("The query's parameter $%d is '%s', which Postgres reads as a time each time it binds it, so no commit can say when its result changes", i + 1, q->params[i])));
 			types = vp.types;
 			ntypes = vp.n;
 			/* A parameter's domain is checked as its value is read, which no plan names. */
@@ -8493,7 +8543,7 @@ kyber_worker_main(Datum arg)
 	SetConfigOption("transaction_timeout", "0", PGC_SUSET, PGC_S_OVERRIDE);
 #endif
 	prev_needs_fmgr_hook = needs_fmgr_hook;
-	needs_fmgr_hook = refuse_dblink;
+	needs_fmgr_hook = refuse_at_call;
 	prev_planner_hook = planner_hook;
 	planner_hook = rerun_planner;
 	SpinLockAcquire(&shared->mutex);
