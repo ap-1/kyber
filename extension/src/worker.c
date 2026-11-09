@@ -318,6 +318,10 @@ typedef struct KyberDb
 	int32		nplans;			/* the plans it keeps */
 	uint64		deltas;			/* changes of results made by applying commits, without a rerun */
 	uint64		probes;			/* runs of a statement's plan restricted to one changed row's key */
+	double		probe_ms;		/* what the turns of those took, in milliseconds */
+	double		probe_wait_ms;	/* and how long their charges put their queries off for (kyber.rerun_max_share) */
+	double		run_ms;			/* what the runs counted in `reruns` took, in milliseconds */
+	double		run_wait_ms;	/* and how long their charges put their queries off for */
 	pg_atomic_uint64 async_started;	/* transactions about to commit with synchronous_commit off, whose record can be visible before it is flushed */
 	pg_atomic_uint64 async_done;	/* those that have committed */
 	int32		ndelta;			/* queries on the delta path */
@@ -568,6 +572,10 @@ claim_slot(KyberDb *db, Oid dboid)
 	db->nplans = 0;
 	db->deltas = 0;
 	db->probes = 0;
+	db->probe_ms = 0;
+	db->probe_wait_ms = 0;
+	db->run_ms = 0;
+	db->run_wait_ms = 0;
 	db->ndelta = 0;
 	db->delta_breaks = 0;
 	db->delta_checks = 0;
@@ -1693,12 +1701,12 @@ kyber_server(PG_FUNCTION_ARGS)
 	worker_pid = copy.pid;
 	recycles = db ? copy.recycles : 0;
 	recycled_at = db ? copy.recycled_at : 0;
-	appendStringInfo(&s, "{\"preloaded\":%s,\"enabled\":%s,\"standby\":%s,\"worker\":%d,\"epoch\":" UINT64_FORMAT ",\"queries\":%d,\"subscriptions\":%d,\"reruns\":" UINT64_FORMAT ",\"families\":" UINT64_FORMAT ",\"family_queries\":" UINT64_FORMAT ",\"plans\":%d,\"deltas\":" UINT64_FORMAT ",\"delta_queries\":%d,\"delta_breaks\":" UINT64_FORMAT ",\"delta_checks\":" UINT64_FORMAT ",\"delta_mismatches\":" UINT64_FORMAT ",\"delta_revalidations\":" UINT64_FORMAT ",\"probes\":" UINT64_FORMAT ",\"probation_passes\":" UINT64_FORMAT ",\"probation_failures\":" UINT64_FORMAT ",\"off_path\":%d,\"scrubs\":" UINT64_FORMAT ",\"batches\":" UINT64_FORMAT ",\"checks\":" UINT64_FORMAT ",\"coarse\":%d,\"memory\":" UINT64_FORMAT ",\"max_memory\":" UINT64_FORMAT ",\"decoding\":" UINT64_FORMAT ",\"processed\":\"%X/%X\",\"undelivered_bytes\":" UINT64_FORMAT ",\"request_bytes\":" UINT64_FORMAT ",\"evictions\":" UINT64_FORMAT ",\"conflicts\":" UINT64_FORMAT,
+	appendStringInfo(&s, "{\"preloaded\":%s,\"enabled\":%s,\"standby\":%s,\"worker\":%d,\"epoch\":" UINT64_FORMAT ",\"queries\":%d,\"subscriptions\":%d,\"reruns\":" UINT64_FORMAT ",\"families\":" UINT64_FORMAT ",\"family_queries\":" UINT64_FORMAT ",\"plans\":%d,\"deltas\":" UINT64_FORMAT ",\"delta_queries\":%d,\"delta_breaks\":" UINT64_FORMAT ",\"delta_checks\":" UINT64_FORMAT ",\"delta_mismatches\":" UINT64_FORMAT ",\"delta_revalidations\":" UINT64_FORMAT ",\"probes\":" UINT64_FORMAT ",\"probe_ms\":%.3f,\"probe_wait_ms\":%.3f,\"run_ms\":%.3f,\"run_wait_ms\":%.3f,\"probation_passes\":" UINT64_FORMAT ",\"probation_failures\":" UINT64_FORMAT ",\"off_path\":%d,\"scrubs\":" UINT64_FORMAT ",\"batches\":" UINT64_FORMAT ",\"checks\":" UINT64_FORMAT ",\"coarse\":%d,\"memory\":" UINT64_FORMAT ",\"max_memory\":" UINT64_FORMAT ",\"decoding\":" UINT64_FORMAT ",\"processed\":\"%X/%X\",\"undelivered_bytes\":" UINT64_FORMAT ",\"request_bytes\":" UINT64_FORMAT ",\"evictions\":" UINT64_FORMAT ",\"conflicts\":" UINT64_FORMAT,
 					 kyber_preloaded ? "true" : "false",
 					 kyber_worker_enabled ? "true" : "false", RecoveryInProgress() ? "true" : "false",
 					 (int) copy.pid, copy.epoch, copy.nqueries, copy.nsubs, copy.reruns, copy.families, copy.family_queries, copy.nplans,
 					 copy.deltas, copy.ndelta, copy.delta_breaks, copy.delta_checks, copy.delta_mismatches, copy.delta_revalidations,
-					 copy.probes, copy.probation_passes, copy.probation_failures, (int) copy.noff_path, copy.scrubs, copy.batches,
+					 copy.probes, copy.probe_ms, copy.probe_wait_ms, copy.run_ms, copy.run_wait_ms, copy.probation_passes, copy.probation_failures, (int) copy.noff_path, copy.scrubs, copy.batches,
 					 copy.checks, copy.ncoarse,
 					 copy.memory, copy.max_memory, copy.decoding,
 					 LSN_FORMAT_ARGS(copy.processed), bytes, request_bytes, evictions, copy.conflicts);
@@ -1973,6 +1981,10 @@ static uint64 conflicts = 0;
 static bool in_recovery = false;
 static uint64 deltas = 0;
 static uint64 probes = 0;
+static double probe_ms = 0;
+static double probe_wait_ms = 0;
+static double run_ms = 0;
+static double run_wait_ms = 0;
 static int	on_path = 0;
 static MemoryContext delta_cxt = NULL;
 static uint64 delta_breaks = 0;
@@ -5362,10 +5374,19 @@ charge_rerun(LiveQuery *q, double elapsed_ms)
 {
 	/* One long run says little of a query that was cheap until now (the machine stalled, or it met a lock): it is charged twice its last at most, so a stall does not cost it nine times over. */
 	double		charged = Min(elapsed_ms, 2 * q->last_ms + 10);
+	TimestampTz wait;
 
 	q->last_ms = elapsed_ms;
 	q->lock_deferred = false;
-	q->not_before = kyber_rerun_max_share >= 100 ? 0 : GetCurrentTimestamp() + (TimestampTz) (charged * 1000 * (100 - kyber_rerun_max_share) / kyber_rerun_max_share);
+	run_ms += elapsed_ms;
+	if (kyber_rerun_max_share >= 100)
+	{
+		q->not_before = 0;
+		return;
+	}
+	wait = (TimestampTz) (charged * 1000 * (100 - kyber_rerun_max_share) / kyber_rerun_max_share);
+	q->not_before = GetCurrentTimestamp() + wait;
+	run_wait_ms += wait / 1000.0;
 }
 
 /*
@@ -5375,14 +5396,20 @@ static void
 charge_probe(LiveQuery *q, double elapsed_ms)
 {
 	double		charged = Min(elapsed_ms, 2 * q->last_probe_ms + 10);
+	TimestampTz now;
 	TimestampTz until;
 
 	q->last_probe_ms = elapsed_ms;
+	probe_ms += elapsed_ms;
 	if (kyber_rerun_max_share >= 100)
 		return;
-	until = GetCurrentTimestamp() + (TimestampTz) (charged * 1000 * (100 - kyber_rerun_max_share) / kyber_rerun_max_share);
+	now = GetCurrentTimestamp();
+	until = now + (TimestampTz) (charged * 1000 * (100 - kyber_rerun_max_share) / kyber_rerun_max_share);
 	if (until > q->not_before)
+	{
 		q->not_before = until;
+		probe_wait_ms += (until - now) / 1000.0;
+	}
 }
 
 static void
@@ -8195,6 +8222,10 @@ publish_progress(XLogRecPtr decoded)
 	my_db->nplans = nkept;
 	my_db->deltas = deltas;
 	my_db->probes = probes;
+	my_db->probe_ms = probe_ms;
+	my_db->probe_wait_ms = probe_wait_ms;
+	my_db->run_ms = run_ms;
+	my_db->run_wait_ms = run_wait_ms;
 	my_db->ndelta = on_path;
 	my_db->delta_breaks = delta_breaks;
 	my_db->delta_checks = delta_checks;
