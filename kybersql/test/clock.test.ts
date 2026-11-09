@@ -1,0 +1,172 @@
+// The clock and random() read where the executor does not look: a PL/pgSQL simple expression, a literal the parser turns into a time, a SQL function's inlined body. Each is refused with its reason, since no commit could say when its result changes, and what only reads tables goes on. Needs kyber preloaded.
+import assert from "node:assert/strict";
+import { after, before, describe, test } from "node:test";
+import { LiveError, Postgres } from "../src/index.ts";
+import { dropWithWorker, liveSkip, Reader } from "./helpers.ts";
+
+const url = process.env.KYBER_TEST_PG;
+const skip = await liveSkip(url);
+const name = "kyber_test_clock";
+
+const pl = (f: string, body: string, volatility = "stable", returns = "timestamptz") => `create or replace function ${f}() returns ${returns} language plpgsql ${volatility} as $f$ ${body} $f$`;
+const sql_ = (f: string, body: string, returns = "timestamptz") => `create or replace function ${f}() returns ${returns} language sql stable as $f$ ${body} $f$`;
+
+/** A name, what the statement needs made first, the statement, and what the refusal says. */
+const refused: [string, string[], string, RegExp, string[]?][] = [
+  // As the review's probes ran them: in the statement itself.
+  ["now()", [], "select id, now() t from z", /now\(\)/],
+  ["CURRENT_TIMESTAMP", [], "select id, current_timestamp t from z", /clock/],
+  ["CURRENT_DATE", [], "select id, current_date t from z", /clock/],
+  ["LOCALTIME", [], "select id, localtime t from z", /clock/],
+  ["statement_timestamp()", [], "select statement_timestamp() t from z", /statement_timestamp\(\)/],
+  ["clock_timestamp()", [], "select clock_timestamp() t from z", /clock_timestamp\(\)/],
+  ["transaction_timestamp()", [], "select transaction_timestamp() t from z", /transaction_timestamp\(\)/],
+  ["timeofday()", [], "select timeofday() t from z", /timeofday\(\)/],
+  ["age(ts), the clock in a built-in's SQL body", [], "select age(ts) t from z", /clock/],
+  ["a window from now()", [], "select id from z where ts > now() - interval '1 day'", /now\(\)/],
+  ["date_trunc of now()", [], "select date_trunc('day', now()) t from z", /now\(\)/],
+  ["extract from now()", [], "select extract(epoch from now()) t from z", /now\(\)/],
+  ["random()", [], "select random() t from z", /random\(\)/],
+  ["gen_random_uuid()", [], "select gen_random_uuid() t from z", /gen_random_uuid\(\)/],
+  ["pg_backend_pid()", [], "select pg_backend_pid() t from z", /pg_backend_pid\(\)/],
+  ["txid_current()", [], "select txid_current() t from z", /txid_current\(\)/],
+  ["pg_current_snapshot()", [], "select pg_current_snapshot() t from z", /pg_current_snapshot\(\)/],
+  ["a view of now()", ["create or replace view vz as select id, now() t from z"], "select * from vz", /now\(\)/],
+  ["a SQL function of now()", [sql_("fsql", "select now()")], "select fsql() t from z", /now\(\)/],
+  // A PL/pgSQL simple expression, which PL/pgSQL evaluates with no executor.
+  ["PL/pgSQL, stable, return now()", [pl("fpl", "begin return now(); end")], "select fpl() t from z", /calls now\(\).*in PL\/pgSQL function fpl\(\)/],
+  ["PL/pgSQL, volatile, return now()", [pl("fplv", "begin return now(); end", "volatile")], "select fplv() t from z", /now\(\).*fplv\(\)/],
+  ["PL/pgSQL, random()", [pl("fplr", "begin return floor(random() * 1000); end", "volatile", "int")], "select fplr() t from z", /random\(\).*fplr\(\)/],
+  ["PL/pgSQL, an assignment", [pl("fpla", "declare v timestamptz; begin v := clock_timestamp(); return v; end")], "select fpla() t from z", /clock_timestamp\(\).*fpla\(\)/],
+  ["PL/pgSQL, a condition", [pl("fplc", "begin if now() > '2000-01-01' then return null; end if; return null; end")], "select fplc() t from z", /now\(\).*fplc\(\)/],
+  ["PL/pgSQL, CURRENT_TIMESTAMP", [pl("fpls", "begin return current_timestamp; end")], "select fpls() t from z", /clock.*fpls\(\)/],
+  ["PL/pgSQL, CURRENT_DATE", [pl("fpld", "begin return current_date; end", "stable", "date")], "select fpld() t from z", /clock.*fpld\(\)/],
+  ["PL/pgSQL, SELECT INTO", [pl("fplsi", "declare v timestamptz; begin select now() into v; return v; end")], "select fplsi() t from z", /now\(\)/],
+  ["PL/pgSQL, EXECUTE", [pl("fple", "declare v timestamptz; begin execute 'select now()' into v; return v; end")], "select fple() t from z", /now\(\)/],
+  ["PL/pgSQL calling PL/pgSQL", [pl("fin", "begin return now(); end"), pl("fout", "begin return fin(); end")], "select fout() t from z", /now\(\).*fin\(\)/],
+  ["PL/pgSQL calling a SQL function that inlines", [sql_("fsi", "select now()"), pl("fplsql", "begin return fsi(); end")], "select fplsql() t from z", /now\(\)/],
+  ["PL/pgSQL marked immutable, folded as it plans", [pl("fimm", "begin return now(); end", "immutable")], "select fimm() t from z", /now\(\)/],
+  ["PL/pgSQL in a row-level security policy", [pl("fpol", "begin return now() > '2000-01-01'; end", "stable", "boolean"), "create table zp (id int primary key)", "insert into zp values (1)", "alter table zp enable row level security", "alter table zp force row level security", "create policy p on zp using (fpol())", "grant select on zp to kyberclock_r"], "select id from zp", /now\(\).*fpol\(\)/, ["kyberclock_r"]],
+  // Literals, which the parser has made a constant by the time anything plans them.
+  ["'now'::timestamptz", [], "select 'now'::timestamptz t from z", /literal 'now'/],
+  ["'today'::date", [], "select 'today'::date t from z", /literal 'today'/],
+  ["'tomorrow'::timestamp", [], "select 'tomorrow'::timestamp t from z", /literal 'tomorrow'/],
+  ["'yesterday' cast by name", [], "select date 'yesterday' t from z", /literal 'yesterday'/],
+  ["'now'::time", [], "select 'now'::time t from z", /literal 'now'/],
+  ["'NOW', in capitals", [], "select 'NOW'::timestamptz t from z", /literal 'NOW'/],
+  ["'today 12:00'", [], "select 'today 12:00'::timestamptz t from z", /literal 'today 12:00'/],
+  ["a literal coerced by what it is compared with", [], "select id from z where ts < 'now'", /literal 'now'/],
+  ["a literal in a dollar quote", [], "select $x$now$x$::timestamptz t from z", /literal 'now'/],
+  ["an array of them", [], "select '{now,today}'::timestamptz[] t from z", /literal/],
+  ["a range to one", [], "select '[2000-01-01,now)'::tstzrange t from z", /literal/],
+  ["a domain over a date", ["create domain dd as date"], "select 'today'::dd t from z", /literal 'today'/],
+  ["in a subquery", [], "select (select 'now'::timestamptz) t from z", /literal 'now'/],
+  ["a text literal cast at each run", [], "select 'now'::text::timestamptz t from z", /literal 'now'/],
+  ["a composite's date", ["create type comp as (d date, n int)"], "select '(today,1)'::comp t from z", /literal/],
+  ["date_in() by name", [], "select date_in('now'::cstring) t from z", /date_in\(\)/],
+  ["a PL/pgSQL default that is only the word", [pl("fdflt", "declare v timestamptz := 'now'; begin return v; end")], "select fdflt() t from z", /literal 'now'.*fdflt\(\)/],
+  ["a PL/pgSQL RETURN that is only the word", [pl("fret", "begin return 'now'; end")], "select fret() t from z", /literal 'now'.*fret\(\)/],
+  ["a literal in PL/pgSQL", [pl("flit", "begin return 'now'::timestamptz; end")], "select flit() t from z", /literal 'now'.*flit\(\)/],
+  ["a literal assigned in PL/pgSQL", [pl("flita", "declare v timestamptz; begin v := 'now'; return v; end")], "select flita() t from z", /literal 'now'/],
+  ["a literal in a SQL function that inlines", [sql_("fsl", "select 'now'::timestamptz")], "select fsl() t from z", /fsl\(\).*literal 'now'/],
+  ["a literal in a SQL function a SQL function calls", [sql_("fsl2", "select 'today'::date", "date"), sql_("fsl1", "select fsl2()", "date")], "select fsl1() t from z", /fsl2\(\).*literal 'today'/],
+  ["a literal in a set-returning SQL function", ["create or replace function fsrf() returns setof timestamptz language sql stable as $f$ select 'now'::timestamptz $f$"], "select * from fsrf()", /literal 'now'/],
+];
+
+/** What must go on: the same shapes with no clock in them. */
+const kept: [string, string[], string, string][] = [
+  ["PL/pgSQL that only reads tables", [pl("fread", "declare v int; begin select count(*) into v from z; return v + 1; end", "stable", "int")], "select fread() t from z", "update z set n = n + 1 where id = 2"],
+  ["PL/pgSQL with a simple expression and no clock", [pl("fsimple", "declare v int := 1; begin v := v + 41; return v * 1; end", "stable", "int")], "select fsimple() t, n from z where id = 1", "update z set n = n + 1 where id = 1"],
+  ["PL/pgSQL with the clock in a branch not taken", [pl("fbranch", "begin if false then return now(); end if; return null; end")], "select fbranch() t, n from z where id = 1", "update z set n = n + 1 where id = 1"],
+  ["the clock caught by PL/pgSQL's own handler, so nothing read it", [pl("fcatch", "begin return now(); exception when feature_not_supported then return null; end")], "select fcatch() t, n from z where id = 1", "update z set n = n + 1 where id = 1"],
+  ["a text column compared with 'now'", [], "select id from z where label = 'now'", "update z set label = 'now' where id = 2"],
+  ["the text 'today' as a value", [], "select 'today' t, n from z where id = 1", "update z set n = n + 1 where id = 1"],
+  ["a time that is a date", [], "select id from z where ts > '2000-01-01'::timestamptz and id = 1", "update z set n = n + 1 where id = 1"],
+  ["'epoch' and 'infinity', which do not move", [], "select 'epoch'::timestamptz e, 'infinity'::date i, n from z where id = 1", "update z set n = n + 1 where id = 1"],
+  ["a PL/pgSQL expression that is a string and no date's word", [pl("flab", "declare v text := 'nowhere'; begin return v; end", "stable", "text")], "select flab() t, n from z where id = 1", "update z set n = n + 1 where id = 1"],
+  ["a word in a SQL function's text that is no date", [sql_("flabel", "select 'now open'", "text")], "select flabel() t, n from z where id = 1", "update z set n = n + 1 where id = 1"],
+  ["a view that stored 'now' as it was made, whose value does not move", ["create or replace view vfix as select id, n, 'now'::timestamptz t from z where id = 1"], "select n, t from vfix", "update z set n = n + 1 where id = 1"],
+  ["a BEGIN ATOMIC body, parsed as it was made", ["create or replace function fatomic() returns timestamptz language sql stable begin atomic select 'now'::timestamptz; end"], "select fatomic() t, n from z where id = 1", "update z set n = n + 1 where id = 1"],
+];
+
+describe("the clock where the executor does not look", { skip }, () => {
+  const db = url ? Object.assign(new URL(url), { pathname: `/${name}` }).href : "";
+  const admin = new Postgres(url!, { max: 1 });
+  const sql = new Postgres(db, { max: 4 });
+  before(async () => {
+    await dropWithWorker(admin, name);
+    await admin.query(`create database ${name} template template0`);
+    await admin.query("drop role if exists kyberclock_r");
+    await admin.query("create role kyberclock_r");
+    await sql.query("create extension kyber");
+    await sql.query("create table z (id int primary key, ts timestamptz not null default '2020-01-01', n int not null default 0, label text not null default 'x')");
+    await sql.query("insert into z (id) values (1), (2)");
+    await sql.query("grant select on z to kyberclock_r");
+  });
+  after(async () => {
+    try {
+      await sql.end();
+      await dropWithWorker(admin, name);
+      await admin.query("drop role if exists kyberclock_r");
+    } finally {
+      await admin.end();
+    }
+  });
+
+  for (const [title, setup, text, reason, role] of refused) {
+    test(`refused: ${title}`, async () => {
+      for (const s of setup) await sql.query(s);
+      const on = role ? sql.as({ role: role[0]! }) : sql;
+      await assert.rejects(on.watch(text), (e) => e instanceof LiveError && reason.test(e.message), text);
+    });
+  }
+
+  for (const [title, setup, text, write] of kept) {
+    test(`kept: ${title}`, async () => {
+      for (const s of setup) await sql.query(s);
+      const live = await sql.watch<Record<string, unknown>>(text);
+      try {
+        const fresh = async () => [...(await sql.query<Record<string, unknown>>(text))];
+        await sql.query(write);
+        await live.sync();
+        if (!/fcatch|vfix|fatomic/.test(text)) assert.deepEqual(live.data, await fresh());
+        else assert.equal(live.status, "live");
+      } finally {
+        await live.close();
+      }
+    });
+  }
+
+  test("a parameter that is a date's word is refused; one that is a date, and a text one, are not", async () => {
+    for (const value of ["now", "today", " Tomorrow "]) await assert.rejects(sql.watch("select id from z where ts < $1", [value]), (e) => e instanceof LiveError && /parameter \$1/.test(e.message), value);
+    await assert.rejects(sql.watch("select id from z where ts = any($1::timestamptz[])", ["{now}"]), (e) => e instanceof LiveError && /parameter \$1/.test(e.message));
+    const date = await sql.watch("select id from z where ts < $1 order by id", ["2030-01-01"]);
+    assert.equal(date.data.length, 2);
+    await date.close();
+    const word = await sql.watch("select id from z where label = $1 order by id", ["now"]);
+    assert.deepEqual(word.data, await sql.query("select id from z where label = $1 order by id", ["now"]));
+    await word.close();
+  });
+
+  test("the clock in a branch a write leads to ends the query when it runs", async () => {
+    await sql.query(pl("flater", "begin if (select n from z where id = 2) > 1000 then return now(); end if; return null; end"));
+    const live = new Reader(await sql.watch<{ t: unknown }>("select flater() t, n from z where id = 2"));
+    await live.next();
+    await sql.query("update z set n = 2000 where id = 2");
+    await assert.rejects(async () => { for (;;) await live.next(); }, (e) => e instanceof LiveError && /now\(\).*flater\(\)/.test((e as Error).message));
+    await sql.query("update z set n = 0 where id = 2");
+  });
+
+  test("a function replaced to read the clock ends the query, with no write", async () => {
+    await sql.query(pl("freplace", "begin return null; end"));
+    const live = new Reader(await sql.watch<{ t: unknown }>("select freplace() t, n from z where id = 1"));
+    await live.next();
+    await sql.query(pl("freplace", "begin return now(); end"));
+    await assert.rejects(async () => { for (;;) await live.next(); }, (e) => e instanceof LiveError && /now\(\).*freplace\(\)/.test((e as Error).message));
+  });
+
+  test("a second query of a function refused once is refused too: no plan of it is kept", async () => {
+    await sql.query(pl("ftwice", "begin return now(); end"));
+    for (const text of ["select ftwice() t from z", "select ftwice() t, n from z"]) await assert.rejects(sql.watch(text), (e) => e instanceof LiveError && /ftwice\(\)/.test((e as Error).message), text);
+  });
+});

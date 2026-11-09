@@ -88,8 +88,8 @@ describe("a rerun's limits", { skip: server }, () => {
       "insert into a select g, 0 from generate_series(1, 10) g",
       "insert into b select g, 0 from generate_series(1, 10) g",
       "create function nap(seconds float8) returns int language plpgsql as $$ begin perform pg_sleep(seconds); return 1; end $$",
-      // A query that takes its time and still gives a result: the observer refuses pg_sleep, and reads no clock inside a PL/pgSQL expression.
-      "create function busy(seconds float8) returns int language plpgsql as $$ declare until_then timestamptz := clock_timestamp() + seconds * interval '1 second'; begin while clock_timestamp() < until_then loop null; end loop; return 1; end $$",
+      // A query that takes its time and still gives a result: the observer refuses pg_sleep where the executor plans it, and a PL/pgSQL expression is not.
+      "create function busy(seconds float8) returns int language plpgsql as $$ declare slept text; begin slept := pg_sleep(seconds)::text; return 1; end $$",
       "grant select on a, b to public",
     ])
       await sql.query(statement);
@@ -501,12 +501,12 @@ describe("a rerun's limits", { skip: server }, () => {
     assert.match((await first("select run('execute left_behind'), id from a where id = 1", { role: "kyber_limits_b" })).error ?? "", /does not exist/);
   });
 
-  test("the seed one subscriber sets does not reach the next", async () => {
+  test("the seed: no subscriber can set it or read a random value, a PL/pgSQL expression included", async () => {
     await sql.query("create or replace function read_random() returns float8 language plpgsql as $$ begin return random(); end $$");
-    const [, [{ random }]] = (await sql.transaction(async (tx) => [await tx.query("select setseed(0.25)"), await tx.query("select random()")])) as unknown as [unknown, [{ random: number }]];
+    await sql.query("create or replace function set_seed() returns text language plpgsql as $$ begin return setseed(0.25)::text; end $$");
     assert.match((await first("select setseed(0.25), id from a where id = 1", { role: "kyber_limits_a" })).error ?? "", /setseed/);
-    const read = await first("select read_random(), id from a where id = 2", { role: "kyber_limits_b" });
-    assert.notEqual(Number(read.rows?.[0]?.[0]), random);
+    assert.match((await first("select set_seed(), id from a where id = 1", { role: "kyber_limits_a" })).error ?? "", /setseed/);
+    assert.match((await first("select read_random(), id from a where id = 2", { role: "kyber_limits_b" })).error ?? "", /random/);
   });
 
   test("session_user and is_superuser read the subscriber, not the worker's superuser", async () => {
