@@ -45,7 +45,7 @@ build() { # <extra compiler flags>
   lib="$("$bin/pg_config" --pkglibdir)"
   sudo rm -f "$lib/kyber.so"
   make -C extension clean PG_CONFIG="$bin/pg_config" with_llvm=no > /dev/null 2>&1
-  if ! make -C extension -j"$(nproc)" PG_CONFIG="$bin/pg_config" with_llvm=no COPT="-Werror $1" > "$output" 2>&1; then
+  if ! make -k -C extension -j"$(nproc)" PG_CONFIG="$bin/pg_config" with_llvm=no COPT="-Werror $1" > "$output" 2>&1; then
     grep -E "(warning|error):" "$output" | head -40
     tail -5 "$output"
     return 1
