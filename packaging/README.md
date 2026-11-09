@@ -1,0 +1,14 @@
+# Packaging
+
+How each of Kyber's release artifacts is built, and how each is checked. `.github/workflows/packages.yml` builds all of them on every push to `packaging`, installs each on a clean machine, and keeps them in the run's artifacts: nothing here publishes anything.
+
+| Artifact | Build | Checked by |
+| --- | --- | --- |
+| `kybersql-<version>.tgz`, the npm package: JavaScript and declarations in `dist/` | `cd kybersql && nub install && npm pack` | `test/readme.ts` (the README's examples, type-checked in a fresh project and run from the package) and `test/first-change.mjs` |
+| `postgresql-<major>-kyber_<version>-1_<arch>.deb`, for PGDG's `postgresql-<major>`, 14 to 19, amd64 and arm64 | `packaging/pgdg.sh build <major>`, then `packaging/deb/build.sh <major>`, as root on Debian or Ubuntu | `test/deb-install.sh`, on Debian 12 and 13 and Ubuntu 22.04 and 24.04 |
+| `kyber-postgres:<major>`, the official `postgres:<major>` image with kyber installed and created in `POSTGRES_DB`, and `wal_level = logical` before 19 | `docker build -f packaging/docker/Dockerfile --build-arg PG_MAJOR=<major> -t kyber-postgres:<major> .` (with `--build-arg PG_TAG=19rc1` for 19 until its release) | `test/docker-check.sh` |
+| `kyber-<version>.zip`, the PGXN release | `make -C extension dist` | PGXN's validator on `META.json`, and a build of the zip alone |
+
+Every check ends the same way: `CREATE EXTENSION kyber`, then one live query from the packed `kybersql` to its first change. Postgres 19 is checked at its default `wal_level`.
+
+kybersql runs on Node 18.18 and later in the 18 line, and 20.4 and later: the oldest releases with `Symbol.asyncDispose`, which `await using` on a live query needs. The workflow runs the driver's tests and the README's examples on 18.18.0, 20.4.0 and 22.0.0, and checks that 18.17.1 and 20.3.1, which have no `Symbol.asyncDispose`, fail only at `await using`.
