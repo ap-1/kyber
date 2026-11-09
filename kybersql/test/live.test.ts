@@ -637,7 +637,10 @@ describe("one rerun per shared query", { skip }, () => {
     await live.close();
   });
 
-  test("a worker ended before it says it runs is no failure of the subscription waiting on it: another starts", { timeout: 60_000 }, async () => {
+  test("a worker ended before it says it runs is no failure of the subscription waiting on it: another starts", { timeout: 60_000 }, async (t) => {
+    // Before 18 a backend is not in pg_stat_activity until it has connected, so nothing can find the worker waiting on the lock.
+    const [{ v }] = (await admin.query<{ v: number }>("select current_setting('server_version_num')::int4 as v")) as [{ v: number }];
+    if (v < 180000) return t.skip("needs server_version_num 180000");
     const workers = () => admin.query<{ pid: number }>("select pid from pg_stat_activity where datname = 'kyber_test_shared' and backend_type = 'kyber worker'");
     await admin.query("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_shared' and backend_type = 'kyber worker'");
     for (const deadline = Date.now() + 10_000; (await workers()).length > 0 && Date.now() < deadline; await sleep(50));

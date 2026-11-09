@@ -644,7 +644,18 @@ describe("a preloaded server, crashing and copied", { skip }, () => {
         return false;
       }
     };
-    await until("the server goes down", async () => !(await answers()), 10_000);
+    // A restart can come and go between two polls, so what says it happened is the worker's epoch, reset with shared memory: an answer before that is the old server's.
+    await until(
+      "the server restarts",
+      async () => {
+        try {
+          return (await server(sql)).epoch !== before.epoch;
+        } catch {
+          return false;
+        }
+      },
+      30_000,
+    );
     await until("the server is back", answers, 60_000);
     await sql.query("update items set title = 'after the crash' where id = 1");
     await until("the live query comes back", () => live.data[0]!.title === "after the crash", 60_000);

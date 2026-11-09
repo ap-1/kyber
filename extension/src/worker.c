@@ -119,6 +119,7 @@
 #include "replication/logicalctl.h"
 #endif
 #include "storage/condition_variable.h"
+#include "storage/fd.h"
 #include "storage/ipc.h"
 #include "storage/lock.h"
 #include "storage/latch.h"
