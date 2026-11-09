@@ -1,0 +1,152 @@
+#!/usr/bin/env bash
+# What each push runs on one Postgres major: the extension built with warnings as errors, pg_regress, the driver's whole suite with the oracle, the slot tests with every transaction streamed, and the tests that need a build with faults planted.
+#
+#   .github/scripts/matrix.sh <major> [oracle rounds]
+#
+# Expects Postgres under /usr/lib/postgresql/<major>/bin (install-postgres.sh) and kybersql/node_modules. For a throwaway machine: it installs into that Postgres with sudo and leaves its cluster behind. It runs every stage it can and exits nonzero if any failed; a failed build ends it, since nothing after one would test this code.
+set -uo pipefail
+major="${1:?a Postgres major version}"
+rounds="${2:-3}"
+cd "$(dirname "$0")/../.." || exit 2
+root="$PWD"
+bin="/usr/lib/postgresql/$major/bin"
+port=$((54300 + major))
+url="postgres://postgres@127.0.0.1:$port/postgres"
+log="/tmp/kyber-cluster-$port.log"
+logs="${RUNNER_TEMP:-/tmp}/kyber-matrix"
+mkdir -p "$logs"
+failures=()
+summary="${GITHUB_STEP_SUMMARY:-/dev/null}"
+echo "| Postgres $major | Result | Seconds |" >> "$summary"
+echo "| --- | --- | --- |" >> "$summary"
+
+stage_began=0
+begin() { echo "::group::$1"; stage_began=$SECONDS; }
+# Ends a stage: its name, what it found ("" for nothing wrong).
+finish() {
+  echo "::endgroup::"
+  if [ -n "$2" ]; then
+    failures+=("$1: $2")
+    echo "::error title=$1::$2"
+    echo "| $1 | FAILED: $2 | $((SECONDS - stage_began)) |" >> "$summary"
+  else
+    echo "$1: passed in $((SECONDS - stage_began)) s"
+    echo "| $1 | passed | $((SECONDS - stage_began)) |" >> "$summary"
+  fi
+}
+give_up() { # When there is nothing more this code can be tested with.
+  printf '%s\n' "${failures[@]}" >&2
+  exit 1
+}
+
+# Builds and installs the extension. A failed build leaves no library installed, so that nothing tests an old one, and the library installed has to be this build's.
+build() { # <extra compiler flags>
+  local lib output="$logs/build.log"
+  lib="$("$bin/pg_config" --pkglibdir)"
+  sudo rm -f "$lib/kyber.so"
+  make -C extension clean PG_CONFIG="$bin/pg_config" with_llvm=no > /dev/null 2>&1
+  if ! make -C extension -j"$(nproc)" PG_CONFIG="$bin/pg_config" with_llvm=no COPT="-Werror $1" > "$output" 2>&1; then
+    grep -E "(warning|error):" "$output" | head -40
+    tail -5 "$output"
+    return 1
+  fi
+  sudo make -C extension install PG_CONFIG="$bin/pg_config" with_llvm=no COPT="-Werror $1" > /dev/null 2>&1 || { echo "the install failed"; return 1; }
+  cmp -s extension/kyber.so "$lib/kyber.so" || { echo "the library installed is not this build's"; return 1; }
+}
+
+# That the server on the port is this cluster, started after the build.
+restart() {
+  local stamp row
+  stamp=$(date +%s)
+  if [ -d "/tmp/kyber-cluster-$port" ]; then
+    LANG=C.UTF-8 "$bin/pg_ctl" -D "/tmp/kyber-cluster-$port" -o "-p $port -k /tmp" -l "$log" -w restart > /dev/null
+  else
+    KYBER_PRELOAD=1 scripts/cluster.sh start "$bin" "$port" > /dev/null
+  fi
+  row="$("$bin/psql" -h /tmp -p "$port" -U postgres -d postgres -AtXc "select extract(epoch from pg_postmaster_start_time())::bigint, current_setting('data_directory')" 2> /dev/null)"
+  [ -n "$row" ] && [ "${row%%|*}" -ge "$stamp" ] && [ "${row#*|}" = "/tmp/kyber-cluster-$port" ]
+}
+
+psql_() { "$bin/psql" -h /tmp -p "$port" -U postgres -d postgres -qX "$@"; }
+
+# Why a test may skip: a build without planted faults, or a Postgres older than the feature. Any other reason is a test that silently stopped testing.
+allowed_skip='KYBER_FAULTS|needs server_version_num|need Postgres 1[0-9]|before Postgres 1[0-9]|from Postgres 1[0-9]'
+
+# Runs test files one at a time, into <logs>/<name>.log; prints what failed; says what is wrong with the run, if anything.
+tests() { # <name> <node --test options and files>
+  local name="$1" status bad
+  shift
+  (cd kybersql && KYBER_TEST_BIN="$bin" KYBER_TEST_PORT=$((port + 40)) KYBER_TEST_PG="$url" KYBER_ORACLE="$rounds" node --test --test-reporter=spec --test-concurrency=1 "$@" > "$logs/$name.log" 2>&1)
+  status=$?
+  grep -E '^ℹ (tests|pass|fail|cancelled|skipped) ' "$logs/$name.log" | tr '\n' ' '
+  echo
+  sed -n '/^✖ failing tests/,$p' "$logs/$name.log" | cut -c1-300 | head -80
+  bad="$(grep -E '^ *﹣ ' "$logs/$name.log" | grep -vE "$allowed_skip" | cut -c1-200)"
+  [ -z "$bad" ] || { echo "skipped for a reason no build or version explains:"; echo "$bad"; }
+  if [ "$status" != 0 ]; then echo "$name: the tests failed" > "$logs/$name.verdict"
+  elif ! grep -qE '^ℹ tests [1-9]' "$logs/$name.log"; then echo "$name: no test ran" > "$logs/$name.verdict"
+  elif [ -n "$bad" ]; then echo "$name: a test skipped for no good reason" > "$logs/$name.verdict"
+  else : > "$logs/$name.verdict"; fi
+}
+
+begin "Build with warnings as errors"
+if build ""; then finish build ""; else finish build "the extension does not build cleanly"; give_up; fi
+
+begin "Start a cluster"
+if restart; then finish start ""; else cat "$log" | tail -20; finish start "the server did not start"; give_up; fi
+psql_ -c "drop extension if exists kyber cascade" -c "create extension kyber" 2>&1 | grep -v NOTICE
+
+begin "pg_regress"
+if make -C extension installcheck PG_CONFIG="$bin/pg_config" PGPORT="$port" PGHOST=/tmp PGUSER=postgres with_llvm=no > "$logs/regress.log" 2>&1; then
+  tail -2 "$logs/regress.log"
+  finish regress ""
+else
+  tail -20 "$logs/regress.log"
+  cat extension/test/regression.diffs 2> /dev/null | head -150
+  finish regress "make installcheck failed"
+fi
+
+# The tests that start servers of their own run beside the rest: most of their time is waiting for those servers, and each half is about six minutes run alone.
+own=(test/replica.test.ts test/slot-server.test.ts test/server.test.ts)
+shared=()
+for file in kybersql/test/*.test.ts; do
+  file="${file#kybersql/}"
+  case " ${own[*]} " in *" $file "*) ;; *) shared+=("$file") ;; esac
+done
+begin "The driver's suite, with the oracle ($rounds rounds)"
+tests own "${own[@]}" &
+tests shared "${shared[@]}" &
+wait
+verdict="$(cat "$logs/own.verdict" "$logs/shared.verdict")"
+finish suite "$(echo "$verdict" | paste -sd ';' -)"
+crashes="$(grep 'terminated by signal' "$log" | grep -v 'signal 9' | sed -E 's/^.* (background worker|server process)/\1/' | sort | uniq -c | head -5)"
+if [ -n "$crashes" ]; then
+  stage_began=$SECONDS
+  echo "$crashes"
+  finish crashes "a process of the shared server died of a signal: $(echo "$crashes" | head -1 | cut -c1-160)"
+fi
+
+if [ "$major" -ge 16 ]; then
+  begin "The slot tests, every transaction streamed as it is written"
+  psql_ -c "alter system set debug_logical_replication_streaming = immediate" -c "select pg_reload_conf()" > /dev/null
+  sleep 1
+  tests streaming test/slot.test.ts
+  psql_ -c "alter system reset debug_logical_replication_streaming" -c "select pg_reload_conf()" > /dev/null
+  finish streaming "$(cat "$logs/streaming.verdict")"
+fi
+
+begin "A build with faults planted, and the tests that need one"
+if build "-DKYBER_FAULTS" && restart; then
+  allowed_skip='KYBER_FAULTS has no skip here'
+  tests faults --test-name-pattern="built wrong|late cleanup|KYBER_FAULTS" test/delta.test.ts test/tenants.test.ts
+  finish faults "$(cat "$logs/faults.verdict")"
+else
+  finish faults "the build with faults planted does not build or start"
+fi
+
+if [ "${#failures[@]}" -gt 0 ]; then
+  echo "=== Postgres $major failed:"
+  printf '%s\n' "${failures[@]}"
+  exit 1
+fi
+echo "=== Postgres $major passed"
