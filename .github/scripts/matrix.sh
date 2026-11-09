@@ -54,6 +54,15 @@ build() { # <extra compiler flags>
   cmp -s extension/kyber.so "$lib/kyber.so" || { echo "the library installed is not this build's"; return 1; }
 }
 
+# A process that dies leaves a core, and the job prints where.
+ulimit -c unlimited
+sudo sysctl -q -w kernel.core_pattern=/tmp/core.%p
+backtraces() {
+  for core in /tmp/core.*; do
+    gdb -batch -ex 'bt 40' "$bin/postgres" "$core" 2>&1 | grep -vE '^\[New LWP|^warning' | cut -c1-200 | head -60
+  done
+}
+
 # That the server on the port is this cluster, started after the build.
 restart() {
   local stamp row
@@ -128,6 +137,7 @@ crashes="$(grep 'terminated by signal' "$log" | grep -v 'signal 9' | sed -E 's/^
 if [ -n "$crashes" ]; then
   stage_began=$SECONDS
   echo "$crashes"
+  backtraces
   finish crashes "a process of the shared server died of a signal: $(echo "$crashes" | head -1 | cut -c1-160)"
 fi
 
