@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { setTimeout as sleep } from "node:timers/promises";
 import { after, before, describe, test } from "node:test";
 import { LiveError, Postgres } from "../src/index.ts";
-import { liveSkip } from "./helpers.ts";
+import { dropWithWorker, liveSkip } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skip = await liveSkip(url);
@@ -18,7 +18,7 @@ describe("queries that differ by parameters or identity", { skip }, () => {
   const drop = async () => {
     await admin.query("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_family' and backend_type = 'kyber worker'");
     for (let i = 0; i < 100 && (await admin.query("select 1 from pg_replication_slots where database = 'kyber_test_family' and active")).length > 0; i++) await sleep(50);
-    await admin.query("drop database if exists kyber_test_family with (force)");
+    await dropWithWorker(admin, "kyber_test_family");
   };
   const restartWorker = async () => {
     await admin.query("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_family' and backend_type = 'kyber worker'");
@@ -87,7 +87,10 @@ describe("queries that differ by parameters or identity", { skip }, () => {
     test(`a mislabelled IMMUTABLE function ${what} keeps a plan per identity, so no identity sees another's rows`, async () => {
       await sql.query("alter table notes disable row level security");
       for (const statement of setup.split(";;")) await sql.query(statement);
+      // Once the worker has taken in every query closed before this, and freed its plan: a sync reaches past the requests too.
+      const settled = await sql.watch("select 1 as settled", []);
       try {
+        await settled.sync();
         const before = (await server()).plans;
         const lives = [];
         // One at a time, more than the plan cache's five custom plans, so that a shared plan would have gone generic.
@@ -100,6 +103,7 @@ describe("queries that differ by parameters or identity", { skip }, () => {
         assert.equal((await server()).plans - before, 5, "a plan per identity");
         await Promise.all(lives.map((l) => l.close()));
       } finally {
+        await settled.close();
         await sql.query("alter table notes enable row level security");
       }
     });
@@ -545,10 +549,16 @@ describe("queries that differ by parameters or identity", { skip }, () => {
         await Promise.all(lives.map((l) => l.sync()));
         const ran = (await server()) as unknown as { deltas: number; families: number };
         const applied = ran.deltas;
-        await sql.query("update seeded set title = 'one change' where id = (select min(id) from seeded where owner = 2)");
-        await Promise.all(lives.map((l) => l.sync()));
-        const after = (await server()) as unknown as { deltas: number; families: number; reruns: number };
-        assert.ok(after.deltas > applied, "the change was applied, with no run");
+        let revalidations = (ran as unknown as { delta_revalidations: number }).delta_revalidations;
+        for (let tries = 0; ; tries++) {
+          await sql.query("update seeded set title = 'one change' where id = (select min(id) from seeded where owner = 2)");
+          await Promise.all(lives.map((l) => l.sync()));
+          const after = (await server()) as unknown as { deltas: number; delta_revalidations: number };
+          if (after.deltas > applied) break;
+          // Only an invalidation arriving late may have made this one a run.
+          assert.ok(tries < 5 && after.delta_revalidations > revalidations, "the change was applied, with no run");
+          revalidations = after.delta_revalidations;
+        }
         assert.ok(lives[1]!.data.some((r) => r.title === "one change"));
         for (const [i, o] of [1, 2, 3].entries()) assert.equal(JSON.stringify(lives[i]!.data), await fresh(text, [o]));
         await Promise.all(lives.map((l) => l.close()));

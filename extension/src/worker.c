@@ -1,7 +1,7 @@
 /*
  * The worker: live queries rerun inside Postgres, so that only the rows that change leave it.
  *
- * With `shared_preload_libraries = 'kyber'`, the first kyber.subscribe() in a database starts a
+ * The first kyber.subscribe() in a database starts a
  * background worker for it. The worker holds the database's one logical slot and decodes the WAL
  * itself, through kyber's output plugin (decoder.c), so a commit reaches exactly the subscriptions
  * whose read sets it touches. It then reruns those subscriptions inside
@@ -119,6 +119,10 @@
 #include "replication/logicalctl.h"
 #endif
 #include "storage/condition_variable.h"
+#if PG_VERSION_NUM >= 170000
+#include "storage/dsm_registry.h"
+#endif
+#include "storage/fd.h"
 #include "storage/ipc.h"
 #include "storage/lock.h"
 #include "storage/latch.h"
@@ -177,6 +181,8 @@ typedef struct SubFloor
 #define WAKE_EVERY_MS 2
 /* How long the worker waits for a commit, or on a standby a replayed record, to wake it before it looks at the WAL anyway. */
 #define IDLE_WAIT_MS 100
+/* How often a worker looks when nothing says a commit happened: no preload, and no WAL flush to sleep on. */
+#define POLL_WAIT_MS 10
 /*
  * The most queries one batch reruns, and the longest it runs for, whichever comes first. A batch
  * holds every result it made and one REPEATABLE READ snapshot until it commits: the snapshot holds
@@ -190,6 +196,12 @@ typedef struct SubFloor
 #define KYBER_BATCH_MAX_MS 50
 #endif
 #define IDLE_EXIT_MS 60000
+/*
+ * Without the preload no hook sees DROP DATABASE, which refuses a database with an active slot, and a first
+ * subscription costs a few milliseconds where no transaction is open: so a worker lingers for a client that
+ * flaps, and for no longer.
+ */
+#define IDLE_EXIT_NO_PRELOAD_MS 5000
 /* How long past its limit a rerun that takes no notice of the cancel keeps the worker, before the worker ends. */
 #define RERUN_GRACE_MS 10000
 /* How soon a rerun that met a lock it would have to wait for tries again. */
@@ -324,8 +336,17 @@ typedef struct KyberDb
 	uint64		off_path[KYBER_OFF_PATH];
 } KyberDb;
 
+/*
+ * Raise this with any change to what processes share: KyberShared, KyberDb, the delivery header, or what a
+ * request or a channel holds. Without the preload a library file replaced under a running server loads into
+ * each new session, beside a worker still running the old one, so a session checks this before it trusts the
+ * segment. Preloaded, every process has the library the server started with.
+ */
+#define KYBER_SHARED_VERSION 1
+
 typedef struct KyberShared
 {
+	uint32		version;		/* KYBER_SHARED_VERSION of the library that made it */
 	slock_t		mutex;
 	pg_atomic_uint64 next_id;
 	pg_atomic_uint64 claims;	/* how many times a database has taken a slot */
@@ -352,6 +373,27 @@ kyber_shmem_request(void)
 #endif
 
 static void
+init_shared(KyberShared *s)
+{
+	int			i;
+
+	memset(s, 0, KYBER_SHARED_SIZE());
+	s->version = KYBER_SHARED_VERSION;
+	SpinLockInit(&s->mutex);
+	pg_atomic_init_u64(&s->next_id, 1);
+	pg_atomic_init_u64(&s->claims, 1);
+	for (i = 0; i < kyber_max_databases; i++)
+	{
+		ConditionVariableInit(&s->dbs[i].cv);
+		pg_atomic_init_u64(&s->dbs[i].client_seen, 0);
+		/* Counted for the server's life, whichever database holds the slot: a probe compares them, never reads them alone. */
+		pg_atomic_init_u64(&s->dbs[i].async_started, 0);
+		pg_atomic_init_u64(&s->dbs[i].async_done, 0);
+		pg_atomic_init_u64(&s->dbs[i].request_bytes, 0);
+	}
+}
+
+static void
 kyber_shmem_startup(void)
 {
 	bool		found;
@@ -361,25 +403,89 @@ kyber_shmem_startup(void)
 	LWLockAcquire(AddinShmemInitLock, LW_EXCLUSIVE);
 	shared = ShmemInitStruct("kyber", KYBER_SHARED_SIZE(), &found);
 	if (!found)
-	{
-		int			i;
-
-		memset(shared, 0, KYBER_SHARED_SIZE());
-		SpinLockInit(&shared->mutex);
-		pg_atomic_init_u64(&shared->next_id, 1);
-		pg_atomic_init_u64(&shared->claims, 1);
-		for (i = 0; i < kyber_max_databases; i++)
-		{
-			ConditionVariableInit(&shared->dbs[i].cv);
-			pg_atomic_init_u64(&shared->dbs[i].client_seen, 0);
-			/* Counted for the server's life, whichever database holds the slot: a probe compares them, never reads them alone. */
-			pg_atomic_init_u64(&shared->dbs[i].async_started, 0);
-			pg_atomic_init_u64(&shared->dbs[i].async_done, 0);
-			pg_atomic_init_u64(&shared->dbs[i].request_bytes, 0);
-		}
-	}
+		init_shared(shared);
 	kyber_delivery_shmem_init();
 	LWLockRelease(AddinShmemInitLock);
+}
+
+/*
+ * Without the preload: the same memory, in a segment made by the first process that asks and kept until the
+ * server restarts. A server nobody asks maps nothing. kyber.max_databases is a setting of the preload, so the
+ * table has its default size.
+ */
+static bool kyber_preloaded = false;
+
+#if PG_VERSION_NUM >= 190000
+static void
+init_segment(void *memory, void *arg)
+#else
+static void
+init_segment(void *memory)
+#endif
+{
+	init_shared(memory);
+	kyber_delivery_bind((char *) memory + MAXALIGN(KYBER_SHARED_SIZE()), true);
+}
+
+#if PG_VERSION_NUM < 170000
+/*
+ * What the DSM registry does from Postgres 17: the segment's handle, in the room a server keeps spare in its
+ * main shared memory for just such late requests. It takes four bytes of that, and a restart forgets it
+ * along with the segment.
+ */
+static void *
+named_segment(Size size, bool *found)
+{
+	dsm_handle *handle;
+	bool		had;
+	dsm_segment *segment;
+
+	LWLockAcquire(AddinShmemInitLock, LW_EXCLUSIVE);
+	handle = ShmemInitStruct("kyber segment", sizeof(dsm_handle), &had);
+	if (!had)
+		*handle = DSM_HANDLE_INVALID;
+	*found = *handle != DSM_HANDLE_INVALID;
+	if (*found)
+	{
+		segment = dsm_attach(*handle);
+		if (segment == NULL)
+			elog(ERROR, "could not map kyber's dynamic shared memory segment");
+	}
+	else
+	{
+		segment = dsm_create(size, 0);
+		dsm_pin_segment(segment);
+		init_segment(dsm_segment_address(segment));
+		*handle = dsm_segment_handle(segment);
+	}
+	dsm_pin_mapping(segment);
+	LWLockRelease(AddinShmemInitLock);
+	return dsm_segment_address(segment);
+}
+#endif
+
+static void
+attach_shared(void)
+{
+	bool		found;
+	KyberShared *memory;
+	Size		size = add_size(MAXALIGN(KYBER_SHARED_SIZE()), kyber_delivery_shmem_size());
+
+#if PG_VERSION_NUM >= 190000
+	memory = GetNamedDSMSegment("kyber", size, init_segment, &found, NULL);
+#elif PG_VERSION_NUM >= 170000
+	memory = GetNamedDSMSegment("kyber", size, init_segment, &found);
+#else
+	memory = named_segment(size, &found);
+#endif
+	if (memory->version != KYBER_SHARED_VERSION)
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("kyber's library was replaced while this server was running, and the new one cannot share memory with the old"),
+				 errhint("Restart the server.")));
+	if (found)
+		kyber_delivery_bind((char *) memory + MAXALIGN(KYBER_SHARED_SIZE()), false);
+	shared = memory;
 }
 
 static void wake_callback(XactEvent event, void *arg);
@@ -389,8 +495,10 @@ static ProcessUtility_hook_type prev_process_utility = NULL;
 void
 kyber_worker_init(void)
 {
+	/* Loaded on demand, into a session that calls one of kyber's functions: no commit callback, no hook on DROP DATABASE, nothing at the server's startup. */
 	if (!process_shared_preload_libraries_in_progress)
 		return;
+	kyber_preloaded = true;
 	RegisterXactCallback(wake_callback, NULL);
 	prev_process_utility = ProcessUtility_hook;
 	ProcessUtility_hook = kyber_process_utility;
@@ -408,10 +516,7 @@ static void
 require_shared(void)
 {
 	if (shared == NULL)
-		ereport(ERROR,
-				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
-				 errmsg("live queries inside the server need kyber preloaded (shared_preload_libraries)"),
-				 errhint("Set shared_preload_libraries = 'kyber' and restart the server.")));
+		attach_shared();
 }
 
 static KyberDb *my_db = NULL;
@@ -597,6 +702,11 @@ again:
 		snprintf(w.bgw_name, BGW_MAXLEN, "kyber worker for database %u", MyDatabaseId);
 		snprintf(w.bgw_type, BGW_MAXLEN, "kyber worker");
 		w.bgw_flags = BGWORKER_SHMEM_ACCESS | BGWORKER_BACKEND_DATABASE_CONNECTION;
+#if PG_VERSION_NUM >= 190000
+		/* No hook of ours sees CREATE DATABASE … TEMPLATE or ALTER DATABASE … RENAME without the preload: Postgres ends the worker itself. */
+		if (!kyber_preloaded)
+			w.bgw_flags |= BGWORKER_INTERRUPTIBLE;
+#endif
 		/* Consistent is the earliest a backend can ask, and a standby never finishes recovery. */
 		w.bgw_start_time = BgWorkerStart_ConsistentState;
 		w.bgw_restart_time = BGW_NEVER_RESTART;
@@ -1568,8 +1678,7 @@ kyber_server(PG_FUNCTION_ARGS)
 	TimestampTz recycled_at;
 
 	refuse_in_worker();
-	if (shared == NULL)
-		PG_RETURN_NULL();
+	require_shared();
 	initStringInfo(&s);
 	db = find_db(MyDatabaseId, NULL);
 	kyber_delivery_stats(&bytes, &request_bytes, &evictions);
@@ -1584,7 +1693,8 @@ kyber_server(PG_FUNCTION_ARGS)
 	worker_pid = copy.pid;
 	recycles = db ? copy.recycles : 0;
 	recycled_at = db ? copy.recycled_at : 0;
-	appendStringInfo(&s, "{\"preloaded\":true,\"enabled\":%s,\"standby\":%s,\"worker\":%d,\"epoch\":" UINT64_FORMAT ",\"queries\":%d,\"subscriptions\":%d,\"reruns\":" UINT64_FORMAT ",\"families\":" UINT64_FORMAT ",\"family_queries\":" UINT64_FORMAT ",\"plans\":%d,\"deltas\":" UINT64_FORMAT ",\"delta_queries\":%d,\"delta_breaks\":" UINT64_FORMAT ",\"delta_checks\":" UINT64_FORMAT ",\"delta_mismatches\":" UINT64_FORMAT ",\"delta_revalidations\":" UINT64_FORMAT ",\"probes\":" UINT64_FORMAT ",\"probation_passes\":" UINT64_FORMAT ",\"probation_failures\":" UINT64_FORMAT ",\"off_path\":%d,\"scrubs\":" UINT64_FORMAT ",\"batches\":" UINT64_FORMAT ",\"checks\":" UINT64_FORMAT ",\"coarse\":%d,\"memory\":" UINT64_FORMAT ",\"max_memory\":" UINT64_FORMAT ",\"decoding\":" UINT64_FORMAT ",\"processed\":\"%X/%X\",\"undelivered_bytes\":" UINT64_FORMAT ",\"request_bytes\":" UINT64_FORMAT ",\"evictions\":" UINT64_FORMAT ",\"conflicts\":" UINT64_FORMAT,
+	appendStringInfo(&s, "{\"preloaded\":%s,\"enabled\":%s,\"standby\":%s,\"worker\":%d,\"epoch\":" UINT64_FORMAT ",\"queries\":%d,\"subscriptions\":%d,\"reruns\":" UINT64_FORMAT ",\"families\":" UINT64_FORMAT ",\"family_queries\":" UINT64_FORMAT ",\"plans\":%d,\"deltas\":" UINT64_FORMAT ",\"delta_queries\":%d,\"delta_breaks\":" UINT64_FORMAT ",\"delta_checks\":" UINT64_FORMAT ",\"delta_mismatches\":" UINT64_FORMAT ",\"delta_revalidations\":" UINT64_FORMAT ",\"probes\":" UINT64_FORMAT ",\"probation_passes\":" UINT64_FORMAT ",\"probation_failures\":" UINT64_FORMAT ",\"off_path\":%d,\"scrubs\":" UINT64_FORMAT ",\"batches\":" UINT64_FORMAT ",\"checks\":" UINT64_FORMAT ",\"coarse\":%d,\"memory\":" UINT64_FORMAT ",\"max_memory\":" UINT64_FORMAT ",\"decoding\":" UINT64_FORMAT ",\"processed\":\"%X/%X\",\"undelivered_bytes\":" UINT64_FORMAT ",\"request_bytes\":" UINT64_FORMAT ",\"evictions\":" UINT64_FORMAT ",\"conflicts\":" UINT64_FORMAT,
+					 kyber_preloaded ? "true" : "false",
 					 kyber_worker_enabled ? "true" : "false", RecoveryInProgress() ? "true" : "false",
 					 (int) copy.pid, copy.epoch, copy.nqueries, copy.nsubs, copy.reruns, copy.families, copy.family_queries, copy.nplans,
 					 copy.deltas, copy.ndelta, copy.delta_breaks, copy.delta_checks, copy.delta_mismatches, copy.delta_revalidations,
@@ -1707,9 +1817,9 @@ typedef struct LiveQuery
 	TimestampTz dirty_since;	/* when it became dirty, which a run that met a lock does not change */
 	TimestampTz delay_checked;	/* when warn_if_delayed last looked at its subscriptions */
 	XLogRecPtr	pending;		/* the earliest commit that reached it and that no run has shown */
-	/* the snapshot of the last run */
-	TransactionId xmin;
-	TransactionId xmax;
+	/* the snapshot of the last run; its bounds in 64 bits, since it can stay the last for longer than 32 can compare */
+	uint64		xmin;
+	uint64		xmax;
 	int			nxip;
 	TransactionId *xip;
 	List	   *txids;			/* the xids of commits that reached it since the last delivery */
@@ -2538,14 +2648,26 @@ drop_sub(Sub *s)
 		drop_query(q);
 }
 
+/*
+ * The next xid when decoding last started reading. A 32-bit xid is only known relative to one near it, and a query on the delta path, or on a table no commit writes, can keep the snapshot of its one run for longer than that: 2^31 xids later, in any database of the server, a commit reads as older than the snapshot, as if the snapshot showed it, and no query would ever hear of it again. So snapshots are kept in 64 bits. The commits they are compared with are decoded now, and within 2^31 xids of this: a slot's catalog_xmin holds back wraparound.
+ */
+static uint64 xid_near = 0;
+
+static inline uint64
+full_xid(TransactionId xid)
+{
+	return xid_near + (int64) (int32) (xid - (TransactionId) xid_near);
+}
+
 static bool
 snapshot_shows(LiveQuery *q, TransactionId xid)
 {
+	uint64		full = full_xid(xid);
 	int			i;
 
-	if (TransactionIdPrecedes(xid, q->xmin))
+	if (full < q->xmin)
 		return true;
-	if (!TransactionIdPrecedes(xid, q->xmax))
+	if (full >= q->xmax)
 		return false;
 	for (i = 0; i < q->nxip; i++)
 		if (q->xip[i] == xid)
@@ -2690,9 +2812,10 @@ static void clear_decoding_flag(void);
 /*
  * Lets this process load the plugin for as long as it makes its decoding contexts, whatever the
  * server's output_plugin_libraries lists (the setting exists from the minor releases of 2026 on).
- * The list says what a user with the replication privilege may load, while this process decodes for
- * an extension already in shared_preload_libraries, a stronger grant. A reset ends it with nothing left
- * over: a reload still reaches the list, and a rerun's query reads and is held to the server's own.
+ * The list says what a user with the replication privilege may load, while this process has run this
+ * library since it started, and only a superuser can create the extension, who could set the list anyway.
+ * A reset ends it with nothing left over: a reload still reaches the list, and a rerun's query reads and is
+ * held to the server's own.
  */
 static void
 allow_plugin(void)
@@ -2877,6 +3000,7 @@ decode_available(void)
 	bool		reads = dctx->reader->EndRecPtr < end;
 	bool		mixed;
 
+	xid_near = U64FromFullTransactionId(ReadNextFullTransactionId());
 	if (catalog_moved)
 	{
 		catalog_moved = false;
@@ -6239,8 +6363,8 @@ finish_run(LiveQuery *q, RunTurn turn, LiveResult *result, ErrorData *error, Str
 		return;
 	}
 	/* The snapshot it ran in, then what it read: commits that snapshot does not show reach it. */
-	q->xmin = snap->xmin;
-	q->xmax = snap->xmax;
+	q->xmin = full_xid(snap->xmin);
+	q->xmax = full_xid(snap->xmax);
 	old = MemoryContextSwitchTo(q->cxt);
 	if (q->xip)
 		pfree(q->xip);
@@ -6773,13 +6897,16 @@ probe_catch_up(bool *advanced)
 	if (catalog_moved || before < catalog_moved_at)
 		return false;
 	/* A synchronous commit's record is flushed before it is visible. Only with an asynchronous one about, begun since the last flush that followed all those then done, is more needed. */
-	if (pg_atomic_read_u64(&my_db->async_started) != probe_async_flushed)
+	if (kyber_preloaded && pg_atomic_read_u64(&my_db->async_started) != probe_async_flushed)
 	{
 		uint64		done = pg_atomic_read_u64(&my_db->async_done);
 
 		XLogFlush(GetXLogInsertEndRecPtr());
 		probe_async_flushed = done;
 	}
+	/* Without the preload no backend counts its asynchronous commits, so whatever is not yet flushed is: nothing is done when nothing is. A standby's records are replayed, each one flushed. */
+	else if (!kyber_preloaded && !RecoveryInProgress())
+		XLogFlush(GetXLogInsertEndRecPtr());
 	end = flush_ptr();
 	while (dctx->reader->EndRecPtr < end)
 	{
@@ -7475,8 +7602,9 @@ run_batch(void)
 		/*
 		 * A commit is decoded once its record is flushed, which can be before it is visible (while
 		 * a synchronous standby has not answered): a run now could not show it. The query waits,
-		 * still dirty, until a commit it waits for is visible, whose callback wakes this worker;
-		 * unless a subscription that has no result yet needs its first.
+		 * still dirty, until a commit it waits for is visible, whose callback wakes this worker, or
+		 * without the preload its next look; unless a subscription that has no result yet needs its
+		 * first.
 		 */
 		if (q->txids != NIL && !shows_any(snap, q->txids) && !has_fresh(q))
 			continue;
@@ -7708,6 +7836,7 @@ read_database_owner(void)
 {
 	Oid			owner = database_owner;
 	HeapTuple	tup;
+	bool		closed = false;
 
 	SetCurrentStatementStartTimestamp();
 	StartTransactionCommand();
@@ -7715,9 +7844,20 @@ read_database_owner(void)
 	if (HeapTupleIsValid(tup))
 	{
 		owner = ((Form_pg_database) GETSTRUCT(tup))->datdba;
+		closed = !((Form_pg_database) GETSTRUCT(tup))->datallowconn;
 		ReleaseSysCache(tup);
 	}
 	CommitTransactionCommand();
+	/*
+	 * Without the preload no hook sees DROP DATABASE, which refuses a database whose worker holds its slot,
+	 * even WITH (FORCE). ALTER DATABASE … ALLOW_CONNECTIONS false is how to say it first: the worker
+	 * ends, and no client can start another.
+	 */
+	if (closed && !kyber_preloaded)
+	{
+		ereport(LOG, (errmsg("kyber's worker ends: its database no longer allows connections")));
+		proc_exit(0);
+	}
 	if (owner == database_owner)
 		return false;
 	database_owner = owner;
@@ -8200,11 +8340,23 @@ recycle_if_due(void)
 	/* Memory that no context holds, which no walk sees: malloc's, past every context and the larger of the budget and 256 MB, once malloc has given back what it can. Read once a second. */
 	if (outside == 0 && TimestampDifferenceExceeds(checked, now, 1000))
 	{
-		checked = now;
 		Size		contexts = rest + held + decoding;
 		Size		line = limit > 0 ? Max(limit, RECYCLE_ANON_FLOOR) : RECYCLE_NO_LIMIT;
-		Size		anon = anonymous_bytes();
+		Size		anon;
 
+		checked = now;
+#ifdef KYBER_FAULTS
+		/* A leak outside every context, for the test that this line is crossed. */
+		if (kyber_memory_faults > 0)
+		{
+			Size		bytes = (Size) kyber_memory_faults * 1024 * 1024;
+			char	   *lost = malloc(bytes);
+
+			if (lost != NULL)
+				memset(lost, 1, bytes);
+		}
+#endif
+		anon = anonymous_bytes();
 		if (anon > contexts + line)
 		{
 #ifdef __GLIBC__
@@ -8523,10 +8675,12 @@ kyber_worker_main(Datum arg)
 	HASHCTL		ctl;
 	TimestampTz last_expire = 0;
 	TimestampTz idle_since = 0;
+	long		retry_ms = 1;
 
 	pqsignal(SIGTERM, die);
 	pqsignal(SIGHUP, SignalHandlerForConfigReload);
 	BackgroundWorkerUnblockSignals();
+	require_shared();
 	my_db = find_db(dboid, NULL);
 	if (my_db == NULL)
 		elog(ERROR, "kyber: no slot for this database's worker");
@@ -8730,11 +8884,11 @@ kyber_worker_main(Datum arg)
 		 * database with no live queries runs no process, holds no WAL and writes no more of it. A
 		 * client still waiting sees the epoch change and subscribes again, which starts another.
 		 */
-		if (hash_get_num_entries(subs) > 0)
+		if (hash_get_num_entries(subs) > 0 || requests)
 			idle_since = 0;
 		else if (idle_since == 0)
 			idle_since = GetCurrentTimestamp();
-		else if (TimestampDifferenceExceeds(idle_since, GetCurrentTimestamp(), IDLE_EXIT_MS))
+		else if (TimestampDifferenceExceeds(idle_since, GetCurrentTimestamp(), kyber_preloaded ? IDLE_EXIT_MS : IDLE_EXIT_NO_PRELOAD_MS))
 		{
 			bool		quiet;
 
@@ -8751,10 +8905,14 @@ kyber_worker_main(Datum arg)
 		 * that commits wakes the worker by its latch. On a standby no backend commits, and an
 		 * asynchronous commit on a primary is not in what the worker may read when its backend wakes
 		 * it: there the WAL's reaching where it may be read wakes the worker, by the condition variable
-		 * it wakes a logical walsender with (from Postgres 16; before that, the timer).
+		 * it wakes a logical walsender with (from Postgres 16; before that, the timer). Without the
+		 * preload no backend wakes it, so that condition variable is the whole of it, which a flush
+		 * broadcasts only with max_wal_senders above 0: otherwise, and before 16, it looks every
+		 * POLL_WAIT_MS.
 		 */
 		if (busy)
 		{
+			retry_ms = 1;
 			pass_gap(pass_started);
 			continue;
 		}
@@ -8769,9 +8927,25 @@ kyber_worker_main(Datum arg)
 		{
 			long		wait = IDLE_WAIT_MS;
 
+#if PG_VERSION_NUM >= 160000
+			if (!kyber_preloaded && !in_recovery && max_wal_senders == 0)
+				wait = POLL_WAIT_MS;
+#else
+			if (!kyber_preloaded)
+				wait = POLL_WAIT_MS;
+#endif
 			/* A query put off runs when its time comes, though no commit wakes the worker. */
 			if (next_due != 0)
 				wait = Min(wait, Max((next_due - GetCurrentTimestamp() + 999) / 1000, 1));
+			/*
+			 * A flush comes before its commit is visible, and no commit callback says when it is: a
+			 * query still dirty looks again soon, for as long as a synchronous standby does not answer.
+			 */
+			if (!kyber_preloaded && !in_recovery && !dlist_is_empty(&dirty_queue))
+			{
+				wait = Min(wait, retry_ms);
+				retry_ms = Min(retry_ms * 2, 64);
+			}
 			(void) WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH, wait, PG_WAIT_EXTENSION);
 		}
 		ResetLatch(MyLatch);

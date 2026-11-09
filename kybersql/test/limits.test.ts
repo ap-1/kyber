@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { LiveError, Postgres } from "../src/index.ts";
-import { liveSkip, sleep } from "./helpers.ts";
+import { dropWithWorker, liveSkip, sleep } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const server = await liveSkip(url);
@@ -75,7 +75,7 @@ describe("a rerun's limits", { skip: server }, () => {
   };
   const drop = async () => {
     await restart();
-    await admin.query(`drop database if exists ${name} with (force)`);
+    await dropWithWorker(admin, name);
   };
 
   before(async () => {
@@ -392,6 +392,23 @@ describe("a rerun's limits", { skip: server }, () => {
     await limits({ "kyber.rerun_timeout": "0" });
   });
 
+  test("a large constant in a plan costs the observer nothing: its result is refused for its size, and the worker goes on", async () => {
+    // Long enough for planning to make the value on a busy machine, so that the time goes where this is about.
+    await limits({ "kyber.rerun_timeout": "5000" });
+    const other = await new Live().subscribe("select id, v from a where id = 1");
+    assert.ok((await other.next())?.rows);
+    const { worker } = await state();
+    // Planning folds it: 480 MB in one value, which as the plan's text would be 960 MB, the longest that text can be. Written out and searched, as the observer once did, it outlasted the limit and its grace; the observer walks the plan now, and what ends the query is its result's size.
+    const large = await new Live().subscribe("select repeat(repeat(chr(1), 1000000), 480) as a");
+    const body = await large.next(300_000);
+    // Making the value can outlast the timeout on a loaded machine: either limit ends it with its reason.
+    assert.match(body?.error ?? "", /kyber\.max_result_bytes|kyber\.rerun_timeout \(5000 ms\)/);
+    assert.equal((await state()).worker, worker, "the worker lived through it");
+    await large.close();
+    await other.close();
+    await limits({ "kyber.rerun_timeout": "0" });
+  });
+
   test("a rerun never queues behind a migration: its query stays dirty and catches up, and no subscriber's setting lifts the timeout", async () => {
     // OFFSET keeps it off the delta path, whose probe meets a lock the same way (delta.test.ts): this is about a run.
     const onA = await new Live().subscribe("select id, v from a where id = 3 offset 0", { settings: ["lock_timeout", "0"] });
@@ -562,7 +579,9 @@ describe("a rerun's limits", { skip: server }, () => {
     for (let i = 0; i < 10; i++) await sql.query("update a set v = v + 1 where id = 6");
     for (let i = 0; i < 300 && (await state()).reruns < before + 2; i++) await sleep(10);
     await sleep(600);
-    assert.equal((await state()).reruns - before, 2);
+    // Two in the usual case. One when the first run began only after all of them, and three when the ten took longer than a run, as on a loaded machine: a run shows every commit before it.
+    const reruns = (await state()).reruns - before;
+    assert.ok(reruns >= 1 && reruns <= 3, `${reruns} reruns for 11 commits`);
     await live.close();
   });
 

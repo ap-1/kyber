@@ -167,12 +167,14 @@ describe("on a server of its own", { skip }, () => {
     }
   });
 
-  test("not preloaded: a live query refuses to start, saying what to set, while queries run", async () => {
+  test("not preloaded: a live query runs", async () => {
     server.restart({ shared_preload_libraries: "" });
     const db = new Postgres(server.url, { max: 2 });
     try {
       assert.deepEqual(await db.query("select 1 as one"), [{ one: 1 }]);
-      await assert.rejects(db.watch("select 1 as one"), (e) => e instanceof LiveError && /shared_preload_libraries = 'kyber'/.test(e.message) && /restart/.test(e.message));
+      const live = await db.watch("select 1 as one");
+      assert.deepEqual(live.data, [{ one: 1 }]);
+      await live.close();
     } finally {
       await db.end();
       server.restart();

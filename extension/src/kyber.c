@@ -65,6 +65,8 @@ int			kyber_pass_gap_ms = 0;
 int			kyber_delta_faults = 0;
 /* How long, in ms, a worker that is ending sleeps once it has given up its pid: a descheduled process, made long. */
 int			kyber_exit_delay = 0;
+/* How many MB the worker loses outside any memory context each second, so that a test sees it notice. */
+int			kyber_memory_faults = 0;
 #endif
 
 void
@@ -153,6 +155,10 @@ _PG_init(void)
 							"A build for tests only: how long, in ms, a worker that is ending sleeps once it has given up its pid.",
 							NULL,
 							&kyber_exit_delay, 0, 0, PG_INT32_MAX, PGC_SIGHUP, GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE, NULL, NULL, NULL);
+	DefineCustomIntVariable("kyber.memory_faults",
+							"A build for tests only: how many MB the worker loses outside any memory context each second.",
+							"Leaks on purpose, so that a test sees the worker notice and end. Never in a release build.",
+							&kyber_memory_faults, 0, 0, 1024, PGC_SUSET, GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE, NULL, NULL, NULL);
 #endif
 	kyber_observer_init();
 	kyber_worker_init();

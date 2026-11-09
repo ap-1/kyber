@@ -156,8 +156,15 @@ kyber_delivery_shmem_init(void)
 {
 	bool		found;
 
-	delivery = ShmemInitStruct("kyber delivery", sizeof(KyberDelivery), &found);
-	if (!found)
+	kyber_delivery_bind(ShmemInitStruct("kyber delivery", sizeof(KyberDelivery), &found), !found);
+}
+
+/* The header, wherever it lives: reserved at startup, or in the segment of a server that does not preload kyber. */
+void
+kyber_delivery_bind(void *memory, bool init)
+{
+	delivery = memory;
+	if (init)
 	{
 		memset(delivery, 0, sizeof(KyberDelivery));
 #if PG_VERSION_NUM >= 190000

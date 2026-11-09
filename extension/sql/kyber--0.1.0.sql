@@ -7,9 +7,8 @@ GRANT USAGE ON SCHEMA kyber TO PUBLIC;
 CREATE FUNCTION kyber.version() RETURNS text
   AS 'MODULE_PATHNAME', 'kyber_version' LANGUAGE C IMMUTABLE;
 
--- Live queries rerun inside the server, with kyber in shared_preload_libraries (worker.c). Results
--- and requests travel through shared memory (delivery.c), so nothing here needs a table, and every
--- function works on a hot standby.
+-- Live queries rerun inside the server (worker.c). Results and requests travel through shared
+-- memory (delivery.c), so nothing here needs a table, and every function works on a hot standby.
 CREATE FUNCTION kyber.subscribe(channel bigint, query text, params text[] DEFAULT NULL, settings text[] DEFAULT NULL, as_role regrole DEFAULT NULL, OUT id bigint, OUT epoch bigint)
   AS 'MODULE_PATHNAME', 'kyber_subscribe' LANGUAGE C VOLATILE;
 COMMENT ON FUNCTION kyber.subscribe(bigint, text, text[], text[], regrole) IS 'Makes a query live inside the server, as the calling role or one it may SET ROLE to, with these settings (name, value, ...); its results arrive through kyber.next(channel, ...)';
@@ -31,4 +30,4 @@ COMMENT ON FUNCTION kyber.log_standby_snapshot() IS 'On a primary: logs its runn
 
 CREATE FUNCTION kyber.server() RETURNS text
   AS 'MODULE_PATHNAME', 'kyber_server' LANGUAGE C VOLATILE;
-COMMENT ON FUNCTION kyber.server() IS 'Whether live queries can rerun inside this server (kyber preloaded), and its worker';
+COMMENT ON FUNCTION kyber.server() IS 'Whether kyber is preloaded here, and its worker for this database';

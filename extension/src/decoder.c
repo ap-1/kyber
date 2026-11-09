@@ -138,7 +138,7 @@ typedef struct DSub
 	bool		all;
 	List	   *rels;			/* DRel: the tables it read */
 	List	   *depends;		/* Oid: every relation its plans depended on */
-	TransactionId hit_xid;		/* the transaction it was last reached by */
+	uint64		hit_xid;		/* the transaction it was last reached by, in 64 bits: it can stay the last for longer than 32 can compare */
 	bool		delta;			/* on the worker's delta path: every change that reaches it is handed over */
 	bool		hit_delta;		/* the worker holds every change of hit_xid that reached it */
 	List	   *watchers;		/* its entries in the index by relation */
@@ -237,13 +237,14 @@ typedef struct ByRel
 
 /*
  * A committed transaction, and the tables it wrote (nrels -1: more than RECENT_RELS). `newest` is
- * the newest xid of every commit recorded up to this one, so that a scan from the newest commit
- * back stops where every older commit is one a snapshot shows by its xmin alone.
+ * the newest xid of every commit recorded up to this one, so that the newest of the commits the ring
+ * has let go of is the `newest` of the last it let go of. Both are in 64
+ * bits: a database no commit writes keeps its last commits here for longer than 32 can compare.
  */
 typedef struct Recent
 {
-	TransactionId xid;
-	TransactionId newest;
+	uint64		xid;
+	uint64		newest;
 	XLogRecPtr	lsn;
 	int			nrels;
 	uint16		chain;			/* the commit before it in its bucket of recent_heads, as its slot + 1; 0 ends the bucket */
@@ -296,6 +297,7 @@ typedef struct State
 	StringInfo	new_key;		/* a change's new row's key, for a read set on the delta path */
 	dlist_head	all;			/* read sets that watch everything */
 	TransactionId xid;
+	uint64		full;			/* the same in 64 bits, which hit_xid compares */
 	List	   *hits;			/* the subscriptions the current transaction reached */
 	StringInfo	key;
 	/* the transaction being replayed: the tables it wrote */
@@ -306,8 +308,8 @@ typedef struct State
 	int			recent_next;
 	int			recent_count;
 	uint16	   *recent_heads;	/* the ring's commits by a hash of their xids, RECENT buckets each of the newest one's slot + 1 (0: none), the rest chained through `chain` */
-	/* the newest xid, and the end of the last, of the commits the ring has let go of to make room; invalid while it has let go of none */
-	TransactionId dropped_newest;
+	/* the newest xid, in 64 bits, and the end of the last, of the commits the ring has let go of to make room; 0 while it has let go of none */
+	uint64		dropped_newest;
 	XLogRecPtr	dropped_lsn;
 	/* streamed transactions still open; between stream_start and stream_stop, `streaming` and its entry */
 	HTAB	   *open;			/* OpenTxn by xid */
@@ -808,6 +810,26 @@ xid_precedes(TransactionId a, TransactionId b)
 	return (int32) (a - b) < 0;
 }
 
+/* An xid within 2^31 of the next one, in 64 bits. */
+static uint64
+full_xid(TransactionId xid)
+{
+	FullTransactionId next = ReadNextFullTransactionId();
+
+	return U64FromFullTransactionId(next) + (int64) (int32) (xid - XidFromFullTransactionId(next));
+}
+
+/* The transaction being decoded. */
+static inline void
+set_xid(State *st, TransactionId xid)
+{
+	if (xid != st->xid || st->full == 0)
+	{
+		st->xid = xid;
+		st->full = full_xid(xid);
+	}
+}
+
 static bool
 snap_shows(Snap *s, TransactionId xid)
 {
@@ -1067,13 +1089,13 @@ open_hits_add(State *st, OpenHits *h, int64 id)
 static void
 hit_as(State *st, DSub *sub, bool delta)
 {
-	if (sub->hit_xid == st->xid)
+	if (sub->hit_xid == st->full)
 	{
 		if (!delta)
 			sub->hit_delta = false;
 		return;
 	}
-	sub->hit_xid = st->xid;
+	sub->hit_xid = st->full;
 	sub->hit_delta = delta;
 	if (st->streaming)
 	{
@@ -1117,16 +1139,16 @@ report_hit(LogicalDecodingContext *ctx, DSub *sub, TransactionId xid, XLogRecPtr
 	OutputPluginWrite(ctx, true);
 }
 
-/* Which bucket of recent_heads a commit's xid falls in. */
+/* Which bucket of recent_heads a commit's xid falls in: the low 32 bits are enough to spread them. */
 static inline int
-recent_bucket(TransactionId xid)
+recent_bucket(uint64 xid)
 {
-	return murmurhash32(xid) & (RECENT - 1);
+	return murmurhash32((uint32) xid) & (RECENT - 1);
 }
 
-/* The slot of the recent ring that holds a commit, or -1 when the ring does not hold it. */
+/* The slot of the recent ring that holds a commit, by its xid in 64 bits, or -1 when the ring does not hold it. */
 static int
-recent_slot(State *st, TransactionId xid)
+recent_slot(State *st, uint64 xid)
 {
 	int			v;
 
@@ -1159,6 +1181,7 @@ recent_reaches(DSub *sub, Recent *r)
 static void
 report_recent(LogicalDecodingContext *ctx, State *st, DSub *sub, Snap *snap)
 {
+	uint64		xmin = full_xid(snap->xmin);
 	int			scanned;
 	ListCell   *lc;
 
@@ -1166,15 +1189,17 @@ report_recent(LogicalDecodingContext *ctx, State *st, DSub *sub, Snap *snap)
 	{
 		Recent	   *r = &st->recent[(st->recent_next - 1 - scanned + RECENT) % RECENT];
 
-		if (snap_shows(snap, r->xid))
+		/* Older than the xmin in 64 bits, where 32 could not tell after a long quiet. */
+		if (r->xid < xmin || snap_shows(snap, (TransactionId) r->xid))
 			break;
 		if (recent_reaches(sub, r))
-			report_hit(ctx, sub, r->xid, r->lsn);
+			report_hit(ctx, sub, (TransactionId) r->xid, r->lsn);
 	}
 	foreach(lc, snap->xip)
 	{
 		TransactionId xid = (TransactionId) lfirst_oid(lc);
-		int			slot = recent_slot(st, xid);
+		uint64		full = full_xid(xid);
+		int			slot = recent_slot(st, full);
 
 		if (slot >= 0)
 		{
@@ -1183,7 +1208,7 @@ report_recent(LogicalDecodingContext *ctx, State *st, DSub *sub, Snap *snap)
 				report_hit(ctx, sub, xid, st->recent[slot].lsn);
 			continue;
 		}
-		if (TransactionIdIsValid(st->dropped_newest) && !xid_precedes(st->dropped_newest, xid) && TransactionIdDidCommit(xid))
+		if (st->dropped_newest != 0 && full <= st->dropped_newest && TransactionIdDidCommit(xid))
 			report_hit(ctx, sub, xid, st->dropped_lsn);
 	}
 }
@@ -1257,7 +1282,7 @@ kyber_decoder_set(LogicalDecodingContext *ctx, int64 id, const char *readset, Si
 	if (e != NULL && good && e->sub->has_text && memcmp(&e->sub->text, &text, sizeof(text)) == 0)
 	{
 		sub = e->sub;
-		sub->hit_xid = InvalidTransactionId;
+		sub->hit_xid = 0;
 		sub->delta = false;
 	}
 	else
@@ -1269,7 +1294,7 @@ kyber_decoder_set(LogicalDecodingContext *ctx, int64 id, const char *readset, Si
 		drop_sub(st, id);
 		sub->id = id;
 		sub->cxt = cxt;
-		sub->hit_xid = InvalidTransactionId;
+		sub->hit_xid = 0;
 		if (!good || parse_readset(sub, p, end))
 			sub->all = true;
 		else
@@ -1988,7 +2013,7 @@ kyber_begin(LogicalDecodingContext *ctx, ReorderBufferTXN *txn)
 
 	MemoryContextReset(st->txn_cxt);
 	st->hits = NIL;
-	st->xid = txn->xid;
+	set_xid(st, txn->xid);
 	st->txn = txn;
 	st->nrels = 0;
 	st->unsettled = settle_snapshot(st, txn);
@@ -2068,7 +2093,7 @@ check(State *st, Watcher *w, ChangeView *v)
 
 	if (w->rel == NULL || w->checked == st->stamp)
 		return;
-	if (sub->hit_xid == st->xid && !(sub->delta && sub->hit_delta))
+	if (sub->hit_xid == st->full && !(sub->delta && sub->hit_delta))
 		return;
 	w->checked = st->stamp;
 	st->checks++;
@@ -2217,7 +2242,7 @@ kyber_change(LogicalDecodingContext *ctx, ReorderBufferTXN *txn, Relation relati
 		{
 			Watcher    *w = dlist_container(Watcher, node, iter.cur);
 
-			if (w->indexed && w->sub->hit_xid != st->xid && reaches(st, w->rel, &view))
+			if (w->indexed && w->sub->hit_xid != st->full && reaches(st, w->rel, &view))
 				elog(PANIC, "kyber: the index by value left out read set " INT64_FORMAT, w->sub->id);
 		}
 #endif
@@ -2264,10 +2289,11 @@ static void
 note_commit(State *st, TransactionId xid, XLogRecPtr end_lsn)
 {
 	Recent	   *r;
-	TransactionId before;
+	uint64		full;
 
 	if (st->nrels == 0)
 		return;
+	full = full_xid(xid);
 	r = &st->recent[st->recent_next];
 	if (st->recent_count == RECENT)
 	{
@@ -2281,11 +2307,10 @@ note_commit(State *st, TransactionId xid, XLogRecPtr end_lsn)
 		if (*link != 0)
 			*link = r->chain;
 	}
-	before = st->recent_count > 0 ? st->recent[(st->recent_next - 1 + RECENT) % RECENT].newest : xid;
-	r->xid = xid;
-	r->chain = st->recent_heads[recent_bucket(xid)];
-	st->recent_heads[recent_bucket(xid)] = st->recent_next + 1;
-	r->newest = xid_precedes(before, xid) ? xid : before;
+	r->xid = full;
+	r->chain = st->recent_heads[recent_bucket(full)];
+	st->recent_heads[recent_bucket(full)] = st->recent_next + 1;
+	r->newest = st->recent_count > 0 ? Max(full, st->recent[(st->recent_next - 1 + RECENT) % RECENT].newest) : full;
 	r->lsn = end_lsn;
 	r->nrels = st->nrels;
 	memcpy(r->rels, st->rels, sizeof(r->rels));
@@ -2394,7 +2419,7 @@ kyber_stream_start(LogicalDecodingContext *ctx, ReorderBufferTXN *txn)
 	st->streaming = true;
 	st->stream_txn = t;
 	st->stream_hits = NULL;
-	st->xid = txn->xid;
+	set_xid(st, txn->xid);
 	st->nrels = t->nrels;
 	memcpy(st->rels, t->rels, sizeof(st->rels));
 }
@@ -2407,7 +2432,7 @@ kyber_stream_stop(LogicalDecodingContext *ctx, ReorderBufferTXN *txn)
 	dlist_iter	iter;
 
 	/* DDL streamed in this block counts in the transaction; a subtransaction's rollback may leave it reaching a query it no longer changes, which costs a rerun. */
-	st->xid = t->xid;
+	set_xid(st, t->xid);
 	st->stream_hits = NULL;
 	reach_invalidated(st, txn, t->invalidations_read);
 	t->invalidations_read = txn->ninvalidations;
@@ -2431,7 +2456,7 @@ kyber_stream_change(LogicalDecodingContext *ctx, ReorderBufferTXN *txn, Relation
 	State	   *st = ctx->output_plugin_private;
 
 	/* Its own subtransaction's, which an abort of that subtransaction forgets. */
-	st->xid = change->txn->xid;
+	set_xid(st, change->txn->xid);
 	kyber_change(ctx, txn, relation, change);
 }
 
@@ -2440,7 +2465,7 @@ kyber_stream_truncate(LogicalDecodingContext *ctx, ReorderBufferTXN *txn, int nr
 {
 	State	   *st = ctx->output_plugin_private;
 
-	st->xid = change->txn->xid;
+	set_xid(st, change->txn->xid);
 	kyber_truncate(ctx, txn, nrelations, relations, change);
 }
 

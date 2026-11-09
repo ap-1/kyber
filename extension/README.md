@@ -9,19 +9,21 @@ make PG_CONFIG=/path/to/pg_config && make install PG_CONFIG=/path/to/pg_config  
 ```
 
 ```sql
--- wal_level = logical (from Postgres 19, replica will do on a primary), then, as a superuser, and a restart:
-ALTER SYSTEM SET shared_preload_libraries = 'kyber';   -- keeping any other library already listed
--- then, in each database:
+-- as a superuser, in each database
 CREATE EXTENSION kyber;
 ```
 
-Each database with live queries then runs one background worker and holds one logical slot, so `max_worker_processes` and `max_replication_slots` need one for each, beside what the server uses them for otherwise; a database with none runs and holds nothing. `kyber.max_databases` (32 by default, set at server start) is how many may have a worker at once, and each takes 2,560 bytes of shared memory at startup whether it is used or not. A subscriber past either limit gets an error naming the setting. Set `max_slot_wal_keep_size` too: Postgres then bounds the WAL a slot may hold, ending the worker past it, and the next worker makes a new slot and every live query reads again. Without it, a rerun that never ends holds WAL until the disk is full. The worker needs nothing in `output_plugin_libraries`: that setting says what a user with the replication privilege may load, and the worker lists `kyber` for its own session while it makes its decoding contexts, since preloading the extension is already a stronger grant.
+That is the whole install on Postgres 19, where the first live query switches logical WAL on by itself at the default `wal_level = replica`, and needs no restart. Before 19, the server needs `wal_level = logical`, which takes a restart if it is not on already.
+
+Each database with live queries then runs one background worker and holds one logical slot, so `max_worker_processes` and `max_replication_slots` need one for each, beside what the server uses them for otherwise; a database with none runs and holds nothing. `kyber.max_databases` (32 by default, set at server start, and a setting of the preload: 32 without it) is how many may have a worker at once, and each takes 2,560 bytes of shared memory at startup whether it is used or not. A subscriber past either limit gets an error naming the setting. Set `max_slot_wal_keep_size` too: Postgres then bounds the WAL a slot may hold, ending the worker past it, and the next worker makes a new slot and every live query reads again. Without it, a rerun that never ends holds WAL until the disk is full. The worker needs nothing in `output_plugin_libraries`: that setting says what a user with the replication privilege may load, and the worker lists `kyber` for its own session while it makes its decoding contexts, since only a superuser can create the extension, who could set that list anyway.
 
 Results waiting to be read sit in shared memory, which grows on use from nothing: `kyber.delivery_memory` (64 MB by default, reloadable) is the most it may hold across the server, and a channel, one client process's, a quarter of that. A client that falls further behind is told and subscribes again; a result larger than the whole is refused with the reason ([../docs/design.md](../docs/design.md#delivery)). Nothing is set aside per tenant: when the server runs short of channels (4,096) or memory, a role in a database takes from whoever holds more than it would then hold, and otherwise from itself, so one tenant's backlog does not stop another's ([../docs/design.md](../docs/design.md#delivery)).
 
 `kyber.max_result_rows` (10,000 by default, 0 for no limit) is the most rows a live query's result may have, and `kyber.max_result_bytes` (8 MB by default, 0 for no limit) the most bytes of JSON text its rows may take: a subscription keeps the limits in force when it subscribed, and a result past either ends it with an error naming the setting. Only a superuser may change them, for the server, a role (`ALTER ROLE … SET`) or a session, so a role cannot raise its own.
 
 `kyber.max_worker_memory` (64 MB by default, 0 for no limit) is the most one database's worker may hold in live queries: its read sets, a hash per row of each result, its plans and caches. Past it a new subscription is refused, and a query that grows past it ends, each with an error naming the setting; the others are unaffected. `kyber.server()` shows `memory` and `max_memory` in bytes. Only a superuser may change it, in the server's configuration, where a reload reaches a running worker, or with `ALTER DATABASE … SET`, which takes effect when the worker next starts. 64 MB holds about 4,400 to 5,200 live queries of 20 rows or 67 to 130 of 10,000 rows, the lower figure on the delta path ([the measurements](../docs/design.md#what-the-worker-holds)).
+
+A worker that holds memory it cannot account for ends by itself. The line is half of `kyber.max_worker_memory`, at least 32 MB, beyond its queries, plans, caches and decoding. On Linux a second line is `kyber.max_worker_memory`, at least 256 MB, outside any memory context. The worker logs a `WARNING` with its memory contexts, clients subscribe again, and each live query runs once more, at most once in ten minutes per database. The `recycles` and `last_recycle` fields of `kyber.server()` say how often and when ([why](../docs/design.md#a-worker-that-holds-too-much)).
 
 A rerun runs inside your server, so one live query's reruns are limited, by settings only a superuser may change (for the server with `ALTER SYSTEM` and a reload, or for a database with `ALTER DATABASE … SET`, which its next worker reads):
 
@@ -35,9 +37,21 @@ A rerun runs inside your server, so one live query's reruns are limited, by sett
 
 `pg_stat_activity` shows the statement the worker is running (`backend_type = 'kyber worker'`). `pg_cancel_backend` on the worker ends that rerun and its live query, and does nothing when none runs; the worker carries on. A rerun that takes no notice of its timeout for 10 s more, or for as long again where that is more (it catches `query_canceled`, or Postgres never checks for interrupts), ends the worker, and every client subscribes again; the next worker refuses that query. dblink is refused inside the server.
 
+### Preloading
+
+Live queries run without it. Adding `shared_preload_libraries = 'kyber'`, keeping any other library already listed, takes a restart and changes three things:
+
+| | Without the preload | Preloaded |
+| --- | --- | --- |
+| `DROP DATABASE` | Refused while that database has live queries and for 5 s after, even `WITH (FORCE)`. `ALTER DATABASE … ALLOW_CONNECTIONS false` ends its worker, and the drop works | Works at once |
+| Commits in other databases | Wake each worker, 12 µs per commit | Wake nothing |
+| Commit to event on Postgres 14 and 15, or at `max_wal_senders = 0` | About 9 ms, looking every 10 ms | Under a millisecond |
+
+Before Postgres 17, `ALTER SYSTEM SET kyber.…` needs `LOAD 'kyber'` first in that session, since the server knows no such setting until the library loads. `postgresql.conf` takes one at any time.
+
 ### On a standby
 
-From Postgres 16, live queries can run on a physical standby instead of the primary: run `CREATE EXTENSION kyber` on the primary, with its files installed there and no need to preload it, and on the standby set `shared_preload_libraries = 'kyber'`, `wal_level = logical` and `hot_standby_feedback = on`, with a physical slot from the primary (these are the standby's own settings: `ALTER SYSTEM` does not replicate). The primary needs `wal_level = logical` too. If you preload kyber on both, `kyber.worker = off` (on by default, reloadable) on the primary keeps live queries on the standby. Point the driver's live traffic there with `new Postgres(url, { live: standbyUrl })`. With `hot_standby_feedback`, a slow rerun holds vacuum back on the primary while it runs, and the worker's slot keeps undecoded WAL on the standby's disk ([../docs/design.md](../docs/design.md#on-a-standby)).
+From Postgres 16, live queries can run on a physical standby instead of the primary: run `CREATE EXTENSION kyber` on the primary, with its files installed there, and on the standby set `wal_level = logical` and `hot_standby_feedback = on`, with a physical slot from the primary (these are the standby's own settings: `ALTER SYSTEM` does not replicate). The primary needs `wal_level = logical` too. `kyber.worker = off` (on by default, reloadable) on the primary keeps live queries on the standby. Point the driver's live traffic there with `new Postgres(url, { live: standbyUrl })`. With `hot_standby_feedback`, a slow rerun holds vacuum back on the primary while it runs, and the worker's slot keeps undecoded WAL on the standby's disk ([../docs/design.md](../docs/design.md#on-a-standby)).
 
 A query whose result is, row by row, a function of one table's rows does not run whole when that table changes: the worker runs its statement for the changed rows alone, and puts what comes back in the result it holds ([the delta path](../docs/design.md#the-delta-path)). `kyber.delta_path` (on) turns that off. `kyber.delta_probation` (64, 0 for none) is how many of a statement's changes, after each time it is classified for the path, are run as well and held against what the path built, the run's result being the one delivered: a difference keeps the statement on runs while the server is up. `kyber.delta_check_seconds` (60, 0 for never) is how often the worker runs a query that took changes since its last check, to hold the result it built against a real one: a difference is logged, counted and repaired. `kyber.delta_scrub_share` (2, in percent; 0 for none) is the share of its time the worker spends, when it has nothing else to do, making those checks before their time. `kyber.pass_gap_ms` (0, off) is the most the worker waits after a pass while commits come at two or more to that gap, so that they share a batch, a commit then waiting up to that long more to be reflected; with fewer, nothing waits. All five are read by the worker: set them with `ALTER DATABASE … SET` and start a new worker, or in the configuration file and reload.
 
@@ -45,7 +59,7 @@ A query whose result is, row by row, a function of one table's rows does not run
 
 Nothing of the worker outlives it: its slot is temporary, so a stopped server has none, and what a crash leaves goes at the next start.
 
-- **To upgrade with `pg_upgrade`:** stop the server and run it as usual, with `kyber` in the new cluster's `shared_preload_libraries` and the extension's files installed for the new version. No slot is in its way.
+- **To upgrade with `pg_upgrade`:** stop the server and run it as usual, with the extension's files installed for the new version, and `kyber` in the new cluster's `shared_preload_libraries` if the old one preloaded it. No slot is in its way.
 - **To uninstall:** `DROP EXTENSION kyber` in each database that has it, then take `kyber` out of `shared_preload_libraries` and restart. Lower `wal_level` too if nothing else needs it. A restart without the preload is safe in any order, since no slot stays behind.
 
 ## What it does

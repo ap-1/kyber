@@ -13,7 +13,9 @@ const bin = process.env.KYBER_TEST_BIN;
 const base = Number(process.env.KYBER_TEST_PORT ?? 0);
 const skip = !bin || !base ? "KYBER_TEST_BIN and KYBER_TEST_PORT name no Postgres to make clusters with" : false;
 
-const run = (tool: string, ...args: string[]) => execFileSync(`${bin}/${tool}`, args, { env: { ...process.env, LANG: "en_US.UTF-8" }, stdio: ["ignore", "pipe", "pipe"] }).toString();
+// psql goes on past a failed command and exits 0, so a setting refused (before 17, a kyber one with the library not loaded) would go unseen.
+const run = (tool: string, ...args: string[]) =>
+  execFileSync(`${bin}/${tool}`, tool === "psql" ? ["-v", "ON_ERROR_STOP=1", ...args] : args, { env: { ...process.env, LANG: "en_US.UTF-8" }, stdio: ["ignore", "pipe", "pipe"] }).toString();
 const urlOf = (port: number, db = "postgres") => `postgres://postgres@127.0.0.1:${port}/${db}`;
 const start = (dir: string, port: number) => {
   try {
@@ -81,7 +83,7 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
     await primary.query("create index on items (owner)");
     await primary.query("insert into items select g, g % 10, 'item ' || g from generate_series(1, 1000) g");
     run("pg_basebackup", "-h", "127.0.0.1", "-p", String(primaryPort), "-U", "postgres", "-D", standbyDir, "-R", "-S", "standby");
-    conf(standbyDir, "hot_standby = on", "shared_preload_libraries = 'kyber'", "hot_standby_feedback = on", "kyber.rerun_timeout = 0");
+    conf(standbyDir, "hot_standby = on", ...(process.env.KYBER_TEST_NO_PRELOAD ? [] : ["shared_preload_libraries = 'kyber'"]), "hot_standby_feedback = on", "kyber.rerun_timeout = 0");
     start(standbyDir, standbyPort);
     standby = new Postgres(standbyUrl, { max: 4 });
     replayed = async () => {
@@ -102,10 +104,9 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
     if (!process.env.KYBER_TEST_KEEP) rmSync(root, { recursive: true, force: true });
   });
 
-  test("the primary has the extension without preloading it, and refuses a live query, naming the setting", async () => {
-    assert.equal(((await primary.query<{ s: string | null }>("select kyber.server() as s")) as [{ s: string | null }])[0].s, null);
-    await assert.rejects(async () => await primary.query("select * from kyber.subscribe(1, 'select 1')"), (e: Error & { hint?: string }) => /need kyber preloaded/.test(e.message));
-    await assert.rejects(async () => await primary.query("select * from kyber.next(1, 0, 0, 0)"), /need kyber preloaded/);
+  test("the primary has the extension without preloading it, and runs no worker until a live query asks for one", async () => {
+    const [{ s }] = (await primary.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }];
+    assert.equal(JSON.parse(s).preloaded, false);
     assert.deepEqual(await primary.query("select pid from pg_stat_activity where backend_type = 'kyber worker'"), []);
     assert.deepEqual(await primary.query("select slot_name from pg_replication_slots where slot_type = 'logical'"), []);
     // An ordinary role can log what a standby's slot waits for: pg_log_standby_snapshot() it cannot.
@@ -305,7 +306,7 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
   });
 
   test("a recovery conflict cancels a rerun, which runs again: no error, no restart, the right result", { timeout: 120_000 }, async () => {
-    run("psql", "-h", "/tmp", "-p", String(standbyPort), "-U", "postgres", "-d", "postgres", "-c", "alter system set max_standby_streaming_delay = '50ms'", "-c", "alter system set kyber.rerun_timeout = 0", "-c", "alter system set hot_standby_feedback = off", "-c", "alter system set kyber.rerun_max_share = 100", "-c", "select pg_reload_conf()");
+    run("psql", "-h", "/tmp", "-p", String(standbyPort), "-U", "postgres", "-d", "postgres", "-c", "load 'kyber'", "-c", "alter system set max_standby_streaming_delay = '50ms'", "-c", "alter system set kyber.rerun_timeout = 0", "-c", "alter system set hot_standby_feedback = off", "-c", "alter system set kyber.rerun_max_share = 100", "-c", "select pg_reload_conf()");
     await sleep(300);
     const sql = client(primaryUrl, { max: 4, live: standbyUrl });
     await sql.query("create table slow (id int primary key, v int not null)");
@@ -335,7 +336,8 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
     const sql = client(primaryUrl, { max: 4, live: standbyUrl });
     run("psql", "-h", "/tmp", "-p", String(standbyPort), "-U", "postgres", "-d", "postgres", "-c", "alter system set max_standby_streaming_delay = '50ms'", "-c", "alter system set hot_standby_feedback = off", "-c", "select pg_reload_conf()");
     await sleep(300);
-    const live = await sql.watch<{ id: number; title: string }>("select id, title from items where owner = 9 order by id", [], { key: (r) => r.id });
+    const errors: unknown[] = [];
+    const live = await sql.watch<{ id: number; title: string }>("select id, title from items where owner = 9 order by id", [], { key: (r) => r.id, onError: (e) => errors.push(e) });
     await live.sync();
     let churn = true;
     let n = 0;
@@ -358,7 +360,7 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
       churn = false;
       await churning;
     }
-    assert.notEqual(live.status, "error");
+    assert.notEqual(live.status, "error", `the live query ended: ${String(errors[0])}`);
     await sql.query("update items set title = 'after the conflicts' where id = 9");
     await replayed();
     await until("it comes back", () => live.data[0]?.title === "after the conflicts", 60_000);
@@ -390,7 +392,7 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
     assert.equal(live.data[0]!.title, "after the slot");
     await live.close();
     await sql.end();
-    run("psql", "-h", "/tmp", "-p", String(standbyPort), "-U", "postgres", "-d", "postgres", "-c", "alter system reset hot_standby_feedback", "-c", "alter system reset max_standby_streaming_delay", "-c", "alter system reset kyber.rerun_timeout", "-c", "alter system reset kyber.rerun_max_share", "-c", "select pg_reload_conf()");
+    run("psql", "-h", "/tmp", "-p", String(standbyPort), "-U", "postgres", "-d", "postgres", "-c", "load 'kyber'", "-c", "alter system reset hot_standby_feedback", "-c", "alter system reset max_standby_streaming_delay", "-c", "alter system reset kyber.rerun_timeout", "-c", "alter system reset kyber.rerun_max_share", "-c", "select pg_reload_conf()");
     await sleep(300);
   });
 
@@ -496,7 +498,7 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
     const sql = client(primaryUrl, { max: 4, live: standbyUrl });
     const live = await sql.watch<{ id: number }>("select id from items where id = 8", []);
     const reader = new Reader(live);
-    run("psql", "-h", "/tmp", "-p", String(standbyPort), "-U", "postgres", "-d", "postgres", "-c", "alter system set kyber.worker = off", "-c", "select pg_reload_conf()");
+    run("psql", "-h", "/tmp", "-p", String(standbyPort), "-U", "postgres", "-d", "postgres", "-c", "load 'kyber'", "-c", "alter system set kyber.worker = off", "-c", "select pg_reload_conf()");
     try {
       await until("the worker ends", async () => (await server(standby)).worker === 0);
       assert.equal((await server(standby)).enabled, false);
@@ -504,7 +506,7 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
       await until("the live query is told", () => reader.error !== undefined);
       assert.match(String(reader.error), /kyber\.worker = off/);
     } finally {
-      run("psql", "-h", "/tmp", "-p", String(standbyPort), "-U", "postgres", "-d", "postgres", "-c", "alter system reset kyber.worker", "-c", "select pg_reload_conf()");
+      run("psql", "-h", "/tmp", "-p", String(standbyPort), "-U", "postgres", "-d", "postgres", "-c", "load 'kyber'", "-c", "alter system reset kyber.worker", "-c", "select pg_reload_conf()");
     }
     await live.close().catch(() => {});
     await sql.end();
@@ -542,7 +544,7 @@ describe("a standby that follows a timeline switch", { skip: skip || (version < 
     run("pg_basebackup", "-h", "/tmp", "-p", String(aPort), "-U", "postgres", "-D", cDir, "-R", "-X", "stream");
     start(cDir, cPort);
     run("pg_basebackup", "-h", "/tmp", "-p", String(cPort), "-U", "postgres", "-D", bDir, "-R", "-X", "stream");
-    conf(bDir, "shared_preload_libraries = 'kyber'", "hot_standby_feedback = on", "kyber.rerun_timeout = 0");
+    conf(bDir, ...(process.env.KYBER_TEST_NO_PRELOAD ? [] : ["shared_preload_libraries = 'kyber'"]), "hot_standby_feedback = on", "kyber.rerun_timeout = 0");
     start(bDir, bPort);
   });
   after(async () => {

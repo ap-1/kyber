@@ -18,7 +18,7 @@ This example links a build of Reylo's `main`, whose imports carry `~standard.que
 
 ```sh
 make -C ../../extension install PG_CONFIG=/opt/homebrew/opt/postgresql@18/bin/pg_config      # the extension live queries need
-KYBER_PRELOAD=1 ../../scripts/cluster.sh start /opt/homebrew/opt/postgresql@18/bin 56410   # a throwaway Postgres with logical decoding on, kyber preloaded
+../../scripts/cluster.sh start /opt/homebrew/opt/postgresql@18/bin 56410   # a throwaway Postgres with logical decoding on
 createdb -h 127.0.0.1 -p 56410 -U postgres kyber_example
 psql -h 127.0.0.1 -p 56410 -U postgres -d kyber_example -c "create extension kyber"
 cp .env.example .env
@@ -40,7 +40,7 @@ open: 2
 
 A watched list needs a total order, which a Standard Query says with `ordered: true`: Reylo infers it from the ORDER BY. `list_todos.sql` orders by `created_at desc, id`, which is total, so its import carries it; a list whose order Reylo can't show to be total fails the type check.
 
-With `kyber` preloaded and created, the live queries rerun inside Postgres and only the rows that change reach the client. Without it, `db.watch` refuses to start, saying what to do, and `db.query` runs as before.
+With `kyber` created, the live queries rerun inside Postgres and only the rows that change reach the client. Without it, `db.watch` refuses to start, saying what to do, and `db.query` runs as before.
 
 ## What is checked
 

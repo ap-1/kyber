@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { after, afterEach, before, describe, test } from "node:test";
 import { Postgres } from "../src/index.ts";
 import { faults } from "../src/live.ts";
-import { liveSkip, Reader } from "./helpers.ts";
+import { dropWithWorker, liveSkip, Reader } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skip = await liveSkip(url);
@@ -20,7 +20,7 @@ describe("delivery in shared memory", { skip }, () => {
   const drop = async () => {
     await admin.query("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_delivery' and backend_type = 'kyber worker'");
     for (let i = 0; i < 100 && (await admin.query("select 1 from pg_replication_slots where database = 'kyber_test_delivery' and active")).length > 0; i++) await sleep(50);
-    await admin.query("drop database if exists kyber_test_delivery with (force)");
+    await dropWithWorker(admin, "kyber_test_delivery");
   };
   /** Rewrites one row with a value 100 KB long, its edit about that long too. */
   const rewrite = (owner: number, i: number) => sql.query("update things set body = repeat(chr(65 + $2::int % 26), $3) where id = $1", [owner, i, KB100]);

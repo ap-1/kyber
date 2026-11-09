@@ -5,7 +5,8 @@
 #
 #   extension/test/hunt/hunt.sh <version> <work directory> <free port> [results directory]
 #
-# HUNT_SOAK_SECONDS (300), HUNT_LEAK_ROUNDS (12), HUNT_FUZZ_SEEDS (20) and HUNT_FUZZ_ROUNDS (10) set how long it runs. Exits nonzero on any finding.
+# HUNT_SOAK_SECONDS (300), HUNT_LEAK_ROUNDS (12), HUNT_FUZZ_SEEDS (20) and HUNT_FUZZ_ROUNDS (10) set how long it runs. HUNT_NO_PRELOAD=1 runs it all on a
+# server that does not preload kyber. Exits nonzero on any finding.
 set -uo pipefail
 version="${1:?a Postgres version, as 18.6}"
 work="${2:?a work directory}"
@@ -36,7 +37,7 @@ check canaries "$here/canary.sh" "$bin" "$((port + 1))"
 "$here/install.sh" "$bin" "$work/ext-$version" > /dev/null
 (cd "$root/kybersql" && env -u NODE_COMPAT nub install > /dev/null 2>&1)
 "$root/scripts/cluster.sh" stop "$port" > /dev/null 2>&1
-KYBER_PRELOAD=1 "$root/scripts/cluster.sh" start "$bin" "$port" > /dev/null 2>&1
+if [ -n "${HUNT_NO_PRELOAD:-}" ]; then "$root/scripts/cluster.sh" start "$bin" "$port" > /dev/null 2>&1; else KYBER_PRELOAD=1 "$root/scripts/cluster.sh" start "$bin" "$port" > /dev/null 2>&1; fi
 psql_() { "$bin/psql" -h /tmp -p "$port" -U postgres -d postgres -X -q "$@"; }
 psql_ -c "alter system set fsync = off" -c "alter system set full_page_writes = off" -c "alter system set max_wal_size = '4GB'" -c "alter system set max_prepared_transactions = 10" -c "alter system set kyber.rerun_timeout = 30000"
 "$bin/pg_ctl" -D "/tmp/kyber-cluster-$port" -o "-p $port -k /tmp" -l "/tmp/kyber-cluster-$port.log" -w restart > /dev/null

@@ -6,7 +6,7 @@
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { Postgres } from "../src/index.ts";
-import { apply, liveSkip, randomFrom, Reader, replacer, sleep } from "./helpers.ts";
+import { apply, dropWithWorker, liveSkip, randomFrom, Reader, replacer, sleep } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const rounds = Number(process.env.KYBER_ORACLE ?? 0);
@@ -169,7 +169,7 @@ describe("the live oracle, the delta path", { skip: skip || (standby ? "the delt
     const drop = async () => {
       await admin.query("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_delta_oracle' and backend_type = 'kyber worker'");
       for (let i = 0; i < 100 && (await admin.query("select 1 from pg_replication_slots where database = 'kyber_test_delta_oracle' and active")).length > 0; i++) await sleep(50);
-      await admin.query("drop database if exists kyber_test_delta_oracle with (force)");
+      await dropWithWorker(admin, "kyber_test_delta_oracle");
     };
     const tables: Record<string, string[]> = { items: ["id"], full_rows: ["id"], pairs: ["a", "b"], rev: ["a", "b"], uidx: ["c", "d"], full_rev: ["a", "b"] };
     before(async () => {

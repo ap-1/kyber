@@ -1,4 +1,4 @@
-// Live queries against a real server, where kyber is created in the test database and preloaded.
+// Live queries against a real server, where kyber is created in the test database.
 import assert from "node:assert/strict";
 import { getEventListeners } from "node:events";
 import { after, before, describe, test } from "node:test";
@@ -25,7 +25,7 @@ describe("live queries without kyber", { skip: url ? false : "KYBER_TEST_PG name
     const sql = new Postgres(bare, { max: 2 });
     try {
       assert.deepEqual(await sql.query("select 1::int4 as one"), [{ one: 1 }]);
-      await assert.rejects(sql.watch("select 1::int4 as one"), (e) => e instanceof LiveError && /CREATE EXTENSION kyber/.test(e.message) && /shared_preload_libraries = 'kyber'/.test(e.message));
+      await assert.rejects(sql.watch("select 1::int4 as one"), (e) => e instanceof LiveError && /CREATE EXTENSION kyber/.test(e.message));
     } finally {
       await sql.end();
     }
@@ -730,7 +730,7 @@ describe("one rerun per shared query", { skip }, () => {
     for (let i = 0; i < 34; i++) {
       const name = `kyber_test_slot_${i}`;
       const one = Object.assign(new URL(url!), { pathname: `/${name}` }).href;
-      await admin.query(`drop database if exists ${name} with (force)`);
+      await dropWithWorker(admin, name);
       await admin.query(`create database ${name} template template0`);
       const there = new Postgres(one, { max: 1 });
       try {
@@ -744,7 +744,7 @@ describe("one rerun per shared query", { skip }, () => {
         await admin.query(`select pg_terminate_backend(pid) from pg_stat_activity where datname = '${name}' and backend_type = 'kyber worker'`);
         for (let t = 0; t < 100 && (await admin.query(`select 1 from pg_replication_slots where database = '${name}' and active`)).length > 0; t++) await sleep(50);
       }
-      await admin.query(`drop database ${name} with (force)`);
+      await dropWithWorker(admin, name);
       assert.equal((await admin.query(`select 1 from pg_replication_slots where slot_name like 'kyber_worker_%' and database = '${name}'`)).length, 0);
     }
     assert.equal((await admin.query("select 1 from pg_replication_slots where database is null and slot_name like 'kyber_worker_%'")).length, 0);

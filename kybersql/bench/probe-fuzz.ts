@@ -2,7 +2,7 @@
 //
 //   FUZZ_PG=postgres://… env -u NODE_COMPAT nub bench/probe-fuzz.ts <seed> <rounds>
 //
-// FUZZ_PG names a server with kyber preloaded; it makes and drops a database of its own. It exits nonzero on a difference.
+// FUZZ_PG names a server with kyber installed, preloaded or not; it makes and drops a database of its own. It exits nonzero on a difference.
 import { Postgres } from "../src/index.ts";
 
 const base = process.env.FUZZ_PG;
@@ -17,9 +17,22 @@ for (let i = 0; i < 8; i++) rnd(2);
 const pick = <T,>(a: readonly T[]): T => a[rnd(a.length)]!;
 const maybe = (p: number) => rnd(1000) < p * 1000;
 const name = `kyber_probe_fuzz_${seed}`;
+/** Without the preload the worker's active slot refuses DROP DATABASE, even WITH (FORCE): closing the database ends the worker, and the drop goes once its slot has. */
+async function dropDatabase(admin: Postgres): Promise<void> {
+  if ((await admin.query("select 1 from pg_database where datname = $1", [name])).length > 0) await admin.query(`alter database ${name} allow_connections false`);
+  for (let t = 0; ; t++) {
+    try {
+      await admin.query(`drop database if exists ${name} with (force)`);
+      return;
+    } catch (e) {
+      if ((e as { code?: string }).code !== "55006" || t >= 600) throw e;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+  }
+}
 {
   const admin = new Postgres(base, { max: 1 });
-  await admin.query(`drop database if exists ${name} with (force)`);
+  await dropDatabase(admin);
   await admin.query(`create database ${name}`);
   await admin.query(`alter database ${name} set kyber.delta_probation = 0`);
   await admin.query(`alter database ${name} set kyber.delta_scrub_share = 0`);
@@ -166,7 +179,7 @@ for (const l of lives) await l.live.close().catch(() => {});
 await db.end().catch(() => {});
 {
   const a = new Postgres(base, { max: 1 });
-  await a.query(`drop database if exists ${name} with (force)`);
+  await dropDatabase(a);
   await a.end();
 }
 process.exit(bad > 0 ? 1 : 0);

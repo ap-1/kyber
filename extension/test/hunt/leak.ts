@@ -1297,8 +1297,24 @@ const workloads: Workload[] = [
 
 // --- Running ---
 
+/** Without the preload a worker's slot refuses the drop, even WITH (FORCE). Closing the database ends the worker, and its slot goes a moment after. */
+async function dropDatabase(admin: Client): Promise<void> {
+  if ((await admin.query("select 1 from pg_database where datname = $1", [DB])).length === 0) return;
+  await admin.query(`alter database ${DB} allow_connections false`);
+  for (let t = 0; t < 600; t++) {
+    try {
+      await admin.query(`drop database ${DB} with (force)`);
+      return;
+    } catch (e) {
+      if ((e as { code?: string }).code !== "55006") throw e;
+      await sleep(50);
+    }
+  }
+  await admin.query(`drop database ${DB} with (force)`);
+}
+
 async function databaseUrl(admin: Client, wanted: Workload[], mixed: boolean) {
-  await admin.query(`drop database if exists ${DB} with (force)`);
+  await dropDatabase(admin);
   await admin.query(`create database ${DB}`);
   const url = Object.assign(new URL(baseUrl), { pathname: `/${DB}` }).href;
   const db = new Postgres(url, { max: 4 });
@@ -1560,7 +1576,7 @@ async function runOne(w: Workload, admin: Client, log: string): Promise<Result> 
   res.hits = Object.fromEntries(hits);
   await endAll(clients);
   await dbAdmin.end();
-  await admin.query(`drop database if exists ${DB} with (force)`);
+  await dropDatabase(admin);
   await resetSettings(admin, names);
   print(res);
   return res;
@@ -1626,7 +1642,7 @@ async function runMixed(wanted: Workload[], admin: Client, log: string, minutes:
   res.opsBy = opsBy;
   await endAll(clients);
   await dbAdmin.end();
-  await admin.query(`drop database if exists ${DB} with (force)`);
+  await dropDatabase(admin);
   await resetSettings(admin, names);
   print(res);
   return res;

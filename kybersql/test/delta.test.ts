@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { Digest } from "../src/digest.ts";
 import { LiveError, Postgres } from "../src/index.ts";
-import { liveSkip, Reader, sleep } from "./helpers.ts";
+import { dropWithWorker, liveSkip, Reader, sleep } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skip = await liveSkip(url);
@@ -20,7 +20,7 @@ describe("the delta path", { skip }, () => {
   const drop = async () => {
     await admin.query("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_delta' and backend_type = 'kyber worker'");
     for (let i = 0; i < 100 && (await admin.query("select 1 from pg_replication_slots where database = 'kyber_test_delta' and active")).length > 0; i++) await sleep(50);
-    await admin.query("drop database if exists kyber_test_delta with (force)");
+    await dropWithWorker(admin, "kyber_test_delta");
   };
   before(async () => {
     await drop();
@@ -416,7 +416,8 @@ describe("the delta path", { skip }, () => {
     assert.equal(live.data.at(-1)!.title, "three");
     assert.deepEqual(live.data, await sql.query(text));
     const b = await server();
-    if (b.delta_revalidations === a.delta_revalidations) assert.deepEqual([b.reruns - a.reruns, b.deltas - a.deltas], [0, 1]);
+    // The breaker weighs CPU time, so a loaded machine can send a change of several rows to a run.
+    if (b.delta_revalidations === a.delta_revalidations && b.delta_breaks === a.delta_breaks) assert.deepEqual([b.reruns - a.reruns, b.deltas - a.deltas], [0, 1]);
     // A rolled-back transaction reaches nothing at all.
     await costs(live, () => sql.transaction(async (tx) => {
       await tx.query(`update ${t} set title = 'no' where id = 91`);

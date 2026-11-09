@@ -56,7 +56,7 @@ export interface Options {
   connectTimeoutMs?: number;
   onnotice?: (notice: Record<string, string>) => void;
   /**
-   * A URL to run live queries on, a physical standby with kyber preloaded: every other statement
+   * A URL to run live queries on, a physical standby with kyber installed: every other statement
    * stays on this client's connection, and `sync()` and `awaitTxId()` take their position from it,
    * then wait for the standby to get there. Live queries run where the client connects by default.
    */
