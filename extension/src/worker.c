@@ -2821,6 +2821,27 @@ clear_decoding_flag(void)
 	LWLockRelease(ProcArrayLock);
 }
 
+/*
+ * Reads and decodes the WAL up to `end`. The reader keeps memory between records, allocated as it reads in whatever context is current: on 14 the buffers of a record's data, reused by every later record, and from 15 a record past its decode buffer. So it reads in the decoding context, which lasts as long as the reader, and never in a batch's, whose end would leave the next record written into freed memory.
+ */
+static void
+decode_to(XLogRecPtr end)
+{
+	while (dctx->reader->EndRecPtr < end)
+	{
+		char	   *errm = NULL;
+		MemoryContext old = MemoryContextSwitchTo(dctx->context);
+		XLogRecord *record = XLogReadRecord(dctx->reader, &errm);
+
+		MemoryContextSwitchTo(old);
+		if (errm)
+			elog(ERROR, "kyber: could not read the WAL: %s", errm);
+		if (record != NULL)
+			LogicalDecodingProcessRecord(dctx, dctx->reader);
+		CHECK_FOR_INTERRUPTS();
+	}
+}
+
 /* Decodes the WAL flushed so far: each commit reaches the queries it touches. */
 static void
 decode_available(void)
@@ -2837,17 +2858,7 @@ decode_available(void)
 	mixed = reads && dctx->reader->EndRecPtr < catalog_moved_at;
 	if (mixed)
 		empty_caches();
-	while (dctx->reader->EndRecPtr < end)
-	{
-		char	   *errm = NULL;
-		XLogRecord *record = XLogReadRecord(dctx->reader, &errm);
-
-		if (errm)
-			elog(ERROR, "kyber: could not read the WAL: %s", errm);
-		if (record != NULL)
-			LogicalDecodingProcessRecord(dctx, dctx->reader);
-		CHECK_FOR_INTERRUPTS();
-	}
+	decode_to(end);
 	if (mixed || (reads && catalog_moved))
 		empty_caches();
 	if (dctx->reader->EndRecPtr > confirmed)
@@ -6653,17 +6664,7 @@ probe_catch_up(bool *advanced)
 		probe_async_flushed = done;
 	}
 	end = flush_ptr();
-	while (dctx->reader->EndRecPtr < end)
-	{
-		char	   *errm = NULL;
-		XLogRecord *record = XLogReadRecord(dctx->reader, &errm);
-
-		if (errm)
-			elog(ERROR, "kyber: could not read the WAL: %s", errm);
-		if (record != NULL)
-			LogicalDecodingProcessRecord(dctx, dctx->reader);
-		CHECK_FOR_INTERRUPTS();
-	}
+	decode_to(end);
 	*advanced = dctx->reader->EndRecPtr != before;
 	if (catalog_moved)
 	{
