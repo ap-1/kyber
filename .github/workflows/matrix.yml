@@ -38,7 +38,7 @@ jobs:
       - name: Build and test
         run: .github/scripts/matrix.sh ${{ matrix.postgres }} 3
       - name: Keep the logs of a failure
-        if: failure()
+        if: ${{ !success() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: logs-${{ matrix.postgres }}

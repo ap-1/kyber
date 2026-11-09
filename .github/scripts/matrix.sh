@@ -76,8 +76,13 @@ allowed_skip='KYBER_FAULTS|needs server_version_num|need Postgres 1[0-9]|before 
 tests() { # <name> <node --test options and files>
   local name="$1" status bad
   shift
-  (cd kybersql && KYBER_TEST_BIN="$bin" KYBER_TEST_PORT=$((port + 40)) KYBER_TEST_PG="$url" KYBER_ORACLE="$rounds" node --test --test-reporter=spec --test-concurrency=1 "$@" > "$logs/$name.log" 2>&1)
+  # A test that hangs ends the run with what it had printed, in time to keep the logs: --test-timeout fails the test, and timeout is for a process that will not end even so.
+  (cd kybersql && KYBER_TEST_BIN="$bin" KYBER_TEST_PORT=$((port + 40)) KYBER_TEST_PG="$url" KYBER_ORACLE="$rounds" timeout --kill-after=20 1020 node --test --test-reporter=spec --test-concurrency=1 --test-timeout=840000 "$@" > "$logs/$name.log" 2>&1)
   status=$?
+  if [ "$status" = 124 ] || [ "$status" = 137 ]; then
+    echo "$name: did not end in 17 minutes; it last printed:"
+    tail -5 "$logs/$name.log" | cut -c1-200
+  fi
   grep -E '^ℹ (tests|pass|fail|cancelled|skipped) ' "$logs/$name.log" | tr '\n' ' '
   echo
   sed -n '/^✖ failing tests/,$p' "$logs/$name.log" | cut -c1-300 | head -80
