@@ -251,7 +251,7 @@ function runsAgain(e: unknown, statement: string, naming: Naming): boolean {
   return naming.where === "alone" || naming.max > 1;
 }
 
-/** A statement's signal, and the cancel request its abort sent, which the connection's next statement must not meet. */
+/** A statement's signal, and the cancel request its abort sent, which no later statement on the connection must meet: its connection is closed, not given back. */
 export interface Cancel {
   readonly signal: AbortSignal;
   request?: Promise<void>;

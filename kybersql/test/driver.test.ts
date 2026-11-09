@@ -491,6 +491,34 @@ describe("the Postgres client", { skip }, () => {
       }
     });
 
+    test("a connection a cancel request was sent to is closed, not given back, since the request can arrive after its statement ended", async () => {
+      const c = new Postgres(url!, { max: 1 });
+      const alice = c.as({ role: "kyber_as_alice" });
+      const pid = async () => (await c.query<{ pid: number }>("select pg_backend_pid() as pid"))[0]!.pid;
+      try {
+        await c.query("do $$ begin if not exists (select from pg_roles where rolname = 'kyber_as_alice') then create role kyber_as_alice; end if; end $$");
+        let was = await pid();
+        const aborted = [
+          () => c.query(slow, [], { signal: AbortSignal.timeout(50) }),
+          () => alice.query(slow, [], { signal: AbortSignal.timeout(50) }),
+          () => c.transaction((tx) => tx.query(slow, [], { signal: AbortSignal.timeout(50) })),
+          () => alice.transaction((tx) => tx.query(slow, [], { signal: AbortSignal.timeout(50) })),
+        ];
+        for (const [i, abort] of aborted.entries()) {
+          await assert.rejects(abort(), (e: Error) => e.name === "TimeoutError");
+          const now = await pid();
+          assert.notEqual(now, was, String(i));
+          was = now;
+        }
+        // A signal that never aborted sent nothing: its connection goes back.
+        await c.query(slow.replace("10", "0"), [], { signal: new AbortController().signal });
+        await c.transaction((tx) => tx.query("select 1", [], { signal: new AbortController().signal }));
+        assert.equal(await pid(), was);
+      } finally {
+        await c.end();
+      }
+    });
+
     test("options in the place of a query's input are refused, where it takes none", async () => {
       await assert.rejects(sql.query(q, { signal: new AbortController().signal } as never), /takes no input/);
       await assert.rejects(sql.watch(q, { onValue() {} } as never), /takes no input/);
