@@ -205,8 +205,9 @@ typedef struct SubFloor
  * The most queries one family runs, and the longest, before their rows are turned into edits and go out: a family holds its results, and what it delivers waits for its end. Of these rows, a batch holds no more than this many bytes.
  */
 #define KYBER_FAMILY_MAX_QUERIES 256
-/* The statements one database keeps off the delta path after a probation failure. */
+/* The statements one database keeps off the delta path after a result built wrong, and how many of the latest kyber.server() names with what found it. */
 #define KYBER_OFF_PATH 256
+#define KYBER_OFF_PATH_SHOWN 8
 /* The most entries of its rounds one turn of the scrub looks at; a build for tests looks at four, so that a test can fill that many. */
 #ifndef KYBER_SCRUB_LOOK
 #ifdef KYBER_FAULTS
@@ -307,9 +308,15 @@ typedef struct KyberDb
 	uint64		probation_failures;	/* and those it did not, each taking its statement off the path */
 	uint64		scrubs;			/* checks made before their time, while the worker had nothing else to do */
 	uint64		batches;		/* batches run: what a pass gap saves is batches */
-	/* The statements a probation failure took off the path, by a hash of their text: they stay on runs while the server is up, whatever worker runs them, the oldest replaced when it is full. The worker writes it, and reads it when it starts. */
+	/* The statements a result built wrong took off the path (found on probation, by a check or by the scrub), by a hash of their text: they stay on runs while the server is up, whatever worker runs them, the oldest replaced when it is full. The worker writes it, and reads it when it starts. */
 	int32		noff_path;
 	uint64		off_path[KYBER_OFF_PATH];
+	/* The latest of them, at noff_path - 1 modulo their number: what found the result built wrong ("probation", "check" or "scrub") and the statement, as kyber.server() shows it. */
+	struct
+	{
+		char		why[12];
+		char		statement[COARSE_STATEMENT_BYTES + 1];
+	}			off_path_shown[KYBER_OFF_PATH_SHOWN];
 } KyberDb;
 
 typedef struct KyberShared
@@ -1567,7 +1574,24 @@ kyber_server(PG_FUNCTION_ARGS)
 		escape_json(&s, timestamptz_to_str(recycled_at));
 	else
 		appendStringInfoString(&s, "null");
-	appendStringInfo(&s, ",\"coarse_queries\":%s}", coarse);
+	appendStringInfo(&s, ",\"coarse_queries\":%s", coarse);
+	/* The statements taken off the path latest first, each with what found a result built wrong for it. */
+	appendStringInfoString(&s, ",\"off_path_statements\":[");
+	{
+		int			i;
+
+		for (i = 0; i < Min(copy.noff_path, KYBER_OFF_PATH_SHOWN); i++)
+		{
+			int			at = (copy.noff_path - 1 - i) % KYBER_OFF_PATH_SHOWN;
+
+			appendStringInfoString(&s, i ? ",{\"statement\":" : "{\"statement\":");
+			escape_json(&s, copy.off_path_shown[at].statement);
+			appendStringInfoString(&s, ",\"why\":");
+			escape_json(&s, copy.off_path_shown[at].why);
+			appendStringInfoChar(&s, '}');
+		}
+	}
+	appendStringInfoString(&s, "]}");
 	PG_RETURN_TEXT_P(cstring_to_text(s.data));
 }
 
@@ -1703,6 +1727,8 @@ typedef struct DeltaQuery
 	int			cost_probes;	/* the probes change_cost has taken in */
 	/* Holding the built result against a real one, every so often */
 	bool		check;			/* its next turn checks */
+	bool		scrub_turn;		/* that check is the scrub's, before its time */
+	bool		scrub_found;	/* the checks that differ since it last agreed began with the scrub's */
 	bool		check_queued;	/* on the queue of checks to come: it took a change since its last */
 	dlist_node	check_node;
 	TimestampTz check_due;
@@ -5534,19 +5560,25 @@ off_the_path(LiveQuery *q)
 	return false;
 }
 
-/* Takes a statement off the path while the server is up, for this worker and any after it. */
+/* Takes a statement off the path while the server is up, for this worker and any after it, saying what found a result built wrong for it. */
 static void
-put_off_path(LiveQuery *q)
+put_off_path(LiveQuery *q, const char *why)
 {
 	uint64		h = statement_hash(q);
+	int			len = pg_mbcliplen(q->query, strlen(q->query), COARSE_STATEMENT_BYTES);
+	int			shown;
 
 	if (off_the_path(q))
 		return;
 	off_path[noff_path % KYBER_OFF_PATH] = h;
 	noff_path++;
+	shown = (noff_path - 1) % KYBER_OFF_PATH_SHOWN;
 	SpinLockAcquire(&shared->mutex);
 	my_db->off_path[my_db->noff_path % KYBER_OFF_PATH] = h;
 	my_db->noff_path = noff_path;
+	strlcpy(my_db->off_path_shown[shown].why, why, sizeof(my_db->off_path_shown[shown].why));
+	memcpy(my_db->off_path_shown[shown].statement, q->query, len);
+	my_db->off_path_shown[shown].statement[len] = '\0';
 	SpinLockRelease(&shared->mutex);
 }
 
@@ -5775,8 +5807,10 @@ delta_check_judge(LiveQuery *q, LiveResult *result, uint64 before)
 {
 	KeptResult *held = q->result;
 	DeltaQuery *d = q->delta;
+	bool		by_scrub = d->scrub_turn;
 
 	d->check = false;
+	d->scrub_turn = false;
 	delta_checks++;
 	d->checked = GetCurrentTimestamp();
 	if (d->in_rounds)
@@ -5797,8 +5831,12 @@ delta_check_judge(LiveQuery *q, LiveResult *result, uint64 before)
 	if (held != NULL && same_columns(held, result) && held->nrows == result->nrows && memcmp(held->hashes, result->hashes, sizeof(RowHash) * held->nrows) == 0)
 	{
 		d->check_retries = 0;
+		d->scrub_found = false;
 		return;
 	}
+	/* What found it is the check that began these differences, not one that came again to see whether a commit explains them. */
+	if (d->check_retries == 0)
+		d->scrub_found = by_scrub;
 	d->suspect_lsn = GetXLogInsertEndRecPtr();
 	if (!RecoveryInProgress())
 		XLogFlush(d->suspect_lsn);
@@ -5834,6 +5872,7 @@ delta_checks_due(void)
 		if (q->dead)
 			continue;
 		d->check = true;
+		d->scrub_turn = false;
 		mark_dirty(q);
 		if (XLogRecPtrIsInvalid(q->pending))
 			q->pending = dctx->reader->EndRecPtr;
@@ -5866,6 +5905,7 @@ scrub_take(LiveQuery *q)
 		d->check_queued = false;
 	}
 	d->check = true;
+	d->scrub_turn = true;
 	mark_dirty(q);
 	if (XLogRecPtrIsInvalid(q->pending))
 		q->pending = dctx->reader->EndRecPtr;
@@ -5960,11 +6000,15 @@ pass_gap(TimestampTz pass_started)
 	}
 }
 
-/* Decoding got past the position of a check that differed: what the difference was is known now. */
+/*
+ * Decoding got past the position of a check that differed: what the difference was is known now. With no commit to explain it, a wrong state was delivered, so the statement leaves the path as on a probation failure (statement_leaves_path), and the query runs, which repairs every client.
+ */
 static void
 delta_settle_suspects(XLogRecPtr decoded)
 {
 	ListCell   *lc;
+	List	   *wrong = NIL;
+	MemoryContext old;
 
 	foreach(lc, suspects)
 	{
@@ -5983,6 +6027,7 @@ delta_settle_suspects(XLogRecPtr decoded)
 			if (++d->check_retries <= 3)
 			{
 				d->check = true;
+				d->scrub_turn = false;
 				mark_dirty(q);
 				if (XLogRecPtrIsInvalid(q->pending))
 					q->pending = decoded;
@@ -5994,14 +6039,28 @@ delta_settle_suspects(XLogRecPtr decoded)
 		d->check_retries = 0;
 		delta_mismatches++;
 		ereport(WARNING,
-				(errmsg("kyber: the result a live query's changes built is not the result a run of it returns; it is repaired by the run"),
+				(errmsg("kyber: the result a live query's changes built is not the result a run of it returns; it is repaired by a run, and the statement stays on runs while the server is up"),
 				 errdetail("Statement: %s", q->query),
 				 errhint("Either a change no commit reports (an enum's value renamed) or a bug in kyber's delta path, which kyber.delta_path = off avoids.")));
-		d->rerun = true;
+		old = MemoryContextSwitchTo(worker_cxt);
+		wrong = lappend(wrong, q);
+		MemoryContextSwitchTo(old);
+	}
+	/* After the list is walked: a statement leaving the path takes its other queries off the list of suspects. */
+	foreach(lc, wrong)
+	{
+		LiveQuery  *q = lfirst(lc);
+
+		if (q->delta != NULL)
+		{
+			put_off_path(q, q->delta->scrub_found ? "scrub" : "check");
+			statement_leaves_path(q);
+		}
 		mark_dirty(q);
 		if (XLogRecPtrIsInvalid(q->pending))
 			q->pending = decoded;
 	}
+	list_free(wrong);
 }
 
 /* Registers what a run found about the path: a query on it from here on takes changes. */
@@ -6315,7 +6374,7 @@ probation_turn(LiveQuery *q, MemoryContext run, Snapshot *snap, bool *wrote)
 			(errmsg("kyber: what the delta path built for a live query on probation is not what a run of it returns; the statement stays on runs while the server is up"),
 			 errdetail("Statement: %s", q->query),
 			 errhint("A bug in kyber's delta path, or a change no commit reports; the run's result was delivered, and kyber.delta_path = off avoids the path altogether.")));
-	put_off_path(q);
+	put_off_path(q, "probation");
 	statement_leaves_path(q);
 }
 
