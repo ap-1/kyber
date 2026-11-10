@@ -164,7 +164,8 @@ tests() { # <name> <node --test options and files>
   fi
 }
 
-if [ "$preload" != 1 ] && ! grep -q 'preloaded' kybersql/test/helpers.ts; then
+# The mode came with the delivery header bound to the segment of a server that does not preload kyber.
+if [ "$preload" != 1 ] && ! grep -q 'kyber_delivery_bind' extension/src/delivery.c; then
   echo "=== this tree has no mode without the preload: nothing to run"
   echo "| no mode without the preload in this tree | skipped |  |" >> "$summary"
   exit 0
