@@ -1,0 +1,312 @@
+name: packages
+
+# Kyber's release artifacts, each built here and installed on a clean machine: kybersql packed for npm, kyber's .deb for each Postgres major and architecture, an image of each major on the official postgres image, and the PGXN zip. Every artifact stays in this run: nothing is published, pushed or released.
+on:
+  push:
+    branches:
+      - packaging
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: packages-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  MAJORS: "14 15 16 17 18 19"
+  # The official postgres image's tag for a major not yet released.
+  PG19_TAG: 19rc1
+
+jobs:
+  kybersql:
+    name: kybersql, packed and type-checked
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: nubjs/setup-nub@c7b970ec04655a2f0a111cd436cc182a3b660e7a # v0.6.0
+        with:
+          nub-version: "0.10.0"
+          node-version: "24"
+      - run: nub install --frozen-lockfile
+        working-directory: kybersql
+      - run: nub run typecheck
+        working-directory: kybersql
+      - name: Pack
+        working-directory: kybersql
+        run: |
+          npm pack --dry-run 2>&1 | tee "$RUNNER_TEMP/pack.txt"
+          npm pack
+          { echo '### kybersql, packed'; echo '```'; grep -E 'notice [0-9.]+[kM]?B |name:|version:|package size|unpacked size|total files' "$RUNNER_TEMP/pack.txt" | sed 's/^npm notice //'; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - name: A fresh project type-checks the package and the README's examples with stable TypeScript
+        run: |
+          consumer="$RUNNER_TEMP/consumer"
+          mkdir -p "$consumer" && cd "$consumer"
+          echo '{ "name": "consumer", "private": true, "type": "module" }' > package.json
+          cp "$GITHUB_WORKSPACE"/packaging/test/readme.ts "$GITHUB_WORKSPACE"/packaging/test/first-change.mjs .
+          cp "$GITHUB_WORKSPACE"/packaging/test/consumer.tsconfig.json tsconfig.json
+          npm install --no-audit --no-fund "$GITHUB_WORKSPACE"/kybersql/kybersql-0.0.0.tgz typescript @types/node
+          npm ls --depth=0
+          node node_modules/typescript/bin/tsc -p .
+          cp tsconfig.json package.json out/
+      - name: The driver's tests, compiled for the oldest Node
+        working-directory: kybersql
+        run: |
+          node node_modules/typescript/bin/tsc -p tsconfig.node-floor.json
+          # tsc rewrites a .ts import's extension only where the path ends in .ts, not with a query after it, as one test's fresh copy of the module has.
+          sed -i 's#/src/index\.ts?copy=#/src/index.js?copy=#' build-node/test/driver.test.js
+          ! grep -rn '\.ts?copy=' build-node/test
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: kybersql
+          path: kybersql/kybersql-0.0.0.tgz
+          retention-days: 7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: kybersql-readme
+          path: ${{ runner.temp }}/consumer/out/
+          retention-days: 3
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: kybersql-node-floor-tests
+          path: kybersql/build-node/
+          retention-days: 3
+
+  pgxn:
+    name: PGXN zip and META.json
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The PGXN validator
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends cpanminus > /dev/null
+          cpanm --quiet --notest --local-lib "$HOME/perl5" PGXN::Meta::Validator
+      - name: Postgres 18's headers and PGXS
+        run: sudo packaging/pgdg.sh build 18
+      - name: make dist, and the zip builds by itself
+        run: |
+          pg_config=/usr/lib/postgresql/18/bin/pg_config
+          make -C extension dist PG_CONFIG="$pg_config"
+          zip="$(ls extension/kyber-*.zip)"
+          unzip -l "$zip" | tee "$RUNNER_TEMP/zip.txt"
+          dir="$(mktemp -d)" && unzip -q "$zip" -d "$dir"
+          make -C "$dir"/kyber-* PG_CONFIG="$pg_config" with_llvm=no
+          { echo '### PGXN'; echo '```'; cat "$RUNNER_TEMP/zip.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - name: META.json is valid PGXN metadata
+        run: |
+          zip="$(ls extension/kyber-*.zip)"
+          dir="$(mktemp -d)" && unzip -q "$zip" -d "$dir"
+          for meta in extension/META.json "$dir"/kyber-*/META.json; do
+            perl -I"$HOME/perl5/lib/perl5" -MPGXN::Meta::Validator -e 'my $v = PGXN::Meta::Validator->load_file($ARGV[0]); if ($v->is_valid) { print "valid: $ARGV[0]\n"; exit 0 } print "$_\n" for $v->errors; exit 1' "$meta"
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pgxn
+          path: extension/kyber-*.zip
+          retention-days: 7
+
+  debs:
+    name: .deb, ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: amd64, runner: ubuntu-24.04 }
+          - { arch: arm64, runner: ubuntu-24.04-arm }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # On Ubuntu 22.04, the oldest C library of the systems the packages are for, so that one .deb per major installs on each.
+      - name: Build one .deb per major
+        run: |
+          docker run --rm -e MAJORS -v "$PWD:/work" -w /work ubuntu:22.04 bash -euo pipefail -c '
+            packaging/pgdg.sh build $MAJORS
+            for major in $MAJORS; do packaging/deb/build.sh "$major" /work/dist; done
+            chown -R '"$(id -u):$(id -g)"' /work/dist /work/extension'
+          ls -l dist
+          { echo "### .deb, ${{ matrix.arch }}"; echo '```'; ls -l dist; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: debs-${{ matrix.arch }}
+          path: dist/*.deb
+          retention-days: 7
+
+  deb-install:
+    name: .deb on ${{ matrix.image }}, ${{ matrix.arch }}
+    needs: [kybersql, debs]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { image: "debian:12", arch: amd64, runner: ubuntu-24.04 }
+          - { image: "debian:13", arch: amd64, runner: ubuntu-24.04 }
+          - { image: "ubuntu:22.04", arch: amd64, runner: ubuntu-24.04 }
+          - { image: "ubuntu:24.04", arch: amd64, runner: ubuntu-24.04 }
+          - { image: "debian:13", arch: arm64, runner: ubuntu-24.04-arm }
+          - { image: "ubuntu:22.04", arch: arm64, runner: ubuntu-24.04-arm }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: debs-${{ matrix.arch }}
+          path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: kybersql
+          path: pkg
+      - name: Install each major's .deb into PGDG's Postgres, CREATE EXTENSION kyber, and run a live query to its first change
+        run: |
+          docker run --rm -e MAJORS -v "$PWD:/work" -w /work "${{ matrix.image }}" bash -c 'packaging/test/deb-install.sh /work/dist /work/pkg/kybersql-0.0.0.tgz 24 $MAJORS' 2>&1 | tee "$RUNNER_TEMP/install.txt"
+          status="${PIPESTATUS[0]}"
+          { echo "### .deb on ${{ matrix.image }}, ${{ matrix.arch }}"; echo '```'; grep -E '^(==|PASS|FAIL|ok:|  (Package|Version|Depends):)' "$RUNNER_TEMP/install.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
+
+  images:
+    name: Images, ${{ matrix.arch }}
+    needs: kybersql
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: amd64, runner: ubuntu-24.04 }
+          - { arch: arm64, runner: ubuntu-24.04-arm }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: nubjs/setup-nub@c7b970ec04655a2f0a111cd436cc182a3b660e7a # v0.6.0
+        with:
+          nub-version: "0.10.0"
+          node-version: "24"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: kybersql
+          path: pkg
+      - name: Build each major's image, start it as the quickstart does, and run a live query to its first change
+        run: |
+          mkdir -p images
+          failed=0
+          echo "### Images, ${{ matrix.arch }}" >> "$GITHUB_STEP_SUMMARY"
+          for major in $MAJORS; do
+            tag="$major"; [ "$major" = 19 ] && tag="$PG19_TAG"
+            echo "::group::Postgres $major (postgres:$tag)"
+            docker build -q -f packaging/docker/Dockerfile --build-arg PG_MAJOR="$major" --build-arg PG_TAG="$tag" -t "kyber-postgres:$major" .
+            if out="$(packaging/test/docker-check.sh "kyber-postgres:$major" pkg/kybersql-0.0.0.tgz 2>&1)"; then :; else failed=1; fi
+            echo "$out"
+            echo "::endgroup::"
+            echo "- \`kyber-postgres:$major\` on \`postgres:$tag\`: $(echo "$out" | grep -E '^(ok:|PASS|FAIL)' | tr '\n' ' ')" >> "$GITHUB_STEP_SUMMARY"
+            docker save "kyber-postgres:$major" | gzip -1 > "images/kyber-postgres-$major-${{ matrix.arch }}.tar.gz"
+          done
+          ls -l images
+          exit "$failed"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: images-${{ matrix.arch }}
+          path: images/
+          retention-days: 3
+          compression-level: 0
+
+  node-floor:
+    name: kybersql on Node ${{ matrix.node }}
+    needs: [kybersql, debs]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The oldest release of each line with Symbol.asyncDispose, which `await using` on a live query needs, and the release before it, which has none.
+          - { node: 18.18.0, below: 18.17.1 }
+          - { node: 20.4.0, below: 20.3.1 }
+          - { node: 22.0.0, below: "" }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: nubjs/setup-nub@c7b970ec04655a2f0a111cd436cc182a3b660e7a # v0.6.0
+        with:
+          nub-version: "0.10.0"
+          node-version: "24"
+      - run: nub install --frozen-lockfile
+        working-directory: kybersql
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: debs-amd64
+          path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: kybersql
+          path: pkg
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: kybersql-readme
+          path: readme
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: kybersql-node-floor-tests
+          path: kybersql/build-node
+      - name: Postgres 18 from PGDG, with the .deb, in a test cluster
+        run: |
+          sudo packaging/pgdg.sh server 18
+          sudo apt-get install -y -qq ./dist/postgresql-18-kyber_*_amd64.deb > /dev/null
+          KYBER_PRELOAD=1 scripts/cluster.sh start /usr/lib/postgresql/18/bin 54318
+          /usr/lib/postgresql/18/bin/psql -h 127.0.0.1 -p 54318 -U postgres -qXc "CREATE EXTENSION kyber"
+      - name: Node ${{ matrix.node }}${{ matrix.below && format(', and {0} below it', matrix.below) || '' }}
+        run: |
+          for v in ${{ matrix.node }} ${{ matrix.below }}; do
+            curl -fsSL "https://nodejs.org/dist/v$v/node-v$v-linux-x64.tar.gz" | tar xz -C "$RUNNER_TEMP"
+          done
+          floor="$RUNNER_TEMP/node-v${{ matrix.node }}-linux-x64/bin"
+          (cd readme && PATH="$floor:$PATH" npm install --no-audit --no-fund --loglevel=error ../pkg/kybersql-0.0.0.tgz > /dev/null)
+          echo "DATABASE_URL=postgres://postgres@127.0.0.1:54318/postgres" >> "$GITHUB_ENV"
+          echo "FLOOR=$floor" >> "$GITHUB_ENV"
+      - name: The README's examples and the install check, from the packed package
+        run: |
+          cd readme
+          "$FLOOR/node" readme.js
+          "$FLOOR/node" first-change.mjs
+          echo "- Node ${{ matrix.node }}: every README example ran, and a live query reached its first change" >> "$GITHUB_STEP_SUMMARY"
+      - name: Below the floor, the README's `await using` fails, and only it
+        if: ${{ matrix.below != '' }}
+        run: |
+          below="$RUNNER_TEMP/node-v${{ matrix.below }}-linux-x64/bin/node"
+          cd readme
+          "$below" first-change.mjs
+          if "$below" readme.js > "$RUNNER_TEMP/below.txt" 2>&1; then echo "the README's examples ran on Node ${{ matrix.below }}"; exit 1; fi
+          grep -q "Symbol.asyncDispose is not defined" "$RUNNER_TEMP/below.txt" || { cat "$RUNNER_TEMP/below.txt"; exit 1; }
+          echo "- Node ${{ matrix.below }}: a live query works, and \`await using\` fails: Symbol.asyncDispose is not defined" >> "$GITHUB_STEP_SUMMARY"
+      - name: The driver's tests on Node ${{ matrix.node }}
+        env:
+          KYBER_TEST_PG: postgres://postgres@127.0.0.1:54318/postgres
+          KYBER_TEST_BIN: /usr/lib/postgresql/18/bin
+          KYBER_TEST_PORT: "54358"
+        run: |
+          # Where the compiled tests look for scripts/cluster.sh, two directories up.
+          ln -sfn ../../scripts/cluster.sh kybersql/scripts/cluster.sh
+          cd kybersql
+          failed=0
+          for suite in driver live settings family hardening; do
+            if timeout 900 "$FLOOR/node" --test "build-node/test/$suite.test.js" > "$RUNNER_TEMP/$suite.txt" 2>&1; then result=passed; else result=FAILED; failed=1; fi
+            counts="$(grep -E '^# (tests|pass|fail|skipped) ' "$RUNNER_TEMP/$suite.txt" | tr '\n' ' ')"
+            echo "$suite: $result $counts"
+            echo "- \`$suite.test.ts\` on Node ${{ matrix.node }}: $result, $counts" >> "$GITHUB_STEP_SUMMARY"
+            [ "$result" = passed ] || grep -E '^not ok|^# Subtest|error:|Error' "$RUNNER_TEMP/$suite.txt" | head -40
+          done
+          exit "$failed"

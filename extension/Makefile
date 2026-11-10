@@ -10,3 +10,9 @@ REGRESS_OPTS = --inputdir=test --outputdir=test --load-extension=kyber
 PG_CONFIG ?= pg_config
 PGXS := $(shell $(PG_CONFIG) --pgxs)
 include $(PGXS)
+
+# The PGXN release, kyber-<version>.zip: META.json and the sources of the commit checked out, without the crash hunt, which needs a Postgres built for it.
+EXTVERSION = $(shell sed -n "s/^default_version = '\(.*\)'/\1/p" kyber.control)
+dist:
+	git archive --format zip --prefix=$(EXTENSION)-$(EXTVERSION)/ -o $(EXTENSION)-$(EXTVERSION).zip HEAD -- . ':!test/hunt'
+.PHONY: dist

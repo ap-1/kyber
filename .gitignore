@@ -13,3 +13,8 @@ extension/test/regression.*
 .env
 test/regression.*
 .DS_Store
+kybersql/dist/
+kybersql/*.tgz
+extension/kyber-*.zip
+/dist/
+kybersql/build-node/

@@ -1,0 +1,11 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noEmit": false,
+    "outDir": "build-node",
+    "rootDir": ".",
+    "target": "es2022",
+    "lib": ["es2022", "esnext.disposable"]
+  },
+  "include": ["src", "test"]
+}

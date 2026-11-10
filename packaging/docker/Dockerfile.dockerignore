@@ -1,0 +1,9 @@
+# The build reads extension/ and packaging/docker/ alone.
+*
+!extension
+!packaging/docker
+extension/**/*.o
+extension/**/*.so
+extension/**/*.dylib
+extension/**/*.bc
+extension/test
