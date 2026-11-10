@@ -69,6 +69,9 @@ extern int kyber_pass_gap_ms;
 extern int kyber_delta_faults;
 extern int kyber_delta_faults_left;
 extern int kyber_exit_delay;
+/* How long the worker waits after a batch's snapshot before its probes look at the catalog, from kyber.probe_pause, so that a test can commit in between. */
+extern int kyber_probe_pause;
+
 #endif
 
 /* observer.c */
