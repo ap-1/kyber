@@ -211,13 +211,18 @@ describe("the worker's slot", { skip: skipped }, () => {
     });
   });
 
-  test("one worker to a database, however many clients start it at once and however many of them are cancelled while they do", { timeout: 300_000 }, async () => {
+  test("one worker to a database, however many clients start it at once and however many of them are cancelled while they do", { timeout: 300_000 }, async (t) => {
     const name = "kyber_test_worker_race";
     const sql = await fresh(name);
     try {
       await sql.query("create table t (id int primary key, v int not null)");
       await sql.query("insert into t values (1, 0)");
-      assert.equal(await raceWorkerStart(admin, at(name), name, 80), 1);
+      // KYBER_TEST_PG_LOG names the test server's log, where a worker that ran beside another says why it left.
+      const log = process.env.KYBER_TEST_PG_LOG;
+      const race = await raceWorkerStart(admin, at(name), name, 80, { log });
+      t.diagnostic(`most at once ${race.most}; ${race.left.length} beside another left, ${race.stayed.length} stayed`);
+      assert.deepEqual(race.stayed, [], `a second worker ran beside the first:\n${race.lines.join("\n")}`);
+      if (log) for (const pid of race.left) assert.ok(race.lines.some((line) => line.includes(`[${pid}]`) && /: this one ends|terminating background worker/.test(line)), `worker ${pid} ran beside another and left without saying why:\n${race.lines.join("\n")}`);
       // And the one there is serves every live query: none is left with a worker that no longer reads it.
       const live = await sql.watch<{ v: number }>("select v from t where id = 1", []);
       await sql.query("update t set v = 1 where id = 1");

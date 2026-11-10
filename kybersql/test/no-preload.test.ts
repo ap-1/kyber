@@ -25,6 +25,7 @@ describe("no preload: CREATE EXTENSION is the whole install", { skip: skipped, c
   let dir = "";
   let port = 0;
   let admin: Postgres;
+  let keepLog = false;
   const clients: Postgres[] = [];
   const databases: string[] = [];
   const client = (...args: ConstructorParameters<typeof Postgres>): Postgres => {
@@ -101,7 +102,7 @@ describe("no preload: CREATE EXTENSION is the whole install", { skip: skipped, c
         pg(["-m", "immediate", "stop"]);
       } catch {}
       rmSync(dir, { recursive: true, force: true });
-      rmSync(`${dir}.log`, { force: true });
+      if (!keepLog) rmSync(`${dir}.log`, { force: true });
     }
   });
 
@@ -258,9 +259,15 @@ describe("no preload: CREATE EXTENSION is the whole install", { skip: skipped, c
     await sql.query("drop role np_plain");
   });
 
-  test("one worker to a database, however many clients start it at once and however many of them are cancelled while they do", { timeout: 300_000 }, async () => {
+  test("one worker to a database, however many clients start it at once and however many of them are cancelled while they do", { timeout: 300_000 }, async (t) => {
     const { name, sql } = await fresh();
-    assert.equal(await raceWorkerStart(admin, at(name), name, 80), 1);
+    // The server's log is kept for whoever reads a failure: after() deletes it otherwise.
+    keepLog = true;
+    const race = await raceWorkerStart(admin, at(name), name, 80, { log: `${dir}.log` });
+    t.diagnostic(`most at once ${race.most}; ${race.left.length} beside another left, ${race.stayed.length} stayed`);
+    assert.deepEqual(race.stayed, [], `a second worker ran beside the first (the server's log is ${dir}.log):\n${race.lines.join("\n")}`);
+    for (const pid of race.left) assert.ok(race.lines.some((line) => line.includes(`[${pid}]`) && /: this one ends|terminating background worker/.test(line)), `worker ${pid} ran beside another and left without saying why (the server's log is ${dir}.log):\n${race.lines.join("\n")}`);
+    keepLog = false;
     const live = await sql.watch<{ v: number }>("select v from t where id = 1", []);
     await sql.query("update t set v = 1 where id = 1");
     await live.sync({ timeout: 30_000 });
