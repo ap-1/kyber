@@ -77,7 +77,7 @@ const NOT_SETTINGS = new Set(["application_name", "client_encoding", "database",
 const notSetting = (name: string) => NOT_SETTINGS.has(name.toLowerCase()) || name.toLowerCase().startsWith("kyber.");
 
 /**
- * The settings startup parameters give a session, for a live query, which runs under the worker's: what `options` sets, as `-c name=value` or `--name=value` with a backslash before a space, then the other parameters, which a server applies after it. A switch that sets something else cannot be sent, and is refused rather than dropped. DateStyle is pinned for the decoders, as on each connection.
+ * The settings startup parameters give a session, for a live query, which runs under the worker's: what `options` sets, as `-c name=value` or `--name=value` with a backslash before a space, then the other parameters, which a server applies after it. A word that is no switch is passed over: it is for something in front of the server. A switch that sets something else cannot be sent, and is refused rather than dropped. DateStyle is pinned for the decoders, as on each connection.
  */
 export function sessionSettings(params: Record<string, string> | undefined): Record<string, string> {
   const out: Record<string, string> = {};
@@ -96,6 +96,8 @@ export function sessionSettings(params: Record<string, string> | undefined): Rec
   if (word !== undefined) words.push(word);
   for (let i = 0; i < words.length; i++) {
     let w = words[i]!;
+    // A word that isn't a switch sets nothing in Postgres, which refuses it; it is for something in front of the server, such as a proxy that reads its own keys, so a session has nothing to take from it.
+    if (!w.startsWith("-")) continue;
     if (w === "-c") w = `--${words[++i] ?? ""}`;
     else if (w.startsWith("-c")) w = `--${w.slice(2)}`;
     const eq = w.indexOf("=");
