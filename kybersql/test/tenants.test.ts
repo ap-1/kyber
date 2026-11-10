@@ -1,5 +1,6 @@
 // One server shared by tenants: a role, in any database, affects itself, and at worst slows others, with reasons where anything is refused. On a server of its own, since these fill what the whole server shares.
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { after, before, describe, test } from "node:test";
 import { Postgres } from "../src/index.ts";
 import { type OwnServer, ownServer, ownServerSkip, sleep } from "./helpers.ts";
@@ -277,6 +278,30 @@ describe("tenants of one server", { skip, concurrency: false }, () => {
     } finally {
       await db.query("alter system reset kyber.exit_delay");
       await db.query("select pg_reload_conf()");
+    }
+  });
+
+  // A probation failure is a bug's evidence, and a server log travels further than the rows it is about: at WARNING it says how the two results differ by counts and short hashes of the keys, and gives the keys' values and the columns that differ only at DEBUG1.
+  test("a result built wrong on probation is logged by counts and key hashes, its values only at DEBUG1, which a build with -DKYBER_FAULTS plants", { timeout: 60_000 }, async (t) => {
+    const settings = { "kyber.delta_faults": "1", "kyber.delta_probation": "3", "kyber.delta_check_seconds": "0", "kyber.delta_scrub_share": "0" };
+    for (const [level, values] of [["warning", false], ["debug1", true]] as const) {
+      await fresh({ ...settings, log_min_messages: level });
+      const db = open("postgres", "victim");
+      if ((await db.query<{ d: string | null }>("select current_setting('kyber.delta_faults', true) as d"))[0]!.d === null) return t.skip("kyber was built without -DKYBER_FAULTS, which this test needs");
+      const text = `select id, v from t where id <= 10 order by id`;
+      const live = await db.watch<{ id: number; v: string }>(text, [], { key: (r) => r.id });
+      await live.sync();
+      const from = readFileSync(server.log).length;
+      await db.query(`update t set v = '${level}-changed' where id = 5`);
+      await until("the probation failure is logged", () => readFileSync(server.log).subarray(from).toString().includes("on probation is not what a run of it returns"));
+      await live.sync();
+      assert.deepEqual(live.data, await db.query(text), `${level}: the run's result was delivered`);
+      const log = readFileSync(server.log).subarray(from).toString();
+      assert.match(log, /The delta path built 10 rows and the run returned 10: 0 keys only in what it built, 0 only in the run, 1 whose rows differ \(~[0-9a-f]{8}\)\. The batch's snapshot: xmin \d+, xmax \d+, \d+ in progress\./, `${level}: the warning counts the difference`);
+      assert.equal(log.includes(`${level}-changed`), values, `${level}: the rows' values are in the log only at DEBUG1`);
+      if (values) assert.match(log, new RegExp(`kyber: probation, key [0-9a-f]{8} \\(.*5.*\\): differs in v, built "${level}-changed~", run "${level}-changed"`), "and which column differs, with both values");
+      await live.close();
+      await db.query("update t set v = 'row' where id = 5");
     }
   });
 

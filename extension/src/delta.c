@@ -1283,9 +1283,9 @@ kyber_delta_count_keys(DeltaPlan *p, List *changes)
 	return n;
 }
 
-/* What a merge would leave, each row's keyed and digest hash in order, without touching the rows held: what probation holds a run's result against. */
+/* What a merge would leave, each row's keyed and digest hash in order, without touching the rows held: what probation holds a run's result against. `from` says where each came from, a held row's index or, below zero, -1 - an added row's, so that a difference can name its key. */
 void
-kyber_delta_merged(const DeltaMerge *m, const DeltaRows *held, KyberRowHash *keyed, uint64 *hashes)
+kyber_delta_merged(const DeltaMerge *m, const DeltaRows *held, KyberRowHash *keyed, uint64 *hashes, int *from)
 {
 	int			i = 0;
 	int			r = 0;
@@ -1298,6 +1298,7 @@ kyber_delta_merged(const DeltaMerge *m, const DeltaRows *held, KyberRowHash *key
 		{
 			keyed[to] = m->add[a].keyed;
 			hashes[to] = m->add[a].hash;
+			from[to] = -1 - a;
 			a++;
 			continue;
 		}
@@ -1309,6 +1310,7 @@ kyber_delta_merged(const DeltaMerge *m, const DeltaRows *held, KyberRowHash *key
 		Assert(i < held->nrows);
 		keyed[to] = held->keyed[i];
 		hashes[to] = held->hashes[i];
+		from[to] = i;
 		i++;
 	}
 }

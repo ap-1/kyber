@@ -6626,8 +6626,8 @@ finish_run(LiveQuery *q, RunTurn turn, LiveResult *result, ErrorData *error, Str
 		q->need = 0;
 }
 
-/* Runs one query on its own, in its turn. `snap` is the batch's, which a standby's run replaces. */
-static void
+/* Runs one query on its own, in its turn. `snap` is the batch's, which a standby's run replaces. Its result, in `run`, is NULL for a run that failed. */
+static LiveResult *
 run_alone(LiveQuery *q, MemoryContext run, Snapshot *snap, bool *wrote)
 {
 	StringInfoData readset;
@@ -6649,6 +6649,167 @@ run_alone(LiveQuery *q, MemoryContext run, Snapshot *snap, bool *wrote)
 	INSTR_TIME_SET_CURRENT(run_ended);
 	INSTR_TIME_SUBTRACT(run_ended, run_time);
 	finish_run(q, turn, result, error, &readset, run_started, INSTR_TIME_GET_MICROSEC(run_ended), worker_cpu_us() - cpu_started, *snap, wrote);
+	return result;
+}
+
+/* The most of a value a probation failure writes to the log, and the most keys it names. */
+#define PROBATION_TEXT 200
+#define PROBATION_KEYS 16
+
+/* The top-level elements of a row's JSON array, as rows_receive writes it: where each starts and how long it is, up to `max` of them. */
+static int
+row_elements(const char *row, int *start, int *len, int max)
+{
+	const char *p;
+	const char *begin;
+	int			n = 0;
+	int			depth = 0;
+	bool		quoted = false;
+
+	if (row == NULL || row[0] != '[')
+		return 0;
+	begin = row + 1;
+	for (p = row + 1; *p; p++)
+	{
+		if (quoted)
+		{
+			if (*p == '\\' && p[1])
+				p++;
+			else if (*p == '"')
+				quoted = false;
+			continue;
+		}
+		if (*p == '"')
+			quoted = true;
+		else if (*p == '[' || *p == '{')
+			depth++;
+		else if ((*p == ']' || *p == '}') && depth > 0)
+			depth--;
+		else if (*p == ',' || *p == ']')
+		{
+			if (n < max)
+			{
+				start[n] = begin - row;
+				len[n] = p - begin;
+			}
+			n++;
+			begin = p + 1;
+			if (*p == ']')
+				break;
+		}
+	}
+	return Min(n, max);
+}
+
+/* A value cut to what a log line holds. */
+static char *
+cut_text(const char *text, int len)
+{
+	return len > PROBATION_TEXT ? psprintf("%.*s...", PROBATION_TEXT, text) : pnstrdup(text, len);
+}
+
+/* One key a probation failure names at DEBUG1: its value and, where both rows' text is at hand, the columns that differ. */
+static void
+probation_key(LiveResult *run, char kind, uint64 hash, const char *key, const char *merged, const char *ran)
+{
+	StringInfoData s;
+
+	initStringInfo(&s);
+	appendStringInfo(&s, "kyber: probation, key %08x (%s): ", (uint32) (hash >> 32), key ? key : "?");
+	if (kind == '-')
+		appendStringInfo(&s, "only in what the delta path built%s%s", merged ? ", " : "", merged ? cut_text(merged, strlen(merged)) : "");
+	else if (kind == '+')
+		appendStringInfo(&s, "only in the run, %s", ran ? cut_text(ran, strlen(ran)) : "?");
+	else if (merged == NULL)
+		appendStringInfoString(&s, "differs from the row the delta path held from before, whose text is not kept");
+	else
+	{
+		int			ms[64], ml[64], rs[64], rl[64];
+		int			mn = row_elements(merged, ms, ml, lengthof(ms));
+		int			rn = row_elements(ran, rs, rl, lengthof(rs));
+		int			c;
+		bool		any = false;
+
+		appendStringInfoString(&s, "differs in");
+		for (c = 0; c < Min(mn, rn) && c < run->ncols; c++)
+			if (ml[c] != rl[c] || memcmp(merged + ms[c], ran + rs[c], ml[c]) != 0)
+			{
+				appendStringInfo(&s, "%s %s, built %s, run %s", any ? ";" : "", run->colnames[c], cut_text(merged + ms[c], ml[c]), cut_text(ran + rs[c], rl[c]));
+				any = true;
+			}
+		if (!any)
+			appendStringInfo(&s, " no column; built %s, run %s", cut_text(merged, strlen(merged)), ran ? cut_text(ran, strlen(ran)) : "?");
+	}
+	elog(DEBUG1, "%s", s.data);
+	pfree(s.data);
+}
+
+/*
+ * What a probation failure says of itself. At WARNING it gives nothing of the rows, since a key's value is a subscriber's data and logs travel: how many rows each side holds, the keys only one of them has and the keys whose rows differ, each by a short hash, and the batch's snapshot. At DEBUG1, each such key's value and the columns that differ, where the delta path's text of the row is at hand.
+ */
+static char *
+probation_report(LiveResult *run, int nrows, const KyberRowHash *keyed, const uint64 *hashes, const uint64 *mkeys, char **mtext, char **mrow, Snapshot snap)
+{
+	StringInfoData s;
+	StringInfoData named;
+	bool	   *matched = palloc0(sizeof(bool) * Max(nrows, 1));
+	int			only_built = 0;
+	int			only_run = 0;
+	int			differ = 0;
+	int			listed = 0;
+	int			i;
+	int			j;
+
+	initStringInfo(&named);
+	if (run != NULL && run->keys != NULL)
+	{
+		for (i = 0; i < run->nrows; i++)
+		{
+			uint64		h = hash_bytes_extended((const unsigned char *) run->keys[i], strlen(run->keys[i]), 0);
+
+			for (j = 0; j < nrows; j++)
+				if (!matched[j] && mkeys[j] == h && (mtext == NULL || mtext[j] == NULL || strcmp(mtext[j], run->keys[i]) == 0))
+					break;
+			if (j == nrows)
+				only_run++;
+			else
+			{
+				matched[j] = true;
+				if (memcmp(&keyed[j], &run->hashes[i], sizeof(KyberRowHash)) == 0 && (run->digests == NULL || hashes[j] == run->digests[i]))
+					continue;
+				differ++;
+			}
+			if (listed++ < PROBATION_KEYS)
+			{
+				appendStringInfo(&named, "%s%c%08x", listed > 1 ? " " : "", j == nrows ? '+' : '~', (uint32) (h >> 32));
+				if (mtext != NULL)
+					probation_key(run, j == nrows ? '+' : '~', h, run->keys[i], j == nrows ? NULL : mrow[j], run->rows[i]);
+			}
+		}
+		for (j = 0; j < nrows; j++)
+			if (!matched[j])
+			{
+				only_built++;
+				if (listed++ < PROBATION_KEYS)
+				{
+					appendStringInfo(&named, "%s-%08x", listed > 1 ? " " : "", (uint32) (mkeys[j] >> 32));
+					if (mtext != NULL)
+						probation_key(run, '-', mkeys[j], mtext[j], mrow[j], NULL);
+				}
+			}
+	}
+	initStringInfo(&s);
+	appendStringInfo(&s, "The delta path built %d rows and the run returned %d", nrows, run ? run->nrows : 0);
+	if (run == NULL || run->keys == NULL)
+		appendStringInfoString(&s, ", the run's without keys to hold them against");
+	else if (only_built + only_run + differ == 0)
+		appendStringInfoString(&s, ", the same rows in another order");
+	else
+		appendStringInfo(&s, ": %d keys only in what it built, %d only in the run, %d whose rows differ (%s%s)", only_built, only_run, differ, named.data, listed > PROBATION_KEYS ? " ..." : "");
+	appendStringInfo(&s, ". The batch's snapshot: xmin %u, xmax %u, %u in progress.", snap->xmin, snap->xmax, snap->xcnt);
+	pfree(named.data);
+	pfree(matched);
+	return s.data;
 }
 
 /*
@@ -6664,12 +6825,36 @@ probation_turn(LiveQuery *q, MemoryContext run, Snapshot *snap, bool *wrote)
 	int			nrows = o->merge.nrows;
 	KyberRowHash *keyed = palloc(sizeof(KyberRowHash) * Max(nrows, 1));
 	uint64	   *hashes = palloc(sizeof(uint64) * Max(nrows, 1));
+	int		   *from = palloc(sizeof(int) * Max(nrows, 1));
+	uint64	   *mkeys = palloc(sizeof(uint64) * Max(nrows, 1));
+	char	  **mtext = NULL;
+	char	  **mrow = NULL;
 	uint64		kept = kept_results;
 	uint64		seen = o->seen;
+	LiveResult *result;
+	char	   *report;
 	bool		same;
+	int			j;
 
-	kyber_delta_merged(&o->merge, &held, keyed, hashes);
-	run_alone(q, run, snap, wrote);
+	kyber_delta_merged(&o->merge, &held, keyed, hashes, from);
+	/* Each row's key by its hash, for a failure to name; at DEBUG1 its value too, and the text of a row a probe added. The rows held go once the run is kept. */
+	if (message_level_is_interesting(DEBUG1))
+	{
+		mtext = palloc0(sizeof(char *) * Max(nrows, 1));
+		mrow = palloc0(sizeof(char *) * Max(nrows, 1));
+	}
+	for (j = 0; j < nrows; j++)
+	{
+		const char *key = from[j] >= 0 ? (held.keys ? held.keys[from[j]] : NULL) : o->merge.add[-1 - from[j]].key;
+
+		mkeys[j] = from[j] >= 0 && held.keyhash ? held.keyhash[from[j]] : key ? hash_bytes_extended((const unsigned char *) key, strlen(key), 0) : 0;
+		if (mtext != NULL)
+		{
+			mtext[j] = key ? pstrdup(key) : NULL;
+			mrow[j] = from[j] < 0 && o->merge.add[-1 - from[j]].row ? pstrdup(o->merge.add[-1 - from[j]].row) : NULL;
+		}
+	}
+	result = run_alone(q, run, snap, wrote);
 	if (q->dead || kept_results == kept || invalidations != seen || k->delta != p || q->result == NULL)
 		return;
 	same = q->result->nrows == nrows && memcmp(q->result->hashes, keyed, sizeof(KyberRowHash) * nrows) == 0 && memcmp(q->result->digests, hashes, sizeof(uint64) * nrows) == 0;
@@ -6680,9 +6865,11 @@ probation_turn(LiveQuery *q, MemoryContext run, Snapshot *snap, bool *wrote)
 		return;
 	}
 	probation_failures++;
+	/* Before the warning: what names the keys at DEBUG1 is a report of its own. */
+	report = probation_report(result, nrows, keyed, hashes, mkeys, mtext, mrow, *snap);
 	ereport(WARNING,
 			(errmsg("kyber: what the delta path built for a live query on probation is not what a run of it returns; the statement stays on runs while the server is up"),
-			 errdetail("Statement: %s", q->query),
+			 errdetail("Statement: %s\n%s", q->query, report),
 			 errhint("A bug in kyber's delta path, or a change no commit reports; the run's result was delivered, and kyber.delta_path = off avoids the path altogether.")));
 	put_off_path(q, "probation");
 	statement_leaves_path(q);
