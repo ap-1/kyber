@@ -4,7 +4,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { after, before, describe, test } from "node:test";
+import { after, afterEach, before, beforeEach, describe, test } from "node:test";
 import { LiveError, Postgres } from "../src/index.ts";
 import { bindir, dropWithWorker, liveSkip, Reader } from "./helpers.ts";
 
@@ -124,7 +124,8 @@ describe("who may start a live query", { skip }, () => {
         async () => {
           for (;;) await lost.next(5000);
         },
-        (e) => e instanceof LiveError && /may no longer start live queries/.test(e.message),
+        // The membership gave it kyber.next too, so its listener's next call can be refused before the worker's pass ends the query: either says what it lost.
+        (e) => e instanceof LiveError && (/may no longer start live queries/.test(e.message) || /permission denied for kyber\.next\(\)/.test(e.message)),
       );
     } finally {
       await sql.query(`grant ${APP} to ${INHERITS}`);
@@ -201,37 +202,55 @@ describe("who may start a live query", { skip }, () => {
 });
 
 describe("what one role's live queries may cost the others", { skip }, () => {
+  // Each test has a database, a worker and statements of its own, and the roles' settings start empty: a rerun one test's limit ended, or one that overran it, says nothing to the next.
   const db = "kyber_test_lockdown_limits";
   const [GATE, PERSON, FREE] = ["gate", "person", "free"].map(role) as [string, string, string];
   const at = (user?: string) => Object.assign(new URL(url!), { pathname: `/${db}`, ...(user ? { username: user } : {}) }).href;
   const admin = new Postgres(url!, { max: 1 });
-  const sql = new Postgres(at(), { max: 2 });
-  const clients: Postgres[] = [];
+  let sql: Postgres;
+  let clients: Postgres[] = [];
   const as = (r: string) => {
     const c = new Postgres(at(r), { max: 3 });
     clients.push(c);
     return c;
   };
-  const slow = (seconds: number) => `select nap(${seconds}) as n, id from t where id = 1`;
+  let tag = 0;
+  const slow = (seconds: number) => `select nap(${seconds}) as n, id from t where id = 1 /* ${tag} */`;
   const timedOut = (ms: number) => (e: unknown) => e instanceof LiveError && e.message.includes(`ran past kyber.rerun_timeout (${ms} ms)`);
+  const server = async () => JSON.parse((await sql.query<{ s: string }>("select kyber.server() as s"))[0]!.s) as { run_ms: number; run_wait_ms: number };
+  const resetRoles = async () => {
+    for (const r of [GATE, FREE, PERSON]) await admin.query(`alter role ${r} reset all`);
+  };
   before(async () => {
     await dropWithWorker(admin, db);
     for (const r of [GATE, FREE, PERSON]) await admin.query(`drop role if exists ${r}`);
-    await admin.query(`create database ${db} template template0`);
     await admin.query(`create role ${GATE} login`);
     await admin.query(`create role ${FREE} login`);
     await admin.query(`create role ${PERSON}`);
     await admin.query(`grant ${PERSON} to ${GATE}, ${FREE}`);
+  });
+  beforeEach(async () => {
+    tag++;
+    await resetRoles();
+    await dropWithWorker(admin, db);
+    await admin.query(`create database ${db} template template0`);
+    // The worker's own share, whatever the server's: the tests compare a role's against it.
+    await admin.query(`alter database ${db} set kyber.rerun_max_share = 10`);
+    sql = new Postgres(at(), { max: 2 });
     await sql.query("create extension kyber");
     await sql.query("create table t (id int primary key, n int not null default 0)");
     await sql.query("insert into t values (1), (2)");
     await sql.query("grant select on t to public");
     await sql.query("create function nap(seconds float8) returns int language plpgsql as $$ declare slept text; begin slept := pg_sleep(seconds)::text; return 1; end $$");
   });
+  afterEach(async () => {
+    await Promise.all(clients.map((c) => c.end()));
+    clients = [];
+    await sql.end();
+    await resetRoles();
+  });
   after(async () => {
     try {
-      await Promise.all(clients.map((c) => c.end()));
-      await sql.end();
       await dropWithWorker(admin, db);
       for (const r of [GATE, FREE, PERSON]) await admin.query(`drop role if exists ${r}`);
     } finally {
@@ -241,87 +260,67 @@ describe("what one role's live queries may cost the others", { skip }, () => {
 
   test("kyber.rerun_timeout set for the role that subscribes bounds its reruns, and no one else's", async () => {
     await admin.query(`alter role ${GATE} in database ${db} set kyber.rerun_timeout = '300ms'`);
-    try {
-      await assert.rejects(as(GATE).watch(slow(1)), timedOut(300));
-      const free = await as(FREE).watch(slow(0.6));
-      await free.close();
-    } finally {
-      await admin.query(`alter role ${GATE} in database ${db} reset kyber.rerun_timeout`);
-    }
+    await assert.rejects(as(GATE).watch(slow(1)), timedOut(300));
+    const free = await as(FREE).watch(slow(0.6));
+    await free.close();
   });
 
   test("kyber.rerun_timeout set for the role a query runs as bounds it, whoever subscribed", async () => {
     await admin.query(`alter role ${PERSON} set kyber.rerun_timeout = '300ms'`);
-    try {
-      await assert.rejects(as(FREE).as({ role: PERSON }).watch(slow(1)), timedOut(300));
-      const own = await as(FREE).watch(slow(0.6));
-      await own.close();
-    } finally {
-      await admin.query(`alter role ${PERSON} reset kyber.rerun_timeout`);
-    }
+    await assert.rejects(as(FREE).as({ role: PERSON }).watch(slow(1)), timedOut(300));
+    const own = await as(FREE).watch(slow(0.6));
+    await own.close();
   });
 
   test("a role's limit only tightens: a looser one, or the server's, leaves the tighter", async () => {
     await admin.query(`alter role ${GATE} in database ${db} set kyber.rerun_timeout = '300ms'`);
     await admin.query(`alter role ${PERSON} set kyber.rerun_timeout = '1h'`);
-    try {
-      await assert.rejects(as(GATE).as({ role: PERSON }).watch(slow(1)), timedOut(300));
-    } finally {
-      await admin.query(`alter role ${GATE} in database ${db} reset kyber.rerun_timeout`);
-      await admin.query(`alter role ${PERSON} reset kyber.rerun_timeout`);
-    }
+    await assert.rejects(as(GATE).as({ role: PERSON }).watch(slow(1)), timedOut(300));
   });
 
   test("a subscriber cannot lift kyber.rerun_timeout; statement_timeout, which it can, is no bound", async () => {
     await admin.query(`alter role ${GATE} in database ${db} set kyber.rerun_timeout = '300ms'`);
-    try {
-      await assert.rejects(as(GATE).as({ settings: { "kyber.rerun_timeout": "0" } }).watch(slow(1)), (e) => e instanceof LiveError && /kyber.rerun_timeout/.test(e.message));
-    } finally {
-      await admin.query(`alter role ${GATE} in database ${db} reset kyber.rerun_timeout`);
-    }
+    await assert.rejects(as(GATE).as({ settings: { "kyber.rerun_timeout": "0" } }).watch(slow(1)), (e) => e instanceof LiveError && /kyber.rerun_timeout/.test(e.message));
+    await admin.query(`alter role ${GATE} in database ${db} reset kyber.rerun_timeout`);
     await admin.query(`alter role ${GATE} in database ${db} set statement_timeout = '300ms'`);
-    try {
-      await assert.rejects(as(GATE).watch(slow(1)), (e) => e instanceof LiveError && /statement_timeout/.test(e.message));
-      const lifted = await as(GATE).as({ settings: { statement_timeout: "0" } }).watch(slow(0.6));
-      await lifted.close();
-    } finally {
-      await admin.query(`alter role ${GATE} in database ${db} reset statement_timeout`);
-    }
+    await assert.rejects(as(GATE).watch(slow(1)), (e) => e instanceof LiveError && /statement_timeout/.test(e.message));
+    const lifted = await as(GATE).as({ settings: { statement_timeout: "0" } }).watch(slow(0.6));
+    await lifted.close();
   });
 
   test("nor by setting it in its session before kyber's library is loaded there, where it is still a placeholder", async () => {
     await admin.query(`alter role ${GATE} in database ${db} set kyber.rerun_timeout = '300ms'`);
-    const one = new Postgres(at(GATE), { max: 1 });
-    try {
-      // Preloaded, the setting is defined and this fails at once; not, it sets a placeholder, which the library's load refuses.
-      await one.query("set kyber.rerun_timeout = 0").catch(() => {});
-      // As a role with no limit of its own, so that only the subscribing session's holds it.
-      await assert.rejects(one.as({ role: PERSON }).watch(slow(1)), timedOut(300));
-    } finally {
-      await one.end();
-      await admin.query(`alter role ${GATE} in database ${db} reset kyber.rerun_timeout`);
-    }
+    const one = as(GATE);
+    // Preloaded, the setting is defined and this fails at once; not, it sets a placeholder, which the library's load refuses.
+    await one.query("set kyber.rerun_timeout = 0").catch(() => {});
+    // As a role with no limit of its own, so that only the subscribing session's holds it.
+    await assert.rejects(one.as({ role: PERSON }).watch(slow(1)), timedOut(300));
   });
 
-  test("kyber.rerun_max_share set for a role holds its query back longer than another's", { timeout: 120_000 }, async () => {
-    await admin.query(`alter role ${GATE} in database ${db} set kyber.rerun_max_share = 1`);
-    try {
-      const text = "select nap(0.2) as n, t.n as v from t where id = 2";
-      const held = await as(GATE).watch<{ v: number }>(text);
-      const free = await as(FREE).watch<{ v: number }>(text);
-      // Two writes, so that each query has run long once and is charged for it: at 1 percent, 99 times what it took.
-      for (let i = 0; i < 2; i++) {
-        await sql.query("update t set n = n + 1 where id = 2");
-        await free.sync({ timeout: 30_000 });
-        await held.sync({ timeout: 30_000 }).catch(() => {});
+  test("kyber.rerun_max_share set for a role holds each of its queries back by that share", { timeout: 60_000 }, async () => {
+    await admin.query(`alter role ${GATE} in database ${db} set kyber.rerun_max_share = 2`);
+    // A run puts its query off for (100 - share) / share times what it was charged, which is what it took once it has run before at about that cost: 9 at the worker's 10 percent, 49 at the role's 2. The counters add up both over the runs of one query alone in its database.
+    const ratio = async (c: Postgres, who: string) => {
+      const live = await c.watch(`select nap(0.005) as n, t.n as v from t where id = 2 /* ${tag} ${who} */`);
+      try {
+        const write = async () => {
+          await sql.query("update t set n = n + 1 where id = 2");
+          await live.sync({ timeout: 20_000 });
+        };
+        await write();
+        const a = await server();
+        for (let i = 0; i < 5; i++) await write();
+        const b = await server();
+        assert.ok(b.run_ms > a.run_ms, "it ran");
+        return (b.run_wait_ms - a.run_wait_ms) / (b.run_ms - a.run_ms);
+      } finally {
+        await live.close();
       }
-      await sql.query("update t set n = n + 1 where id = 2");
-      await free.sync({ timeout: 10_000 });
-      await assert.rejects(held.sync({ timeout: 8000 }), (e) => e instanceof LiveError && /did not catch up/.test(e.message));
-      await held.close();
-      await free.close();
-    } finally {
-      await admin.query(`alter role ${GATE} in database ${db} reset kyber.rerun_max_share`);
-    }
+    };
+    const free = await ratio(as(FREE), "free");
+    const held = await ratio(as(GATE), "held");
+    // No charge is more than a run took, so at 10 percent the wait is at most 9 times the runs; at 2 percent it passes that unless the runs were charged less than a fifth of what they took.
+    assert.ok(free <= 9 + 1e-6, `at the worker's share: ${free}`);
+    assert.ok(held > 9.5, `at the role's share: ${held}`);
   });
 });
