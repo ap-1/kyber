@@ -106,6 +106,8 @@ console.log(JSON.stringify({ assertions: s.traps.length, abnormal: s.signals.fil
 process.exit(s.traps.length + s.sanitizer.length + s.probation.length ? 1 : 0);
 SCAN
 nub_ "$results/scan.ts" | tee -a "$results/summary.txt" || fail=1
+# The log goes with the cluster: what the scan found has its details, the statement among them, only there.
+cp "$log" "$results/server.log" 2> /dev/null
 "$root/scripts/cluster.sh" stop "$port" > /dev/null 2>&1
 step "done: $([ "$fail" = 0 ] && echo no findings || echo FINDINGS)"
 exit "$fail"

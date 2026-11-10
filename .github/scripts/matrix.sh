@@ -13,7 +13,8 @@ rounds="${3:-3}"
 cd "$(dirname "$0")/../.." || exit 2
 root="$PWD"
 bin="/usr/lib/postgresql/$major/bin"
-port=$((54300 + major))
+# Below Linux's ephemeral range (32768 on), which a client's own end of a connection can take: a server binding a port there can find it in use. The tests' own servers take this port + 40 and on.
+port=$((15300 + major))
 url="postgres://postgres@127.0.0.1:$port/postgres"
 log="/tmp/kyber-cluster-$port.log"
 logs="${RUNNER_TEMP:-/tmp}/kyber-matrix"

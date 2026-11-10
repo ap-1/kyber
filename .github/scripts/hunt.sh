@@ -13,4 +13,5 @@ cd "$(dirname "$0")/../.." || exit 2
 sudo sysctl -q -w vm.mmap_rnd_bits=28
 # Postgres's own stack check runs under a sanitizer, whose frames are larger.
 ulimit -s 16384
-exec extension/test/hunt/hunt.sh "$version" "$work" 54800 "$results"
+# A port below Linux's ephemeral range (32768 on), which a client's own end of a connection can take: the standby part's server once found its port in use.
+exec extension/test/hunt/hunt.sh "$version" "$work" 15800 "$results"
