@@ -314,10 +314,14 @@ describe("the live oracle, the delta path", { skip: skip || (standby ? "the delt
             return `delete from pairs where a = ${rand(7)} and b = ${1 + rand(80)}`;
         }
       };
+      // Without the preload, before Postgres 16 (or with no WAL sender to wake), nothing wakes the worker for a commit, and it looks every 10 ms: commits closer together than that reach a query in one pass, where applying them costs more than a run, and it runs. So there each writer leaves a look between its commits, and the delta path is held to taking most writes as everywhere else.
+      const [{ v, senders }] = (await sql.query<{ v: number; senders: number }>("select current_setting('server_version_num')::int as v, current_setting('max_wal_senders')::int as senders")) as [{ v: number; senders: number }];
+      const polled = !before.preloaded && (v < 160000 || senders === 0);
       // A transaction of a few writes, some rolled back to a savepoint, some rolled back whole; in
       // order, it takes its place in the commits' one order as its last act.
       const writer = async (ordered: boolean, n: number) => {
         for (let i = 0; i < n; i++) {
+          if (polled && i > 0) await sleep(40);
           await sql
             .transaction(async (tx) => {
               await tx.query(write());
