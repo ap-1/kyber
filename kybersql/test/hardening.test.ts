@@ -461,7 +461,8 @@ describe("the client against a server", { skip }, () => {
       large = Math.min(large, await take(64));
     }
     small = Math.max(small, 1);
-    assert.ok(large / small < 32, `64 MiB took ${large} ms, and 8 MiB ${small} ms`);
+    // Linear is about 16 times, not 8: past 16 MiB each MiB costs V8 about twice as much (1 ms a MiB below, 2 above, on x86-64 Linux and arm64 macOS alike). Quadratic would be 128.
+    assert.ok(large / small < 48, `64 MiB took ${large} ms, and 8 MiB ${small} ms`);
   });
 
   test("statement_timeout as a connection setting cancels a statement, and the connection goes on", async () => {

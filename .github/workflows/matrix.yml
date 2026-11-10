@@ -1,0 +1,97 @@
+name: matrix
+
+on:
+  push:
+    branches:
+      - next
+      - ci
+      - "integration-*"
+
+permissions:
+  contents: read
+
+# A newer push to a working branch replaces the run of the last one; every push to next is tested.
+concurrency:
+  group: matrix-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_name != 'next' }}
+
+jobs:
+  postgres:
+    # Each major in three jobs: the tests on the one server, preloaded and not (CREATE EXTENSION alone), and the tests that start servers of their own; and 14 and 18 again on a build of Postgres with assertions. A tree with no mode without the preload skips those jobs.
+    name: Postgres ${{ matrix.postgres }}, ${{ matrix.part }}${{ matrix.preload == 0 && ', not preloaded' || '' }}${{ matrix.server == 'cassert' && ', assertions' || '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { postgres: 14, part: shared, preload: 1, server: pgdg }
+          - { postgres: 14, part: own, preload: 1, server: pgdg }
+          - { postgres: 14, part: shared, preload: 0, server: pgdg }
+          - { postgres: 15, part: shared, preload: 1, server: pgdg }
+          - { postgres: 15, part: own, preload: 1, server: pgdg }
+          - { postgres: 15, part: shared, preload: 0, server: pgdg }
+          - { postgres: 16, part: shared, preload: 1, server: pgdg }
+          - { postgres: 16, part: own, preload: 1, server: pgdg }
+          - { postgres: 16, part: shared, preload: 0, server: pgdg }
+          - { postgres: 17, part: shared, preload: 1, server: pgdg }
+          - { postgres: 17, part: own, preload: 1, server: pgdg }
+          - { postgres: 17, part: shared, preload: 0, server: pgdg }
+          - { postgres: 18, part: shared, preload: 1, server: pgdg }
+          - { postgres: 18, part: own, preload: 1, server: pgdg }
+          - { postgres: 18, part: shared, preload: 0, server: pgdg }
+          - { postgres: 19, part: shared, preload: 1, server: pgdg }
+          - { postgres: 19, part: own, preload: 1, server: pgdg }
+          - { postgres: 19, part: shared, preload: 0, server: pgdg }
+          - { postgres: 14, part: shared, preload: 1, server: cassert, version: "14.24" }
+          - { postgres: 14, part: own, preload: 1, server: cassert, version: "14.24" }
+          - { postgres: 18, part: shared, preload: 1, server: cassert, version: "18.6" }
+          - { postgres: 18, part: own, preload: 1, server: cassert, version: "18.6" }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: nubjs/setup-nub@c7b970ec04655a2f0a111cd436cc182a3b660e7a # v0.6.0
+        with:
+          nub-version: "0.10.0"
+          node-version: "24"
+      - run: nub install --frozen-lockfile
+        working-directory: kybersql
+      - name: Install Postgres ${{ matrix.postgres }}
+        if: matrix.server == 'pgdg'
+        run: .github/scripts/install-postgres.sh ${{ matrix.postgres }}
+      - name: Tools to build Postgres
+        if: matrix.server == 'cassert'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends bison flex pkg-config libicu-dev libxml2-dev gdb > /dev/null
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: matrix.server == 'cassert'
+        id: cache
+        with:
+          key: pg-cassert-${{ matrix.version }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/scripts/build-postgres.sh') }}
+          path: ${{ runner.temp }}/pg-cassert-${{ matrix.version }}
+      - name: Build Postgres ${{ matrix.version }} with assertions
+        if: matrix.server == 'cassert'
+        run: |
+          bin="$(.github/scripts/build-postgres.sh ${{ matrix.version }} "$RUNNER_TEMP/pg-cassert-${{ matrix.version }}")"
+          echo "KYBER_CI_BIN=$bin" >> "$GITHUB_ENV"
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: matrix.server == 'cassert' && steps.cache.outputs.cache-hit != 'true'
+        with:
+          key: pg-cassert-${{ matrix.version }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/scripts/build-postgres.sh') }}
+          path: ${{ runner.temp }}/pg-cassert-${{ matrix.version }}
+      - name: Build and test
+        env:
+          KYBER_CI_PRELOAD: ${{ matrix.preload }}
+        run: .github/scripts/matrix.sh ${{ matrix.postgres }} ${{ matrix.part }} 3
+      - name: Keep the logs of a failure
+        if: ${{ !success() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: logs-${{ matrix.postgres }}-${{ matrix.part }}-${{ matrix.preload }}-${{ matrix.server }}
+          retention-days: 7
+          path: |
+            ${{ runner.temp }}/kyber-matrix/
+            /tmp/kyber-cluster-*.log
+            extension/test/regression.diffs
