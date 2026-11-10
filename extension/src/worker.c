@@ -8686,7 +8686,10 @@ kyber_worker_main(Datum arg)
 		}
 		/* Turned off, it ends; its clients learn of it by the epoch, and from kyber.subscribe's refusal when they subscribe again. */
 		if (!kyber_worker_enabled)
+		{
+			ereport(LOG, (errmsg("kyber's worker ends: kyber.worker is off")));
 			proc_exit(0);
+		}
 		leave_if_slot_wanted();
 		/* A promotion is a restart: a worker made for what the server is now takes over, and clients subscribe again. */
 		if (in_recovery && !RecoveryInProgress())
