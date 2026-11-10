@@ -206,6 +206,29 @@ describe("queries that differ by parameters or identity", { skip }, () => {
       await Promise.all(lives.map((l) => l.close()));
     });
 
+    test("a bitmap scan that steps through an array's elements reads its table whole for every query of the family, not the first alone", async () => {
+      // An index that cannot search an array itself (hash): the executor steps through the elements, and its scan key holds only the last. Only a bitmap scan can use it for = any.
+      await sql.query("create table arr_f (id int primary key, t text)");
+      await sql.query("create index on arr_f using hash (t)");
+      await sql.query("insert into arr_f select g, 't' || (g % 20) from generate_series(1, 400) g");
+      await sql.query("analyze arr_f");
+      const text = "select id from arr_f where t = any(array[$1::text, $2::text]) order by id limit 12";
+      const settings = { plan_cache_mode: "force_generic_plan", enable_seqscan: "off", enable_indexscan: "off" };
+      const args = [["t1", "t2"], ["t3", "t4"], ["t5", "t6"], ["t7", "t8"]];
+      const lives = await Promise.all(args.map((a) => sql.as({ settings }).watch<{ id: number }>(text, a)));
+      const write = "update arr_f set t = t where id in (1, 3, 5, 7)";
+      await warm(lives, write);
+      // A row of each query's own result leaves it, by its first element's value and by its second's: whichever query of the family read it.
+      for (const [i, [x, y]] of args.entries()) {
+        await sql.query(`update arr_f set t = 'gone' where id = (select min(id) from arr_f where t = '${x}')`);
+        await sql.query(`delete from arr_f where id = (select min(id) from arr_f where t = '${y}')`);
+        await lives[i]!.sync();
+        assert.deepEqual(lives[i]!.data, await sql.as({ settings }).query(text, [x, y]), `query ${i}`);
+      }
+      ranAsFamily((await counted(lives, "update arr_f set t = t where t in ('t1', 't3', 't5', 't7')")).families);
+      await Promise.all(lives.map((l) => l.close()));
+    });
+
     test("a scan with the keys the last query's had records them for this query too", async () => {
       const text = "select id from rows_f where owner = $1 and id >= $2 order by id";
       // The index on owner bounds both, with one key: only a range the second query recorded can place a new row for it.

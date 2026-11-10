@@ -71,6 +71,8 @@ extern int kyber_delta_faults_left;
 extern int kyber_exit_delay;
 /* How many MB the worker loses outside any memory context each second, from kyber.memory_faults, so that a test sees it notice. */
 extern int kyber_memory_faults;
+/* How long the worker waits after a batch's snapshot before its probes look at the catalog, from kyber.probe_pause, so that a test can commit in between. */
+extern int kyber_probe_pause;
 #endif
 
 /* observer.c */

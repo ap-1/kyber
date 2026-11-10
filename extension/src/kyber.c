@@ -67,6 +67,8 @@ int			kyber_delta_faults = 0;
 int			kyber_exit_delay = 0;
 /* How many MB the worker loses outside any memory context each second, so that a test sees it notice. */
 int			kyber_memory_faults = 0;
+/* How long, in ms, the worker waits after a batch's snapshot before its probes look at the catalog: a commit that lands in between, made certain. */
+int			kyber_probe_pause = 0;
 #endif
 
 void
@@ -159,6 +161,10 @@ _PG_init(void)
 							"A build for tests only: how many MB the worker loses outside any memory context each second.",
 							"Leaks on purpose, so that a test sees the worker notice and end. Never in a release build.",
 							&kyber_memory_faults, 0, 0, 1024, PGC_SUSET, GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE, NULL, NULL, NULL);
+	DefineCustomIntVariable("kyber.probe_pause",
+							"A build for tests only: how long, in ms, the worker waits after a batch's snapshot before its probes look at the catalog.",
+							"Lets a test commit something between the two, as a busy server can. Never in a release build.",
+							&kyber_probe_pause, 0, 0, PG_INT32_MAX, PGC_SUSET, GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE, NULL, NULL, NULL);
 #endif
 	kyber_observer_init();
 	kyber_worker_init();
