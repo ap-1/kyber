@@ -13,6 +13,15 @@ on:
       fuzz_seeds:
         description: "Seeds of each fuzzer"
         default: "8"
+      fuzz_seed:
+        description: "The first seed of the fuzz part (with DDL); the other fuzzers keep theirs"
+        default: "1"
+      fuzz_rounds:
+        description: "Rounds of each fuzzer's seed"
+        default: "10"
+      settings:
+        description: "Server settings to add, as name=value separated by ;, set with ALTER SYSTEM (as log_min_messages=debug1; kyber.delta_probation=1000000)"
+        default: ""
       no_preload:
         description: "Run on a server that does not preload kyber: CREATE EXTENSION alone (a tree with that mode)"
         type: boolean
@@ -105,6 +114,9 @@ jobs:
         env:
           HUNT_ONLY: ${{ inputs.parts }}
           HUNT_FUZZ_SEEDS: ${{ inputs.fuzz_seeds }}
+          HUNT_FUZZ_SEED: ${{ inputs.fuzz_seed }}
+          HUNT_FUZZ_ROUNDS: ${{ inputs.fuzz_rounds }}
+          HUNT_SETTINGS: ${{ inputs.settings }}
           HUNT_NO_PRELOAD: ${{ inputs.no_preload && '1' || '' }}
         run: .github/scripts/hunt.sh ${{ matrix.version }} "$RUNNER_TEMP/hunt" "$RUNNER_TEMP/results"
       - name: Say what ran
