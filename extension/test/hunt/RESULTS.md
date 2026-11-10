@@ -1,8 +1,52 @@
-# Results of the last full hunt
+# Results of the hunts
+
+## 2026-11-09 and 2026-11-10: the keyed probe, the plan walk, and live queries without preload
+
+This hunt ran in two places:
+
+- **On macOS on arm64:** on the `hunt-4` branch, which is `integration-5` at 48ad513 plus the fixes below, at load averages of 30 to 150 on ten cores.
+- **In GitHub Actions on ubuntu-latest:** with the `hunt` workflow, on `integration-6` at 9ed75d9 merged with the workflow (0daade9), with ICU.
+
+Every build used AddressSanitizer, UBSan and assertions. The macOS run stopped after 17.11's corpus to leave the machine to other work, and the rest of it moved to Actions.
+
+### What it found
+
+| # | Severity | What | Status |
+| --- | --- | --- | --- |
+| 1 | Stale and lost results | Two workers could run for one database. A client that started the worker while another did, with a cancel or a statement timeout landing in between, launched a second worker. The two then split the database's changes between them. Found by 18.6's standby chaos and its fuzz with DDL. `raceWorkerStart` reproduces it with and without preload on 14, 18 and 19 RC1 | Fixed: a worker claims its database under the shared lock once it has connected, and a duplicate leaves. The first form of the fix left before connecting, which tripped an assertion in lock release on 16 (`MyProc->backendId != InvalidBackendId`, found in Actions) |
+| 2 | Heap use after free in the worker | The keyed probe's catch-up read the WAL in a batch's memory context. On 14, the reader keeps a record's buffers across reads, so the next record was written into freed memory. AddressSanitizer reported it twice in `DecodeXLogRecord` on 14.24 | Fixed: the WAL is read in the decoding context |
+| 3 | Wrong result caught on probation | A `TRUNCATE` or a table rewrite that committed after a batch's snapshot, and before the probe accepted invalidations, left the probe reading the new file under the old snapshot. Found as probation reports on 18.6's fuzz and on 19 RC1's crash fuzz | Fixed: that batch's probes go to runs |
+| 4 | Wrong result | A bitmap scan over stepped array keys (`t = any(array[$1, $2])` on a hash index) widened the read set only for the run at hand, not for the plan. A family's later queries and a probe's later keys then missed changes to the table. Found on 14.24 by every fuzz mode. It reproduces with `kyber.delta_path = off` | Fixed: widened for the plan |
+| 5 | Wrong result delivered | The delta path built a wrong result for a keyed live query whose rows change in concurrent two-row transactions. Once, a client received five batches holding half of one transaction. The worker's check found the difference and a run repaired it. Seen first as a probation report from the driver suite's ledger test on 19 RC1 in Actions. It reproduces on plain builds of 19 RC1, from both `integration-6` and this branch, in about half of one-minute runs | Open |
+| 6 | Lost commit | In 19 RC1's crash fuzz (seed 2003, round 6), after the worker was cancelled amid server crashes, six live queries on table `b` lacked its last updates. Three runs of the same seed on a plain 19 RC1 did not show it again. It may share #5's cause | Open, not reproduced |
+
+### What ran
+
+| Part | 18.6, macOS | 14.24, macOS | 17.11, macOS | 16.15, Actions | 17.11, Actions | 19 RC1, Actions | 19 RC1 not preloaded, Actions |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Canaries, pg_regress | not run again (a) | not run again (a) | pass, pass | pass, pass | pass, pass | pass, pass | pass, pass |
+| Driver suite with the oracle | not run again (a) | not run again (a) | pass | 584 of 588, 10 skipped: #1's first fix | 588 of 588, 10 skipped | 590 of 590, 8 skipped | 590 of 590, 8 skipped |
+| Corpus, and with temporary tables made ordinary | not run again (a) | not run again (a) | pass, pass | pass, pass | pass, pass | pass, pass | pass, pass |
+| Hostile cases | not run again (a) | not run again (a) | not run | 92 of 92 | 92 of 92 | 92 of 92 | 92 of 92 |
+| Delta oracle: compared, failures | 15,052, 0 | not run | not run | 15,160, 0 | 15,160, 0 | 15,172, 0 | 15,172, 0 |
+| Soak: writes, mismatches | 1,536,486, 0 | 5,042,222, 0 | not run | 508,770, 0 | 476,368, 0 | 673,991, 0 | 594,058, 0 |
+| Leak harness | 24 workloads, 0 | pass | not run | not run | not run | not run | not run |
+| Fuzz with DDL, chaos, streaming, crash, limits: seeds | 60, 60, 31, 31, 31 | 20 each: #4, #2 | not run | 10, 10, 6, 6, 6 | 10, 10, 6, 6, 6 | 10, 10, 6, 6, 6: crash found #6 | 10, 10, 6, 6, 6 |
+| Delta fuzz, and streamed: seeds | harness failed (b) | 20, 11 | not run | 10, 6 | 10, 6 | 10, 6 | 10, 6 |
+| Standby chaos | found #1 | not run | not run | found #1's first fix | 3 seeds | 3 seeds | 3 seeds |
+| Probation reports | 17: #3 | 30: #4 | none | 2: likely #3 | none | 1: #5 | none |
+| Assertions, sanitizer reports in Kyber | 0, 0 | 0, 2: #2 | 0, 0 | 1: #1's first fix, 0 | 0, 0 | 0, 0 | 0, 0 |
+
+(a) The previous hunt ran these on `next` at 5cecc0e on 2026-11-07, and they passed. (b) The sanitized builds had no ICU, and the delta fuzz made ICU collations, so every seed failed at setup and nothing was fuzzed. It now uses libc and `C` stand-ins when ICU is missing. Its 20 probe-fuzz seeds ran clean.
+
+- **#2, #3 and #4 came in during the run.** 14.24 ran without the fixes for #1, #2 and #3, and 18.6 without the fixes for #2 and #3. Actions ran `integration-6`, which has #1's first fix and #2's fix, but not the fixes for #3 and #4. With all four fixes, a plain build of 14 was clean on every fuzz mode, including the seeds that found #4.
+- **Not run:** 18.6's delta fuzz on a build with ICU (Actions ran it on 16, 17 and 19), the leak harness on 16, 17 and 19, Postgres 15, and x86-64 on macOS.
+
+## The hunt of 2026-11-05 and 2026-11-06
 
 Run 2026-11-05 and 2026-11-06 on the `hunt-2` branch (`next` at 4bd02ea, with the query families, the delta path, shared-memory delivery, the kept slot and the limits all merged, plus the fixes below), on macOS on arm64, on a machine shared with other builds: load averages of 40 to 410 on ten cores, so timings say little. How to run it again is in [README.md](./README.md).
 
-## What it found
+### What it found
 
 Ordered by how bad. Every crash below ends every session on the server. Each has a regression test that fails without its fix.
 
@@ -21,7 +65,7 @@ Ordered by how bad. Every crash below ends every session on the server. Each has
 
 Merged since with the branches beside it. Where they fixed the same thing, theirs stayed and both tests did: #3, #8 and #9 are the delta path's own fixes, which go further (any column not stored, one limit a turn, delivery's limit too), #4 the driver's hold of everything until the handle is out, #5 the slot's test of where the error was raised, and #6 and #7 delivery's fair sharing, under which no request evicts anyone. The slot is temporary since this run, so a slot kept across a shutdown, and what it did to `pg_upgrade`, are gone. The numbers below are this branch's own run; [Again on the merged tree](#again-on-the-merged-tree) says what ran again after.
 
-## What ran
+### What ran
 
 Under AddressSanitizer and UBSan, with assertions, the whole server and the extension, with Postgres's memory contexts reporting each chunk (see [README.md](./README.md)).
 
@@ -50,15 +94,15 @@ On a build without sanitizers, on Postgres 18, 14 and 17: the same driver suite 
 
 `mutants.py`: 17 of 17 rules broken on purpose were caught by the fuzzer in 6 seeds, the unbroken control clean. They now include the delta path's window and `WHERE`, and what a family's next member could inherit from the last. Two more were left out: nothing a result shows follows from them, as the file says.
 
-### `debug_discard_caches = 1`
+#### `debug_discard_caches = 1`
 
 On Postgres 18.6 with assertions and no sanitizers, set for the worker's role and confirmed by reading it through a live query. Ten and a half hours under load: the fuzzer with DDL and with chaos, 6 seeds each, 1,479 live queries, 23,779 comparisons of a result with a fresh run, 1,599 writes and 26 DDL statements, with no crash, no assertion and no wrong result. One `sync()` passed 15 minutes, on a worker still working through reruns of 130 live queries. The delta oracle's types and TOAST cases agree with a run too, 1,452 comparisons, but with every cache gone at every chance the path never holds a classification, so **the delta path itself did not run under this setting**.
 
-### JIT
+#### JIT
 
 On Postgres 18 in Linux, on the release image, with `jit_above_cost = 0` and no sanitizer (LLVM and AddressSanitizer refuse to share a process), the server's log kept: the fuzzer with DDL and with chaos, 6 seeds each, on `next` at 661f7da with the fixes of that moment. 58,829 comparisons, 0 failures, 0 `sync()` timeouts, no signal. The earlier run's 3 `sync()` timeouts and 1 lost connection did not come back. That run's virtual machine had 3.8 GB and this one 10 GB, and it kept no log, so I did not establish their cause; memory is the likely one, not a proven one.
 
-## What this does and does not prove
+### What this does and does not prove
 
 - **A clean corpus says every query shape in Postgres's own suite and 19 contrib modules ran through the observer, the worker, the decoder and the diff with no crash, assertion or report.** It says nothing of whether their results were right: it writes under each and does not compare. The fuzzer compares, on its own grammar, which the mutants test.
 - **What found #1 was a new setting, not more seeds.** 200 seeds without `debug_logical_replication_streaming = immediate` on 18 did not reach it; with it, the fuzzer did within three. Other paths that only a setting reaches may still be there.
@@ -70,7 +114,7 @@ On Postgres 18 in Linux, on the release image, with `jit_above_cost = 0` and no 
 - **Races were found by running them, not by proving them absent.** #1 and #5 need a transaction and the worker in a certain order; their tests arrange it, and without their fix they fail most runs, not all.
 - **Not run:** Postgres 15; Linux with sanitizers on the merged code, which ran only on the code of the earlier hunt; x86-64; a server under real memory pressure with a production `shared_buffers`; a client gone at every instant of delivery; connection poolers in front of a client.
 
-## Again on the merged tree
+### Again on the merged tree
 
 The merged tree, with the guard for a new slot's stale snapshot too, ran again on 2026-11-06 at load averages of 30 to 240 on 10 cores.
 
@@ -84,7 +128,7 @@ The merged tree, with the guard for a new slot's stale snapshot too, ran again o
 
 - **The one hostile failure comes from load, and from what the observer costs on a large constant.** `query-sized hazards` subscribes `select repeat('x', 8 * 1024 * 1024)`, which the planner folds into an 8 MB constant. The observer prints the whole plan with `nodeToString` twice, once for what it refuses and once for the slot functions, and searches each text, with no interrupt check: about 1.5 s of CPU on the sanitized build. At a load over about 150 that ran past `kyber.rerun_timeout` and its 10 s of grace, and the limit's last resort ended the worker. On a production build of 17 at a load of 75 it took 0.7 s of CPU for 8 MB and 5.5 s for 64 MB, and 128 MB ended the worker at the default limit of 1 s. Fixed since: the observer walks the plan's trees for what it calls, and prints nothing. On a production 18, the first run of a statement with a constant of 8 MB took 0.07 s of the worker's CPU where it took 0.68 s, and 128 MB 1.0 s, against 0.45 s for a plain session's run of it. On the sanitized 14 with its server at background priority, the size hazards passed 8 of 8 rounds, where the build before passed 1 of 6.
 
-## The earlier hunt
+### The earlier hunt
 
 Run 2026-11-04, before the branches merged. All are fixed in the code above; each has its test.
 
