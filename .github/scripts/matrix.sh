@@ -103,10 +103,11 @@ restart() {
 
 psql_() { "$bin/psql" -h /tmp -p "$port" -U postgres -d postgres -qX "$@"; }
 
-# Why a test may skip: a build without planted faults, or a Postgres older than the feature. Any other reason is a test that silently stopped testing.
+# Why a test may skip: a build without planted faults, or a Postgres older than the feature. Any other reason is a test that silently stopped testing. Postgres's test module xid_wraparound came in 17, and from 17 the job installs it.
 allowed_skip='KYBER_FAULTS|needs server_version_num|need Postgres 1[0-9]|before Postgres 1[0-9]|from Postgres 1[0-9]'
+[ "$major" -lt 17 ] && allowed_skip="$allowed_skip|test module xid_wraparound is not installed"
 
-# Runs test files one at a time, into <logs>/<name>.log; prints what failed; says what is wrong with the run, if anything, in <logs>/<name>.verdict.
+# Runs test files one at a time, into <logs>/<name>.log; prints what failed; says what is wrong with the run, if anything, in <logs>/<name>.verdict, a line each.
 #
 # A file with a failure runs once more, alone. A failure that comes back fails the job; one that does not is reported as flaky, as a warning in the run's annotations and summary, and the job goes on. Several tests weigh what a probe and a run cost, or race a timer, on a machine whose speed varies from run to run, and a gate that fails on those would be ignored. A crash is never forgiven this way: the server's log is read for signals after every part.
 run_tests() { # <log> <node --test options and files>
@@ -134,11 +135,12 @@ tests() { # <name> <node --test options and files>
   [ -z "$bad" ] || { echo "skipped for a reason no build or version explains:"; echo "$bad"; }
   : > "$logs/$name.verdict"
   if ! grep -qE '^ℹ tests [1-9]' "$logs/$name.log"; then echo "$name: no test ran" > "$logs/$name.verdict"; return; fi
-  if [ -n "$bad" ]; then echo "$name: a test skipped for no good reason" > "$logs/$name.verdict"; return; fi
+  # A skip that fails the run still lets what failed run again, so that the run says which failures come back.
+  [ -z "$bad" ] || echo "$name: a test skipped for no good reason" >> "$logs/$name.verdict"
   [ "$status" = 0 ] && return
   failed_files="$(sed -n '/^✖ failing tests/,$p' "$logs/$name.log" | grep -oE '^test at test/[a-z-]+\.test\.ts' | sed 's/^test at //' | sort -u)"
   failed_tests="$(sed -n '/^✖ failing tests/,$p' "$logs/$name.log" | grep -E '^✖ ' | grep -v '^✖ failing tests:' | sed -E 's/^✖ //; s/ \([0-9.]+ms\)$//')"
-  if [ -z "$failed_files" ]; then echo "$name: the tests failed" > "$logs/$name.verdict"; return; fi
+  if [ -z "$failed_files" ]; then echo "$name: the tests failed" >> "$logs/$name.verdict"; return; fi
   # Only the tests that failed run again: another test of a file that races a timer could fail in their place. A file that failed as a whole, which a crash of its process does, runs whole.
   local again=()
   if echo "$failed_tests" | grep -qE '^test/[a-z-]+\.test\.ts$'; then
@@ -160,7 +162,7 @@ tests() { # <name> <node --test options and files>
     done <<< "$failed_tests"
   else
     sed -n '/^✖ failing tests/,$p' "$logs/$name-again.log" | grep -E '^✖ ' | cut -c1-200 | head -20
-    echo "$name: the tests failed, and again when their files ran alone" > "$logs/$name.verdict"
+    echo "$name: the tests failed, and again when their files ran alone" >> "$logs/$name.verdict"
   fi
 }
 
@@ -202,15 +204,23 @@ if [ "$part" = shared ]; then
   fi
 fi
 
-own=(test/replica.test.ts test/slot-server.test.ts test/server.test.ts)
+own=(test/replica.test.ts test/slot-server.test.ts test/server.test.ts test/wraparound.test.ts)
 files=()
 for file in kybersql/test/*.test.ts; do
   file="${file#kybersql/}"
   case " ${own[*]} " in *" $file "*) [ "$part" = own ] && files+=("$file") ;; *) [ "$part" = shared ] && files+=("$file") ;; esac
 done
+if [ "$part" = own ] && [ "$major" -ge 17 ]; then
+  begin "Postgres's test module xid_wraparound"
+  if .github/scripts/xid-wraparound.sh "$bin" > "$logs/xid-wraparound.log" 2>&1; then finish xid_wraparound ""; else tail -20 "$logs/xid-wraparound.log"; finish xid_wraparound "the test module does not build or install"; fi
+fi
+
+# What a run found, on one line.
+verdict() { paste -sd '|' "$logs/$1.verdict" | sed 's/|/; /g'; }
+
 begin "The driver's tests: $part ($rounds rounds of the oracle)"
 tests "$part" "${files[@]}"
-finish suite "$(cat "$logs/$part.verdict")"
+finish suite "$(verdict "$part")"
 
 if [ "$part" = own ] && [ "$major" -ge 16 ]; then
   begin "The slot tests, every transaction streamed as it is written"
@@ -218,7 +228,7 @@ if [ "$part" = own ] && [ "$major" -ge 16 ]; then
   sleep 1
   tests streaming test/slot.test.ts
   psql_ -c "alter system reset debug_logical_replication_streaming" -c "select pg_reload_conf()" > /dev/null
-  finish streaming "$(cat "$logs/streaming.verdict")"
+  finish streaming "$(verdict streaming)"
 fi
 
 [ "$part" = own ] && begin "A build with faults planted, and the tests that need one"
@@ -227,7 +237,7 @@ if [ "$part" != own ]; then
 elif build "-DKYBER_FAULTS" && restart; then
   allowed_skip='KYBER_FAULTS has no skip here'
   tests faults --test-name-pattern="built wrong|late cleanup|KYBER_FAULTS" test/delta.test.ts test/tenants.test.ts
-  finish faults "$(cat "$logs/faults.verdict")"
+  finish faults "$(verdict faults)"
 else
   finish faults "the build with faults planted does not build or start"
 fi
