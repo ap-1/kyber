@@ -218,8 +218,9 @@ typedef struct SubFloor
  * The most queries one family runs, and the longest, before their rows are turned into edits and go out: a family holds its results, and what it delivers waits for its end. Of these rows, a batch holds no more than this many bytes.
  */
 #define KYBER_FAMILY_MAX_QUERIES 256
-/* The statements one database keeps off the delta path after a probation failure. */
+/* The statements one database keeps off the delta path after a result built wrong, and how many of the latest kyber.server() names with what found it. */
 #define KYBER_OFF_PATH 256
+#define KYBER_OFF_PATH_SHOWN 8
 /* The most entries of its rounds one turn of the scrub looks at; a build for tests looks at four, so that a test can fill that many. */
 #ifndef KYBER_SCRUB_LOOK
 #ifdef KYBER_FAULTS
@@ -319,6 +320,10 @@ typedef struct KyberDb
 	int32		nplans;			/* the plans it keeps */
 	uint64		deltas;			/* changes of results made by applying commits, without a rerun */
 	uint64		probes;			/* runs of a statement's plan restricted to one changed row's key */
+	double		probe_ms;		/* what the turns of those took, in milliseconds */
+	double		probe_wait_ms;	/* and how long their charges put their queries off for (kyber.rerun_max_share) */
+	double		run_ms;			/* what the runs counted in `reruns` took, in milliseconds */
+	double		run_wait_ms;	/* and how long their charges put their queries off for */
 	pg_atomic_uint64 async_started;	/* transactions about to commit with synchronous_commit off, whose record can be visible before it is flushed */
 	pg_atomic_uint64 async_done;	/* those that have committed */
 	int32		ndelta;			/* queries on the delta path */
@@ -332,9 +337,17 @@ typedef struct KyberDb
 	uint64		probation_failures;	/* and those it did not, each taking its statement off the path */
 	uint64		scrubs;			/* checks made before their time, while the worker had nothing else to do */
 	uint64		batches;		/* batches run: what a pass gap saves is batches */
-	/* The statements a probation failure took off the path, by a hash of their text: they stay on runs while the server is up, whatever worker runs them, the oldest replaced when it is full. The worker writes it, and reads it when it starts. */
+	/* The statements a result built wrong took off the path (found on probation, by a check or by the scrub), by a hash of their text: they stay on runs while the server is up, whatever worker runs them, the oldest replaced when it is full. The worker writes it, and reads it when it starts. */
 	int32		noff_path;
 	uint64		off_path[KYBER_OFF_PATH];
+	/* The latest of them, at noff_path - 1 modulo their number: what found the result built wrong ("probation", "check" or "scrub") and the statement, as kyber.server() shows it. */
+	struct
+	{
+		char		why[12];
+		char		statement[COARSE_STATEMENT_BYTES + 1];
+		int32		nowners;	/* the roles that subscribed to it when it went off, as a query read whole keeps them; -1 for more than fit */
+		Oid			owners[COARSE_ROW_OWNERS];
+	}			off_path_shown[KYBER_OFF_PATH_SHOWN];
 } KyberDb;
 
 /*
@@ -569,6 +582,10 @@ claim_slot(KyberDb *db, Oid dboid)
 	db->nplans = 0;
 	db->deltas = 0;
 	db->probes = 0;
+	db->probe_ms = 0;
+	db->probe_wait_ms = 0;
+	db->run_ms = 0;
+	db->run_wait_ms = 0;
 	db->ndelta = 0;
 	db->delta_breaks = 0;
 	db->delta_checks = 0;
@@ -1684,6 +1701,33 @@ coarse_json(StringInfo s, const KyberDb *db)
 	appendStringInfoChar(s, ']');
 }
 
+/*
+ * The statements taken off the path, latest first, each with what found a result built wrong for it, the text shown as coarse_json shows a statement's: to a role with the privileges of a role that subscribed to the query it went off for, as those subscribers stood then, or of pg_read_all_stats. A statement whose query had no subscriber then, or more than fit, is shown only to pg_read_all_stats: a later subscriber to the same text, or one of the roles past the first eight, reads it hidden, which is the side to err on. What found it is no one's text, and is always shown.
+ */
+static void
+off_path_json(StringInfo s, const KyberDb *db)
+{
+	bool		all = has_privs_of_role(GetUserId(), ROLE_PG_READ_ALL_STATS);
+	int			i;
+
+	appendStringInfoChar(s, '[');
+	for (i = 0; i < Min(db->noff_path, KYBER_OFF_PATH_SHOWN); i++)
+	{
+		int			at = (db->noff_path - 1 - i) % KYBER_OFF_PATH_SHOWN;
+		bool		visible = all;
+		int			j;
+
+		for (j = 0; j < db->off_path_shown[at].nowners && !visible; j++)
+			visible = has_privs_of_role(GetUserId(), db->off_path_shown[at].owners[j]);
+		appendStringInfoString(s, i ? ",{\"statement\":" : "{\"statement\":");
+		escape_json(s, visible ? db->off_path_shown[at].statement : "<insufficient privilege>");
+		appendStringInfoString(s, ",\"why\":");
+		escape_json(s, db->off_path_shown[at].why);
+		appendStringInfoChar(s, '}');
+	}
+	appendStringInfoChar(s, ']');
+}
+
 PG_FUNCTION_INFO_V1(kyber_server);
 Datum
 kyber_server(PG_FUNCTION_ARGS)
@@ -1716,12 +1760,12 @@ kyber_server(PG_FUNCTION_ARGS)
 	worker_pid = copy.pid;
 	recycles = db ? copy.recycles : 0;
 	recycled_at = db ? copy.recycled_at : 0;
-	appendStringInfo(&s, "{\"preloaded\":%s,\"enabled\":%s,\"standby\":%s,\"worker\":%d,\"epoch\":" UINT64_FORMAT ",\"queries\":%d,\"subscriptions\":%d,\"reruns\":" UINT64_FORMAT ",\"families\":" UINT64_FORMAT ",\"family_queries\":" UINT64_FORMAT ",\"plans\":%d,\"deltas\":" UINT64_FORMAT ",\"delta_queries\":%d,\"delta_breaks\":" UINT64_FORMAT ",\"delta_checks\":" UINT64_FORMAT ",\"delta_mismatches\":" UINT64_FORMAT ",\"delta_revalidations\":" UINT64_FORMAT ",\"probes\":" UINT64_FORMAT ",\"probation_passes\":" UINT64_FORMAT ",\"probation_failures\":" UINT64_FORMAT ",\"off_path\":%d,\"scrubs\":" UINT64_FORMAT ",\"batches\":" UINT64_FORMAT ",\"checks\":" UINT64_FORMAT ",\"coarse\":%d,\"memory\":" UINT64_FORMAT ",\"max_memory\":" UINT64_FORMAT ",\"decoding\":" UINT64_FORMAT ",\"processed\":\"%X/%X\",\"undelivered_bytes\":" UINT64_FORMAT ",\"request_bytes\":" UINT64_FORMAT ",\"evictions\":" UINT64_FORMAT ",\"conflicts\":" UINT64_FORMAT,
+	appendStringInfo(&s, "{\"preloaded\":%s,\"enabled\":%s,\"standby\":%s,\"worker\":%d,\"epoch\":" UINT64_FORMAT ",\"queries\":%d,\"subscriptions\":%d,\"reruns\":" UINT64_FORMAT ",\"families\":" UINT64_FORMAT ",\"family_queries\":" UINT64_FORMAT ",\"plans\":%d,\"deltas\":" UINT64_FORMAT ",\"delta_queries\":%d,\"delta_breaks\":" UINT64_FORMAT ",\"delta_checks\":" UINT64_FORMAT ",\"delta_mismatches\":" UINT64_FORMAT ",\"delta_revalidations\":" UINT64_FORMAT ",\"probes\":" UINT64_FORMAT ",\"probe_ms\":%.3f,\"probe_wait_ms\":%.3f,\"run_ms\":%.3f,\"run_wait_ms\":%.3f,\"probation_passes\":" UINT64_FORMAT ",\"probation_failures\":" UINT64_FORMAT ",\"off_path\":%d,\"scrubs\":" UINT64_FORMAT ",\"batches\":" UINT64_FORMAT ",\"checks\":" UINT64_FORMAT ",\"coarse\":%d,\"memory\":" UINT64_FORMAT ",\"max_memory\":" UINT64_FORMAT ",\"decoding\":" UINT64_FORMAT ",\"processed\":\"%X/%X\",\"undelivered_bytes\":" UINT64_FORMAT ",\"request_bytes\":" UINT64_FORMAT ",\"evictions\":" UINT64_FORMAT ",\"conflicts\":" UINT64_FORMAT,
 					 kyber_preloaded ? "true" : "false",
 					 kyber_worker_enabled ? "true" : "false", RecoveryInProgress() ? "true" : "false",
 					 (int) copy.pid, copy.epoch, copy.nqueries, copy.nsubs, copy.reruns, copy.families, copy.family_queries, copy.nplans,
 					 copy.deltas, copy.ndelta, copy.delta_breaks, copy.delta_checks, copy.delta_mismatches, copy.delta_revalidations,
-					 copy.probes, copy.probation_passes, copy.probation_failures, (int) copy.noff_path, copy.scrubs, copy.batches,
+					 copy.probes, copy.probe_ms, copy.probe_wait_ms, copy.run_ms, copy.run_wait_ms, copy.probation_passes, copy.probation_failures, (int) copy.noff_path, copy.scrubs, copy.batches,
 					 copy.checks, copy.ncoarse,
 					 copy.memory, copy.max_memory, copy.decoding,
 					 LSN_FORMAT_ARGS(copy.processed), bytes, request_bytes, evictions, copy.conflicts);
@@ -1737,6 +1781,8 @@ kyber_server(PG_FUNCTION_ARGS)
 		appendStringInfoString(&s, "null");
 	appendStringInfoString(&s, ",\"coarse_queries\":");
 	coarse_json(&s, &copy);
+	appendStringInfoString(&s, ",\"off_path_statements\":");
+	off_path_json(&s, &copy);
 	appendStringInfoChar(&s, '}');
 	PG_RETURN_TEXT_P(cstring_to_text(s.data));
 }
@@ -1875,6 +1921,8 @@ typedef struct DeltaQuery
 	int			cost_probes;	/* the probes change_cost has taken in */
 	/* Holding the built result against a real one, every so often */
 	bool		check;			/* its next turn checks */
+	bool		scrub_turn;		/* that check is the scrub's, before its time */
+	bool		scrub_found;	/* the checks that differ since it last agreed began with the scrub's */
 	bool		check_queued;	/* on the queue of checks to come: it took a change since its last */
 	dlist_node	check_node;
 	TimestampTz check_due;
@@ -1998,6 +2046,10 @@ static uint64 conflicts = 0;
 static bool in_recovery = false;
 static uint64 deltas = 0;
 static uint64 probes = 0;
+static double probe_ms = 0;
+static double probe_wait_ms = 0;
+static double run_ms = 0;
+static double run_wait_ms = 0;
 static int	on_path = 0;
 static MemoryContext delta_cxt = NULL;
 static uint64 delta_breaks = 0;
@@ -3017,6 +3069,27 @@ clear_decoding_flag(void)
 	LWLockRelease(ProcArrayLock);
 }
 
+/*
+ * Reads and decodes the WAL up to `end`. The reader keeps memory between records, allocated as it reads in whatever context is current: on 14 the buffers of a record's data, reused by every later record, and from 15 a record past its decode buffer. So it reads in the decoding context, which lasts as long as the reader, and never in a batch's, whose end would leave the next record written into freed memory.
+ */
+static void
+decode_to(XLogRecPtr end)
+{
+	while (dctx->reader->EndRecPtr < end)
+	{
+		char	   *errm = NULL;
+		MemoryContext old = MemoryContextSwitchTo(dctx->context);
+		XLogRecord *record = XLogReadRecord(dctx->reader, &errm);
+
+		MemoryContextSwitchTo(old);
+		if (errm)
+			elog(ERROR, "kyber: could not read the WAL: %s", errm);
+		if (record != NULL)
+			LogicalDecodingProcessRecord(dctx, dctx->reader);
+		CHECK_FOR_INTERRUPTS();
+	}
+}
+
 /* Decodes the WAL flushed so far: each commit reaches the queries it touches. */
 static void
 decode_available(void)
@@ -3034,17 +3107,7 @@ decode_available(void)
 	mixed = reads && dctx->reader->EndRecPtr < catalog_moved_at;
 	if (mixed)
 		empty_caches();
-	while (dctx->reader->EndRecPtr < end)
-	{
-		char	   *errm = NULL;
-		XLogRecord *record = XLogReadRecord(dctx->reader, &errm);
-
-		if (errm)
-			elog(ERROR, "kyber: could not read the WAL: %s", errm);
-		if (record != NULL)
-			LogicalDecodingProcessRecord(dctx, dctx->reader);
-		CHECK_FOR_INTERRUPTS();
-	}
+	decode_to(end);
 	if (mixed || (reads && catalog_moved))
 		empty_caches();
 	if (dctx->reader->EndRecPtr > confirmed)
@@ -5436,10 +5499,19 @@ charge_rerun(LiveQuery *q, double elapsed_ms)
 	/* One long run says little of a query that was cheap until now (the machine stalled, or it met a lock): it is charged twice its last at most, so a stall does not cost it nine times over. */
 	double		charged = Min(elapsed_ms, 2 * q->last_ms + 10);
 	int			share = query_share(q);
+	TimestampTz wait;
 
 	q->last_ms = elapsed_ms;
 	q->lock_deferred = false;
-	q->not_before = share >= 100 ? 0 : GetCurrentTimestamp() + (TimestampTz) (charged * 1000 * (100 - share) / share);
+	run_ms += elapsed_ms;
+	if (share >= 100)
+	{
+		q->not_before = 0;
+		return;
+	}
+	wait = (TimestampTz) (charged * 1000 * (100 - share) / share);
+	q->not_before = GetCurrentTimestamp() + wait;
+	run_wait_ms += wait / 1000.0;
 }
 
 /*
@@ -5450,14 +5522,20 @@ charge_probe(LiveQuery *q, double elapsed_ms)
 {
 	double		charged = Min(elapsed_ms, 2 * q->last_probe_ms + 10);
 	int			share = query_share(q);
+	TimestampTz now;
 	TimestampTz until;
 
 	q->last_probe_ms = elapsed_ms;
+	probe_ms += elapsed_ms;
 	if (share >= 100)
 		return;
-	until = GetCurrentTimestamp() + (TimestampTz) (charged * 1000 * (100 - share) / share);
+	now = GetCurrentTimestamp();
+	until = now + (TimestampTz) (charged * 1000 * (100 - share) / share);
 	if (until > q->not_before)
+	{
 		q->not_before = until;
+		probe_wait_ms += (until - now) / 1000.0;
+	}
 }
 
 static void
@@ -5863,19 +5941,47 @@ off_the_path(LiveQuery *q)
 	return false;
 }
 
-/* Takes a statement off the path while the server is up, for this worker and any after it. */
+/* Takes a statement off the path while the server is up, for this worker and any after it, saying what found a result built wrong for it. */
 static void
-put_off_path(LiveQuery *q)
+put_off_path(LiveQuery *q, const char *why)
 {
 	uint64		h = statement_hash(q);
+	int			len = pg_mbcliplen(q->query, strlen(q->query), COARSE_STATEMENT_BYTES);
+	int			shown;
+	int			nowners = 0;
+	Oid			owners[COARSE_ROW_OWNERS] = {0};
+	ListCell   *lc;
 
 	if (off_the_path(q))
 		return;
+	/* Who may read its text in kyber.server(): the roles that subscribed to it now. */
+	foreach(lc, q->members)
+	{
+		Oid			owner = ((Sub *) lfirst(lc))->owner;
+		int			j;
+
+		for (j = 0; j < nowners && owners[j] != owner; j++)
+			;
+		if (j < nowners)
+			continue;
+		if (nowners == COARSE_ROW_OWNERS)
+		{
+			nowners = -1;
+			break;
+		}
+		owners[nowners++] = owner;
+	}
 	off_path[noff_path % KYBER_OFF_PATH] = h;
 	noff_path++;
+	shown = (noff_path - 1) % KYBER_OFF_PATH_SHOWN;
 	SpinLockAcquire(&shared->mutex);
 	my_db->off_path[my_db->noff_path % KYBER_OFF_PATH] = h;
 	my_db->noff_path = noff_path;
+	strlcpy(my_db->off_path_shown[shown].why, why, sizeof(my_db->off_path_shown[shown].why));
+	memcpy(my_db->off_path_shown[shown].statement, q->query, len);
+	my_db->off_path_shown[shown].statement[len] = '\0';
+	my_db->off_path_shown[shown].nowners = nowners;
+	memcpy(my_db->off_path_shown[shown].owners, owners, sizeof(owners));
 	SpinLockRelease(&shared->mutex);
 }
 
@@ -6104,8 +6210,10 @@ delta_check_judge(LiveQuery *q, LiveResult *result, uint64 before)
 {
 	KeptResult *held = q->result;
 	DeltaQuery *d = q->delta;
+	bool		by_scrub = d->scrub_turn;
 
 	d->check = false;
+	d->scrub_turn = false;
 	delta_checks++;
 	d->checked = GetCurrentTimestamp();
 	if (d->in_rounds)
@@ -6126,8 +6234,12 @@ delta_check_judge(LiveQuery *q, LiveResult *result, uint64 before)
 	if (held != NULL && same_columns(held, result) && held->nrows == result->nrows && memcmp(held->hashes, result->hashes, sizeof(RowHash) * held->nrows) == 0)
 	{
 		d->check_retries = 0;
+		d->scrub_found = false;
 		return;
 	}
+	/* What found it is the check that began these differences, not one that came again to see whether a commit explains them. */
+	if (d->check_retries == 0)
+		d->scrub_found = by_scrub;
 	d->suspect_lsn = GetXLogInsertEndRecPtr();
 	if (!RecoveryInProgress())
 		XLogFlush(d->suspect_lsn);
@@ -6163,6 +6275,7 @@ delta_checks_due(void)
 		if (q->dead)
 			continue;
 		d->check = true;
+		d->scrub_turn = false;
 		mark_dirty(q);
 		if (XLogRecPtrIsInvalid(q->pending))
 			q->pending = dctx->reader->EndRecPtr;
@@ -6195,6 +6308,7 @@ scrub_take(LiveQuery *q)
 		d->check_queued = false;
 	}
 	d->check = true;
+	d->scrub_turn = true;
 	mark_dirty(q);
 	if (XLogRecPtrIsInvalid(q->pending))
 		q->pending = dctx->reader->EndRecPtr;
@@ -6289,11 +6403,15 @@ pass_gap(TimestampTz pass_started)
 	}
 }
 
-/* Decoding got past the position of a check that differed: what the difference was is known now. */
+/*
+ * Decoding got past the position of a check that differed: what the difference was is known now. With no commit to explain it, a wrong state was delivered, so the statement leaves the path as on a probation failure (statement_leaves_path), and the query runs, which repairs every client.
+ */
 static void
 delta_settle_suspects(XLogRecPtr decoded)
 {
 	ListCell   *lc;
+	List	   *wrong = NIL;
+	MemoryContext old;
 
 	foreach(lc, suspects)
 	{
@@ -6312,6 +6430,7 @@ delta_settle_suspects(XLogRecPtr decoded)
 			if (++d->check_retries <= 3)
 			{
 				d->check = true;
+				d->scrub_turn = false;
 				mark_dirty(q);
 				if (XLogRecPtrIsInvalid(q->pending))
 					q->pending = decoded;
@@ -6323,14 +6442,28 @@ delta_settle_suspects(XLogRecPtr decoded)
 		d->check_retries = 0;
 		delta_mismatches++;
 		ereport(WARNING,
-				(errmsg("kyber: the result a live query's changes built is not the result a run of it returns; it is repaired by the run"),
+				(errmsg("kyber: the result a live query's changes built is not the result a run of it returns; it is repaired by a run, and the statement stays on runs while the server is up"),
 				 errdetail("Statement: %s", q->query),
 				 errhint("Either a change no commit reports (an enum's value renamed) or a bug in kyber's delta path, which kyber.delta_path = off avoids.")));
-		d->rerun = true;
+		old = MemoryContextSwitchTo(worker_cxt);
+		wrong = lappend(wrong, q);
+		MemoryContextSwitchTo(old);
+	}
+	/* After the list is walked: a statement leaving the path takes its other queries off the list of suspects. */
+	foreach(lc, wrong)
+	{
+		LiveQuery  *q = lfirst(lc);
+
+		if (q->delta != NULL)
+		{
+			put_off_path(q, q->delta->scrub_found ? "scrub" : "check");
+			statement_leaves_path(q);
+		}
 		mark_dirty(q);
 		if (XLogRecPtrIsInvalid(q->pending))
 			q->pending = decoded;
 	}
+	list_free(wrong);
 }
 
 /* Registers what a run found about the path: a query on it from here on takes changes. */
@@ -6644,7 +6777,7 @@ probation_turn(LiveQuery *q, MemoryContext run, Snapshot *snap, bool *wrote)
 			(errmsg("kyber: what the delta path built for a live query on probation is not what a run of it returns; the statement stays on runs while the server is up"),
 			 errdetail("Statement: %s", q->query),
 			 errhint("A bug in kyber's delta path, or a change no commit reports; the run's result was delivered, and kyber.delta_path = off avoids the path altogether.")));
-	put_off_path(q);
+	put_off_path(q, "probation");
 	statement_leaves_path(q);
 }
 
@@ -7012,17 +7145,7 @@ probe_catch_up(bool *advanced)
 	else if (!kyber_preloaded && !RecoveryInProgress())
 		XLogFlush(GetXLogInsertEndRecPtr());
 	end = flush_ptr();
-	while (dctx->reader->EndRecPtr < end)
-	{
-		char	   *errm = NULL;
-		XLogRecord *record = XLogReadRecord(dctx->reader, &errm);
-
-		if (errm)
-			elog(ERROR, "kyber: could not read the WAL: %s", errm);
-		if (record != NULL)
-			LogicalDecodingProcessRecord(dctx, dctx->reader);
-		CHECK_FOR_INTERRUPTS();
-	}
+	decode_to(end);
 	*advanced = dctx->reader->EndRecPtr != before;
 	if (catalog_moved)
 	{
@@ -8299,6 +8422,10 @@ publish_progress(XLogRecPtr decoded)
 	my_db->nplans = nkept;
 	my_db->deltas = deltas;
 	my_db->probes = probes;
+	my_db->probe_ms = probe_ms;
+	my_db->probe_wait_ms = probe_wait_ms;
+	my_db->run_ms = run_ms;
+	my_db->run_wait_ms = run_wait_ms;
 	my_db->ndelta = on_path;
 	my_db->delta_breaks = delta_breaks;
 	my_db->delta_checks = delta_checks;

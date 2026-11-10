@@ -10,7 +10,7 @@ import { dropWithWorker, liveSkip, Reader, sleep } from "./helpers.ts";
 const url = process.env.KYBER_TEST_PG;
 const skip = await liveSkip(url);
 
-type Server = { memory: number; queries: number; subscriptions: number; reruns: number; deltas: number; delta_queries: number; delta_breaks: number; delta_checks: number; delta_mismatches: number; delta_revalidations: number; probes: number; probation_passes: number; probation_failures: number; off_path: number; scrubs: number; families: number };
+type Server = { memory: number; queries: number; subscriptions: number; reruns: number; deltas: number; delta_queries: number; delta_breaks: number; delta_checks: number; delta_mismatches: number; delta_revalidations: number; probes: number; probe_ms: number; probe_wait_ms: number; run_ms: number; run_wait_ms: number; probation_passes: number; probation_failures: number; off_path: number; off_path_statements: { statement: string; why: string }[]; scrubs: number; families: number };
 
 describe("the delta path", { skip }, () => {
   const db = url ? Object.assign(new URL(url), { pathname: "/kyber_test_delta" }).href : "";
@@ -32,6 +32,8 @@ describe("the delta path", { skip }, () => {
     await sql.query("alter database kyber_test_delta set kyber.delta_probation = 0");
     // Nor checked in spare time, but where a test asks: a check that meets an invalidation sends its query to a run, which a test counting costs would count.
     await sql.query("alter database kyber_test_delta set kyber.delta_scrub_share = 0");
+    // A query waits three times what a turn took, not nine: what a turn takes is wall-clock time, which a loaded machine multiplies, and these tests wait out each charge.
+    await sql.query("alter database kyber_test_delta set kyber.rerun_max_share = 25");
     await sql.query(`do $$ begin
       if not exists (select from pg_roles where rolname = 'kyber_delta_reader') then create role kyber_delta_reader; end if;
       if not exists (select from pg_roles where rolname = 'kyber_delta_member') then create role kyber_delta_member; end if;
@@ -69,6 +71,19 @@ describe("the delta path", { skip }, () => {
     const got = { reruns: b.reruns - a.reruns, deltas: b.deltas - a.deltas };
     if (b.delta_revalidations !== a.delta_revalidations && got.reruns === cost.reruns + 1 && got.deltas === cost.deltas - 1) return;
     assert.deepEqual(got, cost, what);
+  };
+  /** Writes one after another, each reflected before the next, returning the worker's figures then. Each sync allows for what the turn before it was charged, which it waits out, on top of its own time: load can stretch that wait past a sync's usual allowance. */
+  const writer = async (live: { sync(options?: { timeout?: number }): Promise<void> }) => {
+    let seen = await server();
+    let held = 0;
+    return async (statement: string) => {
+      await sql.query(statement);
+      await live.sync({ timeout: 10_000 + held });
+      const now = await server();
+      held = now.probe_wait_ms + now.run_wait_ms - seen.probe_wait_ms - seen.run_wait_ms;
+      seen = now;
+      return now;
+    };
   };
   /** Runs a write, then says the result is a fresh run's and how the worker got there. */
   const same = async <R,>(live: { sync(): Promise<unknown>; data: unknown; repairCount: number }, text: string, params: unknown[], write: () => PromiseLike<unknown>, cost: { reruns: number; deltas: number }, what: string) => {
@@ -815,35 +830,37 @@ describe("the delta path", { skip }, () => {
     const text = "select id, length(regexp_replace(s, '^(a+)\\1(a+)\\2(a+)\\3(a+)\\4b$', 'z')) as l from delta_slow where owner = 1 order by id";
     const live = await sql.watch(text, []);
     await live.sync();
-    const write = async (id: number) => {
-      const started = Date.now();
-      await sql.query(`update delta_slow set s = s where id = ${id}`);
-      await live.sync();
-      return Date.now() - started;
-    };
-    // The first probe plans; then each is measured and charged.
-    await write(1);
-    await write(2);
-    // Past the turn the last probe was charged for, a change is reflected in about a probe's time; right after one, it waits.
-    await sleep(1500);
-    const a = await server();
-    const alone = await write(3);
-    const next = await write(4);
-    const b = await server();
-    assert.equal(b.deltas - a.deltas, 2, "both were probed");
-    assert.ok(next >= 3 * alone, `the change right after a slow probe waited its turn: ${next} ms against ${alone} ms`);
+    const next = await writer(live);
+    const write = (id: number) => next(`update delta_slow set s = s where id = ${id}`);
+    // The first probe plans, and its time is the next one's cap.
+    const first = await write(1);
+    const second = await write(2);
+    // What a probe turn took and what it was charged are the worker's own numbers: whatever else takes the machine's time (a check of this query, each second here, or a stall) is in anything the client times, and not in these.
+    const started = Date.now();
+    const third = await write(3);
+    assert.equal(third.deltas - second.deltas, 1, "it was probed");
+    const last = second.probe_ms - first.probe_ms;
+    const took = third.probe_ms - second.probe_ms;
+    const wait = third.probe_wait_ms - second.probe_wait_ms;
+    assert.ok(took > 0, "a probe turn takes time");
+    // At this database's share of 25 percent: three times what it took, capped at twice the last plus 10 ms. The margin is the rounding of the three-decimal figures these are read from.
+    assert.ok(Math.abs(wait - 3 * Math.min(took, 2 * last + 10)) < 0.1, `a probe turn of ${took} ms, after one of ${last} ms, put the query off for ${wait} ms`);
+    // The next commit cannot be reflected before then, however fast the machine is. The turn was charged after `started`, so the bound holds under any load, and a stall only adds to the left side. It holds whether the next turn is a probe or, should an invalidation send it there, a run.
+    await write(4);
+    const elapsed = Date.now() - started;
+    assert.ok(elapsed >= wait - 1, `a change after a probe charged ${wait} ms was reflected ${elapsed} ms after that probe's commit began`);
     assert.deepEqual(live.data, await sql.query(text));
     await live.close();
   });
 
-  test("a cheap probe turn between slow runs leaves the runs held to kyber.rerun_max_share", { timeout: 60_000 }, async () => {
+  test("a cheap probe turn between slow runs leaves the runs held to kyber.rerun_max_share", async () => {
     await sql.query("create table delta_share (id int primary key, owner int not null, s text) with (autovacuum_enabled = false)");
     await sql.query("create index on delta_share (owner)");
-    await sql.query("insert into delta_share select g, case when g <= 100 then 1 else 2 + g % 50 end, repeat('a', 51) || 'b' from generate_series(1, 2000) g");
+    await sql.query("insert into delta_share select g, case when g <= 20 then 1 else 2 + g % 50 end, repeat('a', 49) || 'b' from generate_series(1, 2000) g");
     await sql.query("create table delta_share_u (id int primary key, v int not null default 0)");
     await sql.query("insert into delta_share_u select g, 0 from generate_series(1, 10) g");
     await sql.query("analyze delta_share, delta_share_u");
-    // A hundred rows of a target that backtracks for milliseconds each: a run takes a hundred times a probe. A write to the other table it reads runs it.
+    // Twenty rows of a target that backtracks for a couple of milliseconds each: a run takes twenty times a probe, more than the 10 ms a charge's cap allows beyond its last. A write to the other table it reads runs it.
     const text = "select t.id, length(regexp_replace(t.s, '^(a+)\\1(a+)\\2(a+)\\3(a+)\\4b$', 'z')) as l from delta_share t where t.owner = 1 and exists (select 1 from delta_share_u u where u.id = 1 and u.v >= 0) order by t.id";
     const live = await sql.watch(text, []);
     await live.sync();
@@ -851,20 +868,25 @@ describe("the delta path", { skip }, () => {
       await sql.query(`update delta_share set s = s where id = ${i}`);
       await live.sync();
     }
-    // A probe turn, then a run, and again: each run must be charged its own time, not the probe's.
-    const a = await server();
+    const write = await writer(live);
+    const runIt = () => write("update delta_share_u set v = v + 1 where id = 1");
+    // A run, a probe turn, then a run: the worker's own figures, as in the test above, so that nothing else the machine does counts. The second run is charged by its own time, capped by the first run's: a cheap probe's in between says nothing of a run.
+    const before = await server();
+    const first = await runIt();
+    const probed = await write("update delta_share set s = s where id = 5");
+    assert.equal(probed.deltas - first.deltas, 1, "the turn between them took the path");
+    assert.equal(probed.reruns - first.reruns, 0, "and did not run");
     const started = Date.now();
-    for (let i = 5; Date.now() - started < 6000; i++) {
-      await sql.query(`update delta_share set s = s where id = ${i}`);
-      await live.sync();
-      await sql.query("update delta_share_u set v = v + 1 where id = 1");
-      await live.sync();
-    }
-    const b = await server();
-    const seconds = (Date.now() - started) / 1000;
-    const runs = (b.reruns - a.reruns) / seconds;
-    assert.ok(runs < 0.8, `${runs.toFixed(2)} runs a second, where a tenth of the worker allows about 0.4`);
-    assert.ok(b.deltas > a.deltas, "the probe turns took the path");
+    const second = await runIt();
+    assert.equal(second.reruns - probed.reruns, 1, "the write to the other table ran it");
+    const last = first.run_ms - before.run_ms;
+    const took = second.run_ms - probed.run_ms;
+    const wait = second.run_wait_ms - probed.run_wait_ms;
+    assert.ok(Math.abs(wait - 3 * Math.min(took, 2 * last + 10)) < 0.1, `a run of ${took} ms, after one of ${last} ms and a probe turn of ${probed.probe_ms - first.probe_ms} ms, put the query off for ${wait} ms`);
+    // The next run comes no sooner than that, as the test above's next probe does.
+    await runIt();
+    const elapsed = Date.now() - started;
+    assert.ok(elapsed >= wait - 1, `a run charged ${wait} ms was followed by another ${elapsed} ms after its write`);
     assert.deepEqual(live.data, await sql.query(text));
     await live.close();
   });
@@ -1127,7 +1149,7 @@ describe("the delta path", { skip }, () => {
   });
 
   // A wrong built result is a bug of the delta path's: no change a commit or a catalog sweep misses can make one here. So a build for tests (-DKYBER_FAULTS) plants one, a text value built with a character too and a digest that agrees with it, which only the check can find.
-  test("a result built wrong is found by the check, counted, and repaired", { timeout: 60_000 }, async (t) => {
+  test("a result built wrong is found by the check, counted and repaired, and its statement stays on runs while the server is up", { timeout: 60_000 }, async (t) => {
     const [{ faults }] = (await sql.query<{ faults: string | null }>("select current_setting('kyber.delta_faults', true) as faults")) as [{ faults: string | null }];
     if (faults === null) return t.skip("kyber was built without -DKYBER_FAULTS, which plants the wrong result this needs");
     const restart = async () => {
@@ -1155,9 +1177,12 @@ describe("the delta path", { skip }, () => {
         b = await server();
       }
       assert.equal(b.delta_mismatches - a.delta_mismatches, 1, "the check found it, and counted it");
+      assert.equal(b.off_path - a.off_path, 1, "and took the statement off the path");
+      assert.deepEqual(b.off_path_statements[0], { statement: text, why: "check" }, "which kyber.server() names, with what found it");
       await live.sync();
       assert.deepEqual(live.data, await sql.query(text), "the run that followed repaired it");
       assert.equal(live.repairCount, 0, "the worker repaired it, not the client");
+      await same(live, text, [], () => sql.query(`update ${tab} set title = 'again' where id = 67`), rerun, "off the path, its next change runs");
       await live.close();
     } finally {
       await admin.query("alter database kyber_test_delta reset kyber.delta_faults");
@@ -1188,6 +1213,7 @@ describe("the delta path", { skip }, () => {
       const b = await server();
       assert.equal(reader.drain().at(-1)!.value.find((r) => r.id === 26)?.title, "changed", "the state delivered is the run's");
       assert.deepEqual([b.probation_failures - a.probation_failures, b.off_path - a.off_path], [1, 1], "counted, and the statement is off the path");
+      assert.deepEqual(b.off_path_statements[0], { statement: text, why: "probation" }, "which kyber.server() names, with what found it");
       await same(live, text, [], () => sql.query(`update ${tab} set title = 'again' where id = 66`), rerun, "off the path, it runs");
       // A new worker, with no fault planted: the statement stays off, and another goes through its probation and onto the path.
       await admin.query("alter database kyber_test_delta reset kyber.delta_faults");
@@ -1362,7 +1388,7 @@ describe("the delta path", { skip }, () => {
     }
   });
 
-  test("a result built wrong is repaired by the scrub within moments, not a check period", { timeout: 60_000 }, async (t) => {
+  test("a result built wrong is repaired by the scrub within moments, not a check period, and its statement stays on runs", { timeout: 60_000 }, async (t) => {
     const [{ faults }] = (await sql.query<{ faults: string | null }>("select current_setting('kyber.delta_faults', true) as faults")) as [{ faults: string | null }];
     if (faults === null) return t.skip("kyber was built without -DKYBER_FAULTS, which plants the wrong result this needs");
     const restart = async () => {
@@ -1385,8 +1411,11 @@ describe("the delta path", { skip }, () => {
       for (const deadline = Date.now() + 20_000; b.delta_mismatches === a.delta_mismatches && Date.now() < deadline; await sleep(20)) b = await server();
       assert.equal(b.delta_mismatches - a.delta_mismatches, 1, "a scrub found it");
       assert.ok(Date.now() - started < 10_000, `within moments: ${Date.now() - started} ms`);
+      assert.equal(b.off_path - a.off_path, 1, "and took the statement off the path");
+      assert.deepEqual(b.off_path_statements[0], { statement: text, why: "scrub" }, "which kyber.server() names, with what found it");
       await live.sync();
       assert.deepEqual(live.data, await sql.query(text), "and the run that followed repaired it");
+      await same(live, text, [], () => sql.query(`update ${tab} set title = 'again' where id = 64`), rerun, "off the path, its next change runs");
       await live.close();
     } finally {
       await admin.query("alter database kyber_test_delta reset kyber.delta_faults");
