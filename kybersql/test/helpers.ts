@@ -57,7 +57,7 @@ export async function ownServerSkip(url: string | undefined): Promise<string | f
   return existsSync(`${bin}/initdb`) ? false : `the test server's Postgres is not on this machine (${bin})`;
 }
 
-async function bindir(url: string): Promise<string> {
+export async function bindir(url: string): Promise<string> {
   const sql = new Postgres(url, { max: 1 });
   try {
     return (await sql.query<{ setting: string }>("select setting from pg_config where name = 'BINDIR'"))[0]!.setting;

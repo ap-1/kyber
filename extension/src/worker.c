@@ -100,6 +100,7 @@
 #include "mb/pg_wchar.h"
 #include "miscadmin.h"
 #include "optimizer/planner.h"
+#include "parser/parse_func.h"
 #include "parser/parse_param.h"
 #include "pgstat.h"
 #include "port/atomics.h"
@@ -5511,40 +5512,69 @@ report_coarse(void)
 	pfree(json.data);
 }
 
+/* kyber.subscribe, whose EXECUTE says who may start a live query; InvalidOid where it cannot be found. */
+static Oid
+subscribe_function(void)
+{
+	Oid			args[5] = {INT8OID, TEXTOID, TEXTARRAYOID, TEXTARRAYOID, REGROLEOID};
+
+	return LookupFuncName(list_make2(makeString("kyber"), makeString("subscribe")), 5, args, true);
+}
+
+static bool
+may_execute(Oid role, Oid fn)
+{
+#if PG_VERSION_NUM >= 160000
+	return object_aclcheck(ProcedureRelationId, fn, role, ACL_EXECUTE) == ACLCHECK_OK;
+#else
+	return pg_proc_aclcheck(fn, role, ACL_EXECUTE) == ACLCHECK_OK;
+#endif
+}
+
 /*
- * A role changed. A subscriber keeps a live query only while it could still subscribe as the query's
- * role: one that no longer can gets the reason, once, and nothing more. Returns false when none is left.
+ * A role or a grant changed. A subscriber keeps a live query only while it could still subscribe as the query's role, and its own role may still start one (EXECUTE on kyber.subscribe, which a lock-down revokes from PUBLIC): one that no longer can gets the reason, once, and nothing more. Returns false when none is left.
  */
 static bool
 recheck_subscribers(LiveQuery *q)
 {
 	bool		exists = SearchSysCacheExists1(AUTHOID, ObjectIdGetDatum(q->role));
+	Oid			subscribe = subscribe_function();
+	int			kept = 0;
 	List	   *revoked = NIL;
 	ListCell   *lc;
-	StringInfoData body;
 
 	foreach(lc, q->members)
 	{
 		Sub		   *s = lfirst(lc);
+		const char *why = NULL;
+		StringInfoData body;
+		SharedBody	one = NO_SHARED_BODY;
 
-		if (!exists || !may_subscribe_as(s->owner, q->role))
-			revoked = lappend(revoked, s);
+		if (!exists)
+			why = "the role this live query runs as no longer exists";
+		else if (!may_subscribe_as(s->owner, q->role))
+			why = psprintf("permission to subscribe as role \"%s\" denied", GetUserNameFromId(q->role, false));
+		else if (OidIsValid(subscribe) && !may_execute(s->owner, subscribe))
+			why = psprintf("permission denied for function subscribe: role \"%s\" may no longer start live queries, so the ones it started end. GRANT EXECUTE ON FUNCTION kyber.subscribe TO %s allows it again",
+						   GetUserNameFromId(s->owner, false), quote_identifier(GetUserNameFromId(s->owner, false)));
+		if (why == NULL)
+		{
+			kept++;
+			continue;
+		}
+		initStringInfo(&body);
+		appendStringInfoString(&body, "{\"error\":");
+		escape_json(&body, why);
+		appendStringInfoString(&body, ",\"code\":");
+		escape_json(&body, unpack_sql_state(ERRCODE_INSUFFICIENT_PRIVILEGE));
+		(void) deliver(s, body.data, NULL, false, &one);
+		release_body(&one);
+		pfree(body.data);
+		revoked = lappend(revoked, s);
 	}
 	if (revoked == NIL)
 		return true;
-	initStringInfo(&body);
-	appendStringInfoString(&body, "{\"error\":");
-	escape_json(&body, exists ? psprintf("permission to subscribe as role \"%s\" denied", GetUserNameFromId(q->role, false)) : "the role this live query runs as no longer exists");
-	appendStringInfoString(&body, ",\"code\":");
-	escape_json(&body, unpack_sql_state(ERRCODE_INSUFFICIENT_PRIVILEGE));
-	{
-		SharedBody	one = NO_SHARED_BODY;
-
-		foreach(lc, revoked)
-			(void) deliver(lfirst(lc), body.data, NULL, false, &one);
-		release_body(&one);
-	}
-	if (list_length(revoked) == list_length(q->members))
+	if (kept == 0)
 		return false;
 	foreach(lc, revoked)
 		drop_sub(lfirst(lc));
@@ -7933,8 +7963,8 @@ sweep_catalog_changes(XLogRecPtr decoded)
 		if (q->dead)
 			continue;
 		kyber_decoder_forget_text(dctx, q->id);
-		if (roles_changed)
-			q->recheck = true;
+		/* A role's memberships, or a grant on kyber.subscribe (a function's, so a catalog change): either can take a subscriber's right away. */
+		q->recheck = true;
 		/* A change a run alone can answer, and the changes held for it are a run's to answer too: dirty already, a query can hold some. */
 		if (q->delta)
 		{

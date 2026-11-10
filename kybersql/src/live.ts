@@ -589,6 +589,16 @@ function parseLsn(text: string): bigint {
   return (BigInt(`0x${hi}`) << 32n) | BigInt(`0x${lo}`);
 }
 
+/**
+ * A role refused one of kyber's functions, as a lock-down does that revokes them from PUBLIC (`REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA kyber FROM PUBLIC`): what happened and what to grant, naming the role this client calls them as. Anything else as it is.
+ */
+async function lockedOut(e: unknown, query: (text: string) => Promise<Result>): Promise<unknown> {
+  const m = /^permission denied for function (subscribe|unsubscribe|next|position|server|log_standby_snapshot)$/.exec((e as { message?: string } | undefined)?.message ?? "");
+  if ((e as { code?: string } | undefined)?.code !== "42501" || !m) return e;
+  const role = await query("select quote_ident(current_user::text)").then((r) => r.rows[0]![0]!, () => "the role this client connects as");
+  return new LiveError(`This client's role may not use live queries: permission denied for kyber.${m[1]}(), which this database's administrator has revoked. GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA kyber TO ${role} allows it.`, { cause: e });
+}
+
 const NOT_INSTALLED = "Live queries need the kyber extension, which this database does not have: install its files on the server, then CREATE EXTENSION kyber.";
 
 export class LiveManager {
@@ -611,6 +621,7 @@ export class LiveManager {
   #query(text: string, params: readonly (string | null)[] = []): Promise<Result> {
     return execute(this.#link.sql, text, params, true);
   }
+
 
   /** A live query of `statement`, once its first result is in. */
   subscribe<T>(statement: Statement<T>, options: WatchOptions<T> & Subscribed<T>): Promise<LiveQuery<T>> {
@@ -651,7 +662,7 @@ export class LiveManager {
    */
   async sync(sub: Subscription<any>, timeout: number): Promise<void> {
     const deadline = Date.now() + timeout;
-    const target = parseLsn((await this.#query("select kyber.position()::text")).rows[0]![0]!);
+    const target = parseLsn((await this.#query("select kyber.position()::text").catch(async (e) => Promise.reject(await lockedOut(e, (t) => this.#query(t))))).rows[0]![0]!);
     const server = await this.#start();
     let reached = false;
     for (;;) {
@@ -1054,7 +1065,7 @@ class Server {
         await new Promise((r) => setTimeout(r, 200).unref());
         return this.#subscribe(sub);
       }
-      this.#fail(sub, e);
+      this.#fail(sub, await lockedOut(e, (t) => execute(this.#link.sql, t, [], true)));
     }
   }
 
@@ -1130,7 +1141,7 @@ class Server {
       } catch (e) {
         if (this.#stopped) break;
         if (!retriable(e)) {
-          this.#cannotRead(e);
+          this.#cannotRead(await lockedOut(e, (t) => execute(this.#link.sql, t, [], true)));
           break;
         }
         await new Promise((resolve) => setTimeout(resolve, 200));
@@ -1141,7 +1152,7 @@ class Server {
 
   /** The listener cannot read, and asking again would not help (its role lost the right, the extension was dropped): every live query it serves would go stale in silence, so each ends, with the reason. */
   #cannotRead(e: unknown): void {
-    const error = new LiveError(`The live query cannot read its results: ${(e as Error).message}`, { cause: e });
+    const error = e instanceof LiveError ? e : new LiveError(`The live query cannot read its results: ${(e as Error).message}`, { cause: e });
     for (const sub of [...this.#ids.keys()]) this.#fail(sub, error);
     void this.stop();
   }
