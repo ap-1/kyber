@@ -10,7 +10,7 @@ import { dropWithWorker, liveSkip, Reader, sleep } from "./helpers.ts";
 const url = process.env.KYBER_TEST_PG;
 const skip = await liveSkip(url);
 
-type Server = { memory: number; queries: number; subscriptions: number; reruns: number; deltas: number; delta_queries: number; delta_breaks: number; delta_checks: number; delta_mismatches: number; delta_revalidations: number; probes: number; probe_ms: number; probe_wait_ms: number; run_ms: number; run_wait_ms: number; probation_passes: number; probation_failures: number; off_path: number; off_path_statements: { statement: string; why: string }[]; scrubs: number; families: number };
+type Server = { worker: number; memory: number; queries: number; subscriptions: number; reruns: number; deltas: number; delta_queries: number; delta_breaks: number; delta_checks: number; delta_mismatches: number; delta_revalidations: number; probes: number; probe_ms: number; probe_wait_ms: number; run_ms: number; run_wait_ms: number; probation_passes: number; probation_failures: number; off_path: number; off_path_statements: { statement: string; why: string }[]; scrubs: number; families: number };
 
 describe("the delta path", { skip }, () => {
   const db = url ? Object.assign(new URL(url), { pathname: "/kyber_test_delta" }).href : "";
@@ -1466,6 +1466,36 @@ describe("the delta path", { skip }, () => {
       }
     } finally {
       await admin.query("alter database kyber_test_delta reset kyber.probe_pause");
+      await restart();
+    }
+  });
+
+  // A query can leave the path in the middle of a batch, while still among those a later probe of its kept plan is to work out: a run of it that keeps no seed (one an invalidation met) leaves it. When that probe gives way, the queries it was to work out go to runs, the one off the path among them.
+  test("a probe that gives way with a query of its batch off the path sends them all to runs, which a build with -DKYBER_FAULTS plants", { timeout: 60_000 }, async (t) => {
+    const [{ planted }] = (await sql.query<{ planted: string | null }>("select current_setting('kyber.probe_faults', true) as planted")) as [{ planted: string | null }];
+    if (planted === null) return t.skip("kyber was built without -DKYBER_FAULTS, whose kyber.probe_faults takes a query off the path in the middle of a probe");
+    const restart = async () => {
+      await admin.query("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_delta' and backend_type = 'kyber worker'");
+      for (let i = 0; i < 100 && (await admin.query("select 1 from pg_replication_slots where database = 'kyber_test_delta' and active")).length > 0; i++) await sleep(50);
+    };
+    const tab = await table();
+    const text = `select id, title, n from ${tab} where owner = $1 order by id`;
+    await admin.query("alter database kyber_test_delta set kyber.probe_faults = 1");
+    await restart();
+    try {
+      // Two queries of one statement, whose changes one commit makes: one probe works out both.
+      const lives = await Promise.all([32, 33].map((o) => sql.watch<{ id: number }>(text, [o], { key: (r) => r.id })));
+      await Promise.all(lives.map((l) => l.sync()));
+      const a = await server();
+      await sql.query(`update ${tab} set n = n + 1 where owner in (32, 33) and id < 100`);
+      await Promise.all(lives.map((l) => l.sync()));
+      const b = await server();
+      assert.equal(b.worker, a.worker, "the worker lived through it");
+      assert.equal(b.deltas - a.deltas, 0, "the probe gave way: both ran");
+      for (const [i, o] of [32, 33].entries()) assert.deepEqual(lives[i]!.data, await sql.query(text, [o]));
+      await Promise.all(lives.map((l) => l.close()));
+    } finally {
+      await admin.query("alter database kyber_test_delta reset kyber.probe_faults");
       await restart();
     }
   });

@@ -3921,6 +3921,11 @@ static Snapshot batch_snapshot = NULL;
  */
 static uint64 batch_invalidations = 0;
 
+#ifdef KYBER_FAULTS
+/* What is left of kyber.probe_faults since the worker started or reloaded. */
+static int	probe_faults_left = 0;
+#endif
+
 static void
 batch_begin(MemoryContext batch)
 {
@@ -7140,6 +7145,13 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 #ifdef KYBER_FAULTS
 		if (kyber_probe_pause > 0)
 			pg_usleep(kyber_probe_pause * 1000L);
+		/* A query this probe was to work out left the path earlier in the batch, as a run that keeps no seed leaves it, and the probe gives way. */
+		if (probe_faults_left > 0 && list_length(members) > 1)
+		{
+			probe_faults_left--;
+			delta_leave(llast(members));
+			elog(ERROR, "kyber: a planted fault: a query of this probe left the path");
+		}
 #endif
 		AcceptInvalidationMessages();
 		if (invalidations != batch_invalidations)
@@ -7465,6 +7477,8 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 		leave_role();
 		RollbackAndReleaseCurrentSubTransaction();
 		CurrentResourceOwner = owner;
+		/* The rollback leaves the transaction's memory current: what is kept for the batch is the batch's. */
+		MemoryContextSwitchTo(batch);
 		reset_session_state(q);
 		/*
 		 * It met a lock, a migration's that waits for its own: no failure, and no run, as for a run that meets one (finish_run). The queries not worked out keep their changes, the one whose turn this is waits, and each other looks first in its turn. Else a plan that cannot be probed sends every query to its run, or the one it was on runs, and the rest not worked out wait for their turns.
@@ -7475,7 +7489,8 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 		{
 			LiveQuery  *m = lfirst(lc);
 
-			if (m->delta->outcome != NULL || m->delta->rerun)
+			/* A query can have left the path since the batch began, as a run of it that kept no seed leaves it: a run is its turn already. */
+			if (m->delta == NULL || m->delta->outcome != NULL || m->delta->rerun)
 				continue;
 			if (blocked && m == q)
 			{
@@ -8855,6 +8870,7 @@ kyber_worker_main(Datum arg)
 	row_cxt = AllocSetContextCreate(worker_cxt, "kyber row", ALLOCSET_DEFAULT_SIZES);
 #ifdef KYBER_FAULTS
 	kyber_delta_faults_left = kyber_delta_faults;
+	probe_faults_left = kyber_probe_faults;
 #endif
 	delta_cxt = AllocSetContextCreate(worker_cxt, "kyber delta queries", ALLOCSET_DEFAULT_SIZES);
 	ctl.keysize = sizeof(int64);
@@ -8966,6 +8982,7 @@ kyber_worker_main(Datum arg)
 			session_lock_timeout = LockTimeout;
 #ifdef KYBER_FAULTS
 			kyber_delta_faults_left = kyber_delta_faults;
+			probe_faults_left = kyber_probe_faults;
 #endif
 			/* A reload can change a setting a result reads (search_path, a default the subscriber did not set): every query runs again, as after a catalog change. A setting the parser folds is in the delta path's classification too, so it is made again. */
 			catalog_changed = true;

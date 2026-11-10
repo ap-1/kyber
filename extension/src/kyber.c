@@ -69,6 +69,8 @@ int			kyber_exit_delay = 0;
 int			kyber_memory_faults = 0;
 /* How long, in ms, the worker waits after a batch's snapshot before its probes look at the catalog: a commit that lands in between, made certain. */
 int			kyber_probe_pause = 0;
+/* How many probes, after the worker starts or reloads, find a query they were to work out off the path, as a run earlier in the batch can leave it, and give way. */
+int			kyber_probe_faults = 0;
 #endif
 
 void
@@ -165,6 +167,10 @@ _PG_init(void)
 							"A build for tests only: how long, in ms, the worker waits after a batch's snapshot before its probes look at the catalog.",
 							"Lets a test commit something between the two, as a busy server can. Never in a release build.",
 							&kyber_probe_pause, 0, 0, PG_INT32_MAX, PGC_SUSET, GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE, NULL, NULL, NULL);
+	DefineCustomIntVariable("kyber.probe_faults",
+							"A build for tests only: how many probes of two or more queries, after the worker starts or reloads, find one of them off the path and give way.",
+							"Takes a query off the delta path in the middle of a batch on purpose, as a run that keeps no seed does. Never in a release build.",
+							&kyber_probe_faults, 0, 0, PG_INT32_MAX, PGC_SUSET, GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE, NULL, NULL, NULL);
 #endif
 	kyber_observer_init();
 	kyber_worker_init();
