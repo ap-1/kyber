@@ -155,8 +155,11 @@ void
 kyber_delivery_shmem_init(void)
 {
 	bool		found;
+	void	   *memory;
 
-	kyber_delivery_bind(ShmemInitStruct("kyber delivery", sizeof(KyberDelivery), &found), !found);
+	/* Its own statement: C leaves the order of a call's arguments open, so !found beside it could be read before ShmemInitStruct sets it. */
+	memory = ShmemInitStruct("kyber delivery", sizeof(KyberDelivery), &found);
+	kyber_delivery_bind(memory, !found);
 }
 
 /* The header, wherever it lives: reserved at startup, or in the segment of a server that does not preload kyber. */
