@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { Postgres } from "../src/index.ts";
-import { liveSkip, Reader } from "./helpers.ts";
+import { liveSkip, raceWorkerStart, Reader } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skipped = await liveSkip(url);
@@ -209,6 +209,25 @@ describe("the worker's slot", { skip: skipped }, () => {
       assert.equal(live!.data[0]!.v, before + 1);
       await live!.close();
     });
+  });
+
+  test("one worker to a database, however many clients start it at once and however many of them are cancelled while they do", { timeout: 300_000 }, async () => {
+    const name = "kyber_test_worker_race";
+    const sql = await fresh(name);
+    try {
+      await sql.query("create table t (id int primary key, v int not null)");
+      await sql.query("insert into t values (1, 0)");
+      assert.equal(await raceWorkerStart(admin, at(name), name, 80), 1);
+      // And the one there is serves every live query: none is left with a worker that no longer reads it.
+      const live = await sql.watch<{ v: number }>("select v from t where id = 1", []);
+      await sql.query("update t set v = 1 where id = 1");
+      await live.sync({ timeout: 30_000 });
+      assert.deepEqual(live.data, [{ v: 1 }]);
+      await live.close();
+    } finally {
+      await sql.end();
+      await dropDatabase(name);
+    }
   });
 
   test("a server that lists no plugin but the defaults: the worker loads its own, for itself", async () => {
