@@ -60,7 +60,7 @@ check regress make -C "$work/ext-$version" installcheck PG_CONFIG="$bin/pg_confi
 if [ -z "${HUNT_ONLY:-}" ] || [[ driver =~ $HUNT_ONLY ]]; then
   hold
   step "driver suite, with the oracle"
-  if (cd "$root/kybersql" && KYBER_TEST_PG="$url" KYBER_ORACLE=3 nub_ run test) > "$results/driver.log" 2>&1; then echo "  pass" | tee -a "$results/summary.txt"; else echo "  FAIL, see $results/driver.log" | tee -a "$results/summary.txt"; fail=1; fi
+  if (cd "$root/kybersql" && KYBER_TEST_PG="$url" KYBER_TEST_PG_LOG="$log" KYBER_ORACLE=3 nub_ run test) > "$results/driver.log" 2>&1; then echo "  pass" | tee -a "$results/summary.txt"; else echo "  FAIL, see $results/driver.log" | tee -a "$results/summary.txt"; fail=1; fi
 fi
 corpus=(--bin "$bin" --port "$port" --log "$log" --source "$work/src/postgresql-$version" --libdir "$work/build-$version/src/test/regress" --contrib)
 check corpus nub_ "$here/corpus.ts" "${corpus[@]}" --out "$results/corpus"

@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import net from "node:net";
 import { fileURLToPath } from "node:url";
 import { Postgres, type LiveBatch, type LiveEvent, type LiveQuery } from "../src/index.ts";
@@ -194,22 +194,39 @@ export function randomFrom(seed: number): (n: number) => number {
   };
 }
 
+/** What `raceWorkerStart` saw: the most workers the database had at once, and each that ran beside another. */
+export type WorkerRace = {
+  most: number;
+  /** Workers seen beside another that were gone within the bound: a duplicate, which connects, finds the database's worker and leaves, is listed until it has. */
+  left: number[];
+  /** Workers seen beside another and still there past the bound: a second worker running. */
+  stayed: number[];
+  /** Lines of the server's log about the workers seen beside another, when `log` names it. */
+  lines: string[];
+};
+
 /**
  * Starts a database's worker from many clients at once, arriving a few milliseconds apart on connections of
  * their own, some of them cancelled by a statement timeout of a millisecond or a few while they wait for the
- * worker they launched, round after round, and says the most workers that database had at once. One is
- * right: two would share its request queue. Throws if the server restarted meanwhile.
+ * worker they launched, round after round. One worker runs: two would share its request queue. A worker that
+ * finds another already running leaves once it has connected, so it can be listed beside the one that runs
+ * for as long as it takes to leave; one still listed beside another `bound` ms after the clients are done is
+ * a second worker. With `log`, the server's log, says what it says of each worker seen beside another. Stops
+ * at the first that stayed, and throws if the server restarted meanwhile.
  */
-export async function raceWorkerStart(admin: Postgres, dbUrl: string, db: string, rounds: number): Promise<number> {
-  const workers = async () => (await admin.query<{ n: number }>("select count(*)::int4 as n from pg_stat_activity where backend_type = 'kyber worker' and datname = $1", [db]))[0]!.n;
+export async function raceWorkerStart(admin: Postgres, dbUrl: string, db: string, rounds: number, options: { log?: string | undefined; bound?: number } = {}): Promise<WorkerRace> {
+  const bound = options.bound ?? 15_000;
+  const workers = async () => (await admin.query<{ pid: number }>("select pid from pg_stat_activity where backend_type = 'kyber worker' and datname = $1", [db])).map((r) => r.pid);
   const started = async () => (await admin.query<{ t: string }>("select pg_postmaster_start_time()::text as t"))[0]!.t;
   const before = await started();
-  let most = 0;
+  const race: WorkerRace = { most: 0, left: [], stayed: [], lines: [] };
   let channel = 7_700_000_000 + Math.floor(Math.random() * 1_000_000) * 100;
-  for (let round = 0; round < rounds && most < 2; round++) {
+  for (let round = 0; round < rounds && race.stayed.length === 0; round++) {
     await admin.query("select pg_terminate_backend(pid) from pg_stat_activity where backend_type = 'kyber worker' and datname = $1", [db]);
-    for (let i = 0; i < 200 && (await workers()) > 0; i++) await sleep(10);
-    await Promise.all(
+    for (let i = 0; i < 200 && (await workers()).length > 0; i++) await sleep(10);
+    const crowded = new Set<number>();
+    let done = false;
+    const clients = Promise.all(
       Array.from({ length: 10 }, async (_, i) => {
         await sleep(Math.floor(Math.random() * 30));
         const c = new Postgres(dbUrl, { max: 1 });
@@ -222,14 +239,37 @@ export async function raceWorkerStart(admin: Postgres, dbUrl: string, db: string
           await c.end();
         }
       }),
-    );
-    // A worker that should not run would by now: it starts in milliseconds.
-    for (let i = 0; i < 30; i++) {
-      most = Math.max(most, await workers());
-      await sleep(50);
+    ).finally(() => {
+      done = true;
+    });
+    // While the clients start it, and a while after: a worker that should not run would by then, as it starts in milliseconds.
+    let after = 0;
+    while (!done || after < 30) {
+      const now = await workers();
+      race.most = Math.max(race.most, now.length);
+      if (now.length > 1) for (const pid of now) crowded.add(pid);
+      if (done) after++;
+      await sleep(done ? 50 : 10);
+    }
+    await clients;
+    if (crowded.size === 0) continue;
+    // One worker of those seen together runs on; each other leaves within the bound, or is a second worker.
+    const deadline = Date.now() + bound;
+    let now = await workers();
+    while (now.filter((pid) => crowded.has(pid)).length > 1 && Date.now() < deadline) {
+      await sleep(20);
+      now = await workers();
+    }
+    for (const pid of crowded) {
+      if (!now.includes(pid)) race.left.push(pid);
+      else if (now.filter((p) => crowded.has(p)).length > 1) race.stayed.push(pid);
     }
   }
+  if (options.log && existsSync(options.log)) {
+    const seen = [...race.left, ...race.stayed].map((pid) => `[${pid}]`);
+    race.lines = readFileSync(options.log, "utf8").split("\n").filter((line) => seen.some((tag) => line.includes(tag)) && /kyber|worker|TRAP|terminat/.test(line));
+  }
   // A worker that leaves must leave cleanly: on a build with assertions, one that left holding what it could not release took the server down with it.
-  if ((await started()) !== before) throw new Error("the server restarted while workers raced to start");
-  return most;
+  if ((await started()) !== before) throw new Error(`the server restarted while workers raced to start${race.lines.length ? `:\n${race.lines.join("\n")}` : ""}`);
+  return race;
 }

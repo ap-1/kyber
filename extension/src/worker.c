@@ -8970,6 +8970,8 @@ kyber_worker_main(Datum arg)
 		{
 			if (other > 0)
 				ereport(LOG, (errmsg("kyber's worker for this database is already running (PID %d): this one ends", (int) other)));
+			else
+				ereport(LOG, (errmsg("kyber's worker slot for this database was given to another while this worker started: this one ends")));
 			proc_exit(0);
 		}
 	}
