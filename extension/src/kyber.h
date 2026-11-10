@@ -73,6 +73,8 @@ extern int kyber_exit_delay;
 extern int kyber_memory_faults;
 /* How long the worker waits after a batch's snapshot before its probes look at the catalog, from kyber.probe_pause, so that a test can commit in between. */
 extern int kyber_probe_pause;
+/* How many probes of two or more queries find one of them off the path and give way, from kyber.probe_faults. */
+extern int kyber_probe_faults;
 #endif
 
 /* observer.c */
