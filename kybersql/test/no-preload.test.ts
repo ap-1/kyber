@@ -7,7 +7,7 @@ import { appendFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { after, afterEach, before, describe, test } from "node:test";
 import { Postgres } from "../src/index.ts";
-import { freePort, liveSkip, Reader, sleep } from "./helpers.ts";
+import { freePort, liveSkip, raceWorkerStart, Reader, sleep } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skipped = await liveSkip(url);
@@ -256,6 +256,16 @@ describe("no preload: CREATE EXTENSION is the whole install", { skip: skipped, c
     assert.equal(seen, "10000");
     await plain.end();
     await sql.query("drop role np_plain");
+  });
+
+  test("one worker to a database, however many clients start it at once and however many of them are cancelled while they do", { timeout: 300_000 }, async () => {
+    const { name, sql } = await fresh();
+    assert.equal(await raceWorkerStart(admin, at(name), name, 80), 1);
+    const live = await sql.watch<{ v: number }>("select v from t where id = 1", []);
+    await sql.query("update t set v = 1 where id = 1");
+    await live.sync({ timeout: 30_000 });
+    assert.deepEqual(live.data, [{ v: 1 }]);
+    await live.close();
   });
 
   test("max_worker_processes full: a live query is refused with what to raise, and starts once there is room", { timeout: 120_000 }, async (t) => {
