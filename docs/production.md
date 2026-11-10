@@ -8,7 +8,7 @@ Most of Kyber's settings can stay at their defaults. These six are the ones to l
 
 | Setting | Default | What it bounds | When to change it |
 | --- | --- | --- | --- |
-| `kyber.rerun_timeout` | none (0) | How long one run of a live query may take. One past it ends that live query with an error naming the setting | Set it. Each database's worker runs one query at a time, so with no limit, one slow query holds back every other live query in its database for as long as it runs |
+| `kyber.rerun_timeout` | none (0) | How long one run of a live query may take. One past it ends that live query with an error naming the setting | Set it. Each database's worker runs one query at a time, so with no limit, one slow query holds back every other live query in its database for as long as it runs. It can also be set per role ([per-role limits](#per-role-limits)) |
 | `kyber.max_worker_memory` | 64 MB | What one database's worker may hold: read sets, a hash per row of each result, plans and caches. Past it, a new live query is refused and one that grows ends, each with an error naming the setting | Raise it with the machine's memory, at about 6% of it ([sizing](#sizing-and-memory)) |
 | `kyber.max_result_rows` and `kyber.max_result_bytes` | 10,000 rows, 8 MB | The size of one live query's result. A result past either ends its live query with an error naming the setting | Raise them for larger results. Each run holds its rows' text while it runs, and a whole result goes to each new subscriber |
 | `kyber.delivery_memory` | 64 MB | Shared memory for results waiting to be read, across the server. A client that falls more than a quarter of it behind is told, and subscribes again | Raise it when `evictions` in `kyber.server()` grows |
@@ -43,10 +43,131 @@ Postgres's own settings matter too:
 
 ## Access to live queries
 
-<!-- SLOT(lockdown): the tested section from the access lock-down work goes here. -->
+By default, any role that can log in may start a live query. A lock-down limits that to the roles you grant, and per-role settings bound what one role's live queries can cost the others.
 
-> [!IMPORTANT]
-> By default, any role that can log in may start a live query, as itself or as a role it may `SET ROLE` to. This section, with how to restrict that, is being written against the tested mechanism.
+### The default
+
+Every role that can log in may start a live query: the install grants kyber's functions to `PUBLIC`, as Postgres does for any function. Each of those functions shows no ACL until one is set:
+
+```text
+=# select p.oid::regprocedure as function, p.proacl from pg_proc p where p.pronamespace = 'kyber'::regnamespace order by 1;
+                        function                        | proacl
+--------------------------------------------------------+--------
+ kyber.version()                                        |
+ kyber.subscribe(bigint,text,text[],text[],regrole)     |
+ kyber.unsubscribe(bigint)                              |
+ kyber.next(bigint,bigint,integer,bigint,pg_lsn,bigint) |
+ kyber."position"()                                     |
+ kyber.log_standby_snapshot()                           |
+ kyber.server()                                         |
+(7 rows)
+```
+
+### Live queries for some roles only
+
+Revoke the functions from `PUBLIC` and grant them to the roles that may, in each database that has the extension:
+
+```sql
+REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA kyber FROM PUBLIC;
+GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA kyber TO app;
+```
+
+```text
+REVOKE
+GRANT
+                        function                        |                proacl
+--------------------------------------------------------+--------------------------------------
+ kyber.version()                                        | {postgres=X/postgres,app=X/postgres}
+ kyber.subscribe(bigint,text,text[],text[],regrole)     | {postgres=X/postgres,app=X/postgres}
+ kyber.unsubscribe(bigint)                              | {postgres=X/postgres,app=X/postgres}
+ kyber.next(bigint,bigint,integer,bigint,pg_lsn,bigint) | {postgres=X/postgres,app=X/postgres}
+ kyber."position"()                                     | {postgres=X/postgres,app=X/postgres}
+ kyber.log_standby_snapshot()                           | {postgres=X/postgres,app=X/postgres}
+ kyber.server()                                         | {postgres=X/postgres,app=X/postgres}
+(7 rows)
+```
+
+A role left out gets Postgres's own error from SQL:
+
+```text
+shop=> select * from kyber.subscribe(1, 'select id, total from orders order by id');
+ERROR:  permission denied for function subscribe
+shop=> select kyber.server();
+ERROR:  permission denied for function server
+```
+
+In kybersql, its `watch()` rejects with what to grant, and its ordinary queries go on:
+
+```text
+LiveError: This client's role may not use live queries: permission denied for kyber.subscribe(), which this database's administrator has revoked. GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA kyber TO reporting allows it.
+```
+
+What the grant covers:
+
+- **The role that calls `kyber.subscribe` needs it**, directly or through a role it inherits from. With `db.as({ role })`, that is the client's own login role. The role a query runs as needs no grant of its own, and a role that may only `SET ROLE` to a granted role, without inheriting from it, is refused.
+- **A role that loses it loses its live queries.** A `REVOKE`, or a membership revoked that the grant came through, ends each live query that role started at the worker's next pass, with the reason; other roles' live queries go on:
+
+  ```text
+  LiveError: permission denied for function subscribe: role "app" may no longer start live queries, so the ones it started end. GRANT EXECUTE ON FUNCTION kyber.subscribe TO app allows it again
+  ```
+
+- **The driver calls the other functions too**, so grant them all. Without `kyber.next` no result arrives, and without `kyber.position` the driver's `sync()` fails. Without `kyber.unsubscribe`, `kyber.server` or `kyber.log_standby_snapshot` a live query goes on: the worker drops a subscription its client stops reading, and the last two only help a standby's first worker start on a quiet primary.
+
+### Dumps, updates and reinstalls
+
+| What happens | The lock-down |
+| --- | --- |
+| `pg_dump`, then `pg_restore` into another database | Kept: the dump carries the `REVOKE` and `GRANT` |
+| `ALTER EXTENSION kyber UPDATE` | Kept, as long as the update script replaces these functions in place, which keeps their grants |
+| `DROP EXTENSION kyber`, then `CREATE EXTENSION kyber` | Lost: the functions are granted to `PUBLIC` again, so apply the lock-down again in the same migration |
+
+### Per-role limits
+
+All of a database's live queries rerun in one worker, one at a time, so one slow query holds every other's while it runs. A superuser can bound a role's reruns with settings set for it:
+
+```sql
+ALTER ROLE app SET kyber.rerun_timeout = '5s';     -- a rerun past it ends that live query, saying so
+ALTER ROLE app SET kyber.rerun_max_share = 5;      -- each of its queries takes at most 5 % of the worker's time
+```
+
+```text
+ALTER ROLE
+ALTER ROLE
+ setrole | setdatabase |                    setconfig
+---------+-------------+--------------------------------------------------
+ app     |           0 | {kyber.rerun_timeout=5s,kyber.rerun_max_share=5}
+(1 row)
+```
+
+- **Whose settings count:** the role that calls `kyber.subscribe`, taken as it subscribes, and the role a query runs as, through `db.as({ role })`. Settings made with `ALTER ROLE … IN DATABASE` work as for any setting.
+- **They only tighten.** A query is held to the tightest of the server's, the database's and both roles' values, so a looser one set for a role changes nothing.
+- **A role cannot lift them.** Only a superuser sets either, in a session or through `as.settings`:
+
+  ```text
+  shop=> set kyber.rerun_timeout = 0;
+  ERROR:  permission denied to set parameter "kyber.rerun_timeout"
+  ```
+
+  Where kyber is not preloaded, the same `SET` succeeds in a new session as a placeholder, and loading kyber in that session refuses it with `WARNING:  permission denied to set parameter "kyber.rerun_timeout"`, keeping the role's value.
+
+- **A statement timeout is no bound.** A `statement_timeout` set for a role also limits that role's reruns, but a subscriber can set it back to 0, as in any session.
+- **The share is per query.** It bounds each of a role's queries, not the role's queries together.
+
+A rerun past the timeout ends its live query:
+
+```text
+LiveError: The live query ran past kyber.rerun_timeout (300 ms)
+```
+
+Measured on Postgres 18.6: one role's live query counting 200 million rows, beside another role's live query on a one-row table. The time from the other role's write to its live query's result, while the count ran, over three runs of each setup and four of the defaults:
+
+| Setup | While the count ran |
+| --- | --- |
+| Defaults | 26,416 to 37,481 ms |
+| Lock-down, counting role not granted | 2 to 12 ms; the count is refused |
+| `kyber.rerun_timeout = '200ms'` for the counting role | 3 to 17 ms; the count ended at 200 ms, before the write |
+
+With the timeout, the stall a role can cause is at most its timeout, since the worker runs nothing else meanwhile and a rerun past it ends.
 
 ## Delivered states
 
@@ -91,7 +212,7 @@ A live query whose scan cannot use an index reads its table whole, and every wri
 
 ## `kyber.server()`
 
-The function reports the worker of the database it runs in, as JSON. Any role may call it. Statement text is shown only to roles that `pg_stat_activity` would show it to. From the quickstart's database, with its one live query and one update to its row:
+The function reports the worker of the database it runs in, as JSON. Any role with `EXECUTE` on it may call it, every role until a [lock-down](#live-queries-for-some-roles-only). Statement text is shown only to roles that `pg_stat_activity` would show it to. From the quickstart's database, with its one live query and one update to its row:
 
 ```sh
 sudo -u postgres psql -Atc "SELECT jsonb_pretty(kyber.server()::jsonb)"
