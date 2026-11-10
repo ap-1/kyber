@@ -257,6 +257,7 @@ typedef struct KyberDb
 	Oid			dboid;
 	pid_t		pid;
 	bool		starting;
+	pid_t		owner;			/* the one worker that has this slot, from its first moment until it ends: no other may start or run for it meanwhile */
 	uint64		epoch;
 	SlotState	slot;
 	TimestampTz slot_since;		/* when it began waiting */
@@ -318,7 +319,7 @@ typedef struct KyberDb
  * each new session, beside a worker still running the old one, so a session checks this before it trusts the
  * segment. Preloaded, every process has the library the server started with.
  */
-#define KYBER_SHARED_VERSION 1
+#define KYBER_SHARED_VERSION 2
 
 typedef struct KyberShared
 {
@@ -583,12 +584,13 @@ find_db(Oid dboid, bool *launch)
 			db = claim_slot(&shared->dbs[i], dboid);
 	/* One whose last worker ended over a query goes last: its mark is what makes that database's next worker refuse the query. */
 	for (i = 0; i < kyber_max_databases && db == NULL && launch; i++)
-		if (shared->dbs[i].pid == 0 && !shared->dbs[i].starting && shared->dbs[i].overran == 0)
+		if (shared->dbs[i].pid == 0 && !shared->dbs[i].starting && shared->dbs[i].owner == 0 && shared->dbs[i].overran == 0)
 			db = claim_slot(&shared->dbs[i], dboid);
 	for (i = 0; i < kyber_max_databases && db == NULL && launch; i++)
-		if (shared->dbs[i].pid == 0 && !shared->dbs[i].starting && shared->dbs[i].closing_until <= now)
+		if (shared->dbs[i].pid == 0 && !shared->dbs[i].starting && shared->dbs[i].owner == 0 && shared->dbs[i].closing_until <= now)
 			db = claim_slot(&shared->dbs[i], dboid);
-	if (db != NULL && launch && db->pid == 0 && !db->starting && db->closing_until <= now)
+	/* A worker that has the slot, announced or not, is the one: a cancelled launcher clears `starting`, not the worker it launched, which may still come up. */
+	if (db != NULL && launch && db->pid == 0 && !db->starting && db->owner == 0 && db->closing_until <= now)
 	{
 		db->starting = true;
 		db->failure[0] = '\0';
@@ -730,7 +732,7 @@ ensure_worker(void)
 
 		SpinLockAcquire(&shared->mutex);
 		pid = db->pid;
-		starting = db->starting;
+		starting = db->starting || db->owner != 0;
 		memcpy(failure, db->failure, sizeof(failure));
 		SpinLockRelease(&shared->mutex);
 		if (pid != 0)
@@ -8276,7 +8278,14 @@ worker_exit(int code, Datum arg)
 	}
 	if (db->latch == MyLatch)
 		db->latch = NULL;
-	if (!announced)
+	/* A worker that leaves because another has the slot touches nothing of it; the one that had it gives it up. */
+	if (db->owner == MyProcPid)
+	{
+		db->owner = 0;
+		if (!announced)
+			db->starting = false;
+	}
+	else if (!announced && db->owner == 0)
 		db->starting = false;
 	/* A worker that never ran a query (its connection refused, or no slot) leaves the last one's mark for the next. */
 	if (dctx != NULL)
@@ -8325,7 +8334,7 @@ close_worker(const char *name, bool idle_only)
 		if (shared->dbs[i].dboid == dboid)
 			db = &shared->dbs[i];
 	for (i = 0; i < kyber_max_databases && db == NULL; i++)
-		if (shared->dbs[i].pid == 0 && !shared->dbs[i].starting && shared->dbs[i].closing_until <= now)
+		if (shared->dbs[i].pid == 0 && !shared->dbs[i].starting && shared->dbs[i].owner == 0 && shared->dbs[i].closing_until <= now)
 			db = claim_slot(&shared->dbs[i], dboid);
 	if (db != NULL && idle_only && db->nsubs > 0)
 		db = NULL;
@@ -8340,7 +8349,7 @@ close_worker(const char *name, bool idle_only)
 		bool		starting;
 
 		SpinLockAcquire(&shared->mutex);
-		pid = db->pid;
+		pid = db->pid != 0 ? db->pid : db->owner;
 		starting = db->starting;
 		SpinLockRelease(&shared->mutex);
 		if (pid == 0 && !starting)
@@ -8509,6 +8518,24 @@ kyber_worker_main(Datum arg)
 		elog(ERROR, "kyber: no slot for this database's worker");
 	/* Before the connection, which can refuse this worker (a database that takes none): the slot must not stay marked as starting, or no worker starts for it again. */
 	before_shmem_exit(worker_exit, PointerGetDatum(my_db));
+	/*
+	 * One worker to a database, claimed before anything of the database's is touched. A client cancelled while it waits for the worker it launched to start (a statement timeout, or on a standby a recovery conflict) stops that worker and lets the next client launch another, and the first can come up before the stop reaches it. Two would share the request queue, and clients would hold the second's epoch while the first took their requests: when either ended, those subscriptions were gone with no epoch change to say so. So the second leaves at once.
+	 */
+	{
+		pid_t		other;
+
+		SpinLockAcquire(&shared->mutex);
+		other = my_db->dboid != dboid ? -1 : my_db->owner != 0 && my_db->owner != MyProcPid ? my_db->owner : 0;
+		if (other == 0)
+			my_db->owner = MyProcPid;
+		SpinLockRelease(&shared->mutex);
+		if (other != 0)
+		{
+			if (other > 0)
+				ereport(LOG, (errmsg("kyber's worker for this database is already running (PID %d): this one ends", (int) other)));
+			proc_exit(0);
+		}
+	}
 	remember_server_settings();
 	BackgroundWorkerInitializeConnectionByOid(dboid, InvalidOid, 0);
 	before_shmem_exit(note_session_ended, (Datum) 0);

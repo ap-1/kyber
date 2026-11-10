@@ -193,3 +193,39 @@ export function randomFrom(seed: number): (n: number) => number {
     return ((t ^ (t >>> 14)) >>> 0) % n;
   };
 }
+
+/**
+ * Starts a database's worker from many clients at once, arriving a few milliseconds apart on connections of
+ * their own, some of them cancelled by a statement timeout of a millisecond or a few while they wait for the
+ * worker they launched, round after round, and says the most workers that database had at once. One is
+ * right: two would share its request queue.
+ */
+export async function raceWorkerStart(admin: Postgres, dbUrl: string, db: string, rounds: number): Promise<number> {
+  const workers = async () => (await admin.query<{ n: number }>("select count(*)::int4 as n from pg_stat_activity where backend_type = 'kyber worker' and datname = $1", [db]))[0]!.n;
+  let most = 0;
+  let channel = 7_700_000_000 + Math.floor(Math.random() * 1_000_000) * 100;
+  for (let round = 0; round < rounds && most < 2; round++) {
+    await admin.query("select pg_terminate_backend(pid) from pg_stat_activity where backend_type = 'kyber worker' and datname = $1", [db]);
+    for (let i = 0; i < 200 && (await workers()) > 0; i++) await sleep(10);
+    await Promise.all(
+      Array.from({ length: 10 }, async (_, i) => {
+        await sleep(Math.floor(Math.random() * 30));
+        const c = new Postgres(dbUrl, { max: 1 });
+        try {
+          await c.query(`set statement_timeout = '${["1ms", "2ms", "5ms", "10ms", "0"][i % 5]}'`);
+          await c.query("select id from kyber.subscribe($1, 'select 1 as one')", [String(++channel)]);
+        } catch {
+          // A cancelled subscribe is the point.
+        } finally {
+          await c.end();
+        }
+      }),
+    );
+    // A worker that should not run would by now: it starts in milliseconds.
+    for (let i = 0; i < 30; i++) {
+      most = Math.max(most, await workers());
+      await sleep(50);
+    }
+  }
+  return most;
+}
