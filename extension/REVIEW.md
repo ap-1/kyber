@@ -1,0 +1,237 @@
+# Reviewing a change to the extension
+
+Each rule below is a Postgres contract that a past bug in `extension/src` broke. Each names the bug that taught it, the commit that fixed it, and how to check new code against it.
+
+- **Which rules to read:** those for the parts of Postgres a change touches.
+- **When a review finds a new bug of this kind:** add its rule here, with the commit that fixes it.
+- **What a review cannot see:** sanitizers and assertions find what reading misses. Run the crash hunt (`test/hunt/README.md`) on any change that could crash a server.
+
+## Memory
+
+A Postgres function allocates in whatever memory context is current when it is called. These rules are about which context that is, and how long it lives.
+
+### Allocations made inside Postgres calls
+
+Make the context current at a call live as long as whatever keeps the result. A reader or decoder keeps some of what it allocates between calls.
+
+- **Taught by:** the probe's catch-up read WAL with the batch's context current. On Postgres 14 the WAL reader kept record buffers there, so the batch's end left the next record written into freed memory: a use after free, and a segfault on x86-64 Linux (826fdcf).
+- **Check:**
+  - Every `XLogReadRecord` and `LogicalDecodingProcessRecord` call runs in `dctx->context`, through `decode_to`.
+  - For any other call on a Postgres object that lives across batches, name the context current at the call and when it is reset.
+
+### Allocations in loops and long-lived contexts
+
+Put anything allocated per pass, per row or per commit in a context that is reset at that boundary, or free it explicitly.
+
+- **Taught by:**
+  - The main loop allocated 32 KB a second in `TopMemoryContext`, and each query's list of commits grew for its whole life (bc85d80).
+  - A capture kept a row key's text for every row its scans returned (ee85ccd).
+  - TOAST values flattened for a change stayed in the changes' memory, 8 MB a second (3b3a164).
+- **Check:**
+  - For each `palloc`, `lappend` or Postgres call that returns memory inside a loop, name the context and when it is reset.
+  - Run the leak soak (`test/hunt/leak.ts`) on any change that keeps something.
+
+### Memory Postgres frees without telling Kyber
+
+Keep no pointer into memory Postgres owns past that memory's lifetime. Copy what you keep, and clear any process-wide pointer from a reset callback.
+
+- **Taught by:**
+  - A decoding error freed the plugin's state without its shutdown callback, and the relcache callback read that freed state at the next invalidation (be62cda).
+  - A `DeltaPlan` kept pointers to the constants, targets and limit of a plan that was freed after its run (a799a9a).
+- **Check:**
+  - For each pointer stored in a static or in a structure that outlives the call, name who frees what it points to.
+  - A static that a callback reaches is cleared through `MemoryContextRegisterResetCallback`.
+  - Anything kept from a plan or a tuple is copied into Kyber's own context.
+
+### Caches that never shrink
+
+Postgres keeps some things for a process's whole life: the time zones it loaded, custom setting names, and the compiled bodies of functions since dropped. In the worker, every such thing a subscriber can name needs a bound.
+
+- **Taught by:**
+  - A subscriber naming a new time zone spelling each time filled the worker's budget for good (95d3a7e).
+  - A worker full of such memory refused every new live query until it restarted (adac44e).
+- **Check:** for each value from a subscriber that Postgres looks up or loads (a zone, a setting, a function), name what bounds how many distinct values there can be.
+
+## Errors and interrupts
+
+Almost any Postgres call can raise an ERROR, and `ereport` at any level can check for interrupts. These rules are about what Kyber's own state looks like when that happens.
+
+### State set before a call that can raise
+
+Mark a structure ready only after every call that fills it has returned. Some of Postgres's callers swallow an ERROR and carry on, and that leaves a half-made structure in use.
+
+- **Taught by:** a term was marked ready before its catalog reads. A rolled-back streamed transaction failed one of those reads, the reorder buffer took the failure for the rollback and carried on, and the next change called a null function pointer (ac6f175).
+- **Check:**
+  - Each flag or count that says ready, registered or held is set after the last call that can raise.
+  - Before calling through a function pointer, show that it cannot still be NULL.
+
+### Spinlocks and shared references
+
+Under a spinlock, run nothing that can allocate, raise or check for interrupts. Hold interrupts off while a process holds a reference to shared memory that only it can release.
+
+- **Taught by:**
+  - `kyber.server()` formatted its JSON under the spinlock, where an out-of-memory error would have left the spinlock held.
+  - An `ereport(LOG)` checked interrupts while a body's text was referenced, so a SIGTERM there kept the text counted until a restart (5c31744).
+- **Check:**
+  - Between `SpinLockAcquire` and `SpinLockRelease` there are only plain loads and stores.
+  - Code that holds a shared body's reference runs under `HOLD_INTERRUPTS`.
+
+### Cancels and terminations
+
+Decide where the worker accepts a cancel, and hold cancels off everywhere else, except across a wait that only a cancel can end. An exit outside a transaction must clean up what a transaction's abort would have.
+
+- **Taught by:**
+  - A cancel outside a rerun ended the worker for every subscriber (cd82fcb).
+  - With cancels held while a standby's worker made its slot, recovery could not cancel it, and replay stopped for good (1e77c59).
+  - A SIGTERM while waiting on a lock outside any transaction left the worker's PGPROC in the lock's queue (4305dec).
+- **Check:**
+  - For each new wait (a latch, a lock, a condition variable, WAL), name what ends it and whether cancels are held there.
+  - For each new exit path, note whether it runs outside a transaction.
+
+## Catalog, invalidations and snapshots
+
+The worker decodes as of each commit and reruns as of now, in one process. These rules come from the places where those two views met.
+
+### One cache for decoding and reruns
+
+Decoding's historic catalog view and a rerun's present view share one set of caches. From a catalog change's commit until decoding has passed it, empty the caches between decoding and a rerun.
+
+- **Taught by:** a rerun cached a relation with a column's new type, and decoding then read a row from before the `ALTER TYPE` with it. That crashed the server (ff8aacc).
+- **Check:**
+  - New code that reads the catalog while decoding, or between decoding and a rerun, follows the `empty_caches` rule.
+  - No relation descriptor is carried from one view to the other.
+
+### Invalidations the process takes in
+
+A relcache or syscache callback fires for every message the process takes in, other sessions' messages included, not only those of the transaction being replayed. Count a transaction's DDL from the messages that transaction logged.
+
+- **Taught by:** the relcache callback counted messages taken in during a replay, which caused an extra rerun and an empty delivery at whatever transaction happened to be replaying (9aaf6e3).
+- **Check:** a new callback states which messages it is meant to see, and how it excludes the rest.
+
+### Invalidation counts and the snapshot they guard
+
+A guard that compares invalidation counts must record its count when the snapshot it protects is taken. It compares after the last `AcceptInvalidationMessages` before the read.
+
+- **Taught by:** a TRUNCATE or table rewrite that committed after a batch's snapshot and before its probe read the catalog. Its invalidation was taken in by `AcceptInvalidationMessages` before the guard recorded its count, so the probe read the new, empty storage under the old snapshot (fix in progress on branch `probe-stale`).
+- **Check:**
+  - The count is read where the snapshot is taken, with nothing in between that can take in messages: `StartTransactionCommand`, a lock or a catalog read.
+  - The comparison comes after the last accept before the read.
+
+### Catalog changes that are not MVCC-safe
+
+A TRUNCATE, an `ALTER TABLE` that rewrites the table, and a change to a column's type all look to an older snapshot as if they had always been so. A rewrite logs no change for decoding to see.
+
+- **Taught by:**
+  - The TRUNCATE above.
+  - A column retyped under a registered term, after which the decoder applied `texteq` to an int4 datum and crashed the server (b9e5f9c).
+- **Check:** code that reads a table under a snapshot older than now, or that caches anything about a column (its type, its output function), states what happens after a rewrite or a TRUNCATE that the snapshot does not show.
+
+### Catalog reads outside a transaction
+
+Read the catalog or a syscache only inside a transaction. That includes the hash lookup that opens a cache the first time it is used.
+
+- **Taught by:** the worker computed its database's hash in the `pg_database` cache at start, outside any transaction, and assertion builds ended every worker (9c26e2d).
+- **Check:** run an assertion build (`hunt.sh`) on any change to the worker's start or main loop.
+
+### A portal's snapshot
+
+A statement's portal holds the backend's xmin for as long as the statement runs. A wait inside a SQL function holds vacuum back unless it gives the xmin up.
+
+- **Taught by:** a waiting `kyber.next` held its xmin for its whole wait, and on a standby with feedback it held the primary's too (526482f).
+- **Check:** a wait inside a SQL function states which snapshot it holds while it waits.
+
+### A new slot's first snapshots
+
+A new slot's snapshot builder reads no catalog change while it is building its snapshot. Until it decodes another catalog commit, it hands out snapshots that miss catalog changes.
+
+- **Taught by:** a DELETE was dropped, and a column was missing from `select *`, after a new slot's builder missed a catalog commit (edbbad0).
+- **Check:** decoding code does not assume a new slot's historic snapshot is complete. The comment on `kyber_decoder_settle` says what it mends.
+
+## Values and arguments
+
+A `Datum` carries no type, and an argument or field can be NULL or never set. These rules are about checking before reading.
+
+### Arguments and fields that may be unset
+
+Check a value before reading it whenever it may be unset. A SQL argument or a node's argument may be NULL, a runtime scan key may never have been computed, an array pointer may be NULL with a count of zero, and an OID may be invalid.
+
+- **Taught by:**
+  - `kyber.subscribe(…, NULL)` dereferenced a NULL text (bc85d80).
+  - `CREATE DATABASE … TEMPLATE = DEFAULT` gave the utility hook a NULL argument (435dcda).
+  - A BitmapAnd stopped before its later children computed their keys (b9e5f9c).
+  - An empty or NULL array left a hash index's scan key unset (76a85a7).
+  - A `memcpy` read from a snapshot's NULL `xip` (fdefdf1).
+  - An `as_role` of 0 reached an assertion (1b78820).
+- **Check:**
+  - Every SQL function argument has `PG_ARGISNULL` or a `STRICT` declaration.
+  - Each `DefElem`'s `arg` is tested before `defGetString`.
+  - `biss_RuntimeKeysReady` is checked before reading a bitmap index scan's keys.
+  - A count is tested before each `memcpy`.
+  - Each OID from SQL is tested for validity and existence.
+
+### The type of a Datum
+
+Read a `Datum` only as the type it was made with. Check the descriptor where the value is used, and resolve a pseudo-type to the column's real type.
+
+- **Taught by:**
+  - SPI ran two statements through one receiver made for the first, applying its output functions to the second statement's datums. That crashed the server and disclosed a heap pointer (5d3fd82).
+  - An operator's `sk_subtype` of `anyenum` or `anyarray` was taken for the type of the value (b9e5f9c).
+- **Check:**
+  - A receiver or cache built from a `TupleDesc` refuses any other descriptor.
+  - A type taken from an operator or an opclass is checked with `get_typtype` for `TYPTYPE_PSEUDO`.
+
+### Text forms and settings
+
+A value's text form depends on the session's settings and on its encoding. Anything compared or stored as text is made under fixed settings, or kept in binary.
+
+- **Taught by:**
+  - With `client_encoding` set in a query's settings, the plugin could not read a term, and a non-ASCII value ended the worker (4911c9c).
+  - A date term written under `DateStyle = 'SQL, DMY'` was read back as another date (b9e5f9c).
+- **Check:**
+  - No text form of a value crosses from one session's settings to another's.
+  - A query's settings never change the worker's `client_encoding`.
+
+## The worker's session
+
+The worker is one Postgres session shared by every subscriber, and it holds a replication slot. A subscriber's statement therefore runs in a process with powers and state that its own backend lacks.
+
+### Role changes
+
+Undo a role change in the reverse order of making it: restore the user and security context set for a rerun before setting the session user back.
+
+- **Taught by:** the worker set the session user back while `SECURITY_LOCAL_USERID_CHANGE` was still in force, and assertion builds ended the worker after every rerun (f15867f).
+- **Check:**
+  - Each `SetUserIdAndSecContext` is restored before any `SetSessionAuthorization`.
+  - Run an assertion build.
+
+### The worker's replication slot
+
+Some Postgres functions assert that the process holds no replication slot, or take one. User SQL must not reach them in the worker by any path: a plan's expressions, a PL/pgSQL expression, or an aggregate's support functions.
+
+- **Taught by:**
+  - `pg_replication_slot_advance` and the `pg_logical_slot_*` functions failed an assertion, and a role with REPLICATION could take the worker's slot (752ec01).
+  - An aggregate's final function could still reach them (180ec70).
+- **Check:** each new way for SQL to call a function in the worker goes through `kyber_plan_refused_call`'s walk, aggregates' support functions included.
+
+### WAL reads
+
+Read only WAL that is known to be flushed, or flush it first. The page reader `read_local_xlog_page` sleeps until someone else flushes the rest of a record.
+
+- **Taught by:** decoding entered a record whose open transaction belonged to the very client waiting on the worker, and slept for up to 15 s (7be9d0b).
+- **Check:** each new read up to a position says who flushed the WAL up to it.
+
+### Executor rewinds
+
+A rescan through `ExecReScan` works out again only what depends on a changed parameter. An InitPlan with no parameter of its own, a function in `FROM` and a `WITH` query all keep their last values.
+
+- **Taught by:** a family's runs returned the previous query's rows (9f9ff59).
+- **Check:** code that runs one executor state again for another query marks every InitPlan as stale, and leaves out plans with a function in `FROM` or a `WITH` query.
+
+### SQL signatures and the library
+
+A C function may read only the arguments its SQL declaration passes. So an install script is never edited in place: a changed signature is a new version with an upgrade script.
+
+- **Taught by:** the 0.1.0 script was changed in place, so the new library read `fcinfo` arguments past those an existing install passed. A review caught it before any release.
+- **Check:**
+  - A diff to `sql/kyber--*.sql` that changes a signature adds a version.
+  - `PG_NARGS()` guards any optional trailing argument.

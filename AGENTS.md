@@ -31,6 +31,7 @@ Kyber makes any Postgres query live: its result now, then again after every comm
 - `make -C extension installcheck PG_CONFIG=<pg_config>` against a running server with the extension installed.
 - Memory and files over a long life, on a throwaway preloaded server, each as long as you give it and each printing a slope per operation with its raw series in `--out`: `node --expose-gc kybersql/bench/leak-soak.ts --url <url> --minutes 3` (the driver's heap, 3 minutes a scenario); `node kybersql/bench/leak-server.ts --url <url> --log <its log> --minutes 6` (ordinary backends, the delivery area, the disk); `nub extension/test/hunt/leak.ts --url <url> --log <its log> --workloads mixed --mixed-minutes 60` (the worker, on `shared_buffers = 16MB` and `max_prepared_transactions` above 0). Run them on any change that could keep what it allocates; a run that finds growth exits nonzero, and says whether it is a linear leak or the end of a warm-up. Each costs real time, so none is in `nub run test`.
 - `extension/test/hunt/hunt.sh <version> <work directory> <port>`, the crash hunt, for a change to `extension/src` that could crash a server: assertions, sanitizers, Postgres's regression suite as a corpus, hostile inputs and a seeded fuzzer ([its README](extension/test/hunt/README.md)).
+- A review of a change to `extension/src`, by a person or an agent, goes through [extension/REVIEW.md](extension/REVIEW.md): one rule for each Postgres contract a past bug broke, with that bug, its fix and how to check new code against it.
 
 ## Rules
 
