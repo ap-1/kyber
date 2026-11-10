@@ -3916,6 +3916,11 @@ plan_bytes(SPIPlanPtr plan)
  */
 static Snapshot batch_snapshot = NULL;
 
+/*
+ * The cache invalidations counted when the batch's snapshot was taken. TRUNCATE and a table rewrite are not MVCC-safe: once one commits, a scan under an older snapshot reads the table's new storage, as if the rows had always been so. A probe works a change out against the rows held, so it must read nothing such a commit left since the snapshot; one that took in an invalidation since gives way to a run, whose result is what Postgres returns.
+ */
+static uint64 batch_invalidations = 0;
+
 static void
 batch_begin(MemoryContext batch)
 {
@@ -3924,6 +3929,7 @@ batch_begin(MemoryContext batch)
 	SPI_connect();
 	batch_snapshot = GetTransactionSnapshot();
 	PushActiveSnapshot(batch_snapshot);
+	batch_invalidations = invalidations;
 	MemoryContextSwitchTo(batch);
 }
 
@@ -7131,7 +7137,13 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 		arm_rerun_limits(q);
 		/* What a capture sets is what every plan of a run is made under, this one's and the generic plan's among them. */
 		kyber_capture_begin();
+#ifdef KYBER_FAULTS
+		if (kyber_probe_pause > 0)
+			pg_usleep(kyber_probe_pause * 1000L);
+#endif
 		AcceptInvalidationMessages();
+		if (invalidations != batch_invalidations)
+			elog(ERROR, "kyber: the catalog changed since the batch's snapshot, perhaps by a TRUNCATE it does not show");
 		if (k->verified != invalidations)
 			verify_kept_types(q, cxt, invalidations);
 		prepare_kept_plan(q);
