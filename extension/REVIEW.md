@@ -65,6 +65,16 @@ Mark a structure ready only after every call that fills it has returned. Some of
   - Each flag or count that says ready, registered or held is set after the last call that can raise.
   - Before calling through a function pointer, show that it cannot still be NULL.
 
+### What a catch block reads
+
+A catch block runs after work that stopped partway, on a path tests seldom reach. Read what it walks through the same checks the work used: a list gathered before the work can hold members that the work, or an earlier turn, took apart.
+
+- **Taught by:** a probe's catch read `m->delta->outcome` for each query of its batch. One of them had run earlier in the batch and left the delta path, which frees its delta state, and the worker crashed with SIGSEGV (b006bde).
+- **Check:**
+  - For each list a `PG_CATCH` walks, name what can have freed or detached its members since the list was made, and read each member through the check the `PG_TRY` uses (`delta_usable`, not a bare `m->delta`).
+  - After `RollbackAndReleaseCurrentSubTransaction`, the transaction's memory is current, not what was current before the subtransaction began. Switch back before keeping anything.
+  - A new error path that a test cannot reach without help gets a fault-build setting that plants the error (`kyber.probe_faults`, `kyber.delta_faults`), and a test.
+
 ### Spinlocks and shared references
 
 Under a spinlock, run nothing that can allocate, raise or check for interrupts. Hold interrupts off while a process holds a reference to shared memory that only it can release.
@@ -112,7 +122,7 @@ A relcache or syscache callback fires for every message the process takes in, ot
 
 A guard that compares invalidation counts must record its count when the snapshot it protects is taken. It compares after the last `AcceptInvalidationMessages` before the read.
 
-- **Taught by:** a TRUNCATE or table rewrite that committed after a batch's snapshot and before its probe read the catalog. Its invalidation was taken in by `AcceptInvalidationMessages` before the guard recorded its count, so the probe read the new, empty storage under the old snapshot (fix in progress on branch `probe-stale`).
+- **Taught by:** a TRUNCATE or table rewrite that committed after a batch's snapshot and before its probe read the catalog. Its invalidation was taken in by `AcceptInvalidationMessages` before the guard recorded its count, so the probe read the new, empty storage under the old snapshot (0e8bb78).
 - **Check:**
   - The count is read where the snapshot is taken, with nothing in between that can take in messages: `StartTransactionCommand`, a lock or a catalog read.
   - The comparison comes after the last accept before the read.
