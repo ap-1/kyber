@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The worker with every catalog cache discarded at every chance (debug_discard_caches = 1, which only a build with assertions has): a pointer kept across an invalidation is read after it is freed, and a plan or tuple descriptor kept too long is seen at once. The setting is the worker's alone, through its role, so that clients stay fast; it slows the worker some fifty times, so the fuzzer runs few rounds.
+# The worker with every catalog cache discarded at every chance (debug_discard_caches = 1, which only a build with assertions has): a pointer kept across an invalidation is read after it is freed, and a plan or tuple descriptor kept too long is seen at once. The setting is the server's: the worker takes none from its own role, whose login settings it undoes, and runs each query under its subscriber's role's, so a role's setting would discard nothing in it. It slows every process some fifty times, so the fuzzer runs few rounds.
 #
 #   extension/test/hunt/discard.sh <bin directory of a build with assertions> <free port> <results directory> [seeds, 6]
 set -uo pipefail
@@ -13,7 +13,7 @@ KYBER_PRELOAD=1 "$root/scripts/cluster.sh" start "$bin" "$port" > /dev/null 2>&1
 psql_() { "$bin/psql" -h /tmp -p "$port" -U postgres -d postgres -X -q "$@"; }
 log="/tmp/kyber-cluster-$port.log"
 # A second superuser for the clients and the writes; the worker logs in as the first.
-psql_ -c "create role fz_admin superuser login" -c "create extension kyber" -c "alter system set fsync = off" -c "alter system set kyber.rerun_timeout = 0" -c "alter system set kyber.rerun_max_share = 100" -c "alter system set kyber.delta_check_seconds = 1" -c "alter role postgres set debug_discard_caches = 1" -c "select pg_reload_conf()" > /dev/null
+psql_ -c "create role fz_admin superuser login" -c "create extension kyber" -c "alter system set fsync = off" -c "alter system set kyber.rerun_timeout = 0" -c "alter system set kyber.rerun_max_share = 100" -c "alter system set kyber.delta_check_seconds = 1" -c "alter system set debug_discard_caches = 1" -c "select pg_reload_conf()" > /dev/null
 url="postgres://fz_admin@127.0.0.1:$port/postgres"
 fail=0
 for flags in "--ddl" "--chaos"; do
