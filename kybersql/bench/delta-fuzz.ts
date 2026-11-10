@@ -32,8 +32,14 @@ for (let i = 0; i < 8; i++) rnd(2);
 const maybe = (p: number) => rnd(1000) < p * 1000;
 const db = await freshDb(`kyber_fuzz_${seed}`);
 await db.query("create type mood as enum ('sad', 'ok', 'happy')");
-await db.query("create collation sv (provider = icu, locale = 'sv-SE')");
-await db.query("create collation ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)");
+// A server built without ICU, as the sanitized builds of the hunt are, refuses ICU's collations: then sv is the C library's, and ci a copy of "C", so a key that compares unequal bytes equal is not fuzzed there, and the run says so.
+const icu = await db.query("create collation sv (provider = icu, locale = 'sv-SE')").then(() => true, (e: Error) => { if (!/ICU is not supported/.test(e.message)) throw e; return false; });
+if (icu) await db.query("create collation ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)");
+else {
+  console.log("no ICU in this build: sv is the C library's sv_SE, ci is \"C\"");
+  await db.query("create collation sv (provider = libc, locale = 'sv_SE.UTF-8')").catch(() => db.query('create collation sv from "C"'));
+  await db.query('create collation ci from "C"');
+}
 await db.query("create domain posint as int check (value > 0)");
 const keyKinds = [
   { def: "k int primary key", keys: ["k"], val: (i: number) => `${i}`, order: ["k"] },

@@ -17,6 +17,11 @@ mkdir -p "$work"
 work="$(cd "$work" && pwd)"
 results="${4:-$work/results-$version}"
 mkdir -p "$results"
+# A hunt writes constantly: under ~/Documents, macOS's file-change monitoring follows every write and the whole machine slows. Cluster data, results, tablespaces and regression output all belong outside it.
+case "$work/" in "$HOME/Documents/"*) echo "the work directory is under ~/Documents: use one under /tmp" >&2; exit 2 ;; esac
+case "$results/" in "$HOME/Documents/"*) echo "the results directory is under ~/Documents: use one under /tmp" >&2; exit 2 ;; esac
+mkdir -p "$work/tmp"
+export TMPDIR="$work/tmp"
 export KYBER_HUNT_SANITIZER_LOG="/tmp/kyber-hunt-$port"
 . "$here/env.sh"
 export LANG=en_US.UTF-8
@@ -24,10 +29,16 @@ rm -f "$KYBER_HUNT_SANITIZER_LOG".*
 bin="$("$here/build-postgres.sh" "$version" "$work")" || { echo "the server did not build: see $work/build-$version"; exit 2; }
 fail=0
 step() { printf '%s %s\n' "$(date +%H:%M:%S)" "$1" | tee -a "$results/summary.txt"; }
+# HUNT_MAX_LOAD holds the next part back while the machine's one-minute load is above it.
+hold() {
+  [ -n "${HUNT_MAX_LOAD:-}" ] || return 0
+  while [ "$(uptime | sed -E 's/.*load averages?: *([0-9]+).*/\1/')" -gt "$HUNT_MAX_LOAD" ]; do /bin/sleep 30; done
+}
 check() { # name, then the command: its output goes to <name>.log
   local name="$1"; shift
   # HUNT_ONLY names the parts to run, as a regular expression, for a part to run again.
   if [ -n "${HUNT_ONLY:-}" ] && ! [[ "$name" =~ $HUNT_ONLY ]]; then return; fi
+  hold
   step "$name"
   if "$@" > "$results/$name.log" 2>&1; then echo "  pass" | tee -a "$results/summary.txt"; else echo "  FAIL, see $results/$name.log" | tee -a "$results/summary.txt"; fail=1; fi
 }
@@ -47,6 +58,7 @@ url="postgres://postgres@127.0.0.1:$port/postgres"
 
 check regress make -C "$work/ext-$version" installcheck PG_CONFIG="$bin/pg_config" PGPORT="$port" PGHOST=/tmp PGUSER=postgres
 if [ -z "${HUNT_ONLY:-}" ] || [[ driver =~ $HUNT_ONLY ]]; then
+  hold
   step "driver suite, with the oracle"
   if (cd "$root/kybersql" && KYBER_TEST_PG="$url" KYBER_ORACLE=3 nub_ run test) > "$results/driver.log" 2>&1; then echo "  pass" | tee -a "$results/summary.txt"; else echo "  FAIL, see $results/driver.log" | tee -a "$results/summary.txt"; fail=1; fi
 fi
@@ -107,6 +119,8 @@ console.log(JSON.stringify({ assertions: s.traps.length, abnormal: s.signals.fil
 process.exit(s.traps.length + s.sanitizer.length + s.probation.length ? 1 : 0);
 SCAN
 nub_ "$results/scan.ts" | tee -a "$results/summary.txt" || fail=1
+# The server's log goes with the results: the next run on this port starts a new one.
+cp "$log" "$results/server.log" 2>/dev/null
 "$root/scripts/cluster.sh" stop "$port" > /dev/null 2>&1
 step "done: $([ "$fail" = 0 ] && echo no findings || echo FINDINGS)"
 exit "$fail"
