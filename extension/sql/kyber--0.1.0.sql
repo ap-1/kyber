@@ -8,6 +8,8 @@
 -- live query; a role that loses it loses the live queries it started. pg_dump keeps the grants;
 -- DROP EXTENSION and CREATE EXTENSION start them over, and so would an update script that drops
 -- one of these functions: replace them in place (CREATE OR REPLACE), which keeps their grants.
+-- kyber.rerun_timeout and kyber.rerun_max_share, set for a role by a superuser, bound what its
+-- live queries cost others.
 GRANT USAGE ON SCHEMA kyber TO PUBLIC;
 
 CREATE FUNCTION kyber.version() RETURNS text
