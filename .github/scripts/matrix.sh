@@ -160,6 +160,8 @@ tests() { # <name> <node --test options and files>
       echo "::warning title=Flaky on Postgres $major::${t:0:200} failed, then passed when it ran again alone"
       echo "| flaky | ${t:0:200} |  |" >> "$summary"
     done <<< "$failed_tests"
+    # The job keeps its logs, the server's among them, as a failed one does: what failed once is read from them.
+    echo "KYBER_FLAKY=1" >> "${GITHUB_ENV:-/dev/null}"
   else
     sed -n '/^✖ failing tests/,$p' "$logs/$name-again.log" | grep -E '^✖ ' | cut -c1-200 | head -20
     echo "$name: the tests failed, and again when their files ran alone" >> "$logs/$name.verdict"
