@@ -182,10 +182,12 @@ export function randomFrom(seed: number): (n: number) => number {
  * Starts a database's worker from many clients at once, arriving a few milliseconds apart on connections of
  * their own, some of them cancelled by a statement timeout of a millisecond or a few while they wait for the
  * worker they launched, round after round, and says the most workers that database had at once. One is
- * right: two would share its request queue.
+ * right: two would share its request queue. Throws if the server restarted meanwhile.
  */
 export async function raceWorkerStart(admin: Postgres, dbUrl: string, db: string, rounds: number): Promise<number> {
   const workers = async () => (await admin.query<{ n: number }>("select count(*)::int4 as n from pg_stat_activity where backend_type = 'kyber worker' and datname = $1", [db]))[0]!.n;
+  const started = async () => (await admin.query<{ t: string }>("select pg_postmaster_start_time()::text as t"))[0]!.t;
+  const before = await started();
   let most = 0;
   let channel = 7_700_000_000 + Math.floor(Math.random() * 1_000_000) * 100;
   for (let round = 0; round < rounds && most < 2; round++) {
@@ -211,5 +213,7 @@ export async function raceWorkerStart(admin: Postgres, dbUrl: string, db: string
       await sleep(50);
     }
   }
+  // A worker that leaves must leave cleanly: on a build with assertions, one that left holding what it could not release took the server down with it.
+  if ((await started()) !== before) throw new Error("the server restarted while workers raced to start");
   return most;
 }
