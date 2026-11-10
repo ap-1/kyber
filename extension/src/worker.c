@@ -8926,8 +8926,10 @@ kyber_worker_main(Datum arg)
 		elog(ERROR, "kyber: no slot for this database's worker");
 	/* Before the connection, which can refuse this worker (a database that takes none): the slot must not stay marked as starting, or no worker starts for it again. */
 	before_shmem_exit(worker_exit, PointerGetDatum(my_db));
+	remember_server_settings();
+	BackgroundWorkerInitializeConnectionByOid(dboid, InvalidOid, 0);
 	/*
-	 * One worker to a database, claimed before anything of the database's is touched. A client cancelled while it waits for the worker it launched to start (a statement timeout, or on a standby a recovery conflict) stops that worker and lets the next client launch another, and the first can come up before the stop reaches it. Two would share the request queue, and clients would hold the second's epoch while the first took their requests: when either ended, those subscriptions were gone with no epoch change to say so. So the second leaves at once.
+	 * One worker to a database, claimed once connected, as a process that holds locks can leave (releasing locks asserts a backend id), and before anything of the database's in kyber's shared memory is touched. A client cancelled while it waits for the worker it launched to start (a statement timeout, or on a standby a recovery conflict) stops that worker and lets the next client launch another, and the first can come up before the stop reaches it. Two would share the request queue, and clients would hold the second's epoch while the first took their requests: when either ended, those subscriptions were gone with no epoch change to say so. So the second leaves at once.
 	 */
 	{
 		pid_t		other;
@@ -8944,8 +8946,6 @@ kyber_worker_main(Datum arg)
 			proc_exit(0);
 		}
 	}
-	remember_server_settings();
-	BackgroundWorkerInitializeConnectionByOid(dboid, InvalidOid, 0);
 	before_shmem_exit(note_session_ended, (Datum) 0);
 	forget_login_settings();
 	RegisterTimeout(USER_TIMEOUT, rerun_overran);
