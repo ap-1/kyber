@@ -8,7 +8,7 @@
 # Expects Postgres under /usr/lib/postgresql/<major>/bin (install-postgres.sh) and kybersql/node_modules. For a throwaway machine: it installs into that Postgres with sudo and leaves its cluster behind. It runs every stage it can and exits nonzero if any failed; a failed build ends it, since nothing after one would test this code.
 set -uo pipefail
 major="${1:?a Postgres major version}"
-part="${2:?shared or own}"
+part="${2:?shared, own or build}"
 rounds="${3:-3}"
 cd "$(dirname "$0")/../.." || exit 2
 root="$PWD"
@@ -42,18 +42,22 @@ give_up() { # When there is nothing more this code can be tested with.
   exit 1
 }
 
+# The warnings every build is held to, beyond the -Wall and -O2 Postgres builds with (gcc's analysis of what is used uninitialized needs the optimizer): -Wextra, but for what Postgres's own headers raise under it, and -Wclobbered, which flags every local live across a PG_TRY, set before it or never read after an error, as Postgres's own build does not ask it to.
+warnings="-Werror -Wextra -Wno-unused-parameter -Wno-sign-compare -Wno-missing-field-initializers -Wno-cast-function-type -Wno-clobbered"
+
 # Builds and installs the extension. A failed build leaves no library installed, so that nothing tests an old one, and the library installed has to be this build's.
 build() { # <extra compiler flags>
   local lib output="$logs/build.log"
   lib="$("$bin/pg_config" --pkglibdir)"
   sudo rm -f "$lib/kyber.so"
   make -C extension clean PG_CONFIG="$bin/pg_config" with_llvm=no > /dev/null 2>&1
-  if ! make -k -C extension -j"$(nproc)" PG_CONFIG="$bin/pg_config" with_llvm=no COPT="-Werror $1" > "$output" 2>&1; then
+  echo "$("$bin/pg_config" --cc) $("$bin/pg_config" --cflags) $warnings $1"
+  if ! make -k -C extension -j"$(nproc)" PG_CONFIG="$bin/pg_config" with_llvm=no COPT="$warnings $1" > "$output" 2>&1; then
     grep -E "(warning|error):" "$output" | head -40
     tail -5 "$output"
     return 1
   fi
-  sudo make -C extension install PG_CONFIG="$bin/pg_config" with_llvm=no COPT="-Werror $1" > /dev/null 2>&1 || { echo "the install failed"; return 1; }
+  sudo make -C extension install PG_CONFIG="$bin/pg_config" with_llvm=no COPT="$warnings $1" > /dev/null 2>&1 || { echo "the install failed"; return 1; }
   cmp -s extension/kyber.so "$lib/kyber.so" || { echo "the library installed is not this build's"; return 1; }
 }
 
@@ -115,17 +119,26 @@ tests() { # <name> <node --test options and files>
   if [ -n "$bad" ]; then echo "$name: a test skipped for no good reason" > "$logs/$name.verdict"; return; fi
   [ "$status" = 0 ] && return
   failed_files="$(sed -n '/^✖ failing tests/,$p' "$logs/$name.log" | grep -oE '^test at test/[a-z-]+\.test\.ts' | sed 's/^test at //' | sort -u)"
-  failed_tests="$(sed -n '/^✖ failing tests/,$p' "$logs/$name.log" | grep -E '^✖ [^f]' | sed -E 's/^✖ //; s/ \([0-9.]+ms\)$//' | cut -c1-150)"
+  failed_tests="$(sed -n '/^✖ failing tests/,$p' "$logs/$name.log" | grep -E '^✖ ' | grep -v '^✖ failing tests:' | sed -E 's/^✖ //; s/ \([0-9.]+ms\)$//')"
   if [ -z "$failed_files" ]; then echo "$name: the tests failed" > "$logs/$name.verdict"; return; fi
-  echo "--- running again, alone: $(echo $failed_files)"
+  # Only the tests that failed run again: another test of a file that races a timer could fail in their place. A file that failed as a whole, which a crash of its process does, runs whole.
+  local again=()
+  if echo "$failed_tests" | grep -qE '^test/[a-z-]+\.test\.ts$'; then
+    again=("${options[@]}")
+  else
+    while read -r t; do
+      [ -n "$t" ] && again+=("--test-name-pattern=$(printf '%s' "$t" | sed -E 's/[][\\.^$*+?(){}|/]/\\&/g')")
+    done <<< "$failed_tests"
+  fi
+  echo "--- running again, alone: $(echo "$failed_tests" | head -5 | cut -c1-120 | paste -sd ';' -)"
   # shellcheck disable=SC2086
-  if run_tests "$logs/$name-again.log" "${options[@]}" $failed_files; then
+  if run_tests "$logs/$name-again.log" "${again[@]}" $failed_files && grep -qE '^ℹ pass [1-9]' "$logs/$name-again.log"; then
     grep -E '^ℹ (tests|pass|fail) ' "$logs/$name-again.log" | tr '\n' ' '
     echo
     while read -r t; do
       [ -n "$t" ] || continue
-      echo "::warning title=Flaky on Postgres $major::$t failed, then passed when its file ran again alone"
-      echo "| flaky | $t |  |" >> "$summary"
+      echo "::warning title=Flaky on Postgres $major::${t:0:200} failed, then passed when it ran again alone"
+      echo "| flaky | ${t:0:200} |  |" >> "$summary"
     done <<< "$failed_tests"
   else
     sed -n '/^✖ failing tests/,$p' "$logs/$name-again.log" | grep -E '^✖ ' | cut -c1-200 | head -20
@@ -135,6 +148,13 @@ tests() { # <name> <node --test options and files>
 
 begin "Build with warnings as errors"
 if build ""; then finish build ""; else finish build "the extension does not build cleanly"; give_up; fi
+
+# `build` is the compiler alone, for a quick look at a change's warnings.
+if [ "$part" = build ]; then
+  [ "${#failures[@]}" = 0 ] || give_up
+  echo "=== Postgres $major built cleanly"
+  exit 0
+fi
 
 begin "Start a cluster"
 if restart; then finish start ""; else cat "$log" | tail -20; finish start "the server did not start"; give_up; fi
