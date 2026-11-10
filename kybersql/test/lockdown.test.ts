@@ -289,6 +289,20 @@ describe("what one role's live queries may cost the others", { skip }, () => {
     }
   });
 
+  test("nor by setting it in its session before kyber's library is loaded there, where it is still a placeholder", async () => {
+    await admin.query(`alter role ${GATE} in database ${db} set kyber.rerun_timeout = '300ms'`);
+    const one = new Postgres(at(GATE), { max: 1 });
+    try {
+      // Preloaded, the setting is defined and this fails at once; not, it sets a placeholder, which the library's load refuses.
+      await one.query("set kyber.rerun_timeout = 0").catch(() => {});
+      // As a role with no limit of its own, so that only the subscribing session's holds it.
+      await assert.rejects(one.as({ role: PERSON }).watch(slow(1)), timedOut(300));
+    } finally {
+      await one.end();
+      await admin.query(`alter role ${GATE} in database ${db} reset kyber.rerun_timeout`);
+    }
+  });
+
   test("kyber.rerun_max_share set for a role holds its query back longer than another's", { timeout: 120_000 }, async () => {
     await admin.query(`alter role ${GATE} in database ${db} set kyber.rerun_max_share = 1`);
     try {
