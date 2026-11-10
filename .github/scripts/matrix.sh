@@ -3,6 +3,8 @@
 #
 #   .github/scripts/matrix.sh <major> <part> [oracle rounds]
 #
+# KYBER_CI_BIN names another Postgres to test, an assertion build (build-postgres.sh). KYBER_CI_PRELOAD=0 starts the shared server without kyber in shared_preload_libraries, as a server set up with CREATE EXTENSION alone runs: a tree that has no such mode says so and runs nothing. The tests that start servers of their own preload them whichever it is.
+#
 # <part> is `shared`, the tests that use the one server, after pg_regress; or `own`, the tests that start servers of their own, then the streaming pass and the faults build's tests. Each takes about six minutes, and run on one machine they slow each other down: a delta test's choice of a probe or a run follows what each costs, so they run on two machines.
 #
 # Expects Postgres under /usr/lib/postgresql/<major>/bin (install-postgres.sh) and kybersql/node_modules. For a throwaway machine: it installs into that Postgres with sudo and leaves its cluster behind. It runs every stage it can and exits nonzero if any failed; a failed build ends it, since nothing after one would test this code.
@@ -12,7 +14,8 @@ part="${2:?shared, own or build}"
 rounds="${3:-3}"
 cd "$(dirname "$0")/../.." || exit 2
 root="$PWD"
-bin="/usr/lib/postgresql/$major/bin"
+bin="${KYBER_CI_BIN:-/usr/lib/postgresql/$major/bin}"
+preload="${KYBER_CI_PRELOAD:-1}"
 # Below Linux's ephemeral range (32768 on), which a client's own end of a connection can take: a server binding a port there can find it in use. The tests' own servers take this port + 40 and on.
 port=$((15300 + major))
 url="postgres://postgres@127.0.0.1:$port/postgres"
@@ -21,7 +24,7 @@ logs="${RUNNER_TEMP:-/tmp}/kyber-matrix"
 mkdir -p "$logs"
 failures=()
 summary="${GITHUB_STEP_SUMMARY:-/dev/null}"
-echo "| Postgres $major, $part | Result | Seconds |" >> "$summary"
+echo "| Postgres $major, $part$([ "$preload" = 1 ] || echo ", not preloaded")$([ -n "${KYBER_CI_BIN:-}" ] && echo ", assertions") | Result | Seconds |" >> "$summary"
 echo "| --- | --- | --- |" >> "$summary"
 
 stage_began=0
@@ -45,6 +48,20 @@ give_up() { # When there is nothing more this code can be tested with.
 
 # The warnings every build is held to, beyond the -Wall and -O2 Postgres builds with (gcc's analysis of what is used uninitialized needs the optimizer): -Wextra, but for what Postgres's own headers raise under it, and -Wclobbered, which flags every local live across a PG_TRY, set before it or never read after an error, as Postgres's own build does not ask it to.
 warnings="-Werror -Wextra -Wno-unused-parameter -Wno-sign-compare -Wno-missing-field-initializers -Wno-cast-function-type -Wno-clobbered"
+
+# The same code through clang, which warns of other things over time: compiled only, with Postgres's warnings and -Wextra, but for the gnu_printf the headers name for gcc.
+clang_check() {
+  local output="$logs/clang.log"
+  make -C extension clean PG_CONFIG="$bin/pg_config" with_llvm=no > /dev/null 2>&1
+  if ! make -k -C extension -j"$(nproc)" PG_CONFIG="$bin/pg_config" with_llvm=no CC=clang \
+    CFLAGS="-O2 -g -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare -Wno-missing-field-initializers -Wmissing-prototypes -Wpointer-arith -Wdeclaration-after-statement -Werror=vla -Wendif-labels -Wmissing-format-attribute -Wformat-security -Wno-unused-command-line-argument -Wno-compound-token-split-by-macro -Wno-cast-function-type-strict -Wno-ignored-attributes -fno-strict-aliasing -fwrapv -Werror" \
+    > "$output" 2>&1; then
+    grep -E "(warning|error):" "$output" | head -40
+    tail -5 "$output"
+    return 1
+  fi
+  make -C extension clean PG_CONFIG="$bin/pg_config" with_llvm=no > /dev/null 2>&1
+}
 
 # Builds and installs the extension. A failed build leaves no library installed, so that nothing tests an old one, and the library installed has to be this build's.
 build() { # <extra compiler flags>
@@ -78,7 +95,7 @@ restart() {
   if [ -d "/tmp/kyber-cluster-$port" ]; then
     LANG=C.UTF-8 "$bin/pg_ctl" -D "/tmp/kyber-cluster-$port" -o "-p $port -k /tmp" -l "$log" -w restart > /dev/null
   else
-    KYBER_PRELOAD=1 scripts/cluster.sh start "$bin" "$port" > /dev/null
+    if [ "$preload" = 1 ]; then KYBER_PRELOAD=1 scripts/cluster.sh start "$bin" "$port" > /dev/null; else scripts/cluster.sh start "$bin" "$port" > /dev/null; fi
   fi
   row="$("$bin/psql" -h /tmp -p "$port" -U postgres -d postgres -AtXc "select extract(epoch from pg_postmaster_start_time())::bigint, current_setting('data_directory')" 2> /dev/null)"
   [ -n "$row" ] && [ "${row%%|*}" -ge "$stamp" ] && [ "${row#*|}" = "/tmp/kyber-cluster-$port" ]
@@ -147,10 +164,21 @@ tests() { # <name> <node --test options and files>
   fi
 }
 
+if [ "$preload" != 1 ] && ! grep -q 'preloaded' kybersql/test/helpers.ts; then
+  echo "=== this tree has no mode without the preload: nothing to run"
+  echo "| no mode without the preload in this tree | skipped |  |" >> "$summary"
+  exit 0
+fi
+
 begin "Build with warnings as errors"
 if build ""; then finish build ""; else finish build "the extension does not build cleanly"; give_up; fi
 
-# `build` is the compiler alone, for a quick look at a change's warnings.
+if [ "$part" = build ] || { [ "$part" = shared ] && [ "$preload" = 1 ] && [ -z "${KYBER_CI_BIN:-}" ]; }; then
+  begin "Compile with clang too"
+  if clang_check; then finish clang ""; else finish clang "clang -Wall -Wextra -Werror fails"; fi
+  build "" > /dev/null || { echo "the gcc build again failed"; give_up; }
+fi
+# `build` is the compilers alone, for a quick look at a change's warnings.
 if [ "$part" = build ]; then
   [ "${#failures[@]}" = 0 ] || give_up
   echo "=== Postgres $major built cleanly"
@@ -182,13 +210,6 @@ done
 begin "The driver's tests: $part ($rounds rounds of the oracle)"
 tests "$part" "${files[@]}"
 finish suite "$(cat "$logs/$part.verdict")"
-crashes="$(grep 'terminated by signal' "$log" | grep -v 'signal 9' | sed -E 's/^.* (background worker|server process)/\1/' | sort | uniq -c | head -5)"
-if [ -n "$crashes" ]; then
-  stage_began=$SECONDS
-  echo "$crashes"
-  backtraces
-  finish crashes "a process of the shared server died of a signal: $(echo "$crashes" | head -1 | cut -c1-160)"
-fi
 
 if [ "$part" = own ] && [ "$major" -ge 16 ]; then
   begin "The slot tests, every transaction streamed as it is written"
@@ -208,6 +229,15 @@ elif build "-DKYBER_FAULTS" && restart; then
   finish faults "$(cat "$logs/faults.verdict")"
 else
   finish faults "the build with faults planted does not build or start"
+fi
+
+# A process that died of a signal (but SIGKILL, which tests send), or an assertion that failed (an assertion build's TRAP, which ends its process with SIGABRT).
+crashes="$( { grep 'TRAP:' "$log"; grep 'terminated by signal' "$log" | grep -v 'signal 9'; } | sed -E 's/^.* (background worker|server process|client backend|TRAP:)/\1/' | sort | uniq -c | head -5)"
+if [ -n "$crashes" ]; then
+  stage_began=$SECONDS
+  echo "$crashes"
+  backtraces
+  finish crashes "a process of the shared server died of a signal, or an assertion failed: $(echo "$crashes" | head -1 | cut -c1-160)"
 fi
 
 if [ "${#failures[@]}" -gt 0 ]; then

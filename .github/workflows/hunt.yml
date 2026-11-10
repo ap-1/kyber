@@ -13,6 +13,15 @@ on:
       fuzz_seeds:
         description: "Seeds of each fuzzer"
         default: "8"
+      no_preload:
+        description: "Run on a server that does not preload kyber: CREATE EXTENSION alone (a tree with that mode)"
+        type: boolean
+        default: false
+      arch:
+        description: "Which runners: x64, arm64, or both"
+        type: choice
+        options: [x64, arm64, both]
+        default: x64
 
 permissions:
   contents: read
@@ -23,11 +32,18 @@ jobs:
     timeout-minutes: 2
     outputs:
       versions: ${{ steps.plan.outputs.versions }}
+      runners: ${{ steps.plan.outputs.runners }}
     steps:
       - id: plan
         env:
           WANTED: ${{ inputs.postgres }}
+          ARCH: ${{ inputs.arch }}
         run: |
+          case "$ARCH" in
+            x64) echo 'runners=["ubuntu-24.04"]' >> "$GITHUB_OUTPUT" ;;
+            arm64) echo 'runners=["ubuntu-24.04-arm"]' >> "$GITHUB_OUTPUT" ;;
+            *) echo 'runners=["ubuntu-24.04","ubuntu-24.04-arm"]' >> "$GITHUB_OUTPUT" ;;
+          esac
           # Every release line and its newest release: the tarball's checksum is checked by build-postgres.sh.
           all='14:14.24 15:15.19 16:16.15 17:17.11 18:18.6 19:19rc1'
           [ "$WANTED" = all ] && WANTED=14,15,16,17,18,19
@@ -40,13 +56,14 @@ jobs:
 
   hunt:
     needs: plan
-    name: Postgres ${{ matrix.version }}, sanitized
-    runs-on: ubuntu-latest
+    name: Postgres ${{ matrix.version }}, sanitized, ${{ matrix.runner == 'ubuntu-24.04-arm' && 'arm64' || 'x64' }}${{ inputs.no_preload && ', not preloaded' || '' }}
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 350
     strategy:
       fail-fast: false
       matrix:
         version: ${{ fromJSON(needs.plan.outputs.versions) }}
+        runner: ${{ fromJSON(needs.plan.outputs.runners) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -65,7 +82,7 @@ jobs:
           echo "KYBER_HUNT_CONFIGURE=--with-icu --with-libxml" >> "$GITHUB_ENV"
       - name: Find the sanitized Postgres's cache key
         id: key
-        run: echo "key=hunt-pg-${{ matrix.version }}-$(lsb_release -cs)-$(clang --version | head -1 | tr -cd '0-9.' | cut -c1-8)-$(echo "$KYBER_HUNT_CONFIGURE" | sha1sum | cut -c1-8)-${{ hashFiles('extension/test/hunt/build-postgres.sh', 'extension/test/hunt/valgrind/**') }}" >> "$GITHUB_OUTPUT"
+        run: echo "key=hunt-pg-${{ matrix.version }}-${{ runner.arch }}-$(lsb_release -cs)-$(clang --version | head -1 | tr -cd '0-9.' | cut -c1-8)-$(echo "$KYBER_HUNT_CONFIGURE" | sha1sum | cut -c1-8)-${{ hashFiles('extension/test/hunt/build-postgres.sh', 'extension/test/hunt/valgrind/**') }}" >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: cache
         with:
@@ -88,6 +105,7 @@ jobs:
         env:
           HUNT_ONLY: ${{ inputs.parts }}
           HUNT_FUZZ_SEEDS: ${{ inputs.fuzz_seeds }}
+          HUNT_NO_PRELOAD: ${{ inputs.no_preload && '1' || '' }}
         run: .github/scripts/hunt.sh ${{ matrix.version }} "$RUNNER_TEMP/hunt" "$RUNNER_TEMP/results"
       - name: Say what ran
         if: always()
@@ -96,7 +114,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: hunt-${{ matrix.version }}
+          name: hunt-${{ matrix.version }}-${{ runner.arch }}${{ inputs.no_preload && '-no-preload' || '' }}
           retention-days: 14
           path: |
             ${{ runner.temp }}/results/

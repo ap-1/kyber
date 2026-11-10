@@ -1,0 +1,56 @@
+name: discard
+
+# Manual only: the worker with every catalog cache discarded at every chance, on Postgres 18 built with assertions. It runs for hours: `gh workflow run discard.yml -R colinhacks/kyber --ref <branch>`.
+on:
+  workflow_dispatch:
+    inputs:
+      postgres:
+        description: "The Postgres release to build with assertions"
+        default: "18.6"
+      seeds:
+        description: "Seeds of each fuzzer in hunt's discard.sh"
+        default: "6"
+
+permissions:
+  contents: read
+
+jobs:
+  discard:
+    name: Postgres ${{ inputs.postgres }}, assertions, caches discarded
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: nubjs/setup-nub@c7b970ec04655a2f0a111cd436cc182a3b660e7a # v0.6.0
+        with:
+          nub-version: "0.10.0"
+          node-version: "24"
+      - run: nub install --frozen-lockfile
+        working-directory: kybersql
+      - name: Tools to build Postgres
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends bison flex pkg-config libicu-dev libxml2-dev > /dev/null
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: cache
+        with:
+          key: pg-cassert-${{ inputs.postgres }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/scripts/build-postgres.sh') }}
+          path: ${{ runner.temp }}/pg-cassert-${{ inputs.postgres }}
+      - name: Build Postgres ${{ inputs.postgres }} with assertions
+        run: echo "KYBER_CI_BIN=$(.github/scripts/build-postgres.sh ${{ inputs.postgres }} "$RUNNER_TEMP/pg-cassert-${{ inputs.postgres }}")" >> "$GITHUB_ENV"
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: steps.cache.outputs.cache-hit != 'true'
+        with:
+          key: pg-cassert-${{ inputs.postgres }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/scripts/build-postgres.sh') }}
+          path: ${{ runner.temp }}/pg-cassert-${{ inputs.postgres }}
+      - name: The worker discarding its caches
+        run: .github/scripts/discard.sh "$KYBER_CI_BIN" "$RUNNER_TEMP/results" ${{ inputs.seeds }}
+      - name: Keep the evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: discard-${{ inputs.postgres }}
+          retention-days: 14
+          path: ${{ runner.temp }}/results/
