@@ -740,12 +740,12 @@ instrument(PlanState *ps, void *context)
 			}
 		case T_BitmapHeapScanState:
 			{
-				CapRel	   *rel = note_rel(((ScanState *) ps)->ss_currentRelation, false);
 				List	   *sources = NIL;
+				CapRel	   *rel;
 
 				collect_bitmap_sources(outerPlanState(ps), &sources);
-				if (sources == NIL || steps_array_keys(sources))
-					coarsen(rel);
+				/* Coarse by what the plan is, so for every run of it: a family's later queries and a probe's later keys start from what note_rel keeps, and this scan records nothing for them. */
+				rel = note_rel(((ScanState *) ps)->ss_currentRelation, sources == NIL || steps_array_keys(sources));
 				if (!rel->coarse)
 					hook_node(ps, rel, sources, eh);
 				break;
