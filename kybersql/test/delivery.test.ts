@@ -34,7 +34,8 @@ describe("delivery in shared memory", { skip }, () => {
     const deadline = Date.now() + 60_000;
     for (;;) {
       const rows = await next(channel, after, 200, epoch);
-      if (rows.length > 0) return rows;
+      // A worker still making its slot says so in a row of its own, which is no body: the subscription's comes later.
+      if (rows.some((r) => r.sub !== "0" || JSON.parse(r.body).waiting === undefined)) return rows;
       if (Date.now() > deadline) throw new Error("no body within 60 s");
     }
   };

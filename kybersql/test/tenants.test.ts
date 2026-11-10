@@ -33,7 +33,8 @@ describe("tenants of one server", { skip, concurrency: false }, () => {
     const deadline = Date.now() + ms;
     for (;;) {
       const rows = await next(sql, channel, after, 100, epoch);
-      if (rows.length > 0) return rows;
+      // A worker still making its slot says so in a row of its own, which is no body: the subscription's comes later.
+      if (rows.some((r) => r.sub !== "0" || JSON.parse(r.body).waiting === undefined)) return rows;
       if (Date.now() > deadline) throw new Error(`no body within ${ms} ms`);
     }
   };
