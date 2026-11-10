@@ -237,7 +237,8 @@ typedef struct ByRel
 
 /*
  * A committed transaction, and the tables it wrote (nrels -1: more than RECENT_RELS). `newest` is
- * the newest xid of every commit recorded up to this one, so that the newest of the commits the ring
+ * the newest xid of every commit recorded up to this one, so that a scan back from the newest commit
+ * stops where every older one precedes a snapshot's xmax, and the newest of the commits the ring
  * has let go of is the `newest` of the last it let go of. Both are in 64
  * bits: a database no commit writes keeps its last commits here for longer than 32 can compare.
  */
@@ -1174,14 +1175,15 @@ recent_reaches(DSub *sub, Recent *r)
  * Reports, for a read set just registered, every recent commit its snapshot does not show that
  * wrote a relation it depends on: one line per commit, as a hit of that commit.
  *
- * The ring is in commit order. A commit the snapshot shows had ended when the snapshot was taken, and so had every commit before it, which the snapshot shows too but those still in progress for it: committed and not yet visible, held back by a synchronous standby. So the scan goes newest first only as far as the first commit the snapshot shows, and the commits before it that it does not show are found from the other end, each xid of the snapshot's list in progress looked up in the ring by its xid. Under a long transaction, whose xid keeps the snapshot's xmin far back, this reads the commits since the snapshot rather than the whole ring.
+ * The ring is in commit order, which is not the order commits become visible in: a commit's record is written before it leaves the list of transactions in progress, and a commit held back there (by a synchronous standby, or for the moment between the two) can follow commits that come after it in the WAL. One a snapshot does not show is either in its list in progress or at or past its xmax, which is past every transaction that had ended when it was taken. So the scan goes newest first as far as the first commit whose `newest` precedes the xmax: it and every commit before it precede the xmax, so those the snapshot does not show are in its list in progress, and are found from the other end, each xid of that list looked up in the ring by its xid. Under a long transaction, whose xid keeps the snapshot's xmin far back, this reads the commits since about the snapshot rather than the whole ring.
  *
- * The ring keeps the last RECENT commits that wrote anything. A commit decoded before them that the snapshot does not show (one a synchronous standby holds back while that many others commit without waiting for it; a query it reached already counts on this too, since its rerun leaves a commit it does not show to be reported again here) is in the snapshot's list of transactions in progress and has committed by the commit log: each such one the ring no longer holds reaches the read set, whatever it wrote, which costs a rerun once it shows. Its commit ended before the last commit the ring let go of, so reporting it there lowers how far the worker says it got below every position a client that saw it could hold.
+ * The ring keeps the last RECENT commits that wrote anything. A commit decoded before them that the snapshot does not show (one a synchronous standby holds back while that many others commit without waiting for it; a query it reached already counts on this too, since its rerun leaves a commit it does not show to be reported again here) is in the snapshot's list of transactions in progress and has committed by the commit log, or, where the scan went back through the whole ring, may be past its xmax: each such one the ring no longer holds reaches the read set, whatever it wrote, which costs a rerun once it shows, and one past the xmax, which the ring cannot name, is reported as the newest it let go of. Its commit ended before the last commit the ring let go of, so reporting it there lowers how far the worker says it got below every position a client that saw it could hold.
  */
 static void
 report_recent(LogicalDecodingContext *ctx, State *st, DSub *sub, Snap *snap)
 {
 	uint64		xmin = full_xid(snap->xmin);
+	uint64		xmax = full_xid(snap->xmax);
 	int			scanned;
 	ListCell   *lc;
 
@@ -1189,10 +1191,10 @@ report_recent(LogicalDecodingContext *ctx, State *st, DSub *sub, Snap *snap)
 	{
 		Recent	   *r = &st->recent[(st->recent_next - 1 - scanned + RECENT) % RECENT];
 
-		/* Older than the xmin in 64 bits, where 32 could not tell after a long quiet. */
-		if (r->xid < xmin || snap_shows(snap, (TransactionId) r->xid))
+		if (r->newest < xmax)
 			break;
-		if (recent_reaches(sub, r))
+		/* Older than the xmin in 64 bits, where 32 could not tell after a long quiet, it is shown. */
+		if (r->xid >= xmin && !snap_shows(snap, (TransactionId) r->xid) && recent_reaches(sub, r))
 			report_hit(ctx, sub, (TransactionId) r->xid, r->lsn);
 	}
 	foreach(lc, snap->xip)
@@ -1203,7 +1205,7 @@ report_recent(LogicalDecodingContext *ctx, State *st, DSub *sub, Snap *snap)
 
 		if (slot >= 0)
 		{
-			/* One the scan above did not reach: older than the first commit the snapshot shows. */
+			/* One the scan above did not reach: as old as where it stopped, or older. */
 			if ((st->recent_next - 1 - slot + RECENT) % RECENT >= scanned && recent_reaches(sub, &st->recent[slot]))
 				report_hit(ctx, sub, xid, st->recent[slot].lsn);
 			continue;
@@ -1211,6 +1213,8 @@ report_recent(LogicalDecodingContext *ctx, State *st, DSub *sub, Snap *snap)
 		if (st->dropped_newest != 0 && full <= st->dropped_newest && TransactionIdDidCommit(xid))
 			report_hit(ctx, sub, xid, st->dropped_lsn);
 	}
+	if (scanned == st->recent_count && st->dropped_newest >= xmax)
+		report_hit(ctx, sub, (TransactionId) st->dropped_newest, st->dropped_lsn);
 }
 
 /*
