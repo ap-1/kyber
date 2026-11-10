@@ -31,8 +31,9 @@ for major in "$@"; do
   deb=("$debs"/postgresql-"$major"-kyber_*_"$arch".deb)
   apt-get install -y -qq "${deb[0]}" > /dev/null
   dpkg -s "postgresql-$major-kyber" | sed -n 's/^\(Package\|Version\|Depends\): /  \1: /p'
-  pg_createcluster -q "$major" check -p "$port" -- --auth=trust > /dev/null
-  [ "$major" -lt 19 ] && echo "wal_level = logical" > "/etc/postgresql/$major/check/conf.d/kyber.conf"
+  settings=()
+  [ "$major" -lt 19 ] && settings=(-o wal_level=logical)
+  pg_createcluster -q "$major" check -p "$port" "${settings[@]}" -- --auth=trust > /dev/null
   pg_ctlcluster "$major" check start
   if su postgres -c "psql -p $port -qAtX -v ON_ERROR_STOP=1 -c 'CREATE EXTENSION kyber'" \
     && (cd "$check" && DATABASE_URL="postgres://postgres@127.0.0.1:$port/postgres" node first-change.mjs); then

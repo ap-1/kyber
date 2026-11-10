@@ -55,7 +55,11 @@ jobs:
           cp tsconfig.json package.json out/
       - name: The driver's tests, compiled for the oldest Node
         working-directory: kybersql
-        run: node node_modules/typescript/bin/tsc -p tsconfig.node-floor.json
+        run: |
+          node node_modules/typescript/bin/tsc -p tsconfig.node-floor.json
+          # tsc rewrites a .ts import's extension only where the path ends in .ts, not with a query after it, as one test's fresh copy of the module has.
+          sed -i 's#/src/index\.ts?copy=#/src/index.js?copy=#' build-node/test/driver.test.js
+          ! grep -rn '\.ts?copy=' build-node/test
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: kybersql
