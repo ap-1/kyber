@@ -201,7 +201,7 @@ describe("a live query's handle", { skip }, () => {
         const w = await watched(client);
         await owner.query("revoke execute on function kyber.next from public");
         await owner.query("select pg_terminate_backend(pid) from pg_stat_activity where application_name = 'kybersql live' and usename = 'kyber_listener'");
-        await ended(w, /permission denied for function next/);
+        await ended(w, /permission denied for kyber\.next\(\)/);
       } finally {
         await done();
       }

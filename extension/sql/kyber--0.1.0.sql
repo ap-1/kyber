@@ -2,6 +2,14 @@
 \echo Use "CREATE EXTENSION kyber" to load this file. \quit
 
 -- Any role a live query runs as calls these: the functions check what they must themselves.
+-- Every login role may start live queries. To let only some, revoke the functions from PUBLIC and
+-- grant them to those roles: REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA kyber FROM PUBLIC, then
+-- GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA kyber TO app. kyber.subscribe is the one that starts a
+-- live query; a role that loses it loses the live queries it started. pg_dump keeps the grants;
+-- DROP EXTENSION and CREATE EXTENSION start them over, and so would an update script that drops
+-- one of these functions: replace them in place (CREATE OR REPLACE), which keeps their grants.
+-- kyber.rerun_timeout and kyber.rerun_max_share, set for a role by a superuser, bound what its
+-- live queries cost others.
 GRANT USAGE ON SCHEMA kyber TO PUBLIC;
 
 CREATE FUNCTION kyber.version() RETURNS text
@@ -11,7 +19,7 @@ CREATE FUNCTION kyber.version() RETURNS text
 -- memory (delivery.c), so nothing here needs a table, and every function works on a hot standby.
 CREATE FUNCTION kyber.subscribe(channel bigint, query text, params text[] DEFAULT NULL, settings text[] DEFAULT NULL, as_role regrole DEFAULT NULL, OUT id bigint, OUT epoch bigint)
   AS 'MODULE_PATHNAME', 'kyber_subscribe' LANGUAGE C VOLATILE;
-COMMENT ON FUNCTION kyber.subscribe(bigint, text, text[], text[], regrole) IS 'Makes a query live inside the server, as the calling role or one it may SET ROLE to, with these settings (name, value, ...); its results arrive through kyber.next(channel, ...)';
+COMMENT ON FUNCTION kyber.subscribe(bigint, text, text[], text[], regrole) IS 'Makes a query live inside the server, as the calling role or one it may SET ROLE to, with these settings (name, value, ...); its results arrive through kyber.next(channel, ...). EXECUTE on it says who may start a live query: the calling role''s, not the one it runs as';
 
 CREATE FUNCTION kyber.unsubscribe(id bigint) RETURNS void
   AS 'MODULE_PATHNAME', 'kyber_unsubscribe' LANGUAGE C VOLATILE STRICT;

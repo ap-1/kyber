@@ -100,6 +100,7 @@
 #include "mb/pg_wchar.h"
 #include "miscadmin.h"
 #include "optimizer/planner.h"
+#include "parser/parse_func.h"
 #include "parser/parse_param.h"
 #include "pgstat.h"
 #include "port/atomics.h"
@@ -798,6 +799,24 @@ again:
 	return db;
 }
 
+static struct config_generic **every_setting(int *n);
+
+/*
+ * Whether this session's value of a setting is one its role was given (ALTER ROLE … SET), or a superuser set in it: one the worker does not have. The server's and the database's are the worker's own, which a reload or its next start changes; taken from a session that logged in before, they would hold a query to a value since raised.
+ */
+static bool
+role_given(const char *name)
+{
+	int			n;
+	struct config_generic **vars = every_setting(&n);
+	int			i;
+
+	for (i = 0; i < n; i++)
+		if (strcmp(vars[i]->name, name) == 0)
+			return vars[i]->source == PGC_S_USER || vars[i]->source == PGC_S_DATABASE_USER || vars[i]->source == PGC_S_SESSION;
+	return false;
+}
+
 /*
  * A request to the worker. A subscription made in a transaction takes effect if that transaction
  * commits, and when it commits, so its first result shows what the transaction wrote: the requests
@@ -814,6 +833,8 @@ typedef struct KyberRequest
 	Oid			owner;
 	int32		max_rows;
 	int32		max_bytes;
+	int32		rerun_timeout;	/* kyber.rerun_timeout in the subscribing session, 0 for none */
+	int32		rerun_share;	/* kyber.rerun_max_share there */
 	bool		drop;
 	int32		nparams;
 	int32		nsettings;
@@ -1014,6 +1035,8 @@ request(KyberDb *db, uint64 epoch, int64 id, int64 channel, Oid role, Oid owner,
 	r->owner = owner;
 	r->max_rows = kyber_max_result_rows;
 	r->max_bytes = kyber_max_result_bytes;
+	r->rerun_timeout = role_given("kyber.rerun_timeout") ? kyber_rerun_timeout : 0;
+	r->rerun_share = role_given("kyber.rerun_max_share") ? kyber_rerun_max_share : 0;
 	r->drop = drop;
 	r->nparams = nparams;
 	r->nsettings = nsettings;
@@ -1843,6 +1866,8 @@ typedef struct LiveQuery
 	int			nsettings;
 	char	  **settings;		/* name, value, name, value */
 	int			max_rows;		/* kyber.max_result_rows when it was subscribed; 0 for no limit */
+	int			rerun_timeout;	/* kyber.rerun_timeout in the session that subscribed, which the worker's own and the role's tighten; 0 for none */
+	int			rerun_share;	/* kyber.rerun_max_share there, as tightened */
 	int			max_bytes;		/* kyber.max_result_bytes when it was subscribed; 0 for no limit */
 	MemoryContext cxt;
 	KeptResult *result;			/* the last delivered; NULL before the first */
@@ -3114,11 +3139,11 @@ key_part(StringInfo k, const char *v)
 
 /* What makes two subscriptions one query, with their statement: the role, the limits on its result, its parameters and settings. */
 static void
-query_key(StringInfo k, Oid role, int max_rows, int max_bytes, Statement *statement, int nparams, char **params, int nsettings, char **settings)
+query_key(StringInfo k, Oid role, int max_rows, int max_bytes, int rerun_timeout, int rerun_share, Statement *statement, int nparams, char **params, int nsettings, char **settings)
 {
 	int			i;
 
-	appendStringInfo(k, "%u;%d;%d;" UINT64_FORMAT ";", role, max_rows, max_bytes, statement->hash);
+	appendStringInfo(k, "%u;%d;%d;%d;%d;" UINT64_FORMAT ";", role, max_rows, max_bytes, rerun_timeout, rerun_share, statement->hash);
 	appendStringInfo(k, "%d;", nparams);
 	for (i = 0; i < nparams; i++)
 		key_part(k, params[i]);
@@ -3129,7 +3154,7 @@ query_key(StringInfo k, Oid role, int max_rows, int max_bytes, Statement *statem
 
 /* The query with this key, made when no subscription has it yet. */
 static LiveQuery *
-find_query(Oid role, int max_rows, int max_bytes, const char *text, int nparams, char **params, int nsettings, char **settings)
+find_query(Oid role, int max_rows, int max_bytes, int rerun_timeout, int rerun_share, const char *text, int nparams, char **params, int nsettings, char **settings)
 {
 	StringInfoData key;
 	uint64		hash;
@@ -3142,7 +3167,7 @@ find_query(Oid role, int max_rows, int max_bytes, const char *text, int nparams,
 				old;
 
 	initStringInfo(&key);
-	query_key(&key, role, max_rows, max_bytes, statement, nparams, params, nsettings, settings);
+	query_key(&key, role, max_rows, max_bytes, rerun_timeout, rerun_share, statement, nparams, params, nsettings, settings);
 	hash = key_hash(key.data, key.len);
 	k = hash_search(keys, &hash, HASH_ENTER, &found);
 	if (!found)
@@ -3166,6 +3191,8 @@ find_query(Oid role, int max_rows, int max_bytes, const char *text, int nparams,
 	q->role = role;
 	q->max_rows = max_rows;
 	q->max_bytes = max_bytes;
+	q->rerun_timeout = rerun_timeout;
+	q->rerun_share = rerun_share;
 	q->statement = statement;
 	q->query = statement->text;
 	q->nparams = nparams;
@@ -3345,7 +3372,7 @@ read_requests(void)
 					continue;
 				}
 			}
-			q = find_query(r->role, r->max_rows, r->max_bytes, query, r->nparams, params, r->nsettings, settings);
+			q = find_query(r->role, r->max_rows, r->max_bytes, r->rerun_timeout, r->rerun_share, query, r->nparams, params, r->nsettings, settings);
 			s = MemoryContextAllocZero(worker_cxt, sizeof(Sub));
 			s->id = r->id;
 			s->channel = r->channel;
@@ -4062,10 +4089,56 @@ rerun_overran(void)
 /*
  * The limits of a rerun, armed after the subscriber's settings so that none of them can lift it: kyber.rerun_timeout, or the subscriber's statement_timeout where that is lower, which nothing else would apply to a background worker's SPI.
  */
+/*
+ * What a login to this database applies from pg_db_role_setting (process_settings), kept per role, the role InvalidOid for everyone: the catalog's rows for this database and for all, in the index's order, which is the order a later one overrides an earlier in. A run is a session of its query's role, whichever role the worker logged in as.
+ */
+typedef struct RoleSettings
+{
+	Oid			role;
+	List	   *settings;		/* name, value, name, value, in settings_cxt */
+	int			rerun_timeout;	/* its kyber.rerun_timeout, 0 for none: the limits it sets tighten the worker's for every query that runs as it */
+	int			rerun_share;	/* its kyber.rerun_max_share, 0 for none */
+} RoleSettings;
+
+static MemoryContext settings_cxt = NULL;
+static HTAB *role_settings = NULL;
+
+/* The tighter of two limits, 0 being none. */
+static int
+tighter(int a, int b)
+{
+	return a == 0 ? b : b == 0 ? a : Min(a, b);
+}
+
+static RoleSettings *
+settings_of(Oid role)
+{
+	return role_settings ? hash_search(role_settings, &role, HASH_FIND, NULL) : NULL;
+}
+
+/*
+ * A query's kyber.rerun_timeout and kyber.rerun_max_share: the tightest of the worker's own (the server's, the database's), the session's that subscribed (its role's, by ALTER ROLE … SET, and its database's), and those ALTER ROLE … SET gives the role it runs as. Only a superuser sets either, so a role cannot lift what an administrator gave it, and each only tightens.
+ */
+static int
+query_timeout(LiveQuery *q)
+{
+	RoleSettings *rs = settings_of(q->role);
+
+	return tighter(tighter(kyber_rerun_timeout, q->rerun_timeout), rs ? rs->rerun_timeout : 0);
+}
+
+static int
+query_share(LiveQuery *q)
+{
+	RoleSettings *rs = settings_of(q->role);
+
+	return tighter(tighter(kyber_rerun_max_share, q->rerun_share), rs ? rs->rerun_share : 0);
+}
+
 static void
 arm_rerun_limits(LiveQuery *q)
 {
-	int			ms = kyber_rerun_timeout;
+	int			ms = query_timeout(q);
 
 	rerun_limit_name = "kyber.rerun_timeout";
 	if (StatementTimeout > 0 && (ms == 0 || StatementTimeout < ms))
@@ -4421,17 +4494,6 @@ setting_stays_the_workers(const char *name)
 	return pg_strcasecmp(name, "client_encoding") == 0 || pg_strcasecmp(name, "transaction_timeout") == 0 || pg_strcasecmp(name, "exit_on_error") == 0;
 }
 
-/*
- * What a login to this database applies from pg_db_role_setting (process_settings), kept per role, the role InvalidOid for everyone: the catalog's rows for this database and for all, in the index's order, which is the order a later one overrides an earlier in. A run is a session of its query's role, whichever role the worker logged in as.
- */
-typedef struct RoleSettings
-{
-	Oid			role;
-	List	   *settings;		/* name, value, name, value, in settings_cxt */
-} RoleSettings;
-
-static MemoryContext settings_cxt = NULL;
-static HTAB *role_settings = NULL;
 static uint64 settings_counter = 0;	/* the queue's position at the last read */
 static char *settings_read = NULL;	/* the rows as read, to compare the next read with */
 static Size settings_read_len = 0;
@@ -4519,7 +4581,11 @@ read_role_settings(void)
 			RoleSettings *rs = hash_search(role_settings, &row->role, HASH_ENTER, &found);
 
 			if (!found)
+			{
 				rs->settings = NIL;
+				rs->rerun_timeout = 0;
+				rs->rerun_share = 0;
+			}
 			deconstruct_array(row->config, TEXTOID, -1, false, TYPALIGN_INT, &elems, &nulls, &n);
 			for (i = 0; i < n; i++)
 			{
@@ -4529,7 +4595,14 @@ read_role_settings(void)
 				if (nulls[i])
 					continue;
 				ParseLongOption(TextDatumGetCString(elems[i]), &name, &value);
-				if (value == NULL || setting_not_taken(name))
+				if (value == NULL)
+					continue;
+				/* A later row overrides an earlier, the role in this database over the role everywhere, as a login takes them; a value that does not parse sets nothing. */
+				if (pg_strcasecmp(name, "kyber.rerun_timeout") == 0)
+					(void) parse_int(value, &rs->rerun_timeout, GUC_UNIT_MS, NULL);
+				else if (pg_strcasecmp(name, "kyber.rerun_max_share") == 0)
+					(void) parse_int(value, &rs->rerun_share, 0, NULL);
+				if (setting_not_taken(name))
 					continue;
 				rs->settings = lappend(rs->settings, name);
 				rs->settings = lappend(rs->settings, value);
@@ -5425,17 +5498,18 @@ charge_rerun(LiveQuery *q, double elapsed_ms)
 {
 	/* One long run says little of a query that was cheap until now (the machine stalled, or it met a lock): it is charged twice its last at most, so a stall does not cost it nine times over. */
 	double		charged = Min(elapsed_ms, 2 * q->last_ms + 10);
+	int			share = query_share(q);
 	TimestampTz wait;
 
 	q->last_ms = elapsed_ms;
 	q->lock_deferred = false;
 	run_ms += elapsed_ms;
-	if (kyber_rerun_max_share >= 100)
+	if (share >= 100)
 	{
 		q->not_before = 0;
 		return;
 	}
-	wait = (TimestampTz) (charged * 1000 * (100 - kyber_rerun_max_share) / kyber_rerun_max_share);
+	wait = (TimestampTz) (charged * 1000 * (100 - share) / share);
 	q->not_before = GetCurrentTimestamp() + wait;
 	run_wait_ms += wait / 1000.0;
 }
@@ -5447,15 +5521,16 @@ static void
 charge_probe(LiveQuery *q, double elapsed_ms)
 {
 	double		charged = Min(elapsed_ms, 2 * q->last_probe_ms + 10);
+	int			share = query_share(q);
 	TimestampTz now;
 	TimestampTz until;
 
 	q->last_probe_ms = elapsed_ms;
 	probe_ms += elapsed_ms;
-	if (kyber_rerun_max_share >= 100)
+	if (share >= 100)
 		return;
 	now = GetCurrentTimestamp();
-	until = now + (TimestampTz) (charged * 1000 * (100 - kyber_rerun_max_share) / kyber_rerun_max_share);
+	until = now + (TimestampTz) (charged * 1000 * (100 - share) / share);
 	if (until > q->not_before)
 	{
 		q->not_before = until;
@@ -5589,40 +5664,69 @@ report_coarse(void)
 	pfree(json.data);
 }
 
+/* kyber.subscribe, whose EXECUTE says who may start a live query; InvalidOid where it cannot be found. */
+static Oid
+subscribe_function(void)
+{
+	Oid			args[5] = {INT8OID, TEXTOID, TEXTARRAYOID, TEXTARRAYOID, REGROLEOID};
+
+	return LookupFuncName(list_make2(makeString("kyber"), makeString("subscribe")), 5, args, true);
+}
+
+static bool
+may_execute(Oid role, Oid fn)
+{
+#if PG_VERSION_NUM >= 160000
+	return object_aclcheck(ProcedureRelationId, fn, role, ACL_EXECUTE) == ACLCHECK_OK;
+#else
+	return pg_proc_aclcheck(fn, role, ACL_EXECUTE) == ACLCHECK_OK;
+#endif
+}
+
 /*
- * A role changed. A subscriber keeps a live query only while it could still subscribe as the query's
- * role: one that no longer can gets the reason, once, and nothing more. Returns false when none is left.
+ * A role or a grant changed. A subscriber keeps a live query only while it could still subscribe as the query's role, and its own role may still start one (EXECUTE on kyber.subscribe, which a lock-down revokes from PUBLIC): one that no longer can gets the reason, once, and nothing more. Returns false when none is left.
  */
 static bool
 recheck_subscribers(LiveQuery *q)
 {
 	bool		exists = SearchSysCacheExists1(AUTHOID, ObjectIdGetDatum(q->role));
+	Oid			subscribe = subscribe_function();
+	int			kept = 0;
 	List	   *revoked = NIL;
 	ListCell   *lc;
-	StringInfoData body;
 
 	foreach(lc, q->members)
 	{
 		Sub		   *s = lfirst(lc);
+		const char *why = NULL;
+		StringInfoData body;
+		SharedBody	one = NO_SHARED_BODY;
 
-		if (!exists || !may_subscribe_as(s->owner, q->role))
-			revoked = lappend(revoked, s);
+		if (!exists)
+			why = "the role this live query runs as no longer exists";
+		else if (!may_subscribe_as(s->owner, q->role))
+			why = psprintf("permission to subscribe as role \"%s\" denied", GetUserNameFromId(q->role, false));
+		else if (OidIsValid(subscribe) && !may_execute(s->owner, subscribe))
+			why = psprintf("permission denied for function subscribe: role \"%s\" may no longer start live queries, so the ones it started end. GRANT EXECUTE ON FUNCTION kyber.subscribe TO %s allows it again",
+						   GetUserNameFromId(s->owner, false), quote_identifier(GetUserNameFromId(s->owner, false)));
+		if (why == NULL)
+		{
+			kept++;
+			continue;
+		}
+		initStringInfo(&body);
+		appendStringInfoString(&body, "{\"error\":");
+		escape_json(&body, why);
+		appendStringInfoString(&body, ",\"code\":");
+		escape_json(&body, unpack_sql_state(ERRCODE_INSUFFICIENT_PRIVILEGE));
+		(void) deliver(s, body.data, NULL, false, &one);
+		release_body(&one);
+		pfree(body.data);
+		revoked = lappend(revoked, s);
 	}
 	if (revoked == NIL)
 		return true;
-	initStringInfo(&body);
-	appendStringInfoString(&body, "{\"error\":");
-	escape_json(&body, exists ? psprintf("permission to subscribe as role \"%s\" denied", GetUserNameFromId(q->role, false)) : "the role this live query runs as no longer exists");
-	appendStringInfoString(&body, ",\"code\":");
-	escape_json(&body, unpack_sql_state(ERRCODE_INSUFFICIENT_PRIVILEGE));
-	{
-		SharedBody	one = NO_SHARED_BODY;
-
-		foreach(lc, revoked)
-			(void) deliver(lfirst(lc), body.data, NULL, false, &one);
-		release_body(&one);
-	}
-	if (list_length(revoked) == list_length(q->members))
+	if (kept == 0)
 		return false;
 	foreach(lc, revoked)
 		drop_sub(lfirst(lc));
@@ -5741,7 +5845,7 @@ warn_if_delayed(LiveQuery *q, TimestampTz now)
 	waited = (long) ((now - q->dirty_since) / 1000);
 	why = q->lock_deferred
 		? psprintf("for a lock on a table it reads (a migration waits for one, or a transaction holds one)")
-		: psprintf("because its reruns take long, and kyber.rerun_max_share (%d%%) runs it at most this often", kyber_rerun_max_share);
+		: psprintf("because its reruns take long, and kyber.rerun_max_share (%d%%) runs it at most this often", query_share(q));
 	deliver_warning(q, WARN_DELAYED, waited, psprintf("It has waited %ld ms to rerun, %s, so its result is that far behind its commits (kyber.rerun_delay_warn_after is %d ms).", waited, why, kyber_rerun_delay_warn_after));
 	kyber_channels_wake();
 	if (log_due(q->statement, WARN_DELAYED, now))
@@ -8056,8 +8160,8 @@ sweep_catalog_changes(XLogRecPtr decoded)
 		if (q->dead)
 			continue;
 		kyber_decoder_forget_text(dctx, q->id);
-		if (roles_changed)
-			q->recheck = true;
+		/* A role's memberships, or a grant on kyber.subscribe (a function's, so a catalog change): either can take a subscriber's right away. */
+		q->recheck = true;
 		/* A change a run alone can answer, and the changes held for it are a run's to answer too: dirty already, a query can hold some. */
 		if (q->delta)
 		{
