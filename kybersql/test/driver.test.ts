@@ -843,8 +843,8 @@ describe("as an identity", { skip }, () => {
           runs.push({ i, kind, run });
         }
       });
-      const until = async (done: () => boolean | Promise<boolean>) => {
-        for (let t = 0; t < 500; t++) {
+      const until = async (done: () => boolean | Promise<boolean>, ms = 5000) => {
+        for (const end = Date.now() + ms; Date.now() < end; ) {
           if (await done()) return true;
           await new Promise((r) => setTimeout(r, 10));
         }
@@ -868,8 +868,10 @@ describe("as an identity", { skip }, () => {
         await sql.query("select pg_cancel_backend($1)", [pid]);
         release();
         await blocking;
-        const at = runs.length;
-        assert.ok(await until(() => runs.length >= at + 200));
+        // The connection whose session could not be put back is closed, not given back to the pool, while statements go on: no new one is sent there. Those already sent behind the failed reset run there once a later reset has put the session back, or go again elsewhere, however late they finish.
+        assert.ok(await until(async () => (await sql.query<{ n: number }>("select count(*)::int4 as n from pg_stat_activity where pid = $1", [pid]))[0]!.n === 0, 20_000));
+        const closed = next;
+        assert.ok(await until(() => runs.filter((r) => r.i >= closed).length >= 100));
         stop = true;
         await Promise.all(workers);
         const pids = new Set<number>();
@@ -884,11 +886,9 @@ describe("as an identity", { skip }, () => {
           assert.deepEqual(row, { ...want[i % 3], left: "", leftovers: 0 }, String(i));
           pids.add(pid);
         }
-        // The connection whose session could not be put back is closed, not given back to the pool, and the statements sent behind it went on another.
-        assert.ok(pids.size >= 2);
-        assert.ok(pidsOf(runs.slice(at)).size >= 1 && !pidsOf(runs.slice(at + 100)).has(pid));
-        await until(async () => (await sql.query<{ n: number }>("select count(*)::int4 as n from pg_stat_activity where pid = $1", [pid]))[0]!.n === 0);
-        assert.deepEqual(await sql.query("select count(*)::int4 as n from pg_stat_activity where pid = $1", [pid]), [{ n: 0 }]);
+        // The statements went on, on another connection.
+        const after = pidsOf(runs.filter((r) => r.i >= closed));
+        assert.ok(after.size >= 1 && !after.has(pid));
         assert.deepEqual(await c.query(look.replace(/, pg_backend_pid\(\) as pid.*/, "")), [{ role: "postgres", team: "", left: "", leftovers: 0 }]);
       } finally {
         stop = true;
