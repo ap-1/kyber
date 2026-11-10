@@ -13,6 +13,7 @@ const skip = await liveSkip(url);
 type Server = { worker: number; memory: number; queries: number; subscriptions: number; reruns: number; deltas: number; delta_queries: number; delta_breaks: number; delta_checks: number; delta_mismatches: number; delta_revalidations: number; probes: number; probe_ms: number; probe_wait_ms: number; run_ms: number; run_wait_ms: number; probation_passes: number; probation_failures: number; off_path: number; off_path_statements: { statement: string; why: string }[]; scrubs: number; families: number };
 
 describe("the delta path", { skip }, () => {
+  const share = 25;
   const db = url ? Object.assign(new URL(url), { pathname: "/kyber_test_delta" }).href : "";
   const admin = new Postgres(url!, { max: 1 });
   const sql = new Postgres(db, { max: 4 });
@@ -33,7 +34,7 @@ describe("the delta path", { skip }, () => {
     // Nor checked in spare time, but where a test asks: a check that meets an invalidation sends its query to a run, which a test counting costs would count.
     await sql.query("alter database kyber_test_delta set kyber.delta_scrub_share = 0");
     // A query waits three times what a turn took, not nine: what a turn takes is wall-clock time, which a loaded machine multiplies, and these tests wait out each charge.
-    await sql.query("alter database kyber_test_delta set kyber.rerun_max_share = 25");
+    await sql.query(`alter database kyber_test_delta set kyber.rerun_max_share = ${share}`);
     await sql.query(`do $$ begin
       if not exists (select from pg_roles where rolname = 'kyber_delta_reader') then create role kyber_delta_reader; end if;
       if not exists (select from pg_roles where rolname = 'kyber_delta_member') then create role kyber_delta_member; end if;
@@ -1481,21 +1482,30 @@ describe("the delta path", { skip }, () => {
     const tab = await table();
     const text = `select id, title, n from ${tab} where owner = $1 order by id`;
     await admin.query("alter database kyber_test_delta set kyber.probe_faults = 1");
+    // No query is held back after its run: one held back takes its change in a later batch, by a probe of its own, and the fault is planted only in a probe of two.
+    await admin.query("alter database kyber_test_delta set kyber.rerun_max_share = 100");
     await restart();
     try {
       // Two queries of one statement, whose changes one commit makes: one probe works out both.
       const lives = await Promise.all([32, 33].map((o) => sql.watch<{ id: number }>(text, [o], { key: (r) => r.id })));
       await Promise.all(lives.map((l) => l.sync()));
-      const a = await server();
-      await sql.query(`update ${tab} set n = n + 1 where owner in (32, 33) and id < 100`);
-      await Promise.all(lives.map((l) => l.sync()));
-      const b = await server();
-      assert.equal(b.worker, a.worker, "the worker lived through it");
-      assert.equal(b.deltas - a.deltas, 0, "the probe gave way: both ran");
-      for (const [i, o] of [32, 33].entries()) assert.deepEqual(lives[i]!.data, await sql.query(text, [o]));
+      const write = async (what: string) => {
+        const a = await server();
+        await sql.query(`update ${tab} set n = n + 1 where owner in (32, 33) and id < 100`);
+        await Promise.all(lives.map((l) => l.sync()));
+        const b = await server();
+        assert.equal(b.worker, a.worker, `${what}: the worker lived through it`);
+        for (const [i, o] of [32, 33].entries()) assert.deepEqual(lives[i]!.data, await sql.query(text, [o]), `${what}: owner ${o}'s result is a fresh run's`);
+        return { deltas: b.deltas - a.deltas, revalidated: b.delta_revalidations !== a.delta_revalidations };
+      };
+      const first = await write("the probe that gives way");
+      assert.equal(first.deltas, 0, "the probe gave way: both ran");
+      // The fault is spent on the probe that gave way, so one probe works out the next change for both. A run an invalidation caused instead, which the worker counts, leaves it planted.
+      if (!first.revalidated) assert.equal((await write("the next change")).deltas, 2, "the fault was planted in the first change's probe: the path works out the next");
       await Promise.all(lives.map((l) => l.close()));
     } finally {
       await admin.query("alter database kyber_test_delta reset kyber.probe_faults");
+      await admin.query(`alter database kyber_test_delta set kyber.rerun_max_share = ${share}`);
       await restart();
     }
   });
