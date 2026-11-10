@@ -96,6 +96,8 @@ On a build without sanitizers, on Postgres 18, 14 and 17: the same driver suite 
 
 #### `debug_discard_caches = 1`
 
+**Every discard run of a commit from f4d3e54 until 9be4731 is void.** From f4d3e54 the worker undoes its own login's role settings and runs each live query under its subscriber's, so `discard.sh`'s `alter role postgres set debug_discard_caches = 1` never reached the worker: such a run discarded no cache in the worker, and its clean result says nothing. 9be4731 sets it for the whole server, and CI's `discard.sh` reads it back through a live query before it runs anything. The result below ran on `next` at 4bd02ea, before f4d3e54, where the setting did reach the worker; it says nothing of any code since. A run on this tree replaces it once it is in.
+
 On Postgres 18.6 with assertions and no sanitizers, set for the worker's role and confirmed by reading it through a live query. Ten and a half hours under load: the fuzzer with DDL and with chaos, 6 seeds each, 1,479 live queries, 23,779 comparisons of a result with a fresh run, 1,599 writes and 26 DDL statements, with no crash, no assertion and no wrong result. One `sync()` passed 15 minutes, on a worker still working through reruns of 130 live queries. The delta oracle's types and TOAST cases agree with a run too, 1,452 comparisons, but with every cache gone at every chance the path never holds a classification, so **the delta path itself did not run under this setting**.
 
 #### JIT
