@@ -514,13 +514,18 @@ describe("the delta path", { skip }, () => {
     const live = await sql.watch<{ id: number }>(`select id from ${t} where id > 0 order by id`, [], { key: (r) => r.id });
     await sleep(1100); // the worker's next count of its memory
     const before = await server();
-    for (let i = 0; i < 80; i++) await sql.query(`update ${t} set big = repeat('b', 8000 + $1::int4)`, [i]);
-    await live.sync();
+    // One row a commit, each applied before the next: the path takes a turn's changes only up to a bound, and commits that pile up while a loaded worker is behind go to a run, which holds no change at all.
+    const writes = 600;
+    for (let i = 0; i < writes; i++) {
+      await sql.query(`update ${t} set big = repeat('b', 8000 + $1::int4) where id = $2::int4`, [i, 1 + (i % 50)]);
+      await live.sync();
+    }
     await sleep(1100);
     const after = await server();
-    assert.ok(after.deltas > before.deltas, "the changes were held and applied");
-    // 80 writes of 50 rows of 8 kB: 32 MB, were each value left behind.
-    assert.ok(after.memory - before.memory < 8 * 1024 * 1024, `the worker grew by ${after.memory - before.memory} bytes`);
+    // A run in a turn's place leaves its changes too; most must have been applied for the memory to say anything.
+    assert.ok(after.deltas - before.deltas >= writes / 2, `${after.deltas - before.deltas} of ${writes} writes were applied as changes, ${after.reruns - before.reruns} ran`);
+    // 600 values of 8 kB: 4.8 MB, were each left behind.
+    assert.ok(after.memory - before.memory < 2 * 1024 * 1024, `the worker grew by ${after.memory - before.memory} bytes`);
     await live.close();
   });
 
