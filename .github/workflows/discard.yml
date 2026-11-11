@@ -1,24 +1,62 @@
 name: discard
 
-# Manual only: the worker with every catalog cache discarded at every chance, on Postgres 18 built with assertions. It runs for hours: `gh workflow run discard.yml -R colinhacks/kyber --ref <branch>`.
+# Manual only: the worker with every catalog cache discarded at every chance, on Postgres 18 built with assertions. It runs for hours, a part (and half a fuzzer's seeds) to a job: `gh workflow run discard.yml -R colinhacks/kyber --ref <branch>`.
 on:
   workflow_dispatch:
     inputs:
       postgres:
         description: "The Postgres release to build with assertions"
         default: "18.6"
+      parts:
+        description: "Which parts, comma-separated: fuzz-ddl, fuzz-chaos, delta, suite"
+        default: "fuzz-ddl,fuzz-chaos,delta,suite"
       seeds:
-        description: "Seeds of each fuzzer in hunt's discard.sh"
+        description: "Seeds of each fuzzer, over all its jobs"
         default: "6"
+      per_job:
+        description: "Seeds a job runs: six of one fuzzer take some five hours, and GitHub ends a job at six"
+        default: "3"
 
 permissions:
   contents: read
 
 jobs:
-  discard:
-    name: Postgres ${{ inputs.postgres }}, assertions, caches discarded
+  plan:
     runs-on: ubuntu-latest
-    timeout-minutes: 340
+    timeout-minutes: 2
+    outputs:
+      jobs: ${{ steps.plan.outputs.jobs }}
+    steps:
+      - id: plan
+        env:
+          PARTS: ${{ inputs.parts }}
+          SEEDS: ${{ inputs.seeds }}
+          PER_JOB: ${{ inputs.per_job }}
+        run: |
+          jobs=()
+          for part in ${PARTS//,/ }; do
+            case "$part" in
+              fuzz-ddl|fuzz-chaos)
+                for ((first = 1; first <= SEEDS; first += PER_JOB)); do
+                  n=$(( SEEDS - first + 1 < PER_JOB ? SEEDS - first + 1 : PER_JOB ))
+                  jobs+=("{\"part\":\"$part\",\"first\":$first,\"seeds\":$n,\"label\":\"$part, seeds $first to $((first + n - 1))\"}")
+                done ;;
+              delta|suite) jobs+=("{\"part\":\"$part\",\"first\":1,\"seeds\":0,\"label\":\"$part\"}") ;;
+              *) echo "::error::no part '$part': fuzz-ddl, fuzz-chaos, delta or suite"; exit 1 ;;
+            esac
+          done
+          [ "${#jobs[@]}" -gt 0 ] || { echo "::error::no part in '$PARTS'"; exit 1; }
+          echo "jobs=[$(IFS=,; echo "${jobs[*]}")]" | tee -a "$GITHUB_OUTPUT"
+
+  discard:
+    needs: plan
+    name: Postgres ${{ inputs.postgres }}, assertions, caches discarded, ${{ matrix.label }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.jobs) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -46,11 +84,11 @@ jobs:
           key: pg-cassert-${{ inputs.postgres }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/scripts/build-postgres.sh') }}
           path: ${{ runner.temp }}/pg-cassert-${{ inputs.postgres }}
       - name: The worker discarding its caches
-        run: .github/scripts/discard.sh "$KYBER_CI_BIN" "$RUNNER_TEMP/results" ${{ inputs.seeds }}
+        run: .github/scripts/discard.sh "$KYBER_CI_BIN" "$RUNNER_TEMP/results" ${{ matrix.part }} ${{ matrix.seeds }} ${{ matrix.first }}
       - name: Keep the evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: discard-${{ inputs.postgres }}
+          name: discard-${{ inputs.postgres }}-${{ matrix.part }}-${{ matrix.first }}
           retention-days: 14
           path: ${{ runner.temp }}/results/
