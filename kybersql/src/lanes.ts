@@ -1,9 +1,10 @@
-// The connections an identity's statements run on (Postgres.as), when they carry no signal. Each statement goes out in one batch behind the statement that sets its role and settings, and the session is put back right behind it, whatever its outcome (LANE_RESET): the batch is one implicit transaction, so what its COMMIT runs still runs as the identity, and the reset comes once it has ended. A lane is a connection reserved from the pool, whose statements go to it alone and in the order they are sent, so many of these pairs are pipelined on it, one caller's behind another's, where a connection of its own for each statement would wait out the reset's round trip before the next could start.
+// The connections an identity's statements run on (Postgres.as), when they carry no signal. Each statement goes out in one batch behind the statement that sets its role and settings, and the session is put back right behind it, whatever its outcome (laneReset): the batch is one implicit transaction, so what its COMMIT runs still runs as the identity, and the reset comes once it has ended. A lane is a connection reserved from the pool, whose statements go to it alone and in the order they are sent, so many of these pairs are pipelined on it, one caller's behind another's, where a connection of its own for each statement would wait out the reset's round trip before the next could start.
 //
-// Pipelined, a statement is on its way before the reset in front of it has answered. So a reset that took marks its session last (MARK), and the statement that sets an identity (As.marked) takes the mark first, refusing to run where it is not held: behind a reset that failed part way, every statement already sent fails before anything of its own has run, and goes again on another lane. A lane whose reset failed is closed, not given back to the pool.
+// Pipelined, a statement is on its way before the reset in front of it has answered. So each reset leaves a token of its own in a setting of the session, last, which a failure anywhere in the reset undoes with it, and the statement that sets an identity (As.marked) names the token of the reset sent just before it, refusing to run where the session holds another: behind a reset that failed part way, every statement already sent fails before anything of its own has run, and goes again on another lane. A lane whose reset failed is closed, not given back to the pool.
 //
 // Lanes share the pool's connections with every other statement: at most half of them, opened as statements wait on the ones open; one with nothing to do goes back after a moment; and while anything else waits for a connection, every lane takes no new statement and goes back once its own are done, so that what waits gets its turn in the pool's queue before the next lane does.
-import { type As, control, LANE_RESET, MARK, notReset, type PgClient, type PgHandle, UNMARK } from "./client.ts";
+import { randomBytes } from "node:crypto";
+import { type As, control, laneCheck, laneReset, laneStart, notReset, type PgClient, type PgHandle } from "./client.ts";
 import { translate } from "./errors.ts";
 
 type Reserved = PgHandle & { release(): void };
@@ -13,8 +14,13 @@ const IDLE_MS = 5;
 /** How many more lanes a statement refused for a session that was not put back is sent on, before one of its own. */
 const RETRIES = 3;
 
+/** A token no statement can foresee. */
+const token = (): string => randomBytes(9).toString("base64url");
+
 interface Lane {
   readonly h: Reserved;
+  /** The token of the last reset sent, which the next statement sent expects. */
+  token: string;
   /** Its callers' statements not yet done, and the resets sent behind them not yet answered. */
   busy: number;
   /** Takes no new statement, and goes back once nothing is busy on it. */
@@ -57,7 +63,9 @@ export class Lanes {
         this.#reset(lane);
       };
       try {
-        return await go(lane.h, { ...as, text: as.marked, sent });
+        // The token is read as the statement goes out, behind the last reset sent.
+        const params = as.params;
+        return await go(lane.h, { ...as, text: as.marked, sent, get params() { return [...params, lane.token]; } });
       } catch (e) {
         // Refused for the session it was sent on, it never ran: it goes again.
         if (!refused) throw e;
@@ -99,10 +107,10 @@ export class Lanes {
     this.#held++;
     const opening = this.#sql.reserve().then(
       (h) => {
-        const lane: Lane = { h, busy: 1, leaving: false, broken: false, gone: false, idle: undefined };
+        const lane: Lane = { h, token: token(), busy: 1, leaving: false, broken: false, gone: false, idle: undefined };
         this.#open.push(lane);
-        // Unmarked, the statements sent behind it are refused, and go again.
-        control(h, MARK).catch(() => this.#break(lane));
+        // Without it, the statements sent behind it are refused, and go again.
+        control(h, laneStart(lane.token)).catch(() => this.#break(lane));
         return lane;
       },
       (e) => {
@@ -118,7 +126,8 @@ export class Lanes {
 
   #reset(lane: Lane): void {
     lane.busy++;
-    control(lane.h, LANE_RESET).then(
+    lane.token = token();
+    control(lane.h, laneReset(lane.token)).then(
       () => this.#done(lane),
       () => {
         this.#break(lane);
@@ -155,9 +164,9 @@ export class Lanes {
     }
   }
 
-  /** Gives a lane's connection back to the pool without its mark, or, where its session may not be as a reset left it, closes it: left in a transaction, postgres.js closes it on release. */
+  /** Gives a lane's connection back to the pool where its last reset took, or, where its session may not be as a reset left it, closes it: left in a transaction, postgres.js closes it on release. */
   async #giveBack(lane: Lane): Promise<void> {
-    const clean = !lane.broken && (await control(lane.h, UNMARK).then(() => true, () => false));
+    const clean = !lane.broken && (await control(lane.h, laneCheck(lane.token)).then(() => true, () => false));
     if (!clean) await control(lane.h, "begin").catch(() => {});
     lane.h.release();
     this.#gone();

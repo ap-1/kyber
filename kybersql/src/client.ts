@@ -143,7 +143,7 @@ export interface As {
   readonly values: readonly string[];
   readonly text: string;
   readonly params: readonly (string | null)[];
-  /** The statement that sets them on a lane (lanes.ts): it runs only where the session holds the mark of a reset that took, and takes the mark. */
+  /** The statement that sets them on a lane (lanes.ts): it runs only where the session holds the token of the reset sent just before it, its last parameter after `params`. */
   readonly marked: string;
   /** Told of each statement that sets them, once it is sent with the statement it is for. */
   readonly sent?: (set: Promise<unknown>) => void;
@@ -157,7 +157,7 @@ export function as(names: readonly string[], values: readonly string[]): As {
     return `set_config($${2 * i + 1}, $${2 * i + 2}, true)`;
   });
   const text = `select ${sets.join(", ")}`;
-  return { names, values, text, params, marked: `${text} where case when pg_advisory_unlock_shared(${MARK_KEY}, pg_backend_pid()) then true else current_setting('${NOT_RESET}')::boolean end` };
+  return { names, values, text, params, marked: `${text} where case when current_setting('${RESET_TOKEN}', true) = $${params.length + 1} then true else current_setting('${NOT_RESET}')::boolean end` };
 }
 
 /**
@@ -194,16 +194,27 @@ export const SESSION_RESET = [
   "do $kybersql$ declare n text; begin for n in select name from pg_prepared_statements where from_sql loop execute format('deallocate %I', n); end loop; end $kybersql$",
 ].join("; ");
 
-/** The key of a lane's mark (lanes.ts): an advisory lock, shared, keyed too by the backend's own pid, so that no two sessions' marks meet. */
-export const MARK_KEY = 0x6b796265;
-/** The setting As.marked reads where the mark is not held, which nothing defines: its error is the refusal. */
+/**
+ * The setting a lane's reset (lanes.ts) leaves its token in, last. A session's setting is undone with the transaction that set it, so the token is there only once everything before it in the reset has run and committed: a reset that failed part way, or was cancelled at any point, leaves the token of the one before.
+ */
+const RESET_TOKEN = "kybersql.lane_reset";
+/** The setting As.marked reads where the token is not the one it expects, which nothing defines: its error is the refusal. */
 const NOT_RESET = "kybersql.session_not_reset";
-/** SESSION_RESET, then a lane's mark, taken only once everything before it in the message has run. */
-export const LANE_RESET = `${SESSION_RESET}; select pg_advisory_lock_shared(${MARK_KEY}, pg_backend_pid())`;
-/** A lane's mark, taken on a connection as it becomes a lane. */
-export const MARK = `select pg_advisory_lock_shared(${MARK_KEY}, pg_backend_pid())`;
-/** A lane's mark, given up before its connection goes back to the pool: refused where it is not held. */
-export const UNMARK = `select case when pg_advisory_unlock_shared(${MARK_KEY}, pg_backend_pid()) then true else current_setting('${NOT_RESET}')::boolean end`;
+
+/** SESSION_RESET, then `token`, which the statement sent behind it expects. */
+export function laneReset(token: string): string {
+  return `${SESSION_RESET}; select set_config('${RESET_TOKEN}', '${token}', false)`;
+}
+
+/** The token the first statement on a lane expects. */
+export function laneStart(token: string): string {
+  return `select set_config('${RESET_TOKEN}', '${token}', false)`;
+}
+
+/** Refused where the session does not hold `token`: the lane's last reset did not take. */
+export function laneCheck(token: string): string {
+  return `select case when current_setting('${RESET_TOKEN}', true) = '${token}' then true else current_setting('${NOT_RESET}')::boolean end`;
+}
 
 /** Whether an error is As.marked's refusal: the session it was sent on was not put back. */
 export function notReset(e: unknown): boolean {
