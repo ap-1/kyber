@@ -6,7 +6,8 @@
 #   extension/test/hunt/hunt.sh <version> <work directory> <free port> [results directory]
 #
 # HUNT_SOAK_SECONDS (300), HUNT_LEAK_ROUNDS (12), HUNT_FUZZ_SEEDS (20) and HUNT_FUZZ_ROUNDS (10) set how long it runs. HUNT_NO_PRELOAD=1 runs it all on a
-# server that does not preload kyber. Exits nonzero on any finding.
+# server that does not preload kyber. HUNT_FUZZ_SEED (1) is the first seed of the fuzz part, to run a stretch of seeds again. HUNT_SETTINGS adds server
+# settings, as name=value separated by ;, set with ALTER SYSTEM before the server's restart. Exits nonzero on any finding.
 set -uo pipefail
 version="${1:?a Postgres version, as 18.6}"
 work="${2:?a work directory}"
@@ -51,6 +52,13 @@ check canaries "$here/canary.sh" "$bin" "$((port + 1))"
 if [ -n "${HUNT_NO_PRELOAD:-}" ]; then "$root/scripts/cluster.sh" start "$bin" "$port" > /dev/null 2>&1; else KYBER_PRELOAD=1 "$root/scripts/cluster.sh" start "$bin" "$port" > /dev/null 2>&1; fi
 psql_() { "$bin/psql" -h /tmp -p "$port" -U postgres -d postgres -X -q "$@"; }
 psql_ -c "alter system set fsync = off" -c "alter system set full_page_writes = off" -c "alter system set max_wal_size = '4GB'" -c "alter system set max_prepared_transactions = 10" -c "alter system set kyber.rerun_timeout = 30000"
+IFS=';' read -ra settings <<< "${HUNT_SETTINGS:-}"
+for setting in "${settings[@]}"; do
+  name="$(printf '%s' "${setting%%=*}" | tr -d ' ')"
+  [ -n "$name" ] || continue
+  value="$(printf '%s' "${setting#*=}" | sed -E 's/^ +//; s/ +$//')"
+  psql_ -c "alter system set $name = '$value'" || { echo "HUNT_SETTINGS: $setting is not a setting this server takes"; exit 2; }
+done
 "$bin/pg_ctl" -D "/tmp/kyber-cluster-$port" -o "-p $port -k /tmp" -l "/tmp/kyber-cluster-$port.log" -w restart > /dev/null
 psql_ -c "create extension kyber"
 log="/tmp/kyber-cluster-$port.log"
@@ -69,7 +77,7 @@ check hostile nub_ "$here/hostile.ts" --bin "$bin" --port "$port" --log "$log" -
 check delta nub_ "$here/delta.ts" --url "$url" --bin "$bin" --out "$results/delta.json"
 check soak env SOAK_PG="$url" SOAK_SECONDS="${HUNT_SOAK_SECONDS:-300}" KYBERSQL="$root/kybersql/src/index.ts" env -u NODE_COMPAT nub "$here/soak.ts"
 check leak env KYBERSQL="$root/kybersql/src/index.ts" LEAK_PG="$url" LEAK_LOG="$log" env -u NODE_COMPAT nub "$here/leak.ts" --rounds "${HUNT_LEAK_ROUNDS:-12}" --warmup 3 --sanitized --out "$results/leak.json"
-check fuzz nub_ "$here/fuzz.ts" --url "$url" --seed 1 --seeds "${HUNT_FUZZ_SEEDS:-20}" --rounds "${HUNT_FUZZ_ROUNDS:-10}" --ddl --log "$log" --out "$results/fuzz"
+check fuzz nub_ "$here/fuzz.ts" --url "$url" --seed "${HUNT_FUZZ_SEED:-1}" --seeds "${HUNT_FUZZ_SEEDS:-20}" --rounds "${HUNT_FUZZ_ROUNDS:-10}" --ddl --log "$log" --out "$results/fuzz"
 check fuzz-chaos nub_ "$here/fuzz.ts" --url "$url" --seed 1000 --seeds "${HUNT_FUZZ_SEEDS:-20}" --rounds "${HUNT_FUZZ_ROUNDS:-10}" --chaos --log "$log" --out "$results/fuzz-chaos"
 
 # Every transaction streamed as it is written, its changes reaching the plugin before its commit does.
