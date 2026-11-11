@@ -332,7 +332,7 @@ typedef struct KyberDb
 	uint64		delta_breaks;	/* turns a query ran because applying its changes would have cost more */
 	uint64		delta_checks;	/* runs that held a built result against a real one */
 	uint64		delta_mismatches;	/* of them, found to differ with no commit to explain it */
-	uint64		delta_revalidations;	/* runs a cache invalidation cost queries on the path: a classification made stale, a catalog change on its way through decoding, a probe or run it met */
+	uint64		delta_revalidations;	/* runs a cache invalidation cost queries on the path: a classification made stale, a catalog change on its way through decoding, a probe, run or check it met */
 	uint64		recycles;		/* workers that ended to give back what Postgres keeps for a process's life (recycle_if_due) */
 	TimestampTz recycled_at;	/* when the last did; 0 for never */
 	uint64		probation_passes;	/* changes on probation that a run's result agreed with */
@@ -6324,6 +6324,10 @@ delta_check(LiveQuery *q, MemoryContext batch)
 
 	AcceptInvalidationMessages();
 	before = invalidations;
+#ifdef KYBER_FAULTS
+	if (kyber_check_pause > 0)
+		pg_usleep(kyber_check_pause * 1000L);
+#endif
 	initStringInfo(&readset);
 	result = run_one(q, batch, &readset, &error);
 	delta_check_judge(q, result, before);
@@ -6346,9 +6350,11 @@ delta_check_judge(LiveQuery *q, LiveResult *result, uint64 before)
 		dlist_delete(&d->rounds_node);
 		dlist_push_tail(&scrub_rounds, &d->rounds_node);
 	}
-	/* It fails, or the plan moved under it: the query's own run says what is true now. */
+	/* It fails, or the plan moved under it: the query's own run says what is true now. One an invalidation met is a run the invalidation cost, as a probe's is. */
 	if (result == NULL || invalidations != before)
 	{
+		if (invalidations != before)
+			delta_revalidations++;
 		d->rerun = true;
 		mark_dirty(q);
 		if (XLogRecPtrIsInvalid(q->pending))
@@ -8301,6 +8307,10 @@ run_batch(void)
 
 				AcceptInvalidationMessages();
 				before = invalidations;
+#ifdef KYBER_FAULTS
+				if (kyber_check_pause > 0)
+					pg_usleep(kyber_check_pause * 1000L);
+#endif
 				done = run_family(members, n, run, started, &end, &error, &stopped_started);
 				for (i = 0; i < done; i++)
 				{
