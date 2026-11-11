@@ -332,7 +332,7 @@ typedef struct KyberDb
 	uint64		delta_breaks;	/* turns a query ran because applying its changes would have cost more */
 	uint64		delta_checks;	/* runs that held a built result against a real one */
 	uint64		delta_mismatches;	/* of them, found to differ with no commit to explain it */
-	uint64		delta_revalidations;	/* runs because a cache invalidation made a classification stale */
+	uint64		delta_revalidations;	/* runs a cache invalidation cost queries on the path: a classification made stale, a catalog change on its way through decoding, a probe or run it met */
 	uint64		recycles;		/* workers that ended to give back what Postgres keeps for a process's life (recycle_if_due) */
 	TimestampTz recycled_at;	/* when the last did; 0 for never */
 	uint64		probation_passes;	/* changes on probation that a run's result agreed with */
@@ -1888,6 +1888,7 @@ typedef struct LiveQuery
 	int			lock_waits;		/* the reruns in a row that met a lock they would have to wait for */
 	bool		lock_deferred;	/* put off by a lock, not by its share */
 	bool		owes_sweep;		/* put off when a catalog sweep reached it, which was answered without it: until it runs, it has gotten nowhere */
+	bool		unseeded;		/* its last run kept no seed, an invalidation having met it: its next run stands for a change the path would have worked out */
 	TimestampTz dirty_since;	/* when it became dirty, which a run that met a lock does not change */
 	TimestampTz delay_checked;	/* when warn_if_delayed last looked at its subscriptions */
 	XLogRecPtr	pending;		/* the earliest commit that reached it and that no run has shown */
@@ -1922,6 +1923,7 @@ typedef struct DeltaQuery
 	float8		run_cost;		/* what its last run cost, likewise */
 	int			cost_runs;		/* the turns in a row its probes' cost sent to runs */
 	int			cost_probes;	/* the probes change_cost has taken in */
+	bool		weighed;		/* the rule has counted the turn it waits for, which has not come yet */
 	/* Holding the built result against a real one, every so often */
 	bool		check;			/* its next turn checks */
 	bool		scrub_turn;		/* that check is the scrub's, before its time */
@@ -4570,8 +4572,15 @@ delta_after_run(LiveQuery *q, SPIPlanPtr plan, LiveResult *result, uint64 stamp,
 {
 	KeptPlan   *k = q->kept;
 
+	/* A run that follows one an invalidation met is one the invalidation cost, as a classification made stale costs one. */
+	if (q->unseeded)
+	{
+		delta_revalidations++;
+		q->unseeded = false;
+	}
 	if (k == NULL || invalidations != stamp || seeded == NULL)
 	{
+		q->unseeded = k != NULL && seeded != NULL;
 		result->keys = NULL;
 		return;
 	}
@@ -6179,6 +6188,7 @@ delta_finish(LiveQuery *q, Snapshot snap)
 	MemoryContext old;
 
 	d->outcome = NULL;
+	d->weighed = false;
 	q->lock_waits = 0;
 	charge_probe(q, o->elapsed_ms);
 	old = MemoryContextSwitchTo(r->seed_cxt);
@@ -6635,6 +6645,7 @@ take_turn(LiveQuery *q)
 		q->delta->check = false;
 		q->delta->rerun = false;
 		q->delta->outcome = NULL;
+		q->delta->weighed = false;
 	}
 	clear_dirty(q);
 	q->held = false;
@@ -7473,6 +7484,9 @@ typedef struct ProbeTurn
 	double		elapsed_us;
 } ProbeTurn;
 
+/* Set where a probe gives way to an invalidation, so that the runs it sends its queries to are counted as what an invalidation cost. */
+static bool probe_met_invalidation = false;
+
 static bool
 probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 {
@@ -7486,6 +7500,7 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 	bool		put_off = false;
 	MemoryContext cxt = AllocSetContextCreate(batch, "kyber probes", ALLOCSET_DEFAULT_SIZES);
 
+	probe_met_invalidation = false;
 	MemoryContextSwitchTo(batch);
 	members = lcons(q, list_delete_ptr(list_copy(k->delta_batch), q));
 	list_free(k->delta_batch);
@@ -7558,7 +7573,10 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 		AcceptInvalidationMessages();
 		seen = invalidations;
 		if (cplan == NULL || !kyber_delta_tie(k->delta, k->plan))
+		{
+			probe_met_invalidation = true;
 			elog(ERROR, "kyber: the statement's classification is not current");
+		}
 		stmt = kyber_probe_stmt(k->delta, k->plan, q->nptypes);
 		foreach(lc, stmt->rtable)
 		{
@@ -7569,7 +7587,10 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 		}
 		/* Its locks held, before it reads: whatever reaches it since the batch's snapshot, a TRUNCATE's or a rewrite's among them, sends it to a run. That covers the types verified and the plan revalidated since, which only such a message can make stale. */
 		if (probe_invalidated(batch_invalidations, stmt, false, &rels))
+		{
+			probe_met_invalidation = true;
 			elog(ERROR, "kyber: a relation the probe reads, or the catalog, changed since the batch's snapshot, perhaps by a TRUNCATE it does not show");
+		}
 		can_share = kyber_plan_shares_a_run(stmt);
 		for (i = 0; i < q->nptypes && can_share; i++)
 			can_share = parameter_runs_no_check(q->ptypes[i]);
@@ -7709,7 +7730,10 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 				check_rerun_limit();
 				probes++;
 				if (probe_invalidated(batch_invalidations, stmt, kyber_capture_starts() > 0, &rels))
+				{
+					probe_met_invalidation = true;
 					elog(ERROR, "kyber: an invalidation that reaches the probe arrived during it");
+				}
 				if (capture && kyber_capture_refused())
 					elog(ERROR, "kyber: a probe was refused");
 				if (!capture && kyber_capture_starts() > 0)
@@ -7896,7 +7920,11 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 				put_off = true;
 			}
 			else if (!blocked && (whole || m == failed))
+			{
 				m->delta->rerun = true;
+				if (probe_met_invalidation)
+					delta_revalidations++;
+			}
 			else
 				k->delta_batch = lappend(k->delta_batch, m);
 		}
@@ -8112,7 +8140,8 @@ run_batch(void)
 					q->delta->rerun = true;
 					continue;
 				}
-				if (nkeys * q->delta->change_cost > q->delta->run_cost && ++q->delta->cost_runs % 16 != 0)
+				/* A turn counts once, however many batches it waits through: one whose commit is not visible yet, or that a cap leaves for the next, is weighed again, and counted again it would move the sixteenth turn on. */
+				if (nkeys * q->delta->change_cost > q->delta->run_cost && (q->delta->weighed ? q->delta->cost_runs : ++q->delta->cost_runs) % 16 != 0)
 				{
 					q->delta->rerun = true;
 					delta_breaks++;
@@ -8120,6 +8149,7 @@ run_batch(void)
 				}
 				if (nkeys * q->delta->change_cost <= q->delta->run_cost)
 					q->delta->cost_runs = 0;
+				q->delta->weighed = true;
 			}
 			q->kept->delta_batch = lappend(q->kept->delta_batch, q);
 			will_probe = true;
@@ -8133,8 +8163,16 @@ run_batch(void)
 
 		if (!probe_catch_up(&advanced))
 			foreach(lc, dirty)
-				if (((LiveQuery *) lfirst(lc))->delta)
-					((LiveQuery *) lfirst(lc))->delta->rerun = true;
+			{
+				DeltaQuery *d = ((LiveQuery *) lfirst(lc))->delta;
+
+				if (d == NULL)
+					continue;
+				/* A catalog change on its way through decoding costs each query it sends to a run what an invalidation costs. */
+				if (!d->rerun && d->changes != NIL)
+					delta_revalidations++;
+				d->rerun = true;
+			}
 		if (advanced)
 			ran = true;
 	}

@@ -1500,6 +1500,8 @@ describe("the delta path", { skip }, () => {
         assert.equal(live.data.length, after, `${what}: reflected`);
         assert.ok(states.every((n) => n === 40 || n === after), `${what}: every state delivered is one Postgres returned, all 40 rows or ${after}: ${JSON.stringify(states)}`);
         assert.equal(b.deltas - a.deltas, probed ? 1 : 0, probed ? `${what}: the probe went on` : `${what}: the change after the snapshot went to a run`);
+        // A run an invalidation cost is counted as one, which a test that counts what a change cost allows for.
+        if (!probed) assert.ok(b.delta_revalidations > a.delta_revalidations, `${what}: the run it gave way to is counted as an invalidation's`);
         await live.close();
       }
     } finally {
