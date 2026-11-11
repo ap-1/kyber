@@ -8,6 +8,8 @@ set -euo pipefail
 major="${1:?a Postgres major version}"
 . /etc/os-release
 pin=""
+# A try that was stopped part way can leave dpkg mid-install, which apt refuses to go on from.
+sudo dpkg --configure -a > /dev/null 2>&1 || true
 [ "$major" = 19 ] && pin="=19~rc1-1.pgdg$VERSION_ID+1"
 
 sudo install -d /usr/share/postgresql-common/pgdg
