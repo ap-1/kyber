@@ -1061,6 +1061,37 @@ describe("the delta path", { skip }, () => {
     await Promise.all([lives[0]!.close(), lives[2]!.close(), slow.close()]);
   });
 
+  // A run that meets a lock is put off with the commits it was to answer, and a run is what they still need: one that reached a table the query reads beside its driving table holds no change a probe could apply. A change to the driving table that comes meanwhile must not make the query's turn a probe over a result that lacks them.
+  test("a run put off by a lock still runs in its turn, though a change to its driving table came meanwhile", async () => {
+    await sql.query("create table delta_lk_a (id int primary key, g int not null) with (autovacuum_enabled = false)");
+    await sql.query("create table delta_lk_c (x int, y int) with (autovacuum_enabled = false)");
+    await sql.query("insert into delta_lk_a select i, i % 10 from generate_series(1, 40) i");
+    await sql.query("insert into delta_lk_c select x, 0 from generate_series(0, 9) x");
+    await sql.query("analyze delta_lk_a, delta_lk_c");
+    const settings = { plan_cache_mode: "force_generic_plan", enable_hashjoin: "off", enable_mergejoin: "off", enable_memoize: "off", enable_indexscan: "off", enable_bitmapscan: "off" };
+    const text = "select a.id, c.y from delta_lk_a a join delta_lk_c c on c.x = a.g order by 1, 2";
+    const live = await sql.as({ settings }).watch<{ id: number; y: number }>(text, []);
+    await live.sync();
+    await same(live, text, [], () => sql.query("update delta_lk_a set g = g where id = 5"), delta, "a change to the driving table is probed");
+    const holder = new Postgres(db, { max: 1 });
+    try {
+      await holder.transaction(async (tx) => {
+        // The driving table locked first, so that the run the next commit needs meets the lock and is put off.
+        await tx.query("lock table delta_lk_a in access exclusive mode");
+        await sql.query("update delta_lk_c set y = 1 where x = 3");
+        // Past kyber.rerun_lock_timeout (50 ms): the run waits that long for the lock, then is put off.
+        await sleep(400);
+        // A change to the driving table, which commits with the lock's release.
+        await tx.query("update delta_lk_a set g = g where id = 7");
+      });
+      await live.sync();
+      assert.deepEqual(live.data, await sql.query(text), "the result is a fresh run's: the joined table's change is in it");
+    } finally {
+      await holder.end();
+      await live.close();
+    }
+  });
+
   test("a probe that meets a lock a migration waits for puts its query off, its changes kept, and probes once the lock is gone", async () => {
     const t = await table();
     const text = `select id, title from ${t} where owner = 33 order by id`;
