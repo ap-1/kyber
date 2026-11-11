@@ -285,10 +285,12 @@ describe("tenants of one server", { skip, concurrency: false }, () => {
   // A probation failure is a bug's evidence, and a server log travels further than the rows it is about: at WARNING it says how the two results differ by counts and short hashes of the keys, and gives the keys' values and the columns that differ only at DEBUG1.
   test("a result built wrong on probation is logged by counts and key hashes, its values only at DEBUG1, which a build with -DKYBER_FAULTS plants", { timeout: 60_000 }, async (t) => {
     const settings = { "kyber.delta_faults": "1", "kyber.delta_probation": "3", "kyber.delta_check_seconds": "0", "kyber.delta_scrub_share": "0" };
+    // Asked before the setting is given: a server started with it holds it as a placeholder, which a build without the fault has too.
+    await fresh();
+    if ((await open("postgres", "victim").query<{ d: string | null }>("select current_setting('kyber.delta_faults', true) as d"))[0]!.d === null) return t.skip("kyber was built without -DKYBER_FAULTS, which this test needs");
     for (const [level, values] of [["warning", false], ["debug1", true]] as const) {
       await fresh({ ...settings, log_min_messages: level });
       const db = open("postgres", "victim");
-      if ((await db.query<{ d: string | null }>("select current_setting('kyber.delta_faults', true) as d"))[0]!.d === null) return t.skip("kyber was built without -DKYBER_FAULTS, which this test needs");
       const text = `select id, v from t where id <= 10 order by id`;
       const live = await db.watch<{ id: number; v: string }>(text, [], { key: (r) => r.id });
       await live.sync();
