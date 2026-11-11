@@ -1440,8 +1440,8 @@ describe("the delta path", { skip }, () => {
     }
   });
 
-  // TRUNCATE and the table-rewriting forms of ALTER TABLE are not MVCC-safe: once one commits, a scan under an older snapshot reads the table's new storage. A probe whose snapshot does not show it would work a change out against rows that were never so.
-  test("a probe reads nothing a TRUNCATE or a table rewrite left after its batch's snapshot: the query runs, which a build with -DKYBER_FAULTS pauses a probe to show", { timeout: 60_000 }, async (t) => {
+  // TRUNCATE and the table-rewriting forms of ALTER TABLE are not MVCC-safe: once one commits, a scan under an older snapshot reads the table's new storage. A probe whose snapshot does not show it would work a change out against rows that were never so. So a probe gives way to a run when a message since its batch's snapshot names a relation it reads, or names none; one of a table it does not read costs it nothing.
+  test("a probe reads nothing a TRUNCATE or a table rewrite left after its batch's snapshot, in a joined table or a partition, and goes on past a table it does not read, which a build with -DKYBER_FAULTS pauses a probe to show", { timeout: 120_000 }, async (t) => {
     const [{ pause }] = (await sql.query<{ pause: string | null }>("select current_setting('kyber.probe_pause', true) as pause")) as [{ pause: string | null }];
     if (pause === null) return t.skip("kyber was built without -DKYBER_FAULTS, whose kyber.probe_pause lets a commit land between a batch's snapshot and its probes");
     const restart = async () => {
@@ -1450,37 +1450,56 @@ describe("the delta path", { skip }, () => {
     };
     await sql.query("create table delta_tr_a (id int primary key, g int not null) with (autovacuum_enabled = false)");
     await sql.query("create table delta_tr_c (x int, y int) with (autovacuum_enabled = false)");
+    await sql.query("create table delta_tr_p (x int, y int) partition by range (x)");
+    await sql.query("create table delta_tr_p_lo partition of delta_tr_p for values from (0) to (5) with (autovacuum_enabled = false)");
+    await sql.query("create table delta_tr_p_hi partition of delta_tr_p for values from (5) to (10) with (autovacuum_enabled = false)");
+    await sql.query("create table delta_tr_other (x int) with (autovacuum_enabled = false)");
     await sql.query("insert into delta_tr_a select i, i % 10 from generate_series(1, 40) i");
     await sql.query("analyze delta_tr_a");
     // A nested loop over both, on its generic plan: the probe's shape.
     const settings = { plan_cache_mode: "force_generic_plan", enable_hashjoin: "off", enable_mergejoin: "off", enable_memoize: "off", enable_indexscan: "off", enable_bitmapscan: "off" };
-    const text = "select a.id, c.y from delta_tr_a a join delta_tr_c c on c.x = a.g order by 1, 2";
+    // What commits while the probe is paused, in the table it joins, and the rows the join has after it: a run, or a probe that goes on.
+    const cases = [
+      { joined: "delta_tr_c", ddl: ["truncate delta_tr_c"], after: 0, probed: false },
+      { joined: "delta_tr_c", ddl: ["alter table delta_tr_c alter column y type int using y"], after: 40, probed: false },
+      { joined: "delta_tr_p", ddl: ["truncate delta_tr_p_lo"], after: 20, probed: false },
+      { joined: "delta_tr_p", ddl: ["truncate delta_tr_p"], after: 0, probed: false },
+      { joined: "delta_tr_p", ddl: ["alter table delta_tr_p alter column y type int using y"], after: 40, probed: false },
+      // A function names no relation: what it changes, the probe may read.
+      { joined: "delta_tr_c", ddl: ["create function delta_tr_f() returns int language sql immutable as 'select 1'"], after: 40, probed: false },
+      // An ANALYZE that moves a table's statistics, as autovacuum's does: a table the probe does not read.
+      { joined: "delta_tr_c", ddl: ["insert into delta_tr_other values (1)", "analyze delta_tr_other"], after: 40, probed: true },
+    ];
     await admin.query("alter database kyber_test_delta set kyber.probe_pause = 1000");
     await restart();
     try {
-      for (const [ddl, after] of [["truncate delta_tr_c", 0], ["alter table delta_tr_c alter column y type int using y", 40]] as const) {
-        await sql.query("insert into delta_tr_c select x, 0 from generate_series(0, 9) x");
+      for (const { joined, ddl, after, probed } of cases) {
+        const what = ddl.join("; ");
+        await sql.query(`delete from ${joined}`);
+        await sql.query(`insert into ${joined} select x, 0 from generate_series(0, 9) x`);
+        const text = `select a.id, c.y from delta_tr_a a join ${joined} c on c.x = a.g order by 1, 2`;
         const live = await sql.as({ settings }).watch<{ id: number; y: number }>(text, []);
         const reader = new Reader(live);
         await live.sync();
         assert.equal(live.data.length, 40);
-        await same(live, text, [], () => sql.query("update delta_tr_a set g = g where id = 5"), delta, `${ddl}: a change by the path, its probe paused`);
+        await same(live, text, [], () => sql.query("update delta_tr_a set g = g where id = 5"), delta, `${what}: a change by the path, its probe paused`);
         reader.drain();
         const a = await server();
-        // The change commits, the worker takes its batch's snapshot and pauses before its probe; the other commits meanwhile.
+        // The change commits, the worker takes its batch's snapshot and pauses before its probe; the rest commits meanwhile.
         await sql.query("update delta_tr_a set g = g where id = 7");
         await sleep(300);
-        await sql.query(ddl);
+        for (const statement of ddl) await sql.query(statement);
         await live.sync();
         const states = reader.drain().map((b) => b.value.length);
         const b = await server();
-        assert.equal(live.data.length, after, `${ddl}: reflected`);
-        assert.ok(states.every((n) => n === 40 || n === after), `${ddl}: every state delivered is one Postgres returned, all 40 rows or ${after}: ${JSON.stringify(states)}`);
-        assert.equal(b.deltas, a.deltas, `${ddl}: the change after the snapshot went to a run`);
+        assert.equal(live.data.length, after, `${what}: reflected`);
+        assert.ok(states.every((n) => n === 40 || n === after), `${what}: every state delivered is one Postgres returned, all 40 rows or ${after}: ${JSON.stringify(states)}`);
+        assert.equal(b.deltas - a.deltas, probed ? 1 : 0, probed ? `${what}: the probe went on` : `${what}: the change after the snapshot went to a run`);
         await live.close();
       }
     } finally {
       await admin.query("alter database kyber_test_delta reset kyber.probe_pause");
+      await sql.query("drop function if exists delta_tr_f()");
       await restart();
     }
   });

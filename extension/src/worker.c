@@ -78,6 +78,7 @@
 #include "catalog/pg_db_role_setting.h"
 #include "catalog/pg_language.h"
 #include "catalog/pg_proc.h"
+#include "catalog/partition.h"
 #include "catalog/pg_type.h"
 #include "commands/dbcommands.h"
 #include "commands/defrem.h"
@@ -2082,6 +2083,21 @@ static MemoryContext row_cxt = NULL;
 static uint64 invalidations = 1;
 
 /*
+ * What each of the last invalidations named, by the count it brought `invalidations` to: a relation, nothing a probe reads (a message of a name no run watched, which the relation's own message comes with), or anything at all (a relcache reset, a type, function, role or other catalog row, a setting). A probe gives way to what came since its batch's snapshot only where it can change what the probe reads, so that a table it does not read, analyzed or vacuumed, costs it nothing.
+ */
+#define NAMED_RING 1024
+#define NAMES_NOTHING ((int64) 0)
+#define NAMES_ANYTHING ((int64) -1)
+static int64 named[NAMED_RING];
+
+static void
+count_invalidation(int64 what)
+{
+	invalidations++;
+	named[invalidations % NAMED_RING] = what;
+}
+
+/*
  * One process decodes and reruns, and the two see the catalogs at different times: decoding as of each
  * commit it replays, a rerun as of now. Their caches agree except while a catalog change is committed
  * and not yet decoded, when a relation cached under one would be wrong under the other: a rerun could
@@ -2162,7 +2178,7 @@ count_relcache_invalidation(Datum arg, Oid relid)
 	/* Emptying the caches changes no catalog: what changed one came as its own message. */
 	if (emptying_caches)
 		return;
-	invalidations++;
+	count_invalidation(OidIsValid(relid) ? (int64) relid : NAMES_ANYTHING);
 	catalog_moved = true;
 }
 
@@ -2179,10 +2195,12 @@ catalog_invalidation(Datum arg, int cacheid, uint32 hashvalue)
 {
 	bool		queued = SharedInvalidMessageCounter != messages_seen;
 	int			i;
+	uint64		name_key = watch_key(RELNAMENSP, hashvalue);
 
 	if (emptying_caches)
 		return;
-	invalidations++;
+	/* A relation's name comes with the relation's own message, which says what a probe needs; one a run watched can change what a statement reads, as any other catalog row can. */
+	count_invalidation(cacheid == RELNAMENSP && hashvalue != 0 && catalog_watches != NULL && hash_search(catalog_watches, &name_key, HASH_FIND, NULL) == NULL ? NAMES_NOTHING : NAMES_ANYTHING);
 	catalog_moved = true;
 	if (!queued)
 		return;
@@ -3946,9 +3964,93 @@ plan_bytes(SPIPlanPtr plan)
 static Snapshot batch_snapshot = NULL;
 
 /*
- * The cache invalidations counted when the batch's snapshot was taken. TRUNCATE and a table rewrite are not MVCC-safe: once one commits, a scan under an older snapshot reads the table's new storage, as if the rows had always been so. A probe works a change out against the rows held, so it must read nothing such a commit left since the snapshot; one that took in an invalidation since gives way to a run, whose result is what Postgres returns.
+ * The cache invalidations counted when the batch's snapshot was taken. TRUNCATE and a table rewrite are not MVCC-safe: once one commits, a scan under an older snapshot reads the table's new storage, as if the rows had always been so. A probe works a change out against the rows held, so it must read nothing such a commit left since the snapshot: one that took in an invalidation since of a relation it reads, or one no relation names, gives way to a run, whose result is what Postgres returns (probe_invalidated).
  */
 static uint64 batch_invalidations = 0;
+
+/*
+ * The relations the probe of `stmt` reads, with each one's indexes and TOAST and, for a partition, its ancestors: every relation whose storage a TRUNCATE or a rewrite can swap under the batch's snapshot. A view's relation is among them, and so is each partition the plan kept.
+ */
+static List *
+probe_relations(PlannedStmt *stmt)
+{
+	List	   *rels = NIL;
+	ListCell   *lc;
+	int			n;
+	int			i;
+
+	foreach(lc, stmt->rtable)
+	{
+		RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
+
+		if (rte->rtekind == RTE_RELATION || (rte->rtekind == RTE_SUBQUERY && OidIsValid(rte->relid)))
+			rels = list_append_unique_oid(rels, rte->relid);
+	}
+	foreach(lc, stmt->relationOids)
+		rels = list_append_unique_oid(rels, lfirst_oid(lc));
+	n = list_length(rels);
+	for (i = 0; i < n; i++)
+	{
+		Oid			relid = list_nth_oid(rels, i);
+		Relation	rel = RelationIdGetRelation(relid);
+
+		if (!RelationIsValid(rel))
+			continue;
+		rels = list_concat_unique_oid(rels, RelationGetIndexList(rel));
+		if (OidIsValid(rel->rd_rel->reltoastrelid))
+		{
+			Relation	toast = RelationIdGetRelation(rel->rd_rel->reltoastrelid);
+
+			rels = list_append_unique_oid(rels, rel->rd_rel->reltoastrelid);
+			if (RelationIsValid(toast))
+			{
+				rels = list_concat_unique_oid(rels, RelationGetIndexList(toast));
+				RelationClose(toast);
+			}
+		}
+		if (rel->rd_rel->relispartition)
+			rels = list_concat_unique_oid(rels, get_partition_ancestors(relid));
+		RelationClose(rel);
+	}
+	return rels;
+}
+
+/*
+ * Whether an invalidation counted since `from` can change what the probe of `stmt` reads: one that names a relation it reads, or any relation once `nested` (a function's own executor ran under it, reading what no plan names), or one that names none. `*rels` keeps its relations once a message that names one asks for them. Those the ring no longer holds count.
+ */
+static bool
+probe_invalidated(uint64 from, PlannedStmt *stmt, bool nested, List **rels)
+{
+	uint64		c;
+	bool		names_one = false;
+
+	if (invalidations <= from)
+		return false;
+	if (invalidations - from >= NAMED_RING)
+		return true;
+	for (c = from + 1; c <= invalidations; c++)
+	{
+		int64		what = named[c % NAMED_RING];
+
+		if (what == NAMES_ANYTHING)
+			return true;
+		names_one |= what != NAMES_NOTHING;
+	}
+	if (!names_one)
+		return false;
+	if (nested)
+		return true;
+	if (*rels == NIL)
+		*rels = probe_relations(stmt);
+	for (c = from + 1; c <= invalidations; c++)
+	{
+		int64		what = named[c % NAMED_RING];
+
+		if (what > 0 && list_member_oid(*rels, (Oid) what))
+			return true;
+	}
+	return false;
+}
 
 #ifdef KYBER_FAULTS
 /* What is left of kyber.probe_faults since the worker started or reloaded. */
@@ -7420,6 +7522,7 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 		const Oid  *driving;
 		int			ndriving = kyber_delta_driving(k->delta, &driving);
 		StringInfoData others;
+		List	   *rels = NIL;
 		ProbeTurn  *turns = palloc0(sizeof(ProbeTurn) * list_length(members));
 		int			nturns = 0;
 		instr_time	probes_started;
@@ -7447,8 +7550,6 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 		}
 #endif
 		AcceptInvalidationMessages();
-		if (invalidations != batch_invalidations)
-			elog(ERROR, "kyber: the catalog changed since the batch's snapshot, perhaps by a TRUNCATE it does not show");
 		if (k->verified != invalidations)
 			verify_kept_types(q, cxt, invalidations);
 		prepare_kept_plan(q);
@@ -7456,7 +7557,7 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 		cplan = SPI_plan_get_cached_plan(k->plan);
 		AcceptInvalidationMessages();
 		seen = invalidations;
-		if (cplan == NULL || k->verified != seen || !kyber_delta_tie(k->delta, k->plan))
+		if (cplan == NULL || !kyber_delta_tie(k->delta, k->plan))
 			elog(ERROR, "kyber: the statement's classification is not current");
 		stmt = kyber_probe_stmt(k->delta, k->plan, q->nptypes);
 		foreach(lc, stmt->rtable)
@@ -7466,7 +7567,10 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 			if ((rte->rtekind == RTE_RELATION || (rte->rtekind == RTE_SUBQUERY && OidIsValid(rte->relid))) && rte->rellockmode != NoLock)
 				LockRelationOid(rte->relid, rte->rellockmode);
 		}
-		can_share = invalidations == seen && kyber_plan_shares_a_run(stmt);
+		/* Its locks held, before it reads: whatever reaches it since the batch's snapshot, a TRUNCATE's or a rewrite's among them, sends it to a run. That covers the types verified and the plan revalidated since, which only such a message can make stale. */
+		if (probe_invalidated(batch_invalidations, stmt, false, &rels))
+			elog(ERROR, "kyber: a relation the probe reads, or the catalog, changed since the batch's snapshot, perhaps by a TRUNCATE it does not show");
+		can_share = kyber_plan_shares_a_run(stmt);
 		for (i = 0; i < q->nptypes && can_share; i++)
 			can_share = parameter_runs_no_check(q->ptypes[i]);
 		if (!can_share)
@@ -7525,8 +7629,8 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 		ev = kyber_delta_eval_begin(k->delta, q->nptypes, q->ptypes);
 		qd = CreateQueryDesc(stmt, q->query, GetActiveSnapshot(), InvalidSnapshot, &dest.pub, params, NULL, 0);
 		ExecutorStart(qd, EXEC_FLAG_REWIND);
-		if (!capture)
-			kyber_capture_count_starts(true);
+		/* An executor a function starts reads what no plan names: counted under every probe. */
+		kyber_capture_count_starts(true);
 		no_param = list_length(stmt->paramExecTypes);
 		initStringInfo(&others);
 		INSTR_TIME_SET_CURRENT(probes_started);
@@ -7604,8 +7708,8 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 				MemoryContextSwitchTo(cxt);
 				check_rerun_limit();
 				probes++;
-				if (invalidations != seen)
-					elog(ERROR, "kyber: an invalidation arrived during a probe");
+				if (probe_invalidated(batch_invalidations, stmt, kyber_capture_starts() > 0, &rels))
+					elog(ERROR, "kyber: an invalidation that reaches the probe arrived during it");
 				if (capture && kyber_capture_refused())
 					elog(ERROR, "kyber: a probe was refused");
 				if (!capture && kyber_capture_starts() > 0)
@@ -8338,7 +8442,7 @@ sweep_catalog_changes(XLogRecPtr decoded)
 		if (read_role_settings())
 		{
 			catalog_changed = true;
-			invalidations++;
+			count_invalidation(NAMES_ANYTHING);
 		}
 	}
 	if (database_changed)
@@ -9306,7 +9410,7 @@ kyber_worker_main(Datum arg)
 #endif
 			/* A reload can change a setting a result reads (search_path, a default the subscriber did not set): every query runs again, as after a catalog change. A setting the parser folds is in the delta path's classification too, so it is made again. */
 			catalog_changed = true;
-			invalidations++;
+			count_invalidation(NAMES_ANYTHING);
 		}
 		/* Turned off, it ends; its clients learn of it by the epoch, and from kyber.subscribe's refusal when they subscribe again. */
 		if (!kyber_worker_enabled)
