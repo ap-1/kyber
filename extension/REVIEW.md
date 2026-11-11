@@ -120,12 +120,16 @@ A relcache or syscache callback fires for every message the process takes in, ot
 
 ### Invalidation counts and the snapshot they guard
 
-A guard that compares invalidation counts must record its count when the snapshot it protects is taken. It compares after the last `AcceptInvalidationMessages` before the read.
+A guard that compares invalidation counts must record its count when the snapshot it protects is taken. It compares after the last `AcceptInvalidationMessages` before the read. It gives way only to a message that can change what it guards: one naming a relation the read reaches, or one it cannot tie to a relation. A bare count also gives way to every other session's `ANALYZE` and to autovacuum.
 
-- **Taught by:** a TRUNCATE or table rewrite that committed after a batch's snapshot and before its probe read the catalog. Its invalidation was taken in by `AcceptInvalidationMessages` before the guard recorded its count, so the probe read the new, empty storage under the old snapshot (0e8bb78).
+- **Taught by:**
+  - A TRUNCATE or table rewrite that committed after a batch's snapshot and before its probe read the catalog. Its invalidation was taken in by `AcceptInvalidationMessages` before the guard recorded its count, so the probe read the new, empty storage under the old snapshot (0e8bb78).
+  - That guard then compared bare counts, as the probe's other checks did. Under an `ANALYZE` of an unrelated table every millisecond, half of a statement's probes gave way to runs, and a message taken in while the probe took its locks marked the statement as needing a run per query for good (d5f45fb, on `probe-narrow`).
 - **Check:**
   - The count is read where the snapshot is taken, with nothing in between that can take in messages: `StartTransactionCommand`, a lock or a catalog read.
   - The comparison comes after the last accept before the read.
+  - The guard asks what the messages since its count named (`probe_invalidated`), not whether the count moved. The relations it checks are every one the read reaches: those in the plan's range table and `relationOids`, their indexes and TOAST, and a partition's ancestors. A message that names no relation (a relcache reset, an overflowed queue, a syscache row other than a name no run watched, a setting) gives way. So does any relation's message once something outside the plan read under it, such as a function's own executor.
+  - A new kind of message whose effect is in doubt gives way.
 
 ### Catalog changes that are not MVCC-safe
 
