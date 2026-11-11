@@ -19,7 +19,7 @@ preload="${KYBER_CI_PRELOAD:-1}"
 # Below Linux's ephemeral range (32768 on), which a client's own end of a connection can take: a server binding a port there can find it in use. The tests' own servers take this port + 40 and on.
 port=$((15300 + major))
 url="postgres://postgres@127.0.0.1:$port/postgres"
-log="/tmp/kyber-cluster-$port.log"
+server_log="/tmp/kyber-cluster-$port.log"
 logs="${RUNNER_TEMP:-/tmp}/kyber-matrix"
 mkdir -p "$logs"
 failures=()
@@ -93,7 +93,7 @@ restart() {
   local stamp row
   stamp=$(date +%s)
   if [ -d "/tmp/kyber-cluster-$port" ]; then
-    LANG=C.UTF-8 "$bin/pg_ctl" -D "/tmp/kyber-cluster-$port" -o "-p $port -k /tmp" -l "$log" -w restart > /dev/null
+    LANG=C.UTF-8 "$bin/pg_ctl" -D "/tmp/kyber-cluster-$port" -o "-p $port -k /tmp" -l "$server_log" -w restart > /dev/null
   else
     if [ "$preload" = 1 ]; then KYBER_PRELOAD=1 scripts/cluster.sh start "$bin" "$port" > /dev/null; else scripts/cluster.sh start "$bin" "$port" > /dev/null; fi
   fi
@@ -110,15 +110,15 @@ allowed_skip='KYBER_FAULTS|needs server_version_num|need Postgres 1[0-9]|before 
 # Runs test files one at a time, into <logs>/<name>.log; prints what failed; says what is wrong with the run, if anything, in <logs>/<name>.verdict, a line each.
 #
 # A file with a failure runs once more, alone. A failure that comes back fails the job; one that does not is reported as flaky, as a warning in the run's annotations and summary, and the job goes on. Several tests weigh what a probe and a run cost, or race a timer, on a machine whose speed varies from run to run, and a gate that fails on those would be ignored. A crash is never forgiven this way: the server's log is read for signals after every part.
-run_tests() { # <log> <node --test options and files>
-  local log="$1"
+run_tests() { # <output file> <node --test options and files>
+  local out="$1"
   shift
   # KYBER_TEST_PG_LOG is the server's log, which a test can read for what a process said. A test that hangs ends the run with what it had printed, in time to keep the logs: --test-timeout fails the test, and timeout is for a process that will not end even so.
-  (cd kybersql && KYBER_TEST_BIN="$bin" KYBER_TEST_PORT=$((port + 40)) KYBER_TEST_PG="$url" KYBER_TEST_PG_LOG="$log" KYBER_ORACLE="$rounds" timeout --kill-after=20 1020 node --test --test-reporter=spec --test-concurrency=1 --test-timeout=840000 "$@" > "$log" 2>&1)
+  (cd kybersql && KYBER_TEST_BIN="$bin" KYBER_TEST_PORT=$((port + 40)) KYBER_TEST_PG="$url" KYBER_TEST_PG_LOG="$server_log" KYBER_ORACLE="$rounds" timeout --kill-after=20 1020 node --test --test-reporter=spec --test-concurrency=1 --test-timeout=840000 "$@" > "$out" 2>&1)
   local status=$?
   if [ "$status" = 124 ] || [ "$status" = 137 ]; then
     echo "did not end in 17 minutes; it last printed:"
-    tail -5 "$log" | cut -c1-200
+    tail -5 "$out" | cut -c1-200
   fi
   return "$status"
 }
@@ -160,6 +160,8 @@ tests() { # <name> <node --test options and files>
       echo "::warning title=Flaky on Postgres $major::${t:0:200} failed, then passed when it ran again alone"
       echo "| flaky | ${t:0:200} |  |" >> "$summary"
     done <<< "$failed_tests"
+    # The job keeps its logs, the server's among them, as a failed one does: what failed once is read from them.
+    echo "KYBER_FLAKY=1" >> "${GITHUB_ENV:-/dev/null}"
   else
     sed -n '/^✖ failing tests/,$p' "$logs/$name-again.log" | grep -E '^✖ ' | cut -c1-200 | head -20
     echo "$name: the tests failed, and again when their files ran alone" >> "$logs/$name.verdict"
@@ -189,7 +191,7 @@ if [ "$part" = build ]; then
 fi
 
 begin "Start a cluster"
-if restart; then finish start ""; else cat "$log" | tail -20; finish start "the server did not start"; give_up; fi
+if restart; then finish start ""; else tail -20 "$server_log"; finish start "the server did not start"; give_up; fi
 psql_ -c "drop extension if exists kyber cascade" -c "create extension kyber" 2>&1 | grep -v NOTICE
 
 if [ "$part" = shared ]; then
@@ -243,7 +245,7 @@ else
 fi
 
 # A process that died of a signal (but SIGKILL, which tests send), or an assertion that failed (an assertion build's TRAP, which ends its process with SIGABRT).
-crashes="$( { grep 'TRAP:' "$log"; grep 'terminated by signal' "$log" | grep -v 'signal 9'; } | sed -E 's/^.* (background worker|server process|client backend|TRAP:)/\1/' | sort | uniq -c | head -5)"
+crashes="$( { grep 'TRAP:' "$server_log"; grep 'terminated by signal' "$server_log" | grep -v 'signal 9'; } | sed -E 's/^.* (background worker|server process|client backend|TRAP:)/\1/' | sort | uniq -c | head -5)"
 if [ -n "$crashes" ]; then
   stage_began=$SECONDS
   echo "$crashes"
