@@ -205,6 +205,95 @@ describe("live queries", { skip }, () => {
     await assert.rejects(sql.watch(unordered), (e) => e instanceof LiveError && /total order/.test(e.message) && /ORDER BY/.test(e.message));
   });
 
+  // A Standard Query as a producer writes one, whose cardinality says how many rows it returns: each row's one column, as text, through `decode`.
+  const standardQuery = <Q>(text: string, decode: (rows: readonly (readonly (string | null)[])[]) => unknown, members: object = {}) =>
+    ({ "~standard": { version: 1, vendor: "test", query: { dialect: "postgres", text, encode: () => [], decode, ...members } } }) as unknown as Q;
+
+  test("one row whose value is an array: not refused for its order, and a change is a value, not row events", async () => {
+    type Ids = StandardQueryV1<{}, number[], "postgres"> & { readonly "~standard": { readonly query: { readonly cardinality: "one" } } };
+    const q = standardQuery<Ids>(`select coalesce(array_agg(id order by id), '{}')::text from ${t}_todos where owner = 11`, (rows) => JSON.parse(rows[0]![0]!.replace("{", "[").replace("}", "]")), { cardinality: "one" });
+    const handled: string[] = [];
+    const live = await sql.watch(q, undefined, { onChanged: (e) => handled.push(`changed to ${e.value}`), onValue: (v) => handled.push(`value ${v}`) });
+    const reader = new Reader(live);
+    await reader.next(); // the first result
+    assert.deepEqual(live.initialData, []);
+    await sql.query(`insert into ${t}_todos values (1100, 11, 'a', false), (1101, 11, 'b', false)`);
+    const b = await reader.next();
+    assert.deepEqual(b.events, [{ kind: "changed", value: [1100, 1101], previous: [], txids: b.txids }]);
+    assert.deepEqual(live.data, [1100, 1101]);
+    await sql.query(`delete from ${t}_todos where id = 1100`);
+    const c = await reader.next();
+    assert.deepEqual(c.events, [{ kind: "changed", value: [1101], previous: [1100, 1101], txids: c.txids }]);
+    assert.deepEqual(live.data, [1101]);
+    assert.deepEqual(live.initialData, []);
+    assert.deepEqual(handled, ["changed to 1100,1101", "value 1100,1101", "changed to 1101", "value 1101"]);
+    await live.close();
+    await sql.query(`delete from ${t}_todos where owner = 11`);
+  });
+
+  test("at most one row, whose value is an array or null: a value at both", async () => {
+    type Ids = StandardQueryV1<{}, number[] | null, "postgres"> & { readonly "~standard": { readonly query: { readonly cardinality: "maybeOne" } } };
+    const q = standardQuery<Ids>(`select array_agg(id)::text from ${t}_todos where owner = 12 group by owner`, (rows) => (rows[0] ? JSON.parse(rows[0][0]!.replace("{", "[").replace("}", "]")) : null), { cardinality: "maybeOne" });
+    const live = await sql.watch(q);
+    const reader = new Reader(live);
+    await reader.next(); // the first result
+    assert.equal(live.data, null);
+    await sql.query(`insert into ${t}_todos values (1200, 12, 'a', false)`);
+    const b = await reader.next();
+    assert.deepEqual(b.events, [{ kind: "changed", value: [1200], previous: null, txids: b.txids }]);
+    await sql.query(`delete from ${t}_todos where owner = 12`);
+    const c = await reader.next();
+    assert.deepEqual(c.events, [{ kind: "changed", value: null, previous: [1200], txids: c.txids }]);
+    assert.equal(live.data, null);
+    await live.close();
+  });
+
+  test("a list of bare values, whose cardinality is many: row events, and refused without a total order", async () => {
+    type Names = StandardQueryV1<{}, string[], "postgres"> & { readonly "~standard": { readonly query: { readonly cardinality: "many"; readonly ordered: true } } };
+    const text = `select title from ${t}_todos where owner = 13 order by id`;
+    const decode = (rows: readonly (readonly (string | null)[])[]) => rows.map(([title]) => title!);
+    const live = await sql.watch(standardQuery<Names>(text, decode, { cardinality: "many", ordered: true }));
+    const reader = new Reader(live);
+    await reader.next(); // the first result
+    await sql.query(`insert into ${t}_todos values (1300, 13, 'a', false), (1301, 13, 'b', false)`);
+    const b = await reader.next();
+    assert.deepEqual(b.events, [
+      { kind: "added", row: "a", newIndex: 0, txids: b.txids },
+      { kind: "added", row: "b", newIndex: 1, txids: b.txids },
+    ]);
+    assert.deepEqual(live.data, ["a", "b"]);
+    await sql.query(`delete from ${t}_todos where id = 1300`);
+    const c = await reader.next();
+    assert.deepEqual(c.events, [{ kind: "removed", row: "a", oldIndex: 0, txids: c.txids }]);
+    assert.deepEqual(live.data, ["b"]);
+    await live.close();
+    await assert.rejects(sql.watch(standardQuery<Names>(text, decode, { cardinality: "many" })), (e) => e instanceof LiveError && /total order/.test(e.message));
+    await sql.query(`delete from ${t}_todos where owner = 13`);
+  });
+
+  test("a query that says no cardinality: an array is a list, and anything else a value", async () => {
+    type Names = StandardQueryV1<{}, string[], "postgres"> & { readonly "~standard": { readonly query: { readonly ordered: true } } };
+    const live = await sql.watch(standardQuery<Names>(`select title from ${t}_todos where owner = 14 order by id`, (rows) => rows.map(([title]) => title!), { ordered: true }));
+    const count = await sql.watch(standardQuery<StandardQueryV1<{}, number, "postgres">>(`select count(*)::text from ${t}_todos where owner = 14`, (rows) => Number(rows[0]![0])));
+    const reader = new Reader(live);
+    const counts = new Reader(count);
+    await reader.next(); // the first result
+    await counts.next();
+    await sql.query(`insert into ${t}_todos values (1400, 14, 'a', false)`);
+    const b = await reader.next();
+    assert.deepEqual(b.events, [{ kind: "added", row: "a", newIndex: 0, txids: b.txids }]);
+    const c = await counts.next();
+    assert.deepEqual(c.events, [{ kind: "changed", value: 1, previous: 0, txids: c.txids }]);
+    await live.close();
+    await count.close();
+    await sql.query(`delete from ${t}_todos where owner = 14`);
+  });
+
+  test("a query that says many and decodes to no list fails, saying so", async () => {
+    const q = standardQuery<StandardQueryV1<{}, number, "postgres">>(`select count(*)::text from ${t}_todos where owner = 15`, (rows) => Number(rows[0]![0]), { cardinality: "many", ordered: true });
+    await assert.rejects(sql.watch(q), (e) => e instanceof LiveError && /cardinality is many/.test(e.message));
+  });
+
   test("an aborted signal ends the live query, and close() before the first result rejects watch()", async () => {
     const controller = new AbortController();
     const live = await sql.watch(`select count(*)::int4 as n from ${t}_todos`, [], { signal: controller.signal });

@@ -71,6 +71,12 @@ export declare namespace StandardQueryV1 {
      */
     decode(rows: readonly (readonly RawValue<Dialect>[])[]): Output;
     /**
+     * How many rows the statement returns: any number, exactly one, at most one, or none. A driver
+     * that treats a list of rows otherwise than one value reads it here, since an output that is an
+     * array may be one row's value (`select array_agg(id) from t`). Absent where it is not known.
+     */
+    readonly cardinality?: Cardinality;
+    /**
      * The output columns whose values identify each row of a result that can hold more than one:
      * no two rows of any result agree on all of them. Absent when none is known, or when the
      * result holds at most one row. Reylo infers it from the database's unique keys.
@@ -107,6 +113,9 @@ export declare namespace StandardQueryV1 {
     /** Maps one raw value of the column, never NULL, to its value in the output's rows. */
     decode(value: Exclude<RawValue<D>, null>): unknown;
   }
+
+  /** How many rows a statement returns: any number, exactly one, at most one, or none. */
+  export type Cardinality = "many" | "one" | "maybeOne" | "none";
 
   /** The database a statement is written for. */
   export type Dialect =
