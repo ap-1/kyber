@@ -6679,12 +6679,14 @@ finish_run(LiveQuery *q, RunTurn turn, LiveResult *result, ErrorData *error, Str
 	double		own_started = worker_cpu_us();
 
 	/*
-	 * It met a lock (a migration waits for one, and the table's queries queue behind it). That is no failure, and no rerun: the query stays dirty, with its commits, and its subscribers see nothing until it runs.
+	 * It met a lock (a migration waits for one, and the table's queries queue behind it). That is no failure, and no rerun: the query stays dirty, with its commits, and its subscribers see nothing until it runs. Its turn let go of the changes it held for the path, which this run was to answer, and those commits may have reached what no probe applies (a table it reads beside its driving table): a run is still what they need, though a change to its driving table comes first.
 	 */
 	if (result == NULL && met_lock_timeout(error, run_started))
 	{
 		q->txids = txids;
 		q->pending = turn.pending;
+		if (q->delta)
+			q->delta->rerun = true;
 		mark_dirty(q);
 		q->dirty_since = turn.dirty_since;
 		defer_rerun(q, Min(LOCK_RETRY_MS << Min(q->lock_waits, 10), LOCK_RETRY_MAX_MS));
@@ -6698,11 +6700,13 @@ finish_run(LiveQuery *q, RunTurn turn, LiveResult *result, ErrorData *error, Str
 	reruns++;
 	if (result == NULL && error && is_recovery_conflict(error))
 	{
-		/* The server took back what the run read: nothing is wrong with the query, and it runs again. */
+		/* The server took back what the run read: nothing is wrong with the query, and it runs again, as a run, for the commits it was to answer. */
 		leave_if_slot_wanted();
 		conflicts++;
 		q->pending = turn.pending;
 		q->txids = txids;
+		if (q->delta)
+			q->delta->rerun = true;
 		mark_dirty(q);
 		q->dirty_since = turn.dirty_since;
 		return;
