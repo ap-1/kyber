@@ -57,9 +57,17 @@ jobs:
           node-version: "24"
       - run: nub install --frozen-lockfile
         working-directory: kybersql
+      # A download from PGDG can stall without failing, and held five jobs for half an hour on 2026-11-11: each try gets five minutes.
       - name: Install Postgres ${{ matrix.postgres }}
         if: matrix.server == 'pgdg'
-        run: .github/scripts/install-postgres.sh ${{ matrix.postgres }}
+        timeout-minutes: 20
+        run: |
+          for try in 1 2 3; do
+            timeout 300 .github/scripts/install-postgres.sh ${{ matrix.postgres }} && exit 0
+            echo "::warning title=Install::installing Postgres ${{ matrix.postgres }} failed or stalled, try $try of 3"
+            sleep 15
+          done
+          exit 1
       - name: Tools to build Postgres
         if: matrix.server == 'cassert'
         run: |
