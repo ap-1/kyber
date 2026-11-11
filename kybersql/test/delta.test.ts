@@ -61,7 +61,7 @@ describe("the delta path", { skip }, () => {
     return t;
   };
   /**
-   * What a write cost, once every result reflects it. A cache invalidation the worker took in from anywhere (autovacuum, or replaying earlier DDL) costs the statement one run before it applies changes again, and the worker counts each: a run may stand for one delta then and only then.
+   * What a write cost, once every result reflects it. A cache invalidation the worker took in from anywhere (autovacuum, or replaying earlier DDL) costs each statement it reaches one run before it applies changes again, and the worker counts each: a run may stand for a delta then and only then, one for each it counted. One catalog change on its way through decoding sends every query a batch was to probe to a run, two statements' as one.
    */
   const costs = async (live: { sync(): Promise<unknown> }, write: () => PromiseLike<unknown>, cost: { reruns: number; deltas: number }, what: string) => {
     await live.sync();
@@ -70,7 +70,8 @@ describe("the delta path", { skip }, () => {
     await live.sync();
     const b = await server();
     const got = { reruns: b.reruns - a.reruns, deltas: b.deltas - a.deltas };
-    if (b.delta_revalidations !== a.delta_revalidations && got.reruns === cost.reruns + 1 && got.deltas === cost.deltas - 1) return;
+    const stood = got.reruns - cost.reruns;
+    if (stood > 0 && stood <= b.delta_revalidations - a.delta_revalidations && got.deltas === cost.deltas - stood) return;
     assert.deepEqual(got, cost, what);
   };
   /** Writes one after another, each reflected before the next, returning the worker's figures then. Each sync allows for what the turn before it was charged, which it waits out, on top of its own time: load can stretch that wait past a sync's usual allowance. */
