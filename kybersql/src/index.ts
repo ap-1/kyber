@@ -40,10 +40,20 @@ export interface WatchNeedsATotalOrder {
   readonly "A watched list needs a total order: end its ORDER BY with a column unique among its rows, so that its query is ordered: true": true;
 }
 
+/**
+ * Whether a Standard Query's result is a list of rows: not where its type says the statement returns
+ * one row at most, since that row's value may be an array, else by whether its output is an array.
+ */
+export type ListResult<Q extends PostgresQuery> = Q["~standard"]["query"] extends { readonly cardinality: "one" | "maybeOne" | "none" }
+  ? false
+  : [StandardTypedV1.InferOutput<Q>] extends [readonly unknown[]]
+    ? true
+    : false;
+
 /** `Q`, when it can be watched: its output is one row or a value, or a list its query orders totally. */
 export type Watchable<Q extends PostgresQuery> = 0 extends 1 & StandardTypedV1.InferOutput<Q>
   ? Q
-  : [StandardTypedV1.InferOutput<Q>] extends [readonly unknown[]]
+  : [ListResult<Q>] extends [true]
     ? Q["~standard"]["query"] extends { readonly ordered: true }
       ? Q
       : WatchNeedsATotalOrder
@@ -69,8 +79,8 @@ export interface Queryable {
   /** A Standard Query, live. */
   watch<Q extends PostgresQuery>(
     query: Watchable<Q>,
-    ...args: [...StandardQueryV1.InferArgs<Q>, options?: WatchOptions<StandardTypedV1.InferOutput<Q>>]
-  ): Promise<LiveQuery<StandardTypedV1.InferOutput<Q>>>;
+    ...args: [...StandardQueryV1.InferArgs<Q>, options?: WatchOptions<StandardTypedV1.InferOutput<Q>, ListResult<Q>>]
+  ): Promise<LiveQuery<StandardTypedV1.InferOutput<Q>, ListResult<Q>>>;
   /** An interactive transaction, every statement in it as the identity. */
   transaction<T>(fn: (tx: Transaction) => Promise<T>, options?: TransactionOptions): Promise<T>;
 }
@@ -180,7 +190,7 @@ function fromStandard<T>(value: unknown, input: unknown, cancel: Cancel | undefi
     throw new TypeError("This query takes no input, so what was passed for it would be dropped: options go after it, as query(q, undefined, { signal })");
   for (const p of params)
     if (p !== null && typeof p !== "string") throw new TypeError(`A Postgres query's encode must return text or null, not ${typeof p}`);
-  return { text: q.text, params: params as (string | null)[], decode: (rows) => q.decode(rows) as T, cancel, ...(q.key ? { key: q.key } : {}), ordered: q.ordered === true, ...typedOf<T>(q) };
+  return { text: q.text, params: params as (string | null)[], decode: (rows) => q.decode(rows) as T, cancel, ...(q.key ? { key: q.key } : {}), ordered: q.ordered === true, ...(q.cardinality ? { cardinality: q.cardinality } : {}), ...typedOf<T>(q) };
 }
 
 /** A statement as text and its parameters: each value bound as text, every row decoded by its columns' types. */
@@ -516,7 +526,7 @@ class Scope implements Queryable {
     }
   }
 
-  watch(q: unknown, input?: unknown, options?: WatchOptions<any>): Promise<LiveQuery<any>> {
+  watch(q: unknown, input?: unknown, options?: any): Promise<any> {
     try {
       if (options && "as" in options) throw new TypeError("A live query runs as an identity through as(): db.as({ role, settings }).watch(…)");
       const identity = this.#identity;
@@ -626,9 +636,9 @@ export class Postgres {
    */
   watch<Q extends PostgresQuery>(
     query: Watchable<Q>,
-    ...args: [...StandardQueryV1.InferArgs<Q>, options?: WatchOptions<StandardTypedV1.InferOutput<Q>>]
-  ): Promise<LiveQuery<StandardTypedV1.InferOutput<Q>>>;
-  watch(q: unknown, input?: unknown, options?: WatchOptions<any>): Promise<LiveQuery<any>> {
+    ...args: [...StandardQueryV1.InferArgs<Q>, options?: WatchOptions<StandardTypedV1.InferOutput<Q>, ListResult<Q>>]
+  ): Promise<LiveQuery<StandardTypedV1.InferOutput<Q>, ListResult<Q>>>;
+  watch(q: unknown, input?: unknown, options?: any): Promise<any> {
     return this.#own.watch(q, input, options);
   }
 

@@ -114,12 +114,12 @@ export class Reader<T> {
   readonly done: Promise<void>;
 
   /** Its first batch is the live query's first result, `initialData`, with no events; then a batch per delivery. */
-  constructor(live: LiveQuery<T>) {
+  constructor(live: LiveQuery<T, boolean>) {
     this.batches.push({ events: [], value: live.initialData as T, txids: [], resynced: false });
     this.done = (async () => {
       try {
         for await (const b of live.batches()) {
-          this.batches.push(b);
+          this.batches.push(b as LiveBatch<T>);
           this.#wake?.();
         }
       } catch (e) {
