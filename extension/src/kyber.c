@@ -71,6 +71,8 @@ int			kyber_memory_faults = 0;
 int			kyber_probe_pause = 0;
 /* How many probes, after the worker starts or reloads, find a query they were to work out off the path, as a run earlier in the batch can leave it, and give way. */
 int			kyber_probe_faults = 0;
+/* How long, in ms, a check waits after it counts the invalidations it has taken in, before its run: an invalidation that meets the check, made certain. */
+int			kyber_check_pause = 0;
 #endif
 
 void
@@ -171,6 +173,10 @@ _PG_init(void)
 							"A build for tests only: how many probes of two or more queries, after the worker starts or reloads, find one of them off the path and give way.",
 							"Takes a query off the delta path in the middle of a batch on purpose, as a run that keeps no seed does. Never in a release build.",
 							&kyber_probe_faults, 0, 0, PG_INT32_MAX, PGC_SUSET, GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE, NULL, NULL, NULL);
+	DefineCustomIntVariable("kyber.check_pause",
+							"A build for tests only: how long, in ms, a check of a result the delta path built waits before its run.",
+							"Lets a test commit something the check's run then takes in, as a busy server can. Never in a release build.",
+							&kyber_check_pause, 0, 0, PG_INT32_MAX, PGC_SUSET, GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE, NULL, NULL, NULL);
 #endif
 	kyber_observer_init();
 	kyber_worker_init();
