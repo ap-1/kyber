@@ -61,7 +61,7 @@ describe("the delta path", { skip }, () => {
     return t;
   };
   /**
-   * What a write cost, once every result reflects it. A cache invalidation the worker took in from anywhere (autovacuum, or replaying earlier DDL) costs each statement it reaches one run before it applies changes again, and the worker counts each: a run may stand for a delta then and only then, one for each it counted. One catalog change on its way through decoding sends every query a batch was to probe to a run, two statements' as one.
+   * What a write cost, once every result reflects it. A cache invalidation the worker took in from anywhere (autovacuum, or replaying earlier DDL) costs each statement it reaches one run before it applies changes again, and the worker counts each: a run may stand for a delta then and only then, one for each it counted. One catalog change on its way through decoding sends every query a batch was to probe to a run, two statements' as one; and a check of a result an invalidation met adds a run of its own, counted too, with no delta lost.
    */
   const costs = async (live: { sync(): Promise<unknown> }, write: () => PromiseLike<unknown>, cost: { reruns: number; deltas: number }, what: string) => {
     await live.sync();
@@ -70,12 +70,12 @@ describe("the delta path", { skip }, () => {
     await live.sync();
     const b = await server();
     const got = { reruns: b.reruns - a.reruns, deltas: b.deltas - a.deltas };
-    const stood = got.reruns - cost.reruns;
-    if (stood > 0 && stood <= b.delta_revalidations - a.delta_revalidations && got.deltas === cost.deltas - stood) return;
+    const [extra, lost] = [got.reruns - cost.reruns, cost.deltas - got.deltas];
+    if (extra > 0 && extra <= b.delta_revalidations - a.delta_revalidations && lost >= 0 && lost <= extra) return;
     assert.deepEqual(got, cost, what);
   };
   /**
-   * Makes a write until the path takes its change for each of `n` queries, for a test whose subject comes after: a query enters the scrub's rounds by a change it takes on the path, and a run an invalidation cost, which the worker counts and costs() lets stand for a change, takes none. A write the path did not take for every query ran the rest, each run counted as an invalidation's; `settle` waits out what follows for the queries that took it (their checks), so that the next write's count starts after. Returns the worker's figures from before the write the path took.
+   * Makes a write until the path takes its change for each of `n` queries, for a test whose subject comes after: a query enters the scrub's rounds by a change it takes on the path, and a run an invalidation cost, which the worker counts and costs() lets stand for a change, takes none. A write the path did not take for every query ran the rest, each run counted as an invalidation's; `settle` waits out what follows for the queries that took it (their checks), so that the next write's count starts after. A run besides, counted as an invalidation's (a check one met), takes nothing from the write. Returns the worker's figures from before the write the path took.
    */
   const byPath = async (write: (attempt: number) => PromiseLike<unknown>, sync: () => Promise<unknown>, n: number, what: string, settle?: (took: number, after: Server) => Promise<void>): Promise<Server> => {
     for (let i = 0; ; i++) {
@@ -85,8 +85,8 @@ describe("the delta path", { skip }, () => {
       await sync();
       const b = await server();
       const [took, ran, counted] = [b.deltas - a.deltas, b.reruns - a.reruns, b.delta_revalidations - a.delta_revalidations];
-      if (took === n && ran === 0) return a;
-      assert.ok(i < 4 && took + ran === n && ran > 0 && ran <= counted && (took === 0 || settle !== undefined), `${what}: ${took} of ${n} changes taken on the path, ${ran} runs, ${counted} counted as an invalidation's`);
+      if (took === n && ran <= counted) return a;
+      assert.ok(i < 4 && took + ran >= n && ran > 0 && ran <= counted && (took === 0 || settle !== undefined), `${what}: ${took} of ${n} changes taken on the path, ${ran} runs, ${counted} counted as an invalidation's`);
       if (took > 0) await settle!(took, b);
     }
   };
@@ -94,8 +94,9 @@ describe("the delta path", { skip }, () => {
   const asProbe = async (write: () => Promise<Server>, seen: Server, what: string): Promise<Server> => {
     for (let i = 0; ; i++) {
       const now = await write();
-      if (now.deltas - seen.deltas === 1 && now.reruns === seen.reruns) return now;
-      assert.ok(i < 4 && now.deltas === seen.deltas && now.reruns - seen.reruns === 1 && now.delta_revalidations > seen.delta_revalidations, `${what}: ${now.deltas - seen.deltas} probe turns and ${now.reruns - seen.reruns} runs, ${now.delta_revalidations - seen.delta_revalidations} counted as an invalidation's`);
+      const [took, ran, counted] = [now.deltas - seen.deltas, now.reruns - seen.reruns, now.delta_revalidations - seen.delta_revalidations];
+      if (took === 1 && ran <= counted) return now;
+      assert.ok(i < 4 && took === 0 && ran >= 1 && ran <= counted, `${what}: ${took} probe turns and ${ran} runs, ${counted} counted as an invalidation's`);
       seen = now;
     }
   };
@@ -920,9 +921,9 @@ describe("the delta path", { skip }, () => {
     let before = await server();
     let first = await runIt();
     let probed = await write("update delta_share set s = s where id = 5");
-    // A run an invalidation cost may answer it instead, which the worker counts: that run is then the one before the probe turn, and the write is made again.
-    for (let i = 0; probed.deltas === first.deltas; i++) {
-      assert.ok(i < 4 && probed.reruns - first.reruns === 1 && probed.delta_revalidations > first.delta_revalidations, "the turn between them ran, and no invalidation was counted for it");
+    // A run an invalidation cost may answer it instead, or come beside it (a check one met), which the worker counts: that run is then the one before the probe turn, and the write is made again.
+    for (let i = 0; probed.deltas - first.deltas !== 1 || probed.reruns !== first.reruns; i++) {
+      assert.ok(i < 4 && probed.reruns - first.reruns >= 1 && probed.reruns - first.reruns <= probed.delta_revalidations - first.delta_revalidations, "the turn between them ran, and no invalidation was counted for it");
       [before, first] = [first, probed];
       probed = await write(`update delta_share set s = s where id = ${6 + i}`);
     }
