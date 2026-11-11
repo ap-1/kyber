@@ -577,10 +577,14 @@ describe("what Postgres keeps in the worker for good", { skip }, () => {
       used++;
       if (used % 20 === 0 && (await server()).recycles > 0) break;
     }
-    for (let i = 0; i < 100 && (await server()).recycles === 0; i++) await sleep(100);
-    const after = await server();
-    assert.equal(after.recycles, 1, `${used} zones, ${after.memory} bytes held`);
-    assert.ok(after.last_recycle !== null && after.worker !== before.worker);
+    // The count moves when the old worker decides to end, before it drains what it queued and exits: done once its successor runs and has taken back the live query held across it.
+    type Recycled = State & { queries: number };
+    const recycled = (s: Recycled) => s.recycles > 0 && s.worker !== 0 && s.worker !== before.worker && s.queries > 0;
+    let after = (await server()) as Recycled;
+    for (const deadline = Date.now() + 60_000; !recycled(after) && Date.now() < deadline; after = (await server()) as Recycled) await sleep(50);
+    assert.ok(recycled(after), `${used} zones: ${JSON.stringify({ before: before.worker, worker: after.worker, recycles: after.recycles, queries: after.queries, memory: after.memory })}`);
+    assert.equal(after.recycles, 1);
+    assert.notEqual(after.last_recycle, null);
     assert.ok(after.memory < limit / 2, `the new worker holds ${after.memory} bytes`);
     // A new live query is taken, and one held across it was made again, whole, and goes on.
     const fresh = await sql.watch<{ id: number }>("select id from zoned where id = 1", []);
