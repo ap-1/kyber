@@ -1,7 +1,6 @@
 // The driver against a real server: KYBER_TEST_PG names a throwaway one (scripts/cluster.sh).
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
-import { MARK_KEY } from "../src/client.ts";
 import { Postgres, PostgresError, type StandardQueryV1, type Transaction } from "../src/index.ts";
 
 const url = process.env.KYBER_TEST_PG;
@@ -835,11 +834,16 @@ describe("as an identity", { skip }, () => {
       const runs: { i: number; kind: string; run: PromiseSettledResult<Look[]> }[] = [];
       let next = 0;
       let stop = false;
+      // From when the reset is to fail, only looks, each of which leaves a setting behind: so the statement just before the failed reset leaves something, and the one just after it would see it.
+      let onlyLooks = false;
+      let others = 0;
       const workers = Array.from({ length: 40 }, async () => {
         while (!stop) {
           const i = next++;
-          const kind = i % 10 === 3 ? "fails" : i % 10 === 7 ? "leaves" : "look";
+          const kind = onlyLooks ? "look" : i % 10 === 3 ? "fails" : i % 10 === 7 ? "leaves" : "look";
+          if (kind !== "look") others++;
           const [run] = await Promise.allSettled([ids[i % 3]!.query<Look>(kind === "fails" ? "select 1 / 0" : kind === "leaves" ? leaves(i) : look)]);
+          if (kind !== "look") others--;
           runs.push({ i, kind, run });
         }
       });
@@ -857,14 +861,17 @@ describe("as an identity", { skip }, () => {
         const first = pidsOf(runs);
         assert.equal(first.size, 1);
         const [pid] = first as unknown as [number];
-        // The lane's reset waits on its mark, which another session holds against it, and a cancel ends it there: the reset fails having taken nothing back.
+        // The lane's session has had a temporary table, so its reset's DISCARD TEMP reads pg_depend. Another session's lock on pg_depend holds the reset there, part way, and a cancel ends it: the reset fails, and what it had put back is undone with it.
+        assert.ok(runs.some((r) => r.kind === "leaves" && r.i % 6 === 5 && r.run.status === "fulfilled"));
+        onlyLooks = true;
+        assert.ok(await until(() => others === 0));
         let release!: () => void;
         const held = new Promise<void>((r) => (release = r));
         const blocking = sql.transaction(async (tx) => {
-          await tx.query("select pg_advisory_xact_lock($1, $2)", [MARK_KEY, pid]);
+          await tx.query("lock table pg_catalog.pg_depend in access exclusive mode");
           await held;
         });
-        assert.ok(await until(async () => (await sql.query<{ n: number }>("select count(*)::int4 as n from pg_stat_activity where pid = $1 and wait_event_type = 'Lock'", [pid]))[0]!.n > 0));
+        assert.ok(await until(async () => (await sql.query<{ n: number }>("select count(*)::int4 as n from pg_stat_activity where pid = $1 and wait_event_type = 'Lock' and query like 'reset session authorization;%'", [pid]))[0]!.n > 0));
         await sql.query("select pg_cancel_backend($1)", [pid]);
         release();
         await blocking;
