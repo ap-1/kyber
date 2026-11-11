@@ -61,7 +61,7 @@ describe("the delta path", { skip }, () => {
     return t;
   };
   /**
-   * What a write cost, once every result reflects it. A cache invalidation the worker took in from anywhere (autovacuum, or replaying earlier DDL) costs the statement one run before it applies changes again, and the worker counts each: a run may stand for one delta then and only then.
+   * What a write cost, once every result reflects it. A cache invalidation the worker took in from anywhere (autovacuum, or replaying earlier DDL) costs each statement it reaches one run before it applies changes again, and the worker counts each: a run may stand for a delta then and only then, one for each it counted. One catalog change on its way through decoding sends every query a batch was to probe to a run, two statements' as one.
    */
   const costs = async (live: { sync(): Promise<unknown> }, write: () => PromiseLike<unknown>, cost: { reruns: number; deltas: number }, what: string) => {
     await live.sync();
@@ -70,8 +70,34 @@ describe("the delta path", { skip }, () => {
     await live.sync();
     const b = await server();
     const got = { reruns: b.reruns - a.reruns, deltas: b.deltas - a.deltas };
-    if (b.delta_revalidations !== a.delta_revalidations && got.reruns === cost.reruns + 1 && got.deltas === cost.deltas - 1) return;
+    const stood = got.reruns - cost.reruns;
+    if (stood > 0 && stood <= b.delta_revalidations - a.delta_revalidations && got.deltas === cost.deltas - stood) return;
     assert.deepEqual(got, cost, what);
+  };
+  /**
+   * Makes a write until the path takes its change for each of `n` queries, for a test whose subject comes after: a query enters the scrub's rounds by a change it takes on the path, and a run an invalidation cost, which the worker counts and costs() lets stand for a change, takes none. A write the path did not take for every query ran the rest, each run counted as an invalidation's; `settle` waits out what follows for the queries that took it (their checks), so that the next write's count starts after. Returns the worker's figures from before the write the path took.
+   */
+  const byPath = async (write: (attempt: number) => PromiseLike<unknown>, sync: () => Promise<unknown>, n: number, what: string, settle?: (took: number, after: Server) => Promise<void>): Promise<Server> => {
+    for (let i = 0; ; i++) {
+      await sync();
+      const a = await server();
+      await write(i);
+      await sync();
+      const b = await server();
+      const [took, ran, counted] = [b.deltas - a.deltas, b.reruns - a.reruns, b.delta_revalidations - a.delta_revalidations];
+      if (took === n && ran === 0) return a;
+      assert.ok(i < 4 && took + ran === n && ran > 0 && ran <= counted && (took === 0 || settle !== undefined), `${what}: ${took} of ${n} changes taken on the path, ${ran} runs, ${counted} counted as an invalidation's`);
+      if (took > 0) await settle!(took, b);
+    }
+  };
+  /** The same for a write through writer(), one query's probe turn: what follows reads that turn's own figures, which a run between turns leaves as they were. `seen` is the worker's figures before the write. */
+  const asProbe = async (write: () => Promise<Server>, seen: Server, what: string): Promise<Server> => {
+    for (let i = 0; ; i++) {
+      const now = await write();
+      if (now.deltas - seen.deltas === 1 && now.reruns === seen.reruns) return now;
+      assert.ok(i < 4 && now.deltas === seen.deltas && now.reruns - seen.reruns === 1 && now.delta_revalidations > seen.delta_revalidations, `${what}: ${now.deltas - seen.deltas} probe turns and ${now.reruns - seen.reruns} runs, ${now.delta_revalidations - seen.delta_revalidations} counted as an invalidation's`);
+      seen = now;
+    }
   };
   /** Writes one after another, each reflected before the next, returning the worker's figures then. Each sync allows for what the turn before it was charged, which it waits out, on top of its own time: load can stretch that wait past a sync's usual allowance. */
   const writer = async (live: { sync(options?: { timeout?: number }): Promise<void> }) => {
@@ -852,12 +878,12 @@ describe("the delta path", { skip }, () => {
     await live.sync();
     const next = await writer(live);
     const write = (id: number) => next(`update delta_slow set s = s where id = ${id}`);
-    // The first probe plans, and its time is the next one's cap.
-    const first = await write(1);
-    const second = await write(2);
+    // The first probe plans, and its time is the next one's cap. Each is a probe turn: a run an invalidation cost answers a write again.
+    const first = await asProbe(() => write(1), await server(), "the first change");
+    const second = await asProbe(() => write(2), first, "the second change");
     // What a probe turn took and what it was charged are the worker's own numbers: whatever else takes the machine's time (a check of this query, each second here, or a stall) is in anything the client times, and not in these.
     const started = Date.now();
-    const third = await write(3);
+    const third = await asProbe(() => write(3), second, "the third change");
     assert.equal(third.deltas - second.deltas, 1, "it was probed");
     const last = second.probe_ms - first.probe_ms;
     const took = third.probe_ms - second.probe_ms;
@@ -891,9 +917,15 @@ describe("the delta path", { skip }, () => {
     const write = await writer(live);
     const runIt = () => write("update delta_share_u set v = v + 1 where id = 1");
     // A run, a probe turn, then a run: the worker's own figures, as in the test above, so that nothing else the machine does counts. The second run is charged by its own time, capped by the first run's: a cheap probe's in between says nothing of a run.
-    const before = await server();
-    const first = await runIt();
-    const probed = await write("update delta_share set s = s where id = 5");
+    let before = await server();
+    let first = await runIt();
+    let probed = await write("update delta_share set s = s where id = 5");
+    // A run an invalidation cost may answer it instead, which the worker counts: that run is then the one before the probe turn, and the write is made again.
+    for (let i = 0; probed.deltas === first.deltas; i++) {
+      assert.ok(i < 4 && probed.reruns - first.reruns === 1 && probed.delta_revalidations > first.delta_revalidations, "the turn between them ran, and no invalidation was counted for it");
+      [before, first] = [first, probed];
+      probed = await write(`update delta_share set s = s where id = ${6 + i}`);
+    }
     assert.equal(probed.deltas - first.deltas, 1, "the turn between them took the path");
     assert.equal(probed.reruns - first.reruns, 0, "and did not run");
     const started = Date.now();
@@ -1303,10 +1335,11 @@ describe("the delta path", { skip }, () => {
     await restart();
     try {
       const lives = await Promise.all([21, 22, 23].map((o) => sql.watch(text, [o])));
-      await Promise.all(lives.map((l) => l.sync()));
-      const a = await server();
-      await sql.query(`update ${tab} set title = title || '.' where id in (21, 22, 23)`);
-      await Promise.all(lives.map((l) => l.sync()));
+      // Those that took a write's change while another ran are checked for it before the write comes again, which they take again and are checked for again.
+      const checked = async (took: number, after: Server) => {
+        for (const deadline = Date.now() + 10_000; (await server()).delta_checks - after.delta_checks < took && Date.now() < deadline; ) await sleep(20);
+      };
+      const a = await byPath(() => sql.query(`update ${tab} set title = title || '.' where id in (21, 22, 23)`), () => Promise.all(lives.map((l) => l.sync())), 3, "the change the scrub is to check", checked);
       // The scrub can come before the sync returns: everything is counted from before the change.
       let c = await server();
       assert.equal(c.deltas - a.deltas, 3, "each took its change on the path");
@@ -1385,10 +1418,7 @@ describe("the delta path", { skip }, () => {
     await restart();
     try {
       const live = await sql.watch(text, []);
-      await live.sync();
-      const a = await server();
-      await sql.query(`update ${tab} set title = 'once' where id = 23`);
-      await live.sync();
+      const a = await byPath((i) => sql.query(`update ${tab} set title = 'once ${i}' where id = 23`), () => live.sync(), 1, "the change that puts it in the scrub's rounds");
       let b = await server();
       for (const deadline = Date.now() + 10_000; b.delta_checks - a.delta_checks < 1 && Date.now() < deadline; await sleep(20)) b = await server();
       assert.equal(b.deltas - a.deltas, 1);
@@ -1650,7 +1680,7 @@ describe("the delta path", { skip }, () => {
     for (let i = 52; i < 55; i++) await sql.query("insert into delta_msg values ($1, 1, 'new')", [i]);
     await check("three more");
     const b = await server();
-    assert.equal(b.reruns - a.reruns, 0, "no identity ran");
+    assert.ok(b.reruns - a.reruns <= b.delta_revalidations - a.delta_revalidations, `no identity ran but for an invalidation counted: ${b.reruns - a.reruns} runs`);
     assert.ok(b.deltas - a.deltas >= 10, `the members' windows took the messages: ${b.deltas - a.deltas} deltas`);
     await sql.query("delete from delta_member where u = 1");
     await check("a member gone");
