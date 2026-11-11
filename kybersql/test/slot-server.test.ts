@@ -497,6 +497,66 @@ describe("the worker's slot, on a server of its own", { skip: skipped, concurren
     await admin.query(`drop database ${name} with (force)`);
   });
 
+  // The cost rule weighs a query's turn when its batch begins, and a turn whose commit is not visible yet waits for a later batch: decoded at its flush, as a commit a synchronous standby holds back is, and as any commit can be in the moment before it is visible, which a worker that looks for commits on its own (without the preload) meets. Counted again in each batch it waits through, the turn would move the sixteenth on, and the probe that measures again would not come for sixteen more.
+  test("a turn the cost rule weighed counts once while its commit waits for a synchronous standby: the sixteenth change is still probed", { timeout: 120_000 }, async () => {
+    const { name, sql } = await fresh();
+    for (const setting of ["kyber.delta_check_seconds = 0", "kyber.delta_scrub_share = 0", "synchronous_commit = local"]) await admin.query(`alter database ${name} set ${setting}`);
+    await admin.query("alter system set synchronous_standby_names = 'nobody'");
+    await admin.query("select pg_reload_conf()");
+    const db = open(name);
+    const held = client(at(name), { max: 1 });
+    try {
+      // A window of three rows whose driving row has 5000 partners: a run reads three of them, a probe for that row all 5000.
+      await db.query("create table items (id int primary key, title text not null)");
+      await db.query("create table tags (item int not null, name text not null, primary key (item, name))");
+      await db.query("insert into items select g, 'i' || g from generate_series(1, 100) g");
+      await db.query("insert into tags select 1, 'n' || lpad(g::text, 5, '0') from generate_series(1, 5000) g");
+      await db.query("insert into tags select g, 'n' from generate_series(2, 100) g");
+      await db.query("analyze items, tags");
+      const text = "select i.id, i.title, t.name from items i join tags t on t.item = i.id order by i.id, t.name limit 3";
+      const live = await db.watch(text, []);
+      await db.query("update tags set name = name where item = 2");
+      await live.sync();
+      const server = async () => JSON.parse(((await db.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s) as { deltas: number; reruns: number; delta_breaks: number };
+      // Each change's turn, by what the worker counted: a probe (P), a run the rule chose (B), another run (R).
+      let seen = await server();
+      let turns = "";
+      const turn = async () => {
+        await live.sync();
+        const now = await server();
+        turns += now.deltas > seen.deltas ? "P" : now.delta_breaks > seen.delta_breaks ? "B" : "R";
+        seen = now;
+      };
+      while (!/PPPPB{15}$/.test(turns) && turns.length < 40) {
+        await db.query("update items set title = title || 'x' where id = 1");
+        await turn();
+      }
+      assert.match(turns, /^PPPPB{15}$/, "three probes measured, then fifteen changes run");
+      // The sixteenth change commits, and waits for the standby; other commits make the worker look meanwhile.
+      await held.query("set synchronous_commit = on");
+      const holding = held.query("update items set title = title || 'x' where id = 1").then(() => {});
+      await until("the commit waits for the standby", 10_000, async () => (await admin.query(`select 1 from pg_stat_activity where datname = '${name}' and wait_event = 'SyncRep'`)).length > 0);
+      for (let i = 0; i < 20; i++) {
+        await db.query("update t set v = v + 1 where id = 1");
+        await sleep(50);
+      }
+      // Let go by a cancel, which keeps the commit.
+      await admin.query(`select pg_cancel_backend(pid) from pg_stat_activity where datname = '${name}' and wait_event = 'SyncRep'`);
+      await holding;
+      await turn();
+      assert.equal(turns, `PPPPB${"B".repeat(14)}P`, "the sixteenth change is probed, so that what a probe costs is measured again");
+      assert.deepEqual(live.data, await db.query(text));
+      await live.close();
+    } finally {
+      await admin.query("alter system reset synchronous_standby_names");
+      await admin.query("select pg_reload_conf()");
+    }
+    await sql.end();
+    await db.end();
+    await held.end();
+    await admin.query(`drop database ${name} with (force)`);
+  });
+
   test("CREATE DATABASE with TEMPLATE = DEFAULT", async () => {
     await admin.query("create database slot_default_template template = default");
     await admin.query("drop database slot_default_template");
