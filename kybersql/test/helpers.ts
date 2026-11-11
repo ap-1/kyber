@@ -223,6 +223,7 @@ export async function raceWorkerStart(admin: Postgres, dbUrl: string, db: string
   const started = async () => (await admin.query<{ t: string }>("select pg_postmaster_start_time()::text as t"))[0]!.t;
   const before = await started();
   const race: WorkerRace = { most: 0, left: [], stayed: [], lines: [] };
+  const seen = new Set<number>();
   let channel = 7_700_000_000 + Math.floor(Math.random() * 1_000_000) * 100;
   for (let round = 0; round < rounds && race.stayed.length === 0; round++) {
     await admin.query("select pg_terminate_backend(pid) from pg_stat_activity where backend_type = 'kyber worker' and datname = $1", [db]);
@@ -250,6 +251,7 @@ export async function raceWorkerStart(admin: Postgres, dbUrl: string, db: string
     while (!done || after < 30) {
       const now = await workers();
       race.most = Math.max(race.most, now.length);
+      for (const pid of now) seen.add(pid);
       if (now.length > 1) for (const pid of now) crowded.add(pid);
       if (done) after++;
       await sleep(done ? 50 : 10);
@@ -268,9 +270,12 @@ export async function raceWorkerStart(admin: Postgres, dbUrl: string, db: string
       else if (now.filter((p) => crowded.has(p)).length > 1) race.stayed.push(pid);
     }
   }
-  if (options.log && existsSync(options.log)) {
-    const seen = [...race.left, ...race.stayed].map((pid) => `[${pid}]`);
-    race.lines = readFileSync(options.log, "utf8").split("\n").filter((line) => seen.some((tag) => line.includes(tag)) && /kyber|worker|TRAP|terminat/.test(line));
+  if (options.log) {
+    const text = existsSync(options.log) ? readFileSync(options.log, "utf8") : "";
+    // Every worker that runs says so in the server's log ("starting logical decoding for slot"): a file with none of theirs is not this server's log, and would say nothing of any of them.
+    if (![...seen].some((pid) => text.includes(`[${pid}] `))) throw new Error(`${options.log} holds no line from any of the ${seen.size} workers the race saw: it is not this server's log (with log_line_prefix's [%p])`);
+    const tags = [...race.left, ...race.stayed].map((pid) => `[${pid}] `);
+    race.lines = text.split("\n").filter((line) => tags.some((tag) => line.includes(tag)) && /kyber|worker|TRAP|terminat/.test(line));
   }
   // A worker that leaves must leave cleanly: on a build with assertions, one that left holding what it could not release took the server down with it.
   if ((await started()) !== before) throw new Error(`the server restarted while workers raced to start${race.lines.length ? `:\n${race.lines.join("\n")}` : ""}`);
