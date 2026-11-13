@@ -1,19 +1,22 @@
 name: matrix
 
+# The gate runs on an integration branch, the one place a batch is merged before next moves to it. next only fast-forwards to a tip that passed here, so a run on next would test the same commit twice; a change of documentation alone runs nothing. Any other branch runs it by dispatch.
 on:
   push:
     branches:
-      - next
-      - ci
       - "integration-*"
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+  workflow_dispatch:
 
 permissions:
   contents: read
 
-# A newer push to a working branch replaces the run of the last one; every push to next is tested.
+# A newer push to a branch replaces the run of the last one.
 concurrency:
   group: matrix-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref_name != 'next' }}
+  cancel-in-progress: true
 
 jobs:
   postgres:
