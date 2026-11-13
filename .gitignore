@@ -1,5 +1,4 @@
 node_modules/
-.frizz/
 extension/*.o
 extension/*.so
 extension/*.dylib

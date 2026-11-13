@@ -72,7 +72,7 @@ Every role that can log in may, as the install grants the extension's functions 
 
 ## What one live query can do to the others
 
-The worker reruns one query at a time, inside the customer's Postgres, and it is one session shared by every subscriber in the database. So a rerun is held to limits only a superuser can change, by `ALTER SYSTEM` and a reload, or by `ALTER DATABASE … SET` for its next worker. `kyber.rerun_timeout` and `kyber.rerun_max_share` can also be set for a role, by `ALTER ROLE … SET`: for the role that calls `kyber.subscribe`, taken as it subscribes, and for the role a query runs as, read as it changes. A query is held to the tightest of the worker's, the subscribing session's and its role's, so a role's setting only tightens, and none of a subscriber's settings lifts it.
+The worker reruns one query at a time, inside your Postgres, and it is one session shared by every subscriber in the database. So a rerun is held to limits only a superuser can change, by `ALTER SYSTEM` and a reload, or by `ALTER DATABASE … SET` for its next worker. `kyber.rerun_timeout` and `kyber.rerun_max_share` can also be set for a role, by `ALTER ROLE … SET`: for the role that calls `kyber.subscribe`, taken as it subscribes, and for the role a query runs as, read as it changes. A query is held to the tightest of the worker's, the subscribing session's and its role's, so a role's setting only tightens, and none of a subscriber's settings lifts it.
 
 | Setting | Default | What it does |
 | --- | --- | --- |
@@ -459,7 +459,7 @@ One chat room under row-level security, 5,000 identities, one new message, on an
 
 **A large transaction is matched as it writes.** Decoding replays a transaction at its commit, in commit order, so a large one used to hold every commit behind it for as long as its replay took. Past `logical_decoding_work_mem` (64 MB by default) the plugin takes the transaction as a stream instead, as Postgres 14 and later offer any output plugin, in process too: its changes are matched while it writes, what they reached is kept by subtransaction, and nothing goes dirty until its commit, which only says which queries it reached. An abort forgets what the transaction reached, a subtransaction's abort its own. A read set registered while the transaction is open was never matched against the changes streamed before it, so it counts as reached at the commit where the transaction wrote a table it depends on, and its snapshot does not show the transaction: one rerun that may change nothing, rather than a miss. The replay also spilled 904 MB to disk, and the stream nothing.
 
-Measured on Postgres 18.6 at a load of 70 to 80 on this Mac, alternating builds in the same window, three rounds each, one unrelated live query while a 2,000,000-row update ran to a table nothing watches:
+Measured on Postgres 18.6 on an M1 Max at a load of 70 to 80, alternating builds in the same window, three rounds each, one unrelated live query while a 2,000,000-row update ran to a table nothing watches:
 
 | Commit to the unrelated query's edit | Replayed at commit | Streamed |
 | --- | --- | --- |
@@ -501,7 +501,7 @@ Other stable functions that read the catalog through its caches (`pg_get_indexde
 
 ## Measured
 
-On Postgres 18.6 on this Mac, one subscriber reading the rows of one owner out of 100, while 1,002 single-row updates ran to a 10,000-row table, 12 of them to that owner's rows (`kybersql/bench/bytes.ts`), bytes to the client:
+On Postgres 18.6 on an M1 Max, one subscriber reading the rows of one owner out of 100, while 1,002 single-row updates ran to a 10,000-row table, 12 of them to that owner's rows (`kybersql/bench/bytes.ts`), bytes to the client:
 
 | Row width | Table by table (`pgoutput`) | With kyber |
 | --- | --- | --- |

@@ -2,8 +2,8 @@
 # A throwaway Postgres cluster for Kyber's tests: under /tmp, on a port of its own, with logical
 # decoding on, never a shared server.
 #
-#   scripts/cluster.sh start /opt/homebrew/opt/postgresql@18/bin 56410   # prints the URL
-#   scripts/cluster.sh stop 56410                                        # stops it and deletes it
+#   scripts/cluster.sh start "$(pg_config --bindir)" 56410   # prints the URL
+#   scripts/cluster.sh stop 56410                            # stops it and deletes it
 #
 # With KYBER_PRELOAD=1 the cluster preloads kyber (shared_preload_libraries), which live queries
 # run without but which gives DROP DATABASE its hook: install the extension for that Postgres first.

@@ -15,8 +15,8 @@ Kyber makes any Postgres query live: its result now, then again after every comm
 
 ## Setup
 
-- Node 24 or later and nub: `nub install` in `kybersql/`. On this Mac, agent shells inherit `NODE_COMPAT=1`; run nub as `env -u NODE_COMPAT nub …` when its own behavior matters.
-- A throwaway Postgres: `scripts/cluster.sh start /opt/homebrew/opt/postgresql@18/bin <port>` prints its URL; `scripts/cluster.sh stop <port>` deletes it. Pick a free port in 56000 to 59999, never 5432.
+- Node 24 or later and nub: `nub install` in `kybersql/`.
+- A throwaway Postgres: `scripts/cluster.sh start "$(pg_config --bindir)" <port>` prints its URL; `scripts/cluster.sh stop <port>` deletes it. Pick a free port, never 5432, where a server whose data matters usually listens.
 - The extension: `make -C extension PG_CONFIG=<pg_config> && make -C extension install PG_CONFIG=<pg_config>`, then start the cluster with `scripts/cluster.sh start …`, then `CREATE EXTENSION kyber` in the test database. `KYBER_PRELOAD=1` preloads it too: live queries run without it, and it changes what the extension's README lists under Preloading, `DROP DATABASE` among them. A `make` for one Postgres version leaves objects another version's build would reuse: `make clean PG_CONFIG=…` between versions.
 
 ## Checks
@@ -35,7 +35,7 @@ Kyber makes any Postgres query live: its result now, then again after every comm
 
 ## Rules
 
-- Nothing is published: no npm, crates.io or PGXN release, no GitHub repository, and no handle taken, without the maintainer's say-so.
+- A change publishes nothing: no npm, PGXN or image release, and no package name or handle taken. The `packages.yml` workflow builds and checks every artifact and publishes none of them.
 - Kyber depends on Reylo's interfaces and never the reverse: the driver runs any Standard Query, a Reylo `.sql` import among them, and imports nothing of Reylo's.
 - A live query is correct before it is fast, and a change it cannot track is refused with a reason, never missed. A state it delivers from a run, or from a change on probation, is a result Postgres returned. A state the delta path builds is the last one with every row a commit named replaced by what Postgres's executor returned for that row's key: the statement's own plan with one more equality, as the query's role and settings, at a snapshot with nothing undecoded in it. A row no commit named is carried over by the same read-set argument that lets a run be skipped, and each row's place comes from the statement's own sort operators on values the executor returned, a tie going to a run. Postgres did not return such a state whole, so runs check it: on probation, at each check period, and in the worker's spare time. Any difference is logged, repaired by a run, and takes the statement off the delta path until the server restarts. The docs state this guarantee as it is, wherever they describe what a live query delivers.
 - Every test that needs a database names it in an environment variable and skips without one; nothing writes to a server it did not create.

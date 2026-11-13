@@ -12,8 +12,8 @@ importers:
         specifier: link:../../kybersql
         version: link:../../kybersql
       reylo:
-        specifier: link:../../../reylo/.frizz/worktrees/kyber-typed/dist/reylo
-        version: link:../../../reylo/.frizz/worktrees/kyber-typed/dist/reylo
+        specifier: link:../../../reylo/dist/reylo
+        version: link:../../../reylo/dist/reylo
     devDependencies:
       '@types/node':
         specifier: ^26.6.1

@@ -14,11 +14,11 @@ live.data;                                                                      
 
 ## Run it
 
-This example links a build of Reylo's `main`, whose imports carry `~standard.query` with each column's decoder and an `output`, so kybersql decodes each value once: build Reylo's `main` in a worktree at `~/Documents/reylo/.frizz/worktrees/kyber-typed` first (`cargo build --release -p reylo`, then `nub run build`, which writes `dist/reylo` and the engine binary's package beside it), then `nub install` here. Reylo 0.7.0 predates these members.
+This example links a build of Reylo's `main`, whose imports carry `~standard.query` with each column's decoder and an `output`, so kybersql decodes each value once. Reylo 0.7.0 predates these members. Clone Reylo beside this repository, at `../reylo` from its root, and build it there as Reylo's `AGENTS.md` describes: `nub run build` writes `dist/reylo` and the engine binary's package beside it. Then run `nub install` here.
 
 ```sh
-make -C ../../extension install PG_CONFIG=/opt/homebrew/opt/postgresql@18/bin/pg_config      # the extension live queries need
-../../scripts/cluster.sh start /opt/homebrew/opt/postgresql@18/bin 56410   # a throwaway Postgres with logical decoding on
+make -C ../../extension install                                # the extension live queries need, for the pg_config on PATH
+../../scripts/cluster.sh start "$(pg_config --bindir)" 56410   # a throwaway Postgres with logical decoding on
 createdb -h 127.0.0.1 -p 56410 -U postgres kyber_example
 psql -h 127.0.0.1 -p 56410 -U postgres -d kyber_example -c "create extension kyber"
 cp .env.example .env

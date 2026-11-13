@@ -154,7 +154,7 @@ Every other statement stays on the primary. `sync()` and `awaitTxId()` take thei
 ## Tests
 
 ```sh
-KYBER_PRELOAD=1 ../scripts/cluster.sh start /opt/homebrew/opt/postgresql@18/bin 56410        # kyber installed for that Postgres first
+KYBER_PRELOAD=1 ../scripts/cluster.sh start "$(pg_config --bindir)" 56410                   # kyber installed for that Postgres first
 psql -h 127.0.0.1 -p 56410 -U postgres -c "create extension kyber"
 KYBER_TEST_PG=postgres://postgres@127.0.0.1:56410/postgres nub run test                    # the driver and live queries
 KYBER_ORACLE=20 KYBER_TEST_PG=… nub run test                                                # and the oracle, 20 rounds
