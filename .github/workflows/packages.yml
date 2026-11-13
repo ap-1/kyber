@@ -1,23 +1,25 @@
 name: packages
 
-# Kyber's release artifacts, each built here and installed on a clean machine: kybersql packed for npm, kyber's .deb for each Postgres major and architecture, an image of each major on the official postgres image, and the PGXN zip. Every artifact stays in this run: nothing is published, pushed or released.
+# Kyber's release artifacts, each built here and installed on a clean machine: kybersql packed for npm, kyber's .deb for each Postgres major and architecture, an image of each major on the official postgres image, and the PGXN zip. Every artifact stays in this run: nothing is published, pushed or released. release.yml calls this workflow and publishes the artifacts it leaves.
 on:
   push:
     branches:
       - packaging
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
 
+# Called from release.yml, github.workflow is the caller's name, so a release never cancels a run of this workflow alone, nor the other way round.
 concurrency:
-  group: packages-${{ github.ref }}
+  group: packages-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 env:
   MAJORS: "14 15 16 17 18 19"
   # The official postgres image's tag for a major not yet released.
-  PG19_TAG: 19rc1
+  PG19_TAG: 19rc2
 
 jobs:
   kybersql:
@@ -41,6 +43,7 @@ jobs:
         run: |
           npm pack --dry-run 2>&1 | tee "$RUNNER_TEMP/pack.txt"
           npm pack
+          ls kybersql-"$(node -p 'require("./package.json").version')".tgz
           { echo '### kybersql, packed'; echo '```'; grep -E 'notice [0-9.]+[kM]?B |name:|version:|package size|unpacked size|total files' "$RUNNER_TEMP/pack.txt" | sed 's/^npm notice //'; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
       - name: A fresh project type-checks the package and the README's examples with stable TypeScript
         run: |
@@ -49,7 +52,7 @@ jobs:
           echo '{ "name": "consumer", "private": true, "type": "module" }' > package.json
           cp "$GITHUB_WORKSPACE"/packaging/test/readme.ts "$GITHUB_WORKSPACE"/packaging/test/first-change.mjs .
           cp "$GITHUB_WORKSPACE"/packaging/test/consumer.tsconfig.json tsconfig.json
-          npm install --no-audit --no-fund "$GITHUB_WORKSPACE"/kybersql/kybersql-0.0.0.tgz typescript @types/node
+          npm install --no-audit --no-fund "$GITHUB_WORKSPACE"/kybersql/kybersql-*.tgz typescript @types/node
           npm ls --depth=0
           node node_modules/typescript/bin/tsc -p .
           cp tsconfig.json package.json out/
@@ -63,7 +66,8 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: kybersql
-          path: kybersql/kybersql-0.0.0.tgz
+          path: kybersql/kybersql-*.tgz
+          if-no-files-found: error
           retention-days: 7
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -171,7 +175,7 @@ jobs:
           path: pkg
       - name: Install each major's .deb into PGDG's Postgres, CREATE EXTENSION kyber, and run a live query to its first change
         run: |
-          docker run --rm -e MAJORS -v "$PWD:/work" -w /work "${{ matrix.image }}" bash -c 'packaging/test/deb-install.sh /work/dist /work/pkg/kybersql-0.0.0.tgz 24 $MAJORS' 2>&1 | tee "$RUNNER_TEMP/install.txt"
+          docker run --rm -e MAJORS -v "$PWD:/work" -w /work "${{ matrix.image }}" bash -c 'packaging/test/deb-install.sh /work/dist /work/pkg/kybersql-*.tgz 24 $MAJORS' 2>&1 | tee "$RUNNER_TEMP/install.txt"
           status="${PIPESTATUS[0]}"
           { echo "### .deb on ${{ matrix.image }}, ${{ matrix.arch }}"; echo '```'; grep -E '^(==|PASS|FAIL|ok:|  (Package|Version|Depends):)' "$RUNNER_TEMP/install.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           exit "$status"
@@ -203,12 +207,15 @@ jobs:
         run: |
           mkdir -p images
           failed=0
+          version="$(sed -n "s/^default_version = '\(.*\)'/\1/p" extension/kyber.control)"
           echo "### Images, ${{ matrix.arch }}" >> "$GITHUB_STEP_SUMMARY"
           for major in $MAJORS; do
             tag="$major"; [ "$major" = 19 ] && tag="$PG19_TAG"
             echo "::group::Postgres $major (postgres:$tag)"
-            docker build -q -f packaging/docker/Dockerfile --build-arg PG_MAJOR="$major" --build-arg PG_TAG="$tag" -t "kyber-postgres:$major" .
-            if out="$(packaging/test/docker-check.sh "kyber-postgres:$major" pkg/kybersql-0.0.0.tgz 2>&1)"; then :; else failed=1; fi
+            docker build -q -f packaging/docker/Dockerfile --build-arg PG_MAJOR="$major" --build-arg PG_TAG="$tag" \
+              --label org.opencontainers.image.version="$version" --label org.opencontainers.image.revision="$GITHUB_SHA" \
+              --label org.opencontainers.image.source="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" -t "kyber-postgres:$major" .
+            if out="$(packaging/test/docker-check.sh "kyber-postgres:$major" pkg/kybersql-*.tgz 2>&1)"; then :; else failed=1; fi
             echo "$out"
             echo "::endgroup::"
             echo "- \`kyber-postgres:$major\` on \`postgres:$tag\`: $(echo "$out" | grep -E '^(ok:|PASS|FAIL)' | tr '\n' ' ')" >> "$GITHUB_STEP_SUMMARY"
@@ -274,7 +281,7 @@ jobs:
             curl -fsSL "https://nodejs.org/dist/v$v/node-v$v-linux-x64.tar.gz" | tar xz -C "$RUNNER_TEMP"
           done
           floor="$RUNNER_TEMP/node-v${{ matrix.node }}-linux-x64/bin"
-          (cd readme && PATH="$floor:$PATH" npm install --no-audit --no-fund --loglevel=error ../pkg/kybersql-0.0.0.tgz > /dev/null)
+          (cd readme && PATH="$floor:$PATH" npm install --no-audit --no-fund --loglevel=error ../pkg/kybersql-*.tgz > /dev/null)
           echo "DATABASE_URL=postgres://postgres@127.0.0.1:54318/postgres" >> "$GITHUB_ENV"
           echo "FLOOR=$floor" >> "$GITHUB_ENV"
       - name: The README's examples and the install check, from the packed package

@@ -1,10 +1,26 @@
 {
   "name": "kybersql",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "description": "A Postgres client whose queries can also be read live",
   "license": "MIT",
+  "author": "Colin McDonnell",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/colinhacks/kyber.git",
+    "directory": "kybersql"
+  },
+  "homepage": "https://github.com/colinhacks/kyber#readme",
+  "bugs": "https://github.com/colinhacks/kyber/issues",
+  "keywords": [
+    "postgres",
+    "postgresql",
+    "live-queries",
+    "realtime",
+    "reactive",
+    "sql",
+    "driver"
+  ],
   "type": "module",
-  "private": true,
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
@@ -30,6 +46,14 @@
   "dependencies": {
     "postgres": "4.1.0"
   },
+  "peerDependencies": {
+    "@types/node": ">=18.18.0"
+  },
+  "peerDependenciesMeta": {
+    "@types/node": {
+      "optional": true
+    }
+  },
   "devDependencies": {
     "@types/node": "^26.6.1",
     "typescript": "^7.1.0-dev.20260918.1"
@@ -40,5 +64,9 @@
       "version": "^0.9.6",
       "onFail": "ignore"
     }
+  },
+  "publishConfig": {
+    "access": "public",
+    "tag": "latest"
   }
 }

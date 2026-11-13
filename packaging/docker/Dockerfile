@@ -3,7 +3,7 @@
 #   docker build -f packaging/docker/Dockerfile --build-arg PG_MAJOR=18 -t kyber-postgres:18 .
 #   docker run -d -p 5432:5432 -e POSTGRES_PASSWORD=postgres kyber-postgres:18
 #
-# PG_TAG is the official image's tag, PG_MAJOR by default: 19rc1 for Postgres 19 until its release.
+# PG_TAG is the official image's tag, PG_MAJOR by default: 19rc2 for Postgres 19 until its release.
 ARG PG_MAJOR=18
 ARG PG_TAG=${PG_MAJOR}
 

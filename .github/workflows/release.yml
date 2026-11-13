@@ -1,0 +1,192 @@
+name: release
+
+# Publishes one release of Kyber from the dispatched commit, every artifact built and checked by packages.yml in this same run:
+#   - the GitHub Release v<version>, which also creates the tag: each major's .deb for amd64 and arm64, the PGXN zip, the packed kybersql and SHA256SUMS;
+#   - the images, one multi-arch image per Postgres major, to the registry IMAGE names;
+#   - kybersql on npm, STAGED: nothing is installable until a maintainer approves it on npm with two-factor authentication;
+#   - the PGXN zip to PGXN, under the maintainer's account.
+#
+# Dispatch only, as Reylo's release.yml: a workflow_dispatch needs a GitHub session or token with write access, which a stolen git push credential does not carry, so landing a commit or pushing a tag publishes nothing. A release is
+#   gh workflow run release.yml -R colinhacks/kyber --ref main -f publish=true -f notes="$(cat notes.md)"
+# then an approval of the `release` environment, whose required reviewer is the maintainer, then the npm approval (`npm stage list kybersql`, then `npm stage approve <id>`, or the Staged Packages tab on npmjs.com).
+#
+# A dry run, with publish left false or by a push to the branch release-dry-run, builds and checks everything the same way and publishes nothing: the images go to a registry inside the job, npm gets `npm publish --dry-run`, PGXN is only read, and the GitHub Release is described in the summary. Every check a release would refuse on is a warning there.
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "Publish: the GitHub Release and its tag, the images, kybersql staged on npm, and the zip on PGXN. Left false, a dry run that publishes nothing."
+        type: boolean
+        default: false
+      notes:
+        description: 'Release notes in Markdown, the body of the GitHub Release. Pass a file with -f notes="$(cat notes.md)". Required to publish.'
+        type: string
+        required: false
+  push:
+    branches:
+      - release-dry-run
+
+# One release at a time, never cancelled: a run part way through publishing must finish.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions: {}
+
+env:
+  # THE ONE SETTING for where the images go: a repository variable, KYBER_IMAGE, or this default. For Docker Hub, set it to pgkyber/kyber-postgres and put REGISTRY_USERNAME and REGISTRY_TOKEN on the release environment; ghcr.io needs no stored secret.
+  IMAGE: ${{ vars.KYBER_IMAGE || 'ghcr.io/colinhacks/kyber-postgres' }}
+  PUBLISH: ${{ github.event_name == 'workflow_dispatch' && inputs.publish && 'publish' || 'dry-run' }}
+
+jobs:
+  check:
+    name: Check the commit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Versions, branch, visibility, tag, gate and Postgres 19 (${{ env.PUBLISH }})
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NOTES: ${{ inputs.notes }}
+        run: |
+          .github/scripts/release-check.sh "$PUBLISH" | tee "$RUNNER_TEMP/check.txt"
+          version="$(tail -1 "$RUNNER_TEMP/check.txt")"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if [ -z "$(printf '%s' "$NOTES" | tr -d '[:space:]')" ]; then
+            if [ "$PUBLISH" = publish ]; then echo "::error::the notes input is empty"; exit 1; fi
+            echo "::warning::(a release would refuse this) no release notes were given"
+          fi
+          title="Release"; [ "$PUBLISH" = publish ] || title="Dry run"
+          { echo "## $title: kyber and kybersql $version"; echo; echo "From \`$GITHUB_REF\` at \`$GITHUB_SHA\`. Images to \`$IMAGE\`."; } >> "$GITHUB_STEP_SUMMARY"
+
+  packages:
+    needs: check
+    uses: ./.github/workflows/packages.yml
+    permissions:
+      contents: read
+
+  publish:
+    needs: [check, packages]
+    name: ${{ github.event_name == 'workflow_dispatch' && inputs.publish && 'Publish' || 'Dry run' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    # The release environment's required reviewer approves every publishing run, and its secrets (PGXN's, and a registry's other than ghcr.io) exist only there. npm's trusted publisher names this workflow and this environment. A dry run takes an environment with no protection and no secrets.
+    environment: ${{ github.event_name == 'workflow_dispatch' && inputs.publish && 'release' || 'release-dry-run' }}
+    permissions:
+      contents: write
+      packages: write
+      id-token: write
+    services:
+      # The dry run's registry: the images are pushed and their multi-arch lists made exactly as a release does, here instead.
+      registry:
+        image: registry:2
+        ports:
+          - 5000:5000
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: ${{ runner.temp }}/artifacts
+      - name: The GitHub Release's assets
+        run: .github/scripts/release-assets.sh "$RUNNER_TEMP/artifacts" "$RUNNER_TEMP/assets" "$VERSION"
+
+      # npm first: a failure here leaves nothing public.
+      - uses: nubjs/setup-nub@c7b970ec04655a2f0a111cd436cc182a3b660e7a # v0.6.0
+        with:
+          nub-version: "0.10.0"
+          node-version: "24"
+          registry-url: https://registry.npmjs.org/
+      - name: An npm CLI that can stage
+        run: | # zizmor: ignore[adhoc-packages] the npm CLI itself, pinned to the major that carries `npm stage`
+          npm install -g npm@11
+          v="$(npm --version)"
+          [ "$(printf '%s\n11.15.0\n' "$v" | sort -V | head -1)" = "11.15.0" ] || { echo "::error::npm $v cannot stage (need >= 11.15)"; exit 1; }
+          echo "npm $v at $(command -v npm)"
+      - name: kybersql, staged on npm
+        run: .github/scripts/release-npm.sh "$PUBLISH" "$RUNNER_TEMP/assets/kybersql-$VERSION.tgz" "$VERSION"
+
+      - name: Log in to the registry
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REGISTRY_USERNAME: ${{ secrets.REGISTRY_USERNAME }}
+          REGISTRY_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
+        run: |
+          if [ "$PUBLISH" = dry-run ]; then
+            echo "IMAGE=localhost:5000/kyber-postgres" >> "$GITHUB_ENV"
+            echo "a release would push to $IMAGE; this dry run pushes to the job's own registry"
+            exit 0
+          fi
+          registry="${IMAGE%%/*}"
+          case "$registry" in *.* | *:*) ;; *) registry=docker.io ;; esac
+          if [ "$registry" = ghcr.io ]; then
+            printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          else
+            [ -n "$REGISTRY_TOKEN" ] || { echo "::error::$IMAGE needs REGISTRY_USERNAME and REGISTRY_TOKEN on the release environment"; exit 1; }
+            printf '%s' "$REGISTRY_TOKEN" | docker login "$registry" -u "$REGISTRY_USERNAME" --password-stdin
+          fi
+      - name: The images, multi-arch
+        run: |
+          .github/scripts/release-images.sh "$RUNNER_TEMP/artifacts" "$IMAGE" "$VERSION" | tee "$RUNNER_TEMP/images.txt"
+          { echo "### Images"; echo '```'; cat "$RUNNER_TEMP/images.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      # The notes go through env and a file so their text cannot break out of the command. A run again for a version already released rewrites the notes and leaves the assets as they are.
+      - name: The GitHub Release v${{ env.VERSION }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NOTES: ${{ inputs.notes }}
+        run: |
+          printf '%s\n' "$NOTES" > "$RUNNER_TEMP/notes.md"
+          if [ "$PUBLISH" = dry-run ]; then
+            {
+              echo "### GitHub Release, not created"
+              echo
+              echo "A release would run \`gh release create v$VERSION --target $GITHUB_SHA --title v$VERSION --notes-file notes.md\` with these assets:"
+              echo '```'
+              (cd "$RUNNER_TEMP/assets" && ls -l)
+              echo '```'
+              echo '```'
+              cat "$RUNNER_TEMP/assets/SHA256SUMS"
+              echo '```'
+              echo "### Release notes"
+              echo
+              cat "$RUNNER_TEMP/notes.md"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release edit "v$VERSION" --repo "$GITHUB_REPOSITORY" --notes-file "$RUNNER_TEMP/notes.md"
+            echo "v$VERSION was already released; its notes are rewritten"
+            exit 0
+          fi
+          gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "v$VERSION" \
+            --notes-file "$RUNNER_TEMP/notes.md" "$RUNNER_TEMP"/assets/*
+
+      - name: kyber on PGXN
+        env:
+          PGXN_USERNAME: ${{ secrets.PGXN_USERNAME }}
+          PGXN_PASSWORD: ${{ secrets.PGXN_PASSWORD }}
+        run: .github/scripts/release-pgxn.sh "$PUBLISH" "$RUNNER_TEMP/assets/kyber-$VERSION.zip" "$VERSION"
+
+      - name: What is left for the maintainer
+        if: env.PUBLISH == 'publish'
+        run: |
+          {
+            echo "## Staged on npm, waiting for approval"
+            echo
+            echo "\`kybersql@$VERSION\` is not installable until it is approved with two-factor authentication: \`npm stage list kybersql\`, then \`npm stage approve <id>\`, or the Staged Packages tab on npmjs.com."
+            echo
+            echo "A first push to ghcr.io makes a private package: make \`kyber-postgres\` public in its package settings."
+          } >> "$GITHUB_STEP_SUMMARY"

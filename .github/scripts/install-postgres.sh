@@ -10,7 +10,7 @@ major="${1:?a Postgres major version}"
 pin=""
 # A try that was stopped part way can leave dpkg mid-install, which apt refuses to go on from.
 sudo dpkg --configure -a > /dev/null 2>&1 || true
-[ "$major" = 19 ] && pin="=19~rc1-1.pgdg$VERSION_ID+1"
+[ "$major" = 19 ] && pin="=19~rc2-1.pgdg$VERSION_ID+1"
 
 sudo install -d /usr/share/postgresql-common/pgdg
 sudo curl -fsSL --retry 5 --retry-all-errors --connect-timeout 30 -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc

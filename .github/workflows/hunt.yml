@@ -54,7 +54,7 @@ jobs:
             *) echo 'runners=["ubuntu-24.04","ubuntu-24.04-arm"]' >> "$GITHUB_OUTPUT" ;;
           esac
           # Every release line and its newest release: the tarball's checksum is checked by build-postgres.sh.
-          all='14:14.24 15:15.19 16:16.15 17:17.11 18:18.6 19:19rc1'
+          all='14:14.24 15:15.19 16:16.15 17:17.11 18:18.6 19:19rc2'
           [ "$WANTED" = all ] && WANTED=14,15,16,17,18,19
           versions=()
           for pair in $all; do

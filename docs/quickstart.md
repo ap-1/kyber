@@ -108,7 +108,7 @@ The driver, `kybersql`, is not on npm yet. Pack it in the checkout, then install
 (cd /path/to/kyber/kybersql && npm install && npm pack)
 mkdir todo-live && cd todo-live
 npm init -y && npm pkg set type=module
-npm install /path/to/kyber/kybersql/kybersql-0.0.0.tgz
+npm install /path/to/kyber/kybersql/kybersql-0.1.0.tgz
 ```
 
 Save this as `live.ts`:
