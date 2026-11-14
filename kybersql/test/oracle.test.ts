@@ -14,7 +14,7 @@ const standby = process.env.KYBER_TEST_LIVE;
 const skip = rounds ? await liveSkip(standby ?? url) : "KYBER_ORACLE is not set";
 
 describe("the live oracle", { skip }, () => {
-  const sql = new Postgres(url!, standby ? { max: 8, live: standby } : { max: 8 });
+  const sql = new Postgres(url!, standby ? { max: 8, watchUrl: standby } : { max: 8 });
   // Nested loops, so that inner scans probe an index once per outer row: the worker runs each query with the settings it subscribed with.
   const as = { settings: { enable_hashjoin: "off", enable_mergejoin: "off" } };
   const p = "oracle";

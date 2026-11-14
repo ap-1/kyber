@@ -609,7 +609,7 @@ export class Postgres {
     this.#lanes = new Lanes(this.#link.sql, max);
     this.#rows = rowDecoder(new Types());
     const { host: _host, port: _port, database: _database, ...credentials } = options;
-    this.#elsewhere = options.live ? connect(resolve(options.live, credentials), Math.max(1, options.max ?? 10)) : undefined;
+    this.#elsewhere = options.watchUrl ? connect(resolve(options.watchUrl, credentials), Math.max(1, options.max ?? 10)) : undefined;
     this.#manager = new LiveManager(this.#link, this.#elsewhere);
     this.#own = new Scope(this.#link, this.#rows, this.#manager, this.#lanes);
   }

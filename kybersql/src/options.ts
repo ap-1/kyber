@@ -58,9 +58,11 @@ export interface Options {
   /**
    * A URL to run live queries on, a physical standby with kyber installed: every other statement
    * stays on this client's connection, and `sync()` and `awaitTxId()` take their position from it,
-   * then wait for the standby to get there. Live queries run where the client connects by default.
+   * then wait for the standby to get there. Live queries run where the client connects by default,
+   * unless the server there announces `kyber.live = routed`: then they go to the same URL with the
+   * startup setting `kyber.live = on`, for whatever is in front of Postgres to route.
    */
-  live?: string;
+  watchUrl?: string;
   /**
    * `false` sends every statement unnamed, planned for its own values and cached nowhere: for a
    * pooler that hands each transaction another backend, and to rule out a statement failing once in

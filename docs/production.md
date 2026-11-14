@@ -188,7 +188,7 @@ From Postgres 16, live queries can run on a physical standby instead of the prim
 4. Point the driver's live queries at the standby. Every other statement stays on the primary:
 
 ```ts
-const db = new Postgres(primaryUrl, { live: standbyUrl });
+const db = new Postgres(primaryUrl, { watchUrl: standbyUrl });
 ```
 
 The driver's `sync()` and `awaitTxId()` take their position from the primary, then wait for the standby to reach it. With `hot_standby_feedback`, a slow run on the standby holds vacuum back on the primary while it runs, and the worker's slot keeps WAL it has not decoded on the standby's disk, which `max_slot_wal_keep_size` on the standby bounds. A restart, a promotion or a lost slot on the standby makes each live query subscribe again. [The design](design.md#on-a-standby) has the details.

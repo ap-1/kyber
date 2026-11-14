@@ -618,7 +618,9 @@ const NOT_INSTALLED = "Live queries need the kyber extension, which this databas
 export class LiveManager {
   readonly #link: Link;
   /** Where live queries go when not where everything else does: a standby. */
-  readonly #elsewhere: Link | undefined;
+  #elsewhere: Link | undefined;
+  /** The pool this manager opened for a server that routes live queries itself, which it closes. */
+  #routed: Link | undefined;
   #subs = new Map<number, Subscription<any>>();
   #nextId = 1;
   /** Who waits for the next sign of progress: a delivery, or a result applied. */
@@ -723,6 +725,11 @@ export class LiveManager {
   /** This client's way to the worker, once the server is known to have one: without the extension, a live query refuses to start. */
   #start(): Promise<Server> {
     this.#starting ??= (async () => {
+      // A server in front of Postgres can route live queries itself, to a standby: one that announces kyber.live = routed on this client's connection is sent live queries on connections that carry kyber.live = on, and otherwise treated as a standby given by URL. The marker goes only where it was announced, since a pooler can refuse a startup setting it does not know.
+      if (!this.#elsewhere && this.#link.with) {
+        await this.#query("select 1");
+        if (this.#link.sql.parameters["kyber.live"] === "routed") this.#elsewhere = this.#routed ??= this.#link.with({ "kyber.live": "on" });
+      }
       const link = this.#elsewhere ?? this.#link;
       const there = (text: string): Promise<Result> => execute(link.sql, text, [], true);
       const installed = (await there("select 1 from pg_extension where extname = 'kyber'")).rows.length > 0;
@@ -846,6 +853,7 @@ export class LiveManager {
     }
     this.#subs.clear();
     await this.#server?.stop();
+    await this.#routed?.end();
   }
 }
 

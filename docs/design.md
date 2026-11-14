@@ -198,7 +198,9 @@ Reruns only read and delivery writes nothing, so from Postgres 16, which can dec
 | --- | --- | --- |
 | Files | Installed: `CREATE EXTENSION kyber` runs here, and its catalogs replicate. Its validator loads the library into that session, which does nothing beyond defining the settings | Installed |
 | Settings | `wal_level = logical`, on Postgres 19 or `effective_wal_level` logical through a logical slot. `kyber.worker = off` keeps the worker off, and it says `live queries are turned off on this server (kyber.worker = off)` | `wal_level = logical`, `hot_standby_feedback = on`, and a physical slot from the primary |
-| Who talks to it | Everything else, and `sync()`'s position | `new Postgres(url, { live: liveUrl })`: `kyber.subscribe`, `kyber.unsubscribe`, `kyber.next` |
+| Who talks to it | Everything else, and `sync()`'s position | `new Postgres(url, { watchUrl })`: `kyber.subscribe`, `kyber.unsubscribe`, `kyber.next` |
+
+A server in front of Postgres can do the routing itself, with one URL: it adds the ParameterStatus `kyber.live = routed` to the startup reply of each connection to the primary, and sends a connection whose startup packet carries the setting `kyber.live = on` to the standby, taking the setting out. A client given no `watchUrl` that sees the announcement opens its live queries' connections to the same URL with that setting, and otherwise treats it as a standby given by URL.
 
 What differs from a primary:
 

@@ -552,6 +552,8 @@ export interface Link {
   session?(): Record<string, string>;
   /** A client of one connection of its own, its startup parameters with `params` added. */
   open(params: Record<string, string>): PgClient;
+  /** A pool of its own to the same server, its startup parameters with `params` added; none for a client made elsewhere. */
+  with?(params: Record<string, string>): Link;
   end(): Promise<void>;
 }
 
@@ -635,5 +637,5 @@ export function connect(o: ConnectionOptions, max: number): Link {
   const sql = create(pgOptions(o, max));
   const unnamed = new Set<string>();
   const naming = (where: Naming["where"]): Naming => ({ where, max, unnamed });
-  return { sql, naming: { pool: naming("pool"), alone: naming("alone"), transaction: naming("transaction") }, session: () => sessionSettings(o.params), open: (params) => single(o, params), end: () => sql.end() };
+  return { sql, naming: { pool: naming("pool"), alone: naming("alone"), transaction: naming("transaction") }, session: () => sessionSettings(o.params), open: (params) => single(o, params), with: (params) => connect({ ...o, params: { ...o.params, ...params } }, max), end: () => sql.end() };
 }

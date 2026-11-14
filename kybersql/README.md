@@ -146,10 +146,12 @@ The worker's first slot in a database waits for every transaction running then t
 From Postgres 16, live queries can run on a physical standby, with kyber's files installed there:
 
 ```ts
-const db = new Postgres(primaryUrl, { live: standbyUrl });
+const db = new Postgres(primaryUrl, { watchUrl: standbyUrl });
 ```
 
 Every other statement stays on the primary. `sync()` and `awaitTxId()` take their position from the primary, then wait for the standby to get there, so a standby that falls behind makes them wait, and time out, while the result stays one Postgres returned. A restart, a promotion or a lost slot on the standby makes each live query subscribe again, delivered as a resync, not an error ([../docs/design.md](../docs/design.md#on-a-standby)).
+
+A server in front of Postgres can route live queries to a standby itself, so the app keeps one URL. When no `watchUrl` is given and the startup reply of this client's connection carries the parameter `kyber.live = routed`, the client runs live queries as if given `{ watchUrl: <the same URL> }`, on connections whose startup packet adds the setting `kyber.live = on`, for that server to route. The setting goes only to a server that announced it, since a pooler such as PgBouncer refuses startup settings it does not know.
 
 ## Tests
 
