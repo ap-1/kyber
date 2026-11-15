@@ -33,10 +33,9 @@ fi
 # The 22-job gate passed on this very commit: a push to integration-* or a dispatch on main or next.
 passed="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/matrix.yml/runs?head_sha=$GITHUB_SHA&status=success&per_page=1" --jq .total_count)"
 if [ "$passed" -gt 0 ]; then echo "the gate passed on $GITHUB_SHA"; else refuse "the gate (matrix.yml) has no successful run on $GITHUB_SHA"; fi
-# Images and .deb files are built on Postgres 19's release, not a candidate.
+# A release may go out while Postgres 19 is a candidate: its image is then tagged by that candidate (19rc2), not 19.
 pg19="$(sed -n 's/^  PG19_TAG: //p' "$root/.github/workflows/packages.yml")"
-case "$pg19" in *rc* | *beta*) refuse "the images' Postgres 19 is still $pg19 (PG19_TAG in packages.yml)" ;; esac
-grep -q '~rc\|~beta' "$root/.github/scripts/install-postgres.sh" && refuse "CI's Postgres 19 is still a candidate (.github/scripts/install-postgres.sh)"
+case "$pg19" in *rc* | *beta*) echo "::notice::Postgres 19 is $pg19: its image is tagged $pg19, not 19" ;; esac
 
 [ "$failed" = 0 ] || exit 1
 echo "$version"
