@@ -59,7 +59,7 @@ async function proxy(target: string, announce: boolean): Promise<Proxy> {
     let started = false;
     client.on("data", (d) => {
       if (started) return void upstream.write(d);
-      pending = Buffer.concat([pending, d]);
+      pending = Buffer.concat([pending, Buffer.from(d)]);
       while (!started && pending.length >= 8 && pending.length >= pending.readInt32BE(0)) {
         const length = pending.readInt32BE(0);
         const code = pending.readInt32BE(4);
@@ -87,7 +87,7 @@ async function proxy(target: string, announce: boolean): Promise<Proxy> {
     let announced = !announce;
     upstream.on("data", (d) => {
       if (announced) return void client.write(d);
-      reply = Buffer.concat([reply, d]);
+      reply = Buffer.concat([reply, Buffer.from(d)]);
       while (!announced && reply.length >= 5 && reply.length >= reply.readInt32BE(1) + 1) {
         const length = reply.readInt32BE(1) + 1;
         if (reply[0] === 0x5a) {
