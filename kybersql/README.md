@@ -104,7 +104,7 @@ const profile = await db.query(getProfile, { id });                  // a replic
 await db.transaction(async (tx) => {});                              // always the primary
 ```
 
-Before each replica read, the client asks the primary for its WAL insert position. Reads that start while an ask is on its way share the next one. On Postgres 19 the replica waits up to 50 ms to replay that position (`WAIT FOR LSN`), in the same round trip as the statement and on a connection reserved for it. Before 19 there is no wait, and the replica's result is used only if it has already replayed the position.
+Before each replica read, the client asks the primary for its WAL insert position. Reads that start while an ask is on its way share the next one. On Postgres 19 the replica waits up to 50 ms to replay that position (`WAIT FOR LSN`), in the same round trip as the statement and on a connection reserved for it. Before 19 the replica polls its own replay position every millisecond for up to 50 ms instead, in the same round trip.
 
 A `db.query()` or `db.as(…).query()` goes to the replicas in turn when its statement starts with `SELECT`, `WITH`, `VALUES`, `TABLE` or `SHOW`. Everything else runs on the primary: transactions, writes, and a read that locks rows or takes an advisory lock, uses a sequence, calls `set_config` or `pg_notify`, or creates a table with `SELECT INTO`.
 

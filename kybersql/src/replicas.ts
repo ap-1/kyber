@@ -18,7 +18,7 @@ const WAIT_MS = 50;
 const SKIP_MS = 5000;
 /** How long a read waits for a connection of a replica's before it runs on the primary, and the replica is passed over as one not reached. */
 const RESERVE_MS = 1000;
-/** From this `server_version_num`, a replica waits for a position with `WAIT FOR LSN`; before it, the read is used only where the replica has already replayed it. */
+/** From this `server_version_num`, a replica waits for a position with `WAIT FOR LSN`; before it, a loop polls the replica's replay position. */
 const WAITS_FROM = 190000;
 
 /** The words a statement that only reads starts with. */
@@ -220,9 +220,9 @@ export function reserveReplica(r: Replica, signal: AbortSignal | undefined): Pro
 /**
  * Sends, on a replica's reserved connection, what says whether a statement sent right behind it may
  * be answered there: on Postgres 19 and later a wait of up to WAIT_MS for the position, then a check
- * that the replica is on the primary's timeline or a later one; before 19, both checks in one
- * statement, with no wait. Each goes outside any transaction, in its own Sync, ahead of the
- * statement, in the same round trip. The version is learned once per replica, on its first read.
+ * that the replica is on the primary's timeline or a later one; before 19, a loop polling the replay
+ * position for as long, then both checks in one statement. Each goes outside any transaction, in its
+ * own Sync, ahead of the statement, in the same round trip. The version is learned once per replica, on its first read.
  * Resolves once they are sent, with whether they passed, which never rejects.
  */
 export async function checkReplica(r: Replica, h: PgHandle, position: Position): Promise<{ readonly ok: Promise<boolean> }> {
@@ -239,8 +239,10 @@ export async function checkReplica(r: Replica, h: PgHandle, position: Position):
     const tl = execute(h, timeline, []);
     return { ok: Promise.all([wait, tl]).then(([w, t]) => w.rows[0]?.[0] === "success" && t.rows[0]?.[0] === "t", no) };
   }
+  // Before 19 the wait is a loop in the replica's own backend, polling its replay position every millisecond for up to WAIT_MS.
+  const poll = execute(h, `do $$ declare until timestamptz := clock_timestamp() + interval '${WAIT_MS} milliseconds'; begin while pg_last_wal_replay_lsn() < '${lsn}'::pg_lsn and clock_timestamp() < until loop perform pg_sleep(0.001); end loop; end $$`, []);
   const reached = execute(h, `select pg_last_wal_replay_lsn() >= '${lsn}'::pg_lsn and timeline_id >= ${position.timeline} from pg_control_checkpoint()`, []);
-  return { ok: reached.then((x) => x.rows[0]?.[0] === "t", no) };
+  return { ok: Promise.all([poll, reached]).then(([, x]) => x.rows[0]?.[0] === "t", no) };
 }
 
 /** A check that failed: the statement behind it fails or is answered too, and whatever it was, the primary answers instead. */
