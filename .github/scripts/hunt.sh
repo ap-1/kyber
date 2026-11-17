@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The crash hunt on a GitHub-hosted runner: one version of Postgres, built with AddressSanitizer and UBSan, and extension/test/hunt/hunt.sh's parts against it.
 #
-#   .github/scripts/hunt.sh <exact version, as 18.6 or 19rc2> <work directory> <results directory>
+#   .github/scripts/hunt.sh <exact version, as 18.6 or 19.0> <work directory> <results directory>
 #
 # HUNT_ONLY names the parts, HUNT_FUZZ_SEEDS how many seeds a fuzzer runs. The job's own cache restores what build-postgres.sh makes into the work directory, and hunt.sh then finds it built.
 set -uo pipefail

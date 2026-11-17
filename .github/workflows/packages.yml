@@ -18,8 +18,8 @@ concurrency:
 
 env:
   MAJORS: "14 15 16 17 18 19"
-  # The official postgres image's tag for a major not yet released.
-  PG19_TAG: 19rc2
+  # The official postgres image's tag for Postgres 19: its major since 19.0, a candidate's (19rc2) before.
+  PG19_TAG: "19"
 
 jobs:
   kybersql:
