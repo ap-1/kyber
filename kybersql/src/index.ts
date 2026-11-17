@@ -12,10 +12,11 @@ import { type As, as as identityAs, type Cancel, connect, control, endsTransacti
 import { Lanes } from "./lanes.ts";
 import { LiveManager, type LiveQuery, sameColumns, staleColumns, type Statement, type WatchOptions } from "./live.ts";
 import { type Options, resolve } from "./options.ts";
+import { checkReplica, readOnly, replicaFault, Replicas, reserveReplica } from "./replicas.ts";
 import { type PostgresQuery, type StandardQueryV1, standardQuery, type StandardTypedV1 } from "./standard.ts";
 import { type Decoder, encode, FIRST_CREATED_OID, Types } from "./values.ts";
 
-import { translate } from "./errors.ts";
+import { ConnectionError, translate } from "./errors.ts";
 export { ConnectionError, PostgresError } from "./errors.ts";
 export type { LiveBatch, LiveEvent, LiveQuery, LiveQueryOptions, LiveStatus, LiveWait, RowEvent, SyncOptions, ValueEvent, WatchHandlers, WatchOptions } from "./live.ts";
 export { LiveError } from "./live.ts";
@@ -356,6 +357,89 @@ async function alone<T>(link: Link, s: Statement<T>, as?: As): Promise<T> {
   }
 }
 
+/**
+ * Whether a statement may be read on a replica, by its text (replicas.ts): SQL written by hand and a
+ * Standard Query alike. Where a Standard Query comes to say for itself whether it reads or writes,
+ * this is the one place to take its word.
+ */
+function readsOnReplica(s: Statement<unknown>): boolean {
+  return readOnly(s.text);
+}
+
+/**
+ * Runs a statement that only reads on a replica, once the replica has replayed the primary's
+ * position for it (replicas.ts), and through `primary` where it has not, or cannot answer: no
+ * replica to be had, no position, no connection within a moment, a check that failed, or the
+ * replica's own error (replicaFault). The statement's own error, on a replica that passed the
+ * checks, is the statement's. A connection reserved for it alone, as `alone` does, so that no other
+ * caller's statement waits behind the wait: the checks and the statement are pipelined on it, and
+ * as an identity the session is put back right behind them.
+ *
+ * Its signal cancels the statement once the checks have answered, which take WAIT_MS at most: a
+ * cancel request names the backend, and sent sooner would stop the wait instead.
+ */
+async function onReplica<T>(replicas: Replicas, s: Statement<T>, as: As | undefined, primary: () => Promise<T>): Promise<T> {
+  const signal = s.cancel?.signal;
+  if (signal?.aborted) throw signal.reason;
+  const replica = replicas.pick();
+  if (!replica) return primary();
+  const position = await replicas.position();
+  if (signal?.aborted) throw signal.reason;
+  if (!position) return primary();
+  let h: Awaited<ReturnType<typeof reserveReplica>>;
+  try {
+    h = await reserveReplica(replica, signal);
+  } catch (e) {
+    if (signal?.aborted) throw signal.reason;
+    replicas.skip(replica);
+    return primary();
+  }
+  if (!h) {
+    replicas.skip(replica);
+    return primary();
+  }
+  let check: Awaited<ReturnType<typeof checkReplica>>;
+  try {
+    check = await checkReplica(replica, h, position);
+  } catch (e) {
+    h.release();
+    if (translate(e) instanceof ConnectionError) replicas.skip(replica);
+    if (signal?.aborted) throw signal.reason;
+    return primary();
+  }
+  const gate = signal ? new AbortController() : undefined;
+  const cancel: Cancel | undefined = gate && { signal: gate.signal };
+  const abort = () => void check.ok.then(() => gate!.abort(signal!.reason));
+  signal?.addEventListener("abort", abort, { once: true });
+  const ran = run(h, replica.link, cancel ? { ...s, cancel } : s, "alone", as);
+  const reset = as ? settled(control(h, SESSION_RESET)) : undefined;
+  const ranAt = settled(ran);
+  const outcome = ran.then(
+    (value) => ({ value }),
+    (error: unknown) => ({ error }),
+  );
+  let ok: boolean;
+  let result: { value: T } | { error: unknown };
+  try {
+    ok = await check.ok;
+    result = await outcome;
+  } finally {
+    signal?.removeEventListener("abort", abort);
+    // A cancel request may reach the connection yet: it is closed instead.
+    if (cancel?.request) void close(h, 1);
+    else {
+      if (reset) await putBack(h, reset, (await ranAt).at);
+      h.release();
+    }
+  }
+  if ("error" in result) {
+    if (result.error instanceof ConnectionError) replicas.skip(replica);
+    if (ok && !replicaFault(result.error)) throw result.error;
+  } else if (ok) return result.value;
+  if (signal?.aborted) throw signal.reason;
+  return primary();
+}
+
 /** Runs a statement as an identity on one of the client's lanes (lanes.ts), pipelined with others' there. */
 function onLane<T>(lanes: Lanes, link: Link, s: Statement<T>, as: As): Promise<T> {
   const refusal = refuse(s.text, true);
@@ -505,12 +589,14 @@ class Scope implements Queryable {
   readonly #lanes: Lanes;
   readonly #as: As | undefined;
   readonly #identity: Identity | undefined;
+  readonly #replicas: Replicas | undefined;
 
-  constructor(link: Link, rows: RowDecoder, manager: LiveManager, lanes: Lanes, identity?: Identity) {
+  constructor(link: Link, rows: RowDecoder, manager: LiveManager, lanes: Lanes, replicas: Replicas | undefined, identity?: Identity) {
     this.#link = link;
     this.#rows = rows;
     this.#manager = manager;
     this.#lanes = lanes;
+    this.#replicas = replicas;
     this.#as = identity && identityOf(identity);
     this.#identity = this.#as && identity;
   }
@@ -518,12 +604,19 @@ class Scope implements Queryable {
   query(q: unknown, input?: unknown, options?: QueryOptions): Promise<any> {
     try {
       const s = statementOf(q, input, options?.signal, this.#rows);
-      if (s.cancel) return alone(this.#link, s, this.#as);
-      return this.#as ? onLane(this.#lanes, this.#link, s, this.#as) : run(this.#link.sql, this.#link, s, "pool");
+      const replicas = this.#replicas;
+      if (replicas && readsOnReplica(s)) return onReplica(replicas, s, this.#as, () => this.#onPrimary(s));
+      return this.#onPrimary(s);
     } catch (e) {
       // A value that cannot be bound rejects the statement, as a server's error would, rather than throwing where it is written.
       return Promise.reject(e);
     }
+  }
+
+  /** Runs a statement on the primary: with a signal on a connection of its own, as an identity on a lane, else on the pool. */
+  #onPrimary<T>(s: Statement<T>): Promise<T> {
+    if (s.cancel) return alone(this.#link, s, this.#as);
+    return this.#as ? onLane(this.#lanes, this.#link, s, this.#as) : run(this.#link.sql, this.#link, s, "pool");
   }
 
   watch(q: unknown, input?: unknown, options?: any): Promise<any> {
@@ -600,6 +693,8 @@ export class Postgres {
   readonly #own: Scope;
   /** The server live queries go to, when not this client's own. */
   readonly #elsewhere: Link | undefined;
+  /** The read replicas statements that only read go to, when given. */
+  readonly #replicas: Replicas | undefined;
 
   /** A URL, or options, or both, the options winning; libpq's environment variables fill in what neither names. Connects at the first statement. */
   constructor(url?: string | Options, options: Options = {}) {
@@ -610,8 +705,12 @@ export class Postgres {
     this.#rows = rowDecoder(new Types());
     const { host: _host, port: _port, database: _database, ...credentials } = options;
     this.#elsewhere = options.watchUrl ? connect(resolve(options.watchUrl, credentials), Math.max(1, options.max ?? 10)) : undefined;
+    const replicas = options.replicas;
+    if (replicas !== undefined && (!Array.isArray(replicas) || replicas.some((r) => typeof r !== "string" || r === "")))
+      throw new TypeError("replicas is a list of URLs, one for each read replica");
+    this.#replicas = replicas?.length ? new Replicas(this.#link, replicas.map((r) => connect(resolve(r, credentials), max))) : undefined;
     this.#manager = new LiveManager(this.#link, this.#elsewhere);
-    this.#own = new Scope(this.#link, this.#rows, this.#manager, this.#lanes);
+    this.#own = new Scope(this.#link, this.#rows, this.#manager, this.#lanes, this.#replicas);
   }
 
   /** A statement as text, with `$1`, `$2` placeholders and its row typed by hand: every row the statement returned. */
@@ -657,13 +756,14 @@ export class Postgres {
    * parameters, role and settings share one rerun.
    */
   as(identity: Identity): Queryable {
-    return new Scope(this.#link, this.#rows, this.#manager, this.#lanes, identity);
+    return new Scope(this.#link, this.#rows, this.#manager, this.#lanes, this.#replicas, identity);
   }
 
   /** Closes every connection, the live queries' included, once what was sent is answered. */
   async end(): Promise<void> {
     await this.#manager.end();
     await this.#elsewhere?.end();
+    await this.#replicas?.end();
     await this.#lanes.end();
     await this.#link.end();
   }

@@ -64,6 +64,15 @@ export interface Options {
    */
   watchUrl?: string;
   /**
+   * URLs of read replicas, physical standbys of this client's server, each resolved as `watchUrl` is.
+   * A `query()` outside a transaction whose statement only reads (SELECT, WITH, VALUES, TABLE or
+   * SHOW, writing nothing and taking no lock) goes to one of them in turn, once that replica has
+   * replayed every commit the primary had made visible when the query was issued, from any client;
+   * where it has not within 50 ms, or cannot answer, the query runs on the primary. Everything else,
+   * transactions included, runs on the primary. Each replica has a pool of `max` connections.
+   */
+  replicas?: string[];
+  /**
    * `false` sends every statement unnamed, planned for its own values and cached nowhere: for a
    * pooler that hands each transaction another backend, and to rule out a statement failing once in
    * a transaction after a migration changed what it returns. Named and cached per connection by default.

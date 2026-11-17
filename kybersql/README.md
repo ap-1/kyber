@@ -92,6 +92,31 @@ Plain SQL gets one value per type, as a Reylo import does: `bool` a boolean, `in
 
 A Standard Query (`~standard.query`: `dialect`, `text`, `encode`, `decode`) decodes its own rows: kybersql binds what `encode` returns, reads every row as text, and returns what `decode` returns. A query for another database is refused.
 
+### Read replicas
+
+Reads can go to physical standbys of the primary, and each read still sees every commit that was visible on the primary when it was issued, from any client or process. The `replicas` option takes their URLs, each resolved with the client's options as `watchUrl` is.
+
+```ts
+const db = new Postgres(primaryUrl, { replicas: [replica1Url, replica2Url] });
+
+await db.query(updateProfile, { id, name });                         // the primary
+const profile = await db.query(getProfile, { id });                  // a replica, which sees the update
+await db.transaction(async (tx) => {});                              // always the primary
+```
+
+Before each replica read, the client asks the primary for its WAL insert position. Reads that start while an ask is on its way share the next one. On Postgres 19 the replica waits up to 50 ms to replay that position (`WAIT FOR LSN`), in the same round trip as the statement and on a connection reserved for it. Before 19 there is no wait, and the replica's result is used only if it has already replayed the position.
+
+A `db.query()` or `db.as(…).query()` goes to the replicas in turn when its statement starts with `SELECT`, `WITH`, `VALUES`, `TABLE` or `SHOW`. Everything else runs on the primary: transactions, writes, and a read that locks rows or takes an advisory lock, uses a sequence, calls `set_config` or `pg_notify`, or creates a table with `SELECT INTO`.
+
+The read runs again on the primary when the replica:
+
+- has not replayed the position within 50 ms, which includes a commit made with `synchronous_commit = off` that the primary has not flushed yet
+- is paused, or is on an older timeline after a failover
+- refuses the statement as read-only (a function that writes), so the write happens once, on the primary
+- ends it with a recovery conflict or a shutdown, or cannot be reached, in which case it is skipped for 5 seconds
+
+Any other error is the statement's own, and is returned as it is. Each replica has a pool of `max` connections. Live queries do not use `replicas`: they run where `watchUrl` says.
+
 ## Live queries
 
 ```ts
@@ -163,4 +188,4 @@ KYBER_ORACLE=20 KYBER_TEST_PG=… nub run test                                  
 node bench/bytes.ts                                                                         # what a live query sends (KYBER_BENCH_PG, KYBER_BENCH_WIDTH)
 ```
 
-The live tests skip, saying so, without the extension created in the test database. `KYBER_TEST_BIN` and `KYBER_TEST_PORT` turn on `test/replica.test.ts`, on clusters of its own.
+The live tests skip, saying so, without the extension created in the test database. `KYBER_TEST_BIN` and `KYBER_TEST_PORT` turn on `test/replica.test.ts` and `test/replicas.test.ts`, on clusters of their own.

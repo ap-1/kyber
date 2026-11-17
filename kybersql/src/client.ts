@@ -508,7 +508,7 @@ const COPY_REFUSED = "COPY FROM STDIN and COPY TO STDOUT stream their data, whic
  * protocol the server ignores the statement's Sync while it waits for the data, and a CopyFail would
  * leave the connection waiting for another.
  */
-function bare(text: string): string {
+export function bare(text: string): string {
   let out = "";
   let i = 0;
   while (i < text.length) {
