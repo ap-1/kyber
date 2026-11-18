@@ -417,7 +417,7 @@ export function writes(text: string): boolean {
   let i = 0;
   while (i < n) {
     const c = text.charCodeAt(i);
-    if (c === 39) i = pastQuote(text, i, "'", text.charCodeAt(i - 1) === 69 || text.charCodeAt(i - 1) === 101);
+    if (c === 39) i = pastQuote(text, i, "'", escapeString(text, i));
     else if (c === 34) i = pastQuote(text, i, '"', false);
     else if (c === 45 && text.charCodeAt(i + 1) === 45) {
       i = text.indexOf("\n", i);
@@ -512,20 +512,35 @@ export function bare(text: string): string {
   let out = "";
   let i = 0;
   while (i < text.length) {
-    if (text.startsWith("--", i)) {
+    const c = text.charCodeAt(i);
+    if (c === 45 && text.charCodeAt(i + 1) === 45) {
       const end = text.indexOf("\n", i);
       i = end < 0 ? text.length : end;
       out += " ";
-    } else if (text.startsWith("/*", i)) {
+    } else if (c === 47 && text.charCodeAt(i + 1) === 42) {
       i = pastComment(text, i);
       out += " ";
-    } else if (text[i] === "'") {
-      const end = text.indexOf("'", i + 1);
-      i = end < 0 ? text.length : end + 1;
+    } else if (c === 39) {
+      i = pastQuote(text, i, "'", escapeString(text, i));
       out += "''";
+    } else if (c === 34) {
+      // A quoted identifier names what it names, a function among them: its name stays, unquoted.
+      const end = pastQuote(text, i, '"', false);
+      out += ` ${text.slice(i + 1, end - 1).replaceAll('""', '"')} `;
+      i = end;
+    } else if (c === 36 && !(i > 0 && isWordChar(text.charCodeAt(i - 1)))) {
+      const end = pastDollar(text, i);
+      out += end === i + 1 ? "$" : "''";
+      i = end;
     } else out += text[i++];
   }
   return out;
+}
+
+/** Whether the quote at `i` opens an E'' string, in which a backslash escapes: an `E` before it that is a word of its own. */
+function escapeString(text: string, i: number): boolean {
+  const e = text.charCodeAt(i - 1);
+  return (e === 69 || e === 101) && !(i > 1 && isWordChar(text.charCodeAt(i - 2)));
 }
 
 /**

@@ -94,7 +94,7 @@ A Standard Query (`~standard.query`: `dialect`, `text`, `encode`, `decode`) deco
 
 ### Read replicas
 
-Reads can go to physical standbys of the primary, and each read still sees every commit that was visible on the primary when it was issued, from any client or process. The `replicas` option takes their URLs, each resolved with the client's options as `watchUrl` is.
+Reads can go to physical standbys of the primary, and each read still sees every commit that was visible on the primary when it was issued, from any client or process. The `replicas` option takes their URLs. Each is resolved with the client's options, as `watchUrl` is, and not with the primary URL's, so a replica URL names its own user, password and settings.
 
 ```ts
 const db = new Postgres(primaryUrl, { replicas: [replica1Url, replica2Url] });
@@ -106,16 +106,31 @@ await db.transaction(async (tx) => {});                              // always t
 
 Before each replica read, the client asks the primary for its WAL insert position. Reads that start while an ask is on its way share the next one. On Postgres 19 the replica waits up to 50 ms to replay that position (`WAIT FOR LSN`), in the same round trip as the statement and on a connection reserved for it. Before 19 the replica polls its own replay position every millisecond for up to 50 ms instead, in the same round trip.
 
-A `db.query()` or `db.as(…).query()` goes to the replicas in turn when its statement starts with `SELECT`, `WITH`, `VALUES`, `TABLE` or `SHOW`. Everything else runs on the primary: transactions, writes, and a read that locks rows or takes an advisory lock, uses a sequence, calls `set_config` or `pg_notify`, or creates a table with `SELECT INTO`.
+A `db.query()` or `db.as(…).query()` goes to the replicas in turn when its statement starts with `SELECT`, `WITH`, `VALUES` or `TABLE`. Everything else runs on the primary:
+
+- transactions, writes, and `SHOW`;
+- a read that names anything `pg_`, the server's own functions and views: advisory locks, `pg_notify`, `pg_is_in_recovery()`, `pg_stat_activity` and the like act on or describe the server they run on;
+- a read that locks rows, uses a sequence or reads its `last_value`, calls `set_config`, `setseed` or dblink, or creates a table with `SELECT INTO`.
+
+This is decided by the text outside comments, string literals and dollar quotes. A function the statement calls can still do one of these things inside it, on the replica, where it acts on the replica's session and server.
 
 The read runs again on the primary when the replica:
 
-- has not replayed the position within 50 ms, which includes a commit made with `synchronous_commit = off` that the primary has not flushed yet
-- is paused, or is on an older timeline after a failover
-- refuses the statement as read-only (a function that writes), so the write happens once, on the primary
-- ends it with a recovery conflict or a shutdown, or cannot be reached, in which case it is skipped for 5 seconds
+- has not replayed the position within 50 ms, which includes a commit made with `synchronous_commit = off` that the primary has not flushed yet, or is paused. The statement behind the check is cancelled there, not waited for.
+- has all `max` of its connections busy for a second.
+- refuses the statement as read-only (a function that writes), so the write happens once, on the primary.
+- ends it with a recovery conflict, or with an error only a standby gives: an unlogged table, a function that needs a primary, or a table it does not have, such as a temporary one on a primary's session.
 
-Any other error is the statement's own, and is returned as it is. Each replica has a pool of `max` connections. Live queries do not use `replicas`: they run where `watchUrl` says.
+In each of those cases the replica keeps getting reads. In these it is skipped for 5 seconds:
+
+- it is on another timeline than the primary, for a while after a failover;
+- it is out of recovery;
+- it is shutting down or starting;
+- it cannot be reached, or its checks have not answered within a second.
+
+A replica whose system identifier is not the primary's, a standby of another cluster, is never read on, and a warning names it. Any other error is the statement's own, and is returned as it is.
+
+Each replica URL must reach one server for each connection. A transaction pooler in front of several standbys could run the check on one and the statement on another. Each replica has a pool of `max` connections. Live queries do not use `replicas`: they run where `watchUrl` says.
 
 ## Live queries
 

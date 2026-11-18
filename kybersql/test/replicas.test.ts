@@ -1,6 +1,7 @@
-// Read replicas with read-your-writes (`replicas`), on clusters this file makes and deletes: a primary and two streaming standbys. Runs with KYBER_TEST_BIN, a Postgres install's bin directory, and KYBER_TEST_PORT, the first of three free ports. From Postgres 19 a replica waits for a position; before it, a read is used only where the replica has already replayed it.
+// Read replicas with read-your-writes (`replicas`), on clusters this file makes and deletes: a primary and two streaming standbys. Runs with KYBER_TEST_BIN, a Postgres install's bin directory, and KYBER_TEST_PORT, the first of five free ports: the last two are another primary and its standby. From Postgres 19 a replica waits for a position with WAIT FOR LSN; before it, it polls for it.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { once } from "node:events";
 import { appendFileSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -35,7 +36,7 @@ const until = async (what: string, ok: () => boolean | Promise<boolean>, ms = 30
 
 describe("what a statement's text sends to a replica", () => {
   test("a statement that only reads, and nothing that may write, lock or leave something on the session", () => {
-    for (const text of ["select 1", "  -- a comment\n/* another */ SELECT * from t", "with x as (select 1) select * from x", "values (1)", "table t", "show port", "select 'nextval(1)', 'for update' from t", "select * from t where note = $1 -- for update"])
+    for (const text of ["select 1", "  -- a comment\n/* another */ SELECT * from t", "with x as (select 1) select * from x", "values (1)", "table t", "select 'nextval(1)', 'for update', 'pg_sleep(1)' from t", "select * from t where note = $1 -- for update", "select $$pg_notify$$, $tag$'$tag$ from t", "select E'\\'' as a, 1 as b -- '", "select last_value(v) over () from t", "select else'x' from t"])
       assert.equal(readOnly(text), true, text);
     for (const text of [
       "insert into t values (1)",
@@ -60,6 +61,17 @@ describe("what a statement's text sends to a replica", () => {
       "do $$ begin end $$",
       "set role x",
       "copy t to stdout",
+      "show port",
+      "select pg_is_in_recovery()",
+      "select pg_terminate_backend($1)",
+      "select * from pg_stat_activity",
+      "select last_value from s",
+      "select setseed(0.5)",
+      "select dblink_exec('x', 'delete from t')",
+      "select $$'$$ as a, pg_try_advisory_lock(99) as got, $$'$$ as b",
+      "select E'\\'' as a, pg_try_advisory_lock(98) as got -- '",
+      'select "pg_try_advisory_lock"(97)',
+      'select "set_config"(\'a.b\', \'c\', false)',
     ])
       assert.equal(readOnly(text), false, text);
   });
@@ -84,7 +96,7 @@ describe("a primary and two read replicas", { skip }, () => {
   const primaryDir = join(root, "primary");
   const aDir = join(root, "a");
   const bDir = join(root, "b");
-  const [primaryPort, aPort, bPort] = [base, base + 1, base + 2];
+  const [primaryPort, aPort, bPort, otherPort, otherStandbyPort] = [base, base + 1, base + 2, base + 3, base + 4];
   const name = (port: number) => (port === primaryPort ? "primary" : port === aPort ? "a" : port === bPort ? "b" : `port ${port}`);
   const version = bin ? Number(run("pg_config", "--version").match(/PostgreSQL (\d+)/)![1]) : 0;
   const clients: Postgres[] = [];
@@ -152,7 +164,8 @@ describe("a primary and two read replicas", { skip }, () => {
       "~standard": { version: 1, vendor: "test", query: { dialect: "postgres", text: "select inet_server_port()::text as port", encode: () => [], decode: (rows: readonly (readonly (string | null)[])[]) => rows } },
     } as unknown as StandardQueryV1<{}, (string | null)[][], "postgres">;
     assert.notEqual(name(Number((await db.query(q))[0]![0])), "primary", "a Standard Query, by its text");
-    assert.notEqual(name(Number(((await db.query<{ port: string }>("show port")) as [{ port: string }])[0].port)), "primary");
+    assert.equal(name(Number(((await db.query<{ port: string }>("show port")) as [{ port: string }])[0].port)), "primary", "SHOW reads the server's settings");
+    assert.deepEqual(await db.query("select pg_is_in_recovery() as standby"), [{ standby: false }], "a read that describes the server is the primary's");
     assert.notEqual(await at(db.as({ role: "reader" }), "select inet_server_port() as port from counter where id = 1"), "primary", "as an identity");
 
     assert.equal(await at(db, "update counter set v = v where id = 1 returning inet_server_port() as port"), "primary");
@@ -276,6 +289,14 @@ describe("a primary and two read replicas", { skip }, () => {
     // An error of the statement's own, on a replica that has the position, is the statement's.
     await assert.rejects(db.query("select * from no_such_table"), { code: "42P01" });
     await assert.rejects(db.query("select 1/0"), { code: "22012" });
+    // A table a standby cannot read (unlogged), or does not have (a temporary one, on a primary's session), is read on the primary.
+    await primary.query("create unlogged table if not exists scratch (n int)");
+    await primary.query("insert into scratch values (1)");
+    await replayed();
+    assert.deepEqual(await db.query("select n, inet_server_port() = $1 as on_primary from scratch", [primaryPort]), [{ n: 1, on_primary: true }]);
+    const one = client(urlOf(primaryPort), { max: 1, replicas: [urlOf(aPort), urlOf(bPort)] });
+    await one.query("create temporary table mine as select 2 as n");
+    assert.deepEqual(await one.query("select n from mine"), [{ n: 2 }]);
   });
 
   test("an advisory lock is taken on the primary", async () => {
@@ -295,6 +316,12 @@ describe("a primary and two read replicas", { skip }, () => {
         const [row] = (await db.query<{ v: number; port: number }>("select v, inet_server_port() as port from counter where id = 4")) as [{ v: number; port: number }];
         assert.deepEqual([row.v, name(row.port)], [i, "primary"]);
       }
+      // A slow read is not run on a replica that has not caught up, then again on the primary: it runs once.
+      await db.query("update counter set v = 0 where id = 4");
+      const t0 = performance.now();
+      const [row] = (await db.query<{ v: number; port: number }>("select v, inet_server_port() as port, pg_sleep(1)::text from counter where id = 4")) as [{ v: number; port: number }];
+      assert.deepEqual([row.v, name(row.port)], [0, "primary"]);
+      assert.ok(performance.now() - t0 < 1800, `read in ${Math.round(performance.now() - t0)} ms`);
     } finally {
       await a.query("select pg_wal_replay_resume()");
       await b.query("select pg_wal_replay_resume()");
@@ -318,6 +345,48 @@ describe("a primary and two read replicas", { skip }, () => {
     await replayed();
     // Passed over for a few seconds, then read on again.
     await until("the restarted replica answers reads again", async () => (await at(db, "select inet_server_port() as port")) === "b", 20_000);
+  });
+
+  test("a replica that stops answering leaves its reads to the primary within a second or so, and is passed over", { timeout: 60_000 }, async () => {
+    const one = client(urlOf(primaryPort), { max: 2, replicas: [urlOf(bPort)] });
+    assert.equal(await at(one, "select inet_server_port() as port"), "b");
+    // Every process of b's stopped, its connections open: no error and no answer, as across a partition.
+    const postmaster = readFileSync(join(bDir, "postmaster.pid"), "utf8").split("\n")[0]!;
+    const pids = [postmaster, ...execFileSync("pgrep", ["-P", postmaster]).toString().trim().split("\n")];
+    execFileSync("kill", ["-STOP", ...pids]);
+    try {
+      for (let i = 0; i < 3; i++) {
+        const t0 = performance.now();
+        assert.equal(await at(one, "select inet_server_port() as port"), "primary");
+        assert.ok(performance.now() - t0 < (i === 0 ? 2500 : 300), `read ${i} in ${Math.round(performance.now() - t0)} ms`);
+      }
+    } finally {
+      execFileSync("kill", ["-CONT", ...pids]);
+    }
+  });
+
+  test("a standby of another primary is never read on, and is named in a warning", { timeout: 60_000 }, async () => {
+    const otherDir = join(root, "other");
+    const otherStandbyDir = join(root, "other-standby");
+    run("initdb", "-D", otherDir, "-U", "postgres", "--auth=trust", "-E", "UTF8", "--locale=C");
+    conf(otherDir, "wal_level = replica", "max_wal_senders = 4", "listen_addresses = '127.0.0.1'");
+    start(otherDir, otherPort);
+    try {
+      run("pg_basebackup", "-h", "127.0.0.1", "-p", String(otherPort), "-U", "postgres", "-D", otherStandbyDir, "-R");
+      conf(otherStandbyDir, "hot_standby = on");
+      start(otherStandbyDir, otherStandbyPort);
+      try {
+        const warned = once(process, "warning");
+        const wrong = client(urlOf(primaryPort), { max: 2, replicas: [urlOf(otherStandbyPort)] });
+        for (let i = 0; i < 4; i++) assert.equal(await at(wrong, "select inet_server_port() as port"), "primary");
+        const [warning] = (await warned) as [Error];
+        assert.match(warning.message, /^replicas\[0\] is not a standby of the primary/);
+      } finally {
+        stop(otherStandbyDir, "immediate");
+      }
+    } finally {
+      stop(otherDir, "immediate");
+    }
   });
 
   test("a client without replicas runs everything on its own server, as before", async () => {

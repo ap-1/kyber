@@ -65,8 +65,9 @@ export interface Options {
   watchUrl?: string;
   /**
    * URLs of read replicas, physical standbys of this client's server, each resolved as `watchUrl` is.
-   * A `query()` outside a transaction whose statement only reads (SELECT, WITH, VALUES, TABLE or
-   * SHOW, writing nothing and taking no lock) goes to one of them in turn, once that replica has
+   * A `query()` outside a transaction whose statement only reads (SELECT, WITH, VALUES or TABLE,
+   * writing nothing, taking no lock and naming none of the server's `pg_` functions or views) goes to
+   * one of them in turn, once that replica has
    * replayed every commit the primary had made visible when the query was issued, from any client;
    * where it has not within 50 ms, or cannot answer, the query runs on the primary. Everything else,
    * transactions included, runs on the primary. Each replica has a pool of `max` connections.

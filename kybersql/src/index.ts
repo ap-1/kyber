@@ -12,7 +12,7 @@ import { type As, as as identityAs, type Cancel, connect, control, endsTransacti
 import { Lanes } from "./lanes.ts";
 import { LiveManager, type LiveQuery, sameColumns, staleColumns, type Statement, type WatchOptions } from "./live.ts";
 import { type Options, resolve } from "./options.ts";
-import { checkReplica, readOnly, replicaFault, Replicas, reserveReplica } from "./replicas.ts";
+import { checkReplica, learnReplica, readOnly, replicaFault, replicaGone, Replicas, reserveReplica } from "./replicas.ts";
 import { type PostgresQuery, type StandardQueryV1, standardQuery, type StandardTypedV1 } from "./standard.ts";
 import { type Decoder, encode, FIRST_CREATED_OID, Types } from "./values.ts";
 
@@ -369,14 +369,15 @@ function readsOnReplica(s: Statement<unknown>): boolean {
 /**
  * Runs a statement that only reads on a replica, once the replica has replayed the primary's
  * position for it (replicas.ts), and through `primary` where it has not, or cannot answer: no
- * replica to be had, no position, no connection within a moment, a check that failed, or the
- * replica's own error (replicaFault). The statement's own error, on a replica that passed the
- * checks, is the statement's. A connection reserved for it alone, as `alone` does, so that no other
- * caller's statement waits behind the wait: the checks and the statement are pipelined on it, and
- * as an identity the session is put back right behind them.
+ * replica to be had, no position, no connection within a moment, a check that failed or did not
+ * answer in time, or the replica's own error (replicaFault). The statement's own error, on a replica
+ * that passed the checks, is the statement's. A connection reserved for it alone, as `alone` does,
+ * so that no other caller's statement waits behind the wait: the checks and the statement are
+ * pipelined on it, and as an identity the session is put back right behind them.
  *
- * Its signal cancels the statement once the checks have answered, which take WAIT_MS at most: a
- * cancel request names the backend, and sent sooner would stop the wait instead.
+ * A cancel request names the backend, and sent while the checks run would stop them instead of the
+ * statement, so the statement is cancelled only once they have answered: by its signal, or because
+ * they failed, and then the read runs on the primary without waiting for the replica's answer.
  */
 async function onReplica<T>(replicas: Replicas, s: Statement<T>, as: As | undefined, primary: () => Promise<T>): Promise<T> {
   const signal = s.cancel?.signal;
@@ -394,49 +395,64 @@ async function onReplica<T>(replicas: Replicas, s: Statement<T>, as: As | undefi
     replicas.skip(replica);
     return primary();
   }
-  if (!h) {
-    replicas.skip(replica);
-    return primary();
-  }
-  let check: Awaited<ReturnType<typeof checkReplica>>;
+  // Busy with as many reads as its pool holds: this one runs on the primary, and the replica is not passed over.
+  if (!h) return primary();
+  let learned: Awaited<ReturnType<typeof learnReplica>>;
   try {
-    check = await checkReplica(replica, h, position);
+    learned = await learnReplica(replicas, replica, h, position);
   } catch (e) {
-    h.release();
-    if (translate(e) instanceof ConnectionError) replicas.skip(replica);
+    learned = undefined;
+  }
+  if (learned !== "ok") {
+    // Did not answer in time, or failed: whatever it is still doing, the connection is not given back to be used.
+    if (learned === undefined) replicas.skip(replica);
+    void close(h, 0);
     if (signal?.aborted) throw signal.reason;
     return primary();
   }
-  const gate = signal ? new AbortController() : undefined;
-  const cancel: Cancel | undefined = gate && { signal: gate.signal };
-  const abort = () => void check.ok.then(() => gate!.abort(signal!.reason));
-  signal?.addEventListener("abort", abort, { once: true });
-  const ran = run(h, replica.link, cancel ? { ...s, cancel } : s, "alone", as);
+  const check = checkReplica(replica, h, position);
+  const gate = new AbortController();
+  const cancel: Cancel = { signal: gate.signal };
+  const ran = run(h, replica.link, { ...s, cancel }, "alone", as);
   const reset = as ? settled(control(h, SESSION_RESET)) : undefined;
   const ranAt = settled(ran);
   const outcome = ran.then(
     (value) => ({ value }),
     (error: unknown) => ({ error }),
   );
-  let ok: boolean;
-  let result: { value: T } | { error: unknown };
-  try {
-    ok = await check.ok;
-    result = await outcome;
-  } finally {
-    signal?.removeEventListener("abort", abort);
-    // A cancel request may reach the connection yet: it is closed instead.
-    if (cancel?.request) void close(h, 1);
+  /** Gives the connection back once the statement and the reset behind it have answered, or closes it where a cancel request may reach it yet. */
+  const giveBack = async () => {
+    await outcome;
+    if (cancel.request) void close(h, 1);
     else {
       if (reset) await putBack(h, reset, (await ranAt).at);
       h.release();
     }
+  };
+  const abort = () => void check.verdict.then(() => gate.abort(signal!.reason));
+  signal?.addEventListener("abort", abort, { once: true });
+  // Aborted while the replica's version was asked: the listener came too late to hear it.
+  if (signal?.aborted) abort();
+  const verdict = await check.verdict;
+  if (verdict !== "ok") {
+    signal?.removeEventListener("abort", abort);
+    if (verdict === "off") replicas.skip(replica);
+    gate.abort(new Error("The replica has not replayed the primary's position"));
+    void giveBack();
+    if (signal?.aborted) throw signal.reason;
+    return primary();
   }
-  if ("error" in result) {
-    if (result.error instanceof ConnectionError) replicas.skip(replica);
-    if (ok && !replicaFault(result.error)) throw result.error;
-  } else if (ok) return result.value;
+  let result: { value: T } | { error: unknown };
+  try {
+    result = await outcome;
+  } finally {
+    signal?.removeEventListener("abort", abort);
+    await giveBack();
+  }
   if (signal?.aborted) throw signal.reason;
+  if ("value" in result) return result.value;
+  if (replicaGone(result.error)) replicas.skip(replica);
+  if (!replicaFault(result.error)) throw result.error;
   return primary();
 }
 
