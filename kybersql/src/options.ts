@@ -108,7 +108,7 @@ export function sessionSettings(params: Record<string, string> | undefined): Rec
   if (word !== undefined) words.push(word);
   for (let i = 0; i < words.length; i++) {
     let w = words[i]!;
-    // A word that isn't a switch sets nothing in Postgres, which refuses it; it is for something in front of the server, such as a proxy that reads its own keys, so a session has nothing to take from it.
+    // A word that isn't a switch sets nothing in Postgres, which refuses it; it is for something in front of the server, such as Neon's proxy, which reads `endpoint=<id>` from it, so a session has nothing to take from it.
     if (!w.startsWith("-")) continue;
     if (w === "-c") w = `--${words[++i] ?? ""}`;
     else if (w.startsWith("-c")) w = `--${w.slice(2)}`;

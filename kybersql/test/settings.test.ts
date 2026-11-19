@@ -300,7 +300,7 @@ describe("a live query's settings", { skip }, () => {
     assert.deepEqual(sessionSettings({ DateStyle: "German", options: "-c DateStyle=SQL" }), { DateStyle: "German" });
     assert.deepEqual(sessionSettings({ options: "-c DateStyle=SQL" }), { DateStyle: "ISO" });
     assert.throws(() => sessionSettings({ options: "-B 100" }), /-c name=value/);
-    assert.deepEqual(sessionSettings({ options: "branch:feature-x,data:true -c search_path=a" }), { search_path: "a", DateStyle: "ISO" });
+    assert.deepEqual(sessionSettings({ options: "endpoint=ep-cool-darkness-123456 -c search_path=a" }), { search_path: "a", DateStyle: "ISO" });
   });
 
   test("a role's DateStyle under the one a client pins, and a role's text settings", async () => {
