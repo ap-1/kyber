@@ -11,7 +11,7 @@ import { getEventListeners } from "node:events";
 import { setTimeout as sleep } from "node:timers/promises";
 import { parseArgs } from "node:util";
 import v8 from "node:v8";
-import { Postgres } from "../src/index.ts";
+import { Postgres, postgres } from "../src/index.ts";
 import type { LiveQuery } from "../src/index.ts";
 
 const { values: args } = parseArgs({
@@ -452,6 +452,63 @@ const scenarios: Scenario[] = [
       return 4;
     },
     extra: (st) => ({ handlesAfterEnd: st.handlesAfterEnd ?? 0 }),
+  },
+  longWatch("compat-watch-list", 100, 50, async (c, st, text) => {
+    st.sql = postgres(c.url, { max: 2, transform: postgres.camel, onnotice: () => {} });
+    st.seen = 0;
+    return st.sql.unsafe(text).watch({ key: (r: { id: number }) => r.id, onChanged: () => void st.seen++ });
+  }),
+  {
+    // The postgres.js-compatible sql: live queries with typed parameters, started and closed, whose texts are cast where postgres.js types a value.
+    name: "compat-churn",
+    async setup(c, st) {
+      await table(c, "lk_compat", 50);
+      st.sql = postgres(c.url, { max: 4, onnotice: () => {} });
+    },
+    async round(c, st) {
+      const lives = await Promise.all(
+        Array.from({ length: 40 }, (_, i) => {
+          const id = 1 + ((c.next() + i) % 50);
+          return i % 2 ? st.sql`select id, n from lk_compat where id = ${id}`.watch() : st.sql`select id, n, ${new Date(id)} as at from lk_compat where id = ${id}`.watch();
+        }),
+      );
+      await Promise.all(lives.map((l: LiveQuery<any>) => l.close()));
+      return 40;
+    },
+    async done(_c, st) {
+      await st.sql.end();
+    },
+  },
+  {
+    // The postgres.js-compatible sql as an identity, each way it runs one: on a lane, with a signal on a connection of its own, in a transaction, on a reserved connection, as a cursor and as a batch.
+    name: "compat-identity",
+    async setup(c, st) {
+      await table(c, "lk_compat_as", 10);
+      st.sql = postgres(c.url, { max: 4, onnotice: () => {} });
+      st.signal = new AbortController();
+    },
+    async round(c, st) {
+      const as = st.sql.as({ settings: { "app.user": String(c.next() % 7) } });
+      await Promise.all(Array.from({ length: 20 }, (_, i) => as`select id, current_setting('app.user') as who from lk_compat_as where id = ${1 + (i % 10)}`));
+      await Promise.all(Array.from({ length: 5 }, () => as`select 1 as a`.signal(st.signal.signal)));
+      await as.begin(async (tx: any) => {
+        await tx`update lk_compat_as set n = n + 1 where id = 1`;
+        await tx.savepoint(async (sp: any) => sp`select 1`).catch(() => {});
+      });
+      const r = await as.reserve();
+      await r`select 1`;
+      r.release();
+      for await (const _ of as`select id from lk_compat_as`.cursor(4));
+      await as.batch([as`select 1`, as`select 2`]);
+      const live = await as`select id, n from lk_compat_as where id = ${1 + (c.next() % 10)}`.watch();
+      await live.close();
+      const left = getEventListeners(st.signal.signal, "abort").length;
+      if (left !== 0) throw new Error(`${left} listeners stayed on the signal`);
+      return 31;
+    },
+    async done(_c, st) {
+      await st.sql.end();
+    },
   },
 ];
 

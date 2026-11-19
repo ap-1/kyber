@@ -5,11 +5,25 @@
 // and sends the edits of each changed result (the Server class below). A server without it refuses
 // a live query, saying what to do.
 import { randomBytes } from "node:crypto";
+import diagnostics from "node:diagnostics_channel";
 import { type Cancel, execute, type Field, type Link, type PgClient, type PgHandle, type Result, type Typed } from "./client.ts";
 import { Digest } from "./digest.ts";
 import { diff } from "./diff.ts";
 import type { StandardQueryV1 } from "./standard.ts";
 import { encode } from "./values.ts";
+
+/**
+ * What live queries do, for a tracer or a log, beside postgres.js's own channels: each first result
+ * (`start`), each delivery of changes, resyncs among them (`delivery`), and each live query that
+ * ends with an error (`error`), with the statement's text and the transactions a delivery shows.
+ */
+export const liveChannel = diagnostics.channel("kybersql:live");
+
+/** What `kybersql:live` publishes. */
+export type LiveTrace =
+  | { event: "start"; query: string; rows: number }
+  | { event: "delivery"; query: string; rows: number; events: number; txids: readonly string[]; resynced: boolean }
+  | { event: "error"; query: string; error: unknown };
 
 /** A statement, its parameters as text, and how its rows become its output. */
 export interface Statement<T> {
@@ -777,6 +791,7 @@ export class LiveManager {
     this.#wake();
     this.#subs.delete(sub.id);
     sub.query.fail(e);
+    if (liveChannel.hasSubscribers) liveChannel.publish({ event: "error", query: sub.statement.text, error: e } satisfies LiveTrace);
     void this.#server?.unsubscribe(sub);
     // A handle that failed need never be closed: nothing else would let go of the listener's connection.
     if (this.#subs.size === 0) void this.#server?.stop();
@@ -812,6 +827,7 @@ export class LiveManager {
       sub.started = true;
       // Decoded again from a copy: a decode may return the rows it was given, and the first is frozen.
       sub.query.start(value, () => sub.statement.decode(run.rows.map((r) => r.slice()), run.fields));
+      if (liveChannel.hasSubscribers) liveChannel.publish({ event: "start", query: sub.statement.text, rows: run.rows.length } satisfies LiveTrace);
       return;
     }
     const events: LiveEvent<T>[] = [];
@@ -843,6 +859,7 @@ export class LiveManager {
     }
     if (events.length === 0 && !resynced) return;
     sub.query.deliver({ events, value, txids, resynced }, sigs);
+    if (liveChannel.hasSubscribers) liveChannel.publish({ event: "delivery", query: sub.statement.text, rows: run.rows.length, events: events.length, txids, resynced } satisfies LiveTrace);
   }
 
   async end(): Promise<void> {

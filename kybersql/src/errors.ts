@@ -14,32 +14,42 @@ export class ConnectionError extends Error {
   }
 }
 
-/** An error the server reported, with its SQLSTATE `code` and the rest of its fields. */
-export class PostgresError extends Error {
-  readonly code: string;
-  readonly severity: string;
-  readonly detail: string | undefined;
-  readonly hint: string | undefined;
-  readonly position: string | undefined;
-  readonly where: string | undefined;
-  readonly schema: string | undefined;
-  readonly table: string | undefined;
-  readonly column: string | undefined;
-  readonly constraint: string | undefined;
+/**
+ * An error the server reported, with its SQLSTATE `code` and the rest of its fields under
+ * postgres.js's names (`table_name`, `constraint_name`). It is postgres.js's `PostgresError`, which
+ * the compatible `sql` rejects with, extended with shorter names for four of them, and `instanceof`
+ * holds both ways: a `PostgresError` of either is an instance of each. Unlike postgres.js's, it never
+ * carries the statement's values (`query`, `parameters`).
+ */
+export class PostgresError extends postgres.PostgresError {
+  /** Made here, rather than by postgres.js: `translate` gives postgres.js's errors this shape. */
+  readonly #ours = true;
   /** The fields by their one-letter codes in the protocol (`M` the message, `C` the code). */
   constructor(fields: Record<string, string>, options?: { cause?: unknown }) {
-    super(fields.M ?? "unknown error", options?.cause === undefined ? undefined : { cause: options.cause });
-    this.name = "PostgresError";
-    this.code = fields.C ?? "";
-    this.severity = fields.V ?? fields.S ?? "ERROR";
-    this.detail = fields.D;
-    this.hint = fields.H;
-    this.position = fields.P;
-    this.where = fields.W;
-    this.schema = fields.s;
-    this.table = fields.t;
-    this.column = fields.c;
-    this.constraint = fields.n;
+    const named: Record<string, string> = {};
+    for (const [code, value] of Object.entries(fields)) if (FIELDS[code] && code !== "M") named[FIELDS[code]] = value;
+    super({ ...named, message: fields.M ?? "unknown error", code: fields.C ?? "", severity: fields.V ?? fields.S ?? "ERROR" } as never);
+    if (options?.cause !== undefined) Object.defineProperty(this, "cause", { value: options.cause, writable: true, configurable: true });
+  }
+  /** A `PostgresError` of postgres.js's is one of this too, so code written for either catches both. */
+  static override [Symbol.hasInstance](x: unknown): boolean {
+    return x instanceof postgres.PostgresError;
+  }
+  /** Whether `e` was made here rather than by postgres.js. */
+  static ours(e: unknown): boolean {
+    return typeof e === "object" && e !== null && #ours in e;
+  }
+  get schema(): string | undefined {
+    return this.schema_name;
+  }
+  get table(): string | undefined {
+    return this.table_name;
+  }
+  get column(): string | undefined {
+    return this.column_name;
+  }
+  get constraint(): string | undefined {
+    return this.constraint_name;
   }
 }
 
@@ -90,7 +100,7 @@ const STATEMENT = ["query", "parameters", "args", "types"];
  * system's code (`ECONNRESET`) as it is, for an error that may be the caller's own.
  */
 export function translate(e: unknown, system = true): unknown {
-  if (!(e instanceof Error) || e instanceof PostgresError || e instanceof ConnectionError) return e;
+  if (!(e instanceof Error) || PostgresError.ours(e) || e instanceof ConnectionError) return e;
   if (e instanceof postgres.PostgresError) {
     const fields = fieldsByCode(e as unknown as Record<string, unknown>);
     fields.M ??= e.message;

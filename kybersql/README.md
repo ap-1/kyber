@@ -10,6 +10,70 @@ import { Postgres } from "kybersql";
 const db = new Postgres(process.env.DATABASE_URL, { max: 10 });      // a URL, or { host, port, user, password, database, ssl, max }, or both
 ```
 
+## Drop-in for postgres.js
+
+The default export is [postgres.js](https://github.com/porsager/postgres) 4.1's `postgres()`, with live queries. A codebase on postgres.js changes its import and nothing else.
+
+```ts
+import postgres from "kybersql";                                     // was: from "postgres"
+
+const sql = postgres(process.env.DATABASE_URL, { transform: postgres.camel });
+
+const todos = await sql`select id, title from todos where owner = ${owner} order by id`;
+
+await using live = await sql`select id, title from todos where owner = ${owner} order by id`.watch({
+  key: (todo) => todo.id,                                            // the options and handle of db.watch(), below
+  onAdded(e) {},
+});
+```
+
+A live query's rows are read as the awaited query's are, with the instance's parsers, `types` and `transform`. kybersql adds four things to postgres.js:
+
+```ts
+const user = sql.as({ role: "authenticated", settings: { "request.jwt.claims": JSON.stringify(claims) } });
+await user`select * from todos`;                                     // as that user: its transactions, reserve(), cursors and watch() too
+
+await sql.query(listTodos, { owner: "ada" });                        // a Standard Query, such as a Reylo import
+await using todos = await sql.watch(listTodos, { owner: "ada" });    // live
+
+postgres(url, { replicas: [replica1Url, replica2Url] });             // reads on read replicas, never stale
+postgres(url, { watchUrl: standbyUrl });                             // live queries on a standby
+```
+
+Everything else is postgres.js's own code, run as it is: its helpers, `sql.begin()`, `reserve()`, `listen()`, `subscribe()`, its errors and types. postgres.js 4.1.1's own test suite passes against it.
+
+A live query is a query's rows, so `.watch()` refuses a query inside `sql.begin()`, one with `.values()` or `.raw()`, a cursor, `forEach()`, a stream, `describe()` and a batch. A parameter postgres.js sends as a type (a `Date`, a `Buffer`, `sql.json()`) is cast to that type in the live query's text. As an identity, `COPY` is refused, and so is a statement that begins or ends a transaction: `user.begin()` makes one.
+
+### Exact values
+
+The `exact` types read six built-in types, and their arrays, as `db.query()` does, in awaited and live rows alike. A type the database creates, such as `hstore` or a domain, is read as postgres.js reads it.
+
+```ts
+import postgres, { exact } from "kybersql";
+
+const sql = postgres(url, { types: exact });                         // or { ...exact, ...yourTypes }
+// int8         a BigInt, not a string
+// timestamptz  ISO 8601 text in UTC to the microsecond, not a Date
+// timestamp    its text, not a Date
+// date         its text, not a Date
+// interval     an ISO 8601 duration, not Postgres's text
+// bytea        a Uint8Array, not a Buffer
+```
+
+### Tracing
+
+Live queries report on the `kybersql:live` diagnostics channel, beside postgres.js's own.
+
+```ts
+import diagnostics from "node:diagnostics_channel";
+
+diagnostics.subscribe("kybersql:live", (e) => {
+  // { event: "start", query, rows }
+  // { event: "delivery", query, rows, events, txids, resynced }
+  // { event: "error", query, error }
+});
+```
+
 ## Queries
 
 ```ts

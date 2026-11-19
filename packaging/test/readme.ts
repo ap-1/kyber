@@ -1,7 +1,8 @@
 // kybersql's README examples, made whole and run against a server with kyber, from the packed package: type-checked in a fresh project, run as TypeScript by Node 24, and compiled for older Node.
 //
 //   DATABASE_URL=postgres://… node readme.ts
-import { type LiveEvent, Postgres, PostgresError, type StandardQueryV1 } from "kybersql";
+import diagnostics from "node:diagnostics_channel";
+import postgres, { exact, type LiveEvent, type LiveTrace, Postgres, PostgresError, type StandardQueryV1 } from "kybersql";
 
 type Todo = { id: number; title: string };
 type Row = { id: number; title: string };
@@ -128,6 +129,46 @@ try {
   check(true, "await using closed both live queries at the end of their block");
   const refused = await db.watch(listTodos, { owner: "ada" }, { signal: AbortSignal.abort() }).then(() => false, () => true);
   check(refused, "an aborted signal refuses a live query");
+
+  // Drop-in for postgres.js
+  {
+    const heard: LiveTrace[] = [];
+    const listen = (m: unknown) => heard.push(m as LiveTrace);
+    diagnostics.subscribe("kybersql:live", listen);
+    const sql = postgres(url, { transform: postgres.camel, onnotice: () => {} });
+    try {
+      const owner = "ada";
+      const awaited = await sql`select id, title from todos where owner = ${owner} order by id`;
+      const added: string[] = [];
+      await using live = await sql`select id, title from todos where owner = ${owner} order by id`.watch({
+        key: (todo) => todo.id,
+        onAdded(e) { added.push(e.row.title); },
+      });
+      check(JSON.stringify(live.initialData) === JSON.stringify([...awaited]), "sql`…`.watch() starts from the awaited query's rows");
+      const user = sql.as({ role: "readme_user", settings: { "request.jwt.claims": JSON.stringify({ sub: "ada" }) } });
+      const [me] = await user`select current_user::text as role, current_setting('request.jwt.claims') as claims`;
+      check(me!.role === "readme_user" && JSON.parse(me!.claims).sub === "ada", "sql.as(identity) runs as that user");
+      await sql.query(addTodo, { owner: "ada", title: "Dropped in" });
+      check((await sql.query(listTodos, { owner: "ada" })).some((t) => t.title === "Dropped in"), "sql.query(listTodos, { owner }) runs a Standard Query");
+      await using todos = await sql.watch(listTodos, { owner: "ada" });
+      check(todos.initialData.some((t) => t.title === "Dropped in"), "sql.watch(listTodos, { owner }) is live");
+      await live.sync();
+      check(added.join() === "Dropped in", `onAdded saw: ${added.join()}`);
+      check(heard.some((h) => h.event === "start") && heard.some((h) => h.event === "delivery"), "kybersql:live hears each first result and each delivery");
+      await postgres(url, { replicas: [url] }).end();
+      await postgres(url, { watchUrl: url }).end();
+    } finally {
+      diagnostics.unsubscribe("kybersql:live", listen);
+      await sql.end();
+    }
+    const exactSql = postgres(url, { types: exact });
+    try {
+      const [values] = await exactSql`select 1::int8 as n, '2026-10-22 14:46:00.5+00'::timestamptz as at`;
+      check(values!.n === 1n && /^2026-10-22T14:46:00\.50*Z$/.test(values!.at), `the exact types read int8 as ${typeof values!.n} and timestamptz as ${values!.at}`);
+    } finally {
+      await exactSql.end();
+    }
+  }
   await db.query("drop table todos");
 } catch (e) {
   if (e instanceof PostgresError) console.error(e.code, e.message);

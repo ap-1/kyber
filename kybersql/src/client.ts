@@ -372,9 +372,38 @@ export interface Typed {
 export function refuse(statement: string, shared: boolean): Error | undefined {
   const word = leadingWord(statement);
   if (word === "copy") return /\bfrom\s+stdin\b/i.test(bare(statement)) ? new TypeError(COPY_REFUSED) : undefined;
-  if (shared && (word === "begin" || (word === "start" && /^[\s;]*start\s+transaction\b/i.test(bare(statement)))))
+  if (shared && beginsTransaction(statement))
     return Object.assign(new Error("A transaction begins with db.transaction(), not a BEGIN on the shared pool, whose connection other statements share"), { code: "UNSAFE_TRANSACTION" });
   return undefined;
+}
+
+/** Whether a statement begins a transaction: BEGIN, or START TRANSACTION. */
+export function beginsTransaction(statement: string): boolean {
+  const word = leadingWord(statement);
+  return word === "begin" || (word === "start" && /^[\s;]*start\s+transaction\b/i.test(bare(statement)));
+}
+
+/** A text's statements, split at each semicolon outside literals, quoted identifiers, comments and dollar quotes, with the empty ones left out. */
+export function statementsIn(text: string): string[] {
+  const out: string[] = [];
+  let from = 0;
+  let i = 0;
+  while (i < text.length) {
+    const c = text.charCodeAt(i);
+    if (c === 45 && text.charCodeAt(i + 1) === 45) {
+      const end = text.indexOf("\n", i);
+      i = end < 0 ? text.length : end;
+    } else if (c === 47 && text.charCodeAt(i + 1) === 42) i = pastComment(text, i);
+    else if (c === 39) i = pastQuote(text, i, "'", escapeString(text, i));
+    else if (c === 34) i = pastQuote(text, i, '"', false);
+    else if (c === 36 && !(i > 0 && isWordChar(text.charCodeAt(i - 1)))) i = pastDollar(text, i);
+    else if (c === 59) {
+      out.push(text.slice(from, i));
+      from = ++i;
+    } else i++;
+  }
+  out.push(text.slice(from));
+  return out.filter((s) => bare(s).trim() !== "");
 }
 
 /** Whether a statement would end the transaction it is sent in, as COMMIT does: ROLLBACK TO a savepoint does not. */
@@ -535,6 +564,37 @@ export function bare(text: string): string {
     } else out += text[i++];
   }
   return out;
+}
+
+/**
+ * A statement with each parameter `$n` that `types` names a type for cast to it, `($n::type)`, outside
+ * string literals, quoted identifiers and comments: the statement a server reads, with every parameter
+ * sent untyped, as it reads the original with those parameters sent as those types.
+ */
+export function castParameters(text: string, types: readonly (string | undefined)[]): string {
+  let out = "";
+  let from = 0;
+  let i = 0;
+  while (i < text.length) {
+    const c = text.charCodeAt(i);
+    if (c === 45 && text.charCodeAt(i + 1) === 45) {
+      const end = text.indexOf("\n", i);
+      i = end < 0 ? text.length : end;
+    } else if (c === 47 && text.charCodeAt(i + 1) === 42) i = pastComment(text, i);
+    else if (c === 39) i = pastQuote(text, i, "'", escapeString(text, i));
+    else if (c === 34) i = pastQuote(text, i, '"', false);
+    else if (c === 36 && !(i > 0 && isWordChar(text.charCodeAt(i - 1)))) {
+      let j = i + 1;
+      while (j < text.length && text.charCodeAt(j) >= 48 && text.charCodeAt(j) <= 57) j++;
+      const type = j > i + 1 && !isWordChar(text.charCodeAt(j)) ? types[Number(text.slice(i + 1, j)) - 1] : undefined;
+      if (type) {
+        out += `${text.slice(from, i)}(${text.slice(i, j)}::${type})`;
+        from = j;
+        i = j;
+      } else i = j > i + 1 ? j : pastDollar(text, i);
+    } else i++;
+  }
+  return out + text.slice(from);
 }
 
 /** Whether the quote at `i` opens an E'' string, in which a backslash escapes: an `E` before it that is a word of its own. */

@@ -2,11 +2,12 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { once } from "node:events";
+import { type AddressInfo, connect, createServer, type Socket } from "node:net";
 import { appendFileSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
-import { Postgres, type StandardQueryV1 } from "../src/index.ts";
+import { Postgres, postgres, type StandardQueryV1 } from "../src/index.ts";
 import { formatLsn, lastRecordEnd, parseLsn, readOnly } from "../src/replicas.ts";
 import { sleep } from "./helpers.ts";
 
@@ -132,6 +133,8 @@ describe("a primary and two read replicas", { skip }, () => {
     await primary.query("grant select on counter to app, reader");
     await primary.query("grant reader to app");
     await primary.query("create function bump() returns int language plpgsql as $$ declare n int; begin update counter set v = v + 1 where id = 2 returning v into n; return n; end $$");
+    // A slow read: a statement that names pg_sleep itself goes to the primary, as every pg_ function does.
+    await primary.query("create function nap(seconds float8) returns int language sql as 'select 1 from (select pg_sleep(seconds)) s'");
     for (const [dir, slot, port] of [[aDir, "a", aPort], [bDir, "b", bPort]] as const) {
       run("pg_basebackup", "-h", "127.0.0.1", "-p", String(primaryPort), "-U", "postgres", "-D", dir, "-R", "-S", slot);
       conf(dir, "hot_standby = on");
@@ -183,7 +186,7 @@ describe("a primary and two read replicas", { skip }, () => {
     const reason = new Error("stopped");
     const c = new AbortController();
     const t0 = performance.now();
-    const slow = db.query("select pg_sleep(10), inet_server_port() as port", [], { signal: c.signal });
+    const slow = db.query("select nap(10), inet_server_port() as port", [], { signal: c.signal });
     await sleep(300);
     c.abort(reason);
     await assert.rejects(slow, (e) => e === reason);
@@ -254,6 +257,126 @@ describe("a primary and two read replicas", { skip }, () => {
     }
   });
 
+  test("the postgres.js-compatible sql reads on the replicas, writes and transactions on the primary, never stale", { timeout: 120_000 }, async () => {
+    const sql = postgres(urlOf(primaryPort), { max: 4, replicas: [urlOf(aPort), urlOf(bPort)], transform: postgres.camel, onnotice: () => {} });
+    try {
+      /** Where a query that returns `inet_server_port() as server_port` ran, its column named as postgres.camel names it. */
+      const where = async (q: PromiseLike<readonly { serverPort?: number }[]>) => name((await q)[0]!.serverPort!);
+      const reads = new Set<string>();
+      for (let i = 0; i < 6; i++) reads.add(await where(sql`select inet_server_port() as server_port`));
+      assert.deepEqual([...reads].sort(), ["a", "b"]);
+      assert.notEqual(await where(sql.unsafe("select inet_server_port() as server_port from counter where id = $1", [1])), "primary", "unsafe");
+      assert.notEqual(await where(sql.as({ role: "reader" })`select inet_server_port() as server_port from counter where id = 1`), "primary", "as an identity");
+
+      assert.equal(await where(sql`update counter set v = v where id = 1 returning inet_server_port() as server_port`), "primary");
+      assert.equal(await where(sql`select inet_server_port() as server_port, nextval('s')`), "primary");
+      assert.equal(await where(sql`select inet_server_port() as server_port from counter where id = 1 for update`), "primary");
+      assert.equal(await sql.begin((tx) => where(tx`select inet_server_port() as server_port`)), "primary", "a transaction");
+      const [batched] = await sql.batch([sql`select inet_server_port() as server_port`]);
+      assert.equal(name(batched[0]!.serverPort), "primary", "a batch, where postgres.js sends it");
+      for await (const [row] of sql`select inet_server_port() as server_port`.cursor()) assert.equal(name(row!.serverPort), "primary", "a cursor, where postgres.js sends it");
+
+      const served = { primary: 0, a: 0, b: 0 } as Record<string, number>;
+      let stale = 0;
+      for (let i = 1; i <= 200; i++) {
+        // Written by this sql, and by another client.
+        if (i % 2) await sql`update counter set v = ${i} where id = 3`;
+        else await primary.query("update counter set v = $1 where id = 3", [i]);
+        const [row] = await sql`select v, inet_server_port() as server_port from counter where id = 3`;
+        served[name(row!.serverPort)]!++;
+        if (row!.v !== i) stale++;
+      }
+      assert.equal(stale, 0);
+      if (version >= 19) assert.ok(served.a! + served.b! > 100, `most on a replica: ${JSON.stringify(served)}`);
+    } finally {
+      await sql.end();
+    }
+  });
+
+  test("the postgres.js-compatible sql: an identity's session on a replica is put back, and an abort stops a read there", { timeout: 60_000 }, async () => {
+    const sql = postgres(urlOf(primaryPort), { max: 4, replicas: [urlOf(aPort), urlOf(bPort)], onnotice: () => {} });
+    try {
+      const as = sql.as({ role: "reader", settings: { "app.user": "7" } });
+      for (let i = 0; i < 4; i++) {
+        const [row] = await as`select current_user as who, current_setting('app.user') as setting, inet_server_port() as port`;
+        assert.deepEqual([row!.who, row!.setting], ["reader", "7"]);
+        assert.notEqual(name(row!.port), "primary");
+      }
+      for (let i = 0; i < 4; i++) {
+        const [row] = await sql`select current_user as who, current_setting('app.user', true) as setting, inet_server_port() as port`;
+        assert.equal(row!.who, "postgres");
+        assert.ok(row!.setting === null || row!.setting === "", `the setting is gone: ${row!.setting}`);
+        assert.notEqual(name(row!.port), "primary");
+      }
+      const c = new AbortController();
+      const t0 = performance.now();
+      const slow = sql`select nap(10), inet_server_port() as port`.signal(c.signal);
+      await sleep(300);
+      c.abort();
+      await assert.rejects(slow, { code: "57014" });
+      assert.ok(performance.now() - t0 < 3000, "stopped, not run to its end on the primary");
+      const reads = new Set<string>();
+      for (let i = 0; i < 4; i++) reads.add(name((await sql`select inet_server_port() as port`)[0]!.port));
+      assert.deepEqual([...reads].sort(), ["a", "b"]);
+    } finally {
+      await sql.end();
+    }
+  });
+
+  test("the postgres.js-compatible sql: a lost replica connection leaves the read to the primary, and an abort during a replica's checks keeps it off the primary", { timeout: 60_000 }, async () => {
+    // A proxy in front of replica a, whose connections are cut as a network would cut them: no error from the server, the socket gone.
+    const sockets = new Set<Socket>();
+    const proxy = createServer((s) => {
+      const up = connect(aPort, "127.0.0.1");
+      s.pipe(up).pipe(s);
+      for (const x of [s, up]) {
+        sockets.add(x);
+        x.on("error", () => {});
+        x.on("close", () => sockets.delete(x));
+      }
+    });
+    proxy.listen(0, "127.0.0.1");
+    await once(proxy, "listening");
+    const proxied = `postgres://postgres@127.0.0.1:${(proxy.address() as AddressInfo).port}/postgres`;
+    const sql = postgres(urlOf(primaryPort), { max: 2, replicas: [proxied], onnotice: () => {} });
+    try {
+      assert.equal(name((await sql`select inet_server_port() as port`)[0]!.port), "a");
+      const slow = sql`select nap(1), inet_server_port() as port`;
+      slow.execute();
+      await sleep(300);
+      for (const x of sockets) x.destroy();
+      assert.equal(name((await slow)[0]!.port), "primary");
+    } finally {
+      await sql.end();
+      proxy.close();
+    }
+
+    for (const r of [a, b]) {
+      await r.query("alter system set recovery_min_apply_delay = '2s'");
+      await r.query("select pg_reload_conf()");
+    }
+    const held = postgres(urlOf(primaryPort), { max: 2, replicas: [urlOf(aPort), urlOf(bPort)], onnotice: () => {} });
+    try {
+      await sleep(200);
+      for (const at of [5, 15, 30, 45]) {
+        await held`update counter set v = ${at} where id = 6`;
+        const c = new AbortController();
+        const t0 = performance.now();
+        const read = held`select v, nap(1), inet_server_port() as port from counter where id = 6`.signal(c.signal);
+        setTimeout(() => c.abort(), at);
+        await assert.rejects(read, { code: "57014" });
+        assert.ok(performance.now() - t0 < 900, `aborted at ${at} ms, settled in ${Math.round(performance.now() - t0)} ms: not run on the primary`);
+      }
+    } finally {
+      await held.end();
+      for (const r of [a, b]) {
+        await r.query("alter system reset recovery_min_apply_delay");
+        await r.query("select pg_reload_conf()");
+      }
+    }
+    await replayed();
+  });
+
   test("with replay held back, reads go to the primary and are never stale", { timeout: 60_000 }, async () => {
     for (const r of [a, b]) {
       await r.query("alter system set recovery_min_apply_delay = '2s'");
@@ -319,7 +442,7 @@ describe("a primary and two read replicas", { skip }, () => {
       // A slow read is not run on a replica that has not caught up, then again on the primary: it runs once.
       await db.query("update counter set v = 0 where id = 4");
       const t0 = performance.now();
-      const [row] = (await db.query<{ v: number; port: number }>("select v, inet_server_port() as port, pg_sleep(1)::text from counter where id = 4")) as [{ v: number; port: number }];
+      const [row] = (await db.query<{ v: number; port: number }>("select v, inet_server_port() as port, nap(1) from counter where id = 4")) as [{ v: number; port: number }];
       assert.deepEqual([row.v, name(row.port)], [0, "primary"]);
       assert.ok(performance.now() - t0 < 1800, `read in ${Math.round(performance.now() - t0)} ms`);
     } finally {

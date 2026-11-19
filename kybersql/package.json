@@ -44,7 +44,7 @@
     "test": "node --test --test-force-exit --test-concurrency=1 'test/**/*.test.ts'"
   },
   "dependencies": {
-    "postgres": "4.1.0"
+    "postgres": "4.1.1"
   },
   "peerDependencies": {
     "@types/node": ">=18.18.0"

@@ -8,18 +8,27 @@
 //   await db.transaction(async (tx) => { await tx.query(addTodo, { owner, title }); });
 //   await using live = await db.watch(listTodos, { owner }, { onAdded(e) {} });           // the same query, live
 //   await db.end();
-import { type As, as as identityAs, type Cancel, connect, control, endsTransaction, execute, executeRows, refuse, SESSION_RESET, writes, type Field, type Link, type Naming, type PgHandle, type Typed } from "./client.ts";
+import { type As, type Cancel, connect, control, endsTransaction, execute, executeRows, refuse, SESSION_RESET, writes, type Field, type Link, type Naming, type PgHandle } from "./client.ts";
+import { close, type Identity, identityOf, putBack, settled } from "./identity.ts";
+import { fromStandard } from "./statement.ts";
 import { Lanes } from "./lanes.ts";
 import { LiveManager, type LiveQuery, sameColumns, staleColumns, type Statement, type WatchOptions } from "./live.ts";
 import { type Options, resolve } from "./options.ts";
 import { checkReplica, learnReplica, readOnly, replicaFault, replicaGone, Replicas, reserveReplica } from "./replicas.ts";
-import { type PostgresQuery, type StandardQueryV1, standardQuery, type StandardTypedV1 } from "./standard.ts";
+import type { PostgresQuery, StandardQueryV1, StandardTypedV1 } from "./standard.ts";
 import { type Decoder, encode, FIRST_CREATED_OID, Types } from "./values.ts";
 
 import { ConnectionError, translate } from "./errors.ts";
+export { exact, postgres, postgres as default } from "./compat.ts";
+export type { CompatOptions, PendingQuery, ReservedSql, Sql, TransactionSql } from "./compat.ts";
+// postgres.js's other types, under its names, so that its codebases' type imports change their specifier alone.
+export type { ConnectTrace, Error, Fragment, Helper, ISql, Notice, NoticeEvent, Parameter, ParsedOptions, PoolEvent, PostgresType, QueryTrace, ReplicationEvent, RowList, TransactionTrace } from "postgres";
+export { liveChannel } from "./live.ts";
+export type { LiveTrace } from "./live.ts";
 export { ConnectionError, PostgresError } from "./errors.ts";
 export type { LiveBatch, LiveEvent, LiveQuery, LiveQueryOptions, LiveStatus, LiveWait, RowEvent, SyncOptions, ValueEvent, WatchHandlers, WatchOptions } from "./live.ts";
 export { LiveError } from "./live.ts";
+export type { Identity } from "./identity.ts";
 export type { Options } from "./options.ts";
 export type { PostgresQuery, StandardQueryV1, StandardTypedV1 } from "./standard.ts";
 
@@ -59,15 +68,6 @@ export type Watchable<Q extends PostgresQuery> = 0 extends 1 & StandardTypedV1.I
       ? Q
       : WatchNeedsATotalOrder
     : Q;
-
-/**
- * Whom statements run as: a role the client's own may `SET ROLE` to, and settings for it
- * (`{ "request.jwt.claims": … }`), so that row-level security filters each as that user's own.
- */
-export interface Identity {
-  role?: string;
-  settings?: Record<string, string>;
-}
 
 /** What `db.as()` gives: the client's statements, live queries and transactions, each run as an identity, over the client's own pool. */
 export interface Queryable {
@@ -175,25 +175,6 @@ function rowDecoder(types: Types): RowDecoder {
   };
 }
 
-/** A Standard Query's members, refused when the query is for another database. */
-function postgresQuery(value: unknown): StandardQueryV1.Query {
-  const q = standardQuery(value);
-  if (!q) throw new TypeError("query and watch take a Standard Query or a string");
-  if (q.dialect !== "postgres") throw new TypeError(`This query is written for ${q.dialect}, not postgres`);
-  return q;
-}
-
-/** A Standard Query and its input as a statement: `encode` binds, `decode` maps every row. */
-function fromStandard<T>(value: unknown, input: unknown, cancel: Cancel | undefined): Statement<T> {
-  const q = postgresQuery(value);
-  const params = q.encode(input);
-  if (params.length === 0 && typeof input === "object" && input !== null && Object.keys(input).length > 0)
-    throw new TypeError("This query takes no input, so what was passed for it would be dropped: options go after it, as query(q, undefined, { signal })");
-  for (const p of params)
-    if (p !== null && typeof p !== "string") throw new TypeError(`A Postgres query's encode must return text or null, not ${typeof p}`);
-  return { text: q.text, params: params as (string | null)[], decode: (rows) => q.decode(rows) as T, cancel, ...(q.key ? { key: q.key } : {}), ordered: q.ordered === true, ...(q.cardinality ? { cardinality: q.cardinality } : {}), ...typedOf<T>(q) };
-}
-
 /** A statement as text and its parameters: each value bound as text, every row decoded by its columns' types. */
 function fromText(text: string, params: unknown, cancel: Cancel | undefined, rows: RowDecoder): Statement<any> {
   if (params !== undefined && !Array.isArray(params)) throw new TypeError("A statement's parameters are an array, one value per placeholder");
@@ -204,27 +185,6 @@ function fromText(text: string, params: unknown, cancel: Cancel | undefined, row
 function statementOf(q: unknown, input: unknown, signal: AbortSignal | undefined, rows: RowDecoder): Statement<any> {
   const cancel = signal ? { signal } : undefined;
   return typeof q === "string" ? fromText(q, input, cancel, rows) : fromStandard(q, input, cancel);
-}
-
-/** A typed query's columns as parsers, one function for the query, each column by its name. */
-function parsersOf(columns: readonly StandardQueryV1.Column[]): Typed {
-  const decoders = new Map(columns.map((c) => [c.name, c.decode.bind(c) as (text: string) => unknown]));
-  return { parsers: (c) => decoders.get(c.name) ?? null };
-}
-
-/** What a query's members give for decoding each value once, kept per query; none where two columns share a name, which rows keyed by name cannot hold. */
-const typings = new WeakMap<object, { decoders: Typed; names: readonly string[] } | null>();
-function typedOf<T>(q: StandardQueryV1.Query): { typed?: NonNullable<Statement<T>["typed"]> } {
-  const columns = q.columns;
-  const output = q.output;
-  if (!columns || typeof output !== "function") return {};
-  let t = typings.get(q);
-  if (t === undefined) {
-    const names = columns.map((c) => c.name);
-    t = new Set(names).size === names.length ? { decoders: parsersOf(columns), names } : null;
-    typings.set(q, t);
-  }
-  return t ? { typed: { ...t, output: (rows) => output.call(q, rows) as T } } : {};
 }
 
 /**
@@ -271,44 +231,6 @@ function run<T>(h: PgHandle, link: Link, s: Statement<T>, where: Naming["where"]
       () => s.decode(r.rows, r.fields),
     );
   });
-}
-
-/**
- * The settings that change the text of a value this client decodes (values.ts), so that a value
- * would read as another, or as its text: DateStyle (dates and timestamps), IntervalStyle
- * (intervals), extra_float_digits (a float's digits, below 1 fewer than it holds), and
- * client_encoding (every value, read as UTF-8). bytea_output is not among them: both of its forms
- * are read. TimeZone is not either: a timestamptz is read as the instant its offset says.
- */
-const DECODING = new Set(["datestyle", "intervalstyle", "extra_float_digits", "client_encoding"]);
-
-/** An identity as set_config's names and values, refused where it is not one; undefined where it sets nothing. */
-function identityOf(identity: unknown): As | undefined {
-  if (identity === null || typeof identity !== "object") throw new TypeError("as() takes an identity: { role, settings }");
-  const { role, settings, ...rest } = identity as Identity;
-  const extra = Object.keys(rest);
-  if (extra.length) throw new TypeError(`An identity has a role and settings, not ${extra.join(", ")}`);
-  if (role !== undefined && (typeof role !== "string" || role === "")) throw new TypeError("An identity's role is a role's name");
-  const names: string[] = [];
-  const values: string[] = [];
-  if (role !== undefined) names.push("role"), values.push(role);
-  for (const [name, value] of Object.entries(settings ?? {})) {
-    if (typeof value !== "string") throw new TypeError(`An identity's setting ${name} is text, not ${typeof value}`);
-    if (name.toLowerCase() === "role" || name.toLowerCase() === "session_authorization") throw new TypeError(`An identity's role is its role, not the setting ${name}`);
-    if (DECODING.has(name.toLowerCase())) throw new TypeError(`An identity cannot set ${name}, which changes the text this client reads a value from`);
-    names.push(name);
-    values.push(value);
-  }
-  return names.length ? identityAs(names, values) : undefined;
-}
-
-/**
- * Gives a reserved connection back closed: left in a transaction, postgres.js closes it on release.
- * `cancels` is how many cancel requests may still reach it, each of which can stop one BEGIN.
- */
-async function close(h: PgHandle & { release(): void }, cancels = 0): Promise<void> {
-  for (let i = 0; i <= cancels; i++) if (await control(h, "begin").then(() => true, () => false)) break;
-  h.release();
 }
 
 /**
@@ -462,30 +384,6 @@ function onLane<T>(lanes: Lanes, link: Link, s: Statement<T>, as: As): Promise<T
   if (refusal) return Promise.reject(refusal);
   return lanes.run(as, (h, as) => run(h, link, s, "alone", as), () => alone(link, s, as));
 }
-
-/** A promise's outcome, and when it came: rejecting never. */
-function settled(p: Promise<unknown>): Promise<{ ok: boolean; at: number }> {
-  return p.then(
-    () => ({ ok: true, at: performance.now() }),
-    () => ({ ok: false, at: performance.now() }),
-  );
-}
-
-/**
- * Waits for a reset sent behind a statement as an identity, and sends it again where it did not
- * take: it failed (a cancel can land on it, since a cancel names the backend), or something of the
- * statement's ran on the connection after it (a refused plan's rerun). A connection whose session
- * could not be put back is not given back to the pool as it is: it is left in a transaction, which
- * postgres.js closes on release.
- */
-async function putBack(h: PgHandle, reset: Promise<{ ok: boolean; at: number }>, after: number): Promise<void> {
-  const first = await reset;
-  if (first.ok && first.at >= after) return;
-  for (let i = 0; i < 2; i++) if ((await settled(control(h, SESSION_RESET))).ok) return;
-  await control(h, "begin").catch(() => {});
-}
-
-
 
 /** A result whose columns are not the ones its query was typed for: the database changed since. */
 function stale(fields: readonly Field[], names: readonly string[]): never {
