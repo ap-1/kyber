@@ -1,4 +1,4 @@
-// The clock and random() read where the executor does not look: a PL/pgSQL simple expression, a literal the parser turns into a time, a SQL function's inlined body. Each is refused with its reason, since no commit could say when its result changes, and what only reads tables goes on. Needs kyber preloaded.
+// The clock and random() read where the executor does not look: a PL/pgSQL simple expression, a literal the parser turns into a time, a SQL function's inlined body. Each is refused with its reason, since no commit could say when its result changes, and what only reads tables goes on. So is what says which session runs the query, which is the worker's and no client's. Needs kyber preloaded.
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { LiveError, Postgres } from "../src/index.ts";
@@ -47,6 +47,15 @@ const refused: [string, string[], string, RegExp, string[]?][] = [
   ["PL/pgSQL calling a SQL function that inlines", [sql_("fsi", "select now()"), pl("fplsql", "begin return fsi(); end")], "select fplsql() t from z", /now\(\)/],
   ["PL/pgSQL marked immutable, folded as it plans", [pl("fimm", "begin return now(); end", "immutable")], "select fimm() t from z", /now\(\)/],
   ["PL/pgSQL in a row-level security policy", [pl("fpol", "begin return now() > '2000-01-01'; end", "stable", "boolean"), "create table zp (id int primary key)", "insert into zp values (1)", "alter table zp enable row level security", "alter table zp force row level security", "create policy p on zp using (fpol())", "grant select on zp to kyberclock_r"], "select id from zp", /now\(\).*fpol\(\)/, ["kyberclock_r"]],
+  // What says which session runs the query: a live query runs in the server's worker, on no client's connection, and reads null or the worker's own values there.
+  ["inet_client_addr()", [], "select inet_client_addr()::text t from z", /inet_client_addr\(\), which describes the session/],
+  ["inet_server_port()", [], "select inet_server_port() t from z", /inet_server_port\(\)/],
+  ["pg_settings", [], "select setting t from pg_settings where name = 'work_mem'", /pg_show_all_settings\(\)/],
+  ["current_setting() of the worker's own name", [], "select current_setting('application_name') t from z", /setting application_name, which the server's worker/],
+  ["current_setting() of a setting the worker holds, in capitals", [], "select current_setting('Lock_Timeout', true) t from z", /setting Lock_Timeout/],
+  ["current_setting() of a name the query computes", ["create table if not exists zn (id int primary key, n text not null)", "insert into zn values (1, 'app.x') on conflict do nothing"], "select current_setting(n, true) t from zn order by id", /name it computes/],
+  ["PL/pgSQL, current_setting()", [pl("fset", "begin return current_setting('transaction_isolation'); end", "stable", "text")], "select fset() t from z", /setting transaction_isolation.*fset\(\)/],
+  ["a row-level security policy on inet_client_addr()", ["create table if not exists zi (id int primary key)", "insert into zi values (1) on conflict do nothing", "alter table zi enable row level security", "alter table zi force row level security", "drop policy if exists p on zi", "create policy p on zi using (inet_client_addr() is null)", "grant select on zi to kyberclock_r"], "select id from zi", /inet_client_addr\(\)/, ["kyberclock_r"]],
   // Literals, which the parser has made a constant by the time anything plans them.
   ["'now'::timestamptz", [], "select 'now'::timestamptz t from z", /literal 'now'/],
   ["'today'::date", [], "select 'today'::date t from z", /literal 'today'/],
@@ -104,6 +113,8 @@ const kept: [string, string[], string, string][] = [
   ["a text that is a date, cast at each run", [], "select '2020-01-01'::text::timestamptz t, n from z where id = 1", "update z set n = n + 1 where id = 1"],
   ["a row's field named for a day, cast at each run", ["alter table z add column if not exists doc jsonb not null default '{\"today\": \"2020-01-01\"}'"], "select (doc->>'today')::date t, n from z where id = 1", "update z set n = n + 1 where id = 1"],
   ["a subquery's date cast at each run, with no word in the statement", [], "select (select '2020-01-01')::timestamptz t, n from z where id = 1 and label <> 'now open'", "update z set n = n + 1 where id = 1"],
+  ["current_setting() of a placeholder setting", [], "select coalesce(current_setting('app.who', true), '') t, n from z where id = 1", "update z set n = n + 1 where id = 1"],
+  ["current_setting() of a setting the worker takes from its client", [], "select current_setting('search_path') t, n from z where id = 1", "update z set n = n + 1 where id = 1"],
 ];
 
 describe("the clock where the executor does not look", { skip }, () => {

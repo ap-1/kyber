@@ -158,6 +158,7 @@ static HTAB *node_hooks = NULL;
 
 static List *clock_oids = NIL;
 static List *moving_oids = NIL;
+static List *session_oids = NIL;
 static bool clock_oids_ready = false;
 
 /*
@@ -800,12 +801,20 @@ load_clock_oids(void)
 		"has_type_privilege", "has_largeobject_privilege", "has_parameter_privilege", "has_server_privilege", "has_foreign_data_wrapper_privilege",
 		"has_tablespace_privilege", "to_regclass", "to_regtype", "to_regtypemod",
 	};
+	/*
+	 * What says which session runs the query, refused wherever they are planned too: a live query runs
+	 * in the worker, whose connection is none of its clients', so a policy on inet_client_addr() would
+	 * filter its rows by no address.
+	 */
+	static const char *const session[] = {
+		"inet_client_addr", "inet_client_port", "inet_server_addr", "inet_server_port", "pg_show_all_settings", "pg_my_temp_schema", "pg_is_other_temp_schema",
+	};
 	MemoryContext old = MemoryContextSwitchTo(TopMemoryContext);
 	int			i;
 
-	for (i = 0; i < lengthof(moving) + lengthof(others); i++)
+	for (i = 0; i < lengthof(moving) + lengthof(others) + lengthof(session); i++)
 	{
-		const char *name = i < lengthof(moving) ? moving[i] : others[i - lengthof(moving)];
+		const char *name = i < lengthof(moving) ? moving[i] : i < lengthof(moving) + lengthof(others) ? others[i - lengthof(moving)] : session[i - lengthof(moving) - lengthof(others)];
 		CatCList   *list = SearchSysCacheList1(PROCNAMEARGSNSP, CStringGetDatum(name));
 		int			j;
 
@@ -815,7 +824,10 @@ load_clock_oids(void)
 
 			if (p->pronamespace != PG_CATALOG_NAMESPACE)
 				continue;
-			clock_oids = lappend_oid(clock_oids, p->oid);
+			if (i >= lengthof(moving) + lengthof(others))
+				session_oids = lappend_oid(session_oids, p->oid);
+			else
+				clock_oids = lappend_oid(clock_oids, p->oid);
 			if (i < lengthof(moving))
 				moving_oids = lappend_oid(moving_oids, p->oid);
 		}
@@ -876,6 +888,7 @@ typedef struct PlanCalls
 	Bitmapset  *cast_params;	/* the statement's parameters, whose values each run brings */
 	bool		cast_subquery;	/* what a subquery returns */
 	char	   *date_word;		/* a string constant, anywhere in the plan, that is only a date's word */
+	char	   *setting;		/* a setting current_setting() reads that the worker's session holds otherwise, or "" for a name it computes */
 } PlanCalls;
 
 static bool has_clock_word(const char *s);
@@ -1093,6 +1106,48 @@ note_aggregate(PlanCalls *c, Oid agg)
 	}
 }
 
+/*
+ * The settings the worker's session holds for its runs whatever its subscribers set: its name, its
+ * transaction, its own limits and its connection's. current_setting() of one reads the worker's
+ * value, not the one the client's own query would. Those docs/design.md gives as the server's
+ * (client_encoding, work_mem and the rest) read as it says, and the tests read them so.
+ */
+static bool
+held_by_worker(const char *name)
+{
+	static const char *const held[] = {
+		"application_name", "default_transaction_isolation", "enable_indexonlyscan", "lock_timeout", "max_parallel_workers_per_gather", "tcp_keepalives_count",
+		"tcp_keepalives_idle", "tcp_keepalives_interval", "tcp_user_timeout", "transaction_isolation", "transaction_read_only",
+	};
+	int			i;
+
+	for (i = 0; i < lengthof(held); i++)
+		if (pg_strcasecmp(name, held[i]) == 0)
+			return true;
+	return false;
+}
+
+/* What current_setting() is asked for: one of those, or a name the plan computes, which could be. */
+static void
+note_setting(Node *name, PlanCalls *c)
+{
+	while (name != NULL && IsA(name, RelabelType))
+		name = (Node *) ((RelabelType *) name)->arg;
+	if (c->setting != NULL)
+		return;
+	if (name == NULL || !IsA(name, Const) || (((Const *) name)->consttype != TEXTOID && ((Const *) name)->consttype != VARCHAROID))
+		c->setting = pstrdup("");
+	else if (!((Const *) name)->constisnull)
+	{
+		char	   *value = TextDatumGetCString(((Const *) name)->constvalue);
+
+		if (held_by_worker(value))
+			c->setting = value;
+		else
+			pfree(value);
+	}
+}
+
 static bool
 calls_walker(Node *node, void *context)
 {
@@ -1117,6 +1172,8 @@ calls_walker(Node *node, void *context)
 			break;
 		case T_FuncExpr:
 			c->funcs = list_append_unique_oid(c->funcs, ((FuncExpr *) node)->funcid);
+			if (((FuncExpr *) node)->funcid == F_CURRENT_SETTING_TEXT || ((FuncExpr *) node)->funcid == F_CURRENT_SETTING_TEXT_BOOL)
+				note_setting(linitial(((FuncExpr *) node)->args), c);
 			break;
 		case T_OpExpr:
 		case T_DistinctExpr:
@@ -1386,6 +1443,8 @@ free_plan_calls(PlanCalls *c)
 		pfree(c->cast_text);
 	if (c->date_word)
 		pfree(c->date_word);
+	if (c->setting)
+		pfree(c->setting);
 }
 
 /* Whether any of these functions is the database's own, or volatile. */
@@ -1436,6 +1495,22 @@ moving_call(List *fns)
 	foreach(lc, fns)
 		if (list_member_oid(moving_oids, lfirst_oid(lc)))
 			return psprintf("The query calls %s(), whose value changes with no write, so no commit can say when its result changes", get_func_name(lfirst_oid(lc)));
+	return NULL;
+}
+
+/* A function among these that says which session runs the query, or a setting the worker's session holds, as the reason; NULL for none. */
+static char *
+session_refusal(List *fns, const char *setting)
+{
+	ListCell   *lc;
+
+	foreach(lc, fns)
+		if (list_member_oid(session_oids, lfirst_oid(lc)))
+			return psprintf("The query calls %s(), which describes the session that runs it, and a live query runs in the server's worker, not on this connection", get_func_name(lfirst_oid(lc)));
+	if (setting != NULL && setting[0] != '\0')
+		return psprintf("The query reads the setting %s, which the server's worker that runs live queries sets for itself", setting);
+	if (setting != NULL)
+		return pstrdup("The query calls current_setting() with a name it computes, and the server's worker that runs live queries sets some settings for itself");
 	return NULL;
 }
 
@@ -1519,6 +1594,10 @@ plan_refusal(PlannedStmt *stmt, bool *cannot_share, Bitmapset **cast_params)
 	why = unobserved_call(c.funcs);
 	if (why == NULL)
 		why = unobserved_call(c.support);
+	if (why == NULL)
+		why = session_refusal(c.funcs, c.setting);
+	if (why == NULL)
+		why = session_refusal(c.support, NULL);
 	if (why == NULL && c.clock)
 		why = pstrdup("The query reads the clock (CURRENT_DATE, CURRENT_TIMESTAMP, LOCALTIME), which changes with no write");
 	if (why == NULL)
@@ -1648,6 +1727,10 @@ kyber_plan_refused_call(PlannedStmt *stmt, bool *emits_message, char **unobserve
 	*unobserved = moving_call(c.funcs);
 	if (*unobserved == NULL)
 		*unobserved = moving_call(c.support);
+	if (*unobserved == NULL)
+		*unobserved = session_refusal(c.funcs, c.setting);
+	if (*unobserved == NULL)
+		*unobserved = session_refusal(c.support, NULL);
 	if (*unobserved == NULL && c.clock)
 		*unobserved = pstrdup("The query reads the clock (CURRENT_DATE, CURRENT_TIMESTAMP, LOCALTIME), which changes with no write");
 	if (*unobserved == NULL)

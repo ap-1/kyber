@@ -485,6 +485,7 @@ A live query that reads something no commit can report ends with a `LiveError` n
 - anything but one `SELECT`, by Postgres's own parse of its text (`a live query is one SELECT`): a second statement, an empty text, a utility statement. None of it runs;
 - the clock and other values that change with no write: `now()`, `CURRENT_TIMESTAMP`, `random()`, `nextval()`, and `age()` and `mxid_age()` of a transaction id, as in `age(xmin)`;
 - catalog reads no message reaches it through: `has_table_privilege()` and the like on an object the query does not read, `to_regclass()` of a table not there yet;
+- what says which session runs the query, since a live query runs in the server's worker and on no client's connection: the `inet_*()` functions, `pg_settings`, `pg_my_temp_schema()`, and `current_setting()` of a setting the worker holds for itself (`application_name`, `transaction_isolation` and `lock_timeout` among them) or of a name the query computes. A row-level security policy on `inet_client_addr()` would otherwise filter a live query's rows by no address. These are refused wherever they are planned, a PL/pgSQL body included;
 - system catalogs, unlogged and temporary tables, materialized views and foreign tables;
 - functions that read what the executor does not: any volatile function written in C (`lo_get()`, `pg_relation_size()`), and the statistics functions (`pg_stat_*`). A function in a procedural language is not one of these, since what it reads goes through the executor;
 - dblink, wherever it is called, a PL/pgSQL body included: what it reads is another server's, and its connection would reach other subscribers;
@@ -515,7 +516,7 @@ What stays unseen, each going silently stale:
 - a word a function puts together from pieces that are not words, such as `concat('n', 'ow')::timestamptz`, or reads from a text itself, as `jsonb_populate_record()` reads a date field;
 - a literal spelled so that its text does not show the word, through an `E''` numeric escape or a string split over lines.
 
-Other stable functions that read the catalog through its caches (`pg_get_indexdef()`, `pg_table_is_visible()`) are not refused: a result that depends on one can go stale when a definition changes with no change to a table the query reads.
+Other stable functions that read the catalog through its caches (`pg_get_indexdef()`, `pg_table_is_visible()`, `format_type()`, `pg_get_userbyid()`, and the output of a `regtype` or `regclass` value) are not refused: a result that depends on one can go stale when a definition or a name changes with no change to a table the query reads.
 
 ## Measured
 
