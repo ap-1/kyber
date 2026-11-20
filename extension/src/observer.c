@@ -68,6 +68,7 @@
 #define MAX_RANGES_PER_REL 256
 #define MAX_KEYS_PER_REL 20000
 #define MAX_DEPENDENCIES 256
+#define MAX_TYPE_DEPENDENCIES 256
 
 typedef struct Term
 {
@@ -149,6 +150,8 @@ static MemoryContext cap_run_cxt = NULL;	/* what one run recorded: its ranges, k
 static List *cap_sources = NIL;	/* the key sources hooked: arrays that end at a NULL ps */
 static List *cap_rels = NIL;
 static List *cap_depends = NIL;	/* every relation the plans depended on */
+static List *cap_types = NIL;	/* every type looked into for the relations of its composite types: see type_relations */
+static int	cap_type_relations = 0;	/* how many of cap_depends are those */
 static List *cap_watches = NIL;	/* catalog entries they depended on: a cache's id, then a hash value, in turn */
 static char *cap_refused = NULL;
 static StringInfo key_buf = NULL;
@@ -179,6 +182,8 @@ typedef struct PlanVerdict
 	char	   *refusal;		/* NULL when it reads nothing that changes with no write */
 	bool		cannot_share;	/* see kyber_plan_shares_a_run */
 	Bitmapset  *cast_params;	/* the parameters a cast reads as a date or a time at each run: see cast_reads */
+	Oid		   *types;			/* the types of the plan's values that are not Postgres's own: see made_type */
+	int			ntypes;
 } PlanVerdict;
 
 static HTAB *plan_verdicts = NULL;
@@ -864,6 +869,7 @@ typedef struct PlanCalls
 	List	   *aggs;			/* each Aggref's aggregate */
 	List	   *wins;			/* each WindowFunc's function */
 	List	   *support;		/* the support functions of each aggregate, its final function among them, which no expression names */
+	List	   *types;			/* each type a node makes a value of, but for Postgres's own: see made_type */
 	bool		clock;			/* CURRENT_DATE, CURRENT_TIMESTAMP, LOCALTIME and the like */
 	bool		domain;			/* a domain's check */
 	bool		pruning;		/* partitions pruned as the executor starts or runs */
@@ -1093,15 +1099,83 @@ note_aggregate(PlanCalls *c, Oid agg)
 	}
 }
 
+/*
+ * The type of the value a node makes, for every node that can make a value of a type none of the nodes under it has: a column, a constant, a parameter, what a function returns, a cast's result, a row or an array built in place. The others (a CASE, a COALESCE, a subplan) hand on a value made below them, in an expression this walk reaches too.
+ */
+static Oid
+made_type(Node *node)
+{
+	switch (nodeTag(node))
+	{
+		case T_Var:
+			return ((Var *) node)->vartype;
+		case T_Const:
+			return ((Const *) node)->consttype;
+		case T_Param:
+			return ((Param *) node)->paramtype;
+		case T_Aggref:
+			return ((Aggref *) node)->aggtype;
+		case T_WindowFunc:
+			return ((WindowFunc *) node)->wintype;
+		case T_FuncExpr:
+			return ((FuncExpr *) node)->funcresulttype;
+		case T_OpExpr:
+		case T_DistinctExpr:
+		case T_NullIfExpr:
+			return ((OpExpr *) node)->opresulttype;
+		case T_SubscriptingRef:
+			return ((SubscriptingRef *) node)->refrestype;
+		case T_FieldSelect:
+			return ((FieldSelect *) node)->resulttype;
+		case T_FieldStore:
+			return ((FieldStore *) node)->resulttype;
+		case T_RelabelType:
+			return ((RelabelType *) node)->resulttype;
+		case T_CoerceViaIO:
+			return ((CoerceViaIO *) node)->resulttype;
+		case T_ArrayCoerceExpr:
+			return ((ArrayCoerceExpr *) node)->resulttype;
+		case T_ConvertRowtypeExpr:
+			return ((ConvertRowtypeExpr *) node)->resulttype;
+		case T_CoerceToDomain:
+			return ((CoerceToDomain *) node)->resulttype;
+		case T_RowExpr:
+			return ((RowExpr *) node)->row_typeid;
+		case T_ArrayExpr:
+			return ((ArrayExpr *) node)->array_typeid;
+		case T_CaseExpr:
+			return ((CaseExpr *) node)->casetype;
+		case T_CoalesceExpr:
+			return ((CoalesceExpr *) node)->coalescetype;
+		case T_MinMaxExpr:
+			return ((MinMaxExpr *) node)->minmaxtype;
+#if PG_VERSION_NUM >= 160000
+		case T_JsonConstructorExpr:
+			return ((JsonConstructorExpr *) node)->returning ? ((JsonConstructorExpr *) node)->returning->typid : InvalidOid;
+#endif
+#if PG_VERSION_NUM >= 170000
+		case T_JsonExpr:
+			return ((JsonExpr *) node)->returning ? ((JsonExpr *) node)->returning->typid : InvalidOid;
+#endif
+		default:
+			return InvalidOid;
+	}
+}
+
 static bool
 calls_walker(Node *node, void *context)
 {
 	PlanCalls  *c = context;
+	Oid			type;
 
 	if (node == NULL)
 		return false;
 	/* A plan of millions of nodes takes its time too, and a rerun's timeout ends it. */
 	CHECK_FOR_INTERRUPTS();
+	/* Postgres's own types never change. */
+	type = made_type(node);
+	if (type >= FirstNormalObjectId)
+		c->types = list_append_unique_oid(c->types, type);
 	switch (nodeTag(node))
 	{
 		case T_Const:
@@ -1381,6 +1455,7 @@ free_plan_calls(PlanCalls *c)
 	list_free(c->aggs);
 	list_free(c->wins);
 	list_free(c->support);
+	list_free(c->types);
 	bms_free(c->cast_params);
 	if (c->cast_text)
 		pfree(c->cast_text);
@@ -1502,7 +1577,7 @@ check_plan_walk(PlannedStmt *stmt, PlanCalls *c)
  * Why a plan reads something no write changes, or NULL. Every expression of the plan counts, a SQL function's inlined body included, and an aggregate's support functions.
  */
 static char *
-plan_refusal(PlannedStmt *stmt, bool *cannot_share, Bitmapset **cast_params)
+plan_refusal(PlannedStmt *stmt, bool *cannot_share, Bitmapset **cast_params, List **types)
 {
 	PlanCalls	c;
 	char	   *why;
@@ -1516,6 +1591,7 @@ plan_refusal(PlannedStmt *stmt, bool *cannot_share, Bitmapset **cast_params)
 	*cannot_share = c.unknown != T_Invalid || any_unsafe_function(c.funcs) || any_unsafe_function(c.opfuncs) || any_unsafe_function(c.aggs) || any_unsafe_function(c.wins) ||
 		c.domain || c.pruning || c.cte || c.function_scan || c.custom || c.cast_params != NULL;
 	*cast_params = bms_copy(c.cast_params);
+	*types = list_copy(c.types);
 	why = unobserved_call(c.funcs);
 	if (why == NULL)
 		why = unobserved_call(c.support);
@@ -1540,6 +1616,8 @@ forget_verdict(void *arg)
 	if (v->refusal)
 		pfree(v->refusal);
 	bms_free(v->cast_params);
+	if (v->types)
+		pfree(v->types);
 	hash_search(plan_verdicts, &stmt, HASH_REMOVE, NULL);
 }
 
@@ -1696,14 +1774,22 @@ plan_verdict(PlannedStmt *stmt)
 	{
 		bool		cannot_share;
 		Bitmapset  *cast_params;
-		char	   *why = plan_refusal(stmt, &cannot_share, &cast_params);
+		List	   *types;
+		char	   *why = plan_refusal(stmt, &cannot_share, &cast_params, &types);
 		MemoryContextCallback *cb;
 		MemoryContext old = MemoryContextSwitchTo(TopMemoryContext);
 		char	   *kept_why = why ? pstrdup(why) : NULL;
 		Bitmapset  *kept_params = bms_copy(cast_params);
+		int			ntypes = list_length(types);
+		Oid		   *kept_types = ntypes > 0 ? palloc(sizeof(Oid) * ntypes) : NULL;
+		ListCell   *lc;
 
 		/* Copied before the entry is made: an entry is found again by its plan, so one a failed copy left half filled would be read. */
 		MemoryContextSwitchTo(old);
+		ntypes = 0;
+		foreach(lc, types)
+			kept_types[ntypes++] = lfirst_oid(lc);
+		list_free(types);
 		bms_free(cast_params);
 		/* A keyed probe's plan may come here with no capture: what it watches is what the statement's run registered. */
 		if (cap_cxt)
@@ -1719,6 +1805,8 @@ plan_verdict(PlannedStmt *stmt)
 		v->refusal = kept_why;
 		v->cannot_share = cannot_share;
 		v->cast_params = kept_params;
+		v->types = kept_types;
+		v->ntypes = ntypes;
 		/* The entry goes with the plan's memory. */
 		cb = MemoryContextAllocZero(GetMemoryChunkContext(stmt), sizeof(MemoryContextCallback));
 		cb->func = forget_verdict;
@@ -2047,21 +2135,153 @@ kyber_plan_shares_a_run(PlannedStmt *stmt)
 	return stmt->commandType == CMD_SELECT && !stmt->hasModifyingCTE && stmt->rowMarks == NIL && !plan_verdict(stmt)->cannot_share;
 }
 
-/* Every relation a plan depends on: DDL on any of them (a partition attached, a view replaced) reaches the query. */
+/*
+ * The relations that hold the attributes of every composite type a value of this type has in it: the type's own, the type of an array's elements, the one under a domain or a range, and each attribute's in turn. ALTER TYPE writes a composite type's attributes there as ALTER TABLE writes a table's columns, and a table's row type is the table. No plan depends on such a relation and no row is written to it, so its invalidation alone says that a value changed its shape, or an attribute its name. `seen` keeps the types looked into, and the search ends once it has found more than `max`.
+ */
 static void
-note_depends(PlannedStmt *stmt)
+type_relations(Oid type, List **seen, List **rels, int max)
+{
+	HeapTuple	tp;
+	Form_pg_type t;
+	char		kind;
+	Oid			relid;
+	Oid			element;
+	Oid			base;
+
+	/* Postgres's own types never change, and a row with no type of its own is made of values this is called for. */
+	if (type < FirstNormalObjectId || list_length(*rels) > max || list_member_oid(*seen, type))
+		return;
+	check_stack_depth();
+	*seen = lappend_oid(*seen, type);
+	tp = SearchSysCache1(TYPEOID, ObjectIdGetDatum(type));
+	/* A type dropped under a plan that still names it: the run says so, or never reads it. */
+	if (!HeapTupleIsValid(tp))
+		return;
+	t = (Form_pg_type) GETSTRUCT(tp);
+	kind = t->typtype;
+	relid = t->typrelid;
+	element = t->typelem;
+	base = t->typbasetype;
+	ReleaseSysCache(tp);
+	switch (kind)
+	{
+		case TYPTYPE_COMPOSITE:
+			{
+				TupleDesc	desc;
+				Oid		   *attributes;
+				int			n = 0;
+				int			i;
+
+				if (!OidIsValid(relid))
+					return;
+				*rels = list_append_unique_oid(*rels, relid);
+				desc = lookup_rowtype_tupdesc_noerror(type, -1, true);
+				if (desc == NULL)
+					return;
+				/* Copied, so that no descriptor is held while the attributes' own are read. */
+				attributes = palloc(sizeof(Oid) * Max(desc->natts, 1));
+				for (i = 0; i < desc->natts; i++)
+					if (!TupleDescAttr(desc, i)->attisdropped)
+						attributes[n++] = TupleDescAttr(desc, i)->atttypid;
+				ReleaseTupleDesc(desc);
+				for (i = 0; i < n; i++)
+					type_relations(attributes[i], seen, rels, max);
+				pfree(attributes);
+			}
+			break;
+		case TYPTYPE_DOMAIN:
+			type_relations(base, seen, rels, max);
+			break;
+		case TYPTYPE_RANGE:
+			type_relations(get_range_subtype(type), seen, rels, max);
+			break;
+		case TYPTYPE_MULTIRANGE:
+			type_relations(get_multirange_range(type), seen, rels, max);
+			break;
+		default:
+			if (OidIsValid(element))
+				type_relations(element, seen, rels, max);
+			break;
+	}
+}
+
+/* Those relations for every type a plan's values have (made_type) and every type in `ptypes`, a statement's parameters: a value bound to one is read as its type is then, whether or not the plan kept it. */
+List *
+kyber_plan_type_relations(PlannedStmt *stmt, const Oid *ptypes, int nptypes)
+{
+	List	   *seen = NIL;
+	List	   *rels = NIL;
+	int			i;
+
+	if (stmt->commandType == CMD_SELECT)
+	{
+		PlanVerdict *v = plan_verdict(stmt);
+
+		for (i = 0; i < v->ntypes; i++)
+			type_relations(v->types[i], &seen, &rels, MAX_TYPE_DEPENDENCIES);
+	}
+	for (i = 0; i < nptypes; i++)
+		type_relations(ptypes[i], &seen, &rels, MAX_TYPE_DEPENDENCIES);
+	list_free(seen);
+	return rels;
+}
+
+/*
+ * Every relation a plan depends on: DDL on any of them (a partition attached, a view replaced) reaches the query. And the relations of the composite types its values and its parameters' have in them (type_relations), found at each run: an attribute given to one can be of another.
+ */
+static void
+note_depends(PlannedStmt *stmt, ParamListInfo params)
 {
 	ListCell   *lc;
+	List	   *rels = NIL;
+	int			known = list_length(cap_types);
+	bool		over;
+	int			i;
 
 	foreach(lc, stmt->relationOids)
 	{
 		Oid			relid = lfirst_oid(lc);
 
-		if (list_length(cap_depends) >= MAX_DEPENDENCIES)
+		if (list_length(cap_depends) - cap_type_relations >= MAX_DEPENDENCIES)
 			break;
 		if (!list_member_oid(cap_depends, relid))
 			cap_depends = lappend_oid(cap_depends, relid);
 	}
+	/* A plan that is no SELECT was refused. */
+	if (stmt->commandType == CMD_SELECT)
+	{
+		PlanVerdict *v = plan_verdict(stmt);
+
+		for (i = 0; i < v->ntypes; i++)
+			type_relations(v->types[i], &cap_types, &rels, MAX_TYPE_DEPENDENCIES);
+	}
+	/* The parameters as they were bound. Those a caller fetches one by one (PL/pgSQL's variables) are in the plan that reads them. */
+	if (params != NULL && params->paramFetch == NULL)
+		for (i = 0; i < params->numParams; i++)
+			type_relations(params->params[i].ptype, &cap_types, &rels, MAX_TYPE_DEPENDENCIES);
+	/* A search that passed the limit ended there: what it found may not be all there is. */
+	over = list_length(rels) > MAX_TYPE_DEPENDENCIES;
+	foreach(lc, rels)
+	{
+		Oid			relid = lfirst_oid(lc);
+
+		if (over)
+			break;
+		if (list_member_oid(cap_depends, relid))
+			continue;
+		over = cap_type_relations >= MAX_TYPE_DEPENDENCIES;
+		if (!over)
+		{
+			cap_depends = lappend_oid(cap_depends, relid);
+			cap_type_relations++;
+		}
+	}
+	if (over)
+		refuse("The query's values hold more than %d composite types, and kyber watches no more than that for a change", MAX_TYPE_DEPENDENCIES);
+	list_free(rels);
+	/* Each type's own row holds its name and its schema, which the statement's text is parsed by, and goes when the type is dropped: no relation speaks for a type that is not composite. */
+	for (i = known; i < list_length(cap_types); i++)
+		note_watch(TYPEOID, GetSysCacheHashValue1(TYPEOID, ObjectIdGetDatum(list_nth_oid(cap_types, i))));
 }
 
 static void
@@ -2086,7 +2306,7 @@ kyber_ExecutorStart(QueryDesc *queryDesc, int eflags)
 		eh->cb.arg = eh;
 		MemoryContextRegisterResetCallback(qcxt, &eh->cb);
 		old = MemoryContextSwitchTo(cap_cxt);
-		note_depends(queryDesc->plannedstmt);
+		note_depends(queryDesc->plannedstmt, queryDesc->params);
 		instrument(queryDesc->planstate, eh);
 		MemoryContextSwitchTo(old);
 	}
@@ -2110,6 +2330,8 @@ kyber_capture_reset(void)
 	capturing = false;
 	cap_rels = NIL;
 	cap_depends = NIL;
+	cap_types = NIL;
+	cap_type_relations = 0;
 	cap_watches = NIL;
 	cap_refused = NULL;
 	cap_sources = NIL;

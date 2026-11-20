@@ -1612,6 +1612,56 @@ describe("the delta path", { skip }, () => {
     }
   });
 
+  // ALTER TYPE writes a composite type's attributes in the type's own relation, which no probe reads. A probe after it returns its row in the type's new shape, and that row would stand beside rows kept in the old one: a result Postgres never returned. So a probe gives way to a message that names the relation of a composite type in its values, too.
+  test("a probe puts no row in a composite type's new shape beside rows kept in the old one, which a build with -DKYBER_FAULTS pauses a probe to show", { timeout: 60_000 }, async (t) => {
+    const [{ pause }] = (await sql.query<{ pause: string | null }>("select current_setting('kyber.probe_pause', true) as pause")) as [{ pause: string | null }];
+    if (pause === null) return t.skip("kyber was built without -DKYBER_FAULTS, whose kyber.probe_pause lets a commit land between a batch's snapshot and its probes");
+    const restart = async () => {
+      await admin.query("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_delta' and backend_type = 'kyber worker'");
+      for (let i = 0; i < 100 && (await admin.query("select 1 from pg_replication_slots where database = 'kyber_test_delta' and active")).length > 0; i++) await sleep(50);
+    };
+    await sql.query("create type delta_ty_t as (a int, b int)");
+    await sql.query("create type delta_ty_other as (a int, b int)");
+    await sql.query("create table delta_ty (id int primary key, g int not null, v delta_ty_t not null) with (autovacuum_enabled = false)");
+    await sql.query("insert into delta_ty select i, i % 4, row(i, 0)::delta_ty_t from generate_series(1, 40) i");
+    await sql.query("create index on delta_ty (g)");
+    await sql.query("analyze delta_ty");
+    const text = "select id, v from delta_ty where g = $1 order by id";
+    // What commits while the probe is paused: the type in the query's values, or one it has nothing of.
+    const cases = [
+      { ddl: "alter type delta_ty_other add attribute z int", probed: true },
+      { ddl: "alter type delta_ty_t add attribute z int", probed: false },
+    ];
+    await admin.query("alter database kyber_test_delta set kyber.probe_pause = 1000");
+    await restart();
+    try {
+      for (const { ddl, probed } of cases) {
+        const live = await sql.watch<{ id: number; v: string }>(text, [1]);
+        const reader = new Reader(live);
+        await live.sync();
+        assert.equal(live.data.length, 10);
+        await same(live, text, [1], () => sql.query("update delta_ty set v = v where id = 5"), delta, `${ddl}: a change by the path, its probe paused`);
+        reader.drain();
+        const a = await server();
+        // The change commits, the worker takes its batch's snapshot and pauses before its probe; the type changes meanwhile.
+        await sql.query("update delta_ty set v = v where id = 9");
+        await sleep(300);
+        await sql.query(ddl);
+        await live.sync();
+        const shapes = reader.drain().map((b) => [...new Set(b.value.map((r) => r.v.split(",").length))]);
+        const b = await server();
+        assert.deepEqual(live.data, await sql.query(text, [1]), `${ddl}: the result is a fresh run's`);
+        assert.ok(shapes.every((s) => s.length === 1), `${ddl}: every state delivered has all its rows in one shape of the type: ${JSON.stringify(shapes)}`);
+        assert.equal(b.deltas - a.deltas, probed ? 1 : 0, probed ? `${ddl}: the probe went on` : `${ddl}: the change after the snapshot went to a run`);
+        if (!probed) assert.ok(b.delta_revalidations > a.delta_revalidations, `${ddl}: the run it gave way to is counted as an invalidation's`);
+        await live.close();
+      }
+    } finally {
+      await admin.query("alter database kyber_test_delta reset kyber.probe_pause");
+      await restart();
+    }
+  });
+
   // A query can leave the path in the middle of a batch, while still among those a later probe of its kept plan is to work out: a run of it that keeps no seed (one an invalidation met) leaves it. When that probe gives way, the queries it was to work out go to runs, the one off the path among them.
   test("a probe that gives way with a query of its batch off the path sends them all to runs, which a build with -DKYBER_FAULTS plants", { timeout: 60_000 }, async (t) => {
     const [{ planted }] = (await sql.query<{ planted: string | null }>("select current_setting('kyber.probe_faults', true) as planted")) as [{ planted: string | null }];

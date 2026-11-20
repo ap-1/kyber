@@ -92,6 +92,22 @@ const cases: Case[] = [
   { name: "a table moved to another schema", setup: `create schema a16s; ${table("a16")}`, text: list("a16"), change: `alter table a16 set schema a16s` },
   { name: "a column added with a default", setup: table("a17"), text: `select * from a17 order by id`, change: `alter table a17 add column extra int default 7` },
   { name: "a column dropped", setup: `${table("a18")}; alter table a18 add column gone int`, text: `select * from a18 order by id`, change: `alter table a18 drop column gone` },
+  // Composite types: a type's attributes are the columns of a relation of its own, which no plan depends on and no row is written to.
+  { name: "a column's composite type given an attribute", setup: `${table("y1")}; create type y1t as (a int, b int); alter table y1 add column v y1t not null default row(1, 2)`, text: `select id, v from y1 order by id`, change: `alter type y1t add attribute z int` },
+  { name: "a column's composite type losing an attribute", setup: `${table("y2")}; create type y2t as (a int, b int); alter table y2 add column v y2t not null default row(1, 2)`, text: `select id, v from y2 order by id`, change: `alter type y2t drop attribute b` },
+  { name: "an attribute renamed under a function that reads its name", setup: `${table("y3")}; create type y3t as (a int, b int); alter table y3 add column v y3t not null default row(1, 2)`, text: `select id, to_jsonb(v)::text as j from y3 order by id`, change: `alter type y3t rename attribute a to first` },
+  { name: "a parameter's composite type given an attribute", setup: `${table("y4")}; create type y4t as (a int, b int)`, text: `select id from y4 where $1::y4t is not null order by id`, params: ["(1,2)"], change: `alter type y4t add attribute z int` },
+  { name: "a parameter's composite type, compared with a column, given an attribute", setup: `${table("y5")}; create type y5t as (a int, b int); alter table y5 add column v y5t not null default row(1, 2)`, text: `select id from y5 where v = $1::y5t order by id`, params: ["(1,2)"], change: `alter type y5t add attribute z int` },
+  { name: "a composite type inside a column's composite type given an attribute", setup: `${table("y6")}; create type y6i as (a int, b int); create type y6t as (k int, i y6i); alter table y6 add column v y6t not null default row(1, row(2, 3))`, text: `select id, v from y6 order by id`, change: `alter type y6i add attribute z int` },
+  { name: "the composite type of an array column's elements given an attribute", setup: `${table("y7")}; create type y7t as (a int, b int); alter table y7 add column v y7t[] not null default array[row(1, 2)::y7t]`, text: `select id, v from y7 order by id`, change: `alter type y7t add attribute z int` },
+  { name: "a composite type under a column's domain given an attribute", setup: `${table("y8")}; create type y8t as (a int, b int); create domain y8d as y8t; alter table y8 add column v y8d not null default row(1, 2)`, text: `select id, v from y8 order by id`, change: `alter type y8t add attribute z int` },
+  { name: "a composite type the statement only casts to given an attribute", setup: `${table("y9")}; create type y9t as (a int, b int)`, text: `select id, row(id, n)::y9t as v from y9 order by id`, change: `alter type y9t add attribute z int` },
+  { name: "a column added to a table whose row type the statement casts to, and does not read", setup: `${table("y10")}; create table y10r (a int, b int)`, text: `select id, row(id, 0)::y10r as v from y10 order by id`, change: `alter table y10r add column z int` },
+  // A type's name, its schema and whether it is there at all are in its own row, which the statement's text is parsed by.
+  { name: "a composite type the statement names renamed", setup: `${table("y12")}; create type y12t as (a int, b int)`, text: `select id, row(id, n)::y12t as v from y12 order by id`, change: `alter type y12t rename to y12renamed` },
+  { name: "an enum the statement casts to renamed", setup: `${table("y13")}; create type y13e as enum ('ok', 'bad')`, text: `select id, 'ok'::y13e as m from y13 order by id`, change: `alter type y13e rename to y13renamed` },
+  { name: "a composite type the statement names moved to a schema off the search path", setup: `${table("y14")}; create schema y14s; create type y14t as (a int, b int)`, text: `select id, row(id, n)::y14t as v from y14 order by id`, change: `alter type y14t set schema y14s` },
+  { name: "the composite type a function in FROM returns given an attribute", setup: `${table("y11")}; create type y11t as (a int, b int); create function y11f() returns setof y11t language plpgsql stable as $$ begin return query select id, 0 from y11; end $$`, text: `select a, b from y11f() order by a`, touch: "y11", change: `alter type y11t add attribute z int` },
 ];
 
 describe("catalog changes under a live query", { skip }, () => {
@@ -229,7 +245,7 @@ describe("catalog changes under a live query", { skip }, () => {
       "create table q2 (id int primary key, t text); create index on q2 (t); analyze q2",
       "alter table q2 add column more int; comment on table q2 is 'q'",
       "create view q2v as select id from q2; drop view q2v",
-      "create type q2e as (a int); drop type q2e",
+      "create type q2e as (a int); alter type q2e add attribute b int; alter type q2e rename attribute b to c; drop type q2e",
       "drop table q2",
       "analyze q1",
       "vacuum q1",
@@ -244,6 +260,41 @@ describe("catalog changes under a live query", { skip }, () => {
     await sleep(300);
     assert.equal((await server()).reruns - before, 0, "unrelated DDL ran the query again");
     await sql.query(`alter default privileges revoke select on tables from ${R}`);
+    await live.close();
+  });
+
+  test("a composite type's change reruns the queries whose values hold it, and no other", async () => {
+    await run(sql, `create type w1a as (a int, b int); create type w1b as (a int, b int); ${table("w1")}; alter table w1 add column va w1a not null default row(1, 2), add column vb w1b not null default row(3, 4)`);
+    const a = await sql.watch<{ id: number; va: string }>("select id, va from w1 order by id", []);
+    const b = await sql.watch<{ id: number; vb: string }>("select id, vb from w1 order by id", []);
+    // Neither type is in this one's values, though both are in its table's rows.
+    const neither = await sql.watch<{ id: number }>(list("w1"), []);
+    try {
+      for (const live of [a, b, neither]) await live.sync();
+      const before = (await server()).reruns;
+      await sql.query("alter type w1b add attribute z int");
+      for (const live of [a, b, neither]) await live.sync();
+      await sleep(300);
+      assert.deepEqual(b.data.map((r) => r.vb), ["(3,4,)", "(3,4,)", "(3,4,)"]);
+      assert.deepEqual(a.data.map((r) => r.va), ["(1,2)", "(1,2)", "(1,2)"]);
+      assert.equal((await server()).reruns - before, 1, "only the query that returns the type ran again");
+    } finally {
+      for (const live of [a, b, neither]) await live.close();
+    }
+  });
+
+  test("a query whose values hold more composite types than kyber watches is refused, with the reason", async () => {
+    // One type whose 257 attributes are each of a composite type of its own.
+    const n = 257;
+    await sql.transaction(async (tx) => {
+      for (let i = 0; i < n; i++) await tx.query(`create type many_${i} as (a int)`);
+      await tx.query(`create type many as (${Array.from({ length: n }, (_, i) => `c${i} many_${i}`).join(", ")})`);
+      await tx.query(`${table("many_t").split(";")[0]}`);
+      await tx.query("alter table many_t add column v many");
+    });
+    await assert.rejects(sql.watch("select id, v from many_t order by id", []), (e) => e instanceof LiveError && /more than 256 composite types/.test(e.message));
+    // A query that leaves the column out holds none of them.
+    const live = await sql.watch<{ id: number }>("select id from many_t order by id", []);
     await live.close();
   });
 });
