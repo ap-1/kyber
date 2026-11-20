@@ -140,7 +140,7 @@ A guard that compares invalidation counts must record its count when the snapsho
 - **Check:**
   - The count is read where the snapshot is taken, with nothing in between that can take in messages: `StartTransactionCommand`, a lock or a catalog read.
   - The comparison comes after the last accept before the read.
-  - The guard asks what the messages since its count named (`probe_invalidated`), not whether the count moved. The relations it checks are every one the read reaches: those in the plan's range table and `relationOids`, their indexes and TOAST, and a partition's ancestors. A message that names no relation (a relcache reset, an overflowed queue, a syscache row other than a name no run watched, a setting) gives way. So does any relation's message once something outside the plan read under it, such as a function's own executor.
+  - The guard asks what the messages since its count named (`probe_invalidated`), not whether the count moved. The relations it checks are every one the read reaches: those in the plan's range table and `relationOids`, their indexes and TOAST, a partition's ancestors, and the relations of the composite types in its values (`kyber_plan_type_relations`). A message that names no relation (a relcache reset, an overflowed queue, a syscache row other than a name no run watched, a setting) gives way. So does any relation's message once something outside the plan read under it, such as a function's own executor.
   - A new kind of message whose effect is in doubt gives way.
 
 ### Catalog changes that are not MVCC-safe
@@ -151,6 +151,15 @@ A TRUNCATE, an `ALTER TABLE` that rewrites the table, and a change to a column's
   - The TRUNCATE above.
   - A column retyped under a registered term, after which the decoder applied `texteq` to an int4 datum and crashed the server (b9e5f9c).
 - **Check:** code that reads a table under a snapshot older than now, or that caches anything about a column (its type, its output function), states what happens after a rewrite or a TRUNCATE that the snapshot does not show.
+
+### What a plan depends on
+
+A plan lists the relations, functions and domains it depends on, and nothing else a result is made from. For every other catalog object that a value's text or a statement's parse reads, record what speaks for its change.
+
+- **Taught by:** `ALTER TYPE … ADD ATTRIBUTE` writes a composite type's attributes in the type's own relation, which no plan lists. A live query that returned a value of the type kept the old shape until another write reran it, and a keyed probe put a row in the new shape beside rows held in the old one (1565c55).
+- **Check:**
+  - For a new kind of value a result can hold, name the catalog rows its text or its parse reads, and what reaches the query when each changes: a relation in the read set's dependencies (`note_depends`), a watched row (`note_watch`), or a cache the worker sweeps on.
+  - A probe gives way to the same messages (`probe_relations`).
 
 ### Catalog reads outside a transaction
 
