@@ -22,7 +22,8 @@
 // look whose two fresh runs disagree is looked at again too, up to three looks, and the last look's verdict stands.
 // Every other difference is a candidate, in `compared.json` with both results, and fails the run
 // (`kyber_corpus.compared` has them all). A live query whose channel the worker took for a full table of channels is
-// lost, and compared no further. A step's row goes back as it was even when its check fails, and the server caps each
+// lost, and compared no further, as is one whose rerun failed when a probe cancelled the worker for a first result
+// past its wait. A step's row goes back as it was even when its check fails, and the server caps each
 // session's temporary files, since a change can make a file's next statement endless.
 //
 // With --untemp, a file's temporary tables become ordinary ones in a schema of the file's own, since a live query
@@ -341,7 +342,7 @@ psql("alter system reset temp_file_limit", "postgres");
 psql("select pg_reload_conf()", "postgres");
 const final = scanServer(args.log!, logStart);
 const kinds = psql("select kind, count(*) from kyber_corpus.outcome group by 1 order by 2 desc");
-const reasons = psql("select count(*), left(detail, 110) from kyber_corpus.outcome where kind in ('refused', 'error', 'rerun-error', 'stuck', 'first-timeout', 'worker-lost', 'channel-lost', 'probe-error') group by 2 order by 1 desc limit 60");
+const reasons = psql("select count(*), left(detail, 110) from kyber_corpus.outcome where kind in ('refused', 'error', 'rerun-error', 'stuck', 'first-timeout', 'worker-lost', 'channel-lost', 'cancelled', 'probe-error') group by 2 order by 1 desc limit 60");
 // A difference no second fresh run explains, or a live query that failed where a fresh run did not.
 const failing = "verdict in ('differs', 'live-error')";
 const compared = args.compare
