@@ -109,7 +109,7 @@ allowed_skip='KYBER_FAULTS|needs server_version_num|need Postgres 1[0-9]|before 
 
 # Runs test files one at a time, into <logs>/<name>.log; prints what failed; says what is wrong with the run, if anything, in <logs>/<name>.verdict, a line each.
 #
-# A file with a failure runs once more, alone. A failure that comes back fails the job; one that does not is reported as flaky, as a warning in the run's annotations and summary, and the job goes on. Several tests weigh what a probe and a run cost, or race a timer, on a machine whose speed varies from run to run, and a gate that fails on those would be ignored. A crash is never forgiven this way: the server's log is read for signals after every part.
+# A file with a failure runs once more, alone, to say which kind of failure it is: one that comes back, or one that fails some of the time. Either fails the job. A test that passes on its second try has a race, in itself or in what it tests, and a job that went green on it said nothing of which: from 2026-11-13 to 2026-11-20, four of seven green runs had passed that way.
 run_tests() { # <output file> <node --test options and files>
   local out="$1"
   shift
@@ -157,11 +157,10 @@ tests() { # <name> <node --test options and files>
     echo
     while read -r t; do
       [ -n "$t" ] || continue
-      echo "::warning title=Flaky on Postgres $major::${t:0:200} failed, then passed when it ran again alone"
-      echo "| flaky | ${t:0:200} |  |" >> "$summary"
+      echo "::error title=Fails some of the time on Postgres $major::${t:0:200} failed, then passed when it ran again alone"
+      echo "| failed, then passed alone | ${t:0:200} |  |" >> "$summary"
     done <<< "$failed_tests"
-    # The job keeps its logs, the server's among them, as a failed one does: what failed once is read from them.
-    echo "KYBER_FLAKY=1" >> "${GITHUB_ENV:-/dev/null}"
+    echo "$name: $(echo "$failed_tests" | grep -c .) failed, then passed when run again alone" >> "$logs/$name.verdict"
   else
     sed -n '/^✖ failing tests/,$p' "$logs/$name-again.log" | grep -E '^✖ ' | cut -c1-200 | head -20
     echo "$name: the tests failed, and again when their files ran alone" >> "$logs/$name.verdict"

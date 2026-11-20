@@ -1,10 +1,11 @@
 name: matrix
 
-# The gate runs on an integration branch, the one place a batch is merged before next moves to it. next only fast-forwards to a tip that passed here, so a run on next would test the same commit twice; a change of documentation alone runs nothing. Any other branch runs it by dispatch.
+# The gate runs on an integration branch, the one place a batch is merged before main moves to it, and on main: a commit that reaches main any other way than a fast-forward to a tip that passed has been through no gate. A change of documentation alone runs nothing. Any other branch runs it by dispatch.
 on:
   push:
     branches:
       - "integration-*"
+      - main
     paths-ignore:
       - "**.md"
       - "docs/**"
@@ -19,9 +20,33 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  tested:
+    # A push to main of a commit this workflow already passed on, as a fast-forward to an integration branch's tip is, tests nothing twice. A lookup that fails counts as no run found.
+    name: Whether this commit passed already
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    outputs:
+      passed: ${{ steps.find.outputs.passed }}
+    steps:
+      - id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          passed=false
+          if [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF" = refs/heads/main ]; then
+            runs="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/matrix.yml/runs?head_sha=$GITHUB_SHA&status=success&per_page=1" --jq .total_count || true)"
+            case "$runs" in "" | 0 | *[!0-9]*) ;; *) passed=true ;; esac
+          fi
+          echo "passed=$passed" >> "$GITHUB_OUTPUT"
+          echo "$GITHUB_SHA on $GITHUB_REF_NAME: passed already = $passed" >> "$GITHUB_STEP_SUMMARY"
+
   postgres:
     # Each major in three jobs: the tests on the one server, preloaded and not (CREATE EXTENSION alone), and the tests that start servers of their own; and 14 and 18 again on a build of Postgres with assertions. A tree with no mode without the preload skips those jobs.
     name: Postgres ${{ matrix.postgres }}, ${{ matrix.part }}${{ matrix.preload == 0 && ', not preloaded' || '' }}${{ matrix.server == 'cassert' && ', assertions' || '' }}
+    needs: tested
+    if: needs.tested.outputs.passed != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
@@ -96,8 +121,8 @@ jobs:
         env:
           KYBER_CI_PRELOAD: ${{ matrix.preload }}
         run: .github/scripts/matrix.sh ${{ matrix.postgres }} ${{ matrix.part }} 3
-      - name: Keep the logs of a failure, or of a test that failed once
-        if: ${{ !success() || env.KYBER_FLAKY == '1' }}
+      - name: Keep the logs of a failure
+        if: ${{ !success() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: logs-${{ matrix.postgres }}-${{ matrix.part }}-${{ matrix.preload }}-${{ matrix.server }}
