@@ -60,6 +60,8 @@ const sql = postgres(url, { types: exact });                         // or { ...
 
 A date, a time or an interval that the session prints in another DateStyle or IntervalStyle than Postgres's default is refused, with the setting to change.
 
+Postgres takes neither the extended year form (`+012345`) nor a negative duration's leading minus (`-P1D`) as input, so such a value bound back as a parameter is refused. Bind Postgres's own text instead (`12345-01-01`, `P-1D`).
+
 ### Tracing
 
 Live queries report on the `kybersql:live` diagnostics channel, beside postgres.js's own.

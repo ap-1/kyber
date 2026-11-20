@@ -809,10 +809,13 @@ load_clock_oids(void)
 	/*
 	 * What says which session runs the query, refused wherever they are planned too: a live query runs
 	 * in the worker, whose connection is none of its clients', so a policy on inet_client_addr() would
-	 * filter its rows by no address.
+	 * filter its rows by no address. The worker's session user is the query's role, where a client that
+	 * set its role has its login, and the worker holds none of a client's cursors, prepared statements
+	 * or channels.
 	 */
 	static const char *const session[] = {
 		"inet_client_addr", "inet_client_port", "inet_server_addr", "inet_server_port", "pg_show_all_settings", "pg_my_temp_schema", "pg_is_other_temp_schema",
+		"session_user", "pg_cursor", "pg_prepared_statement", "pg_listening_channels",
 	};
 	MemoryContext old = MemoryContextSwitchTo(TopMemoryContext);
 	int			i;
@@ -1123,7 +1126,7 @@ held_by_worker(const char *name)
 {
 	static const char *const held[] = {
 		"application_name", "default_transaction_isolation", "enable_indexonlyscan", "lock_timeout", "max_parallel_workers_per_gather", "tcp_keepalives_count",
-		"tcp_keepalives_idle", "tcp_keepalives_interval", "tcp_user_timeout", "transaction_isolation", "transaction_read_only",
+		"tcp_keepalives_idle", "tcp_keepalives_interval", "tcp_user_timeout", "transaction_isolation", "transaction_read_only", "role", "session_authorization",
 	};
 	int			i;
 
@@ -1278,6 +1281,9 @@ calls_walker(Node *node, void *context)
 		case T_SQLValueFunction:
 			if (((SQLValueFunction *) node)->op <= SVFOP_LOCALTIMESTAMP_N)
 				c->clock = true;
+			/* As the function of that name, which says which session runs the query. */
+			if (((SQLValueFunction *) node)->op == SVFOP_SESSION_USER)
+				c->funcs = list_append_unique_oid(c->funcs, F_SESSION_USER);
 			break;
 		case T_CoerceToDomain:
 			c->domain = true;
