@@ -162,6 +162,23 @@ class Tally {
 let totalFailures = 0;
 const totals = { seeds: 0, commits: 0, rollbacks: 0, states: 0, compared: 0, deltas: 0, families: 0, reruns: 0, kills: 0, cancels: 0, crashes: 0, prepared: 0, held: 0, overflowed: 0, lateSync: 0, ended: 0, unnamed: 0, spared: 0 };
 
+// Before Postgres 17, ALTER SYSTEM takes a custom setting only in a session that has loaded its library, which without the
+// preload none has: these run on one connection that loads kyber first. A cleanup goes on past a statement that fails.
+const alterSystem = async (statements: string[], cleanup = false) => {
+  const one = new Postgres(url, { max: 1 });
+  try {
+    await one.query("load 'kyber'").catch((e) => {
+      if (!cleanup) throw e;
+    });
+    for (const s of statements)
+      await one.query(s).catch((e) => {
+        if (!cleanup) throw e;
+      });
+  } finally {
+    await one.end().catch(() => {});
+  }
+};
+
 const runSeed = async (seed: number): Promise<number> => {
   const r = prng(seed * 7919 + (oracle === "serial" ? 1 : 2));
   const p = `hs${seed}`;
@@ -176,12 +193,12 @@ const runSeed = async (seed: number): Promise<number> => {
   const logStart = args.log ? statSync(args.log).size : 0;
   const startedAt = Date.now();
   const restore = await settingsFor(admin, version);
-  for (const s of restore) await admin.query(`alter system set ${s}`);
+  await alterSystem(restore.map((s) => `alter system set ${s}`));
   await admin.query("select pg_reload_conf()");
   await sleep(300);
   /** What a seed leaves the server, however it ends: its settings, and the transactions it prepared, which the next seed's worker would wait on for its slot. */
   const cleanUp = async () => {
-    for (const s of restore) await admin.query(`alter system reset ${s.split(" = ")[0]}`).catch(() => {});
+    await alterSystem(restore.map((s) => `alter system reset ${s.split(" = ")[0]}`), true).catch(() => {});
     await admin.query("select pg_reload_conf()").catch(() => {});
     const left = (await admin.query<{ gid: string }>("select gid from pg_prepared_xacts where gid like $1", [`${p}\\_%`]).catch(() => [])) as { gid: string }[];
     for (const { gid } of left) await admin.query(`rollback prepared '${gid}'`).catch(() => {});

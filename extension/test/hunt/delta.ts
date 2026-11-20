@@ -125,10 +125,20 @@ const check = async (name: string, statements: string[], batches: (string | (() 
   console.log(`${res.failures.length ? "FAIL" : "ok  "} ${name}: ${res.deltas} changes on the path, ${res.breaks} sent to a run, ${res.compared} compared${res.failures.length ? `\n  ${res.failures.join("\n  ")}` : ""}`);
 };
 
-await q("alter system set kyber.delta_check_seconds = 0");
+// Before Postgres 17, ALTER SYSTEM takes a custom setting only in a session that has loaded its library, which without the
+// preload none has: these run on one connection that loads kyber first.
+const alterSystem = async (statements: string[]) => {
+  const one = new Postgres(args.url!, { max: 1 });
+  try {
+    await one.query("load 'kyber'");
+    for (const s of statements) await one.query(s);
+  } finally {
+    await one.end();
+  }
+};
+
 // Nothing but the path answers a change: none is run on probation as well, and no scrub checks it first.
-await q("alter system set kyber.delta_probation = 0");
-await q("alter system set kyber.delta_scrub_share = 0");
+await alterSystem(["alter system set kyber.delta_check_seconds = 0", "alter system set kyber.delta_probation = 0", "alter system set kyber.delta_scrub_share = 0"]);
 await q("select pg_reload_conf()");
 await sleep(300);
 const version = Number((await q<{ v: string }>("show server_version_num"))[0]!.server_version_num ?? 0);
@@ -369,9 +379,7 @@ for (const [type, values] of types) {
   } else console.log(`not run: prepared transactions (max_prepared_transactions ${prepared ? "is set, but no --bin" : "is 0"})`);
 }
 
-await q("alter system reset kyber.delta_check_seconds");
-await q("alter system reset kyber.delta_probation");
-await q("alter system reset kyber.delta_scrub_share");
+await alterSystem(["alter system reset kyber.delta_check_seconds", "alter system reset kyber.delta_probation", "alter system reset kyber.delta_scrub_share"]);
 await q("select pg_reload_conf()");
 const failed = results.filter((r) => r.failures.length);
 const summary = `${results.length} groups, ${results.reduce((a, r) => a + r.compared, 0)} compared with a run, ${results.reduce((a, r) => a + r.deltas, 0)} changes on the path, ${failed.length} failed; never on the path: ${results.filter((r) => r.deltas === 0).map((r) => r.name).join(", ") || "none"}`;
