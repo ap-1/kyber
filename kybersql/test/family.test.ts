@@ -481,9 +481,9 @@ describe("queries that differ by parameters or identity", { skip }, () => {
         await sql.query("insert into slowness select g, g % 500 + 10 from generate_series(11, 5000) g");
         await sql.query("insert into slowness values (1, 1), (2, 2), (3, 3)");
         await sql.query("analyze slowness");
-        // Cheap until the write below gives owner 3 enough rows that this would read a billion, far longer than the test waits. It comes last, so that the timer it needs is the one armed for it.
+        // Cheap until the write below gives owner 3 enough rows that this would read a billion, far longer than the test waits. It comes last, so that the timer it needs is the one armed for it: a family runs its queries in the order they were subscribed in, so each is subscribed before the next. Subscribed first, it would meet its limit before the others had run, and they would run as a family only if nothing invalidated their plan in those 300 ms, which autovacuum does when it comes by.
         const text = "select count(*)::int8 as n from slowness a, slowness b, slowness c where a.owner = $1 and b.owner = $1 and c.owner = $1";
-        const lives = await Promise.all([1, 2, 3].map((o) => sql.watch<{ n: string }>(text, [o])));
+        const lives = [await sql.watch<{ n: string }>(text, [1]), await sql.watch<{ n: string }>(text, [2]), await sql.watch<{ n: string }>(text, [3])];
         await warm(lives, "update slowness set owner = owner where id in (1, 2, 3)");
         const before = await server();
         await sql.query("with moved as (update slowness set owner = owner where id in (1, 2)) insert into slowness select g, 3 from generate_series(100001, 101000) g");
