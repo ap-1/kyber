@@ -133,10 +133,21 @@ describe("a primary and two read replicas", { skip }, () => {
     const [{ lsn }] = (await primary.query<{ lsn: string }>("select pg_current_wal_insert_lsn()::text as lsn")) as [{ lsn: string }];
     for (const r of [a, b]) await until("the replica replays", async () => (await r.query("select 1 where pg_last_wal_replay_lsn() >= $1::pg_lsn", [lsn])).length > 0);
   };
+  /**
+   * A read whose place a test checks, sent once both replicas have replayed everything the primary has written. A record
+   * no commit flushes (the hint bits a login or a catalog read sets, the standby snapshot the background writer logs every
+   * 15 s) reaches the replicas only when the WAL writer flushes it, and a read meanwhile waits for it in vain and runs on
+   * the primary. A client new to a test opens its connection to the primary first, so that its login's WAL is in the wait.
+   */
+  const caughtUp = async <T,>(read: () => PromiseLike<T>): Promise<T> => {
+    await replayed();
+    return await read();
+  };
 
   before(async () => {
     run("initdb", "-D", primaryDir, "-U", "postgres", "--auth=trust", "-E", "UTF8", "--locale=C");
-    conf(primaryDir, "wal_level = replica", "max_wal_senders = 10", "max_replication_slots = 10", "listen_addresses = '127.0.0.1'", "wal_receiver_status_interval = 1s");
+    // A record no commit flushes reaches the replicas within wal_writer_delay: 10 ms, well inside the 50 ms a read waits for a replica.
+    conf(primaryDir, "wal_level = replica", "max_wal_senders = 10", "max_replication_slots = 10", "listen_addresses = '127.0.0.1'", "wal_receiver_status_interval = 1s", "wal_writer_delay = 10ms");
     start(primaryDir, primaryPort);
     primary = client(urlOf(primaryPort), { max: 4 });
     await primary.query("select pg_create_physical_replication_slot('a')");
@@ -177,15 +188,15 @@ describe("a primary and two read replicas", { skip }, () => {
 
   test("reads go to the replicas in turn; writes, transactions and what reads alone cannot do go to the primary", async () => {
     const reads = new Set<string>();
-    for (let i = 0; i < 6; i++) reads.add(await at(db, "select inet_server_port() as port"));
+    for (let i = 0; i < 6; i++) reads.add(await caughtUp(() => at(db, "select inet_server_port() as port")));
     assert.deepEqual([...reads].sort(), ["a", "b"]);
     const q = {
       "~standard": { version: 1, vendor: "test", query: { dialect: "postgres", text: "select inet_server_port()::text as port", encode: () => [], decode: (rows: readonly (readonly (string | null)[])[]) => rows } },
     } as unknown as StandardQueryV1<{}, (string | null)[][], "postgres">;
-    assert.notEqual(name(Number((await db.query(q))[0]![0])), "primary", "a Standard Query, by its text");
+    assert.notEqual(name(Number((await caughtUp(() => db.query(q)))[0]![0])), "primary", "a Standard Query, by its text");
     assert.equal(name(Number(((await db.query<{ port: string }>("show port")) as [{ port: string }])[0].port)), "primary", "SHOW reads the server's settings");
     assert.deepEqual(await db.query("select pg_is_in_recovery() as standby"), [{ standby: false }], "a read that describes the server is the primary's");
-    assert.notEqual(await at(db.as({ role: "reader" }), "select inet_server_port() as port from counter where id = 1"), "primary", "as an identity");
+    assert.notEqual(await caughtUp(() => at(db.as({ role: "reader" }), "select inet_server_port() as port from counter where id = 1")), "primary", "as an identity");
 
     assert.equal(await at(db, "update counter set v = v where id = 1 returning inet_server_port() as port"), "primary");
     assert.equal(await at(db, "with x as (update counter set v = v where id = 1 returning 1) select inet_server_port() as port from x"), "primary");
@@ -198,7 +209,7 @@ describe("a primary and two read replicas", { skip }, () => {
   });
 
   test("a read with a signal runs on a replica, and its abort stops it there", async () => {
-    assert.notEqual(name(((await db.query<{ port: number }>("select inet_server_port() as port", [], { signal: AbortSignal.timeout(10_000) })) as [{ port: number }])[0].port), "primary");
+    assert.notEqual(name(((await caughtUp(() => db.query<{ port: number }>("select inet_server_port() as port", [], { signal: AbortSignal.timeout(10_000) }))) as [{ port: number }])[0].port), "primary");
     const reason = new Error("stopped");
     const c = new AbortController();
     const t0 = performance.now();
@@ -209,14 +220,14 @@ describe("a primary and two read replicas", { skip }, () => {
     assert.ok(performance.now() - t0 < 3000, "stopped, not run to its end on the primary");
     // Both replicas answer afterwards.
     const reads = new Set<string>();
-    for (let i = 0; i < 4; i++) reads.add(await at(db, "select inet_server_port() as port"));
+    for (let i = 0; i < 4; i++) reads.add(await caughtUp(() => at(db, "select inet_server_port() as port")));
     assert.deepEqual([...reads].sort(), ["a", "b"]);
   });
 
   test("an identity's session on a replica is put back after its read", async () => {
     const as = db.as({ role: "reader", settings: { "app.user": "7" } });
     for (let i = 0; i < 4; i++) {
-      const [row] = (await as.query<{ who: string; setting: string; port: number }>("select current_user as who, current_setting('app.user') as setting, inet_server_port() as port")) as [{ who: string; setting: string; port: number }];
+      const [row] = (await caughtUp(() => as.query<{ who: string; setting: string; port: number }>("select current_user as who, current_setting('app.user') as setting, inet_server_port() as port"))) as [{ who: string; setting: string; port: number }];
       assert.deepEqual([row.who, row.setting], ["reader", "7"]);
       assert.notEqual(name(row.port), "primary");
     }
@@ -267,7 +278,7 @@ describe("a primary and two read replicas", { skip }, () => {
     await db.query("update counter set v = -1 where id = 1");
     await replayed();
     for (let i = 0; i < 4; i++) {
-      const [row] = (await db.query<{ v: number; port: number }>("select v, inet_server_port() as port from counter where id = 1")) as [{ v: number; port: number }];
+      const [row] = (await caughtUp(() => db.query<{ v: number; port: number }>("select v, inet_server_port() as port from counter where id = 1"))) as [{ v: number; port: number }];
       assert.equal(row.v, -1);
       assert.notEqual(name(row.port), "primary");
     }
@@ -278,11 +289,12 @@ describe("a primary and two read replicas", { skip }, () => {
     try {
       /** Where a query that returns `inet_server_port() as server_port` ran, its column named as postgres.camel names it. */
       const where = async (q: PromiseLike<readonly { serverPort?: number }[]>) => name((await q)[0]!.serverPort!);
+      await sql`show port`;
       const reads = new Set<string>();
-      for (let i = 0; i < 6; i++) reads.add(await where(sql`select inet_server_port() as server_port`));
+      for (let i = 0; i < 6; i++) reads.add(await caughtUp(() => where(sql`select inet_server_port() as server_port`)));
       assert.deepEqual([...reads].sort(), ["a", "b"]);
-      assert.notEqual(await where(sql.unsafe("select inet_server_port() as server_port from counter where id = $1", [1])), "primary", "unsafe");
-      assert.notEqual(await where(sql.as({ role: "reader" })`select inet_server_port() as server_port from counter where id = 1`), "primary", "as an identity");
+      assert.notEqual(await caughtUp(() => where(sql.unsafe("select inet_server_port() as server_port from counter where id = $1", [1]))), "primary", "unsafe");
+      assert.notEqual(await caughtUp(() => where(sql.as({ role: "reader" })`select inet_server_port() as server_port from counter where id = 1`)), "primary", "as an identity");
 
       assert.equal(await where(sql`update counter set v = v where id = 1 returning inet_server_port() as server_port`), "primary");
       assert.equal(await where(sql`select inet_server_port() as server_port, nextval('s')`), "primary");
@@ -312,14 +324,15 @@ describe("a primary and two read replicas", { skip }, () => {
   test("the postgres.js-compatible sql: an identity's session on a replica is put back, and an abort stops a read there", { timeout: 60_000 }, async () => {
     const sql = postgres(urlOf(primaryPort), { max: 4, replicas: [urlOf(aPort), urlOf(bPort)], onnotice: () => {} });
     try {
+      await sql`show port`;
       const as = sql.as({ role: "reader", settings: { "app.user": "7" } });
       for (let i = 0; i < 4; i++) {
-        const [row] = await as`select current_user as who, current_setting('app.user') as setting, inet_server_port() as port`;
+        const [row] = await caughtUp(() => as`select current_user as who, current_setting('app.user') as setting, inet_server_port() as port`);
         assert.deepEqual([row!.who, row!.setting], ["reader", "7"]);
         assert.notEqual(name(row!.port), "primary");
       }
       for (let i = 0; i < 4; i++) {
-        const [row] = await sql`select current_user as who, current_setting('app.user', true) as setting, inet_server_port() as port`;
+        const [row] = await caughtUp(() => sql`select current_user as who, current_setting('app.user', true) as setting, inet_server_port() as port`);
         assert.equal(row!.who, "postgres");
         assert.ok(row!.setting === null || row!.setting === "", `the setting is gone: ${row!.setting}`);
         assert.notEqual(name(row!.port), "primary");
@@ -332,7 +345,7 @@ describe("a primary and two read replicas", { skip }, () => {
       await assert.rejects(slow, { code: "57014" });
       assert.ok(performance.now() - t0 < 3000, "stopped, not run to its end on the primary");
       const reads = new Set<string>();
-      for (let i = 0; i < 4; i++) reads.add(name((await sql`select inet_server_port() as port`)[0]!.port));
+      for (let i = 0; i < 4; i++) reads.add(name((await caughtUp(() => sql`select inet_server_port() as port`))[0]!.port));
       assert.deepEqual([...reads].sort(), ["a", "b"]);
     } finally {
       await sql.end();
@@ -356,7 +369,8 @@ describe("a primary and two read replicas", { skip }, () => {
     const proxied = `postgres://postgres@127.0.0.1:${(proxy.address() as AddressInfo).port}/postgres`;
     const sql = postgres(urlOf(primaryPort), { max: 2, replicas: [proxied], onnotice: () => {} });
     try {
-      assert.equal(name((await sql`select inet_server_port() as port`)[0]!.port), "a");
+      await sql`show port`;
+      assert.equal(name((await caughtUp(() => sql`select inet_server_port() as port`))[0]!.port), "a");
       const slow = sql`select nap(1), inet_server_port() as port`;
       slow.execute();
       await sleep(300);
@@ -414,8 +428,7 @@ describe("a primary and two read replicas", { skip }, () => {
         await r.query("select pg_reload_conf()");
       }
     }
-    await replayed();
-    assert.notEqual(await at(db, "select inet_server_port() as port"), "primary");
+    assert.notEqual(await caughtUp(() => at(db, "select inet_server_port() as port")), "primary");
   });
 
   test("a write through a function a read calls runs once, on the primary", async () => {
@@ -488,7 +501,8 @@ describe("a primary and two read replicas", { skip }, () => {
 
   test("a replica that stops answering leaves its reads to the primary within a second or so, and is passed over", { timeout: 60_000 }, async () => {
     const one = client(urlOf(primaryPort), { max: 2, replicas: [urlOf(bPort)] });
-    assert.equal(await at(one, "select inet_server_port() as port"), "b");
+    await one.query("show port");
+    assert.equal(await caughtUp(() => at(one, "select inet_server_port() as port")), "b");
     // Every process of b's stopped, its connections open: no error and no answer, as across a partition.
     const postmaster = readFileSync(join(bDir, "postmaster.pid"), "utf8").split("\n")[0]!;
     const pids = [postmaster, ...execFileSync("pgrep", ["-P", postmaster]).toString().trim().split("\n")];
