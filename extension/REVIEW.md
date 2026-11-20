@@ -203,6 +203,15 @@ A new slot's snapshot builder reads no catalog change while it is building its s
 - **Taught by:** a DELETE was dropped, and a column was missing from `select *`, after a new slot's builder missed a catalog commit (edbbad0).
 - **Check:** decoding code does not assume a new slot's historic snapshot is complete. The comment on `kyber_decoder_settle` says what it mends.
 
+### Commits decoded before a snapshot shows them
+
+A commit's record is flushed, and decoded, before the commit shows in any snapshot. A read set's registration reports each such commit to its query, so whatever a run sets up for the query after registering must take in what that registration reported.
+
+- **Taught by:** a query's first run registered its read set before the query had a place on the delta path. The commits reported there had nothing to mark for a run, and the query's next turn applied a later commit's change alone. The row the earlier commit wrote stayed as the first run saw it, in the state delivered (8053541).
+- **Check:**
+  - Whatever `finish_run` creates or resets after `kyber_decoder_set` reads `q->txids`, which holds the commits that call reported.
+  - A new mark for what only a run can answer is kept where a query not yet on the delta path still sees it, or is set again when the query joins the path (`delta_register`).
+
 ## Values and arguments
 
 A `Datum` carries no type, and an argument or field can be NULL or never set. These rules are about checking before reading.
