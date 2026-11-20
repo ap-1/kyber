@@ -35,7 +35,7 @@ A rerun runs inside your server, so one live query's reruns are limited, by sett
 | `kyber.rerun_lock_timeout` | 50 ms, 0 for none | How long a rerun waits for a lock, so that none queues behind a migration. One that waits this long is no failure: its live query catches up afterward. |
 | `kyber.rerun_max_share` | 10 %, 100 for none | How much of the worker's time one live query's reruns may take. At 10, a rerun of 100 ms runs again no sooner than 900 ms later, however many commits reached it. |
 
-`pg_stat_activity` shows the statement the worker is running (`backend_type = 'kyber worker'`). `pg_cancel_backend` on the worker ends that rerun and its live query, and does nothing when none runs; the worker carries on. A rerun that takes no notice of its timeout for 10 s more, or for as long again where that is more (it catches `query_canceled`, or Postgres never checks for interrupts), ends the worker, and every client subscribes again; the next worker refuses that query. dblink is refused inside the server.
+`pg_stat_activity` shows the statement the worker is running (`backend_type = 'kyber worker'`). `pg_cancel_backend` on the worker ends that rerun and its live query, and does nothing when none runs; the worker carries on. A worker still waiting to make its slot is ended and replaced, and its live queries wait on. A rerun that takes no notice of its timeout for 10 s more, or for as long again where that is more (it catches `query_canceled`, or Postgres never checks for interrupts), ends the worker, and every client subscribes again; the next worker refuses that query. dblink is refused inside the server.
 
 ### Preloading
 

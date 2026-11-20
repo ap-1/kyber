@@ -7,6 +7,7 @@
 // other statement, the ones a test checks a live query's rows against among them, runs on the class.
 import { registerHooks } from "node:module";
 import { exact, type Identity, type LiveQuery, type Options, Postgres as Base, postgres, type Queryable } from "../src/index.ts";
+import { DECODED } from "../src/options.ts";
 
 export * from "../src/index.ts";
 export { default } from "../src/index.ts";
@@ -27,7 +28,8 @@ type Compat = ReturnType<typeof postgres>;
 
 /** The class's options as the factory takes them. */
 function compatOptions(o: Options): Parameters<typeof postgres>[1] {
-  const connection = { ...o.connection, ...(o.applicationName ? { application_name: o.applicationName } : {}) };
+  // What the class pins on every connection for its decoders, so that a session of the compatible `sql` is the session a test's statements on the class run in: a live query takes the session's.
+  const connection = { ...DECODED, ...o.connection, ...(o.applicationName ? { application_name: o.applicationName } : {}) };
   const out: Record<string, unknown> = { types: exact, onnotice: () => {}, connection };
   if (o.host !== undefined) out.host = o.host;
   if (o.port !== undefined) out.port = o.port;

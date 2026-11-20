@@ -19,6 +19,8 @@ export function encode(v: unknown): string | null {
     case "string":
       return v;
     case "number":
+      // String(-0) is "0", and a float8 keeps the sign.
+      return Object.is(v, -0) ? "-0" : String(v);
     case "bigint":
       return String(v);
     case "boolean":

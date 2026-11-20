@@ -121,8 +121,8 @@ describe("the Postgres client", { skip }, () => {
   test("parameters of every kind reach the server as its own text", async () => {
     const [row] = await sql.query<Record<string, unknown>>(`
       select $1::int4[] as arr, $2::jsonb as j, $3::bytea as b,
-             $4::int8 as big, $5::timestamptz as tz`, [[1, 2, null], { a: 1 }, new Uint8Array([1, 2]), 12n, new Date("2026-01-02T03:04:05.678Z")]);
-    assert.deepEqual(row, { arr: [1, 2, null], j: { a: 1 }, b: new Uint8Array([1, 2]), big: 12n, tz: "2026-01-02T03:04:05.678Z" });
+             $4::int8 as big, $5::timestamptz as tz, $6::float8 as z, $7::float8[] as zs`, [[1, 2, null], { a: 1 }, new Uint8Array([1, 2]), 12n, new Date("2026-01-02T03:04:05.678Z"), -0, [-0, 0]]);
+    assert.deepEqual(row, { arr: [1, 2, null], j: { a: 1 }, b: new Uint8Array([1, 2]), big: 12n, tz: "2026-01-02T03:04:05.678Z", z: -0, zs: [-0, 0] });
   });
 
   test("a server error rejects with its SQLSTATE, and the connection goes on", async () => {

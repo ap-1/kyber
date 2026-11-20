@@ -5,7 +5,7 @@
 #
 #   extension/test/hunt/hunt.sh <version> <work directory> <free port> [results directory]
 #
-# HUNT_SOAK_SECONDS (300), HUNT_LEAK_ROUNDS (12), HUNT_FUZZ_SEEDS (20) and HUNT_FUZZ_ROUNDS (10) set how long it runs. HUNT_NO_PRELOAD=1 runs it all on a
+# HUNT_SOAK_SECONDS (300), HUNT_LEAK_ROUNDS (12), HUNT_FUZZ_SEEDS (20), HUNT_FUZZ_ROUNDS (10) and HUNT_HISTORY_SEEDS (as many as HUNT_FUZZ_SEEDS) set how long it runs. HUNT_NO_PRELOAD=1 runs it all on a
 # server that does not preload kyber. HUNT_FUZZ_SEED (1) is the first seed of the fuzz part, to run a stretch of seeds again. HUNT_SETTINGS adds server
 # settings, as name=value separated by ;, set with ALTER SYSTEM before the server's restart. Exits nonzero on any finding.
 set -uo pipefail
@@ -71,14 +71,27 @@ if [ -z "${HUNT_ONLY:-}" ] || [[ driver =~ $HUNT_ONLY ]]; then
   if (cd "$root/kybersql" && KYBER_TEST_PG="$url" KYBER_TEST_PG_LOG="$log" KYBER_ORACLE=3 nub_ run test) > "$results/driver.log" 2>&1; then echo "  pass" | tee -a "$results/summary.txt"; else echo "  FAIL, see $results/driver.log" | tee -a "$results/summary.txt"; fail=1; fi
 fi
 corpus=(--bin "$bin" --port "$port" --log "$log" --source "$work/src/postgresql-$version" --libdir "$work/build-$version/src/test/regress" --contrib)
-check corpus nub_ "$here/corpus.ts" "${corpus[@]}" --out "$results/corpus"
-check corpus-untemp nub_ "$here/corpus.ts" "${corpus[@]}" --untemp --out "$results/corpus-untemp"
+check corpus nub_ "$here/corpus.ts" "${corpus[@]}" --compare --out "$results/corpus"
+check corpus-untemp nub_ "$here/corpus.ts" "${corpus[@]}" --untemp --compare --out "$results/corpus-untemp"
 check hostile nub_ "$here/hostile.ts" --bin "$bin" --port "$port" --log "$log" --out "$results/hostile.md" --big
 check delta nub_ "$here/delta.ts" --url "$url" --bin "$bin" --out "$results/delta.json"
 check soak env SOAK_PG="$url" SOAK_SECONDS="${HUNT_SOAK_SECONDS:-300}" KYBERSQL="$root/kybersql/src/index.ts" env -u NODE_COMPAT nub "$here/soak.ts"
 check leak env KYBERSQL="$root/kybersql/src/index.ts" LEAK_PG="$url" LEAK_LOG="$log" env -u NODE_COMPAT nub "$here/leak.ts" --rounds "${HUNT_LEAK_ROUNDS:-12}" --warmup 3 --sanitized --out "$results/leak.json"
 check fuzz nub_ "$here/fuzz.ts" --url "$url" --seed "${HUNT_FUZZ_SEED:-1}" --seeds "${HUNT_FUZZ_SEEDS:-20}" --rounds "${HUNT_FUZZ_ROUNDS:-10}" --ddl --log "$log" --out "$results/fuzz"
 check fuzz-chaos nub_ "$here/fuzz.ts" --url "$url" --seed 1000 --seeds "${HUNT_FUZZ_SEEDS:-20}" --rounds "${HUNT_FUZZ_ROUNDS:-10}" --chaos --log "$log" --out "$results/fuzz-chaos"
+# Every delivered state against the history of commits, from one writer, and against what a state must hold alone, from four: in each
+# mode, crash last, since it restarts the server. Each mode sets what it needs and resets it.
+history() { # oracle
+  local n=0 mode
+  for mode in plain streaming chaos prepared held overflow crash; do
+    nub_ "$here/history.ts" --url "$url" --oracle "$1" --mode "$mode" --seed 1 --seeds "${HUNT_HISTORY_SEEDS:-${HUNT_FUZZ_SEEDS:-20}}" --log "$log" --out "$results/history-$1-$mode" || { echo "history failed: $1, $mode"; n=$((n + 1)); }
+    for _ in $(seq 1 120); do "$bin/pg_isready" -q -h /tmp -p "$port" -U postgres && break; sleep 1; done
+  done
+  echo "history $1: $n of 7 modes failed"
+  [ "$n" = 0 ]
+}
+check history-serial history serial
+check history-invariants history invariants
 
 # Every transaction streamed as it is written, its changes reaching the plugin before its commit does.
 if [ "${version%%.*}" -ge 16 ] 2> /dev/null || [ "${version:0:2}" = 19 ]; then

@@ -1094,8 +1094,10 @@ class Server {
     faults.channel?.(this.channel);
     void this.#nudgePrimary();
     try {
-      // The worker runs under a session's settings: this client's, and its zone, as the server reports it, so that their text is what a query here returns; an identity's, from db.as(), over them.
-      const settings = Object.entries({ TimeZone: this.#link.sql.parameters.TimeZone ?? "UTC", ...this.#link.session?.(), ...sub.options.as?.settings }).flat();
+      // The worker runs under a session's settings: this client's, and its zone and DateStyle, as the server reports them, so that their text is what a query here returns; an identity's, from db.as(), over them.
+      // DateStyle whole, its order with it: a connection's own `ISO` keeps the order the server's file gives, since a startup parameter outranks the role's and the database's, where the worker applies those first and then `ISO` keeps theirs, reading '01/02/2026' as another day.
+      const reported = this.#link.sql.parameters;
+      const settings = Object.entries({ TimeZone: reported.TimeZone ?? "UTC", ...this.#link.session?.(), ...(reported.DateStyle ? { DateStyle: reported.DateStyle } : {}), ...sub.options.as?.settings }).flat();
       // The role by its exact name, as set_config('role', …) takes it for a query: left to regrole's own reading, Admin is the role admin, 16384 the role of that number and "-" no role at all. And `none` is no role, the client's own, as SET ROLE reads it.
       const role = sub.options.as?.role;
       const r = await execute(this.#link.sql, "select id::text, epoch::text from kyber.subscribe($1, $2, $3::text[], $4::text[], quote_ident($5)::regrole)", [

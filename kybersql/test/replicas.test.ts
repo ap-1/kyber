@@ -1,4 +1,4 @@
-// Read replicas with read-your-writes (`replicas`), on clusters this file makes and deletes: a primary and two streaming standbys. Runs with KYBER_TEST_BIN, a Postgres install's bin directory, and KYBER_TEST_PORT, the first of five free ports: the last two are another primary and its standby. From Postgres 19 a replica waits for a position with WAIT FOR LSN; before it, it polls for it.
+// Read replicas with read-your-writes (`replicas`), on clusters this file makes and deletes: a primary and two streaming standbys. Runs with KYBER_TEST_BIN, a Postgres install's bin directory, and KYBER_TEST_PORT, the first of six free ports: the last three are another primary, its standby and a standby of that standby. From Postgres 19 a replica waits for a position with WAIT FOR LSN; before it, it polls for it.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { once } from "node:events";
@@ -37,7 +37,7 @@ const until = async (what: string, ok: () => boolean | Promise<boolean>, ms = 30
 
 describe("what a statement's text sends to a replica", () => {
   test("a statement that only reads, and nothing that may write, lock or leave something on the session", () => {
-    for (const text of ["select 1", "  -- a comment\n/* another */ SELECT * from t", "with x as (select 1) select * from x", "values (1)", "table t", "select 'nextval(1)', 'for update', 'pg_sleep(1)' from t", "select * from t where note = $1 -- for update", "select $$pg_notify$$, $tag$'$tag$ from t", "select E'\\'' as a, 1 as b -- '", "select last_value(v) over () from t", "select else'x' from t"])
+    for (const text of ["select 1", "  -- a comment\n/* another */ SELECT * from t", "with x as (select 1) select * from x", "values (1)", "table t", "select 'nextval(1)', 'for update', 'pg_sleep(1)' from t", "select * from t where note = $1 -- for update", "select $$pg_notify$$, $tag$'$tag$ from t", "select E'\\'' as a, 1 as b -- '", "select last_value(v) over () from t", "select else'x' from t", "select * from t -- for update\r", "select 1;"])
       assert.equal(readOnly(text), true, text);
     for (const text of [
       "insert into t values (1)",
@@ -73,6 +73,15 @@ describe("what a statement's text sends to a replica", () => {
       "select E'\\'' as a, pg_try_advisory_lock(98) as got -- '",
       'select "pg_try_advisory_lock"(97)',
       'select "set_config"(\'a.b\', \'c\', false)',
+      // A carriage return ends a line comment, as a line feed does.
+      "select 1 --c\r, set_config('statement_timeout', '1', false)",
+      "-- c\rdelete from t",
+      // Several statements, which the simple protocol runs.
+      "select 1; set statement_timeout = 1",
+      "select 1; select pg_sleep(0)",
+      // What says which kind of server a session is on.
+      "select current_setting('in_hot_standby')",
+      "select current_setting('transaction_read_only') as ro",
     ])
       assert.equal(readOnly(text), false, text);
   });
@@ -653,6 +662,55 @@ describe("a primary and two read replicas", { skip }, () => {
       await b.query("select pg_reload_conf()");
     }
     await replayed();
+  });
+
+  test("a replica following a standby promoted while the primary still runs is never read on", { timeout: 120_000 }, async () => {
+    // The other primary, its standby, and a standby of that standby, which follows it onto its new timeline once it is promoted.
+    const otherDir = join(root, "fork");
+    const forkDir = join(root, "fork-promoted");
+    const cascadeDir = join(root, "fork-cascade");
+    const cascadePort = base + 5;
+    run("initdb", "-D", otherDir, "-U", "postgres", "--auth=trust", "-E", "UTF8", "--locale=C");
+    conf(otherDir, "wal_level = replica", "max_wal_senders = 4", "listen_addresses = '127.0.0.1'", "wal_receiver_status_interval = 1s");
+    start(otherDir, otherPort);
+    const started = [otherDir];
+    try {
+      const other = client(urlOf(otherPort), { max: 2 });
+      await other.query("create table forked (id int primary key, v int not null)");
+      await other.query("insert into forked values (1, 0)");
+      run("pg_basebackup", "-h", "127.0.0.1", "-p", String(otherPort), "-U", "postgres", "-D", forkDir, "-R");
+      conf(forkDir, "hot_standby = on");
+      start(forkDir, otherStandbyPort);
+      started.push(forkDir);
+      run("pg_basebackup", "-h", "127.0.0.1", "-p", String(otherStandbyPort), "-U", "postgres", "-D", cascadeDir, "-R");
+      conf(cascadeDir, "hot_standby = on");
+      start(cascadeDir, cascadePort);
+      started.push(cascadeDir);
+      const cascade = client(urlOf(cascadePort), { max: 1 });
+      const [{ lsn }] = (await other.query<{ lsn: string }>("select pg_current_wal_insert_lsn()::text as lsn")) as [{ lsn: string }];
+      await until("the cascade replays", async () => (await cascade.query("select 1 where pg_last_wal_replay_lsn() >= $1::pg_lsn", [lsn])).length > 0);
+      // The standby is promoted with its old primary still up, and writes far past that primary's position, which the cascade replays on the new timeline.
+      run("pg_ctl", "-D", forkDir, "-w", "promote");
+      const promoted = client(urlOf(otherStandbyPort), { max: 1 });
+      for (let i = 0; i < 3; i++) {
+        await promoted.query("select pg_switch_wal()");
+        await promoted.query(`create table forked_${i} as select generate_series(1, 1000) g`);
+      }
+      const [{ ahead }] = (await promoted.query<{ ahead: string }>("select pg_current_wal_insert_lsn()::text as ahead")) as [{ ahead: string }];
+      await until("the cascade follows the new timeline past the old primary", async () => (await cascade.query("select 1 from pg_stat_wal_receiver where received_tli = 2 and pg_last_wal_replay_lsn() >= $1::pg_lsn", [ahead])).length > 0, 60_000);
+      const forked = client(urlOf(otherPort), { max: 2, replicas: [urlOf(cascadePort)] });
+      for (let i = 1; i <= 8; i++) {
+        await forked.query("update forked set v = $1 where id = 1", [i]);
+        const [row] = (await forked.query<{ port: number; v: number }>("select inet_server_port() as port, v from forked where id = 1")) as [{ port: number; v: number }];
+        assert.deepEqual(row, { port: otherPort, v: i });
+      }
+    } finally {
+      for (const d of started.reverse()) {
+        try {
+          stop(d, "immediate");
+        } catch {}
+      }
+    }
   });
 
   test("a client without replicas runs everything on its own server, as before", async () => {

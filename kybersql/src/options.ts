@@ -83,15 +83,20 @@ export interface Options {
 
 const SSL_MODES = new Set(["disable", "allow", "prefer", "require", "verify-ca", "verify-full"]);
 
+/**
+ * What the decoders read (values.ts), pinned on every connection of the class and for each live query: a date's text in ISO, and a float's with every digit it holds. IntervalStyle is not pinned, since it also decides how an interval the app writes is read: under another style an interval reads as its text.
+ */
+export const DECODED: Readonly<Record<string, string>> = { DateStyle: "ISO", extra_float_digits: "1" };
+
 /** Startup parameters that are not a session's settings, or that the worker takes care of itself: a role a subscription already runs as, the server's own encoding. */
 const NOT_SETTINGS = new Set(["application_name", "client_encoding", "database", "options", "replication", "role", "session_authorization", "user"]);
 /** Kyber's own settings are read where a subscription is made, on the client's connection, and limit the worker, not a run. */
 const notSetting = (name: string) => NOT_SETTINGS.has(name.toLowerCase()) || name.toLowerCase().startsWith("kyber.");
 
 /**
- * The settings startup parameters give a session, for a live query, which runs under the worker's: what `options` sets, as `-c name=value` or `--name=value` with a backslash before a space, then the other parameters, which a server applies after it. A word that is no switch is passed over: it is for something in front of the server. A switch that sets something else cannot be sent, and is refused rather than dropped. DateStyle is pinned for the decoders, as on each connection.
+ * The settings startup parameters give a session, for a live query, which runs under the worker's: what `options` sets, as `-c name=value` or `--name=value` with a backslash before a space, then the other parameters, which a server applies after it. A word that is no switch is passed over: it is for something in front of the server. A switch that sets something else cannot be sent, and is refused rather than dropped. What a client pins on each connection goes between the two, as a startup parameter does: the class's `DECODED`.
  */
-export function sessionSettings(params: Record<string, string> | undefined): Record<string, string> {
+export function sessionSettings(params: Record<string, string> | undefined, pinned: Readonly<Record<string, string>> = DECODED): Record<string, string> {
   const out: Record<string, string> = {};
   const words: string[] = [];
   let word: string | undefined;
@@ -117,7 +122,7 @@ export function sessionSettings(params: Record<string, string> | undefined): Rec
     const name = w.slice(2, eq).replaceAll("-", "_");
     if (!notSetting(name)) out[name] = w.slice(eq + 1);
   }
-  out.DateStyle = "ISO";
+  Object.assign(out, pinned);
   for (const [k, v] of Object.entries(params ?? {})) if (!notSetting(k)) out[k] = v;
   return out;
 }
