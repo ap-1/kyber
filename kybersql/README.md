@@ -183,11 +183,12 @@ pg_last_wal_replay_lsn(), pg_is_in_recovery()
 
 A `db.query()` or `db.as(…).query()` goes to the replicas in turn when its statement starts with `SELECT`, `WITH`, `VALUES` or `TABLE`. Everything else runs on the primary:
 
-- transactions, writes, and `SHOW`;
+- transactions, writes, `SHOW`, and a text of several statements, which `sql.unsafe` sends whole;
 - a read that names anything `pg_`, the server's own functions and views: advisory locks, `pg_notify`, `pg_is_in_recovery()`, `pg_stat_activity` and the like act on or describe the server they run on;
-- a read that locks rows, uses a sequence or reads its `last_value`, calls `set_config`, `setseed` or dblink, or creates a table with `SELECT INTO`.
+- a read that locks rows, uses a sequence or reads its `last_value`, calls `set_config`, `setseed` or dblink, or creates a table with `SELECT INTO`;
+- a read that names `in_hot_standby`, `transaction_read_only` or `default_transaction_read_only`, which differ on a standby.
 
-This is decided by the text outside comments, string literals and dollar quotes. A function the statement calls can still do one of these things inside it, on the replica, where it acts on the replica's session and server.
+This is decided by the text outside comments, string literals and dollar quotes. A function the statement calls can still do one of these things inside it, on the replica, where it acts on the replica's session and server. The text cannot tell a sequence from a table either, so `SELECT * FROM s` on a sequence reads the replica's copy, up to 32 values ahead of the primary's.
 
 The read runs again on the primary when the replica:
 
@@ -203,6 +204,8 @@ In each of those cases the replica keeps getting reads. In these it is skipped f
 - it is shutting down or starting;
 - it cannot be reached, or its checks have not answered within a second;
 - its role may not run one of the checks.
+
+A replica's timeline is read from its last restartpoint, and from its WAL receiver when the replica URL's role has `pg_read_all_stats`. Without that role, a replica that follows a standby promoted while the old primary still takes writes can be read on until its next restartpoint, and shows that standby's history.
 
 A replica that is not proven a standby of the primary is never read on, and a warning names it: a standby of another cluster, or a server whose system identifier the role may not read, on the primary or the replica. Any other error is the statement's own, and is returned as it is.
 

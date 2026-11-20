@@ -13,7 +13,7 @@
 // A replica is read on only while it is proven a standby of this primary (the same system identifier, which its role must be able to read), in
 // recovery, on the primary's timeline: each URL must reach one such server per connection, not a
 // pooler that hands one connection's transactions to several.
-import { bare, execute, leadingWord, type Link, type PgHandle, writes } from "./client.ts";
+import { bare, execute, leadingWord, type Link, type PgHandle, statementsIn, writes } from "./client.ts";
 import { ConnectionError } from "./errors.ts";
 
 /** How long a replica may take to replay the primary's position before the read runs on the primary instead, in whole milliseconds: at least 1, since `WAIT`'s TIMEOUT rounds half a millisecond or less to 0, which waits for ever. */
@@ -40,17 +40,24 @@ const READS = new Set(["select", "with", "values", "table"]);
  * - a sequence used, or its `last_value` read, which a standby shows up to 32 ahead;
  * - dblink, which acts on another server;
  * - rows locked, or a table created (SELECT INTO).
+ *
+ * A setting that says which kind of server a session is on (`in_hot_standby`, a transaction's read
+ * only state) is named in a literal, which `bare` takes out, so the text itself is searched for it.
  */
 const BEYOND_READING = /\bpg_\w|\bset_config\b|\bsetseed\b|\bnextval\b|\bsetval\b|\bcurrval\b|\blastval\b|\blast_value\b(?!\s*\()|\bdblink|\binto\b|\bfor\s+(?:update|share|no\s+key\s+update|key\s+share)\b/i;
+const SERVER_KIND = /\b(?:in_hot_standby|transaction_read_only|default_transaction_read_only)\b/i;
 
 /**
- * Whether a statement's text says it only reads: it starts with SELECT, WITH, VALUES or TABLE, and
- * nothing in it outside comments and string literals may write, leave something on the session, or
- * act on or describe the server. Errs toward the primary.
+ * Whether a statement's text says it only reads: it is one statement, it starts with SELECT, WITH,
+ * VALUES or TABLE, and nothing in it outside comments and string literals may write, leave something
+ * on the session, or act on or describe the server. Errs toward the primary. A text of several
+ * statements, which the simple protocol runs (`sql.unsafe`), goes to the primary whatever the first
+ * one is.
  */
 export function readOnly(text: string): boolean {
   if (!READS.has(leadingWord(text))) return false;
-  if (writes(text)) return false;
+  if (writes(text) || SERVER_KIND.test(text)) return false;
+  if (statementsIn(text).length > 1) return false;
   return !BEYOND_READING.test(bare(text));
 }
 
@@ -338,8 +345,12 @@ function within<T>(p: Promise<T>, ms = ANSWER_MS): Promise<T | undefined> {
  */
 export function checkReplica(replicas: Replicas, r: Replica, h: PgHandle, position: Position): { readonly verdict: Promise<Verdict> } {
   const lsn = formatLsn(position.lsn);
-  // The timeline of a replica's last restartpoint, which PUBLIC may read unless it is revoked: after a switch it may still be the old one for a while, which only sends reads to the primary.
-  const timeline = execute(h, `select timeline_id = ${position.timeline} from pg_control_checkpoint()`, []).then((x) => x.rows[0]?.[0] === "t");
+  // The timeline of a replica's last restartpoint, which PUBLIC may read unless it is revoked, and the one its WAL receiver is on, which only a role with pg_read_all_stats may (null for any other, and with no receiver).
+  // After a switch, the restartpoint's may still be the old one for a while, which only sends reads to the primary. Where the replica follows the new timeline of a standby promoted while this primary
+  // still runs, the receiver's is the new one: without it, such a replica passes, replaying past this primary's position on another history.
+  const timeline = execute(h, `select timeline_id = ${position.timeline} and coalesce((select received_tli from pg_stat_wal_receiver), ${position.timeline}) = ${position.timeline} from pg_control_checkpoint()`, []).then(
+    (x) => x.rows[0]?.[0] === "t",
+  );
   let reached: Promise<boolean>;
   if (r.version! >= WAITS_FROM) {
     reached = execute(h, `WAIT FOR LSN '${lsn}' WITH (TIMEOUT '${WAIT_MS}ms', NO_THROW)`, []).then((w) => {

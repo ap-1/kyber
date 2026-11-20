@@ -391,7 +391,7 @@ export function statementsIn(text: string): string[] {
   while (i < text.length) {
     const c = text.charCodeAt(i);
     if (c === 45 && text.charCodeAt(i + 1) === 45) {
-      const end = text.indexOf("\n", i);
+      const end = lineEnd(text, i);
       i = end < 0 ? text.length : end;
     } else if (c === 47 && text.charCodeAt(i + 1) === 42) i = pastComment(text, i);
     else if (c === 39) i = pastQuote(text, i, "'", escapeString(text, i));
@@ -449,7 +449,7 @@ export function writes(text: string): boolean {
     if (c === 39) i = pastQuote(text, i, "'", escapeString(text, i));
     else if (c === 34) i = pastQuote(text, i, '"', false);
     else if (c === 45 && text.charCodeAt(i + 1) === 45) {
-      i = text.indexOf("\n", i);
+      i = lineEnd(text, i);
       if (i < 0) return false;
     } else if (c === 47 && text.charCodeAt(i + 1) === 42) i = pastComment(text, i);
     else if (c === 36) i = pastDollar(text, i);
@@ -468,6 +468,15 @@ export function writes(text: string): boolean {
 }
 
 const isWordChar = (c: number) => ((c | 32) >= 97 && (c | 32) <= 122) || (c >= 48 && c <= 57) || c === 95 || c === 36 || c > 127;
+
+/** Where the line comment at `i` ends, -1 where nothing ends it: at a line feed or a carriage return, either of which ends one for the server. */
+function lineEnd(text: string, i: number): number {
+  for (; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    if (c === 10 || c === 13) return i;
+  }
+  return -1;
+}
 
 /** Past a literal or identifier quoted with `q`, which a doubled quote continues, and in an E'' string a backslash too. */
 function pastQuote(text: string, i: number, q: string, escapes: boolean): number {
@@ -501,7 +510,7 @@ export function leadingWord(text: string): string {
     const c = text.charCodeAt(i);
     if (c === 32 || (c >= 9 && c <= 13) || c === 59) i++;
     else if (c === 45 && text.charCodeAt(i + 1) === 45) {
-      i = text.indexOf("\n", i);
+      i = lineEnd(text, i);
       if (i < 0) return "";
     } else if (c === 47 && text.charCodeAt(i + 1) === 42) i = pastComment(text, i);
     else break;
@@ -543,7 +552,7 @@ export function bare(text: string): string {
   while (i < text.length) {
     const c = text.charCodeAt(i);
     if (c === 45 && text.charCodeAt(i + 1) === 45) {
-      const end = text.indexOf("\n", i);
+      const end = lineEnd(text, i);
       i = end < 0 ? text.length : end;
       out += " ";
     } else if (c === 47 && text.charCodeAt(i + 1) === 42) {
@@ -578,7 +587,7 @@ export function castParameters(text: string, types: readonly (string | undefined
   while (i < text.length) {
     const c = text.charCodeAt(i);
     if (c === 45 && text.charCodeAt(i + 1) === 45) {
-      const end = text.indexOf("\n", i);
+      const end = lineEnd(text, i);
       i = end < 0 ? text.length : end;
     } else if (c === 47 && text.charCodeAt(i + 1) === 42) i = pastComment(text, i);
     else if (c === 39) i = pastQuote(text, i, "'", escapeString(text, i));
