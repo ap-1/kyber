@@ -25,7 +25,9 @@
 // `held` holds commits back with a synchronous standby that never answers, and lets each go with a cancel in another
 // order, so that commits become visible out of WAL order; `overflow` writes in more than 64 subtransactions of a
 // transaction held open across other commits; `crash` kills the worker with SIGKILL, which restarts the server, so run
-// it on a server of its own on this machine. Each mode sets what it needs with ALTER SYSTEM and resets it at the end.
+// it on a server of its own on this machine. A commit made with synchronous_commit off that a crash took back leaves
+// the serial history, and the state recovery left is its next state; a live query that named that commit fails. Each
+// mode sets what it needs with ALTER SYSTEM and resets it at the end.
 // A failure is written to --out with its seed, mode, statement and every transaction before it; the same --seed
 // replays the same writes (timing aside, in the concurrent oracle and the modes that kill).
 import { createHash } from "node:crypto";
@@ -160,7 +162,7 @@ class Tally {
 }
 
 let totalFailures = 0;
-const totals = { seeds: 0, commits: 0, rollbacks: 0, states: 0, compared: 0, deltas: 0, families: 0, reruns: 0, kills: 0, cancels: 0, crashes: 0, prepared: 0, held: 0, overflowed: 0, lateSync: 0, ended: 0, unnamed: 0, spared: 0 };
+const totals = { seeds: 0, commits: 0, rollbacks: 0, states: 0, compared: 0, deltas: 0, families: 0, reruns: 0, kills: 0, cancels: 0, crashes: 0, prepared: 0, held: 0, overflowed: 0, lateSync: 0, ended: 0, unnamed: 0, spared: 0, undone: 0 };
 
 // Before Postgres 17, ALTER SYSTEM takes a custom setting only in a session that has loaded its library, which without the
 // preload none has: these run on one connection that loads kyber first. A cleanup goes on past a statement that fails.
@@ -183,12 +185,21 @@ const runSeed = async (seed: number): Promise<number> => {
   const r = prng(seed * 7919 + (oracle === "serial" ? 1 : 2));
   const p = `hs${seed}`;
   const admin = new Postgres(url, { max: 4 });
-  const version = Number(((await admin.query<{ v: string }>("select current_setting('server_version_num') as v")) as [{ v: string }])[0].v);
+  // A crash the last seed set off in its final moments can still be recovering.
+  let version = 0;
+  for (let i = 0; !version; i++) {
+    try {
+      version = Number(((await admin.query<{ v: string }>("select current_setting('server_version_num') as v")) as [{ v: string }])[0].v);
+    } catch (e) {
+      if (i > 480 || !lost(e as Error)) throw e;
+      await sleep(250);
+    }
+  }
   const client = new Postgres(url, { max: 10 });
   const pg = postgresjs(url, { max: Number(args.writers) + 8, onnotice: () => {}, idle_timeout: 5, connect_timeout: 30 });
   const failures: unknown[] = [];
   const log: { n: number; k?: number; txid?: string; outcome: string; statements: string[] }[] = [];
-  const stats = { commits: 0, rollbacks: 0, states: 0, compared: 0, kills: 0, cancels: 0, crashes: 0, prepared: 0, held: 0, overflowed: 0, lateSync: 0, ended: 0, unnamed: 0, spared: 0, errors: 0 };
+  const stats = { commits: 0, rollbacks: 0, states: 0, compared: 0, kills: 0, cancels: 0, crashes: 0, prepared: 0, held: 0, overflowed: 0, lateSync: 0, ended: 0, unnamed: 0, spared: 0, undone: 0, errors: 0 };
   const tally = new Tally();
   const logStart = args.log ? statSync(args.log).size : 0;
   const startedAt = Date.now();
@@ -225,7 +236,10 @@ const runSeed = async (seed: number): Promise<number> => {
       try {
         await admin.query("select 1");
         await pg`select 1`;
-        if (mode === "crash") await forgetReissued();
+        if (mode === "crash") {
+          await forgetReissued();
+          await forgetLost();
+        }
         return;
       } catch {
         await sleep(250);
@@ -324,6 +338,38 @@ const runSeed = async (seed: number): Promise<number> => {
     entry.txid = txid;
     entry.outcome = "committed";
     if (txid) commitIndex.set(txid, k);
+    if (oracle === "serial") await record(k);
+  };
+  /**
+   * Commits made with synchronous_commit off, acknowledged before their WAL was flushed, which a crash takes back. Once the server is
+   * up, a commit of its own flushes every record before it, and one whose row the log then lacks was lost: its xid may be handed out
+   * again, and the database as recovery left it is a state of its own, after every commit before. A live query that named a lost
+   * commit showed a state that never lasted.
+   */
+  const unflushed: { txid: string; id: number; entry: (typeof log)[number] }[] = [];
+  const forgetLost = async () => {
+    if (!unflushed.length) return;
+    const these = unflushed.splice(0);
+    let kept: Set<number>;
+    try {
+      await pg.begin((sql) => sql`select pg_current_xact_id()`);
+      kept = new Set((await pg.unsafe(`select n from ${p}_log where n in (${these.map((u) => u.id).join(", ")})`)).map((row) => Number(row.n)));
+    } catch (e) {
+      // A crash in the middle: the next time the server is up, they are looked for again.
+      unflushed.unshift(...these);
+      if (!lost(e as Error)) throw e;
+      return;
+    }
+    const gone = these.filter((u) => !kept.has(u.id));
+    if (!gone.length) return;
+    for (const u of gone) {
+      commitIndex.delete(u.txid);
+      reissuable.add(u.txid);
+      u.entry.outcome = "lost in a crash";
+      stats.undone++;
+      for (const t of lives) if (t.named.has(u.txid)) fail("a batch named a commit a crash took back", t, { txid: u.txid, commit: u.entry.k });
+    }
+    k++;
     if (oracle === "serial") await record(k);
   };
   if (oracle === "serial") {
@@ -476,8 +522,12 @@ const runSeed = async (seed: number): Promise<number> => {
       const ids: string[] = [];
       try {
         await run("begin");
+        let unsynced = false;
         if (kind === "held") await run("set local synchronous_commit = on");
-        else if (r.chance(0.15)) await run("set local synchronous_commit = off");
+        else if (r.chance(0.15)) {
+          await run("set local synchronous_commit = off");
+          unsynced = true;
+        }
         txid = ((await c.unsafe("select pg_current_xact_id()::text as x")) as unknown as { x: string }[])[0]!.x;
         await c.unsafe(`insert into ${p}_log values (${id})`);
         const alone = kind !== "plain";
@@ -500,6 +550,7 @@ const runSeed = async (seed: number): Promise<number> => {
           } else {
             await run("commit");
             await committed(txid, entry);
+            if (unsynced && mode === "crash") unflushed.push({ txid, id, entry });
           }
           c.release();
           return;
