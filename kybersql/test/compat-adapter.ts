@@ -27,7 +27,8 @@ type Compat = ReturnType<typeof postgres>;
 
 /** The class's options as the factory takes them. */
 function compatOptions(o: Options): Parameters<typeof postgres>[1] {
-  const connection = { ...o.connection, ...(o.applicationName ? { application_name: o.applicationName } : {}) };
+  // The class's DateStyle, which it pins on every connection, so that a session of the compatible `sql` is the session a test's statements on the class run in: a live query takes the session's.
+  const connection = { DateStyle: "ISO", ...o.connection, ...(o.applicationName ? { application_name: o.applicationName } : {}) };
   const out: Record<string, unknown> = { types: exact, onnotice: () => {}, connection };
   if (o.host !== undefined) out.host = o.host;
   if (o.port !== undefined) out.port = o.port;

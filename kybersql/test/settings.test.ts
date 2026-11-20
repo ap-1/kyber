@@ -254,7 +254,8 @@ describe("a live query's settings", { skip }, () => {
     await live.close();
   });
 
-  const whole = "select id, d, d::text as dt, ts::text as tst, iv, iv::text as ivt, f, f::text as ft, y::text as yt, m from settings_values order by id";
+  // A date's text read back too, which DateStyle's order decides: '03/04/2026' is a day in March under MDY and one in April under DMY.
+  const whole = "select id, d, d::text as dt, '03/04/2026'::date::text as parsed, ts::text as tst, iv, iv::text as ivt, f, f::text as ft, y::text as yt, m from settings_values order by id";
   const values = async () => {
     await sql.query("create table if not exists settings_values (id int primary key, d date, ts timestamptz, iv interval, f float8, y bytea, m money)");
     await sql.query("insert into settings_values values (1, '2026-02-03', '2026-02-03 04:05:06+00', '1 day 2 hours', 1.23456789012, '\\x00ff', 1.5) on conflict do nothing");
@@ -313,6 +314,19 @@ describe("a live query's settings", { skip }, () => {
       await session(R, (c) => same(c, whole));
     } finally {
       await sql.query(`alter role ${R} reset all`);
+    }
+  });
+
+  test("a role's and a database's DateStyle order under a client's own DateStyle, which a login ranks above them", async () => {
+    await values();
+    await sql.query(`grant select on settings_values to ${R}`);
+    for (const level of [`role ${R}`, `database ${name}`]) {
+      await sql.query(`alter ${level} set DateStyle = 'ISO, DMY'`);
+      try {
+        await session(R, (c) => same(c, whole));
+      } finally {
+        await sql.query(`alter ${level} reset DateStyle`);
+      }
     }
   });
 

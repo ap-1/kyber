@@ -364,6 +364,27 @@ describe("the postgres.js-compatible sql", { skip }, () => {
       assert.deepEqual(live.initialData, [{ n: "text:1.50", i: 2 }]);
     });
 
+    test("a database's DateStyle reaches its live rows as it reaches its awaited ones, style and order", async () => {
+      await sql`drop table if exists compat_dates`;
+      await sql`create table compat_dates (id int primary key, written text, d date)`;
+      await sql`insert into compat_dates values (1, '01/02/2026', '2026-03-04')`;
+      for (const style of ["SQL, DMY", "ISO, DMY"]) {
+        await sql.unsafe(`alter database kyber_test_compat set DateStyle = '${style}'`);
+        // A client of its own, whose sessions start under the database's setting.
+        const c = postgres(db, { max: 2, onnotice: () => {} });
+        try {
+          const query = () => c`select id, written::date::text as parsed, d::text as printed, current_setting('DateStyle') as style from compat_dates order by id`;
+          const awaited = await query();
+          assert.equal(awaited[0]!.style, style);
+          await using live = await query().watch();
+          assert.deepEqual(live.initialData, [...awaited]);
+        } finally {
+          await c.end();
+          await sql`alter database kyber_test_compat reset DateStyle`;
+        }
+      }
+    });
+
     test("kybersql:live hears each first result and each delivery", async () => {
       const heard: LiveTrace[] = [];
       const listen = (m: unknown) => heard.push(m as LiveTrace);
