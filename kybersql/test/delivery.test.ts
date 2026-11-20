@@ -310,7 +310,6 @@ describe("delivery in shared memory", { skip }, () => {
           if (!state.inside && !state.past) throw again;
           await sleep(300);
           const started = Date.now();
-          // A body it has to send, as a rerun an autovacuum's ANALYZE causes, answers before the position does.
           let from = after;
           let processed = "0/0";
           let past = false;
@@ -331,6 +330,34 @@ describe("delivery in shared memory", { skip }, () => {
     }
     assert.ok(waited !== undefined, "the WAL writer never flushed part of the record before a commit flushed all of it");
     assert.ok(waited < 5000, `answered in ${waited} ms`);
+  });
+
+  test("a client waiting for a position, while commits reach its own query without a pause, is answered once the worker gets there", { timeout: 120_000 }, async () => {
+    const channel = "7700000011";
+    const { epoch } = await subscribe(channel, "select id, body from things where id = 11");
+    let from = (await first(channel, epoch)).at(-1)!.seq;
+    let stop = false;
+    let n = 0;
+    const writing = (async () => {
+      while (!stop) await sql.query("update things set body = $1 where id = 11", [`w${++n}`]);
+    })();
+    try {
+      // Each pass writes a body to the channel: answered at the first one, the call would come back before the pass that takes in its ask, every time.
+      for (let i = 0; i < 20; i++) {
+        const [{ pos }] = (await sql.query<{ pos: string }>("select kyber.position()::text as pos")) as [{ pos: string }];
+        const rows = await sql.query<{ seq: string; sub: string; body: string }>("select seq::text, sub::text, body from kyber.next($1, $2, 30000, $3, $4::pg_lsn)", [channel, from, String(epoch), pos]);
+        const last = rows.at(-1)!;
+        assert.equal(last.sub, "-1");
+        const { processed } = JSON.parse(last.body) as { processed: string };
+        const [{ past }] = (await sql.query<{ past: boolean }>("select $1::pg_lsn >= $2::pg_lsn as past", [processed, pos])) as [{ past: boolean }];
+        assert.ok(past, `call ${i + 1}, ${rows.length - 1} bodies: ${processed} for ${pos}`);
+        from = rows.at(-2)?.seq ?? from;
+      }
+    } finally {
+      stop = true;
+      await writing;
+    }
+    assert.ok(n > 20, `the writer wrote ${n} times`);
   });
 
   test("a subscription follows its transaction: rolled back it never was, and its first result shows what the commit wrote", async () => {
