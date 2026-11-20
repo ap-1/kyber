@@ -150,9 +150,12 @@ typedef struct DSub
 	bool		hit_delta;		/* the worker holds every change of hit_xid that reached it */
 	List	   *watchers;		/* its entries in the index by relation */
 	bool		indexed_all;	/* in the list of read sets that watch everything */
+	bool		calls_bodies;	/* its run called a function whose body no plan shows: a table's shape changing reaches it (changes_a_type) */
+	bool		indexed_bodies;	/* in the list of those */
 	bool		has_text;		/* text says what it was parsed from, and nothing has changed it since */
 	KyberRowHash text;			/* its read set past the snapshot, keyed as a result's rows are */
 	dlist_node	all_node;
+	dlist_node	bodies_node;
 } DSub;
 
 typedef struct SubEntry
@@ -278,6 +281,14 @@ typedef struct OpenHits
 	int64	   *ids;
 } OpenHits;
 
+/* What a transaction's catalog rows change of the types that were there before it (changes_a_type), the greater taking in the lesser. */
+typedef enum TypeChange
+{
+	NO_TYPE_CHANGE,
+	ROW_TYPE_CHANGE,			/* a table's row type: it reaches the queries whose runs called a function with a body of its own */
+	TYPE_CHANGE					/* any other type: it reaches every query */
+} TypeChange;
+
 /* How many types, and how many relations, a streamed transaction is remembered to have made itself (OpenTxn.made_types). Past it, one it made and then changes counts as one that was there before, which costs a rerun. */
 #define MADE_TYPES 256
 
@@ -291,7 +302,7 @@ typedef struct OpenTxn
 	uint32		invalidations_read;	/* how many of its logged messages a block has read */
 	XLogRecPtr	rows_read;		/* where in the WAL the last catalog row a block has read was written */
 	bool		unsettled;		/* it had its snapshot before the slot's consistent point */
-	bool		types_changed;	/* a block of it changed a type (changes_a_type) */
+	TypeChange	types_changed;	/* the most a block of it changed of a type (changes_a_type) */
 	int			nmade_types;	/* the types it made itself, as its blocks found them: a later block's catalog shows them */
 	Oid			made_types[MADE_TYPES];
 	int			nmade_rels;		/* and the relations, a composite type's among them */
@@ -313,6 +324,7 @@ typedef struct State
 	ReorderBufferTXN *txn;		/* the transaction being replayed */
 	StringInfo	new_key;		/* a change's new row's key, for a read set on the delta path */
 	dlist_head	all;			/* read sets that watch everything */
+	dlist_head	bodies;			/* read sets whose runs called a function with a body of its own (DSub.calls_bodies) */
 	TransactionId xid;
 	uint64		full;			/* the same in 64 bits, which hit_xid compares */
 	List	   *hits;			/* the subscriptions the current transaction reached */
@@ -338,7 +350,7 @@ typedef struct State
 	TransactionId settled_xmin;
 	XLogRecPtr	settled_lsn;
 	bool		unsettled;		/* the transaction being replayed had its snapshot before settled_lsn */
-	bool		types_changed;	/* the transaction being replayed, or this block of it, changed a type (changes_a_type) */
+	TypeChange	types_changed;	/* what the transaction being replayed, or this block of it, changed of a type (changes_a_type) */
 } State;
 
 
@@ -698,6 +710,11 @@ index_sub(State *st, DSub *sub)
 		dlist_push_tail(&st->all, &sub->all_node);
 		sub->indexed_all = true;
 	}
+	if (sub->calls_bodies)
+	{
+		dlist_push_tail(&st->bodies, &sub->bodies_node);
+		sub->indexed_bodies = true;
+	}
 	foreach(lc, sub->rels)
 		add_watcher(st, sub, ((DRel *) lfirst(lc))->relid, lfirst(lc));
 	foreach(lc, sub->depends)
@@ -712,6 +729,9 @@ unindex_sub(State *st, DSub *sub)
 	if (sub->indexed_all)
 		dlist_delete(&sub->all_node);
 	sub->indexed_all = false;
+	if (sub->indexed_bodies)
+		dlist_delete(&sub->bodies_node);
+	sub->indexed_bodies = false;
 	foreach(lc, sub->watchers)
 	{
 		Watcher    *w = lfirst(lc);
@@ -973,6 +993,9 @@ parse_readset(DSub *sub, const char *p, const char *end)
 		{
 			case 'A':
 				sub->all = true;
+				break;
+			case 'F':
+				sub->calls_bodies = true;
 				break;
 			case 'D':
 				{
@@ -1370,6 +1393,11 @@ kyber_decoder_extend(LogicalDecodingContext *ctx, int64 id, const char *readset,
 	{
 		dlist_push_tail(&st->all, &sub->all_node);
 		sub->indexed_all = true;
+	}
+	if (sub->calls_bodies && !sub->indexed_bodies)
+	{
+		dlist_push_tail(&st->bodies, &sub->bodies_node);
+		sub->indexed_bodies = true;
 	}
 	foreach(lc, sub->rels)
 		if (i++ >= had)
@@ -1950,6 +1978,22 @@ reach_everything(State *st)
 		hit(st, e->sub);
 }
 
+/*
+ * The queries whose runs called a function with a body of its own, for a transaction that changed a table's row type: the body can hold the type in a variable, where no plan shows it and no read set names the table. Whoever registers next hears of it too, as of a transaction that wrote every table.
+ */
+static void
+reach_bodies(State *st)
+{
+	dlist_iter	iter;
+
+	st->nrels = -1;
+	dlist_foreach(iter, &st->bodies)
+		hit(st, dlist_container(DSub, bodies_node, iter.cur));
+	/* One that watches everything is malformed, or past a limit: what its run called is not known. */
+	dlist_foreach(iter, &st->all)
+		hit(st, dlist_container(DSub, all_node, iter.cur));
+}
+
 static int
 compare_oids(const void *a, const void *b)
 {
@@ -2010,11 +2054,11 @@ written_row(Relation catalog, BlockNumber blocks, ReorderBufferChange *change, H
 }
 
 /*
- * Whether a catalog row this transaction wrote after `after` in the WAL changes what a value of a type holds, what the type checks or what it is called, for a type that was there before the transaction: an attribute of a composite type added, dropped, retyped or renamed; a domain's constraint, default or nullability; any such type renamed, moved to another schema or dropped. A query whose values hold the type hears of it by its read set. A function's body can hold it too, in a variable or an expression of its own, where no plan shows it, so such a transaction reaches every query (reach_everything).
+ * What the catalog rows this transaction wrote after `after` in the WAL change of what a value of a type holds, what the type checks or what it is called, for a type that was there before the transaction: an attribute of a composite type added, dropped, retyped or renamed; a domain's constraint, default or nullability; any such type renamed, moved to another schema or dropped. A query whose values hold the type hears of it by its read set. A function's body can hold it too, in a variable or an expression of its own, where no plan shows it, so such a transaction reaches every query (reach_everything).
  *
  * The rows say so themselves: each is read where the transaction wrote it, so a type made and dropped in one transaction is seen as what it was, and no hash stands for one. "There before" is asked of the catalog as the caller's snapshot shows it, which is from before the rows. The transaction's first snapshot shows nothing of its own. The one a block of a stream starts with shows what the transaction's earlier commands made, so each block notes in `open` the types and relations it found missing, which the transaction went on to make, and a later block passes over them. A type the transaction made itself is in nobody's result yet.
  *
- * A table's row type is not among them: a table's DDL reaches the queries that depend on the table, and reruns no other (docs/design.md, what this does not track). Nor is an array type, which Postgres makes, renames and drops with its element type. A row in a catalog whose file no catalog has now (pg_type itself rewritten since) counts as a type's, and so does another transaction's row read for one a rolled-back subtransaction made: either costs a rerun, and neither hides a change.
+ * A table's row type is a lesser change (ROW_TYPE_CHANGE): a table's DDL reaches the queries that depend on the table, and a function in SQL shows the type to its plans, so only a body no plan shows can hold it unseen, and the transaction reaches the queries whose runs called such a function (reach_bodies). It is a column's row written, or the row type's own, for a table, a view or a foreign table that was there before and is no session's temporary one; the table's own row alone (an index made, a TRUNCATE, a storage parameter) changes no row type. Nor is an array type among them, which Postgres makes, renames and drops with its element type. A row in a catalog whose file no catalog has now (pg_type itself rewritten since) counts as a type's, and so does another transaction's row read for one a rolled-back subtransaction made: either costs a rerun, and neither hides a change.
  */
 static bool
 made_before(const Oid *made, int n, Oid oid)
@@ -2034,14 +2078,14 @@ note_made(Oid *made, int *n, Oid oid)
 		made[(*n)++] = oid;
 }
 
-static bool
+static TypeChange
 changes_a_type(ReorderBufferTXN *txn, XLogRecPtr after, OpenTxn *open)
 {
 	Relation	catalogs[4] = {NULL, NULL, NULL, NULL};
 	BlockNumber blocks[4];		/* each one's length, which cannot shrink while it is open */
 	static const Oid ids[4] = {TypeRelationId, AttributeRelationId, RelationRelationId, ConstraintRelationId};
 	dlist_iter	iter;
-	bool		changed = false;
+	TypeChange	changed = NO_TYPE_CHANGE;
 	int			i;
 
 	dlist_foreach(iter, &txn->tuplecids)
@@ -2053,6 +2097,7 @@ changes_a_type(ReorderBufferTXN *txn, XLogRecPtr after, OpenTxn *open)
 		Oid			type = InvalidOid;	/* a type whose own row was written, or that a constraint is on */
 		Oid			rel = InvalidOid;	/* a relation whose row, or whose attribute's, was written */
 		bool		composite = true;	/* whether that relation's row says it is a composite type's */
+		bool		shape = true;	/* whether the row is of the relation's row type: an attribute's, or the type's own */
 
 		/* By its place in the WAL, not its place in the list: a subtransaction's rollback takes its rows out of the list. */
 		if (change->lsn <= after)
@@ -2060,7 +2105,7 @@ changes_a_type(ReorderBufferTXN *txn, XLogRecPtr after, OpenTxn *open)
 		relid = written_catalog(change);
 		if (!OidIsValid(relid))
 		{
-			changed = true;
+			changed = TYPE_CHANGE;
 			break;
 		}
 		for (i = 0; i < lengthof(ids) && ids[i] != relid; i++)
@@ -2090,19 +2135,40 @@ changes_a_type(ReorderBufferTXN *txn, XLogRecPtr after, OpenTxn *open)
 		{
 			rel = ((Form_pg_class) GETSTRUCT(&row))->oid;
 			composite = ((Form_pg_class) GETSTRUCT(&row))->relkind == RELKIND_COMPOSITE_TYPE;
+			shape = false;
 		}
 		else
 			type = ((Form_pg_constraint) GETSTRUCT(&row))->contypid;
 		ReleaseBuffer(buf);
-		/* A composite type's relation, there before: a table's has another kind, and one this transaction made has none when its first row is read. */
+		/* A relation there before: one this transaction made has no kind when its first row is read. A composite type's is a type's change, and a table's row type the lesser one. */
 		if (OidIsValid(rel))
 		{
-			char		kind = get_rel_relkind(rel);
+			HeapTuple	tp = SearchSysCache1(RELOID, ObjectIdGetDatum(rel));
+			char		kind = '\0';
+			char		persistence = '\0';
 
-			if (kind == '\0' && open != NULL)
-				note_made(open->made_rels, &open->nmade_rels, rel);
-			else if (composite && kind == RELKIND_COMPOSITE_TYPE && !(open != NULL && made_before(open->made_rels, open->nmade_rels, rel)))
-				changed = true;
+			if (HeapTupleIsValid(tp))
+			{
+				kind = ((Form_pg_class) GETSTRUCT(tp))->relkind;
+				persistence = ((Form_pg_class) GETSTRUCT(tp))->relpersistence;
+				ReleaseSysCache(tp);
+			}
+			if (kind == '\0')
+			{
+				if (open != NULL)
+					note_made(open->made_rels, &open->nmade_rels, rel);
+			}
+			else if (open != NULL && made_before(open->made_rels, open->nmade_rels, rel))
+				;
+			else if (kind == RELKIND_COMPOSITE_TYPE)
+			{
+				if (composite)
+					changed = TYPE_CHANGE;
+			}
+			else if (shape && changed == NO_TYPE_CHANGE &&
+					 (kind == RELKIND_RELATION || kind == RELKIND_PARTITIONED_TABLE || kind == RELKIND_VIEW || kind == RELKIND_MATVIEW || kind == RELKIND_FOREIGN_TABLE) &&
+					 persistence != RELPERSISTENCE_TEMP)
+				changed = ROW_TYPE_CHANGE;
 		}
 		/* Any other type there before. */
 		if (OidIsValid(type))
@@ -2113,9 +2179,9 @@ changes_a_type(ReorderBufferTXN *txn, XLogRecPtr after, OpenTxn *open)
 					note_made(open->made_types, &open->nmade_types, type);
 			}
 			else if (!(open != NULL && made_before(open->made_types, open->nmade_types, type)))
-				changed = true;
+				changed = TYPE_CHANGE;
 		}
-		if (changed)
+		if (changed == TYPE_CHANGE)
 			break;
 	}
 	for (i = 0; i < lengthof(catalogs); i++)
@@ -2203,6 +2269,7 @@ kyber_startup(LogicalDecodingContext *ctx, OutputPluginOptions *opt, bool is_ini
 	ctl.entrysize = sizeof(OpenHits);
 	st->open_hits = hash_create("kyber streamed transactions' hits", 16, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
 	dlist_init(&st->all);
+	dlist_init(&st->bodies);
 	ctx->output_plugin_private = st;
 	opt->output_type = OUTPUT_PLUGIN_TEXTUAL_OUTPUT;
 	opt->receive_rewrites = false;
@@ -2233,7 +2300,7 @@ kyber_begin(LogicalDecodingContext *ctx, ReorderBufferTXN *txn)
 	st->nrels = 0;
 	st->unsettled = settle_snapshot(st, txn);
 	/* Asked here, where the catalog is still as it was before the transaction's own rows. One that reaches every query anyway is not asked. */
-	st->types_changed = !st->unsettled && changes_a_type(txn, InvalidXLogRecPtr, NULL);
+	st->types_changed = st->unsettled ? NO_TYPE_CHANGE : changes_a_type(txn, InvalidXLogRecPtr, NULL);
 }
 
 /*
@@ -2551,9 +2618,12 @@ kyber_commit(LogicalDecodingContext *ctx, ReorderBufferTXN *txn, XLogRecPtr comm
 		reach_everything(st);
 		kyber_empty_caches_in_replay();
 	}
-	else if (st->types_changed)
+	else if (st->types_changed != NO_TYPE_CHANGE)
 	{
-		reach_everything(st);
+		if (st->types_changed == TYPE_CHANGE)
+			reach_everything(st);
+		else
+			reach_bodies(st);
 		kyber_types_changed(txn->xid);
 	}
 	note_commit(st, txn->xid, txn->end_lsn);
@@ -2636,17 +2706,17 @@ kyber_stream_start(LogicalDecodingContext *ctx, ReorderBufferTXN *txn)
 		t->invalidations_read = 0;
 		t->rows_read = InvalidXLogRecPtr;
 		t->unsettled = false;
-		t->types_changed = false;
+		t->types_changed = NO_TYPE_CHANGE;
 		t->nmade_types = t->nmade_rels = 0;
 	}
 	if (settle_snapshot(st, txn))
 		t->unsettled = true;
 	/* The catalog rows written since the last block, asked of the catalog as this block finds it: the start callback comes before the block's first change. */
-	st->types_changed = !t->unsettled && changes_a_type(txn, t->rows_read, t);
+	st->types_changed = t->unsettled ? NO_TYPE_CHANGE : changes_a_type(txn, t->rows_read, t);
 	if (!dlist_is_empty(&txn->tuplecids))
 		t->rows_read = dlist_tail_element(ReorderBufferChange, node, &txn->tuplecids)->lsn;
-	if (st->types_changed)
-		t->types_changed = true;
+	if (st->types_changed > t->types_changed)
+		t->types_changed = st->types_changed;
 	st->streaming = true;
 	st->stream_txn = t;
 	st->stream_hits = NULL;
@@ -2673,8 +2743,10 @@ kyber_stream_stop(LogicalDecodingContext *ctx, ReorderBufferTXN *txn)
 		reach_everything(st);
 		kyber_empty_caches_in_replay();
 	}
-	else if (st->types_changed)
+	else if (st->types_changed == TYPE_CHANGE)
 		reach_everything(st);
+	else if (st->types_changed == ROW_TYPE_CHANGE)
+		reach_bodies(st);
 	t->nrels = st->nrels;
 	memcpy(t->rels, st->rels, sizeof(t->rels));
 	dlist_foreach(iter, &t->hits)
@@ -2740,7 +2812,7 @@ kyber_stream_commit(LogicalDecodingContext *ctx, ReorderBufferTXN *txn, XLogRecP
 	st->nrels = t->nrels;
 	memcpy(st->rels, t->rels, sizeof(st->rels));
 	note_commit(st, txn->xid, txn->end_lsn);
-	if (t->types_changed)
+	if (t->types_changed != NO_TYPE_CHANGE)
 		kyber_types_changed(txn->xid);
 	dlist_foreach(iter, &t->hits)
 	{

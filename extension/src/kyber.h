@@ -95,6 +95,7 @@ extern void kyber_capture_count_starts(bool on);
 extern int kyber_capture_starts(void);
 extern void kyber_capture_reset(void);
 extern void kyber_capture_next_run(void);
+extern void kyber_capture_note_bodies(void);
 extern bool kyber_capture_refused(void);
 extern char *kyber_capture_refusal(void);
 struct PlannedStmt;

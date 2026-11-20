@@ -120,6 +120,15 @@ const cases: Case[] = [
   { name: "a PL/pgSQL variable's composite type dropped", setup: `${table("z5")}; create type z5t as (a int, b int); ${held("z5f", "p z5t", "p.a := i; p.b := 0; return p::text")}`, text: `select id, z5f(id) as v from z5 order by id`, change: `drop type z5t` },
   { name: "a PL/pgSQL variable's domain given a check", setup: `${table("z6")}; create domain z6d as int; ${held("z6f", "p z6d", "p := i; return p::text")}`, text: `select id, z6f(id) as v from z6 order by id`, change: `alter domain z6d add check (value > 5)` },
   { name: "a PL/pgSQL variable's domain dropped", setup: `${table("z7")}; create domain z7d as int; ${held("z7f", "p z7d", "p := i; return p::text")}`, text: `select id, z7f(id) as v from z7 order by id`, change: `drop domain z7d` },
+  // A table's row type, which no statement of the function reads the table for.
+  { name: "a PL/pgSQL variable's table given a column", setup: `${table("z8")}; create table z8t (a int, b int); ${held("z8f", "p z8t", "p.a := i; p.b := 0; return p::text")}`, text: `select id, z8f(id) as v from z8 order by id`, change: `alter table z8t add column z int` },
+  { name: "a PL/pgSQL variable's table losing a column its body sets", setup: `${table("z9")}; create table z9t (a int, b int); ${held("z9f", "p z9t", "p.a := i; p.b := 0; return p::text")}`, text: `select id, z9f(id) as v from z9 order by id`, change: `alter table z9t drop column b` },
+  { name: "a PL/pgSQL variable's table renamed", setup: `${table("z10")}; create table z10t (a int, b int); ${held("z10f", "p z10t", "p.a := i; p.b := 0; return p::text")}`, text: `select id, z10f(id) as v from z10 order by id`, change: `alter table z10t rename to z10renamed` },
+  { name: "a PL/pgSQL variable's table dropped", setup: `${table("z11")}; create table z11t (a int, b int); ${held("z11f", "p z11t", "p.a := i; p.b := 0; return p::text")}`, text: `select id, z11f(id) as v from z11 order by id`, change: `drop table z11t` },
+  { name: "a PL/pgSQL %ROWTYPE variable's view replaced with one more column", setup: `${table("z12")}; create view z12v as select 1 as a, 2 as b; ${held("z12f", "p z12v%rowtype", "p.a := i; p.b := 0; return p::text")}`, text: `select id, z12f(id) as v from z12 order by id`, change: `create or replace view z12v as select 1 as a, 2 as b, 3 as z` },
+  { name: "a PL/pgSQL expression's table given a column", setup: `${table("z13")}; create table z13t (a int, b int); ${held("z13f", "", "return (row(i, 0)::z13t)::text")}`, text: `select id, z13f(id) as v from z13 order by id`, session: true, change: `alter table z13t add column z int` },
+  // Said to be IMMUTABLE and called on a constant, the function is run by the planner, and the plan holds what it returned in its place.
+  { name: "a function the planner folded, its variable's table given a column", setup: `${table("z14")}; create table z14t (a int, b int); ${held("z14f", "p z14t", "p.a := i; p.b := 0; return p::text").replace(" stable ", " immutable ")}`, text: `select id, z14f(7) as v from z14 order by id`, change: `alter table z14t add column z int` },
 ];
 
 describe("catalog changes under a live query", { skip }, () => {
@@ -298,6 +307,28 @@ describe("catalog changes under a live query", { skip }, () => {
       assert.ok((await server()).reruns - before >= 3, "each of the three ran again");
     } finally {
       for (const live of [a, b, neither]) await live.close();
+    }
+  });
+
+  test("a table's row type changing reruns the queries that call a function with a body of its own, and no other", async () => {
+    await run(sql, `${table("w2")}; create table w2t (a int, b int); ${held("w2f", "", "return i::text")}`);
+    // Its function holds no table's row type, which only its body could say.
+    const calls = await sql.watch<{ id: number; v: string }>("select id, w2f(id) as v from w2 order by id", []);
+    const plain = await sql.watch<{ id: number }>(list("w2"), []);
+    try {
+      for (const live of [calls, plain]) await live.sync();
+      const before = (await server()).reruns;
+      await sql.query("alter table w2t add column z int");
+      for (const live of [calls, plain]) await live.sync();
+      await sleep(300);
+      assert.equal((await server()).reruns - before, 1, "the one that calls a function, once");
+      // The table's own row alone changes no row type.
+      await sql.transaction((tx) => run(tx, "create index on w2t (a); truncate w2t; alter table w2t set (fillfactor = 90)"));
+      for (const live of [calls, plain]) await live.sync();
+      await sleep(300);
+      assert.equal((await server()).reruns - before, 1, "an index, a TRUNCATE and a storage parameter ran neither");
+    } finally {
+      for (const live of [calls, plain]) await live.close();
     }
   });
 

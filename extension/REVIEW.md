@@ -165,6 +165,7 @@ A plan lists the relations, functions and domains it depends on, and nothing els
   - For what only a function's body can hold, the plugin reads the catalog rows the transaction wrote (`changes_a_type`) and reaches every query. A new catalog whose rows shape a value gets a case there.
   - A block of a streamed transaction starts with a snapshot that shows what the transaction's earlier commands made. Whether an object was there before the transaction is asked of the first snapshot, or of what earlier blocks found missing (`OpenTxn.made_types`): asked of a later block's catalog, a type the transaction made and then changed reran every query.
   - Nothing locks a type against its DDL. A run that answers for a type's change starts from emptied caches, once its snapshot shows the commit (`kyber_types_changed`).
+  - A table's row type is held the same way, by a variable declared as the table, and a table's DDL is too common to reach every query. A run says in its read set that it called a function with a body of its own (`any_procedural_function`, and `statement_folds` for one the planner ran and left out of the plan), and a table's shape changing reaches those runs alone (`reach_bodies`). A new way for a query to run code whose body no plan shows sets that flag.
 
 ### Catalog reads outside a transaction
 

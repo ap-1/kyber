@@ -1945,7 +1945,7 @@ typedef struct DeltaQuery
 /*
  * A plan kept across reruns (SPI_keepplan), shared by every query with the same statement, role,
  * settings and parameter types: the queries a thousand subscribers watch with a thousand parameters
- * hold one plan, which the plan cache keeps valid as tables change. A placeholder setting (one no module defines, as `request.jwt.claims` or `app.user`) counts by its name alone, so a thousand identities hold one plan too: Postgres itself reads no such setting, and a function that does runs after planning, unless it is folded into the plan (statement_folds_settings). The delta path's expressions call only built-in immutable functions, so that it reads no such setting either.
+ * hold one plan, which the plan cache keeps valid as tables change. A placeholder setting (one no module defines, as `request.jwt.claims` or `app.user`) counts by its name alone, so a thousand identities hold one plan too: Postgres itself reads no such setting, and a function that does runs after planning, unless it is folded into the plan (statement_folds). The delta path's expressions call only built-in immutable functions, so that it reads no such setting either.
  */
 typedef struct KeptPlan
 {
@@ -1961,6 +1961,7 @@ typedef struct KeptPlan
 	DeltaPlan  *delta;			/* what its plan says of the delta path; NULL for a statement that stays on reruns */
 	List	   *delta_batch;	/* the queries on it this batch can apply changes to, not yet computed */
 	bool		any_identity;	/* its key leaves out the values of placeholder settings */
+	bool		folds;			/* its statement reaches a function the planner may fold into the plan (statement_folds), as of its last fresh parse */
 	uint64		runs_alone;		/* the invalidations counted when its plan was found to need a run per query; 0 for never */
 	uint64		family_batch;	/* the batch `family` was made for */
 	List	   *family;			/* that batch's queries on this plan, in the order they run */
@@ -2616,7 +2617,7 @@ statement_unref(Statement *st)
 }
 
 static void key_part(StringInfo k, const char *v);
-static bool statement_folds_settings(SPIPlanPtr plan);
+static bool statement_folds(SPIPlanPtr plan);
 
 /* A query lets go of its kept plan; the last to hold one frees it. */
 static void
@@ -2689,10 +2690,11 @@ keep_types(LiveQuery *q, int n, Oid *types, SPIPlanPtr plan)
 	KeptPlan   *k = NULL;
 	MemoryContext old;
 	bool		any_identity;
+	bool		folds = statement_folds(plan);
 
 	initStringInfo(&key);
 	any_identity = kept_key(&key, q, n, types, true);
-	if (any_identity && statement_folds_settings(plan))
+	if (any_identity && folds)
 	{
 		any_identity = false;
 		resetStringInfo(&key);
@@ -2700,6 +2702,7 @@ keep_types(LiveQuery *q, int n, Oid *types, SPIPlanPtr plan)
 	}
 	if (q->kept && q->kept->keylen == key.len && memcmp(q->kept->key, key.data, key.len) == 0)
 	{
+		q->kept->folds = folds;
 		pfree(key.data);
 		return;
 	}
@@ -2736,6 +2739,7 @@ keep_types(LiveQuery *q, int n, Oid *types, SPIPlanPtr plan)
 		b->plans = lappend(b->plans, k);
 		MemoryContextSwitchTo(old);
 	}
+	k->folds = folds;
 	k->refs++;
 	q->kept = k;
 	pfree(key.data);
@@ -3846,7 +3850,7 @@ rows_noop(DestReceiver *self)
 }
 
 /*
- * Whether planning this statement could fold a setting's value into the plan, so that a plan made for one identity would answer for another: a function of the database's own that says it is IMMUTABLE and reads a setting, which the planner calls once and replaces by what it returned. Nothing shows that it did, so any such function reachable from the statement counts: in its rewritten form, so views and row-level security policies are in it, and through the bodies of SQL functions, which the planner inlines. An extension's function is taken at its word. A body that cannot be read counts too, and so does any on a standby, where a run may take no subtransaction to read one in.
+ * Whether planning this statement could fold a function's result into the plan: a function of the database's own that says it is IMMUTABLE, which the planner calls once and replaces by what it returned. One that reads a setting makes a plan made for one identity answer for another (keep_types), and one whose body holds a table's row type leaves no plan that names it (kyber_capture_note_bodies). Nothing shows that the planner did, so any such function reachable from the statement counts: in its rewritten form, so views and row-level security policies are in it, and through the bodies of SQL functions, which the planner inlines. An extension's function is taken at its word. A body that cannot be read counts too, and so does any on a standby, where a run may take no subtransaction to read one in.
  */
 typedef struct FoldCheck
 {
@@ -3950,7 +3954,7 @@ fold_walker(Node *node, void *context)
 }
 
 static bool
-statement_folds_settings(SPIPlanPtr plan)
+statement_folds(SPIPlanPtr plan)
 {
 	FoldCheck	check = {NIL};
 	ListCell   *lc;
@@ -4887,7 +4891,8 @@ verify_kept_types(LiveQuery *q, MemoryContext batch, uint64 seen)
 	if (vp.n != q->nptypes || (vp.n > 0 && memcmp(vp.types, q->ptypes, sizeof(Oid) * vp.n) != 0))
 		elog(ERROR, "kyber: the parameters' types changed");
 	/* A function redefined since may now fold a setting: each value gets its own plan. */
-	if (k->any_identity && statement_folds_settings(fresh))
+	k->folds = statement_folds(fresh);
+	if (k->any_identity && k->folds)
 		elog(ERROR, "kyber: the statement now folds a setting");
 	SPI_freeplan(fresh);
 	k->verified = seen;
@@ -5005,6 +5010,9 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 			for (i = 0; i < ntypes; i++)
 				add_catalog_watch(TYPEOID, GetSysCacheHashValue1(TYPEOID, ObjectIdGetDatum(types[i])));
 		}
+		/* A function the planner folded is in no plan this run starts. */
+		if (kept ? q->kept->folds : statement_folds(plan))
+			kyber_capture_note_bodies();
 		{
 			ParamListInfo params = makeParamList(Max(ntypes, 1));
 			SPIExecuteOptions eo;
@@ -7307,6 +7315,9 @@ run_family(FamilyMember *members, int n, MemoryContext results, instr_time batch
 		arm_rerun_limits(first);
 		*stopped_started = rerun_started;
 		kyber_capture_begin();
+		/* As a run alone says it (run_one): a family runs only on a plan verified since the last invalidation, so this is of its last fresh parse. */
+		if (k->folds)
+			kyber_capture_note_bodies();
 		AcceptInvalidationMessages();
 		seen = invalidations;
 		ps = linitial(SPI_plan_get_plan_sources(k->plan));
