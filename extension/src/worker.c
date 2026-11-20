@@ -2368,6 +2368,9 @@ static Size held = 0;			/* every query's bytes */
 static Size rest = 0;			/* every other byte, as of the last walk */
 static Size grown = 0;			/* how much queries grew since the last walk */
 static Size decoding = 0;
+static bool recycle_now = false;	/* a walk before a run found the budget full of Postgres's caches (caches_fill_budget) */
+
+static bool caches_fill_budget(void);
 
 static Size
 budget_used(void)
@@ -2452,12 +2455,16 @@ budget_grew(LiveQuery *q, int nrows, int readset_len)
 	return grew;
 }
 
-/* The walk, if the queries grew enough for one, at a moment no result is in memory, which would count as lasting until the next. */
-static void
+/* The walk, if the queries grew enough for one, at a moment no result is in memory, which would count as lasting until the next; whether it walked. */
+static bool
 budget_walk_if_due(void)
 {
 	if (budget_limit() > 0 && grown > budget_limit() / 32)
+	{
 		budget_walk();
+		return true;
+	}
+	return false;
 }
 
 /* Puts a query on the dirty queue, behind those already there; one already on it keeps its place. */
@@ -8249,11 +8256,18 @@ run_batch(void)
 			q->lock_deferred = true;
 			continue;
 		}
+		MemoryContextReset(run);
+		/*
+		 * A walk here can find the budget full of what no live query holds, which recycle_if_due looks for between batches: this query and the rest wait, still dirty, and the worker ends there, rather than refuse this one for memory its successor does not hold.
+		 */
+		if (budget_walk_if_due() && caches_fill_budget())
+		{
+			recycle_now = true;
+			break;
+		}
 		runs++;
 		ran = true;
-		MemoryContextReset(run);
 		MemoryContextSwitchTo(run);
-		budget_walk_if_due();
 		/* A role changed: a subscriber that may no longer have the query hears so before any other body, a delta's or a run's. */
 		if (q->recheck)
 		{
@@ -8858,6 +8872,26 @@ outside_bytes(Size *plans)
 /* outside_bytes() once the worker first ran a batch. */
 static Size outside_base = 0;
 
+/* Whether recycle_if_due would end the worker for the budget now, as of the last walk: full, more than half of it outside the live queries, grown by a quarter of it since the first batch, and no recycle in RECYCLE_EVERY_MS. */
+static bool
+caches_fill_budget(void)
+{
+	Size		limit = budget_limit();
+	Size		plans = 0;
+	Size		outside;
+	TimestampTz last;
+
+	if (limit == 0 || outside_base == 0 || budget_used() < limit)
+		return false;
+	SpinLockAcquire(&shared->mutex);
+	last = my_db->recycled_at;
+	SpinLockRelease(&shared->mutex);
+	if (last != 0 && !TimestampDifferenceExceeds(last, GetCurrentTimestamp(), RECYCLE_EVERY_MS))
+		return false;
+	outside = outside_bytes(&plans);
+	return outside > limit / 2 && outside >= outside_base + limit / 4;
+}
+
 /* With no budget, what Postgres's caches may grow by before the worker ends; and where malloc's memory outside any context is read, past what it may be. */
 #define RECYCLE_NO_LIMIT ((Size) 1024 * 1024 * 1024)
 #define RECYCLE_ANON_FLOOR ((Size) 256 * 1024 * 1024)
@@ -8915,7 +8949,9 @@ recycle_if_due(void)
 	TimestampTz now = GetCurrentTimestamp();
 	TimestampTz last;
 	TimestampTz until;
+	bool		asked = recycle_now;
 
+	recycle_now = false;
 	/* What a worker holds outside its queries once it has run some, which a successor would hold too: catalog caches for the tables they read. */
 	if (outside_base == 0 && batch_number > 0)
 		outside_base = Max(outside_bytes(&plans), 1);
@@ -8928,8 +8964,8 @@ recycle_if_due(void)
 	if (last != 0 && !TimestampDifferenceExceeds(last, now, RECYCLE_EVERY_MS))
 		return;
 	/* Postgres's caches: past half a full budget and a quarter of it grown, or with no budget, a gigabyte grown. */
-	/* As soon as the budget is full, before the requests it would refuse; once it was found not to be due, a look a second. */
-	if ((limit > 0 ? budget_used() >= limit : rest >= RECYCLE_NO_LIMIT) && TimestampDifferenceExceeds(refused, now, 1000))
+	/* As soon as the budget is full, before the requests it would refuse; once it was found not to be due, a look a second, unless a run's walk found it due. */
+	if ((limit > 0 ? budget_used() >= limit : rest >= RECYCLE_NO_LIMIT) && (asked || TimestampDifferenceExceeds(refused, now, 1000)))
 	{
 		budget_walk();
 		outside = outside_bytes(&plans);
