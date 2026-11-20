@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# What each push runs on one Postgres major: the extension built with warnings as errors, pg_regress, the driver's whole suite with the oracle, the slot tests with every transaction streamed, and the tests that need a build with faults planted.
+# What each push runs on one Postgres major: the extension built with warnings as errors, pg_regress, the driver's whole suite with the oracle, the slot and catalog tests with every transaction streamed, and the tests that need a build with faults planted.
 #
 #   .github/scripts/matrix.sh <major> <part> [oracle rounds]
 #
@@ -224,10 +224,11 @@ tests "$part" "${files[@]}"
 finish suite "$(verdict "$part")"
 
 if [ "$part" = own ] && [ "$major" -ge 16 ]; then
-  begin "The slot tests, every transaction streamed as it is written"
+  # The catalog tests too: DDL inside a transaction is read a block at a time there, each block under a snapshot that shows the transaction's earlier commands.
+  begin "The slot and catalog tests, every transaction streamed as it is written"
   psql_ -c "alter system set debug_logical_replication_streaming = immediate" -c "select pg_reload_conf()" > /dev/null
   sleep 1
-  tests streaming test/slot.test.ts
+  tests streaming test/slot.test.ts test/catalog.test.ts
   psql_ -c "alter system reset debug_logical_replication_streaming" -c "select pg_reload_conf()" > /dev/null
   finish streaming "$(verdict streaming)"
 fi
