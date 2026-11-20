@@ -603,7 +603,7 @@ describe("a run that would pass a budget full of what Postgres keeps", { skip },
   const admin = new Postgres(url!, { max: 1 });
   const sql = new Postgres(db, { max: 4 });
   const limit = 8 * 1024 * 1024;
-  const rows = 80_000;
+  const rows = 160_000;
   type State = { worker: number; memory: number; recycles: number };
   const server = async () => JSON.parse(((await sql.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s) as State;
   before(async () => {
@@ -635,9 +635,9 @@ describe("a run that would pass a budget full of what Postgres keeps", { skip },
       await sleep(1500);
       return (await server()).memory;
     };
-    // Zones, about 24 kB each, to within a megabyte of the budget and no closer than 400 kB, each step half the way to 600 kB short: a full budget would end the worker between batches, before any run.
-    for (let memory = await walked(); memory < limit - 1024 * 1024; memory = await walked()) {
-      const step = Math.max(1, Math.floor((limit - 600 * 1024 - memory) / (48 * 1024)));
+    // Zones, about 24 kB each, to within 2 MB of the budget and no closer than 400 kB, each step half the way to 1.6 MB short: a full budget would end the worker between batches, before any run. Postgres keeps them in blocks, and the count can move by a megabyte at one zone.
+    for (let memory = await walked(); memory < limit - 2 * 1024 * 1024; memory = await walked()) {
+      const step = Math.max(1, Math.floor((limit - 1600 * 1024 - memory) / (48 * 1024)));
       assert.ok(next + step <= zones.length, `${memory} bytes held after ${next} zones`);
       for (const zone of zones.slice(next, next + step)) {
         const live = await sql.as({ settings: { TimeZone: zone } }).watch("select at::text as at from zoned where id = 1", []);

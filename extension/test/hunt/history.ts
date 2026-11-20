@@ -344,9 +344,10 @@ const runSeed = async (seed: number): Promise<number> => {
   };
   /**
    * Commits made with synchronous_commit off, acknowledged before their WAL was flushed, which a crash takes back. Once the server is
-   * up, a commit of its own flushes every record before it, and one whose row the log then lacks was lost: its xid may be handed out
-   * again, and the database as recovery left it is a state of its own, after every commit before. A live query that named a lost
-   * commit showed a state that never lasted.
+   * up, a commit of its own that writes flushes every record before it, and one whose row the log then lacks was lost: its xid may be
+   * handed out again, and the database as recovery left it is a state of its own, after every commit before. A live query that named
+   * a lost commit showed a state that never lasted. A commit that only took an xid flushes nothing: Postgres commits a transaction
+   * that wrote no WAL as if synchronous_commit were off, so a crash still on its way took back commits the log had just shown.
    */
   const unflushed: { txid: string; id: number; entry: (typeof log)[number] }[] = [];
   const forgetLost = async () => {
@@ -354,7 +355,10 @@ const runSeed = async (seed: number): Promise<number> => {
     const these = unflushed.splice(0);
     let kept: Set<number>;
     try {
-      await pg.begin((sql) => sql`select pg_current_xact_id()`);
+      await pg.begin(async (sql) => {
+        await sql.unsafe(`insert into ${p}_log values (0)`);
+        await sql.unsafe(`delete from ${p}_log where n = 0`);
+      });
       kept = new Set((await pg.unsafe(`select n from ${p}_log where n in (${these.map((u) => u.id).join(", ")})`)).map((row) => Number(row.n)));
     } catch (e) {
       // A crash in the middle: the next time the server is up, they are looked for again.
@@ -483,7 +487,12 @@ const runSeed = async (seed: number): Promise<number> => {
       if (canon(t.live.data) === target) {
         stats.lateSync++;
         fail("sync() resolved before the result caught up", t, when);
-      } else fail("after sync() the result is not the latest state", t, { when, live: t.live.data, latest: target, commit: k });
+      } else {
+        // A fresh run now says which is wrong: the live result, or the history's latest state.
+        const now = canon(await fresh(t));
+        const agrees = now === canon(t.live.data) ? "the live result" : now === target ? "the history" : "neither";
+        fail("after sync() the result is not the latest state", t, { when, live: t.live.data, latest: target, commit: k, fresh: now, agrees });
+      }
     }
   };
 
