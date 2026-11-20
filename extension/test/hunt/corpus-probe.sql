@@ -107,11 +107,13 @@ $fn$;
 -- run's end (kyber.position(), as sync() waits), against it. A difference is looked at again with a second fresh run:
 -- one that differs from the first is a statement whose result moved on its own, not a miss.
 create function kyber_corpus.check_step(ch bigint, sub_id bigint, ep bigint, after bigint, live text[], q text, as_role text, settings text[], step text, mark bigint, file text, n int, session text[],
-  out after_ bigint, out live_ text[], out verdict text, out detail text) language plpgsql security definer set search_path = pg_catalog as $fn$
+  looks int default 0, out after_ bigint, out live_ text[], out verdict text, out detail text) language plpgsql security definer set search_path = pg_catalog as $fn$
 declare
   f record;
   again text[];
   again_error text;
+  later text;
+  later_detail text;
   pos pg_lsn;
   row_ record;
   caught boolean := false;
@@ -170,7 +172,28 @@ begin
     end if;
     detail := format('live %s rows, fresh %s', coalesce(array_length(live_, 1), 0), coalesce(array_length(f.rows, 1), 0));
   end if;
-  if verdict <> 'same' then
+  -- The worker plans every run with no parallel workers and no index-only scan (observer.c), so a result that depends on
+  -- its plan, as EXPLAIN's text and row_number() over () do, is the plan's when a fresh run planned that way agrees.
+  if verdict = 'differs' then
+    select * into again, again_error from kyber_corpus.fresh(q, as_role, settings || array['max_parallel_workers_per_gather', '0', 'enable_indexonlyscan', 'off']);
+    if again_error is null and again = live_ then
+      verdict := 'plan';
+    end if;
+  end if;
+  -- Other files' probes write the same tables at once, so the live state at a position can fall between two of their
+  -- commits where no fresh run looks. A difference is looked at again at later positions, up to three times, and one
+  -- gone by then moved with their writes.
+  if verdict = 'differs' and looks < 3 then
+    perform pg_sleep(0.2);
+    select * into after_, live_, later, later_detail from kyber_corpus.check_step(ch, sub_id, ep, after_, live_, q, as_role, settings, step, mark, file, n, null, looks + 1);
+    if later in ('same', 'moved') then
+      verdict := 'moved';
+    elsif later in ('order', 'plan', 'live-error', 'both-error', 'stuck', 'worker-lost') then
+      verdict := later;
+      detail := later_detail;
+    end if;
+  end if;
+  if verdict <> 'same' and looks = 0 then
     perform kyber_corpus.dblink_exec('kc', format('insert into kyber_corpus.compared (outcome, file, n, step, verdict, detail, live, fresh, again, session, query) values (%s, %L, %s, %L, %L, %L, %L, %L, %L, %L, %L)',
       mark, file, n, step, verdict, detail, live_, f.rows, again, session, q));
   end if;
@@ -289,8 +312,8 @@ begin
   if compare and kind = 'ok' then
     select * into after, live, verdict_, detail_ from kyber_corpus.check_step(ch, sub_id, ep, after, kyber_corpus.apply('{}', first_body::json), q, as_role, settings, 'first', mark, file, n, session);
     verdicts := verdicts || ('first=' || verdict_);
-    if verdict_ in ('stuck', 'worker-lost', 'live-error') then
-      kind := case verdict_ when 'live-error' then 'rerun-error' else verdict_ end;
+    if verdict_ in ('stuck', 'worker-lost', 'live-error', 'both-error') then
+      kind := case when verdict_ in ('live-error', 'both-error') then 'rerun-error' else verdict_ end;
       detail := detail_;
     end if;
   end if;
@@ -315,8 +338,8 @@ begin
     if wrote > 0 and compare then
       select * into after, live, verdict_, detail_ from kyber_corpus.check_step(ch, sub_id, ep, after, live, q, as_role, settings, 'rewrite', mark, file, n, null);
       verdicts := verdicts || ('rewrite=' || verdict_);
-      if verdict_ in ('stuck', 'worker-lost', 'live-error') then
-        kind := case verdict_ when 'live-error' then 'rerun-error' else verdict_ end;
+      if verdict_ in ('stuck', 'worker-lost', 'live-error', 'both-error') then
+        kind := case when verdict_ in ('live-error', 'both-error') then 'rerun-error' else verdict_ end;
         detail := detail_;
       end if;
     elsif wrote > 0 then
@@ -372,14 +395,21 @@ begin
         end;
         exit when changed is not null;
       end loop;
+      -- A check that raises (a fresh run past its timeout) is the probe's error, and the row still goes back: the
+      -- change can make the file's next statement endless, as an edge that closes a cycle does a recursive query's.
       if changed is not null then
         at_ := changed;
-        select * into after, live, verdict_, detail_ from kyber_corpus.check_step(ch, sub_id, ep, after, live, q, as_role, settings, 'update', mark, file, n, null);
-        verdicts := verdicts || ('update=' || verdict_);
-        if verdict_ in ('stuck', 'worker-lost', 'live-error') then
-          kind := case verdict_ when 'live-error' then 'rerun-error' else verdict_ end;
-          detail := detail_;
-        end if;
+        begin
+          select * into after, live, verdict_, detail_ from kyber_corpus.check_step(ch, sub_id, ep, after, live, q, as_role, settings, 'update', mark, file, n, null);
+          verdicts := verdicts || ('update=' || verdict_);
+          if verdict_ in ('stuck', 'worker-lost', 'live-error', 'both-error') then
+            kind := case when verdict_ in ('live-error', 'both-error') then 'rerun-error' else verdict_ end;
+            detail := detail_;
+          end if;
+        exception when others then
+          kind := 'probe-error';
+          detail := sqlerrm;
+        end;
       end if;
       -- The row goes back as it was whatever the steps found, so that the file's later statements read what they would have.
       begin
@@ -387,12 +417,17 @@ begin
       exception when others then continue;
       end;
       if kind = 'ok' then
-        select * into after, live, verdict_, detail_ from kyber_corpus.check_step(ch, sub_id, ep, after, live, q, as_role, settings, 'delete', mark, file, n, null);
-        verdicts := verdicts || ('delete=' || verdict_);
-        if verdict_ in ('stuck', 'worker-lost', 'live-error') then
-          kind := case verdict_ when 'live-error' then 'rerun-error' else verdict_ end;
-          detail := detail_;
-        end if;
+        begin
+          select * into after, live, verdict_, detail_ from kyber_corpus.check_step(ch, sub_id, ep, after, live, q, as_role, settings, 'delete', mark, file, n, null);
+          verdicts := verdicts || ('delete=' || verdict_);
+          if verdict_ in ('stuck', 'worker-lost', 'live-error', 'both-error') then
+            kind := case when verdict_ in ('live-error', 'both-error') then 'rerun-error' else verdict_ end;
+            detail := detail_;
+          end if;
+        exception when others then
+          kind := 'probe-error';
+          detail := sqlerrm;
+        end;
       end if;
       begin
         perform kyber_corpus.dblink_exec('kc', pg_catalog.format('insert into %s (%s) overriding system value select %s from (select (%L::%s).*) h', kyber_corpus.qualified(rel), allcols, allcols, held, kyber_corpus.qualified(rel)));
@@ -403,8 +438,8 @@ begin
       exit when kind <> 'ok';
       select * into after, live, verdict_, detail_ from kyber_corpus.check_step(ch, sub_id, ep, after, live, q, as_role, settings, 'insert', mark, file, n, null);
       verdicts := verdicts || ('insert=' || verdict_);
-      if verdict_ in ('stuck', 'worker-lost', 'live-error') then
-        kind := case verdict_ when 'live-error' then 'rerun-error' else verdict_ end;
+      if verdict_ in ('stuck', 'worker-lost', 'live-error', 'both-error') then
+        kind := case when verdict_ in ('live-error', 'both-error') then 'rerun-error' else verdict_ end;
         detail := detail_;
       end if;
     end loop;

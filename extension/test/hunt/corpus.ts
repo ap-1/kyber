@@ -16,8 +16,12 @@
 // same role with the same settings on a connection of its own, against that run's rows as record_out writes them. The
 // writes are those above, then ones that stay: a column of one row changed, the row deleted, and put back. A step whose
 // fresh run gives other rows when run again is a statement whose result moves on its own; one whose rows differ only
-// in order is listed apart, since a statement without a total order may return them in any; every other difference is
-// a candidate, in `compared.json` with both results, and fails the run (`kyber_corpus.compared` has them all).
+// in order is listed apart, since a statement without a total order may return them in any; so is one that a fresh run
+// planned as the worker plans (no parallel workers, no index-only scan) agrees with, as EXPLAIN's text does, and one
+// gone at a later look, which other files' probes writing the same tables leave between two of their commits. Every
+// other difference is a candidate, in `compared.json` with both results, and fails the run (`kyber_corpus.compared`
+// has them all). A step's row goes back as it was even when its check fails, and the server caps each session's
+// temporary files, since a change can make a file's next statement endless.
 //
 // With --untemp, a file's temporary tables become ordinary ones in a schema of the file's own, since a live query
 // cannot see a session's temporary table: more statements then reach the worker's plans and the decoder.
@@ -216,6 +220,10 @@ const setup = async (): Promise<void> => {
   psql(`drop database if exists ${db}`, "postgres");
   psql(`create database ${db} template template0 encoding 'UTF8' lc_collate 'C' lc_ctype 'C'`, "postgres");
   psql(readFileSync(join(import.meta.dirname, "corpus-probe.sql"), "utf8"));
+  // A probe's change can make a file's next statement endless, as an edge that closes a cycle does a recursive query
+  // with no cycle check, and its temporary files would fill the disk: 1 GB a session, the worker's included.
+  psql("alter system set temp_file_limit = '1GB'", "postgres");
+  psql("select pg_reload_conf()", "postgres");
 };
 
 const run = (name: string, path: string, cwd: string, env: NodeJS.ProcessEnv): Promise<{ name: string; probes: number; exit: number | null; seconds: number }> =>
@@ -327,6 +335,8 @@ if (args.contrib) {
   }
 }
 
+psql("alter system reset temp_file_limit", "postgres");
+psql("select pg_reload_conf()", "postgres");
 const final = scanServer(args.log!, logStart);
 const kinds = psql("select kind, count(*) from kyber_corpus.outcome group by 1 order by 2 desc");
 const reasons = psql("select count(*), left(detail, 110) from kyber_corpus.outcome where kind in ('refused', 'error', 'rerun-error', 'stuck', 'first-timeout', 'worker-lost', 'probe-error') group by 2 order by 1 desc limit 60");
