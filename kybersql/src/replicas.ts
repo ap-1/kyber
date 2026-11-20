@@ -10,7 +10,7 @@
 // primary. One that writes anyway (through a function) is refused by the replica as read-only,
 // before it has done anything, and runs on the primary instead, once.
 //
-// A replica is read on only while it is a standby of this primary (the same system identifier), in
+// A replica is read on only while it is proven a standby of this primary (the same system identifier, which its role must be able to read), in
 // recovery, on the primary's timeline: each URL must reach one such server per connection, not a
 // pooler that hands one connection's transactions to several.
 import { bare, execute, leadingWord, type Link, type PgHandle, writes } from "./client.ts";
@@ -104,10 +104,18 @@ const REPLICA_ERRORS = new Set(["25006", "40001", "0A000", "55000", "42P01"]);
 /** Errors that say a replica is going away or not there yet: shutting down, starting up, or a connection lost. */
 const REPLICA_GONE = new Set(["57P01", "57P02", "57P03", "57P04"]);
 
-/** Whether a replica's error is the replica's and not the statement's, so that the statement runs on the primary instead. */
+/**
+ * Whether a replica's error is the replica's and not the statement's, so that the statement runs on the primary instead.
+ * A deadlock (40P01) is the replica's only where recovery raised it: a statement that waits for a lock while it holds a
+ * buffer pin replay is waiting for. Its routine says so, which unlike its message is the same in every language.
+ */
 export function replicaFault(e: unknown): boolean {
-  return replicaGone(e) || REPLICA_ERRORS.has((e as { code?: unknown }).code as string);
+  const { code, routine } = e as { code?: unknown; routine?: unknown };
+  return replicaGone(e) || REPLICA_ERRORS.has(code as string) || (code === "40P01" && routine === "CheckRecoveryConflictDeadlock");
 }
+
+/** The role was refused a function the checks call (`42501`): no read can go to a replica as it until it is granted. */
+const refused = (e: unknown) => (e as { code?: unknown }).code === "42501";
 
 /** Whether a replica's error says the replica cannot be read on for now, so that it is passed over. */
 export function replicaGone(e: unknown): boolean {
@@ -127,8 +135,8 @@ export class Replicas {
 
   /** The primary's system identifier, read with its first position. */
   #system: string | null | undefined;
-  /** Replicas already warned of as standbys of another primary. */
-  readonly #warned = new Set<number>();
+  /** What has been warned of already, so that each is said once: a replica by its place, the primary as -1. */
+  readonly #warned = new Set<string>();
 
   constructor(primary: Link, replicas: readonly Link[]) {
     this.#primary = primary;
@@ -152,12 +160,17 @@ export class Replicas {
     r.system = undefined;
   }
 
-  /** Passes over, for good, a replica that is a standby of another primary, and says so once. */
-  disown(r: Replica, system: string, primary: string): void {
+  /** Passes over, for good, a replica that is not proven a standby of this primary, and says why once. */
+  disown(r: Replica, why: string): void {
     r.skipUntil = Number.POSITIVE_INFINITY;
-    if (this.#warned.has(r.index)) return;
-    this.#warned.add(r.index);
-    process.emitWarning(`replicas[${r.index}] is not a standby of the primary (its system identifier is ${system}, the primary's ${primary}): no read goes to it`, "KyberWarning");
+    this.warn(`disown ${r.index}`, `replicas[${r.index}] ${why}: no read goes to it`);
+  }
+
+  /** A warning, once for each key. */
+  warn(key: string, message: string): void {
+    if (this.#warned.has(key)) return;
+    this.#warned.add(key);
+    process.emitWarning(message, "KyberWarning");
   }
 
   /**
@@ -202,8 +215,9 @@ export class Replicas {
       if (!known) return undefined;
       this.#sizes = known;
       return { lsn: lastRecordEnd(lsn, known.segment, known.block), timeline, system: this.#system ?? null };
-    } catch {
-      // The read on the primary meets whatever this was.
+    } catch (e) {
+      // The read on the primary meets whatever this was. A role refused the position reads only there, and is told so.
+      if (refused(e)) this.warn("position", `the primary refused its WAL position (${(e as Error).message}): every read runs on the primary. The role needs EXECUTE on pg_current_wal_insert_lsn() and pg_walfile_name()`);
       return undefined;
     }
   }
@@ -268,13 +282,14 @@ export function reserveReplica(r: Replica, signal: AbortSignal | undefined): Pro
   });
 }
 
-/** What a replica's checks said: it has the position; it has not, within WAIT_MS; or it is not following the primary (another timeline, out of recovery, another system), and is passed over. */
+/** What a replica's checks said: it has the position; it has not, within WAIT_MS; or it is not following the primary (another timeline, out of recovery, another system), or the role may not run them, and is passed over. */
 export type Verdict = "ok" | "behind" | "off";
 
 /**
  * Learns, once per replica and again after it was passed over, its version and system identifier,
- * within ANSWER_MS: undefined where it did not answer in time. "off" where it is a standby of
- * another primary.
+ * within ANSWER_MS: undefined where it did not answer in time. "off" where it is not proven a
+ * standby of this primary: another cluster's, or one whose system identifier, or the primary's,
+ * the role may not read.
  */
 export async function learnReplica(replicas: Replicas, r: Replica, h: PgHandle, position: Position): Promise<"ok" | "off" | undefined> {
   if (r.version === undefined) {
@@ -289,8 +304,14 @@ export async function learnReplica(replicas: Replicas, r: Replica, h: PgHandle, 
     if (system === undefined) return undefined;
     r.system = system;
   }
-  if (r.system !== null && position.system !== null && r.system !== position.system) {
-    replicas.disown(r, r.system, position.system);
+  // A server whose cluster cannot be proven is never read on: a standby of another cluster passes every other check once it is further along.
+  if (position.system === null || r.system === null) {
+    const whose = position.system === null ? "the primary's" : "its";
+    replicas.disown(r, `cannot be proven a standby of the primary, since ${whose} system identifier cannot be read. The role needs EXECUTE on pg_control_system() on the primary and the replica`);
+    return "off";
+  }
+  if (r.system !== position.system) {
+    replicas.disown(r, `is not a standby of the primary (its system identifier is ${r.system}, the primary's ${position.system})`);
     return "off";
   }
   return "ok";
@@ -315,9 +336,9 @@ function within<T>(p: Promise<T>, ms = ANSWER_MS): Promise<T | undefined> {
  * Before 19 the loop holds a snapshot while it polls, which can hold back the replay of a cleanup
  * record that conflicts with it, for WAIT_MS at most; WAIT FOR LSN holds none.
  */
-export function checkReplica(r: Replica, h: PgHandle, position: Position): { readonly verdict: Promise<Verdict> } {
+export function checkReplica(replicas: Replicas, r: Replica, h: PgHandle, position: Position): { readonly verdict: Promise<Verdict> } {
   const lsn = formatLsn(position.lsn);
-  // The timeline of a replica's last restartpoint, which any role may read: after a switch it may still be the old one for a while, which only sends reads to the primary.
+  // The timeline of a replica's last restartpoint, which PUBLIC may read unless it is revoked: after a switch it may still be the old one for a while, which only sends reads to the primary.
   const timeline = execute(h, `select timeline_id = ${position.timeline} from pg_control_checkpoint()`, []).then((x) => x.rows[0]?.[0] === "t");
   let reached: Promise<boolean>;
   if (r.version! >= WAITS_FROM) {
@@ -336,7 +357,11 @@ export function checkReplica(r: Replica, h: PgHandle, position: Position): { rea
   }
   const verdict = Promise.all([reached, timeline]).then(
     ([at, same]): Verdict => (!same ? "off" : at ? "ok" : "behind"),
-    (e: unknown): Verdict => (e instanceof Error && e.message === "not in recovery") || replicaGone(e) ? "off" : "behind",
+    (e: unknown): Verdict => {
+      // A role refused a function the checks call: passed over, and told so once.
+      if (refused(e)) replicas.warn(`refused ${r.index}`, `replicas[${r.index}] refused its checks (${(e as Error).message}): its reads run on the primary. The role needs EXECUTE on pg_control_checkpoint(), and before Postgres 19 on pg_last_wal_replay_lsn() and pg_is_in_recovery()`);
+      return (e instanceof Error && e.message === "not in recovery") || replicaGone(e) || refused(e) ? "off" : "behind";
+    },
   );
   return { verdict: within(verdict, WAIT_MS + ANSWER_MS).then((v) => v ?? "off") };
 }

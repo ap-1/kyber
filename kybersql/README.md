@@ -170,6 +170,17 @@ await db.transaction(async (tx) => {});                              // always t
 
 Before each replica read, the client asks the primary for its WAL insert position. Reads that start while an ask is on its way share the next one. On Postgres 19 the replica waits up to 50 ms to replay that position (`WAIT FOR LSN`), in the same round trip as the statement and on a connection reserved for it. Before 19 the replica polls its own replay position every millisecond for up to 50 ms instead, in the same round trip.
 
+The checks call these functions, which Postgres grants to `PUBLIC`. Where the role may not run one, its reads run on the primary and a warning names the function.
+
+```sql
+-- on the primary
+pg_current_wal_insert_lsn(), pg_walfile_name(pg_lsn), pg_control_system()
+-- on each replica
+pg_control_system(), pg_control_checkpoint()
+-- on each replica, before Postgres 19
+pg_last_wal_replay_lsn(), pg_is_in_recovery()
+```
+
 A `db.query()` or `db.as(…).query()` goes to the replicas in turn when its statement starts with `SELECT`, `WITH`, `VALUES` or `TABLE`. Everything else runs on the primary:
 
 - transactions, writes, and `SHOW`;
@@ -190,9 +201,10 @@ In each of those cases the replica keeps getting reads. In these it is skipped f
 - it is on another timeline than the primary, for a while after a failover;
 - it is out of recovery;
 - it is shutting down or starting;
-- it cannot be reached, or its checks have not answered within a second.
+- it cannot be reached, or its checks have not answered within a second;
+- its role may not run one of the checks.
 
-A replica whose system identifier is not the primary's, a standby of another cluster, is never read on, and a warning names it. Any other error is the statement's own, and is returned as it is.
+A replica that is not proven a standby of the primary is never read on, and a warning names it: a standby of another cluster, or a server whose system identifier the role may not read, on the primary or the replica. Any other error is the statement's own, and is returned as it is.
 
 Each replica URL must reach one server for each connection. A transaction pooler in front of several standbys could run the check on one and the statement on another. Each replica has a pool of `max` connections. Live queries do not use `replicas`: they run where `watchUrl` says.
 

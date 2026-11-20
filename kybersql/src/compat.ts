@@ -1156,7 +1156,7 @@ async function onReplica(p: Parts, replicas: Replicas, q: Query, as: As | undefi
   }
   if (q.settled) return void h.release();
   const on = h as unknown as PgSql;
-  const check = checkReplica(replica, h, position);
+  const check = checkReplica(replicas, replica, h, position);
   const b = as ? behind(on, as, q) : undefined;
   const copy = b ? b.sent : copyOn(on, q).execute();
   const result: Promise<unknown> = b ? b.result : copy;

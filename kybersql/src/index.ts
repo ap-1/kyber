@@ -332,7 +332,7 @@ async function onReplica<T>(replicas: Replicas, s: Statement<T>, as: As | undefi
     if (signal?.aborted) throw signal.reason;
     return primary();
   }
-  const check = checkReplica(replica, h, position);
+  const check = checkReplica(replicas, replica, h, position);
   const gate = new AbortController();
   const cancel: Cancel = { signal: gate.signal };
   const ran = run(h, replica.link, { ...s, cancel }, "alone", as);
