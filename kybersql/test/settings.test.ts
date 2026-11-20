@@ -296,12 +296,12 @@ describe("a live query's settings", { skip }, () => {
   });
 
   test("what startup parameters give a session", () => {
-    assert.deepEqual(sessionSettings({ application_name: "x", client_encoding: "LATIN1", role: "r", options: "-csearch_path=a --lock-timeout=1s -c a.b=c\\ d" }), { search_path: "a", lock_timeout: "1s", "a.b": "c d", DateStyle: "ISO" });
-    assert.deepEqual(sessionSettings({ "kyber.max_result_rows": "5" }), { DateStyle: "ISO" });
-    assert.deepEqual(sessionSettings({ DateStyle: "German", options: "-c DateStyle=SQL" }), { DateStyle: "German" });
-    assert.deepEqual(sessionSettings({ options: "-c DateStyle=SQL" }), { DateStyle: "ISO" });
+    assert.deepEqual(sessionSettings({ application_name: "x", client_encoding: "LATIN1", role: "r", options: "-csearch_path=a --lock-timeout=1s -c a.b=c\\ d" }), { search_path: "a", lock_timeout: "1s", "a.b": "c d", DateStyle: "ISO", IntervalStyle: "postgres", extra_float_digits: "1" });
+    assert.deepEqual(sessionSettings({ "kyber.max_result_rows": "5" }), { DateStyle: "ISO", IntervalStyle: "postgres", extra_float_digits: "1" });
+    assert.deepEqual(sessionSettings({ DateStyle: "German", options: "-c DateStyle=SQL" }), { DateStyle: "German", IntervalStyle: "postgres", extra_float_digits: "1" });
+    assert.deepEqual(sessionSettings({ options: "-c DateStyle=SQL" }), { DateStyle: "ISO", IntervalStyle: "postgres", extra_float_digits: "1" });
     assert.throws(() => sessionSettings({ options: "-B 100" }), /-c name=value/);
-    assert.deepEqual(sessionSettings({ options: "endpoint=ep-cool-darkness-123456 -c search_path=a" }), { search_path: "a", DateStyle: "ISO" });
+    assert.deepEqual(sessionSettings({ options: "endpoint=ep-cool-darkness-123456 -c search_path=a" }), { search_path: "a", DateStyle: "ISO", IntervalStyle: "postgres", extra_float_digits: "1" });
   });
 
   test("a role's DateStyle under the one a client pins, and a role's text settings", async () => {
@@ -314,6 +314,22 @@ describe("a live query's settings", { skip }, () => {
       await session(R, (c) => same(c, whole));
     } finally {
       await sql.query(`alter role ${R} reset all`);
+    }
+  });
+
+  test("a database's IntervalStyle and extra_float_digits change no value this client reads, awaited or live", async () => {
+    const text = "select (0.1::float8 + 0.2::float8) as f, '-1 day 2 hours'::interval as i, id from public.t order by id";
+    await sql.query(`alter database ${name} set extra_float_digits = 0`);
+    await sql.query(`alter database ${name} set IntervalStyle = 'sql_standard'`);
+    try {
+      await session(undefined, async (c) => {
+        const [row] = (await c.query<{ f: number; i: string }>(text)) as [{ f: number; i: string }];
+        assert.deepEqual([row.f, row.i], [0.30000000000000004, "P-1DT2H"]);
+        await same(c, text);
+      });
+    } finally {
+      await sql.query(`alter database ${name} reset extra_float_digits`);
+      await sql.query(`alter database ${name} reset IntervalStyle`);
     }
   });
 
@@ -331,17 +347,17 @@ describe("a live query's settings", { skip }, () => {
   });
 
   test("a reload reaches a running query, a value folded into its plan and one the worker's login had set", async () => {
-    await sql.query("create or replace function folded_digits() returns text language sql immutable as $$ select current_setting('extra_float_digits') $$");
-    const text = "select current_setting('extra_float_digits') as now, folded_digits() as folded, id from public.t order by id";
+    await sql.query("create or replace function folded_cost() returns text language sql immutable as $$ select current_setting('seq_page_cost') $$");
+    const text = "select current_setting('seq_page_cost') as now, folded_cost() as folded, id from public.t order by id";
     const until = async (live: { data: { now: string; folded: string }[] }, want: string) => {
       for (let i = 0; i < 200 && (live.data[0]!.now !== want || live.data[0]!.folded !== want); i++) await sleep(25);
       assert.deepEqual([live.data[0]!.now, live.data[0]!.folded], [want, want]);
     };
     const reload = async (value: string | null) => {
-      await admin.query(value === null ? "alter system reset extra_float_digits" : `alter system set extra_float_digits = ${value}`);
+      await admin.query(value === null ? "alter system reset seq_page_cost" : `alter system set seq_page_cost = ${value}`);
       await admin.query("select pg_reload_conf()");
     };
-    await sql.query(`alter role postgres in database ${name} set extra_float_digits = 2`);
+    await sql.query(`alter role postgres in database ${name} set seq_page_cost = 3`);
     try {
       await session(R, async (c) => {
         const live = await c.watch<{ now: string; folded: string }>(text);
@@ -351,8 +367,8 @@ describe("a live query's settings", { skip }, () => {
             await sql.query("update public.t set who = who");
             await live.sync();
           }
-          await reload("-1");
-          await until(live, "-1");
+          await reload("2");
+          await until(live, "2");
           await reload(null);
           await until(live, "1");
         } finally {
@@ -361,7 +377,7 @@ describe("a live query's settings", { skip }, () => {
       });
     } finally {
       await reload(null);
-      await sql.query(`alter role postgres in database ${name} reset extra_float_digits`);
+      await sql.query(`alter role postgres in database ${name} reset seq_page_cost`);
     }
   });
 

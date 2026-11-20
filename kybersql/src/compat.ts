@@ -295,8 +295,8 @@ export function postgres(a?: string | CompatOptions, b?: CompatOptions): Sql<{}>
   const inner = instance(url, options);
   const parsed = inner.options as Options;
   const max = Math.max(1, parsed.max);
-  // A live query runs under the settings a query of this instance would: its connection's, and the options it starts with.
-  const session = () => sessionSettings(parsed.connection);
+  // A live query runs under the settings a query of this instance would: its connection's, and the options it starts with. postgres.js pins nothing, so a role's or a database's default reaches both alike.
+  const session = () => sessionSettings(parsed.connection, {});
   // As many connections as the instance's, opened as they are needed: subscribing and unsubscribing hundreds of live queries waits on them.
   const own = linkOf(url, ownOptions(options, max), session);
   const watching = watchUrl ? linkOf(watchUrl, ownOptions(elsewhere(options), max), session) : undefined;

@@ -385,6 +385,23 @@ describe("the postgres.js-compatible sql", { skip }, () => {
       }
     });
 
+    test("a database's IntervalStyle and extra_float_digits reach its live rows as they reach its awaited ones", async () => {
+      await sql`alter database kyber_test_compat set IntervalStyle = 'sql_standard'`;
+      await sql`alter database kyber_test_compat set extra_float_digits = 0`;
+      const c = postgres(db, { max: 2, onnotice: () => {} });
+      try {
+        const query = () => c`select '-1 day 2 hours'::interval as i, 0.1::float8 + 0.2::float8 as f`;
+        const awaited = await query();
+        assert.deepEqual([...awaited], [{ i: "-1 2:00:00", f: 0.3 }]);
+        await using live = await query().watch();
+        assert.deepEqual(live.initialData, [...awaited]);
+      } finally {
+        await c.end();
+        await sql`alter database kyber_test_compat reset IntervalStyle`;
+        await sql`alter database kyber_test_compat reset extra_float_digits`;
+      }
+    });
+
     test("kybersql:live hears each first result and each delivery", async () => {
       const heard: LiveTrace[] = [];
       const listen = (m: unknown) => heard.push(m as LiveTrace);

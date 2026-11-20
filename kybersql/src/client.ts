@@ -22,7 +22,7 @@
 import tls from "node:tls";
 import postgres from "postgres";
 import { fieldsByCode, translate } from "./errors.ts";
-import { type ConnectionOptions, sessionSettings } from "./options.ts";
+import { type ConnectionOptions, DECODED, sessionSettings } from "./options.ts";
 import { decoderFor } from "./values.ts";
 
 /** A column of a result. */
@@ -661,8 +661,8 @@ function pgOptions(o: ConnectionOptions, max: number): postgres.Options<Record<s
     fetch_types: false,
     // Parameters go as the text they are. Where postgres.js learns a parameter's type from the server, as a retry does, it writes each for that type, and of its types only `json` would write a string again, as a JSON string.
     types: { json: { to: 114, from: [114, 3802], serialize: asIs, parse: asIs } },
-    // DateStyle is pinned for the decoders: a role's default could otherwise change a date's text.
-    connection: { DateStyle: "ISO", ...o.params },
+    // What the decoders read is pinned (identity.ts lists it): a role's or a database's default could otherwise change a date's, an interval's or a float's text, the last to fewer digits than it holds.
+    connection: { ...DECODED, ...o.params },
     onnotice: o.onnotice ? (n) => o.onnotice!(fieldsByCode(n as unknown as Record<string, unknown>)) : false,
   };
 }

@@ -168,26 +168,30 @@ describe("the delta path's hazards", { skip }, () => {
     ));
 
   test("a sort value that moves while its row prints the same: at extra_float_digits 0, 0.3 and 0.30000000000000004 print alike", async () => {
-    // A role's own setting, which a subscriber's identity cannot set: the worker takes it as a login would.
+    // A client's own connection setting, over the digits the class pins for its decoders: its live queries take it, as its sessions do.
+    const lossy = new Postgres(db, { max: 2, connection: { extra_float_digits: "0" } });
     await sql.query("do $$ begin if not exists (select from pg_roles where rolname = 'kyber_hazard_floats') then create role kyber_hazard_floats nologin; end if; end $$");
-    await sql.query("alter role kyber_hazard_floats set extra_float_digits = 0");
     for (const q of ["create table f18 (id int primary key, owner int not null, x float8)", "create index on f18 (owner)", "insert into f18 values (100001, 1, 0.3), (100002, 1, 0.3), (100003, 2, 0.3)", "insert into f18 select g, 3, 1 from generate_series(1, 2000) g", "analyze f18", "grant select on f18 to kyber_hazard_floats"]) await sql.query(q);
     const text = "select id, x from f18 where owner = 1 and x < 1 order by x";
-    const fresh = () => sql.transaction(async (tx) => {
-      await tx.query("set local extra_float_digits = 0");
+    const fresh = () => lossy.transaction(async (tx) => {
       await tx.query("set local role kyber_hazard_floats");
       return await tx.query(text);
     });
-    const live = await sql.as({ role: "kyber_hazard_floats" }).watch(text, []);
-    await live.sync();
-    const a = await server();
-    for (const write of ["update f18 set x = 0.30000000000000004 where id = 100002", "update f18 set x = 0.3000000000000001 where id = 100001", "update f18 set x = 0.30000000000000004 where id = 100002", "update f18 set x = 0.3 where id = 100001"]) {
-      await sql.query(write);
+    try {
+      const live = await lossy.as({ role: "kyber_hazard_floats" }).watch(text, []);
       await live.sync();
-      assert.deepEqual(live.data, await fresh(), `after ${write}`);
+      const a = await server();
+      for (const write of ["update f18 set x = 0.30000000000000004 where id = 100002", "update f18 set x = 0.3000000000000001 where id = 100001", "update f18 set x = 0.30000000000000004 where id = 100002", "update f18 set x = 0.3 where id = 100001"]) {
+        await sql.query(write);
+        await live.sync();
+        assert.deepEqual(live.data, await fresh(), `after ${write}`);
+      }
+      assert.deepEqual(live.data.map((r) => r.x), [0.3, 0.3], "read at the client's digits");
+      assert.ok((await server()).deltas > a.deltas, "the path took some of them");
+      await live.close();
+    } finally {
+      await lossy.end();
     }
-    assert.ok((await server()).deltas > a.deltas, "the path took some of them");
-    await live.close();
   });
 
   test("a sort value that moves while its row prints the same: two overloads of one name as regproc", () =>
