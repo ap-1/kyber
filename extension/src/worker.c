@@ -63,6 +63,7 @@
 #include "access/table.h"
 #include "access/xact.h"
 #include "access/xlog.h"
+#include "access/xlog_internal.h"
 #include "access/xlogreader.h"
 #if PG_VERSION_NUM >= 150000
 #include "access/xlogrecovery.h"
@@ -1595,6 +1596,26 @@ kyber_next(PG_FUNCTION_ARGS)
 }
 
 /*
+ * The end of the last record inserted: where the next record begins, or at a page boundary the
+ * page's start rather than the position past its header. GetXLogInsertEndRecPtr() returns it from
+ * the minor releases of May 2026 on (14.23, 15.18, 16.14, 17.10, 18.4), and a library that calls it
+ * fails to load on every release before them, Neon's public images among them. So it is computed
+ * from the insert position, which every release has: that differs only past a page's header, the
+ * long one at a segment's start and the short one at any other page's.
+ */
+static XLogRecPtr
+insert_end(void)
+{
+	XLogRecPtr	p = GetXLogInsertRecPtr();
+
+	if (XLogSegmentOffset(p, wal_segment_size) == SizeOfXLogLongPHD)
+		return p - SizeOfXLogLongPHD;
+	if (p % XLOG_BLCKSZ == SizeOfXLogShortPHD && XLogSegmentOffset(p, wal_segment_size) > XLOG_BLCKSZ)
+		return p - SizeOfXLogShortPHD;
+	return p;
+}
+
+/*
  * A position in the WAL past the commit of every transaction visible now, flushed so that
  * decoding reaches it: a commit made with synchronous_commit off is visible before its record is
  * flushed, so the flush position alone could fall short of it. It is the end of the last record
@@ -1612,7 +1633,7 @@ kyber_position(PG_FUNCTION_ARGS)
 	refuse_in_worker();
 	if (RecoveryInProgress())
 		PG_RETURN_LSN(GetXLogReplayRecPtr(NULL));
-	position = GetXLogInsertEndRecPtr();
+	position = insert_end();
 	XLogFlush(position);
 	PG_RETURN_LSN(position);
 }
@@ -2960,7 +2981,7 @@ static int
 read_worker_page(XLogReaderState *state, XLogRecPtr targetPagePtr, int reqLen, XLogRecPtr targetRecPtr, char *cur_page)
 {
 	if (!in_recovery && targetPagePtr + reqLen > flush_ptr())
-		XLogFlush(Min(targetPagePtr + reqLen, GetXLogInsertEndRecPtr()));
+		XLogFlush(Min(targetPagePtr + reqLen, insert_end()));
 	return read_local_xlog_page(state, targetPagePtr, reqLen, targetRecPtr, cur_page);
 }
 
@@ -3050,6 +3071,21 @@ abandon_check(void)
 }
 
 /*
+ * The reader routines a decoding context was made with, set again. A fork can swap them in every
+ * context it starts: Neon's library does once its safekeepers are set, on a read replica as on a
+ * primary, and its reader waits for a safekeeper that only a primary's WAL proposer names, so on a
+ * replica a slot was never made. The worker's slot is temporary and made after this server started,
+ * so every byte it decodes is in this server's pg_wal, which the slot holds.
+ */
+static void
+keep_own_reader(XLogReaderState *reader, XLogPageReadCB page_read)
+{
+	reader->routine.page_read = page_read;
+	reader->routine.segment_open = wal_segment_open;
+	reader->routine.segment_close = wal_segment_close;
+}
+
+/*
  * The slot. Temporary: nothing of it outlives its worker, or is left for a server restarted without
  * kyber, with wal_level = replica, under pg_upgrade or as a copy of the cluster, and it holds WAL only
  * while its worker reads it. Making it waits for every transaction running now to end, which only a
@@ -3091,6 +3127,7 @@ make_slot(const char *name)
 												.segment_close = wal_segment_close),
 									 NULL, NULL, NULL);
 #endif
+	keep_own_reader(init->reader, read_local_xlog_page);
 	DecodingContextFindStartpoint(init);
 	FreeDecodingContext(init);
 	disable_timeout(abandon_timeout, false);
@@ -3117,6 +3154,7 @@ start_decoding(void)
 											.segment_open = wal_segment_open,
 											.segment_close = wal_segment_close),
 								 worker_prepare_write, worker_write, NULL);
+	keep_own_reader(dctx->reader, read_worker_page);
 	MemoryContextSwitchTo(old);
 	disallow_plugin();
 	confirmed = MyReplicationSlot->data.confirmed_flush;
@@ -6476,7 +6514,7 @@ delta_check_judge(LiveQuery *q, LiveResult *result, uint64 before)
 	/* What found it is the check that began these differences, not one that came again to see whether a commit explains them. */
 	if (d->check_retries == 0)
 		d->scrub_found = by_scrub;
-	d->suspect_lsn = GetXLogInsertEndRecPtr();
+	d->suspect_lsn = insert_end();
 	if (!RecoveryInProgress())
 		XLogFlush(d->suspect_lsn);
 	d->suspect_hit = false;
@@ -7570,12 +7608,12 @@ probe_catch_up(bool *advanced)
 	{
 		uint64		done = pg_atomic_read_u64(&my_db->async_done);
 
-		XLogFlush(GetXLogInsertEndRecPtr());
+		XLogFlush(insert_end());
 		probe_async_flushed = done;
 	}
 	/* Without the preload no backend counts its asynchronous commits, so whatever is not yet flushed is: nothing is done when nothing is. A standby's records are replayed, each one flushed. */
 	else if (!kyber_preloaded && !RecoveryInProgress())
-		XLogFlush(GetXLogInsertEndRecPtr());
+		XLogFlush(insert_end());
 	end = flush_ptr();
 	decode_to(end);
 	*advanced = dctx->reader->EndRecPtr != before;
