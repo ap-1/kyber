@@ -121,8 +121,13 @@ export function replicaFault(e: unknown): boolean {
   return replicaGone(e) || REPLICA_ERRORS.has(code as string) || (code === "40P01" && routine === "CheckRecoveryConflictDeadlock");
 }
 
-/** The role was refused a function the checks call (`42501`): no read can go to a replica as it until it is granted. */
-const refused = (e: unknown) => (e as { code?: unknown }).code === "42501";
+/**
+ * A function the checks call that this server will not run, for good: refused to the role (42501), not supported on
+ * this host (0A000: Aurora's `pg_last_wal_replay_lsn()`), or not in this configuration (55000: Aurora's
+ * `pg_current_wal_insert_lsn()` without logical replication). No read can go to a replica until that changes.
+ */
+const refused = (e: unknown) => ["42501", "0A000", "55000"].includes((e as { code?: unknown }).code as string);
+const grant = (e: unknown, functions: string) => ((e as { code?: unknown }).code === "42501" ? ` The role needs EXECUTE on ${functions}` : "");
 
 /** Whether a replica's error says the replica cannot be read on for now, so that it is passed over. */
 export function replicaGone(e: unknown): boolean {
@@ -224,7 +229,7 @@ export class Replicas {
       return { lsn: lastRecordEnd(lsn, known.segment, known.block), timeline, system: this.#system ?? null };
     } catch (e) {
       // The read on the primary meets whatever this was. A role refused the position reads only there, and is told so.
-      if (refused(e)) this.warn("position", `the primary refused its WAL position (${(e as Error).message}): every read runs on the primary. The role needs EXECUTE on pg_current_wal_insert_lsn() and pg_walfile_name()`);
+      if (refused(e)) this.warn("position", `the primary refused its WAL position (${(e as Error).message}): every read runs on the primary.${grant(e, "pg_current_wal_insert_lsn() and pg_walfile_name()")}`);
       return undefined;
     }
   }
@@ -370,7 +375,7 @@ export function checkReplica(replicas: Replicas, r: Replica, h: PgHandle, positi
     ([at, same]): Verdict => (!same ? "off" : at ? "ok" : "behind"),
     (e: unknown): Verdict => {
       // A role refused a function the checks call: passed over, and told so once.
-      if (refused(e)) replicas.warn(`refused ${r.index}`, `replicas[${r.index}] refused its checks (${(e as Error).message}): its reads run on the primary. The role needs EXECUTE on pg_control_checkpoint(), and before Postgres 19 on pg_last_wal_replay_lsn() and pg_is_in_recovery()`);
+      if (refused(e)) replicas.warn(`refused ${r.index}`, `replicas[${r.index}] refused its checks (${(e as Error).message}): its reads run on the primary.${grant(e, "pg_control_checkpoint(), and before Postgres 19 on pg_last_wal_replay_lsn() and pg_is_in_recovery()")}`);
       return (e instanceof Error && e.message === "not in recovery") || replicaGone(e) || refused(e) ? "off" : "behind";
     },
   );
