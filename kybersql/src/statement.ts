@@ -20,7 +20,7 @@ export function fromStandard<T>(value: unknown, input: unknown, cancel: Cancel |
     throw new TypeError("This query takes no input, so what was passed for it would be dropped: options go after it, as query(q, undefined, { signal })");
   for (const p of params)
     if (p !== null && typeof p !== "string") throw new TypeError(`A Postgres query's encode must return text or null, not ${typeof p}`);
-  return { text: q.text, params: params as (string | null)[], decode: (rows) => q.decode(rows) as T, cancel, ...(q.key ? { key: q.key } : {}), ordered: q.ordered === true, ...(q.cardinality ? { cardinality: q.cardinality } : {}), ...typedOf<T>(q) };
+  return { text: q.text, params: params as (string | null)[], decode: (rows) => q.decode(rows) as T, cancel, source: q, ...(q.key ? { key: q.key } : {}), ordered: q.ordered === true, ...(q.cardinality ? { cardinality: q.cardinality } : {}), ...typedOf<T>(q) };
 }
 
 /** A typed query's columns as parsers, one function for the query, each column by its name. */

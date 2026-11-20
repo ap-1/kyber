@@ -72,6 +72,7 @@ The [quickstart](docs/quickstart.md) goes from nothing to a live query, every st
 | [Quickstart](docs/quickstart.md) | Install, create the extension, watch a query |
 | [Should I use this?](docs/should-i-use-this.md) | Kyber beside polling, LISTEN/NOTIFY, Supabase Realtime, Neon Realtime, Electric, Zero, Convex and Hasura |
 | [Production](docs/production.md) | The settings to know, who may run live queries, a standby, memory, monitoring, upgrades |
+| [Many subscribers and games](docs/many-subscribers.md) | One live query for thousands of sockets, access at join, per-tick state |
 | [The driver](kybersql/README.md) | `kybersql`: queries, transactions, identities, and live queries in full |
 | [The extension](extension/README.md) | Its functions, every setting, and what each part does |
 | [Design](docs/design.md) | How live queries work, what they refuse, and what was measured |

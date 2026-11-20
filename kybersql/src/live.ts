@@ -8,7 +8,7 @@ import { randomBytes } from "node:crypto";
 import diagnostics from "node:diagnostics_channel";
 import { type Cancel, execute, type Field, type Link, type PgClient, type PgHandle, type Result, type Typed } from "./client.ts";
 import { Digest } from "./digest.ts";
-import { diff } from "./diff.ts";
+import { diff, type Edit } from "./diff.ts";
 import type { StandardQueryV1 } from "./standard.ts";
 import { encode } from "./values.ts";
 
@@ -53,6 +53,13 @@ export interface Statement<T> {
    * its name, which postgres.js runs as it reads each value, and the output of the rows built so.
    */
   typed?: { decoders: Typed; names: readonly string[]; output(rows: readonly Record<string, unknown>[]): T };
+  /**
+   * What decodes its rows: the client's row decoder, or the Standard Query. Live queries share a
+   * subscription only where it is the same, since two decoders of one statement are two results.
+   */
+  source?: object;
+  /** Whether `decode` maps each row alone, so that some rows decode as they would among all: SQL written by hand. */
+  rowwise?: boolean;
 }
 
 type RowOf<T> = T extends readonly (infer R)[] ? R : never;
@@ -155,6 +162,12 @@ export interface LiveQueryOptions<T, L extends boolean = ListOf<T>> {
    * called for a `close()`, or for the client's `end()`.
    */
   onError?: (error: unknown) => void;
+  /**
+   * `false` gives this live query a subscription of its own. By default, live queries of one client
+   * with the same statement, parameters and identity share one subscription, which the worker
+   * reruns and delivers once, and each handle still has its own `data`, events and readers.
+   */
+  share?: boolean;
 }
 
 type Of<E, K> = Extract<E, { kind: K }>;
@@ -290,7 +303,10 @@ export interface LiveQuery<T, L extends boolean = ListOf<T>> extends AsyncIterab
   close(): Promise<void>;
 }
 
-/** The live query behind the handle `watch()` gives: the methods its subscription calls are not the handle's. */
+/**
+ * The live query behind the handle `watch()` gives: the methods its subscription calls are not the
+ * handle's. Handles of one shared subscription each have their own rows, events and readers.
+ */
 class LiveHandle<T> implements LiveQuery<T> {
   readonly #manager: LiveManager;
   readonly #options: WatchOptions<T>;
@@ -298,8 +314,19 @@ class LiveHandle<T> implements LiveQuery<T> {
   #consumers = new Set<Consumer>();
   #closed = false;
   #error: unknown;
+  #failed = false;
   #initial: T | undefined;
   #data: T | undefined;
+  /** The subscription's runs and repairs before this handle's first result, which its counts start after. */
+  #runsAt = 0;
+  #repairsAt = 0;
+  #ended: { runs: number; repairs: number } | undefined;
+  /**
+   * What the subscription makes this handle's next events from: for a list, the rows of its last
+   * result, this handle's own objects in order, which `data` holds too and its caller may change;
+   * for any other result, its last value.
+   */
+  current: unknown;
   #settle: { resolve(q: LiveQuery<T>): void; reject(e: unknown): void } | undefined;
   /** Takes its listener off the options' signal, which may outlive it, holding it and its rows. */
   #unlisten: (() => void) | undefined;
@@ -310,7 +337,7 @@ class LiveHandle<T> implements LiveQuery<T> {
   /** Settles once the first result is in, or the live query failed or closed before it. */
   readonly ready: Promise<LiveQuery<T>>;
 
-  constructor(manager: LiveManager, statement: Statement<T>, options: WatchOptions<T>) {
+  constructor(manager: LiveManager, statement: Statement<T>, options: WatchOptions<T> & Subscribed<T>) {
     this.#manager = manager;
     this.#options = options;
     this.ready = new Promise((resolve, reject) => (this.#settle = { resolve, reject }));
@@ -333,8 +360,26 @@ class LiveHandle<T> implements LiveQuery<T> {
 
   get status(): LiveStatus {
     if (this.#closed) return "closed";
+    // Ended with an error of its own, while its subscription goes on for other handles; the client's end() says closed.
+    if (this.#failed) return "error";
     const status = this.#sub.status;
     return status === "live" && !this.#manager.current(this.#sub) ? "connecting" : status;
+  }
+
+  /** The options' `key`: handles whose key is the same function share their events' shape. */
+  get key(): ((row: never) => unknown) | undefined {
+    return this.#options.key as ((row: never) => unknown) | undefined;
+  }
+
+  get onWaiting(): ((wait: LiveWait) => void) | undefined {
+    return this.#options.onWaiting;
+  }
+
+  /** Whether a delivery's whole result is read: by `onValue`, a reader of batches, or a delivery held, which a reader may yet take. */
+  get needsValue(): boolean {
+    if (this.#held || this.#options.onValue) return true;
+    for (const c of this.#consumers) if (c.mode === "batches") return true;
+    return false;
   }
 
   get initialData(): Readonly<T> {
@@ -346,11 +391,16 @@ class LiveHandle<T> implements LiveQuery<T> {
   }
 
   get runCount(): number {
-    return this.#sub.runs;
+    return this.#ended?.runs ?? this.#sub.runs - this.#runsAt;
   }
 
   get repairCount(): number {
-    return this.#sub.repairs;
+    return this.#ended?.repairs ?? this.#sub.repairs - this.#repairsAt;
+  }
+
+  /** Its counts stop where it ended, though its subscription goes on for other handles. */
+  #stop(): void {
+    this.#ended ??= { runs: this.runCount, repairs: this.repairCount };
   }
 
   [Symbol.asyncIterator](): AsyncIterator<LiveEvent<T>> {
@@ -364,14 +414,25 @@ class LiveHandle<T> implements LiveQuery<T> {
     if (this.#out) return this.#out.then(() => this.sync(options));
     if (this.#error !== undefined) return Promise.reject(this.#error);
     if (this.#closed) return Promise.reject(new LiveError("The live query is closed"));
-    return this.#manager.sync(this.#sub, options.timeout ?? SYNC_TIMEOUT_MS);
+    return this.#own(this.#manager.sync(this.#sub, options.timeout ?? SYNC_TIMEOUT_MS));
   }
 
   awaitTxId(txid: string | bigint, options: SyncOptions = {}): Promise<void> {
     if (this.#out) return this.#out.then(() => this.awaitTxId(txid, options));
     if (this.#error !== undefined) return Promise.reject(this.#error);
     if (this.#closed) return Promise.reject(new LiveError("The live query is closed"));
-    return this.#manager.awaitTxId(this.#sub, String(txid), options.timeout ?? SYNC_TIMEOUT_MS);
+    return this.#own(this.#manager.awaitTxId(this.#sub, String(txid), options.timeout ?? SYNC_TIMEOUT_MS));
+  }
+
+  /** A wait on the subscription, as this handle's: it ends with this handle's own error, or its close, while the subscription goes on for others. */
+  async #own(wait: Promise<void>): Promise<void> {
+    try {
+      await wait;
+    } catch (e) {
+      throw this.#error ?? e;
+    }
+    if (this.#error !== undefined) throw this.#error;
+    if (this.#closed) throw new LiveError("The live query closed before it caught up");
   }
 
   #iterate(mode: Consumer["mode"]): AsyncIterator<any> {
@@ -409,22 +470,16 @@ class LiveHandle<T> implements LiveQuery<T> {
   }
 
   /**
-   * Called by the subscription with the first result, and `again`, which decodes it once more:
-   * one copy is frozen as `initialData`, the other is `data`. A list a Standard Query does not
-   * order totally is refused here, since its rows' positions would not be the result's.
+   * Called by the subscription with this handle's first result: `initial`, frozen, which handles
+   * starting from one result share, and `own`, decoded for this handle alone, which is `data`.
+   * `runsAt` and `repairsAt` are the subscription's counts before it.
    */
-  start(value: T, again: () => T): void {
-    if (this.#sub.statement.ordered === false && isList(this.#sub.statement, value)) {
-      this.#manager.fail(
-        this.#sub,
-        new LiveError(
-          "A watched list needs a total order, so that each row's position is the result's: end the query's ORDER BY with a column, or columns, unique among its rows (a primary key)",
-        ),
-      );
-      return;
-    }
-    this.#initial = deepFreeze(value);
-    this.#data = changeable(again());
+  start(initial: T, own: T, list: boolean, runsAt: number, repairsAt: number): void {
+    this.#initial = initial;
+    this.#data = changeable(own);
+    this.current = list ? [...(own as unknown[])] : own;
+    this.#runsAt = runsAt;
+    this.#repairsAt = repairsAt;
     // `await watch()` goes on in a microtask of this turn, and everything after the first result waits for the next turn: the changes come after the handle, which a handler may use.
     this.#held = [];
     this.#out = new Promise((resolve) =>
@@ -440,13 +495,18 @@ class LiveHandle<T> implements LiveQuery<T> {
     this.#settle = undefined;
   }
 
-  /** Called by the subscription with each delivery of changes, and its rows' text. */
-  deliver(batch: LiveBatch<T>, texts: readonly string[]): void {
+  /**
+   * Called by the subscription with each delivery of changes, its rows' text, and for a list this
+   * handle's rows after it, which the subscription changes again with the next delivery.
+   */
+  deliver(batch: LiveBatch<T>, texts: readonly string[], rows: readonly unknown[] | undefined): void {
+    if (this.#closed) return;
     if (this.#held) {
-      this.#held.push(() => this.deliver(batch, texts));
+      const now = rows && [...rows];
+      this.#held.push(() => this.deliver(batch, texts, now));
       return;
     }
-    this.#apply(batch);
+    this.#apply(batch, rows);
     if (this.#consumers.size > 0) this.#enqueue(batch, texts);
     if (batch.events.length === 0) return;
     const o = this.#options as WatchHandlers<unknown[]> & WatchHandlers<{}>;
@@ -454,14 +514,14 @@ class LiveHandle<T> implements LiveQuery<T> {
       const handler = e.kind === "added" ? o.onAdded : e.kind === "removed" ? o.onRemoved : o.onChanged;
       if (handler) call(handler as (e: unknown) => void, e, this.threw);
       // A handler that threw, or that closed the live query, gets nothing more of the batch.
-      if (this.#sub.closed) return;
+      if (this.#closed || this.#error !== undefined) return;
     }
     if (o.onValue) call(o.onValue as (v: unknown) => void, batch.value, this.threw);
   }
 
-  /** What a handler threw, or what a promise it returned rejected with: the live query ends with it, as with a statement's error, so `onError` and every reader hear of it. */
+  /** What a handler threw, or what a promise it returned rejected with: the live query ends with it, as with a statement's error, so `onError` and every reader hear of it. Other handles of its subscription go on. */
   readonly threw = (e: unknown): void => {
-    if (!this.#sub.closed) this.#manager.fail(this.#sub, e);
+    if (!this.#closed && this.#error === undefined) this.#manager.drop(this.#sub, this, e);
   };
 
   /** Queues a delivery for each reader, and ends one that holds too much. */
@@ -493,11 +553,15 @@ class LiveHandle<T> implements LiveQuery<T> {
     }
   }
 
-  /** `data` brought up to date by a batch's events, in order; a list is changed in place. */
-  #apply(batch: LiveBatch<T>): void {
+  /** `data` brought up to date by a batch's events, in order, to `rows` for a list, which is changed in place. */
+  #apply(batch: LiveBatch<T>, rows: readonly unknown[] | undefined): void {
     const data = this.#data;
-    if (!isList(this.#sub.statement, batch.value) || !Array.isArray(data)) {
+    if (!rows) {
       this.#data = changeable(batch.value);
+      return;
+    }
+    if (!Array.isArray(data)) {
+      this.#data = [...rows] as T;
       return;
     }
     if (!batch.resynced)
@@ -510,9 +574,9 @@ class LiveHandle<T> implements LiveQuery<T> {
         }
       }
     // The events rebuild the result by construction; a result read again after a lost stream is taken whole, row by row, since as arguments a large one would overflow the stack.
-    if (data.length !== (batch.value as unknown[]).length || batch.resynced) {
+    if (data.length !== rows.length || batch.resynced) {
       data.length = 0;
-      for (const row of batch.value as unknown[]) data.push(row);
+      for (const row of rows) data.push(row);
     }
   }
 
@@ -522,7 +586,9 @@ class LiveHandle<T> implements LiveQuery<T> {
       this.#held.push(() => this.fail(e, quietly));
       return;
     }
+    this.#stop();
     this.#error = e;
+    this.#failed = !quietly;
     this.#unlisten?.();
     // watch() rejecting says it, to whoever called it.
     const told = this.#settle !== undefined || quietly;
@@ -543,6 +609,7 @@ class LiveHandle<T> implements LiveQuery<T> {
 
   async close(): Promise<void> {
     if (this.#closed) return;
+    this.#stop();
     this.#closed = true;
     this.#unlisten?.();
     this.#settle?.reject(new LiveError("The live query closed before its first result"));
@@ -552,7 +619,7 @@ class LiveHandle<T> implements LiveQuery<T> {
       c.wake?.();
     }
     this.#consumers.clear();
-    await this.#manager.close(this.#sub);
+    await this.#manager.close(this.#sub, this);
   }
 
   async [Symbol.asyncDispose](): Promise<void> {
@@ -572,22 +639,37 @@ function call(handler: (x: unknown) => unknown, x: unknown, threw: (e: unknown) 
 
 // ---------------------------------------------------------------------------------------------
 
-/** The rows a statement returned, as identities for the comparison. */
+/** A result as the subscription last delivered it. */
 interface State<T> {
   rows: (string | null)[][];
+  fields: Field[];
+  /** The rows decoded once for the subscription: read for its handles' keys, and handed to a handle only where it is the only one. */
   value: T;
   sigs: string[];
-  ids: string[];
+  list: boolean;
 }
 
+/** The handles of a subscription whose `key` is one function, or none: one set of row identities, so one set of edits. */
+interface Group {
+  ids: string[];
+  handles: Set<LiveHandle<any>>;
+}
+
+/**
+ * One kyber subscription and the handles it serves: every `watch()` of this client with the same
+ * statement, decoder, parameters and identity while it lasts, but one that asked for its own.
+ */
 class Subscription<T> {
   readonly id: number;
   readonly statement: Statement<T>;
-  readonly options: Subscribed<T>;
-  readonly query: LiveHandle<T>;
+  readonly as: Subscribed<T>["as"];
+  /** What it is shared by, where it is shared. */
+  readonly key: string | undefined;
   status: LiveStatus = "connecting";
   started = false;
   closed = false;
+  /** Whether its first kyber.subscribe has been sent: a handle that comes after waits for a result as new as itself. */
+  sent = false;
   state: State<T> | undefined;
   /** Whether the next result is one made again: delivered as a resync. */
   resync = false;
@@ -600,12 +682,24 @@ class Subscription<T> {
   repairs = 0;
   /** How many whole results in a row had another digest than the worker's. */
   wholeMismatches = 0;
+  /** Handles that came before it was asked for, waiting for its first result, whose run comes after them. */
+  readonly waiting = new Set<LiveHandle<T>>();
+  /** Handles that came after: each starts from its result once that has caught up with every commit before the handle came. */
+  readonly joining = new Set<LiveHandle<T>>();
+  /** Catches its result up for the handles joining it. */
+  catching: Promise<void> | undefined;
+  /** The handles it delivers to, by their `key`. */
+  readonly groups = new Map<unknown, Group>();
+  /** The `initialData` of the handles that start from one result, frozen once for them all. */
+  frozen: { state: State<T>; value: T } | undefined;
+  /** Its groups' identities by their text, for the result now, so that a group starting from it takes another's list where they agree. */
+  canon: { state: State<T>; ids: Map<string, string[]> } | undefined;
 
-  constructor(id: number, statement: Statement<T>, options: Subscribed<T>, query: LiveHandle<T>) {
+  constructor(id: number, statement: Statement<T>, as: Subscribed<T>["as"], key: string | undefined) {
     this.id = id;
     this.statement = statement;
-    this.options = options;
-    this.query = query;
+    this.as = as;
+    this.key = key;
   }
 
   saw(txids: readonly string[]): void {
@@ -613,6 +707,26 @@ class Subscription<T> {
       this.named.add(t);
       if (this.named.size > 1000) this.named.delete(this.named.values().next().value!);
     }
+  }
+
+  /** Every handle it serves, started or not. */
+  *handles(): Generator<LiveHandle<T>> {
+    yield* this.waiting;
+    yield* this.joining;
+    for (const g of this.groups.values()) yield* g.handles;
+  }
+
+  get empty(): boolean {
+    return this.waiting.size === 0 && this.joining.size === 0 && this.groups.size === 0;
+  }
+
+  /** Whether it had the handle. */
+  detach(h: LiveHandle<T>): boolean {
+    const had = this.waiting.delete(h) || this.joining.delete(h);
+    const g = this.groups.get(h.key);
+    if (!g?.handles.delete(h)) return had;
+    if (g.handles.size === 0) this.groups.delete(h.key);
+    return true;
   }
 }
 
@@ -630,6 +744,11 @@ function formatLsn(lsn: bigint): string {
 function parseLsn(text: string): bigint {
   const [hi, lo] = text.split("/");
   return (BigInt(`0x${hi}`) << 32n) | BigInt(`0x${lo}`);
+}
+
+/** A key's value as a row's identity: text as it is, anything else as JSON, a bigint marked. */
+function identity(k: unknown): string {
+  return typeof k === "string" ? k : JSON.stringify(k, (_, v) => (typeof v === "bigint" ? `${v}n` : v));
 }
 
 /**
@@ -652,6 +771,11 @@ export class LiveManager {
   #routed: Link | undefined;
   #subs = new Map<number, Subscription<any>>();
   #nextId = 1;
+  /** The subscriptions live queries share, by what they are shared by. */
+  #shared = new Map<string, Subscription<any>>();
+  /** A number for each statement's decoder, in the keys of `#shared`. */
+  #sources = new WeakMap<object, number>();
+  #nextSource = 1;
   /** Who waits for the next sign of progress: a delivery, or a result applied. */
   #waiters = new Set<() => void>();
   #starting: Promise<Server> | undefined;
@@ -671,11 +795,6 @@ export class LiveManager {
   /** A live query of `statement`, once its first result is in. */
   subscribe<T>(statement: Statement<T>, options: WatchOptions<T> & Subscribed<T>): Promise<LiveQuery<T>> {
     return new LiveHandle(this, statement, options).ready;
-  }
-
-  /** Ends a live query with an error. */
-  fail(sub: Subscription<any>, e: unknown): void {
-    this.#fail(sub, e);
   }
 
   #wake(): void {
@@ -698,16 +817,27 @@ export class LiveManager {
     });
   }
 
+  /** kyber.position(): past the commit of every transaction visible now and flushed (an asynchronous commit is visible before its record is flushed). */
+  #position(): Promise<bigint> {
+    return this.#query("select kyber.position()::text").then(
+      (r) => parseLsn(r.rows[0]![0]!),
+      async (e) => Promise.reject(await lockedOut(e, (t) => this.#query(t))),
+    );
+  }
+
   /**
    * Resolves once a subscription's result reflects every transaction committed before the call.
-   * The target is kyber.position(), past the commit of every transaction visible now and flushed
-   * (an asynchronous commit is visible before its record is flushed); the worker says when every
-   * result of every commit before it is written. A subscription being made again after its worker
-   * restarted has not caught up until its new result arrives.
+   * The target is kyber.position(); the worker says when every result of every commit before it is
+   * written. A subscription being made again after its worker restarted has not caught up until its
+   * new result arrives.
    */
   async sync(sub: Subscription<any>, timeout: number): Promise<void> {
     const deadline = Date.now() + timeout;
-    const target = parseLsn((await this.#query("select kyber.position()::text").catch(async (e) => Promise.reject(await lockedOut(e, (t) => this.#query(t))))).rows[0]![0]!);
+    await this.#reach(sub, await this.#position(), deadline, timeout);
+  }
+
+  /** Resolves once a subscription's result has caught up with `target`, by `deadline`. */
+  async #reach(sub: Subscription<any>, target: bigint, deadline: number, timeout: number): Promise<void> {
     const server = await this.#start();
     let reached = false;
     for (;;) {
@@ -751,14 +881,70 @@ export class LiveManager {
     }
   }
 
-  open<T>(statement: Statement<T>, options: Subscribed<T>, query: LiveHandle<T>): Subscription<T> {
-    const sub = new Subscription(this.#nextId++, statement, options, query);
+  /**
+   * What a live query is shared by: everything kyber.subscribe is given for it, and what decodes its
+   * rows, so that a handle joining it would have had the same result and events from one of its own;
+   * undefined where it is not shared. The settings the client adds to every live query, its startup
+   * parameters' and its zone, are the client's own, and the same for each.
+   */
+  #keyOf(statement: Statement<unknown>, options: LiveQueryOptions<unknown> & Subscribed<unknown>): string | undefined {
+    if (options.share === false || statement.source === undefined) return undefined;
+    let source = this.#sources.get(statement.source);
+    if (source === undefined) this.#sources.set(statement.source, (source = this.#nextSource++));
+    const as = options.as;
+    return JSON.stringify([source, statement.text, statement.params, as?.role ?? null, as?.settings ? Object.entries(as.settings) : null]);
+  }
+
+  open<T>(statement: Statement<T>, options: WatchOptions<T> & Subscribed<T>, handle: LiveHandle<T>): Subscription<T> {
+    const key = this.#keyOf(statement, options as LiveQueryOptions<unknown> & Subscribed<unknown>);
+    const shared = key === undefined ? undefined : (this.#shared.get(key) as Subscription<T> | undefined);
+    if (shared) {
+      if (!shared.sent) shared.waiting.add(handle);
+      else {
+        shared.joining.add(handle);
+        shared.catching ??= this.#catchUp(shared);
+      }
+      return shared;
+    }
+    const sub = new Subscription(this.#nextId++, statement, options.as, key);
+    sub.waiting.add(handle);
     this.#subs.set(sub.id, sub);
+    if (key !== undefined) this.#shared.set(key, sub);
     void this.#start().then(
       (server) => (sub.closed ? undefined : server.subscribe(sub)),
       (e) => this.#fail(sub, e),
     );
     return sub;
+  }
+
+  /**
+   * Starts the handles that joined a subscription after it was asked for, once its result reflects
+   * every transaction committed before they came, as `sync()` waits: so each first result is as new
+   * as one from a subscription of its own. Those that come meanwhile wait for the next round.
+   */
+  async #catchUp(sub: Subscription<any>): Promise<void> {
+    let until: number | undefined;
+    while (sub.joining.size > 0 && !sub.closed) {
+      const round = [...sub.joining];
+      try {
+        await this.#reach(sub, await this.#position(), Infinity, Infinity);
+      } catch (e) {
+        // Its failure, or its end, reached every handle.
+        if (sub.closed) break;
+        // A connection lost or a server busy for now is asked again, for as long as a subscription being made is.
+        if (retriable(e) && Date.now() < (until ??= Date.now() + NUDGE_MS)) {
+          await new Promise((r) => setTimeout(r, 50).unref());
+          continue;
+        }
+        for (const h of round) if (sub.joining.has(h)) this.drop(sub, h, e);
+        continue;
+      }
+      until = undefined;
+      if (sub.closed) break;
+      for (const h of round) if (sub.joining.delete(h)) this.#begin(sub, h, sub.runs - 1);
+      void this.#release(sub);
+    }
+    sub.catching = undefined;
   }
 
   /** This client's way to the worker, once the server is known to have one: without the extension, a live query refuses to start. */
@@ -799,16 +985,39 @@ export class LiveManager {
     // A handler ended it, by what it threw or by closing it.
     if (sub.closed) return;
     sub.runs++;
-    sub.status = "live";
+    // Every handle of its first result may have ended with an error of its own.
+    if (!sub.closed) sub.status = "live";
   }
 
-  async close(sub: Subscription<any>): Promise<void> {
+  /** Ends a handle: its subscription goes on while another handle has it. */
+  async close(sub: Subscription<any>, handle: LiveHandle<any>): Promise<void> {
+    sub.detach(handle);
+    await this.#release(sub);
+  }
+
+  /** Ends a subscription no handle has any more. */
+  async #release(sub: Subscription<any>): Promise<void> {
+    if (sub.closed || !sub.empty) return;
     sub.closed = true;
     sub.status = "closed";
     this.#subs.delete(sub.id);
+    this.#unshare(sub);
     if (!this.#server) return;
     await this.#server.unsubscribe(sub);
     if (this.#subs.size === 0) await this.#server.stop();
+  }
+
+  #unshare(sub: Subscription<any>): void {
+    if (sub.key !== undefined && this.#shared.get(sub.key) === sub) this.#shared.delete(sub.key);
+  }
+
+  /** Ends one handle with an error, its subscription going on for the others. */
+  drop(sub: Subscription<any>, handle: LiveHandle<any>, e: unknown): void {
+    // A handle ends once: a second handler's throw, held with the first, finds it gone.
+    if (!sub.detach(handle)) return;
+    handle.fail(e);
+    if (liveChannel.hasSubscribers) liveChannel.publish({ event: "error", query: sub.statement.text, error: e } satisfies LiveTrace);
+    void this.#release(sub);
   }
 
   #fail(sub: Subscription<any>, e: unknown): void {
@@ -817,11 +1026,72 @@ export class LiveManager {
     sub.closed = true;
     this.#wake();
     this.#subs.delete(sub.id);
-    sub.query.fail(e);
-    if (liveChannel.hasSubscribers) liveChannel.publish({ event: "error", query: sub.statement.text, error: e } satisfies LiveTrace);
+    this.#unshare(sub);
+    const handles = [...sub.handles()];
+    sub.waiting.clear();
+    sub.joining.clear();
+    sub.groups.clear();
+    for (const h of handles) {
+      h.fail(e);
+      if (liveChannel.hasSubscribers) liveChannel.publish({ event: "error", query: sub.statement.text, error: e } satisfies LiveTrace);
+    }
     void this.#server?.unsubscribe(sub);
     // A handle that failed need never be closed: nothing else would let go of the listener's connection.
     if (this.#subs.size === 0) void this.#server?.stop();
+  }
+
+  /** A result decoded for one handle alone: a decode may return the rows it was given, so those of a Standard Query are copied. */
+  #decode<T>(sub: Subscription<T>, state: State<T>): T {
+    return sub.statement.decode(sub.statement.rowwise ? state.rows : state.rows.map((r) => r.slice()), state.fields);
+  }
+
+  /**
+   * A list's row identities for handles with this `key`: the key's value, else the query's own
+   * (a Standard Query's `key`, read from those columns' text as the server wrote it), else the
+   * row's whole content. `value` is the result decoded.
+   */
+  #ids<T>(sub: Subscription<T>, key: ((row: never) => unknown) | undefined, state: State<T>, value: T): string[] {
+    if (!state.list) return state.sigs;
+    if (key) return (value as unknown[]).map((row) => identity(key(row as never)));
+    const columns = keyColumns(sub.statement.key, state.fields);
+    return columns ? state.rows.map((r) => JSON.stringify(columns.map((i) => r[i]))) : state.sigs;
+  }
+
+  /** A new group's identities as the list another group already has, where they are the same, so that the two share their edits from here. */
+  #canon<T>(sub: Subscription<T>, state: State<T>, ids: string[]): string[] {
+    if (!state.list) return ids;
+    let canon = sub.canon;
+    if (canon?.state !== state) {
+      canon = sub.canon = { state, ids: new Map() };
+      for (const g of sub.groups.values()) canon.ids.set(JSON.stringify(g.ids), g.ids);
+    }
+    const text = JSON.stringify(ids);
+    const found = canon.ids.get(text);
+    if (found) return found;
+    canon.ids.set(text, ids);
+    return ids;
+  }
+
+  /** Starts a handle from its subscription's result now: its own decode of it, and the frozen one handles starting from it share. */
+  #begin<T>(sub: Subscription<T>, h: LiveHandle<T>, runsAt: number): void {
+    const state = sub.state!;
+    let group = sub.groups.get(h.key);
+    let own: T;
+    let initial = sub.frozen?.state === state ? sub.frozen.value : undefined;
+    try {
+      own = this.#decode(sub, state);
+      if (!group) group = { ids: this.#canon(sub, state, this.#ids(sub, h.key, state, own)), handles: new Set() };
+      if (initial === undefined) sub.frozen = { state, value: (initial = deepFreeze(this.#decode(sub, state))) };
+    } catch (e) {
+      // Its own `key` threw, or the decode: the caller lets the subscription go if no handle is left.
+      h.fail(e);
+      if (liveChannel.hasSubscribers) liveChannel.publish({ event: "error", query: sub.statement.text, error: e } satisfies LiveTrace);
+      return;
+    }
+    sub.groups.set(h.key, group);
+    group.handles.add(h);
+    h.start(initial, own, state.list, runsAt, sub.repairs);
+    if (liveChannel.hasSubscribers) liveChannel.publish({ event: "start", query: sub.statement.text, rows: state.rows.length } satisfies LiveTrace);
   }
 
   #deliver<T>(sub: Subscription<T>, run: Run, txids: string[], resynced: boolean): void {
@@ -835,67 +1105,147 @@ export class LiveManager {
     const sigs = run.rows.map((r) => shape + JSON.stringify(r));
     const list = isList(sub.statement, value);
     if (list && !Array.isArray(value)) throw new LiveError("A live query whose cardinality is many returned something other than a list from its decode");
-    // A row's identity: the caller's key, else the query's own (a Standard Query's `key`, read from
-    // those columns' text as the server wrote it), else the row's whole content.
-    const columns = list && !sub.options.key ? keyColumns(sub.statement.key, run.fields) : undefined;
-    const ids =
-      list && sub.options.key
-        ? (value as unknown[]).map((row) => {
-            const k = sub.options.key!(row as never);
-            return typeof k === "string" ? k : JSON.stringify(k, (_, v) => (typeof v === "bigint" ? `${v}n` : v));
-          })
-        : columns
-          ? run.rows.map((r) => JSON.stringify(columns.map((i) => r[i])))
-          : sigs;
-    const next: State<T> = { rows: run.rows, value, sigs, ids };
+    const next: State<T> = { rows: run.rows, fields: run.fields, value, sigs, list };
     const prev = sub.state;
     sub.state = next;
     if (!sub.started) {
       sub.started = true;
-      // Decoded again from a copy: a decode may return the rows it was given, and the first is frozen.
-      sub.query.start(value, () => sub.statement.decode(run.rows.map((r) => r.slice()), run.fields));
-      if (liveChannel.hasSubscribers) liveChannel.publish({ event: "start", query: sub.statement.text, rows: run.rows.length } satisfies LiveTrace);
+      // A list a Standard Query does not order totally is refused, since its rows' positions would not be the result's.
+      if (sub.statement.ordered === false && list)
+        throw new LiveError("A watched list needs a total order, so that each row's position is the result's: end the query's ORDER BY with a column, or columns, unique among its rows (a primary key)");
+      sub.frozen = { state: next, value: deepFreeze(value) };
+      const waiting = [...sub.waiting];
+      sub.waiting.clear();
+      for (const h of waiting) this.#begin(sub, h, sub.runs);
+      void this.#release(sub);
       return;
     }
-    const events: LiveEvent<T>[] = [];
-    if (list && Array.isArray(prev!.value)) {
-      if ((value as unknown[]).length !== run.rows.length)
-        throw new LiveError("A live query's decode returned a list whose length is not the number of rows");
-      const oldRows = prev!.value as unknown[];
-      const newRows = value as unknown[];
-      // The row's identity, where the result has one: the key option's value, else the key columns' values.
-      const keyOf = sub.options.key
-        ? (row: unknown) => ({ key: sub.options.key!(row as never) })
-        : sub.statement.key && columns
-          ? (row: unknown) => (row !== null && typeof row === "object" ? { key: Object.fromEntries(sub.statement.key!.map((c) => [c, (row as Record<string, unknown>)[c]])) } : {})
-          : () => ({});
-      for (const e of diff(prev!.ids, prev!.sigs, ids, sigs)) {
-        if (e.kind === "removed") {
-          const row = oldRows[e.oldIndex];
-          events.push({ kind: "removed", row, oldIndex: e.index, ...keyOf(row), txids } as LiveEvent<T>);
-        } else if (e.kind === "added") {
-          const row = newRows[e.newIndex];
-          events.push({ kind: "added", row, newIndex: e.index, ...keyOf(row), txids } as LiveEvent<T>);
-        } else {
-          const row = newRows[e.newIndex];
-          events.push({ kind: "changed", row, previous: oldRows[e.oldIndex], oldIndex: e.from, newIndex: e.index, ...keyOf(row), txids } as LiveEvent<T>);
+    const lists = list && prev!.list;
+    if (lists && (value as unknown[]).length !== run.rows.length) throw new LiveError("A live query's decode returned a list whose length is not the number of rows");
+    const changed = !lists && prev!.sigs.join("\n") !== sigs.join("\n");
+    sub.canon = undefined;
+    // What started handles from the last result: they hold their own initialData.
+    sub.frozen = undefined;
+    const groups = [...sub.groups];
+    // One handle alone may have the rows decoded for the subscription: nothing else holds them.
+    const sole = groups.length === 1 && groups[0]![1].handles.size === 1;
+    const columns = keyColumns(sub.statement.key, run.fields);
+    // The rows no row of the last result had the text of: the only ones whose identity is not the last result's.
+    const fresh: number[] = [];
+    if (lists) {
+      const before = new Set(prev!.sigs);
+      for (let i = 0; i < sigs.length; i++) if (!before.has(sigs[i]!)) fresh.push(i);
+    }
+    const idAt = (key: ((row: never) => unknown) | undefined, i: number): string =>
+      key ? identity(key((value as unknown[])[i] as never)) : columns ? JSON.stringify(columns.map((c) => run.rows[i]![c])) : sigs[i]!;
+    // Groups whose identities were one list share its edits while their keys agree on the fresh rows: a key is a function of the row, so on every other row they agree as they did.
+    const classes = new Map<string[], { ids: string[]; edits: Edit[] | undefined; wanted?: (string | null)[][] | undefined }>();
+    for (const [k, group] of groups) {
+      const key = k as ((row: never) => unknown) | undefined;
+      let made = classes.get(group.ids);
+      try {
+        if (made && lists && !fresh.every((i) => idAt(key, i) === made!.ids[i])) made = undefined;
+        if (!made) {
+          const ids = this.#ids(sub, key, next, value);
+          made = { ids, edits: lists ? diff(group.ids, prev!.sigs, ids, sigs) : undefined };
+          if (!classes.has(group.ids)) classes.set(group.ids, made);
+        }
+      } catch (e) {
+        // The handles' own `key` threw: theirs alone end.
+        for (const h of [...group.handles]) this.drop(sub, h, e);
+        continue;
+      }
+      group.ids = made.ids;
+      const edits = made.edits;
+      if (edits ? edits.length === 0 && !resynced : !changed && !resynced) continue;
+      // The new rows a handle's added and changed rows are decoded from, in its edits' order, where each decodes only those.
+      if (edits && sub.statement.rowwise && !resynced && !sole) made.wanted ??= edits.filter((e) => e.kind !== "removed").map((e) => run.rows[e.newIndex]!);
+      const wanted = made.wanted;
+      for (const h of [...group.handles]) {
+        // Closed or ended by a handler of another handle, during this delivery.
+        if (!group.handles.has(h)) continue;
+        try {
+          this.#hand(sub, h, next, edits, wanted, sole, changed, columns, txids, resynced);
+        } catch (e) {
+          this.drop(sub, h, e);
         }
       }
-    } else if (prev!.sigs.join("\n") !== sigs.join("\n")) {
-      events.push({ kind: "changed", value, previous: prev!.value, txids } as LiveEvent<T>);
     }
-    if (events.length === 0 && !resynced) return;
-    sub.query.deliver({ events, value, txids, resynced }, sigs);
-    if (liveChannel.hasSubscribers) liveChannel.publish({ event: "delivery", query: sub.statement.text, rows: run.rows.length, events: events.length, txids, resynced } satisfies LiveTrace);
+  }
+
+  /**
+   * One handle's delivery: its events, with rows decoded for it alone (removed and previous rows
+   * are the ones it held), and its rows brought to the new result.
+   */
+  #hand<T>(
+    sub: Subscription<T>,
+    h: LiveHandle<T>,
+    next: State<T>,
+    edits: Edit[] | undefined,
+    wanted: (string | null)[][] | undefined,
+    sole: boolean,
+    changed: boolean,
+    columns: number[] | undefined,
+    named: readonly string[],
+    resynced: boolean,
+  ): void {
+    // The handle's own, as each subscription's were.
+    const txids = [...named];
+    if (!edits) {
+      const value = sole ? next.value : this.#decode(sub, next);
+      const events = changed ? [{ kind: "changed", value, previous: h.current, txids } as LiveEvent<T>] : [];
+      // A list from here on: the handle's rows are its own array, which `data` is not.
+      h.current = next.list ? [...(value as unknown[])] : value;
+      h.deliver({ events, value, txids, resynced }, next.sigs, undefined);
+      if (liveChannel.hasSubscribers) liveChannel.publish({ event: "delivery", query: sub.statement.text, rows: next.rows.length, events: events.length, txids, resynced } satisfies LiveTrace);
+      return;
+    }
+    const whole = sole ? (next.value as unknown[]) : wanted ? undefined : (this.#decode(sub, next) as unknown[]);
+    const some = wanted ? (sub.statement.decode(wanted, next.fields) as unknown[]) : undefined;
+    let taken = 0;
+    const take = (i: number): unknown => (whole ? whole[i] : some![taken++]);
+    // The row's identity, where the result has one: the key option's value, else the key columns' values.
+    const key = h.key;
+    const names = sub.statement.key;
+    const keyOf = key
+      ? (row: unknown) => ({ key: key(row as never) })
+      : names && columns
+        ? (row: unknown) => (row !== null && typeof row === "object" ? { key: Object.fromEntries(names.map((c) => [c, (row as Record<string, unknown>)[c]])) } : {})
+        : () => ({});
+    const rows = h.current as unknown[];
+    const events: LiveEvent<T>[] = [];
+    for (const e of edits) {
+      if (e.kind === "removed") {
+        const [row] = rows.splice(e.index, 1);
+        events.push({ kind: "removed", row, oldIndex: e.index, ...keyOf(row), txids } as LiveEvent<T>);
+      } else if (e.kind === "added") {
+        const row = take(e.newIndex);
+        rows.splice(e.index, 0, row);
+        events.push({ kind: "added", row, newIndex: e.index, ...keyOf(row), txids } as LiveEvent<T>);
+      } else {
+        const [previous] = rows.splice(e.from, 1);
+        const row = take(e.newIndex);
+        rows.splice(e.index, 0, row);
+        events.push({ kind: "changed", row, previous, oldIndex: e.from, newIndex: e.index, ...keyOf(row), txids } as LiveEvent<T>);
+      }
+    }
+    // A result read again is taken whole, row by row, since as arguments a large one would overflow the stack.
+    if (resynced) {
+      rows.length = 0;
+      for (const row of whole!) rows.push(row);
+    }
+    h.deliver({ events, value: (h.needsValue ? [...rows] : undefined) as T, txids, resynced }, next.sigs, rows);
+    if (liveChannel.hasSubscribers) liveChannel.publish({ event: "delivery", query: sub.statement.text, rows: next.rows.length, events: events.length, txids, resynced } satisfies LiveTrace);
   }
 
   async end(): Promise<void> {
     for (const sub of this.#subs.values()) {
       sub.closed = true;
       sub.status = "closed";
-      sub.query.fail(new LiveError("The client ended"), true);
+      for (const h of sub.handles()) h.fail(new LiveError("The client ended"), true);
     }
     this.#subs.clear();
+    this.#shared.clear();
     await this.#server?.stop();
     await this.#routed?.end();
   }
@@ -1106,9 +1456,11 @@ class Server {
       // The worker runs under a session's settings: this client's, and its zone and DateStyle, as the server reports them, so that their text is what a query here returns; an identity's, from db.as(), over them.
       // DateStyle whole, its order with it: a connection's own `ISO` keeps the order the server's file gives, since a startup parameter outranks the role's and the database's, where the worker applies those first and then `ISO` keeps theirs, reading '01/02/2026' as another day.
       const reported = this.#link.sql.parameters;
-      const settings = Object.entries({ TimeZone: reported.TimeZone ?? "UTC", ...this.#link.session?.(), ...(reported.DateStyle ? { DateStyle: reported.DateStyle } : {}), ...sub.options.as?.settings }).flat();
+      const settings = Object.entries({ TimeZone: reported.TimeZone ?? "UTC", ...this.#link.session?.(), ...(reported.DateStyle ? { DateStyle: reported.DateStyle } : {}), ...sub.as?.settings }).flat();
       // The role by its exact name, as set_config('role', …) takes it for a query: left to regrole's own reading, Admin is the role admin, 16384 the role of that number and "-" no role at all. And `none` is no role, the client's own, as SET ROLE reads it.
-      const role = sub.options.as?.role;
+      const role = sub.as?.role;
+      // From here a handle joining it is not in its first run's reach for certain, and catches up.
+      sub.sent = true;
       const r = await execute(this.#link.sql, "select id::text, epoch::text from kyber.subscribe($1, $2, $3::text[], $4::text[], quote_ident($5)::regrole)", [
         this.channel,
         sub.statement.text,
@@ -1322,11 +1674,12 @@ class Server {
   /** Says what the subscriptions still without a first result wait for: to their handlers, else as a warning. */
   #waiting(wait: LiveWait): void {
     let told = false;
-    for (const sub of this.#ids.keys()) {
-      if (!sub.options.onWaiting) continue;
-      call(sub.options.onWaiting as (x: unknown) => void, wait, sub.query.threw);
-      told = true;
-    }
+    for (const sub of this.#ids.keys())
+      for (const h of sub.handles()) {
+        if (!h.onWaiting) continue;
+        call(h.onWaiting as (x: unknown) => void, wait, h.threw);
+        told = true;
+      }
     if (told || this.#ids.size === 0) return;
     const who = wait.blockers.map((b) => (b.prepared ? "a prepared transaction" : `session ${b.pid}${b.application_name ? ` (${b.application_name})` : ""}, its transaction open ${Math.round(b.xact_seconds ?? 0)} s`)).join("; ");
     process.emitWarning(

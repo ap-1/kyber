@@ -678,7 +678,8 @@ async function liveStatement(p: Parts, q: Query): Promise<Statement<unknown[]>> 
   // A live query's parameters are sent untyped, so each that postgres.js sends as a type (a Date, a Buffer, sql.json()) is cast to it in the text.
   const text = built.oids.some((o) => o) ? castParameters(built.text, await typeNames(p, built.oids)) : built.text;
   const own = q.ownParsers;
-  return { text, params, decode: (rows, fields) => readRows(rows, fields, options, own) };
+  // Live queries of this instance with the same text and values share a subscription where they read rows alike: by its parsers and transforms, or a query's own parsers.
+  return { text, params, decode: (rows, fields) => readRows(rows, fields, options, own), source: (own as object | undefined) ?? options, rowwise: true };
 }
 
 /** The names of the built-in types, by oid, as typeNames gives them: they never change. */

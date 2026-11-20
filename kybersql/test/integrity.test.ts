@@ -150,8 +150,9 @@ describe("the change stream", { skip }, () => {
   test("an edit that rebuilds another row is caught by the digest, and the handlers turn the old result into the right one", async () => {
     const { live } = await watch(3);
     const seen: string[] = [];
-    // Rebuilt rows the handlers saw since the handle was made: the corrupted row never shows.
+    // Rebuilt rows the handlers saw since the handle was made: the corrupted row never shows. A subscription of its own, so that the fault reaches one of the two.
     const tracker = await sql.watch<{ id: number; title: string }>("select id, title from integ_rows where owner = $1 order by id", [3], {
+      share: false,
       key: (r) => r.id,
       onAdded: (e) => seen.push(`added ${e.row.title}`),
       onChanged: (e) => seen.push(`changed ${e.row.title}`),

@@ -157,7 +157,7 @@ function rowDecoder(types: Types): RowDecoder {
 /** A statement as text and its parameters: each value bound as text, every row decoded by its columns' types. */
 function fromText(text: string, params: unknown, cancel: Cancel | undefined, rows: RowDecoder): Statement<any> {
   if (params !== undefined && !Array.isArray(params)) throw new TypeError("A statement's parameters are an array, one value per placeholder");
-  return { text, params: params === undefined ? [] : params.map(encode), decode: rows.decode, learn: rows.learn, direct: rows.direct, cancel };
+  return { text, params: params === undefined ? [] : params.map(encode), decode: rows.decode, learn: rows.learn, direct: rows.direct, cancel, source: rows, rowwise: true };
 }
 
 /** What `query` and `watch` take, as a statement: a string with an array, or a Standard Query with its input. */

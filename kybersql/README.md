@@ -117,7 +117,7 @@ Statements as identities run on lanes: up to half of the pool's connections, eac
 
 As an identity, a statement that begins or ends a transaction is refused, since it would leave the transaction that sets the identity: `user.begin()` makes one, and refuses a `COMMIT` inside it. A text of several statements runs in a transaction of its own, and `COPY` is refused.
 
-Live queries with the same statement, parameters, role and settings share one rerun in the worker. So a role that row-level security does not filter (the table's owner, or `BYPASSRLS`), watched with no per-user settings, reruns once for every subscriber. A role a policy filters by a user's settings reruns once per user, each on one plan where it can.
+Live queries with the same statement, parameters, role and settings share one rerun in the worker. Within one client they also share one subscription, so the worker sends each change once and the client parses it once, however many `watch()`es there are ([below](#shared-subscriptions)). So a role that row-level security does not filter (the table's owner, or `BYPASSRLS`), watched with no per-user settings, reruns once for every subscriber, while a role a policy filters by a user's settings reruns once per user, each on one plan where it can.
 
 ### Prepared statements
 
@@ -218,7 +218,7 @@ await using live = await sql.watch(listTodos, { owner: "ada" }, {   // a Standar
   onRemoved(e) {},                                                 // { row, oldIndex, key, txids }
   onValue(value) {},                                               // the whole result after each change, never for the first
   onError(e) {},                                                   // the live query failed, after it resolved
-  key: (t) => t.id,                                                // and signal, onWaiting; for a role, sql.as(identity).watch(…)
+  key: (t) => t.id,                                                // and signal, onWaiting, share; for a role, sql.as(identity).watch(…)
 });
 await using live2 = await sql`select id, title from todos where owner = ${"ada"} order by id`.watch({ key: (r) => r.id, onAdded(e) {} });   // a query of postgres.js's
 
@@ -253,7 +253,7 @@ A Standard Query's `cardinality` says whether its result is a list: `many` is a 
 
 A watched list needs a total order, so that each row's position is the result's own: a Standard Query whose output is a list says so with `ordered: true` (Reylo sets it when the ORDER BY ends with a column unique among the rows), and one that does not is refused, by the type check and at run time, saying to end the ORDER BY with a unique column. A query of postgres.js's is not checked: end its `ORDER BY` with a unique column yourself.
 
-Live queries need the [kyber](../extension/README.md) extension, created in the database (`CREATE EXTENSION kyber`, with `wal_level = logical` before Postgres 19); without it, one refuses to start and says what to do. The extension's worker reruns each live query inside Postgres and sends only the edits of each changed result: one `kyber.subscribe` per query and one connection waiting in `kyber.next`, an ordinary connection each.
+Live queries need the [kyber](../extension/README.md) extension, created in the database (`CREATE EXTENSION kyber`, with `wal_level = logical` before Postgres 19); without it, one refuses to start and says what to do. The extension's worker reruns each live query inside Postgres and sends only the edits of each changed result: one `kyber.subscribe` per distinct query and one connection waiting in `kyber.next`, an ordinary connection each.
 
 Read-your-writes: after a write commits, `await live.awaitTxId(txid)` (or `live.sync()`) resolves once `live.data` reflects it, whether the write changed the result, changed nothing in it, or touched nothing it read. It rejects for a transaction that rolled back, and after `timeout` (10 seconds by default).
 
@@ -266,6 +266,19 @@ A live query runs under the settings a query on this client would have: what the
 A live query is one `SELECT`, and refuses what no commit can report, with the reason: the clock (`now()`, `CURRENT_TIMESTAMP`, and the literals `'now'`, `'today'`, `'tomorrow'` and `'yesterday'` cast to a date or time) and `random()`, in the statement, a view, a SQL function or a PL/pgSQL function's body; sequences, system catalogs, unlogged and temporary tables, materialized views, foreign tables. What it cannot see goes stale silently: a clock read by PL/Python and its like, and a column's text cast to a time at run time, such as `label::timestamptz` where `label` is `'now'`.
 
 The worker's first slot in a database waits for every transaction running then to end. `onWaiting` hears what it waits for while that lasts, with the blockers it may name; without it, the wait is a process warning.
+
+### Shared subscriptions
+
+The `watch()`es of one client with the same query, parameters and identity share one subscription:
+
+```ts
+// one per socket: one subscription for the room, however many sockets watch it
+const live = await sql.watch(roomMessages, { room }, { key: (m) => m.id, onAdded: (e) => socket.send(JSON.stringify(e.row)) });
+socket.on("close", () => live.close());           // the last close() unsubscribes
+await sql.watch(roomMessages, { room }, { share: false });   // a subscription of its own
+```
+
+Each handle has its own `data`, events, readers, `runCount`, `repairCount` and `close()`, and its rows are objects of its own. A handle that joins a subscription already running starts from a result that reflects every commit before its `watch()`, as `sync()` would. A query is the same where its text, parameters, `sql.as()` identity and decoder are: a Standard Query shares with the same query object, and SQL written by hand with the same text and values. Handles with different `key` functions share the subscription and get the events of their own key, so a key must be a function of the row alone.
 
 ### On a standby
 

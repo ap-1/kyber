@@ -181,5 +181,6 @@ The first live query in a database also waits for every transaction open at that
 ## Next steps
 
 - [Production](production.md): the settings to know, who may run live queries, a standby, memory and monitoring.
+- [Many subscribers and games](many-subscribers.md): one live query for thousands of sockets, and what belongs in a table.
 - [The driver](../kybersql/README.md): identities with `sql.as()`, `sync()` and `awaitTxId()` for read-your-writes, and every event.
 - [Should I use this?](should-i-use-this.md): when Kyber fits, and when something else fits better.
