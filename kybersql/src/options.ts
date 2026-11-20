@@ -83,8 +83,10 @@ export interface Options {
 
 const SSL_MODES = new Set(["disable", "allow", "prefer", "require", "verify-ca", "verify-full"]);
 
-/** The settings whose values the decoders read (values.ts), pinned on every connection of the class and for each live query: a date's text in ISO, an interval's in Postgres's own style, a float with every digit it holds. */
-export const DECODED: Readonly<Record<string, string>> = { DateStyle: "ISO", IntervalStyle: "postgres", extra_float_digits: "1" };
+/**
+ * What the decoders read (values.ts), pinned on every connection of the class and for each live query: a date's text in ISO, and a float's with every digit it holds. IntervalStyle is not pinned, since it also decides how an interval the app writes is read: under another style an interval reads as its text.
+ */
+export const DECODED: Readonly<Record<string, string>> = { DateStyle: "ISO", extra_float_digits: "1" };
 
 /** Startup parameters that are not a session's settings, or that the worker takes care of itself: a role a subscription already runs as, the server's own encoding. */
 const NOT_SETTINGS = new Set(["application_name", "client_encoding", "database", "options", "replication", "role", "session_authorization", "user"]);
