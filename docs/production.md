@@ -4,7 +4,7 @@ Kyber is a preview, and runs inside your Postgres. This page covers what to set,
 
 ## The settings to know
 
-Most of Kyber's settings can stay at their defaults. These six are the ones to look at before live queries see real traffic:
+Most of Kyber's settings can stay at their defaults. These seven are the ones to look at before live queries see real traffic:
 
 | Setting | Default | What it bounds | When to change it |
 | --- | --- | --- | --- |
@@ -104,7 +104,7 @@ LiveError: This client's role may not use live queries: permission denied for ky
 
 What the grant covers:
 
-- **The role that calls `kyber.subscribe` needs it**, directly or through a role it inherits from. With `db.as({ role })`, that is the client's own login role. The role a query runs as needs no grant of its own, and a role that may only `SET ROLE` to a granted role, without inheriting from it, is refused.
+- **The role that calls `kyber.subscribe` needs it**, directly or through a role it inherits from. With `sql.as({ role })`, that is the client's own login role. The role a query runs as needs no grant of its own, and a role that may only `SET ROLE` to a granted role, without inheriting from it, is refused.
 - **A role that loses it loses its live queries.** A `REVOKE`, or a membership revoked that the grant came through, ends each live query that role started at the worker's next pass, with the reason; other roles' live queries go on:
 
   ```text
@@ -139,7 +139,7 @@ ALTER ROLE
 (1 row)
 ```
 
-- **Whose settings count:** the role that calls `kyber.subscribe`, taken as it subscribes, and the role a query runs as, through `db.as({ role })`. Settings made with `ALTER ROLE … IN DATABASE` work as for any setting.
+- **Whose settings count:** the role that calls `kyber.subscribe`, taken as it subscribes, and the role a query runs as, through `sql.as({ role })`. Settings made with `ALTER ROLE … IN DATABASE` work as for any setting.
 - **They only tighten.** A query is held to the tightest of the server's, the database's and both roles' values, so a looser one set for a role changes nothing.
 - **A role cannot lift them.** Only a superuser sets either, in a session or through `as.settings`:
 
@@ -188,7 +188,7 @@ From Postgres 16, live queries can run on a physical standby instead of the prim
 4. Point the driver's live queries at the standby. Every other statement stays on the primary:
 
 ```ts
-const db = new Postgres(primaryUrl, { watchUrl: standbyUrl });
+const sql = postgres(primaryUrl, { watchUrl: standbyUrl });
 ```
 
 The driver's `sync()` and `awaitTxId()` take their position from the primary, then wait for the standby to reach it. With `hot_standby_feedback`, a slow run on the standby holds vacuum back on the primary while it runs, and the worker's slot keeps WAL it has not decoded on the standby's disk, which `max_slot_wal_keep_size` on the standby bounds. A restart, a promotion or a lost slot on the standby makes each live query subscribe again. [The design](design.md#on-a-standby) has the details.
@@ -259,6 +259,8 @@ sudo -u postgres psql -Atc "SELECT jsonb_pretty(kyber.server()::jsonb)"
     "delta_revalidations": 0
 }
 ```
+
+The probe and run timings (`probe_ms`, `run_ms` and their waits) and `off_path_statements` came after this capture.
 
 The fields to watch:
 

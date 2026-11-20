@@ -40,7 +40,7 @@ Creating a decoding context flags the process as one that decodes (`PROC_IN_LOGI
 
 A rerun runs under the settings a session of its role and database would have, so that `watch()` and a query return the same rows. The worker logs in as the bootstrap role, and takes back what that login read from `pg_db_role_setting`, so its session holds only the server's own configuration and no subscriber's result follows the bootstrap role's `search_path`. Each run then applies, locally, what `process_settings` applies at a login, later ones winning: `ALTER ROLE ALL`, `ALTER DATABASE`, `ALTER ROLE`, `ALTER ROLE … IN DATABASE`, for the query's role, and over them the subscriber's own (`kyber.subscribe`'s `settings`). A value no longer valid is passed over, as a login passes over it with a warning.
 
-The worker keeps the catalog's rows for its database in memory, so a role with no settings costs a run one hash lookup. A plan is kept per role, and its key has the subscriber's settings, so two roles with different `search_path`s never share one. Through `db.as({ role })`, a query takes that role's settings as a login would, which `SET ROLE` does not do.
+The worker keeps the catalog's rows for its database in memory, so a role with no settings costs a run one hash lookup. A plan is kept per role, and its key has the subscriber's settings, so two roles with different `search_path`s never share one. Through `sql.as({ role })`, a query takes that role's settings as a login would, which `SET ROLE` does not do.
 
 The driver sends what its connections' startup parameters set, through `settings`, since the worker cannot read another session's: `connection: { search_path: "app" }`, a URL's parameters and its `options` (`-c name=value`, `--name=value`), and `PGOPTIONS`, in the order a server takes them, with the `TimeZone` and the whole `DateStyle` the server reports. The client's `ISO` sets only the style, so the order stays the one the client's login settled on, and a role's or a database's `DMY` cannot change how the worker reads a date. The `extra_float_digits` it pins on its connections goes too, so a role's or a database's default cannot drop a float's digits. The worker pins no date or interval style of its own, so a value's text is the text a query returns, `::text` and `lc_monetary` included. Two clients with the same options share a query, and one with others does not.
 
@@ -198,7 +198,7 @@ Reruns only read and delivery writes nothing, so from Postgres 16, which can dec
 | --- | --- | --- |
 | Files | Installed: `CREATE EXTENSION kyber` runs here, and its catalogs replicate. Its validator loads the library into that session, which does nothing beyond defining the settings | Installed |
 | Settings | `wal_level = logical`, on Postgres 19 or `effective_wal_level` logical through a logical slot. `kyber.worker = off` keeps the worker off, and it says `live queries are turned off on this server (kyber.worker = off)` | `wal_level = logical`, `hot_standby_feedback = on`, and a physical slot from the primary |
-| Who talks to it | Everything else, and `sync()`'s position | `new Postgres(url, { watchUrl })`: `kyber.subscribe`, `kyber.unsubscribe`, `kyber.next` |
+| Who talks to it | Everything else, and `sync()`'s position | `postgres(url, { watchUrl })`: `kyber.subscribe`, `kyber.unsubscribe`, `kyber.next` |
 
 A server in front of Postgres can do the routing itself, with one URL: it adds the ParameterStatus `kyber.live = routed` to the startup reply of each connection to the primary, and sends a connection whose startup packet carries the setting `kyber.live = on` to the standby, taking the setting out. A client given no `watchUrl` that sees the announcement opens its live queries' connections to the same URL with that setting, and otherwise treats it as a standby given by URL.
 
@@ -234,10 +234,10 @@ Measured on Postgres 18.6 on an M1 Max, `select id, pad from d where owner = $1 
 
 What is left per row is mostly the read set's: about 32 bytes per row key, and about 270 bytes more per row where the keys are indexed, against 16 for the hash. A statement's length adds nothing per query: 2,000 queries of one statement with a parameter each hold 8.0 KB each at 53 bytes of text and at 10 kB, where each holding its own copies took 28.2 KB. A worker's RSS is about 1.5 times what the budget counts, before the shared buffers it has touched, which RSS also shows.
 
-**What Postgres keeps for good.** Some of what a rerun makes stays in the worker for its life, whatever becomes of the live query, and the budget counts it: every time zone a subscriber's `TimeZone` names (about 24 kB each), every custom setting's name (about 300 bytes), every compiled function a rerun called that is later dropped (about 10 kB on 18), every anonymous row type of a new shape. No live query holds it, so closing every one gives none of it back, and a worker whose budget fills with it would refuse every new live query until it restarted, which nothing makes it do while it has subscriptions. Two rules bound it:
+**What Postgres keeps for good.** Some of what a rerun makes stays in the worker for its life, whatever becomes of the live query, and the budget counts it: every time zone a subscriber's `TimeZone` names (about 25 kB each), every custom setting's name (about 300 bytes), every compiled function a rerun called that is later dropped (about 18 kB for a PL/pgSQL one), every anonymous row type of a new shape. No live query holds it, so closing every one gives none of it back, and a worker whose budget fills with it would refuse every new live query until it restarted, which nothing makes it do while it has subscriptions. Two rules bound it:
 
 - A subscription's `TimeZone` must be a zone with a file in Postgres's time zone directory, found as Postgres finds one, in any case (`pg_timezone_names`: 598 on 18), or a fixed offset in whole quarter hours, written as Postgres writes a session's (`<+05:30>-05:30`); any other is refused at subscription, with the reason. Every real zone's offset is a whole quarter hour. Both kinds come to about 700 zones, some 17 MB were one subscriber to name every one; a server built on the system's tzdata can have more files.
-- A worker whose budget is full, more than half of it held outside its live queries (their results, read sets, indexes and kept plans), and that grown by a quarter of the budget since its first batch, so that the catalog caches a successor would load again do not count, ends between batches, once its clients have had five seconds to read what it queued, logging a warning with both figures. Its clients see the new epoch and subscribe again, each result delivered whole, as after any restart, and the next worker starts with nothing kept. The same goes, with no budget (`kyber.max_worker_memory = 0`), for those caches grown by a gigabyte, and on Linux for memory outside every context, malloc's, past the larger of the budget and 256 MB once `malloc_trim` has given back what it can (RssAnon less every context), which no walk of the contexts would see. It happens at most once in ten minutes per database; `kyber.server()` counts it (`recycles`, `last_recycle`). What it leaves: one role that names new custom settings, or calls functions it drops, can make every live query in its database resync every ten minutes. That is a cost to the others, a rerun of each, and not a lockout.
+- A worker whose budget fills with it [ends and starts again](#a-worker-that-holds-too-much), at most once in ten minutes per database. One role that names new custom settings, or calls functions it drops, can make every live query in its database resync every ten minutes: a cost to the others, a rerun of each, and not a lockout.
 
 The limit is per worker, so per database: three databases with live queries can hold three times it. Set it from the box's memory, at about 6%: 64 MB at 1 GB of RAM, the default, where a worker at the limit has an RSS of 95 to 140 MB, a tenth of the machine; 256 MB at 4 GB, 18,000 to 21,000 live queries of 20 rows by the figures above; 2 GB at 32 GB, 140,000 to 165,000, past what one worker's core reruns if many change at once.
 
@@ -245,32 +245,20 @@ The limit is per worker, so per database: three databases with live queries can 
 
 A worker can run for months, so it watches for memory it has no reason to hold. Past the limit that memory would refuse every new query for the rest of the worker's life.
 
-Postgres keeps some of this itself, for a process's life and for any role with `SELECT`. A query that names a time zone keeps about 25 kB, and any POSIX spec is a time zone. A dropped PL/pgSQL function the worker called keeps about 18 kB. Neither can be freed from an extension.
+Postgres keeps some of this itself, for a process's life and for any role with `SELECT`. A query that names a time zone keeps about 25 kB, from the few hundred a subscription may name. A dropped PL/pgSQL function the worker called keeps about 18 kB. Neither can be freed from an extension.
 
-After each count of its memory, once a second and sooner as its queries grow, between runs, the worker compares what it holds against two lines:
+Between batches, the worker compares what it holds against two lines:
 
 | What it reads | Line |
 | --- | --- |
-| Memory in use in its contexts, leaving out each query's memory and read set, the catalog caches and kept plans under `CacheMemoryContext`, the delta path's classifications, statements' text, and the decoding of transactions | Half of `kyber.max_worker_memory`, at least 32 MB. With no limit, 1 GB |
-| On Linux, `RssAnon` beyond everything in its contexts, after `malloc_trim` gives back what malloc has freed. This holds what no context knows of, such as a library's `malloc` and JIT | `kyber.max_worker_memory`, at least 256 MB. With no limit, 1 GB |
+| Memory in Postgres's caches: everything its contexts hold except its own (each query's memory and read set, their indexes, statements' text, its hash tables, the decoding of transactions, the delta path's changes) and the kept plans with their classifications. Read once the budget is full, at most once a second | More than half of `kyber.max_worker_memory`, with the budget full, and grown by a quarter of it since the worker's first batch, so that the caches a successor would load again do not count. With no limit, grown by 1 GB |
+| On Linux, `RssAnon` beyond everything in its contexts, after `malloc_trim` gives back what malloc has freed, read once a second. This holds what no context knows of, such as a library's `malloc` and JIT | `kyber.max_worker_memory`, at least 256 MB. With no limit, 1 GB |
 
-Past either line the worker logs a `WARNING` with the amounts and a breakdown of its memory contexts, counts it in `recycles` in `kyber.server()`, and ends. Clients see the epoch change and subscribe again, and each live query runs once more. They also wait for a new slot, which waits for the transactions running then.
+Past either line the worker logs a `WARNING` with the amounts, and past the second a breakdown of its memory contexts. It counts the end in `recycles` and `last_recycle` in `kyber.server()`, gives its clients up to five seconds to read what it queued, and ends. Clients see the epoch change and subscribe again, and each live query runs once more. They also wait for a new slot, which waits for the transactions running then.
 
-Each database's worker does this at most once in ten minutes. A false alarm then costs one rerun of each query every ten minutes, and a budget full of memory nothing holds, which refuses every new live query in that database, lasts no longer than that. A limit below 32 MB refuses new queries before the first line is reached.
+Each database's worker does this at most once in ten minutes. A false alarm then costs one rerun of each query every ten minutes, and a budget full of memory nothing holds, which refuses every new live query in that database, lasts no longer than that.
 
-What is left over grows with the queries the limit allows, in the indexes of read sets and the worker's own hash tables, which is why the first line is a share of the limit. Measured on Postgres 19 RC1 at the default limit, with queries opened until it refused them:
-
-| Workload | Memory left over |
-| --- | --- |
-| Few queries, under each of 22 workloads, 30 rounds each | 0.8 to 2 MB |
-| The same workloads mixed, 5.8 million operations in 70 minutes, naming 200 time zones | 7 MB |
-| 8,000 one-row queries of one statement | 4.8 MB |
-| 8,000 twenty-row queries of one statement | 8.8 MB |
-| 2,000 queries of a 2 kB statement each | 21 MB |
-| 417 queries of a 20 kB statement each | 16 MB |
-| All 598 time zones Postgres ships, by the 25 kB above | 15 MB more |
-
-The line reads memory in use, because a context's blocks stay at their highest whatever was freed in them: reading 2,000 tables took `CacheMemoryContext` to 8.5 MB with 349 kB in use.
+The first line reads a context's blocks, free space included, as the budget does, and a context's blocks stay at their highest whatever was freed in them: reading 2,000 tables took `CacheMemoryContext` to 8.5 MB with 349 kB in use.
 
 A sanitized build does not read `RssAnon`, since its shadow memory and quarantine would count.
 
@@ -565,7 +553,7 @@ An independent review on 2026-10-27 found three crashes (a bitmap `AND` stopping
 
 ## Server-side by design
 
-Kyber stops at the server. A live query is held by a server process of the app, over an ordinary connection, and the app carries its results to browsers and other clients through the API it already has. So Kyber has no browser client, no auth layer of its own and no API framework: who may watch what is the app's decision and Postgres's, whose roles and row-level security each live query runs under (`db.as()`). A serverless function, which cannot hold a connection open, reaches live results through such a server.
+Kyber stops at the server. A live query is held by a server process of the app, over an ordinary connection, and the app carries its results to browsers and other clients through the API it already has. So Kyber has no browser client, no auth layer of its own and no API framework: who may watch what is the app's decision and Postgres's, whose roles and row-level security each live query runs under (`sql.as()`). A serverless function, which cannot hold a connection open, reaches live results through such a server.
 
 ## Not built yet
 
