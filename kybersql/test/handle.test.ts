@@ -549,4 +549,117 @@ describe("a live query's handle", { skip }, () => {
         await live.close();
       });
   });
+
+  describe("a handler of the caller's that throws", () => {
+    before(async () => {
+      await db.query("create table thrown (id int primary key, v int not null)");
+    });
+    // An uncaught exception or an unhandled rejection ends a Node process: with either, this file would not finish.
+    const rows = async (sql: string) => (await db.query<{ id: number }>(sql)).map((r) => r.id);
+    const bug = new Error("a bug in the caller's handler");
+
+    for (const [name, handler] of [
+      ["throws", () => { throw bug; }],
+      ["returns a promise that rejects", async () => { throw bug; }],
+    ] as [string, () => unknown][])
+      test(`a handler that ${name} ends the live query with it: onError and a reader hear of it, and the process goes on`, async () => {
+        await db.query("truncate thrown");
+        const errors: unknown[] = [];
+        const added: number[] = [];
+        const live = await db.watch<{ id: number; v: number }>("select id, v from thrown order by id", [], {
+          key: (r) => r.id,
+          onAdded: (e) => {
+            added.push(e.row.id);
+            return handler() as void;
+          },
+          onError: (e) => errors.push(e),
+        });
+        const reader = live[Symbol.asyncIterator]();
+        await db.query("insert into thrown values (1, 0), (2, 0)");
+        await assert.rejects(live.sync(), (e) => e === bug);
+        // A reader has the batch whose handler threw, and then what it threw.
+        assert.deepEqual([(await reader.next()).value?.kind, (await reader.next()).value?.kind], ["added", "added"]);
+        await assert.rejects(reader.next(), (e) => e === bug);
+        assert.equal(live.status, "error");
+        assert.deepEqual(errors, [bug]);
+        // The handler that throws is not called for the rest of its batch; a promise rejects after the batch is out.
+        assert.deepEqual(added, name === "throws" ? [1] : [1, 2]);
+        assert.deepEqual(await rows("select id from thrown order by id"), [1, 2]);
+        // The client's other live queries go on.
+        const other = await db.watch<{ id: number }>("select id from thrown order by id");
+        await db.query("insert into thrown values (3, 0)");
+        await other.sync();
+        assert.deepEqual(other.data.map((r) => r.id), [1, 2, 3]);
+        await other.close();
+      });
+
+    test("with no onError and no reader, what a handler throws is a process warning", async () => {
+      await db.query("truncate thrown");
+      const warnings: Error[] = [];
+      const warned = (w: Error) => warnings.push(w);
+      process.on("warning", warned);
+      try {
+        const live = await db.watch<{ id: number }>("select id from thrown order by id", [], { onValue: () => { throw bug; } });
+        await db.query("insert into thrown values (1, 0)");
+        await assert.rejects(live.sync(), (e) => e === bug);
+        for (let i = 0; i < 50 && warnings.length === 0; i++) await sleep(20);
+        assert.deepEqual(warnings.map((w) => [w.name, w.message]), [["KyberWarning", "A live query ended: a bug in the caller's handler"]]);
+      } finally {
+        process.off("warning", warned);
+      }
+    });
+
+    test("what onError itself throws is a process warning", async () => {
+      await db.query("truncate thrown");
+      const warnings: Error[] = [];
+      const warned = (w: Error) => warnings.push(w);
+      process.on("warning", warned);
+      try {
+        const live = await db.watch<{ id: number }>("select id from thrown order by id", [], {
+          onValue: () => { throw bug; },
+          onError: () => { throw new Error("and one in onError"); },
+        });
+        await db.query("insert into thrown values (1, 0)");
+        await assert.rejects(live.sync(), (e) => e === bug);
+        for (let i = 0; i < 50 && warnings.length === 0; i++) await sleep(20);
+        assert.deepEqual(warnings.map((w) => [w.name, w.message]), [["KyberWarning", "A live query's onError threw: and one in onError"]]);
+      } finally {
+        process.off("warning", warned);
+      }
+    });
+
+    test("a handler that closes the live query gets nothing more of its batch, and the handle says closed", async () => {
+      await db.query("truncate thrown");
+      const added: number[] = [];
+      const live = await db.watch<{ id: number }>("select id from thrown order by id", [], {
+        key: (r) => r.id,
+        onAdded: (e) => {
+          added.push(e.row.id);
+          void live.close();
+        },
+      });
+      await db.query("insert into thrown values (1, 0), (2, 0), (3, 0)");
+      for (let i = 0; i < 100 && added.length === 0; i++) await sleep(20);
+      await sleep(100);
+      assert.deepEqual(added, [1]);
+      assert.equal(live.status, "closed");
+    });
+  });
+
+  test("a row that moves in a keyed list is one changed event, however many rows it passes", async () => {
+    await db.query("create table moved (id int primary key, pos int not null)");
+    await db.query("insert into moved select g, g from generate_series(1, 500) g");
+    const live = await db.watch<{ id: number; pos: number }>("select id, pos from moved order by pos, id", [], { key: (r) => r.id });
+    const reader = new Reader(live);
+    await reader.next(); // the first result
+    await db.query("update moved set pos = 1000 where id = 1");
+    const toEnd = await reader.next();
+    assert.deepEqual(toEnd.events.map((e) => [e.kind, (e as { oldIndex: number }).oldIndex, (e as { newIndex: number }).newIndex, (e as { row: { id: number } }).row.id]), [["changed", 0, 499, 1]]);
+    await db.query("update moved set pos = 0 where id = 500");
+    const toFront = await reader.next();
+    assert.deepEqual(toFront.events.map((e) => [e.kind, (e as { oldIndex: number }).oldIndex, (e as { newIndex: number }).newIndex, (e as { row: { id: number } }).row.id]), [["changed", 498, 0, 500]]);
+    await live.sync();
+    assert.deepEqual(live.data, await db.query("select id, pos from moved order by pos, id"));
+    await live.close();
+  });
 });

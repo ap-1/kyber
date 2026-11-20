@@ -150,7 +150,7 @@ export interface LiveQueryOptions<T, L extends boolean = ListOf<T>> {
   onWaiting?: (wait: LiveWait) => void;
   /**
    * Called when the live query ends with an error after `watch()` resolved, as `status` becomes
-   * `error` and every reader's next step throws it: the statement failed, or its connection cannot
+   * `error` and every reader's next step throws it: the statement failed, a handler threw, or its connection cannot
    * read its results. Without it and with no reader, the client emits a process warning. Never
    * called for a `close()`, or for the client's `end()`.
    */
@@ -452,10 +452,17 @@ class LiveHandle<T> implements LiveQuery<T> {
     const o = this.#options as WatchHandlers<unknown[]> & WatchHandlers<{}>;
     for (const e of batch.events as { kind: string }[]) {
       const handler = e.kind === "added" ? o.onAdded : e.kind === "removed" ? o.onRemoved : o.onChanged;
-      if (handler) call(handler as (e: unknown) => void, e);
+      if (handler) call(handler as (e: unknown) => void, e, this.threw);
+      // A handler that threw, or that closed the live query, gets nothing more of the batch.
+      if (this.#sub.closed) return;
     }
-    if (o.onValue) call(o.onValue as (v: unknown) => void, batch.value);
+    if (o.onValue) call(o.onValue as (v: unknown) => void, batch.value, this.threw);
   }
+
+  /** What a handler threw, or what a promise it returned rejected with: the live query ends with it, as with a statement's error, so `onError` and every reader hear of it. */
+  readonly threw = (e: unknown): void => {
+    if (!this.#sub.closed) this.#manager.fail(this.#sub, e);
+  };
 
   /** Queues a delivery for each reader, and ends one that holds too much. */
   #enqueue(batch: LiveBatch<T>, texts: readonly string[]): void {
@@ -529,7 +536,8 @@ class LiveHandle<T> implements LiveQuery<T> {
     this.#consumers.clear();
     if (told) return;
     const { onError } = this.#options;
-    if (onError) call(onError, e);
+    // What onError itself throws has nowhere left to go.
+    if (onError) call(onError, e, (thrown) => process.emitWarning(`A live query's onError threw: ${thrown instanceof Error ? thrown.message : String(thrown)}`, "KyberWarning"));
     else if (readers === 0) process.emitWarning(`A live query ended: ${(e as Error).message}`, "KyberWarning");
   }
 
@@ -552,14 +560,13 @@ class LiveHandle<T> implements LiveQuery<T> {
   }
 }
 
-/** Calls a caller's handler: what it throws is the caller's, thrown where nothing of the live query's is waiting on it. */
-function call(handler: (x: unknown) => void, x: unknown): void {
+/** Calls a caller's handler. What it throws goes to `threw`, and so does what a promise it returns rejects with: thrown from here, either would end the process, since nothing of the caller's is on the stack to catch it. */
+function call(handler: (x: unknown) => unknown, x: unknown, threw: (e: unknown) => void): void {
   try {
-    handler(x);
+    const returned = handler(x);
+    if (returned !== null && typeof returned === "object" && typeof (returned as PromiseLike<unknown>).then === "function") (returned as PromiseLike<unknown>).then(undefined, threw);
   } catch (e) {
-    queueMicrotask(() => {
-      throw e;
-    });
+    threw(e);
   }
 }
 
@@ -789,6 +796,8 @@ export class LiveManager {
       this.#fail(sub, e);
       return;
     }
+    // A handler ended it, by what it threw or by closing it.
+    if (sub.closed) return;
     sub.runs++;
     sub.status = "live";
   }
@@ -1315,7 +1324,7 @@ class Server {
     let told = false;
     for (const sub of this.#ids.keys()) {
       if (!sub.options.onWaiting) continue;
-      call(sub.options.onWaiting as (x: unknown) => void, wait);
+      call(sub.options.onWaiting as (x: unknown) => void, wait, sub.query.threw);
       told = true;
     }
     if (told || this.#ids.size === 0) return;
