@@ -1,7 +1,7 @@
 // Queries inside the server that differ only by parameters or by placeholder settings: what they share in the worker, and that nothing of one reaches another.
 import assert from "node:assert/strict";
 import { setTimeout as sleep } from "node:timers/promises";
-import { after, before, describe, test } from "node:test";
+import { after, before, describe, test, type TestContext } from "node:test";
 import { LiveError, Postgres } from "../src/index.ts";
 import { dropWithWorker, liveSkip } from "./helpers.ts";
 
@@ -14,6 +14,17 @@ describe("queries that differ by parameters or identity", { skip }, () => {
   const admin = new Postgres(url!, { max: 1 });
   const sql = new Postgres(db, { max: 4 });
   const server = async () => JSON.parse(((await sql.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s) as { queries: number; subscriptions: number; reruns: number; plans: number; families: number; family_queries: number };
+  /**
+   * A reading of the worker's counts that the worker has caught up to, for the test `t`. The worker publishes its counts at the end of each pass: a first result is delivered before its query is counted, and a query that was closed is counted until the worker takes that in and frees its plan. A sync is answered by a pass that began after it was asked, so each reading first syncs a query of its own. That query stays open until the test ends and is counted in every reading alike, so readings are compared with each other and none is taken alone.
+   */
+  const settling = async (t: TestContext) => {
+    const held = await sql.watch("select 1 as settled", []);
+    t.after(() => held.close());
+    return async () => {
+      await held.sync();
+      return server();
+    };
+  };
   // The database's worker holds a logical slot, which keeps DROP DATABASE out even WITH (FORCE).
   const drop = async () => {
     await admin.query("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_family' and backend_type = 'kyber worker'");
@@ -57,11 +68,13 @@ describe("queries that differ by parameters or identity", { skip }, () => {
     }
   });
 
-  test("identities that differ by a placeholder setting hold one plan, and each sees its own rows", async () => {
+  test("identities that differ by a placeholder setting hold one plan, and each sees its own rows", async (t) => {
+    const counts = await settling(t);
+    const before = await counts();
     const lives = await Promise.all([0, 1, 2, 3, 4].map((u) => watchAs(u)));
-    const state = await server();
-    assert.equal(state.queries, 5);
-    assert.equal(state.plans, 1, "one plan for five identities");
+    const state = await counts();
+    assert.equal(state.queries - before.queries, 5);
+    assert.equal(state.plans - before.plans, 1, "one plan for five identities");
     lives.forEach((l, u) => assert.deepEqual(owners(l.data), [u]));
     await sql.query("insert into notes values (1001, 2, 'for two')");
     await Promise.all(lives.map((l) => l.sync()));
@@ -71,10 +84,12 @@ describe("queries that differ by parameters or identity", { skip }, () => {
     await Promise.all(lives.map((l) => l.close()));
   });
 
-  test("a setting Postgres itself reads keeps a plan per value: it can change what the statement parses to", async () => {
+  test("a setting Postgres itself reads keeps a plan per value: it can change what the statement parses to", async (t) => {
     const at = (zone: string) => sql.as({ settings: { TimeZone: zone } }).watch<{ t: string }>("select '2020-01-01 00:00'::timestamptz::text as t from notes limit 1", []);
+    const counts = await settling(t);
+    const before = (await counts()).plans;
     const lives = await Promise.all([at("UTC"), at("Asia/Tokyo")]);
-    assert.equal((await server()).plans, 2);
+    assert.equal((await counts()).plans - before, 2);
     assert.notDeepEqual(lives[0]!.data, lives[1]!.data);
     await Promise.all(lives.map((l) => l.close()));
   });
@@ -84,14 +99,12 @@ describe("queries that differ by parameters or identity", { skip }, () => {
     ["called by the statement", "create function lying_user() returns int immutable language sql as $$ select current_setting('app.user')::int $$", "select id, owner, body from notes where owner = lying_user() order by id"],
     ["called through an inlined SQL function", "create function lying_inner() returns int immutable language plpgsql as $$ begin return current_setting('app.user')::int; end $$;;create function honest_outer() returns int stable language sql as $$ select lying_inner() $$", "select id, owner, body from notes where owner = honest_outer() order by id"],
   ] as const) {
-    test(`a mislabelled IMMUTABLE function ${what} keeps a plan per identity, so no identity sees another's rows`, async () => {
+    test(`a mislabelled IMMUTABLE function ${what} keeps a plan per identity, so no identity sees another's rows`, async (t) => {
       await sql.query("alter table notes disable row level security");
       for (const statement of setup.split(";;")) await sql.query(statement);
-      // Once the worker has taken in every query closed before this, and freed its plan: a sync reaches past the requests too.
-      const settled = await sql.watch("select 1 as settled", []);
+      const counts = await settling(t);
       try {
-        await settled.sync();
-        const before = (await server()).plans;
+        const before = (await counts()).plans;
         const lives = [];
         // One at a time, more than the plan cache's five custom plans, so that a shared plan would have gone generic.
         for (const u of [0, 1, 2, 3, 4, 0, 1, 2]) lives.push(await watchAs(u, text));
@@ -100,30 +113,30 @@ describe("queries that differ by parameters or identity", { skip }, () => {
           await Promise.all(lives.map((l) => l.sync()));
         }
         lives.forEach((l, i) => assert.deepEqual(owners(l.data), [[0, 1, 2, 3, 4, 0, 1, 2][i]]));
-        assert.equal((await server()).plans - before, 5, "a plan per identity");
+        assert.equal((await counts()).plans - before, 5, "a plan per identity");
         await Promise.all(lives.map((l) => l.close()));
       } finally {
-        await settled.close();
         await sql.query("alter table notes enable row level security");
       }
     });
   }
 
-  test("a function redefined to fold a setting moves its identities off the plan they shared", async () => {
+  test("a function redefined to fold a setting moves its identities off the plan they shared", async (t) => {
     await sql.query("create function now_honest() returns int stable language plpgsql as $$ begin return current_setting('app.user')::int; end $$");
     const text = "select id, owner, body from notes where owner = now_honest() order by id";
     await sql.query("alter table notes disable row level security");
     try {
-      const before = (await server()).plans;
+      const counts = await settling(t);
+      const before = (await counts()).plans;
       const lives = await Promise.all([0, 1, 2].map((u) => watchAs(u, text)));
-      assert.equal((await server()).plans - before, 1);
+      assert.equal((await counts()).plans - before, 1);
       await sql.query("create or replace function now_honest() returns int immutable language plpgsql as $$ begin return current_setting('app.user')::int; end $$");
       for (let i = 0; i < 8; i++) {
         await sql.query("update notes set body = body || '.' where id in (1, 2, 3, 4, 5)");
         await Promise.all(lives.map((l) => l.sync()));
       }
       lives.forEach((l, u) => assert.deepEqual(owners(l.data), [u]));
-      assert.equal((await server()).plans - before, 3);
+      assert.equal((await counts()).plans - before, 3);
       await Promise.all(lives.map((l) => l.close()));
     } finally {
       await sql.query("alter table notes enable row level security");
@@ -251,7 +264,7 @@ describe("queries that differ by parameters or identity", { skip }, () => {
 
     // The shape of Supabase's auth.uid(): a STABLE SQL function over a setting, called in a policy directly or through a subquery.
     for (const [how, policy] of [["directly", "owner::text = claim_sub()"], ["through a subquery", "owner::text = (select claim_sub())"]] as const) {
-      test(`a policy that calls an inlined SQL function ${how} runs as a family on one plan, each identity seeing its own rows`, async () => {
+      test(`a policy that calls an inlined SQL function ${how} runs as a family on one plan, each identity seeing its own rows`, async (t) => {
         await sql.query("create or replace function claim_sub() returns text stable language sql as $$ select nullif(current_setting('request.jwt.claims', true), '')::jsonb ->> 'sub' $$");
         await sql.query("create table claimed (id int primary key, owner int not null)");
         await sql.query("insert into claimed select g, g % 4 from generate_series(1, 40) g");
@@ -260,9 +273,11 @@ describe("queries that differ by parameters or identity", { skip }, () => {
         await sql.query(`create policy mine on claimed using (${policy})`);
         await sql.query("analyze claimed");
         try {
-          const plans = (await server()).plans;
+          // The test before this one closed four queries on a plan of their own just now.
+          const counts = await settling(t);
+          const plans = (await counts()).plans;
           const lives = await Promise.all([0, 1, 2, 3].map((u) => sql.as({ role: "family_user", settings: { "request.jwt.claims": JSON.stringify({ sub: String(u) }) } }).watch<{ id: number; owner: number }>("select id, owner from claimed order by id", [], { key: (r) => r.id })));
-          assert.equal((await server()).plans - plans, 1);
+          assert.equal((await counts()).plans - plans, 1);
           const write = "update claimed set id = id where owner in (0, 1, 2, 3)";
           await warm(lives, write);
           ranAsFamily((await counted(lives, write)).families);
