@@ -182,10 +182,18 @@ describe("the delta path", { skip }, () => {
     const touch = [`update ${p} set n = n where owner <= 4 or id in (3, 5, 6)`, `update ${k} set n = n where owner <= 4 or id <= 6`, `update ${k}_ri set owner = owner where owner <= 4`, `update ${k}_enum set owner = owner`, `update ${t} set n = n where owner = 1`, `update ${k}_nopk set owner = owner where owner = 1`, `update ${k}_custom set owner = owner`, `update ${k}_part set owner = owner where owner = 1 and id in (1, 1001)`];
     const onPath = async (text: string, params: unknown[] = []) => {
       const live = await sql.watch(text, params as never);
-      await live.sync();
-      for (const write of touch) await sql.query(write);
-      await live.sync();
-      const { delta_queries } = await server();
+      // Only a probe finds a classification out. A write that an invalidation sent to a run instead (autovacuum's, of any table, taken in while the write waited) found nothing out, and the worker counts each such run, as `costs` says: the writes are then made again.
+      let before: Server;
+      let state: Server;
+      let again = 0;
+      do {
+        await live.sync();
+        before = await server();
+        for (const write of touch) await sql.query(write);
+        await live.sync();
+        state = await server();
+      } while (state.delta_revalidations !== before.delta_revalidations && ++again < 10);
+      const { delta_queries } = state;
       await live.close();
       // Its subscription is dropped by the worker's next pass: the next statement's count starts from none.
       for (let i = 0; i < 200 && (await server()).queries > 0; i++) await sleep(10);
