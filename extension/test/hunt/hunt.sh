@@ -53,7 +53,7 @@ if [ -n "${HUNT_NO_PRELOAD:-}" ]; then "$root/scripts/cluster.sh" start "$bin" "
 psql_() { "$bin/psql" -h /tmp -p "$port" -U postgres -d postgres -X -q "$@"; }
 psql_ -c "alter system set fsync = off" -c "alter system set full_page_writes = off" -c "alter system set max_wal_size = '4GB'" -c "alter system set max_prepared_transactions = 10" -c "alter system set kyber.rerun_timeout = 30000"
 IFS=';' read -ra settings <<< "${HUNT_SETTINGS:-}"
-for setting in "${settings[@]}"; do
+for setting in ${settings[@]+"${settings[@]}"}; do
   name="$(printf '%s' "${setting%%=*}" | tr -d ' ')"
   [ -n "$name" ] || continue
   value="$(printf '%s' "${setting#*=}" | sed -E 's/^ +//; s/ +$//')"
