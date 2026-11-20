@@ -168,7 +168,7 @@ Results and requests travel through shared memory, never a table (`extension/src
 
 | | |
 | --- | --- |
-| What holds it | One dynamic shared memory area for the server, made at its first subscription and growing on use. A server that preloads kyber and runs no live query reserves 83 kB more at startup than it would otherwise (82,688 bytes of its fixed shared memory measured on 18, nearly all of it its table of databases: `kyber.max_databases`, 32 by default, at 2,560 bytes each), and maps nothing; one that does not preload it reserves nothing, and takes that much at the first subscription |
+| What holds it | One dynamic shared memory area for the server, made at its first subscription and growing on use. A server that preloads kyber and runs no live query reserves 240 kB more at startup than it would otherwise (239,976 bytes of its fixed shared memory measured on 17 and 18, nearly all of it its table of databases: `kyber.max_databases`, 32 by default, at 7,496 bytes each), and maps nothing; one that does not preload it reserves nothing, and takes that much at the first subscription |
 | The limit | `kyber.delivery_memory`, 64 MB by default (`SIGHUP`): what bodies may hold in the area, over every database. The area maps at most twice that, since it grows by doubling and a large body needs one piece. A channel, one client process's, may hold a quarter of the limit |
 | A channel past its share | Evicted, as a channel silent for a lease is: its bodies are freed, its subscriptions dropped, and its next `kyber.next` says `{"expired":true}`, once, so the client subscribes again and gets each result whole, as a resync. A client reads on more than one connection, so a position's row names the lease the channel began when it last lost one: a `sync()` that reads it before the notice arrives subscribes again rather than take the position. No other channel notices |
 | A first result | Waits for its channel's room, and does not hold back the position others wait for. A client subscribing to more than a channel holds gets its results as fast as it reads them |
@@ -326,7 +326,7 @@ A table with `REPLICA IDENTITY FULL` also logs the whole old row. A host weighin
 
 | | Without the preload | Preloaded |
 | --- | --- | --- |
-| Shared memory | The same at the first subscription, with `kyber.max_databases` at its default, since it is a setting of the preload: the DSM registry from Postgres 17, and before it a segment of its own, whose handle takes 4 bytes of the room a server keeps spare | 83 kB at startup |
+| Shared memory | The same at the first subscription, with `kyber.max_databases` at its default, since it is a setting of the preload: the DSM registry from Postgres 17, and before it a segment of its own, whose handle takes 4 bytes of the room a server keeps spare | 240 kB at startup |
 | Commit wake-up | The condition variable a logical walsender sleeps on, which every WAL flush broadcasts, from Postgres 16 with `max_wal_senders` above 0. Otherwise it looks every 10 ms | A callback in each committing session, and the same condition variable |
 | Before a probe | Flushes whatever WAL is not yet flushed, since no session counts its commits with `synchronous_commit = off`, whose record can be visible before it is flushed; nothing to flush costs nothing | Flushes only when a session has committed so since the last flush |
 | Idle exit | 5 s | 60 s |

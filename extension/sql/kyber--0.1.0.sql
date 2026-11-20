@@ -1,6 +1,13 @@
 -- kyber 0.1.0. ASCII alone: a character another encoding lacks would keep the script from running in a database of that encoding.
 \echo Use "CREATE EXTENSION kyber" to load this file. \quit
 
+-- The schema is the extension's own, made here: a schema kyber made first, by any role, is refused
+-- (schema "kyber" already exists), since its owner could drop any of these functions and put its own
+-- in its place, run by whoever calls it. DROP EXTENSION drops it, and pg_dump leaves it to CREATE
+-- EXTENSION. The control file names pg_catalog, where the script creates nothing, so that CREATE
+-- EXTENSION does not make the schema before the script runs.
+CREATE SCHEMA kyber;
+
 -- Any role a live query runs as calls these: the functions check what they must themselves.
 -- Every login role may start live queries. To let only some, revoke the functions from PUBLIC and
 -- grant them to those roles: REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA kyber FROM PUBLIC, then
