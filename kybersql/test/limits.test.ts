@@ -497,7 +497,7 @@ describe("a rerun's limits", { skip: server }, () => {
   test("a statement one subscriber prepares is gone for the next", async () => {
     await sql.query("create or replace function run(statement text) returns int language plpgsql as $$ begin execute statement; return 1; end $$");
     assert.ok((await first("select run('prepare left_behind as select 1'), id from a where id = 1", { role: "kyber_limits_a" })).rows);
-    assert.deepEqual((await first("select name, a.id from pg_prepared_statements, a where a.id = 1", { role: "kyber_limits_b" })).rows, []);
+    assert.match((await first("select name, a.id from pg_prepared_statements, a where a.id = 1", { role: "kyber_limits_b" })).error ?? "", /pg_prepared_statement\(\)/);
     assert.match((await first("select run('execute left_behind'), id from a where id = 1", { role: "kyber_limits_b" })).error ?? "", /does not exist/);
   });
 
@@ -509,9 +509,11 @@ describe("a rerun's limits", { skip: server }, () => {
     assert.match((await first("select read_random(), id from a where id = 2", { role: "kyber_limits_b" })).error ?? "", /random/);
   });
 
-  test("session_user and is_superuser read the subscriber, not the worker's superuser", async () => {
-    assert.deepEqual((await first("select session_user::text, current_user::text, current_setting('is_superuser'), id from a where id = 1", { role: "kyber_limits_a" })).rows, [["kyber_limits_a", "kyber_limits_a", "off", "1"]]);
-    assert.deepEqual((await first("select current_setting('is_superuser'), session_user::text, id from a where id = 2")).rows, [["on", "postgres", "2"]]);
+  test("is_superuser reads the subscriber, not the worker's superuser, and session_user is refused", async () => {
+    assert.deepEqual((await first("select current_user::text, current_setting('is_superuser'), id from a where id = 1", { role: "kyber_limits_a" })).rows, [["kyber_limits_a", "off", "1"]]);
+    assert.deepEqual((await first("select current_setting('is_superuser'), current_user::text, id from a where id = 2")).rows, [["on", "postgres", "2"]]);
+    // A client that set its role has its login as session_user, where the worker's session user is the role.
+    assert.match((await first("select session_user::text, id from a where id = 1", { role: "kyber_limits_a" })).error ?? "", /session_user\(\)/);
     assert.match((await first("select set_config('role', 'kyber_limits_b', false), id from a where id = 3", { role: "kyber_limits_a" })).error ?? "", /role/);
     assert.match((await first("select set_config('session_authorization', 'postgres', false), id from a where id = 3", { role: "kyber_limits_a" })).error ?? "", /session_authorization/);
   });

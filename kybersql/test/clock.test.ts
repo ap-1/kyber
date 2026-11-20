@@ -55,6 +55,11 @@ const refused: [string, string[], string, RegExp, string[]?][] = [
   ["current_setting() of a setting the worker holds, in capitals", [], "select current_setting('Lock_Timeout', true) t from z", /setting Lock_Timeout/],
   ["current_setting() of a name the query computes", ["create table if not exists zn (id int primary key, n text not null)", "insert into zn values (1, 'app.x') on conflict do nothing"], "select current_setting(n, true) t from zn order by id", /name it computes/],
   ["PL/pgSQL, current_setting()", [pl("fset", "begin return current_setting('transaction_isolation'); end", "stable", "text")], "select fset() t from z", /setting transaction_isolation.*fset\(\)/],
+  ["session_user", [], "select session_user::text t from z", /session_user\(\), which describes the session/],
+  ["the session's cursors", [], "select count(*)::int4 t from pg_cursors", /pg_cursor\(\)/],
+  ["the session's prepared statements", [], "select count(*)::int4 t from pg_prepared_statements", /pg_prepared_statement\(\)/],
+  ["the session's channels", [], "select count(*)::int4 t from pg_listening_channels()", /pg_listening_channels\(\)/],
+  ["current_setting() of role", [], "select current_setting('role') t from z", /setting role/],
   ["a row-level security policy on inet_client_addr()", ["create table if not exists zi (id int primary key)", "insert into zi values (1) on conflict do nothing", "alter table zi enable row level security", "alter table zi force row level security", "drop policy if exists p on zi", "create policy p on zi using (inet_client_addr() is null)", "grant select on zi to kyberclock_r"], "select id from zi", /inet_client_addr\(\)/, ["kyberclock_r"]],
   // Literals, which the parser has made a constant by the time anything plans them.
   ["'now'::timestamptz", [], "select 'now'::timestamptz t from z", /literal 'now'/],
