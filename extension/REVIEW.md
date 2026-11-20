@@ -82,10 +82,25 @@ An ERROR that leaves a decoding callback ends the worker, and the worker that re
 - **Taught by:** a read set's term raised as a commit was decoded. A composite's value no longer read after `ALTER TYPE … ADD ATTRIBUTE` (`wrong number of columns`), an enum's after its label was renamed in the writing transaction, and a `LIKE` whose pattern ends in an escape raised on the first row it met. Each ended the worker for every live query of the database, again at every restart (6cf5f63).
 - **Check:**
   - For each call the plugin makes with a subscriber's value or function (a receive function, an operator, a send function), name what it can raise and where that error stops.
-  - A catch that swallows an error passes on `ERRCODE_TRANSACTION_ROLLBACK`, which is how the reorder buffer learns that a streamed transaction rolled back, and with it a cancel, a shutdown, a resource or I/O error and a damaged page (`term_fault`).
+  - A catch that swallows an error passes on `ERRCODE_TRANSACTION_ROLLBACK`, which is how the reorder buffer learns that a streamed transaction rolled back, and with it a cancel that is not its own limit's, a shutdown, a resource or I/O error and a damaged page (`term_fault`).
   - It puts back `InterruptHoldoffCount` and `QueryCancelHoldoffCount`, which the error zeroed, and the memory context.
   - It has no subtransaction to roll back, so name what the failed call can leave behind and what releases it. A function in C that is immutable, not `SECURITY DEFINER` and has no `SET` leaves a catalog read's pins and locks, which the replayed transaction's abort releases.
   - What it falls back to is a match, never a non-match.
+
+### Time spent in the output plugin
+
+Decoding is every live query's, and `kyber.rerun_timeout` does not apply to it. Bound what one subscriber's value can cost there, and count what passes the bound as a match.
+
+- **Taught by:**
+  - A read set's term was called with no limit as a commit was decoded. One `jsonb` array of 40,000 numbers held against another took 10 s in a call that takes no cancel, and a `jsonpath` of ten `.**` steps over a row of 100 nested arrays, 201 bytes, was asked for about 10^13 items. Every live query of the database waited behind it.
+  - Counted as a match, the nested row went to the delta path's probe, which called the same function on it in the executor for the whole of `kyber.rerun_timeout`.
+  - The first test of the size limit measured a run. With 2,001 keys to look up, the planner read the table by its primary key, no term was recorded, and the test failed on both builds for that reason.
+- **Check:**
+  - For each call the plugin makes with a subscriber's value or function, name what bounds its time: the size it is given (`TERM_WORK`), or a limit whose cancel the function takes (`TERM_MS`).
+  - A limit that lets cancels through holds them off again on every way out, and takes back a cancel that no call took (`term_stop`).
+  - A cancel that is not the limit's marks no term. In the worker it is dropped, as any cancel outside a rerun is, and the row counts as a match. In any other session it is passed on.
+  - A match the plugin presumes goes to a run and never to a probe (`term_presumed`). A probe asks about the one row by its key, where a run's index decides which rows the function sees.
+  - A test of a term's limit first asserts that its query has the term: its statement is not among `coarse_queries` in `kyber.server()`.
 
 ### Spinlocks and shared references
 

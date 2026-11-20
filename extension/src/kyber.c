@@ -22,6 +22,7 @@ PG_MODULE_MAGIC;
 void		_PG_init(void);
 
 #define KYBER_RERUN_LOCK_TIMEOUT_DEFAULT 50
+#define KYBER_RERUN_TIMEOUT_DEFAULT 10000
 
 /* The most rows a live query's result may have inside the server; 0 for no limit. */
 int			kyber_max_result_rows = 10000;
@@ -38,8 +39,8 @@ int			kyber_max_databases = 32;
 /* Whether this server runs a worker for live queries: off, a server preloads kyber and refuses them. */
 bool		kyber_worker_enabled = true;
 
-/* The longest one rerun may take, in milliseconds; 0, the default, for no limit: a host that wants one sets it, and a slow rerun is warned of (kyber.rerun_warn_after) either way. */
-int			kyber_rerun_timeout = 0;
+/* The longest one rerun may take, in milliseconds; 0 for no limit. Ten seconds by default: the worker runs one query at a time, so with no limit a query that never ends holds every other live query of its database until someone cancels it, and any role that may subscribe can write one. */
+int			kyber_rerun_timeout = KYBER_RERUN_TIMEOUT_DEFAULT;
 
 /* The longest a rerun waits for a lock, in milliseconds; 0 for as long as kyber.rerun_timeout allows. */
 int			kyber_rerun_lock_timeout = KYBER_RERUN_LOCK_TIMEOUT_DEFAULT;
@@ -111,7 +112,7 @@ _PG_init(void)
 	DefineCustomIntVariable("kyber.rerun_timeout",
 							"The longest one rerun of a live query may take; 0 for no limit.",
 							"A rerun that takes longer ends its live query with an error naming this setting. The worker reads it when it starts and at a reload.",
-							&kyber_rerun_timeout, 0, 0, PG_INT32_MAX, PGC_SUSET, GUC_UNIT_MS, NULL, NULL, NULL);
+							&kyber_rerun_timeout, KYBER_RERUN_TIMEOUT_DEFAULT, 0, PG_INT32_MAX, PGC_SUSET, GUC_UNIT_MS, NULL, NULL, NULL);
 	/* Superuser-only, as the timeout is: it is what tells a host that has none which live query holds the others up. */
 	DefineCustomIntVariable("kyber.rerun_warn_after",
 							"How long a rerun of a live query takes before it is warned of; 0 for never.",

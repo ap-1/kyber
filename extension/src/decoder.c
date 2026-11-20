@@ -36,6 +36,8 @@
  */
 #include "postgres.h"
 
+#include <signal.h>
+
 #include "access/detoast.h"
 #include "access/heapam.h"
 #include "access/htup_details.h"
@@ -60,6 +62,7 @@
 #include "replication/output_plugin.h"
 #include "replication/reorderbuffer.h"
 #include "storage/bufmgr.h"
+#include "storage/latch.h"
 #include "utils/array.h"
 #include "utils/builtins.h"
 #include "utils/fmgroids.h"
@@ -75,6 +78,7 @@
 #endif
 #include "utils/snapmgr.h"
 #include "utils/syscache.h"
+#include "utils/timeout.h"
 #include "utils/typcache.h"
 
 #include "kyber.h"
@@ -102,6 +106,9 @@ typedef struct DTerm
 	char	   *hex;
 	bool		ready;
 	bool		unusable;		/* a type the plugin cannot read, or a term that raised: it is a match */
+	bool		costly;			/* it was stopped for the time it took (TERM_MS): a match the plugin presumes, as one past TERM_WORK is */
+	Size		bytes;			/* its value's length, as the read set gave it */
+	bool		plain;			/* its function is leakproof: one of Postgres's own comparisons, which takes time with its values' length and no more */
 	FmgrInfo	finfo;
 	Datum		value;
 	int			nelems;
@@ -1625,6 +1632,7 @@ callable_term(DTerm *t, Oid value_type)
 			OidIsValid(value_type) &&
 			IsBinaryCoercible(t->coltype, p->proargtypes.values[0]) &&
 			IsBinaryCoercible(value_type, p->proargtypes.values[1]);
+		t->plain = p->proleakproof;
 	}
 	ReleaseSysCache(tp);
 	return ok;
@@ -1660,6 +1668,7 @@ prepare_term(DTerm *t, MemoryContext cxt)
 	}
 	fmgr_info_cxt(t->fn, &t->finfo, cxt);
 	getTypeBinaryInputInfo(type, &recv, &ioparam);
+	t->bytes = len;
 	initStringInfo(&buf);
 	enlargeStringInfo(&buf, len + 1);
 	buf.len = hex_decode(t->hex, len * 2, buf.data);
@@ -1677,6 +1686,91 @@ prepare_term(DTerm *t, MemoryContext cxt)
 	}
 	t->ready = true;
 	MemoryContextSwitchTo(old);
+}
+
+/*
+ * The most a term's function is given to work on: its value's bytes times the row's. Past it the
+ * function is not called and the term counts as a match. The plugin calls it for every change, with
+ * cancels held off and under no timeout, and a function may take time with the product of what it is
+ * given: one jsonb array of 40,000 numbers held against another kept the worker in one call for 10
+ * seconds, and every live query of the database with it, and jsonb's containment takes no cancel. At
+ * this limit, two arrays of 1,000 numbers, that call takes about 6 ms. The change goes to a run
+ * (term_presumed), which makes the comparison for the rows its index finds.
+ */
+#define TERM_WORK (UINT64CONST(16) * 1024 * 1024)
+
+/* What a row's value holds, uncompressed. */
+static Size
+value_bytes(Datum v, Form_pg_attribute att)
+{
+	if (att->attlen == -1)
+		return toast_raw_datum_size(v);
+	if (att->attlen == -2)
+		return strlen(DatumGetCString(v)) + 1;
+	return att->attlen;
+}
+
+/*
+ * The longest one row's terms may take for one read set, in milliseconds, when a function among them
+ * is no plain comparison. TERM_WORK does not bound every function: a jsonpath of ten `.**` steps asks
+ * a row of 100 nested arrays, 201 bytes, for about 10^13 items, where an index on the column looks the
+ * row up by a value it does not hold and no run meets it. Past this the call is cancelled where its
+ * function checks for interrupts, as a jsonpath's does, and the term counts as a match (in_some_range).
+ * A function that never checks is held by TERM_WORK alone.
+ */
+#define TERM_MS 100
+
+/*
+ * Set where a row counts as a match because the plugin would not ask its term, for the term's size (TERM_WORK) or its time (TERM_MS). Such a change goes to a run and never to the delta path (check), whose probe would ask the executor about that very row by its key, and so call the same function on it under no index's protection: the nested row that took the plugin 100 ms took a probe the whole of kyber.rerun_timeout. A run asks the statement's own plan, whose index gives the function only the rows it finds.
+ */
+static bool term_presumed = false;
+
+static TimeoutId term_timeout = MAX_TIMEOUTS;	/* registered at its first use */
+static bool term_armed = false;
+static volatile sig_atomic_t term_overran = false;
+
+static void
+term_overrun(void)
+{
+	term_overran = true;
+	InterruptPending = true;
+	QueryCancelPending = true;
+	SetLatch(MyLatch);
+}
+
+/*
+ * Starts the limit, for the rest of this read set's terms on this row. The worker holds cancels off
+ * while it decodes and drops what arrives meanwhile (hold_cancel in worker.c), so one that was
+ * waiting is dropped here, and cancels are let through until in_some_range holds them off again.
+ */
+static void
+term_arm(void)
+{
+	if (term_timeout == MAX_TIMEOUTS)
+		term_timeout = RegisterTimeout(USER_TIMEOUT, term_overrun);
+	term_overran = false;
+	if (QueryCancelHoldoffCount > 0)
+	{
+		QueryCancelPending = false;
+		QueryCancelHoldoffCount = 0;
+	}
+	enable_timeout_after(term_timeout, TERM_MS);
+	term_armed = true;
+}
+
+/* Stops the limit's timer, and says whether it had gone off. A cancel it sent that no call took is taken back. */
+static bool
+term_stop(void)
+{
+	bool		overran;
+
+	disable_timeout(term_timeout, false);
+	term_armed = false;
+	overran = term_overran;
+	term_overran = false;
+	if (overran)
+		QueryCancelPending = false;
+	return overran;
 }
 
 static bool
@@ -1704,7 +1798,18 @@ term_true(DTerm *t, Datum *values, bool *nulls, TupleDesc desc, MemoryContext cx
 	if (!t->ready)
 		prepare_term(t, cxt);
 	if (t->unusable)
+	{
+		if (t->costly)
+			term_presumed = true;
 		return true;
+	}
+	if ((uint64) t->bytes * value_bytes(v, att) > TERM_WORK)
+	{
+		term_presumed = true;
+		return true;
+	}
+	if (!t->plain && !term_armed)
+		term_arm();
 	if (t->kind == 'a')
 	{
 		int			i;
@@ -1740,6 +1845,8 @@ term_fault(int code)
  * A term can raise. Its value is read by its type's receive function, as the type is now: a composite given a column since the capture no longer reads (`wrong number of columns`), nor does an enum's label renamed since. And its function is called on a row no scan gave it: a LIKE whose pattern ends in an escape raises only once it is given a row, and a trigram index that finds no candidate never gives it one, so the run that wrote the term did not fail. Raised out of the plugin, either ends the worker, and with it every live query of the database; and the worker that takes its place decodes the same change. So the error stops here, and the term counts as a match from then on, as one the plugin cannot read does: the query is rerun, and the run says what the scan would.
  *
  * Catching an error with no subtransaction to roll back leaves behind whatever the failed call held. What that can be is narrow: the function is in C, immutable, and runs as the worker under no settings of its own (callable_term), so it holds no more than a catalog read's pins and locks, which the replayed transaction gives back when it ends, as it always does, by aborting. An error zeroes both holdoff counts on its way out; the worker holds cancels off while it decodes, so they are put back.
+ *
+ * A term can also take too long (TERM_MS). The limit's cancel is raised where the function checks for interrupts, which is a place it may be left from, and it stops here as the term's own error does: the term counts as a match from then on.
  */
 static bool
 in_some_range(DRel *rel, Datum *values, bool *nulls, TupleDesc desc, MemoryContext cxt)
@@ -1774,17 +1881,39 @@ in_some_range(DRel *rel, Datum *values, bool *nulls, TupleDesc desc, MemoryConte
 	}
 	PG_CATCH();
 	{
+		int			code = geterrcode();
+		bool		armed = term_armed;
+		bool		overran = armed && term_stop();
+		/* A cancel taken while the limit let cancels through: the limit's own, or one the worker would have dropped had it held them off. */
+		bool		cancelled = armed && code == ERRCODE_QUERY_CANCELED && (overran || cancels > 0);
+
 		MemoryContextSwitchTo(old);
-		if (at == NULL || !term_fault(geterrcode()))
+		if (at == NULL || !(cancelled || term_fault(code)))
 			PG_RE_THROW();
 		FlushErrorState();
 		InterruptHoldoffCount = interrupts;
 		QueryCancelHoldoffCount = cancels;
-		at->unusable = true;
-		at->ready = true;
+		/* A cancel from elsewhere says nothing of the term: this row alone counts as a match. */
+		if (!cancelled || overran)
+		{
+			at->unusable = true;
+			at->ready = true;
+		}
+		if (overran)
+		{
+			at->costly = true;
+			term_presumed = true;
+		}
 		found = true;
 	}
 	PG_END_TRY();
+	if (term_armed)
+	{
+		(void) term_stop();
+		if (cancels > 0)
+			QueryCancelPending = false;
+		QueryCancelHoldoffCount = cancels;
+	}
 	return found;
 }
 
@@ -2381,8 +2510,9 @@ check(State *st, Watcher *w, ChangeView *v)
 		return;
 	w->checked = st->stamp;
 	st->checks++;
+	term_presumed = false;
 	if (reaches(st, w->rel, v))
-		hit_as(st, sub, sub->delta && !st->streaming && w->rel->driving && hand_over(st, w, v));
+		hit_as(st, sub, sub->delta && !st->streaming && w->rel->driving && !term_presumed && hand_over(st, w, v));
 }
 
 /* Checks the read sets in a bucket of an index. */
