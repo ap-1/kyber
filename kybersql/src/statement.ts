@@ -2,7 +2,7 @@
 // the postgres.js-compatible `sql` (compat.ts) both run and watch.
 import type { Cancel, Typed } from "./client.ts";
 import type { Statement } from "./live.ts";
-import { type StandardQueryV1, standardQuery } from "./standard.ts";
+import { type PostgresQuery, type StandardQueryV1, type StandardTypedV1, standardQuery } from "./standard.ts";
 
 /** A Standard Query's members, refused when the query is for another database. */
 export function postgresQuery(value: unknown): StandardQueryV1.Query {
@@ -44,3 +44,30 @@ function typedOf<T>(q: StandardQueryV1.Query): { typed?: NonNullable<Statement<T
   return t ? { typed: { ...t, output: (rows) => output.call(q, rows) as T } } : {};
 }
 
+/**
+ * Why a Standard Query cannot be watched: its output is a list, and its query does not say its
+ * order is total (`ordered: true`), so its rows' positions would not be the result's.
+ */
+export interface WatchNeedsATotalOrder {
+  /** The property's name is the message, which the type check shows as the property it misses. */
+  readonly "A watched list needs a total order: end its ORDER BY with a column unique among its rows, so that its query is ordered: true": true;
+}
+
+/**
+ * Whether a Standard Query's result is a list of rows: not where its type says the statement returns
+ * one row at most, since that row's value may be an array, else by whether its output is an array.
+ */
+export type ListResult<Q extends PostgresQuery> = Q["~standard"]["query"] extends { readonly cardinality: "one" | "maybeOne" | "none" }
+  ? false
+  : [StandardTypedV1.InferOutput<Q>] extends [readonly unknown[]]
+    ? true
+    : false;
+
+/** `Q`, when it can be watched: its output is one row or a value, or a list its query orders totally. */
+export type Watchable<Q extends PostgresQuery> = 0 extends 1 & StandardTypedV1.InferOutput<Q>
+  ? Q
+  : [ListResult<Q>] extends [true]
+    ? Q["~standard"]["query"] extends { readonly ordered: true }
+      ? Q
+      : WatchNeedsATotalOrder
+    : Q;

@@ -1,8 +1,10 @@
 // What the type check shows of the client's calls: nothing here runs. The typecheck holds each line,
 // and each expected error to the line below it.
-import type { LiveQuery, Postgres, Queryable, Row, StandardQueryV1, Transaction } from "../src/index.ts";
+import type { LiveQuery, Postgres, PostgresRow as Row, Queryable, Sql, StandardQueryV1, Transaction } from "../src/index.ts";
 
 declare const sql: Postgres;
+/** The client, `postgres()`. */
+declare const pg: Sql;
 declare const tx: Transaction;
 declare const signal: AbortSignal;
 type Todo = { id: string; title: string };
@@ -255,4 +257,20 @@ export async function live() {
   await sql.watch("select $1", "ada");
   // @ts-expect-error: a row's list has row handlers, and no value's
   await sql.watch<Todo>("select id, title from todos", [], { onChanged: (e) => e.value });
+}
+
+// The client, postgres(): a Standard Query in and out, and live by the same rules as the class's.
+export async function factory() {
+  const todos = await pg.query(ordered, { owner: "ada" });
+  same<typeof todos, Todo[]>(true);
+  const live = await pg.watch(ordered, { owner: "ada" }, { key: (t) => t.id, onAdded: (e) => e.row.title satisfies string });
+  same<typeof live, LiveQuery<Todo[]>>(true);
+  const open = await pg.watch(count, { owner: "ada" });
+  open.data.open satisfies bigint;
+  // @ts-expect-error: a list whose query does not say its order is total
+  await pg.watch(unordered, { owner: "ada" });
+  // @ts-expect-error: a list whose query does not say its order is total
+  await pg.as({ role: "reader" }).watch(bareListUnordered, { owner: "ada" });
+  // @ts-expect-error: its input is { owner: string }
+  await pg.watch(ordered, { owner: 1 });
 }

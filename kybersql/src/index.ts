@@ -1,6 +1,8 @@
-// kybersql: a Postgres client whose queries can also be read live. Its statements go through
-// postgres.js (client.ts); its values (values.ts), Standard Queries and live queries (live.ts) are
-// its own, and nothing of postgres.js is on its public types.
+// kybersql: a Postgres client whose queries can also be read live. Its client is `postgres()`, its
+// default export (compat.ts): postgres.js's, with live queries. This file is the package's entry, and
+// the `Postgres` class, deprecated, which kybersql had first and keeps for the code written for it.
+// Its statements go through postgres.js (client.ts); its values (values.ts), Standard Queries and live
+// queries (live.ts) are its own, and nothing of postgres.js is on its public types.
 //
 //   const db = new Postgres(process.env.DATABASE_URL, { max: 10 });
 //   const todos = await db.query(listTodos, { owner });                                   // any Standard Query, such as a Reylo import
@@ -10,7 +12,7 @@
 //   await db.end();
 import { type As, type Cancel, connect, control, endsTransaction, execute, executeRows, refuse, SESSION_RESET, writes, type Field, type Link, type Naming, type PgHandle } from "./client.ts";
 import { close, type Identity, identityOf, putBack, settled } from "./identity.ts";
-import { fromStandard } from "./statement.ts";
+import { fromStandard, type ListResult, type Watchable } from "./statement.ts";
 import { Lanes } from "./lanes.ts";
 import { LiveManager, type LiveQuery, sameColumns, staleColumns, type Statement, type WatchOptions } from "./live.ts";
 import { type Options, resolve } from "./options.ts";
@@ -20,56 +22,32 @@ import { type Decoder, encode, FIRST_CREATED_OID, Types } from "./values.ts";
 
 import { ConnectionError, translate } from "./errors.ts";
 export { exact, postgres, postgres as default } from "./compat.ts";
-export type { CompatOptions, PendingQuery, ReservedSql, Sql, TransactionSql } from "./compat.ts";
+export type { Options, PendingQuery, ReservedSql, Sql, TransactionSql } from "./compat.ts";
 // postgres.js's other types, under its names, so that its codebases' type imports change their specifier alone.
-export type { ConnectTrace, Error, Fragment, Helper, ISql, Notice, NoticeEvent, Parameter, ParsedOptions, PoolEvent, PostgresType, QueryTrace, ReplicationEvent, RowList, TransactionTrace } from "postgres";
+export type { ConnectTrace, Error, Fragment, Helper, ISql, Notice, NoticeEvent, Parameter, ParsedOptions, PoolEvent, PostgresType, QueryTrace, ReplicationEvent, Row, RowList, TransactionTrace } from "postgres";
 export { liveChannel } from "./live.ts";
 export type { LiveTrace } from "./live.ts";
 export { ConnectionError, PostgresError } from "./errors.ts";
 export type { LiveBatch, LiveEvent, LiveQuery, LiveQueryOptions, LiveStatus, LiveWait, RowEvent, SyncOptions, ValueEvent, WatchHandlers, WatchOptions } from "./live.ts";
 export { LiveError } from "./live.ts";
 export type { Identity } from "./identity.ts";
-export type { Options } from "./options.ts";
 export type { PostgresQuery, StandardQueryV1, StandardTypedV1 } from "./standard.ts";
+export type { ListResult, Watchable, WatchNeedsATotalOrder } from "./statement.ts";
 
-/** A row of SQL written by hand: each column by name, decoded by its type. */
-export type Row = Record<string, unknown>;
+/** @deprecated The `Postgres` class's options. kybersql's client is `postgres()`, whose options are `Options`. */
+export type PostgresOptions = Options;
 
-/** What a statement takes with the call. */
+/** @deprecated A row of SQL written by hand, as the `Postgres` class reads it: each column by name, decoded by its type. kybersql's client is `postgres()`, whose rows are `Row`. */
+export type PostgresRow = Record<string, unknown>;
+type Row = PostgresRow;
+
+/** @deprecated What a statement of the `Postgres` class takes with the call. kybersql's client is `postgres()`: a query's `.signal()`. */
 export interface QueryOptions {
   /** Cancels the statement when aborted: it rejects with the signal's reason once the server has stopped it. `AbortSignal.timeout(ms)` is a timeout for one call. */
   signal?: AbortSignal;
 }
 
-/**
- * Why a Standard Query cannot be watched: its output is a list, and its query does not say its
- * order is total (`ordered: true`), so its rows' positions would not be the result's.
- */
-export interface WatchNeedsATotalOrder {
-  /** The property's name is the message, which the type check shows as the property it misses. */
-  readonly "A watched list needs a total order: end its ORDER BY with a column unique among its rows, so that its query is ordered: true": true;
-}
-
-/**
- * Whether a Standard Query's result is a list of rows: not where its type says the statement returns
- * one row at most, since that row's value may be an array, else by whether its output is an array.
- */
-export type ListResult<Q extends PostgresQuery> = Q["~standard"]["query"] extends { readonly cardinality: "one" | "maybeOne" | "none" }
-  ? false
-  : [StandardTypedV1.InferOutput<Q>] extends [readonly unknown[]]
-    ? true
-    : false;
-
-/** `Q`, when it can be watched: its output is one row or a value, or a list its query orders totally. */
-export type Watchable<Q extends PostgresQuery> = 0 extends 1 & StandardTypedV1.InferOutput<Q>
-  ? Q
-  : [ListResult<Q>] extends [true]
-    ? Q["~standard"]["query"] extends { readonly ordered: true }
-      ? Q
-      : WatchNeedsATotalOrder
-    : Q;
-
-/** What `db.as()` gives: the client's statements, live queries and transactions, each run as an identity, over the client's own pool. */
+/** @deprecated What the `Postgres` class's `db.as()` gives. kybersql's client is `postgres()`: `sql.as(identity)`. */
 export interface Queryable {
   /** A statement as text, with `$1`, `$2` placeholders and its row typed by hand: every row the statement returned. */
   query<R = Row>(text: string, params?: readonly unknown[], options?: QueryOptions): Promise<R[]>;
@@ -86,7 +64,7 @@ export interface Queryable {
   transaction<T>(fn: (tx: Transaction) => Promise<T>, options?: TransactionOptions): Promise<T>;
 }
 
-/** A transaction, or a savepoint inside one: the statements it runs, and transactions nested in it. */
+/** @deprecated A transaction of the `Postgres` class's, or a savepoint inside one. kybersql's client is `postgres()`: `sql.begin()`. */
 export interface Transaction {
   /** A statement as text, with `$1`, `$2` placeholders and its row typed by hand: every row the statement returned. */
   query<R = Row>(text: string, params?: readonly unknown[], options?: QueryOptions): Promise<R[]>;
@@ -96,6 +74,7 @@ export interface Transaction {
   transaction<T>(fn: (tx: Transaction) => Promise<T>): Promise<T>;
 }
 
+/** @deprecated The `Postgres` class's transaction options. kybersql's client is `postgres()`: `sql.begin("isolation level serializable", fn)`. */
 export interface TransactionOptions {
   isolationLevel?: "ReadUncommitted" | "ReadCommitted" | "RepeatableRead" | "Serializable";
   readOnly?: boolean;
@@ -597,6 +576,18 @@ class Scope implements Queryable {
   }
 }
 
+/**
+ * @deprecated kybersql's client is `postgres()`, its default export: postgres.js's, with live queries.
+ * The class keeps working. Its choices are options there: `types: exact` for its values,
+ * `prepareWrites: false` and `isolateCancels: true` for how it sends statements.
+ *
+ * ```ts
+ * import postgres, { exact } from "kybersql";
+ * const sql = postgres(process.env.DATABASE_URL, { types: exact, prepareWrites: false, isolateCancels: true });
+ * await sql.query(listTodos, { owner });                  // was db.query(listTodos, { owner })
+ * await using live = await sql.watch(listTodos, { owner }); // was db.watch(listTodos, { owner })
+ * ```
+ */
 export class Postgres {
   readonly #link: Link;
   readonly #rows: RowDecoder;
