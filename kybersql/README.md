@@ -47,7 +47,7 @@ Statements as identities run on lanes: up to half of the pool's connections, eac
 
 A plain `db.query` that sets something for its session (`SET search_path = …`) leaves it on whichever pooled connection ran it, as with any pooled client, until a statement as an identity runs there and resets it: give such settings as `connection` options instead, which every connection starts with. A setting that changes the text a value is read from is refused, with a `TypeError` naming it: `DateStyle`, `IntervalStyle`, `extra_float_digits` and `client_encoding`. `bytea_output` and `TimeZone` are taken, since both forms of a `bytea` and every zone's offset are read the same.
 
-Live queries with the same statement, parameters, role and settings share one rerun in the worker. So a role that row-level security does not filter (the table's owner, or `BYPASSRLS`), watched with no per-user settings, reruns once for every subscriber, while a role a policy filters by a user's settings reruns once per user, each on one plan where it can.
+Live queries with the same statement, parameters, role and settings share one rerun in the worker. Within one client they also share one subscription, so the worker sends each change once and the client parses it once, however many `watch()`es there are ([below](#shared-subscriptions)). So a role that row-level security does not filter (the table's owner, or `BYPASSRLS`), watched with no per-user settings, reruns once for every subscriber, while a role a policy filters by a user's settings reruns once per user, each on one plan where it can.
 
 Statements go through [postgres.js](https://github.com/porsager/postgres) 4.1, which kybersql depends on and does not show: pipelined, many in flight on few connections (`max`, 10 by default). Authentication is trust, cleartext, MD5 or SCRAM-SHA-256 (with channel binding over TLS where the server offers it); TLS follows libpq's `sslmode` (`prefer` by default), and the URL also takes `channel_binding`, `target_session_attrs` and `sslnegotiation`. A `BEGIN` sent outside `db.transaction` is rolled back and refused, since the connection it ran on is shared.
 
@@ -141,7 +141,7 @@ await using live = await db.watch(listTodos, { owner: "ada" }, {   // a Standard
   onRemoved(e) {},                                                 // { row, oldIndex, key, txids }
   onValue(value) {},                                               // the whole result after each change, never for the first
   onError(e) {},                                                   // the live query failed, after it resolved
-  key: (t) => t.id,                                                // and signal, onWaiting; for a role, db.as(identity).watch(…)
+  key: (t) => t.id,                                                // and signal, onWaiting, share; for a role, db.as(identity).watch(…)
 });
 await using live2 = await db.watch<Row>("select id, title from todos where owner = $1 order by id", ["ada"], { key: (r) => r.id, onAdded(e) {} });   // plain SQL
 
@@ -167,7 +167,7 @@ A Standard Query's `cardinality` says whether its result is a list: `many` is a 
 
 A watched list needs a total order, so that each row's position is the result's own: a Standard Query whose output is a list says so with `ordered: true` (Reylo sets it when the ORDER BY ends with a column unique among the rows), and one that does not is refused, by the type check and at run time, saying to end the ORDER BY with a unique column. Plain SQL is not checked: end its `ORDER BY` with a unique column yourself.
 
-Live queries need the [kyber](../extension/README.md) extension, created in the database (`CREATE EXTENSION kyber`, with `wal_level = logical` before Postgres 19); without it, one refuses to start and says what to do. The extension's worker reruns each live query inside Postgres and sends only the edits of each changed result: one `kyber.subscribe` per query and one connection waiting in `kyber.next`, an ordinary connection each.
+Live queries need the [kyber](../extension/README.md) extension, created in the database (`CREATE EXTENSION kyber`, with `wal_level = logical` before Postgres 19); without it, one refuses to start and says what to do. The extension's worker reruns each live query inside Postgres and sends only the edits of each changed result: one `kyber.subscribe` per distinct query and one connection waiting in `kyber.next`, an ordinary connection each.
 
 Read-your-writes: after a write commits, `await live.awaitTxId(txid)` (or `live.sync()`) resolves once `live.data` reflects it, whether the write changed the result, changed nothing in it, or touched nothing it read. It rejects for a transaction that rolled back, and after `timeout` (10 seconds by default).
 
@@ -180,6 +180,19 @@ A live query runs under the settings a query on this client would have: what the
 A live query is one `SELECT`, and refuses what no commit can report, with the reason: the clock (`now()`, `CURRENT_TIMESTAMP`, and the literals `'now'`, `'today'`, `'tomorrow'` and `'yesterday'` cast to a date or time) and `random()`, in the statement, a view, a SQL function or a PL/pgSQL function's body; sequences, system catalogs, unlogged and temporary tables, materialized views, foreign tables. What it cannot see goes stale silently: a clock read by PL/Python and its like, and a column's text cast to a time at run time, such as `label::timestamptz` where `label` is `'now'`.
 
 The worker's first slot in a database waits for every transaction running then to end. `onWaiting` hears what it waits for while that lasts, with the blockers it may name; without it, the wait is a process warning.
+
+### Shared subscriptions
+
+The `watch()`es of one client with the same query, parameters and identity share one subscription:
+
+```ts
+// one per socket: one subscription for the room, however many sockets watch it
+const live = await db.watch(roomMessages, { room }, { key: (m) => m.id, onAdded: (e) => socket.send(JSON.stringify(e.row)) });
+socket.on("close", () => live.close());          // the last close() unsubscribes
+await db.watch(roomMessages, { room }, { share: false });   // a subscription of its own
+```
+
+Each handle has its own `data`, events, readers, `runCount`, `repairCount` and `close()`, and its rows are objects of its own. A handle that joins a subscription already running starts from a result that reflects every commit before its `watch()`, as `sync()` would. A query is the same where its text, parameters, `db.as()` identity and decoder are: a Standard Query shares with the same query object, and plain SQL with the same text. Handles with different `key` functions share the subscription and get the events of their own key, so a key must be a function of the row alone.
 
 ### On a standby
 

@@ -82,8 +82,9 @@ describe("the worker keeps a hash per row", { skip }, () => {
 
   test("a client's repair gets the whole current result, and the query's other subscribers see nothing of it", async () => {
     await sql.query("update mem_ledger set n = 100");
-    const fine = await sql.watch<Row>(ledger, [], { key: (r) => r.id });
-    const hurt = await sql.watch<Row>(ledger, [], { key: (r) => r.id });
+    // Two subscriptions, which the worker shares, so that the fault reaches one of them.
+    const fine = await sql.watch<Row>(ledger, [], { key: (r) => r.id, share: false });
+    const hurt = await sql.watch<Row>(ledger, [], { key: (r) => r.id, share: false });
     await Promise.all([fine.sync(), hurt.sync()]);
     // One of the two loses one body of edits, so its next one finds the gap.
     let lost = false;
@@ -105,7 +106,7 @@ describe("the worker keeps a hash per row", { skip }, () => {
   });
 
   test("a result whose columns change is sent whole to every subscriber, and the next run's diff starts from it", async () => {
-    const lives = await Promise.all([1, 2].map(() => sql.watch<Record<string, unknown>>("select * from mem_shape order by id", [])));
+    const lives = await Promise.all([1, 2].map(() => sql.watch<Record<string, unknown>>("select * from mem_shape order by id", [], { share: false })));
     await sql.query("alter table mem_shape add column b text default 'new'");
     await Promise.all(lives.map((l) => l.sync()));
     for (const l of lives) assert.deepEqual(l.data, [{ id: 1, a: "x", b: "new" }, { id: 2, a: "y", b: "new" }]);

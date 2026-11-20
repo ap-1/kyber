@@ -648,7 +648,8 @@ describe("one rerun per shared query", { skip }, () => {
   });
 
   test("subscriptions to the same query share its reruns, and one that joins gets the current result", async () => {
-    const room = (n: number) => sql.watch<{ id: number; body: string }>("select id, body from messages where room = $1 order by id", [n], { key: (r) => r.id });
+    // Subscriptions of their own, which the worker shares: the client's own sharing is test/share.test.ts's.
+    const room = (n: number) => sql.watch<{ id: number; body: string }>("select id, body from messages where room = $1 order by id", [n], { key: (r) => r.id, share: false });
     const lives = await Promise.all([room(1), room(1), room(1), room(2)]);
     const readers = lives.map((l) => new Reader(l));
     for (const r of readers) await r.next();

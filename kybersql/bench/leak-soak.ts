@@ -210,6 +210,39 @@ const scenarios: Scenario[] = [
     },
   },
   {
+    name: "shared-join",
+    async setup(c, st) {
+      await table(c, "lk_shared", 20);
+      st.c = c.client({ max: 4 });
+      st.w = c.client({ max: 2 });
+      // Held for the whole run, so that every handle of a round joins its subscription and catches up: what the subscription keeps for its handles must not follow them.
+      st.anchor = await st.c.watch("select id, n from lk_shared order by id", [], { key: (r: { id: number }) => r.id });
+    },
+    async round(_c, st) {
+      const lives = (await Promise.all(Array.from({ length: 40 }, () => st.c.watch("select id, n from lk_shared order by id", [], { key: (r: { id: number }) => r.id, onChanged() {} })))) as LiveQuery<any>[];
+      await writes(st.w, "lk_shared", 5, 20);
+      await Promise.all(lives.map((l) => l.sync({ timeout: LONG })));
+      await Promise.all(lives.map((l) => l.close()));
+      return 40;
+    },
+    async done(_c, st) {
+      await st.anchor.close();
+    },
+  },
+  {
+    name: "shared-churn",
+    async setup(c, st) {
+      await table(c, "lk_shared_churn", 20);
+      st.c = c.client({ max: 4 });
+    },
+    async round(_c, st) {
+      // Forty handles of one statement, made together and closed together: one subscription made and let go each round.
+      const lives = (await Promise.all(Array.from({ length: 40 }, () => st.c.watch("select id, n from lk_shared_churn order by id", [], { key: (r: { id: number }) => r.id })))) as LiveQuery<any>[];
+      await Promise.all(lives.map((l) => l.close()));
+      return 40;
+    },
+  },
+  {
     name: "churn-using",
     async setup(c, st) {
       await table(c, "lk_using", 10);

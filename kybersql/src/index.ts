@@ -191,13 +191,13 @@ function fromStandard<T>(value: unknown, input: unknown, cancel: Cancel | undefi
     throw new TypeError("This query takes no input, so what was passed for it would be dropped: options go after it, as query(q, undefined, { signal })");
   for (const p of params)
     if (p !== null && typeof p !== "string") throw new TypeError(`A Postgres query's encode must return text or null, not ${typeof p}`);
-  return { text: q.text, params: params as (string | null)[], decode: (rows) => q.decode(rows) as T, cancel, ...(q.key ? { key: q.key } : {}), ordered: q.ordered === true, ...(q.cardinality ? { cardinality: q.cardinality } : {}), ...typedOf<T>(q) };
+  return { text: q.text, params: params as (string | null)[], decode: (rows) => q.decode(rows) as T, cancel, source: q, ...(q.key ? { key: q.key } : {}), ordered: q.ordered === true, ...(q.cardinality ? { cardinality: q.cardinality } : {}), ...typedOf<T>(q) };
 }
 
 /** A statement as text and its parameters: each value bound as text, every row decoded by its columns' types. */
 function fromText(text: string, params: unknown, cancel: Cancel | undefined, rows: RowDecoder): Statement<any> {
   if (params !== undefined && !Array.isArray(params)) throw new TypeError("A statement's parameters are an array, one value per placeholder");
-  return { text, params: params === undefined ? [] : params.map(encode), decode: rows.decode, learn: rows.learn, direct: rows.direct, cancel };
+  return { text, params: params === undefined ? [] : params.map(encode), decode: rows.decode, learn: rows.learn, direct: rows.direct, cancel, source: rows, rowwise: true };
 }
 
 /** What `query` and `watch` take, as a statement: a string with an array, or a Standard Query with its input. */
