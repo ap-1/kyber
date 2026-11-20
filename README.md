@@ -6,20 +6,17 @@ Live queries for Postgres. A query's result arrives once, then again as row even
 > Kyber is a preview. It runs on self-hosted Postgres 14 to 19, as an extension you install yourself. It is server-side only: your app's server holds each live query, and your app serves the results to its own clients.
 
 ```ts
-import { Postgres } from "kybersql";
+import postgres from "kybersql";
 
-const db = new Postgres(process.env.DATABASE_URL);
+const sql = postgres(process.env.DATABASE_URL);
+const owner = "ada";
 
-await using live = await db.watch<{ id: number; title: string }>(
-  "select id, title from todos where owner = $1 order by id",
-  ["ada"],
-  {
-    key: (todo) => todo.id, // what identifies a row, so an update reads as a change
-    onAdded: (e) => console.log("added", e.newIndex, e.row),
-    onChanged: (e) => console.log("changed", e.oldIndex, e.newIndex, e.row),
-    onRemoved: (e) => console.log("removed", e.oldIndex, e.row),
-  },
-);
+await using live = await sql<{ id: number; title: string }[]>`select id, title from todos where owner = ${owner} order by id`.watch({
+  key: (todo) => todo.id, // what identifies a row, so an update reads as a change
+  onAdded: (e) => console.log("added", e.newIndex, e.row),
+  onChanged: (e) => console.log("changed", e.oldIndex, e.newIndex, e.row),
+  onRemoved: (e) => console.log("removed", e.oldIndex, e.row),
+});
 console.log("first result", live.data); // live.data stays current as commits change it
 ```
 
@@ -51,7 +48,7 @@ Any `SELECT` can be live. A query that reads something no commit reports, such a
 
 ## Server-side by design
 
-Kyber stops at the server. A live query is held by your app's server process, which serves its results to browsers and other clients through the API it already has, such as a WebSocket or server-sent events. Kyber has no browser client, no auth layer and no API framework. Who may watch what is decided by your app, and by Postgres's own roles and row-level security, which `db.as()` runs each live query under.
+Kyber stops at the server. A live query is held by your app's server process, which serves its results to browsers and other clients through the API it already has, such as a WebSocket or server-sent events. Kyber has no browser client, no auth layer and no API framework. Who may watch what is decided by your app, and by Postgres's own roles and row-level security, which `sql.as()` runs each live query under.
 
 ## Install
 

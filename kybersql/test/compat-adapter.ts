@@ -5,8 +5,10 @@
 // A test file's import of src/index.ts gets this module instead, whose `Postgres` is the class with
 // `watch()`, its identities' included, made by `postgres(url, { types: exact })` beside it. Every
 // other statement, the ones a test checks a live query's rows against among them, runs on the class.
+// Its import of node:test gets compat-departures.ts, which runs as a todo each test that expects the
+// class's own reading of a value, where the compatible `sql` reads it otherwise on purpose.
 import { registerHooks } from "node:module";
-import { exact, type Identity, type LiveQuery, type Options, Postgres as Base, postgres, type Queryable } from "../src/index.ts";
+import { exact, type Identity, type LiveQuery, Postgres as Base, type PostgresOptions as Options, postgres, type Queryable } from "../src/index.ts";
 
 export * from "../src/index.ts";
 export { default } from "../src/index.ts";
@@ -14,12 +16,15 @@ export { default } from "../src/index.ts";
 const SELF = import.meta.url;
 const INDEX = new URL("../src/index.ts", SELF).href;
 const TESTS = new URL("./", SELF).href;
+const DEPARTURES = new URL("./compat-departures.ts", SELF).href;
 
 registerHooks({
   resolve(specifier, context, next) {
-    const r = next(specifier, context);
     const from = context.parentURL;
-    return r.url === INDEX && from && from !== SELF && from.startsWith(TESTS) ? { ...r, url: SELF } : r;
+    const test = !!from && from !== SELF && from !== DEPARTURES && from.startsWith(TESTS);
+    if (test && specifier === "node:test") return next(DEPARTURES, context);
+    const r = next(specifier, context);
+    return r.url === INDEX && test ? { ...r, url: SELF } : r;
   },
 });
 

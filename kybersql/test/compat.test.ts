@@ -381,6 +381,122 @@ describe("the postgres.js-compatible sql", { skip }, () => {
         diagnostics.unsubscribe("kybersql:live", listen);
       }
     });
+
+    test("the exact types refuse a date, a time or an interval in another DateStyle or IntervalStyle, awaited and live, saying what to set", async () => {
+      const cases = [
+        [{ DateStyle: "SQL, DMY" }, "'2026-03-04 05:06:07+00'::timestamptz", /DateStyle to ISO with the order the app writes dates in/],
+        [{ DateStyle: "German" }, "'2026-03-04'::date", /The exact date reads DateStyle ISO/],
+        [{ DateStyle: "Postgres" }, "'2026-03-04 05:06:07'::timestamp", /The exact timestamp reads DateStyle ISO/],
+        [{ IntervalStyle: "sql_standard" }, "'-1 day 2 hours 3.5 seconds'::interval", /set IntervalStyle to postgres/],
+        [{ IntervalStyle: "iso_8601" }, "'1 day'::interval", /The exact interval reads IntervalStyle postgres/],
+      ] as const;
+      for (const [connection, value, reason] of cases) {
+        const c = postgres(db, { types: exact, connection, max: 2 });
+        try {
+          await assert.rejects(c.unsafe(`select ${value} as v`), reason);
+          await assert.rejects(c.unsafe(`select ${value} as v`).watch(), reason);
+          assert.deepEqual([...(await c`select 1 as n`)], [{ n: 1 }]);
+        } finally {
+          await c.end();
+        }
+      }
+      // The defaults' output, with the order the app's dates are written in.
+      const c = postgres(db, { types: exact, connection: { DateStyle: "ISO, DMY" }, max: 2 });
+      try {
+        const query = () => c`select '03/04/2026'::date as d, '2026-03-04 05:06:07+01'::timestamptz as tz, '-1 days +02:00:03.5'::interval as i`;
+        const [awaited] = await query();
+        assert.equal(awaited!.d, "2026-04-03");
+        assert.equal(awaited!.tz, "2026-03-04T04:06:07Z");
+        await using live = await query().watch();
+        assert.deepEqual(live.initialData, [awaited]);
+      } finally {
+        await c.end();
+      }
+    });
+
+    test("a type created after the instance loaded the database's types is text, awaited and live alike, as postgres.js reads it", async () => {
+      const c = postgres(db, { max: 2, onnotice: () => {} });
+      try {
+        assert.deepEqual([...(await c`select array['happy']::mood[] as m`)], [{ m: ["happy"] }]);
+        await c`create type compat_late as enum ('x')`;
+        const query = () => c`select array['x']::compat_late[] as v`;
+        const awaited = [...(await query())];
+        assert.deepEqual(awaited, [{ v: "{x}" }]);
+        await using live = await query().watch();
+        assert.deepEqual(live.initialData, awaited);
+      } finally {
+        await c`drop type if exists compat_late`;
+        await c.end();
+      }
+    });
+
+    test("a bytea reads in either bytea_output, live as postgres.js reads one awaited once its statement is prepared", async () => {
+      const bytes = Buffer.from("00ff5c41", "hex");
+      for (const bytea_output of ["hex", "escape"]) {
+        const c = postgres(db, { connection: { bytea_output }, max: 1 });
+        try {
+          const query = () => c`select '\\x00ff5c41'::bytea as b`;
+          await query();
+          // From its second run postgres.js reads a bytea in binary, whatever bytea_output says.
+          const [awaited] = await query();
+          assert.deepEqual(awaited!.b, bytes);
+          await using live = await query().watch();
+          assert.deepEqual((live.initialData[0] as { b: Buffer }).b, bytes);
+        } finally {
+          await c.end();
+        }
+      }
+    });
+  });
+
+  test("prepareWrites: false parses a write with parameters afresh, in a transaction and on a reserved connection too", async () => {
+    await sql`drop table if exists compat_prepared`;
+    await sql`create table compat_prepared (id int primary key, v text)`;
+    try {
+      for (const [prepareWrites, named] of [[true, 4], [false, 1]] as const) {
+        await sql`truncate compat_prepared`;
+        // One connection, so that every statement's prepared name is on the session counted.
+        const c = postgres(db, { max: 1, prepareWrites, onnotice: () => {} });
+        try {
+          await c`insert into compat_prepared values (${1}, ${"a"})`;
+          await c.begin((tx) => tx`update compat_prepared set v = ${"b"} where id = ${1}`);
+          await c`select v from compat_prepared where id = ${1}`;
+          const r = await c.reserve();
+          try {
+            await r`insert into compat_prepared (id, v) values (${2}, ${"r"})`;
+            const { n } = (await r<{ n: number }[]>`select count(*)::int as n from pg_prepared_statements where statement like ${"%compat_prepared%"} and statement not like ${"%pg_prepared_statements%"}`)[0]!;
+            assert.equal(n, named, `prepareWrites: ${prepareWrites}`);
+          } finally {
+            r.release();
+          }
+        } finally {
+          await c.end();
+        }
+      }
+    } finally {
+      await sql`drop table compat_prepared`;
+    }
+  });
+
+  test("isolateCancels: true runs a statement with a signal on a connection of its own, closed once the signal aborts it", async () => {
+    for (const isolateCancels of [false, true]) {
+      const c = postgres(db, { max: 1, isolateCancels, onnotice: () => {} });
+      try {
+        const pid = async () => (await c`select pg_backend_pid() as pid`)[0]!.pid as number;
+        const before = await pid();
+        const ctl = new AbortController();
+        const slow = c`select pg_sleep(5)`.signal(ctl.signal);
+        setTimeout(() => ctl.abort(), 100);
+        await assert.rejects(slow, { code: "57014" });
+        assert.equal((await pid()) !== before, isolateCancels, `isolateCancels: ${isolateCancels}`);
+        // Not aborted, the connection goes back as it is.
+        const kept = await pid();
+        await c`select 1`.signal(new AbortController().signal);
+        assert.equal(await pid(), kept);
+      } finally {
+        await c.end();
+      }
+    }
   });
 
   test("a typed Standard Query is read as the class reads it, and refused once its table's columns change", async () => {
@@ -412,6 +528,8 @@ describe("the postgres.js-compatible sql", { skip }, () => {
       const live = noLive ? undefined : await c.watch(typed, undefined as never);
       assert.deepEqual(live?.data ?? [{ id: 1, first_name: "ADA", last_name: "LOVELACE" }], [{ id: 1, first_name: "ADA", last_name: "LOVELACE" }]);
       const reading = live?.[Symbol.asyncIterator]().next();
+      // Handled now: the live query can be refused before the awaited one below is.
+      reading?.catch(() => {});
       await c`alter table compat_typed drop column first_name`;
       const reason = /returned the columns .* where its query was typed for id, first_name, last_name: the database has changed/;
       await assert.rejects(c.query(typed, undefined as never), reason);

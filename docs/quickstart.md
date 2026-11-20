@@ -114,24 +114,21 @@ npm install /path/to/kyber/kybersql/kybersql-0.1.0.tgz
 Save this as `live.ts`:
 
 ```ts
-import { Postgres } from "kybersql";
+import postgres from "kybersql";
 
-const db = new Postgres(process.env.DATABASE_URL);
+const sql = postgres(process.env.DATABASE_URL);
+const owner = "ada";
 
-await using live = await db.watch<{ id: number; title: string }>(
-  "select id, title from todos where owner = $1 order by id",
-  ["ada"],
-  {
-    key: (todo) => todo.id, // what identifies a row, so an update reads as a change
-    onAdded: (e) => console.log("added", e.newIndex, e.row),
-    onChanged: (e) => console.log("changed", e.oldIndex, e.newIndex, e.row),
-    onRemoved: (e) => console.log("removed", e.oldIndex, e.row),
-  },
-);
+await using live = await sql<{ id: number; title: string }[]>`select id, title from todos where owner = ${owner} order by id`.watch({
+  key: (todo) => todo.id, // what identifies a row, so an update reads as a change
+  onAdded: (e) => console.log("added", e.newIndex, e.row),
+  onChanged: (e) => console.log("changed", e.oldIndex, e.newIndex, e.row),
+  onRemoved: (e) => console.log("removed", e.oldIndex, e.row),
+});
 console.log("first result", live.data);
 
 await new Promise((resolve) => process.once("SIGINT", resolve)); // until Ctrl-C
-await db.end();
+await sql.end();
 ```
 
 Run it with your database's URL. Node 24 runs the TypeScript as it is:
@@ -184,5 +181,5 @@ The first live query in a database also waits for every transaction open at that
 ## Next steps
 
 - [Production](production.md): the settings to know, who may run live queries, a standby, memory and monitoring.
-- [The driver](../kybersql/README.md): identities with `db.as()`, `sync()` and `awaitTxId()` for read-your-writes, and every event.
+- [The driver](../kybersql/README.md): identities with `sql.as()`, `sync()` and `awaitTxId()` for read-your-writes, and every event.
 - [Should I use this?](should-i-use-this.md): when Kyber fits, and when something else fits better.

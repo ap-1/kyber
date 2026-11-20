@@ -32,7 +32,7 @@ import { LiveManager, type LiveQuery, sameColumns, staleColumns, type Statement,
 import { sessionSettings } from "./options.ts";
 import { checkReplica, learnReplica, readOnly, replicaFault, replicaGone, Replicas, reserveReplica } from "./replicas.ts";
 import { type PostgresQuery, type StandardQueryV1, standardQuery, type StandardTypedV1 } from "./standard.ts";
-import { fromStandard } from "./statement.ts";
+import { fromStandard, type ListResult, type Watchable } from "./statement.ts";
 import { decoderFor, encode } from "./values.ts";
 
 /** A postgres.js query, as kybersql reads, routes and copies it. */
@@ -80,18 +80,19 @@ interface Built {
 }
 
 /** What runs a query: the pool's, a reserved connection's, a transaction's, or one of kybersql's. */
-type Handler = ((q: Query) => void) & { options: Options; debug?: unknown; cancel?: ((q: Query) => Promise<void>) | undefined };
+type Handler = ((q: Query) => void) & { options: Parsed; debug?: unknown; cancel?: ((q: Query) => Promise<void>) | undefined };
 
 /** A postgres.js instance, reserved connection or transaction, as kybersql calls it. */
 type PgSql = ((strings: unknown, ...args: unknown[]) => any) & Record<string | symbol, any>;
 
 /** postgres.js's options, as it parses them. */
-interface Options {
+interface Parsed {
   max: number;
   debug?: unknown;
   connection: Record<string, string>;
   parsers: Record<number, ((x: string) => unknown) & { identity?: boolean }>;
   serializers: Record<number, (x: unknown) => unknown>;
+  types?: Record<string, { to?: number; from?: readonly number[] }>;
   transform: {
     undefined?: unknown;
     column: { from?: (name: string) => string };
@@ -101,8 +102,8 @@ interface Options {
 }
 
 /** What the factory takes: postgres.js's options, and kybersql's own. */
-export type CompatOptions<T extends Record<string, pg.PostgresType> = {}> = pg.Options<T> & {
-  /** A URL to run live queries on, a physical standby with kyber installed, as the `Postgres` class takes it. */
+export type Options<T extends Record<string, pg.PostgresType> = {}> = pg.Options<T> & {
+  /** A URL to run live queries on, a physical standby with kyber installed. */
   watchUrl?: string;
   /**
    * URLs of read replicas, physical standbys of this server. A query outside a transaction whose
@@ -111,6 +112,20 @@ export type CompatOptions<T extends Record<string, pg.PostgresType> = {}> = pg.O
    * answer, the query runs on the primary. Each replica has a pool of `max` connections.
    */
   replicas?: string[];
+  /**
+   * Whether a statement that writes, with parameters, is prepared, as postgres.js prepares every
+   * statement: true by default. With false it is parsed afresh each time, since a prepared statement
+   * keeps the parameter types of its first parse, and after a column's type changes would still read
+   * a value as the old type.
+   */
+  prepareWrites?: boolean;
+  /**
+   * Whether a statement with a signal runs on a connection of its own, which is closed if the signal
+   * aborts it: false by default. A cancel request names a connection, not a statement, and can arrive
+   * after the statement has ended, stopping the next one there instead. It applies outside a
+   * transaction and a reserved connection. As an identity, a statement with a signal always runs so.
+   */
+  isolateCancels?: boolean;
 };
 
 /** A query of the compatible `sql`: postgres.js's, and live. */
@@ -144,8 +159,11 @@ interface Live<TTypes extends Record<string, unknown>> extends StandardCall {
   unsafe<T extends any[] = (pg.Row & Iterable<pg.Row>)[]>(query: string, options: pg.UnsafeQueryOptions): PendingQuery<T>;
   /** A query, live: `sql.watch(sql\`…\`, options)` is `` sql`…`.watch(options) ``. */
   watch<T extends readonly pg.MaybeRow[]>(query: PendingQuery<T>, options?: WatchOptions<T>): Promise<LiveQuery<T>>;
-  /** A Standard Query, live. */
-  watch<Q extends PostgresQuery>(query: Q, ...args: [...StandardQueryV1.InferArgs<Q>, options?: WatchOptions<StandardTypedV1.InferOutput<Q>>]): Promise<LiveQuery<StandardTypedV1.InferOutput<Q>>>;
+  /** A Standard Query, live: one whose output is a list only where its query orders it totally. */
+  watch<Q extends PostgresQuery>(
+    query: Watchable<Q>,
+    ...args: [...StandardQueryV1.InferArgs<Q>, options?: WatchOptions<StandardTypedV1.InferOutput<Q>, ListResult<Q>>]
+  ): Promise<LiveQuery<StandardTypedV1.InferOutput<Q>, ListResult<Q>>>;
 }
 
 /** The compatible `sql`: a postgres.js instance, with live queries, identities, Standard Queries and replicas. */
@@ -186,25 +204,49 @@ interface Parts {
   readonly replicas: Replicas | undefined;
   /** Whether `end()` has been called: a query is then left to postgres.js, which refuses it. */
   ending: boolean;
+  /** `prepareWrites`: false parses a statement that writes, with parameters, afresh each time. */
+  readonly prepareWrites: boolean;
+  /** `isolateCancels`: a statement with a signal on a connection of its own. */
+  readonly isolateCancels: boolean;
 }
 
 /** A value as the text Postgres reads for it, or null: kybersql's encoding (values.ts). */
 const asText = (x: unknown) => encode(x) as string;
+
+/** A date or time as DateStyle ISO, Postgres's default, prints it: its year first (`2026-03-04`, `0044-03-15 BC`, `10000-01-01`), or infinity. */
+const ISO_DATESTYLE = /^(?:\d{4,}-\d\d-\d\d|-?infinity$)/;
+/** An interval as IntervalStyle postgres, Postgres's default, prints it: years, months or days by name (`-1 days`), or a time with two digits' hours (`04:05:06`), or infinity. */
+const POSTGRES_INTERVALSTYLE = /^(?:[-+]?\d+ (?:year|mon|day)s?(?: |$)|[-+]?\d{2,}:\d\d:\d\d|-?infinity$)/;
+
+/**
+ * An exact decoder for a type whose text a setting shapes, which refuses text in another shape: a
+ * role's or a database's DateStyle or IntervalStyle would otherwise give text where a value is
+ * promised. The client does not pin the setting, as the class does, because DateStyle also orders
+ * the fields of a date the app writes (`'03/04/2026'`), and IntervalStyle the signs of an interval's.
+ */
+function styled(oid: number, type: string, setting: string, value: string, shape: RegExp): (x: string) => unknown {
+  const decode = decoderFor(oid);
+  return (x) => {
+    if (shape.test(x)) return decode(x);
+    throw new TypeError(`The exact ${type} reads ${setting} ${value}, Postgres's default, and the session printed ${JSON.stringify(x)}: set ${setting} to ${value}${setting === "DateStyle" ? " with the order the app writes dates in, such as 'ISO, DMY'," : ""} for the role or the database, or in the client's connection options`);
+  };
+}
 
 /**
  * kybersql's exact values, as postgres.js `types`: `postgres(url, { types: exact })` reads a
  * `timestamptz` as the instant in UTC as ISO 8601 text to the microsecond, a `timestamp` and a
  * `date` as their text, an `int8` as a BigInt, an `interval` as an ISO 8601 duration and a `bytea`
  * as a Uint8Array, in live rows as in awaited ones, where postgres.js's own values are a Date, a
- * string, Postgres's text and a Buffer. Arrays of them are arrays of the same. Spread it beside a
- * codebase's own types: `types: { ...exact, mine }`.
+ * string, Postgres's text and a Buffer. Arrays of them are arrays of the same. A date, a time or an
+ * interval in another DateStyle or IntervalStyle than Postgres's default is refused. Spread it beside
+ * a codebase's own types: `types: { ...exact, mine }`.
  */
 export const exact = {
   int8: { to: 20, from: [20], serialize: asText, parse: decoderFor(20) },
-  timestamptz: { to: 1184, from: [1184], serialize: asText, parse: decoderFor(1184) },
-  timestamp: { to: 1114, from: [1114], serialize: asText, parse: decoderFor(1114) },
-  date: { to: 1082, from: [1082], serialize: asText, parse: decoderFor(1082) },
-  interval: { to: 1186, from: [1186], serialize: asText, parse: decoderFor(1186) },
+  timestamptz: { to: 1184, from: [1184], serialize: asText, parse: styled(1184, "timestamptz", "DateStyle", "ISO", ISO_DATESTYLE) },
+  timestamp: { to: 1114, from: [1114], serialize: asText, parse: styled(1114, "timestamp", "DateStyle", "ISO", ISO_DATESTYLE) },
+  date: { to: 1082, from: [1082], serialize: asText, parse: styled(1082, "date", "DateStyle", "ISO", ISO_DATESTYLE) },
+  interval: { to: 1186, from: [1186], serialize: asText, parse: styled(1186, "interval", "IntervalStyle", "postgres", POSTGRES_INTERVALSTYLE) },
   bytea: { to: 17, from: [17], serialize: asText, parse: decoderFor(17) },
 } satisfies Record<string, pg.PostgresType>;
 
@@ -259,7 +301,7 @@ function instance(url: string | undefined, options: Record<string, unknown>): Pg
 /** A Link (client.ts) to a postgres.js instance kybersql makes from a URL and options. */
 function linkOf(url: string | undefined, options: Record<string, unknown>, session: () => Record<string, string>): Link {
   const sql = instance(url, options) as unknown as PgClient;
-  const max = (sql as unknown as { options: Options }).options.max;
+  const max = (sql as unknown as { options: Parsed }).options.max;
   const unnamed = new Set<string>();
   const naming = (where: Naming["where"]): Naming => ({ where, max, unnamed });
   const connection = (options.connection ?? {}) as Record<string, string>;
@@ -282,18 +324,20 @@ function handlerOf(sql: PgSql): Handler {
  * The compatible `sql`: a postgres.js instance made from `url` and `options` as postgres.js reads
  * them, with live queries, identities, Standard Queries and `replicas`.
  */
-export function postgres<T extends Record<string, pg.PostgresType> = {}>(options?: CompatOptions<T>): Sql<ParsedTypes<T>>;
+export function postgres<T extends Record<string, pg.PostgresType> = {}>(options?: Options<T>): Sql<ParsedTypes<T>>;
 /** A URL that is undefined is postgres.js's environment variables and defaults, as with no URL. */
-export function postgres<T extends Record<string, pg.PostgresType> = {}>(url: string | undefined, options?: CompatOptions<T>): Sql<ParsedTypes<T>>;
-export function postgres(a?: string | CompatOptions, b?: CompatOptions): Sql<{}> {
+export function postgres<T extends Record<string, pg.PostgresType> = {}>(url: string | undefined, options?: Options<T>): Sql<ParsedTypes<T>>;
+export function postgres(a?: string | Options, b?: Options): Sql<{}> {
   const url = typeof a === "string" ? a : undefined;
-  const given = ((typeof a === "string" || a === undefined ? b : a) ?? {}) as CompatOptions;
-  const { watchUrl, replicas: replicaUrls, ...options } = given;
+  const given = ((typeof a === "string" || a === undefined ? b : a) ?? {}) as Options;
+  const { watchUrl, replicas: replicaUrls, prepareWrites = true, isolateCancels = false, ...options } = given;
+  if (typeof prepareWrites !== "boolean") throw new TypeError("prepareWrites is true or false");
+  if (typeof isolateCancels !== "boolean") throw new TypeError("isolateCancels is true or false");
   if (replicaUrls !== undefined && (!Array.isArray(replicaUrls) || replicaUrls.some((r) => typeof r !== "string" || r === "")))
     throw new TypeError("replicas is a list of URLs, one for each read replica");
   if (watchUrl !== undefined && (typeof watchUrl !== "string" || watchUrl === "")) throw new TypeError("watchUrl is the URL of a standby to run live queries on");
   const inner = instance(url, options);
-  const parsed = inner.options as Options;
+  const parsed = inner.options as Parsed;
   const max = Math.max(1, parsed.max);
   // A live query runs under the settings a query of this instance would: its connection's, and the options it starts with.
   const session = () => sessionSettings(parsed.connection);
@@ -304,7 +348,7 @@ export function postgres(a?: string | CompatOptions, b?: CompatOptions): Sql<{}>
   const lanes = new Lanes(inner as unknown as PgClient, max);
   const manager = new LiveManager(own, watching);
   const probe = inner.unsafe("") as Query;
-  const parts: Parts = { pg: inner, base: probe.handler, Query: probe.constructor as Parts["Query"], manager, own, lanes, replicas, ending: false };
+  const parts: Parts = { pg: inner, base: probe.handler, Query: probe.constructor as Parts["Query"], manager, own, lanes, replicas, ending: false, prepareWrites, isolateCancels };
   const end = async (o?: { timeout?: number }) => {
     parts.ending = true;
     // postgres.js's end first, which refuses every query after it and holds to `timeout`, the lanes' statements included.
@@ -321,7 +365,7 @@ type CompatSql<T extends Record<string, unknown>> = Sql<T>;
 type CompatTransactionSql<T extends Record<string, unknown>> = TransactionSql<T>;
 type CompatReservedSql<T extends Record<string, unknown>> = ReservedSql<T>;
 type CompatPendingQuery<T extends readonly pg.MaybeRow[]> = PendingQuery<T>;
-type CompatOptionsOf<T extends Record<string, pg.PostgresType>> = CompatOptions<T>;
+type OptionsOf<T extends Record<string, pg.PostgresType>> = Options<T>;
 
 /**
  * postgres.js's namespace, as the factory carries it: its helpers and transforms (`postgres.camel`,
@@ -333,7 +377,7 @@ export declare namespace postgres {
   export type TransactionSql<TTypes extends Record<string, unknown> = {}> = CompatTransactionSql<TTypes>;
   export type ReservedSql<TTypes extends Record<string, unknown> = {}> = CompatReservedSql<TTypes>;
   export type PendingQuery<T extends readonly pg.MaybeRow[]> = CompatPendingQuery<T>;
-  export type Options<T extends Record<string, pg.PostgresType> = {}> = CompatOptionsOf<T>;
+  export type Options<T extends Record<string, pg.PostgresType> = {}> = OptionsOf<T>;
   export import AuthNotImplementedError = pg.AuthNotImplementedError;
   export import BigInt = pg.BigInt;
   export import camel = pg.camel;
@@ -453,8 +497,8 @@ function callable(call: (...args: any[]) => unknown, from: PgSql, members: Recor
 function client(p: Parts, end: (o?: { timeout?: number }) => Promise<void>, identity: Identity | undefined): PgSql {
   const as = identity && identityOf(identity);
   const watch = watcher(p, as ? identity : undefined);
-  // As the client's own role and with no replicas, a query runs where postgres.js sends it, untouched.
-  const route = as || p.replicas ? router(p, as) : undefined;
+  // As the client's own role, with no replicas and neither statement option, a query runs where postgres.js sends it, untouched.
+  const route = as || p.replicas || p.isolateCancels || !p.prepareWrites ? router(p, as) : undefined;
   const inner = p.pg;
   const mark = <Q extends Query>(q: Q): Q => {
     q.watch = watch;
@@ -517,7 +561,7 @@ function inTransaction(p: Parts, fn: Fn): Fn {
 
 /** postgres.js's transaction or savepoint, its queries given `watch` (which refuses), and Standard Queries. */
 function transaction(p: Parts, tx: PgSql): PgSql {
-  const mark = <Q extends Query>(q: Q): Q => ((q.watch = inTransactionWatch), q);
+  const mark = <Q extends Query>(q: Q): Q => ((q.watch = inTransactionWatch), afresh(p, q));
   const nested = (f: (...a: unknown[]) => unknown) => (...a: unknown[]) => f(...a.map((x) => (typeof x === "function" ? inTransaction(p, x as Fn) : x)));
   const sql: PgSql = callable(
     function sql(strings: unknown, ...args: unknown[]) {
@@ -527,6 +571,7 @@ function transaction(p: Parts, tx: PgSql): PgSql {
     tx,
     {
       unsafe: (...a: unknown[]) => mark(tx.unsafe(...a)),
+      batch: (queries: Query[]) => afresh(p, tx.batch(queries)),
       savepoint: nested(tx.savepoint),
       begin: nested(tx.begin),
       query: (q: unknown, input?: unknown, options?: { signal?: AbortSignal }) => standardRun(sql, p.pg, q, input, options),
@@ -548,7 +593,7 @@ function reserved(p: Parts, r: PgSql, watch: WatchFn, ended?: () => boolean): Pg
     q.handler = Object.assign((x: Query) => (ended() ? fail(x, generic("UNSAFE_TRANSACTION", "The reserve has ended")) : next(x)), { options: next.options, debug: next.debug, cancel: next.cancel });
     return q;
   };
-  const mark = <Q extends Query>(q: Q): Q => ((q.watch = watch), gate(q));
+  const mark = <Q extends Query>(q: Q): Q => ((q.watch = watch), gate(afresh(p, q)));
   const sql: PgSql = callable(
     function sql(strings: unknown, ...args: unknown[]) {
       const x = r(strings, ...args);
@@ -557,9 +602,9 @@ function reserved(p: Parts, r: PgSql, watch: WatchFn, ended?: () => boolean): Pg
     r,
     {
       unsafe: (...a: unknown[]) => mark(r.unsafe(...a)),
+      batch: (queries: Query[]) => gate(afresh(p, r.batch(queries))),
       ...(ended && {
         file: (...a: unknown[]) => gate(r.file(...a)),
-        batch: (queries: Query[]) => gate(r.batch(queries)),
         notify: async (channel: string, payload: unknown) => await sql`select pg_notify(${channel}, ${`${payload}`})`,
       }),
       query: (q: unknown, input?: unknown, options?: { signal?: AbortSignal }) => standardRun(sql, p.pg, q, input, options),
@@ -668,6 +713,22 @@ function asParameter(x: unknown): string | null {
   return `${x}`;
 }
 
+/** Whether the instance's `types` read a bytea themselves, which postgres.js then reads as text, never in binary. */
+function ownsBytea(options: Parsed): boolean {
+  return Object.values(options.types ?? {}).some((t) => [t.to, ...(t.from ?? [])].includes(17));
+}
+
+const byteaOf = decoderFor(17) as (x: string) => Uint8Array;
+
+/**
+ * postgres.js's own bytea parser, which reads the hex format, given the escape format as hex too:
+ * postgres.js reads a bytea of its own type in binary once the statement is prepared, so as the
+ * bytes it is whatever `bytea_output` says, and a live row's is text.
+ */
+function eitherFormat(parse: ((x: string) => unknown) | undefined): Parsed["parsers"][number] | undefined {
+  return parse && ((x) => parse(x.startsWith("\\x") ? x : `\\x${Buffer.from(byteaOf(x)).toString("hex")}`));
+}
+
 /** A query's own parsers, as `.parsers()` gives them: a function of the column, or parsers by type oid. */
 type OwnParsers = ((column: object) => ((x: string) => unknown) | null | undefined) | Record<number, ((x: string) => unknown) | null | undefined>;
 
@@ -677,11 +738,12 @@ type OwnParsers = ((column: object) => ((x: string) => unknown) | null | undefin
  * then `transform.value.from`, under the name `transform.column.from` gives, then `transform.row.from`
  * (connection.js's DataRow and Parsed).
  */
-function readRows(rows: (string | null)[][], fields: Field[], options: Options, own?: unknown): unknown[] {
+function readRows(rows: (string | null)[][], fields: Field[], options: Parsed, own?: unknown): unknown[] {
   const { transform } = options;
   const toName = transform.column.from;
+  const bytea = ownsBytea(options) ? options.parsers[17] : eitherFormat(options.parsers[17]);
   const columns = fields.map((f) => {
-    const parser = options.parsers[f.type];
+    const parser = f.type === 17 ? bytea : options.parsers[f.type];
     return { name: toName ? toName(f.name) : f.name, parser: parser && !parser.identity ? parser : null, table: f.table, number: f.column, type: f.type };
   });
   if (own) {
@@ -720,13 +782,13 @@ function standardStatement(value: unknown, input: unknown): Statement<unknown> {
  * where that `sql`'s queries go: its parameters as text the server reads as their types, and every
  * value back as the server's text, read raw so that no `transform` of the caller's reaches it, for its
  * `decode`, or for its columns' decoders and its `output` where it has them. A typed query's result
- * whose columns are not the ones it was typed for is refused, as the class refuses it. A statement
- * that writes with parameters is parsed afresh each time, as the class sends it; any other is named.
+ * whose columns are not the ones it was typed for is refused, as the class refuses it. It is prepared
+ * as a named statement, unless the client parses a write afresh (`prepareWrites: false`).
  */
 function standardRun(sql: PgSql, inner: PgSql, value: unknown, input: unknown, options: { signal?: AbortSignal } | undefined): Promise<unknown> {
   try {
     const s = standardStatement(value, input);
-    const q = (sql.unsafe(s.text, s.params.map((x) => (x === null ? null : inner.typed(x, UNKNOWN))), { prepare: !(s.params.length > 0 && writes(s.text)) }) as Query).raw();
+    const q = (sql.unsafe(s.text, s.params.map((x) => (x === null ? null : inner.typed(x, UNKNOWN))), { prepare: true }) as Query).raw();
     // A transaction has no options of its own: its queries have their instance's.
     const { transform } = q.handler.options;
     // postgres.js hands every row to it, a raw row too, so the server's text would not reach the query's decoders.
@@ -855,6 +917,47 @@ function behind(on: PgSql, as: As, q: Query): Behind {
   return { sent, result, copies };
 }
 
+/** Sends a query's copy on a connection of its own as it is: a batch's queries as one batch. */
+function sentOn(on: PgSql, q: Query): Behind {
+  if (!q.parts) {
+    const c = copyOn(on, q).execute();
+    return { sent: c, result: c, copies: [] };
+  }
+  const made = q.parts.map((x) => copyOn(on, x));
+  const sent = on.batch(made) as Query;
+  return { sent, result: sent, copies: made };
+}
+
+/** Marks a statement that writes, with parameters, to be parsed afresh, where the client is made with `prepareWrites: false`: a batch's each. */
+function parseAfresh(p: Parts, q: Query): void {
+  if (p.prepareWrites) return;
+  for (const x of q.parts ?? [q]) {
+    const built = (() => {
+      try {
+        return x.build();
+      } catch {
+        // postgres.js reports why, where it sends it.
+        return undefined;
+      }
+    })();
+    if (built && built.values.length > 0 && writes(built.text)) x.options.prepare = false;
+  }
+}
+
+/** A query of postgres.js's own transaction or reserved connection, its statements parsed afresh as `parseAfresh` says. */
+function afresh<Q extends Query>(p: Parts, q: Q): Q {
+  if (p.prepareWrites) return q;
+  const next = q.handler;
+  q.handler = Object.assign(
+    (x: Query) => {
+      parseAfresh(p, x);
+      next(x);
+    },
+    { options: next.options, debug: next.debug, cancel: next.cancel },
+  );
+  return q;
+}
+
 /** Settles a batch's queries, and the batch, from its copy's results, as postgres.js settles a batch. */
 function settleBatch(q: Query, results: Promise<unknown>, copies?: Promise<unknown>[]): Promise<void> {
   return results.then(
@@ -981,7 +1084,7 @@ function router(p: Parts, as: As | undefined): Handler {
     const route = routeOf(q);
     route.copy = undefined;
     route.ready = false;
-    if (!as) return toBase(q);
+    if (!as) return p.isolateCancels && q.aborts ? void alone(p, undefined, q) : toBase(q);
     if (q.aborts) return void alone(p, as, q);
     let last: Behind | undefined;
     let lone = false;
@@ -1020,6 +1123,7 @@ function router(p: Parts, as: As | undefined): Handler {
       if (q.settled) return;
       if (routeOf(q).cancelled) return fail(q, cancelled());
       if (p.ending) return toBase(q);
+      parseAfresh(p, q);
       if (as && special(q)) {
         if (q.streaming) return fail(q, new TypeError("COPY as an identity is not supported: run it as the client's own role"));
         if (q.onlyDescribe) return toBase(q);
@@ -1067,11 +1171,11 @@ function router(p: Parts, as: As | undefined): Handler {
 }
 
 /**
- * Runs a query as an identity on a connection of its own, behind the identity's role and settings,
- * and puts the session back right behind it; closes the connection instead where a cancel was sent,
+ * Runs a query on a connection of its own: as an identity, behind the identity's role and settings,
+ * with the session put back right behind it. Closes the connection instead where a cancel was sent,
  * since its request can arrive after the statement has ended.
  */
-async function alone(p: Parts, as: As, q: Query): Promise<void> {
+async function alone(p: Parts, as: As | undefined, q: Query): Promise<void> {
   const route = routeOf(q);
   let h: PgSql;
   try {
@@ -1080,17 +1184,17 @@ async function alone(p: Parts, as: As, q: Query): Promise<void> {
     return fail(q, e);
   }
   if (q.settled) return void h.release();
-  const b = behind(h, as, q);
+  const b = as ? behind(h, as, q) : sentOn(h, q);
   route.copy = b.sent;
   route.ready = true;
-  const reset = settled(control(h as never, SESSION_RESET));
+  const reset = as ? settled(control(h as never, SESSION_RESET)) : undefined;
   const at = settled(b.result);
   try {
     await (q.parts ? settleBatch(q, b.result, b.copies) : settleFrom(q, b.result));
   } finally {
     if (route.cancelled) void close(h as never, 1);
     else {
-      await putBack(h as never, reset, (await at).at);
+      if (reset) await putBack(h as never, reset, (await at).at);
       h.release();
     }
   }
@@ -1246,6 +1350,7 @@ async function beginAs(p: Parts, as: As, mode: unknown, fn: unknown): Promise<un
         q.catch((e: unknown) => uncaught || (uncaught = e));
         // A COMMIT or ROLLBACK of its own would end the transaction that sets the identity, and what followed would run without it.
         if ((q.parts ?? [q]).some((x) => statementsIn(textOf(x) ?? "").some(endsTransaction))) return fail(q, new TypeError(ENDS_TRANSACTION));
+        parseAfresh(p, q);
         send(q);
       },
       { options: send.options, debug: send.debug, cancel: send.cancel },
