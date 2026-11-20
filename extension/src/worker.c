@@ -9423,8 +9423,12 @@ kyber_worker_main(Datum arg)
 		ErrorData  *e = CopyErrorData();
 
 		MemoryContextSwitchTo(old);
-		/* Recovery invalidating the slot while it is made says nothing of the next one: this worker ends, and its clients subscribe again as for any other. */
-		if (!is_recovery_conflict(e))
+		/*
+		 * Recovery invalidating the slot while it is made says nothing of the next one, and nor does a
+		 * cancel (pg_cancel_backend, which a script ending long waits sends to a worker waiting on a
+		 * transaction): this worker ends, and its clients subscribe again as for any other.
+		 */
+		if (!is_recovery_conflict(e) && e->sqlerrcode != ERRCODE_QUERY_CANCELED)
 		{
 			SpinLockAcquire(&shared->mutex);
 			strlcpy(my_db->failure, e->message ? e->message : "the slot could not be made", sizeof(my_db->failure));

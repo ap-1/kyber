@@ -157,6 +157,31 @@ describe("the worker's slot, on a server of its own", { skip: skipped, concurren
     await admin.query(`drop database ${name} with (force)`);
   });
 
+  test("a cancel of a worker waiting for its slot, or a database's lock_timeout, ends no live query: the next worker waits on", async () => {
+    const { name, sql } = await fresh();
+    // Read by each worker as it starts, as a role's and a database's settings are.
+    await admin.query(`alter database ${name} set lock_timeout = '200ms'`);
+    const release = await holdOpen();
+    try {
+      const waits: LiveWait[] = [];
+      const watching = sql.watch<{ v: number }>("select v from t where id = 1", [], { onWaiting: (w) => waits.push(w) });
+      await until("the client was told what it waits for", 20_000, async () => waits.length > 0);
+      await sleep(1000);
+      const pid = (await workerPid(name))!;
+      assert.ok(pid);
+      await admin.query(`select pg_cancel_backend(${pid})`);
+      await until("another worker waits", 10_000, async () => ![undefined, pid].includes(await workerPid(name)));
+      await release();
+      const live = await watching;
+      assert.deepEqual(live.initialData, [{ v: 0 }]);
+      await live.close();
+    } finally {
+      await release();
+      await sql.end();
+    }
+    await admin.query(`drop database ${name} with (force)`);
+  });
+
   test("the first subscribe in a transaction that has written is refused at once: its slot would wait on that transaction", async () => {
     const { name, sql } = await fresh();
     await assert.rejects(
