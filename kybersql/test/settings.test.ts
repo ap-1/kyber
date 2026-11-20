@@ -296,12 +296,12 @@ describe("a live query's settings", { skip }, () => {
   });
 
   test("what startup parameters give a session", () => {
-    assert.deepEqual(sessionSettings({ application_name: "x", client_encoding: "LATIN1", role: "r", options: "-csearch_path=a --lock-timeout=1s -c a.b=c\\ d" }), { search_path: "a", lock_timeout: "1s", "a.b": "c d", DateStyle: "ISO", IntervalStyle: "postgres", extra_float_digits: "1" });
-    assert.deepEqual(sessionSettings({ "kyber.max_result_rows": "5" }), { DateStyle: "ISO", IntervalStyle: "postgres", extra_float_digits: "1" });
-    assert.deepEqual(sessionSettings({ DateStyle: "German", options: "-c DateStyle=SQL" }), { DateStyle: "German", IntervalStyle: "postgres", extra_float_digits: "1" });
-    assert.deepEqual(sessionSettings({ options: "-c DateStyle=SQL" }), { DateStyle: "ISO", IntervalStyle: "postgres", extra_float_digits: "1" });
+    assert.deepEqual(sessionSettings({ application_name: "x", client_encoding: "LATIN1", role: "r", options: "-csearch_path=a --lock-timeout=1s -c a.b=c\\ d" }), { search_path: "a", lock_timeout: "1s", "a.b": "c d", DateStyle: "ISO", extra_float_digits: "1" });
+    assert.deepEqual(sessionSettings({ "kyber.max_result_rows": "5" }), { DateStyle: "ISO", extra_float_digits: "1" });
+    assert.deepEqual(sessionSettings({ DateStyle: "German", options: "-c DateStyle=SQL" }), { DateStyle: "German", extra_float_digits: "1" });
+    assert.deepEqual(sessionSettings({ options: "-c DateStyle=SQL" }), { DateStyle: "ISO", extra_float_digits: "1" });
     assert.throws(() => sessionSettings({ options: "-B 100" }), /-c name=value/);
-    assert.deepEqual(sessionSettings({ options: "endpoint=ep-cool-darkness-123456 -c search_path=a" }), { search_path: "a", DateStyle: "ISO", IntervalStyle: "postgres", extra_float_digits: "1" });
+    assert.deepEqual(sessionSettings({ options: "endpoint=ep-cool-darkness-123456 -c search_path=a" }), { search_path: "a", DateStyle: "ISO", extra_float_digits: "1" });
   });
 
   test("a role's DateStyle under the one a client pins, and a role's text settings", async () => {
@@ -317,14 +317,15 @@ describe("a live query's settings", { skip }, () => {
     }
   });
 
-  test("a database's IntervalStyle and extra_float_digits change no value this client reads, awaited or live", async () => {
-    const text = "select (0.1::float8 + 0.2::float8) as f, '-1 day 2 hours'::interval as i, id from public.t order by id";
+  test("a database's extra_float_digits changes no float this client reads, and its IntervalStyle reads the client's intervals as it reads psql's", async () => {
+    // Under sql_standard a leading sign is every field's: '-1 day 2 hours' is -1 day -2 hours. A pinned IntervalStyle would read it as another interval.
+    const text = "select (0.1::float8 + 0.2::float8) as f, '-1 day 2 hours'::interval = interval '-1 day -2 hours' as signed, id from public.t order by id";
     await sql.query(`alter database ${name} set extra_float_digits = 0`);
     await sql.query(`alter database ${name} set IntervalStyle = 'sql_standard'`);
     try {
       await session(undefined, async (c) => {
-        const [row] = (await c.query<{ f: number; i: string }>(text)) as [{ f: number; i: string }];
-        assert.deepEqual([row.f, row.i], [0.30000000000000004, "P-1DT2H"]);
+        const [row] = (await c.query<{ f: number; signed: boolean }>(text)) as [{ f: number; signed: boolean }];
+        assert.deepEqual([row.f, row.signed], [0.30000000000000004, true]);
         await same(c, text);
       });
     } finally {

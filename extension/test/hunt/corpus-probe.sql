@@ -267,7 +267,8 @@ begin
         detail := row_.body;
         exit first;
       end if;
-      if row_.sub <> sub_id then continue; end if;
+      -- A warning, such as a first run waiting for a lock an open transaction of the file holds, is not the first result.
+      if row_.sub <> sub_id or (row_.body::json)->'warning' is not null then continue; end if;
       deliveries := deliveries + 1;
       first_body := row_.body;
       if pg_catalog.left(row_.body, 9) = '{"error":' then
