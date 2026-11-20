@@ -1311,7 +1311,7 @@ class Server {
   #makingUntil: number | undefined;
   /** Whether the worker of this epoch has answered: from then on its slot is ready. */
   #heard = false;
-  /** The lost lease this client last heard of. */
+  /** The newest lease of its channel this client has heard of, from a subscription made under it or a notice that the one before was lost: what it holds is under this one. */
   #told = 0;
   /** Whether the listener's last read reached the server: until one does again, nothing says a result is current. */
   reading = true;
@@ -1338,12 +1338,13 @@ class Server {
   async wait(target: bigint, ms: number, sub?: Subscription<any>): Promise<boolean> {
     const h = await this.#link.sql.reserve();
     try {
+      const epoch = this.#epoch;
       // Named, the subscription is answered for alone: a query of this client's that the worker put off holds back only its own.
       const r = await execute(h, "select seq::text, sub::text, body from kyber.next($1, $2, $3, $4, $5::pg_lsn, $6::int8)", [
         this.channel,
         this.#after,
         String(Math.max(1, Math.round(ms))),
-        this.#epoch,
+        epoch,
         formatLsn(target),
         (sub && this.#ids.get(sub)) ?? null,
       ]);
@@ -1351,6 +1352,8 @@ class Server {
       await this.#apply(rows, h);
       const last = rows[rows.length - 1];
       if (last === undefined || last[1] !== "-1") return false;
+      // A position of a worker this client has since left says nothing of the next one's results, and its lease may be another server's, whose numbers start over.
+      if (epoch !== this.#epoch) return false;
       const { processed, told } = JSON.parse(last[2]) as { processed: string; told: number };
       // Another of this client's reads was told its subscriptions were dropped, and that reply has not come, or was lost: the position says nothing of a result this client no longer has.
       if (this.#expired(told)) return false;
@@ -1461,20 +1464,29 @@ class Server {
       const role = sub.as?.role;
       // From here a handle joining it is not in its first run's reach for certain, and catches up.
       sub.sent = true;
-      const r = await execute(this.#link.sql, "select id::text, epoch::text from kyber.subscribe($1, $2, $3::text[], $4::text[], quote_ident($5)::regrole)", [
+      const r = await execute(this.#link.sql, "select id::text, epoch::text, lease::text from kyber.subscribe($1, $2, $3::text[], $4::text[], quote_ident($5)::regrole)", [
         this.channel,
         sub.statement.text,
         encode([...sub.statement.params]),
         encode(settings),
         role === undefined || role === "none" ? null : role,
       ]);
-      const [id, epoch] = r.rows[0] as [string, string];
+      const [id, epoch, lease] = r.rows[0] as [string, string, string];
       // Made with a worker that another has since replaced: made again with the new one.
       if (this.#epoch !== "0" && BigInt(epoch) < BigInt(this.#epoch)) {
         sub.resync = true;
         return this.subscribe(sub);
       }
       this.#adopt(epoch);
+      // Made under a lease its channel has since lost, as a later reply or a notice said before this reply was read: dropped for certain, since the worker may have taken it under the new one, and made again.
+      if (Number(lease) < this.#told) {
+        await execute(this.#link.sql, "select kyber.unsubscribe($1)", [id]).catch(() => {});
+        if (sub.closed) return;
+        sub.resync = true;
+        return this.subscribe(sub);
+      }
+      // Under a newer lease than the subscriptions this client holds: its channel lost theirs, and with nothing read since, nothing had said so. A channel that lost its place in a full table and came back by this call has no other way to learn it.
+      this.#expired(Number(lease));
       // Asked before this reply, a client that had heard the last worker did not look: this may be a new one, making a slot.
       void this.#nudgePrimary();
       this.#byId.set(id, sub);
@@ -1514,29 +1526,28 @@ class Server {
     }
   }
 
-  /** Whether this says of a lost lease this client had not heard of: it then makes its subscriptions again, once for each. */
+  /** Whether this names a lease of its channel newer than any this client had heard of: the subscriptions it holds were of a lease now lost, and it makes them again, once for each. */
   #expired(told: number): boolean {
     if (told <= this.#told) return false;
     this.#told = told;
-    void this.#renew();
+    this.#renew();
     return true;
   }
 
   /**
    * This client's channel had lost its lease: it was silent for longer than a lease lasts (a
-   * process paused, a starved event loop) or fell behind by more than a channel may hold, and the
-   * worker drops every subscription on it. Each is dropped for certain, in case the worker had not
-   * yet, then made again, its result read anew. A subscription being made may have joined the lease
-   * that was lost, so those are waited for first, and made again with the rest.
+   * process paused, a starved event loop), fell behind by more than a channel may hold, or lost
+   * its place in a full table, and the worker drops every subscription on it. Each is dropped for
+   * certain, in case the worker had not yet, then made again, its result read anew. A subscription
+   * being made is not among them: its reply names the lease it joined, which says whether it is one
+   * of the lost.
    */
-  async #renew(): Promise<void> {
-    // At once, for a sync() that reads this as it returns.
-    for (const sub of this.#ids.keys()) sub.resync = true;
-    await Promise.allSettled([...this.#making]);
+  #renew(): void {
     const held = [...this.#ids];
     this.#byId.clear();
     this.#ids.clear();
     for (const [sub, id] of held) {
+      // At once, for a sync() that reads this as it returns.
       sub.resync = true;
       void execute(this.#link.sql, "select kyber.unsubscribe($1)", [id])
         .catch(() => {})
@@ -1590,7 +1601,8 @@ class Server {
     if (BigInt(seq) > BigInt(this.#after)) this.#after = seq;
     if (id === "0") {
       if (body.expired === true) {
-        this.#expired(body.told as number);
+        // Of the worker this client reads from: a notice from before another server started names a lease of the last one's, whose numbers start over.
+        if (String(body.epoch) === this.#epoch) this.#expired(body.told as number);
         return;
       }
       if (body.waiting) return this.#waiting(body.waiting as LiveWait);

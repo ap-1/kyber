@@ -455,6 +455,78 @@ describe("delivery in shared memory", { skip }, () => {
     await sql.query("select kyber.unsubscribe($1)", [mine.id]);
   });
 
+  test("a channel silent past its lease gives its place in a full table to a new one, which counts as no eviction, and a client that comes back by subscribing makes its live queries again", { timeout: 240_000 }, async () => {
+    await sql.query("do $$ begin if not exists (select from pg_roles where rolname = 'kyber_delivery_many') then create role kyber_delivery_many; end if; end $$");
+    await sql.query("grant usage on schema kyber to kyber_delivery_many");
+    // A subscription this test goes on reading, for the worker: a read names its channel only while one runs.
+    const channel = "7700000097";
+    const mine = await subscribe(channel, "select 44 as answer");
+    let after = (await first(channel, mine.epoch)).at(-1)!.seq;
+    const expired: string[] = [];
+    const read = async (wait: number) => {
+      const rows = await next(channel, after, wait, mine.epoch);
+      for (const r of rows) if (JSON.parse(r.body).expired === true) expired.push(r.body);
+      if (rows.length > 0 && rows.at(-1)!.seq !== "0") after = rows.at(-1)!.seq;
+    };
+    /** Names `count` channels from `from`, each by one read, as another role. */
+    const name = (from: number, count: number) =>
+      sql.transaction(async (tx) => {
+        await tx.query("set local role kyber_delivery_many");
+        await tx.query("select count(*) from generate_series($1::int8, $2::int8) g, lateral (select * from kyber.next(g, 0, 0, $3)) n", [String(from), String(from + count - 1), String(mine.epoch)]);
+      });
+    // A client with a live query that stops reading here, as a paused process does: its channel is one of those that lose their place below.
+    await sql.query("create table if not exists kept (id int primary key, v int not null)");
+    await sql.query("truncate kept");
+    await sql.query("insert into kept values (1, 1)");
+    const client = new Postgres(db, { max: 4 });
+    let resume!: () => void;
+    const paused = new Promise<void>((r) => (resume = r));
+    try {
+      const live = await client.watch<{ id: number; v: number }>("select id, v from kept order by id", []);
+      let parked!: () => void;
+      const stopped = new Promise<void>((r) => (parked = r));
+      faults.listen = () => (parked(), paused);
+      // Its listener is waiting in kyber.next: that call returns with this edit, and the next waits here.
+      await sql.query("update kept set v = 2 where id = 1");
+      await stopped;
+      // More channels than the table holds, each read once: their clients are gone from here on.
+      await name(8100000001, 5000);
+      // A lease is 60 seconds.
+      for (const until = Date.now() + 61_500; Date.now() < until; ) await read(1000);
+      const before = await server();
+      await name(8200000001, 4000);
+      assert.equal((await server()).evictions, before.evictions, "each took the place of a channel that was lost already");
+      // The table over again, so that every place is a channel's inside its lease: a new one then takes a client's, and that counts.
+      await name(8300000001, 4096);
+      const full = await server();
+      await name(8400000001, 10);
+      assert.equal((await server()).evictions, full.evictions + 10, "each took a channel from its client");
+      await read(10);
+      assert.deepEqual(expired, [], "and the channel that went on reading kept its lease");
+
+      // The client's channel is in no place now, its live query dropped with its lease, and no read of its own has said so. The first thing it says to the server is another subscription, which gives the channel a place again: nothing in the table remembers that it had one.
+      const subscriptions = (await server()).subscriptions;
+      const watching = client.watch<{ answer: number }>("select 45 as answer", []);
+      for (let i = 0; i < 200 && (await server()).subscriptions === subscriptions; i++) await sleep(50);
+      faults.listen = undefined;
+      resume();
+      const other = await watching;
+      await sql.query("update kept set v = 3 where id = 1");
+      // With no sync(), whose reply would name the new lease too: a live query nobody asks after hears of the change by itself.
+      for (const until = Date.now() + 30_000; live.data[0]?.v !== 3 && Date.now() < until; ) await sleep(50);
+      assert.deepEqual(live.data, [{ id: 1, v: 3 }], "the live query it held was made again");
+      await live.sync({ timeout: 30_000 });
+      assert.deepEqual(live.data, [{ id: 1, v: 3 }]);
+      assert.equal(live.repairCount, 0, "nothing was wrong with the stream");
+      await other.close();
+      await live.close();
+    } finally {
+      resume();
+      await client.end();
+    }
+    await sql.query("select kyber.unsubscribe($1)", [mine.id]);
+  });
+
   test("a subscription runs only as a role the caller could SET ROLE to, one that exists, and a live query cannot call kyber's functions", async () => {
     const [{ v }] = (await sql.query<{ v: number }>("select current_setting('server_version_num')::int as v")) as [{ v: number }];
     await sql.query("do $$ begin if not exists (select from pg_roles where rolname = 'kyber_delivery_member') then create role kyber_delivery_member; end if; if not exists (select from pg_roles where rolname = 'kyber_delivery_secret') then create role kyber_delivery_secret; end if; end $$");
