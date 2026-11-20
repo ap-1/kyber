@@ -75,6 +75,18 @@ A catch block runs after work that stopped partway, on a path tests seldom reach
   - After `RollbackAndReleaseCurrentSubTransaction`, the transaction's memory is current, not what was current before the subtransaction began. Switch back before keeping anything.
   - A new error path that a test cannot reach without help gets a fault-build setting that plants the error (`kyber.probe_faults`, `kyber.delta_faults`), and a test.
 
+### Errors raised in the output plugin
+
+An ERROR that leaves a decoding callback ends the worker, and the worker that replaces it decodes the same change. Nothing a subscriber registers may raise out of the plugin: stop the error where it is raised, and count what raised as a match.
+
+- **Taught by:** a read set's term raised as a commit was decoded. A composite's value no longer read after `ALTER TYPE … ADD ATTRIBUTE` (`wrong number of columns`), an enum's after its label was renamed in the writing transaction, and a `LIKE` whose pattern ends in an escape raised on the first row it met. Each ended the worker for every live query of the database, again at every restart (6cf5f63).
+- **Check:**
+  - For each call the plugin makes with a subscriber's value or function (a receive function, an operator, a send function), name what it can raise and where that error stops.
+  - A catch that swallows an error passes on `ERRCODE_TRANSACTION_ROLLBACK`, which is how the reorder buffer learns that a streamed transaction rolled back, and with it a cancel, a shutdown, a resource or I/O error and a damaged page (`term_fault`).
+  - It puts back `InterruptHoldoffCount` and `QueryCancelHoldoffCount`, which the error zeroed, and the memory context.
+  - It has no subtransaction to roll back, so name what the failed call can leave behind and what releases it. A function in C that is immutable, not `SECURITY DEFINER` and has no `SET` leaves a catalog read's pins and locks, which the replayed transaction's abort releases.
+  - What it falls back to is a match, never a non-match.
+
 ### Spinlocks and shared references
 
 Under a spinlock, run nothing that can allocate, raise or check for interrupts. Hold interrupts off while a process holds a reference to shared memory that only it can release.
@@ -208,6 +220,15 @@ A value's text form depends on the session's settings and on its encoding. Anyth
 ## The worker's session
 
 The worker is one Postgres session shared by every subscriber, and it holds a replication slot. A subscriber's statement therefore runs in a process with powers and state that its own backend lacks.
+
+### Functions called for a query outside its run
+
+The plugin and the worker's own code run as the worker, under the server's settings. A function called there on a query's values gives the query's answer only if no setting changes it, so call only immutable functions there.
+
+- **Taught by:** the plugin called a range's operator in the worker's session. A `timestamptz` compared with a `date` is a stable operator that reads `TimeZone`: under the server's zone it left out rows the query's zone let in, and those inserts never reached the query (6cf5f63).
+- **Check:**
+  - Every function the plugin calls is `PROVOLATILE_IMMUTABLE` (`callable_term`), and the capture leaves a term on any other out of its range (`record_range`).
+  - A new evaluation outside a rerun (a comparison, a sort, a cast) uses immutable functions only, or runs under the query's role and settings.
 
 ### Role changes
 
