@@ -48,6 +48,123 @@ describe("a live query's handle", { skip }, () => {
     await db.query("drop table big");
   });
 
+  test("status is live only while the result follows every commit: connecting from the worker's end until its result is made again", { timeout: 90_000 }, async () => {
+    await db.query("create table st (id int primary key, v int not null)");
+    await db.query("insert into st values (1, 0)");
+    const live = await db.watch<{ id: number; v: number }>("select id, v from st order by id");
+    assert.equal(live.status, "live");
+    // A transaction with an xid, open in another database, as the worker ends: the worker that takes its place has no slot until that transaction ends, however long it stays open, and runs nothing until then.
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    const open = admin.transaction(async (tx) => {
+      await tx.query("select pg_current_xact_id()");
+      await db.query("select pg_terminate_backend((kyber.server()::json->>'worker')::int)");
+      await held;
+    });
+    try {
+      // The listener's wait in flight lasts five seconds at most, and its answer says the worker is another.
+      for (const until = Date.now() + 20_000; live.status === "live" && Date.now() < until; ) await sleep(50);
+      assert.equal(live.status, "connecting");
+      await db.query("update st set v = 1 where id = 1");
+      await sleep(1500);
+      assert.deepEqual(live.data, [{ id: 1, v: 0 }], "no worker has run the query since");
+      assert.equal(live.status, "connecting", "and its status says so");
+    } finally {
+      release();
+      await open;
+    }
+    await live.sync({ timeout: 60_000 });
+    assert.equal(live.status, "live");
+    assert.deepEqual(live.data, [{ id: 1, v: 1 }]);
+    await live.close();
+    await db.query("drop table st");
+  });
+
+  test("status is connecting while the listener has lost its connection, and live again once it reads", { timeout: 60_000 }, async () => {
+    await db.query("create table sl (id int primary key)");
+    const live = await db.watch<{ id: number }>("select id from sl order by id");
+    let open!: () => void;
+    const gate = new Promise<void>((resolve) => (open = resolve));
+    const listener = "from pg_stat_activity where application_name = 'kybersql live' and datname = current_database()";
+    try {
+      // Its connection ends under a read, as a lost one does. From then the listener stops before its next read, so the time it has no connection lasts as long as the test holds it.
+      for (const until = Date.now() + 10_000; (await db.query(`select 1 ${listener} and state = 'active'`)).length === 0 && Date.now() < until; ) await sleep(20);
+      faults.listen = () => gate;
+      await db.query(`select pg_terminate_backend(pid) ${listener}`);
+      for (const until = Date.now() + 20_000; live.status === "live" && Date.now() < until; ) await sleep(20);
+      assert.equal(live.status, "connecting");
+    } finally {
+      faults.listen = undefined;
+      open();
+    }
+    await db.query("insert into sl values (1)");
+    await live.sync();
+    assert.deepEqual(live.data, [{ id: 1 }]);
+    // sync() reads on a connection of its own: the listener's next answer, a moment later, is what says it follows again.
+    const status = (): string => live.status;
+    for (const until = Date.now() + 10_000; status() !== "live" && Date.now() < until; ) await sleep(20);
+    assert.equal(status(), "live");
+    await live.close();
+    await db.query("drop table sl");
+  });
+
+  test("an identity's role is the same role for a live query as for a query: its exact name", { timeout: 60_000 }, async () => {
+    const roles = ["kyber_as_case", '"Kyber_As_Case"', '"kyber.as"'];
+    const clean = async () => {
+      // The role named for a number is another each run: found as the one of that kind this test's login is a member of.
+      const numbered = await admin.query<{ rolname: string }>("select r.rolname from pg_auth_members m join pg_roles r on r.oid = m.roleid join pg_roles g on g.oid = m.member where g.rolname = 'kyber_as_login' and r.rolname ~ '^[0-9]+$'");
+      for (const r of [...roles, ...numbered.map((n) => `"${n.rolname}"`), "kyber_as_login"]) await admin.query(`drop role if exists ${r}`);
+    };
+    await clean();
+    await admin.query("create role kyber_as_login login");
+    for (const r of roles) {
+      await admin.query(`create role ${r}`);
+      await admin.query(`grant ${r} to kyber_as_login`);
+    }
+    // A role whose name is another role's number: regrole reads a number as the role of that number.
+    const [{ oid }] = (await admin.query<{ oid: string }>("select oid::text from pg_roles where rolname = 'kyber_as_case'")) as [{ oid: string }];
+    await admin.query(`create role "${oid}"`);
+    await admin.query(`grant "${oid}" to kyber_as_login`);
+    const [{ oid: other }] = (await admin.query<{ oid: string }>("select oid::text from pg_roles where rolname = 'Kyber_As_Case'")) as [{ oid: string }];
+    await db.query("create table who (id int primary key)");
+    await db.query("insert into who values (1)");
+    await db.query("grant select on who to public");
+    const client = new Postgres(Object.assign(new URL(dbUrl("kyber_test_handle")), { username: "kyber_as_login" }).href, { max: 3 });
+    const text = "select id, current_user::text as ran_as from who order by id";
+    type Ran = { ran_as?: string; refused?: true };
+    const ran = (rows: Promise<readonly { ran_as: string }[]>): Promise<Ran> => rows.then((r) => ({ ran_as: r[0]!.ran_as }), () => ({ refused: true as const }));
+    try {
+      // Each name, and whom both must run as; undefined where both must refuse it.
+      const names: [string, string | undefined][] = [
+        ["kyber_as_case", "kyber_as_case"],
+        ["Kyber_As_Case", "Kyber_As_Case"],
+        ["KYBER_AS_CASE", undefined],
+        ["kyber_as_case ", undefined],
+        ['"Kyber_As_Case"', undefined],
+        ["kyber.as", "kyber.as"],
+        [oid, oid],
+        [other, undefined],
+        ["-", undefined],
+        ["none", "kyber_as_login"],
+      ];
+      for (const [role, want] of names) {
+        const as = client.as({ role });
+        const queried = await ran(as.query<{ ran_as: string }>(text));
+        const watched = await ran(as.watch<{ ran_as: string }>(text).then(async (live) => {
+          const rows = [...live.data];
+          await live.close();
+          return rows;
+        }));
+        assert.deepEqual(watched, queried, `as ${JSON.stringify(role)}, a live query and a query`);
+        assert.deepEqual(queried, want === undefined ? { refused: true } : { ran_as: want }, `as ${JSON.stringify(role)}`);
+      }
+    } finally {
+      await client.end();
+      await db.query("drop table who");
+      await clean();
+    }
+  });
+
   describe("a change that arrives with the first result waits for the handle", () => {
     before(async () => {
       await db.query("create table early (id int primary key, v text not null)");
