@@ -156,10 +156,16 @@ A TRUNCATE, an `ALTER TABLE` that rewrites the table, and a change to a column's
 
 A plan lists the relations, functions and domains it depends on, and nothing else a result is made from. For every other catalog object that a value's text or a statement's parse reads, record what speaks for its change.
 
-- **Taught by:** `ALTER TYPE … ADD ATTRIBUTE` writes a composite type's attributes in the type's own relation, which no plan lists. A live query that returned a value of the type kept the old shape until another write reran it, and a keyed probe put a row in the new shape beside rows held in the old one (1565c55).
+- **Taught by:**
+  - `ALTER TYPE … ADD ATTRIBUTE` writes a composite type's attributes in the type's own relation, which no plan lists. A live query that returned a value of the type kept the old shape until another write reran it, and a keyed probe put a row in the new shape beside rows held in the old one (1565c55).
+  - A function's body holds types no plan shows at all: a PL/pgSQL variable of a composite type or a domain, or an expression that builds one. No read set named the type, so its `ALTER TYPE`, `ALTER DOMAIN` or `DROP` left the query's result as it was.
 - **Check:**
   - For a new kind of value a result can hold, name the catalog rows its text or its parse reads, and what reaches the query when each changes: a relation in the read set's dependencies (`note_depends`), a watched row (`note_watch`), or a cache the worker sweeps on.
   - A probe gives way to the same messages (`probe_relations`).
+  - For what only a function's body can hold, the plugin reads the catalog rows the transaction wrote (`changes_a_type`) and reaches every query. A new catalog whose rows shape a value gets a case there.
+  - A block of a streamed transaction starts with a snapshot that shows what the transaction's earlier commands made. Whether an object was there before the transaction is asked of the first snapshot, or of what earlier blocks found missing (`OpenTxn.made_types`): asked of a later block's catalog, a type the transaction made and then changed reran every query.
+  - Nothing locks a type against its DDL. A run that answers for a type's change starts from emptied caches, once its snapshot shows the commit (`kyber_types_changed`).
+  - A table's row type is held the same way, by a variable declared as the table, and a table's DDL is too common to reach every query. A run says in its read set that it called a function with a body of its own (`any_procedural_function`, and `statement_folds` for one the planner ran and left out of the plan), and a table's shape changing reaches those runs alone (`reach_bodies`). A new way for a query to run code whose body no plan shows sets that flag.
 
 ### Catalog reads outside a transaction
 

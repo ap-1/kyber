@@ -150,6 +150,7 @@ static MemoryContext cap_run_cxt = NULL;	/* what one run recorded: its ranges, k
 static List *cap_sources = NIL;	/* the key sources hooked: arrays that end at a NULL ps */
 static List *cap_rels = NIL;
 static List *cap_depends = NIL;	/* every relation the plans depended on */
+static bool cap_calls_bodies = false;	/* a plan called a function whose body no plan shows (any_procedural_function) */
 static List *cap_types = NIL;	/* every type looked into for the relations of its composite types: see type_relations */
 static int	cap_type_relations = 0;	/* how many of cap_depends are those */
 static List *cap_watches = NIL;	/* catalog entries they depended on: a cache's id, then a hash value, in turn */
@@ -182,6 +183,7 @@ typedef struct PlanVerdict
 	int			len;
 	char	   *refusal;		/* NULL when it reads nothing that changes with no write */
 	bool		cannot_share;	/* see kyber_plan_shares_a_run */
+	bool		calls_bodies;	/* it calls a function whose body no plan shows: see any_procedural_function */
 	Bitmapset  *cast_params;	/* the parameters a cast reads as a date or a time at each run: see cast_reads */
 	Oid		   *types;			/* the types of the plan's values that are not Postgres's own: see made_type */
 	int			ntypes;
@@ -1549,6 +1551,34 @@ any_unsafe_function(List *fns)
 	return false;
 }
 
+/*
+ * Whether any of these functions is the database's own in a procedural language. Such a function's body holds what no plan shows: a variable of a table's row type, read by no statement, is the table's shape as the function last compiled it. A run that calls one says so in its read set, and a table's shape changing reaches it (decoder.c, changes_a_type). A function in SQL runs its body through the executor, where each statement's plan is looked at as any is and a value of the row type is one of the plan's types (made_type), and one in C is taken to hold no table's row type.
+ */
+static bool
+any_procedural_function(List *fns)
+{
+	ListCell   *lc;
+
+	foreach(lc, fns)
+	{
+		Oid			fn = lfirst_oid(lc);
+		HeapTuple	tp;
+		Oid			lang;
+
+		if (fn < FirstNormalObjectId)
+			continue;
+		tp = SearchSysCache1(PROCOID, ObjectIdGetDatum(fn));
+		/* Dropped under the plan that names it: the run says so. */
+		if (!HeapTupleIsValid(tp))
+			continue;
+		lang = ((Form_pg_proc) GETSTRUCT(tp))->prolang;
+		ReleaseSysCache(tp);
+		if (lang != INTERNALlanguageId && lang != ClanguageId && lang != SQLlanguageId)
+			return true;
+	}
+	return false;
+}
+
 /* The first of these functions whose value changes with no write, or that reads what the executor does not, as the reason; NULL for none. */
 static char *
 unobserved_call(List *fns)
@@ -1658,7 +1688,7 @@ check_plan_walk(PlannedStmt *stmt, PlanCalls *c)
  * Why a plan reads something no write changes, or NULL. Every expression of the plan counts, a SQL function's inlined body included, and an aggregate's support functions.
  */
 static char *
-plan_refusal(PlannedStmt *stmt, bool *cannot_share, Bitmapset **cast_params, List **types)
+plan_refusal(PlannedStmt *stmt, bool *cannot_share, bool *calls_bodies, Bitmapset **cast_params, List **types)
 {
 	PlanCalls	c;
 	char	   *why;
@@ -1671,6 +1701,8 @@ plan_refusal(PlannedStmt *stmt, bool *cannot_share, Bitmapset **cast_params, Lis
 #endif
 	*cannot_share = c.unknown != T_Invalid || any_unsafe_function(c.funcs) || any_unsafe_function(c.opfuncs) || any_unsafe_function(c.aggs) || any_unsafe_function(c.wins) ||
 		c.domain || c.pruning || c.cte || c.function_scan || c.custom || c.cast_params != NULL;
+	/* A domain's check is an expression no plan holds, which can call anything. */
+	*calls_bodies = any_procedural_function(c.funcs) || any_procedural_function(c.opfuncs) || any_procedural_function(c.support) || any_procedural_function(c.wins) || c.domain;
 	*cast_params = bms_copy(c.cast_params);
 	*types = list_copy(c.types);
 	why = unobserved_call(c.funcs);
@@ -1862,9 +1894,10 @@ plan_verdict(PlannedStmt *stmt)
 	if (v == NULL)
 	{
 		bool		cannot_share;
+		bool		calls_bodies;
 		Bitmapset  *cast_params;
 		List	   *types;
-		char	   *why = plan_refusal(stmt, &cannot_share, &cast_params, &types);
+		char	   *why = plan_refusal(stmt, &cannot_share, &calls_bodies, &cast_params, &types);
 		MemoryContextCallback *cb;
 		MemoryContext old = MemoryContextSwitchTo(TopMemoryContext);
 		char	   *kept_why = why ? pstrdup(why) : NULL;
@@ -1893,6 +1926,7 @@ plan_verdict(PlannedStmt *stmt)
 		v->len = stmt->stmt_len;
 		v->refusal = kept_why;
 		v->cannot_share = cannot_share;
+		v->calls_bodies = calls_bodies;
 		v->cast_params = kept_params;
 		v->types = kept_types;
 		v->ntypes = ntypes;
@@ -2343,6 +2377,8 @@ note_depends(PlannedStmt *stmt, ParamListInfo params)
 
 		for (i = 0; i < v->ntypes; i++)
 			type_relations(v->types[i], &cap_types, &rels, MAX_TYPE_DEPENDENCIES);
+		if (v->calls_bodies)
+			cap_calls_bodies = true;
 	}
 	/* The parameters as they were bound. Those a caller fetches one by one (PL/pgSQL's variables) are in the plan that reads them. */
 	if (params != NULL && params->paramFetch == NULL)
@@ -2419,6 +2455,7 @@ kyber_capture_reset(void)
 	capturing = false;
 	cap_rels = NIL;
 	cap_depends = NIL;
+	cap_calls_bodies = false;
 	cap_types = NIL;
 	cap_type_relations = 0;
 	cap_watches = NIL;
@@ -2466,6 +2503,13 @@ kyber_capture_begin(void)
 	/* Workers run scans this backend cannot see; an index-only scan returns no row to key. */
 	set_config_option("max_parallel_workers_per_gather", "0", PGC_USERSET, PGC_S_SESSION, GUC_ACTION_LOCAL, true, 0, false);
 	set_config_option("enable_indexonlyscan", "off", PGC_USERSET, PGC_S_SESSION, GUC_ACTION_LOCAL, true, 0, false);
+}
+
+/* The statement being captured reaches a function the planner may have folded into a plan, which then names it nowhere: its body counts as called (any_procedural_function). */
+void
+kyber_capture_note_bodies(void)
+{
+	cap_calls_bodies = true;
 }
 
 /*
@@ -2549,6 +2593,8 @@ kyber_capture_end(StringInfo readset)
 	kyber_capture_snapshot(readset);
 	foreach(lc, cap_depends)
 		appendStringInfo(readset, "D %u\n", lfirst_oid(lc));
+	if (cap_calls_bodies)
+		appendStringInfoString(readset, "F\n");
 	capture_rels(readset, NULL, 0);
 }
 

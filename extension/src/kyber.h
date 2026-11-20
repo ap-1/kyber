@@ -95,6 +95,7 @@ extern void kyber_capture_count_starts(bool on);
 extern int kyber_capture_starts(void);
 extern void kyber_capture_reset(void);
 extern void kyber_capture_next_run(void);
+extern void kyber_capture_note_bodies(void);
 extern bool kyber_capture_refused(void);
 extern char *kyber_capture_refusal(void);
 struct PlannedStmt;
@@ -116,6 +117,7 @@ extern void kyber_decoder_drop_key(struct LogicalDecodingContext *ctx, int64 id,
 extern void kyber_decoder_forget_text(struct LogicalDecodingContext *ctx, int64 id);
 extern void kyber_decoder_settle(struct LogicalDecodingContext *ctx, TransactionId xmin, XLogRecPtr lsn);
 extern void kyber_empty_caches_in_replay(void);
+extern void kyber_types_changed(TransactionId xid);
 
 /* worker.c */
 extern void kyber_worker_init(void);

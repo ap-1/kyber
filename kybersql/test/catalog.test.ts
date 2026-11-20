@@ -26,6 +26,8 @@ type Case = {
   touch?: string;
   /** The first server_version_num that has what it changes. */
   since?: number;
+  /** Each fresh run on a connection of its own: a session that ran the statement before keeps the plan PL/pgSQL made of a function's expression. */
+  session?: boolean;
   change: string;
 };
 
@@ -37,6 +39,8 @@ const run = async (on: { query(text: string): PromiseLike<unknown> }, statements
 const fn = (f: string, body: string) => `create or replace function ${f}(int) returns boolean language plpgsql stable as $$ begin return ${body}; end $$`;
 const sqlfn = (f: string, body: string) => `create or replace function ${f}(int) returns boolean language sql stable as $$ select ${body} $$`;
 const list = (t: string, where = "") => `select id from ${t} ${where} order by id`;
+/** A function whose body alone holds a type: in a variable it declares, or an expression of its own. */
+const held = (f: string, declare: string, body: string) => `create function ${f}(i int) returns text language plpgsql stable as $$ ${declare ? `declare ${declare};` : ""} begin ${body}; end $$`;
 
 const cases: Case[] = [
   // Functions: no relation's invalidation speaks for them.
@@ -108,6 +112,23 @@ const cases: Case[] = [
   { name: "an enum the statement casts to renamed", setup: `${table("y13")}; create type y13e as enum ('ok', 'bad')`, text: `select id, 'ok'::y13e as m from y13 order by id`, change: `alter type y13e rename to y13renamed` },
   { name: "a composite type the statement names moved to a schema off the search path", setup: `${table("y14")}; create schema y14s; create type y14t as (a int, b int)`, text: `select id, row(id, n)::y14t as v from y14 order by id`, change: `alter type y14t set schema y14s` },
   { name: "the composite type a function in FROM returns given an attribute", setup: `${table("y11")}; create type y11t as (a int, b int); create function y11f() returns setof y11t language plpgsql stable as $$ begin return query select id, 0 from y11; end $$`, text: `select a, b from y11f() order by a`, touch: "y11", change: `alter type y11t add attribute z int` },
+  // A function's body can hold a type where no plan shows it, in a variable or an expression of its own: the type's change reaches every query.
+  { name: "a composite type a PL/pgSQL expression builds given an attribute", setup: `${table("z1")}; create type z1t as (a int, b int); ${held("z1f", "", "return (row(i, 0)::z1t)::text")}`, text: `select id, z1f(id) as v from z1 order by id`, session: true, change: `alter type z1t add attribute z int` },
+  { name: "a PL/pgSQL variable's composite type given an attribute", setup: `${table("z2")}; create type z2t as (a int, b int); ${held("z2f", "p z2t", "p.a := i; p.b := 0; return p::text")}`, text: `select id, z2f(id) as v from z2 order by id`, change: `alter type z2t add attribute z int` },
+  { name: "a PL/pgSQL variable's composite type losing an attribute its body sets", setup: `${table("z3")}; create type z3t as (a int, b int); ${held("z3f", "p z3t", "p.a := i; p.b := 0; return p::text")}`, text: `select id, z3f(id) as v from z3 order by id`, change: `alter type z3t drop attribute b` },
+  { name: "a PL/pgSQL variable's composite type renamed", setup: `${table("z4")}; create type z4t as (a int, b int); ${held("z4f", "p z4t", "p.a := i; p.b := 0; return p::text")}`, text: `select id, z4f(id) as v from z4 order by id`, change: `alter type z4t rename to z4renamed` },
+  { name: "a PL/pgSQL variable's composite type dropped", setup: `${table("z5")}; create type z5t as (a int, b int); ${held("z5f", "p z5t", "p.a := i; p.b := 0; return p::text")}`, text: `select id, z5f(id) as v from z5 order by id`, change: `drop type z5t` },
+  { name: "a PL/pgSQL variable's domain given a check", setup: `${table("z6")}; create domain z6d as int; ${held("z6f", "p z6d", "p := i; return p::text")}`, text: `select id, z6f(id) as v from z6 order by id`, change: `alter domain z6d add check (value > 5)` },
+  { name: "a PL/pgSQL variable's domain dropped", setup: `${table("z7")}; create domain z7d as int; ${held("z7f", "p z7d", "p := i; return p::text")}`, text: `select id, z7f(id) as v from z7 order by id`, change: `drop domain z7d` },
+  // A table's row type, which no statement of the function reads the table for.
+  { name: "a PL/pgSQL variable's table given a column", setup: `${table("z8")}; create table z8t (a int, b int); ${held("z8f", "p z8t", "p.a := i; p.b := 0; return p::text")}`, text: `select id, z8f(id) as v from z8 order by id`, change: `alter table z8t add column z int` },
+  { name: "a PL/pgSQL variable's table losing a column its body sets", setup: `${table("z9")}; create table z9t (a int, b int); ${held("z9f", "p z9t", "p.a := i; p.b := 0; return p::text")}`, text: `select id, z9f(id) as v from z9 order by id`, change: `alter table z9t drop column b` },
+  { name: "a PL/pgSQL variable's table renamed", setup: `${table("z10")}; create table z10t (a int, b int); ${held("z10f", "p z10t", "p.a := i; p.b := 0; return p::text")}`, text: `select id, z10f(id) as v from z10 order by id`, change: `alter table z10t rename to z10renamed` },
+  { name: "a PL/pgSQL variable's table dropped", setup: `${table("z11")}; create table z11t (a int, b int); ${held("z11f", "p z11t", "p.a := i; p.b := 0; return p::text")}`, text: `select id, z11f(id) as v from z11 order by id`, change: `drop table z11t` },
+  { name: "a PL/pgSQL %ROWTYPE variable's view replaced with one more column", setup: `${table("z12")}; create view z12v as select 1 as a, 2 as b; ${held("z12f", "p z12v%rowtype", "p.a := i; p.b := 0; return p::text")}`, text: `select id, z12f(id) as v from z12 order by id`, change: `create or replace view z12v as select 1 as a, 2 as b, 3 as z` },
+  { name: "a PL/pgSQL expression's table given a column", setup: `${table("z13")}; create table z13t (a int, b int); ${held("z13f", "", "return (row(i, 0)::z13t)::text")}`, text: `select id, z13f(id) as v from z13 order by id`, session: true, change: `alter table z13t add column z int` },
+  // Said to be IMMUTABLE and called on a constant, the function is run by the planner, and the plan holds what it returned in its place.
+  { name: "a function the planner folded, its variable's table given a column", setup: `${table("z14")}; create table z14t (a int, b int); ${held("z14f", "p z14t", "p.a := i; p.b := 0; return p::text").replace(" stable ", " immutable ")}`, text: `select id, z14f(7) as v from z14 order by id`, change: `alter table z14t add column z int` },
 ];
 
 describe("catalog changes under a live query", { skip }, () => {
@@ -147,14 +168,17 @@ describe("catalog changes under a live query", { skip }, () => {
   });
 
   const fresh = async (c: Case) => {
+    const on = c.session ? new Postgres(db, { max: 1, prepare: false }) : plain;
     try {
-      return await plain.transaction(async (tx) => {
+      return await on.transaction(async (tx) => {
         for (const [k, v] of Object.entries(c.settings ?? {})) await tx.query("select set_config($1, $2, true)", [k, v]);
         if (!c.superuser) await tx.query(`set local role ${R}`);
         return await tx.query<Record<string, unknown>>(c.text, c.params ?? []);
       });
     } catch (e) {
       return { failed: true, code: (e as { code?: string }).code };
+    } finally {
+      if (c.session) await on.end();
     }
   };
 
@@ -245,7 +269,9 @@ describe("catalog changes under a live query", { skip }, () => {
       "create table q2 (id int primary key, t text); create index on q2 (t); analyze q2",
       "alter table q2 add column more int; comment on table q2 is 'q'",
       "create view q2v as select id from q2; drop view q2v",
+      // A type made and dropped in one transaction was never in a result.
       "create type q2e as (a int); alter type q2e add attribute b int; alter type q2e rename attribute b to c; drop type q2e",
+      "create domain q2d as int; alter domain q2d add check (value > 0); drop domain q2d",
       "drop table q2",
       "analyze q1",
       "vacuum q1",
@@ -263,7 +289,7 @@ describe("catalog changes under a live query", { skip }, () => {
     await live.close();
   });
 
-  test("a composite type's change reruns the queries whose values hold it, and no other", async () => {
+  test("a composite type's change reruns every query, whichever holds the type", async () => {
     await run(sql, `create type w1a as (a int, b int); create type w1b as (a int, b int); ${table("w1")}; alter table w1 add column va w1a not null default row(1, 2), add column vb w1b not null default row(3, 4)`);
     const a = await sql.watch<{ id: number; va: string }>("select id, va from w1 order by id", []);
     const b = await sql.watch<{ id: number; vb: string }>("select id, vb from w1 order by id", []);
@@ -277,9 +303,32 @@ describe("catalog changes under a live query", { skip }, () => {
       await sleep(300);
       assert.deepEqual(b.data.map((r) => r.vb), ["(3,4,)", "(3,4,)", "(3,4,)"]);
       assert.deepEqual(a.data.map((r) => r.va), ["(1,2)", "(1,2)", "(1,2)"]);
-      assert.equal((await server()).reruns - before, 1, "only the query that returns the type ran again");
+      // A function's body could hold the type in any of them, where no plan shows it.
+      assert.ok((await server()).reruns - before >= 3, "each of the three ran again");
     } finally {
       for (const live of [a, b, neither]) await live.close();
+    }
+  });
+
+  test("a table's row type changing reruns the queries that call a function with a body of its own, and no other", async () => {
+    await run(sql, `${table("w2")}; create table w2t (a int, b int); ${held("w2f", "", "return i::text")}`);
+    // Its function holds no table's row type, which only its body could say.
+    const calls = await sql.watch<{ id: number; v: string }>("select id, w2f(id) as v from w2 order by id", []);
+    const plain = await sql.watch<{ id: number }>(list("w2"), []);
+    try {
+      for (const live of [calls, plain]) await live.sync();
+      const before = (await server()).reruns;
+      await sql.query("alter table w2t add column z int");
+      for (const live of [calls, plain]) await live.sync();
+      await sleep(300);
+      assert.equal((await server()).reruns - before, 1, "the one that calls a function, once");
+      // The table's own row alone changes no row type.
+      await sql.transaction((tx) => run(tx, "create index on w2t (a); truncate w2t; alter table w2t set (fillfactor = 90)"));
+      for (const live of [calls, plain]) await live.sync();
+      await sleep(300);
+      assert.equal((await server()).reruns - before, 1, "an index, a TRUNCATE and a storage parameter ran neither");
+    } finally {
+      for (const live of [calls, plain]) await live.close();
     }
   });
 
