@@ -101,11 +101,12 @@ jobs:
         run: |
           sudo apt-get update -qq -o Acquire::Retries=5
           sudo apt-get install -y -qq -o Acquire::Retries=5 --no-install-recommends bison flex pkg-config libicu-dev libxml2-dev gdb > /dev/null
+      # The runner image is in the key: a build for one image's libraries and compiler (ICU, gcc) does not run on another's.
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: matrix.server == 'cassert'
         id: cache
         with:
-          key: pg-cassert-${{ matrix.version }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/scripts/build-postgres.sh') }}
+          key: pg-cassert-${{ matrix.version }}-${{ runner.os }}-${{ env.ImageOS }}-${{ runner.arch }}-${{ hashFiles('.github/scripts/build-postgres.sh') }}
           path: ${{ runner.temp }}/pg-cassert-${{ matrix.version }}
       - name: Build Postgres ${{ matrix.version }} with assertions
         if: matrix.server == 'cassert'
@@ -115,7 +116,7 @@ jobs:
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: matrix.server == 'cassert' && steps.cache.outputs.cache-hit != 'true'
         with:
-          key: pg-cassert-${{ matrix.version }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/scripts/build-postgres.sh') }}
+          key: pg-cassert-${{ matrix.version }}-${{ runner.os }}-${{ env.ImageOS }}-${{ runner.arch }}-${{ hashFiles('.github/scripts/build-postgres.sh') }}
           path: ${{ runner.temp }}/pg-cassert-${{ matrix.version }}
       - name: Build and test
         env:
