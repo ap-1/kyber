@@ -173,6 +173,76 @@ describe("a read set's terms in the worker's session", { skip }, () => {
     }
   });
 
+  test("a term given more to work on than the plugin allows is not asked: its row counts as a match, and the run decides", async () => {
+    await sql.query("create table js (id int primary key, d jsonb not null)");
+    await sql.query("insert into js select g, jsonb_build_array(g) from generate_series(1, 2000) g");
+    await sql.query("create index on js using gin (d)");
+    await sql.query("analyze js");
+    const numbers = (n: number) => Array.from({ length: n }, (_, i) => i + 1);
+    // With 2,001 keys to look up, the planner would rather read this small table by its primary key and filter each row: no term would be recorded, and every row would run the query.
+    const scan = sql.as({ settings: { enable_seqscan: "off", enable_indexscan: "off" } });
+    const text = "select id from js where d @> $1::jsonb order by id";
+    // No row holds -1, nor will one: asked, either term says of every row that it is no match, and nothing runs.
+    const small = await scan.watch<{ id: number }>(text, [JSON.stringify([1, -1])]);
+    const large = await scan.watch<{ id: number }>(text, [JSON.stringify([...numbers(2000), -1])]);
+    try {
+      await small.sync();
+      await large.sync();
+      assert.deepEqual((await server()).coarse_queries.filter((q) => q.statement === text), [], "each reads its index by a term");
+      const before = (await server()).reruns;
+      // A row of a few bytes: 10 kB of parameter against it is within what a term may be given.
+      await sql.query("insert into js values (9001, $1::jsonb)", [JSON.stringify([5001, 5002, 5003])]);
+      await small.sync();
+      await large.sync();
+      assert.equal((await server()).reruns - before, 0, "both terms were asked, and neither matched");
+      // A row of 2,000 numbers: a containment of one such array in another is a comparison for each pair of their elements.
+      await sql.query("insert into js values (9002, $1::jsonb)", [JSON.stringify(numbers(2000).map((n) => n + 5000))]);
+      await small.sync();
+      await large.sync();
+      assert.equal((await server()).reruns - before, 1, "the large parameter's term was not asked, and its query ran");
+      assert.deepEqual(small.data, []);
+      assert.deepEqual(large.data, []);
+    } finally {
+      await small.close();
+      await large.close();
+    }
+  });
+
+  test("a term that takes too long over a row is stopped: its rows count as matches from then on, and the run decides", { timeout: 120_000 }, async () => {
+    await sql.query("create table held_up (id int primary key, d jsonb not null)");
+    await sql.query("insert into held_up select g, jsonb_build_array(g + 10) from generate_series(1, 2000) g");
+    await sql.query("create index on held_up using gin (d)");
+    await sql.query("analyze held_up");
+    const by = await bystander();
+    // Each `.**` yields every level below the one it is at, so ten of them over a hundred nested arrays yield about 100^10 / 10! items: years, for 201 bytes, where no size is large. The index looks the row up by the 2 it does not hold, so no run meets it.
+    const path = `$${".**".repeat(10)} ? (@ == 2)`;
+    const text = "select id from held_up where d @? $1::jsonpath order by id";
+    const live = await sql.as({ settings: { enable_seqscan: "off" } }).watch<{ id: number }>(text, [path]);
+    try {
+      assert.deepEqual(live.data, []);
+      assert.deepEqual((await server()).coarse_queries.filter((q) => q.statement === text), [], "it reads its index by a term");
+      const before = (await server()).reruns;
+      // A row of a few bytes: the term is asked, says it is no match, and nothing runs.
+      await sql.query("insert into held_up values (9001, '[5]')");
+      await live.sync();
+      assert.equal((await server()).reruns - before, 0, "the term was asked, and the row was no match");
+      // Asked to its end, the term would hold the worker for as long as it took, every other live query of the database waiting behind it.
+      await sql.query("insert into held_up values (9002, (repeat('[', 100) || '1' || repeat(']', 100))::jsonb)");
+      // The row goes to a run, which asks the index. A probe of the row by its key would ask the function again, in the executor, for the whole of kyber.rerun_timeout, 10 s.
+      await live.sync({ timeout: 5_000 });
+      assert.equal((await server()).reruns - before, 1, "stopped, the term counted the row as a match, and the query ran");
+      assert.deepEqual(live.data, []);
+      // The term is not asked again: a row it would have called no match runs the query too.
+      await sql.query("insert into held_up values (9003, '[6]')");
+      await live.sync();
+      assert.equal((await server()).reruns - before, 2, "the term stays a match for every row");
+      await by.alive();
+    } finally {
+      await live.close();
+      await by.close();
+    }
+  });
+
   test("a term whose function raises on a row the scan never met: the query ends with Postgres's error, and the worker goes on", async (t) => {
     if ((await sql.query("select 1 from pg_available_extensions where name = 'pg_trgm'")).length === 0) return t.skip("pg_trgm is not installed for this server");
     await sql.query("create extension if not exists pg_trgm");

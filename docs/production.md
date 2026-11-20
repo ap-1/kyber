@@ -8,7 +8,7 @@ Most of Kyber's settings can stay at their defaults. These seven are the ones to
 
 | Setting | Default | What it bounds | When to change it |
 | --- | --- | --- | --- |
-| `kyber.rerun_timeout` | none (0) | How long one run of a live query may take. One past it ends that live query with an error naming the setting | Set it. Each database's worker runs one query at a time, so with no limit, one slow query holds back every other live query in its database for as long as it runs. It can also be set per role ([per-role limits](#per-role-limits)) |
+| `kyber.rerun_timeout` | 10 s | How long one run of a live query may take. One past it ends that live query with an error naming the setting | Lower it to what the slowest live query needs. Each database's worker runs one query at a time, so one slow query holds back every other live query in its database for as long as it runs. At 0 there is no limit. It can also be set per role ([per-role limits](#per-role-limits)) |
 | `kyber.max_worker_memory` | 64 MB | What one database's worker may hold: read sets, a hash per row of each result, plans and caches. Past it, a new live query is refused and one that grows ends, each with an error naming the setting | Raise it with the machine's memory, at about 6% of it ([sizing](#sizing-and-memory)) |
 | `kyber.max_result_rows` and `kyber.max_result_bytes` | 10,000 rows, 8 MB | The size of one live query's result. A result past either ends its live query with an error naming the setting | Raise them for larger results. Each run holds its rows' text while it runs, and a whole result goes to each new subscriber |
 | `kyber.delivery_memory` | 64 MB | Shared memory for results waiting to be read, across the server. A client that falls more than a quarter of it behind is told, and subscribes again | Raise it when `evictions` in `kyber.server()` grows |
@@ -159,11 +159,11 @@ A rerun past the timeout ends its live query:
 LiveError: The live query ran past kyber.rerun_timeout (300 ms)
 ```
 
-Measured on Postgres 18.6: one role's live query counting 200 million rows, beside another role's live query on a one-row table. The time from the other role's write to its live query's result, while the count ran, over three runs of each setup and four of the defaults:
+Measured on Postgres 18.6: one role's live query counting 200 million rows, beside another role's live query on a one-row table. The time from the other role's write to its live query's result, while the count ran, over three runs of each setup and four with no timeout:
 
 | Setup | While the count ran |
 | --- | --- |
-| Defaults | 26,416 to 37,481 ms |
+| `kyber.rerun_timeout = 0` | 26,416 to 37,481 ms |
 | Lock-down, counting role not granted | 2 to 12 ms; the count is refused |
 | `kyber.rerun_timeout = '200ms'` for the counting role | 3 to 17 ms; the count ended at 200 ms, before the write |
 

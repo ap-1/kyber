@@ -29,7 +29,7 @@ A rerun runs inside your server, so one live query's reruns are limited, by sett
 
 | Setting | Default | What it limits |
 | --- | --- | --- |
-| `kyber.rerun_timeout` | none (0) | How long one rerun may take. One that passes it ends its live query with an error naming the setting; the others carry on. With none, a slow rerun holds every other live query in the database for as long as it runs. |
+| `kyber.rerun_timeout` | 10 s, 0 for none | How long one rerun may take. One that passes it ends its live query with an error naming the setting; the others carry on. With none, a slow rerun holds every other live query in the database for as long as it runs. |
 | `kyber.rerun_warn_after` | 1 s, 0 for never | How long a rerun takes before it is warned of: its subscribers' driver logs a warning, and so does the server's log, naming the statement's hash and its time, each at most once a minute. |
 | `kyber.rerun_delay_warn_after` | 5 s, 0 for never | How long a live query is held back from rerunning, by `kyber.rerun_max_share` or a lock, before it is warned of in the same way: its result is that far behind its commits. |
 | `kyber.rerun_lock_timeout` | 50 ms, 0 for none | How long a rerun waits for a lock, so that none queues behind a migration. One that waits this long is no failure: its live query catches up afterward. |
