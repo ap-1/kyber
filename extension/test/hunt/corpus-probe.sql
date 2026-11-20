@@ -114,6 +114,7 @@ declare
   again_error text;
   later text;
   later_detail text;
+  first_live text[];
   pos pg_lsn;
   row_ record;
   caught boolean := false;
@@ -132,7 +133,13 @@ begin
       if row_.sub = -1 then
         caught := (row_.body::json->>'processed')::pg_lsn >= pos;
       elsif row_.sub = 0 then
-        if row_.body::json->'waiting' is null and row_.body::json->'expired' is null then
+        -- A channel the worker took for a full table lost every subscription on it, and its client is told once: the
+        -- live query is gone, and its rows would stay as they were while the position moves on.
+        if row_.body::json->'expired' is not null then
+          verdict := 'channel-lost';
+          detail := row_.body;
+          exit waiting;
+        elsif row_.body::json->'waiting' is null then
           verdict := 'worker-lost';
           detail := row_.body;
           exit waiting;
@@ -160,7 +167,7 @@ begin
     verdict := 'fresh-error';
     detail := f.error;
   elsif verdict is null and live_ = f.rows then
-    verdict := case when step = 'first' and session is distinct from f.rows then 'session' else 'same' end;
+    verdict := case when step = 'first' and looks = 0 and session is distinct from f.rows then 'session' else 'same' end;
   elsif verdict is null then
     select * into again, again_error from kyber_corpus.fresh(q, as_role, settings);
     if again_error is not null or again is distinct from f.rows then
@@ -181,21 +188,19 @@ begin
     end if;
   end if;
   -- Other files' probes write the same tables at once, so the live state at a position can fall between two of their
-  -- commits where no fresh run looks. A difference is looked at again at later positions, up to three times, and one
-  -- gone by then moved with their writes.
-  if verdict = 'differs' and looks < 3 then
+  -- commits where no fresh run looks. A difference is looked at again at later positions, up to three times, and so is
+  -- a later look whose two fresh runs disagreed. One gone by then moved with their writes, and the last look's verdict
+  -- stands for any other. The row kept is the first look's, its detail followed by each later look's.
+  if (verdict = 'differs' or (verdict = 'unstable' and looks > 0)) and looks < 3 then
+    first_live := live_;
     perform pg_sleep(0.2);
     select * into after_, live_, later, later_detail from kyber_corpus.check_step(ch, sub_id, ep, after_, live_, q, as_role, settings, step, mark, file, n, null, looks + 1);
-    if later in ('same', 'moved') then
-      verdict := 'moved';
-    elsif later in ('order', 'plan', 'live-error', 'both-error', 'stuck', 'worker-lost') then
-      verdict := later;
-      detail := later_detail;
-    end if;
+    verdict := case when later in ('same', 'moved') then 'moved' else later end;
+    detail := detail || '; then ' || later || coalesce(': ' || later_detail, '');
   end if;
   if verdict <> 'same' and looks = 0 then
     perform kyber_corpus.dblink_exec('kc', format('insert into kyber_corpus.compared (outcome, file, n, step, verdict, detail, live, fresh, again, session, query) values (%s, %L, %s, %L, %L, %L, %L, %L, %L, %L, %L)',
-      mark, file, n, step, verdict, detail, live_, f.rows, again, session, q));
+      mark, file, n, step, verdict, detail, coalesce(first_live, live_), f.rows, again, session, q));
   end if;
 end $fn$;
 
@@ -286,7 +291,7 @@ begin
     for row_ in select * from kyber_corpus.next(ch, after, 250, ep, null) loop
       after := greatest(after, row_.seq);
       if row_.sub = 0 then
-        kind := 'worker-lost';
+        kind := case when (row_.body::json)->'expired' is not null then 'channel-lost' else 'worker-lost' end;
         detail := row_.body;
         exit first;
       end if;
@@ -312,7 +317,7 @@ begin
   if compare and kind = 'ok' then
     select * into after, live, verdict_, detail_ from kyber_corpus.check_step(ch, sub_id, ep, after, kyber_corpus.apply('{}', first_body::json), q, as_role, settings, 'first', mark, file, n, session);
     verdicts := verdicts || ('first=' || verdict_);
-    if verdict_ in ('stuck', 'worker-lost', 'live-error', 'both-error') then
+    if verdict_ in ('stuck', 'worker-lost', 'channel-lost', 'live-error', 'both-error') then
       kind := case when verdict_ in ('live-error', 'both-error') then 'rerun-error' else verdict_ end;
       detail := detail_;
     end if;
@@ -338,7 +343,7 @@ begin
     if wrote > 0 and compare then
       select * into after, live, verdict_, detail_ from kyber_corpus.check_step(ch, sub_id, ep, after, live, q, as_role, settings, 'rewrite', mark, file, n, null);
       verdicts := verdicts || ('rewrite=' || verdict_);
-      if verdict_ in ('stuck', 'worker-lost', 'live-error', 'both-error') then
+      if verdict_ in ('stuck', 'worker-lost', 'channel-lost', 'live-error', 'both-error') then
         kind := case when verdict_ in ('live-error', 'both-error') then 'rerun-error' else verdict_ end;
         detail := detail_;
       end if;
@@ -353,7 +358,7 @@ begin
           if row_.sub = -1 then
             caught := (row_.body::json->>'processed')::pg_lsn >= pos;
           elsif row_.sub = 0 then
-            kind := 'worker-lost';
+            kind := case when (row_.body::json)->'expired' is not null then 'channel-lost' else 'worker-lost' end;
             detail := row_.body;
             exit again;
           elsif row_.sub = sub_id then
@@ -402,7 +407,7 @@ begin
         begin
           select * into after, live, verdict_, detail_ from kyber_corpus.check_step(ch, sub_id, ep, after, live, q, as_role, settings, 'update', mark, file, n, null);
           verdicts := verdicts || ('update=' || verdict_);
-          if verdict_ in ('stuck', 'worker-lost', 'live-error', 'both-error') then
+          if verdict_ in ('stuck', 'worker-lost', 'channel-lost', 'live-error', 'both-error') then
             kind := case when verdict_ in ('live-error', 'both-error') then 'rerun-error' else verdict_ end;
             detail := detail_;
           end if;
@@ -420,7 +425,7 @@ begin
         begin
           select * into after, live, verdict_, detail_ from kyber_corpus.check_step(ch, sub_id, ep, after, live, q, as_role, settings, 'delete', mark, file, n, null);
           verdicts := verdicts || ('delete=' || verdict_);
-          if verdict_ in ('stuck', 'worker-lost', 'live-error', 'both-error') then
+          if verdict_ in ('stuck', 'worker-lost', 'channel-lost', 'live-error', 'both-error') then
             kind := case when verdict_ in ('live-error', 'both-error') then 'rerun-error' else verdict_ end;
             detail := detail_;
           end if;
@@ -438,7 +443,7 @@ begin
       exit when kind <> 'ok';
       select * into after, live, verdict_, detail_ from kyber_corpus.check_step(ch, sub_id, ep, after, live, q, as_role, settings, 'insert', mark, file, n, null);
       verdicts := verdicts || ('insert=' || verdict_);
-      if verdict_ in ('stuck', 'worker-lost', 'live-error', 'both-error') then
+      if verdict_ in ('stuck', 'worker-lost', 'channel-lost', 'live-error', 'both-error') then
         kind := case when verdict_ in ('live-error', 'both-error') then 'rerun-error' else verdict_ end;
         detail := detail_;
       end if;

@@ -15,13 +15,15 @@
 // write, rebuilt from its bodies once the worker has passed every commit before a fresh run of the statement, as the
 // same role with the same settings on a connection of its own, against that run's rows as record_out writes them. The
 // writes are those above, then ones that stay: a column of one row changed, the row deleted, and put back. A step whose
-// fresh run gives other rows when run again is a statement whose result moves on its own; one whose rows differ only
-// in order is listed apart, since a statement without a total order may return them in any; so is one that a fresh run
+// fresh run gives other rows when run again is a statement whose result moves on its own; one whose rows differ only in
+// order is listed apart, since a statement without a total order may return them in any; so is one that a fresh run
 // planned as the worker plans (no parallel workers, no index-only scan) agrees with, as EXPLAIN's text does, and one
-// gone at a later look, which other files' probes writing the same tables leave between two of their commits. Every
-// other difference is a candidate, in `compared.json` with both results, and fails the run (`kyber_corpus.compared`
-// has them all). A step's row goes back as it was even when its check fails, and the server caps each session's
-// temporary files, since a change can make a file's next statement endless.
+// gone at a later look, which other files' probes writing the same tables leave between two of their commits. A later
+// look whose two fresh runs disagree is looked at again too, up to three looks, and the last look's verdict stands.
+// Every other difference is a candidate, in `compared.json` with both results, and fails the run
+// (`kyber_corpus.compared` has them all). A live query whose channel the worker took for a full table of channels is
+// lost, and compared no further. A step's row goes back as it was even when its check fails, and the server caps each
+// session's temporary files, since a change can make a file's next statement endless.
 //
 // With --untemp, a file's temporary tables become ordinary ones in a schema of the file's own, since a live query
 // cannot see a session's temporary table: more statements then reach the worker's plans and the decoder.
@@ -339,7 +341,7 @@ psql("alter system reset temp_file_limit", "postgres");
 psql("select pg_reload_conf()", "postgres");
 const final = scanServer(args.log!, logStart);
 const kinds = psql("select kind, count(*) from kyber_corpus.outcome group by 1 order by 2 desc");
-const reasons = psql("select count(*), left(detail, 110) from kyber_corpus.outcome where kind in ('refused', 'error', 'rerun-error', 'stuck', 'first-timeout', 'worker-lost', 'probe-error') group by 2 order by 1 desc limit 60");
+const reasons = psql("select count(*), left(detail, 110) from kyber_corpus.outcome where kind in ('refused', 'error', 'rerun-error', 'stuck', 'first-timeout', 'worker-lost', 'channel-lost', 'probe-error') group by 2 order by 1 desc limit 60");
 // A difference no second fresh run explains, or a live query that failed where a fresh run did not.
 const failing = "verdict in ('differs', 'live-error')";
 const compared = args.compare
