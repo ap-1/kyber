@@ -596,6 +596,70 @@ describe("what Postgres keeps in the worker for good", { skip }, () => {
   });
 });
 
+describe("a run that would pass a budget full of what Postgres keeps", { skip }, () => {
+  // A database of its own: a worker ends this way once in ten minutes for a database.
+  const db = url ? Object.assign(new URL(url), { pathname: "/kyber_test_recycle_run" }).href : "";
+  const admin = new Postgres(url!, { max: 1 });
+  const sql = new Postgres(db, { max: 4 });
+  const limit = 8 * 1024 * 1024;
+  const rows = 80_000;
+  type State = { worker: number; memory: number; recycles: number };
+  const server = async () => JSON.parse(((await sql.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s) as State;
+  before(async () => {
+    await dropWithWorker(admin, "kyber_test_recycle_run");
+    await admin.query("create database kyber_test_recycle_run");
+    await admin.query(`alter database kyber_test_recycle_run set kyber.max_worker_memory = '${limit / 1024}kB'`);
+    await admin.query(`alter database kyber_test_recycle_run set kyber.max_result_rows = ${rows}`);
+    await sql.query("create extension kyber");
+    await sql.query("create table zoned (id int primary key, at timestamptz not null)");
+    await sql.query("insert into zoned values (1, '2026-01-01 12:00:00+00')");
+    await sql.query("create table big (id int primary key)");
+    await sql.query(`insert into big select generate_series(1, ${rows})`);
+  });
+  after(async () => {
+    try {
+      await sql.end();
+      await dropWithWorker(admin, "kyber_test_recycle_run");
+    } finally {
+      await admin.end();
+    }
+  });
+
+  test("ends the worker, and its successor takes the live query", { timeout: 300_000 }, async () => {
+    const kept = await sql.watch<{ at: string }>("select at::text as at from zoned where id = 1", []);
+    const zones = (await sql.query<{ name: string }>("select name from pg_timezone_names order by name")).map((r) => r.name);
+    let next = 0;
+    // The budget's count of what Postgres keeps is as of the worker's last walk of its memory, once a second.
+    const walked = async () => {
+      await sleep(1500);
+      return (await server()).memory;
+    };
+    // Zones, about 24 kB each, to within a megabyte of the budget and no closer than 400 kB, each step half the way to 600 kB short: a full budget would end the worker between batches, before any run.
+    for (let memory = await walked(); memory < limit - 1024 * 1024; memory = await walked()) {
+      const step = Math.max(1, Math.floor((limit - 600 * 1024 - memory) / (48 * 1024)));
+      assert.ok(next + step <= zones.length, `${memory} bytes held after ${next} zones`);
+      for (const zone of zones.slice(next, next + step)) {
+        const live = await sql.as({ settings: { TimeZone: zone } }).watch("select at::text as at from zoned where id = 1", []);
+        await live.close();
+      }
+      next += step;
+    }
+    const before = await server();
+    assert.equal(before.recycles, 0);
+    assert.ok(before.memory < limit - 400 * 1024, `${before.memory} bytes held after ${next} zones`);
+    // Its hashes alone, 16 bytes a row, take it past the budget, which a successor holding none of those zones has room for.
+    const big = await sql.watch<{ id: number }>("select id from big", []);
+    assert.equal(big.data.length, rows);
+    const after = await server();
+    assert.equal(after.recycles, 1);
+    assert.notEqual(after.worker, before.worker);
+    await sql.query("update zoned set at = at + interval '1 hour' where id = 1");
+    await kept.sync({ timeout: 60_000 });
+    assert.equal(kept.data[0]!.at, (await sql.query<{ at: string }>("select at::text as at from zoned where id = 1"))[0]!.at);
+    await Promise.all([big.close(), kept.close()]);
+  });
+});
+
 describe("what a relation leaves behind in the worker", { skip }, () => {
   // A database of its own: the entries are reused, so another test's relations would hide the growth.
   const db = url ? Object.assign(new URL(url), { pathname: "/kyber_test_relations" }).href : "";

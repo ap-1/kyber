@@ -2368,7 +2368,7 @@ static Size held = 0;			/* every query's bytes */
 static Size rest = 0;			/* every other byte, as of the last walk */
 static Size grown = 0;			/* how much queries grew since the last walk */
 static Size decoding = 0;
-static bool recycle_now = false;	/* a walk before a run found the budget full of Postgres's caches (caches_fill_budget) */
+static bool recycle_now = false;	/* a run was refused for a budget full of Postgres's caches (caches_fill_budget) */
 
 static bool caches_fill_budget(void);
 
@@ -2455,16 +2455,12 @@ budget_grew(LiveQuery *q, int nrows, int readset_len)
 	return grew;
 }
 
-/* The walk, if the queries grew enough for one, at a moment no result is in memory, which would count as lasting until the next; whether it walked. */
-static bool
+/* The walk, if the queries grew enough for one, at a moment no result is in memory, which would count as lasting until the next. */
+static void
 budget_walk_if_due(void)
 {
 	if (budget_limit() > 0 && grown > budget_limit() / 32)
-	{
 		budget_walk();
-		return true;
-	}
-	return false;
 }
 
 /* Puts a query on the dirty queue, behind those already there; one already on it keeps its place. */
@@ -5677,6 +5673,46 @@ defer_rerun(LiveQuery *q, int ms)
 		next_due = q->not_before;
 }
 
+/*
+ * What a run of a query takes over: the commits that reached it, now the run's to answer. A query on the delta path that runs lets go of the changes held for it.
+ */
+typedef struct RunTurn
+{
+	List	   *txids;
+	XLogRecPtr	pending;
+	TimestampTz dirty_since;
+} RunTurn;
+
+/*
+ * A run the budget would refuse while what fills it is Postgres's caches (caches_fill_budget), which no successor holds: the query waits, still dirty, with the commits its turn was to answer (`turn` and `txids`, none on the delta path, which has not let go of them), and the worker ends after this batch (recycle_if_due), its successor taking the query whole. What the run left in this worker goes with it. Whether it waits; if not, the budget refuses it.
+ */
+static bool
+wait_for_successor(LiveQuery *q, RunTurn *turn, List *txids)
+{
+	MemoryContext old;
+
+	if (!recycle_now && !caches_fill_budget())
+		return false;
+	recycle_now = true;
+	if (turn)
+	{
+		old = MemoryContextSwitchTo(q->cxt);
+		q->txids = list_concat(q->txids, txids);
+		MemoryContextSwitchTo(old);
+		if (!XLogRecPtrIsInvalid(turn->pending) && (XLogRecPtrIsInvalid(q->pending) || turn->pending < q->pending))
+			q->pending = turn->pending;
+	}
+	if (q->delta)
+		q->delta->rerun = true;
+	if (!q->dirty)
+	{
+		mark_dirty(q);
+		if (turn)
+			q->dirty_since = turn->dirty_since;
+	}
+	return true;
+}
+
 /* What a run read whole, if it is not what the last run read: a plan can change, and cost a query its precision. */
 static void
 note_coarse(LiveQuery *q, const char *coarse)
@@ -6217,6 +6253,8 @@ delta_finish(LiveQuery *q, Snapshot snap)
 	budget_charge(q);
 	if (r->nrows > had && budget_limit() > 0 && budget_used() > budget_limit())
 	{
+		if (wait_for_successor(q, NULL, NIL))
+			return;
 		fail_query(q, psprintf("the live query would take kyber's worker past kyber.max_worker_memory (%d kB, %zu kB in use): raise the setting, close other live queries, or read fewer rows", kyber_max_worker_memory, budget_used() / 1024), ERRCODE_CONFIGURATION_LIMIT_EXCEEDED);
 		return;
 	}
@@ -6636,15 +6674,6 @@ delta_register(LiveQuery *q, LiveResult *result)
 	q->delta->nothers = 1;
 }
 
-/*
- * What a run of a query takes over: the commits that reached it, now the run's to answer. A query on the delta path that runs lets go of the changes held for it.
- */
-typedef struct RunTurn
-{
-	List	   *txids;
-	XLogRecPtr	pending;
-	TimestampTz dirty_since;
-} RunTurn;
 
 static RunTurn
 take_turn(LiveQuery *q)
@@ -6778,6 +6807,11 @@ finish_run(LiveQuery *q, RunTurn turn, LiveResult *result, ErrorData *error, Str
 
 		if (budget_used() + (hashes > had ? hashes - had : 0) > budget_limit())
 		{
+			if (wait_for_successor(q, &turn, txids))
+			{
+				list_free(txids);
+				return;
+			}
 			fail_query(q, psprintf("the live query would take kyber's worker past kyber.max_worker_memory (%d kB, %zu kB in use): raise the setting, close other live queries, or read fewer rows", kyber_max_worker_memory, budget_used() / 1024), ERRCODE_CONFIGURATION_LIMIT_EXCEEDED);
 			*wrote = true;
 			list_free(txids);
@@ -6810,6 +6844,11 @@ finish_run(LiveQuery *q, RunTurn turn, LiveResult *result, ErrorData *error, Str
 		budget_charge(q);
 		if (grew && result->keys && budget_limit() > 0 && budget_used() > budget_limit())
 		{
+			if (wait_for_successor(q, &turn, txids))
+			{
+				list_free(txids);
+				return;
+			}
 			fail_query(q, psprintf("the live query would take kyber's worker past kyber.max_worker_memory (%d kB, %zu kB in use): raise the setting, close other live queries, or read fewer rows", kyber_max_worker_memory, budget_used() / 1024), ERRCODE_CONFIGURATION_LIMIT_EXCEEDED);
 			*wrote = true;
 			list_free(txids);
@@ -8219,8 +8258,8 @@ run_batch(void)
 				clear_dirty(q);
 			continue;
 		}
-		/* The cap: the rest stay dirty, in their places at the front of the queue. */
-		if (runs >= KYBER_BATCH_MAX_QUERIES)
+		/* The cap: the rest stay dirty, in their places at the front of the queue. A worker that is to end (wait_for_successor) leaves them to its successor. */
+		if (runs >= KYBER_BATCH_MAX_QUERIES || recycle_now)
 			break;
 		/* An expensive query, or one of no known cost after cheap ones, waits for the next batch: the results before it reach their clients at this commit, not after it. */
 		if (runs > 0 && (q->last_ms >= EXPENSIVE_RERUN_MS || (q->last_ms == 0 && ran_cheap)))
@@ -8256,18 +8295,11 @@ run_batch(void)
 			q->lock_deferred = true;
 			continue;
 		}
-		MemoryContextReset(run);
-		/*
-		 * A walk here can find the budget full of what no live query holds, which recycle_if_due looks for between batches: this query and the rest wait, still dirty, and the worker ends there, rather than refuse this one for memory its successor does not hold.
-		 */
-		if (budget_walk_if_due() && caches_fill_budget())
-		{
-			recycle_now = true;
-			break;
-		}
 		runs++;
 		ran = true;
+		MemoryContextReset(run);
 		MemoryContextSwitchTo(run);
+		budget_walk_if_due();
 		/* A role changed: a subscriber that may no longer have the query hears so before any other body, a delta's or a run's. */
 		if (q->recheck)
 		{
@@ -8872,7 +8904,9 @@ outside_bytes(Size *plans)
 /* outside_bytes() once the worker first ran a batch. */
 static Size outside_base = 0;
 
-/* Whether recycle_if_due would end the worker for the budget now, as of the last walk: full, more than half of it outside the live queries, grown by a quarter of it since the first batch, and no recycle in RECYCLE_EVERY_MS. */
+/*
+ * Whether what fills the budget is Postgres's caches, for a run it refuses: recycle_if_due's test, more than half of it outside the live queries and grown by a quarter of it since the first batch, with no recycle in RECYCLE_EVERY_MS. Its look between batches can come too late for the run: the budget fills within a batch, and after a look that found it not due, the next is a second later.
+ */
 static bool
 caches_fill_budget(void)
 {
@@ -8881,7 +8915,7 @@ caches_fill_budget(void)
 	Size		outside;
 	TimestampTz last;
 
-	if (limit == 0 || outside_base == 0 || budget_used() < limit)
+	if (limit == 0 || outside_base == 0)
 		return false;
 	SpinLockAcquire(&shared->mutex);
 	last = my_db->recycled_at;
@@ -8964,12 +8998,12 @@ recycle_if_due(void)
 	if (last != 0 && !TimestampDifferenceExceeds(last, now, RECYCLE_EVERY_MS))
 		return;
 	/* Postgres's caches: past half a full budget and a quarter of it grown, or with no budget, a gigabyte grown. */
-	/* As soon as the budget is full, before the requests it would refuse; once it was found not to be due, a look a second, unless a run's walk found it due. */
-	if ((limit > 0 ? budget_used() >= limit : rest >= RECYCLE_NO_LIMIT) && (asked || TimestampDifferenceExceeds(refused, now, 1000)))
+	/* As soon as the budget is full, before the requests it would refuse; once it was found not to be due, a look a second. A run refused for it has left its query to the successor (wait_for_successor), and the worker ends. */
+	if (asked || ((limit > 0 ? budget_used() >= limit : rest >= RECYCLE_NO_LIMIT) && TimestampDifferenceExceeds(refused, now, 1000)))
 	{
 		budget_walk();
 		outside = outside_bytes(&plans);
-		if (limit > 0 ? (budget_used() < limit || outside <= limit / 2 || outside < outside_base + limit / 4) : outside < outside_base + RECYCLE_NO_LIMIT)
+		if (!asked && (limit > 0 ? (budget_used() < limit || outside <= limit / 2 || outside < outside_base + limit / 4) : outside < outside_base + RECYCLE_NO_LIMIT))
 		{
 			outside = 0;
 			refused = now;
