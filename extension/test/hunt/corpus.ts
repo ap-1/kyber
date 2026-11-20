@@ -9,7 +9,15 @@
 //
 //   env -u NODE_COMPAT nub extension/test/hunt/corpus.ts --bin <bin> --port <port> --log <server log> \
 //     --source <postgresql-x.y source> --libdir <build>/src/test/regress --out <directory> \
-//     [--only <regex of file names>] [--jobs 4] [--contrib] [--untemp]
+//     [--only <regex of file names>] [--jobs 4] [--contrib] [--untemp] [--compare]
+//
+// With --compare, each live result is also checked against Postgres's: its first result, and the result after each
+// write, rebuilt from its bodies once the worker has passed every commit before a fresh run of the statement, as the
+// same role with the same settings on a connection of its own, against that run's rows as record_out writes them. The
+// writes are those above, then ones that stay: a column of one row changed, the row deleted, and put back. A step whose
+// fresh run gives other rows when run again is a statement whose result moves on its own; one whose rows differ only
+// in order is listed apart, since a statement without a total order may return them in any; every other difference is
+// a candidate, in `compared.json` with both results, and fails the run (`kyber_corpus.compared` has them all).
 //
 // With --untemp, a file's temporary tables become ordinary ones in a schema of the file's own, since a live query
 // cannot see a session's temporary table: more statements then reach the worker's plans and the decoder.
@@ -31,6 +39,7 @@ const { values: args } = parseArgs({
     jobs: { type: "string", default: "4" },
     contrib: { type: "boolean", default: false },
     untemp: { type: "boolean", default: false },
+    compare: { type: "boolean", default: false },
     "file-timeout": { type: "string", default: "1200" },
   },
 });
@@ -181,7 +190,7 @@ const quoted = (text: string): string => {
 };
 
 /** A file with a probe after each statement that reads. */
-export const rewrite = (name: string, text: string): { sql: string; probes: number } => {
+export const rewrite = (name: string, text: string, compare = false): { sql: string; probes: number } => {
   let sql = "";
   let probes = 0;
   for (const s of split(text)) {
@@ -192,7 +201,7 @@ export const rewrite = (name: string, text: string): { sql: string; probes: numb
     const q = readsOf(s.text);
     if (q === null) continue;
     probes++;
-    sql += `select kyber_corpus.probe(${quoted(q)}, ${quoted(name)}, ${probes});\n`;
+    sql += `select kyber_corpus.${compare ? "compare" : "probe"}(${quoted(q)}, ${quoted(name)}, ${probes});\n`;
   }
   return { sql, probes };
 };
@@ -211,7 +220,7 @@ const setup = async (): Promise<void> => {
 
 const run = (name: string, path: string, cwd: string, env: NodeJS.ProcessEnv): Promise<{ name: string; probes: number; exit: number | null; seconds: number }> =>
   new Promise((resolve) => {
-    let { sql, probes } = rewrite(name, readFileSync(path, "utf8"));
+    let { sql, probes } = rewrite(name, readFileSync(path, "utf8"), args.compare);
     if (args.untemp) {
       const schema = `kc_${name.replace(/\W/g, "_")}`;
       sql = `create schema if not exists ${schema};\nset search_path = public, ${schema};\n` + sql
@@ -321,6 +330,23 @@ if (args.contrib) {
 const final = scanServer(args.log!, logStart);
 const kinds = psql("select kind, count(*) from kyber_corpus.outcome group by 1 order by 2 desc");
 const reasons = psql("select count(*), left(detail, 110) from kyber_corpus.outcome where kind in ('refused', 'error', 'rerun-error', 'stuck', 'first-timeout', 'worker-lost', 'probe-error') group by 2 order by 1 desc limit 60");
+// A difference no second fresh run explains, or a live query that failed where a fresh run did not.
+const failing = "verdict in ('differs', 'live-error')";
+const compared = args.compare
+  ? [
+      `## Compared`,
+      "```",
+      psql(`select count(*) filter (where compared like '%first=%') || ' compared at the first result, ' || count(*) filter (where compared ~ '(rewrite|update|delete|insert)=') || ' after a write' from kyber_corpus.outcome`).trim(),
+      psql(`select m[1], m[2], count(*) from kyber_corpus.outcome o, regexp_matches(o.compared, '(\\w+)=([\\w-]+)', 'g') m group by 1, 2 order by 1, 2`).trim(),
+      "```",
+      `## Candidates`,
+      "```",
+      psql(`select count(*), file, n, step, verdict, left(detail, 80), left(regexp_replace(query, '\\s+', ' ', 'g'), 100) from kyber_corpus.compared where ${failing} group by 2, 3, 4, 5, 6, 7 order by 2, 3 limit 200`).trim(),
+      "```",
+    ]
+  : [];
+const candidates = args.compare ? Number(psql(`select count(*) from kyber_corpus.compared where ${failing}`).trim()) : 0;
+if (args.compare) writeFileSync(join(out, "compared.json"), psql(`select coalesce(json_agg(c order by id), '[]') from kyber_corpus.compared c where ${failing}`));
 const report = [
   `# Corpus: ${args.source}`,
   ``,
@@ -334,6 +360,7 @@ const report = [
   "```",
   reasons.trim(),
   "```",
+  ...compared,
   `## The server`,
   `- assertions: ${final.traps.length}`,
   `- abnormal exits: ${final.signals.length}`,
@@ -346,4 +373,4 @@ const report = [
 writeFileSync(join(out, "report.md"), report);
 writeFileSync(join(out, "files.json"), JSON.stringify(results, null, 1));
 console.log(report);
-process.exit(final.traps.length + final.signals.length + final.sanitizer.length > 0 ? 1 : 0);
+process.exit(final.traps.length + final.signals.length + final.sanitizer.length + candidates > 0 ? 1 : 0);

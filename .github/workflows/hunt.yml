@@ -9,7 +9,7 @@ on:
         default: all
       parts:
         description: "hunt.sh's parts, as a regular expression over their names"
-        default: "canaries|regress|driver|corpus|hostile|delta|fuzz|standby"
+        default: "canaries|regress|driver|corpus|hostile|delta|fuzz|history|standby"
       fuzz_seeds:
         description: "Seeds of each fuzzer"
         default: "8"
