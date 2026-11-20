@@ -2260,6 +2260,45 @@ kyber_empty_caches_in_replay(void)
 	emptying_caches = false;
 }
 
+/*
+ * The commits the plugin found to change a type (decoder.c, changes_a_type), each until a batch's snapshot shows it. Such a commit reaches every query, and the run that answers for it must find none of the worker's caches older than the commit: the type's shape in the type cache, a function's compiled body, a plan kept in a function. Nothing locks a type against its DDL as a relation is locked, so the commit's own messages are no guarantee: decoding executes them when it replays the commit, which can be before the commit is visible, and a run in between fills the caches again from the catalog as it was. The messages come again from the queue only once the commit's backend sends them, a moment after the commit is visible, and a run can start in that moment. So the first batch whose snapshot shows the commit empties the caches itself, and whatever fills them afterwards reads a catalog that has the commit.
+ */
+static List *type_changes = NIL;
+
+void
+kyber_types_changed(TransactionId xid)
+{
+	MemoryContext old;
+
+	/* A session decoding by hand runs nothing. */
+	if (my_db == NULL)
+		return;
+	old = MemoryContextSwitchTo(worker_cxt);
+	type_changes = lappend_int(type_changes, (int) xid);
+	MemoryContextSwitchTo(old);
+}
+
+/* With the batch's snapshot taken, before anything runs under it. */
+static void
+empty_caches_for_types(Snapshot snap)
+{
+	List	   *unseen = NIL;
+	ListCell   *lc;
+	MemoryContext old;
+
+	if (type_changes == NIL)
+		return;
+	old = MemoryContextSwitchTo(worker_cxt);
+	foreach(lc, type_changes)
+		if (XidInMVCCSnapshot((TransactionId) lfirst_int(lc), snap))
+			unseen = lappend_int(unseen, lfirst_int(lc));
+	MemoryContextSwitchTo(old);
+	if (list_length(unseen) < list_length(type_changes))
+		kyber_empty_caches_in_replay();
+	list_free(type_changes);
+	type_changes = unseen;
+}
+
 static void
 count_invalidations(void)
 {
@@ -4074,6 +4113,7 @@ batch_begin(MemoryContext batch)
 	SPI_connect();
 	batch_snapshot = GetTransactionSnapshot();
 	PushActiveSnapshot(batch_snapshot);
+	empty_caches_for_types(batch_snapshot);
 	batch_invalidations = invalidations;
 	MemoryContextSwitchTo(batch);
 }

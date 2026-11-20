@@ -91,6 +91,67 @@ describe("the worker's slot", { skip: skipped }, () => {
       await live.close();
     });
 
+    test("a type it changes reaches the query whose function holds the type, when it commits", async () => {
+      await sql.query("create type streamed_pair as (a int, b int)");
+      await sql.query("create function streamed_pair_text(i int) returns text language plpgsql stable as $$ declare p streamed_pair; begin p.a := i; p.b := 0; return p::text; end $$");
+      await sql.query("create table held (id int primary key)");
+      await sql.query("insert into held values (1)");
+      // Nothing the transaction writes is in this query's read set, and no plan of it shows the type.
+      const live = await sql.watch<{ v: string }>("select streamed_pair_text(id) as v from held order by id", []);
+      await live.sync();
+      assert.deepEqual(live.data, [{ v: "(1,0)" }]);
+      const before = await streams();
+      const open = new Postgres(at(name), { max: 1 });
+      try {
+        await open.transaction(async (tx) => {
+          await tx.query("update t set v = v + 1 where id >= 1001");
+          for (let i = 0; i < 200 && (await streams()) === before; i++) await sleep(50);
+          assert.ok((await streams()) > before, "the worker streamed the transaction");
+          // In a block of its own, after the rows already streamed, and with rows after it.
+          await tx.query("alter type streamed_pair add attribute z int");
+          await tx.query("update t set v = v + 1 where id >= 1001");
+        });
+      } finally {
+        await open.end();
+      }
+      await live.sync();
+      assert.deepEqual(live.data, [{ v: "(1,0,)" }]);
+      await live.close();
+    });
+
+    test("a type it makes and then changes reaches no query: the type was in no result", async () => {
+      await sql.query("create table apart (id int primary key)");
+      await sql.query("insert into apart values (1)");
+      const live = await sql.watch<{ id: number }>("select id from apart order by id", []);
+      await live.sync();
+      const before = await streams();
+      const ran = await reruns();
+      const open = new Postgres(at(name), { max: 1 });
+      try {
+        await open.transaction(async (tx) => {
+          await tx.query("update t set v = v + 1 where id >= 1001");
+          for (let i = 0; i < 200 && (await streams()) === before; i++) await sleep(50);
+          assert.ok((await streams()) > before, "the worker streamed the transaction");
+          // Each made in one block and changed in a later one, whose snapshot shows it as it shows a type that was there before.
+          await tx.query("create type streamed_own as (a int)");
+          await tx.query("create domain streamed_own_d as int");
+          await tx.query("update t set v = v + 1 where id >= 1001");
+          await tx.query("alter type streamed_own add attribute b int");
+          await tx.query("alter domain streamed_own_d add check (value > 0)");
+          await tx.query("update t set v = v + 1 where id >= 1001");
+          await tx.query("drop type streamed_own");
+          await tx.query("drop domain streamed_own_d");
+          await tx.query("update t set v = v + 1 where id >= 1001");
+        });
+      } finally {
+        await open.end();
+      }
+      await live.sync();
+      await sleep(300);
+      assert.equal(await reruns(), ran, "no query ran again");
+      await live.close();
+    });
+
     test("a transaction that rolled back before its changes are read costs a catalog read nothing later", async () => {
       await sql.query("create type mood as enum ('sad', 'ok', 'happy')");
       await sql.query("create table m (id int primary key, mood mood not null, pad text)");
