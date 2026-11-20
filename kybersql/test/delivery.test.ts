@@ -239,6 +239,9 @@ describe("delivery in shared memory", { skip }, () => {
     // Five times shared memory's size, were each given its own copy.
     const channels = Array.from({ length: 40 }, (_, i) => String(7700001000 + i));
     const query = `select repeat('y', ${8 * 1024 * 1024}) as body, id from things where id = 9`;
+    // Each channel has its place in the table before the count is taken. A server that has named 4,096 channels since it started has no free place, so a new channel takes another's, which counts as an eviction as one for memory does.
+    const { epoch } = await server();
+    for (const c of channels) await next(c, "0", 0, epoch);
     const before = await server();
     // One transaction, whose requests reach the worker together at its commit: a subscription that arrives once the query has run causes a run of its own, for a first result as new as it is.
     const made = await sql.transaction(async (tx) => {
