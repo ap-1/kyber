@@ -170,7 +170,7 @@ await db.transaction(async (tx) => {});                              // always t
 
 Before each replica read, the client asks the primary for its WAL insert position. Reads that start while an ask is on its way share the next one. On Postgres 19 the replica waits up to 50 ms to replay that position (`WAIT FOR LSN`), in the same round trip as the statement and on a connection reserved for it. Before 19 the replica polls its own replay position every millisecond for up to 50 ms instead, in the same round trip.
 
-The checks call these functions, which Postgres grants to `PUBLIC`. Where the role may not run one, its reads run on the primary and a warning names the function.
+The checks call these functions, which Postgres grants to `PUBLIC`. Where the role may not run one, or the host does not support it, its reads run on the primary and a warning names the function.
 
 ```sql
 -- on the primary
@@ -202,7 +202,7 @@ In each of those cases the replica keeps getting reads. In these it is skipped f
 - it is out of recovery;
 - it is shutting down or starting;
 - it cannot be reached, or its checks have not answered within a second;
-- its role may not run one of the checks.
+- its role may not run one of the checks, or the host does not support it.
 
 A replica that is not proven a standby of the primary is never read on, and a warning names it: a standby of another cluster, or a server whose system identifier the role may not read, on the primary or the replica. Any other error is the statement's own, and is returned as it is.
 
