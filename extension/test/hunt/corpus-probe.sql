@@ -154,6 +154,19 @@ begin
           exit waiting;
         elsif row_.body::json->'warning' is null then
           live_ := kyber_corpus.apply(live_, row_.body::json);
+          -- The worker numbers the bodies it queues for a subscription and says how many rows each leaves, as the
+          -- driver checks: a body this probe missed shows as a gap, and one the worker never queued as a count the
+          -- rows rebuilt do not reach.
+          if row_.body::json->>'n' is not null and (row_.body::json->>'n')::bigint <> coalesce(nullif(current_setting('kyber_corpus.n', true), '')::bigint, 0) + 1 then
+            verdict := 'gap';
+            detail := format('body %s after body %s', row_.body::json->>'n', current_setting('kyber_corpus.n', true));
+            exit waiting;
+          elsif row_.body::json->>'digest' is not null and split_part(row_.body::json->>'digest', ':', 1)::int <> coalesce(array_length(live_, 1), 0) then
+            verdict := 'digest';
+            detail := format('body %s leaves %s rows rebuilt, %s at the worker', row_.body::json->>'n', coalesce(array_length(live_, 1), 0), split_part(row_.body::json->>'digest', ':', 1));
+            exit waiting;
+          end if;
+          perform set_config('kyber_corpus.n', row_.body::json->>'n', false);
         end if;
       end if;
     end loop;
@@ -304,6 +317,7 @@ begin
       if row_.sub <> sub_id or (row_.body::json)->'warning' is not null then continue; end if;
       deliveries := deliveries + 1;
       first_body := row_.body;
+      perform pg_catalog.set_config('kyber_corpus.n', coalesce((row_.body::json)->>'n', ''), false);
       if pg_catalog.left(row_.body, 9) = '{"error":' then
         detail := (row_.body::json)->>'error';
         kind := case when (row_.body::json)->>'code' = '0A000' or detail like 'A live query cannot%' or detail like 'The query %' then 'refused' else 'error' end;
@@ -323,7 +337,7 @@ begin
   if compare and kind = 'ok' then
     select * into after, live, verdict_, detail_ from kyber_corpus.check_step(ch, sub_id, ep, after, kyber_corpus.apply('{}', first_body::json), q, as_role, settings, 'first', mark, file, n, session);
     verdicts := verdicts || ('first=' || verdict_);
-    if verdict_ in ('stuck', 'worker-lost', 'channel-lost', 'cancelled', 'live-error', 'both-error') then
+    if verdict_ in ('stuck', 'worker-lost', 'channel-lost', 'cancelled', 'gap', 'digest', 'live-error', 'both-error') then
       kind := case when verdict_ in ('live-error', 'both-error') then 'rerun-error' else verdict_ end;
       detail := detail_;
     end if;
@@ -349,7 +363,7 @@ begin
     if wrote > 0 and compare then
       select * into after, live, verdict_, detail_ from kyber_corpus.check_step(ch, sub_id, ep, after, live, q, as_role, settings, 'rewrite', mark, file, n, null);
       verdicts := verdicts || ('rewrite=' || verdict_);
-      if verdict_ in ('stuck', 'worker-lost', 'channel-lost', 'cancelled', 'live-error', 'both-error') then
+      if verdict_ in ('stuck', 'worker-lost', 'channel-lost', 'cancelled', 'gap', 'digest', 'live-error', 'both-error') then
         kind := case when verdict_ in ('live-error', 'both-error') then 'rerun-error' else verdict_ end;
         detail := detail_;
       end if;
@@ -413,7 +427,7 @@ begin
         begin
           select * into after, live, verdict_, detail_ from kyber_corpus.check_step(ch, sub_id, ep, after, live, q, as_role, settings, 'update', mark, file, n, null);
           verdicts := verdicts || ('update=' || verdict_);
-          if verdict_ in ('stuck', 'worker-lost', 'channel-lost', 'cancelled', 'live-error', 'both-error') then
+          if verdict_ in ('stuck', 'worker-lost', 'channel-lost', 'cancelled', 'gap', 'digest', 'live-error', 'both-error') then
             kind := case when verdict_ in ('live-error', 'both-error') then 'rerun-error' else verdict_ end;
             detail := detail_;
           end if;
@@ -431,7 +445,7 @@ begin
         begin
           select * into after, live, verdict_, detail_ from kyber_corpus.check_step(ch, sub_id, ep, after, live, q, as_role, settings, 'delete', mark, file, n, null);
           verdicts := verdicts || ('delete=' || verdict_);
-          if verdict_ in ('stuck', 'worker-lost', 'channel-lost', 'cancelled', 'live-error', 'both-error') then
+          if verdict_ in ('stuck', 'worker-lost', 'channel-lost', 'cancelled', 'gap', 'digest', 'live-error', 'both-error') then
             kind := case when verdict_ in ('live-error', 'both-error') then 'rerun-error' else verdict_ end;
             detail := detail_;
           end if;
@@ -449,7 +463,7 @@ begin
       exit when kind <> 'ok';
       select * into after, live, verdict_, detail_ from kyber_corpus.check_step(ch, sub_id, ep, after, live, q, as_role, settings, 'insert', mark, file, n, null);
       verdicts := verdicts || ('insert=' || verdict_);
-      if verdict_ in ('stuck', 'worker-lost', 'channel-lost', 'cancelled', 'live-error', 'both-error') then
+      if verdict_ in ('stuck', 'worker-lost', 'channel-lost', 'cancelled', 'gap', 'digest', 'live-error', 'both-error') then
         kind := case when verdict_ in ('live-error', 'both-error') then 'rerun-error' else verdict_ end;
         detail := detail_;
       end if;
