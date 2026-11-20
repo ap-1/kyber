@@ -653,10 +653,11 @@ describe("one rerun per shared query", { skip }, () => {
     const lives = await Promise.all([room(1), room(1), room(1), room(2)]);
     const readers = lives.map((l) => new Reader(l));
     for (const r of readers) await r.next();
+    // The worker publishes its counts at the end of a pass, after it has delivered that pass's first results: a sync is answered by a later one.
+    await lives[0]!.sync();
     let state = await server();
     assert.equal(state.subscriptions, 4);
     assert.equal(state.queries, 2);
-    await lives[0]!.sync();
     const before = await server();
     await sql.query("insert into messages values (3, 1, 'hi all')");
     for (const r of readers.slice(0, 3)) assert.deepEqual((await r.next()).events.map((e) => [e.kind, (e as { row: { id: number } }).row.id]), [["added", 3]]);

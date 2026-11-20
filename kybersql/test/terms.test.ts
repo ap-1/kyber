@@ -220,6 +220,8 @@ describe("a read set's terms in the worker's session", { skip }, () => {
     const live = await sql.as({ settings: { enable_seqscan: "off" } }).watch<{ id: number }>(text, [path]);
     try {
       assert.deepEqual(live.data, []);
+      // The worker publishes its counts at the end of a pass, after it has delivered the first result: a sync is answered by a later one.
+      await live.sync();
       assert.deepEqual((await server()).coarse_queries.filter((q) => q.statement === text), [], "it reads its index by a term");
       const before = (await server()).reruns;
       // A row of a few bytes: the term is asked, says it is no match, and nothing runs.
