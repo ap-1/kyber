@@ -14,6 +14,8 @@
 // Delta-path statements (keyed lists, many times over with other parameters, so that they run as families) take
 // changes on the path with `kyber.delta_check_seconds`, `kyber.delta_probation` and `kyber.delta_scrub_share` at 0,
 // so that nothing repairs what the path builds; `--repairs` leaves them as they are. It says how many changes took it.
+// Now and then a live query is closed and watched again while the writers write, so that a first registration meets
+// commits in flight, and in `held` mode commits the worker decoded that no snapshot shows yet.
 //
 //   env -u NODE_COMPAT nub extension/test/hunt/history.ts --url <url of a throwaway server's database> --oracle serial|invariants \
 //     --mode plain|streaming|chaos|prepared|held|overflow|crash [--seed 1] [--seeds 1] [--rounds 4] [--steps 16] [--writers 4] \
@@ -162,7 +164,7 @@ class Tally {
 }
 
 let totalFailures = 0;
-const totals = { seeds: 0, commits: 0, rollbacks: 0, states: 0, compared: 0, deltas: 0, families: 0, reruns: 0, kills: 0, cancels: 0, crashes: 0, prepared: 0, held: 0, overflowed: 0, lateSync: 0, ended: 0, unnamed: 0, spared: 0, undone: 0 };
+const totals = { seeds: 0, commits: 0, rollbacks: 0, states: 0, compared: 0, deltas: 0, families: 0, reruns: 0, kills: 0, cancels: 0, crashes: 0, prepared: 0, held: 0, overflowed: 0, lateSync: 0, ended: 0, unnamed: 0, spared: 0, undone: 0, rewatched: 0 };
 
 // Before Postgres 17, ALTER SYSTEM takes a custom setting only in a session that has loaded its library, which without the
 // preload none has: these run on one connection that loads kyber first. A cleanup goes on past a statement that fails.
@@ -199,7 +201,7 @@ const runSeed = async (seed: number): Promise<number> => {
   const pg = postgresjs(url, { max: Number(args.writers) + 8, onnotice: () => {}, idle_timeout: 5, connect_timeout: 30 });
   const failures: unknown[] = [];
   const log: { n: number; k?: number; txid?: string; outcome: string; statements: string[] }[] = [];
-  const stats = { commits: 0, rollbacks: 0, states: 0, compared: 0, kills: 0, cancels: 0, crashes: 0, prepared: 0, held: 0, overflowed: 0, lateSync: 0, ended: 0, unnamed: 0, spared: 0, undone: 0, errors: 0 };
+  const stats = { commits: 0, rollbacks: 0, states: 0, compared: 0, kills: 0, cancels: 0, crashes: 0, prepared: 0, held: 0, overflowed: 0, lateSync: 0, ended: 0, unnamed: 0, spared: 0, undone: 0, errors: 0, rewatched: 0 };
   const tally = new Tally();
   const logStart = args.log ? statSync(args.log).size : 0;
   const startedAt = Date.now();
@@ -485,6 +487,41 @@ const runSeed = async (seed: number): Promise<number> => {
     }
   };
 
+  /**
+   * A live query closed and watched again where it stands: once the worker has let the old one go, a first registration.
+   * Its first run's snapshot may not show a commit the worker has decoded (one a synchronous standby holds back, in
+   * `held` mode), which the worker reports to the new read set rather than handing over its rows; a later commit's rows
+   * that it does hand over must not stand for that one. The first result waits for that commit to show, so the serial
+   * writer goes on meanwhile, and the new subscription takes the old one's place where the history has every state
+   * (adopt).
+   */
+  type Rewatched = { t: Tracked; live: LiveQuery<Row[]>; reader: Reader<Row[]>; from: number };
+  const rewatching = new Set<Tracked>();
+  const rewatch = async (t: Tracked | undefined): Promise<Rewatched | undefined> => {
+    if (!t || rewatching.has(t) || ended(t)) return;
+    rewatching.add(t);
+    look(t);
+    await t.live.close().catch(() => {});
+    const from = k;
+    try {
+      const live = await t.scope.watch(t.text, t.params ?? []);
+      return { t, live, reader: new Reader(live), from };
+    } catch (e) {
+      // Closed and not watched again, it delivers nothing more, and is left out from here on.
+      t.ended = (e as Error).message;
+      rewatching.delete(t);
+      if (!["chaos", "crash"].includes(mode) || !(lost(e as Error) || cancelled(e as Error))) fail("watching again threw", t, t.ended);
+    }
+  };
+  /** Each state the new subscription delivered, its first result among them, is checked from the history's state at its watch on. */
+  const adopt = (w: Rewatched | undefined) => {
+    if (!w) return;
+    rewatching.delete(w.t);
+    stats.rewatched++;
+    Object.assign(w.t, { live: w.live, reader: w.reader, state: w.live.initialData as Row[], pos: w.from, named: new Set<string>() });
+    look(w.t);
+  };
+
   // Transactions held open across others, whose locks the others keep away from: by id, for those written alone, and by SKIP LOCKED for the rest.
   const pendingIds = new Set<string>();
   let n = 0;
@@ -618,6 +655,8 @@ const runSeed = async (seed: number): Promise<number> => {
       }
     };
 
+    // Watches begun and not yet given their first result, which a held commit holds back.
+    const watching: Promise<Rewatched | undefined>[] = [];
     for (let round = 0; round < Number(args.rounds); round++) {
       for (let step = 0; step < Number(args.steps); step++) {
         const kind = ["prepared", "held", "overflow"].includes(mode) && pending.length < 4 && r.chance(0.3) ? (mode as "prepared" | "held" | "overflow") : "plain";
@@ -627,8 +666,10 @@ const runSeed = async (seed: number): Promise<number> => {
           // One that lands while the server is still recovering from the last finds no worker to kill.
           setTimeout(() => void crash().catch(() => {}), at);
         }
+        if (r.chance(0.08)) watching.push(rewatch(r.pick(lives)));
         await transaction(kind);
         if (pending.length && r.chance(0.3)) await resolve(r.pick(pending));
+        if (!pending.length) for (const w of await Promise.all(watching.splice(0))) adopt(w);
         if (mode === "chaos" && r.chance(0.15)) {
           if (r.chance(0.5)) await terminate();
           else for (let i = 0; i < 3; i++) {
@@ -662,6 +703,7 @@ const runSeed = async (seed: number): Promise<number> => {
         }
       }
       while (pending.length) await resolve(r.pick(pending));
+      for (const w of await Promise.all(watching.splice(0))) adopt(w);
       await settle(`round ${round}`, true);
       await tally.read(admin);
       console.log(`seed ${seed} round ${round}: ${JSON.stringify(stats)} failures ${failures.length}`);
@@ -775,6 +817,7 @@ const runSeed = async (seed: number): Promise<number> => {
           await sleep(10 + rr.int(60));
           if (mode === "prepared" && preparedGids.length && rr.chance(0.5)) await resolvePrepared(rr);
           if (mode === "held" && rr.chance(0.5)) await releaseHeld(rr, false);
+          if (rr.chance(0.1)) adopt(await rewatch(rr.pick(lives)));
           if (mode === "chaos" && rr.chance(0.08)) await (rr.chance(0.4) ? terminate() : cancel());
           if (mode === "crash" && rr.chance(0.04)) {
             await crash();
