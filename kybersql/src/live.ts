@@ -119,6 +119,12 @@ export interface LiveBatch<T, L extends boolean = ListOf<T>> {
   resynced: boolean;
 }
 
+/**
+ * `live`: the result follows every commit. `connecting`: no result yet, or the one held is not known
+ * to be current, and the next whole result is on its way: the worker was replaced or restarted, this
+ * client lost its connection to the server or its lease, or a result is being made again. `closed`:
+ * ended by `close()`. `error`: ended by an error.
+ */
 export type LiveStatus = "connecting" | "live" | "closed" | "error";
 
 /** What a live query's first result waits for: the database's worker making its slot. */
@@ -252,6 +258,7 @@ interface Consumer {
  * as do `await using` and the options' `signal`.
  */
 export interface LiveQuery<T, L extends boolean = ListOf<T>> extends AsyncIterable<LiveEvent<T, L>>, AsyncDisposable {
+  /** `live` only while `data` follows every commit: `connecting` again from the moment this client learns it may not, until the result made again arrives. */
   readonly status: LiveStatus;
   /** The first result, frozen: never mutated, whatever changes after it. */
   readonly initialData: Readonly<T>;
@@ -326,7 +333,8 @@ class LiveHandle<T> implements LiveQuery<T> {
 
   get status(): LiveStatus {
     if (this.#closed) return "closed";
-    return this.#sub.status;
+    const status = this.#sub.status;
+    return status === "live" && !this.#manager.current(this.#sub) ? "connecting" : status;
   }
 
   get initialData(): Readonly<T> {
@@ -712,6 +720,16 @@ export class LiveManager {
     }
   }
 
+  /**
+   * Whether a subscription's result is known to follow every commit: not while it is being made again
+   * (its worker replaced, this client's lease lost, a result repaired), nor while the listener cannot
+   * reach the server. The worker that ends takes every result's upkeep with it, and the next cannot
+   * start while a transaction older than its slot runs anywhere in the server, however long that is.
+   */
+  current(sub: Subscription<any>): boolean {
+    return !sub.resync && this.#server?.reading !== false;
+  }
+
   /** Resolves once a subscription's result reflects one transaction, after it commits. */
   async awaitTxId(sub: Subscription<any>, txid: string, timeout: number): Promise<void> {
     const deadline = Date.now() + timeout;
@@ -936,6 +954,8 @@ class Server {
   #heard = false;
   /** The lost lease this client last heard of. */
   #told = 0;
+  /** Whether the listener's last read reached the server: until one does again, nothing says a result is current. */
+  reading = true;
 
   constructor(
     link: Link,
@@ -1076,12 +1096,14 @@ class Server {
     try {
       // The worker runs under a session's settings: this client's, and its zone, as the server reports it, so that their text is what a query here returns; an identity's, from db.as(), over them.
       const settings = Object.entries({ TimeZone: this.#link.sql.parameters.TimeZone ?? "UTC", ...this.#link.session?.(), ...sub.options.as?.settings }).flat();
-      const r = await execute(this.#link.sql, "select id::text, epoch::text from kyber.subscribe($1, $2, $3::text[], $4::text[], $5::regrole)", [
+      // The role by its exact name, as set_config('role', …) takes it for a query: left to regrole's own reading, Admin is the role admin, 16384 the role of that number and "-" no role at all. And `none` is no role, the client's own, as SET ROLE reads it.
+      const role = sub.options.as?.role;
+      const r = await execute(this.#link.sql, "select id::text, epoch::text from kyber.subscribe($1, $2, $3::text[], $4::text[], quote_ident($5)::regrole)", [
         this.channel,
         sub.statement.text,
         encode([...sub.statement.params]),
         encode(settings),
-        sub.options.as?.role ?? null,
+        role === undefined || role === "none" ? null : role,
       ]);
       const [id, epoch] = r.rows[0] as [string, string];
       // Made with a worker that another has since replaced: made again with the new one.
@@ -1176,7 +1198,9 @@ class Server {
         if (this.#stopped) break;
         // A client of one connection, which postgres.js opens again after one is lost.
         const conn = (this.#conn ??= this.#link.open({ application_name: "kybersql live" }));
-        const r = await execute(conn, "select seq::text, sub::text, body from kyber.next($1, $2, $3, $4)", [this.channel, this.#after, "5000", this.#epoch]);
+        // The first read after one that failed is a short one: its answer, even an empty one, is what says the server is reached again.
+        const r = await execute(conn, "select seq::text, sub::text, body from kyber.next($1, $2, $3, $4)", [this.channel, this.#after, this.reading ? "5000" : "250", this.#epoch]);
+        this.reading = true;
         await this.#apply(r.rows as [string, string, string][], conn);
       } catch (e) {
         if (this.#stopped) break;
@@ -1184,6 +1208,8 @@ class Server {
           this.#cannotRead(await lockedOut(e, (t) => execute(this.#link.sql, t, [], true)));
           break;
         }
+        // A connection lost or a server restarting, not a read cancelled and asked again at once.
+        if (transient(e)) this.reading = false;
         await new Promise((resolve) => setTimeout(resolve, 200));
       }
     }

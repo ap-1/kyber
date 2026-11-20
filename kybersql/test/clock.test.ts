@@ -71,6 +71,20 @@ const refused: [string, string[], string, RegExp, string[]?][] = [
   ["a literal in a SQL function that inlines", [sql_("fsl", "select 'now'::timestamptz")], "select fsl() t from z", /fsl\(\).*literal 'now'/],
   ["a literal in a SQL function a SQL function calls", [sql_("fsl2", "select 'today'::date", "date"), sql_("fsl1", "select fsl2()", "date")], "select fsl1() t from z", /fsl2\(\).*literal 'today'/],
   ["a literal in a set-returning SQL function", ["create or replace function fsrf() returns setof timestamptz language sql stable as $f$ select 'now'::timestamptz $f$"], "select * from fsrf()", /literal 'now'/],
+  // The word where no literal shows it: the cast stays in the plan, and reads its text as the time of each run.
+  ["a function's result the planner folds to the word", [], "select upper('now')::timestamptz t from z", /text 'NOW'/],
+  ["a name cast at each run", [], "select 'now'::name::timestamptz t from z", /text 'now'/],
+  ["a JSON field of a constant", [], `select ('{"d":"now"}'::jsonb->>'d')::timestamptz t from z`, /text 'now'/],
+  ["the word put together by an operator", [], "select ('n' || 'ow')::timestamptz t from z", /text 'now'/],
+  ["what a subquery returns", [], "select (select 'now')::timestamptz t from z", /subquery returns.*text 'now'/],
+  ["an array of texts cast at each run", [], "select '{today}'::text[]::date[] t from z", /text '\{today\}'/],
+  ["one arm of a CASE", [], "select (case when id = 1 then 'tomorrow' else '2020-01-01' end)::date t from z", /text 'tomorrow'/],
+  ["a COALESCE's fallback", [], "select coalesce(nullif(label, 'x'), 'yesterday')::date t from z", /text 'yesterday'/],
+  ["a stable function given only constants", [], "select format('%s', 'now')::timestamptz t from z", /text 'now'/],
+  ["an enum's label", ["create type whens as enum ('now', 'later')"], "select 'now'::whens::text::timestamptz t from z", /text 'now'/],
+  // The transaction counter, which every transaction moves and no commit says of the row.
+  ["age() of a row's xmin", [], "select id, age(xmin) a from z", /age\(\)/],
+  ["mxid_age() of a row's xmax", [], "select id, mxid_age(xmax) a from z", /mxid_age\(\)/],
 ];
 
 /** What must go on: the same shapes with no clock in them. */
@@ -87,6 +101,9 @@ const kept: [string, string[], string, string][] = [
   ["a word in a SQL function's text that is no date", [sql_("flabel", "select 'now open'", "text")], "select flabel() t, n from z where id = 1", "update z set n = n + 1 where id = 1"],
   ["a view that stored 'now' as it was made, whose value does not move", ["create or replace view vfix as select id, n, 'now'::timestamptz t from z where id = 1"], "select n, t from vfix", "update z set n = n + 1 where id = 1"],
   ["a BEGIN ATOMIC body, parsed as it was made", ["create or replace function fatomic() returns timestamptz language sql stable begin atomic select 'now'::timestamptz; end"], "select fatomic() t, n from z where id = 1", "update z set n = n + 1 where id = 1"],
+  ["a text that is a date, cast at each run", [], "select '2020-01-01'::text::timestamptz t, n from z where id = 1", "update z set n = n + 1 where id = 1"],
+  ["a row's field named for a day, cast at each run", ["alter table z add column if not exists doc jsonb not null default '{\"today\": \"2020-01-01\"}'"], "select (doc->>'today')::date t, n from z where id = 1", "update z set n = n + 1 where id = 1"],
+  ["a subquery's date cast at each run, with no word in the statement", [], "select (select '2020-01-01')::timestamptz t, n from z where id = 1 and label <> 'now open'", "update z set n = n + 1 where id = 1"],
 ];
 
 describe("the clock where the executor does not look", { skip }, () => {
@@ -146,6 +163,24 @@ describe("the clock where the executor does not look", { skip }, () => {
     const word = await sql.watch("select id from z where label = $1 order by id", ["now"]);
     assert.deepEqual(word.data, await sql.query("select id from z where label = $1 order by id", ["now"]));
     await word.close();
+  });
+
+  test("a text parameter the statement casts to a time at each run is refused when it is a date's word, under a custom plan and a generic one", async () => {
+    const text = "select id from z where ts < $1::text::timestamptz order by id";
+    // A custom plan folds the parameter to a constant, which the plan walk reads; a generic one keeps it, and its value is read as the run starts.
+    await assert.rejects(sql.watch(text, ["now"]), (e) => e instanceof LiveError && /text 'now'/.test(e.message));
+    const generic = sql.as({ settings: { plan_cache_mode: "force_generic_plan" } });
+    for (const value of ["now", "Today", "tomorrow 12:00"]) await assert.rejects(generic.watch(text, [value]), (e) => e instanceof LiveError && /parameter \$1/.test(e.message), value);
+    await assert.rejects(generic.watch("select id from z where ts < upper($1)::timestamptz order by id", ["now"]), (e) => e instanceof LiveError && /parameter \$1/.test(e.message));
+    for (const on of [sql, generic]) {
+      const date = await on.watch<{ id: number }>(text, ["2030-01-01"]);
+      assert.equal(date.data.length, 2);
+      await sql.query("update z set ts = '2040-01-01' where id = 2");
+      await date.sync();
+      assert.deepEqual(date.data, [{ id: 1 }]);
+      await sql.query("update z set ts = '2020-01-01' where id = 2");
+      await date.close();
+    }
   });
 
   test("the clock in a branch a write leads to ends the query when it runs", async () => {

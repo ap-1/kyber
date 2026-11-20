@@ -178,6 +178,7 @@ typedef struct PlanVerdict
 	int			len;
 	char	   *refusal;		/* NULL when it reads nothing that changes with no write */
 	bool		cannot_share;	/* see kyber_plan_shares_a_run */
+	Bitmapset  *cast_params;	/* the parameters a cast reads as a date or a time at each run: see cast_reads */
 } PlanVerdict;
 
 static HTAB *plan_verdicts = NULL;
@@ -501,6 +502,12 @@ record_range(CapRel *rel, KeySource *src, Relation heap)
 				coarsen(rel);
 				return;
 			}
+			/* A stable operator may read a setting, and the decoder calls it under the worker's, not this run's: a timestamptz against a date reads TimeZone. The term is left out, as the decoder would count it a match, and the range covers more rows. */
+			if (func_volatile(t->fn) != PROVOLATILE_IMMUTABLE)
+			{
+				memset(t, 0, sizeof(Term));
+				continue;
+			}
 			t->value = binary_hex(send, k->sk_argument);
 		}
 		n++;
@@ -814,6 +821,9 @@ load_clock_oids(void)
 		}
 		ReleaseSysCacheList(list);
 	}
+	/* How far the transaction counter has gone since, which every transaction moves and no commit says of the row: `age(xmin)` grows with no write to it. By number, since age() is also a timestamp's. */
+	clock_oids = lappend_oid(lappend_oid(clock_oids, F_AGE_XID), F_MXID_AGE);
+	moving_oids = lappend_oid(lappend_oid(moving_oids, F_AGE_XID), F_MXID_AGE);
 	MemoryContextSwitchTo(old);
 	clock_oids_ready = true;
 }
@@ -861,7 +871,205 @@ typedef struct PlanCalls
 	bool		function_scan;
 	bool		custom;
 	NodeTag		unknown;		/* a plan node this walk does not know: T_Invalid for none */
+	/* What a cast to a date or a time reads as the plan runs: see cast_reads. */
+	char	   *cast_text;		/* a constant with a date's word in it */
+	Bitmapset  *cast_params;	/* the statement's parameters, whose values each run brings */
+	bool		cast_subquery;	/* what a subquery returns */
+	char	   *date_word;		/* a string constant, anywhere in the plan, that is only a date's word */
 } PlanCalls;
+
+static bool has_clock_word(const char *s);
+static bool is_date_word(const char *value);
+static bool holds_dates(Oid type);
+
+/* A value as its type's output writes it, which is what a cast from it to another type's input reads. */
+static char *
+output_text(Oid type, Datum value)
+{
+	Oid			out;
+	bool		varlena;
+
+	getTypeOutputInfo(type, &out, &varlena);
+	return OidOutputFunctionCall(out, value);
+}
+
+/* A short string constant that is only a date's word, wherever the plan holds it. */
+static void
+note_date_word(Const *k, PlanCalls *c)
+{
+	char	   *value;
+
+	if (c->date_word != NULL || k->constisnull)
+		return;
+	if (k->consttype == NAMEOID)
+		value = pstrdup(NameStr(*DatumGetName(k->constvalue)));
+	else if (k->consttype == TEXTOID || k->consttype == VARCHAROID || k->consttype == BPCHAROID)
+	{
+		struct varlena *v = (struct varlena *) DatumGetPointer(k->constvalue);
+
+		/* The four words and a time fit; a compressed or external value holds more than that. */
+		if ((VARATT_IS_EXTENDED(v) && !VARATT_IS_SHORT(v)) || VARSIZE_ANY_EXHDR(v) > 32)
+			return;
+		value = text_to_cstring((text *) v);
+	}
+	else
+		return;
+	if (is_date_word(value))
+		c->date_word = value;
+	else
+		pfree(value);
+}
+
+typedef struct CastInputs
+{
+	bool		row;			/* a column */
+	bool		subquery;		/* what a subquery returns, or an outer row hands down */
+	List	   *consts;
+	Bitmapset  *params;
+} CastInputs;
+
+static bool
+cast_inputs_walker(Node *node, void *context)
+{
+	CastInputs *in = context;
+
+	if (node == NULL)
+		return false;
+	switch (nodeTag(node))
+	{
+		case T_Var:
+			in->row = true;
+			return false;
+		case T_SubPlan:
+		case T_AlternativeSubPlan:
+			in->subquery = true;
+			return false;
+		case T_Param:
+			if (((Param *) node)->paramkind == PARAM_EXTERN)
+				in->params = bms_add_member(in->params, ((Param *) node)->paramid);
+			else
+				in->subquery = true;
+			return false;
+		case T_Const:
+			in->consts = lappend(in->consts, node);
+			return false;
+		default:
+			break;
+	}
+	return expression_tree_walker(node, cast_inputs_walker, context);
+}
+
+/*
+ * What a cast to a date or a time reads as the plan runs. A cast from text that the planner left in the plan reads its text at each run, and one of the words 'now', 'today', 'tomorrow' and 'yesterday' in it as the time of that run, so the result moves with no write. The parser's literal ('now'::timestamptz, kyber_clock_literal) is one spelling; here are the rest: a constant the planner folded to the word (`upper('now')`, `'n' || 'ow'`, a JSON field of a constant), a name, a parameter bound to it, what a subquery returns.
+ *
+ * What hands a value on is looked through: another cast, COALESCE, CASE, GREATEST and LEAST, an array or a row. A constant that reaches the cast is read as the cast will read it, through its type's output. A parameter that does is noted, and its value read as each run starts (check_cast_params). A subquery's output is only noted: its run alone gives it (cast_refusal). And a call the planner did not fold, a stable function's, counts for what it is given: with constants and parameters alone, each of them is read as if it reached the cast, since the text is the statement's own; with a subquery's output among them, it is noted as that output is; with a column among them and no subquery, nothing is read, since the text is then a row's, which is not looked at (`(data->>'today')::date` reads the field named today).
+ */
+static void
+cast_reads(Node *node, PlanCalls *c)
+{
+	ListCell   *lc;
+
+	if (node == NULL)
+		return;
+	check_stack_depth();
+	switch (nodeTag(node))
+	{
+		case T_Const:
+			{
+				Const	   *k = (Const *) node;
+
+				if (!k->constisnull && c->cast_text == NULL)
+				{
+					char	   *text = output_text(k->consttype, k->constvalue);
+
+					if (has_clock_word(text))
+						c->cast_text = text;
+					else
+						pfree(text);
+				}
+			}
+			return;
+		case T_Param:
+			if (((Param *) node)->paramkind == PARAM_EXTERN)
+				c->cast_params = bms_add_member(c->cast_params, ((Param *) node)->paramid);
+			else
+				c->cast_subquery = true;
+			return;
+		case T_SubPlan:
+		case T_AlternativeSubPlan:
+			c->cast_subquery = true;
+			return;
+		case T_Var:
+			return;
+		case T_RelabelType:
+			cast_reads((Node *) ((RelabelType *) node)->arg, c);
+			return;
+		case T_CoerceViaIO:
+			cast_reads((Node *) ((CoerceViaIO *) node)->arg, c);
+			return;
+		case T_ArrayCoerceExpr:
+			cast_reads((Node *) ((ArrayCoerceExpr *) node)->arg, c);
+			return;
+		case T_CollateExpr:
+			cast_reads((Node *) ((CollateExpr *) node)->arg, c);
+			return;
+		case T_CoerceToDomain:
+			cast_reads((Node *) ((CoerceToDomain *) node)->arg, c);
+			return;
+		case T_CoalesceExpr:
+			foreach(lc, ((CoalesceExpr *) node)->args)
+				cast_reads(lfirst(lc), c);
+			return;
+		case T_MinMaxExpr:
+			foreach(lc, ((MinMaxExpr *) node)->args)
+				cast_reads(lfirst(lc), c);
+			return;
+		case T_ArrayExpr:
+			foreach(lc, ((ArrayExpr *) node)->elements)
+				cast_reads(lfirst(lc), c);
+			return;
+		case T_RowExpr:
+			foreach(lc, ((RowExpr *) node)->args)
+				cast_reads(lfirst(lc), c);
+			return;
+		case T_CaseExpr:
+			foreach(lc, ((CaseExpr *) node)->args)
+				cast_reads((Node *) lfirst_node(CaseWhen, lc)->result, c);
+			cast_reads((Node *) ((CaseExpr *) node)->defresult, c);
+			return;
+		default:
+			break;
+	}
+	{
+		CastInputs	in = {false, false, NIL, NULL};
+
+		(void) cast_inputs_walker(node, &in);
+		if (in.subquery)
+			c->cast_subquery = true;
+		else if (!in.row)
+		{
+			foreach(lc, in.consts)
+				cast_reads(lfirst(lc), c);
+			c->cast_params = bms_add_members(c->cast_params, in.params);
+		}
+		list_free(in.consts);
+		bms_free(in.params);
+	}
+}
+
+/* Why a cast to a date or a time reads the clock as the plan runs, or NULL. A subquery's output is not known until it runs, so a cast that reads one is refused when the statement holds one of the words as a constant anywhere: `(select 'now')::timestamptz`. */
+static char *
+cast_refusal(PlanCalls *c)
+{
+	if (c->cast_text)
+	{
+		c->cast_text[pg_mbcliplen(c->cast_text, strlen(c->cast_text), 64)] = '\0';
+		return psprintf("The query reads the clock through the text '%s', which a cast to a date or a time reads as the time of each run, so no commit can say when its result changes", c->cast_text);
+	}
+	if (c->cast_subquery && c->date_word)
+		return psprintf("The query casts what a subquery returns to a date or a time, and holds the text '%s', which such a cast reads as the time of each run, so no commit can say when its result changes", c->date_word);
+	return NULL;
+}
 
 static void
 note_aggregate(PlanCalls *c, Oid agg)
@@ -897,7 +1105,16 @@ calls_walker(Node *node, void *context)
 	switch (nodeTag(node))
 	{
 		case T_Const:
+			note_date_word((Const *) node, c);
 			return false;
+		case T_CoerceViaIO:
+			if (holds_dates(((CoerceViaIO *) node)->resulttype))
+				cast_reads((Node *) ((CoerceViaIO *) node)->arg, c);
+			break;
+		case T_ArrayCoerceExpr:
+			if (holds_dates(((ArrayCoerceExpr *) node)->resulttype))
+				cast_reads((Node *) ((ArrayCoerceExpr *) node)->arg, c);
+			break;
 		case T_FuncExpr:
 			c->funcs = list_append_unique_oid(c->funcs, ((FuncExpr *) node)->funcid);
 			break;
@@ -1164,6 +1381,11 @@ free_plan_calls(PlanCalls *c)
 	list_free(c->aggs);
 	list_free(c->wins);
 	list_free(c->support);
+	bms_free(c->cast_params);
+	if (c->cast_text)
+		pfree(c->cast_text);
+	if (c->date_word)
+		pfree(c->date_word);
 }
 
 /* Whether any of these functions is the database's own, or volatile. */
@@ -1280,7 +1502,7 @@ check_plan_walk(PlannedStmt *stmt, PlanCalls *c)
  * Why a plan reads something no write changes, or NULL. Every expression of the plan counts, a SQL function's inlined body included, and an aggregate's support functions.
  */
 static char *
-plan_refusal(PlannedStmt *stmt, bool *cannot_share)
+plan_refusal(PlannedStmt *stmt, bool *cannot_share, Bitmapset **cast_params)
 {
 	PlanCalls	c;
 	char	   *why;
@@ -1292,12 +1514,15 @@ plan_refusal(PlannedStmt *stmt, bool *cannot_share)
 	check_plan_walk(stmt, &c);
 #endif
 	*cannot_share = c.unknown != T_Invalid || any_unsafe_function(c.funcs) || any_unsafe_function(c.opfuncs) || any_unsafe_function(c.aggs) || any_unsafe_function(c.wins) ||
-		c.domain || c.pruning || c.cte || c.function_scan || c.custom;
+		c.domain || c.pruning || c.cte || c.function_scan || c.custom || c.cast_params != NULL;
+	*cast_params = bms_copy(c.cast_params);
 	why = unobserved_call(c.funcs);
 	if (why == NULL)
 		why = unobserved_call(c.support);
 	if (why == NULL && c.clock)
 		why = pstrdup("The query reads the clock (CURRENT_DATE, CURRENT_TIMESTAMP, LOCALTIME), which changes with no write");
+	if (why == NULL)
+		why = cast_refusal(&c);
 	if (why == NULL && c.unknown != T_Invalid)
 		why = psprintf("The query's plan has a node kyber does not know (%d), so it cannot say what the query reads", (int) c.unknown);
 	free_plan_calls(&c);
@@ -1314,6 +1539,7 @@ forget_verdict(void *arg)
 		return;
 	if (v->refusal)
 		pfree(v->refusal);
+	bms_free(v->cast_params);
 	hash_search(plan_verdicts, &stmt, HASH_REMOVE, NULL);
 }
 
@@ -1424,6 +1650,8 @@ kyber_plan_refused_call(PlannedStmt *stmt, bool *emits_message, char **unobserve
 		*unobserved = moving_call(c.support);
 	if (*unobserved == NULL && c.clock)
 		*unobserved = pstrdup("The query reads the clock (CURRENT_DATE, CURRENT_TIMESTAMP, LOCALTIME), which changes with no write");
+	if (*unobserved == NULL)
+		*unobserved = cast_refusal(&c);
 	for (k = 0; k < 3; k++)
 	{
 		ListCell   *lc;
@@ -1467,9 +1695,16 @@ plan_verdict(PlannedStmt *stmt)
 	if (v == NULL)
 	{
 		bool		cannot_share;
-		char	   *why = plan_refusal(stmt, &cannot_share);
+		Bitmapset  *cast_params;
+		char	   *why = plan_refusal(stmt, &cannot_share, &cast_params);
 		MemoryContextCallback *cb;
+		MemoryContext old = MemoryContextSwitchTo(TopMemoryContext);
+		char	   *kept_why = why ? pstrdup(why) : NULL;
+		Bitmapset  *kept_params = bms_copy(cast_params);
 
+		/* Copied before the entry is made: an entry is found again by its plan, so one a failed copy left half filled would be read. */
+		MemoryContextSwitchTo(old);
+		bms_free(cast_params);
 		/* A keyed probe's plan may come here with no capture: what it watches is what the statement's run registered. */
 		if (cap_cxt)
 			note_plan_watches(stmt);
@@ -1481,8 +1716,9 @@ plan_verdict(PlannedStmt *stmt)
 		v->nrtable = list_length(stmt->rtable);
 		v->nrelations = list_length(stmt->relationOids);
 		v->len = stmt->stmt_len;
-		v->refusal = why ? MemoryContextStrdup(TopMemoryContext, why) : NULL;
+		v->refusal = kept_why;
 		v->cannot_share = cannot_share;
+		v->cast_params = kept_params;
 		/* The entry goes with the plan's memory. */
 		cb = MemoryContextAllocZero(GetMemoryChunkContext(stmt), sizeof(MemoryContextCallback));
 		cb->func = forget_verdict;
@@ -1492,9 +1728,11 @@ plan_verdict(PlannedStmt *stmt)
 	return v;
 }
 
-/* Refuses a plan that writes, or that reads something no write changes. */
+static void check_cast_params(Bitmapset *ids, ParamListInfo params);
+
+/* Refuses a plan that writes, or that reads something no write changes: by what the plan is, and by what this run's parameters hand a cast that reads the clock from a word. */
 static void
-check_plan(PlannedStmt *stmt)
+check_plan(PlannedStmt *stmt, ParamListInfo params)
 {
 	PlanVerdict *v;
 
@@ -1506,6 +1744,8 @@ check_plan(PlannedStmt *stmt)
 	v = plan_verdict(stmt);
 	if (v->refusal)
 		refuse("%s", v->refusal);
+	else if (v->cast_params != NULL)
+		check_cast_params(v->cast_params, params);
 }
 
 /* Whether a text holds one of the words a date or time's input reads as the clock: 'now', 'today', 'tomorrow', 'yesterday', alone or among other words, as 'today 12:00'. */
@@ -1570,6 +1810,38 @@ bool
 kyber_value_reads_clock(Oid type, const char *value)
 {
 	return has_clock_word(value) && holds_dates(type);
+}
+
+/*
+ * The values this run binds to the parameters a cast reads as a date or a time (cast_reads). A parameter of a date's own type is read once, as it is bound, and the worker refuses the word there; one of another type, text above all, is cast by the plan at each run, so `$1::text::timestamptz` bound to 'now' is the time of each. A generic plan keeps the parameter, so its value is read here; a custom plan folded it to a constant the walk has read. Where a hook hands out the values, a PL/pgSQL function's variables, it is asked only for what it gives without work, as the planner asks.
+ */
+static void
+check_cast_params(Bitmapset *ids, ParamListInfo params)
+{
+	int			id = -1;
+
+	if (params == NULL)
+		return;
+	while ((id = bms_next_member(ids, id)) >= 0)
+	{
+		ParamExternData work;
+		ParamExternData *prm;
+		char	   *text;
+
+		if (id < 1 || id > params->numParams)
+			continue;
+		prm = params->paramFetch ? params->paramFetch(params, id, true, &work) : &params->params[id - 1];
+		if (prm == NULL || !OidIsValid(prm->ptype) || prm->isnull)
+			continue;
+		text = output_text(prm->ptype, prm->value);
+		if (has_clock_word(text))
+		{
+			text[pg_mbcliplen(text, strlen(text), 64)] = '\0';
+			refuse("The query's parameter $%d is '%s', which a cast to a date or a time reads as the time of each run, so no commit can say when its result changes", id, text);
+			return;
+		}
+		pfree(text);
+	}
 }
 
 /* The text of the string constant that starts here, escapes undone but for those of an E string's bytes; NULL for anything else. */
@@ -1804,7 +2076,7 @@ kyber_ExecutorStart(QueryDesc *queryDesc, int eflags)
 		uncaptured_starts++;
 	if (!capturing || (eflags & EXEC_FLAG_EXPLAIN_ONLY))
 		return;
-	check_plan(queryDesc->plannedstmt);
+	check_plan(queryDesc->plannedstmt, queryDesc->params);
 	{
 		MemoryContext qcxt = queryDesc->estate->es_query_cxt;
 		EstateHooks *eh = MemoryContextAllocZero(qcxt, sizeof(EstateHooks));

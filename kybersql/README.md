@@ -95,7 +95,7 @@ A nested transaction that throws, or in which a statement failed and was caught,
 
 ### As an identity
 
-`db.as(identity)` is the client run as someone else, over the same pool, with no connection of its own: a role the client's own may `SET ROLE` to, and settings for it, so that row-level security filters each statement as that user's own. A gateway that serves its users is the case.
+`db.as(identity)` is the client run as someone else, over the same pool, with no connection of its own: a role the client's own may `SET ROLE` to, and settings for it, so that row-level security filters each statement as that user's own. A gateway that serves its users is the case. The role is its exact name, for a query and a live query alike: `Admin` is the role created as `"Admin"`, never `admin`.
 
 ```ts
 const userDb = db.as({ role: "authenticated", settings: { "request.jwt.claims": JSON.stringify(claims) } });
@@ -222,6 +222,15 @@ await live.close();                               // or `await using`, or the si
 `watch()` resolves once the first result is in, and rejects with the query's error, or with a refusal (below). Then every commit that changes the result is delivered, in order, to the handlers, to `data`, and to the handle's readers; the first result is no event. Nothing is delivered before the handle is out, so a handler can use it, and a reader started on it misses no change. With several `watch()`es awaited together (`Promise.all`), a handler can run before the others resolve.
 
 A live query that fails after that (its statement fails or is refused, a typed query's columns change, or its connection cannot read its results, as when its role loses the right or the extension is dropped) ends: `status` becomes `error`, `onError` is called, and every reader's next step, `sync()` and `awaitTxId()` throw the `LiveError`. With no `onError` and no reader, the client emits a process warning. A connection that is lost is not a failure: it connects again, and what it missed is read again as a resync, for as long as that takes.
+
+| `status` | When |
+| --- | --- |
+| `connecting` | Before the first result, and whenever the result may not be current: the worker was replaced or restarted, the client lost its connection to the server or its lease, or the result is being made again |
+| `live` | The result follows every commit |
+| `closed` | After `close()` |
+| `error` | The live query failed |
+
+A worker that ends takes every result's upkeep with it, and the next one starts only once every transaction open at that moment has ended, anywhere in the server. Until its first result arrives, as a resync, `status` is `connecting` and `data` is the last result delivered.
 
 A reader that stops reading holds what it has not read, so that a `for await` stuck on an `await` of its own, or an iterator asked for and never read, cannot fill the process: at about 256 MB behind, its changes are dropped and its next read throws a `LiveError`. The live query goes on, and `data` with it; a new loop reads the changes from there. A handler has no queue, since it runs as each change arrives.
 
