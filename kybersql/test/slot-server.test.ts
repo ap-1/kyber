@@ -522,6 +522,62 @@ describe("the worker's slot, on a server of its own", { skip: skipped, concurren
     await admin.query(`drop database ${name} with (force)`);
   });
 
+  // A first run registers its read set before its query has a place on the delta path. A commit decoded by then that the run does not show is reported at that registration, and the worker holds no change of it: only a run answers it. With that unsaid, the query's next turn applied the later commit's change alone and named both commits, and the held commit's row stayed as the first run saw it. A new subscription under writes meets this in the moment between a commit's flush and its showing, and wherever a batch's probes decode commits made after its snapshot.
+  test("a commit a first run does not show is answered by a run, though a later commit's change is at hand for the delta path", { timeout: 120_000 }, async () => {
+    const { name, sql } = await fresh();
+    // Past probation, whose run answers every change, and with no check to mend the result.
+    for (const setting of ["kyber.delta_probation = 0", "kyber.delta_check_seconds = 0", "kyber.delta_scrub_share = 0"]) await admin.query(`alter database ${name} set ${setting}`);
+    await sql.query("create table quiet (id int primary key)");
+    // A worker, with its slot, decoding before anything is held.
+    const warm = await sql.watch<{ id: number }>("select id from quiet order by id", []);
+    const held = client(at(name), { max: 1 });
+    const others = client(at(name), { max: 1 });
+    const server = async () => JSON.parse(((await sql.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s) as { deltas: number };
+    try {
+      await admin.query("alter system set synchronous_standby_names = 'nobody'");
+      await admin.query("select pg_reload_conf()");
+      await sleep(300);
+      const holding = held.query("update t set v = 1 where id = 1").then(() => {});
+      await until("the commit waits for the standby", 10_000, async () => (await admin.query(`select 1 from pg_stat_activity where datname = '${name}' and wait_event = 'SyncRep'`)).length > 0);
+      // A commit after it that does not wait: once it reaches its query, the worker has decoded the held one.
+      await others.query("set synchronous_commit = local");
+      await others.query("insert into quiet values (1)");
+      await until("the worker decoded past the held commit", 10_000, async () => warm.data.length === 1);
+      const text = "select id, v from t where id <= 2 order by id";
+      const first = await sql.watch<{ id: number; v: number }>(text, []);
+      assert.deepEqual(first.data, [
+        { id: 1, v: 0 },
+        { id: 2, v: 0 },
+      ]);
+      // A commit to another row, which shows: its change is at hand, and the query's turn comes while the held commit still waits.
+      await others.query("update t set v = 2 where id = 2");
+      await until("the later commit reached the query", 10_000, async () => first.data[1]?.v === 2);
+      // Let go by a cancel, which keeps the commit: a reload would rerun every query.
+      await admin.query(`select pg_cancel_backend(pid) from pg_stat_activity where datname = '${name}' and wait_event = 'SyncRep'`);
+      await holding;
+      await first.sync();
+      assert.deepEqual(first.data, [
+        { id: 1, v: 1 },
+        { id: 2, v: 2 },
+      ]);
+      // With nothing left that its last run does not show, its next change is applied on the path.
+      const { deltas } = await server();
+      await others.query("update t set v = 3 where id = 2");
+      await first.sync();
+      assert.deepEqual(first.data, await sql.query(text));
+      assert.equal((await server()).deltas, deltas + 1, "the statement takes changes on the delta path");
+      await first.close();
+    } finally {
+      await admin.query("alter system reset synchronous_standby_names");
+      await admin.query("select pg_reload_conf()");
+      await warm.close();
+    }
+    await sql.end();
+    await held.end();
+    await others.end();
+    await admin.query(`drop database ${name} with (force)`);
+  });
+
   // The cost rule weighs a query's turn when its batch begins, and a turn whose commit is not visible yet waits for a later batch: decoded at its flush, as a commit a synchronous standby holds back is, and as any commit can be in the moment before it is visible, which a worker that looks for commits on its own (without the preload) meets. Counted again in each batch it waits through, the turn would move the sixteenth on, and the probe that measures again would not come for sixteen more.
   test("a turn the cost rule weighed counts once while its commit waits for a synchronous standby: the sixteenth change is still probed", { timeout: 120_000 }, async () => {
     const { name, sql } = await fresh();

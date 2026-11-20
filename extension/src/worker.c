@@ -6768,6 +6768,9 @@ delta_register(LiveQuery *q, LiveResult *result)
 		q->delta->query = q;
 		on_path++;
 	}
+	/* What this run's registration reported (report_recent): commits it does not show, decoded before its read set was there, so the worker holds no change of them and only a run answers them. on_hit says so of a query on the path, and a query's first run registers before it has a place here: left unsaid, its next turn applied a later commit's change alone and named these as applied with it. */
+	if (q->txids != NIL)
+		q->delta->rerun = true;
 	q->delta->others[0] = result->others;
 	q->delta->nothers = 1;
 }
