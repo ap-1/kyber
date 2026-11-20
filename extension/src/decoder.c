@@ -29,7 +29,8 @@
  * the relation's cache invalidation, among the messages the DDL's transaction logged.
  *
  * Nothing registered can make the plugin fail, which would end the stream for every subscription:
- * a malformed read set watches everything, a value of a type the column no longer has is a match.
+ * a malformed read set watches everything, a value of a type the column no longer has is a match,
+ * and so is a term whose value no longer reads as its type or whose function raises (in_some_range).
  *
  * What a new slot's snapshot builder misses, the plugin makes up for (kyber_decoder_settle). The builder reads no catalog change while it is in BUILDING_SNAPSHOT, so a catalog commit then is in no historic snapshot it builds in FULL_SNAPSHOT, and it keeps handing out the last one it built until the next catalog commit it decodes, long past the consistent point. Under such a snapshot a table has no column added then, and a file rewritten then belongs to no table: a change to it is an error, but a DELETE with no replica identity, having no tuple, is dropped without a word. So every replay starts with its snapshot's xmin at or past the oldest transaction running once the slot was made: everything older has ended, and is read from the commit log. A snapshot given to a transaction before the consistent point cannot be so mended, since one queued later in its changes takes its place: such a transaction reaches every query, and the caches it filled are emptied.
  */
@@ -94,7 +95,7 @@ typedef struct DTerm
 	char		kind;
 	char	   *hex;
 	bool		ready;
-	bool		unusable;		/* a type the plugin cannot read: the term is a match */
+	bool		unusable;		/* a type the plugin cannot read, or a term that raised: it is a match */
 	FmgrInfo	finfo;
 	Datum		value;
 	int			nelems;
@@ -1553,10 +1554,14 @@ receives_without_code(Oid type, int depth)
 /*
  * Whether a term's function can be called on the column and the value. A read set names its function
  * by number, and a wrong one would read the column's value as something else, or do anything: so it
- * must take the two types and return a boolean, and be written in C, by a superuser, and not be
- * volatile, as an operator of an index's operator class is. The worker's own capture names only
- * those, and the subscriber's run had the right to call it; this holds a read set to that whatever
- * wrote it. A function that is not one is no loss: the term then counts as a match.
+ * must take the two types and return a boolean, and be written in C, by a superuser. The worker's
+ * own capture names only those, and the subscriber's run had the right to call it; this holds a
+ * read set to that whatever wrote it. And it must be immutable. It is called here in the worker's
+ * session, under the server's settings and not the query's, and a stable function may read one: a
+ * timestamptz compared with a date or a timestamp reads TimeZone, so under the query's time zone
+ * the scan took a row this session's comparison leaves out. Nor may it run as another role or under
+ * settings of its own, which an error would leave in force until the replayed transaction ends. A
+ * function that is not all of that is no loss: the term then counts as a match.
  */
 static bool
 callable_term(DTerm *t, Oid value_type)
@@ -1571,7 +1576,8 @@ callable_term(DTerm *t, Oid value_type)
 
 		ok = p->prorettype == BOOLOID && p->pronargs == 2 && !p->proretset && p->prokind == PROKIND_FUNCTION &&
 			(p->prolang == INTERNALlanguageId || p->prolang == ClanguageId) &&
-			p->provolatile != PROVOLATILE_VOLATILE &&
+			p->provolatile == PROVOLATILE_IMMUTABLE && !p->prosecdef &&
+			heap_attisnull(tp, Anum_pg_proc_proconfig, NULL) &&
 			OidIsValid(value_type) &&
 			IsBinaryCoercible(t->coltype, p->proargtypes.values[0]) &&
 			IsBinaryCoercible(value_type, p->proargtypes.values[1]);
@@ -1667,23 +1673,75 @@ term_true(DTerm *t, Datum *values, bool *nulls, TupleDesc desc, MemoryContext cx
 	return DatumGetBool(FunctionCall2Coll(&t->finfo, t->coll, v, t->value));
 }
 
+/*
+ * Whether an error raised under a term is the term's own: its value no longer reads as its type, or its function refuses what it is given. The rest are passed on. A rolled-back streamed transaction's failed catalog read is how the reorder buffer learns of the rollback. A cancel or a shutdown is for the worker. And a server out of memory or disk, or with a damaged page, is no term's doing, and its failed read may hold a buffer's lock or its I/O, which only the transaction's end gives back.
+ */
+static bool
+term_fault(int code)
+{
+	switch (ERRCODE_TO_CATEGORY(code))
+	{
+		case ERRCODE_TRANSACTION_ROLLBACK:
+		case ERRCODE_OPERATOR_INTERVENTION:
+		case ERRCODE_INSUFFICIENT_RESOURCES:
+		case ERRCODE_SYSTEM_ERROR:
+			return false;
+	}
+	return code != ERRCODE_DATA_CORRUPTED && code != ERRCODE_INDEX_CORRUPTED;
+}
+
+/*
+ * Whether the row satisfies every term of one of the relation's ranges.
+ *
+ * A term can raise. Its value is read by its type's receive function, as the type is now: a composite given a column since the capture no longer reads (`wrong number of columns`), nor does an enum's label renamed since. And its function is called on a row no scan gave it: a LIKE whose pattern ends in an escape raises only once it is given a row, and a trigram index that finds no candidate never gives it one, so the run that wrote the term did not fail. Raised out of the plugin, either ends the worker, and with it every live query of the database; and the worker that takes its place decodes the same change. So the error stops here, and the term counts as a match from then on, as one the plugin cannot read does: the query is rerun, and the run says what the scan would.
+ *
+ * Catching an error with no subtransaction to roll back leaves behind whatever the failed call held. What that can be is narrow: the function is in C, immutable, and runs as the worker under no settings of its own (callable_term), so it holds no more than a catalog read's pins and locks, which the replayed transaction gives back when it ends, as it always does, by aborting. An error zeroes both holdoff counts on its way out; the worker holds cancels off while it decodes, so they are put back.
+ */
 static bool
 in_some_range(DRel *rel, Datum *values, bool *nulls, TupleDesc desc, MemoryContext cxt)
 {
-	ListCell   *lc;
+	MemoryContext old = CurrentMemoryContext;
+	uint32		interrupts = InterruptHoldoffCount;
+	uint32		cancels = QueryCancelHoldoffCount;
+	DTerm	   *volatile at = NULL;
+	volatile bool found = false;
 
-	foreach(lc, rel->ranges)
+	PG_TRY();
 	{
-		DRange	   *range = lfirst(lc);
-		int			i;
-		bool		all = true;
+		ListCell   *lc;
 
-		for (i = 0; i < range->nterms && all; i++)
-			all = term_true(&range->terms[i], values, nulls, desc, cxt);
-		if (all)
-			return true;
+		foreach(lc, rel->ranges)
+		{
+			DRange	   *range = lfirst(lc);
+			int			i;
+			bool		all = true;
+
+			for (i = 0; i < range->nterms && all; i++)
+			{
+				at = &range->terms[i];
+				all = term_true(at, values, nulls, desc, cxt);
+			}
+			if (all)
+			{
+				found = true;
+				break;
+			}
+		}
 	}
-	return false;
+	PG_CATCH();
+	{
+		MemoryContextSwitchTo(old);
+		if (at == NULL || !term_fault(geterrcode()))
+			PG_RE_THROW();
+		FlushErrorState();
+		InterruptHoldoffCount = interrupts;
+		QueryCancelHoldoffCount = cancels;
+		at->unusable = true;
+		at->ready = true;
+		found = true;
+	}
+	PG_END_TRY();
+	return found;
 }
 
 /*
