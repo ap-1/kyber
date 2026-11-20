@@ -3971,10 +3971,10 @@ static Snapshot batch_snapshot = NULL;
 static uint64 batch_invalidations = 0;
 
 /*
- * The relations the probe of `stmt` reads, with each one's indexes and TOAST and, for a partition, its ancestors: every relation whose storage a TRUNCATE or a rewrite can swap under the batch's snapshot. A view's relation is among them, and so is each partition the plan kept.
+ * The relations the probe of `stmt` reads, with each one's indexes and TOAST and, for a partition, its ancestors: every relation whose storage a TRUNCATE or a rewrite can swap under the batch's snapshot. A view's relation is among them, and so is each partition the plan kept. And the relations of the composite types in its values and its parameters', which ALTER TYPE writes: a probe after one would return its rows in the type's new shape, beside rows kept in the old one.
  */
 static List *
-probe_relations(PlannedStmt *stmt)
+probe_relations(PlannedStmt *stmt, const Oid *ptypes, int nptypes)
 {
 	List	   *rels = NIL;
 	ListCell   *lc;
@@ -4014,14 +4014,14 @@ probe_relations(PlannedStmt *stmt)
 			rels = list_concat_unique_oid(rels, get_partition_ancestors(relid));
 		RelationClose(rel);
 	}
-	return rels;
+	return list_concat_unique_oid(rels, kyber_plan_type_relations(stmt, ptypes, nptypes));
 }
 
 /*
  * Whether an invalidation counted since `from` can change what the probe of `stmt` reads: one that names a relation it reads, or any relation once `nested` (a function's own executor ran under it, reading what no plan names), or one that names none. `*rels` keeps its relations once a message that names one asks for them. Those the ring no longer holds count.
  */
 static bool
-probe_invalidated(uint64 from, PlannedStmt *stmt, bool nested, List **rels)
+probe_invalidated(uint64 from, PlannedStmt *stmt, const Oid *ptypes, int nptypes, bool nested, List **rels)
 {
 	uint64		c;
 	bool		names_one = false;
@@ -4043,7 +4043,7 @@ probe_invalidated(uint64 from, PlannedStmt *stmt, bool nested, List **rels)
 	if (nested)
 		return true;
 	if (*rels == NIL)
-		*rels = probe_relations(stmt);
+		*rels = probe_relations(stmt, ptypes, nptypes);
 	for (c = from + 1; c <= invalidations; c++)
 	{
 		int64		what = named[c % NAMED_RING];
@@ -7596,7 +7596,7 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 				LockRelationOid(rte->relid, rte->rellockmode);
 		}
 		/* Its locks held, before it reads: whatever reaches it since the batch's snapshot, a TRUNCATE's or a rewrite's among them, sends it to a run. That covers the types verified and the plan revalidated since, which only such a message can make stale. */
-		if (probe_invalidated(batch_invalidations, stmt, false, &rels))
+		if (probe_invalidated(batch_invalidations, stmt, q->ptypes, q->nptypes, false, &rels))
 		{
 			probe_met_invalidation = true;
 			elog(ERROR, "kyber: a relation the probe reads, or the catalog, changed since the batch's snapshot, perhaps by a TRUNCATE it does not show");
@@ -7739,7 +7739,7 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 				MemoryContextSwitchTo(cxt);
 				check_rerun_limit();
 				probes++;
-				if (probe_invalidated(batch_invalidations, stmt, kyber_capture_starts() > 0, &rels))
+				if (probe_invalidated(batch_invalidations, stmt, q->ptypes, q->nptypes, kyber_capture_starts() > 0, &rels))
 				{
 					probe_met_invalidation = true;
 					elog(ERROR, "kyber: an invalidation that reaches the probe arrived during it");
