@@ -178,7 +178,6 @@ typedef struct SubFloor
 /* The most of them a database's worker keeps: past it, a subscription not among them goes by its channel's floor. */
 #define MAX_SUB_FLOORS 512
 
-#define LEASE_SECONDS 60
 /* How often a clients' wakeups go out while a batch runs: bodies are readable as soon as they are queued. */
 #define WAKE_EVERY_MS 2
 /* How long the worker waits for a commit, or on a standby a replayed record, to wake it before it looks at the WAL anyway. */
@@ -1104,9 +1103,11 @@ kyber_subscribe(PG_FUNCTION_ARGS)
 	KyberDb    *db;
 	int64		id;
 	uint64		epoch;
+	uint64		lease;
+	bool		tell;
 	TupleDesc	tupdesc;
-	Datum		out[2];
-	bool		outnulls[2] = {false, false};
+	Datum		out[3];
+	bool		outnulls[3] = {false, false, false};
 
 	if (PG_ARGISNULL(0) || PG_ARGISNULL(1))
 		ereport(ERROR, (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED), errmsg("kyber.subscribe takes a channel and a query")));
@@ -1143,16 +1144,18 @@ kyber_subscribe(PG_FUNCTION_ARGS)
 	epoch = db->epoch;
 	SpinLockRelease(&shared->mutex);
 	request(db, epoch, id, channel, role, GetUserId(), false, text_to_cstring(query), params, PG_ARGISNULL(2), settings, PG_ARGISNULL(3));
-	{
-		bool		tell;
-
-		(void) kyber_channel_touch(channel, 0, GetUserId(), false, &tell);
-	}
+	/*
+	 * The lease it joins, for the client: the worker takes the request when this transaction
+	 * commits, under the channel's lease then, which is this one or a later one. A later one, and a
+	 * channel that has lost its place by then, the client hears of as it hears of any lost lease.
+	 */
+	(void) kyber_channel_touch(channel, 0, GetUserId(), false, &tell, &lease);
 	if (get_call_result_type(fcinfo, NULL, &tupdesc) != TYPEFUNC_COMPOSITE)
 		elog(ERROR, "kyber: kyber.subscribe must return a record");
 	tupdesc = BlessTupleDesc(tupdesc);
 	out[0] = Int64GetDatum(id);
 	out[1] = Int64GetDatum((int64) epoch);
+	out[2] = Int64GetDatum((int64) lease);
 	PG_RETURN_DATUM(HeapTupleGetDatum(heap_form_tuple(tupdesc, out, outnulls)));
 }
 
@@ -1363,6 +1366,7 @@ kyber_next(PG_FUNCTION_ARGS)
 		bool		ours;
 		char		failure[sizeof(db->failure)];
 		bool		tell = false;
+		uint64		lease;
 		KyberChannel *c = NULL;
 		ConditionVariable *cv;
 
@@ -1443,7 +1447,7 @@ kyber_next(PG_FUNCTION_ARGS)
 		 * every subscription on it. The client is told, and makes them again, rather than waiting
 		 * on results that will never come. It is told once.
 		 */
-		c = kyber_channel_touch(channel, after, role, true, &tell);
+		c = kyber_channel_touch(channel, after, role, true, &tell, &lease);
 		if (tell)
 		{
 			Datum		values[3];
@@ -3030,7 +3034,7 @@ abandon_check(void)
 {
 	int			save_errno = errno;
 
-	if (GetCurrentTimestamp() - (TimestampTz) pg_atomic_read_u64(&my_db->client_seen) > LEASE_SECONDS * USECS_PER_SEC)
+	if (GetCurrentTimestamp() - (TimestampTz) pg_atomic_read_u64(&my_db->client_seen) > KYBER_LEASE_SECONDS * USECS_PER_SEC)
 		kill(MyProcPid, SIGTERM);
 	else
 		enable_timeout_after(abandon_timeout, 1000);
@@ -3488,7 +3492,7 @@ static void
 expire_channels(void)
 {
 	static uint64 *leases = NULL;
-	TimestampTz cutoff = TimestampTzPlusMilliseconds(GetCurrentTimestamp(), -LEASE_SECONDS * 1000);
+	TimestampTz cutoff = TimestampTzPlusMilliseconds(GetCurrentTimestamp(), -KYBER_LEASE_SECONDS * 1000);
 	int			nleases;
 	List	   *dead = NIL;
 	HASH_SEQ_STATUS seq;

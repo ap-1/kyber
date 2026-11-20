@@ -675,17 +675,46 @@ kyber_request_free(dsa_pointer p, Size size)
 }
 
 /*
- * A free slot, or one taken from the tenant holding the most slots. *taken says so, for the caller to
- * count once it holds no lock. With channels_lock exclusive.
+ * Empties a slot for another channel: what it queued is freed, and its key finds nothing any more.
+ * A client waiting on it wakes, and its database's worker looks for the subscriptions that went with
+ * it. With channels_lock exclusive and the slot's own lock exclusive, which it releases.
+ */
+static void
+vacate_slot(KyberChannel *c)
+{
+	Oid			dboid = c->key.dboid;
+	int32	   *link;
+
+	free_queue(c);
+	for (link = &table->buckets[bucket_of(&c->key)]; &table->channels[*link] != c; link = &table->channels[*link].chain)
+		;
+	*link = c->chain;
+	c->key.dboid = InvalidOid;
+	LWLockRelease(&c->lock);
+	ConditionVariableBroadcast(&c->cv);
+	kyber_worker_wake(dboid, true);
+}
+
+/*
+ * A free slot, else a lost channel's, else one taken from the tenant holding the most slots. *taken
+ * says the last, for the caller to count once it holds no lock: only that one takes anything from a
+ * client. With channels_lock exclusive.
+ *
+ * A channel is lost once it has gone a lease with no progress from its client. Its worker drops its
+ * subscriptions at its next pass, if it has not yet, and its client is told so at its next read,
+ * whichever slot answers it: a channel new to the table says what one that lost its lease says
+ * (kyber_channel_touch). So a channel that takes its slot takes from its client nothing it still
+ * had. A client that has gone, a database dropped and a worker that ended all leave such channels,
+ * which nothing else clears: counted as evictions, they would have an operator raise
+ * kyber.delivery_memory, which gives the table no slot.
  */
 static KyberChannel *
 take_slot(const ChannelKey *me, bool *taken)
 {
+	TimestampTz lost_since = TimestampTzPlusMilliseconds(GetCurrentTimestamp(), -KYBER_LEASE_SECONDS * 1000);
 	KyberChannel *oldest;
 	ChannelKey	key;
 	bool		mine;
-	int32	   *link;
-	Oid			dboid;
 	int			i;
 
 	for (i = 0; i < KYBER_MAX_CHANNELS; i++)
@@ -695,19 +724,26 @@ take_slot(const ChannelKey *me, bool *taken)
 		if (!OidIsValid(c->key.dboid))
 			return c;
 	}
-	/* The table is full, so someone holds a slot: `me`, if nobody else holds more than `me` would. */
+	for (i = 0; i < KYBER_MAX_CHANNELS; i++)
+	{
+		KyberChannel *c = &table->channels[i];
+
+		/* Read again with its lock: a client reaching it now renews it, and holds that lock while it does. */
+		if (c->seen >= lost_since)
+			continue;
+		LWLockAcquire(&c->lock, LW_EXCLUSIVE);
+		if (c->seen < lost_since)
+		{
+			vacate_slot(c);
+			return c;
+		}
+		LWLockRelease(&c->lock);
+	}
+	/* Every slot is some client's, so someone loses one: `me`, if nobody else holds more than `me` would. */
 	oldest = choose_channel(me, false, 1, &key, &mine);
 	*taken = true;
-	dboid = oldest->key.dboid;
 	LWLockAcquire(&oldest->lock, LW_EXCLUSIVE);
-	free_queue(oldest);
-	for (link = &table->buckets[bucket_of(&oldest->key)]; &table->channels[*link] != oldest; link = &table->channels[*link].chain)
-		;
-	*link = oldest->chain;
-	oldest->key.dboid = InvalidOid;
-	LWLockRelease(&oldest->lock);
-	ConditionVariableBroadcast(&oldest->cv);
-	kyber_worker_wake(dboid, true);
+	vacate_slot(oldest);
 	return oldest;
 }
 
@@ -717,11 +753,14 @@ take_slot(const ChannelKey *me, bool *taken)
  * acknowledging, or only subscribes, would otherwise hold what it never reads for good. A channel with
  * no lease starts one. For a client reading (`reading`), *tell says its subscriptions were dropped since it last
  * read, and it is told once: a channel new to the table was, as far as anyone knows, dropped and
- * forgotten. A client subscribing is not told here: its new subscription joins the new lease, and
- * its next read tells it about the others.
+ * forgotten. A client subscribing is not told here, and a channel it makes has nobody to tell at its
+ * next read: the place a channel loses to a full table keeps nothing of it (take_slot). So *lease is
+ * the lease its subscription joins, which kyber.subscribe returns: a client that holds subscriptions
+ * of another lease knows from that number that they are gone, and no slot has to remember a client
+ * that may never come back.
  */
 KyberChannel *
-kyber_channel_touch(int64 channel, int64 after, Oid owner, bool reading, bool *tell)
+kyber_channel_touch(int64 channel, int64 after, Oid owner, bool reading, bool *tell, uint64 *lease)
 {
 	ChannelKey	key;
 	KyberChannel *c;
@@ -749,7 +788,8 @@ kyber_channel_touch(int64 channel, int64 after, Oid owner, bool reading, bool *t
 			table->buckets[bucket] = (int32) (c - table->channels);
 			c->lease = pg_atomic_fetch_add_u64(&delivery->next_lease, 1);
 			c->tell = reading;
-			c->told = 0;
+			/* Every lease before this one is lost, which each position says (kyber_channel_told), whichever call made the channel. */
+			c->told = c->lease;
 			c->waiting = false;
 			c->wake = false;
 			c->head = c->tail = InvalidDsaPointer;
@@ -765,6 +805,7 @@ kyber_channel_touch(int64 channel, int64 after, Oid owner, bool reading, bool *t
 	LWLockRelease(&table->channels_lock);
 	if (!DsaPointerIsValid(c->head))
 		c->seen = GetCurrentTimestamp();
+	*lease = c->lease;
 	if (reading)
 	{
 		*tell = c->tell;
@@ -865,7 +906,7 @@ kyber_channel_read(KyberChannel *c, int64 channel, Oid owner, int64 after, int l
 }
 
 /*
- * The lease this channel was last told of having lost; 0 for never. A client reads with several connections, so one read's reply saying it lost its subscriptions can come after another's saying a position has passed: the second says this too, so that the client does not take the position for its result. Numbers only rise, so a channel that lost its slot and came back says so as well.
+ * The lease this channel began when it was last told of having lost one, or when it took its place in the table: every subscription of a lease before it is gone. A client reads with several connections, so one read's reply saying it lost its subscriptions can come after another's saying a position has passed: the second says this too, so that the client does not take the position for its result. Numbers only rise, so a channel that lost its slot and came back says so as well, and one that came back by subscribing, which no read tells, says so here before that call's own reply may have been read.
  */
 uint64
 kyber_channel_told(int64 channel, Oid owner)

@@ -17,9 +17,9 @@ CREATE FUNCTION kyber.version() RETURNS text
 
 -- Live queries rerun inside the server (worker.c). Results and requests travel through shared
 -- memory (delivery.c), so nothing here needs a table, and every function works on a hot standby.
-CREATE FUNCTION kyber.subscribe(channel bigint, query text, params text[] DEFAULT NULL, settings text[] DEFAULT NULL, as_role regrole DEFAULT NULL, OUT id bigint, OUT epoch bigint)
+CREATE FUNCTION kyber.subscribe(channel bigint, query text, params text[] DEFAULT NULL, settings text[] DEFAULT NULL, as_role regrole DEFAULT NULL, OUT id bigint, OUT epoch bigint, OUT lease bigint)
   AS 'MODULE_PATHNAME', 'kyber_subscribe' LANGUAGE C VOLATILE;
-COMMENT ON FUNCTION kyber.subscribe(bigint, text, text[], text[], regrole) IS 'Makes a query live inside the server, as the calling role or one it may SET ROLE to, with these settings (name, value, ...); its results arrive through kyber.next(channel, ...). EXECUTE on it says who may start a live query: the calling role''s, not the one it runs as';
+COMMENT ON FUNCTION kyber.subscribe(bigint, text, text[], text[], regrole) IS 'Makes a query live inside the server, as the calling role or one it may SET ROLE to, with these settings (name, value, ...); its results arrive through kyber.next(channel, ...). Its lease is the channel''s: a client holding subscriptions of another lease has lost them, and makes them again. EXECUTE on it says who may start a live query: the calling role''s, not the one it runs as';
 
 CREATE FUNCTION kyber.unsubscribe(id bigint) RETURNS void
   AS 'MODULE_PATHNAME', 'kyber_unsubscribe' LANGUAGE C VOLATILE STRICT;

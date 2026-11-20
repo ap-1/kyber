@@ -124,6 +124,10 @@ extern void kyber_worker_init(void);
 extern void kyber_worker_wake(Oid dboid, bool sweep);
 
 /* delivery.c: each client's channel and what waits there, in shared memory */
+
+/* How long a channel's lease lasts with no progress from its client (kyber_channel_touch). Past it the channel is lost: the worker drops its subscriptions (expire_channels), and its place in the table is the next channel's to take (take_slot). */
+#define KYBER_LEASE_SECONDS 60
+
 typedef struct KyberChannel KyberChannel;
 typedef enum KyberRoom
 {
@@ -152,7 +156,7 @@ extern void kyber_request_free(dsa_pointer p, Size size);
 extern void *kyber_delivery_address(dsa_pointer p);
 extern dsa_pointer kyber_delivery_allocate_fixed(Size size);
 extern void kyber_delivery_stats(uint64 *bytes, uint64 *request_bytes, uint64 *evictions);
-extern KyberChannel *kyber_channel_touch(int64 channel, int64 after, Oid owner, bool reading, bool *tell);
+extern KyberChannel *kyber_channel_touch(int64 channel, int64 after, Oid owner, bool reading, bool *tell, uint64 *lease);
 extern uint64 kyber_channel_told(int64 channel, Oid owner);
 extern ConditionVariable *kyber_channel_cv(KyberChannel *c);
 extern int kyber_channel_read(KyberChannel *c, int64 channel, Oid owner, int64 after, int limit, Tuplestorestate *store, TupleDesc desc, int64 *last, bool *more);

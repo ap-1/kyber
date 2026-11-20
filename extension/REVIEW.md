@@ -279,9 +279,10 @@ A rescan through `ExecReScan` works out again only what depends on a changed par
 
 ### SQL signatures and the library
 
-A C function may read only the arguments its SQL declaration passes. So an install script is never edited in place: a changed signature is a new version with an upgrade script.
+A C function may read only the arguments its SQL declaration passes. So the install script of a released version, one published as a GitHub Release or on PGXN, is never edited in place: a changed signature is a new version with an upgrade script. A version nobody has installed has no declaration to keep, and its script changes in place.
 
 - **Taught by:** the 0.1.0 script was changed in place, so the new library read `fcinfo` arguments past those an existing install passed. A review caught it before any release.
 - **Check:**
-  - A diff to `sql/kyber--*.sql` that changes a signature adds a version.
+  - A diff to `sql/kyber--*.sql` that changes a signature of a released version adds a version.
   - `PG_NARGS()` guards any optional trailing argument.
+  - A function that returns a row builds it from the declared row type (`get_call_result_type`), so a library newer than a database's declaration returns the columns that declaration names.
