@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
 import { Postgres, postgres, type StandardQueryV1 } from "../src/index.ts";
-import { formatLsn, lastRecordEnd, parseLsn, readOnly } from "../src/replicas.ts";
+import { formatLsn, lastRecordEnd, parseLsn, readOnly, replicaFault } from "../src/replicas.ts";
 import { sleep } from "./helpers.ts";
 
 const bin = process.env.KYBER_TEST_BIN;
@@ -89,6 +89,13 @@ describe("what a statement's text sends to a replica", () => {
     assert.equal(lastRecordEnd(3n * segment + 8192n + 24n, segment, 8192n), 3n * segment + 8192n);
     assert.equal(lastRecordEnd(3n * segment + 8192n + 32n, segment, 8192n), 3n * segment + 8192n + 32n);
     assert.equal(lastRecordEnd(3n * segment + 24n, segment, 8192n), 3n * segment + 24n);
+  });
+
+  test("a deadlock is the replica's only where recovery raised it", () => {
+    assert.equal(replicaFault({ code: "40P01", routine: "CheckRecoveryConflictDeadlock" }), true);
+    assert.equal(replicaFault({ code: "40P01", routine: "DeadLockReport" }), false);
+    assert.equal(replicaFault({ code: "40P01" }), false);
+    assert.equal(replicaFault({ code: "40001", routine: "ProcessRecoveryConflictInterrupt" }), true);
   });
 });
 
@@ -495,6 +502,9 @@ describe("a primary and two read replicas", { skip }, () => {
     conf(otherDir, "wal_level = replica", "max_wal_senders = 4", "listen_addresses = '127.0.0.1'");
     start(otherDir, otherPort);
     try {
+      // Further along in WAL than the primary, as a busier server is, so that the replay check alone would pass it.
+      run("psql", "-h", "127.0.0.1", "-p", String(otherPort), "-U", "postgres", "-d", "postgres", "-c", "create role app login");
+      for (let i = 0; i < 16; i++) run("psql", "-h", "127.0.0.1", "-p", String(otherPort), "-U", "postgres", "-d", "postgres", "-c", "select txid_current()", "-c", "select pg_switch_wal()");
       run("pg_basebackup", "-h", "127.0.0.1", "-p", String(otherPort), "-U", "postgres", "-D", otherStandbyDir, "-R");
       conf(otherStandbyDir, "hot_standby = on");
       start(otherStandbyDir, otherStandbyPort);
@@ -504,12 +514,145 @@ describe("a primary and two read replicas", { skip }, () => {
         for (let i = 0; i < 4; i++) assert.equal(await at(wrong, "select inet_server_port() as port"), "primary");
         const [warning] = (await warned) as [Error];
         assert.match(warning.message, /^replicas\[0\] is not a standby of the primary/);
+
+        // With the system identifiers unreadable to the role, it cannot be told apart from a standby of the primary, and is not read on either.
+        const otherStandby = client(urlOf(otherStandbyPort), { max: 1 });
+        const [{ lsn }] = (await primary.query<{ lsn: string }>("select pg_current_wal_insert_lsn()::text as lsn")) as [{ lsn: string }];
+        assert.equal((await otherStandby.query("select 1 where pg_last_wal_replay_lsn() > $1::pg_lsn", [lsn])).length, 1, "further along than the primary");
+        await primary.query("revoke execute on function pg_control_system() from public");
+        run("psql", "-h", "127.0.0.1", "-p", String(otherPort), "-U", "postgres", "-d", "postgres", "-c", "revoke execute on function pg_control_system() from public");
+        try {
+          const replicas = [urlOf(otherStandbyPort, "app")];
+          for (const make of [
+            () => {
+              const c = new Postgres(urlOf(primaryPort, "app"), { max: 2, replicas });
+              return { port: async () => ((await c.query<{ port: number }>("select inet_server_port() as port")) as [{ port: number }])[0].port, end: () => c.end() };
+            },
+            () => {
+              const c = postgres(urlOf(primaryPort, "app"), { max: 2, replicas, onnotice: () => {} });
+              return { port: async () => Number((await c`select inet_server_port() as port`)[0]!.port), end: () => c.end() };
+            },
+          ]) {
+            const unproven = once(process, "warning");
+            const c = make();
+            try {
+              for (let i = 0; i < 4; i++) assert.equal(name(await c.port()), "primary");
+              const [w] = (await unproven) as [Error];
+              assert.match(w.message, /^replicas\[0\] cannot be proven a standby of the primary, since the primary's system identifier cannot be read\. The role needs EXECUTE on pg_control_system\(\)/);
+            } finally {
+              await c.end();
+            }
+          }
+        } finally {
+          await primary.query("grant execute on function pg_control_system() to public");
+        }
       } finally {
         stop(otherStandbyDir, "immediate");
       }
     } finally {
       stop(otherDir, "immediate");
     }
+  });
+
+  test("a role refused a function the checks call reads on the primary, never stale, and is told so", { timeout: 120_000 }, async () => {
+    const functions: [string, RegExp][] = [
+      ["pg_control_system()", /^replicas\[0\] cannot be proven a standby of the primary, since the primary's system identifier cannot be read/],
+      ["pg_current_wal_insert_lsn()", /^the primary refused its WAL position \(permission denied for function pg_current_wal_insert_lsn\): every read runs on the primary/],
+      ["pg_walfile_name(pg_lsn)", /^the primary refused its WAL position \(permission denied for function pg_walfile_name\)/],
+      ["pg_control_checkpoint()", /^replicas\[0\] refused its checks \(permission denied for function pg_control_checkpoint\): its reads run on the primary/],
+    ];
+    if (version < 19) functions.push(["pg_last_wal_replay_lsn()", /^replicas\[0\] refused its checks \(permission denied for function pg_last_wal_replay_lsn\)/]);
+    for (const [fn, says] of functions) {
+      await primary.query(`revoke execute on function ${fn} from public`);
+      try {
+        await replayed();
+        const warnings: string[] = [];
+        const heard = (w: Error) => warnings.push(w.message);
+        process.on("warning", heard);
+        try {
+          const db = client(urlOf(primaryPort, "app"), { max: 2, replicas: [urlOf(aPort, "app")] });
+          const sql = postgres(urlOf(primaryPort, "app"), { max: 2, replicas: [urlOf(aPort, "app")], onnotice: () => {} });
+          try {
+            for (let i = 1; i <= 10; i++) {
+              await primary.query("update counter set v = $1 where id = 7", [i]);
+              const [x] = (await db.query<{ v: number; port: number }>("select v, inet_server_port() as port from counter where id = 7")) as [{ v: number; port: number }];
+              assert.deepEqual([x.v, name(x.port)], [i, "primary"], fn);
+              const [y] = await sql`select v, inet_server_port() as port from counter where id = 7`;
+              assert.deepEqual([y!.v, name(y!.port)], [i, "primary"], fn);
+            }
+          } finally {
+            await Promise.all([db.end(), sql.end()]);
+          }
+          await sleep(10);
+        } finally {
+          process.off("warning", heard);
+        }
+        // Once for each client, not once for each read.
+        assert.equal(warnings.filter((w) => says.test(w)).length, 2, `${fn}: ${JSON.stringify(warnings)}`);
+      } finally {
+        await primary.query(`grant execute on function ${fn} to public`);
+      }
+    }
+    await replayed();
+  });
+
+  test("a read a replica cancels for a deadlock with recovery runs again on the primary", { timeout: 120_000 }, async () => {
+    // b's replay waits for a buffer pin a read holds while the read waits for a lock replay holds: the read gets 40P01 at once.
+    await primary.query("create table pinned (id int primary key, v int not null)");
+    await primary.query("insert into pinned select g, 0 from generate_series(1, 200) g");
+    await primary.query("create table locked (n int)");
+    await primary.query("create function pin_then_lock(seconds float8) returns int language plpgsql as $$ declare n int; begin perform pg_sleep(seconds); execute 'select count(*) from locked' into n; return n; end $$");
+    await b.query("alter system set max_standby_streaming_delay = '30s'");
+    await b.query("alter system set deadlock_timeout = '5s'");
+    await b.query("select pg_reload_conf()");
+    const db = client(urlOf(primaryPort), { max: 2, replicas: [urlOf(bPort)] });
+    const sql = postgres(urlOf(primaryPort), { max: 2, replicas: [urlOf(bPort)], onnotice: () => {} });
+    try {
+      const raised = () => readFileSync(`${bDir}.log`, "utf8").split("User transaction caused buffer deadlock with recovery").length - 1;
+      for (const [read, port] of [
+        [
+          async () => ((await db.query<{ port: number; n: number }>("select inet_server_port() as port, pin_then_lock(1.5) as n from pinned where id = 1")) as [{ port: number; n: number }])[0],
+          async () => ((await db.query<{ port: number }>("select inet_server_port() as port")) as [{ port: number }])[0].port,
+        ],
+        [
+          async () => (await sql`select inet_server_port() as port, pin_then_lock(1.5) as n from pinned where id = 1`)[0] as { port: number; n: number },
+          async () => Number((await sql`select inet_server_port() as port`)[0]!.port),
+        ],
+      ] as const) {
+        // Fresh tuple versions on the page the read pins, for VACUUM (FREEZE) to log a record whose replay needs that page's cleanup lock.
+        await primary.query("update pinned set v = v + 1");
+        await replayed();
+        // Its logins' WAL replayed too, so that the read is b's.
+        await until("the client reads on b", async () => name(await port()) === "b", 10_000);
+        const before = raised();
+        const t0 = performance.now();
+        const reading = read();
+        reading.catch(() => {});
+        await sleep(300);
+        let release!: () => void;
+        const held = new Promise<void>((r) => (release = r));
+        const locking = primary.transaction(async (tx) => {
+          await tx.query("lock table locked in access exclusive mode");
+          await held;
+        });
+        await sleep(100);
+        const vacuum = primary.query("vacuum (freeze) pinned");
+        // Run again on the primary, the read meets the lock there too, until it is released.
+        await sleep(2600);
+        release();
+        await Promise.all([locking, vacuum]);
+        const row = await reading;
+        assert.deepEqual([name(row.port), row.n], ["primary", 0]);
+        assert.equal(raised(), before + 1, "b cancelled it for a deadlock with recovery");
+        assert.ok(performance.now() - t0 > 1400);
+      }
+    } finally {
+      await Promise.all([db.end(), sql.end()]);
+      await b.query("alter system reset max_standby_streaming_delay");
+      await b.query("alter system reset deadlock_timeout");
+      await b.query("select pg_reload_conf()");
+    }
+    await replayed();
   });
 
   test("a client without replicas runs everything on its own server, as before", async () => {
