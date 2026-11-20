@@ -39,8 +39,8 @@
  * little-endian, and its text's UTF-8 bytes, a NULL as the length 0xFFFFFFFF alone. A client that
  * sees a gap in `n`, or rebuilds a result whose digest is not this one, subscribes again. A warning,
  * `{"warning": {"kind": "slow"|"delayed", "ms": …, "message": …}}`, carries no `n` and no result: the
- * client logs it, and one that does not know it skips it. Given `until_lsn`, kyber.next also returns when the worker gets that far, and ends with a
- * row for sub -1, `{"processed": lsn, "told": n}`: every result of every commit before that position is in
+ * client logs it, and one that does not know it skips it. Given `until_lsn`, kyber.next returns when the worker gets that far, or when its wait ends,
+ * with the rows readable then, and ends with a row for sub -1, `{"processed": lsn, "told": n}`: every result of every commit before that position is in
  * the rows before it, for a client that has heard of the lost lease `n` (kyber_channel_told, which `{"expired": true}` names too). A client that misses the epoch (the worker restarted) subscribes again: every
  * subscription lives in the worker's memory. While the worker waits to make its slot (a first
  * subscription in a database, with a transaction open anywhere in the server), kyber.next and
@@ -1369,6 +1369,7 @@ kyber_next(PG_FUNCTION_ARGS)
 		uint64		lease;
 		KyberChannel *c = NULL;
 		ConditionVariable *cv;
+		bool		expired;
 
 		failure[0] = '\0';
 		if (db != NULL)
@@ -1529,8 +1530,15 @@ kyber_next(PG_FUNCTION_ARGS)
 		cv = XLogRecPtrIsInvalid(until) ? kyber_channel_cv(c) : &db->cv;
 		if (XLogRecPtrIsInvalid(until))
 			ConditionVariablePrepareToSleep(cv);
-		count = kyber_channel_read(c, channel, role, after, 1000, store, tupdesc, &last, &more);
-		if (count > 0 || GetCurrentTimestamp() >= deadline || caught_up)
+		/*
+		 * A client waiting for a position is answered when the worker gets there, or at the end of its
+		 * wait, with the rows readable then. Answered at the first row instead, under a stream of
+		 * commits it would be answered before every pass that takes in its ask, and ask again.
+		 */
+		expired = GetCurrentTimestamp() >= deadline;
+		if (XLogRecPtrIsInvalid(until) || caught_up || expired)
+			count = kyber_channel_read(c, channel, role, after, 1000, store, tupdesc, &last, &more);
+		if (count > 0 || expired || caught_up)
 			break;
 		{
 			long		left = (long) ((deadline - GetCurrentTimestamp()) / 1000);
