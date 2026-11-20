@@ -7,7 +7,8 @@
 #
 # HUNT_SOAK_SECONDS (300), HUNT_LEAK_ROUNDS (12), HUNT_FUZZ_SEEDS (20), HUNT_FUZZ_ROUNDS (10) and HUNT_HISTORY_SEEDS (as many as HUNT_FUZZ_SEEDS) set how long it runs. HUNT_NO_PRELOAD=1 runs it all on a
 # server that does not preload kyber. HUNT_FUZZ_SEED (1) is the first seed of the fuzz part, to run a stretch of seeds again. HUNT_SETTINGS adds server
-# settings, as name=value separated by ;, set with ALTER SYSTEM before the server's restart. Exits nonzero on any finding.
+# settings, as name=value separated by ;, set with ALTER SYSTEM before the server's restart. HUNT_CORPUS_COMPARE=0 runs the corpus
+# without holding each live result against a fresh run. Exits nonzero on any finding.
 set -uo pipefail
 version="${1:?a Postgres version, as 18.6}"
 work="${2:?a work directory}"
@@ -71,8 +72,9 @@ if [ -z "${HUNT_ONLY:-}" ] || [[ driver =~ $HUNT_ONLY ]]; then
   if (cd "$root/kybersql" && KYBER_TEST_PG="$url" KYBER_TEST_PG_LOG="$log" KYBER_ORACLE=3 nub_ run test) > "$results/driver.log" 2>&1; then echo "  pass" | tee -a "$results/summary.txt"; else echo "  FAIL, see $results/driver.log" | tee -a "$results/summary.txt"; fail=1; fi
 fi
 corpus=(--bin "$bin" --port "$port" --log "$log" --source "$work/src/postgresql-$version" --libdir "$work/build-$version/src/test/regress" --contrib)
-check corpus nub_ "$here/corpus.ts" "${corpus[@]}" --compare --out "$results/corpus"
-check corpus-untemp nub_ "$here/corpus.ts" "${corpus[@]}" --untemp --compare --out "$results/corpus-untemp"
+[ "${HUNT_CORPUS_COMPARE:-1}" = 0 ] || corpus+=(--compare)
+check corpus nub_ "$here/corpus.ts" "${corpus[@]}" --out "$results/corpus"
+check corpus-untemp nub_ "$here/corpus.ts" "${corpus[@]}" --untemp --out "$results/corpus-untemp"
 check hostile nub_ "$here/hostile.ts" --bin "$bin" --port "$port" --log "$log" --out "$results/hostile.md" --big
 check delta nub_ "$here/delta.ts" --url "$url" --bin "$bin" --out "$results/delta.json"
 check soak env SOAK_PG="$url" SOAK_SECONDS="${HUNT_SOAK_SECONDS:-300}" KYBERSQL="$root/kybersql/src/index.ts" env -u NODE_COMPAT nub "$here/soak.ts"

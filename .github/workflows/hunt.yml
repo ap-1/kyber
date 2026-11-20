@@ -118,10 +118,14 @@ jobs:
           HUNT_FUZZ_ROUNDS: ${{ inputs.fuzz_rounds }}
           HUNT_SETTINGS: ${{ inputs.settings }}
           HUNT_NO_PRELOAD: ${{ inputs.no_preload && '1' || '' }}
+          # Compared, the corpus ran x64's 17 to 19 past the job's time and lost runners mid-part; arm64 compares on every version.
+          HUNT_CORPUS_COMPARE: ${{ matrix.runner == 'ubuntu-24.04-arm' && '1' || '0' }}
         run: .github/scripts/hunt.sh ${{ matrix.version }} "$RUNNER_TEMP/hunt" "$RUNNER_TEMP/results"
       - name: Say what ran
         if: always()
-        run: cat "$RUNNER_TEMP/results/summary.txt" 2> /dev/null | tee -a "$GITHUB_STEP_SUMMARY"
+        run: |
+          cat "$RUNNER_TEMP/results/summary.txt" 2> /dev/null | tee -a "$GITHUB_STEP_SUMMARY"
+          { echo; echo 'Resources, each minute:'; echo '```'; cat "$RUNNER_TEMP/results/resources.txt" 2> /dev/null || true; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
       - name: Keep the evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
