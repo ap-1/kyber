@@ -36,10 +36,13 @@ hold() {
   [ -n "${HUNT_MAX_LOAD:-}" ] || return 0
   while [ "$(uptime | sed -E 's/.*load averages?: *([0-9]+).*/\1/')" -gt "$HUNT_MAX_LOAD" ]; do /bin/sleep 30; done
 }
+# HUNT_ONLY names the parts to run, as a regular expression, for a part to run again. HUNT_SKIP names parts to leave out.
+wanted() {
+  { [ -z "${HUNT_ONLY:-}" ] || [[ "$1" =~ $HUNT_ONLY ]]; } && ! { [ -n "${HUNT_SKIP:-}" ] && [[ "$1" =~ $HUNT_SKIP ]]; }
+}
 check() { # name, then the command: its output goes to <name>.log
   local name="$1"; shift
-  # HUNT_ONLY names the parts to run, as a regular expression, for a part to run again.
-  if [ -n "${HUNT_ONLY:-}" ] && ! [[ "$name" =~ $HUNT_ONLY ]]; then return; fi
+  wanted "$name" || return 0
   hold
   step "$name"
   if "$@" > "$results/$name.log" 2>&1; then echo "  pass" | tee -a "$results/summary.txt"; else echo "  FAIL, see $results/$name.log" | tee -a "$results/summary.txt"; fail=1; fi
@@ -66,7 +69,7 @@ log="/tmp/kyber-cluster-$port.log"
 url="postgres://postgres@127.0.0.1:$port/postgres"
 
 check regress make -C "$work/ext-$version" installcheck PG_CONFIG="$bin/pg_config" PGPORT="$port" PGHOST=/tmp PGUSER=postgres
-if [ -z "${HUNT_ONLY:-}" ] || [[ driver =~ $HUNT_ONLY ]]; then
+if wanted driver; then
   hold
   step "driver suite, with the oracle"
   if (cd "$root/kybersql" && KYBER_TEST_PG="$url" KYBER_TEST_PG_LOG="$log" KYBER_ORACLE=3 nub_ run test) > "$results/driver.log" 2>&1; then echo "  pass" | tee -a "$results/summary.txt"; else echo "  FAIL, see $results/driver.log" | tee -a "$results/summary.txt"; fail=1; fi
