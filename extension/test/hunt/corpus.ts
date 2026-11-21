@@ -24,7 +24,10 @@
 // count the rows rebuilt do not reach is a candidate. So is every other difference, in `compared.json` with both
 // results, and fails the run (`kyber_corpus.compared` has them all). A live query whose channel the worker took for a
 // full table of channels is lost, and compared no further, as is one whose rerun failed when a probe cancelled the
-// worker for a first result past its wait. A step's row goes back as it was even when its check fails, and the server
+// worker for a first result past its wait. A live error whose fresh run returns rows is "raced", not a candidate, when
+// another file's probe held a row of a table the statement reads changed while this one ran: that row can make the
+// statement raise at a state no fresh run here looks at, as a value doubled in a column with no unique index makes a
+// scalar subquery return two rows. A step's row goes back as it was even when its check fails, and the server
 // caps each session's temporary files, since a change can make a file's next statement endless.
 //
 // With --untemp, a file's temporary tables become ordinary ones in a schema of the file's own, since a live query
