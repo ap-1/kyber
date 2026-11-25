@@ -94,7 +94,7 @@ const expected = (e: Error) => /duplicate key|deadlock|could not serialize|viola
 /** What a cancel of the worker does to the rerun it lands on: that live query ends, as the extension's README says. */
 const cancelled = (e: Error) => /^canceling statement due to user request$/.test(e.message);
 /**
- * Postgres's own assertion, in reorderbuffer.c in 18 and 19, with test_decoding as well: a subtransaction's changes streamed, then a change
+ * Postgres's own assertion in reorderbuffer.c (BUG #19839), with test_decoding as well: a subtransaction's changes streamed, then a change
  * later in its transaction that is not whole when decoded (an `INSERT … ON CONFLICT`, or a TOASTed value), which spills the transaction to
  * disk and its emptied subtransaction with it, trips `Assert(txn->final_lsn != InvalidXLogRecPtr)` when the transaction streams again.
  * Release builds delete no file for it and go on. Streaming mode leaves such a write out after a savepoint (`select 1` in its place), so
