@@ -75,7 +75,8 @@ describe("the index by value", { skip }, () => {
       return state;
     };
     const text = "select id from m_plan where k = $1 order by id";
-    const lives = await Promise.all([1, 2, 3].map((k) => sql.watch<{ id: number }>(text, [k])));
+    const coarseClient = sql.as({ settings: { "kyber.qual_capture": "off" } });
+    const lives = await Promise.all([1, 2, 3].map((k) => coarseClient.watch<{ id: number }>(text, [k])));
     await lives[0]!.sync();
     assert.deepEqual((await settled(0)).coarse_queries, []);
     await sql.query("drop index m_plan_k");

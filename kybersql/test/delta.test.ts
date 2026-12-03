@@ -811,7 +811,7 @@ describe("the delta path", { skip }, () => {
     const live = await sql.watch<{ id: number }>(text, [], { key: (r) => r.id });
     const reader = new Reader(live);
     await reader.next();
-    await same(live, text, [], () => sql.query("update delta_small set title = 'c' where id = 2"), delta, "a row outside the filter");
+    await same(live, text, [], () => sql.query("update delta_small set title = 'c' where id = 2"), { reruns: 0, deltas: 0 }, "a row outside the filter is skipped by qpqual");
     await same(live, text, [], () => sql.query("update delta_small set title = 'd' where id = 1"), delta, "a row inside it");
     assert.deepEqual(reader.drain().map((b) => b.events.length), [1], "only the row inside it is an event");
     await live.close();
@@ -1001,7 +1001,7 @@ describe("the delta path", { skip }, () => {
     }
   });
 
-  test("a window with no WHERE, read through an ordered index: every write reaches it, and only one that enters costs a body", async () => {
+  test("a window with no WHERE, read through an ordered index: writes below the watermark are skipped, and one that enters updates it", async () => {
     await sql.query("create table delta_feed (id int primary key, at int not null, body text) with (autovacuum_enabled = false)");
     await sql.query("create index on delta_feed (at desc, id desc)");
     await sql.query("insert into delta_feed select g, g, 'b' from generate_series(1, 2000) g");
@@ -1010,7 +1010,7 @@ describe("the delta path", { skip }, () => {
     const live = await sql.watch<{ id: number }>(text, [], { key: (r) => r.id });
     const reader = new Reader(live);
     await reader.next();
-    await same(live, text, [], () => sql.query("update delta_feed set body = 'x' where id = 10"), delta, "far below");
+    await same(live, text, [], () => sql.query("update delta_feed set body = 'x' where id = 10"), { reruns: 0, deltas: 0 }, "far below watermark");
     assert.equal(reader.drain().length, 0);
     await same(live, text, [], () => sql.query("insert into delta_feed values (3000, 3000, 'new')"), delta, "at the top");
     assert.deepEqual(reader.drain().flatMap((b) => b.events.map((e) => e.kind)).sort(), ["added", "removed"]);

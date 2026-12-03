@@ -27,6 +27,7 @@
  */
 #include "postgres.h"
 
+#include "access/stratnum.h"
 #include "access/htup_details.h"
 #include "access/relscan.h"
 #include "access/skey.h"
@@ -35,6 +36,7 @@
 #include "catalog/catalog.h"
 #include "catalog/namespace.h"
 #include "catalog/pg_aggregate.h"
+#include "catalog/pg_am_d.h"
 #include "catalog/pg_class.h"
 #include "catalog/pg_language.h"
 #include "catalog/pg_namespace.h"
@@ -122,6 +124,33 @@ typedef struct KeySource
 	bool		seen;
 } KeySource;
 
+/* Per-hook state owned by cap_cxt so it remains valid after ExecutorEnd frees es_query_cxt and removes NodeHook from node_hooks. */
+typedef struct CapHookState
+{
+	CapRel	   *rel;
+	/* Plan-independent SeqScan qpqual extraction */
+	bool		use_qual;
+	bool		qual_recorded;
+	/* ORDER BY ... LIMIT N watermark tracking */
+	bool		wm_active;
+	AttrNumber	wm_att;
+	Oid			wm_coltype;
+	Oid			wm_opfn;
+	Oid			wm_coll;
+	Oid			wm_send;
+	int16		wm_typlen;
+	bool		wm_typbyval;
+	bool		wm_limit_seen;
+	bool		wm_no_count;
+	LimitOption wm_limit_opt;
+	int64		wm_count;
+	int64		wm_position;
+	int64		wm_rows_seen;
+	bool		wm_has_last;
+	bool		wm_last_null;
+	Datum		wm_last;
+} CapHookState;
+
 typedef struct NodeHook
 {
 	PlanState  *node;			/* the hash key */
@@ -130,6 +159,8 @@ typedef struct NodeHook
 	CapRel	   *rel;
 	int			nsources;
 	KeySource  *sources;
+	LimitState *wm_limit;		/* only read while es_query_cxt is alive */
+	CapHookState *state;		/* owned by cap_cxt */
 } NodeHook;
 
 /* The nodes one executor state hooked, removed when its memory goes. */
@@ -142,6 +173,7 @@ typedef struct EstateHooks
 static ExecutorStart_hook_type prev_ExecutorStart = NULL;
 
 static bool capturing = false;
+static List *cap_hooks = NIL;	/* NodeHooks active in this capture (for LIMIT watermarks & qual resets) */
 /* Executors started while a probe runs uncaptured, which only a capture could account for; -1 while none is counted. */
 static int	uncaptured_starts = -1;
 static uint64 generation = 0;
@@ -603,6 +635,194 @@ record_key(CapRel *rel, TupleTableSlot *slot)
 		coarsen(rel);
 }
 
+/*
+ * Plan-independent predicate extraction from Scan->plan.qual (qpqual): turns an
+ * unindexed SeqScan with WHERE col = $1 into an exact predicate range instead
+ * of a coarse whole-table watch.
+ */
+static bool
+eval_qual_rhs(Node *rhs, PlanState *ps, Datum *val, bool *isnull, Oid *valtype)
+{
+	if (rhs == NULL)
+		return false;
+	while (IsA(rhs, RelabelType))
+		rhs = (Node *) ((RelabelType *) rhs)->arg;
+	if (IsA(rhs, Const))
+	{
+		Const	   *c = (Const *) rhs;
+
+		*val = c->constvalue;
+		*isnull = c->constisnull;
+		*valtype = c->consttype;
+		return true;
+	}
+	if (IsA(rhs, Param))
+	{
+		Param	   *p = (Param *) rhs;
+		ParamListInfo pli = ps->state ? ps->state->es_param_list_info : NULL;
+
+		if (p->paramkind == PARAM_EXTERN && pli != NULL &&
+			p->paramid >= 1 && p->paramid <= pli->numParams)
+		{
+			ParamExternData prmdata;
+			ParamExternData *prm;
+
+			if (pli->paramFetch != NULL)
+				prm = pli->paramFetch(pli, p->paramid, false, &prmdata);
+			else
+				prm = &pli->params[p->paramid - 1];
+			if (OidIsValid(prm->ptype))
+			{
+				*val = prm->value;
+				*isnull = prm->isnull;
+				*valtype = prm->ptype;
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+static bool
+extract_qual_terms(ScanState *ss, Relation heap, Term **terms_out, int *nterms_out)
+{
+	List	   *quals = ss->ps.plan->qual;
+	Index		scanrelid = ((Scan *) ss->ps.plan)->scanrelid;
+	ListCell   *lc;
+	int			cap = list_length(quals);
+	Term	   *terms;
+	int			n = 0;
+
+	if (cap == 0)
+		return false;
+	terms = palloc0(sizeof(Term) * cap);
+	foreach(lc, quals)
+	{
+		Node	   *q = lfirst(lc);
+
+		if (IsA(q, NullTest))
+		{
+			NullTest   *nt = (NullTest *) q;
+			Node	   *arg = (Node *) nt->arg;
+
+			while (arg && IsA(arg, RelabelType))
+				arg = (Node *) ((RelabelType *) arg)->arg;
+			if (!nt->argisrow && arg && IsA(arg, Var))
+			{
+				Var		   *v = (Var *) arg;
+
+				if (v->varno == scanrelid && v->varattno > 0 &&
+					v->varattno <= RelationGetDescr(heap)->natts &&
+					!TupleDescAttr(RelationGetDescr(heap), v->varattno - 1)->attisdropped)
+				{
+					terms[n].att = v->varattno;
+					terms[n].coltype = TupleDescAttr(RelationGetDescr(heap), v->varattno - 1)->atttypid;
+					terms[n].kind = (nt->nulltesttype == IS_NULL) ? 'n' : 'm';
+					n++;
+				}
+			}
+		}
+		else if (IsA(q, OpExpr))
+		{
+			OpExpr	   *op = (OpExpr *) q;
+			Node	   *a;
+			Node	   *b;
+			Var		   *v = NULL;
+			Node	   *other = NULL;
+			Oid			opno = op->opno;
+
+			if (list_length(op->args) != 2)
+				continue;
+			a = linitial(op->args);
+			b = lsecond(op->args);
+			while (a && IsA(a, RelabelType))
+				a = (Node *) ((RelabelType *) a)->arg;
+			while (b && IsA(b, RelabelType))
+				b = (Node *) ((RelabelType *) b)->arg;
+			if (a && IsA(a, Var) && ((Var *) a)->varno == scanrelid && ((Var *) a)->varattno > 0)
+			{
+				v = (Var *) a;
+				other = b;
+			}
+			else if (b && IsA(b, Var) && ((Var *) b)->varno == scanrelid && ((Var *) b)->varattno > 0)
+			{
+				opno = get_commutator(op->opno);
+				if (!OidIsValid(opno))
+					continue;
+				v = (Var *) b;
+				other = a;
+			}
+			if (v != NULL && other != NULL && v->varattno <= RelationGetDescr(heap)->natts &&
+				!TupleDescAttr(RelationGetDescr(heap), v->varattno - 1)->attisdropped)
+			{
+				Datum		val;
+				bool		isnull;
+				Oid			valtype;
+				Oid			fn = get_opcode(opno);
+				Oid			send;
+
+				if (!OidIsValid(fn) || func_volatile(fn) != PROVOLATILE_IMMUTABLE)
+					continue;
+				if (!eval_qual_rhs(other, &ss->ps, &val, &isnull, &valtype))
+					continue;
+				if (isnull)
+				{
+					if (func_strict(fn))
+					{
+						if (terms_out)
+							*terms_out = NULL;
+						if (nterms_out)
+							*nterms_out = -1;
+						return true;
+					}
+					continue;
+				}
+				if (!binary_io(valtype, &send))
+					continue;
+				terms[n].att = v->varattno;
+				terms[n].coltype = TupleDescAttr(RelationGetDescr(heap), v->varattno - 1)->atttypid;
+				terms[n].fn = fn;
+				terms[n].coll = op->inputcollid;
+				terms[n].type = valtype;
+				terms[n].kind = 'v';
+				terms[n].value = binary_hex(send, val);
+				n++;
+			}
+		}
+	}
+	if (n == 0)
+		return false;
+	if (terms_out)
+		*terms_out = terms;
+	if (nterms_out)
+		*nterms_out = n;
+	return true;
+}
+
+static void
+record_qual_range(CapRel *rel, ScanState *ss, Relation heap)
+{
+	Term	   *terms = NULL;
+	int			n = 0;
+
+	if (!extract_qual_terms(ss, heap, &terms, &n))
+	{
+		coarsen(rel);
+		return;
+	}
+	if (n < 0)
+		return;					/* strictly empty range */
+	{
+		Range	   *range = palloc(sizeof(Range));
+
+		range->nterms = n;
+		range->terms = terms;
+		rel->ranges = lappend(rel->ranges, range);
+		if (list_length(rel->ranges) > MAX_RANGES_PER_REL)
+			coarsen(rel);
+	}
+}
+
 /* Every hooked scan runs through here: the scan, then what it read. */
 static TupleTableSlot *
 observe(PlanState *node)
@@ -617,8 +837,14 @@ observe(PlanState *node)
 	{
 		MemoryContext old = MemoryContextSwitchTo(cap_run_cxt);
 		Relation	heap = ((ScanState *) node)->ss_currentRelation;
+		CapHookState *st = h->state;
 		int			i;
 
+		if (st != NULL && st->use_qual && !st->qual_recorded)
+		{
+			record_qual_range(h->rel, (ScanState *) node, heap);
+			st->qual_recorded = true;
+		}
 		for (i = 0; i < h->nsources && !h->rel->coarse; i++)
 		{
 			ScanKey		keys;
@@ -628,10 +854,33 @@ observe(PlanState *node)
 			/* A scan whose runtime keys were never computed read nothing with them. */
 			source_keys(&h->sources[i], &keys, &index, &ready);
 			if (ready && keys_changed(&h->sources[i]))
-				record_range(h->rel, &h->sources[i], heap);
+			{
+				if (h->sources[i].nkeys > 0 || st == NULL || !st->wm_active)
+					record_range(h->rel, &h->sources[i], heap);
+			}
 		}
 		if (!TupIsNull(slot))
-			record_key(h->rel, ((ScanState *) node)->ss_ScanTupleSlot);
+		{
+			TupleTableSlot *scanslot = ((ScanState *) node)->ss_ScanTupleSlot;
+
+			record_key(h->rel, scanslot);
+			if (h->wm_limit != NULL && st != NULL && st->wm_active && st->wm_att > 0 &&
+				scanslot != NULL && !TupIsNull(scanslot))
+			{
+				bool		isnull;
+				Datum		d = slot_getattr(scanslot, st->wm_att, &isnull);
+
+				st->wm_rows_seen++;
+				st->wm_no_count = h->wm_limit->noCount;
+				st->wm_limit_opt = h->wm_limit->limitOption;
+				st->wm_count = h->wm_limit->count;
+				st->wm_limit_seen = true;
+				st->wm_has_last = true;
+				st->wm_last_null = isnull;
+				if (!isnull)
+					st->wm_last = st->wm_typbyval ? d : datumCopy(d, false, st->wm_typlen);
+			}
+		}
 		MemoryContextSwitchTo(old);
 	}
 	return slot;
@@ -648,7 +897,20 @@ forget_hooks(void *arg)
 	foreach(lc, eh->nodes)
 	{
 		PlanState  *node = lfirst(lc);
+		NodeHook   *h = hash_search(node_hooks, &node, HASH_FIND, NULL);
 
+		if (h != NULL && h->wm_limit != NULL && h->state != NULL &&
+			capturing && h->generation == generation)
+		{
+			CapHookState *st = h->state;
+
+			st->wm_no_count = h->wm_limit->noCount;
+			st->wm_limit_opt = h->wm_limit->limitOption;
+			st->wm_count = h->wm_limit->count;
+			st->wm_position = h->wm_limit->position;
+			st->wm_limit_seen = true;
+			h->wm_limit = NULL;
+		}
 		hash_search(node_hooks, &node, HASH_REMOVE, NULL);
 	}
 }
@@ -709,6 +971,7 @@ hook_node(PlanState *node, CapRel *rel, List *sources, EstateHooks *eh)
 	h = hash_search(node_hooks, &node, HASH_ENTER, &found);
 	if (found)
 		return;
+	memset((char *) h + sizeof(PlanState *), 0, sizeof(NodeHook) - sizeof(PlanState *));
 	h->original = node->ExecProcNodeReal;
 	h->generation = generation;
 	h->rel = rel;
@@ -716,7 +979,10 @@ hook_node(PlanState *node, CapRel *rel, List *sources, EstateHooks *eh)
 	h->sources = MemoryContextAllocZero(cap_cxt, sizeof(KeySource) * (h->nsources + 1));
 	foreach(lc, sources)
 		key_source(&h->sources[i++], lfirst(lc), ((ScanState *) node)->ss_currentRelation);
+	h->state = MemoryContextAllocZero(cap_cxt, sizeof(CapHookState));
+	h->state->rel = rel;
 	cap_sources = lappend(cap_sources, h->sources);
+	cap_hooks = lappend(cap_hooks, h->state);
 	ExecSetExecProcNode(node, observe);
 	{
 		MemoryContext old = MemoryContextSwitchTo(GetMemoryChunkContext(eh));
@@ -736,6 +1002,34 @@ instrument(PlanState *ps, void *context)
 	switch (nodeTag(ps))
 	{
 		case T_SeqScanState:
+			{
+				Relation	heap = ((ScanState *) ps)->ss_currentRelation;
+
+				if (kyber_qual_capture && ps->plan->qual != NIL)
+				{
+					MemoryContext old = MemoryContextSwitchTo(cap_run_cxt);
+					bool		has_q = extract_qual_terms((ScanState *) ps, heap, NULL, NULL);
+
+					MemoryContextSwitchTo(old);
+					if (has_q)
+					{
+						CapRel	   *rel = note_rel(heap, false);
+
+						if (!rel->coarse)
+						{
+							NodeHook   *h;
+
+							hook_node(ps, rel, NIL, eh);
+							h = hash_search(node_hooks, &ps, HASH_FIND, NULL);
+							if (h && h->state)
+								h->state->use_qual = true;
+						}
+						break;
+					}
+				}
+				note_rel(heap, true);
+				break;
+			}
 		case T_TidScanState:
 		case T_TidRangeScanState:
 		case T_IndexOnlyScanState:
@@ -747,7 +1041,11 @@ instrument(PlanState *ps, void *context)
 			break;
 		case T_IndexScanState:
 			{
-				CapRel	   *rel = note_rel(((ScanState *) ps)->ss_currentRelation, false);
+				CapRel	   *rel;
+
+				if (node_hooks != NULL && hash_search(node_hooks, &ps, HASH_FIND, NULL) != NULL)
+					break;
+				rel = note_rel(((ScanState *) ps)->ss_currentRelation, false);
 
 				if (!rel->coarse)
 					hook_node(ps, rel, list_make1(ps), eh);
@@ -765,6 +1063,70 @@ instrument(PlanState *ps, void *context)
 					hook_node(ps, rel, sources, eh);
 				break;
 			}
+		case T_LimitState:
+			/* Attach ORDER BY ... LIMIT N watermark tracking onto a direct unfiltered ordered IndexScan child */
+			if (kyber_qual_capture &&
+				((Limit *) ps->plan)->limitOffset == NULL &&
+				outerPlanState(ps) != NULL &&
+				IsA(outerPlanState(ps), IndexScanState))
+			{
+				IndexScanState *iss = (IndexScanState *) outerPlanState(ps);
+				Relation	index = iss->iss_RelationDesc;
+				Relation	heap = iss->ss.ss_currentRelation;
+
+				if (index != NULL && heap != NULL &&
+					iss->iss_NumScanKeys == 0 && iss->iss_NumRuntimeKeys == 0 &&
+					index->rd_rel->relam == BTREE_AM_OID &&
+					index->rd_index->indnkeyatts >= 1 &&
+					index->rd_index->indkey.values[0] > 0)
+				{
+					AttrNumber	att = index->rd_index->indkey.values[0];
+					Form_pg_attribute attr = TupleDescAttr(RelationGetDescr(heap), att - 1);
+					Oid			coltype = attr->atttypid;
+					Oid			opfamily = index->rd_opfamily[0];
+					Oid			opcintype = index->rd_opcintype[0];
+					ScanDirection dir = ((IndexScan *) iss->ss.ps.plan)->indexorderdir;
+					bool		desc_col = (index->rd_indoption[0] & INDOPTION_DESC) != 0;
+					bool		eff_desc = ScanDirectionIsBackward(dir) ? !desc_col : desc_col;
+					bool		nulls_first = (index->rd_indoption[0] & INDOPTION_NULLS_FIRST) != 0;
+					bool		eff_nulls_first = ScanDirectionIsBackward(dir) ? !nulls_first : nulls_first;
+					StrategyNumber strat = eff_desc
+						? BTGreaterEqualStrategyNumber : BTLessEqualStrategyNumber;
+					Oid			opno = get_opfamily_member(opfamily, opcintype, opcintype, strat);
+					Oid			opfn = OidIsValid(opno) ? get_opcode(opno) : InvalidOid;
+					Oid			send;
+
+					if (!attr->attisdropped &&
+						(!eff_nulls_first || attr->attnotnull) &&
+						OidIsValid(opfn) && func_volatile(opfn) == PROVOLATILE_IMMUTABLE &&
+						binary_io(coltype, &send))
+					{
+						CapRel	   *rel = note_rel(heap, false);
+
+						if (!rel->coarse)
+						{
+							NodeHook   *h;
+
+							hook_node((PlanState *) iss, rel, list_make1(iss), eh);
+							h = hash_search(node_hooks, &iss, HASH_FIND, NULL);
+							if (h != NULL && h->state != NULL)
+							{
+								CapHookState *st = h->state;
+
+								h->wm_limit = (LimitState *) ps;
+								st->wm_active = true;
+								st->wm_att = att;
+								st->wm_coltype = coltype;
+								st->wm_opfn = opfn;
+								st->wm_coll = index->rd_indcollation[0];
+								st->wm_send = send;
+								get_typlenbyval(coltype, &st->wm_typlen, &st->wm_typbyval);
+							}
+						}
+					}
+				}
+			}
+			break;
 		case T_ForeignScanState:
 			refuse("The query reads a foreign table, whose changes logical decoding does not report");
 			break;
@@ -2453,6 +2815,7 @@ void
 kyber_capture_reset(void)
 {
 	capturing = false;
+	cap_hooks = NIL;
 	cap_rels = NIL;
 	cap_depends = NIL;
 	cap_calls_bodies = false;
@@ -2546,6 +2909,17 @@ kyber_capture_next_run(void)
 		for (src = lfirst(lc); src->ps != NULL; src++)
 			src->seen = false;
 	}
+	foreach(lc, cap_hooks)
+	{
+		CapHookState *st = lfirst(lc);
+
+		st->qual_recorded = false;
+		st->wm_limit_seen = false;
+		st->wm_rows_seen = 0;
+		st->wm_position = 0;
+		st->wm_has_last = false;
+		st->wm_last_null = false;
+	}
 }
 
 static void
@@ -2590,6 +2964,49 @@ kyber_capture_end(StringInfo readset)
 
 	if (!capturing && cap_refused == NULL)
 		return;
+	/* Apply ORDER BY ... LIMIT N watermarks for full windows before serializing read set */
+	if (cap_hooks != NIL && cap_run_cxt != NULL)
+	{
+		MemoryContext old = MemoryContextSwitchTo(cap_run_cxt);
+
+		foreach(lc, cap_hooks)
+		{
+			CapHookState *st = lfirst(lc);
+
+			if (!st->wm_active || st->rel->coarse)
+				continue;
+			if (st->wm_limit_seen && !st->wm_no_count && st->wm_limit_opt == LIMIT_OPTION_COUNT &&
+				st->wm_count > 0 && Max(st->wm_position, st->wm_rows_seen) >= st->wm_count &&
+				st->wm_has_last && !st->wm_last_null)
+			{
+				Term		wt;
+
+				memset(&wt, 0, sizeof(wt));
+				wt.att = st->wm_att;
+				wt.coltype = st->wm_coltype;
+				wt.fn = st->wm_opfn;
+				wt.coll = st->wm_coll;
+				wt.type = st->wm_coltype;
+				wt.kind = 'v';
+				wt.value = binary_hex(st->wm_send, st->wm_last);
+
+				if (st->rel->ranges == NIL)
+				{
+					Range	   *r = palloc(sizeof(Range));
+
+					r->nterms = 1;
+					r->terms = palloc(sizeof(Term));
+					r->terms[0] = wt;
+					st->rel->ranges = lappend(st->rel->ranges, r);
+				}
+			}
+			else if (st->rel->ranges == NIL)
+			{
+				coarsen(st->rel);
+			}
+		}
+		MemoryContextSwitchTo(old);
+	}
 	kyber_capture_snapshot(readset);
 	foreach(lc, cap_depends)
 		appendStringInfo(readset, "D %u\n", lfirst_oid(lc));

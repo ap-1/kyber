@@ -61,6 +61,9 @@ int			kyber_delta_probation = 64;
 int			kyber_delta_scrub_share = 2;
 int			kyber_pass_gap_ms = 0;
 
+/* Whether SeqScan qpqual predicates and ORDER BY ... LIMIT N watermarks bound read sets. */
+bool		kyber_qual_capture = true;
+
 #ifdef KYBER_FAULTS
 /* A build for tests only: how many values the delta path is to build wrong, so that a test can see the check find them. */
 int			kyber_delta_faults = 0;
@@ -152,6 +155,10 @@ _PG_init(void)
 							"The most the worker waits after a pass that did something before the next, while commits come at two or more to such a gap, so that they share one batch; 0 for never.",
 							"Read by the worker. Each commit waits at most this long more to be reflected; with commits fewer than that, nothing waits.",
 							&kyber_pass_gap_ms, 0, 0, 1000, PGC_SUSET, GUC_UNIT_MS, NULL, NULL, NULL);
+	DefineCustomBoolVariable("kyber.qual_capture",
+							 "Whether to extract SeqScan WHERE predicates (qpqual) and ORDER BY ... LIMIT N watermarks into read sets.",
+							 "Eliminates false wakeups on unindexed filters and historical writes outside top-N ordered windows.",
+							 &kyber_qual_capture, true, PGC_USERSET, 0, NULL, NULL, NULL);
 #ifdef KYBER_FAULTS
 	/* Only in a build made with -DKYBER_FAULTS, for its tests: a release build has no such setting. */
 	DefineCustomIntVariable("kyber.delta_faults",

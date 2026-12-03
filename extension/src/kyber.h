@@ -64,6 +64,7 @@ extern int kyber_delta_check_seconds;
 extern int kyber_delta_probation;
 extern int kyber_delta_scrub_share;
 extern int kyber_pass_gap_ms;
+extern bool kyber_qual_capture;
 #ifdef KYBER_FAULTS
 /* A build for tests only (-DKYBER_FAULTS): how many values the delta path builds wrong, from kyber.delta_faults. */
 extern int kyber_delta_faults;

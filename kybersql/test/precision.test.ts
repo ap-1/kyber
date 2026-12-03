@@ -207,4 +207,75 @@ describe("kyber's precision", { skip }, () => {
   test("a system catalog is refused", async () => {
     await assert.rejects(sql.watch(`select count(*) from pg_class`), (e) => e instanceof LiveError && /system catalog/.test(e.message));
   });
+
+  test("unindexed SeqScan qpqual suppresses writes outside WHERE predicates", async () => {
+    await sql.query(`create table px_seq (id int primary key, owner text, tag text)`);
+    await sql.query(`insert into px_seq select g, 'u' || (g % 20), case when g % 5 = 0 then null else 't' || g end from generate_series(1, 200) g`);
+    await sql.query(`analyze px_seq`);
+
+    const plan = await sql.query<{ "QUERY PLAN": string }>(`explain select id, tag from px_seq where owner = 'u3' and tag is not null order by id`);
+    assert.ok(plan.some((r) => r["QUERY PLAN"].includes("Seq Scan")), `expected Seq Scan, got: ${JSON.stringify(plan)}`);
+
+    const live = await sql.watch<{ id: number; tag: string }>(`select id, tag from px_seq where owner = 'u3' and tag is not null order by id`, [], { key: (r) => r.id });
+    const reader = new Reader(live);
+    await reader.next();
+    const runs = await settled(live);
+
+    // Other owner and NULL tag for same owner should not rerun.
+    await sql.query(`insert into px_seq values (9001, 'u4', 'other')`);
+    await sql.query(`insert into px_seq values (9002, 'u3', null)`);
+    await reader.none(300);
+    assert.equal(await settled(live), runs, "writes outside unindexed qpqual reran the query");
+
+    // Matching write must wake and deliver.
+    await sql.query(`insert into px_seq values (9003, 'u3', 'match')`);
+    const b = await reader.next();
+    assert.deepEqual(b.events.map((e) => e.kind), ["added"]);
+    await live.close();
+  });
+
+  test("ORDER BY ... LIMIT N watermarks suppress historical writes on ASC, DESC, and partial windows", async () => {
+    await sql.query(`create table px_feed (id int primary key, score int not null, title text)`);
+    await sql.query(`create index px_feed_score_desc on px_feed (score desc, id desc)`);
+    await sql.query(`insert into px_feed select g, g, 'p' || g from generate_series(1, 500) g`);
+    await sql.query(`analyze px_feed`);
+
+    // 1. Backward scan on ASC PK index (ORDER BY id DESC LIMIT 5)
+    const descPk = await sql.watch<{ id: number }>(`select id, title from px_feed order by id desc limit 5`, [], { key: (r) => r.id });
+    const r1 = new Reader(descPk);
+    await r1.next();
+    const runs1 = await settled(descPk);
+    await sql.query(`update px_feed set title = 'old' where id = 10`);
+    await sql.query(`insert into px_feed values (-1, -1, 'older')`);
+    await r1.none(300);
+    assert.equal(await settled(descPk), runs1, "writes below DESC PK watermark reran the query");
+    await sql.query(`insert into px_feed values (501, 501, 'newest')`);
+    const next1 = await r1.next();
+    assert.equal(next1.value[0]!.id, 501);
+    await descPk.close();
+
+    // 2. Forward scan on explicit DESC index (ORDER BY score DESC, id DESC LIMIT 5)
+    const descIdx = await sql.watch<{ id: number }>(`select id, score from px_feed order by score desc, id desc limit 5`, [], { key: (r) => r.id });
+    const r2 = new Reader(descIdx);
+    await r2.next();
+    const runs2 = await settled(descIdx);
+    await sql.query(`update px_feed set title = 'low' where id = 20`);
+    await r2.none(300);
+    assert.equal(await settled(descIdx), runs2, "writes below DESC index watermark reran the query");
+    await sql.query(`insert into px_feed values (502, 600, 'top-score')`);
+    const next2 = await r2.next();
+    assert.equal(next2.value[0]!.id, 502);
+    await descIdx.close();
+
+    // 3. Under-full window (< LIMIT N rows) must NOT miss new inserts
+    await sql.query(`create table px_few (id int primary key, title text)`);
+    await sql.query(`insert into px_few values (10, 'ten')`);
+    const partial = await sql.watch<{ id: number }>(`select id, title from px_few order by id desc limit 5`, [], { key: (r) => r.id });
+    const r3 = new Reader(partial);
+    await r3.next();
+    await sql.query(`insert into px_few values (5, 'five')`);
+    const next3 = await r3.next();
+    assert.deepEqual(next3.value.map((r) => r.id), [10, 5]);
+    await partial.close();
+  });
 });
