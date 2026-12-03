@@ -37,6 +37,7 @@
 #include "catalog/namespace.h"
 #include "catalog/pg_aggregate.h"
 #include "catalog/pg_am_d.h"
+#include "catalog/pg_amop.h"
 #include "catalog/pg_class.h"
 #include "catalog/pg_language.h"
 #include "catalog/pg_namespace.h"
@@ -167,6 +168,7 @@ typedef struct NodeHook
 typedef struct EstateHooks
 {
 	MemoryContextCallback cb;
+	PlanState  *root;
 	List	   *nodes;
 } EstateHooks;
 
@@ -638,8 +640,38 @@ record_key(CapRel *rel, TupleTableSlot *slot)
 /*
  * Plan-independent predicate extraction from Scan->plan.qual (qpqual): turns an
  * unindexed SeqScan with WHERE col = $1 into an exact predicate range instead
- * of a coarse whole-table watch.
+ * of a coarse whole-table watch. Restricted to built-in strict immutable B-tree
+ * comparison operators so user-defined or error-throwing operators (such as
+ * regex ~) never execute inside the decoder.
  */
+static bool
+op_is_builtin_btree(Oid opno, Oid fn)
+{
+	CatCList   *catlist;
+	int			i;
+	bool		ok = false;
+
+	if (!OidIsValid(fn) || fn >= FirstNormalObjectId ||
+		!func_strict(fn) || func_volatile(fn) != PROVOLATILE_IMMUTABLE)
+		return false;
+	catlist = SearchSysCacheList1(AMOPOPID, ObjectIdGetDatum(opno));
+	for (i = 0; i < catlist->n_members; i++)
+	{
+		Form_pg_amop amop = (Form_pg_amop) GETSTRUCT(&catlist->members[i]->tuple);
+
+		if (amop->amopmethod == BTREE_AM_OID &&
+			amop->amoppurpose == AMOP_SEARCH &&
+			amop->amopstrategy >= BTLessStrategyNumber &&
+			amop->amopstrategy <= BTGreaterStrategyNumber)
+		{
+			ok = true;
+			break;
+		}
+	}
+	ReleaseSysCacheList(catlist);
+	return ok;
+}
+
 static bool
 eval_qual_rhs(Node *rhs, PlanState *ps, Datum *val, bool *isnull, Oid *valtype)
 {
@@ -684,18 +716,44 @@ eval_qual_rhs(Node *rhs, PlanState *ps, Datum *val, bool *isnull, Oid *valtype)
 }
 
 static bool
+has_qual_rhs_shape(Node *rhs, Oid *valtype)
+{
+	if (rhs == NULL)
+		return false;
+	while (IsA(rhs, RelabelType))
+		rhs = (Node *) ((RelabelType *) rhs)->arg;
+	if (IsA(rhs, Const))
+	{
+		*valtype = ((Const *) rhs)->consttype;
+		return OidIsValid(*valtype);
+	}
+	if (IsA(rhs, Param))
+	{
+		Param	   *p = (Param *) rhs;
+
+		if (p->paramkind == PARAM_EXTERN && OidIsValid(p->paramtype))
+		{
+			*valtype = p->paramtype;
+			return true;
+		}
+	}
+	return false;
+}
+
+static bool
 extract_qual_terms(ScanState *ss, Relation heap, Term **terms_out, int *nterms_out)
 {
 	List	   *quals = ss->ps.plan->qual;
 	Index		scanrelid = ((Scan *) ss->ps.plan)->scanrelid;
 	ListCell   *lc;
 	int			cap = list_length(quals);
-	Term	   *terms;
+	Term	   *terms = NULL;
 	int			n = 0;
 
 	if (cap == 0)
 		return false;
-	terms = palloc0(sizeof(Term) * cap);
+	if (terms_out != NULL)
+		terms = palloc0(sizeof(Term) * cap);
 	foreach(lc, quals)
 	{
 		Node	   *q = lfirst(lc);
@@ -715,9 +773,12 @@ extract_qual_terms(ScanState *ss, Relation heap, Term **terms_out, int *nterms_o
 					v->varattno <= RelationGetDescr(heap)->natts &&
 					!TupleDescAttr(RelationGetDescr(heap), v->varattno - 1)->attisdropped)
 				{
-					terms[n].att = v->varattno;
-					terms[n].coltype = TupleDescAttr(RelationGetDescr(heap), v->varattno - 1)->atttypid;
-					terms[n].kind = (nt->nulltesttype == IS_NULL) ? 'n' : 'm';
+					if (terms != NULL)
+					{
+						terms[n].att = v->varattno;
+						terms[n].coltype = TupleDescAttr(RelationGetDescr(heap), v->varattno - 1)->atttypid;
+						terms[n].kind = (nt->nulltesttype == IS_NULL) ? 'n' : 'm';
+					}
 					n++;
 				}
 			}
@@ -758,29 +819,40 @@ extract_qual_terms(ScanState *ss, Relation heap, Term **terms_out, int *nterms_o
 				Datum		val;
 				bool		isnull;
 				Oid			valtype;
+				Oid			coltype = TupleDescAttr(RelationGetDescr(heap), v->varattno - 1)->atttypid;
 				Oid			fn = get_opcode(opno);
 				Oid			send;
 
-				if (!OidIsValid(fn) || func_volatile(fn) != PROVOLATILE_IMMUTABLE)
+				if (!op_is_builtin_btree(opno, fn))
 					continue;
+				/* At ExecutorStart time (terms_out == NULL), external probe params may still hold placeholder 0: inspect AST shape only. */
+				if (terms == NULL)
+				{
+					if (!has_qual_rhs_shape(other, &valtype))
+						continue;
+					if (get_typtype(coltype) == TYPTYPE_PSEUDO ||
+						get_typtype(valtype) == TYPTYPE_PSEUDO ||
+						!binary_io(valtype, &send))
+						continue;
+					n++;
+					continue;
+				}
 				if (!eval_qual_rhs(other, &ss->ps, &val, &isnull, &valtype))
 					continue;
 				if (isnull)
 				{
-					if (func_strict(fn))
-					{
-						if (terms_out)
-							*terms_out = NULL;
-						if (nterms_out)
-							*nterms_out = -1;
-						return true;
-					}
-					continue;
+					if (terms_out)
+						*terms_out = NULL;
+					if (nterms_out)
+						*nterms_out = -1;
+					return true;
 				}
-				if (!binary_io(valtype, &send))
+				if (get_typtype(coltype) == TYPTYPE_PSEUDO ||
+					get_typtype(valtype) == TYPTYPE_PSEUDO ||
+					!binary_io(valtype, &send))
 					continue;
 				terms[n].att = v->varattno;
-				terms[n].coltype = TupleDescAttr(RelationGetDescr(heap), v->varattno - 1)->atttypid;
+				terms[n].coltype = coltype;
 				terms[n].fn = fn;
 				terms[n].coll = op->inputcollid;
 				terms[n].type = valtype;
@@ -875,8 +947,12 @@ observe(PlanState *node)
 				st->wm_limit_opt = h->wm_limit->limitOption;
 				st->wm_count = h->wm_limit->count;
 				st->wm_limit_seen = true;
+				if (st->wm_has_last && !st->wm_last_null && !st->wm_typbyval &&
+					st->wm_last != (Datum) 0)
+					pfree(DatumGetPointer(st->wm_last));
 				st->wm_has_last = true;
 				st->wm_last_null = isnull;
+				st->wm_last = (Datum) 0;
 				if (!isnull)
 					st->wm_last = st->wm_typbyval ? d : datumCopy(d, false, st->wm_typlen);
 			}
@@ -1064,8 +1140,9 @@ instrument(PlanState *ps, void *context)
 				break;
 			}
 		case T_LimitState:
-			/* Attach ORDER BY ... LIMIT N watermark tracking onto a direct unfiltered ordered IndexScan child */
+			/* Attach ORDER BY ... LIMIT N watermark tracking onto a top-level Limit over a direct unfiltered ordered IndexScan */
 			if (kyber_qual_capture &&
+				ps == eh->root &&
 				((Limit *) ps->plan)->limitOffset == NULL &&
 				outerPlanState(ps) != NULL &&
 				IsA(outerPlanState(ps), IndexScanState))
@@ -1097,8 +1174,10 @@ instrument(PlanState *ps, void *context)
 					Oid			send;
 
 					if (!attr->attisdropped &&
+						get_typtype(coltype) != TYPTYPE_PSEUDO &&
 						(!eff_nulls_first || attr->attnotnull) &&
-						OidIsValid(opfn) && func_volatile(opfn) == PROVOLATILE_IMMUTABLE &&
+						OidIsValid(opfn) && opfn < FirstNormalObjectId &&
+						func_strict(opfn) && func_volatile(opfn) == PROVOLATILE_IMMUTABLE &&
 						binary_io(coltype, &send))
 					{
 						CapRel	   *rel = note_rel(heap, false);
@@ -2791,6 +2870,7 @@ kyber_ExecutorStart(QueryDesc *queryDesc, int eflags)
 
 		eh->cb.func = forget_hooks;
 		eh->cb.arg = eh;
+		eh->root = queryDesc->planstate;
 		MemoryContextRegisterResetCallback(qcxt, &eh->cb);
 		old = MemoryContextSwitchTo(cap_cxt);
 		note_depends(queryDesc->plannedstmt, queryDesc->params);
@@ -2919,6 +2999,7 @@ kyber_capture_next_run(void)
 		st->wm_position = 0;
 		st->wm_has_last = false;
 		st->wm_last_null = false;
+		st->wm_last = (Datum) 0;
 	}
 }
 
@@ -2980,6 +3061,7 @@ kyber_capture_end(StringInfo readset)
 				st->wm_has_last && !st->wm_last_null)
 			{
 				Term		wt;
+				Range	   *r;
 
 				memset(&wt, 0, sizeof(wt));
 				wt.att = st->wm_att;
@@ -2990,17 +3072,15 @@ kyber_capture_end(StringInfo readset)
 				wt.kind = 'v';
 				wt.value = binary_hex(st->wm_send, st->wm_last);
 
-				if (st->rel->ranges == NIL)
-				{
-					Range	   *r = palloc(sizeof(Range));
-
-					r->nterms = 1;
-					r->terms = palloc(sizeof(Term));
-					r->terms[0] = wt;
-					st->rel->ranges = lappend(st->rel->ranges, r);
-				}
+				r = palloc(sizeof(Range));
+				r->nterms = 1;
+				r->terms = palloc(sizeof(Term));
+				r->terms[0] = wt;
+				st->rel->ranges = lappend(st->rel->ranges, r);
+				if (list_length(st->rel->ranges) > MAX_RANGES_PER_REL)
+					coarsen(st->rel);
 			}
-			else if (st->rel->ranges == NIL)
+			else
 			{
 				coarsen(st->rel);
 			}

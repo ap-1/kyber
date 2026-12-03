@@ -277,5 +277,44 @@ describe("kyber's precision", { skip }, () => {
     const next3 = await r3.next();
     assert.deepEqual(next3.value.map((r) => r.id), [10, 5]);
     await partial.close();
+
+    // 4. UNION ALL combining an equality lookup with an ORDER BY ... LIMIT N scan on the same table must never drop the watermark or miss partial-window inserts
+    const unionLive = await sql.watch<{ id: number }>(
+      `(select id from px_few where id = 10) union all (select id from px_few order by id desc limit 5)`,
+      [],
+    );
+    const r4 = new Reader(unionLive);
+    await r4.next();
+    await sql.query(`insert into px_few values (20, 'twenty')`);
+    const next4 = await r4.next();
+    assert.ok(next4.value.some((r) => r.id === 20), "UNION ALL missed insert into second LIMIT branch");
+    await unionLive.close();
+
+    // 5. Nested LATERAL LIMIT must not treat cumulative rows across iterations as a full top-level watermark
+    await sql.query(`create table px_lat_a (id int primary key)`);
+    await sql.query(`create table px_lat_b (id int primary key, title text)`);
+    await sql.query(`insert into px_lat_a values (1), (2)`);
+    await sql.query(`insert into px_lat_b values (10, 'ten')`);
+    const lat = await sql.watch<{ aid: number; bid: number }>(
+      `select a.id as aid, b.id as bid from px_lat_a a cross join lateral (select id from px_lat_b order by id desc limit 2) b order by 1, 2`,
+      [],
+    );
+    const r5 = new Reader(lat);
+    await r5.next();
+    await sql.query(`insert into px_lat_b values (5, 'five')`);
+    const next5 = await r5.next();
+    assert.deepEqual(next5.value, [{ aid: 1, bid: 5 }, { aid: 1, bid: 10 }, { aid: 2, bid: 5 }, { aid: 2, bid: 10 }]);
+    await lat.close();
+
+    // 6. Non-B-tree immutable operator (regex ~) on a SeqScan must fall back safely without executing regex in the decoder
+    await sql.query(`create table px_rx (id int primary key, body text)`);
+    await sql.query(`insert into px_rx values (1, 'ok')`);
+    const rx = await sql.watch<{ id: number }>(`select id from px_rx where body ~ '^ok' order by id`, [], { key: (r) => r.id });
+    const r6 = new Reader(rx);
+    await r6.next();
+    await sql.query(`insert into px_rx values (2, 'ok2')`);
+    const next6 = await r6.next();
+    assert.deepEqual(next6.value.map((r) => r.id), [1, 2]);
+    await rx.close();
   });
 });

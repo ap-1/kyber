@@ -1772,18 +1772,28 @@ describe("the delta path", { skip }, () => {
       for (const [i, l] of lives.entries()) assert.deepEqual(l.data, members.has(i + 1) ? all : [], `${what}: identity ${i + 1}`);
     };
     // The first change ties the classification to the plan; from the second the probes serve.
+    // On a non-preloaded server all three inserts can land in one batch, so an invalidation
+    // (such as autovacuum) meeting insert 51 or that batch re-runs all members instead of
+    // probing (counted in delta_revalidations); wait it out as byPath() does.
     await sql.query("insert into delta_msg values (51, 1, 'new')");
     await check("a message");
-    const a = await server();
-    for (let i = 52; i < 55; i++) await sql.query("insert into delta_msg values ($1, 1, 'new')", [i]);
-    await check("three more");
-    const b = await server();
-    assert.ok(b.reruns - a.reruns <= b.delta_revalidations - a.delta_revalidations, `no identity ran but for an invalidation counted: ${b.reruns - a.reruns} runs`);
-    assert.ok(b.deltas - a.deltas >= 10, `the members' windows took the messages: ${b.deltas - a.deltas} deltas`);
+    let nextId = 52;
+    for (let tries = 0; ; tries++) {
+      const a = await server();
+      for (let k = 0; k < 3; k++) await sql.query("insert into delta_msg values ($1, 1, 'new')", [nextId++]);
+      await check("three more");
+      const b = await server();
+      const ran = b.reruns - a.reruns;
+      const counted = b.delta_revalidations - a.delta_revalidations;
+      const took = b.deltas - a.deltas;
+      assert.ok(ran <= counted, `no identity ran but for an invalidation counted: ${ran} runs (${counted} counted)`);
+      if (took >= 10) break;
+      assert.ok(tries < 4 && ran > 0 && ran <= counted, `the members' windows took the messages: ${took} deltas (${ran} runs, ${counted} counted)`);
+    }
     await sql.query("delete from delta_member where u = 1");
     await check("a member gone");
     await sql.query("insert into delta_member values (1, 2)");
-    await sql.query("insert into delta_msg values (60, 1, 'after')");
+    await sql.query("insert into delta_msg values (100, 1, 'after')");
     await check("a member come");
     await Promise.all(lives.map((l) => l.close()));
   });
