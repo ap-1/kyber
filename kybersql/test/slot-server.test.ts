@@ -872,38 +872,47 @@ describe("the worker's slot, on a server of its own", { skip: skipped, concurren
     const { name, sql } = await fresh();
     await sql.query("create table started (id int primary key)");
     const { first, commit } = await throughTheWindow(name, sql, ["alter table t add column b int"], "update t set v = 1 where id = 2");
-    const server = async () => JSON.parse(((await sql.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0]!.s) as { reruns: number; deltas: number; delta_queries: number };
-    const text = "select id, v, b from t where id <= 3 order by id";
-    const onPath = (await server()).delta_queries;
-    const live = await sql.watch<{ id: number; v: number; b: number | null }>(text, []);
-    assert.equal((await server()).delta_queries, onPath + 1, "the query takes the path");
-    const fresh_ = () => sql.query<{ id: number; v: number; b: number | null }>(text);
-    const before = await server();
-    // Decoded together or not, the commit that cannot be read truly leaves nothing of the other's for a delta to apply on its own.
-    await Promise.all([sql.query("update t set v = 5 where id = 1"), commit()]);
-    await live.sync();
-    await first.sync();
-    const after = await server();
-    assert.deepEqual(live.data, await fresh_());
-    assert.deepEqual(live.data.map((r) => r.v), [5, 1, 0]);
-    assert.ok(after.reruns - before.reruns >= 2, `the query and the one that reads nothing it wrote: ${after.reruns - before.reruns} reruns`);
-    assert.equal(live.repairCount, 0);
-    // No catalog commit since, so the builder hands out the same snapshot, and a replay reads the column through what it mends. A cached plan's first use after the window may cost a run, so it writes until one takes.
-    let took = false;
-    for (let i = 0; i < 5 && !took; i++) {
-      const a = await server();
-      await sql.query(`update t set b = ${10 + i} where id = 3`);
+    let live: LiveQuery<{ id: number; v: number; b: number | null }[]> | undefined;
+    let committed = false;
+    try {
+      const server = async () => JSON.parse(((await sql.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0]!.s) as { reruns: number; deltas: number; delta_queries: number };
+      const text = "select id, v, b from t where id <= 3 order by id";
+      const onPath = (await server()).delta_queries;
+      live = await sql.watch<{ id: number; v: number; b: number | null }>(text, []);
+      // A result is delivered before the worker publishes its counts.
       await live.sync();
-      const b = await server();
-      took = b.deltas > a.deltas;
+      assert.equal((await server()).delta_queries, onPath + 1, "the query takes the path");
+      const fresh_ = () => sql.query<{ id: number; v: number; b: number | null }>(text);
+      const before = await server();
+      // Decoded together or not, the commit that cannot be read truly leaves nothing of the other's for a delta to apply on its own.
+      committed = true;
+      await Promise.all([sql.query("update t set v = 5 where id = 1"), commit()]);
+      await live.sync();
+      await first.sync();
+      const after = await server();
       assert.deepEqual(live.data, await fresh_());
-      assert.equal(live.data[2]!.b, 10 + i);
+      assert.deepEqual(live.data.map((r) => r.v), [5, 1, 0]);
+      assert.ok(after.reruns - before.reruns >= 2, `the query and the one that reads nothing it wrote: ${after.reruns - before.reruns} reruns`);
+      assert.equal(live.repairCount, 0);
+      // No catalog commit since, so the builder hands out the same snapshot, and a replay reads the column through what it mends. A cached plan's first use after the window may cost a run, so it writes until one takes.
+      let took = false;
+      for (let i = 0; i < 5 && !took; i++) {
+        const a = await server();
+        await sql.query(`update t set b = ${10 + i} where id = 3`);
+        await live.sync();
+        const b = await server();
+        took = b.deltas > a.deltas;
+        assert.deepEqual(live.data, await fresh_());
+        assert.equal(live.data[2]!.b, 10 + i);
+      }
+      assert.ok(took, "a change decoded after the consistent point goes down the delta path");
+      assert.equal(live.repairCount, 0);
+    } finally {
+      if (!committed) await commit().catch(() => {});
+      for (const l of [live, first]) if (l) await l.close().catch(() => {});
+      await sql.end();
+      await admin.query(`drop database ${name} with (force)`);
     }
-    assert.ok(took, "a change decoded after the consistent point goes down the delta path");
-    assert.equal(live.repairCount, 0);
-    for (const l of [live, first]) await l.close();
-    await sql.end();
-    await admin.query(`drop database ${name} with (force)`);
   });
 
   test("a transaction open at the consistent point and streamed after it reaches every query at its commit", { timeout: 90_000 }, async () => {
