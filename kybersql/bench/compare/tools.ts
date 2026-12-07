@@ -4,6 +4,7 @@
 // docs recommend; where a tool has a choice that changes the result, the choice is named here.
 import postgres from "postgres";
 import { ShapeStream, type Message, type Row } from "@electric-sql/client";
+import { execFileSync } from "node:child_process";
 import { createHmac } from "node:crypto";
 import { RealtimeClient } from "@supabase/realtime-js";
 import kyber from "../../src/index.ts";
@@ -194,7 +195,7 @@ export function electric(image = "electricsql/electric:latest", port = 3000): To
     name: "electric",
     async prepare(url) {
       container = docker([
-        "run", "-d", "--rm", "--network", "host",
+        "run", "-d", "--label", "kyber-bench", "--network", "host",
         "-e", `DATABASE_URL=${url.replace("postgres://postgres@", "postgresql://postgres:unused@")}?sslmode=disable`,
         "-e", "ELECTRIC_INSECURE=true",
         "-e", `ELECTRIC_PORT=${port}`,
@@ -246,7 +247,7 @@ export function electric(image = "electricsql/electric:latest", port = 3000): To
     async close() {
       for (const a of streams) a.abort();
       await sleep(100);
-      if (container) docker(["rm", "-f", container]);
+      if (container && !process.env.BENCH_KEEP) docker(["rm", "-f", container]);
     },
   };
 }
@@ -263,7 +264,7 @@ export function hasura(image = "hasura/graphql-engine:latest", port = 8080, refe
     name: refetchMs === 1000 ? "hasura" : `hasura-${refetchMs}ms`,
     async prepare(url) {
       container = docker([
-        "run", "-d", "--rm", "--network", "host",
+        "run", "-d", "--label", "kyber-bench", "--network", "host",
         "-e", `HASURA_GRAPHQL_DATABASE_URL=${url}`,
         "-e", `HASURA_GRAPHQL_SERVER_PORT=${port}`,
         "-e", "HASURA_GRAPHQL_ENABLE_CONSOLE=false",
@@ -318,7 +319,7 @@ export function hasura(image = "hasura/graphql-engine:latest", port = 8080, refe
     async close() {
       for (const ws of sockets) ws.close();
       await sleep(100);
-      if (container) docker(["rm", "-f", container]);
+      if (container && !process.env.BENCH_KEEP) docker(["rm", "-f", container]);
     },
   };
 }
@@ -346,23 +347,33 @@ export function supabase(image = "supabase/realtime:latest", port = 4000): Tool 
       await sql.unsafe(`
         create role supabase_admin superuser login;
         create role supabase_realtime_admin nologin noinherit;
-        create role anon nologin; create role authenticated nologin; create role service_role nologin bypassrls;
+        create role anon nologin; create role authenticated nologin; create role service_role nologin bypassrls; create role dashboard_user nologin;
         grant usage on schema public to anon, authenticated, service_role;
         grant select on items to anon, authenticated, service_role;
         create schema _realtime;
+        create schema realtime authorization supabase_admin;
+        grant usage on schema realtime to postgres, anon, authenticated, service_role, supabase_realtime_admin;
+        grant all on schema realtime to supabase_realtime_admin;
         create publication supabase_realtime for table items;
       `);
+      // Postgres Changes decodes with wal2json, which this server names among its output plugins only when told to.
+      const [{ plugins }] = await sql`select current_setting('output_plugin_libraries', true) as plugins`;
+      if (plugins !== null && !String(plugins).includes("wal2json")) {
+        // A list setting: its items unquoted, or the whole string would be one item.
+        await sql.unsafe(`alter system set output_plugin_libraries = ${String(plugins).split(",").map((p) => `"${p.trim()}"`).concat("wal2json").join(", ")}`);
+        await sql`select pg_reload_conf()`;
+      }
       container = docker([
-        "run", "-d", "--rm", "--network", "host",
+        "run", "-d", "--label", "kyber-bench", "--network", "host",
         "-e", `PORT=${port}`,
         "-e", "DB_HOST=127.0.0.1", "-e", `DB_PORT=${dbPort}`, "-e", "DB_USER=postgres", "-e", "DB_PASSWORD=unused", "-e", "DB_NAME=postgres",
         "-e", "DB_AFTER_CONNECT_QUERY=SET search_path TO _realtime",
         "-e", "DB_ENC_KEY=supabaserealtime",
-        "-e", `API_JWT_SECRET=${secret}`,
+        "-e", `API_JWT_SECRET=${secret}`, "-e", `METRICS_JWT_SECRET=${secret}`,
         "-e", "SECRET_KEY_BASE=UpNVntn3cDxHJpq99YMc1T1AQgQpc8kfYTuRgBiYa15BLrx8etQoXz3gZv1/u2oq",
         "-e", "ERL_AFLAGS=-proto_dist inet_tcp",
         "-e", "DNS_NODES=''",
-        "-e", "RLIMIT_NOFILE=65536",
+        "--ulimit", "nofile=20000:20000",
         "-e", "APP_NAME=realtime",
         "-e", "SEED_SELF_HOST=true",
         "-e", "SELF_HOST_TENANT_NAME=localhost",
@@ -407,7 +418,7 @@ export function supabase(image = "supabase/realtime:latest", port = 4000): Tool 
       for (const c of clients) c.disconnect();
       await sql.end();
       await sleep(100);
-      if (container) docker(["rm", "-f", container]);
+      if (container && !process.env.BENCH_KEEP) docker(["rm", "-f", container]);
     },
   };
 }
@@ -417,7 +428,10 @@ export function supabase(image = "supabase/realtime:latest", port = 4000): Tool 
  *  Each subscriber is a Zero client of its own (`kvStore: 'mem'`), as a browser's would be,
  *  materializing `items.where('owner', owner).orderBy('id')`. zero-cache keeps a SQLite replica of
  *  the table and runs the queries there. */
-export function zero(image = "rocicorp/zero:latest", port = 4848, queryPort = 3100): Tool {
+export function zero(base = "rocicorp/zero:latest", port = 4848, queryPort = 3100): Tool {
+  // zero-cache listens on "::" alone, and a kernel without IPv6 refuses that; this image changes that
+  // address to 0.0.0.0 and nothing else.
+  const image = "kyber-bench-zero-ipv4";
   let container = "";
   let server: import("node:http").Server;
   const clients: { close(): Promise<void> }[] = [];
@@ -442,13 +456,17 @@ export function zero(image = "rocicorp/zero:latest", port = 4848, queryPort = 31
         res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(result));
       });
       await new Promise<void>((r) => server.listen(queryPort, "127.0.0.1", r));
+      execFileSync("docker", ["build", "-q", "-t", image, "-"], {
+        input: `FROM ${base}\nRUN find / -path '*zero-cache/src/services/http-service.js' -not -path '/proc/*' -exec sed -i 's/host: "::"/host: "0.0.0.0"/' {} +\n`,
+      });
       container = docker([
-        "run", "-d", "--rm", "--network", "host",
+        "run", "-d", "--label", "kyber-bench", "--network", "host",
         "-e", `ZERO_UPSTREAM_DB=${url.replace("postgres://postgres@", "postgresql://postgres:unused@")}`,
         "-e", "ZERO_REPLICA_FILE=/tmp/zero-replica.db",
         "-e", `ZERO_PORT=${port}`,
         "-e", `ZERO_QUERY_URL=http://127.0.0.1:${queryPort}/query`,
         "-e", "ZERO_LOG_LEVEL=warn",
+        "-e", "ZERO_ADMIN_PASSWORD=bench-only",
         image,
       ]);
       await waitFor("zero-cache", async () => (await fetch(`http://127.0.0.1:${port}/keepalive`)).ok, 180_000);
@@ -484,7 +502,7 @@ export function zero(image = "rocicorp/zero:latest", port = 4848, queryPort = 31
     async close() {
       await Promise.all(clients.map((c) => c.close().catch(() => {})));
       server?.close();
-      if (container) docker(["rm", "-f", container]);
+      if (container && !process.env.BENCH_KEEP) docker(["rm", "-f", container]);
     },
   };
 }
