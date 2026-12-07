@@ -2,7 +2,7 @@
 
 How each of Kyber's release artifacts is built, and how each is checked. `.github/workflows/packages.yml` builds all of them on every push to `packaging`, installs each on a clean machine, and keeps them in the run's artifacts: nothing here publishes anything.
 
-`.github/workflows/release.yml` publishes them: it calls `packages.yml`, then puts the `.deb` files, the PGXN zip, the packed kybersql and `SHA256SUMS` on a GitHub Release, pushes each major's image for amd64 and arm64 as one multi-arch image, stages kybersql on npm for a maintainer's two-factor approval, and uploads the zip to PGXN. It publishes only when dispatched on `main` with `publish`, after the `release` environment's reviewer approves; otherwise it is a dry run that publishes nothing. Where the images go is the repository variable `KYBER_IMAGE`, `ghcr.io/colinhacks/kyber-postgres` by default.
+`.github/workflows/release.yml` publishes them: it calls `packages.yml`, then puts the `.deb` files, the PGXN zip, the packed kybersql and `SHA256SUMS` on a GitHub Release, pushes each major's image for amd64 and arm64 as one multi-arch image, stages kybersql on npm for a maintainer's two-factor approval, and uploads the zip to PGXN. It publishes only when dispatched on `main` with `publish`, after the `release` environment's reviewer approves; otherwise it is a dry run that publishes nothing. Where the images go is the repository variable `KYBER_IMAGE`, `ghcr.io/reylosql/kyber` by default.
 
 | Artifact | Build | Checked by |
 | --- | --- | --- |

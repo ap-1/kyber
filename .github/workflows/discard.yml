@@ -1,6 +1,6 @@
 name: discard
 
-# Manual only: the worker with every catalog cache discarded at every chance, on Postgres 18 built with assertions. It runs for hours, a part (and half a fuzzer's seeds) to a job: `gh workflow run discard.yml -R colinhacks/kyber --ref <branch>`.
+# Manual only: the worker with every catalog cache discarded at every chance, on Postgres 18 built with assertions. It runs for hours, a part (and half a fuzzer's seeds) to a job: `gh workflow run discard.yml -R reylosql/kyber --ref <branch>`.
 on:
   workflow_dispatch:
     inputs:

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Stages the packed kybersql on npm through OIDC trusted publishing, for a maintainer to approve with two-factor authentication: nothing is installable until then. Modelled on colinhacks/reylo's npm-stage-publish.sh.
+# Stages the packed kybersql on npm through OIDC trusted publishing, for a maintainer to approve with two-factor authentication: nothing is installable until then. Modelled on reylosql/reylo's npm-stage-publish.sh.
 #
 #   .github/scripts/release-npm.sh publish|dry-run <kybersql .tgz> <version>
 #

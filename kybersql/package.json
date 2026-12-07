@@ -6,11 +6,11 @@
   "author": "Colin McDonnell",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/colinhacks/kyber.git",
+    "url": "git+https://github.com/reylosql/kyber.git",
     "directory": "kybersql"
   },
-  "homepage": "https://github.com/colinhacks/kyber#readme",
-  "bugs": "https://github.com/colinhacks/kyber/issues",
+  "homepage": "https://github.com/reylosql/kyber#readme",
+  "bugs": "https://github.com/reylosql/kyber/issues",
   "keywords": [
     "postgres",
     "postgresql",

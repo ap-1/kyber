@@ -7,7 +7,7 @@ name: release
 #   - the PGXN zip to PGXN, under the maintainer's account.
 #
 # Dispatch only, as Reylo's release.yml: a workflow_dispatch needs a GitHub session or token with write access, which a stolen git push credential does not carry, so landing a commit or pushing a tag publishes nothing. A release is
-#   gh workflow run release.yml -R colinhacks/kyber --ref main -f publish=true -f notes="$(cat notes.md)"
+#   gh workflow run release.yml -R reylosql/kyber --ref main -f publish=true -f notes="$(cat notes.md)"
 # then an approval of the `release` environment, whose required reviewer is the maintainer, then the npm approval (`npm stage list kybersql`, then `npm stage approve <id>`, or the Staged Packages tab on npmjs.com).
 #
 # A dry run, with publish left false or by a push to the branch release-dry-run, builds and checks everything the same way and publishes nothing: the images go to a registry inside the job, npm gets `npm publish --dry-run`, PGXN is only read, and the GitHub Release is described in the summary. Every check a release would refuse on is a warning there.
@@ -35,7 +35,7 @@ permissions: {}
 
 env:
   # THE ONE SETTING for where the images go: a repository variable, KYBER_IMAGE, or this default. For Docker Hub, set it to pgkyber/kyber-postgres and put REGISTRY_USERNAME and REGISTRY_TOKEN on the release environment; ghcr.io needs no stored secret.
-  IMAGE: ${{ vars.KYBER_IMAGE || 'ghcr.io/colinhacks/kyber-postgres' }}
+  IMAGE: ${{ vars.KYBER_IMAGE || 'ghcr.io/reylosql/kyber' }}
   PUBLISH: ${{ github.event_name == 'workflow_dispatch' && inputs.publish && 'publish' || 'dry-run' }}
 
 jobs:
@@ -188,5 +188,5 @@ jobs:
             echo
             echo "\`kybersql@$VERSION\` is not installable until it is approved with two-factor authentication: \`npm stage list kybersql\`, then \`npm stage approve <id>\`, or the Staged Packages tab on npmjs.com."
             echo
-            echo "A first push to ghcr.io makes a private package: make \`kyber-postgres\` public in its package settings."
+            echo "A first push to ghcr.io makes a private package: make \`kyber\` public in its package settings."
           } >> "$GITHUB_STEP_SUMMARY"

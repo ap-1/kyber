@@ -3,7 +3,7 @@
 #
 #   .github/scripts/release-images.sh <artifacts directory> <image> <version>
 #
-# <image> is the repository the images go to, as ghcr.io/colinhacks/kyber-postgres, pgkyber/kyber-postgres on Docker Hub, or localhost:5000/kyber-postgres for a dry run; the caller has logged in to its registry. Each architecture's image is pushed first under <tag>-<version>-<arch>, which the manifest lists name. A major built on a Postgres release candidate (PG19_TAG in packages.yml, as 19rc2) is tagged by that candidate instead of its major, so that <image>:19 is only ever Postgres 19's release.
+# <image> is the repository the images go to, as ghcr.io/reylosql/kyber, pgkyber/kyber-postgres on Docker Hub, or localhost:5000/kyber-postgres for a dry run; the caller has logged in to its registry. Each architecture's image is pushed first under <tag>-<version>-<arch>, which the manifest lists name. A major built on a Postgres release candidate (PG19_TAG in packages.yml, as 19rc2) is tagged by that candidate instead of its major, so that <image>:19 is only ever Postgres 19's release.
 set -euo pipefail
 from="${1:?the downloaded artifacts}"
 image="${2:?the image repository}"

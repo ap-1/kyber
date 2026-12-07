@@ -1,6 +1,6 @@
 name: hunt
 
-# Manual only. A run of every major takes hours of Actions minutes, so it is for a release, a change to the worker or the decoder, or a suspicion: `gh workflow run hunt.yml -R colinhacks/kyber --ref <branch>`.
+# Manual only. A run of every major takes hours of Actions minutes, so it is for a release, a change to the worker or the decoder, or a suspicion: `gh workflow run hunt.yml -R reylosql/kyber --ref <branch>`.
 on:
   workflow_dispatch:
     inputs:
