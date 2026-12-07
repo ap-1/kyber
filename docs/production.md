@@ -1,6 +1,6 @@
 # Running Kyber in production
 
-Kyber is a preview, and runs inside your Postgres. This page covers what to set, who may start live queries, where the worker runs, what it holds, how to watch it, and what happens when it fails.
+Kyber is a preview, and runs inside your Postgres. This page covers what to set, who may start live queries, post-quantum TLS, where the worker runs, what it holds, how to watch it, and what happens when it fails.
 
 ## The settings to know
 
@@ -168,6 +168,44 @@ Measured on Postgres 18.6: one role's live query counting 200 million rows, besi
 | `kyber.rerun_timeout = '200ms'` for the counting role | 3 to 17 ms; the count ended at 200 ms, before the write |
 
 With the timeout, the stall a role can cause is at most its timeout, since the worker runs nothing else meanwhile and a rerun past it ends.
+
+## Post-quantum TLS
+
+Traffic recorded today can be read once a quantum computer breaks the key exchange that protected it. All of Kyber's traffic runs on the client's own connections, so TLS that agrees keys with ML-KEM covers it.
+
+### The server
+
+Postgres 18 and later offer ML-KEM once `ssl_groups` lists it, when built with OpenSSL 3.5 or later:
+
+```sh
+sudo -u postgres psql -c "ALTER SYSTEM SET ssl_groups = 'X25519MLKEM768:X25519:prime256v1'" -c "SELECT pg_reload_conf()"
+```
+
+The hybrid `X25519MLKEM768` pairs ML-KEM with X25519, so a session is never weaker than with X25519 alone. A client without it agrees keys with X25519, as before. Postgres's default lists only `X25519:prime256v1`, and Postgres 14 to 17 take a single curve in `ssl_ecdh_curve`, so they cannot offer ML-KEM. The `kyber-postgres` image sets it from 18.
+
+To see what a server agrees, with OpenSSL 3.5 or later:
+
+```sh
+openssl s_client -starttls postgres -connect db.example.com:5432 -brief < /dev/null 2>&1 | grep group
+```
+
+```
+Negotiated TLS1.3 group: X25519MLKEM768
+```
+
+### The client
+
+On Node 22.20, 24.5 or later, whose OpenSSL is 3.5, kybersql offers ML-KEM over TLS. To refuse a server that does not agree keys with it:
+
+```ts
+const sql = postgres(url, { ssl: { ecdhCurve: "X25519MLKEM768" } });
+```
+
+An `ssl` object also verifies the server's certificate, against Node's CAs or its own `ca`. A live query's connections take the same options. Against a server without ML-KEM, connecting fails with TLS's `handshake failure` alert.
+
+### The certificate
+
+A certificate signed with ML-DSA keeps a quantum computer from posing as the server, and kybersql verifies one like any other. SCRAM's channel binding hashes the certificate with its signature's hash function, and ML-DSA names none. So kybersql logs in without the binding under the default `channel_binding=prefer`, and refuses under `require`. Through Postgres 19, psql and other libpq clients fail that login with `could not find digest for NID UNDEF` unless given `channel_binding=disable`.
 
 ## Delivered states
 

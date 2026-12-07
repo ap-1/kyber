@@ -1,4 +1,4 @@
-# The official postgres image with kyber installed: CREATE EXTENSION kyber is run in POSTGRES_DB when the cluster is made, and before Postgres 19 the cluster starts with wal_level = logical. Nothing else differs from the official image: its environment, port and volume are the same.
+# The official postgres image with kyber installed: CREATE EXTENSION kyber is run in POSTGRES_DB when the cluster is made, before Postgres 19 the cluster starts with wal_level = logical, and from Postgres 18, TLS, once turned on, agrees keys with ML-KEM first. Nothing else differs from the official image: its environment, port and volume are the same.
 #
 #   docker build -f packaging/docker/Dockerfile --build-arg PG_MAJOR=18 -t kyber-postgres:18 .
 #   docker run -d -p 5432:5432 -e POSTGRES_PASSWORD=postgres kyber-postgres:18
@@ -29,10 +29,15 @@ ARG PG_MAJOR
 COPY --from=build /out/ /
 COPY packaging/docker/initdb-kyber.sh /docker-entrypoint-initdb.d/10-kyber.sh
 # Postgres 19 turns logical WAL on by itself when the first live query needs it; before 19 the cluster has to start with it.
+# Postgres 18's ssl_groups offers X25519 and P-256 alone by default; the image's OpenSSL 3.5 has the hybrid X25519MLKEM768 too, which Postgres 14 to 17 cannot offer.
 RUN set -eux; \
     if [ "${PG_MAJOR}" -lt 19 ]; then \
       sed -ri "s/^#?wal_level = .*/wal_level = logical/" /usr/share/postgresql/postgresql.conf.sample; \
       grep -q "^wal_level = logical" /usr/share/postgresql/postgresql.conf.sample; \
+    fi; \
+    if [ "${PG_MAJOR}" -ge 18 ]; then \
+      sed -ri "s/^#?ssl_groups = .*/ssl_groups = 'X25519MLKEM768:X25519:prime256v1'/" /usr/share/postgresql/postgresql.conf.sample; \
+      grep -q "^ssl_groups = 'X25519MLKEM768:" /usr/share/postgresql/postgresql.conf.sample; \
     fi; \
     test -f "/usr/lib/postgresql/${PG_MAJOR}/lib/kyber.so"; \
     test -f "/usr/share/postgresql/${PG_MAJOR}/extension/kyber.control"

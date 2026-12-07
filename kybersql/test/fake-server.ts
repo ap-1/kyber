@@ -14,8 +14,8 @@ export interface Peer {
   /** The next message: the untyped startup or SSL request first (type ""), then typed ones. */
   next(): Promise<{ type: string; body: Buffer }>;
   write(bytes: Buffer): void;
-  /** Answers an SSL request with S and continues over TLS with this key and certificate. */
-  startTls(key: Buffer, cert: Buffer): Promise<void>;
+  /** Answers an SSL request with S and continues over TLS with this key and certificate, and `options`, such as the groups it agrees keys with. */
+  startTls(key: Buffer, cert: Buffer, options?: tls.SecureContextOptions): Promise<void>;
   end(): void;
 }
 
@@ -82,10 +82,10 @@ export async function fakeServer(script: (peer: Peer) => Promise<void>): Promise
         }
       },
       write: (bytes) => void socket.write(bytes),
-      async startTls(key, cert) {
+      async startTls(key, cert, options) {
         raw.removeAllListeners("data");
         raw.write("S");
-        const secure = new tls.TLSSocket(raw, { isServer: true, key, cert });
+        const secure = new tls.TLSSocket(raw, { isServer: true, ...options, key, cert });
         secure.on("error", () => {});
         socket = secure;
         listen(secure);
@@ -109,22 +109,26 @@ export async function fakeServer(script: (peer: Peer) => Promise<void>): Promise
   };
 }
 
-/** A CA, and server certificates it signed: one for the IP address 127.0.0.1 alone, one for the name localhost alone. */
-export function certificates(): { ca: Buffer; caPath: string; ip: { key: Buffer; cert: Buffer }; name: { key: Buffer; cert: Buffer }; cleanup(): void } {
+/**
+ * A CA, and server certificates it signed: one for the IP address 127.0.0.1 alone, one for the name
+ * localhost alone. Each key is `key` as openssl's `-newkey` takes it: ML-DSA-65 needs openssl 3.5,
+ * and throws before it.
+ */
+export function certificates(key = "rsa:2048"): { ca: Buffer; caPath: string; ip: { key: Buffer; cert: Buffer }; name: { key: Buffer; cert: Buffer }; cleanup(): void } {
   const dir = mkdtempSync(join(tmpdir(), "kybersql-tls-"));
+  const cleanup = () => rmSync(dir, { recursive: true, force: true });
   const run = (...args: string[]) => execFileSync("openssl", args, { cwd: dir, stdio: "pipe" });
-  run("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", "ca.key", "-out", "ca.crt", "-days", "1", "-subj", "/CN=kybersql test CA");
-  const issue = (name: string, san: string) => {
-    run("req", "-newkey", "rsa:2048", "-nodes", "-keyout", `${name}.key`, "-out", `${name}.csr`, "-subj", `/CN=${name}`);
-    writeFileSync(join(dir, `${name}.ext`), `subjectAltName=${san}\n`);
-    run("x509", "-req", "-in", `${name}.csr`, "-CA", "ca.crt", "-CAkey", "ca.key", "-CAcreateserial", "-out", `${name}.crt`, "-days", "1", "-extfile", `${name}.ext`);
-    return { key: readFileSync(join(dir, `${name}.key`)), cert: readFileSync(join(dir, `${name}.crt`)) };
-  };
-  return {
-    ca: readFileSync(join(dir, "ca.crt")),
-    caPath: join(dir, "ca.crt"),
-    ip: issue("ip", "IP:127.0.0.1"),
-    name: issue("name", "DNS:localhost"),
-    cleanup: () => rmSync(dir, { recursive: true, force: true }),
-  };
+  try {
+    run("req", "-x509", "-newkey", key, "-nodes", "-keyout", "ca.key", "-out", "ca.crt", "-days", "1", "-subj", "/CN=kybersql test CA");
+    const issue = (name: string, san: string) => {
+      run("req", "-newkey", key, "-nodes", "-keyout", `${name}.key`, "-out", `${name}.csr`, "-subj", `/CN=${name}`);
+      writeFileSync(join(dir, `${name}.ext`), `subjectAltName=${san}\n`);
+      run("x509", "-req", "-in", `${name}.csr`, "-CA", "ca.crt", "-CAkey", "ca.key", "-CAcreateserial", "-out", `${name}.crt`, "-days", "1", "-extfile", `${name}.ext`);
+      return { key: readFileSync(join(dir, `${name}.key`)), cert: readFileSync(join(dir, `${name}.crt`)) };
+    };
+    return { ca: readFileSync(join(dir, "ca.crt")), caPath: join(dir, "ca.crt"), ip: issue("ip", "IP:127.0.0.1"), name: issue("name", "DNS:localhost"), cleanup };
+  } catch (e) {
+    cleanup();
+    throw e;
+  }
 }

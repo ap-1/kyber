@@ -8,7 +8,8 @@ import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
-import { ConnectionError, Postgres, PostgresError, type StandardQueryV1, type Transaction } from "../src/index.ts";
+import tls from "node:tls";
+import postgres, { ConnectionError, Postgres, PostgresError, type StandardQueryV1, type Transaction } from "../src/index.ts";
 import { Types } from "../src/values.ts";
 import { dropWithWorker, liveSkip } from "./helpers.ts";
 import { auth, certificates, error, fakeServer, ready } from "./fake-server.ts";
@@ -106,15 +107,16 @@ describe("TLS", () => {
   after(() => certs.cleanup());
 
   /** A server whose certificate is `which`, that refuses every login once TLS is up: reaching it means the handshake passed. */
-  const tlsServer = (which: { key: Buffer; cert: Buffer }) =>
+  const tlsServer = (which: { key: Buffer; cert: Buffer }, options?: tls.SecureContextOptions) =>
     fakeServer(async (peer) => {
       await peer.next();
-      await peer.startTls(which.key, which.cert);
+      await peer.startTls(which.key, which.cert, options);
       await peer.next(); // the startup message, over TLS
       peer.write(error("FATAL", "28000", "reached over TLS"));
       peer.end();
     });
-  const reached = (e: unknown) => e instanceof PostgresError && e.message === "reached over TLS";
+  // The class's PostgresError, or postgres.js's from postgres().
+  const reached = (e: unknown) => (e instanceof PostgresError || e instanceof postgres.PostgresError) && e.message === "reached over TLS";
 
   test("verify-full checks an IP address against the certificate's IP addresses, and sslrootcert in the URL is the CA", async () => {
     const good = await tlsServer(certs.ip);
@@ -148,6 +150,108 @@ describe("TLS", () => {
       await sql.end();
       sql = new Postgres({ host: "127.0.0.1", port: server.port, user: "u", database: "d", ssl: "require", max: 1 });
       assert.ok(reached((await timed(sql.query("select 1"))).error));
+      await sql.end();
+    } finally {
+      await server.close();
+    }
+  });
+
+  /** Why this Node cannot agree keys with ML-KEM, if it cannot: OpenSSL 3.5 brought it, in Node 22.20 and 24.5. */
+  const noMlKem = (() => {
+    try {
+      tls.createSecureContext({ ecdhCurve: "X25519MLKEM768" });
+      return false;
+    } catch {
+      return `Node ${process.version}'s OpenSSL ${process.versions.openssl} has no ML-KEM`;
+    }
+  })();
+
+  test("keys are agreed with ML-KEM where the server offers it, in each mode, and an ecdhCurve of it refuses a server without it", { skip: noMlKem }, async () => {
+    // A server that agrees keys with the hybrid X25519MLKEM768 alone is reached only by a client that offers it.
+    const pq = await tlsServer(certs.ip, { ecdhCurve: "X25519MLKEM768" });
+    const classical = await tlsServer(certs.ip, { ecdhCurve: "X25519:prime256v1" });
+    try {
+      for (const ssl of ["prefer", "require", { ca: certs.ca }] as const) {
+        const sql = postgres(`postgres://u@127.0.0.1:${pq.port}/d`, { ssl, max: 1 });
+        assert.ok(reached((await timed(sql`select 1`)).error), `ssl: ${JSON.stringify(ssl)}`);
+        await sql.end();
+      }
+      const db = new Postgres(`postgres://u@127.0.0.1:${pq.port}/d`, { max: 1 });
+      assert.ok(reached((await timed(db.query("select 1"))).error), "the class, at its default sslmode");
+      await db.end();
+      const required = { ca: certs.ca, ecdhCurve: "X25519MLKEM768" };
+      let sql = postgres(`postgres://u@127.0.0.1:${pq.port}/d`, { ssl: required, max: 1 });
+      assert.ok(reached((await timed(sql`select 1`)).error));
+      await sql.end();
+      sql = postgres(`postgres://u@127.0.0.1:${classical.port}/d`, { ssl: required, max: 1 });
+      const e = (await timed(sql`select 1`)).error as { code?: string };
+      // ERR_SSL_TLS_ALERT_HANDSHAKE_FAILURE from OpenSSL 4, ERR_SSL_SSL/TLS_ALERT_HANDSHAKE_FAILURE before.
+      assert.ok(!reached(e) && /^ERR_SSL_(SSL\/)?TLS_ALERT_HANDSHAKE_FAILURE$/.test(String(e?.code)), String(e));
+      await sql.end();
+    } finally {
+      await pq.close();
+      await classical.close();
+    }
+  });
+
+  /** A CA and certificates with ML-DSA-65 keys, where both openssl and Node have ML-DSA. */
+  const pqCerts = (() => {
+    if (noMlKem) return noMlKem;
+    try {
+      return certificates("ML-DSA-65");
+    } catch {
+      return "the openssl command makes no ML-DSA keys before 3.5";
+    }
+  })();
+  after(() => typeof pqCerts === "object" && pqCerts.cleanup());
+
+  test("an ML-DSA certificate is verified, and SCRAM leaves the channel binding out for it, or refuses under channel_binding=require", { skip: typeof pqCerts === "string" && pqCerts }, async () => {
+    const mlDsa = pqCerts as Exclude<typeof pqCerts, string>;
+    const verified = await tlsServer(mlDsa.ip, { ecdhCurve: "X25519MLKEM768" });
+    try {
+      const sql = postgres(`postgres://u@127.0.0.1:${verified.port}/d`, { ssl: { ca: mlDsa.ca, ecdhCurve: "X25519MLKEM768" }, max: 1 });
+      assert.ok(reached((await timed(sql`select 1`)).error), "an ML-DSA chain, verified, and ML-KEM keys");
+      await sql.end();
+    } finally {
+      await verified.close();
+    }
+    // tls-server-end-point hashes the certificate with its signature's hash, and ML-DSA names none, for which RFC 5929 §4.1 defines
+    // no binding: Postgres 19 can bind no login to it, and libpq fails the login with "could not find digest for NID UNDEF".
+    const offer = (which: { key: Buffer; cert: Buffer }, first: { mechanism?: string; message?: string }) =>
+      fakeServer(async (peer) => {
+        await peer.next();
+        await peer.startTls(which.key, which.cert);
+        await peer.next(); // the startup message
+        peer.write(auth(10, Buffer.from("SCRAM-SHA-256-PLUS\0SCRAM-SHA-256\0\0")));
+        const { body } = await peer.next();
+        const nul = body.indexOf(0);
+        first.mechanism = body.subarray(0, nul).toString();
+        first.message = body.subarray(nul + 5).toString();
+        peer.write(error("FATAL", "28000", "reached over TLS"));
+        peer.end();
+      });
+    // An RSA certificate is bound, with its SHA-256; an ML-DSA one is left out under channel_binding=prefer, the default.
+    for (const [chain, mechanism, header] of [[certs, "SCRAM-SHA-256-PLUS", "p=tls-server-end-point,,"], [mlDsa, "SCRAM-SHA-256", "n,,"]] as const) {
+      const first: { mechanism?: string; message?: string } = {};
+      const server = await offer(chain.ip, first);
+      try {
+        const sql = postgres(`postgres://u:secret@127.0.0.1:${server.port}/d`, { ssl: { ca: chain.ca }, max: 1 });
+        assert.ok(reached((await timed(sql`select 1`)).error));
+        assert.equal(first.mechanism, mechanism);
+        assert.ok(first.message?.startsWith(`${header}n=`), String(first.message));
+        await sql.end();
+      } finally {
+        await server.close();
+      }
+    }
+    const first: { mechanism?: string } = {};
+    const server = await offer(mlDsa.ip, first);
+    try {
+      const sql = postgres(`postgres://u:secret@127.0.0.1:${server.port}/d`, { ssl: { ca: mlDsa.ca }, channel_binding: "require", max: 1 });
+      const e = (await timed(sql`select 1`)).error as { code?: string; message?: string };
+      assert.equal(e?.code, "CHANNEL_BINDING_REQUIRED", String(e));
+      assert.match(String(e?.message), /could not be hashed/);
+      assert.equal(first.mechanism, undefined, "nothing of the password was sent");
       await sql.end();
     } finally {
       await server.close();
