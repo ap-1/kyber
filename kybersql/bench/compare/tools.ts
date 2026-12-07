@@ -334,6 +334,7 @@ export function supabase(image = "supabase/realtime:latest", port = 4000): Tool 
   const secret = "a-jwt-secret-for-the-benchmark-only-at-least-32-chars";
   const clients: { disconnect(): void }[] = [];
   let sql: postgres.Sql;
+  let channelErrors = 0;
   const jwt = (() => {
     const b64 = (o: object) => Buffer.from(JSON.stringify(o)).toString("base64url");
     const body = `${b64({ alg: "HS256", typ: "JWT" })}.${b64({ role: "anon", iss: "bench", exp: Math.floor(Date.now() / 1000) + 86400 })}`;
@@ -385,12 +386,29 @@ export function supabase(image = "supabase/realtime:latest", port = 4000): Tool 
       // a second); a self-hoster sets their own, and these are set past what the benchmark reaches.
       await waitFor("the seeded tenant", async () => (await sql`select 1 from _realtime.tenants where external_id = 'localhost'`).length === 1, 120_000);
       await sql`update _realtime.tenants set max_concurrent_users = 100000, max_events_per_second = 1000000, max_joins_per_second = 100000, max_channels_per_client = 1000, max_bytes_per_second = 1000000000 where external_id = 'localhost'`;
+      // Ready when a channel subscribes, not when the health check passes: for some seconds after,
+      // the socket is refused, and a client refused then can stay down past any sensible wait.
+      await waitFor("a supabase channel", async () => {
+        const probe = new RealtimeClient(`ws://localhost:${port}/socket`, { params: { apikey: jwt } });
+        try {
+          return await new Promise<boolean>((resolve) => {
+            probe.channel("probe").on("postgres_changes", { event: "*", schema: "public", table: "items", filter: "owner=eq.-1" }, () => {}).subscribe((status: string) => {
+              if (status === "SUBSCRIBED") resolve(true);
+              else if (status === "CHANNEL_ERROR" || status === "TIMED_OUT") resolve(false);
+            });
+            setTimeout(() => resolve(false), 5000);
+          });
+        } finally {
+          probe.disconnect();
+        }
+      }, 180_000);
     },
     async subscribe(owner, onRow) {
       const rows = new Map<number, string>();
       const client = new RealtimeClient(`ws://localhost:${port}/socket`, { params: { apikey: jwt } });
       clients.push(client);
       let live = false;
+      let subscribed = false;
       await new Promise<void>((resolve, reject) => {
         client
           .channel(`items-${owner}`)
@@ -400,9 +418,14 @@ export function supabase(image = "supabase/realtime:latest", port = 4000): Tool 
             if (live) onRow(p.new.id, p.new.title!);
           })
           .subscribe((status: string, err?: Error) => {
-            if (status === "SUBSCRIBED") resolve();
-            else if (status === "CHANNEL_ERROR" || status === "TIMED_OUT") reject(err ?? new Error(`supabase channel: ${status}`));
+            // A channel error is retried by the client itself: count it, and fail only if the channel
+            // never subscribes.
+            if (status === "SUBSCRIBED") (clearTimeout(timer), (subscribed = true), resolve());
+            else if (!subscribed && (status === "CHANNEL_ERROR" || status === "TIMED_OUT")) {
+              if (channelErrors++ === 0) console.error(`supabase: first channel error: ${err?.message} (${String((err?.cause as { message?: string })?.message ?? "")})`);
+            }
           });
+        const timer = setTimeout(() => reject(new Error(`supabase: channel for owner ${owner} never subscribed`)), 60_000);
       });
       for (const r of await sql.unsafe<Item[]>(QUERY, [owner])) if (!rows.has(r.id)) rows.set(r.id, r.title);
       live = true;

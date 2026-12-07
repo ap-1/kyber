@@ -54,4 +54,4 @@ It needs Docker, Postgres 17 with `wal2json` installed for Supabase Realtime, an
 ## What it does not show
 
 - One machine, so absolute numbers say little; the same machine for every tool makes them comparable with each other.
-- One query shape, the one every tool can serve. Which shapes each tool can serve at all is a separate question, answered below.
+- One query shape, the one every tool can serve. [RESULTS.md](RESULTS.md) has the runs, what they show, and what they leave out.

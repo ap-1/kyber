@@ -128,9 +128,6 @@ try {
     if (got.size !== want.size || [...want].some(([id, title]) => got.get(id) !== title)) wrong++;
   });
 
-  for (const v of views) await v.close();
-  await tool.close();
-  await admin.end();
   console.log(
     JSON.stringify({
       tool: tool.name,
@@ -143,6 +140,11 @@ try {
       ...(tool.name === "none" ? {} : { latencyMs: summarize(latencies), undelivered, wrong }),
     }),
   );
+  // Teardown, after the result is out: a client that errors as its server goes away fails nothing.
+  process.on("uncaughtException", (e) => console.error("during teardown:", e.message));
+  for (const v of views) await v.close();
+  await tool.close();
+  await admin.end();
 } finally {
   cluster.stop();
 }
