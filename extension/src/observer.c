@@ -175,7 +175,19 @@ typedef struct EstateHooks
 static ExecutorStart_hook_type prev_ExecutorStart = NULL;
 
 static bool capturing = false;
+static bool cap_core_mode = false;
 static List *cap_hooks = NIL;	/* NodeHooks active in this capture (for LIMIT watermarks & qual resets) */
+/* Gear 2 hybrid qpqual + SSI filter state (single-table queries with simple immutable WHERE terms) */
+static Oid	cap_hybrid_rel = InvalidOid;
+static uint32 cap_hybrid_relnum = 0;
+static TupleDesc cap_hybrid_tupdesc = NULL;
+static int	cap_hybrid_nscans = 0;
+static bool cap_hybrid_disqualified = false;
+static bool cap_hybrid_empty = false;
+static KyberQualTerm *cap_hybrid_terms = NULL;
+static int	cap_hybrid_nterms = 0;
+static ScanState *cap_hybrid_ss = NULL;		/* live during shared-plan family runs; cleared in forget_hooks */
+static List *cap_hybrid_extra = NIL;
 /* Executors started while a probe runs uncaptured, which only a capture could account for; -1 while none is counted. */
 static int	uncaptured_starts = -1;
 static uint64 generation = 0;
@@ -351,11 +363,12 @@ note_rel(Relation relation, bool coarse)
 		refuse("The query reads the system catalog %s, whose changes logical decoding does not report", name);
 	else if (kind == RELKIND_SEQUENCE)
 		refuse("The query reads the sequence %s, whose changes logical decoding does not report", name);
-	else if (kind == RELKIND_MATVIEW)
+	else if (kind == RELKIND_MATVIEW && !cap_core_mode)
 		refuse("The query reads %s, a materialized view, whose refreshes logical decoding does not report", name);
 	else if (kind == RELKIND_FOREIGN_TABLE)
 		refuse("The query reads %s, a foreign table, whose changes logical decoding does not report", name);
-	else if (relation->rd_rel->relpersistence != RELPERSISTENCE_PERMANENT)
+	else if (relation->rd_rel->relpersistence != RELPERSISTENCE_PERMANENT &&
+			 !(cap_core_mode && relation->rd_rel->relpersistence == RELPERSISTENCE_UNLOGGED))
 		refuse("The query reads %s, %s table, whose changes logical decoding does not report", name,
 			   relation->rd_rel->relpersistence == RELPERSISTENCE_UNLOGGED ? "an unlogged" : "a temporary");
 
@@ -640,9 +653,7 @@ record_key(CapRel *rel, TupleTableSlot *slot)
 /*
  * Plan-independent predicate extraction from Scan->plan.qual (qpqual): turns an
  * unindexed SeqScan with WHERE col = $1 into an exact predicate range instead
- * of a coarse whole-table watch. Restricted to built-in strict immutable B-tree
- * comparison operators so user-defined or error-throwing operators (such as
- * regex ~) never execute inside the decoder.
+ * of a coarse whole-table watch.
  */
 static bool
 op_is_builtin_btree(Oid opno, Oid fn)
@@ -841,6 +852,7 @@ extract_qual_terms(ScanState *ss, Relation heap, Term **terms_out, int *nterms_o
 					continue;
 				if (isnull)
 				{
+					/* Strict operator with NULL constant/param yields empty result */
 					if (terms_out)
 						*terms_out = NULL;
 					if (nterms_out)
@@ -871,6 +883,226 @@ extract_qual_terms(ScanState *ss, Relation heap, Term **terms_out, int *nterms_o
 	return true;
 }
 
+/*
+ * Pure built-in scalar types whose built-in immutable strict operators never
+ * touch syscache, typcache, or CurrentResourceOwner — safe to evaluate outside
+ * a transaction while decoding Commit Ring tuples.
+ * Note: array types (e.g. text[]) have typtype == TYPTYPE_BASE in pg_type, so
+ * checking typtype alone is unsafe (arrayoverlap calls lookup_type_cache!).
+ */
+static bool
+hybrid_safe_scalar_type(Oid typid)
+{
+	switch (typid)
+	{
+		case BOOLOID:
+		case INT2OID:
+		case INT4OID:
+		case INT8OID:
+		case FLOAT4OID:
+		case FLOAT8OID:
+		case NUMERICOID:
+		case TEXTOID:
+		case VARCHAROID:
+		case BPCHAROID:
+		case BYTEAOID:
+		case DATEOID:
+		case TIMEOID:
+		case TIMETZOID:
+		case TIMESTAMPOID:
+		case TIMESTAMPTZOID:
+		case INTERVALOID:
+		case UUIDOID:
+		case OIDOID:
+			return true;
+		default:
+			return false;
+	}
+}
+
+/*
+ * Extracts strict immutable WHERE predicates from a single-table scan in Gear 2
+ * core mode so worker.c can suppress shared-page and unindexed SeqScan false
+ * wakeups directly against Commit Ring HeapTuples with zero catalog reads.
+ */
+static void
+extract_hybrid_qual_list(List *quals, Index scanrelid, PlanState *ps, Relation heap,
+						 KyberQualTerm **terms_io, int *nterms_io, int *cap_io, bool *empty_io)
+{
+	ListCell   *lc;
+	TupleDesc	td = RelationGetDescr(heap);
+
+	foreach(lc, quals)
+	{
+		Node	   *q = lfirst(lc);
+
+		if (IsA(q, NullTest))
+		{
+			NullTest   *nt = (NullTest *) q;
+			Node	   *arg = (Node *) nt->arg;
+
+			while (arg && IsA(arg, RelabelType))
+				arg = (Node *) ((RelabelType *) arg)->arg;
+			if (!nt->argisrow && arg && IsA(arg, Var))
+			{
+				Var		   *v = (Var *) arg;
+
+				if (v->varno == scanrelid && v->varattno > 0 &&
+					v->varattno <= td->natts &&
+					!TupleDescAttr(td, v->varattno - 1)->attisdropped)
+				{
+					KyberQualTerm *t;
+
+					if (*nterms_io >= *cap_io)
+					{
+						*cap_io = *cap_io == 0 ? 8 : *cap_io * 2;
+						*terms_io = *terms_io == NULL
+							? palloc0(sizeof(KyberQualTerm) * (*cap_io))
+							: repalloc(*terms_io, sizeof(KyberQualTerm) * (*cap_io));
+					}
+					t = &(*terms_io)[(*nterms_io)++];
+					memset(t, 0, sizeof(*t));
+					t->att = v->varattno;
+					t->coltype = TupleDescAttr(td, v->varattno - 1)->atttypid;
+					t->kind = (nt->nulltesttype == IS_NULL) ? 'n' : 'm';
+				}
+			}
+		}
+		else if (IsA(q, OpExpr))
+		{
+			OpExpr	   *op = (OpExpr *) q;
+			Node	   *a;
+			Node	   *b;
+			Var		   *v = NULL;
+			Node	   *other = NULL;
+			Oid			opno = op->opno;
+
+			if (list_length(op->args) != 2)
+				continue;
+			a = linitial(op->args);
+			b = lsecond(op->args);
+			while (a && IsA(a, RelabelType))
+				a = (Node *) ((RelabelType *) a)->arg;
+			while (b && IsA(b, RelabelType))
+				b = (Node *) ((RelabelType *) b)->arg;
+			if (a && IsA(a, Var) && ((Var *) a)->varno == scanrelid && ((Var *) a)->varattno > 0)
+			{
+				v = (Var *) a;
+				other = b;
+			}
+			else if (b && IsA(b, Var) && ((Var *) b)->varno == scanrelid && ((Var *) b)->varattno > 0)
+			{
+				opno = get_commutator(op->opno);
+				if (!OidIsValid(opno))
+					continue;
+				v = (Var *) b;
+				other = a;
+			}
+			if (v != NULL && other != NULL && v->varattno <= td->natts &&
+				!TupleDescAttr(td, v->varattno - 1)->attisdropped)
+			{
+				Datum		val;
+				bool		isnull;
+				Oid			valtype;
+				Oid			fn = get_opcode(opno);
+				Oid			coltype = TupleDescAttr(td, v->varattno - 1)->atttypid;
+
+				/*
+				 * Hybrid filter evaluates outside a transaction during ring
+				 * decode: only built-in immutable strict operators on built-in
+				 * base types and built-in collations are safe without syscache
+				 * or transaction state.
+				 */
+				if (!OidIsValid(fn) || fn >= FirstNormalObjectId ||
+					func_volatile(fn) != PROVOLATILE_IMMUTABLE || !func_strict(fn))
+					continue;
+				if (!hybrid_safe_scalar_type(coltype))
+					continue;
+				if (OidIsValid(op->inputcollid) && op->inputcollid >= FirstNormalObjectId)
+					continue;
+				if (!eval_qual_rhs(other, ps, &val, &isnull, &valtype))
+					continue;
+				if (isnull)
+				{
+					*empty_io = true;
+					return;
+				}
+				if (!hybrid_safe_scalar_type(valtype))
+					continue;
+				{
+					int16		typlen;
+					bool		typbyval;
+					KyberQualTerm *t;
+
+					get_typlenbyval(valtype, &typlen, &typbyval);
+					/* Never store external TOAST pointers in long-lived filter context */
+					if (!typbyval && typlen == -1 && VARATT_IS_EXTERNAL(DatumGetPointer(val)))
+						val = PointerGetDatum(PG_DETOAST_DATUM_COPY(val));
+					if (*nterms_io >= *cap_io)
+					{
+						*cap_io = *cap_io == 0 ? 8 : *cap_io * 2;
+						*terms_io = *terms_io == NULL
+							? palloc0(sizeof(KyberQualTerm) * (*cap_io))
+							: repalloc(*terms_io, sizeof(KyberQualTerm) * (*cap_io));
+					}
+					t = &(*terms_io)[(*nterms_io)++];
+					memset(t, 0, sizeof(*t));
+					t->att = v->varattno;
+					t->coltype = coltype;
+					t->opfn = fn;
+					t->coll = op->inputcollid;
+					t->kind = 'v';
+					t->val_byval = typbyval;
+					t->val_len = typlen;
+					t->val = typbyval ? val : datumCopy(val, false, typlen);
+				}
+			}
+		}
+	}
+}
+
+static void
+capture_hybrid_scan(ScanState *ss, List *extra_quals)
+{
+	Relation	heap = ss->ss_currentRelation;
+	MemoryContext old;
+	int			cap = 0;
+
+	if (!cap_core_mode || !kyber_qual_capture || cap_hybrid_disqualified || heap == NULL)
+		return;
+	if (++cap_hybrid_nscans > 1)
+	{
+		cap_hybrid_disqualified = true;
+		return;
+	}
+	if (heap->rd_rel->relkind != RELKIND_RELATION)
+	{
+		cap_hybrid_disqualified = true;
+		return;
+	}
+	old = MemoryContextSwitchTo(cap_run_cxt);
+	cap_hybrid_rel = heap->rd_id;
+#if PG_VERSION_NUM >= 160000
+	cap_hybrid_relnum = (uint32) heap->rd_locator.relNumber;
+#else
+	cap_hybrid_relnum = (uint32) heap->rd_node.relNode;
+#endif
+	cap_hybrid_tupdesc = CreateTupleDescCopy(RelationGetDescr(heap));
+	cap_hybrid_terms = NULL;
+	cap_hybrid_nterms = 0;
+	cap_hybrid_empty = false;
+	cap_hybrid_ss = ss;
+	cap_hybrid_extra = extra_quals;
+	if (ss->ps.plan->qual != NIL)
+		extract_hybrid_qual_list(ss->ps.plan->qual, ((Scan *) ss->ps.plan)->scanrelid,
+								 &ss->ps, heap, &cap_hybrid_terms, &cap_hybrid_nterms, &cap, &cap_hybrid_empty);
+	if (!cap_hybrid_empty && extra_quals != NIL)
+		extract_hybrid_qual_list(extra_quals, ((Scan *) ss->ps.plan)->scanrelid,
+								 &ss->ps, heap, &cap_hybrid_terms, &cap_hybrid_nterms, &cap, &cap_hybrid_empty);
+	MemoryContextSwitchTo(old);
+}
+
+/* Record qpqual terms for a hooked SeqScanState. */
 static void
 record_qual_range(CapRel *rel, ScanState *ss, Relation heap)
 {
@@ -969,7 +1201,13 @@ forget_hooks(void *arg)
 	ListCell   *lc;
 
 	if (node_hooks == NULL)
+	{
+		cap_hybrid_ss = NULL;
+		cap_hybrid_extra = NIL;
 		return;
+	}
+	cap_hybrid_ss = NULL;
+	cap_hybrid_extra = NIL;
 	foreach(lc, eh->nodes)
 	{
 		PlanState  *node = lfirst(lc);
@@ -1081,7 +1319,9 @@ instrument(PlanState *ps, void *context)
 			{
 				Relation	heap = ((ScanState *) ps)->ss_currentRelation;
 
-				if (kyber_qual_capture && ps->plan->qual != NIL)
+				if (cap_core_mode)
+					capture_hybrid_scan((ScanState *) ps, NIL);
+				if (!cap_core_mode && kyber_qual_capture && ps->plan->qual != NIL)
 				{
 					MemoryContext old = MemoryContextSwitchTo(cap_run_cxt);
 					bool		has_q = extract_qual_terms((ScanState *) ps, heap, NULL, NULL);
@@ -1108,10 +1348,19 @@ instrument(PlanState *ps, void *context)
 			}
 		case T_TidScanState:
 		case T_TidRangeScanState:
+			if (cap_core_mode)
+				cap_hybrid_disqualified = true;
+			note_rel(((ScanState *) ps)->ss_currentRelation, true);
+			break;
 		case T_IndexOnlyScanState:
+			/* IndexOnlyScan->indexqual uses INDEX_VAR attnos; skip extra_quals and only inspect plan->qual if any */
+			if (cap_core_mode)
+				capture_hybrid_scan((ScanState *) ps, NIL);
 			note_rel(((ScanState *) ps)->ss_currentRelation, true);
 			break;
 		case T_SampleScanState:
+			if (cap_core_mode)
+				cap_hybrid_disqualified = true;
 			note_rel(((ScanState *) ps)->ss_currentRelation, true);
 			refuse("The query samples a table (TABLESAMPLE), which returns other rows with no write");
 			break;
@@ -1119,11 +1368,13 @@ instrument(PlanState *ps, void *context)
 			{
 				CapRel	   *rel;
 
+				if (cap_core_mode)
+					capture_hybrid_scan((ScanState *) ps, ((IndexScan *) ps->plan)->indexqualorig);
 				if (node_hooks != NULL && hash_search(node_hooks, &ps, HASH_FIND, NULL) != NULL)
 					break;
 				rel = note_rel(((ScanState *) ps)->ss_currentRelation, false);
 
-				if (!rel->coarse)
+				if (!cap_core_mode && !rel->coarse)
 					hook_node(ps, rel, list_make1(ps), eh);
 				break;
 			}
@@ -1132,16 +1383,38 @@ instrument(PlanState *ps, void *context)
 				List	   *sources = NIL;
 				CapRel	   *rel;
 
+				if (cap_core_mode)
+					capture_hybrid_scan((ScanState *) ps, ((BitmapHeapScan *) ps->plan)->bitmapqualorig);
 				collect_bitmap_sources(outerPlanState(ps), &sources);
 				/* Coarse by what the plan is, so for every run of it: a family's later queries and a probe's later keys start from what note_rel keeps, and this scan records nothing for them. */
 				rel = note_rel(((ScanState *) ps)->ss_currentRelation, sources == NIL || steps_array_keys(sources));
-				if (!rel->coarse)
+				if (!cap_core_mode && !rel->coarse)
 					hook_node(ps, rel, sources, eh);
 				break;
 			}
+		case T_NestLoopState:
+		case T_HashJoinState:
+		case T_MergeJoinState:
+		case T_AppendState:
+		case T_MergeAppendState:
+		case T_SubqueryScanState:
+		case T_CteScanState:
+		case T_FunctionScanState:
+		case T_RecursiveUnionState:
+		case T_ValuesScanState:
+		case T_WorkTableScanState:
+		case T_TableFuncScanState:
+		case T_NamedTuplestoreScanState:
+		case T_SetOpState:
+		case T_LockRowsState:
+			if (cap_core_mode)
+				cap_hybrid_disqualified = true;
+			break;
 		case T_LimitState:
+			if (cap_core_mode)
+				cap_hybrid_disqualified = true;
 			/* Attach ORDER BY ... LIMIT N watermark tracking onto a top-level Limit over a direct unfiltered ordered IndexScan */
-			if (kyber_qual_capture &&
+			if (!cap_core_mode && kyber_qual_capture &&
 				ps == eh->root &&
 				((Limit *) ps->plan)->limitOffset == NULL &&
 				outerPlanState(ps) != NULL &&
@@ -1151,6 +1424,7 @@ instrument(PlanState *ps, void *context)
 				Relation	index = iss->iss_RelationDesc;
 				Relation	heap = iss->ss.ss_currentRelation;
 
+				/* Only apply leading-column watermark when the index scan has no WHERE scan keys */
 				if (index != NULL && heap != NULL &&
 					iss->iss_NumScanKeys == 0 && iss->iss_NumRuntimeKeys == 0 &&
 					index->rd_rel->relam == BTREE_AM_OID &&
@@ -1173,6 +1447,7 @@ instrument(PlanState *ps, void *context)
 					Oid			opfn = OidIsValid(opno) ? get_opcode(opno) : InvalidOid;
 					Oid			send;
 
+					/* Skip watermark if NULLs can sort ahead of the watermark on a nullable column */
 					if (!attr->attisdropped &&
 						get_typtype(coltype) != TYPTYPE_PSEUDO &&
 						(!eff_nulls_first || attr->attnotnull) &&
@@ -1207,9 +1482,13 @@ instrument(PlanState *ps, void *context)
 			}
 			break;
 		case T_ForeignScanState:
+			if (cap_core_mode)
+				cap_hybrid_disqualified = true;
 			refuse("The query reads a foreign table, whose changes logical decoding does not report");
 			break;
 		case T_CustomScanState:
+			if (cap_core_mode)
+				cap_hybrid_disqualified = true;
 			if (((ScanState *) ps)->ss_currentRelation)
 				note_rel(((ScanState *) ps)->ss_currentRelation, true);
 			else
@@ -1220,7 +1499,8 @@ instrument(PlanState *ps, void *context)
 			break;
 		case T_GatherState:
 		case T_GatherMergeState:
-			refuse("A live query cannot run in parallel: its workers' reads are not observed");
+			if (!cap_core_mode)
+				refuse("A live query cannot run in parallel: its workers' reads are not observed");
 			break;
 		default:
 			break;
@@ -2873,6 +3153,8 @@ kyber_ExecutorStart(QueryDesc *queryDesc, int eflags)
 		eh->root = queryDesc->planstate;
 		MemoryContextRegisterResetCallback(qcxt, &eh->cb);
 		old = MemoryContextSwitchTo(cap_cxt);
+		if (cap_core_mode && queryDesc->plannedstmt->subplans != NIL)
+			cap_hybrid_disqualified = true;
 		note_depends(queryDesc->plannedstmt, queryDesc->params);
 		instrument(queryDesc->planstate, eh);
 		MemoryContextSwitchTo(old);
@@ -2895,7 +3177,18 @@ void
 kyber_capture_reset(void)
 {
 	capturing = false;
+	cap_core_mode = false;
 	cap_hooks = NIL;
+	cap_hybrid_rel = InvalidOid;
+	cap_hybrid_relnum = 0;
+	cap_hybrid_tupdesc = NULL;
+	cap_hybrid_nscans = 0;
+	cap_hybrid_disqualified = false;
+	cap_hybrid_empty = false;
+	cap_hybrid_terms = NULL;
+	cap_hybrid_nterms = 0;
+	cap_hybrid_ss = NULL;
+	cap_hybrid_extra = NIL;
 	cap_rels = NIL;
 	cap_depends = NIL;
 	cap_calls_bodies = false;
@@ -2918,6 +3211,18 @@ xact_callback(XactEvent event, void *arg)
 {
 	if (capturing || cap_cxt)
 		kyber_capture_reset();
+}
+
+void
+kyber_capture_begin_core(void)
+{
+	kyber_capture_reset();
+	cap_cxt = AllocSetContextCreate(TopTransactionContext, "kyber capture", ALLOCSET_DEFAULT_SIZES);
+	cap_run_cxt = AllocSetContextCreate(cap_cxt, "kyber capture run", ALLOCSET_DEFAULT_SIZES);
+	generation++;
+	capturing = true;
+	cap_core_mode = true;
+	/* Gear 2 core WatchLocks natively support IndexOnlyScan and Parallel Query! */
 }
 
 void
@@ -3001,6 +3306,10 @@ kyber_capture_next_run(void)
 		st->wm_last_null = false;
 		st->wm_last = (Datum) 0;
 	}
+	/* In shared-plan family runs, cap_hybrid_ss stays alive across members; re-extract per-member params in kyber_capture_hybrid_filter. */
+	cap_hybrid_terms = NULL;
+	cap_hybrid_nterms = 0;
+	cap_hybrid_empty = false;
 }
 
 static void
@@ -3046,7 +3355,7 @@ kyber_capture_end(StringInfo readset)
 	if (!capturing && cap_refused == NULL)
 		return;
 	/* Apply ORDER BY ... LIMIT N watermarks for full windows before serializing read set */
-	if (cap_hooks != NIL && cap_run_cxt != NULL)
+	if (!cap_core_mode && cap_hooks != NIL && cap_run_cxt != NULL)
 	{
 		MemoryContext old = MemoryContextSwitchTo(cap_run_cxt);
 
@@ -3226,6 +3535,137 @@ char *
 kyber_capture_refusal(void)
 {
 	return pstrdup(cap_refused != NULL ? cap_refused : "No capture is active");
+}
+
+KyberHybridFilter *
+kyber_capture_hybrid_filter(MemoryContext cxt)
+{
+	KyberHybridFilter *f;
+	MemoryContext old;
+	int			i;
+
+	if (!cap_core_mode || !kyber_qual_capture || cap_hybrid_disqualified ||
+		cap_calls_bodies || cap_hybrid_nscans != 1 || !OidIsValid(cap_hybrid_rel))
+		return NULL;
+
+	/* Re-evaluate against the live ScanState when running shared-plan family members (fresh ParamListInfo per member) */
+	if (cap_hybrid_ss != NULL && cap_hybrid_ss->ss_currentRelation != NULL && cap_run_cxt != NULL)
+	{
+		Relation	heap = cap_hybrid_ss->ss_currentRelation;
+		int			cap = 0;
+
+		old = MemoryContextSwitchTo(cap_run_cxt);
+		cap_hybrid_tupdesc = CreateTupleDescCopy(RelationGetDescr(heap));
+		cap_hybrid_terms = NULL;
+		cap_hybrid_nterms = 0;
+		cap_hybrid_empty = false;
+		if (cap_hybrid_ss->ps.plan->qual != NIL)
+			extract_hybrid_qual_list(cap_hybrid_ss->ps.plan->qual, ((Scan *) cap_hybrid_ss->ps.plan)->scanrelid,
+									 &cap_hybrid_ss->ps, heap, &cap_hybrid_terms, &cap_hybrid_nterms, &cap, &cap_hybrid_empty);
+		if (!cap_hybrid_empty && cap_hybrid_extra != NIL)
+			extract_hybrid_qual_list(cap_hybrid_extra, ((Scan *) cap_hybrid_ss->ps.plan)->scanrelid,
+									 &cap_hybrid_ss->ps, heap, &cap_hybrid_terms, &cap_hybrid_nterms, &cap, &cap_hybrid_empty);
+		MemoryContextSwitchTo(old);
+	}
+
+	if (cap_hybrid_tupdesc == NULL || (cap_hybrid_nterms == 0 && !cap_hybrid_empty))
+		return NULL;
+
+	old = MemoryContextSwitchTo(cxt);
+	f = (KyberHybridFilter *) palloc0(sizeof(KyberHybridFilter));
+	f->relid = cap_hybrid_rel;
+	f->relnumber = cap_hybrid_relnum;
+	f->tupdesc = CreateTupleDescCopy(cap_hybrid_tupdesc);
+	f->empty_always = cap_hybrid_empty;
+	f->nterms = cap_hybrid_nterms;
+	if (cap_hybrid_nterms > 0)
+	{
+		f->terms = (KyberQualTerm *) palloc0(sizeof(KyberQualTerm) * cap_hybrid_nterms);
+		for (i = 0; i < cap_hybrid_nterms; i++)
+		{
+			KyberQualTerm *src = &cap_hybrid_terms[i];
+			KyberQualTerm *dst = &f->terms[i];
+
+			*dst = *src;
+			if (src->kind == 'v')
+			{
+				dst->val = src->val_byval ? src->val : datumCopy(src->val, false, src->val_len);
+				fmgr_info_cxt(src->opfn, &dst->flinfo, cxt);
+			}
+		}
+	}
+	MemoryContextSwitchTo(old);
+	return f;
+}
+
+bool
+kyber_hybrid_filter_matches_tuple(const KyberHybridFilter *f, HeapTuple tuple)
+{
+	int			i;
+
+	if (f == NULL || tuple == NULL || f->tupdesc == NULL)
+		return true;
+	if (f->empty_always)
+		return false;
+
+	for (i = 0; i < f->nterms; i++)
+	{
+		const KyberQualTerm *t = &f->terms[i];
+		Form_pg_attribute attr;
+		bool		isnull;
+		Datum		d;
+
+		if (t->att <= 0 || t->att > f->tupdesc->natts)
+			return true;
+		attr = TupleDescAttr(f->tupdesc, t->att - 1);
+		if (attr->attisdropped || attr->atttypid != t->coltype)
+			return true;
+
+		d = heap_getattr(tuple, t->att, f->tupdesc, &isnull);
+		if (!isnull && attr->attlen == -1 && VARATT_IS_EXTERNAL(DatumGetPointer(d)))
+			return true;		/* Never fetch external TOAST storage outside a transaction */
+
+		if (t->kind == 'n')
+		{
+			if (!isnull)
+				return false;
+		}
+		else if (t->kind == 'm')
+		{
+			if (isnull)
+				return false;
+		}
+		else if (t->kind == 'v')
+		{
+			volatile bool matched = true;
+			MemoryContext save_cxt = CurrentMemoryContext;
+			uint32		save_holdoff = InterruptHoldoffCount;
+			uint32		save_qcancel = QueryCancelHoldoffCount;
+
+			if (isnull)
+				return false;
+
+			PG_TRY();
+			{
+				Datum		res = FunctionCall2Coll((FmgrInfo *) &t->flinfo, t->coll, d, t->val);
+
+				matched = DatumGetBool(res);
+			}
+			PG_CATCH();
+			{
+				MemoryContextSwitchTo(save_cxt);
+				FlushErrorState();
+				InterruptHoldoffCount = save_holdoff;
+				QueryCancelHoldoffCount = save_qcancel;
+				matched = true;	/* Safe fallback: error counts as a match */
+			}
+			PG_END_TRY();
+
+			if (!matched)
+				return false;
+		}
+	}
+	return true;
 }
 
 void

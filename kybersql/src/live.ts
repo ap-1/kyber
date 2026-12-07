@@ -960,8 +960,19 @@ export class LiveManager {
       const installed = (await there("select 1 from pg_extension where extname = 'kyber'")).rows.length > 0;
       if (!installed) throw new LiveError(NOT_INSTALLED);
       const [walLevel, version] = (await there("select current_setting('wal_level'), current_setting('server_version_num')::int")).rows[0]!;
+      let coreHooks = false;
+      if (walLevel !== "logical") {
+        try {
+          const infoRes = await there("select kyber.core_info()");
+          const raw = infoRes.rows[0]?.[0];
+          if (typeof raw === "string") coreHooks = Boolean(JSON.parse(raw).core_hooks);
+        } catch {
+          coreHooks = false;
+        }
+      }
       // From Postgres 19, the worker's slot switches logical WAL on at replica, with no restart.
-      if (walLevel !== "logical" && !(walLevel === "replica" && Number(version) >= 190000)) throw new LiveError(`Live queries need wal_level = logical, and this server has wal_level = ${walLevel}: set it, and restart.`);
+      // With Gear 2 core hooks (Commit Ring + SSI WatchLocks), wal_level = replica works natively with 0 logical slots.
+      if (walLevel !== "logical" && !coreHooks && !(walLevel === "replica" && Number(version) >= 190000)) throw new LiveError(`Live queries need wal_level = logical, and this server has wal_level = ${walLevel}: set it, and restart.`);
       return (this.#server = new Server(
         link,
         (sub, e) => this.#fail(sub, e),

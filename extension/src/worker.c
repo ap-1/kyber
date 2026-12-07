@@ -60,6 +60,7 @@
 #include "access/detoast.h"
 #include "access/genam.h"
 #include "access/htup_details.h"
+#include "access/relation.h"
 #include "access/table.h"
 #include "access/xact.h"
 #include "access/xlog.h"
@@ -166,6 +167,17 @@
 #include "utils/wait_event.h"
 
 #include "kyber.h"
+
+#if defined(__has_include)
+#if __has_include("access/kyber_ring.h") && __has_include("storage/kyber_watch.h")
+#define HAVE_KYBER_CORE 1
+#include "access/kyber_ring.h"
+#include "storage/kyber_watch.h"
+#endif
+#endif
+#ifndef HAVE_KYBER_CORE
+#define HAVE_KYBER_CORE 0
+#endif
 
 /* A subscription whose query the worker put off, and how far it has gotten: the floors in KyberDb.sub_floors, by id. */
 typedef struct SubFloor
@@ -1120,20 +1132,25 @@ kyber_subscribe(PG_FUNCTION_ARGS)
 		ereport(ERROR,
 				(errcode(ERRCODE_UNDEFINED_OBJECT),
 				 errmsg("role with OID %u does not exist", role)));
-#if PG_VERSION_NUM >= 190000
-	/* At replica, the worker's slot switches logical WAL on with no restart. */
-	if (wal_level < WAL_LEVEL_REPLICA)
-		ereport(ERROR,
-				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
-				 errmsg("live queries need wal_level = replica or logical"),
-				 errhint("Set wal_level = replica and restart the server.")));
-#else
-	if (!XLogLogicalInfoActive())
-		ereport(ERROR,
-				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
-				 errmsg("live queries need wal_level = logical"),
-				 errhint("Set wal_level = logical and restart the server.")));
+#if HAVE_KYBER_CORE
+	if (RecoveryInProgress() || pg_strcasecmp(kyber_core_mode, "logical") == 0)
 #endif
+	{
+#if PG_VERSION_NUM >= 190000
+		/* At replica, the worker's slot switches logical WAL on with no restart. */
+		if (wal_level < WAL_LEVEL_REPLICA)
+			ereport(ERROR,
+					(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+					 errmsg("live queries need wal_level = replica or logical"),
+					 errhint("Set wal_level = replica and restart the server.")));
+#else
+		if (!XLogLogicalInfoActive())
+			ereport(ERROR,
+					(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+					 errmsg("live queries need wal_level = logical"),
+					 errhint("Set wal_level = logical and restart the server.")));
+#endif
+	}
 	if (!may_subscribe_as(GetUserId(), role))
 		ereport(ERROR,
 				(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
@@ -1819,6 +1836,20 @@ kyber_server(PG_FUNCTION_ARGS)
 	coarse_json(&s, &copy);
 	appendStringInfoString(&s, ",\"off_path_statements\":");
 	off_path_json(&s, &copy);
+#if HAVE_KYBER_CORE
+	{
+		KyberWatchStatsData ws;
+		KyberRingStatsData rs;
+
+		KyberWatchGetStats(&ws);
+		KyberRingGetStats(&rs);
+		appendStringInfo(&s, ",\"gear\":%d,\"core_hooks\":true,\"watch_locks\":" UINT64_FORMAT ",\"ring_csn\":" UINT64_FORMAT,
+						 (pg_strcasecmp(kyber_core_mode, "logical") != 0 && !RecoveryInProgress()) ? 2 : 1,
+						 ws.active_entries, rs.latest_csn);
+	}
+#else
+	appendStringInfoString(&s, ",\"gear\":1,\"core_hooks\":false");
+#endif
 	appendStringInfoChar(&s, '}');
 	PG_RETURN_TEXT_P(cstring_to_text(s.data));
 }
@@ -1940,6 +1971,12 @@ typedef struct LiveQuery
 	bool		recheck;		/* a role changed: its subscribers are checked again before it runs */
 	char	   *coarse;			/* the tables its last run read whole, by name; NULL for none */
 	struct DeltaQuery *delta;	/* what the delta path holds of it: NULL off the path */
+	MemoryContext hybrid_cxt;	/* reset per run to hold Gear 2 hybrid qpqual filter without leaks */
+	KyberHybridFilter *hybrid_filter;
+	uint64		watch_after_xid;	/* next full xid right after WatchLocks + bloom were installed */
+	uint64		watch_settle_xid;	/* upper bound of in-flight xids that may have written pre-install */
+	bool		in_settle;
+	dlist_node	settle_node;
 } LiveQuery;
 
 /*
@@ -2072,7 +2109,149 @@ static HTAB *keys = NULL;
  */
 static dlist_head dirty_queue = DLIST_STATIC_INIT(dirty_queue);
 static uint64 dirty_queued = 0;
+#if HAVE_KYBER_CORE
+static dlist_head settle_list = DLIST_STATIC_INIT(settle_list);
+
+static void
+add_settle(LiveQuery *q, uint64 until_xid)
+{
+	q->watch_settle_xid = until_xid;
+	if (!q->in_settle)
+	{
+		dlist_push_tail(&settle_list, &q->settle_node);
+		q->in_settle = true;
+	}
+}
+
+static void
+clear_settle(LiveQuery *q)
+{
+	if (q->in_settle)
+	{
+		dlist_delete(&q->settle_node);
+		q->in_settle = false;
+	}
+	q->watch_settle_xid = 0;
+}
+#endif
 static LogicalDecodingContext *dctx = NULL;
+static bool using_core_ring = false;
+#if HAVE_KYBER_CORE
+static uint64 ring_cursor = 0;
+static char *ring_buf = NULL;
+static MemoryContext ring_filter_cxt = NULL;
+static LiveQuery *get_query(int64 id);
+
+static bool
+core_ring_hit_matches(int64 qid, const KyberRingTxnHeader *hdr, const char *changes_ptr, const char *txn_end)
+{
+	LiveQuery  *q = get_query(qid);
+	const KyberHybridFilter *f;
+	const char *p = changes_ptr;
+	uint32		i;
+	bool		matched = false;
+	bool		saw_target_rel = false;
+	MemoryContext old;
+
+	if (q == NULL || q->dead || q->hybrid_filter == NULL)
+		return true;
+	if ((hdr->flags & (KYBER_TXN_FLAG_DDL | KYBER_TXN_FLAG_OVERFLOW)) || hdr->nchanges == 0)
+		return true;
+
+	f = q->hybrid_filter;
+	if (ring_filter_cxt == NULL)
+		ring_filter_cxt = AllocSetContextCreate(worker_cxt, "kyber ring filter", ALLOCSET_SMALL_SIZES);
+	else
+		MemoryContextReset(ring_filter_cxt);
+
+	old = MemoryContextSwitchTo(ring_filter_cxt);
+	for (i = 0; i < hdr->nchanges; i++)
+	{
+		KyberRingChangeHeader ch;
+		const char *old_ptr;
+		const char *new_ptr;
+
+		if (p + MAXALIGN(sizeof(KyberRingChangeHeader)) > txn_end)
+		{
+			matched = true;
+			break;
+		}
+		memcpy(&ch, p, sizeof(ch));
+		p += MAXALIGN(sizeof(KyberRingChangeHeader));
+		if (p + MAXALIGN(ch.old_len) > txn_end)
+		{
+			matched = true;
+			break;
+		}
+		old_ptr = p;
+		p += MAXALIGN(ch.old_len);
+		if (p + MAXALIGN(ch.new_len) > txn_end)
+		{
+			matched = true;
+			break;
+		}
+		new_ptr = p;
+		p += MAXALIGN(ch.new_len);
+
+		if (ch.relid != f->relid && ch.relnumber != f->relnumber)
+			continue;
+		saw_target_rel = true;
+		if (ch.op == KYBER_OP_COARSE)
+		{
+			matched = true;
+			break;
+		}
+		if ((ch.op == KYBER_OP_INSERT && ch.new_len < SizeofHeapTupleHeader) ||
+			(ch.op == KYBER_OP_DELETE && ch.old_len < SizeofHeapTupleHeader) ||
+			(ch.op == KYBER_OP_UPDATE && (ch.old_len < SizeofHeapTupleHeader || ch.new_len < SizeofHeapTupleHeader)))
+		{
+			matched = true;
+			break;
+		}
+		if (ch.old_len >= SizeofHeapTupleHeader)
+		{
+			HeapTupleData ht;
+
+			memset(&ht, 0, sizeof(ht));
+			ht.t_len = ch.old_len;
+			ht.t_data = (HeapTupleHeader) old_ptr;
+			if (kyber_hybrid_filter_matches_tuple(f, &ht))
+			{
+				matched = true;
+				break;
+			}
+		}
+		if (ch.new_len >= SizeofHeapTupleHeader)
+		{
+			HeapTupleData ht;
+
+			memset(&ht, 0, sizeof(ht));
+			ht.t_len = ch.new_len;
+			ht.t_data = (HeapTupleHeader) new_ptr;
+			if (kyber_hybrid_filter_matches_tuple(f, &ht))
+			{
+				matched = true;
+				break;
+			}
+		}
+	}
+	MemoryContextSwitchTo(old);
+	MemoryContextReset(ring_filter_cxt);
+	/* If qid was in the hit list without any change record for f->relid, fall back to match */
+	return matched || !saw_target_rel;
+}
+#endif
+static XLogRecPtr ring_lsn = InvalidXLogRecPtr;
+static uint64 ring_commits = 0;
+#define KYBER_WORKER_RING_BUF (2 * 1024 * 1024)
+
+static inline XLogRecPtr
+decoded_lsn(void)
+{
+	if (using_core_ring)
+		return ring_lsn;
+	return dctx ? dctx->reader->EndRecPtr : InvalidXLogRecPtr;
+}
 static ReplicationSlot *worker_slot = NULL;
 static XLogRecPtr confirmed = InvalidXLogRecPtr;
 static uint64 reruns = 0;
@@ -2503,7 +2682,7 @@ budget_walk(void)
 static void
 budget_charge(LiveQuery *q)
 {
-	Size		now = MemoryContextMemAllocated(q->cxt, true) + kyber_decoder_bytes(dctx, q->id);
+	Size		now = MemoryContextMemAllocated(q->cxt, true) + (dctx ? kyber_decoder_bytes(dctx, q->id) : 0);
 
 	if (now > q->bytes)
 		grown += now - q->bytes;
@@ -2796,6 +2975,9 @@ drop_query(LiveQuery *q)
 			hash_search(keys, &hash, HASH_REMOVE, NULL);
 	}
 	clear_dirty(q);
+#if HAVE_KYBER_CORE
+	clear_settle(q);
+#endif
 	delta_leave(q);
 	release_kept(q);
 	if (q->coarse)
@@ -2803,7 +2985,13 @@ drop_query(LiveQuery *q)
 		ncoarse--;
 		coarse_changed = true;
 	}
-	kyber_decoder_drop(dctx, q->id);
+#if HAVE_KYBER_CORE
+	if (using_core_ring)
+		KyberWatchUnregister((uint64) q->id);
+	else
+#endif
+	if (dctx != NULL)
+		kyber_decoder_drop(dctx, q->id);
 	held -= q->bytes;
 	hash_search(queries, &q->id, HASH_REMOVE, NULL);
 	statement_unref(q->statement);
@@ -3140,6 +3328,21 @@ start_decoding(void)
 	MemoryContext old;
 	TransactionId settled_xmin;
 
+#if HAVE_KYBER_CORE
+	if (!in_recovery && pg_strcasecmp(kyber_core_mode, "logical") != 0)
+	{
+		old = MemoryContextSwitchTo(worker_cxt);
+		ring_buf = MemoryContextAlloc(worker_cxt, KYBER_WORKER_RING_BUF);
+		MemoryContextSwitchTo(old);
+		KyberRingSetEnabled(MyDatabaseId, true);
+		ring_cursor = KyberRingWritePos();
+		ring_lsn = insert_end();
+		using_core_ring = true;
+		set_slot_state(SLOT_READY);
+		return;
+	}
+#endif
+
 #if PG_VERSION_NUM >= 190000
 	CheckLogicalDecodingRequirements(false);
 #else
@@ -3212,26 +3415,119 @@ decode_to(XLogRecPtr end)
 static void
 decode_available(void)
 {
-	XLogRecPtr	end = flush_ptr();
-	bool		reads = dctx->reader->EndRecPtr < end;
-	bool		mixed;
+#if HAVE_KYBER_CORE
+	if (using_core_ring)
+	{
+		xid_near = U64FromFullTransactionId(ReadNextFullTransactionId());
+		for (;;)
+		{
+			bool		overrun = false;
+			Size		got;
+			Size		off = 0;
 
-	xid_near = U64FromFullTransactionId(ReadNextFullTransactionId());
-	if (catalog_moved)
-	{
-		catalog_moved = false;
-		catalog_moved_at = RecoveryInProgress() ? end : GetXLogInsertRecPtr();
+			got = KyberRingRead(&ring_cursor, ring_buf, KYBER_WORKER_RING_BUF, &overrun);
+			if (overrun)
+			{
+				catalog_changed = true;
+				ring_commits++;
+			}
+			else if (got > 0)
+			{
+				while (off + sizeof(KyberRingTxnHeader) <= got)
+				{
+					KyberRingTxnHeader hdr;
+
+					memcpy(&hdr, ring_buf + off, sizeof(hdr));
+					if (hdr.magic != KYBER_RING_MAGIC || hdr.total_len == 0 || off + hdr.total_len > got)
+						break;
+					if (hdr.dboid == MyDatabaseId || (hdr.flags & KYBER_TXN_FLAG_DDL))
+					{
+						XLogRecPtr	ev_lsn = !XLogRecPtrIsInvalid(hdr.lsn) ? hdr.lsn : insert_end();
+						const char *p = ring_buf + off + MAXALIGN(sizeof(KyberRingTxnHeader));
+						const char *changes_ptr = p + MAXALIGN((Size) hdr.nhits * sizeof(uint64));
+						const char *txn_end = ring_buf + off + hdr.total_len;
+						uint32		i;
+
+						ring_commits++;
+						if (ev_lsn > ring_lsn)
+							ring_lsn = ev_lsn;
+						if (hdr.flags & (KYBER_TXN_FLAG_DDL | KYBER_TXN_FLAG_OVERFLOW))
+							catalog_changed = true;
+						if (changes_ptr > txn_end)
+							changes_ptr = txn_end;
+						for (i = 0; i < hdr.nhits; i++)
+						{
+							uint64		qid;
+
+							if (p + (Size) (i + 1) * sizeof(uint64) > txn_end)
+								break;
+							memcpy(&qid, p + (Size) i * sizeof(uint64), sizeof(uint64));
+							if (core_ring_hit_matches((int64) qid, &hdr, changes_ptr, txn_end))
+								on_hit((int64) qid, hdr.xid, ev_lsn, false);
+						}
+						if (TransactionIdIsValid(hdr.xid) && !dlist_is_empty(&settle_list))
+						{
+							uint64		fxid = full_xid(hdr.xid);
+							dlist_iter	siter;
+
+							dlist_foreach(siter, &settle_list)
+							{
+								LiveQuery  *sq = dlist_container(LiveQuery, settle_node, siter.cur);
+
+								if (sq->dead || fxid >= sq->watch_settle_xid)
+									continue;
+								if (sq->result != NULL && snapshot_shows(sq, hdr.xid))
+									continue;
+								if (hdr.nchanges == 0 || core_ring_hit_matches(sq->id, &hdr, changes_ptr, txn_end))
+									on_hit(sq->id, hdr.xid, ev_lsn, false);
+							}
+						}
+					}
+					off += hdr.total_len;
+				}
+			}
+			if (got == 0 && !overrun)
+				break;
+			CHECK_FOR_INTERRUPTS();
+		}
+		/*
+		 * Only fast-forward ring_lsn past idle WAL when no backend is between
+		 * RecordTransactionCommit() and AtCommit_KyberRing() — otherwise sync()
+		 * could observe the WAL LSN before the commit's ring frame lands.
+		 */
+		if (KyberRingCommitting() == 0)
+		{
+			XLogRecPtr	cur = insert_end();
+
+			pg_read_barrier();
+			if (KyberRingCommitting() == 0 && KyberRingWritePos() == ring_cursor && cur > ring_lsn)
+				ring_lsn = cur;
+		}
+		return;
 	}
-	mixed = reads && dctx->reader->EndRecPtr < catalog_moved_at;
-	if (mixed)
-		empty_caches();
-	decode_to(end);
-	if (mixed || (reads && catalog_moved))
-		empty_caches();
-	if (dctx->reader->EndRecPtr > confirmed)
+#endif
 	{
-		LogicalConfirmReceivedLocation(dctx->reader->EndRecPtr);
-		confirmed = dctx->reader->EndRecPtr;
+		XLogRecPtr	end = flush_ptr();
+		bool		reads = dctx->reader->EndRecPtr < end;
+		bool		mixed;
+
+		xid_near = U64FromFullTransactionId(ReadNextFullTransactionId());
+		if (catalog_moved)
+		{
+			catalog_moved = false;
+			catalog_moved_at = RecoveryInProgress() ? end : GetXLogInsertRecPtr();
+		}
+		mixed = reads && dctx->reader->EndRecPtr < catalog_moved_at;
+		if (mixed)
+			empty_caches();
+		decode_to(end);
+		if (mixed || (reads && catalog_moved))
+			empty_caches();
+		if (dctx->reader->EndRecPtr > confirmed)
+		{
+			LogicalConfirmReceivedLocation(dctx->reader->EndRecPtr);
+			confirmed = dctx->reader->EndRecPtr;
+		}
 	}
 }
 
@@ -4163,6 +4459,22 @@ batch_begin(MemoryContext batch)
 	SPI_connect();
 	batch_snapshot = GetTransactionSnapshot();
 	PushActiveSnapshot(batch_snapshot);
+#if HAVE_KYBER_CORE
+	if (using_core_ring && !dlist_is_empty(&settle_list) &&
+		KyberRingCommitting() == 0 && KyberRingWritePos() == ring_cursor)
+	{
+		uint64		sxmin = full_xid(batch_snapshot->xmin);
+		dlist_mutable_iter siter;
+
+		dlist_foreach_modify(siter, &settle_list)
+		{
+			LiveQuery  *sq = dlist_container(LiveQuery, settle_node, siter.cur);
+
+			if (sq->dead || sxmin >= sq->watch_settle_xid)
+				clear_settle(sq);
+		}
+	}
+#endif
 	empty_caches_for_types(batch_snapshot);
 	batch_invalidations = invalidations;
 	MemoryContextSwitchTo(batch);
@@ -5007,7 +5319,10 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 					(errcode(ERRCODE_QUERY_CANCELED),
 					 errmsg("The live query ended kyber's last worker, by taking no notice of kyber.rerun_timeout, by taking its replication slot or by what its functions set (transaction_timeout, exit_on_error), so this one refuses it")));
 		arm_rerun_limits(q);
-		kyber_capture_begin();
+		if (using_core_ring)
+			kyber_capture_begin_core();
+		else
+			kyber_capture_begin();
 		AcceptInvalidationMessages();
 		seen = invalidations;
 		if (kept)
@@ -5095,7 +5410,7 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 			dest.max_bytes = (Size) q->max_bytes;
 			/* Each row is seeded for the delta path as it arrives, under the kept plan's classification while it is current, else under one made as the run starts. */
 			dest.plan = plan;
-			dest.want_seed = kyber_delta_path && !in_recovery && !off_the_path(q);
+			dest.want_seed = !using_core_ring && kyber_delta_path && !in_recovery && !off_the_path(q);
 			dest.candidate = q->kept ? q->kept->delta : NULL;
 			memset(&eo, 0, sizeof(eo));
 			eo.params = params;
@@ -5103,8 +5418,34 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 			eo.dest = (DestReceiver *) &dest;
 			/* One row past the limit is enough to know it was passed. */
 			eo.tcount = q->max_rows > 0 ? (uint64) q->max_rows + 1 : 0;
+#if HAVE_KYBER_CORE
+			if (using_core_ring)
+				KyberWatchBeginRecord((uint64) q->id, MyDatabaseId);
+#endif
 			if (SPI_execute_plan_extended(plan, &eo) != SPI_OK_SELECT)
 				ereport(ERROR, (errmsg("a live query is one SELECT")));
+#if HAVE_KYBER_CORE
+			if (using_core_ring)
+			{
+				Oid		   *wrels = NULL;
+				int			nwrels = 0;
+				int			wi;
+
+				(void) KyberWatchCommitRecord((uint64) q->id, MyDatabaseId, &wrels, &nwrels);
+				for (wi = 0; wi < nwrels; wi++)
+				{
+					Relation	wrel = try_relation_open(wrels[wi], AccessShareLock);
+
+					if (wrel != NULL)
+					{
+						KyberRingWatchRel(MyDatabaseId, wrel->rd_id, wrel->rd_locator.relNumber);
+						relation_close(wrel, AccessShareLock);
+					}
+				}
+				pg_memory_barrier();
+				q->watch_after_xid = U64FromFullTransactionId(ReadNextFullTransactionId());
+			}
+#endif
 			check_rerun_limit();
 			if (kept && invalidations != seen)
 				elog(ERROR, "kyber: an invalidation arrived during the run");
@@ -5129,6 +5470,16 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 			coarse = kyber_capture_coarse(batch);
 			kyber_capture_watches(add_catalog_watch);
 			note_probe_run(dest.result, dest.seed);
+#if HAVE_KYBER_CORE
+			if (using_core_ring)
+			{
+				if (q->hybrid_cxt == NULL)
+					q->hybrid_cxt = AllocSetContextCreate(q->cxt, "kyber hybrid filter", ALLOCSET_SMALL_SIZES);
+				else
+					MemoryContextReset(q->hybrid_cxt);
+				q->hybrid_filter = kyber_capture_hybrid_filter(q->hybrid_cxt);
+			}
+#endif
 			kyber_capture_end(&capture);
 			kyber_capture_reset();
 			if (refused)
@@ -5173,6 +5524,10 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 	}
 	PG_CATCH();
 	{
+#if HAVE_KYBER_CORE
+		if (using_core_ring)
+			KyberWatchAbortRecord();
+#endif
 		hold_cancel();
 		MemoryContextSwitchTo(batch);
 		*error = CopyErrorData();
@@ -6656,7 +7011,7 @@ static TimestampTz commits_at = 0;
 static void
 pass_gap(TimestampTz pass_started)
 {
-	uint64		commits = kyber_decoder_commits(dctx);
+	uint64		commits = dctx ? kyber_decoder_commits(dctx) : ring_commits;
 	TimestampTz now = GetCurrentTimestamp();
 	double		window_us = 10000.0 * Max(kyber_pass_gap_ms, 1);
 	TimestampTz until;
@@ -6889,12 +7244,89 @@ finish_run(LiveQuery *q, RunTurn turn, LiveResult *result, ErrorData *error, Str
 	 * again by kyber_decoder_set, and named by the run that shows it.
 	 */
 	foreach(mc, txids)
-		if (snapshot_shows(q, (TransactionId) lfirst_int(mc)))
-			shown = lappend_int(shown, lfirst_int(mc));
+	{
+		TransactionId tx = (TransactionId) lfirst_int(mc);
+
+		if (snapshot_shows(q, tx))
+			shown = lappend_int(shown, (int) tx);
+		else if (using_core_ring && !q->dead)
+			on_hit(q->id, tx, !XLogRecPtrIsInvalid(turn.pending) ? turn.pending : decoded_lsn(), false);
+	}
 	list_free(txids);
 	txids = shown;
-	kyber_decoder_set(dctx, q->id, readset->data, readset->len);
-	note_coarse(q, result->coarse);
+	if (!using_core_ring && dctx != NULL)
+		kyber_decoder_set(dctx, q->id, readset->data, readset->len);
+#if HAVE_KYBER_CORE
+	if (using_core_ring && !q->dead)
+	{
+		if (q->nxip > 0 || q->watch_after_xid > q->xmax)
+		{
+			bool		need_settle = false;
+			bool		need_rerun = false;
+			int			xi;
+			uint64		after = q->watch_after_xid;
+			XLogRecPtr	recheck_lsn = !XLogRecPtrIsInvalid(turn.pending) ? turn.pending : (XLogRecPtr) 1;
+
+			/*
+			 * Register settle_until_xid BEFORE checking TransactionIdDidCommit:
+			 * any concurrent xid < after either already committed (caught below)
+			 * or will publish a settle commit frame when it commits later
+			 * (caught by decode_available via settle_list).
+			 */
+			KyberRingNoteSettleXid(after);
+			pg_memory_barrier();
+
+			for (xi = 0; xi < q->nxip; xi++)
+			{
+				TransactionId cx = q->xip[xi];
+
+				if (TransactionIdDidCommit(cx))
+					on_hit(q->id, cx, recheck_lsn, false);
+				else if (TransactionIdIsInProgress(cx))
+					need_settle = true;
+			}
+			if (after > q->xmax)
+			{
+				if (after - q->xmax > 1024)
+				{
+					need_rerun = true;
+					need_settle = true;
+				}
+				else
+				{
+					uint64		fx;
+
+					for (fx = q->xmax; fx < after; fx++)
+					{
+						TransactionId cx = (TransactionId) fx;
+
+						if (!TransactionIdIsNormal(cx))
+							continue;
+						if (TransactionIdDidCommit(cx))
+							on_hit(q->id, cx, recheck_lsn, false);
+						else if (TransactionIdIsInProgress(cx))
+							need_settle = true;
+					}
+				}
+			}
+			if (need_rerun)
+			{
+				if (XLogRecPtrIsInvalid(q->pending) || recheck_lsn < q->pending)
+					q->pending = recheck_lsn;
+				mark_dirty(q);
+			}
+			if (need_settle)
+				add_settle(q, after);
+			else
+				clear_settle(q);
+		}
+		else
+		{
+			clear_settle(q);
+		}
+	}
+#endif
+	note_coarse(q, using_core_ring ? NULL : result->coarse);
 
 	/*
 	 * Its read set is counted now, its hashes before they are kept: a query that grew past the budget is the one told, the others untouched, and what it held goes with it. One whose result and read set did not grow runs on, even if the setting was lowered under it.
@@ -7461,7 +7893,7 @@ run_family(FamilyMember *members, int n, MemoryContext results, instr_time batch
 			dest.keep = results;
 			dest.row = row_cxt;
 			dest.plan = k->plan;
-			dest.want_seed = kyber_delta_path;
+			dest.want_seed = !using_core_ring && kyber_delta_path;
 			dest.candidate = k->delta;
 			qd = CreateQueryDesc(stmt, ps->query_string, GetActiveSnapshot(), InvalidSnapshot, &dest.pub, params, NULL, 0);
 			ExecutorStart(qd, EXEC_FLAG_REWIND);
@@ -7506,12 +7938,38 @@ run_family(FamilyMember *members, int n, MemoryContext results, instr_time batch
 				}
 				INSTR_TIME_SET_CURRENT(member_started);
 				dest.max_bytes = (Size) q->max_bytes;
+#if HAVE_KYBER_CORE
+				if (using_core_ring)
+					KyberWatchBeginRecord((uint64) q->id, MyDatabaseId);
+#endif
 				/* One row past the limit is enough to know it was passed. */
 				ExecutorRun(qd, ForwardScanDirection, q->max_rows > 0 ? (uint64) q->max_rows + 1 : 0
 #if PG_VERSION_NUM < 180000
 							,false
 #endif
 					);
+#if HAVE_KYBER_CORE
+				if (using_core_ring)
+				{
+					Oid		   *wrels = NULL;
+					int			nwrels = 0;
+					int			wi;
+
+					(void) KyberWatchCommitRecord((uint64) q->id, MyDatabaseId, &wrels, &nwrels);
+					for (wi = 0; wi < nwrels; wi++)
+					{
+						Relation	wrel = try_relation_open(wrels[wi], AccessShareLock);
+
+						if (wrel != NULL)
+						{
+							KyberRingWatchRel(MyDatabaseId, wrel->rd_id, wrel->rd_locator.relNumber);
+							relation_close(wrel, AccessShareLock);
+						}
+					}
+					pg_memory_barrier();
+					q->watch_after_xid = U64FromFullTransactionId(ReadNextFullTransactionId());
+				}
+#endif
 				MemoryContextSwitchTo(cxt);
 				check_rerun_limit();
 				/* These have their own reason when the query runs alone. */
@@ -7532,6 +7990,16 @@ run_family(FamilyMember *members, int n, MemoryContext results, instr_time batch
 				if (i == 0)
 					kyber_capture_watches(add_catalog_watch);
 				note_probe_run(dest.result, dest.seed);
+#if HAVE_KYBER_CORE
+				if (using_core_ring)
+				{
+					if (q->hybrid_cxt == NULL)
+						q->hybrid_cxt = AllocSetContextCreate(q->cxt, "kyber hybrid filter", ALLOCSET_SMALL_SIZES);
+					else
+						MemoryContextReset(q->hybrid_cxt);
+					q->hybrid_filter = kyber_capture_hybrid_filter(q->hybrid_cxt);
+				}
+#endif
 				kyber_capture_end(&members[i].readset);
 				/* The query's turn is done, and its time: nothing after this is its to answer for. */
 				disarm_rerun_limits();
@@ -7566,6 +8034,10 @@ run_family(FamilyMember *members, int n, MemoryContext results, instr_time batch
 	{
 		ErrorData  *e;
 
+#if HAVE_KYBER_CORE
+		if (using_core_ring)
+			KyberWatchAbortRecord();
+#endif
 		hold_cancel();
 		MemoryContextSwitchTo(old);
 		e = CopyErrorData();
@@ -8487,7 +8959,7 @@ run_batch(void)
 			}
 			continue;
 		}
-		n = family_of(q, members, KYBER_BATCH_MAX_QUERIES - runs + 1, snap, now);
+		n = using_core_ring ? 0 : family_of(q, members, KYBER_BATCH_MAX_QUERIES - runs + 1, snap, now);
 		if (n >= 2)
 		{
 			FamilyEnd	end;
@@ -8681,6 +9153,7 @@ sweep_catalog_changes(XLogRecPtr decoded)
 
 		if (q->dead)
 			continue;
+		if (dctx != NULL)
 		kyber_decoder_forget_text(dctx, q->id);
 		/* A role's memberships, or a grant on kyber.subscribe (a function's, so a catalog change): either can take a subscriber's right away. */
 		q->recheck = true;
@@ -8934,7 +9407,7 @@ publish_progress(XLogRecPtr decoded)
 	my_db->nsubs = (int32) hash_get_num_entries(subs);
 	my_db->reruns = reruns;
 	my_db->conflicts = conflicts;
-	my_db->checks = kyber_decoder_checks(dctx);
+	my_db->checks = dctx ? kyber_decoder_checks(dctx) : 0;
 	my_db->ncoarse = ncoarse;
 	my_db->memory = budget_used();
 	my_db->max_memory = budget_limit();
@@ -9201,6 +9674,13 @@ worker_exit(int code, Datum arg)
 	LWLockReleaseAll();
 	if (MyReplicationSlot != NULL)
 		ReplicationSlotRelease();
+#if HAVE_KYBER_CORE
+	if (using_core_ring)
+	{
+		KyberWatchClearDatabase(MyDatabaseId);
+		KyberRingSetEnabled(MyDatabaseId, false);
+	}
+#endif
 #if PG_VERSION_NUM >= 170000
 	ReplicationSlotCleanup(false);
 #else
@@ -9240,7 +9720,7 @@ worker_exit(int code, Datum arg)
 	else if (!announced && db->owner == 0)
 		db->starting = false;
 	/* A worker that never ran a query (its connection refused, or no slot) leaves the last one's mark for the next. */
-	if (dctx != NULL)
+	if (dctx != NULL || using_core_ring)
 		db->overran = overran_key;
 	SpinLockRelease(&shared->mutex);
 #ifdef KYBER_FAULTS
@@ -9621,7 +10101,7 @@ kyber_worker_main(Datum arg)
 		bool		requests;
 		bool		busy;
 		bool		sweep;
-		XLogRecPtr	before = dctx->reader->EndRecPtr;
+		XLogRecPtr	before = decoded_lsn();
 		XLogRecPtr	decoded;
 		TimestampTz pass_started = GetCurrentTimestamp();
 
@@ -9658,7 +10138,7 @@ kyber_worker_main(Datum arg)
 		delta_checks_due();
 		decode_available();
 		leave_if_slot_wanted();
-		decoded = dctx->reader->EndRecPtr;
+		decoded = decoded_lsn();
 		busy = decoded != before;
 		/* Between batches, before it reads requests it would have to refuse. */
 		recycle_if_due();
@@ -9729,6 +10209,25 @@ kyber_worker_main(Datum arg)
 			pass_gap(pass_started);
 			continue;
 		}
+#if HAVE_KYBER_CORE
+		if (using_core_ring)
+		{
+			long		wait = IDLE_WAIT_MS;
+
+			if (next_due != 0)
+				wait = Min(wait, Max((next_due - GetCurrentTimestamp() + 999) / 1000, 1));
+			ConditionVariablePrepareToSleep(KyberRingCV());
+			if (KyberRingWritePos() > ring_cursor)
+			{
+				ConditionVariableCancelSleep();
+				continue;
+			}
+			(void) WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH, wait, PG_WAIT_EXTENSION);
+			ResetLatch(MyLatch);
+			ConditionVariableCancelSleep();
+			continue;
+		}
+#endif
 #if PG_VERSION_NUM >= 160000
 		ConditionVariablePrepareToSleep(&WalSndCtl->wal_replay_cv);
 		if (flush_ptr() > dctx->reader->EndRecPtr)

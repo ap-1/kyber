@@ -46,3 +46,72 @@ COMMENT ON FUNCTION kyber.log_standby_snapshot() IS 'On a primary: logs its runn
 CREATE FUNCTION kyber.server() RETURNS text
   AS 'MODULE_PATHNAME', 'kyber_server' LANGUAGE C VOLATILE;
 COMMENT ON FUNCTION kyber.server() IS 'Whether kyber is preloaded here, and its worker for this database';
+
+-- Gear 2 core-hooks bridge (patched Postgres Commit-Time Ring + SSI WatchLocks)
+CREATE FUNCTION kyber.core_info() RETURNS text
+  AS 'MODULE_PATHNAME', 'kyber_core_info' LANGUAGE C VOLATILE;
+
+CREATE FUNCTION kyber.core_enable(enabled boolean DEFAULT true) RETURNS bigint
+  AS 'MODULE_PATHNAME', 'kyber_core_enable' LANGUAGE C VOLATILE;
+
+CREATE FUNCTION kyber.watch_exec(query_id bigint, sql text, params text[] DEFAULT NULL, settings text[] DEFAULT NULL, as_role regrole DEFAULT NULL) RETURNS text
+  AS 'MODULE_PATHNAME', 'kyber_watch_exec' LANGUAGE C VOLATILE;
+
+CREATE FUNCTION kyber.watch_unregister(query_id bigint) RETURNS void
+  AS 'MODULE_PATHNAME', 'kyber_watch_unregister' LANGUAGE C VOLATILE STRICT;
+
+CREATE FUNCTION kyber.watch_clear() RETURNS void
+  AS 'MODULE_PATHNAME', 'kyber_watch_clear' LANGUAGE C VOLATILE;
+
+CREATE FUNCTION kyber.ring_poll(after_pos bigint, wait_ms integer DEFAULT 5000,
+    OUT next_pos bigint, OUT csn bigint, OUT xid bigint, OUT lsn pg_lsn,
+    OUT flags integer, OUT hit_ids bigint[], OUT changed_rels oid[], OUT overrun boolean)
+  RETURNS SETOF record
+  AS 'MODULE_PATHNAME', 'kyber_ring_poll' LANGUAGE C VOLATILE;
+
+-- Template-Centric Parameter Inversion (SUBS ENR + Delta Join) and Z-Set Algebraic IVM
+CREATE FUNCTION kyber.ivm_delta_join(delta_sql text, sub_ids bigint[], sub_params text[], delta_keys text[],
+    OUT sub_id bigint, OUT row_json text)
+  RETURNS SETOF record
+  AS 'MODULE_PATHNAME', 'kyber_ivm_delta_join' LANGUAGE C VOLATILE;
+
+CREATE FUNCTION kyber.ivm_agg_register(view_id bigint, tbl regclass, agg_kind text, agg_col text DEFAULT NULL, group_col text DEFAULT NULL, where_sql text DEFAULT NULL) RETURNS text
+  AS 'MODULE_PATHNAME', 'kyber_ivm_agg_register' LANGUAGE C VOLATILE;
+
+CREATE FUNCTION kyber.ivm_agg_sync(view_id bigint) RETURNS text
+  AS 'MODULE_PATHNAME', 'kyber_ivm_agg_sync' LANGUAGE C VOLATILE STRICT;
+
+CREATE FUNCTION kyber.ivm_agg_unregister(view_id bigint) RETURNS void
+  AS 'MODULE_PATHNAME', 'kyber_ivm_agg_unregister' LANGUAGE C VOLATILE STRICT;
+
+-- Unified Gear 1 (LogicalFeed) bridge for kyber-proxy on vanilla Postgres 14-19
+CREATE FUNCTION kyber.logical_init(slot_name text DEFAULT NULL) RETURNS pg_lsn
+  AS 'MODULE_PATHNAME', 'kyber_logical_init' LANGUAGE C VOLATILE;
+
+CREATE FUNCTION kyber.logical_set(query_id bigint, readset text) RETURNS bigint[]
+  AS 'MODULE_PATHNAME', 'kyber_logical_set' LANGUAGE C VOLATILE STRICT;
+
+CREATE FUNCTION kyber.logical_drop(query_id bigint) RETURNS void
+  AS 'MODULE_PATHNAME', 'kyber_logical_drop' LANGUAGE C VOLATILE STRICT;
+
+CREATE FUNCTION kyber.logical_poll(wait_ms integer DEFAULT 1000,
+    OUT csn bigint, OUT xid bigint, OUT lsn pg_lsn,
+    OUT flags integer, OUT hit_ids bigint[], OUT overrun boolean)
+  RETURNS SETOF record
+  AS 'MODULE_PATHNAME', 'kyber_logical_poll' LANGUAGE C VOLATILE;
+
+-- Coordinator, ring, IVM, and logical-bridge functions operate on shared server state or
+-- replication slots, so only superusers (or roles explicitly granted EXECUTE) may call them.
+REVOKE EXECUTE ON FUNCTION kyber.core_enable(boolean) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION kyber.watch_exec(bigint, text, text[], text[], regrole) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION kyber.watch_unregister(bigint) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION kyber.watch_clear() FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION kyber.ring_poll(bigint, integer) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION kyber.ivm_delta_join(text, bigint[], text[], text[]) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION kyber.ivm_agg_register(bigint, regclass, text, text, text, text) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION kyber.ivm_agg_sync(bigint) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION kyber.ivm_agg_unregister(bigint) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION kyber.logical_init(text) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION kyber.logical_set(bigint, text) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION kyber.logical_drop(bigint) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION kyber.logical_poll(integer) FROM PUBLIC;

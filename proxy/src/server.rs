@@ -1,0 +1,697 @@
+use crate::feed::{ChangeFeedHandle, FeedMode};
+use crate::pgwire::{
+    handle_pg_client, PG_CANCEL_REQUEST_BYTES, PG_PROTOCOL_V3_BYTES, PG_SSL_REQUEST_BYTES,
+};
+use crate::pool::ExecutorPool;
+use crate::protocol::{
+    parse_client_frame, read_raw_frame, ClientFrame, ErrorReply, ServerFrame, SubscribeReq,
+    SyncedReply,
+};
+use crate::state::{CoordinatorState, InitStatus, QueryKey, SubscribePlan, SubscribeSnapshot};
+use bytes::BytesMut;
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc;
+
+const CLIENT_OUTBOUND_CAPACITY: usize = 512;
+
+/// Accept TCP clients, auto-detecting PostgreSQL Wire Protocol v3 (`SSLRequest` / `StartupMessage`)
+/// vs Kyber's multiplexed binary push protocol.
+/// Binary push clients hold ZERO Postgres connections per client, scaling to 10,000+ concurrent clients.
+pub async fn serve(
+    listener: TcpListener,
+    pg_url: String,
+    state: Arc<CoordinatorState>,
+    pool: ExecutorPool,
+    feed: ChangeFeedHandle,
+) -> std::io::Result<()> {
+    loop {
+        let (stream, _peer) = listener.accept().await?;
+        let _ = stream.set_nodelay(true);
+        let pg_url = pg_url.clone();
+        let state = Arc::clone(&state);
+        let pool = pool.clone();
+        let feed = feed.clone();
+        tokio::spawn(async move {
+            accept_and_dispatch(stream, pg_url, state, pool, feed).await;
+        });
+    }
+}
+
+async fn accept_and_dispatch(
+    mut stream: TcpStream,
+    pg_url: String,
+    state: Arc<CoordinatorState>,
+    pool: ExecutorPool,
+    feed: ChangeFeedHandle,
+) {
+    // Read the first 4 bytes (length header in both PG v3 and Kyber binary push).
+    // Note: binary MSG_STATS is only 5 bytes total (len=1 + opcode 0x04), so we MUST
+    // check `first_len < 8` before reading bytes 4..8 to never stall a 5-byte frame!
+    let mut len_be = [0u8; 4];
+    if stream.read_exact(&mut len_be).await.is_err() {
+        return;
+    }
+    let first_len = u32::from_be_bytes(len_be);
+
+    if first_len < 8 {
+        let mut initial = BytesMut::with_capacity(4096);
+        initial.extend_from_slice(&len_be);
+        handle_binary_client(stream, initial, state, pool, feed).await;
+        return;
+    }
+
+    let mut proto_be = [0u8; 4];
+    if stream.read_exact(&mut proto_be).await.is_err() {
+        return;
+    }
+
+    if first_len == 8 && proto_be == PG_SSL_REQUEST_BYTES {
+        // Decline SSL cleanly and read the subsequent StartupMessage header.
+        if stream.write_all(b"N").await.is_err() || stream.flush().await.is_err() {
+            return;
+        }
+        let mut next_hdr = [0u8; 8];
+        if stream.read_exact(&mut next_hdr).await.is_err() {
+            return;
+        }
+        let next_len = u32::from_be_bytes([next_hdr[0], next_hdr[1], next_hdr[2], next_hdr[3]]);
+        if next_hdr[4..8] == PG_PROTOCOL_V3_BYTES {
+            handle_pg_client(stream, next_len, pg_url, state, pool).await;
+        }
+        return;
+    }
+
+    if proto_be == PG_PROTOCOL_V3_BYTES {
+        handle_pg_client(stream, first_len, pg_url, state, pool).await;
+        return;
+    }
+
+    if first_len == 16 && proto_be == PG_CANCEL_REQUEST_BYTES {
+        // Ignore PG cancel request cleanly.
+        return;
+    }
+
+    // Not PG wire v3 — pass all 8 buffered bytes into the binary push handler.
+    let mut initial = BytesMut::with_capacity(4096);
+    initial.extend_from_slice(&len_be);
+    initial.extend_from_slice(&proto_be);
+    handle_binary_client(stream, initial, state, pool, feed).await;
+}
+
+struct ClientContext {
+    tx: mpsc::Sender<ServerFrame>,
+    subs: Mutex<HashSet<u64>>,
+    closed: AtomicBool,
+}
+
+impl ClientContext {
+    fn new(tx: mpsc::Sender<ServerFrame>) -> Arc<Self> {
+        Arc::new(Self {
+            tx,
+            subs: Mutex::new(HashSet::new()),
+            closed: AtomicBool::new(false),
+        })
+    }
+
+    fn register_sub(&self, sub_id: u64) -> bool {
+        if self.closed.load(Ordering::Acquire) {
+            return false;
+        }
+        let mut g = self.subs.lock().unwrap();
+        if self.closed.load(Ordering::Acquire) {
+            return false;
+        }
+        g.insert(sub_id);
+        true
+    }
+
+    fn remove_sub(&self, sub_id: u64) -> bool {
+        self.subs.lock().unwrap().remove(&sub_id)
+    }
+
+    fn close_and_drain(&self) -> Vec<u64> {
+        self.closed.store(true, Ordering::Release);
+        let mut g = self.subs.lock().unwrap();
+        g.drain().collect()
+    }
+}
+
+async fn handle_binary_client(
+    stream: TcpStream,
+    mut read_buf: BytesMut,
+    state: Arc<CoordinatorState>,
+    pool: ExecutorPool,
+    feed: ChangeFeedHandle,
+) {
+    state.stats.clients.fetch_add(1, Ordering::Relaxed);
+
+    let (mut reader, mut writer) = stream.into_split();
+    let (out_tx, mut out_rx) = mpsc::channel::<ServerFrame>(CLIENT_OUTBOUND_CAPACITY);
+    let ctx = ClientContext::new(out_tx.clone());
+
+    // Dedicated writer task coalescing queued frames into a single BytesMut buffer per flush.
+    let writer_handle = tokio::spawn(async move {
+        let mut out_buf = BytesMut::with_capacity(4096);
+        while let Some(frame) = out_rx.recv().await {
+            out_buf.clear();
+            frame.encode_into(&mut out_buf);
+            // Drain any additional immediately-ready frames to batch writes.
+            while out_buf.len() < 64 * 1024 {
+                match out_rx.try_recv() {
+                    Ok(next_frame) => next_frame.encode_into(&mut out_buf),
+                    Err(_) => break,
+                }
+            }
+            if writer.write_all(&out_buf).await.is_err() {
+                break;
+            }
+        }
+        let _ = writer.shutdown().await;
+    });
+
+    loop {
+        match read_raw_frame(&mut reader, &mut read_buf).await {
+            Ok(Some((msg_type, payload))) => match parse_client_frame(msg_type, &payload) {
+                Ok(frame) => {
+                    dispatch_client_frame(frame, &ctx, &state, &pool, &feed);
+                }
+                Err(e) => {
+                    let _ = out_tx.try_send(ServerFrame::Error(ErrorReply {
+                        req_id: None,
+                        sub_id: None,
+                        message: e.to_string(),
+                    }));
+                }
+            },
+            Ok(None) => break,
+            Err(_) => break,
+        }
+    }
+
+    // Clean up every subscription owned by this client.
+    let owned_subs = ctx.close_and_drain();
+    for sub_id in owned_subs {
+        if let Some(qid) = state.unsubscribe(sub_id) {
+            pool.unregister(qid);
+        }
+    }
+
+    drop(out_tx);
+    drop(ctx);
+    let _ = writer_handle.await;
+    state.stats.clients.fetch_sub(1, Ordering::Relaxed);
+}
+
+fn dispatch_client_frame(
+    frame: ClientFrame,
+    ctx: &Arc<ClientContext>,
+    state: &Arc<CoordinatorState>,
+    pool: &ExecutorPool,
+    feed: &ChangeFeedHandle,
+) {
+    match frame {
+        ClientFrame::Subscribe(req) => {
+            let ctx = Arc::clone(ctx);
+            let state = Arc::clone(state);
+            let pool = pool.clone();
+            tokio::spawn(async move {
+                handle_subscribe(req, ctx, state, pool).await;
+            });
+        }
+        ClientFrame::WatchSql(sql) => {
+            let req = SubscribeReq {
+                req_id: 0,
+                sql,
+                params: Vec::new(),
+                settings: Vec::new(),
+                as_role: None,
+            };
+            let ctx = Arc::clone(ctx);
+            let state = Arc::clone(state);
+            let pool = pool.clone();
+            tokio::spawn(async move {
+                handle_subscribe(req, ctx, state, pool).await;
+            });
+        }
+        ClientFrame::Unsubscribe(req) => {
+            if ctx.remove_sub(req.sub_id) {
+                if let Some(qid) = state.unsubscribe(req.sub_id) {
+                    pool.unregister(qid);
+                }
+            }
+        }
+        ClientFrame::Sync(req) => {
+            let ctx = Arc::clone(ctx);
+            let state = Arc::clone(state);
+            let pool = pool.clone();
+            let feed = feed.clone();
+            tokio::spawn(async move {
+                handle_sync(req.req_id, req.target_csn, ctx, state, pool, feed).await;
+            });
+        }
+        ClientFrame::Stats => {
+            let stats = state.snapshot_stats();
+            let _ = ctx.tx.try_send(ServerFrame::Stats(stats));
+        }
+    }
+}
+
+/// Shared fleet-wide deduplicated subscribe helper used by both the binary push protocol
+/// and PostgreSQL wire v3 `WATCH SELECT ...`.
+pub(crate) async fn subscribe_canonical(
+    key: QueryKey,
+    client_tx: mpsc::Sender<ServerFrame>,
+    state: &Arc<CoordinatorState>,
+    pool: &ExecutorPool,
+) -> Result<SubscribeSnapshot, String> {
+    loop {
+        match state.begin_subscribe(key.clone(), client_tx.clone()) {
+            SubscribePlan::Attached(snap) => return Ok(snap),
+            SubscribePlan::RunInitial { query_id } => {
+                let res = pool.watch_exec(query_id, key.clone()).await;
+                return state.finish_initial_subscribe(query_id, res, client_tx);
+            }
+            SubscribePlan::WaitInit { query_id, mut rx } => {
+                let mut attached = None;
+                loop {
+                    let status = rx.borrow().clone();
+                    match status {
+                        InitStatus::Pending => {
+                            if rx.changed().await.is_err() {
+                                break;
+                            }
+                        }
+                        InitStatus::Ready => {
+                            attached = state.attach_after_wait(query_id, client_tx.clone());
+                            break;
+                        }
+                        InitStatus::Failed(err) => {
+                            return Err(err);
+                        }
+                    }
+                }
+                if let Some(snap) = attached {
+                    return Ok(snap);
+                }
+                // Query was removed between Ready and attach; retry begin_subscribe cleanly.
+            }
+        }
+    }
+}
+
+async fn handle_subscribe(
+    req: SubscribeReq,
+    ctx: Arc<ClientContext>,
+    state: Arc<CoordinatorState>,
+    pool: ExecutorPool,
+) {
+    let key = QueryKey {
+        sql: req.sql,
+        params: req.params,
+        settings: req.settings,
+        as_role: req.as_role,
+    };
+
+    let snap = subscribe_canonical(key, ctx.tx.clone(), &state, &pool).await;
+
+    match snap {
+        Ok(s) => {
+            if !ctx.register_sub(s.sub_id) {
+                // Client disconnected while watch_exec was running; clean up immediately.
+                if let Some(qid) = state.unsubscribe(s.sub_id) {
+                    pool.unregister(qid);
+                }
+                return;
+            }
+            let _ = ctx
+                .tx
+                .send(ServerFrame::Subscribed {
+                    req_id: req.req_id,
+                    sub_id: s.sub_id,
+                    query_id: s.query_id as u64,
+                    csn: s.csn,
+                    locks: s.locks,
+                    cols: s.cols,
+                    rows: s.rows,
+                })
+                .await;
+        }
+        Err(message) => {
+            let _ = ctx
+                .tx
+                .send(ServerFrame::Error(ErrorReply {
+                    req_id: Some(req.req_id),
+                    sub_id: None,
+                    message,
+                }))
+                .await;
+        }
+    }
+}
+
+async fn handle_sync(
+    req_id: u64,
+    target_csn: Option<u64>,
+    ctx: Arc<ClientContext>,
+    state: Arc<CoordinatorState>,
+    pool: ExecutorPool,
+    feed: ChangeFeedHandle,
+) {
+    let target = match target_csn {
+        Some(c) => c,
+        None => match feed.mode() {
+            FeedMode::Logical => match feed.flush_sync().await {
+                Ok(csn) => csn,
+                Err(message) => {
+                    let _ = ctx
+                        .tx
+                        .send(ServerFrame::Error(ErrorReply {
+                            req_id: Some(req_id),
+                            sub_id: None,
+                            message,
+                        }))
+                        .await;
+                    return;
+                }
+            },
+            FeedMode::Ring => match pool.core_info().await {
+                Ok(info) => info.latest_csn,
+                Err(message) => {
+                    let _ = ctx
+                        .tx
+                        .send(ServerFrame::Error(ErrorReply {
+                            req_id: Some(req_id),
+                            sub_id: None,
+                            message,
+                        }))
+                        .await;
+                    return;
+                }
+            },
+        },
+    };
+
+    let mut rx = state.processed_csn_receiver();
+    let reached = loop {
+        let cur = *rx.borrow();
+        if cur >= target {
+            break cur;
+        }
+        if ctx.closed.load(Ordering::Acquire) {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            break *rx.borrow();
+        }
+    };
+
+    let _ = ctx
+        .tx
+        .send(ServerFrame::Synced(SyncedReply {
+            req_id,
+            csn: reached,
+        }))
+        .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pgwire::read_pg_message;
+    use crate::protocol::{
+        read_raw_frame, write_raw_frame, StatsReply, MSG_STATS, MSG_STATS_REPLY, MSG_SYNC,
+        MSG_SYNCED,
+    };
+    use crate::state::WatchExecResult;
+    use bytes::BufMut;
+
+    #[tokio::test]
+    async fn tcp_wire_stats_and_sync_roundtrip() {
+        let (rerun_tx, rerun_rx) = mpsc::unbounded_channel();
+        let state = CoordinatorState::new(rerun_tx);
+        state.init_csn(42);
+        let feed = ChangeFeedHandle::new_ring();
+        // No PG jobs will be issued in this test, so lazy workers never dial PG.
+        let pg_url = "postgres://postgres@127.0.0.1:1/postgres".to_string();
+        let pool = ExecutorPool::start(
+            pg_url.clone(),
+            1,
+            5000,
+            Arc::clone(&state),
+            feed.clone(),
+            rerun_rx,
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(serve(
+            listener,
+            pg_url,
+            Arc::clone(&state),
+            pool,
+            feed,
+        ));
+
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let mut read_buf = BytesMut::new();
+
+        // Request STATS (5-byte frame: tests non-stalling protocol auto-detection!)
+        write_raw_frame(&mut client, MSG_STATS, &[]).await.unwrap();
+        let (op, payload) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            read_raw_frame(&mut client, &mut read_buf),
+        )
+        .await
+        .expect("timeout reading STATS_REPLY")
+        .unwrap()
+        .unwrap();
+        assert_eq!(op, MSG_STATS_REPLY);
+        let stats: StatsReply = serde_json::from_slice(&payload).unwrap();
+        assert_eq!(stats.mode, "ring");
+        assert_eq!(stats.clients, 1);
+        assert_eq!(stats.latest_csn, 42);
+        assert_eq!(stats.processed_csn, 42);
+        assert_eq!(stats.ivm_syncs, 0);
+
+        // Request SYNC for target_csn = 42 (already satisfied)
+        write_raw_frame(&mut client, MSG_SYNC, br#"{"req_id":9,"target_csn":42}"#)
+            .await
+            .unwrap();
+        let (op2, payload2) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            read_raw_frame(&mut client, &mut read_buf),
+        )
+        .await
+        .expect("timeout reading SYNCED")
+        .unwrap()
+        .unwrap();
+        assert_eq!(op2, MSG_SYNCED);
+        let synced: SyncedReply = serde_json::from_slice(&payload2).unwrap();
+        assert_eq!(synced.req_id, 9);
+        assert_eq!(synced.csn, 42);
+
+        drop(client);
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn pgwire_ssl_startup_watch_delta_and_terminate_over_loopback() {
+        let (rerun_tx, rerun_rx) = mpsc::unbounded_channel();
+        let state = CoordinatorState::new(rerun_tx);
+        state.init_csn(10);
+
+        // Pre-seed a canonical live query in CoordinatorState so WATCH attaches with zero PG dials!
+        let seed_key = QueryKey {
+            sql: "SELECT id FROM items".to_string(),
+            params: vec![],
+            settings: vec![],
+            as_role: None,
+        };
+        let (seed_tx, _seed_rx) = mpsc::channel(16);
+        let qid = match state.begin_subscribe(seed_key, seed_tx.clone()) {
+            SubscribePlan::RunInitial { query_id } => query_id,
+            _ => panic!("expected RunInitial"),
+        };
+        state
+            .finish_initial_subscribe(
+                qid,
+                Ok(WatchExecResult {
+                    csn: 10,
+                    locks: 1,
+                    cols: vec![("id".to_string(), 23)],
+                    rows: vec![vec![Some("1".to_string())]],
+                    mode: Some("ring".to_string()),
+                    readset: None,
+                }),
+                seed_tx,
+            )
+            .unwrap();
+
+        let feed = ChangeFeedHandle::new_ring();
+        let pg_url = "postgres://postgres@127.0.0.1:1/postgres".to_string();
+        let pool = ExecutorPool::start(
+            pg_url.clone(),
+            1,
+            5000,
+            Arc::clone(&state),
+            feed.clone(),
+            rerun_rx,
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(serve(
+            listener,
+            pg_url,
+            Arc::clone(&state),
+            pool,
+            feed,
+        ));
+
+        let mut pg = TcpStream::connect(addr).await.unwrap();
+        let mut buf = BytesMut::new();
+
+        // 1. Send SSLRequest -> expect single byte 'N'
+        let mut ssl_req = BytesMut::new();
+        ssl_req.put_u32(8);
+        ssl_req.put_slice(&PG_SSL_REQUEST_BYTES);
+        pg.write_all(&ssl_req).await.unwrap();
+        let mut ssl_reply = [0u8; 1];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            pg.read_exact(&mut ssl_reply),
+        )
+        .await
+        .expect("timeout reading SSL reply")
+        .unwrap();
+        assert_eq!(ssl_reply, [b'N']);
+
+        // 2. Send PG v3 StartupMessage
+        let params = b"user\0postgres\0database\0postgres\0\0";
+        let mut startup = BytesMut::new();
+        startup.put_u32((8 + params.len()) as u32);
+        startup.put_slice(&PG_PROTOCOL_V3_BYTES);
+        startup.put_slice(params);
+        pg.write_all(&startup).await.unwrap();
+
+        // Expect AuthenticationOk ('R'), ParameterStatus ('S'...), BackendKeyData ('K'), ReadyForQuery ('Z')
+        let mut saw_auth_ok = false;
+        let mut saw_key_data = false;
+        loop {
+            let (t, body) = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                read_pg_message(&mut pg, &mut buf),
+            )
+            .await
+            .expect("timeout during PG startup")
+            .unwrap()
+            .unwrap();
+            match t {
+                b'R' => {
+                    assert_eq!(&body[..], &[0, 0, 0, 0]);
+                    saw_auth_ok = true;
+                }
+                b'K' => saw_key_data = true,
+                b'Z' => {
+                    assert_eq!(&body[..], b"I");
+                    break;
+                }
+                b'S' => {}
+                other => panic!("unexpected startup message: {}", other as char),
+            }
+        }
+        assert!(saw_auth_ok && saw_key_data);
+
+        // 3. Send SimpleQuery: empty query -> expect EmptyQueryResponse ('I') + ReadyForQuery ('Z')
+        let mut empty_q = BytesMut::new();
+        empty_q.put_u8(b'Q');
+        empty_q.put_i32(4 + 2);
+        empty_q.put_slice(b";\0");
+        pg.write_all(&empty_q).await.unwrap();
+
+        let (t_emp, _) = read_pg_message(&mut pg, &mut buf).await.unwrap().unwrap();
+        assert_eq!(t_emp, b'I');
+        let (t_z1, _) = read_pg_message(&mut pg, &mut buf).await.unwrap().unwrap();
+        assert_eq!(t_z1, b'Z');
+
+        // 4. Send SimpleQuery: `WATCH SELECT id FROM items;`
+        let watch_sql = b"WATCH SELECT id FROM items;\0";
+        let mut watch_q = BytesMut::new();
+        watch_q.put_u8(b'Q');
+        watch_q.put_i32((4 + watch_sql.len()) as i32);
+        watch_q.put_slice(watch_sql);
+        pg.write_all(&watch_q).await.unwrap();
+
+        // Expect RowDescription ('T'), DataRow ('D'), CommandComplete ('C' "WATCH 1"), ReadyForQuery ('Z')
+        let (t_rowdesc, _) = read_pg_message(&mut pg, &mut buf).await.unwrap().unwrap();
+        assert_eq!(t_rowdesc, b'T');
+        let (t_datarow, _) = read_pg_message(&mut pg, &mut buf).await.unwrap().unwrap();
+        assert_eq!(t_datarow, b'D');
+        let (t_cmd, cmd_body) = read_pg_message(&mut pg, &mut buf).await.unwrap().unwrap();
+        assert_eq!(t_cmd, b'C');
+        assert_eq!(&cmd_body[..], b"WATCH 1\0");
+        let (t_z2, _) = read_pg_message(&mut pg, &mut buf).await.unwrap().unwrap();
+        assert_eq!(t_z2, b'Z');
+
+        // 5. Simulate a live rerun delta -> expect NoticeResponse ('N') carrying KYBER_DELTA!
+        state.handle_ring_frame(11, 500, false, &[qid]);
+        state.complete_rerun(
+            qid,
+            Ok(WatchExecResult {
+                csn: 11,
+                locks: 1,
+                cols: vec![("id".to_string(), 23)],
+                rows: vec![vec![Some("1".to_string())], vec![Some("2".to_string())]],
+                mode: Some("ring".to_string()),
+                readset: None,
+            }),
+        );
+        let (t_notice, notice_body) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            read_pg_message(&mut pg, &mut buf),
+        )
+        .await
+        .expect("timeout waiting for KYBER_DELTA notice")
+        .unwrap()
+        .unwrap();
+        assert_eq!(t_notice, b'N');
+        let notice_str = String::from_utf8_lossy(&notice_body);
+        assert!(
+            notice_str.contains("KYBER_DELTA "),
+            "expected KYBER_DELTA notice, got: {notice_str:?}"
+        );
+        assert!(notice_str.contains(r#""csn":11"#));
+
+        // 6. Send unsupported Extended Parse ('P') -> expect ErrorResponse ('E') + ReadyForQuery ('Z')
+        let mut parse_msg = BytesMut::new();
+        parse_msg.put_u8(b'P');
+        parse_msg.put_i32(4 + 4);
+        parse_msg.put_slice(b"\0\0\0\0");
+        pg.write_all(&parse_msg).await.unwrap();
+        let (t_err, err_body) = read_pg_message(&mut pg, &mut buf).await.unwrap().unwrap();
+        assert_eq!(t_err, b'E');
+        assert!(String::from_utf8_lossy(&err_body).contains("extended query protocol not supported"));
+        let (t_z3, _) = read_pg_message(&mut pg, &mut buf).await.unwrap().unwrap();
+        assert_eq!(t_z3, b'Z');
+
+        // 7. Send Terminate ('X') -> clean EOF
+        let mut term = BytesMut::new();
+        term.put_u8(b'X');
+        term.put_i32(4);
+        pg.write_all(&term).await.unwrap();
+        let eof = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            read_pg_message(&mut pg, &mut buf),
+        )
+        .await
+        .expect("timeout waiting for clean EOF after Terminate")
+        .unwrap();
+        assert!(eof.is_none());
+
+        server_task.abort();
+    }
+}

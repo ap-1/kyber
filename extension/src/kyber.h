@@ -64,7 +64,9 @@ extern int kyber_delta_check_seconds;
 extern int kyber_delta_probation;
 extern int kyber_delta_scrub_share;
 extern int kyber_pass_gap_ms;
+extern char *kyber_core_mode;
 extern bool kyber_qual_capture;
+extern bool kyber_core_hooks_available(void);
 #ifdef KYBER_FAULTS
 /* A build for tests only (-DKYBER_FAULTS): how many values the delta path builds wrong, from kyber.delta_faults. */
 extern int kyber_delta_faults;
@@ -83,6 +85,7 @@ extern int kyber_check_pause;
 /* observer.c */
 extern void kyber_observer_init(void);
 extern void kyber_capture_begin(void);
+extern void kyber_capture_begin_core(void);
 extern void kyber_capture_end(StringInfo readset);
 struct PlannedStmt;
 extern const char *kyber_plan_refused_call(struct PlannedStmt *stmt, bool *emits_message, char **unobserved);
@@ -104,6 +107,33 @@ extern bool kyber_plan_shares_a_run(struct PlannedStmt *stmt);
 extern List *kyber_plan_type_relations(struct PlannedStmt *stmt, const Oid *ptypes, int nptypes);
 extern void kyber_capture_watches(void (*add) (int cacheid, uint32 hash));
 extern char *kyber_capture_coarse(MemoryContext cxt);
+
+/* Hybrid qpqual + SSI WatchLock filter for Gear 2 Commit Ring tuples (zero catalog reads during ring decode) */
+typedef struct KyberQualTerm
+{
+	AttrNumber	att;
+	Oid			coltype;
+	Oid			opfn;
+	Oid			coll;
+	char		kind;			/* 'v' (opfn(col, val)), 'n' (IS NULL), 'm' (IS NOT NULL) */
+	bool		val_byval;
+	int16		val_len;
+	Datum		val;
+	FmgrInfo	flinfo;
+} KyberQualTerm;
+
+typedef struct KyberHybridFilter
+{
+	Oid			relid;
+	uint32		relnumber;
+	TupleDesc	tupdesc;
+	int			nterms;
+	KyberQualTerm *terms;
+	bool		empty_always;
+} KyberHybridFilter;
+
+extern KyberHybridFilter *kyber_capture_hybrid_filter(MemoryContext cxt);
+extern bool kyber_hybrid_filter_matches_tuple(const KyberHybridFilter *f, HeapTuple tuple);
 
 /* decoder.c, for the worker */
 struct LogicalDecodingContext;

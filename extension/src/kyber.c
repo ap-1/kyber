@@ -60,8 +60,7 @@ int			kyber_delta_check_seconds = 60;
 int			kyber_delta_probation = 64;
 int			kyber_delta_scrub_share = 2;
 int			kyber_pass_gap_ms = 0;
-
-/* Whether SeqScan qpqual predicates and ORDER BY ... LIMIT N watermarks bound read sets. */
+char	   *kyber_core_mode = "auto";
 bool		kyber_qual_capture = true;
 
 #ifdef KYBER_FAULTS
@@ -155,6 +154,10 @@ _PG_init(void)
 							"The most the worker waits after a pass that did something before the next, while commits come at two or more to such a gap, so that they share one batch; 0 for never.",
 							"Read by the worker. Each commit waits at most this long more to be reflected; with commits fewer than that, nothing waits.",
 							&kyber_pass_gap_ms, 0, 0, 1000, PGC_SUSET, GUC_UNIT_MS, NULL, NULL, NULL);
+	DefineCustomStringVariable("kyber.core_mode",
+							   "Change capture mode: auto (use patched Postgres commit ring + SSI WatchLocks when available), ring, or logical.",
+							   NULL,
+							   &kyber_core_mode, "auto", PGC_SUSET, 0, NULL, NULL, NULL);
 	DefineCustomBoolVariable("kyber.qual_capture",
 							 "Whether to extract SeqScan WHERE predicates (qpqual) and ORDER BY ... LIMIT N watermarks into read sets.",
 							 "Eliminates false wakeups on unindexed filters and historical writes outside top-N ordered windows.",
