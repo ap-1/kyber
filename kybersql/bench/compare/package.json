@@ -1,0 +1,14 @@
+{
+  "name": "kyber-bench-compare",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "description": "Kyber beside polling, LISTEN/NOTIFY and other live-data tools, on one workload",
+  "dependencies": {
+    "@electric-sql/client": "1.5.28",
+    "@rocicorp/zero": "1.12.0",
+    "@supabase/realtime-js": "2.120.0",
+    "postgres": "4.1.1",
+    "zod": "4.6.7"
+  }
+}
