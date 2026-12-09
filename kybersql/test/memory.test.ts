@@ -500,6 +500,9 @@ describe("kyber.max_worker_memory", { skip }, () => {
     await sql.query("create index on rooms (room)");
     await sql.query("insert into rooms select g, g % 3000 from generate_series(1, 60000) g");
     await sql.query("analyze rooms");
+    // Without the preload a worker with no subscription ends after five seconds, and the test before this one spends about that long in another database. Its successor's new epoch would leave every subscription below unanswered, as this loop never subscribes again: a live query held across the burst keeps the worker, and its epoch.
+    await using held = await sql.watch("select 1 as x", []);
+    assert.equal(held.status, "live");
     const channel = String(5_000_000 + Math.floor(Math.random() * 1_000_000));
     const [{ id, epoch }] = (await sql.query<{ id: string; epoch: string }>("select id::text, epoch::text from kyber.subscribe($1, 'select 1 as x')", [channel])) as [{ id: string; epoch: string }];
     const ids = await sql.query<{ id: string }>("select (kyber.subscribe($1, 'select id from rooms where room = $1::int order by id', array[r::text])).id::text from generate_series(0, 2999) r", [channel]);
