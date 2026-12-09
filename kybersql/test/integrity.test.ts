@@ -6,7 +6,7 @@ import { after, afterEach, before, describe, test } from "node:test";
 import { Digest, rowHash } from "../src/digest.ts";
 import { Postgres } from "../src/index.ts";
 import { faults } from "../src/live.ts";
-import { liveSkip, Reader } from "./helpers.ts";
+import { later, liveSkip, Reader } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skip = await liveSkip(url);
@@ -205,9 +205,7 @@ describe("the change stream", { skip }, () => {
     faults.body = undefined;
     // Once it is live too, when it comes to read its result whole again.
     const live = await sql.watch<{ id: number; title: string }>("select id, title from integ_rows where owner = 91 order by id");
-    const errors: unknown[] = [];
-    const reading = live[Symbol.asyncIterator]().next();
-    reading.catch((e) => errors.push(e));
+    const reading = later(live[Symbol.asyncIterator]().next());
     faults.body = (_, body) => (Array.isArray(body.edits) ? { ...body, digest: "0:0:0:0" } : wrongDigest(_, body));
     await sql.query("insert into integ_rows values (9100, 91, 'x')");
     await assert.rejects(reading, /digest/);

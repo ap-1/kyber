@@ -186,6 +186,16 @@ export function apply<R>(rows: readonly R[], events: LiveEvent<R[]>[]): R[] {
 
 export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+/**
+ * A promise a test awaits later, after awaiting something else: handled from now, since it can
+ * reject first, as a reader's does when its live query ends during that other await, and node:test
+ * fails the test with a rejection that had no handler yet. Awaiting it still gives its outcome.
+ */
+export function later<T>(p: Promise<T>): Promise<T> {
+  p.catch(() => {});
+  return p;
+}
+
 /** A repeatable random source, mulberry32: every bit of its output varies. A multiplication past 2^53 in a double would not, its low bits all zero. */
 export function randomFrom(seed: number): (n: number) => number {
   let state = seed | 0;

@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
 import postgres, { exact, type LiveTrace, Postgres } from "../src/index.ts";
-import { dropWithWorker, liveSkip, sleep } from "./helpers.ts";
+import { dropWithWorker, later, liveSkip, sleep } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skip = url ? false : "KYBER_TEST_PG names no test database";
@@ -565,9 +565,7 @@ describe("the postgres.js-compatible sql", { skip }, () => {
       assert.deepEqual(await c.query(typed, undefined as never), [{ id: 1, first_name: "ADA", last_name: "LOVELACE" }]);
       const live = noLive ? undefined : await c.watch(typed, undefined as never);
       assert.deepEqual(live?.data ?? [{ id: 1, first_name: "ADA", last_name: "LOVELACE" }], [{ id: 1, first_name: "ADA", last_name: "LOVELACE" }]);
-      const reading = live?.[Symbol.asyncIterator]().next();
-      // Handled now: the live query can be refused before the awaited one below is.
-      reading?.catch(() => {});
+      const reading = live ? later(live[Symbol.asyncIterator]().next()) : undefined;
       await c`alter table compat_typed drop column first_name`;
       const reason = /returned the columns .* where its query was typed for id, first_name, last_name: the database has changed/;
       await assert.rejects(c.query(typed, undefined as never), reason);

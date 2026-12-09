@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { LiveError, Postgres } from "../src/index.ts";
-import { dropWithWorker, liveSkip, sleep } from "./helpers.ts";
+import { dropWithWorker, later, liveSkip, sleep } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const server = await liveSkip(url);
@@ -347,7 +347,7 @@ describe("a rerun's limits", { skip: server }, () => {
       // A function's body: no read set says which query calls it, so every query runs again.
       await sql.query("create or replace function tag() returns int language plpgsql stable as $$ begin return 2; end $$");
       await sql.query("create or replace function label() returns int language sql stable as $$ select 2 $$");
-      const slowSynced = slow.sync({ timeout: 10_000 });
+      const slowSynced = later(slow.sync({ timeout: 10_000 }));
       const started = Date.now();
       await cheap.sync({ timeout: 10_000 });
       const waited = Date.now() - started;

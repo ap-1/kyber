@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { Postgres, type StandardQueryV1 } from "../src/index.ts";
 import { faults } from "../src/live.ts";
-import { dropWithWorker, liveSkip, Reader, sleep } from "./helpers.ts";
+import { dropWithWorker, later, liveSkip, Reader, sleep } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skip = await liveSkip(url);
@@ -298,8 +298,7 @@ describe("a live query's handle", { skip }, () => {
     const watched = async (client: Postgres) => {
       const errors: unknown[] = [];
       const live = await client.watch<{ id: number; v: string }>("select id, v from t order by id", [], { key: (r) => r.id, onError: (e) => errors.push(e) });
-      const reading = live[Symbol.asyncIterator]().next();
-      reading.catch(() => {});
+      const reading = later(live[Symbol.asyncIterator]().next());
       return { live, errors, reading };
     };
     const ended = async ({ live, errors, reading }: Awaited<ReturnType<typeof watched>>, reason: RegExp) => {
@@ -463,8 +462,10 @@ describe("a live query's handle", { skip }, () => {
       encoded("kyber_test_sqlascii", "SQL_ASCII", async (c) => {
         await delivers(c, ["é", "plain", "日本語"]);
         const live = await c.watch<{ id: number; s: string }>(text, [], { key: (r) => r.id });
-        const reading = live[Symbol.asyncIterator]().next();
+        const reading = later(live[Symbol.asyncIterator]().next());
         await c.query(`update t set s = E'\\xE9' where id = 1`);
+        // The order that flaked in CI, every time: the live query ends before its reader is awaited.
+        for (const until = Date.now() + 10_000; live.status !== "error" && Date.now() < until; ) await sleep(5);
         await assert.rejects(reading, /invalid byte sequence for encoding "UTF8"/);
         assert.equal(live.status, "error");
         await assert.rejects(c.watch(text), /invalid byte sequence for encoding "UTF8"/);
@@ -503,8 +504,10 @@ describe("a live query's handle", { skip }, () => {
         const q = typed(["id", "a", "b"]);
         const live = await db.watch(q);
         assert.deepEqual(live.data, [{ id: "1", a: "A", b: "B" }]);
-        const reading = live[Symbol.asyncIterator]().next();
+        const reading = later(live[Symbol.asyncIterator]().next());
         await db.query(ddl);
+        // As above: ended before its reader is awaited.
+        for (const until = Date.now() + 10_000; live.status !== "error" && Date.now() < until; ) await sleep(5);
         const reason = /returned the columns .* where its query was typed for id, a, b: the database has changed/;
         await assert.rejects(reading, (e: Error) => e.name === "LiveError" && reason.test(e.message));
         assert.equal(live.status, "error");
