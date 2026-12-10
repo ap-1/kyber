@@ -12,7 +12,8 @@
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { KyberProxyClient, Postgres } from "../src/index.ts";
+import { Postgres } from "../src/index.ts";
+import { KyberProxyClient } from "../src/proxy.ts";
 import { Reader } from "../test/helpers.ts";
 
 const args = process.argv.slice(2);
