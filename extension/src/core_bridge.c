@@ -229,6 +229,61 @@ core_var_param_setup(ParseState *pstate, void *arg)
 #endif
 }
 
+#define CORE_MAX_TRACKED_GUCS 64
+static char *core_tracked_tz[CORE_MAX_TRACKED_GUCS];
+static int	core_ntracked_tz = 0;
+static char *core_tracked_custom[CORE_MAX_TRACKED_GUCS];
+static int	core_ntracked_custom = 0;
+
+/* Bound distinct TimeZone and custom placeholder GUCs loaded into TopMemoryContext per backend. */
+static bool
+core_check_settings_bound(int nsettings, char **settings)
+{
+	int			i,
+				j;
+
+	for (i = 0; i < nsettings; i += 2)
+	{
+		if (settings[i] == NULL || kyber_setting_skipped(settings[i]))
+			continue;
+		if (pg_strcasecmp(settings[i], "TimeZone") == 0 && settings[i + 1] != NULL)
+		{
+			bool		seen = false;
+
+			for (j = 0; j < core_ntracked_tz; j++)
+				if (pg_strcasecmp(core_tracked_tz[j], settings[i + 1]) == 0)
+				{
+					seen = true;
+					break;
+				}
+			if (!seen)
+			{
+				if (core_ntracked_tz >= CORE_MAX_TRACKED_GUCS)
+					return false;
+				core_tracked_tz[core_ntracked_tz++] = MemoryContextStrdup(TopMemoryContext, settings[i + 1]);
+			}
+		}
+		else if (strchr(settings[i], '.') != NULL)
+		{
+			bool		seen = false;
+
+			for (j = 0; j < core_ntracked_custom; j++)
+				if (pg_strcasecmp(core_tracked_custom[j], settings[i]) == 0)
+				{
+					seen = true;
+					break;
+				}
+			if (!seen)
+			{
+				if (core_ntracked_custom >= CORE_MAX_TRACKED_GUCS)
+					return false;
+				core_tracked_custom[core_ntracked_custom++] = MemoryContextStrdup(TopMemoryContext, settings[i]);
+			}
+		}
+	}
+	return true;
+}
+
 #if HAVE_KYBER_CORE
 /* A transaction the run's snapshot did not show, committed before its watch locks could see what it wrote: the run is already stale. */
 static void
@@ -334,13 +389,12 @@ kyber_watch_exec(PG_FUNCTION_ARGS)
 #endif
 
 		/* The subscriber's settings, as its role, for the subtransaction alone */
+		if (!core_check_settings_bound(nsettings, settings))
+			ereport(ERROR, (errcode(ERRCODE_CONFIGURATION_LIMIT_EXCEEDED),
+							errmsg("kyber.watch_exec: too many distinct custom settings or time zones on this backend")));
 		for (i = 0; i < nsettings; i += 2)
 		{
-			if (settings[i] == NULL)
-				continue;
-			if (pg_strncasecmp(settings[i], "kyber.", 6) == 0 ||
-				pg_strcasecmp(settings[i], "role") == 0 ||
-				pg_strcasecmp(settings[i], "session_authorization") == 0)
+			if (settings[i] == NULL || kyber_setting_skipped(settings[i]))
 				continue;
 			(void) set_config_option(settings[i], settings[i + 1],
 									 PGC_USERSET, PGC_S_SESSION,

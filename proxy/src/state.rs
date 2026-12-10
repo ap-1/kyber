@@ -76,7 +76,7 @@ struct PendingCommit {
 const SETTLE_LOG_CAP: usize = 65_536;
 
 /// JSON payload returned by `SELECT kyber.core_info()`.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct CoreInfo {
     #[serde(default)]
     pub core_hooks: bool,
@@ -86,6 +86,9 @@ pub struct CoreInfo {
     pub latest_csn: u64,
     #[serde(default)]
     pub write_pos: i64,
+    /// `pg_postmaster_start_time()::text` from the same Postgres backend, used to detect server restarts.
+    #[serde(default)]
+    pub boot_time: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -132,6 +135,8 @@ struct LiveQuery {
     subscribers: HashMap<u64, mpsc::Sender<ServerFrame>>,
     /// If backed by Gear 2 Z-Set IVM, holds all watched leaf relation OIDs (1 for single table, N for partitions/joins).
     ivm_rel_oids: Vec<u32>,
+    /// Whether this query should be re-registered on Z-Set IVM after an IVM session disconnect or Postgres restart.
+    ivm_want: bool,
     /// Set when a commit invalidates this query.
     dirty: bool,
     /// Set while an executor worker is running `watch_exec` or `ivm_agg_sync` for this query.
@@ -155,6 +160,10 @@ struct Inner {
     next_sub_id: u64,
     latest_csn: u64,
     processed_csn: u64,
+    /// Monotonic proxy-side epoch, bumped whenever Postgres restarts and resets its shared-memory CSN.
+    epoch: u64,
+    /// Last observed `pg_postmaster_start_time()::text` on the ring feed.
+    boot_time: Option<String>,
     /// (csn, xid) of each settle-flagged frame, for runs still in flight (SETTLE_LOG_CAP).
     settle_log: VecDeque<(u64, i64)>,
     /// The highest CSN dropped from `settle_log`.
@@ -231,14 +240,15 @@ impl Default for StatsCounters {
 pub struct CoordinatorState {
     inner: Mutex<Inner>,
     pub stats: StatsCounters,
-    processed_tx: watch::Sender<u64>,
+    /// `(epoch, processed_csn, all_clean)` for `SYNC` waiters.
+    processed_tx: watch::Sender<(u64, u64, bool)>,
     rerun_tx: mpsc::UnboundedSender<i64>,
     me: Weak<CoordinatorState>,
 }
 
 impl CoordinatorState {
     pub fn new(rerun_tx: mpsc::UnboundedSender<i64>) -> Arc<Self> {
-        let (processed_tx, _) = watch::channel(0u64);
+        let (processed_tx, _) = watch::channel((0u64, 0u64, true));
         Arc::new_cyclic(|me| Self {
             inner: Mutex::new(Inner {
                 mode: FeedMode::Ring,
@@ -249,6 +259,8 @@ impl CoordinatorState {
                 next_sub_id: 1,
                 latest_csn: 0,
                 processed_csn: 0,
+                epoch: 0,
+                boot_time: None,
                 settle_log: VecDeque::new(),
                 settle_log_floor: 0,
                 settling: HashSet::new(),
@@ -272,6 +284,10 @@ impl CoordinatorState {
         self.inner.lock().unwrap().latest_csn
     }
 
+    pub fn epoch(&self) -> u64 {
+        self.inner.lock().unwrap().epoch
+    }
+
     /// Initialize `latest_csn` and `processed_csn` after `kyber.core_enable(true)`.
     pub fn init_csn(&self, csn: u64) {
         let mut g = self.inner.lock().unwrap();
@@ -280,12 +296,93 @@ impl CoordinatorState {
         }
         if csn > g.processed_csn {
             g.processed_csn = csn;
-            self.processed_tx.send_replace(csn);
+        }
+        self.recompute_processed_csn_locked(&mut g);
+    }
+
+    /// Handle ring feed initial connect or reconnect. Detects a Postgres restart / CSN epoch
+    /// reset (via `pg_postmaster_start_time` change or `csn < latest_csn`), resets stale CSN,
+    /// `pending`, and settle state so post-restart reruns converge cleanly without spin-looping,
+    /// and dispatches reruns for every active query. Returns `true` if a restart/reset was detected.
+    pub fn on_ring_connected(
+        &self,
+        csn: u64,
+        boot_time: Option<&str>,
+        is_reconnect: bool,
+    ) -> bool {
+        let mut to_dispatch = Vec::new();
+        let restarted;
+        {
+            let mut g = self.inner.lock().unwrap();
+            let boot_changed = boot_time.is_some()
+                && g.boot_time.is_some()
+                && boot_time != g.boot_time.as_deref();
+            restarted = is_reconnect && (csn < g.latest_csn || boot_changed);
+            if let Some(bt) = boot_time {
+                g.boot_time = Some(bt.to_string());
+            }
+
+            if restarted {
+                g.epoch += 1;
+                g.latest_csn = csn;
+                g.processed_csn = 0;
+                g.settle_log.clear();
+                g.settle_log_floor = 0;
+                g.settling.clear();
+
+                for q in g.queries.values_mut() {
+                    q.csn = 0;
+                    q.pending.clear();
+                    q.settle = None;
+                    q.dirty_since_csn = 0;
+                    // Backend-local ivm_sql_views HTAB died with Postgres; keep ivm_want so rerun re-registers.
+                    q.ivm_rel_oids.clear();
+                    if q.initialized {
+                        Self::mark_query_dirty(q, csn, None, &mut to_dispatch);
+                    } else {
+                        q.dirty = true;
+                    }
+                }
+            } else {
+                if csn > g.latest_csn {
+                    g.latest_csn = csn;
+                }
+                if is_reconnect {
+                    let cur_csn = g.latest_csn;
+                    for q in g.queries.values_mut() {
+                        if q.initialized {
+                            Self::mark_query_dirty(q, cur_csn, None, &mut to_dispatch);
+                        }
+                    }
+                } else if csn > g.processed_csn {
+                    g.processed_csn = csn;
+                }
+            }
+            self.recompute_processed_csn_locked(&mut g);
+        }
+        for qid in to_dispatch {
+            let _ = self.rerun_tx.send(qid);
+        }
+        restarted
+    }
+
+    /// Resolve the `(target_epoch, target_csn)` a `SYNC` request must wait for given `core_info`.
+    /// If Postgres has already restarted on a new boot time (or reset CSN) before the ring feed
+    /// reconnected, require `epoch + 1` so `SYNC` never returns prematurely on pre-crash CSN.
+    pub fn sync_target_for_core_info(&self, info: &CoreInfo) -> (u64, u64) {
+        let g = self.inner.lock().unwrap();
+        let boot_changed = info.boot_time.is_some()
+            && g.boot_time.is_some()
+            && info.boot_time != g.boot_time;
+        if boot_changed || info.latest_csn < g.latest_csn {
+            (g.epoch + 1, info.latest_csn)
+        } else {
+            (g.epoch, info.latest_csn)
         }
     }
 
-    /// Subscribe to `processed_csn` updates for `SYNC` waiters.
-    pub fn processed_csn_receiver(&self) -> watch::Receiver<u64> {
+    /// Subscribe to `(epoch, processed_csn, all_clean)` updates for `SYNC` waiters.
+    pub fn processed_csn_receiver(&self) -> watch::Receiver<(u64, u64, bool)> {
         self.processed_tx.subscribe()
     }
 
@@ -302,12 +399,13 @@ impl CoordinatorState {
         let mut g = self.inner.lock().unwrap();
         if let Some(q) = g.queries.get_mut(&query_id) {
             q.ivm_rel_oids = rel_oids;
+            q.ivm_want = true;
         }
         g.latest_csn > reg_csn
     }
 
-    /// Clear the IVM flag on a query (e.g., on fallback to standard `watch_exec`).
-    /// Returns `true` if the query was marked IVM.
+    /// Clear the active IVM relation list on a query (e.g., on IVM session disconnect).
+    /// Preserves `ivm_want` so a subsequent rerun after reconnect can re-register IVM.
     pub fn clear_query_ivm(&self, query_id: i64) -> bool {
         let mut g = self.inner.lock().unwrap();
         if let Some(q) = g.queries.get_mut(&query_id) {
@@ -317,6 +415,24 @@ impl CoordinatorState {
         } else {
             false
         }
+    }
+
+    /// Permanently disable IVM re-registration for a query (e.g. `ivm_sql_register` reported unsupported).
+    pub fn disable_query_ivm(&self, query_id: i64) {
+        let mut g = self.inner.lock().unwrap();
+        if let Some(q) = g.queries.get_mut(&query_id) {
+            q.ivm_rel_oids.clear();
+            q.ivm_want = false;
+        }
+    }
+
+    /// Return whether `query_id` should attempt IVM re-registration on its next rerun.
+    pub fn wants_ivm(&self, query_id: i64) -> bool {
+        let g = self.inner.lock().unwrap();
+        g.queries
+            .get(&query_id)
+            .map(|q| q.ivm_want)
+            .unwrap_or(false)
     }
 
     /// Return whether `query_id` is currently maintained via Z-Set IVM.
@@ -380,6 +496,7 @@ impl CoordinatorState {
                 init_tx,
                 subscribers: HashMap::new(),
                 ivm_rel_oids: Vec::new(),
+                ivm_want: false,
                 dirty: false,
                 in_flight: false,
                 dirty_since_csn: 0,
@@ -688,6 +805,18 @@ impl CoordinatorState {
     /// - Re-enqueues if a newer commit dirtied the query past `exec.csn`
     /// - Advances `processed_csn` and wakes `SYNC` waiters
     pub fn complete_rerun(&self, query_id: i64, result: Result<WatchExecResult, String>) {
+        self.complete_rerun_for_epoch(query_id, self.epoch(), result);
+    }
+
+    /// Apply a completed rerun started in `run_epoch`. If Postgres restarted and bumped the
+    /// epoch while the rerun was in flight, discard its stale CSN/rows and re-enqueue cleanly
+    /// in the new epoch so pre-crash CSNs never contaminate post-restart state.
+    pub fn complete_rerun_for_epoch(
+        &self,
+        query_id: i64,
+        run_epoch: u64,
+        result: Result<WatchExecResult, String>,
+    ) {
         self.stats.reruns.fetch_add(1, Ordering::Relaxed);
 
         let mut re_enqueue = false;
@@ -696,6 +825,24 @@ impl CoordinatorState {
 
         {
             let mut g = self.inner.lock().unwrap();
+            if run_epoch != g.epoch {
+                if let Some(q) = g.queries.get_mut(&query_id) {
+                    if q.dirty || !q.pending.is_empty() {
+                        q.dirty = false;
+                        q.in_flight = true;
+                        re_enqueue = true;
+                    } else {
+                        q.in_flight = false;
+                        q.dirty_since_csn = 0;
+                    }
+                }
+                self.recompute_processed_csn_locked(&mut g);
+                drop(g);
+                if re_enqueue {
+                    let _ = self.rerun_tx.send(query_id);
+                }
+                return;
+            }
             let inner = &mut *g;
             let q = match inner.queries.get_mut(&query_id) {
                 Some(q) => q,
@@ -846,9 +993,11 @@ impl CoordinatorState {
     }
 
     fn recompute_processed_csn_locked(&self, g: &mut Inner) {
+        let mut any_dirty = false;
         let mut min_dirty: Option<u64> = None;
         for q in g.queries.values() {
-            if (q.dirty || q.in_flight) && q.dirty_since_csn > 0 {
+            if q.dirty || q.in_flight {
+                any_dirty = true;
                 min_dirty = Some(match min_dirty {
                     Some(m) => m.min(q.dirty_since_csn),
                     None => q.dirty_since_csn,
@@ -863,7 +1012,10 @@ impl CoordinatorState {
 
         if target > g.processed_csn {
             g.processed_csn = target;
-            self.processed_tx.send_replace(target);
+        }
+        let next = (g.epoch, g.processed_csn, !any_dirty);
+        if *self.processed_tx.borrow() != next {
+            self.processed_tx.send_replace(next);
         }
     }
 
@@ -1247,5 +1399,97 @@ mod tests {
         state.handle_ring_frame_with_rels(4, 2002, false, &[], &[16384], false);
         assert_eq!(rerun_rx.try_recv().unwrap(), q1);
         assert_eq!(state.snapshot_stats().processed_csn, 3);
+    }
+
+    #[test]
+    fn postgres_restart_resets_csn_without_spin_loop_and_keeps_sync_linearizable() {
+        let (rerun_tx, mut rerun_rx) = mpsc::unbounded_channel();
+        let state = CoordinatorState::new(rerun_tx);
+        assert!(!state.on_ring_connected(0, Some("2026-01-01 00:00:00+00"), false));
+
+        let (tx1, _rx1) = mpsc::channel(16);
+        let (tx2, _rx2) = mpsc::channel(16);
+        let q1 = ring_query(&state, tx1, 0);
+        let q2 = match state.begin_subscribe(sample_key("SELECT sum(v) FROM t"), tx2.clone()) {
+            SubscribePlan::RunInitial { query_id } => query_id,
+            _ => panic!(),
+        };
+        state.mark_query_ivm(q2, vec![16384], 0);
+        state
+            .finish_initial_subscribe(
+                q2,
+                Ok(WatchExecResult {
+                    mode: Some("ivm".to_string()),
+                    ..sample_result(0, vec![vec![Some("10".into())]])
+                }),
+                tx2,
+            )
+            .unwrap();
+
+        // Advance pre-crash CSN to 23.
+        state.handle_ring_frame(23, 2300, false, &[q1]);
+        assert_eq!(rerun_rx.try_recv().unwrap(), q1);
+        let pre_crash_epoch = state.epoch();
+        assert_eq!(pre_crash_epoch, 0);
+
+        // Before the feed reconnects, core_info() already sees the restarted postmaster (T2, csn=1):
+        // SYNC must require epoch + 1 rather than returning immediately on pre-crash processed_csn.
+        let post_restart_info = CoreInfo {
+            core_hooks: true,
+            ring_enabled: true,
+            latest_csn: 1,
+            write_pos: 128,
+            boot_time: Some("2026-01-01 00:05:00+00".to_string()),
+        };
+        assert_eq!(
+            state.sync_target_for_core_info(&post_restart_info),
+            (1, 1),
+            "SYNC must wait for the new epoch when Postgres restarted"
+        );
+
+        // Feed reconnects to restarted Postgres at csn=0: epoch bumps to 1, IVM OIDs cleared
+        // (preserving wants_ivm), q2 is dispatched immediately, and q1 (still in_flight from
+        // pre-crash epoch 0) is marked dirty for re-dispatch once its stale run finishes.
+        assert!(state.on_ring_connected(0, Some("2026-01-01 00:05:00+00"), true));
+        assert_eq!(state.epoch(), 1);
+        assert!(!state.is_query_ivm(q2));
+        assert!(state.wants_ivm(q2));
+        assert_eq!(rerun_rx.try_recv().unwrap(), q2);
+        assert!(rerun_rx.try_recv().is_err());
+
+        // Stale pre-crash rerun for q1 (epoch 0, csn 23) finishes late: must NOT pollute CSN
+        // with 23 and must re-enqueue q1 cleanly in epoch 1.
+        state.complete_rerun_for_epoch(
+            q1,
+            pre_crash_epoch,
+            Ok(ring_result(23, vec![vec![Some("stale".into())]])),
+        );
+        assert_eq!(state.snapshot_stats().latest_csn, 0);
+        assert_eq!(rerun_rx.try_recv().unwrap(), q1);
+
+        // Both queries complete in epoch 1 at csn=0: must settle cleanly with ZERO spin-loop!
+        state.complete_rerun_for_epoch(q1, 1, Ok(ring_result(0, vec![vec![Some("1".into())]])));
+        state.complete_rerun_for_epoch(
+            q2,
+            1,
+            Ok(WatchExecResult {
+                mode: Some("ivm".to_string()),
+                ..sample_result(0, vec![vec![Some("10".into())]])
+            }),
+        );
+        assert!(
+            rerun_rx.try_recv().is_err(),
+            "post-restart reruns at csn=0 must not re-enqueue in a spin-loop"
+        );
+        let rx = state.processed_csn_receiver();
+        assert_eq!(*rx.borrow(), (1, 0, true));
+
+        // Post-restart commit at csn=1 dirties q1 and advances processed_csn cleanly to 1.
+        state.handle_ring_frame(1, 100, false, &[q1]);
+        assert_eq!(rerun_rx.try_recv().unwrap(), q1);
+        assert_eq!(*rx.borrow(), (1, 0, false));
+        state.complete_rerun_for_epoch(q1, 1, Ok(ring_result(1, vec![vec![Some("2".into())]])));
+        assert!(rerun_rx.try_recv().is_err());
+        assert_eq!(*rx.borrow(), (1, 1, true));
     }
 }

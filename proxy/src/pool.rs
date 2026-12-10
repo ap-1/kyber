@@ -300,13 +300,26 @@ async fn ivm_runner_loop(
                                             }
                                             let _ = reply.send(Ok(exec));
                                         }
-                                        _ => {
+                                        Ok(_) => {
                                             let _ = client
                                                 .execute(
                                                     "SELECT kyber.ivm_sql_unregister($1::bigint)",
                                                     &[&query_id],
                                                 )
                                                 .await;
+                                            keys.remove(&query_id);
+                                            state.disable_query_ivm(query_id);
+                                            let _ = reply.send(Err("ivm ring overrun".to_string()));
+                                        }
+                                        Err(_) => {
+                                            if !client.is_closed() {
+                                                let _ = client
+                                                    .execute(
+                                                        "SELECT kyber.ivm_sql_unregister($1::bigint)",
+                                                        &[&query_id],
+                                                    )
+                                                    .await;
+                                            }
                                             keys.remove(&query_id);
                                             state.clear_query_ivm(query_id);
                                             let _ = reply.send(Err("ivm ring overrun".to_string()));
@@ -542,12 +555,18 @@ async fn run_can_set_role(client: &Client, user: &str, role: &str) -> Result<boo
 
 async fn run_core_info(client: &Client) -> Result<CoreInfo, ExecError> {
     let row = client
-        .query_one("SELECT kyber.core_info()", &[])
+        .query_one(
+            "SELECT kyber.core_info(), pg_postmaster_start_time()::text",
+            &[],
+        )
         .await
         .map_err(ExecError::Pg)?;
     let json_text: String = row.get(0);
-    serde_json::from_str(&json_text)
-        .map_err(|e| ExecError::Json(format!("invalid JSON from kyber.core_info: {e}")))
+    let boot_time: Option<String> = row.get(1);
+    let mut info: CoreInfo = serde_json::from_str(&json_text)
+        .map_err(|e| ExecError::Json(format!("invalid JSON from kyber.core_info: {e}")))?;
+    info.boot_time = boot_time;
+    Ok(info)
 }
 
 async fn ensure_connected<'a>(
@@ -767,17 +786,36 @@ async fn worker_loop(
                 let _ = reply.send(res);
             }
             Work::Rerun(query_id) => {
-                // Fast O(|delta|) Gear 2 Z-Set IVM sync path when active.
+                let run_epoch = state.epoch();
+
+                // Fast O(|delta|) Gear 2 Z-Set IVM sync path when active, or re-register after
+                // an IVM session disconnect / Postgres restart.
                 if let Some(ref ivm_handle) = ivm {
                     if state.is_query_ivm(query_id) {
                         match ivm_handle.sync(query_id).await {
                             Ok(res) => {
-                                state.complete_rerun(query_id, Ok(res));
+                                state.complete_rerun_for_epoch(query_id, run_epoch, Ok(res));
                                 continue;
                             }
                             Err(_) => {
-                                // Fallback seamlessly to standard kyber.watch_exec.
+                                // Clear active OIDs (preserving ivm_want unless disabled) and try re-register below.
                                 state.clear_query_ivm(query_id);
+                            }
+                        }
+                    }
+                    if !state.is_query_ivm(query_id) && state.wants_ivm(query_id) {
+                        if let Some(key) = state.get_query_key(query_id) {
+                            match ivm_handle.register(query_id, key).await {
+                                Ok(IvmRegisterOutcome::Supported(res)) => {
+                                    state.complete_rerun_for_epoch(query_id, run_epoch, Ok(res));
+                                    continue;
+                                }
+                                Ok(IvmRegisterOutcome::Unsupported) => {
+                                    state.disable_query_ivm(query_id);
+                                }
+                                Err(_) => {
+                                    // Transient disconnect / restart; fall through to watch_exec and keep ivm_want.
+                                }
                             }
                         }
                     }
@@ -826,7 +864,7 @@ async fn worker_loop(
                     }
                 }
 
-                state.complete_rerun(query_id, res);
+                state.complete_rerun_for_epoch(query_id, run_epoch, res);
             }
         }
     }

@@ -279,6 +279,17 @@ describe("hardened Z-Set IVM & Postgres-side SQL IVM (Gear 2)", { skip }, () => 
     );
     assert.equal(regAgg.supported, true);
     assert.equal(regList.supported, true);
+    // Verify initial registration matches fresh SQL immediately (especially MIN/MAX on 2-table JOIN!)
+    const initAggGt = await writer.query<Record<string, string | null>>(
+      "select t.name, count(*)::text as cnt, sum(p.score)::text as total, min(p.score)::text as lo, max(p.score)::text as hi, count(distinct p.tag)::text as dtags " +
+        "from j_players p inner join j_teams t on t.id = p.team_id where t.active " +
+        "group by t.name having count(*) >= 1 order by sum(p.score) desc, t.name asc",
+    );
+    assert.deepEqual(
+      regAgg.rows,
+      initAggGt.map((r) => [r.name, r.cnt, r.total, r.lo, r.hi, r.dtags]),
+      "initial 2-table JOIN registration must match fresh SQL including MIN/MAX",
+    );
 
     // Deterministic LCG PRNG for reproducible fuzzing
     let seed = 0x5eed1234;
@@ -441,5 +452,168 @@ describe("hardened Z-Set IVM & Postgres-side SQL IVM (Gear 2)", { skip }, () => 
     } finally {
       client.close();
     }
+  });
+
+  test("audit regressions: JOIN MIN/MAX register, ivm.c NaN/TOAST/>2MB/TRUNCATE/NULL-group, float cancel/overflow, GROUP BY rep, rolled-back savepoint", async () => {
+    // 1. CRITICAL-3: 2-table INNER JOIN with MIN/MAX returns exact values immediately on register and across no-op syncs
+    await writer.query("create table jmm_a (id int primary key, grp text, v int)");
+    await writer.query("create table jmm_b (id int primary key, grp text, w int)");
+    await writer.query("insert into jmm_a values (1, 'g1', 10), (2, 'g1', 30)");
+    await writer.query("insert into jmm_b values (1, 'g1', 5), (2, 'g1', 9)");
+    const regJmm = JSON.parse(
+      (await ivmSession.query<{ s: string }>(
+        "select kyber.ivm_sql_register(401, 'select a.grp, min(a.v), max(b.w) from jmm_a a join jmm_b b on a.grp = b.grp group by a.grp order by a.grp') as s",
+      ))[0]!.s,
+    );
+    assert.equal(regJmm.supported, true);
+    assert.deepEqual(regJmm.rows, [["g1", "10", "9"]]);
+    const syncJmm = JSON.parse((await ivmSession.query<{ s: string }>("select kyber.ivm_sql_sync(401) as s"))[0]!.s);
+    assert.equal(syncJmm.overrun, false);
+    assert.deepEqual(syncJmm.rows, [["g1", "10", "9"]]);
+    await ivmSession.query("select kyber.ivm_sql_unregister(401)");
+
+    // 2. HIGH-6 & HIGH-9: ivm.c deleting NaN/Inf (float8 + numeric) and TRUNCATE set overrun=true and poison view
+    await writer.query("create table ivm_nan_f (id int primary key, grp text, v float8)");
+    await writer.query("insert into ivm_nan_f values (1, 'a', 10), (2, 'a', 'NaN'), (3, 'only', 'NaN')");
+    await ivmSession.query("select kyber.ivm_agg_register(402, 'ivm_nan_f'::regclass, 'sum', 'v', 'grp', null)");
+    await writer.query("delete from ivm_nan_f where id in (2, 3)");
+    const nanF1 = JSON.parse((await ivmSession.query<{ s: string }>("select kyber.ivm_agg_sync(402) as s"))[0]!.s);
+    assert.equal(nanF1.overrun, true, "deleting float8 NaN must trigger overrun");
+    const nanF2 = JSON.parse((await ivmSession.query<{ s: string }>("select kyber.ivm_agg_sync(402) as s"))[0]!.s);
+    assert.equal(nanF2.overrun, true, "poisoned ivm_agg view must keep returning overrun=true");
+    await ivmSession.query("select kyber.ivm_agg_unregister(402)");
+
+    await writer.query("create table ivm_nan_n (id int primary key, grp text, v numeric)");
+    await writer.query("insert into ivm_nan_n values (1, 'a', 10.5), (2, 'a', 'NaN')");
+    await ivmSession.query("select kyber.ivm_agg_register(403, 'ivm_nan_n'::regclass, 'sum', 'v', 'grp', null)");
+    await writer.query("delete from ivm_nan_n where id = 2");
+    const nanN = JSON.parse((await ivmSession.query<{ s: string }>("select kyber.ivm_agg_sync(403) as s"))[0]!.s);
+    assert.equal(nanN.overrun, true, "deleting numeric NaN must trigger overrun");
+    await ivmSession.query("select kyber.ivm_agg_unregister(403)");
+
+    await writer.query("create table ivm_trunc (id int primary key, v int)");
+    await writer.query("insert into ivm_trunc values (1, 100)");
+    await ivmSession.query("select kyber.ivm_agg_register(404, 'ivm_trunc'::regclass, 'sum', 'v', null, null)");
+    await writer.query("truncate ivm_trunc");
+    await writer.query("insert into ivm_trunc values (2, 7)");
+    const tr1 = JSON.parse((await ivmSession.query<{ s: string }>("select kyber.ivm_agg_sync(404) as s"))[0]!.s);
+    const tr2 = JSON.parse((await ivmSession.query<{ s: string }>("select kyber.ivm_agg_sync(404) as s"))[0]!.s);
+    assert.equal(tr1.overrun, true);
+    assert.equal(tr2.overrun, true, "2nd sync after TRUNCATE must stay overrun=true");
+    await ivmSession.query("select kyber.ivm_agg_unregister(404)");
+
+    // 3. HIGH-7: ivm.c TOAST + VACUUM between DELETE and ivm_agg_sync() returns overrun=true cleanly without error or stale state
+    await writer.query("create table ivm_toast (id int primary key, grp text, v int, big text)");
+    await writer.query("alter table ivm_toast alter column big set storage external");
+    await writer.query("insert into ivm_toast values (1, 'g1', 100, repeat('a', 12000)), (2, 'g2', 200, repeat('b', 12000))");
+    await ivmSession.query("select kyber.ivm_agg_register(405, 'ivm_toast'::regclass, 'sum', 'v', 'grp', 'length(big) > 10')");
+    await writer.query("delete from ivm_toast where id = 1");
+    await writer.query("vacuum ivm_toast");
+    const toast1 = JSON.parse((await ivmSession.query<{ s: string }>("select kyber.ivm_agg_sync(405) as s"))[0]!.s);
+    const toast2 = JSON.parse((await ivmSession.query<{ s: string }>("select kyber.ivm_agg_sync(405) as s"))[0]!.s);
+    assert.equal(toast1.overrun, true, "TOAST + VACUUM must overrun cleanly without crashing");
+    assert.equal(toast2.overrun, true, "2nd sync after TOAST + VACUUM must stay overrun=true");
+    await ivmSession.query("select kyber.ivm_agg_unregister(405)");
+
+    // 4. HIGH-8: ivm.c >2 MB burst (~3 MB across 60 commits) must NOT truncate
+    await writer.query("create table ivm_bigburst (id int primary key, v int, pad text)");
+    await writer.query("insert into ivm_bigburst values (0, 1, repeat('p', 400))");
+    await ivmSession.query("select kyber.ivm_agg_register(406, 'ivm_bigburst'::regclass, 'sum', 'v', null, null)");
+    for (let b = 0; b < 60; b++) {
+      await writer.query(
+        "insert into ivm_bigburst select $1 + g, 1, repeat('x', 400) from generate_series(1, 100) g",
+        [b * 100],
+      );
+    }
+    const burst = JSON.parse((await ivmSession.query<{ s: string }>("select kyber.ivm_agg_sync(406) as s"))[0]!.s);
+    assert.equal(burst.overrun, false, "3 MB ring burst must drain incrementally without truncation");
+    assert.equal(burst.groups[""], 6001);
+    await ivmSession.query("select kyber.ivm_agg_unregister(406)");
+
+    // 5. HIGH-10 & HIGH-11: float8 catastrophic cancellation on DELETE + float4/float8 overflow 22003
+    await writer.query("create table ivm_fcancel (id int primary key, v float8)");
+    await writer.query("insert into ivm_fcancel values (1, 1e16), (2, 1.0)");
+    await ivmSession.query("select kyber.ivm_agg_register(407, 'ivm_fcancel'::regclass, 'sum', 'v', null, null)");
+    await ivmSession.query("select kyber.ivm_sql_register(408, 'select sum(v), avg(v) from ivm_fcancel')");
+    await writer.query("delete from ivm_fcancel where id = 1");
+    const fcAgg = JSON.parse((await ivmSession.query<{ s: string }>("select kyber.ivm_agg_sync(407) as s"))[0]!.s);
+    const fcSql = JSON.parse((await ivmSession.query<{ s: string }>("select kyber.ivm_sql_sync(408) as s"))[0]!.s);
+    assert.equal(fcAgg.overrun, true, "ivm.c float8 delete must overrun to avoid cancellation drift");
+    assert.equal(fcSql.overrun, true, "ivm_sql.c float8 delete must overrun to avoid cancellation drift");
+    const fcRe = JSON.parse(
+      (await ivmSession.query<{ s: string }>("select kyber.ivm_sql_register(408, 'select sum(v), avg(v) from ivm_fcancel') as s"))[0]!.s,
+    );
+    assert.deepEqual(fcRe.rows, [["1", "1"]]);
+    await ivmSession.query("select kyber.ivm_agg_unregister(407)");
+    await ivmSession.query("select kyber.ivm_sql_unregister(408)");
+
+    await writer.query("create table ivm_f4_ovf (id int primary key, v float4)");
+    await writer.query("insert into ivm_f4_ovf values (1, 3e38::float4), (2, 3e38::float4), (3, -3e38::float4)");
+    await assert.rejects(
+      ivmSession.query("select kyber.ivm_sql_register(409, 'select sum(v) from ivm_f4_ovf')"),
+      /overflow|out of range/i,
+      "SUM(float4) overflow must raise 22003 matching Postgres",
+    );
+    await writer.query("create table ivm_f8_ovf (id int primary key, v float8)");
+    await writer.query("insert into ivm_f8_ovf values (1, 1e308::float8), (2, 1e308::float8)");
+    await assert.rejects(
+      ivmSession.query("select kyber.ivm_sql_register(410, 'select sum(v) from ivm_f8_ovf')"),
+      /overflow|out of range/i,
+      "SUM(float8) overflow must raise 22003 matching Postgres",
+    );
+
+    // 6. MEDIUM-12: ivm.c GROUP BY numeric/float normalization and NULL vs literal '\x01NULL'
+    await writer.query("create table ivm_grp_norm (id int primary key, gn numeric, gf float8, gt text, v int)");
+    await writer.query("insert into ivm_grp_norm values (1, 1.0, '-0.0'::float8, null, 10), (2, 1.00, '0.0'::float8, E'\\x01NULL', 20)");
+    const gnReg = JSON.parse(
+      (await ivmSession.query<{ s: string }>("select kyber.ivm_agg_register(411, 'ivm_grp_norm'::regclass, 'sum', 'v', 'gn', null) as s"))[0]!.s,
+    );
+    assert.deepEqual(gnReg.groups, { "1": 30 }, "numeric 1.0 and 1.00 must merge into one group");
+    const gfReg = JSON.parse(
+      (await ivmSession.query<{ s: string }>("select kyber.ivm_agg_register(412, 'ivm_grp_norm'::regclass, 'sum', 'v', 'gf', null) as s"))[0]!.s,
+    );
+    assert.deepEqual(gfReg.groups, { "0": 30 }, "float8 -0.0 and 0.0 must merge into one group");
+    const gtReg = JSON.parse(
+      (await ivmSession.query<{ s: string }>("select kyber.ivm_agg_register(413, 'ivm_grp_norm'::regclass, 'sum', 'v', 'gt', null) as s"))[0]!.s,
+    );
+    assert.equal(gtReg.null_group, 10, "SQL NULL must be tracked in null_group");
+    assert.deepEqual(gtReg.groups, { "\u0001NULL": 20 }, "literal \\x01NULL must stay separate from SQL NULL");
+    await ivmSession.query("select kyber.ivm_agg_unregister(411)");
+    await ivmSession.query("select kyber.ivm_agg_unregister(412)");
+    await ivmSession.query("select kyber.ivm_agg_unregister(413)");
+
+    // 7. MEDIUM-13: ivm_sql.c GROUP BY representative retention on numeric scale and float8 -0.0
+    await writer.query("create table ivm_rep (id int primary key, gn numeric, gf float8, v int)");
+    await writer.query("insert into ivm_rep values (1, 1.00, '-0.0'::float8, 10), (2, 1.0, '0.0'::float8, 20)");
+    await ivmSession.query("select kyber.ivm_sql_register(414, 'select gn, sum(v) from ivm_rep group by gn order by gn')");
+    await ivmSession.query("select kyber.ivm_sql_register(415, 'select gf, sum(v) from ivm_rep group by gf order by gf')");
+    await writer.query("delete from ivm_rep where id = 1");
+    const repN = JSON.parse((await ivmSession.query<{ s: string }>("select kyber.ivm_sql_sync(414) as s"))[0]!.s);
+    const repF = JSON.parse((await ivmSession.query<{ s: string }>("select kyber.ivm_sql_sync(415) as s"))[0]!.s);
+    assert.equal(repN.overrun, true, "deleting 1.00 from mixed 1.00/1.0 group must overrun");
+    assert.equal(repF.overrun, true, "deleting -0.0 from mixed -0.0/0.0 group must overrun");
+    const repN2 = JSON.parse((await ivmSession.query<{ s: string }>("select kyber.ivm_sql_register(414, 'select gn, sum(v) from ivm_rep group by gn order by gn') as s"))[0]!.s);
+    const repF2 = JSON.parse((await ivmSession.query<{ s: string }>("select kyber.ivm_sql_register(415, 'select gf, sum(v) from ivm_rep group by gf order by gf') as s"))[0]!.s);
+    assert.deepEqual(repN2.rows, [["1.0", "20"]]);
+    assert.deepEqual(repF2.rows, [["0", "20"]]);
+    await ivmSession.query("select kyber.ivm_sql_unregister(414)");
+    await ivmSession.query("select kyber.ivm_sql_unregister(415)");
+
+    // 8. LOW-17: rolled-back SAVEPOINT with DDL or >1 MB bulk writes must NOT trigger overrun when parent commits
+    await writer.query("create table ivm_sp (id int primary key, v int, pad text)");
+    await writer.query("insert into ivm_sp values (1, 10, 'a')");
+    await ivmSession.query("select kyber.ivm_sql_register(416, 'select sum(v) from ivm_sp')");
+    await writer.transaction(async (tx) => {
+      await tx.query("insert into ivm_sp values (2, 5, 'b')");
+      await tx.query("savepoint sp_big");
+      await tx.query("create temp table sp_tmp (x int)");
+      await tx.query("insert into ivm_sp select 100 + g, 1, repeat('z', 2000) from generate_series(1, 700) g");
+      await tx.query("rollback to savepoint sp_big");
+      await tx.query("release savepoint sp_big");
+    });
+    const spSync = JSON.parse((await ivmSession.query<{ s: string }>("select kyber.ivm_sql_sync(416) as s"))[0]!.s);
+    assert.equal(spSync.overrun, false, "aborted savepoint DDL/overflow must not leak into parent commit");
+    assert.deepEqual(spSync.rows, [["15"]]);
+    await ivmSession.query("select kyber.ivm_sql_unregister(416)");
   });
 });

@@ -461,11 +461,11 @@ async fn handle_sync(
     pool: ExecutorPool,
     feed: ChangeFeedHandle,
 ) {
-    let target = match target_csn {
-        Some(c) => c,
+    let (target_epoch, target_csn) = match target_csn {
+        Some(c) => (state.epoch(), c),
         None => match feed.mode() {
             FeedMode::Logical => match feed.flush_sync().await {
-                Ok(csn) => csn,
+                Ok(csn) => (state.epoch(), csn),
                 Err(message) => {
                     let _ = ctx
                         .tx
@@ -479,7 +479,7 @@ async fn handle_sync(
                 }
             },
             FeedMode::Ring => match pool.core_info().await {
-                Ok(info) => info.latest_csn,
+                Ok(info) => state.sync_target_for_core_info(&info),
                 Err(message) => {
                     let _ = ctx
                         .tx
@@ -497,15 +497,19 @@ async fn handle_sync(
 
     let mut rx = state.processed_csn_receiver();
     let reached = loop {
-        let cur = *rx.borrow();
-        if cur >= target {
-            break cur;
+        let (cur_epoch, cur_csn, cur_clean) = *rx.borrow();
+        if cur_epoch > target_epoch
+            || (cur_epoch == target_epoch
+                && cur_csn >= target_csn
+                && (target_csn > 0 || cur_clean))
+        {
+            break cur_csn;
         }
         if ctx.closed.load(Ordering::Acquire) {
             return;
         }
         if rx.changed().await.is_err() {
-            break *rx.borrow();
+            break rx.borrow().1;
         }
     };
 
@@ -756,6 +760,8 @@ mod tests {
         let login = PgLogin {
             user: "postgres".to_string(),
             password: None,
+            startup_params: std::collections::HashMap::new(),
+            custom_gucs: std::collections::HashSet::new(),
             passthrough: None,
         };
         let session = tokio::spawn(pg_session(

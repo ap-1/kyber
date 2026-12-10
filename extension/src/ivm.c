@@ -18,6 +18,7 @@
 #endif
 
 #include "access/htup_details.h"
+#include "access/relation.h"
 #include "access/subtrans.h"
 #include "access/table.h"
 #include "access/tableam.h"
@@ -313,11 +314,12 @@ typedef enum IvmValStorage
 	IVM_STORE_FLOAT = 3			/* IEEE-754 double for float4/float8 */
 } IvmValStorage;
 
-/* Unbounded text key for ivm_agg_* HTAB (no 256-byte truncation/collision). */
+/* Unbounded text key for ivm_agg_* HTAB (no 256-byte truncation/collision; SQL NULL tracked explicitly). */
 typedef struct IvmVarKey
 {
 	const char *data;
 	uint32		len;
+	bool		is_null;
 } IvmVarKey;
 
 typedef struct IvmGroupEntry
@@ -337,7 +339,9 @@ ivm_varkey_hash(const void *key, Size keysize)
 	const IvmVarKey *k = (const IvmVarKey *) key;
 
 	(void) keysize;
-	return DatumGetUInt32(hash_any((const unsigned char *) k->data, (int) k->len));
+	if (k->is_null)
+		return 0x9e3779b9U;
+	return DatumGetUInt32(hash_any((const unsigned char *) k->data, (int) k->len)) ^ 1U;
 }
 
 static int
@@ -347,6 +351,10 @@ ivm_varkey_match(const void *key1, const void *key2, Size keysize)
 	const IvmVarKey *b = (const IvmVarKey *) key2;
 
 	(void) keysize;
+	if (a->is_null != b->is_null)
+		return 1;
+	if (a->is_null)
+		return 0;
 	if (a->len != b->len)
 		return 1;
 	return memcmp(a->data, b->data, a->len);
@@ -388,6 +396,7 @@ typedef struct IvmAggView
 	IvmAggKind	kind;
 	IvmValStorage store;
 	AttrNumber	group_att;		/* InvalidAttrNumber if no GROUP BY */
+	Oid			group_type;
 	Oid			group_outfn;
 	AttrNumber	val_att;		/* InvalidAttrNumber for COUNT(*) */
 	Oid			val_type;
@@ -398,6 +407,7 @@ typedef struct IvmAggView
 	ExprState  *qual_state;		/* NULL if no WHERE clause */
 	TupleTableSlot *slot;
 	HTAB	   *groups;			/* IvmGroupEntry keyed by IvmVarKey */
+	bool		poisoned;		/* set on overrun or sync error so subsequent syncs never return stale state */
 	uint64		ring_pos;		/* cursor in KyberRingShmem */
 	uint64		csn;			/* every commit at or below it is in the groups */
 
@@ -512,12 +522,89 @@ ivm_unseen(IvmAggView *v, TransactionId xid)
 }
 #endif
 
+static void
+ivm_append_group_value(StringInfo out, IvmAggView *v, const IvmGroupEntry *ge)
+{
+	if (v->kind == IVM_AGG_COUNT)
+	{
+		appendStringInfo(out, INT64_FORMAT,
+						 AttributeNumberIsValid(v->val_att) ? ge->nonnull_count : ge->count);
+	}
+	else if (ge->nonnull_count <= 0)
+	{
+		appendStringInfoString(out, "null");
+	}
+	else if (v->kind == IVM_AGG_SUM)
+	{
+		if (v->store == IVM_STORE_INT128)
+			append_int128(out, ge->sum_i128);
+		else if (v->store == IVM_STORE_NUMERIC)
+		{
+			char	   *ns = DatumGetCString(DirectFunctionCall1(numeric_out, ge->sum_num));
+
+			if (pg_strcasecmp(ns, "NaN") == 0 || pg_strcasecmp(ns, "Infinity") == 0 || pg_strcasecmp(ns, "-Infinity") == 0)
+				escape_json(out, ns);
+			else
+				appendStringInfoString(out, ns);
+			pfree(ns);
+		}
+		else if (isnan(ge->sum_f64) || isinf(ge->sum_f64))
+			appendStringInfoString(out, isnan(ge->sum_f64) ? "\"NaN\"" : (ge->sum_f64 > 0 ? "\"Infinity\"" : "\"-Infinity\""));
+		else
+			appendStringInfo(out, "%.17g", ge->sum_f64);
+	}
+	else
+	{
+		/* AVG */
+		if (v->store == IVM_STORE_INT128)
+		{
+			StringInfoData sbuf;
+			Datum		num_sum;
+			Datum		num_cnt;
+			Datum		avg_num;
+			char	   *ns;
+
+			initStringInfo(&sbuf);
+			append_int128(&sbuf, ge->sum_i128);
+			num_sum = DirectFunctionCall3(numeric_in, CStringGetDatum(sbuf.data), ObjectIdGetDatum(InvalidOid), Int32GetDatum(-1));
+			num_cnt = DirectFunctionCall1(int8_numeric, Int64GetDatum(ge->nonnull_count));
+			avg_num = DirectFunctionCall2(numeric_div, num_sum, num_cnt);
+			ns = DatumGetCString(DirectFunctionCall1(numeric_out, avg_num));
+			appendStringInfoString(out, ns);
+			pfree(ns);
+			pfree(sbuf.data);
+		}
+		else if (v->store == IVM_STORE_NUMERIC)
+		{
+			Datum		num_cnt = DirectFunctionCall1(int8_numeric, Int64GetDatum(ge->nonnull_count));
+			Datum		avg_num = DirectFunctionCall2(numeric_div, ge->sum_num, num_cnt);
+			char	   *ns = DatumGetCString(DirectFunctionCall1(numeric_out, avg_num));
+
+			if (pg_strcasecmp(ns, "NaN") == 0 || pg_strcasecmp(ns, "Infinity") == 0 || pg_strcasecmp(ns, "-Infinity") == 0)
+				escape_json(out, ns);
+			else
+				appendStringInfoString(out, ns);
+			pfree(ns);
+		}
+		else
+		{
+			double		avg = ge->sum_f64 / (double) ge->nonnull_count;
+
+			if (isnan(avg) || isinf(avg))
+				appendStringInfoString(out, isnan(avg) ? "\"NaN\"" : (avg > 0 ? "\"Infinity\"" : "\"-Infinity\""));
+			else
+				appendStringInfo(out, "%.17g", avg);
+		}
+	}
+}
+
 /* The groups as JSON, and the position they are at: the CSN, and the transactions whose commit leaves them stale. */
 static void
 ivm_append_state(StringInfo out, IvmAggView *v)
 {
 	HASH_SEQ_STATUS status;
 	IvmGroupEntry *ge;
+	IvmGroupEntry *null_ge = NULL;
 	bool		first = true;
 	int			i;
 
@@ -525,84 +612,25 @@ ivm_append_state(StringInfo out, IvmAggView *v)
 	hash_seq_init(&status, v->groups);
 	while ((ge = (IvmGroupEntry *) hash_seq_search(&status)) != NULL)
 	{
+		if (ge->key.is_null)
+		{
+			null_ge = ge;
+			continue;
+		}
 		if (!first)
 			appendStringInfoChar(out, ',');
 		first = false;
 		escape_json(out, ge->key.data);
 		appendStringInfoChar(out, ':');
-		if (v->kind == IVM_AGG_COUNT)
-		{
-			appendStringInfo(out, INT64_FORMAT,
-							 AttributeNumberIsValid(v->val_att) ? ge->nonnull_count : ge->count);
-		}
-		else if (ge->nonnull_count <= 0)
-		{
-			appendStringInfoString(out, "null");
-		}
-		else if (v->kind == IVM_AGG_SUM)
-		{
-			if (v->store == IVM_STORE_INT128)
-				append_int128(out, ge->sum_i128);
-			else if (v->store == IVM_STORE_NUMERIC)
-			{
-				char	   *ns = DatumGetCString(DirectFunctionCall1(numeric_out, ge->sum_num));
-
-				if (pg_strcasecmp(ns, "NaN") == 0 || pg_strcasecmp(ns, "Infinity") == 0 || pg_strcasecmp(ns, "-Infinity") == 0)
-					escape_json(out, ns);
-				else
-					appendStringInfoString(out, ns);
-				pfree(ns);
-			}
-			else if (isnan(ge->sum_f64) || isinf(ge->sum_f64))
-				appendStringInfoString(out, isnan(ge->sum_f64) ? "\"NaN\"" : (ge->sum_f64 > 0 ? "\"Infinity\"" : "\"-Infinity\""));
-			else
-				appendStringInfo(out, "%.17g", ge->sum_f64);
-		}
-		else
-		{
-			/* AVG */
-			if (v->store == IVM_STORE_INT128)
-			{
-				StringInfoData sbuf;
-				Datum		num_sum;
-				Datum		num_cnt;
-				Datum		avg_num;
-				char	   *ns;
-
-				initStringInfo(&sbuf);
-				append_int128(&sbuf, ge->sum_i128);
-				num_sum = DirectFunctionCall3(numeric_in, CStringGetDatum(sbuf.data), ObjectIdGetDatum(InvalidOid), Int32GetDatum(-1));
-				num_cnt = DirectFunctionCall1(int8_numeric, Int64GetDatum(ge->nonnull_count));
-				avg_num = DirectFunctionCall2(numeric_div, num_sum, num_cnt);
-				ns = DatumGetCString(DirectFunctionCall1(numeric_out, avg_num));
-				appendStringInfoString(out, ns);
-				pfree(ns);
-				pfree(sbuf.data);
-			}
-			else if (v->store == IVM_STORE_NUMERIC)
-			{
-				Datum		num_cnt = DirectFunctionCall1(int8_numeric, Int64GetDatum(ge->nonnull_count));
-				Datum		avg_num = DirectFunctionCall2(numeric_div, ge->sum_num, num_cnt);
-				char	   *ns = DatumGetCString(DirectFunctionCall1(numeric_out, avg_num));
-
-				if (pg_strcasecmp(ns, "NaN") == 0 || pg_strcasecmp(ns, "Infinity") == 0 || pg_strcasecmp(ns, "-Infinity") == 0)
-					escape_json(out, ns);
-				else
-					appendStringInfoString(out, ns);
-				pfree(ns);
-			}
-			else
-			{
-				double		avg = ge->sum_f64 / (double) ge->nonnull_count;
-
-				if (isnan(avg) || isinf(avg))
-					appendStringInfoString(out, isnan(avg) ? "\"NaN\"" : (avg > 0 ? "\"Infinity\"" : "\"-Infinity\""));
-				else
-					appendStringInfo(out, "%.17g", avg);
-			}
-		}
+		ivm_append_group_value(out, v, ge);
 	}
-	appendStringInfo(out, "},\"csn\":" UINT64_FORMAT, v->csn);
+	appendStringInfoChar(out, '}');
+	if (null_ge != NULL)
+	{
+		appendStringInfoString(out, ",\"null_group\":");
+		ivm_append_group_value(out, v, null_ge);
+	}
+	appendStringInfo(out, ",\"csn\":" UINT64_FORMAT, v->csn);
 	if (v->nunseen > 0)
 	{
 		appendStringInfo(out, ",\"settle\":{\"until\":" UINT64_FORMAT ",\"xmax\":" UINT64_FORMAT ",\"xip\":[",
@@ -613,10 +641,13 @@ ivm_append_state(StringInfo out, IvmAggView *v)
 	}
 }
 
-/* Apply one tuple with Z-set weight (+1 insert/new, -1 delete/old) using ExecQual! */
+/*
+ * Apply one tuple with Z-set weight (+1 insert/new, -1 delete/old) using ExecQual.
+ * Returns true if the tuple passed WHERE and was applied. Sets *overrun_out = true
+ * and leaves group state untouched if the delta cannot be applied incrementally.
+ */
 static bool
-ivm_apply_tuple(IvmAggView *v, HeapTuple tup, int weight,
-				char *dirty_key_out, Size dirty_key_sz)
+ivm_apply_tuple(IvmAggView *v, HeapTuple tup, int weight, bool *overrun_out)
 {
 	IvmVarKey	lookup;
 	char	   *gkey_alloc = NULL;
@@ -624,6 +655,9 @@ ivm_apply_tuple(IvmAggView *v, HeapTuple tup, int weight,
 	bool		found;
 	bool		val_null = true;
 	Datum		val_datum = (Datum) 0;
+	char	   *tmp_s = NULL;
+	Datum		nv = (Datum) 0;
+	double		fv = 0.0;
 
 	if (tup == NULL)
 		return false;
@@ -635,7 +669,7 @@ ivm_apply_tuple(IvmAggView *v, HeapTuple tup, int weight,
 	if (v->qual_state != NULL && !ExecQual(v->qual_state, v->econtext))
 		return false;
 
-	/* Extract unbounded group key */
+	/* Extract unbounded group key with canonical numeric/float normalization and explicit NULL flag. */
 	if (AttributeNumberIsValid(v->group_att))
 	{
 		bool		gnull;
@@ -643,35 +677,107 @@ ivm_apply_tuple(IvmAggView *v, HeapTuple tup, int weight,
 
 		if (gnull)
 		{
-			lookup.data = "\x01NULL";
-			lookup.len = 5;
+			lookup.data = "";
+			lookup.len = 0;
+			lookup.is_null = true;
 		}
 		else
 		{
-			gkey_alloc = OidOutputFunctionCall(v->group_outfn, gd);
+			Oid			base = getBaseType(v->group_type);
+			Datum		norm = gd;
+			bool		free_norm = false;
+
+			if (base == FLOAT4OID)
+			{
+				if (DatumGetFloat4(gd) == 0.0f)
+					norm = Float4GetDatum(0.0f);
+			}
+			else if (base == FLOAT8OID)
+			{
+				if (DatumGetFloat8(gd) == 0.0)
+					norm = Float8GetDatum(0.0);
+			}
+			else if (base == NUMERICOID)
+			{
+				norm = DirectFunctionCall1(numeric_trim_scale, gd);
+				free_norm = (DatumGetPointer(norm) != DatumGetPointer(gd));
+			}
+			gkey_alloc = OidOutputFunctionCall(v->group_outfn, norm);
+			if (free_norm)
+				pfree(DatumGetPointer(norm));
 			lookup.data = gkey_alloc;
 			lookup.len = (uint32) strlen(gkey_alloc);
+			lookup.is_null = false;
 		}
 	}
 	else
 	{
 		lookup.data = "";
 		lookup.len = 0;
+		lookup.is_null = false;
 	}
 
 	/* Extract aggregate value if needed */
 	if (AttributeNumberIsValid(v->val_att))
 		val_datum = slot_getattr(v->slot, v->val_att, &val_null);
 
-	ge = (IvmGroupEntry *) hash_search(v->groups, &lookup, HASH_ENTER, &found);
+	/* Pre-check non-invertible deltas BEFORE mutating group counts or creating entries. */
+	ge = (IvmGroupEntry *) hash_search(v->groups, &lookup, HASH_FIND, &found);
+	if (!val_null)
+	{
+		if (v->store == IVM_STORE_NUMERIC)
+		{
+			if (v->val_type == NUMERICOID)
+				nv = val_datum;
+			else
+			{
+				tmp_s = OidOutputFunctionCall(v->val_outfn, val_datum);
+				nv = DirectFunctionCall3(numeric_in, CStringGetDatum(tmp_s), ObjectIdGetDatum(InvalidOid), Int32GetDatum(-1));
+			}
+			if (weight < 0 &&
+				(numeric_is_nan(DatumGetNumeric(nv)) || numeric_is_inf(DatumGetNumeric(nv)) ||
+				 (found && ge->sum_num_set &&
+				  (numeric_is_nan(DatumGetNumeric(ge->sum_num)) || numeric_is_inf(DatumGetNumeric(ge->sum_num))))))
+			{
+				if (tmp_s)
+				{
+					pfree(DatumGetPointer(nv));
+					pfree(tmp_s);
+				}
+				if (gkey_alloc)
+					pfree(gkey_alloc);
+				if (overrun_out)
+					*overrun_out = true;
+				return false;
+			}
+		}
+		else if (v->store == IVM_STORE_FLOAT)
+		{
+			fv = (v->val_type == FLOAT4OID) ? (double) DatumGetFloat4(val_datum) : DatumGetFloat8(val_datum);
+			if (weight < 0)
+			{
+				/* Float subtraction is non-invertible (catastrophic cancellation, NaN/Inf, -0.0). */
+				if (gkey_alloc)
+					pfree(gkey_alloc);
+				if (overrun_out)
+					*overrun_out = true;
+				return false;
+			}
+		}
+	}
+
 	if (!found)
 	{
-		char	   *copy = MemoryContextAlloc(v->cxt, lookup.len + 1);
+		char	   *copy;
 
-		memcpy(copy, lookup.data, lookup.len);
+		ge = (IvmGroupEntry *) hash_search(v->groups, &lookup, HASH_ENTER, &found);
+		copy = MemoryContextAlloc(v->cxt, lookup.len + 1);
+		if (lookup.len > 0)
+			memcpy(copy, lookup.data, lookup.len);
 		copy[lookup.len] = '\0';
 		ge->key.data = copy;
 		ge->key.len = lookup.len;
+		ge->key.is_null = lookup.is_null;
 		ge->count = 0;
 		ge->nonnull_count = 0;
 		ge->sum_i128 = 0;
@@ -698,27 +804,10 @@ ivm_apply_tuple(IvmAggView *v, HeapTuple tup, int weight,
 		else if (v->store == IVM_STORE_NUMERIC)
 		{
 			/* Compute in caller's temp context so detoasted/intermediate Numeric values never leak into v->cxt. */
-			char	   *tmp_s = NULL;
-			Datum		nv;
 			Datum		tmp_next;
 			Datum		copied;
 			MemoryContext oldc;
 
-			if (v->val_type == NUMERICOID)
-				nv = val_datum;
-			else
-			{
-				tmp_s = OidOutputFunctionCall(v->val_outfn, val_datum);
-				nv = DirectFunctionCall3(numeric_in, CStringGetDatum(tmp_s), ObjectIdGetDatum(InvalidOid), Int32GetDatum(-1));
-			}
-			if (weight < 0 && (numeric_is_nan(DatumGetNumeric(nv)) || numeric_is_inf(DatumGetNumeric(nv))))
-			{
-				if (tmp_s)
-					pfree(tmp_s);
-				if (gkey_alloc)
-					pfree(gkey_alloc);
-				return false;
-			}
 			if (!ge->sum_num_set)
 			{
 				tmp_next = (weight > 0) ? nv : DirectFunctionCall1(numeric_uminus, nv);
@@ -732,14 +821,6 @@ ivm_apply_tuple(IvmAggView *v, HeapTuple tup, int weight,
 			{
 				Datum		prev = ge->sum_num;
 
-				if (weight < 0 && (numeric_is_nan(DatumGetNumeric(prev)) || numeric_is_inf(DatumGetNumeric(prev))))
-				{
-					if (tmp_s)
-						pfree(tmp_s);
-					if (gkey_alloc)
-						pfree(gkey_alloc);
-					return false;
-				}
 				tmp_next = (weight > 0) ? DirectFunctionCall2(numeric_add, prev, nv) : DirectFunctionCall2(numeric_sub, prev, nv);
 				oldc = MemoryContextSwitchTo(v->cxt);
 				copied = datumCopy(tmp_next, false, -1);
@@ -756,15 +837,37 @@ ivm_apply_tuple(IvmAggView *v, HeapTuple tup, int weight,
 		}
 		else if (v->store == IVM_STORE_FLOAT)
 		{
-			double		fv = (v->val_type == FLOAT4OID) ? (double) DatumGetFloat4(val_datum) : DatumGetFloat8(val_datum);
-
-			if (weight < 0 && (isnan(fv) || isinf(fv) || isnan(ge->sum_f64) || isinf(ge->sum_f64)))
+			if (v->kind == IVM_AGG_SUM && v->val_type == FLOAT4OID)
 			{
-				if (gkey_alloc)
-					pfree(gkey_alloc);
-				return false;
+				float4		f4 = DatumGetFloat4(val_datum);
+
+				if (ge->nonnull_count == 1)
+					ge->sum_f64 = (double) f4;
+				else
+				{
+					float4		cur = (float4) ge->sum_f64;
+					float4		next = cur + f4;
+
+					if (unlikely(isinf(next)) && !isinf(cur) && !isinf(f4))
+						ereport(ERROR, (errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
+										errmsg("value out of range: overflow")));
+					ge->sum_f64 = (double) next;
+				}
 			}
-			ge->sum_f64 += (double) weight * fv;
+			else
+			{
+				if (ge->nonnull_count == 1)
+					ge->sum_f64 = fv;
+				else
+				{
+					double		next = ge->sum_f64 + fv;
+
+					if (unlikely(isinf(next)) && !isinf(ge->sum_f64) && !isinf(fv))
+						ereport(ERROR, (errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
+										errmsg("value out of range: overflow")));
+					ge->sum_f64 = next;
+				}
+			}
 		}
 	}
 	if (ge->count <= 0)
@@ -781,8 +884,6 @@ ivm_apply_tuple(IvmAggView *v, HeapTuple tup, int weight,
 	}
 
 	v->deltas_applied++;
-	if (dirty_key_out && dirty_key_sz > 0)
-		strlcpy(dirty_key_out, lookup.data, dirty_key_sz);
 	if (gkey_alloc)
 		pfree(gkey_alloc);
 	return true;
@@ -988,8 +1089,8 @@ kyber_ivm_agg_register(PG_FUNCTION_ARGS)
 		if (attnum <= 0)
 			ereport(ERROR, (errmsg("column \"%s\" not found", group_col)));
 		v->group_att = (AttrNumber) attnum;
-		getTypeOutputInfo(TupleDescAttr(v->tupdesc, attnum - 1)->atttypid,
-						  &v->group_outfn, &varlena);
+		v->group_type = TupleDescAttr(v->tupdesc, attnum - 1)->atttypid;
+		getTypeOutputInfo(v->group_type, &v->group_outfn, &varlena);
 	}
 	if (agg_col != NULL && agg_col[0] != '\0')
 	{
@@ -1083,7 +1184,7 @@ kyber_ivm_agg_register(PG_FUNCTION_ARGS)
 			bool		shouldFree = false;
 			HeapTuple	ht = ExecFetchSlotHeapTuple(scan_slot, false, &shouldFree);
 
-			ivm_apply_tuple(v, ht, +1, NULL, 0);
+			ivm_apply_tuple(v, ht, +1, NULL);
 			if (shouldFree)
 				heap_freetuple(ht);
 		}
@@ -1175,10 +1276,39 @@ kyber_ivm_agg_register(PG_FUNCTION_ARGS)
 }
 
 #if HAVE_KYBER_CORE
+static bool
+ivm_tupdesc_compatible(TupleDesc a, TupleDesc b)
+{
+	int			i;
+
+	if (a->natts != b->natts)
+		return false;
+	for (i = 0; i < a->natts; i++)
+	{
+		Form_pg_attribute aa = TupleDescAttr(a, i);
+		Form_pg_attribute ba = TupleDescAttr(b, i);
+
+		if (aa->attisdropped != ba->attisdropped)
+			return false;
+		if (!aa->attisdropped)
+		{
+			if (aa->atttypid != ba->atttypid ||
+				aa->atttypmod != ba->atttypmod ||
+				aa->attcollation != ba->attcollation ||
+				strcmp(NameStr(aa->attname), NameStr(ba->attname)) != 0)
+				return false;
+		}
+	}
+	return true;
+}
+
+#define IVM_MAX_SYNC_CHUNKS 32
+#define IVM_SYNC_CHUNK_BYTES (2 * 1024 * 1024)
+
 /*
  * Applies every commit since the view's position: its changes to the table, each with its Z-set weight, but those the
  * hydration scan already showed. A commit of a transaction the ring never saw all of, or one no delta can apply (DDL,
- * an overflow, a TRUNCATE), sets *overrun, and the view is then stale.
+ * an overflow, a TRUNCATE, non-invertible float/NaN delete), sets *overrun and poisons the view.
  */
 static void
 ivm_sync_ring(IvmAggView *v, int *txns_applied, int *rows_applied, bool *overrun)
@@ -1186,9 +1316,45 @@ ivm_sync_ring(IvmAggView *v, int *txns_applied, int *rows_applied, bool *overrun
 	uint64		next = U64FromFullTransactionId(ReadNextFullTransactionId());
 	uint64		clear_at = 0;
 	int			u;
-	char	   *readbuf;
-	Size		got;
-	Size		off = 0;
+	Relation	rel;
+	uint64		try_pos;
+	uint64		target_pos;
+	uint64		new_csn;
+	char	   *chunks[IVM_MAX_SYNC_CHUNKS];
+	Size		chunk_lens[IVM_MAX_SYNC_CHUNKS];
+	int			nchunks = 0;
+	int			c;
+
+	if (v->poisoned)
+	{
+		*overrun = true;
+		return;
+	}
+
+	rel = try_relation_open(v->relid, AccessShareLock);
+	if (rel == NULL)
+	{
+		v->poisoned = true;
+		*overrun = true;
+		return;
+	}
+	{
+		bool		changed = !ivm_tupdesc_compatible(v->tupdesc, RelationGetDescr(rel));
+#if PG_VERSION_NUM >= 160000
+		if (rel->rd_locator.relNumber != v->relnumber)
+			changed = true;
+#else
+		if (rel->rd_node.relNode != v->relnumber)
+			changed = true;
+#endif
+		if (changed)
+		{
+			table_close(rel, AccessShareLock);
+			v->poisoned = true;
+			*overrun = true;
+			return;
+		}
+	}
 
 	/*
 	 * Once no commit is between its visibility and its frame, every commit the scan showed has a frame before the
@@ -1217,85 +1383,180 @@ ivm_sync_ring(IvmAggView *v, int *txns_applied, int *rows_applied, bool *overrun
 			v->unseen[u] = v->unseen[--v->nunseen];
 	}
 	if (*overrun)
-		return;
-
-	readbuf = (char *) palloc(2 * 1024 * 1024);
-	got = KyberRingRead(&v->ring_pos, readbuf, 2 * 1024 * 1024, overrun);
-
-	while (off + sizeof(KyberRingTxnHeader) <= got)
 	{
-		KyberRingTxnHeader hdr;
-		const char *p;
-		uint32		i;
+		v->poisoned = true;
+		table_close(rel, AccessShareLock);
+		return;
+	}
 
-		memcpy(&hdr, readbuf + off, sizeof(hdr));
-		if (hdr.magic != KYBER_RING_MAGIC || hdr.total_len == 0 || off + hdr.total_len > got)
-			break;
+	try_pos = v->ring_pos;
+	new_csn = v->csn;
+	pg_memory_barrier();
+	target_pos = KyberRingWritePos();
 
-		if (hdr.flags & (KYBER_TXN_FLAG_DDL | KYBER_TXN_FLAG_OVERFLOW))
+	/* Drain all unread frames up to target_pos in 2 MB chunks (handles >2 MB bursts without truncation). */
+	while (!*overrun && try_pos < target_pos)
+	{
+		char	   *buf;
+		Size		got;
+
+		if (nchunks >= IVM_MAX_SYNC_CHUNKS)
 		{
 			*overrun = true;
 			break;
 		}
-		v->csn = hdr.csn;
-		if (hdr.dboid == MyDatabaseId && ivm_unseen(v, hdr.xid))
+		buf = (char *) palloc(IVM_SYNC_CHUNK_BYTES);
+		got = KyberRingRead(&try_pos, buf, IVM_SYNC_CHUNK_BYTES, overrun);
+		if (*overrun || got == 0)
 		{
-			*overrun = true;
+			pfree(buf);
+			if (!*overrun && try_pos < target_pos)
+				*overrun = true;
 			break;
 		}
-		if (hdr.dboid == MyDatabaseId && hdr.nchanges > 0 && !(v->horizon && ivm_scan_showed(v, hdr.xid)))
+		chunks[nchunks] = buf;
+		chunk_lens[nchunks] = got;
+		nchunks++;
+	}
+
+	PG_TRY();
+	{
+		/* Pass 1: pre-scan ALL chunks for DDL / OVERFLOW / COARSE / unseen BEFORE detoasting any tuple! */
+		for (c = 0; !*overrun && c < nchunks; c++)
 		{
-			(*txns_applied)++;
-			p = readbuf + off + MAXALIGN(sizeof(KyberRingTxnHeader)) +
-				MAXALIGN((Size) hdr.nhits * sizeof(uint64));
-			for (i = 0; i < hdr.nchanges; i++)
+			const char *readbuf = chunks[c];
+			Size		got = chunk_lens[c];
+			Size		off = 0;
+
+			while (!*overrun && off + sizeof(KyberRingTxnHeader) <= got)
 			{
-				KyberRingChangeHeader ch;
-				const char *old_ptr;
-				const char *new_ptr;
+				KyberRingTxnHeader hdr;
+				const char *p;
+				uint32		i;
 
-				memcpy(&ch, p, sizeof(ch));
-				p += MAXALIGN(sizeof(KyberRingChangeHeader));
-				old_ptr = p;
-				p += MAXALIGN(ch.old_len);
-				new_ptr = p;
-				p += MAXALIGN(ch.new_len);
-
-				if (ch.relid != v->relid && ch.relnumber != v->relnumber)
-					continue;
-
-				if (ch.op == KYBER_OP_COARSE)
+				memcpy(&hdr, readbuf + off, sizeof(hdr));
+				if (hdr.magic != KYBER_RING_MAGIC || hdr.total_len == 0 || off + hdr.total_len > got)
+					break;
+				if (hdr.flags & (KYBER_TXN_FLAG_DDL | KYBER_TXN_FLAG_OVERFLOW))
 				{
 					*overrun = true;
 					break;
 				}
-				if (ch.old_len >= SizeofHeapTupleHeader)
+				if (hdr.dboid == MyDatabaseId && ivm_unseen(v, hdr.xid))
 				{
-					HeapTupleData ht;
-
-					memset(&ht, 0, sizeof(ht));
-					ht.t_len = ch.old_len;
-					ht.t_data = (HeapTupleHeader) old_ptr;
-					if (ivm_apply_tuple(v, &ht, -1, NULL, 0))
-						(*rows_applied)++;
+					*overrun = true;
+					break;
 				}
-				if (ch.new_len >= SizeofHeapTupleHeader)
+				if (hdr.dboid == MyDatabaseId && hdr.nchanges > 0 && !(v->horizon && ivm_scan_showed(v, hdr.xid)))
 				{
-					HeapTupleData ht;
+					p = readbuf + off + MAXALIGN(sizeof(KyberRingTxnHeader)) +
+						MAXALIGN((Size) hdr.nhits * sizeof(uint64));
+					for (i = 0; i < hdr.nchanges; i++)
+					{
+						KyberRingChangeHeader ch;
 
-					memset(&ht, 0, sizeof(ht));
-					ht.t_len = ch.new_len;
-					ht.t_data = (HeapTupleHeader) new_ptr;
-					if (ivm_apply_tuple(v, &ht, +1, NULL, 0))
-						(*rows_applied)++;
+						memcpy(&ch, p, sizeof(ch));
+						p += MAXALIGN(sizeof(KyberRingChangeHeader)) + MAXALIGN(ch.old_len) + MAXALIGN(ch.new_len);
+						if ((ch.relid == v->relid || ch.relnumber == v->relnumber) && ch.op == KYBER_OP_COARSE)
+						{
+							*overrun = true;
+							break;
+						}
+					}
 				}
+				off += hdr.total_len;
 			}
 		}
-		off += hdr.total_len;
+
+		/* Pass 2: apply tuples from all clean chunks. */
+		for (c = 0; !*overrun && c < nchunks; c++)
+		{
+			const char *readbuf = chunks[c];
+			Size		got = chunk_lens[c];
+			Size		off = 0;
+
+			while (!*overrun && off + sizeof(KyberRingTxnHeader) <= got)
+			{
+				KyberRingTxnHeader hdr;
+				const char *p;
+				uint32		i;
+
+				memcpy(&hdr, readbuf + off, sizeof(hdr));
+				if (hdr.magic != KYBER_RING_MAGIC || hdr.total_len == 0 || off + hdr.total_len > got)
+					break;
+				new_csn = hdr.csn;
+				if (hdr.dboid == MyDatabaseId && hdr.nchanges > 0 && !(v->horizon && ivm_scan_showed(v, hdr.xid)))
+				{
+					(*txns_applied)++;
+					p = readbuf + off + MAXALIGN(sizeof(KyberRingTxnHeader)) +
+						MAXALIGN((Size) hdr.nhits * sizeof(uint64));
+					for (i = 0; !*overrun && i < hdr.nchanges; i++)
+					{
+						KyberRingChangeHeader ch;
+						const char *old_ptr;
+						const char *new_ptr;
+
+						memcpy(&ch, p, sizeof(ch));
+						p += MAXALIGN(sizeof(KyberRingChangeHeader));
+						old_ptr = p;
+						p += MAXALIGN(ch.old_len);
+						new_ptr = p;
+						p += MAXALIGN(ch.new_len);
+
+						if (ch.relid != v->relid && ch.relnumber != v->relnumber)
+							continue;
+
+						if (ch.old_len >= SizeofHeapTupleHeader)
+						{
+							HeapTupleData ht;
+
+							memset(&ht, 0, sizeof(ht));
+							ht.t_len = ch.old_len;
+							ht.t_data = (HeapTupleHeader) old_ptr;
+							if (ivm_apply_tuple(v, &ht, -1, overrun))
+								(*rows_applied)++;
+							if (*overrun)
+								break;
+						}
+						if (ch.new_len >= SizeofHeapTupleHeader)
+						{
+							HeapTupleData ht;
+
+							memset(&ht, 0, sizeof(ht));
+							ht.t_len = ch.new_len;
+							ht.t_data = (HeapTupleHeader) new_ptr;
+							if (ivm_apply_tuple(v, &ht, +1, overrun))
+								(*rows_applied)++;
+							if (*overrun)
+								break;
+						}
+					}
+				}
+				off += hdr.total_len;
+			}
+		}
 	}
-	pfree(readbuf);
-	if (clear_at > 0 && !*overrun && v->ring_pos >= clear_at)
-		v->horizon = false;
+	PG_CATCH();
+	{
+		v->poisoned = true;
+		table_close(rel, AccessShareLock);
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
+
+	for (c = 0; c < nchunks; c++)
+		pfree(chunks[c]);
+	table_close(rel, AccessShareLock);
+
+	if (!*overrun)
+	{
+		v->ring_pos = try_pos;
+		v->csn = new_csn;
+		if (clear_at > 0 && v->ring_pos >= clear_at)
+			v->horizon = false;
+	}
+	else
+		v->poisoned = true;
 }
 #endif
 

@@ -709,4 +709,101 @@ describe("Gear 2 Physical Standby Redo Capture at wal_level=replica", { skip: sk
     await stb.end();
     await pri.end();
   });
+
+  test("kyber-proxy --ivm recovers cleanly from Postgres kill -9 + restart with zero spin-loop and linearizable sync", async (t) => {
+    if (!fs.existsSync(proxyBin)) {
+      t.skip("kyber-proxy binary is not built");
+      return;
+    }
+    const crashDir = path.join(workDir, "crash-pg");
+    const crashPort = corePort + 2;
+    const crashProxyPort = corePort + 3;
+    const crashUrl = `postgres://postgres@127.0.0.1:${crashPort}/postgres`;
+    let crashProxy: ChildProcess | null = null;
+    fs.rmSync(crashDir, { recursive: true, force: true });
+
+    try {
+      pg("initdb", ["-D", crashDir, "-U", "postgres", "-A", "trust", "--no-locale", "-E", "UTF8"]);
+      fs.appendFileSync(
+        path.join(crashDir, "postgresql.conf"),
+        `\nlisten_addresses = '127.0.0.1'\nport = ${crashPort}\nwal_level = replica\nfsync = off\nunix_socket_directories = '/tmp'\n`,
+      );
+      pg("pg_ctl", ["-D", crashDir, "-l", path.join(workDir, "crash-pg.log"), "-w", "start"]);
+
+      const db = new Postgres(crashUrl, { max: 2 });
+      await db.query("create extension kyber");
+      await db.query("create table crash_items (id int primary key, val int not null)");
+      await db.query("insert into crash_items values (1, 10)");
+      await db.end();
+
+      crashProxy = spawn(
+        proxyBin,
+        ["--pg", crashUrl, "--listen", `127.0.0.1:${crashProxyPort}`, "--mode", "ring", "--ivm", "--executors", "2"],
+        { stdio: ["ignore", "ignore", "pipe"] },
+      );
+      await waitForProxy(crashProxyPort);
+
+      const client = await KyberProxyClient.connect("127.0.0.1", crashProxyPort, { user: "postgres" });
+      const wSub = await client.watch("select id, val from crash_items order by id", []);
+      const ivmSub = await client.watch("select sum(val) from crash_items", []);
+      assert.deepEqual(wSub.rows, [["1", "10"]]);
+      assert.deepEqual(ivmSub.rows, [["10"]]);
+
+      // Advance pre-crash CSN past 20.
+      const writer1 = new Postgres(crashUrl, { max: 1 });
+      for (let i = 2; i <= 21; i++) {
+        await writer1.query("insert into crash_items values ($1, 1)", [i]);
+      }
+      await writer1.end();
+      await client.sync();
+      assert.equal(wSub.rows.length, 21);
+      assert.equal(ivmSub.rows[0]?.[0], "30");
+
+      // Crash Postgres with SIGKILL and restart on the same port (shared-memory CSN resets to 0).
+      const pidFile = fs.readFileSync(path.join(crashDir, "postmaster.pid"), "utf8");
+      const postmasterPid = Number(pidFile.split("\n")[0]!.trim());
+      process.kill(postmasterPid, "SIGKILL");
+      await sleep(500);
+      pg("pg_ctl", ["-D", crashDir, "-l", path.join(workDir, "crash-pg.log"), "-w", "start"]);
+
+      // Wait for proxy feed to reconnect and settle, then confirm ZERO spin-loop with zero writes!
+      await client.sync();
+      await sleep(300);
+      const stA = await client.stats();
+      await sleep(500);
+      const stB = await client.stats();
+      assert.equal(
+        stB.reruns - stA.reruns,
+        0,
+        `expected 0 reruns over 500ms with zero writes after PG restart, got +${stB.reruns - stA.reruns}`,
+      );
+
+      // Post-restart write must be delivered by client.sync() to BOTH WatchLock and re-registered IVM!
+      const ivmBefore = stB.ivm_syncs ?? 0;
+      const writer2 = new Postgres(crashUrl, { max: 1 });
+      await writer2.query("insert into crash_items values (22, 100)");
+      await writer2.end();
+      await client.sync();
+
+      assert.equal(wSub.rows.length, 22, "WatchLock query must deliver post-restart insert");
+      assert.equal(ivmSub.rows[0]?.[0], "130", "IVM query must deliver post-restart insert");
+      const stC = await client.stats();
+      assert.ok(
+        (stC.ivm_syncs ?? 0) > ivmBefore,
+        `expected IVM to re-register after Postgres restart (ivm_syncs ${ivmBefore} -> ${stC.ivm_syncs})`,
+      );
+
+      await wSub.close();
+      await ivmSub.close();
+      client.close();
+    } finally {
+      if (crashProxy && !crashProxy.killed) {
+        crashProxy.kill("SIGTERM");
+        await new Promise((r) => crashProxy!.once("exit", r));
+      }
+      try {
+        pg("pg_ctl", ["-D", crashDir, "-m", "immediate", "stop"]);
+      } catch {}
+    }
+  });
 });

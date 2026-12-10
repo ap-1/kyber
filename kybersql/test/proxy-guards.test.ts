@@ -389,7 +389,296 @@ describe("kyber.watch_exec and kyber-proxy hold to the worker's rules", { skip }
       for (const w of writers) await w.end();
     }
   });
+
+  test("exit_on_error is blocked in kyber.watch_exec and cannot kill executor backends", async () => {
+    const one = new Postgres(dbUrl, { max: 1 });
+    try {
+      const [{ pid: pid0 }] = (await one.query<{ pid: number }>("select pg_backend_pid() as pid")) as [{ pid: number }];
+      const [{ j }] = (await one.query<{ j: string }>(
+        "select kyber.watch_exec(8801, $$select current_setting('exit_on_error')$$, null, array['exit_on_error', 'on'], null)::text as j",
+      )) as [{ j: string }];
+      assert.deepEqual(JSON.parse(j).rows, [["off"]], "exit_on_error must remain off in watch_exec");
+
+      await assert.rejects(
+        one.query("select kyber.watch_exec(8802, 'select 1/0', null, array['exit_on_error', 'on'], null)"),
+        /division by zero/,
+      );
+      const [{ pid: pid1 }] = (await one.query<{ pid: number }>("select pg_backend_pid() as pid")) as [{ pid: number }];
+      assert.equal(pid1, pid0, "watch_exec with exit_on_error=on must NOT kill the Postgres backend");
+    } finally {
+      await one.end();
+    }
+  });
+
+  test("SAVEPOINT subxid settle race delivers commits across worker, kyber-proxy, and kyber-proxy --ivm", { skip: skipProxy }, async (t) => {
+    if (!ring) return t.skip(noRing);
+    await db.query("create table guard_subxid (id int primary key, val int not null)");
+    await db.query("create table guard_subxid_other (id int primary key)");
+    await db.query("insert into guard_subxid values (1, 10)");
+
+    const portNoIvm = await startProxy();
+    const portIvm = await startProxy("--ivm");
+    const cPlain = await KyberProxyClient.connect("127.0.0.1", portNoIvm, { user: "postgres", password: "" });
+    const cIvm = await KyberProxyClient.connect("127.0.0.1", portIvm, { user: "postgres", password: "" });
+    clients.push(cPlain, cIvm);
+
+    const writer = new Postgres(dbUrl, { max: 1 });
+    const workerLive = await db.watch<{ id: number; val: number }>(
+      "select id, val from guard_subxid order by id",
+      [],
+      { key: (r) => r.id },
+    );
+    await workerLive.close();
+
+    try {
+      let updated!: () => void;
+      const didUpdate = new Promise<void>((r) => (updated = r));
+      let release!: () => void;
+      const released = new Promise<void>((r) => (release = r));
+
+      const tx = writer.transaction(async (q) => {
+        await q.query("update guard_subxid set val = 99 where id = 1");
+        updated();
+        await released;
+        await q.query("savepoint sp1");
+        await q.query("insert into guard_subxid_other values (1)");
+        await q.query("release savepoint sp1");
+      });
+      await didUpdate;
+
+      const live = await db.watch<{ id: number; val: number }>(
+        "select id, val from guard_subxid order by id",
+        [],
+        { key: (r) => r.id },
+      );
+      assert.deepEqual(live.data, [{ id: 1, val: 10 }]);
+
+      const hPlain = await cPlain.watch("select id, val from guard_subxid order by id", []);
+      const hIvm = await cIvm.watch("select sum(val) from guard_subxid", []);
+      assert.deepEqual(hPlain.rows, [["1", "10"]]);
+      assert.deepEqual(hIvm.rows, [["10"]]);
+
+      release();
+      await tx;
+
+      await live.sync();
+      await cPlain.sync();
+      await cIvm.sync();
+
+      assert.deepEqual(live.data, [{ id: 1, val: 99 }], "Gear 2 worker must catch SAVEPOINT commit");
+      assert.deepEqual(hPlain.rows, [["1", "99"]], "kyber-proxy must catch SAVEPOINT commit");
+      assert.deepEqual(hIvm.rows, [["99"]], "kyber-proxy --ivm must catch SAVEPOINT commit");
+
+      await live.close();
+      await hPlain.close();
+      await hIvm.close();
+    } finally {
+      await writer.end();
+    }
+  });
+
+  test("PG wire v3 honors StartupMessage options, session SET ROLE/search_path/app.*/TimeZone on WATCH, and real ReadyForQuery status", { skip: skipProxy }, async () => {
+    const port = await startProxy();
+    await admin.query("drop role if exists pgw_app");
+    await admin.query("drop role if exists pgw_role_a");
+    await admin.query("drop role if exists pgw_role_b");
+    await admin.query("create role pgw_role_a nologin");
+    await admin.query("create role pgw_role_b nologin");
+    await admin.query("create role pgw_app login in role pgw_role_a, pgw_role_b");
+
+    await db.query("create schema pgw_ta");
+    await db.query("create schema pgw_tb");
+    await db.query("create table public.pgw_sch (id int primary key, src text)");
+    await db.query("insert into public.pgw_sch values (1, 'public')");
+    await db.query("create table pgw_ta.pgw_sch (id int primary key, src text)");
+    await db.query("insert into pgw_ta.pgw_sch values (1, 'tenant_a')");
+    await db.query("create table pgw_tb.pgw_sch (id int primary key, src text)");
+    await db.query("insert into pgw_tb.pgw_sch values (1, 'tenant_b')");
+    await db.query("grant usage on schema pgw_ta, pgw_tb to pgw_app, pgw_role_a, pgw_role_b");
+    await db.query("grant select on public.pgw_sch, pgw_ta.pgw_sch, pgw_tb.pgw_sch to pgw_app, pgw_role_a, pgw_role_b");
+    await db.query("create table public.pgw_app_only (id int primary key)");
+    await db.query("insert into public.pgw_app_only values (1)");
+    await db.query("grant select on public.pgw_app_only to pgw_app");
+
+    await db.query("create table public.pgw_rls (id int primary key, tenant text not null, owner_role text not null, body text not null)");
+    await db.query("insert into public.pgw_rls values (1, 'a', 'pgw_role_a', 'secret-a'), (2, 'b', 'pgw_role_b', 'secret-b')");
+    await db.query("grant select on public.pgw_rls to pgw_app, pgw_role_a, pgw_role_b");
+    await db.query("alter table public.pgw_rls enable row level security");
+    await db.query("create policy p_rls on public.pgw_rls for select to pgw_app, pgw_role_a, pgw_role_b using (tenant = current_setting('app.tenant', true) and (current_user = owner_role or current_user = 'pgw_app'))");
+
+    const connA = await pgWireConnect(port, {
+      user: "pgw_app",
+      database: name,
+      options: "-c TimeZone=Asia/Tokyo",
+    });
+    const connB = await pgWireConnect(port, {
+      user: "pgw_app",
+      database: name,
+    });
+    try {
+      // 1. StartupMessage options (-c TimeZone=Asia/Tokyo) apply to BOTH passthrough and WATCH!
+      const tzShow = await connA.query("SHOW TimeZone");
+      assert.equal(tzShow.rows[0]?.[0], "Asia/Tokyo");
+      assert.equal(tzShow.readyStatus, "I");
+      const tzWatch = await connA.query("WATCH SELECT current_setting('TimeZone')");
+      assert.equal(tzWatch.rows[0]?.[0], "Asia/Tokyo");
+
+      // 2. ReadyForQuery reflects real PG transaction state: 'T' in BEGIN, 'E' on error, 'I' after ROLLBACK
+      const qBegin = await connA.query("BEGIN");
+      assert.equal(qBegin.readyStatus, "T", "BEGIN must emit ReadyForQuery 'T'");
+      const qErr = await connA.query("SELECT 1/0");
+      assert.ok(qErr.error?.includes("division by zero"));
+      assert.equal(qErr.readyStatus, "E", "failed statement in tx must emit ReadyForQuery 'E'");
+      const qRb = await connA.query("ROLLBACK");
+      assert.equal(qRb.readyStatus, "I", "ROLLBACK must emit ReadyForQuery 'I'");
+
+      // 3. SET ROLE, SET app.tenant, SET search_path isolate WATCH and never share deduplicated results
+      await connA.query("SET ROLE pgw_role_a");
+      await connA.query("SET app.tenant = 'a'");
+      await connA.query("SET search_path = pgw_ta, public");
+
+      await connB.query("SET ROLE pgw_role_b");
+      await connB.query("SET app.tenant = 'b'");
+      await connB.query("SET search_path = pgw_tb, public");
+
+      const roleA = await connA.query("WATCH SELECT current_user::text");
+      const roleB = await connB.query("WATCH SELECT current_user::text");
+      assert.deepEqual(roleA.rows, [["pgw_role_a"]], "WATCH must run as SET ROLE pgw_role_a, not login user pgw_app");
+      assert.deepEqual(roleB.rows, [["pgw_role_b"]], "WATCH must run as SET ROLE pgw_role_b");
+
+      const rlsA = await connA.query("WATCH SELECT id, body FROM public.pgw_rls ORDER BY id");
+      const rlsB = await connB.query("WATCH SELECT id, body FROM public.pgw_rls ORDER BY id");
+      assert.deepEqual(rlsA.rows, [["1", "secret-a"]]);
+      assert.deepEqual(rlsB.rows, [["2", "secret-b"]]);
+
+      const schA = await connA.query("WATCH SELECT src FROM pgw_sch ORDER BY id");
+      const schB = await connB.query("WATCH SELECT src FROM pgw_sch ORDER BY id");
+      assert.equal(schA.error, undefined);
+      assert.equal(schB.error, undefined);
+      assert.deepEqual(schA.rows, [["tenant_a"]]);
+      assert.deepEqual(schB.rows, [["tenant_b"]]);
+
+      // Privilege drop check: pgw_app has SELECT on pgw_app_only, but after SET ROLE pgw_role_a, WATCH must be denied!
+      const denied = await connA.query("WATCH SELECT id FROM public.pgw_app_only");
+      assert.ok(denied.error && /permission denied/i.test(denied.error), `expected permission denied after SET ROLE, got: ${JSON.stringify(denied)}`);
+    } finally {
+      connA.close();
+      connB.close();
+      await db.query("drop table if exists public.pgw_app_only, public.pgw_rls, public.pgw_sch, pgw_ta.pgw_sch, pgw_tb.pgw_sch").catch(() => {});
+      await db.query("drop schema if exists pgw_ta, pgw_tb").catch(() => {});
+      await admin.query("drop role if exists pgw_app, pgw_role_a, pgw_role_b").catch(() => {});
+    }
+  });
 });
+
+/** Minimal raw PG wire v3 SimpleQuery client to inspect StartupMessage, WATCH, and exact ReadyForQuery bytes. */
+async function pgWireConnect(
+  port: number,
+  params: Record<string, string>,
+): Promise<{
+  query(sql: string): Promise<{ rows: (string | null)[][]; readyStatus: string; error?: string | undefined }>;
+  close(): void;
+}> {
+  const sock = net.createConnection({ host: "127.0.0.1", port });
+  await new Promise<void>((resolve, reject) => {
+    sock.once("connect", resolve);
+    sock.once("error", reject);
+  });
+
+  let buf = Buffer.alloc(0);
+  let waiter: (() => void) | null = null;
+  let closed = false;
+  sock.on("data", (chunk: Buffer) => {
+    buf = Buffer.concat([buf, chunk]);
+    if (waiter) {
+      const w = waiter;
+      waiter = null;
+      w();
+    }
+  });
+  sock.on("close", () => {
+    closed = true;
+    if (waiter) {
+      const w = waiter;
+      waiter = null;
+      w();
+    }
+  });
+
+  async function readMsg(): Promise<{ type: string; body: Buffer }> {
+    while (true) {
+      if (buf.length >= 5) {
+        const len = buf.readUInt32BE(1);
+        if (buf.length >= 1 + len) {
+          const type = String.fromCharCode(buf[0]!);
+          const body = buf.subarray(5, 1 + len);
+          buf = buf.subarray(1 + len);
+          return { type, body };
+        }
+      }
+      if (closed) throw new Error("pg wire socket closed");
+      await new Promise<void>((r) => (waiter = r));
+    }
+  }
+
+  // Build StartupMessage
+  const parts: Buffer[] = [];
+  for (const [k, v] of Object.entries(params)) {
+    parts.push(Buffer.from(`${k}\0${v}\0`, "utf8"));
+  }
+  parts.push(Buffer.from([0]));
+  const body = Buffer.concat(parts);
+  const hdr = Buffer.alloc(8);
+  hdr.writeUInt32BE(8 + body.length, 0);
+  hdr.writeUInt32BE(196608, 4);
+  sock.write(Buffer.concat([hdr, body]));
+
+  while (true) {
+    const m = await readMsg();
+    if (m.type === "E") throw new Error(`PG startup error: ${m.body.toString("utf8")}`);
+    if (m.type === "Z") break;
+  }
+
+  return {
+    async query(sql: string) {
+      const payload = Buffer.from(`${sql}\0`, "utf8");
+      const msg = Buffer.alloc(5 + payload.length);
+      msg[0] = 0x51; // 'Q'
+      msg.writeUInt32BE(4 + payload.length, 1);
+      payload.copy(msg, 5);
+      sock.write(msg);
+
+      const rows: (string | null)[][] = [];
+      let error: string | undefined;
+      while (true) {
+        const m = await readMsg();
+        if (m.type === "D") {
+          const ncols = m.body.readInt16BE(0);
+          let off = 2;
+          const row: (string | null)[] = [];
+          for (let i = 0; i < ncols; i++) {
+            const flen = m.body.readInt32BE(off);
+            off += 4;
+            if (flen < 0) {
+              row.push(null);
+            } else {
+              row.push(m.body.subarray(off, off + flen).toString("utf8"));
+              off += flen;
+            }
+          }
+          rows.push(row);
+        } else if (m.type === "E") {
+          error = m.body.toString("utf8");
+        } else if (m.type === "Z") {
+          return { rows, readyStatus: String.fromCharCode(m.body[0]!), error };
+        }
+      }
+    },
+    close() {
+      sock.destroy();
+    },
+  };
+}
 
 /** What kyber-proxy answers a binary frame sent before any HELLO: its error's message, once the connection closes. */
 async function unsignedReply(port: number): Promise<string> {

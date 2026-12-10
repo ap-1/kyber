@@ -201,12 +201,17 @@ async fn connect_and_probe(pg_url: &str) -> Result<(Client, CoreInfo), String> {
     });
 
     let info_row = client
-        .query_one("SELECT kyber.core_info()", &[])
+        .query_one(
+            "SELECT kyber.core_info(), pg_postmaster_start_time()::text",
+            &[],
+        )
         .await
         .map_err(|e| format!("kyber.core_info() failed: {e}"))?;
     let info_json: String = info_row.get(0);
-    let info: CoreInfo = serde_json::from_str(&info_json)
+    let boot_time: Option<String> = info_row.get(1);
+    let mut info: CoreInfo = serde_json::from_str(&info_json)
         .map_err(|e| format!("invalid kyber.core_info() JSON: {e}"))?;
+    info.boot_time = boot_time;
 
     Ok((client, info))
 }
@@ -219,12 +224,17 @@ async fn enable_ring_on_client(client: &Client) -> Result<(i64, CoreInfo), Strin
     let cursor: i64 = enable_row.get(0);
 
     let info_row = client
-        .query_one("SELECT kyber.core_info()", &[])
+        .query_one(
+            "SELECT kyber.core_info(), pg_postmaster_start_time()::text",
+            &[],
+        )
         .await
         .map_err(|e| format!("kyber.core_info() failed: {e}"))?;
     let info_json: String = info_row.get(0);
-    let info: CoreInfo = serde_json::from_str(&info_json)
+    let boot_time: Option<String> = info_row.get(1);
+    let mut info: CoreInfo = serde_json::from_str(&info_json)
         .map_err(|e| format!("invalid kyber.core_info() JSON: {e}"))?;
+    info.boot_time = boot_time;
 
     Ok((cursor, info))
 }
@@ -253,7 +263,11 @@ async fn run_ring_loop(
 
         match setup {
             Ok((client, mut cursor, info)) => {
-                state.init_csn(info.latest_csn);
+                let restarted = state.on_ring_connected(
+                    info.latest_csn,
+                    info.boot_time.as_deref(),
+                    is_reconnect,
+                );
                 if let Some(tx) = ready_tx.take() {
                     let _ = tx.send(Ok(FeedStartInfo {
                         mode: FeedMode::Ring,
@@ -261,11 +275,18 @@ async fn run_ring_loop(
                     }));
                 }
                 if is_reconnect {
-                    eprintln!(
-                        "[kyber-proxy] ring feed reconnected at write_pos={cursor}, csn={}",
-                        info.latest_csn
-                    );
-                    state.invalidate_all_queries();
+                    if restarted {
+                        eprintln!(
+                            "[kyber-proxy] ring feed reconnected after Postgres restart at write_pos={cursor}, csn={}, epoch={}",
+                            info.latest_csn,
+                            state.epoch()
+                        );
+                    } else {
+                        eprintln!(
+                            "[kyber-proxy] ring feed reconnected at write_pos={cursor}, csn={}",
+                            info.latest_csn
+                        );
+                    }
                 } else {
                     eprintln!(
                         "[kyber-proxy] ring feed started (Gear 2): core_hooks={}, write_pos={cursor}, latest_csn={}",

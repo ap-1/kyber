@@ -1,4 +1,4 @@
-use crate::auth::{Auth, SignInError};
+use crate::auth::{Auth, PgSessionConn, SignInError};
 use crate::diff::{ColumnDef, Row};
 use crate::pool::ExecutorPool;
 use crate::protocol::{normalize_watch_sql, ServerFrame};
@@ -11,7 +11,7 @@ use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
-use tokio_postgres::{Client, SimpleQueryMessage};
+use tokio_postgres::SimpleQueryMessage;
 
 /// PostgreSQL v3 SSLRequest protocol code (`80877103`, `[0x04, 0xd2, 0x16, 0x2f]`).
 pub const PG_SSL_REQUEST_BYTES: [u8; 4] = [0x04, 0xd2, 0x16, 0x2f];
@@ -25,11 +25,222 @@ const MAX_STARTUP_LEN: usize = 65536;
 const PG_SUB_CHANNEL_CAP: usize = 512;
 
 /// A client signed in over the Postgres wire: its user, the password it gave (to sign in again if its
-/// connection drops), and that connection, which runs everything it sends but `WATCH`.
+/// connection drops), its startup runtime parameters, and its passthrough connection (with live
+/// `ReadyForQuery` transaction status tracking), which runs everything it sends but `WATCH`.
 pub(crate) struct PgLogin {
     pub user: String,
     pub password: Option<String>,
-    pub passthrough: Option<Client>,
+    pub startup_params: HashMap<String, String>,
+    pub custom_gucs: HashSet<String>,
+    pub passthrough: Option<PgSessionConn>,
+}
+
+impl PgLogin {
+    pub fn tx_status(&self) -> u8 {
+        self.passthrough
+            .as_ref()
+            .map(|c| c.tx_status.load(Ordering::Acquire))
+            .unwrap_or(b'I')
+    }
+
+    pub fn note_custom_gucs_from_sql(&mut self, sql: &str) {
+        if self.custom_gucs.len() >= 64 {
+            return;
+        }
+        for name in extract_custom_guc_names_from_sql(sql) {
+            if self.custom_gucs.len() >= 64 {
+                break;
+            }
+            self.custom_gucs.insert(name);
+        }
+    }
+}
+
+const SESSION_WATCH_CONTEXT_SQL: &str = "\
+SELECT current_user::text, \
+       coalesce(\
+         (SELECT array_agg(v ORDER BY ord) \
+          FROM (\
+            SELECT name, setting, row_number() OVER (ORDER BY name) AS rn \
+            FROM (\
+              SELECT name, setting \
+              FROM pg_settings \
+              WHERE source IN ('session', 'client', 'user', 'database user') \
+                AND context = 'user' \
+                AND name NOT IN (\
+                  'role', 'session_authorization', 'client_encoding', \
+                  'transaction_timeout', 'exit_on_error', 'application_name', \
+                  'transaction_isolation', 'transaction_read_only', 'transaction_deferrable'\
+                ) \
+                AND name NOT LIKE 'kyber.%' \
+              UNION \
+              SELECT n AS name, current_setting(n, true) AS setting \
+              FROM unnest($1::text[]) AS u(n) \
+              WHERE current_setting(n, true) IS NOT NULL\
+            ) combined\
+          ) s, \
+          LATERAL (VALUES (s.rn * 2 - 1, s.name), (s.rn * 2, s.setting)) AS t(ord, v)), \
+         ARRAY[]::text[]\
+       )";
+
+fn is_valid_custom_guc_name(name: &str) -> bool {
+    let mut parts = name.split('.');
+    let Some(prefix) = parts.next() else {
+        return false;
+    };
+    let Some(rest) = parts.next() else {
+        return false;
+    };
+    if parts.next().is_some() || prefix.is_empty() || rest.is_empty() {
+        return false;
+    }
+    if prefix.eq_ignore_ascii_case("kyber") {
+        return false;
+    }
+    let valid_part = |p: &str| {
+        p.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    };
+    valid_part(prefix) && valid_part(rest)
+}
+
+pub(crate) fn extract_custom_guc_names_from_startup(
+    params: &HashMap<String, String>,
+) -> HashSet<String> {
+    let mut out = HashSet::new();
+    for k in params.keys() {
+        let lower = k.to_ascii_lowercase();
+        if is_valid_custom_guc_name(&lower) {
+            out.insert(lower);
+        }
+    }
+    if let Some(opts) = params.get("options") {
+        let mut iter = opts.split_whitespace();
+        while let Some(tok) = iter.next() {
+            let assignment = if tok == "-c" {
+                iter.next()
+            } else if let Some(rest) = tok.strip_prefix("-c") {
+                Some(rest)
+            } else if let Some(rest) = tok.strip_prefix("--") {
+                Some(rest)
+            } else {
+                None
+            };
+            if let Some(kv) = assignment {
+                if let Some((k, _)) = kv.split_once('=') {
+                    let lower = k.trim().to_ascii_lowercase();
+                    if is_valid_custom_guc_name(&lower) {
+                        out.insert(lower);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Extract candidate custom placeholder GUC names (`prefix.name`) referenced by
+/// `SET [SESSION|LOCAL] prefix.name ...` or `set_config('prefix.name', ...)` in SQL.
+/// Actual live values are always queried from Postgres via `current_setting(name, true)`.
+pub(crate) fn extract_custom_guc_names_from_sql(sql: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let bytes = sql.as_bytes();
+    let mut i = 0;
+
+    while i < bytes.len() {
+        // Skip single-quoted strings
+        if bytes[i] == b'\'' {
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\'' {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                        i += 2;
+                    } else {
+                        i += 1;
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        // Skip SQL line comments
+        if bytes[i] == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Read identifier token
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let word = &sql[start..i];
+            if word.eq_ignore_ascii_case("SET") {
+                let mut j = i;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                // Optional SESSION or LOCAL
+                let w2_start = j;
+                while j < bytes.len()
+                    && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_' || bytes[j] == b'.' || bytes[j] == b'-')
+                {
+                    j += 1;
+                }
+                let mut cand = &sql[w2_start..j];
+                if cand.eq_ignore_ascii_case("SESSION") || cand.eq_ignore_ascii_case("LOCAL") {
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    let w3_start = j;
+                    while j < bytes.len()
+                        && (bytes[j].is_ascii_alphanumeric()
+                            || bytes[j] == b'_'
+                            || bytes[j] == b'.'
+                            || bytes[j] == b'-')
+                    {
+                        j += 1;
+                    }
+                    cand = &sql[w3_start..j];
+                }
+                let lower = cand.to_ascii_lowercase();
+                if is_valid_custom_guc_name(&lower) {
+                    out.push(lower);
+                }
+            } else if word.eq_ignore_ascii_case("set_config") {
+                let mut j = i;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'(' {
+                    j += 1;
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if j < bytes.len() && bytes[j] == b'\'' {
+                        j += 1;
+                        let s_start = j;
+                        while j < bytes.len() && bytes[j] != b'\'' {
+                            j += 1;
+                        }
+                        if j < bytes.len() {
+                            let lower = sql[s_start..j].trim().to_ascii_lowercase();
+                            if is_valid_custom_guc_name(&lower) {
+                                out.push(lower);
+                            }
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+    out
 }
 
 /// Handle a PostgreSQL Wire Protocol v3 client connection:
@@ -73,12 +284,15 @@ pub async fn handle_pg_client(
         }
     }
 
+    let custom_gucs = extract_custom_guc_names_from_startup(&params);
     let mut read_buf = BytesMut::with_capacity(4096);
-    let login = match auth.sign_in(&user, None).await {
-        Ok(client) => PgLogin {
+    let login = match auth.sign_in_pg(&user, None, &params).await {
+        Ok(conn) => PgLogin {
             user,
             password: None,
-            passthrough: Some(client),
+            startup_params: params,
+            custom_gucs,
+            passthrough: Some(conn),
         },
         Err(SignInError::NeedsPassword) => {
             let mut ask = BytesMut::with_capacity(16);
@@ -99,11 +313,13 @@ pub async fn handle_pg_client(
                 }
                 _ => return,
             };
-            match auth.sign_in(&user, Some(&password)).await {
-                Ok(client) => PgLogin {
+            match auth.sign_in_pg(&user, Some(&password), &params).await {
+                Ok(conn) => PgLogin {
                     user,
                     password: Some(password),
-                    passthrough: Some(client),
+                    startup_params: params,
+                    custom_gucs,
+                    passthrough: Some(conn),
                 },
                 Err(SignInError::NeedsPassword) => {
                     refuse_pg(&mut stream, "28P01", "password authentication failed").await;
@@ -142,16 +358,37 @@ pub(crate) async fn pg_session(
     state: Arc<CoordinatorState>,
     pool: ExecutorPool,
 ) {
-    // Send PG v3 startup completion banner.
+    // Send PG v3 startup completion banner, reflecting actual upstream server/session parameters.
+    let (server_ver, date_style, time_zone) = match login.passthrough.as_ref() {
+        Some(conn) => match conn
+            .client
+            .query_one(
+                "SELECT current_setting('server_version'), current_setting('DateStyle'), current_setting('TimeZone')",
+                &[],
+            )
+            .await
+        {
+            Ok(row) => (
+                row.get::<_, String>(0),
+                row.get::<_, String>(1),
+                Some(row.get::<_, String>(2)),
+            ),
+            Err(_) => ("18.7".to_string(), "ISO, MDY".to_string(), None),
+        },
+        None => ("18.7".to_string(), "ISO, MDY".to_string(), None),
+    };
     let mut banner = BytesMut::with_capacity(256);
     encode_auth_ok(&mut banner);
-    encode_parameter_status(&mut banner, "server_version", "18.7");
+    encode_parameter_status(&mut banner, "server_version", &server_ver);
     encode_parameter_status(&mut banner, "client_encoding", "UTF8");
-    encode_parameter_status(&mut banner, "DateStyle", "ISO, MDY");
+    encode_parameter_status(&mut banner, "DateStyle", &date_style);
+    if let Some(ref tz) = time_zone {
+        encode_parameter_status(&mut banner, "TimeZone", tz);
+    }
     encode_parameter_status(&mut banner, "integer_datetimes", "on");
     encode_parameter_status(&mut banner, "standard_conforming_strings", "on");
     encode_backend_key_data(&mut banner, std::process::id() as i32, 0x4b59_4252);
-    encode_ready_for_query(&mut banner, b'I');
+    encode_ready_for_query(&mut banner, login.tx_status());
 
     if stream.write_all(&banner).await.is_err() || stream.flush().await.is_err() {
         return;
@@ -185,7 +422,7 @@ pub(crate) async fn pg_session(
                                     Err(_) => {
                                         out_buf.clear();
                                         encode_error_response(&mut out_buf, "22021", "invalid UTF-8 in SQL query");
-                                        encode_ready_for_query(&mut out_buf, b'I');
+                                        encode_ready_for_query(&mut out_buf, login.tx_status());
                                         if writer.write_all(&out_buf).await.is_err() {
                                             break;
                                         }
@@ -198,35 +435,44 @@ pub(crate) async fn pg_session(
 
                                 if stripped.is_empty() {
                                     encode_empty_query_response(&mut out_buf);
-                                    encode_ready_for_query(&mut out_buf, b'I');
+                                    encode_ready_for_query(&mut out_buf, login.tx_status());
                                 } else if is_watch_query(stripped) {
                                     let watch_sql = normalize_watch_sql(stripped);
-                                    let key = QueryKey {
-                                        sql: watch_sql,
-                                        params: Vec::new(),
-                                        settings: Vec::new(),
-                                        as_role: Some(login.user.clone()),
-                                    };
-                                    match subscribe_canonical(key, sub_tx.clone(), &state, &pool).await {
-                                        Ok(snap) => {
-                                            active_subs.insert(snap.sub_id);
-                                            encode_row_description(&mut out_buf, &snap.cols);
-                                            for row in snap.rows.iter() {
-                                                encode_data_row(&mut out_buf, row);
+                                    match read_session_watch_context(&auth, &mut login).await {
+                                        Ok((as_role, settings)) => {
+                                            let key = QueryKey {
+                                                sql: watch_sql,
+                                                params: Vec::new(),
+                                                settings,
+                                                as_role: Some(as_role),
+                                            };
+                                            match subscribe_canonical(key, sub_tx.clone(), &state, &pool).await {
+                                                Ok(snap) => {
+                                                    active_subs.insert(snap.sub_id);
+                                                    encode_row_description(&mut out_buf, &snap.cols);
+                                                    for row in snap.rows.iter() {
+                                                        encode_data_row(&mut out_buf, row);
+                                                    }
+                                                    encode_command_complete(
+                                                        &mut out_buf,
+                                                        &format!("WATCH {}", snap.rows.len()),
+                                                    );
+                                                    encode_ready_for_query(&mut out_buf, login.tx_status());
+                                                }
+                                                Err(msg) => {
+                                                    encode_error_response(&mut out_buf, "XX000", &msg);
+                                                    encode_ready_for_query(&mut out_buf, login.tx_status());
+                                                }
                                             }
-                                            encode_command_complete(
-                                                &mut out_buf,
-                                                &format!("WATCH {}", snap.rows.len()),
-                                            );
-                                            encode_ready_for_query(&mut out_buf, b'I');
                                         }
-                                        Err(msg) => {
-                                            encode_error_response(&mut out_buf, "XX000", &msg);
-                                            encode_ready_for_query(&mut out_buf, b'I');
+                                        Err((code, msg)) => {
+                                            encode_error_response(&mut out_buf, &code, &msg);
+                                            encode_ready_for_query(&mut out_buf, login.tx_status());
                                         }
                                     }
                                 } else {
                                     // Passthrough standard SQL to Postgres.
+                                    login.note_custom_gucs_from_sql(sql);
                                     run_passthrough_simple_query(
                                         &auth,
                                         &mut login,
@@ -234,7 +480,7 @@ pub(crate) async fn pg_session(
                                         &mut out_buf,
                                     )
                                     .await;
-                                    encode_ready_for_query(&mut out_buf, b'I');
+                                    encode_ready_for_query(&mut out_buf, login.tx_status());
                                 }
 
                                 if writer.write_all(&out_buf).await.is_err()
@@ -250,7 +496,7 @@ pub(crate) async fn pg_session(
                                     "0A000",
                                     "extended query protocol not supported on kyber-proxy; use simple query or binary push",
                                 );
-                                encode_ready_for_query(&mut out_buf, b'I');
+                                encode_ready_for_query(&mut out_buf, login.tx_status());
                                 if writer.write_all(&out_buf).await.is_err()
                                     || writer.flush().await.is_err()
                                 {
@@ -260,7 +506,7 @@ pub(crate) async fn pg_session(
                             b'S' => {
                                 // Extended Sync
                                 out_buf.clear();
-                                encode_ready_for_query(&mut out_buf, b'I');
+                                encode_ready_for_query(&mut out_buf, login.tx_status());
                                 if writer.write_all(&out_buf).await.is_err()
                                     || writer.flush().await.is_err()
                                 {
@@ -278,7 +524,7 @@ pub(crate) async fn pg_session(
                                     "0A000",
                                     &format!("unsupported frontend message type '{}'", other as char),
                                 );
-                                encode_ready_for_query(&mut out_buf, b'I');
+                                encode_ready_for_query(&mut out_buf, login.tx_status());
                                 if writer.write_all(&out_buf).await.is_err()
                                     || writer.flush().await.is_err()
                                 {
@@ -333,14 +579,83 @@ fn is_watch_query(sql: &str) -> bool {
         && sql.as_bytes()[5].is_ascii_whitespace()
 }
 
-/// The client's own connection again, signed in as before.
-async fn connect_passthrough(auth: &Auth, login: &PgLogin) -> Result<Client, String> {
-    auth.sign_in(&login.user, login.password.as_deref())
+/// The client's own connection again, signed in as before with its startup parameters.
+async fn connect_passthrough(auth: &Auth, login: &PgLogin) -> Result<PgSessionConn, String> {
+    auth.sign_in_pg(&login.user, login.password.as_deref(), &login.startup_params)
         .await
         .map_err(|e| match e {
             SignInError::NeedsPassword => "passthrough connect failed: Postgres asks for a password".to_string(),
             SignInError::Refused { message, .. } => format!("passthrough connect failed: {message}"),
         })
+}
+
+/// Read the active role (`current_user`, honoring `SET ROLE`/`RESET ROLE`/`SET SESSION AUTHORIZATION`)
+/// and non-default session/client/user GUCs (`search_path`, `app.*`, `TimeZone`, `DateStyle`, etc.)
+/// from the client's passthrough Postgres session so `WATCH` runs with identical security and formatting.
+async fn read_session_watch_context(
+    auth: &Auth,
+    login: &mut PgLogin,
+) -> Result<(String, Vec<String>), (String, String)> {
+    let Some(ref conn) = login.passthrough else {
+        return Ok((login.user.clone(), Vec::new()));
+    };
+    if conn.client.is_closed() {
+        login.passthrough = None;
+        match connect_passthrough(auth, login).await {
+            Ok(c) => login.passthrough = Some(c),
+            Err(msg) => return Err(("08006".to_string(), msg)),
+        }
+    }
+    let mut custom_names: Vec<String> = login.custom_gucs.iter().cloned().collect();
+    custom_names.sort();
+    let first = login
+        .passthrough
+        .as_ref()
+        .unwrap()
+        .client
+        .query_one(SESSION_WATCH_CONTEXT_SQL, &[&custom_names])
+        .await;
+    let row = match first {
+        Ok(r) => r,
+        Err(_)
+            if login
+                .passthrough
+                .as_ref()
+                .map(|c| c.client.is_closed())
+                .unwrap_or(true) =>
+        {
+            login.passthrough = None;
+            match connect_passthrough(auth, login).await {
+                Ok(c) => {
+                    login.passthrough = Some(c);
+                    login
+                        .passthrough
+                        .as_ref()
+                        .unwrap()
+                        .client
+                        .query_one(SESSION_WATCH_CONTEXT_SQL, &[&custom_names])
+                        .await
+                        .map_err(|e| {
+                            if let Some(db) = e.as_db_error() {
+                                (db.code().code().to_string(), db.message().to_string())
+                            } else {
+                                ("XX000".to_string(), e.to_string())
+                            }
+                        })?
+                }
+                Err(msg) => return Err(("08006".to_string(), msg)),
+            }
+        }
+        Err(e) => {
+            if let Some(db) = e.as_db_error() {
+                return Err((db.code().code().to_string(), db.message().to_string()));
+            }
+            return Err(("XX000".to_string(), e.to_string()));
+        }
+    };
+    let current_user: String = row.get(0);
+    let settings: Vec<String> = row.get(1);
+    Ok((current_user, settings))
 }
 
 async fn run_passthrough_simple_query(
@@ -349,7 +664,12 @@ async fn run_passthrough_simple_query(
     sql: &str,
     out_buf: &mut BytesMut,
 ) {
-    if login.passthrough.as_ref().map(|c| c.is_closed()).unwrap_or(true) {
+    if login
+        .passthrough
+        .as_ref()
+        .map(|c| c.client.is_closed())
+        .unwrap_or(true)
+    {
         match connect_passthrough(auth, login).await {
             Ok(c) => login.passthrough = Some(c),
             Err(msg) => {
@@ -359,15 +679,60 @@ async fn run_passthrough_simple_query(
         }
     }
 
-    let first_try = login.passthrough.as_ref().unwrap().simple_query(sql).await;
+    let seq_before = login
+        .passthrough
+        .as_ref()
+        .unwrap()
+        .ready_seq
+        .load(Ordering::Acquire);
+    let first_try = login
+        .passthrough
+        .as_ref()
+        .unwrap()
+        .client
+        .simple_query(sql)
+        .await;
     let messages = match first_try {
-        Ok(msgs) => Ok(msgs),
-        Err(_) if login.passthrough.as_ref().map(|c| c.is_closed()).unwrap_or(true) => {
+        Ok(msgs) => {
+            login
+                .passthrough
+                .as_ref()
+                .unwrap()
+                .wait_ready_after(seq_before)
+                .await;
+            Ok(msgs)
+        }
+        Err(_)
+            if login
+                .passthrough
+                .as_ref()
+                .map(|c| c.client.is_closed())
+                .unwrap_or(true) =>
+        {
             login.passthrough = None;
             match connect_passthrough(auth, login).await {
                 Ok(c) => {
                     login.passthrough = Some(c);
-                    login.passthrough.as_ref().unwrap().simple_query(sql).await
+                    let seq2 = login
+                        .passthrough
+                        .as_ref()
+                        .unwrap()
+                        .ready_seq
+                        .load(Ordering::Acquire);
+                    let res = login
+                        .passthrough
+                        .as_ref()
+                        .unwrap()
+                        .client
+                        .simple_query(sql)
+                        .await;
+                    login
+                        .passthrough
+                        .as_ref()
+                        .unwrap()
+                        .wait_ready_after(seq2)
+                        .await;
+                    res
                 }
                 Err(msg) => {
                     encode_error_response(out_buf, "08006", &msg);
@@ -375,7 +740,15 @@ async fn run_passthrough_simple_query(
                 }
             }
         }
-        Err(e) => Err(e),
+        Err(e) => {
+            login
+                .passthrough
+                .as_ref()
+                .unwrap()
+                .wait_ready_after(seq_before)
+                .await;
+            Err(e)
+        }
     };
 
     match messages {
@@ -639,6 +1012,25 @@ mod tests {
             params.get("application_name").map(String::as_str),
             Some("psql")
         );
+    }
+
+    #[test]
+    fn extracts_custom_guc_names_from_startup_and_sql() {
+        let mut params = HashMap::new();
+        params.insert("app.tenant".to_string(), "a".to_string());
+        params.insert(
+            "options".to_string(),
+            "-c TimeZone=UTC -c org.region=us -c kyber.core_mode=ring".to_string(),
+        );
+        let startup_gucs = extract_custom_guc_names_from_startup(&params);
+        assert!(startup_gucs.contains("app.tenant"));
+        assert!(startup_gucs.contains("org.region"));
+        assert!(!startup_gucs.contains("kyber.core_mode"));
+
+        let sql_gucs = extract_custom_guc_names_from_sql(
+            "SET SESSION app.tenant = 'x'; SELECT set_config('auth.user_id', '42', false); SET LOCAL kyber.foo = '1'",
+        );
+        assert_eq!(sql_gucs, vec!["app.tenant".to_string(), "auth.user_id".to_string()]);
     }
 
     #[test]

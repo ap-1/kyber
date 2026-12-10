@@ -175,6 +175,23 @@ extern void kyber_session_run_begin(KyberSessionRun *run, Oid role);
 extern void kyber_session_run_end(KyberSessionRun *run);
 
 /*
+ * Settings a subscriber's array does not change in worker, watch_exec, or ivm_sql:
+ * kyber.* are server limits, role/session_authorization are governed by as_role,
+ * client_encoding changes text/binary forms across sessions, and transaction_timeout /
+ * exit_on_error terminate the shared backend process.
+ */
+static inline bool
+kyber_setting_skipped(const char *name)
+{
+	return pg_strncasecmp(name, "kyber.", 6) == 0 ||
+		pg_strcasecmp(name, "role") == 0 ||
+		pg_strcasecmp(name, "session_authorization") == 0 ||
+		pg_strcasecmp(name, "client_encoding") == 0 ||
+		pg_strcasecmp(name, "transaction_timeout") == 0 ||
+		pg_strcasecmp(name, "exit_on_error") == 0;
+}
+
+/*
  * After a run on the commit ring, once its watch locks are in place: the transactions its snapshot did not show (xip, and those from xmax up to `after`, the next full xid once the locks were) may have written before the locks were, so their commits would reach no lock. Each that has committed since goes to `committed`. Returns whether one is still in progress, whose commit must reach the query as a settle frame: KyberRingNoteSettleXid has been told of `after` before anything was looked at. Past 1024 started meanwhile, *rerun says to run again rather than look at each. xmax and after are full xids.
  */
 extern bool kyber_settle_unshown(const TransactionId *xip, int nxip, uint64 xmax, uint64 after, void (*committed) (TransactionId xid, void *arg), void *arg, bool *rerun);

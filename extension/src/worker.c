@@ -73,6 +73,7 @@
 #if PG_VERSION_NUM >= 150000
 #include "access/xlogrecovery.h"
 #endif
+#include "access/subtrans.h"
 #include "access/transam.h"
 #include "catalog/dependency.h"
 #include "catalog/pg_authid.h"
@@ -5729,6 +5730,15 @@ settle_hit(TransactionId xid, void *arg)
 	on_hit(h->q->id, xid, h->lsn, false);
 }
 
+static inline TransactionId
+settle_top_xid(TransactionId xid)
+{
+	if (TransactionIdIsNormal(xid) && TransactionIdIsValid(TransactionXmin) &&
+		TransactionIdFollowsOrEquals(xid, TransactionXmin))
+		return SubTransGetTopmostTransaction(xid);
+	return xid;
+}
+
 bool
 kyber_settle_unshown(const TransactionId *xip, int nxip, uint64 xmax, uint64 after, void (*committed) (TransactionId xid, void *arg), void *arg, bool *rerun)
 {
@@ -5746,7 +5756,7 @@ kyber_settle_unshown(const TransactionId *xip, int nxip, uint64 xmax, uint64 aft
 
 	for (xi = 0; xi < nxip; xi++)
 	{
-		TransactionId cx = xip[xi];
+		TransactionId cx = settle_top_xid(xip[xi]);
 
 		if (TransactionIdDidCommit(cx))
 			committed(cx, arg);
@@ -5767,12 +5777,14 @@ kyber_settle_unshown(const TransactionId *xip, int nxip, uint64 xmax, uint64 aft
 			for (fx = xmax; fx < after; fx++)
 			{
 				TransactionId cx = (TransactionId) fx;
+				TransactionId top;
 
 				if (!TransactionIdIsNormal(cx))
 					continue;
-				if (TransactionIdDidCommit(cx))
-					committed(cx, arg);
-				else if (TransactionIdIsInProgress(cx))
+				top = settle_top_xid(cx);
+				if (TransactionIdDidCommit(top))
+					committed(top, arg);
+				else if (TransactionIdIsInProgress(top))
 					in_progress = true;
 			}
 		}
@@ -5893,7 +5905,7 @@ static Size settings_read_len = 0;
 static bool
 setting_not_taken(const char *name)
 {
-	return setting_stays_the_workers(name) || pg_strncasecmp(name, "kyber.", 6) == 0 || pg_strcasecmp(name, "role") == 0 || pg_strcasecmp(name, "session_authorization") == 0;
+	return kyber_setting_skipped(name);
 }
 
 /* Reads pg_db_role_setting: true when what this database's logins take from it is not what the last read found. */

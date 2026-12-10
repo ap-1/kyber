@@ -267,7 +267,7 @@ new file mode 100644
 index 0000000000..09bcfb32f7
 --- /dev/null
 +++ b/src/backend/access/heap/kyber_ring.c
-@@ -0,0 +1,1006 @@
+@@ -0,0 +1,1105 @@
 +/*-------------------------------------------------------------------------
 + *
 + * kyber_ring.c
@@ -345,6 +345,13 @@ index 0000000000..09bcfb32f7
 +	char	   *new_data;
 +} StagedChange;
 +
++typedef struct StagedSubxactFlags
++{
++	SubTransactionId subxid;
++	bool		overflow;
++	bool		ddl;
++} StagedSubxactFlags;
++
 +static MemoryContext stage_cxt = NULL;
 +static StagedChange *staged = NULL;
 +static int	staged_len = 0;
@@ -352,6 +359,9 @@ index 0000000000..09bcfb32f7
 +static Size staged_bytes = 0;
 +static bool staged_overflow = false;
 +static bool staged_ddl = false;
++static StagedSubxactFlags *staged_subflags = NULL;
++static int	staged_subflags_len = 0;
++static int	staged_subflags_cap = 0;
 +static bool local_committing = false;
 +
 +/* Startup-process redo staging (standby, keyed by xid) */
@@ -522,6 +532,51 @@ index 0000000000..09bcfb32f7
 +}
 +
 +static void
++note_subxact_flag(SubTransactionId subxid, bool overflow, bool ddl)
++{
++	int			i;
++	MemoryContext oldcxt;
++
++	if (overflow)
++		staged_overflow = true;
++	if (ddl)
++		staged_ddl = true;
++
++	for (i = 0; i < staged_subflags_len; i++)
++	{
++		if (staged_subflags[i].subxid == subxid)
++		{
++			if (overflow)
++				staged_subflags[i].overflow = true;
++			if (ddl)
++				staged_subflags[i].ddl = true;
++			return;
++		}
++	}
++
++	if (stage_cxt == NULL)
++		stage_cxt = AllocSetContextCreate(TopMemoryContext,
++										  "KyberRingStage",
++										  ALLOCSET_DEFAULT_SIZES);
++	oldcxt = MemoryContextSwitchTo(stage_cxt);
++	if (staged_subflags_len >= staged_subflags_cap)
++	{
++		int			newcap = staged_subflags_cap == 0 ? 8 : staged_subflags_cap * 2;
++
++		if (staged_subflags == NULL)
++			staged_subflags = (StagedSubxactFlags *) palloc(sizeof(StagedSubxactFlags) * newcap);
++		else
++			staged_subflags = (StagedSubxactFlags *) repalloc(staged_subflags, sizeof(StagedSubxactFlags) * newcap);
++		staged_subflags_cap = newcap;
++	}
++	staged_subflags[staged_subflags_len].subxid = subxid;
++	staged_subflags[staged_subflags_len].overflow = overflow;
++	staged_subflags[staged_subflags_len].ddl = ddl;
++	staged_subflags_len++;
++	MemoryContextSwitchTo(oldcxt);
++}
++
++static void
 +stage_append(Oid relid, RelFileNumber relnumber, Oid spcoid, uint8 op,
 +			 const void *old_hdr, uint32 old_len,
 +			 const void *new_hdr, uint32 new_len)
@@ -549,7 +604,7 @@ index 0000000000..09bcfb32f7
 +		old_len = 0;
 +		new_hdr = NULL;
 +		new_len = 0;
-+		staged_overflow = true;
++		note_subxact_flag(GetCurrentSubTransactionId(), true, false);
 +	}
 +
 +	/* Deduplicate repeated COARSE markers for the same relation in the same subxact */
@@ -652,7 +707,7 @@ index 0000000000..09bcfb32f7
 +{
 +	if (KyberRing != NULL &&
 +		pg_atomic_read_u64(&KyberRing->enabled_dbs) > 0)
-+		staged_ddl = true;
++		note_subxact_flag(GetCurrentSubTransactionId(), false, true);
 +}
 +
 +/* -------------------------------------------------------------------------
@@ -789,6 +844,9 @@ index 0000000000..09bcfb32f7
 +	staged_bytes = 0;
 +	staged_overflow = false;
 +	staged_ddl = false;
++	staged_subflags = NULL;
++	staged_subflags_len = 0;
++	staged_subflags_cap = 0;
 +	if (stage_cxt != NULL)
 +		MemoryContextReset(stage_cxt);
 +}
@@ -902,7 +960,7 @@ index 0000000000..09bcfb32f7
 +AtAbort_KyberRing(void)
 +{
 +	KyberWatchAtAbort();
-+	if (staged_len > 0 || staged_ddl)
++	if (staged_len > 0 || staged_ddl || staged_overflow || staged_subflags_len > 0)
 +		reset_staged();
 +	if (local_committing && KyberRing != NULL)
 +	{
@@ -915,12 +973,32 @@ index 0000000000..09bcfb32f7
 +AtSubCommit_KyberRing(SubTransactionId subxid, SubTransactionId parent)
 +{
 +	int			i;
++	int			child_idx = -1;
++	int			parent_idx = -1;
 +
 +	KyberWatchAtSubCommit(subxid, parent);
 +	for (i = 0; i < staged_len; i++)
 +	{
 +		if (staged[i].subxid == subxid)
 +			staged[i].subxid = parent;
++	}
++	for (i = 0; i < staged_subflags_len; i++)
++	{
++		if (staged_subflags[i].subxid == subxid)
++			child_idx = i;
++		else if (staged_subflags[i].subxid == parent)
++			parent_idx = i;
++	}
++	if (child_idx >= 0)
++	{
++		if (parent_idx >= 0)
++		{
++			staged_subflags[parent_idx].overflow |= staged_subflags[child_idx].overflow;
++			staged_subflags[parent_idx].ddl |= staged_subflags[child_idx].ddl;
++			staged_subflags[child_idx] = staged_subflags[--staged_subflags_len];
++		}
++		else
++			staged_subflags[child_idx].subxid = parent;
 +	}
 +}
 +
@@ -929,14 +1007,35 @@ index 0000000000..09bcfb32f7
 +{
 +	int			w = 0;
 +	int			i;
++	Size		new_bytes = 0;
++	bool		new_overflow = false;
++	bool		new_ddl = false;
 +
 +	KyberWatchAtSubAbort(subxid);
 +	for (i = 0; i < staged_len; i++)
 +	{
 +		if (staged[i].subxid != subxid)
++		{
++			new_bytes += (Size) staged[i].old_len + (Size) staged[i].new_len;
 +			staged[w++] = staged[i];
++		}
 +	}
 +	staged_len = w;
++	staged_bytes = new_bytes;
++
++	w = 0;
++	for (i = 0; i < staged_subflags_len; i++)
++	{
++		if (staged_subflags[i].subxid != subxid)
++		{
++			new_overflow |= staged_subflags[i].overflow;
++			new_ddl |= staged_subflags[i].ddl;
++			staged_subflags[w++] = staged_subflags[i];
++		}
++	}
++	staged_subflags_len = w;
++	staged_overflow = new_overflow;
++	staged_ddl = new_ddl;
 +}
 +
 +/* -------------------------------------------------------------------------
@@ -1405,7 +1504,7 @@ index 56f4320abf..94622e905c 100644
  	 * transaction is fully done from the viewpoint of other backends.
  	 */
  	AtCommit_Notify();
-+	AtCommit_KyberRing(latestXid, XactLastRecEnd);
++	AtCommit_KyberRing(is_parallel_worker ? InvalidTransactionId : GetTopTransactionIdIfAny(), XactLastRecEnd);
  
  	/*
  	 * Everything after this should be purely internal-to-this-backend
@@ -2952,11 +3051,14 @@ index 30048e153e..362a04e18e 100644
  #include "access/xact.h"
  #include "access/xloginsert.h"
  #include "catalog/catalog.h"
-@@ -1211,6 +1212,8 @@ AtEOXact_Inval(bool isCommit)
+@@ -1211,6 +1212,11 @@ AtEOXact_Inval(bool isCommit)
  
  	if (isCommit)
  	{
-+		KyberRingNoteDDL();
++		if (transInvalInfo->ii.RelcacheInitFileInval ||
++			NumMessagesInGroup(&transInvalInfo->PriorCmdInvalidMsgs) > 0 ||
++			NumMessagesInGroup(&transInvalInfo->ii.CurrentCmdInvalidMsgs) > 0)
++			KyberRingNoteDDL();
 +
  		/*
  		 * Relcache init file invalidation requires processing both before and

@@ -156,6 +156,7 @@ typedef struct IvmBagEntry
 	IvmBinKey	key;			/* serialized binary/text value key in view->cxt */
 	Datum		val;			/* Datum copy in view->cxt (used by MIN/MAX) */
 	int64		count;
+	bool		rep_mixed;		/* true if equal values with distinct text reps (e.g. 1.0/1.00, -0.0/0.0) share this entry */
 } IvmBagEntry;
 
 /* Per-group state for one aggregate slot. */
@@ -182,6 +183,7 @@ typedef struct IvmSqlGroup
 {
 	IvmBinKey	key;			/* serialized binary key in view->cxt */
 	int64		count;			/* total matching rows in group */
+	bool		rep_mixed;		/* true if members with distinct numeric scale or float +/-0.0 joined this group */
 	Datum	   *group_vals;		/* [ngroups] Datum copies in view->cxt */
 	bool	   *group_nulls;	/* [ngroups] */
 	IvmAggState *aggs;			/* [naggs] */
@@ -405,12 +407,7 @@ static int	ivm_ntracked_custom = 0;
 static bool
 ivm_setting_skipped(const char *name)
 {
-	return pg_strncasecmp(name, "kyber.", 6) == 0 ||
-		pg_strcasecmp(name, "role") == 0 ||
-		pg_strcasecmp(name, "session_authorization") == 0 ||
-		pg_strcasecmp(name, "client_encoding") == 0 ||
-		pg_strcasecmp(name, "transaction_timeout") == 0 ||
-		pg_strcasecmp(name, "exit_on_error") == 0;
+	return kyber_setting_skipped(name);
 }
 
 static bool
@@ -607,6 +604,34 @@ ivm_append_key_datum(StringInfo buf, Datum val, bool isnull, Oid typid, FmgrInfo
 		if (free_norm)
 			pfree(DatumGetPointer(norm));
 	}
+}
+
+/*
+ * Whether two equal Datums of typid can have different text output forms
+ * (numeric scale 1.0 vs 1.00, or float4/float8 -0.0 vs 0.0).
+ */
+static bool
+ivm_datum_rep_differs(Datum a, Datum b, Oid typid)
+{
+	Oid			base = getBaseType(typid);
+
+	if (base == FLOAT4OID)
+	{
+		float4		fa = DatumGetFloat4(a);
+		float4		fb = DatumGetFloat4(b);
+
+		return memcmp(&fa, &fb, sizeof(float4)) != 0;
+	}
+	if (base == FLOAT8OID)
+	{
+		double		da = DatumGetFloat8(a);
+		double		db = DatumGetFloat8(b);
+
+		return memcmp(&da, &db, sizeof(double)) != 0;
+	}
+	if (base == NUMERICOID)
+		return !datumIsEqual(a, b, false, -1);
+	return false;
 }
 
 /* Check whether a TupleDesc matches parent's live column layout (attnums, names, types, typmods, collations). */
@@ -810,9 +835,45 @@ ivm_agg_update_val(IvmSqlView *v, IvmAggState *as, IvmSqlAggMeta *am, Datum val,
 			{
 				double		fv = (am->arg_type == FLOAT4OID) ? (double) DatumGetFloat4(val) : DatumGetFloat8(val);
 
-				if (weight < 0 && (isnan(fv) || isinf(fv) || isnan(as->sum_f64) || isinf(as->sum_f64)))
+				/*
+				 * Floating-point subtraction is non-invertible (catastrophic cancellation
+				 * such as (1e16 + 1.0) - 1e16 == 0, NaN/Inf, -0.0, and overflow ordering).
+				 * Force a clean overrun on delete so fresh SQL / re-hydration recomputes.
+				 */
+				if (weight < 0)
 					return false;
-				as->sum_f64 += (double) weight * fv;
+
+				if (am->kind == IVM_SAGG_SUM && am->arg_type == FLOAT4OID)
+				{
+					float4		f4 = DatumGetFloat4(val);
+
+					if (as->nonnull_count == 1)
+						as->sum_f64 = (double) f4;
+					else
+					{
+						float4		cur = (float4) as->sum_f64;
+						float4		next = cur + f4;
+
+						if (unlikely(isinf(next)) && !isinf(cur) && !isinf(f4))
+							ereport(ERROR, (errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
+											errmsg("value out of range: overflow")));
+						as->sum_f64 = (double) next;
+					}
+				}
+				else
+				{
+					if (as->nonnull_count == 1)
+						as->sum_f64 = fv;
+					else
+					{
+						double		next = as->sum_f64 + fv;
+
+						if (unlikely(isinf(next)) && !isinf(as->sum_f64) && !isinf(fv))
+							ereport(ERROR, (errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
+											errmsg("value out of range: overflow")));
+						as->sum_f64 = next;
+					}
+				}
 			}
 			return true;
 
@@ -937,7 +998,30 @@ ivm_agg_update_val(IvmSqlView *v, IvmAggState *as, IvmSqlAggMeta *am, Datum val,
 							be->key.len = lk.len;
 							be->val = is_minmax ? ivm_copy_datum(val, am->arg_byval, am->arg_len) : (Datum) 0;
 							be->count = 0;
+							be->rep_mixed = false;
 							MemoryContextSwitchTo(oldc);
+						}
+					}
+					else if (is_minmax)
+					{
+						if (weight < 0 && be->rep_mixed)
+						{
+							pfree(kbuf.data);
+							return false;
+						}
+						if (weight > 0)
+						{
+							if (be->count == 0)
+							{
+								MemoryContext oldc = MemoryContextSwitchTo(v->cxt);
+
+								ivm_free_datum(be->val, am->arg_byval);
+								be->val = ivm_copy_datum(val, am->arg_byval, am->arg_len);
+								be->rep_mixed = false;
+								MemoryContextSwitchTo(oldc);
+							}
+							else if (ivm_datum_rep_differs(val, be->val, am->arg_type))
+								be->rep_mixed = true;
 						}
 					}
 					{
@@ -1661,6 +1745,7 @@ ivm_sql_apply_agg_values(IvmSqlView *v,
 			g->key.data = kcopy;
 			g->key.len = lk.len;
 			g->count = 0;
+			g->rep_mixed = false;
 			g->group_vals = v->ngroups > 0 ? palloc0(sizeof(Datum) * v->ngroups) : NULL;
 			g->group_nulls = v->ngroups > 0 ? palloc0(sizeof(bool) * v->ngroups) : NULL;
 			for (i = 0; i < v->ngroups; i++)
@@ -1671,6 +1756,44 @@ ivm_sql_apply_agg_values(IvmSqlView *v,
 			g->aggs = v->naggs > 0 ? palloc0(sizeof(IvmAggState) * v->naggs) : NULL;
 			MemoryContextSwitchTo(oldc);
 			v->live_entries++;
+		}
+	}
+	else if (v->ngroups > 0)
+	{
+		if (weight < 0 && g->rep_mixed)
+		{
+			/* Deleting from a group with mixed numeric scale or +/-0.0: overrun so re-hydration picks a live representative. */
+			pfree(kbuf.data);
+			return false;
+		}
+		if (weight > 0)
+		{
+			if (g->count == 0)
+			{
+				MemoryContext oldc = MemoryContextSwitchTo(v->cxt);
+
+				for (i = 0; i < v->ngroups; i++)
+				{
+					if (!g->group_nulls[i])
+						ivm_free_datum(g->group_vals[i], v->group_byvals[i]);
+					g->group_nulls[i] = gnulls[i];
+					g->group_vals[i] = gnulls[i] ? (Datum) 0 : ivm_copy_datum(gvals[i], v->group_byvals[i], v->group_lens[i]);
+				}
+				g->rep_mixed = false;
+				MemoryContextSwitchTo(oldc);
+			}
+			else if (!g->rep_mixed)
+			{
+				for (i = 0; i < v->ngroups; i++)
+				{
+					if (!gnulls[i] && !g->group_nulls[i] &&
+						ivm_datum_rep_differs(gvals[i], g->group_vals[i], v->group_types[i]))
+					{
+						g->rep_mixed = true;
+						break;
+					}
+				}
+			}
 		}
 	}
 
@@ -4025,6 +4148,8 @@ kyber_ivm_sql_register(PG_FUNCTION_ARGS)
 				if (!run_join_query(v, hq, NULL, snap, 0, false, NULL))
 					cap_exceeded = true;
 			}
+			if (!cap_exceeded && !ivm_sql_finalize_batch(v))
+				cap_exceeded = true;
 
 			if (!cap_exceeded)
 			{
