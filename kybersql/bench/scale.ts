@@ -51,6 +51,7 @@ console.log(
     latencyMs: { p50: pct(0.5), p90: pct(0.9), p99: pct(0.99), max: pct(1) },
     workerCpuSecondsPerWrite: Math.round(((cpu(worker) - cpu0) / writes) * 10000) / 10000,
     rerunsPerWrite: Math.round(((state.reruns - reruns0) / writes) * 100) / 100,
+    passGapMs: state.pass_gap_ms,
     wallSeconds: Math.round(writeMs / 100) / 10,
     repairs: lives.reduce((sum, l) => sum + ((l as { repairCount?: number }).repairCount ?? 0), 0),
   }),

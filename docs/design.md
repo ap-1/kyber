@@ -101,7 +101,7 @@ The timeout is Postgres's own, armed around each rerun after the subscriber's se
 
 So from about a thousand writes a second, 5 ms takes a third to nearly half off the worker's CPU and adds about the gap to the median.
 
-At -1, the default, the worker chooses. It waits 5 ms while its passes take a fifth of its core or more, over about the last second, and none once they take less than 8%. Below a fifth of a core, a gap would delay every commit to save CPU that costs little. The worker's share of its core reads the machine's speed and its queries' cost in one number, where a rate of commits reads neither. A gap halves that share, so the two lines sit more than a factor of two apart, and the gap doesn't change from pass to pass. Measured on Postgres 18.7 on the same machine at a load of 5 to 15, with [`kybersql/bench/pass-gap.ts`](../kybersql/bench/pass-gap.ts):
+At -1, the default, the worker chooses. It waits 5 ms while its passes take a fifth of its core or more, over about the last second, and some of them take in two commits or more, and none once they take less than 8% or each takes in one. Below a fifth of a core, a gap would delay every commit to save CPU that costs little. The worker's share of its core reads the machine's speed and its queries' cost in one number, where a rate of commits reads neither. A gap halves that share, so the two lines sit more than a factor of two apart, and the gap doesn't change from pass to pass. Measured on Postgres 18.7 on the same machine at a load of 5 to 15, with [`kybersql/bench/pass-gap.ts`](../kybersql/bench/pass-gap.ts):
 
 | Writes a second | Gap | Worker CPU per write | Worker's share of its core | Commit to reflected, p50 / p99 |
 | --- | --- | --- | --- | --- |
@@ -114,6 +114,14 @@ At -1, the default, the worker chooses. It waits 5 ms while its passes take a fi
 | 7,000 | -1: 5 ms | 17 µs | 12% | 3.9 / 6.4 ms |
 
 A p99 of 38 to 43 ms came up in two windows, once with the gap and once without, each while the machine's load rose: a tail from the machine, which the gap neither causes nor cures. At 5,000 writes a second this machine sits at the line, and the worker took the gap for most of the window.
+
+A gap saves CPU only by gathering the commits that arrive while it waits. A writer that waits for each commit to be reflected before it commits again sends the worker one commit a pass, gap or no gap, so a gap would delay each of its commits by up to 5 ms and gather nothing, however busy it keeps the worker. So the worker counts the share of its passes that took in two commits or more, over about the last fifty that took in any, and waits only while that is 5% or more. Writers that don't wait for each other reach it as commits arrive while a pass runs, about one pass in six at 5,000 writes a second, and a gap then gathers into nearly every pass. A writer that waits for each commit stays at none. Measured on Postgres 18.7 on the same machine at a load of 18 to 23 with [`kybersql/bench/scale.ts`](../kybersql/bench/scale.ts), one writer waiting for each update's result, 10,000 live queries, three runs each:
+
+| `kyber.pass_gap_ms` | Gap in force | Commit to reflected, p50 / p90 / p99 |
+| --- | --- | --- |
+| -1, before this rule | 5 ms | 0.8–1.0 / 7.0 / 7.3–7.7 ms |
+| -1 | none | 0.4 / 0.5–0.6 / 1.2–1.9 ms |
+| 0 | none | 0.4–0.5 / 0.6–0.9 / 1.6–5.4 ms |
 
 **A migration.** While an `ALTER TABLE` waits for its lock, every new query on the table queues behind it. Measured on Postgres 18 with the migration behind a long transaction: a rerun queued there does not delay the migration, which ran about 1 ms after the transaction ended at every lock timeout, 0 included, since it is first in the queue. What a queued rerun stops is the worker: with no lock timeout, a live query on another table got no edit for as long as the migration waited; at 50 ms its median stayed at 0.6 ms. The first rerun to meet the timeout makes the next 5 seconds' reruns look first (each kept plan's tables, by a conditional lock, which fails while a migration is queued), so 2,000 queries on the blocked table cost no wait each. 1 to 1,000 ms all keep the other table's median under a millisecond and bound its worst wait by about the value; 50 ms lets an ordinary brief lock pass without a retry. A probe on the delta path meets the same lock and is put off the same way ([The delta path](#the-delta-path)).
 
@@ -464,13 +472,13 @@ A value taken for a non-match would be a missed update, so the index takes a typ
 
 A term dropped from the hash only makes a bucket larger, so a range with one equality on such a type and one on an indexed type is placed by the second. `= ANY` is not an equality here. Text terms are in the server's encoding: the worker sets `client_encoding` to it, and the observer writes values in it whatever a function's `SET` clause says.
 
-Measured on Postgres 18 (`kybersql/bench/scale.ts`), N live queries on the rows of one owner each, 300 single-row updates:
+Measured on Postgres 18.7 on the M1 Max at a load of 9 to 11 (`kybersql/bench/scale.ts`), N live queries on the rows of one owner each, 300 single-row updates, each waiting for its query to reflect it before the next, three runs each:
 
 | Live queries | Worker CPU per write | Commit to reflected, median (p99) | Subscribing them all |
 | --- | --- | --- | --- |
-| 100 | 0.2 ms | 0.5 ms (2.7 ms) | 0.2 s |
-| 1,000 | 0.2 ms | 0.5 ms (1.3 ms) | 0.1 s |
-| 10,000 | 0.8 ms | 0.8 ms (1.3 ms) | 1.0 s |
+| 100 | about 0.1 ms | 0.4 ms (0.8–1.5 ms) | under 0.1 s |
+| 1,000 | about 0.1 ms | 0.4 ms (1.2–1.3 ms) | 0.2–0.3 s |
+| 10,000 | about 0.1 ms | 0.3 ms (1.3–1.7 ms) | 2.2–2.3 s |
 
 Worker CPU per write that reaches none of 10,000 live queries, on Postgres 18, a build before these keys and one with them alternating, 4 rounds of 10 s at 100 writes a second, load 38 to 117 (`kyber.server()`'s `checks` counts the read sets checked, which is exact where CPU is noisy):
 

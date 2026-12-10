@@ -731,6 +731,39 @@ describe("one rerun per shared query", { skip }, () => {
     await sql.query("delete from messages where id >= 10600 and id < 10620");
   });
 
+  test("by default a gap waits only where it gathers: a writer that waits for each result gets none, however busy it keeps the worker, and writers that do not wait get one", { timeout: 60_000 }, async () => {
+    const restart = async () => {
+      await admin.query("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_shared' and backend_type = 'kyber worker'");
+      for (let i = 0; i < 100 && (await admin.query("select 1 from pg_replication_slots where database = 'kyber_test_shared' and active")).length > 0; i++) await sleep(50);
+    };
+    // Each write reruns a count of 20,000 rows, a few milliseconds of the worker's time that nothing puts off, so that it spends more than a fifth of its core.
+    await sql.query("create table busy (id int primary key, n int not null) with (autovacuum_enabled = false)");
+    await sql.query("insert into busy select g, 0 from generate_series(1, 20000) g");
+    await admin.query("alter database kyber_test_shared set kyber.rerun_max_share = 100");
+    await restart();
+    const writers = new Postgres(db, { max: 4 });
+    try {
+      const text = "select count(*)::int4 as rows, sum(n)::int4 as total from busy";
+      const live = await sql.watch<{ rows: number; total: number }>(text, []);
+      await live.sync();
+      const write = async (id: number) => ((await writers.query<{ x: string }>("update busy set n = n + 1 where id = $1 returning pg_current_xact_id()::text as x", [id])) as [{ x: string }])[0].x;
+      for (const until = Date.now() + 2500; Date.now() < until; ) await live.awaitTxId(await write(1));
+      assert.equal((await server()).pass_gap_ms, 0, "one writer that waits for each commit's result");
+      await Promise.all([2, 3, 4, 5].map(async (id) => {
+        for (const until = Date.now() + 2500; Date.now() < until; ) await write(id);
+      }));
+      await live.sync();
+      assert.equal((await server()).pass_gap_ms, 5, "four writers that do not wait");
+      assert.deepEqual(live.data, await sql.query(text));
+      await live.close();
+    } finally {
+      await writers.end();
+      await sql.query("drop table busy");
+      await admin.query("alter database kyber_test_shared reset kyber.rerun_max_share");
+      await restart();
+    }
+  });
+
   test("after the worker restarts, a live query is made again, and sync waits for its new result", async () => {
     const live = await sql.watch<{ id: number }>("select id from messages where room = 1 order by id", [], { key: (r) => r.id });
     await live.sync();

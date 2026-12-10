@@ -7294,12 +7294,16 @@ static uint64 commits_seen = 0;
 static TimestampTz commits_at = 0;
 
 /*
- * At -1, kyber.pass_gap_ms's default, the worker chooses: AUTO_GAP_MS while its passes take a fifth of its core or more, and none once they take less than AUTO_GAP_OFF. A gap halves the worker's CPU a write and adds about the gap to each commit's delay (docs/design.md, the pass gap), so it is worth taking only once that CPU is worth saving: below a fifth of a core a gap would only delay commits. The worker's share of its core reads the machine's speed and its queries' cost in one number, where a rate of commits reads neither. A gap halves that share, so one on stays on until the share is under AUTO_GAP_OFF, below half of AUTO_GAP_ON, and the gap does not change from pass to pass.
+ * At -1, kyber.pass_gap_ms's default, the worker chooses: AUTO_GAP_MS while its passes take a fifth of its core or more and some of them take in more than one commit, and none once they take less than AUTO_GAP_OFF or each takes in one. A gap halves the worker's CPU a write and adds about the gap to each commit's delay (docs/design.md, the pass gap), so it is worth taking only once that CPU is worth saving: below a fifth of a core a gap would only delay commits. The worker's share of its core reads the machine's speed and its queries' cost in one number, where a rate of commits reads neither. A gap halves that share, so one on stays on until the share is under AUTO_GAP_OFF, below half of AUTO_GAP_ON, and the gap does not change from pass to pass.
+ *
+ * A gap saves CPU only by gathering commits that arrive while it waits. A writer that waits for each commit to be reflected before it commits again keeps the worker as busy as one that does not, yet sends it one commit a pass, gap or no gap: there a gap gathers nothing and delays every commit. So the worker also follows the share of its passes that decoded commits that took in two or more (gathering), and waits only while that is AUTO_GAP_GATHERS or more. Without a gap, writers that do not wait for each other bring it there, as commits arrive while a pass runs: about one pass in six at 5,000 commits a second, though most passes still take in one. A gap's own gathering then keeps it near all of them. A writer that waits for each commit keeps it at none.
  */
 #define AUTO_GAP_MS 5
 #define AUTO_GAP_ON 0.20
 #define AUTO_GAP_OFF 0.08
+#define AUTO_GAP_GATHERS 0.05
 static bool auto_gap_on = false;
+static double gathering = 0;	/* the share of the passes that decoded commits that took in two or more, over about the last fifty */
 static double cpu_share = 0;	/* the worker's share of its core, over about the last second */
 static double cpu_seen_us = 0;
 static TimestampTz cpu_at = 0;
@@ -7323,6 +7327,8 @@ pass_gap(TimestampTz pass_started)
 	TimestampTz until;
 
 	recent_commits = recent_commits * (commits_at == 0 ? 0 : exp(-(double) (now - commits_at) / window_us)) + (double) (commits - commits_seen);
+	if (commits > commits_seen)
+		gathering = gathering * 0.98 + (commits - commits_seen >= 2 ? 0.02 : 0);
 	commits_seen = commits;
 	commits_at = now;
 	if (kyber_pass_gap_ms < 0)
@@ -7338,7 +7344,7 @@ pass_gap(TimestampTz pass_started)
 		}
 		cpu_seen_us = cpu;
 		cpu_at = now;
-		auto_gap_on = cpu_share >= (auto_gap_on ? AUTO_GAP_OFF : AUTO_GAP_ON);
+		auto_gap_on = cpu_share >= (auto_gap_on ? AUTO_GAP_OFF : AUTO_GAP_ON) && gathering >= AUTO_GAP_GATHERS;
 	}
 	gap_ms = gap_in_force();
 	/* Commits to a gap: the recent count is about a window's worth, ten gaps. */
