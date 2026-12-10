@@ -55,6 +55,29 @@
 
 #include "kyber.h"
 
+/* A joined table whose changes are also probed instead of rerunning the statement whole. */
+typedef struct DeltaSecondary
+{
+	int			rtindex;		/* in q->rtable */
+	Oid			relid;
+	int			nrels;			/* relid, or each partition of a partitioned table */
+	Oid		   *rels;
+	Oid			keyindex;
+	TupleDesc	desc;
+	int			nkeys;
+	AttrNumber	keyatts[INDEX_MAX_KEYS];
+	int			keycols[INDEX_MAX_KEYS];	/* column index in slot (visible or extra) */
+	Oid			keytypes[INDEX_MAX_KEYS];
+	FmgrInfo	keysend[INDEX_MAX_KEYS];
+	bool		keysend_ready;
+	bool		keysend_pure;
+	MemoryContext stmt_cxt;
+	PlannedStmt *stmt;			/* secondary probe: sec.pk = $param -> driving PK cols */
+	int			stmt_generation;
+	int			stmt_params;
+	bool		unprobeable;
+} DeltaSecondary;
+
 struct DeltaPlan
 {
 	MemoryContext cxt;
@@ -65,35 +88,52 @@ struct DeltaPlan
 	int			generation;		/* the plan source's generation then */
 	Query	   *source;		/* a copy of the rewritten query */
 	Query	   *query;			/* the query classified and probed: the source with each SQL function in its FROM that Postgres inlines inlined (inline_calls) */
-	int			outer;			/* the subquery in FROM (a view) the driving table is in, in the query's range table; 0 for none */
-	int			rtindex;		/* the driving table's, in its query's range table: the subquery's, where there is one */
+	int			outer;			/* the subquery/CTE RTE in FROM the driving table is in, in q's range table; 0 for none */
+	int			outer_cte;		/* 1-based index into q->cteList when outer is RTE_CTE; 0 otherwise */
+	int			rtindex;		/* the driving table's, in its query's range table: the subquery's/CTE's, where there is one */
 	Oid			relid;
 	int			ndriving;		/* the relations whose changes are its changes: the table, or each partition of a partitioned table */
 	Oid		   *driving;
 	Oid			keyindex;		/* its replica identity's index */
 	TupleDesc	desc;			/* the table's, when classified */
-	int			ncols;
+	int			visible_ncols;	/* non-junk user columns returned to clients */
+	int			ncols;			/* visible_ncols + list_length(extra_targets) */
+	List	   *extra_targets;	/* hidden trailing Expr* (missing PK, resjunk ORDER BY, secondary PKs) */
 	Oid		   *target_type;
 	int16	   *target_len;
 	bool	   *target_byval;
 	int			nkeys;			/* the replica identity's columns: */
 	AttrNumber	keyatts[INDEX_MAX_KEYS];	/* in the table, in the order of their numbers, as the observer writes keys */
-	int			keycols[INDEX_MAX_KEYS];	/* in the result */
+	int			keycols[INDEX_MAX_KEYS];	/* in the result (visible or extra) */
 	Oid			keytypes[INDEX_MAX_KEYS];
 	FmgrInfo	keysend[INDEX_MAX_KEYS];	/* their send functions, once found */
 	bool		keysend_ready;
+	bool		keysend_pure;
+	FmgrInfo	keyrecv[INDEX_MAX_KEYS];	/* their recv functions, for decoding held keys on secondary probes */
+	Oid			keyioparam[INDEX_MAX_KEYS];
+	bool		keyrecv_ready;
 	int			nsort;
-	int		   *sortcol;		/* each ORDER BY item's result column */
+	int		   *sortcol;		/* each ORDER BY item's result column (visible or extra) */
 	Oid		   *sortop;
 	Oid		   *sortcoll;
 	bool	   *nullsfirst;
 	SortSupport order;			/* its comparators, made once, for a run's rows */
 	Expr	   *limit;			/* its LIMIT, planned: a constant or one of its parameters; NULL for none */
+	/* Secondary joined tables probed on change */
+	int			nsec;
+	DeltaSecondary sec[KYBER_DELTA_MAX_SEC];
+	/* TOAST relation OIDs of driving/secondary tables (and partitions), ignored in Gear 2 ring delta checks. */
+	int			ntoasts;
+	Oid		   *toasts;
 	/* The probe, once planned, in a memory of its own, and the generic plan it was planned beside */
 	MemoryContext stmt_cxt;
 	PlannedStmt *stmt;
 	int			stmt_generation;
 	int			stmt_params;
+	/* Full seeding statement with extra_targets appended (only when extra_targets != NIL) */
+	MemoryContext seed_cxt;
+	PlannedStmt *seed_stmt;
+	int			seed_generation;
 	bool		unprobeable;	/* its probe's plan cannot serve several keys on one executor: its queries run */
 	int			probation;		/* how many more of its changes are run as well as worked out (kyber.delta_probation) */
 	bool		capture;		/* its probes read through executors of their own, which only a capture sees */
@@ -203,6 +243,10 @@ kyber_change_bytes(void)
 /* ---------------------------------------------------------------------------------------------
  * Classification
  */
+
+/* Forward declarations for eager keysend setup in classify(). */
+static void ready_keysend(DeltaPlan *p);
+static void ready_sec_keysend(DeltaPlan *p, DeltaSecondary *sec);
 
 /* The index whose columns are the replica identity's: the identity index, or for FULL the primary key. */
 static Oid
@@ -508,9 +552,166 @@ driving_relations(Relation rel, int nkeys, const AttrNumber *keyatts)
 	return out;
 }
 
-/* Whether this table can drive: each result row comes from one row of it, whose key the result shows. `dq` is the query it is in: the statement's, or with `outer`, the subquery in FROM that is that entry of the statement's range table. */
+/* Adds an expression to p->extra_targets (deduplicating equal expressions) and returns its 0-based column index in the slot. */
+static int
+add_extra_target(DeltaPlan *p, Expr *expr)
+{
+	ListCell   *lc;
+	int			idx = 0;
+
+	foreach(lc, p->extra_targets)
+	{
+		if (equal(lfirst(lc), expr))
+			return p->visible_ncols + idx;
+		idx++;
+	}
+	p->extra_targets = lappend(p->extra_targets, copyObject(expr));
+	return p->visible_ncols + idx;
+}
+
+/* Finds the 1-based target column of subquery/CTE `dq` that directly exposes `rtindex.att`, or 0. */
+static AttrNumber
+subquery_col_of(Query *dq, int rtindex, AttrNumber att)
+{
+	ListCell   *lc;
+
+	foreach(lc, dq->targetList)
+	{
+		TargetEntry *tle = lfirst_node(TargetEntry, lc);
+
+		if (tle->resjunk)
+			continue;
+		if (through(dq, rtindex, tle->resno) == att)
+			return tle->resno;
+	}
+	return 0;
+}
+
+/* Counts RTE_CTE references to `ctename` in `q` at any nesting depth (subqueries, other CTEs, and policies included). */
+typedef struct CountCte
+{
+	const char *name;
+	int			level;
+	int			n;
+} CountCte;
+
 static bool
-classify_driving(DeltaPlan *p, Query *q, int outer, Query *dq, int rtindex)
+count_cte_walker(Node *node, void *context)
+{
+	CountCte   *c = context;
+
+	if (node == NULL)
+		return false;
+	if (IsA(node, RangeTblEntry))
+	{
+		RangeTblEntry *rte = (RangeTblEntry *) node;
+
+		if (rte->rtekind == RTE_CTE && (int) rte->ctelevelsup == c->level && rte->ctename && strcmp(rte->ctename, c->name) == 0)
+			c->n++;
+		return false;
+	}
+	if (IsA(node, Query))
+	{
+		c->level++;
+		(void) query_tree_walker((Query *) node, count_cte_walker, context, QTW_EXAMINE_RTES_BEFORE);
+		c->level--;
+		return false;
+	}
+	return expression_tree_walker(node, count_cte_walker, context);
+}
+
+/* Whether an expression tree references top-level varno `target`. */
+typedef struct VarnoCheck
+{
+	int			target;
+	int			level;
+	bool		found;
+} VarnoCheck;
+
+static bool
+varno_used_walker(Node *node, void *context)
+{
+	VarnoCheck *vc = context;
+
+	if (node == NULL || vc->found)
+		return false;
+	if (IsA(node, Var))
+	{
+		Var		   *v = (Var *) node;
+
+		if ((int) v->varlevelsup == vc->level && v->varno == vc->target)
+		{
+			vc->found = true;
+			return true;
+		}
+		return false;
+	}
+	if (IsA(node, Query))
+	{
+		vc->level++;
+		(void) query_tree_walker((Query *) node, varno_used_walker, context, 0);
+		vc->level--;
+		return vc->found;
+	}
+	return expression_tree_walker(node, varno_used_walker, context);
+}
+
+static bool
+expr_uses_varno(Node *node, int rtindex)
+{
+	VarnoCheck	vc = {rtindex, 0, false};
+
+	(void) varno_used_walker(node, &vc);
+	return vc.found;
+}
+
+/* Walks a join tree to find secondary joined RTEs: inner-joined (`inner_out`) and outer-nullable (`nullable_out`). */
+static void
+secondary_rels(Node *node, bool under_nullable, List **inner_out, List **nullable_out)
+{
+	if (node == NULL)
+		return;
+	if (IsA(node, FromExpr))
+	{
+		ListCell   *lc;
+
+		foreach(lc, ((FromExpr *) node)->fromlist)
+			secondary_rels(lfirst(lc), under_nullable, inner_out, nullable_out);
+	}
+	else if (IsA(node, RangeTblRef))
+	{
+		int			rt = ((RangeTblRef *) node)->rtindex;
+
+		if (under_nullable)
+			*nullable_out = lappend_int(*nullable_out, rt);
+		else
+			*inner_out = lappend_int(*inner_out, rt);
+	}
+	else if (IsA(node, JoinExpr))
+	{
+		JoinExpr   *j = (JoinExpr *) node;
+
+		if (j->jointype == JOIN_INNER)
+		{
+			secondary_rels(j->larg, under_nullable, inner_out, nullable_out);
+			secondary_rels(j->rarg, under_nullable, inner_out, nullable_out);
+		}
+		else if (j->jointype == JOIN_LEFT)
+		{
+			secondary_rels(j->larg, under_nullable, inner_out, nullable_out);
+			secondary_rels(j->rarg, true, inner_out, nullable_out);
+		}
+		else if (j->jointype == JOIN_RIGHT)
+		{
+			secondary_rels(j->larg, true, inner_out, nullable_out);
+			secondary_rels(j->rarg, under_nullable, inner_out, nullable_out);
+		}
+	}
+}
+
+/* Whether this table can drive: each result row comes from one row of it. Missing key columns are appended to p->extra_targets. */
+static bool
+classify_driving(DeltaPlan *p, Query *q, int outer, int outer_cte, Query *dq, int rtindex)
 {
 	RangeTblEntry *rte = rt_fetch(rtindex, dq->rtable);
 	Relation	rel;
@@ -518,6 +719,7 @@ classify_driving(DeltaPlan *p, Query *q, int outer, Query *dq, int rtindex)
 	Oid			identity;
 	CountRel	count;
 	bool		ok;
+	int			saved_extra = list_length(p->extra_targets);
 	int			i;
 
 	if (rte->rtekind != RTE_RELATION || (rte->relkind != RELKIND_RELATION && rte->relkind != RELKIND_PARTITIONED_TABLE) || rte->tablesample != NULL)
@@ -567,32 +769,234 @@ classify_driving(DeltaPlan *p, Query *q, int outer, Query *dq, int rtindex)
 	for (i = 0; ok && i < p->nkeys; i++)
 	{
 		/* Two keys of the same bytes are one row only where a value's binary form says all its equality reads: a built-in type's does, and an enum's; a database's own type need not. */
+		Form_pg_attribute a = TupleDescAttr(RelationGetDescr(rel), p->keyatts[i] - 1);
 		Oid			base;
 
-		p->keycols[i] = target_of(q, outer, dq, rtindex, p->keyatts[i]);
-		p->keytypes[i] = TupleDescAttr(RelationGetDescr(rel), p->keyatts[i] - 1)->atttypid;
+		p->keytypes[i] = a->atttypid;
 		base = getBaseType(p->keytypes[i]);
-		if (p->keycols[i] < 0 || (base >= FirstNormalObjectId && !type_is_enum(base)))
+		if (base >= FirstNormalObjectId && !type_is_enum(base))
+		{
 			ok = false;
+			break;
+		}
+		p->keycols[i] = target_of(q, outer, dq, rtindex, p->keyatts[i]);
+		if (p->keycols[i] < 0)
+		{
+			if (outer == 0)
+			{
+				Var		   *v = makeVar(rtindex, p->keyatts[i], a->atttypid, a->atttypmod, a->attcollation, 0);
+
+				p->keycols[i] = add_extra_target(p, (Expr *) v);
+			}
+			else
+			{
+				AttrNumber	sub_att = subquery_col_of(dq, rtindex, p->keyatts[i]);
+
+				if (sub_att > 0)
+				{
+					Var		   *v = makeVar(outer, sub_att, a->atttypid, a->atttypmod, a->attcollation, 0);
+
+					p->keycols[i] = add_extra_target(p, (Expr *) v);
+				}
+				else
+					ok = false;
+			}
+		}
 	}
 	if (ok)
 	{
 		p->relid = rte->relid;
 		p->outer = outer;
+		p->outer_cte = outer_cte;
 		p->rtindex = rtindex;
 		p->keyindex = identity;
 		p->desc = CreateTupleDescCopyConstr(RelationGetDescr(rel));
 	}
+	else if (list_length(p->extra_targets) > saved_extra)
+		p->extra_targets = list_truncate(p->extra_targets, saved_extra);
 	table_close(rel, AccessShareLock);
 	return ok;
 }
 
-/* The statement's shape allows a probe: nothing makes one row of its result depend on another of its driving table. A subquery in FROM is held to the same, with no LIMIT and no need of an ORDER BY. */
+/* Collects enclosing outer-join rtindexes that can NULL `target_rt`, and reports whether any enclosing qual above its nulling join references `target_rt`. */
+static bool
+analyze_sec_join(Node *node, int target_rt, Bitmapset **nulling_out, bool *seen_null_join, bool *outer_ref_out)
+{
+	if (node == NULL)
+		return false;
+	if (IsA(node, RangeTblRef))
+		return ((RangeTblRef *) node)->rtindex == target_rt;
+	if (IsA(node, FromExpr))
+	{
+		FromExpr   *f = (FromExpr *) node;
+		ListCell   *lc;
+		bool		found = false;
+
+		foreach(lc, f->fromlist)
+			if (analyze_sec_join(lfirst(lc), target_rt, nulling_out, seen_null_join, outer_ref_out))
+				found = true;
+		if (found && *seen_null_join && f->quals != NULL && expr_uses_varno(f->quals, target_rt))
+			*outer_ref_out = true;
+		return found;
+	}
+	if (IsA(node, JoinExpr))
+	{
+		JoinExpr   *j = (JoinExpr *) node;
+		bool		in_l = analyze_sec_join(j->larg, target_rt, nulling_out, seen_null_join, outer_ref_out);
+		bool		in_r = !in_l && analyze_sec_join(j->rarg, target_rt, nulling_out, seen_null_join, outer_ref_out);
+
+		if (!in_l && !in_r)
+			return false;
+		if (*seen_null_join && j->quals != NULL && expr_uses_varno(j->quals, target_rt))
+			*outer_ref_out = true;
+		if ((in_r && (j->jointype == JOIN_LEFT || j->jointype == JOIN_FULL)) ||
+			(in_l && (j->jointype == JOIN_RIGHT || j->jointype == JOIN_FULL)))
+		{
+			if (nulling_out && j->rtindex > 0)
+				*nulling_out = bms_add_member(*nulling_out, j->rtindex);
+			*seen_null_join = true;
+		}
+		return true;
+	}
+	return false;
+}
+
+/* Classifies secondary joined tables in `q` whose changes can be probed to find affected driving keys. */
+static void
+classify_secondaries(DeltaPlan *p, Query *q)
+{
+	List	   *inner = NIL;
+	List	   *nullable = NIL;
+	ListCell   *lc;
+	int			pass;
+
+	if (p->outer != 0 || p->outer_cte != 0)
+		return;
+	secondary_rels((Node *) q->jointree, false, &inner, &nullable);
+	for (pass = 0; pass < 2; pass++)
+	{
+		List	   *list = pass == 0 ? inner : nullable;
+		bool		is_nullable = pass == 1;
+
+		foreach(lc, list)
+		{
+			int			rt = lfirst_int(lc);
+			RangeTblEntry *rte;
+			Relation	rel;
+			Relation	index;
+			Oid			identity;
+			CountRel	count;
+			DeltaSecondary s;
+			Bitmapset  *nulling = NULL;
+			bool		seen_null_join = false;
+			bool		outer_ref = false;
+			bool		ok;
+			int			saved_extra;
+			int			i;
+
+			if (rt == p->rtindex || p->nsec >= KYBER_DELTA_MAX_SEC)
+				continue;
+			rte = rt_fetch(rt, q->rtable);
+			if (rte->rtekind != RTE_RELATION || (rte->relkind != RELKIND_RELATION && rte->relkind != RELKIND_PARTITIONED_TABLE) || rte->tablesample != NULL)
+				continue;
+			(void) analyze_sec_join((Node *) q->jointree, rt, &nulling, &seen_null_join, &outer_ref);
+			/* On the nullable side of a LEFT/RIGHT join, any enclosing JoinExpr->quals or WHERE referencing this table (e.g. anti-join IS NULL) can hide rows on insert. */
+			if (is_nullable && outer_ref)
+			{
+				bms_free(nulling);
+				continue;
+			}
+			count.relid = rte->relid;
+			count.n = 0;
+			(void) query_tree_walker(q, count_rel_walker, &count, QTW_EXAMINE_RTES_BEFORE);
+			if (count.n != 1)
+			{
+				bms_free(nulling);
+				continue;
+			}
+			memset(&s, 0, sizeof(s));
+			saved_extra = list_length(p->extra_targets);
+			rel = table_open(rte->relid, AccessShareLock);
+			identity = identity_index(rel);
+			ok = rel->rd_rel->relpersistence == RELPERSISTENCE_PERMANENT && OidIsValid(identity) &&
+				(rel->rd_rel->relkind == RELKIND_PARTITIONED_TABLE ? rte->inh : !(rte->inh && rel->rd_rel->relhassubclass));
+			if (ok)
+			{
+				index = index_open(identity, AccessShareLock);
+				ok = index->rd_index->indisvalid && index->rd_index->indnkeyatts <= INDEX_MAX_KEYS;
+				s.nkeys = ok ? index->rd_index->indnkeyatts : 0;
+				for (i = 0; i < s.nkeys; i++)
+				{
+					AttrNumber	att = index->rd_index->indkey.values[i];
+					int			at = i;
+
+					if (att <= 0)
+						ok = false;
+					for (; at > 0 && s.keyatts[at - 1] > att; at--)
+						s.keyatts[at] = s.keyatts[at - 1];
+					s.keyatts[at] = att;
+				}
+				index_close(index, AccessShareLock);
+			}
+			if (ok)
+			{
+				List	   *rels = driving_relations(rel, s.nkeys, s.keyatts);
+				ListCell   *rc;
+
+				ok = rels != NIL;
+				s.nrels = list_length(rels);
+				s.rels = palloc(sizeof(Oid) * Max(s.nrels, 1));
+				foreach(rc, rels)
+					s.rels[foreach_current_index(rc)] = lfirst_oid(rc);
+				list_free(rels);
+			}
+			for (i = 0; ok && i < s.nkeys; i++)
+			{
+				Form_pg_attribute a = TupleDescAttr(RelationGetDescr(rel), s.keyatts[i] - 1);
+				Oid			base;
+
+				s.keytypes[i] = a->atttypid;
+				base = getBaseType(s.keytypes[i]);
+				if (base >= FirstNormalObjectId && !type_is_enum(base))
+				{
+					ok = false;
+					break;
+				}
+				s.keycols[i] = target_of(q, 0, q, rt, s.keyatts[i]);
+				if (s.keycols[i] < 0)
+				{
+					Var		   *v = makeVar(rt, s.keyatts[i], a->atttypid, a->atttypmod, a->attcollation, 0);
+
+#if PG_VERSION_NUM >= 160000
+					v->varnullingrels = bms_copy(nulling);
+#endif
+					s.keycols[i] = add_extra_target(p, (Expr *) v);
+				}
+			}
+			if (ok)
+			{
+				s.rtindex = rt;
+				s.relid = rte->relid;
+				s.keyindex = identity;
+				s.desc = CreateTupleDescCopyConstr(RelationGetDescr(rel));
+				p->sec[p->nsec++] = s;
+			}
+			else if (list_length(p->extra_targets) > saved_extra)
+				p->extra_targets = list_truncate(p->extra_targets, saved_extra);
+			bms_free(nulling);
+			table_close(rel, AccessShareLock);
+		}
+	}
+	list_free(inner);
+	list_free(nullable);
+}
+
+/* The statement's shape allows a probe: nothing makes one row of its result depend on another of its driving table. A subquery/CTE in FROM is held to the same, with no LIMIT and no need of an ORDER BY. */
 static bool
 probe_shape(Query *q, bool sub)
 {
 	if (q->commandType != CMD_SELECT || q->hasAggs || q->hasWindowFuncs || q->hasTargetSRFs || q->hasDistinctOn || q->hasRecursive || q->hasModifyingCTE || q->hasForUpdate ||
-		q->cteList != NIL || q->groupClause != NIL || q->groupingSets != NIL || q->havingQual != NULL ||
+		(sub && q->cteList != NIL) || q->groupClause != NIL || q->groupingSets != NIL || q->havingQual != NULL ||
 		q->windowClause != NIL || q->distinctClause != NIL || q->setOperations != NULL || q->rowMarks != NIL ||
 		q->limitOffset != NULL || q->limitOption == LIMIT_OPTION_WITH_TIES || q->jointree == NULL || (sub ? q->limitCount != NULL : q->sortClause == NIL))
 		return false;
@@ -605,25 +1009,18 @@ classify(DeltaPlan *p, Query *q)
 {
 	List	   *candidates = NIL;
 	ListCell   *lc;
+	bool		found = false;
 	int			i;
 
-	p->ncols = 0;
-	foreach(lc, q->targetList)
-		if (!lfirst_node(TargetEntry, lc)->resjunk)
-			p->ncols++;
-	p->target_type = palloc(sizeof(Oid) * Max(p->ncols, 1));
-	p->target_len = palloc(sizeof(int16) * Max(p->ncols, 1));
-	p->target_byval = palloc(sizeof(bool) * Max(p->ncols, 1));
-	i = 0;
+	p->visible_ncols = 0;
 	foreach(lc, q->targetList)
 	{
 		TargetEntry *tle = lfirst_node(TargetEntry, lc);
 
-		if (tle->resjunk)
-			continue;
-		p->target_type[i] = exprType((Node *) tle->expr);
-		get_typlenbyval(p->target_type[i], &p->target_len[i], &p->target_byval[i]);
-		i++;
+		if (!tle->resjunk)
+			p->visible_ncols++;
+		else if (tle->ressortgroupref == 0)
+			return false;		/* Unexpected non-sort resjunk column */
 	}
 	p->nsort = list_length(q->sortClause);
 	p->sortcol = palloc(sizeof(int) * p->nsort);
@@ -638,15 +1035,23 @@ classify(DeltaPlan *p, Query *q)
 		ListCell   *tc;
 		int			col = 0;
 
-		/* A sort value the result does not show could not be read from a run's rows. */
 		if (tle->resjunk)
-			return false;
-		foreach(tc, q->targetList)
 		{
-			if (lfirst(tc) == tle)
-				break;
-			if (!lfirst_node(TargetEntry, tc)->resjunk)
-				col++;
+			Oid			t = exprType((Node *) tle->expr);
+
+			if (!OidIsValid(t) || t == UNKNOWNOID)
+				return false;
+			col = add_extra_target(p, tle->expr);
+		}
+		else
+		{
+			foreach(tc, q->targetList)
+			{
+				if (lfirst(tc) == tle)
+					break;
+				if (!lfirst_node(TargetEntry, tc)->resjunk)
+					col++;
+			}
 		}
 		p->sortcol[i] = col;
 		p->sortop[i] = sc->sortop;
@@ -663,28 +1068,149 @@ classify(DeltaPlan *p, Query *q)
 	preserved_rels((Node *) q->jointree, &candidates);
 	foreach(lc, candidates)
 	{
-		RangeTblEntry *rte = rt_fetch(lfirst_int(lc), q->rtable);
+		int			rt = lfirst_int(lc);
+		RangeTblEntry *rte = rt_fetch(rt, q->rtable);
 		List	   *inner = NIL;
 		ListCell   *ic;
 
-		if (rte->rtekind == RTE_RELATION && classify_driving(p, q, 0, q, lfirst_int(lc)))
-			return true;
+		if (rte->rtekind == RTE_RELATION && classify_driving(p, q, 0, 0, q, rt))
+		{
+			found = true;
+			break;
+		}
 		/* A view, or a subquery in FROM, whose rows are row by row a function of one table's: the table drives through it. */
-		if (rte->rtekind != RTE_SUBQUERY || rte->lateral || !probe_shape(rte->subquery, true))
-			continue;
-		preserved_rels((Node *) rte->subquery->jointree, &inner);
-		foreach(ic, inner)
-			if (rt_fetch(lfirst_int(ic), rte->subquery->rtable)->rtekind == RTE_RELATION && classify_driving(p, q, lfirst_int(lc), rte->subquery, lfirst_int(ic)))
-				return true;
+		if (rte->rtekind == RTE_SUBQUERY && !rte->lateral && probe_shape(rte->subquery, true))
+		{
+			preserved_rels((Node *) rte->subquery->jointree, &inner);
+			foreach(ic, inner)
+				if (rt_fetch(lfirst_int(ic), rte->subquery->rtable)->rtekind == RTE_RELATION && classify_driving(p, q, rt, 0, rte->subquery, lfirst_int(ic)))
+				{
+					found = true;
+					break;
+				}
+			list_free(inner);
+			if (found)
+				break;
+		}
+		/* A simple non-recursive CTE referenced once in FROM: the table drives through it. */
+		if (rte->rtekind == RTE_CTE && rte->ctelevelsup == 0 && rte->ctename != NULL)
+		{
+			ListCell   *cc;
+			int			cte_idx = 0;
+
+			foreach(cc, q->cteList)
+			{
+				CommonTableExpr *cte = lfirst_node(CommonTableExpr, cc);
+
+				cte_idx++;
+				if (strcmp(cte->ctename, rte->ctename) == 0 && cte->ctematerialized != CTEMaterializeAlways && IsA(cte->ctequery, Query))
+				{
+					Query	   *cq = (Query *) cte->ctequery;
+					CountCte	refs = {cte->ctename, 0, 0};
+
+					(void) query_tree_walker(q, count_cte_walker, &refs, QTW_EXAMINE_RTES_BEFORE);
+					if (refs.n == 1 && probe_shape(cq, true))
+					{
+						preserved_rels((Node *) cq->jointree, &inner);
+						foreach(ic, inner)
+							if (rt_fetch(lfirst_int(ic), cq->rtable)->rtekind == RTE_RELATION && classify_driving(p, q, rt, cte_idx, cq, lfirst_int(ic)))
+							{
+								found = true;
+								break;
+							}
+						list_free(inner);
+					}
+					break;
+				}
+			}
+			if (found)
+				break;
+		}
 	}
-	return false;
+	list_free(candidates);
+	if (!found)
+		return false;
+
+	/* Classify secondary joined tables for non-driving join probes. */
+	classify_secondaries(p, q);
+
+	/* Collect TOAST relation OIDs of driving & secondary tables so Gear 2 ring delta skips TOAST chunks (the main table tuple is in the same frame). */
+	{
+		List	   *tlist = NIL;
+		int			s;
+
+		for (i = 0; i < p->ndriving; i++)
+		{
+			Relation	r = try_table_open(p->driving[i], AccessShareLock);
+
+			if (r != NULL)
+			{
+				if (OidIsValid(r->rd_rel->reltoastrelid))
+					tlist = list_append_unique_oid(tlist, r->rd_rel->reltoastrelid);
+				table_close(r, AccessShareLock);
+			}
+		}
+		for (s = 0; s < p->nsec; s++)
+			for (i = 0; i < p->sec[s].nrels; i++)
+			{
+				Relation	r = try_table_open(p->sec[s].rels[i], AccessShareLock);
+
+				if (r != NULL)
+				{
+					if (OidIsValid(r->rd_rel->reltoastrelid))
+						tlist = list_append_unique_oid(tlist, r->rd_rel->reltoastrelid);
+					table_close(r, AccessShareLock);
+				}
+			}
+		p->ntoasts = list_length(tlist);
+		if (p->ntoasts > 0)
+		{
+			ListCell   *tc;
+
+			p->toasts = palloc(sizeof(Oid) * p->ntoasts);
+			foreach(tc, tlist)
+				p->toasts[foreach_current_index(tc)] = lfirst_oid(tc);
+		}
+		list_free(tlist);
+	}
+
+	/* Eagerly resolve key binary send functions inside the transaction so Gear 2 ring filtering never touches syscache outside a transaction. */
+	ready_keysend(p);
+	for (i = 0; i < p->nsec; i++)
+		ready_sec_keysend(p, &p->sec[i]);
+
+	/* Fill target metadata for both visible and extra trailing columns. */
+	p->ncols = p->visible_ncols + list_length(p->extra_targets);
+	p->target_type = palloc(sizeof(Oid) * Max(p->ncols, 1));
+	p->target_len = palloc(sizeof(int16) * Max(p->ncols, 1));
+	p->target_byval = palloc(sizeof(bool) * Max(p->ncols, 1));
+	i = 0;
+	foreach(lc, q->targetList)
+	{
+		TargetEntry *tle = lfirst_node(TargetEntry, lc);
+
+		if (tle->resjunk)
+			continue;
+		p->target_type[i] = exprType((Node *) tle->expr);
+		get_typlenbyval(p->target_type[i], &p->target_len[i], &p->target_byval[i]);
+		i++;
+	}
+	foreach(lc, p->extra_targets)
+	{
+		p->target_type[i] = exprType((Node *) lfirst(lc));
+		get_typlenbyval(p->target_type[i], &p->target_len[i], &p->target_byval[i]);
+		i++;
+	}
+	return true;
 }
 
 /* The driving table's entry in a copy of the classified query, and the query it is in. */
 static RangeTblEntry *
 driving_rte(DeltaPlan *p, Query *q, Query **in)
 {
-	if (p->outer != 0)
+	if (p->outer_cte > 0)
+		q = (Query *) list_nth_node(CommonTableExpr, q->cteList, p->outer_cte - 1)->ctequery;
+	else if (p->outer != 0)
 		q = rt_fetch(p->outer, q->rtable)->subquery;
 	if (in)
 		*in = q;
@@ -922,6 +1448,38 @@ driving_unchanged(DeltaPlan *p)
 		same = index->rd_index->indisvalid;
 		index_close(index, AccessShareLock);
 	}
+	/* Also verify every classified secondary table is unchanged. */
+	for (int s = 0; same && s < p->nsec; s++)
+	{
+		DeltaSecondary *sec = &p->sec[s];
+		RangeTblEntry *srte = rt_fetch(sec->rtindex, p->query->rtable);
+		Relation	srel = try_table_open(sec->relid, AccessShareLock);
+
+		if (srel == NULL)
+			return false;
+		same = srel->rd_rel->relpersistence == RELPERSISTENCE_PERMANENT &&
+			(srel->rd_rel->relkind == RELKIND_PARTITIONED_TABLE || !(srte->inh && srel->rd_rel->relhassubclass)) &&
+			identity_index(srel) == sec->keyindex && same_shape(sec->desc, RelationGetDescr(srel));
+		if (same)
+		{
+			List	   *srels = driving_relations(srel, sec->nkeys, sec->keyatts);
+			ListCell   *lc;
+
+			same = list_length(srels) == sec->nrels;
+			foreach(lc, srels)
+				if (same && sec->rels[foreach_current_index(lc)] != lfirst_oid(lc))
+					same = false;
+			list_free(srels);
+		}
+		table_close(srel, AccessShareLock);
+		if (same)
+		{
+			Relation	sidx = index_open(sec->keyindex, AccessShareLock);
+
+			same = sidx->rd_index->indisvalid;
+			index_close(sidx, AccessShareLock);
+		}
+	}
 	return same;
 }
 
@@ -999,10 +1557,24 @@ kyber_delta_probeable(DeltaPlan *p)
 bool
 kyber_delta_same(DeltaPlan *a, DeltaPlan *b)
 {
-	return a->relid == b->relid && a->keyindex == b->keyindex && a->outer == b->outer && a->rtindex == b->rtindex && a->nkeys == b->nkeys &&
-		a->ndriving == b->ndriving && memcmp(a->driving, b->driving, sizeof(Oid) * a->ndriving) == 0 &&
-		memcmp(a->keyatts, b->keyatts, sizeof(AttrNumber) * a->nkeys) == 0 && memcmp(a->keytypes, b->keytypes, sizeof(Oid) * a->nkeys) == 0 &&
-		equalTupleDescs(a->desc, b->desc) && equal(a->query, b->query);
+	int			s;
+
+	if (!(a->relid == b->relid && a->keyindex == b->keyindex && a->outer == b->outer && a->outer_cte == b->outer_cte && a->rtindex == b->rtindex &&
+		  a->nkeys == b->nkeys && a->ndriving == b->ndriving && a->visible_ncols == b->visible_ncols && a->ncols == b->ncols && a->nsec == b->nsec &&
+		  memcmp(a->driving, b->driving, sizeof(Oid) * a->ndriving) == 0 &&
+		  memcmp(a->keyatts, b->keyatts, sizeof(AttrNumber) * a->nkeys) == 0 && memcmp(a->keytypes, b->keytypes, sizeof(Oid) * a->nkeys) == 0 &&
+		  equalTupleDescs(a->desc, b->desc) && equal(a->query, b->query)))
+		return false;
+	for (s = 0; s < a->nsec; s++)
+	{
+		if (a->sec[s].relid != b->sec[s].relid || a->sec[s].keyindex != b->sec[s].keyindex || a->sec[s].rtindex != b->sec[s].rtindex ||
+			a->sec[s].nkeys != b->sec[s].nkeys || a->sec[s].nrels != b->sec[s].nrels ||
+			memcmp(a->sec[s].rels, b->sec[s].rels, sizeof(Oid) * a->sec[s].nrels) != 0 ||
+			memcmp(a->sec[s].keyatts, b->sec[s].keyatts, sizeof(AttrNumber) * a->sec[s].nkeys) != 0 ||
+			!equalTupleDescs(a->sec[s].desc, b->sec[s].desc))
+			return false;
+	}
+	return true;
 }
 
 /* A classification takes over another's identity: rows seeded under the old serve under the new, which says the same. */
@@ -1078,10 +1650,87 @@ kyber_delta_key(DeltaPlan *plan, const AttrNumber **atts, const Oid **types)
 }
 
 /* Whether a decoded tuple has the shape of the table this plan was made for. */
+TupleDesc
+kyber_delta_desc(DeltaPlan *plan)
+{
+	return plan->desc;
+}
+
 bool
 kyber_delta_desc_ok(DeltaPlan *plan, TupleDesc desc)
 {
 	return same_shape(plan->desc, desc);
+}
+
+int
+kyber_delta_visible_ncols(DeltaPlan *plan)
+{
+	return plan->visible_ncols;
+}
+
+int
+kyber_delta_extra_ncols(DeltaPlan *plan)
+{
+	return plan->ncols - plan->visible_ncols;
+}
+
+int
+kyber_delta_nsec(DeltaPlan *plan)
+{
+	return plan->nsec;
+}
+
+Oid
+kyber_delta_sec_relid(DeltaPlan *plan, int sec_idx)
+{
+	return (sec_idx >= 0 && sec_idx < plan->nsec) ? plan->sec[sec_idx].relid : InvalidOid;
+}
+
+int
+kyber_delta_sec_rels(DeltaPlan *plan, int sec_idx, const Oid **relids)
+{
+	Assert(sec_idx >= 0 && sec_idx < plan->nsec);
+	*relids = plan->sec[sec_idx].rels;
+	return plan->sec[sec_idx].nrels;
+}
+
+int
+kyber_delta_sec_key(DeltaPlan *plan, int sec_idx, const AttrNumber **atts, const Oid **types)
+{
+	Assert(sec_idx >= 0 && sec_idx < plan->nsec);
+	*atts = plan->sec[sec_idx].keyatts;
+	*types = plan->sec[sec_idx].keytypes;
+	return plan->sec[sec_idx].nkeys;
+}
+
+TupleDesc
+kyber_delta_sec_desc(DeltaPlan *plan, int sec_idx)
+{
+	Assert(sec_idx >= 0 && sec_idx < plan->nsec);
+	return plan->sec[sec_idx].desc;
+}
+
+bool
+kyber_delta_sec_desc_ok(DeltaPlan *plan, int sec_idx, TupleDesc desc)
+{
+	if (sec_idx < 0 || sec_idx >= plan->nsec)
+		return false;
+	return same_shape(plan->sec[sec_idx].desc, desc);
+}
+
+void
+kyber_delta_sec_unprobeable(DeltaPlan *plan, int sec_idx)
+{
+	Assert(sec_idx >= 0 && sec_idx < plan->nsec);
+	plan->sec[sec_idx].unprobeable = true;
+}
+
+bool
+kyber_delta_sec_probeable(DeltaPlan *plan, int sec_idx)
+{
+	if (sec_idx < 0 || sec_idx >= plan->nsec)
+		return false;
+	return !plan->sec[sec_idx].unprobeable;
 }
 
 /* ---------------------------------------------------------------------------------------------
@@ -1108,30 +1757,30 @@ lock_rels_walker(Node *node, void *context)
 	return expression_tree_walker(node, lock_rels_walker, context);
 }
 
-/* The key's equalities on the driving table, by its index's own operators and collations, each to a parameter after the statement's own. */
+/* Builds key equality quals for `rtindex` using `keyindex`, `desc`, `nkeys`, `keyatts`, parameterized after `nparams`. */
 static Expr *
-key_quals(DeltaPlan *p, int nparams)
+build_key_quals(Oid keyindex, TupleDesc desc, int rtindex, int nkeys, const AttrNumber *keyatts, int nparams)
 {
-	Relation	index = index_open(p->keyindex, AccessShareLock);
+	Relation	index = index_open(keyindex, AccessShareLock);
 	List	   *quals = NIL;
 	int			k;
 
-	for (k = 0; k < p->nkeys; k++)
+	for (k = 0; k < nkeys; k++)
 	{
 		AttrNumber	att = index->rd_index->indkey.values[k];
 		Oid			opctype = index->rd_opcintype[k];
 		Oid			coll = index->rd_indcollation[k];
-		Form_pg_attribute a = TupleDescAttr(p->desc, att - 1);
+		Form_pg_attribute a = TupleDescAttr(desc, att - 1);
 		Oid			op = get_opfamily_member(index->rd_opfamily[k], opctype, opctype, BTEqualStrategyNumber);
 		Param	   *param = makeNode(Param);
-		Expr	   *left = (Expr *) makeVar(p->rtindex, att, a->atttypid, a->atttypmod, a->attcollation, 0);
+		Expr	   *left = (Expr *) makeVar(rtindex, att, a->atttypid, a->atttypmod, a->attcollation, 0);
 		Expr	   *right;
 		OpExpr	   *eq;
 		int			at;
 
 		if (!OidIsValid(op))
 			elog(ERROR, "kyber: no equality in the replica identity's operator family");
-		for (at = 0; p->keyatts[at] != att; at++)
+		for (at = 0; keyatts[at] != att; at++)
 			;
 		param->paramkind = PARAM_EXTERN;
 		param->paramid = nparams + at + 1;
@@ -1154,6 +1803,63 @@ key_quals(DeltaPlan *p, int nparams)
 	return make_ands_explicit(quals);
 }
 
+/* The key's equalities on the driving table, by its index's own operators and collations, each to a parameter after the statement's own. */
+static Expr *
+key_quals(DeltaPlan *p, int nparams)
+{
+	return build_key_quals(p->keyindex, p->desc, p->rtindex, p->nkeys, p->keyatts, nparams);
+}
+
+/*
+ * Rebuilds q->targetList as [visible_0..visible_{v-1}, extra_0..extra_{m-1}] (stripping all original resjunk TLEs so
+ * seed_stmt and probe_stmt always produce identical column layouts). When preserve_sort is true (seed_stmt), transfers
+ * each SortGroupClause's tleSortGroupRef onto the matching non-junk TLE so ORDER BY still resolves cleanly.
+ */
+static void
+append_extra_targets(DeltaPlan *p, Query *q, bool preserve_sort)
+{
+	List	   *clean = NIL;
+	ListCell   *lc;
+	AttrNumber	resno = 1;
+
+	foreach(lc, q->targetList)
+	{
+		TargetEntry *tle = lfirst_node(TargetEntry, lc);
+
+		if (tle->resjunk)
+			continue;
+		tle->resno = resno++;
+		clean = lappend(clean, tle);
+	}
+	foreach(lc, p->extra_targets)
+	{
+		TargetEntry *tle = makeTargetEntry((Expr *) copyObject(lfirst(lc)), resno++, NULL, false);
+
+		clean = lappend(clean, tle);
+	}
+	q->targetList = clean;
+	if (preserve_sort && q->sortClause != NIL)
+	{
+		int			i = 0;
+
+		foreach(lc, q->sortClause)
+		{
+			SortGroupClause *sc = lfirst_node(SortGroupClause, lc);
+
+			if (i < p->nsort && p->sortcol[i] >= p->visible_ncols)
+			{
+				TargetEntry *tle = list_nth_node(TargetEntry, q->targetList, p->sortcol[i]);
+
+				if (tle->ressortgroupref == 0)
+					tle->ressortgroupref = sc->tleSortGroupRef;
+				else
+					sc->tleSortGroupRef = tle->ressortgroupref;
+			}
+			i++;
+		}
+	}
+}
+
 /* The planner, as a probe calls it: from Postgres 19 it takes an EXPLAIN's state too, which a probe has none of. */
 static PlannedStmt *
 plan_probe(Query *q, const char *query_string)
@@ -1163,6 +1869,137 @@ plan_probe(Query *q, const char *query_string)
 #else
 	return pg_plan_query(q, query_string, 0, NULL);
 #endif
+}
+
+/*
+ * Full seeding statement with hidden extra_targets appended as non-junk trailing columns, used only when the user's
+ * SELECT list did not already project its PK, ORDER BY, or secondary join keys.
+ */
+PlannedStmt *
+kyber_delta_seed_stmt(DeltaPlan *p, SPIPlanPtr plan)
+{
+	CachedPlanSource *ps = linitial(SPI_plan_get_plan_sources(plan));
+	MemoryContext scratch;
+	MemoryContext old;
+	Query	   *q;
+	PlannedStmt *stmt;
+	int			gen;
+
+	if (p->extra_targets == NIL)
+		return NULL;
+	gen = ps->gplan ? ps->gplan->generation : ps->generation;
+	if (p->seed_stmt && p->seed_generation == gen)
+		return p->seed_stmt;
+	if (p->seed_cxt)
+		MemoryContextDelete(p->seed_cxt);
+	p->seed_cxt = NULL;
+	p->seed_stmt = NULL;
+	(void) query_tree_walker(p->query, lock_rels_walker, NULL, QTW_EXAMINE_RTES_BEFORE);
+	scratch = AllocSetContextCreate(CurrentMemoryContext, "kyber seed plan", ALLOCSET_DEFAULT_SIZES);
+	old = MemoryContextSwitchTo(scratch);
+	q = copyObject(p->query);
+	append_extra_targets(p, q, true);
+	stmt = plan_probe(q, ps->query_string);
+	p->seed_cxt = AllocSetContextCreate(p->cxt, "kyber seed", ALLOCSET_SMALL_SIZES);
+	MemoryContextSwitchTo(p->seed_cxt);
+	p->seed_stmt = copyObject(stmt);
+	p->seed_generation = gen;
+	MemoryContextSwitchTo(old);
+	MemoryContextDelete(scratch);
+	return p->seed_stmt;
+}
+
+/*
+ * Secondary join probe: restricts secondary table `sec_idx` to one key and projects ONLY the driving table's PK columns,
+ * so changes to a joined table find affected driving keys without rerunning the entire statement.
+ */
+PlannedStmt *
+kyber_sec_probe_stmt(DeltaPlan *p, int sec_idx, SPIPlanPtr plan, int nparams)
+{
+	CachedPlanSource *ps = linitial(SPI_plan_get_plan_sources(plan));
+	DeltaSecondary *sec = &p->sec[sec_idx];
+	MemoryContext scratch;
+	MemoryContext old;
+	Query	   *q;
+	RangeTblEntry *srte;
+	List	   *tl = NIL;
+	PlannedStmt *stmt;
+	int			k;
+
+	if (ps->gplan == NULL)
+		elog(ERROR, "kyber: the statement has no generic plan to probe beside");
+	if (sec->stmt && sec->stmt_generation == ps->gplan->generation && sec->stmt_params == nparams)
+		return sec->stmt;
+	if (sec->stmt_cxt)
+		MemoryContextDelete(sec->stmt_cxt);
+	sec->stmt_cxt = NULL;
+	sec->stmt = NULL;
+	(void) query_tree_walker(p->query, lock_rels_walker, NULL, QTW_EXAMINE_RTES_BEFORE);
+	scratch = AllocSetContextCreate(CurrentMemoryContext, "kyber sec probe plan", ALLOCSET_DEFAULT_SIZES);
+	old = MemoryContextSwitchTo(scratch);
+	q = copyObject(p->query);
+	srte = rt_fetch(sec->rtindex, q->rtable);
+	srte->securityQuals = lcons(build_key_quals(sec->keyindex, sec->desc, sec->rtindex, sec->nkeys, sec->keyatts, nparams), srte->securityQuals);
+	/*
+	 * If sec sits on the nullable side of an outer join (LEFT/RIGHT), add a strict IS NOT NULL qual on its PK in
+	 * q->jointree->quals so Postgres's reduce_outer_joins() converts the enclosing outer join to an inner join and
+	 * returns ONLY driving rows that actually match sec.pk = $param (never scanning all driving rows).
+	 */
+	{
+		Bitmapset  *nulling = NULL;
+		bool		seen_null = false;
+		bool		outer_ref = false;
+
+		(void) analyze_sec_join((Node *) q->jointree, sec->rtindex, &nulling, &seen_null, &outer_ref);
+		if (seen_null && sec->nkeys > 0)
+		{
+			Form_pg_attribute a = TupleDescAttr(sec->desc, sec->keyatts[0] - 1);
+			Var		   *v = makeVar(sec->rtindex, sec->keyatts[0], a->atttypid, a->atttypmod, a->attcollation, 0);
+			NullTest   *nt = makeNode(NullTest);
+
+#if PG_VERSION_NUM >= 160000
+			v->varnullingrels = bms_copy(nulling);
+#endif
+			nt->arg = (Expr *) v;
+			nt->nulltesttype = IS_NOT_NULL;
+			nt->argisrow = false;
+			nt->location = -1;
+			if (q->jointree->quals == NULL)
+				q->jointree->quals = (Node *) nt;
+			else
+				q->jointree->quals = (Node *) makeBoolExpr(AND_EXPR, list_make2(q->jointree->quals, nt), -1);
+		}
+		bms_free(nulling);
+	}
+	q->sortClause = NIL;
+	q->limitCount = NULL;
+	q->limitOption = LIMIT_OPTION_COUNT;
+	for (k = 0; k < p->nkeys; k++)
+	{
+		Form_pg_attribute a = TupleDescAttr(p->desc, p->keyatts[k] - 1);
+		Var		   *v = makeVar(p->rtindex, p->keyatts[k], a->atttypid, a->atttypmod, a->attcollation, 0);
+
+		tl = lappend(tl, makeTargetEntry((Expr *) v, k + 1, NULL, false));
+	}
+	q->targetList = tl;
+	if (get_rel_relkind(sec->relid) == RELKIND_PARTITIONED_TABLE)
+	{
+		int			level = NewGUCNestLevel();
+
+		(void) set_config_option("enable_partition_pruning", "off", PGC_USERSET, PGC_S_SESSION, GUC_ACTION_SAVE, true, 0, false);
+		stmt = plan_probe(q, ps->query_string);
+		AtEOXact_GUC(true, level);
+	}
+	else
+		stmt = plan_probe(q, ps->query_string);
+	sec->stmt_cxt = AllocSetContextCreate(p->cxt, "kyber sec probe", ALLOCSET_SMALL_SIZES);
+	MemoryContextSwitchTo(sec->stmt_cxt);
+	sec->stmt = copyObject(stmt);
+	sec->stmt_generation = ps->gplan->generation;
+	sec->stmt_params = nparams;
+	MemoryContextSwitchTo(old);
+	MemoryContextDelete(scratch);
+	return sec->stmt;
 }
 
 /*
@@ -1196,6 +2033,7 @@ kyber_probe_stmt(DeltaPlan *p, SPIPlanPtr plan, int nparams)
 	q->sortClause = NIL;
 	q->limitCount = NULL;
 	q->limitOption = LIMIT_OPTION_COUNT;
+	append_extra_targets(p, q, false);
 	/* Partitions pruned as the executor starts would be pruned by the first key alone: a probe of a partitioned table reads each partition's index for its key instead. */
 	if (get_rel_relkind(p->relid) == RELKIND_PARTITIONED_TABLE)
 	{
@@ -1271,7 +2109,42 @@ sort_copy(DeltaPlan *p, int col, Datum value)
 	return datumCopy(value, false, p->target_len[col]);
 }
 
-/* The key columns' send functions, found once per classification. */
+/* Built-in scalar types whose binary send function never touches catalog caches (safe outside a transaction). */
+static bool
+type_send_is_pure(Oid typid)
+{
+	switch (typid)
+	{
+		case BOOLOID:
+		case INT2OID:
+		case INT4OID:
+		case INT8OID:
+		case OIDOID:
+		case FLOAT4OID:
+		case FLOAT8OID:
+		case NUMERICOID:
+		case TEXTOID:
+		case VARCHAROID:
+		case BPCHAROID:
+		case BYTEAOID:
+		case UUIDOID:
+		case DATEOID:
+		case TIMEOID:
+		case TIMETZOID:
+		case TIMESTAMPOID:
+		case TIMESTAMPTZOID:
+		case INTERVALOID:
+		case INETOID:
+		case CIDROID:
+		case MACADDROID:
+		case MACADDR8OID:
+			return true;
+		default:
+			return false;
+	}
+}
+
+/* The key columns' send/recv functions, found once per classification. */
 static void
 ready_keysend(DeltaPlan *p)
 {
@@ -1279,6 +2152,7 @@ ready_keysend(DeltaPlan *p)
 
 	if (p->keysend_ready)
 		return;
+	p->keysend_pure = true;
 	for (k = 0; k < p->nkeys; k++)
 	{
 		Oid			fn;
@@ -1286,8 +2160,48 @@ ready_keysend(DeltaPlan *p)
 
 		getTypeBinaryOutputInfo(p->keytypes[k], &fn, &varlena);
 		fmgr_info_cxt(fn, &p->keysend[k], p->cxt);
+		if (!type_send_is_pure(p->keytypes[k]))
+			p->keysend_pure = false;
 	}
 	p->keysend_ready = true;
+}
+
+static void
+ready_keyrecv(DeltaPlan *p)
+{
+	int			k;
+
+	if (p->keyrecv_ready)
+		return;
+	for (k = 0; k < p->nkeys; k++)
+	{
+		Oid			fn;
+
+		getTypeBinaryInputInfo(p->keytypes[k], &fn, &p->keyioparam[k]);
+		fmgr_info_cxt(fn, &p->keyrecv[k], p->cxt);
+	}
+	p->keyrecv_ready = true;
+}
+
+static void
+ready_sec_keysend(DeltaPlan *p, DeltaSecondary *sec)
+{
+	int			k;
+
+	if (sec->keysend_ready)
+		return;
+	sec->keysend_pure = true;
+	for (k = 0; k < sec->nkeys; k++)
+	{
+		Oid			fn;
+		bool		varlena;
+
+		getTypeBinaryOutputInfo(sec->keytypes[k], &fn, &varlena);
+		fmgr_info_cxt(fn, &sec->keysend[k], p->cxt);
+		if (!type_send_is_pure(sec->keytypes[k]))
+			sec->keysend_pure = false;
+	}
+	sec->keysend_ready = true;
 }
 
 static void
@@ -1303,34 +2217,127 @@ append_key_value(StringInfo key, FmgrInfo *send, Datum value)
 	pfree(b);
 }
 
-/* A changed tuple's replica identity key, into `key`; false when the change does not hold it. */
-static bool
-change_key(DeltaPlan *p, StringInfo key, HeapTuple tuple)
+/* Decodes a hex-encoded driving key (built by append_key_value) back into Datum values in current memory. */
+bool
+kyber_delta_decode_key(DeltaPlan *p, const char *key, Datum *values_out)
 {
+	const char *s = key;
 	int			k;
 
-	ready_keysend(p);
-	resetStringInfo(key);
+	ready_keyrecv(p);
 	for (k = 0; k < p->nkeys; k++)
 	{
-		bool		isnull;
-		Datum		d = heap_getattr(tuple, p->keyatts[k], p->desc, &isnull);
+		char	   *colon = NULL;
+		unsigned long hexlen;
+		uint64		binlen;
+		StringInfoData buf;
 
-		if (isnull || (TupleDescAttr(p->desc, p->keyatts[k] - 1)->attlen == -1 && VARATT_IS_EXTERNAL(DatumGetPointer(d))))
+		if (*s < '0' || *s > '9')
 			return false;
-		append_key_value(key, &p->keysend[k], d);
+		hexlen = strtoul(s, &colon, 10);
+		if (colon == NULL || *colon != ':' || (hexlen & 1) != 0)
+			return false;
+		s = colon + 1;
+		if (strlen(s) < hexlen)
+			return false;
+		binlen = hexlen / 2;
+		initStringInfo(&buf);
+		enlargeStringInfo(&buf, (int) binlen + 1);
+		if (binlen > 0)
+			buf.len = (int) hex_decode(s, hexlen, buf.data);
+		buf.data[buf.len] = '\0';
+		buf.cursor = 0;
+		values_out[k] = ReceiveFunctionCall(&p->keyrecv[k], &buf, p->keyioparam[k], -1);
+		pfree(buf.data);
+		s += hexlen;
+	}
+	return *s == '\0';
+}
+
+/* Computes a tuple's replica identity hex key for driving table (sec_idx < 0) or secondary table sec_idx. */
+bool
+kyber_delta_tuple_key(DeltaPlan *p, int sec_idx, HeapTuple tuple, StringInfo key)
+{
+	TupleDesc	desc;
+	int			nkeys;
+	const AttrNumber *keyatts;
+	FmgrInfo   *keysend;
+	bool		pure;
+	int			k;
+
+	if (sec_idx < 0)
+	{
+		if (!p->keysend_ready)
+		{
+			if (!IsTransactionState())
+				return false;
+			ready_keysend(p);
+		}
+		pure = p->keysend_pure;
+		desc = p->desc;
+		nkeys = p->nkeys;
+		keyatts = p->keyatts;
+		keysend = p->keysend;
+	}
+	else
+	{
+		DeltaSecondary *sec = &p->sec[sec_idx];
+
+		if (!sec->keysend_ready)
+		{
+			if (!IsTransactionState())
+				return false;
+			ready_sec_keysend(p, sec);
+		}
+		pure = sec->keysend_pure;
+		desc = sec->desc;
+		nkeys = sec->nkeys;
+		keyatts = sec->keyatts;
+		keysend = sec->keysend;
+	}
+	if (!IsTransactionState() && !pure)
+		return false;
+	resetStringInfo(key);
+	for (k = 0; k < nkeys; k++)
+	{
+		bool		isnull;
+		Datum		d = heap_getattr(tuple, keyatts[k], desc, &isnull);
+
+		if (isnull || (TupleDescAttr(desc, keyatts[k] - 1)->attlen == -1 && VARATT_IS_EXTERNAL(DatumGetPointer(d))))
+			return false;
+		append_key_value(key, &keysend[k], d);
 	}
 	return key->len < KYBER_KEY_SIZE;
 }
 
+bool
+kyber_delta_has_limit(DeltaPlan *p)
+{
+	return p != NULL && p->limit != NULL;
+}
+
+bool
+kyber_delta_is_toast(DeltaPlan *p, Oid relid)
+{
+	int			i;
+
+	if (p == NULL || !OidIsValid(relid))
+		return false;
+	for (i = 0; i < p->ntoasts; i++)
+		if (p->toasts[i] == relid)
+			return true;
+	return false;
+}
+
 /*
- * What one row of a run's or a probe's result needs on the path, read from the slot the receiver was handed: its key and its sort columns, in the current memory. False when a key cannot be made.
+ * What one row of a run's or a probe's result needs on the path, read from the slot the receiver was handed: its key, its sort columns, and any secondary joined table keys, in the current memory. False when a driving key cannot be made.
  */
 bool
-kyber_delta_seed_row(DeltaPlan *p, TupleTableSlot *slot, char **key_out, Datum *sort, bool *sortnull)
+kyber_delta_seed_row(DeltaPlan *p, TupleTableSlot *slot, char **key_out, Datum *sort, bool *sortnull, char **sec_keys)
 {
 	StringInfoData key;
 	int			k;
+	int			s;
 
 	ready_keysend(p);
 	initStringInfo(&key);
@@ -1354,6 +2361,37 @@ kyber_delta_seed_row(DeltaPlan *p, TupleTableSlot *slot, char **key_out, Datum *
 		sortnull[k] = isnull;
 		sort[k] = isnull ? (Datum) 0 : sort_copy(p, p->sortcol[k], d);
 	}
+	if (sec_keys != NULL && p->nsec > 0)
+	{
+		for (s = 0; s < p->nsec; s++)
+		{
+			DeltaSecondary *sec = &p->sec[s];
+			StringInfoData skey;
+			bool		has_null = false;
+
+			ready_sec_keysend(p, sec);
+			initStringInfo(&skey);
+			for (k = 0; k < sec->nkeys; k++)
+			{
+				bool		isnull;
+				Datum		d = slot_getattr(slot, sec->keycols[k] + 1, &isnull);
+
+				if (isnull)
+				{
+					has_null = true;
+					break;
+				}
+				append_key_value(&skey, &sec->keysend[k], d);
+			}
+			if (has_null || skey.len >= KYBER_KEY_SIZE)
+			{
+				pfree(skey.data);
+				sec_keys[s] = NULL;
+			}
+			else
+				sec_keys[s] = skey.data;
+		}
+	}
 	return true;
 }
 
@@ -1373,13 +2411,14 @@ kyber_delta_nsort(DeltaPlan *p)
 
 /* A seed copied into the current memory. */
 void
-kyber_delta_copy_seed(DeltaPlan *p, int nrows, char **keys, Datum *sort, bool *sortnull, char ***keys_out, uint64 **keyhash_out, Datum **sort_out, bool **sortnull_out)
+kyber_delta_copy_seed(DeltaPlan *p, int nrows, char **keys, Datum *sort, bool *sortnull, char **sec_keys, char ***keys_out, uint64 **keyhash_out, Datum **sort_out, bool **sortnull_out, char ***sec_keys_out)
 {
 	char	  **k = palloc(sizeof(char *) * Max(nrows, 1));
 	uint64	   *h = palloc(sizeof(uint64) * Max(nrows, 1));
 	/* Room for a row even with none: the capacity the caller counts. */
 	Datum	   *s = palloc(sizeof(Datum) * (Max(nrows, 1) * p->nsort + 1));
 	bool	   *n = palloc(sizeof(bool) * (Max(nrows, 1) * p->nsort + 1));
+	char	  **sk = p->nsec > 0 ? palloc0(sizeof(char *) * (Max(nrows, 1) * p->nsec + 1)) : NULL;
 	int			i,
 				c;
 
@@ -1394,16 +2433,27 @@ kyber_delta_copy_seed(DeltaPlan *p, int nrows, char **keys, Datum *sort, bool *s
 			n[at] = sortnull[at];
 			s[at] = sortnull[at] ? (Datum) 0 : sort_copy(p, p->sortcol[c], sort[at]);
 		}
+		if (sk != NULL && sec_keys != NULL)
+		{
+			for (c = 0; c < p->nsec; c++)
+			{
+				int			at = i * p->nsec + c;
+
+				sk[at] = sec_keys[at] ? pstrdup(sec_keys[at]) : NULL;
+			}
+		}
 	}
 	*keys_out = k;
 	*keyhash_out = h;
 	*sort_out = s;
 	*sortnull_out = n;
+	if (sec_keys_out)
+		*sec_keys_out = sk;
 }
 
 /* How many keys these changes name, old and new: what probing them would take. -1 when one cannot be made, which a probe could not make either. */
-int
-kyber_delta_count_keys(DeltaPlan *p, List *changes)
+static int
+count_keys_for(DeltaPlan *p, int sec_idx, List *changes)
 {
 	List	   *seen = NIL;
 	StringInfoData key;
@@ -1421,7 +2471,7 @@ kyber_delta_count_keys(DeltaPlan *p, List *changes)
 		{
 			if (tuples[t] == NULL)
 				continue;
-			if (!change_key(p, &key, tuples[t]))
+			if (!kyber_delta_tuple_key(p, sec_idx, tuples[t], &key))
 			{
 				n = -1;
 				break;
@@ -1438,6 +2488,18 @@ kyber_delta_count_keys(DeltaPlan *p, List *changes)
 	list_free(seen);
 	pfree(key.data);
 	return n;
+}
+
+int
+kyber_delta_count_keys(DeltaPlan *p, List *changes)
+{
+	return count_keys_for(p, -1, changes);
+}
+
+int
+kyber_delta_sec_count_keys(DeltaPlan *p, int sec_idx, List *changes)
+{
+	return count_keys_for(p, sec_idx, changes);
 }
 
 /* What a merge would leave, each row's keyed and digest hash in order, without touching the rows held: what probation holds a run's result against. `from` says where each came from, a held row's index or, below zero, -1 - an added row's, so that a difference can name its key. */
@@ -1484,6 +2546,8 @@ move_row(DeltaPlan *p, DeltaRows *w, int from, int to)
 	w->keyhash[to] = w->keyhash[from];
 	memcpy(&w->sort[to * stride], &w->sort[from * stride], sizeof(Datum) * stride);
 	memcpy(&w->sortnull[to * stride], &w->sortnull[from * stride], sizeof(bool) * stride);
+	if (p->nsec > 0 && w->sec_keys != NULL)
+		memcpy(&w->sec_keys[to * p->nsec], &w->sec_keys[from * p->nsec], sizeof(char *) * p->nsec);
 }
 
 /*
@@ -1518,6 +2582,12 @@ kyber_delta_apply(DeltaPlan *p, const DeltaMerge *m, DeltaRows *w, int *capacity
 				for (c = 0; c < stride; c++)
 					if (!w->sortnull[i * stride + c] && !p->target_byval[p->sortcol[c]])
 						pfree(DatumGetPointer(w->sort[i * stride + c]));
+				if (p->nsec > 0 && w->sec_keys != NULL)
+				{
+					for (c = 0; c < p->nsec; c++)
+						if (w->sec_keys[i * p->nsec + c])
+							pfree(w->sec_keys[i * p->nsec + c]);
+				}
 				j++;
 				continue;
 			}
@@ -1536,6 +2606,8 @@ kyber_delta_apply(DeltaPlan *p, const DeltaMerge *m, DeltaRows *w, int *capacity
 		w->keyhash = repalloc(w->keyhash, sizeof(uint64) * cap);
 		w->sort = repalloc(w->sort, sizeof(Datum) * (cap * stride + 1));
 		w->sortnull = repalloc(w->sortnull, sizeof(bool) * (cap * stride + 1));
+		if (p->nsec > 0 && w->sec_keys != NULL)
+			w->sec_keys = repalloc(w->sec_keys, sizeof(char *) * (cap * p->nsec + 1));
 		*capacity = cap;
 	}
 	i = n - 1;
@@ -1554,6 +2626,11 @@ kyber_delta_apply(DeltaPlan *p, const DeltaMerge *m, DeltaRows *w, int *capacity
 		{
 			w->sortnull[to * stride + c] = a->sortnull[c];
 			w->sort[to * stride + c] = a->sortnull[c] ? (Datum) 0 : sort_copy(p, p->sortcol[c], a->sort[c]);
+		}
+		if (p->nsec > 0 && w->sec_keys != NULL)
+		{
+			for (c = 0; c < p->nsec; c++)
+				w->sec_keys[to * p->nsec + c] = (a->sec_keys && a->sec_keys[c]) ? pstrdup(a->sec_keys[c]) : NULL;
 		}
 		to--;
 	}
@@ -1651,13 +2728,6 @@ window_size(DeltaEval *ev)
 	return k < 0 ? -2 : k;
 }
 
-/* A tuple's replica identity key, in the current memory; NULL when the change does not hold it. */
-static char *
-tuple_key(DeltaEval *ev, HeapTuple tuple)
-{
-	return change_key(ev->plan, ev->key, tuple) ? pstrdup(ev->key->data) : NULL;
-}
-
 static int
 find_key(const DeltaRows *w, const char *key)
 {
@@ -1686,10 +2756,13 @@ count_key(const DeltaRows *w, const char *key)
 /*
  * Each key the changes name, once, with its values from the change, in the current memory: the old row's key and the new row's. -1 when a change does not hold one, and only a run can say what changed.
  */
-int
-kyber_probe_keys(DeltaEval *ev, List *changes, KyberProbed **out)
+static int
+probe_keys_for(DeltaEval *ev, int sec_idx, List *changes, KyberProbed **out)
 {
 	DeltaPlan  *p = ev->plan;
+	TupleDesc	desc = sec_idx < 0 ? p->desc : p->sec[sec_idx].desc;
+	int			nkeys = sec_idx < 0 ? p->nkeys : p->sec[sec_idx].nkeys;
+	const AttrNumber *keyatts = sec_idx < 0 ? p->keyatts : p->sec[sec_idx].keyatts;
 	KyberProbed *keys = palloc0(sizeof(KyberProbed) * Max(list_length(changes) * 2, 1));
 	int			n = 0;
 	ListCell   *lc;
@@ -1711,9 +2784,9 @@ kyber_probe_keys(DeltaEval *ev, List *changes, KyberProbed **out)
 
 			if (tuples[t] == NULL)
 				continue;
-			key = tuple_key(ev, tuples[t]);
-			if (key == NULL)
+			if (!kyber_delta_tuple_key(p, sec_idx, tuples[t], ev->key))
 				return -1;
+			key = pstrdup(ev->key->data);
 			for (i = 0; i < n; i++)
 				if (strcmp(keys[i].key, key) == 0)
 					break;
@@ -1723,11 +2796,11 @@ kyber_probe_keys(DeltaEval *ev, List *changes, KyberProbed **out)
 				continue;
 			}
 			keys[n].key = key;
-			for (i = 0; i < p->nkeys; i++)
+			for (i = 0; i < nkeys; i++)
 			{
 				bool		isnull;
 
-				keys[n].values[i] = heap_getattr(tuples[t], p->keyatts[i], p->desc, &isnull);
+				keys[n].values[i] = heap_getattr(tuples[t], keyatts[i], desc, &isnull);
 				Assert(!isnull);
 			}
 			n++;
@@ -1735,6 +2808,18 @@ kyber_probe_keys(DeltaEval *ev, List *changes, KyberProbed **out)
 	}
 	*out = keys;
 	return n;
+}
+
+int
+kyber_probe_keys(DeltaEval *ev, List *changes, KyberProbed **out)
+{
+	return probe_keys_for(ev, -1, changes, out);
+}
+
+int
+kyber_sec_probe_keys(DeltaEval *ev, int sec_idx, List *changes, KyberProbed **out)
+{
+	return probe_keys_for(ev, sec_idx, changes, out);
 }
 
 /* Whether a probe before this one returned a row under this key. */
@@ -1841,6 +2926,21 @@ kyber_probe_merge(DeltaEval *ev, int nparams, char **params, int nkeys, KyberPro
 
 			for (s = 0; s < stride && cmp == 0; s++)
 				cmp = ApplySortComparator(pk->sort[s], pk->sortnull[s], h->sort[from * stride + s], h->sortnull[from * stride + s], &ev->ssup[s]);
+			/* If a secondary joined key changed (e.g. different joined row with same printed text), update sec_keys. */
+			if (cmp == 0 && p->nsec > 0 && h->sec_keys != NULL && pk->sec_keys != NULL)
+			{
+				for (s = 0; s < p->nsec; s++)
+				{
+					const char *old_sk = h->sec_keys[from * p->nsec + s];
+					const char *new_sk = pk->sec_keys[s];
+
+					if ((old_sk == NULL) != (new_sk == NULL) || (old_sk && strcmp(old_sk, new_sk) != 0))
+					{
+						cmp = 1;
+						break;
+					}
+				}
+			}
 			pk->same = cmp == 0;
 		}
 	}
@@ -1905,6 +3005,7 @@ kyber_probe_merge(DeltaEval *ev, int nparams, char **params, int nkeys, KyberPro
 			add[nadd].row = pk->rows[r];
 			add[nadd].sort = sort;
 			add[nadd].sortnull = sortnull;
+			add[nadd].sec_keys = (p->nsec > 0 && pk->sec_keys != NULL) ? &pk->sec_keys[r * p->nsec] : NULL;
 			nadd++;
 		}
 	}

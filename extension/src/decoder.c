@@ -143,6 +143,7 @@ typedef struct DRel
 	char	  **keys;
 	List	   *pending;		/* the keys while the read set is parsed */
 	bool		driving;		/* on the delta path, its query's driving table, or one of its partitions: its changes are handed over */
+	int			sec_idx;		/* -1, or secondary joined table index (0..KYBER_DELTA_MAX_SEC-1) probed on change */
 } DRel;
 
 typedef struct DSub
@@ -1023,6 +1024,7 @@ parse_readset(DSub *sub, const char *p, const char *end)
 						return "a malformed table line";
 					rel = palloc0(sizeof(DRel));
 					rel->relid = relid;
+					rel->sec_idx = -1;
 					rel->coarse = mode == 'C';
 					rel->mode = mode;
 					if (mode == 'K')
@@ -1408,7 +1410,34 @@ kyber_decoder_extend(LogicalDecodingContext *ctx, int64 id, const char *readset,
 	}
 	foreach(lc, sub->rels)
 		if (i++ >= had)
-			add_watcher(st, sub, ((DRel *) lfirst(lc))->relid, lfirst(lc));
+		{
+			DRel	   *nrel = lfirst(lc);
+
+			/* Inherit secondary-table classification from an earlier DRel of the same relation on this sub. */
+			if (sub->delta && !nrel->driving && nrel->sec_idx < 0)
+			{
+				ListCell   *ec;
+				int			ei = 0;
+
+				foreach(ec, sub->rels)
+				{
+					DRel	   *erel = lfirst(ec);
+
+					if (ei++ >= had)
+						break;
+					if (erel->relid == nrel->relid && erel->sec_idx >= 0)
+					{
+						if (nrel->mode != 'K' || erel->mode != 'K' ||
+							(nrel->nkeyatts == erel->nkeyatts &&
+							 memcmp(nrel->keyatts, erel->keyatts, sizeof(AttrNumber) * nrel->nkeyatts) == 0 &&
+							 memcmp(nrel->keytypes, erel->keytypes, sizeof(Oid) * nrel->nkeyatts) == 0))
+							nrel->sec_idx = erel->sec_idx;
+						break;
+					}
+				}
+			}
+			add_watcher(st, sub, nrel->relid, nrel);
+		}
 	if (snap.present)
 	{
 		ctx->accept_writes = true;
@@ -1465,7 +1494,10 @@ kyber_decoder_delta(LogicalDecodingContext *ctx, int64 id, const Oid *relids, in
 	if (e == NULL || e->sub->all)
 		return false;
 	foreach(lc, e->sub->rels)
+	{
 		((DRel *) lfirst(lc))->driving = false;
+		((DRel *) lfirst(lc))->sec_idx = -1;
+	}
 	foreach(lc, e->sub->rels)
 	{
 		DRel	   *rel = lfirst(lc);
@@ -1493,6 +1525,51 @@ kyber_decoder_delta(LogicalDecodingContext *ctx, int64 id, const Oid *relids, in
 			((DRel *) lfirst(lc))->driving = false;
 	e->sub->delta = found > 0;
 	return e->sub->delta;
+}
+
+/* Marks a secondary joined table's relations on a delta-path read set so its changes are probed too. */
+bool
+kyber_decoder_delta_sec(LogicalDecodingContext *ctx, int64 id, int sec_idx, const Oid *relids, int nrelids, int nkeys, const AttrNumber *keyatts, const Oid *keytypes)
+{
+	State	   *st = ctx->output_plugin_private;
+	SubEntry   *e = hash_search(st->subs, &id, HASH_FIND, NULL);
+	ListCell   *lc;
+	int			found = 0;
+	int			i;
+
+	if (e == NULL || e->sub->all || !e->sub->delta || sec_idx < 0 || sec_idx >= KYBER_DELTA_MAX_SEC)
+		return false;
+	foreach(lc, e->sub->rels)
+	{
+		DRel	   *rel = lfirst(lc);
+
+		for (i = 0; i < nrelids && relids[i] != rel->relid; i++)
+			;
+		if (i == nrelids)
+			continue;
+		if (rel->driving || rel->sec_idx >= 0)
+		{
+			found = -1;
+			break;
+		}
+		if (rel->mode == 'K' &&
+			(rel->nkeyatts != nkeys || memcmp(rel->keyatts, keyatts, sizeof(AttrNumber) * nkeys) != 0 || memcmp(rel->keytypes, keytypes, sizeof(Oid) * nkeys) != 0))
+		{
+			found = -1;
+			break;
+		}
+		rel->sec_idx = sec_idx;
+		found++;
+	}
+	if (found <= 0)
+		foreach(lc, e->sub->rels)
+		{
+			DRel	   *rel = lfirst(lc);
+
+			if (rel->sec_idx == sec_idx)
+				rel->sec_idx = -1;
+		}
+	return found > 0;
 }
 
 /* A key a query on the delta path no longer holds a row of: a later change to it reaches it no more. */
@@ -2491,7 +2568,11 @@ hand_over(State *st, Watcher *w, ChangeView *v)
 		return false;
 	if (v->change == NULL)
 		v->change = kyber_change_make(v->desc, v->newt, v->oldt, v->insert, st->xid, st->txn->end_lsn);
-	return kyber_delta_note(w->sub->id, v->change, v->desc);
+	if (w->rel->driving)
+		return kyber_delta_note(w->sub->id, v->change, v->desc);
+	if (w->rel->sec_idx >= 0)
+		return kyber_delta_note_sec(w->sub->id, w->rel->sec_idx, v->change, v->desc);
+	return false;
 }
 
 /*
@@ -2512,7 +2593,7 @@ check(State *st, Watcher *w, ChangeView *v)
 	st->checks++;
 	term_presumed = false;
 	if (reaches(st, w->rel, v))
-		hit_as(st, sub, sub->delta && !st->streaming && w->rel->driving && !term_presumed && hand_over(st, w, v));
+		hit_as(st, sub, sub->delta && !st->streaming && (w->rel->driving || w->rel->sec_idx >= 0) && !term_presumed && hand_over(st, w, v));
 }
 
 /* Checks the read sets in a bucket of an index. */

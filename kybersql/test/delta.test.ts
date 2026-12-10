@@ -206,6 +206,9 @@ describe("the delta path", { skip }, () => {
       [`select id, ${k}_f(n) from ${p} where owner = 1 order by id`, []], // a function of the database's own: each query probes alone
       [`select id, title::${k}_dom as title from ${p} where owner = 1 order by id`, []], // and a domain's check, which can call one
       [`select id, title from ${p} where owner = 1 and title <> $1::${k}_dom order by id`, ["x"]], // a parameter's among them
+      [`select title from ${p} where owner = 1 order by id`, []], // key not shown (hidden extra target)
+      [`select id from ${p} where owner = 1 order by title, id`, []], // sort column not shown (resjunk extra target)
+      [`with c as (select id, title from ${p} where owner = 1) select title from c order by id`, []], // simple non-recursive CTE
     ];
     // Each statement takes a write that reaches it, so that a classification a probe's plan cannot serve is found out.
     const touch = [`update ${p} set n = n where owner <= 4 or id in (3, 5, 6)`, `update ${k} set n = n where owner <= 4 or id <= 6`, `update ${k}_ri set owner = owner where owner <= 4`, `update ${k}_enum set owner = owner`, `update ${t} set n = n where owner = 1`, `update ${k}_nopk set owner = owner where owner = 1`, `update ${k}_custom set owner = owner`, `update ${k}_part set owner = owner where owner = 1 and id in (1, 1001)`];
@@ -233,8 +236,6 @@ describe("the delta path", { skip }, () => {
       [`select id, owner from ${k}_custom where owner = 1 order by id`, []], // a key of a type of the database's own
       [`select id, title from ${p} where owner = 1`, []], // no order
       [`select id, title from ${p} where owner = 1 order by n`, []], // no total order: rows that tie
-      [`select title from ${p} where owner = 1 order by id`, []], // the key not shown
-      [`select id from ${p} where owner = 1 order by title, id`, []], // a sort column not shown
       [`select id, title from ${t} where owner = 1 order by id`, []], // inheritance children
       [`select id from ${k}_nopk where owner = 1 order by id`, []], // no replica identity
       [`select id from ${k}_pmix where owner = 1 order by id`, []], // a partition of another shape than its table
@@ -962,7 +963,8 @@ describe("the delta path", { skip }, () => {
   test("a statement whose run costs less than one probe stays on runs, and its probe is measured again every sixteenth change", async () => {
     // A window of three rows whose driving row has 5000 partners: a run reads three of them, a probe for that row all 5000.
     await sql.query("create table delta_items (id int primary key, title text not null) with (autovacuum_enabled = false)");
-    await sql.query("create table delta_tags (item int not null, name text not null, primary key (item, name)) with (autovacuum_enabled = false)");
+    await sql.query("create table delta_tags (item int not null, name text not null) with (autovacuum_enabled = false)");
+    await sql.query("create index on delta_tags (item, name)");
     await sql.query("insert into delta_items select g, 'i' || g from generate_series(1, 100) g");
     await sql.query("insert into delta_tags select 1, 'n' || lpad(g::text, 5, '0') from generate_series(1, 5000) g");
     await sql.query("insert into delta_tags select g, 'n' from generate_series(2, 100) g");
@@ -1984,10 +1986,10 @@ describe("the delta path", { skip }, () => {
     const live = await sql.as({ settings: { enable_hashjoin: "off", enable_mergejoin: "off", enable_seqscan: "off" } }).watch<{ id: number }>(text, [], { key: (r) => r.id });
     await same(live, text, [], () => sql.query("update delta_item set org = 2 where id = 1"), delta, "a row of the driving table, to a partner its run read");
     await same(live, text, [], () => sql.query("update delta_item set org = 3 where id = 4"), delta, "to a partner no run read");
-    await same(live, text, [], () => sql.query("update delta_org set name = 'drei' where id = 3"), rerun, "that partner changed");
-    await same(live, text, [], () => sql.query("update delta_org set name = 'zwei' where id = 2"), rerun, "a partner its run read, changed");
+    await same(live, text, [], () => sql.query("update delta_org set name = 'drei' where id = 3"), delta, "that partner changed (secondary probe)");
+    await same(live, text, [], () => sql.query("update delta_org set name = 'zwei' where id = 2"), delta, "a partner its run read, changed (secondary probe)");
     await same(live, text, [], () => sql.query("update delta_org set name = 'far' where id = 1500"), { reruns: 0, deltas: 0 }, "a partner nobody read");
-    await same(live, text, [], () => sql.query("delete from delta_org where id = 3"), rerun, "a partner gone");
+    await same(live, text, [], () => sql.query("delete from delta_org where id = 3"), delta, "a partner gone (secondary probe)");
     await same(live, text, [], () => sql.query("update delta_item set org = 9 where id = 7"), delta, "to no partner");
     await live.close();
   });
@@ -2061,6 +2063,74 @@ describe("the delta path", { skip }, () => {
       await same(live, text, [], () => sql.query(`update ${t} set n = n + 1 where id = 42`), rerun, `${text}: again`);
       await live.close();
     }
+  });
+
+  test("widened delta path: hidden PK, hidden ORDER BY, simple CTEs, and secondary join probes (INNER & LEFT)", async () => {
+    await sql.query("create table delta_w_users (id int primary key, name text not null) with (autovacuum_enabled = false)");
+    await sql.query("create table delta_w_posts (id int primary key, user_id int not null, score int not null, title text not null) with (autovacuum_enabled = false)");
+    await sql.query("create index on delta_w_posts (user_id)");
+    await sql.query("insert into delta_w_users select g, 'u' || g from generate_series(1, 30) g");
+    await sql.query("insert into delta_w_posts select g, (g % 30) + 1, g * 10, 'p' || g from generate_series(1, 120) g");
+    await sql.query("analyze delta_w_users, delta_w_posts");
+
+    // 1. Hidden PK + hidden ORDER BY column (not in SELECT list)
+    const hiddenSql = "select title from delta_w_posts where user_id = 3 order by score desc, id";
+    const liveHidden = await sql.watch<{ title: string }>(hiddenSql, []);
+    assert.deepEqual(liveHidden.data, await sql.query(hiddenSql));
+    await same(liveHidden, hiddenSql, [], () => sql.query("update delta_w_posts set score = 999999, title = 'top' where id = 2"), delta, "hidden PK + sort move");
+    await same(liveHidden, hiddenSql, [], () => sql.query("insert into delta_w_posts values (500, 3, 500000, 'mid')"), delta, "hidden PK + sort insert");
+    await same(liveHidden, hiddenSql, [], () => sql.query("delete from delta_w_posts where id = 500"), delta, "hidden PK + sort delete");
+    await liveHidden.close();
+
+    // 2. Simple non-recursive CTE with hidden PK & hidden ORDER BY
+    const cteSql = "with active as (select id, score, title from delta_w_posts where user_id = 4) select title from active order by score, id";
+    const liveCte = await sql.watch<{ title: string }>(cteSql, []);
+    assert.deepEqual(liveCte.data, await sql.query(cteSql));
+    await same(liveCte, cteSql, [], () => sql.query("update delta_w_posts set title = 'cte-edit', score = 1 where id = 3"), delta, "CTE update");
+    await same(liveCte, cteSql, [], () => sql.query("insert into delta_w_posts values (501, 4, 2, 'cte-new')"), delta, "CTE insert");
+    await liveCte.close();
+
+    // 3. LEFT JOIN secondary table UPDATE, DELETE (nulling), INSERT (re-matching), and PK change
+    const leftSql = "select p.id, p.title, u.name from delta_w_posts p left join delta_w_users u on u.id = p.user_id where p.id <= 15 order by p.id";
+    const liveLeft = await sql.watch<{ id: number; title: string; name: string | null }>(leftSql, []);
+    assert.deepEqual(liveLeft.data, await sql.query(leftSql));
+    await same(liveLeft, leftSql, [], () => sql.query("update delta_w_users set name = 'renamed' where id = 5"), delta, "LEFT JOIN secondary UPDATE");
+    await same(liveLeft, leftSql, [], () => sql.query("delete from delta_w_users where id = 6"), delta, "LEFT JOIN secondary DELETE nulls joined col");
+    assert.equal(liveLeft.data.find((r) => r.id === 5)?.name, null);
+    await same(liveLeft, leftSql, [], () => sql.query("insert into delta_w_users values (6, 'restored')"), delta, "LEFT JOIN secondary INSERT re-joins");
+    assert.equal(liveLeft.data.find((r) => r.id === 5)?.name, "restored");
+    await same(liveLeft, leftSql, [], () => sql.query("update delta_w_users set id = 999 where id = 7"), delta, "LEFT JOIN secondary PK update");
+    await liveLeft.close();
+
+    // 4. Anti-join (LEFT JOIN ... WHERE u.id IS NULL): secondary INSERT hides rows, so secondary table stays safely on reruns
+    const antiSql = "select p.id, p.title from delta_w_posts p left join delta_w_users u on u.id = p.user_id where p.id <= 15 and u.id is null order by p.id";
+    const liveAnti = await sql.watch<{ id: number; title: string }>(antiSql, []);
+    assert.deepEqual(liveAnti.data, await sql.query(antiSql));
+    await same(liveAnti, antiSql, [], () => sql.query("insert into delta_w_users values (7, 're-added')"), rerun, "anti-join secondary insert stays on reruns");
+    await liveAnti.close();
+
+    // 5. Hidden uuid PK + resjunk int4 ORDER BY (verifies seed_stmt strips resjunk so uuid_send never receives int4!)
+    await sql.query("create table delta_w_uuid (id uuid primary key, score int not null, label text not null) with (autovacuum_enabled = false)");
+    await sql.query("insert into delta_w_uuid values ('00000000-0000-0000-0000-000000000001', 10, 'a'), ('00000000-0000-0000-0000-000000000002', 20, 'b')");
+    const uuidSql = "select label from delta_w_uuid order by score desc, id";
+    const liveUuid = await sql.watch<{ label: string }>(uuidSql, []);
+    assert.deepEqual(liveUuid.data, await sql.query(uuidSql));
+    await same(liveUuid, uuidSql, [], () => sql.query("update delta_w_uuid set score = 50, label = 'a2' where id = '00000000-0000-0000-0000-000000000001'"), delta, "uuid hidden PK + resjunk ORDER BY");
+    await liveUuid.close();
+
+    // 6. LEFT JOIN with >100 driving rows & hidden secondary PK (verifies outer-to-inner reduction avoids >64 row overflow!)
+    const bigLeftSql = "select p.id, u.name from delta_w_posts p left join delta_w_users u on u.id = p.user_id order by p.id";
+    const liveBigLeft = await sql.watch<{ id: number; name: string | null }>(bigLeftSql, []);
+    assert.ok(liveBigLeft.data.length >= 120);
+    await same(liveBigLeft, bigLeftSql, [], () => sql.query("update delta_w_users set name = 'big-renamed' where id = 10"), delta, "LEFT JOIN >64 driving rows secondary probe");
+    await liveBigLeft.close();
+
+    // 7. 0-column SELECT FROM t ORDER BY id must not leak hidden PK column!
+    const zeroColSql = "select from delta_w_uuid order by id";
+    const liveZero = await sql.watch<Record<string, unknown>>(zeroColSql, []);
+    assert.equal(liveZero.data.length, 2);
+    assert.deepEqual(Object.keys(liveZero.data[0]!), [], "0-column SELECT must not leak hidden PK");
+    await liveZero.close();
   });
 
   test("kyber.max_result_bytes holds as changes add to a result: the run they send it to ends it", async () => {

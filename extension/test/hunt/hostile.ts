@@ -563,7 +563,7 @@ test("a partitioned table on the probe, with rows moving across partitions under
     q(`delete from h_part where id = ${1 + ((i * 11) % 120)}`);
     for (const l of lives) read(l, 200);
   }
-  q(`update h_part set title = 'final' where owner = 2 and id = 10`);
+  q(`update h_part set title = 'final', n = -1 where owner = 2 and id = 10`);
   for (const l of lives) must(read(l, 20_000).length > 0 || serverState().worker === 0, "a live query stopped catching up");
   for (const l of lives) q(`select kyber.unsubscribe(${l.id})`);
 });

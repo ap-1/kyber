@@ -3192,6 +3192,25 @@ kyber_capture_count_starts(bool on)
 	uncaptured_starts = on ? 0 : -1;
 }
 
+bool
+kyber_capture_pause(int *saved_starts)
+{
+	bool		was = capturing;
+
+	if (saved_starts)
+		*saved_starts = uncaptured_starts;
+	capturing = false;
+	uncaptured_starts = 0;
+	return was;
+}
+
+void
+kyber_capture_resume(bool prev, int saved_starts)
+{
+	capturing = prev;
+	uncaptured_starts = saved_starts;
+}
+
 int
 kyber_capture_starts(void)
 {

@@ -98,6 +98,8 @@ extern void kyber_capture_others(StringInfo readset, const Oid *driving, int ndr
 extern int kyber_capture_scans(const Oid *relids, int nrelids);
 extern void kyber_capture_count_starts(bool on);
 extern int kyber_capture_starts(void);
+extern bool kyber_capture_pause(int *saved_starts);
+extern void kyber_capture_resume(bool prev, int saved_starts);
 extern void kyber_capture_reset(void);
 extern void kyber_capture_next_run(void);
 extern void kyber_capture_note_bodies(void);
@@ -145,6 +147,7 @@ extern uint64 kyber_decoder_checks(struct LogicalDecodingContext *ctx);
 extern uint64 kyber_decoder_commits(struct LogicalDecodingContext *ctx);
 extern Size kyber_decoder_bytes(struct LogicalDecodingContext *ctx, int64 id);
 extern bool kyber_decoder_delta(struct LogicalDecodingContext *ctx, int64 id, const Oid *relids, int nrelids, int nkeys, const AttrNumber *keyatts, const Oid *keytypes);
+extern bool kyber_decoder_delta_sec(struct LogicalDecodingContext *ctx, int64 id, int sec_idx, const Oid *relids, int nrelids, int nkeys, const AttrNumber *keyatts, const Oid *keytypes);
 extern void kyber_decoder_extend(struct LogicalDecodingContext *ctx, int64 id, const char *readset, Size size);
 extern void kyber_decoder_drop_key(struct LogicalDecodingContext *ctx, int64 id, const char *key);
 extern void kyber_decoder_forget_text(struct LogicalDecodingContext *ctx, int64 id);
@@ -257,6 +260,9 @@ typedef struct KyberRowHash
 
 extern KyberRowHash kyber_row_hash(const char *text, size_t len);
 
+/* Maximum number of secondary (joined) tables whose changes are probed instead of rerunning whole. */
+#define KYBER_DELTA_MAX_SEC 4
+
 /* The rows of a result, in order, with what a change needs to place itself among them; never their text, which the clients hold. */
 typedef struct DeltaRows
 {
@@ -267,6 +273,7 @@ typedef struct DeltaRows
 	uint64	   *keyhash;		/* a hash of each, so that finding a row reads one flat array */
 	Datum	   *sort;			/* each row's sort columns' values */
 	bool	   *sortnull;
+	char	  **sec_keys;		/* when nsec > 0: [row * nsec + j], NULL if unmatched LEFT JOIN */
 	uint64		xor;
 	uint64		first;
 	uint64		last;
@@ -279,6 +286,7 @@ typedef struct DeltaEval DeltaEval;
 #define KYBER_ROW_HASH_START UINT64CONST(0xcbf29ce484222325)
 extern uint64 kyber_row_append(StringInfo s, uint64 hash, const char *value, bool first);
 extern bool kyber_delta_note(int64 id, KyberChange *change, TupleDesc desc);
+extern bool kyber_delta_note_sec(int64 id, int sec_idx, KyberChange *change, TupleDesc desc);
 
 extern KyberChange *kyber_change_make(TupleDesc desc, HeapTuple newt, HeapTuple oldt, bool insert, TransactionId xid, XLogRecPtr lsn);
 extern void kyber_change_release(KyberChange *change);
@@ -294,15 +302,33 @@ extern void kyber_delta_succeed(DeltaPlan *fresh, DeltaPlan *old);
 extern void kyber_delta_free(DeltaPlan *plan);
 extern Oid kyber_delta_relid(DeltaPlan *plan);
 extern int kyber_delta_driving(DeltaPlan *plan, const Oid **relids);
+extern TupleDesc kyber_delta_desc(DeltaPlan *plan);
 extern bool kyber_delta_desc_ok(DeltaPlan *plan, TupleDesc desc);
+extern int kyber_delta_visible_ncols(DeltaPlan *plan);
+extern int kyber_delta_extra_ncols(DeltaPlan *plan);
+extern struct PlannedStmt *kyber_delta_seed_stmt(DeltaPlan *plan, SPIPlanPtr spi);
+extern int kyber_delta_nsec(DeltaPlan *plan);
+extern Oid kyber_delta_sec_relid(DeltaPlan *plan, int sec_idx);
+extern int kyber_delta_sec_rels(DeltaPlan *plan, int sec_idx, const Oid **relids);
+extern int kyber_delta_sec_key(DeltaPlan *plan, int sec_idx, const AttrNumber **atts, const Oid **types);
+extern TupleDesc kyber_delta_sec_desc(DeltaPlan *plan, int sec_idx);
+extern bool kyber_delta_sec_desc_ok(DeltaPlan *plan, int sec_idx, TupleDesc desc);
+extern struct PlannedStmt *kyber_sec_probe_stmt(DeltaPlan *plan, int sec_idx, SPIPlanPtr spi, int nparams);
+extern void kyber_delta_sec_unprobeable(DeltaPlan *plan, int sec_idx);
+extern bool kyber_delta_sec_probeable(DeltaPlan *plan, int sec_idx);
+extern bool kyber_delta_tuple_key(DeltaPlan *plan, int sec_idx, HeapTuple tuple, StringInfo key);
+extern bool kyber_delta_has_limit(DeltaPlan *plan);
+extern bool kyber_delta_is_toast(DeltaPlan *plan, Oid relid);
+extern bool kyber_delta_decode_key(DeltaPlan *plan, const char *key, Datum *values_out);
 extern uint64 kyber_delta_gen(DeltaPlan *plan);
 extern int kyber_delta_key(DeltaPlan *plan, const AttrNumber **atts, const Oid **types);
-extern bool kyber_delta_seed_row(DeltaPlan *plan, TupleTableSlot *slot, char **key, Datum *sort, bool *sortnull);
+extern bool kyber_delta_seed_row(DeltaPlan *plan, TupleTableSlot *slot, char **key, Datum *sort, bool *sortnull, char **sec_keys);
 extern bool kyber_delta_rows_ordered(DeltaPlan *plan, int nrows, Datum *sort, bool *sortnull);
 extern int kyber_delta_nsort(DeltaPlan *plan);
 extern int kyber_delta_count_keys(DeltaPlan *plan, List *changes);
+extern int kyber_delta_sec_count_keys(DeltaPlan *plan, int sec_idx, List *changes);
 extern Size kyber_delta_bytes(DeltaPlan *plan);
-extern void kyber_delta_copy_seed(DeltaPlan *plan, int nrows, char **keys, Datum *sort, bool *sortnull, char ***keys_out, uint64 **keyhash_out, Datum **sort_out, bool **sortnull_out);
+extern void kyber_delta_copy_seed(DeltaPlan *plan, int nrows, char **keys, Datum *sort, bool *sortnull, char **sec_keys, char ***keys_out, uint64 **keyhash_out, Datum **sort_out, bool **sortnull_out, char ***sec_keys_out);
 extern DeltaEval *kyber_delta_eval_begin(DeltaPlan *plan, int nptypes, Oid *ptypes);
 extern void kyber_delta_eval_end(DeltaEval *ev);
 
@@ -318,11 +344,13 @@ typedef struct KyberProbed
 	char	  **keys;
 	Datum	   *sort;
 	bool	   *sortnull;
+	char	  **sec_keys;
 	bool		same;
 } KyberProbed;
 
 extern struct PlannedStmt *kyber_probe_stmt(DeltaPlan *plan, SPIPlanPtr spi, int nparams);
 extern int kyber_probe_keys(DeltaEval *ev, List *changes, KyberProbed **out);
+extern int kyber_sec_probe_keys(DeltaEval *ev, int sec_idx, List *changes, KyberProbed **out);
 /* A row a merge adds: where it goes in the result as merged, and what it is, in the probe's memory. */
 typedef struct DeltaAdd
 {
@@ -333,6 +361,7 @@ typedef struct DeltaAdd
 	char	   *row;			/* its JSON text, for the edit */
 	Datum	   *sort;
 	bool	   *sortnull;
+	char	  **sec_keys;
 } DeltaAdd;
 
 /* What a probe's rows do to the result held, worked out without touching it: the rows held that go, ascending, and the rows that come, by where they go. */
