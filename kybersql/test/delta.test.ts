@@ -153,6 +153,17 @@ describe("the delta path", { skip }, () => {
     await sql.query(`create type ${k}_state as enum ('a', 'b')`);
     await sql.query(`create table ${k}_enum (id ${k}_state primary key, owner int not null)`);
     await sql.query(`create function ${k}_vol(int) returns int language sql volatile as 'select $1'`);
+    // SQL functions in FROM: those Postgres inlines are their bodies, and the rest are calls.
+    await sql.query(`create function ${k}_srf(o int) returns setof ${p} language sql stable as $$ select * from ${p} where owner = o $$`);
+    await sql.query(`create function ${k}_atomic(o int) returns setof ${p} language sql stable begin atomic select * from ${p} where owner = o; end`);
+    await sql.query(`create function ${k}_tab(o int) returns table (id int, title text) language sql stable as $$ select id, title from ${p} where owner = o $$`);
+    await sql.query(`create function ${k}_rif(o int) returns setof ${k}_ri language sql stable as $$ select * from ${k}_ri where owner = o $$`);
+    await sql.query(`create function ${k}_strict(o int) returns setof ${p} language sql stable strict as $$ select * from ${p} where owner = o $$`);
+    await sql.query(`create function ${k}_definer(o int) returns setof ${p} language sql stable security definer as $$ select * from ${p} where owner = o $$`);
+    await sql.query(`create function ${k}_plpgsql(o int) returns setof ${p} language plpgsql stable as $$ begin return query select * from ${p} where owner = o; end $$`);
+    await sql.query(`create function ${k}_limited(o int) returns setof ${p} language sql stable as $$ select * from ${p} where owner = o order by id limit 3 $$`);
+    await sql.query(`create function ${k}_dflt(o int, below int default 100000) returns setof ${p} language sql stable as $$ select * from ${p} where owner = o and id < below $$`);
+    await sql.query(`create function ${k}_twice(o int) returns setof ${p} language sql stable as $$ select a.* from ${p} a join ${p} b on b.id = a.id + 1 where a.owner = o $$`);
     const on: [string, unknown[]][] = [
       [`select id, owner from ${k}_enum where owner = 1 order by id`, []],
       [`select id, title, n from ${p} where owner = $1 order by id`, [1]],
@@ -177,6 +188,13 @@ describe("the delta path", { skip }, () => {
       [`select id, title, n from ${k}_vj order by id`, []], // a view of a join
       [`select s.id, s.title from (select id, title from ${p} where owner = 2) s order by s.id`, []], // a subquery in FROM
       [`select v.id, b.title from ${k}_v v join ${k} b on b.id = v.id order by v.id limit 3`, []], // a view joined
+      [`select id, title from ${k}_srf($1) order by id`, [1]], // a SQL function Postgres inlines: its body drives
+      [`select id, title from ${k}_atomic(2) order by id`, []], // and one whose body is SQL-standard
+      [`select id, title from ${k}_tab(1) order by title, id`, []], // returning a table
+      [`select id from ${k}_rif(1) order by id`, []], // over a table under row-level security
+      [`select f.id, b.title from ${k}_srf(1) f join ${k} b using (id) order by f.id`, []], // joined
+      [`select id, title from ${k}_srf(o => $1) order by id`, [1]], // named notation
+      [`select id, title from ${k}_dflt(o => $1) order by id`, [1]], // and a default
     ];
     // Each statement takes a write that reaches it, so that a classification a probe's plan cannot serve is found out.
     const touch = [`update ${p} set n = n where owner <= 4 or id in (3, 5, 6)`, `update ${k} set n = n where owner <= 4 or id <= 6`, `update ${k}_ri set owner = owner where owner <= 4`, `update ${k}_enum set owner = owner`, `update ${t} set n = n where owner = 1`, `update ${k}_nopk set owner = owner where owner = 1`, `update ${k}_custom set owner = owner`, `update ${k}_part set owner = owner where owner = 1 and id in (1, 1001)`];
@@ -226,6 +244,12 @@ describe("the delta path", { skip }, () => {
       [`select id, title from ${p} where email = $1`, ["x"]], // and by a unique column
       [`select title, n from ${p} where id = $1`, [6]],
       [`select id, title from ${p} where id = 3 limit 1`, []],
+      [`select id, title from ${k}_strict(1) order by id`, []], // STRICT: Postgres calls it rather than inline it
+      [`select id, title from ${k}_definer(1) order by id`, []], // and SECURITY DEFINER
+      [`select id, title from ${k}_plpgsql(1) order by id`, []], // and PL/pgSQL
+      [`select id, title from ${k}_srf(1) with ordinality order by id`, []], // and WITH ORDINALITY
+      [`select id, title from ${k}_limited(1) order by id`, []], // a body with a LIMIT
+      [`select id, title from ${k}_twice(1) order by id`, []], // a body that reads its table twice
     ];
     for (const [text, params] of off) assert.equal(await onPath(text, params), 0, `stays on reruns: ${text}`);
   });
@@ -341,6 +365,68 @@ describe("the delta path", { skip }, () => {
     const single = await sql.watch(one, [1989]);
     await same(single, one, [1989], () => sql.query(`update ${t} set title = 'z' where id = 1989`), rerun, "one row through the view by its key runs");
     await single.close();
+  });
+
+  test("a SQL function in FROM that Postgres inlines: its body drives, a new body is classified anew, and one no longer inlined runs", async () => {
+    const t = await table();
+    const u = await table();
+    const f = `${t}_list`;
+    await sql.query(`create function ${f}(o int) returns table (id int, title text, n int) language sql stable as $$ select id, title, n from ${t} where owner = o $$`);
+    const text = `select id, title, n from ${f}($1) order by n desc, id`;
+    const live = await sql.watch<{ id: number }>(text, [7], { key: (r) => r.id });
+    const ids = () => live.data.map((r) => r.id);
+    await same(live, text, [7], () => sql.query(`update ${t} set n = 9 where id = 47`), delta, "a row moves in the body's order");
+    assert.equal(ids()[0], 47);
+    await same(live, text, [7], () => sql.query(`update ${t} set owner = 7 where id = 8`), delta, "a row enters the body's filter");
+    await same(live, text, [7], () => sql.query(`update ${t} set owner = 8 where id = 87`), delta, "and one leaves it");
+    assert.ok(ids().includes(8) && !ids().includes(87));
+    // A new body that reads another table: the run its change causes classifies the statement anew, and that table drives.
+    await sql.query(`create or replace function ${f}(o int) returns table (id int, title text, n int) language sql stable as $$ select id, title, n + 1 from ${u} where owner = o $$`);
+    await live.sync();
+    assert.deepEqual(live.data, await sql.query(text, [7]), "the new body's rows");
+    await same(live, text, [7], () => sql.query(`update ${u} set n = 9 where id = 47`), delta, "the new body's table drives");
+    await same(live, text, [7], () => sql.query(`update ${t} set n = 10 where id = 127`), { reruns: 0, deltas: 0 }, "the old body's reaches nothing");
+    // Postgres does not inline a STRICT function: the statement calls it, and runs.
+    await sql.query(`alter function ${f}(int) strict`);
+    await live.sync();
+    await same(live, text, [7], () => sql.query(`update ${u} set n = 11 where id = 47`), rerun, "a call runs");
+    await live.close();
+  });
+
+  test("a SQL function called with its arguments named, out of order and with a default: each probe's rows are a fresh run's", async () => {
+    const t = await table();
+    const f = `${t}_named`;
+    // The planner makes a call positional, its defaults added, before it inlines one; so the classification does too.
+    await sql.query(`create function ${f}(lo int, o int, hi int default 1000) returns setof ${t} language sql stable as $$ select * from ${t} where owner = o and n between lo and hi $$`);
+    const text = `select id, title, n from ${f}(o => $1, lo => $2) order by id`;
+    const live = await sql.watch<{ id: number }>(text, [11, 0], { key: (r) => r.id });
+    await same(live, text, [11, 0], () => sql.query(`update ${t} set n = 5, title = 'named' where id = 51`), delta, "a row changes");
+    await same(live, text, [11, 0], () => sql.query(`update ${t} set n = 2000 where id = 91`), delta, "and leaves by the default bound");
+    await same(live, text, [11, 0], () => sql.query(`update ${t} set owner = 11 where id = 12`), delta, "and one enters");
+    await live.close();
+  });
+
+  test("a SQL function Postgres inlines, with EXECUTE revoked from the query's role: the run says so, and no probe serves a row after", async () => {
+    const t = await table();
+    const f = `${t}_mine`;
+    await sql.query(`create function ${f}(o int) returns setof ${t} language sql stable as $$ select * from ${t} where owner = o $$`);
+    await sql.query(`revoke execute on function ${f}(int) from public`);
+    await sql.query(`grant usage on schema public to kyber_delta_reader`);
+    await sql.query(`grant select on ${t} to kyber_delta_reader`);
+    await sql.query(`grant execute on function ${f}(int) to kyber_delta_reader`);
+    const text = `select id, title from ${f}(15) order by id`;
+    const live = await sql.as({ role: "kyber_delta_reader" }).watch<{ id: number }>(text, [], { key: (r) => r.id });
+    const reader = new Reader(live);
+    await reader.next();
+    await costs(live, () => sql.query(`update ${t} set title = 'seen' where id = 15`), delta, "while granted");
+    await sql.query(`revoke execute on function ${f}(int) from kyber_delta_reader`);
+    await sql.query(`update ${t} set title = 'not to be seen' where id = 15`);
+    await assert.rejects(async () => {
+      for (;;) {
+        const b = await reader.next(3000);
+        assert.ok(!JSON.stringify(b.value).includes("not to be seen"), "a probe served a row after EXECUTE went");
+      }
+    }, (e) => e instanceof LiveError && /permission denied/.test(e.message));
   });
 
   test("a partitioned table: a row changes in its partition, moves to another, comes and goes, and a partition is attached", async () => {

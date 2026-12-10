@@ -214,6 +214,11 @@ describe("the live oracle, the delta path", { skip: skip || (standby ? "the delt
       await sql.query("insert into full_rev select a, b, (a + b) % 4, 'f' || a || b from generate_series(1, 10) a, generate_series(1, 6) b");
       await sql.query("analyze items, full_rows, pairs, rev, uidx, full_rev");
       for (const t of Object.keys(tables)) await shadow.query(`create temp table shadow_${t} (like ${t} including defaults)`);
+      // SQL functions Postgres inlines, each with a twin over its shadow: the statements that call them take the path through their bodies.
+      for (const [db, t] of [[sql, ""], [shadow, "shadow_"]] as const) {
+        await db.query(`create function ${t}items_owned(o int) returns table (id int, owner int, rank int, title text) language sql stable as $$ select id, owner, rank, title from ${t}items where owner = o $$`);
+        await db.query(`create function ${t}pairs_owned(o int) returns table (a int, b int, v text) language sql stable begin atomic select a, b, v from ${t}pairs where owner = o; end`);
+      }
     });
     after(async () => {
       try {
@@ -250,6 +255,9 @@ describe("the live oracle, the delta path", { skip: skip || (standby ? "the delt
         { table: "uidx", text: "select v from {} where d = 2 and c = 'c2'", as: { settings: { enable_seqscan: "off" } }, runs: true },
         { table: "uidx", text: "select c, d, v from {} where owner = 1 order by d, c" },
         { table: "full_rev", text: "select a, b, v from {} where owner = 1 order by b, a" },
+        { table: "items", text: "select id, owner, rank from {}_owned($1) order by rank, id", params: [2] },
+        { table: "items", text: "select id, rank, title from {}_owned($1) where rank > 3 order by rank desc nulls last, id limit 3", params: [7] },
+        { table: "pairs", text: "select a, b, v from {}_owned(2) order by b, a" },
       ];
       const on = (s: { text: string; table: string }) => s.text.replaceAll("{}", s.table);
       const before = JSON.parse(((await sql.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s);

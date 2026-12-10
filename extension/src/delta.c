@@ -3,7 +3,7 @@
  *
  * A live query is its statement's result, and running it again is always right. Where the result is, row by row, a function of the rows of one table, the driving table, a change to that table changes the result only in the rows that changed row gives. So the statement itself runs for that row alone: its rewritten query with one more condition, the row's key, planned once by Postgres and run on one executor for every key a batch's commits name (worker.c, probe_prepare). Every value in a new state is the executor's, under the query's role and settings, at the batch's snapshot; the rows no commit named are carried over from the last state; and the rows that came back take their places by the statement's own sort operators, on the sort values the executor returned. A statement is on the path (kyber_delta_classify) when
  *
- * - it is one SELECT whose driving table appears once in it, on a side of its joins that no outer join fills with nulls, and a run's capture finds that table scanned once, a function's body included;
+ * - it is one SELECT whose driving table appears once in it, on a side of its joins that no outer join fills with nulls, and a run's capture finds that table scanned once, a function's body included; a call in its FROM of a SQL function Postgres inlines is classified as the planner plans it, the function's body a subquery in FROM (inline_calls);
  * - it has no aggregate, window, DISTINCT, GROUP BY, set operation, WITH query, OFFSET, locking, set-returning target or volatile function, so that no row of its result depends on another row of the driving table, or on how many came before it;
  * - the driving table's replica identity is a valid unique index, of built-in or enum types, whose columns are among the targets, so that the bytes of a key say which row and a result's rows say their keys;
  * - it has an ORDER BY of target columns, and a run's rows come in an order that is total by it: no two that its sort operators cannot tell apart;
@@ -26,6 +26,8 @@
 #include "catalog/pg_attribute.h"
 #include "catalog/pg_class.h"
 #include "catalog/pg_index.h"
+#include "catalog/pg_language.h"
+#include "catalog/pg_proc.h"
 #include "catalog/pg_type.h"
 #include "common/hashfn.h"
 #include "executor/executor.h"
@@ -33,6 +35,8 @@
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
 #include "nodes/parsenodes.h"
+#include "nodes/pathnodes.h"
+#include "optimizer/clauses.h"
 #include "optimizer/optimizer.h"
 #include "parser/parse_coerce.h"
 #include "parser/parsetree.h"
@@ -47,6 +51,7 @@
 #include "utils/rel.h"
 #include "utils/relcache.h"
 #include "utils/sortsupport.h"
+#include "utils/syscache.h"
 
 #include "kyber.h"
 
@@ -58,7 +63,8 @@ struct DeltaPlan
 	SPIPlanPtr	plan;
 	List	   *queries;		/* the plan source's query list when last found the same */
 	int			generation;		/* the plan source's generation then */
-	Query	   *query;			/* a copy of the rewritten query */
+	Query	   *source;		/* a copy of the rewritten query */
+	Query	   *query;			/* the query classified and probed: the source with each SQL function in its FROM that Postgres inlines inlined (inline_calls) */
 	int			outer;			/* the subquery in FROM (a view) the driving table is in, in the query's range table; 0 for none */
 	int			rtindex;		/* the driving table's, in its query's range table: the subquery's, where there is one */
 	Oid			relid;
@@ -686,6 +692,88 @@ driving_rte(DeltaPlan *p, Query *q, Query **in)
 }
 
 /*
+ * Each call in this query's FROM of a SQL function that Postgres inlines, made the function's body, a subquery in FROM, as the planner makes it before it plans (preprocess_function_rtes): so the body's tables can drive, and the probe, planned from what was classified, reads what a run reads. Postgres's own inliner decides which, as the current role, whose EXECUTE it needs. A function with a support function stays a call: from Postgres 19 that function inlines it, and a planner's state this has none of is its to read. The inliner reads of the planner's state only where to note the plan's dependencies, which the plan cache's own analysis notes for the probe. Returns whether it inlined any.
+ */
+static bool
+inline_calls(Query *q)
+{
+	PlannerGlobal glob;
+	PlannerInfo root;
+	ListCell   *lc;
+	bool		any = false;
+
+	MemSet(&glob, 0, sizeof(glob));
+	NodeSetTag(&glob, T_PlannerGlobal);
+	MemSet(&root, 0, sizeof(root));
+	NodeSetTag(&root, T_PlannerInfo);
+	root.glob = &glob;
+	root.parse = q;
+	root.query_level = 1;
+	foreach(lc, q->rtable)
+	{
+		RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
+		RangeTblFunction *rtfunc;
+		HeapTuple	tp;
+		bool		sql;
+		Query	   *body;
+
+		if (rte->rtekind != RTE_FUNCTION || list_length(rte->functions) != 1)
+			continue;
+		rtfunc = linitial_node(RangeTblFunction, rte->functions);
+		if (!IsA(rtfunc->funcexpr, FuncExpr))
+			continue;
+		tp = SearchSysCache1(PROCOID, ObjectIdGetDatum(((FuncExpr *) rtfunc->funcexpr)->funcid));
+		if (!HeapTupleIsValid(tp))
+			continue;
+		sql = ((Form_pg_proc) GETSTRUCT(tp))->prolang == SQLlanguageId && !OidIsValid(((Form_pg_proc) GETSTRUCT(tp))->prosupport);
+		ReleaseSysCache(tp);
+		if (!sql)
+			continue;
+		/* The inliner takes a call as the planner hands it one: simplified, its named arguments in place and its defaults added (preprocess_function_rtes). */
+		rte->functions = (List *) eval_const_expressions(&root, (Node *) rte->functions);
+#if PG_VERSION_NUM >= 190000
+		body = inline_function_in_from(&root, rte);
+#else
+		body = inline_set_returning_function(&root, rte);
+#endif
+		if (body == NULL)
+			continue;
+		rte->rtekind = RTE_SUBQUERY;
+		rte->subquery = body;
+		rte->security_barrier = false;
+		rte->functions = NIL;
+		rte->funcordinality = false;
+		any = true;
+	}
+	return any;
+}
+
+/* Whether the plan cache's analysis, inlined as it would be now, is what this classification classified: a function's body can change, and with it what the statement reads, while the analysis that calls it stays as it was. */
+static bool
+inlined_same(DeltaPlan *p, Query *source)
+{
+	MemoryContext scratch;
+	MemoryContext old;
+	ListCell   *lc;
+	bool		calls = false;
+	bool		same;
+
+	foreach(lc, source->rtable)
+		if (lfirst_node(RangeTblEntry, lc)->rtekind == RTE_FUNCTION)
+			calls = true;
+	if (!calls)
+		return true;
+	scratch = AllocSetContextCreate(CurrentMemoryContext, "kyber inlining", ALLOCSET_DEFAULT_SIZES);
+	old = MemoryContextSwitchTo(scratch);
+	source = copyObject(source);
+	(void) inline_calls(source);
+	same = equal(source, p->query);
+	MemoryContextSwitchTo(old);
+	MemoryContextDelete(scratch);
+	return same;
+}
+
+/*
  * What a statement's plan says of the path: its classification, or NULL when it stays on reruns.
  * Called in the run's subtransaction, on the plan that is running, as the query's role.
  */
@@ -717,7 +805,9 @@ kyber_delta_classify(SPIPlanPtr spi, MemoryContext parent)
 	p->plan = spi;
 	p->queries = ps->query_list;
 	p->generation = ps->generation;
+	p->source = copyObject(q);
 	p->query = copyObject(q);
+	(void) inline_calls(p->query);
 	p->probation = kyber_delta_probation;
 	ok = classify(p, p->query);
 	MemoryContextSwitchTo(old);
@@ -769,7 +859,7 @@ driving_unchanged(DeltaPlan *p)
 }
 
 /*
- * Whether a classification still says what the plan cache holds of this plan: the same plan, valid, and its analysis the one classified. The analysis is the same while its list and the source's generation are, which moves with each plan built, every analysis anew among them; past that, it is compared whole.
+ * Whether a classification still says what the plan cache holds of this plan: the same plan, valid, and its analysis the one classified. The analysis is the same while its list and the source's generation are, which moves with each plan built, every analysis anew among them; past that, it is compared whole, and so are the bodies of the functions it inlines, as the query's role. A change to such a function makes the plan cache analyze its callers again, and a change to a table only its body reads makes a new generic plan, since the planner notes both of the plan it inlines into.
  */
 bool
 kyber_delta_current(DeltaPlan *p, SPIPlanPtr plan)
@@ -787,7 +877,7 @@ kyber_delta_current(DeltaPlan *p, SPIPlanPtr plan)
 		return false;
 	if (ps->query_list == p->queries && ps->generation == p->generation)
 		return true;
-	if (!equal(linitial(ps->query_list), p->query) || !driving_unchanged(p))
+	if (!equal(linitial(ps->query_list), p->source) || !inlined_same(p, p->source) || !driving_unchanged(p))
 		return false;
 	p->queries = ps->query_list;
 	p->generation = ps->generation;
@@ -817,7 +907,7 @@ kyber_delta_tie(DeltaPlan *p, SPIPlanPtr plan)
 	if (list_length(sources) != 1)
 		return false;
 	ps = linitial(sources);
-	if (!ps->is_valid || list_length(ps->query_list) != 1 || !equal(linitial(ps->query_list), p->query) || !driving_unchanged(p))
+	if (!ps->is_valid || list_length(ps->query_list) != 1 || !equal(linitial(ps->query_list), p->source) || !inlined_same(p, p->source) || !driving_unchanged(p))
 		return false;
 	p->plan = plan;
 	p->queries = ps->query_list;

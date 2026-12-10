@@ -1,8 +1,8 @@
 // A fuzz of statements on the delta path across table layouts: keys of many types, their index's column order against their numbers, a dropped column, stored and virtual generated columns, columns added with a default, each replica identity. After each round of transactions every result must equal a fresh run. It found what the oracle's fixed statements did not.
 //
-//   FUZZ_PG=postgres://… [FUZZ_SHAPE=table|partitioned|view] env -u NODE_COMPAT nub bench/delta-fuzz.ts <seed> <rounds>
+//   FUZZ_PG=postgres://… [FUZZ_SHAPE=table|partitioned|view|function] env -u NODE_COMPAT nub bench/delta-fuzz.ts <seed> <rounds>
 //
-// FUZZ_PG names a server with kyber preloaded; it makes and drops a database of its own. A seed picks one layout. FUZZ_SHAPE makes the table one partitioned by hash of its key's first column, or has the statements read it through a view. It exits nonzero on a difference.
+// FUZZ_PG names a server with kyber preloaded; it makes and drops a database of its own. A seed picks one layout. FUZZ_SHAPE makes the table one partitioned by hash of its key's first column, or has the statements read it through a view, or through a SQL function Postgres inlines. It exits nonzero on a difference.
 import { Postgres } from "../src/index.ts";
 
 const base = process.env.FUZZ_PG;
@@ -92,7 +92,9 @@ await db.query("alter table t add column dflt text default 'was missing'");
 await db.query("alter table t add column dfln int default 7");
 await db.query("analyze t");
 if (shape === "view") await db.query(`create view v ${maybe(0.5) ? "with (security_barrier) " : ""}as select * from t where coalesce(i, 0) > -100`);
-const from = shape === "view" ? "v" : "t";
+if (shape === "function") await db.query(`create function f(lo int) returns setof t language sql stable as $$ select * from t where coalesce(i, 0) > lo $$`);
+// Half the seeds name the function's argument: the planner makes a call positional before it inlines it.
+const from = shape === "view" ? "v" : shape === "function" ? (seed % 2 ? "f(lo => -100)" : "f(-100)") : "t";
 const exprs = ["st + 1", "dfln + 1", "upper(dflt)", ...(pg18 ? ["vt + 1"] : []), "i + 1", "upper(tx)", "coalesce(tx, 'none')", "nullif(i, 3)", "case when i > 3 then 'big' when i is null then 'null' else 'small' end", "greatest(i, 3)", "i::text", "f::text", "n::text", "array[i, 5]", "length(big)", "md5(big)", "tx || '-'", "i is null", "not b", "lower(tci)", "m::text", "d::text", "ts::text", "(i * 2)::float8", "abs(i)", "j::text", "left(tx, 1)"];
 const sortable = ["st", "dflt", "dfln", ...(pg18 ? ["vt"] : []), "i", "f", "n", "tx", "tsv", "tci", "c", "m", "d", "ts", "gen", "b", "arr", "p"];
 const quals = ["st >= 0", "dfln = 7", "dflt = 'was missing'", ...(pg18 ? ["vt > 0"] : []), "i > 2", "i <= 5", "i is null", "i is not null", "f >= 0", "f = 0", "n > 1", "n = 1", "tx > 'B'", "tx = 'a'", "tx <> 'a'", "tsv < 'b'", "tci = 'a'", "c = 'a'", "m >= 'ok'", "b", "not b", "b is true", "gen > 2", "p > 1", "d >= '2024-01-01'", "ts >= '2024-01-01'", "i = any('{1,2,3}')", "i in (1, 2)", "tx is distinct from 'a'", "coalesce(i, 0) = 0"];
