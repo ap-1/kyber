@@ -330,6 +330,12 @@ export const delivery = { fast: true };
 /** Why a statement cannot be live, or why a live query stopped. */
 export class LiveError extends Error {
   override name = "LiveError";
+  /** The SQLSTATE of the statement's own failure, where a run of it in the worker failed: `42501`, or one its function raised (`PT403`). */
+  readonly code: string | undefined;
+  constructor(message: string, options?: { cause?: unknown; code?: string | undefined }) {
+    super(message, options?.cause === undefined ? undefined : { cause: options.cause });
+    this.code = options?.code;
+  }
 }
 
 /** What `watch()` rejects with where a statement's `check` found its parameters' types changed: made again, it is subscribed again. */
@@ -3132,7 +3138,7 @@ class Server {
     if (typeof body.error === "string") {
       this.#ids.delete(sub);
       this.#byId.delete(id);
-      this.#fail(sub, new LiveError(body.error));
+      this.#fail(sub, new LiveError(body.error, { code: typeof body.code === "string" ? body.code : undefined }));
       return;
     }
     const txids = (body.txids as string[]) ?? [];
