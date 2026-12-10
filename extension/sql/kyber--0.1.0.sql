@@ -84,6 +84,16 @@ CREATE FUNCTION kyber.ivm_agg_sync(view_id bigint) RETURNS text
 CREATE FUNCTION kyber.ivm_agg_unregister(view_id bigint) RETURNS void
   AS 'MODULE_PATHNAME', 'kyber_ivm_agg_unregister' LANGUAGE C VOLATILE STRICT;
 
+-- General SQL-driven Z-Set IVM (single-table multi-agg/GROUP BY/DISTINCT/HAVING/ORDER BY/LIMIT/RLS + 2-table INNER JOIN ENR bilinear delta)
+CREATE FUNCTION kyber.ivm_sql_register(view_id bigint, sql text, params text[] DEFAULT NULL, settings text[] DEFAULT NULL, as_role regrole DEFAULT NULL) RETURNS text
+  AS 'MODULE_PATHNAME', 'kyber_ivm_sql_register' LANGUAGE C VOLATILE;
+
+CREATE FUNCTION kyber.ivm_sql_sync(view_id bigint) RETURNS text
+  AS 'MODULE_PATHNAME', 'kyber_ivm_sql_sync' LANGUAGE C VOLATILE STRICT;
+
+CREATE FUNCTION kyber.ivm_sql_unregister(view_id bigint) RETURNS void
+  AS 'MODULE_PATHNAME', 'kyber_ivm_sql_unregister' LANGUAGE C VOLATILE STRICT;
+
 -- Unified Gear 1 (LogicalFeed) bridge for kyber-proxy on vanilla Postgres 14-19
 CREATE FUNCTION kyber.logical_init(slot_name text DEFAULT NULL) RETURNS pg_lsn
   AS 'MODULE_PATHNAME', 'kyber_logical_init' LANGUAGE C VOLATILE;
@@ -111,6 +121,9 @@ REVOKE EXECUTE ON FUNCTION kyber.ivm_delta_join(text, bigint[], text[], text[]) 
 REVOKE EXECUTE ON FUNCTION kyber.ivm_agg_register(bigint, regclass, text, text, text, text) FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION kyber.ivm_agg_sync(bigint) FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION kyber.ivm_agg_unregister(bigint) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION kyber.ivm_sql_register(bigint, text, text[], text[], regrole) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION kyber.ivm_sql_sync(bigint) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION kyber.ivm_sql_unregister(bigint) FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION kyber.logical_init(text) FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION kyber.logical_set(bigint, text) FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION kyber.logical_drop(bigint) FROM PUBLIC;

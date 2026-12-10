@@ -130,8 +130,8 @@ struct LiveQuery {
     initialized: bool,
     init_tx: watch::Sender<InitStatus>,
     subscribers: HashMap<u64, mpsc::Sender<ServerFrame>>,
-    /// If backed by Gear 2 Z-Set IVM, holds the watched relation OID.
-    ivm_rel_oid: Option<u32>,
+    /// If backed by Gear 2 Z-Set IVM, holds all watched leaf relation OIDs (1 for single table, N for partitions/joins).
+    ivm_rel_oids: Vec<u32>,
     /// Set when a commit invalidates this query.
     dirty: bool,
     /// Set while an executor worker is running `watch_exec` or `ivm_agg_sync` for this query.
@@ -295,12 +295,15 @@ impl CoordinatorState {
         g.queries.get(&query_id).map(|q| q.key.clone())
     }
 
-    /// Mark a query as backed by Gear 2 Z-Set IVM watching `rel_oid`.
-    pub fn mark_query_ivm(&self, query_id: i64, rel_oid: u32) {
+    /// Mark a query as backed by Gear 2 Z-Set IVM watching `rel_oids`.
+    /// Record the table OIDs watched by an IVM view. Returns `true` if the coordinator has
+    /// already observed a commit past `reg_csn` (meaning a catch-up IVM sync is needed).
+    pub fn mark_query_ivm(&self, query_id: i64, rel_oids: Vec<u32>, reg_csn: u64) -> bool {
         let mut g = self.inner.lock().unwrap();
         if let Some(q) = g.queries.get_mut(&query_id) {
-            q.ivm_rel_oid = Some(rel_oid);
+            q.ivm_rel_oids = rel_oids;
         }
+        g.latest_csn > reg_csn
     }
 
     /// Clear the IVM flag on a query (e.g., on fallback to standard `watch_exec`).
@@ -308,7 +311,9 @@ impl CoordinatorState {
     pub fn clear_query_ivm(&self, query_id: i64) -> bool {
         let mut g = self.inner.lock().unwrap();
         if let Some(q) = g.queries.get_mut(&query_id) {
-            q.ivm_rel_oid.take().is_some()
+            let was = !q.ivm_rel_oids.is_empty();
+            q.ivm_rel_oids.clear();
+            was
         } else {
             false
         }
@@ -319,7 +324,7 @@ impl CoordinatorState {
         let g = self.inner.lock().unwrap();
         g.queries
             .get(&query_id)
-            .map(|q| q.ivm_rel_oid.is_some())
+            .map(|q| !q.ivm_rel_oids.is_empty())
             .unwrap_or(false)
     }
 
@@ -374,7 +379,7 @@ impl CoordinatorState {
                 initialized: false,
                 init_tx,
                 subscribers: HashMap::new(),
-                ivm_rel_oid: None,
+                ivm_rel_oids: Vec::new(),
                 dirty: false,
                 in_flight: false,
                 dirty_since_csn: 0,
@@ -574,17 +579,19 @@ impl CoordinatorState {
                         if touched.contains(&q.query_id) {
                             continue;
                         }
-                        if let Some(rel_oid) = q.ivm_rel_oid {
-                            if rel_oid == 0 || changed_rels.contains(&rel_oid) {
-                                touched.insert(q.query_id);
-                                hit_count += 1;
-                                Self::mark_query_dirty(
-                                    q,
-                                    csn,
-                                    xid_str.as_deref(),
-                                    &mut to_dispatch,
-                                );
-                            }
+                        if !q.ivm_rel_oids.is_empty()
+                            && q.ivm_rel_oids
+                                .iter()
+                                .any(|&oid| oid == 0 || changed_rels.contains(&oid))
+                        {
+                            touched.insert(q.query_id);
+                            hit_count += 1;
+                            Self::mark_query_dirty(
+                                q,
+                                csn,
+                                xid_str.as_deref(),
+                                &mut to_dispatch,
+                            );
                         }
                     }
                 }
@@ -1219,7 +1226,7 @@ mod tests {
         state.handle_ring_frame(2, 0, false, &[q1]);
         assert!(rerun_rx.try_recv().is_err()); // waits until initialized
 
-        state.mark_query_ivm(q1, 16384);
+        state.mark_query_ivm(q1, vec![16384], 0);
         state
             .finish_initial_subscribe(q1, Ok(sample_result(1, vec![vec![Some("0".into())]])), tx1)
             .unwrap();

@@ -28,7 +28,7 @@ fn usage() -> &'static str {
        --executors <N>        Parallel executor pool size (default: 8)\n\
        --recycle-after <N>    Recycle each executor connection after N queries (default: 5000)\n\
        --mode <mode>          Change feed mode: auto, ring, or logical (default: auto)\n\
-       --ivm                  Maintain the proxy's own user's single-table aggregates by Z-Set IVM on the ring\n\
+       --ivm                  Maintain eligible aggregates, DISTINCT, and 2-table INNER JOINs by Z-Set IVM on the ring\n\
                               (experimental: a commit made while a view registers can be missed)\n\
        -h, --help             Show this help message\n\
      \n\

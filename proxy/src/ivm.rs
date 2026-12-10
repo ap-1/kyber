@@ -55,6 +55,75 @@ pub struct IvmAggSpec {
     pub order_by: Option<(IvmOrderTarget, IvmOrderDir)>,
 }
 
+/// JSON payload returned by `SELECT kyber.ivm_sql_register(...)`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct IvmSqlRegisterReply {
+    pub supported: bool,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub view_id: i64,
+    #[serde(default)]
+    pub rel_oids: Vec<u32>,
+    #[serde(default)]
+    pub cols: Vec<ColumnDef>,
+    #[serde(default)]
+    pub rows: Vec<Row>,
+    #[serde(default)]
+    pub csn: u64,
+    #[serde(default)]
+    pub settle: Option<SettleWindow>,
+}
+
+impl IvmSqlRegisterReply {
+    pub fn into_watch_exec_result(self) -> WatchExecResult {
+        WatchExecResult {
+            csn: self.csn,
+            locks: 0,
+            cols: self.cols,
+            rows: self.rows,
+            mode: Some("ivm".to_string()),
+            readset: None,
+            rerun: false,
+            settle: self.settle,
+        }
+    }
+}
+
+/// JSON payload returned by `SELECT kyber.ivm_sql_sync(...)`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct IvmSqlSyncReply {
+    #[allow(dead_code)]
+    pub view_id: i64,
+    #[serde(default)]
+    pub overrun: bool,
+    #[serde(default)]
+    pub cols: Vec<ColumnDef>,
+    #[serde(default)]
+    pub rows: Vec<Row>,
+    #[serde(default)]
+    pub csn: u64,
+    #[serde(default)]
+    pub settle: Option<SettleWindow>,
+}
+
+impl IvmSqlSyncReply {
+    pub fn into_watch_exec_result(self) -> WatchExecResult {
+        WatchExecResult {
+            csn: self.csn,
+            locks: 0,
+            cols: self.cols,
+            rows: self.rows,
+            mode: Some("ivm".to_string()),
+            readset: None,
+            rerun: false,
+            settle: self.settle,
+        }
+    }
+}
+
 /// JSON payload returned by `SELECT kyber.ivm_agg_register(...)`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct IvmRegisterReply {
