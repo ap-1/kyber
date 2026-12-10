@@ -2,9 +2,10 @@ use crate::diff::{compute_edits, hash_rows, ColumnDef, Row};
 use crate::feed::FeedMode;
 use crate::protocol::{ServerFrame, SharedDelta, StatsReply};
 use serde::Deserialize;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
+use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, watch};
 
 /// Canonical deduplication key for a live query across all connected clients.
@@ -17,8 +18,9 @@ pub struct QueryKey {
 }
 
 /// JSON payload returned by `SELECT kyber.watch_exec(...)` (or synthesized by IVM).
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct WatchExecResult {
+    /// On the ring, the CSN read before the run's snapshot: every commit at or below it is one the rows show.
     pub csn: u64,
     #[serde(default)]
     pub locks: i32,
@@ -28,7 +30,50 @@ pub struct WatchExecResult {
     pub mode: Option<String>,
     #[serde(default)]
     pub readset: Option<String>,
+    /// A transaction the run did not show committed before its watch locks were in place: the rows are already stale.
+    #[serde(default)]
+    pub rerun: bool,
+    /// Transactions the run did not show, still in progress when its watch locks were in place.
+    #[serde(default)]
+    pub settle: Option<SettleWindow>,
 }
+
+/// The transactions a run's snapshot did not show that may have written before its watch locks were in place,
+/// as `kyber.watch_exec` reports them: those in progress when the snapshot was taken (`xip`) and those started
+/// from its `xmax` until the locks were (`until`), all full xids. Their writes reached no lock, so a commit of
+/// one reaches the query by its xid, in a ring frame flagged settle, as the worker's settle step takes it.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+pub struct SettleWindow {
+    pub until: u64,
+    pub xmax: u64,
+    #[serde(default)]
+    pub xip: Vec<u64>,
+}
+
+impl SettleWindow {
+    /// Whether a commit of `xid`, a 32-bit xid as the ring reports it, is one the run did not show.
+    pub fn covers(&self, xid: i64) -> bool {
+        if xid <= 0 {
+            return false;
+        }
+        let delta = (xid as u32).wrapping_sub(self.until as u32) as i32 as i64;
+        let full = (self.until as i64 + delta) as u64;
+        full < self.until && (full >= self.xmax || self.xip.contains(&full))
+    }
+}
+
+/// A commit that dirtied a query, waiting to be named by the delivery of a run that shows it.
+#[derive(Debug, Clone)]
+struct PendingCommit {
+    csn: u64,
+    txid: Option<String>,
+    /// It arrived while a run was in flight, which may not show it.
+    during_run: bool,
+}
+
+/// Settle-flagged frames kept for the runs in flight: a commit a run's settle window covers can arrive before
+/// the run returns its window. Past this many the oldest go, and a run that might have needed one runs again.
+const SETTLE_LOG_CAP: usize = 65_536;
 
 /// JSON payload returned by `SELECT kyber.core_info()`.
 #[derive(Debug, Clone, Deserialize)]
@@ -93,10 +138,12 @@ struct LiveQuery {
     in_flight: bool,
     /// Earliest CSN that dirtied this query since it was last clean (0 when clean).
     dirty_since_csn: u64,
-    /// Highest CSN that dirtied this query.
-    pending_csn: u64,
-    /// Committed transaction IDs accumulated for the next rerun delivery.
-    pending_txids: Vec<String>,
+    /// The commits that dirtied it, each named by the first delivery whose run shows it.
+    pending: Vec<PendingCommit>,
+    /// Its last run's settle window, until the next run replaces it.
+    settle: Option<SettleWindow>,
+    /// Subscribers a delta could not be queued for: they take no more deltas until the whole state reaches them (`resync`).
+    lagged: HashSet<u64>,
 }
 
 struct Inner {
@@ -108,6 +155,47 @@ struct Inner {
     next_sub_id: u64,
     latest_csn: u64,
     processed_csn: u64,
+    /// (csn, xid) of each settle-flagged frame, for runs still in flight (SETTLE_LOG_CAP).
+    settle_log: VecDeque<(u64, i64)>,
+    /// The highest CSN dropped from `settle_log`.
+    settle_log_floor: u64,
+    /// The queries holding a settle window.
+    settling: HashSet<i64>,
+}
+
+/// What a finished run settles for its query: the pending commits it shows, and whether it must run again
+/// (a pending commit it does not show, a commit it was told of by `rerun`, or one its settle window covers that
+/// arrived while it ran), from which CSN on.
+fn settle_run(
+    q: &mut LiveQuery,
+    exec: &WatchExecResult,
+    settle_log: &VecDeque<(u64, i64)>,
+    settle_log_floor: u64,
+) -> (Vec<PendingCommit>, Option<u64>) {
+    // On the ring a run shows every commit at or below its CSN; elsewhere, every commit that arrived before it was dispatched.
+    let ring = exec.mode.as_deref() == Some("ring");
+    let (shown, mut rest): (Vec<_>, Vec<_>) = std::mem::take(&mut q.pending)
+        .into_iter()
+        .partition(|p| if ring { p.csn <= exec.csn } else { !p.during_run });
+    let missed = match exec.settle {
+        Some(ref w) => {
+            settle_log_floor > exec.csn
+                || settle_log.iter().any(|&(csn, xid)| csn > exec.csn && w.covers(xid))
+        }
+        None => false,
+    };
+    q.settle = exec.settle.clone();
+    let mut since = rest.iter().map(|p| p.csn).min();
+    if exec.rerun || missed {
+        // Such a commit was not shown, so it came after the run's CSN.
+        since = Some(since.map_or(exec.csn + 1, |s| s.min(exec.csn + 1)));
+    }
+    // The next run starts after everything still pending.
+    for p in &mut rest {
+        p.during_run = false;
+    }
+    q.pending = rest;
+    (shown, since)
 }
 
 pub struct StatsCounters {
@@ -139,12 +227,13 @@ pub struct CoordinatorState {
     pub stats: StatsCounters,
     processed_tx: watch::Sender<u64>,
     rerun_tx: mpsc::UnboundedSender<i64>,
+    me: Weak<CoordinatorState>,
 }
 
 impl CoordinatorState {
     pub fn new(rerun_tx: mpsc::UnboundedSender<i64>) -> Arc<Self> {
         let (processed_tx, _) = watch::channel(0u64);
-        Arc::new(Self {
+        Arc::new_cyclic(|me| Self {
             inner: Mutex::new(Inner {
                 mode: FeedMode::Ring,
                 by_key: HashMap::new(),
@@ -154,10 +243,14 @@ impl CoordinatorState {
                 next_sub_id: 1,
                 latest_csn: 0,
                 processed_csn: 0,
+                settle_log: VecDeque::new(),
+                settle_log_floor: 0,
+                settling: HashSet::new(),
             }),
             stats: StatsCounters::default(),
             processed_tx,
             rerun_tx,
+            me: me.clone(),
         })
     }
 
@@ -279,8 +372,9 @@ impl CoordinatorState {
                 dirty: false,
                 in_flight: false,
                 dirty_since_csn: 0,
-                pending_csn: 0,
-                pending_txids: Vec::new(),
+                pending: Vec::new(),
+                settle: None,
+                lagged: HashSet::new(),
             },
         );
         SubscribePlan::RunInitial { query_id: qid }
@@ -302,13 +396,19 @@ impl CoordinatorState {
                     g.next_sub_id += 1;
 
                     let hashes = hash_rows(&exec.rows);
-                    let cols = Arc::new(exec.cols);
-                    let rows = Arc::new(exec.rows);
-
-                    let q = match g.queries.get_mut(&query_id) {
+                    let inner = &mut *g;
+                    let q = match inner.queries.get_mut(&query_id) {
                         Some(q) => q,
                         None => return Err("query removed during initialization".to_string()),
                     };
+                    // The first state names no commit: what it shows is dropped, what it does not is run again for.
+                    let (_shown, since) =
+                        settle_run(q, &exec, &inner.settle_log, inner.settle_log_floor);
+                    if q.settle.is_some() {
+                        inner.settling.insert(query_id);
+                    }
+                    let cols = Arc::new(exec.cols);
+                    let rows = Arc::new(exec.rows);
                     q.cols = Arc::clone(&cols);
                     q.rows = Arc::clone(&rows);
                     q.row_hashes = hashes;
@@ -318,12 +418,15 @@ impl CoordinatorState {
                     q.subscribers.insert(sub_id, client_tx);
                     q.init_tx.send_replace(InitStatus::Ready);
 
-                    // If a commit hit this query between snapshot and registration (e.g. from
-                    // Gear 1 logical_set's report_recent), immediately trigger a catch-up rerun!
-                    if q.dirty {
-                        q.dirty = false;
+                    // A commit the run did not show (on Gear 1, one logical_set's report_recent
+                    // found) dirtied it while it ran: run again at once.
+                    q.dirty = false;
+                    if let Some(since) = since {
                         q.in_flight = true;
+                        q.dirty_since_csn = since;
                         dispatch_rerun = true;
+                    } else {
+                        q.dirty_since_csn = 0;
                     }
 
                     g.sub_to_query.insert(sub_id, query_id);
@@ -344,8 +447,10 @@ impl CoordinatorState {
                 Err(msg) => {
                     if let Some(q) = g.queries.remove(&query_id) {
                         g.by_key.remove(&q.key);
+                        g.settling.remove(&query_id);
                         q.init_tx.send_replace(InitStatus::Failed(msg.clone()));
                     }
+                    self.recompute_processed_csn_locked(&mut g);
                     Err(msg)
                 }
             }
@@ -395,6 +500,7 @@ impl CoordinatorState {
         let qid = g.sub_to_query.remove(&sub_id)?;
         let should_remove = if let Some(q) = g.queries.get_mut(&qid) {
             q.subscribers.remove(&sub_id);
+            q.lagged.remove(&sub_id);
             q.subscribers.is_empty()
         } else {
             false
@@ -402,6 +508,7 @@ impl CoordinatorState {
         if should_remove {
             if let Some(q) = g.queries.remove(&qid) {
                 g.by_key.remove(&q.key);
+                g.settling.remove(&qid);
             }
             self.recompute_processed_csn_locked(&mut g);
             return Some(qid);
@@ -417,10 +524,11 @@ impl CoordinatorState {
         invalidate_all: bool,
         hit_ids: &[i64],
     ) {
-        self.handle_ring_frame_with_rels(csn, xid, invalidate_all, hit_ids, &[]);
+        self.handle_ring_frame_with_rels(csn, xid, invalidate_all, hit_ids, &[], false);
     }
 
-    /// Process a committed frame including `changed_rels` OIDs (for Gear 2 IVM queries).
+    /// Process a committed frame including `changed_rels` OIDs (for Gear 2 IVM queries). `settle` is the
+    /// frame's settle flag: its xid may be one a run's snapshot did not show and its watch locks missed.
     pub fn handle_ring_frame_with_rels(
         &self,
         csn: u64,
@@ -428,6 +536,7 @@ impl CoordinatorState {
         invalidate_all: bool,
         hit_ids: &[i64],
         changed_rels: &[u32],
+        settle: bool,
     ) {
         let mut to_dispatch: Vec<i64> = Vec::new();
         let xid_str = if xid > 0 { Some(xid.to_string()) } else { None };
@@ -461,6 +570,7 @@ impl CoordinatorState {
                         }
                         if let Some(rel_oid) = q.ivm_rel_oid {
                             if rel_oid == 0 || changed_rels.contains(&rel_oid) {
+                                touched.insert(q.query_id);
                                 hit_count += 1;
                                 Self::mark_query_dirty(
                                     q,
@@ -470,6 +580,28 @@ impl CoordinatorState {
                                 );
                             }
                         }
+                    }
+                }
+                if settle && xid > 0 {
+                    let inner = &mut *g;
+                    for qid in inner.settling.iter() {
+                        if touched.contains(qid) {
+                            continue;
+                        }
+                        if let Some(q) = inner.queries.get_mut(qid) {
+                            if q.settle.as_ref().is_some_and(|w| w.covers(xid)) {
+                                hit_count += 1;
+                                Self::mark_query_dirty(q, csn, xid_str.as_deref(), &mut to_dispatch);
+                            }
+                        }
+                    }
+                }
+            }
+            if settle && xid > 0 {
+                g.settle_log.push_back((csn, xid));
+                if g.settle_log.len() > SETTLE_LOG_CAP {
+                    if let Some((dropped, _)) = g.settle_log.pop_front() {
+                        g.settle_log_floor = g.settle_log_floor.max(dropped);
                     }
                 }
             }
@@ -515,13 +647,17 @@ impl CoordinatorState {
         } else if q.dirty_since_csn == 0 || (csn > 0 && csn < q.dirty_since_csn) {
             q.dirty_since_csn = csn;
         }
-        if csn > q.pending_csn {
-            q.pending_csn = csn;
-        }
-        if let Some(x) = xid {
-            if q.pending_txids.last().map(|s| s.as_str()) != Some(x) {
-                q.pending_txids.push(x.to_string());
-            }
+        let during_run = q.in_flight || !q.initialized;
+        let same = q
+            .pending
+            .last()
+            .is_some_and(|p| p.csn == csn && p.txid.as_deref() == xid);
+        if !same {
+            q.pending.push(PendingCommit {
+                csn,
+                txid: xid.map(str::to_string),
+                during_run,
+            });
         }
         if !q.initialized || q.in_flight {
             // If still initializing, finish_initial_subscribe will dispatch the catch-up rerun.
@@ -542,12 +678,13 @@ impl CoordinatorState {
         self.stats.reruns.fetch_add(1, Ordering::Relaxed);
 
         let mut re_enqueue = false;
-        let mut fanout: Vec<(u64, mpsc::Sender<ServerFrame>, ServerFrame)> = Vec::new();
-        let mut dead_subs: Vec<u64> = Vec::new();
+        let mut lagging: Vec<(u64, mpsc::Sender<ServerFrame>)> = Vec::new();
+        let mut errors: Vec<(mpsc::Sender<ServerFrame>, ServerFrame)> = Vec::new();
 
         {
             let mut g = self.inner.lock().unwrap();
-            let q = match g.queries.get_mut(&query_id) {
+            let inner = &mut *g;
+            let q = match inner.queries.get_mut(&query_id) {
                 Some(q) => q,
                 None => {
                     self.recompute_processed_csn_locked(&mut g);
@@ -559,8 +696,26 @@ impl CoordinatorState {
                 Ok(exec) => {
                     let new_hashes = hash_rows(&exec.rows);
                     let schema_changed = *q.cols != exec.cols;
-                    let txids = std::mem::take(&mut q.pending_txids);
-                    let delivery_csn = exec.csn.max(q.pending_csn);
+                    // A delivery names the commits its rows show and is labeled with no later position.
+                    let (shown, since) =
+                        settle_run(q, &exec, &inner.settle_log, inner.settle_log_floor);
+                    if q.settle.is_some() {
+                        inner.settling.insert(query_id);
+                    } else {
+                        inner.settling.remove(&query_id);
+                    }
+                    let mut txids: Vec<String> = Vec::new();
+                    for t in shown.iter().filter_map(|p| p.txid.as_ref()) {
+                        if !txids.contains(t) {
+                            txids.push(t.clone());
+                        }
+                    }
+                    let delivery_csn = if exec.mode.as_deref() == Some("ring") {
+                        exec.csn.max(q.csn)
+                    } else {
+                        let named = shown.iter().map(|p| p.csn).max().unwrap_or(0);
+                        exec.csn.max(q.csn).max(named)
+                    };
 
                     let shared_delta = if schema_changed {
                         Some(SharedDelta::from_schema_change(
@@ -584,33 +739,40 @@ impl CoordinatorState {
                     q.csn = delivery_csn;
                     q.locks = exec.locks;
 
+                    // Queued under the lock, so each subscriber's deltas are in the order of the states they lead
+                    // to. One whose queue is full misses this delta, so it takes no later one until the whole
+                    // state reaches it. A closed queue is its connection ending, whose cleanup unsubscribes.
                     if let Some(shared) = shared_delta {
                         for (&sub_id, tx) in &q.subscribers {
-                            fanout.push((
+                            if q.lagged.contains(&sub_id) {
+                                continue;
+                            }
+                            let frame = ServerFrame::Delta {
                                 sub_id,
-                                tx.clone(),
-                                ServerFrame::Delta {
-                                    sub_id,
-                                    shared: shared.clone(),
-                                },
-                            ));
+                                shared: shared.clone(),
+                            };
+                            if let Err(TrySendError::Full(_)) = tx.try_send(frame) {
+                                lagging.push((sub_id, tx.clone()));
+                            }
+                        }
+                        for (sub_id, _) in &lagging {
+                            q.lagged.insert(*sub_id);
                         }
                     }
 
-                    // If another commit with CSN > exec.csn arrived while we ran, rerun again.
-                    if q.dirty && q.pending_csn > exec.csn {
-                        q.dirty = false;
+                    // A commit the run did not show dirtied it: run again.
+                    q.dirty = false;
+                    if let Some(since) = since {
                         q.in_flight = true;
-                        q.dirty_since_csn = q.pending_csn;
+                        q.dirty_since_csn = since;
                         re_enqueue = true;
                     } else {
-                        q.dirty = false;
                         q.in_flight = false;
                         q.dirty_since_csn = 0;
                     }
 
-                    if delivery_csn > g.latest_csn {
-                        g.latest_csn = delivery_csn;
+                    if delivery_csn > inner.latest_csn {
+                        inner.latest_csn = delivery_csn;
                     }
                 }
                 Err(msg) => {
@@ -619,17 +781,18 @@ impl CoordinatorState {
                     q.dirty = false;
                     q.in_flight = false;
                     q.dirty_since_csn = 0;
-                    q.pending_txids.clear();
+                    q.pending.clear();
+                    q.settle = None;
+                    inner.settling.remove(&query_id);
                     for (&sub_id, tx) in &q.subscribers {
-                        fanout.push((
-                            sub_id,
-                            tx.clone(),
-                            ServerFrame::Error(crate::protocol::ErrorReply {
-                                req_id: None,
-                                sub_id: Some(sub_id),
-                                message: msg.clone(),
-                            }),
-                        ));
+                        let frame = ServerFrame::Error(crate::protocol::ErrorReply {
+                            req_id: None,
+                            sub_id: Some(sub_id),
+                            message: msg.clone(),
+                        });
+                        if let Err(TrySendError::Full(frame)) = tx.try_send(frame) {
+                            errors.push((tx.clone(), frame));
+                        }
                     }
                 }
             }
@@ -637,19 +800,35 @@ impl CoordinatorState {
             self.recompute_processed_csn_locked(&mut g);
         }
 
-        // Fan out outside the state lock!
-        for (sub_id, tx, frame) in fanout {
-            if tx.try_send(frame).is_err() && tx.is_closed() {
-                dead_subs.push(sub_id);
+        // What a full queue could not take now, it takes once it has room.
+        if let Some(me) = self.me.upgrade() {
+            for (sub_id, tx) in lagging {
+                tokio::spawn(Arc::clone(&me).resync(query_id, sub_id, tx));
             }
         }
-
-        for sub_id in dead_subs {
-            self.unsubscribe(sub_id);
+        for (tx, frame) in errors {
+            tokio::spawn(async move {
+                let _ = tx.send(frame).await;
+            });
         }
 
         if re_enqueue {
             let _ = self.rerun_tx.send(query_id);
+        }
+    }
+
+    /// A lagged subscriber's whole state, as a delta of all its rows, once its queue has room: the query's state
+    /// when it is sent, which the deltas queued after it lead on from.
+    async fn resync(self: Arc<Self>, query_id: i64, sub_id: u64, tx: mpsc::Sender<ServerFrame>) {
+        let Ok(permit) = tx.reserve().await else {
+            return;
+        };
+        let mut g = self.inner.lock().unwrap();
+        if let Some(q) = g.queries.get_mut(&query_id) {
+            if q.lagged.remove(&sub_id) && q.subscribers.contains_key(&sub_id) {
+                let shared = SharedDelta::from_schema_change(q.csn, &[], &q.cols, &q.rows);
+                permit.send(ServerFrame::Delta { sub_id, shared });
+            }
         }
     }
 
@@ -712,8 +891,7 @@ mod tests {
             locks: 2,
             cols: vec![("id".to_string(), 23)],
             rows,
-            mode: None,
-            readset: None,
+            ..Default::default()
         }
     }
 
@@ -846,6 +1024,154 @@ mod tests {
         assert_eq!(state.snapshot_stats().processed_csn, 13);
     }
 
+    fn ring_result(csn: u64, rows: Vec<Row>) -> WatchExecResult {
+        WatchExecResult {
+            mode: Some("ring".to_string()),
+            ..sample_result(csn, rows)
+        }
+    }
+
+    fn delta_of(frame: ServerFrame) -> serde_json::Value {
+        match frame {
+            ServerFrame::Delta { sub_id, shared } => {
+                serde_json::from_slice(&shared.encode_for_sub(sub_id)).unwrap()
+            }
+            _ => panic!("expected a delta"),
+        }
+    }
+
+    fn ring_query(state: &CoordinatorState, tx: mpsc::Sender<ServerFrame>, csn: u64) -> i64 {
+        let q = match state.begin_subscribe(sample_key("SELECT id FROM t"), tx.clone()) {
+            SubscribePlan::RunInitial { query_id } => query_id,
+            _ => panic!(),
+        };
+        state
+            .finish_initial_subscribe(q, Ok(ring_result(csn, vec![])), tx)
+            .unwrap();
+        q
+    }
+
+    #[test]
+    fn a_delivery_names_only_the_commits_its_run_shows() {
+        let (rerun_tx, mut rerun_rx) = mpsc::unbounded_channel();
+        let state = CoordinatorState::new(rerun_tx);
+        state.init_csn(5);
+        let (tx, mut rx) = mpsc::channel(16);
+        let q = ring_query(&state, tx, 5);
+
+        // CSN 6 dispatches a run; CSN 8 arrives while it runs, and the run's position is 7.
+        state.handle_ring_frame(6, 600, false, &[q]);
+        assert_eq!(rerun_rx.try_recv().unwrap(), q);
+        state.handle_ring_frame(8, 800, false, &[q]);
+        state.complete_rerun(q, Ok(ring_result(7, vec![vec![Some("1".into())]])));
+        let d = delta_of(rx.try_recv().unwrap());
+        assert_eq!(d["csn"], 7, "labeled with the run's own position, not a later commit's");
+        assert_eq!(d["txids"], serde_json::json!(["600"]));
+        assert_eq!(rerun_rx.try_recv().unwrap(), q, "CSN 8 is not shown, so it runs again");
+        assert_eq!(state.snapshot_stats().processed_csn, 7);
+
+        state.complete_rerun(q, Ok(ring_result(8, vec![vec![Some("1".into())], vec![Some("2".into())]])));
+        let d = delta_of(rx.try_recv().unwrap());
+        assert_eq!(d["csn"], 8);
+        assert_eq!(d["txids"], serde_json::json!(["800"]));
+        assert!(rerun_rx.try_recv().is_err());
+        assert_eq!(state.snapshot_stats().processed_csn, 8);
+    }
+
+    #[test]
+    fn a_run_told_of_a_missed_commit_runs_again() {
+        let (rerun_tx, mut rerun_rx) = mpsc::unbounded_channel();
+        let state = CoordinatorState::new(rerun_tx);
+        state.init_csn(5);
+        let (tx, _rx) = mpsc::channel(16);
+        let q = match state.begin_subscribe(sample_key("SELECT 1"), tx.clone()) {
+            SubscribePlan::RunInitial { query_id } => query_id,
+            _ => panic!(),
+        };
+        state
+            .finish_initial_subscribe(q, Ok(WatchExecResult { rerun: true, ..ring_result(5, vec![]) }), tx)
+            .unwrap();
+        assert_eq!(rerun_rx.try_recv().unwrap(), q);
+        assert_eq!(state.snapshot_stats().processed_csn, 5);
+    }
+
+    #[test]
+    fn a_settle_window_catches_a_commit_its_locks_missed() {
+        let (rerun_tx, mut rerun_rx) = mpsc::unbounded_channel();
+        let state = CoordinatorState::new(rerun_tx);
+        state.init_csn(5);
+        let (tx, _rx) = mpsc::channel(16);
+        let q = match state.begin_subscribe(sample_key("SELECT 1"), tx.clone()) {
+            SubscribePlan::RunInitial { query_id } => query_id,
+            _ => panic!(),
+        };
+        let window = SettleWindow { until: 110, xmax: 105, xip: vec![101] };
+        // xid 101 commits while the first run is still in flight, with no hit.
+        state.handle_ring_frame_with_rels(6, 101, false, &[], &[], true);
+        state
+            .finish_initial_subscribe(
+                q,
+                Ok(WatchExecResult { settle: Some(window.clone()), ..ring_result(5, vec![]) }),
+                tx,
+            )
+            .unwrap();
+        assert_eq!(rerun_rx.try_recv().unwrap(), q, "a covered commit that arrived during the run");
+        state.complete_rerun(
+            q,
+            Ok(WatchExecResult { settle: Some(window), ..ring_result(6, vec![]) }),
+        );
+        assert!(rerun_rx.try_recv().is_err());
+
+        // After: a shown xid (102, below xmax and not in progress), one past the window (110), and one in it (107).
+        state.handle_ring_frame_with_rels(7, 102, false, &[], &[], true);
+        state.handle_ring_frame_with_rels(8, 110, false, &[], &[], true);
+        assert!(rerun_rx.try_recv().is_err());
+        state.handle_ring_frame_with_rels(9, 107, false, &[], &[], true);
+        assert_eq!(rerun_rx.try_recv().unwrap(), q);
+        assert_eq!(state.snapshot_stats().processed_csn, 8);
+    }
+
+    #[tokio::test]
+    async fn a_subscriber_whose_queue_is_full_takes_the_whole_state_once_it_has_room() {
+        let (rerun_tx, _rerun_rx) = mpsc::unbounded_channel();
+        let state = CoordinatorState::new(rerun_tx);
+        state.init_csn(5);
+        let (tx, mut rx) = mpsc::channel(1);
+        let q = ring_query(&state, tx, 5);
+        let rows = |n: usize| (1..=n).map(|i| vec![Some(i.to_string())]).collect::<Vec<Row>>();
+
+        // The first delta fills the queue; the second and third cannot be queued.
+        for (csn, n) in [(6u64, 1usize), (7, 2), (8, 3)] {
+            state.handle_ring_frame(csn, csn as i64 * 100, false, &[q]);
+            state.complete_rerun(q, Ok(ring_result(csn, rows(n))));
+        }
+        let first = delta_of(rx.recv().await.unwrap());
+        assert_eq!(first["csn"], 6);
+        assert!(first["edits"].is_array());
+        let whole = delta_of(rx.recv().await.unwrap());
+        assert_eq!(whole["csn"], 8, "the state when it is sent, not a delta from one the subscriber never saw");
+        assert_eq!(whole["rows"], serde_json::json!([["1"], ["2"], ["3"]]));
+
+        // Deltas resume from there.
+        state.handle_ring_frame(9, 900, false, &[q]);
+        state.complete_rerun(q, Ok(ring_result(9, rows(4))));
+        let next = delta_of(rx.recv().await.unwrap());
+        assert_eq!(next["csn"], 9);
+        assert_eq!(next["edits"], serde_json::json!([["a", 3, ["4"]]]));
+    }
+
+    #[test]
+    fn a_settle_window_reads_xids_across_wraparound() {
+        let base: u64 = (3u64 << 32) + 10;
+        let w = SettleWindow { until: base, xmax: base - 20, xip: vec![] };
+        let xid = |full: u64| (full as u32) as i64;
+        assert!(w.covers(xid(base - 15)));
+        assert!(w.covers(xid(base - 1)));
+        assert!(!w.covers(xid(base)));
+        assert!(!w.covers(xid(base - 21)));
+        assert!(!w.covers(0));
+    }
+
     #[test]
     fn ivm_changed_rels_and_hit_during_init_catchup() {
         let (rerun_tx, mut rerun_rx) = mpsc::unbounded_channel();
@@ -876,12 +1202,12 @@ mod tests {
         assert_eq!(state.snapshot_stats().processed_csn, 2);
 
         // Commit touching unrelated rel OID 99999 must NOT dirty IVM query q1
-        state.handle_ring_frame_with_rels(3, 2001, false, &[], &[99999]);
+        state.handle_ring_frame_with_rels(3, 2001, false, &[], &[99999], false);
         assert!(rerun_rx.try_recv().is_err());
         assert_eq!(state.snapshot_stats().processed_csn, 3);
 
         // Commit touching watched rel OID 16384 MUST dirty IVM query q1!
-        state.handle_ring_frame_with_rels(4, 2002, false, &[], &[16384]);
+        state.handle_ring_frame_with_rels(4, 2002, false, &[], &[16384], false);
         assert_eq!(rerun_rx.try_recv().unwrap(), q1);
         assert_eq!(state.snapshot_stats().processed_csn, 3);
     }

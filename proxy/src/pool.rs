@@ -22,6 +22,11 @@ enum PriorityJob {
     CoreInfo {
         reply: oneshot::Sender<Result<CoreInfo, String>>,
     },
+    CanSetRole {
+        user: String,
+        role: String,
+        reply: oneshot::Sender<Result<bool, String>>,
+    },
 }
 
 enum Work {
@@ -111,15 +116,23 @@ enum IvmCmd {
 #[derive(Clone)]
 struct IvmHandle {
     tx: mpsc::UnboundedSender<IvmCmd>,
+    owner: IvmOwner,
 }
 
 impl IvmHandle {
-    fn start(pg_url: String, state: Arc<CoordinatorState>) -> Self {
+    fn start(pg_url: String, state: Arc<CoordinatorState>, owner: IvmOwner) -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
         tokio::spawn(async move {
             ivm_runner_loop(pg_url, state, rx).await;
         });
-        Self { tx }
+        Self { tx, owner }
+    }
+
+    /// Whether `key` may be maintained here: no parameters or settings, and the proxy's own user's.
+    fn takes(&self, key: &QueryKey) -> bool {
+        key.params.is_empty()
+            && key.settings.is_empty()
+            && key.as_role.as_deref() == Some(self.owner.0.as_str())
     }
 
     async fn register(
@@ -351,7 +364,7 @@ async fn ivm_runner_loop(
 /// Ephemeral parallel executor pool of `N` ordinary Postgres connections.
 /// Each worker executes `kyber.watch_exec`, `kyber.watch_unregister`, and `kyber.core_info`,
 /// gracefully recycling its Postgres backend every `recycle_after` queries with zero client resyncs.
-/// In Gear 2 (`FeedMode::Ring`), eligible aggregate queries are automatically routed through a
+/// With `--ivm` in Gear 2 (`FeedMode::Ring`), eligible aggregate queries are routed through a
 /// dedicated single-session `IvmRunner` with seamless fallback to `kyber.watch_exec`.
 #[derive(Clone)]
 pub struct ExecutorPool {
@@ -359,6 +372,11 @@ pub struct ExecutorPool {
     feed: ChangeFeedHandle,
     ivm: Option<IvmHandle>,
 }
+
+/// Who may have a query maintained by Z-Set IVM: `kyber.ivm_agg_register` scans and sums as the proxy's own
+/// user, with no role switch, so only that user's own queries may take it.
+#[derive(Clone)]
+pub struct IvmOwner(pub String);
 
 impl ExecutorPool {
     pub fn start(
@@ -368,12 +386,14 @@ impl ExecutorPool {
         state: Arc<CoordinatorState>,
         feed: ChangeFeedHandle,
         mut rerun_rx: mpsc::UnboundedReceiver<i64>,
+        ivm_owner: Option<IvmOwner>,
     ) -> Self {
         let queue = WorkQueue::new();
-        let ivm = if feed.mode() == FeedMode::Ring {
-            Some(IvmHandle::start(pg_url.clone(), Arc::clone(&state)))
-        } else {
-            None
+        let ivm = match ivm_owner {
+            Some(owner) if feed.mode() == FeedMode::Ring => {
+                Some(IvmHandle::start(pg_url.clone(), Arc::clone(&state), owner))
+            }
+            _ => None,
         };
 
         // Pump rerun_rx from CoordinatorState into the work-stealing queue.
@@ -434,6 +454,18 @@ impl ExecutorPool {
         rx.await
             .map_err(|_| "executor worker dropped reply".to_string())?
     }
+
+    /// Whether `user` could `SET ROLE` to `role` in its own session: the roles a client may watch as.
+    pub async fn can_set_role(&self, user: String, role: String) -> Result<bool, String> {
+        let (tx, rx) = oneshot::channel();
+        self.queue.push_priority(PriorityJob::CanSetRole {
+            user,
+            role,
+            reply: tx,
+        });
+        rx.await
+            .map_err(|_| "executor worker dropped reply".to_string())?
+    }
 }
 
 async fn connect_pg(pg_url: &str) -> Result<Client, String> {
@@ -458,11 +490,12 @@ async fn run_watch_exec(
     query_id: i64,
     key: &QueryKey,
 ) -> Result<WatchExecResult, ExecError> {
-    // Cast $5 via text::regrole so tokio-postgres binds Option<String> as TEXT
-    // and PostgreSQL resolves it cleanly to regrole (or NULL::regrole).
+    // $5 is a role's exact name: quoted, so that regrole's input neither folds "Bob" to the role bob nor
+    // reads a name as something else, and an unknown one is an error rather than NULL, which would run the
+    // query as the proxy's own user.
     let row = client
         .query_one(
-            "SELECT kyber.watch_exec($1::bigint, $2::text, $3::text[], $4::text[], $5::text::regrole)",
+            "SELECT kyber.watch_exec($1::bigint, $2::text, $3::text[], $4::text[], quote_ident($5::text)::regrole)",
             &[
                 &query_id,
                 &key.sql,
@@ -476,6 +509,19 @@ async fn run_watch_exec(
     let json_text: String = row.get(0);
     serde_json::from_str(&json_text)
         .map_err(|e| ExecError::Json(format!("invalid JSON from kyber.watch_exec: {e}")))
+}
+
+async fn run_can_set_role(client: &Client, user: &str, role: &str) -> Result<bool, ExecError> {
+    // SET ROLE takes a membership with the SET option from Postgres 16, and any membership before.
+    let row = client
+        .query_one(
+            "SELECT pg_has_role($1::text::name, $2::text::name, \
+             CASE WHEN current_setting('server_version_num')::int >= 160000 THEN 'SET' ELSE 'MEMBER' END)",
+            &[&user, &role],
+        )
+        .await
+        .map_err(ExecError::Pg)?;
+    Ok(row.get(0))
 }
 
 async fn run_core_info(client: &Client) -> Result<CoreInfo, ExecError> {
@@ -562,12 +608,9 @@ async fn worker_loop(
                 key,
                 reply,
             }) => {
-                // Gear 2 automatic Z-Set IVM routing for eligible single-table aggregates.
+                // Gear 2 Z-Set IVM routing for eligible single-table aggregates, with --ivm.
                 if let Some(ref ivm_handle) = ivm {
-                    if key.params.is_empty()
-                        && key.settings.is_empty()
-                        && key.as_role.is_none()
-                    {
+                    if ivm_handle.takes(&key) {
                         if let Some(spec) = detect_ivm_agg(&key.sql) {
                             match ivm_handle.register(query_id, spec).await {
                                 Ok(res) => {
@@ -645,6 +688,38 @@ async fn worker_loop(
                         runs_on_conn = 0;
                     }
                 }
+            }
+            Work::Priority(PriorityJob::CanSetRole { user, role, reply }) => {
+                let res = {
+                    let client = ensure_connected(
+                        worker_id,
+                        &pg_url,
+                        mode,
+                        &mut conn,
+                        &mut runs_on_conn,
+                    )
+                    .await;
+                    match run_can_set_role(client, &user, &role).await {
+                        Ok(ok) => Ok(ok),
+                        Err(ExecError::Pg(_)) if client.is_closed() => {
+                            conn = None;
+                            runs_on_conn = 0;
+                            let client = ensure_connected(
+                                worker_id,
+                                &pg_url,
+                                mode,
+                                &mut conn,
+                                &mut runs_on_conn,
+                            )
+                            .await;
+                            run_can_set_role(client, &user, &role)
+                                .await
+                                .map_err(format_exec_err)
+                        }
+                        Err(e) => Err(format_exec_err(e)),
+                    }
+                };
+                let _ = reply.send(res);
             }
             Work::Priority(PriorityJob::CoreInfo { reply }) => {
                 let res = {

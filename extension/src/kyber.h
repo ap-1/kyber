@@ -21,6 +21,7 @@
 #include "nodes/pg_list.h"
 #include "storage/condition_variable.h"
 #include "utils/dsa.h"
+#include "utils/resowner.h"
 #include "utils/tuplestore.h"
 #if PG_VERSION_NUM >= 160000
 #include "varatt.h"
@@ -153,6 +154,26 @@ extern void kyber_types_changed(TransactionId xid);
 /* worker.c */
 extern void kyber_worker_init(void);
 extern void kyber_worker_wake(Oid dboid, bool sweep);
+
+/*
+ * A live query's run in an ordinary session, kyber.watch_exec's for kyber-proxy, held to the rules the worker holds its own runs to: read-only, in a subtransaction rolled back after it so that nothing it did stays on the session for the next subscriber's run there, as its role, and refused what the worker's hooks refuse a run. Begin and end are paired, end on the error path too.
+ */
+typedef struct KyberSessionRun
+{
+	bool		was_read_only;
+	ResourceOwner owner;
+	MemoryContext cxt;
+	Oid			save_user;
+	int			save_sec;
+} KyberSessionRun;
+
+extern void kyber_session_run_begin(KyberSessionRun *run, Oid role);
+extern void kyber_session_run_end(KyberSessionRun *run);
+
+/*
+ * After a run on the commit ring, once its watch locks are in place: the transactions its snapshot did not show (xip, and those from xmax up to `after`, the next full xid once the locks were) may have written before the locks were, so their commits would reach no lock. Each that has committed since goes to `committed`. Returns whether one is still in progress, whose commit must reach the query as a settle frame: KyberRingNoteSettleXid has been told of `after` before anything was looked at. Past 1024 started meanwhile, *rerun says to run again rather than look at each. xmax and after are full xids.
+ */
+extern bool kyber_settle_unshown(const TransactionId *xip, int nxip, uint64 xmax, uint64 after, void (*committed) (TransactionId xid, void *arg), void *arg, bool *rerun);
 
 /* delivery.c: each client's channel and what waits there, in shared memory */
 

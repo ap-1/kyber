@@ -4578,6 +4578,15 @@ static TimestampTz rerun_deadline = 0;
 static int	rerun_limit_ms = 0;
 static const char *rerun_limit_name = NULL;
 
+/* A run in an ordinary session, kyber.watch_exec's (kyber_session_run_begin): the hooks below hold it to what they hold the worker's runs to. */
+static bool session_rerun = false;
+
+static inline bool
+rerunning(void)
+{
+	return rerun_query != NULL || session_rerun;
+}
+
 /* The lock_timeout outside a rerun, and in the one running; and until when reruns look before they wait. */
 static int	session_lock_timeout = 0;
 static int	rerun_lock_timeout = 0;
@@ -4780,7 +4789,7 @@ static needs_fmgr_hook_type prev_needs_fmgr_hook = NULL;
 static bool
 refuse_at_call(Oid fn)
 {
-	if (rerun_query != NULL)
+	if (rerunning())
 	{
 		HeapTuple	tup = SearchSysCache1(PROCOID, ObjectIdGetDatum(fn));
 
@@ -4879,7 +4888,7 @@ rerun_planner(Query *parse, const char *query_string, int cursor_options, ParamL
 	PlannedStmt *stmt;
 
 	one_offs++;
-	if (rerun_query != NULL)
+	if (rerunning())
 	{
 		char	   *literal = kyber_clock_literal(parse, query_string);
 
@@ -4888,7 +4897,7 @@ rerun_planner(Query *parse, const char *query_string, int cursor_options, ParamL
 					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 					 errmsg("The query reads the clock through the literal '%s', which Postgres turns into a time as it plans the statement, so no commit can say when its result changes%s", literal, refused_in())));
 	}
-	if (rerun_query != NULL && parse->commandType == CMD_SELECT)
+	if (rerunning() && parse->commandType == CMD_SELECT)
 	{
 		CteCopies	c = {0, 1, false};
 
@@ -4906,7 +4915,7 @@ rerun_planner(Query *parse, const char *query_string, int cursor_options, ParamL
 	stmt = prev_planner_hook ? prev_planner_hook(parse, query_string, cursor_options, bound_params) : standard_planner(parse, query_string, cursor_options, bound_params);
 #endif
 	/* A built-in function never reaches a call-time hook, and a PL/pgSQL simple expression never reaches the executor, but every plan comes through here. */
-	if (rerun_query != NULL)
+	if (rerunning())
 	{
 		bool		emits = false;
 		char	   *unobserved = NULL;
@@ -4924,6 +4933,148 @@ rerun_planner(Query *parse, const char *query_string, int cursor_options, ParamL
 	}
 	return stmt;
 }
+
+/* The hooks above, in the worker from its start and in an ordinary session from its first run (kyber_session_run_begin). Each does nothing but outside a run. */
+static bool rerun_hooks_installed = false;
+
+static void
+install_rerun_hooks(void)
+{
+	if (rerun_hooks_installed)
+		return;
+	rerun_hooks_installed = true;
+	prev_needs_fmgr_hook = needs_fmgr_hook;
+	needs_fmgr_hook = refuse_at_call;
+	prev_planner_hook = planner_hook;
+	planner_hook = rerun_planner;
+}
+
+/*
+ * A statement prepared in a run outlives its rollback. The worker drops every one after a run (reset_session_state), having none of its own; an ordinary session has its own, among them the statement kyber.watch_exec itself is running in, which dropping would free under it. So a run there may not prepare or deallocate one.
+ */
+static ProcessUtility_hook_type prev_session_utility = NULL;
+static bool session_utility_installed = false;
+
+static void
+session_run_utility(PlannedStmt *pstmt, const char *queryString, bool readOnlyTree, ProcessUtilityContext context, ParamListInfo params, QueryEnvironment *queryEnv, DestReceiver *dest, QueryCompletion *qc)
+{
+	if (session_rerun && (IsA(pstmt->utilityStmt, PrepareStmt) || IsA(pstmt->utilityStmt, DeallocateStmt)))
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("A live query cannot prepare or deallocate a statement: it would outlive the run, in a session other subscribers' runs share")));
+	if (prev_session_utility)
+		prev_session_utility(pstmt, queryString, readOnlyTree, context, params, queryEnv, dest, qc);
+	else
+		standard_ProcessUtility(pstmt, queryString, readOnlyTree, context, params, queryEnv, dest, qc);
+}
+
+/*
+ * What the worker does around each run, for a run in an ordinary session: read-only, in a subtransaction, as its role, under the worker's hooks. kyber-proxy runs every subscriber's live queries on a few such sessions, as the worker runs them in its one, so what a run leaves behind would reach the next subscriber's: a cursor held open on its rows, a temporary table, a setting.
+ */
+void
+kyber_session_run_begin(KyberSessionRun *run, Oid role)
+{
+	install_rerun_hooks();
+	if (!session_utility_installed)
+	{
+		session_utility_installed = true;
+		prev_session_utility = ProcessUtility_hook;
+		ProcessUtility_hook = session_run_utility;
+	}
+	run->was_read_only = XactReadOnly;
+	run->owner = CurrentResourceOwner;
+	run->cxt = CurrentMemoryContext;
+	GetUserIdAndSecContext(&run->save_user, &run->save_sec);
+	XactReadOnly = true;
+	BeginInternalSubTransaction(NULL);
+	MemoryContextSwitchTo(run->cxt);
+	if (OidIsValid(role))
+		SetUserIdAndSecContext(role, run->save_sec | SECURITY_LOCAL_USERID_CHANGE);
+	session_rerun = true;
+}
+
+/*
+ * The run's end, on its error path too: its subtransaction rolls back, taking its cursors, temporary tables, settings and transaction locks. Session advisory locks outlive a rollback, so they are released, as the worker releases them: a session kyber.watch_exec runs in holds none of its own between runs.
+ */
+void
+kyber_session_run_end(KyberSessionRun *run)
+{
+	session_rerun = false;
+	SetUserIdAndSecContext(run->save_user, run->save_sec);
+	RollbackAndReleaseCurrentSubTransaction();
+	CurrentResourceOwner = run->owner;
+	MemoryContextSwitchTo(run->cxt);
+	LockReleaseSession(USER_LOCKMETHOD);
+	XactReadOnly = run->was_read_only;
+}
+
+#if HAVE_KYBER_CORE
+/* A transaction a run's snapshot did not show, committed since: the worker's query takes it as a hit. */
+typedef struct SettleHit
+{
+	LiveQuery  *q;
+	XLogRecPtr	lsn;
+} SettleHit;
+
+static void
+settle_hit(TransactionId xid, void *arg)
+{
+	SettleHit  *h = arg;
+
+	on_hit(h->q->id, xid, h->lsn, false);
+}
+
+bool
+kyber_settle_unshown(const TransactionId *xip, int nxip, uint64 xmax, uint64 after, void (*committed) (TransactionId xid, void *arg), void *arg, bool *rerun)
+{
+	bool		in_progress = false;
+	int			xi;
+
+	*rerun = false;
+
+	/*
+	 * Told before anything is looked at: any concurrent xid below `after` either has committed already
+	 * (caught below) or will publish a settle commit frame when it commits later.
+	 */
+	KyberRingNoteSettleXid(after);
+	pg_memory_barrier();
+
+	for (xi = 0; xi < nxip; xi++)
+	{
+		TransactionId cx = xip[xi];
+
+		if (TransactionIdDidCommit(cx))
+			committed(cx, arg);
+		else if (TransactionIdIsInProgress(cx))
+			in_progress = true;
+	}
+	if (after > xmax)
+	{
+		if (after - xmax > 1024)
+		{
+			*rerun = true;
+			in_progress = true;
+		}
+		else
+		{
+			uint64		fx;
+
+			for (fx = xmax; fx < after; fx++)
+			{
+				TransactionId cx = (TransactionId) fx;
+
+				if (!TransactionIdIsNormal(cx))
+					continue;
+				if (TransactionIdDidCommit(cx))
+					committed(cx, arg);
+				else if (TransactionIdIsInProgress(cx))
+					in_progress = true;
+			}
+		}
+	}
+	return in_progress;
+}
+#endif
 
 /* The error is the rerun's own lock_timeout, not one a function raised or a NOWAIT that fails at once. */
 static bool
@@ -7261,54 +7412,12 @@ finish_run(LiveQuery *q, RunTurn turn, LiveResult *result, ErrorData *error, Str
 	{
 		if (q->nxip > 0 || q->watch_after_xid > q->xmax)
 		{
-			bool		need_settle = false;
 			bool		need_rerun = false;
-			int			xi;
 			uint64		after = q->watch_after_xid;
-			XLogRecPtr	recheck_lsn = !XLogRecPtrIsInvalid(turn.pending) ? turn.pending : (XLogRecPtr) 1;
+			SettleHit	hit = {q, !XLogRecPtrIsInvalid(turn.pending) ? turn.pending : (XLogRecPtr) 1};
+			XLogRecPtr	recheck_lsn = hit.lsn;
+			bool		need_settle = kyber_settle_unshown(q->xip, q->nxip, q->xmax, after, settle_hit, &hit, &need_rerun);
 
-			/*
-			 * Register settle_until_xid BEFORE checking TransactionIdDidCommit:
-			 * any concurrent xid < after either already committed (caught below)
-			 * or will publish a settle commit frame when it commits later
-			 * (caught by decode_available via settle_list).
-			 */
-			KyberRingNoteSettleXid(after);
-			pg_memory_barrier();
-
-			for (xi = 0; xi < q->nxip; xi++)
-			{
-				TransactionId cx = q->xip[xi];
-
-				if (TransactionIdDidCommit(cx))
-					on_hit(q->id, cx, recheck_lsn, false);
-				else if (TransactionIdIsInProgress(cx))
-					need_settle = true;
-			}
-			if (after > q->xmax)
-			{
-				if (after - q->xmax > 1024)
-				{
-					need_rerun = true;
-					need_settle = true;
-				}
-				else
-				{
-					uint64		fx;
-
-					for (fx = q->xmax; fx < after; fx++)
-					{
-						TransactionId cx = (TransactionId) fx;
-
-						if (!TransactionIdIsNormal(cx))
-							continue;
-						if (TransactionIdDidCommit(cx))
-							on_hit(q->id, cx, recheck_lsn, false);
-						else if (TransactionIdIsInProgress(cx))
-							need_settle = true;
-					}
-				}
-			}
 			if (need_rerun)
 			{
 				if (XLogRecPtrIsInvalid(q->pending) || recheck_lsn < q->pending)
@@ -9980,10 +10089,7 @@ kyber_worker_main(Datum arg)
 #if PG_VERSION_NUM >= 170000
 	SetConfigOption("transaction_timeout", "0", PGC_SUSET, PGC_S_OVERRIDE);
 #endif
-	prev_needs_fmgr_hook = needs_fmgr_hook;
-	needs_fmgr_hook = refuse_at_call;
-	prev_planner_hook = planner_hook;
-	planner_hook = rerun_planner;
+	install_rerun_hooks();
 	SpinLockAcquire(&shared->mutex);
 	refused_key = my_db->overran;
 	SpinLockRelease(&shared->mutex);

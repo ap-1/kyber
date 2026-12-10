@@ -28,6 +28,7 @@
 #endif
 
 #include "access/relation.h"
+#include "access/transam.h"
 #include "access/xact.h"
 #include "access/xlog.h"
 #include "access/xlogreader.h"
@@ -228,13 +229,35 @@ core_var_param_setup(ParseState *pstate, void *arg)
 #endif
 }
 
+#if HAVE_KYBER_CORE
+/* A 32-bit xid as a full one, by the full xid near it. */
+static uint64
+full_near(TransactionId xid, uint64 near)
+{
+	return near + (int64) (int32) (xid - (TransactionId) near);
+}
+
+/* A transaction the run's snapshot did not show, committed before its watch locks could see what it wrote: the run is already stale. */
+static void
+settle_committed(TransactionId xid, void *arg)
+{
+	*(bool *) arg = true;
+}
+#endif
+
 /* -------------------------------------------------------------------------
  * kyber.watch_exec(query_id bigint, sql text, params text[], settings text[],
  *                  as_role regrole) -> text (JSON)
  *
- * Works on BOTH Gear 2 (Patched PG SSI WatchLocks) and Gear 1 (Vanilla PG
- * observer.c readset capture with qpqual + LIMIT watermarks), enforcing
- * observer.c's full refusal & security checks on both gears!
+ * One run of a live query for kyber-proxy, in the session that calls it, held
+ * to what the worker holds its own runs to (kyber_session_run_begin): read-only,
+ * in a subtransaction rolled back after it, as its role, under the worker's
+ * hooks. Its position (the ring's CSN, or the WAL position) is read before its
+ * snapshot is taken, so every commit at or before the position is one its rows
+ * show. On the ring, the commits its snapshot did not show that wrote before
+ * its watch locks were in place are reported too: "rerun" when one has
+ * committed, "settle" with the snapshot when one has not, whose commit then
+ * reaches the query only by its xid.
  * -------------------------------------------------------------------------
  */
 PG_FUNCTION_INFO_V1(kyber_watch_exec);
@@ -249,8 +272,6 @@ kyber_watch_exec(PG_FUNCTION_ARGS)
 	char	  **settings = NULL;
 	int			nsettings = 0;
 	Oid			as_role = InvalidOid;
-	Oid			save_uid;
-	int			save_sec;
 	MemoryContext outer_cxt = CurrentMemoryContext;
 	StringInfoData out;
 	StringInfoData readset;
@@ -258,14 +279,20 @@ kyber_watch_exec(PG_FUNCTION_ARGS)
 	int			nlocks = 0;
 	uint64		csn = 0;
 	XLogRecPtr	cur_lsn = InvalidXLogRecPtr;
-	int			guc_nest;
+	bool		rerun = false;
+	bool		settle = false;
+	uint64		settle_until = 0;
+	uint64		settle_xmax = 0;
+	uint64	   *settle_xip = NULL;
+	int			settle_nxip = 0;
+	KyberSessionRun run;
 
 	if (PG_ARGISNULL(0) || PG_ARGISNULL(1))
 		ereport(ERROR, (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
 						errmsg("kyber.watch_exec requires query_id and sql")));
 
 	query_id = PG_GETARG_INT64(0);
-	(void) query_id;
+	(void) query_id;			/* the watch locks it names are the ring's alone */
 	sql = text_to_cstring(PG_GETARG_TEXT_PP(1));
 	if (PG_NARGS() > 2 && !PG_ARGISNULL(2))
 		params = unpack_text_array(PG_GETARG_ARRAYTYPE_P(2), &nparams, &pnulls);
@@ -284,11 +311,22 @@ kyber_watch_exec(PG_FUNCTION_ARGS)
 							errmsg("permission denied to watch as role %u", as_role)));
 	}
 
+	/* The position is read before the snapshot is taken, which a transaction's snapshot taken earlier would not be. */
+	if (IsolationUsesXactSnapshot())
+		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						errmsg("kyber.watch_exec runs at READ COMMITTED, where each run takes a snapshot of its own")));
+
 	initStringInfo(&out);
 	initStringInfo(&readset);
-	GetUserIdAndSecContext(&save_uid, &save_sec);
-	guc_nest = NewGUCNestLevel();
 
+#if HAVE_KYBER_CORE
+	if (use_ring)
+		csn = KyberRingLatestCSN();
+#endif
+	if (!use_ring)
+		cur_lsn = RecoveryInProgress() ? GetXLogReplayRecPtr(NULL) : GetXLogInsertRecPtr();
+
+	kyber_session_run_begin(&run, as_role);
 	PG_TRY();
 	{
 		int			i;
@@ -298,11 +336,11 @@ kyber_watch_exec(PG_FUNCTION_ARGS)
 		SPIPlanPtr	plan;
 		List	   *plancache_list;
 		ListCell   *lc;
+#if HAVE_KYBER_CORE
+		bool		recording = false;
+#endif
 
-		/* Apply local settings & read-only guard */
-		(void) set_config_option("default_transaction_read_only", "on",
-								 PGC_USERSET, PGC_S_SESSION,
-								 GUC_ACTION_LOCAL, true, 0, false);
+		/* The subscriber's settings, as its role, for the subtransaction alone */
 		for (i = 0; i < nsettings; i += 2)
 		{
 			if (settings[i] == NULL)
@@ -315,8 +353,6 @@ kyber_watch_exec(PG_FUNCTION_ARGS)
 									 PGC_USERSET, PGC_S_SESSION,
 									 GUC_ACTION_LOCAL, true, 0, false);
 		}
-		if (OidIsValid(as_role))
-			SetUserIdAndSecContext(as_role, save_sec | SECURITY_LOCAL_USERID_CHANGE);
 
 		/* Activate observer.c capture BEFORE prepare/execute for full refusal parity */
 		if (use_ring)
@@ -392,28 +428,31 @@ kyber_watch_exec(PG_FUNCTION_ARGS)
 			}
 		}
 
+		/* A snapshot of the run's own, taken after the position was read */
+		PushActiveSnapshot(GetTransactionSnapshot());
 #if HAVE_KYBER_CORE
-		if (use_ring)
+		if (use_ring && query_id > 0)
 		{
-			csn = KyberRingLatestCSN();
-			if (query_id > 0)
-				KyberWatchBeginRecord((uint64) query_id, MyDatabaseId);
+			KyberWatchBeginRecord((uint64) query_id, MyDatabaseId);
+			recording = true;
 		}
 #endif
-		if (!use_ring)
-			cur_lsn = RecoveryInProgress() ? GetXLogReplayRecPtr(NULL) : GetXLogInsertRecPtr();
-
 		rc = SPI_execute_plan_with_paramlist(plan, paramLI, true,
 											 kyber_max_result_rows > 0 ? kyber_max_result_rows + 1 : 0);
 
 #if HAVE_KYBER_CORE
-		if (use_ring && query_id > 0)
+		if (recording)
 		{
 			Oid		   *watched_rels = NULL;
 			int			nwatched_rels = 0;
+			Snapshot	snap = GetActiveSnapshot();
+			const TransactionId *xip = snap->takenDuringRecovery ? snap->subxip : snap->xip;
+			int			nxip = snap->takenDuringRecovery ? snap->subxcnt : snap->xcnt;
+			uint64		next;
 
 			nlocks = KyberWatchCommitRecord((uint64) query_id, MyDatabaseId,
 											&watched_rels, &nwatched_rels);
+			recording = false;
 			for (i = 0; i < nwatched_rels; i++)
 			{
 				Relation	rel = try_relation_open(watched_rels[i], AccessShareLock);
@@ -424,8 +463,27 @@ kyber_watch_exec(PG_FUNCTION_ARGS)
 					relation_close(rel, AccessShareLock);
 				}
 			}
+
+			/* What the snapshot did not show and the locks were too late for: the worker's settle step, the same routine */
+			pg_memory_barrier();
+			next = U64FromFullTransactionId(ReadNextFullTransactionId());
+			settle_xmax = full_near(snap->xmax, next);
+			if (nxip > 0 || next > settle_xmax)
+				settle = kyber_settle_unshown(xip, nxip, settle_xmax, next, settle_committed, &rerun, &rerun);
+			if (settle)
+			{
+				MemoryContext prev = MemoryContextSwitchTo(outer_cxt);
+
+				settle_until = next;
+				settle_nxip = nxip;
+				settle_xip = palloc(sizeof(uint64) * Max(nxip, 1));
+				for (i = 0; i < nxip; i++)
+					settle_xip[i] = full_near(xip[i], next);
+				MemoryContextSwitchTo(prev);
+			}
 		}
 #endif
+		PopActiveSnapshot();
 
 		if (kyber_capture_refused())
 		{
@@ -465,8 +523,21 @@ kyber_watch_exec(PG_FUNCTION_ARGS)
 			uint64		r;
 
 			if (use_ring)
-				appendStringInfo(&out, "{\"mode\":\"ring\",\"csn\":" UINT64_FORMAT ",\"locks\":%d,\"cols\":[",
+			{
+				appendStringInfo(&out, "{\"mode\":\"ring\",\"csn\":" UINT64_FORMAT ",\"locks\":%d,",
 								 csn, nlocks);
+				if (rerun)
+					appendStringInfoString(&out, "\"rerun\":true,");
+				if (settle)
+				{
+					appendStringInfo(&out, "\"settle\":{\"until\":" UINT64_FORMAT ",\"xmax\":" UINT64_FORMAT ",\"xip\":[",
+									 settle_until, settle_xmax);
+					for (i = 0; i < settle_nxip; i++)
+						appendStringInfo(&out, "%s" UINT64_FORMAT, i > 0 ? "," : "", settle_xip[i]);
+					appendStringInfoString(&out, "]},");
+				}
+				appendStringInfoString(&out, "\"cols\":[");
+			}
 			else
 			{
 				appendStringInfo(&out, "{\"mode\":\"logical\",\"csn\":0,\"lsn\":\"%X/%X\",\"locks\":0,\"readset\":",
@@ -519,6 +590,9 @@ kyber_watch_exec(PG_FUNCTION_ARGS)
 					}
 				}
 				appendStringInfoChar(&out, ']');
+				if (kyber_max_result_bytes > 0 && out.len > kyber_max_result_bytes)
+					ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+									errmsg("live query exceeded kyber.max_result_bytes (%d)", kyber_max_result_bytes)));
 			}
 			appendStringInfoString(&out, "]}");
 			if (outfns)
@@ -527,21 +601,27 @@ kyber_watch_exec(PG_FUNCTION_ARGS)
 		}
 
 		SPI_finish();
-		SetUserIdAndSecContext(save_uid, save_sec);
-		AtEOXact_GUC(false, guc_nest);
 	}
 	PG_CATCH();
 	{
+		ErrorData  *edata;
+
+		MemoryContextSwitchTo(outer_cxt);
+		edata = CopyErrorData();
+		FlushErrorState();
 #if HAVE_KYBER_CORE
 		if (use_ring && query_id > 0)
 			KyberWatchAbortRecord();
 #endif
 		kyber_capture_reset();
-		SetUserIdAndSecContext(save_uid, save_sec);
-		AtEOXact_GUC(false, guc_nest);
-		PG_RE_THROW();
+		kyber_session_run_end(&run);
+		/* As the worker words it: a read-only run refuses a write in Postgres's words, which name no live query */
+		if (edata->sqlerrcode == ERRCODE_READ_ONLY_SQL_TRANSACTION)
+			edata->message = psprintf("A live query cannot write: %s", edata->message ? edata->message : "it tried to");
+		ReThrowError(edata);
 	}
 	PG_END_TRY();
+	kyber_session_run_end(&run);
 
 	PG_RETURN_TEXT_P(cstring_to_text_with_len(out.data, out.len));
 }

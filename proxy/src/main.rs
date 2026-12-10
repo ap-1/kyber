@@ -1,7 +1,8 @@
+use kyber_proxy::auth::Auth;
 use kyber_proxy::feed::{
     run_change_feed, ChangeFeedHandle, FeedCmd, FeedMode, FeedModeArg,
 };
-use kyber_proxy::pool::ExecutorPool;
+use kyber_proxy::pool::{ExecutorPool, IvmOwner};
 use kyber_proxy::server::serve;
 use kyber_proxy::state::CoordinatorState;
 use std::process;
@@ -15,6 +16,7 @@ struct Config {
     executors: usize,
     recycle_after: u64,
     mode: FeedModeArg,
+    ivm: bool,
 }
 
 fn usage() -> &'static str {
@@ -26,7 +28,12 @@ fn usage() -> &'static str {
        --executors <N>        Parallel executor pool size (default: 8)\n\
        --recycle-after <N>    Recycle each executor connection after N queries (default: 5000)\n\
        --mode <mode>          Change feed mode: auto, ring, or logical (default: auto)\n\
-       -h, --help             Show this help message"
+       --ivm                  Maintain the proxy's own user's single-table aggregates by Z-Set IVM on the ring\n\
+                              (experimental: a commit made while a view registers can be missed)\n\
+       -h, --help             Show this help message\n\
+     \n\
+     Every client signs in as a Postgres user of the --pg database, and Postgres checks its password.\n\
+     The proxy takes passwords in the clear and has no TLS, so it listens on a loopback address only."
 }
 
 fn parse_args() -> Result<Config, String> {
@@ -35,6 +42,7 @@ fn parse_args() -> Result<Config, String> {
     let mut executors: usize = 8;
     let mut recycle_after: u64 = 5000;
     let mut mode = FeedModeArg::Auto;
+    let mut ivm = false;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -68,6 +76,9 @@ fn parse_args() -> Result<Config, String> {
                 let raw = args.next().ok_or("--mode requires a value")?;
                 mode = FeedModeArg::parse(&raw)?;
             }
+            "--ivm" => {
+                ivm = true;
+            }
             other => {
                 return Err(format!("unknown argument: {other}\n\n{}", usage()));
             }
@@ -81,6 +92,7 @@ fn parse_args() -> Result<Config, String> {
         executors,
         recycle_after,
         mode,
+        ivm,
     })
 }
 
@@ -91,6 +103,14 @@ async fn main() {
         Err(e) => {
             eprintln!("error: {e}");
             process::exit(2);
+        }
+    };
+
+    let auth = match Auth::new(&cfg.pg_url).await {
+        Ok(a) => Arc::new(a),
+        Err(e) => {
+            eprintln!("[kyber-proxy] {e}");
+            process::exit(1);
         }
     };
 
@@ -134,6 +154,7 @@ async fn main() {
         Arc::clone(&state),
         feed.clone(),
         rerun_rx,
+        cfg.ivm.then(|| IvmOwner(auth.own_user.clone())),
     );
 
     let listener = match TcpListener::bind(&cfg.listen).await {
@@ -143,6 +164,19 @@ async fn main() {
             process::exit(1);
         }
     };
+    match listener.local_addr() {
+        Ok(addr) if addr.ip().is_loopback() => {}
+        Ok(addr) => {
+            eprintln!(
+                "[kyber-proxy] refusing to listen on {addr}: clients send their passwords in the clear, and kyber-proxy has no TLS, so it listens on a loopback address only"
+            );
+            process::exit(2);
+        }
+        Err(e) => {
+            eprintln!("[kyber-proxy] failed to read the listen address: {e}");
+            process::exit(1);
+        }
+    }
 
     eprintln!(
         "[kyber-proxy] listening on {} (mode={}, executors={}, recycle_after={})",
@@ -153,7 +187,7 @@ async fn main() {
     );
 
     tokio::select! {
-        res = serve(listener, cfg.pg_url, state, pool, feed) => {
+        res = serve(listener, auth, state, pool, feed) => {
             if let Err(e) = res {
                 eprintln!("[kyber-proxy] accept loop error: {e}");
                 process::exit(1);

@@ -60,7 +60,7 @@ async function waitForProxy(port: number, timeoutMs = 10000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     try {
-      const c = await KyberProxyClient.connect("127.0.0.1", port);
+      const c = await KyberProxyClient.connect("127.0.0.1", port, { user: "postgres" });
       await c.stats();
       c.close();
       return;
@@ -427,7 +427,7 @@ async function main() {
     for (let b = 0; b < N_CLIENTS; b += 100) {
       await Promise.all(
         Array.from({ length: 100 }, async () => {
-          const c = await KyberProxyClient.connect("127.0.0.1", PROXY_PORT);
+          const c = await KyberProxyClient.connect("127.0.0.1", PROXY_PORT, { user: "postgres" });
           clients.push(c);
           await c.watch(
             `select id, score from b10_board where room = $1 order by id`,

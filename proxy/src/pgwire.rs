@@ -1,3 +1,4 @@
+use crate::auth::{Auth, SignInError};
 use crate::diff::{ColumnDef, Row};
 use crate::pool::ExecutorPool;
 use crate::protocol::{normalize_watch_sql, ServerFrame};
@@ -7,10 +8,10 @@ use bytes::{Buf, BufMut, Bytes, BytesMut};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
-use tokio_postgres::{Client, NoTls, SimpleQueryMessage};
+use tokio_postgres::{Client, SimpleQueryMessage};
 
 /// PostgreSQL v3 SSLRequest protocol code (`80877103`, `[0x04, 0xd2, 0x16, 0x2f]`).
 pub const PG_SSL_REQUEST_BYTES: [u8; 4] = [0x04, 0xd2, 0x16, 0x2f];
@@ -23,16 +24,26 @@ const MAX_PG_PACKET_LEN: usize = 64 * 1024 * 1024;
 const MAX_STARTUP_LEN: usize = 65536;
 const PG_SUB_CHANNEL_CAP: usize = 512;
 
+/// A client signed in over the Postgres wire: its user, the password it gave (to sign in again if its
+/// connection drops), and that connection, which runs everything it sends but `WATCH`.
+pub(crate) struct PgLogin {
+    pub user: String,
+    pub password: Option<String>,
+    pub passthrough: Option<Client>,
+}
+
 /// Handle a PostgreSQL Wire Protocol v3 client connection:
-/// - Completes PG v3 startup (`AuthenticationOk`, `ParameterStatus`, `BackendKeyData`, `ReadyForQuery`)
-/// - Executes `WATCH SELECT ...` via Kyber's deduplicated coordinator and streams subsequent
+/// - Signs the client in as its startup `user`, on a connection to the proxy's database that Postgres
+///   authenticates: with no password where Postgres asks for none, and otherwise with the one the client
+///   sends when asked (`AuthenticationCleartextPassword`)
+/// - Executes `WATCH SELECT ...` as that user via Kyber's deduplicated coordinator and streams subsequent
 ///   deltas as PG `NoticeResponse` (`'N'`) messages (`KYBER_DELTA <json>`)
-/// - Proxies all other SQL (`SELECT`, `INSERT`, `UPDATE`, `DELETE`, `SHOW`, DDL, etc.) to
-///   Postgres via a lazy passthrough `tokio_postgres::Client`
+/// - Runs all other SQL (`SELECT`, `INSERT`, `UPDATE`, `DELETE`, `SHOW`, DDL, etc.) on the client's own
+///   connection
 pub async fn handle_pg_client(
     mut stream: TcpStream,
     startup_len: u32,
-    pg_url: String,
+    auth: Arc<Auth>,
     state: Arc<CoordinatorState>,
     pool: ExecutorPool,
 ) {
@@ -47,9 +58,90 @@ pub async fn handle_pg_client(
     }
 
     let params = parse_startup_params(&startup_body);
-    let startup_user = params.get("user").cloned();
-    let default_user = extract_pg_url_user(&pg_url);
+    let Some(user) = params.get("user").filter(|u| !u.is_empty()).cloned() else {
+        refuse_pg(&mut stream, "28000", "no user in the startup message").await;
+        return;
+    };
+    if let Some(db) = params.get("database").filter(|d| !d.is_empty()) {
+        if *db != auth.database {
+            let message = format!(
+                "kyber-proxy serves the database \"{}\", not \"{db}\"",
+                auth.database
+            );
+            refuse_pg(&mut stream, "3D000", &message).await;
+            return;
+        }
+    }
 
+    let mut read_buf = BytesMut::with_capacity(4096);
+    let login = match auth.sign_in(&user, None).await {
+        Ok(client) => PgLogin {
+            user,
+            password: None,
+            passthrough: Some(client),
+        },
+        Err(SignInError::NeedsPassword) => {
+            let mut ask = BytesMut::with_capacity(16);
+            encode_auth_cleartext_password(&mut ask);
+            if stream.write_all(&ask).await.is_err() || stream.flush().await.is_err() {
+                return;
+            }
+            let password = match read_pg_message(&mut stream, &mut read_buf).await {
+                Ok(Some((b'p', body))) => {
+                    let end = body.iter().position(|&b| b == 0).unwrap_or(body.len());
+                    match std::str::from_utf8(&body[..end]) {
+                        Ok(p) => p.to_string(),
+                        Err(_) => {
+                            refuse_pg(&mut stream, "28P01", "the password is not UTF-8").await;
+                            return;
+                        }
+                    }
+                }
+                _ => return,
+            };
+            match auth.sign_in(&user, Some(&password)).await {
+                Ok(client) => PgLogin {
+                    user,
+                    password: Some(password),
+                    passthrough: Some(client),
+                },
+                Err(SignInError::NeedsPassword) => {
+                    refuse_pg(&mut stream, "28P01", "password authentication failed").await;
+                    return;
+                }
+                Err(SignInError::Refused { code, message }) => {
+                    refuse_pg(&mut stream, &code, &message).await;
+                    return;
+                }
+            }
+        }
+        Err(SignInError::Refused { code, message }) => {
+            refuse_pg(&mut stream, &code, &message).await;
+            return;
+        }
+    };
+
+    pg_session(stream, read_buf, login, auth, state, pool).await;
+}
+
+/// A startup the proxy refuses: one FATAL error, and the connection closes, as Postgres's own refusals do.
+async fn refuse_pg<W: AsyncWrite + Unpin>(writer: &mut W, sqlstate: &str, message: &str) {
+    let mut buf = BytesMut::with_capacity(64 + message.len());
+    encode_diag_response(&mut buf, b'E', "FATAL", sqlstate, message);
+    let _ = writer.write_all(&buf).await;
+    let _ = writer.flush().await;
+    let _ = writer.shutdown().await;
+}
+
+/// A signed-in client's session, from the end of its startup.
+pub(crate) async fn pg_session(
+    mut stream: TcpStream,
+    mut read_buf: BytesMut,
+    mut login: PgLogin,
+    auth: Arc<Auth>,
+    state: Arc<CoordinatorState>,
+    pool: ExecutorPool,
+) {
     // Send PG v3 startup completion banner.
     let mut banner = BytesMut::with_capacity(256);
     encode_auth_ok(&mut banner);
@@ -70,8 +162,6 @@ pub async fn handle_pg_client(
     let (mut reader, mut writer) = stream.into_split();
     let (sub_tx, mut sub_rx) = mpsc::channel::<ServerFrame>(PG_SUB_CHANNEL_CAP);
     let mut active_subs: HashSet<u64> = HashSet::new();
-    let mut passthrough: Option<Client> = None;
-    let mut read_buf = BytesMut::with_capacity(4096);
     let mut out_buf = BytesMut::with_capacity(4096);
 
     loop {
@@ -111,16 +201,11 @@ pub async fn handle_pg_client(
                                     encode_ready_for_query(&mut out_buf, b'I');
                                 } else if is_watch_query(stripped) {
                                     let watch_sql = normalize_watch_sql(stripped);
-                                    let as_role = match (&startup_user, &default_user) {
-                                        (Some(u), Some(def)) if !u.is_empty() && u != def => Some(u.clone()),
-                                        (Some(u), None) if !u.is_empty() && u != "postgres" => Some(u.clone()),
-                                        _ => None,
-                                    };
                                     let key = QueryKey {
                                         sql: watch_sql,
                                         params: Vec::new(),
                                         settings: Vec::new(),
-                                        as_role,
+                                        as_role: Some(login.user.clone()),
                                     };
                                     match subscribe_canonical(key, sub_tx.clone(), &state, &pool).await {
                                         Ok(snap) => {
@@ -143,8 +228,8 @@ pub async fn handle_pg_client(
                                 } else {
                                     // Passthrough standard SQL to Postgres.
                                     run_passthrough_simple_query(
-                                        &pg_url,
-                                        &mut passthrough,
+                                        &auth,
+                                        &mut login,
                                         sql,
                                         &mut out_buf,
                                     )
@@ -248,27 +333,25 @@ fn is_watch_query(sql: &str) -> bool {
         && sql.as_bytes()[5].is_ascii_whitespace()
 }
 
-async fn connect_passthrough(pg_url: &str) -> Result<Client, String> {
-    let (client, connection) = tokio_postgres::connect(pg_url, NoTls)
+/// The client's own connection again, signed in as before.
+async fn connect_passthrough(auth: &Auth, login: &PgLogin) -> Result<Client, String> {
+    auth.sign_in(&login.user, login.password.as_deref())
         .await
-        .map_err(|e| format!("passthrough connect failed: {e}"))?;
-    tokio::spawn(async move {
-        if let Err(e) = connection.await {
-            eprintln!("[kyber-proxy] pgwire passthrough connection closed: {e}");
-        }
-    });
-    Ok(client)
+        .map_err(|e| match e {
+            SignInError::NeedsPassword => "passthrough connect failed: Postgres asks for a password".to_string(),
+            SignInError::Refused { message, .. } => format!("passthrough connect failed: {message}"),
+        })
 }
 
 async fn run_passthrough_simple_query(
-    pg_url: &str,
-    passthrough: &mut Option<Client>,
+    auth: &Auth,
+    login: &mut PgLogin,
     sql: &str,
     out_buf: &mut BytesMut,
 ) {
-    if passthrough.as_ref().map(|c| c.is_closed()).unwrap_or(true) {
-        match connect_passthrough(pg_url).await {
-            Ok(c) => *passthrough = Some(c),
+    if login.passthrough.as_ref().map(|c| c.is_closed()).unwrap_or(true) {
+        match connect_passthrough(auth, login).await {
+            Ok(c) => login.passthrough = Some(c),
             Err(msg) => {
                 encode_error_response(out_buf, "08006", &msg);
                 return;
@@ -276,15 +359,15 @@ async fn run_passthrough_simple_query(
         }
     }
 
-    let first_try = passthrough.as_ref().unwrap().simple_query(sql).await;
+    let first_try = login.passthrough.as_ref().unwrap().simple_query(sql).await;
     let messages = match first_try {
         Ok(msgs) => Ok(msgs),
-        Err(_) if passthrough.as_ref().map(|c| c.is_closed()).unwrap_or(true) => {
-            *passthrough = None;
-            match connect_passthrough(pg_url).await {
+        Err(_) if login.passthrough.as_ref().map(|c| c.is_closed()).unwrap_or(true) => {
+            login.passthrough = None;
+            match connect_passthrough(auth, login).await {
                 Ok(c) => {
-                    *passthrough = Some(c);
-                    passthrough.as_ref().unwrap().simple_query(sql).await
+                    login.passthrough = Some(c);
+                    login.passthrough.as_ref().unwrap().simple_query(sql).await
                 }
                 Err(msg) => {
                     encode_error_response(out_buf, "08006", &msg);
@@ -377,23 +460,6 @@ pub fn parse_startup_params(body: &[u8]) -> HashMap<String, String> {
     map
 }
 
-fn extract_pg_url_user(pg_url: &str) -> Option<String> {
-    let rest = pg_url
-        .strip_prefix("postgres://")
-        .or_else(|| pg_url.strip_prefix("postgresql://"))?;
-    let authority = rest.split('/').next()?;
-    let userinfo = authority.split('@').next()?;
-    if !authority.contains('@') {
-        return None;
-    }
-    let user = userinfo.split(':').next()?;
-    if user.is_empty() {
-        None
-    } else {
-        Some(user.to_string())
-    }
-}
-
 /// Cancellation-safe reader for one PG v3 frontend message `[u8 type][i32 BE len][body]`.
 pub async fn read_pg_message<R: AsyncRead + Unpin>(
     reader: &mut R,
@@ -435,6 +501,12 @@ pub fn encode_auth_ok(dst: &mut BytesMut) {
     dst.put_u8(b'R');
     dst.put_i32(8);
     dst.put_i32(0);
+}
+
+pub fn encode_auth_cleartext_password(dst: &mut BytesMut) {
+    dst.put_u8(b'R');
+    dst.put_i32(8);
+    dst.put_i32(3);
 }
 
 pub fn encode_parameter_status(dst: &mut BytesMut, key: &str, val: &str) {
@@ -558,7 +630,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_startup_params_and_url_user() {
+    fn parses_startup_params() {
         let raw = b"user\0alice\0database\0mydb\0application_name\0psql\0\0";
         let params = parse_startup_params(raw);
         assert_eq!(params.get("user").map(String::as_str), Some("alice"));
@@ -567,16 +639,6 @@ mod tests {
             params.get("application_name").map(String::as_str),
             Some("psql")
         );
-
-        assert_eq!(
-            extract_pg_url_user("postgres://colin:secret@127.0.0.1:5432/db"),
-            Some("colin".to_string())
-        );
-        assert_eq!(
-            extract_pg_url_user("postgresql://admin@localhost/test"),
-            Some("admin".to_string())
-        );
-        assert_eq!(extract_pg_url_user("postgres://127.0.0.1:5432/db"), None);
     }
 
     #[test]

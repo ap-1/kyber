@@ -280,7 +280,7 @@ pub fn ivm_groups_to_result(
             cols,
             rows: vec![vec![val_opt]],
             mode: Some("ivm".to_string()),
-            readset: None,
+            ..Default::default()
         };
     }
 
@@ -326,7 +326,7 @@ pub fn ivm_groups_to_result(
         cols,
         rows,
         mode: Some("ivm".to_string()),
-        readset: None,
+        ..Default::default()
     }
 }
 

@@ -13,6 +13,8 @@ pub const MSG_UNSUBSCRIBE: u8 = 0x02;
 pub const MSG_SYNC: u8 = 0x03;
 pub const MSG_STATS: u8 = 0x04;
 pub const MSG_WATCH_SQL: u8 = 0x05;
+/// The first frame of every connection: who the client is. Postgres checks the password; nothing else is answered before it.
+pub const MSG_HELLO: u8 = 0x06;
 
 // Proxy -> Client opcodes
 pub const MSG_SUBSCRIBED: u8 = 0x81;
@@ -20,6 +22,7 @@ pub const MSG_DELTA: u8 = 0x82;
 pub const MSG_SYNCED: u8 = 0x83;
 pub const MSG_STATS_REPLY: u8 = 0x84;
 pub const MSG_ERROR: u8 = 0x85;
+pub const MSG_WELCOME: u8 = 0x86;
 
 #[derive(Debug)]
 pub enum ProtocolError {
@@ -64,6 +67,28 @@ pub struct SubscribeReq {
     pub as_role: Option<String>,
 }
 
+/// A client's sign-in. Its password goes to Postgres, on a connection the proxy opens as the client, and is kept nowhere.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HelloReq {
+    pub user: String,
+    #[serde(default)]
+    pub password: Option<String>,
+}
+
+impl std::fmt::Debug for HelloReq {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HelloReq")
+            .field("user", &self.user)
+            .field("password", &self.password.as_ref().map(|_| "…"))
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WelcomeReply {
+    pub user: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct UnsubscribeReq {
     pub sub_id: u64,
@@ -78,6 +103,7 @@ pub struct SyncReq {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClientFrame {
+    Hello(HelloReq),
     Subscribe(SubscribeReq),
     Unsubscribe(UnsubscribeReq),
     Sync(SyncReq),
@@ -190,6 +216,7 @@ pub enum ServerFrame {
     Synced(SyncedReply),
     Stats(StatsReply),
     Error(ErrorReply),
+    Welcome(WelcomeReply),
 }
 
 impl ServerFrame {
@@ -244,6 +271,10 @@ impl ServerFrame {
                 let payload = serde_json::to_vec(reply).expect("serializing ERROR cannot fail");
                 encode_raw_frame(MSG_ERROR, &payload, dst);
             }
+            ServerFrame::Welcome(reply) => {
+                let payload = serde_json::to_vec(reply).expect("serializing WELCOME cannot fail");
+                encode_raw_frame(MSG_WELCOME, &payload, dst);
+            }
         }
     }
 }
@@ -284,6 +315,11 @@ pub fn decode_raw_frame(src: &mut BytesMut) -> Result<Option<(u8, Bytes)>, Proto
 /// Parse a decoded raw frame into a typed `ClientFrame`.
 pub fn parse_client_frame(msg_type: u8, payload: &[u8]) -> Result<ClientFrame, ProtocolError> {
     match msg_type {
+        MSG_HELLO => {
+            let req: HelloReq =
+                serde_json::from_slice(payload).map_err(ProtocolError::InvalidJson)?;
+            Ok(ClientFrame::Hello(req))
+        }
         MSG_SUBSCRIBE => {
             let req: SubscribeReq =
                 serde_json::from_slice(payload).map_err(ProtocolError::InvalidJson)?;
@@ -396,6 +432,19 @@ mod tests {
             parse_client_frame(t3, &p3).unwrap(),
             ClientFrame::WatchSql("SELECT 1".to_string())
         );
+
+        // HELLO, whose password no Debug output shows
+        encode_raw_frame(MSG_HELLO, br#"{"user":"app","password":"s3cret"}"#, &mut buf);
+        let (t4, p4) = decode_raw_frame(&mut buf).unwrap().unwrap();
+        let hello = parse_client_frame(t4, &p4).unwrap();
+        assert_eq!(
+            hello,
+            ClientFrame::Hello(HelloReq {
+                user: "app".to_string(),
+                password: Some("s3cret".to_string())
+            })
+        );
+        assert!(!format!("{hello:?}").contains("s3cret"));
 
         assert!(decode_raw_frame(&mut buf).unwrap().is_none());
     }

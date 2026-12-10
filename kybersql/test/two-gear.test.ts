@@ -36,7 +36,7 @@ async function waitForProxy(port: number, timeoutMs = 10000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     try {
-      const c = await KyberProxyClient.connect("127.0.0.1", port);
+      const c = await KyberProxyClient.connect("127.0.0.1", port, { user: "postgres" });
       await c.stats();
       c.close();
       return;
@@ -178,7 +178,7 @@ describe("Gear 1 upgrades + Unified kyber-proxy LogicalFeed (Stock PG compatible
     ], { stdio: ["ignore", "pipe", "pipe"] });
     await waitForProxy(pPort);
 
-    const client = await KyberProxyClient.connect("127.0.0.1", pPort);
+    const client = await KyberProxyClient.connect("127.0.0.1", pPort, { user: "postgres" });
     const st0 = await client.stats();
     assert.equal(st0.mode, "logical");
 
@@ -198,7 +198,7 @@ describe("Gear 1 upgrades + Unified kyber-proxy LogicalFeed (Stock PG compatible
 
     const extras: KyberProxyClient[] = [];
     for (let i = 0; i < 25; i++) {
-      const c = await KyberProxyClient.connect("127.0.0.1", pPort);
+      const c = await KyberProxyClient.connect("127.0.0.1", pPort, { user: "postgres" });
       extras.push(c);
       await c.watch(`select id, title from tg_unindexed where owner = $1 order by id`, ["user5"]);
     }
@@ -512,10 +512,11 @@ describe("Gear 2 Native Core + Unified kyber-proxy CoreRingFeed (Patched PG 18.7
       "2",
       "--recycle-after",
       "4",
+      "--ivm",
     ], { stdio: ["ignore", "pipe", "pipe"] });
     await waitForProxy(proxyPort);
 
-    const client = await KyberProxyClient.connect("127.0.0.1", proxyPort);
+    const client = await KyberProxyClient.connect("127.0.0.1", proxyPort, { user: "postgres" });
     const stInit = await client.stats();
     assert.equal(stInit.mode, "ring");
 
@@ -549,7 +550,7 @@ describe("Gear 2 Native Core + Unified kyber-proxy CoreRingFeed (Patched PG 18.7
     const extraSubs = [];
     let fleetDelivered = 0;
     for (let i = 0; i < 50; i++) {
-      const c = await KyberProxyClient.connect("127.0.0.1", proxyPort);
+      const c = await KyberProxyClient.connect("127.0.0.1", proxyPort, { user: "postgres" });
       extraClients.push(c);
       extraSubs.push(
         await c.watch(

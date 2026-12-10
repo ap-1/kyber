@@ -8,6 +8,8 @@ use tokio_postgres::{Client, NoTls};
 const RING_POLL_WAIT_MS: i32 = 1000;
 const LOGICAL_POLL_WAIT_MS: i32 = 25;
 const FLAG_DDL_INVAL: i32 = 4;
+/// KYBER_TXN_FLAG_SETTLE: the commit of an xid below the ring's settle mark, which a run's watch locks may have missed.
+const FLAG_SETTLE: i32 = 8;
 
 /// CLI mode requested by `--mode <auto|ring|logical>`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -318,6 +320,7 @@ async fn run_ring_loop(
                             invalidate_all,
                             &hit_ids,
                             &changed_rels,
+                            (flags & FLAG_SETTLE) != 0,
                         );
                     }
                 }

@@ -7,12 +7,20 @@ const MSG_UNSUBSCRIBE = 0x02;
 const MSG_SYNC = 0x03;
 const MSG_STATS = 0x04;
 const MSG_WATCH_SQL = 0x05;
+const MSG_HELLO = 0x06;
 
 const MSG_SUBSCRIBED = 0x81;
 const MSG_DELTA = 0x82;
 const MSG_SYNCED = 0x83;
 const MSG_STATS_REPLY = 0x84;
 const MSG_ERROR = 0x85;
+const MSG_WELCOME = 0x86;
+
+/** The Postgres user a connection signs in as. Postgres checks the password, and watches run as this user. */
+export interface ProxySignIn {
+  user: string;
+  password?: string;
+}
 
 export interface ProxyColumn {
   name: string;
@@ -79,6 +87,7 @@ export class KyberProxyClient {
   #nextReq = 1;
   #pending = new Map<number, { resolve: (v: any) => void; reject: (e: Error) => void }>();
   #statsQueue: { resolve: (v: ProxyStats) => void; reject: (e: Error) => void }[] = [];
+  #hello: { resolve: () => void; reject: (e: Error) => void } | null = null;
   #subs = new Map<
     number,
     {
@@ -98,14 +107,24 @@ export class KyberProxyClient {
     socket.on("close", () => this.#failAll(new Error("kyber-proxy connection closed")));
   }
 
-  static connect(host: string, port: number): Promise<KyberProxyClient> {
-    return new Promise((resolve, reject) => {
+  static async connect(host: string, port: number, signIn: ProxySignIn): Promise<KyberProxyClient> {
+    const client = await new Promise<KyberProxyClient>((resolve, reject) => {
       const sock = net.createConnection({ host, port }, () => {
         sock.off("error", reject);
         resolve(new KyberProxyClient(sock));
       });
       sock.once("error", reject);
     });
+    try {
+      await new Promise<void>((resolve, reject) => {
+        client.#hello = { resolve, reject };
+        client.#send(MSG_HELLO, { user: signIn.user, password: signIn.password ?? null });
+      });
+    } catch (err) {
+      client.close();
+      throw err;
+    }
+    return client;
   }
 
   #send(opcode: number, obj?: unknown): void {
@@ -127,6 +146,13 @@ export class KyberProxyClient {
 
   #dispatch(opcode: number, payload: Buffer): void {
     const msg = payload.length > 0 ? JSON.parse(payload.toString("utf8")) : {};
+    if (this.#hello) {
+      const hello = this.#hello;
+      this.#hello = null;
+      if (opcode === MSG_WELCOME) hello.resolve();
+      else hello.reject(new Error(opcode === MSG_ERROR ? (msg.message ?? "kyber-proxy refused the sign-in") : "kyber-proxy did not answer the sign-in"));
+      return;
+    }
     if (opcode === MSG_SUBSCRIBED) {
       const p = this.#pending.get(msg.req_id);
       if (p) {
@@ -181,6 +207,8 @@ export class KyberProxyClient {
   #failAll(err: Error): void {
     if (this.#closed) return;
     this.#closed = true;
+    this.#hello?.reject(err);
+    this.#hello = null;
     for (const p of this.#pending.values()) p.reject(err);
     this.#pending.clear();
     for (const p of this.#statsQueue) p.reject(err);
