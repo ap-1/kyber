@@ -8391,7 +8391,7 @@ probe_catch_up(bool *advanced)
 /*
  * Works out the next state of the queries of one kept plan this batch can apply changes to, by running the statement itself: its plan with one more restriction, a changed row's key, each key's run on one executor in one subtransaction, as their role and with their settings, as a family runs (run_family). Every row a new state gains came from that executor. The kept plan is revalidated first, by the plan cache, which takes its locks: a classification its analysis no longer bears out sends every query to a run, which classifies it again. Each query's rows are merged right after its probes, so that one query's failure leaves those before it their outcomes.
  *
- * `q` is the query whose turn it is, which goes first. On an error the query it was on runs, whose run says what is wrong, and the others not yet worked out wait for their own turns; q's turn calls this again while it is among them.
+ * `q` is the query whose turn it is, which goes first. On an error the query it was on runs, whose run says what is wrong, and the others not yet worked out wait for their own turns; q's turn calls this again while it is among them. A plan several queries cannot share, by a function of the database's own or a domain's check, works out q alone, as a run alone is (run_one): its subtransaction rolled back and the session's state reset before the next query's turn.
  */
 /* A query a batch's probes worked out, for what its keys cost. */
 typedef struct ProbeTurn
@@ -8436,6 +8436,7 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 		CachedPlan *cplan;
 		PlannedStmt *stmt;
 		bool		can_share;
+		bool		alone;
 		bool		capture;
 		RowsDest	dest;
 		ListCell   *lc;
@@ -8512,14 +8513,16 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 		can_share = kyber_plan_shares_a_run(stmt);
 		for (i = 0; i < q->nptypes && can_share; i++)
 			can_share = parameter_runs_no_check(q->ptypes[i]);
-		if (!can_share)
+		/* A plan that calls a function of the database's own, or a domain's check, a parameter's among them, serves q's keys alone, in this subtransaction of q's: the others probe in their own turns. */
+		alone = !can_share && kyber_plan_probes_alone(stmt);
+		if (!can_share && !alone)
 		{
 			kyber_delta_unprobeable(k->delta);
-			elog(ERROR, "kyber: this probe's plan needs an executor per run");
+			elog(ERROR, "kyber: this probe's plan needs an executor per key");
 		}
 		whole = false;
 		/*
-		 * A plan of the driving table alone, which calls only built-in functions, reads nothing else through its own nodes, and a capture of it would record only what the merge reads from its rows: it goes uncaptured, which costs a probe less. A built-in function can still read a table through an executor of its own (table_to_xml of a regclass column, over SPI), which no plan names: every executor started under an uncaptured probe is counted, and one sends its query to a run and the statement's probes to capturing.
+		 * A plan of the driving table alone reads nothing else through its own nodes, and a capture of it would record only what the merge reads from its rows: it goes uncaptured, which costs a probe less. A function can still read a table through an executor of its own (a PL/pgSQL function's query, or table_to_xml of a regclass column, over SPI), which no plan names: every executor started under an uncaptured probe is counted, and one sends its query to a run and the statement's probes to capturing.
 		 */
 		capture = kyber_delta_captures(k->delta) || !(list_length(stmt->relationOids) == 1 && linitial_oid(stmt->relationOids) == relid);
 		if (!capture)
@@ -8589,7 +8592,7 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 			int			j;
 
 			INSTR_TIME_SET_CURRENT(member_started);
-			if (nturns >= KYBER_FAMILY_MAX_QUERIES)
+			if (nturns >= KYBER_FAMILY_MAX_QUERIES || (alone && foreach_current_index(lc) > 0))
 				break;
 			if (nturns > 0)
 			{

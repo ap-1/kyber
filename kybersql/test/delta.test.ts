@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { Digest } from "../src/digest.ts";
-import { LiveError, Postgres } from "../src/index.ts";
+import postgres, { LiveError, Postgres } from "../src/index.ts";
 import { dropWithWorker, liveSkip, Reader, sleep } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
@@ -153,6 +153,8 @@ describe("the delta path", { skip }, () => {
     await sql.query(`create type ${k}_state as enum ('a', 'b')`);
     await sql.query(`create table ${k}_enum (id ${k}_state primary key, owner int not null)`);
     await sql.query(`create function ${k}_vol(int) returns int language sql volatile as 'select $1'`);
+    await sql.query(`create function ${k}_ok(text) returns boolean language plpgsql immutable as 'begin return true; end'`);
+    await sql.query(`create domain ${k}_dom as text check (${k}_ok(value))`);
     // SQL functions in FROM: those Postgres inlines are their bodies, and the rest are calls.
     await sql.query(`create function ${k}_srf(o int) returns setof ${p} language sql stable as $$ select * from ${p} where owner = o $$`);
     await sql.query(`create function ${k}_atomic(o int) returns setof ${p} language sql stable begin atomic select * from ${p} where owner = o; end`);
@@ -201,6 +203,9 @@ describe("the delta path", { skip }, () => {
       [`select f.id, b.title from ${k}_srf(1) f join ${k} b using (id) order by f.id`, []], // joined
       [`select id, title from ${k}_srf(o => $1) order by id`, [1]], // named notation
       [`select id, title from ${k}_dflt(o => $1) order by id`, [1]], // and a default
+      [`select id, ${k}_f(n) from ${p} where owner = 1 order by id`, []], // a function of the database's own: each query probes alone
+      [`select id, title::${k}_dom as title from ${p} where owner = 1 order by id`, []], // and a domain's check, which can call one
+      [`select id, title from ${p} where owner = 1 and title <> $1::${k}_dom order by id`, ["x"]], // a parameter's among them
     ];
     // Each statement takes a write that reaches it, so that a classification a probe's plan cannot serve is found out.
     const touch = [`update ${p} set n = n where owner <= 4 or id in (3, 5, 6)`, `update ${k} set n = n where owner <= 4 or id <= 6`, `update ${k}_ri set owner = owner where owner <= 4`, `update ${k}_enum set owner = owner`, `update ${t} set n = n where owner = 1`, `update ${k}_nopk set owner = owner where owner = 1`, `update ${k}_custom set owner = owner`, `update ${k}_part set owner = owner where owner = 1 and id in (1, 1001)`];
@@ -244,7 +249,6 @@ describe("the delta path", { skip }, () => {
       [`select id from ${p} where owner = 1 limit 2`, []], // LIMIT with no order
       [`select id from ${p} where owner = 1 order by id fetch first 2 rows with ties`, []], // WITH TIES
       [`select id from ${p} where owner = 1 order by id offset 1`, []], // OFFSET
-      [`select id, ${k}_f(n) from ${p} where owner = 1 order by id`, []], // a function of the database's own: its probe cannot share an executor
       [`select id, ${k}_vol(n) from ${p} where owner = 1 order by id`, []], // a volatile function
       [`select * from ${p} where id = $1`, [5]], // at most one row, by its key: the run is the probe
       [`select id, title from ${p} where email = $1`, ["x"]], // and by a unique column
@@ -1217,6 +1221,126 @@ describe("the delta path", { skip }, () => {
     assert.deepEqual(lives[0]!.data, await sql.query(text, [37]));
     assert.deepEqual(lives[2]!.data, await sql.query(text, [39]));
     await Promise.all([lives[0]!.close(), lives[2]!.close(), slow.close()]);
+  });
+
+  // A function can change the session without being volatile: a STABLE function can call a volatile PL/pgSQL one, which can run SET or PREPARE. Kyber refuses the volatile built-ins that would (set_config, the advisory locks, pg_notify), but not those commands, and only a rollback, or what reset_session_state undoes, takes them back. So a statement that calls a function of the database's own probes one query's keys at a time, each query in a subtransaction of its own: queries of the statement under other placeholder settings, which share its plan and take a commit's changes in one batch, never meet what another's probe left.
+  test("a function of the database's own: each query on its statement probes alone, and what one identity's probe left in the session reaches no other's", async () => {
+    const t = await table();
+    // Each looks for what another identity left on entry, then leaves its own.
+    const setting = `
+      if coalesce(current_setting('app.marker', true), '') not in ('', who) then return 'saw ' || current_setting('app.marker'); end if;
+      if current_setting('search_path') like '%kyber_leak_%' and current_setting('search_path') <> 'public, kyber_leak_' || who then return 'saw ' || current_setting('search_path'); end if;`;
+    const ways = {
+      SET: `${setting} execute format('set app.marker = %L', who); execute format('set search_path = public, %I', 'kyber_leak_' || who);`,
+      "SET LOCAL": `${setting} execute format('set local app.marker = %L', who); execute format('set local search_path = public, %I', 'kyber_leak_' || who);`,
+      PREPARE: `
+        foreach other in array array['a', 'b', 'c'] loop
+          continue when other = who;
+          begin
+            execute format('deallocate %I', 'kyber_leak_' || other);
+            return 'saw ' || other;
+          exception when invalid_sql_statement_name then
+          end;
+        end loop;
+        begin
+          execute format('prepare %I as select 1', 'kyber_leak_' || who);
+        exception when duplicate_prepared_statement then
+        end;`,
+    };
+    const as = ["a", "b", "c"].map((who) => sql.as({ settings: { "app.who": who } }));
+    for (const [i, [way, leave]] of Object.entries(ways).entries()) {
+      const f = `${t}_peek${i}`;
+      await sql.query(`create function ${f}_leave(who text) returns text language plpgsql volatile as $$ declare other text; begin ${leave} return null; end $$`);
+      await sql.query(`create function ${f}(id int) returns text language plpgsql stable as $$ begin return coalesce(${f}_leave(current_setting('app.who')), 'ok'); end $$`);
+      const text = `select id, title, ${f}(id) as seen from ${t} where owner = ${i + 1} order by id`;
+      const lives = await Promise.all(as.map((s) => s.watch<{ id: number; seen: string }>(text, [], { key: (r) => r.id })));
+      const all = { sync: () => Promise.all(lives.map((l) => l.sync())) };
+      // The first probe finds the function starting an executor of its own, which only a capture reads, and runs; from then a commit all three read is probed for each in one batch.
+      await all.sync();
+      await sql.query(`update ${t} set title = title || '!' where id = ${i + 1}`);
+      for (const id of [i + 41, i + 81]) await costs(all, () => sql.query(`update ${t} set title = title || '!' where id = ${id}`), { reruns: 0, deltas: 3 }, `${way}: row ${id}`);
+      for (const [j, live] of lives.entries()) {
+        assert.deepEqual(live.data, await as[j]!.query(text), `${way}: a fresh run's, as ${"abc"[j]}`);
+        assert.deepEqual(live.data.filter((r) => r.seen !== "ok"), [], `${way}: nothing another identity left`);
+      }
+      await Promise.all(lives.map((l) => l.close()));
+    }
+  });
+
+  test("a function of the database's own that notifies, writes, or makes a temporary table: no notification outlasts a probe, and a write ends its queries with the run's error", async () => {
+    const t = await table();
+    const listener = postgres(db, { max: 1 });
+    const heard: string[] = [];
+    await listener.listen(t, (payload) => void heard.push(payload));
+    try {
+      // The built-ins that would lock or notify are refused wherever a live query reaches them, a body's statements included.
+      await sql.query(`create function ${t}_lock(id int) returns int language plpgsql stable as $$ begin perform pg_advisory_lock(4242, id); return id; end $$`);
+      await assert.rejects(sql.watch(`select id, ${t}_lock(id) from ${t} where owner = 3 order by id`, []), (e) => e instanceof LiveError && /pg_advisory_lock\(\)/.test(e.message));
+      await sql.query(`create function ${t}_write(id int, n int) returns void language plpgsql volatile as $$
+        begin
+          execute format('notify %I, %L', '${t}', current_setting('app.who') || ' ' || id);
+          if n = 99 then insert into ${t} (id, owner) values (-1, 0); end if;
+          if n = 98 then create temp table kyber_leak_temp (x int); end if;
+        end $$`);
+      await sql.query(`create function ${t}_side(id int, n int) returns text language plpgsql stable as $$ begin perform ${t}_write(id, n); return 'ok'; end $$`);
+      const as = ["a", "b"].map((who) => sql.as({ settings: { "app.who": who } }));
+      for (const [owner, n, what] of [[3, 98, "a temporary table"], [4, 99, "a row"]] as const) {
+        const text = `select id, title, ${t}_side(id, n) as side from ${t} where owner = ${owner} order by id`;
+        const lives = await Promise.all(as.map((s) => s.watch<{ id: number }>(text, [], { key: (r) => r.id })));
+        const readers = lives.map((l) => new Reader(l));
+        const all = { sync: () => Promise.all(lives.map((l) => l.sync())) };
+        await all.sync();
+        await sql.query(`update ${t} set title = 'warm' where id = ${owner}`);
+        for (const id of [owner + 40, owner + 80]) await costs(all, () => sql.query(`update ${t} set title = 'side' where id = ${id}`), { reruns: 0, deltas: 2 }, `${what}: row ${id}`);
+        await sleep(200);
+        assert.deepEqual(heard, [], `${what}: no notification outlasts a probe or a run`);
+        // A run here, on a connection of its own, commits its notifications.
+        for (const [j, live] of lives.entries()) assert.deepEqual(live.data, await as[j]!.query(text), `${what}: a fresh run's`);
+        await sleep(200);
+        heard.length = 0;
+        // The probe meets the read-only transaction, and so does the run that follows, whose error ends each query.
+        await sql.query(`update ${t} set n = ${n} where id = ${owner}`);
+        for (const reader of readers)
+          await assert.rejects(async () => {
+            for (;;) await reader.next(10_000);
+          }, (e) => e instanceof LiveError && /read-only transaction|cannot write/.test(e.message), `${what}: the write is refused`);
+      }
+      assert.deepEqual(await sql.query("select to_regclass('kyber_leak_temp') as made"), [{ made: null }]);
+    } finally {
+      await listener.end();
+    }
+  });
+
+  test("a function of the database's own that raises for an identity: its queries probe, a write to the table it reads runs them, and the run's error ends the one it now refuses", async () => {
+    const t = await table();
+    await sql.query(`create table ${t}_members (who text primary key) with (autovacuum_enabled = false)`);
+    await sql.query(`insert into ${t}_members values ('a'), ('b')`);
+    await sql.query(`create function ${t}_member() returns boolean language plpgsql stable as $$
+      begin
+        if not exists (select from ${t}_members where who = current_setting('app.who')) then
+          raise exception 'Not a member' using errcode = 'PT403';
+        end if;
+        return true;
+      end $$`);
+    const text = `select id, title from ${t} where owner = 5 and ${t}_member() order by id`;
+    const [a, b] = ["a", "b"].map((who) => sql.as({ settings: { "app.who": who } })) as [typeof sql, typeof sql];
+    const la = await a.watch<{ id: number }>(text, [], { key: (r) => r.id });
+    const lb = await b.watch<{ id: number }>(text, [], { key: (r) => r.id });
+    const rb = new Reader(lb);
+    const all = { sync: () => Promise.all([la.sync(), lb.sync()]) };
+    // The first probe finds the function starting an executor of its own, which only a capture reads, and runs; from then each probes, capturing what the function reads.
+    await all.sync();
+    await sql.query(`update ${t} set title = 'warm' where id = 5`);
+    await costs(all, () => sql.query(`update ${t} set title = 'one' where id = 45`), { reruns: 0, deltas: 2 }, "both probe");
+    assert.deepEqual(la.data, await a.query(text));
+    assert.deepEqual(lb.data, await b.query(text));
+    await sql.query(`delete from ${t}_members where who = 'b'`);
+    await assert.rejects(async () => {
+      for (;;) await rb.next(10_000);
+    }, (e) => e instanceof LiveError && /Not a member/.test(e.message));
+    await costs(la, () => sql.query(`update ${t} set title = 'two' where id = 85`), delta, "the member left probes on");
+    assert.deepEqual(la.data, await a.query(text));
+    await la.close();
   });
 
   // A run that meets a lock is put off with the commits it was to answer, and a run is what they still need: one that reached a table the query reads beside its driving table holds no change a probe could apply. A change to the driving table that comes meanwhile must not make the query's turn a probe over a result that lacks them.

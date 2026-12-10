@@ -229,6 +229,7 @@ typedef struct PlanVerdict
 	int			len;
 	char	   *refusal;		/* NULL when it reads nothing that changes with no write */
 	bool		cannot_share;	/* see kyber_plan_shares_a_run */
+	bool		cannot_probe;	/* see kyber_plan_probes_alone */
 	bool		calls_bodies;	/* it calls a function whose body no plan shows: see any_procedural_function */
 	Bitmapset  *cast_params;	/* the parameters a cast reads as a date or a time at each run: see cast_reads */
 	Oid		   *types;			/* the types of the plan's values that are not Postgres's own: see made_type */
@@ -2251,9 +2252,21 @@ free_plan_calls(PlanCalls *c)
 		pfree(c->setting);
 }
 
-/* Whether any of these functions is the database's own, or volatile. */
+/* Whether any of these functions is the database's own: what it does to the session, only a rollback undoes. */
 static bool
-any_unsafe_function(List *fns)
+any_own_function(List *fns)
+{
+	ListCell   *lc;
+
+	foreach(lc, fns)
+		if (lfirst_oid(lc) >= FirstNormalObjectId)
+			return true;
+	return false;
+}
+
+/* Whether any of these functions is volatile, or keeps what a parameter's value resolved to for the rest of the statement. */
+static bool
+any_unrepeatable_function(List *fns)
 {
 	ListCell   *lc;
 
@@ -2261,7 +2274,7 @@ any_unsafe_function(List *fns)
 	{
 		Oid			fn = lfirst_oid(lc);
 
-		if (fn >= FirstNormalObjectId || (OidIsValid(fn) && func_volatile(fn) == PROVOLATILE_VOLATILE))
+		if (OidIsValid(fn) && func_volatile(fn) == PROVOLATILE_VOLATILE)
 			return true;
 #if PG_VERSION_NUM >= 160000
 		/* These keep what their type's name resolved to when a parameter names it, taking its value not to change during a statement. */
@@ -2409,7 +2422,7 @@ check_plan_walk(PlannedStmt *stmt, PlanCalls *c)
  * Why a plan reads something no write changes, or NULL. Every expression of the plan counts, a SQL function's inlined body included, and an aggregate's support functions.
  */
 static char *
-plan_refusal(PlannedStmt *stmt, bool *cannot_share, bool *calls_bodies, Bitmapset **cast_params, List **types)
+plan_refusal(PlannedStmt *stmt, bool *cannot_share, bool *cannot_probe, bool *calls_bodies, Bitmapset **cast_params, List **types)
 {
 	PlanCalls	c;
 	char	   *why;
@@ -2420,8 +2433,9 @@ plan_refusal(PlannedStmt *stmt, bool *cannot_share, bool *calls_bodies, Bitmapse
 #ifdef KYBER_CHECK_PLAN_WALK
 	check_plan_walk(stmt, &c);
 #endif
-	*cannot_share = c.unknown != T_Invalid || any_unsafe_function(c.funcs) || any_unsafe_function(c.opfuncs) || any_unsafe_function(c.aggs) || any_unsafe_function(c.wins) ||
-		c.domain || c.pruning || c.cte || c.function_scan || c.custom || c.cast_params != NULL;
+	*cannot_probe = c.unknown != T_Invalid || any_unrepeatable_function(c.funcs) || any_unrepeatable_function(c.opfuncs) || any_unrepeatable_function(c.aggs) || any_unrepeatable_function(c.wins) ||
+		c.pruning || c.cte || c.function_scan || c.custom || c.cast_params != NULL;
+	*cannot_share = *cannot_probe || any_own_function(c.funcs) || any_own_function(c.opfuncs) || any_own_function(c.aggs) || any_own_function(c.wins) || c.domain;
 	/* A domain's check is an expression no plan holds, which can call anything. */
 	*calls_bodies = any_procedural_function(c.funcs) || any_procedural_function(c.opfuncs) || any_procedural_function(c.support) || any_procedural_function(c.wins) || c.domain;
 	*cast_params = bms_copy(c.cast_params);
@@ -2615,10 +2629,11 @@ plan_verdict(PlannedStmt *stmt)
 	if (v == NULL)
 	{
 		bool		cannot_share;
+		bool		cannot_probe;
 		bool		calls_bodies;
 		Bitmapset  *cast_params;
 		List	   *types;
-		char	   *why = plan_refusal(stmt, &cannot_share, &calls_bodies, &cast_params, &types);
+		char	   *why = plan_refusal(stmt, &cannot_share, &cannot_probe, &calls_bodies, &cast_params, &types);
 		MemoryContextCallback *cb;
 		MemoryContext old = MemoryContextSwitchTo(TopMemoryContext);
 		char	   *kept_why = why ? pstrdup(why) : NULL;
@@ -2647,6 +2662,7 @@ plan_verdict(PlannedStmt *stmt)
 		v->len = stmt->stmt_len;
 		v->refusal = kept_why;
 		v->cannot_share = cannot_share;
+		v->cannot_probe = cannot_probe;
 		v->calls_bodies = calls_bodies;
 		v->cast_params = kept_params;
 		v->types = kept_types;
@@ -2971,12 +2987,21 @@ kyber_sql_body_clock_literal(const char *source)
 }
 
 /*
- * Whether several queries, differing by parameters and placeholder settings, can run this plan one after another on one executor state in one subtransaction. Only a rollback undoes what a function did to the session, and a function need not be volatile to do it (a STABLE PL/pgSQL function can call set_config), so one query's turn could reach the next's, across identities: the plan calls only built-in functions that are not volatile, after inlining, so a policy's own count too, and no domain's check, which can call anything. The plan cache's generic plan is the one each would run; partitions pruned as the executor starts are pruned by the first query's parameters, and a WITH query's plan and a function in FROM are run again only for a change of the plan's own parameters, so a plan with any of these runs for each query alone. So does a custom scan, whose rescan is its own.
+ * Whether several queries, differing by parameters and placeholder settings, can run this plan one after another on one executor state in one subtransaction. Only a rollback undoes what a function did to the session, and a function need not be volatile to do it (a STABLE PL/pgSQL function can call a volatile one that runs SET or PREPARE), so one query's turn could reach the next's, across identities: the plan calls only built-in functions that are not volatile, after inlining, so a policy's own count too, and no domain's check, which can call anything. The plan cache's generic plan is the one each would run; partitions pruned as the executor starts are pruned by the first query's parameters, and a WITH query's plan and a function in FROM are run again only for a change of the plan's own parameters, so a plan with any of these runs for each query alone. So does a custom scan, whose rescan is its own.
  */
 bool
 kyber_plan_shares_a_run(PlannedStmt *stmt)
 {
 	return stmt->commandType == CMD_SELECT && !stmt->hasModifyingCTE && stmt->rowMarks == NIL && !plan_verdict(stmt)->cannot_share;
+}
+
+/*
+ * Whether one query can run this plan for each of its keys, one after another on one executor state, where several queries cannot: in a subtransaction of its own, rolled back and the session's state reset (reset_session_state) before any other query's turn, as a run alone is (run_one). Its keys share one role and one set of settings, so a function of the database's own and a domain's check may be in it: what they do to the session reaches only the same query's later keys, as a run's earlier rows reach its later ones, and the rollback keeps it from every other identity. A key's equality is a parameter of the plan's own, so what kyber_plan_shares_a_run keeps from a change of parameters still needs an executor per key: a partition pruned as the executor starts, a WITH query's plan, a function in FROM and a custom scan. So does a cast that reads a date or a time from a parameter (cast_reads), a volatile function, which can answer for a call before, and a node kyber does not know.
+ */
+bool
+kyber_plan_probes_alone(PlannedStmt *stmt)
+{
+	return stmt->commandType == CMD_SELECT && !stmt->hasModifyingCTE && stmt->rowMarks == NIL && !plan_verdict(stmt)->cannot_probe;
 }
 
 /*

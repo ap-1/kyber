@@ -982,7 +982,7 @@ kyber_delta_tie(DeltaPlan *p, SPIPlanPtr plan)
 	return true;
 }
 
-/* Its probe's plan cannot serve several keys on one executor (a function of the database's own, a partition pruned as the executor starts): its queries run, until it is classified again. */
+/* Its probe's plan cannot serve several keys on one executor (a partition pruned as the executor starts, a function in FROM): its queries run, until it is classified again. */
 void
 kyber_delta_unprobeable(DeltaPlan *p)
 {

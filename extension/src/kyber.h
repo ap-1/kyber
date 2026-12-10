@@ -105,6 +105,7 @@ extern bool kyber_capture_refused(void);
 extern char *kyber_capture_refusal(void);
 struct PlannedStmt;
 extern bool kyber_plan_shares_a_run(struct PlannedStmt *stmt);
+extern bool kyber_plan_probes_alone(struct PlannedStmt *stmt);
 extern List *kyber_plan_type_relations(struct PlannedStmt *stmt, const Oid *ptypes, int nptypes);
 extern void kyber_capture_watches(void (*add) (int cacheid, uint32 hash));
 extern char *kyber_capture_coarse(MemoryContext cxt);

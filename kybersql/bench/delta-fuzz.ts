@@ -1,8 +1,8 @@
 // A fuzz of statements on the delta path across table layouts: keys of many types, their index's column order against their numbers, a dropped column, stored and virtual generated columns, columns added with a default, each replica identity. After each round of transactions every result must equal a fresh run. It found what the oracle's fixed statements did not.
 //
-//   FUZZ_PG=postgres://… [FUZZ_SHAPE=table|partitioned|view|function|call] env -u NODE_COMPAT nub bench/delta-fuzz.ts <seed> <rounds>
+//   FUZZ_PG=postgres://… [FUZZ_SHAPE=table|partitioned|view|function|call|own] env -u NODE_COMPAT nub bench/delta-fuzz.ts <seed> <rounds>
 //
-// FUZZ_PG names a server with kyber preloaded; it makes and drops a database of its own. A seed picks one layout. FUZZ_SHAPE makes the table one partitioned by hash of its key's first column, or has the statements read it through a view, or through a SQL function Postgres inlines, or makes each statement a SQL function whose body it is, watched as a call alone (`select * from c1()`), as a function server sends one. It exits nonzero on a difference.
+// FUZZ_PG names a server with kyber preloaded; it makes and drops a database of its own. A seed picks one layout. FUZZ_SHAPE makes the table one partitioned by hash of its key's first column, or has the statements read it through a view, or through a SQL function Postgres inlines, or makes each statement a SQL function whose body it is, watched as a call alone (`select * from c1()`), as a function server sends one, or has each statement call PL/pgSQL functions of the database's own, one reading another table and one that runs SET and says whether it found another identity's, each statement watched under two identities that share its plan. It exits nonzero on a difference.
 import { Postgres } from "../src/index.ts";
 
 const base = process.env.FUZZ_PG;
@@ -93,6 +93,24 @@ await db.query("alter table t add column dfln int default 7");
 await db.query("analyze t");
 if (shape === "view") await db.query(`create view v ${maybe(0.5) ? "with (security_barrier) " : ""}as select * from t where coalesce(i, 0) > -100`);
 if (shape === "function") await db.query(`create function f(lo int) returns setof t language sql stable as $$ select * from t where coalesce(i, 0) > lo $$`);
+// Functions of the database's own, which a probe runs for one query's keys alone: one pure, one reading a table beside t, which some writes change, and one that sets a placeholder through SET in a volatile function and says whether it found another identity's on entry.
+if (shape === "own") {
+  await db.query("create table lk (owner int primary key, label text)");
+  await db.query("insert into lk select g, 'L' || g from generate_series(0, 6) g");
+  await db.query("create function ownf(x int) returns int language plpgsql stable as $$ begin return x + 1; end $$");
+  await db.query("create function ownq(x int) returns boolean language plpgsql stable as $$ begin return coalesce(x, 0) % 2 = 0; end $$");
+  await db.query("create function ownl(o int) returns text language plpgsql stable as $$ begin return (select label from lk where lk.owner = o); end $$");
+  await db.query("create function ownset(who text) returns void language plpgsql volatile as $$ begin execute format('set app.marker = %L', who); end $$");
+  await db.query(`create function ownleak(x int) returns text language plpgsql stable as $$
+    declare
+      who text := coalesce(current_setting('app.who', true), '');
+      m text := coalesce(current_setting('app.marker', true), '');
+    begin
+      perform ownset(who);
+      return case when m in ('', who) then 'ok' else 'saw ' || m end;
+    end $$`);
+}
+const own = { exprs: ["ownf(i)", "ownl(owner)", "ownleak(i)", "ownf(owner) * 2"], quals: ["ownq(i)", "ownl(owner) is not null", "ownf(i) > 3", "ownleak(i) = 'ok'"] };
 // Half the seeds name the function's argument: the planner makes a call positional before it inlines it.
 const from = shape === "view" ? "v" : shape === "function" ? (seed % 2 ? "f(lo => -100)" : "f(-100)") : "t";
 const exprs = ["st + 1", "dfln + 1", "upper(dflt)", ...(pg18 ? ["vt + 1"] : []), "i + 1", "upper(tx)", "coalesce(tx, 'none')", "nullif(i, 3)", "case when i > 3 then 'big' when i is null then 'null' else 'small' end", "greatest(i, 3)", "i::text", "f::text", "n::text", "array[i, 5]", "length(big)", "md5(big)", "tx || '-'", "i is null", "not b", "lower(tci)", "m::text", "d::text", "ts::text", "(i * 2)::float8", "abs(i)", "j::text", "left(tx, 1)"];
@@ -103,6 +121,7 @@ const where = () => {
   const k = rnd(5);
   if (k === 0) w.push(`owner = ${rnd(6)}`); else if (k === 1) w.push(`owner in (${rnd(3)}, ${3 + rnd(3)})`); else if (k === 2) w.push(`owner >= ${rnd(4)}`); else if (k === 3) w.push(`tx = 't${rnd(5)}'`);
   while (maybe(0.4)) w.push(pick(quals));
+  if (shape === "own" && maybe(0.5)) w.push(pick(own.quals));
   return w;
 };
 const stmt = () => {
@@ -111,6 +130,7 @@ const stmt = () => {
   for (const c of sortable) if (maybe(0.25)) { targets.push(c); shown.push(c); }
   let e = 0;
   while (maybe(0.3)) targets.push(`${pick(exprs)} as e${e++}`);
+  if (shape === "own") targets.push(`${pick(own.exprs)} as e${e++}`);
   if (maybe(0.2)) targets.push("big");
   const order: string[] = [];
   for (const c of shown) if (maybe(0.4)) order.push(`${c}${pick(["", " desc"])}${pick(["", " nulls first", " nulls last"])}`);
@@ -134,14 +154,16 @@ const call = async (body: string, i: number) => {
   await db.query(`create function c${i}() returns table (${cols.map((c) => `${c.name} ${c.type}`).join(", ")}) language sql stable as $$ ${body} $$`);
   return `select * from c${i}()`;
 };
-const lives: { text: string; live: any }[] = [];
+const lives: { text: string; live: any; as: any }[] = [];
 const texts = new Set<string>();
 for (let i = 0; i < 40; i++) {
   const body = i % 4 === 3 ? singles() : stmt();
   if (texts.has(body)) continue;
   texts.add(body);
   const text = shape === "call" ? await call(body, i) : body;
-  try { lives.push({ text, live: await (maybe(0.5) ? db.as({ settings: { enable_seqscan: "off" } }) : db).watch(text, []) }); } catch (e) { console.log("refused", (e as Error).message.slice(0,100), text); }
+  const sessions = shape === "own" ? ["a", "b"].map((who) => db.as({ settings: { "app.who": who } })) : [maybe(0.5) ? db.as({ settings: { enable_seqscan: "off" } }) : db];
+  for (const as of sessions)
+    try { lives.push({ text, live: await as.watch(text, []), as }); } catch (e) { console.log("refused", (e as Error).message.slice(0,100), text); }
 }
 const hist: string[] = [];
 const write = () => {
@@ -153,6 +175,7 @@ const write = () => {
   if (k === 3) { const n = nextId++; return kk.keys.length === 1 ? `update t set ${kk.keys[0]} = ${kk.val(n)} where ${where}` : `update t set ${kk.keys[0]} = ${n} where ${where}`; }
   if (k === 4) return `update t set owner = ${vals.owner!()}, tx = 't${rnd(5)}' where ${where}`;
   if (k === 5) return `update t set big = ${big()} where ${where}`;
+  if (k === 6 && shape === "own") return `update lk set label = 'L${rnd(100)}' where owner = ${rnd(7)}`;
   const c = pick(cols);
   const c2 = pick(cols);
   return `update t set ${c} = ${vals[c]!()}${c2 !== c ? `, ${c2} = ${vals[c2]!()}` : ""} where ${where}`;
@@ -180,7 +203,7 @@ for (let r = 0; r < rounds; r++) {
   await Promise.all(lives.map((l) => l.live.sync({ timeout: 30000 }).catch((e: Error) => { if (l.live.status !== "error") console.log("sync:", e.message, l.text); })));
   for (const l of lives) {
     if (l.live.status === "error") continue;
-    const fresh = await db.query(l.text);
+    const fresh = await l.as.query(l.text);
     if (J(l.live.data) !== J(fresh)) {
       bad++;
       console.log(`BAD round ${r}: ${l.text}\n  live : ${J(l.live.data).slice(0, 500)}\n  fresh: ${J(fresh).slice(0, 500)}\n  last writes: ${hist.slice(-n).join(" | ").slice(0, 600)}`);
