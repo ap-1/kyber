@@ -51,7 +51,8 @@ describe("queries that differ by parameters or identity", { skip }, () => {
     // Where a test turns the delta path on, it counts the path's own changes: none is run on probation as well.
     await sql.query("alter database kyber_test_family set kyber.delta_probation = 0");
     await sql.query("do $$ begin if not exists (select from pg_roles where rolname = 'family_user') then create role family_user nologin; end if; end $$");
-    await sql.query("create table notes (id int primary key, owner int not null, body text not null)");
+    // Every table here leaves autovacuum off: what it sends the worker when it comes by makes a family's queries run alone, and keeps a first run's rows from seeding the delta path.
+    await sql.query("create table notes (id int primary key, owner int not null, body text not null) with (autovacuum_enabled = false)");
     await sql.query("create index on notes (owner)");
     await sql.query("insert into notes select g, g % 5, 'note ' || g from generate_series(1, 50) g");
     await sql.query("grant select on notes to family_user");
@@ -143,7 +144,7 @@ describe("queries that differ by parameters or identity", { skip }, () => {
     }
   });
   test("a rerun whose read set differs only by a key of the same length is registered again", async () => {
-    await sql.query("create table swapped (id int primary key, owner int not null)");
+    await sql.query("create table swapped (id int primary key, owner int not null) with (autovacuum_enabled = false)");
     await sql.query("create index on swapped (owner)");
     await sql.query("insert into swapped select g, 1000 + g from generate_series(1, 500) g");
     await sql.query("insert into swapped values (1001, 1), (1002, 2)");
@@ -182,19 +183,24 @@ describe("queries that differ by parameters or identity", { skip }, () => {
     if (!slowBuild) assert.ok(families >= 1, "ran as a family");
   };
   const fresh = async (text: string, params: unknown[]) => JSON.stringify(await sql.query(text, params as never));
+  /** Closes a test's live queries when it ends, failed or not: one left open is counted in every later test's readings. */
+  const closing = <L extends { close(): Promise<void> }[]>(t: TestContext, lives: L) => {
+    t.after(() => Promise.all(lives.map((l) => l.close())));
+    return lives;
+  };
 
   describe("a family", () => {
     before(async () => {
-      await sql.query("create table rows_f (id int primary key, owner int not null, rank int not null, body text not null)");
+      await sql.query("create table rows_f (id int primary key, owner int not null, rank int not null, body text not null) with (autovacuum_enabled = false)");
       await sql.query("create index on rows_f (owner)");
       await sql.query("insert into rows_f select g, g % 40, 1000 - g, 'row ' || g from generate_series(1, 400) g");
       await sql.query("analyze rows_f");
     });
 
-    test("one write that reaches queries on one statement runs them as one family, each with its own rows, order and limit", async () => {
+    test("one write that reaches queries on one statement runs them as one family, each with its own rows, order and limit", async (t) => {
       const text = "select id, rank from rows_f where owner = $1 order by rank desc, id limit $2";
       const args = [[1, 3], [2, 1], [3, 5], [4, 2], [5, 4], [6, 50]];
-      const lives = await Promise.all(args.map((a) => sql.watch<{ id: number; rank: number }>(text, a as never, { key: (r) => r.id })));
+      const lives = closing(t, await Promise.all(args.map((a) => sql.watch<{ id: number; rank: number }>(text, a as never, { key: (r) => r.id }))));
       const write = `update rows_f set body = body || '.', rank = rank + 1 where owner between 1 and 6`;
       await warm(lives, write);
       const { families, reruns } = await counted(lives, write);
@@ -204,9 +210,9 @@ describe("queries that differ by parameters or identity", { skip }, () => {
       await Promise.all(lives.map((l) => l.close()));
     });
 
-    test("each query's reads are its own: after a family, a write reruns only the query it reaches", async () => {
+    test("each query's reads are its own: after a family, a write reruns only the query it reaches", async (t) => {
       const text = "select id, body from rows_f where owner = $1 order by id";
-      const lives = await Promise.all([11, 12, 13, 14].map((o) => sql.watch<{ id: number; body: string }>(text, [o], { key: (r) => r.id })));
+      const lives = closing(t, await Promise.all([11, 12, 13, 14].map((o) => sql.watch<{ id: number; body: string }>(text, [o], { key: (r) => r.id }))));
       const write = "update rows_f set body = body || '.' where owner between 11 and 14";
       await warm(lives, write);
       ranAsFamily((await counted(lives, write)).families);
@@ -219,16 +225,16 @@ describe("queries that differ by parameters or identity", { skip }, () => {
       await Promise.all(lives.map((l) => l.close()));
     });
 
-    test("a bitmap scan that steps through an array's elements reads its table whole for every query of the family, not the first alone", async () => {
+    test("a bitmap scan that steps through an array's elements reads its table whole for every query of the family, not the first alone", async (t) => {
       // An index that cannot search an array itself (hash): the executor steps through the elements, and its scan key holds only the last. Only a bitmap scan can use it for = any.
-      await sql.query("create table arr_f (id int primary key, t text)");
+      await sql.query("create table arr_f (id int primary key, t text) with (autovacuum_enabled = false)");
       await sql.query("create index on arr_f using hash (t)");
       await sql.query("insert into arr_f select g, 't' || (g % 20) from generate_series(1, 400) g");
       await sql.query("analyze arr_f");
       const text = "select id from arr_f where t = any(array[$1::text, $2::text]) order by id limit 12";
       const settings = { plan_cache_mode: "force_generic_plan", enable_seqscan: "off", enable_indexscan: "off" };
       const args = [["t1", "t2"], ["t3", "t4"], ["t5", "t6"], ["t7", "t8"]];
-      const lives = await Promise.all(args.map((a) => sql.as({ settings }).watch<{ id: number }>(text, a)));
+      const lives = closing(t, await Promise.all(args.map((a) => sql.as({ settings }).watch<{ id: number }>(text, a))));
       const write = "update arr_f set t = t where id in (1, 3, 5, 7)";
       await warm(lives, write);
       // A row of each query's own result leaves it, by its first element's value and by its second's: whichever query of the family read it.
@@ -242,10 +248,10 @@ describe("queries that differ by parameters or identity", { skip }, () => {
       await Promise.all(lives.map((l) => l.close()));
     });
 
-    test("a scan with the keys the last query's had records them for this query too", async () => {
+    test("a scan with the keys the last query's had records them for this query too", async (t) => {
       const text = "select id from rows_f where owner = $1 and id >= $2 order by id";
       // The index on owner bounds both, with one key: only a range the second query recorded can place a new row for it.
-      const lives = await Promise.all([1, 2].map((from) => sql.watch<{ id: number }>(text, [21, from], { key: (r) => r.id })));
+      const lives = closing(t, await Promise.all([1, 2].map((from) => sql.watch<{ id: number }>(text, [21, from], { key: (r) => r.id }))));
       await warm(lives, "update rows_f set body = body || '.' where owner = 21");
       ranAsFamily((await counted(lives, "update rows_f set body = body || '.' where owner = 21")).families);
       await sql.query("insert into rows_f values (200001, 21, 0, 'for both')");
@@ -254,8 +260,8 @@ describe("queries that differ by parameters or identity", { skip }, () => {
       await Promise.all(lives.map((l) => l.close()));
     });
 
-    test("identities on one plan run as a family, each seeing what its policy lets it", async () => {
-      const lives = await Promise.all([0, 1, 2, 3, 4].map((u) => watchAs(u)));
+    test("identities on one plan run as a family, each seeing what its policy lets it", async (t) => {
+      const lives = closing(t, await Promise.all([0, 1, 2, 3, 4].map((u) => watchAs(u))));
       await warm(lives, "update notes set body = body || '.' where id <= 10");
       ranAsFamily((await counted(lives, "update notes set body = body || '.' where id <= 10")).families);
       lives.forEach((l, u) => assert.deepEqual(owners(l.data), [u]));
@@ -266,7 +272,7 @@ describe("queries that differ by parameters or identity", { skip }, () => {
     for (const [how, policy] of [["directly", "owner::text = claim_sub()"], ["through a subquery", "owner::text = (select claim_sub())"]] as const) {
       test(`a policy that calls an inlined SQL function ${how} runs as a family on one plan, each identity seeing its own rows`, async (t) => {
         await sql.query("create or replace function claim_sub() returns text stable language sql as $$ select nullif(current_setting('request.jwt.claims', true), '')::jsonb ->> 'sub' $$");
-        await sql.query("create table claimed (id int primary key, owner int not null)");
+        await sql.query("create table claimed (id int primary key, owner int not null) with (autovacuum_enabled = false)");
         await sql.query("insert into claimed select g, g % 4 from generate_series(1, 40) g");
         await sql.query("grant select on claimed to family_user");
         await sql.query("alter table claimed enable row level security");
@@ -276,7 +282,7 @@ describe("queries that differ by parameters or identity", { skip }, () => {
           // The test before this one closed four queries on a plan of their own just now.
           const counts = await settling(t);
           const plans = (await counts()).plans;
-          const lives = await Promise.all([0, 1, 2, 3].map((u) => sql.as({ role: "family_user", settings: { "request.jwt.claims": JSON.stringify({ sub: String(u) }) } }).watch<{ id: number; owner: number }>("select id, owner from claimed order by id", [], { key: (r) => r.id })));
+          const lives = closing(t, await Promise.all([0, 1, 2, 3].map((u) => sql.as({ role: "family_user", settings: { "request.jwt.claims": JSON.stringify({ sub: String(u) }) } }).watch<{ id: number; owner: number }>("select id, owner from claimed order by id", [], { key: (r) => r.id }))));
           assert.equal((await counts()).plans - plans, 1);
           const write = "update claimed set id = id where owner in (0, 1, 2, 3)";
           await warm(lives, write);
@@ -302,8 +308,8 @@ describe("queries that differ by parameters or identity", { skip }, () => {
       ["a union", "select id from rows_f where owner = $1 union select id from rows_f where owner = $2 order by 1", [[35, 36], [36, 37], [37, 38]], "owner in (35, 36, 37, 38)"],
       ["DISTINCT ON", "select distinct on (owner) owner, id from rows_f where id > $1 and owner < 3 order by owner, id desc", [[10], [20], [30]], "owner < 3"],
     ] as [string, string, unknown[][], string][]) {
-      test(`${name}: each query's result is its own fresh run's`, async () => {
-        const lives = await Promise.all(each.map((params) => sql.watch<Record<string, unknown>>(text, params as never)));
+      test(`${name}: each query's result is its own fresh run's`, async (t) => {
+        const lives = closing(t, await Promise.all(each.map((params) => sql.watch<Record<string, unknown>>(text, params as never))));
         const statement = `update rows_f set body = body || '.', rank = rank + 1 where ${write}`;
         await warm(lives, statement);
         ranAsFamily((await counted(lives, statement)).families);
@@ -327,8 +333,8 @@ describe("queries that differ by parameters or identity", { skip }, () => {
         ["a merge of sorted scans", "select id from rows_f where owner in ($1, $2) order by id limit 40", [[35, 36], [36, 37], [37, 38]], "owner in (35, 36, 37, 38)"],
         ["an array parameter", "select id from rows_f where owner = any($1::int[]) order by id", [["{35,36}"], ["{36,37}"], ["{37,38}"]], "owner in (35, 36, 37, 38)"],
       ] as [string, string, unknown[][], string][]) {
-        test(`${name}: each query's result is its own fresh run's`, async () => {
-          const lives = await Promise.all(each.map((params) => sql.watch<Record<string, unknown>>(text, params as never)));
+        test(`${name}: each query's result is its own fresh run's`, async (t) => {
+          const lives = closing(t, await Promise.all(each.map((params) => sql.watch<Record<string, unknown>>(text, params as never))));
           const statement = `update rows_f set body = body || '.', rank = rank + 1 where ${write}`;
           await sql.query(statement);
           await Promise.all(lives.map((l) => l.sync()));
@@ -339,9 +345,9 @@ describe("queries that differ by parameters or identity", { skip }, () => {
       }
 
       // The executor runs a function in FROM again only for a change of the plan's own parameters: it would return the last query's rows.
-      test("a function in FROM runs per query, and each result is its own", async () => {
+      test("a function in FROM runs per query, and each result is its own", async (t) => {
         const text = "select id, g from rows_f, generate_series(1, $1::int) g where owner = 35 order by id, g limit 30";
-        const lives = await Promise.all([1, 2, 3].map((n) => sql.watch<Record<string, unknown>>(text, [n])));
+        const lives = closing(t, await Promise.all([1, 2, 3].map((n) => sql.watch<Record<string, unknown>>(text, [n]))));
         const statement = "update rows_f set body = body || '.' where owner = 35";
         await sql.query(statement);
         await Promise.all(lives.map((l) => l.sync()));
@@ -351,9 +357,9 @@ describe("queries that differ by parameters or identity", { skip }, () => {
       });
     });
 
-    test("a WITH query's plan runs per query, and each result is its own", async () => {
+    test("a WITH query's plan runs per query, and each result is its own", async (t) => {
       const text = "with x as materialized (select id, rank from rows_f where owner = $1) select id, rank from x order by id";
-      const lives = await Promise.all([35, 36].map((o) => sql.watch<Record<string, unknown>>(text, [o])));
+      const lives = closing(t, await Promise.all([35, 36].map((o) => sql.watch<Record<string, unknown>>(text, [o]))));
       const statement = "update rows_f set rank = rank + 1 where owner in (35, 36)";
       await warm(lives, statement);
       assert.equal((await counted(lives, statement)).families, 0);
@@ -361,29 +367,31 @@ describe("queries that differ by parameters or identity", { skip }, () => {
       await Promise.all(lives.map((l) => l.close()));
     });
 
-    test("a query that fails fails alone, with its reason, and the others go on", async () => {
-      await sql.query("create table ratio (id int primary key, owner int not null, n int not null)");
+    test("a query that fails fails alone, with its reason, and the others go on", async (t) => {
+      await sql.query("create table ratio (id int primary key, owner int not null, n int not null) with (autovacuum_enabled = false)");
       await sql.query("create index on ratio (owner)");
       await sql.query("insert into ratio select g, g % 6, 1 from generate_series(1, 600) g");
       await sql.query("analyze ratio");
       const text = "select id, 100 / n as r from ratio where owner = $1 order by id";
-      const lives = await Promise.all([1, 2, 3, 4].map((o) => sql.watch<{ id: number; r: number }>(text, [o], { key: (r) => r.id })));
+      const owner = (o: number) => sql.watch<{ id: number; r: number }>(text, [o], { key: (r) => r.id });
+      // A family runs its queries in the order they were subscribed in, and the others run alone after the one that fails: so owner 3's comes last, after a family of the rest.
+      const lives = closing(t, [await owner(1), await owner(2), await owner(4), await owner(3)]);
       await warm(lives, "update ratio set id = id where owner between 1 and 4");
       const before = await server();
       await sql.query("update ratio set n = case when owner = 3 then 0 else 2 end where owner between 1 and 4");
-      await assert.rejects(lives[2]!.sync(), (e) => e instanceof LiveError && /division by zero/.test(e.message));
-      for (const i of [0, 1, 3]) await lives[i]!.sync();
+      await assert.rejects(lives[3]!.sync(), (e) => e instanceof LiveError && /division by zero/.test(e.message));
+      for (const i of [0, 1, 2]) await lives[i]!.sync();
       const now = await server();
       ranAsFamily(now.family_queries - before.family_queries);
       assert.equal(now.queries, before.queries - 1);
-      for (const i of [0, 1, 3]) assert.ok(lives[i]!.data.every((r) => r.r === 50));
-      await Promise.all([0, 1, 3].map((i) => lives[i]!.close()));
+      for (const i of [0, 1, 2]) assert.ok(lives[i]!.data.every((r) => r.r === 50));
+      await Promise.all([0, 1, 2].map((i) => lives[i]!.close()));
     });
 
     test("kyber.max_result_rows holds per query: the one past it ends, saying so", async () => {
       const capped = new Postgres(db, { max: 2, connection: { "kyber.max_result_rows": "60" } as never });
       try {
-        await sql.query("create table limited (id int primary key, owner int not null)");
+        await sql.query("create table limited (id int primary key, owner int not null) with (autovacuum_enabled = false)");
         await sql.query("create index on limited (owner)");
         await sql.query("insert into limited select g, g % 4 from generate_series(1, 200) g");
         await sql.query("analyze limited");
@@ -402,13 +410,13 @@ describe("queries that differ by parameters or identity", { skip }, () => {
       }
     });
 
-    test("a function that could change the session keeps every query's run to itself: no identity sees what another's left", async () => {
+    test("a function that could change the session keeps every query's run to itself: no identity sees what another's left", async (t) => {
       // STABLE, so it passes for harmless, and PL/pgSQL may still call set_config, in an expression no plan of the executor's runs: only a rollback undoes it.
       await sql.query(`create function leaves_a_mark() returns text stable language plpgsql as $$
         declare seen text := current_setting('app.seen', true); ignored text;
         begin ignored := set_config('app.seen', current_setting('app.user'), false); return seen; end $$`);
       const text = "select id, owner, leaves_a_mark() as seen from notes order by id";
-      const lives = await Promise.all([0, 1, 2].map((u) => sql.as({ role: "family_user", settings: { "app.user": String(u) } }).watch<Note & { seen: string | null }>(text, [], { key: (r) => r.id })));
+      const lives = closing(t, await Promise.all([0, 1, 2].map((u) => sql.as({ role: "family_user", settings: { "app.user": String(u) } }).watch<Note & { seen: string | null }>(text, [], { key: (r) => r.id }))));
       const write = "update notes set body = body || '.' where id <= 15";
       await warm(lives, write);
       const { families } = await counted(lives, write);
@@ -420,11 +428,11 @@ describe("queries that differ by parameters or identity", { skip }, () => {
       await Promise.all(lives.map((l) => l.close()));
     });
 
-    test("a domain's check keeps a statement out of families: it can call anything", async () => {
+    test("a domain's check keeps a statement out of families: it can call anything", async (t) => {
       await sql.query("create domain positive_int as int check (value > 0)");
       // Its parameter is read through the domain, or a value in the plan is cast to it.
       for (const text of ["select id from rows_f where owner = $1::positive_int order by id", "select id::positive_int as id from rows_f where owner = $1 order by 1"]) {
-        const lives = await Promise.all([31, 32].map((o) => sql.watch<{ id: number }>(text, [o], { key: (r) => r.id })));
+        const lives = closing(t, await Promise.all([31, 32].map((o) => sql.watch<{ id: number }>(text, [o], { key: (r) => r.id }))));
         const write = "update rows_f set body = body || '.' where owner in (31, 32)";
         await warm(lives, write);
         assert.equal((await counted(lives, write)).families, 0, text);
@@ -432,14 +440,14 @@ describe("queries that differ by parameters or identity", { skip }, () => {
       }
     });
 
-    test("a plan whose partitions are pruned as the executor starts runs per query: they are pruned by its parameters", async () => {
+    test("a plan whose partitions are pruned as the executor starts runs per query: they are pruned by its parameters", async (t) => {
       await sql.query("create table parted (id int, owner int not null, primary key (owner, id)) partition by list (owner)");
-      for (const o of [1, 2, 3]) await sql.query(`create table parted_${o} partition of parted for values in (${o})`);
+      for (const o of [1, 2, 3]) await sql.query(`create table parted_${o} partition of parted for values in (${o}) with (autovacuum_enabled = false)`);
       await sql.query("insert into parted select g, g % 3 + 1 from generate_series(1, 60) g");
       await sql.query("analyze parted");
       const text = "select id, owner from parted where owner = $1 order by id";
       // Tiny partitions, so that the plan cache prefers its generic plan, which prunes as the executor starts.
-      const lives = await Promise.all([1, 2, 3].map((o) => sql.watch<{ id: number; owner: number }>(text, [o], { key: (r) => r.id })));
+      const lives = closing(t, await Promise.all([1, 2, 3].map((o) => sql.watch<{ id: number; owner: number }>(text, [o], { key: (r) => r.id }))));
       const write = "update parted set id = id where owner in (1, 2, 3)";
       await warm(lives, write);
       await warm(lives, write);
@@ -450,21 +458,21 @@ describe("queries that differ by parameters or identity", { skip }, () => {
       await Promise.all(lives.map((l) => l.close()));
     });
 
-    test("a statement the plan cache gives custom plans runs per query, on the plan it would have had alone", async () => {
+    test("a statement the plan cache gives custom plans runs per query, on the plan it would have had alone", async (t) => {
       const text = "select id from rows_f where owner = $1 order by id";
-      const lives = await Promise.all([33, 34].map((o) => sql.as({ settings: { plan_cache_mode: "force_custom_plan" } }).watch<{ id: number }>(text, [o], { key: (r) => r.id })));
+      const lives = closing(t, await Promise.all([33, 34].map((o) => sql.as({ settings: { plan_cache_mode: "force_custom_plan" } }).watch<{ id: number }>(text, [o], { key: (r) => r.id }))));
       const write = "update rows_f set body = body || '.' where owner in (33, 34)";
       await warm(lives, write);
       assert.equal((await counted(lives, write)).families, 0);
       await Promise.all(lives.map((l) => l.close()));
     });
 
-    test("a family's time is capped: its queries go out in turns, and none runs past the rest's", async () => {
-      await sql.query("create table flag (id int primary key, n int not null)");
+    test("a family's time is capped: its queries go out in turns, and none runs past the rest's", async (t) => {
+      await sql.query("create table flag (id int primary key, n int not null) with (autovacuum_enabled = false)");
       await sql.query("insert into flag values (1, 0)");
       // A few milliseconds each, so that 12 pass the 5 ms a family runs for. On a machine so loaded that each passes 10 ms, they are expensive and run alone, which holds too.
       const text = "select count(*)::int8 as c, max(f.n) as n from rows_f a, (select id from rows_f where id <= 30) b, flag f where a.owner <> 1000 + $1";
-      const lives = await Promise.all(Array.from({ length: 12 }, (_, i) => sql.watch<{ c: string; n: number }>(text, [i])));
+      const lives = closing(t, await Promise.all(Array.from({ length: 12 }, (_, i) => sql.watch<{ c: string; n: number }>(text, [i]))));
       await warm(lives, "update flag set n = n + 1");
       const { families, queries, reruns } = await counted(lives, "update flag set n = n + 1");
       assert.equal(reruns, 12);
@@ -472,18 +480,18 @@ describe("queries that differ by parameters or identity", { skip }, () => {
       await Promise.all(lives.map((l) => l.close()));
     });
 
-    test("a query past its timeout ends alone, saying so, and the others in its family go on", async () => {
+    test("a query past its timeout ends alone, saying so, and the others in its family go on", async (t) => {
       await admin.query("alter database kyber_test_family set kyber.rerun_timeout = 300");
       await restartWorker();
       try {
-        await sql.query("create table slowness (id int primary key, owner int not null)");
+        await sql.query("create table slowness (id int primary key, owner int not null) with (autovacuum_enabled = false)");
         await sql.query("create index on slowness (owner)");
         await sql.query("insert into slowness select g, g % 500 + 10 from generate_series(11, 5000) g");
         await sql.query("insert into slowness values (1, 1), (2, 2), (3, 3)");
         await sql.query("analyze slowness");
         // Cheap until the write below gives owner 3 enough rows that this would read a billion, far longer than the test waits. It comes last, so that the timer it needs is the one armed for it: a family runs its queries in the order they were subscribed in, so each is subscribed before the next. Subscribed first, it would meet its limit before the others had run, and they would run as a family only if nothing invalidated their plan in those 300 ms, which autovacuum does when it comes by.
         const text = "select count(*)::int8 as n from slowness a, slowness b, slowness c where a.owner = $1 and b.owner = $1 and c.owner = $1";
-        const lives = [await sql.watch<{ n: string }>(text, [1]), await sql.watch<{ n: string }>(text, [2]), await sql.watch<{ n: string }>(text, [3])];
+        const lives = closing(t, [await sql.watch<{ n: string }>(text, [1]), await sql.watch<{ n: string }>(text, [2]), await sql.watch<{ n: string }>(text, [3])]);
         await warm(lives, "update slowness set owner = owner where id in (1, 2, 3)");
         const before = await server();
         await sql.query("with moved as (update slowness set owner = owner where id in (1, 2)) insert into slowness select g, 3 from generate_series(100001, 101000) g");
@@ -500,17 +508,17 @@ describe("queries that differ by parameters or identity", { skip }, () => {
       }
     });
 
-    test("a query canceled in a family ends with the cancel, without running again", async () => {
+    test("a query canceled in a family ends with the cancel, without running again", async (t) => {
       await admin.query("alter database kyber_test_family set kyber.rerun_timeout = 0");
       await restartWorker();
       try {
-        await sql.query("create table canceled (id int primary key, owner int not null)");
+        await sql.query("create table canceled (id int primary key, owner int not null) with (autovacuum_enabled = false)");
         await sql.query("create index on canceled (owner)");
         await sql.query("insert into canceled select g, g % 500 + 10 from generate_series(11, 5000) g");
         await sql.query("insert into canceled values (1, 1), (2, 2), (3, 3)");
         await sql.query("analyze canceled");
         const text = "select count(*)::int8 as n from canceled a, canceled b, canceled c where a.owner = $1 and b.owner = $1 and c.owner = $1";
-        const lives = await Promise.all([1, 2, 3].map((o) => sql.watch<{ n: string }>(text, [o])));
+        const lives = closing(t, await Promise.all([1, 2, 3].map((o) => sql.watch<{ n: string }>(text, [o]))));
         await warm(lives, "update canceled set owner = owner where id in (1, 2, 3)");
         await sql.query("with moved as (update canceled set owner = owner where id in (1, 2)) insert into canceled select g, 3 from generate_series(100001, 101000) g");
         const worker = (await server() as unknown as { worker: number }).worker;
@@ -524,7 +532,7 @@ describe("queries that differ by parameters or identity", { skip }, () => {
       }
     });
 
-    test("a row the delta path took out of a read set, and a run read again, still reaches its query", async () => {
+    test("a row the delta path took out of a read set, and a run read again, still reaches its query", async (t) => {
       await admin.query("alter database kyber_test_family set kyber.delta_path = on");
       await restartWorker();
       try {
@@ -534,10 +542,10 @@ describe("queries that differ by parameters or identity", { skip }, () => {
         await sql.query("insert into comes_back values (1, 1), (2, 1)");
         await sql.query("analyze comes_back");
         // The worker takes in the ANALYZE's message first: one that arrives during a run leaves that run unclassified.
-        const first = await sql.watch("select id from comes_back where id = 1");
+        const [first] = closing(t, [await sql.watch("select id from comes_back where id = 1")]);
         await first.sync();
         await first.close();
-        const live = await sql.watch<{ id: number }>("select id from comes_back where owner = 1 order by id", [], { key: (r) => r.id });
+        const [live] = closing(t, [await sql.watch<{ id: number }>("select id from comes_back where owner = 1 order by id", [], { key: (r) => r.id })]);
         // A result is delivered before the worker publishes its counts.
         const onPath = async () => ((await server()) as unknown as { delta_queries: number }).delta_queries;
         for (const deadline = Date.now() + 10_000; (await onPath()) !== 1 && Date.now() < deadline; await sleep(50));
@@ -561,7 +569,7 @@ describe("queries that differ by parameters or identity", { skip }, () => {
       }
     });
 
-    test("a query that runs in a family is seeded for the delta path, and takes the next change without a run", async () => {
+    test("a query that runs in a family is seeded for the delta path, and takes the next change without a run", async (t) => {
       await admin.query("alter database kyber_test_family set kyber.delta_path = on");
       await admin.query("alter database kyber_test_family set plan_cache_mode = force_generic_plan");
       await restartWorker();
@@ -571,10 +579,16 @@ describe("queries that differ by parameters or identity", { skip }, () => {
         await sql.query("insert into seeded select g, g % 40, 't' || g from generate_series(1, 2000) g");
         await sql.query("analyze seeded");
         const text = "select id, title from seeded where owner = $1 order by id";
-        const lives = await Promise.all([1, 2, 3].map((o) => sql.watch<{ id: number; title: string }>(text, [o], { key: (r) => r.id })));
+        const lives = closing(t, await Promise.all([1, 2, 3].map((o) => sql.watch<{ id: number; title: string }>(text, [o], { key: (r) => r.id }))));
         await Promise.all(lives.map((l) => l.sync()));
-        const paths = (await server()) as unknown as { delta_queries: number };
-        assert.equal(paths.delta_queries, 3);
+        // A first run an invalidation met keeps no seed, and an autovacuum of any table in the database sends one: the query's next run seeds it, and counts the invalidation.
+        for (let tries = 0, last = (await server()) as unknown as { delta_queries: number; delta_revalidations: number }; last.delta_queries !== 3; tries++) {
+          await sql.query("update seeded set title = title where owner in (1, 2, 3)");
+          await Promise.all(lives.map((l) => l.sync()));
+          const now = (await server()) as unknown as { delta_queries: number; delta_revalidations: number };
+          assert.ok(tries < 5 && now.delta_revalidations > last.delta_revalidations, `${last.delta_queries} of 3 queries seeded, with no invalidation to explain it`);
+          last = now;
+        }
         // A TRUNCATE only a run can answer, then a table refilled and an index made: they run, in families once the plan is current again.
         await sql.query("truncate seeded");
         await Promise.all(lives.map((l) => l.sync()));
