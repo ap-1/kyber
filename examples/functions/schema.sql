@@ -37,7 +37,7 @@ end $$;
 create function api.my_todos() returns setof todos language sql stable
   begin atomic select * from todos where owner = auth.uid() order by id; end;
 
--- An org's todos, for its members. Live, and rerun on each commit that reaches it: it calls a PL/pgSQL check.
+-- An org's todos, for its members. Live, and probed too: the PL/pgSQL check it calls runs in each caller's own probe, and a change to members reruns it.
 create function api.org_todos(org int) returns table (id bigint, title text, done boolean, attachment text) language sql stable
   begin atomic
     select t.id, t.title, t.done, t.attachment from todos t
