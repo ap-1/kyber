@@ -1,5 +1,5 @@
 use crate::diff::{ColumnDef, Row};
-use crate::state::WatchExecResult;
+use crate::state::{SettleWindow, WatchExecResult};
 use serde::Deserialize;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,6 +61,12 @@ pub struct IvmRegisterReply {
     #[allow(dead_code)]
     pub view_id: i64,
     pub groups: serde_json::Map<String, serde_json::Value>,
+    /// Every commit at or below it is in `groups`.
+    pub csn: u64,
+    /// The transactions that wrote before the table was watched and had not ended at its scan: a commit of one leaves
+    /// the view stale, so it reaches the query by its xid, as a run's settle window does.
+    #[serde(default)]
+    pub settle: Option<SettleWindow>,
     #[serde(default)]
     #[allow(dead_code)]
     pub ring_pos: u64,
@@ -80,6 +86,9 @@ pub struct IvmSyncReply {
     #[serde(default)]
     pub overrun: bool,
     pub groups: serde_json::Map<String, serde_json::Value>,
+    pub csn: u64,
+    #[serde(default)]
+    pub settle: Option<SettleWindow>,
 }
 
 /// Conservative SQL pattern recognizer for single-table Z-Set IVM aggregates:

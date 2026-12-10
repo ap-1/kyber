@@ -166,14 +166,20 @@ struct Inner {
 /// What a finished run settles for its query: the pending commits it shows, and whether it must run again
 /// (a pending commit it does not show, a commit it was told of by `rerun`, or one its settle window covers that
 /// arrived while it ran), from which CSN on.
+/// Whether a result's CSN is the position its rows show: a run on the ring, or a Z-Set view's sync.
+fn exact_position(exec: &WatchExecResult) -> bool {
+    matches!(exec.mode.as_deref(), Some("ring") | Some("ivm"))
+}
+
 fn settle_run(
     q: &mut LiveQuery,
     exec: &WatchExecResult,
     settle_log: &VecDeque<(u64, i64)>,
     settle_log_floor: u64,
 ) -> (Vec<PendingCommit>, Option<u64>) {
-    // On the ring a run shows every commit at or below its CSN; elsewhere, every commit that arrived before it was dispatched.
-    let ring = exec.mode.as_deref() == Some("ring");
+    // On the ring a run, or a Z-Set view, shows every commit at or below its CSN; elsewhere, every commit that arrived
+    // before it was dispatched.
+    let ring = exact_position(exec);
     let (shown, mut rest): (Vec<_>, Vec<_>) = std::mem::take(&mut q.pending)
         .into_iter()
         .partition(|p| if ring { p.csn <= exec.csn } else { !p.during_run });
@@ -710,7 +716,7 @@ impl CoordinatorState {
                             txids.push(t.clone());
                         }
                     }
-                    let delivery_csn = if exec.mode.as_deref() == Some("ring") {
+                    let delivery_csn = if exact_position(&exec) {
                         exec.csn.max(q.csn)
                     } else {
                         let named = shown.iter().map(|p| p.csn).max().unwrap_or(0);
@@ -1076,6 +1082,30 @@ mod tests {
         assert_eq!(d["txids"], serde_json::json!(["800"]));
         assert!(rerun_rx.try_recv().is_err());
         assert_eq!(state.snapshot_stats().processed_csn, 8);
+    }
+
+    #[test]
+    fn a_z_set_views_sync_names_only_the_commits_at_its_csn() {
+        let (rerun_tx, mut rerun_rx) = mpsc::unbounded_channel();
+        let state = CoordinatorState::new(rerun_tx);
+        state.init_csn(5);
+        let (tx, mut rx) = mpsc::channel(16);
+        let q = ring_query(&state, tx, 5);
+        let ivm_result = |csn, rows| WatchExecResult {
+            mode: Some("ivm".to_string()),
+            ..sample_result(csn, rows)
+        };
+
+        // CSNs 7 and 8 arrive while the sync for CSN 6 runs, and the view's own CSN is 7: it has 7, and 8 is still to come.
+        state.handle_ring_frame(6, 600, false, &[q]);
+        assert_eq!(rerun_rx.try_recv().unwrap(), q);
+        state.handle_ring_frame(7, 700, false, &[q]);
+        state.handle_ring_frame(8, 800, false, &[q]);
+        state.complete_rerun(q, Ok(ivm_result(7, vec![vec![Some("1".into())]])));
+        let d = delta_of(rx.try_recv().unwrap());
+        assert_eq!(d["csn"], 7);
+        assert_eq!(d["txids"], serde_json::json!(["600", "700"]), "the view's CSN says it shows 7, which arrived during the sync");
+        assert_eq!(rerun_rx.try_recv().unwrap(), q, "CSN 8 is not in the view, so it syncs again");
     }
 
     #[test]

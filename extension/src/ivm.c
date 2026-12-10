@@ -20,6 +20,8 @@
 #include "access/htup_details.h"
 #include "access/table.h"
 #include "access/tableam.h"
+#include "access/transam.h"
+#include "access/xact.h"
 #include "catalog/pg_type.h"
 #include "executor/executor.h"
 #include "executor/spi.h"
@@ -31,6 +33,8 @@
 #include "optimizer/optimizer.h"
 #include "parser/analyze.h"
 #include "parser/parser.h"
+#include "port/atomics.h"
+#include "storage/procarray.h"
 #include "utils/array.h"
 #include "utils/builtins.h"
 #include "utils/queryenvironment.h"
@@ -40,6 +44,7 @@
 #include "utils/memutils.h"
 #include "utils/rel.h"
 #include "utils/snapmgr.h"
+#include "utils/timestamp.h"
 #include "utils/tuplestore.h"
 
 #include "kyber.h"
@@ -324,6 +329,24 @@ typedef struct IvmAggView
 	TupleTableSlot *slot;
 	HTAB	   *groups;			/* IvmGroupEntry keyed by key[] */
 	uint64		ring_pos;		/* cursor in KyberRingShmem */
+	uint64		csn;			/* every commit at or below it is in the groups */
+
+	/*
+	 * The hydration scan's snapshot, while the ring may still hold a commit it showed: a commit is visible before its
+	 * frame is published, so such a frame can come after ring_pos, and applying it would count its rows twice.
+	 */
+	bool		horizon;
+	uint64		horizon_xmax;	/* full xids */
+	int			horizon_nxip;
+	uint64	   *horizon_xip;
+
+	/*
+	 * The transactions that may have written to the table before it was watched, which the ring never saw, and were
+	 * still running at the scan, which did not show them either. One that commits leaves the groups short.
+	 */
+	uint64		watched_from;	/* the first xid every write of which the ring sees */
+	int			nunseen;
+	uint64	   *unseen;
 	uint64		deltas_applied;
 } IvmAggView;
 
@@ -352,6 +375,90 @@ ensure_ivm_registry(void)
 	ctl.hcxt = ivm_top_cxt;
 	ivm_views = hash_create("kyber ivm views", 32, &ctl,
 							HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+}
+
+#if HAVE_KYBER_CORE
+/* Whether the hydration scan's snapshot showed the commit of `xid`, a 32-bit xid as the ring reports it. */
+static bool
+ivm_scan_showed(IvmAggView *v, TransactionId xid)
+{
+	uint64		fx = kyber_full_xid_near(xid, v->horizon_xmax);
+	int			i;
+
+	if (fx >= v->horizon_xmax)
+		return false;
+	for (i = 0; i < v->horizon_nxip; i++)
+		if (v->horizon_xip[i] == fx)
+			return false;
+	return true;
+}
+
+/*
+ * A transaction the hydration scan did not show, which may have written before the table was watched: whether it has
+ * committed, leaving the groups short of those writes. One still running is kept, for its commit to be caught.
+ */
+static bool
+ivm_note_unseen(IvmAggView *v, uint64 fx)
+{
+	TransactionId x = (TransactionId) fx;
+
+	if (fx >= v->watched_from || !TransactionIdIsNormal(x))
+		return false;
+	/* In progress first: a transaction is committed in pg_xact before it leaves the proc array. */
+	if (TransactionIdIsInProgress(x))
+	{
+		v->unseen[v->nunseen++] = fx;
+		return false;
+	}
+	return TransactionIdDidCommit(x);
+}
+
+static bool
+ivm_unseen(IvmAggView *v, TransactionId xid)
+{
+	int			i;
+
+	for (i = 0; i < v->nunseen; i++)
+		if ((TransactionId) v->unseen[i] == xid)
+			return true;
+	return false;
+}
+#endif
+
+/* The groups as JSON, and the position they are at: the CSN, and the transactions whose commit leaves them stale. */
+static void
+ivm_append_state(StringInfo out, IvmAggView *v)
+{
+	HASH_SEQ_STATUS status;
+	IvmGroupEntry *ge;
+	bool		first = true;
+	int			i;
+
+	appendStringInfoString(out, "\"groups\":{");
+	hash_seq_init(&status, v->groups);
+	while ((ge = (IvmGroupEntry *) hash_seq_search(&status)) != NULL)
+	{
+		if (!first)
+			appendStringInfoChar(out, ',');
+		first = false;
+		escape_json(out, ge->key);
+		if (v->kind == IVM_AGG_COUNT)
+			appendStringInfo(out, ":" INT64_FORMAT,
+							 AttributeNumberIsValid(v->val_att) ? ge->nonnull_count : ge->count);
+		else if (v->kind == IVM_AGG_SUM)
+			appendStringInfo(out, ":%.15g", ge->sum);
+		else
+			appendStringInfo(out, ":%.15g", ge->nonnull_count > 0 ? ge->sum / (double) ge->nonnull_count : 0.0);
+	}
+	appendStringInfo(out, "},\"csn\":" UINT64_FORMAT, v->csn);
+	if (v->nunseen > 0)
+	{
+		appendStringInfo(out, ",\"settle\":{\"until\":" UINT64_FORMAT ",\"xmax\":" UINT64_FORMAT ",\"xip\":[",
+						 v->watched_from, v->watched_from);
+		for (i = 0; i < v->nunseen; i++)
+			appendStringInfo(out, "%s" UINT64_FORMAT, i > 0 ? "," : "", v->unseen[i]);
+		appendStringInfoString(out, "]}");
+	}
 }
 
 static bool
@@ -531,6 +638,7 @@ kyber_ivm_agg_register(PG_FUNCTION_ARGS)
 	TableScanDesc scan;
 	TupleTableSlot *scan_slot;
 	StringInfoData out;
+	int			round;
 
 	if (pg_strcasecmp(agg_kind_str, "count") == 0)
 		kind = IVM_AGG_COUNT;
@@ -613,30 +721,130 @@ kyber_ivm_agg_register(PG_FUNCTION_ARGS)
 	v->qual_state = compile_where_expr(rel, where_sql, v->estate, vcxt);
 
 #if HAVE_KYBER_CORE
-	/* Register relation on Commit Ring BEFORE initial scan so zero commits are missed! */
+	if (IsolationUsesXactSnapshot())
+		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						errmsg("kyber.ivm_agg_register runs at READ COMMITTED, where its scan takes a snapshot of its own")));
+	/* Its own writes would be in the scan and, from a table already watched, in its commit's frame too. */
+	if (TransactionIdIsValid(GetTopTransactionIdIfAny()))
+		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						errmsg("kyber.ivm_agg_register runs in a transaction that has written nothing")));
+
+	/* The table watched first, so that every write from here on reaches the ring. */
 	KyberRingSetEnabled(MyDatabaseId, true);
 	KyberRingWatchRel(MyDatabaseId, relid, rel->rd_locator.relNumber);
-	v->ring_pos = KyberRingWritePos();
+	pg_memory_barrier();
+	v->watched_from = U64FromFullTransactionId(ReadNextFullTransactionId());
+	/* A transaction older than that may have written before the table was watched: its commit publishes a frame, flagged settle, whatever it staged. */
+	KyberRingNoteSettleXid(v->watched_from);
 #endif
 
-	/* Initial full hydration scan using active snapshot */
-	scan_slot = table_slot_create(rel, NULL);
-#if PG_VERSION_NUM >= 190000
-	scan = table_beginscan(rel, GetActiveSnapshot(), 0, NULL, 0);
-#else
-	scan = table_beginscan(rel, GetActiveSnapshot(), 0, NULL);
-#endif
-	while (table_scan_getnextslot(scan, ForwardScanDirection, scan_slot))
+	/*
+	 * The scan, once more if a transaction it did not show may have written before the watch: after a short wait for
+	 * such transactions to end, a second snapshot shows those that committed.
+	 */
+	for (round = 0; round < 2; round++)
 	{
-		bool		shouldFree = false;
-		HeapTuple	ht = ExecFetchSlotHeapTuple(scan_slot, false, &shouldFree);
+		bool		stale = false;
 
-		ivm_apply_tuple(v, ht, +1, NULL, 0);
-		if (shouldFree)
-			heap_freetuple(ht);
+#if HAVE_KYBER_CORE
+		/*
+		 * The CSN, the position and, last, the scan's own snapshot. A commit is visible before its frame is published,
+		 * and published in CSN order, so every commit at or below the CSN and every frame before the position is one
+		 * the snapshot shows. A frame after the position whose commit the snapshot also shows is skipped by its xid
+		 * (ivm_scan_showed).
+		 */
+		pg_memory_barrier();
+		v->csn = KyberRingLatestCSN();
+		pg_memory_barrier();
+		v->ring_pos = KyberRingWritePos();
+		pg_memory_barrier();
+#endif
+		PushActiveSnapshot(GetTransactionSnapshot());
+		scan_slot = table_slot_create(rel, NULL);
+#if PG_VERSION_NUM >= 190000
+		scan = table_beginscan(rel, GetActiveSnapshot(), 0, NULL, 0);
+#else
+		scan = table_beginscan(rel, GetActiveSnapshot(), 0, NULL);
+#endif
+		while (table_scan_getnextslot(scan, ForwardScanDirection, scan_slot))
+		{
+			bool		shouldFree = false;
+			HeapTuple	ht = ExecFetchSlotHeapTuple(scan_slot, false, &shouldFree);
+
+			ivm_apply_tuple(v, ht, +1, NULL, 0);
+			if (shouldFree)
+				heap_freetuple(ht);
+		}
+		table_endscan(scan);
+		ExecDropSingleTupleTableSlot(scan_slot);
+
+#if HAVE_KYBER_CORE
+		{
+			Snapshot	snap = GetActiveSnapshot();
+			const TransactionId *xip = snap->takenDuringRecovery ? snap->subxip : snap->xip;
+			int			nxip = snap->takenDuringRecovery ? snap->subxcnt : snap->xcnt;
+			uint64		next = U64FromFullTransactionId(ReadNextFullTransactionId());
+			uint64		fx;
+			int			i;
+
+			/*
+			 * What the scan did not show and the ring may not have seen all of: a transaction older than the table's
+			 * watch that had not ended at the snapshot, in xip or from xmax, which is one past the latest to end, not
+			 * the next xid. One that has committed since leaves the groups short; one still running is kept, for its
+			 * commit to be caught.
+			 */
+			oldcxt = MemoryContextSwitchTo(vcxt);
+			v->horizon = true;
+			v->horizon_xmax = kyber_full_xid_near(snap->xmax, next);
+			v->horizon_nxip = nxip;
+			v->horizon_xip = palloc(sizeof(uint64) * Max(nxip, 1));
+			for (i = 0; i < nxip; i++)
+				v->horizon_xip[i] = kyber_full_xid_near(xip[i], next);
+			v->nunseen = 0;
+			if (v->watched_from > v->horizon_xmax && v->watched_from - v->horizon_xmax > 1024)
+				stale = true;	/* too many begun meanwhile to look at each */
+			else
+			{
+				v->unseen = palloc(sizeof(uint64) * (nxip + (v->watched_from > v->horizon_xmax ? v->watched_from - v->horizon_xmax : 0) + 1));
+				/* Each one, so that a first round waits for every one still running. */
+				for (i = 0; i < nxip; i++)
+					stale |= ivm_note_unseen(v, v->horizon_xip[i]);
+				for (fx = v->horizon_xmax; fx < v->watched_from; fx++)
+					stale |= ivm_note_unseen(v, fx);
+			}
+			MemoryContextSwitchTo(oldcxt);
+		}
+#endif
+		PopActiveSnapshot();
+#if HAVE_KYBER_CORE
+		if (round == 0 && (stale || v->nunseen > 0))
+		{
+			TimestampTz deadline = TimestampTzPlusMilliseconds(GetCurrentTimestamp(), 250);
+			int			u;
+
+			/* A wait of at most 250ms, which a cancel ends, holding the calling statement's snapshot and the table's AccessShareLock. */
+			for (u = 0; u < v->nunseen; u++)
+				while (TransactionIdIsInProgress((TransactionId) v->unseen[u]) && GetCurrentTimestamp() < deadline)
+				{
+					CHECK_FOR_INTERRUPTS();
+					pg_usleep(1000);
+				}
+			hash_destroy(v->groups);
+			oldcxt = MemoryContextSwitchTo(vcxt);
+			v->groups = hash_create("kyber ivm groups", 64, &ctl, HASH_ELEM | HASH_STRINGS | HASH_CONTEXT);
+			MemoryContextSwitchTo(oldcxt);
+			continue;
+		}
+#endif
+		if (stale)
+		{
+			table_close(rel, AccessShareLock);
+			MemoryContextDelete(vcxt);
+			ereport(ERROR, (errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
+							errmsg("kyber.ivm_agg_register cannot tell that its scan holds every write: a transaction that may have written to the table before it was watched committed after the scan, or too many began meanwhile to check each")));
+		}
+		break;
 	}
-	table_endscan(scan);
-	ExecDropSingleTupleTableSlot(scan_slot);
 	table_close(rel, AccessShareLock);
 
 	/* Reset deltas_applied to 0 after initial hydration */
@@ -645,34 +853,138 @@ kyber_ivm_agg_register(PG_FUNCTION_ARGS)
 	slot = (IvmViewSlot *) hash_search(ivm_views, &view_id, HASH_ENTER, &found);
 	slot->view = v;
 
-	/* Format initial JSON state */
 	initStringInfo(&out);
-	{
-		HASH_SEQ_STATUS status;
-		IvmGroupEntry *ge;
-		bool		first = true;
-
-		appendStringInfo(&out, "{\"view_id\":" INT64_FORMAT ",\"groups\":{", view_id);
-		hash_seq_init(&status, v->groups);
-		while ((ge = (IvmGroupEntry *) hash_seq_search(&status)) != NULL)
-		{
-			if (!first)
-				appendStringInfoChar(&out, ',');
-			first = false;
-			escape_json(&out, ge->key);
-			if (v->kind == IVM_AGG_COUNT)
-				appendStringInfo(&out, ":" INT64_FORMAT,
-								 AttributeNumberIsValid(v->val_att) ? ge->nonnull_count : ge->count);
-			else if (v->kind == IVM_AGG_SUM)
-				appendStringInfo(&out, ":%.15g", ge->sum);
-			else
-				appendStringInfo(&out, ":%.15g", ge->nonnull_count > 0 ? ge->sum / (double) ge->nonnull_count : 0.0);
-		}
-		appendStringInfo(&out, "},\"ring_pos\":" UINT64_FORMAT "}", v->ring_pos);
-	}
+	appendStringInfo(&out, "{\"view_id\":" INT64_FORMAT ",", view_id);
+	ivm_append_state(&out, v);
+	appendStringInfo(&out, ",\"ring_pos\":" UINT64_FORMAT "}", v->ring_pos);
 
 	PG_RETURN_TEXT_P(cstring_to_text_with_len(out.data, out.len));
 }
+
+#if HAVE_KYBER_CORE
+/*
+ * Applies every commit since the view's position: its changes to the table, each with its Z-set weight, but those the
+ * hydration scan already showed. A commit of a transaction the ring never saw all of, or one no delta can apply (DDL,
+ * an overflow, a TRUNCATE), sets *overrun, and the view is then stale.
+ */
+static void
+ivm_sync_ring(IvmAggView *v, int *txns_applied, int *rows_applied, bool *overrun)
+{
+	uint64		next = U64FromFullTransactionId(ReadNextFullTransactionId());
+	uint64		clear_at = 0;
+	int			u;
+	char	   *readbuf;
+	Size		got;
+	Size		off = 0;
+
+	/*
+	 * Once no commit is between its visibility and its frame, every commit the scan showed has a frame before the
+	 * position read now, and the snapshot is needed only until the ring is read that far. A commit far older than
+	 * the next xid has long had its frame, and its 32-bit xid would no longer be told apart.
+	 */
+	if (v->horizon && next - v->horizon_xmax > (UINT64CONST(1) << 30))
+		v->horizon = false;
+	else if (v->horizon && KyberRingCommitting() == 0)
+	{
+		pg_memory_barrier();
+		clear_at = KyberRingWritePos();
+	}
+	for (u = 0; u < v->nunseen;)
+	{
+		TransactionId x = (TransactionId) v->unseen[u];
+
+		if (TransactionIdIsInProgress(x))
+			u++;
+		else if (TransactionIdDidCommit(x))
+		{
+			*overrun = true;
+			break;
+		}
+		else
+			v->unseen[u] = v->unseen[--v->nunseen];
+	}
+	if (*overrun)
+		return;
+
+	readbuf = (char *) palloc(2 * 1024 * 1024);
+	got = KyberRingRead(&v->ring_pos, readbuf, 2 * 1024 * 1024, overrun);
+
+	while (off + sizeof(KyberRingTxnHeader) <= got)
+	{
+		KyberRingTxnHeader hdr;
+		const char *p;
+		uint32		i;
+
+		memcpy(&hdr, readbuf + off, sizeof(hdr));
+		if (hdr.magic != KYBER_RING_MAGIC || hdr.total_len == 0 || off + hdr.total_len > got)
+			break;
+
+		if (hdr.flags & (KYBER_TXN_FLAG_DDL | KYBER_TXN_FLAG_OVERFLOW))
+		{
+			*overrun = true;
+			break;
+		}
+		v->csn = hdr.csn;
+		if (hdr.dboid == MyDatabaseId && ivm_unseen(v, hdr.xid))
+		{
+			*overrun = true;
+			break;
+		}
+		if (hdr.dboid == MyDatabaseId && hdr.nchanges > 0 && !(v->horizon && ivm_scan_showed(v, hdr.xid)))
+		{
+			(*txns_applied)++;
+			p = readbuf + off + MAXALIGN(sizeof(KyberRingTxnHeader)) +
+				MAXALIGN((Size) hdr.nhits * sizeof(uint64));
+			for (i = 0; i < hdr.nchanges; i++)
+			{
+				KyberRingChangeHeader ch;
+				const char *old_ptr;
+				const char *new_ptr;
+
+				memcpy(&ch, p, sizeof(ch));
+				p += MAXALIGN(sizeof(KyberRingChangeHeader));
+				old_ptr = p;
+				p += MAXALIGN(ch.old_len);
+				new_ptr = p;
+				p += MAXALIGN(ch.new_len);
+
+				if (ch.relid != v->relid && ch.relnumber != v->relnumber)
+					continue;
+
+				if (ch.op == KYBER_OP_COARSE)
+				{
+					*overrun = true;
+					break;
+				}
+				if (ch.old_len >= SizeofHeapTupleHeader)
+				{
+					HeapTupleData ht;
+
+					memset(&ht, 0, sizeof(ht));
+					ht.t_len = ch.old_len;
+					ht.t_data = (HeapTupleHeader) old_ptr;
+					if (ivm_apply_tuple(v, &ht, -1, NULL, 0))
+						(*rows_applied)++;
+				}
+				if (ch.new_len >= SizeofHeapTupleHeader)
+				{
+					HeapTupleData ht;
+
+					memset(&ht, 0, sizeof(ht));
+					ht.t_len = ch.new_len;
+					ht.t_data = (HeapTupleHeader) new_ptr;
+					if (ivm_apply_tuple(v, &ht, +1, NULL, 0))
+						(*rows_applied)++;
+				}
+			}
+		}
+		off += hdr.total_len;
+	}
+	pfree(readbuf);
+	if (clear_at > 0 && !*overrun && v->ring_pos >= clear_at)
+		v->horizon = false;
+}
+#endif
 
 /*
  * kyber.ivm_agg_sync(view_id bigint) -> text (JSON)
@@ -700,109 +1012,17 @@ kyber_ivm_agg_sync(PG_FUNCTION_ARGS)
 	v = slot->view;
 
 #if HAVE_KYBER_CORE
-	{
-		char	   *readbuf = (char *) palloc(2 * 1024 * 1024);
-		Size		got = KyberRingRead(&v->ring_pos, readbuf, 2 * 1024 * 1024, &overrun);
-		Size		off = 0;
-
-		while (off + sizeof(KyberRingTxnHeader) <= got)
-		{
-			KyberRingTxnHeader hdr;
-			const char *p;
-			uint32		i;
-
-			memcpy(&hdr, readbuf + off, sizeof(hdr));
-			if (hdr.magic != KYBER_RING_MAGIC || hdr.total_len == 0 || off + hdr.total_len > got)
-				break;
-
-			if (hdr.flags & (KYBER_TXN_FLAG_DDL | KYBER_TXN_FLAG_OVERFLOW))
-			{
-				overrun = true;
-				break;
-			}
-			if (hdr.dboid == MyDatabaseId && hdr.nchanges > 0)
-			{
-				txns_applied++;
-				p = readbuf + off + MAXALIGN(sizeof(KyberRingTxnHeader)) +
-					MAXALIGN((Size) hdr.nhits * sizeof(uint64));
-				for (i = 0; i < hdr.nchanges; i++)
-				{
-					KyberRingChangeHeader ch;
-					const char *old_ptr;
-					const char *new_ptr;
-
-					memcpy(&ch, p, sizeof(ch));
-					p += MAXALIGN(sizeof(KyberRingChangeHeader));
-					old_ptr = p;
-					p += MAXALIGN(ch.old_len);
-					new_ptr = p;
-					p += MAXALIGN(ch.new_len);
-
-					if (ch.relid != v->relid && ch.relnumber != v->relnumber)
-						continue;
-
-					if (ch.op == KYBER_OP_COARSE)
-					{
-						overrun = true;
-						break;
-					}
-					if (ch.old_len >= SizeofHeapTupleHeader)
-					{
-						HeapTupleData ht;
-
-						memset(&ht, 0, sizeof(ht));
-						ht.t_len = ch.old_len;
-						ht.t_data = (HeapTupleHeader) old_ptr;
-						if (ivm_apply_tuple(v, &ht, -1, NULL, 0))
-							rows_applied++;
-					}
-					if (ch.new_len >= SizeofHeapTupleHeader)
-					{
-						HeapTupleData ht;
-
-						memset(&ht, 0, sizeof(ht));
-						ht.t_len = ch.new_len;
-						ht.t_data = (HeapTupleHeader) new_ptr;
-						if (ivm_apply_tuple(v, &ht, +1, NULL, 0))
-							rows_applied++;
-					}
-				}
-			}
-			off += hdr.total_len;
-		}
-		pfree(readbuf);
-	}
+	ivm_sync_ring(v, &txns_applied, &rows_applied, &overrun);
 #endif
 
 	initStringInfo(&out);
-	{
-		HASH_SEQ_STATUS status;
-		IvmGroupEntry *ge;
-		bool		first = true;
-
-		appendStringInfo(&out,
-						 "{\"view_id\":" INT64_FORMAT
-						 ",\"txns\":%d,\"rows\":%d,\"overrun\":%s,\"total_deltas\":" UINT64_FORMAT
-						 ",\"groups\":{",
-						 view_id, txns_applied, rows_applied,
-						 overrun ? "true" : "false", v->deltas_applied);
-		hash_seq_init(&status, v->groups);
-		while ((ge = (IvmGroupEntry *) hash_seq_search(&status)) != NULL)
-		{
-			if (!first)
-				appendStringInfoChar(&out, ',');
-			first = false;
-			escape_json(&out, ge->key);
-			if (v->kind == IVM_AGG_COUNT)
-				appendStringInfo(&out, ":" INT64_FORMAT,
-								 AttributeNumberIsValid(v->val_att) ? ge->nonnull_count : ge->count);
-			else if (v->kind == IVM_AGG_SUM)
-				appendStringInfo(&out, ":%.15g", ge->sum);
-			else
-				appendStringInfo(&out, ":%.15g", ge->nonnull_count > 0 ? ge->sum / (double) ge->nonnull_count : 0.0);
-		}
-		appendStringInfoString(&out, "}}");
-	}
+	appendStringInfo(&out,
+					 "{\"view_id\":" INT64_FORMAT
+					 ",\"txns\":%d,\"rows\":%d,\"overrun\":%s,\"total_deltas\":" UINT64_FORMAT ",",
+					 view_id, txns_applied, rows_applied,
+					 overrun ? "true" : "false", v->deltas_applied);
+	ivm_append_state(&out, v);
+	appendStringInfoChar(&out, '}');
 	PG_RETURN_TEXT_P(cstring_to_text_with_len(out.data, out.len));
 }
 

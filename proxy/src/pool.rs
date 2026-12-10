@@ -209,8 +209,7 @@ async fn ivm_runner_loop(
                 let res = client
                     .query_one(
                         "SELECT $2::text::regclass::oid, \
-                         kyber.ivm_agg_register($1::bigint, $2::text::regclass, $3::text, $4::text, $5::text, $6::text), \
-                         kyber.core_info()",
+                         kyber.ivm_agg_register($1::bigint, $2::text::regclass, $3::text, $4::text, $5::text, $6::text)",
                         &[
                             &query_id,
                             &spec.table,
@@ -226,26 +225,18 @@ async fn ivm_runner_loop(
                     Ok(row) => {
                         let rel_oid: u32 = row.get(0);
                         let reg_json: String = row.get(1);
-                        let info_json: String = row.get(2);
-                        match (
-                            serde_json::from_str::<IvmRegisterReply>(&reg_json),
-                            serde_json::from_str::<CoreInfo>(&info_json),
-                        ) {
-                            (Ok(reg), Ok(info)) => {
+                        match serde_json::from_str::<IvmRegisterReply>(&reg_json) {
+                            Ok(reg) => {
                                 state.mark_query_ivm(query_id, rel_oid);
-                                let exec_res =
-                                    ivm_groups_to_result(&spec, info.latest_csn, &reg.groups);
+                                // Labeled with the view's own CSN: every commit at or below it is in its groups.
+                                let mut exec_res = ivm_groups_to_result(&spec, reg.csn, &reg.groups);
+                                exec_res.settle = reg.settle;
                                 specs.insert(query_id, spec);
                                 let _ = reply.send(Ok(exec_res));
                             }
-                            (Err(e), _) => {
+                            Err(e) => {
                                 let _ = reply.send(Err(format!(
                                     "invalid JSON from kyber.ivm_agg_register: {e}"
-                                )));
-                            }
-                            (_, Err(e)) => {
-                                let _ = reply.send(Err(format!(
-                                    "invalid JSON from kyber.core_info: {e}"
                                 )));
                             }
                         }
@@ -276,21 +267,14 @@ async fn ivm_runner_loop(
                 };
 
                 let res = client
-                    .query_one(
-                        "SELECT kyber.ivm_agg_sync($1::bigint), kyber.core_info()",
-                        &[&query_id],
-                    )
+                    .query_one("SELECT kyber.ivm_agg_sync($1::bigint)", &[&query_id])
                     .await;
 
                 match res {
                     Ok(row) => {
                         let sync_json: String = row.get(0);
-                        let info_json: String = row.get(1);
-                        match (
-                            serde_json::from_str::<IvmSyncReply>(&sync_json),
-                            serde_json::from_str::<CoreInfo>(&info_json),
-                        ) {
-                            (Ok(sync), Ok(info)) => {
+                        match serde_json::from_str::<IvmSyncReply>(&sync_json) {
+                            Ok(sync) => {
                                 if sync.overrun {
                                     let _ = client
                                         .execute(
@@ -303,23 +287,17 @@ async fn ivm_runner_loop(
                                     let _ = reply.send(Err("ivm ring overrun".to_string()));
                                 } else {
                                     state.stats.ivm_syncs.fetch_add(1, Ordering::Relaxed);
-                                    let exec_res =
-                                        ivm_groups_to_result(&spec, info.latest_csn, &sync.groups);
+                                    let mut exec_res =
+                                        ivm_groups_to_result(&spec, sync.csn, &sync.groups);
+                                    exec_res.settle = sync.settle;
                                     let _ = reply.send(Ok(exec_res));
                                 }
                             }
-                            (Err(e), _) => {
+                            Err(e) => {
                                 specs.remove(&query_id);
                                 state.clear_query_ivm(query_id);
                                 let _ = reply.send(Err(format!(
                                     "invalid JSON from kyber.ivm_agg_sync: {e}"
-                                )));
-                            }
-                            (_, Err(e)) => {
-                                specs.remove(&query_id);
-                                state.clear_query_ivm(query_id);
-                                let _ = reply.send(Err(format!(
-                                    "invalid JSON from kyber.core_info: {e}"
                                 )));
                             }
                         }

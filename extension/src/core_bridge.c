@@ -230,13 +230,6 @@ core_var_param_setup(ParseState *pstate, void *arg)
 }
 
 #if HAVE_KYBER_CORE
-/* A 32-bit xid as a full one, by the full xid near it. */
-static uint64
-full_near(TransactionId xid, uint64 near)
-{
-	return near + (int64) (int32) (xid - (TransactionId) near);
-}
-
 /* A transaction the run's snapshot did not show, committed before its watch locks could see what it wrote: the run is already stale. */
 static void
 settle_committed(TransactionId xid, void *arg)
@@ -467,7 +460,7 @@ kyber_watch_exec(PG_FUNCTION_ARGS)
 			/* What the snapshot did not show and the locks were too late for: the worker's settle step, the same routine */
 			pg_memory_barrier();
 			next = U64FromFullTransactionId(ReadNextFullTransactionId());
-			settle_xmax = full_near(snap->xmax, next);
+			settle_xmax = kyber_full_xid_near(snap->xmax, next);
 			if (nxip > 0 || next > settle_xmax)
 				settle = kyber_settle_unshown(xip, nxip, settle_xmax, next, settle_committed, &rerun, &rerun);
 			if (settle)
@@ -478,7 +471,7 @@ kyber_watch_exec(PG_FUNCTION_ARGS)
 				settle_nxip = nxip;
 				settle_xip = palloc(sizeof(uint64) * Max(nxip, 1));
 				for (i = 0; i < nxip; i++)
-					settle_xip[i] = full_near(xip[i], next);
+					settle_xip[i] = kyber_full_xid_near(xip[i], next);
 				MemoryContextSwitchTo(prev);
 			}
 		}

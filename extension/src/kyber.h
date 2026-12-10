@@ -175,6 +175,13 @@ extern void kyber_session_run_end(KyberSessionRun *run);
  */
 extern bool kyber_settle_unshown(const TransactionId *xip, int nxip, uint64 xmax, uint64 after, void (*committed) (TransactionId xid, void *arg), void *arg, bool *rerun);
 
+/* A 32-bit xid as a full one, by the full xid near it. */
+static inline uint64
+kyber_full_xid_near(TransactionId xid, uint64 near)
+{
+	return near + (int64) (int32) (xid - (TransactionId) near);
+}
+
 /* delivery.c: each client's channel and what waits there, in shared memory */
 
 /* How long a channel's lease lasts with no progress from its client (kyber_channel_touch). Past it the channel is lost: the worker drops its subscriptions (expire_channels), and its place in the table is the next channel's to take (take_slot). */
