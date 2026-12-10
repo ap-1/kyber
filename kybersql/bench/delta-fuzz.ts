@@ -1,8 +1,8 @@
 // A fuzz of statements on the delta path across table layouts: keys of many types, their index's column order against their numbers, a dropped column, stored and virtual generated columns, columns added with a default, each replica identity. After each round of transactions every result must equal a fresh run. It found what the oracle's fixed statements did not.
 //
-//   FUZZ_PG=postgres://… [FUZZ_SHAPE=table|partitioned|view|function] env -u NODE_COMPAT nub bench/delta-fuzz.ts <seed> <rounds>
+//   FUZZ_PG=postgres://… [FUZZ_SHAPE=table|partitioned|view|function|call] env -u NODE_COMPAT nub bench/delta-fuzz.ts <seed> <rounds>
 //
-// FUZZ_PG names a server with kyber preloaded; it makes and drops a database of its own. A seed picks one layout. FUZZ_SHAPE makes the table one partitioned by hash of its key's first column, or has the statements read it through a view, or through a SQL function Postgres inlines. It exits nonzero on a difference.
+// FUZZ_PG names a server with kyber preloaded; it makes and drops a database of its own. A seed picks one layout. FUZZ_SHAPE makes the table one partitioned by hash of its key's first column, or has the statements read it through a view, or through a SQL function Postgres inlines, or makes each statement a SQL function whose body it is, watched as a call alone (`select * from c1()`), as a function server sends one. It exits nonzero on a difference.
 import { Postgres } from "../src/index.ts";
 
 const base = process.env.FUZZ_PG;
@@ -126,12 +126,21 @@ const singles = () => {
   const [a, b] = kk.val(i).split(", ");
   return pick([`select owner, i from t where ${kk.keys[0]} = ${a} and ${kk.keys[1]} = ${b}`, `select i from t where ${kk.keys[1]} = ${b} and ${kk.keys[0]} = ${a} limit 1`, `select ${kk.keys[0]}, i from t where ${kk.keys[0]} = ${a} and ${kk.keys[1]} = ${b}`]);
 };
+/** A statement made a SQL function whose body it is, and its call alone: its columns' types read from a view of it. */
+const call = async (body: string, i: number) => {
+  await db.query(`create view cv${i} as ${body}`);
+  const cols = await db.query<{ name: string; type: string }>(`select quote_ident(attname) as name, format_type(atttypid, atttypmod) as type from pg_attribute where attrelid = 'cv${i}'::regclass and attnum > 0 order by attnum`);
+  await db.query(`drop view cv${i}`);
+  await db.query(`create function c${i}() returns table (${cols.map((c) => `${c.name} ${c.type}`).join(", ")}) language sql stable as $$ ${body} $$`);
+  return `select * from c${i}()`;
+};
 const lives: { text: string; live: any }[] = [];
 const texts = new Set<string>();
 for (let i = 0; i < 40; i++) {
-  const text = i % 4 === 3 ? singles() : stmt();
-  if (texts.has(text)) continue;
-  texts.add(text);
+  const body = i % 4 === 3 ? singles() : stmt();
+  if (texts.has(body)) continue;
+  texts.add(body);
+  const text = shape === "call" ? await call(body, i) : body;
   try { lives.push({ text, live: await (maybe(0.5) ? db.as({ settings: { enable_seqscan: "off" } }) : db).watch(text, []) }); } catch (e) { console.log("refused", (e as Error).message.slice(0,100), text); }
 }
 const hist: string[] = [];

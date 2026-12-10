@@ -105,7 +105,7 @@ fi
 delta_fuzz() { # first seed, seeds, rounds
   local n=0
   for seed in $(seq "$1" $(( $1 + $2 - 1 ))); do
-    for shape in table partitioned view function; do
+    for shape in table partitioned view function call; do
       FUZZ_PG="$url" FUZZ_SHAPE="$shape" env -u NODE_COMPAT nub "$root/kybersql/bench/delta-fuzz.ts" "$seed" "$3" || { echo "delta fuzz failed: seed $seed, $shape"; n=$((n + 1)); }
     done
     FUZZ_PG="$url" env -u NODE_COMPAT nub "$root/kybersql/bench/probe-fuzz.ts" "$seed" "$3" || { echo "probe fuzz failed: seed $seed"; n=$((n + 1)); }

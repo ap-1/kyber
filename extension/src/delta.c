@@ -3,7 +3,7 @@
  *
  * A live query is its statement's result, and running it again is always right. Where the result is, row by row, a function of the rows of one table, the driving table, a change to that table changes the result only in the rows that changed row gives. So the statement itself runs for that row alone: its rewritten query with one more condition, the row's key, planned once by Postgres and run on one executor for every key a batch's commits name (worker.c, probe_prepare). Every value in a new state is the executor's, under the query's role and settings, at the batch's snapshot; the rows no commit named are carried over from the last state; and the rows that came back take their places by the statement's own sort operators, on the sort values the executor returned. A statement is on the path (kyber_delta_classify) when
  *
- * - it is one SELECT whose driving table appears once in it, on a side of its joins that no outer join fills with nulls, and a run's capture finds that table scanned once, a function's body included; a call in its FROM of a SQL function Postgres inlines is classified as the planner plans it, the function's body a subquery in FROM (inline_calls);
+ * - it is one SELECT whose driving table appears once in it, on a side of its joins that no outer join fills with nulls, and a run's capture finds that table scanned once, a function's body included; a call in its FROM of a SQL function Postgres inlines is classified as the planner plans it, the function's body a subquery in FROM (inline_calls), and a statement that is such a call alone takes its order from the body's ORDER BY (call_order);
  * - it has no aggregate, window, DISTINCT, GROUP BY, set operation, WITH query, OFFSET, locking, set-returning target or volatile function, so that no row of its result depends on another row of the driving table, or on how many came before it;
  * - the driving table's replica identity is a valid unique index, of built-in or enum types, whose columns are among the targets, so that the bytes of a key say which row and a result's rows say their keys;
  * - it has an ORDER BY of target columns, and a run's rows come in an order that is total by it: no two that its sort operators cannot tell apart;
@@ -692,6 +692,68 @@ driving_rte(DeltaPlan *p, Query *q, Query **in)
 }
 
 /*
+ * A statement that is one inlined call and nothing more (`select * from f(1)`, as a function server sends one) takes its order from the body's ORDER BY: Postgres pulls up no subquery that sorts (is_simple_subquery), and plans the statement as a scan of the sorted body, whose order a projection of its columns keeps. Each sort column must be one the statement shows as it is, a column of the call of the body's type and collation, for a run's rows to say where a row goes; anything else in the statement (a qual, a join, a LIMIT of its own) leaves it with no order, and on runs. Runs check the state built this way as they check every other.
+ */
+static void
+call_order(Query *q)
+{
+	RangeTblRef *rtr;
+	RangeTblEntry *rte;
+	ListCell   *lc;
+	ListCell   *sc;
+	ListCell   *tc;
+	List	   *shown = NIL;
+	List	   *sort = NIL;
+	Index		ref = 0;
+
+	if (q->commandType != CMD_SELECT || q->sortClause != NIL || q->limitCount != NULL || q->limitOffset != NULL || q->hasAggs || q->hasWindowFuncs || q->hasTargetSRFs ||
+		q->groupClause != NIL || q->groupingSets != NIL || q->havingQual != NULL || q->distinctClause != NIL || q->setOperations != NULL || q->cteList != NIL ||
+		q->jointree == NULL || q->jointree->quals != NULL || list_length(q->jointree->fromlist) != 1 || !IsA(linitial(q->jointree->fromlist), RangeTblRef))
+		return;
+	rtr = linitial_node(RangeTblRef, q->jointree->fromlist);
+	rte = rt_fetch(rtr->rtindex, q->rtable);
+	if (rte->rtekind != RTE_SUBQUERY || rte->lateral || rte->subquery->sortClause == NIL || rte->subquery->limitCount != NULL || rte->subquery->limitOffset != NULL)
+		return;
+	foreach(lc, rte->subquery->sortClause)
+	{
+		TargetEntry *inner = get_sortgroupclause_tle(lfirst_node(SortGroupClause, lc), rte->subquery->targetList);
+		TargetEntry *outer = NULL;
+
+		if (inner->resjunk)
+			return;
+		foreach(tc, q->targetList)
+		{
+			TargetEntry *tle = lfirst_node(TargetEntry, tc);
+			Var		   *var = (Var *) tle->expr;
+
+			/* The call's column has the type and collation the function declares, which a RETURNS TABLE column's text does not carry over from the body's. */
+			if (!tle->resjunk && IsA(var, Var) && var->varno == rtr->rtindex && var->varattno == inner->resno && var->varlevelsup == 0 &&
+				var->vartype == exprType((Node *) inner->expr) && var->varcollid == exprCollation((Node *) inner->expr))
+			{
+				outer = tle;
+				break;
+			}
+		}
+		if (outer == NULL)
+			return;
+		shown = lappend(shown, outer);
+	}
+	foreach(lc, q->targetList)
+		ref = Max(ref, lfirst_node(TargetEntry, lc)->ressortgroupref);
+	forboth(sc, rte->subquery->sortClause, tc, shown)
+	{
+		SortGroupClause *lifted = copyObject(lfirst_node(SortGroupClause, sc));
+		TargetEntry *tle = lfirst_node(TargetEntry, tc);
+
+		if (tle->ressortgroupref == 0)
+			tle->ressortgroupref = ++ref;
+		lifted->tleSortGroupRef = tle->ressortgroupref;
+		sort = lappend(sort, lifted);
+	}
+	q->sortClause = sort;
+}
+
+/*
  * Each call in this query's FROM of a SQL function that Postgres inlines, made the function's body, a subquery in FROM, as the planner makes it before it plans (preprocess_function_rtes): so the body's tables can drive, and the probe, planned from what was classified, reads what a run reads. Postgres's own inliner decides which, as the current role, whose EXECUTE it needs. A function with a support function stays a call: from Postgres 19 that function inlines it, and a planner's state this has none of is its to read. The inliner reads of the planner's state only where to note the plan's dependencies, which the plan cache's own analysis notes for the probe. Returns whether it inlined any.
  */
 static bool
@@ -745,8 +807,11 @@ inline_calls(Query *q)
 		rte->funcordinality = false;
 		any = true;
 	}
+	if (any)
+		call_order(q);
 	return any;
 }
+
 
 /* Whether the plan cache's analysis, inlined as it would be now, is what this classification classified: a function's body can change, and with it what the statement reads, while the analysis that calls it stays as it was. */
 static bool
@@ -794,7 +859,9 @@ kyber_delta_classify(SPIPlanPtr spi, MemoryContext parent)
 	if (list_length(ps->query_list) != 1)
 		return NULL;
 	q = linitial_node(Query, ps->query_list);
-	if (!probe_shape(q, false))
+	/* A call alone has no ORDER BY of its own until it takes its body's (call_order). */
+	if (!probe_shape(q, false) && !(q->sortClause == NIL && q->jointree != NULL && list_length(q->jointree->fromlist) == 1 && IsA(linitial(q->jointree->fromlist), RangeTblRef) &&
+									rt_fetch(linitial_node(RangeTblRef, q->jointree->fromlist)->rtindex, q->rtable)->rtekind == RTE_FUNCTION))
 		return NULL;
 	/* Under the context it was called in until it is whole: an error takes it along. */
 	cxt = AllocSetContextCreate(CurrentMemoryContext, "kyber delta plan", ALLOCSET_SMALL_SIZES);
@@ -809,7 +876,7 @@ kyber_delta_classify(SPIPlanPtr spi, MemoryContext parent)
 	p->query = copyObject(q);
 	(void) inline_calls(p->query);
 	p->probation = kyber_delta_probation;
-	ok = classify(p, p->query);
+	ok = probe_shape(p->query, false) && classify(p, p->query);
 	MemoryContextSwitchTo(old);
 	if (!ok)
 	{

@@ -164,6 +164,10 @@ describe("the delta path", { skip }, () => {
     await sql.query(`create function ${k}_limited(o int) returns setof ${p} language sql stable as $$ select * from ${p} where owner = o order by id limit 3 $$`);
     await sql.query(`create function ${k}_dflt(o int, below int default 100000) returns setof ${p} language sql stable as $$ select * from ${p} where owner = o and id < below $$`);
     await sql.query(`create function ${k}_twice(o int) returns setof ${p} language sql stable as $$ select a.* from ${p} a join ${p} b on b.id = a.id + 1 where a.owner = o $$`);
+    // A call alone takes its order from its body's ORDER BY, as a function server sends one.
+    await sql.query(`create function ${k}_ordered(o int) returns setof ${p} language sql stable as $$ select * from ${p} where owner = o order by title, id $$`);
+    await sql.query(`create function ${k}_collated(o int) returns table (id int, title text) language sql stable as $$ select id, title collate "C" from ${p} where owner = o order by 2, 1 $$`);
+    await sql.query(`create function ${k}_byhidden(o int) returns table (title text) language sql stable as $$ select title from ${p} where owner = o order by id $$`);
     const on: [string, unknown[]][] = [
       [`select id, owner from ${k}_enum where owner = 1 order by id`, []],
       [`select id, title, n from ${p} where owner = $1 order by id`, [1]],
@@ -189,6 +193,8 @@ describe("the delta path", { skip }, () => {
       [`select s.id, s.title from (select id, title from ${p} where owner = 2) s order by s.id`, []], // a subquery in FROM
       [`select v.id, b.title from ${k}_v v join ${k} b on b.id = v.id order by v.id limit 3`, []], // a view joined
       [`select id, title from ${k}_srf($1) order by id`, [1]], // a SQL function Postgres inlines: its body drives
+      [`select * from ${k}_ordered($1)`, [1]], // a call alone, ordered by its body
+      [`select id, title from ${k}_ordered($1)`, [1]], // which shows the body's sort columns
       [`select id, title from ${k}_atomic(2) order by id`, []], // and one whose body is SQL-standard
       [`select id, title from ${k}_tab(1) order by title, id`, []], // returning a table
       [`select id from ${k}_rif(1) order by id`, []], // over a table under row-level security
@@ -250,6 +256,12 @@ describe("the delta path", { skip }, () => {
       [`select id, title from ${k}_srf(1) with ordinality order by id`, []], // and WITH ORDINALITY
       [`select id, title from ${k}_limited(1) order by id`, []], // a body with a LIMIT
       [`select id, title from ${k}_twice(1) order by id`, []], // a body that reads its table twice
+      [`select id from ${k}_ordered(1)`, []], // a call alone, a body's sort column not shown
+      [`select * from ${k}_byhidden(1)`, []], // a body whose sort column is not among its own
+      [`select * from ${k}_ordered(1) where id > 5`, []], // a call with a WHERE of the statement's own
+      [`select * from ${k}_ordered(1) limit 3`, []], // and a LIMIT
+      [`select * from ${k}_srf(1)`, []], // a call alone whose body has no order
+      [`select * from ${k}_collated(1)`, []], // a body that sorts by a collation its call's column does not have
     ];
     for (const [text, params] of off) assert.equal(await onPath(text, params), 0, `stays on reruns: ${text}`);
   });
@@ -403,6 +415,25 @@ describe("the delta path", { skip }, () => {
     await same(live, text, [11, 0], () => sql.query(`update ${t} set n = 5, title = 'named' where id = 51`), delta, "a row changes");
     await same(live, text, [11, 0], () => sql.query(`update ${t} set n = 2000 where id = 91`), delta, "and leaves by the default bound");
     await same(live, text, [11, 0], () => sql.query(`update ${t} set owner = 11 where id = 12`), delta, "and one enters");
+    await live.close();
+  });
+
+  test("a call alone takes its order from its body's ORDER BY: rows move, enter and leave as probes, and a body that orders otherwise is classified anew", async () => {
+    const t = await table();
+    const f = `${t}_calls`;
+    await sql.query(`create function ${f}(o int) returns table (id int, title text, n int) language sql stable as $$ select id, title, n from ${t} where owner = o order by n desc, id $$`);
+    const text = `select * from ${f}($1)`;
+    const live = await sql.watch<{ id: number }>(text, [9], { key: (r) => r.id });
+    const ids = () => live.data.map((r) => r.id);
+    await same(live, text, [9], () => sql.query(`update ${t} set n = 9 where id = 49`), delta, "a row moves in the body's order");
+    assert.equal(ids()[0], 49);
+    await same(live, text, [9], () => sql.query(`update ${t} set owner = 9 where id = 10`), delta, "a row enters");
+    await same(live, text, [9], () => sql.query(`update ${t} set owner = 10 where id = 89`), delta, "and one leaves");
+    assert.ok(ids().includes(10) && !ids().includes(89));
+    await sql.query(`create or replace function ${f}(o int) returns table (id int, title text, n int) language sql stable as $$ select id, title, n from ${t} where owner = o order by id desc $$`);
+    await live.sync();
+    assert.deepEqual(live.data, await sql.query(text, [9]), "the new order");
+    await same(live, text, [9], () => sql.query(`update ${t} set n = 10 where id = 129`), delta, "the new order's probe");
     await live.close();
   });
 
