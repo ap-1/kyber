@@ -1,5 +1,6 @@
 // What the worker holds between runs: a hash per row, never a row's text. Everything that needs rows gets them from a run, so these check that each reader of a result still sees whole, current states.
 import assert from "node:assert/strict";
+import { totalmem } from "node:os";
 import { after, afterEach, before, describe, test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { setFlagsFromString } from "node:v8";
@@ -353,6 +354,39 @@ describe("kyber.max_worker_memory", { skip }, () => {
     assert.ok(state.memory > 0 && state.memory < limit, `${state.memory}`);
     assert.ok(state.decoding >= 0);
     await live.close();
+  });
+
+  test("by default the limit is a sixteenth of the server's memory, at least 16 MB", async () => {
+    const name = "kyber_test_budget_auto";
+    const there = new Postgres(Object.assign(new URL(url!), { pathname: `/${name}` }).href, { max: 2 });
+    const end = async () => {
+      await admin.query(`select pg_terminate_backend(pid) from pg_stat_activity where datname = '${name}' and backend_type = 'kyber worker'`);
+      for (let i = 0; i < 100 && (await admin.query(`select 1 from pg_replication_slots where database = '${name}' and active`)).length > 0; i++) await sleep(50);
+      await dropWithWorker(admin, name);
+    };
+    await end();
+    try {
+      const [{ boot_val }] = (await admin.query<{ boot_val: string }>("select boot_val from pg_settings where name = 'kyber.max_worker_memory'")) as [{ boot_val: string }];
+      assert.equal(boot_val, "-1");
+      await admin.query(`create database ${name} template template0`);
+      // Whatever the server's configuration says.
+      await admin.query(`alter database ${name} set kyber.max_worker_memory = -1`);
+      await there.query("create extension kyber");
+      const live = await there.watch("select 1 as x", []);
+      await live.sync();
+      const state = JSON.parse(((await there.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s) as State;
+      await live.close();
+      const floor = 16 * 1024 * 1024;
+      if (["127.0.0.1", "localhost", "[::1]"].includes(new URL(url!).hostname)) {
+        // The server's memory as this process reads it, on the same machine: the machine's, or its cgroup's limit below it.
+        const constrained = Number(process.constrainedMemory?.() ?? 0);
+        const memory = constrained > 0 && constrained < totalmem() ? constrained : totalmem();
+        assert.equal(state.max_memory, Math.max(Math.floor(memory / 16), floor));
+      } else assert.ok(state.max_memory >= floor, `${state.max_memory}`);
+    } finally {
+      await there.end();
+      await end();
+    }
   });
 
   test("past the limit a new subscription is refused with the reason, and the queries held go on", async () => {

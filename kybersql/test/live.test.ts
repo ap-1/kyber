@@ -625,7 +625,7 @@ describe("one rerun per shared query", { skip }, () => {
   const db = url ? Object.assign(new URL(url), { pathname: "/kyber_test_shared" }).href : "";
   const admin = new Postgres(url!, { max: 1 });
   const sql = new Postgres(db, { max: 4 });
-  const server = async () => JSON.parse(((await sql.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s) as { queries: number; subscriptions: number; reruns: number; deltas: number; batches: number };
+  const server = async () => JSON.parse(((await sql.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s) as { queries: number; subscriptions: number; reruns: number; deltas: number; batches: number; pass_gap_ms: number };
   const drop = () => dropWithWorker(admin, "kyber_test_shared");
   before(async () => {
     await drop();
@@ -700,6 +700,7 @@ describe("one rerun per shared query", { skip }, () => {
       }
       assert.ok(slowest < 150, `a commit every half second waits for no gap: the slowest took ${slowest} ms`);
       const a = await server();
+      assert.equal(a.pass_gap_ms, 200);
       for (let i = 0; i < 300; i++) await txid(10200 + i, "burst");
       await live.sync();
       const b = await server();
@@ -711,6 +712,23 @@ describe("one rerun per shared query", { skip }, () => {
       await admin.query("alter database kyber_test_shared reset kyber.pass_gap_ms");
       await restart();
     }
+  });
+
+  test("by default a worker with little to do waits for no gap", async () => {
+    const text = "select id, body from messages where room = 2 order by id";
+    const live = await sql.watch<{ id: number }>(text, [], { key: (r) => r.id });
+    await live.sync();
+    let slowest = 0;
+    for (let i = 0; i < 20; i++) {
+      const started = Date.now();
+      const [{ x }] = (await sql.query<{ x: string }>("insert into messages values ($1, 2, 'quiet') returning pg_current_xact_id()::text as x", [10600 + i])) as [{ x: string }];
+      await live.awaitTxId(x);
+      slowest = Math.max(slowest, Date.now() - started);
+    }
+    assert.equal((await server()).pass_gap_ms, 0);
+    assert.ok(slowest < 150, `the slowest commit took ${slowest} ms`);
+    await live.close();
+    await sql.query("delete from messages where id >= 10600 and id < 10620");
   });
 
   test("after the worker restarts, a live query is made again, and sync waits for its new result", async () => {

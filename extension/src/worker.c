@@ -351,6 +351,7 @@ typedef struct KyberDb
 	uint64		probation_failures;	/* and those it did not, each taking its statement off the path */
 	uint64		scrubs;			/* checks made before their time, while the worker had nothing else to do */
 	uint64		batches;		/* batches run: what a pass gap saves is batches */
+	int32		pass_gap_ms;	/* the gap in force, kyber.pass_gap_ms or the worker's choice */
 	/* The statements a result built wrong took off the path (found on probation, by a check or by the scrub), by a hash of their text: they stay on runs while the server is up, whatever worker runs them, the oldest replaced when it is full. The worker writes it, and reads it when it starts. */
 	int32		noff_path;
 	uint64		off_path[KYBER_OFF_PATH];
@@ -611,6 +612,7 @@ claim_slot(KyberDb *db, Oid dboid)
 	db->probation_failures = 0;
 	db->scrubs = 0;
 	db->batches = 0;
+	db->pass_gap_ms = 0;
 	db->noff_path = 0;
 	return db;
 }
@@ -1813,12 +1815,12 @@ kyber_server(PG_FUNCTION_ARGS)
 	worker_pid = copy.pid;
 	recycles = db ? copy.recycles : 0;
 	recycled_at = db ? copy.recycled_at : 0;
-	appendStringInfo(&s, "{\"preloaded\":%s,\"enabled\":%s,\"standby\":%s,\"worker\":%d,\"epoch\":" UINT64_FORMAT ",\"queries\":%d,\"subscriptions\":%d,\"reruns\":" UINT64_FORMAT ",\"families\":" UINT64_FORMAT ",\"family_queries\":" UINT64_FORMAT ",\"plans\":%d,\"deltas\":" UINT64_FORMAT ",\"delta_queries\":%d,\"delta_breaks\":" UINT64_FORMAT ",\"delta_checks\":" UINT64_FORMAT ",\"delta_mismatches\":" UINT64_FORMAT ",\"delta_revalidations\":" UINT64_FORMAT ",\"probes\":" UINT64_FORMAT ",\"probe_ms\":%.3f,\"probe_wait_ms\":%.3f,\"run_ms\":%.3f,\"run_wait_ms\":%.3f,\"probation_passes\":" UINT64_FORMAT ",\"probation_failures\":" UINT64_FORMAT ",\"off_path\":%d,\"scrubs\":" UINT64_FORMAT ",\"batches\":" UINT64_FORMAT ",\"checks\":" UINT64_FORMAT ",\"coarse\":%d,\"memory\":" UINT64_FORMAT ",\"max_memory\":" UINT64_FORMAT ",\"decoding\":" UINT64_FORMAT ",\"processed\":\"%X/%X\",\"undelivered_bytes\":" UINT64_FORMAT ",\"request_bytes\":" UINT64_FORMAT ",\"evictions\":" UINT64_FORMAT ",\"conflicts\":" UINT64_FORMAT,
+	appendStringInfo(&s, "{\"preloaded\":%s,\"enabled\":%s,\"standby\":%s,\"worker\":%d,\"epoch\":" UINT64_FORMAT ",\"queries\":%d,\"subscriptions\":%d,\"reruns\":" UINT64_FORMAT ",\"families\":" UINT64_FORMAT ",\"family_queries\":" UINT64_FORMAT ",\"plans\":%d,\"deltas\":" UINT64_FORMAT ",\"delta_queries\":%d,\"delta_breaks\":" UINT64_FORMAT ",\"delta_checks\":" UINT64_FORMAT ",\"delta_mismatches\":" UINT64_FORMAT ",\"delta_revalidations\":" UINT64_FORMAT ",\"probes\":" UINT64_FORMAT ",\"probe_ms\":%.3f,\"probe_wait_ms\":%.3f,\"run_ms\":%.3f,\"run_wait_ms\":%.3f,\"probation_passes\":" UINT64_FORMAT ",\"probation_failures\":" UINT64_FORMAT ",\"off_path\":%d,\"scrubs\":" UINT64_FORMAT ",\"batches\":" UINT64_FORMAT ",\"pass_gap_ms\":%d,\"checks\":" UINT64_FORMAT ",\"coarse\":%d,\"memory\":" UINT64_FORMAT ",\"max_memory\":" UINT64_FORMAT ",\"decoding\":" UINT64_FORMAT ",\"processed\":\"%X/%X\",\"undelivered_bytes\":" UINT64_FORMAT ",\"request_bytes\":" UINT64_FORMAT ",\"evictions\":" UINT64_FORMAT ",\"conflicts\":" UINT64_FORMAT,
 					 kyber_preloaded ? "true" : "false",
 					 kyber_worker_enabled ? "true" : "false", RecoveryInProgress() ? "true" : "false",
 					 (int) copy.pid, copy.epoch, copy.nqueries, copy.nsubs, copy.reruns, copy.families, copy.family_queries, copy.nplans,
 					 copy.deltas, copy.ndelta, copy.delta_breaks, copy.delta_checks, copy.delta_mismatches, copy.delta_revalidations,
-					 copy.probes, copy.probe_ms, copy.probe_wait_ms, copy.run_ms, copy.run_wait_ms, copy.probation_passes, copy.probation_failures, (int) copy.noff_path, copy.scrubs, copy.batches,
+					 copy.probes, copy.probe_ms, copy.probe_wait_ms, copy.run_ms, copy.run_wait_ms, copy.probation_passes, copy.probation_failures, (int) copy.noff_path, copy.scrubs, copy.batches, (int) copy.pass_gap_ms,
 					 copy.checks, copy.ncoarse,
 					 copy.memory, copy.max_memory, copy.decoding,
 					 LSN_FORMAT_ARGS(copy.processed), bytes, request_bytes, evictions, copy.conflicts);
@@ -2660,10 +2662,142 @@ free_delta_plan(DeltaPlan *p)
 	kyber_delta_free(p);
 }
 
+/*
+ * kyber.max_worker_memory at -1, its default: a sixteenth of the memory the server may use, at least 16 MB, the share the docs gave operators to set by hand. That memory is the machine's, or less where a cgroup limits it, a container's or a systemd unit's: on Linux, the lowest memory.max (version 2) or memory.limit_in_bytes (version 1) from this process's cgroup up to the root, as the JVM and Go's runtime read their limits. Read when the worker starts and at each reload, so a container resized while it runs takes effect at the next.
+ */
+#define AUTO_MEMORY_SHARE 16
+#define AUTO_MEMORY_FLOOR ((uint64) 16 * 1024 * 1024)
+
+static uint64 auto_limit = 0;
+
+#ifdef __linux__
+/* The lowest limit in the files `name` from `dir`, a cgroup's directory, up to `root`; 0 for none. */
+static uint64
+cgroup_limit(const char *root, const char *path, const char *name)
+{
+	char		dir[MAXPGPATH];
+	uint64		lowest = 0;
+
+	strlcpy(dir, path, sizeof(dir));
+	for (;;)
+	{
+		char		file[MAXPGPATH];
+		char		value[64];
+		FILE	   *f;
+		char	   *slash;
+
+		snprintf(file, sizeof(file), "%s%s/%s", root, strcmp(dir, "/") == 0 ? "" : dir, name);
+		if ((f = AllocateFile(file, "r")) != NULL)
+		{
+			if (fgets(value, sizeof(value), f) != NULL)
+			{
+				char	   *end;
+				unsigned long long bytes = strtoull(value, &end, 10);
+
+				/* "max" for none in version 2; version 1 writes a page-rounded LONG_MAX. */
+				if (end != value && bytes > 0 && (lowest == 0 || bytes < lowest))
+					lowest = bytes;
+			}
+			FreeFile(f);
+		}
+		if (strcmp(dir, "/") == 0 || (slash = strrchr(dir, '/')) == NULL)
+			break;
+		if (slash == dir)
+			dir[1] = '\0';
+		else
+			*slash = '\0';
+	}
+	return lowest;
+}
+
+/* What the cgroups this process is in let it use: version 2's unified hierarchy, or version 1's memory controller; 0 for no limit. */
+static uint64
+cgroup_memory(void)
+{
+	FILE	   *f = AllocateFile("/proc/self/cgroup", "r");
+	char		line[MAXPGPATH + 64];
+	uint64		lowest = 0;
+
+	if (f == NULL)
+		return 0;
+	while (fgets(line, sizeof(line), f) != NULL)
+	{
+		char	   *controllers = strchr(line, ':');
+		char	   *path = controllers ? strchr(controllers + 1, ':') : NULL;
+		uint64		limit = 0;
+		char	   *nl;
+
+		if (path == NULL)
+			continue;
+		*path++ = '\0';
+		controllers++;
+		if ((nl = strchr(path, '\n')) != NULL)
+			*nl = '\0';
+		if (path[0] != '/')
+			continue;
+		if (controllers[0] == '\0')
+			limit = cgroup_limit("/sys/fs/cgroup", path, "memory.max");
+		else
+		{
+			char	   *c;
+			bool		memory = false;
+
+			for (c = strtok(controllers, ","); c != NULL && !memory; c = strtok(NULL, ","))
+				memory = strcmp(c, "memory") == 0;
+			if (memory)
+				limit = cgroup_limit("/sys/fs/cgroup/memory", path, "memory.limit_in_bytes");
+		}
+		if (limit > 0 && (lowest == 0 || limit < lowest))
+			lowest = limit;
+	}
+	FreeFile(f);
+	return lowest;
+}
+#endif
+
+/* The memory the server may use: the machine's, or a cgroup's limit below it; 0 where neither is known. */
+static uint64
+memory_available(void)
+{
+	uint64		bytes = 0;
+
+#if defined(_SC_PHYS_PAGES) && defined(_SC_PAGESIZE)
+	long		pages = sysconf(_SC_PHYS_PAGES);
+	long		page = sysconf(_SC_PAGESIZE);
+
+	if (pages > 0 && page > 0)
+		bytes = (uint64) pages * (uint64) page;
+#endif
+#ifdef __linux__
+	{
+		uint64		limit = cgroup_memory();
+
+		if (limit > 0 && (bytes == 0 || limit < bytes))
+			bytes = limit;
+	}
+#endif
+	return bytes;
+}
+
+static void
+read_auto_limit(void)
+{
+	uint64		available = memory_available();
+	uint64		share = available > 0 ? available / AUTO_MEMORY_SHARE : (uint64) 64 * 1024 * 1024;
+
+	/* No more than the setting itself could say, nor than this build's address space holds. */
+	share = Min(share, (uint64) PG_INT32_MAX * 1024);
+	share = Min(share, (uint64) (SIZE_MAX / 2));
+	auto_limit = Max(share, AUTO_MEMORY_FLOOR);
+}
+
+/* A plain load, which publish_progress reads under the spinlock: the share is read at the worker's start and at each reload. */
 static Size
 budget_limit(void)
 {
-	return (Size) kyber_max_worker_memory * 1024;
+	if (kyber_max_worker_memory >= 0)
+		return (Size) kyber_max_worker_memory * 1024;
+	return (Size) auto_limit;
 }
 
 /* The walk, with no run or batch in memory: a query refused by it is refused for what lasts. */
@@ -3807,7 +3941,7 @@ read_requests(void)
 	}
 	if (refused != NIL)
 	{
-		deliver_error(refused, psprintf("kyber's worker holds %zu kB of the %d kB kyber.max_worker_memory allows, so it takes no new live query: close some, or raise the setting", budget_used() / 1024, kyber_max_worker_memory), ERRCODE_CONFIGURATION_LIMIT_EXCEEDED);
+		deliver_error(refused, psprintf("kyber's worker holds %zu kB of the %zu kB kyber.max_worker_memory allows, so it takes no new live query: close some, or raise the setting", budget_used() / 1024, budget_limit() / 1024), ERRCODE_CONFIGURATION_LIMIT_EXCEEDED);
 		wake_clients();
 	}
 	MemoryContextSwitchTo(old);
@@ -6859,7 +6993,7 @@ delta_finish(LiveQuery *q, Snapshot snap)
 	{
 		if (wait_for_successor(q, NULL, NIL))
 			return;
-		fail_query(q, psprintf("the live query would take kyber's worker past kyber.max_worker_memory (%d kB, %zu kB in use): raise the setting, close other live queries, or read fewer rows", kyber_max_worker_memory, budget_used() / 1024), ERRCODE_CONFIGURATION_LIMIT_EXCEEDED);
+		fail_query(q, psprintf("the live query would take kyber's worker past kyber.max_worker_memory (%zu kB, %zu kB in use): raise the setting, close other live queries, or read fewer rows", budget_limit() / 1024, budget_used() / 1024), ERRCODE_CONFIGURATION_LIMIT_EXCEEDED);
 		return;
 	}
 
@@ -7159,21 +7293,58 @@ static double recent_commits = 0;
 static uint64 commits_seen = 0;
 static TimestampTz commits_at = 0;
 
+/*
+ * At -1, kyber.pass_gap_ms's default, the worker chooses: AUTO_GAP_MS while its passes take a fifth of its core or more, and none once they take less than AUTO_GAP_OFF. A gap halves the worker's CPU a write and adds about the gap to each commit's delay (docs/design.md, the pass gap), so it is worth taking only once that CPU is worth saving: below a fifth of a core a gap would only delay commits. The worker's share of its core reads the machine's speed and its queries' cost in one number, where a rate of commits reads neither. A gap halves that share, so one on stays on until the share is under AUTO_GAP_OFF, below half of AUTO_GAP_ON, and the gap does not change from pass to pass.
+ */
+#define AUTO_GAP_MS 5
+#define AUTO_GAP_ON 0.20
+#define AUTO_GAP_OFF 0.08
+static bool auto_gap_on = false;
+static double cpu_share = 0;	/* the worker's share of its core, over about the last second */
+static double cpu_seen_us = 0;
+static TimestampTz cpu_at = 0;
+
+/* The gap in force: kyber.pass_gap_ms, or at -1 what the worker chose. */
+static int
+gap_in_force(void)
+{
+	if (kyber_pass_gap_ms >= 0)
+		return kyber_pass_gap_ms;
+	return auto_gap_on ? AUTO_GAP_MS : 0;
+}
+
 static void
 pass_gap(TimestampTz pass_started)
 {
 	uint64		commits = dctx ? kyber_decoder_commits(dctx) : ring_commits;
 	TimestampTz now = GetCurrentTimestamp();
-	double		window_us = 10000.0 * Max(kyber_pass_gap_ms, 1);
+	int			gap_ms;
+	double		window_us = 10000.0 * Max(kyber_pass_gap_ms < 0 ? AUTO_GAP_MS : kyber_pass_gap_ms, 1);
 	TimestampTz until;
 
 	recent_commits = recent_commits * (commits_at == 0 ? 0 : exp(-(double) (now - commits_at) / window_us)) + (double) (commits - commits_seen);
 	commits_seen = commits;
 	commits_at = now;
+	if (kyber_pass_gap_ms < 0)
+	{
+		double		cpu = worker_cpu_us();
+
+		/* A mean over about a second, weighted for the time since the last look, which an idle stretch makes long. */
+		if (cpu_at != 0 && now > cpu_at)
+		{
+			double		kept = exp(-(double) (now - cpu_at) / 1e6);
+
+			cpu_share = cpu_share * kept + (1 - kept) * Min((cpu - cpu_seen_us) / (double) (now - cpu_at), 1.0);
+		}
+		cpu_seen_us = cpu;
+		cpu_at = now;
+		auto_gap_on = cpu_share >= (auto_gap_on ? AUTO_GAP_OFF : AUTO_GAP_ON);
+	}
+	gap_ms = gap_in_force();
 	/* Commits to a gap: the recent count is about a window's worth, ten gaps. */
-	if (kyber_pass_gap_ms <= 0 || in_recovery || recent_commits / 10.0 < 2)
+	if (gap_ms <= 0 || in_recovery || recent_commits / 10.0 < 2)
 		return;
-	until = TimestampTzPlusMilliseconds(pass_started, kyber_pass_gap_ms);
+	until = TimestampTzPlusMilliseconds(pass_started, gap_ms);
 	while (now < until && !ConfigReloadPending && !ProcDiePending)
 	{
 		(void) WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH, Max((until - now + 999) / 1000, 1), PG_WAIT_EXTENSION);
@@ -7454,7 +7625,7 @@ finish_run(LiveQuery *q, RunTurn turn, LiveResult *result, ErrorData *error, Str
 				list_free(txids);
 				return;
 			}
-			fail_query(q, psprintf("the live query would take kyber's worker past kyber.max_worker_memory (%d kB, %zu kB in use): raise the setting, close other live queries, or read fewer rows", kyber_max_worker_memory, budget_used() / 1024), ERRCODE_CONFIGURATION_LIMIT_EXCEEDED);
+			fail_query(q, psprintf("the live query would take kyber's worker past kyber.max_worker_memory (%zu kB, %zu kB in use): raise the setting, close other live queries, or read fewer rows", budget_limit() / 1024, budget_used() / 1024), ERRCODE_CONFIGURATION_LIMIT_EXCEEDED);
 			*wrote = true;
 			list_free(txids);
 			return;
@@ -7491,7 +7662,7 @@ finish_run(LiveQuery *q, RunTurn turn, LiveResult *result, ErrorData *error, Str
 				list_free(txids);
 				return;
 			}
-			fail_query(q, psprintf("the live query would take kyber's worker past kyber.max_worker_memory (%d kB, %zu kB in use): raise the setting, close other live queries, or read fewer rows", kyber_max_worker_memory, budget_used() / 1024), ERRCODE_CONFIGURATION_LIMIT_EXCEEDED);
+			fail_query(q, psprintf("the live query would take kyber's worker past kyber.max_worker_memory (%zu kB, %zu kB in use): raise the setting, close other live queries, or read fewer rows", budget_limit() / 1024, budget_used() / 1024), ERRCODE_CONFIGURATION_LIMIT_EXCEEDED);
 			*wrote = true;
 			list_free(txids);
 			return;
@@ -9538,6 +9709,7 @@ publish_progress(XLogRecPtr decoded)
 	my_db->probation_passes = probation_passes;
 	my_db->scrubs = scrubs;
 	my_db->batches = batch_number;
+	my_db->pass_gap_ms = gap_in_force();
 	my_db->probation_failures = probation_failures;
 	SpinLockRelease(&shared->mutex);
 	if (advanced && wanted)
@@ -9731,7 +9903,7 @@ recycle_if_due(void)
 		return;
 	if (outside > 0)
 		ereport(WARNING,
-				(errmsg("kyber's worker ends to give back memory Postgres keeps for a process's life: %zu kB of the %d kB kyber.max_worker_memory allows is held outside its live queries, which hold %zu kB", outside / 1024, kyber_max_worker_memory, (held + plans) / 1024),
+				(errmsg("kyber's worker ends to give back memory Postgres keeps for a process's life: %zu kB of the %zu kB kyber.max_worker_memory allows is held outside its live queries, which hold %zu kB", outside / 1024, limit / 1024, (held + plans) / 1024),
 				 errdetail("Time zones, custom settings' names and compiled functions a rerun used are kept for good. Its clients subscribe again, each result delivered whole; another worker ends this way no sooner than %d minutes from now.", RECYCLE_EVERY_MS / 60000)));
 	else
 		ereport(WARNING,
@@ -10089,6 +10261,7 @@ kyber_worker_main(Datum arg)
 #if PG_VERSION_NUM >= 170000
 	SetConfigOption("transaction_timeout", "0", PGC_SUSET, PGC_S_OVERRIDE);
 #endif
+	read_auto_limit();
 	install_rerun_hooks();
 	SpinLockAcquire(&shared->mutex);
 	refused_key = my_db->overran;
@@ -10219,6 +10392,7 @@ kyber_worker_main(Datum arg)
 			ConfigReloadPending = false;
 			ProcessConfigFile(PGC_SIGHUP);
 			kyber_delivery_set_limit();
+			read_auto_limit();
 			session_lock_timeout = LockTimeout;
 #ifdef KYBER_FAULTS
 			kyber_delta_faults_left = kyber_delta_faults;

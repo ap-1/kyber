@@ -9,7 +9,7 @@ Most of Kyber's settings can stay at their defaults. These seven are the ones to
 | Setting | Default | What it bounds | When to change it |
 | --- | --- | --- | --- |
 | `kyber.rerun_timeout` | 10 s | How long one run of a live query may take. One past it ends that live query with an error naming the setting | Lower it to what the slowest live query needs. Each database's worker runs one query at a time, so one slow query holds back every other live query in its database for as long as it runs. At 0 there is no limit. It can also be set per role ([per-role limits](#per-role-limits)) |
-| `kyber.max_worker_memory` | 64 MB | What one database's worker may hold: read sets, a hash per row of each result, plans and caches. Past it, a new live query is refused and one that grows ends, each with an error naming the setting | Raise it with the machine's memory, at about 6% of it ([sizing](#sizing-and-memory)) |
+| `kyber.max_worker_memory` | A sixteenth of the server's memory | What one database's worker may hold: read sets, a hash per row of each result, plans and caches. Past it, a new live query is refused and one that grows ends, each with an error naming the setting | Lower it when several databases run live queries, since each database's worker takes a sixteenth ([sizing](#sizing-and-memory)) |
 | `kyber.max_result_rows` and `kyber.max_result_bytes` | 10,000 rows, 8 MB | The size of one live query's result. A result past either ends its live query with an error naming the setting | Raise them for larger results. Each run holds its rows' text while it runs, and a whole result goes to each new subscriber |
 | `kyber.delivery_memory` | 64 MB | Shared memory for results waiting to be read, across the server. A client that falls more than a quarter of it behind is told, and subscribes again | Raise it when `evictions` in `kyber.server()` grows |
 | `kyber.rerun_max_share` | 10% | How much of the worker's time one live query may take. At 10, a run of 100 ms runs again no sooner than 900 ms later, however many commits reach it | Lower it to keep one busy query from crowding out the rest; raise it to let a query stay closer to its commits |
@@ -244,7 +244,7 @@ Each database with live queries has one worker, which runs on one core. A live q
 
 Subscriptions to the same statement, parameters, role and settings share one query, so a thousand clients watching one result cost one query. A worker's resident memory is about 1.5 times what `kyber.max_worker_memory` counts, before the shared buffers it has touched. One run in progress is outside the limit: it holds its rows' text, up to `kyber.max_result_bytes`, and the bodies it writes, at most about four times that.
 
-The limit is per database, so three databases with live queries can hold three times it. Set it at about 6% of the machine's memory: 256 MB on a machine with 4 GB, for example. [The design](design.md#what-the-worker-holds) has the measurements, and what Postgres keeps in a worker for good, which the worker gives back by ending and starting again.
+By default the limit is a sixteenth of the server's memory, and at least 16 MB: 256 MB on a machine with 4 GB. The server's memory is the machine's, or a container's or systemd unit's limit below it, read when the worker starts and at each reload. `max_memory` in `kyber.server()` shows the limit in force. The limit is per database, so three databases with live queries can hold three times it. [The design](design.md#what-the-worker-holds) has the measurements, and what Postgres keeps in a worker for good, which the worker gives back by ending and starting again.
 
 A live query whose scan cannot use an index reads its table whole, and every write to that table runs it again. The `coarse` field of `kyber.server()` counts those queries, and `coarse_queries` names the commonest.
 
@@ -298,7 +298,7 @@ sudo -u postgres psql -Atc "SELECT jsonb_pretty(kyber.server()::jsonb)"
 }
 ```
 
-The probe and run timings (`probe_ms`, `run_ms` and their waits) and `off_path_statements` came after this capture.
+The probe and run timings (`probe_ms`, `run_ms` and their waits), `off_path_statements` and `pass_gap_ms` came after this capture.
 
 The fields to watch:
 

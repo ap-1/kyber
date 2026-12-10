@@ -31,7 +31,7 @@ int			kyber_max_result_rows = 10000;
 int			kyber_max_result_bytes = 8 * 1024 * 1024;
 
 /* The most memory, in kB, one database's worker may hold in live queries; 0 for no limit. Its default is for the smallest instance a host runs, with 1 GB of RAM. */
-int			kyber_max_worker_memory = 64 * 1024;
+int			kyber_max_worker_memory = -1;
 
 /* How many databases may have a worker for live queries at once. */
 int			kyber_max_databases = 32;
@@ -59,7 +59,7 @@ bool		kyber_delta_path = true;
 int			kyber_delta_check_seconds = 60;
 int			kyber_delta_probation = 64;
 int			kyber_delta_scrub_share = 2;
-int			kyber_pass_gap_ms = 0;
+int			kyber_pass_gap_ms = -1;
 char	   *kyber_core_mode = "auto";
 bool		kyber_qual_capture = true;
 
@@ -93,9 +93,9 @@ _PG_init(void)
 							&kyber_max_result_bytes, 8 * 1024 * 1024, 0, PG_INT32_MAX, PGC_SUSET, GUC_UNIT_BYTE, NULL, NULL, NULL);
 	/* Superuser-only, and read by the worker alone: from the server's configuration, at each reload, and from ALTER DATABASE … SET, when the worker starts. */
 	DefineCustomIntVariable("kyber.max_worker_memory",
-							"The most memory one database's worker may hold in live queries; 0 for no limit.",
-							"Past it, a new subscription is refused, and a query whose result grows past it ends, each with an error naming this setting.",
-							&kyber_max_worker_memory, 64 * 1024, 0, PG_INT32_MAX, PGC_SUSET, GUC_UNIT_KB, NULL, NULL, NULL);
+							"The most memory one database's worker may hold in live queries; 0 for no limit, -1 for a sixteenth of the server's memory.",
+							"Past it, a new subscription is refused, and a query whose result grows past it ends, each with an error naming this setting. At -1, the memory is the machine's or a cgroup's limit below it, at least 16 MB, read when the worker starts and at each reload; kyber.server() shows the limit in force.",
+							&kyber_max_worker_memory, -1, -1, PG_INT32_MAX, PGC_SUSET, GUC_UNIT_KB, NULL, NULL, NULL);
 	/* Sizes shared memory, so only when preloaded: Postgres ends a session that defines such a setting later, and a CREATE EXTENSION loads this library into its session without preload. */
 	if (process_shared_preload_libraries_in_progress)
 		DefineCustomIntVariable("kyber.max_databases",
@@ -151,9 +151,9 @@ _PG_init(void)
 							"Read by the worker. The queries that took changes longest ago go first, those of one statement together.",
 							&kyber_delta_scrub_share, 2, 0, 100, PGC_SUSET, 0, NULL, NULL, NULL);
 	DefineCustomIntVariable("kyber.pass_gap_ms",
-							"The most the worker waits after a pass that did something before the next, while commits come at two or more to such a gap, so that they share one batch; 0 for never.",
-							"Read by the worker. Each commit waits at most this long more to be reflected; with commits fewer than that, nothing waits.",
-							&kyber_pass_gap_ms, 0, 0, 1000, PGC_SUSET, GUC_UNIT_MS, NULL, NULL, NULL);
+							"The most the worker waits after a pass that did something before the next, while commits come at two or more to such a gap, so that they share one batch; 0 for never, -1 for the worker to choose.",
+							"Read by the worker. Each commit waits at most this long more to be reflected; with commits fewer than that, nothing waits. At -1, 5 ms while the worker's passes take a fifth of its core or more, and none once they take less than 8%; kyber.server() shows the gap in force.",
+							&kyber_pass_gap_ms, -1, -1, 1000, PGC_SUSET, GUC_UNIT_MS, NULL, NULL, NULL);
 	DefineCustomStringVariable("kyber.core_mode",
 							   "Change capture mode: auto (use patched Postgres commit ring + SSI WatchLocks when available), ring, or logical.",
 							   NULL,
