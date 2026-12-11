@@ -837,11 +837,33 @@ export class LiveManager {
    * Resolves once a subscription's result reflects every transaction committed before the call.
    * The target is kyber.position(); the worker says when every result of every commit before it is
    * written. A subscription being made again after its worker restarted has not caught up until its
-   * new result arrives.
+   * new result arrives. A connection lost or a server restarting ends no live query, so it ends no
+   * wait for one either: only `timeout` does.
    */
   async sync(sub: Subscription<any>, timeout: number): Promise<void> {
     const deadline = Date.now() + timeout;
-    await this.#reach(sub, await this.#position(), deadline, timeout);
+    const target = await this.#persist(sub, () => this.#position(), deadline, timeout);
+    await this.#persist(sub, () => this.#reach(sub, target, deadline, timeout), deadline, timeout);
+  }
+
+  /**
+   * One step of a wait for a subscription, asked again while it fails through no fault of its own
+   * (`retriable`: a connection lost, a server restarting or in recovery) and the subscription lives,
+   * until `deadline`. Then the wait ends with the reason: as a timeout where it has one to name.
+   */
+  async #persist<R>(sub: Subscription<any>, step: () => Promise<R>, deadline: number, timeout?: number): Promise<R> {
+    for (;;) {
+      try {
+        return await step();
+      } catch (e) {
+        if (sub.error !== undefined) throw sub.error;
+        if (sub.closed) throw new LiveError("The live query closed before it caught up");
+        if (!retriable(e)) throw e;
+        const left = deadline - Date.now();
+        if (left <= 0) throw timeout === undefined ? e : new LiveError(`The live query did not catch up within ${timeout} ms: ${(e as Error).message}`, { cause: e });
+        await new Promise((r) => setTimeout(r, Math.min(50, left)).unref());
+      }
+    }
   }
 
   /** Resolves once a subscription's result has caught up with `target`, by `deadline`. */
@@ -880,7 +902,7 @@ export class LiveManager {
     const deadline = Date.now() + timeout;
     for (;;) {
       if (sub.named.has(txid)) return;
-      const status = (await this.#query("select pg_xact_status($1::xid8)", [txid])).rows[0]![0];
+      const status = (await this.#persist(sub, () => this.#query("select pg_xact_status($1::xid8)", [txid]), deadline, timeout)).rows[0]![0];
       if (status === "committed") return this.sync(sub, Math.max(1, deadline - Date.now()));
       if (status === "aborted") throw new LiveError(`Transaction ${txid} rolled back`);
       if (status === null) throw new LiveError(`The server no longer knows whether transaction ${txid} committed`);
@@ -935,15 +957,11 @@ export class LiveManager {
     while (sub.joining.size > 0 && !sub.closed) {
       const round = [...sub.joining];
       try {
-        await this.#reach(sub, await this.#position(), Infinity, Infinity);
+        // A connection lost or a server busy for now is asked again, for as long as a subscription being made is.
+        await this.#persist(sub, async () => this.#reach(sub, await this.#position(), Infinity, Infinity), (until ??= Date.now() + NUDGE_MS));
       } catch (e) {
         // Its failure, or its end, reached every handle.
         if (sub.closed) break;
-        // A connection lost or a server busy for now is asked again, for as long as a subscription being made is.
-        if (retriable(e) && Date.now() < (until ??= Date.now() + NUDGE_MS)) {
-          await new Promise((r) => setTimeout(r, 50).unref());
-          continue;
-        }
         for (const h of round) if (sub.joining.has(h)) this.drop(sub, h, e);
         continue;
       }

@@ -472,6 +472,8 @@ const runSeed = async (seed: number): Promise<number> => {
           continue;
         }
       }
+      // A sync() outlasts a crash: what the crash took back is forgotten, and the state recovery left recorded, before its result is read.
+      if (mode === "crash") await serverUp();
       look(t);
       if (!compare) continue;
       const want = async () => (oracle === "serial" ? t.texts.get(t.hist[k]!)! : canon(await fresh(t)));
@@ -706,7 +708,11 @@ const runSeed = async (seed: number): Promise<number> => {
                 if (canon(t.live.data) !== t.texts.get(t.hist[k]!)) fail("after awaitTxId() the result is not that commit's", t, { txid, commit: k, live: t.live.data, latest: t.texts.get(t.hist[k]!) });
               }
             } catch (e) {
-              if (!ended(t) && !lost(e as Error)) fail("awaitTxId() failed", t, (e as Error).message);
+              if (!ended(t) && !lost(e as Error)) {
+                // A commit a crash took back: the wait outlasts the restart, and Postgres then says it rolled back, or that its xid is in the future.
+                if (mode === "crash") await serverUp();
+                if (commitIndex.has(txid)) fail("awaitTxId() failed", t, (e as Error).message);
+              }
             }
           }
         }

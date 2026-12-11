@@ -1,5 +1,7 @@
 // What a live query's handle promises, whatever the query's decode does and whatever becomes of its connection. A database of its own, whose worker these tests restart.
 import assert from "node:assert/strict";
+import { once } from "node:events";
+import { type AddressInfo, connect, createServer, type Socket } from "node:net";
 import { after, before, describe, test } from "node:test";
 import { Postgres, type StandardQueryV1 } from "../src/index.ts";
 import { faults } from "../src/live.ts";
@@ -106,6 +108,68 @@ describe("a live query's handle", { skip }, () => {
     assert.equal(status(), "live");
     await live.close();
     await db.query("drop table sl");
+  });
+
+  test("sync() and awaitTxId() wait out a server that refuses connections, as one in crash recovery does, within their timeout", { timeout: 60_000 }, async () => {
+    // A proxy in front of the server: while it refuses, it has cut every connection it carried, and answers each new one as a server still in crash recovery does.
+    const server = new URL(url!);
+    const sockets = new Set<Socket>();
+    let refusing = false;
+    const recovering = (s: Socket) =>
+      s.on("data", (b: Buffer) => {
+        // An SSLRequest, declined: the startup message follows.
+        if (b.length === 8 && b.readInt32BE(4) === 80877103) return void s.write("N");
+        const fields = Buffer.from("SFATAL\0VFATAL\0C57P03\0Mthe database system is not yet accepting connections\0\0");
+        const head = Buffer.alloc(5);
+        head.write("E");
+        head.writeInt32BE(fields.length + 4, 1);
+        s.end(Buffer.concat([head, fields]));
+      });
+    const proxy = createServer((s) => {
+      s.on("error", () => {});
+      if (refusing) return void recovering(s);
+      const up = connect(Number(server.port || 5432), server.hostname || "127.0.0.1");
+      up.on("error", () => s.destroy());
+      s.pipe(up).pipe(s);
+      for (const x of [s, up]) {
+        sockets.add(x);
+        x.on("close", () => sockets.delete(x));
+      }
+    });
+    proxy.listen(0, "127.0.0.1");
+    await once(proxy, "listening");
+    const via = new Postgres(Object.assign(new URL(dbUrl("kyber_test_handle")), { hostname: "127.0.0.1", port: String((proxy.address() as AddressInfo).port) }).href, { max: 4 });
+    await db.query("create table sw (id int primary key)");
+    const errors: unknown[] = [];
+    const live = await via.watch<{ id: number }>("select id from sw order by id", [], { onError: (e) => errors.push(e) });
+    try {
+      refusing = true;
+      for (const s of sockets) s.destroy();
+      const [{ x }] = (await db.query<{ x: string }>("with i as (insert into sw values (1)) select pg_current_xact_id()::text as x")) as [{ x: string }];
+      const outcome = (p: Promise<void>) => p.then(() => "resolved", (e: Error) => `rejected: ${e.message}`);
+      const synced = outcome(live.sync({ timeout: 30_000 }));
+      const awaited = outcome(live.awaitTxId(x, { timeout: 30_000 }));
+      assert.equal(await Promise.race([synced, awaited, sleep(1500).then(() => "waiting")]), "waiting", "neither gives up while its timeout lasts");
+      refusing = false;
+      assert.equal(await synced, "resolved");
+      assert.equal(await awaited, "resolved");
+      assert.deepEqual(live.data, [{ id: 1 }]);
+      assert.deepEqual(errors, []);
+      // Past its timeout, the wait ends with the reason.
+      refusing = true;
+      for (const s of sockets) s.destroy();
+      await db.query("insert into sw values (2)");
+      await assert.rejects(live.sync({ timeout: 1000 }), /did not catch up within 1000 ms.*not yet accepting connections/);
+      refusing = false;
+      await live.sync();
+      assert.deepEqual(live.data, [{ id: 1 }, { id: 2 }]);
+    } finally {
+      refusing = false;
+      await live.close();
+      await via.end();
+      proxy.close();
+      await db.query("drop table sw");
+    }
   });
 
   test("an identity's role is the same role for a live query as for a query: its exact name", { timeout: 60_000 }, async () => {
