@@ -4,7 +4,8 @@ name: release
 #   - the GitHub Release v<version>, which also creates the tag: each major's .deb for amd64 and arm64, the PGXN zip, the packed kybersql and SHA256SUMS;
 #   - the images, one multi-arch image per Postgres major, to the registry IMAGE names;
 #   - kybersql on npm, STAGED: nothing is installable until a maintainer approves it on npm with two-factor authentication;
-#   - the PGXN zip to PGXN, under the maintainer's account.
+#   - the PGXN zip to PGXN, under the maintainer's account;
+#   - the branch `release`, moved to the release's tagged commit, so it holds what was last published.
 #
 # Dispatch only, as Reylo's release.yml: a workflow_dispatch needs a GitHub session or token with write access, which a stolen git push credential does not carry, so landing a commit or pushing a tag publishes nothing. A release is
 #   gh workflow run release.yml -R reylosql/kyber --ref main -f publish=true -f notes="$(cat notes.md)"
@@ -173,6 +174,23 @@ jobs:
           fi
           gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "v$VERSION" \
             --notes-file "$RUNNER_TEMP/notes.md" "$RUNNER_TEMP"/assets/*
+
+      # `release` is where a release is cut. It follows the tag, not this run's commit, since a run again for a version already released only rewrites its notes, from a main that may hold more.
+      - name: The branch release, at v${{ env.VERSION }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "$PUBLISH" = dry-run ]; then
+            echo "A release would move the branch \`release\` to v$VERSION's commit, $GITHUB_SHA." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/v$VERSION" --jq .sha)
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/release" > /dev/null 2>&1; then
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/git/refs/heads/release" -f sha="$sha" -F force=true > /dev/null
+          else
+            gh api -X POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref=refs/heads/release -f sha="$sha" > /dev/null
+          fi
+          echo "The branch \`release\` is at v$VERSION, $sha." >> "$GITHUB_STEP_SUMMARY"
 
       - name: kyber on PGXN
         env:
