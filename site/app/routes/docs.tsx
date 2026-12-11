@@ -10,7 +10,7 @@ import { docsPages } from '@/lib/docs-pages';
 
 // Keep the right table of contents inside one 900px viewport: every top-level section shows, plus
 // the key subheadings under Setup and Live queries; the rest stay on the page with their anchors.
-const FOLD = ['#identities-and-rls', '#read-replicas', '#fan-out', '#driver', '#how-it-works', '#production', '#alternatives', '#faq'];
+const FOLD = ['#identities-and-rls', '#read-replicas', '#fan-out', '#ephemeral-state', '#driver', '#how-it-works', '#production', '#alternatives', '#faq'];
 
 export async function loader() {
   return pageLoader({ params: { slug: '' } });

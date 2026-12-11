@@ -152,10 +152,11 @@ await sql.watch`select id from sessions where expires_at > now()`;
 // LiveError: The query calls now(), whose value changes with no write,
 // so no commit can say when its result changes
 
-// ❌ Refused: unlogged tables write no WAL
+// ❌ Refused: unlogged tables write no WAL until tracked
 await sql.watch`select * from scratch_cache`;
 // LiveError: The query reads public.scratch_cache, an unlogged table,
-// whose changes logical decoding does not report
+// whose changes logical decoding does not report:
+// select kyber.track('public.scratch_cache') tracks it
 ```
 
 Kyber walks both the planned query and PL/pgSQL simple expressions to catch and refuse non-deterministic inputs:
@@ -163,7 +164,7 @@ Kyber walks both the planned query and PL/pgSQL simple expressions to catch and 
 | Category | Examples | Why refused |
 | --- | --- | --- |
 | Clocks & randomness | `now()`, `CURRENT_TIMESTAMP`, date literals like `'now'` or `'today'`, `random()`, `gen_random_uuid()`, `uuidv7()` | Results change with time or every call without a commit |
-| Unlogged / non-WAL relations | Unlogged tables, temporary tables, materialized views, foreign tables, sequences, system catalogs | Logical decoding does not emit row changes for them |
+| Unlogged / non-WAL relations | Untracked unlogged tables (enable with `kyber.track()`), temporary tables, materialized views, foreign tables, sequences, system catalogs | Logical decoding does not emit row changes for them |
 | Side effects & unobserved reads | Writes, `nextval()`, `dblink`, `pg_stat_*`, volatile C functions (`lo_get()`, `pg_relation_size()`), `TABLESAMPLE` | Either mutates state or reads data outside the executor |
 
 That strictness also affects how Row-Level Security policies handle expiring credentials:
@@ -194,7 +195,7 @@ Summary of key measurements on a single worker:
 <Details summary="Measurement setup and tuning notes" id="benchmark-setup">
 
 - Measured on an Apple M1 Max against local Postgres instances (`kybersql/bench/bytes.ts`, `scale.ts`, and `docs/design.md` benchmarks).
-- **High-write batching:** Setting `kyber.pass_gap_ms = 5` (off by default) coalesces writes arriving faster than 2 per gap, cutting worker CPU by 30–45% at 1,000–5,000 writes/sec while adding ~4 ms to median latency; quiet servers wait nothing.
+- **High-write batching:** By default, `kyber.pass_gap_ms = -1` (auto) waits up to 5 ms between passes once worker passes take a fifth of a core or more and batch multiple commits, cutting worker CPU by ~50% at high write rates and dropping back to 0 ms below 8% CPU or on single-commit workloads (`0` disables waiting).
 - **Logical WAL overhead:** At `wal_level = logical`, Postgres logs the full new row on `UPDATE` instead of only changed bytes (for example, ~5.8× more WAL bytes on an `int` update next to a 1 KB text column).
 
 </Details>

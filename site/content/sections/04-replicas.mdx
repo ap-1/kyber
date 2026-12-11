@@ -32,7 +32,7 @@ Routing and primary fallback follow the rules below.
 <Details summary="Routing rules and fallback conditions">
 
 - **Routing.** Outside transactions, statements beginning with `SELECT`, `WITH`, `VALUES`, or `TABLE` route round-robin to replicas unless they reference `pg_*` functions/views, lock rows (`FOR UPDATE`), touch sequences, call `set_config`/`setseed`/dblink, use `SELECT INTO`, or read standby-dependent settings (`in_hot_standby`, `transaction_read_only`, `default_transaction_read_only`).
-- **Fallbacks.** A read retries on the primary if the replica misses the 50 ms replay window, has all `max` connections busy for 1 s, rejects a write as read-only, hits a recovery conflict, or drops the connection. Replicas on a different timeline, out of recovery, unreachable, or missing permissions are skipped for 5 s; a standby whose system identifier does not match the primary is never used.
+- **Fallbacks.** A read retries on the primary if the replica misses the 50 ms replay window (including commits with `synchronous_commit = off` or tables with a [loss window](#loss-windows) not yet flushed), has all `max` connections busy for 1 s, rejects a write as read-only, hits a recovery conflict, or drops the connection. Replicas on a different timeline, out of recovery, unreachable, or missing permissions are skipped for 5 s; a standby whose system identifier does not match the primary is never used.
 
 </Details>
 

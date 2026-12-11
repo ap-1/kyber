@@ -1,0 +1,104 @@
+---
+title: "Ephemeral state"
+---
+
+## Ephemeral state
+
+For high-frequency or short-lived state like cursors, presence, and sessions, Kyber adds four primitives inside Postgres:
+
+| Primitive | SQL entry point | Requires preload |
+| --- | --- | --- |
+| [Loss windows](#loss-windows) | `kyber.loss_window(table, interval)` | Yes |
+| [Coalesced writes](#coalesced-writes) | `kyber.loss_window(table, interval, coalesced => true)` | Yes |
+| [Expiry and connections](#expiry-and-connections) | `kyber.expiry(table, column)`, `kyber.connections` | Yes |
+| [Tracked unlogged tables](#tracked-unlogged-tables) | `kyber.track(table)` | Optional (per-row matching with preload) |
+
+### Loss windows
+
+Set a loss window on a logged table to commit asynchronously while bounding how much acknowledged data a crash can drop:
+
+```sql
+SELECT kyber.loss_window('positions', '50 ms'); -- 1 ms to 1 minute
+SELECT kyber.loss_window('positions');          -- 00:00:00.05, or 0 for none
+SELECT kyber.loss_window('positions', null);    -- ends the window
+```
+
+Transactions that touch only windowed tables commit without waiting for disk, while a background flusher flushes WAL by the shortest deadline:
+
+- **Mixed transactions:** Touching any normal table, altering a catalog, or setting `synchronous_commit` waits for a normal flush.
+- **Live queries and failover:** Live queries decode only flushed WAL, so delivered states survive crashes; synchronous standbys are not waited for either, so failover can lose up to one window.
+- **Explicit async commits:** Preloaded, commits with `synchronous_commit = off` on non-windowed tables flush on the worker's next pass rather than waiting for `wal_writer_delay`.
+
+### Coalesced writes
+
+Pass `coalesced => true` to hold writes in shared memory for up to the loss window and flush only the newest row per primary key in a single commit:
+
+```sql
+SELECT kyber.loss_window('cursors', '50 ms', coalesced => true);
+
+INSERT INTO cursors (id, x, y) VALUES (7, 10, 20);
+INSERT INTO cursors (id, x, y) VALUES (7, 11, 20)
+  ON CONFLICT (id) DO UPDATE SET x = excluded.x, y = excluded.y;
+DELETE FROM cursors WHERE id = 7;
+```
+
+Writing the same key a hundred times in one window produces one row version and one live-query update. Held writes share `kyber.coalesce_memory` across the server (`64MB` by default, up to 8,192 transactions) and flush cleanly on shutdown, though a crash drops uncommitted held writes.
+
+<Details summary="Coalesced table rules and transaction limits">
+
+- **Table requirements:** Requires a non-deferrable primary key, no inheritance, no rules, and preloaded `kyber`.
+- **Supported statements:** Accepts `INSERT` (including `ON CONFLICT` on the primary key updating all other columns from `EXCLUDED`) and `DELETE` matching every primary-key column by equality. Plain `UPDATE`, `MERGE`, `RETURNING`, and broader `DELETE` statements are refused with the rewrite to use.
+- **Deferred landing:** The database sweeper lands each held write as its original role and session settings (`search_path`, `kyber.connection`, and custom GUCs), so RLS policies, constraints, and triggers still run. Writes refused at landing are dropped, logged once per minute per table, and counted under `coalesced.dropped` in `kyber.server()`.
+- **Immediate writes:** Statements using `COPY`, `TRUNCATE`, or foreign-key cascades write immediately as on any table.
+
+</Details>
+
+### Expiry and connections
+
+Register an indexed `timestamptz` column so Kyber deletes expired rows automatically every `kyber.sweep_interval` (`100ms` by default) and emits normal delete events to live queries:
+
+```sql
+CREATE INDEX ON sessions (expires_at);
+SELECT kyber.expiry('sessions', 'expires_at');
+SELECT kyber.expiry('sessions', null); -- stops automatic expiry
+```
+
+To tie ephemeral rows like cursors or presence directly to an app connection, reference `kyber.connections` with `ON DELETE CASCADE`:
+
+```sql
+CREATE TABLE cursors (
+  connection_id uuid NOT NULL DEFAULT kyber.connection_id()
+    REFERENCES kyber.connections ON DELETE CASCADE,
+  x int,
+  y int
+);
+```
+
+Open connections from `kybersql` with `sql.openConnection()` so rows disappear automatically when a socket closes or a server process dies:
+
+```ts
+const conn = await sql.openConnection();
+await sql.as({ settings: conn.settings })`
+  insert into cursors (x, y) values (${x}, ${y})
+`; // connection_id defaults to conn.id
+
+socket.on("close", () => conn.close()); // cascades to its cursors
+```
+
+Each client opens one proxy row via `kyber.open_proxy()`, renews it every third of `proxyLapse` (30 s by default) with `kyber.renew_proxy()`, and closes it on `sql.end()`. Other drivers can call `kyber.open_proxy()`, `kyber.renew_proxy()`, `kyber.open_connection()`, `kyber.close_connection()`, and `kyber.close_proxy()` directly in SQL, and bind a session with `SET kyber.connection = '<token>'` for `kyber.connection_id()`.
+
+### Tracked unlogged tables
+
+Unlogged tables skip row WAL and commit without waiting for disk, so live queries refuse them until you install Kyber's capture triggers with `kyber.track()`:
+
+```sql
+CREATE UNLOGGED TABLE presence (
+  user_id int PRIMARY KEY,
+  room int NOT NULL
+);
+SELECT kyber.track('presence');
+```
+
+When Kyber is preloaded, committed rows wait in shared memory (bounded by `kyber.tracked_memory`, `64MB` by default) and match each live query's read set row by row just like a logged table. Without the preload, or when shared memory is full, a write falls back to rerunning every live query on that table.
+
+Postgres clears unlogged tables on crash recovery and does not allow reading them on standbys, so live queries over tracked unlogged tables run on the primary only.
