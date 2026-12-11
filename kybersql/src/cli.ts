@@ -6,7 +6,7 @@
 // kyber.json, each string that is `$NAME` read from the environment:
 //
 //   { "database": "$DATABASE_URL", "schema": "api", "port": 3000,
-//     "auth": { "secret": "$JWT_SECRET" }, "uploads": { "dir": "./uploads" }, "cors": "*" }
+//     "auth": { "app": { "jwt": { "secret": "$JWT_SECRET" } } }, "uploads": { "dir": "./uploads" }, "cors": "*" }
 import { readFileSync } from "node:fs";
 import { declarations, readCatalog } from "./catalog.ts";
 import { postgres, type Sql } from "./compat.ts";

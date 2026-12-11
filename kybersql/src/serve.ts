@@ -3,7 +3,7 @@
 // that only reads (STABLE or IMMUTABLE) can also be called live: its result now, then the changes to
 // it after every commit that changes it, over one streamed response.
 //
-//   const api = await serve({ url, schema: "api", auth: { secret }, uploads: { dir: "./uploads" } });
+//   const api = await serve({ url, schema: "api", auth: { app: { jwt: { secret } } }, uploads: { dir: "./uploads" } });
 //   await api.listen(3000);
 //
 //   POST /rpc/list_todos  {"org": 1}                              → 200 [{ "id": 1, … }]
@@ -11,9 +11,11 @@
 //   POST /upload          <the file's bytes>                      → 201 { "key": "<sub>/<uuid>", … }
 //   GET  /api.d.ts                                                → the functions' types, for connect<Api>()
 //
-// Authorization is the function's own. The claims are the setting `request.jwt.claims`, as PostgREST
-// and Supabase pass them, and a function refuses with `raise exception … using errcode = 'PT403'`,
-// which the server answers with 403: PostgREST's convention, with its mapping of SQLSTATEs beside it.
+// Who the caller is comes from the authenticators in `auth` (auth.ts): a JWT, a session in a table or a
+// token an introspection service vouches for. Authorization is the function's own. The claims are the
+// setting `request.jwt.claims`, as PostgREST and Supabase pass them, and a function refuses with
+// `raise exception … using errcode = 'PT403'`, which the server answers with 403: PostgREST's
+// convention, with its mapping of SQLSTATEs beside it.
 import { randomUUID } from "node:crypto";
 import { createReadStream, createWriteStream } from "node:fs";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
@@ -22,30 +24,21 @@ import { join } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { type Catalog, declarations, type Fn, type PgType, readCatalog } from "./catalog.ts";
 import { exact, postgres, type Sql } from "./compat.ts";
-import { type Claims, type JwtOptions, TokenError, verifier } from "./jwt.ts";
+import { type Authenticator, authenticators, type Caller, Invalid, type SessionEvent, Unavailable } from "./auth.ts";
 
 export interface ServeOptions {
   /** The database's URL. Its role must be granted the roles requests run as. */
   url: string;
   /** The schema whose functions are the API: `api` by default. */
   schema?: string;
-  auth?: AuthOptions;
+  /** Who a request is: authenticators by a name of your choosing, tried in order (auth.ts). */
+  auth?: Record<string, Authenticator>;
+  /** The role a request with no credential runs as: `anon` by default. `null` answers it with 401. */
+  anon?: string | null;
   /** Where `POST /upload` keeps files; without it, there is no upload endpoint. */
   uploads?: { dir: string; maxBytes?: number };
-  /** The origins a browser may call from, or `*`. */
+  /** The origins a browser may call from, or `*`. A listed origin may send cookies; `*` may not. */
   cors?: "*" | string[];
-}
-
-export interface AuthOptions extends JwtOptions {
-  /** The role a request with a valid token runs as, unless its `role` claim names another: `authenticated` by default. */
-  role?: string;
-  /** The role a request with no token runs as: `anon` by default. `null` answers it with 401. */
-  anon?: string | null;
-  /**
-   * The claims the database sees. All but `exp`, `iat` and `nbf` by default, so that two tokens of
-   * one user, and the same call from two of their tabs, are one identity, with one live query.
-   */
-  claims?: string[];
 }
 
 export interface FunctionServer {
@@ -60,41 +53,41 @@ export interface FunctionServer {
   close(): Promise<void>;
 }
 
-/** Who a request runs as. */
-interface Caller {
-  role: string;
-  settings: Record<string, string>;
-  sub: string | null;
-  /** When its token expires, in seconds since the epoch. */
-  exp: number | null;
-}
-
 class HttpError extends Error {
   readonly status: number;
   readonly code: string;
-  constructor(status: number, code: string, message: string) {
+  readonly headers: Record<string, string>;
+  constructor(status: number, code: string, message: string, headers: Record<string, string> = {}) {
     super(message);
     this.status = status;
     this.code = code;
+    this.headers = headers;
   }
 }
 
-const SKIPPED_CLAIMS = new Set(["exp", "iat", "nbf"]);
 const MAX_BODY = 1 << 20;
 const HEARTBEAT_MS = 15_000;
+const MAX_TIMER = 2 ** 31 - 1;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 export async function serve(options: ServeOptions): Promise<FunctionServer> {
   const schema = options.schema ?? "api";
-  const auth = options.auth ?? {};
-  const anon = auth.anon === undefined ? "anon" : auth.anon;
-  const verify = auth.secret || auth.jwks ? verifier(auth) : null;
   // Values as the server writes them in JSON: dates in ISO 8601 to the microsecond, and int8, numeric and bytea as their text.
   const sql = postgres(options.url, {
     types: { ...exact, int8: { ...exact.int8, parse: (x: string) => x }, bytea: { ...exact.bytea, parse: (x: string) => x } },
     onnotice: () => {},
   }) as unknown as Sql;
-  let catalog = await readCatalog(sql, schema);
+  let auth: ReturnType<typeof authenticators> | undefined;
+  let catalog: Catalog;
+  try {
+    auth = authenticators(options.auth, options.anon === undefined ? "anon" : options.anon, sql);
+    catalog = await readCatalog(sql, schema);
+  } catch (e) {
+    await auth?.close();
+    await sql.end();
+    throw e;
+  }
+  const authenticated = auth;
   let types = declarations(catalog);
   const reload = async () => {
     catalog = await readCatalog(sql, schema);
@@ -107,31 +100,38 @@ export async function serve(options: ServeOptions): Promise<FunctionServer> {
   const callers = new WeakMap<http.IncomingMessage, Caller>();
 
   async function identify(req: http.IncomingMessage): Promise<Caller> {
-    const header = req.headers.authorization;
-    if (!header) {
-      if (anon === null) throw new HttpError(401, "KY401", "A token is required");
-      return { role: anon, settings: { "request.jwt.claims": "{}" }, sub: null, exp: null };
-    }
-    const token = /^Bearer (.+)$/i.exec(header)?.[1];
-    if (!token) throw new HttpError(401, "KY401", "Authorization takes a bearer token");
-    if (!verify) throw new HttpError(401, "KY401", "The server takes no tokens: it has no secret or JWKS");
-    let claims: Claims;
+    let caller: Caller;
     try {
-      claims = await verify(token);
+      caller = await authenticated.identify(req);
     } catch (e) {
-      if (e instanceof TokenError) throw new HttpError(401, "KY401", e.message);
+      if (e instanceof Invalid) throw new HttpError(401, "KY401", e.message, { "www-authenticate": authenticated.challenge });
+      if (e instanceof Unavailable) {
+        process.emitWarning(`kyber serve: ${e.message}`);
+        throw new HttpError(503, "KY503", "The credential could not be checked");
+      }
       throw e;
     }
-    const kept = Object.keys(claims)
-      .filter((k) => (auth.claims ? auth.claims.includes(k) : !SKIPPED_CLAIMS.has(k)))
-      .sort();
-    return {
-      role: typeof claims.role === "string" ? claims.role : (auth.role ?? "authenticated"),
-      settings: { "request.jwt.claims": JSON.stringify(Object.fromEntries(kept.map((k) => [k, claims[k]]))) },
-      sub: typeof claims.sub === "string" ? claims.sub : null,
-      exp: typeof claims.exp === "number" ? claims.exp : null,
-    };
+    // A browser sends a cookie on a request any site makes, so one that writes in its name must come from this site.
+    if (caller.cookie && req.method === "POST") sameSite(req);
+    return caller;
   }
+
+  function sameSite(req: http.IncomingMessage) {
+    const origin = req.headers.origin;
+    const site = req.headers["sec-fetch-site"];
+    let ok: boolean;
+    if (origin) {
+      let host: string | null = null;
+      try {
+        host = new URL(origin).host;
+      } catch {}
+      ok = host === req.headers.host || (Array.isArray(options.cors) && options.cors.includes(origin));
+    } else ok = site === "same-origin" || site === "none";
+    if (!ok) throw new HttpError(403, "KY403", `Refused as cross-site: the request carries a cookie and came from ${origin ?? (site ? `a ${site} page` : "no page a browser names")}`);
+  }
+
+  const requestHeaders = [...new Set(["authorization", "content-type", "accept", "x-filename", ...authenticated.headers])].join(", ");
+  const settings = (caller: Caller) => ({ "request.jwt.claims": JSON.stringify(Object.fromEntries(Object.keys(caller.claims).sort().map((k) => [k, caller.claims[k]]))) });
 
   async function handle(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
     const url = new URL(req.url ?? "/", "http://localhost");
@@ -145,7 +145,7 @@ export async function serve(options: ServeOptions): Promise<FunctionServer> {
       const caller = await identify(req);
       callers.set(req, caller);
       const { text, values } = statement(catalog, fn, await json(req));
-      const as = sql.as({ role: caller.role, settings: caller.settings });
+      const as = sql.as({ role: caller.role, settings: settings(caller) });
       if ((req.headers.accept ?? "").includes("text/event-stream")) return live(fn, as, text, values, caller, req, res);
       const rows = await as.unsafe(text, values);
       return send(res, 200, shape(fn, rows));
@@ -166,11 +166,13 @@ export async function serve(options: ServeOptions): Promise<FunctionServer> {
     const event = (name: string, data: unknown) => res.write(`event: ${name}\ndata: ${JSON.stringify(data)}\n\n`);
     event("value", shape(fn, handle.data as unknown[]));
     let ended = false;
+    let unfollow: (() => void) | undefined;
     const end = (error?: unknown) => {
       if (ended) return;
       ended = true;
       clearInterval(heartbeat);
       clearTimeout(expiry);
+      unfollow?.();
       streams.delete(end);
       if (error !== undefined) {
         const f = failure(error, caller);
@@ -181,8 +183,23 @@ export async function serve(options: ServeOptions): Promise<FunctionServer> {
     };
     streams.add(end);
     const heartbeat = setInterval(() => res.write(": ping\n\n"), HEARTBEAT_MS);
-    // A stream ends when its token does, so a revoked session stops reading within a token's life.
-    const expiry = caller.exp === null ? undefined : setTimeout(() => end(new HttpError(401, "KY401", "The token has expired")), Math.max(0, caller.exp * 1000 - Date.now()));
+    // A stream ends when its credential does: a token at its exp, a session at its exp or at the commit that deletes it.
+    let expiry: NodeJS.Timeout | undefined;
+    const expire = (exp: number | null) => {
+      clearTimeout(expiry);
+      if (exp === null) return;
+      // A timer waits at most 2^31 - 1 ms, and Node fires a longer one at once: a 30-day session waits in steps.
+      const wait = exp * 1000 - Date.now();
+      expiry = setTimeout(() => (wait > MAX_TIMER ? expire(exp) : end(new HttpError(401, "KY401", "The credential has expired"))), Math.min(MAX_TIMER, Math.max(0, wait)));
+    };
+    expire(caller.exp);
+    const identity = JSON.stringify(settings(caller));
+    unfollow = caller.follow?.((e: SessionEvent) => {
+      if (e.kind === "ended") end(new HttpError(401, "KY401", "The session has ended"));
+      else if (e.kind === "lost") end(new HttpError(503, "KY503", "The session can no longer be followed"));
+      else if (JSON.stringify(settings({ ...caller, claims: e.claims })) !== identity) end(new HttpError(401, "KY401", "The session has changed"));
+      else expire(e.exp);
+    });
     // The response's close, which is the client leaving: the request's fired once its body was read.
     res.on("close", () => end());
     const list = fn.kind === "rows" || fn.kind === "values";
@@ -211,7 +228,9 @@ export async function serve(options: ServeOptions): Promise<FunctionServer> {
     if (!options.cors || !origin) return;
     if (options.cors !== "*" && !options.cors.includes(origin)) return;
     res.setHeader("access-control-allow-origin", options.cors === "*" ? "*" : origin);
-    res.setHeader("access-control-allow-headers", "authorization, content-type, accept, x-filename");
+    // A listed origin may send cookies, and read what they answered.
+    if (options.cors !== "*") res.setHeader("access-control-allow-credentials", "true");
+    res.setHeader("access-control-allow-headers", requestHeaders);
     res.setHeader("access-control-allow-methods", "GET, POST, OPTIONS");
     res.setHeader("access-control-max-age", "600");
     if (options.cors !== "*") res.setHeader("vary", "origin");
@@ -222,7 +241,7 @@ export async function serve(options: ServeOptions): Promise<FunctionServer> {
       const { status, body } = failure(e, callers.get(req) ?? null);
       if (status >= 500 && !(e instanceof HttpError)) process.emitWarning(`kyber serve: ${req.method} ${req.url}: ${e?.stack ?? e}`);
       if (res.headersSent) return void res.end();
-      send(res, status, body);
+      send(res, status, body, e instanceof HttpError ? e.headers : {});
     });
   });
 
@@ -244,6 +263,7 @@ export async function serve(options: ServeOptions): Promise<FunctionServer> {
     close: async () => {
       for (const end of [...streams]) end();
       await new Promise<void>((resolve) => server.close(() => resolve()));
+      await authenticated.close();
       await listening.unlisten();
       await sql.end();
     },
@@ -324,7 +344,7 @@ function failure(e: unknown, caller: Caller | null): { status: number; body: { c
   const err = e as { code?: string; message?: string; detail?: string; hint?: string; cause?: { code?: string; detail?: string; hint?: string } };
   const code = err?.code && /^[0-9A-Z]{5}$/.test(err.code) ? err.code : err?.cause?.code && /^[0-9A-Z]{5}$/.test(err.cause.code) ? err.cause.code : "";
   const body = { code: code || "KY500", message: err?.message ?? String(e), ...(err?.detail ? { detail: err.detail } : {}), ...(err?.hint ? { hint: err.hint } : {}) };
-  return { status: statusOf(code, caller ? caller.sub !== null : false), body };
+  return { status: statusOf(code, caller?.signedIn ?? false), body };
 }
 
 function statusOf(code: string, signedIn: boolean): number {
@@ -338,8 +358,8 @@ function statusOf(code: string, signedIn: boolean): number {
   return 500;
 }
 
-function send(res: http.ServerResponse, status: number, body: unknown) {
-  res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
+function send(res: http.ServerResponse, status: number, body: unknown, headers: Record<string, string> = {}) {
+  res.writeHead(status, { ...headers, "content-type": "application/json" }).end(JSON.stringify(body));
 }
 
 async function json(req: http.IncomingMessage): Promise<Record<string, unknown>> {
@@ -370,12 +390,13 @@ async function json(req: http.IncomingMessage): Promise<Record<string, unknown>>
  * is the uploader.
  */
 async function upload(req: http.IncomingMessage, res: http.ServerResponse, o: { dir: string; maxBytes?: number }, caller: Caller) {
-  if (caller.sub === null) throw new HttpError(401, "KY401", "An upload needs a token with a sub");
+  const sub = caller.claims.sub;
+  if (typeof sub !== "string" || !sub) throw new HttpError(401, "KY401", "An upload needs a credential whose claims have a sub");
   const max = o.maxBytes ?? 10 << 20;
   if (Number(req.headers["content-length"] ?? 0) > max) throw new HttpError(413, "KY413", `An upload is at most ${max} bytes`);
   const id = randomUUID();
   // Encoded with its dots too, so that no sub names a directory above the uploads'.
-  const owner = encodeURIComponent(caller.sub).replace(/\./g, "%2E");
+  const owner = encodeURIComponent(sub).replace(/\./g, "%2E");
   const dir = join(o.dir, owner);
   await mkdir(dir, { recursive: true });
   const path = join(dir, id);

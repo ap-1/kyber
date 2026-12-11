@@ -43,6 +43,8 @@ export interface ConnectOptions {
   /** The bearer token, asked for before every request and every reconnect, so a refreshed one is used. */
   token?: () => string | null | undefined | Promise<string | null | undefined>;
   headers?: Record<string, string>;
+  /** `include` sends the browser's cookies to a server on another origin, for a session in a cookie; it is `same-origin` by default. */
+  credentials?: "include" | "same-origin" | "omit";
   fetch?: typeof fetch;
 }
 
@@ -83,6 +85,7 @@ type RowEvent = { kind: "added" | "changed" | "removed"; row: unknown; oldIndex?
 export function connect<A>(url: string, options: ConnectOptions = {}): Client<A> {
   const base = url.replace(/\/+$/, "");
   const fetcher = options.fetch ?? globalThis.fetch.bind(globalThis);
+  const credentials = options.credentials ? { credentials: options.credentials } : {};
 
   async function headers(extra: Record<string, string>): Promise<Record<string, string>> {
     const token = await options.token?.();
@@ -90,7 +93,7 @@ export function connect<A>(url: string, options: ConnectOptions = {}): Client<A>
   }
 
   async function call(name: string, args: object | undefined): Promise<unknown> {
-    const res = await fetcher(`${base}/rpc/${encodeURIComponent(name)}`, { method: "POST", headers: await headers({ "content-type": "application/json" }), body: JSON.stringify(args ?? {}) });
+    const res = await fetcher(`${base}/rpc/${encodeURIComponent(name)}`, { method: "POST", headers: await headers({ "content-type": "application/json" }), body: JSON.stringify(args ?? {}), ...credentials });
     if (!res.ok) throw await failure(res);
     return res.json();
   }
@@ -132,6 +135,7 @@ export function connect<A>(url: string, options: ConnectOptions = {}): Client<A>
             headers: await headers({ "content-type": "application/json", accept: "text/event-stream" }),
             body: JSON.stringify(args ?? {}),
             signal: controller.signal,
+            ...credentials,
           });
           if (!res.ok) throw await failure(res);
           for await (const { event, payload } of events(res.body!)) {
@@ -176,6 +180,7 @@ export function connect<A>(url: string, options: ConnectOptions = {}): Client<A>
       method: "POST",
       headers: await headers({ "content-type": file.type || "application/octet-stream", ...(filename ? { "x-filename": filename } : {}) }),
       body: file,
+      ...credentials,
     });
     if (!res.ok) throw await failure(res);
     return res.json() as Promise<Upload>;

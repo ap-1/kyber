@@ -7,7 +7,7 @@ import type { Api } from "./api.ts";
 // A token as an identity provider would sign it, with the server's secret.
 function token(sub: string): string {
   const part = (o: object) => Buffer.from(JSON.stringify(o)).toString("base64url");
-  const body = `${part({ alg: "HS256", typ: "JWT" })}.${part({ sub, role: "authenticated", exp: Math.floor(Date.now() / 1000) + 3600 })}`;
+  const body = `${part({ alg: "HS256", typ: "JWT" })}.${part({ sub, exp: Math.floor(Date.now() / 1000) + 3600 })}`;
   return `${body}.${createHmac("sha256", process.env.JWT_SECRET!).update(body).digest("base64url")}`;
 }
 

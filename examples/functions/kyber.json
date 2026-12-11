@@ -2,7 +2,7 @@
   "database": "$DATABASE_URL",
   "schema": "api",
   "port": 3000,
-  "auth": { "secret": "$JWT_SECRET" },
+  "auth": { "app": { "jwt": { "secret": "$JWT_SECRET" } } },
   "uploads": { "dir": "./uploads" },
   "cors": "*"
 }

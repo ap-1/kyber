@@ -33,7 +33,7 @@ function sign(claims: Record<string, unknown>, secret = SECRET, alg = "HS256"): 
   const body = `${part({ alg, typ: "JWT" })}.${part(claims)}`;
   return `${body}.${createHmac("sha256", secret).update(body).digest("base64url")}`;
 }
-const tokenOf = (sub: string, seconds = 3600) => sign({ sub, role: "kyber_serve_user", exp: Math.floor(Date.now() / 1000) + seconds });
+const tokenOf = (sub: string, seconds = 3600) => sign({ sub, exp: Math.floor(Date.now() / 1000) + seconds });
 
 /** Waits for a condition a live call reaches by itself. */
 async function until(what: string, ok: () => boolean, ms = 10_000): Promise<void> {
@@ -117,7 +117,7 @@ describe("the function server", { skip, concurrency: false }, () => {
       grant execute on function api.whoami() to kyber_serve_anon;
     `);
     uploads = mkdtempSync(join(tmpdir(), "kyber-serve-"));
-    server = await serve({ url: dbUrl, schema: "api", auth: { secret: SECRET, role: "kyber_serve_user", anon: "kyber_serve_anon" }, uploads: { dir: uploads, maxBytes: 1024 } });
+    server = await serve({ url: dbUrl, schema: "api", auth: { app: { jwt: { secret: SECRET, role: "kyber_serve_user" } } }, anon: "kyber_serve_anon", uploads: { dir: uploads, maxBytes: 1024 } });
     base = await server.listen(0);
   });
 
@@ -171,8 +171,9 @@ describe("the function server", { skip, concurrency: false }, () => {
     assert.match(overloaded.message, /overloaded/);
   });
 
-  test("a token that does not verify is 401, and so is one that has expired", async () => {
-    for (const token of [sign({ sub: "ada" }, "another secret"), sign({ sub: "ada", exp: 1 }), `${Buffer.from('{"alg":"none"}').toString("base64url")}.${Buffer.from('{"sub":"ada"}').toString("base64url")}.`]) {
+  test("a token that does not verify is 401, and so is one that has expired or has no exp", async () => {
+    const exp = Math.floor(Date.now() / 1000) + 60;
+    for (const token of [sign({ sub: "ada", exp }, "another secret, just as long as the first"), sign({ sub: "ada", exp: 1 }), sign({ sub: "ada" }), `${Buffer.from('{"alg":"none"}').toString("base64url")}.${Buffer.from(JSON.stringify({ sub: "ada", exp })).toString("base64url")}.`]) {
       const res = await post("whoami", {}, token);
       assert.equal(res.status, 401, token);
       assert.equal(((await res.json()) as { code: string }).code, "KY401");
