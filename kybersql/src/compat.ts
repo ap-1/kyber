@@ -157,6 +157,22 @@ interface Live<TTypes extends Record<string, unknown>> extends StandardCall {
   <T extends readonly (object | undefined)[] = pg.Row[]>(template: TemplateStringsArray, ...parameters: readonly pg.ParameterOrFragment<TTypes[keyof TTypes]>[]): PendingQuery<T>;
   unsafe<T extends any[] = (pg.Row & Iterable<pg.Row>)[]>(query: string, parameters?: pg.ParameterOrJSON<TTypes[keyof TTypes]>[], options?: pg.UnsafeQueryOptions): PendingQuery<T>;
   unsafe<T extends any[] = (pg.Row & Iterable<pg.Row>)[]>(query: string, options: pg.UnsafeQueryOptions): PendingQuery<T>;
+  /** A tagged template query, live: `sql.watch\`…\`` is `` sql`…`.watch() ``. */
+  watch<T extends readonly (object | undefined)[] = pg.Row[]>(
+    template: TemplateStringsArray,
+    ...parameters: readonly pg.ParameterOrFragment<TTypes[keyof TTypes]>[]
+  ): Promise<LiveQuery<T>>;
+  /** A plain SQL string, live: `sql.watch("select … where owner = $1", [owner], options)`. */
+  watch<T extends readonly (object | undefined)[] = pg.Row[]>(
+    query: string,
+    parameters?: readonly pg.ParameterOrJSON<TTypes[keyof TTypes]>[],
+    options?: WatchOptions<T>,
+  ): Promise<LiveQuery<T>>;
+  /** A plain SQL string with no parameters, live: `sql.watch("select …", options)`. */
+  watch<T extends readonly (object | undefined)[] = pg.Row[]>(
+    query: string,
+    options: WatchOptions<T>,
+  ): Promise<LiveQuery<T>>;
   /** A query, live: `sql.watch(sql\`…\`, options)` is `` sql`…`.watch(options) ``. */
   watch<T extends readonly pg.MaybeRow[]>(query: PendingQuery<T>, options?: WatchOptions<T>): Promise<LiveQuery<T>>;
   /** A Standard Query, live: one whose output is a list only where its query orders it totally. */
@@ -517,14 +533,7 @@ function client(p: Parts, end: (o?: { timeout?: number }) => Promise<void>, iden
     if (route) q.handler = route;
     return q;
   };
-  const live = (q: unknown, a?: unknown, b?: unknown) => {
-    if (isQuery(q)) return (q.watch as WatchFn).call(q, a as object | undefined);
-    try {
-      return p.manager.subscribe(standardStatement(q, a), as ? { ...((b ?? {}) as object), as: { ...identity } } : ((b ?? {}) as WatchOptions<unknown>));
-    } catch (e) {
-      return Promise.reject(e);
-    }
-  };
+  const live = (q: unknown, ...rest: unknown[]) => dispatchWatch(p, inner, watch, as ? identity : undefined, q, rest);
   const sql = callable(
     function sql(strings: unknown, ...args: unknown[]) {
       const r = inner(strings, ...args);
@@ -544,7 +553,7 @@ function client(p: Parts, end: (o?: { timeout?: number }) => Promise<void>, iden
         : inner.batch,
       notify: as ? async (channel: string, payload: unknown) => await sql`select pg_notify(${channel}, ${`${payload}`})` : inner.notify,
       begin: as ? (mode: unknown, fn?: unknown) => beginAs(p, as, mode, fn) : (mode: unknown, fn?: unknown) => (fn === undefined ? inner.begin(inTransaction(p, mode as Fn)) : inner.begin(mode, inTransaction(p, fn as Fn))),
-      reserve: async () => (as ? reservedAs(p, as, watch) : reserved(p, await inner.reserve(), watch)),
+      reserve: async () => (as ? reservedAs(p, as, identity!, watch) : reserved(p, await inner.reserve(), watch)),
       as: (other: Identity) => client(p, end, other),
       query: (q: unknown, input?: unknown, options?: { signal?: AbortSignal }) => standardRun(sql, inner, q, input, options),
       watch: live,
@@ -600,7 +609,7 @@ function transaction(p: Parts, tx: PgSql): PgSql {
  * connections, not this one. Where `ended` is given, a query that runs once it says so is refused,
  * as postgres.js refuses one on a released reserve.
  */
-function reserved(p: Parts, r: PgSql, watch: WatchFn, ended?: () => boolean): PgSql {
+function reserved(p: Parts, r: PgSql, watch: WatchFn, identity?: Identity, ended?: () => boolean): PgSql {
   const gate = <Q extends Query>(q: Q): Q => {
     if (!ended) return q;
     const next = q.handler;
@@ -622,10 +631,30 @@ function reserved(p: Parts, r: PgSql, watch: WatchFn, ended?: () => boolean): Pg
         notify: async (channel: string, payload: unknown) => await sql`select pg_notify(${channel}, ${`${payload}`})`,
       }),
       query: (q: unknown, input?: unknown, options?: { signal?: AbortSignal }) => standardRun(sql, p.pg, q, input, options),
-      watch: (q: Query, options?: object) => (q.watch as WatchFn).call(q, options),
+      watch: (q: unknown, ...rest: unknown[]) => dispatchWatch(p, r, watch, identity, q, rest),
     },
   );
   return sql;
+}
+
+/** Dispatches `sql.watch(...)` across tagged templates, plain SQL strings, PendingQuery, and Standard Queries. */
+function dispatchWatch(p: Parts, inner: PgSql, watch: WatchFn, identity: Identity | undefined, q: unknown, rest: unknown[]): Promise<LiveQuery<unknown>> {
+  if (Array.isArray((q as { raw?: unknown })?.raw)) {
+    return watch.call(located(inner(q, ...rest)), undefined);
+  }
+  if (typeof q === "string") {
+    const [first, second] = rest;
+    const hasParams = Array.isArray(first);
+    const params = hasParams ? (first as unknown[]) : [];
+    const options = (hasParams ? second : first) as object | undefined;
+    return watch.call(inner.unsafe(q, params), options);
+  }
+  if (isQuery(q)) return (q.watch as WatchFn).call(q, rest[0] as object | undefined);
+  try {
+    return p.manager.subscribe(standardStatement(q, rest[0]), identity ? { ...((rest[1] ?? {}) as object), as: { ...identity } } : ((rest[1] ?? {}) as WatchOptions<unknown>));
+  } catch (e) {
+    return Promise.reject(e);
+  }
 }
 
 /**
@@ -633,7 +662,7 @@ function reserved(p: Parts, r: PgSql, watch: WatchFn, ended?: () => boolean): Pg
  * reserved, and the session put back before it goes back to the pool, so that nothing the identity
  * left on it reaches the pool's next statement there.
  */
-async function reservedAs(p: Parts, as: As, watch: WatchFn): Promise<PgSql> {
+async function reservedAs(p: Parts, as: As, identity: Identity, watch: WatchFn): Promise<PgSql> {
   const r: PgSql = await p.pg.reserve();
   const params: string[] = [];
   const sets = as.names.map((name, i) => {
@@ -649,7 +678,7 @@ async function reservedAs(p: Parts, as: As, watch: WatchFn): Promise<PgSql> {
   }
   let released = false;
   // A statement after release() would run as the pool's role, or leave what it sets for the pool's next statement.
-  const sql = reserved(p, r, watch, () => released);
+  const sql = reserved(p, r, watch, identity, () => released);
   sql.release = () => {
     if (released) return;
     released = true;

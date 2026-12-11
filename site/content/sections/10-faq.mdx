@@ -1,0 +1,45 @@
+---
+title: "FAQ"
+---
+
+## FAQ
+
+Full internal design notes, refusal edge cases, and benchmark methodology live in [design.md](https://github.com/reylosql/kyber/blob/main/docs/design.md).
+
+<Accordions>
+<Accordion title="Does Kyber work on RDS, Neon, Supabase, or Cloud SQL?" id="faq-managed">
+
+No. Managed Postgres hosts restrict extensions to an allowlist, and Kyber is a C extension that must be installed on the Postgres host. It runs on self-hosted Postgres 14 to 19 (bare metal, VMs, containers, or Kubernetes).
+
+</Accordion>
+<Accordion title="Why is there no browser client or auth layer?" id="faq-server-only">
+
+Kyber stops at your backend process. Your server holds the Postgres connection and forwards initial results and row events to browsers over whatever transport and auth you already use (WebSockets, SSE, tRPC, etc.). Keeping browsers off the database avoids introducing a second API framework or auth model.
+
+</Accordion>
+<Accordion title="Why not just use LISTEN/NOTIFY?" id="faq-listen-notify">
+
+A `NOTIFY` payload is capped at 8,000 bytes, leaves diffing and invalidation to your application, and acquires a global commit lock in Postgres that serializes every notifying transaction across the cluster. Kyber decodes WAL asynchronously after commit with no commit-path lock and computes diffs inside Postgres.
+
+</Accordion>
+<Accordion title="What happens if the Kyber worker crashes or runs out of memory?" id="faq-crash">
+
+Because the worker is a Postgres background worker, an abnormal termination (such as `SIGKILL` or OOM) causes Postgres to run crash recovery across the server, just like any C extension crash. Setting `kyber.max_worker_memory` caps worker allocations before OOM, and running Kyber on a Postgres 16+ physical standby keeps that risk off your primary entirely. Active `kybersql` watches automatically reconnect and resync.
+
+</Accordion>
+<Accordion title="Do I need wal_level = logical and a restart?" id="faq-wal-level">
+
+On Postgres 14 to 18, yes: logical decoding requires `wal_level = logical` and one server restart. On Postgres 19, Postgres enables logical WAL dynamically on the first live query with no restart. Preloading via `shared_preload_libraries = 'kyber'` is optional on every version.
+
+</Accordion>
+<Accordion title="How does Kyber guarantee the delta path does not drift?" id="faq-delta-safety">
+
+Every statement entering the delta path runs a 64-change probation where Kyber executes both the full query and the key probe, delivers the full run's result, and compares them. Afterward, changed queries are re-verified against full runs every 60 seconds and during idle worker time. Any mismatch repairs the state immediately and disables the delta path for that statement until restart.
+
+</Accordion>
+<Accordion title="Why did DROP DATABASE fail while live queries were running?" id="faq-drop-db">
+
+Without `shared_preload_libraries = 'kyber'`, an active worker holds a temporary logical replication slot that blocks `DROP DATABASE` (even `WITH (FORCE)`). Run `ALTER DATABASE <name> ALLOW_CONNECTIONS false` to stop the worker first, then drop the database — or preload `kyber` so `DROP DATABASE` works immediately.
+
+</Accordion>
+</Accordions>

@@ -1,0 +1,47 @@
+---
+title: "Read replicas"
+---
+
+## Read replicas
+
+Pass `replicas` to route ordinary read queries to streaming standbys without stale reads, or `watchUrl` to offload live query workers onto a physical standby.
+
+```ts
+const sql = postgres(primaryUrl, {
+  replicas: [replica1Url, replica2Url], // read-your-writes across streaming standbys
+  watchUrl: standbyUrl, // run live queries on a PG 16+ physical standby
+});
+
+await sql`update profiles set name = ${name} where id = ${id}`; // primary
+const [profile] = await sql`select * from profiles where id = ${id}`; // replica, never stale
+await sql.begin(async (tx) => {}); // always primary
+```
+
+### Replica reads
+
+Before each replica read, `kybersql` fetches the primary's WAL insert position (coalescing concurrent asks). On Postgres 19, the replica waits up to 50 ms using `WAIT FOR LSN` in the same round trip; on Postgres 14 to 18, it polls its replay position every 1 ms for up to 50 ms, falling back to the primary if it misses the window.
+
+Any physical streaming standby whose role can call Postgres's WAL and control functions works (`pg_current_wal_insert_lsn()`, `pg_walfile_name()`, `pg_control_system()`, `pg_control_checkpoint()`, and before Postgres 19 `pg_last_wal_replay_lsn()` and `pg_is_in_recovery()`):
+
+- **Default grants.** Postgres grants those functions to `PUBLIC`, so most streaming standbys work out of the box.
+- **Blocked functions.** Where a host or role blocks any check (such as Aurora), reads stay on the primary and `kybersql` logs a warning naming the function.
+- **One standby per URL.** Each replica URL must reach one server for each connection. A pooler in front of a single standby is fine, since replay position belongs to the whole server, but a transaction pooler or load balancer spreading one connection across several standbys can run the check on one and the statement on another, returning a stale read.
+
+Routing and primary fallback follow the rules below.
+
+<Details summary="Routing rules and fallback conditions">
+
+- **Routing.** Outside transactions, statements beginning with `SELECT`, `WITH`, `VALUES`, or `TABLE` route round-robin to replicas unless they reference `pg_*` functions/views, lock rows (`FOR UPDATE`), touch sequences, call `set_config`/`setseed`/dblink, use `SELECT INTO`, or read standby-dependent settings (`in_hot_standby`, `transaction_read_only`, `default_transaction_read_only`).
+- **Fallbacks.** A read retries on the primary if the replica misses the 50 ms replay window, has all `max` connections busy for 1 s, rejects a write as read-only, hits a recovery conflict, or drops the connection. Replicas on a different timeline, out of recovery, unreachable, or missing permissions are skipped for 5 s; a standby whose system identifier does not match the primary is never used.
+
+</Details>
+
+### Live queries on a standby
+
+From Postgres 16, point `watchUrl` at a physical standby with `kyber` installed to keep worker CPU, memory, and crash blast radius off the primary.
+
+1. Install the `kyber` files on both servers and run `CREATE EXTENSION kyber` on the primary.
+2. On the primary, set `wal_level = logical` and `kyber.worker = off`.
+3. On the standby, set `wal_level = logical`, `hot_standby_feedback = on`, and stream from a physical slot on the primary.
+
+The driver's `sync()` and `awaitTxId()` read the primary's WAL position and wait for the standby worker to pass it. A standby restart, promotion, or lost slot triggers an automatic resubscribe and resync.

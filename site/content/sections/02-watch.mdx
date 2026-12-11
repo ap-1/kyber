@@ -1,0 +1,120 @@
+---
+title: "Live queries"
+---
+
+## Live queries
+
+Calling `sql.watch` on any `SELECT` resolves once the initial result is loaded and returns a `LiveQuery` handle. Iterate the handle with `for await` to receive typed row events in commit order, or read `live.data` for the current result.
+
+```ts twoslash
+// @hover: live, event
+import postgres from "kybersql";
+const sql = postgres(process.env.DATABASE_URL!);
+const owner = "ada";
+// ---cut---
+type Todo = { id: number; title: string; done: boolean };
+
+await using live = await sql.watch<Todo[]>`
+  select id, title, done from todos where owner = ${owner} order by id
+`;
+
+for await (const event of live) {
+  switch (event.kind) {
+    case "added":
+      event.row;
+      //    ^?
+      break;
+    case "changed":
+      event.previous;
+      //    ^?
+      break;
+    case "removed":
+      event.oldIndex;
+      //    ^?
+      break;
+  }
+}
+```
+
+You can also pass a plain SQL string with `$1` parameters (`sql.watch<Todo[]>("select id, title from todos where owner = $1 order by id", [owner])`), a Standard Query such as a Reylo `.sql` import (`sql.watch(listTodos, { owner })`), or chain `.watch(options)` onto a lazy `sql\`...\`` query.
+
+### Row identity and `key`
+
+List results emit `RowEvent` values whose indices are applied sequentially within each batch. Moving one row past a thousand others emits a single `changed` event.
+
+- **Default matching.** Without a `key`, rows match by full row content, so updating a row in place emits `removed` followed by `added`. Standard Queries (such as a Reylo `.sql` import) infer their unique key automatically from the schema.
+- **Explicit `key` option.** When watching plain SQL and you specifically want in-place updates to emit `changed` (with `previous`, `oldIndex`, and `newIndex`), pass `key` on `.watch({ key })` or `sql.watch(text, params, { key })`.
+- **Transaction IDs and total order.** Every event and batch includes `txids` (`pg_current_xact_id()::text`). Always end a watched `ORDER BY` with a unique column so row indices are deterministic.
+
+### Handle, batches, and options
+
+Nothing is delivered before `watch` resolves, so a `for await` loop started right after `watch` misses no events.
+
+```ts twoslash
+// @hover: live, batch
+import postgres from "kybersql";
+const sql = postgres(process.env.DATABASE_URL!);
+const owner = "ada";
+const signal = new AbortController().signal;
+// ---cut---
+await using live = await sql.watch<{ id: number; title: string }[]>(
+  "select id, title from todos where owner = $1 order by id",
+  [owner],
+  {
+    key: (todo) => todo.id, // optional: emit `changed` on in-place updates
+    signal, // optional AbortSignal to close the watch
+    onError(err) {}, // called if the query fails after resolving
+    onWaiting(wait) {}, // called while waiting for the worker slot
+    share: true, // default: share one subscription across identical watches on this client
+  },
+);
+
+live.initialData; // frozen initial snapshot
+live.data; // current rows, updated in place on each batch
+live.status; // "connecting" | "live" | "closed" | "error"
+live.runCount; // total worker runs
+live.repairCount; // times the client's rebuilt result differed from the worker's and was resynced
+
+for await (const batch of live.batches()) {
+  //             ^?
+  console.log(batch.txids, batch.events.length, batch.value);
+}
+
+await live.close(); // or `await using`, or an AbortSignal
+```
+
+A live query reconnects across dropped connections and terminates on SQL or permission errors. Event callbacks (`onAdded`, `onChanged`, `onRemoved`, `onValue`) are also accepted in the options object when a push style is preferred over `for await`.
+
+<Details summary="Failures, reconnects, and slow readers">
+
+- **Disconnects.** A dropped connection is not a failure. The client reconnects, sets `status` to `connecting`, and delivers a resync batch once caught up.
+- **Terminal errors.** A runtime SQL error, a revoked role grant, a dropped extension, or a handler that throws ends the query: `status` becomes `error`, `onError` runs, and pending iterators, `sync()`, and `awaitTxId()` reject with `LiveError`. Without `onError` or an active reader, the client emits a process warning.
+- **Slow readers.** Unread async iterators buffer up to ~256 MB, after which their unread changes drop and the next iteration throws `LiveError`. The watch itself and `live.data` keep running.
+- **Warnings.** Slow reruns and share-throttled queries emit `KyberWarning` at most once per minute while the query continues.
+
+</Details>
+
+### Read-your-writes
+
+After committing a write, wait for a live query to catch up to that transaction or to the current WAL position.
+
+```ts twoslash
+// @hover: txid, awaitTxId, sync
+import postgres from "kybersql";
+const sql = postgres(process.env.DATABASE_URL!);
+const live = await sql.watch<{ id: number; title: string }[]>`select id, title from todos order by id`;
+// ---cut---
+const [{ txid }] = await sql<{ txid: string }[]>`
+  insert into todos values (${4}, ${"ada"}, ${"Read your writes"})
+  returning pg_current_xact_id()::text as txid
+`;
+
+await live.awaitTxId(txid); // resolves once live.data reflects txid
+await live.sync(); // resolves once live.data reflects every commit before this call
+```
+
+Both resolve even when the transaction did not change the query's result or touched unrelated tables. Both reject after `timeout` (10 seconds by default); `awaitTxId()` also rejects if the transaction rolled back.
+
+### Shared subscriptions
+
+Identical `watch` calls on the same client (same SQL text, parameters, `sql.as()` identity, and decoder) share one subscription automatically. Each handle keeps its own `data`, events, and `close()`, and unsubscribes on the server only when the last handle closes. Pass `share: false` to force an isolated subscription.

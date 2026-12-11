@@ -1,0 +1,70 @@
+---
+title: "Production"
+---
+
+## Production
+
+Kyber runs inside your Postgres server. Only a superuser can change `kyber.*` settings, via `ALTER SYSTEM` plus `SELECT pg_reload_conf()` (run `LOAD 'kyber'` first on Postgres 14 to 16 if not preloaded):
+
+| Setting | Default | Purpose |
+| --- | --- | --- |
+| `kyber.rerun_timeout` | `10s` | Max duration of one rerun; exceeding it terminates that live query so one slow query cannot block others |
+| `kyber.max_worker_memory` | `64MB` | Per-database worker cap for read sets, row hashes, and plans; size to ~6% of machine RAM |
+| `kyber.max_result_rows`, `kyber.max_result_bytes` | 10,000 rows, 8 MB | Max size of a single live query result |
+| `kyber.delivery_memory` | `64MB` | Server-wide shared memory for unread batches; slow clients past 25% are evicted and resync |
+| `kyber.rerun_max_share` | `10` (10%) | Max worker CPU share per live query (a 100 ms query waits 900 ms before rerunning) |
+| `kyber.delta_path` | `on` | Toggle single-table key probing; set `off` to always run queries whole |
+
+Per-database worker settings can also be set with `ALTER DATABASE … SET`; server-wide `kyber.delivery_memory` is configured at the server level only. Also check Postgres's own limits: `max_worker_processes` and `max_replication_slots` need one extra worker and one slot per database with active live queries, and `max_slot_wal_keep_size` bounds WAL retention if a worker falls behind.
+
+### Access control and per-role bounds
+
+By default, any role that can log in can start live queries. Lock down access to specific roles and tighten per-role rerun caps as needed:
+
+```sql
+REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA kyber FROM PUBLIC;
+GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA kyber TO app;
+
+-- per-role bounds only tighten server defaults; non-superusers cannot lift them
+ALTER ROLE app SET kyber.rerun_timeout = '5s';
+ALTER ROLE app SET kyber.rerun_max_share = 5;
+```
+
+Revoking a role's grant terminates its active live queries on the next worker pass with a `LiveError`.
+
+### Post-quantum TLS
+
+All Kyber traffic runs over the client's Postgres connections. On Postgres 18 or later built with OpenSSL 3.5+, enable hybrid ML-KEM key exchange in `ssl_groups` (already enabled in the Postgres 18+ Docker image):
+
+```sh
+sudo -u postgres psql -c "ALTER SYSTEM SET ssl_groups = 'X25519MLKEM768:X25519:prime256v1'" -c "SELECT pg_reload_conf()"
+```
+
+On Node 22.20, 24.5, or later, `kybersql` negotiates ML-KEM automatically. To require ML-KEM and reject servers that cannot agree keys with it:
+
+```ts
+const sql = postgres(url, { ssl: { ecdhCurve: "X25519MLKEM768" } });
+```
+
+Certificates signed with ML-DSA verify normally, and `kybersql` drops SCRAM channel binding under the default `channel_binding=prefer` because ML-DSA names no hash function (refusing under `require`; libpq clients need `channel_binding=disable`).
+
+### Sizing and monitoring
+
+Memory per distinct live query scales with result row count (measured on Postgres 18.6, ~100-byte rows):
+
+| Rows per result | Delta off | Delta on | Queries per 64 MB (off / on) |
+| --- | --- | --- | --- |
+| 1 | 6.6 KB | 7.8 KB | 10,100 / 8,600 |
+| 20 | 12.9 KB | 15.2 KB | 5,200 / 4,400 |
+| 100 | 31.1 KB | 40.4 KB | 2,200 / 1,700 |
+| 10,000 | 505 KB | 1,005 KB | 130 / 67 |
+
+Inspect live health for the current database with `SELECT jsonb_pretty(kyber.server()::jsonb)`. Watch `coarse` and `coarse_queries` (queries scanning whole tables without an index), `memory` vs `max_memory`, `evictions`, `recycles`, and `delta_mismatches` (should stay 0).
+
+<Details summary="Preloading, upgrades, DROP DATABASE, and worker crashes">
+
+- **Preloading (`shared_preload_libraries = 'kyber'`).** Optional. Without it, `DROP DATABASE` is blocked while a worker is active (run `ALTER DATABASE db ALLOW_CONNECTIONS false` first), commits in other databases wake idle workers (~12 µs), and Postgres 14–15 poll WAL every 10 ms instead of sub-millisecond.
+- **Upgrades.** The worker's replication slot is temporary and disappears when the worker stops, so `pg_upgrade` works normally without lingering slots.
+- **Worker crashes.** Like any Postgres C extension background worker, an abnormal crash or OOM kill triggers Postgres crash recovery across sessions. Clients automatically reconnect and resync (~1.2 s in tests). Run live queries on a [physical standby](#live-queries-on-a-standby) to isolate the primary completely.
+
+</Details>

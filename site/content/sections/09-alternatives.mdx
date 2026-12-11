@@ -1,0 +1,30 @@
+---
+title: "Alternatives"
+---
+
+## Alternatives
+
+Pick an existing tool over Kyber when your constraints fit one of the cases below:
+
+| Situation | Better fit |
+| --- | --- |
+| Managed Postgres (RDS, Aurora, Cloud SQL, Supabase, Neon, Heroku) | A hosted feature or external service — managed hosts only load allowlisted extensions |
+| A few seconds of staleness is acceptable | Polling or refetching after writes |
+| Offline reads, optimistic UI, or local-first browser store | A sync engine such as Zero or Electric |
+| Reactivity built into the platform, not tied to Postgres | Convex |
+| Large aggregates under heavy write volume | An incremental view engine such as Materialize or `pg_ivm` (Kyber reruns aggregates whole) |
+| Zero third-party C code allowed on the primary | Run Kyber on a [PG 16+ physical standby](#live-queries-on-a-standby), or use an external service |
+
+Here is how Kyber compares with polling, built-in notifications, managed realtime features, and sync engines:
+
+| Tool | Trigger | Delivers | Query language | Runs in | Access control |
+| --- | --- | --- | --- | --- | --- |
+| Polling | Timer (polls) | Full result | Any | Your app | Postgres roles/RLS or app auth |
+| `LISTEN`/`NOTIFY` | Push | Signal (8,000-byte cap); app refetches | Any | Any Postgres | Postgres roles/RLS or app auth |
+| Supabase Realtime | Push | Single-table row changes | Column filters | Supabase | Supabase JWTs + RLS |
+| Neon Realtime | Push | Query results | Deterministic SQL | Neon | Sealed capability tokens (no RLS) |
+| Electric | WAL → HTTP long-poll | Single-table shapes | `WHERE` + subqueries | External service | Auth proxy |
+| Zero | Push | Client-side store | ZQL | External service + SQLite replica | Query/mutation endpoints |
+| Convex | Push | Query results | TypeScript | Convex DB | In functions |
+| Hasura | Timer (polls) | Query results | GraphQL | External service | Hasura permissions |
+| **Kyber** | **Push (WAL)** | **Row events** | **Any `SELECT`** | **Self-hosted Postgres extension** | **Postgres roles/RLS or app auth** |

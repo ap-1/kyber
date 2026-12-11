@@ -232,6 +232,49 @@ describe("the postgres.js-compatible sql", { skip }, () => {
       assert.deepEqual(live.data.map((r) => r.id), [1, 3, 6]);
     });
 
+    test("sql.watch works as a tagged template literal and with a plain SQL string", { skip: noLive }, async () => {
+      await using tagged = await sql.watch<{ id: number; title: string }[]>`select id, title from compat_todos where owner = ${"ada"} order by id`;
+      await using plain = await sql.watch<{ id: number; title: string }[]>("select id, title from compat_todos where owner = $1 order by id", ["ada"]);
+      await using keyed = await sql.watch<{ id: number; title: string }[]>("select id, title from compat_todos where owner = 'ada' order by id", { key: (r) => r.id });
+      await using asTagged = await sql.as(ada).watch<{ id: number; title: string }[]>`select id, title from compat_todos order by id`;
+      const reserved = await sql.as(ada).reserve();
+      const std = {
+        "~standard": {
+          version: 1,
+          vendor: "kybersql-test",
+          query: {
+            dialect: "postgres",
+            text: "select id, title from compat_todos order by id",
+            encode: () => [],
+            decode: (rows: string[][]) => rows.map(([id, title]) => ({ id: Number(id), title })),
+            ordered: true,
+          },
+        },
+      } as const;
+      try {
+        await using rTagged = await reserved.watch<{ id: number; title: string }[]>`select id, title from compat_todos order by id`;
+        await using rPlain = await reserved.watch<{ id: number; title: string }[]>("select id, title from compat_todos order by id");
+        await using rStd = await reserved.watch(std as never, undefined as never);
+        assert.deepEqual(tagged.initialData, plain.initialData);
+        assert.deepEqual(tagged.initialData, keyed.initialData);
+        assert.deepEqual(tagged.initialData, asTagged.initialData);
+        assert.deepEqual(tagged.initialData, rTagged.initialData);
+        assert.deepEqual(tagged.initialData, rPlain.initialData);
+        assert.deepEqual(tagged.initialData, rStd.initialData);
+        const { txid } = (await sql`insert into compat_todos values (8, 'ada', 'Tagged'), (9, 'grace', 'Hidden') returning pg_current_xact_id()::text as txid`)[0]!;
+        await Promise.all([tagged.awaitTxId(txid), plain.awaitTxId(txid), keyed.awaitTxId(txid), asTagged.awaitTxId(txid), rTagged.awaitTxId(txid), rPlain.awaitTxId(txid), rStd.awaitTxId(txid)]);
+        assert.ok(tagged.data.some((r) => r.id === 8));
+        assert.ok(plain.data.some((r) => r.id === 8));
+        assert.ok(keyed.data.some((r) => r.id === 8));
+        assert.ok(asTagged.data.some((r) => r.id === 8) && !asTagged.data.some((r) => r.id === 9));
+        assert.ok(rTagged.data.some((r) => r.id === 8) && !rTagged.data.some((r) => r.id === 9));
+        assert.ok(rPlain.data.some((r) => r.id === 8) && !rPlain.data.some((r) => r.id === 9));
+        assert.ok((rStd.data as { id: number }[]).some((r) => r.id === 8) && !(rStd.data as { id: number }[]).some((r) => r.id === 9));
+      } finally {
+        reserved.release();
+      }
+    });
+
     test("a cancel reaches a batch on the server, and one that comes before a query runs keeps it from running", async () => {
       const as = one.as(ada);
       /** A batch as postgres.js makes one, a query that can be cancelled, which its types leave out. */

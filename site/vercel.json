@@ -1,0 +1,31 @@
+{
+  "framework": null,
+  "outputDirectory": "build/client",
+  "routes": [
+    {
+      "src": "^/(docs)?$",
+      "has": [
+        {
+          "type": "header",
+          "key": "accept",
+          "value": "^(?!.*text/html.*text/(?:x-)?markdown).*text/(?:x-)?markdown.*$"
+        }
+      ],
+      "dest": "/llms.txt",
+      "headers": {
+        "Content-Type": "text/markdown; charset=utf-8",
+        "Vary": "Accept"
+      }
+    }
+  ],
+  "headers": [
+    {
+      "source": "/:page(|docs)",
+      "headers": [{ "key": "Vary", "value": "Accept" }]
+    },
+    {
+      "source": "/(llms\\.txt|.*\\.md)",
+      "headers": [{ "key": "Content-Type": "text/markdown; charset=utf-8" }]
+    }
+  ]
+}

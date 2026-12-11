@@ -1,0 +1,28 @@
+{
+  "name": "kyber-example-draw",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "scripts": {
+    "dev": "vite",
+    "server": "node --env-file-if-exists=.env.local server.ts",
+    "clear": "node --env-file-if-exists=.env.local clear.ts",
+    "build": "vite build && vite build --ssr server.ts --outDir dist-server",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "kybersql": "link:../../kybersql"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.1",
+    "typescript": "^5.9.0",
+    "vite": "8.3.4"
+  },
+  "devEngines": {
+    "packageManager": {
+      "name": "nub",
+      "version": "^0.10.0",
+      "onFail": "ignore"
+    }
+  }
+}

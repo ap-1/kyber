@@ -209,10 +209,18 @@ Each replica URL must reach one server for each connection. A transaction pooler
 
 ## Live queries
 
-A query's `.watch()` resolves once its first result is in, with a handle to it. A Standard Query is live through `sql.watch()`.
+`sql.watch` watches a tagged template, a plain SQL string, a `sql\`…\`` query, or a Standard Query, resolving once its first result is in with a handle to it. Every `sql\`…\`` query also carries `.watch(options)`.
 
 ```ts
-await using live = await sql.watch(listTodos, { owner: "ada" }, {   // a Standard Query; resolves once its first result is in
+await using live = await sql.watch<{ id: number; title: string }[]>`
+  select id, title from todos where owner = ${"ada"} order by id
+`;
+await using live2 = await sql.watch<{ id: number; title: string }[]>(
+  "select id, title from todos where owner = $1 order by id",
+  ["ada"],
+  { key: (r) => r.id },                                            // optional: key, signal, onWaiting, share, onAdded/onChanged/onRemoved/onValue/onError
+);
+await using live3 = await sql.watch(listTodos, { owner: "ada" }, { // a Standard Query; resolves once its first result is in
   onAdded(e) {},                                                   // { row, newIndex, key, txids }
   onChanged(e) {},                                                 // { row, previous, oldIndex, newIndex, key, txids }
   onRemoved(e) {},                                                 // { row, oldIndex, key, txids }
@@ -220,7 +228,7 @@ await using live = await sql.watch(listTodos, { owner: "ada" }, {   // a Standar
   onError(e) {},                                                   // the live query failed, after it resolved
   key: (t) => t.id,                                                // and signal, onWaiting, share; for a role, sql.as(identity).watch(…)
 });
-await using live2 = await sql`select id, title from todos where owner = ${"ada"} order by id`.watch({ key: (r) => r.id, onAdded(e) {} });   // a query of postgres.js's
+await using live4 = await sql`select id, title from todos where owner = ${"ada"} order by id`.watch({ key: (r) => r.id, onAdded(e) {} });   // a query of postgres.js's
 
 live.initialData;                                 // the first result, frozen: never mutated
 live.data;                                        // the result now, kept current by every change (a list in place)

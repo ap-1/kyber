@@ -1,0 +1,35 @@
+import { ogImage } from 'docs-kit/page.server';
+import { siteMeta, structuredData } from 'docs-kit/site';
+import type { Route } from './+types/home';
+import { HomeLanding } from '@/components/home-landing';
+import site from '@/docs.config';
+
+export async function loader() {
+  return {
+    description: site.description ?? '',
+    image: await ogImage(''),
+    markdown: `${site.url}/llms.txt`,
+  };
+}
+
+export function meta({ loaderData }: Route.MetaArgs): Route.MetaDescriptors {
+  if (!loaderData) return [];
+  return siteMeta(site, {
+    title: site.title,
+    description: loaderData.description,
+    url: site.url,
+    markdown: loaderData.markdown,
+    image: loaderData.image,
+    type: 'website',
+  });
+}
+
+export default function Home({ loaderData }: Route.ComponentProps) {
+  const json = structuredData(site, loaderData.description);
+  return (
+    <>
+      {json ? <script type="application/ld+json" dangerouslySetInnerHTML={{ __html: json }} /> : null}
+      <HomeLanding />
+    </>
+  );
+}

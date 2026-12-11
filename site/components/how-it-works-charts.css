@@ -1,0 +1,238 @@
+/* Visual diagrams and benchmark charts for /how-it-works.
+   Uses docs-kit tokens so every figure adapts natively to light and dark themes. */
+
+.kh-fig {
+  margin: 1.5rem 0;
+  border: 1px solid var(--color-fd-border);
+  border-radius: 10px;
+  background: var(--color-fd-card);
+  overflow: hidden;
+  font-family: var(--font-text);
+}
+
+.kh-fig-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+  padding: 0.65rem 1rem;
+  border-bottom: 1px solid var(--color-fd-border);
+  background: var(--color-fd-muted);
+}
+
+.kh-fig-title {
+  font-size: 0.8125rem;
+  font-weight: 600;
+  color: var(--color-fd-headings);
+  letter-spacing: -0.01em;
+}
+
+.kh-fig-unit {
+  font-family: var(--font-code);
+  font-size: 0.72rem;
+  color: var(--color-fd-muted-foreground);
+}
+
+.kh-fig-body {
+  padding: 1rem 1.125rem;
+}
+
+.kh-fig-legend {
+  display: flex;
+  align-items: center;
+  gap: 1.125rem;
+  flex-wrap: wrap;
+  margin-bottom: 0.875rem;
+  font-size: 0.75rem;
+  color: var(--color-fd-muted-foreground);
+}
+
+.kh-fig-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.kh-fig-swatch {
+  width: 10px;
+  height: 10px;
+  border-radius: 2.5px;
+  flex-shrink: 0;
+}
+
+.kh-fig-swatch-base {
+  background: color-mix(in srgb, var(--color-fd-muted-foreground) 42%, transparent);
+}
+
+.kh-fig-swatch-kyber {
+  background: var(--dk-accent);
+}
+
+/* ── Horizontal paired bar charts ──────────────────────────────────────────── */
+.kh-bars {
+  display: flex;
+  flex-direction: column;
+  gap: 0.85rem;
+}
+
+.kh-bar-group {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+}
+
+.kh-bar-top {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.kh-bar-label {
+  font-size: 0.8125rem;
+  font-weight: 500;
+  color: var(--color-fd-foreground);
+}
+
+.kh-bar-label code {
+  font-family: var(--font-code);
+  font-size: 0.78rem;
+}
+
+.kh-bar-badge {
+  font-family: var(--font-code);
+  font-size: 0.7rem;
+  font-weight: 600;
+  color: var(--color-fd-primary);
+  background: color-mix(in srgb, var(--dk-accent) 14%, transparent);
+  padding: 0.14rem 0.45rem;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+
+.kh-bar-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+}
+
+.kh-bar-row {
+  display: grid;
+  grid-template-columns: 1fr 4.75rem;
+  align-items: center;
+  gap: 0.65rem;
+}
+
+.kh-bar-track {
+  height: 10px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--color-fd-border) 55%, transparent);
+  overflow: hidden;
+}
+
+.kh-bar-fill {
+  height: 100%;
+  border-radius: 4px;
+  min-width: 3px;
+}
+
+.kh-bar-fill-base {
+  background: color-mix(in srgb, var(--color-fd-muted-foreground) 45%, transparent);
+}
+
+.kh-bar-fill-kyber {
+  background: var(--dk-accent);
+}
+
+.kh-bar-val {
+  font-family: var(--font-code);
+  font-size: 0.74rem;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  color: var(--color-fd-muted-foreground);
+  white-space: nowrap;
+}
+
+.kh-bar-val-kyber {
+  color: var(--color-fd-headings);
+  font-weight: 600;
+}
+
+/* ── SVG diagrams ──────────────────────────────────────────────────────────── */
+.kh-svg-wrap {
+  padding: 0.875rem;
+  overflow-x: auto;
+}
+
+.kh-svg {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+.kh-svg-box {
+  fill: var(--color-fd-background);
+  stroke: var(--color-fd-border);
+  stroke-width: 1.25;
+}
+
+.kh-svg-box-accent {
+  fill: color-mix(in srgb, var(--dk-accent) 9%, var(--color-fd-background));
+  stroke: color-mix(in srgb, var(--color-fd-primary) 62%, var(--color-fd-border));
+  stroke-width: 1.4;
+}
+
+.kh-svg-group {
+  fill: color-mix(in srgb, var(--dk-accent) 4%, var(--color-fd-muted));
+  stroke: color-mix(in srgb, var(--color-fd-primary) 40%, var(--color-fd-border));
+  stroke-width: 1.25;
+  stroke-dasharray: 5 4;
+}
+
+.kh-svg-title {
+  fill: var(--color-fd-headings);
+  font-family: var(--font-text);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.kh-svg-sub {
+  fill: var(--color-fd-muted-foreground);
+  font-family: var(--font-code);
+  font-size: 10px;
+}
+
+.kh-svg-group-label {
+  fill: var(--color-fd-primary);
+  font-family: var(--font-code);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+.kh-svg-edge {
+  stroke: var(--color-fd-muted-foreground);
+  stroke-width: 1.4;
+  fill: none;
+}
+
+.kh-svg-edge-accent {
+  stroke: var(--color-fd-primary);
+  stroke-width: 1.6;
+  fill: none;
+}
+
+.kh-svg-edge-label {
+  fill: var(--color-fd-muted-foreground);
+  font-family: var(--font-code);
+  font-size: 9.5px;
+}
+
+.kh-svg-arrow {
+  fill: var(--color-fd-muted-foreground);
+}
+
+.kh-svg-arrow-accent {
+  fill: var(--color-fd-primary);
+}
