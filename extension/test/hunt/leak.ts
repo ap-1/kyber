@@ -385,8 +385,8 @@ const raw = {
   drop: (c: Client, id: string) => c.query("select kyber.unsubscribe($1::bigint)", [id]),
 };
 
-async function ownerTable(c: Ctx, name: string, owners: number, each: number) {
-  await c.admin.query(`create table ${name} (id int primary key, owner int not null, n int not null default 0, title text not null)`);
+async function ownerTable(c: Ctx, name: string, owners: number, each: number, kind = "") {
+  await c.admin.query(`create ${kind} table ${name} (id int primary key, owner int not null, n int not null default 0, title text not null)`);
   await c.admin.query(`create index on ${name} (owner)`);
   await c.admin.query(`insert into ${name} select g, g % ${owners}, 0, 't' || g from generate_series(1, ${owners * each}) g`);
   await c.admin.query(`analyze ${name}`);
@@ -637,6 +637,45 @@ const workloads: Workload[] = [
       return after.deltas - before.deltas + after.reruns - before.reruns;
     },
     covers: (a, b) => (b.deltas - a.deltas > 200 ? (b.delta_checks - a.delta_checks > 0 ? null : "no delta check ran") : `only ${b.deltas - a.deltas} deltas`),
+  },
+  {
+    name: "tracked",
+    db: { "kyber.rerun_max_share": "100", "kyber.delta_check_seconds": "2" },
+    stateInQueries: true,
+    async setup(c) {
+      // An unlogged table kyber.track tracks: each transaction's rows go through shared memory to the worker.
+      await ownerTable(c, "lk_u", 100, 20, "unlogged");
+      await c.admin.query("select kyber.track('lk_u')");
+    },
+    async round(c, st) {
+      st.c ??= c.client(4);
+      st.w ??= c.client(4);
+      if (!st.h) {
+        st.h = new Holds();
+        for (let i = 0; i < 60; i++) st.h.add("select id, n, title from lk_u where owner = $1 order by id", [i]);
+        for (let i = 0; i < 20; i++) st.h.add("select id, n from lk_u where owner >= $1 and owner < $2 order by id", [i, i + 40]);
+        st.h.add("select count(*)::int as c, sum(n)::int as n from lk_u", []);
+      }
+      await st.h.ensure(st.c);
+      let ops = 0;
+      for (let i = 0; i < 4; i++) {
+        ops += await roundWrites(st.w, "lk_u", 100, 20, 40);
+        await st.h.sync();
+      }
+      // Many rows in one transaction, and a savepoint that takes its own back.
+      await st.w.transaction(async (tx: any) => {
+        await tx.query("update lk_u set n = 1 - n where owner = 5");
+        await tx.transaction(async (s: any) => {
+          await s.query("update lk_u set n = 1 - n where owner = 6");
+          throw new Error("rolled back");
+        }).catch(() => {});
+        await tx.query("update lk_u set n = 1 - n where owner = 5");
+      });
+      await st.h.sync();
+      return ops + 3;
+    },
+    covers: (a, b) =>
+      (b.tracked?.queued ?? 0) - (a.tracked?.queued ?? 0) > 200 ? ((b.tracked?.whole ?? 0) === (a.tracked?.whole ?? 0) ? null : "some transactions reached their queries whole") : `only ${(b.tracked?.queued ?? 0) - (a.tracked?.queued ?? 0)} transactions queued`,
   },
   {
     name: "family",

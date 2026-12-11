@@ -84,6 +84,13 @@ const liveOn = (query: string, o: Parameters<typeof subscribe>[1] = {}): Live =>
 const must = (cond: boolean, what: string) => {
   if (!cond) throw new Error(what);
 };
+/** Whether kyber is preloaded here: loss windows, expiry, connections and coalesced writes need it, and without it a tracked table's rows never wait in shared memory. */
+const preloaded = (): boolean => (JSON.parse(q(`select kyber.server()`).out || "{}") as { preloaded?: boolean }).preloaded === true;
+/** A statement refused for want of the preload, with the reason. */
+const needsPreload = (sql: string, what: string) => {
+  const r = q(sql);
+  must(!r.ok && r.err.includes("shared_preload_libraries"), `${what} without the preload: ${(r.err || r.out).slice(0, 160)}`);
+};
 const workerPid = (db = DB): number => Number(q(`select coalesce((select (kyber.server()::json->>'worker')::int), 0)`, { db }).out);
 const up = async (): Promise<boolean> => {
   for (let i = 0; i < 120; i++) {
@@ -118,7 +125,8 @@ const stillDelivers = async (): Promise<string | null> => {
   return "the worker kept restarting";
 };
 
-type Case = { name: string; run: () => Promise<void> | void; restarts?: boolean; big?: boolean };
+/** `cleanup` runs after the case whether it passed or not, so that what a failed case left behind meets no later one. */
+type Case = { name: string; run: () => Promise<void> | void; restarts?: boolean; big?: boolean; cleanup?: string };
 const cases: Case[] = [];
 const test = (name: string, run: Case["run"], o: Partial<Case> = {}) => cases.push({ name, run, ...o });
 
@@ -290,6 +298,402 @@ test("position, server, version, on every state", () => {
   q("begin read only; select kyber.position(), kyber.server(); rollback;");
   q("begin; select kyber.position(); select 1/0; select kyber.position(); rollback;");
 });
+test("loss_window: NULLs, extremes, every kind of relation, other roles, and inside a live query", () => {
+  q(`create table if not exists h_lw (id int primary key, v text)`);
+  q(`do $$ begin create role h_m login; exception when duplicate_object then null; end $$`);
+  q(`create unlogged table if not exists h_lw_unlogged (id int)`);
+  q(`create table if not exists h_lw_parted (id int) partition by range (id)`);
+  q(`create table if not exists h_lw_part partition of h_lw_parted for values from (0) to (10)`);
+  q(`create or replace view h_lw_view as select * from h_lw`);
+  q(`create sequence if not exists h_lw_seq`);
+  const toast = q(`select reltoastrelid::regclass::text from pg_class where oid = 'h_lw'::regclass`).out;
+  for (const rel of ["null", "0", "4294967295", "'pg_class'", "'pg_largeobject'", "'h_lw_pkey'", "'h_lw_seq'", "'h_lw_view'", "'h_lw_unlogged'", "'h_lw_parted'", "'h_lw_part'", `'${toast}'`, "'kyber.loss_windows'"]) {
+    const table = rel.startsWith("'") ? `${rel}::regclass` : `${rel}::oid::regclass`;
+    for (const w of ["null", "'0'", "'1 microsecond'", "'1 ms'", "'1 minute'", "'1 minute 1 microsecond'", "'-1 ms'", "'1 day'", "'1 mon'", "'178000000 years'", "'-178000000 years'"]) q(`select kyber.loss_window(${table}, ${w}::interval)`);
+    q(`select kyber.loss_window(${table})`);
+  }
+  q(`create temp table h_lw_temp (id int); select kyber.loss_window('h_lw_temp', '1 ms'); select kyber.loss_window('pg_temp.h_lw_temp')`);
+  for (const w of ["'infinity'", "'-infinity'"]) q(`select kyber.loss_window('h_lw', ${w}::interval)`);
+  must(!q(`select kyber.loss_window('h_lw', '1 ms')`, { user: "h_m" }).ok, "a role that does not own the table");
+  must(!q(`delete from kyber.loss_windows`, { user: "h_m" }).ok, "a role writing the table itself");
+  must(!q(`select kyber.loss_window('kyber.loss_windows', '1 ms')`).ok, "kyber's own table");
+  must(first(`select kyber.loss_window('h_lw', '1 ms')`).includes("cannot call kyber's own functions"), "inside a live query");
+  // Writes under a window, through each way in, then the table changed under it and dropped in the transaction that wrote it.
+  q(`select kyber.loss_window('h_lw', '1 ms')`);
+  q(`insert into h_lw select g, 'x' from generate_series(1, 2000) g on conflict (id) do update set v = excluded.v`);
+  q(`begin; insert into h_lw values (-1, 'a') on conflict do nothing; select lo_create(0); savepoint s; insert into h_lw values (-2, 'b'); rollback to s; commit`);
+  q(`do $$ begin for i in 1..200 loop update h_lw set v = i::text where id = i; end loop; end $$`);
+  q(`alter table h_lw set unlogged; insert into h_lw values (-3, 'c'); alter table h_lw set logged`);
+  q(`begin; insert into h_lw values (-4, 'd'); drop table h_lw cascade; commit`);
+  must(q(`select count(*) from kyber.loss_windows where relid::oid not in (select oid from pg_class)`).out === "0", "a dropped table's window left behind");
+  q(`drop table if exists h_lw_parted, h_lw_unlogged; drop view if exists h_lw_view; drop sequence if exists h_lw_seq`);
+});
+test("expiry and connections: NULLs, every kind of relation and column, other roles, hostile tokens, DDL under the sweeper, and inside a live query", async () => {
+  q(`create table if not exists h_ex (id int primary key, ends timestamptz, local timestamp, n int, t text)`);
+  q(`create index if not exists h_ex_ends on h_ex (ends)`);
+  q(`do $$ begin create role h_m login; exception when duplicate_object then null; end $$`);
+  q(`create table if not exists h_ex_parted (id int, ends timestamptz) partition by range (id)`);
+  q(`create table if not exists h_ex_part partition of h_ex_parted for values from (0) to (10)`);
+  q(`create index if not exists h_ex_parted_ends on h_ex_parted (ends)`);
+  q(`create or replace view h_ex_view as select * from h_ex`);
+  q(`create sequence if not exists h_ex_seq`);
+  const toast = q(`select reltoastrelid::regclass::text from pg_class where oid = 'h_ex'::regclass`).out;
+  for (const rel of ["null", "0", "4294967295", "'pg_class'", "'pg_largeobject'", "'h_ex_ends'", "'h_ex_seq'", "'h_ex_view'", "'h_ex_parted'", "'h_ex_part'", `'${toast}'`, "'kyber.proxies'", "'kyber.connections'", "'kyber.expirations'"]) {
+    const table = rel.startsWith("'") ? `${rel}::regclass` : `${rel}::oid::regclass`;
+    for (const c of ["null", "''", "'ends'", "'local'", "'n'", "'t'", "'xmin'", "'ctid'", "'tableoid'", "'nope'", `'${"x".repeat(100)}'`, "'........pg.dropped.2........'", "'expires_at'"]) q(`select kyber.expiry(${table}, ${c}::name)`);
+    q(`select kyber.expiry(${table})`);
+  }
+  q(`create temp table h_ex_temp (ends timestamptz); create index on h_ex_temp (ends); select kyber.expiry('h_ex_temp', 'ends'); select kyber.expiry('pg_temp.h_ex_temp')`);
+  q(`drop view if exists h_ex_view; drop sequence if exists h_ex_seq`);
+  must(!q(`select kyber.expiry('h_ex', 'ends')`, { user: "h_m" }).ok, "a role that does not own the table");
+  must(!q(`delete from kyber.expirations`, { user: "h_m" }).ok, "a role writing kyber.expirations itself");
+  must(!q(`insert into kyber.proxies (token_hash, lapse, expires_at) values ('\\x00', '1 day', 'infinity')`, { user: "h_m" }).ok, "a role writing kyber.proxies itself");
+  must(!q(`select kyber.expiry('kyber.proxies', 'expires_at')`).ok, "kyber's own table");
+  must(first(`select kyber.expiry('h_ex', 'ends')`).includes("cannot call kyber's own functions"), "kyber.expiry inside a live query");
+  must(first(`select kyber.connection_id()`, { settings: ["kyber.connection", "x"] }).includes("cannot call kyber's own functions"), "kyber.connection_id inside a live query");
+  // Lapses and tokens: extremes, empty, long, not hex, and a stored hash passed as a token.
+  const opened: string[] = [];
+  for (const lapse of ["null", "'0'", "'1 second'", "'1 day'", "'1 day 1 microsecond'", "'-1 s'", "'infinity'", "'-infinity'", "'1 mon'", "'178000000 years'"]) {
+    const r = q(`select kyber.open_proxy(${lapse}::interval)`);
+    if (r.ok && r.out) opened.push(r.out);
+  }
+  if (!preloaded()) {
+    // No sweeper runs without the preload, so nothing would lapse or expire: both refuse.
+    needsPreload(`select kyber.open_proxy('1 day')`, "open_proxy");
+    needsPreload(`select kyber.expiry('h_ex', 'ends')`, "expiry");
+    return;
+  }
+  const proxy = q(`select kyber.open_proxy('1 day')`).out;
+  must(/^[0-9a-f]{64}$/.test(proxy), `open_proxy: ${proxy.slice(0, 80)}`);
+  const conn = q(`select token from kyber.open_connection('${proxy}')`).out;
+  const hash = q(`select encode(token_hash, 'hex') from kyber.proxies limit 1`).out;
+  for (const t of ["null", "''", "'x'", `'${"a".repeat(200000)}'`, "'\u00e9'", `'${hash}'`, `'${proxy.toUpperCase()}'`, `'${proxy} '`]) {
+    q(`select kyber.renew_proxy(${t}); select * from kyber.open_connection(${t}); select kyber.close_connection(${t}); select kyber.close_proxy(${t})`);
+    q(`select set_config('kyber.connection', coalesce(${t}, ''), false); select kyber.connection_id()`);
+  }
+  must(q(`set kyber.connection = '${conn}'; select kyber.connection_id() is not null`).out === "t", "the connection's own token");
+  q(`select kyber.renew_proxy('${proxy}')`, { user: "h_m" });
+  q(`select * from kyber.open_connection('${proxy}')`, { user: "h_m" });
+  // Rows expiring under DDL: a rename, a refused retype, a column dropped in the transaction that wrote rows, a table dropped while the sweeper reads it.
+  q(`select kyber.expiry('h_ex', 'ends')`);
+  q(`insert into h_ex select g, now() - interval '1 second' * (g % 3), null, g, 'x' from generate_series(1, 5000) g on conflict (id) do update set ends = excluded.ends`);
+  q(`alter table h_ex rename column ends to ends2`);
+  must(!q(`alter table h_ex alter column ends2 type timestamp`).ok, "a retype of the column rows expire by");
+  q(`begin; insert into h_ex values (-1, now()) on conflict do nothing; alter table h_ex drop column ends2; commit`);
+  must(q(`select count(*) from kyber.expirations where relid = 'h_ex'::regclass`).out === "0", "a dropped column's expiry left behind");
+  q(`select kyber.expiry('h_ex_parted', 'ends'); insert into h_ex_parted select g % 10, now() from generate_series(1, 2000) g`);
+  await sleep(200);
+  q(`begin; insert into h_ex_parted values (1, now()); drop table h_ex_parted cascade; commit`);
+  // Proxies by the hundred, lapsing at once, each with connections and rows that cascade.
+  q(`create table if not exists h_ex_rows (c uuid references kyber.connections (id) on delete cascade, v int)`);
+  q(`do $$ declare p text; begin for i in 1..200 loop p := kyber.open_proxy('1 second'); insert into h_ex_rows select (select id from kyber.open_connection(p)), g from generate_series(1, 5) g; end loop; end $$`);
+  for (let i = 0; i < 100 && q(`select count(*) from kyber.proxies where lapse = '1 second'`).out !== "0"; i++) await sleep(100);
+  must(q(`select count(*) from kyber.proxies where lapse = '1 second'`).out === "0", "proxies left after their lapse");
+  must(q(`select count(*) from h_ex_rows`).out === "0", "rows left after their connections lapsed");
+  // Closed, so that no later case meets this database's sweeper.
+  for (const token of [proxy, ...opened]) q(`select kyber.close_proxy('${token}')`);
+  must(q(`select count(*) from kyber.expirations where relid::oid not in (select oid from pg_class)`).out === "0", "a dropped table's expiry left behind");
+  q(`drop table if exists h_ex, h_ex_rows`);
+  must(q(`select (select count(*) from kyber.proxies) + (select count(*) from kyber.expirations where relid <> 'kyber.proxies'::regclass)`).out === "0", "something left to expire");
+}, { cleanup: `drop table if exists h_ex, h_ex_rows, h_ex_parted cascade` });
+test("coalesced writes: every relation, every statement's shape, savepoints, triggers, hostile settings, a role gone before its window, DDL and locks under held writes, a full queue, and the sweeper killed", async () => {
+  type Coalesced = { waiting: number; written: number; dropped: number };
+  const stat = (): Coalesced => (JSON.parse(q(`select kyber.server()`).out || "{}") as { coalesced: Coalesced }).coalesced;
+  const drained = async (ms = 20_000) => {
+    for (const deadline = Date.now() + ms; Date.now() < deadline; await sleep(100)) if (stat()?.waiting === 0) return true;
+    return false;
+  };
+  q(`do $$ begin create role h_m login; exception when duplicate_object then null; end $$`);
+  q(`drop table if exists h_co, h_co_nokey, h_co_parted, h_co_unlogged, h_co_log, h_co_q, h_co_ddl cascade; drop view if exists h_co_view`);
+  q(`create table h_co (id int primary key, v text, n int generated always as identity, g int generated always as (id * 2) stored, big text, c int check (c is null or c > 0))`);
+  q(`create table h_co_nokey (id int)`);
+  q(`create table h_co_parted (id int primary key) partition by range (id)`);
+  q(`create table h_co_part partition of h_co_parted for values from (0) to (10)`);
+  q(`create unlogged table h_co_unlogged (id int primary key)`);
+  q(`create view h_co_view as select id, v from h_co`);
+  const toast = q(`select reltoastrelid::regclass::text from pg_class where oid = 'h_co'::regclass`).out;
+  for (const rel of ["null", "0", "4294967295", "'pg_class'", "'h_co_pkey'", "'h_co_view'", "'h_co_nokey'", "'h_co_parted'", "'h_co_part'", "'h_co_unlogged'", `'${toast}'`, "'kyber.loss_windows'", "'kyber.proxies'"]) {
+    const table = rel.startsWith("'") ? `${rel}::regclass` : `${rel}::oid::regclass`;
+    for (const c of ["null", "true", "false"]) for (const w of ["null", "'0'", "'1 ms'", "'1 minute'", "'2 minutes'"]) q(`select kyber.loss_window(${table}, ${w}::interval, ${c})`);
+    q(`select kyber.loss_window(${table})`);
+  }
+  q(`create temp table h_co_temp (id int primary key); select kyber.loss_window('h_co_temp', '1 ms', true)`);
+  must(!q(`select kyber.loss_window('h_co', '10 ms', true)`, { user: "h_m" }).ok, "a role that does not own the table");
+  must(first(`select kyber.loss_window('h_co', '10 ms', true)`).includes("cannot call kyber's own functions"), "inside a live query");
+  if (!preloaded()) {
+    // No sweeper writes held writes without the preload, so coalescing is refused, as every loss window is.
+    needsPreload(`select kyber.loss_window('h_co', '50 ms', true)`, "coalescing h_co");
+    return;
+  }
+  must(q(`select kyber.loss_window('h_co', '50 ms', true)`).ok, "coalescing h_co");
+  const l = liveOn("select count(*)::int4 as c from h_co");
+  // Every shape of statement: held, or refused with a reason.
+  for (const s of [
+    `insert into h_co (id, v) values (1, 'a')`,
+    `insert into h_co (id, v) select g, 'x' from generate_series(1, 3000) g`,
+    `insert into h_co (id, v, n) overriding system value values (2, 'b', 5)`,
+    `insert into h_co (id, v, g) values (3, 'c', 1)`,
+    `insert into h_co (id, v, c) values (4, 'd', -1)`,
+    `insert into h_co (id, v) values (null, 'e')`,
+    `insert into h_co (id, v) values (5, 'f') on conflict (id) do update set v = excluded.v, big = excluded.big, c = excluded.c`,
+    `insert into h_co (id, v) values (5, 'f') on conflict on constraint h_co_pkey do update set v = excluded.v, big = excluded.big, c = excluded.c`,
+    `insert into h_co (id, v) values (5, 'f') on conflict (id) do update set (v, big, c) = (excluded.v, excluded.big, excluded.c)`,
+    `insert into h_co (id, v) values (5, 'f') on conflict (id) do update set (v, big, c) = (select excluded.v, excluded.big, excluded.c)`,
+    `insert into h_co (id, v) values (5, 'f') on conflict (id) do update set v = excluded.v, big = excluded.big, c = excluded.c where h_co.v is distinct from excluded.v`,
+    `insert into h_co (id, v) values (5, 'f') on conflict do nothing`,
+    `insert into h_co (id, v) values (6, repeat('x', 3000000))`,
+    `insert into h_co (id, v, big) values (7, 'g', (select string_agg(md5(g::text), '') from generate_series(1, 100000) g))`,
+    `insert into h_co (id, v) values (8, 'h') returning id`,
+    `insert into h_co_view (id, v) values (9, 'i')`,
+    `insert into h_co (id, v) select id + 100000, v from h_co where id < 10`,
+    `delete from h_co where id = 1`,
+    `delete from h_co where id = 1::bigint`,
+    `delete from h_co where id = 1.5`,
+    `delete from h_co where id = '1'`,
+    `delete from h_co where id = null`,
+    `delete from h_co where id is null`,
+    `delete from h_co where id = (select 1)`,
+    `delete from h_co where 1 = id`,
+    `delete from h_co where id = 1 and true`,
+    `delete from h_co where not (id <> 1)`,
+    `delete from h_co where row(id) = row(1)`,
+    `delete from h_co where id = 1 and id = 1`,
+    `delete from h_co where id = 1 returning *`,
+    `delete from h_co`,
+    `delete from h_co_view where id = 1`,
+    `update h_co set v = 'x' where id = 1`,
+    `update h_co_view set v = 'x' where id = 1`,
+    `merge into h_co t using (select 1 as id) s on t.id = s.id when matched then delete when not matched then insert (id, v) values (s.id, 'm')`,
+    `with d as (delete from h_co where id = 1) select 1`,
+    `with i as (insert into h_co (id, v) values (10, 'j') returning id) select * from i`,
+    `prepare h_del (int) as delete from h_co where id = $1; set plan_cache_mode = force_generic_plan; execute h_del(2); execute h_del(null); deallocate h_del; reset plan_cache_mode`,
+    `prepare h_ins (int, text) as insert into h_co (id, v) values ($1, $2); execute h_ins(11, 'k'); execute h_ins(null, null); deallocate h_ins`,
+    `explain insert into h_co (id, v) values (12, 'l')`,
+    `explain analyze insert into h_co (id, v) values (12, 'l')`,
+    `explain (analyze, buffers) delete from h_co where id = 12`,
+    `explain update h_co set v = 'x'`,
+    `truncate h_co`,
+    `select * from h_co for update`,
+    `begin; insert into h_co (id, v) values (13, 'm'); select * from h_co for update; commit`,
+    `begin; insert into h_co (id, v) values (13, 'm'); insert into canary values (-1, 'x') on conflict do nothing; commit`,
+    `begin; insert into h_co (id, v) values (13, 'm'); prepare transaction 'h_co'; rollback prepared 'h_co'`,
+    `begin; insert into h_co (id, v) values (14, 'n'); savepoint a; insert into h_co (id, v) values (15, 'o'); rollback to a; savepoint b; delete from h_co where id = 14; release b; commit`,
+    `begin; declare c cursor for select * from h_co; insert into h_co (id, v) values (16, 'p'); fetch c; delete from h_co where current of c; commit`,
+    `begin isolation level serializable; insert into h_co (id, v) values (17, 'q'); select count(*) from h_co; commit`,
+    `begin read only; insert into h_co (id, v) values (18, 'r'); commit`,
+    `do $$ begin insert into h_co (id, v) values (19, 's'); raise exception 'x'; exception when others then null; end $$`,
+    `do $$ begin for i in 1..500 loop begin insert into h_co (id, v) values (i, 'loop'); if i % 7 = 0 then raise exception 'x'; end if; exception when others then null; end; end loop; end $$`,
+    `do $$ begin for i in 1..300 loop insert into h_co (id, v) values (i, 'committed'); commit; end loop; end $$`,
+    `do $$ begin for i in 1..300 loop delete from h_co where id = i; if i % 2 = 0 then commit; else rollback; end if; end loop; end $$`,
+    `create function h_co_ins(i int) returns void language sql as $f$ insert into h_co (id, v) values (i, 'fn') $f$; select h_co_ins(g) from generate_series(1, 50) g; drop function h_co_ins`,
+    `create rule h_co_r as on insert to h_co do also notify h_co; insert into h_co (id, v) values (20, 'rule'); drop rule h_co_r on h_co`,
+  ])
+    q(s);
+  must(await drained(), "held writes after every shape");
+  must(read(l, 5000).length > 0, "the live query saw the writes land");
+  // Triggers fire as a write is written, as the role that wrote it: one that refuses some rows, one that passes for some, one that writes elsewhere.
+  q(`create table h_co_log (who text, id int)`);
+  q(`create function h_co_note() returns trigger language plpgsql as $f$ begin insert into h_co_log values (current_user, new.id); new.v := coalesce(new.v, '') || '!'; return new; end $f$`);
+  q(`create trigger h_co_note before insert or update on h_co for each row execute function h_co_note()`);
+  q(`create function h_co_refuse() returns trigger language plpgsql as $f$ begin if new.id % 3 = 0 then raise exception 'refused %', new.id; end if; if new.id % 5 = 0 and new.id < 1050 then raise exception 'not yet' using errcode = '40001'; end if; return new; end $f$`);
+  q(`create trigger h_co_refuse before insert on h_co for each row execute function h_co_refuse()`);
+  q(`insert into h_co (id, v) select g, 'r' from generate_series(1000, 1100) g`);
+  await sleep(1000);
+  must(stat().waiting > 0, "a write a trigger keeps back waits");
+  q(`drop trigger h_co_refuse on h_co`);
+  must(await drained(), "a kept write lands once its trigger lets it");
+  q(`drop trigger h_co_note on h_co; drop function h_co_note(), h_co_refuse()`);
+  // As a role, with settings that are hostile, and a role gone before its window passes.
+  q(`do $$ begin create role h_co_w; exception when duplicate_object then null; end $$; grant select, insert, update, delete on h_co to h_co_w`);
+  for (const set of [`set search_path = pg_temp, kyber, pg_catalog`, `set app.x = '${"x".repeat(100000)}'`, `select set_config('app.' || g, g::text, false) from generate_series(1, 300) g`, `set kyber.connection = 'nope'`, `set search_path = ''`, `set "app.é" = 'é'`])
+    q(`set role h_co_w; ${set}; insert into h_co (id, v) values (2000, 'role'), (2001, 'role')`);
+  q(`do $$ begin create role h_co_gone; exception when duplicate_object then null; end $$; grant insert, update on h_co to h_co_gone; grant select (id) on h_co to h_co_gone`);
+  q(`select kyber.loss_window('h_co', '2 seconds', true); set role h_co_gone; insert into h_co (id, v) values (3000, 'gone'); reset role; revoke all on h_co from h_co_gone; drop role h_co_gone`);
+  must(await drained(), "a gone role's write dropped");
+  // DDL between a write and its window, and locks taken on it.
+  q(`create table h_co_ddl (id int primary key, v text)`);
+  q(`select kyber.loss_window('h_co_ddl', '1 second', true)`);
+  for (const ddl of [
+    `alter table h_co_ddl add column w int`,
+    `alter table h_co_ddl drop column w`,
+    `alter table h_co_ddl alter column v type varchar(10)`,
+    `alter table h_co_ddl rename to h_co_ddl2; alter table h_co_ddl2 rename to h_co_ddl`,
+    `alter table h_co_ddl drop constraint h_co_ddl_pkey; alter table h_co_ddl add primary key (id)`,
+    `alter table h_co_ddl enable row level security; alter table h_co_ddl force row level security`,
+    `alter table h_co_ddl disable row level security`,
+    `truncate h_co_ddl`,
+    `vacuum full h_co_ddl`,
+    `cluster h_co_ddl using h_co_ddl_pkey`,
+    `select kyber.loss_window('h_co_ddl', null); select kyber.loss_window('h_co_ddl', '1 second', true)`,
+    `begin; lock table h_co_ddl in access exclusive mode; select pg_sleep(1.5); commit`,
+    `begin; select * from h_co_ddl for update; select pg_sleep(1.5); commit`,
+    `alter table h_co_ddl set unlogged; alter table h_co_ddl set logged`,
+  ]) {
+    q(`insert into h_co_ddl select g, 'd' from generate_series(1, 200) g`);
+    q(ddl);
+  }
+  q(`insert into h_co_ddl select g, 'd' from generate_series(1, 200) g; drop table h_co_ddl`);
+  must(await drained(), "held writes after DDL under them");
+  // A full queue: more transactions waiting than kyber has room for are refused at their commit, and the rest land.
+  q(`create table h_co_q (id int primary key)`);
+  // Long enough that none is written before the queue is full, on a sanitized build too.
+  q(`select kyber.loss_window('h_co_q', '30 seconds', true)`);
+  const full = q(`do $$ begin for i in 1..9000 loop insert into h_co_q values (i); commit; end loop; end $$`, { timeout: 120_000 });
+  must(!full.ok && /no room for another transaction of coalesced writes/.test(full.err), `a full queue: ${full.err.slice(0, 200)}`);
+  must(await drained(90_000), "a full queue drains");
+  must(Number(q(`select count(*) from h_co_q`).out) > 8000, "the full queue's writes landed");
+  // Memory: a limit lowered under held writes, and a transaction past it.
+  q(`alter system set kyber.coalesce_memory = 1; select pg_reload_conf()`);
+  await sleep(300);
+  q(`insert into h_co (id, v) select g, repeat('m', 5000) from generate_series(1, 1000) g`);
+  q(`alter system reset kyber.coalesce_memory; select pg_reload_conf()`);
+  must(await drained(), "held writes after the memory limit moved");
+  // The sweeper killed with writes held, and a write after it.
+  q(`select kyber.loss_window('h_co', '1 minute', true); insert into h_co (id, v) values (4000, 'k')`);
+  const sweeper = q(`select pid from pg_stat_activity where backend_type = 'kyber sweeper' and datname = current_database()`).out;
+  if (sweeper) spawnSync("kill", ["-9", sweeper.split("\n")[0]!]);
+  await sleep(1500);
+  must(await up(), "the server came back");
+  q(`select kyber.loss_window('h_co', '50 ms', true); insert into h_co (id, v) values (4001, 'after')`);
+  must(await drained(), "a write after the sweeper was killed");
+  must(q(`select count(*) from h_co where id = 4001`).out === "1", "a write after the sweeper was killed landed");
+  q(`select kyber.unsubscribe(${l.id})`);
+  q(`select kyber.loss_window('h_co', null); drop table if exists h_co, h_co_nokey, h_co_parted, h_co_unlogged, h_co_log, h_co_q cascade; drop view if exists h_co_view; drop owned by h_co_w; drop role if exists h_co_w`);
+}, { restarts: true, cleanup: `drop table if exists h_co, h_co_nokey, h_co_parted, h_co_unlogged, h_co_log, h_co_q, h_co_ddl cascade; drop view if exists h_co_view` });
+test("tracked unlogged tables: every relation, every statement's shape, DDL and savepoints in the writing transaction, the trigger misused, forged messages, a transaction past the memory limit, a full table of waiting transactions, and the worker stopped and killed", async () => {
+  type Tracked = { waiting: number; queued: number; whole: number };
+  const stat = (): Tracked => (JSON.parse(q(`select kyber.server()`).out || "{}") as { tracked: Tracked }).tracked;
+  // Without the preload no rows wait: each commit reaches every live query on its tables, and kyber.server() has no count of them.
+  const pre = preloaded();
+  const drained = async (ms = 20_000) => {
+    if (!pre) return true;
+    for (const deadline = Date.now() + ms; Date.now() < deadline; await sleep(100)) if (stat()?.waiting === 0) return true;
+    return false;
+  };
+  /** A fresh live query on the table follows a write to it, to the count a fresh read gives: true, or what it delivered instead. */
+  let probe = -7;
+  const counted = async (table: string): Promise<true | string> => {
+    const l = liveOn(`select count(*)::int4 as c from ${table}`);
+    // A row of its own each time, so that the count changes.
+    q(`insert into ${table} (id, v) values (${probe--}, 'probe')`);
+    const n = q(`select count(*) from ${table}`).out;
+    // A whole result names the column; an edit carries the row as its values.
+    const has = (x: string) => x.includes(`"c":${n}`) || x.includes(`["${n}"]`);
+    const after = read(l, 10_000, (b) => b.some(has));
+    q(`select kyber.unsubscribe(${l.id})`);
+    return after.some(has) || `wanted ${n}, got ${after.join(" ").slice(-300) || "nothing"}`;
+  };
+  const follows = async (table: string, what: string) => {
+    const r = await counted(table);
+    must(r === true, `${what}: ${r}`);
+  };
+  q(`do $$ begin create role h_t login; exception when duplicate_object then null; end $$`);
+  q(`drop table if exists h_un, h_un_nokey, h_un_parted, h_un_logged cascade`);
+  q(`create unlogged table h_un (id int primary key, v text, big text, n int generated always as identity, g int generated always as (id * 2) stored)`);
+  q(`create unlogged table h_un_nokey (v text)`);
+  q(`create table h_un_parted (id int primary key) partition by range (id)`);
+  q(`create unlogged table h_un_part partition of h_un_parted for values from (0) to (1000)`);
+  q(`create table h_un_logged (id int primary key)`);
+  const toast = q(`select reltoastrelid::regclass::text from pg_class where oid = 'h_un'::regclass`).out;
+  for (const rel of ["null", "0", "4294967295", "'pg_class'", "'h_un_pkey'", "'h_un_parted'", "'h_un_logged'", `'${toast}'`, "'kyber.loss_windows'", "'kyber.proxies'", "'h_un'", "'h_un'", "'h_un_nokey'", "'h_un_part'"])
+    q(`select kyber.track(${rel.startsWith("'") ? `${rel}::regclass` : `${rel}::oid::regclass`})`);
+  q(`create temp table h_un_temp (id int); select kyber.track('h_un_temp')`);
+  must(!q(`select kyber.track('h_un')`, { user: "h_t" }).ok, "a role that does not own the table");
+  must(first(`select kyber.track('h_un')`).includes("cannot call kyber's own functions"), "inside a live query");
+  // The trigger called by hand, before a write, for a statement, and on a logged table.
+  for (const s of [
+    `select kyber.capture()`,
+    `create trigger h_un_before before insert on h_un for each row execute function kyber.capture(); insert into h_un (id) values (-1)`,
+    `drop trigger if exists h_un_before on h_un`,
+    `create trigger h_un_stmt after insert on h_un for each statement execute function kyber.capture(); insert into h_un (id) values (-2)`,
+    `drop trigger if exists h_un_stmt on h_un`,
+    `create trigger h_un_l after insert or update or delete on h_un_logged for each row execute function kyber.capture(); insert into h_un_logged values (1); delete from h_un_logged`,
+  ])
+    q(s);
+  const l = liveOn("select count(*)::int4 as c, coalesce(sum(length(v)), 0)::int8 as v from h_un");
+  const nk = liveOn("select count(*)::int4 as c from h_un_nokey where v like 'a%'");
+  const parted = liveOn("select count(*)::int4 as c from h_un_parted");
+  for (const s of [
+    `insert into h_un (id, v) values (1, 'a')`,
+    `insert into h_un (id, v) select g, 'x' from generate_series(2, 3000) g`,
+    `insert into h_un (id, v, big) values (3001, 'b', (select string_agg(md5(g::text), '') from generate_series(1, 100000) g))`,
+    `update h_un set v = 'y' where id = 3001`,
+    `update h_un set big = big || 'z' where id = 3001`,
+    `insert into h_un (id, v) values (6, repeat('x', 3000000))`,
+    `insert into h_un (id, v) values (5, 'f') on conflict (id) do update set v = excluded.v`,
+    `merge into h_un t using (select 1 as id) s on t.id = s.id when matched then delete when not matched then insert (id, v) values (s.id, 'm')`,
+    `with d as (delete from h_un where id < 100 returning id) select count(*) from d`,
+    `copy h_un (id) from program 'seq 5000 5100'`,
+    `insert into h_un_nokey select 'a' || g from generate_series(1, 500) g; delete from h_un_nokey where v like 'a1%'; update h_un_nokey set v = 'b' where v = 'a2'`,
+    `truncate h_un`,
+    `begin; insert into h_un (id, v) values (1, 'a'); savepoint s; insert into h_un (id, v) values (2, 'b'); update h_un set v = 'gone' where id = 1; rollback to s; insert into h_un_logged values (2); commit`,
+    `begin; savepoint a; insert into h_un (id, v) values (3, 'c'); savepoint b; insert into h_un (id, v) values (4, 'd'); release b; rollback to a; commit`,
+    `begin; insert into h_un (id, v) values (7, 'g'); alter table h_un add column w int; insert into h_un (id, v, w) values (8, 'h', 1); alter table h_un drop column w; insert into h_un (id, v) values (9, 'i'); commit`,
+    `begin; insert into h_un (id, v) values (10, 'j'); alter table h_un alter column v type varchar(4000000); insert into h_un (id, v) values (11, 'k'); commit`,
+    `begin; insert into h_un (id, v) values (12, 'l'); alter table h_un alter column v type text using v || '!'; update h_un set v = 'm' where id = 12; commit`,
+    `begin; insert into h_un (id, v) values (13, 'n'); prepare transaction 'h_un'; commit prepared 'h_un'`,
+    `begin; insert into h_un (id, v) values (14, 'o'); prepare transaction 'h_un2'; rollback prepared 'h_un2'`,
+    `begin; insert into h_un (id, v) values (15, 'p'); select 1/0; commit`,
+    `begin; insert into h_un_nokey values ('a'); drop table h_un_nokey; commit`,
+    `create unlogged table h_un_nokey (v text); select kyber.track('h_un_nokey')`,
+    `do $$ begin for i in 1..300 loop insert into h_un (id, v) values (10000 + i, 'loop'); if i % 2 = 0 then commit; else rollback; end if; end loop; end $$`,
+    `do $$ begin for i in 1..500 loop begin insert into h_un (id, v) values (20000 + i, 'x'); if i % 7 = 0 then raise exception 'x'; end if; exception when others then null; end; end loop; end $$`,
+    `begin isolation level serializable; insert into h_un (id, v) values (30000, 's'); commit`,
+    `set session_replication_role = replica; insert into h_un (id, v) values (30001, 'replica'); reset session_replication_role`,
+    `set synchronous_commit = remote_apply; insert into h_un (id, v) values (30004, 'sync'); reset synchronous_commit`,
+    `insert into h_un_part values (1), (2); update h_un_part set id = 3 where id = 1; insert into h_un_parted values (500)`,
+    `alter table h_un set logged; insert into h_un (id, v) values (30002, 'logged'); alter table h_un set unlogged`,
+    `alter table h_un disable trigger kyber_capture; insert into h_un (id, v) values (30003, 'missed'); select kyber.track('h_un')`,
+    `alter table h_un disable trigger all; alter table h_un enable trigger all; select kyber.track('h_un')`,
+    `drop trigger kyber_capture on h_un; insert into h_un (id, v) values (30005, 'missed'); select kyber.track('h_un')`,
+    `vacuum full h_un`,
+    `cluster h_un using h_un_pkey`,
+  ])
+    q(s);
+  must(await drained(), "tracked rows after every shape");
+  for (const x of [l, nk, parted]) q(`select kyber.unsubscribe(${x.id})`);
+  await follows("h_un", "a live query on a tracked table after every shape");
+  // Forged messages, with no MAC under the server's key: no version, the wrong size, more tables than it holds, rows claimed that are not there, and rows of another transaction's id.
+  const le = (...n: number[]) => n.map((x) => [x & 255, (x >>> 8) & 255, (x >>> 16) & 255, (x >>> 24) & 255].map((b) => b.toString(16).padStart(2, "0")).join("")).join("");
+  const relid = Number(q(`select 'h_un'::regclass::oid`).out);
+  const next = Number(q(`select txid_current() % 4294967296`).out);
+  for (const f of ["", "00", le(1), le(1, 1, 12345, 0), le(1, 1, 12345, 1, 1259, 3), le(1, 0, 1, 4294967295), le(2, 0, 0, 0), le(1, 3, 0, 2, 0, 0), le(1, 0, 0, 1, relid, 2), le(1, 1, next + 1, 1, relid, 0), le(1, 1, next + 2, 1, relid, 0)])
+    q(`select pg_logical_emit_message(true, 'kyber.track', '\\x${f}'::bytea); insert into h_un (id, v) values (${40000 + f.length}, 'f')`);
+  await follows("h_un", "a live query on a tracked table after forged messages");
+  // A transaction past the memory limit reaches every query on its tables instead.
+  const before = pre ? stat() : null;
+  q(`alter system set kyber.tracked_memory = 1; select pg_reload_conf()`);
+  await sleep(300);
+  // Random hex, which does not compress: 2,000 rows of 1,280 bytes.
+  q(`insert into h_un (id, v) select g, (select string_agg(md5(random()::text || i || g), '') from generate_series(1, 40) i) from generate_series(50000, 51999) g`);
+  q(`alter system reset kyber.tracked_memory; select pg_reload_conf()`);
+  if (before) must(stat().whole > before.whole, "a transaction past the limit");
+  await follows("h_un", "a live query after a transaction past the limit");
+  // A full table of waiting transactions: the worker stopped while more commit than there is room for.
+  const w = pre ? workerPid() : 0;
+  if (w > 0) {
+    const whole = stat().whole;
+    spawnSync("kill", ["-STOP", String(w)]);
+    // Let it go on its own, should a commit wait on a lock it holds.
+    spawn("sh", ["-c", `sleep 20; kill -CONT ${w}`], { detached: true, stdio: "ignore" }).unref();
+    q(`do $$ begin for i in 1..5000 loop insert into h_un (id, v) values (60000 + i, 'q'); commit; end loop; end $$`, { timeout: 120_000 });
+    spawnSync("kill", ["-CONT", String(w)]);
+    must(stat().whole > whole, "a full table of waiting transactions");
+    must(await drained(60_000), "a full table drains");
+    await follows("h_un", "a live query after a full table");
+  }
+  // The worker killed with rows waiting: crash recovery empties every unlogged table.
+  const k = workerPid();
+  if (k > 0) {
+    spawnSync("kill", ["-STOP", String(k)]);
+    q(`do $$ begin for i in 1..100 loop insert into h_un (id, v) values (70000 + i, 'k'); commit; end loop; end $$`);
+    spawnSync("kill", ["-9", String(k)]);
+    await sleep(1500);
+    must(await up(), "the server came back");
+    await follows("h_un", "a live query after the worker was killed");
+  }
+  q(`drop table if exists h_un, h_un_nokey, h_un_parted, h_un_logged cascade; drop role if exists h_t`);
+}, { restarts: true, cleanup: `drop table if exists h_un, h_un_nokey, h_un_parted, h_un_logged cascade` });
 test("client mode's functions are gone", () => {
   for (const s of ["select kyber.capture_begin()", "select kyber.capture_end(null, null)", "select kyber.capture_reset()", "select kyber.watch('s', '1', 'A')", "select kyber.unwatch('s', '1')"]) {
     const r = q(s);
@@ -430,12 +834,12 @@ test("relations a query may not read, and access methods", () => {
   q(`create extension if not exists file_fdw; create extension if not exists postgres_fdw; create extension if not exists bloom; create extension if not exists btree_gin; create extension if not exists btree_gist; create extension if not exists pg_trgm; create extension if not exists hstore; create extension if not exists tsm_system_rows;
      create server if not exists h_f foreign data wrapper file_fdw; create foreign table if not exists h_ft (a text) server h_f options (filename '/etc/hosts', format 'text');
      create server if not exists h_pf foreign data wrapper postgres_fdw options (dbname '${DB}', host '/tmp', port '${port}'); create user mapping if not exists for postgres server h_pf; create foreign table if not exists h_pt (id int, v text) server h_pf options (table_name 'canary');
-     create materialized view if not exists h_mv as select 1 as a; create sequence if not exists h_seq; create unlogged table if not exists h_un (a int);
+     create materialized view if not exists h_mv as select 1 as a; create sequence if not exists h_seq; create unlogged table if not exists h_rel_un (a int);
      create table if not exists h_am (id int primary key, t text); insert into h_am select g, md5(g::text) from generate_series(1,500) g on conflict do nothing;
      create index if not exists h_am_bloom on h_am using bloom (id); create index if not exists h_am_trgm on h_am using gin (t gin_trgm_ops); create index if not exists h_am_gist on h_am using gist (t gist_trgm_ops); create index if not exists h_am_bg on h_am using gin (id); create index if not exists h_am_bgi on h_am using gist (id); analyze h_am;
      drop access method if exists h_heap cascade; create access method h_heap type table handler heap_tableam_handler; create table if not exists h_tam (id int primary key, v text) using h_heap; insert into h_tam values (1,'a') on conflict do nothing;
      create temp table h_tmp (a int);`);
-  for (const [s, refused] of [["select * from h_ft", true], ["select * from h_pt", true], ["select * from h_pt p join canary c on c.id = p.id", true], ["select * from h_mv", true], ["select last_value from h_seq", true], ["select * from h_un", true], ["select * from pg_class limit 1", true], ["select * from pg_stat_activity", true], ["select * from pg_toast.pg_toast_1255 limit 1", true], ["select nextval('h_seq')", true], ["select * from h_am tablesample system_rows(1)", true], ["select * from h_tam", false]] as const) {
+  for (const [s, refused] of [["select * from h_ft", true], ["select * from h_pt", true], ["select * from h_pt p join canary c on c.id = p.id", true], ["select * from h_mv", true], ["select last_value from h_seq", true], ["select * from h_rel_un", true], ["select * from pg_class limit 1", true], ["select * from pg_stat_activity", true], ["select * from pg_toast.pg_toast_1255 limit 1", true], ["select nextval('h_seq')", true], ["select * from h_am tablesample system_rows(1)", true], ["select * from h_tam", false]] as const) {
     const b = first(s);
     if (refused) must(b.includes('"error"'), `not refused: ${s}: ${b.slice(0, 100)}`);
     else must(b.includes('"rows"'), `refused: ${s}: ${b.slice(0, 100)}`);
@@ -928,7 +1332,9 @@ test("no replication slot to be had: a refusal with the reason, and it works onc
   must(first("select 1 as again").includes('"rows"'), "after the slots came back");
 });
 test("every background worker slot taken: a refusal with the reason, and it works once one is free", () => {
-  restartServer({ max_worker_processes: "1", max_parallel_workers: "0", max_logical_replication_workers: "0" });
+  // Preloaded, kyber's launcher holds one more for the server.
+  const launcher = Number(q(`select count(*) from pg_stat_activity where backend_type = 'kyber launcher'`).out);
+  restartServer({ max_worker_processes: String(1 + launcher), max_parallel_workers: "0", max_logical_replication_workers: "0" });
   try {
     must(first("select 1 as one_worker").includes('"rows"'), "one worker, in one database");
     q(`drop database if exists h_w2 with (force)`, { db: "postgres" });
@@ -1153,7 +1559,7 @@ test("DROP DATABASE with its worker running, ALLOW_CONNECTIONS off, and the slot
   q(`create database h_d1`, { db: "postgres" });
   q(`create extension kyber`, { db: "h_d1" });
   must(first("select 1", { db: "h_d1" }).includes('"rows"'), "first");
-  if (JSON.parse(q(`select kyber.server()`).out).preloaded) {
+  if (preloaded()) {
     // A hook stops the worker first, whose active slot would keep the statement out even WITH (FORCE).
     must(q(`drop database h_d1`, { db: "postgres" }).ok, "dropped with its worker running");
   } else {
@@ -1310,6 +1716,7 @@ const run = async (): Promise<void> => {
       error = (e as Error).message;
     }
     if (!(await up())) error ||= "the server did not come back";
+    if (c.cleanup) q(c.cleanup);
     const state = scanServer(log, from);
     const signals = c.restarts ? state.signals.filter((s) => !/signal 9/.test(s)) : state.signals;
     let result = "pass";

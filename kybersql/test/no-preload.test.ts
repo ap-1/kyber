@@ -275,6 +275,52 @@ describe("no preload: CREATE EXTENSION is the whole install", { skip: skipped, c
     await live.close();
   });
 
+  test("expiry and connections: installed by CREATE EXTENSION, refused with what to do until kyber is preloaded, and a dump's rows restored all the same", { timeout: 60_000 }, async () => {
+    const { sql } = await fresh();
+    assert.deepEqual(await sql.query("select relid::text, attname::text from kyber.expirations"), [{ relid: "kyber.proxies", attname: "expires_at" }]);
+    await sql.query("create table e (ends timestamptz)");
+    await sql.query("create index on e (ends)");
+    await assert.rejects(sql.query("select kyber.expiry('e', 'ends')"), /expiry needs kyber in shared_preload_libraries/);
+    // Ending it needs no sweeper.
+    assert.deepEqual(await sql.query("select kyber.expiry('e', null) as c"), [{ c: null }]);
+    await assert.rejects(sql.query("select kyber.open_proxy()"), /expiry and connections need kyber in shared_preload_libraries/);
+    assert.equal((await sql.query("select 1 from kyber.proxies")).length, 0);
+    // A restore writes kyber's tables as their owner, which fires their triggers as any insert does: the rows wait for a sweeper.
+    await sql.query("insert into kyber.proxies (token_hash, lapse, expires_at) values ('\\x00', '1 minute', now())");
+    await sql.query("insert into kyber.expirations (relid, attname) values ('e'::regclass, 'ends')");
+    assert.equal((await sql.query("select 1 from kyber.proxies")).length, 1);
+    await sql.query("delete from kyber.expirations where relid = 'e'::regclass");
+    await sql.query("delete from kyber.proxies");
+    assert.deepEqual(await sql.query("select kyber.connection_id() as id"), [{ id: null }]);
+    assert.equal((await admin.query("select 1 from pg_stat_activity where backend_type like 'kyber %'")).length, 0, "no launcher, no sweeper");
+  });
+
+  test("coalesced writes: refused with what to do until kyber is preloaded, and a table's writes written at once", { timeout: 60_000 }, async () => {
+    const { sql } = await fresh();
+    await sql.query("create table c (id int primary key, x int)");
+    await assert.rejects(sql.query("select kyber.loss_window('c', '50 ms', coalesced => true)"), /a loss window needs kyber in shared_preload_libraries/);
+    await sql.query("insert into c values (1, 1)");
+    await sql.query("update c set x = 2 where id = 1");
+    assert.deepEqual(await sql.query("select id, x from c"), [{ id: 1, x: 2 }]);
+  });
+
+  test("a tracked unlogged table: live queries read it, each write reaching every query on the table", { timeout: 60_000 }, async () => {
+    const { sql } = await fresh();
+    await sql.query("create unlogged table u (id int primary key, room int)");
+    await sql.query("create index on u (room)");
+    await sql.query("select kyber.track('u')");
+    const text = "select id from u where room = 1 order by id";
+    const live = await sql.watch(text, []);
+    await live.sync();
+    for (const w of ["insert into u values (1, 1)", "insert into u values (2, 2)", "update u set room = 1 where id = 2", "delete from u where id = 1", "truncate u"]) {
+      await sql.query(w);
+      await live.sync();
+      assert.deepEqual(live.data, await sql.query(text), `after ${w}`);
+    }
+    assert.equal((await server(sql)).tracked, undefined, "no rows wait in shared memory without the preload");
+    await live.close();
+  });
+
   test("max_worker_processes full: a live query is refused with what to raise, and starts once there is room", { timeout: 120_000 }, async (t) => {
     const { name, sql } = await fresh();
     const made: Postgres[] = [];
@@ -301,5 +347,34 @@ describe("no preload: CREATE EXTENSION is the whole install", { skip: skipped, c
     await endWorkers();
     const again = await sql.watch("select 1 as one");
     await again.close();
+  });
+
+  test("every worker slot taken a moment longer, as by workers ending after a run of recovery conflicts: a live query waits for one", { timeout: 120_000 }, async () => {
+    const { name, sql } = await fresh();
+    // The seven slots a default server has free, each taken by another database's worker.
+    const holders: Postgres[] = [];
+    const lives = [];
+    for (let i = 0; i < 7; i++) {
+      const db = `${name}_h${i}`;
+      await admin.query(`create database ${db}`);
+      databases.push(db);
+      const c = client(at(db), { max: 2 });
+      holders.push(c);
+      await c.query("create extension kyber");
+      lives.push(await c.watch("select 1 as one"));
+    }
+    const asked = Date.now();
+    const waiting = sql.watch<{ v: number }>("select v from t where id = 1", []);
+    await sleep(500);
+    await lives[0]!.close();
+    await holders[0]!.end();
+    await admin.query(`select pg_terminate_backend(pid) from pg_stat_activity where backend_type = 'kyber worker' and datname = '${name}_h0'`);
+    const live = await waiting;
+    assert.ok(Date.now() - asked >= 500, "started with every slot taken");
+    await sql.query("update t set v = 1 where id = 1");
+    await live.sync({ timeout: 30_000 });
+    assert.deepEqual(live.data, [{ v: 1 }]);
+    await live.close();
+    await Promise.all(lives.slice(1).map((l) => l.close()));
   });
 });

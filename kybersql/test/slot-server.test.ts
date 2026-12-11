@@ -592,7 +592,7 @@ describe("the worker's slot, on a server of its own", { skip: skipped, concurren
     const db = open(name);
     const held = client(at(name), { max: 1 });
     try {
-      // A window of three rows whose driving row has 5000 partners: a run reads three of them, a probe for that row all 5000.
+      // A window of three rows whose driving row has 5000 partners: a run reads three of them, a probe for that row all 5000. Its changes leave the rows as they were, since a statement whose every change replaces its whole result rests off the path.
       await db.query("create table items (id int primary key, title text not null)");
       await db.query("create table tags (item int not null, name text not null)");
       await db.query("create index on tags (item, name)");
@@ -600,7 +600,7 @@ describe("the worker's slot, on a server of its own", { skip: skipped, concurren
       await db.query("insert into tags select 1, 'n' || lpad(g::text, 5, '0') from generate_series(1, 5000) g");
       await db.query("insert into tags select g, 'n' from generate_series(2, 100) g");
       await db.query("analyze items, tags");
-      const text = "select i.id, i.title, t.name from items i join tags t on t.item = i.id order by i.id, t.name limit 3";
+      const text = "select i.id, t.name from items i join tags t on t.item = i.id order by i.id, t.name limit 3";
       const live = await db.watch(text, []);
       // A change to tags (which has no replica identity) runs: the first prepares the kept plan, the second records a warm run_cost without planning the probe yet.
       await db.query("update tags set name = name where item = 2");

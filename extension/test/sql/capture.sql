@@ -55,6 +55,9 @@ CALL live($$SELECT id FROM items WHERE at > now()$$);
 CALL live($$SELECT id FROM items WHERE at > CURRENT_TIMESTAMP$$);
 CALL live($$SELECT random()$$);
 CALL live($$SELECT * FROM scratch$$);
+-- Tracked, it is read as any other table, and a write to it reaches the query.
+SELECT kyber.track('scratch');
+CALL live($$SELECT * FROM scratch$$, write => $$INSERT INTO scratch VALUES (1)$$);
 CALL live($$SELECT * FROM counts$$);
 CALL live($$SELECT count(*) FROM pg_class$$);
 

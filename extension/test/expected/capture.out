@@ -83,9 +83,22 @@ CALL live($$SELECT random()$$);
 (1 row)
 
 CALL live($$SELECT * FROM scratch$$);
-                                              outcome                                              
----------------------------------------------------------------------------------------------------
- The query reads public.scratch, an unlogged table, whose changes logical decoding does not report
+                                                                      outcome                                                                      
+---------------------------------------------------------------------------------------------------------------------------------------------------
+ The query reads public.scratch, an unlogged table, whose changes logical decoding does not report: select kyber.track('public.scratch') tracks it
+(1 row)
+
+-- Tracked, it is read as any other table, and a write to it reaches the query.
+SELECT kyber.track('scratch');
+ track 
+-------
+ 
+(1 row)
+
+CALL live($$SELECT * FROM scratch$$, write => $$INSERT INTO scratch VALUES (1)$$);
+ outcome 
+---------
+ 1 edits
 (1 row)
 
 CALL live($$SELECT * FROM counts$$);

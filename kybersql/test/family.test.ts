@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { setTimeout as sleep } from "node:timers/promises";
 import { after, before, describe, test, type TestContext } from "node:test";
-import { LiveError, Postgres } from "../src/index.ts";
+import { LiveError, type LiveQuery, Postgres } from "../src/index.ts";
 import { dropWithWorker, liveSkip } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
@@ -548,6 +548,7 @@ describe("queries that differ by parameters or identity", { skip }, () => {
     test("a row the delta path took out of a read set, and a run read again, still reaches its query", async (t) => {
       await admin.query("alter database kyber_test_family set kyber.delta_path = on");
       await restartWorker();
+      let live: LiveQuery<{ id: number }[]> | undefined;
       try {
         await sql.query("create table comes_back (id int primary key, owner int not null) with (autovacuum_enabled = false)");
         await sql.query("create index on comes_back (owner)");
@@ -558,11 +559,17 @@ describe("queries that differ by parameters or identity", { skip }, () => {
         const [first] = closing(t, [await sql.watch("select id from comes_back where id = 1")]);
         await first.sync();
         await first.close();
-        const [live] = closing(t, [await sql.watch<{ id: number }>("select id from comes_back where owner = 1 order by id", [], { key: (r) => r.id })]);
-        // A result is delivered before the worker publishes its counts.
-        const onPath = async () => ((await server()) as unknown as { delta_queries: number }).delta_queries;
-        for (const deadline = Date.now() + 10_000; (await onPath()) !== 1 && Date.now() < deadline; await sleep(50));
-        assert.equal(await onPath(), 1);
+        live = await sql.watch<{ id: number }>("select id from comes_back where owner = 1 order by id", [], { key: (r) => r.id });
+        // A result is delivered before the worker publishes its counts. A run an invalidation met, an autovacuum's on a busy server, leaves its query off the path until its next run, which counts it in delta_revalidations.
+        const paths = async () => (await server()) as unknown as { delta_queries: number; delta_revalidations: number };
+        for (let tries = 0; ; tries++) {
+          const before = await paths();
+          for (const deadline = Date.now() + 5_000; (await paths()).delta_queries !== 1 && Date.now() < deadline; await sleep(50));
+          if ((await paths()).delta_queries === 1) break;
+          await sql.query("update comes_back set owner = owner where id = 1");
+          await live.sync();
+          assert.ok(tries < 5 && (await paths()).delta_revalidations > before.delta_revalidations, "on the delta path after its first run");
+        }
         // Out, by the change alone, which takes its key from what the worker holds.
         await sql.query("update comes_back set owner = 2 where id = 2");
         await live.sync();
@@ -575,8 +582,9 @@ describe("queries that differ by parameters or identity", { skip }, () => {
         await sql.query("update comes_back set owner = 3 where id = 2");
         await live.sync();
         assert.deepEqual(live.data, [{ id: 1 }]);
-        await live.close();
       } finally {
+        // Closed whatever happened: left open, it would subscribe again to the next test's worker.
+        await live?.close();
         await admin.query("alter database kyber_test_family set kyber.delta_path = off");
         await restartWorker();
       }

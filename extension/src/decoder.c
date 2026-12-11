@@ -222,6 +222,7 @@ typedef struct Watcher
 	dlist_node	scan_node;		/* on its relation's scan list, when not indexed */
 	bool		scanned;
 	bool		indexed;
+	bool		full;			/* indexed by its ranges alone, as a read set by whole rows ('F'): a change's old row is looked up too */
 	uint64		checked;		/* the change it was last checked against */
 	struct ByRel *br;
 	DSub	   *sub;
@@ -244,6 +245,7 @@ typedef struct ByRel
 	dlist_head	watchers;		/* every read set on it */
 	dlist_head	scan;			/* read sets each change is checked against one by one */
 	int			nindexed;		/* read sets in the indexes instead */
+	int			nfull;			/* of those, read sets by whole rows, which key nothing */
 	List	   *groups;			/* ValueGroup */
 	int			nkeyed;			/* indexed read sets, which all key their rows on: */
 	int			nkeyatts;
@@ -531,6 +533,7 @@ byrel_for(State *st, Oid relid)
 		dlist_init(&br->watchers);
 		dlist_init(&br->scan);
 		br->nindexed = 0;
+		br->nfull = 0;
 		br->groups = NIL;
 		br->nkeyed = 0;
 		br->nkeyatts = 0;
@@ -566,21 +569,26 @@ same_key_columns(ByRel *br, DRel *rel)
 		memcmp(br->keytypes, rel->keytypes, sizeof(Oid) * rel->nkeyatts) == 0;
 }
 
-/* Puts a read set keyed by row in the indexes, when every one of its ranges can be; false when not. */
+/*
+ * Puts a read set in the indexes, when every one of its ranges can be; false when not. One keyed by
+ * row ('K') is found by a change's new row and its key; one by whole rows ('F'), by its new row and
+ * its old one, which is whole.
+ */
 static bool
 index_watcher(State *st, ByRel *br, Watcher *w)
 {
 	DRel	   *rel = w->rel;
 	int			nranges = list_length(rel->ranges);
+	bool		full = rel->mode == 'F';
 	ValueGroup *chosen;
 	uint64	   *hashes;
 	ListCell   *lc;
 	int			i = 0;
 	MemoryContext old;
 
-	if (rel->coarse || rel->mode != 'K' || !rel->keyed)
+	if (rel->coarse || !(full || (rel->mode == 'K' && rel->keyed)))
 		return false;
-	if (br->nkeyed > 0 && !same_key_columns(br, rel))
+	if (!full && br->nkeyed > 0 && !same_key_columns(br, rel))
 		return false;
 	chosen = palloc0(sizeof(ValueGroup) * Max(nranges, 1));
 	hashes = palloc0(sizeof(uint64) * Max(nranges, 1));
@@ -627,7 +635,12 @@ index_watcher(State *st, ByRel *br, Watcher *w)
 			hashes[i] = hash_combine64(hashes[i], values[j]);
 		i++;
 	}
-	if (br->nkeyed++ == 0)
+	if (full)
+	{
+		br->nfull++;
+		w->full = true;
+	}
+	else if (br->nkeyed++ == 0)
 	{
 		br->nkeyatts = rel->nkeyatts;
 		memcpy(br->keyatts, rel->keyatts, sizeof(AttrNumber) * rel->nkeyatts);
@@ -667,7 +680,7 @@ index_watcher(State *st, ByRel *br, Watcher *w)
 		w->groups = lappend(w->groups, g);
 		MemoryContextSwitchTo(old);
 	}
-	for (i = 0; i < rel->nkeys; i++)
+	for (i = 0; i < (full ? 0 : rel->nkeys); i++)
 	{
 		KeyKey		kk;
 
@@ -752,7 +765,10 @@ unindex_sub(State *st, DSub *sub)
 		if (w->indexed)
 		{
 			w->br->nindexed--;
-			w->br->nkeyed--;
+			if (w->full)
+				w->br->nfull--;
+			else
+				w->br->nkeyed--;
 		}
 		foreach(ec, w->entries)
 		{
@@ -2023,6 +2039,7 @@ typedef struct ChangeView
 	bool		unusable;
 	uint64		key_hash64;		/* as the index by key does */
 	KyberChange *change;		/* what the worker's delta path holds of it, made once */
+	bool		whole_old;		/* its old row is whole whatever the table's replica identity: a tracked table's (track.c) */
 } ChangeView;
 
 /* A row of the change, deformed once. */
@@ -2155,7 +2172,7 @@ reaches(State *st, DRel *rel, ChangeView *v)
 	if (rel->mode == 'K' && key_known(st, v, rel))
 		return true;
 	/* Old rows that were whole when captured are keys-only since: nothing says where the row was. */
-	if (rel->mode == 'F' && v->relation->rd_rel->relreplident != REPLICA_IDENTITY_FULL && !v->insert)
+	if (rel->mode == 'F' && !v->whole_old && v->relation->rd_rel->relreplident != REPLICA_IDENTITY_FULL && !v->insert)
 		return true;
 	return false;
 }
@@ -2674,17 +2691,42 @@ group_hash(ValueGroup *g, TupleDesc desc, Datum *values, bool *nulls, uint64 *ha
 	return true;
 }
 
-static void
-kyber_change(LogicalDecodingContext *ctx, ReorderBufferTXN *txn, Relation relation, ReorderBufferChange *change)
+/* Checks the read sets the index by value holds for a change's new row, or its old one: false when a group cannot place the row. */
+static bool
+check_by_value(State *st, ByRel *br, ChangeView *v, bool old_row)
 {
-	State	   *st = ctx->output_plugin_private;
+	Datum	   *values;
+	bool	   *nulls;
+	ListCell   *lc;
+
+	view_row(v, old_row, &values, &nulls);
+	foreach(lc, br->groups)
+	{
+		ValueKey	vk;
+		bool		none = false;
+
+		memset(&vk, 0, sizeof(vk));
+		vk.relid = br->relid;
+		vk.signature = ((ValueGroup *) lfirst(lc))->signature;
+		if (!group_hash(lfirst(lc), v->desc, values, nulls, &vk.hash, &none))
+			return false;
+		/* A NULL satisfies no equality, so no range of this group holds. */
+		if (!none)
+			check_bucket(st, st->by_value, &vk, v);
+	}
+	return true;
+}
+
+/* A change to a row, decoded or captured (kyber_message), against the read sets on its table. */
+static void
+match_change(State *st, Relation relation, HeapTuple newt, HeapTuple oldt, bool insert, bool whole_old)
+{
 	Oid			relid = RelationGetRelid(relation);
 	ByRel	   *br;
 	dlist_iter	iter;
 	MemoryContext old;
 	ChangeView	view = {0};
 
-	note_written(st, relid);
 	dlist_foreach(iter, &st->all)
 		hit(st, dlist_container(DSub, all_node, iter.cur));
 	br = hash_search(st->byrel, &relid, HASH_FIND, NULL);
@@ -2692,9 +2734,10 @@ kyber_change(LogicalDecodingContext *ctx, ReorderBufferTXN *txn, Relation relati
 		return;
 	view.relation = relation;
 	view.desc = RelationGetDescr(relation);
-	view.newt = CHANGE_NEW(change);
-	view.oldt = CHANGE_OLD(change);
-	view.insert = change->action == REORDER_BUFFER_CHANGE_INSERT;
+	view.newt = newt;
+	view.oldt = oldt;
+	view.insert = insert;
+	view.whole_old = whole_old;
 	st->stamp++;
 	old = MemoryContextSwitchTo(st->change_cxt);
 	dlist_foreach(iter, &br->scan)
@@ -2703,29 +2746,16 @@ kyber_change(LogicalDecodingContext *ctx, ReorderBufferTXN *txn, Relation relati
 	{
 		/* A change the indexes cannot place is checked against every indexed read set. */
 		bool		every = view.newt == NULL && view.oldt == NULL;
-		ListCell   *lc;
 
 		if (!every && view.newt)
+			every = !check_by_value(st, br, &view, false);
+		/* A read set by whole rows is found by the old row as well, when the change holds it whole; otherwise nothing says where the row was. */
+		if (!every && br->nfull > 0 && !view.insert)
 		{
-			Datum	   *values;
-			bool	   *nulls;
-
-			view_row(&view, false, &values, &nulls);
-			foreach(lc, br->groups)
-			{
-				ValueKey	vk;
-				bool		none = false;
-
-				memset(&vk, 0, sizeof(vk));
-				vk.relid = relid;
-				vk.signature = ((ValueGroup *) lfirst(lc))->signature;
-				every = !group_hash(lfirst(lc), view.desc, values, nulls, &vk.hash, &none);
-				if (every)
-					break;
-				/* A NULL satisfies no equality, so no range of this group holds. */
-				if (!none)
-					check_bucket(st, st->by_value, &vk, &view);
-			}
+			if (view.oldt == NULL || (!view.whole_old && relation->rd_rel->relreplident != REPLICA_IDENTITY_FULL))
+				every = true;
+			else
+				every = !check_by_value(st, br, &view, true);
 		}
 		if (!every && br->nkeyed > 0)
 		{
@@ -2750,12 +2780,13 @@ kyber_change(LogicalDecodingContext *ctx, ReorderBufferTXN *txn, Relation relati
 					check(st, w, &view);
 			}
 #ifdef KYBER_CHECK_INDEX
-		/* A build for the oracle: the indexes never leave out a read set the change reaches. */
+		/* A build for the oracle: the indexes never leave out a read set the change reaches. A match the plugin only presumes, for a term too large to ask (term_presumed), is no miss: the index compared the bytes. */
 		dlist_foreach(iter, &br->watchers)
 		{
 			Watcher    *w = dlist_container(Watcher, node, iter.cur);
 
-			if (w->indexed && w->sub->hit_xid != st->full && reaches(st, w->rel, &view))
+			term_presumed = false;
+			if (w->indexed && w->sub->hit_xid != st->full && reaches(st, w->rel, &view) && !term_presumed)
 				elog(PANIC, "kyber: the index by value left out read set " INT64_FORMAT, w->sub->id);
 		}
 #endif
@@ -2764,6 +2795,221 @@ kyber_change(LogicalDecodingContext *ctx, ReorderBufferTXN *txn, Relation relati
 	MemoryContextReset(st->change_cxt);
 	if (view.change)
 		kyber_change_release(view.change);
+}
+
+static void
+kyber_change(LogicalDecodingContext *ctx, ReorderBufferTXN *txn, Relation relation, ReorderBufferChange *change)
+{
+	State	   *st = ctx->output_plugin_private;
+
+	note_written(st, RelationGetRelid(relation));
+	match_change(st, relation, CHANGE_NEW(change), CHANGE_OLD(change), change->action == REORDER_BUFFER_CHANGE_INSERT, false);
+}
+
+/* Every read set on a table, as a TRUNCATE reaches them. */
+static void
+reach_table(State *st, Oid relid)
+{
+	ByRel	   *br = hash_search(st->byrel, &relid, HASH_FIND, NULL);
+	dlist_iter	iter;
+
+	if (br == NULL)
+		return;
+	dlist_foreach(iter, &br->watchers)
+		hit(st, dlist_container(Watcher, node, iter.cur)->sub);
+}
+
+/* A table a tracked transaction wrote, opened under the catalog as decoding has it at the transaction's commit. */
+typedef struct TrackedRel
+{
+	Oid			relid;
+	Relation	rel;			/* NULL: gone, so every query on it is reached */
+	bool		reached;		/* every query on it already is */
+} TrackedRel;
+
+static TrackedRel *
+tracked_rel(List **rels, Oid relid)
+{
+	ListCell   *lc;
+	TrackedRel *t;
+
+	foreach(lc, *rels)
+		if (((TrackedRel *) lfirst(lc))->relid == relid)
+			return lfirst(lc);
+	t = palloc0(sizeof(TrackedRel));
+	t->relid = relid;
+	t->rel = RelationIdGetRelation(relid);
+	*rels = lappend(*rels, t);
+	return t;
+}
+
+/* Whether the shape record at `offset` is the table's, and reads as its descriptor does now: each column's type, a dropped one as InvalidOid. */
+static bool
+shape_reads(const char *rows, Size bytes, uint32 offset, Oid relid, TupleDesc desc)
+{
+	const KyberTrackRecord *shape = (const KyberTrackRecord *) (rows + offset);
+	const Oid  *types = (const Oid *) (rows + offset + KYBER_TRACK_HEADER);
+	int			i;
+
+	if (offset % MAXIMUM_ALIGNOF != 0 || offset > bytes - KYBER_TRACK_HEADER || shape->len > bytes - offset ||
+		shape->kind != KYBER_TRACK_SHAPE || shape->relid != relid || shape->shape != (uint32) desc->natts ||
+		shape->len < KYBER_TRACK_HEADER + sizeof(Oid) * desc->natts)
+		return false;
+	for (i = 0; i < desc->natts; i++)
+	{
+		Form_pg_attribute a = TupleDescAttr(desc, i);
+
+		if (types[i] != (a->attisdropped ? InvalidOid : a->atttypid))
+			return false;
+	}
+	return true;
+}
+
+/* Whether a row record's lengths hold together for its kind. */
+static bool
+row_holds(const KyberTrackRecord *r)
+{
+	if (KYBER_TRACK_HEADER + MAXALIGN(r->oldlen) + MAXALIGN(r->newlen) != r->len)
+		return false;
+	if ((r->oldlen != 0 && r->oldlen < SizeofHeapTupleHeader) || (r->newlen != 0 && r->newlen < SizeofHeapTupleHeader))
+		return false;
+	switch (r->kind)
+	{
+		case KYBER_TRACK_INSERT:
+			return r->oldlen == 0 && r->newlen != 0;
+		case KYBER_TRACK_UPDATE:
+			return r->oldlen != 0 && r->newlen != 0;
+		case KYBER_TRACK_DELETE:
+			return r->oldlen != 0 && r->newlen == 0;
+		default:
+			return false;
+	}
+}
+
+/*
+ * The rows of a tracked transaction, as track.c copied them, each matched as a decoded change is. A
+ * table they cannot be read against (gone by the commit, or of another shape than the one they were
+ * copied by, which a change to it in the same transaction also reaches its queries for) reaches
+ * every query on it instead. Records that do not hold together reach every query on every table.
+ */
+static void
+match_tracked_rows(State *st, const char *rows, Size bytes)
+{
+	List	   *rels = NIL;
+	ListCell   *lc;
+	Size		at = 0;
+	uint32		last_shape = PG_UINT32_MAX;
+	Oid			last_relid = InvalidOid;
+	bool		last_reads = false;
+
+	while (at < bytes)
+	{
+		const KyberTrackRecord *r = (const KyberTrackRecord *) (rows + at);
+		TrackedRel *t;
+
+		if (bytes - at < KYBER_TRACK_HEADER || r->len < KYBER_TRACK_HEADER || r->len > bytes - at || r->len != MAXALIGN(r->len))
+		{
+			reach_everything(st);
+			break;
+		}
+		at += r->len;
+		if (r->kind == KYBER_TRACK_SHAPE)
+			continue;
+		t = tracked_rel(&rels, r->relid);
+		if (t->reached)
+			continue;
+		if (r->shape != last_shape || r->relid != last_relid)
+		{
+			last_shape = r->shape;
+			last_relid = r->relid;
+			last_reads = t->rel != NULL && shape_reads(rows, bytes, r->shape, r->relid, RelationGetDescr(t->rel));
+		}
+		if (!last_reads || !row_holds(r))
+		{
+			t->reached = true;
+			reach_table(st, r->relid);
+			continue;
+		}
+		{
+			const char *data = (const char *) r + KYBER_TRACK_HEADER;
+			HeapTupleData oldt;
+			HeapTupleData newt;
+
+			oldt.t_len = r->oldlen;
+			ItemPointerSetInvalid(&oldt.t_self);
+			oldt.t_tableOid = r->relid;
+			oldt.t_data = (HeapTupleHeader) data;
+			newt.t_len = r->newlen;
+			ItemPointerSetInvalid(&newt.t_self);
+			newt.t_tableOid = r->relid;
+			newt.t_data = (HeapTupleHeader) (data + MAXALIGN(r->oldlen));
+			match_change(st, t->rel, r->newlen > 0 ? &newt : NULL, r->oldlen > 0 ? &oldt : NULL, r->kind == KYBER_TRACK_INSERT, true);
+		}
+	}
+	foreach(lc, rels)
+		if (((TrackedRel *) lfirst(lc))->rel != NULL)
+			RelationClose(((TrackedRel *) lfirst(lc))->rel);
+	list_free_deep(rels);
+}
+
+/*
+ * A transaction wrote a tracked unlogged table (track.c): the message it logged at its pre-commit
+ * names the tables, and its rows wait in shared memory. A table whose rows are not there reaches
+ * every query on it, as a TRUNCATE does; one whose rows were all rolled back, none.
+ */
+static void
+kyber_message(LogicalDecodingContext *ctx, ReorderBufferTXN *txn, XLogRecPtr lsn, bool transactional, const char *prefix, Size size, const char *message)
+{
+	State	   *st = ctx->output_plugin_private;
+	KyberTrackMessage m;
+	KyberTrackTable *tables;
+	KyberTrackSigned signed_by;
+	Size		listed;
+	char	   *rows = NULL;
+	Size		bytes = 0;
+	uint32		i;
+	MemoryContext old;
+
+	if (!transactional || strcmp(prefix, KYBER_TRACK_PREFIX) != 0)
+		return;
+	/* Any role may log a message under the prefix: one without the key's MAC says nothing. */
+	signed_by = kyber_track_signed(message, size);
+	if (signed_by == KYBER_TRACK_FORGED)
+		return;
+	memcpy(&m, message, sizeof(m));
+	listed = size - sizeof(m) - KYBER_TRACK_MAC;
+	if (m.version != KYBER_TRACK_VERSION || m.ntables > listed / sizeof(KyberTrackTable) ||
+		listed != (Size) m.ntables * sizeof(KyberTrackTable))
+	{
+		reach_everything(st);
+		return;
+	}
+	old = MemoryContextSwitchTo(st->txn_cxt);
+	tables = palloc(sizeof(KyberTrackTable) * Max(m.ntables, 1));
+	memcpy(tables, message + sizeof(m), sizeof(KyberTrackTable) * m.ntables);
+	/* Only a signed message of this very transaction takes rows, so that no message takes another's. */
+	if ((m.flags & KYBER_TRACK_QUEUED) && signed_by == KYBER_TRACK_SIGNED && m.xid == txn->xid)
+		rows = kyber_track_take(m.xid, &bytes);
+	MemoryContextSwitchTo(old);
+	{
+		dlist_iter	iter;
+
+		dlist_foreach(iter, &st->all)
+			hit(st, dlist_container(DSub, all_node, iter.cur));
+	}
+	for (i = 0; i < m.ntables; i++)
+	{
+		note_written(st, tables[i].relid);
+		/* Rows that should be there and were not taken: a worker before this one took them, decoding read this message twice, or the key to check it could not be read. */
+		if ((tables[i].flags & (KYBER_TRACK_TRUNCATED | KYBER_TRACK_WHOLE)) || ((m.flags & KYBER_TRACK_QUEUED) && rows == NULL))
+			reach_table(st, tables[i].relid);
+	}
+	if (rows != NULL)
+	{
+		match_tracked_rows(st, rows, bytes);
+		pfree(rows);
+	}
+	pfree(tables);
 }
 
 static void
@@ -2861,12 +3107,23 @@ kyber_commit(LogicalDecodingContext *ctx, ReorderBufferTXN *txn, XLogRecPtr comm
 		return;
 	list_sort(st->hits, compare_subs);
 	OutputPluginPrepareWrite(ctx, true);
-	appendStringInfo(ctx->out, "H %u %X/%X ", txn->xid, LSN_FORMAT_ARGS(txn->end_lsn));
+	/* H <xid> <commit end, as %X/%X> <each id, d after one the delta path takes, comma-separated> */
+	appendStringInfoString(ctx->out, "H ");
+	kyber_append_uint(ctx->out, txn->xid);
+	appendStringInfoChar(ctx->out, ' ');
+	kyber_append_hex(ctx->out, (uint32) (txn->end_lsn >> 32));
+	appendStringInfoChar(ctx->out, '/');
+	kyber_append_hex(ctx->out, (uint32) txn->end_lsn);
+	appendStringInfoChar(ctx->out, ' ');
 	foreach(lc, st->hits)
 	{
 		DSub	   *sub = lfirst(lc);
 
-		appendStringInfo(ctx->out, first ? INT64_FORMAT "%s" : "," INT64_FORMAT "%s", sub->id, sub->delta && sub->hit_delta ? "d" : "");
+		if (!first)
+			appendStringInfoChar(ctx->out, ',');
+		kyber_append_int(ctx->out, sub->id);
+		if (sub->delta && sub->hit_delta)
+			appendStringInfoChar(ctx->out, 'd');
 		first = false;
 	}
 	OutputPluginWrite(ctx, true);
@@ -2995,6 +3252,16 @@ kyber_stream_change(LogicalDecodingContext *ctx, ReorderBufferTXN *txn, Relation
 }
 
 static void
+kyber_stream_message(LogicalDecodingContext *ctx, ReorderBufferTXN *txn, XLogRecPtr lsn, bool transactional, const char *prefix, Size size, const char *message)
+{
+	State	   *st = ctx->output_plugin_private;
+
+	/* The top-level transaction's: it is logged at the pre-commit. */
+	set_xid(st, txn->xid);
+	kyber_message(ctx, txn, lsn, transactional, prefix, size, message);
+}
+
+static void
 kyber_stream_truncate(LogicalDecodingContext *ctx, ReorderBufferTXN *txn, int nrelations, Relation relations[], ReorderBufferChange *change)
 {
 	State	   *st = ctx->output_plugin_private;
@@ -3103,6 +3370,8 @@ _PG_output_plugin_init(OutputPluginCallbacks *cb)
 	cb->change_cb = kyber_change;
 	cb->truncate_cb = kyber_truncate;
 	cb->commit_cb = kyber_commit;
+	/* A tracked table's rows (track.c). Without the streamed one, a stream would drop the message without a word. */
+	cb->message_cb = kyber_message;
 	/* Registering these is what streams a transaction past logical_decoding_work_mem, in any process that decodes. */
 	cb->stream_start_cb = kyber_stream_start;
 	cb->stream_stop_cb = kyber_stream_stop;
@@ -3110,4 +3379,5 @@ _PG_output_plugin_init(OutputPluginCallbacks *cb)
 	cb->stream_commit_cb = kyber_stream_commit;
 	cb->stream_change_cb = kyber_stream_change;
 	cb->stream_truncate_cb = kyber_stream_truncate;
+	cb->stream_message_cb = kyber_stream_message;
 }

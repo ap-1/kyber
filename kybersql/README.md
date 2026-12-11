@@ -21,7 +21,7 @@ The client is [postgres.js](https://github.com/porsager/postgres) 4.1's `postgre
 
 ## What kybersql adds
 
-Beside postgres.js's API, the client has `.watch()`, `as()`, `query()` and two options.
+Beside postgres.js's API, the client has `.watch()`, `as()`, `query()`, `openConnection()` and three options.
 
 ```ts
 const user = sql.as({ role: "authenticated", settings: { "request.jwt.claims": JSON.stringify(claims) } });
@@ -32,6 +32,8 @@ await using todos = await sql.watch(listTodos, { owner: "ada" });    // live
 
 postgres(url, { replicas: [replica1Url, replica2Url] });             // reads on read replicas, never stale
 postgres(url, { watchUrl: standbyUrl });                             // live queries on a standby
+
+const conn = await sql.openConnection();                             // rows that end with one of the app's clients
 ```
 
 Everything else is postgres.js's own code, run as it is: its helpers, `sql.begin()`, `reserve()`, `listen()`, `subscribe()`, its errors and types. Its test suite, at 4.1.1, passes against kybersql.
@@ -119,6 +121,28 @@ As an identity, a statement that begins or ends a transaction is refused, since 
 
 Live queries with the same statement, parameters, role and settings share one rerun in the worker. Within one client they also share one subscription, so the worker sends each change once and the client parses it once, however many `watch()`es there are ([below](#shared-subscriptions)). So a role that row-level security does not filter (the table's owner, or `BYPASSRLS`), watched with no per-user settings, reruns once for every subscriber, while a role a policy filters by a user's settings reruns once per user, each on one plan where it can.
 
+### Connections
+
+Rows that belong to one of the app's own clients, such as a cursor or a presence row, can end with it. Each `sql.openConnection()` is a row of `kyber.connections`, and a row written with its settings takes its id.
+
+```sql
+create table cursors (
+  connection_id uuid not null default kyber.connection_id() references kyber.connections on delete cascade,
+  x int,
+  y int
+);
+```
+
+```ts
+const conn = await sql.openConnection();
+await sql.as({ settings: conn.settings })`insert into cursors (x, y) values (${x}, ${y})`;  // connection_id is conn.id
+socket.on("close", () => conn.close());                                                    // its cursors go too
+
+sql.as({ role: "authenticated", settings: { "request.jwt.claims": claims, ...conn.settings } });  // beside a user's identity
+```
+
+The client opens one proxy for its connections, renews it every third of `proxyLapse` (30 s by default), and closes it at `sql.end()`. A process that dies stops renewing it, and its connections and their rows go within the lapse. A connection's `ended` resolves to `"closed"` or `"lapsed"`. It needs kyber preloaded ([the extension's rules](../extension/README.md#connections)).
+
 ### Prepared statements
 
 Each statement is prepared on a connection the first time it runs there, named by its text, as postgres.js prepares it. A prepared statement keeps its parameters' types from its first parse.
@@ -187,7 +211,7 @@ This is decided by the text outside comments, string literals and dollar quotes.
 
 The read runs again on the primary when the replica:
 
-- has not replayed the position within 50 ms, which includes a commit made with `synchronous_commit = off` that the primary has not flushed yet, or is paused. The statement behind the check is cancelled there, not waited for.
+- has not replayed the position within 50 ms, which includes a commit made with `synchronous_commit = off`, or to a table with a [loss window](../extension/README.md#loss-windows), that the primary has not flushed yet, or is paused. The statement behind the check is cancelled there, not waited for.
 - has all `max` of its connections busy for a second.
 - refuses the statement as read-only (a function that writes), so the write happens once, on the primary.
 - ends it with a recovery conflict, or with an error only a standby gives: an unlogged table, a function that needs a primary, or a table it does not have, such as a temporary one on a primary's session.
@@ -271,7 +295,7 @@ Live queries run on a database of any encoding. In a `SQL_ASCII` database, whose
 
 A live query runs under the settings a query on this client would have: what the role and database set with `ALTER ROLE … SET` and `ALTER DATABASE … SET`, then the client's `connection` options, then the identity's settings. A `SET` run on one connection is not among them, so put it in `connection` or the identity's settings.
 
-A live query is one `SELECT`, and refuses what no commit can report, with the reason: the clock (`now()`, `CURRENT_TIMESTAMP`, and the literals `'now'`, `'today'`, `'tomorrow'` and `'yesterday'` cast to a date or time) and `random()`, in the statement, a view, a SQL function or a PL/pgSQL function's body; sequences, system catalogs, unlogged and temporary tables, materialized views, foreign tables. What it cannot see goes stale silently: a clock read by PL/Python and its like, and a column's text cast to a time at run time, such as `label::timestamptz` where `label` is `'now'`.
+A live query is one `SELECT`, and refuses what no commit can report, with the reason: the clock (`now()`, `CURRENT_TIMESTAMP`, and the literals `'now'`, `'today'`, `'tomorrow'` and `'yesterday'` cast to a date or time) and `random()`, in the statement, a view, a SQL function or a PL/pgSQL function's body; sequences, system catalogs, temporary tables, unlogged tables that are not [tracked](../extension/README.md#unlogged-tables), materialized views, foreign tables. What it cannot see goes stale silently: a clock read by PL/Python and its like, and a column's text cast to a time at run time, such as `label::timestamptz` where `label` is `'now'`.
 
 The worker's first slot in a database waits for every transaction running then to end. `onWaiting` hears what it waits for while that lasts, with the blockers it may name; without it, the wait is a process warning.
 

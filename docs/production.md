@@ -38,7 +38,7 @@ Postgres's own settings matter too:
 | Setting | Why |
 | --- | --- |
 | `wal_level = logical` | Needed before Postgres 19. Postgres 19 switches logical WAL on at the first live query |
-| `max_worker_processes`, `max_replication_slots` | Each database with live queries takes one worker and one slot, beside what the server uses them for otherwise. A live query past either limit gets an error naming it |
+| `max_worker_processes`, `max_replication_slots` | Each database with live queries takes one worker and one slot, beside what the server uses them for otherwise. A live query past either limit gets an error naming it. [Loss windows](#loss-windows) take one more worker for the server, and [expiry](#expiry-and-connections) and [coalesced writes](#coalesced-writes) one for the server and one for each database with something to expire or write |
 | `max_slot_wal_keep_size` | Bounds the WAL the worker's slot may hold back. Without it, a worker that falls far behind holds WAL until the disk is full. Past it, the worker ends, and every live query in its database subscribes again |
 
 ## Access to live queries
@@ -216,6 +216,62 @@ Each state a live query delivers comes from Postgres in one of two ways:
 
 Probed states are checked against runs. A statement new to the delta path runs as well as probes for its first 64 changes (`kyber.delta_probation`), and the run's result is the one delivered. After that, a query that took changes is run and compared once `kyber.delta_check_seconds` (60) have passed, and sooner while the worker has nothing else to do (`kyber.delta_scrub_share`). Any difference is logged as a `WARNING` naming the statement, counted in `kyber.server()`, repaired by a run, and takes that statement off the delta path until the server restarts.
 
+## Loss windows
+
+A table can trade durability for commit speed, by a bound its owner names ([the rules](../extension/README.md#loss-windows)). A transaction that writes only such tables commits without waiting for the disk.
+
+```sql
+SELECT kyber.loss_window('cursors', '50 ms');
+```
+
+- **What a crash takes back:** at most the last window of commits, and only of transactions that wrote nothing else. The WAL writer flushes on its own too, within three times `wal_writer_delay` (600 ms by default), so a longer window changes nothing.
+- **What live queries see:** a commit once it is flushed, so within its window. Every state they show is flushed before they show it.
+- **What it takes:** the preload, and one of `max_worker_processes` for the flusher from the first such commit on.
+- **Failover:** a synchronous standby is not waited for either, so a failover can lose up to a window of commits.
+
+## Coalesced writes
+
+A table written many times a second by key, such as cursors or presence, can hold its writes for its loss window and write only the newest row for each key ([the rules](../extension/README.md#coalesced-writes)).
+
+```sql
+SELECT kyber.loss_window('cursors', '50 ms', coalesced => true);
+```
+
+- **What it saves:** one row version for each key a window, in one commit, which live queries see as one change.
+- **What a crash takes back:** the writes still held, at most a window of them while the sweeper keeps up. A clean shutdown writes them first.
+- **What it takes:** the preload; the database's sweeper, one of `max_worker_processes`; and shared memory for what is held, up to `kyber.coalesce_memory` (64 MB) across the server.
+- **What the writer sees:** `INSERT 0 1` at once, and its row once the sweeper has written it. A write the table refuses then, by a policy or a constraint, is dropped, counted and logged.
+
+## Expiry and connections
+
+A table's rows can be deleted at the time in one of their columns, and rows that belong to one of the app's clients can end with it ([the rules](../extension/README.md#expiry-and-connections)).
+
+```sql
+SELECT kyber.expiry('sessions', 'expires_at');
+```
+
+- **How soon:** within `kyber.sweep_interval` (100 ms) of a row's time, while the sweeper keeps up. A connection's rows go within its proxy's lapse and a sweep of the process dying.
+- **What it takes:** the preload; a launcher, one of `max_worker_processes` for the server; and a sweeper, one more, in each database with something to expire. With none free, the server's log says so once a minute, and rows stay until one is.
+- **What it costs:** one delete a sweep for each table, each in its own transaction, through the index on the column. Live queries see each delete as a commit.
+- **Locks and refusals:** a table locked for more than a second is passed over until the next sweep. In a deadlock with a client's statement, the sweeper gives way. A row a foreign key or a trigger holds stays while the others go. Either is in the server's log, once a minute per table. DDL that needs the database to itself, such as `DROP DATABASE`, stops its sweeper first.
+- **A standby:** its rows go as the primary deletes them. Expiry is set on the primary.
+
+## Unlogged tables
+
+A table whose rows need not outlive a crash, such as presence, can be unlogged and still read live ([the rules](../extension/README.md#unlogged-tables)). It writes no WAL for its rows, and a transaction that writes only such tables commits without waiting for the disk.
+
+```sql
+CREATE UNLOGGED TABLE presence (user_id int PRIMARY KEY, room int NOT NULL);
+SELECT kyber.track('presence');
+```
+
+- **What a crash takes back:** every row, as Postgres empties the table at recovery. Clients subscribe again and read it empty.
+- **What it writes to the WAL:** 136 bytes for a transaction that upserts one row, its commit and a message naming the table, against 190 bytes for the same row in a logged table, on Postgres 18.
+- **What the worker spends:** the matching of a logged table, and a flush of each commit's WAL, as the writer did not wait for it. At 1,000 one-row commits a second on Postgres 18, that came to 86 to 104 µs a row, against 71 to 76 µs for a logged table. Ticks of 1,000 rows cost 3.7 to 4.0 µs a row either way.
+- **What it takes:** the preload, so that a write reaches only the queries whose rows it changes, and shared memory for the rows waiting for the worker, up to `kyber.tracked_memory` (64 MB) across the server. Without the preload, or past the limit, each write runs every live query on the table.
+- **A file in the data directory:** `kyber_track.key`, the key that signs each transaction's message, made by the first write to a tracked table.
+- **A standby:** Postgres reads no unlogged table there, so a live query that reads one can run only on the primary.
+
 ## On a standby
 
 From Postgres 16, live queries can run on a physical standby instead of the primary. The worker, its slot and its memory then live on the standby, and a crash of the worker restarts the standby rather than the primary.
@@ -298,7 +354,7 @@ sudo -u postgres psql -Atc "SELECT jsonb_pretty(kyber.server()::jsonb)"
 }
 ```
 
-The probe and run timings (`probe_ms`, `run_ms` and their waits), `off_path_statements` and `pass_gap_ms` came after this capture.
+The probe and run timings (`probe_ms`, `run_ms` and their waits), `off_path_statements`, `pass_gap_ms`, `delta_rests` and `delta_returns` came after this capture.
 
 The fields to watch:
 
@@ -311,6 +367,10 @@ The fields to watch:
 | `undelivered_bytes`, `evictions` | Results waiting to be read, and clients dropped for falling behind |
 | `delta_mismatches`, `probation_failures`, `off_path` | Probed states that differed from a run, and the statements taken off the delta path for it. Each should stay at 0 |
 | `recycles`, `last_recycle` | Times the worker ended to give back memory Postgres keeps for good |
+| `loss_windows` | When preloaded: `commits` that did not wait for their flush, the flusher's `flushes`, and its pid, `flusher`, null while none runs |
+| `expiry` | When preloaded: this database's sweeper, `sweeper`, null while none runs, and the rows it has deleted since it started, `swept` |
+| `coalesced` | When preloaded: the bytes of coalesced writes `waiting` across the server, and the writes `written` and `dropped` since it started |
+| `tracked` | When preloaded: the bytes of tracked tables' rows `waiting` across the server, and the transactions since it started whose rows waited in shared memory, `queued`, or reached every live query on their tables, `whole` |
 
 [The extension's README](../extension/README.md) lists every field. The view `pg_stat_activity` shows the statement the worker is running, under `backend_type = 'kyber worker'`, and `pg_cancel_backend` on the worker ends that run and its live query.
 

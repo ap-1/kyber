@@ -10,7 +10,7 @@ import { dropWithWorker, liveSkip, Reader, sleep } from "./helpers.ts";
 const url = process.env.KYBER_TEST_PG;
 const skip = await liveSkip(url);
 
-type Server = { worker: number; memory: number; queries: number; subscriptions: number; reruns: number; deltas: number; delta_queries: number; delta_breaks: number; delta_checks: number; delta_mismatches: number; delta_revalidations: number; probes: number; probe_ms: number; probe_wait_ms: number; run_ms: number; run_wait_ms: number; probation_passes: number; probation_failures: number; off_path: number; off_path_statements: { statement: string; why: string }[]; scrubs: number; families: number };
+type Server = { worker: number; memory: number; queries: number; subscriptions: number; reruns: number; deltas: number; delta_queries: number; delta_breaks: number; delta_rests: number; delta_returns: number; delta_checks: number; delta_mismatches: number; delta_revalidations: number; probes: number; probe_ms: number; probe_wait_ms: number; run_ms: number; run_wait_ms: number; probation_passes: number; probation_failures: number; off_path: number; off_path_statements: { statement: string; why: string }[]; scrubs: number; families: number };
 
 describe("the delta path", { skip }, () => {
   const share = 25;
@@ -961,7 +961,7 @@ describe("the delta path", { skip }, () => {
   });
 
   test("a statement whose run costs less than one probe stays on runs, and its probe is measured again every sixteenth change", async () => {
-    // A window of three rows whose driving row has 5000 partners: a run reads three of them, a probe for that row all 5000.
+    // A window of three rows whose driving row has 5000 partners: a run reads three of them, a probe for that row all 5000. Its changes leave the rows as they were: a statement whose every change replaces its whole result rests off the path (the next test).
     await sql.query("create table delta_items (id int primary key, title text not null) with (autovacuum_enabled = false)");
     await sql.query("create table delta_tags (item int not null, name text not null) with (autovacuum_enabled = false)");
     await sql.query("create index on delta_tags (item, name)");
@@ -969,7 +969,7 @@ describe("the delta path", { skip }, () => {
     await sql.query("insert into delta_tags select 1, 'n' || lpad(g::text, 5, '0') from generate_series(1, 5000) g");
     await sql.query("insert into delta_tags select g, 'n' from generate_series(2, 100) g");
     await sql.query("analyze delta_items, delta_tags");
-    const text = "select i.id, i.title, t.name from delta_items i join delta_tags t on t.item = i.id order by i.id, t.name limit 3";
+    const text = "select i.id, t.name from delta_items i join delta_tags t on t.item = i.id order by i.id, t.name limit 3";
     const live = await sql.watch(text, []);
     // A change to the other table runs, so that the last run's cost is a kept plan's.
     await same(live, text, [], () => sql.query("update delta_tags set name = name where item = 2"), rerun, "the other table's change");
@@ -997,6 +997,119 @@ describe("the delta path", { skip }, () => {
     // Then fifteen changes run, the sixteenth is probed, and the next runs, the probe still costing more.
     assert.match(turns, /PB{15}PB/, `the turns: ${turns}`);
     await live.close();
+  });
+
+  test("a statement whose commits keep changing every row of its results rests off the path, and comes back through probation once they change part of one", { timeout: 120_000 }, async () => {
+    const restart = async () => {
+      await admin.query("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_delta' and backend_type = 'kyber worker'");
+      for (let i = 0; i < 100 && (await admin.query("select 1 from pg_replication_slots where database = 'kyber_test_delta' and active")).length > 0; i++) await sleep(50);
+    };
+    const t = await table();
+    const text = `select id, title, n from ${t} where owner = $1 order by id`;
+    // The worker reads the settings when it starts: a classification's first four changes on probation, and four again when its queries come back.
+    await admin.query("alter database kyber_test_delta set kyber.delta_probation = 4");
+    await restart();
+    try {
+      const lives = await Promise.all([25, 26].map((owner) => sql.watch<{ id: number }>(text, [owner], { key: (r) => r.id })));
+      const sync = () => Promise.all(lives.map((l) => l.sync({ timeout: 10_000 })));
+      const fresh = async (what: string) => {
+        for (const [i, owner] of [25, 26].entries()) assert.deepEqual(lives[i]!.data, await sql.query(text, [owner]), `${what}: owner ${owner}'s result is a fresh run's`);
+      };
+      const write = async (statement: string, what: string) => {
+        const a = await server();
+        await sql.query(statement);
+        await sync();
+        const b = await server();
+        await fresh(what);
+        return { a, b };
+      };
+      await sync();
+      const on = (await server()).delta_queries;
+      // Each write changes all 50 rows of both results: four turns on probation, then on the path, until sixteen turns in a row have changed whole results.
+      let i = 0;
+      for (let rested = false; !rested; ) {
+        const { a, b } = await write(`update ${t} set n = n + 1 where owner in (25, 26)`, `whole write ${++i}`);
+        rested = b.delta_rests > a.delta_rests;
+        assert.ok(rested || i < 40, `rested within 40 writes: ${b.deltas} deltas, ${b.reruns} runs, ${b.delta_breaks} breaks, ${b.probation_passes} probation passes`);
+        if (rested) assert.equal(b.delta_rests - a.delta_rests, 1, "one statement rested");
+      }
+      // Each query's next turn is a run that seeds nothing, which takes it off the path, and from then on its changes are run.
+      for (let j = 0; j < 3; j++) {
+        const { a, b } = await write(`update ${t} set n = n + 1 where owner in (25, 26)`, `whole write while resting ${j + 1}`);
+        assert.deepEqual([b.reruns - a.reruns, b.deltas - a.deltas], [2, 0], "both queries ran");
+        assert.equal(b.delta_queries, on - 2, "and left the path");
+      }
+      // Changes to one row of one result: sixteen runs in a row bring the statement back.
+      const before = await server();
+      let back = false;
+      for (let j = 0; !back; j++) {
+        const owner = [25, 26][j % 2]!;
+        const { a, b } = await write(`update ${t} set title = 'p${j}' where id = ${owner + 40 * (j % 50)}`, `partial write ${j + 1}`);
+        back = b.delta_returns > a.delta_returns;
+        assert.ok(back || j < 24, `came back within 24 writes: ${b.delta_returns - before.delta_returns} returns`);
+      }
+      // Each query joins the path at its next run, its next changes are on probation, and then they are worked out.
+      const rejoined = await server();
+      let probed = 0;
+      for (let j = 0; probed < 2; j++) {
+        const owner = [25, 26][j % 2]!;
+        const { a, b } = await write(`update ${t} set title = 'q${j}' where id = ${owner + 40 * (j % 50)}`, `partial write back ${j + 1}`);
+        if (b.deltas > a.deltas) probed++;
+        assert.ok(j < 16, `on the path again within 16 writes: ${b.probation_passes - rejoined.probation_passes} probation passes`);
+      }
+      const last = await server();
+      assert.equal(last.delta_queries, on, "both queries are on the path");
+      assert.deepEqual([last.probation_passes - rejoined.probation_passes, last.probation_failures - rejoined.probation_failures], [4, 0], "four changes on probation, each agreed with its run");
+      for (const l of lives) assert.equal(l.repairCount, 0, "no repair");
+      await Promise.all(lives.map((l) => l.close()));
+    } finally {
+      await admin.query("alter database kyber_test_delta set kyber.delta_probation = 0");
+      await restart();
+    }
+  });
+
+  test("a rest ends by its age, which a build with -DKYBER_FAULTS shortens, and the statement is weighed again", { timeout: 120_000 }, async (t) => {
+    const [{ ms }] = (await sql.query<{ ms: string | null }>("select current_setting('kyber.rest_ms', true) as ms")) as [{ ms: string | null }];
+    if (ms === null) return t.skip("kyber was built without -DKYBER_FAULTS, which shortens a rest's ten minutes");
+    const restart = async () => {
+      await admin.query("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_delta' and backend_type = 'kyber worker'");
+      for (let i = 0; i < 100 && (await admin.query("select 1 from pg_replication_slots where database = 'kyber_test_delta' and active")).length > 0; i++) await sleep(50);
+    };
+    const t2 = await table();
+    const text = `select id, title, n from ${t2} where owner = $1 order by id`;
+    await admin.query("alter database kyber_test_delta set kyber.rest_ms = 1000");
+    await restart();
+    try {
+      const lives = await Promise.all([25, 26].map((owner) => sql.watch<{ id: number }>(text, [owner], { key: (r) => r.id })));
+      await Promise.all(lives.map((l) => l.sync()));
+      const whole = async (what: string) => {
+        const a = await server();
+        await sql.query(`update ${t2} set n = n + 1 where owner in (25, 26)`);
+        await Promise.all(lives.map((l) => l.sync({ timeout: 10_000 })));
+        for (const [i, owner] of [25, 26].entries()) assert.deepEqual(lives[i]!.data, await sql.query(text, [owner]), `${what}: owner ${owner}'s result is a fresh run's`);
+        return { a, b: await server() };
+      };
+      const until = async (field: "delta_rests" | "delta_returns", what: string) => {
+        for (let i = 1; ; i++) {
+          const { a, b } = await whole(`${what}, write ${i}`);
+          if (b[field] > a[field]) return b;
+          assert.ok(i < 40, `${what} within 40 writes`);
+        }
+      };
+      const rested = await until("delta_rests", "rested");
+      await sleep(1100);
+      // The first run after its time brings the statement back, though its commits still change whole results.
+      const { a, b } = await whole("the rest's time has passed");
+      assert.deepEqual([b.delta_returns - a.delta_returns, b.delta_rests - rested.delta_rests], [1, 0], "back to be weighed again");
+      // Weighed again, it rests again.
+      const again = await until("delta_rests", "rested again");
+      assert.equal(again.delta_rests - rested.delta_rests, 1);
+      for (const l of lives) assert.equal(l.repairCount, 0, "no repair");
+      await Promise.all(lives.map((l) => l.close()));
+    } finally {
+      await admin.query("alter database kyber_test_delta reset kyber.rest_ms");
+      await restart();
+    }
   });
 
   test("a probe's time counts toward kyber.rerun_max_share: a slow probe's query waits its turn, as a slow run's does", async () => {

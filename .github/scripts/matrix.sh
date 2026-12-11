@@ -103,9 +103,10 @@ restart() {
 
 psql_() { "$bin/psql" -h /tmp -p "$port" -U postgres -d postgres -qX "$@"; }
 
-# Why a test may skip: a build without planted faults, a Postgres older than the feature, or Gear 2 / Rust proxy tests when their patched server or binary is absent. Any other reason is a test that silently stopped testing. Postgres's test module xid_wraparound came in 17, and from 17 the job installs it.
+# Why a test may skip: a build without planted faults, a Postgres older than the feature, a server without the preload for what only the preload does, or Gear 2 / Rust proxy tests when their patched server or binary is absent. Any other reason is a test that silently stopped testing. Postgres's test module xid_wraparound came in 17, and from 17 the job installs it.
 allowed_skip='KYBER_FAULTS|needs server_version_num|need Postgres 1[0-9]|before Postgres 1[0-9]|from Postgres 1[0-9]|KYBER_CORE_PG is not set|KYBER_CORE_BIN and KYBER_CORE_PORT are not set|kyber-proxy binary is not built'
 [ "$major" -lt 17 ] && allowed_skip="$allowed_skip|test module xid_wraparound is not installed"
+[ "$preload" = 1 ] || allowed_skip="$allowed_skip|only through the preload's shared memory"
 
 # Runs test files one at a time, into <logs>/<name>.log; prints what failed; says what is wrong with the run, if anything, in <logs>/<name>.verdict, a line each.
 #
@@ -205,7 +206,7 @@ if [ "$part" = shared ]; then
   fi
 fi
 
-own=(test/replica.test.ts test/slot-server.test.ts test/server.test.ts test/wraparound.test.ts)
+own=(test/replica.test.ts test/slot-server.test.ts test/server.test.ts test/wraparound.test.ts test/loss-window.test.ts test/expiry.test.ts test/coalesce.test.ts)
 files=()
 for file in kybersql/test/*.test.ts; do
   file="${file#kybersql/}"
@@ -224,11 +225,11 @@ tests "$part" "${files[@]}"
 finish suite "$(verdict "$part")"
 
 if [ "$part" = own ] && [ "$major" -ge 16 ]; then
-  # The catalog tests too: DDL inside a transaction is read a block at a time there, each block under a snapshot that shows the transaction's earlier commands.
-  begin "The slot and catalog tests, every transaction streamed as it is written"
+  # The catalog tests too: DDL inside a transaction is read a block at a time there, each block under a snapshot that shows the transaction's earlier commands. And the tracked tables', whose message a streamed transaction hands to a callback of its own.
+  begin "The slot, catalog and tracked-table tests, every transaction streamed as it is written"
   psql_ -c "alter system set debug_logical_replication_streaming = immediate" -c "select pg_reload_conf()" > /dev/null
   sleep 1
-  tests streaming test/slot.test.ts test/catalog.test.ts
+  tests streaming test/slot.test.ts test/catalog.test.ts test/unlogged.test.ts
   psql_ -c "alter system reset debug_logical_replication_streaming" -c "select pg_reload_conf()" > /dev/null
   finish streaming "$(verdict streaming)"
 fi

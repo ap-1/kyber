@@ -25,6 +25,7 @@
 import { readFile } from "node:fs";
 import pg from "postgres";
 import { type As, beginsTransaction, castParameters, control, endsTransaction, execute, type Field, type Link, type Naming, type PgClient, refuse, SESSION_RESET, statementsIn, writes } from "./client.ts";
+import { type Connection, Connections } from "./connections.ts";
 import { ConnectionError, translate } from "./errors.ts";
 import { close, type Identity, identityOf, putBack, settled } from "./identity.ts";
 import { Lanes } from "./lanes.ts";
@@ -126,6 +127,11 @@ export type Options<T extends Record<string, pg.PostgresType> = {}> = pg.Options
    * transaction and a reserved connection. As an identity, a statement with a signal always runs so.
    */
   isolateCancels?: boolean;
+  /**
+   * How long the client's connections outlive it, in seconds, from 1 to 86,400: 30 by default. Its
+   * proxy is renewed every third of this, and a process that dies stops renewing it.
+   */
+  proxyLapse?: number;
 };
 
 /** A query of the compatible `sql`: postgres.js's, and live. */
@@ -198,6 +204,13 @@ export type Sql<TTypes extends Record<string, unknown> = {}> = Live<TTypes> & {
   readonly "~standard": StandardWatchV1.Props<"postgres", WatchTypes>;
   /** The client's queries, transactions and live queries, each run as `identity`, over the same pool. */
   as(identity: Identity): Sql<TTypes>;
+  /**
+   * Opens a row of kyber.connections for one of the app's own clients, under this client's proxy.
+   * Rows written as `sql.as({ settings: conn.settings })` whose column defaults to
+   * kyber.connection_id() are written for it, and end with it: at `close()`, at the client's
+   * `end()`, or once the process stops renewing its proxy. Needs kyber preloaded.
+   */
+  openConnection(): Promise<Connection>;
   begin<T>(cb: (sql: TransactionSql<TTypes>) => T | Promise<T>): Promise<Unwrapped<T>>;
   begin<T>(options: string, cb: (sql: TransactionSql<TTypes>) => T | Promise<T>): Promise<Unwrapped<T>>;
   reserve(): Promise<ReservedSql<TTypes>>;
@@ -232,6 +245,8 @@ interface Parts {
   readonly replicas: Replicas | undefined;
   /** Whether `end()` has been called: a query is then left to postgres.js, which refuses it. */
   ending: boolean;
+  /** The proxy the client's connections are opened under. */
+  readonly connections: Connections;
   /** `prepareWrites`: false parses a statement that writes, with parameters, afresh each time. */
   readonly prepareWrites: boolean;
   /** `isolateCancels`: a statement with a signal on a connection of its own. */
@@ -358,12 +373,13 @@ export function postgres<T extends Record<string, pg.PostgresType> = {}>(url: st
 export function postgres(a?: string | Options, b?: Options): Sql<{}> {
   const url = typeof a === "string" ? a : undefined;
   const given = ((typeof a === "string" || a === undefined ? b : a) ?? {}) as Options;
-  const { watchUrl, replicas: replicaUrls, prepareWrites = true, isolateCancels = false, ...options } = given;
+  const { watchUrl, replicas: replicaUrls, prepareWrites = true, isolateCancels = false, proxyLapse = 30, ...options } = given;
   if (typeof prepareWrites !== "boolean") throw new TypeError("prepareWrites is true or false");
   if (typeof isolateCancels !== "boolean") throw new TypeError("isolateCancels is true or false");
   if (replicaUrls !== undefined && (!Array.isArray(replicaUrls) || replicaUrls.some((r) => typeof r !== "string" || r === "")))
     throw new TypeError("replicas is a list of URLs, one for each read replica");
   if (watchUrl !== undefined && (typeof watchUrl !== "string" || watchUrl === "")) throw new TypeError("watchUrl is the URL of a standby to run live queries on");
+  if (typeof proxyLapse !== "number" || !(proxyLapse >= 1 && proxyLapse <= 86400)) throw new TypeError("proxyLapse is a number of seconds, from 1 to 86,400");
   const inner = instance(url, options);
   const parsed = inner.options as Parsed;
   const max = Math.max(1, parsed.max);
@@ -376,12 +392,13 @@ export function postgres(a?: string | Options, b?: Options): Sql<{}> {
   const lanes = new Lanes(inner as unknown as PgClient, max);
   const manager = new LiveManager(own, watching);
   const probe = inner.unsafe("") as Query;
-  const parts: Parts = { pg: inner, base: probe.handler, Query: probe.constructor as Parts["Query"], manager, own, lanes, replicas, ending: false, prepareWrites, isolateCancels };
+  const connections = new Connections(own.sql, proxyLapse);
+  const parts: Parts = { pg: inner, base: probe.handler, Query: probe.constructor as Parts["Query"], manager, own, lanes, replicas, ending: false, prepareWrites, isolateCancels, connections };
   const end = async (o?: { timeout?: number }) => {
     parts.ending = true;
     // postgres.js's end first, which refuses every query after it and holds to `timeout`, the lanes' statements included.
     const closing = inner.end(o);
-    await Promise.all([closing, lanes.end(), Promise.all([manager.end(), replicas?.end()]).then(() => Promise.all([watching?.end(), own.end()]))]);
+    await Promise.all([closing, lanes.end(), Promise.all([manager.end(), replicas?.end(), connections.end()]).then(() => Promise.all([watching?.end(), own.end()]))]);
   };
   return client(parts, end, undefined) as unknown as Sql<{}>;
 }
@@ -555,6 +572,7 @@ function client(p: Parts, end: (o?: { timeout?: number }) => Promise<void>, iden
       begin: as ? (mode: unknown, fn?: unknown) => beginAs(p, as, mode, fn) : (mode: unknown, fn?: unknown) => (fn === undefined ? inner.begin(inTransaction(p, mode as Fn)) : inner.begin(mode, inTransaction(p, fn as Fn))),
       reserve: async () => (as ? reservedAs(p, as, identity!, watch) : reserved(p, await inner.reserve(), watch)),
       as: (other: Identity) => client(p, end, other),
+      openConnection: () => p.connections.open(),
       query: (q: unknown, input?: unknown, options?: { signal?: AbortSignal }) => standardRun(sql, inner, q, input, options),
       watch: live,
       "~standard": { version: 1, vendor: "kybersql", watch: { dialect: "postgres", subscribe: live } },

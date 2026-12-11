@@ -184,16 +184,18 @@ describe("the live oracle, the delta path", { skip: skip || (standby ? "the delt
       await sql.query("create index on items (at)");
       await sql.query("create table full_rows (id int primary key, owner int not null, v text)");
       await sql.query("alter table full_rows replica identity full");
-      await sql.query("create table pairs (a int, b int, owner int not null, v text, primary key (a, b))");
+      // Two tables unlogged and tracked, whose rows reach the path through kyber.track's triggers, in transactions that write logged tables too.
+      await sql.query("create unlogged table pairs (a int, b int, owner int not null, v text, primary key (a, b))");
       await sql.query("create index on pairs (owner)");
       // Keys whose index lists its columns against their numbers, one of them after a dropped column; a stored generated column; a column added with a default after the rows were written.
       // Few rows, so that the writes keep reaching the one row a statement reads.
       await sql.query("create table rev (a int, gone text, b int, owner int not null, v text, s int generated always as (owner * 2) stored, primary key (b, a))");
       await sql.query("create index on rev (owner)");
-      await sql.query("create table uidx (id int, c text collate \"C\" not null, d int not null, owner int not null, v text)");
+      await sql.query("create unlogged table uidx (id int, c text collate \"C\" not null, d int not null, owner int not null, v text)");
       await sql.query("create unique index uidx_key on uidx (d, c)");
       await sql.query("alter table uidx replica identity using index uidx_key");
       await sql.query("create index on uidx (owner)");
+      await sql.query("select kyber.track('pairs'), kyber.track('uidx')");
       await sql.query("create table full_rev (a int, b int, owner int not null, v text, primary key (b, a))");
       await sql.query("alter table full_rev replica identity full");
       await sql.query("create index on full_rev (owner)");

@@ -38,10 +38,12 @@ Keep no pointer into memory Postgres owns past that memory's lifetime. Copy what
 - **Taught by:**
   - A decoding error freed the plugin's state without its shutdown callback, and the relcache callback read that freed state at the next invalidation (be62cda).
   - A `DeltaPlan` kept pointers to the constants, targets and limit of a plan that was freed after its run (a799a9a).
+  - The coalesced writes' apply allocated its list of writes after `SPI_connect`, in SPI's procedure context, and read it after `SPI_finish` had deleted that context. The crash hunt's AddressSanitizer caught it in the sweeper before coalesced writes shipped.
 - **Check:**
   - For each pointer stored in a static or in a structure that outlives the call, name who frees what it points to.
   - A static that a callback reaches is cleared through `MemoryContextRegisterResetCallback`.
   - Anything kept from a plan or a tuple is copied into Kyber's own context.
+  - Between `SPI_connect` and `SPI_finish` the current context is SPI's: anything read after `SPI_finish` comes from `SPI_palloc` or from a context named at the call.
 
 ### Caches that never shrink
 
@@ -256,6 +258,15 @@ A value's text form depends on the session's settings and on its encoding. Anyth
   - No text form of a value crosses from one session's settings to another's.
   - A query's settings never change the worker's `client_encoding`.
 
+### Messages any role can log
+
+Any role can log a logical decoding message under any prefix, as `pg_logical_emit_message` is open to `PUBLIC`. Read only a message signed with the server's key, and hold what it names to the transaction that decoding replays.
+
+- **Taught by:** tracked tables' message named its transaction and its tables, unsigned. A role with no rights forged one that reran every live query on a table, and one naming another transaction's id could take that transaction's rows. A review caught it before tracked tables shipped.
+- **Check:**
+  - The plugin checks a message's MAC (`kyber_track_signed`) before it reads anything else in it, and a forged one changes nothing.
+  - A transaction id in a message is held to the one decoding replays (`txn->xid`).
+
 ## The worker's session
 
 The worker is one Postgres session shared by every subscriber, and it holds a replication slot. A subscriber's statement therefore runs in a process with powers and state that its own backend lacks.
@@ -291,8 +302,12 @@ Some Postgres functions assert that the process holds no replication slot, or ta
 
 Read only WAL that is known to be flushed, or flush it first. The page reader `read_local_xlog_page` sleeps until someone else flushes the rest of a record.
 
-- **Taught by:** decoding entered a record whose open transaction belonged to the very client waiting on the worker, and slept for up to 15 s (7be9d0b).
-- **Check:** each new read up to a position says who flushed the WAL up to it.
+- **Taught by:**
+  - Decoding entered a record whose open transaction belonged to the very client waiting on the worker, and slept for up to 15 s (7be9d0b).
+  - A page read from the WAL buffers (`WALReadFromBuffers`) in a new segment moved the reader's segment number but left the last segment's file open, so the next page read from a file came from the wrong segment, and decoding failed with "unexpected pageaddr" at every segment switch. A test that switches segments caught it before it shipped.
+- **Check:**
+  - Each new read up to a position says who flushed the WAL up to it.
+  - A page handed to the reader from anywhere but `WALRead` leaves its open file matching the segment that page is in.
 
 ### Executor rewinds
 

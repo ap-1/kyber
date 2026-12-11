@@ -7,9 +7,13 @@
 // writes are checked one by one. A failure is written out with its statement, settings and the writes before it.
 //
 //   env -u NODE_COMPAT nub extension/test/hunt/fuzz.ts --url <postgres url> --seed 1 --rounds 20 \
-//     [--queries 40] [--writers 4] [--ddl] [--chaos] [--crash] [--no-families] [--log <server log>] [--out <directory>] [--seeds 10] [--only-query <text>] [--max-failures 50]
+//     [--queries 40] [--writers 4] [--ddl] [--chaos] [--crash] [--loss-windows] [--expiry] [--no-families] [--log <server log>] [--out <directory>] [--seeds 10] [--only-query <text>] [--max-failures 50]
 //
 // With --standby <url> the live queries and their fresh runs are on that standby, and --url is its primary, which takes the writes; --promote promotes it halfway through the first seed, and the writes follow it.
+//
+// --loss-windows gives each plain table a loss window, so that its writes commit without waiting for a flush and the worker flushes them before it shows them.
+// --expiry makes the rows of the main table expire by its ts, which it then writes from 20 hours ago to a day ahead: the sweeper deletes the
+// rows written in the past as they are written, and none other during the run, so that once those are gone nothing writes while results are compared.
 //
 // Each seed also holds families: one statement live many times with other parameters and identities, under row-level security, so that the worker runs them as one execution and takes changes on the delta path. --chaos terminates and cancels the worker at random moments. --crash kills it with SIGKILL, which restarts the server, so the persistent slot and every client go through a crash; run it on a server of its own, on this machine. A run ends by checking nothing is left behind: no subscription, no query, no undelivered byte.
 import { mkdirSync, statSync, writeFileSync } from "node:fs";
@@ -30,6 +34,8 @@ const { values: args } = parseArgs({
     ddl: { type: "boolean", default: false },
     chaos: { type: "boolean", default: false },
     crash: { type: "boolean", default: false },
+    "loss-windows": { type: "boolean", default: false },
+    expiry: { type: "boolean", default: false },
     "no-families": { type: "boolean", default: false },
     standby: { type: "string" },
     promote: { type: "boolean", default: false },
@@ -59,6 +65,9 @@ const prng = (seed: number) => {
   };
 };
 type Rng = ReturnType<typeof prng>;
+
+/** A ts the main table is written with, `k` hours on: from 2026, or with --expiry from 20 hours ago. */
+const tsAt = (k: string | number) => `${args.expiry ? "now() - interval '20 hours'" : "timestamptz '2026-01-01 00:00+00'"} + ${k} * interval '1 hour'`;
 
 const schema = (p: string) => `
 drop view if exists ${p}_v cascade;
@@ -111,7 +120,7 @@ create view ${p}_v as select a.id, a.g, b.w from ${p}_a a left join ${p}_b b on 
 create or replace function ${p}_plpgsql(int) returns bigint language plpgsql stable as $$ begin return (select count(*) from ${p}_b where a_id = $1); end $$;
 create or replace function ${p}_sql(int) returns setof ${p}_b language sql stable as $$ select * from ${p}_b where a_id = $1 $$;
 insert into ${p}_a (id, g, t, d, ts, j, n, tags, r, flag, m, pos, u, big)
-  select i, i % 10, 't' || (i % 20), date '2026-01-01' + (i % 40), timestamptz '2026-01-01 00:00+00' + (i % 40) * interval '1 hour', jsonb_build_object('k', i % 5), (i % 12)::numeric / 2, array['x' || (i % 7)], int4range(i % 30, (i % 30) + 3), i % 3 = 0, (array['sad','ok','happy'])[1 + i % 3]::${p}_mood, i % 9, ('00000000-0000-0000-0000-' || lpad((i % 16)::text, 12, '0'))::uuid, case when i % 25 = 0 then repeat(md5(i::text), 400) end
+  select i, i % 10, 't' || (i % 20), date '2026-01-01' + (i % 40), ${tsAt("(i % 40)")}, jsonb_build_object('k', i % 5), (i % 12)::numeric / 2, array['x' || (i % 7)], int4range(i % 30, (i % 30) + 3), i % 3 = 0, (array['sad','ok','happy'])[1 + i % 3]::${p}_mood, i % 9, ('00000000-0000-0000-0000-' || lpad((i % 16)::text, 12, '0'))::uuid, case when i % 25 = 0 then repeat(md5(i::text), 400) end
   from generate_series(1, 400) i;
 insert into ${p}_b select i, i % 100, i % 11, 's' || (i % 13) from generate_series(1, 300) i;
 insert into ${p}_c select i % 20, i % 7 from generate_series(1, 200) i;
@@ -238,7 +247,7 @@ const query = (r: Rng, p: string): string => {
 const write = (r: Rng, p: string): string => {
   const id = () => 1 + r.int(460);
   const choices: (() => string)[] = [
-    () => `insert into ${p}_a (id, g, t, d, ts, j, n, tags, r, flag, m, pos, u) values (${id()}, ${r.int(12)}, ${r.chance(0.1) ? "null" : `'t${r.int(22)}'`}, date '2026-01-01' + ${r.int(45)}, timestamptz '2026-01-01 00:00+00' + ${r.int(45)} * interval '1 hour', '{"k": ${r.int(6)}}', ${r.int(12) / 2}, array['x${r.int(8)}'], int4range(${r.int(30)}, ${30 + r.int(5)}), ${r.chance(0.5)}, '${r.pick(["sad", "ok", "happy"])}', ${r.int(10)}, '00000000-0000-0000-0000-${String(r.int(17)).padStart(12, "0")}') on conflict (id) do update set g = excluded.g, t = excluded.t, d = excluded.d`,
+    () => `insert into ${p}_a (id, g, t, d, ts, j, n, tags, r, flag, m, pos, u) values (${id()}, ${r.int(12)}, ${r.chance(0.1) ? "null" : `'t${r.int(22)}'`}, date '2026-01-01' + ${r.int(45)}, ${tsAt(r.int(45))}, '{"k": ${r.int(6)}}', ${r.int(12) / 2}, array['x${r.int(8)}'], int4range(${r.int(30)}, ${30 + r.int(5)}), ${r.chance(0.5)}, '${r.pick(["sad", "ok", "happy"])}', ${r.int(10)}, '00000000-0000-0000-0000-${String(r.int(17)).padStart(12, "0")}') on conflict (id) do update set g = excluded.g, t = excluded.t, d = excluded.d`,
     () => `update ${p}_a set g = ${r.int(12)} where id = ${id()}`,
     () => `update ${p}_a set t = ${r.chance(0.2) ? "null" : `'t${r.int(22)}'`} where id = ${id()}`,
     () => `update ${p}_a set d = date '2026-01-01' + ${r.int(45)}, ts = ts + interval '1 hour' where id = ${id()}`,
@@ -408,6 +417,9 @@ const runSeed = async (seed: number): Promise<number> => {
   };
 
   for (const s of schema(p).split(/;\n/)) if (s.trim()) await admin.query(s);
+  // From 1 to 50 ms by table and seed, apart from the seeded stream, so that the run is the same one as without the flag.
+  if (args["loss-windows"]) for (const [i, t] of ["a", "b", "c", "n", "dead", "e"].entries()) await admin.query(`select kyber.loss_window('${p}_${t}', '${1 + ((seed * 7 + i * 13) % 50)} ms')`);
+  if (args.expiry) await admin.query(`select kyber.expiry('${p}_a', 'ts')`);
 
   await replayed();
   const lives: Tracked[] = [];
@@ -457,6 +469,17 @@ const runSeed = async (seed: number): Promise<number> => {
 
   // Each batch rebuilds its value from the one before; once synced, the value is a fresh run's.
   const settle = async (when: string) => {
+    // The sweeper's deletes are commits too: those of rows written in the past are in before a result is compared.
+    if (args.expiry)
+      for (let i = 0; ; i++) {
+        const left = await admin.query<{ n: string }>(`select count(*)::text as n from ${p}_a where ts <= now()`).catch(() => [{ n: "0" }]);
+        if (left[0]!.n === "0") break;
+        if (i === 600) {
+          fail("the sweeper left expired rows for a minute", null, `${when}: ${left[0]!.n} rows`);
+          break;
+        }
+        await sleep(100);
+      }
     for (const t of [...lives]) {
       if (t.reader.error) {
         lives.splice(lives.indexOf(t), 1);
@@ -654,6 +677,31 @@ const runSeed = async (seed: number): Promise<number> => {
   console.log(`seed ${seed}: ${JSON.stringify(stats)}; ${failures.length} failures`);
   return failures.length;
 };
+
+// Loss windows and expiry need kyber preloaded. Without it each is refused with the reason, and there is nothing of theirs to fuzz.
+if (args["loss-windows"] || args.expiry) {
+  const check = new Postgres(url, { max: 1 });
+  const [{ s }] = (await check.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }];
+  if (!(JSON.parse(s) as { preloaded: boolean }).preloaded) {
+    await check.query("drop table if exists fz_preload");
+    await check.query("create table fz_preload (id int primary key, ts timestamptz)");
+    await check.query("create index on fz_preload (ts)");
+    const call = args["loss-windows"] ? "select kyber.loss_window('fz_preload', '1 ms')" : "select kyber.expiry('fz_preload', 'ts')";
+    const refusal = await check.query(call).then(
+      () => "no error",
+      (e: Error) => e.message,
+    );
+    await check.query("drop table fz_preload");
+    await check.end();
+    if (!refusal.includes("shared_preload_libraries")) {
+      console.log(`FAILURE without the preload: ${call} gave ${refusal}`);
+      process.exit(1);
+    }
+    console.log(`kyber is not preloaded: ${call} is refused (${refusal}), so there is nothing to fuzz`);
+    process.exit(0);
+  }
+  await check.end();
+}
 
 let total = 0;
 const firstSeed = Number(args.seed);

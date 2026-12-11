@@ -31,6 +31,9 @@ $fn$;
 create table kyber_corpus.compared (id bigserial primary key, outcome bigint, file text, n int, step text, verdict text, detail text, live text[], fresh text[], again text[], session text[], query text);
 -- When a probe cancelled the worker (a first result past its wait): the rerun running then fails, whichever query it was for.
 create table kyber_corpus.cancels (at timestamptz not null default clock_timestamp());
+-- Each time a probe holds a row of a table changed, from before its first change to the row put back, with no end
+-- while the row stays changed.
+create table kyber_corpus.writes (id bigserial primary key, rel oid not null, file text not null, began timestamptz not null default clock_timestamp(), ended timestamptz);
 
 create function kyber_corpus.link_fresh() returns void language plpgsql security definer as $fn$
 begin
@@ -121,6 +124,7 @@ declare
   row_ record;
   caught boolean := false;
   deadline timestamptz;
+  raced text;
 begin
   after_ := after;
   live_ := live;
@@ -179,8 +183,21 @@ begin
     and (select x from kyber_corpus.dblink('kc', 'select exists (select from kyber_corpus.cancels where at > clock_timestamp() - interval ''30 seconds'')') as t(x boolean)) then
     verdict := 'cancelled';
   elsif verdict = 'live-error' then
-    -- Right only if a fresh run fails too.
-    if f.error is not null then verdict := 'both-error'; detail := detail || ' | fresh: ' || f.error; else detail := detail || ' | fresh: ' || coalesce(array_length(f.rows, 1), 0) || ' rows'; end if;
+    -- Right if a fresh run fails too. One that does not is "raced" when another file's probe held a row of a table the
+    -- plan reads changed while this probe ran: the changed row can make the statement raise, as a value doubled in a
+    -- column with no unique index makes a scalar subquery return two rows, at a state no fresh run here looks at.
+    if f.error is not null then
+      verdict := 'both-error';
+      detail := detail || ' | fresh: ' || f.error;
+    else
+      detail := detail || ' | fresh: ' || coalesce(array_length(f.rows, 1), 0) || ' rows';
+      raced := (select x from kyber_corpus.dblink('kc', format('select string_agg(distinct w.file || '' changed '' || w.rel::regclass::text, '', '') from kyber_corpus.writes w where w.rel = any(%L::oid[]) and w.file <> %L and coalesce(w.ended, ''infinity'') > %L::timestamptz',
+        coalesce(nullif(current_setting('kyber_corpus.rels', true), ''), '{}'), file, nullif(current_setting('kyber_corpus.began', true), ''))) as t(x text));
+      if raced is not null then
+        verdict := 'raced';
+        detail := detail || ' | ' || raced;
+      end if;
+    end if;
   elsif verdict is null and f.error is not null then
     verdict := 'fresh-error';
     detail := f.error;
@@ -279,8 +296,10 @@ declare
   held text;
   changed text;
   allcols text;
+  span bigint;
 begin
   perform kyber_corpus.link();
+  perform pg_catalog.set_config('kyber_corpus.began', began::text, false);
   mark := (select m from kyber_corpus.dblink('kc', pg_catalog.format('insert into kyber_corpus.outcome (file, n, kind, query) values (%L, %s, %L, %L) returning id', file, n, 'running', q)) as t(m bigint));
   select pg_catalog.array_agg(x) into settings from (
     select pg_catalog.unnest(array[s.name, s.setting]) as x from pg_catalog.pg_settings s
@@ -300,6 +319,7 @@ begin
   exception when others then
     rels := null;
   end;
+  perform pg_catalog.set_config('kyber_corpus.rels', coalesce(rels::text, '{}'), false);
 
   select t.id, t.epoch into sub_id, ep from kyber_corpus.dblink('kc', pg_catalog.format('select id, epoch from kyber.subscribe(%s, %L, null, %L::text[], %s)', ch, q, settings, pg_catalog.quote_literal(as_role) || '::regrole')) as t(id bigint, epoch bigint);
 
@@ -337,8 +357,8 @@ begin
   if compare and kind = 'ok' then
     select * into after, live, verdict_, detail_ from kyber_corpus.check_step(ch, sub_id, ep, after, kyber_corpus.apply('{}', first_body::json), q, as_role, settings, 'first', mark, file, n, session);
     verdicts := verdicts || ('first=' || verdict_);
-    if verdict_ in ('stuck', 'worker-lost', 'channel-lost', 'cancelled', 'gap', 'digest', 'live-error', 'both-error') then
-      kind := case when verdict_ in ('live-error', 'both-error') then 'rerun-error' else verdict_ end;
+    if verdict_ in ('stuck', 'worker-lost', 'channel-lost', 'cancelled', 'gap', 'digest', 'live-error', 'both-error', 'raced') then
+      kind := case when verdict_ in ('live-error', 'both-error', 'raced') then 'rerun-error' else verdict_ end;
       detail := detail_;
     end if;
   end if;
@@ -363,8 +383,8 @@ begin
     if wrote > 0 and compare then
       select * into after, live, verdict_, detail_ from kyber_corpus.check_step(ch, sub_id, ep, after, live, q, as_role, settings, 'rewrite', mark, file, n, null);
       verdicts := verdicts || ('rewrite=' || verdict_);
-      if verdict_ in ('stuck', 'worker-lost', 'channel-lost', 'cancelled', 'gap', 'digest', 'live-error', 'both-error') then
-        kind := case when verdict_ in ('live-error', 'both-error') then 'rerun-error' else verdict_ end;
+      if verdict_ in ('stuck', 'worker-lost', 'channel-lost', 'cancelled', 'gap', 'digest', 'live-error', 'both-error', 'raced') then
+        kind := case when verdict_ in ('live-error', 'both-error', 'raced') then 'rerun-error' else verdict_ end;
         detail := detail_;
       end if;
     elsif wrote > 0 then
@@ -403,6 +423,7 @@ begin
       at_ := (select x from kyber_corpus.dblink('kc', pg_catalog.format('select ctid::text from only %s limit 1', kyber_corpus.qualified(rel))) as t(x text));
       continue when at_ is null;
       held := (select x from kyber_corpus.dblink('kc', pg_catalog.format('select t::text from only %s t where ctid = %L', kyber_corpus.qualified(rel), at_)) as t(x text));
+      span := (select x from kyber_corpus.dblink('kc', pg_catalog.format('insert into kyber_corpus.writes (rel, file) values (%s, %L) returning id', rel, file)) as t(x bigint));
       select pg_catalog.string_agg(pg_catalog.quote_ident(a.attname), ', ' order by a.attnum) into allcols
       from pg_catalog.pg_attribute a
       where a.attrelid = rel and a.attnum > 0 and not a.attisdropped and a.attgenerated = '';
@@ -427,8 +448,8 @@ begin
         begin
           select * into after, live, verdict_, detail_ from kyber_corpus.check_step(ch, sub_id, ep, after, live, q, as_role, settings, 'update', mark, file, n, null);
           verdicts := verdicts || ('update=' || verdict_);
-          if verdict_ in ('stuck', 'worker-lost', 'channel-lost', 'cancelled', 'gap', 'digest', 'live-error', 'both-error') then
-            kind := case when verdict_ in ('live-error', 'both-error') then 'rerun-error' else verdict_ end;
+          if verdict_ in ('stuck', 'worker-lost', 'channel-lost', 'cancelled', 'gap', 'digest', 'live-error', 'both-error', 'raced') then
+            kind := case when verdict_ in ('live-error', 'both-error', 'raced') then 'rerun-error' else verdict_ end;
             detail := detail_;
           end if;
         exception when others then
@@ -445,8 +466,8 @@ begin
         begin
           select * into after, live, verdict_, detail_ from kyber_corpus.check_step(ch, sub_id, ep, after, live, q, as_role, settings, 'delete', mark, file, n, null);
           verdicts := verdicts || ('delete=' || verdict_);
-          if verdict_ in ('stuck', 'worker-lost', 'channel-lost', 'cancelled', 'gap', 'digest', 'live-error', 'both-error') then
-            kind := case when verdict_ in ('live-error', 'both-error') then 'rerun-error' else verdict_ end;
+          if verdict_ in ('stuck', 'worker-lost', 'channel-lost', 'cancelled', 'gap', 'digest', 'live-error', 'both-error', 'raced') then
+            kind := case when verdict_ in ('live-error', 'both-error', 'raced') then 'rerun-error' else verdict_ end;
             detail := detail_;
           end if;
         exception when others then
@@ -460,11 +481,12 @@ begin
         verdicts := verdicts || 'restore-failed'::text;
         continue;
       end;
+      perform kyber_corpus.dblink_exec('kc', pg_catalog.format('update kyber_corpus.writes set ended = clock_timestamp() where id = %s', span));
       exit when kind <> 'ok';
       select * into after, live, verdict_, detail_ from kyber_corpus.check_step(ch, sub_id, ep, after, live, q, as_role, settings, 'insert', mark, file, n, null);
       verdicts := verdicts || ('insert=' || verdict_);
-      if verdict_ in ('stuck', 'worker-lost', 'channel-lost', 'cancelled', 'gap', 'digest', 'live-error', 'both-error') then
-        kind := case when verdict_ in ('live-error', 'both-error') then 'rerun-error' else verdict_ end;
+      if verdict_ in ('stuck', 'worker-lost', 'channel-lost', 'cancelled', 'gap', 'digest', 'live-error', 'both-error', 'raced') then
+        kind := case when verdict_ in ('live-error', 'both-error', 'raced') then 'rerun-error' else verdict_ end;
         detail := detail_;
       end if;
     end loop;

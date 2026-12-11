@@ -83,6 +83,8 @@ extern int kyber_probe_faults;
 extern int kyber_sec_probe_faults;
 /* How long a check waits before its run, from kyber.check_pause, so that a test can commit in between. */
 extern int kyber_check_pause;
+/* How long a statement rests off the delta path before it is weighed again, from kyber.rest_ms, so that a test sees a rest end by its age. */
+extern int kyber_rest_ms;
 #endif
 
 /* observer.c */
@@ -164,6 +166,106 @@ extern void kyber_types_changed(TransactionId xid);
 /* worker.c */
 extern void kyber_worker_init(void);
 extern void kyber_worker_wake(Oid dboid, bool sweep);
+extern void kyber_worker_wake_all(void);
+extern XLogRecPtr kyber_insert_end(void);
+extern void kyber_refuse_in_worker(void);
+extern bool kyber_is_worker(void);
+extern bool kyber_worker_running(void);
+
+/* tick.c: loss windows, and the flusher that keeps them */
+extern void kyber_tick_init(void);
+extern void kyber_tick_json(StringInfo s);
+extern bool kyber_write_as_owner(const char *table, const char *sql, int nargs, Oid *types, Datum *values);
+extern int64 kyber_table_coalesced(Oid relid);
+extern void kyber_tick_wait_for_flush(void);
+extern bool kyber_tick_windowed(void);
+extern bool kyber_any_coalesced(void);
+
+/* sweep.c: expiry by time, the launcher and each database's sweeper */
+extern void kyber_sweep_init(void);
+extern void kyber_sweep_json(StringInfo s);
+extern void kyber_want_sweeper(Oid dboid);
+
+/* coalesce.c: a coalesced table's writes, held and written once per window by its database's sweeper */
+extern bool kyber_in_sweeper;
+extern void kyber_coalesce_init(void);
+extern void kyber_coalesce_json(StringInfo s);
+extern bool kyber_coalesce_ticker(Oid dboid, bool on);
+extern TimestampTz kyber_coalesce_due(void);
+extern bool kyber_coalesce_waiting(void);
+extern bool kyber_coalesce_apply(bool all);
+extern bool kyber_coalesce_recycle(void);
+extern void kyber_coalesce_discard(Oid dboid);
+
+/*
+ * track.c: tracked unlogged tables. A transaction that wrote one logs this message at its
+ * pre-commit, transactional, so that decoding replays it at the commit; decoder.c reads it.
+ *
+ *   KyberTrackMessage, then ntables KyberTrackTable, then KYBER_TRACK_MAC bytes
+ *
+ * The last bytes are the start of an HMAC-SHA256 of the rest, under the server's key (track.c,
+ * kyber_track_signed): any role may log a message under the prefix, and one without the MAC says
+ * nothing.
+ *
+ * With KYBER_TRACK_QUEUED, the rows wait in shared memory under the xid (kyber_track_take): records
+ * of KYBER_TRACK_HEADER bytes, each MAXALIGNed, a row's followed by its old and its new tuple's
+ * data (each MAXALIGNed, a length of 0 for none), a shape's by the type of each column of the table
+ * as its rows after it were copied (InvalidOid for a dropped one). A row names its shape by the
+ * shape record's offset.
+ */
+#define KYBER_TRACK_PREFIX "kyber.track"
+#define KYBER_TRACK_VERSION 1
+#define KYBER_TRACK_QUEUED 1		/* the message's: its rows wait in shared memory */
+#define KYBER_TRACK_TRUNCATED 1		/* a table's: it was truncated */
+#define KYBER_TRACK_WHOLE 2			/* a table's: its rows were not kept, so it reaches every query on it */
+#define KYBER_TRACK_MAC 16
+
+typedef struct KyberTrackMessage
+{
+	uint32		version;
+	uint32		flags;
+	TransactionId xid;
+	uint32		ntables;
+} KyberTrackMessage;
+
+typedef struct KyberTrackTable
+{
+	Oid			relid;
+	uint32		flags;
+} KyberTrackTable;
+
+typedef struct KyberTrackRecord
+{
+	uint32		len;			/* the whole record's */
+	uint8		kind;
+	Oid			relid;
+	uint32		shape;			/* a row's: its shape record's offset; a shape's: how many columns */
+	uint32		oldlen;
+	uint32		newlen;
+} KyberTrackRecord;
+
+#define KYBER_TRACK_HEADER MAXALIGN(sizeof(KyberTrackRecord))
+#define KYBER_TRACK_SHAPE 1
+#define KYBER_TRACK_INSERT 2
+#define KYBER_TRACK_UPDATE 3
+#define KYBER_TRACK_DELETE 4
+
+struct RelationData;
+extern void kyber_track_init(void);
+extern void kyber_track_json(StringInfo s);
+extern bool kyber_track_captures(struct RelationData *rel);
+extern char *kyber_track_take(TransactionId xid, Size *bytes);
+
+/* What kyber_track_signed found of a message under the prefix. */
+typedef enum KyberTrackSigned
+{
+	KYBER_TRACK_FORGED,			/* not logged by a session holding the key */
+	KYBER_TRACK_SIGNED,
+	KYBER_TRACK_UNCHECKED,		/* the key could not be read or the MAC made: its tables reach every query on them */
+} KyberTrackSigned;
+extern KyberTrackSigned kyber_track_signed(const char *message, Size size);
+extern void kyber_track_sweep(XLogRecPtr below);
+extern void kyber_track_discard(Oid dboid);
 
 /*
  * A live query's run in an ordinary session, kyber.watch_exec's for kyber-proxy, held to the rules the worker holds its own runs to: read-only, in a subtransaction rolled back after it so that nothing it did stays on the session for the next subscriber's run there, as its role, and refused what the worker's hooks refuse a run. Begin and end are paired, end on the error path too.
@@ -405,10 +507,16 @@ extern void kyber_delta_apply(DeltaPlan *plan, const DeltaMerge *merge, DeltaRow
 extern void kyber_delta_merged(const DeltaMerge *merge, const DeltaRows *rows, KyberRowHash *keyed, uint64 *hashes, int *from);
 extern int kyber_delta_on_probation(DeltaPlan *plan);
 extern void kyber_delta_passed(DeltaPlan *plan);
+extern void kyber_delta_reprobe(DeltaPlan *plan);
 extern void kyber_delta_must_capture(DeltaPlan *plan);
 extern bool kyber_delta_captures(DeltaPlan *plan);
 
 /* a row key, one length-prefixed column at a time, each its binary form in hex (observer.c) */
 extern void kyber_append_key_part(StringInfo key, const char *hex);
+/* Numbers as text, as appendStringInfo's %lld, %llu, %X and %016llx write them, with no format to parse: the worker writes them for every key, commit and edit. */
+extern void kyber_append_int(StringInfo s, int64 value);
+extern void kyber_append_uint(StringInfo s, uint64 value);
+extern void kyber_append_hex(StringInfo s, uint32 value);
+extern void kyber_append_hex16(StringInfo s, uint64 value);
 
 #endif

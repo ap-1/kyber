@@ -24,7 +24,10 @@
 // count the rows rebuilt do not reach is a candidate. So is every other difference, in `compared.json` with both
 // results, and fails the run (`kyber_corpus.compared` has them all). A live query whose channel the worker took for a
 // full table of channels is lost, and compared no further, as is one whose rerun failed when a probe cancelled the
-// worker for a first result past its wait. A step's row goes back as it was even when its check fails, and the server
+// worker for a first result past its wait. A live error whose fresh run returns rows is "raced", not a candidate, when
+// another file's probe held a row of a table the statement reads changed while this one ran: that row can make the
+// statement raise at a state no fresh run here looks at, as a value doubled in a column with no unique index makes a
+// scalar subquery return two rows. A step's row goes back as it was even when its check fails, and the server
 // caps each session's temporary files, since a change can make a file's next statement endless.
 //
 // With --untemp, a file's temporary tables become ordinary ones in a schema of the file's own, since a live query
@@ -243,8 +246,17 @@ const run = (name: string, path: string, cwd: string, env: NodeJS.ProcessEnv): P
     mkdirSync(join(out, "sql"), { recursive: true });
     writeFileSync(file, sql);
     const started = Date.now();
-    const child = spawn(join(bin, "psql"), ["-h", "/tmp", "-p", port, "-U", "postgres", "-d", db, "-X", "-q", "-a", "-f", file], { cwd, env, stdio: ["ignore", "ignore", "ignore"] });
-    const timer = setTimeout(() => child.kill("SIGTERM"), Number(args["file-timeout"]) * 1000);
+    // Its own name, so that a file past its time takes its backend with it: a backend whose psql is gone runs its statement on until it next writes to psql, holding its snapshot, and a later file's CREATE INDEX CONCURRENTLY waits on that snapshot for as long.
+    const app = `kc_file_${name.replace(/\W/g, "_")}`.slice(0, 63);
+    const child = spawn(join(bin, "psql"), ["-h", "/tmp", "-p", port, "-U", "postgres", "-d", db, "-X", "-q", "-a", "-f", file], { cwd, env: { ...env, PGAPPNAME: app }, stdio: ["ignore", "ignore", "ignore"] });
+    const timer = setTimeout(() => {
+      child.kill("SIGTERM");
+      try {
+        psql(`select pg_terminate_backend(pid) from pg_stat_activity where application_name = '${app}'`);
+      } catch {
+        // A server that does not answer has ended the backend too.
+      }
+    }, Number(args["file-timeout"]) * 1000);
     child.on("exit", (exit) => {
       clearTimeout(timer);
       resolve({ name, probes, exit, seconds: Math.round((Date.now() - started) / 1000) });

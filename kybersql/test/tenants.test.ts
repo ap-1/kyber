@@ -376,8 +376,18 @@ describe("tenants of one server", { skip, concurrency: false }, () => {
   });
 
   test("kyber.log_standby_snapshot writes nothing with no standby to hear it", async () => {
-    await fresh();
+    // The WAL measured is the server's. Autovacuum would write in it, working through the databases the last test made, and so do the restart's first reads of each database's catalogs: kyber's launcher asks every database, and a page first changed since the shutdown checkpoint is logged whole.
+    await fresh({ autovacuum: "off" });
     const bad = open("bad", "victim");
+    const insert = async () => lsn((await bad.query<{ lsn: string }>("select pg_current_wal_insert_lsn()::text as lsn"))[0]!.lsn);
+    // Measured once the server has written nothing for a second.
+    for (let last = await insert(), quiet = 0, deadline = Date.now() + 30_000; quiet < 4; ) {
+      assert.ok(Date.now() < deadline, "the server's WAL kept moving for 30 s");
+      await sleep(250);
+      const now = await insert();
+      quiet = now === last ? quiet + 1 : 0;
+      last = now;
+    }
     const before = (await bad.query<{ lsn: string }>("select pg_current_wal_insert_lsn()::text as lsn"))[0]!.lsn;
     await bad.query("select count(kyber.log_standby_snapshot()) from generate_series(1, 2000)");
     const after = (await bad.query<{ lsn: string }>("select pg_current_wal_insert_lsn()::text as lsn"))[0]!.lsn;

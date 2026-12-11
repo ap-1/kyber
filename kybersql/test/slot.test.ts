@@ -296,6 +296,30 @@ describe("the worker's slot", { skip: skipped }, () => {
     }
   });
 
+  test("the WAL across segment switches: each page the worker fills its result from, from the WAL buffers or a file, is of its own segment", { timeout: 120_000 }, async () => {
+    const name = "kyber_test_segments";
+    const sql = await fresh(name);
+    try {
+      await sql.query("create table t (id int primary key, pad text not null)");
+      const live = await sql.watch<{ n: number }>("select count(*)::int as n from t", []);
+      const worker = async () => (JSON.parse((await sql.query<{ s: string }>("select kyber.server() as s"))[0]!.s) as { worker: number }).worker;
+      const first = await worker();
+      let id = 0;
+      for (let s = 0; s < 3; s++) {
+        await admin.query("select pg_switch_wal()");
+        // From 17 the worker reads the page the WAL ends in from the WAL buffers while it fills, and from the new segment's file once it is full.
+        for (let i = 0; i < 40; i++) await sql.query("insert into t values ($1, repeat('x', 400))", [String(++id)]);
+        await live.sync();
+        assert.deepEqual(live.data, [{ n: id }]);
+      }
+      assert.equal(await worker(), first, "the worker ended");
+      await live.close();
+    } finally {
+      await sql.end();
+      await dropDatabase(name);
+    }
+  });
+
   test("a server that lists no plugin but the defaults: the worker loads its own, for itself", async () => {
     const sql = await fresh("kyber_test_default");
     try {
