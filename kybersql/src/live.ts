@@ -102,10 +102,7 @@ export function staleColumns(fields: readonly Field[], names: readonly string[])
  * `key` is the row's identity where the result has one: the `key` option's value, else the
  * Standard Query's key columns, as an object of their values.
  */
-export type RowEvent<R> =
-  | { kind: "added"; row: R; newIndex: number; key?: unknown; txids: string[] }
-  | { kind: "changed"; row: R; previous: R; oldIndex: number; newIndex: number; key?: unknown; txids: string[] }
-  | { kind: "removed"; row: R; oldIndex: number; key?: unknown; txids: string[] };
+export type RowEvent<R> = LiveEvent<R[], true>;
 
 /** A change to a live result that is one value: an object, `null`, a count. */
 export type ValueEvent<T> = { kind: "changed"; value: T; previous: T; txids: string[] };
@@ -113,8 +110,15 @@ export type ValueEvent<T> = { kind: "changed"; value: T; previous: T; txids: str
 /**
  * The events of a live query: row events for a list, value events for anything else. Changes only.
  * `L` says which: a Standard Query's cardinality where its type gives one, else what `T` is.
+ * The row events are written out here rather than as `RowEvent`, since an editor shows a type alias
+ * by its name: so a hover on a live query's event shows each kind of event and its fields.
  */
-export type LiveEvent<T, L extends boolean = ListOf<T>> = [L] extends [true] ? RowEvent<RowOf<T>> : ValueEvent<T>;
+export type LiveEvent<T, L extends boolean = ListOf<T>> = [L] extends [true]
+  ?
+      | { kind: "added"; row: RowOf<T>; newIndex: number; key?: unknown; txids: string[] }
+      | { kind: "changed"; row: RowOf<T>; previous: RowOf<T>; oldIndex: number; newIndex: number; key?: unknown; txids: string[] }
+      | { kind: "removed"; row: RowOf<T>; oldIndex: number; key?: unknown; txids: string[] }
+  : ValueEvent<T>;
 
 /** One delivery: the events that bring the result up to date, and the result after them. */
 export interface LiveBatch<T, L extends boolean = ListOf<T>> {
