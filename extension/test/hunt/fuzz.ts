@@ -378,6 +378,11 @@ const runSeed = async (seed: number): Promise<number> => {
   const clients = settingsSets.map((connection) => new Postgres(liveUrl, { max: 6, connection }));
   let admin = new Postgres(promoted ? args.standby! : url, { max: 8 });
   const reader = new Postgres(liveUrl, { max: 8 });
+  // A standby's worker makes its slot from the primary's next record of running transactions, which a quiet primary logs none of.
+  // A client given the primary too (watchUrl) logs one while the slot waits; these have the standby alone, and while one waits on a
+  // slot this fuzzer writes nothing, so it logs them itself, as that client would. With hot_standby_feedback off, recovery invalidates
+  // slots here again and again, and a new one could wait for the next write until a sync() gave up its minute.
+  const nudging = args.standby ? setInterval(() => void (promoted ? undefined : admin.query("select kyber.log_standby_snapshot()").catch(() => {})), 1000).unref() : undefined;
   // On a standby, nothing is there until it is replayed.
   const replayed = async () => {
     if (!args.standby || promoted) return;
@@ -633,6 +638,7 @@ const runSeed = async (seed: number): Promise<number> => {
     await serverUp();
   }
   await serverUp();
+  clearInterval(nudging);
   await Promise.all(lives.map((t) => t.live.close().catch(() => {})));
   await Promise.all(clients.map((c) => c.end()));
   await reader.end();
