@@ -7,6 +7,8 @@
  */
 #include "postgres.h"
 
+#include <math.h>
+
 #if defined(__has_include)
 #if __has_include("access/kyber_ring.h")
 #define HAVE_KYBER_CORE 1
