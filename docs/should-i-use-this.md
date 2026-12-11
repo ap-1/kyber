@@ -21,6 +21,7 @@ Kyber makes a Postgres `SELECT` live on a server you run. It has a few defining 
 | You want data synced into the browser, with offline reads or optimistic writes | A sync engine, such as Zero or Electric |
 | You want a backend where reactivity is built in, and you are not tied to Postgres | Convex |
 | You need a large aggregate kept up to date, with many writes to the rows under it | An incremental view engine, such as [Materialize](https://materialize.com/docs/sql/subscribe/) or [pg_ivm](https://github.com/sraoss/pg_ivm). Kyber reruns such a query whole on each commit that reaches it |
+| You want every row appended to a log, as a stream with no end | Logical decoding, or LISTEN/NOTIFY. A live query holds its whole result, 10,000 rows at most by default ([the settings](production.md#the-settings-to-know)), so it follows a window of a log: `where id > (select max(id) - 100 from events) order by id` |
 | Nothing new may run inside your primary | Kyber can run on a physical standby instead, from Postgres 16 ([Production](production.md#on-a-standby)); otherwise, a tool that runs as its own service |
 
 ## The options side by side
