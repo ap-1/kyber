@@ -381,11 +381,12 @@ describe("the worker's slot, on a server of its own", { skip: skipped, concurren
     } finally {
       await admin.query("alter system reset synchronous_standby_names");
       await admin.query("select pg_reload_conf()");
-      await warm.close();
+      await admin.query(`select pg_cancel_backend(pid) from pg_stat_activity where datname = '${name}' and wait_event = 'SyncRep'`).catch(() => {});
+      await warm.close().catch(() => {});
+      await sql.end().catch(() => {});
+      await ddl.end().catch(() => {});
+      await admin.query(`drop database if exists ${name} with (force)`);
     }
-    await sql.end();
-    await ddl.end();
-    await admin.query(`drop database ${name} with (force)`);
   });
 
   test("a commit a synchronous standby holds back past the last 16,384 decoded still reaches a rerun and a first run", { timeout: 180_000 }, async () => {
@@ -423,12 +424,13 @@ describe("the worker's slot, on a server of its own", { skip: skipped, concurren
     } finally {
       await admin.query("alter system reset synchronous_standby_names");
       await admin.query("select pg_reload_conf()");
-      await rerun.close();
+      await admin.query(`select pg_cancel_backend(pid) from pg_stat_activity where datname = '${name}' and wait_event = 'SyncRep'`).catch(() => {});
+      await rerun.close().catch(() => {});
+      await sql.end().catch(() => {});
+      await held.end().catch(() => {});
+      await others.end().catch(() => {});
+      await admin.query(`drop database if exists ${name} with (force)`);
     }
-    await sql.end();
-    await held.end();
-    await others.end();
-    await admin.query(`drop database ${name} with (force)`);
   });
 
   test("a commit a synchronous standby holds back, still in the recent ring behind commits that show, reaches a first run", { timeout: 120_000 }, async () => {
@@ -463,12 +465,13 @@ describe("the worker's slot, on a server of its own", { skip: skipped, concurren
     } finally {
       await admin.query("alter system reset synchronous_standby_names");
       await admin.query("select pg_reload_conf()");
-      await warm.close();
+      await admin.query(`select pg_cancel_backend(pid) from pg_stat_activity where datname = '${name}' and wait_event = 'SyncRep'`).catch(() => {});
+      await warm.close().catch(() => {});
+      await sql.end().catch(() => {});
+      await held.end().catch(() => {});
+      await others.end().catch(() => {});
+      await admin.query(`drop database if exists ${name} with (force)`);
     }
-    await sql.end();
-    await held.end();
-    await others.end();
-    await admin.query(`drop database ${name} with (force)`);
   });
 
   test("a commit a synchronous standby holds back, its xid past every one that shows, reaches a first run though a commit after it shows", { timeout: 120_000 }, async () => {
@@ -514,12 +517,13 @@ describe("the worker's slot, on a server of its own", { skip: skipped, concurren
     } finally {
       await admin.query("alter system reset synchronous_standby_names");
       await admin.query("select pg_reload_conf()");
-      await warm.close();
+      await admin.query(`select pg_cancel_backend(pid) from pg_stat_activity where datname = '${name}' and wait_event = 'SyncRep'`).catch(() => {});
+      await warm.close().catch(() => {});
+      await sql.end().catch(() => {});
+      await held.end().catch(() => {});
+      await other.end().catch(() => {});
+      await admin.query(`drop database if exists ${name} with (force)`);
     }
-    await sql.end();
-    await held.end();
-    await other.end();
-    await admin.query(`drop database ${name} with (force)`);
   });
 
   // A first run registers its read set before its query has a place on the delta path. A commit decoded by then that the run does not show is reported at that registration, and the worker holds no change of it: only a run answers it. With that unsaid, the query's next turn applied the later commit's change alone and named both commits, and the held commit's row stayed as the first run saw it. A new subscription under writes meets this in the moment between a commit's flush and its showing, and wherever a batch's probes decode commits made after its snapshot.
@@ -570,12 +574,13 @@ describe("the worker's slot, on a server of its own", { skip: skipped, concurren
     } finally {
       await admin.query("alter system reset synchronous_standby_names");
       await admin.query("select pg_reload_conf()");
-      await warm.close();
+      await admin.query(`select pg_cancel_backend(pid) from pg_stat_activity where datname = '${name}' and wait_event = 'SyncRep'`).catch(() => {});
+      await warm.close().catch(() => {});
+      await sql.end().catch(() => {});
+      await held.end().catch(() => {});
+      await others.end().catch(() => {});
+      await admin.query(`drop database if exists ${name} with (force)`);
     }
-    await sql.end();
-    await held.end();
-    await others.end();
-    await admin.query(`drop database ${name} with (force)`);
   });
 
   // The cost rule weighs a query's turn when its batch begins, and a turn whose commit is not visible yet waits for a later batch: decoded at its flush, as a commit a synchronous standby holds back is, and as any commit can be in the moment before it is visible, which a worker that looks for commits on its own (without the preload) meets. Counted again in each batch it waits through, the turn would move the sixteenth on, and the probe that measures again would not come for sixteen more.
@@ -589,13 +594,17 @@ describe("the worker's slot, on a server of its own", { skip: skipped, concurren
     try {
       // A window of three rows whose driving row has 5000 partners: a run reads three of them, a probe for that row all 5000.
       await db.query("create table items (id int primary key, title text not null)");
-      await db.query("create table tags (item int not null, name text not null, primary key (item, name))");
+      await db.query("create table tags (item int not null, name text not null)");
+      await db.query("create index on tags (item, name)");
       await db.query("insert into items select g, 'i' || g from generate_series(1, 100) g");
       await db.query("insert into tags select 1, 'n' || lpad(g::text, 5, '0') from generate_series(1, 5000) g");
       await db.query("insert into tags select g, 'n' from generate_series(2, 100) g");
       await db.query("analyze items, tags");
       const text = "select i.id, i.title, t.name from items i join tags t on t.item = i.id order by i.id, t.name limit 3";
       const live = await db.watch(text, []);
+      // A change to tags (which has no replica identity) runs: the first prepares the kept plan, the second records a warm run_cost without planning the probe yet.
+      await db.query("update tags set name = name where item = 2");
+      await live.sync();
       await db.query("update tags set name = name where item = 2");
       await live.sync();
       const server = async () => JSON.parse(((await db.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s) as { deltas: number; reruns: number; delta_breaks: number };
@@ -631,11 +640,12 @@ describe("the worker's slot, on a server of its own", { skip: skipped, concurren
     } finally {
       await admin.query("alter system reset synchronous_standby_names");
       await admin.query("select pg_reload_conf()");
+      await admin.query(`select pg_cancel_backend(pid) from pg_stat_activity where datname = '${name}' and wait_event = 'SyncRep'`).catch(() => {});
+      await sql.end().catch(() => {});
+      await db.end().catch(() => {});
+      await held.end().catch(() => {});
+      await admin.query(`drop database if exists ${name} with (force)`);
     }
-    await sql.end();
-    await db.end();
-    await held.end();
-    await admin.query(`drop database ${name} with (force)`);
   });
 
   test("CREATE DATABASE with TEMPLATE = DEFAULT", async () => {

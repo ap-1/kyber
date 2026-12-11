@@ -6257,10 +6257,11 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 		if (kept ? q->kept->folds : statement_folds(plan))
 			kyber_capture_note_bodies();
 		{
-			ParamListInfo params = makeParamList(Max(ntypes, 1));
+			ParamListInfo params = ntypes > 0 ? makeParamList(ntypes) : NULL;
 			SPIExecuteOptions eo;
 
-			params->numParams = ntypes;
+			if (params != NULL)
+				params->numParams = ntypes;
 			for (i = 0; i < ntypes; i++)
 			{
 				Oid			type = types[i];
