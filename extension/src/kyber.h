@@ -100,6 +100,7 @@ extern void kyber_capture_count_starts(bool on);
 extern int kyber_capture_starts(void);
 extern bool kyber_capture_pause(int *saved_starts);
 extern void kyber_capture_resume(bool prev, int saved_starts);
+extern List *kyber_capture_depends(MemoryContext cxt, bool *complete);
 extern void kyber_capture_reset(void);
 extern void kyber_capture_next_run(void);
 extern void kyber_capture_note_bodies(void);
@@ -109,6 +110,7 @@ struct PlannedStmt;
 extern bool kyber_plan_shares_a_run(struct PlannedStmt *stmt);
 extern bool kyber_plan_probes_alone(struct PlannedStmt *stmt);
 extern List *kyber_plan_type_relations(struct PlannedStmt *stmt, const Oid *ptypes, int nptypes);
+extern List *kyber_query_type_relations(List *queries, const Oid *ptypes, int nptypes, bool *over);
 extern void kyber_capture_watches(void (*add) (int cacheid, uint32 hash));
 extern char *kyber_capture_coarse(MemoryContext cxt);
 

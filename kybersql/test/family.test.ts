@@ -225,6 +225,19 @@ describe("queries that differ by parameters or identity", { skip }, () => {
       await Promise.all(lives.map((l) => l.close()));
     });
 
+    test("a change to a table none of them read leaves the family whole: its plan is still the one they were verified on", async (t) => {
+      await sql.query("create table elsewhere (id int primary key) with (autovacuum_enabled = false)");
+      const text = "select id, body from rows_f where owner = $1 order by id";
+      const lives = closing(t, await Promise.all([24, 25, 26, 27].map((o) => sql.watch<{ id: number; body: string }>(text, [o], { key: (r) => r.id }))));
+      const write = "update rows_f set body = body || '.' where owner between 24 and 27";
+      await warm(lives, write);
+      for (const fillfactor of [90, 80, 70]) {
+        await sql.query(`alter table elsewhere set (fillfactor = ${fillfactor})`);
+        const { families, queries } = await counted(lives, write);
+        if (!slowBuild) assert.deepEqual({ families, queries }, { families: 1, queries: 4 }, `after fillfactor ${fillfactor}`);
+      }
+    });
+
     test("a bitmap scan that steps through an array's elements reads its table whole for every query of the family, not the first alone", async (t) => {
       // An index that cannot search an array itself (hash): the executor steps through the elements, and its scan key holds only the last. Only a bitmap scan can use it for = any.
       await sql.query("create table arr_f (id int primary key, t text) with (autovacuum_enabled = false)");

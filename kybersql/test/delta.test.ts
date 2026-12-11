@@ -1658,8 +1658,8 @@ describe("the delta path", { skip }, () => {
     }
   });
 
-  // A check whose run an invalidation met proves nothing either way, and its query runs instead: a run the invalidation cost, which the worker counts so, as it does a probe's or another run's.
-  test("a check an invalidation meets sends its query to a run, counted as one an invalidation cost, which a build with -DKYBER_FAULTS pauses a check to show", { timeout: 60_000 }, async (t) => {
+  // A check whose run an invalidation of what it read met proves nothing either way, and its query runs instead: a run the invalidation cost, which the worker counts so, as it does a probe's or another run's. One of a table it never read leaves the check standing.
+  test("a check an invalidation of its own table meets sends its query to a run, counted as one an invalidation cost, and one of another table costs nothing, which a build with -DKYBER_FAULTS pauses a check to show", { timeout: 60_000 }, async (t) => {
     const [{ pause }] = (await sql.query<{ pause: string | null }>("select current_setting('kyber.check_pause', true) as pause")) as [{ pause: string | null }];
     if (pause === null) return t.skip("kyber was built without -DKYBER_FAULTS, whose kyber.check_pause lets a commit land between a check's count of invalidations and its run");
     const restart = async () => {
@@ -1669,27 +1669,31 @@ describe("the delta path", { skip }, () => {
     const tab = await table();
     const other = await table();
     const text = `select id, title from ${tab} where owner = 19 order by id`;
+    // A row each ANALYZE below will count, written before the query starts: an ANALYZE that finds the statistics as they were sends no invalidation.
+    for (const each of [tab, other]) await sql.query(`insert into ${each} (id, owner) values (900001, 0)`);
     await admin.query("alter database kyber_test_delta set kyber.check_pause = 2000");
     await restart();
     try {
       const live = await sql.watch(text, []);
       await live.sync();
-      await same(live, text, [], () => sql.query(`update ${tab} set title = 'checked' where id = 19`), delta, "a change by the path, whose check comes a second later");
-      const a = await server();
-      // The check counts the invalidations taken in, then pauses: an ANALYZE that moves another table's statistics commits meanwhile, which the check's run takes in.
-      await sleep(1500);
-      await sql.query(`insert into ${other} (id, owner) values (900001, 0)`);
-      await sql.query(`analyze ${other}`);
-      let b = await server();
-      for (const deadline = Date.now() + 10_000; b.reruns === a.reruns && Date.now() < deadline; await sleep(50)) b = await server();
-      await live.sync();
-      b = await server();
-      assert.equal(b.delta_checks - a.delta_checks, 1, "the check came");
-      assert.equal(b.reruns - a.reruns, 1, "and the invalidation sent the query to a run");
-      assert.equal(b.delta_revalidations - a.delta_revalidations, 1, "which the worker counted as one an invalidation cost");
-      assert.equal(b.deltas, a.deltas);
-      assert.equal(b.delta_mismatches, a.delta_mismatches);
-      assert.deepEqual(live.data, await sql.query(text));
+      /** A change by the path, whose check comes a second later and counts the invalidations taken in, then pauses while `analyze` commits: the check's run takes that ANALYZE in. */
+      const checked = async (title: string, analyze: string) => {
+        await same(live, text, [], () => sql.query(`update ${tab} set title = '${title}' where id = 19`), delta, "a change by the path, whose check comes a second later");
+        const a = await server();
+        await sleep(1500);
+        await sql.query(`analyze ${analyze}`);
+        let b = await server();
+        for (const deadline = Date.now() + 10_000; b.delta_checks === a.delta_checks && Date.now() < deadline; await sleep(50)) b = await server();
+        await live.sync();
+        b = await server();
+        assert.equal(b.delta_checks - a.delta_checks, 1, "the check came");
+        assert.equal(b.deltas, a.deltas);
+        assert.equal(b.delta_mismatches, a.delta_mismatches);
+        assert.deepEqual(live.data, await sql.query(text));
+        return { reruns: b.reruns - a.reruns, revalidations: b.delta_revalidations - a.delta_revalidations };
+      };
+      assert.deepEqual(await checked("checked", other), { reruns: 0, revalidations: 0 }, "another table's statistics moving left the check standing");
+      assert.deepEqual(await checked("checked again", tab), { reruns: 1, revalidations: 1 }, "its own table's sent the query to a run, which the worker counted as one an invalidation cost");
       await live.close();
     } finally {
       await admin.query("alter database kyber_test_delta reset kyber.check_pause");

@@ -1892,6 +1892,8 @@ typedef struct LiveResult
 	uint64		delta_gen;		/* the classification they serve, once the run is done; keys is NULL when none */
 	RowHash		others;			/* a keyed hash of what it read beside its driving table */
 	int			driving_scans;	/* the scans of its driving table */
+	List	   *depends;		/* the relations its plans depended on (kyber_capture_depends), for run_invalidated */
+	bool		depends_complete;	/* those are all of them: false for a result no capture made */
 } LiveResult;
 
 /*
@@ -5069,26 +5071,14 @@ static Snapshot batch_snapshot = NULL;
 static uint64 batch_invalidations = 0;
 
 /*
- * The relations the probe of `stmt` reads, with each one's indexes and TOAST and, for a partition, its ancestors: every relation whose storage a TRUNCATE or a rewrite can swap under the batch's snapshot. A view's relation is among them, and so is each partition the plan kept. And the relations of the composite types in its values and its parameters', which ALTER TYPE writes: a probe after one would return its rows in the type's new shape, beside rows kept in the old one.
+ * `rels` with every relation whose storage a TRUNCATE or a rewrite of one of them can swap under the batch's snapshot: each one's indexes and TOAST and, for a partition, its ancestors.
  */
 static List *
-probe_relations(PlannedStmt *stmt, const Oid *ptypes, int nptypes)
+with_storage(List *rels)
 {
-	List	   *rels = NIL;
-	ListCell   *lc;
-	int			n;
+	int			n = list_length(rels);
 	int			i;
 
-	foreach(lc, stmt->rtable)
-	{
-		RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
-
-		if (rte->rtekind == RTE_RELATION || (rte->rtekind == RTE_SUBQUERY && OidIsValid(rte->relid)))
-			rels = list_append_unique_oid(rels, rte->relid);
-	}
-	foreach(lc, stmt->relationOids)
-		rels = list_append_unique_oid(rels, lfirst_oid(lc));
-	n = list_length(rels);
 	for (i = 0; i < n; i++)
 	{
 		Oid			relid = list_nth_oid(rels, i);
@@ -5112,7 +5102,77 @@ probe_relations(PlannedStmt *stmt, const Oid *ptypes, int nptypes)
 			rels = list_concat_unique_oid(rels, get_partition_ancestors(relid));
 		RelationClose(rel);
 	}
-	return list_concat_unique_oid(rels, kyber_plan_type_relations(stmt, ptypes, nptypes));
+	return rels;
+}
+
+/*
+ * The relations the probe of `stmt` reads, with their storage (with_storage). A view's relation is among them, and so is each partition the plan kept. And the relations of the composite types in its values and its parameters', which ALTER TYPE writes: a probe after one would return its rows in the type's new shape, beside rows kept in the old one.
+ */
+static List *
+probe_relations(PlannedStmt *stmt, const Oid *ptypes, int nptypes)
+{
+	List	   *rels = NIL;
+	ListCell   *lc;
+
+	foreach(lc, stmt->rtable)
+	{
+		RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
+
+		if (rte->rtekind == RTE_RELATION || (rte->rtekind == RTE_SUBQUERY && OidIsValid(rte->relid)))
+			rels = list_append_unique_oid(rels, rte->relid);
+	}
+	foreach(lc, stmt->relationOids)
+		rels = list_append_unique_oid(rels, lfirst_oid(lc));
+	return list_concat_unique_oid(with_storage(rels), kyber_plan_type_relations(stmt, ptypes, nptypes));
+}
+
+/*
+ * What the invalidations counted since `from` can change, at most. Each names a relation, nothing a statement reads (a name no run watched, whose relation's own message comes with it), or anything at all (named), and the ring forgets the oldest.
+ */
+typedef enum InvalidatedSince
+{
+	SINCE_NOTHING,				/* none, or only names no run watched */
+	SINCE_RELATIONS,			/* what the relations they name are part of */
+	SINCE_ANYTHING,				/* anything: one names no relation, or the ring no longer holds them all */
+} InvalidatedSince;
+
+static InvalidatedSince
+invalidated_since(uint64 from)
+{
+	uint64		c;
+	bool		names_one = false;
+
+	if (invalidations <= from)
+		return SINCE_NOTHING;
+	if (invalidations - from >= NAMED_RING)
+		return SINCE_ANYTHING;
+	for (c = from + 1; c <= invalidations; c++)
+	{
+		int64		what = named[c % NAMED_RING];
+
+		if (what == NAMES_ANYTHING)
+			return SINCE_ANYTHING;
+		names_one |= what != NAMES_NOTHING;
+	}
+	return names_one ? SINCE_RELATIONS : SINCE_NOTHING;
+}
+
+/* Whether an invalidation counted since `from` names one of `rels`, or anything: finding `rels` can take in more. */
+static bool
+invalidated_any_of(uint64 from, List *rels)
+{
+	uint64		c;
+
+	if (invalidations - from >= NAMED_RING)
+		return true;
+	for (c = from + 1; c <= invalidations; c++)
+	{
+		int64		what = named[c % NAMED_RING];
+
+		if (what == NAMES_ANYTHING || (what > 0 && list_member_oid(rels, (Oid) what)))
+			return true;
+	}
+	return false;
 }
 
 /*
@@ -5121,35 +5181,93 @@ probe_relations(PlannedStmt *stmt, const Oid *ptypes, int nptypes)
 static bool
 probe_invalidated(uint64 from, PlannedStmt *stmt, const Oid *ptypes, int nptypes, bool nested, List **rels)
 {
-	uint64		c;
-	bool		names_one = false;
-
-	if (invalidations <= from)
-		return false;
-	if (invalidations - from >= NAMED_RING)
-		return true;
-	for (c = from + 1; c <= invalidations; c++)
+	switch (invalidated_since(from))
 	{
-		int64		what = named[c % NAMED_RING];
-
-		if (what == NAMES_ANYTHING)
+		case SINCE_NOTHING:
+			return false;
+		case SINCE_ANYTHING:
 			return true;
-		names_one |= what != NAMES_NOTHING;
+		case SINCE_RELATIONS:
+			break;
 	}
-	if (!names_one)
-		return false;
 	if (nested)
 		return true;
 	if (*rels == NIL)
 		*rels = probe_relations(stmt, ptypes, nptypes);
-	for (c = from + 1; c <= invalidations; c++)
-	{
-		int64		what = named[c % NAMED_RING];
+	return invalidated_any_of(from, *rels);
+}
 
-		if (what > 0 && list_member_oid(*rels, (Oid) what))
+/*
+ * Whether an invalidation counted since `from` can change what a run returned, from what it depended on (LiveResult's depends: every relation its plans named, a function's own plans among them, and its values' composite types): one that names one of those or their storage (with_storage), any relation once they are not all of them, or one that names none. An autovacuum of a table the run did not read, or of a catalog, costs it nothing, as it costs a probe nothing.
+ */
+static bool
+run_invalidated(uint64 from, List *depends, bool complete)
+{
+	List	   *rels;
+	bool		moved;
+
+	switch (invalidated_since(from))
+	{
+		case SINCE_NOTHING:
+			return false;
+		case SINCE_ANYTHING:
 			return true;
+		case SINCE_RELATIONS:
+			break;
 	}
-	return false;
+	if (!complete)
+		return true;
+	rels = with_storage(list_copy(depends));
+	moved = invalidated_any_of(from, rels);
+	list_free(rels);
+	return moved;
+}
+
+/*
+ * Whether a kept plan is still what a fresh parse of its statement would make: verified (verify_kept_types) since every invalidation that can change that parse. One that names a relation the statement does not depend on changes nothing a parse reads, so the plan stays verified past it. The relations are the plan cache's own, those it parses the statement again for, as of its last parse, and the relations of the composite types its values have (kyber_query_type_relations), which no plan depends on: the plan cache parses again after the worker empties its caches (catalog_moved), but with the parameters' types as they were, and a fresh parse can infer another from an attribute's. Whatever else makes the plan cache parse again is counted here too (a function, a type, an operator, a name a run watched, a role, a setting), but for that emptying, which changes no catalog.
+ */
+static bool
+kept_verified(KeptPlan *k)
+{
+	uint64		now = invalidations;
+	List	   *rels = NIL;
+	ListCell   *lc;
+	bool		moved;
+
+	if (k->verified == 0 || k->plan == NULL)
+		return false;
+	if (k->verified == now)
+		return true;
+	switch (invalidated_since(k->verified))
+	{
+		case SINCE_ANYTHING:
+			return false;
+		case SINCE_NOTHING:
+			k->verified = now;
+			return true;
+		case SINCE_RELATIONS:
+			break;
+	}
+	moved = false;
+	foreach(lc, SPI_plan_get_plan_sources(k->plan))
+	{
+		CachedPlanSource *ps = lfirst(lc);
+		List	   *types;
+		bool		over;
+
+		/* A parse that failed when the plan cache tried it again leaves no queries, and no relations to say what it read. */
+		moved |= ps->query_list == NIL;
+		types = kyber_query_type_relations(ps->query_list, ps->param_types, ps->num_params, &over);
+		rels = list_concat_unique_oid(list_concat_unique_oid(rels, ps->relationOids), types);
+		list_free(types);
+		moved |= over;
+	}
+	moved = moved || invalidated_any_of(k->verified, rels) || invalidations != now;
+	list_free(rels);
+	if (moved)
+		return false;
+	k->verified = now;
+	return true;
 }
 
 #ifdef KYBER_FAULTS
@@ -5842,7 +5960,7 @@ keep_relations(KeptPlan *k, SPIPlanPtr plan)
 }
 
 /*
- * After a run that succeeded, as the query's role, its plan current: the statement's classification, and whether the rows this run seeded serve it. The kept plan's is made from the kept plan itself, once for every query that shares it, and lasts while the plan cache holds that plan's analysis the same (kyber_delta_current); a fresh parse's serves only where it says what the kept plan's says. A run during which an invalidation arrived proves nothing of the catalog as it is now, so it classifies nothing and keeps no seed. Seeds serve only where the run read its driving table once and returned its rows in an order the statement's sort operators make total. A standby's runs have no subtransaction to probe in, so it stays on reruns.
+ * After a run that succeeded, as the query's role, its plan current: the statement's classification, and whether the rows this run seeded serve it. The kept plan's is made from the kept plan itself, once for every query that shares it, and lasts while the plan cache holds that plan's analysis the same (kyber_delta_current); a fresh parse's serves only where it says what the kept plan's says. A run met by an invalidation that can change what it returned (run_invalidated) proves nothing of the catalog as it is now, so it classifies nothing and keeps no seed; one of a relation it did not depend on, an autovacuum's elsewhere, leaves it its seed. Seeds serve only where the run read its driving table once and returned its rows in an order the statement's sort operators make total. A standby's runs have no subtransaction to probe in, so it stays on reruns.
  */
 static void
 delta_after_run(LiveQuery *q, SPIPlanPtr plan, LiveResult *result, uint64 stamp, DeltaPlan *seeded)
@@ -5855,7 +5973,7 @@ delta_after_run(LiveQuery *q, SPIPlanPtr plan, LiveResult *result, uint64 stamp,
 		delta_revalidations++;
 		q->unseeded = false;
 	}
-	if (k == NULL || invalidations != stamp || seeded == NULL)
+	if (k == NULL || seeded == NULL || run_invalidated(stamp, result->depends, result->depends_complete))
 	{
 		q->unseeded = k != NULL && seeded != NULL;
 		result->keys = NULL;
@@ -6218,7 +6336,7 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 			 * (if the plan is stale) is the fresh parse. Once per invalidation for every query that
 			 * shares the plan.
 			 */
-			if (k->verified != seen)
+			if (!kept_verified(k))
 				verify_kept_types(q, batch, seen);
 			prepare_kept_plan(q);
 			plan = k->plan;
@@ -6435,8 +6553,16 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 				}
 #endif
 				check_rerun_limit();
-				if (kept && invalidations != seen)
-					elog(ERROR, "kyber: an invalidation arrived during the run");
+				if (kept)
+				{
+					bool		complete;
+					List	   *depends = kyber_capture_depends(CurrentMemoryContext, &complete);
+					bool		moved = run_invalidated(seen, depends, complete);
+
+					list_free(depends);
+					if (moved)
+						elog(ERROR, "kyber: an invalidation arrived during the run");
+				}
 				*redo = false;
 				if (q->max_rows > 0 && run_rows > (uint64) q->max_rows)
 					ereport(ERROR,
@@ -6458,6 +6584,7 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 			initStringInfo(&capture);
 			coarse = kyber_capture_coarse(batch);
 			kyber_capture_watches(add_catalog_watch);
+			dest.result->depends = kyber_capture_depends(batch, &dest.result->depends_complete);
 			note_probe_run(dest.result, dest.seed);
 #if HAVE_KYBER_CORE
 			if (using_core_ring && !in_delta_check)
@@ -6486,10 +6613,10 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 		{
 			keep_types(q, ntypes, types, plan);
 			keep_relations(q->kept, plan);
-			/* This parse inferred the kept plan's types, with no invalidation since: the kept plan needs no parse of its own to say so. */
-			if (invalidations == seen)
+			/* This parse inferred the kept plan's types, with nothing since that could change them: the kept plan needs no parse of its own to say so. */
+			if (!run_invalidated(seen, result->depends, result->depends_complete))
 			{
-				q->kept->verified = seen;
+				q->kept->verified = invalidations;
 				q->kept->plan_mode = plan_cache_mode;
 			}
 		}
@@ -7892,6 +8019,7 @@ delta_check_judge(LiveQuery *q, LiveResult *result, uint64 before)
 	KeptResult *held = q->result;
 	DeltaQuery *d = q->delta;
 	bool		by_scrub = d->scrub_turn;
+	bool		moved;
 
 	d->check = false;
 	d->scrub_turn = false;
@@ -7902,10 +8030,11 @@ delta_check_judge(LiveQuery *q, LiveResult *result, uint64 before)
 		dlist_delete(&d->rounds_node);
 		dlist_push_tail(&scrub_rounds, &d->rounds_node);
 	}
-	/* It fails, or the plan moved under it: the query's own run says what is true now. One an invalidation met is a run the invalidation cost, as a probe's is. */
-	if (result == NULL || invalidations != before)
+	/* It fails, or what it depended on moved under it (run_invalidated): the query's own run says what is true now. One an invalidation met is a run the invalidation cost, as a probe's is. */
+	moved = result != NULL ? run_invalidated(before, result->depends, result->depends_complete) : invalidations != before;
+	if (result == NULL || moved)
 	{
-		if (invalidations != before)
+		if (moved)
 			delta_revalidations++;
 		d->rerun = true;
 		mark_dirty(q);
@@ -8735,7 +8864,7 @@ probation_turn(LiveQuery *q, MemoryContext run, Snapshot *snap, bool *wrote)
 		}
 	}
 	result = run_alone(q, run, snap, wrote);
-	if (q->dead || kept_results == kept || invalidations != seen || k->delta != p || q->result == NULL)
+	if (q->dead || kept_results == kept || (result != NULL ? run_invalidated(seen, result->depends, result->depends_complete) : invalidations != seen) || k->delta != p || q->result == NULL)
 		return;
 	same = q->result->nrows == nrows && memcmp(q->result->hashes, keyed, sizeof(KyberRowHash) * nrows) == 0 && memcmp(q->result->digests, hashes, sizeof(uint64) * nrows) == 0;
 	if (same)
@@ -8903,6 +9032,7 @@ run_family(FamilyMember *members, int n, MemoryContext results, instr_time batch
 		CachedPlan *cplan;
 		PlannedStmt *stmt;
 		bool		can_share;
+		bool		verified;
 		RowsDest	dest;
 		instr_time	family_started;
 
@@ -8911,21 +9041,22 @@ run_family(FamilyMember *members, int n, MemoryContext results, instr_time batch
 		arm_rerun_limits(first);
 		*stopped_started = rerun_started;
 		kyber_capture_begin();
-		/* As a run alone says it (run_one): a family runs only on a plan verified since the last invalidation, so this is of its last fresh parse. */
+		/* As a run alone says it (run_one): a family runs only on a plan verified since the last invalidation that could change it (kept_verified), so this is of its last fresh parse. */
 		if (k->folds)
 			kyber_capture_note_bodies();
 		AcceptInvalidationMessages();
 		seen = invalidations;
+		verified = kept_verified(k);
 		ps = linitial(SPI_plan_get_plan_sources(k->plan));
 		/* It plans inside the limits, if the plan cache finds it stale. */
-		cplan = k->verified == seen && generic_plan_chosen(ps, plan_cache_mode) ? SPI_plan_get_cached_plan(k->plan) : NULL;
+		cplan = verified && generic_plan_chosen(ps, plan_cache_mode) ? SPI_plan_get_cached_plan(k->plan) : NULL;
 		stmt = cplan && list_length(cplan->stmt_list) == 1 ? linitial_node(PlannedStmt, cplan->stmt_list) : NULL;
 		can_share = stmt != NULL && kyber_plan_shares_a_run(stmt);
 		for (i = 0; i < first->nptypes && can_share; i++)
 			can_share = parameter_runs_no_check(first->ptypes[i]);
 		if (!can_share)
 		{
-			if (k->verified == seen)
+			if (verified)
 				k->runs_alone = seen;
 			*end = FAMILY_CANNOT;
 		}
@@ -9081,7 +9212,8 @@ run_family(FamilyMember *members, int n, MemoryContext results, instr_time batch
 				MemoryContextSwitchTo(cxt);
 				check_rerun_limit();
 				/* These have their own reason when the query runs alone. */
-				if (invalidations != seen)
+				dest.result->depends = kyber_capture_depends(results, &dest.result->depends_complete);
+				if (run_invalidated(seen, dest.result->depends, dest.result->depends_complete))
 					elog(ERROR, "kyber: an invalidation arrived during a family's run");
 				if ((q->max_rows > 0 && dest.result->nrows > q->max_rows) || dest.over)
 					elog(ERROR, "kyber: a family's query passed its limit");
@@ -9461,7 +9593,7 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 		}
 #endif
 		AcceptInvalidationMessages();
-		if (k->verified != invalidations)
+		if (!kept_verified(k))
 			verify_kept_types(q, cxt, invalidations);
 		prepare_kept_plan(q);
 		/* The plan cache revalidates the plan, inside the limits, and takes its locks. */
@@ -10095,7 +10227,7 @@ check_family_of(LiveQuery *q, FamilyMember *members, int room, TimestampTz now)
 
 	room = Min(room, KYBER_FAMILY_MAX_QUERIES);
 	if (in_recovery || room < 2 || k == NULL || k->plan == NULL || k->family_batch != batch_number || list_length(k->family) < 2 || now < lock_wary_until ||
-		k->runs_alone == invalidations || k->verified != invalidations || !generic_plan_chosen(linitial(SPI_plan_get_plan_sources(k->plan)), k->plan_mode))
+		k->runs_alone == invalidations || !kept_verified(k) || !generic_plan_chosen(linitial(SPI_plan_get_plan_sources(k->plan)), k->plan_mode))
 		return 0;
 	memset(&members[n], 0, sizeof(FamilyMember));
 	members[n++].q = q;
@@ -10127,7 +10259,7 @@ family_of(LiveQuery *q, FamilyMember *members, int room, Snapshot snap, Timestam
 	room = Min(room, KYBER_FAMILY_MAX_QUERIES);
 	if (in_recovery || room < 2 || k == NULL || k->plan == NULL || k->family_batch != batch_number || list_length(k->family) < 2 || now < lock_wary_until ||
 		(k->delta != NULL && kyber_delta_extra_ncols(k->delta) > 0) ||
-		k->runs_alone == invalidations || k->verified != invalidations || !generic_plan_chosen(linitial(SPI_plan_get_plan_sources(k->plan)), k->plan_mode) || !family_ready(q, k, snap))
+		k->runs_alone == invalidations || !kept_verified(k) || !generic_plan_chosen(linitial(SPI_plan_get_plan_sources(k->plan)), k->plan_mode) || !family_ready(q, k, snap))
 		return 0;
 	memset(&members[n], 0, sizeof(FamilyMember));
 	members[n++].q = q;

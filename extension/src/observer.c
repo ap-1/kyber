@@ -3095,6 +3095,47 @@ kyber_plan_type_relations(PlannedStmt *stmt, const Oid *ptypes, int nptypes)
 	return rels;
 }
 
+/* Each type a parse's nodes make a value of (made_type), into the list at `context`, through every query under them. */
+static bool
+query_types_walker(Node *node, void *context)
+{
+	List	  **types = context;
+	Oid			type;
+
+	if (node == NULL)
+		return false;
+	if (IsA(node, Query))
+		return query_tree_walker((Query *) node, query_types_walker, context, 0);
+	type = made_type(node);
+	if (type >= FirstNormalObjectId)
+		*types = list_append_unique_oid(*types, type);
+	return expression_tree_walker(node, query_types_walker, context);
+}
+
+/*
+ * The relations of the composite types a parse's values have (type_relations), as kyber_plan_type_relations finds a plan's: for each of the analyzed queries `queries` and each type in `ptypes`. The plan cache parses again for none of them, and a parameter's type can be inferred from an attribute's. *over is set once they pass the most a capture keeps.
+ */
+List *
+kyber_query_type_relations(List *queries, const Oid *ptypes, int nptypes, bool *over)
+{
+	List	   *types = NIL;
+	List	   *seen = NIL;
+	List	   *rels = NIL;
+	ListCell   *lc;
+	int			i;
+
+	foreach(lc, queries)
+		query_types_walker(lfirst(lc), &types);
+	for (i = 0; i < nptypes; i++)
+		types = list_append_unique_oid(types, ptypes[i]);
+	foreach(lc, types)
+		type_relations(lfirst_oid(lc), &seen, &rels, MAX_TYPE_DEPENDENCIES);
+	*over = list_length(rels) > MAX_TYPE_DEPENDENCIES;
+	list_free(types);
+	list_free(seen);
+	return rels;
+}
+
 /*
  * Every relation a plan depends on: DDL on any of them (a partition attached, a view replaced) reaches the query. And the relations of the composite types its values and its parameters' have in them (type_relations), found at each run: an attribute given to one can be of another.
  */
@@ -3215,6 +3256,18 @@ int
 kyber_capture_starts(void)
 {
 	return uncaptured_starts;
+}
+
+/* The relations this run's plans depended on so far (note_depends), copied into `cxt`. *complete is false once they reached the most the capture keeps, past which it noted no more, and once a plan called a function with a body of its own, which can depend on a table's shape with no plan of it (any_procedural_function). */
+List *
+kyber_capture_depends(MemoryContext cxt, bool *complete)
+{
+	MemoryContext old = MemoryContextSwitchTo(cxt);
+	List	   *depends = list_copy(cap_depends);
+
+	MemoryContextSwitchTo(old);
+	*complete = list_length(cap_depends) - cap_type_relations < MAX_DEPENDENCIES && !cap_calls_bodies;
+	return depends;
 }
 
 void
