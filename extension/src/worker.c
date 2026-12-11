@@ -5272,8 +5272,9 @@ kept_verified(KeptPlan *k)
 }
 
 #ifdef KYBER_FAULTS
-/* What is left of kyber.probe_faults since the worker started or reloaded. */
+/* What is left of kyber.probe_faults and kyber.sec_probe_faults since the worker started or reloaded. */
 static int	probe_faults_left = 0;
+static int	sec_probe_faults_left = 0;
 #endif
 
 static void
@@ -9742,6 +9743,8 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 			bool		answered = true;
 			List	   *extend = NIL;
 			List	   *extend_len = NIL;
+			RowHash		pending_others[lengthof(m->delta->others)];
+			int			npending = 0;
 			double		member_cpu = worker_cpu_us();
 			instr_time	member_started;
 			int			j,
@@ -9905,6 +9908,13 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 
 						sqd = CreateQueryDesc(sstmt, q->query, GetActiveSnapshot(), InvalidSnapshot, &sdest.pub, sparams, NULL, 0);
 						ExecutorStart(sqd, EXEC_FLAG_REWIND);
+#ifdef KYBER_FAULTS
+						if (!using_core_ring && sec_probe_faults_left > 0)
+						{
+							sec_probe_faults_left--;
+							elog(ERROR, "kyber: a planted fault inside a secondary probe");
+						}
+#endif
 						if (probe_invalidated(batch_invalidations, sstmt, q->ptypes, q->nptypes, kyber_capture_starts() > 1, &rels))
 						{
 							ExecutorFinish(sqd);
@@ -9968,14 +9978,18 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 								if (others.len > 0)
 								{
 									RowHash		h = kyber_row_hash(others.data, others.len);
+									bool		seen_h = false;
 
 									h.a ^= m->delta->drop_gen * UINT64CONST(0x9e3779b97f4a7c15);
-									for (j = 0; j < m->delta->nothers; j++)
+									for (j = 0; j < m->delta->nothers && !seen_h; j++)
 										if (m->delta->others[j].a == h.a && m->delta->others[j].b == h.b)
-											break;
-									if (j == m->delta->nothers)
+											seen_h = true;
+									for (j = 0; j < npending && !seen_h; j++)
+										if (pending_others[j].a == h.a && pending_others[j].b == h.b)
+											seen_h = true;
+									if (!seen_h)
 									{
-										if (j == lengthof(m->delta->others))
+										if (m->delta->nothers + npending >= lengthof(m->delta->others))
 										{
 											sdest.overflow = true;
 											break;
@@ -9984,7 +9998,7 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 										{
 											StringInfoData set;
 
-											m->delta->others[m->delta->nothers++] = h;
+											pending_others[npending++] = h;
 											initStringInfo(&set);
 											kyber_capture_snapshot(&set);
 											appendBinaryStringInfo(&set, others.data, others.len);
@@ -10082,21 +10096,25 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 					if (others.len > 0)
 					{
 						RowHash		h = kyber_row_hash(others.data, others.len);
+						bool		seen_h = false;
 
-						for (j = 0; j < m->delta->nothers; j++)
+						for (j = 0; j < m->delta->nothers && !seen_h; j++)
 							if (m->delta->others[j].a == h.a && m->delta->others[j].b == h.b)
-								break;
-						if (j == m->delta->nothers)
+								seen_h = true;
+						for (j = 0; j < npending && !seen_h; j++)
+							if (pending_others[j].a == h.a && pending_others[j].b == h.b)
+								seen_h = true;
+						if (!seen_h)
 						{
 							StringInfoData set;
 
 							/* A read set that would grow past this many reads is made again by a run. */
-							if (j == lengthof(m->delta->others))
+							if (m->delta->nothers + npending >= lengthof(m->delta->others))
 							{
 								answered = false;
 								break;
 							}
-							m->delta->others[m->delta->nothers++] = h;
+							pending_others[npending++] = h;
 							initStringInfo(&set);
 							kyber_capture_snapshot(&set);
 							appendBinaryStringInfo(&set, others.data, others.len);
@@ -10133,8 +10151,12 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 				disarm_rerun_limits();
 				/* Registered once the changes are worked out: a commit it reports sends the query to a run, which lets go of them. */
 				if (!using_core_ring && dctx != NULL)
+				{
 					forboth(cc, extend, ec, extend_len)
 						kyber_decoder_extend(dctx, m->id, lfirst(cc), lfirst_int(ec));
+					for (j = 0; j < npending; j++)
+						m->delta->others[m->delta->nothers++] = pending_others[j];
+				}
 			}
 			turns[nturns].q = m;
 			turns[nturns].nkeys = nprobed;
@@ -11701,6 +11723,7 @@ kyber_worker_main(Datum arg)
 #ifdef KYBER_FAULTS
 	kyber_delta_faults_left = kyber_delta_faults;
 	probe_faults_left = kyber_probe_faults;
+	sec_probe_faults_left = kyber_sec_probe_faults;
 #endif
 	delta_cxt = AllocSetContextCreate(worker_cxt, "kyber delta queries", ALLOCSET_DEFAULT_SIZES);
 	ctl.keysize = sizeof(int64);
@@ -11818,6 +11841,7 @@ kyber_worker_main(Datum arg)
 #ifdef KYBER_FAULTS
 			kyber_delta_faults_left = kyber_delta_faults;
 			probe_faults_left = kyber_probe_faults;
+			sec_probe_faults_left = kyber_sec_probe_faults;
 #endif
 			/* A reload can change a setting a result reads (search_path, a default the subscriber did not set): every query runs again, as after a catalog change. A setting the parser folds is in the delta path's classification too, so it is made again. */
 			catalog_changed = true;

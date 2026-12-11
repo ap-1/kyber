@@ -2145,47 +2145,59 @@ describe("the delta path", { skip }, () => {
     await sql.query("insert into delta_sec_items select g, 1 + (g % 8), g % 5 from generate_series(1, 200) g");
     await sql.query("analyze delta_sec_orgs, delta_sec_items");
 
-    // Force an index scan on delta_sec_items(org) so its read set is keyed (mode = 'K') on every Postgres version.
+    // Force a Nested Loop (Seq Scan on orgs -> Index Scan on delta_sec_items(org)) so delta_sec_items uses a keyed read set (mode = 'K') on every Postgres version.
     const text = "select i.id, o.name, i.n from delta_sec_items i join delta_sec_orgs o on o.id = i.org where o.active and i.n >= 0 order by o.name, i.id";
-    const live = await sql.as({ settings: { enable_seqscan: "off" } }).watch<{ id: number; name: string; n: number }>(text, []);
+    const live = await sql.as({ settings: { enable_hashjoin: "off", enable_mergejoin: "off" } }).watch<{ id: number; name: string; n: number }>(text, []);
     assert.deepEqual(live.data, await sql.query(text));
 
     // Toggle org 1 off (drops its driving keys from the decoder), back on (re-adds via secondary probe), then delete a driving row (id=8 has org=1).
-    await sql.query("update delta_sec_orgs set active = false where id = 1");
-    await live.sync();
-    assert.deepEqual(live.data, await sql.query(text), "org 1 deactivated");
-
-    await sql.query("update delta_sec_orgs set active = true where id = 1");
-    await live.sync();
-    assert.deepEqual(live.data, await sql.query(text), "org 1 reactivated");
-
-    await sql.query("delete from delta_sec_items where id = 8");
-    await live.sync();
-    assert.deepEqual(live.data, await sql.query(text), "driving DELETE after secondary toggle removes row");
+    await same(live, text, [], () => sql.query("update delta_sec_orgs set active = false where id = 1"), delta, "org 1 deactivated");
+    await same(live, text, [], () => sql.query("update delta_sec_orgs set active = true where id = 1"), delta, "org 1 reactivated");
+    await same(live, text, [], () => sql.query("delete from delta_sec_items where id = 8"), delta, "driving DELETE after secondary toggle removes row");
 
     // Repeat toggle off -> on (verifies drop_gen invalidates the others dedup cache), then delete another driving row (id=16 has org=1).
-    await sql.query("update delta_sec_orgs set active = false where id = 1");
-    await live.sync();
-    await sql.query("update delta_sec_orgs set active = true where id = 1");
-    await live.sync();
-    await sql.query("delete from delta_sec_items where id = 16");
-    await live.sync();
-    assert.deepEqual(live.data, await sql.query(text), "driving DELETE after repeated secondary toggle removes row");
+    await same(live, text, [], () => sql.query("update delta_sec_orgs set active = false where id = 1"), delta, "org 1 deactivated again");
+    await same(live, text, [], () => sql.query("update delta_sec_orgs set active = true where id = 1"), delta, "org 1 reactivated again");
+    await same(live, text, [], () => sql.query("delete from delta_sec_items where id = 16"), delta, "driving DELETE after repeated secondary toggle removes row");
 
     // Insert a brand-new active org with no matching items yet, then insert a driving row joining it, then delete that driving row.
-    await sql.query("insert into delta_sec_orgs values (9, 'org9', true)");
-    await live.sync();
-    assert.deepEqual(live.data, await sql.query(text), "new empty org");
-
-    await sql.query("insert into delta_sec_items values (9001, 9, 3)");
-    await live.sync();
-    assert.deepEqual(live.data, await sql.query(text), "driving INSERT into newly added org range reaches live query");
-
-    await sql.query("delete from delta_sec_items where id = 9001");
-    await live.sync();
-    assert.deepEqual(live.data, await sql.query(text), "driving DELETE of newly inserted row removes row");
+    await same(live, text, [], () => sql.query("insert into delta_sec_orgs values (9, 'org9', true)"), delta, "new empty org");
+    await same(live, text, [], () => sql.query("insert into delta_sec_items values (9001, 9, 3)"), delta, "driving INSERT into newly added org range reaches live query");
+    await same(live, text, [], () => sql.query("delete from delta_sec_items where id = 9001"), delta, "driving DELETE of newly inserted row removes row");
 
     await live.close();
+  });
+
+  test("an error inside a secondary probe while its nested capture frame is pushed unwinds cleanly and later turns keep probing", { timeout: 60_000 }, async (t) => {
+    const [{ faults }] = (await sql.query<{ faults: string | null }>("select current_setting('kyber.sec_probe_faults', true) as faults")) as [{ faults: string | null }];
+    if (faults === null) return t.skip("kyber was built without -DKYBER_FAULTS, which plants the secondary-probe error this needs");
+    const restart = async () => {
+      await admin.query("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_delta' and backend_type = 'kyber worker'");
+      for (let i = 0; i < 100 && (await admin.query("select 1 from pg_replication_slots where database = 'kyber_test_delta' and active")).length > 0; i++) await sleep(50);
+    };
+    await sql.query("create table delta_sf_orgs (id int primary key, name text not null, active bool not null default true) with (autovacuum_enabled = false)");
+    await sql.query("create table delta_sf_items (id int primary key, org int not null, n int not null) with (autovacuum_enabled = false)");
+    await sql.query("create index on delta_sf_items (org)");
+    await sql.query("insert into delta_sf_orgs select g, 'org' || g, g <= 2 from generate_series(1, 6) g");
+    await sql.query("insert into delta_sf_items select g, 1 + (g % 6), g % 5 from generate_series(1, 60) g");
+    await sql.query("analyze delta_sf_orgs, delta_sf_items");
+
+    const text = "select i.id, o.name, i.n from delta_sf_items i join delta_sf_orgs o on o.id = i.org where o.active and i.n >= 0 order by o.name, i.id";
+    await admin.query("alter database kyber_test_delta set kyber.sec_probe_faults = 1");
+    await restart();
+    try {
+      const live = await sql.as({ settings: { enable_hashjoin: "off", enable_mergejoin: "off" } }).watch<{ id: number; name: string; n: number }>(text, []);
+      assert.deepEqual(live.data, await sql.query(text));
+      // The first secondary write triggers the planted error inside the nested capture frame; the worker unwinds both capture frames and falls back to a rerun.
+      await same(live, text, [], () => sql.query("update delta_sf_orgs set active = false where id = 1"), rerun, "faulted secondary probe falls back to rerun");
+      // Later turns must still probe cleanly on the delta path with no stale capture state or leaked context.
+      await same(live, text, [], () => sql.query("update delta_sf_orgs set active = true where id = 1"), delta, "next secondary write probes cleanly after unwind");
+      await same(live, text, [], () => sql.query("delete from delta_sf_items where id = 6"), delta, "driving DELETE works cleanly after secondary-probe unwind");
+      await live.close();
+    } finally {
+      await admin.query("alter database kyber_test_delta reset kyber.sec_probe_faults");
+      await restart();
+    }
   });
 
   test("kyber.max_result_bytes holds as changes add to a result: the run they send it to ends it", async () => {

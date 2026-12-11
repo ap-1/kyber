@@ -79,6 +79,8 @@ extern int kyber_memory_faults;
 extern int kyber_probe_pause;
 /* How many probes of two or more queries find one of them off the path and give way, from kyber.probe_faults. */
 extern int kyber_probe_faults;
+/* How many secondary probes raise an error while the nested capture frame is pushed, from kyber.sec_probe_faults. */
+extern int kyber_sec_probe_faults;
 /* How long a check waits before its run, from kyber.check_pause, so that a test can commit in between. */
 extern int kyber_check_pause;
 #endif
