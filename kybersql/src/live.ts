@@ -100,24 +100,30 @@ export function staleColumns(fields: readonly Field[], names: readonly string[])
  * A change to a live result that is a list, in Firestore's shape: `newIndex` into the list as the
  * earlier events of its batch left it with this one applied, `oldIndex` into it before this one.
  * `key` is the row's identity where the result has one: the `key` option's value, else the
- * Standard Query's key columns, as an object of their values.
+ * Standard Query's key columns, as an object of their values. Each kind is an interface of its own,
+ * so an editor's hover on an event names the three kinds on one line, and the one kind once narrowed.
  */
-export type RowEvent<R> = LiveEvent<R[], true>;
+export type RowEvent<R> = RowAdded<R> | RowChanged<R> | RowRemoved<R>;
+
+/** A row that is new to the result, at `newIndex`. */
+export interface RowAdded<R> { kind: "added"; row: R; newIndex: number; key?: unknown; txids: string[] }
+
+/** A row of the result that changed, `previous` before it, moved from `oldIndex` to `newIndex`. */
+export interface RowChanged<R> { kind: "changed"; row: R; previous: R; oldIndex: number; newIndex: number; key?: unknown; txids: string[] }
+
+/** A row that left the result, from `oldIndex`. */
+export interface RowRemoved<R> { kind: "removed"; row: R; oldIndex: number; key?: unknown; txids: string[] }
 
 /** A change to a live result that is one value: an object, `null`, a count. */
 export type ValueEvent<T> = { kind: "changed"; value: T; previous: T; txids: string[] };
 
 /**
  * The events of a live query: row events for a list, value events for anything else. Changes only.
- * `L` says which: a Standard Query's cardinality where its type gives one, else what `T` is.
- * The row events are written out here rather than as `RowEvent`, since an editor shows a type alias
- * by its name: so a hover on a live query's event shows each kind of event and its fields.
+ * `L` says which: a Standard Query's cardinality where its type gives one, else what `T` is. The
+ * list's kinds are named here rather than as `RowEvent`, which an editor would show by its name.
  */
 export type LiveEvent<T, L extends boolean = ListOf<T>> = [L] extends [true]
-  ?
-      | { kind: "added"; row: RowOf<T>; newIndex: number; key?: unknown; txids: string[] }
-      | { kind: "changed"; row: RowOf<T>; previous: RowOf<T>; oldIndex: number; newIndex: number; key?: unknown; txids: string[] }
-      | { kind: "removed"; row: RowOf<T>; oldIndex: number; key?: unknown; txids: string[] }
+  ? RowAdded<RowOf<T>> | RowChanged<RowOf<T>> | RowRemoved<RowOf<T>>
   : ValueEvent<T>;
 
 /** One delivery: the events that bring the result up to date, and the result after them. */
@@ -174,8 +180,6 @@ export interface LiveQueryOptions<T, L extends boolean = ListOf<T>> {
   share?: boolean;
 }
 
-type Of<E, K> = Extract<E, { kind: K }>;
-
 /**
  * The handlers of a live query, each called with each change as it is delivered, in order: row
  * handlers for a list (none for a one-row or value query, a type error there), and `onValue` with
@@ -183,9 +187,9 @@ type Of<E, K> = Extract<E, { kind: K }>;
  */
 export type WatchHandlers<T, L extends boolean = ListOf<T>> = [L] extends [true]
   ? {
-      onAdded?(e: Of<RowEvent<RowOf<T>>, "added">): void;
-      onChanged?(e: Of<RowEvent<RowOf<T>>, "changed">): void;
-      onRemoved?(e: Of<RowEvent<RowOf<T>>, "removed">): void;
+      onAdded?(e: RowAdded<RowOf<T>>): void;
+      onChanged?(e: RowChanged<RowOf<T>>): void;
+      onRemoved?(e: RowRemoved<RowOf<T>>): void;
       onValue?(value: T): void;
     }
   : {
