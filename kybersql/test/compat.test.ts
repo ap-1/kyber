@@ -601,5 +601,12 @@ describe("the postgres.js-compatible sql", { skip }, () => {
     if (noLive) return;
     await using live = await sql.watch(count as never, { owner: "ada" } as never);
     assert.equal(live.initialData, all);
+    // Standard Watch: a query library's query.watch(sql, input, options) subscribes through the hook, as sql.watch does.
+    assert.deepEqual({ ...sql["~standard"], watch: undefined }, { version: 1, vendor: "kybersql", watch: undefined });
+    assert.equal(sql["~standard"].watch.dialect, "postgres");
+    await using hooked = (await sql["~standard"].watch.subscribe(count as never, { owner: "ada" }, undefined)) as typeof live;
+    assert.equal(hooked.initialData, all);
+    await using hookedAs = (await sql.as({ role: "kyber_compat_user", settings: { "app.who": "grace" } })["~standard"].watch.subscribe(count as never, { owner: "ada" }, undefined)) as typeof live;
+    assert.equal(hookedAs.initialData, 0);
   });
 });

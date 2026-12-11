@@ -31,8 +31,8 @@ import { Lanes } from "./lanes.ts";
 import { LiveManager, type LiveQuery, sameColumns, staleColumns, type Statement, type WatchOptions } from "./live.ts";
 import { sessionSettings } from "./options.ts";
 import { checkReplica, learnReplica, readOnly, replicaFault, replicaGone, Replicas, reserveReplica } from "./replicas.ts";
-import { type PostgresQuery, type StandardQueryV1, standardQuery, type StandardTypedV1 } from "./standard.ts";
-import { fromStandard, type ListResult, type Watchable } from "./statement.ts";
+import { type PostgresQuery, type StandardQueryV1, standardQuery, type StandardTypedV1, type StandardWatchV1 } from "./standard.ts";
+import { fromStandard, type ListResult, type Watchable, type WatchNeedsATotalOrder } from "./statement.ts";
 import { decoderFor, encode } from "./values.ts";
 
 /** A postgres.js query, as kybersql reads, routes and copies it. */
@@ -166,8 +166,20 @@ interface Live<TTypes extends Record<string, unknown>> extends StandardCall {
   ): Promise<LiveQuery<StandardTypedV1.InferOutput<Q>, ListResult<Q>>>;
 }
 
+/**
+ * What a query library's `query.watch(sql, input, options)` takes and returns on the compatible
+ * `sql`, by the Standard Watch types it sets: as `sql.watch(query, input, options)`.
+ */
+export interface WatchTypes extends StandardWatchV1.Types {
+  readonly options: WatchOptions<this["output"], this["isList"]>;
+  readonly result: Promise<LiveQuery<this["output"], this["isList"]>>;
+  readonly requires: this["isList"] extends false ? unknown : this["ordered"] extends true ? unknown : WatchNeedsATotalOrder;
+}
+
 /** The compatible `sql`: a postgres.js instance, with live queries, identities, Standard Queries and replicas. */
 export type Sql<TTypes extends Record<string, unknown> = {}> = Live<TTypes> & {
+  /** Standard Watch: a query library's `query.watch(sql, …)` calls `watch.subscribe`, which is `sql.watch(query, …)`. */
+  readonly "~standard": StandardWatchV1.Props<"postgres", WatchTypes>;
   /** The client's queries, transactions and live queries, each run as `identity`, over the same pool. */
   as(identity: Identity): Sql<TTypes>;
   begin<T>(cb: (sql: TransactionSql<TTypes>) => T | Promise<T>): Promise<Unwrapped<T>>;
@@ -505,6 +517,14 @@ function client(p: Parts, end: (o?: { timeout?: number }) => Promise<void>, iden
     if (route) q.handler = route;
     return q;
   };
+  const live = (q: unknown, a?: unknown, b?: unknown) => {
+    if (isQuery(q)) return (q.watch as WatchFn).call(q, a as object | undefined);
+    try {
+      return p.manager.subscribe(standardStatement(q, a), as ? { ...((b ?? {}) as object), as: { ...identity } } : ((b ?? {}) as WatchOptions<unknown>));
+    } catch (e) {
+      return Promise.reject(e);
+    }
+  };
   const sql = callable(
     function sql(strings: unknown, ...args: unknown[]) {
       const r = inner(strings, ...args);
@@ -527,14 +547,8 @@ function client(p: Parts, end: (o?: { timeout?: number }) => Promise<void>, iden
       reserve: async () => (as ? reservedAs(p, as, watch) : reserved(p, await inner.reserve(), watch)),
       as: (other: Identity) => client(p, end, other),
       query: (q: unknown, input?: unknown, options?: { signal?: AbortSignal }) => standardRun(sql, inner, q, input, options),
-      watch: (q: unknown, a?: unknown, b?: unknown) => {
-        if (isQuery(q)) return (q.watch as WatchFn).call(q, a as object | undefined);
-        try {
-          return p.manager.subscribe(standardStatement(q, a), as ? { ...((b ?? {}) as object), as: { ...identity } } : ((b ?? {}) as WatchOptions<unknown>));
-        } catch (e) {
-          return Promise.reject(e);
-        }
-      },
+      watch: live,
+      "~standard": { version: 1, vendor: "kybersql", watch: { dialect: "postgres", subscribe: live } },
       end,
       [Symbol.asyncDispose]: () => end(),
     },

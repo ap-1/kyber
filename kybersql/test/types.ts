@@ -1,6 +1,6 @@
 // What the type check shows of the client's calls: nothing here runs. The typecheck holds each line,
 // and each expected error to the line below it.
-import type { LiveQuery, Postgres, PostgresRow as Row, Queryable, Sql, StandardQueryV1, Transaction } from "../src/index.ts";
+import type { LiveQuery, Postgres, PostgresRow as Row, Queryable, Sql, StandardQueryV1, StandardWatchV1, Transaction, WatchNeedsATotalOrder, WatchOptions } from "../src/index.ts";
 
 declare const sql: Postgres;
 /** The client, `postgres()`. */
@@ -273,4 +273,33 @@ export async function factory() {
   await pg.as({ role: "reader" }).watch(bareListUnordered, { owner: "ada" });
   // @ts-expect-error: its input is { owner: string }
   await pg.watch(ordered, { owner: 1 });
+}
+
+// Standard Watch: what a query library such as Reylo reads off `sql["~standard"].watch` for
+// `query.watch(sql, input, options)`, with the members it sets for the query.
+type TypesOf<C> = C extends { readonly "~standard": { readonly watch: { readonly types?: infer T } } } ? NonNullable<T> : never;
+type Watched<C, Output, IsList extends boolean, Ordered extends boolean, K extends "options" | "result" | "requires"> = TypesOf<C> & {
+  readonly input: { owner: string };
+  readonly output: Output;
+  readonly cardinality: StandardQueryV1.Cardinality;
+  readonly isList: IsList;
+  readonly ordered: Ordered;
+} extends infer X
+  ? X[K & keyof X]
+  : never;
+
+export function standardWatch() {
+  same<typeof pg["~standard"]["watch"]["dialect"], "postgres">(true);
+  pg["~standard"].watch satisfies StandardWatchV1.Watch<"postgres", any>;
+  pg.as({ role: "reader" })["~standard"].vendor satisfies string;
+  // A list its query orders totally: its rows in place, with row handlers.
+  same<Watched<Sql, Todo[], true, true, "result">, Promise<LiveQuery<Todo[], true>>>(true);
+  same<Watched<Sql, Todo[], true, true, "options">, WatchOptions<Todo[], true>>(true);
+  same<Watched<Sql, Todo[], true, true, "requires">, unknown>(true);
+  // One row: a value, never a list.
+  same<Watched<Sql, { open: bigint }, false, false, "result">, Promise<LiveQuery<{ open: bigint }, false>>>(true);
+  same<Watched<Sql, { open: bigint }, false, false, "requires">, unknown>(true);
+  // A list with no total order is refused, and so is one whose list-ness is not known.
+  same<Watched<Sql, Todo[], true, false, "requires">, WatchNeedsATotalOrder>(true);
+  same<Watched<Sql, Todo[], boolean, false, "requires">, WatchNeedsATotalOrder>(true);
 }

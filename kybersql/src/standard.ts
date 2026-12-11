@@ -152,6 +152,59 @@ export declare namespace StandardQueryV1 {
     : never;
 }
 
+/**
+ * The Standard Watch interface, Reylo's (reylosql/reylo#877): a client that makes a Standard Query
+ * live. A query library calls `~standard.watch.subscribe(query, input, options)` for
+ * `query.watch(client, input, options)`, and types it by `~standard.watch.types`, whose
+ * `options`, `result` and `requires` the client writes in terms of the members the library sets.
+ */
+export interface StandardWatchV1<D extends StandardQueryV1.Dialect = StandardQueryV1.Dialect, T extends StandardWatchV1.Types = StandardWatchV1.Types> {
+  /** The Standard properties. */
+  readonly "~standard": StandardWatchV1.Props<D, T>;
+}
+
+export declare namespace StandardWatchV1 {
+  /** The Standard Watch properties interface. */
+  export interface Props<D extends StandardQueryV1.Dialect = StandardQueryV1.Dialect, T extends Types = Types> {
+    /** The version number of the standard. */
+    readonly version: 1;
+    /** The vendor name of the client. */
+    readonly vendor: string;
+    /** What makes a query live. */
+    readonly watch: Watch<D, T>;
+  }
+
+  /** The Standard Watch watch interface. */
+  export interface Watch<D extends StandardQueryV1.Dialect = StandardQueryV1.Dialect, T extends Types = Types> {
+    /** The database the client runs. A query library refuses a query for another one. */
+    readonly dialect: D;
+    /** Makes `query` live with its input as the caller gave it, `undefined` when left out, and the caller's options, `undefined` when left out. */
+    subscribe(query: StandardQueryV1<unknown, unknown, D>, input: unknown, options: unknown): unknown;
+    /** The types of a call, read with the query's members set: never present at run time. */
+    readonly types?: T | undefined;
+  }
+
+  /** The members a query library sets for one query, and the types a client writes in terms of them. */
+  export interface Types {
+    /** The query's input. */
+    readonly input: unknown;
+    /** The query's output. */
+    readonly output: unknown;
+    /** The query's cardinality. */
+    readonly cardinality: StandardQueryV1.Cardinality;
+    /** `true` where the result is a list of rows (`many`), `boolean` where that is not known. */
+    readonly isList: boolean;
+    /** `true` where the query's `~standard.query.ordered` is declared `true`. */
+    readonly ordered: boolean;
+    /** The options the call takes. */
+    readonly options: unknown;
+    /** What the call returns. */
+    readonly result: unknown;
+    /** `unknown` where the call is accepted; otherwise an object type whose one property's name says why not. */
+    readonly requires: unknown;
+  }
+}
+
 /** A Postgres Standard Query: what `query` and `watch` run. */
 export type PostgresQuery = StandardQueryV1<any, any, "postgres">;
 
