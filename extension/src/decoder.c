@@ -154,6 +154,7 @@ typedef struct DSub
 	List	   *rels;			/* DRel: the tables it read */
 	List	   *depends;		/* Oid: every relation its plans depended on */
 	uint64		hit_xid;		/* the transaction it was last reached by, in 64 bits: it can stay the last for longer than 32 can compare */
+	uint64		noted_stamp;	/* last change stamp handed over to the delta worker, to avoid duplicate KyberChange notes across multiple DRels */
 	bool		delta;			/* on the worker's delta path: every change that reaches it is handed over */
 	bool		hit_delta;		/* the worker holds every change of hit_xid that reached it */
 	List	   *watchers;		/* its entries in the index by relation */
@@ -1413,7 +1414,7 @@ kyber_decoder_extend(LogicalDecodingContext *ctx, int64 id, const char *readset,
 		{
 			DRel	   *nrel = lfirst(lc);
 
-			/* Inherit secondary-table classification from an earlier DRel of the same relation on this sub. */
+			/* Inherit driving or secondary-table classification from an earlier DRel of the same relation on this sub. */
 			if (sub->delta && !nrel->driving && nrel->sec_idx < 0)
 			{
 				ListCell   *ec;
@@ -1425,13 +1426,16 @@ kyber_decoder_extend(LogicalDecodingContext *ctx, int64 id, const char *readset,
 
 					if (ei++ >= had)
 						break;
-					if (erel->relid == nrel->relid && erel->sec_idx >= 0)
+					if (erel->relid == nrel->relid && (erel->driving || erel->sec_idx >= 0))
 					{
 						if (nrel->mode != 'K' || erel->mode != 'K' ||
 							(nrel->nkeyatts == erel->nkeyatts &&
 							 memcmp(nrel->keyatts, erel->keyatts, sizeof(AttrNumber) * nrel->nkeyatts) == 0 &&
 							 memcmp(nrel->keytypes, erel->keytypes, sizeof(Oid) * nrel->nkeyatts) == 0))
+						{
+							nrel->driving = erel->driving;
 							nrel->sec_idx = erel->sec_idx;
+						}
 						break;
 					}
 				}
@@ -1584,61 +1588,63 @@ kyber_decoder_forget_text(LogicalDecodingContext *ctx, int64 id)
 		e->sub->has_text = false;
 }
 
-void
+bool
 kyber_decoder_drop_key(LogicalDecodingContext *ctx, int64 id, const char *key)
 {
 	State	   *st = ctx->output_plugin_private;
 	SubEntry   *e = hash_search(st->subs, &id, HASH_FIND, NULL);
-	DRel	   *rel;
-	char	  **found;
 	ListCell   *lc;
+	bool		dropped = false;
 
 	if (e == NULL || !e->sub->delta)
-		return;
+		return false;
 	/* What it holds is no longer what its text says: the next run's read set is registered whatever it says. */
 	e->sub->has_text = false;
-	/* The key is a row of one of the driving relations: a partition's, of a partitioned table. */
-	found = NULL;
-	rel = NULL;
+	/* Drop from every driving DRel (the initial one and any extended by secondary probes). */
 	foreach(lc, e->sub->rels)
 	{
-		rel = lfirst(lc);
-		if (rel->driving && !rel->coarse && rel->keyed && rel->nkeys > 0 &&
-			(found = bsearch(&key, rel->keys, rel->nkeys, sizeof(char *), compare_keys)) != NULL)
-			break;
-	}
-	if (found == NULL)
-		return;
-	foreach(lc, e->sub->watchers)
-	{
-		Watcher    *w = lfirst(lc);
-		ListCell   *ec;
-		KeyKey		kk;
+		DRel	   *rel = lfirst(lc);
+		char	  **found;
+		ListCell   *wc;
 
-		if (w->rel != rel || !w->indexed)
+		if (!rel->driving || rel->coarse || !rel->keyed || rel->nkeys <= 0)
 			continue;
-		memset(&kk, 0, sizeof(kk));
-		kk.relid = rel->relid;
-		kk.hash = hash_bytes_extended((const unsigned char *) key, strlen(key), 0);
-		foreach(ec, w->entries)
+		found = bsearch(&key, rel->keys, rel->nkeys, sizeof(char *), compare_keys);
+		if (found == NULL)
+			continue;
+		foreach(wc, e->sub->watchers)
 		{
-			Entry	   *entry = lfirst(ec);
-			Bucket	   *b;
+			Watcher    *w = lfirst(wc);
+			ListCell   *ec;
+			KeyKey		kk;
 
-			if (entry->table != st->by_key || memcmp(entry->key, &kk, sizeof(kk)) != 0)
+			if (w->rel != rel || !w->indexed)
 				continue;
-			dlist_delete(&entry->node);
-			b = hash_search(st->by_key, entry->key, HASH_FIND, NULL);
-			if (b && dlist_is_empty(&b->entries))
-				hash_search(st->by_key, entry->key, HASH_REMOVE, NULL);
-			w->entries = foreach_delete_current(w->entries, ec);
-			pfree(entry);
-			break;
+			memset(&kk, 0, sizeof(kk));
+			kk.relid = rel->relid;
+			kk.hash = hash_bytes_extended((const unsigned char *) key, strlen(key), 0);
+			foreach(ec, w->entries)
+			{
+				Entry	   *entry = lfirst(ec);
+				Bucket	   *b;
+
+				if (entry->table != st->by_key || memcmp(entry->key, &kk, sizeof(kk)) != 0)
+					continue;
+				dlist_delete(&entry->node);
+				b = hash_search(st->by_key, entry->key, HASH_FIND, NULL);
+				if (b && dlist_is_empty(&b->entries))
+					hash_search(st->by_key, entry->key, HASH_REMOVE, NULL);
+				w->entries = foreach_delete_current(w->entries, ec);
+				pfree(entry);
+				break;
+			}
 		}
+		pfree(*found);
+		memmove(found, found + 1, sizeof(char *) * (rel->keys + rel->nkeys - found - 1));
+		rel->nkeys--;
+		dropped = true;
 	}
-	pfree(*found);
-	memmove(found, found + 1, sizeof(char *) * (rel->keys + rel->nkeys - found - 1));
-	rel->nkeys--;
+	return dropped;
 }
 
 /*
@@ -2566,12 +2572,24 @@ hand_over(State *st, Watcher *w, ChangeView *v)
 {
 	if (!learn_key(st, w, v))
 		return false;
+	if (w->sub->noted_stamp == st->stamp)
+		return true;
 	if (v->change == NULL)
 		v->change = kyber_change_make(v->desc, v->newt, v->oldt, v->insert, st->xid, st->txn->end_lsn);
 	if (w->rel->driving)
-		return kyber_delta_note(w->sub->id, v->change, v->desc);
+	{
+		if (!kyber_delta_note(w->sub->id, v->change, v->desc))
+			return false;
+		w->sub->noted_stamp = st->stamp;
+		return true;
+	}
 	if (w->rel->sec_idx >= 0)
-		return kyber_delta_note_sec(w->sub->id, w->rel->sec_idx, v->change, v->desc);
+	{
+		if (!kyber_delta_note_sec(w->sub->id, w->rel->sec_idx, v->change, v->desc))
+			return false;
+		w->sub->noted_stamp = st->stamp;
+		return true;
+	}
 	return false;
 }
 

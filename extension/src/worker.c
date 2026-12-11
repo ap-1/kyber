@@ -2023,6 +2023,7 @@ typedef struct DeltaQuery
 	int			check_retries;	/* checks in a row that a commit could explain */
 	RowHash		others[8];		/* what its read set holds beside its driving table, as read at once by a run or a probe */
 	int			nothers;
+	uint64		drop_gen;		/* bumped when kyber_decoder_drop_key removes a driving key, so secondary-probe captures re-extend if a key returns */
 } DeltaQuery;
 
 /*
@@ -7934,8 +7935,8 @@ delta_finish(LiveQuery *q, Snapshot snap)
 			for (i = 0; i < r->nrows; i++)
 				if (r->keyhash[i] == h && strcmp(r->keys[i], key) == 0)
 					break;
-			if (i == r->nrows)
-				kyber_decoder_drop_key(dctx, q->id, key);
+			if (i == r->nrows && kyber_decoder_drop_key(dctx, q->id, key))
+				d->drop_gen++;
 		}
 
 	initStringInfo(&body);
@@ -8371,6 +8372,7 @@ delta_register(LiveQuery *q, LiveResult *result)
 		q->delta->rerun = true;
 	q->delta->others[0] = result->others;
 	q->delta->nothers = 1;
+	q->delta->drop_gen = 0;
 }
 
 
@@ -9671,7 +9673,7 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 				}
 			}
 		}
-		capture = kyber_delta_captures(k->delta) || !(list_length(stmt->relationOids) == 1 && linitial_oid(stmt->relationOids) == relid);
+		capture = kyber_delta_captures(k->delta) || kyber_delta_nsec(k->delta) > 0 || !(list_length(stmt->relationOids) == 1 && linitial_oid(stmt->relationOids) == relid);
 		if (!capture)
 			kyber_capture_reset();
 		nkeys = kyber_delta_key(k->delta, &keyatts, &keytypes);
@@ -9888,7 +9890,18 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 					}
 					{
 						int			saved_starts = 0;
-						bool		was_cap = kyber_capture_pause(&saved_starts);
+						bool		was_cap = false;
+
+						/*
+						 * On logical decoding (Gear 1), capture the secondary probe's full read set
+						 * (including the driving table's new index ranges and keys) in an isolated
+						 * capture frame so kyber_decoder_extend registers every driving row and range
+						 * a secondary write brings into the result.
+						 */
+						if (!using_core_ring)
+							kyber_capture_push();
+						else
+							was_cap = kyber_capture_pause(&saved_starts);
 
 						sqd = CreateQueryDesc(sstmt, q->query, GetActiveSnapshot(), InvalidSnapshot, &sdest.pub, sparams, NULL, 0);
 						ExecutorStart(sqd, EXEC_FLAG_REWIND);
@@ -9897,7 +9910,10 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 							ExecutorFinish(sqd);
 							ExecutorEnd(sqd);
 							FreeQueryDesc(sqd);
-							kyber_capture_resume(was_cap, saved_starts);
+							if (!using_core_ring)
+								kyber_capture_pop();
+							else
+								kyber_capture_resume(was_cap, saved_starts);
 							probe_met_invalidation = true;
 							elog(ERROR, "kyber: an invalidation that reaches the secondary probe arrived during it");
 						}
@@ -9908,6 +9924,8 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 								sparams->params[q->nptypes + j].value = skeys[i].values[j];
 							if (sran)
 							{
+								if (!using_core_ring)
+									kyber_capture_next_run();
 								MemoryContextSwitchTo(sqd->estate->es_query_cxt);
 								(void) force_rescan(sqd->planstate, &sno_param);
 								MemoryContextSwitchTo(cxt);
@@ -9928,15 +9946,62 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 								ExecutorFinish(sqd);
 								ExecutorEnd(sqd);
 								FreeQueryDesc(sqd);
-								kyber_capture_resume(was_cap, saved_starts);
+								if (!using_core_ring)
+									kyber_capture_pop();
+								else
+									kyber_capture_resume(was_cap, saved_starts);
 								probe_met_invalidation = true;
 								elog(ERROR, "kyber: an invalidation that reaches the secondary probe arrived during it");
+							}
+							if (!using_core_ring && !sdest.overflow)
+							{
+								if (kyber_capture_refused())
+								{
+									ExecutorFinish(sqd);
+									ExecutorEnd(sqd);
+									FreeQueryDesc(sqd);
+									kyber_capture_pop();
+									elog(ERROR, "kyber: a secondary probe was refused");
+								}
+								resetStringInfo(&others);
+								kyber_capture_others(&others, NULL, 0);
+								if (others.len > 0)
+								{
+									RowHash		h = kyber_row_hash(others.data, others.len);
+
+									h.a ^= m->delta->drop_gen * UINT64CONST(0x9e3779b97f4a7c15);
+									for (j = 0; j < m->delta->nothers; j++)
+										if (m->delta->others[j].a == h.a && m->delta->others[j].b == h.b)
+											break;
+									if (j == m->delta->nothers)
+									{
+										if (j == lengthof(m->delta->others))
+										{
+											sdest.overflow = true;
+											break;
+										}
+										else
+										{
+											StringInfoData set;
+
+											m->delta->others[m->delta->nothers++] = h;
+											initStringInfo(&set);
+											kyber_capture_snapshot(&set);
+											appendBinaryStringInfo(&set, others.data, others.len);
+											extend = lappend(extend, set.data);
+											extend_len = lappend_int(extend_len, set.len);
+										}
+									}
+								}
 							}
 						}
 						ExecutorFinish(sqd);
 						ExecutorEnd(sqd);
 						FreeQueryDesc(sqd);
-						kyber_capture_resume(was_cap, saved_starts);
+						if (!using_core_ring)
+							kyber_capture_pop();
+						else
+							kyber_capture_resume(was_cap, saved_starts);
 					}
 					if (sdest.overflow)
 						answered = false;

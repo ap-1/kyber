@@ -191,6 +191,7 @@ static List *cap_hybrid_extra = NIL;
 /* Executors started while a probe runs uncaptured, which only a capture could account for; -1 while none is counted. */
 static int	uncaptured_starts = -1;
 static uint64 generation = 0;
+static uint64 next_generation = 0;
 static MemoryContext cap_cxt = NULL;
 static MemoryContext cap_run_cxt = NULL;	/* what one run recorded: its ranges, keys and scratch */
 static List *cap_sources = NIL;	/* the key sources hooked: arrays that end at a NULL ps */
@@ -202,6 +203,40 @@ static int	cap_type_relations = 0;	/* how many of cap_depends are those */
 static List *cap_watches = NIL;	/* catalog entries they depended on: a cache's id, then a hash value, in turn */
 static char *cap_refused = NULL;
 static StringInfo key_buf = NULL;
+
+/* Saved outer capture frame while a secondary probe captures its own read set cleanly. */
+typedef struct KyberCaptureFrame
+{
+	bool		capturing;
+	bool		cap_core_mode;
+	List	   *cap_hooks;
+	Oid			cap_hybrid_rel;
+	uint32		cap_hybrid_relnum;
+	TupleDesc	cap_hybrid_tupdesc;
+	int			cap_hybrid_nscans;
+	bool		cap_hybrid_disqualified;
+	bool		cap_hybrid_empty;
+	KyberQualTerm *cap_hybrid_terms;
+	int			cap_hybrid_nterms;
+	ScanState  *cap_hybrid_ss;
+	List	   *cap_hybrid_extra;
+	int			uncaptured_starts;
+	uint64		generation;
+	MemoryContext cap_cxt;
+	MemoryContext cap_run_cxt;
+	List	   *cap_sources;
+	List	   *cap_rels;
+	List	   *cap_depends;
+	bool		cap_calls_bodies;
+	List	   *cap_types;
+	int			cap_type_relations;
+	List	   *cap_watches;
+	char	   *cap_refused;
+	StringInfo	key_buf;
+} KyberCaptureFrame;
+
+static KyberCaptureFrame saved_cap;
+static bool saved_cap_valid = false;
 
 /* Lives for the backend: a node keeps calling through its hook after a capture ends. */
 static HTAB *node_hooks = NULL;
@@ -3252,6 +3287,130 @@ kyber_capture_resume(bool prev, int saved_starts)
 	uncaptured_starts = saved_starts;
 }
 
+/*
+ * Pushes the active capture (e.g. the primary probe's) and starts a clean nested capture for a
+ * secondary probe, with a unique generation so the outer executor's hooked plan nodes stay intact.
+ * Cleaned up automatically by kyber_capture_reset() on error or transaction end.
+ */
+void
+kyber_capture_push(void)
+{
+	HASHCTL		ctl;
+
+	Assert(!saved_cap_valid);
+	saved_cap.capturing = capturing;
+	saved_cap.cap_core_mode = cap_core_mode;
+	saved_cap.cap_hooks = cap_hooks;
+	saved_cap.cap_hybrid_rel = cap_hybrid_rel;
+	saved_cap.cap_hybrid_relnum = cap_hybrid_relnum;
+	saved_cap.cap_hybrid_tupdesc = cap_hybrid_tupdesc;
+	saved_cap.cap_hybrid_nscans = cap_hybrid_nscans;
+	saved_cap.cap_hybrid_disqualified = cap_hybrid_disqualified;
+	saved_cap.cap_hybrid_empty = cap_hybrid_empty;
+	saved_cap.cap_hybrid_terms = cap_hybrid_terms;
+	saved_cap.cap_hybrid_nterms = cap_hybrid_nterms;
+	saved_cap.cap_hybrid_ss = cap_hybrid_ss;
+	saved_cap.cap_hybrid_extra = cap_hybrid_extra;
+	saved_cap.uncaptured_starts = uncaptured_starts;
+	saved_cap.generation = generation;
+	saved_cap.cap_cxt = cap_cxt;
+	saved_cap.cap_run_cxt = cap_run_cxt;
+	saved_cap.cap_sources = cap_sources;
+	saved_cap.cap_rels = cap_rels;
+	saved_cap.cap_depends = cap_depends;
+	saved_cap.cap_calls_bodies = cap_calls_bodies;
+	saved_cap.cap_types = cap_types;
+	saved_cap.cap_type_relations = cap_type_relations;
+	saved_cap.cap_watches = cap_watches;
+	saved_cap.cap_refused = cap_refused;
+	saved_cap.key_buf = key_buf;
+	saved_cap_valid = true;
+
+	capturing = false;
+	cap_core_mode = false;
+	cap_hooks = NIL;
+	cap_hybrid_rel = InvalidOid;
+	cap_hybrid_relnum = 0;
+	cap_hybrid_tupdesc = NULL;
+	cap_hybrid_nscans = 0;
+	cap_hybrid_disqualified = false;
+	cap_hybrid_empty = false;
+	cap_hybrid_terms = NULL;
+	cap_hybrid_nterms = 0;
+	cap_hybrid_ss = NULL;
+	cap_hybrid_extra = NIL;
+	cap_rels = NIL;
+	cap_depends = NIL;
+	cap_calls_bodies = false;
+	cap_types = NIL;
+	cap_type_relations = 0;
+	cap_watches = NIL;
+	cap_refused = NULL;
+	cap_sources = NIL;
+	key_buf = NULL;
+	cap_cxt = NULL;
+	cap_run_cxt = NULL;
+
+	if (node_hooks == NULL)
+	{
+		ctl.keysize = sizeof(PlanState *);
+		ctl.entrysize = sizeof(NodeHook);
+		ctl.hcxt = TopMemoryContext;
+		node_hooks = hash_create("kyber plan nodes", 64, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+	}
+	cap_cxt = AllocSetContextCreate(TopTransactionContext, "kyber sec capture", ALLOCSET_DEFAULT_SIZES);
+	cap_run_cxt = AllocSetContextCreate(cap_cxt, "kyber sec capture run", ALLOCSET_DEFAULT_SIZES);
+	{
+		MemoryContext old = MemoryContextSwitchTo(cap_cxt);
+
+		key_buf = makeStringInfo();
+		MemoryContextSwitchTo(old);
+	}
+	generation = ++next_generation;
+	uncaptured_starts = 0;
+	capturing = true;
+}
+
+void
+kyber_capture_pop(void)
+{
+	if (cap_cxt)
+	{
+		MemoryContextDelete(cap_cxt);
+		cap_cxt = NULL;
+		cap_run_cxt = NULL;
+	}
+	if (!saved_cap_valid)
+		return;
+	capturing = saved_cap.capturing;
+	cap_core_mode = saved_cap.cap_core_mode;
+	cap_hooks = saved_cap.cap_hooks;
+	cap_hybrid_rel = saved_cap.cap_hybrid_rel;
+	cap_hybrid_relnum = saved_cap.cap_hybrid_relnum;
+	cap_hybrid_tupdesc = saved_cap.cap_hybrid_tupdesc;
+	cap_hybrid_nscans = saved_cap.cap_hybrid_nscans;
+	cap_hybrid_disqualified = saved_cap.cap_hybrid_disqualified;
+	cap_hybrid_empty = saved_cap.cap_hybrid_empty;
+	cap_hybrid_terms = saved_cap.cap_hybrid_terms;
+	cap_hybrid_nterms = saved_cap.cap_hybrid_nterms;
+	cap_hybrid_ss = saved_cap.cap_hybrid_ss;
+	cap_hybrid_extra = saved_cap.cap_hybrid_extra;
+	uncaptured_starts = saved_cap.uncaptured_starts;
+	generation = saved_cap.generation;
+	cap_cxt = saved_cap.cap_cxt;
+	cap_run_cxt = saved_cap.cap_run_cxt;
+	cap_sources = saved_cap.cap_sources;
+	cap_rels = saved_cap.cap_rels;
+	cap_depends = saved_cap.cap_depends;
+	cap_calls_bodies = saved_cap.cap_calls_bodies;
+	cap_types = saved_cap.cap_types;
+	cap_type_relations = saved_cap.cap_type_relations;
+	cap_watches = saved_cap.cap_watches;
+	cap_refused = saved_cap.cap_refused;
+	key_buf = saved_cap.key_buf;
+	saved_cap_valid = false;
+}
+
 int
 kyber_capture_starts(void)
 {
@@ -3301,12 +3460,19 @@ kyber_capture_reset(void)
 		cap_cxt = NULL;
 		cap_run_cxt = NULL;
 	}
+	if (saved_cap_valid)
+	{
+		if (saved_cap.cap_cxt)
+			MemoryContextDelete(saved_cap.cap_cxt);
+		memset(&saved_cap, 0, sizeof(saved_cap));
+		saved_cap_valid = false;
+	}
 }
 
 static void
 xact_callback(XactEvent event, void *arg)
 {
-	if (capturing || cap_cxt)
+	if (capturing || cap_cxt || saved_cap_valid)
 		kyber_capture_reset();
 }
 
@@ -3316,7 +3482,7 @@ kyber_capture_begin_core(void)
 	kyber_capture_reset();
 	cap_cxt = AllocSetContextCreate(TopTransactionContext, "kyber capture", ALLOCSET_DEFAULT_SIZES);
 	cap_run_cxt = AllocSetContextCreate(cap_cxt, "kyber capture run", ALLOCSET_DEFAULT_SIZES);
-	generation++;
+	generation = ++next_generation;
 	capturing = true;
 	cap_core_mode = true;
 	/* Gear 2 core WatchLocks natively support IndexOnlyScan and Parallel Query! */
@@ -3343,7 +3509,7 @@ kyber_capture_begin(void)
 		key_buf = makeStringInfo();
 		MemoryContextSwitchTo(old);
 	}
-	generation++;
+	generation = ++next_generation;
 	capturing = true;
 	/* Workers run scans this backend cannot see; an index-only scan returns no row to key. */
 	set_config_option("max_parallel_workers_per_gather", "0", PGC_USERSET, PGC_S_SESSION, GUC_ACTION_LOCAL, true, 0, false);

@@ -2137,6 +2137,57 @@ describe("the delta path", { skip }, () => {
     await liveZero.close();
   });
 
+  test("secondary join probes extend the driving table's read set: driving DELETE after toggle and INSERT for a new join partner", async () => {
+    await sql.query("create table delta_sec_orgs (id int primary key, name text not null, active bool not null default true) with (autovacuum_enabled = false)");
+    await sql.query("create table delta_sec_items (id int primary key, org int not null, n int not null) with (autovacuum_enabled = false)");
+    await sql.query("create index on delta_sec_items (org)");
+    await sql.query("insert into delta_sec_orgs select g, 'org' || g, g <= 2 from generate_series(1, 8) g");
+    await sql.query("insert into delta_sec_items select g, 1 + (g % 8), g % 5 from generate_series(1, 200) g");
+    await sql.query("analyze delta_sec_orgs, delta_sec_items");
+
+    // Force an index scan on delta_sec_items(org) so its read set is keyed (mode = 'K') on every Postgres version.
+    const text = "select i.id, o.name, i.n from delta_sec_items i join delta_sec_orgs o on o.id = i.org where o.active and i.n >= 0 order by o.name, i.id";
+    const live = await sql.as({ settings: { enable_seqscan: "off" } }).watch<{ id: number; name: string; n: number }>(text, []);
+    assert.deepEqual(live.data, await sql.query(text));
+
+    // Toggle org 1 off (drops its driving keys from the decoder), back on (re-adds via secondary probe), then delete a driving row (id=8 has org=1).
+    await sql.query("update delta_sec_orgs set active = false where id = 1");
+    await live.sync();
+    assert.deepEqual(live.data, await sql.query(text), "org 1 deactivated");
+
+    await sql.query("update delta_sec_orgs set active = true where id = 1");
+    await live.sync();
+    assert.deepEqual(live.data, await sql.query(text), "org 1 reactivated");
+
+    await sql.query("delete from delta_sec_items where id = 8");
+    await live.sync();
+    assert.deepEqual(live.data, await sql.query(text), "driving DELETE after secondary toggle removes row");
+
+    // Repeat toggle off -> on (verifies drop_gen invalidates the others dedup cache), then delete another driving row (id=16 has org=1).
+    await sql.query("update delta_sec_orgs set active = false where id = 1");
+    await live.sync();
+    await sql.query("update delta_sec_orgs set active = true where id = 1");
+    await live.sync();
+    await sql.query("delete from delta_sec_items where id = 16");
+    await live.sync();
+    assert.deepEqual(live.data, await sql.query(text), "driving DELETE after repeated secondary toggle removes row");
+
+    // Insert a brand-new active org with no matching items yet, then insert a driving row joining it, then delete that driving row.
+    await sql.query("insert into delta_sec_orgs values (9, 'org9', true)");
+    await live.sync();
+    assert.deepEqual(live.data, await sql.query(text), "new empty org");
+
+    await sql.query("insert into delta_sec_items values (9001, 9, 3)");
+    await live.sync();
+    assert.deepEqual(live.data, await sql.query(text), "driving INSERT into newly added org range reaches live query");
+
+    await sql.query("delete from delta_sec_items where id = 9001");
+    await live.sync();
+    assert.deepEqual(live.data, await sql.query(text), "driving DELETE of newly inserted row removes row");
+
+    await live.close();
+  });
+
   test("kyber.max_result_bytes holds as changes add to a result: the run they send it to ends it", async () => {
     await sql.query("create table delta_bytes (id int primary key, t text)");
     await sql.query("insert into delta_bytes values (1, 'x')");
