@@ -17,9 +17,9 @@ nub run server
 nub run dev
 ```
 
-The server makes the `events` table on start. `watch.ts` prints each event as Postgres commits it:
+The server makes the `events` table on start. `tail-prod.ts` prints each event as Postgres commits it:
 
-```ts title="watch.ts"
+```ts title="tail-prod.ts"
 import postgres from "kybersql";
 
 type Event =
@@ -41,7 +41,7 @@ for await (const e of events) {
 Run it beside the page:
 
 ```sh
-node --env-file=.env.local watch.ts
+node --env-file=.env.local tail-prod.ts
 ```
 
 To clear the canvas on every page, write a `canvas_cleared` row with the database's own URL, which visitors don't have:

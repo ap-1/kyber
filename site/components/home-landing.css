@@ -968,7 +968,21 @@
   background: transparent;
   font: 500 0.75rem/1 var(--font-code);
   color: hsl(0 0% 56%);
+  white-space: nowrap;
   cursor: pointer;
+}
+
+@media (max-width: 30rem) {
+  .kd-term-tabs {
+    gap: 0;
+    padding: 0 0.5rem;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  .kd-term-tabs button {
+    padding-inline: 0.5rem;
+  }
 }
 
 .kd-term-tabs button:hover {

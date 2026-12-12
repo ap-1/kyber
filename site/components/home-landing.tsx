@@ -621,7 +621,7 @@ export function HomeLanding() {
             </span>
           </div>
           <p>
-            Each stroke inserts into Postgres on the left; <code>node watch.ts</code> streams the committed rows on the
+            Each stroke inserts into Postgres on the left; <code>node tail-prod.ts</code> streams the committed rows on the
             right.
           </p>
         </header>

@@ -154,7 +154,7 @@ export function HeroDemo({ onStatus }: { onStatus?: (status: Status) => void }) 
           </div>
         </section>
 
-        {/* Right pane: live Postgres subscriber (node watch.ts | watch.ts | query.sql) */}
+        {/* Right pane: live Postgres subscriber (node tail-prod.ts | tail-prod.ts | query.sql) */}
         <section className="kd-col kd-col-events kd-draw-term" aria-label="Live Postgres subscriber">
           <div className="kd-term-tabs" role="tablist" aria-label="Subscriber view">
             <button
@@ -164,7 +164,7 @@ export function HeroDemo({ onStatus }: { onStatus?: (status: Status) => void }) 
               data-state={tab === 'terminal' ? 'active' : undefined}
               onClick={() => setTab('terminal')}
             >
-              node watch.ts
+              node tail-prod.ts
             </button>
             <button
               type="button"
@@ -173,7 +173,7 @@ export function HeroDemo({ onStatus }: { onStatus?: (status: Status) => void }) 
               data-state={tab === 'watch' ? 'active' : undefined}
               onClick={() => setTab('watch')}
             >
-              watch.ts
+              tail-prod.ts
             </button>
             <button
               type="button"
@@ -189,7 +189,7 @@ export function HeroDemo({ onStatus }: { onStatus?: (status: Status) => void }) 
           {tab === 'terminal' && (
             <div ref={logRef} className="kd-draw-log" aria-live="polite">
               <div className="kd-term-cmd">
-                <span className="tk-dim">$</span> node watch.ts
+                <span className="tk-dim">$</span> node tail-prod.ts
               </div>
               {status.state === 'offline' ? (
                 <div className="kd-empty">
