@@ -29,8 +29,8 @@ SELECT kyber.track('cursors');
 
 At commit, the trigger copies written rows into Postgres shared memory (`kyber.tracked_memory`, `64MB` by default) and logs a tiny signed marker in WAL so Kyber's worker processes them in commit order:
 
-- **With preload:** The worker reads those rows out of shared memory and matches them row by row against each live query's read set, including the delta path.
-- **Without preload (or when shared memory is full):** The marker names the whole table, so every live query reading that table reruns on commit.
+- **With preload:** The worker reads those rows out of shared memory and matches them row by row against each live query's read set, including the delta path. A transaction that writes only unlogged tables commits without waiting for disk, and the worker flushes the marker for it.
+- **Without preload (or when shared memory is full):** The marker names the whole table, so every live query reading that table reruns on commit. Without preload, the commit also waits for the marker's flush, as a commit to a logged table does.
 - **Crash and standby behavior:** A crash empties unlogged tables and shared memory, and clients resubscribe. Postgres only allows reading unlogged tables on the primary; when a host routes live queries to a standby, `kybersql` automatically reroutes queries reading tracked unlogged tables to the primary with `kyber.live = main`.
 
 ### Loss windows
