@@ -111,6 +111,12 @@
   white-space: nowrap;
 }
 
+.kh-bar-badge-muted {
+  font-weight: 500;
+  color: var(--color-fd-muted-foreground);
+  background: color-mix(in srgb, var(--color-fd-foreground) 7%, transparent);
+}
+
 .kh-bar-rows {
   display: flex;
   flex-direction: column;

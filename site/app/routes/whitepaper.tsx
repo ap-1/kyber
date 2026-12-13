@@ -82,6 +82,10 @@ export default function Whitepaper({ loaderData }: Route.ComponentProps) {
     if (ids.length === 0) return;
 
     const update = () => {
+      if (window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 4) {
+        setActiveId(ids[ids.length - 1]!);
+        return;
+      }
       let current = ids[0]!;
       for (const id of ids) {
         const el = document.getElementById(id);
@@ -148,17 +152,12 @@ export default function Whitepaper({ loaderData }: Route.ComponentProps) {
       <div className="wp-shell">
         <article className="wp-article">
           <header className="wp-header">
-            <p className="wp-eyebrow">Technical Whitepaper · Kyber 0.1</p>
-            <h1 className="wp-title">How Kyber makes any Postgres query live</h1>
+            <h1 className="wp-title">In-Process Live Queries for Postgres</h1>
             <p className="wp-deck">
-              Inside the vanilla Postgres C extension that tracks runtime index ranges, decodes WAL in-process, and delivers typed row diffs.
+              Runtime index-range tracking, in-process logical decoding, and single-row delta updates inside a Postgres extension.
             </p>
             <div className="wp-meta">
-              <span>Postgres 14–19</span>
-              <span>·</span>
-              <span>C Extension &amp; Logical Decoding</span>
-              <span>·</span>
-              <span>MIT License</span>
+              <span>Kyber 0.1 for Postgres 14–19</span>
               <a href={loaderData.markdown}>View Markdown</a>
             </div>
           </header>
@@ -170,7 +169,7 @@ export default function Whitepaper({ loaderData }: Route.ComponentProps) {
           </div>
 
           <footer className="wp-foot">
-            <span>Kyber — Live queries for vanilla Postgres.</span>
+            <span>Kyber — Live queries for Postgres.</span>
             <div className="wp-foot-links">
               <a href="/docs">Read the documentation →</a>
               <a href={site.repo}>reylosql/kyber</a>

@@ -8,6 +8,7 @@ interface BarRow {
   kyber: number;
   kyberText: string;
   badge?: string;
+  badgeMuted?: boolean;
 }
 
 function PairedBarChart({
@@ -47,7 +48,11 @@ function PairedBarChart({
             <div className="kh-bar-group" key={idx}>
               <div className="kh-bar-top">
                 <span className="kh-bar-label">{row.label}</span>
-                {row.badge ? <span className="kh-bar-badge">{row.badge}</span> : null}
+                {row.badge ? (
+                  <span className={row.badgeMuted ? 'kh-bar-badge kh-bar-badge-muted' : 'kh-bar-badge'}>
+                    {row.badge}
+                  </span>
+                ) : null}
               </div>
               <div className="kh-bar-rows">
                 <div className="kh-bar-row">
@@ -191,11 +196,11 @@ export function MatcherScaleChart() {
   return (
     <PairedBarChart
       title="Worker CPU per unrelated write across 10,000 live queries"
-      unit="ms · lower is better"
+      unit="ms (lower is better)"
       baseLabel="Before text & compound indexing"
       kyberLabel="With equality hash index"
       rows={[
-        { label: <code>owner = $1 (int4)</code>, base: 0.041, baseText: '0.04 ms', kyber: 0.041, kyberText: '0.04 ms', badge: '1× (already indexed)' },
+        { label: <code>owner = $1 (int4)</code>, base: 0.041, baseText: '0.04 ms', kyber: 0.041, kyberText: '0.04 ms', badge: '1× (already indexed)', badgeMuted: true },
         { label: <code>owner = $1 (text)</code>, base: 3.45, baseText: '3.5 ms', kyber: 0.045, kyberText: '0.045 ms', badge: '77× faster' },
         { label: <code>owner = $1 (varchar)</code>, base: 3.1, baseText: '3.1 ms', kyber: 0.046, kyberText: '0.046 ms', badge: '67× faster' },
         { label: <code>tenant = 1 AND owner = $1 (int4)</code>, base: 5.25, baseText: '5.3 ms', kyber: 0.045, kyberText: '0.045 ms', badge: '117× faster' },
@@ -270,7 +275,7 @@ export function DeltaBenchChart() {
   return (
     <PairedBarChart
       title="Worker CPU per write: Full reruns vs. Delta path"
-      unit="µs · lower is better"
+      unit="µs (lower is better)"
       baseLabel="Full reruns (with family batching)"
       kyberLabel="Single-row delta path"
       rows={[
@@ -288,7 +293,7 @@ export function NetworkBytesChart() {
   return (
     <PairedBarChart
       title="Network bytes sent to client across 1,002 updates (12 matching)"
-      unit="KB · lower is better"
+      unit="KB (lower is better)"
       baseLabel="Table-level logical decoding (pgoutput)"
       kyberLabel="Kyber (matched row edits only)"
       rows={[
