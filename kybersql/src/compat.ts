@@ -352,7 +352,7 @@ function linkOf(url: string | undefined, options: Record<string, unknown>, sessi
     sql,
     naming: { pool: naming("pool"), alone: naming("alone"), transaction: naming("transaction") },
     session,
-    open: (params) => instance(url, { ...options, max: 1, idle_timeout: null, max_lifetime: null, connection: { ...connection, ...params } }) as unknown as PgClient,
+    open: (params) => instance(url, { ...options, max: 1, idle_timeout: null, max_lifetime: null, unref_sockets: true, connection: { ...connection, ...params } }) as unknown as PgClient,
     with: (params) => linkOf(url, { ...options, connection: { ...connection, ...params } }, session),
     end: () => sql.end(),
   };
@@ -380,17 +380,28 @@ export function postgres(a?: string | Options, b?: Options): Sql<{}> {
     throw new TypeError("replicas is a list of URLs, one for each read replica");
   if (watchUrl !== undefined && (typeof watchUrl !== "string" || watchUrl === "")) throw new TypeError("watchUrl is the URL of a standby to run live queries on");
   if (typeof proxyLapse !== "number" || !(proxyLapse >= 1 && proxyLapse <= 86400)) throw new TypeError("proxyLapse is a number of seconds, from 1 to 86,400");
-  const inner = instance(url, options);
+  // A host can advertise its live route in libpq's options, before the first connection.
+  const query = new URLSearchParams(url?.split("?")[1]?.split("#")[0]);
+  const routed = query.getAll("options").at(-1) === "-c kyber.live=routed";
+  const primary = routed && !query.has("sslnegotiation") && !process.env.PGSSLNEGOTIATION ? { sslnegotiation: "direct", ...options } : options;
+  const inner = instance(url, {
+    ...primary,
+    onparameter(key: string, value: string) {
+      if (!watchUrl && key === "kyber.live" && value === "routed") manager.warm();
+      options.onparameter?.(key, value);
+    },
+  });
   const parsed = inner.options as Parsed;
   const max = Math.max(1, parsed.max);
   // A live query runs under the settings a query of this instance would: its connection's, and the options it starts with. postgres.js pins nothing, so a role's or a database's default reaches both alike.
   const session = () => sessionSettings(parsed.connection, {});
   // As many connections as the instance's, opened as they are needed: subscribing and unsubscribing hundreds of live queries waits on them.
-  const own = linkOf(url, ownOptions(options, max), session);
+  const own = linkOf(url, ownOptions(primary, max), session);
   const watching = watchUrl ? linkOf(watchUrl, ownOptions(elsewhere(options), max), session) : undefined;
   const replicas = replicaUrls?.length ? new Replicas(own, replicaUrls.map((r) => linkOf(r, { ...elsewhere(options), max }, session))) : undefined;
   const lanes = new Lanes(inner as unknown as PgClient, max);
   const manager = new LiveManager(own, watching);
+  if (routed && !watchUrl) manager.warm();
   const probe = inner.unsafe("") as Query;
   const connections = new Connections(own.sql, proxyLapse);
   const parts: Parts = { pg: inner, base: probe.handler, Query: probe.constructor as Parts["Query"], manager, own, lanes, replicas, ending: false, prepareWrites, isolateCancels, connections };
@@ -730,7 +741,10 @@ async function liveStatement(p: Parts, q: Query): Promise<Statement<unknown[]>> 
   const options = q.handler.options;
   // Described on the instance, whose types are loaded once it has connected, so that its parsers know the database's.
   // A text the server cannot prepare (two statements, a syntax error) is subscribed as it is, for kyber's verdict on it.
-  const oids = (await copyOn(p.pg, q).describe().then((d) => d.types, () => undefined)) ?? built.oids;
+  const describe = () => copyOn(p.pg, q).describe().then((d) => d.types, () => undefined);
+  // With no parameters, the result itself tells us whether there are database types to learn.
+  const needsTypes = built.values.length || Object.values(options.types ?? {}).some((t) => typeof t.to === "string" || t.from?.some((oid) => typeof oid === "string"));
+  const oids = needsTypes ? (await describe()) ?? built.oids : built.oids;
   const params = built.values.map((v, i) => {
     if (v === null || v === undefined) return null;
     const serialize = options.serializers[oids[i]!];
@@ -740,7 +754,14 @@ async function liveStatement(p: Parts, q: Query): Promise<Statement<unknown[]>> 
   const text = built.oids.some((o) => o) ? castParameters(built.text, await typeNames(p, built.oids)) : built.text;
   const own = q.ownParsers;
   // Live queries of this instance with the same text and values share a subscription where they read rows alike: by its parsers and transforms, or a query's own parsers.
-  return { text, params, decode: (rows, fields) => readRows(rows, fields, options, own), source: (own as object | undefined) ?? options, rowwise: true };
+  const statement: Statement<unknown[]> = { text, params, decode: (rows, fields) => readRows(rows, fields, options, own), source: (own as object | undefined) ?? options, rowwise: true };
+  if (!needsTypes) {
+    statement.learn = async (fields) => {
+      if (fields.some((f) => f.type >= FIRST_NORMAL_OID)) await describe();
+      delete statement.learn;
+    };
+  }
+  return statement;
 }
 
 /** The names of the built-in types, by oid, as typeNames gives them: they never change. */

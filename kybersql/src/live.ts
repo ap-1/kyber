@@ -789,6 +789,10 @@ export class LiveManager {
   #starting: Promise<Server> | undefined;
   #server: Server | undefined;
 
+  #opening: PgClient | undefined;
+  #ended = false;
+  #idle: NodeJS.Timeout | undefined;
+
   constructor(link: Link, elsewhere?: Link) {
     this.#link = link;
     this.#elsewhere = elsewhere;
@@ -802,6 +806,7 @@ export class LiveManager {
 
   /** A live query of `statement`, once its first result is in. */
   subscribe<T>(statement: Statement<T>, options: WatchOptions<T> & Subscribed<T>): Promise<LiveQuery<T>> {
+    if (this.#ended) return Promise.reject(new LiveError("The client ended"));
     return new LiveHandle(this, statement, options).ready;
   }
 
@@ -973,39 +978,61 @@ export class LiveManager {
     sub.catching = undefined;
   }
 
-  /** This client's way to the worker, once the server is known to have one: without the extension, a live query refuses to start. */
-  #start(): Promise<Server> {
+  /** Only for a host that advertises a separate live route. An idle listener never holds up a normal query. */
+  warm(): void {
+    if (this.#ended || this.#starting || this.#elsewhere) return;
+    this.#route();
+    void this.#start(true).catch(() => {});
+  }
+
+  #route(): void {
+    if (!this.#elsewhere && this.#link.with) this.#elsewhere = this.#routed = this.#link.with({ "kyber.live": "on" });
+  }
+
+  /** One handshake for the checks, the first subscription and the listener. */
+  #start(warming = false): Promise<Server> {
+    clearTimeout(this.#idle);
     this.#starting ??= (async () => {
-      // A server in front of Postgres can route live queries itself, to a standby: one that announces kyber.live = routed on this client's connection is sent live queries on connections that carry kyber.live = on, and otherwise treated as a standby given by URL. The marker goes only where it was announced, since a pooler can refuse a startup setting it does not know.
-      if (!this.#elsewhere && this.#link.with) {
-        await this.#query("select 1");
-        if (this.#link.sql.parameters["kyber.live"] === "routed") this.#elsewhere = this.#routed ??= this.#link.with({ "kyber.live": "on" });
-      }
-      const link = this.#elsewhere ?? this.#link;
-      const there = (text: string): Promise<Result> => execute(link.sql, text, [], true);
-      const installed = (await there("select 1 from pg_extension where extname = 'kyber'")).rows.length > 0;
-      if (!installed) throw new LiveError(NOT_INSTALLED);
-      const [walLevel, version] = (await there("select current_setting('wal_level'), current_setting('server_version_num')::int")).rows[0]!;
-      let coreHooks = false;
-      if (walLevel !== "logical") {
-        try {
-          const infoRes = await there("select kyber.core_info()");
-          const raw = infoRes.rows[0]?.[0];
-          if (typeof raw === "string") coreHooks = Boolean(JSON.parse(raw).core_hooks);
-        } catch {
-          coreHooks = false;
+      // A proxy announces routing at startup, usually on the connection that described the query.
+      // Without that announcement, check the listener's own startup before sending it any SQL.
+      if (this.#link.sql.parameters["kyber.live"] === "routed") this.#route();
+      let conn = (this.#opening = listener(this.#elsewhere ?? this.#link));
+      try {
+        (await conn.reserve()).release();
+        if (!this.#elsewhere && this.#link.with && conn.parameters["kyber.live"] === "routed") {
+          // Waiting for the unreferenced discovery socket to close before opening the routed
+          // connection would let a script with nothing but an awaited watch exit here.
+          void conn.end({ timeout: 0 });
+          if (this.#ended) throw new LiveError("The client ended");
+          this.#route();
+          conn = (this.#opening = listener(this.#routed!));
+          (await conn.reserve()).release();
         }
+        const server = new Server(
+          this.#elsewhere ?? this.#link,
+          conn,
+          !!this.#routed,
+          (sub, e) => this.#fail(sub, e),
+          (sub, run, txids, resynced) => this.#receive(sub, run, txids, resynced),
+          () => this.#wake(),
+          this.#elsewhere ? () => this.#query("select kyber.log_standby_snapshot()") : undefined,
+        );
+        if (this.#ended || (!warming && !this.#subs.size)) await server.stop();
+        // A client that never watches should not keep a standby session for its lifetime.
+        if (warming && !this.#ended && !this.#subs.size) {
+          this.#idle = setTimeout(() => {
+            this.#server = undefined;
+            this.#starting = undefined;
+            void server.stop();
+          }, 30_000).unref();
+        }
+        return (this.#server = server);
+      } catch (e) {
+        await conn.end({ timeout: 0 });
+        throw e;
+      } finally {
+        this.#opening = undefined;
       }
-      // From Postgres 19, the worker's slot switches logical WAL on at replica, with no restart.
-      // With Gear 2 core hooks (Commit Ring + SSI WatchLocks), wal_level = replica works natively with 0 logical slots.
-      if (walLevel !== "logical" && !coreHooks && !(walLevel === "replica" && Number(version) >= 190000)) throw new LiveError(`Live queries need wal_level = logical, and this server has wal_level = ${walLevel}: set it, and restart.`);
-      return (this.#server = new Server(
-        link,
-        (sub, e) => this.#fail(sub, e),
-        (sub, run, txids, resynced) => this.#receive(sub, run, txids, resynced),
-        () => this.#wake(),
-        this.#elsewhere ? () => this.#query("select kyber.log_standby_snapshot()") : undefined,
-      ));
     })();
     this.#starting.catch(() => (this.#starting = undefined));
     return this.#starting;
@@ -1283,6 +1310,10 @@ export class LiveManager {
     }
     this.#subs.clear();
     this.#shared.clear();
+    this.#ended = true;
+    clearTimeout(this.#idle);
+    await this.#opening?.end({ timeout: 0 });
+    await this.#starting?.catch(() => {});
     await this.#server?.stop();
     await this.#routed?.end();
   }
@@ -1316,6 +1347,53 @@ export const faults: {
   channel?: ((channel: string) => void) | undefined;
 } = {};
 
+// The extension may be missing altogether (even parsing a call then fails), or the server may
+// use core hooks instead of logical WAL. Only those cases need another trip to diagnose.
+async function check(conn: PgClient): Promise<void> {
+  const there = (text: string): Promise<Result> => execute(conn, text, []);
+  const row = (await there("select current_setting('wal_level'), current_setting('server_version_num')::int from pg_extension where extname = 'kyber'")).rows[0];
+  if (!row) throw new LiveError(NOT_INSTALLED);
+  const [walLevel, version] = row;
+  // From Postgres 19 the worker's slot can switch on logical WAL at replica.
+  if (walLevel === "logical" || (walLevel === "replica" && Number(version) >= 190000)) return;
+  try {
+    const raw = (await there("select kyber.core_info()")).rows[0]?.[0];
+    if (raw && JSON.parse(raw).core_hooks) return;
+  } catch {
+    // A version without core hooks needs logical WAL.
+  }
+  throw new LiveError(`Live queries need wal_level = logical, and this server has wal_level = ${walLevel}: set it, and restart.`);
+}
+
+const SUBSCRIBE = "select id::text, epoch::text, lease::text from kyber.subscribe($1, $2, $3::text[], $4::text[], quote_ident($5)::regrole)";
+// The argument depends on the check, so even a function named kyber.subscribe in a database
+// without the extension cannot run. At replica, Postgres 19 turns logical WAL on for the slot.
+function checkedSubscribe(epoch: string): string {
+  return `with ready as materialized (
+    select $1::bigint as channel from pg_catalog.pg_extension where extname = 'kyber'
+      and (current_setting('wal_level') = 'logical' or
+           (current_setting('wal_level') = 'replica' and current_setting('server_version_num')::int >= 190000))
+  )
+  select id::text, ${epoch}, lease::text from ready,
+    lateral kyber.subscribe(ready.channel, $2, $3::text[], $4::text[], quote_ident($5)::regrole)`;
+}
+
+const CHECKED = checkedSubscribe("epoch::text");
+// Only on the routed listener's private session. The two statements have separate Syncs in one
+// flight: the worker takes the request at commit, and the read needs that exact worker's epoch.
+// Without the setting (a refusal, or a new session), do not call next. The normal read follows.
+const PIPELINED = checkedSubscribe("pg_catalog.set_config('kybersql.first_epoch', epoch::text, false)");
+const FIRST_READ = `with ready as materialized (
+  select nullif(current_setting('kybersql.first_epoch', true), '')::bigint as epoch
+  from pg_catalog.pg_extension where extname = 'kyber'
+)
+select seq::text, sub::text, body from ready,
+  lateral kyber.next($1, 0, 5000, ready.epoch) where ready.epoch is not null`;
+
+function listener(link: Link): PgClient {
+  return link.open({ application_name: "kybersql live" });
+}
+
 /**
  * Live queries, rerun inside the server by kyber's worker: each is one kyber.subscribe(), and one
  * connection of its own waits in kyber.next() for every result's edits, which are applied to the
@@ -1336,6 +1414,10 @@ class Server {
   #rows = new Map<Subscription<any>, Held>();
   #listening: Promise<void> | undefined;
   #conn: PgClient | undefined;
+  readonly #reported: Record<string, string>;
+  #checked = false;
+  #first = true;
+  readonly #routed: boolean;
   #stopped = false;
   /** The results being applied, in the order they were read. */
   #applying: Promise<void> = Promise.resolve();
@@ -1355,12 +1437,17 @@ class Server {
 
   constructor(
     link: Link,
+    conn: PgClient,
+    routed: boolean,
     fail: (sub: Subscription<any>, e: unknown) => void,
     deliver: (sub: Subscription<any>, run: Run, txids: string[], resynced: boolean) => void,
     wake: () => void,
     nudge?: () => Promise<unknown>,
   ) {
     this.#link = link;
+    this.#conn = conn;
+    this.#reported = conn.parameters;
+    this.#routed = routed;
     this.#nudge = nudge;
     this.#fail = fail;
     this.#deliver = deliver;
@@ -1495,19 +1582,39 @@ class Server {
     try {
       // The worker runs under a session's settings: this client's, and its zone and DateStyle, as the server reports them, so that their text is what a query here returns; an identity's, from db.as(), over them.
       // DateStyle whole, its order with it: a connection's own `ISO` keeps the order the server's file gives, since a startup parameter outranks the role's and the database's, where the worker applies those first and then `ISO` keeps theirs, reading '01/02/2026' as another day.
-      const reported = this.#link.sql.parameters;
+      const reported = this.#reported;
       const settings = Object.entries({ TimeZone: reported.TimeZone ?? "UTC", ...this.#link.session?.(), ...(reported.DateStyle ? { DateStyle: reported.DateStyle } : {}), ...sub.as?.settings }).flat();
       // The role by its exact name, as set_config('role', …) takes it for a query: left to regrole's own reading, Admin is the role admin, 16384 the role of that number and "-" no role at all. And `none` is no role, the client's own, as SET ROLE reads it.
       const role = sub.as?.role;
       // From here a handle joining it is not in its first run's reach for certain, and catches up.
       sub.sent = true;
-      const r = await execute(this.#link.sql, "select id::text, epoch::text, lease::text from kyber.subscribe($1, $2, $3::text[], $4::text[], quote_ident($5)::regrole)", [
+      // Until the first read, the listener is free. Once it waits in kyber.next, nothing else queues behind it.
+      const first = this.#first && !!this.#conn;
+      this.#first = false;
+      const h = first && this.#conn ? this.#conn : this.#link.sql;
+      const params = [
         this.channel,
         sub.statement.text,
         encode([...sub.statement.params]),
         encode(settings),
         role === undefined || role === "none" ? null : role,
-      ]);
+      ];
+      const pipeline = first && this.#routed && !faults.listen;
+      const making = execute(h, pipeline ? PIPELINED : this.#checked ? SUBSCRIBE : CHECKED, params);
+      const read = pipeline ? execute(h, FIRST_READ, [this.channel]) : undefined;
+      read?.catch(() => {});
+      let r: Result;
+      try {
+        r = await making;
+      } catch (e) {
+        if (!this.#checked && !transient(e)) await check(h);
+        throw e;
+      }
+      if (!r.rows.length) {
+        await check(h);
+        r = await execute(h, SUBSCRIBE, params);
+      }
+      this.#checked = true;
       const [id, epoch, lease] = r.rows[0] as [string, string, string];
       // Made with a worker that another has since replaced: made again with the new one.
       if (this.#epoch !== "0" && BigInt(epoch) < BigInt(this.#epoch)) {
@@ -1530,7 +1637,7 @@ class Server {
       this.#ids.set(sub, id);
       // Closed while it was being made: nothing else would end it.
       if (sub.closed) return this.unsubscribe(sub);
-      this.#listening ??= this.#listen();
+      this.#listening ??= this.#listen(read);
     } catch (e) {
       // The server restarted, or on a standby recovery cancelled the statement, and it can simply be made again: a live query it has served goes on waiting, as its listener does; a new one on a standby waits a while for it.
       // No room for its request yet is the same: a worker reads those waiting with each pass.
@@ -1602,15 +1709,17 @@ class Server {
     await execute(this.#link.sql, "select kyber.unsubscribe($1)", [id]).catch(() => {});
   }
 
-  async #listen(): Promise<void> {
+  async #listen(first?: Promise<Result>): Promise<void> {
     while (!this.#stopped) {
       try {
         await faults.listen?.();
         if (this.#stopped) break;
         // A client of one connection, which postgres.js opens again after one is lost.
-        const conn = (this.#conn ??= this.#link.open({ application_name: "kybersql live" }));
+        const conn = (this.#conn ??= listener(this.#link));
         // The first read after one that failed is a short one: its answer, even an empty one, is what says the server is reached again.
-        const r = await execute(conn, "select seq::text, sub::text, body from kyber.next($1, $2, $3, $4)", [this.channel, this.#after, this.reading ? "5000" : "250", this.#epoch]);
+        const pending = first;
+        first = undefined;
+        const r = await (pending ?? execute(conn, "select seq::text, sub::text, body from kyber.next($1, $2, $3, $4)", [this.channel, this.#after, this.reading ? "5000" : "250", this.#epoch]));
         this.reading = true;
         await this.#apply(r.rows as [string, string, string][], conn);
       } catch (e) {

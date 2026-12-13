@@ -4,9 +4,11 @@
 // the test database: it records the startup settings each connection asked with, and takes
 // kyber.live out before it forwards them, as a routing server does.
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import net from "node:net";
 import { after, before, describe, test } from "node:test";
-import { Postgres } from "../src/index.ts";
+import { promisify } from "node:util";
+import postgres, { Postgres } from "../src/index.ts";
 import { liveSkip } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
@@ -39,7 +41,7 @@ interface Proxy {
   close(): Promise<void>;
 }
 
-async function proxy(target: string, announce: boolean): Promise<Proxy> {
+async function proxy(target: string, announce: boolean, oneFlight = false): Promise<Proxy> {
   const to = new URL(target);
   const seen: Record<string, string>[] = [];
   const sockets = new Set<net.Socket>();
@@ -57,7 +59,27 @@ async function proxy(target: string, announce: boolean): Promise<Proxy> {
     // The client's side: an SSL or GSS request refused, so the startup comes in the clear, then the startup packet, rewritten without kyber.live, then everything as it is.
     let pending = Buffer.alloc(0);
     let started = false;
+    // For the startup budget test, forward neither statement until both Syncs are in.
+    // Count protocol messages, not TCP packets: a single flight can span several writes.
+    let hold = false;
+    let offset = 0;
+    let syncs = 0;
     client.on("data", (d) => {
+      if (hold) {
+        pending = Buffer.concat([pending, Buffer.from(d)]);
+        while (pending.length >= offset + 5) {
+          const end = offset + 1 + pending.readInt32BE(offset + 1);
+          if (pending.length < end) return;
+          if (pending[offset] === 0x53 && ++syncs === 2) {
+            hold = false;
+            upstream.write(pending);
+            pending = Buffer.alloc(0);
+            return;
+          }
+          offset = end;
+        }
+        return;
+      }
       if (started) return void upstream.write(d);
       pending = Buffer.concat([pending, Buffer.from(d)]);
       while (!started && pending.length >= 8 && pending.length >= pending.readInt32BE(0)) {
@@ -76,6 +98,7 @@ async function proxy(target: string, announce: boolean): Promise<Proxy> {
           const params: Record<string, string> = {};
           for (let i = 0; i + 1 < words.length && words[i] !== ""; i += 2) params[words[i]!] = words[i + 1]!;
           seen.push({ ...params });
+          hold = oneFlight && params["kyber.live"] === "on" && params.application_name === "kybersql live";
           delete params["kyber.live"];
           upstream.write(startup(code, params));
         }
@@ -137,6 +160,42 @@ describe("a server that routes live queries", { skip }, () => {
     await live.sync();
     assert.deepEqual(live.data, [{ id, title: "written" }]);
   }
+
+  for (const hint of [true, false]) {
+    test(`the first watch takes one flight on one listener with ${hint ? "a route in the URL" : "an announcement on the primary"}`, { timeout: 10_000 }, async () => {
+      const p = await proxy(url!, true, true);
+      const target = new URL(p.url);
+      if (hint) target.searchParams.set("options", "-c kyber.live=routed");
+      const sql = postgres(target.href, { ssl: false });
+      try {
+        if (!hint) await sql`select 1`;
+        await using live = await sql`select 42 as n`.watch();
+        assert.deepEqual(live.initialData, [{ n: 42 }]);
+        assert.deepEqual(p.seen.map((s) => s["kyber.live"]), hint ? ["on"] : [undefined, "on"]);
+      } finally {
+        await sql.end();
+        await p.close();
+      }
+    });
+  }
+
+  test("a script awaiting only its first watch stays alive across the switch to the routed connection", async () => {
+    const p = await proxy(url!, true, true);
+    try {
+      const script = `
+        import postgres from "${new URL("../src/index.ts", import.meta.url).href}";
+        const sql = postgres(process.env.KYBER_TEST_PG);
+        const live = await sql.watch("select 42 as n");
+        console.log(live.initialData[0].n);
+        await live.close();
+        await sql.end();
+      `;
+      const { stdout } = await promisify(execFile)(process.execPath, ["--input-type=module", "-e", script], { env: { ...process.env, KYBER_TEST_PG: p.url }, timeout: 15_000 });
+      assert.equal(stdout.trim(), "42");
+    } finally {
+      await p.close();
+    }
+  });
 
   test("announced, live queries go on connections that carry kyber.live = on, and nothing else does", async () => {
     const p = await proxy(url!, true);
