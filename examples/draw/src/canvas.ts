@@ -150,44 +150,29 @@ const NIB_SCALE = 1.6;
 const THIN_SIDE = 0.42;
 /** Points closer than this to the last one kept are dropped, so a pointer's every sample draws as smoothly as a peer's. */
 const MIN_STEP = 5;
-/** Every stroke is this many thin washes; a slow stretch takes all of them, a fast one the first two. */
-const WASHES = 6;
-const ALWAYS = 2;
-/** How much colour one wash lays down. */
-const WASH = 0.3;
-
-interface Laid extends Point {
-  /** Pixels per millisecond, eased along the stroke. */
-  v: number;
-}
+/** A stroke's edge is this many ribbons, each moved by its own noise, laid together as one shape. */
+const EDGES = 2;
+/** How much colour a stroke lays down, the same all along it: only another stroke over it glazes it darker. */
+const TONE = 0.62;
 
 /** Rounds off a stroke's corners, keeping its ends: two passes of Chaikin's cutting over points at least `MIN_STEP` apart. */
-function smooth(points: Point[]): Laid[] {
-  const kept: Point[] = [];
+function smooth(points: Point[]): Point[] {
+  let out: Point[] = [];
   for (const p of points) {
-    const last = kept[kept.length - 1];
-    if (!last || Math.hypot(p.x - last.x, p.y - last.y) >= MIN_STEP) kept.push(p);
+    const last = out[out.length - 1];
+    if (!last || Math.hypot(p.x - last.x, p.y - last.y) >= MIN_STEP) out.push(p);
   }
   const end = points[points.length - 1];
-  if (end && kept[kept.length - 1] !== end) {
-    if (kept.length > 1) kept[kept.length - 1] = end;
-    else kept.push(end);
+  if (end && out[out.length - 1] !== end) {
+    if (out.length > 1) out[out.length - 1] = end;
+    else out.push(end);
   }
-  let v = 0;
-  let out: Laid[] = kept.map((p, i) => {
-    const q = kept[i - 1];
-    if (q) {
-      const now = Math.hypot(p.x - q.x, p.y - q.y) / Math.max(1, p.t - q.t);
-      v = i === 1 ? now : v * 0.8 + now * 0.2;
-    }
-    return { ...p, v };
-  });
   for (let pass = 0; pass < 2 && out.length > 2; pass++) {
-    const next: Laid[] = [out[0]!];
+    const next: Point[] = [out[0]!];
     for (let i = 0; i < out.length - 1; i++) {
       const a = out[i]!;
       const b = out[i + 1]!;
-      const at = (k: number): Laid => ({ x: a.x + (b.x - a.x) * k, y: a.y + (b.y - a.y) * k, t: a.t + (b.t - a.t) * k, v: a.v + (b.v - a.v) * k });
+      const at = (k: number): Point => ({ x: a.x + (b.x - a.x) * k, y: a.y + (b.y - a.y) * k, t: a.t + (b.t - a.t) * k });
       next.push(at(0.25), at(0.75));
     }
     next.push(out[out.length - 1]!);
@@ -209,23 +194,14 @@ function noise(seed: number) {
   };
 }
 
-const smoothstep = (x: number) => {
-  const t = Math.min(1, Math.max(0, x));
-  return t * t * (3 - 2 * t);
-};
-
-/** How many washes a stretch takes, as a smooth number: slow, all of them; fast, the first ALWAYS. */
-function depth(v: number): number {
-  return ALWAYS + smoothstep(1 - (v - 0.08) / 0.82) * (WASHES - ALWAYS);
-}
+/** Where a stroke is shaped before it goes on the page, one canvas for every stroke. */
+let layer: HTMLCanvasElement | undefined;
 
 /**
- * A stroke as watercolour from a broad nib: WASHES thin washes of the ribbon the nib sweeps, each with its edges
- * moved by its own smooth noise, so colour builds up in the middle and the edges come out soft and uneven. Every
- * wash runs the whole stroke; one past the first ALWAYS narrows smoothly to nothing where the pen moved fast, so a
- * slow stretch is deep across its width and a fast one keeps a thin deep core, with no step between them. Each
- * wash is one fill multiplied onto the page,
- * so strokes that cross glaze darker. As it ages it dries paler and spreads a little; `alphaAt` then fades it.
+ * A stroke as ink from a broad nib: the ribbon the nib sweeps, its edges moved by smooth noise so they come out soft
+ * and uneven. The ribbons are laid together on `layer` as one shape, which goes on the page in one even tone,
+ * multiplied onto it, so a stroke is as deep where it crosses itself or the pen moved slowly as anywhere else, and
+ * only strokes that cross each other glaze darker. As it ages it dries paler and spreads a little; `alphaAt` then fades it.
  */
 function paintStroke(ctx: CanvasRenderingContext2D, stroke: Stroke, dark: boolean, age: number, alpha: number) {
   const [color] = swatchStops(stroke.color, dark);
@@ -238,64 +214,88 @@ function paintStroke(ctx: CanvasRenderingContext2D, stroke: Stroke, dark: boolea
   const pts = smooth(stroke.points);
   const first = stroke.points[0]!;
   const seed = (first.x * 31 + first.y * 17 + stroke.width) % 997;
-  ctx.fillStyle = color;
-  ctx.globalAlpha = WASH * (1 - 0.4 * dry) * alpha;
-  ctx.globalCompositeOperation = dark ? 'screen' : 'multiply';
+  const shapes: Path2D[] = [];
 
-  const dot =
-    pts.length === 1 ||
-    (pts.length === 2 && Math.hypot(pts[1]!.x - pts[0]!.x, pts[1]!.y - pts[0]!.y) < MIN_STEP);
-  if (dot) {
+  // A click, or a stroke too short to have a direction, is a dot: never thinner than a few pixels, so it reads.
+  if (pts.length === 1 || (pts.length === 2 && Math.hypot(pts[1]!.x - pts[0]!.x, pts[1]!.y - pts[0]!.y) < MIN_STEP)) {
     const p = pts[0]!;
-    const rxBase = Math.max(half, 3.2);
-    const ryBase = Math.max(half * 0.72, 2.6);
-    ctx.globalAlpha = Math.min(1, WASH * 1.15) * (1 - 0.35 * dry) * alpha;
-    for (let k = 0; k < WASHES; k++) {
+    const rx = Math.max(half, 3.2);
+    const ry = Math.max(half * 0.72, 2.6);
+    for (let k = 0; k < EDGES; k++) {
       const n = noise(seed + k * 13);
-      ctx.beginPath();
-      ctx.ellipse(p.x, p.y, rxBase * (0.92 + 0.22 * n(k)), ryBase * (0.85 + 0.22 * n(k + 3)), NIB_ANGLE, 0, Math.PI * 2);
-      ctx.fill();
+      const dot = new Path2D();
+      dot.ellipse(p.x, p.y, rx * (0.92 + 0.22 * n(k)), ry * (0.85 + 0.22 * n(k + 3)), NIB_ANGLE, 0, Math.PI * 2);
+      shapes.push(dot);
     }
-    ctx.globalCompositeOperation = 'source-over';
-    return;
+  } else {
+    // Each point's half-width across travel is the nib's reach across it, never under `hair`.
+    const side = pts.map((p, i) => {
+      const a = pts[Math.max(0, i - 1)]!;
+      const b = pts[Math.min(pts.length - 1, i + 1)]!;
+      const len = Math.hypot(b.x - a.x, b.y - a.y) || 1;
+      const sx = -(b.y - a.y) / len;
+      const sy = (b.x - a.x) / len;
+      const reach = nx * sx + ny * sy;
+      return { sx, sy, w: Math.sqrt(hair * hair + reach * reach) };
+    });
+    const along: number[] = [0];
+    for (let i = 1; i < pts.length; i++) along.push(along[i - 1]! + Math.hypot(pts[i]!.x - pts[i - 1]!.x, pts[i]!.y - pts[i - 1]!.y));
+    for (let k = 0; k < EDGES; k++) {
+      const n = noise(seed + k * 13);
+      const left: Point[] = [];
+      const right: Point[] = [];
+      for (let m = 0; m < pts.length; m++) {
+        const p = pts[m]!;
+        const s = side[m]!;
+        const l = s.w + (n(along[m]! / 32) - 0.5) * 2 * amp;
+        const r = s.w + (n(along[m]! / 32 + 50) - 0.5) * 2 * amp;
+        left.push({ x: p.x + s.sx * l, y: p.y + s.sy * l, t: 0 });
+        right.push({ x: p.x - s.sx * r, y: p.y - s.sy * r, t: 0 });
+      }
+      const ribbon = new Path2D();
+      ribbon.moveTo(left[0]!.x, left[0]!.y);
+      for (const q of left) ribbon.lineTo(q.x, q.y);
+      for (let m = right.length - 1; m >= 0; m--) ribbon.lineTo(right[m]!.x, right[m]!.y);
+      ribbon.closePath();
+      shapes.push(ribbon);
+    }
   }
 
-  // Each point's half-width across travel is the nib's reach across it, never under `hair`.
-  const side = pts.map((p, i) => {
-    const a = pts[Math.max(0, i - 1)]!;
-    const b = pts[Math.min(pts.length - 1, i + 1)]!;
-    const len = Math.hypot(b.x - a.x, b.y - a.y) || 1;
-    const sx = -(b.y - a.y) / len;
-    const sy = (b.x - a.x) / len;
-    const reach = nx * sx + ny * sy;
-    return { sx, sy, w: Math.sqrt(hair * hair + reach * reach) };
-  });
-  const deep = pts.map((p) => depth(p.v));
-  const along: number[] = [0];
-  for (let i = 1; i < pts.length; i++) along.push(along[i - 1]! + Math.hypot(pts[i]!.x - pts[i - 1]!.x, pts[i]!.y - pts[i - 1]!.y));
-
-  for (let k = 0; k < WASHES; k++) {
-    const n = noise(seed + k * 13);
-    const left: Point[] = [];
-    const right: Point[] = [];
-    for (let m = 0; m < pts.length; m++) {
-      const p = pts[m]!;
-      const s = side[m]!;
-      // Inner washes sit a little narrower, so tone deepens toward the middle rather than in bands.
-      const f = (1 - 0.1 * k) * (k < ALWAYS ? 1 : smoothstep(deep[m]! - k));
-      const l = (s.w + (n(along[m]! / 32) - 0.5) * 2 * amp) * f;
-      const r = (s.w + (n(along[m]! / 32 + 50) - 0.5) * 2 * amp) * f;
-      left.push({ x: p.x + s.sx * l, y: p.y + s.sy * l, t: 0 });
-      right.push({ x: p.x - s.sx * r, y: p.y - s.sy * r, t: 0 });
-    }
-    const path = new Path2D();
-    path.moveTo(left[0]!.x, left[0]!.y);
-    for (const q of left) path.lineTo(q.x, q.y);
-    for (let m = right.length - 1; m >= 0; m--) path.lineTo(right[m]!.x, right[m]!.y);
-    path.closePath();
-    ctx.fill(path, 'nonzero');
+  // The stroke's box on the page, in device pixels: the transform only scales and moves.
+  const t = ctx.getTransform();
+  const reach = half + amp + 2;
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  for (const p of pts) {
+    x0 = Math.min(x0, p.x - reach);
+    y0 = Math.min(y0, p.y - reach);
+    x1 = Math.max(x1, p.x + reach);
+    y1 = Math.max(y1, p.y + reach);
   }
-  ctx.globalCompositeOperation = 'source-over';
+  const { width, height } = ctx.canvas;
+  const bx = Math.max(0, Math.floor(t.a * x0 + t.e));
+  const by = Math.max(0, Math.floor(t.d * y0 + t.f));
+  const bw = Math.min(width, Math.ceil(t.a * x1 + t.e)) - bx;
+  const bh = Math.min(height, Math.ceil(t.d * y1 + t.f)) - by;
+  if (bw <= 0 || bh <= 0) return;
+
+  layer ??= ctx.canvas.ownerDocument.createElement('canvas');
+  if (layer.width < width || layer.height < height) {
+    layer.width = Math.max(layer.width, width);
+    layer.height = Math.max(layer.height, height);
+  }
+  const lay = layer.getContext('2d')!;
+  lay.setTransform(1, 0, 0, 1, 0, 0);
+  lay.clearRect(bx, by, bw, bh);
+  lay.setTransform(t);
+  lay.fillStyle = color;
+  for (const shape of shapes) lay.fill(shape, 'nonzero');
+
+  ctx.save();
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.globalAlpha = TONE * (1 - 0.4 * dry) * alpha;
+  ctx.globalCompositeOperation = dark ? 'screen' : 'multiply';
+  ctx.drawImage(layer, bx, by, bw, bh, bx, by, bw, bh);
+  ctx.restore();
 }
 
 /**
