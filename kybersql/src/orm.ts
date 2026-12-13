@@ -316,12 +316,17 @@ function relationalSignature(query: unknown): { keys: object[]; text: string } |
   return { keys, text };
 }
 
-type Node = { next: WeakMap<object, Node>; leaves: Map<string, object> };
+type Leaves = Map<string, WeakRef<object>>;
+type Node = { next: WeakMap<object, Node>; leaves: Leaves };
 const roots = new WeakMap<object, Node>();
+const forget = new FinalizationRegistry<{ leaves: Leaves; text: string; ref: WeakRef<object> }>(({ leaves, text, ref }) => {
+  if (leaves.get(text) === ref) leaves.delete(text);
+});
 
 /**
  * One object for the same mapping: the same objects in order, and the same text. Each object holds
- * its branch weakly, so a mapping is forgotten once something it depends on is.
+ * its branch weakly, so a mapping is forgotten once something it depends on is, and the object
+ * itself is held weakly too: once no live query holds it, nothing is shared through it.
  */
 function intern(keys: readonly object[], text: string): object {
   let level = roots;
@@ -331,8 +336,12 @@ function intern(keys: readonly object[], text: string): object {
     if (!node) level.set(key, (node = { next: new WeakMap(), leaves: new Map() }));
     level = node.next;
   }
-  let source = node!.leaves.get(text);
-  if (!source) node!.leaves.set(text, (source = {}));
+  let source = node!.leaves.get(text)?.deref();
+  if (!source) {
+    const ref = new WeakRef((source = {}));
+    node!.leaves.set(text, ref);
+    forget.register(source, { leaves: node!.leaves, text, ref });
+  }
   return source;
 }
 
