@@ -31,6 +31,7 @@ import { close, type Identity, identityOf, putBack, settled } from "./identity.t
 import { Lanes } from "./lanes.ts";
 import { LiveManager, type LiveQuery, sameColumns, staleColumns, type Statement, type WatchOptions } from "./live.ts";
 import { sessionSettings } from "./options.ts";
+import { type DrizzlePrepared, type DrizzleSelect, isSelect, type KyselySelect, selection, type Selection } from "./orm.ts";
 import { checkReplica, learnReplica, readOnly, replicaFault, replicaGone, Replicas, reserveReplica } from "./replicas.ts";
 import { type PostgresQuery, type StandardQueryV1, standardQuery, type StandardTypedV1, type StandardWatchV1 } from "./standard.ts";
 import { fromStandard, type ListResult, type Watchable, type WatchNeedsATotalOrder } from "./statement.ts";
@@ -98,7 +99,7 @@ interface Parsed {
     undefined?: unknown;
     column: { from?: (name: string) => string };
     value: { from?: (value: unknown, column: unknown) => unknown };
-    row: { from?: (row: Record<string, unknown>) => unknown };
+    row: { from?: (row: Record<string, unknown> | unknown[]) => unknown };
   };
 }
 
@@ -181,6 +182,12 @@ interface Live<TTypes extends Record<string, unknown>> extends StandardCall {
   ): Promise<LiveQuery<T>>;
   /** A query, live: `sql.watch(sql\`…\`, options)` is `` sql`…`.watch(options) ``. */
   watch<T extends readonly pg.MaybeRow[]>(query: PendingQuery<T>, options?: WatchOptions<T>): Promise<LiveQuery<T>>;
+  /** A PostgreSQL select, with its ORDER BY declared total by the caller. */
+  watch<T extends unknown[]>(query: KyselySelect<T>, options: WatchOptions<T, true> & { ordered: true }): Promise<LiveQuery<T, true>>;
+  watch<T extends unknown[]>(query: DrizzleSelect<T> | DrizzlePrepared<T>, options: WatchOptions<T, true> & {
+    ordered: true;
+    placeholders?: Record<string, unknown>;
+  }): Promise<LiveQuery<T, true>>;
   /** A Standard Query, live: one whose output is a list only where its query orders it totally. */
   watch<Q extends PostgresQuery>(
     query: Watchable<Q>,
@@ -681,6 +688,14 @@ function dispatchWatch(p: Parts, inner: PgSql, watch: WatchFn, identity: Identit
   }
   if (isQuery(q)) return (q.watch as WatchFn).call(q, rest[0] as object | undefined);
   try {
+    if (isSelect(q) && !standardQuery(q)) {
+      const { ordered, placeholders, ...options } = (rest[0] ?? {}) as { ordered?: boolean; placeholders?: Record<string, unknown> };
+      if (ordered !== true) throw new TypeError("A watched list needs a total order: end ORDER BY with a unique key and pass ordered: true");
+      return selection(q, placeholders, p.pg.options).then(async ({ text, params, map }) => {
+        const statement = await liveStatement(p, inner.unsafe(text, params), map);
+        return p.manager.subscribe<unknown>(statement, identity ? { ...options, as: { ...identity } } : options);
+      });
+    }
     return p.manager.subscribe(standardStatement(q, rest[0]), identity ? { ...((rest[1] ?? {}) as object), as: { ...identity } } : ((rest[1] ?? {}) as WatchOptions<unknown>));
   } catch (e) {
     return Promise.reject(e);
@@ -762,7 +777,7 @@ function watcher(p: Parts, identity: Identity | undefined): WatchFn {
  * send for each parameter's type, which it learns by describing the statement first (one round trip
  * when the live query starts); its rows read as the instance reads an awaited query's.
  */
-async function liveStatement(p: Parts, q: Query): Promise<Statement<unknown[]>> {
+async function liveStatement(p: Parts, q: Query, map?: Selection["map"]): Promise<Statement<unknown[]>> {
   if (q.executed) throw new TypeError("This query has run: a live query starts from one that has not, as sql`…`.watch()");
   if (q.parts || q.cursorFn || q.cursorRows || q.forEachFn || q.streaming || q.onlyDescribe)
     throw new TypeError("A live query is a query's rows: a batch, a cursor, forEach, a stream and describe cannot be watched");
@@ -793,7 +808,7 @@ async function liveStatement(p: Parts, q: Query): Promise<Statement<unknown[]>> 
   const text = built.oids.some((o) => o) ? castParameters(built.text, await typeNames(p, built.oids)) : built.text;
   const own = q.ownParsers;
   // Live queries of this instance with the same text and values share a subscription where they read rows alike: by its parsers and transforms, or a query's own parsers.
-  const statement: Statement<unknown[]> = { text, params, decode: (rows, fields) => readRows(rows, fields, options, own), source: (own as object | undefined) ?? options, rowwise: true };
+  const statement: Statement<unknown[]> = { text, params, decode: (rows, fields) => readRows(rows, fields, options, own, map), source: map ?? (own as object | undefined) ?? options, rowwise: true };
   statement.learn = (fields, h) => (fields.some((f) => f.type >= FIRST_NORMAL_OID) ? p.types?.learn(h, fields.map((f) => f.type)) : undefined);
   return statement;
 }
@@ -855,7 +870,7 @@ type OwnParsers = ((column: object) => ((x: string) => unknown) | null | undefin
  * then `transform.value.from`, under the name `transform.column.from` gives, then `transform.row.from`
  * (connection.js's DataRow and Parsed).
  */
-function readRows(rows: (string | null)[][], fields: Field[], options: Parsed, own?: unknown): unknown[] {
+function readRows(rows: (string | null)[][], fields: Field[], options: Parsed, own?: unknown, map?: Selection["map"]): unknown[] {
   const { transform } = options;
   const toName = transform.column.from;
   const bytea = ownsBytea(options) ? options.parsers[17] : eitherFormat(options.parsers[17]);
@@ -872,16 +887,18 @@ function readRows(rows: (string | null)[][], fields: Field[], options: Parsed, o
   const out = new Array<unknown>(rows.length);
   for (let r = 0; r < rows.length; r++) {
     const raw = rows[r]!;
-    const o: Record<string, unknown> = {};
+    const o: Record<string, unknown> | unknown[] = map ? new Array<unknown>(columns.length) : {};
     for (let j = 0; j < columns.length; j++) {
       const c = columns[j]!;
       const text = raw[j];
       let v: unknown = text === null || text === undefined ? null : c.parser ? c.parser(text) : text;
       if (value) v = value(v, c);
-      if (c.name === "__proto__") Object.defineProperty(o, c.name, { value: v, writable: true, enumerable: true, configurable: true });
+      if (Array.isArray(o)) o[j] = v;
+      else if (c.name === "__proto__") Object.defineProperty(o, c.name, { value: v, writable: true, enumerable: true, configurable: true });
       else o[c.name] = v;
     }
-    out[r] = row ? row(o) : o;
+    const parsed = row ? row(o) : o;
+    out[r] = map ? map(parsed) : parsed;
   }
   return out;
 }

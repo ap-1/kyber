@@ -299,6 +299,37 @@ A live query is one `SELECT`, and refuses what no commit can report, with the re
 
 The worker's first slot in a database waits for every transaction running then to end. `onWaiting` hears what it waits for while that lasts, with the blockers it may name; without it, the wait is a process warning.
 
+### Drizzle and Kysely
+
+Pass a PostgreSQL select to `sql.watch` and declare that its order is total:
+
+```ts
+import { drizzle } from "drizzle-orm/postgres-js";
+
+const db = drizzle(sql);
+const list = db.select({ id: todos.id, task: todos.title }).from(todos).orderBy(todos.id);
+await using live = await sql.watch(list, { ordered: true });
+```
+
+For a prepared select, pass `placeholders` alongside `ordered`. Drizzle 0.45.2–0.45.x maps the fields, including nested selections and custom columns. Use the same client for `drizzle(sql)` and the watch. Drizzle changes that client's date parsers, so give Kysely its own:
+
+```ts
+import { Kysely } from "kysely";
+import { PostgresJSDialect } from "kysely-postgres-js";
+
+const ky = new Kysely<{ orm_todos: { id: number; title: string } }>({
+  dialect: new PostgresJSDialect({ postgres: other }),
+});
+const first = ky.selectFrom("orm_todos").select(["id", "title as task"]).orderBy("id").limit(1);
+await using top = await other.watch(first, { ordered: true });
+```
+
+Kysely 0.28.17–0.29.x compiles the query, including query plugins. The watching client reads the rows. Result plugins such as `CamelCasePlugin` don't run. Use SQL aliases for the result keys.
+
+The client receiving `watch` sets the identity: `sql.as(identity).watch(list, { ordered: true })`. Neither ORM proves uniqueness. End the order with a unique key before passing `ordered: true`.
+
+For a browser that receives PostgreSQL text without a Drizzle selection, `drizzleParsers` from `kybersql/drizzle/client` keeps dates as strings (OID 1082) and reads timestamps without a time zone as UTC dates (1114). It imports neither the driver nor Drizzle.
+
 ### Shared subscriptions
 
 The `watch()`es of one client with the same query, parameters and identity share one subscription:

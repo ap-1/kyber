@@ -160,6 +160,7 @@ const longWatch = (name: string, rows: number, perRound: number, open: (c: Ctx, 
   async done(_c, st) {
     await st.live.close();
     await st.reader;
+    await st.sql?.end();
   },
 });
 
@@ -486,6 +487,13 @@ const scenarios: Scenario[] = [
     },
     extra: (st) => ({ handlesAfterEnd: st.handlesAfterEnd ?? 0 }),
   },
+  longWatch("drizzle-watch", 100, 50, async (c, st) => {
+    const { drizzle } = await import("drizzle-orm/postgres-js");
+    const { pgTable, integer, text } = await import("drizzle-orm/pg-core");
+    const t = pgTable(st.t, { id: integer(), n: integer(), title: text() });
+    st.sql = postgres(c.url, { max: 2 });
+    return st.sql.watch(drizzle(st.sql).select().from(t).orderBy(t.id), { ordered: true });
+  }),
   longWatch("compat-watch-list", 100, 50, async (c, st, text) => {
     st.sql = postgres(c.url, { max: 2, transform: postgres.camel, onnotice: () => {} });
     st.seen = 0;

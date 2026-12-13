@@ -3,7 +3,13 @@
 //   FUZZ_PG=postgres://… [FUZZ_SHAPE=table|partitioned|view|function|call|own] env -u NODE_COMPAT nub bench/delta-fuzz.ts <seed> <rounds>
 //
 // FUZZ_PG names a server with kyber preloaded; it makes and drops a database of its own. A seed picks one layout. FUZZ_SHAPE makes the table one partitioned by hash of its key's first column, or has the statements read it through a view, or through a SQL function Postgres inlines, or makes each statement a SQL function whose body it is, watched as a call alone (`select * from c1()`), as a function server sends one, or has each statement call PL/pgSQL functions of the database's own, one reading another table and one that runs SET and says whether it found another identity's, each statement watched under two identities that share its plan. It exits nonzero on a difference.
-import { Postgres } from "../src/index.ts";
+import assert from "node:assert/strict";
+import { sql as d } from "drizzle-orm";
+import { integer, jsonb, pgTable, text } from "drizzle-orm/pg-core";
+import { drizzle } from "drizzle-orm/postgres-js";
+import { Kysely, sql as k } from "kysely";
+import { PostgresJSDialect } from "kysely-postgres-js";
+import postgres, { Postgres } from "../src/index.ts";
 
 const base = process.env.FUZZ_PG;
 if (!base) throw new Error("FUZZ_PG names no server");
@@ -165,6 +171,18 @@ for (let i = 0; i < 40; i++) {
   for (const as of sessions)
     try { lives.push({ text, live: await as.watch(text, []), as }); } catch (e) { console.log("refused", (e as Error).message.slice(0,100), text); }
 }
+// Watch the same writes through both ORMs, with a total order for every generated key layout.
+const url = dbUrl(`kyber_fuzz_${seed}`);
+const sql = postgres(url);
+const other = postgres(url);
+const t = pgTable("t", { owner: integer(), tx: text(), j: jsonb() });
+const dr = drizzle(sql).select({ who: t.owner, nested: { text: t.tx, json: t.j } }).from(t)
+  .orderBy(t.owner, ...kk.keys.map((name) => d.identifier(name))).limit(7);
+const ky = new Kysely<{ t: { owner: number; tx: string | null } }>({ dialect: new PostgresJSDialect({ postgres: other }) });
+const ks = ky.selectFrom("t").select(["owner as who", "tx"]).orderBy("owner")
+  .orderBy(k.join(kk.keys.map((name) => k.ref(name)))).limit(7);
+const dl = await sql.watch(dr, { ordered: true });
+const kl = await other.watch(ks, { ordered: true });
 const hist: string[] = [];
 const write = () => {
   const i = 1 + rnd(nextId > 1000 ? nextId - 1 : 300);
@@ -201,6 +219,9 @@ for (let r = 0; r < rounds; r++) {
     } catch (e) { /* a unique violation or domain's refusal rolls it back */ }
   }
   await Promise.all(lives.map((l) => l.live.sync({ timeout: 30000 }).catch((e: Error) => { if (l.live.status !== "error") console.log("sync:", e.message, l.text); })));
+  await Promise.all([dl.sync(), kl.sync()]);
+  assert.deepEqual(dl.data, await dr, `Drizzle seed ${seed} round ${r}`);
+  assert.deepEqual(kl.data, await ks.execute(), `Kysely seed ${seed} round ${r}`);
   for (const l of lives) {
     if (l.live.status === "error") continue;
     const fresh = await l.as.query(l.text);
@@ -216,6 +237,8 @@ for (let r = 0; r < rounds; r++) {
 const after = await server(db);
 console.log(`seed ${seed} shape ${shape} key "${kk.def}" ident "${ident}" queries ${lives.length} failed ${lives.filter((l) => l.live.status === "error").length} bad ${bad}; deltas ${after.deltas - before.deltas} reruns ${after.reruns - before.reruns} mismatches ${after.delta_mismatches} on path ${after.delta_queries}`);
 for (const l of lives) await l.live.close().catch(() => {});
+await Promise.all([dl.close(), kl.close()]);
+await Promise.all([sql.end(), other.end()]);
 await db.end().catch(() => {});
 {
   const a = new Postgres(base, { max: 1 });
