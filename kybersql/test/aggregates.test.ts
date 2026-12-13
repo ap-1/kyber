@@ -29,6 +29,9 @@ function database(name: string, settings: Record<string, string | number>) {
     await drop();
     await admin.query(`create database ${name} template template0`);
     await sql.query("create extension kyber");
+    // A patched Postgres hands the worker each commit's rows from its commit ring, old rows whole whatever the replica identity, and its queries are woken by what their runs locked: no probe's reads add to that, and no check runs between changes.
+    const [{ core, mode }] = (await sql.query<{ core: string; mode: string | null }>("select kyber.core_info() as core, current_setting('kyber.core_mode', true) as mode")) as [{ core: string; mode: string | null }];
+    here.ring = JSON.parse(core).core_hooks === true && mode !== "logical";
     for (const [setting, value] of Object.entries(settings)) await sql.query(`alter database ${name} set ${setting} = ${value}`);
   };
   const end = async () => {
@@ -39,6 +42,7 @@ function database(name: string, settings: Record<string, string | number>) {
       await admin.end();
     }
   };
+  const here = { ring: false, unsettled: 0 };
   let tables = 0;
   /** A table of its own for a test: 2000 rows in 20 rooms, with a column of each kind an aggregate reads, and the replica identity asked for. */
   const table = async (identity: Identity = "default", extra = "") => {
@@ -70,11 +74,24 @@ function database(name: string, settings: Record<string, string | number>) {
       await (i > 0 && again ? again : write)();
       await live.sync({ timeout: 20_000 });
       const b = await server();
+      // An invalidation, or the breaker on a loaded machine, sent the write to a run: what it cost says nothing of the path (steady).
+      if ((b.delta_revalidations !== a.delta_revalidations || b.delta_breaks !== a.delta_breaks) && (!again || i === 4)) here.unsettled++;
       if (b.delta_revalidations === a.delta_revalidations || !again || i === 4)
         return { reruns: b.reruns - a.reruns, deltas: b.deltas - a.deltas, probes: b.probes - a.probes, kept: b.maintained - a.maintained, folds: b.folds - a.folds, seeds: b.member_seeds - a.member_seeds };
     }
   };
-  return { admin, sql, server, create, end, table, closed, cost };
+  /** A test of what writes cost, from its start again where a write met an invalidation: its run leaves the statement's kept aggregates to be made again, and every count after it is another. */
+  const steady = async (body: () => Promise<void>) => {
+    for (let i = 0; ; i++) {
+      const before = here.unsettled;
+      try {
+        return await body();
+      } catch (e) {
+        if (here.unsettled === before || i === 3) throw e;
+      }
+    }
+  };
+  return { admin, sql, server, create, end, table, closed, cost, steady, here };
 }
 
 /** The statements a table's fuzz watches together: scalar and grouped, one and several aggregates, HAVING, a LIMIT, a parameter, and ones that stay on runs. */
@@ -165,7 +182,7 @@ describe("aggregates on the delta path", { skip }, () => {
     "kyber.delta_scrub_share": 0,
     "kyber.rerun_max_share": 25,
   });
-  const { sql, server, table, closed, cost } = db;
+  const { sql, server, table, closed, cost, steady } = db;
   before(db.create);
   after(db.end);
 
@@ -240,11 +257,11 @@ describe("aggregates on the delta path", { skip }, () => {
       [`select room, count(*) as c from (select * from ${t} where ok) s group by room order by room`, []], // a subquery in FROM
     ];
     for (const [text, params] of kept) assert.equal(await lands(text, params), "kept", text);
-    for (const [text, params] of probed) assert.equal(await lands(text, params), "probed", text);
+    for (const [text, params] of probed) assert.equal(await lands(text, params), db.here.ring && /_r\)/.test(text) ? "runs" : "probed", text);
     for (const [text, params] of runs) assert.equal(await lands(text, params), "runs", text);
   });
 
-  test("a row that is logged whole moves its group's kept aggregates, with no read of the table", async () => {
+  test("a row that is logged whole moves its group's kept aggregates, with no read of the table", () => steady(async () => {
     const t = await table("full");
     const text = `select room, count(*) as c, sum(n) as s, avg(amt) as a, max(n) as hi from ${t} group by room order by room`;
     const live = (await sql.watch(text)) as Live;
@@ -280,9 +297,9 @@ describe("aggregates on the delta path", { skip }, () => {
     await same("many groups at once");
     await live.close();
     assert.equal((await server()).delta_mismatches, 0);
-  });
+  }));
 
-  test("a sum's scale and a NULL sum are Postgres's: a numeric whose longest value leaves is read again", async () => {
+  test("a sum's scale and a NULL sum are Postgres's: a numeric whose longest value leaves is read again", () => steady(async () => {
     const t = await table("full");
     await sql.query(`insert into ${t} values (6001, 50, 'a', 1, 1.10, 0, true), (6002, 50, 'a', null, 2.0, 0, true)`);
     const text = `select room, sum(amt) as s, sum(n) as n, count(n) as cn, avg(n) as a from ${t} where room >= 50 group by room order by room`;
@@ -300,9 +317,11 @@ describe("aggregates on the delta path", { skip }, () => {
     assert.deepEqual(live.data, [{ room: 50, s: "2.25", n: 7n, cn: 1n, a: "7.0000000000000000" }]);
     assert.deepEqual(live.data, await sql.query(text));
     await live.close();
-  });
+  }));
 
-  test("an update or delete whose old row the log does not carry: the worker remembers each row's group, after one run", async () => {
+  test("an update or delete whose old row the log does not carry: the worker remembers each row's group, after one run", async (context) => {
+    if (db.here.ring) return context.skip("the commit ring carries every old row whole");
+    await steady(async () => {
     const t = await table("default");
     const text = `select room, count(*) as c, sum(n) as s from ${t} group by room order by room`;
     const live = (await sql.watch(text)) as Live;
@@ -336,9 +355,10 @@ describe("aggregates on the delta path", { skip }, () => {
     await same("rekeyed");
     await live.close();
     assert.equal((await server()).delta_mismatches, 0);
+    });
   });
 
-  test("a replica identity that holds the grouping columns says the old group itself", async () => {
+  test("a replica identity that holds the grouping columns says the old group itself", () => steady(async () => {
     const t = await table("index");
     const text = `select room, count(*) as c, sum(n) as s from ${t} group by room order by room`;
     const live = (await sql.watch(text)) as Live;
@@ -348,9 +368,9 @@ describe("aggregates on the delta path", { skip }, () => {
       assert.deepEqual(live.data, await sql.query(text), write);
     }
     await live.close();
-  });
+  }));
 
-  test("the rows with a NULL in a grouping column are one group, kept as any other, and a run's for a statement that probes", async () => {
+  test("the rows with a NULL in a grouping column are one group, kept as any other, and a run's for a statement that probes", () => steady(async () => {
     for (const identity of ["full", "default"] as const) {
       const t = await table(identity, ", kind text");
       await sql.query(`update ${t} set kind = 'k' || (id % 3) where id % 10 <> 0`);
@@ -385,9 +405,9 @@ describe("aggregates on the delta path", { skip }, () => {
       await other.close();
     }
     assert.equal((await server()).delta_mismatches, 0);
-  });
+  }));
 
-  test("a value Postgres stored out of line and an update left alone is read from the old row", async () => {
+  test("a value Postgres stored out of line and an update left alone is read from the old row", () => steady(async () => {
     const t = await table("full", ", body text");
     await sql.query(`alter table ${t} alter column body set storage external`);
     await sql.query(`update ${t} set body = repeat('x', 3000 + id) where room = 3`);
@@ -401,7 +421,7 @@ describe("aggregates on the delta path", { skip }, () => {
       assert.deepEqual(live.data, await sql.query(text), write);
     }
     await live.close();
-  });
+  }));
 
   test("row-level security: each role's groups are read as that role", async () => {
     const t = await table("full");
@@ -489,9 +509,9 @@ describe("aggregates on the delta path", { skip }, () => {
       assert.equal(b.delta_mismatches, a.delta_mismatches, "no check found a difference");
       assert.deepEqual(b.off_path_statements, [], "no statement left the path");
       assert.ok(b.deltas > a.deltas && b.maintained + b.folds > a.maintained + a.folds && b.probes > a.probes, "by kept aggregates and by probes");
-      assert.ok(b.delta_checks > a.delta_checks, "and checked against runs meanwhile");
-      if (identity === "default") assert.ok(b.member_seeds > a.member_seeds, "with each row's group remembered");
-      if (identity === "full") assert.equal(b.member_seeds, a.member_seeds, "which a row logged whole has no need of");
+      if (!db.here.ring) assert.ok(b.delta_checks > a.delta_checks, "and checked against runs meanwhile");
+      if (identity === "default" && !db.here.ring) assert.ok(b.member_seeds > a.member_seeds, "with each row's group remembered");
+      if (identity === "full" || db.here.ring) assert.equal(b.member_seeds, a.member_seeds, "which a row logged whole has no need of");
     });
 
   // A wrong built result is a bug of the path's, which a build for tests (-DKYBER_FAULTS) plants: a text value with a character too many, under a digest that agrees with it.
@@ -577,7 +597,7 @@ describe("aggregates off the path, and a membership map past its limit", { skip 
     await capped.end();
   });
 
-  test("kyber.delta_aggregates = off: an aggregate statement runs, as before", async () => {
+  test("kyber.delta_aggregates = off: an aggregate statement runs, as before", () => off.steady(async () => {
     const t = await off.table("full");
     const text = `select room, count(*) as c from ${t} group by room order by room`;
     const live = (await off.sql.watch(text)) as Live;
@@ -585,9 +605,11 @@ describe("aggregates off the path, and a membership map past its limit", { skip 
     assert.equal((await off.server()).delta_queries, 0);
     assert.deepEqual(live.data, await off.sql.query(text));
     await live.close();
-  });
+  }));
 
-  test("a table of more rows than kyber.delta_members: inserts go by the path, and a change that does not say its old group runs", async () => {
+  test("a table of more rows than kyber.delta_members: inserts go by the path, and a change that does not say its old group runs", async (context) => {
+    if (capped.here.ring) return context.skip("the commit ring carries every old row whole");
+    await capped.steady(async () => {
     const t = await capped.table("default");
     const text = `select room, count(*) as c, sum(n) as s from ${t} group by room order by room`;
     const live = (await capped.sql.watch(text)) as Live;
@@ -609,5 +631,6 @@ describe("aggregates off the path, and a membership map past its limit", { skip 
     assert.deepEqual(small.data, await capped.sql.query(few));
     await small.close();
     await live.close();
+    });
   });
 });

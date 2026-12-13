@@ -4098,7 +4098,7 @@ core_ring_try_delta(LiveQuery *q, const KyberRingTxnHeader *hdr, const char *cha
 			if ((oldp != NULL && HeapTupleHeaderGetNatts(oldp->t_data) > desc->natts) ||
 				(newp != NULL && HeapTupleHeaderGetNatts(newp->t_data) > desc->natts))
 				return false;
-			kc = kyber_change_make(desc, newp, oldp, ch.op == KYBER_OP_INSERT, false, hdr->xid, ev_lsn);
+			kc = kyber_change_make(desc, newp, oldp, ch.op == KYBER_OP_INSERT, true, hdr->xid, ev_lsn);
 			ok = is_driving ? kyber_delta_note(q->id, kc, desc) : kyber_delta_note_sec(q->id, sec_idx, kc, desc);
 			kyber_change_release(kc);
 			if (!ok)
@@ -8700,9 +8700,6 @@ delta_register(LiveQuery *q, LiveResult *result)
 {
 	bool		on = result->keys != NULL;
 
-	/* The commit ring is matched by a row's key, which a group's is not. */
-	if (on && using_core_ring && kyber_delta_grouped(q->kept->delta))
-		on = false;
 	if (on && !using_core_ring)
 	{
 		const AttrNumber *keyatts;
