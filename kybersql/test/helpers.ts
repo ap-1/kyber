@@ -298,3 +298,145 @@ export async function raceWorkerStart(admin: Postgres, dbUrl: string, db: string
   if ((await started()) !== before) throw new Error(`the server restarted while workers raced to start${race.lines.length ? `:\n${race.lines.join("\n")}` : ""}`);
   return race;
 }
+
+const SSL_REQUEST = 80877103;
+const GSS_REQUEST = 80877104;
+const CANCEL_REQUEST = 80877102;
+
+function startup(code: number, params: Record<string, string>): Buffer {
+  const body = Buffer.concat([...Object.entries(params).flatMap(([k, v]) => [Buffer.from(`${k}\0${v}\0`)]), Buffer.from([0])]);
+  const head = Buffer.alloc(8);
+  head.writeInt32BE(body.length + 8, 0);
+  head.writeInt32BE(code, 4);
+  return Buffer.concat([head, body]);
+}
+
+function parameterStatus(name: string, value: string): Buffer {
+  const body = Buffer.from(`${name}\0${value}\0`);
+  const head = Buffer.alloc(5);
+  head.write("S", 0, "latin1");
+  head.writeInt32BE(body.length + 4, 1);
+  return Buffer.concat([head, body]);
+}
+
+export interface Proxy {
+  url: string;
+  /** Each connection's startup settings, as the client sent them. */
+  seen: Record<string, string>[];
+  close(): Promise<void>;
+}
+
+/**
+ * A server in front of Postgres that routes live queries itself, as a host can: it announces kyber.live = routed in each
+ * connection's startup reply (unless `announce` is false), takes kyber.live out of the startup settings it forwards, and
+ * sends a connection that asks with kyber.live = on to `standby`, when given, and every other one to `target`. It records
+ * the startup settings each connection asked with. `oneFlight` holds a live connection's first two statements until both
+ * are in, for the startup budget test.
+ */
+export async function proxy(target: string, announce: boolean, oneFlight = false, standby?: string): Promise<Proxy> {
+  const to = new URL(target);
+  const toStandby = standby ? new URL(standby) : undefined;
+  const seen: Record<string, string>[] = [];
+  const sockets = new Set<net.Socket>();
+  const server = net.createServer((client) => {
+    // Which server it goes to is known once its startup packet is read.
+    let upstream!: net.Socket;
+    const connect = (where: URL) => {
+      upstream = net.connect(Number(where.port || 5432), where.hostname);
+      for (const s of [client, upstream]) {
+        sockets.add(s);
+        s.on("error", () => {});
+        s.on("close", () => {
+          sockets.delete(s);
+          client.destroy();
+          upstream.destroy();
+        });
+      }
+      serve();
+    };
+    // The client's side: an SSL or GSS request refused, so the startup comes in the clear, then the startup packet, rewritten without kyber.live, then everything as it is.
+    let pending = Buffer.alloc(0);
+    let started = false;
+    // For the startup budget test, forward neither statement until both Syncs are in.
+    // Count protocol messages, not TCP packets: a single flight can span several writes.
+    let hold = false;
+    let offset = 0;
+    let syncs = 0;
+    client.on("data", (d) => {
+      if (hold) {
+        pending = Buffer.concat([pending, Buffer.from(d)]);
+        while (pending.length >= offset + 5) {
+          const end = offset + 1 + pending.readInt32BE(offset + 1);
+          if (pending.length < end) return;
+          if (pending[offset] === 0x53 && ++syncs === 2) {
+            hold = false;
+            upstream.write(pending);
+            pending = Buffer.alloc(0);
+            return;
+          }
+          offset = end;
+        }
+        return;
+      }
+      if (started) return void upstream.write(d);
+      pending = Buffer.concat([pending, Buffer.from(d)]);
+      while (!started && pending.length >= 8 && pending.length >= pending.readInt32BE(0)) {
+        const length = pending.readInt32BE(0);
+        const code = pending.readInt32BE(4);
+        const packet = pending.subarray(0, length);
+        pending = pending.subarray(length);
+        if (code === SSL_REQUEST || code === GSS_REQUEST) {
+          client.write("N");
+          continue;
+        }
+        started = true;
+        if (code === CANCEL_REQUEST) {
+          connect(to);
+          upstream.write(packet);
+        } else {
+          const words = packet.subarray(8).toString().split("\0");
+          const params: Record<string, string> = {};
+          for (let i = 0; i + 1 < words.length && words[i] !== ""; i += 2) params[words[i]!] = words[i + 1]!;
+          seen.push({ ...params });
+          hold = oneFlight && params["kyber.live"] === "on" && params.application_name === "kybersql live";
+          connect(toStandby && params["kyber.live"] === "on" ? toStandby : to);
+          delete params["kyber.live"];
+          upstream.write(startup(code, params));
+        }
+        if (pending.length) upstream.write(pending);
+      }
+    });
+    // The server's side: each message passed on as it arrives, the authentication exchange's included, with the announcement put in before the first ReadyForQuery.
+    let reply = Buffer.alloc(0);
+    let announced = !announce;
+    const serve = () => upstream.on("data", (d) => {
+      if (announced) return void client.write(d);
+      reply = Buffer.concat([reply, Buffer.from(d)]);
+      while (!announced && reply.length >= 5 && reply.length >= reply.readInt32BE(1) + 1) {
+        const length = reply.readInt32BE(1) + 1;
+        if (reply[0] === 0x5a) {
+          client.write(parameterStatus("kyber.live", "routed"));
+          announced = true;
+          client.write(reply);
+          reply = Buffer.alloc(0);
+          return;
+        }
+        client.write(reply.subarray(0, length));
+        reply = reply.subarray(length);
+      }
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const via = new URL(target);
+  via.hostname = "127.0.0.1";
+  via.port = String((server.address() as net.AddressInfo).port);
+  return {
+    url: via.toString(),
+    seen,
+    close: () =>
+      new Promise<void>((resolve) => {
+        for (const s of sockets) s.destroy();
+        server.close(() => resolve());
+      }),
+  };
+}

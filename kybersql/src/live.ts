@@ -791,9 +791,9 @@ export class LiveManager {
    * refuses one, and the statements it refused go there from then on.
    */
   #main: { manager: LiveManager; link: Link } | undefined;
-  readonly #onMain = new Set<string>();
-  /** Whether `elsewhere` is a standby, whose worker's slot waits on the primary. */
-  readonly #standby: boolean;
+  readonly #mainStatements = new Set<string>();
+  /** Whether this manager's live queries run on main, through `elsewhere`, as the one a routed manager makes does: there, no slot waits on a primary. */
+  readonly #onMain: boolean;
   #subs = new Map<number, Subscription<any>>();
   #nextId = 1;
   /** The subscriptions live queries share, by what they are shared by. */
@@ -810,10 +810,10 @@ export class LiveManager {
   #ended = false;
   #idle: NodeJS.Timeout | undefined;
 
-  constructor(link: Link, elsewhere?: Link, standby = elsewhere !== undefined) {
+  constructor(link: Link, elsewhere?: Link, onMain = false) {
     this.#link = link;
     this.#elsewhere = elsewhere;
-    this.#standby = standby;
+    this.#onMain = onMain;
   }
 
   /** One statement on the shared pool. */
@@ -825,7 +825,7 @@ export class LiveManager {
   /** A live query of `statement`, once its first result is in. */
   subscribe<T>(statement: Statement<T>, options: WatchOptions<T> & Subscribed<T>): Promise<LiveQuery<T>> {
     if (this.#ended) return Promise.reject(new LiveError("The client ended"));
-    const main = this.#main && this.#onMain.has(statement.text) ? this.#main.manager : this;
+    const main = this.#main && this.#mainStatements.has(statement.text) ? this.#main.manager : this;
     return new LiveHandle(main, statement, options).ready;
   }
 
@@ -1034,7 +1034,7 @@ export class LiveManager {
           (sub, e) => this.#fail(sub, e),
           (sub, run, txids, resynced) => this.#receive(sub, run, txids, resynced),
           () => this.#wake(),
-          this.#standby ? () => this.#query("select kyber.log_standby_snapshot()") : undefined,
+          this.#elsewhere && !this.#onMain ? () => this.#query("select kyber.log_standby_snapshot()") : undefined,
         );
         if (this.#ended || (!warming && !this.#subs.size)) await server.stop();
         // A client that never watches should not keep a standby session for its lifetime.
@@ -1127,10 +1127,10 @@ export class LiveManager {
   /** Moves a routed live query its standby refused for reading an unlogged table to main, if nothing of it was delivered yet. */
   #toMain(sub: Subscription<any>, e: unknown): boolean {
     if (!this.#routed || !this.#link.with || this.#ended || sub.closed || sub.runs > 0 || !unloggedInRecovery(e)) return false;
-    this.#onMain.add(sub.statement.text);
+    this.#mainStatements.add(sub.statement.text);
     if (!this.#main) {
       const link = this.#link.with({ "kyber.live": "main" });
-      this.#main = { manager: new LiveManager(this.#link, link, false), link };
+      this.#main = { manager: new LiveManager(this.#link, link, true), link };
     }
     const handles = [...sub.handles()];
     sub.closed = true;
