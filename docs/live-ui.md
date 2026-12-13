@@ -8,7 +8,7 @@ const rows = useDepartures(initial);
 return <ul>{rows.map(row => <Train key={row.id} row={row} />)}</ul>;
 ```
 
-The [departures board](../examples/live-ui) runs on today's driver. The proposed driver split below changes the server code only.
+The [departures board](../examples/live-ui) runs on today's driver. The proposed single handle changes the server code only.
 
 ## Run the example
 
@@ -59,7 +59,70 @@ The [driver](../kybersql/src/live.ts) needs the rows to reconstruct edits, check
 
 An ordinary event iterator loses delivery boundaries. The `onValue` callback skips the first result and a resync with no changes. A batch preserves both the edits and the resync flag.
 
-## Proposed driver split
+## Recommendation: one watch, three ways to read it
+
+Define the query once. Read the current rows, subscribe to updates and stream the edits from the same handle:
+
+```js
+// Proposed .data semantics and .subscribe(), not in kybersql today
+await using live = await sql`select id, city from departures order by position, id`
+  .watch({ key: row => row.id });
+
+const first = live.data;
+const stop = live.subscribe(() => render(live.data));
+for await (const event of live) record(event);
+```
+
+Reading the property doesn't register a listener. It returns a point-in-time snapshot. The getter doesn't need to predict future reads.
+
+| Use | Cost beyond the driver's working rows |
+| --- | --- |
+| Iterate events only | No extra list snapshot per ordinary delivery |
+| Subscribe without reading | One callback per listener per delivery |
+| Read the latest list | One shallow copy on the first read after changes, shared across readers |
+| Retain historical lists | One list per captured delivery, even if the reader falls behind |
+
+For a patching server, use the notification's delivery metadata. Only read the list for a reset or a new browser:
+
+```js
+// Proposed synchronous callback, after the entire delivery
+const stop = live.subscribe(({ events, resynced }) => {
+  if (resynced) broadcastSnapshot(live.data);
+  else broadcastEdits(events);
+});
+// In the connection handler, synchronously register the tab and seed it.
+function connect(tab) {
+  tabs.add(tab);
+  tab.send(live.data);
+}
+```
+
+An async iterator may be behind. A lazy getter over current rows cannot recover the result that accompanied an older edit. Make historical snapshots explicit:
+
+```js
+// Proposed: default batches carry events, txids and resynced only.
+for await (const batch of live.batches({ value: true })) {
+  await save(batch.value); // exact rows for this delivery, captured before queuing
+}
+```
+
+### Notification contract
+
+Keep the event iterator, frozen seed, status, sync, transaction waits and disposal. Replace the in-place public array and `onValue` with a cached read-only snapshot and subscriptions.
+
+1. Apply all edits privately. Invalidate the snapshot before running listeners. Expose the delivered state, not a later result held during startup. Reuse unchanged row objects between snapshots.
+2. Notify once synchronously per delivery, including resyncs without edits. Pass the events, txids and resync flag. Keep notification independent of snapshot creation. Return a function that removes only that listener.
+3. Read before awaiting inside a callback if the exact value matters. On close, release listeners. Report failures through the handle's error path. Treat status changes separately from row changes.
+
+The server callback and the browser subscription are different. A Postgres delivery triggers the server callback. The browser's EventSource receives the frame, applies it and calls React's listeners, Solid's setter or Qwik's signal setter. Without that last step a property read cannot update a component.
+
+### Sharing and costs
+
+Two equivalent watches can [share a worker subscription](../kybersql/src/live.ts) on one client. The statement, parameters, decoding source and identity must match, with sharing enabled. Each handle still maintains its own rows and readers. One handle avoids that duplication.
+
+In a local experiment with the built driver instrumented in memory, two ordinary updates produced two callbacks and zero lazy list copies until the first read. Repeated reads then shared one copy. This counted public list snapshots, not internal work or deep copies. The experiment did not change the driver.
+
+## Alternative: separate value and log handles
 
 Use a value for rendering and a change log for consumers like [draw](../examples/draw/server.ts):
 
@@ -94,7 +157,7 @@ Both handles resolve after the first result. Both keep status, counters, abort, 
 
 The [example adapter](../examples/live-ui/proposal.js) models publication over current batches. It neither implements driver copy-on-write nor removes any API. Its caller owns the watch. A real implementation must isolate published rows from mutable aliases, including event payloads and custom decoders. A frozen array alone cannot protect a mutable Date or buffer.
 
-The alternative is to keep today's handle and adapt batches in user code. It works and avoids a breaking change. The split gives value-only callers a direct read and a subscription without requiring them to understand batch iteration.
+Keeping today's handle and adapting batches in user code also works. It avoids a breaking change, but a reader retaining `data` sees it mutate. The split gives value-only callers a direct read but makes combining values and iterators harder.
 
 ### Migration checks
 
