@@ -13,11 +13,11 @@ export function apply(current, frame) {
   return { version: frame.version, rows };
 }
 
-export function follow(initial, publish) {
+export function follow({ url, initial }, publish) {
   let current = initial;
   let source;
   function connect() {
-    const stream = source = new EventSource('/departures');
+    const stream = source = new EventSource(url);
     stream.onmessage = event => {
       try {
         current = apply(current, JSON.parse(event.data));

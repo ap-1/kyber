@@ -4,7 +4,7 @@ Render the first result on the server. Send the browser one update per delivery,
 
 ```jsx
 // React, in the example
-const rows = useDepartures(initial);
+const rows = useLiveQuery({ url: '/departures', initial });
 return <ul>{rows.map(row => <Train key={row.id} row={row} />)}</ul>;
 ```
 
@@ -198,7 +198,7 @@ Use a cached snapshot with [useSyncExternalStore](https://react.dev/reference/re
 
 ```jsx
 // examples/live-ui/src/react.jsx
-const [s] = useState(() => store(initial));
+const [s] = useState(() => store(source));
 return useSyncExternalStore(s.subscribe, s.getSnapshot, s.getServerSnapshot);
 ```
 
@@ -212,7 +212,7 @@ Use a signal for one value. For a list, [reconcile by ID](https://docs.solidjs.c
 
 ```jsx
 // examples/live-ui/src/solid.jsx, Solid 1
-const rows = createDepartures(props.initial);
+const rows = createLiveQuery({ url: '/departures', initial: props.initial });
 return <ul><For each={rows}>{row => <li data-id={row.id}>{row.city}</li>}</For></ul>;
 ```
 
@@ -224,13 +224,38 @@ Resume from serialized rows and replace the [signal](https://qwik.dev/docs/core/
 
 ```jsx
 // examples/live-ui/src/qwik.jsx
-const rows = useDepartures(initial);
+const rows = useLiveQuery({ url: '/departures', initial });
 return <ul>{rows.value.map(row => <li key={row.id} data-id={row.id}>{row.city}</li>)}</ul>;
 ```
 
 Create EventSource inside a [document-ready browser task](https://qwik.dev/docs/core/tasks/) and register cleanup there. Only the seed crosses the serialization boundary. This starts eagerly, even offscreen. The keyed list can reuse DOM nodes, but the array read still causes list work.
 
 In Qwik City, seed with a route loader. A [server$ async generator](https://qwik.dev/docs/server$/) can replace SSE if the host supports cancellation. It needs its own retry and reset policy.
+
+### Packaging
+
+The example helpers are local and assume one fixed URL per mount. For a reusable API, expose browser-only entry points backed by the same transport. Each adapter would import only its own [optional peer](https://docs.npmjs.com/cli/v11/configuring-npm/package-json/). Neither the Postgres client nor the other frameworks belong in the browser bundle.
+
+```js
+// Proposed imports, not published. Pick one per app.
+import { useLiveQuery } from 'kybersql/react';
+import { createLiveQuery } from 'kybersql/solid';
+import { useLiveQuery as useQwikQuery } from 'kybersql/qwik';
+```
+
+The URL identifies the stream. The initial version and rows seed the first render. A reusable adapter must unsubscribe on disposal, switch streams when the URL or identity changes, and discard late messages from the previous stream. Keep the wire format and error handling in one browser module. Validate Qwik optimization and Solid export conditions in consuming apps before shipping.
+
+## Result bounds
+
+Allow a live value without a proof of bounded cardinality. Require explicit windows in examples of growing feeds:
+
+```sql
+select id, city from departures order by position, id limit 50
+```
+
+The [Standard Query metadata](../kybersql/src/standard.ts) gives no numeric bound for lists. Ordinary tagged SQL has no such declaration. Rejecting unknown bounds would reject bounded queries too. Even event-only watches retain the current rows.
+
+The [server limits](production.md) are backstops, not a pagination policy. On Postgres 18, adding row 10,001 ended a running watch at the default limit. A separate query with LIMIT 1 failed the 8 MiB result limit on a single large value. Neither limit bounds retained application history.
 
 ## What the tests cover
 

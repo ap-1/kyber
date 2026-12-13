@@ -3,15 +3,17 @@ import { createStore, reconcile } from 'solid-js/store';
 import { hydrate, renderToString, generateHydrationScript } from 'solid-js/web';
 import { follow } from './feed.js';
 
-function createDepartures(initial) {
+function createLiveQuery(source) {
   // reconcile mutates store objects. Keep them separate from the wire snapshot.
-  const [rows, setRows] = createStore(structuredClone(initial.rows));
-  onMount(() => onCleanup(follow(initial, next => setRows(reconcile(structuredClone(next), { key: 'id' })))));
+  const [rows, setRows] = createStore(structuredClone(source.initial.rows));
+  onMount(() => {
+    onCleanup(follow(source, next => setRows(reconcile(structuredClone(next), { key: 'id' }))));
+  });
   return rows;
 }
 
 function Board(props) {
-  const rows = createDepartures(props.initial);
+  const rows = createLiveQuery({ url: '/departures', initial: props.initial });
   return <ul><For each={rows}>{row => <li data-id={row.id}>{row.city}</li>}</For></ul>;
 }
 

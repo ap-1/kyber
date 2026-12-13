@@ -1,7 +1,7 @@
 import React, { memo, useState, useSyncExternalStore } from 'react';
 import { follow } from './feed.js';
 
-function store(initial) {
+function store({ url, initial }) {
   let rows = initial.rows;
   const listeners = new Set();
   let stop;
@@ -10,7 +10,7 @@ function store(initial) {
     getServerSnapshot: () => initial.rows,
     subscribe(notify) {
       listeners.add(notify);
-      if (listeners.size === 1) stop = follow(initial, next => {
+      if (listeners.size === 1) stop = follow({ url, initial }, next => {
         rows = next;
         for (const fn of listeners) fn();
       });
@@ -22,15 +22,15 @@ function store(initial) {
   };
 }
 
-function useDepartures(initial) {
-  const [s] = useState(() => store(initial));
+function useLiveQuery(source) {
+  const [s] = useState(() => store(source));
   return useSyncExternalStore(s.subscribe, s.getSnapshot, s.getServerSnapshot);
 }
 
 const Train = memo(({ row }) => <li data-id={row.id}>{row.city}</li>);
 
 function Board({ initial }) {
-  const rows = useDepartures(initial);
+  const rows = useLiveQuery({ url: '/departures', initial });
   return <ul>{rows.map(row => <Train key={row.id} row={row} />)}</ul>;
 }
 
