@@ -544,7 +544,51 @@ charge_keys(State *st, Dictionary *d)
 	d->bytes = now;
 }
 
-/* A read set indexed by key: a number on its relation, and each of its keys in the relation's dictionary. */
+/*
+ * A one-column key as an end point of a span over its column: the key's bytes are its column's send
+ * form, as a span's bounds are. False for a key of more columns, or of the wrong length for its type.
+ */
+static bool
+key_point(const PackedKey *k, Oid type, unsigned char *buf, EndPoint *p)
+{
+	int			len;
+
+	if (k->nparts != 1 || k->len < 1)
+		return false;
+	len = k->bytes[0];
+	if (1 + len != k->len || (binary_size(type) && len != binary_size(type)))
+		return false;
+	memcpy(buf, k->bytes + 1, len);
+	bias_sign(type, buf);
+	p->bytes = buf;
+	p->len = len;
+	p->side = 0;
+	return true;
+}
+
+/*
+ * A key one of the read set's own spans over its key column holds. A change that names it, its old
+ * row's key among them, is looked up in those spans (stab_key), so the index by key need not hold it
+ * for this read set: a cursor's page holds every key it read this way.
+ */
+static bool
+key_covered(Watcher *w, const PackedKey *k)
+{
+	DRel	   *rel = w->rel;
+	unsigned char buf[PACKED_MAX];
+	EndPoint	p;
+	Span	   *s;
+
+	if (rel->nkeyatts != 1 || !key_point(k, rel->keytypes[0], buf, &p))
+		return false;
+	for (s = w->spans; s; s = s->next)
+		if (s->att == rel->keyatts[0] && s->type == rel->keytypes[0] &&
+			end_cmp(s->lo, p) <= 0 && end_cmp(p, s->hi) <= 0)
+			return true;
+	return false;
+}
+
+/* A read set indexed by key: a number on its relation, and each of its keys its spans do not hold in the relation's dictionary. */
 static void
 index_keys(State *st, Watcher *w)
 {
@@ -564,7 +608,8 @@ index_keys(State *st, Watcher *w)
 	for (i = 0; i < ks->n; i++)
 	{
 		keyset_get(ks, i, &k);
-		dict_post(br->dict, w->widx, &k);
+		if (!key_covered(w, &k))
+			dict_post(br->dict, w->widx, &k);
 	}
 	charge_keys(st, br->dict);
 }
@@ -2678,8 +2723,8 @@ learn_key(State *st, Watcher *w, ChangeView *v)
 	/* No run's read set is these keys with one of them gone, unless the row is: the next run's is parsed, whatever its text. */
 	if (w->sub->grouped)
 		w->sub->has_text = false;
-	/* The index by key holds it too, which can move the dictionary's slots: a caller walking them reads them again. */
-	if (w->widx != 0 && w->br->dict != NULL)
+	/* The index by key holds it too, unless a span does, which can move the dictionary's slots: a caller walking them reads them again. */
+	if (w->widx != 0 && w->br->dict != NULL && !key_covered(w, &st->learned_key))
 	{
 		dict_post(w->br->dict, w->widx, &st->learned_key);
 		charge_keys(st, w->br->dict);
@@ -2807,6 +2852,25 @@ stab(State *st, Branch *b, EndPoint point, ChangeView *v)
 		stab(st, b->child[1], point, v);
 }
 
+/* The read sets whose spans over the key column hold the change's key, its old row's: those key_covered left out of the index by key. */
+static void
+stab_key(State *st, ByRel *br, ChangeView *v)
+{
+	unsigned char buf[PACKED_MAX];
+	EndPoint	p;
+	ListCell   *lc;
+
+	if (br->nkeyatts != 1 || br->spans == NIL || !key_point(&st->change_key, br->keytypes[0], buf, &p))
+		return;
+	foreach(lc, br->spans)
+	{
+		SpanGroup  *g = lfirst(lc);
+
+		if (g->att == br->keyatts[0] && g->type == br->keytypes[0])
+			stab(st, g->root, p, v);
+	}
+}
+
 /* Checks the read sets the index by value holds for a change's new row, or its old one: false when a group cannot place the row. */
 static bool
 check_by_value(State *st, ByRel *br, ChangeView *v, bool old_row)
@@ -2916,6 +2980,7 @@ match_change(State *st, Relation relation, HeapTuple newt, HeapTuple oldt, bool 
 
 				if (id)
 					dict_check_owners(st, br->dict, id, &view);
+				stab_key(st, br, &view);
 			}
 		}
 		if (every)
