@@ -10737,6 +10737,7 @@ static bool
 run_batch(void)
 {
 	List	   *dirty = NIL;
+	List	   *waited = NIL;
 	List	   *unknown = NIL;
 	List	   *expensive = NIL;
 	static bool expensive_led = false;
@@ -10772,16 +10773,20 @@ run_batch(void)
 		}
 		if (q->last_ms >= EXPENSIVE_RERUN_MS)
 			expensive = lappend(expensive, q);
+		else if (q->last_ms == 0 && TimestampDifferenceExceeds(q->dirty_since, now, KYBER_BATCH_MAX_MS))
+			waited = lappend(waited, q);
 		else if (q->last_ms == 0)
 			unknown = lappend(unknown, q);
 		else
 			dirty = lappend(dirty, q);
 	}
-	dirty = list_concat(dirty, unknown);
+	waited = list_concat(waited, dirty);
+	list_free(dirty);
+	dirty = list_concat(waited, unknown);
 	list_free(unknown);
 
 	/*
-	 * The cheap queries first, then those that have not run yet, of no known cost, then the expensive: so a cheap query waits for at most the rerun running when its commit came, however many others are dirty. Each batch ends after an expensive one (the 50 ms), and cheap queries alone could fill every batch, so every other batch the oldest expensive query leads, once it has waited.
+	 * The cheap queries first, then those that have not run yet, of no known cost, then the expensive: so a cheap query waits for at most the rerun running when its commit came, however many others are dirty. A batch ends before a query of no known cost once a cheap one has run, and while commits go on a cheap one is dirty in every batch, so one that has waited a batch's time (a new subscription's first run) leads, which it does once. Each batch ends after an expensive one (the 50 ms), and cheap queries alone could fill every batch, so every other batch the oldest expensive query leads, once it has waited.
 	 */
 	if (expensive != NIL)
 	{

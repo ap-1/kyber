@@ -691,6 +691,38 @@ describe("a rerun's limits", { skip: server }, () => {
     await limits({ "kyber.rerun_max_share": "10" });
   });
 
+  test("a new query's first result does not wait for commits to other queries' tables to stop", { timeout: 60_000 }, async () => {
+    await limits({ "kyber.rerun_max_share": "100" });
+    // Eight cheap queries of 4 ms that every commit to b makes dirty: a batch of them takes longer than commits are apart, so while the commits go on they are dirty in every batch, and the new query, of no known cost, comes after them.
+    const busy: Awaited<ReturnType<typeof sql.watch>>[] = [];
+    for (let i = 0; i < 8; i++) busy.push(await sql.watch(`select busy(0.004), count(*) + ${i} as n, sum(v) as s from b`, []));
+    // Six writers, so that no batch's time passes without a commit: two left gaps a batch with none dirty could fall in.
+    const writers = new Postgres(db, { max: 6 });
+    let stop = false;
+    const writing = Promise.all(
+      Array.from({ length: 6 }, async (_, w) => {
+        while (!stop) await writers.query("update b set v = v + 1 where id = $1", [1 + w]);
+      }),
+    );
+    try {
+      await sleep(1000);
+      const started = Date.now();
+      // A statement no query has run yet: one that ran before has a cost known, and is cheap.
+      const live = await new Live().subscribe(`select id, ${started} as at from a where id = 3`);
+      const body = await live.next(10_000);
+      const waited = Date.now() - started;
+      await live.close();
+      assert.deepEqual(body?.rows, [["3", String(started)]], `no first result in ${waited} ms while b's commits went on`);
+      assert.ok(waited < 5000, `the first result took ${waited} ms`);
+    } finally {
+      stop = true;
+      await writing;
+      await writers.end();
+      await Promise.all(busy.map((l) => l.close()));
+    }
+    await limits({ "kyber.rerun_max_share": "10" });
+  });
+
   test("a query that catches its timeout's error ends the worker, and the next worker refuses it", { timeout: 60_000 }, async () => {
     await sql.query("create function stubborn() returns int language plpgsql as $$ begin loop begin perform pg_sleep(1); exception when query_canceled then null; end; end loop; end $$");
     await limits({ "kyber.rerun_timeout": "100" });
