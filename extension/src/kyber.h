@@ -366,7 +366,7 @@ extern KyberQueued kyber_channel_queue(int64 channel, Oid owner, uint64 lease, i
 extern void kyber_text_release(dsa_pointer p, Size len);
 extern void kyber_text_let_go(dsa_pointer p, Size len);
 extern void kyber_texts_let_go_all(void);
-extern void kyber_channels_wake(void);
+extern bool kyber_channels_wake(void);
 extern void kyber_channel_set_floor(int64 channel, Oid owner, uint64 gen, XLogRecPtr floor);
 extern bool kyber_channel_floor(KyberChannel *c, uint64 gen, XLogRecPtr *floor);
 extern int kyber_channels_max(void);

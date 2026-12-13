@@ -193,8 +193,6 @@ typedef struct SubFloor
 /* The most of them a database's worker keeps: past it, a subscription not among them goes by its channel's floor. */
 #define MAX_SUB_FLOORS 512
 
-/* How often a clients' wakeups go out while a batch runs: bodies are readable as soon as they are queued. */
-#define WAKE_EVERY_MS 2
 /* How long the worker waits for a commit, or on a standby a replayed record, to wake it before it looks at the WAL anyway. */
 #define IDLE_WAIT_MS 100
 /* How often a worker looks when nothing says a commit happened: no preload, and no WAL flush to sleep on. */
@@ -391,7 +389,7 @@ typedef struct KyberDb
  * each new session, beside a worker still running the old one, so a session checks this before it trusts the
  * segment. Preloaded, every process has the library the server started with.
  */
-#define KYBER_SHARED_VERSION 3
+#define KYBER_SHARED_VERSION 4
 
 typedef struct KyberShared
 {
@@ -7735,7 +7733,8 @@ can_run(LiveQuery *q)
 static void
 wake_clients(void)
 {
-	kyber_channels_wake();
+	if (!kyber_channels_wake())
+		return;
 	/* Progress listeners sleep here for deliveries as well as commits with no delivery. */
 	ConditionVariableBroadcast(&my_db->cv);
 }
@@ -8151,7 +8150,7 @@ warn_if_delayed(LiveQuery *q, TimestampTz now)
 		? psprintf("for a lock on a table it reads (a migration waits for one, or a transaction holds one)")
 		: psprintf("because its reruns take long, and kyber.rerun_max_share (%d%%) runs it at most this often", query_share(q));
 	deliver_warning(q, WARN_DELAYED, waited, psprintf("It has waited %ld ms to rerun, %s, so its result is that far behind its commits (kyber.rerun_delay_warn_after is %d ms).", waited, why, kyber_rerun_delay_warn_after));
-	kyber_channels_wake();
+	wake_clients();
 	if (log_due(q->statement, WARN_DELAYED, now))
 		ereport(WARNING,
 				(errmsg("kyber: a live query of statement %016llx has waited %ld ms to rerun, %s", (unsigned long long) q->statement->hash, waited, why),
@@ -11505,7 +11504,7 @@ family_of(LiveQuery *q, FamilyMember *members, int room, Snapshot snap, Timestam
  * registers what each read, and queues for each of its subscriptions: the whole result to one that
  * has none yet, else the edits, or only the commits it saw when nothing changed. A query on the delta
  * path applies its changes instead, where it can, and queries on one kept plan run together, as a family, when the first of them comes up. The transaction writes nothing: what it queues is
- * readable at once, and a batch that fails ends the worker, whose clients are told by the epoch.
+ * readable together at the end of the snapshot, and a batch that fails ends the worker, whose clients are told by the epoch.
  */
 static bool
 run_batch(void)
@@ -11526,7 +11525,6 @@ run_batch(void)
 	bool		ran = false;
 	int			runs = 0;
 	instr_time	started;
-	instr_time	woken;
 	TimestampTz now = GetCurrentTimestamp();
 	FamilyMember *members;
 	bool		will_probe = false;
@@ -11586,7 +11584,6 @@ run_batch(void)
 	full_owner = InvalidOid;
 	batch_number++;
 	INSTR_TIME_SET_CURRENT(started);
-	woken = started;
 	/* What each run makes goes when the next begins: a batch holds one result at a time, not all it made. */
 	run = AllocSetContextCreate(batch, "kyber run", ALLOCSET_DEFAULT_SIZES);
 	members = MemoryContextAlloc(batch, sizeof(FamilyMember) * KYBER_FAMILY_MAX_QUERIES);
@@ -11724,16 +11721,8 @@ run_batch(void)
 		if (runs > 0)
 		{
 			instr_time	now;
-			instr_time	since;
 
 			INSTR_TIME_SET_CURRENT(now);
-			since = now;
-			INSTR_TIME_SUBTRACT(since, woken);
-			if (INSTR_TIME_GET_MILLISEC(since) >= WAKE_EVERY_MS)
-			{
-				wake_clients();
-				woken = now;
-			}
 			INSTR_TIME_SUBTRACT(now, started);
 			if (INSTR_TIME_GET_MILLISEC(now) >= KYBER_BATCH_MAX_MS)
 				break;
@@ -11743,6 +11732,8 @@ run_batch(void)
 								 q->delta->outcome->snapshot_number == snapshot_number))
 			{
 				batch_end(batch);
+				if (wrote)
+					wake_clients();
 				batch_begin(batch);
 				snap = batch_snapshot;
 			}
@@ -11981,8 +11972,8 @@ run_batch(void)
 	pgstat_report_activity(STATE_IDLE, NULL);
 	MemoryContextSwitchTo(outer);
 	MemoryContextDelete(batch);
-	if (wrote)
-		wake_clients();
+	/* A warning alone also closes a publication. */
+	wake_clients();
 
 	/* The ones that failed are gone, with their subscriptions; only a run in this batch fails one. */
 	foreach(lc, dirty)

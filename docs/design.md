@@ -224,11 +224,22 @@ Memory per query: 12.5 kB for a 10-row list on the path against 11.3 kB under th
 
 ## Delivery
 
-Results and requests travel through shared memory, never a table (`extension/src/delivery.c`), so delivering them writes no WAL, leaves nothing for vacuum, and needs no server that can write: a rerun's batch holds no transaction id. A body is readable as soon as it is queued, and the client's wakeups go out every 2 ms and at the end of a batch. A client's acknowledgement frees what it acknowledged at once.
+Results and requests travel through shared memory, never a table (`extension/src/delivery.c`), so delivering them writes no WAL, leaves nothing for vacuum, and needs no server that can write: a rerun's batch holds no transaction id. The worker makes the results of one snapshot readable together, marking the last body on each channel before waking the readers. A client's acknowledgement frees what it acknowledged at once.
+
+On one channel, every handle receiving a result from that snapshot has its new `data` before the first change handler runs. Even if the results take several reads, the driver holds them together: every body but the last says `"continues":true`. A lost lease or a new worker discards a partial batch. A query put off, a result being repaired and a query run in another batch have their own turn. On a standby each run has its own snapshot.
+
+For a list and count that must always agree, even if one would run alone, watch one statement:
+
+```ts
+const accounts = await sql`
+  select array(select id from pub_accounts where balance > 0 order by id) as ids,
+         (select count(*)::int from pub_accounts where balance > 0) as n
+`.watch();
+```
 
 | | |
 | --- | --- |
-| What holds it | One dynamic shared memory area for the server, made at its first subscription and growing on use. A server that preloads kyber and runs no live query reserves 721 kB more at startup than it would otherwise (737,920 bytes of its fixed shared memory measured on 18, nearly all of it three tables: one of databases, `kyber.max_databases`, 32 by default, at 7,568 bytes each with its sweeper's and its queue of coalesced writes, one of 8,192 places for transactions of coalesced writes, at 32 bytes each, and one of 4,096 places for transactions of tracked tables' rows, at 56 bytes each), and maps nothing; one that does not preload it reserves nothing, and takes that much at the first subscription |
+| What holds it | One dynamic shared memory area for the server, made at its first subscription and growing on use. A server that preloads kyber and runs no live query reserves 722 kB more at startup than it would otherwise (739,456 bytes of fixed shared memory measured on 18.7, nearly all of it for the databases' workers, coalesced writes and tracked tables), and maps nothing; one that does not preload it reserves nothing, and takes that much at the first subscription |
 | The limit | `kyber.delivery_memory`, 64 MB by default (`SIGHUP`): what bodies may hold in the area, over every database. The area maps at most twice that, since it grows by doubling and a large body needs one piece. A channel, one client process's, may hold a quarter of the limit |
 | A channel past its share | Evicted, as a channel silent for a lease is: its bodies are freed, its subscriptions dropped, and its next `kyber.next` says `{"expired":true}`, once, so the client subscribes again and gets each result whole, as a resync. A client reads on more than one connection, so a position's row names the lease the channel began when it last lost one: a `sync()` that reads it before the notice arrives subscribes again rather than take the position. No other channel notices |
 | A first result | Waits for its channel's room, and does not hold back the position others wait for. A client subscribing to more than a channel holds gets its results as fast as it reads them |
@@ -392,7 +403,7 @@ A table with `REPLICA IDENTITY FULL` also logs the whole old row. A host weighin
 
 | | Without the preload | Preloaded |
 | --- | --- | --- |
-| Shared memory | The same at the first subscription, with `kyber.max_databases` at its default, since it is a setting of the preload: the DSM registry from Postgres 17, and before it a segment of its own, whose handle takes 4 bytes of the room a server keeps spare | 721 kB at startup |
+| Shared memory | The same at the first subscription, with `kyber.max_databases` at its default, since it is a setting of the preload: the DSM registry from Postgres 17, and before it a segment of its own, whose handle takes 4 bytes of the room a server keeps spare | 722 kB at startup |
 | Commit wake-up | The condition variable a logical walsender sleeps on, which every WAL flush broadcasts, from Postgres 16 with `max_wal_senders` above 0. Otherwise it looks every 10 ms | A callback in each committing session, and the same condition variable |
 | Before a probe | Flushes whatever WAL is not yet flushed, since no session counts its commits with `synchronous_commit = off`, whose record can be visible before it is flushed; nothing to flush costs nothing | Flushes only when a session has committed so since the last flush |
 | Idle exit | 5 s | 60 s |

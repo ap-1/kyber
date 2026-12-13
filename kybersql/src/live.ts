@@ -406,6 +406,10 @@ class LiveHandle<T> implements LiveQuery<T> {
     return this.#data as T;
   }
 
+  get opening(): Promise<void> | undefined {
+    return this.#out;
+  }
+
   get runCount(): number {
     return this.#ended?.runs ?? this.#sub.runs - this.#runsAt;
   }
@@ -525,6 +529,11 @@ class LiveHandle<T> implements LiveQuery<T> {
     this.#apply(batch, rows);
     if (this.#consumers.size > 0) this.#enqueue(batch, texts);
     if (batch.events.length === 0) return;
+    this.#manager.notify(() => this.#notify(batch));
+  }
+
+  #notify(batch: LiveBatch<T>): void {
+    if (this.#closed || this.#error !== undefined) return;
     const o = this.#options as WatchHandlers<unknown[]> & WatchHandlers<{}>;
     for (const e of batch.events as { kind: string }[]) {
       const handler = e.kind === "added" ? o.onAdded : e.kind === "removed" ? o.onRemoved : o.onChanged;
@@ -619,7 +628,7 @@ class LiveHandle<T> implements LiveQuery<T> {
     if (told) return;
     const { onError } = this.#options;
     // What onError itself throws has nowhere left to go.
-    if (onError) call(onError, e, (thrown) => process.emitWarning(`A live query's onError threw: ${thrown instanceof Error ? thrown.message : String(thrown)}`, "KyberWarning"));
+    if (onError) this.#manager.notify(() => call(onError, e, (thrown) => process.emitWarning(`A live query's onError threw: ${thrown instanceof Error ? thrown.message : String(thrown)}`, "KyberWarning")));
     else if (readers === 0) process.emitWarning(`A live query ended: ${(e as Error).message}`, "KyberWarning");
   }
 
@@ -780,6 +789,25 @@ async function lockedOut(e: unknown, query: (text: string) => Promise<Result>): 
 const NOT_INSTALLED = "Live queries need the kyber extension, which this database does not have: install its files on the server, then CREATE EXTENSION kyber.";
 
 export class LiveManager {
+  #notifications: (() => void)[] | undefined;
+
+  notify(handler: () => void): void {
+    if (this.#notifications) this.#notifications.push(handler);
+    else handler();
+  }
+
+  /** No user handler runs between two handles installing results from one worker snapshot. */
+  #publish(install: () => void): void {
+    const notifications: (() => void)[] = [];
+    this.#notifications = notifications;
+    try {
+      install();
+    } finally {
+      this.#notifications = undefined;
+    }
+    for (const notify of notifications) notify();
+  }
+
   readonly #link: Link;
   /** Where live queries go when not where everything else does: a standby. */
   #elsewhere: Link | undefined;
@@ -885,8 +913,10 @@ export class LiveManager {
         if (sub.closed) throw new LiveError("The live query closed before it caught up");
         if (!retriable(e)) throw e;
         const left = deadline - Date.now();
-        if (left <= 0) throw timeout === undefined ? e : new LiveError(`The live query did not catch up within ${timeout} ms: ${(e as Error).message}`, { cause: e });
-        await new Promise((r) => setTimeout(r, Math.min(50, left)).unref());
+        if (left > 0) await new Promise((r) => setTimeout(r, Math.min(50, left)).unref());
+        // The delay itself can spend the last millisecond. Preserve the refusal rather than
+        // entering #reach once more with an expired deadline and no cause.
+        if (Date.now() >= deadline) throw timeout === undefined ? e : new LiveError(`The live query did not catch up within ${timeout} ms: ${(e as Error).message}`, { cause: e });
       }
     }
   }
@@ -1043,6 +1073,7 @@ export class LiveManager {
           !!this.#routed,
           (sub, e) => this.#fail(sub, e),
           (sub, run, txids, resynced) => this.#receive(sub, run, txids, resynced),
+          (install) => this.#publish(install),
           () => this.#wake(),
           this.#elsewhere && !this.#onMain ? () => this.#query("select kyber.log_standby_snapshot()") : undefined,
         );
@@ -1461,6 +1492,8 @@ function listener(link: Link): PgClient {
  * rows the client holds.
  */
 class Server {
+  readonly #publish: (install: () => void) => void;
+  #partial: [string, string, Record<string, unknown>][] = [];
   readonly #link: Link;
   readonly #fail: (sub: Subscription<any>, e: unknown) => void;
   readonly #deliver: (sub: Subscription<any>, run: Run, txids: string[], resynced: boolean) => void;
@@ -1507,6 +1540,7 @@ class Server {
     routed: boolean,
     fail: (sub: Subscription<any>, e: unknown) => void,
     deliver: (sub: Subscription<any>, run: Run, txids: string[], resynced: boolean) => void,
+    publish: (install: () => void) => void,
     wake: () => void,
     nudge?: () => Promise<unknown>,
   ) {
@@ -1517,6 +1551,7 @@ class Server {
     this.#nudge = nudge;
     this.#fail = fail;
     this.#deliver = deliver;
+    this.#publish = publish;
     this.#wake = wake;
   }
 
@@ -1542,7 +1577,7 @@ class Server {
         (sub && this.#ids.get(sub)) ?? null,
       ]);
       const rows = r.rows as [string, string, string][];
-      await this.#apply(rows, h);
+      await this.#apply(rows, h, epoch);
       const last = rows[rows.length - 1];
       if (last === undefined || last[1] !== "-1") return false;
       // A position of a worker this client has since left says nothing of the next one's results, and its lease may be another server's, whose numbers start over.
@@ -1552,10 +1587,8 @@ class Server {
       if (this.#expired(told)) return false;
       return parseLsn(processed) >= (target ?? parseLsn(r.rows.at(-1)![3]!));
     } catch (e) {
-      // Recovery cancelled the wait, or the server restarted: the caller looks again, within its own deadline.
-      if (!retriable(e)) throw await lockedOut(e, (t) => execute(h, t, []));
-      await new Promise((r) => setTimeout(r, 50).unref());
-      return false;
+      // #persist owns the deadline and the reason for a failed attempt, including a lost reserve.
+      throw await lockedOut(e, (t) => execute(h, t, []));
     } finally {
       h.release();
     }
@@ -1567,8 +1600,9 @@ class Server {
    * query whose type could not be learned fails with the reason, since its values would otherwise
    * be text now and decoded later, which would read as changed rows.
    */
-  #apply(rows: [string, string, string][], h: PgHandle): Promise<void> {
+  #apply(rows: [string, string, string][], h: PgHandle, epoch: string): Promise<void> {
     const next = this.#applying.then(async () => {
+      if (epoch !== this.#epoch) return;
       // The worker can write a subscription's first body before this client reads the reply to the
       // kyber.subscribe that made it. A body for an id not known yet waits for the subscriptions
       // being made, rather than being taken for a dropped one's and lost: within a bound, so that
@@ -1594,6 +1628,9 @@ class Server {
         }
       }
       for (const [seq, id, original] of bodies) {
+        // Type loading and a handle's first turn can both yield to a subscription on a
+        // replacement worker. Its sequence and publication start over.
+        if (epoch !== this.#epoch) return;
         if (id === "-1") {
           if (original.epoch === this.#epoch && typeof original.serial === "string" && !this.#expired(original.told as number) && original.told === this.#told && BigInt(original.serial) > this.#serial) {
             this.#serial = BigInt(original.serial);
@@ -1605,13 +1642,32 @@ class Server {
           continue;
         }
         if (id !== "0" && BigInt(seq) <= BigInt(this.#after)) continue;
-        // The tests' faults: a body lost or altered on its way.
-        const body = id !== "0" && faults.body ? faults.body(Number(id), original) : original;
-        if (body === null) {
-          if (BigInt(seq) > BigInt(this.#after)) this.#after = seq;
+        if (id === "0") {
+          this.#receive(seq, id, original);
           continue;
         }
-        this.#receive(seq, id, body);
+        // A publication can span several reads. Acknowledge each page, but install nothing
+        // until the worker's last body for this channel under that snapshot.
+        this.#after = seq;
+        this.#partial.push([seq, id, original]);
+        if (original.continues === true) continue;
+        const publication = this.#partial;
+        this.#partial = [];
+        // A handle still returning its initialData holds back the whole publication, not just
+        // its own handlers. A handler on another handle can read its data too.
+        const opening: Promise<void>[] = [];
+        for (const [, key] of publication) {
+          const sub = this.#byId.get(key);
+          if (sub) for (const handle of sub.handles()) if (handle.opening) opening.push(handle.opening);
+        }
+        if (opening.length) await Promise.all(opening);
+        if (epoch !== this.#epoch) return;
+        this.#publish(() => {
+          for (const [number, key, raw] of publication) {
+            const body = faults.body ? faults.body(Number(key), raw) : raw;
+            if (body !== null) this.#receive(number, key, body);
+          }
+        });
       }
       this.#wake();
     });
@@ -1748,6 +1804,7 @@ class Server {
     this.#heard = false;
     this.#after = "0";
     this.#serial = this.#mask = 0n;
+    this.#partial = [];
     this.#byId.clear();
     this.#ids.clear();
     for (const sub of again) {
@@ -1773,6 +1830,7 @@ class Server {
    * of the lost.
    */
   #renew(): void {
+    this.#partial = [];
     const held = [...this.#ids];
     this.#byId.clear();
     this.#ids.clear();
@@ -1805,9 +1863,10 @@ class Server {
         // The first read after one that failed is a short one: its answer, even an empty one, is what says the server is reached again.
         const pending = first;
         first = undefined;
-        const r = await (pending ?? execute(conn, "select seq::text, sub::text, body from kyber.next($1, $2, $3, $4, null, $5::int8)", [this.channel, this.#after, this.reading ? "5000" : "250", this.#epoch, String(-1n - this.#serial)]));
+        const epoch = this.#epoch;
+        const r = await (pending ?? execute(conn, "select seq::text, sub::text, body from kyber.next($1, $2, $3, $4, null, $5::int8)", [this.channel, this.#after, this.reading ? "5000" : "250", epoch, String(-1n - this.#serial)]));
         this.reading = true;
-        await this.#apply(r.rows as [string, string, string][], conn);
+        await this.#apply(r.rows as [string, string, string][], conn, epoch);
       } catch (e) {
         if (this.#stopped) break;
         if (!retriable(e)) {

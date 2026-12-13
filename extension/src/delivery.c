@@ -87,6 +87,7 @@ typedef struct KyberBody
 	int64		seq;
 	int64		sub;
 	Size		len;
+	bool		last;			/* closes one publication on this channel */
 } KyberBody;
 
 /* What a body counts for against its channel's budget: its text in full, shared or not, so that a stalled client's share does not depend on who else reads it. */
@@ -102,7 +103,7 @@ struct KyberChannel
 	bool		tell;			/* its subscriptions were dropped and its client does not know yet */
 	uint64		told;			/* the lease it was last told of having lost; 0 for never */
 	bool		waiting;		/* the worker holds a first result for room here: an acknowledgement wakes it */
-	bool		wake;			/* the worker's own: on its list of channels to wake */
+	int64		published;		/* through this seq, every publication is complete */
 	TimestampTz seen;
 	dsa_pointer head;
 	dsa_pointer tail;
@@ -142,6 +143,7 @@ static ChannelTable *table = NULL;
 
 /* The channels this worker queued to since it last woke them. */
 static KyberChannel *touched[KYBER_MAX_CHANNELS];
+static bool queued[KYBER_MAX_CHANNELS];
 static int	ntouched = 0;
 
 Size
@@ -791,7 +793,7 @@ kyber_channel_touch(int64 channel, int64 after, Oid owner, bool reading, bool *t
 			/* Every lease before this one is lost, which each position says (kyber_channel_told), whichever call made the channel. */
 			c->told = c->lease;
 			c->waiting = false;
-			c->wake = false;
+			c->published = 0;
 			c->head = c->tail = InvalidDsaPointer;
 			c->bytes = 0;
 			/* None of the last channel's floors: generation 0 is no worker's, so this one has none until the worker sets its first. */
@@ -877,6 +879,8 @@ kyber_channel_read(KyberChannel *c, int64 channel, Oid owner, int64 after, int l
 
 			if (b->seq > after)
 			{
+				if (b->seq > c->published)
+					break;
 				if (n == limit || (n > 0 && bytes + b->len > READ_BYTES))
 				{
 					*more = true;
@@ -884,7 +888,20 @@ kyber_channel_read(KyberChannel *c, int64 channel, Oid owner, int64 after, int l
 				}
 				rows[n].seq = b->seq;
 				rows[n].sub = b->sub;
-				rows[n].body = cstring_to_text_with_len(((KyberText *) dsa_get_address(area, b->text))->text, (int) b->len);
+				if (b->last)
+					rows[n].body = cstring_to_text_with_len(((KyberText *) dsa_get_address(area, b->text))->text, (int) b->len);
+				else
+				{
+					/* The text is shared across channels, but its place in the publication is not. */
+					static const char suffix[] = ",\"continues\":true}";
+					Size		len = b->len - 1 + sizeof(suffix) - 1;
+					text	   *copy = palloc(VARHDRSZ + len);
+
+					SET_VARSIZE(copy, VARHDRSZ + len);
+					memcpy(VARDATA(copy), ((KyberText *) dsa_get_address(area, b->text))->text, b->len - 1);
+					memcpy(VARDATA(copy) + b->len - 1, suffix, sizeof(suffix) - 1);
+					rows[n].body = copy;
+				}
 				bytes += b->len;
 				n++;
 			}
@@ -1090,6 +1107,7 @@ kyber_channel_queue(int64 channel, Oid owner, uint64 lease, int64 seq, int64 sub
 	b->seq = seq;
 	b->sub = sub;
 	b->len = len;
+	b->last = false;
 	pg_atomic_fetch_add_u32(&((KyberText *) dsa_get_address(area, *shared_text))->refs, 1);
 	pg_atomic_add_fetch_u64(&delivery->bytes, sizeof(KyberBody));
 
@@ -1116,9 +1134,9 @@ kyber_channel_queue(int64 channel, Oid owner, uint64 lease, int64 seq, int64 sub
 	c->tail = p;
 	c->bytes += size;
 	LWLockRelease(&c->lock);
-	if (!c->wake)
+	if (!queued[c - table->channels])
 	{
-		c->wake = true;
+		queued[c - table->channels] = true;
 		touched[ntouched++] = c;
 	}
 	return KYBER_QUEUED;
@@ -1161,17 +1179,32 @@ kyber_channel_floor(KyberChannel *c, uint64 gen, XLogRecPtr *floor)
 }
 
 /* Wakes the clients of the channels this worker queued to, once for any number of bodies. */
-void
+bool
 kyber_channels_wake(void)
 {
 	int			i;
 
+	if (ntouched == 0)
+		return false;
 	for (i = 0; i < ntouched; i++)
 	{
-		touched[i]->wake = false;
-		ConditionVariableBroadcast(&touched[i]->cv);
+		KyberChannel *c = touched[i];
+
+		queued[c - table->channels] = false;
+		LWLockAcquire(&c->lock, LW_EXCLUSIVE);
+		/* Eviction can have handed the slot to a different database's worker since the append. */
+		if (c->key.dboid == MyDatabaseId && DsaPointerIsValid(c->tail))
+		{
+			KyberBody  *last = dsa_get_address(area, c->tail);
+
+			last->last = true;
+			c->published = last->seq;
+		}
+		LWLockRelease(&c->lock);
+		ConditionVariableBroadcast(&c->cv);
 	}
 	ntouched = 0;
+	return true;
 }
 
 /*
@@ -1229,11 +1262,12 @@ kyber_channels_reset(Oid dboid)
 		free_queue(c);
 		c->tell = false;
 		c->waiting = false;
-		c->wake = false;
+		c->published = 0;
 		LWLockRelease(&c->lock);
 		ConditionVariableBroadcast(&c->cv);
 	}
 	LWLockRelease(&table->channels_lock);
+	memset(queued, 0, sizeof(queued));
 	ntouched = 0;
 }
 
