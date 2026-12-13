@@ -15,11 +15,24 @@ A live query is its statement's result, read again after every commit that can c
 
 ### ORM selects
 
-The [Drizzle and Kysely example](../examples/orm/main.ts) watches the SQL each ORM compiles, including its order and limit. The caller declares the order total with `ordered: true`. The watching client supplies the identity, parameter serializers and result parsers. The worker sees the same statement as for handwritten SQL, with the same checks on the delta path.
+The [Drizzle and Kysely example](../examples/orm/main.ts) watches the SQL each ORM compiles, including its order and limit. The watching client supplies the identity, parameter serializers and result parsers. The worker sees the same statement as for handwritten SQL, with the same checks on the delta path.
 
-Kysely returns rows by column name. The query creator from `liveQueries(db)` records the plugins on each compiled query. A watch applies `CamelCasePlugin`'s row mapper before computing keys or events. A plugin that could reorder or filter a result is refused: each delivered row must still correspond to the same row in the worker's edits.
+Drizzle reads rows by position: two columns named `id` can belong to different objects in a joined row. The driver maps each row with the prepared query's own selection and join nullability, through a port of Drizzle 0.45's row mapper. It imports nothing of Drizzle's, so an app without Drizzle bundles none of it. A relational query's rows go through the mapper Drizzle prepared for it, and a count reads `count` as a number.
 
-Drizzle reads rows by position: two columns named `id` can belong to different objects in a joined row. The driver passes each row to Drizzle's own mapper with the prepared selection and its join nullability. Each Drizzle watch has its own subscription because the same SQL can map to different fields.
+Kysely returns rows by column name. A plain select hides its executor, and with it the plugins that map its rows, so the query creator from `liveQueries(db)` records them on each compiled query. The driver decodes only the rows a change names, so a watch applies only the plugins whose mapping of a row depends on that row alone, and refuses any other:
+
+- `CamelCasePlugin`
+- `ParseJSONResultsPlugin`, unless it has a `shouldParse` of its own, which is given the row's index in the whole result
+- plugins that return the result unchanged, such as `WithSchemaPlugin`
+
+Two watches share a subscription where they have the same SQL, parameters and mapping. Drizzle builds new objects for every select and alias, so the query object cannot stand for its mapping. The driver interns one object per mapping instead, held weakly, so nothing stays once no live query holds it:
+
+| Query | Its mapping is the same where these are |
+| --- | --- |
+| Drizzle select | The selection's shape, its join nullability, and what decodes each column: a column's config, which an alias passes through, or a `.mapWith()` function |
+| Drizzle relational query | `findFirst` or `findMany`, the schema, the table, and its selection's shape and decoders, relations nested in it included |
+| Drizzle count | The client alone |
+| Kysely select | The plugins that map its rows |
 
 ## Why the extension is required
 

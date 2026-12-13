@@ -301,35 +301,58 @@ The worker's first slot in a database waits for every transaction running then t
 
 ### Drizzle and Kysely
 
-Pass a PostgreSQL select to `sql.watch` and declare that its order is total:
+Pass a Drizzle select to `sql.watch`, built with `drizzle(sql)` on the same client:
 
 ```ts
 import { drizzle } from "drizzle-orm/postgres-js";
 
 const db = drizzle(sql);
-const list = db.select({ id: todos.id, task: todos.title }).from(todos).orderBy(todos.id);
-await using live = await sql.watch(list, { ordered: true });
+const open = db
+  .select({ id: todos.id, title: todos.title, list: lists.name })
+  .from(todos)
+  .innerJoin(lists, eq(lists.id, todos.listId))
+  .where(eq(todos.done, false))
+  .orderBy(todos.id)
+  .limit(10);
+await using page = await sql.watch(open, { ordered: true });     // LiveQuery<{ id: number; title: string; list: string }[]>
 ```
 
-For a prepared select, pass `placeholders` alongside `ordered`. Drizzle 0.45.2–0.45.x maps the fields, including nested selections and custom columns. Use the same client for `drizzle(sql)` and the watch. Drizzle changes that client's date parsers, so give Kysely its own:
+Each row is what `await open` returns, nested selections, `.mapWith()`, custom column types and a left-joined table's `null` included. Relational queries, counts and prepared selects work the same way:
 
 ```ts
-import { Kysely } from "kysely";
-import { PostgresJSDialect } from "kysely-postgres-js";
-import { liveQueries } from "kybersql/kysely";
+await using home = await sql.watch(db.query.lists.findFirst({ where: eq(lists.id, 1), with: { todos: true } }));
+await using left = await sql.watch(db.$count(todos, eq(todos.done, false)));   // LiveQuery<number>
 
-const ky = new Kysely<{ orm_todos: { id: number; title: string } }>({
-  dialect: new PostgresJSDialect({ postgres: other }),
-});
-const first = liveQueries(ky).selectFrom("orm_todos").select(["id", "title as task"]).orderBy("id").limit(1);
-await using top = await other.watch(first, { ordered: true });
+const inList = db.select().from(todos).where(eq(todos.listId, placeholder("list"))).orderBy(todos.id).prepare("in_list");
+await using mine = await sql.watch(inList, { ordered: true, placeholders: { list: 1 } });
 ```
 
-For Kysely 0.28.17–0.29.x, build the select with `liveQueries(ky)`. A plain Kysely select hides its plugins. Kyber supports `CamelCasePlugin`, `WithSchemaPlugin` and `DeduplicateJoinsPlugin`, including plugins added to the select itself. A watch refuses other result transforms: it can read just the changed rows, so it can't run a plugin that needs the whole result.
+Like any `drizzle(sql)`, it makes the client read dates and times as strings, which Drizzle's columns then map. Give queries that expect a `Date` a client of their own.
 
-The client receiving `watch` sets the identity: `sql.as(identity).watch(list, { ordered: true })`. Neither ORM proves uniqueness. End the order with a unique key before passing `ordered: true`.
+For Kysely, build the select with `liveQueries(db)`:
 
-For a browser that receives PostgreSQL text without a Drizzle selection, `drizzleParsers` from `kybersql/drizzle/client` keeps dates as strings (OID 1082) and reads timestamps without a time zone as UTC dates (1114). It imports neither the driver nor Drizzle.
+```ts
+import { liveQueries } from "kybersql/kysely";
+
+const ky = liveQueries(new Kysely<Database>({ dialect: new PostgresJSDialect({ postgres: sql }), plugins: [new CamelCasePlugin()] }));
+await using latest = await sql.watch(ky.selectFrom("todos").select(["id", "listId"]).orderBy("id", "desc").limit(1), { ordered: true });
+```
+
+A plain Kysely select hides its plugins, and `liveQueries` records them. A watch applies them to the first result and every change, one row at a time:
+
+| Plugin | In a watch |
+| --- | --- |
+| `CamelCasePlugin`, `ParseJSONResultsPlugin` | Maps each row |
+| `WithSchemaPlugin`, `DeduplicateJoinsPlugin`, `HandleEmptyInListsPlugin`, `SafeNullComparisonPlugin` | Changes only the SQL |
+| Any other, and `ParseJSONResultsPlugin` with a `shouldParse` of its own | Refused, naming the plugin: build the select from `liveQueries(db.withoutPlugins())` |
+
+A list needs `ordered: true`, which the type asks for, and an `ORDER BY` of its own, checked when it starts. Neither ORM knows whether that order is total, so end it with a unique column. The query runs as the identity of the client that watches it:
+
+```ts
+await using theirs = await sql.as({ role: "authenticated", settings: { "request.jwt.claims": claims } }).watch(open, { ordered: true });
+```
+
+Drizzle 0.45 (from 0.45.2) and Kysely 0.28.17 through 0.29 are optional peers. Drizzle 1.0 reads its rows through codecs of its own, so a watch refuses its queries, with the reason. A watch also refuses an insert, update or delete, `db.execute()`, and a subquery on its own.
 
 ### Shared subscriptions
 
@@ -342,7 +365,7 @@ socket.on("close", () => live.close());           // the last close() unsubscrib
 await sql.watch(roomMessages, { room }, { share: false });   // a subscription of its own
 ```
 
-Each handle has its own `data`, events, readers, `runCount`, `repairCount` and `close()`, and its rows are objects of its own. A handle that joins a subscription already running starts from a result that reflects every commit before its `watch()`, as `sync()` would. A query is the same where its text, parameters, `sql.as()` identity and decoder are: a Standard Query shares with the same query object, and SQL written by hand with the same text and values. Handles with different `key` functions share the subscription and get the events of their own key, so a key must be a function of the row alone.
+Each handle has its own `data`, events, readers, `runCount`, `repairCount` and `close()`, and its rows are objects of its own. A handle that joins a subscription already running starts from a result that reflects every commit before its `watch()`, as `sync()` would. A query is the same where its text, parameters, `sql.as()` identity and decoder are: a Standard Query shares with the same query object, SQL written by hand with the same text and values, and a Drizzle or Kysely select with the same columns and plugins, however often it is built. Handles with different `key` functions share the subscription and get the events of their own key, so a key must be a function of the row alone.
 
 ### On a standby
 
