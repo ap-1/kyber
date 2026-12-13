@@ -14,6 +14,7 @@
 // --probe-ms between probe writes (20), --warmup seconds (8), --table logged (the default) or tracked, an unlogged
 // table that kyber.track tracks, --order by (`id`; `none` for no ORDER BY, whose result is a multiset).
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { loadavg } from "node:os";
 import { createInterface } from "node:readline";
 import { parseArgs } from "node:util";
 import { Postgres } from "../src/index.ts";
@@ -83,7 +84,7 @@ async function main() {
     const parts = t.split(":").map(Number);
     return parts.reduce((s, p) => s * 60 + p, 0);
   };
-  const load = () => Number(execFileSync("sysctl", ["-n", "vm.loadavg"]).toString().trim().replace(/[{}]/g, "").trim().split(/\s+/)[0]);
+  const load = () => loadavg()[0]!;
 
   await sql.query("drop table if exists positions");
   if (a.table !== "logged" && a.table !== "tracked") throw new Error("--table is logged or tracked");
