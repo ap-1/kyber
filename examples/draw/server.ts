@@ -8,6 +8,9 @@
  *   that runs live queries on a standby, which has none of an unlogged table's rows, kybersql runs this one on main.
  * - `strokes` holds one row per finished stroke, written in that same statement.
  *
+ * That statement also logs what visitors did to `events` (`drag_started`, `drag_ended`, `clicked`, `color_changed`,
+ * `width_changed`, and `canvas_cleared` from a clear), kept ten minutes, which pages don't read: `tail-prod.ts` watches it.
+ *
  * Each commit's changes become the events every page already draws from (`drag_started`, `drag_moved`, `drag_ended`,
  * `clicked`, `canvas_cleared`) and the cursors frame, and go to every page as server-sent events, so
  * `curl -N https://draw.kybersql.com/api/demo/stream` tails it too. A stroke lasts 60 s: a new page fetches the last
@@ -132,6 +135,8 @@ const sentAt = new Map<string, Map<string, number>>();
 const buckets = new Map<string, { tokens: number; at: number }>();
 const pens = new Map<string, Pen>();
 let finished: Finished[] = [];
+/** What visitors did, for `events`: written in the same statement as the strokes. */
+let logged: { client: string; type: string; data: object }[] = [];
 let pendingSent = new Map<string, number>();
 let flushing = false;
 let budget = { second: 0, used: 0 };
@@ -226,6 +231,12 @@ function finish(clientId: string, pen: Pen) {
 /** Applies one checked event to its visitor's pen. False when the rate limits dropped it. */
 function take(clientId: string, ip: string, type: string, data: EventData): boolean {
   const pen = penOf(clientId);
+  if (type === 'color_changed' || type === 'width_changed') {
+    const same = type === 'color_changed' ? data.color === pen.color : data.width === pen.width;
+    if (same) return true;
+    if (!allowIp(ip) || !allowGlobal()) return false;
+    logged.push({ client: clientId, type, data });
+  }
   if (typeof data.color === 'string') pen.color = data.color;
   if (typeof data.width === 'number') pen.width = data.width;
   if (typeof data.x !== 'number' || typeof data.y !== 'number') return true;
@@ -238,6 +249,7 @@ function take(clientId: string, ip: string, type: string, data: EventData): bool
   }
   if (type === 'cursor_moved') return true;
   if (!allowIp(ip) || !allowGlobal()) return false;
+  if (type === 'clicked' || type === 'drag_started' || (type === 'drag_ended' && pen.stroke)) logged.push({ client: clientId, type, data });
   if (type === 'clicked') {
     finish(clientId, pen);
     finished.push({ client: clientId, no: nextNo(), color: pen.color, width: pen.width, points: [at] });
@@ -262,15 +274,17 @@ function take(clientId: string, ip: string, type: string, data: EventData): bool
 async function flush() {
   if (flushing) return;
   const moved = [...pens].filter(([, p]) => p.dirty);
-  if (moved.length === 0 && finished.length === 0) return;
+  if (moved.length === 0 && finished.length === 0 && logged.length === 0) return;
   flushing = true;
   const cursors = moved.map(([client, p]) => {
     p.dirty = false;
     return { client, x: p.x, y: p.y, t: p.t, color: p.color, width: p.width, no: p.no, stroke: p.stroke };
   });
   const strokes = finished;
+  const did = logged;
   const times = pendingSent;
   finished = [];
+  logged = [];
   pendingSent = new Map();
   try {
     const [row] = await sql<{ txid: string }[]>`
@@ -287,6 +301,10 @@ async function flush() {
         select client, no, color, width, points
         from jsonb_to_recordset(${sql.json(strokes)})
           as s(client text, no bigint, color text, width int, points jsonb)
+      ), logged as (
+        insert into events (client, type, data)
+        select client, type, data
+        from jsonb_to_recordset(${sql.json(did)}) as e(client text, type text, data jsonb)
       )
       select pg_current_xact_id()::text as txid
     `;
@@ -533,7 +551,8 @@ async function clearCanvas(req: http.IncomingMessage, res: http.ServerResponse, 
   for (const pen of pens.values()) pen.stroke = null;
   finished = [];
   const [row] = await sql<{ txid: string }[]>`
-    with gone as (delete from strokes), drawing as (update cursors set stroke = null where stroke is not null)
+    with gone as (delete from strokes), drawing as (update cursors set stroke = null where stroke is not null),
+      logged as (insert into events (client, type, data) values (${clientId}, 'canvas_cleared', '{}'))
     select pg_current_xact_id()::text as txid
   `.catch((err) => fail('clear', err));
   if (row && typeof body.sentAt === 'number') {
@@ -574,6 +593,15 @@ async function main() {
       at timestamptz not null default clock_timestamp()
     )
   `;
+  await sql`
+    create table if not exists events (
+      id bigint generated always as identity primary key,
+      type text not null,
+      data jsonb not null,
+      client text,
+      at timestamptz not null default clock_timestamp()
+    )
+  `;
   // A logged `cursors` from before goes: its rows are only where visitors' pointers are now.
   const [old] = await sql<{ unlogged: boolean }[]>`select relpersistence = 'u' as unlogged from pg_class where oid = to_regclass('cursors')`;
   if (old && !old.unlogged) await sql`drop table cursors`;
@@ -605,12 +633,14 @@ async function main() {
     statusDue = false;
     broadcast(statusFrame());
   }, STATUS_EVERY_MS);
-  // Strokes go a few seconds after they have faded from every page, and cursors once nobody has moved them for a while.
+  // Strokes go a few seconds after they have faded from every page, events after ten minutes, and cursors once nobody has
+  // moved them for a while.
   setInterval(() => {
     const quiet = Date.now() - CURSOR_TTL_MS;
     for (const [id, pen] of pens) if (pen.heard < quiet && !pen.stroke) pens.delete(id);
     sql`
-      with old as (delete from strokes where at < clock_timestamp() - ${`${LIFETIME_MS / 1000 + 5} seconds`}::interval)
+      with old as (delete from strokes where at < clock_timestamp() - ${`${LIFETIME_MS / 1000 + 5} seconds`}::interval),
+        logged as (delete from events where at < clock_timestamp() - '10 minutes'::interval)
       delete from cursors where at < clock_timestamp() - ${`${CURSOR_TTL_MS / 1000} seconds`}::interval and stroke is null
     `.catch((err) => fail('delete', err));
   }, PRUNE_EVERY_MS);

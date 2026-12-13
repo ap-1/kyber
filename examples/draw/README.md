@@ -17,17 +17,17 @@ nub run server
 nub run dev
 ```
 
-The server makes two tables on start: `strokes`, one row per finished stroke, and `cursors`, one unlogged row per visitor. `tail-prod.ts` prints each stroke as Postgres commits it:
+The server makes three tables on start: `strokes`, one row per finished stroke; `cursors`, one unlogged row per visitor; and `events`, a log of what visitors did, kept ten minutes. `tail-prod.ts` prints each event as Postgres commits it:
 
 ```ts title="tail-prod.ts"
 import postgres from "kybersql";
 
 const sql = postgres(process.env.DATABASE_URL);
-const strokes = await sql`select id, color, width, points from strokes order by id`.watch();
-console.log("Waiting for strokes…");
+const events = sql`select type, data from events order by id`;
 
-for await (const e of strokes) {
-  if (e.kind === "added") console.log(e.row.id, e.row.color, e.row.points.length);
+console.log("Waiting for events…");
+for await (const e of await events.watch()) {
+  console.log(e.row.type, e.row.data);
 }
 ```
 
