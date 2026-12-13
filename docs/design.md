@@ -17,7 +17,9 @@ A live query is its statement's result, read again after every commit that can c
 
 The [Drizzle and Kysely example](../examples/orm/main.ts) watches the SQL each ORM compiles, including its order and limit. The caller declares the order total with `ordered: true`. The watching client supplies the identity, parameter serializers and result parsers. The worker sees the same statement as for handwritten SQL, with the same checks on the delta path.
 
-Kysely returns rows by column name. Drizzle reads them by position: two columns named `id` can belong to different objects in a joined row. The driver passes each row to Drizzle's own mapper with the prepared selection and its join nullability. Each Drizzle watch has its own subscription because the same SQL can map to different fields.
+Kysely returns rows by column name. The query creator from `liveQueries(db)` records the plugins on each compiled query. A watch applies `CamelCasePlugin`'s row mapper before computing keys or events. A plugin that could reorder or filter a result is refused: each delivered row must still correspond to the same row in the worker's edits.
+
+Drizzle reads rows by position: two columns named `id` can belong to different objects in a joined row. The driver passes each row to Drizzle's own mapper with the prepared selection and its join nullability. Each Drizzle watch has its own subscription because the same SQL can map to different fields.
 
 ## Why the extension is required
 

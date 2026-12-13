@@ -6,7 +6,8 @@ import {
   alias, bigint, boolean, char, cidr, customType, date, doublePrecision, inet, integer, interval, json, jsonb,
   line, macaddr, macaddr8, numeric, pgTable, point, real, smallint, text, time, timestamp, uuid, varchar,
 } from "drizzle-orm/pg-core";
-import { Kysely, sql as k } from "kysely";
+import { CamelCasePlugin, Kysely, sql as k } from "kysely";
+import { liveQueries } from "../src/kysely.ts";
 import { PostgresJSDialect } from "kysely-postgres-js";
 import postgres, { exact, type LiveQuery } from "../src/index.ts";
 import { drizzleParsers } from "../src/drizzle-client.ts";
@@ -58,9 +59,9 @@ for (const types of [undefined, exact]) {
     await sql.unsafe(setup);
     try {
       const db = drizzle(sql);
-      const ky = new Kysely<{ orm_items: { id: number; name: string; parent: number | null; note: string | null } }>({
+      const ky = liveQueries(new Kysely<{ orm_items: { id: number; name: string; parent: number | null; note: string | null } }>({
         dialect: new PostgresJSDialect({ postgres: other }),
-      });
+      }));
       const full = db.select().from(items).orderBy(items.id);
       const join = db.select({
         key: items.id, display: items.name, relative: { id: parent.id, name: parent.name },
@@ -171,5 +172,55 @@ test("the watching identity applies RLS, and identical SQL does not share differ
   } finally {
     await sql`drop table orm_items`;
     await sql`drop role kyber_orm_reader`;
+  }
+});
+
+test("Kysely result plugins map the initial snapshot, current rows and both sides of every edit", { skip }, async () => {
+  await using sql = postgres(url!);
+  await sql`create table orm_names (user_id int primary key, user_data jsonb not null)`;
+  try {
+    await sql`insert into orm_names values (1, '{"display_name":"Ada"}')`;
+    type User = { userId: number; userData: { displayName: string } };
+    const db = new Kysely<{ ormNames: User }>({
+      dialect: new PostgresJSDialect({ postgres: sql }),
+      plugins: [new CamelCasePlugin()],
+    });
+    const base = liveQueries(db);
+    const select = base.selectFrom("ormNames").selectAll().orderBy("userId");
+    const local = base.withoutPlugins().selectFrom("ormNames").selectAll().orderBy("userId").withPlugin(new CamelCasePlugin());
+    const events: User[] = [];
+    await using a = await sql.watch(select, {
+      ordered: true,
+      key: (row) => row.userId,
+      onAdded: ({ row }) => events.push(row),
+      onChanged: ({ previous, row }) => events.push(previous, row),
+      onRemoved: ({ row }) => events.push(row),
+    });
+    await using b = await sql.watch(local, { ordered: true });
+    const first = await select.execute();
+    assert.deepEqual(a.initialData, first);
+    assert.deepEqual(b.initialData, first);
+    const check = async () => {
+      await Promise.all([a.sync(), b.sync()]);
+      assert.deepEqual(a.data, await select.execute());
+      assert.deepEqual(b.data, await local.execute());
+    };
+    await sql`update orm_names set user_data = '{"display_name":"Grace"}'`;
+    await check();
+    const changed = await select.execute();
+    await sql`delete from orm_names`;
+    await check();
+    await sql`insert into orm_names values (2, '{"display_name":"Lin"}')`;
+    await check();
+    assert.deepEqual(events, [...first, ...changed, ...changed, ...await select.execute()]);
+    assert.deepEqual(a.initialData, first);
+    await assert.rejects(sql.watch(db.selectFrom("ormNames").selectAll().orderBy("userId"), { ordered: true }), /hides its result plugins/);
+    const reverse = select.withPlugin({
+      transformQuery: ({ node }) => node,
+      transformResult: async ({ result }) => ({ ...result, rows: [...result.rows].reverse() }),
+    });
+    await assert.rejects(sql.watch(reverse, { ordered: true }), /row-by-row/);
+  } finally {
+    await sql`drop table orm_names`;
   }
 });

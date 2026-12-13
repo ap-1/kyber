@@ -316,15 +316,16 @@ For a prepared select, pass `placeholders` alongside `ordered`. Drizzle 0.45.2�
 ```ts
 import { Kysely } from "kysely";
 import { PostgresJSDialect } from "kysely-postgres-js";
+import { liveQueries } from "kybersql/kysely";
 
 const ky = new Kysely<{ orm_todos: { id: number; title: string } }>({
   dialect: new PostgresJSDialect({ postgres: other }),
 });
-const first = ky.selectFrom("orm_todos").select(["id", "title as task"]).orderBy("id").limit(1);
+const first = liveQueries(ky).selectFrom("orm_todos").select(["id", "title as task"]).orderBy("id").limit(1);
 await using top = await other.watch(first, { ordered: true });
 ```
 
-Kysely 0.28.17–0.29.x compiles the query, including query plugins. The watching client reads the rows. Result plugins such as `CamelCasePlugin` don't run. Use SQL aliases for the result keys.
+For Kysely 0.28.17–0.29.x, build the select with `liveQueries(ky)`. A plain Kysely select hides its plugins. Kyber supports `CamelCasePlugin`, `WithSchemaPlugin` and `DeduplicateJoinsPlugin`, including plugins added to the select itself. A watch refuses other result transforms: it can read just the changed rows, so it can't run a plugin that needs the whole result.
 
 The client receiving `watch` sets the identity: `sql.as(identity).watch(list, { ordered: true })`. Neither ORM proves uniqueness. End the order with a unique key before passing `ordered: true`.
 

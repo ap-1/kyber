@@ -1,5 +1,6 @@
 // Run against a throwaway database with CREATE EXTENSION kyber.
 import postgres from "kybersql";
+import { liveQueries } from "kybersql/kysely";
 import { drizzle } from "drizzle-orm/postgres-js";
 import { integer, pgTable, text } from "drizzle-orm/pg-core";
 import { Kysely } from "kysely";
@@ -20,7 +21,7 @@ try {
   const ky = new Kysely<{ orm_todos: { id: number; title: string } }>({
     dialect: new PostgresJSDialect({ postgres: other }),
   });
-  const first = ky.selectFrom("orm_todos").select(["id", "title as task"]).orderBy("id").limit(1);
+  const first = liveQueries(ky).selectFrom("orm_todos").select(["id", "title as task"]).orderBy("id").limit(1);
   await using b = await other.watch(first, { ordered: true });
 
   console.log("before", a.data, b.data);

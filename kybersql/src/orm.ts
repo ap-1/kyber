@@ -25,15 +25,20 @@ export function isSelect(value: unknown): value is Select {
 export interface Selection {
   text: string;
   params: unknown[];
+  positional?: boolean;
   map?: (values: unknown) => unknown;
 }
+
+export const kyselyResults = new WeakMap<object, () => Pick<Selection, "map">>();
 
 export async function selection(query: Select, placeholders: Record<string, unknown> | undefined, options: object): Promise<Selection> {
   if ("compile" in query) {
     const compiled = query.compile();
     if (compiled.query.kind !== "SelectQueryNode") throw new TypeError("A live Kysely query must be a select");
     if (placeholders !== undefined) throw new TypeError("Bind Kysely parameters in the select");
-    return { text: compiled.sql, params: [...compiled.parameters] };
+    const result = kyselyResults.get(compiled);
+    if (!result) throw new TypeError("Build the select with liveQueries(db) from kybersql/kysely: a plain Kysely select hides its result plugins");
+    return { text: compiled.sql, params: [...compiled.parameters], ...result() };
   }
 
   // Drizzle 0.45's PostgresJsPreparedQuery.execute calls fillPlaceholders and maps .values()
@@ -56,6 +61,7 @@ export async function selection(query: Select, placeholders: Record<string, unkn
   };
   return {
     text: sql,
+    positional: true,
     params: fillPlaceholders(params, placeholders ?? {}),
     map(values) {
       if (!Array.isArray(values) || values.length !== fields.length)

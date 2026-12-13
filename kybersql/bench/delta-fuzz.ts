@@ -10,6 +10,7 @@ import { drizzle } from "drizzle-orm/postgres-js";
 import { Kysely, sql as k } from "kysely";
 import { PostgresJSDialect } from "kysely-postgres-js";
 import postgres, { Postgres } from "../src/index.ts";
+import { liveQueries } from "../src/kysely.ts";
 
 const base = process.env.FUZZ_PG;
 if (!base) throw new Error("FUZZ_PG names no server");
@@ -179,7 +180,7 @@ const t = pgTable("t", { owner: integer(), tx: text(), j: jsonb() });
 const dr = drizzle(sql).select({ who: t.owner, nested: { text: t.tx, json: t.j } }).from(t)
   .orderBy(t.owner, ...kk.keys.map((name) => d.identifier(name))).limit(7);
 const ky = new Kysely<{ t: { owner: number; tx: string | null } }>({ dialect: new PostgresJSDialect({ postgres: other }) });
-const ks = ky.selectFrom("t").select(["owner as who", "tx"]).orderBy("owner")
+const ks = liveQueries(ky).selectFrom("t").select(["owner as who", "tx"]).orderBy("owner")
   .orderBy(k.join(kk.keys.map((name) => k.ref(name)))).limit(7);
 const dl = await sql.watch(dr, { ordered: true });
 const kl = await other.watch(ks, { ordered: true });
