@@ -152,8 +152,10 @@ const THIN_SIDE = 0.42;
 const MIN_STEP = 5;
 /** A stroke's edge is this many ribbons, each moved by its own noise, laid together as one shape. */
 const EDGES = 2;
-/** How much colour a stroke lays down, the same all along it: only another stroke over it glazes it darker. */
-const TONE = 0.62;
+/** How much colour a stroke's wash lays down, the same all along it: only another stroke over it glazes it darker. */
+const WASH = 0.34;
+/** How much more collects at its rim, as pigment does where a wash dries. */
+const RIM = 0.75;
 
 /** Rounds off a stroke's corners, keeping its ends: two passes of Chaikin's cutting over points at least `MIN_STEP` apart. */
 function smooth(points: Point[]): Point[] {
@@ -194,25 +196,66 @@ function noise(seed: number) {
   };
 }
 
-/** Where a stroke is shaped before it goes on the page, one canvas for every stroke. */
-let layer: HTMLCanvasElement | undefined;
+type Layers = [CanvasRenderingContext2D, CanvasRenderingContext2D];
+
+/** Where a stroke is shaped when it has no layers of its own: its wash, and its rim. */
+let spare: Layers | undefined;
+
+/** How many of the page's own size in pixels the layers strokes keep may take, together. */
+const KEPT_PAGES = 6;
 
 /**
- * A stroke as ink from a broad nib: the ribbon the nib sweeps, its edges moved by smooth noise so they come out soft
- * and uneven. The ribbons are laid together on `layer` as one shape, which goes on the page in one even tone,
- * multiplied onto it, so a stroke is as deep where it crosses itself or the pen moved slowly as anywhere else, and
- * only strokes that cross each other glaze darker. As it ages it dries paler and spreads a little; `alphaAt` then fades it.
+ * Strokes already shaped, with the layers each was shaped on, so a frame only lays them on the page again: a stroke's
+ * shape never changes as it ages, only its alpha. A stroke not painted in a frame is forgotten after it.
  */
-function paintStroke(ctx: CanvasRenderingContext2D, stroke: Stroke, dark: boolean, age: number, alpha: number) {
-  const [color] = swatchStops(stroke.color, dark);
+interface Shaped {
+  strokes: Map<Stroke, { key: string; layers: Layers; x: number; y: number; frame: number }>;
+  pixels: number;
+  frame: number;
+}
+
+function forgetUnpainted(shaped: Shaped) {
+  for (const [stroke, kept] of shaped.strokes) {
+    if (kept.frame === shaped.frame) continue;
+    shaped.pixels -= kept.layers[0].canvas.width * kept.layers[0].canvas.height * 2;
+    shaped.strokes.delete(stroke);
+  }
+  shaped.frame++;
+}
+
+function layersOf(ctx: CanvasRenderingContext2D): Layers {
+  return [0, 1].map(() => ctx.canvas.ownerDocument.createElement('canvas').getContext('2d')!) as Layers;
+}
+
+/**
+ * A stroke as watercolour from a broad nib: the ribbon the nib sweeps, its edges moved by smooth noise so they come out
+ * uneven, laid together as one shape. It goes on the page as a pale, even wash, with pigment pooled in a darker rim
+ * along its edge: the shape minus a blur of itself, so the rim follows every curve and a stroke that crosses itself
+ * keeps one tone inside. Both are multiplied onto the page, so only strokes that cross each other glaze darker. As it
+ * ages it dries paler; `alphaAt` then fades it. `points` is as much of it as has played.
+ */
+function paintStroke(ctx: CanvasRenderingContext2D, shaped: Shaped, stroke: Stroke, points: Point[], dark: boolean, age: number, alpha: number) {
   const dry = Math.min(1, Math.max(0, (age - 2000) / 38_000));
+  const tone = (1 - 0.4 * dry) * alpha;
+  const t = ctx.getTransform();
+  const { width, height } = ctx.canvas;
+  const last = points[points.length - 1]!;
+  const key = `${points.length} ${last.x} ${last.y} ${dark} ${t.a} ${t.e} ${t.f} ${width} ${height}`;
+  let kept = shaped.strokes.get(stroke);
+  if (kept?.key === key) {
+    kept.frame = shaped.frame;
+    lay(ctx, kept.layers, kept.x, kept.y, dark, tone);
+    return;
+  }
+
+  const [color] = swatchStops(stroke.color, dark);
   const half = (stroke.width * NIB_SCALE) / 2;
   const nx = Math.cos(NIB_ANGLE) * half;
   const ny = Math.sin(NIB_ANGLE) * half;
   const hair = half * THIN_SIDE;
-  const amp = half * (0.2 + 0.1 * dry);
-  const pts = smooth(stroke.points);
-  const first = stroke.points[0]!;
+  const amp = half * 0.2;
+  const pts = smooth(points);
+  const first = points[0]!;
   const seed = (first.x * 31 + first.y * 17 + stroke.width) % 997;
   const shapes: Path2D[] = [];
 
@@ -261,9 +304,9 @@ function paintStroke(ctx: CanvasRenderingContext2D, stroke: Stroke, dark: boolea
     }
   }
 
-  // The stroke's box on the page, in device pixels: the transform only scales and moves.
-  const t = ctx.getTransform();
-  const reach = half + amp + 2;
+  // The stroke's box on the page, in device pixels, with room for the rim's blur: the transform only scales and moves.
+  const soften = Math.max(1.5, half * 0.5);
+  const reach = half + amp + 2 + soften * 2;
   let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
   for (const p of pts) {
     x0 = Math.min(x0, p.x - reach);
@@ -271,30 +314,58 @@ function paintStroke(ctx: CanvasRenderingContext2D, stroke: Stroke, dark: boolea
     x1 = Math.max(x1, p.x + reach);
     y1 = Math.max(y1, p.y + reach);
   }
-  const { width, height } = ctx.canvas;
   const bx = Math.max(0, Math.floor(t.a * x0 + t.e));
   const by = Math.max(0, Math.floor(t.d * y0 + t.f));
   const bw = Math.min(width, Math.ceil(t.a * x1 + t.e)) - bx;
   const bh = Math.min(height, Math.ceil(t.d * y1 + t.f)) - by;
   if (bw <= 0 || bh <= 0) return;
 
-  layer ??= ctx.canvas.ownerDocument.createElement('canvas');
-  if (layer.width < width || layer.height < height) {
-    layer.width = Math.max(layer.width, width);
-    layer.height = Math.max(layer.height, height);
-  }
-  const lay = layer.getContext('2d')!;
-  lay.setTransform(1, 0, 0, 1, 0, 0);
-  lay.clearRect(bx, by, bw, bh);
-  lay.setTransform(t);
-  lay.fillStyle = color;
-  for (const shape of shapes) lay.fill(shape, 'nonzero');
+  // The stroke's own layers, while the canvas keeps fewer than `KEPT_PAGES` of itself; else the spare pair, shaped every frame.
+  let layers: Layers;
+  if (kept) {
+    shaped.pixels += (bw * bh - kept.layers[0].canvas.width * kept.layers[0].canvas.height) * 2;
+    layers = kept.layers;
+  } else if (shaped.pixels + bw * bh * 2 <= KEPT_PAGES * width * height) {
+    shaped.pixels += bw * bh * 2;
+    layers = layersOf(ctx);
+    kept = { key, layers, x: bx, y: by, frame: shaped.frame };
+    shaped.strokes.set(stroke, kept);
+  } else layers = spare ??= layersOf(ctx);
+  if (kept) Object.assign(kept, { key, x: bx, y: by, frame: shaped.frame });
 
+  // Sized to the stroke's box, not the page: a filter works over the whole canvas it reads.
+  const [wash, rim] = layers;
+  for (const l of layers) {
+    if (l.canvas.width !== bw || l.canvas.height !== bh) {
+      l.canvas.width = bw;
+      l.canvas.height = bh;
+    } else {
+      l.setTransform(1, 0, 0, 1, 0, 0);
+      l.clearRect(0, 0, bw, bh);
+    }
+  }
+  wash.setTransform(t.a, 0, 0, t.d, t.e - bx, t.f - by);
+  wash.fillStyle = color;
+  for (const shape of shapes) wash.fill(shape, 'nonzero');
+  // The rim: the wash, less a blur of itself, which takes away all but a band along the edge.
+  rim.drawImage(wash.canvas, 0, 0);
+  rim.globalCompositeOperation = 'destination-out';
+  rim.filter = `blur(${soften * t.a}px)`;
+  rim.drawImage(wash.canvas, 0, 0);
+  rim.globalCompositeOperation = 'source-over';
+  rim.filter = 'none';
+  lay(ctx, layers, bx, by, dark, tone);
+}
+
+/** A stroke's wash and rim, multiplied onto the page at `tone`. */
+function lay(ctx: CanvasRenderingContext2D, [wash, rim]: Layers, x: number, y: number, dark: boolean, tone: number) {
   ctx.save();
   ctx.setTransform(1, 0, 0, 1, 0, 0);
-  ctx.globalAlpha = TONE * (1 - 0.4 * dry) * alpha;
   ctx.globalCompositeOperation = dark ? 'screen' : 'multiply';
-  ctx.drawImage(layer, bx, by, bw, bh, bx, by, bw, bh);
+  ctx.globalAlpha = WASH * tone;
+  ctx.drawImage(wash.canvas, x, y);
+  ctx.globalAlpha = RIM * tone;
+  ctx.drawImage(rim.canvas, x, y);
   ctx.restore();
 }
 
@@ -379,6 +450,7 @@ export class SharedCanvas {
   #opts: SharedCanvasOptions;
   #dark: boolean;
   #scene = new Scene();
+  #shaped: Shaped = { strokes: new Map(), pixels: 0, frame: 0 };
   #clientId = `c_${Math.random().toString(36).slice(2, 10)}`;
   #view = { ox: 0, oy: 0 };
   #pen = {
@@ -734,8 +806,9 @@ export class SharedCanvas {
       }
       if (shown !== s.points) playing = true;
       else if (s.plays !== undefined && s.ended) s.plays = undefined;
-      paintStroke(ctx, { ...s, points: shown }, this.#dark, now - s.born, alphaAt(s, now));
+      paintStroke(ctx, this.#shaped, s, shown, this.#dark, now - s.born, alphaAt(s, now));
     }
+    forgetUnpainted(this.#shaped);
     ctx.globalAlpha = 1;
     const empty = this.#scene.strokes.length === 0;
     if (empty !== this.empty) {
