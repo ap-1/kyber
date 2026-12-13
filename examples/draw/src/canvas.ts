@@ -10,7 +10,7 @@ export * from './world.ts';
 
 const FADE_MS = 15_000;
 /** A press is a `clicked` until the pointer moves this many screen pixels. */
-const DRAG_AFTER_PX = 3;
+const DRAG_AFTER_PX = 4;
 const CURSOR_EVERY_MS = 50;
 const CURSOR_TTL_MS = 4500;
 /**
@@ -58,6 +58,7 @@ export function swatchStops(name: ColorName, dark: boolean): [string, string] {
 
 export interface LogRow {
   id: number;
+  batchId: number;
   type: DrawEventType;
   data: EventData;
   txid?: string;
@@ -241,12 +242,18 @@ function paintStroke(ctx: CanvasRenderingContext2D, stroke: Stroke, dark: boolea
   ctx.globalAlpha = WASH * (1 - 0.4 * dry) * alpha;
   ctx.globalCompositeOperation = dark ? 'screen' : 'multiply';
 
-  if (pts.length === 1) {
+  const dot =
+    pts.length === 1 ||
+    (pts.length === 2 && Math.hypot(pts[1]!.x - pts[0]!.x, pts[1]!.y - pts[0]!.y) < MIN_STEP);
+  if (dot) {
     const p = pts[0]!;
-    for (let k = 0; k < WASHES - 1; k++) {
+    const rxBase = Math.max(half, 3.2);
+    const ryBase = Math.max(half * 0.72, 2.6);
+    ctx.globalAlpha = Math.min(1, WASH * 1.15) * (1 - 0.35 * dry) * alpha;
+    for (let k = 0; k < WASHES; k++) {
       const n = noise(seed + k * 13);
       ctx.beginPath();
-      ctx.ellipse(p.x, p.y, half * (0.9 + 0.25 * n(k)), half * (0.5 + 0.2 * n(k + 3)), NIB_ANGLE, 0, Math.PI * 2);
+      ctx.ellipse(p.x, p.y, rxBase * (0.92 + 0.22 * n(k)), ryBase * (0.85 + 0.22 * n(k + 3)), NIB_ANGLE, 0, Math.PI * 2);
       ctx.fill();
     }
     ctx.globalCompositeOperation = 'source-over';
@@ -414,6 +421,7 @@ export class SharedCanvas {
   #frame = 0;
   #events?: EventSource;
   #lastId = 0;
+  #batchSeq = 0;
   #closed = false;
   #retry = 0;
   #cleanup: Array<() => void> = [];
@@ -430,7 +438,11 @@ export class SharedCanvas {
     on('pointerdown', (e) => {
       // the main button alone draws, once the strokes already there have arrived
       if (e.button !== 0 || this.#pen.drawing || !this.loaded) return;
-      canvas.setPointerCapture(e.pointerId);
+      try {
+        canvas.setPointerCapture(e.pointerId);
+      } catch {
+        // synthetic or non-captured pointer events still draw normally
+      }
       this.#moveTo(this.#at(e), e.timeStamp);
       this.#begin('pointer');
     });
@@ -584,6 +596,24 @@ export class SharedCanvas {
     if (this.#pen.drawing === 'key') this.#end();
   }
 
+  /** Clears the shared canvas for every connected visitor. */
+  async clear(authHeader?: string) {
+    this.#scene.apply(this.#clientId, 'canvas_cleared', {}, Date.now());
+    this.#repaint();
+    this.#changed();
+    const headers: Record<string, string> = { 'content-type': 'application/json' };
+    if (authHeader) headers.authorization = authHeader;
+    try {
+      return await fetch(`${this.#opts.api}/clear`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ sentAt: Date.now(), clientId: this.#clientId }),
+      });
+    } catch {
+      return undefined;
+    }
+  }
+
   destroy() {
     this.#closed = true;
     clearTimeout(this.#retry);
@@ -614,19 +644,25 @@ export class SharedCanvas {
       this.status = { state: 'live', pg: f.pg, kyber: f.kyber, subscribers: f.subscribers };
     } else if (f.kind === 'batch' && f.events) {
       const sentAt = f.sent?.[this.#clientId];
+      const batchId = ++this.#batchSeq;
       for (const r of f.events) {
         if (r.id <= this.#lastId) continue;
         this.#lastId = r.id;
         const mine = r.client === this.#clientId;
+        const rttMs =
+          mine && sentAt !== undefined
+            ? Math.max(1, Math.round(Date.now() - sentAt))
+            : Math.max(1, Math.round(this.#serverNow() - r.at));
         this.log.push({
           id: r.id,
+          batchId,
           type: r.type,
           data: r.data,
           txid: f.txid,
-          rttMs: mine && sentAt !== undefined ? Math.max(1, Date.now() - sentAt) : undefined,
+          rttMs,
         });
         // This page drew its own strokes as it sent them; another visitor's plays from when it was written.
-        if (mine) continue;
+        if (mine && r.type !== 'canvas_cleared') continue;
         const pen = this.#scene.pens.get(r.client ?? 'peer');
         const going = pen?.stroke;
         const before = going?.points[going.points.length - 1]?.t;

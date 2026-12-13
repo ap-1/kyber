@@ -614,15 +614,14 @@ export function HomeLanding() {
             <span className="kh-demo-status" data-state={demoStatus.state}>
               <i className="kd-dot" aria-hidden="true" />
               {demoStatus.state === 'live'
-                ? `Postgres ${demoStatus.pg ?? ''} · kyber ${demoStatus.kyber ?? ''}`.trim()
+                ? `Postgres ${demoStatus.pg ?? ''} · kyber ${demoStatus.kyber ?? ''} · GCE us-west2`.trim()
                 : demoStatus.state === 'connecting'
                   ? 'Connecting to Postgres…'
                   : 'Demo backend offline'}
             </span>
           </div>
           <p>
-            Each stroke inserts into Postgres on the left; <code>node tail-prod.ts</code> streams the committed rows on the
-            right.
+            Draw or click to commit rows to Postgres; <code>node tail-prod.ts</code> streams each transaction live.
           </p>
         </header>
         <HeroDemo onStatus={setDemoStatus} />

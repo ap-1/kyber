@@ -55,8 +55,9 @@ if (!DATABASE_URL) {
   process.exit(1);
 }
 const PORT = Number(process.env.PORT ?? 3415);
-/** A page that sends this key may clear the canvas for everyone; without it set, nobody can from a page. */
+/** When `REQUIRE_CLEAR_KEY=1`, only requests presenting `CLEAR_KEY` may clear the canvas; otherwise any visitor may. */
 const CLEAR_KEY = process.env.CLEAR_KEY;
+const REQUIRE_CLEAR_KEY = process.env.REQUIRE_CLEAR_KEY === '1';
 const HOST = process.env.HOST ?? '127.0.0.1';
 // dist/ beside server.ts, or beside dist-server/ for the bundled server.js.
 const STATIC = path.resolve(
@@ -373,11 +374,30 @@ function openStream(req: http.IncomingMessage, res: http.ServerResponse, ip: str
 
 const digest = (s: string) => createHash('sha256').update(s).digest();
 
-/** Clears the canvas on every page, as `clear.ts` does, for a page that holds the clear key. */
-async function clearCanvas(req: http.IncomingMessage, res: http.ServerResponse) {
-  const sent = /^Bearer (.+)$/.exec(String(req.headers.authorization ?? ''))?.[1];
-  if (!CLEAR_KEY || !sent || !timingSafeEqual(digest(sent), digest(CLEAR_KEY))) return res.writeHead(403).end();
-  await sql`insert into events (type, data, client) values ('canvas_cleared', '{}', 'admin')`.catch((err) => fail('clear', err));
+/** Clears the canvas on every page, rate-limited per IP (and gated by `CLEAR_KEY` when `REQUIRE_CLEAR_KEY=1`). */
+async function clearCanvas(req: http.IncomingMessage, res: http.ServerResponse, ip: string) {
+  if (REQUIRE_CLEAR_KEY) {
+    const sent = /^Bearer (.+)$/.exec(String(req.headers.authorization ?? ''))?.[1];
+    if (!CLEAR_KEY || !sent || !timingSafeEqual(digest(sent), digest(CLEAR_KEY))) return res.writeHead(403).end();
+  } else if (!allowIp(ip) || !allowGlobal()) {
+    return res.writeHead(429).end();
+  }
+  let body: { sentAt?: unknown; clientId?: unknown } = {};
+  try {
+    const raw = await readBody(req);
+    if (raw) body = JSON.parse(raw);
+  } catch {
+    // empty or non-JSON body is fine
+  }
+  const clientId = typeof body.clientId === 'string' && /^[\w-]{1,24}$/.test(body.clientId) ? body.clientId : 'visitor';
+  const [row] = await sql<{ txid: string }[]>`
+    insert into events (type, data, client) values ('canvas_cleared', '{}', ${clientId})
+    returning pg_current_xact_id()::text as txid
+  `.catch((err) => fail('clear', err));
+  if (row && typeof body.sentAt === 'number') {
+    sentAt.set(row.txid, new Map([[clientId, body.sentAt]]));
+    if (sentAt.size > 400) sentAt.delete(sentAt.keys().next().value!);
+  }
   res.writeHead(204).end();
 }
 
@@ -458,7 +478,7 @@ async function main() {
         return res.end(gzip ? doc.gz : doc.text);
       }
       if (req.method === 'POST' && url.pathname === '/api/demo/events') return void takeEvents(req, res, ip);
-      if (req.method === 'POST' && url.pathname === '/api/demo/clear') return void clearCanvas(req, res);
+      if (req.method === 'POST' && url.pathname === '/api/demo/clear') return void clearCanvas(req, res, ip);
       if (req.method === 'GET') return void serveFile(url.pathname, res);
       res.writeHead(404).end();
     })
