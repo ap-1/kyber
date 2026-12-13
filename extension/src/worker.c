@@ -4081,7 +4081,7 @@ core_ring_try_delta(LiveQuery *q, const KyberRingTxnHeader *hdr, const char *cha
 			if ((oldp != NULL && HeapTupleHeaderGetNatts(oldp->t_data) > desc->natts) ||
 				(newp != NULL && HeapTupleHeaderGetNatts(newp->t_data) > desc->natts))
 				return false;
-			kc = kyber_change_make(desc, newp, oldp, ch.op == KYBER_OP_INSERT, hdr->xid, ev_lsn);
+			kc = kyber_change_make(desc, newp, oldp, ch.op == KYBER_OP_INSERT, false, hdr->xid, ev_lsn);
 			ok = is_driving ? kyber_delta_note(q->id, kc, desc) : kyber_delta_note_sec(q->id, sec_idx, kc, desc);
 			kyber_change_release(kc);
 			if (!ok)
@@ -8264,7 +8264,7 @@ delta_finish(LiveQuery *q, Snapshot snap)
 	 * A key the result does not hold goes from the read set: a later change to that row need not
 	 * reach it. Changes still waiting may be about one, so it stays until they are applied.
 	 */
-	if (!using_core_ring && dctx != NULL && !delta_has_changes(d))
+	if (!using_core_ring && dctx != NULL && !delta_has_changes(d) && !kyber_delta_grouped(q->kept->delta))
 		foreach(lc, o->touched)
 		{
 			const char *key = lfirst(lc);
@@ -8667,6 +8667,9 @@ delta_register(LiveQuery *q, LiveResult *result)
 {
 	bool		on = result->keys != NULL;
 
+	/* The commit ring is matched by a row's key, which a group's is not. */
+	if (on && using_core_ring && kyber_delta_grouped(q->kept->delta))
+		on = false;
 	if (on && !using_core_ring)
 	{
 		const AttrNumber *keyatts;
@@ -8677,7 +8680,8 @@ delta_register(LiveQuery *q, LiveResult *result)
 		int			nsec = kyber_delta_nsec(q->kept->delta);
 		int			s;
 
-		on = kyber_decoder_delta(dctx, q->id, driving, ndriving, nkeys, keyatts, keytypes);
+		/* A group's key is not a row's: the read set keeps its rows' keys as its run wrote them. */
+		on = kyber_decoder_delta(dctx, q->id, driving, ndriving, kyber_delta_grouped(q->kept->delta) ? -1 : nkeys, keyatts, keytypes);
 		if (on)
 		{
 			for (s = 0; s < nsec; s++)

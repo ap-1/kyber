@@ -1532,7 +1532,7 @@ kyber_decoder_delta(LogicalDecodingContext *ctx, int64 id, const Oid *relids, in
 			if (lfirst(oc) != rel && ((DRel *) lfirst(oc))->driving && ((DRel *) lfirst(oc))->relid == rel->relid)
 				found = -1;
 		/* Each partition's key is the classification's: the same columns, by the same numbers. */
-		if (rel->mode == 'K' &&
+		if (nkeys >= 0 && rel->mode == 'K' &&
 			(rel->nkeyatts != nkeys || memcmp(rel->keyatts, keyatts, sizeof(AttrNumber) * nkeys) != 0 || memcmp(rel->keytypes, keytypes, sizeof(Oid) * nkeys) != 0))
 			found = -1;
 		if (found < 0)
@@ -2592,7 +2592,7 @@ hand_over(State *st, Watcher *w, ChangeView *v)
 	if (w->sub->noted_stamp == st->stamp)
 		return true;
 	if (v->change == NULL)
-		v->change = kyber_change_make(v->desc, v->newt, v->oldt, v->insert, st->xid, st->txn->end_lsn);
+		v->change = kyber_change_make(v->desc, v->newt, v->oldt, v->insert, v->whole_old || v->relation->rd_rel->relreplident == REPLICA_IDENTITY_FULL, st->xid, st->txn->end_lsn);
 	if (w->rel->driving)
 	{
 		if (!kyber_delta_note(w->sub->id, v->change, v->desc))

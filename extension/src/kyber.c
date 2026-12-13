@@ -59,6 +59,7 @@ int			kyber_rerun_max_share = 10;
 bool		kyber_delta_path = true;
 int			kyber_delta_check_seconds = 60;
 int			kyber_delta_probation = 64;
+bool		kyber_delta_groups = true;
 int			kyber_delta_scrub_share = 2;
 int			kyber_pass_gap_ms = -1;
 char	   *kyber_core_mode = "auto";
@@ -143,6 +144,10 @@ _PG_init(void)
 							 "Whether the worker applies a change to a result it holds, where a query's plan allows, instead of running the query.",
 							 "Read by the worker: per database with ALTER DATABASE, then a new worker; or in the configuration file, then a reload.",
 							 &kyber_delta_path, true, PGC_SUSET, 0, NULL, NULL, NULL);
+	DefineCustomBoolVariable("kyber.delta_aggregates",
+							 "Whether the worker applies a change to an aggregate statement's result by its group, instead of running the statement.",
+							 "Read by the worker, as kyber.delta_path is, which it is under: off, a statement with an aggregate, GROUP BY or HAVING runs on every commit that reaches it.",
+							 &kyber_delta_groups, true, PGC_SUSET, 0, NULL, NULL, NULL);
 	DefineCustomIntVariable("kyber.delta_check_seconds",
 							"How often the worker runs a query that took changes since its last check, to hold the result it built against a real one; 0 for never.",
 							"Read by the worker. A difference is logged, counted in kyber.server() as delta_mismatches, and repaired.",

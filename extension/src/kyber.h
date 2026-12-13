@@ -63,6 +63,7 @@ extern int kyber_rerun_delay_warn_after;
 extern bool kyber_delta_path;
 extern int kyber_delta_check_seconds;
 extern int kyber_delta_probation;
+extern bool kyber_delta_groups;
 extern int kyber_delta_scrub_share;
 extern int kyber_pass_gap_ms;
 extern char *kyber_core_mode;
@@ -373,6 +374,7 @@ typedef struct KyberChange
 	bool		insert;
 	HeapTuple	newt;			/* whole but for unchanged TOASTed values, which stay pointers; NULL for a deletion */
 	HeapTuple	oldt;			/* the replica identity of the row it replaced; NULL when that is the new row's */
+	bool		whole_old;		/* oldt is the row whole, by REPLICA IDENTITY FULL or a tracked table's trigger */
 	Size		size;
 } KyberChange;
 
@@ -413,7 +415,7 @@ extern uint64 kyber_row_append(StringInfo s, uint64 hash, const char *value, boo
 extern bool kyber_delta_note(int64 id, KyberChange *change, TupleDesc desc);
 extern bool kyber_delta_note_sec(int64 id, int sec_idx, KyberChange *change, TupleDesc desc);
 
-extern KyberChange *kyber_change_make(TupleDesc desc, HeapTuple newt, HeapTuple oldt, bool insert, TransactionId xid, XLogRecPtr lsn);
+extern KyberChange *kyber_change_make(TupleDesc desc, HeapTuple newt, HeapTuple oldt, bool insert, bool whole_old, TransactionId xid, XLogRecPtr lsn);
 extern void kyber_change_release(KyberChange *change);
 extern Size kyber_change_bytes(void);
 extern DeltaPlan *kyber_delta_classify(SPIPlanPtr plan, MemoryContext parent);
@@ -443,6 +445,7 @@ extern void kyber_delta_sec_unprobeable(DeltaPlan *plan, int sec_idx);
 extern bool kyber_delta_sec_probeable(DeltaPlan *plan, int sec_idx);
 extern bool kyber_delta_tuple_key(DeltaPlan *plan, int sec_idx, HeapTuple tuple, StringInfo key);
 extern bool kyber_delta_has_limit(DeltaPlan *plan);
+extern bool kyber_delta_grouped(DeltaPlan *plan);
 extern bool kyber_delta_is_toast(DeltaPlan *plan, Oid relid);
 extern bool kyber_delta_decode_key(DeltaPlan *plan, const char *key, Datum *values_out);
 extern uint64 kyber_delta_gen(DeltaPlan *plan);
