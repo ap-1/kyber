@@ -4,8 +4,8 @@ export interface PageRequest<R> {
   /** The last row of the original window, before live edits. Undefined at the start. */
   after: R | undefined;
   limit: number;
-  /** Pass these to watch(), including when watching a Standard Query. */
-  watch: { signal: AbortSignal; onValue(rows: readonly R[]): void; onError(error: unknown): void };
+  /** Pass to watch() so close() can cancel a page still opening. */
+  watch: { signal: AbortSignal };
 }
 
 export interface LivePages<R> extends AsyncDisposable {
@@ -56,14 +56,16 @@ export async function watchPages<R extends object>(
     if (closing) return;
     failure = error;
     void close();
-    if (options.onError) options.onError(error);
-    else process.emitWarning(String(error));
+    if (!options.onError) process.emitWarning(String(error));
+    else void Promise.resolve().then(() => options.onError!(error)).catch(e => process.emitWarning(String(e)));
   }
   function check() {
     if (failure !== undefined) throw failure;
     if (closing || current?.status === "closed") throw new LiveError("The live pages are closed");
   }
-  function publish(rows: readonly R[]) {
+  function publish(rows: readonly R[], replaced = false) {
+    if (rows.length > limit) return fail(new LiveError("The page query returned more rows than its limit"));
+    if (!replaced && data.length === rows.length && data.every((row, i) => row === rows[i])) return;
     data = rows.slice();
     // A short first result has no continuation yet. Remember the first full one.
     if (!boundary && rows.length === limit) boundary = rows[limit - 1];
@@ -74,32 +76,34 @@ export async function watchPages<R extends object>(
       fail(error);
     }
   }
+  // sync() or a failed switch may already have published a newer value than a queued
+  // batch. Read the watch itself, never replay that batch over a later snapshot.
+  async function follow(page: LiveQuery<R[], true>) {
+    try {
+      for await (const _ of page.batches()) {
+        if (closing || current !== page) return;
+        if (!moving) publish(page.data);
+      }
+    } catch (error) {
+      if (!closing && current === page) fail(error);
+    }
+  }
   async function install(cursor: R | undefined, n: number) {
     check();
     if (!Number.isSafeInteger(n)) throw new RangeError("The window limit is too large");
     const previous = current;
     let next: LiveQuery<R[], true> | undefined;
     try {
-      next = await open({
-        after: cursor, limit: n,
-        watch: {
-          signal: controller.signal,
-          onValue(rows) {
-            if (next && current === next && !moving && !closing) publish(rows);
-          },
-          onError(error) {
-            if (next && current === next) fail(error);
-          },
-        },
-      });
+      next = await open({ after: cursor, limit: n, watch: { signal: controller.signal } });
       check();
+      if (next === previous) throw new LiveError("Each page needs a new watch");
       // Freeze the old window BEFORE asking for this barrier. Even when joining a shared
       // subscription on a standby, the new window must cover all commits already shown.
       if (previous) await next.sync();
       check();
       if (next.data.length > n) throw new LiveError("The page query returned more rows than its limit");
     } catch (error) {
-      await next?.close();
+      if (next !== previous) await next?.close();
       moving = undefined;
       if (previous && !closing) publish(previous.data);
       throw error;
@@ -107,10 +111,11 @@ export async function watchPages<R extends object>(
     current = next;
     after = cursor;
     limit = n;
-    boundary = next.initialData[n - 1];
+    boundary = next.initialData[n - 1] ?? next.data[n - 1];
     moving = undefined;
+    void follow(next);
     if (previous) {
-      publish(next.data);
+      publish(next.data, true);
       await previous.close();
       check();
     } else data = next.data.slice();
@@ -139,7 +144,11 @@ export async function watchPages<R extends object>(
         if (page === current) throw error;
       }
       check();
-      if (current === page && !pending) return;
+      if (current === page && !pending) {
+        publish(page.data);
+        check();
+        return;
+      }
     }
   }
 
