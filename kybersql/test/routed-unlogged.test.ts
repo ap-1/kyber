@@ -17,10 +17,16 @@ import { proxy, type Proxy } from "./helpers.ts";
 const routed = process.env.KYBER_TEST_ROUTED;
 const bin = process.env.KYBER_TEST_BIN;
 const base = Number(process.env.KYBER_TEST_PORT ?? 0);
-const skip = routed || (bin && base) ? false : "KYBER_TEST_BIN and KYBER_TEST_PORT name no Postgres to make clusters with";
+const run = (tool: string, ...args: string[]) => execFileSync(`${bin}/${tool}`, args, { env: { ...process.env, LANG: "en_US.UTF-8" }, stdio: ["ignore", "pipe", "pipe"] }).toString();
+// A made standby before Postgres 16 refuses every live query, the ordinary table's too.
+const version = !routed && bin ? Number(run("pg_config", "--version").match(/PostgreSQL (\d+)/)![1]) : 0;
+const skip = routed
+  ? false
+  : !bin || !base
+    ? "KYBER_TEST_BIN and KYBER_TEST_PORT name no Postgres to make clusters with"
+    : version < 16 && "live queries on a standby need Postgres 16";
 const table = `routed_unlogged_${process.pid}`;
 
-const run = (tool: string, ...args: string[]) => execFileSync(`${bin}/${tool}`, args, { env: { ...process.env, LANG: "en_US.UTF-8" }, stdio: ["ignore", "pipe", "pipe"] }).toString();
 const start = (dir: string, port: number) => {
   try {
     run("pg_ctl", "-D", dir, "-o", `-p ${port} -k /tmp`, "-l", `${dir}.log`, "-w", "start");
