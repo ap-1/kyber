@@ -1,84 +1,233 @@
-# Kyber
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="brand/readme-logo-dark.svg">
+    <img alt="Kyber" src="brand/readme-logo-light.svg" width="209">
+  </picture>
+</h1>
 
-Live queries for Postgres. A query's result arrives once, then again as row events after every commit that changes it.
+<p align="center">
+  <strong>Live queries for Postgres</strong>
+</p>
 
-> [!IMPORTANT]
-> Kyber is a preview. It runs on self-hosted Postgres 14 to 19, as an extension you install yourself. It is server-side only: your app's server holds each live query, and your app serves the results to its own clients.
+<p align="center">
+  <a href="docs/quickstart.md">Quickstart</a> &nbsp;·&nbsp;
+  <a href="https://kybersql.com/docs">Docs</a> &nbsp;·&nbsp;
+  <a href="https://kybersql.com/whitepaper">Whitepaper</a> &nbsp;·&nbsp;
+  <a href="https://draw.kybersql.com">Live demo</a>
+</p>
 
-```ts
-import postgres from "kybersql";
+Kyber is a Postgres extension designed to make any `SELECT` live, including joins, aggregates, CTEs, and window functions. Subscribe over ordinary SQL from any Postgres driver, or use the first-party TypeScript driver.
 
-const sql = postgres(process.env.DATABASE_URL);
-const owner = "ada";
-
-await using live = await sql<{ id: number; title: string }[]>`select id, title from todos where owner = ${owner} order by id`.watch({
-  key: (todo) => todo.id, // what identifies a row, so an update reads as a change
-  onAdded: (e) => console.log("added", e.newIndex, e.row),
-  onChanged: (e) => console.log("changed", e.oldIndex, e.newIndex, e.row),
-  onRemoved: (e) => console.log("removed", e.oldIndex, e.row),
-});
-console.log("first result", live.data); // live.data stays current as commits change it
-```
-
-With that running, these writes in `psql` print the lines below. Bob's row is outside the result, so it prints nothing.
-
-```sql
-insert into todos values (2, 'ada', 'Ship it');
-update todos set title = 'Write the quickstart' where id = 1;
-insert into todos values (3, 'bob', 'Not for ada');
-delete from todos where id = 2;
-```
-
-```
-first result [ { id: 1, title: 'Write the docs' } ]
-added 1 { id: 2, title: 'Ship it' }
-changed 0 0 { id: 1, title: 'Write the quickstart' }
-removed 1 { id: 2, title: 'Ship it' }
-```
+- ⚡ **No polling.** Postgres pushes updates on commit.
+- 🎯 **Smart invalidation.** Kyber skips unrelated writes by tracking the rows and index ranges each query reads.
+- 🌊 **Granular change streams.** Postgres sends only row-level edits on commit, not the full result.
+- 🔐 **Row-level security.** Postgres applies each subscriber's access policies.
+- 🌐 **Any language or driver.** Subscribe over plain SQL from any Postgres client.
+- 🔌 **First-party TypeScript driver.** Use `kybersql` as a drop-in for postgres.js to add typed `.watch()` streams.
 
 ## How it works
 
-The `kyber` extension does the work inside Postgres. The `kybersql` driver reads the results over an ordinary connection.
+Everything runs inside Postgres, with no sidecar or sync engine. A background worker decodes the write-ahead log, reruns affected queries as each subscriber's role, and sends row edits.
 
-- **What a query read.** Each run records the index ranges its scans covered and the keys of the rows it returned, inside row-level security policies and function bodies too.
-- **What a commit wrote.** One background worker per database decodes the WAL and matches each commit against those records. A commit that touches nothing a query read runs nothing.
-- **What reaches the client.** The worker runs each query a commit reached again, as the subscriber's role, whole or for the changed rows alone, and sends only the rows that changed.
+For [eligible single-table queries](docs/design.md#the-delta-path), Postgres probes changed rows and merges them into the previous result. Full runs verify merged states and repair any mismatch, since Postgres did not return them whole. Read the [whitepaper](https://kybersql.com/whitepaper) for architecture and benchmarks.
 
-Any `SELECT` can be live. A query that reads something no commit reports, such as `now()` or `random()`, is refused with the reason.
+## TypeScript driver
 
-## Server-side by design
+The first-party driver, [`kybersql`](kybersql/README.md), is a drop-in replacement for postgres.js. It manages subscriptions, decodes Postgres types, and turns raw edits into typed row events.
 
-Kyber stops at the server. A live query is held by your app's server process, which serves its results to browsers and other clients through the API it already has, such as a WebSocket or server-sent events. Kyber has no browser client, no auth layer and no API framework. Who may watch what is decided by your app, and by Postgres's own roles and row-level security, which `sql.as()` runs each live query under.
+### Streaming row changes
 
-## Install
+Watch the top two players by total score. A `key` lets Kyber recognize a player when their score changes:
 
-Build the extension against your Postgres, then create it in each database that runs live queries:
+```ts
+// leaderboard.ts
+import postgres from "kybersql";
 
-```sh
-make -C extension && sudo make -C extension install    # the pg_config on PATH picks the Postgres
+const sql = postgres(process.env.DATABASE_URL);
+type Score = { player: string; total: number };
+
+const query = sql<Score[]>`
+  select player, sum(points)::int as total
+  from scores
+  group by player
+  order by total desc, player
+  limit 2
+`;
+
+for await (const event of await query.watch({ key: row => row.player })) {
+  const row = event.row;
+  if (event.kind === "added") console.log("added", row.player, row.total);
+  if (event.kind === "removed") console.log("removed", row.player, row.total);
+  if (event.kind === "changed") {
+    console.log("changed", row.player, event.previous.total, "→", row.total);
+  }
+}
 ```
+
+<details>
+<summary>Setup for this example</summary>
+
+Install the [Postgres extension](docs/quickstart.md#a-postgres-with-kyber) and the [TypeScript driver](docs/quickstart.md#a-live-query-from-node). Save the code above as `leaderboard.ts`.
+
+Export `DATABASE_URL` in both terminals. In `psql`, create the table and add three scores:
 
 ```sql
-ALTER SYSTEM SET wal_level = logical;   -- before Postgres 19, then restart Postgres
-CREATE EXTENSION kyber;
+create table scores (
+  player text not null,
+  points int not null
+);
+
+insert into scores values
+  ('Ada', 90), ('Lin', 80), ('Jo', 75);
 ```
 
-The [quickstart](docs/quickstart.md) goes from nothing to a live query, every step with its output.
+</details>
 
-## Docs
+Run `node leaderboard.ts` with Node 24 or later. In another terminal, give Jo 25 points and Ada 5:
 
-| Page | What it covers |
-| --- | --- |
-| [Quickstart](docs/quickstart.md) | Install, create the extension, watch a query |
-| [Should I use this?](docs/should-i-use-this.md) | Kyber beside polling, LISTEN/NOTIFY, Supabase Realtime, Neon Realtime, Electric, Zero, Convex and Hasura |
-| [Production](docs/production.md) | The settings to know, who may run live queries, a standby, memory, monitoring, upgrades |
-| [Many subscribers and games](docs/many-subscribers.md) | One live query for thousands of sockets, access at join, per-tick state |
-| [The driver](kybersql/README.md) | `kybersql`: queries, transactions, identities, and live queries in full |
-| [The extension](extension/README.md) | Its functions, every setting, and what each part does |
-| [Design](docs/design.md) | How live queries work, what they refuse, and what was measured |
+```sh
+psql "$DATABASE_URL" -c \
+  "insert into scores values ('Jo', 25), ('Ada', 5)"
+```
 
-## Typed queries from `.sql` files
+The first terminal prints three changes for that one insert:
 
-The driver also runs any Standard Query, such as a Reylo `.sql` import, typed from the database, live or once. [`examples/reylo`](examples/reylo/README.md) shows it. It needs a Reylo build newer than its latest release.
+```console
+$ node leaderboard.ts
+removed Lin 80
+added Jo 100
+changed Ada 90 → 95
+```
 
-MIT.
+### Reading the full result
+
+The driver keeps `live.data` up to date. Replace the loop with this to print the initial result and each new one:
+
+```ts
+const live = await query.watch({
+  onValue: rows => console.table(rows),
+});
+
+console.table(live.data);
+```
+
+<details>
+<summary>Output for the same insert</summary>
+
+```text
+┌─────────┬────────┬───────┐
+│ (index) │ player │ total │
+├─────────┼────────┼───────┤
+│ 0       │ 'Ada'  │ 90    │
+│ 1       │ 'Lin'  │ 80    │
+└─────────┴────────┴───────┘
+┌─────────┬────────┬───────┐
+│ (index) │ player │ total │
+├─────────┼────────┼───────┤
+│ 0       │ 'Jo'   │ 100   │
+│ 1       │ 'Ada'  │ 95    │
+└─────────┴────────┴───────┘
+```
+
+</details>
+
+### Using callbacks
+
+To handle each kind of row change separately, pass callbacks to `.watch()`:
+
+```ts
+const live = await query.watch({
+  key: row => row.player,
+  onAdded: event => console.log(event.row, event.newIndex),
+  onChanged: event => console.log(event.previous, "→", event.row),
+  onRemoved: event => console.log(event.row, event.oldIndex),
+});
+```
+
+To stop watching before your process exits, keep the handle and call `await live.close()`. Ending a loop only stops that reader.
+
+## Any language or driver
+
+Kyber's subscription interface is plain SQL, so any Postgres driver in Python, Go, Rust, or another language works over ordinary connections. Clients never speak the replication protocol or hold a slot because the extension decodes the WAL inside Postgres.
+
+Pick a 64-bit integer channel for your process, subscribe on any connection, and loop on `kyber.next()` on a dedicated connection:
+
+```sql
+-- 1. Subscribe on any connection (returns id, epoch, lease)
+select id, epoch, lease
+from kyber.subscribe(
+  42,
+  $$
+    select player, sum(points)::int as total
+    from scores
+    group by player
+    order by total desc, player
+    limit 2
+  $$
+);
+
+-- 2. Block for updates on a dedicated connection, passing the last seq as after
+select seq, sub, body
+from kyber.next(42, 0, 5000, <epoch>);
+
+-- 3. Stop the subscription
+select kyber.unsubscribe(<id>);
+```
+
+Optional arguments to `kyber.subscribe()` pass query parameters, session settings, and a role to run as. Each `kyber.next()` call blocks up to its timeout for changes and acknowledges everything through `after`.
+
+<details>
+<summary>JSON payloads for the same insert</summary>
+
+Initial result:
+
+```json
+{
+  "cols": [["player", 25], ["total", 23]],
+  "rows": [["Ada", "90"], ["Lin", "80"]],
+  "txids": [],
+  "n": 1,
+  "digest": "2:895bb93a7a526a16:60dc120abfeb4065:e987ab30c5b92a73"
+}
+```
+
+Update after inserting `('Jo', 25)` and `('Ada', 5)`:
+
+```json
+{
+  "edits": [["r", 1], ["r", 0], ["a", 0, ["Jo", "100"]], ["a", 1, ["Ada", "95"]]],
+  "txids": ["756"],
+  "n": 2,
+  "digest": "2:05cd4b3cdb75ca98:65114636649efd7e:60dc0d0abfeb37e6"
+}
+```
+
+</details>
+
+Unlike `kybersql`, the SQL interface returns raw JSON edits with text-encoded values rather than typed change events. A client built on it handles three things:
+
+- **Local row state:** store the initial rows, apply positional remove, add, and move edits in order, and check the digest.
+- **Types and keys:** decode Postgres text values using the type OIDs in `cols`, and diff by a row key if you want `changed` events.
+- **Resync on reset:** resubscribe when a control message (`sub = 0`) reports a worker restart or expired lease, or when a newer lease comes back.
+
+See the [extension function reference](extension/README.md#what-it-does), [delivery design](docs/design.md#delivery), and [`kybersql/src/live.ts`](kybersql/src/live.ts) for the full protocol.
+
+## Documentation
+
+Kyber is in preview for self-hosted Postgres 14–19. Anything commits cannot track, such as clocks, catalogs, or foreign and temporary tables, is [refused with a reason](docs/design.md#refused-with-the-reason).
+
+- **Guides**
+  - [Quickstart](docs/quickstart.md)
+  - [Kyber and the alternatives](docs/should-i-use-this.md)
+  - [Sharing a live query across many subscribers](docs/many-subscribers.md)
+  - [Running Kyber in production](docs/production.md)
+- **Examples**
+  - [A shared drawing canvas](examples/draw/README.md)
+  - [Typed SQL files with Reylo](examples/reylo/README.md)
+- **Reference**
+  - [Whitepaper](https://kybersql.com/whitepaper)
+  - [TypeScript driver](kybersql/README.md)
+  - [Postgres extension](extension/README.md)
+  - [Query tracking and delivery](docs/design.md)
+
+[MIT License](LICENSE)
