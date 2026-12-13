@@ -182,8 +182,10 @@ const dr = drizzle(sql).select({ who: t.owner, nested: { text: t.tx, json: t.j }
 const ky = new Kysely<{ t: { owner: number; tx: string | null } }>({ dialect: new PostgresJSDialect({ postgres: other }) });
 const ks = liveQueries(ky).selectFrom("t").select(["owner as who", "tx"]).orderBy("owner")
   .orderBy(k.join(kk.keys.map((name) => k.ref(name)))).limit(7);
+const counted = drizzle(sql).$count(t, d`${t.owner} < 5`);
 const dl = await sql.watch(dr, { ordered: true });
 const kl = await other.watch(ks, { ordered: true });
+const cl = await sql.watch(counted);
 const hist: string[] = [];
 const write = () => {
   const i = 1 + rnd(nextId > 1000 ? nextId - 1 : 300);
@@ -220,9 +222,10 @@ for (let r = 0; r < rounds; r++) {
     } catch (e) { /* a unique violation or domain's refusal rolls it back */ }
   }
   await Promise.all(lives.map((l) => l.live.sync({ timeout: 30000 }).catch((e: Error) => { if (l.live.status !== "error") console.log("sync:", e.message, l.text); })));
-  await Promise.all([dl.sync(), kl.sync()]);
+  await Promise.all([dl.sync(), kl.sync(), cl.sync()]);
   assert.deepEqual(dl.data, await dr, `Drizzle seed ${seed} round ${r}`);
   assert.deepEqual(kl.data, await ks.execute(), `Kysely seed ${seed} round ${r}`);
+  assert.equal(cl.data, await counted, `Drizzle count seed ${seed} round ${r}`);
   for (const l of lives) {
     if (l.live.status === "error") continue;
     const fresh = await l.as.query(l.text);
@@ -238,7 +241,7 @@ for (let r = 0; r < rounds; r++) {
 const after = await server(db);
 console.log(`seed ${seed} shape ${shape} key "${kk.def}" ident "${ident}" queries ${lives.length} failed ${lives.filter((l) => l.live.status === "error").length} bad ${bad}; deltas ${after.deltas - before.deltas} reruns ${after.reruns - before.reruns} mismatches ${after.delta_mismatches} on path ${after.delta_queries}`);
 for (const l of lives) await l.live.close().catch(() => {});
-await Promise.all([dl.close(), kl.close()]);
+await Promise.all([dl.close(), kl.close(), cl.close()]);
 await Promise.all([sql.end(), other.end()]);
 await db.end().catch(() => {});
 {

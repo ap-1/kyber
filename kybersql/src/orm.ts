@@ -132,7 +132,12 @@ function kyselyQuery(value: unknown): value is { toOperationNode(): { kind: stri
 
 /** Whether `watch` reads `value` as an ORM query. */
 export function ormQuery(value: unknown): boolean {
-  return drizzleKinds.some((kind) => is(value, kind)) || kyselyQuery(value);
+  return drizzleKinds.some((kind) => is(value, kind)) || drizzleOne(value) || kyselyQuery(value);
+}
+
+/** Whether `value` is a query of drizzle-orm 1.0, whose queries are read through codecs of its own. */
+function drizzleOne(value: unknown): boolean {
+  return is(value, "PgRelationalQueryV2") || is(value, "PgBasePreparedQuery") || is(value, "PgAsyncCountBuilder") || (is(value, "PgSelectQueryBuilder") && !is(value, "PgSelect"));
 }
 
 /** The Drizzle queries watch reads, and those it refuses with a reason of their own. */
@@ -147,6 +152,7 @@ export function selection(query: unknown, placeholders: Record<string, unknown> 
     if (placeholders !== undefined) throw new TypeError("A Kysely query has no placeholders: bind its values in the select");
     return kyselySelection(query, options);
   }
+  if (drizzleOne(query)) throw new TypeError("watch takes the queries of drizzle-orm 0.45 (>=0.45.2 <0.46): drizzle-orm 1.0 reads its rows through codecs of its own, which a live query does not apply yet");
   if (is(query, "PgCountBuilder")) {
     if (placeholders !== undefined) throw new TypeError("db.$count() has no placeholders: bind its values in the filter");
     return countSelection(query, options);

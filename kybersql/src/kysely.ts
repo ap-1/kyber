@@ -71,7 +71,9 @@ function readOfPlugins(executor: QueryExecutor): KyselyRead | Error {
       maps.push((row) => camel.mapRow(row));
     } else if (plugin instanceof kysely.ParseJSONResultsPlugin && transform === kysely.ParseJSONResultsPlugin.prototype.transformResult) {
       // Kysely 0.28 keeps its options as `opt`.
-      const options = plugin.options ?? (plugin as { opt?: kysely.ParseJSONResultsPluginOptions }).opt ?? {};
+      type Options = kysely.ParseJSONResultsPluginOptions & { shouldParse?: unknown };
+      const kept = plugin as { options?: Options; opt?: Options };
+      const options: Options = kept.options ?? kept.opt ?? {};
       // A shouldParse of its own is given each value's path, which starts at the row's index in the
       // whole result, and its errors fail the awaited query, where a live query maps changed rows alone.
       if (options.shouldParse) return refuse(plugin, "with its own shouldParse, which is given each row's index in the whole result");

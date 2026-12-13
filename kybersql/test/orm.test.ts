@@ -375,9 +375,8 @@ describe("ORM live queries", { skip }, () => {
     const reverse = users.withPlugin({ transformQuery: ({ node }) => node, transformResult: async ({ result }) => ({ ...result, rows: [...result.rows].reverse() }) });
     await assert.rejects(sql.watch(reverse, { ordered: true }), /cannot apply Object\.transformResult: a live query maps the rows a commit changes/);
     const paths = liveQueries(new Kysely<Tables>({ dialect, plugins: [new ParseJSONResultsPlugin({ shouldParse: () => true } as never)] })).selectFrom("orm_users").selectAll().orderBy("id");
-    if ("shouldParse" in (new ParseJSONResultsPlugin() as { options?: object }).options!) assert.fail("shouldParse is an option only when given");
-    if (Object.hasOwn(new ParseJSONResultsPlugin({ shouldParse: () => true } as never), "options"))
-      await assert.rejects(sql.watch(paths, { ordered: true }), /with its own shouldParse/);
+    // Kysely 0.29 gave the plugin a shouldParse option.
+    if ("options" in new ParseJSONResultsPlugin()) await assert.rejects(sql.watch(paths, { ordered: true }), /with its own shouldParse/);
     const sqlite = liveQueries(new Kysely<Tables>({
       dialect: { createAdapter: () => new SqliteAdapter(), createDriver: () => dialect.createDriver(), createIntrospector: (db) => dialect.createIntrospector(db), createQueryCompiler: () => dialect.createQueryCompiler() },
     }));
