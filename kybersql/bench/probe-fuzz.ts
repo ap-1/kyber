@@ -158,15 +158,21 @@ let bad = 0;
 const before = await server();
 const hist: string[] = [];
 for (let r = 0; r < rounds; r++) {
+  let last: string | undefined;
   const n = 1 + rnd(4);
   for (let t = 0; t < n; t++) {
     const m = 1 + rnd(4);
     const list: string[] = [];
     for (let j = 0; j < m; j++) list.push(write());
     hist.push(list.join(" ;; "));
-    try { await db.transaction(async (tx: any) => { for (const q of list) await tx.query(q); }); } catch { /* a violated key rolls it back */ }
+    try {
+      last = await db.transaction(async (tx: any) => {
+        for (const q of list) await tx.query(q);
+        return (await tx.query("select pg_current_xact_id()::text as x"))[0].x;
+      });
+    } catch { /* a violated key rolls it back */ }
   }
-  await Promise.all(lives.map((l) => l.live.sync({ timeout: 60000 }).catch((e: Error) => { if (l.live.status !== "error") console.log("sync:", e.message, l.text); })));
+  await Promise.all(lives.map((l, i) => (last && (i + r) % 2 ? l.live.awaitTxId(last, { timeout: 60000 }) : l.live.sync({ timeout: 60000 })).catch((e: Error) => { if (l.live.status !== "error") throw e; })));
   for (const l of [...lives]) {
     if (l.live.status === "error") continue;
     const want = await fresh(l);

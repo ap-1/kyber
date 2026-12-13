@@ -866,7 +866,8 @@ export class LiveManager {
    */
   async sync(sub: Subscription<any>, timeout: number): Promise<void> {
     const deadline = Date.now() + timeout;
-    const target = await this.#persist(sub, () => this.#position(), deadline, timeout);
+    // A separate watch route can lag the writer. Only on the same server may next take its own target.
+    const target = this.#elsewhere ? await this.#persist(sub, () => this.#position(), deadline, timeout) : undefined;
     await this.#persist(sub, () => this.#reach(sub, target, deadline, timeout), deadline, timeout);
   }
 
@@ -891,7 +892,7 @@ export class LiveManager {
   }
 
   /** Resolves once a subscription's result has caught up with `target`, by `deadline`. */
-  async #reach(sub: Subscription<any>, target: bigint, deadline: number, timeout: number): Promise<void> {
+  async #reach(sub: Subscription<any>, target: bigint | undefined, deadline: number, timeout: number): Promise<void> {
     const server = await this.#start();
     let reached = false;
     for (;;) {
@@ -902,8 +903,11 @@ export class LiveManager {
       if (current && reached) return;
       if (left <= 0) throw new LiveError(`The live query did not catch up within ${timeout} ms`);
       // The worker is asked every time, though it may have said it passed the target: it knows of a catalog change only from a queue of messages, sent after the commit it decoded.
-      if (current) reached = await server.wait(target, Math.min(left, 5000), sub);
-      else {
+      if (current) {
+        reached = await server.wait(target, Math.min(left, 5000), sub);
+        // A truncated reply or a restart: pin a target for all further reads.
+        if (!reached && target === undefined) target = await this.#position();
+      } else {
         // Made again since: its new result is what has to reach the target.
         reached = false;
         await this.#progress(Math.min(left, 50));
@@ -925,7 +929,13 @@ export class LiveManager {
   async awaitTxId(sub: Subscription<any>, txid: string, timeout: number): Promise<void> {
     const deadline = Date.now() + timeout;
     for (;;) {
-      if (sub.named.has(txid)) return;
+      if (!sub.resync && (sub.named.has(txid) || this.#server?.proved(sub, txid))) return;
+      // A write's acknowledgement often beats the listener by a fraction of a millisecond.
+      if (this.#server?.reading && deadline - Date.now() > 2) {
+        await this.#progress(1);
+        if (!sub.resync && (sub.named.has(txid) || this.#server?.proved(sub, txid))) return;
+      }
+      faults.status?.(txid);
       const status = (await this.#persist(sub, () => this.#query("select pg_xact_status($1::xid8)", [txid]), deadline, timeout)).rows[0]![0];
       if (status === "committed") return this.sync(sub, Math.max(1, deadline - Date.now()));
       if (status === "aborted") throw new LiveError(`Transaction ${txid} rolled back`);
@@ -1385,6 +1395,8 @@ interface Held {
  * it is applied, and may return it altered, or null to lose it. Never set outside the tests.
  */
 export const faults: {
+  status?: ((txid: string) => void) | undefined;
+  progress?: ((newest: bigint, mask: bigint) => void) | undefined;
   body?: ((sub: number, body: Record<string, unknown>) => Record<string, unknown> | null) | undefined;
   /** Called each time this client asks a primary to log what a standby's new slot waits for. */
   nudged?: (() => void) | undefined;
@@ -1457,6 +1469,11 @@ class Server {
   readonly channel = (BigInt.asUintN(63, BigInt(`0x${randomBytes(8).toString("hex")}`)) || 1n).toString();
   #epoch = "0";
   #after = "0";
+  #serial = 0n;
+  #newest = 0n;
+  #mask = 0n;
+  #except = new Set<string>();
+  readonly #admitted = new WeakMap<Subscription<any>, bigint>();
   #byId = new Map<string, Subscription<any>>();
   #ids = new Map<Subscription<any>, string>();
   /** Each subscription's result as rebuilt from the bodies, the number of the last body, and its rows' digest. */
@@ -1508,17 +1525,20 @@ class Server {
    * pass, applying the results it returns. The listener may read the same rows; each is applied once.
    * Returns whether it passed.
    */
-  async wait(target: bigint, ms: number, sub?: Subscription<any>): Promise<boolean> {
+  async wait(target: bigint | undefined, ms: number, sub?: Subscription<any>): Promise<boolean> {
     const h = await this.#link.sql.reserve();
     try {
       const epoch = this.#epoch;
       // Named, the subscription is answered for alone: a query of this client's that the worker put off holds back only its own.
-      const r = await execute(h, "select seq::text, sub::text, body from kyber.next($1, $2, $3, $4, $5::pg_lsn, $6::int8)", [
+      const statement = target === undefined
+        ? "select seq::text, sub::text, body, goal::text from (select kyber.position() as goal) g, lateral kyber.next($1, $2, $3, $4, goal, $5::int8)"
+        : "select seq::text, sub::text, body from kyber.next($1, $2, $3, $4, $5::pg_lsn, $6::int8)";
+      const r = await execute(h, statement, [
         this.channel,
         this.#after,
         String(Math.max(1, Math.round(ms))),
         epoch,
-        formatLsn(target),
+        ...(target === undefined ? [] : [formatLsn(target)]),
         (sub && this.#ids.get(sub)) ?? null,
       ]);
       const rows = r.rows as [string, string, string][];
@@ -1530,10 +1550,10 @@ class Server {
       const { processed, told } = JSON.parse(last[2]) as { processed: string; told: number };
       // Another of this client's reads was told its subscriptions were dropped, and that reply has not come, or was lost: the position says nothing of a result this client no longer has.
       if (this.#expired(told)) return false;
-      return parseLsn(processed) >= target;
+      return parseLsn(processed) >= (target ?? parseLsn(r.rows.at(-1)![3]!));
     } catch (e) {
       // Recovery cancelled the wait, or the server restarted: the caller looks again, within its own deadline.
-      if (!retriable(e)) throw e;
+      if (!retriable(e)) throw await lockedOut(e, (t) => execute(h, t, []));
       await new Promise((r) => setTimeout(r, 50).unref());
       return false;
     } finally {
@@ -1574,7 +1594,16 @@ class Server {
         }
       }
       for (const [seq, id, original] of bodies) {
-        if (id === "-1") continue;
+        if (id === "-1") {
+          if (original.epoch === this.#epoch && typeof original.serial === "string" && !this.#expired(original.told as number) && original.told === this.#told && BigInt(original.serial) > this.#serial) {
+            this.#serial = BigInt(original.serial);
+            this.#newest = BigInt(original.newest as string);
+            this.#mask = BigInt(original.mask as string);
+            this.#except = new Set(original.except as string[]);
+            faults.progress?.(this.#newest, this.#mask);
+          }
+          continue;
+        }
         if (id !== "0" && BigInt(seq) <= BigInt(this.#after)) continue;
         // The tests' faults: a body lost or altered on its way.
         const body = id !== "0" && faults.body ? faults.body(Number(id), original) : original;
@@ -1588,6 +1617,13 @@ class Server {
     });
     this.#applying = next.catch(() => {});
     return next;
+  }
+
+  proved(sub: Subscription<any>, txid: string): boolean {
+    const id = this.#ids.get(sub);
+    if (!this.reading || !id || this.#except.has(id) || sub.resync || !sub.started || (this.#admitted.get(sub) ?? this.#serial) >= this.#serial || !/^[1-9]\d{0,19}$/.test(txid)) return false;
+    const bit = this.#newest - BigInt(txid);
+    return bit >= 0n && bit < 64n && (this.#mask & (1n << bit)) !== 0n;
   }
 
   async subscribe(sub: Subscription<any>): Promise<void> {
@@ -1711,6 +1747,7 @@ class Server {
     this.#told = 0;
     this.#heard = false;
     this.#after = "0";
+    this.#serial = this.#mask = 0n;
     this.#byId.clear();
     this.#ids.clear();
     for (const sub of again) {
@@ -1768,7 +1805,7 @@ class Server {
         // The first read after one that failed is a short one: its answer, even an empty one, is what says the server is reached again.
         const pending = first;
         first = undefined;
-        const r = await (pending ?? execute(conn, "select seq::text, sub::text, body from kyber.next($1, $2, $3, $4)", [this.channel, this.#after, this.reading ? "5000" : "250", this.#epoch]));
+        const r = await (pending ?? execute(conn, "select seq::text, sub::text, body from kyber.next($1, $2, $3, $4, null, $5::int8)", [this.channel, this.#after, this.reading ? "5000" : "250", this.#epoch, String(-1n - this.#serial)]));
         this.reading = true;
         await this.#apply(r.rows as [string, string, string][], conn);
       } catch (e) {
@@ -1861,6 +1898,10 @@ class Server {
     }
     sub.wholeMismatches = 0;
     this.#rows.set(sub, held);
+    if (!sub.started || sub.resync) {
+      sub.named.clear();
+      this.#admitted.set(sub, this.#serial);
+    }
     const resynced = sub.resync;
     sub.resync = false;
     this.#deliver(sub, { rows: held.rows, fields: held.fields }, txids, resynced);

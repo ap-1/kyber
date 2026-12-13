@@ -95,7 +95,9 @@ describe("a live query across 2^31 transactions", { skip: await moduleSkip(), ti
     await sleep(2000);
     assert.equal(await reruns(), settled, "a query shown a commit that old does not run for it again and again");
 
-    await admin.query("update on_run set n = n + 1000 where id = 1");
+    const [commit] = await admin.query<{ x: string }>("update on_run set n = n + 1000 where id = 1 returning pg_current_xact_id()::text as x");
+    await Promise.all([onRun.awaitTxId(commit!.x), beside.awaitTxId(commit!.x)]);
+    assert.equal(onRun.data[0]!.n, await value("on_run"));
     await admin.query("update on_delta set n = n + 1000 where id = 1");
     await Promise.all([onRun.sync({ timeout: 60_000 }), onDelta.sync({ timeout: 60_000 })]);
     assert.equal(onRun.data[0]!.n, await value("on_run"), "a query off the delta path");

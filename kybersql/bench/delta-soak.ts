@@ -82,7 +82,13 @@ const writer = async (seed: number) => {
   };
   while (!stop) {
     try {
-      if (rand(5) === 0) await w.transaction(async (tx) => { await one(tx); await one(tx); await one(tx); });
+      if (rand(5) === 0) {
+        const x = await w.transaction(async (tx) => {
+          await one(tx); await one(tx); await one(tx);
+          return (await tx.query<{ x: string }>("select pg_current_xact_id()::text as x"))[0]!.x;
+        });
+        await lives[rand(lives.length)]!.awaitTxId(x, { timeout: 300_000 });
+      }
       else await one(w);
       writes++;
     } catch (e) {

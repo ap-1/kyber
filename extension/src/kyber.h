@@ -162,6 +162,8 @@ extern void kyber_decoder_set(struct LogicalDecodingContext *ctx, int64 id, cons
 extern void kyber_decoder_drop(struct LogicalDecodingContext *ctx, int64 id);
 extern uint64 kyber_decoder_checks(struct LogicalDecodingContext *ctx);
 extern uint64 kyber_decoder_commits(struct LogicalDecodingContext *ctx);
+#define KYBER_PROOF_BITS 64
+extern uint64 *kyber_decoder_pending(struct LogicalDecodingContext *ctx);
 extern Size kyber_decoder_bytes(struct LogicalDecodingContext *ctx, int64 id);
 extern bool kyber_decoder_delta(struct LogicalDecodingContext *ctx, int64 id, const Oid *relids, int nrelids, int nkeys, const AttrNumber *keyatts, const Oid *keytypes);
 extern bool kyber_decoder_delta_sec(struct LogicalDecodingContext *ctx, int64 id, int sec_idx, const Oid *relids, int nrelids, int nkeys, const AttrNumber *keyatts, const Oid *keytypes);

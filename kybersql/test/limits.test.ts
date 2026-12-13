@@ -305,13 +305,15 @@ describe("a rerun's limits", { skip: server }, () => {
       await sql.query("update a set v = 1 where id = 5");
       await slow.sync({ timeout: 10_000 });
       const cheap = await one.watch<{ v: number }>("select v from b where id = 5");
-      await sql.query("update a set v = 2 where id = 5");
+      const [write] = await sql.query<{ x: string }>("update a set v = 2 where id = 5 returning pg_current_xact_id()::text as x");
       await sql.query("update b set v = 2 where id = 5");
       const started = Date.now();
       await cheap.sync({ timeout: 10_000 });
       const waited = Date.now() - started;
       assert.deepEqual(cheap.data, [{ v: 2 }]);
       assert.ok(waited < 1500, `the cheap query's sync() waited ${waited} ms, behind its own client's query put off for 3.6 s`);
+      await slow.awaitTxId(write!.x, { timeout: 10_000 });
+      assert.equal(slow.data[0]?.v, 2, "progress excluded the query put off");
       await slow.sync({ timeout: 10_000 });
       assert.equal(slow.data[0]?.v, 2, "the query put off still shows the commit once its own sync() returns");
       await cheap.close();

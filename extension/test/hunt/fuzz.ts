@@ -540,7 +540,7 @@ const runSeed = async (seed: number): Promise<number> => {
     const savepoint = r.chance(0.5);
     writes.push(`tx: ${plan.join("; ")}${rollback ? "; rollback" : ""}`);
     stats.writes += 3;
-    await admin
+    const committed = await admin
       .transaction(async (tx) => {
         await tx.query(plan[0]!);
         await tx.query("savepoint s");
@@ -548,8 +548,18 @@ const runSeed = async (seed: number): Promise<number> => {
         if (savepoint) await tx.query("rollback to savepoint s");
         await tx.query(plan[2]!);
         if (rollback) throw new Error("rolled back");
+        return (await tx.query<{ x: string }>("select pg_current_xact_id()::text as x"))[0]!.x;
       })
       .catch(writeFailed);
+    // Keep the snapshot comparison in settle; also race progress against the other writers.
+    const first = lives[0];
+    if (first && committed && !args.standby && !args.crash) {
+      try {
+        await first.live.awaitTxId(committed, { timeout: Number(args["sync-timeout"]) });
+      } catch (e) {
+        if (first.live.status !== "error" && lives.includes(first)) fail("transaction wait failed", first, String(e));
+      }
+    }
   };
 
   const serverUp = async () => {

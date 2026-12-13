@@ -288,7 +288,7 @@ From Postgres 16, live queries can run on a physical standby instead of the prim
 const sql = postgres(primaryUrl, { watchUrl: standbyUrl });
 ```
 
-The driver's `sync()` and `awaitTxId()` take their position from the primary, then wait for the standby to reach it. Families and the delta path run on the standby as on a primary. What else to know:
+The driver's `sync()` takes its position from the primary, then waits for the standby to reach it. So does `awaitTxId()`, unless the standby has already shown that commit in a delivery or a [proof](design.md#catching-up). Families and the delta path run on the standby as on a primary. What else to know:
 
 - **Conflicts:** one past `max_standby_streaming_delay` cancels the worker's transaction, never the worker, and its queries run again.
 - **Vacuum:** with `hot_standby_feedback`, a slow run holds it back on the primary. The primary's `pg_replication_slots` shows the standby's `xmin` and `catalog_xmin`, which the worker holds until it exits, a minute after the last subscription.

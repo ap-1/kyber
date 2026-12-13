@@ -211,6 +211,7 @@ const write = () => {
 let bad = 0;
 const before = await server(replica?.worker ?? db);
 for (let r = 0; r < rounds; r++) {
+  let last: string | undefined;
   const n = 1 + rnd(4);
   for (let t = 0; t < n; t++) {
     const m = 1 + rnd(5);
@@ -219,16 +220,17 @@ for (let r = 0; r < rounds; r++) {
     const sp = m > 2 && maybe(0.3);
     hist.push(list.join(" ;; "));
     try {
-      await db.transaction(async (tx: any) => {
+      last = await db.transaction(async (tx: any) => {
         for (let j = 0; j < list.length; j++) {
           if (sp && j === 1) await tx.query("savepoint s");
           await tx.query(list[j]!);
           if (sp && j === list.length - 2) await tx.query("rollback to s");
         }
+        return (await tx.query("select pg_current_xact_id()::text as x"))[0].x;
       });
     } catch (e) { /* a unique violation or domain's refusal rolls it back */ }
   }
-  await Promise.all(lives.map((l) => l.live.sync({ timeout: 30000 }).catch((e: Error) => { if (l.live.status !== "error") console.log("sync:", e.message, l.text); })));
+  await Promise.all(lives.map((l, i) => (last && (i + r) % 2 ? l.live.awaitTxId(last, { timeout: 30000 }) : l.live.sync({ timeout: 30000 })).catch((e: Error) => { if (l.live.status !== "error") console.log("sync:", e.message, l.text); })));
   await Promise.all([dl.sync(), kl.sync(), cl.sync()]);
   assert.deepEqual(dl.data, await dr, `Drizzle seed ${seed} round ${r}`);
   assert.deepEqual(kl.data, await ks.execute(), `Kysely seed ${seed} round ${r}`);

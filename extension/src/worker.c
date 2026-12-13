@@ -291,6 +291,14 @@ typedef struct CoarseRow
 	Oid			owners[COARSE_ROW_OWNERS];
 } CoarseRow;
 
+typedef struct Progress
+{
+	uint64		newest;			/* full xid, bit i says newest - i committed */
+	uint64		mask;
+	uint64		serial;
+	uint64		floors;			/* published with exactly this set of exceptions */
+} Progress;
+
 typedef struct KyberDb
 {
 	Oid			dboid;
@@ -317,6 +325,7 @@ typedef struct KyberDb
 	bool		sub_floors_all;	/* every subscription put off is among them */
 	XLogRecPtr	sync_wanted;	/* the furthest position a client waits in kyber.next for */
 	uint64		sync_asked;		/* counts the clients that asked for a position */
+	Progress	progress;
 	uint64		sync_done;		/* the worker took in the queue of messages after this many asked, and reran what it said */
 	int32		nqueries;
 	int32		nsubs;
@@ -382,7 +391,7 @@ typedef struct KyberDb
  * each new session, beside a worker still running the old one, so a session checks this before it trusts the
  * segment. Preloaded, every process has the library the server started with.
  */
-#define KYBER_SHARED_VERSION 2
+#define KYBER_SHARED_VERSION 3
 
 typedef struct KyberShared
 {
@@ -1427,6 +1436,13 @@ kyber_next(PG_FUNCTION_ARGS)
 	XLogRecPtr	until = PG_ARGISNULL(4) ? InvalidXLogRecPtr : PG_GETARG_LSN(4);
 	/* A driver that names the subscription it waits for is answered for that subscription alone. */
 	int64		for_sub = PG_NARGS() > 5 && !PG_ARGISNULL(5) ? PG_GETARG_INT64(5) : 0;
+	/* With no position, a negative for_sub asks for progress after serial -(for_sub + 1).
+	 * Older libraries ignore it. Ordinary SQL readers still see only deliveries. */
+	bool		listening = XLogRecPtrIsInvalid(until) && for_sub < 0;
+	Progress	proof = {0};
+	bool		fresh = false;
+	int64		except[MAX_SUB_FLOORS];
+	int			nexcept = 0;
 	XLogRecPtr	processed = InvalidXLogRecPtr;
 	int64		last;
 	int			count = 0;
@@ -1487,7 +1503,7 @@ kyber_next(PG_FUNCTION_ARGS)
 		if (db != NULL)
 			pg_atomic_write_u64(&db->client_seen, (uint64) GetCurrentTimestamp());
 		/* A client that waits for a position sleeps on what says the worker got further; any other, on its own channel. */
-		if (db != NULL && !XLogRecPtrIsInvalid(until))
+		if (db != NULL && (listening || !XLogRecPtrIsInvalid(until)))
 			ConditionVariablePrepareToSleep(&db->cv);
 		/* How far the worker got, read before the queue: every result before it is there. */
 		SpinLockAcquire(&shared->mutex);
@@ -1495,6 +1511,13 @@ kyber_next(PG_FUNCTION_ARGS)
 		ours = db != NULL && db->dboid == MyDatabaseId;
 		current = ours && db->pid != 0 ? db->epoch : 0;
 		processed = ours ? db->processed : InvalidXLogRecPtr;
+		if (ours && listening)
+		{
+			proof = db->progress;
+			fresh = proof.serial > (uint64) -(for_sub + 1) && !db->floors_writing && proof.floors == db->floors_gen;
+			nsub_floors = db->nsub_floors;
+			sub_floors = db->sub_floors;
+		}
 		if (ours)
 		{
 			slot = db->slot;
@@ -1636,11 +1659,32 @@ kyber_next(PG_FUNCTION_ARGS)
 				}
 			}
 		}
+		/* Read the exceptions before the queue, with the same generation check as a named wait. */
+		if (fresh && nsub_floors > 0)
+		{
+			SubFloor   *floors = kyber_delivery_address(sub_floors);
+			int			i;
+
+			nexcept = 0;
+			for (i = 0; i < nsub_floors; i++)
+			{
+				SubFloor	f = floors[i];
+
+				if (f.channel == channel && f.owner == role)
+					except[nexcept++] = f.sub;
+			}
+			pg_memory_barrier();
+			SpinLockAcquire(&shared->mutex);
+			fresh = db->floors_gen == proof.floors && !db->floors_writing && db->dboid == MyDatabaseId;
+			SpinLockRelease(&shared->mutex);
+		}
+		else
+			nexcept = 0;
 		/* A client waits for a position: the worker looks at the WAL now rather than at its next tick. */
 		if (worker != NULL)
 			SetLatch(worker);
-		cv = XLogRecPtrIsInvalid(until) ? kyber_channel_cv(c) : &db->cv;
-		if (XLogRecPtrIsInvalid(until))
+		cv = !listening && XLogRecPtrIsInvalid(until) ? kyber_channel_cv(c) : &db->cv;
+		if (!listening && XLogRecPtrIsInvalid(until))
 			ConditionVariablePrepareToSleep(cv);
 		/*
 		 * A client waiting for a position is answered when the worker gets there, or at the end of its
@@ -1650,7 +1694,7 @@ kyber_next(PG_FUNCTION_ARGS)
 		expired = GetCurrentTimestamp() >= deadline;
 		if (XLogRecPtrIsInvalid(until) || caught_up || expired)
 			count = kyber_channel_read(c, channel, role, after, 1000, store, tupdesc, &last, &more);
-		if (count > 0 || expired || caught_up)
+		if (count > 0 || expired || caught_up || fresh)
 			break;
 		{
 			long		left = (long) ((deadline - GetCurrentTimestamp()) / 1000);
@@ -1688,7 +1732,25 @@ kyber_next(PG_FUNCTION_ARGS)
 	 * Asked for a position, the last row says how far the worker had gotten when these rows were
 	 * read: every result before it is among them, unless the limit cut them short.
 	 */
-	if (!XLogRecPtrIsInvalid(until) && !more)
+	if (fresh && !more)
+	{
+		Datum		values[3];
+		bool		nulls[3] = {false, false, false};
+		StringInfoData body;
+		int			i;
+
+		initStringInfo(&body);
+		appendStringInfo(&body, "{\"serial\":\"" UINT64_FORMAT "\",\"newest\":\"" UINT64_FORMAT "\",\"mask\":\"" UINT64_FORMAT "\",\"epoch\":\"" UINT64_FORMAT "\",\"told\":" UINT64_FORMAT ",\"except\":[",
+						 proof.serial, proof.newest, proof.mask, current, kyber_channel_told(channel, role));
+		for (i = 0; i < nexcept; i++)
+			appendStringInfo(&body, "%s\"" INT64_FORMAT "\"", i ? "," : "", except[i]);
+		appendStringInfoString(&body, "]}");
+		values[0] = Int64GetDatum(last);
+		values[1] = Int64GetDatum(-1);
+		values[2] = CStringGetTextDatum(body.data);
+		tuplestore_putvalues(store, tupdesc, values, nulls);
+	}
+	else if (!XLogRecPtrIsInvalid(until) && !more)
 	{
 		Datum		values[3];
 		bool		nulls[3] = {false, false, false};
@@ -7673,14 +7735,9 @@ can_run(LiveQuery *q)
 static void
 wake_clients(void)
 {
-	bool		wanted;
-
 	kyber_channels_wake();
-	SpinLockAcquire(&shared->mutex);
-	wanted = my_db->sync_wanted != InvalidXLogRecPtr;
-	SpinLockRelease(&shared->mutex);
-	if (wanted)
-		ConditionVariableBroadcast(&my_db->cv);
+	/* Progress listeners sleep here for deliveries as well as commits with no delivery. */
+	ConditionVariableBroadcast(&my_db->cv);
 }
 
 /* The soonest a query put off is due, 0 for none: the worker's wait ends then. */
@@ -11970,6 +12027,52 @@ read_database_owner(void)
 	return true;
 }
 
+static Progress visible_commits;
+
+/*
+ * A snapshot alone also shows aborted transactions as finished. Start instead with decoded
+ * commits. A primary can decode one even before a synchronous standby answers. Its xid lock
+ * goes only after it leaves the proc array AND sends invalidations (also COMMIT PREPARED).
+ * Take a nonblocking session lock, since the worker is between transactions. A standby reads
+ * only replayed records. Take in the invalidations AFTER this test, before publishing any bit.
+ */
+static void
+collect_progress(void)
+{
+	uint64	   *pending;
+	int			i;
+
+	if (!dctx)
+		return;
+	pending = kyber_decoder_pending(dctx);
+	for (i = 0; i < KYBER_PROOF_BITS; i++)
+	{
+		uint64		x = pending[i];
+
+		if (!x)
+			continue;
+		if (!in_recovery)
+		{
+			LOCKTAG		tag;
+
+			SET_LOCKTAG_TRANSACTION(tag, (TransactionId) x);
+			if (LockAcquire(&tag, ShareLock, true, true) == LOCKACQUIRE_NOT_AVAIL)
+				continue;
+			LockRelease(&tag, ShareLock, true);
+		}
+		pending[i] = 0;
+		if (x > visible_commits.newest)
+		{
+			uint64		d = x - visible_commits.newest;
+
+			visible_commits.mask = d >= KYBER_PROOF_BITS ? 0 : visible_commits.mask << d;
+			visible_commits.newest = x;
+		}
+		if (visible_commits.newest - x < KYBER_PROOF_BITS)
+			visible_commits.mask |= UINT64CONST(1) << (visible_commits.newest - x);
+	}
+}
+
 /*
  * Takes in the messages other sessions sent; a change no relation's invalidation speaks for makes
  * every query run again, behind those waiting already. It looks after the WAL is decoded, so that a
@@ -11986,6 +12089,7 @@ sweep_catalog_changes(XLogRecPtr decoded)
 	QueryEntry *qe;
 	PlanBucket *b;
 
+	collect_progress();
 	/* Read before the queue, so that whoever asked by now has sent all it saw committed. */
 	SpinLockAcquire(&shared->mutex);
 	sync_read = my_db->sync_asked;
@@ -12171,6 +12275,7 @@ publish_progress(XLogRecPtr decoded)
 	bool		advanced = false;
 	bool		wanted;
 	uint64		answered = sync_done = sync_answered();
+	bool		clean = !sweep_waited.active;
 	TimestampTz put_off_after = TimestampTzPlusMilliseconds(GetCurrentTimestamp(), PUT_OFF_MS);
 	List	   *put_off = NIL;
 	StringInfoData made_of;
@@ -12211,7 +12316,10 @@ publish_progress(XLogRecPtr decoded)
 				appendBinaryStringInfo(&made_of, (char *) &((Sub *) lfirst(lc))->id, sizeof(int64));
 		}
 		else
+		{
+			clean = false;
 			processed_free = Min(processed_free, upto);
+		}
 	}
 	/*
 	 * Another set of queries put off, or another place for one: the next generation of floors, which no client goes by until it is whole, along with where every other query has gotten.
@@ -12284,6 +12392,16 @@ publish_progress(XLogRecPtr decoded)
 		advanced = true;
 	}
 	wanted = my_db->sync_wanted != InvalidXLogRecPtr;
+	/* Only the put-off subscriptions may still owe a result. Reissue the proof when one catches up. */
+	if (clean && my_db->sub_floors_all && visible_commits.mask &&
+		(visible_commits.newest != my_db->progress.newest || visible_commits.mask != my_db->progress.mask ||
+		 my_db->progress.floors != my_db->floors_gen))
+	{
+		visible_commits.serial++;
+		visible_commits.floors = my_db->floors_gen;
+		my_db->progress = visible_commits;
+		advanced = wanted = true;
+	}
 	if (advanced && my_db->processed >= my_db->sync_wanted)
 		my_db->sync_wanted = InvalidXLogRecPtr;
 	if (answered > my_db->sync_done)
@@ -12944,6 +13062,7 @@ kyber_worker_main(Datum arg)
 	my_db->sweep = false;
 	my_db->processed = InvalidXLogRecPtr;
 	my_db->processed_free = InvalidXLogRecPtr;
+	my_db->progress = (Progress) {0};
 	my_db->floors_gen = pg_atomic_fetch_add_u64(&shared->next_id, 1);
 	my_db->floors_writing = false;
 	/* The last worker's floors would be read under this one's generation, which they are not of: it has none until it writes its first. */

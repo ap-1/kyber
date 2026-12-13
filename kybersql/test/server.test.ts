@@ -32,6 +32,12 @@ describe("on a server of its own", { skip }, () => {
       for (let i = 0; i < 100 && (await admin.query("select 1 from pg_stat_activity where wait_event = 'SyncRep'")).length === 0; i++) await sleep(20);
       await sleep(200);
       assert.deepEqual(await admin.query<{ id: number }>("select id from sy order by id"), [{ id: 0 }]);
+      const [held] = await admin.query<{ x: string }>("select backend_xid::text as x from pg_stat_activity where wait_event = 'SyncRep'");
+      assert.ok(held);
+      // No hit on warm: only progress could falsely report a commit held in the proc array.
+      await admin.query("insert into sy values (2)");
+      await assert.rejects(warm.awaitTxId(held.x, { timeout: 100 }), /did not commit/);
+      await admin.query("delete from sy where id = 2");
       const added: number[] = [];
       const live = await db.watch<{ id: number }>("select id from sy order by id", [], { onAdded: (e) => added.push(e.row.id) });
       assert.deepEqual(live.initialData, [{ id: 0 }]);
@@ -136,6 +142,7 @@ describe("on a server of its own", { skip }, () => {
       await admin.query("insert into many_later values (1)");
       const committed: number[] = [];
       for (const id of [1, 600]) {
+        const xid = server.psql(`select transaction::text from pg_prepared_xacts where gid = 'many_${id}'`).trim();
         await admin.query("alter system set synchronous_standby_names = 'nobody'");
         await admin.query("select pg_reload_conf()");
         await sleep(300);
@@ -145,9 +152,12 @@ describe("on a server of its own", { skip }, () => {
         await sleep(200);
         const live = await admin.watch<{ id: number }>(`select id, ${id} as round from many order by id`);
         assert.deepEqual(live.initialData.map((r) => r.id), committed);
+        await assert.rejects(warm.awaitTxId(xid, { timeout: 100 }), /did not commit/);
         await stopWaiting();
         await writing;
         committed.push(id);
+        await live.awaitTxId(xid, { timeout: 8000 });
+        assert.deepEqual(live.data.map((r) => r.id), committed);
         await live.sync({ timeout: 8000 });
         assert.deepEqual(live.data.map((r) => r.id), committed, `after the commit of ${id}`);
         await live.close();

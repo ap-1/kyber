@@ -336,6 +336,7 @@ typedef struct State
 	uint64		stamp;			/* counts the changes, so a read set is checked once per change */
 	uint64		checks;			/* the read sets changes were checked against one by one */
 	uint64		commits;		/* the transactions with changes decoded */
+	uint64		pending[KYBER_PROOF_BITS];	/* commits awaiting visibility, indexed by low bits */
 	ReorderBufferTXN *txn;		/* the transaction being replayed */
 	StringInfo	new_key;		/* a change's new row's key, for a read set on the delta path */
 	dlist_head	all;			/* read sets that watch everything */
@@ -1483,6 +1484,12 @@ uint64
 kyber_decoder_commits(LogicalDecodingContext *ctx)
 {
 	return ((State *) ctx->output_plugin_private)->commits;
+}
+
+uint64 *
+kyber_decoder_pending(LogicalDecodingContext *ctx)
+{
+	return ((State *) ctx->output_plugin_private)->pending;
 }
 
 /* What a read set holds, for the worker's budget; the indexes' buckets it shares are counted with the rest. */
@@ -3080,9 +3087,11 @@ note_commit(State *st, TransactionId xid, XLogRecPtr end_lsn)
 	Recent	   *r;
 	uint64		full;
 
+	full = full_xid(xid);
+	/* Only a commit callback sets a bit candidate, never a streamed block or a message. */
+	st->pending[full % KYBER_PROOF_BITS] = full;
 	if (st->nrels == 0)
 		return;
-	full = full_xid(xid);
 	r = &st->recent[st->recent_next];
 	if (st->recent_count == RECENT)
 	{
