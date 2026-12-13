@@ -443,6 +443,46 @@ describe("kyber.max_worker_memory", { skip }, () => {
     }
   });
 
+  test("a query on the delta path whose rows' keys and sort values would take the worker past the limit lets them go, and runs on", { timeout: 300_000 }, async () => {
+    type Counts = State & { delta_queries: number; reruns: number; deltas: number };
+    const counts = async () => (await server()) as Counts;
+    // A sort value of 8 kB a row, compressed on disk, which the delta path holds whole and a run does not: a run holds a hash a row.
+    const add = (from: number, to: number) => sql.query(`insert into sorted select g, repeat(md5(g::text), 256) from generate_series(${from}, ${to}) g`);
+    const all = () => sql.query<{ id: number; pad: string }>("select id, pad from sorted order by pad, id");
+    await sql.query("create table sorted (id int primary key, pad text)");
+    try {
+      await heldBelow(atRest);
+      let rows = 100;
+      await add(1, rows);
+      const live = await sql.watch<{ id: number; pad: string }>("select id, pad from sorted order by pad, id", [], { key: (r) => r.id });
+      const { worker, delta_queries } = await counts();
+      assert.equal(delta_queries, 1);
+      // Four rows a commit, which probes answer sooner than a run, until their sort values fill what is left.
+      while ((await counts()).delta_queries === 1) {
+        assert.ok(rows < limit / 8192, `${rows} rows of 8 kB, still on the delta path`);
+        await add(rows + 1, rows + 4);
+        rows += 4;
+        await live.sync();
+      }
+      const left = await counts();
+      assert.equal(left.worker, worker, "the worker lived through it");
+      assert.deepEqual(live.data, await all());
+      assert.equal(live.repairCount, 0);
+      // A run answers the next commit, off the delta path for good.
+      await sql.query("update sorted set pad = '0' where id = 2");
+      await live.sync();
+      assert.deepEqual(live.data, await all());
+      assert.deepEqual(live.data[0], { id: 2, pad: "0" });
+      const after = await counts();
+      assert.ok(after.reruns > left.reruns, `${after.reruns} reruns`);
+      assert.equal(after.delta_queries, 0);
+      await heldBelow(limit);
+      await live.close();
+    } finally {
+      await sql.query("drop table sorted");
+    }
+  });
+
   test("a statement's text is held once, however many queries run it", async () => {
     const pad = "x".repeat(40_000);
     const text = `select id from grow where id = $1 /*${pad}*/`;

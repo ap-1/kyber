@@ -2043,6 +2043,7 @@ typedef struct LiveQuery
 	dlist_node	dirty_node;		/* its place on the dirty queue */
 	uint64		queued;			/* when it joined the queue */
 	bool		dead;
+	bool		seeds_over;		/* its rows' keys and sort values would take the worker past kyber.max_worker_memory: it runs, holding its hashes alone */
 	TimestampTz not_before;		/* dirty, it does not run again until then */
 	double		last_ms;		/* how long its last rerun took */
 	double		last_probe_ms;	/* how long its last probe turn took, which says nothing of its runs */
@@ -6728,7 +6729,7 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 			dest.max_bytes = (Size) q->max_bytes;
 			/* Each row is seeded for the delta path as it arrives, under the kept plan's classification while it is current, else under one made as the run starts. */
 			dest.plan = plan;
-			dest.want_seed = !in_delta_check && kyber_delta_path && !off_the_path(q) && !(q->kept && q->kept->resting);
+			dest.want_seed = !in_delta_check && kyber_delta_path && !off_the_path(q) && !q->seeds_over && !(q->kept && q->kept->resting);
 			dest.candidate = q->kept ? q->kept->delta : NULL;
 			{
 				PlannedStmt *seed_stmt = NULL;
@@ -7360,6 +7361,22 @@ refuse_too_big(Sub *s, Size len)
 	kyber_worker_wake(MyDatabaseId, true);
 }
 
+/* Lets go of the delta path's seeds a result holds. */
+static void
+drop_seeds(KeptResult *kept)
+{
+	if (kept->seed_cxt == NULL)
+		return;
+	MemoryContextDelete(kept->seed_cxt);
+	kept->seed_cxt = NULL;
+	kept->digests = NULL;
+	kept->keys = NULL;
+	kept->keyhash = NULL;
+	kept->sort = NULL;
+	kept->sortnull = NULL;
+	kept->sec_keys = NULL;
+}
+
 /* Keeps what the next diff needs of a result, in the query's own memory, in place of the last. */
 static void
 keep_result(LiveQuery *q, LiveResult *result)
@@ -7400,17 +7417,7 @@ keep_result(LiveQuery *q, LiveResult *result)
 		}
 	}
 	/* The delta path's seeds come out of the run's memory, which the next run resets, into the query's own. */
-	if (kept->seed_cxt)
-	{
-		MemoryContextDelete(kept->seed_cxt);
-		kept->seed_cxt = NULL;
-		kept->digests = NULL;
-		kept->keys = NULL;
-		kept->keyhash = NULL;
-		kept->sort = NULL;
-		kept->sortnull = NULL;
-		kept->sec_keys = NULL;
-	}
+	drop_seeds(kept);
 	if (result->keys)
 	{
 		kept->seed_cxt = AllocSetContextCreate(q->cxt, "kyber delta rows", ALLOCSET_SMALL_SIZES);
@@ -8239,6 +8246,8 @@ delta_finish(LiveQuery *q, Snapshot snap)
 	StringInfoData body;
 	ListCell   *lc;
 	MemoryContext old;
+	bool		over;
+	bool		shed;
 
 	d->outcome = NULL;
 	d->weighed = false;
@@ -8261,9 +8270,11 @@ delta_finish(LiveQuery *q, Snapshot snap)
 	r->last = held.last;
 	weigh_whole_turn(q, had, o->merge.nremove);
 
-	/* What the changes added is counted as a run's rows are: a query that grows past the budget ends, here as at a run. */
+	/* What the changes added is counted as a run's rows are: a query that grows past the budget ends, here as at a run, unless letting go of its seeds would keep it under, which it does once this state is out. */
 	budget_charge(q);
-	if (r->nrows > had && budget_limit() > 0 && budget_used() > budget_limit())
+	over = r->nrows > had && budget_limit() > 0 && budget_used() > budget_limit();
+	shed = over && budget_used() - MemoryContextMemAllocated(r->seed_cxt, true) <= budget_limit();
+	if (over && !shed)
 	{
 		if (wait_for_successor(q, NULL, NIL))
 			return;
@@ -8386,6 +8397,14 @@ delta_finish(LiveQuery *q, Snapshot snap)
 		d->check_queued = true;
 		dlist_push_tail(&check_queue, &d->check_node);
 	}
+	/* Changes still waiting are a run's to answer once it leaves, the query still dirty for them. */
+	if (shed)
+	{
+		drop_seeds(r);
+		q->seeds_over = true;
+		delta_leave(q);
+		budget_charge(q);
+	}
 }
 
 static void delta_check_judge(LiveQuery *q, LiveResult *result, uint64 before);
@@ -8408,7 +8427,7 @@ checked_cmp(const void *a, const void *b)
 }
 
 /*
- * Whether two results of n rows each are the same, by their rows' keyed hashes and, where given, their digests: in order, or for a statement with no ORDER BY as multisets, each row as often as it occurs, since a run of one can return the same rows in another order. The results are left as they are.
+ * Whether two results of n rows each are the same, by their rows' keyed hashes and, where both are given, their digests (a run that let its seeds go keeps none): in order, or for a statement with no ORDER BY as multisets, each row as often as it occurs, since a run of one can return the same rows in another order. The results are left as they are.
  */
 static bool
 same_rows(bool bag, int n, const RowHash *a, const RowHash *b, const uint64 *ad, const uint64 *bd)
@@ -8418,6 +8437,8 @@ same_rows(bool bag, int n, const RowHash *a, const RowHash *b, const uint64 *ad,
 	bool		same = true;
 	int			i;
 
+	if (ad == NULL || bd == NULL)
+		ad = bd = NULL;
 	if (memcmp(a, b, sizeof(RowHash) * n) == 0 && (ad == NULL || memcmp(ad, bd, sizeof(uint64) * n) == 0))
 		return true;
 	if (!bag)
@@ -8998,7 +9019,7 @@ finish_run(LiveQuery *q, RunTurn turn, LiveResult *result, ErrorData *error, Str
 	note_coarse(q, using_core_ring ? NULL : result->coarse);
 
 	/*
-	 * Its read set is counted now, its hashes before they are kept: a query that grew past the budget is the one told, the others untouched, and what it held goes with it. One whose result and read set did not grow runs on, even if the setting was lowered under it.
+	 * Its read set is counted now, its hashes before they are kept: a query that grew past the budget is the one told, the others untouched, and what it held goes with it. One whose result and read set did not grow runs on, even if the setting was lowered under it. The seeds it holds are left out, since it lets them go if it must (below).
 	 */
 	budget_charge(q);
 	grew = budget_grew(q, result->nrows, readset->len);
@@ -9006,8 +9027,9 @@ finish_run(LiveQuery *q, RunTurn turn, LiveResult *result, ErrorData *error, Str
 	{
 		Size		hashes = sizeof(RowHash) * result->nrows;
 		Size		had = q->result ? sizeof(RowHash) * q->result->nrows : 0;
+		Size		seeds = q->result && q->result->seed_cxt ? MemoryContextMemAllocated(q->result->seed_cxt, true) : 0;
 
-		if (budget_used() + (hashes > had ? hashes - had : 0) > budget_limit())
+		if (budget_used() - seeds + (hashes > had ? hashes - had : 0) > budget_limit())
 		{
 			if (wait_for_successor(q, &turn, txids))
 			{
@@ -9040,7 +9062,7 @@ finish_run(LiveQuery *q, RunTurn turn, LiveResult *result, ErrorData *error, Str
 		txids_json(&edits, txids);
 	}
 	/*
-	 * Kept before anything goes out, now that the edits are made from the last: one on the delta path keeps its seeds even when nothing changed, and one that left it lets them go. The seeds, a key and sort values a row, are counted as they are kept, and a query that grew past the budget by them ends instead.
+	 * Kept before anything goes out, now that the edits are made from the last: one on the delta path keeps its seeds even when nothing changed, and one that left it lets them go. The seeds, a key and sort values a row, are counted as they are kept. They serve only the path, which a run answers without, so a query they take past the budget lets them go and leaves the path, holding its hashes alone, which the budget has room for: it runs from then on, as a query off the path does.
 	 */
 	if (columns || changed || result->keys || (q->result && q->result->seed_cxt))
 	{
@@ -9048,15 +9070,11 @@ finish_run(LiveQuery *q, RunTurn turn, LiveResult *result, ErrorData *error, Str
 		budget_charge(q);
 		if (grew && result->keys && budget_limit() > 0 && budget_used() > budget_limit())
 		{
-			if (wait_for_successor(q, &turn, txids))
-			{
-				list_free(txids);
-				return;
-			}
-			fail_query(q, psprintf("the live query would take kyber's worker past kyber.max_worker_memory (%zu kB, %zu kB in use): raise the setting, close other live queries, or read fewer rows", budget_limit() / 1024, budget_used() / 1024), ERRCODE_CONFIGURATION_LIMIT_EXCEEDED);
-			*wrote = true;
-			list_free(txids);
-			return;
+			drop_seeds(q->result);
+			result->keys = NULL;
+			q->seeds_over = true;
+			delta_leave(q);
+			budget_charge(q);
 		}
 	}
 	one_whole = (SharedBody) NO_SHARED_BODY;
@@ -11280,7 +11298,8 @@ run_batch(void)
 				delta_finish(q, snap);
 				MemoryContextSwitchTo(old);
 				wrote = true;
-				if (!q->dead && q->delta->check && !q->dirty)
+				/* A query its seeds took past the budget left the path in delta_finish. */
+				if (!q->dead && q->delta && q->delta->check && !q->dirty)
 					delta_check(q, run);
 				snap = batch_snapshot;
 				/*
@@ -11299,7 +11318,7 @@ run_batch(void)
 					old = MemoryContextSwitchTo(batch);
 					delta_finish(m, snap);
 					MemoryContextSwitchTo(old);
-					if (!m->dead && m->delta->check && !m->dirty)
+					if (!m->dead && m->delta && m->delta->check && !m->dirty)
 						delta_check(m, run);
 					snap = batch_snapshot;
 				}
