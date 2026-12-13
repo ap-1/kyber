@@ -1,4 +1,4 @@
-// The functions of the api schema, as the function server reads them. Generated: do not edit.
+// The functions of the api schema, as KyberAPI reads them. Generated: do not edit.
 export type Json = string | number | boolean | null | Json[] | { [key: string]: Json };
 
 export interface Api {

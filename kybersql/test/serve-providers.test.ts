@@ -1,4 +1,4 @@
-// The function server's `jwt` authenticator against real identity providers, each with a token the
+// KyberAPI's `jwt` authenticator against real identity providers, each with a token the
 // provider itself issued. Each provider runs where its variables are set and skips where they are not:
 //
 //   Supabase Auth   SUPABASE_URL, SUPABASE_TOKEN (a user's access token)

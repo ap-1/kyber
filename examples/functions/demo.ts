@@ -1,4 +1,4 @@
-// Two users of the function server, through the browser client. Start the server first (README.md).
+// Two users of KyberAPI, through the browser client. Start the server first (README.md).
 import { createHmac } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import { ApiError, connect } from "../../kybersql/src/browser.ts";

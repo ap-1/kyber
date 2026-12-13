@@ -1,4 +1,4 @@
-// The function server's command line.
+// KyberAPI's command line.
 //
 //   node src/cli.ts serve [kyber.json]                  # serves the schema's functions
 //   node src/cli.ts gen [kyber.json | <server URL>]     # prints their TypeScript, from the database or a running server

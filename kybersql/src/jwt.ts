@@ -1,4 +1,4 @@
-// Verifies a JWT for the function server: signed with a shared secret (HS256, HS384, HS512) or with a
+// Verifies a JWT for KyberAPI: signed with a shared secret (HS256, HS384, HS512) or with a
 // key of a JWKS (RS, PS and ES at 256, 384 and 512, and EdDSA), its `exp` and `nbf`, and its `iss` and
 // `aud` where they are required. `alg: none` is refused, and so is a token with no `exp`.
 import { createHmac, createPublicKey, type KeyObject, constants, timingSafeEqual, verify } from "node:crypto";

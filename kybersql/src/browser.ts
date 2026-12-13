@@ -1,4 +1,4 @@
-// The browser's client for a function server (serve.ts): each function of its schema a method,
+// The browser's client for KyberAPI (serve.ts): each function of its schema a method,
 // called with its arguments by name, and each function that only reads also live, its result kept
 // current over one streamed response that reconnects by itself. It imports nothing of Node's.
 //

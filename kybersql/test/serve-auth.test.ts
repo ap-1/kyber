@@ -1,4 +1,4 @@
-// The function server's authenticators, end to end: JWTs from a secret and from a JWKS, sessions in a
+// KyberAPI's authenticators, end to end: JWTs from a secret and from a JWKS, sessions in a
 // table behind a signed cookie, kept live so a sign-out ends the live calls they opened, an
 // introspection service, the cross-site check on cookies, and the configs refused at start.
 import assert from "node:assert/strict";
@@ -60,7 +60,7 @@ async function until(what: string, ok: () => boolean, ms = 10_000): Promise<void
   }
 }
 
-describe("the function server's authenticators", { skip, concurrency: false }, () => {
+describe("KyberAPI's authenticators", { skip, concurrency: false }, () => {
   let admin: Postgres;
   let db: Sql;
   let dbUrl: string;

@@ -1,4 +1,4 @@
-// The functions of one schema as the function server (serve.ts) exposes them, read from the catalog:
+// The functions of one schema as KyberAPI (serve.ts) exposes them, read from the catalog:
 // each one's arguments by name and type, what its result is, and whether it only reads, which is
 // whether it can be called live. And their TypeScript declarations, which the browser client
 // (browser.ts) takes as its type parameter.
@@ -147,7 +147,7 @@ async function readTypes(sql: Sql, oids: number[]): Promise<Map<number, PgType>>
 /** The TypeScript for a catalog's functions: `Api`, which `connect<Api>()` takes. */
 export function declarations(c: Catalog): string {
   const out = [
-    `// The functions of the ${c.schema} schema, as the function server reads them. Generated: do not edit.`,
+    `// The functions of the ${c.schema} schema, as KyberAPI reads them. Generated: do not edit.`,
     "export type Json = string | number | boolean | null | Json[] | { [key: string]: Json };",
     "",
     "export interface Api {",

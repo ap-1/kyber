@@ -1,4 +1,4 @@
-// The function server and its browser client, end to end: calls as the caller's role and claims,
+// KyberAPI and its browser client, end to end: calls as the caller's role and claims,
 // statuses a function chooses, live calls over a streamed response, tokens, uploads and types.
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
@@ -44,7 +44,7 @@ async function until(what: string, ok: () => boolean, ms = 10_000): Promise<void
   }
 }
 
-describe("the function server", { skip, concurrency: false }, () => {
+describe("KyberAPI", { skip, concurrency: false }, () => {
   let admin: Postgres;
   let db: Sql;
   let server: FunctionServer;

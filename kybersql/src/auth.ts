@@ -1,4 +1,4 @@
-// Who a request is, for the function server. Each authenticator has a name of your choosing and reads
+// Who a request is, for KyberAPI. Each authenticator has a name of your choosing and reads
 // one credential, from a header or a cookie: a JWT it verifies (`jwt`), a session it looks up in a
 // table (`sql`), or a token an introspection service vouches for (`http`). They are tried in the order
 // written, and the first whose credential a request carries decides who it is.

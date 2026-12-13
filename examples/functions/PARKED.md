@@ -1,13 +1,13 @@
 # Parked
 
-Ideas for after the function server lands on `main`. None of them is planned yet.
+Ideas for after KyberAPI lands on `main`. None of them is planned yet.
 
 ## Framework entry points over the browser client
 
 Once signed-in calls from the browser and live reads land, consider optional `/react`, `/solid` and `/qwik` entry points over the browser client (`kybersql/browser`). Colin parked this on 2026-12-13.
 
 - They work without Kyberbase. The package's name is undecided, and none of this means browser APIs go into `kybersql`'s main entry.
-- They reuse the function server's auth, transport, reconnect and cancellation rather than adding a second protocol.
+- They reuse KyberAPI's auth, transport, reconnect and cancellation rather than adding a second protocol.
 - If the server side needs helpers too, one browser-safe `/http` entry can carry both: a server watch passed into a Web `Request`/`Response` handler, with the database client and the Node bridge kept out of it.
 
 reylosql/kyber#47, an experimental draft at 0f54ea73, built it once: [the design](https://github.com/reylosql/kyber/blob/0f54ea73/docs/live-ui.md) and [a runnable fixture](https://github.com/reylosql/kyber/tree/0f54ea73/examples/live-ui).

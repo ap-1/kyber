@@ -1,4 +1,4 @@
-# Kyber example: functions as an API
+# Kyber example: KyberAPI
 
 Every function in the `api` schema is an endpoint. One that only reads can also be called live:
 

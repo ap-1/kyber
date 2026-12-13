@@ -1,4 +1,4 @@
-// A function server: every function in one schema of the database is an HTTP endpoint, called with
+// KyberAPI: every function in one schema of the database is an HTTP endpoint, called with
 // its arguments by name as JSON, as the caller's role with the caller's verified claims. A function
 // that only reads (STABLE or IMMUTABLE) can also be called live: its result now, then the changes to
 // it after every commit that changes it, over one streamed response.
