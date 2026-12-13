@@ -7912,6 +7912,9 @@ fail_query(LiveQuery *q, const char *message, int code)
 
 /* More changes than these on one query before its turn cost more to apply than one run. */
 #define DELTA_MAX_CHANGES 64
+/* The most groups one query holds aggregate states for, and the most memory they take: past either they are dropped, and made again as changes reach groups. */
+#define DELTA_MAX_GROUPS 100000
+#define DELTA_MAX_GROUP_BYTES ((Size) 64 * 1024 * 1024)
 /* The changes held at once for all queries. Past it, queries run instead. */
 #define DELTA_MAX_BYTES (64 * 1024 * 1024)
 /* The turns in a row that put a kept plan's queries to rest off the path, and the runs in a row that bring them back (weigh_whole_turn). */
@@ -10545,6 +10548,9 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 			{
 				if (m->delta->groups == NULL)
 					m->delta->groups = kyber_groups_make(m->cxt);
+				/* States are held for the groups changes reached, which a LIMIT or a HAVING can leave far more of than the result has rows: past the limit they all go, and are made again as changes reach their groups. */
+				else if (kyber_groups_count(m->delta->groups) > DELTA_MAX_GROUPS || kyber_groups_bytes(m->delta->groups) > DELTA_MAX_GROUP_BYTES)
+					kyber_groups_reset(m->delta->groups);
 				/* What an earlier turn did to them and no outcome took is not known to be so. */
 				kyber_groups_attempt(kyber_delta_maintain(k->delta), m->delta->groups);
 			}

@@ -234,6 +234,7 @@ describe("aggregates on the delta path", { skip }, () => {
       [`select room, count(distinct who) as c from ${t} group by room order by room`, []], // DISTINCT in an aggregate
       [`select room, sum(distinct n) as s from ${t} group by room order by room`, []],
       [`select room, count(*) as c, (select count(*) from ${t}_r) as rooms from ${t} group by room order by room`, []], // a subquery
+      [`select m.room, count(*) as c, min(r.name) as name from ${t} m join ${t}_r r using (room) group by m.room order by m.room`, []], // a join, grouped by one table's column
       [`select room, sum(${t}_twice(n)) as s from ${t} group by room order by room`, []], // a function of the database's own
     ];
     const runs: [string, unknown[]][] = [
@@ -257,7 +258,7 @@ describe("aggregates on the delta path", { skip }, () => {
       [`select room, count(*) as c from (select * from ${t} where ok) s group by room order by room`, []], // a subquery in FROM
     ];
     for (const [text, params] of kept) assert.equal(await lands(text, params), "kept", text);
-    for (const [text, params] of probed) assert.equal(await lands(text, params), db.here.ring && /_r\)/.test(text) ? "runs" : "probed", text);
+    for (const [text, params] of probed) assert.equal(await lands(text, params), db.here.ring && /_r\b/.test(text) ? "runs" : "probed", text);
     for (const [text, params] of runs) assert.equal(await lands(text, params), "runs", text);
   });
 

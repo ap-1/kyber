@@ -6,7 +6,7 @@ Most apps do not need live queries. This page lays out what people use today to 
 
 Kyber makes a Postgres `SELECT` live on a server you run. It has a few defining traits:
 
-- **Any `SELECT`**, joins, aggregates, window functions and policies included, as Postgres runs it. A state it delivers is a result Postgres returned for a run of the statement, or, on [the delta path](design.md#the-delta-path), the last state with the changed rows replaced by what Postgres returned for those rows.
+- **Any `SELECT`**, joins, aggregates, window functions and policies included, as Postgres runs it. A state it delivers is a result Postgres returned for a run of the statement, or, on [the delta path](design.md#the-delta-path), the last state with the changed rows, or the changed groups of an aggregate, replaced by what Postgres returned for them.
 - **Precise waking.** A commit reruns only the live queries whose index ranges or rows it touched, and only the rows that changed leave the server.
 - **Postgres's own access rules.** Each live query runs as its subscriber's role and settings, so row-level security applies per subscriber.
 - **Self-hosted and server-side.** It is a C extension in your Postgres and a Node driver in your server. Your app serves the results to its own clients.
@@ -20,7 +20,7 @@ Kyber makes a Postgres `SELECT` live on a server you run. It has a few defining 
 | A view a few seconds behind is acceptable | Polling, or refetching after your own writes |
 | You want data synced into the browser, with offline reads or optimistic writes | A sync engine, such as Zero or Electric |
 | You want a backend where reactivity is built in, and you are not tied to Postgres | Convex |
-| You need a large aggregate kept up to date, with many writes to the rows under it | An incremental view engine, such as [Materialize](https://materialize.com/docs/sql/subscribe/) or [pg_ivm](https://github.com/sraoss/pg_ivm). Kyber reruns such a query whole on each commit that reaches it |
+| You need a large aggregate over a join kept up to date, with many writes to the rows under it | An incremental view engine, such as [Materialize](https://materialize.com/docs/sql/subscribe/) or [pg_ivm](https://github.com/sraoss/pg_ivm). Kyber keeps the aggregates of one table by group ([the design](design.md#the-delta-path)), and reruns an aggregate over a join whole on each commit to a joined table. It also reruns a sum of floats, `string_agg`, and `array_agg`, whose values follow the order of their rows |
 | You want every row appended to a log, as a stream with no end | Logical decoding, or LISTEN/NOTIFY. A live query holds its whole result, 10,000 rows at most by default ([the settings](production.md#the-settings-to-know)), so it follows a window of a log: `where id > (select max(id) - 100 from events) order by id` |
 | Nothing new may run inside your primary | Kyber can run on a physical standby instead, from Postgres 16 ([Production](production.md#on-a-standby)); otherwise, a tool that runs as its own service |
 
