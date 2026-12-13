@@ -316,9 +316,10 @@ export interface LiveQuery<T, L extends boolean = ListOf<T>> extends AsyncIterab
  * handle's. Handles of one shared subscription each have their own rows, events and readers.
  */
 class LiveHandle<T> implements LiveQuery<T> {
-  readonly #manager: LiveManager;
-  readonly #options: WatchOptions<T>;
-  readonly #sub: Subscription<T>;
+  #manager: LiveManager;
+  readonly #statement: Statement<T>;
+  readonly #options: WatchOptions<T> & Subscribed<T>;
+  #sub: Subscription<T>;
   #consumers = new Set<Consumer>();
   #closed = false;
   #error: unknown;
@@ -347,6 +348,7 @@ class LiveHandle<T> implements LiveQuery<T> {
 
   constructor(manager: LiveManager, statement: Statement<T>, options: WatchOptions<T> & Subscribed<T>) {
     this.#manager = manager;
+    this.#statement = statement;
     this.#options = options;
     this.ready = new Promise((resolve, reject) => (this.#settle = { resolve, reject }));
     this.ready.catch(() => {});
@@ -358,6 +360,12 @@ class LiveHandle<T> implements LiveQuery<T> {
       signal.addEventListener("abort", abort, { once: true });
       this.#unlisten = () => signal.removeEventListener("abort", abort);
     }
+  }
+
+  /** Before its first result, goes to another manager: one on main, for a statement its standby can't read. */
+  move(manager: LiveManager): void {
+    this.#manager = manager;
+    this.#sub = manager.open(this.#statement, this.#options, this);
   }
 
   async #abort(signal: AbortSignal): Promise<void> {
@@ -777,6 +785,15 @@ export class LiveManager {
   #elsewhere: Link | undefined;
   /** The pool this manager opened for a server that routes live queries itself, which it closes. */
   #routed: Link | undefined;
+  /**
+   * Where a routed server's live queries go when they read an unlogged table, which a standby has none of, as the table
+   * writes no WAL: a manager on main, through a connection that asks for `kyber.live = main`. Made when a standby first
+   * refuses one, and the statements it refused go there from then on.
+   */
+  #main: { manager: LiveManager; link: Link } | undefined;
+  readonly #onMain = new Set<string>();
+  /** Whether `elsewhere` is a standby, whose worker's slot waits on the primary. */
+  readonly #standby: boolean;
   #subs = new Map<number, Subscription<any>>();
   #nextId = 1;
   /** The subscriptions live queries share, by what they are shared by. */
@@ -793,9 +810,10 @@ export class LiveManager {
   #ended = false;
   #idle: NodeJS.Timeout | undefined;
 
-  constructor(link: Link, elsewhere?: Link) {
+  constructor(link: Link, elsewhere?: Link, standby = elsewhere !== undefined) {
     this.#link = link;
     this.#elsewhere = elsewhere;
+    this.#standby = standby;
   }
 
   /** One statement on the shared pool. */
@@ -807,7 +825,8 @@ export class LiveManager {
   /** A live query of `statement`, once its first result is in. */
   subscribe<T>(statement: Statement<T>, options: WatchOptions<T> & Subscribed<T>): Promise<LiveQuery<T>> {
     if (this.#ended) return Promise.reject(new LiveError("The client ended"));
-    return new LiveHandle(this, statement, options).ready;
+    const main = this.#main && this.#onMain.has(statement.text) ? this.#main.manager : this;
+    return new LiveHandle(main, statement, options).ready;
   }
 
   #wake(): void {
@@ -1015,7 +1034,7 @@ export class LiveManager {
           (sub, e) => this.#fail(sub, e),
           (sub, run, txids, resynced) => this.#receive(sub, run, txids, resynced),
           () => this.#wake(),
-          this.#elsewhere ? () => this.#query("select kyber.log_standby_snapshot()") : undefined,
+          this.#standby ? () => this.#query("select kyber.log_standby_snapshot()") : undefined,
         );
         if (this.#ended || (!warming && !this.#subs.size)) await server.stop();
         // A client that never watches should not keep a standby session for its lifetime.
@@ -1085,6 +1104,7 @@ export class LiveManager {
   }
 
   #fail(sub: Subscription<any>, e: unknown): void {
+    if (this.#toMain(sub, e)) return;
     sub.status = "error";
     sub.error = e;
     sub.closed = true;
@@ -1102,6 +1122,28 @@ export class LiveManager {
     void this.#server?.unsubscribe(sub);
     // A handle that failed need never be closed: nothing else would let go of the listener's connection.
     if (this.#subs.size === 0) void this.#server?.stop();
+  }
+
+  /** Moves a routed live query its standby refused for reading an unlogged table to main, if nothing of it was delivered yet. */
+  #toMain(sub: Subscription<any>, e: unknown): boolean {
+    if (!this.#routed || !this.#link.with || this.#ended || sub.closed || sub.runs > 0 || !unloggedInRecovery(e)) return false;
+    this.#onMain.add(sub.statement.text);
+    if (!this.#main) {
+      const link = this.#link.with({ "kyber.live": "main" });
+      this.#main = { manager: new LiveManager(this.#link, link, false), link };
+    }
+    const handles = [...sub.handles()];
+    sub.closed = true;
+    sub.status = "closed";
+    sub.waiting.clear();
+    sub.joining.clear();
+    sub.groups.clear();
+    this.#subs.delete(sub.id);
+    this.#unshare(sub);
+    void this.#server?.unsubscribe(sub);
+    if (this.#subs.size === 0) void this.#server?.stop();
+    for (const h of handles) h.move(this.#main.manager);
+    return true;
   }
 
   /** A result decoded for one handle alone: a decode may return the rows it was given, so those of a Standard Query are copied. */
@@ -1315,8 +1357,15 @@ export class LiveManager {
     await this.#opening?.end({ timeout: 0 });
     await this.#starting?.catch(() => {});
     await this.#server?.stop();
+    await this.#main?.manager.end();
+    await this.#main?.link.end();
     await this.#routed?.end();
   }
+}
+
+/** Postgres's refusal, on a standby, of a query that reads an unlogged table: a standby has none of its rows. */
+function unloggedInRecovery(e: unknown): boolean {
+  return /cannot access temporary or unlogged relations during recovery/.test((e as { message?: unknown } | undefined)?.message as string ?? "");
 }
 
 // ---------------------------------------------------------------------------------------------
