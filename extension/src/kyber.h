@@ -453,6 +453,35 @@ extern bool kyber_delta_grouped(DeltaPlan *plan);
 extern bool kyber_delta_old_keyed(DeltaPlan *plan);
 extern bool kyber_equal_is_identical(Oid type, Oid collation);
 
+/* Which group each of a change's rows is of, for a statement whose key is its group (delta.c, kyber_delta_change_keys). */
+#define KYBER_OLD_NONE 'n'		/* no old row in the statement's rows: an insert, or a row the members do not hold */
+#define KYBER_OLD_KEY 'k'		/* its key is known, its values are not */
+#define KYBER_OLD_WHOLE 'w'		/* the change holds it whole */
+#define KYBER_OLD_UNKNOWN 'u'	/* nothing says which group it was in */
+typedef struct KyberChangeKeys
+{
+	int			n;
+	char	   *old;			/* one of the above for each change */
+	char	  **oldkey;			/* NULL but for KEY and WHOLE */
+	char	  **newkey;			/* NULL for a change with no new row, or one whose key cannot be made */
+} KyberChangeKeys;
+typedef struct KyberMembers KyberMembers;
+extern int	kyber_delta_members;
+extern const KyberChangeKeys *kyber_delta_change_keys(DeltaEval *ev, List *changes);
+extern void kyber_delta_eval_members(DeltaEval *ev, KyberMembers *members);
+extern bool kyber_delta_eval_missed(DeltaEval *ev);
+extern bool kyber_delta_remembers(DeltaPlan *plan);
+extern struct PlannedStmt *kyber_members_stmt(DeltaPlan *plan, SPIPlanPtr spi, int nparams);
+struct TupleTableSlot;
+extern bool kyber_members_seed_row(DeltaPlan *plan, KyberMembers *members, struct TupleTableSlot *slot);
+extern bool kyber_members_change(DeltaPlan *plan, KyberMembers *members, KyberChange *change);
+extern KyberMembers *kyber_members_make(MemoryContext parent);
+extern void kyber_members_free(KyberMembers *members);
+extern long kyber_members_count(KyberMembers *members);
+extern void kyber_members_take(KyberMembers *members, const char *row);
+extern bool kyber_members_put(KyberMembers *members, const char *row, const char *group);
+extern const char *kyber_members_group(KyberMembers *members, const char *row);
+
 /* Aggregates kept for a statement's groups (maintain.c). */
 typedef struct KyberMaintain KyberMaintain;
 typedef struct KyberMaintEval KyberMaintEval;
@@ -461,7 +490,7 @@ struct Query;
 struct TupleTableSlot;
 struct ParamListInfoData;
 extern KyberMaintain *kyber_maintain_analyze(struct Query *query, int rtindex, int nkeys, const AttrNumber *keyatts, List *extra_targets, TupleDesc desc);
-extern void kyber_maintain_input(KyberMaintain *m, struct Query *q, TupleDesc desc);
+extern List *kyber_maintain_input(KyberMaintain *m, TupleDesc desc);
 extern KyberMaintain *kyber_delta_maintain(DeltaPlan *plan);
 extern struct PlannedStmt *kyber_maintain_stmt(DeltaPlan *plan, SPIPlanPtr spi, int nparams);
 extern KyberGroups *kyber_groups_make(MemoryContext parent);
@@ -473,7 +502,7 @@ extern void kyber_groups_attempt(KyberMaintain *m, KyberGroups *groups);
 extern void kyber_groups_commit(KyberGroups *groups);
 extern KyberMaintEval *kyber_maintain_begin(KyberMaintain *m, DeltaPlan *plan, TupleDesc desc, TupleDesc result, struct ParamListInfoData *params);
 extern void kyber_maintain_end(KyberMaintEval *ev);
-extern bool kyber_maintain_apply(KyberMaintEval *ev, KyberGroups *groups, const char *key, List *changes, bool old_keyed);
+extern bool kyber_maintain_apply(KyberMaintEval *ev, KyberGroups *groups, const char *key, List *changes, const KyberChangeKeys *keys);
 extern void kyber_maintain_fold_begin(KyberMaintEval *ev, KyberGroups *groups, const char *key);
 extern void kyber_maintain_fold_row(KyberMaintEval *ev, struct TupleTableSlot *slot);
 extern struct TupleTableSlot *kyber_maintain_row(KyberMaintEval *ev, KyberGroups *groups, const char *key, Datum *values);

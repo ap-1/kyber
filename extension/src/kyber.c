@@ -60,6 +60,7 @@ bool		kyber_delta_path = true;
 int			kyber_delta_check_seconds = 60;
 int			kyber_delta_probation = 64;
 int			kyber_delta_aggregates = KYBER_AGGREGATES_MAINTAIN;
+int			kyber_delta_members = 100000;
 int			kyber_delta_scrub_share = 2;
 int			kyber_pass_gap_ms = -1;
 char	   *kyber_core_mode = "auto";
@@ -155,6 +156,10 @@ _PG_init(void)
 							 "How the worker applies a change to an aggregate statement's result: off, by running the statement; probe, by running it for the groups the change names; maintain, by keeping each group's aggregates where the statement allows.",
 							 "Read by the worker, as kyber.delta_path is, which it is under. At maintain, a statement that cannot be kept is probed.",
 							 &kyber_delta_aggregates, KYBER_AGGREGATES_MAINTAIN, delta_aggregates_options, PGC_SUSET, 0, NULL, NULL, NULL);
+	DefineCustomIntVariable("kyber.delta_members",
+							"The most rows of a table the worker remembers the group of, for one live aggregate query, so that an update or a delete whose old row the log does not hold changes its group alone; 0 for none.",
+							"Read by the worker. A query with more rows, of a table whose replica identity is not FULL and does not hold the grouping columns, runs on such a change.",
+							&kyber_delta_members, 100000, 0, INT_MAX / 2, PGC_SUSET, 0, NULL, NULL, NULL);
 	DefineCustomIntVariable("kyber.delta_check_seconds",
 							"How often the worker runs a query that took changes since its last check, to hold the result it built against a real one; 0 for never.",
 							"Read by the worker. A difference is logged, counted in kyber.server() as delta_mismatches, and repaired.",

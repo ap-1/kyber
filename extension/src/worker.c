@@ -338,6 +338,7 @@ typedef struct KyberDb
 	uint64		probes;			/* runs of a statement's plan restricted to one changed row's key */
 	uint64		maintained;		/* group rows worked out from the aggregates kept for the group, with no read of its rows */
 	uint64		folds;			/* group rows worked out by reading the group's rows into the aggregates kept for it */
+	uint64		member_seeds;	/* times a query's rows were read to remember which group each is in */
 	double		probe_ms;		/* what the turns of those took, in milliseconds */
 	double		probe_wait_ms;	/* and how long their charges put their queries off for (kyber.rerun_max_share) */
 	double		run_ms;			/* what the runs counted in `reruns` took, in milliseconds */
@@ -651,6 +652,7 @@ claim_slot(KyberDb *db, Oid dboid)
 	db->probes = 0;
 	db->maintained = 0;
 	db->folds = 0;
+	db->member_seeds = 0;
 	db->probe_ms = 0;
 	db->probe_wait_ms = 0;
 	db->run_ms = 0;
@@ -1888,12 +1890,12 @@ kyber_server(PG_FUNCTION_ARGS)
 	worker_pid = copy.pid;
 	recycles = db ? copy.recycles : 0;
 	recycled_at = db ? copy.recycled_at : 0;
-	appendStringInfo(&s, "{\"preloaded\":%s,\"enabled\":%s,\"standby\":%s,\"worker\":%d,\"epoch\":" UINT64_FORMAT ",\"queries\":%d,\"subscriptions\":%d,\"reruns\":" UINT64_FORMAT ",\"families\":" UINT64_FORMAT ",\"family_queries\":" UINT64_FORMAT ",\"plans\":%d,\"deltas\":" UINT64_FORMAT ",\"delta_queries\":%d,\"delta_breaks\":" UINT64_FORMAT ",\"delta_rests\":" UINT64_FORMAT ",\"delta_returns\":" UINT64_FORMAT ",\"delta_checks\":" UINT64_FORMAT ",\"delta_mismatches\":" UINT64_FORMAT ",\"delta_revalidations\":" UINT64_FORMAT ",\"probes\":" UINT64_FORMAT ",\"maintained\":" UINT64_FORMAT ",\"folds\":" UINT64_FORMAT ",\"probe_ms\":%.3f,\"probe_wait_ms\":%.3f,\"run_ms\":%.3f,\"run_wait_ms\":%.3f,\"probation_passes\":" UINT64_FORMAT ",\"probation_failures\":" UINT64_FORMAT ",\"off_path\":%d,\"scrubs\":" UINT64_FORMAT ",\"batches\":" UINT64_FORMAT ",\"pass_gap_ms\":%d,\"checks\":" UINT64_FORMAT ",\"coarse\":%d,\"memory\":" UINT64_FORMAT ",\"max_memory\":" UINT64_FORMAT ",\"decoding\":" UINT64_FORMAT ",\"processed\":\"%X/%X\",\"undelivered_bytes\":" UINT64_FORMAT ",\"request_bytes\":" UINT64_FORMAT ",\"evictions\":" UINT64_FORMAT ",\"conflicts\":" UINT64_FORMAT,
+	appendStringInfo(&s, "{\"preloaded\":%s,\"enabled\":%s,\"standby\":%s,\"worker\":%d,\"epoch\":" UINT64_FORMAT ",\"queries\":%d,\"subscriptions\":%d,\"reruns\":" UINT64_FORMAT ",\"families\":" UINT64_FORMAT ",\"family_queries\":" UINT64_FORMAT ",\"plans\":%d,\"deltas\":" UINT64_FORMAT ",\"delta_queries\":%d,\"delta_breaks\":" UINT64_FORMAT ",\"delta_rests\":" UINT64_FORMAT ",\"delta_returns\":" UINT64_FORMAT ",\"delta_checks\":" UINT64_FORMAT ",\"delta_mismatches\":" UINT64_FORMAT ",\"delta_revalidations\":" UINT64_FORMAT ",\"probes\":" UINT64_FORMAT ",\"maintained\":" UINT64_FORMAT ",\"folds\":" UINT64_FORMAT ",\"member_seeds\":" UINT64_FORMAT ",\"probe_ms\":%.3f,\"probe_wait_ms\":%.3f,\"run_ms\":%.3f,\"run_wait_ms\":%.3f,\"probation_passes\":" UINT64_FORMAT ",\"probation_failures\":" UINT64_FORMAT ",\"off_path\":%d,\"scrubs\":" UINT64_FORMAT ",\"batches\":" UINT64_FORMAT ",\"pass_gap_ms\":%d,\"checks\":" UINT64_FORMAT ",\"coarse\":%d,\"memory\":" UINT64_FORMAT ",\"max_memory\":" UINT64_FORMAT ",\"decoding\":" UINT64_FORMAT ",\"processed\":\"%X/%X\",\"undelivered_bytes\":" UINT64_FORMAT ",\"request_bytes\":" UINT64_FORMAT ",\"evictions\":" UINT64_FORMAT ",\"conflicts\":" UINT64_FORMAT,
 					 kyber_preloaded ? "true" : "false",
 					 kyber_worker_enabled ? "true" : "false", RecoveryInProgress() ? "true" : "false",
 					 (int) copy.pid, copy.epoch, copy.nqueries, copy.nsubs, copy.reruns, copy.families, copy.family_queries, copy.nplans,
 					 copy.deltas, copy.ndelta, copy.delta_breaks, copy.delta_rests, copy.delta_returns, copy.delta_checks, copy.delta_mismatches, copy.delta_revalidations,
-					 copy.probes, copy.maintained, copy.folds, copy.probe_ms, copy.probe_wait_ms, copy.run_ms, copy.run_wait_ms, copy.probation_passes, copy.probation_failures, (int) copy.noff_path, copy.scrubs, copy.batches, (int) copy.pass_gap_ms,
+					 copy.probes, copy.maintained, copy.folds, copy.member_seeds, copy.probe_ms, copy.probe_wait_ms, copy.run_ms, copy.run_wait_ms, copy.probation_passes, copy.probation_failures, (int) copy.noff_path, copy.scrubs, copy.batches, (int) copy.pass_gap_ms,
 					 copy.checks, copy.ncoarse,
 					 copy.memory, copy.max_memory, copy.decoding,
 					 LSN_FORMAT_ARGS(copy.processed), bytes, request_bytes, evictions, copy.conflicts);
@@ -2102,6 +2104,10 @@ typedef struct DeltaQuery
 	uint64		drop_gen;		/* bumped when kyber_decoder_drop_key removes a driving key, so secondary-probe captures re-extend if a key returns */
 	KyberGroups *groups;		/* an aggregate statement's: the aggregates kept for its groups (maintain.c); NULL until a change needs them */
 	bool		keep_groups;	/* the run under way is a probation's, at the snapshot those were moved to: they outlast it if it agrees */
+	KyberMembers *members;		/* which group each of its rows is in, where the log does not say an old row's (maintain.c); NULL for none held */
+	bool		want_members;	/* a change of its met an old row whose group nothing said: its next run is followed by the statement that makes them */
+	bool		seed_due;		/* that run was in this batch */
+	bool		members_full;	/* they passed kyber.delta_members, or met a row they could not hold: no more are made */
 } DeltaQuery;
 
 /*
@@ -2598,6 +2604,7 @@ static uint64 deltas = 0;
 static uint64 probes = 0;
 static uint64 maintained = 0;
 static uint64 folds = 0;
+static uint64 member_seeds = 0;
 static double probe_ms = 0;
 static double probe_wait_ms = 0;
 static double run_ms = 0;
@@ -3302,6 +3309,7 @@ delta_leave(LiveQuery *q)
 	if (d->suspect)
 		suspects = list_delete_ptr(suspects, q);
 	kyber_groups_free(d->groups);
+	kyber_members_free(d->members);
 	pfree(d);
 	q->delta = NULL;
 	on_path--;
@@ -8212,6 +8220,20 @@ delta_finish(LiveQuery *q, Snapshot snap)
 		return;
 	}
 
+	/* Its members follow the changes the result now shows, in their order. */
+	if (d->members != NULL)
+		foreach(lc, d->changes)
+		{
+			KyberChange *c = lfirst(lc);
+
+			if (!XidInMVCCSnapshot(c->xid, snap) && !kyber_members_change(q->kept->delta, d->members, c))
+			{
+				kyber_members_free(d->members);
+				d->members = NULL;
+				d->members_full = true;
+				break;
+			}
+		}
 	old = MemoryContextSwitchTo(delta_cxt);
 	foreach(lc, d->changes)
 	{
@@ -8724,6 +8746,10 @@ delta_register(LiveQuery *q, LiveResult *result)
 	/* The aggregates kept for its groups were moved to some batch's snapshot, and the result is this run's now. */
 	if (!q->delta->keep_groups)
 		kyber_groups_reset(q->delta->groups);
+	/* So were its members: made again at this run's snapshot, before the batch ends (run_batch), where a change has needed them. */
+	kyber_members_free(q->delta->members);
+	q->delta->members = NULL;
+	q->delta->seed_due = q->delta->want_members && !q->delta->members_full && kyber_delta_members > 0 && !in_recovery && kyber_delta_remembers(q->kept->delta);
 	/* What this run's registration reported (report_recent): commits it does not show, decoded before its read set was there, so the worker holds no change of them and only a run answers them. on_hit says so of a query on the path, and a query's first run registers before it has a place here: left unsaid, its next turn applied a later commit's change alone and named these as applied with it. */
 	if (q->txids != NIL)
 		q->delta->rerun = true;
@@ -9914,8 +9940,26 @@ fold_noop(DestReceiver *self)
 {
 }
 
+/* The receiver of the rows that say which group each row is in (kyber_members_stmt). */
+typedef struct SeedDest
+{
+	DestReceiver pub;
+	DeltaPlan  *plan;
+	KyberMembers *members;
+	bool		ok;
+} SeedDest;
+
 static bool
-probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
+seed_receive(TupleTableSlot *slot, DestReceiver *self)
+{
+	SeedDest   *d = (SeedDest *) self;
+
+	d->ok = kyber_members_seed_row(d->plan, d->members, slot);
+	return d->ok;
+}
+
+static bool
+probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, bool seed)
 {
 	MemoryContext old = CurrentMemoryContext;
 	ResourceOwner owner = CurrentResourceOwner;
@@ -9929,9 +9973,15 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 
 	probe_met_invalidation = false;
 	MemoryContextSwitchTo(batch);
-	members = lcons(q, list_delete_ptr(list_copy(k->delta_batch), q));
-	list_free(k->delta_batch);
-	k->delta_batch = NIL;
+	/* A seeding is q's alone, and leaves the batch's turns as they are. */
+	if (seed)
+		members = list_make1(q);
+	else
+	{
+		members = lcons(q, list_delete_ptr(list_copy(k->delta_batch), q));
+		list_free(k->delta_batch);
+		k->delta_batch = NIL;
+	}
 	MemoryContextSwitchTo(old);
 	XactReadOnly = true;
 	BeginInternalSubTransaction(NULL);
@@ -10172,6 +10222,49 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 			turn_ended = 0;
 
 			INSTR_TIME_SET_CURRENT(member_started);
+			/* Not a turn at its changes: the statement that says which group each of its rows is in, at the snapshot of the run it has just had. */
+			if (seed)
+			{
+				SeedDest	sd;
+				QueryDesc  *sqd;
+				int			saved_starts;
+				bool		was_capturing = kyber_capture_pause(&saved_starts);
+
+				memset(&sd, 0, sizeof(sd));
+				sd.pub.receiveSlot = seed_receive;
+				sd.pub.rStartup = fold_startup;
+				sd.pub.rShutdown = fold_noop;
+				sd.pub.rDestroy = fold_noop;
+				sd.pub.mydest = DestTuplestore;
+				sd.plan = k->delta;
+				sd.members = kyber_members_make(q->cxt);
+				sd.ok = true;
+				sqd = CreateQueryDesc(kyber_members_stmt(k->delta, k->plan, q->nptypes), q->query, GetActiveSnapshot(), InvalidSnapshot, &sd.pub, params, NULL, 0);
+				ExecutorStart(sqd, 0);
+				ExecutorRun(sqd, ForwardScanDirection, 0
+#if PG_VERSION_NUM < 180000
+							,false
+#endif
+					);
+				ExecutorFinish(sqd);
+				ExecutorEnd(sqd);
+				FreeQueryDesc(sqd);
+				kyber_capture_resume(was_capturing, saved_starts);
+				MemoryContextSwitchTo(cxt);
+				check_rerun_limit();
+				if (sd.ok && q->delta != NULL && !probe_invalidated(batch_invalidations, stmt, q->ptypes, q->nptypes, false, &rels))
+				{
+					q->delta->members = sd.members;
+					member_seeds++;
+				}
+				else
+				{
+					kyber_members_free(sd.members);
+					if (!sd.ok && q->delta != NULL)
+						q->delta->members_full = true;
+				}
+				break;
+			}
 			if (nturns >= KYBER_FAMILY_MAX_QUERIES || (alone && foreach_current_index(lc) > 0))
 				break;
 			if (nturns > 0)
@@ -10214,9 +10307,13 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 				}
 			}
 			dest.max_bytes = (Size) m->max_bytes;
+			kyber_delta_eval_members(ev, m->delta->members);
 			nprobed = visible != NIL ? kyber_probe_keys(ev, visible, &keys) : 0;
 			if (nprobed < 0)
 				answered = false;
+			/* An old row whose group nothing said: its members would have, and its run is followed by their making. */
+			if (kyber_delta_eval_missed(ev))
+				m->delta->want_members = true;
 			/* Expand any secondary (joined) table changes into affected driving keys (held matches + secondary probe). */
 			if (answered && any_sec_visible)
 			{
@@ -10463,7 +10560,7 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 					TupleTableSlot *row;
 
 					/* The group's aggregates moved by the changes, or made again from its rows where they are not held or a change could not move them. */
-					if (kyber_maintain_apply(kept, m->delta->groups, keys[i].key, visible, kyber_delta_old_keyed(k->delta)))
+					if (kyber_maintain_apply(kept, m->delta->groups, keys[i].key, visible, kyber_delta_change_keys(ev, visible)))
 						maintained++;
 					else
 					{
@@ -10687,7 +10784,7 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 		RollbackAndReleaseCurrentSubTransaction();
 		CurrentResourceOwner = owner;
 		MemoryContextSwitchTo(batch);
-		if (consumed < list_length(members))
+		if (!seed && consumed < list_length(members))
 			k->delta_batch = list_copy_tail(members, consumed);
 		MemoryContextSwitchTo(old);
 		reset_session_state(q);
@@ -10720,7 +10817,8 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 		 */
 		if (blocked)
 			lock_wary_until = TimestampTzPlusMilliseconds(GetCurrentTimestamp(), LOCK_WARY_MS);
-		foreach(lc, members)
+		/* A seeding that failed leaves q with no members, and nothing else changed. */
+		foreach(lc, seed ? NIL : members)
 		{
 			LiveQuery  *m = lfirst(lc);
 
@@ -11100,7 +11198,7 @@ run_batch(void)
 
 			/* Each call works out q, sends it to its run, finds no change of its visible, or puts it off behind a lock; one that stopped at another's error leaves q to try again. */
 			while (probed && q->delta->outcome == NULL && delta_usable(q) && list_member_ptr(q->kept->delta_batch, q))
-				probed = probe_prepare(q->kept, q, snap, batch);
+				probed = probe_prepare(q->kept, q, snap, batch, false);
 			if (!probed)
 				continue;
 			if (q->delta->outcome != NULL && delta_usable(q) && kyber_delta_on_probation(q->kept->delta) > 0)
@@ -11228,6 +11326,17 @@ run_batch(void)
 			MemoryContextSwitchTo(run);
 		}
 		run_alone(q, run, &snap, &wrote);
+	}
+	/* The queries whose runs in this batch are to be followed by the making of their members: at the batch's snapshot still, which is their runs'. One the run left owing another run is seeded after that one. */
+	foreach(lc, dirty)
+	{
+		LiveQuery  *q = lfirst(lc);
+
+		if (q->dead || q->delta == NULL || !q->delta->seed_due)
+			continue;
+		q->delta->seed_due = false;
+		if (!q->delta->rerun && q->kept != NULL && q->kept->delta != NULL && q->result != NULL && q->result->keys != NULL && !in_recovery && kyber_delta_remembers(q->kept->delta))
+			(void) probe_prepare(q->kept, q, snap, batch, true);
 	}
 	/* Whatever the caps left is computed again in a later batch: this batch's memory goes. */
 	foreach(lc, dirty)
@@ -11629,6 +11738,7 @@ publish_progress(XLogRecPtr decoded)
 	my_db->probes = probes;
 	my_db->maintained = maintained;
 	my_db->folds = folds;
+	my_db->member_seeds = member_seeds;
 	my_db->probe_ms = probe_ms;
 	my_db->probe_wait_ms = probe_wait_ms;
 	my_db->run_ms = run_ms;

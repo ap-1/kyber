@@ -121,11 +121,6 @@ struct KyberMaintEval
 	FmgrInfo   *finalfn;
 	SortSupport cmp;
 	WindowAggState *window;		/* what the transition functions take their memory from */
-	StringInfo	key;
-	/* The keys of a batch's changes, made once for all the keys it probes */
-	List	   *changes;
-	char	  **oldkey;
-	char	  **newkey;
 	/* The fold under way */
 	KyberGroups *fold_groups;
 	MaintGroup *fold_group;
@@ -451,17 +446,12 @@ kyber_maintain_analyze(Query *query, int rtindex, int nkeys, const AttrNumber *k
 	return m;
 }
 
-/*
- * Makes a copy of the classified query the statement a fold reads: the table's rows the statement's WHERE passes, each as the columns its aggregates read, with nothing aggregated. The caller has restricted it to a group.
- */
-void
-kyber_maintain_input(KyberMaintain *m, Query *q, TupleDesc desc)
+/* The columns a fold reads of each row of a group, as the targets of the statement that returns them (delta.c, kyber_maintain_stmt); NIL for a statement that reads none, a count's. */
+List *
+kyber_maintain_input(KyberMaintain *m, TupleDesc desc)
 {
 	List	   *tl = NIL;
 	int			i;
-#if PG_VERSION_NUM >= 180000
-	ListCell   *lc;
-#endif
 
 	for (i = 0; i < m->nin; i++)
 	{
@@ -469,30 +459,7 @@ kyber_maintain_input(KyberMaintain *m, Query *q, TupleDesc desc)
 
 		tl = lappend(tl, makeTargetEntry((Expr *) makeVar(m->rtindex, m->inatts[i], a->atttypid, a->atttypmod, a->attcollation, 0), i + 1, pstrdup(NameStr(a->attname)), false));
 	}
-	if (tl == NIL)
-		tl = list_make1(makeTargetEntry((Expr *) makeConst(INT4OID, -1, InvalidOid, sizeof(int32), Int32GetDatum(1), false, true), 1, pstrdup("one"), false));
-	q->targetList = tl;
-	q->hasAggs = false;
-	q->groupClause = NIL;
-	q->havingQual = NULL;
-	q->sortClause = NIL;
-	q->limitCount = NULL;
-	q->limitOption = LIMIT_OPTION_COUNT;
-#if PG_VERSION_NUM >= 180000
-	/* The grouping's own entry names nothing now: left in place, as a row of no columns, so that every other entry keeps its number. */
-	foreach(lc, q->rtable)
-	{
-		RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
-
-		if (rte->rtekind == RTE_GROUP)
-		{
-			rte->rtekind = RTE_RESULT;
-			rte->groupexprs = NIL;
-			rte->eref = makeAlias("*RESULT*", NIL);
-		}
-	}
-	q->hasGroupRTE = false;
-#endif
+	return tl;
 }
 
 /* ---------------------------------------------------------------------------------------------
@@ -870,7 +837,6 @@ kyber_maintain_begin(KyberMaintain *m, DeltaPlan *plan, TupleDesc desc, TupleDes
 		}
 	}
 	ev->window = makeNode(WindowAggState);
-	ev->key = makeStringInfo();
 	return ev;
 }
 
@@ -962,35 +928,11 @@ contribute(KyberMaintEval *ev, KyberGroups *g, MaintGroup *grp, TupleTableSlot *
 	return ok && grp->rows >= 0;
 }
 
-/* Each change's old and new keys, made once for every key of a batch's turn: NULL for a row the change does not hold, or whose key it does not. */
-static void
-change_keys(KyberMaintEval *ev, List *changes)
-{
-	ListCell   *lc;
-	int			n = list_length(changes);
-
-	if (ev->changes == changes && ev->oldkey != NULL)
-		return;
-	ev->changes = changes;
-	ev->oldkey = palloc0(sizeof(char *) * Max(n, 1));
-	ev->newkey = palloc0(sizeof(char *) * Max(n, 1));
-	foreach(lc, changes)
-	{
-		KyberChange *c = lfirst(lc);
-		int			i = foreach_current_index(lc);
-
-		if (c->oldt != NULL && kyber_delta_tuple_key(ev->plan, -1, c->oldt, ev->key))
-			ev->oldkey[i] = pstrdup(ev->key->data);
-		if (c->newt != NULL && kyber_delta_tuple_key(ev->plan, -1, c->newt, ev->key))
-			ev->newkey[i] = pstrdup(ev->key->data);
-	}
-}
-
 /*
- * Moves a group's states by the changes a batch's snapshot shows, in the order they were committed: true when the states are that group's at the snapshot, false when they are not held or could not be moved, and a fold must make them (kyber_maintain_fold_begin). `old_keyed` is the classification's: an old row the change does not hold whole still says its key.
+ * Moves a group's states by the changes a batch's snapshot shows, in the order they were committed: true when the states are that group's at the snapshot, false when they are not held or could not be moved, and a fold must make them (kyber_maintain_fold_begin). `keys` says which group each change's rows are of (delta.c, kyber_delta_change_keys): an old row of this group that the change does not hold whole takes away something nothing here says, which is a fold's.
  */
 bool
-kyber_maintain_apply(KyberMaintEval *ev, KyberGroups *g, const char *key, List *changes, bool old_keyed)
+kyber_maintain_apply(KyberMaintEval *ev, KyberGroups *g, const char *key, List *changes, const KyberChangeKeys *keys)
 {
 	KyberMaintain *m = ev->m;
 	MaintGroup *grp = find_group(g, key);
@@ -999,34 +941,21 @@ kyber_maintain_apply(KyberMaintEval *ev, KyberGroups *g, const char *key, List *
 	if (grp == NULL)
 		return false;
 	mark_pending(g, grp);
-	change_keys(ev, changes);
 	foreach(lc, changes)
 	{
 		KyberChange *c = lfirst(lc);
 		int			i = foreach_current_index(lc);
 		bool		ok = true;
 
-		if (!c->insert)
-		{
-			if (c->oldt != NULL && c->whole_old)
-			{
-				if (ev->oldkey[i] == NULL)
-					ok = false;
-				else if (strcmp(ev->oldkey[i], key) == 0)
-					ok = load_row(ev, ev->old, c->oldt, NULL) && contribute(ev, g, grp, ev->old, false, true);
-			}
-			else if (c->oldt != NULL)
-				/* Its identity alone: enough to say it was another group's row, and no more. */
-				ok = old_keyed && ev->oldkey[i] != NULL && strcmp(ev->oldkey[i], key) != 0;
-			else
-				/* An update that left its identity as it was: the old row was this group's unless the new one's key, which is then the old one's, says otherwise. */
-				ok = old_keyed && m->nkeys > 0 && ev->newkey[i] != NULL && strcmp(ev->newkey[i], key) != 0;
-		}
+		if (keys->old[i] == KYBER_OLD_UNKNOWN)
+			ok = false;
+		else if (keys->old[i] != KYBER_OLD_NONE && strcmp(keys->oldkey[i], key) == 0)
+			ok = keys->old[i] == KYBER_OLD_WHOLE && load_row(ev, ev->old, c->oldt, NULL) && contribute(ev, g, grp, ev->old, false, true);
 		if (ok && c->newt != NULL)
 		{
-			if (ev->newkey[i] == NULL)
+			if (keys->newkey[i] == NULL)
 				ok = false;
-			else if (strcmp(ev->newkey[i], key) == 0)
+			else if (strcmp(keys->newkey[i], key) == 0)
 				ok = load_row(ev, ev->row, c->newt, c->whole_old ? c->oldt : NULL) && contribute(ev, g, grp, ev->row, true, true);
 		}
 		if (!ok)
@@ -1131,4 +1060,119 @@ kyber_maintain_row(KyberMaintEval *ev, KyberGroups *g, const char *key, Datum *v
 		ev->result->tts_values[i] = ExecEvalExprSwitchContext(ev->out[i], ev->econtext, &ev->result->tts_isnull[i]);
 	ExecStoreVirtualTuple(ev->result);
 	return ev->result;
+}
+
+/* ---------------------------------------------------------------------------------------------
+ * Members: which group each row is in
+ *
+ * Under a replica identity that is not FULL, an update or a delete says which row but not what the row was, so not which group it left, unless the grouping columns are the identity's. The worker can remember that: each row of the statement's driving table that its WHERE and joins pass, by a keyed hash of its replica identity, with its group's key. They are made whole by one statement right after a run, at the run's snapshot (worker.c, seeding), and follow every change the result takes; a row they do not hold was in no group. They cost memory by the row, so they are made only for a query that met such a change, and up to kyber.delta_members rows.
+ */
+
+typedef struct MemberGroup
+{
+	uint64		hash;
+	char	   *key;
+	int64		rows;
+} MemberGroup;
+
+typedef struct Member
+{
+	KyberRowHash row;
+	MemberGroup *group;
+} Member;
+
+struct KyberMembers
+{
+	MemoryContext cxt;
+	HTAB	   *rows;
+	HTAB	   *groups;
+};
+
+KyberMembers *
+kyber_members_make(MemoryContext parent)
+{
+	KyberMembers *m = MemoryContextAllocZero(parent, sizeof(KyberMembers));
+	HASHCTL		ctl;
+
+	m->cxt = AllocSetContextCreate(parent, "kyber members", ALLOCSET_SMALL_SIZES);
+	memset(&ctl, 0, sizeof(ctl));
+	ctl.keysize = sizeof(KyberRowHash);
+	ctl.entrysize = sizeof(Member);
+	ctl.hcxt = m->cxt;
+	m->rows = hash_create("kyber members", 64, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+	memset(&ctl, 0, sizeof(ctl));
+	ctl.keysize = sizeof(uint64);
+	ctl.entrysize = sizeof(MemberGroup);
+	ctl.hcxt = m->cxt;
+	m->groups = hash_create("kyber member groups", 16, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+	return m;
+}
+
+void
+kyber_members_free(KyberMembers *m)
+{
+	if (m == NULL)
+		return;
+	MemoryContextDelete(m->cxt);
+	pfree(m);
+}
+
+long
+kyber_members_count(KyberMembers *m)
+{
+	return m ? hash_get_num_entries(m->rows) : 0;
+}
+
+/* The row leaves whatever group it was in. */
+void
+kyber_members_take(KyberMembers *m, const char *row)
+{
+	KyberRowHash h = kyber_row_hash(row, strlen(row));
+	Member	   *e = hash_search(m->rows, &h, HASH_FIND, NULL);
+
+	if (e == NULL)
+		return;
+	if (--e->group->rows == 0)
+	{
+		pfree(e->group->key);
+		(void) hash_search(m->groups, &e->group->hash, HASH_REMOVE, NULL);
+	}
+	(void) hash_search(m->rows, &h, HASH_REMOVE, NULL);
+}
+
+/* The row is in this group from here on; false when the members are full, or two groups' keys share a hash. */
+bool
+kyber_members_put(KyberMembers *m, const char *row, const char *group)
+{
+	KyberRowHash h = kyber_row_hash(row, strlen(row));
+	uint64		gh = hash_bytes_extended((const unsigned char *) group, strlen(group), 0);
+	MemberGroup *g;
+	Member	   *e;
+	bool		found;
+
+	kyber_members_take(m, row);
+	if (hash_get_num_entries(m->rows) >= kyber_delta_members)
+		return false;
+	g = hash_search(m->groups, &gh, HASH_ENTER, &found);
+	if (!found)
+	{
+		g->key = MemoryContextStrdup(m->cxt, group);
+		g->rows = 0;
+	}
+	else if (strcmp(g->key, group) != 0)
+		return false;
+	e = hash_search(m->rows, &h, HASH_ENTER, &found);
+	e->group = g;
+	g->rows++;
+	return true;
+}
+
+/* The key of the group the row is in, or NULL for a row in none. */
+const char *
+kyber_members_group(KyberMembers *m, const char *row)
+{
+	KyberRowHash h = kyber_row_hash(row, strlen(row));
+	Member	   *e = hash_search(m->rows, &h, HASH_FIND, NULL);
+
+	return e ? e->group->key : NULL;
 }
