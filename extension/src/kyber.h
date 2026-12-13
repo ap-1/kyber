@@ -288,7 +288,7 @@ extern void kyber_session_run_begin(KyberSessionRun *run, Oid role);
 extern void kyber_session_run_end(KyberSessionRun *run);
 
 /*
- * Settings a subscriber's array does not change in worker, watch_exec, or ivm_sql:
+ * Settings a subscriber's array does not change in worker or watch_exec:
  * kyber.* are server limits, role/session_authorization are governed by as_role,
  * client_encoding changes text/binary forms across sessions, and transaction_timeout /
  * exit_on_error terminate the shared backend process.
