@@ -258,7 +258,7 @@ SELECT kyber.expiry('sessions', 'expires_at');
 
 ## Unlogged tables
 
-A table whose rows need not outlive a crash, such as presence, can be unlogged and still read live ([the rules](../extension/README.md#unlogged-tables)). It writes no WAL for its rows, and a transaction that writes only such tables commits without waiting for the disk.
+A table whose rows need not outlive a crash, such as presence, can be unlogged and still read live ([the rules](../extension/README.md#unlogged-tables)). It writes no WAL for its rows. Where kyber is preloaded, a transaction that writes only such tables commits without waiting for the disk.
 
 ```sql
 CREATE UNLOGGED TABLE presence (user_id int PRIMARY KEY, room int NOT NULL);
@@ -268,7 +268,7 @@ SELECT kyber.track('presence');
 - **What a crash takes back:** every row, as Postgres empties the table at recovery. Clients subscribe again and read it empty.
 - **What it writes to the WAL:** 136 bytes for a transaction that upserts one row, its commit and a message naming the table, against 190 bytes for the same row in a logged table, on Postgres 18.
 - **What the worker spends:** the matching of a logged table, and a flush of each commit's WAL, as the writer did not wait for it. At 1,000 one-row commits a second on Postgres 18, that came to 86 to 104 µs a row, against 71 to 76 µs for a logged table. Ticks of 1,000 rows cost 3.7 to 4.0 µs a row either way.
-- **What it takes:** the preload, so that a write reaches only the queries whose rows it changes, and shared memory for the rows waiting for the worker, up to `kyber.tracked_memory` (64 MB) across the server. Without the preload, or past the limit, each write runs every live query on the table.
+- **What it takes:** the preload, so that a write reaches only the queries whose rows it changes, and shared memory for the rows waiting for the worker, up to `kyber.tracked_memory` (64 MB) across the server. Without the preload, or past the limit, each write runs every live query on the table. Without the preload, each commit also waits for its flush, as a commit to a logged table does.
 - **A file in the data directory:** `kyber_track.key`, the key that signs each transaction's message, made by the first write to a tracked table.
 - **A standby:** Postgres reads no unlogged table there, so a live query that reads one can run only on the primary.
 

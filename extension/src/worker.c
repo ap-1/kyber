@@ -610,6 +610,19 @@ kyber_worker_running(void)
 	return db != NULL && db->pid != 0;
 }
 
+/*
+ * Whether a commit made with synchronous_commit off reaches live queries as soon as one that waited
+ * for its flush: only preloaded, where every backend's commit callback (wake_callback) counts it
+ * and wakes its database's worker, which flushes for it at its next pass. Without the preload no
+ * backend counts it, and nothing flushes it before the WAL writer does, up to wal_writer_delay
+ * later, so kyber leaves a commit synchronous rather than make it so (track.c).
+ */
+bool
+kyber_flushes_async_commits(void)
+{
+	return kyber_preloaded;
+}
+
 /* Gives a slot to a database, with nothing of the one that had it before. Under the mutex. */
 static KyberDb *
 claim_slot(KyberDb *db, Oid dboid)

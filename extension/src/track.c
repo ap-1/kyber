@@ -16,9 +16,12 @@
  *
  * A message whose rows are not there reaches every query on its tables: kyber not preloaded, no
  * worker running for the database, the area full or the transaction larger than it, a prepared
- * transaction, or a worker that read the message once already. A transaction whose only WAL is the
- * message commits without waiting for its flush, as Postgres commits one that wrote none, and the
- * worker counts it among the asynchronous commits it flushes for (worker.c, wake_callback).
+ * transaction, or a worker that read the message once already. Preloaded, a transaction whose only
+ * WAL is the message commits without waiting for its flush, as Postgres commits one that wrote
+ * none, and the worker counts it among the asynchronous commits it flushes for (worker.c,
+ * wake_callback). Without the preload nothing counts it, so it waits for its flush as a commit to
+ * a logged table does, which wakes the worker: committed without it, it would reach live queries
+ * only when the WAL writer next flushed, up to wal_writer_delay later.
  *
  * A live query reads a tracked table only while both triggers are there and enabled ALWAYS, which
  * the observer checks at every run (kyber_track_captures): disabling or dropping one invalidates
@@ -805,11 +808,13 @@ log_message(bool prepare)
 
 	/*
 	 * Postgres commits a transaction that wrote no WAL without waiting for its flush, its rows being
-	 * in tables a crash empties: this one wrote only the message, so it commits so too. The setting
-	 * is local to the transaction, so the worker's commit callback, which runs after this one,
-	 * counts it among the commits it must flush for.
+	 * in tables a crash empties: this one wrote only the message, so it commits so too, where the
+	 * worker flushes for it. The setting is local to the transaction, so the worker's commit
+	 * callback, which runs after this one, counts it among the commits it must flush for. Without
+	 * the preload there is no such callback, and it waits for its flush, as Postgres makes a commit
+	 * that wrote WAL wait.
 	 */
-	if (!wrote_wal && !prepare && synchronous_commit > SYNCHRONOUS_COMMIT_OFF)
+	if (!wrote_wal && !prepare && synchronous_commit > SYNCHRONOUS_COMMIT_OFF && kyber_flushes_async_commits())
 		(void) set_config_option("synchronous_commit", "off", PGC_USERSET, PGC_S_SESSION, GUC_ACTION_LOCAL, true, 0, false);
 }
 

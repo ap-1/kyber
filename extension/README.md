@@ -39,7 +39,7 @@ A rerun runs inside your server, so one live query's reruns are limited, by sett
 
 ### Preloading
 
-Live queries run without it. Adding `shared_preload_libraries = 'kyber'`, keeping any other library already listed, takes a restart and changes seven things:
+Live queries run without it. Adding `shared_preload_libraries = 'kyber'`, keeping any other library already listed, takes a restart and changes eight things:
 
 | | Without the preload | Preloaded |
 | --- | --- | --- |
@@ -50,6 +50,7 @@ Live queries run without it. Adding `shared_preload_libraries = 'kyber'`, keepin
 | [Expiry and connections](#expiry-and-connections) | Refused | Available |
 | [Coalesced writes](#coalesced-writes) | Refused | Available |
 | [Unlogged tables](#unlogged-tables), once tracked | Each write reaches every live query on the table | Each row matched |
+| A commit that writes only tracked unlogged tables | Waits for its WAL flush, as a commit to a logged table does | Doesn't wait: the worker flushes for it |
 
 Before Postgres 17, `ALTER SYSTEM SET kyber.…` needs `LOAD 'kyber'` first in that session, since the server knows no such setting until the library loads. `postgresql.conf` takes one at any time.
 
@@ -167,7 +168,7 @@ The table's owner, or a member of the owning role, may track it. A partitioned t
 
 - **The triggers:** `kyber_capture`, after each row an `INSERT`, `UPDATE` or `DELETE` writes, and `kyber_capture_truncate`, after a `TRUNCATE`. Both are enabled `ALWAYS`, so `session_replication_role = replica` fires them too, and `pg_dump` keeps them.
 - **A trigger disabled or dropped:** every live query on the table ends with the reason, and new ones are refused until `kyber.track` runs again.
-- **The writer:** each row is copied with its out-of-line values read in, and a rolled-back savepoint takes back its own. At commit the rows go to shared memory for the worker, and a logical message of a few bytes names the tables. A transaction that writes only unlogged tables commits without waiting for a flush.
+- **The writer:** each row is copied with its out-of-line values read in, and a rolled-back savepoint takes back its own. At commit the rows go to shared memory for the worker, and a logical message of a few bytes names the tables. Preloaded, a transaction that writes only unlogged tables commits without waiting for a flush. Without the preload it waits for one, so that its commit reaches live queries at once.
 - **The key:** each message is signed with a key that the first write makes in the data directory, `kyber_track.key`, so one that any other session logs under its name reaches nothing.
 - **Matching:** each row is matched as a decoded change would be, with its whole old row whatever the table's replica identity.
 - **A crash:** empties every unlogged table, as Postgres does, and clients subscribe again. A clean restart keeps the rows.

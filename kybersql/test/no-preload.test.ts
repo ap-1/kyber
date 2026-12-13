@@ -321,6 +321,28 @@ describe("no preload: CREATE EXTENSION is the whole install", { skip: skipped, c
     await live.close();
   });
 
+  test("a commit that writes only a tracked unlogged table reaches live queries at once, not when the WAL writer next flushes", { timeout: 120_000 }, async () => {
+    const { name, sql } = await fresh();
+    await sql.query("create unlogged table u (id int primary key, v int not null)");
+    await sql.query("select kyber.track('u')");
+    await sql.query("insert into u values (1, 0)");
+    const live = await sql.watch<{ v: number }>("select v from u where id = 1", []);
+    const writer = client(at(name), { max: 1 });
+    // Read passively: a sync() asks the worker for a position, and its pass flushes the WAL, which would hide a commit nothing flushed.
+    await admin.query("alter system set wal_writer_delay = '10s'");
+    await admin.query("select pg_reload_conf()");
+    try {
+      for (let v = 1; v <= 5; v++) {
+        await writer.query("update u set v = $1 where id = 1", [v]);
+        await until(`update ${v} reached the query`, 3_000, async () => live.data[0]?.v === v);
+      }
+    } finally {
+      await admin.query("alter system reset wal_writer_delay");
+      await admin.query("select pg_reload_conf()");
+    }
+    await live.close();
+  });
+
   test("max_worker_processes full: a live query is refused with what to raise, and starts once there is room", { timeout: 120_000 }, async (t) => {
     const { name, sql } = await fresh();
     const made: Postgres[] = [];
