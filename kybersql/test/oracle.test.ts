@@ -242,7 +242,7 @@ describe("the live oracle, the delta path", { skip }, () => {
 
     test(`${rounds} rounds, every delivered state a real query's`, { timeout: 1_800_000 }, async (t) => {
       // `runs`: at most one row by a unique index, which a run answers as a probe would.
-      const statements: { table: string; text: string; params?: unknown[]; as?: { settings: Record<string, string> }; runs?: boolean }[] = [
+      const statements: { table: string; text: string; params?: unknown[]; as?: { settings: Record<string, string> }; runs?: boolean; bag?: boolean }[] = [
         { table: "items", text: "select * from {} where id = 7", runs: true },
         { table: "items", text: "select id, owner, rank, title, at, flag from {} where id = $1", params: [8], runs: true },
         { table: "items", text: "select id, owner, rank from {} where owner = $1 order by rank, id", params: [3] },
@@ -268,6 +268,11 @@ describe("the live oracle, the delta path", { skip }, () => {
         { table: "items", text: "select id, owner, rank from {}_owned($1) order by rank, id", params: [2] },
         { table: "items", text: "select id, rank, title from {}_owned($1) where rank > 3 order by rank desc nulls last, id limit 3", params: [7] },
         { table: "pairs", text: "select a, b, v from {}_owned(2) order by b, a" },
+        // With no ORDER BY a result is a multiset, held against Postgres's as one; the last two show no key, so equal rows repeat.
+        { table: "items", text: "select id, owner, rank from {} where owner = $1", params: [3], bag: true },
+        { table: "pairs", text: "select a, b, v from {} where owner = 1", bag: true },
+        { table: "items", text: "select owner, rank from {} where flag", bag: true },
+        { table: "items", text: "select rank, title from {}_owned($1)", params: [5], bag: true },
       ];
       const on = (s: { text: string; table: string }) => s.text.replaceAll("{}", s.table);
       await replica?.replayed(sql);
@@ -367,6 +372,7 @@ describe("the live oracle, the delta path", { skip }, () => {
         return map;
       };
       const json = (v: unknown) => JSON.stringify(v, replacer);
+      const look = (i: number, v: unknown) => (statements[i]!.bag ? json((v as unknown[]).map(json).sort()) : json(v));
 
       let checked = 0;
       // Every state a statement delivered since `base`: Postgres's answer on the rows as some point of the commits' order leaves them.
@@ -388,13 +394,13 @@ describe("the live oracle, the delta path", { skip }, () => {
         const real = async () => {
           await shadow.query(`delete from shadow_${s.table}`);
           await shadow.query(`insert into shadow_${s.table} select * from jsonb_populate_recordset(null::shadow_${s.table}, $1::jsonb)`, [JSON.stringify([...state.values()])]);
-          return json(await shadow.query(on({ text: s.text, table: `shadow_${s.table}` }), (s.params ?? []) as never));
+          return look(i, await shadow.query(on({ text: s.text, table: `shadow_${s.table}` }), (s.params ?? []) as never));
         };
         for (const b of readers[i]!.drain()) {
           checked++;
           for (const x of b.txids) if (place.has(x)) advance(place.get(x)!);
           // A rerun can show commits it does not name yet: only a later point can be its answer, never an earlier one.
-          const got = json(b.value);
+          const got = look(i, b.value);
           let expected = await real();
           while (expected !== got && point < order.length - 1) {
             advance(point + 1);
@@ -424,7 +430,7 @@ describe("the live oracle, the delta path", { skip }, () => {
         // No order among the commits now: each result must still come to be its statement's.
         await Promise.all([writer(false, 15), writer(false, 15), writer(false, 15), writer(false, 15)]);
         await Promise.all(lives.map((l) => l.sync()));
-        for (let i = 0; i < statements.length; i++) assert.equal(json(lives[i]!.data), json(await sql.query(on(statements[i]!), (statements[i]!.params ?? []) as never)), `round ${round}: ${statements[i]!.text}`);
+        for (let i = 0; i < statements.length; i++) assert.equal(look(i, lives[i]!.data), look(i, await sql.query(on(statements[i]!), (statements[i]!.params ?? []) as never)), `round ${round}: ${statements[i]!.text}`);
         if (round % 3 === 0) await sql.query("analyze items");
       }
       const state = await server();

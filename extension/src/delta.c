@@ -6,7 +6,7 @@
  * - it is one SELECT whose driving table appears once in it, on a side of its joins that no outer join fills with nulls, and a run's capture finds that table scanned once, a function's body included; a call in its FROM of a SQL function Postgres inlines is classified as the planner plans it, the function's body a subquery in FROM (inline_calls), and a statement that is such a call alone takes its order from the body's ORDER BY (call_order);
  * - it has no aggregate, window, DISTINCT, GROUP BY, set operation, WITH query, OFFSET, locking, set-returning target or volatile function, so that no row of its result depends on another row of the driving table, or on how many came before it;
  * - the driving table's replica identity is a valid unique index, of built-in or enum types, whose columns are among the targets, so that the bytes of a key say which row and a result's rows say their keys;
- * - it has an ORDER BY of target columns, and a run's rows come in an order that is total by it: no two that its sort operators cannot tell apart;
+ * - an ORDER BY it has is of target columns, and a run's rows come in an order that is total by it: no two that its sort operators cannot tell apart. One with no ORDER BY has no LIMIT, and nothing in its FROM that orders its rows (a call, or a subquery, view or WITH query with an ORDER BY): Postgres promises it no order, so its result is the multiset of its rows, a row that comes back changed takes the place of the one it replaces, and a new row goes last (bag_replace);
  * - and no unique index its WHERE pins gives it at most one row, which a run answers as cheaply, with nothing to place.
  *
  * Everything else the statement reads is in its read set, and a change there runs it; what a probe reads that its last run did not, a new row's partner in a join, joins the read set. A LIMIT on a total order is a window, and nothing beyond it is held: a row that comes back after where the last of a full window stood stays out, and a window left with fewer rows than its limit at or before that place has room only a run can fill.
@@ -1000,17 +1000,44 @@ classify_secondaries(DeltaPlan *p, Query *q)
 	list_free(nullable);
 }
 
-/* The statement's shape allows a probe: nothing makes one row of its result depend on another of its driving table. A subquery/CTE in FROM is held to the same, with no LIMIT and no need of an ORDER BY. */
+/* The statement's shape allows a probe: nothing makes one row of its result depend on another of its driving table. A subquery/CTE in FROM is held to the same, with no LIMIT and no need of an ORDER BY; the statement needs one only for a LIMIT, which without one keeps the rows the plan finds first. */
 static bool
 probe_shape(Query *q, bool sub)
 {
 	if (q->commandType != CMD_SELECT || q->hasAggs || q->hasWindowFuncs || q->hasTargetSRFs || q->hasDistinctOn || q->hasRecursive || q->hasModifyingCTE || q->hasForUpdate ||
 		(sub && q->cteList != NIL) || q->groupClause != NIL || q->groupingSets != NIL || q->havingQual != NULL ||
 		q->windowClause != NIL || q->distinctClause != NIL || q->setOperations != NULL || q->rowMarks != NIL ||
-		q->limitOffset != NULL || q->limitOption == LIMIT_OPTION_WITH_TIES || q->jointree == NULL || (sub ? q->limitCount != NULL : q->sortClause == NIL))
+		q->limitOffset != NULL || q->limitOption == LIMIT_OPTION_WITH_TIES || q->jointree == NULL || (q->limitCount != NULL && (sub || q->sortClause == NIL)))
 		return false;
 	/* A volatile function can answer for how many rows came before, or for a call before. */
 	return !contain_volatile_functions((Node *) q);
+}
+
+/*
+ * Whether something in this query's FROM puts its rows in an order: a call, whose rows come as the function returns them, or a subquery, view or WITH query with an ORDER BY. Postgres keeps such an order through a scan of it, and a statement with no ORDER BY of its own shows it, so a result that read it is not a multiset to its reader.
+ */
+static bool
+ordered_from(Query *q)
+{
+	ListCell   *lc;
+
+	foreach(lc, q->cteList)
+	{
+		CommonTableExpr *cte = lfirst_node(CommonTableExpr, lc);
+
+		if (IsA(cte->ctequery, Query) && (((Query *) cte->ctequery)->sortClause != NIL || ordered_from((Query *) cte->ctequery)))
+			return true;
+	}
+	foreach(lc, q->rtable)
+	{
+		RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
+
+		if (rte->rtekind == RTE_FUNCTION || rte->rtekind == RTE_TABLEFUNC)
+			return true;
+		if (rte->rtekind == RTE_SUBQUERY && rte->subquery != NULL && (rte->subquery->sortClause != NIL || ordered_from(rte->subquery)))
+			return true;
+	}
+	return false;
 }
 
 static bool
@@ -1032,6 +1059,8 @@ classify(DeltaPlan *p, Query *q)
 			return false;		/* Unexpected non-sort resjunk column */
 	}
 	p->nsort = list_length(q->sortClause);
+	if (p->nsort == 0 && ordered_from(q))
+		return false;
 	p->sortcol = palloc(sizeof(int) * p->nsort);
 	p->sortop = palloc(sizeof(Oid) * p->nsort);
 	p->sortcoll = palloc(sizeof(Oid) * p->nsort);
@@ -2077,6 +2106,9 @@ kyber_delta_rows_ordered(DeltaPlan *p, int nrows, Datum *sort, bool *sortnull)
 {
 	int			i;
 
+	/* A multiset has no order to tell rows apart by. */
+	if (p->nsort == 0)
+		return true;
 	if (p->order == NULL)
 	{
 		MemoryContext old = MemoryContextSwitchTo(p->cxt);
@@ -2744,31 +2776,6 @@ window_size(DeltaEval *ev)
 	return k < 0 ? -2 : k;
 }
 
-static int
-find_key(const DeltaRows *w, const char *key)
-{
-	uint64		h = key_hash64(key);
-	int			i;
-
-	for (i = 0; i < w->nrows; i++)
-		if (w->keyhash[i] == h && strcmp(w->keys[i], key) == 0)
-			return i;
-	return -1;
-}
-
-static int
-count_key(const DeltaRows *w, const char *key)
-{
-	uint64		h = key_hash64(key);
-	int			i;
-	int			n = 0;
-
-	for (i = 0; i < w->nrows; i++)
-		if (w->keyhash[i] == h && strcmp(w->keys[i], key) == 0)
-			n++;
-	return n;
-}
-
 /*
  * Each key the changes name, once, with its values from the change, in the current memory: the old row's key and the new row's. -1 when a change does not hold one, and only a run can say what changed.
  */
@@ -2889,8 +2896,218 @@ add_cmp(const void *a, const void *b, void *arg)
 	return cmp;
 }
 
+/* Whether two rows have the same joined rows' keys. */
+static bool
+same_sec(DeltaPlan *p, const DeltaRows *h, int i, const KyberProbed *pk, int r)
+{
+	int			s;
+
+	if (p->nsec == 0 || h->sec_keys == NULL || pk->sec_keys == NULL)
+		return true;
+	for (s = 0; s < p->nsec; s++)
+	{
+		const char *a = h->sec_keys[i * p->nsec + s];
+		const char *b = pk->sec_keys[r * p->nsec + s];
+
+		if ((a == NULL) != (b == NULL) || (a != NULL && strcmp(a, b) != 0))
+			return false;
+	}
+	return true;
+}
+
 /*
- * What these keys' probes do to the result held, worked out without touching it, and the edits that say so, in order: every row held under a key probed for, or under the key of a row that came back, goes, and what came back goes where the statement's own comparators put it. Equal values under them mean a run alone says which comes first. Beyond a full window nothing is held: a row after where its last stood stays out, and when fewer rows than the window are left at or before that place, only a run can find the rest. False when only a run can answer; nothing is then changed, and kyber_delta_apply makes the rest so when the query's turn writes it.
+ * Whether a held row and a row a probe returned under its key are one: the same text and digest, the same joined rows' keys, and the same sort values under the statement's own operators, since values that print alike can sort apart (0.3 and 0.30000000000000004 at extra_float_digits 0, two overloads of one regproc name, a repeated hour under one zone abbreviation).
+ */
+static bool
+same_row(DeltaEval *ev, const DeltaRows *h, int i, const KyberProbed *pk, int r)
+{
+	DeltaPlan  *p = ev->plan;
+	int			stride = p->nsort;
+	int			s;
+
+	if (h->keyed[i].a != pk->keyed[r].a || h->keyed[i].b != pk->keyed[r].b || h->hashes[i] != pk->hashes[r] || !same_sec(p, h, i, pk, r))
+		return false;
+	for (s = 0; s < stride; s++)
+		if (ApplySortComparator(pk->sort[r * stride + s], pk->sortnull[r * stride + s], h->sort[i * stride + s], h->sortnull[i * stride + s], &ev->ssup[s]) != 0)
+			return false;
+	return true;
+}
+
+/* A row by its hashes, for matching a probe's rows with the rows held under its key: `at` is its place in its own list. */
+typedef struct RowRef
+{
+	uint64		a;
+	uint64		b;
+	uint64		h;
+	int			at;
+} RowRef;
+
+static int
+rowref_cmp(const void *x, const void *y)
+{
+	const RowRef *u = x;
+	const RowRef *v = y;
+
+	if (u->a != v->a)
+		return u->a < v->a ? -1 : 1;
+	if (u->b != v->b)
+		return u->b < v->b ? -1 : 1;
+	if (u->h != v->h)
+		return u->h < v->h ? -1 : 1;
+	return (u->at > v->at) - (u->at < v->at);
+}
+
+/*
+ * The rows a probe returned under one key, matched as multisets with the rows held under it (`held`, their indexes in order): a returned row that is a held row stays where that row is, and writes nothing. It is set in `back`, and its held row's place in `held` set to -1. Each side is sorted by its hashes, so the matching costs a sort of each, whatever the rows a key gives.
+ */
+static void
+keep_identical(DeltaEval *ev, const DeltaRows *h, const KyberProbed *pk, int *held, int nheld, bool *back)
+{
+	RowRef	   *x;
+	RowRef	   *y;
+	int			i = 0;
+	int			j = 0;
+
+	if (nheld == 0 || pk->nrows == 0)
+		return;
+	if (nheld == 1 && pk->nrows == 1)
+	{
+		if (same_row(ev, h, held[0], pk, 0))
+		{
+			back[0] = true;
+			held[0] = -1;
+		}
+		return;
+	}
+	x = palloc(sizeof(RowRef) * nheld);
+	y = palloc(sizeof(RowRef) * pk->nrows);
+	for (i = 0; i < nheld; i++)
+		x[i] = (RowRef) {h->keyed[held[i]].a, h->keyed[held[i]].b, h->hashes[held[i]], i};
+	for (j = 0; j < pk->nrows; j++)
+		y[j] = (RowRef) {pk->keyed[j].a, pk->keyed[j].b, pk->hashes[j], j};
+	qsort(x, nheld, sizeof(RowRef), rowref_cmp);
+	qsort(y, pk->nrows, sizeof(RowRef), rowref_cmp);
+	i = j = 0;
+	while (i < nheld && j < pk->nrows)
+	{
+		RowRef		u = x[i];
+		RowRef		v = y[j];
+		int			ie = i;
+		int			je = j;
+		int			ii,
+					jj;
+
+		u.at = v.at = 0;
+		if (rowref_cmp(&u, &v) != 0)
+		{
+			if (rowref_cmp(&u, &v) < 0)
+				i++;
+			else
+				j++;
+			continue;
+		}
+		/* Rows of one text: those whose joined rows and sort values agree are one, as often as each side has them. */
+		while (ie < nheld && x[ie].a == u.a && x[ie].b == u.b && x[ie].h == u.h)
+			ie++;
+		while (je < pk->nrows && y[je].a == u.a && y[je].b == u.b && y[je].h == u.h)
+			je++;
+		for (jj = j; jj < je; jj++)
+			for (ii = i; ii < ie; ii++)
+				if (held[x[ii].at] >= 0 && same_row(ev, h, held[x[ii].at], pk, y[jj].at))
+				{
+					back[y[jj].at] = true;
+					held[x[ii].at] = -1;
+					break;
+				}
+		i = ie;
+		j = je;
+	}
+	pfree(x);
+	pfree(y);
+}
+
+static void
+fill_add(DeltaPlan *p, DeltaAdd *a, const KyberProbed *pk, int r)
+{
+	a->keyed = pk->keyed[r];
+	a->hash = pk->hashes[r];
+	a->key = pk->keys[r];
+	a->row = pk->rows[r];
+	a->sort = &pk->sort[r * p->nsort];
+	a->sortnull = &pk->sortnull[r * p->nsort];
+	a->sec_keys = (p->nsec > 0 && pk->sec_keys != NULL) ? &pk->sec_keys[r * p->nsec] : NULL;
+}
+
+/*
+ * Where a probe's rows go under one key of a statement with no ORDER BY, once those that stay are known (keep_identical). Postgres promises such a statement no order, so its result is the multiset of its rows, and a place is what a row had: a row that came back otherwise takes the place of a held row of its key that did not, first one of the same joined rows, which is the row it was, then in the order both came; a held row left over goes; and a row left over goes last. A row that takes a place is set to go before the row it replaces, in `add`, and one that goes last after every row held, in `last`, as kyber_probe_merge's placing does.
+ */
+static void
+bag_replace(DeltaPlan *p, const DeltaRows *h, const KyberProbed *pk, int *held, int nheld, const bool *back, bool *gone, DeltaAdd *add, int *nadd, DeltaAdd *last, int *nlast)
+{
+	int		   *with = palloc(sizeof(int) * Max(pk->nrows, 1));
+	int			i,
+				r;
+
+	for (r = 0; r < pk->nrows; r++)
+		with[r] = -1;
+	if (p->nsec > 0)
+		for (r = 0; r < pk->nrows; r++)
+			for (i = 0; !back[r] && i < nheld; i++)
+				if (held[i] >= 0 && same_sec(p, h, held[i], pk, r))
+				{
+					with[r] = held[i];
+					held[i] = -1;
+					break;
+				}
+	i = 0;
+	for (r = 0; r < pk->nrows; r++)
+	{
+		if (back[r] || with[r] >= 0)
+			continue;
+		while (i < nheld && held[i] < 0)
+			i++;
+		if (i < nheld)
+		{
+			with[r] = held[i];
+			held[i++] = -1;
+		}
+	}
+	for (r = 0; r < pk->nrows; r++)
+	{
+		DeltaAdd   *a;
+
+		if (back[r])
+			continue;
+		if (with[r] >= 0)
+		{
+			a = &add[(*nadd)++];
+			a->at = with[r];
+			gone[with[r]] = true;
+		}
+		else
+		{
+			a = &last[(*nlast)++];
+			a->at = h->nrows;
+		}
+		fill_add(p, a, pk, r);
+	}
+	for (i = 0; i < nheld; i++)
+		if (held[i] >= 0)
+			gone[held[i]] = true;
+	pfree(with);
+}
+
+static int
+add_at_cmp(const void *a, const void *b)
+{
+	int			x = ((const DeltaAdd *) a)->at;
+	int			y = ((const DeltaAdd *) b)->at;
+
+	return (x > y) - (x < y);
+}
+
+/*
+ * What these keys' probes do to the result held, worked out without touching it, and the edits that say so, in order: every row held under a key probed for, or under the key of a row that came back, goes, and what came back goes where the statement's own comparators put it, or with no ORDER BY where bag_replace does; under each key probed for, a row that came back as it was stays where it is (keep_identical). Equal values under them mean a run alone says which comes first. Beyond a full window nothing is held: a row after where its last stood stays out, and when fewer rows than the window are left at or before that place, only a run can find the rest. False when only a run can answer; nothing is then changed, and kyber_delta_apply makes the rest so when the query's turn writes it.
  */
 bool
 kyber_probe_merge(DeltaEval *ev, int nparams, char **params, int nkeys, KyberProbed *keys, const DeltaRows *h, DeltaMerge *out, StringInfo edits, List **touched)
@@ -2901,6 +3118,7 @@ kyber_probe_merge(DeltaEval *ev, int nparams, char **params, int nkeys, KyberPro
 	int		   *stays;
 	DeltaAdd   *add;
 	AddOrder	order = {ev, false};
+	bool	  **back = NULL;
 	int			nadd = 0;
 	int			room = 0;
 	int64		window;
@@ -2928,53 +3146,63 @@ kyber_probe_merge(DeltaEval *ev, int nparams, char **params, int nkeys, KyberPro
 				own = false;
 	for (k = 0; k < nkeys; k++)
 	{
-		KyberProbed *pk = &keys[k];
-		int			from = find_key(h, pk->key);
-
-		*touched = lappend(*touched, pk->key);
-		room += pk->nrows;
-		/*
-		 * The row came back as it was: its place follows from its values, and no edit says so. Its text alone does not say its place: values that print alike can sort apart (0.3 and 0.30000000000000004 at extra_float_digits 0, two overloads of one regproc name, a repeated hour under one zone abbreviation), so its sort values must also compare equal under the statement's own operators to the ones held.
-		 */
-		if (own && from >= 0 && pk->nrows == 1 && h->keyed[from].a == pk->keyed[0].a && h->keyed[from].b == pk->keyed[0].b && h->hashes[from] == pk->hashes[0] && count_key(h, pk->key) == 1)
-		{
-			int			cmp = 0;
-
-			for (s = 0; s < stride && cmp == 0; s++)
-				cmp = ApplySortComparator(pk->sort[s], pk->sortnull[s], h->sort[from * stride + s], h->sortnull[from * stride + s], &ev->ssup[s]);
-			/* If a secondary joined key changed (e.g. different joined row with same printed text), update sec_keys. */
-			if (cmp == 0 && p->nsec > 0 && h->sec_keys != NULL && pk->sec_keys != NULL)
-			{
-				for (s = 0; s < p->nsec; s++)
-				{
-					const char *old_sk = h->sec_keys[from * p->nsec + s];
-					const char *new_sk = pk->sec_keys[s];
-
-					if ((old_sk == NULL) != (new_sk == NULL) || (old_sk && strcmp(old_sk, new_sk) != 0))
-					{
-						cmp = 1;
-						break;
-					}
-				}
-			}
-			pk->same = cmp == 0;
-		}
-	}
-	for (k = 0; k < nkeys; k++)
-	{
-		if (keys[k].same)
-			continue;
-		mark_key(h, keys[k].key, gone);
-		for (r = 0; r < keys[k].nrows; r++)
-			if (strcmp(keys[k].keys[r], keys[k].key) != 0)
-				mark_key(h, keys[k].keys[r], gone);
+		*touched = lappend(*touched, keys[k].key);
+		room += keys[k].nrows;
 	}
 	add = palloc(sizeof(DeltaAdd) * Max(room, 1));
+	/* A multiset's place is the row's it replaces, which only a row under the key it was probed for has. */
+	if (stride == 0 && !own)
+		return false;
+	if (own)
+	{
+		int		   *held = palloc(sizeof(int) * Max(h->nrows, 1));
+		DeltaAdd   *last = stride == 0 ? palloc(sizeof(DeltaAdd) * Max(room, 1)) : NULL;
+		int			nlast = 0;
+
+		back = palloc(sizeof(bool *) * Max(nkeys, 1));
+		for (k = 0; k < nkeys; k++)
+		{
+			KyberProbed *pk = &keys[k];
+			uint64		hash = key_hash64(pk->key);
+			int			nheld = 0;
+
+			for (i = 0; i < h->nrows; i++)
+				if (h->keyhash[i] == hash && strcmp(h->keys[i], pk->key) == 0)
+					held[nheld++] = i;
+			/* The rows that came back as they were stay where they are, and no edit says so. */
+			back[k] = palloc0(sizeof(bool) * Max(pk->nrows, 1));
+			keep_identical(ev, h, pk, held, nheld, back[k]);
+			if (stride == 0)
+				bag_replace(p, h, pk, held, nheld, back[k], gone, add, &nadd, last, &nlast);
+			else
+				for (i = 0; i < nheld; i++)
+					if (held[i] >= 0)
+						gone[held[i]] = true;
+		}
+		pfree(held);
+		if (stride == 0)
+		{
+			/* Each held row is replaced once at most, so no two rows that come take one place. */
+			if (nadd > 1)
+				qsort(add, nadd, sizeof(DeltaAdd), add_at_cmp);
+			memcpy(&add[nadd], last, sizeof(DeltaAdd) * nlast);
+			nadd += nlast;
+			goto placed;
+		}
+	}
+	else
+		for (k = 0; k < nkeys; k++)
+		{
+			mark_key(h, keys[k].key, gone);
+			for (r = 0; r < keys[k].nrows; r++)
+				if (strcmp(keys[k].keys[r], keys[k].key) != 0)
+					mark_key(h, keys[k].keys[r], gone);
+		}
 	for (k = 0; k < nkeys; k++)
 	{
 		KyberProbed *pk = &keys[k];
 
-		if (pk->same || window == 0)
+		if (window == 0)
 			continue;
 		for (r = 0; r < pk->nrows; r++)
 		{
@@ -2984,8 +3212,10 @@ kyber_probe_merge(DeltaEval *ev, int nparams, char **params, int nkeys, KyberPro
 			int			hi = h->nrows;
 			int			cmp = 0;
 
+			if (own && back[k][r])
+				continue;
 			/* The same row, come back for an earlier key: it is in once. */
-			if (returned_earlier(keys, k, pk->keys[r]))
+			if (!own && returned_earlier(keys, k, pk->keys[r]))
 				continue;
 			if (full)
 			{
@@ -3015,13 +3245,7 @@ kyber_probe_merge(DeltaEval *ev, int nparams, char **params, int nkeys, KyberPro
 					lo = mid + 1;
 			}
 			add[nadd].at = lo;
-			add[nadd].keyed = pk->keyed[r];
-			add[nadd].hash = pk->hashes[r];
-			add[nadd].key = pk->keys[r];
-			add[nadd].row = pk->rows[r];
-			add[nadd].sort = sort;
-			add[nadd].sortnull = sortnull;
-			add[nadd].sec_keys = (p->nsec > 0 && pk->sec_keys != NULL) ? &pk->sec_keys[r * p->nsec] : NULL;
+			fill_add(p, &add[nadd], pk, r);
 			nadd++;
 		}
 	}
@@ -3030,6 +3254,7 @@ kyber_probe_merge(DeltaEval *ev, int nparams, char **params, int nkeys, KyberPro
 		qsort_arg(add, nadd, sizeof(DeltaAdd), add_cmp, &order);
 	if (order.tie)
 		return false;
+placed:
 	/* Each row that comes, at its place in the result as merged: the rows held before it that stay, and the rows that come before it. */
 	stays = palloc(sizeof(int) * (h->nrows + 1));
 	stays[0] = 0;

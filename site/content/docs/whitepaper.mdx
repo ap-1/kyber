@@ -123,7 +123,7 @@ The eligibility rules define the exact boundary of **row-independent queries**, 
 - Single `SELECT` whose driving table appears once and is never on the nullable side of an outer join.
 - No aggregates (`SUM`, `COUNT`), window functions, `GROUP BY`, `DISTINCT`, set operations (`UNION`), CTEs (`WITH`), `OFFSET`, row locking, set-returning targets, or volatile functions.
 - Driving table has a valid unique-index replica identity (built-in or enum columns) included in the `SELECT` list.
-- Total `ORDER BY` over target columns. (`ORDER BY ... LIMIT N` stays on the delta path as a window; rows sorting past the end are ignored, and if a delete leaves a gap inside a full window, Kyber falls back to a full rerun to pull in the next row.)
+- Total `ORDER BY` over target columns, or no `ORDER BY` and no `LIMIT`, which makes the result a multiset: a changed row keeps its place and a new row goes last. (`ORDER BY ... LIMIT N` stays on the delta path as a window; rows sorting past the end are ignored, and if a delete leaves a gap inside a full window, Kyber falls back to a full rerun to pull in the next row.)
 
 Kyber automatically falls back to a full rerun whenever a non-driving (joined) table changes, DDL or `TRUNCATE` runs on a referenced table, a batch has enough changed keys that a full rerun is cheaper than probing them one by one, or a single-row lookup fails.
 

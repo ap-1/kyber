@@ -12,7 +12,7 @@
 // JSON line. --chunks (1000), --per-chunk rows (10), --subs per chunk (10), --procs subscriber processes (4),
 // --gap kyber.pass_gap_ms (0), --delta kyber.delta_path (on), --scrub kyber.delta_scrub_share (the server's),
 // --probe-ms between probe writes (20), --warmup seconds (8), --table logged (the default) or tracked, an unlogged
-// table that kyber.track tracks.
+// table that kyber.track tracks, --order by (`id`; `none` for no ORDER BY, whose result is a multiset).
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { createInterface } from "node:readline";
 import { parseArgs } from "node:util";
@@ -38,6 +38,7 @@ const { values: a } = parseArgs({
     table: { type: "string", default: "logged" },
     scrub: { type: "string" },
     clients: { type: "string", default: "16" },
+    order: { type: "string", default: "id" },
     child: { type: "string" },
   },
 });
@@ -46,7 +47,7 @@ if (!url) throw new Error("--url names a database with kyber created, on a serve
 const chunks = Number(a.chunks);
 const perChunk = Number(a["per-chunk"]);
 const subsPerChunk = Number(a.subs);
-const text = "select id, x, y, name from positions where chunk = $1 order by id";
+const text = `select id, x, y, name from positions where chunk = $1${a.order === "none" ? "" : ` order by ${a.order}`}`;
 // The probe's rows: chunks past the world's, ids past its rows, written by nobody else.
 const probeChunks = 8;
 const probeBase = chunks * perChunk + 1;
@@ -107,7 +108,7 @@ async function main() {
   for (let p = 0; p < procs; p++) {
     const from = Math.floor((chunks * p) / procs);
     const to = Math.floor((chunks * (p + 1)) / procs);
-    const c = spawn(process.execPath, [process.argv[1]!, "--url", url!, "--child", `${from}:${to}`, "--subs", String(subsPerChunk), "--per-chunk", String(perChunk), "--chunks", String(chunks)], { stdio: ["pipe", "pipe", "inherit"] });
+    const c = spawn(process.execPath, [process.argv[1]!, "--url", url!, "--child", `${from}:${to}`, "--subs", String(subsPerChunk), "--per-chunk", String(perChunk), "--chunks", String(chunks), "--order", a.order!], { stdio: ["pipe", "pipe", "inherit"] });
     children.push(c);
     counts.push({ events: 0, repairs: 0 });
     ready.push(

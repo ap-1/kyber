@@ -148,6 +148,8 @@ const stmt = () => {
   order.push(...kk.keys.map((c) => `${c}${pick(["", " desc"])}`));
   if (maybe(0.15) && order.length > 1) order.reverse();
   const lim = maybe(0.3) ? ` limit ${pick(["1", "2", "3", "7"])}` : "";
+  // No ORDER BY, and so no LIMIT: a multiset, held against a fresh run as one.
+  if (maybe(0.3)) return `select ${targets.join(", ")} from ${from} ${w.length ? "where " + w.join(" and ") : ""}`;
   return `select ${targets.join(", ")} from ${from} ${w.length ? "where " + w.join(" and ") : ""} order by ${order.join(", ")}${lim}`;
 };
 const singles = () => {
@@ -166,7 +168,7 @@ const call = async (body: string, i: number) => {
   return `select * from c${i}()`;
 };
 await replica?.replayed(db);
-const lives: { text: string; live: any; as: any }[] = [];
+const lives: { text: string; live: any; as: any; bag: boolean }[] = [];
 const texts = new Set<string>();
 for (let i = 0; i < 40; i++) {
   const body = i % 4 === 3 ? singles() : stmt();
@@ -175,7 +177,7 @@ for (let i = 0; i < 40; i++) {
   const text = shape === "call" ? await call(body, i) : body;
   const sessions = shape === "own" ? ["a", "b"].map((who) => db.as({ settings: { "app.who": who } })) : [maybe(0.5) ? db.as({ settings: { enable_seqscan: "off" } }) : db];
   for (const as of sessions)
-    try { lives.push({ text, live: await as.watch(text, []), as }); } catch (e) { console.log("refused", (e as Error).message.slice(0,100), text); }
+    try { lives.push({ text, live: await as.watch(text, []), as, bag: !/ order by /.test(body) }); } catch (e) { console.log("refused", (e as Error).message.slice(0,100), text); }
 }
 // Watch the same writes through both ORMs, with a total order for every generated key layout.
 const url = dbUrl(`kyber_fuzz_${seed}`);
@@ -234,7 +236,8 @@ for (let r = 0; r < rounds; r++) {
   for (const l of lives) {
     if (l.live.status === "error") continue;
     const fresh = await l.as.query(l.text);
-    if (J(l.live.data) !== J(fresh)) {
+    const rows = (x: unknown[]) => (l.bag ? J(x.map((r) => J(r)).sort()) : J(x));
+    if (rows(l.live.data) !== rows(fresh)) {
       bad++;
       console.log(`BAD round ${r}: ${l.text}\n  live : ${J(l.live.data).slice(0, 500)}\n  fresh: ${J(fresh).slice(0, 500)}\n  last writes: ${hist.slice(-n).join(" | ").slice(0, 600)}`);
       lives.splice(lives.indexOf(l), 1);

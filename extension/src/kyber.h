@@ -475,7 +475,6 @@ typedef struct KyberProbed
 	Datum	   *sort;
 	bool	   *sortnull;
 	char	  **sec_keys;
-	bool		same;
 } KyberProbed;
 
 extern struct PlannedStmt *kyber_probe_stmt(DeltaPlan *plan, SPIPlanPtr spi, int nparams);

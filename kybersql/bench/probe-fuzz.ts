@@ -1,4 +1,4 @@
-// A fuzz of the shapes a probe reaches beyond one table: joins, sublinks, row-level security, several rows per driving row, windows on them, a view, a partitioned table, and the shapes that must stay on runs (a self join, a function that reads the driving table). After each round every result must equal the statement run in a fresh transaction as the same role and settings. Probation and scrubbing are off in its database, so that what it holds against a run is the probe's work alone.
+// A fuzz of the shapes a probe reaches beyond one table: joins, sublinks, row-level security, several rows per driving row, windows on them, a view, a partitioned table, each ordered or as a multiset, and the shapes that must stay on runs (a self join, a function that reads the driving table). After each round every result must equal the statement run in a fresh transaction as the same role and settings. Probation and scrubbing are off in its database, so that what it holds against a run is the probe's work alone.
 //
 //   FUZZ_PG=postgres://… env -u NODE_COMPAT nub bench/probe-fuzz.ts <seed> <rounds>
 //
@@ -104,14 +104,17 @@ const statements: (() => { text: string; as?: any; onPath?: boolean })[] = [
   () => ({ text: `select owner, id, n from parts where owner = ${o()} order by n desc nulls last, id${lim()}` }),
 ];
 await replica?.replayed(db);
-const lives: { text: string; as?: any; live: any }[] = [];
+// A share drop their ORDER BY and LIMIT: their result is a multiset, compared with a fresh run's as one.
+const lives: { text: string; as?: any; live: any; bag: boolean }[] = [];
 const seen = new Set<string>();
 for (let i = 0; i < 60; i++) {
   const st = pick(statements)();
+  const bag = maybe(0.3);
+  if (bag) st.text = st.text.replace(/ order by .*$/, "");
   const k = st.text + J(st.as ?? null);
   if (seen.has(k)) continue;
   seen.add(k);
-  try { lives.push({ text: st.text, as: st.as, live: await (st.as ? db.as(st.as) : db).watch(st.text, []) }); } catch (e) { console.log("refused", (e as Error).message.slice(0, 120), st.text); }
+  try { lives.push({ text: st.text, as: st.as, bag, live: await (st.as ? db.as(st.as) : db).watch(st.text, []) }); } catch (e) { console.log("refused", (e as Error).message.slice(0, 120), st.text); }
 }
 let nextItem = 1000, nextMsg = 1000, nextNote = 1000;
 const anyItem = () => 1 + rnd(150);
@@ -167,7 +170,8 @@ for (let r = 0; r < rounds; r++) {
   for (const l of [...lives]) {
     if (l.live.status === "error") continue;
     const want = await fresh(l);
-    if (J(l.live.data) !== J(want)) {
+    const rows = (x: any[]) => (l.bag ? J(x.map((r) => J(r)).sort()) : J(x));
+    if (rows(l.live.data) !== rows(want)) {
       bad++;
       console.log(`BAD round ${r}: ${l.text} ${J(l.as ?? null)}\n  live : ${J(l.live.data).slice(0, 500)}\n  fresh: ${J(want).slice(0, 500)}\n  last writes: ${hist.slice(-n).join(" | ").slice(0, 700)}`);
       lives.splice(lives.indexOf(l), 1);

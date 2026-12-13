@@ -2009,6 +2009,7 @@ typedef struct KeptResult
 	uint64		first;
 	uint64		last;
 	uint64		delta_gen;
+	bool		bag;			/* its statement has no ORDER BY: its rows are a multiset, in no order a run need return them in */
 	Size		bytes;			/* at least its rows' text: the last run's, and every row a change added since, none taken off for what changes removed */
 } KeptResult;
 
@@ -7421,6 +7422,7 @@ keep_result(LiveQuery *q, LiveResult *result)
 		kept->first = result->first;
 		kept->last = result->last;
 		kept->delta_gen = result->delta_gen;
+		kept->bag = kyber_delta_nsort(q->kept->delta) == 0;
 	}
 	MemoryContextSwitchTo(old);
 #if HAVE_KYBER_CORE
@@ -8388,6 +8390,56 @@ delta_finish(LiveQuery *q, Snapshot snap)
 
 static void delta_check_judge(LiveQuery *q, LiveResult *result, uint64 before);
 
+/* A row as a check compares it: its keyed hash, and on probation its digest too. */
+typedef struct CheckedRow
+{
+	RowHash		row;
+	uint64		digest;
+} CheckedRow;
+
+static int
+checked_cmp(const void *a, const void *b)
+{
+	const CheckedRow *x = a;
+	const CheckedRow *y = b;
+	int			cmp = memcmp(&x->row, &y->row, sizeof(RowHash));
+
+	return cmp ? cmp : (x->digest > y->digest) - (x->digest < y->digest);
+}
+
+/*
+ * Whether two results of n rows each are the same, by their rows' keyed hashes and, where given, their digests: in order, or for a statement with no ORDER BY as multisets, each row as often as it occurs, since a run of one can return the same rows in another order. The results are left as they are.
+ */
+static bool
+same_rows(bool bag, int n, const RowHash *a, const RowHash *b, const uint64 *ad, const uint64 *bd)
+{
+	CheckedRow *x;
+	CheckedRow *y;
+	bool		same = true;
+	int			i;
+
+	if (memcmp(a, b, sizeof(RowHash) * n) == 0 && (ad == NULL || memcmp(ad, bd, sizeof(uint64) * n) == 0))
+		return true;
+	if (!bag)
+		return false;
+	x = palloc(sizeof(CheckedRow) * Max(n, 1));
+	y = palloc(sizeof(CheckedRow) * Max(n, 1));
+	for (i = 0; i < n; i++)
+	{
+		x[i].row = a[i];
+		y[i].row = b[i];
+		x[i].digest = ad ? ad[i] : 0;
+		y[i].digest = bd ? bd[i] : 0;
+	}
+	qsort(x, n, sizeof(CheckedRow), checked_cmp);
+	qsort(y, n, sizeof(CheckedRow), checked_cmp);
+	for (i = 0; i < n && same; i++)
+		same = checked_cmp(&x[i], &y[i]) == 0;
+	pfree(x);
+	pfree(y);
+	return same;
+}
+
 /*
  * A delivered state on the delta path is a result worked out, not one Postgres returned, so every
  * so often a run says whether they agree. It is a run like any other and changes nothing: the read
@@ -8449,7 +8501,7 @@ delta_check_judge(LiveQuery *q, LiveResult *result, uint64 before)
 		return;
 	}
 	/* Rows are their keyed hashes here as in a run's diff: the result held has no text to compare. */
-	if (held != NULL && same_columns(held, result) && held->nrows == result->nrows && memcmp(held->hashes, result->hashes, sizeof(RowHash) * held->nrows) == 0)
+	if (held != NULL && same_columns(held, result) && held->nrows == result->nrows && same_rows(held->keys != NULL && held->bag, held->nrows, held->hashes, result->hashes, NULL, NULL))
 	{
 		d->check_retries = 0;
 		d->scrub_found = false;
@@ -9295,7 +9347,7 @@ probation_turn(LiveQuery *q, MemoryContext run, Snapshot *snap, bool *wrote)
 		return;					/* a fresh retry after an error saw another snapshot */
 	if (q->dead || kept_results == kept || (result != NULL ? run_invalidated(seen, result->depends, result->depends_complete) : invalidations != seen) || k->delta != p || q->result == NULL)
 		return;
-	same = q->result->nrows == nrows && memcmp(q->result->hashes, keyed, sizeof(KyberRowHash) * nrows) == 0 && memcmp(q->result->digests, hashes, sizeof(uint64) * nrows) == 0;
+	same = q->result->nrows == nrows && same_rows(kyber_delta_nsort(p) == 0, nrows, q->result->hashes, keyed, q->result->digests, hashes);
 	if (same)
 	{
 		probation_passes++;

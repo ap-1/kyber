@@ -209,6 +209,15 @@ describe("the delta path", { skip }, () => {
       [`select title from ${p} where owner = 1 order by id`, []], // key not shown (hidden extra target)
       [`select id from ${p} where owner = 1 order by title, id`, []], // sort column not shown (resjunk extra target)
       [`with c as (select id, title from ${p} where owner = 1) select title from c order by id`, []], // simple non-recursive CTE
+      // No ORDER BY: Postgres promises no order, so the result is a multiset.
+      [`select id, title from ${p} where owner = 1`, []],
+      [`select title from ${p} where owner = 1`, []], // its key not shown
+      [`select a.id, b.title from ${p} a join ${k} b using (id) where a.owner = 1`, []], // a join
+      [`select id, owner from ${k}_v`, []], // a view
+      [`select id from ${k}_part where owner = 1`, []], // partitioned
+      [`select id from ${k}_ri where owner = 1`, []], // row-level security
+      [`with c as (select id, title from ${p} where owner = 1) select title from c`, []], // a WITH query
+      [`select * from ${k}_srf(1)`, []], // a call alone whose body has no order
     ];
     // Each statement takes a write that reaches it, so that a classification a probe's plan cannot serve is found out.
     const touch = [`update ${p} set n = n where owner <= 4 or id in (3, 5, 6)`, `update ${k} set n = n where owner <= 4 or id <= 6`, `update ${k}_ri set owner = owner where owner <= 4`, `update ${k}_enum set owner = owner`, `update ${t} set n = n where owner = 1`, `update ${k}_nopk set owner = owner where owner = 1`, `update ${k}_custom set owner = owner`, `update ${k}_part set owner = owner where owner = 1 and id in (1, 1001)`];
@@ -234,7 +243,6 @@ describe("the delta path", { skip }, () => {
     for (const [text, params] of on) assert.equal(await onPath(text, params), 1, `on the path: ${text}`);
     const off: [string, unknown[]][] = [
       [`select id, owner from ${k}_custom where owner = 1 order by id`, []], // a key of a type of the database's own
-      [`select id, title from ${p} where owner = 1`, []], // no order
       [`select id, title from ${p} where owner = 1 order by n`, []], // no total order: rows that tie
       [`select id, title from ${t} where owner = 1 order by id`, []], // inheritance children
       [`select id from ${k}_nopk where owner = 1 order by id`, []], // no replica identity
@@ -265,8 +273,12 @@ describe("the delta path", { skip }, () => {
       [`select * from ${k}_byhidden(1)`, []], // a body whose sort column is not among its own
       [`select * from ${k}_ordered(1) where id > 5`, []], // a call with a WHERE of the statement's own
       [`select * from ${k}_ordered(1) limit 3`, []], // and a LIMIT
-      [`select * from ${k}_srf(1)`, []], // a call alone whose body has no order
       [`select * from ${k}_collated(1)`, []], // a body that sorts by a collation its call's column does not have
+      // No ORDER BY of its own, and something in FROM that orders its rows, which a run shows.
+      [`select s.id, s.title from (select id, title from ${p} where owner = 2 order by title) s`, []], // a subquery with an ORDER BY
+      [`with c as (select id, title from ${p} where owner = 1 order by title) select id, title from c`, []], // a WITH query with one
+      [`select id, title from ${k}_plpgsql(1)`, []], // a call
+      [`select a.id, g from ${p} a, generate_series(1, 2) g where a.owner = 1`, []], // a set-returning function joined
     ];
     for (const [text, params] of off) assert.equal(await onPath(text, params), 0, `stays on reruns: ${text}`);
   });
@@ -521,6 +533,124 @@ describe("the delta path", { skip }, () => {
     assert.ok(!ids().includes(100001));
     const events = reader.drain().flatMap((x) => x.events.map((e) => e.kind));
     assert.ok(events.includes("added") && events.includes("removed") && events.includes("changed"), "the events follow the edits");
+    await live.close();
+  });
+
+  test("a statement with no ORDER BY is a multiset: a changed row keeps its place, a new one goes last, and a check compares rows, not their order", async () => {
+    const t = await table();
+    // An index on what changes, so that a changed row is a new tuple at the heap's end, where a run then finds it.
+    await sql.query(`create index on ${t} (title)`);
+    const text = `select id, title, n from ${t} where owner = 7`;
+    const live = await sql.watch<{ id: number; title: string; n: number }>(text, [], { key: (r) => r.id });
+    const reader = new Reader(live);
+    await reader.next();
+    const byId = (rows: readonly { id: number }[]) => [...rows].sort((x, y) => x.id - y.id);
+    const ids = () => live.data.map((r) => r.id);
+    const bag = async (write: () => PromiseLike<unknown>, cost: { reruns: number; deltas: number }, what: string) => {
+      await costs(live, write, cost, `${what}: what it cost`);
+      assert.deepEqual(byId(live.data), byId(await sql.query<{ id: number }>(text)), `${what}: the rows are a fresh run's`);
+      assert.equal(live.repairCount, 0, `${what}: no repair`);
+    };
+    const before = ids();
+    const [a, b, c] = before as [number, number, number];
+    await bag(() => sql.query(`update ${t} set title = 'changed' where id = ${b}`), delta, "a row changed");
+    assert.deepEqual(ids(), before, "a changed row keeps its place");
+    assert.equal(live.data[1]!.title, "changed");
+    await bag(() => sql.query(`insert into ${t} (id, owner, title) values (5000, 7, 'new')`), delta, "a new row");
+    assert.deepEqual(ids(), [...before, 5000], "a new row goes last");
+    await bag(() => sql.query(`delete from ${t} where id = ${a}`), delta, "a row deleted");
+    assert.deepEqual(ids(), [...before.slice(1), 5000], "the others keep their order");
+    await bag(() => sql.query(`update ${t} set owner = 8 where id = ${c}`), delta, "a row out of the filter");
+    await bag(() => sql.query(`update ${t} set owner = 7 where id = ${c}`), delta, "and back in");
+    assert.equal(ids().at(-1), c, "back in, it is new, and last");
+    await bag(() => sql.query(`update ${t} set id = 5001 where id = ${b}`), delta, "a row's key changed");
+    assert.equal(ids().at(-1), 5001, "a new key is a new row");
+    await bag(() => sql.transaction(async (tx) => {
+      await tx.query(`update ${t} set n = 1 where id = 5000`);
+      await tx.query(`insert into ${t} (id, owner, title) values (5002, 7, 'two')`);
+      await tx.query(`update ${t} set n = 2 where id = 5002`);
+    }), delta, "several changes in one transaction");
+    assert.deepEqual(ids().slice(-4), [5000, c, 5001, 5002], "a row changed in it keeps its place, and the new one goes last");
+    const events = reader.drain().flatMap((x) => x.events.map((e) => e.kind));
+    assert.ok(events.includes("added") && events.includes("removed") && events.includes("changed"), "the events follow the edits");
+    // A run returns these rows in the plan's order, which a changed row's new tuple moved: the check compares them as a multiset.
+    const run = (await sql.query<{ id: number }>(text)).map((r) => r.id);
+    assert.notDeepEqual(ids(), run, "a run returns them in another order");
+    const s = await server();
+    let now = s;
+    for (const deadline = Date.now() + 10_000; now.delta_checks === s.delta_checks && Date.now() < deadline; await sleep(100)) now = await server();
+    assert.ok(now.delta_checks > s.delta_checks, "it was checked");
+    assert.equal(now.delta_mismatches, s.delta_mismatches, "and found right");
+    await reader.none(100);
+    assert.equal(live.repairCount, 0);
+    await live.close();
+  });
+
+  test("a join with no ORDER BY: a joined row's change replaces its own rows in their places, and identical rows stay", async () => {
+    const t = await table();
+    const kids = `${t}_kids`;
+    await sql.query(`create table ${kids} (id int primary key, pid int not null, x int not null) with (autovacuum_enabled = false)`);
+    await sql.query(`create index on ${kids} (pid)`);
+    await sql.query(`insert into ${kids} select g, 7 + 40 * (g % 3), g % 2 from generate_series(1, 9) g`);
+    await sql.query(`analyze ${kids}`);
+    const text = `select p.id, p.title, k.x from ${t} p join ${kids} k on k.pid = p.id where p.owner = 7`;
+    const live = await sql.watch<{ id: number; title: string; x: number }>(text, []);
+    const reader = new Reader(live);
+    await reader.next();
+    const sorted = (rows: readonly { id: number; title: string; x: number }[]) => rows.map((r) => JSON.stringify(r)).sort();
+    const bag = async (write: () => PromiseLike<unknown>, what: string) => {
+      await costs(live, write, delta, `${what}: what it cost`);
+      assert.deepEqual(sorted(live.data), sorted(await sql.query(text)), `${what}: the rows are a fresh run's`);
+      assert.equal(live.repairCount, 0, `${what}: no repair`);
+    };
+    // Three rows of parent 7, two of them alike (kids 3 and 9): a kid's change replaces that kid's row where it was.
+    const shape = () => live.data.map((r) => r.id);
+    const before = shape();
+    const xs = live.data.map((r) => r.x);
+    await bag(() => sql.query(`update ${kids} set x = 50 where id = 3`), "a kid changed");
+    assert.deepEqual(shape(), before, "every row keeps its place");
+    const changed = live.data.flatMap((r, i) => (r.x === xs[i] ? [] : [[xs[i], r.x]]));
+    assert.deepEqual(changed, [[1, 50]], "one row changed, in the place of one alike it");
+    reader.drain();
+    await bag(() => sql.query(`update ${kids} set x = x where pid = 7`), "the kids rewritten as they were");
+    await reader.none(200);
+    await bag(() => sql.query(`update ${t} set title = 'parent' where id = 7`), "the parent changed, under every row of it");
+    assert.deepEqual(shape(), before, "its rows keep their places");
+    assert.ok(live.data.filter((r) => r.id === 7).every((r) => r.title === "parent"));
+    await bag(() => sql.query(`insert into ${kids} values (100, 7, 1)`), "a new kid: a row alike others of its parent");
+    assert.deepEqual(shape(), [...before, 7], "goes last");
+    await bag(() => sql.query(`delete from ${kids} where id = 100`), "and gone again");
+    assert.deepEqual(shape(), before);
+    await live.close();
+    // A query of its own, whose run registers its read set anew: each probe that reads a joined row its read set has not takes one of a few additions to it (The delta path, in docs/design.md).
+    const again = await sql.watch<{ id: number; title: string; x: number }>(text, []);
+    const moved = async (write: () => PromiseLike<unknown>, what: string) => {
+      await costs(again, write, delta, `${what}: what it cost`);
+      assert.deepEqual(sorted(again.data), sorted(await sql.query(text)), `${what}: the rows are a fresh run's`);
+    };
+    await moved(() => sql.query(`update ${kids} set pid = 47 where id = 3`), "a kid moved to another parent");
+    await moved(() => sql.query(`delete from ${t} where id = 47`), "a parent deleted, with its kids' rows");
+    assert.ok(!again.data.some((r) => r.id === 47));
+    await again.close();
+  });
+
+  test("under an ORDER BY, the rows of a probed key that came back as they were stay, and write nothing", async () => {
+    const t = await table();
+    const kids = `${t}_kids`;
+    await sql.query(`create table ${kids} (id int primary key, pid int not null, x int not null) with (autovacuum_enabled = false)`);
+    await sql.query(`create index on ${kids} (pid)`);
+    await sql.query(`insert into ${kids} select g, 7 + 40 * (g % 3), g % 2 from generate_series(1, 9) g`);
+    await sql.query(`analyze ${kids}`);
+    const text = `select p.id, k.id as kid, k.x from ${t} p join ${kids} k on k.pid = p.id where p.owner = 7 order by p.id, k.id`;
+    const live = await sql.watch<{ id: number; kid: number; x: number }>(text, [], { key: (r) => `${r.id}.${r.kid}` });
+    const reader = new Reader(live);
+    await reader.next();
+    await same(live, text, [], () => sql.query(`update ${kids} set x = x where pid = 7`), delta, "three rows of one key, as they were");
+    await reader.none(200);
+    await same(live, text, [], () => sql.query(`update ${kids} set x = 9 where id = 3`), delta, "one of them changed");
+    assert.deepEqual((await reader.next()).events.map((e) => e.kind), ["changed"]);
+    await same(live, text, [], () => sql.query(`update ${t} set n = n + 1 where id = 7`), delta, "the driving row changed where no row shows it");
+    await reader.none(200);
     await live.close();
   });
 
@@ -1309,7 +1439,7 @@ describe("the delta path", { skip }, () => {
     // Warm, so that each of them has taken a change since the setup's invalidations.
     await sql.query(`update ${t} set n = 1 where id in (37, 38, 39)`);
     await Promise.all(lives.map((l) => l.sync()));
-    // A run that holds the worker while two commits arrive, so that one batch takes both, the first commit's queries before the second's.
+    // A statement that holds the worker while two commits arrive, so that one batch takes both, the first commit's queries before the second's: with no ORDER BY, it takes its row on the path, and the probe works out its 100 MB value as a run would.
     await sql.query(`create table ${t}_slow (id int primary key)`);
     const slow = await sql.watch(`select id, length(md5(repeat('x', 100000000 + id))) as s from ${t}_slow`, []);
     await slow.sync();
@@ -1329,9 +1459,9 @@ describe("the delta path", { skip }, () => {
     await slow.sync();
     const b = await server();
     if (b.delta_revalidations === a.delta_revalidations) {
-      assert.deepEqual([b.reruns - a.reruns, b.deltas - a.deltas], [2, 2], "the one that failed ran, alone, and the slow one ran");
-      // The queries probed before the one that failed keep what their probes found: each row is probed once.
-      assert.equal(b.probes - a.probes, 2, "no probe again");
+      assert.deepEqual([b.reruns - a.reruns, b.deltas - a.deltas], [1, 3], "the one that failed ran, alone, and the slow one took its change");
+      // The queries probed before the one that failed keep what their probes found: each row is probed once, the slow one's among them.
+      assert.equal(b.probes - a.probes, 3, "no probe again");
     }
     assert.deepEqual(lives[0]!.data, await sql.query(text, [37]));
     assert.deepEqual(lives[2]!.data, await sql.query(text, [39]));
