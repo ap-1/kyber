@@ -196,6 +196,14 @@ function oneOf<T extends string>(name: string, value: string | undefined, values
   return value as T;
 }
 
+/** Only pair a preceding port list with new hosts when the two lists are unambiguous.
+ * Repeated keys and incomplete lists keep the class's existing fallback. */
+function matchingLists(query: URLSearchParams, hosts: string[], ports: string[]): boolean {
+  return hosts.length === ports.length && !hosts.includes("") &&
+    ports.every((p) => /^\d+$/.test(p) && Number(p) > 0 && Number(p) <= 65535) &&
+    query.getAll("host").length === 1 && query.getAll("port").length === 1;
+}
+
 function parseUrl(text: string): Parsed {
   // Several hosts (`a:5432,b:5433`), which a WHATWG URL does not take: the first stands in for the parse.
   let hosts: Parsed["hosts"];
@@ -226,18 +234,24 @@ function parseUrl(text: string): Parsed {
   const db = decodeURIComponent(url.pathname.slice(1));
   if (db) out.database = db;
   const params: Record<string, string> = {};
+  let ports: string[] | undefined;
   for (const [k, v] of url.searchParams) {
     switch (k) {
-      case "host":
-        if (v.includes(",")) out.hosts = v.split(",").map((h) => ({ host: h, port: undefined }));
-        out.host = v.split(",")[0]!;
+      case "host": {
+        const names = v.split(",");
+        if (names.length > 1) {
+          if (ports && !matchingLists(url.searchParams, names, ports)) ports = undefined;
+          out.hosts = names.map((host) => ({ host, port: undefined }));
+        }
+        out.host = names[0]!;
         break;
+      }
       case "port":
         if (v.includes(",")) {
-          const ports = v.split(",").map(Number);
-          out.hosts = (out.hosts ?? [{ host: out.host ?? "localhost", port: undefined }]).map((h, i) => ({ host: h.host, port: ports[i] ?? ports[0] }));
+          ports = v.split(",");
+          out.hosts ??= [{ host: out.host ?? "localhost", port: undefined }];
         }
-        out.port = Number(v.split(",")[0]);
+        out.port = Number(v.split(",", 1)[0]);
         break;
       case "user":
         out.user = v;
@@ -307,6 +321,7 @@ function parseUrl(text: string): Parsed {
   out.params = params;
   out.files = files;
   if (out.hosts) {
+    if (ports) for (const [i, h] of out.hosts.entries()) h.port = Number(ports[i] ?? ports[0]);
     out.host = out.hosts[0]!.host;
     if (out.hosts[0]!.port !== undefined) out.port = out.hosts[0]!.port;
   }
