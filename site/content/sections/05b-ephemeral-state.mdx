@@ -31,7 +31,7 @@ At commit, the trigger copies written rows into Postgres shared memory (`kyber.t
 
 - **With preload:** The worker reads those rows out of shared memory and matches them row by row against each live query's read set, including the delta path.
 - **Without preload (or when shared memory is full):** The marker names the whole table, so every live query reading that table reruns on commit.
-- **Crash and standby behavior:** A crash empties unlogged tables and shared memory, and clients resubscribe. Live queries on tracked unlogged tables run on the primary only, because Postgres does not allow reading unlogged tables on standbys.
+- **Crash and standby behavior:** A crash empties unlogged tables and shared memory, and clients resubscribe. Postgres only allows reading unlogged tables on the primary; when a host routes live queries to a standby, `kybersql` automatically reroutes queries reading tracked unlogged tables to the primary with `kyber.live = main`.
 
 ### Loss windows
 

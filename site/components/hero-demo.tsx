@@ -379,7 +379,7 @@ export function HeroDemo({ onStatus }: { onStatus?: (status: Status) => void }) 
                 {'  '}at     <Ty>timestamptz</Ty> <Kw>not null default</Kw> clock_timestamp(){'\n'}
                 );{'\n'}
                 {'\n'}
-                <Kw>create table</Kw> cursors ({'\n'}
+                <Kw>create unlogged table</Kw> cursors ({'\n'}
                 {'  '}client <Ty>text</Ty> <Kw>primary key</Kw>,{'\n'}
                 {'  '}x      <Ty>int</Ty> <Kw>not null</Kw>,{'\n'}
                 {'  '}y      <Ty>int</Ty> <Kw>not null</Kw>,{'\n'}
@@ -390,6 +390,7 @@ export function HeroDemo({ onStatus }: { onStatus?: (status: Status) => void }) 
                 {'  '}stroke <Ty>jsonb</Ty>,{'\n'}
                 {'  '}at     <Ty>timestamptz</Ty> <Kw>not null default</Kw> clock_timestamp(){'\n'}
                 );{'\n'}
+                <Kw>select</Kw> kyber.<Fn>track</Fn>(<Str>&apos;cursors&apos;</Str>);{'\n'}
                 {'\n'}
                 <Cm>-- live query watched by tail-prod.ts</Cm>{'\n'}
                 <Kw>select</Kw> id, color, width, points, at{'\n'}
