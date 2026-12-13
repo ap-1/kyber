@@ -24,6 +24,7 @@
 #include "access/transam.h"
 #include "access/xact.h"
 #include "catalog/index.h"
+#include "catalog/pg_aggregate.h"
 #include "catalog/pg_inherits.h"
 #include "catalog/pg_attribute.h"
 #include "catalog/pg_class.h"
@@ -159,6 +160,12 @@ struct DeltaPlan
 	MemoryContext input_cxt;
 	PlannedStmt *input_stmt;
 	int			input_generation;
+	/* The same for a group whose key has NULLs, where the columns `null_mask` names are tested IS NULL: the one such statement used last. */
+	MemoryContext null_cxt;
+	PlannedStmt *null_stmt;
+	int			null_generation;
+	int			null_params;
+	uint32		null_mask;
 	int			input_params;
 };
 
@@ -1112,6 +1119,62 @@ kyber_equal_is_identical(Oid type, Oid collation)
 }
 
 /*
+ * Whether an aggregate's value is the same whatever order its rows reach it in: the aggregate by its function, its arguments as an Aggref's target entries or a window function's expressions, and whether it reads them DISTINCT. A group's row read for that group alone need not meet its rows in the order the statement run whole does (an index instead of the heap, one process instead of several), and a result that follows the order is the aggregate's kind of tie, which goes to a run: a sum of floats rounds in the order it adds, and string_agg and array_agg are that order. Postgres says which of its own do not follow it: one with an inverse transition function, which it could not take a row back out of otherwise, and a min or max over a type whose equal values are the same bytes. DISTINCT sorts what the aggregate reads, which settles the order where equal values are the same bytes.
+ */
+bool
+kyber_agg_order_free(Oid fnoid, List *args, bool distinct)
+{
+	HeapTuple	tup;
+	Form_pg_aggregate af;
+	bool		free;
+	ListCell   *lc;
+
+	if (fnoid >= FirstNormalObjectId)
+		return false;
+	tup = SearchSysCache1(AGGFNOID, ObjectIdGetDatum(fnoid));
+	if (!HeapTupleIsValid(tup))
+		return false;
+	af = (Form_pg_aggregate) GETSTRUCT(tup);
+	free = af->aggkind == AGGKIND_NORMAL && OidIsValid(af->aggminvtransfn);
+	if (!free && af->aggkind == AGGKIND_NORMAL && (OidIsValid(af->aggsortop) || distinct))
+	{
+		free = args != NIL;
+		foreach(lc, args)
+		{
+			Node	   *arg = lfirst(lc);
+
+			if (IsA(arg, TargetEntry))
+				arg = (Node *) ((TargetEntry *) arg)->expr;
+			if (!kyber_equal_is_identical(exprType(arg), exprCollation(arg)))
+				free = false;
+		}
+	}
+	ReleaseSysCache(tup);
+	return free;
+}
+
+static bool
+aggs_order_free_walker(Node *node, void *context)
+{
+	if (node == NULL)
+		return false;
+	if (IsA(node, Aggref))
+	{
+		Aggref	   *ref = (Aggref *) node;
+
+		if (ref->agglevelsup != 0 || ref->aggdirectargs != NIL || !kyber_agg_order_free(ref->aggfnoid, ref->args, ref->aggdistinct != NIL))
+			return true;
+	}
+	return expression_tree_walker(node, aggs_order_free_walker, context);
+}
+
+static bool
+aggs_order_free(Query *q)
+{
+	return !aggs_order_free_walker((Node *) q->targetList, NULL) && !aggs_order_free_walker(q->havingQual, NULL);
+}
+
+/*
  * An aggregate statement's driving table and key: the table every grouping column is a column of, read once, and those columns, in the order of their numbers. A group's row comes from the statement restricted to that group, as a row's does from the statement restricted to that row, and a change names the group its old row was in and the one its new row is in. The old row's is known where the replica identity logs those columns (old_keyed), or the change carries the row whole; a change that says neither is a run's (probe_keys_for).
  */
 static bool
@@ -1132,7 +1195,7 @@ classify_group(DeltaPlan *p, Query *q, int rtindex)
 	count.relid = rte->relid;
 	count.n = 0;
 	(void) query_tree_walker(q, count_rel_walker, &count, QTW_EXAMINE_RTES_BEFORE);
-	if (count.n != 1)
+	if (count.n != 1 || !aggs_order_free(q))
 		return false;
 	p->nkeys = 0;
 	foreach(lc, q->groupClause)
@@ -2081,14 +2144,14 @@ build_key_quals(Oid keyindex, TupleDesc desc, int rtindex, int nkeys, const Attr
 
 /* The key's equalities on the driving table, by its index's own operators and collations, each to a parameter after the statement's own. */
 static Expr *
-key_quals(DeltaPlan *p, int nparams)
+key_quals(DeltaPlan *p, int nparams, uint32 nulls)
 {
 	List	   *quals = NIL;
 	int			k;
 
 	if (!p->grouped)
 		return build_key_quals(p->keyindex, p->desc, p->rtindex, p->nkeys, p->keyatts, nparams);
-	/* A group's: each grouping column by the equality the statement groups it by. One group has no key, and its probe is the statement. */
+	/* A group's: each grouping column by the equality the statement groups it by, or IS NULL for a column the group's key has no value of (`nulls`), since GROUP BY puts its NULLs in one group. One group has no key, and its probe is the statement. */
 	for (k = 0; k < p->nkeys; k++)
 	{
 		Form_pg_attribute a = TupleDescAttr(p->desc, p->keyatts[k] - 1);
@@ -2099,6 +2162,17 @@ key_quals(DeltaPlan *p, int nparams)
 		Oid			lefttype;
 		Oid			righttype;
 
+		if (nulls & ((uint32) 1 << k))
+		{
+			NullTest   *nt = makeNode(NullTest);
+
+			nt->arg = left;
+			nt->nulltesttype = IS_NULL;
+			nt->argisrow = false;
+			nt->location = -1;
+			quals = lappend(quals, nt);
+			continue;
+		}
 		param->paramkind = PARAM_EXTERN;
 		param->paramid = nparams + k + 1;
 		param->paramtype = a->atttypid;
@@ -2357,7 +2431,7 @@ kyber_probe_stmt(DeltaPlan *p, SPIPlanPtr plan, int nparams)
 	q = copyObject(p->query);
 	rte = driving_rte(p, q, NULL);
 	if (!p->grouped || p->nkeys > 0)
-		rte->securityQuals = lcons(key_quals(p, nparams), rte->securityQuals);
+		rte->securityQuals = lcons(key_quals(p, nparams, 0), rte->securityQuals);
 	q->sortClause = NIL;
 	q->limitCount = NULL;
 	q->limitOption = LIMIT_OPTION_COUNT;
@@ -2468,40 +2542,46 @@ kyber_members_stmt(DeltaPlan *p, SPIPlanPtr plan, int nparams)
  * The statement a fold reads: the rows of one group that the statement's WHERE passes, each as the columns its aggregates read (kyber_maintain_input), restricted as the probe is and planned as it is.
  */
 PlannedStmt *
-kyber_maintain_stmt(DeltaPlan *p, SPIPlanPtr plan, int nparams)
+kyber_maintain_stmt(DeltaPlan *p, SPIPlanPtr plan, int nparams, uint32 nulls)
 {
 	CachedPlanSource *ps = linitial(SPI_plan_get_plan_sources(plan));
 	MemoryContext scratch;
 	MemoryContext old;
+	MemoryContext *held_cxt = nulls ? &p->null_cxt : &p->input_cxt;
+	PlannedStmt **held = nulls ? &p->null_stmt : &p->input_stmt;
+	int		   *generation = nulls ? &p->null_generation : &p->input_generation;
+	int		   *params = nulls ? &p->null_params : &p->input_params;
 	Query	   *q;
 	RangeTblEntry *rte;
 	PlannedStmt *stmt;
 
 	if (ps->gplan == NULL)
 		elog(ERROR, "kyber: the statement has no generic plan to probe beside");
-	if (p->input_stmt && p->input_generation == ps->gplan->generation && p->input_params == nparams)
-		return p->input_stmt;
-	if (p->input_cxt)
-		MemoryContextDelete(p->input_cxt);
-	p->input_cxt = NULL;
-	p->input_stmt = NULL;
+	if (*held && *generation == ps->gplan->generation && *params == nparams && (!nulls || p->null_mask == nulls))
+		return *held;
+	if (*held_cxt)
+		MemoryContextDelete(*held_cxt);
+	*held_cxt = NULL;
+	*held = NULL;
 	(void) query_tree_walker(p->query, lock_rels_walker, NULL, QTW_EXAMINE_RTES_BEFORE);
 	scratch = AllocSetContextCreate(CurrentMemoryContext, "kyber fold plan", ALLOCSET_DEFAULT_SIZES);
 	old = MemoryContextSwitchTo(scratch);
 	q = copyObject(p->query);
 	rte = driving_rte(p, q, NULL);
 	if (p->nkeys > 0)
-		rte->securityQuals = lcons(key_quals(p, nparams), rte->securityQuals);
+		rte->securityQuals = lcons(key_quals(p, nparams, nulls), rte->securityQuals);
 	strip_aggregation(q, kyber_maintain_input(p->maintain, p->desc));
 	stmt = plan_probe(q, ps->query_string);
-	p->input_cxt = AllocSetContextCreate(p->cxt, "kyber fold", ALLOCSET_SMALL_SIZES);
-	MemoryContextSwitchTo(p->input_cxt);
-	p->input_stmt = copyObject(stmt);
-	p->input_generation = ps->gplan->generation;
-	p->input_params = nparams;
+	*held_cxt = AllocSetContextCreate(p->cxt, "kyber fold", ALLOCSET_SMALL_SIZES);
+	MemoryContextSwitchTo(*held_cxt);
+	*held = copyObject(stmt);
+	*generation = ps->gplan->generation;
+	*params = nparams;
+	if (nulls)
+		p->null_mask = nulls;
 	MemoryContextSwitchTo(old);
 	MemoryContextDelete(scratch);
-	return p->input_stmt;
+	return *held;
 }
 
 /* The order a run's rows came in is total by the statement's own: each sorts strictly after the one before. */
@@ -2666,7 +2746,37 @@ append_key_value(StringInfo key, FmgrInfo *send, Datum value)
 	pfree(b);
 }
 
-/* Decodes a hex-encoded driving key (built by append_key_value) back into Datum values in current memory. */
+/* A group's key has no value in this column: GROUP BY's group of its NULLs. No value's part begins so, each beginning with its length. */
+#define KEY_NULL 'n'
+
+/* Which of a group's key columns are NULL, one bit a column in the key's order: what its fold tests IS NULL and its row shows as NULL. */
+uint32
+kyber_key_nulls(const char *key)
+{
+	const char *s = key;
+	uint32		nulls = 0;
+	int			k;
+
+	for (k = 0; *s != '\0' && k < 32; k++)
+	{
+		char	   *colon = NULL;
+		unsigned long hexlen;
+
+		if (*s == KEY_NULL)
+		{
+			nulls |= (uint32) 1 << k;
+			s++;
+			continue;
+		}
+		hexlen = strtoul(s, &colon, 10);
+		if (colon == NULL || *colon != ':' || strlen(colon + 1) < hexlen)
+			break;
+		s = colon + 1 + hexlen;
+	}
+	return nulls;
+}
+
+/* Decodes a hex-encoded driving key (built by append_key_value) back into Datum values in current memory. A group's NULL column decodes to no value (kyber_key_nulls says which). */
 bool
 kyber_delta_decode_key(DeltaPlan *p, const char *key, Datum *values_out)
 {
@@ -2681,6 +2791,12 @@ kyber_delta_decode_key(DeltaPlan *p, const char *key, Datum *values_out)
 		uint64		binlen;
 		StringInfoData buf;
 
+		if (*s == KEY_NULL && p->grouped)
+		{
+			values_out[k] = (Datum) 0;
+			s++;
+			continue;
+		}
 		if (*s < '0' || *s > '9')
 			return false;
 		hexlen = strtoul(s, &colon, 10);
@@ -2752,6 +2868,12 @@ kyber_delta_tuple_key(DeltaPlan *p, int sec_idx, HeapTuple tuple, StringInfo key
 		bool		isnull;
 		Datum		d = heap_getattr(tuple, keyatts[k], desc, &isnull);
 
+		/* A group's key may be NULL in a column, as no row's identity is. */
+		if (isnull && sec_idx < 0 && p->grouped)
+		{
+			appendStringInfoChar(key, KEY_NULL);
+			continue;
+		}
 		if (isnull || (TupleDescAttr(desc, keyatts[k] - 1)->attlen == -1 && VARATT_IS_EXTERNAL(DatumGetPointer(d))))
 			return false;
 		append_key_value(key, &keysend[k], d);
@@ -2833,7 +2955,9 @@ kyber_members_seed_row(DeltaPlan *p, KyberMembers *members, TupleTableSlot *slot
 	slot_getallattrs(slot);
 	for (k = 0; ok && k < p->nid + p->nkeys; k++)
 	{
-		if (slot->tts_isnull[k])
+		if (slot->tts_isnull[k] && k >= p->nid)
+			appendStringInfoChar(&group, KEY_NULL);
+		else if (slot->tts_isnull[k])
 			ok = false;
 		else
 			append_key_value(k < p->nid ? &row : &group, k < p->nid ? &p->idsend[k] : &p->keysend[k - p->nid], slot->tts_values[k]);
@@ -3053,6 +3177,11 @@ kyber_delta_seed_row(DeltaPlan *p, TupleTableSlot *slot, char **key_out, Datum *
 		bool		isnull;
 		Datum		d = slot_getattr(slot, p->keycols[k] + 1, &isnull);
 
+		if (isnull && p->grouped)
+		{
+			appendStringInfoChar(&key, KEY_NULL);
+			continue;
+		}
 		if (isnull)
 			return false;
 		append_key_value(&key, &p->keysend[k], d);

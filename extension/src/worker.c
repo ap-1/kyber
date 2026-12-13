@@ -10178,7 +10178,7 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 		/* An aggregate statement whose groups' aggregates are kept: a key's row comes from them, and the probe's executor stays unrun (maintain.c). Its expressions read nothing but the row, so nothing of it is a capture's. */
 		if (!capture && kyber_delta_maintain(k->delta) != NULL)
 		{
-			input = kyber_maintain_stmt(k->delta, k->plan, q->nptypes);
+			input = kyber_maintain_stmt(k->delta, k->plan, q->nptypes, 0);
 			probed_desc = ExecCleanTypeFromTL(stmt->planTree->targetlist);
 			kept = kyber_maintain_begin(kyber_delta_maintain(k->delta), k->delta, kyber_delta_desc(k->delta), probed_desc, params);
 			memset(&fold, 0, sizeof(fold));
@@ -10553,8 +10553,20 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 			}
 			for (i = 0; i < nprobed && answered; i++)
 			{
+				/* A group whose key is NULL in a column: GROUP BY's group of that column's NULLs, which no equality finds. */
+				uint32		nulls = kyber_delta_grouped(k->delta) ? kyber_key_nulls(keys[i].key) : 0;
+
 				for (j = 0; j < nkeys; j++)
+				{
 					params->params[m->nptypes + j].value = keys[i].values[j];
+					params->params[m->nptypes + j].isnull = (nulls & ((uint32) 1 << j)) != 0;
+				}
+				/* The probe's plan finds a key by equality: only kept states, and the fold that makes them, read such a group apart. */
+				if (nulls != 0 && kept == NULL)
+				{
+					answered = false;
+					break;
+				}
 				if (kept != NULL)
 				{
 					TupleTableSlot *row;
@@ -10569,7 +10581,7 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 						bool		was_capturing = kyber_capture_pause(&saved_starts);
 
 						kyber_maintain_fold_begin(kept, m->delta->groups, keys[i].key);
-						fqd = CreateQueryDesc(input, q->query, GetActiveSnapshot(), InvalidSnapshot, &fold.pub, params, NULL, 0);
+						fqd = CreateQueryDesc(nulls != 0 ? kyber_maintain_stmt(k->delta, k->plan, q->nptypes, nulls) : input, q->query, GetActiveSnapshot(), InvalidSnapshot, &fold.pub, params, NULL, 0);
 						ExecutorStart(fqd, 0);
 						ExecutorRun(fqd, ForwardScanDirection, 0
 #if PG_VERSION_NUM < 180000

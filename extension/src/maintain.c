@@ -1028,6 +1028,7 @@ kyber_maintain_row(KyberMaintEval *ev, KyberGroups *g, const char *key, Datum *v
 {
 	KyberMaintain *m = ev->m;
 	MaintGroup *grp = find_group(g, key);
+	uint32		nulls = kyber_key_nulls(key);
 	MemoryContext old;
 	int			i;
 
@@ -1045,7 +1046,7 @@ kyber_maintain_row(KyberMaintEval *ev, KyberGroups *g, const char *key, Datum *v
 	for (i = 0; i < m->nkeys; i++)
 	{
 		ev->agg->tts_values[i] = values[i];
-		ev->agg->tts_isnull[i] = false;
+		ev->agg->tts_isnull[i] = (nulls & ((uint32) 1 << i)) != 0;
 	}
 	old = MemoryContextSwitchTo(ev->econtext->ecxt_per_tuple_memory);
 	for (i = 0; i < m->naggs; i++)

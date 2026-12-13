@@ -1,0 +1,613 @@
+// Aggregate statements on the delta path. A group is a key: a change names the group its old row left and the
+// one its new row joined, and each group's row is read again for that group alone (a group probe) or made from
+// aggregate states the worker keeps, moved by Postgres's own transition functions (kept). Which statements take
+// which, what each kind of change costs, and that every state is a fresh run's. Databases of their own, so that
+// the worker's counters count these tests alone and each setting meets no other test.
+import assert from "node:assert/strict";
+import { after, before, describe, test } from "node:test";
+import { Postgres } from "../src/index.ts";
+import { dropWithWorker, liveSkip, randomFrom, sleep } from "./helpers.ts";
+
+const url = process.env.KYBER_TEST_PG;
+const skip = await liveSkip(url);
+
+type Server = { queries: number; reruns: number; deltas: number; delta_queries: number; delta_checks: number; delta_mismatches: number; delta_revalidations: number; delta_breaks: number; probes: number; maintained: number; folds: number; member_seeds: number; probation_passes: number; probation_failures: number; off_path: number; off_path_statements: { statement: string; why: string }[] };
+type Live = { data: unknown; repairCount: number; sync(options?: { timeout?: number }): Promise<void>; close(): Promise<void> };
+type Identity = "default" | "full" | "index";
+
+/** A database of its own with these settings, its tables, and the worker's figures. */
+function database(name: string, settings: Record<string, string | number>) {
+  const admin = new Postgres(url!, { max: 1 });
+  const sql = new Postgres(url ? Object.assign(new URL(url), { pathname: `/${name}` }).href : "", { max: 4 });
+  const server = async () => JSON.parse(((await sql.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s) as Server;
+  const drop = async () => {
+    await admin.query(`select pg_terminate_backend(pid) from pg_stat_activity where datname = '${name}' and backend_type = 'kyber worker'`);
+    for (let i = 0; i < 100 && (await admin.query(`select 1 from pg_replication_slots where database = '${name}' and active`)).length > 0; i++) await sleep(50);
+    await dropWithWorker(admin, name);
+  };
+  const create = async () => {
+    await drop();
+    await admin.query(`create database ${name} template template0`);
+    await sql.query("create extension kyber");
+    for (const [setting, value] of Object.entries(settings)) await sql.query(`alter database ${name} set ${setting} = ${value}`);
+  };
+  const end = async () => {
+    try {
+      await sql.end();
+      await drop();
+    } finally {
+      await admin.end();
+    }
+  };
+  let tables = 0;
+  /** A table of its own for a test: 2000 rows in 20 rooms, with a column of each kind an aggregate reads, and the replica identity asked for. */
+  const table = async (identity: Identity = "default", extra = "") => {
+    const t = `agg_${++tables}`;
+    // No autovacuum: its message makes a classification stale, which costs one run.
+    await sql.query(`create table ${t} (id int primary key, room int not null, who text not null, n int, amt numeric not null, f float8 not null, ok bool not null default true ${extra}) with (autovacuum_enabled = false)`);
+    await sql.query(`create index on ${t} (room)`);
+    if (identity === "full") await sql.query(`alter table ${t} replica identity full`);
+    if (identity === "index") {
+      await sql.query(`create unique index ${t}_room_id on ${t} (room, id)`);
+      await sql.query(`alter table ${t} replica identity using index ${t}_room_id`);
+    }
+    await sql.query(`insert into ${t} select g, g % 20, 'u' || (g % 7), g % 13, (g % 5) + 0.5, g * 1.5 from generate_series(1, 2000) g`);
+    await sql.query(`analyze ${t}`);
+    return t;
+  };
+  /** A query's subscription is dropped by the worker's next pass: the next statement's counts start from none. */
+  const closed = async (live: Live) => {
+    await live.close();
+    for (let i = 0; i < 300 && (await server()).queries > 0; i++) await sleep(10);
+  };
+  /**
+   * What a write cost, once the result reflects it: runs, changes applied, and which way each group's row came (a probe of the statement, kept states moved, kept states made again from the group's rows, a membership map filled). A cache invalidation the worker took in from anywhere costs the statement one run before it applies changes again, which the worker counts: the write is then made again, by `again`.
+   */
+  const cost = async (live: Live, write: () => PromiseLike<unknown>, again?: () => PromiseLike<unknown>) => {
+    for (let i = 0; ; i++) {
+      await live.sync({ timeout: 20_000 });
+      const a = await server();
+      await (i > 0 && again ? again : write)();
+      await live.sync({ timeout: 20_000 });
+      const b = await server();
+      if (b.delta_revalidations === a.delta_revalidations || !again || i === 4)
+        return { reruns: b.reruns - a.reruns, deltas: b.deltas - a.deltas, probes: b.probes - a.probes, kept: b.maintained - a.maintained, folds: b.folds - a.folds, seeds: b.member_seeds - a.member_seeds };
+    }
+  };
+  return { admin, sql, server, create, end, table, closed, cost };
+}
+
+/** The statements a table's fuzz watches together: scalar and grouped, one and several aggregates, HAVING, a LIMIT, a parameter, and ones that stay on runs. */
+const watched = (t: string): [string, unknown[]][] => [
+  [`select room, count(*) as c, sum(n) as s, min(who) as lo, max(n) as hi from ${t} where ok group by room order by room`, []],
+  [`select count(*) as c, count(n) as cn, sum(amt) as s, avg(n) as a from ${t}`, []],
+  [`select who, room, sum(amt) as s, avg(amt) as a, bool_and(ok) as every from ${t} where room < $1 group by who, room order by room, who`, [6]],
+  [`select room, count(*) as c from ${t} group by room having count(*) > 100 order by room`, []],
+  [`select room, sum(n) as s from ${t} group by room order by s desc nulls last, room limit 5`, []],
+  [`select room, count(distinct who) as people, max(n) - min(n) as spread from ${t} group by room order by room`, []],
+  [`select who, count(*) filter (where ok) as c, sum(n) filter (where n > 3) as s, var_pop(n) as v from ${t} group by who order by who`, []],
+  [`select room, sum(f) as s, string_agg(who, ',' order by id) as l from ${t} where room = $1 group by room order by room`, [3]],
+  [`select count(*) as c, min(amt) as lo, max(amt) as hi from ${t} where room = $1`, [4]],
+  [`select n, count(*) as c, sum(amt) as s, max(who) as hi from ${t} group by n order by n nulls last`, []],
+  [`select n, ok, count(*) as c from ${t} where room < 4 group by n, ok order by n nulls first, ok`, []],
+];
+
+/**
+ * Writes of every kind an aggregate meets, each reflected and compared with fresh runs before the next: rows joining a group and leaving one, moving between groups, groups that begin and end, NULLs, numerics of several scales, a text key changed, and transactions that touch a row twice, undo their own insert, or roll a savepoint back.
+ */
+async function fuzz(db: ReturnType<typeof database>, t: string, rounds: number, seed: number) {
+  const { sql } = db;
+  const random = randomFrom(seed);
+  const statements = watched(t);
+  const lives: Live[] = [];
+  for (const [text, params] of statements) lives.push(await sql.watch(text, params as never));
+  const ids = Array.from({ length: 2000 }, (_, i) => i + 1);
+  let next = 100_000;
+  const amounts = ["0.5", "1.25", "2", "3.100", "0.001", "7.50", "-1.5", "1000000000000.25"];
+  const pick = () => ids[random(ids.length)]!;
+  const one = (): string[] => {
+    const kind = random(12);
+    if (kind < 3 || ids.length < 50) {
+      const id = next++;
+      ids.push(id);
+      return [`insert into ${t} values (${id}, ${random(24)}, 'u${random(9)}', ${random(5) === 0 ? "null" : random(20)}, ${amounts[random(amounts.length)]}, ${random(100) / 8}, ${random(6) !== 0})`];
+    }
+    if (kind === 3) return [`update ${t} set n = ${random(4) === 0 ? "null" : random(30)} where id = ${pick()}`];
+    if (kind === 4) return [`update ${t} set room = ${random(24)} where id = ${pick()}`];
+    if (kind === 5) return [`update ${t} set amt = ${amounts[random(amounts.length)]}, f = ${random(100) / 8} where id = ${pick()}`];
+    if (kind === 6) return [`update ${t} set ok = not ok where id = ${pick()}`];
+    if (kind === 7) return [`update ${t} set who = 'u${random(9)}', room = ${random(24)} where id = ${pick()}`];
+    if (kind === 8 || kind === 9) {
+      const at = random(ids.length);
+      const [id] = ids.splice(at, 1);
+      return [`delete from ${t} where id = ${id}`];
+    }
+    if (kind === 10) {
+      // A whole group ends, and some of another.
+      const room = 20 + random(4);
+      const gone = `delete from ${t} where room = ${room} returning id`;
+      return [gone, `update ${t} set n = coalesce(n, 0) + 1 where room = ${random(20)} and id % 50 = ${random(50)}`];
+    }
+    // A row touched twice, an insert its own transaction takes back, and a savepoint rolled back.
+    const id = pick();
+    const temp = next++;
+    return [`update ${t} set room = ${random(24)} where id = ${id}`, `insert into ${t} values (${temp}, ${random(24)}, 'tmp', 1, 1.5, 0.5, true)`, `update ${t} set n = 5, room = ${random(24)} where id = ${id}`, "savepoint s", `delete from ${t} where room = ${random(20)}`, "rollback to savepoint s", `delete from ${t} where id = ${temp}`];
+  };
+  for (let round = 0; round < rounds; round++) {
+    const writes = [...one(), ...(random(4) === 0 ? one() : [])];
+    if (writes.length === 1) {
+      await sql.query(writes[0]!);
+    } else {
+      await sql.transaction(async (tx) => {
+        for (const w of writes) {
+          const rows = await tx.query<{ id: number }>(w);
+          // The rows a whole group's delete took are no longer there to pick.
+          if (w.includes("returning id")) for (const r of rows) ids.splice(ids.indexOf(r.id), 1);
+        }
+      });
+    }
+    for (const live of lives) await live.sync({ timeout: 30_000 });
+    for (let i = 0; i < lives.length; i++) {
+      const [text, params] = statements[i]!;
+      assert.deepEqual(lives[i]!.data, await sql.query(text, params as never), `round ${round} (seed ${seed}), after ${writes.join("; ")}: ${text}`);
+      assert.equal(lives[i]!.repairCount, 0, `round ${round}: no repair of ${text}`);
+    }
+  }
+  for (const live of lives) await live.close();
+}
+
+describe("aggregates on the delta path", { skip }, () => {
+  const db = database("kyber_test_aggregates", {
+    // The worker holds its results against runs each second.
+    "kyber.delta_check_seconds": 1,
+    // What these tests count is the path's own: no change is run on probation, nor a result checked in spare time.
+    "kyber.delta_probation": 0,
+    "kyber.delta_scrub_share": 0,
+    "kyber.rerun_max_share": 25,
+  });
+  const { sql, server, table, closed, cost } = db;
+  before(db.create);
+  after(db.end);
+
+  test("which aggregate statements take the path, and which of them the worker keeps", { timeout: 300_000 }, async () => {
+    const t = await table("full", ", at timestamptz not null default '2026-01-01'");
+    await sql.query(`create table ${t}_r (room int primary key, name text not null)`);
+    await sql.query(`insert into ${t}_r select g, 'room ' || g from generate_series(0, 30) g`);
+    await sql.query(`create function ${t}_twice(int) returns int language plpgsql immutable as 'begin return $1 * 2; end'`);
+    await sql.query(`create function ${t}_add(int, int) returns int language sql immutable as 'select coalesce($1, 0) + coalesce($2, 0)'`);
+    await sql.query(`create aggregate ${t}_total(int) (sfunc = ${t}_add, stype = int)`);
+    await sql.query(`analyze`);
+    /** Where a statement lands: a row joins room 3 and leaves it, and the worker says how it took each. */
+    const lands = async (text: string, params: unknown[]) => {
+      const live = (await sql.watch(text, params as never)) as Live;
+      let a: Server;
+      let b: Server;
+      let again = 0;
+      do {
+        await live.sync();
+        a = await server();
+        await sql.query(`insert into ${t} values (900001, 3, 'u1', 5, 2.5, 1.5, true)`);
+        await live.sync();
+        await sql.query(`delete from ${t} where id = 900001`);
+        await live.sync();
+        b = await server();
+      } while (b.delta_revalidations !== a.delta_revalidations && ++again < 10);
+      assert.deepEqual(live.data, await sql.query(text, params as never), `a fresh run's: ${text}`);
+      const on = b.delta_queries;
+      await closed(live);
+      if (on === 0) return "runs";
+      return b.maintained + b.folds > a.maintained + a.folds ? "kept" : b.probes > a.probes ? "probed" : "on the path";
+    };
+    const kept: [string, unknown[]][] = [
+      [`select room, count(*) as c from ${t} group by room order by room`, []],
+      [`select count(*) as c from ${t}`, []], // one group, of every row
+      [`select count(*) as c, sum(n) as s, avg(amt) as a, min(n) as lo, max(who) as hi from ${t} where room = $1`, [3]],
+      [`select room, bool_or(ok) as some, bool_and(ok) as every from ${t} group by room order by room`, []],
+      [`select who, count(*) as c from ${t} where room = 3 group by who order by who`, []], // a text key
+      [`select who, room, sum(amt) as s from ${t} where room < 5 group by who, room order by who, room`, []], // two key columns
+      [`select room, count(*) filter (where ok) as c, sum(n) filter (where n > 3) as s from ${t} group by room order by room`, []], // FILTER
+      [`select room, count(*) as c from ${t} group by room having sum(n) > 10 order by room`, []], // HAVING
+      [`select room, count(*) as c from ${t} group by room order by c desc, room limit 3`, []], // the first groups by an aggregate
+      [`select room, var_pop(n) as v, stddev(amt) as sd from ${t} group by room order by room`, []],
+      [`select room, max(n) - min(n) as spread, sum(n) * 2 as twice, sum(n)::float8 / count(*) as mean from ${t} group by room order by room`, []], // expressions over aggregates
+      [`select room from ${t} group by room order by room`, []], // no aggregate at all
+      [`select room, max(at) as latest from ${t} group by room order by room`, []],
+    ];
+    const probed: [string, unknown[]][] = [
+      [`select room, count(distinct who) as c from ${t} group by room order by room`, []], // DISTINCT in an aggregate
+      [`select room, sum(distinct n) as s from ${t} group by room order by room`, []],
+      [`select room, count(*) as c, (select count(*) from ${t}_r) as rooms from ${t} group by room order by room`, []], // a subquery
+      [`select room, sum(${t}_twice(n)) as s from ${t} group by room order by room`, []], // a function of the database's own
+    ];
+    const runs: [string, unknown[]][] = [
+      [`select room, count(*) as c from ${t} group by room`, []], // no order
+      [`select room, sum(f) as s from ${t} group by room order by room`, []], // a float's sum rounds in the order it adds
+      [`select sum(f) as s from ${t} where room = 3`, []],
+      [`select room, avg(f) as a from ${t} group by room order by room`, []],
+      [`select room, string_agg(who, ',') as l from ${t} where room < 5 group by room order by room`, []], // the order is the value
+      [`select room, array_agg(id order by who) as l from ${t} where room < 5 group by room order by room`, []], // an order that may tie
+      [`select room, json_agg(who) as l from ${t} where room < 5 group by room order by room`, []],
+      [`select room, min(amt) as lo from ${t} group by room order by room`, []], // of 2 and 2.00, which is the minimum is the scan's to say
+      [`select amt, count(*) as c from ${t} group by amt order by amt`, []], // a key whose equal values are not the same bytes
+      [`select room % 2 as odd, count(*) as c from ${t} group by room % 2 order by 1`, []], // a key that is not a column
+      [`select date_trunc('day', at) as d, count(*) as c from ${t} group by 1 order by 1`, []],
+      [`select m.room, r.name, count(*) as c from ${t} m join ${t}_r r using (room) group by m.room, r.name order by m.room`, []], // a key of two tables
+      [`select room, count(*) as c from ${t} group by room order by c desc limit 3`, []], // a LIMIT over groups that tie
+      [`select room, who, count(*) as c from ${t} group by rollup (room, who) order by 1, 2`, []], // grouping sets
+      [`select distinct room from ${t} order by room`, []], // DISTINCT
+      [`select room, ${t}_total(n) as s from ${t} group by room order by room`, []], // an aggregate of the database's own
+      [`select room, count(*) as c from ${t} group by room order by room offset 1`, []], // OFFSET
+      [`select room, count(*) as c from (select * from ${t} where ok) s group by room order by room`, []], // a subquery in FROM
+    ];
+    for (const [text, params] of kept) assert.equal(await lands(text, params), "kept", text);
+    for (const [text, params] of probed) assert.equal(await lands(text, params), "probed", text);
+    for (const [text, params] of runs) assert.equal(await lands(text, params), "runs", text);
+  });
+
+  test("a row that is logged whole moves its group's kept aggregates, with no read of the table", async () => {
+    const t = await table("full");
+    const text = `select room, count(*) as c, sum(n) as s, avg(amt) as a, max(n) as hi from ${t} group by room order by room`;
+    const live = (await sql.watch(text)) as Live;
+    const same = async (what: string) => assert.deepEqual(live.data, await sql.query(text), `${what}: a fresh run's`);
+    // A group's states are made from its rows the first time a change reaches it.
+    assert.deepEqual(await cost(live, () => sql.query(`insert into ${t} values (5001, 3, 'u1', 5, 2.5, 1.5, true)`), () => sql.query(`update ${t} set n = 5 where id = 5001`)), { reruns: 0, deltas: 1, probes: 0, kept: 0, folds: 1, seeds: 0 }, "the first change to a group");
+    await same("made");
+    const moved = { reruns: 0, deltas: 1, probes: 0, kept: 1, folds: 0, seeds: 0 };
+    assert.deepEqual(await cost(live, () => sql.query(`insert into ${t} values (5002, 3, 'u2', 6, 2.5, 2.5, true)`)), moved, "a row joins");
+    await same("joined");
+    assert.deepEqual(await cost(live, () => sql.query(`update ${t} set n = 2, amt = amt + 1 where id = 5002`)), moved, "a row changes");
+    await same("changed");
+    assert.deepEqual(await cost(live, () => sql.query(`delete from ${t} where id = 5002`)), moved, "a row leaves");
+    await same("left");
+    // The row with the group's maximum leaves: no state says what the next one is, so the group is read again.
+    await sql.query(`insert into ${t} values (5003, 3, 'u3', 1000, 1, 1, true)`);
+    assert.deepEqual(await cost(live, () => sql.query(`delete from ${t} where id = 5003`)), { ...moved, kept: 0, folds: 1 }, "the maximum leaves");
+    await same("the maximum left");
+    // A move between two groups: each takes its half.
+    await sql.query(`update ${t} set n = n where room = 4 and id = 4`);
+    assert.deepEqual(await cost(live, () => sql.query(`update ${t} set room = 4 where id = 5001`)), { ...moved, kept: 2 }, "a row moves from one group to another");
+    await same("moved");
+    // A group begins with its first row and ends with its last.
+    assert.deepEqual(await cost(live, () => sql.query(`insert into ${t} values (5004, 77, 'u1', 1, 1, 1, true)`)), { ...moved, kept: 0, folds: 1 }, "a group begins");
+    await same("begun");
+    assert.equal((live.data as { room: number }[]).filter((r) => r.room === 77).length, 1);
+    assert.deepEqual(await cost(live, () => sql.query(`delete from ${t} where id = 5004`)), moved, "a group ends");
+    await same("ended");
+    assert.equal((live.data as { room: number }[]).filter((r) => r.room === 77).length, 0);
+    // Many rows of many groups in one transaction.
+    const many = await cost(live, () => sql.query(`update ${t} set n = coalesce(n, 0) + 1 where id % 100 = 7`));
+    assert.equal(many.reruns + many.deltas, 1);
+    await same("many groups at once");
+    await live.close();
+    assert.equal((await server()).delta_mismatches, 0);
+  });
+
+  test("a sum's scale and a NULL sum are Postgres's: a numeric whose longest value leaves is read again", async () => {
+    const t = await table("full");
+    await sql.query(`insert into ${t} values (6001, 50, 'a', 1, 1.10, 0, true), (6002, 50, 'a', null, 2.0, 0, true)`);
+    const text = `select room, sum(amt) as s, sum(n) as n, count(n) as cn, avg(n) as a from ${t} where room >= 50 group by room order by room`;
+    const live = (await sql.watch(text)) as Live;
+    await sql.query(`update ${t} set who = 'b' where id = 6002`);
+    await live.sync();
+    assert.deepEqual(live.data, [{ room: 50, s: "3.10", n: 1n, cn: 1n, a: "1.00000000000000000000" }]);
+    // The value with two decimal places leaves: what is left is 2.0, not the 2.00 a subtraction gives.
+    const left = await cost(live, () => sql.query(`delete from ${t} where id = 6001`));
+    assert.deepEqual([left.reruns, left.deltas, left.folds], [0, 1, 1], "the inverse declines, and the group is read again");
+    assert.deepEqual(live.data, await sql.query(text));
+    assert.deepEqual(live.data, [{ room: 50, s: "2.0", n: null, cn: 0n, a: null }]);
+    await sql.query(`insert into ${t} values (6003, 50, 'a', 7, 0.25, 0, true)`);
+    await live.sync();
+    assert.deepEqual(live.data, [{ room: 50, s: "2.25", n: 7n, cn: 1n, a: "7.0000000000000000" }]);
+    assert.deepEqual(live.data, await sql.query(text));
+    await live.close();
+  });
+
+  test("an update or delete whose old row the log does not carry: the worker remembers each row's group, after one run", async () => {
+    const t = await table("default");
+    const text = `select room, count(*) as c, sum(n) as s from ${t} group by room order by room`;
+    const live = (await sql.watch(text)) as Live;
+    const same = async (what: string) => assert.deepEqual(live.data, await sql.query(text), `${what}: a fresh run's`);
+    const joined = await cost(live, () => sql.query(`insert into ${t} values (5001, 3, 'u1', 5, 2.5, 1.5, true)`), () => sql.query(`insert into ${t} values (5009, 3, 'u1', 5, 2.5, 1.5, true)`));
+    assert.deepEqual([joined.reruns, joined.deltas, joined.seeds], [0, 1, 0], "an insert says its group itself");
+    // The first change that does not say which group its row was in is a run, and the map is filled at that run's snapshot.
+    assert.deepEqual(await cost(live, () => sql.query(`update ${t} set room = 4 where id = 5001`)), { reruns: 1, deltas: 0, probes: 0, kept: 0, folds: 0, seeds: 1 }, "the first such change runs");
+    await same("run");
+    const moved = await cost(live, () => sql.query(`update ${t} set room = 5 where id = 5001`));
+    assert.deepEqual([moved.reruns, moved.deltas, moved.seeds, moved.probes], [0, 1, 0, 0], "a move, both groups known");
+    await same("moved");
+    const changed = await cost(live, () => sql.query(`update ${t} set n = 9 where id = 7`));
+    assert.deepEqual([changed.reruns, changed.deltas], [0, 1], "a change in place");
+    await same("changed");
+    const gone = await cost(live, () => sql.query(`delete from ${t} where id = 5001`));
+    assert.deepEqual([gone.reruns, gone.deltas], [0, 1], "a delete");
+    await same("deleted");
+    // A row the map has never seen, made and changed in one transaction, and one whose key changes.
+    const both = await cost(live, () => sql.transaction(async (tx) => {
+      await tx.query(`insert into ${t} values (5002, 6, 'u1', 1, 1, 1, true)`);
+      await tx.query(`update ${t} set room = 7 where id = 5002`);
+      await tx.query(`update ${t} set id = 5003, room = 8 where id = 5002`);
+    }));
+    assert.deepEqual([both.reruns, both.deltas], [0, 1], "one transaction's own row");
+    await same("made and moved at once");
+    const rekeyed = await cost(live, () => sql.query(`update ${t} set id = 5004 where id = 5003`));
+    assert.deepEqual([rekeyed.reruns, rekeyed.deltas], [0, 1], "a row's identity changes");
+    const after = await cost(live, () => sql.query(`update ${t} set room = 9 where id = 5004`));
+    assert.deepEqual([after.reruns, after.deltas], [0, 1], "and is found by its new one");
+    await same("rekeyed");
+    await live.close();
+    assert.equal((await server()).delta_mismatches, 0);
+  });
+
+  test("a replica identity that holds the grouping columns says the old group itself", async () => {
+    const t = await table("index");
+    const text = `select room, count(*) as c, sum(n) as s from ${t} group by room order by room`;
+    const live = (await sql.watch(text)) as Live;
+    for (const write of [`update ${t} set room = 4 where id = 23`, `update ${t} set n = 9 where id = 7`, `delete from ${t} where id = 23`]) {
+      const c = await cost(live, () => sql.query(write));
+      assert.deepEqual([c.reruns, c.deltas, c.seeds], [0, 1, 0], write);
+      assert.deepEqual(live.data, await sql.query(text), write);
+    }
+    await live.close();
+  });
+
+  test("the rows with a NULL in a grouping column are one group, kept as any other, and a run's for a statement that probes", async () => {
+    for (const identity of ["full", "default"] as const) {
+      const t = await table(identity, ", kind text");
+      await sql.query(`update ${t} set kind = 'k' || (id % 3) where id % 10 <> 0`);
+      const text = `select kind, count(*) as c, sum(n) as s from ${t} group by kind order by kind nulls first`;
+      const pairs = `select kind, n, count(*) as c from ${t} where room = 3 group by kind, n order by kind nulls first, n nulls first`;
+      const probed = `select kind, count(distinct who) as people from ${t} group by kind order by kind nulls first`;
+      const live = (await sql.watch(text)) as Live;
+      const two = (await sql.watch(pairs)) as Live;
+      assert.equal((live.data as { kind: string | null }[])[0]!.kind, null);
+      // Under a replica identity that does not log the old row, the first change that needs its group is a run.
+      await sql.query(`update ${t} set kind = 'k1' where id in (1, 43)`);
+      await live.sync();
+      await two.sync();
+      for (const write of [`update ${t} set kind = null where id = 2`, `update ${t} set kind = 'k0' where id = 10`, `delete from ${t} where id = 20`, `insert into ${t} values (9001, 3, 'u', null, 1, 1, true, null)`, `update ${t} set n = null where id = 3`, `update ${t} set kind = null, n = null where id = 23`, `delete from ${t} where id = 9001`]) {
+        const c = await cost(live, () => sql.query(write));
+        assert.ok(c.reruns === 0 && c.deltas >= 1, `${identity}: ${write}: ${c.reruns} runs, ${c.deltas} changes applied`);
+        await two.sync();
+        assert.deepEqual(live.data, await sql.query(text), `${identity}: ${write}`);
+        assert.deepEqual(two.data, await sql.query(pairs), `${identity}: ${write}`);
+      }
+      await two.close();
+      await live.close();
+      // A probe finds a group by equality, which finds no NULL: that group's change is a run, and any other's a probe.
+      const other = (await sql.watch(probed)) as Live;
+      await sql.query(`update ${t} set kind = 'k1' where id = 4`);
+      await other.sync();
+      const named = await cost(other, () => sql.query(`update ${t} set kind = 'k2' where id = 5`));
+      assert.deepEqual([named.reruns, named.deltas], [0, 1], `${identity}: between groups that have a value`);
+      const none = await cost(other, () => sql.query(`update ${t} set kind = null where id = 5`));
+      assert.deepEqual([none.reruns, none.deltas], [1, 0], `${identity}: into the group of NULLs`);
+      assert.deepEqual(other.data, await sql.query(probed));
+      await other.close();
+    }
+    assert.equal((await server()).delta_mismatches, 0);
+  });
+
+  test("a value Postgres stored out of line and an update left alone is read from the old row", async () => {
+    const t = await table("full", ", body text");
+    await sql.query(`alter table ${t} alter column body set storage external`);
+    await sql.query(`update ${t} set body = repeat('x', 3000 + id) where room = 3`);
+    const text = `select room, sum(length(body)) as bytes, max(left(body, 4)) as head from ${t} where room in (3, 4) group by room order by room`;
+    const live = (await sql.watch(text)) as Live;
+    await sql.query(`update ${t} set n = 1 where id = 3`);
+    await live.sync();
+    for (const write of [`update ${t} set n = 2 where id = 23`, `update ${t} set room = 4 where id = 43`, `update ${t} set body = 'short' where id = 63`, `delete from ${t} where id = 83`]) {
+      const c = await cost(live, () => sql.query(write));
+      assert.deepEqual([c.reruns, c.deltas, c.probes], [0, 1, 0], write);
+      assert.deepEqual(live.data, await sql.query(text), write);
+    }
+    await live.close();
+  });
+
+  test("row-level security: each role's groups are read as that role", async () => {
+    const t = await table("full");
+    await sql.query(`do $$ begin if not exists (select from pg_roles where rolname = 'kyber_agg_reader') then create role kyber_agg_reader; end if; end $$`);
+    await sql.query(`grant usage on schema public to kyber_agg_reader`);
+    await sql.query(`grant select on ${t} to kyber_agg_reader`);
+    await sql.query(`alter table ${t} enable row level security`);
+    await sql.query(`create policy visible on ${t} for select to kyber_agg_reader using (ok)`);
+    const text = `select room, count(*) as c, sum(n) as s from ${t} where room < 5 group by room order by room`;
+    const reader = sql.as({ role: "kyber_agg_reader" });
+    const theirs = (await reader.watch(text)) as Live;
+    const mine = (await sql.watch(text)) as Live;
+    const before = await server();
+    for (const write of [`update ${t} set ok = false where id = 3`, `insert into ${t} values (7001, 3, 'u', 4, 1, 1, false)`, `insert into ${t} values (7002, 3, 'u', 4, 1, 1, true)`, `update ${t} set ok = true, room = 4 where id = 3`, `delete from ${t} where id = 7002`]) {
+      await sql.query(write);
+      await theirs.sync();
+      await mine.sync();
+      assert.deepEqual(theirs.data, await reader.query(text), `the reader's, after ${write}`);
+      assert.deepEqual(mine.data, await sql.query(text), `the owner's, after ${write}`);
+    }
+    assert.notDeepEqual(theirs.data, mine.data);
+    const s = await server();
+    assert.ok(s.probes > before.probes, "the reader's groups by probes, under its policy");
+    assert.ok(s.maintained + s.folds > before.maintained + before.folds, "the owner's, whom no policy binds, by kept aggregates");
+    await theirs.close();
+    await mine.close();
+    assert.equal((await server()).delta_mismatches, 0);
+  });
+
+  test("one statement under several parameters, a partitioned table, and a table changed under its aggregates", async () => {
+    const t = await table("full");
+    const text = `select who, count(*) as c, sum(n) as s from ${t} where room = $1 group by who order by who`;
+    const lives = [(await sql.watch(text, [3])) as Live, (await sql.watch(text, [4])) as Live, (await sql.watch(text, [5])) as Live];
+    for (const write of [`insert into ${t} values (8001, 3, 'u1', 1, 1, 1, true)`, `update ${t} set room = 4 where id = 8001`, `update ${t} set who = 'zz' where id = 8001`, `delete from ${t} where id = 8001`, `truncate ${t}`, `insert into ${t} values (8002, 5, 'u1', 1, 1, 1, true)`]) {
+      await sql.query(write);
+      for (const [i, live] of lives.entries()) {
+        await live.sync();
+        assert.deepEqual(live.data, await sql.query(text, [3 + i]), `room ${3 + i}, after ${write}`);
+      }
+    }
+    for (const live of lives) await live.close();
+
+    await sql.query(`create table ${t}_p (id int, room int not null, n int not null, primary key (id, room)) partition by hash (room)`);
+    for (let i = 0; i < 3; i++) await sql.query(`create table ${t}_p_${i} partition of ${t}_p for values with (modulus 3, remainder ${i})`);
+    await sql.query(`insert into ${t}_p select g, g % 10, g from generate_series(1, 500) g`);
+    const parts = `select room, count(*) as c, sum(n) as s, max(n) as hi from ${t}_p group by room order by room`;
+    const part = (await sql.watch(parts)) as Live;
+    for (const write of [`insert into ${t}_p values (9001, 3, 5)`, `update ${t}_p set n = n + 1 where id = 9001`, `update ${t}_p set room = 4 where id = 9001`, `delete from ${t}_p where id = 9001`, `alter table ${t}_p add column note text`, `update ${t}_p set n = 0 where id = 7`, `alter table ${t}_p alter column n type bigint`, `update ${t}_p set n = 12 where id = 8`]) {
+      await sql.query(write);
+      await part.sync({ timeout: 20_000 });
+      assert.deepEqual(part.data, await sql.query(parts), write);
+    }
+    await part.close();
+    assert.equal((await server()).delta_mismatches, 0);
+  });
+
+  test("what stays on runs is right too: a float's sum, an OFFSET past a huge LIMIT, and an aggregate over a join", async () => {
+    const t = await table("default");
+    await sql.query(`create table ${t}_r (room int primary key, name text not null)`);
+    await sql.query(`insert into ${t}_r select g, 'room ' || g from generate_series(0, 30) g`);
+    const statements: [string, unknown[]][] = [
+      [`select room, sum(f) as s, avg(f) as a from ${t} group by room order by room`, []],
+      [`select sum(f) as s from ${t}`, []],
+      [`select room, count(*) as c from ${t} group by room order by room limit 9223372036854775807 offset 1`, []],
+      [`select r.name, count(*) as c, sum(m.n) as s from ${t} m join ${t}_r r using (room) group by r.name order by r.name`, []],
+    ];
+    const lives: Live[] = [];
+    for (const [text, params] of statements) lives.push((await sql.watch(text, params as never)) as Live);
+    for (const write of [`insert into ${t} values (8001, 3, 'u1', 1, 1, 0.1, true)`, `update ${t} set f = 1e20 where id = 8001`, `update ${t} set f = f + 0.2 where id = 3`, `delete from ${t} where id = 8001`, `update ${t}_r set name = 'renamed' where room = 3`, `delete from ${t} where room = 0`]) {
+      await sql.query(write);
+      for (const [i, live] of lives.entries()) {
+        await live.sync({ timeout: 20_000 });
+        assert.deepEqual(live.data, await sql.query(statements[i]![0], statements[i]![1] as never), `${statements[i]![0]}, after ${write}`);
+      }
+    }
+    for (const live of lives) await live.close();
+  });
+
+  for (const identity of ["full", "default", "index"] as const)
+    test(`write after write, every state is a fresh run's: replica identity ${identity}`, { timeout: 600_000 }, async () => {
+      const t = await table(identity);
+      const a = await server();
+      await fuzz(db, t, Number(process.env.KYBER_AGG_ROUNDS ?? 120), identity.length);
+      const b = await server();
+      assert.equal(b.delta_mismatches, a.delta_mismatches, "no check found a difference");
+      assert.deepEqual(b.off_path_statements, [], "no statement left the path");
+      assert.ok(b.deltas > a.deltas && b.maintained + b.folds > a.maintained + a.folds && b.probes > a.probes, "by kept aggregates and by probes");
+      assert.ok(b.delta_checks > a.delta_checks, "and checked against runs meanwhile");
+      if (identity === "default") assert.ok(b.member_seeds > a.member_seeds, "with each row's group remembered");
+      if (identity === "full") assert.equal(b.member_seeds, a.member_seeds, "which a row logged whole has no need of");
+    });
+
+  // A wrong built result is a bug of the path's, which a build for tests (-DKYBER_FAULTS) plants: a text value with a character too many, under a digest that agrees with it.
+  test("a kept aggregate's row built wrong is found by the check and repaired, and its statement stays on runs", { timeout: 60_000 }, async (t) => {
+    const [{ faults }] = (await sql.query<{ faults: string | null }>("select current_setting('kyber.delta_faults', true) as faults")) as [{ faults: string | null }];
+    if (faults === null) return t.skip("kyber was built without -DKYBER_FAULTS, which plants the wrong result this needs");
+    const restart = async () => {
+      await db.admin.query("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_aggregates' and backend_type = 'kyber worker'");
+      for (let i = 0; i < 100 && (await db.admin.query("select 1 from pg_replication_slots where database = 'kyber_test_aggregates' and active")).length > 0; i++) await sleep(50);
+    };
+    const tab = await table("full");
+    const text = `select room, max(who) as hi, count(*) as c from ${tab} group by room order by room`;
+    await db.admin.query("alter database kyber_test_aggregates set kyber.delta_faults = 1");
+    await restart();
+    try {
+      const live = (await sql.watch(text)) as Live;
+      await live.sync();
+      const a = await server();
+      await sql.query(`insert into ${tab} values (9001, 3, 'zz', 1, 1, 1, true)`);
+      await live.sync();
+      assert.equal((live.data as { room: number; hi: string }[]).find((r) => r.room === 3)?.hi, "zz~", "the planted fault: the state delivered is not the result");
+      const deadline = Date.now() + 20_000;
+      let b = await server();
+      while (b.delta_mismatches === a.delta_mismatches && Date.now() < deadline) {
+        await sleep(100);
+        b = await server();
+      }
+      assert.equal(b.delta_mismatches - a.delta_mismatches, 1, "the check found it");
+      assert.deepEqual(b.off_path_statements[0], { statement: text, why: "check" });
+      await live.sync();
+      assert.deepEqual(live.data, await sql.query(text), "the run that followed repaired it");
+      const next = await cost(live, () => sql.query(`insert into ${tab} values (9002, 3, 'u1', 1, 1, 1, true)`));
+      assert.deepEqual([next.reruns, next.deltas], [1, 0], "off the path, its next change runs");
+      await live.close();
+    } finally {
+      await db.admin.query("alter database kyber_test_aggregates reset kyber.delta_faults");
+      await restart();
+    }
+  });
+});
+
+describe("aggregates by group probes alone (kyber.delta_aggregates = probe)", { skip }, () => {
+  const db = database("kyber_test_aggregates_probe", { "kyber.delta_aggregates": "probe", "kyber.delta_check_seconds": 1, "kyber.delta_probation": 0, "kyber.delta_scrub_share": 0, "kyber.rerun_max_share": 25 });
+  before(db.create);
+  after(db.end);
+  for (const identity of ["full", "default"] as const)
+    test(`write after write, every state is a fresh run's: replica identity ${identity}`, { timeout: 600_000 }, async () => {
+      const t = await db.table(identity);
+      await fuzz(db, t, Number(process.env.KYBER_AGG_ROUNDS ?? 120), 7 + identity.length);
+      const s = await db.server();
+      assert.equal(s.delta_mismatches, 0);
+      assert.deepEqual(s.off_path_statements, []);
+      assert.ok(s.deltas > 0 && s.probes > 0, "by probes");
+      assert.equal(s.maintained + s.folds, 0, "and nothing kept");
+    });
+});
+
+describe("aggregates under the settings a server starts with: probation, checks and the scrub", { skip }, () => {
+  const db = database("kyber_test_aggregates_oracle", { "kyber.delta_check_seconds": 1 });
+  before(db.create);
+  after(db.end);
+  for (const identity of ["full", "default"] as const)
+    test(`write after write, every state is a fresh run's: replica identity ${identity}`, { timeout: 900_000 }, async () => {
+      const t = await db.table(identity);
+      await fuzz(db, t, Number(process.env.KYBER_AGG_ROUNDS ?? 120) * 2, 11 + identity.length);
+      const s = await db.server();
+      assert.equal(s.probation_failures, 0, "no change on probation differed from its run");
+      assert.equal(s.delta_mismatches, 0, "no check found a difference");
+      assert.deepEqual(s.off_path_statements, []);
+      assert.ok(s.probation_passes > 0 && s.deltas > 0 && s.maintained + s.folds > 0, "statements passed probation and went on by kept aggregates");
+    });
+});
+
+describe("aggregates off the path, and a membership map past its limit", { skip }, () => {
+  const off = database("kyber_test_aggregates_off", { "kyber.delta_aggregates": "off", "kyber.delta_probation": 0 });
+  const capped = database("kyber_test_aggregates_capped", { "kyber.delta_members": 500, "kyber.delta_probation": 0, "kyber.delta_scrub_share": 0 });
+  before(async () => {
+    await off.create();
+    await capped.create();
+  });
+  after(async () => {
+    await off.end();
+    await capped.end();
+  });
+
+  test("kyber.delta_aggregates = off: an aggregate statement runs, as before", async () => {
+    const t = await off.table("full");
+    const text = `select room, count(*) as c from ${t} group by room order by room`;
+    const live = (await off.sql.watch(text)) as Live;
+    assert.deepEqual(await off.cost(live, () => off.sql.query(`insert into ${t} values (5001, 3, 'u1', 5, 2.5, 1.5, true)`)), { reruns: 1, deltas: 0, probes: 0, kept: 0, folds: 0, seeds: 0 });
+    assert.equal((await off.server()).delta_queries, 0);
+    assert.deepEqual(live.data, await off.sql.query(text));
+    await live.close();
+  });
+
+  test("a table of more rows than kyber.delta_members: inserts go by the path, and a change that does not say its old group runs", async () => {
+    const t = await capped.table("default");
+    const text = `select room, count(*) as c, sum(n) as s from ${t} group by room order by room`;
+    const live = (await capped.sql.watch(text)) as Live;
+    const joined = await capped.cost(live, () => capped.sql.query(`insert into ${t} values (5001, 3, 'u1', 5, 2.5, 1.5, true)`), () => capped.sql.query(`insert into ${t} values (5002, 3, 'u1', 5, 2.5, 1.5, true)`));
+    assert.deepEqual([joined.reruns, joined.deltas], [0, 1]);
+    for (const write of [`update ${t} set room = 4 where id = 5001`, `update ${t} set n = 3 where id = 7`, `delete from ${t} where id = 5001`]) {
+      const c = await capped.cost(live, () => capped.sql.query(write));
+      assert.deepEqual([c.reruns, c.deltas, c.seeds], [1, 0, 0], write);
+      assert.deepEqual(live.data, await capped.sql.query(text), write);
+    }
+    // A statement whose rows fit is remembered, beside it.
+    const few = `select who, count(*) as c from ${t} where room = 3 group by who order by who`;
+    const small = (await capped.sql.watch(few)) as Live;
+    const first = await capped.cost(small, () => capped.sql.query(`update ${t} set who = 'zz' where id = 3`));
+    assert.deepEqual([first.reruns, first.seeds], [2, 1], "both run, and the small one's map is filled");
+    await live.sync();
+    const next = await capped.cost(small, () => capped.sql.query(`update ${t} set who = 'yy' where id = 3`));
+    assert.deepEqual([next.reruns, next.deltas], [1, 1], "the small one goes by the path");
+    assert.deepEqual(small.data, await capped.sql.query(few));
+    await small.close();
+    await live.close();
+  });
+});
