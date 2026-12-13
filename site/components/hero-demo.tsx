@@ -72,6 +72,7 @@ export function HeroDemo({ onStatus }: { onStatus?: (status: Status) => void }) 
   const demoApi =
     (import.meta as unknown as { env?: Record<string, string | undefined> }).env?.VITE_DEMO_API?.replace(/\/$/, '') ??
     'https://draw.kybersql.com/api/demo';
+  const drawUrl = demoApi.replace(/\/api\/demo$/, '') || 'https://draw.kybersql.com';
   const board = useSharedCanvas({
     api: demoApi,
     canvasRef,
@@ -200,6 +201,21 @@ export function HeroDemo({ onStatus }: { onStatus?: (status: Status) => void }) 
                 </svg>
                 <span>Reset</span>
               </button>
+
+              <a
+                className="kd-popout-btn"
+                href={drawUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                title="Open full canvas at draw.kybersql.com"
+                aria-label="Open full canvas at draw.kybersql.com"
+              >
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="M15 3h6v6" />
+                  <path d="M10 14 21 3" />
+                  <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" />
+                </svg>
+              </a>
             </div>
           </div>
 
