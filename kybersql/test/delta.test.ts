@@ -209,6 +209,7 @@ describe("the delta path", { skip }, () => {
       [`select title from ${p} where owner = 1 order by id`, []], // key not shown (hidden extra target)
       [`select id from ${p} where owner = 1 order by title, id`, []], // sort column not shown (resjunk extra target)
       [`with c as (select id, title from ${p} where owner = 1) select title from c order by id`, []], // simple non-recursive CTE
+      [`select owner, count(*)::int from ${p} where owner = 1 group by owner order by owner`, []], // an aggregate, by its group (test/aggregates.test.ts)
     ];
     // Each statement takes a write that reaches it, so that a classification a probe's plan cannot serve is found out.
     const touch = [`update ${p} set n = n where owner <= 4 or id in (3, 5, 6)`, `update ${k} set n = n where owner <= 4 or id <= 6`, `update ${k}_ri set owner = owner where owner <= 4`, `update ${k}_enum set owner = owner`, `update ${t} set n = n where owner = 1`, `update ${k}_nopk set owner = owner where owner = 1`, `update ${k}_custom set owner = owner`, `update ${k}_part set owner = owner where owner = 1 and id in (1, 1001)`];
@@ -244,8 +245,8 @@ describe("the delta path", { skip }, () => {
       [`select id, owner from ${k}_v where id = $1 order by id`, [5]], // at most one row, by its key through a view
       [`select id, owner from ${k}_v7 order by id`, []], // and by the view's own
       [`select a.id from ${p} a join ${p} b on b.id = a.id + 1 where a.owner = 1 order by a.id`, []], // the table read twice
-      [`select owner, count(*)::int from ${p} where owner = 1 group by owner order by owner`, []], // an aggregate
       [`select distinct id from ${p} where owner = 1 order by id`, []], // DISTINCT
+      [`select owner, sum(n::float8) from ${p} where owner = 1 group by owner order by owner`, []], // an aggregate that follows the order of its rows
       [`select id, row_number() over (order by id) from ${p} where owner = 1 order by id`, []], // a window
       [`select id from ${p} where owner = 1 limit 2`, []], // LIMIT with no order
       [`select id from ${p} where owner = 1 order by id fetch first 2 rows with ties`, []], // WITH TIES
