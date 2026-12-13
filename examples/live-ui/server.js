@@ -1,7 +1,8 @@
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
+import { pipeline } from 'node:stream/promises';
 import postgres from 'kybersql';
-import { proposedLive } from './proposal.js';
+import { liveStream } from 'kybersql/http';
 import { render as react } from './server-build/react.js';
 import { render as solid } from './server-build/solid.js';
 import { render as qwik } from './server-build/entry.ssr.js';
@@ -29,65 +30,34 @@ async function page(path, initial) {
     <h1>Departures</h1><main>${html}</main>${boot}`;
 }
 
-function send(response, data) {
-  // Don't queue an unlimited history for a slow tab. Reconnecting gets the latest list.
-  if (response.writableEnded) return;
-  if (response.writableNeedDrain) response.end();
-  else response.write('data: ' + data + '\n\n');
+// Only this bridge uses Node. A Fetch route can return stream.respond(request) directly.
+async function pipe(stream, req, res) {
+  const abort = new AbortController();
+  res.once('close', () => abort.abort());
+  const request = new Request('http://localhost/departures', {
+    method: req.method, headers: req.headers, signal: abort.signal,
+  });
+  const response = stream.respond(request);
+  res.writeHead(response.status, Object.fromEntries(response.headers));
+  if (!response.body) return res.end();
+  try {
+    await pipeline(response.body, res);
+  } catch (error) {
+    if (!abort.signal.aborted) throw error;
+  }
 }
 
-// One public board. Never share this across users with different permissions.
-export function board(watch, proposed = false) {
-  const clients = new Set();
-  const live = proposed ? proposedLive(watch) : null;
-  let current = { version: 0, rows: live ? live.value : watch.initialData };
-  function disconnect() {
-    for (const res of clients) res.end();
-    clients.clear();
-  }
-
-  function publish(rows, change) {
-    const base = current.version;
-    current = { version: base + 1, rows };
-    const frame = JSON.stringify(change.resynced ? current : {
-      base, version: current.version,
-      edits: change.events.map(({ kind, key, oldIndex, newIndex, row }) =>
-        ({ kind, key, oldIndex, newIndex, row: kind === 'removed' ? undefined : row })),
-    });
-    for (const res of clients) send(res, frame);
-  }
-
-  async function pump() {
-    try {
-      if (live) {
-        // Proposed: a value with optional delivery metadata.
-        const stop = live.subscribe(publish);
-        try {
-          await live.finished;
-        } finally {
-          stop();
-        }
-      } else {
-        for await (const batch of watch.batches()) publish(batch.value, batch);
-      }
-    } finally {
-      current = null;
-      disconnect();
-    }
-  }
+export function board(watch) {
+  const stream = liveStream(watch);
 
   async function serve(req, res) {
     const path = req.url;
     res.setHeader('Cache-Control', 'no-store');
-    if (!current) return res.writeHead(503).end();
-    if (path === '/departures') {
-      res.writeHead(200, { 'Content-Type': 'text/event-stream', 'X-Accel-Buffering': 'no' });
-      clients.add(res);
-      res.on('close', () => clients.delete(res));
-      send(res, JSON.stringify(current));
-    } else if (pages.has(path)) {
+    if (path === '/departures') return pipe(stream, req, res);
+    if (!stream.initial) return res.writeHead(503).end();
+    if (pages.has(path)) {
       res.setHeader('Content-Type', 'text/html; charset=utf-8');
-      res.end(await page(path, current));
+      res.end(await page(path, stream.initial));
     } else if (/^\/(?:build\/|assets\/)?[\w-]+\.(js|json)$/.test(path)) {
       const file = await readFile('dist' + path).catch(() => null);
       if (!file) return res.writeHead(404).end();
@@ -100,19 +70,19 @@ export function board(watch, proposed = false) {
     console.error(error);
     res.destroy();
   }));
-  return { server, disconnect, finished: pump() };
+  return { server, stream };
 }
 
 if (import.meta.main) {
   if (!process.env.KYBER_TEST_PG) throw Error('Set KYBER_TEST_PG to the throwaway cluster');
   const sql = postgres(process.env.KYBER_TEST_PG);
   try {
-    await using live = await sql`select id, city from departures order by position, id`
+    await using live = await sql`select id, city from departures order by position, id limit 50`
       .watch({ key: row => row.id });
-    const { server, finished } = board(live);
+    const { server, stream } = board(live);
     server.listen(58711, '127.0.0.1', () => console.log('http://127.0.0.1:58711/react'));
     try {
-      await finished;
+      await stream.finished;
     } finally {
       server.close();
     }

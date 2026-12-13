@@ -12,8 +12,8 @@ importers:
         specifier: 1.20.5
         version: 1.20.5(vite@7.3.8)
       kybersql:
-        specifier: link:../../kybersql
-        version: link:../../kybersql
+        specifier: link:./preview
+        version: link:preview
       react:
         specifier: 19.3.1
         version: 19.3.1

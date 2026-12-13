@@ -1,0 +1,24 @@
+{
+  "name": "kybersql",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "qwik": "./live.qwik.js",
+  "exports": {
+    ".": "./driver.js",
+    "./http": "./http.js",
+    "./react": "./react.js",
+    "./solid": "./solid.js",
+    "./qwik": "./live.qwik.js"
+  },
+  "peerDependencies": {
+    "@builder.io/qwik": "^1.20.5",
+    "react": "^19.3.1",
+    "solid-js": "^1.9.9"
+  },
+  "peerDependenciesMeta": {
+    "@builder.io/qwik": { "optional": true },
+    "react": { "optional": true },
+    "solid-js": { "optional": true }
+  }
+}

@@ -1,31 +1,5 @@
-import React, { memo, useState, useSyncExternalStore } from 'react';
-import { follow } from './feed.js';
-
-function store({ url, initial }) {
-  let rows = initial.rows;
-  const listeners = new Set();
-  let stop;
-  return {
-    getSnapshot: () => rows,
-    getServerSnapshot: () => initial.rows,
-    subscribe(notify) {
-      listeners.add(notify);
-      if (listeners.size === 1) stop = follow({ url, initial }, next => {
-        rows = next;
-        for (const fn of listeners) fn();
-      });
-      return () => {
-        listeners.delete(notify);
-        if (!listeners.size) stop();
-      };
-    },
-  };
-}
-
-function useLiveQuery(source) {
-  const [s] = useState(() => store(source));
-  return useSyncExternalStore(s.subscribe, s.getSnapshot, s.getServerSnapshot);
-}
+import React, { memo } from 'react';
+import { useLiveQuery } from 'kybersql/react';
 
 const Train = memo(({ row }) => <li data-id={row.id}>{row.city}</li>);
 
@@ -41,5 +15,6 @@ export async function render(initial) {
 
 if (!import.meta.env.SSR) {
   const { hydrateRoot } = await import('react-dom/client');
-  hydrateRoot(document.querySelector('main'), <Board initial={window.initial} />);
+  const root = hydrateRoot(document.querySelector('main'), <Board initial={window.initial} />);
+  document.addEventListener('dispose', () => root.unmount(), { once: true });
 }

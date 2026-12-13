@@ -1,15 +1,13 @@
-import { component$, useSignal, useVisibleTask$ } from '@builder.io/qwik';
-import { follow } from './feed.js';
+import { $, component$, useOnDocument, useSignal } from '@builder.io/qwik';
+import { useLiveQuery } from 'kybersql/qwik';
 
-function useLiveQuery(source) {
-  const rows = useSignal(source.initial.rows);
-  useVisibleTask$(({ cleanup }) => {
-    cleanup(follow(source, next => { rows.value = next; }));
-  }, { strategy: 'document-ready' });
-  return rows;
-}
-
-export default component$(({ initial }) => {
+const Board = component$(({ initial }) => {
   const rows = useLiveQuery({ url: '/departures', initial });
   return <ul>{rows.value.map(row => <li key={row.id} data-id={row.id}>{row.city}</li>)}</ul>;
+});
+
+export default component$(({ initial }) => {
+  const mounted = useSignal(true);
+  useOnDocument('dispose', $(() => { mounted.value = false; }));
+  return mounted.value ? <Board initial={initial} /> : null;
 });

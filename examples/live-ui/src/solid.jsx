@@ -1,16 +1,6 @@
-import { For, onMount, onCleanup } from 'solid-js';
-import { createStore, reconcile } from 'solid-js/store';
+import { For } from 'solid-js';
 import { hydrate, renderToString, generateHydrationScript } from 'solid-js/web';
-import { follow } from './feed.js';
-
-function createLiveQuery(source) {
-  // reconcile mutates store objects. Keep them separate from the wire snapshot.
-  const [rows, setRows] = createStore(structuredClone(source.initial.rows));
-  onMount(() => {
-    onCleanup(follow(source, next => setRows(reconcile(structuredClone(next), { key: 'id' }))));
-  });
-  return rows;
-}
+import { createLiveQuery } from 'kybersql/solid';
 
 function Board(props) {
   const rows = createLiveQuery({ url: '/departures', initial: props.initial });
@@ -22,5 +12,6 @@ export function render(initial) {
 }
 
 if (!import.meta.env.SSR) {
-  hydrate(() => <Board initial={window.initial} />, document.querySelector('main'));
+  const dispose = hydrate(() => <Board initial={window.initial} />, document.querySelector('main'));
+  document.addEventListener('dispose', dispose, { once: true });
 }

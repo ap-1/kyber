@@ -6,11 +6,11 @@
   "scripts": {
     "build": "node build.js",
     "start": "node server.js",
-    "test": "node --test test.js"
+    "test": "node --test http.test.js package.test.js test.js"
   },
   "dependencies": {
     "@builder.io/qwik": "1.20.5",
-    "kybersql": "link:../../kybersql",
+    "kybersql": "link:./preview",
     "react": "19.3.1",
     "react-dom": "19.3.1",
     "solid-js": "^1.9.9"
