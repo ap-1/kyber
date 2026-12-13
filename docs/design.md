@@ -811,6 +811,14 @@ From commit to event, on the same machine: under 1 ms at the median (the commit 
 
 An independent review on 2026-10-27 found three crashes (a bitmap `AND` stopping early, enum, array and range keys, a column retyped under a watched query) and the two missed-change windows above. Each has a fix and a test.
 
+## Live windows
+
+[`watchPages`](../kybersql/README.md#paging-through-a-live-query) shows one ordered result at a time. Two live queries can see different snapshots of the same transaction. Joining their pages could show a row twice, or neither its old nor its new position.
+
+The client holds the last published window still before it starts a replacement. It waits for the new watch's `sync()` before publishing that watch's whole result, then closes the old one. If the load fails it resumes from the old watch's current result. Changes during the handoff can appear together. Each window is an ordinary run or a [checked delta](#the-delta-path), never a merge across watches.
+
+Advancing uses the original boundary as a keyset cursor. Growing asks for the wider result again, including the prefix. Both leave ordering, collation and refill to Postgres. The worker holds no result for the unloaded parent.
+
 ## Server-side by design
 
 Kyber stops at the server. A live query is held by a server process of the app, over an ordinary connection, and the app carries its results to browsers and other clients through the API it already has. So Kyber has no browser client, no auth layer of its own and no API framework: who may watch what is the app's decision and Postgres's, whose roles and row-level security each live query runs under (`sql.as()`). A serverless function, which cannot hold a connection open, reaches live results through such a server.

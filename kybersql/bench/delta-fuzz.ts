@@ -10,7 +10,7 @@ import { integer, jsonb, pgTable, text } from "drizzle-orm/pg-core";
 import { drizzle } from "drizzle-orm/postgres-js";
 import { Kysely, sql as k } from "kysely";
 import { PostgresJSDialect } from "kysely-postgres-js";
-import postgres, { Postgres } from "../src/index.ts";
+import postgres, { Postgres, watchPages } from "../src/index.ts";
 import { liveQueries } from "../src/kysely.ts";
 import { standbyFor } from "../test/standby.ts";
 
@@ -199,6 +199,11 @@ const counted = drizzle(sql).$count(t, d`${t.owner} < 5`);
 const dl = await sql.watch(dr, { ordered: true });
 const kl = await other.watch(ks, { ordered: true });
 const cl = await sql.watch(counted);
+// Traverse the generated layout under the same writes. Use the database's order for
+// the compound key, not a JS comparison of arbitrary Postgres values.
+const pageText = `select owner, i from t order by ${kk.keys.join(", ")} limit $1`;
+const window = await watchPages<{owner:number; i:number|null}>(3, ({limit,watch}) =>
+  db.watch(pageText, [limit], watch));
 const hist: string[] = [];
 const write = () => {
   const i = 1 + rnd(nextId > 1000 ? nextId - 1 : 300);
@@ -236,6 +241,9 @@ for (let r = 0; r < rounds; r++) {
       });
     } catch (e) { /* a unique violation or domain's refusal rolls it back */ }
   }
+  if (r % 5 === 0 && window.limit < 90) await window.loadMore();
+  await window.sync({timeout:30000});
+  if (J(window.data) !== J(await db.query(pageText, [window.limit]))) throw Error(`window mismatch at round ${r}, seed ${seed}`);
   await Promise.all(lives.map((l, i) => (last && (i + r) % 2 ? l.live.awaitTxId(last, { timeout: 30000 }) : l.live.sync({ timeout: 30000 })).catch((e: Error) => { if (l.live.status !== "error") console.log("sync:", e.message, l.text); })));
   await Promise.all([dl.sync(), kl.sync(), cl.sync()]);
   assert.deepEqual(dl.data, await dr, `Drizzle seed ${seed} round ${r}`);
@@ -255,6 +263,7 @@ for (let r = 0; r < rounds; r++) {
   }
 }
 const after = await server(replica?.worker ?? db);
+await window.close();
 console.log(`seed ${seed} shape ${shape} key "${kk.def}" ident "${ident}" queries ${lives.length} failed ${lives.filter((l) => l.live.status === "error").length} bad ${bad}; deltas ${after.deltas - before.deltas} reruns ${after.reruns - before.reruns} mismatches ${after.delta_mismatches} on path ${after.delta_queries}`);
 for (const l of lives) await l.live.close().catch(() => {});
 await Promise.all([dl.close(), kl.close(), cl.close()]);

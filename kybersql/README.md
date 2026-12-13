@@ -231,6 +231,35 @@ A replica that is not proven a standby of the primary is never read on, and a wa
 
 Each replica URL must reach one server for each connection. A transaction pooler in front of several standbys could run the check on one and the statement on another. Each replica has a pool of `max` connections. Live queries do not use `replicas`: they run where `watchUrl` says.
 
+## Paging through a live query
+
+Use `watchPages` to keep one window live, however large the table.
+
+```ts
+import { watchPages } from "kybersql";
+
+type Todo = { id: number; title: string };
+await using todos = await watchPages<Todo>(50, ({ after, limit, watch }) =>
+  sql<Todo[]>`
+    select id, title from todos
+    where owner = ${owner} and id > ${after?.id ?? 0}
+    order by id limit ${limit}
+  `.watch(watch),
+);
+
+todos.data;              // the first 50, kept live
+await todos.loadMore();  // the first 100, kept live
+await todos.nextPage();  // the next 50 instead
+```
+
+Pass `watch` to the query each time, or to `sql.watch(query, input, watch)` for a Standard Query. Use the same client and identity, a total order, and a strict cutoff in that order. Here the IDs are positive. For a tie on a date, order by the date and ID and compare both.
+
+`nextPage()` continues after the last row of the original full window, even if that row moves or disappears. A short window stays live and returns `false` until it fills. A deletion can pull a row from the next page into this one, so successive windows can overlap. This is a live view, not a scan of a fixed snapshot.
+
+`loadMore()` opens a wider watch from the same starting point. Each window must fit the server's row and byte limits. A failed load leaves the previous window live. During a switch `data` holds its last value, then changes once to the new result or the previous window's latest result. Concurrent calls to the same operation share a load.
+
+The third argument takes `signal`, `onValue(rows)` and `onError(error)`. The handle has `status`, `limit`, `sync()`, `awaitTxId()` and `close()`.
+
 ## Live queries
 
 `sql.watch` watches a tagged template, a plain SQL string, a `sql\`…\`` query, or a Standard Query, resolving once its first result is in with a handle to it. Every `sql\`…\`` query also carries `.watch(options)`.

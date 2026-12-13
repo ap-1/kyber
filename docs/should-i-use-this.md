@@ -21,7 +21,7 @@ Kyber makes a Postgres `SELECT` live on a server you run. It has a few defining 
 | You want data synced into the browser, with offline reads or optimistic writes | A sync engine, such as Zero or Electric |
 | You want a backend where reactivity is built in, and you are not tied to Postgres | Convex |
 | You need a large aggregate over a join kept up to date, with many writes to the rows under it | An incremental view engine, such as [Materialize](https://materialize.com/docs/sql/subscribe/) or [pg_ivm](https://github.com/sraoss/pg_ivm). Kyber keeps the aggregates of one table by group ([the design](design.md#the-delta-path)), and reruns an aggregate over a join whole on each commit to a joined table. It also reruns a sum of floats, `string_agg`, and `array_agg`, whose values follow the order of their rows |
-| You want every row appended to a log, as a stream with no end | Logical decoding, or LISTEN/NOTIFY. A live query holds its whole result, 10,000 rows at most by default ([the settings](production.md#the-settings-to-know)), so it follows a window of a log: `where id > (select max(id) - 100 from events) order by id` |
+| You want every row appended to a log, as a stream with no end | Logical decoding, or LISTEN/NOTIFY. Kyber can [page through a log](../kybersql/README.md#paging-through-a-live-query), but only the current window stays live. One result holds [10,000 rows by default](production.md#the-settings-to-know) |
 | Nothing new may run inside your primary | Kyber can run on a physical standby instead, from Postgres 16 ([Production](production.md#on-a-standby)); otherwise, a tool that runs as its own service |
 
 ## The options side by side

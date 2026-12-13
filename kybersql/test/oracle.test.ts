@@ -6,7 +6,7 @@
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { standbyFor } from "./standby.ts";
-import { Postgres } from "../src/index.ts";
+import { Postgres, watchPages } from "../src/index.ts";
 import { apply, dropWithWorker, liveSkip, randomFrom, Reader, replacer, sleep } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
@@ -34,6 +34,36 @@ describe("the live oracle", { skip }, () => {
     await sql.query(`analyze ${p}_projects, ${p}_members, ${p}_tasks`);
   });
   after(() => sql.end());
+
+  test("every published page is one committed version, never an older one", async () => {
+    type Row = { id: number; version: number };
+    await sql.query("drop table if exists oracle_pages");
+    await sql.query("create table oracle_pages(id int primary key, version int not null)");
+    await sql.query("insert into oracle_pages select g,0 from generate_series(1,$1::int) g", [10 * (rounds + 1)]);
+    let last = 0;
+    const seen: Row[][] = [];
+    const inspect = (rows: readonly Row[]) => seen.push([...rows]);
+    await using pages = await watchPages<Row>(5, ({after, limit, watch}) =>
+      sql.watch<Row>("select * from oracle_pages where id > $1 order by id limit $2", [after?.id ?? 0,limit], watch),
+      { onValue: inspect });
+    inspect(pages.data);
+    for (let i = 1; i <= rounds; i++) {
+      const writer = async () => {
+        for (let j = 0; j < 8; j++) await sql.query("update oracle_pages set version = version + 1");
+      };
+      await Promise.all([writer(), i % 2 ? pages.loadMore() : pages.nextPage()]);
+      await pages.sync();
+      assert.equal(pages.data[0]!.version, i * 8);
+      assert.equal(pages.data[0]!.id, Math.floor(i / 2) * 10 + 1);
+      assert.equal(pages.data.length, i % 2 ? 10 : 5);
+      for (const rows of seen.splice(0)) {
+        const { id, version } = rows[0]!;
+        assert.ok(version >= last && version <= i * 8);
+        assert.deepEqual(rows, Array.from({length: rows.length}, (_, j) => ({id: id+j, version})));
+        last = version;
+      }
+    }
+  });
 
   test(`${rounds} rounds of concurrent writes`, async () => {
     const statements: { text: string; params?: unknown[]; key?: (r: Record<string, unknown>) => unknown }[] = [
