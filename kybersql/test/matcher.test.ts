@@ -286,6 +286,10 @@ describe("the index by value", { skip }, () => {
     // A compound index in a shared tenant over a type the index reads, and one it does not.
     await sql.query("create index on fz (ten, t)");
     await sql.query("create index on fz (ten, ci)".replace("ci", collation ? "ci" : "v"));
+    // A cursor's page: a Limit over an ordered scan, whose last row bounds what it read.
+    const paged = ["s", "b", "o", "d0", "d2", "u", "c", "by"];
+    for (const col of paged) await sql.query(`create index on fz (${col}, id)`);
+    await sql.query("create index on fz (ten, c, id)");
     await sql.query(`insert into fz (id, ${columns.map((c) => c.col).join(", ")}) select g, ${columns.map(() => "null").join(", ")} from generate_series(1, 2000) g`);
     await sql.query("analyze fz");
     const statements: { text: string; params: string[] }[] = [];
@@ -295,6 +299,15 @@ describe("the index by value", { skip }, () => {
       statements.push({ text: `select id from fz where ${c.col} ${op} $1::${c.type.split(" ")[0]} order by id`, params: [v] });
     }
     for (const v of ["a", "é", "A"]) statements.push({ text: "select id from fz where ten = 1 and t = $1 order by id", params: [v] });
+    for (const col of paged) {
+      const c = columns.find((x) => x.col === col)!;
+      const type = c.type.split(" ")[0];
+      for (const v of c.values) {
+        statements.push({ text: `select id from fz where ${col} > $1::${type} order by ${col}, id limit 3`, params: [v] });
+        statements.push({ text: `select id from fz where ${col} <= $1::${type} order by ${col} desc, id desc limit 3`, params: [v] });
+      }
+    }
+    for (const v of ["a", "b"]) statements.push({ text: "select id from fz where ten = 1 and c >= $1 order by c, id limit 2", params: [v] });
     // A row outside the query for its other column's sake, whose TOASTed value is not in the write that brings it in.
     for (const v of columns.find((c) => c.col === "h")!.values) statements.push({ text: "select id from fz where ten = 1 and h = $1 order by id", params: [v] });
     if (collation) for (const v of ["a", "A", "é"]) statements.push({ text: "select id from fz where ten = 1 and ci = $1 order by id", params: [v] });

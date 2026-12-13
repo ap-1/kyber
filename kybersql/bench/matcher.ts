@@ -1,5 +1,7 @@
 // Run on a dedicated, preloaded database. The quiet case times a sync barrier;
 // for one hit, time from the UPDATE's return to the changed query reflecting it.
+// KYBER_BENCH_SHAPES picks shapes (cursor,window,watermark,feed), KYBER_BENCH_COUNTS the live queries.
+// feed: cursor pages of 50 spread over 300,000 rows, its miss a write past every page, as an append is.
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { Postgres, type LiveQuery } from "../src/index.ts";
@@ -24,18 +26,24 @@ try {
   await sql.query("create index on matcher_items (d)");
   await sql.query("insert into matcher_items select g, date '2000-01-01' + g from generate_series(1, 5000) g");
   await sql.query("analyze matcher_items");
-  for (const [shape, query, hit, miss] of [
+  await sql.query("drop table if exists matcher_feed");
+  await sql.query("create table matcher_feed (id int primary key, n int not null default 0)");
+  await sql.query("insert into matcher_feed select g from generate_series(1, 300000) g");
+  await sql.query("analyze matcher_feed");
+  const shapes = (process.env.KYBER_BENCH_SHAPES ?? "cursor,window,watermark,feed").split(",");
+  for (const [shape, query, hit, miss] of ([
     ["cursor", "select id,n from matcher_items where id > $1 order by id limit 50", 5000, 1],
     ["window", "select id,n from matcher_items where d >= date '2000-01-01' + $1::int and d < date '2000-01-01' + $2::int", 5000, 1],
     ["watermark", "select id,n,$1::int as tag from matcher_items order by id limit $2", 2, 5000],
-  ] as const) {
+    ["feed", "select id,n from matcher_feed where id > $1 order by id limit 50", 25, 299999],
+  ] as const).filter(([shape]) => shapes.includes(shape))) {
     const lives: LiveQuery<{ id: number; n: number }>[] = [];
     for (const count of (process.env.KYBER_BENCH_COUNTS ?? "100,1000,10000,100000").split(",").map(Number)) {
       while (lives.length < count) {
         const base = lives.length;
         lives.push(...await Promise.all(Array.from({ length: Math.min(100, count - base) }, (_, j) => {
           const i = base + j;
-          return sql.watch<{ id: number; n: number }>(query, shape === "cursor" ? [4999 + i] : shape === "window" ? [5000 + i, 5001 + i] : [i, i ? 1 : 2]);
+          return sql.watch<{ id: number; n: number }>(query, shape === "cursor" ? [4999 + i] : shape === "window" ? [5000 + i, 5001 + i] : shape === "feed" ? [2 * i] : [i, i ? 1 : 2]);
         })));
       }
       await lives[0]!.sync();
@@ -43,8 +51,9 @@ try {
         const start = await state();
         const used = cpu(start.worker);
         const ms = [];
+        const table = shape === "feed" ? "matcher_feed" : "matcher_items";
         for (let i = 0; i < writes; i++) {
-          const [row] = await sql.query<{ xid: string; n: number }>("update matcher_items set n=n+1 where id=$1 returning pg_current_xact_id()::text xid,n", [id]);
+          const [row] = await sql.query<{ xid: string; n: number }>(`update ${table} set n=n+1 where id=$1 returning pg_current_xact_id()::text xid,n`, [id]);
           const t = performance.now();
           if (id === hit) await lives[0]!.awaitTxId(row!.xid);
           else await lives[0]!.sync();
@@ -59,6 +68,7 @@ try {
     while (lives.length) await Promise.all(lives.splice(-100).map(l => l.close()));
   }
   await sql.query("drop table matcher_items");
+  await sql.query("drop table matcher_feed");
 } finally {
   await sql.end();
 }

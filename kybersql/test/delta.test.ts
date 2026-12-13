@@ -1196,14 +1196,15 @@ describe("the delta path", { skip }, () => {
     // The first probe plans the probe, which a statement does once; the rule weighs probes once three more are measured.
     await same(live, text, [], () => sql.query(`update ${t} set n = n + 1 where id = 25`), delta, "the first change is probed");
     for (let i = 0; i < 3; i++) await same(live, text, [], () => sql.query(`update ${t} set n = n + 1 where id = 25`), delta, `one change costs less than a run, measured ${i + 1}`);
+    // The window is owner 25's first three rows: a write past them cannot reach it, so the storm is fifty rows arriving in it.
     const a = await server();
-    await sql.query(`update ${t} set n = n + 1 where owner = 25`);
+    await sql.query(`insert into ${t} (id, owner, title) select g, 25, 't' || g from generate_series(-50, -1) g`);
     await live.sync();
     const b = await server();
-    assert.deepEqual([b.reruns - a.reruns, b.deltas - a.deltas], [1, 0], "every row of its range costs more");
+    assert.deepEqual([b.reruns - a.reruns, b.deltas - a.deltas], [1, 0], "every row arriving in its window costs more");
     if (b.delta_revalidations === a.delta_revalidations) assert.equal(b.delta_breaks - a.delta_breaks, 1, "the breaker says so");
     assert.deepEqual(live.data, await sql.query(text));
-    await same(live, text, [], () => sql.query(`update ${t} set n = n + 1 where id = 25`), delta, "back to one change");
+    await same(live, text, [], () => sql.query(`update ${t} set n = n + 1 where id = -50`), delta, "back to one change");
     await live.close();
   });
 
@@ -1497,6 +1498,60 @@ describe("the delta path", { skip }, () => {
     assert.equal(reader.drain().length, 0);
     await same(live, text, [], () => sql.query("insert into delta_feed values (3000, 3000, 'new')"), delta, "at the top");
     assert.deepEqual(reader.drain().flatMap((b) => b.events.map((e) => e.kind)).sort(), ["added", "removed"]);
+    await live.close();
+  });
+
+  test("a cursor's page read through an ordered index is a window: writes past its last row are skipped, and every write in it is heard", async () => {
+    const skipped = { reruns: 0, deltas: 0 };
+    const heard = async (live: { sync(): Promise<unknown>; data: unknown }, text: string, params: unknown[], write: string, what: string) => {
+      await sql.query(write);
+      await live.sync();
+      assert.deepEqual(live.data, await sql.query(text, params as never), what);
+    };
+    await sql.query("create table cursor_page (id int primary key, body text) with (autovacuum_enabled = false)");
+    await sql.query("insert into cursor_page select g, 'b' from generate_series(1, 2000) g");
+    await sql.query("analyze cursor_page");
+    const up = "select id, body from cursor_page where id > $1 order by id limit 5";
+    const down = "select id, body from cursor_page where id < $1 order by id desc limit 5";
+    const page = await sql.watch<{ id: number }>(up, [100], { key: (r) => r.id });
+    const back = await sql.watch<{ id: number }>(down, [900], { key: (r) => r.id });
+    await same(page, up, [100], () => sql.query("update cursor_page set body = 'x' where id = 500"), skipped, "a row past the page changes");
+    await same(page, up, [100], () => sql.query("insert into cursor_page values (3000, 'new')"), skipped, "a row arrives at the end");
+    await same(back, down, [900], () => sql.query("update cursor_page set body = 'y' where id = 300"), skipped, "a row below a descending page changes");
+    await heard(page, up, [100], "update cursor_page set body = 'z' where id = 103", "a row in the page changes");
+    await heard(page, up, [100], "delete from cursor_page where id = 102", "a row leaves the page, and the next comes in");
+    await heard(page, up, [100], "update cursor_page set id = 4000 where id = 104", "a row in the page moves past it");
+    await heard(page, up, [100], "insert into cursor_page values (102, 'back')", "a row arrives inside the page");
+    await heard(back, down, [900], "delete from cursor_page where id = 897", "a row leaves the descending page");
+    await heard(back, down, [900], "update cursor_page set id = 897 where id = 600", "a row moves into the descending page");
+    assert.deepEqual((page.data as { id: number }[]).map((r) => r.id), [101, 102, 103, 105, 106]);
+    assert.deepEqual((back.data as { id: number }[]).map((r) => r.id), [899, 898, 897, 896, 895]);
+    await page.close();
+    await back.close();
+  });
+
+  test("a page under an equality on an index's first column is a window on the next, its last value's ties included", async () => {
+    const skipped = { reruns: 0, deltas: 0 };
+    await sql.query("create table tenant_page (id int primary key, tenant int not null, at int not null) with (autovacuum_enabled = false)");
+    await sql.query("create index on tenant_page (tenant, at, id)");
+    await sql.query("insert into tenant_page select g, g % 4, g / 4 from generate_series(1, 4000) g");
+    await sql.query("analyze tenant_page");
+    const text = "select id, at from tenant_page where tenant = $1 and at > $2 order by at, id limit 3";
+    const live = await sql.watch<{ id: number; at: number }>(text, [1, 100], { key: (r) => r.id });
+    const check = async (write: string, what: string, cost?: { reruns: number; deltas: number }) => {
+      if (cost) return same(live, text, [1, 100], () => sql.query(write), cost, what);
+      await sql.query(write);
+      await live.sync();
+      assert.deepEqual(live.data, await sql.query(text, [1, 100]), what);
+    };
+    const last = () => (live.data as { at: number }[]).at(-1)!.at;
+    await check("insert into tenant_page values (10001, 1, 900)", "a row of the tenant arrives past the page", skipped);
+    await check("insert into tenant_page values (10002, 2, 101)", "another tenant's row arrives where the page is", skipped);
+    await check(`insert into tenant_page values (0, 1, ${last()})`, "a row arrives tied with the last, sorting before it");
+    await check(`update tenant_page set at = ${last()} where id = 10001`, "a row moves from past the page to a tie with its last");
+    await check("update tenant_page set at = 102 where id = (select max(id) from tenant_page where tenant = 1 and at = 300)", "a row moves into the page");
+    await check(`update tenant_page set at = 950 where id = ${(live.data as { id: number }[])[0]!.id}`, "a row in the page moves past it");
+    await check(`update tenant_page set tenant = 3 where id = ${(live.data as { id: number }[])[0]!.id}`, "a row in the page moves to another tenant");
     await live.close();
   });
 

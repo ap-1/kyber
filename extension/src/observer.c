@@ -151,6 +151,8 @@ typedef struct CapHookState
 	bool		wm_has_last;
 	bool		wm_last_null;
 	Datum		wm_last;
+	bool		wm_keyed;		/* the scan has keys: the watermark narrows the ranges it recorded */
+	List	   *wm_ranges;		/* those ranges, in cap_run_cxt, this capture's */
 } CapHookState;
 
 typedef struct NodeHook
@@ -1252,7 +1254,13 @@ observe(PlanState *node)
 			if (ready && keys_changed(&h->sources[i]))
 			{
 				if (h->sources[i].nkeys > 0 || st == NULL || !st->wm_active)
+				{
+					int			had = list_length(h->rel->ranges);
+
 					record_range(h->rel, &h->sources[i], heap);
+					if (st != NULL && st->wm_keyed && !h->rel->coarse && list_length(h->rel->ranges) == had + 1)
+						st->wm_ranges = lappend(st->wm_ranges, llast(h->rel->ranges));
+				}
 			}
 		}
 		if (!TupIsNull(slot))
@@ -1284,6 +1292,58 @@ observe(PlanState *node)
 		MemoryContextSwitchTo(old);
 	}
 	return slot;
+}
+
+/*
+ * The index column where a Limit over this ordered scan stops: the first whose rows are not all
+ * equal, each column before it pinned by an equality key. -1 where every column is pinned, or a key
+ * is one the scan does not read in index order: an array, a row comparison or a test for NULL.
+ * *bounded says a key compares that column, which a btree scan's strict operators keep from NULL.
+ */
+static int
+watermark_column(IndexScanState *iss, bool *bounded)
+{
+	Relation	index = iss->iss_RelationDesc;
+	int			ncols = index->rd_index->indnkeyatts;
+	bool		pinned[INDEX_MAX_KEYS] = {0};
+	int			i;
+	int			k;
+
+	for (i = 0; i < iss->iss_NumScanKeys; i++)
+	{
+		ScanKey		sk = &iss->iss_ScanKeys[i];
+
+		if (sk->sk_flags & (SK_ROW_HEADER | SK_SEARCHARRAY | SK_ISNULL | SK_SEARCHNULL | SK_SEARCHNOTNULL))
+			return -1;
+		if (sk->sk_attno < 1 || sk->sk_attno > ncols)
+			return -1;
+		if (sk->sk_strategy == BTEqualStrategyNumber)
+			pinned[sk->sk_attno - 1] = true;
+	}
+	for (k = 0; k < ncols && pinned[k]; k++)
+		;
+	*bounded = false;
+	for (i = 0; i < iss->iss_NumScanKeys; i++)
+		if (iss->iss_ScanKeys[i].sk_attno == k + 1)
+			*bounded = true;
+	return k < ncols ? k : -1;
+}
+
+/* The watermark as a term: the column at most, in the scan's order, its last row's value. */
+static Term
+watermark_term(CapHookState *st)
+{
+	Term		wt;
+
+	memset(&wt, 0, sizeof(wt));
+	wt.att = st->wm_att;
+	wt.coltype = st->wm_coltype;
+	wt.fn = st->wm_opfn;
+	wt.coll = st->wm_coll;
+	wt.type = st->wm_coltype;
+	wt.kind = 'v';
+	wt.value = binary_hex(st->wm_send, st->wm_last);
+	return wt;
 }
 
 static void
@@ -1505,7 +1565,13 @@ instrument(PlanState *ps, void *context)
 		case T_LimitState:
 			if (cap_core_mode)
 				cap_hybrid_disqualified = true;
-			/* Attach ORDER BY ... LIMIT N watermark tracking onto a top-level Limit over a direct unfiltered ordered IndexScan */
+			/*
+			 * Attach ORDER BY ... LIMIT N watermark tracking onto a top-level Limit over a direct
+			 * ordered btree IndexScan. The Limit stops after N rows, so the scan read its keys' range
+			 * up to the last row's value in the first index column whose rows are not all equal, and
+			 * no further: a row past it sorts after the Nth. Without keys the watermark is the range
+			 * read; with them it narrows the range the scan recorded, a cursor's page to a window.
+			 */
 			if (!cap_core_mode && kyber_qual_capture &&
 				ps == eh->root &&
 				((Limit *) ps->plan)->limitOffset == NULL &&
@@ -1515,23 +1581,22 @@ instrument(PlanState *ps, void *context)
 				IndexScanState *iss = (IndexScanState *) outerPlanState(ps);
 				Relation	index = iss->iss_RelationDesc;
 				Relation	heap = iss->ss.ss_currentRelation;
+				bool		bounded = false;
+				int			k = index != NULL ? watermark_column(iss, &bounded) : -1;
 
-				/* Only apply leading-column watermark when the index scan has no WHERE scan keys */
-				if (index != NULL && heap != NULL &&
-					iss->iss_NumScanKeys == 0 && iss->iss_NumRuntimeKeys == 0 &&
+				if (heap != NULL && k >= 0 &&
 					index->rd_rel->relam == BTREE_AM_OID &&
-					index->rd_index->indnkeyatts >= 1 &&
-					index->rd_index->indkey.values[0] > 0)
+					index->rd_index->indkey.values[k] > 0)
 				{
-					AttrNumber	att = index->rd_index->indkey.values[0];
+					AttrNumber	att = index->rd_index->indkey.values[k];
 					Form_pg_attribute attr = TupleDescAttr(RelationGetDescr(heap), att - 1);
 					Oid			coltype = attr->atttypid;
-					Oid			opfamily = index->rd_opfamily[0];
-					Oid			opcintype = index->rd_opcintype[0];
+					Oid			opfamily = index->rd_opfamily[k];
+					Oid			opcintype = index->rd_opcintype[k];
 					ScanDirection dir = ((IndexScan *) iss->ss.ps.plan)->indexorderdir;
-					bool		desc_col = (index->rd_indoption[0] & INDOPTION_DESC) != 0;
+					bool		desc_col = (index->rd_indoption[k] & INDOPTION_DESC) != 0;
 					bool		eff_desc = ScanDirectionIsBackward(dir) ? !desc_col : desc_col;
-					bool		nulls_first = (index->rd_indoption[0] & INDOPTION_NULLS_FIRST) != 0;
+					bool		nulls_first = (index->rd_indoption[k] & INDOPTION_NULLS_FIRST) != 0;
 					bool		eff_nulls_first = ScanDirectionIsBackward(dir) ? !nulls_first : nulls_first;
 					StrategyNumber strat = eff_desc
 						? BTGreaterEqualStrategyNumber : BTLessEqualStrategyNumber;
@@ -1539,10 +1604,10 @@ instrument(PlanState *ps, void *context)
 					Oid			opfn = OidIsValid(opno) ? get_opcode(opno) : InvalidOid;
 					Oid			send;
 
-					/* Skip watermark if NULLs can sort ahead of the watermark on a nullable column */
+					/* Skip watermark if NULLs can sort ahead of the watermark on a nullable column the scan's keys let them through */
 					if (!attr->attisdropped &&
 						get_typtype(coltype) != TYPTYPE_PSEUDO &&
-						(!eff_nulls_first || kyber_att_never_null(RelationGetDescr(heap), att - 1)) &&
+						(!eff_nulls_first || kyber_att_never_null(RelationGetDescr(heap), att - 1) || bounded) &&
 						OidIsValid(opfn) && opfn < FirstNormalObjectId &&
 						func_strict(opfn) && func_volatile(opfn) == PROVOLATILE_IMMUTABLE &&
 						binary_io(coltype, &send))
@@ -1561,10 +1626,11 @@ instrument(PlanState *ps, void *context)
 
 								h->wm_limit = (LimitState *) ps;
 								st->wm_active = true;
+								st->wm_keyed = iss->iss_NumScanKeys > 0;
 								st->wm_att = att;
 								st->wm_coltype = coltype;
 								st->wm_opfn = opfn;
-								st->wm_coll = index->rd_indcollation[0];
+								st->wm_coll = index->rd_indcollation[k];
 								st->wm_send = send;
 								get_typlenbyval(coltype, &st->wm_typlen, &st->wm_typbyval);
 							}
@@ -3624,6 +3690,7 @@ kyber_capture_next_run(void)
 		st->wm_has_last = false;
 		st->wm_last_null = false;
 		st->wm_last = (Datum) 0;
+		st->wm_ranges = NIL;
 	}
 	/* In shared-plan family runs, cap_hybrid_ss stays alive across members; re-extract per-member params in kyber_capture_hybrid_filter. */
 	cap_hybrid_terms = NULL;
@@ -3682,23 +3749,33 @@ kyber_capture_end(StringInfo readset)
 		{
 			CapHookState *st = lfirst(lc);
 
+			bool		filled;
+
 			if (!st->wm_active || st->rel->coarse)
 				continue;
-			if (st->wm_limit_seen && !st->wm_no_count && st->wm_limit_opt == LIMIT_OPTION_COUNT &&
+			filled = st->wm_limit_seen && !st->wm_no_count && st->wm_limit_opt == LIMIT_OPTION_COUNT &&
 				st->wm_count > 0 && Max(st->wm_position, st->wm_rows_seen) >= st->wm_count &&
-				st->wm_has_last && !st->wm_last_null)
+				st->wm_has_last && !st->wm_last_null;
+			if (st->wm_keyed)
 			{
-				Term		wt;
-				Range	   *r;
+				ListCell   *rc;
 
-				memset(&wt, 0, sizeof(wt));
-				wt.att = st->wm_att;
-				wt.coltype = st->wm_coltype;
-				wt.fn = st->wm_opfn;
-				wt.coll = st->wm_coll;
-				wt.type = st->wm_coltype;
-				wt.kind = 'v';
-				wt.value = binary_hex(st->wm_send, st->wm_last);
+				/* A Limit the scan did not fill read the whole of its keys' range, which stands as recorded. */
+				if (!filled)
+					continue;
+				foreach(rc, st->wm_ranges)
+				{
+					Range	   *r = lfirst(rc);
+
+					r->terms = repalloc(r->terms, sizeof(Term) * (r->nterms + 1));
+					r->terms[r->nterms++] = watermark_term(st);
+				}
+				continue;
+			}
+			if (filled)
+			{
+				Term		wt = watermark_term(st);
+				Range	   *r;
 
 				r = palloc(sizeof(Range));
 				r->nterms = 1;
