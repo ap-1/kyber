@@ -193,6 +193,7 @@ const query = (r: Rng, p: string): string => {
   const where = () => (r.chance(0.85) ? ` where ${predicate(r, p, "a")}` : "");
   const limit = () => (r.chance(0.25) ? ` limit ${1 + r.int(20)}` : "");
   const shapes: (() => string)[] = [
+    () => `select a.id, a.g from ${p}_a a where a.id > ${r.int(20)} and a.id <= ${r.int(40)} and a.g >= ${r.int(5)} order by a.id${limit()}`,
     () => `select a.id, a.g, a.t from ${p}_a a${where()} order by 1, 2, 3${limit()}`,
     () => `select a.id, a.d, a.ts, a.n, a.j, a.tags, a.r, a.m, a.pos, a.u, a.flag, a.gen from ${p}_a a${where()} order by a.id${limit()}`,
     () => `select a.id, a.big from ${p}_a a${where()} order by 1${limit()}`,

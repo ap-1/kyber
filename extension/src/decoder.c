@@ -182,10 +182,10 @@ typedef struct SubEntry
 /*
  * The index by relation. Each read set has an entry per relation it read (a Watcher) on that
  * relation's list, which DDL and TRUNCATE reach whole. For the changes, a read set keyed by row
- * each of whose ranges has an equality on a column of a type below is also put in two indexes: by
- * the values of all those equalities together (by_value), and by each row key its scans returned (the
- * relation's Dictionary, dictionary.h, which holds each key once with the read sets that hold it). A
- * change then checks the read sets in its values' buckets and its key's, and those on the relation's
+ * whose ranges all have usable equalities or bounds is indexed by those equalities or intervals,
+ * and by each row key its scans returned (the relation's Dictionary, dictionary.h, which holds each
+ * key once with the read sets that hold it). A change then checks the read sets in its values'
+ * buckets, the intervals that hold its values, and its key's read sets, and those on the relation's
  * scan list (every other read set), rather than every read set on the relation. Each candidate is
  * still checked whole, so a hash that collides costs a check, never a miss; and leaving an equality
  * out of the hash only makes a bucket larger, so a range can be indexed on any of its equalities.
@@ -224,11 +224,13 @@ typedef struct Watcher
 	bool		scanned;
 	bool		indexed;
 	bool		full;			/* indexed by its ranges alone, as a read set by whole rows ('F'): a change's old row is looked up too */
+	bool		counted;		/* in its relation's nfull or nkeyed */
 	uint64		checked;		/* the change it was last checked against */
 	struct ByRel *br;
 	uint32		widx;			/* its number in its relation's index by key, or 0 */
 	DSub	   *sub;
 	DRel	   *rel;			/* NULL for a relation the sub only depends on */
+	struct Span *spans;
 	List	   *entries;		/* its entries in the indexes */
 	List	   *groups;			/* the value groups it counts in */
 } Watcher;
@@ -247,6 +249,7 @@ typedef struct ByRel
 	dlist_head	scan;			/* read sets each change is checked against one by one */
 	int			nindexed;		/* read sets in the indexes instead */
 	int			nfull;			/* of those, read sets by whole rows, which key nothing */
+	List	   *spans;			/* SpanGroup */
 	List	   *groups;			/* ValueGroup */
 	struct Dictionary *dict;
 	int			nkeyed;			/* indexed read sets, which all key their rows on: */
@@ -528,6 +531,7 @@ index_term(DSub *sub, DTerm *t, uint64 *hash)
 	return true;
 }
 
+#include "stabbing.h"
 #include "dictionary.h"
 
 /* What a dictionary holds is counted as it changes: it can pass the budget within one batch, before the worker's next walk. Its context has children only where a compaction failed, so this takes constant time. */
@@ -623,6 +627,7 @@ byrel_for(State *st, Oid relid)
 		br->nfull = 0;
 		br->groups = NIL;
 		br->dict = NULL;
+		br->spans = NIL;
 		br->nkeyed = 0;
 		br->nkeyatts = 0;
 		br->keysend_ready = false;
@@ -668,6 +673,7 @@ index_watcher(State *st, ByRel *br, Watcher *w)
 	int			nranges = list_length(rel->ranges);
 	bool		full = rel->mode == 'F';
 	ValueGroup *chosen;
+	Span	  **spans;
 	uint64	   *hashes;
 	ListCell   *lc;
 	int			i = 0;
@@ -677,6 +683,7 @@ index_watcher(State *st, ByRel *br, Watcher *w)
 		return false;
 	if (!full && br->nkeyed > 0 && !same_key_columns(br, rel))
 		return false;
+	spans = palloc0(sizeof(Span *) * Max(nranges, 1));
 	chosen = palloc0(sizeof(ValueGroup) * Max(nranges, 1));
 	hashes = palloc0(sizeof(uint64) * Max(nranges, 1));
 	foreach(lc, rel->ranges)
@@ -713,6 +720,13 @@ index_watcher(State *st, ByRel *br, Watcher *w)
 		}
 		if (g->natts == 0)
 		{
+			spans[i] = choose_span(range, w);
+			if (spans[i])
+			{
+				i++;
+				continue;
+			}
+			pfree(spans);
 			pfree(chosen);
 			pfree(hashes);
 			return false;
@@ -734,11 +748,17 @@ index_watcher(State *st, ByRel *br, Watcher *w)
 		memcpy(br->keytypes, rel->keytypes, sizeof(Oid) * rel->nkeyatts);
 		br->keysend_ready = false;
 	}
+	w->counted = true;
 	for (i = 0; i < nranges; i++)
 	{
 		ValueKey	vk;
 		ValueGroup *g = NULL;
 
+		if (spans[i])
+		{
+			link_span(st, w, spans[i]);
+			continue;
+		}
 		memset(&vk, 0, sizeof(vk));
 		vk.relid = br->relid;
 		vk.signature = chosen[i].signature;
@@ -769,6 +789,7 @@ index_watcher(State *st, ByRel *br, Watcher *w)
 	}
 	if (!full)
 		index_keys(st, w);
+	pfree(spans);
 	pfree(chosen);
 	pfree(hashes);
 	return true;
@@ -844,13 +865,16 @@ unindex_sub(State *st, DSub *sub)
 		if (w->scanned)
 			dlist_delete(&w->scan_node);
 		if (w->indexed)
-		{
 			w->br->nindexed--;
+		/* Whatever index_watcher counted and linked, even where it did not finish. */
+		if (w->counted)
+		{
 			if (w->full)
 				w->br->nfull--;
 			else
 				w->br->nkeyed--;
 		}
+		unlink_spans(st, w);
 		/* Whatever index_keys posted, even where it did not finish. */
 		unindex_keys(st, w);
 		foreach(ec, w->entries)
@@ -1511,16 +1535,20 @@ kyber_decoder_extend(LogicalDecodingContext *ctx, int64 id, const char *readset,
 		return;
 	sub = e->sub;
 	had = list_length(sub->rels);
+	/*
+	 * Every change reaches it until what it adds is watched: an error partway, which the probe catches
+	 * and carries on from, leaves a relation it read with no watcher, or one half in the indexes.
+	 */
+	if (!sub->indexed_all)
+	{
+		dlist_push_tail(&st->all, &sub->all_node);
+		sub->indexed_all = true;
+	}
 	old = MemoryContextSwitchTo(sub->cxt);
 	if (!good || parse_into(st, sub, p, end))
 		sub->all = true;
 	MemoryContextSwitchTo(old);
 	sub->has_text = false;
-	if (sub->all && !sub->indexed_all)
-	{
-		dlist_push_tail(&st->all, &sub->all_node);
-		sub->indexed_all = true;
-	}
 	if (sub->calls_bodies && !sub->indexed_bodies)
 	{
 		dlist_push_tail(&st->bodies, &sub->bodies_node);
@@ -1559,6 +1587,11 @@ kyber_decoder_extend(LogicalDecodingContext *ctx, int64 id, const char *readset,
 			}
 			add_watcher(st, sub, nrel->relid, nrel);
 		}
+	if (!sub->all)
+	{
+		dlist_delete(&sub->all_node);
+		sub->indexed_all = false;
+	}
 	if (snap.present)
 	{
 		ctx->accept_writes = true;
@@ -2762,6 +2795,18 @@ group_hash(ValueGroup *g, TupleDesc desc, Datum *values, bool *nulls, uint64 *ha
 	return true;
 }
 
+static void
+stab(State *st, Branch *b, EndPoint point, ChangeView *v)
+{
+	if (!b || end_cmp(b->top->hi, point) < 0)
+		return;
+	if (end_cmp(b->top->lo, point) <= 0)
+		check(st, b->top->watcher, v);
+	stab(st, b->child[0], point, v);
+	if (end_cmp(b->cut, point) <= 0)
+		stab(st, b->child[1], point, v);
+}
+
 /* Checks the read sets the index by value holds for a change's new row, or its old one: false when a group cannot place the row. */
 static bool
 check_by_value(State *st, ByRel *br, ChangeView *v, bool old_row)
@@ -2771,6 +2816,39 @@ check_by_value(State *st, ByRel *br, ChangeView *v, bool old_row)
 	ListCell   *lc;
 
 	view_row(v, old_row, &values, &nulls);
+	foreach(lc, br->spans)
+	{
+		SpanGroup  *g = lfirst(lc);
+		int			i = g->att - 1;
+		Form_pg_attribute a;
+		unsigned char fixed[16];
+		EndPoint	point = {0};
+
+		if (i < 0 || i >= v->desc->natts)
+			return false;
+		a = TupleDescAttr(v->desc, i);
+		if (a->attisdropped || a->atttypid != g->type)
+			return false;
+		if (nulls[i])
+			continue;
+		if (a->attlen == -1)
+		{
+			struct varlena *val = (struct varlena *) DatumGetPointer(values[i]);
+
+			if (VARATT_IS_EXTERNAL_ONDISK(val))
+				return false;
+			val = pg_detoast_datum_packed(val);
+			point.bytes = (unsigned char *) VARDATA_ANY(val);
+			point.len = VARSIZE_ANY_EXHDR(val);
+		}
+		else
+		{
+			point.len = binary_form(g->type, values[i], fixed);
+			point.bytes = fixed;
+			bias_sign(g->type, fixed);
+		}
+		stab(st, g->root, point, v);
+	}
 	foreach(lc, br->groups)
 	{
 		ValueKey	vk;
@@ -2855,8 +2933,10 @@ match_change(State *st, Relation relation, HeapTuple newt, HeapTuple oldt, bool 
 			Watcher    *w = dlist_container(Watcher, node, iter.cur);
 
 			term_presumed = false;
-			if (w->indexed && w->sub->hit_xid != st->full && reaches(st, w->rel, &view) && !term_presumed)
-				elog(PANIC, "kyber: the index by value left out read set " INT64_FORMAT, w->sub->id);
+			if (w->indexed && w->checked != st->stamp &&
+				(w->sub->hit_xid != st->full || (w->sub->delta && w->sub->hit_delta)) &&
+				reaches(st, w->rel, &view) && !term_presumed)
+				elog(PANIC, "kyber: the matcher indexes left out read set " INT64_FORMAT, w->sub->id);
 		}
 #endif
 	}

@@ -78,6 +78,7 @@ await db.query("analyze");
 const lim = () => (maybe(0.3) ? ` limit ${pick([1, 2, 3, 7])}` : "");
 const o = () => rnd(6);
 const statements: (() => { text: string; as?: any; onPath?: boolean })[] = [
+  () => ({ text: `select i.id, i.title, o.name from items i join orgs o on o.id = i.org where i.owner >= ${o()} and i.owner < ${o()} order by i.id${lim()}` }),
   () => ({ text: `select i.id, i.title, i.n, o.name from items i join orgs o on o.id = i.org where i.owner = ${o()} order by i.id${lim()}` }),
   () => ({ text: `select i.id, i.n, o.name, o.n as on from items i left join orgs o on o.id = i.org where i.owner = ${o()} order by i.id desc${lim()}` }),
   () => ({ text: `select i.id, t.tag, t.weight, i.title from items i join tags t on t.item = i.id where i.owner = ${o()} order by i.id, t.tag${lim()}` }),

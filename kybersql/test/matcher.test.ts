@@ -35,6 +35,7 @@ describe("the index by value", { skip }, () => {
 
   const queries = 200;
   const shapes = [
+    { name: "two bounds under DESC NULLS FIRST", text: "select id from m_span where k >= $1 and k < $2 order by id", param: (i: number) => [String(i), String(i + 1)], write: "update m_span set n = n + 1 where id = 0", hit: "update m_span set n = n + 1 where id = 7", setup: ["create table m_span (id int primary key, k int, n int not null default 0)", "insert into m_span select g, g from generate_series(0, 5000) g", "create index on m_span (k desc nulls first)", "analyze m_span"] },
     { name: "text", text: "select id from m_text where k = $1 order by id", param: (i: number) => [`u${i}`], write: "update m_text set n = n + 1 where id = 0", hit: "update m_text set n = n + 1 where id = 7", setup: ["create table m_text (id int primary key, k text not null, n int not null default 0)", `insert into m_text select g, 'u' || g, 0 from generate_series(1, 5000) g`, "insert into m_text values (0, 'nobody', 0)", "create index on m_text (k)", "analyze m_text"] },
     { name: "varchar", text: "select id from m_var where k = $1 order by id", param: (i: number) => [`u${i}`], write: "update m_var set n = n + 1 where id = 0", hit: "update m_var set n = n + 1 where id = 7", setup: ["create table m_var (id int primary key, k varchar(20) not null, n int not null default 0)", `insert into m_var select g, 'u' || g, 0 from generate_series(1, 5000) g`, "insert into m_var values (0, 'nobody', 0)", "create index on m_var (k)", "analyze m_var"] },
     { name: "a compound index in one tenant", text: "select id from m_ten where tenant = 1 and k = $1 order by id", param: (i: number) => [String(i)], write: "update m_ten set n = n + 1 where id = 0", hit: "update m_ten set n = n + 1 where id = 7", setup: ["create table m_ten (id int primary key, tenant int not null, k int not null, n int not null default 0)", `insert into m_ten select g, 1, g, 0 from generate_series(1, 5000) g`, "insert into m_ten values (0, 1, -1, 0)", "create index on m_ten (tenant, k)", "analyze m_ten"] },
@@ -189,6 +190,31 @@ describe("the index by value", { skip }, () => {
     await sql.query("drop role m_reader");
   });
 
+
+  test("overlapping and empty windows survive removal of shared cuts and moves out of range", async () => {
+    await sql.query("create table m_cut (id int primary key, k int, n int)");
+    await sql.query("insert into m_cut select i, null, 1 from generate_series(1,1000) i");
+    await sql.query("analyze m_cut");
+    const text = "select id from m_cut where n > 0 and k > $1 and k <= $2 order by id";
+    for (const identity of ["default", "full"]) {
+      await sql.query(`alter table m_cut replica identity ${identity}`);
+      const windows = await Promise.all(Array.from({ length: 97 }, async (_, i) => {
+        const lo = i % 13 - 6;
+        const hi = lo + i % 5 - 1;
+        return { lo, hi, live: await sql.watch<{ id: number }>(text, [lo, hi]) };
+      }));
+      for (const k of [-6, -1, 0, 2, 5, 9, null]) {
+        await sql.query("update m_cut set k = $1 where id = 1", [k]);
+        for (const { lo, hi, live } of windows) {
+          await live.sync();
+          assert.deepEqual(live.data.map(r => r.id), k !== null && k > lo && k <= hi ? [1] : []);
+        }
+        for (let i = 0; i < 11; i++) await windows.splice((i * 37) % windows.length, 1)[0]!.live.close();
+      }
+      await Promise.all(windows.map(w => w.live.close()));
+    }
+  });
+
   test("a query that reads a table whole is reported, and one a plan change costs its precision is too", async () => {
     await sql.query("create table m_plan (id int primary key, k int not null)");
     await sql.query("insert into m_plan select g, g from generate_series(1, 5000) g");
@@ -249,6 +275,10 @@ describe("the index by value", { skip }, () => {
       { col: "iv", type: "interval", values: ["1 day", "24 hours", "1 month", "30 days"] },
       { col: "f8", type: "float8", values: ["0", "-0", "1", "NaN"] },
       { col: "dm", type: "m_dom", values: ["a", "A"] },
+      { col: "s", type: "int2", values: ["-32768", "-1", "0", "32767"] },
+      { col: "b", type: "int8", values: ["-9223372036854775808", "0", "9223372036854775807"] },
+      { col: "o", type: "oid", values: ["0", "4294967295"] },
+      ...["date", "timestamp", "timestamptz"].map((type, i) => ({ col: "d" + i, type, values: ["-infinity", "1930-01-01", "infinity"] })),
       { col: "ten", type: "int", values: ["1", "2"] },
     ];
     await sql.query(`create table fz (id int primary key, ${columns.map((c) => `${c.col} ${c.type}`).join(", ")})`);
@@ -260,6 +290,10 @@ describe("the index by value", { skip }, () => {
     await sql.query("analyze fz");
     const statements: { text: string; params: string[] }[] = [];
     for (const c of columns) for (const v of c.values) statements.push({ text: `select id from fz where ${c.col} = $1::${c.type.split(" ")[0]} order by id`, params: [v] });
+    for (const c of columns) for (const [i, v] of c.values.entries()) {
+      const op = ["<", "<=", ">", ">="][i % 4];
+      statements.push({ text: `select id from fz where ${c.col} ${op} $1::${c.type.split(" ")[0]} order by id`, params: [v] });
+    }
     for (const v of ["a", "é", "A"]) statements.push({ text: "select id from fz where ten = 1 and t = $1 order by id", params: [v] });
     // A row outside the query for its other column's sake, whose TOASTed value is not in the write that brings it in.
     for (const v of columns.find((c) => c.col === "h")!.values) statements.push({ text: "select id from fz where ten = 1 and h = $1 order by id", params: [v] });

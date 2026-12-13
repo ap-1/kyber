@@ -34,6 +34,7 @@ await admin.query(`insert into delta_soak select g, g % ${owners}, case when g %
 await admin.query("analyze delta_soak");
 
 const shapes: { text: string; param: (o: number) => number; key?: (r: { id: number }) => number }[] = [
+  { text: "select id, owner, n from delta_soak where id >= $1 and id < $1::int + 10 order by id", param: (o) => o * 10 + 1, key: (r) => r.id },
   { text: "select id, owner, title, n from delta_soak where id = $1", param: (o) => o * 10 + 1 },
   { text: "select id, title, n from delta_soak where owner = $1 order by id", param: (o) => o, key: (r) => r.id },
   { text: "select id, rank, n from delta_soak where owner = $1 and rank is not null order by rank desc nulls last, id", param: (o) => o, key: (r) => r.id },
