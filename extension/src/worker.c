@@ -336,6 +336,8 @@ typedef struct KyberDb
 	int32		nplans;			/* the plans it keeps */
 	uint64		deltas;			/* changes of results made by applying commits, without a rerun */
 	uint64		probes;			/* runs of a statement's plan restricted to one changed row's key */
+	uint64		maintained;		/* group rows worked out from the aggregates kept for the group, with no read of its rows */
+	uint64		folds;			/* group rows worked out by reading the group's rows into the aggregates kept for it */
 	double		probe_ms;		/* what the turns of those took, in milliseconds */
 	double		probe_wait_ms;	/* and how long their charges put their queries off for (kyber.rerun_max_share) */
 	double		run_ms;			/* what the runs counted in `reruns` took, in milliseconds */
@@ -647,6 +649,8 @@ claim_slot(KyberDb *db, Oid dboid)
 	db->nplans = 0;
 	db->deltas = 0;
 	db->probes = 0;
+	db->maintained = 0;
+	db->folds = 0;
 	db->probe_ms = 0;
 	db->probe_wait_ms = 0;
 	db->run_ms = 0;
@@ -1884,12 +1888,12 @@ kyber_server(PG_FUNCTION_ARGS)
 	worker_pid = copy.pid;
 	recycles = db ? copy.recycles : 0;
 	recycled_at = db ? copy.recycled_at : 0;
-	appendStringInfo(&s, "{\"preloaded\":%s,\"enabled\":%s,\"standby\":%s,\"worker\":%d,\"epoch\":" UINT64_FORMAT ",\"queries\":%d,\"subscriptions\":%d,\"reruns\":" UINT64_FORMAT ",\"families\":" UINT64_FORMAT ",\"family_queries\":" UINT64_FORMAT ",\"plans\":%d,\"deltas\":" UINT64_FORMAT ",\"delta_queries\":%d,\"delta_breaks\":" UINT64_FORMAT ",\"delta_rests\":" UINT64_FORMAT ",\"delta_returns\":" UINT64_FORMAT ",\"delta_checks\":" UINT64_FORMAT ",\"delta_mismatches\":" UINT64_FORMAT ",\"delta_revalidations\":" UINT64_FORMAT ",\"probes\":" UINT64_FORMAT ",\"probe_ms\":%.3f,\"probe_wait_ms\":%.3f,\"run_ms\":%.3f,\"run_wait_ms\":%.3f,\"probation_passes\":" UINT64_FORMAT ",\"probation_failures\":" UINT64_FORMAT ",\"off_path\":%d,\"scrubs\":" UINT64_FORMAT ",\"batches\":" UINT64_FORMAT ",\"pass_gap_ms\":%d,\"checks\":" UINT64_FORMAT ",\"coarse\":%d,\"memory\":" UINT64_FORMAT ",\"max_memory\":" UINT64_FORMAT ",\"decoding\":" UINT64_FORMAT ",\"processed\":\"%X/%X\",\"undelivered_bytes\":" UINT64_FORMAT ",\"request_bytes\":" UINT64_FORMAT ",\"evictions\":" UINT64_FORMAT ",\"conflicts\":" UINT64_FORMAT,
+	appendStringInfo(&s, "{\"preloaded\":%s,\"enabled\":%s,\"standby\":%s,\"worker\":%d,\"epoch\":" UINT64_FORMAT ",\"queries\":%d,\"subscriptions\":%d,\"reruns\":" UINT64_FORMAT ",\"families\":" UINT64_FORMAT ",\"family_queries\":" UINT64_FORMAT ",\"plans\":%d,\"deltas\":" UINT64_FORMAT ",\"delta_queries\":%d,\"delta_breaks\":" UINT64_FORMAT ",\"delta_rests\":" UINT64_FORMAT ",\"delta_returns\":" UINT64_FORMAT ",\"delta_checks\":" UINT64_FORMAT ",\"delta_mismatches\":" UINT64_FORMAT ",\"delta_revalidations\":" UINT64_FORMAT ",\"probes\":" UINT64_FORMAT ",\"maintained\":" UINT64_FORMAT ",\"folds\":" UINT64_FORMAT ",\"probe_ms\":%.3f,\"probe_wait_ms\":%.3f,\"run_ms\":%.3f,\"run_wait_ms\":%.3f,\"probation_passes\":" UINT64_FORMAT ",\"probation_failures\":" UINT64_FORMAT ",\"off_path\":%d,\"scrubs\":" UINT64_FORMAT ",\"batches\":" UINT64_FORMAT ",\"pass_gap_ms\":%d,\"checks\":" UINT64_FORMAT ",\"coarse\":%d,\"memory\":" UINT64_FORMAT ",\"max_memory\":" UINT64_FORMAT ",\"decoding\":" UINT64_FORMAT ",\"processed\":\"%X/%X\",\"undelivered_bytes\":" UINT64_FORMAT ",\"request_bytes\":" UINT64_FORMAT ",\"evictions\":" UINT64_FORMAT ",\"conflicts\":" UINT64_FORMAT,
 					 kyber_preloaded ? "true" : "false",
 					 kyber_worker_enabled ? "true" : "false", RecoveryInProgress() ? "true" : "false",
 					 (int) copy.pid, copy.epoch, copy.nqueries, copy.nsubs, copy.reruns, copy.families, copy.family_queries, copy.nplans,
 					 copy.deltas, copy.ndelta, copy.delta_breaks, copy.delta_rests, copy.delta_returns, copy.delta_checks, copy.delta_mismatches, copy.delta_revalidations,
-					 copy.probes, copy.probe_ms, copy.probe_wait_ms, copy.run_ms, copy.run_wait_ms, copy.probation_passes, copy.probation_failures, (int) copy.noff_path, copy.scrubs, copy.batches, (int) copy.pass_gap_ms,
+					 copy.probes, copy.maintained, copy.folds, copy.probe_ms, copy.probe_wait_ms, copy.run_ms, copy.run_wait_ms, copy.probation_passes, copy.probation_failures, (int) copy.noff_path, copy.scrubs, copy.batches, (int) copy.pass_gap_ms,
 					 copy.checks, copy.ncoarse,
 					 copy.memory, copy.max_memory, copy.decoding,
 					 LSN_FORMAT_ARGS(copy.processed), bytes, request_bytes, evictions, copy.conflicts);
@@ -2096,6 +2100,8 @@ typedef struct DeltaQuery
 	RowHash		others[8];		/* what its read set holds beside its driving table, as read at once by a run or a probe */
 	int			nothers;
 	uint64		drop_gen;		/* bumped when kyber_decoder_drop_key removes a driving key, so secondary-probe captures re-extend if a key returns */
+	KyberGroups *groups;		/* an aggregate statement's: the aggregates kept for its groups (maintain.c); NULL until a change needs them */
+	bool		keep_groups;	/* the run under way is a probation's, at the snapshot those were moved to: they outlast it if it agrees */
 } DeltaQuery;
 
 /*
@@ -2590,6 +2596,8 @@ static uint64 conflicts = 0;
 static bool in_recovery = false;
 static uint64 deltas = 0;
 static uint64 probes = 0;
+static uint64 maintained = 0;
+static uint64 folds = 0;
 static double probe_ms = 0;
 static double probe_wait_ms = 0;
 static double run_ms = 0;
@@ -3293,6 +3301,7 @@ delta_leave(LiveQuery *q)
 		dlist_delete(&d->rounds_node);
 	if (d->suspect)
 		suspects = list_delete_ptr(suspects, q);
+	kyber_groups_free(d->groups);
 	pfree(d);
 	q->delta = NULL;
 	on_path--;
@@ -8241,6 +8250,8 @@ delta_finish(LiveQuery *q, Snapshot snap)
 			d->sec_changes[s] = swait;
 		}
 	}
+	/* The changes its groups' aggregates were moved by are the ones just let go of. */
+	kyber_groups_commit(d->groups);
 	MemoryContextSwitchTo(q->cxt);
 	foreach(lc, q->txids)
 		if (XidInMVCCSnapshot((TransactionId) lfirst_int(lc), snap))
@@ -8710,6 +8721,9 @@ delta_register(LiveQuery *q, LiveResult *result)
 		dlist_init(&q->delta->ring_rels);
 		on_path++;
 	}
+	/* The aggregates kept for its groups were moved to some batch's snapshot, and the result is this run's now. */
+	if (!q->delta->keep_groups)
+		kyber_groups_reset(q->delta->groups);
 	/* What this run's registration reported (report_recent): commits it does not show, decoded before its read set was there, so the worker holds no change of them and only a run answers them. on_hit says so of a query on the path, and a query's first run registers before it has a place here: left unsaid, its next turn applied a later commit's change alone and named these as applied with it. */
 	if (q->txids != NIL)
 		q->delta->rerun = true;
@@ -9199,6 +9213,7 @@ probation_turn(LiveQuery *q, MemoryContext run, Snapshot *snap, bool *wrote)
 	uint64		kept = kept_results;
 	uint64		seen = o->seen;
 	LiveResult *result;
+	Snapshot	before;
 	char	   *report;
 	bool		same;
 	int			j;
@@ -9221,10 +9236,26 @@ probation_turn(LiveQuery *q, MemoryContext run, Snapshot *snap, bool *wrote)
 			mrow[j] = from[j] < 0 && o->merge.add[-1 - from[j]].row ? pstrdup(o->merge.add[-1 - from[j]].row) : NULL;
 		}
 	}
+	/* The run reads at the snapshot the outcome was worked out at: where the two agree, the aggregates kept for its groups are that snapshot's, and the next change moves them on. */
+	q->delta->keep_groups = true;
+	before = *snap;
 	result = run_alone(q, run, snap, wrote);
+	if (q->delta != NULL)
+		q->delta->keep_groups = false;
 	if (q->dead || kept_results == kept || (result != NULL ? run_invalidated(seen, result->depends, result->depends_complete) : invalidations != seen) || k->delta != p || q->result == NULL)
+	{
+		if (q->delta != NULL)
+			kyber_groups_reset(q->delta->groups);
 		return;
+	}
 	same = q->result->nrows == nrows && memcmp(q->result->hashes, keyed, sizeof(KyberRowHash) * nrows) == 0 && memcmp(q->result->digests, hashes, sizeof(uint64) * nrows) == 0;
+	if (q->delta != NULL)
+	{
+		if (same && *snap == before)
+			kyber_groups_commit(q->delta->groups);
+		else
+			kyber_groups_reset(q->delta->groups);
+	}
 	if (same)
 	{
 		probation_passes++;
@@ -9859,6 +9890,30 @@ typedef struct ProbeTurn
 /* Set where a probe gives way to an invalidation, so that the runs it sends its queries to are counted as what an invalidation cost. */
 static bool probe_met_invalidation = false;
 
+/* The receiver of a fold's rows: each row of a group, into the aggregates kept for it (maintain.c). */
+typedef struct FoldDest
+{
+	DestReceiver pub;
+	KyberMaintEval *ev;
+} FoldDest;
+
+static bool
+fold_receive(TupleTableSlot *slot, DestReceiver *self)
+{
+	kyber_maintain_fold_row(((FoldDest *) self)->ev, slot);
+	return true;
+}
+
+static void
+fold_startup(DestReceiver *self, int operation, TupleDesc desc)
+{
+}
+
+static void
+fold_noop(DestReceiver *self)
+{
+}
+
 static bool
 probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 {
@@ -9913,6 +9968,10 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 		List	   *rels = NIL;
 		ProbeTurn  *turns = palloc0(sizeof(ProbeTurn) * list_length(members));
 		int			nturns = 0;
+		KyberMaintEval *kept = NULL;
+		PlannedStmt *input = NULL;
+		TupleDesc	probed_desc = NULL;
+		FoldDest	fold;
 		instr_time	probes_started;
 		instr_time	prepare_started;
 		double		members_elapsed = 0;
@@ -10066,6 +10125,20 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 		dest.fault = true;
 #endif
 		ev = kyber_delta_eval_begin(k->delta, q->nptypes, q->ptypes);
+		/* An aggregate statement whose groups' aggregates are kept: a key's row comes from them, and the probe's executor stays unrun (maintain.c). Its expressions read nothing but the row, so nothing of it is a capture's. */
+		if (!capture && kyber_delta_maintain(k->delta) != NULL)
+		{
+			input = kyber_maintain_stmt(k->delta, k->plan, q->nptypes);
+			probed_desc = ExecCleanTypeFromTL(stmt->planTree->targetlist);
+			kept = kyber_maintain_begin(kyber_delta_maintain(k->delta), k->delta, kyber_delta_desc(k->delta), probed_desc, params);
+			memset(&fold, 0, sizeof(fold));
+			fold.pub.receiveSlot = fold_receive;
+			fold.pub.rStartup = fold_startup;
+			fold.pub.rShutdown = fold_noop;
+			fold.pub.rDestroy = fold_noop;
+			fold.pub.mydest = DestTuplestore;
+			fold.ev = kept;
+		}
 		qd = CreateQueryDesc(stmt, q->query, GetActiveSnapshot(), InvalidSnapshot, &dest.pub, params, NULL, 0);
 		ExecutorStart(qd, EXEC_FLAG_REWIND);
 		/* An executor a function starts reads what no plan names: counted under every probe. */
@@ -10374,28 +10447,73 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 					nprobed = sdest.nkeys;
 				}
 			}
+			if (kept != NULL && nprobed > 0)
+			{
+				if (m->delta->groups == NULL)
+					m->delta->groups = kyber_groups_make(m->cxt);
+				/* What an earlier turn did to them and no outcome took is not known to be so. */
+				kyber_groups_attempt(kyber_delta_maintain(k->delta), m->delta->groups);
+			}
 			for (i = 0; i < nprobed && answered; i++)
 			{
 				for (j = 0; j < nkeys; j++)
 					params->params[m->nptypes + j].value = keys[i].values[j];
-				if (ran)
+				if (kept != NULL)
 				{
-					if (capture)
-						kyber_capture_next_run();
-					MemoryContextSwitchTo(qd->estate->es_query_cxt);
-					(void) force_rescan(qd->planstate, &no_param);
-					MemoryContextSwitchTo(cxt);
-					ExecutorRewind(qd);
-				}
-				ran = true;
-				ExecutorRun(qd, ForwardScanDirection, m->max_rows > 0 ? (uint64) m->max_rows + 1 : 0
+					TupleTableSlot *row;
+
+					/* The group's aggregates moved by the changes, or made again from its rows where they are not held or a change could not move them. */
+					if (kyber_maintain_apply(kept, m->delta->groups, keys[i].key, visible, kyber_delta_old_keyed(k->delta)))
+						maintained++;
+					else
+					{
+						QueryDesc  *fqd;
+						int			saved_starts;
+						bool		was_capturing = kyber_capture_pause(&saved_starts);
+
+						kyber_maintain_fold_begin(kept, m->delta->groups, keys[i].key);
+						fqd = CreateQueryDesc(input, q->query, GetActiveSnapshot(), InvalidSnapshot, &fold.pub, params, NULL, 0);
+						ExecutorStart(fqd, 0);
+						ExecutorRun(fqd, ForwardScanDirection, 0
 #if PG_VERSION_NUM < 180000
-							,false
+									,false
 #endif
-					);
-				MemoryContextSwitchTo(cxt);
+							);
+						ExecutorFinish(fqd);
+						ExecutorEnd(fqd);
+						FreeQueryDesc(fqd);
+						kyber_capture_resume(was_capturing, saved_starts);
+						MemoryContextSwitchTo(cxt);
+						folds++;
+					}
+					row = kyber_maintain_row(kept, m->delta->groups, keys[i].key, keys[i].values);
+					dest.pub.rStartup(&dest.pub, CMD_SELECT, probed_desc);
+					if (row != NULL)
+						(void) dest.pub.receiveSlot(row, &dest.pub);
+					dest.pub.rShutdown(&dest.pub);
+					MemoryContextSwitchTo(cxt);
+				}
+				else
+				{
+					if (ran)
+					{
+						if (capture)
+							kyber_capture_next_run();
+						MemoryContextSwitchTo(qd->estate->es_query_cxt);
+						(void) force_rescan(qd->planstate, &no_param);
+						MemoryContextSwitchTo(cxt);
+						ExecutorRewind(qd);
+					}
+					ran = true;
+					ExecutorRun(qd, ForwardScanDirection, m->max_rows > 0 ? (uint64) m->max_rows + 1 : 0
+#if PG_VERSION_NUM < 180000
+								,false
+#endif
+						);
+					MemoryContextSwitchTo(cxt);
+					probes++;
+				}
 				check_rerun_limit();
-				probes++;
 				if (probe_invalidated(batch_invalidations, stmt, q->ptypes, q->nptypes, kyber_capture_starts() > 0, &rels))
 				{
 					probe_met_invalidation = true;
@@ -10528,6 +10646,8 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 			nturns++;
 		}
 		kyber_capture_count_starts(false);
+		if (kept != NULL)
+			kyber_maintain_end(kept);
 		ExecutorFinish(qd);
 		ExecutorEnd(qd);
 		FreeQueryDesc(qd);
@@ -11507,6 +11627,8 @@ publish_progress(XLogRecPtr decoded)
 	my_db->nplans = nkept;
 	my_db->deltas = deltas;
 	my_db->probes = probes;
+	my_db->maintained = maintained;
+	my_db->folds = folds;
 	my_db->probe_ms = probe_ms;
 	my_db->probe_wait_ms = probe_wait_ms;
 	my_db->run_ms = run_ms;

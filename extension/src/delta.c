@@ -144,6 +144,12 @@ struct DeltaPlan
 	bool		grouped;
 	Oid			keyeq[INDEX_MAX_KEYS];	/* each key column's grouping equality */
 	bool		old_keyed;		/* every update and delete of the driving table logs the old row's key columns, by its replica identity */
+	KyberMaintain *maintain;	/* what keeping its groups' aggregates takes (maintain.c); NULL for a statement whose groups are probed */
+	/* The statement a fold reads a group's rows with, planned as the probe is */
+	MemoryContext input_cxt;
+	PlannedStmt *input_stmt;
+	int			input_generation;
+	int			input_params;
 };
 
 /* A plan's probe made ready for a batch: what the merge compares by, and how a change's key is made. */
@@ -1034,7 +1040,7 @@ probe_shape(Query *q, bool sub)
 		q->windowClause != NIL || q->distinctClause != NIL || q->setOperations != NULL || q->rowMarks != NIL ||
 		q->limitOffset != NULL || q->limitOption == LIMIT_OPTION_WITH_TIES || q->jointree == NULL)
 		return false;
-	if (grouped && (sub || !kyber_delta_groups || q->cteList != NIL))
+	if (grouped && (sub || kyber_delta_aggregates == KYBER_AGGREGATES_OFF || q->cteList != NIL))
 		return false;
 	if (sub ? q->limitCount != NULL : q->sortClause == NIL && !(one_group && q->limitCount == NULL))
 		return false;
@@ -1073,8 +1079,8 @@ group_var(Query *q, Node *expr)
 /*
  * Whether two values of this type that its equality calls equal are the same bytes, so that a key's bytes say which group: what a B-tree may deduplicate by (its operator class's equalimage function). numeric is not, where 1.0 equals 1.00; nor a float, for its zeros, or text under a collation that is not deterministic.
  */
-static bool
-equal_is_identical(Oid type, Oid collation)
+bool
+kyber_equal_is_identical(Oid type, Oid collation)
 {
 	Oid			base = getBaseType(type);
 	Oid			opclass;
@@ -1160,7 +1166,7 @@ classify_group(DeltaPlan *p, Query *q, int rtindex)
 		int			col = 0;
 
 		p->keytypes[i] = a->atttypid;
-		if (!equal_is_identical(a->atttypid, a->attcollation))
+		if (!kyber_equal_is_identical(a->atttypid, a->attcollation))
 		{
 			ok = false;
 			break;
@@ -1193,8 +1199,12 @@ classify_group(DeltaPlan *p, Query *q, int rtindex)
 		p->rtindex = rtindex;
 		p->keyindex = InvalidOid;
 		p->desc = CreateTupleDescCopyConstr(RelationGetDescr(rel));
+		p->maintain = kyber_maintain_analyze(q, rtindex, p->nkeys, p->keyatts, p->extra_targets, p->desc);
+		/* One group's probe is the statement, and a run does as well: such a statement is on the path for its states alone. */
+		if (p->nkeys == 0 && p->maintain == NULL)
+			ok = false;
 	}
-	else if (list_length(p->extra_targets) > saved_extra)
+	if (!ok && list_length(p->extra_targets) > saved_extra)
 		p->extra_targets = list_truncate(p->extra_targets, saved_extra);
 	table_close(rel, AccessShareLock);
 	return ok;
@@ -1767,7 +1777,7 @@ kyber_delta_same(DeltaPlan *a, DeltaPlan *b)
 {
 	int			s;
 
-	if (!(a->relid == b->relid && a->keyindex == b->keyindex && a->grouped == b->grouped && a->old_keyed == b->old_keyed && a->outer == b->outer && a->outer_cte == b->outer_cte && a->rtindex == b->rtindex &&
+	if (!(a->relid == b->relid && a->keyindex == b->keyindex && a->grouped == b->grouped && a->old_keyed == b->old_keyed && (a->maintain == NULL) == (b->maintain == NULL) && a->outer == b->outer && a->outer_cte == b->outer_cte && a->rtindex == b->rtindex &&
 		  a->nkeys == b->nkeys && a->ndriving == b->ndriving && a->visible_ncols == b->visible_ncols && a->ncols == b->ncols && a->nsec == b->nsec &&
 		  memcmp(a->driving, b->driving, sizeof(Oid) * a->ndriving) == 0 &&
 		  memcmp(a->keyatts, b->keyatts, sizeof(AttrNumber) * a->nkeys) == 0 && memcmp(a->keytypes, b->keytypes, sizeof(Oid) * a->nkeys) == 0 &&
@@ -2322,6 +2332,46 @@ kyber_probe_stmt(DeltaPlan *p, SPIPlanPtr plan, int nparams)
 	return p->stmt;
 }
 
+/*
+ * The statement a fold reads: the rows of one group that the statement's WHERE passes, each as the columns its aggregates read (kyber_maintain_input), restricted as the probe is and planned as it is.
+ */
+PlannedStmt *
+kyber_maintain_stmt(DeltaPlan *p, SPIPlanPtr plan, int nparams)
+{
+	CachedPlanSource *ps = linitial(SPI_plan_get_plan_sources(plan));
+	MemoryContext scratch;
+	MemoryContext old;
+	Query	   *q;
+	RangeTblEntry *rte;
+	PlannedStmt *stmt;
+
+	if (ps->gplan == NULL)
+		elog(ERROR, "kyber: the statement has no generic plan to probe beside");
+	if (p->input_stmt && p->input_generation == ps->gplan->generation && p->input_params == nparams)
+		return p->input_stmt;
+	if (p->input_cxt)
+		MemoryContextDelete(p->input_cxt);
+	p->input_cxt = NULL;
+	p->input_stmt = NULL;
+	(void) query_tree_walker(p->query, lock_rels_walker, NULL, QTW_EXAMINE_RTES_BEFORE);
+	scratch = AllocSetContextCreate(CurrentMemoryContext, "kyber fold plan", ALLOCSET_DEFAULT_SIZES);
+	old = MemoryContextSwitchTo(scratch);
+	q = copyObject(p->query);
+	rte = driving_rte(p, q, NULL);
+	if (p->nkeys > 0)
+		rte->securityQuals = lcons(key_quals(p, nparams), rte->securityQuals);
+	kyber_maintain_input(p->maintain, q, p->desc);
+	stmt = plan_probe(q, ps->query_string);
+	p->input_cxt = AllocSetContextCreate(p->cxt, "kyber fold", ALLOCSET_SMALL_SIZES);
+	MemoryContextSwitchTo(p->input_cxt);
+	p->input_stmt = copyObject(stmt);
+	p->input_generation = ps->gplan->generation;
+	p->input_params = nparams;
+	MemoryContextSwitchTo(old);
+	MemoryContextDelete(scratch);
+	return p->input_stmt;
+}
+
 /* The order a run's rows came in is total by the statement's own: each sorts strictly after the one before. */
 bool
 kyber_delta_rows_ordered(DeltaPlan *p, int nrows, Datum *sort, bool *sortnull)
@@ -2582,6 +2632,19 @@ bool
 kyber_delta_grouped(DeltaPlan *p)
 {
 	return p != NULL && p->grouped;
+}
+
+bool
+kyber_delta_old_keyed(DeltaPlan *p)
+{
+	return p->old_keyed;
+}
+
+/* What keeping its groups' aggregates takes, or NULL. */
+KyberMaintain *
+kyber_delta_maintain(DeltaPlan *p)
+{
+	return p != NULL ? p->maintain : NULL;
 }
 
 bool

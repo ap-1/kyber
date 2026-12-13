@@ -63,7 +63,11 @@ extern int kyber_rerun_delay_warn_after;
 extern bool kyber_delta_path;
 extern int kyber_delta_check_seconds;
 extern int kyber_delta_probation;
-extern bool kyber_delta_groups;
+/* kyber.delta_aggregates: whether an aggregate statement takes the delta path, by its groups' probes or by states kept for them. */
+#define KYBER_AGGREGATES_OFF 0
+#define KYBER_AGGREGATES_PROBE 1
+#define KYBER_AGGREGATES_MAINTAIN 2
+extern int	kyber_delta_aggregates;
 extern int kyber_delta_scrub_share;
 extern int kyber_pass_gap_ms;
 extern char *kyber_core_mode;
@@ -446,6 +450,33 @@ extern bool kyber_delta_sec_probeable(DeltaPlan *plan, int sec_idx);
 extern bool kyber_delta_tuple_key(DeltaPlan *plan, int sec_idx, HeapTuple tuple, StringInfo key);
 extern bool kyber_delta_has_limit(DeltaPlan *plan);
 extern bool kyber_delta_grouped(DeltaPlan *plan);
+extern bool kyber_delta_old_keyed(DeltaPlan *plan);
+extern bool kyber_equal_is_identical(Oid type, Oid collation);
+
+/* Aggregates kept for a statement's groups (maintain.c). */
+typedef struct KyberMaintain KyberMaintain;
+typedef struct KyberMaintEval KyberMaintEval;
+typedef struct KyberGroups KyberGroups;
+struct Query;
+struct TupleTableSlot;
+struct ParamListInfoData;
+extern KyberMaintain *kyber_maintain_analyze(struct Query *query, int rtindex, int nkeys, const AttrNumber *keyatts, List *extra_targets, TupleDesc desc);
+extern void kyber_maintain_input(KyberMaintain *m, struct Query *q, TupleDesc desc);
+extern KyberMaintain *kyber_delta_maintain(DeltaPlan *plan);
+extern struct PlannedStmt *kyber_maintain_stmt(DeltaPlan *plan, SPIPlanPtr spi, int nparams);
+extern KyberGroups *kyber_groups_make(MemoryContext parent);
+extern void kyber_groups_free(KyberGroups *groups);
+extern void kyber_groups_reset(KyberGroups *groups);
+extern Size kyber_groups_bytes(KyberGroups *groups);
+extern long kyber_groups_count(KyberGroups *groups);
+extern void kyber_groups_attempt(KyberMaintain *m, KyberGroups *groups);
+extern void kyber_groups_commit(KyberGroups *groups);
+extern KyberMaintEval *kyber_maintain_begin(KyberMaintain *m, DeltaPlan *plan, TupleDesc desc, TupleDesc result, struct ParamListInfoData *params);
+extern void kyber_maintain_end(KyberMaintEval *ev);
+extern bool kyber_maintain_apply(KyberMaintEval *ev, KyberGroups *groups, const char *key, List *changes, bool old_keyed);
+extern void kyber_maintain_fold_begin(KyberMaintEval *ev, KyberGroups *groups, const char *key);
+extern void kyber_maintain_fold_row(KyberMaintEval *ev, struct TupleTableSlot *slot);
+extern struct TupleTableSlot *kyber_maintain_row(KyberMaintEval *ev, KyberGroups *groups, const char *key, Datum *values);
 extern bool kyber_delta_is_toast(DeltaPlan *plan, Oid relid);
 extern bool kyber_delta_decode_key(DeltaPlan *plan, const char *key, Datum *values_out);
 extern uint64 kyber_delta_gen(DeltaPlan *plan);
