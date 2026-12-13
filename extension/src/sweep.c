@@ -107,6 +107,15 @@ static bool sweep_poke = false;
 /* Databases this transaction made, or opened to connections, which can hold work no commit of theirs asked about: asked at its commit. */
 static List *probe_dbs = NIL;
 
+/* A sweeper this transaction's statements held off: let go at its end, when what the statement did is committed or undone. */
+typedef struct HeldSweeper
+{
+	SweepSlot  *slot;
+	Oid			dboid;
+	bool		again;			/* to run again: one ran, and the statement left its database there */
+} HeldSweeper;
+static List *held_sweepers = NIL;
+
 static ProcessUtility_hook_type prev_process_utility = NULL;
 #if PG_VERSION_NUM >= 150000
 static shmem_request_hook_type prev_shmem_request = NULL;
@@ -184,6 +193,8 @@ kyber_want_sweeper(Oid dboid)
 		want_sweeper(dboid);
 }
 
+static void let_held_go(void);
+
 static void
 sweep_xact_callback(XactEvent event, void *arg)
 {
@@ -198,11 +209,13 @@ sweep_xact_callback(XactEvent event, void *arg)
 				foreach(lc, probe_dbs)
 					want_sweeper(lfirst_oid(lc));
 			}
+			let_held_go();
 			sweep_poke = false;
 			probe_dbs = NIL;
 			break;
 		case XACT_EVENT_ABORT:
 		case XACT_EVENT_PREPARE:
+			let_held_go();
 			sweep_poke = false;
 			probe_dbs = NIL;
 			break;
@@ -342,6 +355,21 @@ release_sweeper(SweepSlot *slot, Oid dboid, bool again)
 		SetLatch(latch);
 }
 
+/* At the end of the transaction that held them: a commit is visible here and the statement's lock still held, so a sweeper started now waits for the lock and finds its database as the commit left it. */
+static void
+let_held_go(void)
+{
+	ListCell   *lc;
+
+	foreach(lc, held_sweepers)
+	{
+		HeldSweeper *h = lfirst(lc);
+
+		release_sweeper(h->slot, h->dboid, h->again);
+	}
+	held_sweepers = NIL;
+}
+
 /* The database a statement needs to itself, or NULL. */
 static const char *
 needs_database_alone(Node *stmt)
@@ -398,6 +426,7 @@ sweep_process_utility(PlannedStmt *pstmt, const char *queryString, bool readOnly
 	const char *name = sweep != NULL ? needs_database_alone(stmt) : NULL;
 	const char *opened = sweep != NULL ? opens_database(stmt) : NULL;
 	SweepSlot  *volatile held = NULL;
+	HeldSweeper *volatile hold = NULL;
 	Oid			held_db = InvalidOid;
 	Oid			dropped = InvalidOid;
 	bool		ran = false;
@@ -408,8 +437,24 @@ sweep_process_utility(PlannedStmt *pstmt, const char *queryString, bool readOnly
 		dropped = get_database_oid(((DropdbStmt *) stmt)->dbname, true);
 	PG_TRY();
 	{
+		/*
+		 * The hold is let go when the transaction ends, not the statement: a sweeper started before
+		 * the commit reads the database as it was, and Postgres 14, which looks the database up
+		 * again by that name once it has the lock, ends one that read a name the rename replaced.
+		 * Listed before the statement runs, so that nothing after it can fail to.
+		 */
 		if (held != NULL)
+		{
+			MemoryContext old = MemoryContextSwitchTo(TopTransactionContext);
+
+			hold = palloc(sizeof(HeldSweeper));
+			hold->slot = held;
+			hold->dboid = held_db;
+			hold->again = ran;
+			held_sweepers = lappend(held_sweepers, hold);
+			MemoryContextSwitchTo(old);
 			wait_sweeper(held, held_db);
+		}
 		if (prev_process_utility)
 			prev_process_utility(pstmt, queryString, readOnlyTree, context, params, queryEnv, dest, qc);
 		else
@@ -417,14 +462,18 @@ sweep_process_utility(PlannedStmt *pstmt, const char *queryString, bool readOnly
 	}
 	PG_CATCH();
 	{
+		/* The statement did nothing: its database is as it was, and its sweeper can come back now. */
 		if (held != NULL)
+		{
+			held_sweepers = list_delete_ptr(held_sweepers, hold);
 			release_sweeper(held, held_db, ran);
+		}
 		PG_RE_THROW();
 	}
 	PG_END_TRY();
 	/* A database dropped has no sweeper to come back to, its coalesced writes nowhere to go, and its tracked tables' rows no worker to read them. */
-	if (held != NULL)
-		release_sweeper(held, held_db, ran && !IsA(stmt, DropdbStmt));
+	if (held != NULL && IsA(stmt, DropdbStmt))
+		hold->again = false;
 	if (OidIsValid(dropped) && !OidIsValid(get_database_oid(((DropdbStmt *) stmt)->dbname, true)))
 	{
 		kyber_coalesce_discard(dropped);

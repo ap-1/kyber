@@ -392,6 +392,39 @@ describe("expiry and connections", { skip, concurrency: false }, () => {
     assert.doesNotMatch(readFileSync(server.log, "utf8"), /database \d+ does not exist/, "no sweeper started for a database that was dropped");
   });
 
+  test("ALTER DATABASE … RENAME in a transaction block: its sweeper comes back under the new name once the block commits, and under the old one if it rolls back", async () => {
+    const db = await database("ex_block");
+    await db.query("create table t (id int, ends timestamptz)");
+    await db.query("create index on t (ends)");
+    await db.query("select kyber.expiry('t', 'ends')");
+    await db.query("insert into t values (1, now() + interval '1 hour'), (2, now() + interval '1 hour')");
+    await until("its sweeper", 5000, async () => (await sweepers()).includes("ex_block"));
+    await db.end();
+    const one = client(server.url, { max: 1 });
+    // A sweeper asked for before the commit reads the old name: Postgres 14 then finds no database by that name once it has the lock, and ends.
+    await one.transaction(async (tx) => {
+      await tx.query("alter database ex_block rename to ex_block_renamed");
+      await tx.query("select pg_sleep(2)");
+    });
+    await until("its sweeper back under the new name", 5000, async () => (await sweepers()).includes("ex_block_renamed"));
+    const renamed = client(at("ex_block_renamed"), { max: 1 });
+    await renamed.query("update t set ends = now() - interval '1 second' where id = 1");
+    await until("swept after the rename", 5000, async () => (await count(renamed, "t")) === 1);
+    await renamed.end();
+
+    await one
+      .transaction(async (tx) => {
+        await tx.query("alter database ex_block_renamed rename to ex_block_undone");
+        await tx.query("select pg_sleep(1)");
+        throw new Error("rolled back");
+      })
+      .catch(() => {});
+    await until("its sweeper back under the name it kept", 5000, async () => (await sweepers()).includes("ex_block_renamed"));
+    await one.end();
+    await admin.query("drop database ex_block_renamed");
+    await until("no sweeper left for it", 5000, async () => !(await sweepers()).includes("ex_block_renamed"));
+  });
+
   test("a table locked past the lock timeout is passed over until the next sweep; the others are swept", async () => {
     await admin.query("create table ex_locked (ends timestamptz)");
     await admin.query("create table ex_free (ends timestamptz)");
