@@ -1,15 +1,20 @@
 /**
  * The server behind the shared canvas at https://draw.kybersql.com and on Kyber's homepage.
  *
- * Every visitor's stroke events go into one table, `events`, batched across visitors into one INSERT every 30 ms.
- * One live query follows the table, and each commit it delivers goes to every page as one server-sent event, so
- * `curl -N https://draw.kybersql.com/api/demo/stream` tails it too. A stroke lasts 60 s: a new page fetches the last
- * 60 s of events from `/replay`, then streams from the last one it got, and older rows are deleted. Cursors are
- * presence, relayed to every page ten times a second and never written. It also serves the page itself, from
- * `dist/` (or `STATIC`).
+ * Everything a page draws comes out of Postgres, through two live queries:
  *
- * Any failure it can't carry on from (the database gone, the live query ended) exits, for systemd to restart it:
- * a restart rebuilds everything from the table, and every page's EventSource reconnects and gets the replay.
+ * - `cursors`, an unlogged table `kyber.track` makes readable live, holds each visitor's pointer and the stroke they
+ *   are drawing, written for every visitor at once in one statement every 30 ms. Unlogged, it writes no WAL.
+ * - `strokes` holds one row per finished stroke, written in that same statement.
+ *
+ * Each commit's changes become the events every page already draws from (`drag_started`, `drag_moved`, `drag_ended`,
+ * `clicked`, `canvas_cleared`) and the cursors frame, and go to every page as server-sent events, so
+ * `curl -N https://draw.kybersql.com/api/demo/stream` tails it too. A stroke lasts 60 s: a new page fetches the last
+ * 60 s from `/replay`, then streams from the last event it got, and older strokes are deleted. It also serves the page
+ * itself, from `dist/` (or `STATIC`).
+ *
+ * Any failure it can't carry on from (the database gone, a live query ended) exits, for systemd to restart it: a
+ * restart rebuilds everything from the tables, and every page's EventSource reconnects and gets the replay.
  *
  *   DATABASE_URL=postgres://… node server.ts
  */
@@ -22,12 +27,7 @@ import path from 'node:path';
 import postgres from 'kybersql';
 import { COLOR_NAMES, EXTENT, LIFETIME_MS, WIDTHS, type DrawEventType, type EventData } from './src/world.ts';
 
-interface IncomingEvent {
-  type: DrawEventType;
-  data: EventData;
-  clientId: string;
-}
-
+/** One event a page draws from, made from a change to `cursors` or `strokes`. */
 interface EventRow {
   id: number;
   type: DrawEventType;
@@ -36,17 +36,50 @@ interface EventRow {
   at: number;
 }
 
-interface Presence {
-  id: string;
+/** A visitor's pen as this server last heard it, written to their `cursors` row at the next flush. */
+interface Pen {
   x: number;
   y: number;
+  /** When the visitor's page sampled that position, on the page's own clock, for smooth playback. */
+  t: number | null;
   color: string;
   width: number;
-  drawing: boolean;
-  /** When the server got its position. */
+  /** The stroke being drawn, and its number: unique across restarts, so a stroke is never mistaken for another. */
+  stroke: Array<[number, number]> | null;
+  no: number;
+  dirty: boolean;
+  heard: number;
+}
+
+/** A finished stroke waiting for the next flush. */
+interface Finished {
+  client: string;
+  no: number;
+  color: string;
+  width: number;
+  points: Array<[number, number]>;
+}
+
+interface CursorRow {
+  client: string;
+  x: number;
+  y: number;
+  t: number | null;
+  color: string;
+  width: number;
+  no: number;
+  stroke: Array<[number, number]> | null;
   at: number;
-  /** When the visitor's page sampled that position, on the page's own clock, for smooth playback. */
-  t?: number;
+}
+
+interface StrokeRow {
+  id: number;
+  client: string;
+  no: number;
+  color: string;
+  width: number;
+  points: Array<[number, number]>;
+  at: number;
 }
 
 const DATABASE_URL = process.env.DATABASE_URL;
@@ -64,6 +97,7 @@ const STATIC = path.resolve(
   process.env.STATIC ?? [path.join(import.meta.dirname, 'dist'), path.join(import.meta.dirname, '../dist')].find((d) => existsSync(d)) ?? 'dist',
 );
 
+
 const FLUSH_EVERY_MS = 30;
 const CURSORS_EVERY_MS = 100;
 /** Cursors in one frame at most, the most recently moved. */
@@ -72,19 +106,17 @@ const STATUS_EVERY_MS = 1000;
 /** How stale the replay a new page fetches may be: the stream catches it up from its last event. */
 const REPLAY_EVERY_MS = 500;
 const PRUNE_EVERY_MS = 5000;
-/**
- * Rows the live query holds: the newest, more than one commit can add at MAX_EVENTS_PER_SECOND, and small, because
- * each commit reruns it. The replay's older rows come from a plain query at start.
- */
-const WINDOW_ROWS = 1000;
-/** Events stored per second across everyone; past it, a batch's points are dropped rather than queued. */
+/** A cursor nobody has moved for this long leaves every page, and its row goes. */
+const CURSOR_TTL_MS = 10_000;
+/** A stroke this long is finished and carried on as a new one, so a visitor's row stays small. */
+const MAX_POINTS = 600;
+/** Points stored per second across everyone; past it, a batch's points are dropped rather than queued. */
 const MAX_EVENTS_PER_SECOND = 1500;
 const MAX_STREAMS = 5000;
 /** Streams one address may hold; `STREAMS_PER_IP` raises it for a load test from one machine. */
 const MAX_STREAMS_PER_IP = Number(process.env.STREAMS_PER_IP ?? 20);
 const MAX_SOCKET_BACKLOG = 64 * 1024;
 const MAX_REPLAY = 20_000;
-const STORED = new Set<string>(['clicked', 'drag_started', 'drag_moved', 'drag_ended', 'color_changed', 'width_changed']);
 const COLORS = new Set<string>(COLOR_NAMES);
 const PEN_WIDTHS = new Set<number>(WIDTHS);
 
@@ -97,13 +129,16 @@ let statusDue = false;
 /** When each visitor sent the batch a transaction wrote, for their round trip. */
 const sentAt = new Map<string, Map<string, number>>();
 const buckets = new Map<string, { tokens: number; at: number }>();
-const presence = new Map<string, Presence>();
-const moved = new Set<string>();
-let pending: IncomingEvent[] = [];
+const pens = new Map<string, Pen>();
+let finished: Finished[] = [];
 let pendingSent = new Map<string, number>();
 let flushing = false;
 let budget = { second: 0, used: 0 };
 let info = { pg: '', kyber: '' };
+/** Numbers that only grow, across restarts too: stroke numbers and event ids. */
+let lastNo = Date.now() * 1000;
+let lastId = Date.now() * 100;
+const nextNo = () => (lastNo = Math.max(lastNo + 1, Date.now() * 1000));
 
 function fail(what: string, err: unknown): never {
   console.error(`${what}:`, err instanceof Error ? err.message : err);
@@ -172,68 +207,100 @@ function clean(type: string, data: Record<string, unknown>): EventData | undefin
   return { ...p, color: data.color as string, width: data.width as number };
 }
 
-/** Moves a visitor's cursor, at the pen their events name. */
-function track(clientId: string, type: string, data: EventData) {
-  const p: Presence = presence.get(clientId) ?? { id: clientId, x: 0, y: 0, color: 'purple', width: 8, drawing: false, at: 0 };
+function penOf(clientId: string): Pen {
+  let pen = pens.get(clientId);
+  if (!pen) pens.set(clientId, (pen = { x: 0, y: 0, t: null, color: 'purple', width: 8, stroke: null, no: 0, dirty: true, heard: 0 }));
+  pen.heard = Date.now();
+  pen.dirty = true;
+  return pen;
+}
+
+/** Ends a visitor's stroke: it goes to `strokes` at the next flush, and their row drops it in the same statement. */
+function finish(clientId: string, pen: Pen) {
+  if (!pen.stroke) return;
+  finished.push({ client: clientId, no: pen.no, color: pen.color, width: pen.width, points: pen.stroke });
+  pen.stroke = null;
+}
+
+/** Applies one checked event to its visitor's pen. False when the rate limits dropped it. */
+function take(clientId: string, ip: string, type: string, data: EventData): boolean {
+  const pen = penOf(clientId);
+  if (typeof data.color === 'string') pen.color = data.color;
+  if (typeof data.width === 'number') pen.width = data.width;
+  if (typeof data.x !== 'number' || typeof data.y !== 'number') return true;
+  const at: [number, number] = [data.x, data.y];
   // A page that times its cursor moves only by them, since its other events carry no time.
-  if (typeof data.x === 'number' && typeof data.y === 'number' && (type === 'cursor_moved' || p.t === undefined)) {
-    p.x = data.x;
-    p.y = data.y;
-    if (typeof data.t === 'number') p.t = data.t;
+  if (type === 'cursor_moved' || pen.t === null) {
+    pen.x = at[0];
+    pen.y = at[1];
+    if (typeof data.t === 'number') pen.t = data.t;
   }
-  if (typeof data.color === 'string') p.color = data.color;
-  if (typeof data.width === 'number') p.width = data.width;
-  if (type === 'drag_started') p.drawing = true;
-  if (type === 'drag_ended' || type === 'clicked') p.drawing = false;
-  p.at = Date.now();
-  presence.set(clientId, p);
-  moved.add(clientId);
+  if (type === 'cursor_moved') return true;
+  if (!allowIp(ip) || !allowGlobal()) return false;
+  if (type === 'clicked') {
+    finish(clientId, pen);
+    finished.push({ client: clientId, no: nextNo(), color: pen.color, width: pen.width, points: [at] });
+  } else if (type === 'drag_started') {
+    finish(clientId, pen);
+    pen.stroke = [at];
+    pen.no = nextNo();
+  } else if (pen.stroke && (type === 'drag_moved' || type === 'drag_ended')) {
+    const last = pen.stroke[pen.stroke.length - 1]!;
+    if (at[0] !== last[0] || at[1] !== last[1]) pen.stroke.push(at);
+    if (type === 'drag_ended') finish(clientId, pen);
+    else if (pen.stroke.length >= MAX_POINTS) {
+      finish(clientId, pen);
+      pen.stroke = [at];
+      pen.no = nextNo();
+    }
+  }
+  return true;
 }
 
-/**
- * Each moved cursor as `[id, x, y, color, width, drawing, at, t]`, the most recently moved first: `at` when the
- * server got that position, `t` when the visitor's page sampled it, on that page's clock.
- */
-function broadcastCursors() {
-  if (moved.size === 0) return;
-  const cursors = [...moved]
-    .map((id) => presence.get(id))
-    .filter((p) => p !== undefined)
-    .sort((a, b) => b.at - a.at)
-    .slice(0, MAX_CURSORS)
-    .map((p) => [p.id, p.x, p.y, p.color, p.width, p.drawing ? 1 : 0, p.at, p.t ?? null]);
-  moved.clear();
-  broadcast({ kind: 'cursors', now: Date.now(), cursors });
-  const stale = Date.now() - 10_000;
-  for (const [id, p] of presence) if (p.at < stale) presence.delete(id);
-}
-
-/** Every visitor's queued events, as one INSERT. */
+/** Every moved visitor's row, and every finished stroke, as one statement: one transaction, one commit. */
 async function flush() {
-  if (flushing || pending.length === 0) return;
+  if (flushing) return;
+  const moved = [...pens].filter(([, p]) => p.dirty);
+  if (moved.length === 0 && finished.length === 0) return;
   flushing = true;
-  const events = pending.map((e) => ({ type: e.type, data: e.data, client: e.clientId }));
+  const cursors = moved.map(([client, p]) => {
+    p.dirty = false;
+    return { client, x: p.x, y: p.y, t: p.t, color: p.color, width: p.width, no: p.no, stroke: p.stroke };
+  });
+  const strokes = finished;
   const times = pendingSent;
-  pending = [];
+  finished = [];
   pendingSent = new Map();
   try {
     const [row] = await sql<{ txid: string }[]>`
-      insert into events (type, data, client)
-      select type, data, client from jsonb_to_recordset(${sql.json(events)}) as e(type text, data jsonb, client text)
-      returning pg_current_xact_id()::text as txid
+      with moved as (
+        insert into cursors (client, x, y, t, color, width, no, stroke)
+        select client, x, y, t, color, width, no, stroke
+        from jsonb_to_recordset(${sql.json(cursors)})
+          as c(client text, x int, y int, t bigint, color text, width int, no bigint, stroke jsonb)
+        on conflict (client) do update set
+          x = excluded.x, y = excluded.y, t = excluded.t, color = excluded.color, width = excluded.width,
+          no = excluded.no, stroke = excluded.stroke, at = clock_timestamp()
+      ), done as (
+        insert into strokes (client, no, color, width, points)
+        select client, no, color, width, points
+        from jsonb_to_recordset(${sql.json(strokes)})
+          as s(client text, no bigint, color text, width int, points jsonb)
+      )
+      select pg_current_xact_id()::text as txid
     `;
     if (row) {
       sentAt.set(row.txid, times);
       if (sentAt.size > 400) sentAt.delete(sentAt.keys().next().value!);
     }
   } catch (err) {
-    fail('insert', err);
+    fail('write', err);
   } finally {
     flushing = false;
   }
 }
 
-/** Keeps a row for the replay. A `canvas_cleared` row, which only `clear.ts` writes, starts the replay afresh. */
+/** Keeps an event for the replay. A `canvas_cleared` starts the replay afresh. */
 function remember(row: EventRow) {
   if (row.type === 'canvas_cleared') recent.length = 0;
   recent.push(row);
@@ -267,47 +334,118 @@ function replayDocument() {
   return replay;
 }
 
-async function follow() {
-  // The newest WINDOW_ROWS rows: a commit's new rows arrive as "added", and those the window leaves as "removed".
-  const live = await sql<EventRow[]>`
-    select id, type, data, client, (extract(epoch from at) * 1000)::float8 as at
-    from events
-    where id > (select coalesce(max(id), 0) - ${WINDOW_ROWS} from events)
-    order by id
-  `.watch();
-  const first = live.data.length > 0 ? Number(live.data[0]!.id) : Number.MAX_SAFE_INTEGER;
-  const older = await sql<EventRow[]>`
-    select id, type, data, client, (extract(epoch from at) * 1000)::float8 as at
-    from events
-    where id < ${first} and at > clock_timestamp() - ${`${LIFETIME_MS / 1000} seconds`}::interval
-    order by id
-  `;
-  let lastId = 0;
-  for (const row of [...older, ...live.data]) {
-    remember({ ...row, id: Number(row.id) });
-    lastId = Math.max(lastId, Number(row.id));
+
+/** How far each visitor's stroke has gone out to pages, by its number. */
+const shown = new Map<string, { no: number; points: number }>();
+/** The last stroke of each visitor that has gone out whole. */
+const ended = new Map<string, number>();
+/** The newest position of each cursor that moved since the last cursors frame. */
+const moved = new Map<string, CursorRow>();
+
+function event(out: EventRow[], type: DrawEventType, data: EventData, client: string, at: number) {
+  const row = { id: (lastId = Math.max(lastId + 1, Date.now() * 100)), type, data, client, at };
+  remember(row);
+  out.push(row);
+}
+
+/** The part of a stroke pages haven't had yet, as `drag_started` and `drag_moved` events. */
+function grow(out: EventRow[], client: string, no: number, color: string, width: number, points: Array<[number, number]>, at: number) {
+  let s = shown.get(client);
+  if (!s || s.no !== no) {
+    const [x, y] = points[0]!;
+    event(out, 'drag_started', { x, y, color, width }, client, at);
+    shown.set(client, (s = { no, points: 1 }));
   }
+  for (; s.points < points.length; s.points++) {
+    const [x, y] = points[s.points]!;
+    event(out, 'drag_moved', { x, y }, client, at);
+  }
+}
+
+/** A visitor's row: their cursor, and the stroke they're drawing so far. */
+function cursorChanged(out: EventRow[], row: CursorRow) {
+  moved.set(row.client, row);
+  const no = Number(row.no);
+  if (row.stroke && row.stroke.length > 0 && no > (ended.get(row.client) ?? 0)) grow(out, row.client, no, row.color, row.width, row.stroke, row.at);
+}
+
+/** A finished stroke: whatever of it pages haven't had, then its end. A click is a stroke of one point. */
+function strokeAdded(out: EventRow[], row: StrokeRow) {
+  const no = Number(row.no);
+  if (no <= (ended.get(row.client) ?? 0)) return;
+  const [x, y] = row.points[row.points.length - 1]!;
+  if (row.points.length === 1 && shown.get(row.client)?.no !== no) {
+    event(out, 'clicked', { x, y, color: row.color, width: row.width }, row.client, row.at);
+  } else {
+    grow(out, row.client, no, row.color, row.width, row.points, row.at);
+    event(out, 'drag_ended', { x, y }, row.client, row.at);
+  }
+  ended.set(row.client, no);
+  if (shown.get(row.client)?.no === no) shown.delete(row.client);
+}
+
+/**
+ * Each moved cursor as `[id, x, y, color, width, drawing, at, t]`, the most recently moved first: `at` when Postgres
+ * committed that position, `t` when the visitor's page sampled it, on that page's clock.
+ */
+function broadcastCursors() {
+  if (moved.size === 0) return;
+  const cursors = [...moved.values()]
+    .sort((a, b) => b.at - a.at)
+    .slice(0, MAX_CURSORS)
+    .map((c) => [c.client, c.x, c.y, c.color, c.width, c.stroke ? 1 : 0, c.at, c.t === null ? null : Number(c.t)]);
+  moved.clear();
+  broadcast({ kind: 'cursors', now: Date.now(), cursors });
+}
+
+function send(out: EventRow[], txid: string | undefined) {
+  if (out.length === 0) return;
+  // When each visitor in this commit sent it, for their own round trip.
+  const times = txid ? sentAt.get(txid) : undefined;
+  const sent: Record<string, number> = {};
+  for (const row of out) {
+    const at = row.client ? times?.get(row.client) : undefined;
+    if (at !== undefined) sent[row.client!] = at;
+  }
+  broadcast({ kind: 'batch', now: Date.now(), txid, sent, events: out });
+}
+
+async function follow() {
+  const strokes = await sql<StrokeRow[]>`select id, client, no, color, width, points, (extract(epoch from at) * 1000)::float8 as at from strokes order by id`.watch({ key: (r) => r.id });
+  const cursors = await sql<CursorRow[]>`select client, x, y, t, color, width, no, stroke, (extract(epoch from at) * 1000)::float8 as at from cursors order by client`.watch({ key: (r) => r.client });
+  const start: EventRow[] = [];
+  for (const row of strokes.data) strokeAdded(start, row);
+  for (const row of cursors.data) cursorChanged(start, row);
+
   void (async () => {
-    for await (const batch of live.batches()) {
-      const txid = batch.txids[0];
-      const times = txid ? sentAt.get(txid) : undefined;
-      const added: EventRow[] = [];
-      // When each visitor in this commit sent it, for their own round trip.
-      const sent: Record<string, number> = {};
-      for (const event of batch.events) {
-        if (event.kind !== 'added' || Number(event.row.id) <= lastId) continue;
-        const row = { ...event.row, id: Number(event.row.id) };
-        lastId = row.id;
-        remember(row);
-        if (row.type === 'canvas_cleared') sql`delete from events where id < ${row.id}`.catch((err) => fail('clear', err));
-        const at = row.client ? times?.get(row.client) : undefined;
-        if (at !== undefined) sent[row.client!] = at;
-        added.push(row);
+    for await (const batch of strokes.batches()) {
+      const out: EventRow[] = [];
+      let cleared = false;
+      for (const e of batch.events) {
+        if (e.kind === 'added') strokeAdded(out, e.row);
+        // A stroke deleted before it faded was cleared: the old ones go a few seconds after fading.
+        else if (e.kind === 'removed' && e.row.at > Date.now() - LIFETIME_MS) cleared = true;
       }
-      if (added.length > 0) broadcast({ kind: 'batch', now: Date.now(), txid, sent, events: added });
+      if (cleared) {
+        shown.clear();
+        event(out, 'canvas_cleared', {}, 'admin', Date.now());
+      }
+      send(out, batch.txids[0]);
     }
-    fail('live query', 'ended');
-  })().catch((err) => fail('live query', err));
+    fail('strokes live query', 'ended');
+  })().catch((err) => fail('strokes live query', err));
+
+  void (async () => {
+    for await (const batch of cursors.batches()) {
+      const out: EventRow[] = [];
+      for (const e of batch.events) {
+        if (e.kind === 'removed') shown.delete(e.row.client);
+        else cursorChanged(out, e.row);
+      }
+      send(out, batch.txids[0]);
+    }
+    fail('cursors live query', 'ended');
+  })().catch((err) => fail('cursors live query', err));
 }
 
 function readBody(req: http.IncomingMessage): Promise<string> {
@@ -390,9 +528,12 @@ async function clearCanvas(req: http.IncomingMessage, res: http.ServerResponse, 
     // empty or non-JSON body is fine
   }
   const clientId = typeof body.clientId === 'string' && /^[\w-]{1,24}$/.test(body.clientId) ? body.clientId : 'visitor';
+  // Strokes being drawn go too: their pages start afresh with their next stroke.
+  for (const pen of pens.values()) pen.stroke = null;
+  finished = [];
   const [row] = await sql<{ txid: string }[]>`
-    insert into events (type, data, client) values ('canvas_cleared', '{}', ${clientId})
-    returning pg_current_xact_id()::text as txid
+    with gone as (delete from strokes), drawing as (update cursors set stroke = null where stroke is not null)
+    select pg_current_xact_id()::text as txid
   `.catch((err) => fail('clear', err));
   if (row && typeof body.sentAt === 'number') {
     sentAt.set(row.txid, new Map([[clientId, body.sentAt]]));
@@ -413,30 +554,39 @@ async function takeEvents(req: http.IncomingMessage, res: http.ServerResponse, i
   for (const e of (Array.isArray(body.events) ? body.events.slice(0, 60) : []) as Array<{ type?: unknown; data?: unknown }>) {
     if (!e || typeof e.type !== 'string' || !e.data || typeof e.data !== 'object') continue;
     const data = clean(e.type, e.data as Record<string, unknown>);
-    if (!data) continue;
-    track(clientId, e.type, data);
-    if (!STORED.has(e.type)) continue;
-    if (!allowIp(ip) || !allowGlobal()) {
-      limited = true;
-      continue;
-    }
-    pending.push({ type: e.type as DrawEventType, data, clientId });
-    if (typeof body.sentAt === 'number') pendingSent.set(clientId, body.sentAt);
+    if (data && !take(clientId, ip, e.type, data)) limited = true;
   }
+  if (typeof body.sentAt === 'number') pendingSent.set(clientId, body.sentAt);
   res.writeHead(limited ? 429 : 204).end();
 }
 
 async function main() {
   await sql`create extension if not exists kyber`;
   await sql`
-    create table if not exists events (
+    create table if not exists strokes (
       id bigint generated always as identity primary key,
-      type text not null,
-      data jsonb not null,
-      client text,
+      client text not null,
+      no bigint not null,
+      color text not null,
+      width int not null,
+      points jsonb not null,
       at timestamptz not null default clock_timestamp()
     )
   `;
+  await sql`
+    create unlogged table if not exists cursors (
+      client text primary key,
+      x int not null,
+      y int not null,
+      t bigint,
+      color text not null,
+      width int not null,
+      no bigint not null,
+      stroke jsonb,
+      at timestamptz not null default clock_timestamp()
+    )
+  `;
+  await sql`select kyber.track('cursors')`;
   const [row] = await sql<{ pg: string; kyber: string }[]>`
     select split_part(current_setting('server_version'), ' ', 1) as pg,
       (select extversion from pg_extension where extname = 'kyber') as kyber
@@ -451,11 +601,14 @@ async function main() {
     statusDue = false;
     broadcast(statusFrame());
   }, STATUS_EVERY_MS);
-  // Rows go a few seconds after their strokes have faded from every page.
+  // Strokes go a few seconds after they have faded from every page, and cursors once nobody has moved them for a while.
   setInterval(() => {
-    sql`delete from events where at < clock_timestamp() - ${`${LIFETIME_MS / 1000 + 5} seconds`}::interval`.catch((err) =>
-      fail('delete', err),
-    );
+    const quiet = Date.now() - CURSOR_TTL_MS;
+    for (const [id, pen] of pens) if (pen.heard < quiet && !pen.stroke) pens.delete(id);
+    sql`
+      with old as (delete from strokes where at < clock_timestamp() - ${`${LIFETIME_MS / 1000 + 5} seconds`}::interval)
+      delete from cursors where at < clock_timestamp() - ${`${CURSOR_TTL_MS / 1000} seconds`}::interval and stroke is null
+    `.catch((err) => fail('delete', err));
   }, PRUNE_EVERY_MS);
 
   http

@@ -1,8 +1,10 @@
 import postgres from "kybersql";
 
-interface Event {
-  type: string;
-  data: Record<string, unknown>;
+interface Stroke {
+  id: number;
+  color: string;
+  width: number;
+  points: [number, number][];
   at: Date;
 }
 
@@ -16,21 +18,25 @@ const [{ version, now }] = await sql<{ version: string; now: Date }[]>`
 const skew = (t0 + Date.now()) / 2 - now.getTime();
 const host = new URL(process.env.DATABASE_URL!).hostname;
 
-const events = await sql<Event[]>`
-  select type, data, at from events order by id
-`.watch();
+const strokes = await sql<Stroke[]>`
+  select id, color, width, points, at from strokes order by id
+`.watch({ key: (s) => s.id });
 
 console.log(`Connected to Postgres ${version} (${host} · GCE us-west2)`);
-console.log("Waiting for events…");
+console.log("Waiting for strokes…");
 
-for await (const batch of events.batches()) {
+for await (const batch of strokes.batches()) {
   const added = batch.events.filter((e) => e.kind === "added");
+  // Strokes deleted before they fade were cleared; the server deletes faded ones a minute on.
+  const cleared = batch.events.filter((e) => e.kind === "removed" && Date.now() - skew - e.row.at.getTime() < 60_000);
+  if (added.length === 0 && cleared.length === 0) continue;
+  const xid = batch.txids[0] ?? "-";
+  if (cleared.length > 0) console.log(`\nxid ${xid} · cleared ${cleared.length === 1 ? "1 stroke" : `${cleared.length} strokes`}`);
   if (added.length === 0) continue;
   const ms = Math.max(1, Math.round(Date.now() - skew - added[0]!.row.at.getTime()));
-  const xid = batch.txids[0] ?? "-";
-  const rows = added.length === 1 ? "1 row" : `${added.length} rows`;
-  console.log(`\nxid ${xid} · ${ms}ms (${rows})`);
-  for (const e of added) {
-    console.log(`  ${e.row.type.padEnd(14)} ${JSON.stringify(e.row.data)}`);
+  console.log(`\nxid ${xid} · ${ms}ms (${added.length === 1 ? "1 row" : `${added.length} rows`})`);
+  for (const { row } of added) {
+    const what = row.points.length === 1 ? "dot" : `${row.points.length} points`;
+    console.log(`  stroke ${String(row.id).padEnd(6)} ${row.color} ${row.width}px · ${what}`);
   }
 }
