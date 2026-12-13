@@ -302,6 +302,194 @@ const scenarios: Scenario[] = [
       return ops;
     },
   ),
+  // Ephemeral state's writers: each holds what its transaction wrote in that transaction's memory, and hands it to shared memory at its commit.
+  backend(
+    "backend-tracked-writes",
+    async (c, st) => {
+      await c.admin.query("drop table if exists lk_tracked");
+      await c.admin.query("create unlogged table lk_tracked (id int primary key, room int not null, n int not null, pad text)");
+      await c.admin.query("insert into lk_tracked select g, g % 10, 0, null from generate_series(1, 200) g");
+      await c.admin.query("select kyber.track('lk_tracked')");
+      // A live query, so that the worker runs and the rows queue for it.
+      st.r = c.client({ max: 1 });
+      st.live = await st.r.watch("select id, n from lk_tracked where room = 1 order by id", []);
+    },
+    async (_c, st) => {
+      let ops = 0;
+      for (let i = 0; i < 200; i++, ops++) await st.b.query("insert into lk_tracked values ($1, $1 % 10, $2, null) on conflict (id) do update set n = excluded.n", [1 + (i % 200), i]);
+      for (let i = 0; i < 20; i++, ops++)
+        await st.b.transaction(async (tx: any) => {
+          await tx.query("update lk_tracked set n = n + 1 where room = $1", [i % 10]);
+          await tx.transaction(async (sp: any) => {
+            await sp.query("update lk_tracked set n = n + 1 where room = $1", [(i + 1) % 10]);
+            throw new Error("rolled back");
+          }).catch(() => {});
+        });
+      // Out-of-line values, read in by the trigger, and a TRUNCATE.
+      for (let i = 0; i < 20; i++, ops++) await st.b.query("update lk_tracked set pad = (select string_agg(md5(random()::text), '') from generate_series(1, 100)) where id = $1", [1 + i]);
+      await st.b.query("update lk_tracked set pad = null where pad is not null");
+      await st.b.transaction(async (tx: any) => {
+        await tx.query("truncate lk_tracked");
+        await tx.query("insert into lk_tracked select g, g % 10, 0, null from generate_series(1, 200) g");
+      });
+      await st.live.sync({ timeout: 60_000 });
+      return ops + 2;
+    },
+    0.5,
+  ),
+  backend(
+    "backend-loss-window-writes",
+    async (c) => {
+      await c.admin.query("drop table if exists lk_window");
+      await c.admin.query("create table lk_window (id int primary key, n int not null)");
+      await c.admin.query("insert into lk_window select g, 0 from generate_series(1, 200) g");
+      await c.admin.query("select kyber.loss_window('lk_window', '5 ms')");
+    },
+    async (_c, st) => {
+      for (let i = 0; i < 300; i++) await st.b.query("update lk_window set n = n + 1 where id = $1", [1 + (i % 200)]);
+      return 300;
+    },
+    0.5,
+  ),
+  backend(
+    "backend-coalesced-writes",
+    async (c) => {
+      await c.admin.query("drop table if exists lk_coalesced");
+      await c.admin.query("create table lk_coalesced (id int primary key, n int not null, pad text)");
+      await c.admin.query("select kyber.loss_window('lk_coalesced', '5 ms', coalesced => true)");
+    },
+    async (_c, st) => {
+      let ops = 0;
+      for (let i = 0; i < 200; i++, ops++) await st.b.query("insert into lk_coalesced values ($1, $2, null) on conflict (id) do update set n = excluded.n, pad = excluded.pad", [1 + (i % 100), i]);
+      for (let i = 0; i < 20; i++, ops++) await st.b.query("delete from lk_coalesced where id = $1", [1 + i * 5]);
+      // Several in one transaction, a savepoint's taken back, and a value stored out of line.
+      for (let i = 0; i < 20; i++, ops++)
+        await st.b.transaction(async (tx: any) => {
+          await tx.query("insert into lk_coalesced values ($1, 1, (select string_agg(md5(random()::text), '') from generate_series(1, 100))) on conflict (id) do update set n = excluded.n, pad = excluded.pad", [1 + i]);
+          await tx.transaction(async (sp: any) => {
+            await sp.query("insert into lk_coalesced values ($1, 2, null) on conflict (id) do update set n = excluded.n, pad = excluded.pad", [2 + i]);
+            throw new Error("rolled back");
+          }).catch(() => {});
+        });
+      return ops;
+    },
+    0.5,
+  ),
+  {
+    // Rows of tracked tables wait in shared memory for the worker, from many sessions at once, some rolled back: once each round is read, none waits.
+    name: "shm-tracked",
+    perOp: 64,
+    floor: 4 * 1024 * 1024,
+    async setup(c, st) {
+      await c.admin.query("drop table if exists lk_shm_tracked");
+      await c.admin.query("create unlogged table lk_shm_tracked (id int primary key, room int not null, pad text)");
+      await c.admin.query("select kyber.track('lk_shm_tracked')");
+      st.r = c.client({ max: 1 });
+      st.live = await st.r.watch("select room, count(*)::int as n from lk_shm_tracked group by room order by room", []);
+      st.w = c.client({ max: 16 });
+    },
+    async round(_c, st) {
+      // Mixed sizes, from a few bytes to tens of kB a transaction.
+      await Promise.all(
+        Array.from({ length: 16 }, async (_, w) => {
+          for (let i = 0; i < 25; i++) {
+            const size = [1, 4, 40, 400][(w + i) % 4]!;
+            await st.w.query("insert into lk_shm_tracked select g, g % 7, (select string_agg(md5(random()::text), '') from generate_series(1, $2::int)) from generate_series($1::int, $1::int + 3) g on conflict (id) do update set pad = excluded.pad", [w * 100 + (i % 20) * 4, size]);
+            if (i % 5 === 4) await st.w.transaction(async (tx: any) => {
+              await tx.query("delete from lk_shm_tracked where id between $1::int and $1::int + 99", [w * 100]);
+              throw new Error("rolled back");
+            }).catch(() => {});
+          }
+        }),
+      );
+      await st.live.sync({ timeout: 60_000 });
+      return 16 * 25;
+    },
+    async measure(c, st) {
+      const s = (await server(c.admin)) as any;
+      // A moment for the worker to take what the last transactions queued.
+      for (let i = 0; i < 50 && s.tracked?.waiting; i++) Object.assign(s, await server(c.admin));
+      return { value: (mapped(s.worker) ?? 0) + (s.tracked?.waiting ?? 0), series: { mapped: mapped(s.worker) ?? 0, waiting: s.tracked?.waiting ?? 0, queued: s.tracked?.queued ?? 0, whole: s.tracked?.whole ?? 0 } };
+    },
+    judge: (samples) => (samples.some((x) => x.series.waiting! > 0) ? "rows waited in shared memory with nothing left to write" : null),
+  },
+  {
+    // Coalesced writes wait in shared memory for the sweeper: once each round lands, none waits.
+    name: "shm-coalesced",
+    perOp: 64,
+    floor: 4 * 1024 * 1024,
+    async setup(c, st) {
+      await c.admin.query("drop table if exists lk_shm_coalesced");
+      await c.admin.query("create table lk_shm_coalesced (id int primary key, pad text)");
+      await c.admin.query("select kyber.loss_window('lk_shm_coalesced', '5 ms', coalesced => true)");
+      st.w = c.client({ max: 16 });
+    },
+    async round(c, st) {
+      await Promise.all(
+        Array.from({ length: 16 }, async (_, w) => {
+          for (let i = 0; i < 25; i++) {
+            const size = [1, 4, 40, 400][(w + i) % 4]!;
+            await st.w.query("insert into lk_shm_coalesced select g, (select string_agg(md5(random()::text), '') from generate_series(1, $2::int)) from generate_series($1::int, $1::int + 3) g on conflict (id) do update set pad = excluded.pad", [w * 100 + (i % 20) * 4, size]);
+          }
+        }),
+      );
+      // How long the sweeper takes to land a round's writes, up to 10 s: a slow drain is a number, one that never ends a finding.
+      const t0 = performance.now();
+      for (let i = 0; i < 500; i++) {
+        const s = (await server(c.admin)) as any;
+        if (!s.coalesced?.waiting) break;
+        await sleep(20);
+      }
+      st.drain = performance.now() - t0;
+      return 16 * 25;
+    },
+    async measure(c, st) {
+      const s = (await server(c.admin)) as any;
+      const sweeper = s.expiry?.sweeper ?? 0;
+      return { value: (sweeper ? (mapped(sweeper) ?? 0) : 0) + (s.coalesced?.waiting ?? 0), series: { mapped: sweeper ? (mapped(sweeper) ?? 0) : 0, waiting: s.coalesced?.waiting ?? 0, written: s.coalesced?.written ?? 0, dropped: s.coalesced?.dropped ?? 0, drain_ms: Math.round(st.drain ?? 0) } };
+    },
+    judge: (samples) => (samples.some((x) => x.series.waiting! > 0) ? "coalesced writes still waited with nothing left to write" : samples.some((x) => x.series.dropped! > 0) ? "coalesced writes were dropped" : null),
+  },
+  {
+    // The sweeper itself, deleting rows as they expire, round after round, its pid the same throughout.
+    name: "sweeper-expiry",
+    perOp: 64,
+    floor: 256 * 1024,
+    async setup(c, st) {
+      await c.admin.query("drop table if exists lk_expiring");
+      await c.admin.query("create table lk_expiring (id int primary key, ends timestamptz not null, pad text)");
+      await c.admin.query("create index on lk_expiring (ends)");
+      await c.admin.query("select kyber.expiry('lk_expiring', 'ends')");
+      // One row that outlives the run, so that the sweeper always has work and never ends.
+      await c.admin.query("insert into lk_expiring values (0, now() + interval '1 day', null)");
+      st.w = c.client({ max: 4 });
+      st.r = c.client({ max: 1 });
+      st.live = await st.r.watch("select count(*)::int as n from lk_expiring", []);
+      st.n = 1;
+    },
+    async round(_c, st) {
+      for (let i = 0; i < 10; i++) {
+        await st.w.query("insert into lk_expiring select g, clock_timestamp() + interval '20 ms', case when g % 7 = 0 then (select string_agg(md5(random()::text), '') from generate_series(1, 50)) end from generate_series($1::int, $1::int + 49) g", [st.n]);
+        st.n += 50;
+      }
+      for (let t = 0; t < 200; t++) {
+        if (((await st.w.query("select count(*)::int as n from lk_expiring")) as { n: number }[])[0]!.n === 1) break;
+        await sleep(25);
+      }
+      await st.live.sync({ timeout: 60_000 });
+      return 500;
+    },
+    async measure(c, st) {
+      const s = (await server(c.admin)) as any;
+      const pid = s.expiry?.sweeper;
+      if (!pid) return null;
+      st.pids = (st.pids ?? new Set()).add(pid);
+      const x = await contexts(c.admin, pid);
+      if (!x) return null;
+      return { value: x.used, series: { total: x.total, used: x.used, swept: s.expiry.swept, ...Object.fromEntries(Object.entries(x.byName).filter(([, v]) => v >= 4096)) } };
+    },
+    judge: (_s, st) => (st.pids?.size > 1 ? "the sweeper changed: the series is several processes'" : null),
+  },
   {
     // Connections that end in the middle of a call, or in a transaction holding requests: nothing of theirs may stay in the area.
     name: "shm-connections-die",

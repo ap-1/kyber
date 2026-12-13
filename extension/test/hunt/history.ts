@@ -19,7 +19,13 @@
 //
 //   env -u NODE_COMPAT nub extension/test/hunt/history.ts --url <url of a throwaway server's database> --oracle serial|invariants \
 //     --mode plain|streaming|chaos|prepared|held|overflow|crash [--seed 1] [--seeds 1] [--rounds 4] [--steps 16] [--writers 4] \
-//     [--only <regex of live query names>] [--repairs] [--log <server log>] [--out <directory>]
+//     [--only <regex of live query names>] [--repairs] [--tables logged|unlogged|mixed|loss-window] [--log <server log>] [--out <directory>]
+//
+// `--tables` says what the oracle's tables are: `logged`, the default; `unlogged`, each unlogged and tracked (kyber.track), so
+// that a transaction writing them alone writes no WAL but kyber's message; `mixed`, some of each, so that a transaction
+// writes both kinds; `loss-window`, each with a loss window (the preload is needed). The serial oracle's own log of
+// commits stays logged, and is written only where a mode reads it, so that most transactions write the tables alone.
+// A crash empties every unlogged table, a state no commit made: `crash` runs with `logged` and `loss-window` alone.
 //
 // Modes: `streaming` streams every transaction (`debug_logical_replication_streaming = immediate`, from 16) at the
 // smallest `logical_decoding_work_mem`; `chaos` terminates and cancels the worker at random moments; `prepared`
@@ -57,6 +63,7 @@ const { values: args } = parseArgs({
     log: { type: "string" },
     out: { type: "string", default: "/tmp/kyber-history" },
     "max-failures": { type: "string", default: "20" },
+    tables: { type: "string", default: "logged" },
   },
 });
 const url = args.url!;
@@ -64,6 +71,9 @@ const oracle = args.oracle!;
 const mode = args.mode!;
 if (!["serial", "invariants"].includes(oracle)) throw new Error(`--oracle is serial or invariants, not ${oracle}`);
 if (!["plain", "streaming", "chaos", "prepared", "held", "overflow", "crash"].includes(mode)) throw new Error(`no mode ${mode}`);
+const tables = args.tables!;
+if (!["logged", "unlogged", "mixed", "loss-window"].includes(tables)) throw new Error(`--tables is logged, unlogged, mixed or loss-window, not ${tables}`);
+if (mode === "crash" && (tables === "unlogged" || tables === "mixed")) throw new Error("a crash empties unlogged tables, a state no commit made: --mode crash runs with --tables logged or loss-window");
 mkdirSync(args.out!, { recursive: true });
 const only = args.only ? new RegExp(args.only) : null;
 
@@ -219,12 +229,12 @@ const runSeed = async (seed: number): Promise<number> => {
   let stopping = false;
 
   const fail = (kind: string, t: Tracked | null, detail: unknown) => {
-    const f = { kind, oracle, mode, seed, version, query: t ? { name: t.name, text: t.text, params: t.params, identity: t.identity } : undefined, detail, transactions: log.slice(-80) };
+    const f = { kind, oracle, mode, tables, seed, version, query: t ? { name: t.name, text: t.text, params: t.params, identity: t.identity } : undefined, detail, transactions: log.slice(-80) };
     failures.push(f);
-    const file = join(args.out!, `failure-${oracle}-${mode}-${seed}-${failures.length}.json`);
+    const file = join(args.out!, `failure-${oracle}-${mode}-${tables}-${seed}-${failures.length}.json`);
     writeFileSync(file, JSON.stringify(f, replacer, 1));
     // The whole history once a seed, for what the last 80 transactions leave out.
-    if (failures.length === 1) writeFileSync(join(args.out!, `log-${oracle}-${mode}-${seed}.json`), JSON.stringify(log, replacer, 1));
+    if (failures.length === 1) writeFileSync(join(args.out!, `log-${oracle}-${mode}-${tables}-${seed}.json`), JSON.stringify(log, replacer, 1));
     console.log(`FAILURE ${kind}: ${t?.name ?? ""} ${t?.text ?? ""} see ${file}`);
     if (failures.length >= Number(args["max-failures"]) && !stopping) {
       stopping = true;
@@ -274,8 +284,7 @@ const runSeed = async (seed: number): Promise<number> => {
   };
 
   // The schema, its rows, and a role that row-level security filters by a placeholder setting.
-  const schema = oracle === "serial" ? serialSchema(p) : invariantSchema(p);
-  for (const s of schema.split(/;\n/)) if (s.trim()) await admin.query(s);
+  for (const s of withTables(oracle === "serial" ? serialSchema(p) : invariantSchema(p), p, seed)) await admin.query(s);
 
   const specs = (oracle === "serial" ? serialSpecs(p) : invariantSpecs(p)).filter((s) => !only || only.test(s.name));
   const lives: Tracked[] = [];
@@ -292,7 +301,7 @@ const runSeed = async (seed: number): Promise<number> => {
     }),
   );
   lives.sort((a, b) => (a.name < b.name ? -1 : 1));
-  console.log(`seed ${seed} (${oracle}, ${mode}, ${version}): ${lives.length} live of ${specs.length}`);
+  console.log(`seed ${seed} (${oracle}, ${mode}, ${tables}, ${version}): ${lives.length} live of ${specs.length}`);
 
   // The history: after each commit, every live query's fresh result.
   const commitIndex = new Map<string, number>();
@@ -356,6 +365,8 @@ const runSeed = async (seed: number): Promise<number> => {
     let kept: Set<number>;
     try {
       await pg.begin(async (sql) => {
+        // Set here, so that a loss window on the log does not make this commit asynchronous too.
+        await sql.unsafe("set local synchronous_commit = on");
         await sql.unsafe(`insert into ${p}_log values (0)`);
         await sql.unsafe(`delete from ${p}_log where n = 0`);
       });
@@ -399,7 +410,7 @@ const runSeed = async (seed: number): Promise<number> => {
           // Whether the database breaks it too, read as soon as this turn lets: a write of the fuzzer's own, or a state no commit made.
           const at = failures.length;
           void fresh(t).then(
-            (rows) => writeFileSync(join(args.out!, `failure-${oracle}-${mode}-${seed}-${at}.fresh.json`), JSON.stringify({ why: t.check?.(rows) ?? "holds", rows }, replacer, 1)),
+            (rows) => writeFileSync(join(args.out!, `failure-${oracle}-${mode}-${tables}-${seed}-${at}.fresh.json`), JSON.stringify({ why: t.check?.(rows) ?? "holds", rows }, replacer, 1)),
             () => {},
           );
         }
@@ -576,8 +587,10 @@ const runSeed = async (seed: number): Promise<number> => {
           await run("set local synchronous_commit = off");
           unsynced = true;
         }
+        // Every table has a loss window, the log among them: the commit does not wait for its flush either.
+        if (tables === "loss-window" && kind !== "held") unsynced = true;
         txid = ((await c.unsafe("select pg_current_xact_id()::text as x")) as unknown as { x: string }[])[0]!.x;
-        await c.unsafe(`insert into ${p}_log values (${id})`);
+        if (logEach || kind === "held") await c.unsafe(`insert into ${p}_log values (${id})`);
         const alone = kind !== "plain";
         const count = kind === "overflow" || (kind === "prepared" && r.chance(0.3)) ? 66 + r.int(30) : 1 + r.int(5);
         for (let i = 0; i < count; i++) {
@@ -918,6 +931,23 @@ insert into ${p}_pr select i, case when i % 2 = 0 then i + 1 else i - 1 end, (i 
 analyze ${p}_acc, ${p}_own, ${p}_item, ${p}_pr;
 `;
 
+/** The tables --tables makes unlogged and tracked, or gives a loss window, by oracle. The serial oracle's log stays logged, and in `loss-window` has a window too, so that a commit writing it waits no more than one writing the rest. */
+const persisted: Record<string, Record<string, string[]>> = {
+  serial: { unlogged: ["acc", "own", "item", "pr"], mixed: ["acc", "item"], "loss-window": ["acc", "own", "item", "pr", "log"] },
+  invariants: { unlogged: ["led", "own", "pr", "par", "kid"], mixed: ["led", "pr", "kid"], "loss-window": ["led", "own", "pr", "par", "kid"] },
+};
+/** The serial oracle's log is written only where something reads it: a crash, a commit held back, and `logged` and `loss-window`, as before --tables. */
+const logEach = tables === "logged" || tables === "loss-window" || mode === "crash";
+/** A schema's statements, its tables as --tables has them. */
+const withTables = (schema: string, p: string, seed: number): string[] => {
+  const statements = schema.split(/;\n/).filter((s) => s.trim());
+  const names = persisted[oracle]![tables];
+  if (!names) return statements;
+  if (tables === "loss-window") return [...statements, ...names.map((t, i) => `select kyber.loss_window('${p}_${t}', '${1 + ((seed * 7 + i * 13) % 50)} ms')`)];
+  const unlogged = new RegExp(`^create table (${p}_(?:${names.join("|")})) `, "m");
+  return [...statements.map((s) => s.replace(unlogged, "create unlogged table $1 ")), ...names.map((t) => `select kyber.track('${p}_${t}')`)];
+};
+
 const dropSchema = (p: string) => [`drop table if exists ${p}_acc, ${p}_own, ${p}_item, ${p}_pr, ${p}_log, ${p}_led, ${p}_par, ${p}_kid cascade`];
 
 const generic = { plan_cache_mode: "force_generic_plan" };
@@ -1249,8 +1279,8 @@ const invariantGrammar = (p: string): ((r: Rng, run: Run) => Promise<void>)[] =>
 const firstSeed = Number(args.seed);
 const began = Date.now();
 for (let s = firstSeed; s < firstSeed + Number(args.seeds); s++) totalFailures += await runSeed(s);
-const summary = { oracle, mode, seeds: Number(args.seeds), from: firstSeed, failures: totalFailures, seconds: Math.round((Date.now() - began) / 1000), ...totals };
+const summary = { oracle, mode, tables, seeds: Number(args.seeds), from: firstSeed, failures: totalFailures, seconds: Math.round((Date.now() - began) / 1000), ...totals };
 console.log(`summary ${JSON.stringify(summary)}`);
-writeFileSync(join(args.out!, `summary-${oracle}-${mode}-${firstSeed}.json`), JSON.stringify(summary, null, 1));
+writeFileSync(join(args.out!, `summary-${oracle}-${mode}-${tables}-${firstSeed}.json`), JSON.stringify(summary, null, 1));
 // A run in which no change took the delta path tested runs alone.
 process.exit(totalFailures ? 1 : 0);
