@@ -1,24 +1,32 @@
-import { CamelCasePlugin, DeduplicateJoinsPlugin, type Kysely, type KyselyPlugin, QueryCreator, type QueryExecutor, WithSchemaPlugin } from "kysely";
-import { kyselyResults } from "./orm.ts";
+import * as kysely from "kysely";
+import { type Kysely, type KyselyPlugin, QueryCreator, type QueryExecutor } from "kysely";
+import { type KyselyRead, kyselyReads } from "./orm.ts";
 
-/** Build selects with the database's executor, including its result plugins. */
+/**
+ * Builds selects that `watch` takes, with the database's executor and plugins: `watch` maps each row
+ * a live query delivers as those plugins map an awaited query's rows.
+ */
 export function liveQueries<DB>(db: Kysely<DB>): QueryCreator<DB> {
   return new QueryCreator({ executor: tracked(db.getExecutor()) });
 }
 
-// Select builders hide their executor. Remember the plugins on the compiled query, not the
-// database: withPlugin on a builder can give two selects on one database different results.
+// A select builder hides its executor. Record what maps the rows on each compiled query, not on
+// the database: withPlugin on one select gives it plugins another select of the database lacks.
 function tracked(executor: QueryExecutor): QueryExecutor {
   return {
-    get adapter() { return executor.adapter; },
-    get plugins() { return executor.plugins; },
+    get adapter() {
+      return executor.adapter;
+    },
+    get plugins() {
+      return executor.plugins;
+    },
     transformQuery: executor.transformQuery.bind(executor),
     executeQuery: executor.executeQuery.bind(executor),
     provideConnection: executor.provideConnection.bind(executor),
     stream: executor.stream.bind(executor),
-    compileQuery(node, id) {
-      const query = executor.compileQuery(node, id);
-      kyselyResults.set(query, () => resultMapper(executor.plugins));
+    compileQuery(node, queryId) {
+      const query = executor.compileQuery(node, queryId);
+      kyselyReads.set(query, readOf(executor));
       return query;
     },
     withConnectionProvider: (provider) => tracked(executor.withConnectionProvider(provider)),
@@ -29,20 +37,64 @@ function tracked(executor: QueryExecutor): QueryExecutor {
   };
 }
 
-// Kysely awaits transformResult on the entire result. A watch can decode just the rows a
-// commit changed. Only transforms known to act synchronously on each row are equivalent.
-function resultMapper(plugins: readonly KyselyPlugin[]) {
+// Plugins whose transformResult returns the result it is given. SafeNullComparisonPlugin is new in Kysely 0.29.
+const unchanged = new Set(
+  ([kysely.WithSchemaPlugin, kysely.DeduplicateJoinsPlugin, kysely.HandleEmptyInListsPlugin, (kysely as { SafeNullComparisonPlugin?: unknown }).SafeNullComparisonPlugin] as ({ prototype: KyselyPlugin } | undefined)[])
+    .filter((c) => c !== undefined)
+    .map((c) => c.prototype.transformResult),
+);
+
+const reads = new WeakMap<QueryExecutor, KyselyRead | Error>();
+
+function readOf(executor: QueryExecutor): KyselyRead | Error {
+  let read = reads.get(executor);
+  if (!read) reads.set(executor, (read = readOfPlugins(executor)));
+  return read;
+}
+
+/**
+ * How an executor's plugins map a result's rows, as a mapping of each row alone. Kysely awaits
+ * transformResult on the whole result, and a live query reads only the rows a commit changed, so it
+ * takes only plugins known to map each row alone, at once, and refuses the rest with the reason.
+ */
+function readOfPlugins(executor: QueryExecutor): KyselyRead | Error {
+  if (!(executor.adapter instanceof kysely.PostgresAdapter)) return new TypeError("watch takes a select of a PostgreSQL Kysely: this one's dialect is another database's");
+  const keys: object[] = [];
   const maps: ((row: unknown) => unknown)[] = [];
-  for (const plugin of plugins) {
-    if (plugin.transformResult === WithSchemaPlugin.prototype.transformResult ||
-        plugin.transformResult === DeduplicateJoinsPlugin.prototype.transformResult) continue;
-    if (plugin instanceof CamelCasePlugin && plugin.transformResult === CamelCasePlugin.prototype.transformResult) {
+  for (const plugin of executor.plugins) {
+    const transform = plugin.transformResult;
+    if (unchanged.has(transform)) continue;
+    if (plugin instanceof kysely.CamelCasePlugin && transform === kysely.CamelCasePlugin.prototype.transformResult) {
+      // transformResult maps each row with mapRow, which a subclass may override, as its camelCase.
       const camel = plugin as unknown as { mapRow(row: unknown): unknown };
+      keys.push(plugin);
       maps.push((row) => camel.mapRow(row));
+    } else if (plugin instanceof kysely.ParseJSONResultsPlugin && transform === kysely.ParseJSONResultsPlugin.prototype.transformResult) {
+      // Kysely 0.28 keeps its options as `opt`.
+      const options = plugin.options ?? (plugin as { opt?: kysely.ParseJSONResultsPluginOptions }).opt ?? {};
+      // A shouldParse of its own is given each value's path, which starts at the row's index in the
+      // whole result, and its errors fail the awaited query, where a live query maps changed rows alone.
+      if (options.shouldParse) return refuse(plugin, "with its own shouldParse, which is given each row's index in the whole result");
+      // Mapping a row in place gives what a new row would have: each row decoded is a new object.
+      const parse = new kysely.ParseJSONResultsPlugin({ ...options, objectStrategy: "in-place" });
+      keys.push(plugin);
+      maps.push((row) => {
+        const rows = [row];
+        // Its transformResult does all its work before it returns, in place.
+        void parse.transformResult({ queryId: { queryId: "" } as kysely.QueryId, result: { rows } } as Parameters<KyselyPlugin["transformResult"]>[0]);
+        return rows[0];
+      });
     } else {
-      throw new TypeError(`Cannot watch a Kysely query with ${plugin.constructor.name}.transformResult: a live query needs a known row-by-row mapping, not a transform of the whole result`);
+      return refuse(plugin, "");
     }
   }
-  if (!maps.length) return {};
-  return { map: (row: unknown) => maps.reduce((value, map) => map(value), row) };
+  if (!maps.length) return { keys, rowwise: true };
+  return { keys, rowwise: true, map: maps.length === 1 ? maps[0] : (row) => maps.reduce((value, map) => map(value), row) };
+}
+
+function refuse(plugin: KyselyPlugin, why: string): TypeError {
+  const name = (plugin as { constructor?: { name?: string } }).constructor?.name || "a plugin";
+  return new TypeError(
+    `watch cannot apply ${name}.transformResult${why ? ` ${why}` : ""}: a live query maps the rows a commit changes, one at a time, so it applies only the plugins known to map each row alone (CamelCasePlugin, ParseJSONResultsPlugin) and those that leave results as they are. Build the select from liveQueries(db.withoutPlugins()), adding back the plugins it needs`,
+  );
 }
