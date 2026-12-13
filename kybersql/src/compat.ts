@@ -24,7 +24,7 @@
 // applies those to every row it reads; their rows are read as the instance reads an awaited query's.
 import { readFile } from "node:fs";
 import pg from "postgres";
-import { type As, beginsTransaction, castParameters, control, endsTransaction, execute, type Field, type Link, type Naming, type PgClient, refuse, SESSION_RESET, statementsIn, writes } from "./client.ts";
+import { type As, beginsTransaction, castParameters, control, endsTransaction, execute, type Field, type Link, type Naming, type PgClient, type PgHandle, refuse, SESSION_RESET, statementsIn, writes } from "./client.ts";
 import { type Connection, Connections } from "./connections.ts";
 import { ConnectionError, translate } from "./errors.ts";
 import { close, type Identity, identityOf, putBack, settled } from "./identity.ts";
@@ -93,7 +93,7 @@ interface Parsed {
   connection: Record<string, string>;
   parsers: Record<number, ((x: string) => unknown) & { identity?: boolean }>;
   serializers: Record<number, (x: unknown) => unknown>;
-  types?: Record<string, { to?: number; from?: readonly number[] }>;
+  types?: Record<string, pg.PostgresType>;
   transform: {
     undefined?: unknown;
     column: { from?: (name: string) => string };
@@ -241,6 +241,7 @@ interface Parts {
   readonly manager: LiveManager;
   /** kybersql's own pool beside the instance, with no `transform` or `types` of the caller's. */
   readonly own: Link;
+  readonly types: ReturnType<typeof liveTypes>;
   readonly lanes: Lanes;
   readonly replicas: Replicas | undefined;
   /** Whether `end()` has been called: a query is then left to postgres.js, which refuses it. */
@@ -404,7 +405,7 @@ export function postgres(a?: string | Options, b?: Options): Sql<{}> {
   if (routed && !watchUrl) manager.warm();
   const probe = inner.unsafe("") as Query;
   const connections = new Connections(own.sql, proxyLapse);
-  const parts: Parts = { pg: inner, base: probe.handler, Query: probe.constructor as Parts["Query"], manager, own, lanes, replicas, ending: false, prepareWrites, isolateCancels, connections };
+  const parts: Parts = { pg: inner, base: probe.handler, Query: probe.constructor as Parts["Query"], manager, own, types: liveTypes(inner), lanes, replicas, ending: false, prepareWrites, isolateCancels, connections };
   const end = async (o?: { timeout?: number }) => {
     parts.ending = true;
     // postgres.js's end first, which refuses every query after it and holds to `timeout`, the lanes' statements included.
@@ -720,6 +721,35 @@ async function reservedAs(p: Parts, as: As, identity: Identity, watch: WatchFn):
 
 // ---- Live queries ----------------------------------------------------------------------------
 
+/**
+ * postgres.js shares its type registry with its replication client. Use that same registry for
+ * live rows: loading a second snapshot would read a type created after the first as an array in
+ * one query and as text in the other. Read the catalog on the connection that has the rows,
+ * never through the application pool: a caller can hold its last connection until a watch or a
+ * sync finishes. Nor can a reader holding a connection queue behind a load waiting for it.
+ */
+function liveTypes(sql: PgSql) {
+  if (sql.options.fetch_types === false) return;
+  const types: {
+    named: boolean;
+    unknown(oids: number[]): boolean;
+    load(run: (text: string) => Promise<unknown>): Promise<unknown>;
+  } = sql.subscribe.sql.options.shared_types;
+  const load = types.load;
+  let loaded = false;
+  types.load = async (run) => {
+    if (loaded) return;
+    await load(run);
+    loaded = true;
+  };
+  return {
+    named: types.named,
+    async learn(h: PgHandle, oids?: number[]) {
+      if (!loaded && (!oids || types.unknown(oids))) await types.load((text) => h.unsafe(text));
+    },
+  };
+}
+
 /** `.watch()` for the queries of an `sql`: as its client's role, or as `identity`. */
 function watcher(p: Parts, identity: Identity | undefined): WatchFn {
   return function watch(this: Query, options?: object) {
@@ -737,14 +767,23 @@ async function liveStatement(p: Parts, q: Query): Promise<Statement<unknown[]>> 
   if (q.parts || q.cursorFn || q.cursorRows || q.forEachFn || q.streaming || q.onlyDescribe)
     throw new TypeError("A live query is a query's rows: a batch, a cursor, forEach, a stream and describe cannot be watched");
   if (q.isRaw) throw new TypeError("A live query's rows are objects: a query with .values() or .raw() cannot be watched");
+  if (p.types?.named) await p.types.learn(p.own.sql);
   const built = q.build();
   const options = q.handler.options;
-  // Described on the instance, whose types are loaded once it has connected, so that its parsers know the database's.
   // A text the server cannot prepare (two statements, a syntax error) is subscribed as it is, for kyber's verdict on it.
-  const describe = () => copyOn(p.pg, q).describe().then((d) => d.types, () => undefined);
-  // With no parameters, the result itself tells us whether there are database types to learn.
-  const needsTypes = built.values.length || Object.values(options.types ?? {}).some((t) => typeof t.to === "string" || t.from?.some((oid) => typeof oid === "string"));
-  const oids = needsTypes ? (await describe()) ?? built.oids : built.oids;
+  let oids = built.oids;
+  if (built.values.length) {
+    // A warm connection saves a handshake. Choose it at dispatch, not while building the
+    // query: reserve() can take the last one in the microtask before postgres.js sends it.
+    const description = copyOn(p.pg, q);
+    description.handler = Object.assign((x: Query) => {
+      const { idle, waiting } = p.pg.stats;
+      x.handler = idle && !waiting ? p.base : handlerOf(p.own.sql as unknown as PgSql);
+      x.handler(x);
+    }, p.base);
+    oids = await description.describe().then((d) => d.types, () => built.oids);
+    if (oids.some((oid) => oid >= FIRST_NORMAL_OID)) await p.types?.learn(p.own.sql, oids);
+  }
   const params = built.values.map((v, i) => {
     if (v === null || v === undefined) return null;
     const serialize = options.serializers[oids[i]!];
@@ -755,12 +794,7 @@ async function liveStatement(p: Parts, q: Query): Promise<Statement<unknown[]>> 
   const own = q.ownParsers;
   // Live queries of this instance with the same text and values share a subscription where they read rows alike: by its parsers and transforms, or a query's own parsers.
   const statement: Statement<unknown[]> = { text, params, decode: (rows, fields) => readRows(rows, fields, options, own), source: (own as object | undefined) ?? options, rowwise: true };
-  if (!needsTypes) {
-    statement.learn = async (fields) => {
-      if (fields.some((f) => f.type >= FIRST_NORMAL_OID)) await describe();
-      delete statement.learn;
-    };
-  }
+  statement.learn = (fields, h) => (fields.some((f) => f.type >= FIRST_NORMAL_OID) ? p.types?.learn(h, fields.map((f) => f.type)) : undefined);
   return statement;
 }
 
@@ -798,7 +832,7 @@ function asParameter(x: unknown): string | null {
 
 /** Whether the instance's `types` read a bytea themselves, which postgres.js then reads as text, never in binary. */
 function ownsBytea(options: Parsed): boolean {
-  return Object.values(options.types ?? {}).some((t) => [t.to, ...(t.from ?? [])].includes(17));
+  return Object.values(options.types ?? {}).some((t) => t.to === 17 || t.from === 17 || (Array.isArray(t.from) && t.from.includes(17)));
 }
 
 const byteaOf = decoderFor(17) as (x: string) => Uint8Array;

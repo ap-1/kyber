@@ -399,6 +399,61 @@ describe("the postgres.js-compatible sql", { skip }, () => {
       }
     });
 
+    test("a full application pool cannot hold up live types, another watch's updates or sync", { timeout: 10_000 }, async () => {
+      await sql`create table compat_busy (id int primary key)`;
+      const c = postgres(db, { max: 1 });
+      try {
+        await using live = await c`select id from compat_busy`.watch();
+        const r = await c.reserve();
+        try {
+          await using moods = await r`select array['happy']::mood[] as moods`.watch();
+          assert.deepEqual(moods.data, [{ moods: ["happy"] }]);
+          await sql`insert into compat_busy values (1)`;
+          await live.sync();
+          assert.deepEqual(live.data, [{ id: 1 }]);
+          await using param = await r`select ${["sad"]}::mood[] as moods`.watch();
+          assert.deepEqual(param.data, [{ moods: ["sad"] }]);
+        } finally {
+          r.release();
+        }
+      } finally {
+        await c.end();
+        await sql`drop table compat_busy`;
+      }
+    });
+
+    test("a reservation taking the last idle connection while a watch starts cannot strand its parameters", { timeout: 10_000 }, async () => {
+      const c = postgres(db, { max: 1, types: { whole: { from: 23, parse: Number } } });
+      try {
+        await c`select 1`;
+        const reserving = c.reserve();
+        const watching = later(c`select ${1}::int as n`.watch());
+        const r = await reserving;
+        try {
+          await using live = await watching;
+          assert.deepEqual(live.data, [{ n: 1 }]);
+        } finally {
+          r.release();
+        }
+      } finally {
+        await c.end();
+      }
+    });
+
+    test("named parsers work on a first watch, and fetch_types: false leaves a database array as text", async () => {
+      const named = postgres(db, { types: { mood: { from: "mood", parse: (s: string) => s.toUpperCase() } } });
+      const text = postgres(db, { fetch_types: false });
+      try {
+        await using parsed = await named`select array['happy']::mood[] as moods`.watch();
+        assert.deepEqual(parsed.data, [{ moods: ["HAPPY"] }]);
+        await using raw = await text`select array['happy']::mood[] as moods`.watch();
+        assert.deepEqual(raw.data, [{ moods: "{happy}" }]);
+      } finally {
+        await named.end();
+        await text.end();
+      }
+    });
+
     test("a query's own parsers read its live rows, as they read its awaited ones", async () => {
       const query = () => sql`select 1.50::numeric as n, 2::int4 as i`.parsers({ 1700: (x: string) => `text:${x}` });
       const awaited = await query();
@@ -508,6 +563,22 @@ describe("the postgres.js-compatible sql", { skip }, () => {
       } finally {
         await c`drop type if exists compat_late`;
         await c.end();
+      }
+    });
+
+    test("a live query that learns types first shares the snapshot with awaited queries", async () => {
+      const c = postgres(db, { max: 1 });
+      try {
+        await using first = await c`select array['happy']::mood[] as m`.watch();
+        assert.deepEqual(first.data, [{ m: ["happy"] }]);
+        await sql`create type compat_after_live as enum ('x')`;
+        const query = () => c`select array['x']::compat_after_live[] as v`;
+        assert.deepEqual([...(await query())], [{ v: "{x}" }]);
+        await using second = await query().watch();
+        assert.deepEqual(second.data, [{ v: "{x}" }]);
+      } finally {
+        await c.end();
+        await sql`drop type if exists compat_after_live`;
       }
     });
 
