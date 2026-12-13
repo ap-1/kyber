@@ -174,6 +174,7 @@ typedef struct KyberPending
 	uint64		xids[KYBER_PROOF_PENDING];
 } KyberPending;
 extern KyberPending *kyber_decoder_pending(struct LogicalDecodingContext *ctx);
+extern Size kyber_decoder_key_bytes(struct LogicalDecodingContext *ctx);
 extern Size kyber_decoder_bytes(struct LogicalDecodingContext *ctx, int64 id);
 extern bool kyber_decoder_delta(struct LogicalDecodingContext *ctx, int64 id, const Oid *relids, int nrelids, int nkeys, const AttrNumber *keyatts, const Oid *keytypes);
 extern bool kyber_decoder_delta_sec(struct LogicalDecodingContext *ctx, int64 id, int sec_idx, const Oid *relids, int nrelids, int nkeys, const AttrNumber *keyatts, const Oid *keytypes);

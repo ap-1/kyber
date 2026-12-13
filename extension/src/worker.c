@@ -3129,7 +3129,7 @@ static bool caches_fill_budget(void);
 static Size
 budget_used(void)
 {
-	return held + rest;
+	return held + rest + (dctx ? kyber_decoder_key_bytes(dctx) : 0);
 }
 
 static Size plan_bytes(SPIPlanPtr plan);
@@ -3308,6 +3308,13 @@ budget_walk(void)
 
 	decoding = dctx ? MemoryContextMemAllocated(dctx->reorder->context, true) : 0;
 	all = all > decoding ? all - decoding : 0;
+	/* Shared dictionaries are charged as they grow, not again here. */
+	if (dctx)
+	{
+		Size		keys = kyber_decoder_key_bytes(dctx);
+
+		all = all > keys ? all - keys : 0;
+	}
 	rest = all > held ? all - held : 0;
 	grown = 0;
 }
@@ -12652,7 +12659,7 @@ recycle_if_due(void)
 	/* Memory that no context holds, which no walk sees: malloc's, past every context and the larger of the budget and 256 MB, once malloc has given back what it can. Read once a second. */
 	if (outside == 0 && TimestampDifferenceExceeds(checked, now, 1000))
 	{
-		Size		contexts = rest + held + decoding;
+		Size		contexts = budget_used() + decoding;
 		Size		line = limit > 0 ? Max(limit, RECYCLE_ANON_FLOOR) : RECYCLE_NO_LIMIT;
 		Size		anon;
 
@@ -12688,7 +12695,7 @@ recycle_if_due(void)
 				 errdetail("Time zones, custom settings' names and compiled functions a rerun used are kept for good. Its clients subscribe again, each result delivered whole; another worker ends this way no sooner than %d minutes from now.", RECYCLE_EVERY_MS / 60000)));
 	else
 		ereport(WARNING,
-				(errmsg("kyber's worker ends: it holds %zu kB outside any memory context, past the %zu kB its contexts hold", unaccounted / 1024, (rest + held + decoding) / 1024),
+				(errmsg("kyber's worker ends: it holds %zu kB outside any memory context, past the %zu kB its contexts hold", unaccounted / 1024, (budget_used() + decoding) / 1024),
 				 errdetail("Its clients subscribe again, each result delivered whole; another worker ends this way no sooner than %d minutes from now. Its memory contexts follow in this log.", RECYCLE_EVERY_MS / 60000)));
 	SpinLockAcquire(&shared->mutex);
 	my_db->recycles++;

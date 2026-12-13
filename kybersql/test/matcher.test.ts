@@ -60,6 +60,135 @@ describe("the index by value", { skip }, () => {
     });
   }
 
+  test("shared composite keys survive dictionary growth, removal and reuse", async () => {
+    await sql.query("create table m_keys (tenant int, id text, k int, primary key (tenant,id))");
+    await sql.query("create index on m_keys (k)");
+    await sql.query("insert into m_keys select 1, md5(g::text), g % 100 from generate_series(1,5000) g");
+    await sql.query("analyze m_keys");
+    const text = "select id from m_keys where k = 1 and tenant > $1 order by id";
+    const lives = await Promise.all(Array.from({ length: 17 }, (_, i) => sql.watch<{ id: string }>(text, [-i])));
+    for (let round = 0; round < 8; round++) {
+      await lives.splice((round * 7) % lives.length, 1)[0]!.close();
+      await sql.transaction(async tx => {
+        await tx.query("delete from m_keys where k = 1");
+        await tx.query(`insert into m_keys select 1, md5('new-${round}-' || g), 1 from generate_series(1,100) g`);
+        await tx.query("update m_keys set id = md5(id) where k = 1");
+      });
+      const fresh = await sql.query<{ id: string }>(text, [0]);
+      for (const live of lives) {
+        await live.sync();
+        assert.deepEqual(live.data, [...fresh]);
+      }
+    }
+    await Promise.all(lives.map(live => live.close()));
+  });
+
+  test("row keys of every shape stay exact through updates, key changes and deletes, in the index by key and off it", async () => {
+    // Each key column type packs to its own shape: a fixed width, a text of any length, a composite longer than a key's slot holds inline (22 bytes).
+    const keys = [
+      { name: "int", type: "int", value: (i: number) => String(i) },
+      { name: "bigint", type: "bigint", value: (i: number) => String(9_000_000_000 + i * 7) },
+      { name: "uuid", type: "uuid", value: (i: number) => `00000000-0000-4000-8000-${i.toString(16).padStart(12, "0")}` },
+      { name: "text", type: "text", value: (i: number) => "k".repeat(i % 9) + i },
+      { name: "bytea", type: "bytea", value: (i: number) => "\\x" + (i * 2654435761 % 2 ** 32).toString(16).padStart(8, "0").repeat(1 + (i % 3)) },
+      { name: "uuid and text", type: "uuid", value: (i: number) => `00000000-0000-4000-8000-${i.toString(16).padStart(12, "0")}`, second: (i: number) => "second-" + i },
+    ];
+    let seed = 7;
+    const rand = (n: number) => ((seed = (seed * 1103515245 + 12345) % 2 ** 31), (seed >> 8) % n);
+    for (const key of keys) {
+      const table = "m_key_" + key.name.replace(/ /g, "_");
+      const pk = key.second ? "k, k2" : "k";
+      await sql.query(`create table ${table} (k ${key.type}, ${key.second ? "k2 text, " : ""}g int not null, n int not null, primary key (${pk}))`);
+      await sql.query(`create index on ${table} (g)`);
+      const insert = async (i: number, g: number) => sql.query(`insert into ${table} (${pk}, g, n) values ($1${key.second ? ", $4" : ""}, $2, $3)`, key.second ? [key.value(i), g, i % 10, key.second(i)] : [key.value(i), g, i % 10]);
+      for (let i = 0; i < 400; i++) await insert(i, i % 20);
+      await sql.query(`analyze ${table}`);
+      // In the index by key: an equality on g, each group's rows shared by the queries on it with any threshold. Off it: a range with no equality.
+      const statements = [
+        ...Array.from({ length: 12 }, (_, i) => ({ text: `select ${pk}, n from ${table} where g = $1 and n >= $2 order by ${pk}`, params: [i % 4, i % 3] })),
+        ...Array.from({ length: 4 }, (_, i) => ({ text: `select ${pk}, g from ${table} where n between $1 and $2 order by ${pk}`, params: [i, i + 2] })),
+      ];
+      const lives = await Promise.all(statements.map((s) => sql.watch<Record<string, unknown>>(s.text, s.params)));
+      let next = 400;
+      for (let round = 0; round < 40; round++) {
+        const i = rand(next);
+        const where = key.second ? `k = $1 and k2 = $2` : `k = $1`;
+        const at = key.second ? [key.value(i), key.second(i)] : [key.value(i)];
+        switch (rand(5)) {
+          case 0: await sql.query(`update ${table} set n = ${rand(10)} where ${where}`, at); break;
+          case 1: await sql.query(`update ${table} set g = ${rand(6)} where ${where}`, at); break;
+          case 2: await sql.query(`update ${table} set k = $${at.length + 1} where ${where}`, [...at, key.value(next++)]); break;
+          case 3: await sql.query(`delete from ${table} where ${where}`, at); break;
+          default: await insert(next, rand(6)); next++; break;
+        }
+        if (round % 4 === 3)
+          for (let s = 0; s < statements.length; s++) {
+            await lives[s]!.sync();
+            assert.deepEqual(lives[s]!.data, [...(await sql.query(statements[s]!.text, statements[s]!.params))], `${key.name}, round ${round}: ${statements[s]!.text} ${statements[s]!.params}`);
+          }
+      }
+      await Promise.all(lives.map((l) => l.close()));
+    }
+  });
+
+  test("the index by key gives its room back once the queries that grew it close, and the query left still hears its rows", async () => {
+    await sql.query("create table m_room (id int primary key, owner int not null, n int not null default 0)");
+    await sql.query("create index on m_room (owner)");
+    await sql.query("insert into m_room select g, g / 100, 0 from generate_series(0, 30099) g");
+    await sql.query("analyze m_room");
+    const memory = async () => JSON.parse(((await sql.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s).memory as number;
+    // The worker's walk of its contexts comes once a second.
+    const settled = async () => (await sleep(1300), memory());
+    const text = "select id, n from m_room where owner = $1 order by id";
+    const kept = await sql.watch<{ id: number; n: number }>(text, [300]);
+    const base = await settled();
+    const burst = await Promise.all(Array.from({ length: 300 }, (_, i) => sql.watch<{ id: number; n: number }>(text, [i])));
+    const grown = (await settled()) - base;
+    await Promise.all(burst.map((l) => l.close()));
+    const left = (await settled()) - base;
+    assert.ok(left < grown / 8, `the worker grew by ${grown} bytes for 30,000 keys and still holds ${left} of them`);
+    await sql.query("update m_room set n = n + 1 where id = 30005");
+    await sql.query("delete from m_room where id = 30007");
+    await kept.sync();
+    assert.deepEqual(kept.data, [...(await sql.query(text, [300]))]);
+    await kept.close();
+  });
+
+  test("identities under row-level security that read the same rows each hear every change to them", async () => {
+    await sql.query("do $$ begin if not exists (select from pg_roles where rolname = 'm_reader') then create role m_reader nologin; end if; end $$");
+    await sql.query("create table m_team (uid int, team int, primary key (uid, team))");
+    await sql.query("create table m_doc (id uuid primary key, team int not null, n int not null default 0)");
+    await sql.query("create index on m_doc (team)");
+    await sql.query("insert into m_doc select ('00000000-0000-4000-8000-' || lpad(to_hex(g), 12, '0'))::uuid, g % 3, 0 from generate_series(1, 900) g");
+    await sql.query("insert into m_team select u, u % 2 from generate_series(0, 199) u");
+    await sql.query("insert into m_team select u, 2 from generate_series(0, 199, 5) u");
+    await sql.query("alter table m_doc enable row level security");
+    await sql.query("create policy member on m_doc using (team in (select team from m_team where uid = current_setting('app.uid')::int))");
+    await sql.query("grant select on m_doc, m_team to m_reader");
+    await sql.query("analyze m_doc, m_team");
+    const text = "select id, n from m_doc where team = $1 order by id";
+    const as = (uid: number) => sql.as({ role: "m_reader", settings: { "app.uid": String(uid) } });
+    const watched = Array.from({ length: 200 }, (_, uid) => ({ uid, team: [uid % 2, 2][uid % 3 === 0 ? 1 : 0]! }));
+    const lives = await Promise.all(watched.map((w) => as(w.uid).watch<{ id: string; n: number }>(text, [w.team])));
+    const compare = async (what: string) => {
+      for (let i = 0; i < watched.length; i += 7) {
+        await lives[i]!.sync();
+        assert.deepEqual(lives[i]!.data, [...(await as(watched[i]!.uid).query(text, [watched[i]!.team]))], `${what}: identity ${watched[i]!.uid}`);
+      }
+    };
+    await compare("at first");
+    await sql.query("update m_doc set n = n + 1 where team = 1 and n = 0 and id < '00000000-0000-4000-8000-000000000100'");
+    await compare("an update every member of team 1 reads");
+    await sql.query("delete from m_doc where id = '00000000-0000-4000-8000-000000000003'");
+    await sql.query("update m_doc set team = 2 where id = '00000000-0000-4000-8000-000000000004'");
+    await compare("a delete, and a row moved to another team");
+    await sql.query("delete from m_team where team = 2 and uid < 100");
+    await compare("members who left a team");
+    await Promise.all(lives.map((l) => l.close()));
+    await sql.query("drop table m_doc, m_team");
+    await sql.query("drop role m_reader");
+  });
+
   test("a query that reads a table whole is reported, and one a plan change costs its precision is too", async () => {
     await sql.query("create table m_plan (id int primary key, k int not null)");
     await sql.query("insert into m_plan select g, g from generate_series(1, 5000) g");

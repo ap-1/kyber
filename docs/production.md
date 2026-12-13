@@ -299,16 +299,16 @@ The driver's `sync()` takes its position from the primary, then waits for the st
 
 ## Sizing and memory
 
-Each database with live queries has one worker, which runs on one core. A live query's memory in the worker grows with its result's rows. Measured on Postgres 18.6, for a query over rows of about 100 bytes:
+Each database with live queries has one worker, which runs on one core. A live query's memory in the worker grows with its result's rows. Measured on Postgres 18.7, for a query over rows of about 100 bytes:
 
 | Rows in each result | Per live query, delta path off | On it | Live queries in 64 MB, off, on |
 | --- | --- | --- | --- |
-| 1 | 6.6 KB | 7.8 KB | 10,100, 8,600 |
-| 20 | 12.9 KB | 15.2 KB | 5,200, 4,400 |
-| 100 | 31.1 KB | 40.4 KB | 2,200, 1,700 |
-| 10,000 | 505 KB | 1,005 KB | 130, 67 |
+| 1 | 6.6 KB | 8.6 KB | 10,000, 7,600 |
+| 20 | 9.7 KB | 14.7 KB | 6,800, 4,500 |
+| 100 | 12.7 KB | 30.8 KB | 5,100, 2,100 |
+| 10,000 | 201 KB | 764 KB | 325, 86 |
 
-Subscriptions to the same statement, parameters, role and settings share one query, so a thousand clients watching one result cost one query. A worker's resident memory is about 1.5 times what `kyber.max_worker_memory` counts, before the shared buffers it has touched. One run in progress is outside the limit: it holds its rows' text, up to `kyber.max_result_bytes`, and the bodies it writes, at most about four times that.
+Subscriptions to the same statement, parameters, role and settings share one query, so a thousand clients watching one result cost one query. Queries that read the same rows, such as one per user under row-level security, share the worker's index of those rows' keys: 24 queries of the same 10,000 rows hold 223 KB each. A worker's resident memory is about 1.5 times what `kyber.max_worker_memory` counts, before the shared buffers it has touched. One run in progress is outside the limit: it holds its rows' text, up to `kyber.max_result_bytes`, and the bodies it writes, at most about four times that.
 
 By default the limit is a sixteenth of the server's memory, and at least 16 MB: 256 MB on a machine with 4 GB. The server's memory is the machine's, or a container's or systemd unit's limit below it, read when the worker starts and at each reload. `max_memory` in `kyber.server()` shows the limit in force. The limit is per database, so three databases with live queries can hold three times it. [The design](design.md#what-the-worker-holds) has the measurements, and what Postgres keeps in a worker for good, which the worker gives back by ending and starting again.
 
