@@ -13,6 +13,7 @@
  *
  *   DATABASE_URL=postgres://… node server.ts
  */
+import { createHash, timingSafeEqual } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import http from 'node:http';
@@ -54,6 +55,8 @@ if (!DATABASE_URL) {
   process.exit(1);
 }
 const PORT = Number(process.env.PORT ?? 3415);
+/** A page that sends this key may clear the canvas for everyone; without it set, nobody can from a page. */
+const CLEAR_KEY = process.env.CLEAR_KEY;
 const HOST = process.env.HOST ?? '127.0.0.1';
 // dist/ beside server.ts, or beside dist-server/ for the bundled server.js.
 const STATIC = path.resolve(
@@ -368,6 +371,16 @@ function openStream(req: http.IncomingMessage, res: http.ServerResponse, ip: str
   });
 }
 
+const digest = (s: string) => createHash('sha256').update(s).digest();
+
+/** Clears the canvas on every page, as `clear.ts` does, for a page that holds the clear key. */
+async function clearCanvas(req: http.IncomingMessage, res: http.ServerResponse) {
+  const sent = /^Bearer (.+)$/.exec(String(req.headers.authorization ?? ''))?.[1];
+  if (!CLEAR_KEY || !sent || !timingSafeEqual(digest(sent), digest(CLEAR_KEY))) return res.writeHead(403).end();
+  await sql`insert into events (type, data, client) values ('canvas_cleared', '{}', 'admin')`.catch((err) => fail('clear', err));
+  res.writeHead(204).end();
+}
+
 async function takeEvents(req: http.IncomingMessage, res: http.ServerResponse, ip: string) {
   let body: { events?: unknown; sentAt?: unknown; clientId?: unknown };
   try {
@@ -431,7 +444,7 @@ async function main() {
       // Cloudflare passes the visitor's address; without it, this is a direct connection.
       const ip = String(req.headers['cf-connecting-ip'] ?? req.socket.remoteAddress ?? '');
       res.setHeader('access-control-allow-origin', '*');
-      res.setHeader('access-control-allow-headers', 'content-type');
+      res.setHeader('access-control-allow-headers', 'content-type, authorization');
       if (req.method === 'OPTIONS') return res.writeHead(204).end();
       if (req.method === 'GET' && url.pathname === '/api/demo/health') {
         res.writeHead(200, { 'content-type': 'application/json' });
@@ -445,6 +458,7 @@ async function main() {
         return res.end(gzip ? doc.gz : doc.text);
       }
       if (req.method === 'POST' && url.pathname === '/api/demo/events') return void takeEvents(req, res, ip);
+      if (req.method === 'POST' && url.pathname === '/api/demo/clear') return void clearCanvas(req, res);
       if (req.method === 'GET') return void serveFile(url.pathname, res);
       res.writeHead(404).end();
     })

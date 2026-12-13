@@ -11,6 +11,7 @@ type Event =
 
 const sql = postgres(process.env.DATABASE_URL);
 const events = await sql<Event[]>`select type, data from events order by id`.watch();
+console.log("Waiting for events…");
 
 for await (const e of events) {
   if (e.kind === "added") console.log(e.row.type, e.row.data);

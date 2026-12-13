@@ -32,6 +32,7 @@ type Event =
 
 const sql = postgres(process.env.DATABASE_URL);
 const events = await sql<Event[]>`select type, data from events order by id`.watch();
+console.log("Waiting for events…");
 
 for await (const e of events) {
   if (e.kind === "added") console.log(e.row.type, e.row.data);
@@ -49,6 +50,8 @@ To clear the canvas on every page, write a `canvas_cleared` row with the databas
 ```sh
 nub run clear
 ```
+
+Or start the server with `CLEAR_KEY` set, and open the page once at `/#key=<CLEAR_KEY>`. That browser keeps the key and shows a button that clears the canvas.
 
 ## How it works
 
