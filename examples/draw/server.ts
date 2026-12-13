@@ -3,8 +3,9 @@
  *
  * Everything a page draws comes out of Postgres, through two live queries:
  *
- * - `cursors`, an unlogged table `kyber.track` makes readable live, holds each visitor's pointer and the stroke they
- *   are drawing, written for every visitor at once in one statement every 30 ms. Unlogged, it writes no WAL.
+ * - `cursors` holds each visitor's pointer and the stroke they are drawing, written for every visitor at once in one
+ *   statement every 30 ms. It is an ordinary table, not an unlogged one `kyber.track` makes readable live: Kyberbase
+ *   runs live queries on a standby, which can't read an unlogged table.
  * - `strokes` holds one row per finished stroke, written in that same statement.
  *
  * Each commit's changes become the events every page already draws from (`drag_started`, `drag_moved`, `drag_ended`,
@@ -573,8 +574,11 @@ async function main() {
       at timestamptz not null default clock_timestamp()
     )
   `;
+  // An unlogged `cursors` from before goes: its rows are only where visitors' pointers are now.
+  const [old] = await sql<{ unlogged: boolean }[]>`select relpersistence = 'u' as unlogged from pg_class where oid = to_regclass('cursors')`;
+  if (old?.unlogged) await sql`drop table cursors`;
   await sql`
-    create unlogged table if not exists cursors (
+    create table if not exists cursors (
       client text primary key,
       x int not null,
       y int not null,
@@ -586,7 +590,6 @@ async function main() {
       at timestamptz not null default clock_timestamp()
     )
   `;
-  await sql`select kyber.track('cursors')`;
   const [row] = await sql<{ pg: string; kyber: string }[]>`
     select split_part(current_setting('server_version'), ' ', 1) as pg,
       (select extversion from pg_extension where extname = 'kyber') as kyber
