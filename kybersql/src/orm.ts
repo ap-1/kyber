@@ -171,15 +171,8 @@ export function selection(query: unknown, placeholders: Record<string, unknown> 
     // A relational query's mapper maps each row alone, and findFirst's takes the first row it maps.
     const list = relational ? (query as { mode?: string }).mode !== "first" : Array.isArray(mapper([]));
     const signature = relational ? relationalSignature(query) : undefined;
-    return {
-      text: sql,
-      params: filled,
-      positional: true,
-      whole: (rows) => mapper(rows as unknown[][]),
-      rowwise: list,
-      list,
-      source: signature ? intern([options, ...signature.keys], `relational ${list} ${signature.text}`) : intern([options, mapper], "relational"),
-    };
+    const source = signature ? intern([options, ...signature.keys], `relational ${list} ${signature.text}`) : intern([options, mapper], "relational");
+    return { text: sql, params: filled, positional: true, ...mapping(source, { whole: (rows) => mapper(rows as unknown[][]) }), rowwise: list, list, source };
   }
   const { fields, joinsNotNullableMap: joins } = prepared;
   if (prepared.queryMetadata?.type !== "select" || !Array.isArray(fields) || !fields.length)
@@ -190,15 +183,21 @@ export function selection(query: unknown, placeholders: Record<string, unknown> 
     keys.push(decoderKey(decoderOf(field)));
     shape.push(path, joins && path.length === 2 && is(field, "Column") ? (field as { table: Record<symbol, string> }).table[tableName] : null);
   }
-  return {
-    text: sql,
-    params: filled,
-    positional: true,
-    map: (row) => mapRow(fields, row as unknown[], joins),
-    rowwise: true,
-    list: true,
-    source: intern(keys, `select ${JSON.stringify(shape)}`),
-  };
+  const source = intern(keys, `select ${JSON.stringify(shape)}`);
+  return { text: sql, params: filled, positional: true, ...mapping(source, { map: (row) => mapRow(fields, row as unknown[], joins) }), rowwise: true, list: true, source };
+}
+
+const mappings = new WeakMap<object, Pick<Selection, "map" | "whole">>();
+
+/**
+ * The mapping of a source's rows: the first one made for it, which every later query with the same
+ * source maps alike. A Drizzle mapper holds the query it was built for, so this keeps one of them for
+ * each mapping, not one for each live query.
+ */
+function mapping(source: object, made: Pick<Selection, "map" | "whole">): Pick<Selection, "map" | "whole"> {
+  let kept = mappings.get(source);
+  if (!kept) mappings.set(source, (kept = made));
+  return kept;
 }
 
 /** A Kysely select as kybersql/kysely compiled it, with its plugins' mapping of each row. */
