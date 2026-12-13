@@ -17,7 +17,7 @@ nub run server
 nub run dev
 ```
 
-The server makes two tables on start: `strokes`, one row per finished stroke, and `cursors`, one row per visitor. `tail-prod.ts` prints each stroke as Postgres commits it:
+The server makes two tables on start: `strokes`, one row per finished stroke, and `cursors`, one unlogged row per visitor. `tail-prod.ts` prints each stroke as Postgres commits it:
 
 ```ts title="tail-prod.ts"
 import postgres from "kybersql";
@@ -54,7 +54,7 @@ Or start the server with `CLEAR_KEY` set, and open the page once at `/#key=<CLEA
 | `src/main.ts` | The page: colors, widths, other visitors' cursors, and <kbd>D</kbd> to draw |
 | `src/world.ts` | The rules both sides check: how far out a point can be, the colors and widths |
 
-Points are pixels from the centre of the canvas, so a wide window sees more of the drawing than a phone. A new page fetches the last 60 seconds from `/api/demo/replay`, then streams from its last event. Strokes fade after 60 seconds, and the server deletes their rows a few seconds later. Cursors go to every page ten times a second, from the live query on `cursors`.
+Points are pixels from the centre of the canvas, so a wide window sees more of the drawing than a phone. A new page fetches the last 60 seconds from `/api/demo/replay`, then streams from its last event. Strokes fade after 60 seconds, and the server deletes their rows a few seconds later. Cursors go to every page ten times a second, from the live query on `cursors`. It is an unlogged table, so it writes no WAL, and `kyber.track` lets live queries read it.
 
 To deploy, build the page and a server with kybersql bundled into it, and run it under a supervisor that restarts it:
 
