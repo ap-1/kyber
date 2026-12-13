@@ -276,19 +276,22 @@ describe("loss windows", { skip }, () => {
     assert.ok(await flushedTo(lost), "a later synchronous commit flushes what came before it");
     assert.ok(await flushedTo(mixed));
     assert.equal(await flushedTo(lostAgain), false);
-    // Each synchronous commit flushes those before it, which then reach the query. With the worker gathering commits for up to a second between passes, the run for the last of them shows the twenty after it, which nothing has flushed. A shorter gap is passed with no wait on a slow server, whose commits come at fewer than two to it.
+    // Each synchronous commit flushes those before it, which then reach the query. A pass that did something holds the next a second after it began, while commits come at two or more to that gap: a shorter gap is passed with no wait on a slow server, whose commits come at fewer than two to it.
     await admin.query("alter system set kyber.pass_gap_ms = 1000");
     await admin.query("select pg_reload_conf()");
     await sleep(200);
     let shown: number[] = [];
     try {
-      for (let i = 1; i <= 220; i++) {
+      for (let i = 1; i <= 199; i++) {
         await admin.query(`insert into lw_shown values (${i})`);
-        if (i <= 200) await admin.query(`insert into lw_kept values (${i + 100})`);
+        await admin.query(`insert into lw_kept values (${i + 100})`);
       }
-      const started = Date.now();
-      while (live.data.length < 200 && Date.now() - started < 5000) await sleep(5);
-      await sleep(1200);
+      // A pass has just shown the 199th row, so the next waits a second. Row 200, the last synchronous commit that flushes it, and the twenty after it, which nothing flushes, come within that second: the run for row 200 shows the twenty.
+      for (const started = Date.now(); live.data.length < 199 && Date.now() - started < 5000; ) await sleep(1);
+      await admin.query("insert into lw_shown values (200)");
+      await admin.query("insert into lw_kept values (300)");
+      await admin.query("insert into lw_shown select g from generate_series(201, 220) g");
+      for (const started = Date.now(); live.data.length <= 200 && Date.now() - started < 5000; ) await sleep(5);
       shown = live.data.map((r) => r.id);
     } finally {
       await live.close();
