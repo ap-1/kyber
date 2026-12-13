@@ -302,3 +302,17 @@ CREATE EVENT TRIGGER kyber_forget_dropped ON sql_drop EXECUTE FUNCTION kyber.for
 CREATE FUNCTION kyber.check_altered() RETURNS event_trigger
   AS 'MODULE_PATHNAME', 'kyber_check_altered' LANGUAGE C;
 CREATE EVENT TRIGGER kyber_check_altered ON ddl_command_end WHEN TAG IN ('ALTER TABLE') EXECUTE FUNCTION kyber.check_altered();
+
+-- PROTOTYPE (not for release): aggregate maintenance engines, for kybersql/bench/agg-bench.ts
+CREATE FUNCTION kyber.agg_register(view_id bigint, sql text, params text[] DEFAULT NULL, mode text DEFAULT 'moving') RETURNS text
+  AS 'MODULE_PATHNAME', 'kyber_agg_register' LANGUAGE C VOLATILE CALLED ON NULL INPUT;
+CREATE FUNCTION kyber.agg_sync(view_id bigint) RETURNS text
+  AS 'MODULE_PATHNAME', 'kyber_agg_sync' LANGUAGE C VOLATILE STRICT;
+CREATE FUNCTION kyber.agg_unregister(view_id bigint) RETURNS void
+  AS 'MODULE_PATHNAME', 'kyber_agg_unregister' LANGUAGE C VOLATILE STRICT;
+CREATE FUNCTION kyber.agg_stats(view_id bigint) RETURNS text
+  AS 'MODULE_PATHNAME', 'kyber_agg_stats' LANGUAGE C VOLATILE STRICT;
+REVOKE EXECUTE ON FUNCTION kyber.agg_register(bigint, text, text[], text) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION kyber.agg_sync(bigint) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION kyber.agg_unregister(bigint) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION kyber.agg_stats(bigint) FROM PUBLIC;
