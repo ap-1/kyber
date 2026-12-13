@@ -9,26 +9,65 @@ const Str = ({ children }: { children: ReactNode }) => <span className="tk-str">
 const Ty = ({ children }: { children: ReactNode }) => <span className="tk-ty">{children}</span>;
 const Cm = ({ children }: { children: ReactNode }) => <span className="tk-cm">{children}</span>;
 
+interface StrokeEntry {
+  color: string;
+  width: number;
+  points: number;
+}
+
 interface CommitBlock {
   batchId: number;
   txid: string;
   ms?: number;
-  rows: LogRow[];
+  cleared?: boolean;
+  strokes: StrokeEntry[];
 }
 
-function groupBatches(events: LogRow[]): CommitBlock[] {
+/**
+ * Turns the stream's per-stroke events into the finished-stroke commits `tail-prod.ts` logs when watching `strokes`.
+ * Mid-stroke `cursors` updates are folded into the stroke's point count so the terminal matches `node tail-prod.ts`.
+ */
+function groupStrokeCommits(events: LogRow[]): CommitBlock[] {
+  const inFlight = new Map<string, { color: string; width: number; points: number }>();
   const blocks: CommitBlock[] = [];
-  for (const ev of events) {
+
+  const pushStroke = (ev: LogRow, stroke: StrokeEntry) => {
     const prev = blocks[blocks.length - 1];
-    if (prev && prev.batchId === ev.batchId) {
-      prev.rows.push(ev);
+    if (prev && prev.batchId === ev.batchId && !prev.cleared) {
+      prev.strokes.push(stroke);
       if (prev.ms === undefined && ev.rttMs !== undefined) prev.ms = ev.rttMs;
     } else {
-      blocks.push({
-        batchId: ev.batchId,
-        txid: ev.txid ?? '-',
-        ms: ev.rttMs,
-        rows: [ev],
+      blocks.push({ batchId: ev.batchId, txid: ev.txid ?? '-', ms: ev.rttMs, strokes: [stroke] });
+    }
+  };
+
+  for (const ev of events) {
+    const key = ev.client ?? 'peer';
+    if (ev.type === 'canvas_cleared') {
+      inFlight.clear();
+      blocks.push({ batchId: ev.batchId, txid: ev.txid ?? '-', ms: ev.rttMs, cleared: true, strokes: [] });
+    } else if (ev.type === 'clicked') {
+      pushStroke(ev, {
+        color: String(ev.data.color ?? 'purple'),
+        width: Number(ev.data.width ?? 8),
+        points: 1,
+      });
+    } else if (ev.type === 'drag_started') {
+      inFlight.set(key, {
+        color: String(ev.data.color ?? 'purple'),
+        width: Number(ev.data.width ?? 8),
+        points: 1,
+      });
+    } else if (ev.type === 'drag_moved') {
+      const s = inFlight.get(key);
+      if (s) s.points++;
+    } else if (ev.type === 'drag_ended') {
+      const s = inFlight.get(key);
+      inFlight.delete(key);
+      pushStroke(ev, {
+        color: s?.color ?? 'purple',
+        width: s?.width ?? 8,
+        points: (s?.points ?? 1) + 1,
       });
     }
   }
@@ -61,7 +100,7 @@ function PeerCursors({ board, isDark }: { board: SharedCanvas; isDark: boolean }
 
 /**
  * The homepage's view of the shared canvas at draw.kybersql.com, split by a single hairline beside a plain
- * monochrome terminal showing the exact stdout produced by `node tail-prod.ts`.
+ * monochrome terminal showing the stdout produced by `node tail-prod.ts`.
  */
 export function HeroDemo({ onStatus }: { onStatus?: (status: Status) => void }) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -83,7 +122,7 @@ export function HeroDemo({ onStatus }: { onStatus?: (status: Status) => void }) 
   const color = board?.color ?? 'purple';
   const width = board?.width ?? 8;
   const hasStrokes = board ? !board.empty : false;
-  const blocks = groupBatches(events);
+  const blocks = groupStrokeCommits(events);
 
   useEffect(() => {
     const check = () => setIsDark(document.documentElement.classList.contains('dark'));
@@ -100,7 +139,7 @@ export function HeroDemo({ onStatus }: { onStatus?: (status: Status) => void }) 
   useEffect(() => {
     const el = logRef.current;
     if (el && tab === 'terminal') el.scrollTop = el.scrollHeight;
-  }, [events.length, tab]);
+  }, [blocks.length, tab]);
 
   const [activeHex] = swatchStops(color, isDark);
 
@@ -108,19 +147,24 @@ export function HeroDemo({ onStatus }: { onStatus?: (status: Status) => void }) 
     const lines: string[] = [];
     if (status.state === 'live') {
       lines.push(`Connected to Postgres ${status.pg ?? '19.0'} (draw.kybersql.com · GCE us-west2)`);
-      lines.push('Waiting for events…');
+      lines.push('Waiting for strokes…');
     } else if (status.state === 'offline') {
       lines.push('Reconnecting…');
     } else {
       lines.push('Connecting to draw.kybersql.com (GCE us-west2)…');
     }
     for (const block of blocks) {
-      const count = block.rows.length === 1 ? '1 row' : `${block.rows.length} rows`;
-      const timing = block.ms !== undefined ? ` · ${block.ms}ms` : '';
       lines.push('');
+      if (block.cleared) {
+        lines.push(`xid ${block.txid} · cleared`);
+        continue;
+      }
+      const count = block.strokes.length === 1 ? '1 row' : `${block.strokes.length} rows`;
+      const timing = block.ms !== undefined ? ` · ${block.ms}ms` : '';
       lines.push(`xid ${block.txid}${timing} (${count})`);
-      for (const ev of block.rows) {
-        lines.push(`  ${ev.type.padEnd(14)} ${JSON.stringify(ev.data)}`);
+      for (const s of block.strokes) {
+        const what = s.points === 1 ? 'dot' : `${s.points} points`;
+        lines.push(`  stroke  ${s.color.padEnd(7)} ${s.width}px · ${what}`);
       }
     }
     return lines.join('\n');
@@ -129,7 +173,7 @@ export function HeroDemo({ onStatus }: { onStatus?: (status: Status) => void }) 
   return (
     <div className="kd-band">
       <div className="kd-draw-grid">
-        {/* Left pane: shared canvas with flush hairline toolbar (colors, sizes, viewers, Reset) */}
+        {/* Left pane: shared canvas with flush hairline toolbar (colors, sizes, viewers, Reset, pop-out) */}
         <section className="kd-draw-pane" aria-label="Drawing canvas">
           <div className="kd-pane-bar">
             <div className="kd-pane-controls">
@@ -278,9 +322,11 @@ export function HeroDemo({ onStatus }: { onStatus?: (status: Status) => void }) 
               <pre className="kh-code">
                 <Kw>import</Kw> postgres <Kw>from</Kw> <Str>&quot;kybersql&quot;</Str>;{'\n'}
                 {'\n'}
-                <Kw>interface</Kw> <Ty>Event</Ty> {'{'}{'\n'}
-                {'  '}type: <Ty>string</Ty>;{'\n'}
-                {'  '}data: <Ty>Record</Ty>&lt;<Ty>string</Ty>, <Ty>unknown</Ty>&gt;;{'\n'}
+                <Kw>interface</Kw> <Ty>Stroke</Ty> {'{'}{'\n'}
+                {'  '}id: <Ty>number</Ty>;{'\n'}
+                {'  '}color: <Ty>string</Ty>;{'\n'}
+                {'  '}width: <Ty>number</Ty>;{'\n'}
+                {'  '}points: [<Ty>number</Ty>, <Ty>number</Ty>][];{'\n'}
                 {'  '}at: <Ty>Date</Ty>;{'\n'}
                 {'}'}{'\n'}
                 {'\n'}
@@ -294,22 +340,25 @@ export function HeroDemo({ onStatus }: { onStatus?: (status: Status) => void }) 
                 <Kw>const</Kw> skew = (t0 + Date.<Fn>now</Fn>()) / 2 - now.<Fn>getTime</Fn>();{'\n'}
                 <Kw>const</Kw> host = <Kw>new</Kw> <Ty>URL</Ty>(process.env.DATABASE_URL!).hostname;{'\n'}
                 {'\n'}
-                <Kw>const</Kw> events = <Kw>await</Kw> <Fn>sql</Fn>&lt;<Ty>Event</Ty>[]&gt;<Str>`</Str>{'\n'}
-                <Str>  select type, data, at from events order by id</Str>{'\n'}
-                <Str>`</Str>.<Fn>watch</Fn>();{'\n'}
+                <Kw>const</Kw> strokes = <Kw>await</Kw> <Fn>sql</Fn>&lt;<Ty>Stroke</Ty>[]&gt;<Str>`</Str>{'\n'}
+                <Str>  select id, color, width, points, at from strokes order by id</Str>{'\n'}
+                <Str>`</Str>.<Fn>watch</Fn>({'{'} key: (s) =&gt; s.id {'}'});{'\n'}
                 {'\n'}
                 console.<Fn>log</Fn>(<Str>`Connected to Postgres ${'{'}version{'}'} (${'{'}host{'}'} · GCE us-west2)`</Str>);{'\n'}
-                console.<Fn>log</Fn>(<Str>&quot;Waiting for events…&quot;</Str>);{'\n'}
+                console.<Fn>log</Fn>(<Str>&quot;Waiting for strokes…&quot;</Str>);{'\n'}
                 {'\n'}
-                <Kw>for await</Kw> (<Kw>const</Kw> batch <Kw>of</Kw> events.<Fn>batches</Fn>()) {'{'}{'\n'}
+                <Kw>for await</Kw> (<Kw>const</Kw> batch <Kw>of</Kw> strokes.<Fn>batches</Fn>()) {'{'}{'\n'}
                 {'  '}<Kw>const</Kw> added = batch.events.<Fn>filter</Fn>((e) =&gt; e.kind === <Str>&quot;added&quot;</Str>);{'\n'}
+                {'  '}<Kw>const</Kw> cleared = batch.events.<Fn>filter</Fn>((e) =&gt; e.kind === <Str>&quot;removed&quot;</Str> &amp;&amp; Date.<Fn>now</Fn>() - skew - e.row.at.<Fn>getTime</Fn>() &lt; 60_000);{'\n'}
+                {'  '}<Kw>if</Kw> (added.length === 0 &amp;&amp; cleared.length === 0) <Kw>continue</Kw>;{'\n'}
+                {'  '}<Kw>const</Kw> xid = batch.txids[0] ?? <Str>&quot;-&quot;</Str>;{'\n'}
+                {'  '}<Kw>if</Kw> (cleared.length &gt; 0) console.<Fn>log</Fn>(<Str>`\nxid ${'{'}xid{'}'} · cleared ${'{'}cleared.length === 1 ? &quot;1 stroke&quot; : `${'{'}cleared.length{'}'} strokes`{'}'}`</Str>);{'\n'}
                 {'  '}<Kw>if</Kw> (added.length === 0) <Kw>continue</Kw>;{'\n'}
                 {'  '}<Kw>const</Kw> ms = Math.<Fn>max</Fn>(1, Math.<Fn>round</Fn>(Date.<Fn>now</Fn>() - skew - added[0]!.row.at.<Fn>getTime</Fn>()));{'\n'}
-                {'  '}<Kw>const</Kw> xid = batch.txids[0] ?? <Str>&quot;-&quot;</Str>;{'\n'}
-                {'  '}<Kw>const</Kw> rows = added.length === 1 ? <Str>&quot;1 row&quot;</Str> : <Str>`${'{'}added.length{'}'} rows`</Str>;{'\n'}
-                {'  '}console.<Fn>log</Fn>(<Str>`\nxid ${'{'}xid{'}'} · ${'{'}ms{'}'}ms (${'{'}rows{'}'})`</Str>);{'\n'}
-                {'  '}<Kw>for</Kw> (<Kw>const</Kw> e <Kw>of</Kw> added) {'{'}{'\n'}
-                {'    '}console.<Fn>log</Fn>(<Str>`  ${'{'}e.row.type.padEnd(14){'}'} ${'{'}JSON.stringify(e.row.data){'}'}`</Str>);{'\n'}
+                {'  '}console.<Fn>log</Fn>(<Str>`\nxid ${'{'}xid{'}'} · ${'{'}ms{'}'}ms (${'{'}added.length === 1 ? &quot;1 row&quot; : `${'{'}added.length{'}'} rows`{'}'})`</Str>);{'\n'}
+                {'  '}<Kw>for</Kw> (<Kw>const</Kw> {'{'} row {'}'} <Kw>of</Kw> added) {'{'}{'\n'}
+                {'    '}<Kw>const</Kw> what = row.points.length === 1 ? <Str>&quot;dot&quot;</Str> : <Str>`${'{'}row.points.length{'}'} points`</Str>;{'\n'}
+                {'    '}console.<Fn>log</Fn>(<Str>`  stroke ${'{'}String(row.id).padEnd(6){'}'} ${'{'}row.color{'}'} ${'{'}row.width{'}'}px · ${'{'}what{'}'}`</Str>);{'\n'}
                 {'  '}{'}'}{'\n'}
                 {'}'}
               </pre>
@@ -319,18 +368,32 @@ export function HeroDemo({ onStatus }: { onStatus?: (status: Status) => void }) 
           {tab === 'query' && (
             <div className="kd-draw-code">
               <pre className="kh-code">
-                <Cm>-- table written by the canvas</Cm>{'\n'}
-                <Kw>create table</Kw> events ({'\n'}
+                <Cm>-- finished strokes (one row per stroke) and live cursors</Cm>{'\n'}
+                <Kw>create table</Kw> strokes ({'\n'}
                 {'  '}id     <Ty>bigint</Ty> <Kw>generated always as identity primary key</Kw>,{'\n'}
-                {'  '}type   <Ty>text</Ty> <Kw>not null</Kw>,{'\n'}
-                {'  '}data   <Ty>jsonb</Ty> <Kw>not null</Kw>,{'\n'}
-                {'  '}client <Ty>text</Ty>,{'\n'}
+                {'  '}client <Ty>text</Ty> <Kw>not null</Kw>,{'\n'}
+                {'  '}no     <Ty>bigint</Ty> <Kw>not null</Kw>,{'\n'}
+                {'  '}color  <Ty>text</Ty> <Kw>not null</Kw>,{'\n'}
+                {'  '}width  <Ty>int</Ty> <Kw>not null</Kw>,{'\n'}
+                {'  '}points <Ty>jsonb</Ty> <Kw>not null</Kw>,{'\n'}
                 {'  '}at     <Ty>timestamptz</Ty> <Kw>not null default</Kw> clock_timestamp(){'\n'}
                 );{'\n'}
                 {'\n'}
-                <Cm>-- live query watched inside Postgres</Cm>{'\n'}
-                <Kw>select</Kw> type, data, at{'\n'}
-                <Kw>from</Kw> events{'\n'}
+                <Kw>create table</Kw> cursors ({'\n'}
+                {'  '}client <Ty>text</Ty> <Kw>primary key</Kw>,{'\n'}
+                {'  '}x      <Ty>int</Ty> <Kw>not null</Kw>,{'\n'}
+                {'  '}y      <Ty>int</Ty> <Kw>not null</Kw>,{'\n'}
+                {'  '}t      <Ty>bigint</Ty>,{'\n'}
+                {'  '}color  <Ty>text</Ty> <Kw>not null</Kw>,{'\n'}
+                {'  '}width  <Ty>int</Ty> <Kw>not null</Kw>,{'\n'}
+                {'  '}no     <Ty>bigint</Ty> <Kw>not null</Kw>,{'\n'}
+                {'  '}stroke <Ty>jsonb</Ty>,{'\n'}
+                {'  '}at     <Ty>timestamptz</Ty> <Kw>not null default</Kw> clock_timestamp(){'\n'}
+                );{'\n'}
+                {'\n'}
+                <Cm>-- live query watched by tail-prod.ts</Cm>{'\n'}
+                <Kw>select</Kw> id, color, width, points, at{'\n'}
+                <Kw>from</Kw> strokes{'\n'}
                 <Kw>order by</Kw> id;
               </pre>
             </div>

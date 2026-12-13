@@ -59,6 +59,7 @@ export function swatchStops(name: ColorName, dark: boolean): [string, string] {
 export interface LogRow {
   id: number;
   batchId: number;
+  client?: string;
   type: DrawEventType;
   data: EventData;
   txid?: string;
@@ -728,6 +729,7 @@ export class SharedCanvas {
         this.log.push({
           id: r.id,
           batchId,
+          client: r.client ?? undefined,
           type: r.type,
           data: r.data,
           txid: f.txid,
