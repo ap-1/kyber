@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify};
 
 const CLIENT_OUTBOUND_CAPACITY: usize = 512;
 
@@ -108,6 +108,7 @@ struct ClientContext {
     tx: mpsc::Sender<ServerFrame>,
     subs: Mutex<HashSet<u64>>,
     closed: AtomicBool,
+    disconnected: Notify,
     /// The Postgres user the client signed in as.
     user: String,
 }
@@ -118,6 +119,7 @@ impl ClientContext {
             tx,
             subs: Mutex::new(HashSet::new()),
             closed: AtomicBool::new(false),
+            disconnected: Notify::new(),
             user,
         })
     }
@@ -138,8 +140,18 @@ impl ClientContext {
         self.subs.lock().unwrap().remove(&sub_id)
     }
 
+    async fn disconnected(&self) {
+        // Subscribe before checking the flag so a disconnect cannot slip
+        // between the check and the wait.
+        let wake = self.disconnected.notified();
+        if !self.closed.load(Ordering::Acquire) {
+            wake.await;
+        }
+    }
+
     fn close_and_drain(&self) -> Vec<u64> {
         self.closed.store(true, Ordering::Release);
+        self.disconnected.notify_waiters();
         let mut g = self.subs.lock().unwrap();
         g.drain().collect()
     }
@@ -341,15 +353,57 @@ pub(crate) async fn subscribe_canonical(
     state: &Arc<CoordinatorState>,
     pool: &ExecutorPool,
 ) -> Result<SubscribeSnapshot, String> {
+    subscribe_with(key, client_tx, state, pool, None).await
+}
+
+async fn subscribe_with(
+    key: QueryKey,
+    client_tx: mpsc::Sender<ServerFrame>,
+    state: &Arc<CoordinatorState>,
+    pool: &ExecutorPool,
+    binary: Option<(&ClientContext, u64)>,
+) -> Result<SubscribeSnapshot, String> {
     loop {
-        match state.begin_subscribe(key.clone(), client_tx.clone()) {
+        // PG wire writes the snapshot itself before reading notifications.
+        // Binary has an independent writer: reserve outside the state lock,
+        // then queue the snapshot inside it, before any rerun can send.
+        let permit = match binary {
+            Some((ctx, _)) => tokio::select! {
+                slot = client_tx.reserve() => slot.ok(),
+                _ = ctx.disconnected() => None,
+            },
+            None => None,
+        };
+        let publish = |s: &SubscribeSnapshot, slot: Option<mpsc::Permit<'_, ServerFrame>>| {
+            if let (Some((ctx, req_id)), Some(slot)) = (binary, slot) {
+                if ctx.register_sub(s.sub_id) {
+                    slot.send(ServerFrame::Subscribed {
+                        req_id,
+                        sub_id: s.sub_id,
+                        query_id: s.query_id as u64,
+                        csn: s.csn,
+                        locks: s.locks,
+                        cols: s.cols.clone(),
+                        rows: s.rows.clone(),
+                    });
+                }
+            }
+        };
+        match state.begin_subscribe_with(key.clone(), client_tx.clone(), |s| publish(s, permit)) {
             SubscribePlan::Attached(snap) => return Ok(snap),
             SubscribePlan::RunInitial { query_id } => {
                 let res = pool.watch_exec(query_id, key.clone()).await;
-                return state.finish_initial_subscribe(query_id, res, client_tx);
+                // The first permit was released before watch_exec. If the
+                // writer filled meanwhile, wake the other waiters now and
+                // join them on the ready path once this client has room.
+                let slot = binary.and_then(|_| client_tx.try_reserve().ok());
+                let attach = binary.is_none() || slot.is_some() || client_tx.is_closed();
+                let tx = attach.then(|| client_tx.clone());
+                if let Some(snap) = state.finish_initial_subscribe_with(query_id, res, tx, |s| publish(s, slot))? {
+                    return Ok(snap);
+                }
             }
-            SubscribePlan::WaitInit { query_id, mut rx } => {
-                let mut attached = None;
+            SubscribePlan::WaitInit { mut rx, .. } => {
                 loop {
                     let status = rx.borrow().clone();
                     match status {
@@ -358,19 +412,12 @@ pub(crate) async fn subscribe_canonical(
                                 break;
                             }
                         }
-                        InitStatus::Ready => {
-                            attached = state.attach_after_wait(query_id, client_tx.clone());
-                            break;
-                        }
-                        InitStatus::Failed(err) => {
-                            return Err(err);
-                        }
+                        InitStatus::Ready => break,
+                        InitStatus::Failed(err) => return Err(err),
                     }
                 }
-                if let Some(snap) = attached {
-                    return Ok(snap);
-                }
-                // Query was removed between Ready and attach; retry begin_subscribe cleanly.
+                // Reacquire capacity and attach to the current state, or start
+                // over if the last subscriber left in the meantime.
             }
         }
     }
@@ -416,29 +463,14 @@ async fn handle_subscribe(
         as_role: Some(as_role),
     };
 
-    let snap = subscribe_canonical(key, ctx.tx.clone(), &state, &pool).await;
-
+    let snap = subscribe_with(key, ctx.tx.clone(), &state, &pool, Some((&ctx, req.req_id))).await;
     match snap {
         Ok(s) => {
-            if !ctx.register_sub(s.sub_id) {
-                // Client disconnected while watch_exec was running; clean up immediately.
+            if ctx.closed.load(Ordering::Acquire) || ctx.tx.is_closed() {
                 if let Some(qid) = state.unsubscribe(s.sub_id) {
                     pool.unregister(qid);
                 }
-                return;
             }
-            let _ = ctx
-                .tx
-                .send(ServerFrame::Subscribed {
-                    req_id: req.req_id,
-                    sub_id: s.sub_id,
-                    query_id: s.query_id as u64,
-                    csn: s.csn,
-                    locks: s.locks,
-                    cols: s.cols,
-                    rows: s.rows,
-                })
-                .await;
         }
         Err(message) => {
             let _ = ctx
@@ -505,11 +537,12 @@ async fn handle_sync(
         {
             break cur_csn;
         }
-        if ctx.closed.load(Ordering::Acquire) {
-            return;
-        }
-        if rx.changed().await.is_err() {
-            break rx.borrow().1;
+        // A future target may never be reached after the client leaves.
+        tokio::select! {
+            _ = ctx.disconnected() => return,
+            changed = rx.changed() => if changed.is_err() {
+                break rx.borrow().1;
+            },
         }
     };
 
@@ -654,6 +687,119 @@ mod tests {
         let client = TcpStream::connect(addr).await.unwrap();
         let (server, _) = listener.accept().await.unwrap();
         (server, client)
+    }
+
+    #[tokio::test]
+    async fn binary_snapshot_precedes_a_concurrent_rerun() {
+        use std::future::Future;
+
+        let (rerun_tx, rerun_rx) = mpsc::unbounded_channel();
+        let state = CoordinatorState::new(rerun_tx);
+        let pool = start_pool(&state, rerun_rx);
+        let key = QueryKey {
+            sql: "SELECT id FROM items".into(),
+            params: vec![],
+            settings: vec![],
+            as_role: Some("postgres".into()),
+        };
+        let result = |csn: u64| WatchExecResult {
+            csn,
+            cols: vec![("id".into(), 23)],
+            rows: vec![vec![Some(csn.to_string())]],
+            ..Default::default()
+        };
+        let (seed, _rx) = mpsc::channel(4);
+        let SubscribePlan::RunInitial { query_id } = state.begin_subscribe(key.clone(), seed.clone()) else {
+            panic!("expected a new query");
+        };
+        state.finish_initial_subscribe(query_id, Ok(result(1)), seed).unwrap();
+        let (tx, mut rx) = mpsc::channel(2);
+        let ctx = ClientContext::new(tx, "postgres".into());
+        let req = SubscribeReq {
+            req_id: 7,
+            sql: key.sql,
+            params: vec![],
+            settings: vec![],
+            as_role: None,
+        };
+        let mut subscribe = std::pin::pin!(handle_subscribe(req.clone(), ctx.clone(), state.clone(), pool.clone()));
+        // Force the queue's async send to yield despite having room. A rerun
+        // uses try_send, so it can make progress in this gap.
+        while tokio::task::coop::has_budget_remaining() {
+            tokio::task::coop::consume_budget().await;
+        }
+        std::future::poll_fn(|cx| {
+            assert!(subscribe.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        state.complete_rerun(query_id, Ok(result(2)));
+        subscribe.await;
+        let ServerFrame::Subscribed { req_id: 7, sub_id, csn, .. } = rx.try_recv().unwrap() else {
+            panic!("rerun overtook SUBSCRIBED");
+        };
+        assert_eq!(ctx.close_and_drain(), [sub_id]);
+        assert_eq!(csn, 2);
+        state.unsubscribe(sub_id);
+
+        // While the queue is full, reruns neither block nor get ahead of
+        // the snapshot. A client that leaves during the wait owns nothing.
+        for disconnect in [false, true] {
+            let (tx, mut rx) = mpsc::channel(1);
+            tx.try_send(ServerFrame::Stats(state.snapshot_stats())).unwrap();
+            let ctx = ClientContext::new(tx, "postgres".into());
+            let mut pending = std::pin::pin!(handle_subscribe(req.clone(), ctx.clone(), state.clone(), pool.clone()));
+            std::future::poll_fn(|cx| {
+                assert!(pending.as_mut().poll(cx).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+            assert_eq!(state.snapshot_stats().subscriptions, 1);
+            if disconnect {
+                assert!(ctx.close_and_drain().is_empty());
+                std::future::poll_fn(|cx| {
+                    assert!(pending.as_mut().poll(cx).is_ready(), "still waiting for the writer");
+                    std::task::Poll::Ready(())
+                })
+                .await;
+                assert_eq!(state.snapshot_stats().subscriptions, 1);
+                assert!(matches!(rx.try_recv(), Ok(ServerFrame::Stats(_))));
+                assert!(rx.try_recv().is_err());
+            } else {
+                state.complete_rerun(query_id, Ok(result(3)));
+                rx.try_recv().unwrap();
+                pending.await;
+                assert!(matches!(rx.try_recv(), Ok(ServerFrame::Subscribed { csn: 3, .. })));
+                state.complete_rerun(query_id, Ok(result(4)));
+                assert!(matches!(rx.try_recv(), Ok(ServerFrame::Delta { .. })));
+                for id in ctx.close_and_drain() {
+                    state.unsubscribe(id);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn disconnect_releases_a_sync_waiting_for_a_future_commit() {
+        use std::future::Future;
+
+        let (rerun_tx, rerun_rx) = mpsc::unbounded_channel();
+        let state = CoordinatorState::new(rerun_tx);
+        let pool = start_pool(&state, rerun_rx);
+        let (tx, mut rx) = mpsc::channel(1);
+        let ctx = ClientContext::new(tx, "postgres".into());
+        let mut sync = std::pin::pin!(handle_sync(
+            1, Some(42), ctx.clone(), state, pool, ChangeFeedHandle::new_ring(),
+        ));
+        std::future::poll_fn(|cx| {
+            assert!(sync.as_mut().poll(cx).is_pending());
+            ctx.close_and_drain();
+            assert!(sync.as_mut().poll(cx).is_ready(), "still waiting for a commit after disconnect");
+            std::task::Poll::Ready(())
+        })
+        .await;
+        drop(ctx);
+        assert!(matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Disconnected)));
     }
 
     #[tokio::test]

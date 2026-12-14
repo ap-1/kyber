@@ -107,6 +107,64 @@ describe("kyber.watch_exec and kyber-proxy hold to the worker's rules", { skip }
     await admin.end();
   });
 
+  test("a failed rerun releases the binary client's subscriptions, not the connection", { skip: skipProxy, timeout: 15000 }, async () => {
+    await db.query("create table guard_divisor (id int primary key)");
+    await db.query("insert into guard_divisor values (1)");
+    const port = await startProxy();
+    const client = await KyberProxyClient.connect("127.0.0.1", port, { user: "postgres" });
+    clients.push(client);
+    const counts = async () => {
+      const { queries, subscriptions } = await client.stats();
+      return [queries, subscriptions];
+    };
+    const sql = "select 10 / id from guard_divisor";
+    const errors: string[] = [];
+    const handles = await Promise.all([1, 2].map(() => client.watch(sql, [], { onError: (e) => errors.push(e.message) })));
+    assert.deepEqual(await counts(), [1, 2]);
+    await db.query("insert into guard_divisor values (0)");
+    await client.sync();
+    assert.equal(errors.length, 2);
+    for (const message of errors) assert.match(message, /division by zero/);
+    assert.deepEqual(await counts(), [0, 0]);
+    for (const h of handles) await h.close();
+    assert.deepEqual(await counts(), [0, 0]);
+    await db.query("delete from guard_divisor where id = 0");
+    const next = await client.watch(sql);
+    assert.deepEqual(next.rows, [["10"]]);
+    await assert.rejects(client.watchSql("WATCH SELECT missing FROM guard_divisor"), /missing/);
+    assert.deepEqual(await counts(), [1, 1]);
+    await db.query("update guard_divisor set id = 2");
+    await client.sync();
+    assert.deepEqual(next.rows, [["5"]]);
+    await next.close();
+  });
+
+  test("concurrent raw WATCH calls return their own rows", { skip: skipProxy, timeout: 15000 }, async () => {
+    const port = await startProxy();
+    const client = await KyberProxyClient.connect("127.0.0.1", port, { user: "postgres" });
+    clients.push(client);
+    const handles = await Promise.all([11, 22].map((n) => client.watchSql(`WATCH SELECT ${n}`)));
+    assert.deepEqual(handles.map((h) => h.rows), [[["11"]], [["22"]]]);
+    for (const h of handles) await h.close();
+  });
+
+  test("disconnect releases a sync even if its target is never reached", { skip: skipProxy, timeout: 15000 }, async () => {
+    const port = await startProxy();
+    const observer = await KyberProxyClient.connect("127.0.0.1", port, { user: "postgres" });
+    const client = await KyberProxyClient.connect("127.0.0.1", port, { user: "postgres" });
+    clients.push(observer, client);
+    await client.watch("select 1");
+    const pending = client.sync(Number.MAX_SAFE_INTEGER);
+    assert.equal((await client.stats()).clients, 2);
+    client.close();
+    client.close();
+    await assert.rejects(pending, /kyber-proxy connection closed/);
+    const deadline = Date.now() + 5000;
+    while ((await observer.stats()).clients > 1 && Date.now() < deadline) await sleep(10);
+    const { clients: connected, subscriptions } = await observer.stats();
+    assert.deepEqual([connected, subscriptions], [1, 0]);
+  });
+
   test("the position a run reports covers only commits its rows show", async (t) => {
     if (!ring) return t.skip(noRing);
     await db.query("create table guard_pos (id int primary key)");

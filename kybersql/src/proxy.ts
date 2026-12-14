@@ -80,10 +80,20 @@ function applyEdits(rows: (string | null)[][], edits: ProxyEdit[]): void {
   }
 }
 
+interface Snapshot {
+  sub_id: number;
+  query_id: number;
+  locks?: number;
+  csn: number;
+  cols: [string, number][];
+  rows: (string | null)[][];
+}
+
 export class KyberProxyClient {
   readonly #socket: net.Socket;
   #buf: Buffer = Buffer.alloc(0);
   #nextReq = 1;
+  #rawQueue: { sql: string; resolve: (reply: Snapshot) => void; reject: (err: Error) => void }[] = [];
   #pending = new Map<number, { resolve: (v: any) => void; reject: (e: Error) => void }>();
   #statsQueue: { resolve: (v: ProxyStats) => void; reject: (e: Error) => void }[] = [];
   #hello: { resolve: () => void; reject: (e: Error) => void } | null = null;
@@ -133,6 +143,10 @@ export class KyberProxyClient {
 
   #onData(chunk: Buffer): void {
     this.#buf = this.#buf.length === 0 ? chunk : Buffer.concat([this.#buf, chunk]);
+    this.#drain();
+  }
+
+  #drain(): void {
     while (this.#buf.length >= 4) {
       const len = this.#buf.readUInt32BE(0);
       if (this.#buf.length < 4 + len) break;
@@ -140,6 +154,12 @@ export class KyberProxyClient {
       const payload = this.#buf.subarray(5, 4 + len);
       this.#buf = this.#buf.subarray(4 + len);
       this.#dispatch(opcode, payload);
+      // Let the caller of watch() receive its handle before the next frame
+      // changes its rows or calls a handler that uses it.
+      if (opcode === MSG_SUBSCRIBED && this.#buf.length > 0) {
+        queueMicrotask(() => this.#drain());
+        return;
+      }
     }
   }
 
@@ -157,6 +177,7 @@ export class KyberProxyClient {
       if (p) {
         this.#pending.delete(msg.req_id);
         p.resolve(msg);
+        if (msg.req_id === 0) this.#sendRaw();
       }
     } else if (opcode === MSG_SYNCED) {
       const p = this.#pending.get(msg.req_id);
@@ -195,35 +216,46 @@ export class KyberProxyClient {
         const p = this.#pending.get(msg.req_id)!;
         this.#pending.delete(msg.req_id);
         p.reject(err);
+        if (msg.req_id === 0) this.#sendRaw();
       } else if (msg.sub_id != null) {
         const st = this.#subs.get(msg.sub_id);
-        this.#subs.delete(msg.sub_id);
+        this.#unsubscribe(msg.sub_id);
         st?.handlers.onError?.(err);
       }
     }
   }
 
-  #failAll(err: Error): void {
+  #failAll(err: Error, notify = true): void {
     if (this.#closed) return;
     this.#closed = true;
+    this.#buf = Buffer.alloc(0);
     this.#hello?.reject(err);
     this.#hello = null;
     for (const p of this.#pending.values()) p.reject(err);
     this.#pending.clear();
+    for (const p of this.#rawQueue) p.reject(err);
+    this.#rawQueue = [];
     for (const p of this.#statsQueue) p.reject(err);
     this.#statsQueue = [];
-    for (const st of this.#subs.values()) st.handlers.onError?.(err);
+    if (notify) {
+      for (const st of this.#subs.values()) st.handlers.onError?.(err);
+    }
     this.#subs.clear();
   }
 
-  async watch(
+  #request<T>(send: (resolve: (value: T) => void, reject: (err: Error) => void) => void): Promise<T> {
+    if (this.#closed) return Promise.reject(new Error("kyber-proxy connection closed"));
+    return new Promise(send);
+  }
+
+  watch(
     sql: string,
     params: (string | null)[] = [],
     options: { settings?: string[]; asRole?: string | null } & ProxyWatchHandlers = {},
   ): Promise<ProxyWatchHandle> {
     const reqId = this.#nextReq++;
-    const reply = await new Promise<any>((resolve, reject) => {
-      this.#pending.set(reqId, { resolve, reject });
+    return this.#request((resolve, reject) => {
+      this.#pending.set(reqId, { resolve: (reply) => resolve(this.#attach(reply, options)), reject });
       this.#send(MSG_SUBSCRIBE, {
         req_id: reqId,
         sql,
@@ -232,40 +264,32 @@ export class KyberProxyClient {
         as_role: options.asRole ?? null,
       });
     });
-
-    const cols: ProxyColumn[] = (reply.cols as [string, number][]).map(([name, type]) => ({ name, type }));
-    const rows: (string | null)[][] = reply.rows;
-    const subId: number = reply.sub_id;
-    const queryId: number = reply.query_id;
-    const locks: number = reply.locks ?? 0;
-    const st = { rows, cols, csn: reply.csn as number, handlers: options };
-    this.#subs.set(subId, st);
-
-    return {
-      subId,
-      queryId,
-      locks,
-      cols,
-      rows,
-      get csn() {
-        return st.csn;
-      },
-      close: async () => {
-        if (!this.#subs.delete(subId)) return;
-        if (!this.#closed) this.#send(MSG_UNSUBSCRIBE, { sub_id: subId });
-      },
-    };
   }
 
-  async watchSql(rawWatchSql: string, handlers: ProxyWatchHandlers = {}): Promise<ProxyWatchHandle> {
-    const reply = await new Promise<any>((resolve, reject) => {
-      this.#pending.set(0, { resolve, reject });
-      this.#socket.write(encodeFrame(MSG_WATCH_SQL, Buffer.from(rawWatchSql, "utf8")));
+  watchSql(rawWatchSql: string, handlers: ProxyWatchHandlers = {}): Promise<ProxyWatchHandle> {
+    // Raw WATCH has no request ID. The proxy runs requests concurrently, so
+    // even a FIFO of resolvers couldn't tell which reply belonged to which SQL.
+    return this.#request((resolve, reject) => {
+      this.#rawQueue.push({ sql: rawWatchSql, resolve: (reply) => resolve(this.#attach(reply, handlers)), reject });
+      if (!this.#pending.has(0)) this.#sendRaw();
     });
-    const cols: ProxyColumn[] = (reply.cols as [string, number][]).map(([name, type]) => ({ name, type }));
-    const rows: (string | null)[][] = reply.rows;
-    const subId: number = reply.sub_id;
-    const st = { rows, cols, csn: reply.csn as number, handlers };
+  }
+
+  #sendRaw(): void {
+    const next = this.#rawQueue.shift();
+    if (!next) return;
+    this.#pending.set(0, next);
+    this.#socket.write(encodeFrame(MSG_WATCH_SQL, Buffer.from(next.sql, "utf8")));
+  }
+
+  #unsubscribe(subId: number): void {
+    if (this.#subs.delete(subId) && !this.#closed) this.#send(MSG_UNSUBSCRIBE, { sub_id: subId });
+  }
+
+  #attach(reply: Snapshot, handlers: ProxyWatchHandlers): ProxyWatchHandle {
+    const cols = reply.cols.map(([name, type]) => ({ name, type }));
+    const { rows, sub_id: subId, csn } = reply;
+    const st = { rows, cols, csn, handlers };
     this.#subs.set(subId, st);
     return {
       subId,
@@ -276,30 +300,28 @@ export class KyberProxyClient {
       get csn() {
         return st.csn;
       },
-      close: async () => {
-        if (!this.#subs.delete(subId)) return;
-        if (!this.#closed) this.#send(MSG_UNSUBSCRIBE, { sub_id: subId });
-      },
+      close: async () => this.#unsubscribe(subId),
     };
   }
 
   sync(targetCsn: number | null = null): Promise<number> {
     const reqId = this.#nextReq++;
-    return new Promise((resolve, reject) => {
+    return this.#request((resolve, reject) => {
       this.#pending.set(reqId, { resolve, reject });
       this.#send(MSG_SYNC, { req_id: reqId, target_csn: targetCsn });
     });
   }
 
   stats(): Promise<ProxyStats> {
-    return new Promise((resolve, reject) => {
+    return this.#request((resolve, reject) => {
       this.#statsQueue.push({ resolve, reject });
       this.#send(MSG_STATS);
     });
   }
 
   close(): void {
-    this.#closed = true;
+    if (this.#closed) return;
+    this.#failAll(new Error("kyber-proxy connection closed"), false);
     this.#socket.destroy();
   }
 }

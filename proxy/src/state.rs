@@ -168,6 +168,24 @@ struct Inner {
     settling: HashSet<i64>,
 }
 
+impl Inner {
+    fn attach(&mut self, query_id: i64, tx: mpsc::Sender<ServerFrame>) -> SubscribeSnapshot {
+        let q = self.queries.get_mut(&query_id).unwrap();
+        let sub_id = self.next_sub_id;
+        self.next_sub_id += 1;
+        self.sub_to_query.insert(sub_id, query_id);
+        q.subscribers.insert(sub_id, tx);
+        SubscribeSnapshot {
+            sub_id,
+            query_id,
+            csn: q.csn,
+            locks: q.locks,
+            cols: Arc::clone(&q.cols),
+            rows: Arc::clone(&q.rows),
+        }
+    }
+}
+
 /// What a finished run settles for its query: the pending commits it shows, and whether it must run again
 /// (a pending commit it does not show, a commit it was told of by `rerun`, or one its settle window covers that
 /// arrived while it ran), from which CSN on.
@@ -390,24 +408,24 @@ impl CoordinatorState {
         key: QueryKey,
         client_tx: mpsc::Sender<ServerFrame>,
     ) -> SubscribePlan {
+        self.begin_subscribe_with(key, client_tx, |_| {})
+    }
+
+    /// Publish while still holding the lock that orders reruns. The caller
+    /// must reserve queue capacity before entering, never block inside.
+    pub(crate) fn begin_subscribe_with(
+        &self,
+        key: QueryKey,
+        client_tx: mpsc::Sender<ServerFrame>,
+        publish: impl FnOnce(&SubscribeSnapshot),
+    ) -> SubscribePlan {
         let mut g = self.inner.lock().unwrap();
 
         if let Some(&qid) = g.by_key.get(&key) {
             let initialized = g.queries.get(&qid).map(|q| q.initialized).unwrap_or(false);
             if initialized {
-                let sub_id = g.next_sub_id;
-                g.next_sub_id += 1;
-                let q = g.queries.get_mut(&qid).unwrap();
-                q.subscribers.insert(sub_id, client_tx);
-                let snap = SubscribeSnapshot {
-                    sub_id,
-                    query_id: qid,
-                    csn: q.csn,
-                    locks: q.locks,
-                    cols: Arc::clone(&q.cols),
-                    rows: Arc::clone(&q.rows),
-                };
-                g.sub_to_query.insert(sub_id, qid);
+                let snap = g.attach(qid, client_tx);
+                publish(&snap);
                 return SubscribePlan::Attached(snap);
             } else if let Some(q) = g.queries.get(&qid) {
                 return SubscribePlan::WaitInit {
@@ -453,14 +471,22 @@ impl CoordinatorState {
         result: Result<WatchExecResult, String>,
         client_tx: mpsc::Sender<ServerFrame>,
     ) -> Result<SubscribeSnapshot, String> {
+        self.finish_initial_subscribe_with(query_id, result, Some(client_tx), |_| {})
+            .map(|snap| snap.expect("a subscriber was supplied"))
+    }
+
+    pub(crate) fn finish_initial_subscribe_with(
+        &self,
+        query_id: i64,
+        result: Result<WatchExecResult, String>,
+        client_tx: Option<mpsc::Sender<ServerFrame>>,
+        publish: impl FnOnce(&SubscribeSnapshot),
+    ) -> Result<Option<SubscribeSnapshot>, String> {
         let mut dispatch_rerun = false;
         let out = {
             let mut g = self.inner.lock().unwrap();
             match result {
                 Ok(exec) => {
-                    let sub_id = g.next_sub_id;
-                    g.next_sub_id += 1;
-
                     let hashes = hash_rows(&exec.rows);
                     let inner = &mut *g;
                     let q = match inner.queries.get_mut(&query_id) {
@@ -473,15 +499,12 @@ impl CoordinatorState {
                     if q.settle.is_some() {
                         inner.settling.insert(query_id);
                     }
-                    let cols = Arc::new(exec.cols);
-                    let rows = Arc::new(exec.rows);
-                    q.cols = Arc::clone(&cols);
-                    q.rows = Arc::clone(&rows);
+                    q.cols = Arc::new(exec.cols);
+                    q.rows = Arc::new(exec.rows);
                     q.row_hashes = hashes;
                     q.csn = exec.csn;
                     q.locks = exec.locks;
                     q.initialized = true;
-                    q.subscribers.insert(sub_id, client_tx);
                     q.init_tx.send_replace(InitStatus::Ready);
 
                     // A commit the run did not show (on Gear 1, one logical_set's report_recent
@@ -495,20 +518,16 @@ impl CoordinatorState {
                         q.dirty_since_csn = 0;
                     }
 
-                    g.sub_to_query.insert(sub_id, query_id);
+                    let snap = client_tx.map(|tx| g.attach(query_id, tx));
+                    if let Some(s) = &snap {
+                        publish(s);
+                    }
                     if exec.csn > g.latest_csn {
                         g.latest_csn = exec.csn;
                     }
                     self.recompute_processed_csn_locked(&mut g);
 
-                    Ok(SubscribeSnapshot {
-                        sub_id,
-                        query_id,
-                        csn: exec.csn,
-                        locks: exec.locks,
-                        cols,
-                        rows,
-                    })
+                    Ok(snap)
                 }
                 Err(msg) => {
                     if let Some(q) = g.queries.remove(&query_id) {
@@ -535,27 +554,10 @@ impl CoordinatorState {
         client_tx: mpsc::Sender<ServerFrame>,
     ) -> Option<SubscribeSnapshot> {
         let mut g = self.inner.lock().unwrap();
-        let sub_id = {
-            let q = g.queries.get(&query_id)?;
-            if !q.initialized {
-                return None;
-            }
-            let id = g.next_sub_id;
-            g.next_sub_id += 1;
-            id
-        };
-        let q = g.queries.get_mut(&query_id)?;
-        q.subscribers.insert(sub_id, client_tx);
-        let snap = SubscribeSnapshot {
-            sub_id,
-            query_id,
-            csn: q.csn,
-            locks: q.locks,
-            cols: Arc::clone(&q.cols),
-            rows: Arc::clone(&q.rows),
-        };
-        g.sub_to_query.insert(sub_id, query_id);
-        Some(snap)
+        if !g.queries.get(&query_id)?.initialized {
+            return None;
+        }
+        Some(g.attach(query_id, client_tx))
     }
 
     /// Remove a subscription. If it was the last subscriber on its canonical
@@ -973,6 +975,35 @@ mod tests {
             rows,
             ..Default::default()
         }
+    }
+
+    #[tokio::test]
+    async fn a_full_initial_writer_does_not_hold_up_other_subscribers() {
+        let (rerun_tx, _rx) = mpsc::unbounded_channel();
+        let state = CoordinatorState::new(rerun_tx);
+        let key = sample_key("SELECT id FROM items");
+        let (tx, _writer) = mpsc::channel(1);
+        let SubscribePlan::RunInitial { query_id } = state.begin_subscribe(key.clone(), tx.clone()) else {
+            panic!("expected a new query");
+        };
+        let SubscribePlan::WaitInit { rx, .. } = state.begin_subscribe(key.clone(), tx.clone()) else {
+            panic!("expected a waiter");
+        };
+        let snap = state.finish_initial_subscribe_with(
+            query_id, Ok(sample_result(1, vec![])), None, |_| panic!("no slot"),
+        ).unwrap();
+        assert!(snap.is_none());
+        assert!(matches!(*rx.borrow(), InitStatus::Ready));
+        assert_eq!(state.snapshot_stats().subscriptions, 0);
+        let other = state.attach_after_wait(query_id, tx.clone()).unwrap();
+        state.complete_rerun(query_id, Ok(sample_result(2, vec![vec![Some("2".into())]])));
+        let SubscribePlan::Attached(first) = state.begin_subscribe(key, tx) else {
+            panic!("expected the current state");
+        };
+        assert_eq!(first.csn, 2);
+        assert_eq!(first.query_id, other.query_id);
+        assert_eq!(state.unsubscribe(other.sub_id), None);
+        assert_eq!(state.unsubscribe(first.sub_id), Some(query_id));
     }
 
     #[test]
