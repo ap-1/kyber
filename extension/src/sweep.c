@@ -70,6 +70,8 @@
 
 /* How long a sweeper the postmaster was asked for may take to connect before it is taken as failed. */
 #define SWEEPER_START_MS 10000
+/* How many rows in a row whose deletes meet another session's lock end a sweep's pass over a table. */
+#define LOCKED_IN_A_ROW 10
 /* How long a database waits for a slot before the launcher logs it. */
 #define WAITING_LOG_MS 10000
 /* How long a statement that needs its database empty holds sweepers off, at most, and waits for one to end. */
@@ -1106,12 +1108,13 @@ kyber_error_passes(ErrorData *e)
 }
 
 /*
- * Runs one statement of the delete in a subtransaction, and returns the rows it deleted. A row's own
+ * Runs one statement of a sweep in a subtransaction, and returns the rows it reached. A row's own
  * refusal is returned in *refusal, the subtransaction rolled back; an error that may pass is raised,
- * as it holds back every row alike (a cancel, a lock timeout, a deadlock).
+ * as it holds back every row alike (a cancel, a lock timeout, a deadlock), except a lock timeout where
+ * locks_refuse is set, which is returned as a refusal too.
  */
 static uint64
-delete_in_subtransaction(const char *sql, int nargs, Oid *types, Datum *values, ErrorData **refusal)
+sweep_in_subtransaction(const char *sql, int nargs, Oid *types, Datum *values, int expect, bool locks_refuse, ErrorData **refusal)
 {
 	MemoryContext cxt = CurrentMemoryContext;
 	ResourceOwner owner = CurrentResourceOwner;
@@ -1125,8 +1128,8 @@ delete_in_subtransaction(const char *sql, int nargs, Oid *types, Datum *values, 
 	MemoryContextSwitchTo(cxt);
 	PG_TRY();
 	{
-		if (SPI_execute_with_args(sql, nargs, types, values, NULL, false, 0) != SPI_OK_DELETE)
-			elog(ERROR, "kyber: deleting expired rows failed");
+		if (SPI_execute_with_args(sql, nargs, types, values, NULL, false, 0) != expect)
+			elog(ERROR, "kyber: a statement of the sweep failed: %s", sql);
 		deleted = SPI_processed;
 		ReleaseCurrentSubTransaction();
 		MemoryContextSwitchTo(cxt);
@@ -1145,7 +1148,7 @@ delete_in_subtransaction(const char *sql, int nargs, Oid *types, Datum *values, 
 		CurrentResourceOwner = owner;
 	}
 	PG_END_TRY();
-	if (edata != NULL && kyber_error_passes(edata))
+	if (edata != NULL && kyber_error_passes(edata) && !(locks_refuse && edata->sqlerrcode == ERRCODE_LOCK_NOT_AVAILABLE))
 		ReThrowError(edata);
 	*refusal = edata;
 	return deleted;
@@ -1158,6 +1161,12 @@ delete_in_subtransaction(const char *sql, int nargs, Oid *types, Datum *values, 
  * rows the sweeps before tried; where SWEEP_ROWS were tried, *next is where the next sweep goes on
  * from, so that rows past the first SWEEP_ROWS that refuse are tried too. The first refusal is kept
  * in *failure for the log.
+ *
+ * A delete that waited out the lock timeout on a row another session holds, the table's own or one
+ * its delete cascades to, goes one row at a time too: the rows locked are passed by, a row whose
+ * delete meets a lock gives up at once and stays until the next sweep, and after LOCKED_IN_A_ROW of
+ * those in a row, as when a table the deletes cascade to is locked, the rest wait for the next sweep,
+ * which goes on from there. A lock on the table itself passes it over, as before.
  */
 static uint64
 delete_expired(const char *name, const char *column, const SweepCursor *from, SweepCursor *next, bool *more, char *volatile *failure)
@@ -1166,15 +1175,31 @@ delete_expired(const char *name, const char *column, const SweepCursor *from, Sw
 	uint64		deleted;
 	Oid		   *relids;
 	ItemPointerData *tids;
+	TimestampTz *ats;
 	Oid			types[] = {TIMESTAMPTZOID, OIDOID, TIDOID};
 	Datum		values[3] = {0};
+	bool		locked;
+	int			nest = 0;
+	int			waits = 0;
 	uint64		n;
 	uint64		i;
 
 	*more = false;
-	deleted = delete_in_subtransaction(psprintf("DELETE FROM %s WHERE %s <= pg_catalog.now()", name, column), 0, NULL, NULL, &refusal);
+	deleted = sweep_in_subtransaction(psprintf("DELETE FROM %s WHERE %s <= pg_catalog.now()", name, column), 0, NULL, NULL, SPI_OK_DELETE, true, &refusal);
 	if (refusal == NULL)
 		return deleted;
+	locked = refusal->sqlerrcode == ERRCODE_LOCK_NOT_AVAILABLE;
+	if (locked)
+	{
+		ErrorData  *table_locked;
+
+		(void) sweep_in_subtransaction(psprintf("LOCK TABLE %s IN ROW EXCLUSIVE MODE NOWAIT", name), 0, NULL, NULL, SPI_OK_UTILITY, true, &table_locked);
+		if (table_locked != NULL)
+		{
+			FreeErrorData(table_locked);
+			ReThrowError(refusal);
+		}
+	}
 	*failure = MemoryContextStrdup(sweep_cxt, refusal->message);
 	FreeErrorData(refusal);
 	if (from != NULL)
@@ -1184,40 +1209,56 @@ delete_expired(const char *name, const char *column, const SweepCursor *from, Sw
 		values[2] = PointerGetDatum(&from->tid);
 	}
 	/* A table's rows are told apart by their partition and their place, which partitions number alike. */
-	if (SPI_execute_with_args(psprintf("SELECT tableoid, ctid, %s FROM %s WHERE %s <= pg_catalog.now()%s ORDER BY %s DESC, tableoid DESC, ctid DESC LIMIT %d",
+	/* With a row locked, the rows read are locked by the sweep, and those another session holds are passed by. */
+	if (SPI_execute_with_args(psprintf("SELECT tableoid, ctid, %s FROM %s WHERE %s <= pg_catalog.now()%s ORDER BY %s DESC, tableoid DESC, ctid DESC LIMIT %d%s",
 									   column, name, column,
 									   from != NULL ? psprintf(" AND (%s, tableoid, ctid) < ($1, $2, $3)", column) : "",
-									   column, SWEEP_ROWS),
-							  from != NULL ? 3 : 0, types, values, NULL, true, 0) != SPI_OK_SELECT)
+									   column, SWEEP_ROWS, locked ? " FOR UPDATE SKIP LOCKED" : ""),
+							  from != NULL ? 3 : 0, types, values, NULL, !locked, 0) != SPI_OK_SELECT)
 		elog(ERROR, "kyber: reading expired rows failed");
 	n = SPI_processed;
 	relids = palloc(sizeof(Oid) * Max(n, 1));
 	tids = palloc(sizeof(ItemPointerData) * Max(n, 1));
+	ats = palloc(sizeof(TimestampTz) * Max(n, 1));
 	for (i = 0; i < n; i++)
 	{
 		bool		isnull;
 
 		relids[i] = DatumGetObjectId(SPI_getbinval(SPI_tuptable->vals[i], SPI_tuptable->tupdesc, 1, &isnull));
 		ItemPointerCopy((ItemPointer) DatumGetPointer(SPI_getbinval(SPI_tuptable->vals[i], SPI_tuptable->tupdesc, 2, &isnull)), &tids[i]);
-	}
-	if (n == SWEEP_ROWS)
-	{
-		bool		isnull;
-
-		next->at = DatumGetTimestampTz(SPI_getbinval(SPI_tuptable->vals[n - 1], SPI_tuptable->tupdesc, 3, &isnull));
-		next->tableoid = relids[n - 1];
-		ItemPointerCopy(&tids[n - 1], &next->tid);
-		*more = true;
+		ats[i] = DatumGetTimestampTz(SPI_getbinval(SPI_tuptable->vals[i], SPI_tuptable->tupdesc, 3, &isnull));
 	}
 	SPI_freetuptable(SPI_tuptable);
+	/*
+	 * A session's value, which ranks above the sweeper's own and is undone with its nest level; one set
+	 * as an override would be taken for the default, and outlast the pass.
+	 */
+	if (locked)
+	{
+		nest = NewGUCNestLevel();
+		(void) set_config_option("lock_timeout", "1", PGC_USERSET, PGC_S_SESSION, GUC_ACTION_SAVE, true, 0, false);
+	}
 	for (i = 0; i < n; i++)
 	{
 		Oid			tid_types[] = {OIDOID, TIDOID};
 		Datum		tid_values[] = {ObjectIdGetDatum(relids[i]), PointerGetDatum(&tids[i])};
 
-		deleted += delete_in_subtransaction(psprintf("DELETE FROM %s WHERE tableoid = $1 AND ctid = $2", name), 2, tid_types, tid_values, &refusal);
+		deleted += sweep_in_subtransaction(psprintf("DELETE FROM %s WHERE tableoid = $1 AND ctid = $2", name), 2, tid_types, tid_values, SPI_OK_DELETE, locked, &refusal);
+		if (refusal == NULL || refusal->sqlerrcode != ERRCODE_LOCK_NOT_AVAILABLE)
+			waits = 0;
+		else if (++waits == LOCKED_IN_A_ROW)
+			n = i + 1;
 		if (refusal != NULL)
 			FreeErrorData(refusal);
+	}
+	if (locked)
+		AtEOXact_GUC(true, nest);
+	if (n == SWEEP_ROWS || waits == LOCKED_IN_A_ROW)
+	{
+		next->at = ats[n - 1];
+		next->tableoid = relids[n - 1];
+		ItemPointerCopy(&tids[n - 1], &next->tid);
+		*more = true;
 	}
 	return deleted;
 }

@@ -505,6 +505,48 @@ describe("expiry and connections", { skip, concurrency: false }, () => {
     for (const t of ["ex_locked", "ex_free"]) await admin.query(`select kyber.expiry('${t}', null)`);
   });
 
+  test("a row another session holds locked past the lock timeout stays until the next sweep, its own or one its delete cascades to, and the rest go", async () => {
+    // Expiring throughout, so that one sweeper runs the whole test, and its last check sees what the rest left it.
+    await admin.query("create table ex_row_locked_after (ends timestamptz)");
+    await admin.query("create index on ex_row_locked_after (ends)");
+    await admin.query("select kyber.expiry('ex_row_locked_after', 'ends')");
+    await admin.query("create table ex_row_locked (id int primary key, ends timestamptz not null)");
+    await admin.query("create index on ex_row_locked (ends)");
+    await admin.query("select kyber.expiry('ex_row_locked', 'ends')");
+    await admin.query("insert into ex_row_locked select g, now() + interval '1500 ms' from generate_series(1, 10) g");
+    const holder = client(server.url, { max: 1 });
+    await holder.transaction(async (tx) => {
+      await tx.query("select id from ex_row_locked where id = 3 for update");
+      await until("every row but the locked one", 8000, async () => (await count(admin, "ex_row_locked")) === 1);
+      assert.deepEqual(await admin.query("select id from ex_row_locked"), [{ id: 3 }]);
+    });
+    await until("the locked row once free", 5000, async () => (await count(admin, "ex_row_locked")) === 0);
+    await admin.query("select kyber.expiry('ex_row_locked', null)");
+
+    // A proxy whose connection a locked row references, with a cascade: it stays, and every other lapses.
+    await admin.query("create table ex_row_locked_conn (connection_id uuid references kyber.connections (id) on delete cascade)");
+    const [{ token: kept }] = (await admin.query<{ token: string }>("select kyber.open_proxy('2 seconds') as token")) as [{ token: string }];
+    const [{ token: lapsing }] = (await admin.query<{ token: string }>("select kyber.open_proxy('2 seconds') as token")) as [{ token: string }];
+    await admin.query("insert into ex_row_locked_conn select id from kyber.open_connection($1)", [kept]);
+    await admin.query("select * from kyber.open_connection($1)", [lapsing]);
+    await holder.transaction(async (tx) => {
+      await tx.query("select * from ex_row_locked_conn for update");
+      await until("the other proxy lapsed", 8000, async () => (await count(admin, "kyber.proxies")) === 1);
+    });
+    await until("the kept proxy once free", 5000, async () => (await count(admin, "kyber.proxies")) === 0);
+    assert.equal(await count(admin, "ex_row_locked_conn"), 0, "its row went with it");
+    await admin.query("drop table ex_row_locked_conn");
+
+    // Giving up on a row at once is for those rows alone: a table locked whole is still waited on for the lock timeout.
+    await holder.transaction(async (tx) => {
+      await tx.query("lock table ex_row_locked_after in access exclusive mode");
+      await until("the sweeper waiting on the table past half a second", 5000, async () =>
+        (await admin.query("select 1 from pg_locks l join pg_stat_activity a using (pid) where a.backend_type = 'kyber sweeper' and not l.granted and clock_timestamp() - l.waitstart > interval '500 ms'")).length > 0,
+      );
+    });
+    await admin.query("select kyber.expiry('ex_row_locked_after', null)");
+  });
+
   test("a row a foreign key holds stays, and the rest go: a connection referenced without a cascade holds its proxy alone", async () => {
     await admin.query("create table ex_held (id int primary key, ends timestamptz not null)");
     await admin.query("create index on ex_held (ends)");
