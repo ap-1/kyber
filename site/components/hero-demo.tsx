@@ -46,6 +46,13 @@ function formatTailOutput(events: LogRow[]): string[] {
         pen.width = ev.data.width;
         lines.push(`width_changed ${formatRow({ client, color: pen.color, width: pen.width })}`);
       }
+    } else if (ev.type === 'clicked') {
+      if (typeof ev.data.color === 'string') pen.color = ev.data.color;
+      if (typeof ev.data.width === 'number') pen.width = ev.data.width;
+      const x = Number(ev.data.x ?? 0);
+      const y = Number(ev.data.y ?? 0);
+      const row = formatRow({ client, color: pen.color, width: pen.width, x, y });
+      lines.push(`drag_started ${row}`, `drag_ended ${row}`);
     } else if (ev.type === 'drag_started' || ev.type === 'drag_moved' || ev.type === 'drag_ended') {
       if (typeof ev.data.color === 'string') pen.color = ev.data.color;
       if (typeof ev.data.width === 'number') pen.width = ev.data.width;
