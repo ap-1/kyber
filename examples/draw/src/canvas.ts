@@ -18,14 +18,19 @@ const CURSOR_TTL_MS = 4500;
 /**
  * Other visitors' pens play back a little behind, on a steady clock: each position comes with the moment its page
  * sampled it, so the bursts the network brings them in come out as the motion the hand made, their cursors and the
- * strokes they are drawing alike. Playback stays behind by as much as the positions lately needed to have arrived
- * in time, and gets there by running up to PACE faster or slower, never by stopping.
+ * strokes they are drawing alike. Playback stays behind by twice as much as the positions lately needed to have
+ * arrived in time, and gets there by running up to PACE faster or slower, never by stopping.
  */
 const PACE = 0.12;
 /** How far from its delay playback has to be to run PACE off real time; nearer, it runs nearer real time. */
 const PACE_OFF_MS = 50;
 /** The delay a pen starts at, before any of its positions has said how late they come. */
 const DELAY_START_MS = 120;
+/**
+ * How many times over playback covers the lateness positions lately had, so a burst later than any lately still
+ * arrives in time. Nobody watching one page can see the lag this adds, and everyone can see a pen that stops.
+ */
+const DELAY_SCALE = 2;
 /** Kept over the delay positions lately needed. */
 const DELAY_MARGIN_MS = 10;
 /** How long a late arrival keeps the delay up. */
@@ -721,7 +726,7 @@ export class SharedCanvas {
     while (p.trips.length > 1 && p.trips[0]![0] < old) p.trips.shift();
     while (p.needs.length > 1 && p.needs[0]![0] < old) p.needs.shift();
     p.offset = Math.min(...p.trips.map(([, d]) => d));
-    p.delay = p.needs.length ? Math.max(...p.needs.map(([, d]) => d)) - p.offset + DELAY_MARGIN_MS : DELAY_START_MS;
+    p.delay = p.needs.length ? (Math.max(...p.needs.map(([, d]) => d)) - p.offset) * DELAY_SCALE + DELAY_MARGIN_MS : DELAY_START_MS;
   }
 
   /**
