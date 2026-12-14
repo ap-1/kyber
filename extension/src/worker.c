@@ -9967,6 +9967,20 @@ moves_weighed(LiveQuery *q)
 
 	if (d->run_cost <= 0 || !d->keeps || kyber_delta_maintain(q->kept->delta) == NULL)
 		return false;
+	/* Groups kept over joins are moved by the join rows a changed row is in, where one table alone changed and each change says its row whole (probe_prepare). */
+	if (kyber_delta_keeps_joins(q->kept->delta))
+	{
+		int			which = -1;
+		int			tables = d->changes != NIL;
+
+		for (s = 0; s < kyber_delta_nsec(q->kept->delta); s++)
+			if (d->sec_changes[s] != NIL)
+			{
+				which = s;
+				tables++;
+			}
+		return tables == 1 && kyber_image_whole(q->kept->delta, which, which < 0 ? d->changes : d->sec_changes[which]);
+	}
 	for (s = 0; s < kyber_delta_nsec(q->kept->delta); s++)
 		if (d->sec_changes[s] != NIL)
 			return false;
@@ -12587,6 +12601,8 @@ typedef struct SecKeyDest
 	FmgrInfo	send[INDEX_MAX_KEYS];
 	int16		typlen[INDEX_MAX_KEYS];
 	bool		typbyval[INDEX_MAX_KEYS];
+	/* For the join rows a turn's changed rows are in (kyber_image_stmt): each row is also kept for its group's states, as many times over as its last column says */
+	KyberMaintEval *kept;
 } SecKeyDest;
 
 static void
@@ -12633,6 +12649,14 @@ seckey_receive(TupleTableSlot *slot, DestReceiver *self)
 		kyber_append_key_part(&kbuf, hex);
 		pfree(hex);
 		pfree(b);
+	}
+	if (d->kept != NULL)
+	{
+		bool		isnull;
+		int64		net = DatumGetInt64(slot_getattr(slot, slot->tts_tupleDescriptor->natts, &isnull));
+
+		if (!isnull && net != 0)
+			kyber_maintain_delta_row(d->kept, kbuf.data, slot, d->ndrv_keys, net);
 	}
 	if (kyber_keyset_has(&d->seen, kbuf.data))
 	{
@@ -12731,6 +12755,72 @@ typedef struct FoldDest
 
 /* The fewest keys a probe sends to one executor as an array, rather than one at a time. */
 #define PROBE_BATCH_MIN 4
+
+/*
+ * What a statement run under a capture of its own read (`others`, the capture's text of it), to be added to the query's read set once its turn's changes are worked out: a later change to any of it must reach the query, as a change to what its last run read does. Only what the read set does not hold already is added, and counted. False where the read set has no room for it, and a run makes it again.
+ *
+ * `whole` is for groups kept over joins, whose every table's change is a move: with no room left for the rows read, the tables read go in whole, a line each, after which nothing read of them is new. Every change to them then reaches the query, and one that is in no join row costs it a turn that finds none, where a run would cost it one for every commit that brings more rows than the read set has room for.
+ */
+static bool
+note_read(LiveQuery *m, StringInfo others, List **whole, RowHash **pending, int *npending, int *pending_bytes, List **extend, List **extend_len)
+{
+	RowHash		h;
+	StringInfoData set;
+	int			j;
+
+	if (others->len == 0)
+		return true;
+	h = kyber_row_hash(others->data, others->len);
+	h.a ^= m->delta->drop_gen * UINT64CONST(0x9e3779b97f4a7c15);
+	for (j = 0; j < m->delta->nothers; j++)
+		if (m->delta->others[j].a == h.a && m->delta->others[j].b == h.b)
+			return true;
+	for (j = 0; j < *npending; j++)
+		if ((*pending)[j].a == h.a && (*pending)[j].b == h.b)
+			return true;
+	initStringInfo(&set);
+	kyber_capture_snapshot(&set);
+	appendBinaryStringInfo(&set, others->data, others->len);
+	if (kyber_decoder_novel(dctx, m->id, &set) > 0)
+	{
+		if (!extend_room(m->delta, *pending_bytes, set.len))
+		{
+			List	   *read = whole ? kyber_capture_relids(NULL, 0) : NIL;
+			bool		any = false;
+			ListCell   *lc;
+
+			if (read == NIL)
+			{
+				pfree(set.data);
+				return false;
+			}
+			/* Each table once a turn: the read set holds none of this until the turn's changes are worked out. */
+			resetStringInfo(&set);
+			kyber_capture_snapshot(&set);
+			foreach(lc, read)
+				if (!list_member_oid(*whole, lfirst_oid(lc)))
+				{
+					appendStringInfo(&set, "R %u C\n", lfirst_oid(lc));
+					*whole = lappend_oid(*whole, lfirst_oid(lc));
+					any = true;
+				}
+			list_free(read);
+			if (!any || kyber_decoder_novel(dctx, m->id, &set) <= 0)
+			{
+				pfree(set.data);
+				return true;
+			}
+		}
+		*pending_bytes += set.len;
+		*extend = lappend(*extend, set.data);
+		*extend_len = lappend_int(*extend_len, set.len);
+	}
+	else
+		pfree(set.data);
+	*pending = *pending ? repalloc(*pending, sizeof(RowHash) * (*npending + 1)) : palloc(sizeof(RowHash));
+	(*pending)[(*npending)++] = h;
+	return true;
+}
 
 /* The scans a capture has counted of the driving tables, then of each joined table's, in that order. */
 static void
@@ -13342,6 +13432,7 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 		ProbeTurn  *turns = palloc0(sizeof(ProbeTurn) * list_length(members));
 		int			nturns = 0;
 		KyberMaintEval *kept = NULL;
+		bool		joins = false;	/* its groups are kept over its joins: they are moved by join rows, and read under a capture */
 		PlannedStmt *input = NULL;
 		TupleDesc	probed_desc = NULL;
 		FoldDest	fold;
@@ -13504,8 +13595,11 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 		dest.fault = true;
 #endif
 		ev = kyber_delta_eval_begin(k->delta, q->nptypes, q->ptypes);
-		/* An aggregate statement whose groups' aggregates are kept: a key's row comes from them, and the probe's executor stays unrun (maintain.c). Its expressions read nothing but the row, so nothing of it is a capture's. */
-		if (!capture && kyber_delta_maintain(k->delta) != NULL)
+		/*
+		 * An aggregate statement whose groups' aggregates are kept: a key's row comes from them, and the probe's executor stays unrun (maintain.c). Its expressions read nothing but the row, so nothing of it is a capture's. Over joins they are kept under a capture all the same: what moves and makes them are statements of their own, each run under a capture of its own, whose reads join the read set (note_read). On the commit ring nothing a probe reads is registered that way, and such a statement's groups are probed.
+		 */
+		joins = capture && !using_core_ring && kyber_delta_keeps_joins(k->delta);
+		if ((!capture || joins) && kyber_delta_maintain(k->delta) != NULL)
 		{
 			input = kyber_maintain_stmt(k->delta, k->plan, q->nptypes, 0);
 			probed_desc = ExecCleanTypeFromTL(stmt->planTree->targetlist);
@@ -13557,11 +13651,13 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 			double		whole_us = 0;
 			List	   *extend = NIL;
 			List	   *extend_len = NIL;
+			List	   *read_whole = NIL;	/* the tables this turn's reads put in the read set whole (note_read) */
 			RowHash    *pending_others = NULL;
 			int			npending = 0;
 			int			pending_bytes = 0;
 			int			at = foreach_current_index(lc);
 			bool		fam = answers != NULL && answers[at].nprobed != FAMILY_PROBE_ALONE;
+			bool		joined = false;	/* this turn's changes are in its groups' join rows (kyber_maintain_delta_row): the groups are moved by them */
 			double		member_cpu = fam || one_member ? 0 : turn_ended > 0 ? turn_ended : worker_cpu_us();
 			instr_time	member_started;
 			int			j,
@@ -13746,8 +13842,156 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 				m->delta->want_members = true;
 				m->delta->eager_skip &= ~1;
 			}
+			/*
+			 * Groups kept over joins, and a turn that changed one table of them alone, each change saying its row whole: the groups are moved by the join rows each changed row was in and is in, which the statement says with that table the distinct rows the changes take away and add (kyber_image_stmt), run once for them all. Every other table is as it was before the turn, so those join rows are the whole of what changed. Anything less (two tables changed, an old row the log does not hold, more join rows than the turn may take) leaves the turn to what follows: the groups the changes reach are named and read again.
+			 */
+			if (joins)
+				kyber_maintain_delta_reset(kept);
+			if (joins && answered)
+			{
+				List	   *changed = visible;
+				int			which = -1;
+				int			tables = visible != NIL ? 1 : 0;
+				KyberProbed *sets = NULL;
+				int			nsets = -1;
+
+				for (s = 0; s < nsec; s++)
+					if (sec_visible[s] != NIL)
+					{
+						tables++;
+						which = s;
+						changed = sec_visible[s];
+					}
+				if (tables == 1)
+					nsets = kyber_image_sets(ev, which, changed, &sets);
+				if (nsets >= 0)
+				{
+					SecKeyDest	jdest;
+					PlannedStmt *istmt = kyber_image_stmt(k->delta, which, k->plan, q->nptypes);
+					const Oid  *itypes;
+					const Oid  *iarrays;
+					int			inparams = kyber_image_params(k->delta, which, &itypes, &iarrays);
+					ParamListInfo iparams = makeParamList(q->nptypes + inparams + 1);
+					QueryDesc  *iqd;
+					instr_time	rows_started;
+					instr_time	rows_ended;
+					Datum	   *column = palloc(sizeof(Datum) * Max(nsets, 1));
+					bool	   *absent = palloc(sizeof(bool) * Max(nsets, 1));
+					int			nrows = 0;
+					int			lower = 1;
+					bool		ok = true;
+					int			kidx;
+
+					INSTR_TIME_SET_CURRENT(rows_started);
+					memset(&jdest, 0, sizeof(jdest));
+					jdest.pub.receiveSlot = seckey_receive;
+					jdest.pub.rStartup = seckey_startup;
+					jdest.pub.rShutdown = seckey_noop;
+					jdest.pub.rDestroy = seckey_noop;
+					jdest.pub.mydest = DestTuplestore;
+					jdest.plan = k->delta;
+					jdest.cxt = cxt;
+					jdest.cap = Max(Max(nprobed, 0) * 2, 16);
+					jdest.keys = palloc0(sizeof(KyberProbed) * jdest.cap);
+					jdest.max_keys = delta_cap(m);
+					jdest.kept = kept;
+					kyber_keyset_init(&jdest.seen);
+					if (nprobed > 0)
+					{
+						memcpy(jdest.keys, keys, sizeof(KyberProbed) * nprobed);
+						jdest.nkeys = nprobed;
+						for (i = 0; i < nprobed; i++)
+							(void) kyber_keyset_add(&jdest.seen, jdest.keys[i].key);
+					}
+					jdest.ndrv_keys = nkeys;
+					for (kidx = 0; kidx < nkeys; kidx++)
+					{
+						Oid			fn;
+						bool		varlena;
+
+						getTypeBinaryOutputInfo(keytypes[kidx], &fn, &varlena);
+						fmgr_info_cxt(fn, &jdest.send[kidx], cxt);
+						get_typlenbyval(keytypes[kidx], &jdest.typlen[kidx], &jdest.typbyval[kidx]);
+					}
+					/* The rows, a column an array, and how many times each counts. A row a change leaves as it found it, in every column the statement reads, is in the join rows it was in, and is left out. */
+					iparams->numParams = q->nptypes + inparams + 1;
+					for (j = 0; j < q->nptypes; j++)
+						iparams->params[j] = params->params[j];
+					for (j = 0; j <= inparams; j++)
+					{
+						Oid			type = j < inparams ? itypes[j] : INT8OID;
+						int16		typlen;
+						bool		typbyval;
+						char		typalign;
+
+						nrows = 0;
+						for (i = 0; i < nsets; i++)
+						{
+							if (sets[i].net == 0)
+								continue;
+							column[nrows] = j < inparams ? sets[i].values[j] : Int64GetDatum((int64) sets[i].net);
+							absent[nrows] = j < inparams && ((sets[i].nulls >> j) & 1);
+							nrows++;
+						}
+						get_typlenbyvalalign(type, &typlen, &typbyval, &typalign);
+						iparams->params[q->nptypes + j].ptype = j < inparams ? iarrays[j] : INT8ARRAYOID;
+						iparams->params[q->nptypes + j].pflags = PARAM_FLAG_CONST;
+						iparams->params[q->nptypes + j].isnull = false;
+						iparams->params[q->nptypes + j].value = PointerGetDatum(construct_md_array(column, absent, 1, &nrows, &lower, type, typlen, typbyval, typalign));
+					}
+					if (nrows > 0)
+					{
+						kyber_capture_push();
+						iqd = CreateQueryDesc(istmt, q->query, GetActiveSnapshot(), InvalidSnapshot, &jdest.pub, iparams, NULL, 0);
+						ExecutorStart(iqd, 0);
+						ExecutorRun(iqd, ForwardScanDirection, (uint64) jdest.max_keys + 1
+#if PG_VERSION_NUM < 180000
+									,false
+#endif
+							);
+						MemoryContextSwitchTo(cxt);
+						/* More join rows than the turn may take, or a group it cannot name. */
+						if (jdest.overflow || iqd->estate->es_processed > (uint64) jdest.max_keys)
+							ok = false;
+						ExecutorFinish(iqd);
+						ExecutorEnd(iqd);
+						FreeQueryDesc(iqd);
+						MemoryContextSwitchTo(cxt);
+						check_rerun_limit();
+						if (probe_invalidated(batch_invalidations, stmt, q->ptypes, q->nptypes, kyber_capture_starts() > 1, &rels))
+						{
+							kyber_capture_pop();
+							probe_met_invalidation = true;
+							elog(ERROR, "kyber: an invalidation that reaches the probe arrived during it");
+						}
+						if (kyber_capture_refused())
+						{
+							kyber_capture_pop();
+							elog(ERROR, "kyber: a probe was refused");
+						}
+						/* An executor a function started read what no capture names. */
+						if (kyber_capture_starts() > 1)
+							ok = false;
+						resetStringInfo(&others);
+						kyber_capture_others(&others, NULL, 0);
+						if (ok && !note_read(m, &others, &read_whole, &pending_others, &npending, &pending_bytes, &extend, &extend_len))
+							ok = false;
+						kyber_capture_pop();
+					}
+					INSTR_TIME_SET_CURRENT(rows_ended);
+					if (ok)
+					{
+						joined = true;
+						keys = jdest.keys;
+						nprobed = jdest.nkeys;
+						INSTR_TIME_ACCUM_DIFF(moving, rows_ended, rows_started);
+					}
+					else
+						kyber_maintain_delta_reset(kept);
+				}
+			}
 			/* Expand any secondary (joined) table changes into affected driving keys (held matches + secondary probe). */
-			if (answered && any_sec_visible)
+			if (answered && any_sec_visible && !joined)
 			{
 				SecKeyDest	sdest;
 				int			moved_secs = 0;
@@ -14046,10 +14290,17 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 				KyberWholeFold *every;
 				WholeDest	wd;
 				QueryDesc  *fqd;
-				int			saved_starts;
-				bool		was_capturing = kyber_capture_pause(&saved_starts);
+				int			saved_starts = 0;
+				bool		was_capturing = false;
+				bool		room = true;
 				instr_time	whole_started;
 				instr_time	whole_ended;
+
+				/* Over joins it reads every table, under a capture of its own: what it reads joins the read set, where the last run's does not hold it already. */
+				if (joins)
+					kyber_capture_push();
+				else
+					was_capturing = kyber_capture_pause(&saved_starts);
 
 				m->delta->whole_due = false;
 				/* What the fold remembers of each group it has met is the turn's. */
@@ -14074,10 +14325,31 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 				ExecutorFinish(fqd);
 				ExecutorEnd(fqd);
 				FreeQueryDesc(fqd);
-				kyber_capture_resume(was_capturing, saved_starts);
 				MemoryContextSwitchTo(cxt);
+				if (joins)
+				{
+					if (kyber_capture_refused())
+					{
+						kyber_capture_pop();
+						elog(ERROR, "kyber: a probe was refused");
+					}
+					/* An executor a function started read what no capture names, and a read set with no room for this is made again by a run: either way the states are not kept, and a later turn may try again. */
+					room = kyber_capture_starts() <= 1;
+					resetStringInfo(&others);
+					kyber_capture_others(&others, NULL, 0);
+					room = room && note_read(m, &others, &read_whole, &pending_others, &npending, &pending_bytes, &extend, &extend_len);
+					kyber_capture_pop();
+				}
+				else
+					kyber_capture_resume(was_capturing, saved_starts);
 				check_rerun_limit();
-				if (wd.ok && kyber_whole_fold_end(every))
+				if (!room)
+				{
+					(void) kyber_whole_fold_end(every);
+					kyber_groups_reset(m->delta->groups);
+					answered = false;
+				}
+				else if (wd.ok && kyber_whole_fold_end(every))
 				{
 					INSTR_TIME_SET_CURRENT(whole_ended);
 					INSTR_TIME_SUBTRACT(whole_ended, whole_started);
@@ -14151,9 +14423,49 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 					/* A group's move, or its fold, is timed apart from the turn it is in: one change's turn is nearly all what a turn costs, and says little of what the thousandth change of a commit adds, or its hundredth group. */
 					INSTR_TIME_SET_CURRENT(move_started);
 					/* The group's aggregates moved by the changes, or made again from its rows where they are not held or a change could not move them. After a whole fold they are the snapshot's already, and a group it did not meet has no row. */
-					moved = whole_us > 0 || kyber_maintain_apply(kept, m->delta->groups, keys[i].key, visible, kyber_delta_change_keys(ev, visible));
+					if (joins)
+						moved = whole_us > 0 || (joined && kyber_maintain_apply_join(kept, m->delta->groups, keys[i].key));
+					else
+						moved = whole_us > 0 || kyber_maintain_apply(kept, m->delta->groups, keys[i].key, visible, kyber_delta_change_keys(ev, visible));
 					if (moved)
 						maintained += whole_us > 0 ? 0 : 1;
+					else if (joins)
+					{
+						/* The group's join rows, read under a capture of their own: what the joins read for them joins the read set, as what a probe of the group would have read does. */
+						QueryDesc  *fqd;
+						bool		room;
+
+						kyber_maintain_fold_begin(kept, m->delta->groups, keys[i].key);
+						kyber_capture_push();
+						fqd = CreateQueryDesc(nulls != 0 ? kyber_maintain_stmt(k->delta, k->plan, q->nptypes, nulls) : input, q->query, GetActiveSnapshot(), InvalidSnapshot, &fold.pub, params, NULL, 0);
+						ExecutorStart(fqd, 0);
+						ExecutorRun(fqd, ForwardScanDirection, 0
+#if PG_VERSION_NUM < 180000
+									,false
+#endif
+							);
+						ExecutorFinish(fqd);
+						ExecutorEnd(fqd);
+						FreeQueryDesc(fqd);
+						MemoryContextSwitchTo(cxt);
+						if (kyber_capture_refused())
+						{
+							kyber_capture_pop();
+							elog(ERROR, "kyber: a probe was refused");
+						}
+						/* An executor a function started read what no capture names: a run answers. */
+						room = kyber_capture_starts() <= 1;
+						resetStringInfo(&others);
+						kyber_capture_others(&others, NULL, 0);
+						room = room && note_read(m, &others, &read_whole, &pending_others, &npending, &pending_bytes, &extend, &extend_len);
+						kyber_capture_pop();
+						folds++;
+						if (!room)
+						{
+							answered = false;
+							break;
+						}
+					}
 					else
 					{
 						QueryDesc  *fqd;
@@ -14382,6 +14694,9 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 			turns[nturns].q = m;
 			turns[nturns].nkeys = nprobed;
 			turns[nturns].nchanges = list_length(visible);
+			/* Groups kept over joins are moved by a joined table's changes too. */
+			for (s = 0; joins && s < nsec; s++)
+				turns[nturns].nchanges += list_length(sec_visible[s]);
 			turns[nturns].nfolds = kept != NULL ? (int) (folds - folds_before) : -1;
 			turns[nturns].move_us = INSTR_TIME_GET_MICROSEC(moving);
 			turns[nturns].fold_us = INSTR_TIME_GET_MICROSEC(folding);
@@ -14785,6 +15100,16 @@ run_batch(void)
 			/*
 			 * The breaker: a run costs the same however many commits it answers for, and each key a probe runs for costs its own. Where these keys would cost more than the last run did, it runs: a statement whose run is cheaper than one probe stays on runs, a window whose probe returns more rows than it shows among them. Every sixteenth such turn probes all the same, so that what a probe costs is measured again. It weighs a probe only once three have been measured: a statement's first probes pay for caches warming that its later ones do not, and one of them alone would send a statement whose probes cost what its runs do to runs.
 			 */
+			/*
+			 * Groups kept over joins, in a turn that is not weighed as moves (below): what reads of groups not held have cost its turns (probe_prepare), once that is a whole fold's cost, make the next turn one. After it every group that has a row is held, and a change that says its row whole is a move.
+			 */
+			if (kyber_delta_keeps_joins(q->kept->delta) && q->delta->keeps && !q->delta->whole_over && !q->delta->whole_due && q->delta->run_cost > 0 &&
+				kyber_delta_grouped_keys(q->kept->delta) > 0 &&
+				q->delta->forgone >= (q->delta->whole_cost > 0 ? q->delta->whole_cost : WHOLE_FOLD_RUNS * q->delta->run_cost))
+			{
+				q->delta->whole_due = true;
+				q->delta->forgone = 0;
+			}
 			if (moves_weighed(q))
 			{
 				/*
@@ -14793,14 +15118,28 @@ run_batch(void)
 				 * Where reading those groups apart would cost more than a run, it runs, and a run leaves no state: the next such commit meets the same groups unheld, and runs again. What each of those runs cost over the moves it stood in for is counted, and so is what each read of a group not held cost a turn that read it (probe_prepare). Once that is what one read of every group at once costs (a whole fold: the rows a run reads, each handed to its group's states), the turn is that read instead, after which every group that has a row is held and such commits are moves. A commit that comes once pays for a run or its reads; commits that keep coming pay for one whole fold, at most twice what the best choice would have cost them.
 				 */
 				DeltaQuery *d = q->delta;
-				double		moves = list_length(d->changes) * (d->move_cost > 0 ? d->move_cost : MOVE_COST_GUESS);
-				double		cost = moves;
+				double		moves;
+				double		cost;
 				const AttrNumber *group_atts;
 				const Oid  *group_types;
+				int			changed = -1;
+				int			nchanges = list_length(d->changes);
+				int			s;
 
+				/* Over joins the changes may be a joined table's: a move is then one read of the join rows its row is in. */
+				for (s = 0; s < kyber_delta_nsec(q->kept->delta); s++)
+					if (d->sec_changes[s] != NIL)
+					{
+						changed = s;
+						nchanges += list_length(d->sec_changes[s]);
+					}
+				moves = nchanges * (d->move_cost > 0 ? d->move_cost : MOVE_COST_GUESS);
+				cost = moves;
 				if (!d->whole_due && cost <= d->run_cost)
 				{
-					int			unheld = kyber_delta_count_keys_unheld(q->kept->delta, d->changes, d->groups);
+					/* Which groups a joined table's rows are in only the turn finds: where not every group is held, each row is weighed as one group to read. */
+					int			unheld = changed < 0 ? kyber_delta_count_keys_unheld(q->kept->delta, d->changes, d->groups) :
+						kyber_groups_whole_held(d->groups) ? 0 : kyber_delta_sec_count_keys(q->kept->delta, changed, d->sec_changes[changed], false);
 
 					if (unheld < 0)
 					{
@@ -14875,7 +15214,7 @@ run_batch(void)
 					continue;
 				}
 				/* A turn counts once, however many batches it waits through: one whose commit is not visible yet, or that a cap leaves for the next, is weighed again, and counted again it would move the sixteenth turn on. */
-				if (nkeys * q->delta->change_cost > q->delta->run_cost && (q->delta->weighed ? q->delta->cost_runs : ++q->delta->cost_runs) % 16 != 0)
+				if (!q->delta->whole_due && nkeys * q->delta->change_cost > q->delta->run_cost && (q->delta->weighed ? q->delta->cost_runs : ++q->delta->cost_runs) % 16 != 0)
 				{
 					q->delta->rerun = true;
 					delta_breaks++;

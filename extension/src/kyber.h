@@ -594,11 +594,17 @@ extern Size kyber_groups_bytes(KyberGroups *groups);
 extern long kyber_groups_count(KyberGroups *groups);
 extern bool kyber_groups_has(KyberGroups *groups, const char *key);
 extern bool kyber_groups_reads(KyberGroups *groups, const char *key);
+extern bool kyber_groups_whole_held(KyberGroups *groups);
 extern void kyber_groups_attempt(KyberMaintain *m, KyberGroups *groups);
 extern void kyber_groups_commit(KyberGroups *groups);
 extern KyberMaintEval *kyber_maintain_begin(KyberMaintain *m, DeltaPlan *plan, TupleDesc desc, TupleDesc result, struct ParamListInfoData *params);
 extern void kyber_maintain_end(KyberMaintEval *ev);
 extern bool kyber_maintain_apply(KyberMaintEval *ev, KyberGroups *groups, const char *key, List *changes, const KyberChangeKeys *keys);
+/* A statement that joins (maintain.c): its groups are moved by the join rows a turn's changes add and take away */
+extern bool kyber_maintain_joins(KyberMaintain *m);
+extern void kyber_maintain_delta_reset(KyberMaintEval *ev);
+extern void kyber_maintain_delta_row(KyberMaintEval *ev, const char *key, struct TupleTableSlot *slot, int skip, int64 net);
+extern bool kyber_maintain_apply_join(KyberMaintEval *ev, KyberGroups *groups, const char *key);
 extern void kyber_maintain_fold_begin(KyberMaintEval *ev, KyberGroups *groups, const char *key);
 extern void kyber_maintain_fold_row(KyberMaintEval *ev, struct TupleTableSlot *slot);
 extern void *kyber_maintain_whole_group(KyberMaintEval *ev, KyberGroups *groups, const char *key);
@@ -629,6 +635,7 @@ typedef struct KyberProbed
 	char	   *key;
 	Datum		values[INDEX_MAX_KEYS];
 	uint32		nulls;			/* which of a joined table's values (kyber_sec_probe_keys) are null, a bit each */
+	int			net;			/* of a joined table's row whole (kyber_image_sets): how many more of the turn's changes have it as their new row than as their old one */
 	int			nrows;
 	char	  **rows;
 	KyberRowHash *keyed;
@@ -655,6 +662,13 @@ extern struct PlannedStmt *kyber_family_probe_stmt(DeltaPlan *plan, SPIPlanPtr s
 extern Oid	kyber_delta_batch_type(DeltaPlan *plan);
 extern int kyber_probe_keys(DeltaEval *ev, List *changes, KyberProbed **out);
 extern int kyber_sec_probe_keys(DeltaEval *ev, int sec_idx, List *changes, KyberProbed **out);
+/* The join rows a change to one table of a kept statement that joins adds and takes away (delta.c): `table` is a joined table's place, or -1 for the driving table */
+extern int kyber_image_sets(DeltaEval *ev, int table, List *changes, KyberProbed **out);
+extern int	kyber_image_params(DeltaPlan *plan, int table, const Oid **types, const Oid **arrays);
+extern struct PlannedStmt *kyber_image_stmt(DeltaPlan *plan, int table, SPIPlanPtr spi, int nparams);
+extern bool kyber_delta_keeps_joins(DeltaPlan *plan);
+extern int	kyber_delta_grouped_keys(DeltaPlan *plan);
+extern bool kyber_image_whole(DeltaPlan *plan, int table, List *changes);
 /* A row a merge adds: where it goes in the result as merged, and what it is, in the probe's memory. */
 typedef struct DeltaAdd
 {

@@ -685,6 +685,61 @@ const workloads: Workload[] = [
       b.whole_folds - a.whole_folds < 5 ? `only ${b.whole_folds - a.whole_folds} whole folds` : b.maintained - a.maintained < 1000 ? `only ${b.maintained - a.maintained} group rows from kept states` : b.folds - a.folds < 20 ? `only ${b.folds - a.folds} folds` : null,
   },
   {
+    name: "join_aggregates",
+    // What the worker keeps for the groups of an aggregate over joins: states moved by the join rows a commit to either table takes away and adds, read again by group, made for every group at once, let go at a run, and the read set each of those statements adds to.
+    db: { "kyber.rerun_max_share": "100", "kyber.delta_check_seconds": "2", "kyber.delta_probation": "0" },
+    stateInQueries: true,
+    async setup(c) {
+      // No index on what the join reads of the many rows: a read of one group reads the table, so commits over many groups come to a read of every group at once.
+      await c.admin.query("create table lk_ju (id int primary key, team int not null, name text not null)");
+      await c.admin.query("create table lk_jm (id int primary key, usr int not null, v int not null, amt numeric not null)");
+      await c.admin.query("alter table lk_ju replica identity full");
+      await c.admin.query("alter table lk_jm replica identity full");
+      await c.admin.query("insert into lk_ju select x, x % 400, 'u' || (x % 9) from generate_series(1, 2000) x");
+      await c.admin.query("insert into lk_jm select x, 1 + (hashint4(x) & 2147483647) % 2000, x % 7, (x % 5) + 0.5 from generate_series(1, 20000) x");
+      await c.admin.query("analyze lk_ju");
+      await c.admin.query("analyze lk_jm");
+    },
+    async round(c, st) {
+      st.c ??= c.client(4);
+      st.w ??= c.client(4);
+      if (!st.h) {
+        st.h = new Holds();
+        st.h.add("select u.team, count(*)::int as c, sum(m.v)::int as s, sum(m.amt) as a, max(u.name) as hi from lk_jm m join lk_ju u on u.id = m.usr group by u.team order by u.team", []);
+        st.h.add("select u.name, sum(m.amt) filter (where m.v > 2) as a from lk_ju u join lk_jm m on m.usr = u.id where u.team < $1 group by u.name order by u.name", [300]);
+        st.h.add("select count(*)::int as c, avg(m.amt) as a from lk_jm m join lk_ju u on u.id = m.usr where u.team < $1", [200]);
+      }
+      await st.h.ensure(st.c);
+      // More changes in one commit than the path takes: a run, which lets every state go.
+      await st.w.query("update lk_jm set v = v");
+      await st.h.sync();
+      // Commits over every group, none held: runs, then a read of every group at once, then moves by join rows.
+      for (let i = 0; i < 8; i++) {
+        await st.w.query(`update lk_jm set v = (v + 1) % 7 where id % 50 = ${i}`);
+        await st.h.sync();
+      }
+      // Users change teams, to teams nobody was in and back, and are renamed: each takes its join rows from one group to another.
+      for (let i = 0; i < 10; i++) {
+        await st.w.query(`update lk_ju set team = ${1000 + i}, name = 'zz' where id = ${1 + i}`);
+        await st.h.sync();
+        await st.w.query(`insert into lk_jm values (${100000 + i}, ${1 + i}, 1, 0.0625)`);
+        await st.h.sync();
+        await st.w.query(`delete from lk_jm where id = ${100000 + i}`);
+        await st.w.query(`update lk_ju set team = ${(1 + i) % 400}, name = 'u' || ${(1 + i) % 9} where id = ${1 + i}`);
+        await st.h.sync();
+      }
+      // Both tables in one commit: the groups reached are read again.
+      await st.w.query("with a as (update lk_ju set name = name where id < 20 returning 1) update lk_jm set v = v where id < 20");
+      await st.h.sync();
+      // The eight commits of ones, undone: the tables are as they were.
+      await st.w.query("update lk_jm set v = (v + 6) % 7 where id % 50 < 8");
+      await st.h.sync();
+      return 50;
+    },
+    covers: (a, b) =>
+      b.whole_folds - a.whole_folds < 5 ? `only ${b.whole_folds - a.whole_folds} whole folds` : b.maintained - a.maintained < 1000 ? `only ${b.maintained - a.maintained} group rows from kept states` : b.folds - a.folds < 20 ? `only ${b.folds - a.folds} folds` : null,
+  },
+  {
     name: "tracked",
     db: { "kyber.rerun_max_share": "100", "kyber.delta_check_seconds": "2" },
     stateInQueries: true,

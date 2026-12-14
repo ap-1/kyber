@@ -169,7 +169,32 @@ async function fuzz(db: ReturnType<typeof database>, t: string, rounds: number, 
     const temp = next++;
     return [`update ${t} set room = ${random(24)} where id = ${id}`, `insert into ${t} values (${temp}, ${random(24)}, 'tmp', 1, 1.5, 0.5, true)`, `update ${t} set n = 5, room = ${random(24)} where id = ${id}`, "savepoint s", `delete from ${t} where room = ${random(20)}`, "rollback to savepoint s", `delete from ${t} where id = ${temp}`];
   };
+  const agree = async (what: string) => {
+    for (const live of lives) await live.sync({ timeout: 30_000 });
+    for (let i = 0; i < lives.length; i++) {
+      const [text, params] = statements[i]!;
+      assert.deepEqual(lives[i]!.data, await sql.query(text, params as never), `${what} (seed ${seed}): ${text}`);
+      assert.equal(lives[i]!.repairCount, 0, `${what}: no repair of ${text}`);
+    }
+  };
   for (let round = 0; round < rounds; round++) {
+    // Every so often, what comes after every group was read at once: commits over every group, which bring that read, then every row gone in commits the path takes, so that each group ends, and as many rows back in one commit, which is a run's.
+    if (round % 40 === 39) {
+      for (let k = 0; k < 6; k++) {
+        await sql.query(`update ${t} set n = coalesce(n, 0) + 1 where id % 16 = ${(round + k) % 16}`);
+        await agree(`round ${round}, a commit over every group`);
+      }
+      for (let k = 0; k < 8; k++) {
+        await sql.query(`delete from ${t} where id % 8 = ${k}`);
+        await agree(`round ${round}, an eighth of the rows gone`);
+      }
+      const first = next;
+      next += 600;
+      ids.length = 0;
+      for (let id = first; id < next; id++) ids.push(id);
+      await sql.query(`insert into ${t} (id, room, who, n, amt, f, price) select g, g % 20, 'u' || (g % 7), g % 13, (g % 5) + 0.5, g * 1.5, (g % 9) / 4.0 from generate_series(${first}, ${next - 1}) g`);
+      await agree(`round ${round}, the rows back in one commit`);
+    }
     const writes = [...one(), ...(random(4) === 0 ? one() : [])];
     if (writes.length === 1) {
       await sql.query(writes[0]!);
@@ -277,7 +302,29 @@ async function joinFuzz(db: ReturnType<typeof database>, identity: "full" | "def
     if (kind === 18 && rooms.length > 6) return `delete from ${r} where id = ${rooms.splice(random(rooms.length), 1)[0]}`;
     return `update ${m} set user_id = ${of(users)}, room = ${of(rooms)}, n = ${random(14)} where id = ${message()}`;
   };
+  const agree = async (what: string) => {
+    for (const live of lives) await live.sync({ timeout: 30_000 });
+    for (let i = 0; i < lives.length; i++) {
+      const [text, params] = statements[i]!;
+      assert.deepEqual(lives[i]!.data, await sql.query(text, params as never), `${what} (seed ${seed}): ${text}`);
+      assert.equal(lives[i]!.repairCount, 0, `${what}: no repair of ${text}`);
+    }
+  };
   for (let round = 0; round < rounds; round++) {
+    // Every so often, what comes after every group was read at once: commits over every group, then every one of the many rows gone in commits the path takes, so that each group ends, and rows back for many groups in one commit.
+    if (round % 50 === 49) {
+      for (let k = 0; k < 6; k++) {
+        await sql.query(`update ${m} set n = coalesce(n, 0) + 1 where id % 16 = ${(round + k) % 16}`);
+        await agree(`round ${round}, a commit over every group`);
+      }
+      for (let k = 0; k < 8; k++) {
+        await sql.query(`delete from ${m} where id % 8 = ${k}`);
+        await agree(`round ${round}, an eighth of the messages gone`);
+      }
+      await sql.query(`insert into ${m} select ${next} + row_number() over (), r.id, u.id, (r.id + u.id) % 13, 'm' from (select id from ${r} order by id limit 8) r, (select id from ${u} order by id limit 40) u`);
+      next += 400;
+      await agree(`round ${round}, messages back in one commit`);
+    }
     const writes = Array.from({ length: random(3) === 0 ? 2 + random(4) : 1 }, one);
     if (writes.length === 1) await sql.query(writes[0]!);
     else
@@ -359,11 +406,16 @@ describe("aggregates on the delta path", { skip: primaryOnly }, () => {
       [`select distinct room from ${t} order by room`, []], // DISTINCT is a grouping by every column it returns
       [`select distinct who, room from ${t} where room < 5`, []],
     ];
+    const joins: [string, unknown[]][] = [
+      [`select m.room, count(*) as c, min(r.name) as name from ${t} m join ${t}_r r using (room) group by m.room order by m.room`, []], // a join, grouped by one table's column
+      [`select m.room, sum(m.n) filter (where r.name <> 'room 7') as s, avg(m.amt) as a from ${t} m join ${t}_r r on r.room = m.room where m.ok group by m.room order by m.room`, []], // a FILTER and a WHERE over both tables
+      [`select count(*) as c, sum(m.n) as s from ${t} m join ${t}_r r using (room) where r.name <> 'room 7'`, []], // one group, of every joined row
+      [`select distinct m.room from ${t} m join ${t}_r r using (room) where r.name <> 'room 7' order by m.room`, []], // DISTINCT over a join
+    ];
     const probed: [string, unknown[]][] = [
       [`select room, count(distinct who) as c from ${t} group by room order by room`, []], // DISTINCT in an aggregate
       [`select room, sum(distinct n) as s from ${t} group by room order by room`, []],
       [`select room, count(*) as c, (select count(*) from ${t}_r) as rooms from ${t} group by room order by room`, []], // a subquery
-      [`select m.room, count(*) as c, min(r.name) as name from ${t} m join ${t}_r r using (room) group by m.room order by m.room`, []], // a join, grouped by one table's column
       [`select room, sum(${t}_twice(n)) as s from ${t} group by room order by room`, []], // a function of the database's own
       [`select room, count(distinct amt) as c from ${t} group by room order by room`, []], // a count never looks at which of 2 and 2.00 it was handed
       [`select room, sum(distinct price) as s from ${t} group by room order by room`, []],
@@ -373,7 +425,6 @@ describe("aggregates on the delta path", { skip: primaryOnly }, () => {
       [`select distinct on (room) room, id, n from ${t} order by room, n desc nulls last, id`, []], // DISTINCT ON: each room's first row, by an order no two rows tie in
       [`select distinct on (who) id, n from ${t} where room < 10 order by who, id desc`, []], // its ON column not shown
       [`select distinct on (room, who) room, who, id from ${t} where ok order by room, who, id`, []],
-      [`select distinct m.room from ${t} m join ${t}_r r using (room) where r.name <> 'room 7' order by m.room`, []], // DISTINCT over a join
     ];
     const runs: [string, unknown[]][] = [
       [`select room, sum(f) as s from ${t} group by room order by room`, []], // a float's sum rounds in the order it adds
@@ -412,6 +463,8 @@ describe("aggregates on the delta path", { skip: primaryOnly }, () => {
       [`select room, count(*) as c from ${t}_v group by room order by room`, []], // a view: its own entry is what its permission is checked by
     ];
     for (const [text, params] of kept) assert.equal(await lands(text, params), "kept", text);
+    // Over inner joins the worker keeps the groups where it reads the log itself: on the commit ring it reads a group again.
+    for (const [text, params] of joins) assert.equal(await lands(text, params), db.here.ring ? "probed" : "kept", text);
     // On the commit ring a probe that reads a table the statement neither drives nor joins stays a run: its subquery's.
     for (const [text, params] of probed) assert.equal(await lands(text, params), db.here.ring && /_r\)/.test(text) ? "runs" : "probed", text);
     for (const [text, params] of runs) assert.equal(await lands(text, params), "runs", text);
@@ -813,6 +866,80 @@ describe("aggregates on the delta path", { skip: primaryOnly }, () => {
     await sql.query(`drop table ${t}`);
   });
 
+  test("commits to a joined table that keep reaching groups whose aggregates are not held: every group is read at once, and from then on a commit to either table moves them by its join rows", { timeout: 300_000 }, async (context) => {
+    if (db.here.ring) return context.skip("counted on logical decoding");
+    const [u, m] = ["agg_whole_u", "agg_whole_m"];
+    // No index on the grouping column, nor on the column the join reads of the many rows: a read of one group reads both tables, as a run does.
+    await sql.query(`create table ${u} (id int primary key, team int not null, name text not null) with (autovacuum_enabled = false)`);
+    await sql.query(`create table ${m} (id int primary key, user_id int not null, v int not null) with (autovacuum_enabled = false)`);
+    for (const t of [u, m]) await sql.query(`alter table ${t} replica identity full`);
+    // 1,000 teams of 5 users, and some 24 rows for each user.
+    await sql.query(`insert into ${u} select x, x % 1000, 'user ' || x from generate_series(1, 5000) x`);
+    await sql.query(`insert into ${m} select x, 1 + (hashint4(x) & 2147483647) % 5000, x % 7 from generate_series(1, 120000) x`);
+    await sql.query(`analyze ${u}`);
+    await sql.query(`analyze ${m}`);
+    const text = `select u.team, count(*) as c, sum(m.v) as s, count(*) filter (where u.name like '%7') as sevens from ${m} m join ${u} u on u.id = m.user_id where m.v < 6 group by u.team order by u.team`;
+    const live = (await sql.watch(text)) as Live;
+    const same = async (what: string) => assert.deepEqual(live.data, await sql.query(text), `${what}: a fresh run's`);
+    // 1,200 of the many rows in one commit, in some 700 teams none of whose aggregates is held.
+    const bulk = (i: number) => sql.query(`update ${m} set v = (v + 1) % 7 where id % 100 = ${i % 100}`);
+    const start = await server();
+    let folded = -1;
+    for (let i = 0; i < 12 && folded < 0; i++) {
+      const a = await server();
+      await bulk(i);
+      await live.sync({ timeout: 30_000 });
+      await same(`commit ${i}`);
+      if ((await server()).whole_folds > a.whole_folds) folded = i;
+    }
+    assert.ok(folded > 0, `a whole fold after the runs before it had cost one (commit ${folded})`);
+    assert.equal((await server()).whole_folds - start.whole_folds, 1);
+    // From here every team's aggregates are held: the same commits are moves, each row's by the one join row it is in.
+    await steady(async () => {
+      const after = await cost(live, () => bulk(13), () => bulk(14));
+      assert.deepEqual({ reruns: after.reruns, deltas: after.deltas, folds: after.folds, probes: after.probes }, { reruns: 0, deltas: 1, folds: 0, probes: 0 }, "a commit over hundreds of groups, after");
+      assert.ok(after.kept >= 500, `${after.kept} groups moved`);
+    });
+    await same("moved");
+    const moved = (kept: number) => ({ reruns: 0, deltas: 1, probes: 0, kept, folds: 0, seeds: 0 });
+    await steady(async () => {
+      // A user changes teams: the join rows it is in leave one group for another, a team nobody was in.
+      assert.deepEqual(await cost(live, () => sql.query(`update ${u} set team = 5001 where id = 17`), () => sql.query(`update ${u} set team = 5002 where id = 18`)), moved(2), "a row of the grouping table, by its join rows");
+      await same("a team begun");
+      // And a row of the many joins a user, and leaves.
+      assert.deepEqual(await cost(live, () => sql.query(`insert into ${m} values (200001, 17, 3)`), () => sql.query(`insert into ${m} values (200002, 18, 3)`)), moved(1), "an insert");
+      assert.deepEqual(await cost(live, () => sql.query(`delete from ${m} where id in (200001, 200002)`)), moved(1), "a delete");
+    });
+    await same("ended");
+    // Writes to both tables, each held against a fresh run.
+    let seed = 20261214;
+    const rnd = (n: number) => (seed = (seed * 1103515245 + 12345) & 0x7fffffff) % n;
+    for (let i = 0; i < 60; i++) {
+      const id = 1 + rnd(120000);
+      const user = 1 + rnd(5000);
+      const kind = rnd(8);
+      if (kind === 0) await sql.query(`update ${m} set v = ${rnd(7)} where id = ${id}`);
+      else if (kind === 1) await sql.query(`update ${m} set user_id = ${user} where id = ${id}`);
+      else if (kind === 2) await sql.query(`delete from ${m} where id = ${id}`);
+      else if (kind === 3) await sql.query(`insert into ${m} values (${300000 + i}, ${user}, ${rnd(7)})`);
+      else if (kind === 4) await sql.query(`update ${u} set team = ${rnd(1100)} where id = ${user}`);
+      else if (kind === 5) await sql.query(`update ${u} set name = 'renamed ' || ${i} where id = ${user}`);
+      else if (kind === 6) await sql.query(`update ${m} set v = (v + 3) % 7 where user_id = ${user}`);
+      else
+        await sql.transaction(async (tx) => {
+          await tx.query(`update ${u} set team = ${rnd(1100)} where id = ${user}`);
+          await tx.query(`update ${m} set v = ${rnd(7)} where id = ${id}`);
+        });
+      await live.sync({ timeout: 30_000 });
+      await same(`write ${i}`);
+    }
+    const end = await server();
+    assert.equal(end.delta_mismatches, start.delta_mismatches, "no check found a difference");
+    assert.deepEqual(end.off_path_statements, [], "it stayed on the path");
+    await live.close();
+    await sql.query(`drop table ${m}, ${u}`);
+  });
+
   test("a turn whose rows a run must put in order leaves its groups' aggregates held, the run reading at the turn's snapshot", () => steady(async () => {
     if (db.here.ring) return;
     const t = await table("full");
@@ -1053,11 +1180,11 @@ describe("aggregates on the delta path", { skip: primaryOnly }, () => {
     for (const live of lives) await live.close();
   });
 
-  test("an aggregate over a join: a change to a joined table reads again the groups its row was in and is in, and no other", (context) => {
+  test("an aggregate over a join: a change to any of its tables moves the groups its row was in and is in, by the join rows it takes away and adds, and reads no other", (context) => {
     if (db.here.ring) return context.skip("counted on logical decoding: a patched Postgres runs a joined table's change");
     return steady(async () => {
       const { u, r, m, statements } = await joined(db, "full");
-      const by = { reruns: 0, deltas: 1, kept: 0, folds: 0, seeds: 0 };
+      const by = { reruns: 0, deltas: 1, probes: 0, kept: 0, folds: 0, seeds: 0 };
       const fresh = async (live: Live, [text, params]: [string, unknown[]], after: string) => assert.deepEqual(live.data, await sql.query(text, params as never), `${text}, after ${after}`);
       /** Each write's cost to one statement, and its result after it. */
       const each = async (statement: [string, unknown[]], writes: [string, object][]) => {
@@ -1068,18 +1195,22 @@ describe("aggregates on the delta path", { skip: primaryOnly }, () => {
         }
         await closed(live);
       };
-      // The groups are the users' names, and the joined table has the many rows: a message reaches its user's group.
+      // The groups are the users' names, and the joined table has the many rows. A group's states are made by reading it once (a fold), and moved from then on (kept).
       await each(statements[0]!, [
-        [`insert into ${m} values (9001, 1, 7, 5, 'x')`, { ...by, probes: 1 }],
-        [`update ${m} set n = 6 where id = 9001`, { ...by, probes: 1 }], // a column no join reads changes what its group sums
-        [`update ${m} set user_id = 8 where id = 9001`, { ...by, probes: 2 }], // the group it left and the one it joined
-        [`update ${m} set user_id = null where id = 9001`, { ...by, probes: 1 }], // a null joins no user
-        [`update ${m} set n = 7 where id = 9001`, { ...by, probes: 0 }], // nor does it now: no group is read
-        [`update ${m} set user_id = 9 where id = 9001`, { ...by, probes: 1 }],
-        [`delete from ${m} where id = 9001`, { ...by, probes: 1 }],
-        [`update ${u} set name = 'someone' where id = 9`, { ...by, probes: 2 }], // the table the groups are of: by group, as before
+        [`insert into ${m} values (9001, 1, 7, 5, 'x')`, { ...by, folds: 1 }], // user 7's group, read for the first time
+        [`update ${m} set n = 6 where id = 9001`, { ...by, kept: 1 }], // a column no join reads changes what its group sums: the join row as it was goes, and as it is comes
+        [`update ${m} set user_id = 8 where id = 9001`, { ...by, kept: 1, folds: 1 }], // the group it left is moved, and the one it joined is read
+        [`update ${m} set user_id = null where id = 9001`, { ...by, kept: 1 }], // a null joins no user
+        [`update ${m} set n = 7 where id = 9001`, by], // nor does it now: it is in no join row, as it was or as it is
+        [`update ${m} set body = 'y' where id = 9001`, by], // and a column the statement does not read is no change to it
+        [`update ${m} set user_id = 9 where id = 9001`, { ...by, folds: 1 }],
+        [`delete from ${m} where id = 9001`, { ...by, kept: 1 }],
+        [`update ${u} set name = 'someone' where id = 9`, { ...by, kept: 1, folds: 1 }], // the table the groups are of: user 9's join rows leave one group, which is held, and join another, which is read
+        [`update ${u} set name = 'user 9' where id = 9`, { ...by, kept: 1, folds: 1 }], // and back: the group they left the first time had no row then, and was let go
+        [`insert into ${m} select 9100 + g, 1, 9, g, 'x' from generate_series(1, 5) g`, { ...by, kept: 1 }], // five rows in one commit are five join rows of one group
+        [`delete from ${m} where id > 9100`, { ...by, kept: 1 }],
       ]);
-      // On the side an outer join fills with nulls.
+      // On the side an outer join fills with nulls a group is not kept: it is read through the statement.
       await each(statements[2]!, [
         [`insert into ${m} values (9002, 1, 8, 5, 'x')`, { ...by, probes: 1 }],
         [`update ${m} set user_id = 11 where id = 9002`, { ...by, probes: 2 }], // users 8 and 11 are of two teams
@@ -1087,37 +1218,49 @@ describe("aggregates on the delta path", { skip: primaryOnly }, () => {
       ]);
       // Two joined tables, the groups a third's: user 8's messages are all in room 8, and room 9's are 125 users'.
       await each(statements[3]!, [
-        [`update ${u} set active = false where id = 8`, { ...by, probes: 1 }],
-        [`update ${u} set name = 'eight' where id = 8`, { ...by, probes: 0 }], // hidden by the WHERE: it reaches no group
-        [`update ${u} set active = true where id = 8`, { ...by, probes: 1 }],
-        [`insert into ${m} values (9003, 9, 8, 5, 'x')`, { ...by, probes: 1 }],
-        [`update ${m} set room = 10 where id = 9003`, { ...by, probes: 2 }],
+        [`update ${u} set active = false where id = 8`, { ...by, folds: 1 }],
+        [`update ${u} set name = 'eight' where id = 8`, by], // hidden by the WHERE: it is in no join row
+        [`update ${u} set active = true where id = 8`, { ...by, kept: 1 }],
+        [`insert into ${m} values (9003, 9, 8, 5, 'x')`, { ...by, folds: 1 }],
+        [`update ${m} set room = 10 where id = 9003`, { ...by, kept: 1, folds: 1 }],
+        [`update ${r} set title = 'ten' where id = 10`, { ...by, kept: 1, folds: 1 }],
         // A user's deletion takes its messages with it: two joined tables lose rows in one commit, and a join row both were in is found through neither.
-        [`delete from ${u} where id = 8`, { ...by, reruns: 1, deltas: 0, probes: 0 }],
+        [`delete from ${u} where id = 8`, { ...by, reruns: 1, deltas: 0 }],
+      ]);
+      // A statement of one group: its row is moved by each join row, with no read after the first.
+      await each([`select count(*) as c, sum(m.n) as s, min(u.name) as lo from ${m} m join ${u} u on u.id = m.user_id where u.active`, []], [
+        [`insert into ${m} values (9005, 1, 9, 5, 'x')`, { ...by, folds: 1 }],
+        [`update ${m} set n = 6 where id = 9005`, { ...by, kept: 1 }],
+        [`update ${u} set active = false where id = 9`, { ...by, kept: 1 }], // every join row of user 9 goes at once
+        [`update ${u} set active = true where id = 9`, { ...by, kept: 1 }],
+        [`update ${u} set name = 'aaa' where id = 9`, { ...by, kept: 1 }], // a lower minimum comes in
+        [`update ${u} set name = 'user 9' where id = 9`, { ...by, folds: 1 }], // and the minimum's own leaving is a read: nothing says what is next
+        [`delete from ${m} where id = 9005`, { ...by, kept: 1 }],
       ]);
       // An anti-join shows a row for the very insert that takes its join row away: the joined table's changes are a run's.
-      await each(statements[8]!, [[`insert into ${m} values (9004, 1, 9, 5, 'x')`, { ...by, reruns: 1, deltas: 0, probes: 0 }]]);
+      await each(statements[8]!, [[`insert into ${m} values (9004, 1, 9, 5, 'x')`, { ...by, reruns: 1, deltas: 0 }]]);
     });
   });
 
-  test("an aggregate over a join, a joined table's old rows not logged: the columns the joins read are the key's, or the worker remembers them for each row", (context) => {
+  test("an aggregate over a join, a joined table's old rows not logged: the groups its row was in are named by the key's columns, or by what the worker remembers of each row, and read again", (context) => {
     if (db.here.ring) return context.skip("counted on logical decoding: a patched Postgres runs a joined table's change");
     return steady(async () => {
       const { u, m, statements } = await joined(db, "default");
-      const by = { reruns: 0, deltas: 1, kept: 0, folds: 0, seeds: 0 };
-      // The join reads the user's id alone, which every change logs: no map is made for it.
+      const by = { reruns: 0, deltas: 1, probes: 0, kept: 0, folds: 0, seeds: 0 };
+      // The join reads the user's id alone, which every change logs: no map is made for it. An update does not log the name as it was, so the group is read again, not moved.
       const keyed = `select m.room, count(*) as c, max(u.name) as hi from ${m} m join ${u} u on u.id = m.user_id group by m.room order by m.room`;
       const a = (await sql.watch(keyed)) as Live;
-      assert.deepEqual(await cost(a, () => sql.query(`update ${u} set name = 'zed' where id = 8`)), { ...by, probes: 1 });
-      assert.deepEqual(await cost(a, () => sql.query(`delete from ${u} where id = 8`)), { ...by, probes: 1 }); // and its messages with it, each of them the grouping table's own row
+      assert.deepEqual(await cost(a, () => sql.query(`update ${u} set name = 'zed' where id = 8`)), { ...by, folds: 1 });
+      assert.deepEqual(await cost(a, () => sql.query(`insert into ${m} values (9001, 8, 9, 5, 'x')`)), { ...by, kept: 1 }); // an insert says its row whole: room 8's group, held since, is moved
+      assert.deepEqual(await cost(a, () => sql.query(`delete from ${u} where id = 8`)), { ...by, folds: 1 }); // and its messages with it, each of them the grouping table's own row
       assert.deepEqual(a.data, await sql.query(keyed));
       await closed(a);
       // The join reads a message's user, which an update of the message does not log: the table is small, so its map was made after the first run, and says which user the message was of.
       const [text, params] = statements[0]!;
       const b = (await sql.watch(text, params as never)) as Live;
-      assert.deepEqual(await cost(b, () => sql.query(`update ${m} set user_id = 12 where id = 10`)), { ...by, probes: 2 }); // message 10 was user 11's
-      assert.deepEqual(await cost(b, () => sql.query(`delete from ${m} where id = 10`)), { ...by, probes: 1 });
-      assert.deepEqual(await cost(b, () => sql.query(`update ${u} set name = 'twelve' where id = 12`)), { ...by, probes: 2 });
+      assert.deepEqual(await cost(b, () => sql.query(`update ${m} set user_id = 12 where id = 10`)), { ...by, folds: 2 }); // message 10 was user 11's
+      assert.deepEqual(await cost(b, () => sql.query(`delete from ${m} where id = 10`)), { ...by, folds: 1 });
+      assert.deepEqual(await cost(b, () => sql.query(`update ${u} set name = 'twelve' where id = 12`)), { ...by, folds: 2 });
       assert.deepEqual(b.data, await sql.query(text, params as never));
       await closed(b);
     });
@@ -1127,18 +1270,19 @@ describe("aggregates on the delta path", { skip: primaryOnly }, () => {
     if (db.here.ring) return context.skip("counted on logical decoding: a patched Postgres runs a joined table's change");
     return steady(async () => {
       const { m, statements } = await joined(db, "full");
-      const by = { reruns: 0, deltas: 1, kept: 0, folds: 0, seeds: 0 };
+      const by = { reruns: 0, deltas: 1, probes: 0, kept: 0, folds: 0, seeds: 0 };
       const [text, params] = statements[0]!;
       const live = (await sql.watch(text, params as never)) as Live;
-      assert.deepEqual(await cost(live, () => sql.query(`update ${m} set user_id = 12 where id = 10`)), { ...by, probes: 2 });
+      assert.deepEqual(await cost(live, () => sql.query(`update ${m} set user_id = 12 where id = 10`)), { ...by, folds: 2 });
+      assert.deepEqual(await cost(live, () => sql.query(`update ${m} set user_id = 11 where id = 10`)), { ...by, kept: 2 });
       await sql.query(`alter table ${m} replica identity default`);
       for (const write of [`update ${m} set user_id = 13 where id = 10`, `delete from ${m} where id = 10`, `update ${m} set user_id = null where id = 11`]) {
         await sql.query(write);
         await live.sync({ timeout: 20_000 });
         assert.deepEqual(live.data, await sql.query(text, params as never), `after ${write}`);
       }
-      // By now its map is made: an update that logs only the message's id says which user it was of.
-      assert.deepEqual(await cost(live, () => sql.query(`update ${m} set user_id = 16 where id = 14`)), { ...by, probes: 2 });
+      // By now its map is made: an update that logs only the message's id says which user it was of, and both groups are read again.
+      assert.deepEqual(await cost(live, () => sql.query(`update ${m} set user_id = 16 where id = 14`)), { ...by, folds: 2 });
       assert.deepEqual(live.data, await sql.query(text, params as never));
       await closed(live);
     });
@@ -1152,6 +1296,8 @@ describe("aggregates on the delta path", { skip: primaryOnly }, () => {
       assert.equal(b.delta_mismatches, a.delta_mismatches, "no check found a difference");
       assert.deepEqual(b.off_path_statements, [], "no statement left the path");
       assert.ok(b.deltas > a.deltas && b.probes > a.probes, "by probes of the groups each change reached");
+      if (!db.here.ring) assert.ok(b.maintained > a.maintained && b.folds > a.folds, "and by groups kept over the joins, moved by join rows and read where they were not held");
+      if (identity === "full" && !db.here.ring) assert.ok(b.whole_folds > a.whole_folds, "with every group read at once along the way");
       if (identity === "default" && !db.here.ring) assert.ok(b.member_seeds > a.member_seeds, "with the columns the joins read remembered for each row");
     });
 
@@ -1170,6 +1316,7 @@ describe("aggregates on the delta path", { skip: primaryOnly }, () => {
       if (!db.here.ring) assert.ok(b.delta_checks > a.delta_checks, "and checked against runs meanwhile");
       if (identity === "default" && !db.here.ring) assert.ok(b.member_seeds > a.member_seeds, "with each row's group remembered");
       if (identity === "full" || db.here.ring) assert.equal(b.member_seeds, a.member_seeds, "which a row logged whole has no need of");
+      if (identity === "full" && !db.here.ring) assert.ok(b.whole_folds > a.whole_folds, "and with every group read at once along the way");
     });
 
   // A wrong built result is a bug of the path's, which a build for tests (-DKYBER_FAULTS) plants: a text value with a character too many, under a digest that agrees with it.
