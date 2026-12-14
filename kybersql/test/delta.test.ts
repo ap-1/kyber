@@ -683,7 +683,7 @@ describe("the delta path", { skip }, () => {
     // The changed row keeps its place on the path; a scan now returns it last.
     await costs(live, () => sql.query(`update ${t} set v = 'changed' where id = 2`), delta, "a row changes on the path");
     assert.equal(order(), "1:v1 2:changed 3:v3 4:v4 5:v5 6:v6");
-    // A relation's options changed: the invalidation runs it, and every row keeps its place.
+    // A grant on the relation: its invalidation runs it, and every row keeps its place.
     const runs = async (write: () => PromiseLike<unknown>) => {
       await live.sync();
       const a = await server();
@@ -691,13 +691,13 @@ describe("the delta path", { skip }, () => {
       await live.sync();
       assert.ok((await server()).reruns > a.reruns, "it ran");
     };
-    await runs(() => sql.query(`alter table ${t} set (fillfactor = 90)`));
+    await runs(() => sql.query(`grant select on ${t} to public`));
     assert.equal(order(), "1:v1 2:changed 3:v3 4:v4 5:v5 6:v6");
     // A row changed in the run's own commit takes the place of its key's old row; a new row goes last.
     await runs(() => sql.transaction(async (tx) => {
       await tx.query(`update ${t} set v = 'again' where id = 4`);
       await tx.query(`insert into ${t} values (0, 'new')`);
-      await tx.query(`alter table ${t} set (fillfactor = 80)`);
+      await tx.query(`revoke select on ${t} from public`);
     }));
     assert.equal(order(), "1:v1 2:changed 3:v3 4:again 5:v5 6:v6 0:new");
     const fresh = await sql.query<{ id: number; v: string }>(text);

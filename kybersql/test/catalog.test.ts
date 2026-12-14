@@ -293,6 +293,109 @@ describe("catalog changes under a live query", { skip }, () => {
     await live.close();
   });
 
+  test("DDL that changes only how a table is stored or planned reruns none of its queries, and DDL on a unique index or on how its rows are logged does", async () => {
+    await run(sql, `${table("q3")}; insert into q3 (id, owner) select g, g % 50 from generate_series(4, 5000) g; create index q3_owner on q3 (owner); analyze q3`);
+    const text = list("q3", "where owner = 1");
+    const live = await sql.watch<{ id: number }>(text, []);
+    await live.sync();
+    const rerunsSince = async (before: number) => {
+      await live.sync();
+      await sleep(300);
+      return (await server()).reruns - before;
+    };
+    let before = (await server()).reruns;
+    for (const s of [
+      "alter table q3 set (fillfactor = 90, autovacuum_enabled = false)",
+      "create index q3_n on q3 (n)",
+      "alter index q3_n set (fillfactor = 80)",
+      "create statistics q3_s on owner, n from q3",
+      "drop index q3_n",
+      // The index the query's plan and its probes read the table by.
+      "drop index q3_owner",
+      "alter table q3 reset (fillfactor, autovacuum_enabled)",
+    ])
+      await sql.transaction((tx) => run(tx, s));
+    // Made valid in transactions of its own.
+    await sql.query("create index concurrently q3_owner on q3 (owner)");
+    // A transaction decoded as a stream reaches its queries as before: a stream can hand over a command's invalidations before all of its rows.
+    const streamed = (await sql.query<{ s: string | null }>("select current_setting('debug_logical_replication_streaming', true) as s"))[0]!.s === "immediate";
+    if (!streamed) assert.equal(await rerunsSince(before), 0, "storage parameters, statistics and indexes that are not unique ran the query again");
+    // A probe made after its index was dropped and made again plans afresh.
+    await sql.query("drop index q3_owner");
+    await sql.query("update q3 set n = n + 1 where id = 51");
+    await live.sync();
+    assert.deepEqual(live.data, await sql.query(text));
+    // A unique index can be what the delta path's proofs stand on, and the replica identity is how rows are found.
+    for (const s of ["create unique index q3_u on q3 (owner, id)", "drop index q3_u", "alter table q3 set (user_catalog_table = true)", "alter table q3 reset (user_catalog_table)", "alter table q3 replica identity full"]) {
+      before = (await server()).reruns;
+      await sql.query(s);
+      assert.ok((await rerunsSince(before)) >= 1, `${s} reaches the query`);
+    }
+    assert.deepEqual(live.data, await sql.query(text));
+    // A kept group's fold reads its group by an index too: dropped, the fold's statement is planned again before it runs.
+    await run(sql, "create table q3g (id int primary key, g int not null, v int not null); alter table q3g replica identity full; insert into q3g select i, i % 20, i from generate_series(1, 2000) i; create index q3g_g on q3g (g); analyze q3g");
+    const grouped = "select g, sum(v) as s from q3g group by g order by g";
+    const sums = await sql.watch<{ g: number; s: string }>(grouped, []);
+    await sums.sync();
+    await sql.query("update q3g set v = v + 1 where id = 1");
+    await sums.sync();
+    await sql.query("drop index q3g_g");
+    // A group the fold has not read yet.
+    await sql.query("update q3g set v = v + 1 where id = 2");
+    await sums.sync();
+    assert.deepEqual(sums.data, await sql.query(grouped), "a fold after its index was dropped");
+    await sums.close();
+    // A view's option is not storage: it says how the view's rows are kept from a function that could leak them, or whose rights it reads with.
+    await sql.query("create view q3_v as select id from q3 where owner = 2");
+    const viewed = await sql.watch<{ id: number }>("select id from q3_v order by id", []);
+    await viewed.sync();
+    before = (await server()).reruns;
+    await sql.query("alter view q3_v set (security_barrier = true)");
+    await viewed.sync();
+    assert.ok((await rerunsSince(before)) >= 1, "a view's option reaches its query");
+    await viewed.close();
+    await live.close();
+  });
+
+  test("a function's message reruns the queries that can call it, and none whose statement calls only Postgres's own other functions", async () => {
+    await run(sql, `${table("q4")}; alter table q4 add column c varchar not null default 'x'; ${fn("q4v", "true")}`);
+    const as = sql.as({ role: R });
+    const own = await as.watch<{ id: number }>(list("q4", "where owner = 1"), []);
+    const upper = await as.watch<{ id: number; u: string }>("select id, upper(c) as u from q4 order by id", []);
+    const hashed = await as.watch<{ id: number; h: string }>("select id, md5(c::text) as h from q4 order by id", []);
+    // Its function's body can call any function.
+    const calls = await as.watch<{ id: number }>(list("q4", "where q4v(id)"), []);
+    const lives = [own, upper, hashed, calls];
+    let keyed: { sync(): Promise<unknown>; close(): Promise<unknown> } | undefined;
+    const reran = async (change: string, live: readonly { sync(): Promise<unknown> }[] = lives) => {
+      for (const l of live) await l.sync();
+      const before = (await server()).reruns;
+      await sql.transaction((tx) => run(tx, change));
+      for (const l of live) await l.sync();
+      await sleep(300);
+      return (await server()).reruns - before;
+    };
+    try {
+      assert.equal(await reran("create function q4_noop() returns int language sql as 'select 1'"), 1, "a function made: the query whose function can call it");
+      assert.equal(await reran("create or replace function q4_noop() returns int language sql as 'select 2'"), 1, "replaced");
+      assert.equal(await reran("drop function q4_noop()"), 1, "dropped");
+      // A function of a name the statement calls, which a fresh parse chooses over Postgres's own: varchar is upper(text)'s argument by a cast.
+      assert.equal(await reran("create function upper(varchar) returns text language sql immutable as $$ select 'mine' $$"), 2, "a new overload: the query that calls upper, and the one whose function can call it");
+      assert.deepEqual(upper.data.map((r) => r.u), ["mine", "mine", "mine"]);
+      // A table keyed by a type of the database's own: each row's key is written by the type's own send function, though the statement does not name the key.
+      await run(sql, "create type q4k as enum ('a', 'b'); create table q4e (k q4k primary key, owner int not null); insert into q4e values ('a', 1), ('b', 2)");
+      keyed = await sql.watch<{ owner: number }>("select owner from q4e where owner = 1", []);
+      assert.equal(await reran("create function q4_noop() returns int language sql as 'select 1'", [...lives, keyed]), 3, "a function made: the query keyed by its own type, the one that calls upper(varchar) now, and the one whose function can call any");
+      await sql.query("revoke execute on function md5(text) from public");
+      await assert.rejects(hashed.sync(), (e) => e instanceof LiveError && /permission denied for function md5/.test(e.message));
+      assert.deepEqual(own.data, await sql.query(list("q4", "where owner = 1")));
+    } finally {
+      await sql.query("grant execute on function md5(text) to public");
+      await sql.query("drop function if exists upper(varchar)");
+      for (const l of [...lives, ...(keyed ? [keyed] : [])]) await l.close();
+    }
+  });
+
   test("a composite type's change reruns every query, whichever holds the type", async () => {
     await run(sql, `create type w1a as (a int, b int); create type w1b as (a int, b int); ${table("w1")}; alter table w1 add column va w1a not null default row(1, 2), add column vb w1b not null default row(3, 4)`);
     const a = await sql.watch<{ id: number; va: string }>("select id, va from w1 order by id", []);

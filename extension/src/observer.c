@@ -29,7 +29,9 @@
 #include "postgres.h"
 
 #include "access/stratnum.h"
+#include "access/sysattr.h"
 #include "access/htup_details.h"
+#include "access/relation.h"
 #include "access/relscan.h"
 #include "access/skey.h"
 #include "access/transam.h"
@@ -3293,6 +3295,272 @@ kyber_query_type_relations(List *queries, const Oid *ptypes, int nptypes, bool *
 	list_free(types);
 	list_free(seen);
 	return rels;
+}
+
+/*
+ * What a parse calls, for a function's message (worker.c, functions_reach). A function's body, its
+ * grants and its overloads change results with no relation's invalidation to say so, and a body in a
+ * procedural language calls functions no parse names, so the worker could only rerun every query on
+ * one. A parse that can reach no code but Postgres's own functions in C, each named in it, can only be
+ * changed by a message for one of those, or by a new function of one of their names that a fresh parse
+ * would choose instead. The walk is of the parse the plan cache keeps, before the planner folds an
+ * immutable function's value into the plan or inlines a function in SQL, neither of which leaves the
+ * function in the plan.
+ */
+typedef struct QueryCalls
+{
+	List	   *fns;			/* each function it names, an operator's and an aggregate's support functions among them */
+	bool		open;			/* it can reach code no such list says */
+} QueryCalls;
+
+/* Whether a function of Postgres's own reads which functions there are or who may call them, which a message for any function can change. */
+static bool
+reads_functions(const char *name)
+{
+	static const char *const names[] = {
+		"to_regproc", "to_regprocedure", "pg_function_is_visible", "pg_describe_object", "pg_identify_object",
+		"pg_identify_object_as_address", "pg_input_is_valid", "pg_input_error_info",
+	};
+	int			i;
+
+	if (strncmp(name, "pg_get_", strlen("pg_get_")) == 0 || (strncmp(name, "has_", strlen("has_")) == 0 && strstr(name, "_privilege") != NULL))
+		return true;
+	for (i = 0; i < lengthof(names); i++)
+		if (strcmp(name, names[i]) == 0)
+			return true;
+	return false;
+}
+
+/* A function a parse calls: noted where it is Postgres's own, in C or internal, and reads no function's catalog row; anything else opens the parse. One in SQL is planned apart from the statement, where it is not inlined. */
+static void
+note_call(QueryCalls *c, Oid fn)
+{
+	HeapTuple	tp;
+
+	if (c->open)
+		return;
+	if (!OidIsValid(fn) || fn >= FirstNormalObjectId)
+	{
+		c->open = true;
+		return;
+	}
+	if (list_member_oid(c->fns, fn))
+		return;
+	tp = SearchSysCache1(PROCOID, ObjectIdGetDatum(fn));
+	if (!HeapTupleIsValid(tp))
+	{
+		c->open = true;
+		return;
+	}
+	{
+		Form_pg_proc p = (Form_pg_proc) GETSTRUCT(tp);
+
+		if ((p->prolang != INTERNALlanguageId && p->prolang != ClanguageId) || reads_functions(NameStr(p->proname)))
+			c->open = true;
+	}
+	ReleaseSysCache(tp);
+	c->fns = lappend_oid(c->fns, fn);
+}
+
+/* An aggregate and the functions that run it, which no expression names. */
+static void
+note_aggregate_call(QueryCalls *c, Oid agg)
+{
+	HeapTuple	tp;
+
+	note_call(c, agg);
+	if (c->open)
+		return;
+	tp = SearchSysCache1(AGGFNOID, ObjectIdGetDatum(agg));
+	if (!HeapTupleIsValid(tp))
+	{
+		c->open = true;
+		return;
+	}
+	{
+		Form_pg_aggregate a = (Form_pg_aggregate) GETSTRUCT(tp);
+		Oid			fns[] = {a->aggtransfn, a->aggfinalfn, a->aggcombinefn, a->aggserialfn, a->aggdeserialfn, a->aggmtransfn, a->aggminvtransfn, a->aggmfinalfn};
+		int			i;
+
+		for (i = 0; i < lengthof(fns); i++)
+			if (OidIsValid(fns[i]))
+				note_call(c, fns[i]);
+	}
+	ReleaseSysCache(tp);
+}
+
+/* Whether a list of SortGroupClause sorts or groups by an operator of the database's own, whose operator class's functions no parse names. */
+static bool
+own_operators(List *clauses)
+{
+	ListCell   *lc;
+
+	foreach(lc, clauses)
+	{
+		SortGroupClause *sgc = lfirst_node(SortGroupClause, lc);
+
+		if (sgc->sortop >= FirstNormalObjectId || sgc->eqop >= FirstNormalObjectId)
+			return true;
+	}
+	return false;
+}
+
+static bool
+own_set_operators(Node *node)
+{
+	SetOperationStmt *op;
+
+	if (node == NULL || !IsA(node, SetOperationStmt))
+		return false;
+	op = (SetOperationStmt *) node;
+	return own_operators(op->groupClauses) || own_set_operators(op->larg) || own_set_operators(op->rarg);
+}
+
+/* Whether a relation a parse reads opens it: a catalog of functions read as a table, a key of a type of the database's own, or (from Postgres 18) a column computed as it is read, by an expression the planner puts in place of the column. */
+static bool
+opens_calls(RangeTblEntry *rte)
+{
+	Relation	rel;
+	TupleDesc	desc;
+	Bitmapset  *primary;
+	Bitmapset  *identity;
+	bool		open = false;
+	int			att;
+
+	if (rte->tablesample != NULL)
+		return true;
+	if (rte->rtekind != RTE_RELATION)
+		return false;
+	if (rte->relid == ProcedureRelationId || rte->relid == AggregateRelationId || rte->relid == LanguageRelationId)
+		return true;
+	rel = try_relation_open(rte->relid, AccessShareLock);
+	if (rel == NULL)
+		return true;
+	desc = RelationGetDescr(rel);
+#if PG_VERSION_NUM >= 180000
+	open = desc->constr != NULL && desc->constr->has_generated_virtual;
+#endif
+	/* A row's key is written by its type's own send function, though the statement need not name the column: by its primary key or replica identity, or by every column with neither. */
+	primary = RelationGetIndexAttrBitmap(rel, INDEX_ATTR_BITMAP_PRIMARY_KEY);
+	identity = RelationGetIndexAttrBitmap(rel, INDEX_ATTR_BITMAP_IDENTITY_KEY);
+	for (att = 1; !open && att <= desc->natts; att++)
+	{
+		Form_pg_attribute a = TupleDescAttr(desc, att - 1);
+		int			member = att - FirstLowInvalidHeapAttributeNumber;
+
+		if (!a->attisdropped && a->atttypid >= FirstNormalObjectId &&
+			((primary == NULL && identity == NULL) || bms_is_member(member, primary) || bms_is_member(member, identity)))
+			open = true;
+	}
+	bms_free(primary);
+	bms_free(identity);
+	relation_close(rel, AccessShareLock);
+	return open;
+}
+
+static bool
+query_calls_walker(Node *node, void *context)
+{
+	QueryCalls *c = context;
+	Oid			type;
+
+	if (node == NULL)
+		return false;
+	if (c->open)
+		return true;
+	if (IsA(node, Query))
+	{
+		Query	   *q = (Query *) node;
+		ListCell   *lc;
+
+		if (own_operators(q->sortClause) || own_operators(q->groupClause) || own_operators(q->distinctClause) || own_set_operators(q->setOperations))
+			c->open = true;
+		foreach(lc, q->windowClause)
+		{
+			WindowClause *wc = lfirst_node(WindowClause, lc);
+
+			if (own_operators(wc->partitionClause) || own_operators(wc->orderClause))
+				c->open = true;
+		}
+		foreach(lc, q->rtable)
+			if (!c->open && opens_calls(lfirst_node(RangeTblEntry, lc)))
+				c->open = true;
+		if (c->open)
+			return true;
+		return query_tree_walker(q, query_calls_walker, context, 0);
+	}
+	/* A value of a type of the database's own is read, written and compared by functions of its own; one that names a function prints the function's name. */
+	type = made_type(node);
+	if (type >= FirstNormalObjectId || type == REGPROCOID || type == REGPROCEDUREOID)
+	{
+		c->open = true;
+		return true;
+	}
+	switch (nodeTag(node))
+	{
+		case T_FuncExpr:
+			note_call(c, ((FuncExpr *) node)->funcid);
+			break;
+		case T_OpExpr:
+		case T_DistinctExpr:
+		case T_NullIfExpr:
+			note_call(c, get_opcode(((OpExpr *) node)->opno));
+			break;
+		case T_ScalarArrayOpExpr:
+			note_call(c, get_opcode(((ScalarArrayOpExpr *) node)->opno));
+			break;
+		case T_RowCompareExpr:
+			{
+				ListCell   *lc;
+
+				foreach(lc, ((RowCompareExpr *) node)->opnos)
+					note_call(c, get_opcode(lfirst_oid(lc)));
+			}
+			break;
+		case T_Aggref:
+			note_aggregate_call(c, ((Aggref *) node)->aggfnoid);
+			break;
+		case T_WindowFunc:
+			if (((WindowFunc *) node)->winagg)
+				note_aggregate_call(c, ((WindowFunc *) node)->winfnoid);
+			else
+				note_call(c, ((WindowFunc *) node)->winfnoid);
+			break;
+		case T_SubscriptingRef:
+			if (((SubscriptingRef *) node)->refcontainertype >= FirstNormalObjectId)
+				c->open = true;
+			break;
+		/* A domain's check is an expression no parse holds. */
+		case T_CoerceToDomain:
+			c->open = true;
+			break;
+		default:
+			break;
+	}
+	if (c->open)
+		return true;
+	return expression_tree_walker(node, query_calls_walker, context);
+}
+
+/*
+ * The functions the analyzed queries `queries` call (above), or NIL with *open set where they can reach code no list of functions says. A parse that calls no function at all gives NIL with *open clear.
+ */
+List *
+kyber_query_calls(List *queries, bool *open)
+{
+	QueryCalls	c = {NIL, false};
+	ListCell   *lc;
+
+	foreach(lc, queries)
+		if (!c.open)
+			(void) query_calls_walker(lfirst(lc), &c);
+	*open = c.open;
+	if (c.open)
+	{
+		list_free(c.fns);
+		return NIL;
+	}
+	return c.fns;
 }
 
 /*

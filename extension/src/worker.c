@@ -147,6 +147,7 @@
 #include "utils/array.h"
 #include "utils/backend_status.h"
 #include "utils/builtins.h"
+#include "utils/catcache.h"
 #include "utils/datum.h"
 #include "utils/fmgrprotos.h"
 #include "utils/guc.h"
@@ -2459,6 +2460,11 @@ typedef struct KeptPlan
 	bool		resting;		/* off the path for now: its queries run, and their runs seed nothing */
 	int			partial_runs;	/* resting, its runs in a row whose commits left a row of the result as it was */
 	TimestampTz rest_since;		/* when it went to rest */
+	/* What its statement calls, as of its last fresh parse (kyber_query_calls): a function's message reaches its queries only where it is for one of these, or for a function of one of their names (functions_reach). Not known, every such message does. */
+	bool		calls_known;
+	int			ncalls;
+	Oid		   *calls;
+	bool		reached;		/* the last messages on functions reached it */
 } KeptPlan;
 
 /* The kept plans whose keys share a hash. */
@@ -3254,20 +3260,38 @@ static bool emptying_caches = false;
  * A result can follow a catalog no relation's cache invalidation speaks for: a function's body, a
  * role's membership. A message on one of these makes every query run again, since no read set says
  * which of them a query reached: a PL/pgSQL body calls functions no plan names. They are DDL, so
- * rare, and a transaction of them is one sweep. The relation's own DDL needs none of this: its
- * invalidation reaches the queries that depend on it through decoding (decoder.c).
+ * rare, and a transaction of them is one sweep. A function's message is the exception
+ * (function_caches): it reaches every query whose statement can call code no parse names, and of
+ * the rest only those that call the function or one of its name. The relation's own DDL needs none
+ * of this: its invalidation reaches the queries that depend on it through decoding (decoder.c).
  *
  * The caches that CREATE TEMP TABLE and the like write on every run (pg_type, pg_class) are not
  * among them: those are watched by value, for what a run said it depends on (catalog_watches).
  */
 static const int catalog_caches[] = {
-	PROCOID, AGGFNOID, LANGOID,			/* a function's body, its grants, a new overload */
 	NAMESPACEOID,						/* a schema's grants, or a new one on a search path */
 	OPEROID, AMOPOPID, AMPROCNUM, CASTSOURCETARGET, COLLOID, RANGETYPE,	/* how a statement parses, what its operators do */
 	ENUMOID,							/* a label's text */
 	TSCONFIGOID, TSCONFIGMAP, TSDICTOID, TSPARSEROID, TSTEMPLATEOID,	/* what text search returns */
 };
 static const int role_caches[] = {AUTHOID, AUTHMEMROLEMEM};
+
+/*
+ * A function's body, its grants, a new overload, and a language's: these reach only the kept plans
+ * whose statements can call what changed (functions_reach), and every other on the next sweep that
+ * is every query's. A message names a function by the hash of its OID in its cache.
+ */
+static const int function_caches[] = {PROCOID, AGGFNOID, LANGOID};
+
+#define FUNCTION_CHANGES 64
+typedef struct FunctionChange
+{
+	int			cacheid;
+	uint32		hash;
+} FunctionChange;
+static FunctionChange function_changes[FUNCTION_CHANGES];
+static int	nfunction_changes = 0;
+static bool languages_changed = false;
 static const int watched_caches[] = {TYPEOID, RELNAMENSP};
 static const int plan_caches[] = {FOREIGNSERVEROID, FOREIGNDATAWRAPPEROID};
 
@@ -3275,6 +3299,15 @@ static const int plan_caches[] = {FOREIGNSERVEROID, FOREIGNDATAWRAPPEROID};
 static bool catalog_changed = false;
 static bool roles_changed = false;
 static bool database_changed = false;
+
+#if HAVE_KYBER_CORE
+/* Whether a sweep is owed for anything a plan can depend on: a function's message counts, though it reaches only the plans that can call one. */
+static inline bool
+catalog_pending(void)
+{
+	return catalog_changed || nfunction_changes > 0 || languages_changed;
+}
+#endif
 
 /* The position in the queue of messages other sessions sent, at the last message handled. */
 static uint64 messages_seen = 0;
@@ -3362,6 +3395,16 @@ catalog_invalidation(Datum arg, int cacheid, uint32 hashvalue)
 	for (i = 0; i < lengthof(catalog_caches); i++)
 		if (cacheid == catalog_caches[i])
 			catalog_changed = true;
+	for (i = 0; i < lengthof(function_caches); i++)
+		if (cacheid == function_caches[i])
+		{
+			if (cacheid == LANGOID)
+				languages_changed = true;
+			else if (nfunction_changes < FUNCTION_CHANGES)
+				function_changes[nfunction_changes++] = (FunctionChange) {cacheid, hashvalue};
+			else
+				catalog_changed = true;
+		}
 	for (i = 0; i < lengthof(watched_caches); i++)
 		if (cacheid == watched_caches[i])
 		{
@@ -3444,6 +3487,8 @@ count_invalidations(void)
 	CacheRegisterRelcacheCallback(count_relcache_invalidation, (Datum) 0);
 	for (i = 0; i < lengthof(catalog_caches); i++)
 		CacheRegisterSyscacheCallback(catalog_caches[i], catalog_invalidation, (Datum) 0);
+	for (i = 0; i < lengthof(function_caches); i++)
+		CacheRegisterSyscacheCallback(function_caches[i], catalog_invalidation, (Datum) 0);
 	for (i = 0; i < lengthof(role_caches); i++)
 		CacheRegisterSyscacheCallback(role_caches[i], catalog_invalidation, (Datum) 0);
 	for (i = 0; i < lengthof(watched_caches); i++)
@@ -4004,6 +4049,7 @@ statement_unref(Statement *st)
 
 static void key_part(StringInfo k, const char *v);
 static bool statement_folds(SPIPlanPtr plan);
+static void note_calls(KeptPlan *k, SPIPlanPtr fresh);
 
 /* A query lets go of its kept plan; the last to hold one frees it. */
 static void
@@ -4033,6 +4079,8 @@ release_kept(LiveQuery *q)
 	}
 	if (k->relations)
 		pfree(k->relations);
+	if (k->calls)
+		pfree(k->calls);
 	pfree(k->key);
 	pfree(k);
 }
@@ -4648,7 +4696,7 @@ core_ring_try_delta(LiveQuery *q, const KyberRingTxnHeader *hdr, const char *cha
 	uint32		i;
 	bool		any_noted = false;
 
-	if (catalog_changed || q == NULL || q->dead || q->delta == NULL || q->delta->rerun || q->kept == NULL || q->kept->delta == NULL || q->kept->resting || q->result == NULL || q->result->keys == NULL)
+	if (catalog_pending() || q == NULL || q->dead || q->delta == NULL || q->delta->rerun || q->kept == NULL || q->kept->delta == NULL || q->kept->resting || q->result == NULL || q->result->keys == NULL)
 		return false;
 	if (snapshot_shows(q, hdr->xid))
 		return true;
@@ -4797,7 +4845,7 @@ core_ring_delta_key_hits(const KyberRingTxnHeader *hdr, const char *changes_ptr,
 		rb = hash_search(ring_delta_rels, &ch.relid, HASH_FIND, NULL);
 		if (rb == NULL || dlist_is_empty(&rb->refs))
 			continue;
-		if (catalog_changed || ch.op == KYBER_OP_COARSE)
+		if (catalog_pending() || ch.op == KYBER_OP_COARSE)
 		{
 			dlist_iter	riter;
 
@@ -5016,7 +5064,7 @@ decode_available(void)
 								ring_qid_add(&dispatched, (int64) qid, ring_dispatch_cxt);
 							}
 						}
-						if (hdr.dboid == MyDatabaseId && hdr.nchanges > 0 && !catalog_changed && !(hdr.flags & (KYBER_TXN_FLAG_DDL | KYBER_TXN_FLAG_OVERFLOW)))
+						if (hdr.dboid == MyDatabaseId && hdr.nchanges > 0 && !catalog_pending() && !(hdr.flags & (KYBER_TXN_FLAG_DDL | KYBER_TXN_FLAG_OVERFLOW)))
 						{
 							core_ring_delta_key_hits(&hdr, changes_ptr, txn_end, &key_hits);
 							for (ki = 0; ki < key_hits.n; ki++)
@@ -5977,6 +6025,33 @@ statement_folds(SPIPlanPtr plan)
 			return true;
 	}
 	return false;
+}
+
+/* What a fresh parse of a kept plan's statement calls (kyber_query_calls), which the kept plan's own parse is. */
+static void
+note_calls(KeptPlan *k, SPIPlanPtr fresh)
+{
+	List	   *queries = NIL;
+	List	   *fns;
+	bool		open;
+	ListCell   *lc;
+
+	foreach(lc, SPI_plan_get_plan_sources(fresh))
+		queries = list_concat(queries, ((CachedPlanSource *) lfirst(lc))->query_list);
+	fns = kyber_query_calls(queries, &open);
+	if (k->calls)
+		pfree(k->calls);
+	k->calls = NULL;
+	k->ncalls = 0;
+	k->calls_known = !open;
+	if (!open && fns != NIL)
+	{
+		k->calls = MemoryContextAlloc(worker_cxt, sizeof(Oid) * list_length(fns));
+		foreach(lc, fns)
+			k->calls[k->ncalls++] = lfirst_oid(lc);
+	}
+	list_free(fns);
+	list_free(queries);
 }
 
 /*
@@ -7292,6 +7367,7 @@ verify_kept_types(LiveQuery *q, MemoryContext batch, uint64 seen)
 		elog(ERROR, "kyber: the parameters' types changed");
 	/* A function redefined since may now fold a setting: each value gets its own plan. */
 	k->folds = statement_folds(fresh);
+	note_calls(k, fresh);
 	if (k->any_identity && k->folds)
 		elog(ERROR, "kyber: the statement now folds a setting");
 	SPI_freeplan(fresh);
@@ -7667,6 +7743,7 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 			{
 				q->kept->verified = invalidations;
 				q->kept->plan_mode = plan_cache_mode;
+				note_calls(q->kept, plan);
 			}
 		}
 		delta_after_run(q, plan, result, seen, dest.seed);
@@ -11321,7 +11398,7 @@ probe_catch_up(bool *advanced, XLogRecPtr upto)
 		uint64		before = ring_cursor;
 		int			spins = 0;
 
-		if (catalog_changed)
+		if (catalog_pending())
 			return false;
 		/* Every commit visible in the batch's snapshot has incremented committing before becoming visible; wait briefly until its ring frame lands. */
 		while (KyberRingCommitting() > 0 && spins < 500)
@@ -11334,7 +11411,7 @@ probe_catch_up(bool *advanced, XLogRecPtr upto)
 			return false;
 		decode_available();
 		*advanced = ring_cursor != before;
-		if (catalog_changed)
+		if (catalog_pending())
 			return false;
 		return true;
 	}
@@ -16231,9 +16308,96 @@ collect_progress(void)
 	pending->n = kept;
 }
 
+/* Whether a message on functions since the last sweep was for this function. */
+static bool
+function_changed(Oid fn)
+{
+	int			i;
+
+	for (i = 0; i < nfunction_changes; i++)
+		if (GetSysCacheHashValue1(function_changes[i].cacheid, ObjectIdGetDatum(fn)) == function_changes[i].hash)
+			return true;
+	return false;
+}
+
+/*
+ * Which kept plans the messages on functions since the last sweep reach, each marked `reached`: one
+ * whose statement's calls are not known, one that calls a function a message was for, and one that
+ * calls a function of the same name as one a message was for, which a fresh parse may choose
+ * instead (a new overload, or one renamed or moved into place). A language's message reaches only
+ * those not known, since every function a known one calls is Postgres's own, in C. A message for
+ * kyber.subscribe can take a subscriber's right to its live queries away: returns false, and the
+ * sweep is every query's. A hash names a function that is gone, or another by chance: a plan that
+ * called it is reached, and one that did not costs a rerun at most.
+ */
+static bool
+functions_reach(void)
+{
+	List	   *named = NIL;
+	bool		every = false;
+	HASH_SEQ_STATUS seq;
+	PlanBucket *b;
+
+	SetCurrentStatementStartTimestamp();
+	StartTransactionCommand();
+	{
+		Oid			subscribe = subscribe_function();
+
+		every = OidIsValid(subscribe) && function_changed(subscribe);
+	}
+	if (!every && nfunction_changes > 0)
+	{
+		Relation	rel = table_open(ProcedureRelationId, AccessShareLock);
+		SysScanDesc scan = systable_beginscan(rel, InvalidOid, false, NULL, 0, NULL);
+		HeapTuple	tup;
+		List	   *names = NIL;
+		ListCell   *lc;
+
+		while (HeapTupleIsValid(tup = systable_getnext(scan)))
+		{
+			Form_pg_proc p = (Form_pg_proc) GETSTRUCT(tup);
+
+			if (function_changed(p->oid))
+				names = lappend(names, pstrdup(NameStr(p->proname)));
+		}
+		systable_endscan(scan);
+		table_close(rel, AccessShareLock);
+		foreach(lc, names)
+		{
+			CatCList   *list = SearchSysCacheList1(PROCNAMEARGSNSP, CStringGetDatum((char *) lfirst(lc)));
+			int			j;
+
+			for (j = 0; j < list->n_members; j++)
+				named = lappend_oid(named, ((Form_pg_proc) GETSTRUCT(&list->members[j]->tuple))->oid);
+			ReleaseSysCacheList(list);
+		}
+	}
+	if (!every)
+	{
+		hash_seq_init(&seq, kept_plans);
+		while ((b = hash_seq_search(&seq)) != NULL)
+		{
+			ListCell   *lc;
+
+			foreach(lc, b->plans)
+			{
+				KeptPlan   *k = lfirst(lc);
+				int			i;
+
+				k->reached = !k->calls_known;
+				for (i = 0; !k->reached && i < k->ncalls; i++)
+					k->reached = function_changed(k->calls[i]) || list_member_oid(named, k->calls[i]);
+			}
+		}
+	}
+	CommitTransactionCommand();
+	return !every;
+}
+
 /*
  * Takes in the messages other sessions sent; a change no relation's invalidation speaks for makes
- * every query run again, behind those waiting already. It looks after the WAL is decoded, so that a
+ * every query run again, behind those waiting already, but for a function's, which makes those it
+ * reaches run again (functions_reach). It looks after the WAL is decoded, so that a
  * client waiting for a position past a commit it has seen waits for these runs too (`pending`).
  *
  * The plan cache knows only the functions a plan names, and none of what a plan folded away (an
@@ -16246,6 +16410,7 @@ sweep_catalog_changes(XLogRecPtr decoded)
 	HASH_SEQ_STATUS seq;
 	QueryEntry *qe;
 	PlanBucket *b;
+	bool		targeted;
 
 	collect_progress();
 	/* Read before the queue, so that whoever asked by now has sent all it saw committed. */
@@ -16272,8 +16437,12 @@ sweep_catalog_changes(XLogRecPtr decoded)
 		if (read_database_owner())
 			roles_changed = true;
 	}
-	if (!catalog_changed && !roles_changed)
+	if (!catalog_changed && !roles_changed && nfunction_changes == 0 && !languages_changed)
 		return;
+	/* Messages on functions alone reach the kept plans whose statements can call what changed. */
+	targeted = !catalog_changed && !roles_changed && functions_reach();
+	nfunction_changes = 0;
+	languages_changed = false;
 	hash_seq_init(&seq, kept_plans);
 	while ((b = hash_seq_search(&seq)) != NULL)
 	{
@@ -16283,6 +16452,13 @@ sweep_catalog_changes(XLogRecPtr decoded)
 		{
 			KeptPlan   *k = lfirst(lc);
 
+			if (targeted && !k->reached)
+				continue;
+			if (k->calls)
+				pfree(k->calls);
+			k->calls = NULL;
+			k->ncalls = 0;
+			k->calls_known = false;
 			if (k->plan)
 				free_kept_plan(k->plan);
 			k->plan = NULL;
@@ -16302,7 +16478,7 @@ sweep_catalog_changes(XLogRecPtr decoded)
 	{
 		LiveQuery  *q = qe->query;
 
-		if (q->dead)
+		if (q->dead || (targeted && q->kept != NULL && !q->kept->reached))
 			continue;
 		if (dctx != NULL)
 		kyber_decoder_forget_text(dctx, q->id);

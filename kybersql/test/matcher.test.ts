@@ -235,13 +235,20 @@ describe("the index by value", { skip }, () => {
     const lives = await Promise.all([1, 2, 3].map((k) => coarseClient.watch<{ id: number }>(text, [k])));
     await lives[0]!.sync();
     assert.deepEqual((await settled(0)).coarse_queries, []);
+    // An index dropped runs nothing again: the ranges its scans recorded are on the table's columns, and hold whatever the plan.
     await sql.query("drop index m_plan_k");
+    await lives[0]!.sync();
+    assert.deepEqual((await settled(0)).coarse_queries, []);
+    // Their next runs read the table whole. A grant on it reaches every query on it.
+    await sql.query("grant select on m_plan to public");
     await lives[0]!.sync();
     assert.deepEqual((await settled(3)).coarse_queries, [{ statement: text, tables: "public.m_plan", queries: 3 }]);
     await sql.query("create index m_plan_k on m_plan (k)");
+    await sql.query("revoke select on m_plan from public");
     await lives[0]!.sync();
     assert.deepEqual((await settled(0)).coarse_queries, []);
     await sql.query("drop index m_plan_k");
+    await sql.query("grant select on m_plan to public");
     await lives[0]!.sync();
     await settled(3);
     await Promise.all(lives.map((l) => l.close()));

@@ -138,6 +138,7 @@ extern bool kyber_turn_tainted;
 extern bool kyber_plan_probes_alone(struct PlannedStmt *stmt);
 extern List *kyber_plan_type_relations(struct PlannedStmt *stmt, const Oid *ptypes, int nptypes);
 extern List *kyber_query_type_relations(List *queries, const Oid *ptypes, int nptypes, bool *over);
+extern List *kyber_query_calls(List *queries, bool *open);
 extern void kyber_capture_watches(void (*add) (int cacheid, uint32 hash));
 extern char *kyber_capture_coarse(MemoryContext cxt);
 
