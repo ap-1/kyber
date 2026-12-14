@@ -161,6 +161,16 @@ A probe's rows replace every row the result holds under the key it was probed fo
 
 A family probe leaves out whatever could set one query's probe apart from another's: a setting of its own (an identity's placeholder), a joined table or a sublink's, groups, a table with no key, a plan that probes one query's keys at a time, and a plan that reads a stored table besides the driving table, its partitions or the table under a view, or reads one twice. It is a statement of its own, so its first `kyber.delta_probation` outcomes are run as a new classification's are, and a run that checks an outcome on both probations counts for both. On a standby, where only the turn's own query's run reads the turn's snapshot, it answers that query alone until then. An error of its own, not a lock's or an invalidation's, leaves the statement's queries to probe one at a time while the worker keeps its plan, each with its own error. An executor that a function starts during it sends its queries to runs, as a probe's does.
 
+One write entering every one of N range queries (`score > $1`, each its own threshold), 40 writes on a c4a-standard-8, Postgres 18.7 preloaded, the client on the box. Latency is from the commit's acknowledgement to the last subscriber's delivery:
+
+| Queries | Before, p50 / p95 | Family probes, p50 / p95 | Worker CPU a write, before / after | Client CPU a write, before / after |
+| --- | --- | --- | --- | --- |
+| 10 | 0.34 / 0.47 ms | 0.30 / 1.32 ms | 0.25 / 0.75 ms | 1.1 / 1.2 ms |
+| 100 | 1.58 / 8.06 ms | 1.08 / 2.31 ms | 1.0 / 1.5 ms | 2.4 / 2.2 ms |
+| 1,000 | 16.1 / 25.2 ms | 12.8 / 18.5 ms | 6.3 / 5.0 ms | 20.8 / 19.1 ms |
+| 10,000 | 136 / 167 ms | 104 / 139 ms | 55.8 / 32.8 ms | 193 / 166 ms |
+
+The first 64 outcomes a family probe builds are run as well: at 10 queries, the first seven writes, which is the p95 there. The p95 at 100 was the scrub's, whose turns now stop at 1 ms of runs. At 10,000 the worker publishes the first delivery 19 ms after the commit, and the rest is the client's.
 
 **A change to a joined table probes the driving rows it reaches.** A table joined to the driving table, read once, with a replica identity of built-in or enum types and not on the nullable side of an outer join whose conditions or `WHERE` name it, is the statement's joined table, up to 4 of them. Each row the result holds keeps the key of the joined table's row it was made from. A change to that table probes two sets of driving keys: those of the rows that hold its old key, which is the row it was, and those its new values reach, which the statement returns once restricted to its key. A row of a child that moves to another parent is found under both.
 
