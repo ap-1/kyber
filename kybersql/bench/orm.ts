@@ -2,12 +2,13 @@
 //
 //   node --expose-gc kybersql/bench/orm.ts [rows] [starts] [commits] [watches]      (1000 200 100 300)
 //
-// Each measure runs one kind of query at a time, so that no other live query shares the worker, and the start times interleave the kinds, so that the server's warming reaches them alike. A kind this tree cannot watch (a relational query or a count before they were taken) prints as such.
+// KYBER_BENCH_OUT=<file> writes every sample there as JSON. Each measure runs one kind of query at a time, so that no other live query shares the worker, and the start times interleave the kinds, so that the server's warming reaches them alike. A kind this tree cannot watch (a relational query or a count before they were taken) prints as such.
 import { asc, eq, lte, relations } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/postgres-js";
 import { integer, pgTable, text } from "drizzle-orm/pg-core";
 import { CamelCasePlugin, Kysely } from "kysely";
 import { PostgresJSDialect } from "kysely-postgres-js";
+import { writeFileSync } from "node:fs";
 import { setTimeout as sleep } from "node:timers/promises";
 import postgres from "../src/index.ts";
 import { liveQueries } from "../src/kysely.ts";
@@ -103,10 +104,10 @@ for (let i = 0; i < starts; i++) {
     await live.close();
   }
 }
-for (const [name, xs] of startTimes) console.log(`  ${name.padEnd(24)} p50 ${ms(quantile(xs, 0.5))}  p95 ${ms(quantile(xs, 0.95))}`);
+for (const [name, xs] of startTimes) console.log(`  ${name.padEnd(24)} p50 ${ms(quantile(xs, 0.5))}  p95 ${ms(quantile(xs, 0.95))}  p99 ${ms(quantile(xs, 0.99))}`);
 await settle(0);
 
-console.log(`\nFrom a commit that changes all ${rows} rows to its delivery, ${commits} commits each, in two passes, the second in reverse order: wall time p50 and p95 (ms) of both, and this process's CPU per delivery (ms)`);
+console.log(`\nFrom a commit that changes all ${rows} rows to its delivery, ${commits} commits each, in two passes, the second in reverse order: wall time p50, p95 and p99 (ms) of both, and this process's CPU per delivery (ms)`);
 const delivery = new Map(usable.map((k) => [k.name, { xs: [] as number[], cpu: 0 }]));
 for (const kind of [...usable, ...[...usable].reverse()]) {
   // Each kind's commits leave 100,000 dead rows: the next kind starts from a vacuumed table.
@@ -125,9 +126,10 @@ for (const kind of [...usable, ...[...usable].reverse()]) {
   await live.close();
   await settle(0);
 }
-for (const [name, { xs, cpu }] of delivery) console.log(`  ${name.padEnd(24)} p50 ${ms(quantile(xs, 0.5))}  p95 ${ms(quantile(xs, 0.95))}  cpu ${ms(cpu / xs.length / 1000)}`);
+for (const [name, { xs, cpu }] of delivery) console.log(`  ${name.padEnd(24)} p50 ${ms(quantile(xs, 0.5))}  p95 ${ms(quantile(xs, 0.95))}  p99 ${ms(quantile(xs, 0.99))}  cpu ${ms(cpu / xs.length / 1000)}`);
 
 console.log(`\nHeap per live query: three steps of ${watches} more live queries of one row each, each its own subscription, the median step (bytes)`);
+const heapSteps = new Map<string, number[]>();
 const heap = () => {
   for (let i = 0; i < 3; i++) collect();
   return process.memoryUsage().heapUsed;
@@ -144,9 +146,11 @@ for (const kind of usable) {
   }
   await Promise.all(lives.map((l) => l!.close()));
   await settle(0);
+  heapSteps.set(kind.name, steps);
   console.log(`  ${kind.name.padEnd(24)} ${quantile(steps, 0.5).toFixed(0)}  (steps ${steps.map((x) => x.toFixed(0)).join(", ")})`);
 }
 
+const subscriptionCounts = new Map<string, number>();
 console.log(`\nSubscriptions for the same select, built anew for each of 100 watches`);
 for (const kind of usable) {
   const lives = await Promise.all(Array.from({ length: 100 }, () => kind.watch(100)!));
@@ -154,9 +158,16 @@ for (const kind of usable) {
   const { subscriptions } = await server();
   await Promise.all(lives.map((l) => l.close()));
   await settle(0);
+  subscriptionCounts.set(kind.name, subscriptions);
   console.log(`  ${kind.name.padEnd(24)} ${subscriptions}`);
 }
 
+// KYBER_BENCH_OUT keeps every sample, so that runs can be pooled.
+if (process.env.KYBER_BENCH_OUT)
+  writeFileSync(
+    process.env.KYBER_BENCH_OUT,
+    JSON.stringify({ start: Object.fromEntries(startTimes), delivery: Object.fromEntries(delivery), heap: Object.fromEntries(heapSteps), subscriptions: Object.fromEntries(subscriptionCounts) }),
+  );
 await admin`drop table bench_orm`;
 await sql.end();
 await admin.end();
