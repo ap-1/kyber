@@ -33,7 +33,7 @@ const initdb = (dir: string) => {
 };
 const version = bin ? Number(run("pg_config", "--version").match(/PostgreSQL (\d+)/)![1]) : 0;
 
-type State = { preloaded: boolean; standby: boolean; enabled: boolean; worker: number; epoch: number; queries: number; subscriptions: number; reruns: number; families: number; deltas: number; probes: number; probation_passes: number; probation_failures: number; delta_mismatches: number; delta_checks: number; conflicts: number; replay_waits: number; replay_misses: number };
+type State = { preloaded: boolean; standby: boolean; enabled: boolean; worker: number; epoch: number; queries: number; subscriptions: number; reruns: number; families: number; deltas: number; probes: number; probation_passes: number; probation_failures: number; delta_mismatches: number; delta_checks: number; conflicts: number; replay_waits: number; replay_misses: number; reruns_alone?: number; batches: number; turns: number };
 /** The worker's state; on a standby with a conflict going on, any statement may be cancelled, this one too. */
 const server = async (sql: Postgres): Promise<State> => {
   for (let i = 0; ; i++) {
@@ -289,6 +289,46 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
       await live.close();
     }
     await sql.end();
+  });
+
+  test("a standby's turn goes on across runs that leave it nothing, and a run calling a function of its own ends it: the cursor it opened reaches no other identity", async () => {
+    const configure = (...settings: string[]) => run("psql", "-h", "/tmp", "-p", String(standbyPort), "-U", "postgres", "-d", "postgres", "-c", "load 'kyber'", ...settings.flatMap((s) => ["-c", "alter system " + s]), "-c", "select pg_reload_conf()");
+    const sql = client(primaryUrl, { max: 4, watchUrl: standbyUrl });
+    // Only the end of a transaction closes a cursor a function opened, so the next run that opens one under the same name finds it there, if it shares the transaction.
+    await sql.query(`create function open_cursor() returns text language plpgsql volatile as $$
+      declare c refcursor := 'kyber_turn_cursor';
+      begin
+        open c for select 1;
+        return 'ok';
+      exception when duplicate_cursor then return 'found another run''s cursor';
+      end $$`);
+    await replayed();
+    // Every query runs: no probe takes a turn of its own.
+    configure("set kyber.delta_path = off", "set kyber.rerun_max_share = 100");
+    const plain = ["select id, title from items where owner = 6 order by id", "select id from items where owner = 6 and id > 0 order by id", "select title from items where owner = 6 order by title"];
+    const lives = await Promise.all(plain.map((text) => sql.watch<Record<string, unknown>>(text, [])));
+    const own = await Promise.all(["a", "b", "c"].map((who) => sql.as({ settings: { "app.who": who } }).watch<{ seen: string }>("select open_cursor() as seen from items where id = 6", [])));
+    const all = () => Promise.all([...lives, ...own].map((l) => l.sync()));
+    try {
+      await all();
+      const before = await server(standby);
+      for (let i = 0; i < 20; i++) {
+        await sql.query("update items set title = $1 where id = 6", [`turn ${i}`]);
+        await all();
+      }
+      for (const live of own) assert.deepEqual(live.data, [{ seen: "ok" }]);
+      const after = await server(standby);
+      const runs = after.reruns - before.reruns, turns = after.turns - before.turns, batches = after.batches - before.batches;
+      // Each commit runs the six. A batch's turn goes on until a run opens a cursor, and the run after that takes another: at most one more turn than it has such runs, and more than one where it has two.
+      assert.ok(runs >= 6 * 20, JSON.stringify({ runs, turns, batches }));
+      assert.ok(turns <= batches * 4, `the plain runs shared a turn: ${JSON.stringify({ runs, turns, batches })}`);
+      assert.ok(turns > batches, `a run after one that opened a cursor took a turn of its own: ${JSON.stringify({ runs, turns, batches })}`);
+      for (const [i, live] of lives.entries()) assert.deepEqual(live.data, await sql.query(plain[i]!));
+    } finally {
+      configure("reset kyber.delta_path", "reset kyber.rerun_max_share");
+      await Promise.all([...lives, ...own].map((l) => l.close()));
+      await sql.end();
+    }
   });
 
   test("a standby probes a plan calling a function of its own one query at a time, and what one identity's probe left in the session reaches no other's", async () => {

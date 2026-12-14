@@ -364,7 +364,7 @@ sudo -u postgres psql -Atc "SELECT jsonb_pretty(kyber.server()::jsonb)"
 }
 ```
 
-The probe and run timings (`probe_ms`, `run_ms` and their waits), `off_path_statements`, `pass_gap_ms`, `delta_rests`, `delta_returns`, `maintained`, `folds`, `member_seeds`, `whole_folds`, `replay_waits`, `replay_misses`, and the `feed_` counters came after this capture.
+The probe and run timings (`probe_ms`, `run_ms` and their waits), `off_path_statements`, `pass_gap_ms`, `delta_rests`, `delta_returns`, `maintained`, `folds`, `member_seeds`, `whole_folds`, `turns`, `replay_waits`, `replay_misses`, and the `feed_` counters came after this capture.
 
 The fields to watch:
 
@@ -378,6 +378,7 @@ The fields to watch:
 | `delta_mismatches`, `probation_failures`, `off_path` | Probed states that differed from a run, and the statements taken off the delta path for it. Each should stay at 0 |
 | `feeds`, `feed_reads`, `feed_refills`, `feed_resets`, `feed_mismatches` | Live feeds open now; their reads, and the reads that loaded a feed whole again after a commit changed more rows than it held; the times a feed started over, its client reading again what it had; and chunks a client found to differ from a run, which take the statement off the delta path. `feed_mismatches` should stay at 0 |
 | `recycles`, `last_recycle` | Times the worker ended to give back memory Postgres keeps for good |
+| `batches`, `turns` | Batches the worker ran, and the transactions they ran in: one a batch on a primary, and on a standby one more after each run that calls a function of the database's own |
 | `conflicts`, `replay_waits`, `replay_misses` | On a standby: transactions a recovery conflict cancelled, whose queries ran again; probes that waited for replay to finish a record their snapshot may show; and of those, the ones it did not finish in time, whose queries ran |
 | `loss_windows` | When preloaded: `commits` that did not wait for their flush, the flusher's `flushes`, and its pid, `flusher`, null while none runs |
 | `expiry` | When preloaded: this database's sweeper, `sweeper`, null while none runs, and the rows it has deleted since it started, `swept` |

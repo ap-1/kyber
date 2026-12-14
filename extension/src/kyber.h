@@ -131,6 +131,9 @@ extern bool kyber_capture_refused(void);
 extern char *kyber_capture_refusal(void);
 struct PlannedStmt;
 extern bool kyber_plan_shares_a_run(struct PlannedStmt *stmt);
+/* On a standby's worker: whether an executor started in the turn's transaction ran a plan that does not share a run, so that the next query takes a transaction of its own. */
+extern bool kyber_turn_watch;
+extern bool kyber_turn_tainted;
 extern bool kyber_plan_probes_alone(struct PlannedStmt *stmt);
 extern List *kyber_plan_type_relations(struct PlannedStmt *stmt, const Oid *ptypes, int nptypes);
 extern List *kyber_query_type_relations(List *queries, const Oid *ptypes, int nptypes, bool *over);

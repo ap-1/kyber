@@ -378,6 +378,7 @@ typedef struct KyberDb
 	uint64		probation_failures;	/* and those it did not, each taking its statement off the path */
 	uint64		scrubs;			/* checks made before their time, while the worker had nothing else to do */
 	uint64		batches;		/* batches run: what a pass gap saves is batches */
+	uint64		turns;			/* the transactions they ran in: one a batch on a primary, more on a standby (batch_begin) */
 	int32		pass_gap_ms;	/* the gap in force, kyber.pass_gap_ms or the worker's choice */
 	/* The statements a result built wrong took off the path (found on probation, by a check or by the scrub), by a hash of their text: they stay on runs while the server is up, whatever worker runs them, the oldest replaced when it is full. The worker writes it, and reads it when it starts. */
 	int32		noff_path;
@@ -398,7 +399,7 @@ typedef struct KyberDb
  * each new session, beside a worker still running the old one, so a session checks this before it trusts the
  * segment. Preloaded, every process has the library the server started with.
  */
-#define KYBER_SHARED_VERSION 5
+#define KYBER_SHARED_VERSION 6
 
 typedef struct KyberShared
 {
@@ -712,6 +713,7 @@ claim_slot(KyberDb *db, Oid dboid)
 	db->probation_failures = 0;
 	db->scrubs = 0;
 	db->batches = 0;
+	db->turns = 0;
 	db->pass_gap_ms = 0;
 	db->noff_path = 0;
 	return db;
@@ -2077,12 +2079,12 @@ kyber_server(PG_FUNCTION_ARGS)
 	worker_pid = copy.pid;
 	recycles = db ? copy.recycles : 0;
 	recycled_at = db ? copy.recycled_at : 0;
-	appendStringInfo(&s, "{\"preloaded\":%s,\"enabled\":%s,\"standby\":%s,\"worker\":%d,\"epoch\":" UINT64_FORMAT ",\"queries\":%d,\"subscriptions\":%d,\"reruns\":" UINT64_FORMAT ",\"families\":" UINT64_FORMAT ",\"family_queries\":" UINT64_FORMAT ",\"plans\":%d,\"deltas\":" UINT64_FORMAT ",\"delta_queries\":%d,\"delta_breaks\":" UINT64_FORMAT ",\"delta_rests\":" UINT64_FORMAT ",\"delta_returns\":" UINT64_FORMAT ",\"delta_checks\":" UINT64_FORMAT ",\"delta_mismatches\":" UINT64_FORMAT ",\"delta_revalidations\":" UINT64_FORMAT ",\"probes\":" UINT64_FORMAT ",\"maintained\":" UINT64_FORMAT ",\"folds\":" UINT64_FORMAT ",\"member_seeds\":" UINT64_FORMAT ",\"whole_folds\":" UINT64_FORMAT ",\"probe_ms\":%.3f,\"probe_wait_ms\":%.3f,\"run_ms\":%.3f,\"run_wait_ms\":%.3f,\"probation_passes\":" UINT64_FORMAT ",\"probation_failures\":" UINT64_FORMAT ",\"off_path\":%d,\"scrubs\":" UINT64_FORMAT ",\"batches\":" UINT64_FORMAT ",\"pass_gap_ms\":%d,\"checks\":" UINT64_FORMAT ",\"coarse\":%d,\"memory\":" UINT64_FORMAT ",\"max_memory\":" UINT64_FORMAT ",\"decoding\":" UINT64_FORMAT ",\"processed\":\"%X/%X\",\"undelivered_bytes\":" UINT64_FORMAT ",\"request_bytes\":" UINT64_FORMAT ",\"evictions\":" UINT64_FORMAT ",\"conflicts\":" UINT64_FORMAT ",\"replay_waits\":" UINT64_FORMAT ",\"replay_misses\":" UINT64_FORMAT ",\"feeds\":%d,\"feed_events\":" UINT64_FORMAT ",\"feed_reads\":" UINT64_FORMAT ",\"feed_read_rows\":" UINT64_FORMAT ",\"feed_checks\":" UINT64_FORMAT ",\"feed_resets\":" UINT64_FORMAT ",\"feed_mismatches\":" UINT64_FORMAT ",\"feed_refills\":" UINT64_FORMAT,
+	appendStringInfo(&s, "{\"preloaded\":%s,\"enabled\":%s,\"standby\":%s,\"worker\":%d,\"epoch\":" UINT64_FORMAT ",\"queries\":%d,\"subscriptions\":%d,\"reruns\":" UINT64_FORMAT ",\"families\":" UINT64_FORMAT ",\"family_queries\":" UINT64_FORMAT ",\"plans\":%d,\"deltas\":" UINT64_FORMAT ",\"delta_queries\":%d,\"delta_breaks\":" UINT64_FORMAT ",\"delta_rests\":" UINT64_FORMAT ",\"delta_returns\":" UINT64_FORMAT ",\"delta_checks\":" UINT64_FORMAT ",\"delta_mismatches\":" UINT64_FORMAT ",\"delta_revalidations\":" UINT64_FORMAT ",\"probes\":" UINT64_FORMAT ",\"maintained\":" UINT64_FORMAT ",\"folds\":" UINT64_FORMAT ",\"member_seeds\":" UINT64_FORMAT ",\"whole_folds\":" UINT64_FORMAT ",\"probe_ms\":%.3f,\"probe_wait_ms\":%.3f,\"run_ms\":%.3f,\"run_wait_ms\":%.3f,\"probation_passes\":" UINT64_FORMAT ",\"probation_failures\":" UINT64_FORMAT ",\"off_path\":%d,\"scrubs\":" UINT64_FORMAT ",\"batches\":" UINT64_FORMAT ",\"turns\":" UINT64_FORMAT ",\"pass_gap_ms\":%d,\"checks\":" UINT64_FORMAT ",\"coarse\":%d,\"memory\":" UINT64_FORMAT ",\"max_memory\":" UINT64_FORMAT ",\"decoding\":" UINT64_FORMAT ",\"processed\":\"%X/%X\",\"undelivered_bytes\":" UINT64_FORMAT ",\"request_bytes\":" UINT64_FORMAT ",\"evictions\":" UINT64_FORMAT ",\"conflicts\":" UINT64_FORMAT ",\"replay_waits\":" UINT64_FORMAT ",\"replay_misses\":" UINT64_FORMAT ",\"feeds\":%d,\"feed_events\":" UINT64_FORMAT ",\"feed_reads\":" UINT64_FORMAT ",\"feed_read_rows\":" UINT64_FORMAT ",\"feed_checks\":" UINT64_FORMAT ",\"feed_resets\":" UINT64_FORMAT ",\"feed_mismatches\":" UINT64_FORMAT ",\"feed_refills\":" UINT64_FORMAT,
 					 kyber_preloaded ? "true" : "false",
 					 kyber_worker_enabled ? "true" : "false", RecoveryInProgress() ? "true" : "false",
 					 (int) copy.pid, copy.epoch, copy.nqueries, copy.nsubs, copy.reruns, copy.families, copy.family_queries, copy.nplans,
 					 copy.deltas, copy.ndelta, copy.delta_breaks, copy.delta_rests, copy.delta_returns, copy.delta_checks, copy.delta_mismatches, copy.delta_revalidations,
-					 copy.probes, copy.maintained, copy.folds, copy.member_seeds, copy.whole_folds, copy.probe_ms, copy.probe_wait_ms, copy.run_ms, copy.run_wait_ms, copy.probation_passes, copy.probation_failures, (int) copy.noff_path, copy.scrubs, copy.batches, (int) copy.pass_gap_ms,
+					 copy.probes, copy.maintained, copy.folds, copy.member_seeds, copy.whole_folds, copy.probe_ms, copy.probe_wait_ms, copy.run_ms, copy.run_wait_ms, copy.probation_passes, copy.probation_failures, (int) copy.noff_path, copy.scrubs, copy.batches, copy.turns, (int) copy.pass_gap_ms,
 					 copy.checks, copy.ncoarse,
 					 copy.memory, copy.max_memory, copy.decoding,
 					 LSN_FORMAT_ARGS(copy.processed), bytes, request_bytes, evictions, copy.conflicts, copy.replay_waits, copy.replay_misses,
@@ -2907,6 +2909,8 @@ static uint64 reruns = 0;
 static uint64 families = 0;
 static uint64 family_queries = 0;
 static uint64 batch_number = 0;
+/* The transactions batches have run in (batch_begin). */
+static uint64 turn_number = 0;
 static int	nkept = 0;
 static uint64 conflicts = 0;
 static uint64 replay_waits = 0;
@@ -5954,6 +5958,8 @@ batch_begin(MemoryContext batch)
 	batch_snapshot = GetTransactionSnapshot();
 	batch_caught = NULL;
 	snapshot_number++;
+	turn_number++;
+	kyber_turn_tainted = false;
 #if PG_VERSION_NUM >= 160000
 	/* Read after the snapshot: no commit it shows ends past the record replay began last (standby_caught_up). */
 	if (in_recovery)
@@ -14961,10 +14967,11 @@ run_batch(void)
 			INSTR_TIME_SUBTRACT(now, started);
 			if (INSTR_TIME_GET_MILLISEC(now) >= KYBER_BATCH_MAX_MS)
 				break;
-			/* Consume the rest of a probe family on its own snapshot.
-			 * No more decoding until the next transaction. */
-			if (in_recovery && !(delta_usable(q) && q->delta->outcome &&
-								 q->delta->outcome->snapshot_number == snapshot_number))
+			/*
+			 * On a standby only the end of a transaction undoes what a run left that the transaction scopes: a cursor a function opened, an advisory lock it took (a run's settings are undone at a nest level of its own). So a turn goes on while every plan run in it shares a run (kyber_plan_shares_a_run), as a family's members do, and the next query after one that does not takes a transaction of its own. The outcomes a probe group worked out stay on the snapshot they were worked out on.
+			 */
+			if (in_recovery && kyber_turn_tainted && !(delta_usable(q) && q->delta->outcome &&
+													   q->delta->outcome->snapshot_number == snapshot_number))
 			{
 				batch_end(batch);
 				if (wrote)
@@ -15728,6 +15735,7 @@ publish_progress(XLogRecPtr decoded)
 	my_db->probation_passes = probation_passes;
 	my_db->scrubs = scrubs;
 	my_db->batches = batch_number;
+	my_db->turns = turn_number;
 	my_db->pass_gap_ms = gap_in_force();
 	my_db->probation_failures = probation_failures;
 	SpinLockRelease(&shared->mutex);
@@ -16323,6 +16331,7 @@ kyber_worker_main(Datum arg)
 	count_invalidations();
 
 	in_recovery = RecoveryInProgress();
+	kyber_turn_watch = in_recovery;
 	if (in_recovery && !hot_standby_feedback)
 		ereport(LOG,
 				(errmsg("kyber's worker runs on a standby without hot_standby_feedback: vacuum on the primary can invalidate its slot"),

@@ -178,6 +178,10 @@ typedef struct EstateHooks
 static ExecutorStart_hook_type prev_ExecutorStart = NULL;
 
 static bool capturing = false;
+
+/* On a standby, whether an executor started since the turn's transaction began ran a plan that does not share a run (worker.c's run_batch). */
+bool		kyber_turn_watch = false;
+bool		kyber_turn_tainted = false;
 static bool cap_core_mode = false;
 static List *cap_hooks = NIL;	/* NodeHooks active in this capture (for LIMIT watermarks & qual resets) */
 /* Gear 2 hybrid qpqual + SSI filter state (single-table queries with simple immutable WHERE terms) */
@@ -3363,6 +3367,8 @@ kyber_ExecutorStart(QueryDesc *queryDesc, int eflags)
 
 	if (uncaptured_starts >= 0)
 		uncaptured_starts++;
+	if (kyber_turn_watch && !kyber_turn_tainted && !kyber_plan_shares_a_run(queryDesc->plannedstmt))
+		kyber_turn_tainted = true;
 	if (!capturing || (eflags & EXEC_FLAG_EXPLAIN_ONLY))
 		return;
 	check_plan(queryDesc->plannedstmt, queryDesc->params);
