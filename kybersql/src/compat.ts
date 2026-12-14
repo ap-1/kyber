@@ -30,6 +30,7 @@ import { connectionUrl } from "./connection-url.ts";
 import { ConnectionError, translate } from "./errors.ts";
 import { close, type Identity, identityOf, putBack, settled } from "./identity.ts";
 import { Lanes } from "./lanes.ts";
+import { endpoint, HTTPS_ROUTE, type Options as HttpsOptions } from "./https.ts";
 import type { FeedOptions, LiveFeed } from "./feed.ts";
 import { LiveManager, type LiveQuery, sameColumns, staleColumns, type Statement, type WatchOptions } from "./live.ts";
 import { sessionSettings } from "./options.ts";
@@ -408,7 +409,8 @@ export function postgres(a?: string | Options, b?: Options): Sql<{}> {
   if (typeof proxyLapse !== "number" || !(proxyLapse >= 1 && proxyLapse <= 86400)) throw new TypeError("proxyLapse is a number of seconds, from 1 to 86,400");
   // A host can advertise its live route in libpq's options, before the first connection.
   const query = new URLSearchParams(url?.split("?")[1]?.split("#")[0]);
-  const routed = query.getAll("options").at(-1) === "-c kyber.live=routed";
+  const route = query.getAll("options").at(-1);
+  const routed = route === "-c kyber.live=routed" || route === HTTPS_ROUTE;
   const primary = routed && !query.has("sslnegotiation") && !process.env.PGSSLNEGOTIATION ? { sslnegotiation: "direct", ...options } : options;
   const inner = instance(url, {
     ...primary,
@@ -426,7 +428,8 @@ export function postgres(a?: string | Options, b?: Options): Sql<{}> {
   const watching = watchUrl ? linkOf(watchUrl, ownOptions(elsewhere(options), max), session) : undefined;
   const replicas = replicaUrls?.length ? new Replicas(own, replicaUrls.map((r) => linkOf(r, { ...elsewhere(options), max }, session))) : undefined;
   const lanes = new Lanes(inner as unknown as PgClient, max);
-  const manager = new LiveManager(own, watching);
+  const stream = route === HTTPS_ROUTE && !watchUrl ? endpoint(inner.options as unknown as HttpsOptions) : undefined;
+  const manager = new LiveManager(own, watching, { endpoint: stream });
   if (routed && !watchUrl) manager.warm();
   const probe = inner.unsafe("") as Query;
   const connections = new Connections(own.sql, proxyLapse);

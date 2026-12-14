@@ -7,6 +7,7 @@
 import { randomBytes } from "node:crypto";
 import diagnostics from "node:diagnostics_channel";
 import { type Cancel, execute, type Field, type Link, type PgClient, type PgHandle, type Result, type Typed } from "./client.ts";
+import type { Endpoint, Stream } from "./https.ts";
 import { Digest } from "./digest.ts";
 import { diff, type Edit, follow, type Script, script, splice, type Splice } from "./diff.ts";
 import { Feed, type FeedOptions, type LiveFeed } from "./feed.ts";
@@ -909,10 +910,14 @@ export class LiveManager {
   #ended = false;
   #idle: NodeJS.Timeout | undefined;
 
-  constructor(link: Link, elsewhere?: Link, onMain = false) {
+  readonly #endpoint: Endpoint | undefined;
+  #request: AbortController | undefined;
+
+  constructor(link: Link, elsewhere?: Link, options: { onMain?: boolean; endpoint?: Endpoint | undefined } = {}) {
+    this.#endpoint = options.endpoint;
     this.#link = link;
     this.#elsewhere = elsewhere;
-    this.#onMain = onMain;
+    this.#onMain = options.onMain ?? false;
   }
 
   /** One statement on the shared pool. */
@@ -927,6 +932,8 @@ export class LiveManager {
    */
   async feed<R>(statement: Statement<R[]>, options: FeedOptions<R> & Subscribed<R[]>): Promise<LiveFeed<R>> {
     if (this.#ended) throw new LiveError("The client ended");
+    // A known route needs no standby listener to discover where feeds run.
+    if (this.#routed) return this.#mainManager().feed(statement, options);
     const feed = new Feed<R>(statement, options);
     const server = await this.#start();
     if (this.#routed && this.#link.with && !this.#onMain) return this.#mainManager().feed(statement, options);
@@ -1190,7 +1197,7 @@ export class LiveManager {
     sub.waiting.add(handle);
     this.#subs.set(sub.id, sub);
     if (key !== undefined) this.#shared.set(key, sub);
-    void this.#start().then(
+    void this.#start(sub).then(
       (server) => (sub.closed ? undefined : server.subscribe(sub)),
       (e) => this.#fail(sub, e),
     );
@@ -1227,7 +1234,7 @@ export class LiveManager {
   warm(): void {
     if (this.#ended || this.#starting || this.#elsewhere) return;
     this.#route();
-    void this.#start(true).catch(() => {});
+    if (!this.#endpoint) void this.#start().catch(() => {});
   }
 
   #route(): void {
@@ -1235,7 +1242,8 @@ export class LiveManager {
   }
 
   /** One handshake for the checks, the first subscription and the listener. */
-  #start(warming = false): Promise<Server> {
+  #start(sub?: Subscription<any>): Promise<Server> {
+    const warming = !sub;
     clearTimeout(this.#idle);
     this.#starting ??= (async () => {
       // A proxy announces routing at startup, usually on the connection that described the query.
@@ -1243,7 +1251,30 @@ export class LiveManager {
       if (this.#link.sql.parameters["kyber.live"] === "routed") this.#route();
       let conn = (this.#opening = listener(this.#elsewhere ?? this.#link));
       try {
-        (await conn.reserve()).release();
+        let channel = newChannel();
+        const nudge = () => this.#query("select kyber.log_standby_snapshot()");
+        let stream: Stream | undefined;
+        if (sub && this.#endpoint && this.#routed && !faults.listen) {
+          this.#request = new AbortController();
+          sub.sent = true;
+          void nudgePrimary(this.#routed, nudge, () => !this.#request || sub.closed);
+          stream = await this.#endpoint({
+            ...subscription(sub, channel),
+            settings: Object.entries(this.#routed.session?.() ?? {}),
+            identity: Object.entries(sub.as?.settings ?? {}),
+          }, this.#request.signal).catch(() => undefined);
+          this.#request = undefined;
+          if (this.#ended || sub.closed) {
+            stream?.close();
+            stream = undefined;
+            if (this.#ended || !this.#subs.size) throw new LiveError("The live query closed");
+          }
+        }
+        // An ambiguous failure can leave a subscription in flight on the old channel.
+        if (!stream) {
+          if (this.#endpoint) channel = newChannel();
+          (await conn.reserve()).release();
+        }
         if (!this.#elsewhere && this.#link.with && conn.parameters["kyber.live"] === "routed") {
           // Waiting for the unreferenced discovery socket to close before opening the routed
           // connection would let a script with nothing but an awaited watch exit here.
@@ -1257,11 +1288,13 @@ export class LiveManager {
           this.#elsewhere ?? this.#link,
           conn,
           !!this.#routed,
+          channel,
+          stream,
           (sub, e) => this.#fail(sub, e),
           (sub, run, txids, resynced, read) => this.#receive(sub, run, txids, resynced, read),
           (install) => this.#publish(install),
           () => this.#wake(),
-          this.#elsewhere && !this.#onMain ? () => this.#query("select kyber.log_standby_snapshot()") : undefined,
+          this.#elsewhere && !this.#onMain ? nudge : undefined,
         );
         if (this.#ended || (!warming && !this.#subs.size)) await server.stop();
         // A client that never watches should not keep a standby session for its lifetime.
@@ -1277,6 +1310,7 @@ export class LiveManager {
         await conn.end({ timeout: 0 });
         throw e;
       } finally {
+        this.#request = undefined;
         this.#opening = undefined;
       }
     })();
@@ -1312,9 +1346,23 @@ export class LiveManager {
     sub.status = "closed";
     this.#subs.delete(sub.id);
     this.#unshare(sub);
-    if (!this.#server) return;
+    if (!this.#server) {
+      if (!this.#subs.size) this.#request?.abort();
+      return;
+    }
     await this.#server.unsubscribe(sub);
-    if (this.#subs.size === 0) await this.#server.stop();
+    await this.#stopIfIdle();
+  }
+
+  #stopIfIdle(): Promise<void> | undefined {
+    if (this.#subs.size) return;
+    const server = this.#server;
+    // The next watch opens its own POST, even on a client that has watched before.
+    if (this.#endpoint && server) {
+      this.#server = undefined;
+      this.#starting = undefined;
+    }
+    return server?.stop();
   }
 
   #unshare(sub: Subscription<any>): void {
@@ -1349,14 +1397,14 @@ export class LiveManager {
     }
     void this.#server?.unsubscribe(sub);
     // A handle that failed need never be closed: nothing else would let go of the listener's connection.
-    if (this.#subs.size === 0) void this.#server?.stop();
+    void this.#stopIfIdle();
   }
 
   /** Moves a routed live query its standby refused for reading an unlogged table to main, if nothing of it was delivered yet. */
   #toMain(sub: Subscription<any>, e: unknown): boolean {
     if (!this.#routed || !this.#link.with || this.#ended || sub.closed || sub.runs > 0 || sub.feed || !unloggedInRecovery(e)) return false;
     this.#mainStatements.add(sub.statement.text);
-    this.#mainManager();
+    const main = this.#mainManager();
     const handles = [...sub.handles()];
     sub.closed = true;
     sub.status = "closed";
@@ -1366,8 +1414,8 @@ export class LiveManager {
     this.#subs.delete(sub.id);
     this.#unshare(sub);
     void this.#server?.unsubscribe(sub);
-    if (this.#subs.size === 0) void this.#server?.stop();
-    for (const h of handles) h.move(this.#main!.manager);
+    void this.#stopIfIdle();
+    for (const h of handles) h.move(main);
     return true;
   }
 
@@ -1375,7 +1423,7 @@ export class LiveManager {
   #mainManager(): LiveManager {
     if (!this.#main) {
       const link = this.#link.with!({ "kyber.live": "main" });
-      this.#main = { manager: new LiveManager(this.#link, link, true), link };
+      this.#main = { manager: new LiveManager(this.#link, link, { onMain: true }), link };
     }
     return this.#main.manager;
   }
@@ -1666,6 +1714,7 @@ export class LiveManager {
     this.#shared.clear();
     this.#ended = true;
     clearTimeout(this.#idle);
+    this.#request?.abort();
     await this.#opening?.end({ timeout: 0 });
     await this.#starting?.catch(() => {});
     await this.#server?.stop();
@@ -1755,6 +1804,32 @@ const FIRST_READ = `with ready as materialized (
 select seq::text, sub::text, body from ready,
   lateral kyber.next($1, 0, 5000, ready.epoch) where ready.epoch is not null`;
 
+function newChannel(): string {
+  return (BigInt.asUintN(63, BigInt(`0x${randomBytes(8).toString("hex")}`)) || 1n).toString();
+}
+
+function subscription(sub: Subscription<any>, channel: string) {
+  const role = sub.as?.role;
+  return { channel, query: sub.statement.text, params: encode([...sub.statement.params]), role: role === undefined || role === "none" ? null : role };
+}
+
+// A quiet primary must log its running transactions for the standby's new slot. Start
+// checking even before the first HTTP batch: the slot can be what holds that batch up.
+async function nudgePrimary(link: Link, nudge: () => Promise<unknown>, done: () => boolean): Promise<void> {
+  const deadline = Date.now() + NUDGE_MS;
+  while (!done() && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, NUDGE_EVERY_MS).unref());
+    if (done()) break;
+    const waiting = await execute(link.sql, "select kyber.server()", [], true).then(
+      (r) => (JSON.parse(r.rows[0]![0] ?? "{}") as { waiting?: unknown }).waiting !== undefined,
+      () => false,
+    );
+    if (!waiting || done()) continue;
+    faults.nudged?.();
+    await nudge().catch(() => {});
+  }
+}
+
 function listener(link: Link): PgClient {
   return link.open({ application_name: "kybersql live" });
 }
@@ -1773,7 +1848,8 @@ class Server {
   readonly #deliver: (sub: Subscription<any>, run: Run, txids: string[], resynced: boolean, read: Script | undefined) => void;
   readonly #wake: () => void;
   /** This client's channel: a random 63-bit number its results are written under. */
-  readonly channel = (BigInt.asUintN(63, BigInt(`0x${randomBytes(8).toString("hex")}`)) || 1n).toString();
+  readonly channel: string;
+  #stream: Stream | undefined;
   #epoch = "0";
   #after = "0";
   #serial = 0n;
@@ -1822,6 +1898,8 @@ class Server {
     link: Link,
     conn: PgClient,
     routed: boolean,
+    channel: string,
+    stream: Stream | undefined,
     fail: (sub: Subscription<any>, e: unknown) => void,
     deliver: (sub: Subscription<any>, run: Run, txids: string[], resynced: boolean, read: Script | undefined) => void,
     publish: (install: () => void) => void,
@@ -1830,7 +1908,9 @@ class Server {
   ) {
     this.#link = link;
     this.#conn = conn;
-    this.#reported = conn.parameters;
+    this.channel = channel;
+    this.#stream = stream;
+    this.#reported = stream ? { TimeZone: stream.first.TimeZone, DateStyle: stream.first.DateStyle } : conn.parameters;
     this.#routed = routed;
     this.#nudge = nudge;
     this.#fail = fail;
@@ -1845,9 +1925,12 @@ class Server {
    * Returns whether it passed.
    */
   async wait(target: bigint | undefined, ms: number, sub?: Subscription<any>, nudge = false): Promise<boolean> {
+    const deadline = Date.now() + ms;
     const h = await this.#link.sql.reserve();
     try {
       const epoch = this.#epoch;
+      const id = sub && this.#ids.get(sub);
+      const stream = this.#stream;
       // Named, the subscription is answered for alone: a query of this client's that the worker put off holds back only its own.
       const statement = target === undefined
         ? "select seq::text, sub::text, body, goal::text from (select kyber.position() as goal) g, lateral kyber.next($1, $2, $3, $4, goal, $5::int8)"
@@ -1869,7 +1952,9 @@ class Server {
       const { processed, told } = JSON.parse(last[2]) as { processed: string; told: number };
       // Another of this client's reads was told its subscriptions were dropped, and that reply has not come, or was lost: the position says nothing of a result this client no longer has.
       if (this.#expired(told)) return false;
-      return parseLsn(processed) >= (target ?? parseLsn(r.rows.at(-1)![3]!));
+      if (parseLsn(processed) < (target ?? parseLsn(r.rows.at(-1)![3]!))) return false;
+      if (stream && stream.first.subscription[0] === id && !(await stream.confirm(deadline - Date.now()))) return false;
+      return epoch === this.#epoch && (!sub || this.#ids.get(sub) === id);
     } catch (e) {
       // #persist owns the deadline and the reason for a failed attempt, including a lost reserve.
       throw await lockedOut(e, (t) => execute(h, t, []));
@@ -2115,18 +2200,7 @@ class Server {
   async #nudgePrimary(): Promise<void> {
     if (!this.#nudge || this.#nudging) return;
     this.#nudging = true;
-    const deadline = Date.now() + NUDGE_MS;
-    while (!this.#heard && !this.#stopped && Date.now() < deadline) {
-      await new Promise((r) => setTimeout(r, NUDGE_EVERY_MS).unref());
-      if (this.#heard) break;
-      const waiting = await execute(this.#link.sql, "select kyber.server()", [], true).then(
-        (r) => (JSON.parse(r.rows[0]![0] ?? "{}") as { waiting?: unknown }).waiting !== undefined,
-        () => false,
-      );
-      if (!waiting) continue;
-      faults.nudged?.();
-      await this.#nudge().catch(() => {});
-    }
+    await nudgePrimary(this.#link, this.#nudge, () => this.#heard || this.#stopped);
     this.#nudging = false;
   }
 
@@ -2140,25 +2214,21 @@ class Server {
       const reported = this.#reported;
       const settings = Object.entries({ TimeZone: reported.TimeZone ?? "UTC", ...this.#link.session?.(), ...(reported.DateStyle ? { DateStyle: reported.DateStyle } : {}), ...sub.as?.settings, ...(sub.apart ? { "kyber.deliver_together": "off" } : {}) }).flat();
       // The role by its exact name, as set_config('role', …) takes it for a query: left to regrole's own reading, Admin is the role admin, 16384 the role of that number and "-" no role at all. And `none` is no role, the client's own, as SET ROLE reads it.
-      const role = sub.as?.role;
+      const args = subscription(sub, this.channel);
       // From here a handle joining it is not in its first run's reach for certain, and catches up.
       sub.sent = true;
       // Until the first read, the listener is free. Once it waits in kyber.next, nothing else queues behind it.
       const first = this.#first && !!this.#conn;
       this.#first = false;
       const h = first && this.#conn ? this.#conn : this.#link.sql;
-      const params = [
-        this.channel,
-        sub.statement.text,
-        encode([...sub.statement.params]),
-        encode(settings),
-        role === undefined || role === "none" ? null : role,
-      ];
-      const pipeline = first && this.#routed && !faults.listen && !sub.feed;
-      const making = execute(h, pipeline ? PIPELINED : sub.feed ? (this.#checked ? FEED : CHECKED_FEED) : this.#checked ? SUBSCRIBE : CHECKED, params);
+      const params = [args.channel, args.query, args.params, encode(settings), args.role];
+      const stream = first ? this.#stream : undefined;
+      const pipeline = first && this.#routed && !faults.listen && !sub.feed && !stream;
+      const statement = pipeline ? PIPELINED : sub.feed ? (this.#checked ? FEED : CHECKED_FEED) : this.#checked ? SUBSCRIBE : CHECKED;
+      const making = stream ? Promise.resolve({ rows: [stream.first.subscription] }) : execute(h, statement, params);
       const read = pipeline ? execute(h, FIRST_READ, [this.channel]) : undefined;
       read?.catch(() => {});
-      let r: Result;
+      let r: Pick<Result, "rows">;
       try {
         r = await making;
       } catch (e) {
@@ -2192,7 +2262,7 @@ class Server {
       this.#ids.set(sub, id);
       // Closed while it was being made: nothing else would end it.
       if (sub.closed) return this.unsubscribe(sub);
-      this.#listening ??= this.#listen(read);
+      this.#listening ??= this.#listen(read, stream ? sub : undefined);
     } catch (e) {
       // The server restarted, or on a standby recovery cancelled the statement, and it can simply be made again: a live query it has served goes on waiting, as its listener does; a new one on a standby waits a while for it.
       // No room for its request yet is the same: a worker reads those waiting with each pass.
@@ -2281,10 +2351,42 @@ class Server {
     if (id === undefined) return;
     this.#ids.delete(sub);
     this.#byId.delete(id);
+    if (this.#stream?.first.subscription[0] === id) {
+      this.#stream.close();
+      return;
+    }
     await execute(this.#link.sql, "select kyber.unsubscribe($1)", [id]).catch(() => {});
   }
 
-  async #listen(first?: Promise<Result>): Promise<void> {
+  async #listen(first?: Promise<Result>, owner?: Subscription<any>): Promise<void> {
+    const stream = this.#stream;
+    if (stream && owner) {
+      const [id, epoch] = stream.first.subscription;
+      try {
+        let batch = stream.first.rows;
+        stream.first.rows = [];
+        while (!this.#stopped && this.#epoch === epoch && this.#ids.get(owner) === id) {
+          // A sync may hold the pool's only connection while waiting for this batch.
+          // Use the idle listener for type lookups, just as on the wire.
+          await this.#apply(batch, this.#conn!, epoch);
+          if (this.#stopped || this.#epoch !== epoch || this.#ids.get(owner) !== id) break;
+          batch = (await stream.next()).rows;
+        }
+      } catch {
+        // The box drops its subscription when the response ends. Rebuild it on the wire;
+        // other subscriptions on this channel resume from the last applied sequence.
+      } finally {
+        stream.close();
+        this.#stream = undefined;
+      }
+      if (!this.#stopped && this.#ids.get(owner) === id) {
+        this.reading = false;
+        owner.resync = true;
+        this.#ids.delete(owner);
+        this.#byId.delete(id);
+        void this.subscribe(owner);
+      }
+    }
     while (!this.#stopped) {
       try {
         await faults.listen?.();
@@ -2502,6 +2604,7 @@ class Server {
 
   async stop(): Promise<void> {
     this.#stopped = true;
+    this.#stream?.close();
     const conn = this.#conn;
     this.#conn = undefined;
     // Its kyber.next waits up to five seconds: the connection is closed under it.
