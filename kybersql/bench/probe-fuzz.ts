@@ -121,6 +121,9 @@ const statements: (() => { text: string; as?: any; onPath?: boolean })[] = [
   () => ({ text: `select i.id, i.title, 'i' as src from items i where i.owner = ${o()} union all select o.id, o.name, 'o' from orgs o where o.active order by src, id${lim()}` }),
   () => ({ text: `select n, owner, 'i' as src, id from items where owner = ${o()} and n > ${rnd(4)} union all select n, owner, 'n', id from notes where owner = ${rnd(5)} union all select n, room, 'm', id from msgs where room = ${o()} order by src, id${lim()}` }),
   () => ({ text: `select owner, n from items where n = ${rnd(5)} union all select owner, n from notes where n < ${rnd(3)}` }),
+  // UNION: arms keyed by every column, the second's not its key, through the worker's map.
+  () => ({ text: `select owner, n from items where n = ${rnd(5)} union select owner, n from notes where n < ${rnd(3)}` }),
+  () => ({ text: `select owner from items where n > ${rnd(4)} union select room from msgs where n < ${rnd(3)} union select owner from notes order by owner${lim()}` }),
 ];
 await replica?.replayed(db);
 // A share drop their ORDER BY and LIMIT: their result is a multiset, compared with a fresh run's as one.

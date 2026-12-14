@@ -2670,6 +2670,19 @@ describe("the delta path", { skip }, () => {
       await same(live, exists, [], () => sql.query("delete from delta_sl_notes where id = 101"), delta, "a deletion logs the key alone, which the map says the values of");
     });
 
+    // A partitioned table whose own identity is FULL and its partitions' not: each partition logs by its own, so a deletion holds the key alone.
+    await sql.query("create table delta_sl_parts (id int primary key, g int, v int not null) partition by hash (id)");
+    await sql.query("create table delta_sl_parts0 partition of delta_sl_parts for values with (modulus 2, remainder 0)");
+    await sql.query("create table delta_sl_parts1 partition of delta_sl_parts for values with (modulus 2, remainder 1)");
+    await sql.query("alter table delta_sl_parts replica identity full");
+    await sql.query("insert into delta_sl_parts select x, x % 10, x from generate_series(1, 40) x");
+    await sql.query("analyze delta_sl_parts");
+    const parted = "select id, title from delta_sl_items i where owner = 1 and exists (select 1 from delta_sl_parts n where n.g = i.g and n.v > 30) order by id";
+    await watching(parted, async (live) => {
+      await same(live, parted, [], () => sql.query("delete from delta_sl_parts where id = 31"), rerun, "the only row of its g deleted from a partition that logs its key alone: a run");
+      await same(live, parted, [], () => sql.query("delete from delta_sl_parts where id = 33"), delta, "another, by the map");
+    });
+
     // A scalar sublink on a FULL identity: every change holds the row as it was.
     const scalar = "select id, (select count(*)::int from delta_sl_full f where f.g = i.g and f.v > 20) as n from delta_sl_items i where owner = 1 order by id";
     await watching(scalar, async (live) => {
@@ -2839,6 +2852,78 @@ describe("the delta path", { skip }, () => {
       await watching(text, async (live) => {
         await costs(live, () => sql.query("update delta_ua_a set v = v + 1 where id = 33"), rerun, `a run: ${text}`);
         assert.deepEqual(sorted(live.data), sorted(await sql.query(text)), `a fresh run's multiset: ${text}`);
+      });
+  });
+
+  test("a UNION: a change to any arm's row probes the result rows it was and is, by their values, in every arm, and a row stays while any arm has it", async () => {
+    await sql.query("create table delta_un_a (id int primary key, g int not null, v int not null) with (autovacuum_enabled = false)");
+    await sql.query("create table delta_un_b (g int primary key, active bool not null) with (autovacuum_enabled = false)");
+    // Keyed by id, its targets g and h: the log of an update or a deletion says neither.
+    await sql.query("create table delta_un_c (id int primary key, g int, h int not null) with (autovacuum_enabled = false)");
+    await sql.query("create table delta_un_big (id int primary key, g bigint not null) with (autovacuum_enabled = false)");
+    // Enough rows that a run costs more than a probe of a value or two, by the index.
+    await sql.query("insert into delta_un_a select x, x % 4, x from generate_series(1, 4000) x");
+    await sql.query("create index on delta_un_a (g, v)");
+    await sql.query("insert into delta_un_b select x, x % 2 = 0 from generate_series(0, 9) x");
+    await sql.query("insert into delta_un_c select x, x % 5, x from generate_series(1, 30) x");
+    await sql.query("insert into delta_un_big select x, x from generate_series(1, 5) x");
+    await sql.query("analyze delta_un_a, delta_un_b, delta_un_c, delta_un_big");
+    const sorted = (rows: readonly unknown[]) => rows.map((r) => JSON.stringify(r, (_, v) => (typeof v === "bigint" ? String(v) : v))).sort();
+    const watching = async (text: string, steps: (live: LiveQuery<Record<string, unknown>[]>) => Promise<void>) => {
+      const live = await sql.watch<Record<string, unknown>>(text, []);
+      assert.deepEqual(sorted(live.data), sorted(await sql.query(text)));
+      await steps(live);
+      await live.close();
+    };
+    const setOf = (live: LiveQuery<Record<string, unknown>[]>, text: string) => async (write: () => PromiseLike<unknown>, cost: { reruns: number; deltas: number }, what: string) => {
+      await costs(live, write, cost, `${what}: what it cost`);
+      assert.deepEqual(sorted(live.data), sorted(await sql.query(text)), `${what}: the result is a fresh run's set`);
+      assert.equal(live.repairCount, 0, `${what}: no repair`);
+    };
+    // The first arm's g is 0 to 3 where v > 30; the second's the even values 0 to 8.
+    const text = "select g from delta_un_a where v > 30 union select g from delta_un_b where active";
+    await watching(text, async (live) => {
+      const step = setOf(live, text);
+      await step(() => sql.query("insert into delta_un_a values (10001, 7, 50)"), delta, "a row only the first arm has");
+      await step(() => sql.query("update delta_un_a set v = 0 where id = 10001"), rerun, "the first arm's update logs no old g: a run, which its rows' groups are remembered after");
+      await step(() => sql.query("update delta_un_a set v = 60 where id = 10001"), delta, "and the same row back, by what is remembered");
+      await step(() => sql.query("update delta_un_b set active = false where g = 2"), delta, "a value the first arm still has stays");
+      await step(() => sql.query("update delta_un_b set active = false where g = 8"), delta, "a value only the second arm had goes");
+      await step(() => sql.query("delete from delta_un_b where g = 4"), delta, "a deletion from the second arm");
+      await step(() => sql.query("update delta_un_b set g = 12 where g = 6"), delta, "a second arm's value changed, its key with it");
+      await step(() => sql.query("delete from delta_un_a where id = 34"), delta, "a first arm's row deleted, its value still another row's");
+      await step(() => sql.query("delete from delta_un_a where id = 10001"), delta, "the only row of its value deleted");
+    });
+    // Two columns, the second arm's neither its key: the worker maps each of its rows to its values.
+    const two = "select g, v from delta_un_a where v > 3990 union select g, h from delta_un_c where h < 20";
+    await watching(two, async (live) => {
+      const step = setOf(live, two);
+      await step(() => sql.query("insert into delta_un_c values (101, 3, 3995)"), { reruns: 0, deltas: 0 }, "a row the second arm's WHERE leaves out reaches nothing");
+      await step(() => sql.query("insert into delta_un_c values (102, 3, 5)"), delta, "a row of its own");
+      await step(() => sql.query("update delta_un_c set h = 18 where id = 1"), rerun, "an update that logs neither value: a run, which the map is made after");
+      await step(() => sql.query("update delta_un_c set h = 19 where id = 1"), delta, "the same row again, by the map");
+      await step(() => sql.query("update delta_un_c set g = 4, h = 2 where id = 2"), delta, "a row moved to another value");
+      await step(() => sql.query("delete from delta_un_c where id = 3"), delta, "a deletion, by the map");
+      await step(() => sql.query("update delta_un_c set g = null where id = 4"), rerun, "a row with a NULL, which no equality finds: a run");
+    });
+    // An order that tells every row apart.
+    const ordered = "select g from delta_un_a where v > 30 union select g from delta_un_b where active order by g desc";
+    await watching(ordered, async (live) => {
+      await same(live, ordered, [], () => sql.query("insert into delta_un_b values (20, true)"), delta, "a value at the top");
+      await same(live, ordered, [], () => sql.query("update delta_un_b set active = false where g = 0"), delta, "a value the first arm still has");
+    });
+    // Each runs: UNION and UNION ALL mixed, columns of two types, a target that is not a column, the same table in both arms, a column twice in an arm.
+    const runs = [
+      "select g from delta_un_a where v > 30 union select g from delta_un_b union all select g from delta_un_c",
+      "select g from delta_un_a where v > 30 union select g from delta_un_big",
+      "select g + 1 from delta_un_a where v > 30 union select g from delta_un_b",
+      "select g from delta_un_a where v > 30 union select g from delta_un_a where v < 3",
+      "select g, g from delta_un_a where v > 30 union select g, h from delta_un_c",
+    ];
+    for (const runText of runs)
+      await watching(runText, async (live) => {
+        await costs(live, () => sql.query("update delta_un_a set v = v + 1 where id = 33"), rerun, `a run: ${runText}`);
+        assert.deepEqual(sorted(live.data), sorted(await sql.query(runText)), `a fresh run's set: ${runText}`);
       });
   });
 
