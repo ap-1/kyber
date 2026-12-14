@@ -6,7 +6,8 @@
 // catch it. KYBER_ORACLE multiplies the operations.
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
-import postgres, { Postgres, type LiveQuery, type Transaction } from "../src/index.ts";
+import postgres, { type LiveQuery } from "../src/index.ts";
+import { Postgres, type Transaction } from "./reference/index.ts";
 import { faults } from "../src/live.ts";
 import { dropWithWorker, liveSkip, randomFrom, sleep } from "./helpers.ts";
 

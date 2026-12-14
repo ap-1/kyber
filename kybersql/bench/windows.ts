@@ -14,7 +14,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
-import { Postgres } from "../src/index.ts";
+import { Postgres } from "../test/reference/index.ts";
 
 const url = process.env.KYBER_BENCH_PG;
 if (!url) throw new Error("KYBER_BENCH_PG names no server");

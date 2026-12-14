@@ -1,7 +1,8 @@
 // The driver against a real server: KYBER_TEST_PG names a throwaway one (scripts/cluster.sh).
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
-import { Postgres, PostgresError, type StandardQueryV1, type Transaction } from "../src/index.ts";
+import { PostgresError, type StandardQueryV1 } from "../src/index.ts";
+import { Postgres, type Transaction } from "./reference/index.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skip = url ? false : "KYBER_TEST_PG names no test database";
@@ -289,7 +290,7 @@ describe("the Postgres client", { skip }, () => {
   });
 
   test("two copies of kybersql in one process, which share one postgres.js, each read their own rows", async () => {
-    const { Postgres: Other } = (await import(`../src/index.ts?copy=${Date.now()}`)) as typeof import("../src/index.ts");
+    const { Postgres: Other } = (await import(`./reference/index.ts?copy=${Date.now()}`)) as typeof import("./reference/index.ts");
     const other = new Other(url!, { max: 1 });
     try {
       const runs = await Promise.all(

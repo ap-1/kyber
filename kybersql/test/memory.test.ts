@@ -5,7 +5,8 @@ import { after, afterEach, before, describe, test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
-import { LiveError, Postgres } from "../src/index.ts";
+import { LiveError } from "../src/index.ts";
+import { Postgres } from "./reference/index.ts";
 import { faults } from "../src/live.ts";
 import { dropWithWorker, liveSkip, Reader } from "./helpers.ts";
 

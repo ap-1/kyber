@@ -6,7 +6,7 @@
 // PRIMARY=1 watches on the primary instead, for the same shapes there. STEPS (400) is how many commits are timed.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { Postgres } from "../src/index.ts";
+import { Postgres } from "../test/reference/index.ts";
 import { standbyFor } from "../test/standby.ts";
 
 const url = process.env.KYBER_TEST_PG;

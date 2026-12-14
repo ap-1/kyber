@@ -1,5 +1,4 @@
-// Identities (`as()`), and putting a session back after one: what the `Postgres` class and the
-// postgres.js-compatible `sql` (compat.ts) share.
+// Identities (`as()`), and putting a session back after one.
 import { type As, as as identityAs, control, type PgHandle, SESSION_RESET } from "./client.ts";
 
 /**

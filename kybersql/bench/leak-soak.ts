@@ -11,7 +11,8 @@ import { getEventListeners } from "node:events";
 import { setTimeout as sleep } from "node:timers/promises";
 import { parseArgs } from "node:util";
 import v8 from "node:v8";
-import { Postgres, postgres } from "../src/index.ts";
+import { postgres } from "../src/index.ts";
+import { Postgres } from "../test/reference/index.ts";
 import type { LiveQuery } from "../src/index.ts";
 
 const { values: args } = parseArgs({

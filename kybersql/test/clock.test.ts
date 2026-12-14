@@ -1,7 +1,8 @@
 // The clock and random() read where the executor does not look: a PL/pgSQL simple expression, a literal the parser turns into a time, a SQL function's inlined body. Each is refused with its reason, since no commit could say when its result changes, and what only reads tables goes on. So is what says which session runs the query, which is the worker's and no client's. Needs kyber preloaded.
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
-import { LiveError, Postgres } from "../src/index.ts";
+import { LiveError } from "../src/index.ts";
+import { Postgres } from "./reference/index.ts";
 import { dropWithWorker, liveSkip, Reader } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;

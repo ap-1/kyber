@@ -5,7 +5,8 @@ import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, afterEach, before, beforeEach, describe, test } from "node:test";
-import { LiveError, Postgres } from "../src/index.ts";
+import { LiveError } from "../src/index.ts";
+import { Postgres } from "./reference/index.ts";
 import { bindir, dropWithWorker, liveSkip, Reader } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;

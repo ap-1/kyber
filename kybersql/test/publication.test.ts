@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import net from "node:net";
 import { test } from "node:test";
-import { Postgres, type LiveQuery } from "../src/index.ts";
+import { type LiveQuery } from "../src/index.ts";
+import { Postgres } from "./reference/index.ts";
 import { faults } from "../src/live.ts";
 import { liveSkip } from "./helpers.ts";
 

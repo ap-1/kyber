@@ -1,7 +1,8 @@
 // What takes a server of its own: settings that would stop or hold up every other test's commits.
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
-import { LiveError, Postgres } from "../src/index.ts";
+import { LiveError } from "../src/index.ts";
+import { Postgres } from "./reference/index.ts";
 import { type OwnServer, ownServer, ownServerSkip, sleep } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;

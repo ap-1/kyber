@@ -1,11 +1,11 @@
-// The postgres.js-compatible client, kybersql's default export: `postgres(url, options)` makes a
+// The postgres.js-compatible client, also exported as default: `postgres(url, options)` makes a
 // postgres.js instance from the options as postgres.js reads them, and hands it back with four
 // additions: live queries, `sql.as(identity)`, Standard Queries through `sql.query()` and
 // `sql.watch()`, and `replicas`, which sends a read to a read replica once that replica has what the
 // primary had. Everything else is postgres.js's own code, so a codebase written for postgres.js
 // changes its import and nothing else.
 //
-//   import postgres from "kybersql";                                  // was: import postgres from "postgres"
+//   import { postgres } from "kybersql";
 //   const sql = postgres(process.env.DATABASE_URL, { transform: postgres.camel });
 //   const todos = await sql`select id, title from todos where owner = ${me} order by id`;
 //   await using live = await sql`select id, title from todos where owner = ${me} order by id`.watch({ onAdded(e) {} });
@@ -19,12 +19,12 @@
 // outcome settles the query the caller holds. A copy is what can run again where the first place
 // fails, since a query settles once.
 //
-// Live queries run as they do for the `Postgres` class (live.ts), on a small pool of kybersql's own
+// Live queries (live.ts) run on a small pool of kybersql's own
 // beside the instance (`own`), with no `transform` and no `types` of the caller's, since postgres.js
 // applies those to every row it reads; their rows are read as the instance reads an awaited query's.
 import { readFile } from "node:fs";
 import pg from "postgres";
-import { type As, beginsTransaction, castParameters, control, endsTransaction, execute, type Field, type Link, type Naming, type PgClient, type PgHandle, refuse, SESSION_RESET, statementsIn, writes } from "./client.ts";
+import { type As, beginsTransaction, castParameters, control, endsTransaction, execute, type Field, type Link, type PgClient, type PgHandle, refuse, SESSION_RESET, statementsIn, writes } from "./client.ts";
 import { type Connection, Connections } from "./connections.ts";
 import { connectionUrl } from "./connection-url.ts";
 import { ConnectionError, translate } from "./errors.ts";
@@ -270,7 +270,7 @@ const POSTGRES_INTERVALSTYLE = /^(?:[-+]?\d+ (?:year|mon|day)s?(?: |$)|[-+]?\d{2
 /**
  * An exact decoder for a type whose text a setting shapes, which refuses text in another shape: a
  * role's or a database's DateStyle or IntervalStyle would otherwise give text where a value is
- * promised. The client does not pin the setting, as the class does, because DateStyle also orders
+ * promised. The client does not pin the setting because DateStyle also orders
  * the fields of a date the app writes (`'03/04/2026'`), and IntervalStyle the signs of an interval's.
  */
 function styled(oid: number, type: string, setting: string, value: string, shape: RegExp): (x: string) => unknown {
@@ -350,13 +350,9 @@ function instance(url: string | undefined, options: Record<string, unknown>): Pg
 /** A Link (client.ts) to a postgres.js instance kybersql makes from a URL and options. */
 function linkOf(url: string | undefined, options: Record<string, unknown>, session: () => Record<string, string>): Link {
   const sql = instance(url, options) as unknown as PgClient;
-  const max = (sql as unknown as { options: Parsed }).options.max;
-  const unnamed = new Set<string>();
-  const naming = (where: Naming["where"]): Naming => ({ where, max, unnamed });
   const connection = (options.connection ?? {}) as Record<string, string>;
   return {
     sql,
-    naming: { pool: naming("pool"), alone: naming("alone"), transaction: naming("transaction") },
     session,
     open: (params) => instance(url, { ...options, max: 1, idle_timeout: null, max_lifetime: null, unref_sockets: true, connection: { ...connection, ...params } }) as unknown as PgClient,
     with: (params) => linkOf(url, { ...options, connection: { ...connection, ...params } }, session),
@@ -401,7 +397,7 @@ export function postgres(a?: string | Options, b?: Options): Sql<{}> {
   const parsed = inner.options as Parsed;
   const max = Math.max(1, parsed.max);
   // A live query runs under the settings a query of this instance would: its connection's, and the options it starts with. postgres.js pins nothing, so a role's or a database's default reaches both alike.
-  const session = () => sessionSettings(parsed.connection, {});
+  const session = () => sessionSettings(parsed.connection);
   // As many connections as the instance's, opened as they are needed: subscribing and unsubscribing hundreds of live queries waits on them.
   const own = linkOf(url, ownOptions(primary, max), session);
   const watching = watchUrl ? linkOf(watchUrl, ownOptions(elsewhere(options), max), session) : undefined;
@@ -955,7 +951,7 @@ function readRows(rows: (string | null)[][], fields: Field[], options: Parsed, o
 
 // ---- Standard Queries ------------------------------------------------------------------------
 
-/** A Standard Query and its input as a live statement, as the `Postgres` class makes one; anything else refused, saying what goes where. */
+/** A Standard Query and its input as a live statement; anything else refused, saying what goes where. */
 function standardStatement(value: unknown, input: unknown): Statement<unknown> {
   if (!standardQuery(value)) throw new TypeError("query and watch take a Standard Query, such as a Reylo import; a postgres.js query is awaited, or watched with .watch()");
   return fromStandard(value, input, undefined);
@@ -966,7 +962,7 @@ function standardStatement(value: unknown, input: unknown): Statement<unknown> {
  * where that `sql`'s queries go: its parameters as text the server reads as their types, and every
  * value back as the server's text, read raw so that no `transform` of the caller's reaches it, for its
  * `decode`, or for its columns' decoders and its `output` where it has them. A typed query's result
- * whose columns are not the ones it was typed for is refused, as the class refuses it. It is prepared
+ * whose columns are not the ones it was typed for is refused. It is prepared
  * as a named statement, unless the client parses a write afresh (`prepareWrites: false`).
  */
 function standardRun(sql: PgSql, inner: PgSql, value: unknown, input: unknown, options: { signal?: AbortSignal } | undefined): Promise<unknown> {
@@ -1230,7 +1226,7 @@ function textOf(q: Query): string | undefined {
 /** Why a statement as an identity is refused outside its transactions, where it would begin or end one. */
 const AS_TRANSACTION = "A transaction as an identity begins with sql.as(identity).begin(): a statement that begins or ends one would leave the transaction that sets the identity";
 
-/** Why a statement in a transaction as an identity is refused where it would end the transaction, which the class refuses too (index.ts). */
+/** Why a statement in a transaction as an identity is refused where it would end the transaction. */
 const ENDS_TRANSACTION = "A transaction ends with its function: it commits when the function resolves, and rolls back when it throws";
 
 /** Whether any of a text's statements begins or ends a transaction. */
@@ -1405,8 +1401,7 @@ async function viaTransaction(p: Parts, as: As, q: Query): Promise<void> {
 
 /**
  * Reads a query on a replica, once the replica has replayed the primary's position for it
- * (replicas.ts), and through `primary` where it has not, or cannot answer: the `Postgres` class's
- * onReplica, with a copy of the query in place of its statement. A cancel goes to the copy only once
+ * (replicas.ts), and through `primary` where it has not, or cannot answer. A cancel goes to the copy only once
  * the checks pipelined ahead of it have answered, since a cancel names the backend; one that came
  * before keeps the query off the primary too.
  */
@@ -1479,7 +1474,7 @@ async function onReplica(p: Parts, replicas: Replicas, q: Query, as: As | undefi
   await giveBack();
   if (q.settled) return;
   if ("value" in done) return q.resolve(done.value);
-  // Read as the class reads a replica's error, which postgres.js's would not be: a lost connection is the replica's.
+  // A lost connection is the replica's.
   const seen = translated(done.error);
   if (replicaGone(seen)) replicas.skip(replica);
   if (!replicaFault(seen)) return q.reject(done.error);

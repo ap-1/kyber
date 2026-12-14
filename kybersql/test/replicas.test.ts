@@ -7,7 +7,8 @@ import { appendFileSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
-import { Postgres, postgres, type StandardQueryV1 } from "../src/index.ts";
+import { postgres, type StandardQueryV1 } from "../src/index.ts";
+import { Postgres } from "./reference/index.ts";
 import { formatLsn, lastRecordEnd, parseLsn, readOnly, replicaFault } from "../src/replicas.ts";
 import { sleep } from "./helpers.ts";
 

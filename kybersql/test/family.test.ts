@@ -2,7 +2,8 @@
 import assert from "node:assert/strict";
 import { setTimeout as sleep } from "node:timers/promises";
 import { after, before, describe, test, type TestContext } from "node:test";
-import { LiveError, type LiveQuery, Postgres } from "../src/index.ts";
+import { LiveError, type LiveQuery } from "../src/index.ts";
+import { Postgres } from "./reference/index.ts";
 import { dropWithWorker, liveSkip } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;

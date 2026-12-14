@@ -29,7 +29,7 @@ import { readFile } from 'node:fs/promises';
 import http from 'node:http';
 import { gzipSync } from 'node:zlib';
 import path from 'node:path';
-import postgres from 'kybersql';
+import { postgres } from 'kybersql';
 import { COLOR_NAMES, EXTENT, LIFETIME_MS, WIDTHS, type DrawEventType, type EventData } from './src/world.ts';
 
 /** One event a page draws from, made from a change to `cursors` or `strokes`. */

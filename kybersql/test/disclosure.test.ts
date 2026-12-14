@@ -1,7 +1,7 @@
 // What one role can learn of another's live queries from outside them. A statement can hold a literal, so kyber.server() shows its text only as pg_stat_activity shows a session's query. Needs kyber preloaded.
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
-import { Postgres } from "../src/index.ts";
+import { Postgres } from "./reference/index.ts";
 import { dropWithWorker, liveSkip, sleep } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;

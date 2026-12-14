@@ -11,7 +11,7 @@
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { Postgres } from "../src/index.ts";
+import { Postgres } from "../test/reference/index.ts";
 import { KyberProxyClient } from "../src/proxy.ts";
 import { Reader } from "../test/helpers.ts";
 

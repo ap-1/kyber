@@ -17,7 +17,7 @@ import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { loadavg } from "node:os";
 import { createInterface } from "node:readline";
 import { parseArgs } from "node:util";
-import { Postgres } from "../src/index.ts";
+import { Postgres } from "../test/reference/index.ts";
 
 const { values: a } = parseArgs({
   options: {

@@ -1,7 +1,7 @@
 // A read set's terms, evaluated by the worker as it decodes: in its own session, under the server's settings and not the query's, on rows no scan gave them, with types as they are by then. A comparison that reads a setting is not replayed there, so a change the query's time zone lets in is not missed; and a term that can no longer be evaluated counts as a match, where it used to end the worker and with it every live query of the database. In a database of its own.
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
-import { Postgres } from "../src/index.ts";
+import { Postgres } from "./reference/index.ts";
 import { dropWithWorker, liveSkip, sleep } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;

@@ -8,7 +8,8 @@ import net from "node:net";
 import { once } from "node:events";
 import { setTimeout as sleep } from "node:timers/promises";
 import postgres from "postgres";
-import { Postgres, type LiveQuery, type PostgresRow } from "../src/index.ts";
+import { type LiveQuery } from "../src/index.ts";
+import { Postgres, type PostgresRow } from "../test/reference/index.ts";
 
 type Shape = { name: string; sql: string; params?: unknown[]; order?: boolean };
 type Scenario = { setup: string; subs: Shape[]; steps: [string, string | string[]][] };

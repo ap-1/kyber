@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import { type AddressInfo, connect, createServer, type Socket } from "node:net";
 import { after, before, describe, test } from "node:test";
-import { Postgres, type StandardQueryV1 } from "../src/index.ts";
+import { type StandardQueryV1 } from "../src/index.ts";
+import { Postgres } from "./reference/index.ts";
 import { faults } from "../src/live.ts";
 import { dropWithWorker, later, liveSkip, Reader, sleep } from "./helpers.ts";
 

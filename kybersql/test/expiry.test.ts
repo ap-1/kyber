@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { after, before, describe, test } from "node:test";
-import { Postgres, postgres } from "../src/index.ts";
+import { postgres } from "../src/index.ts";
+import { Postgres } from "./reference/index.ts";
 import { bindir, type OwnServer, ownServer, ownServerSkip, Reader, sleep } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;

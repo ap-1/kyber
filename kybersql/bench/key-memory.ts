@@ -11,7 +11,8 @@
 //   shared  `where owner = 1 and id > $1`, $1 below every id: every query the same rows, in the index by key
 //   rls     `where owner = 1` as identities under row-level security that all see the same rows: one plan, a query each
 import { setTimeout as sleep } from "node:timers/promises";
-import { Postgres, type LiveQuery } from "../src/index.ts";
+import { type LiveQuery } from "../src/index.ts";
+import { Postgres } from "../test/reference/index.ts";
 import { dropWithWorker } from "../test/helpers.ts";
 
 const url = process.env.KYBER_BENCH_PG;

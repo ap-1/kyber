@@ -8,7 +8,7 @@ One distinct live query costs one rerun per commit regardless of how many socket
 
 ```ts twoslash
 // @hover: live, event
-import postgres from "kybersql";
+import { postgres } from "kybersql";
 const sql = postgres(process.env.DATABASE_URL!);
 const room = "general";
 // ---cut---

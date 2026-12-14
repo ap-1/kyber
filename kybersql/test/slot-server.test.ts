@@ -7,7 +7,8 @@ import { execFileSync } from "node:child_process";
 import { appendFileSync, cpSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
-import { Postgres, type LiveQuery, type LiveWait } from "../src/index.ts";
+import { type LiveQuery, type LiveWait } from "../src/index.ts";
+import { Postgres } from "./reference/index.ts";
 import { faults } from "../src/live.ts";
 import { freePort, liveSkip, Reader } from "./helpers.ts";
 

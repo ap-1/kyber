@@ -1,8 +1,9 @@
 // A live query runs under the settings a session of its role and database would have: what pg_db_role_setting holds for them, under the subscriber's own, and nothing of the role the worker logged in as. Each result is held against a query in such a session. Needs kyber preloaded.
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
-import { Postgres } from "../src/index.ts";
-import { sessionSettings } from "../src/options.ts";
+import { Postgres } from "./reference/index.ts";
+import { sessionSettings as settings } from "../src/options.ts";
+import { DECODED } from "./reference/options.ts";
 import { dropWithWorker, liveSkip, sleep } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
@@ -296,6 +297,7 @@ describe("a live query's settings", { skip }, () => {
   });
 
   test("what startup parameters give a session", () => {
+    const sessionSettings = (params: Record<string, string>) => settings(params, DECODED);
     assert.deepEqual(sessionSettings({ application_name: "x", client_encoding: "LATIN1", role: "r", options: "-csearch_path=a --lock-timeout=1s -c a.b=c\\ d" }), { search_path: "a", lock_timeout: "1s", "a.b": "c d", DateStyle: "ISO", extra_float_digits: "1" });
     assert.deepEqual(sessionSettings({ "kyber.max_result_rows": "5" }), { DateStyle: "ISO", extra_float_digits: "1" });
     assert.deepEqual(sessionSettings({ DateStyle: "German", options: "-c DateStyle=SQL" }), { DateStyle: "German", extra_float_digits: "1" });

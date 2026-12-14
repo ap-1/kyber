@@ -3,7 +3,7 @@
 // statement with the same parameter (one shared subscription) or with 100 (100 subscriptions, one
 // plan), on 1 client or 10. KYBER_TEST_PG names a throwaway database with kyber created.
 import net from "node:net";
-import { Postgres } from "../src/index.ts";
+import { Postgres } from "../test/reference/index.ts";
 
 const url = process.env.KYBER_TEST_PG;
 if (!url) throw new Error("Set KYBER_TEST_PG to a throwaway database");

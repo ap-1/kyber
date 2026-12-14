@@ -7,7 +7,7 @@ import { execFileSync } from "node:child_process";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
-import { Postgres } from "../../../kybersql/src/index.ts";
+import { Postgres } from "../../../kybersql/test/reference/index.ts";
 
 const { values: args } = parseArgs({ options: { url: { type: "string" }, bin: { type: "string" }, only: { type: "string" }, out: { type: "string" }, wait: { type: "string", default: "20000" } } });
 const sql = new Postgres(args.url!, { max: 4 });

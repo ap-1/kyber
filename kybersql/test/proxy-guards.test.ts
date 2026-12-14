@@ -14,7 +14,7 @@ import net from "node:net";
 import path from "node:path";
 import { promisify } from "node:util";
 import { after, before, describe, test } from "node:test";
-import { Postgres } from "../src/index.ts";
+import { Postgres } from "./reference/index.ts";
 import { KyberProxyClient } from "../src/proxy.ts";
 import { dropWithWorker, liveSkip } from "./helpers.ts";
 

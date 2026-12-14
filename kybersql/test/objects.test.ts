@@ -4,8 +4,9 @@
 // own, whose worker the test restarts.
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
-import postgres, { type LiveQuery, Postgres, type StandardQueryV1 } from "../src/index.ts";
+import postgres, { type LiveQuery, type StandardQueryV1 } from "../src/index.ts";
 import { dropWithWorker, liveSkip, sleep } from "./helpers.ts";
+import { Postgres } from "./reference/index.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skip = await liveSkip(url);

@@ -1,7 +1,8 @@
 // The output plugin's index by value inside the server: a write that reaches no query checks only a bucket's read sets, and a value equal under its column's operator with other bytes is never taken for a non-match. Counts the plugin's checks, in a database of its own; KYBER_ORACLE sets the fuzz's rounds. Needs kyber preloaded.
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
-import { Postgres, type LiveQuery } from "../src/index.ts";
+import { type LiveQuery } from "../src/index.ts";
+import { Postgres } from "./reference/index.ts";
 import { dropWithWorker, liveSkip, sleep } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;

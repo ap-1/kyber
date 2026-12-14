@@ -21,7 +21,8 @@
 import { execFileSync } from "node:child_process";
 import { appendFileSync, readFileSync, rmSync } from "node:fs";
 import { parseArgs } from "node:util";
-import { Postgres, type LiveQuery } from "../src/index.ts";
+import { type LiveQuery } from "../src/index.ts";
+import { Postgres } from "../test/reference/index.ts";
 
 const { values: args } = parseArgs({
   options: {

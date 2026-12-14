@@ -5,7 +5,7 @@
 // FUZZ_PG names a server with kyber preloaded; it makes and drops a database of its own. A seed picks one layout. FUZZ_SHAPE makes the table one partitioned by hash of its key's first column, or has the statements read it through a view, or through a SQL function Postgres inlines, or makes each statement a SQL function whose body it is, watched as a call alone (`select * from c1()`), as a function server sends one, or has each statement call PL/pgSQL functions of the database's own, one reading another table and one that runs SET and says whether it found another identity's, each statement watched under two identities that share its plan. It exits nonzero on a difference.
 // FUZZ_FANOUT=k (not with call) gives each statement a parameter in its WHERE, and now and then one in a column, and watches it under k sets of them: queries of one statement apart only in their parameters, which a commit reaches together and the worker probes as a family.
 // KYBER_TEST_LIVE names a physical standby for the subscriptions and worker counts.
-import { Postgres } from "../src/index.ts";
+import { Postgres } from "../test/reference/index.ts";
 import { standbyFor } from "../test/standby.ts";
 
 const base = process.env.FUZZ_PG;

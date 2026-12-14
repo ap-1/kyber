@@ -234,7 +234,7 @@ function Hero() {
 
             {heroTab === 'sql' ? (
               <pre className="kh-code">
-                <Kw>import</Kw> postgres <Kw>from</Kw> <Str>&quot;kybersql&quot;</Str>;{'\n'}
+                <Kw>import</Kw> {'{ postgres }'} <Kw>from</Kw> <Str>&quot;kybersql&quot;</Str>;{'\n'}
                 <Kw>const</Kw> sql = <Fn>postgres</Fn>(process.env.DATABASE_URL!);{'\n'}
                 {'\n'}
                 <Kw>await using</Kw> live = <Kw>await</Kw> sql.<Fn>watch</Fn>&lt;<Ty>Todo</Ty>[]&gt;<Str>`</Str>{'\n'}
@@ -261,7 +261,7 @@ function Hero() {
               </pre>
             ) : (
               <pre className="kh-code">
-                <Kw>import</Kw> postgres <Kw>from</Kw> <Str>&quot;kybersql&quot;</Str>;{'\n'}
+                <Kw>import</Kw> {'{ postgres }'} <Kw>from</Kw> <Str>&quot;kybersql&quot;</Str>;{'\n'}
                 <Kw>import</Kw> listTodos <Kw>from</Kw> <Str>&quot;./list_todos.sql&quot;</Str>;{'\n'}
                 <Kw>const</Kw> sql = <Fn>postgres</Fn>(process.env.DATABASE_URL!);{'\n'}
                 {'\n'}
@@ -556,7 +556,7 @@ function DriverVisual() {
       )}
       {tab === 'reylo' && (
         <pre className="kh-code kh-pad">
-          <Kw>import</Kw> postgres <Kw>from</Kw> <Str>&quot;kybersql&quot;</Str>;{'\n'}
+          <Kw>import</Kw> {'{ postgres }'} <Kw>from</Kw> <Str>&quot;kybersql&quot;</Str>;{'\n'}
           <Kw>import</Kw> listTodos <Kw>from</Kw> <Str>&quot;./queries/list_todos.sql&quot;</Str>;{'\n'}
           {'\n'}
           <Cm>{'// row type and primary key inferred directly from Postgres'}</Cm>{'\n'}

@@ -2,20 +2,20 @@
 //
 //   KYBER_TEST_PG=<url> node --import ./test/compat-adapter.ts --test --test-force-exit --test-concurrency=1 'test/**/*.test.ts'
 //
-// A test file's import of src/index.ts gets this module instead, whose `Postgres` is the class with
+// A test file's import of reference/index.ts gets this module instead, whose `Postgres` is the class with
 // `watch()`, its identities' included, made by `postgres(url, { types: exact })` beside it. Every
 // other statement, the ones a test checks a live query's rows against among them, runs on the class.
 // Its import of node:test gets compat-departures.ts, which runs as a todo each test that expects the
 // class's own reading of a value, where the compatible `sql` reads it otherwise on purpose.
 import { registerHooks } from "node:module";
-import { exact, type Identity, type LiveQuery, Postgres as Base, type PostgresOptions as Options, postgres, type Queryable } from "../src/index.ts";
-import { DECODED } from "../src/options.ts";
+import { exact, type Identity, type LiveQuery, postgres } from "../src/index.ts";
+import { Postgres as Base, type PostgresOptions as Options, type Queryable } from "./reference/index.ts";
+import { DECODED } from "./reference/options.ts";
 
-export * from "../src/index.ts";
-export { default } from "../src/index.ts";
+export * from "./reference/index.ts";
 
 const SELF = import.meta.url;
-const INDEX = new URL("../src/index.ts", SELF).href;
+const INDEX = new URL("./reference/index.ts", SELF).href;
 const TESTS = new URL("./", SELF).href;
 const DEPARTURES = new URL("./compat-departures.ts", SELF).href;
 

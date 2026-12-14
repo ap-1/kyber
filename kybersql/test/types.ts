@@ -1,6 +1,7 @@
 // What the type check shows of the client's calls: nothing here runs. The typecheck holds each line,
 // and each expected error to the line below it.
-import type { LiveQuery, Postgres, PostgresRow as Row, Queryable, Sql, StandardQueryV1, StandardWatchV1, Transaction, WatchNeedsATotalOrder, WatchOptions } from "../src/index.ts";
+import type { LiveQuery, Sql, StandardQueryV1, StandardWatchV1, WatchNeedsATotalOrder, WatchOptions } from "../src/index.ts";
+import type { Postgres, PostgresRow as Row, Queryable, Transaction } from "./reference/index.ts";
 
 declare const sql: Postgres;
 /** The client, `postgres()`. */

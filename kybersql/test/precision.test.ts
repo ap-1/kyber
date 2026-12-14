@@ -2,7 +2,8 @@
 // live query scanned, and touches no row it returned, does not run the query again.
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
-import { Postgres, LiveError } from "../src/index.ts";
+import { LiveError } from "../src/index.ts";
+import { Postgres } from "./reference/index.ts";
 import { dropWithWorker, liveSkip, Reader } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;

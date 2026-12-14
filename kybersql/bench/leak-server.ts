@@ -8,7 +8,7 @@ import { execFileSync } from "node:child_process";
 import { platform } from "node:os";
 import { setTimeout as sleep } from "node:timers/promises";
 import { parseArgs } from "node:util";
-import { Postgres } from "../src/index.ts";
+import { Postgres } from "../test/reference/index.ts";
 
 const { values: args } = parseArgs({
   options: {

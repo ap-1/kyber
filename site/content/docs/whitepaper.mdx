@@ -10,7 +10,7 @@ Keeping a Postgres query current usually means either polling and hand-rolled `L
 Any Postgres driver can speak the SQL protocol directly, or use `kybersql` (a drop-in for postgres.js):
 
 ```ts
-import postgres from "kybersql";
+import { postgres } from "kybersql";
 
 const sql = postgres(process.env.DATABASE_URL!);
 

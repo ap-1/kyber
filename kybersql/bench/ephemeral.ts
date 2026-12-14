@@ -17,7 +17,8 @@
 // fall more than a tenth behind, or whose deliveries fall a second behind, is where the configuration falls over.
 import { appendFileSync } from "node:fs";
 import { parseArgs } from "node:util";
-import { Postgres, type LiveQuery } from "../src/index.ts";
+import { type LiveQuery } from "../src/index.ts";
+import { Postgres } from "../test/reference/index.ts";
 
 const { values: args } = parseArgs({
   options: {

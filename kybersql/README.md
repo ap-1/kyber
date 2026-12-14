@@ -5,7 +5,7 @@ A Postgres client whose queries can also be read live.
 It is part of [Kyber](../README.md), a preview for self-hosted Postgres 14 to 19, and runs in a server process, on Node 18.18 or later in the 18 line and 20.4 or later. A file that uses `await using`, as these examples do, needs Node 24 to run as written; for older Node, compile it with TypeScript to ES2022 or lower. Live queries need the [kyber](../extension/README.md) extension in the database; every other query runs on any Postgres.
 
 ```ts
-import postgres from "kybersql";
+import { postgres } from "kybersql";
 
 const sql = postgres(process.env.DATABASE_URL);                      // postgres.js's options, as it reads them
 
@@ -17,7 +17,7 @@ await using live = await sql`select id, title from todos where owner = ${owner} 
 });
 ```
 
-The client is [postgres.js](https://github.com/porsager/postgres) 4.1's `postgres()`, with live queries. A codebase on postgres.js changes its import and nothing else.
+The client is [postgres.js](https://github.com/porsager/postgres) 4.1's `postgres()`, with live queries. The default export is the same function, so existing postgres.js imports only need a new package name.
 
 ## What kybersql adds
 
@@ -61,7 +61,7 @@ For existing connection strings, `requiressl=1` requires encryption but does not
 The `exact` types read six built-in types, and their arrays, exactly, in awaited and live rows alike. A type the database creates, such as `hstore` or a domain, is read as postgres.js reads it.
 
 ```ts
-import postgres, { exact } from "kybersql";
+import { postgres, exact } from "kybersql";
 
 const sql = postgres(url, { types: exact });                         // or { ...exact, ...yourTypes }
 // int8         a BigInt, not a string
@@ -424,26 +424,6 @@ const sql = postgres(primaryUrl, { watchUrl: standbyUrl });
 Every other statement stays on the primary. A live query's `sync()` takes its position from the primary, then waits for the standby to get there, and so does an `awaitTxId()` the standby has not already answered, so a standby that falls behind makes them wait, and time out, while the result stays one Postgres returned. A restart, a promotion or a lost slot on the standby makes each live query subscribe again, delivered as a resync, not an error ([../docs/design.md](../docs/design.md#on-a-standby)).
 
 A server in front of Postgres can route live queries to a standby itself, so the app keeps one URL. When no `watchUrl` is given and the startup reply of this client's connection carries the parameter `kyber.live = routed`, the client runs live queries as if given `{ watchUrl: <the same URL> }`, on connections whose startup packet adds the setting `kyber.live = on`, for that server to route. The setting goes only to a server that announced it, since a pooler such as PgBouncer refuses startup settings it does not know.
-
-## The `Postgres` class
-
-The class kybersql had before `postgres()` is deprecated. Each of its choices is an option of `postgres()`:
-
-| The class | `postgres()` |
-| --- | --- |
-| `new Postgres(url, { max: 10 })` | `postgres(url, { max: 10 })` |
-| `connectTimeoutMs: 5000` | `connect_timeout: 5` |
-| `applicationName: "app"` | `connection: { application_name: "app" }` |
-| `tls: { ca }` | `ssl: { ca }` |
-| TLS where the server offers it, by default | `ssl: "prefer"` |
-| `db.query(listTodos, { owner })` | `sql.query(listTodos, { owner })` |
-| `db.query("select … where owner = $1", [owner])` | `` sql`select … where owner = ${owner}` ``, or `sql.unsafe("select … where owner = $1", [owner])` |
-| `db.watch(listTodos, { owner }, options)` | `sql.watch(listTodos, { owner }, options)` |
-| `db.transaction(fn, { isolationLevel: "Serializable" })` | `sql.begin("isolation level serializable", fn)` |
-| `db.as(identity)` | `sql.as(identity)` |
-| Its values | `types: exact`, for six built-in types and their arrays |
-| A write with parameters parsed afresh | `prepareWrites: false` |
-| A statement with a signal on a connection of its own | `isolateCancels: true` |
 
 ## Tests
 

@@ -2,7 +2,8 @@
 import assert from "node:assert/strict";
 import { getEventListeners } from "node:events";
 import { after, before, describe, test } from "node:test";
-import { LiveError, Postgres, type StandardQueryV1 } from "../src/index.ts";
+import { LiveError, type StandardQueryV1 } from "../src/index.ts";
+import { Postgres } from "./reference/index.ts";
 import { apply, dropWithWorker, liveSkip, Reader, replacer, sleep } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;

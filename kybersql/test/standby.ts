@@ -1,5 +1,5 @@
 import { setTimeout as sleep } from "node:timers/promises";
-import { Postgres } from "../src/index.ts";
+import { Postgres } from "./reference/index.ts";
 
 /** A database made on the primary exists on a physical standby only after replay. */
 export function standbyFor(primaryUrl: string) {

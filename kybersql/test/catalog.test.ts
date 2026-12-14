@@ -1,7 +1,8 @@
 // Catalog changes under a live query inside the server, with no row written: each must leave the result equal to a fresh run of its statement once sync() says it caught up, and DDL nothing depends on must rerun nothing. Needs kyber preloaded.
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
-import { LiveError, Postgres } from "../src/index.ts";
+import { LiveError } from "../src/index.ts";
+import { Postgres } from "./reference/index.ts";
 import { dropWithWorker, liveSkip, Reader, sleep } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;

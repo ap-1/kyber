@@ -6,7 +6,7 @@
 // FUZZ_FANOUT=k makes each statement's owner its parameter, $1 modulo 6, and watches it under k parameters, two thirds of them one owner's: queries of one statement apart only in their parameters, which a commit reaches together and the worker probes as a family where it can.
 // KYBER_TEST_LIVE names a physical standby for the subscriptions and worker counts.
 import { standbyFor } from "../test/standby.ts";
-import { Postgres } from "../src/index.ts";
+import { Postgres } from "../test/reference/index.ts";
 
 const base = process.env.FUZZ_PG;
 if (!base) throw new Error("FUZZ_PG names no server");

@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { setImmediate } from "node:timers/promises";
 import { after, before, beforeEach, describe, test } from "node:test";
-import postgres, { Postgres, type StandardQueryV1 } from "../src/index.ts";
+import postgres, { type StandardQueryV1 } from "../src/index.ts";
 import { faults } from "../src/live.ts";
 import { liveSkip } from "./helpers.ts";
+import { Postgres } from "./reference/index.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skip = await liveSkip(url);

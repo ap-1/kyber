@@ -1,7 +1,7 @@
 // Loss windows (extension/src/tick.c): tables whose commits do not wait for their flush, the flusher that bounds them, and what a crash takes back. A server of its own: it slows the WAL writer, and crashes.
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
-import { Postgres } from "../src/index.ts";
+import { Postgres } from "./reference/index.ts";
 import { type OwnServer, ownServer, ownServerSkip, sleep } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;

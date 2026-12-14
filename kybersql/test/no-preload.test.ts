@@ -6,7 +6,7 @@ import { execFileSync } from "node:child_process";
 import { appendFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { after, afterEach, before, describe, test } from "node:test";
-import { Postgres } from "../src/index.ts";
+import { Postgres } from "./reference/index.ts";
 import { freePort, liveSkip, raceWorkerStart, Reader, sleep } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;

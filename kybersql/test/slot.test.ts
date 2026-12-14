@@ -1,7 +1,7 @@
 // The worker's logical slot on a server with default settings: what it costs, and what ends it.
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
-import { Postgres } from "../src/index.ts";
+import { Postgres } from "./reference/index.ts";
 import { dropWithWorker, liveSkip, raceWorkerStart, Reader } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;

@@ -8,7 +8,7 @@ Calling `sql.watch` on any `SELECT` resolves once the initial result is loaded a
 
 ```ts twoslash
 // @hover: live, event
-import postgres from "kybersql";
+import { postgres } from "kybersql";
 const sql = postgres(process.env.DATABASE_URL!);
 const owner = "ada";
 // ---cut---
@@ -52,7 +52,7 @@ Nothing is delivered before `watch` resolves, so a `for await` loop started righ
 
 ```ts twoslash
 // @hover: live, batch
-import postgres from "kybersql";
+import { postgres } from "kybersql";
 const sql = postgres(process.env.DATABASE_URL!);
 const owner = "ada";
 const signal = new AbortController().signal;
@@ -100,7 +100,7 @@ After committing a write, wait for a live query to catch up to that transaction 
 
 ```ts twoslash
 // @hover: txid, awaitTxId, sync
-import postgres from "kybersql";
+import { postgres } from "kybersql";
 const sql = postgres(process.env.DATABASE_URL!);
 const live = await sql.watch<{ id: number; title: string }[]>`select id, title from todos order by id`;
 // ---cut---

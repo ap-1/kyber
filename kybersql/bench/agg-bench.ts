@@ -29,7 +29,8 @@
 // Options: --engines run,live  --workloads a,b  --rounds N  --seeds N (fuzz)  --rows N  --rooms N
 //          --batch-rounds N  --batch N (bench)  --identity default|full  --out <file>
 import fs from "node:fs";
-import postgres, { Postgres } from "../src/index.ts";
+import postgres from "../src/index.ts";
+import { Postgres } from "../test/reference/index.ts";
 import type { LiveQuery, StandardQueryV1 } from "../src/index.ts";
 
 type Cell = string | null;

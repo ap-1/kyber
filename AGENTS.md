@@ -6,7 +6,7 @@ Kyber makes any Postgres query live: its result now, then again after every comm
 
 | Path | What it is |
 | --- | --- |
-| `kybersql/` | The driver, TypeScript, whose client is postgres.js's `postgres()` with live queries, its default export (`src/compat.ts`): the connection, through postgres.js 4.1 (`src/client.ts`), the exports and the deprecated class `Postgres` (`src/index.ts`), values (`src/values.ts`), Standard Query (`src/standard.ts`, `src/statement.ts`), and live queries (`src/live.ts`, `src/diff.ts`, `src/digest.ts`) |
+| `kybersql/` | The driver, TypeScript, whose client is postgres.js's `postgres()` with live queries, also exported as default (`src/compat.ts`): the connection, through postgres.js 4.1 (`src/client.ts`), the exports (`src/index.ts`), the test-only reference client (`test/reference/`), values (`src/values.ts`), Standard Query (`src/standard.ts`, `src/statement.ts`), and live queries (`src/live.ts`, `src/diff.ts`, `src/digest.ts`) |
 | `python/` | kybersql for Python: live queries on psycopg 3 through the client protocol, async (`AsyncLive`) and sync (`Live`), taking SQL, a Django QuerySet or a SQLAlchemy statement. `_reader.py` reads `kyber.next` with no I/O, so the conformance vectors replay it |
 | `extension/` | The extension, C with PGXS: the observer that records what each live query read, the logical decoding output plugin that matches each committed change against those read sets, and the worker that runs it and reruns live queries inside the server |
 | `examples/` | Projects that use Kyber, Reylo's `.sql` imports among them |

@@ -7,7 +7,7 @@
 // SOAK_WINDOWS=1 also watches the first three rows of each of four adjacent owners, under REPLICA IDENTITY FULL; SOAK_FULL=1 sets that identity alone.
 // KYBER_TEST_LIVE names a physical standby for the subscriptions and worker counts.
 import { standbyFor } from "../test/standby.ts";
-import { Postgres } from "../src/index.ts";
+import { Postgres } from "../test/reference/index.ts";
 
 const url = process.env.SOAK_PG;
 if (!url) throw new Error("SOAK_PG names no database");

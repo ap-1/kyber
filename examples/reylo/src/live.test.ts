@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { after, test } from "node:test";
-import postgres, { exact, type LiveBatch } from "kybersql";
+import { postgres, exact, type LiveBatch } from "kybersql";
 import addTodo from "../queries/add_todo.sql";
 import countOpen from "../queries/count_open.sql";
 import finishTodo from "../queries/finish_todo.sql";

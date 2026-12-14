@@ -6,7 +6,7 @@
 // rebuild it, and a row whose key stays must be changed, never removed and added in one batch.
 import assert from "node:assert/strict";
 import { after, afterEach, before, describe, test } from "node:test";
-import { Postgres } from "../src/index.ts";
+import { Postgres } from "./reference/index.ts";
 import { faults, type LiveQuery } from "../src/live.ts";
 import { apply, liveSkip, randomFrom, Reader } from "./helpers.ts";
 

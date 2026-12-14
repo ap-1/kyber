@@ -1,7 +1,8 @@
 // What one live query can do to the others inside the server: a rerun's limits, and what it leaves behind in the worker, the one session every subscriber shares.
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
-import { LiveError, Postgres } from "../src/index.ts";
+import { LiveError } from "../src/index.ts";
+import { Postgres } from "./reference/index.ts";
 import { dropWithWorker, later, liveSkip, sleep } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;

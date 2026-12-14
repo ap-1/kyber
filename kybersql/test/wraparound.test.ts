@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { setTimeout as sleep } from "node:timers/promises";
 import { after, before, describe, test } from "node:test";
-import { Postgres } from "../src/index.ts";
+import { Postgres } from "./reference/index.ts";
 import { ownServer, ownServerSkip, type OwnServer } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;

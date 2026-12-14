@@ -82,7 +82,7 @@ Watch the top two players by total score. A `key` lets Kyber recognize a player 
 
 ```ts
 // leaderboard.ts
-import postgres from "kybersql";
+import { postgres } from "kybersql";
 
 const sql = postgres(process.env.DATABASE_URL);
 type Score = { player: string; total: number };

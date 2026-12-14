@@ -6,7 +6,7 @@
 // with kyber created; SHAPES picks some (cheap,separate,shared,medium,a1,a4,sustained).
 import diagnostics from "node:diagnostics_channel";
 import { setTimeout as sleep } from "node:timers/promises";
-import { Postgres } from "../src/index.ts";
+import { Postgres } from "../test/reference/index.ts";
 
 const url = process.env.KYBER_TEST_PG;
 if (!url) throw new Error("Set KYBER_TEST_PG to a throwaway database");

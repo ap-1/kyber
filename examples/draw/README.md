@@ -20,7 +20,7 @@ nub run dev
 The server makes three tables on start: `strokes`, one row per finished stroke; `cursors`, one unlogged row per visitor, with the stroke they're drawing; and `events`, a log of what visitors did, the newest 5,000 kept. `tail-prod.ts` prints each event as Postgres commits it, and skips the old ones leaving:
 
 ```ts title="tail-prod.ts"
-import postgres from "kybersql"; // augmented postgres.js
+import { postgres } from "kybersql"; // augmented postgres.js
 
 interface Event {
   type: string;

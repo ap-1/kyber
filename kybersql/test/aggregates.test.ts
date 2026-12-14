@@ -6,7 +6,7 @@
 // set, the oracles alone run, watched on that standby of the server.
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
-import { Postgres } from "../src/index.ts";
+import { Postgres } from "./reference/index.ts";
 import { dropWithWorker, liveSkip, randomFrom, sleep } from "./helpers.ts";
 import { standbyFor } from "./standby.ts";
 

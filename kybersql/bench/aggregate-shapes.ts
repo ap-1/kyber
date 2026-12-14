@@ -9,7 +9,7 @@
 import assert from "node:assert/strict";
 import { writeFileSync } from "node:fs";
 import { parseArgs } from "node:util";
-import { Postgres } from "../src/index.ts";
+import { Postgres } from "../test/reference/index.ts";
 
 const { values: args } = parseArgs({ options: { url: { type: "string" }, identity: { type: "string", default: "default" }, tenants: { type: "string", default: "100" }, rows: { type: "string", default: "20000" }, out: { type: "string" } } });
 if (!args.url) throw new Error("--url names no server");

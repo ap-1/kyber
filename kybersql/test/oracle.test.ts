@@ -6,7 +6,7 @@
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { standbyFor } from "./standby.ts";
-import { Postgres } from "../src/index.ts";
+import { Postgres } from "./reference/index.ts";
 import { apply, dropWithWorker, liveSkip, randomFrom, Reader, replacer, sleep } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;

@@ -34,8 +34,8 @@ import { execFile } from "node:child_process";
 import { closeSync, openSync, readdirSync, readFileSync, readSync, statSync, writeFileSync } from "node:fs";
 import { platform } from "node:os";
 import { parseArgs } from "node:util";
-// KYBERSQL names the client's entry point, this checkout's by default.
-const { Postgres } = (await import(process.env.KYBERSQL ?? "../../../kybersql/src/index.ts")) as typeof import("../../../kybersql/src/index.ts");
+// KYBERSQL names the reference client's entry point, this checkout's by default.
+const { Postgres } = (await import(process.env.KYBERSQL ?? "../../../kybersql/test/reference/index.ts")) as typeof import("../../../kybersql/test/reference/index.ts");
 type Client = InstanceType<typeof Postgres>;
 type Live = Awaited<ReturnType<Client["watch"]>>;
 

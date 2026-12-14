@@ -4,7 +4,8 @@
 // feed: cursor pages of 50 spread over 300,000 rows, its miss a write past every page, as an append is.
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
-import { Postgres, type LiveQuery } from "../src/index.ts";
+import { type LiveQuery } from "../src/index.ts";
+import { Postgres } from "../test/reference/index.ts";
 
 const url = process.env.KYBER_BENCH_PG;
 if (!url) throw Error("Set KYBER_BENCH_PG to a throwaway database");

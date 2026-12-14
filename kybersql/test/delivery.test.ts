@@ -2,7 +2,7 @@
 // The defaults hold: kyber.delivery_memory is 64 MB, so a channel holds 16 MB.
 import assert from "node:assert/strict";
 import { after, afterEach, before, describe, test } from "node:test";
-import { Postgres } from "../src/index.ts";
+import { Postgres } from "./reference/index.ts";
 import { faults } from "../src/live.ts";
 import { dropWithWorker, liveSkip, Reader } from "./helpers.ts";
 

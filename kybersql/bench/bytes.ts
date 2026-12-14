@@ -3,7 +3,7 @@
 // a database with kyber created and preloaded.
 import net from "node:net";
 import postgres from "postgres";
-import { Postgres } from "../src/index.ts";
+import { Postgres } from "../test/reference/index.ts";
 
 const url = process.env.KYBER_BENCH_PG ?? "postgres://postgres@127.0.0.1:56410/postgres";
 const sql = new Postgres(url, { max: 2 });

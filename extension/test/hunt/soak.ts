@@ -3,8 +3,8 @@
 // every 250 ms, the worker's memory and the bytes undelivered every 10 s; then every live result is
 // checked against a fresh run of its query.
 import { execFileSync } from "node:child_process";
-// KYBERSQL names the client's entry point, the shared checkout's by default.
-const { Postgres } = (await import(process.env.KYBERSQL ?? "../../../kybersql/src/index.ts")) as typeof import("../../../kybersql/src/index.ts");
+// KYBERSQL names the reference client's entry point, the shared checkout's by default.
+const { Postgres } = (await import(process.env.KYBERSQL ?? "../../../kybersql/test/reference/index.ts")) as typeof import("../../../kybersql/test/reference/index.ts");
 
 const url = process.env.SOAK_PG ?? "postgres://postgres@127.0.0.1:56410/postgres";
 const seconds = Number(process.env.SOAK_SECONDS ?? 120);

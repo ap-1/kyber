@@ -3,7 +3,7 @@
 // it (awaitTxId). KYBER_BENCH_PG names a database with kyber created and preloaded;
 // KYBER_BENCH_N the number of live queries (1000), KYBER_BENCH_WRITES the updates (200).
 import { execFileSync } from "node:child_process";
-import { Postgres } from "../src/index.ts";
+import { Postgres } from "../test/reference/index.ts";
 
 const url = process.env.KYBER_BENCH_PG ?? "postgres://postgres@127.0.0.1:56410/postgres";
 const n = Number(process.env.KYBER_BENCH_N ?? 1000);

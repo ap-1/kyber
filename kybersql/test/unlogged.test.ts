@@ -1,7 +1,8 @@
 // Tracked unlogged tables (kyber.track): after each write to one, alone or in a transaction that writes a logged table too, a live query's result is a fresh run's once sync() says it caught up, and with kyber preloaded a write to a row no query read reruns none of them. A database of its own. Without the preload, test/no-preload.test.ts.
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
-import { LiveError, Postgres, type Transaction } from "../src/index.ts";
+import { LiveError } from "../src/index.ts";
+import { Postgres, type Transaction } from "./reference/index.ts";
 import { dropWithWorker, liveSkip, ownServer, ownServerSkip, Reader, sleep } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;

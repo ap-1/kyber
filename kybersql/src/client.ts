@@ -1,29 +1,15 @@
 // The connection to Postgres: kybersql sends every statement through postgres.js 4.1, which owns the
 // sockets, TLS, authentication, the pool, pipelining and the protocol. What kybersql keeps is how a
-// statement goes in and how its rows come out:
+// live query goes in and how its rows come out.
 //
-// - Every parameter is text the server reads as whatever the statement makes it, as libpq binds
-//   one: each is declared `unknown` (oid 705), which the server resolves as it would an undeclared
-//   parameter, and which postgres.js sends as the text it is given. Left undeclared, postgres.js
-//   would describe the statement first and write each value for the type the server named.
-// - A caller's statement is named and cached on each connection, as postgres.js does it, unless the
-//   client says `prepare: false` (`execute`).
-// - Every value is decoded once, as postgres.js reads it, by the parsers each statement gives
-//   (`.parsers()`): SQL written by hand, kybersql's value for each column's type (values.ts), so its
-//   rows come out of postgres.js's row reader, which it compiles per shape, already in kybersql's
-//   representation (`executeRows`); a Standard Query that gives its columns' decoders and an
-//   `output`, each column by its own decoder, and its rows go to `output`; and whatever needs the
-//   server's text (any other Standard Query, a live query, the catalog) the text (`execute`). The
-//   parsers are stable functions, one per way of reading and one per typed query, since postgres.js
-//   compiles a reader per set of them and keeps 16 for a statement.
+// Every parameter is text the server reads as whatever the statement makes it. Each is declared
+// `unknown` (oid 705), which the server resolves as it would an undeclared parameter, and which
+// postgres.js sends as the text it is given. Left undeclared, postgres.js would describe the
+// statement first and write each value for the type the server named.
 //
 // A `Link` is a postgres.js client and what kybersql needs of it: the pool, a way to open a
 // connection of its own (the live queries' listener) and an end.
-import tls from "node:tls";
-import postgres from "postgres";
-import { fieldsByCode, translate } from "./errors.ts";
-import { type ConnectionOptions, DECODED, sessionSettings } from "./options.ts";
-import { decoderFor } from "./values.ts";
+import { translate } from "./errors.ts";
 
 /** A column of a result. */
 export interface Field {
@@ -36,16 +22,16 @@ export interface Field {
   type: number;
 }
 
-/** What a statement returned: its columns, its rows as text, its command tag and how many rows it touched. */
-export interface Result {
+/** What a statement returned: its columns, its rows, its command tag and how many rows it touched. */
+export interface Result<Row = (string | null)[]> {
   fields: Field[];
-  rows: (string | null)[][];
+  rows: Row[];
   command: string;
   count: number | null;
 }
 
 /** The query postgres.js returns: a promise of its rows, read as objects or as arrays of values, by the parsers it is given. */
-interface PgQuery extends Promise<PgRows> {
+export interface PgQuery extends Promise<PgRows> {
   values(): PgQuery;
   parsers(parsers: Parsers): PgQuery;
   cancel(): Promise<void>;
@@ -57,7 +43,7 @@ interface PgColumn {
   parser: ((text: string) => unknown) | null;
 }
 /** The parser of each of a statement's columns: null keeps the server's text. */
-type Parsers = (column: PgColumn) => ((text: string) => unknown) | null;
+export type Parsers = (column: PgColumn) => ((text: string) => unknown) | null;
 type PgRows = unknown[][] & { columns?: { name: string; table: number; number: number; type: number }[]; command: string; count: number | null };
 
 /** What kybersql calls on a postgres.js client, a reserved connection or a transaction. */
@@ -79,62 +65,21 @@ export interface PgClient extends PgHandle {
 }
 
 /** The type postgres.js declares each parameter as, so that the server resolves it, and sends as it is. */
-const UNKNOWN = 705;
-const asIs = (x: string) => x;
+export const UNKNOWN = 705;
 
-/**
- * Runs one statement on a postgres.js handle: every parameter text (or null) the server reads as
- * the parameter's type, every value back as text. Given `naming`, it is a caller's statement, named
- * and cached on each connection by its text unless the client says `prepare: false`; without it
- * (the catalog's, and every live query's call) it is unnamed, as libpq's PQexecParams sends one:
- * Parse, Bind, Describe, Execute and Sync in one round trip, never cached on the connection.
- *
- * `shared` says `h` is the pool, shared by every caller: a statement that begins a transaction
- * there is refused before it is sent, whatever the pool's size, since the statements behind it on
- * that connection would run inside it.
- */
-export function execute(h: PgHandle, statement: string, params: readonly (string | null)[], shared = false, cancel?: Cancel, naming?: Naming, as?: As): Promise<Result> {
+/** Runs an internal statement unnamed. The server resolves each parameter's type and returns every column as text. */
+export function execute(h: PgHandle, statement: string, params: readonly (string | null)[], shared = false): Promise<Result> {
   const refusal = refuse(statement, shared);
   if (refusal) return Promise.reject(refusal);
   const args = new Array<unknown>(params.length);
   for (let i = 0; i < params.length; i++) args[i] = h.typed(params[i], UNKNOWN);
   let q: PgQuery;
   try {
-    q = h.unsafe(statement, args, naming ? NAMED : UNNAMED).values().parsers(asText);
-    if (as) behind(h, as, q);
+    q = h.unsafe(statement, args, UNNAMED).values().parsers(asText);
   } catch (e) {
     return Promise.reject(translate(e));
   }
-  // postgres.js's query is a Promise subclass, which `await` would resolve through one more job: then() is one hop.
-  const failed = cancel ? cancelled(q, cancel) : rethrow;
-  return q.then(textResult, naming ? (e) => (runsAgain(e, statement, naming) ? (cancel?.signal.aborted ? Promise.reject(cancel.signal.reason) : execute(h, statement, params, shared, cancel, undefined, as)) : failed(e)) : failed);
-}
-
-/**
- * Runs one statement as `execute` does, its rows as postgres.js builds them: objects whose values
- * kybersql's parsers decoded. A column named `__proto__` is an own property there (postgres.js
- * defines it), and of two columns with one name the last wins. A column of a type the database
- * created is its text, for the caller to decode. Given `typed`, each column of a name it knows is
- * read by that column's decoder instead, and any other is its text.
- */
-export function executeRows<T>(h: PgHandle, statement: string, params: readonly (string | null)[], shared: boolean, done: (r: Rows) => T | PromiseLike<T>, typed?: Typed, cancel?: Cancel, naming?: Naming, as?: As): Promise<T> {
-  const refusal = refuse(statement, shared);
-  if (refusal) return Promise.reject(refusal);
-  const args = new Array<unknown>(params.length);
-  for (let i = 0; i < params.length; i++) args[i] = h.typed(params[i], UNKNOWN);
-  let q: PgQuery;
-  try {
-    q = h.unsafe(statement, args, naming ? NAMED : UNNAMED).parsers(typed ? typed.parsers : asValues);
-    if (as) behind(h, as, q);
-  } catch (e) {
-    return Promise.reject(translate(e));
-  }
-  // `done` takes the rows in the same job that reads them: one hop fewer than a then() of its own.
-  const failed = cancel ? cancelled(q, cancel) : rethrow;
-  return q.then(
-    (r) => done(objectResult(r)),
-    naming ? (e) => (runsAgain(e, statement, naming) ? (cancel?.signal.aborted ? Promise.reject(cancel.signal.reason) : executeRows(h, statement, params, shared, done, typed, cancel, undefined, as)) : failed(e)) : failed,
-  );
+  return q.then(result<(string | null)[]>, rethrow);
 }
 
 /** An identity a statement runs as: a role, and settings, as `set_config`'s names and values, the role first; the statement that sets them, and its parameters. */
@@ -158,19 +103,6 @@ export function as(names: readonly string[], values: readonly string[]): As {
   });
   const text = `select ${sets.join(", ")}`;
   return { names, values, text, params, marked: `${text} where case when current_setting('${RESET_TOKEN}', true) = $${params.length + 1} then true else current_setting('${NOT_RESET}')::boolean end` };
-}
-
-/**
- * Sends `q` behind the identity's role and settings, in one batch: outside a transaction one implicit
- * transaction, whose end ends them. A role refused fails the statement with the refusal, and it does
- * not run. What the statement leaves on the session is taken back by SESSION_RESET, which its caller
- * sends on the same connection right behind it.
- */
-function behind(h: PgHandle, as: As, q: PgQuery): void {
-  const set = h.unsafe(as.text, as.params.map((p) => h.typed(p, UNKNOWN)), NAMED).values().parsers(asText);
-  // The batch rejects as its queries do, each with its own error.
-  h.batch([set, q]).catch(() => {});
-  as.sent?.(set);
 }
 
 /**
@@ -222,86 +154,13 @@ export function notReset(e: unknown): boolean {
   return code === "42704" && typeof message === "string" && message.includes(`"${NOT_RESET}"`);
 }
 
-/** Where a named statement runs, which says whether it can run again, and the texts its client no longer names. */
-export interface Naming {
-  readonly where: "pool" | "alone" | "transaction";
-  /** How many connections the client may open. */
-  readonly max: number;
-  readonly unnamed: Set<string>;
-}
-
-/** The most texts a client remembers it no longer names. */
-const UNNAMED_TEXTS = 1000;
-
-/**
- * Whether a named statement whose plan the server refused can run again, unnamed. The server refuses
- * the cached plan (0A000, from RevalidateCachedQuery) before the statement executes, and postgres.js
- * reports the error in the cases it does not retry: it describes the statement again and compares
- * the columns' types alone, so a column renamed is no change to it; and every statement pipelined
- * behind the first to fail finds the entry stale.
- *
- * It runs again once, unnamed, which no cached plan can refuse, so nothing with effects can run twice:
- * - an error with a `where` came from a statement nested in the one sent, which may have run for a
- *   while, committing in a procedure or calling out of the database, and stands;
- * - a statement that begins CALL, DO or EXECUTE can run others of its own, and stands, whatever the error says;
- * - in a transaction the error stands, since the server has aborted it;
- * - on a pool of one connection the error stands, since statements behind this one may have run,
- *   and running it after them would change their order.
- *
- * postgres.js keeps the entry a rename left, whose every run the server would refuse on that
- * connection, and gives no way to drop one: so the client names that text no more, on any of its
- * connections, until it has forgotten a thousand others.
- */
-function runsAgain(e: unknown, statement: string, naming: Naming): boolean {
-  const { routine, where } = e as { routine?: string; where?: string };
-  if (routine !== "RevalidateCachedQuery" || where || naming.where === "transaction") return false;
-  const word = leadingWord(statement);
-  if (word === "call" || word === "do" || word === "execute") return false;
-  if (naming.unnamed.size >= UNNAMED_TEXTS) naming.unnamed.clear();
-  naming.unnamed.add(statement);
-  return naming.where === "alone" || naming.max > 1;
-}
-
 /** A statement's signal, and the cancel request its abort sent, which no later statement on the connection must meet: its connection is closed, not given back. */
 export interface Cancel {
   readonly signal: AbortSignal;
   request?: Promise<void>;
 }
 
-/**
- * Cancels a query when its signal aborts: on its way, it is never sent; running, the server is asked
- * to stop it. A cancel request names a backend, not a statement, so whoever sends one must hold the
- * connection for it alone (`Postgres.query` does; in a transaction the statements are the caller's).
- * Returns what its rejection goes through: the signal's reason in place of the error cancelling it
- * gives, so that the caller sees what it asked for, once the statement has stopped.
- */
-function cancelled(q: PgQuery, cancel: Cancel): (e: unknown) => never {
-  const { signal } = cancel;
-  const abort = () => void (cancel.request = q.cancel().catch(() => {}));
-  signal.addEventListener("abort", abort, { once: true });
-  const done = () => signal.removeEventListener("abort", abort);
-  q.then(done, done);
-  return (e) => {
-    if (signal.aborted && (e as { code?: string }).code === "57014") throw signal.reason;
-    throw translate(e);
-  };
-}
-
-/** A statement's rows as `executeRows` gives them to `done`. */
-export interface Rows {
-  fields: Field[];
-  rows: Record<string, unknown>[];
-  command: string;
-  count: number | null;
-}
-
-/**
- * A statement in the extended protocol, named where the client prepares (postgres.js names one only
- * where its pool's option and the statement's both say so), and one never named; postgres.js copies
- * the options it is given.
- */
-const NAMED = { prepare: true, simple: false };
-const UNNAMED = { prepare: false, simple: false };
+export const UNNAMED = { prepare: false, simple: false };
 
 /**
  * Runs a transaction's own statement (BEGIN, COMMIT, ROLLBACK, which take no parameters and return
@@ -321,15 +180,6 @@ export function control(h: PgHandle, statement: string): Promise<string> {
 
 const commandOf = (r: PgRows): string => r.command;
 
-function objectResult(r: PgRows): Rows {
-  if (!Array.isArray(r)) refuseCopy(r);
-  // Read before the prototype changes, which takes these accessors with it.
-  const f = fields(r);
-  const command = r.command;
-  const count = r.count;
-  return { fields: f, rows: plain(r) as unknown as Record<string, unknown>[], command, count };
-}
-
 /** postgres.js's Result as a plain array of its rows. Read its accessors first: a large one becomes that array. */
 function plain(r: PgRows): unknown[][] {
   const n = r.length;
@@ -346,22 +196,11 @@ function plain(r: PgRows): unknown[][] {
   return r;
 }
 
-/** The most rows `objectResult` copies rather than reusing postgres.js's array: below it a copy is cheaper (about 40 against 170 ns at ten rows). */
+/** The most rows `result` copies rather than reusing postgres.js's array: below it a copy is cheaper (about 40 against 170 ns at ten rows). */
 const COPIED = 32;
 
 /** Every column as the server's text. */
-const asText: Parsers = () => null;
-
-/**
- * kybersql's value for each column's type (values.ts). `bool`, `int2`, `int4` and `oid` keep the
- * client's parser, whose value is kybersql's, since postgres.js reads those from the bytes, without
- * making the text. A column of a type with no decoder of its own is its text.
- */
-const asValues: Parsers = (c) => {
-  if (c.type === 16 || c.type === 21 || c.type === 23 || c.type === 26) return c.parser;
-  const d = decoderFor(c.type);
-  return (d as { identity?: boolean }).identity ? null : d;
-};
+export const asText: Parsers = () => null;
 
 /** A typed query's columns: their parsers, one function for the query, so that postgres.js reuses the reader it compiled for them. */
 export interface Typed {
@@ -414,7 +253,7 @@ export function endsTransaction(statement: string): boolean {
   return word === "prepare" && /^[\s;]*prepare\s+transaction\b/i.test(bare(statement));
 }
 
-const rethrow = (e: unknown): never => {
+export const rethrow = (e: unknown): never => {
   throw translate(e);
 };
 
@@ -428,12 +267,12 @@ function fields(r: PgRows): Field[] {
   return out;
 }
 
-function textResult(r: PgRows): Result {
+export function result<Row>(r: PgRows): Result<Row> {
   if (!Array.isArray(r)) refuseCopy(r);
   const f = fields(r);
   const command = r.command;
   const count = r.count;
-  return { fields: f, rows: plain(r) as (string | null)[][], command, count };
+  return { fields: f, rows: plain(r) as Row[], command, count };
 }
 
 /**
@@ -630,8 +469,6 @@ function refuseCopy(stream: unknown): never {
 /** A postgres.js client kybersql runs its statements on. */
 export interface Link {
   readonly sql: PgClient;
-  /** How a statement of a caller's is named, by where it runs, and the texts this client no longer names. */
-  readonly naming: { readonly [W in Naming["where"]]: Naming };
   /** The settings its connections' startup parameters give them, for a live query; none known for a client made elsewhere. */
   session?(): Record<string, string>;
   /** A client of one connection of its own, its startup parameters with `params` added. */
@@ -639,87 +476,4 @@ export interface Link {
   /** A pool of its own to the same server, its startup parameters with `params` added; none for a client made elsewhere. */
   with?(params: Record<string, string>): Link;
   end(): Promise<void>;
-}
-
-/** postgres.js's options for kybersql's connection options. */
-function pgOptions(o: ConnectionOptions, max: number): postgres.Options<Record<string, postgres.PostgresType>> {
-  const socket = o.host.startsWith("/");
-  return {
-    ...(socket ? { path: `${o.host}/.s.PGSQL.${o.port}` } : { host: o.hosts ? o.hosts.map((h) => h.host) : o.host }),
-    port: o.hosts && !socket ? o.hosts.map((h) => h.port) : o.port,
-    user: o.user,
-    ...(o.password !== undefined ? { password: o.password } : {}),
-    database: o.database,
-    ssl: ssl(o),
-    ...(o.sslNegotiation ? { sslnegotiation: o.sslNegotiation } : {}),
-    ...(o.channelBinding ? { channel_binding: o.channelBinding } : {}),
-    ...(o.targetSessionAttrs && o.targetSessionAttrs !== "any" ? { target_session_attrs: o.targetSessionAttrs } : {}),
-    max,
-    connect_timeout: (o.connectTimeoutMs ?? 30_000) / 1000,
-    // Named statements unless the client says otherwise: see `execute`.
-    prepare: o.prepare !== false,
-    fetch_types: false,
-    // Parameters go as the text they are. Where postgres.js learns a parameter's type from the server, as a retry does, it writes each for that type, and of its types only `json` would write a string again, as a JSON string.
-    types: { json: { to: 114, from: [114, 3802], serialize: asIs, parse: asIs } },
-    // What the decoders read is pinned (options.ts): a role's or a database's default could otherwise change a date's text, or a float's to fewer digits than it holds.
-    connection: { ...DECODED, ...o.params },
-    onnotice: o.onnotice ? (n) => o.onnotice!(fieldsByCode(n as unknown as Record<string, unknown>)) : false,
-  };
-}
-
-
-
-/**
- * TLS as libpq's sslmode: `prefer` tries it and goes on without, `require` insists without
- * verifying, `verify-ca` verifies the chain, and `verify-full` the chain and the host, an IP
- * address against the certificate's IP addresses.
- */
-function ssl(o: ConnectionOptions): postgres.Options<{}>["ssl"] {
-  switch (o.ssl) {
-    case "disable":
-      return false;
-    case "prefer":
-      return "prefer";
-    case "require":
-      return o.tls ? { rejectUnauthorized: false, ...o.tls } : "require";
-    case "verify-ca":
-      return { rejectUnauthorized: true, checkServerIdentity: () => undefined, ...o.tls };
-    case "verify-full":
-      // postgres.js leaves the server name out for an IP address; the identity is checked against the host connected to.
-      return { rejectUnauthorized: true, checkServerIdentity: (host: string, cert: tls.PeerCertificate) => tls.checkServerIdentity(o.hosts ? host : o.host, cert), ...o.tls };
-  }
-}
-
-/**
- * A client of one connection, kybersql's own, from connection options: the live queries' listener,
- * which lives as long as it is used.
- */
-export function single(o: ConnectionOptions, params: Record<string, string>): PgClient {
-  const options = pgOptions(o, 1);
-  return create({ ...options, idle_timeout: null, max_lifetime: null, connection: { ...options.connection, ...params } });
-}
-
-/**
- * A postgres.js client. postgres.js reads PGTARGETSESSIONATTRS itself where no option names it, and
- * refuses libpq's default, `any`, which kybersql has read and passes as no option: the variable is
- * left out while the client reads its options.
- */
-function create(options: postgres.Options<Record<string, postgres.PostgresType>>): PgClient {
-  const env = process.env;
-  if (env.PGTARGETSESSIONATTRS !== "any") return postgres(options) as unknown as PgClient;
-  delete env.PGTARGETSESSIONATTRS;
-  try {
-    return postgres(options) as unknown as PgClient;
-  } finally {
-    env.PGTARGETSESSIONATTRS = "any";
-  }
-}
-
-
-/** A Link to a client kybersql makes, from its connection options; `max` connections at most. */
-export function connect(o: ConnectionOptions, max: number): Link {
-  const sql = create(pgOptions(o, max));
-  const unnamed = new Set<string>();
-  const naming = (where: Naming["where"]): Naming => ({ where, max, unnamed });
-  return { sql, naming: { pool: naming("pool"), alone: naming("alone"), transaction: naming("transaction") }, session: () => sessionSettings(o.params), open: (params) => single(o, params), with: (params) => connect({ ...o, params: { ...o.params, ...params } }, max), end: () => sql.end() };
 }

@@ -7,7 +7,7 @@ title: "Driver"
 Everything outside Kyber's live-query, identity, Standard Query, and replica additions is postgres.js 4.1 running unmodified:
 
 ```ts
-import postgres from "kybersql"; // drop-in swap for "postgres"
+import { postgres } from "kybersql";
 
 const sql = postgres(process.env.DATABASE_URL!);
 await sql.begin(async (tx) => {
@@ -22,7 +22,7 @@ Helpers, `sql.begin()`, `reserve()`, `listen()`, error types, and the postgres.j
 Any Standard Query — such as a [Reylo](https://reylo.dev) `.sql` import — runs typed from your database schema via `sql.query()` and `sql.watch()`.
 
 ```ts tab="src/main.ts"
-import postgres from "kybersql";
+import { postgres } from "kybersql";
 import listTodos from "../queries/list_todos.sql";
 
 const sql = postgres(process.env.DATABASE_URL!);
@@ -54,7 +54,7 @@ Pass `exact` to preserve microsecond timestamps and 64-bit integers without `Dat
 
 ```ts
 import diagnostics from "node:diagnostics_channel";
-import postgres, { exact } from "kybersql";
+import { postgres, exact } from "kybersql";
 
 const sql = postgres(process.env.DATABASE_URL, {
   types: exact, // int8 -> BigInt, timestamptz -> ISO UTC string, bytea -> Uint8Array

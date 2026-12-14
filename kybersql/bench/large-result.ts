@@ -11,7 +11,8 @@
 // LARGE_WRITES the commits of each kind (100), LARGE_CLIENT `class` (the default) or `compat`, and
 // LARGE_KEY `option` (the default, a `key` function), `none` (each row's content).
 import assert from "node:assert/strict";
-import postgres, { Postgres } from "../src/index.ts";
+import postgres from "../src/index.ts";
+import { Postgres } from "../test/reference/index.ts";
 
 const url = process.env.KYBER_BENCH_PG;
 if (!url) throw new Error("KYBER_BENCH_PG names no database");

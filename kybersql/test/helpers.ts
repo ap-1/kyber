@@ -2,7 +2,8 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import net from "node:net";
 import { fileURLToPath } from "node:url";
-import { Postgres, type LiveBatch, type LiveEvent, type LiveQuery } from "../src/index.ts";
+import { type LiveBatch, type LiveEvent, type LiveQuery } from "../src/index.ts";
+import { Postgres } from "./reference/index.ts";
 
 /** Why the live tests skip on the test database: unless kyber is created in it. */
 export async function liveSkip(url: string | undefined): Promise<string | false> {

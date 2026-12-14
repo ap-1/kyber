@@ -1,5 +1,4 @@
-// A Standard Query and its input as a statement (live.ts's Statement): what the `Postgres` class and
-// the postgres.js-compatible `sql` (compat.ts) both run and watch.
+// A Standard Query and its input as a statement (live.ts).
 import type { Cancel, Typed } from "./client.ts";
 import type { Statement } from "./live.ts";
 import { type PostgresQuery, type StandardQueryV1, type StandardTypedV1, standardQuery } from "./standard.ts";

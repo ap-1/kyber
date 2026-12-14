@@ -1,5 +1,5 @@
 // What established Postgres clients test that a hand-written client tends to get wrong, each
-// pinned through kybersql's own API: connecting, TLS, authentication, transactions on a shared
+// checked through the reference client and postgres(): connecting, TLS, authentication, transactions on a shared
 // pool, COPY, ending, large values, server errors, parameters and URLs. Some run against a server
 // that misbehaves on purpose (fake-server.ts); the rest against KYBER_TEST_PG.
 import assert from "node:assert/strict";
@@ -9,8 +9,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
 import tls from "node:tls";
-import postgres, { ConnectionError, Postgres, PostgresError, type StandardQueryV1, type Transaction } from "../src/index.ts";
-import { Types } from "../src/values.ts";
+import postgres, { ConnectionError, PostgresError, type StandardQueryV1 } from "../src/index.ts";
+import { Postgres, type Transaction } from "./reference/index.ts";
+import { resolve } from "./reference/options.ts";
+import { Types } from "./reference/types.ts";
 import { dropWithWorker, liveSkip } from "./helpers.ts";
 import { auth, certificates, error, fakeServer, ready } from "./fake-server.ts";
 
@@ -312,6 +314,32 @@ describe("authentication can not be skipped", () => {
       await server.close();
     }
   });
+});
+
+test("URL host and port lists pair by position in either order, with options winning", () => {
+  for (const query of ["host=a,b&port=1111,2222", "port=1111,2222&host=a,b"]) {
+    const uri = `postgres://other:3333/db?${query}`;
+    const { host, port, hosts } = resolve(uri, {});
+    assert.deepEqual(hosts, [{ host: "a", port: 1111 }, { host: "b", port: 2222 }], query);
+    assert.deepEqual({ host, port }, { host: "a", port: 1111 });
+    assert.deepEqual(resolve(uri, { port: 4444 }).hosts, [{ host: "a", port: 4444 }, { host: "b", port: 4444 }]);
+    const single = resolve(uri, { host: "c" });
+    assert.deepEqual([single.host, single.port, single.hosts], ["c", 1111, undefined]);
+  }
+});
+
+test("ambiguous URL lists keep their previous fallback", () => {
+  for (const query of ["port=1111,2222,3333&host=a,b", "port=1111,&host=a,b", "port=1111,65536&host=a,b",
+    "port=1111,2222&host=c,d&host=a,b", "port=1111,2222&port=1111&host=a,b"]) {
+    assert.deepEqual(resolve(`postgres:///db?${query}`, {}).hosts, [{ host: "a", port: 1111 }, { host: "b", port: 1111 }], query);
+  }
+});
+
+test("one port applies to all query hosts, including the default when omitted", () => {
+  for (const query of ["host=a,b&port=1111", "port=1111&host=a,b", "host=a,b"]) {
+    const port = query.includes("port=") ? 1111 : Number(process.env.PGPORT || 5432);
+    assert.deepEqual(resolve(`postgres:///db?${query}`, {}).hosts, [{ host: "a", port }, { host: "b", port }]);
+  }
 });
 
 describe("the client against a server", { skip }, () => {
@@ -1025,6 +1053,19 @@ describe("the client against a server", { skip }, () => {
       assert.deepEqual(await c.query("select 1 as one"), [{ one: 1 }]);
     } finally {
       await c.end();
+    }
+  });
+
+  test("URL query parameters in either order reach the second host's port when the first is down", async () => {
+    const hosts = "host=127.0.0.1,127.0.0.1";
+    const ports = `port=${await deadPort()},${port}`;
+    for (const query of [`${hosts}&${ports}`, `${ports}&${hosts}`]) {
+      const c = new Postgres(`postgres://postgres@localhost/postgres?${query}&sslmode=disable`, { max: 1 });
+      try {
+        assert.deepEqual(await c.query("select inet_server_port() as port"), [{ port }]);
+      } finally {
+        await c.end();
+      }
     }
   });
 

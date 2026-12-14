@@ -1,7 +1,9 @@
 // One live query, from the packed kybersql, to its first change: the install check every artifact runs. Plain JavaScript, so that any Node the package supports runs it as it is.
 //
 //   DATABASE_URL=postgres://… node first-change.mjs
-import postgres from "kybersql";
+import postgres, * as kybersql from "kybersql";
+
+if (postgres !== kybersql.postgres || "Postgres" in kybersql) throw new Error("kybersql must export one client, postgres");
 
 const url = process.env.DATABASE_URL;
 if (!url) throw new Error("DATABASE_URL names the server");

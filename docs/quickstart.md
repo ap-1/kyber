@@ -121,7 +121,7 @@ npm install kybersql
 Save this as `live.ts`:
 
 ```ts
-import postgres from "kybersql";
+import { postgres } from "kybersql";
 
 const sql = postgres(process.env.DATABASE_URL);
 const owner = "ada";

@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { after, afterEach, before, describe, test } from "node:test";
 import { Digest, rowHash } from "../src/digest.ts";
-import { Postgres } from "../src/index.ts";
+import { Postgres } from "./reference/index.ts";
 import { faults } from "../src/live.ts";
 import { later, liveSkip, Reader } from "./helpers.ts";
 

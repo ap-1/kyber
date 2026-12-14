@@ -5,7 +5,7 @@
 //   KYBER_BENCH_BIN=<bin> KYBER_BENCH_PORT=<first of 6 free ports> nub bench/no-preload.ts <latency|cpu|connect|switch|off|wal|restart> [rounds]
 import { execFileSync, spawn } from "node:child_process";
 import { appendFileSync, rmSync } from "node:fs";
-import { Postgres } from "../src/index.ts";
+import { Postgres } from "../test/reference/index.ts";
 
 const bin = process.env.KYBER_BENCH_BIN!;
 const base = Number(process.env.KYBER_BENCH_PORT!);

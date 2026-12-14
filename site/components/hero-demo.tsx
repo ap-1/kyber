@@ -260,7 +260,7 @@ export function HeroDemo({ onStatus }: { onStatus?: (status: Status) => void }) 
           {tab === 'watch' && (
             <div className="kd-draw-code">
               <pre className="kh-code">
-                <Kw>import</Kw> postgres <Kw>from</Kw> <Str>&quot;kybersql&quot;</Str>; <Cm>{'// augmented postgres.js'}</Cm>{'\n'}
+                <Kw>import</Kw> {'{ postgres }'} <Kw>from</Kw> <Str>&quot;kybersql&quot;</Str>; <Cm>{'// augmented postgres.js'}</Cm>{'\n'}
                 {'\n'}
                 <Kw>interface</Kw> <Ty>Event</Ty> {'{'}{'\n'}
                 {'  '}type: <Ty>string</Ty>;{'\n'}

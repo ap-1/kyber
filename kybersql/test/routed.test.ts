@@ -7,7 +7,8 @@ import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { after, before, describe, test } from "node:test";
 import { promisify } from "node:util";
-import postgres, { Postgres } from "../src/index.ts";
+import postgres from "../src/index.ts";
+import { Postgres } from "./reference/index.ts";
 import { liveSkip, proxy } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;

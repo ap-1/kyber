@@ -7,7 +7,7 @@ A live query that many clients watch costs one rerun per commit, whatever the nu
 Watch each distinct query once per app process, and send each change to every socket that wants it. A `watch()` per socket does the first for you: the `watch()`es of one client with the same query, parameters and identity share one subscription.
 
 ```ts
-import postgres from "kybersql";
+import { postgres } from "kybersql";
 
 const sql = postgres(process.env.DATABASE_URL);
 

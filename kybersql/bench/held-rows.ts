@@ -16,7 +16,7 @@
 // Prints one JSON line per rows and kind. CPU comes from /proc/<pid>/schedstat on Linux, from ps elsewhere.
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
-import { Postgres } from "../src/index.ts";
+import { Postgres } from "../test/reference/index.ts";
 
 const url = process.env.KYBER_BENCH_PG;
 if (!url) throw Error("Set KYBER_BENCH_PG to a throwaway database");

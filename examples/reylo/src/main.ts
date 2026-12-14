@@ -1,5 +1,5 @@
 // A Reylo import on kybersql: run once, then live. Every type here comes from the database.
-import postgres from "kybersql";
+import { postgres } from "kybersql";
 import addTodo from "../queries/add_todo.sql";
 import countOpen from "../queries/count_open.sql";
 import finishTodo from "../queries/finish_todo.sql";

@@ -1,4 +1,4 @@
-import postgres from "kybersql"; // augmented postgres.js
+import { postgres } from "kybersql"; // augmented postgres.js
 
 interface Event {
   type: string;
