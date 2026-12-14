@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { LiveError } from "../src/index.ts";
 import { Postgres } from "./reference/index.ts";
-import { dropWithWorker, liveSkip, Reader, sleep } from "./helpers.ts";
+import { dropWithWorker, liveSkip, onRing, Reader, sleep } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skip = await liveSkip(url);
@@ -320,7 +320,8 @@ describe("catalog changes under a live query", { skip }, () => {
     await sql.query("create index concurrently q3_owner on q3 (owner)");
     // A transaction decoded as a stream reaches its queries as before: a stream can hand over a command's invalidations before all of its rows.
     const streamed = (await sql.query<{ s: string | null }>("select current_setting('debug_logical_replication_streaming', true) as s"))[0]!.s === "immediate";
-    if (!streamed) assert.equal(await rerunsSince(before), 0, "storage parameters, statistics and indexes that are not unique ran the query again");
+    // On the commit ring, what the query's run read through an index it holds as WatchLocks on the index's pages, which go with the index: the drop of the one its plan read by runs it once, to take them on what it reads now.
+    if (!streamed) assert.equal(await rerunsSince(before), (await onRing(sql)) ? 1 : 0, "storage parameters, statistics and indexes that are not unique ran the query again");
     // A probe made after its index was dropped and made again plans afresh.
     await sql.query("drop index q3_owner");
     await sql.query("update q3 set n = n + 1 where id = 51");

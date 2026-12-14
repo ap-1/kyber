@@ -3954,6 +3954,14 @@ kyber_capture_depends(MemoryContext cxt, bool *complete)
 	return depends;
 }
 
+/* What kyber_capture_depends says of its relations: whether they are every one the plans named, and whether a plan called a function with a body of its own, past which a table's shape can be depended on unseen. */
+void
+kyber_capture_depends_shape(bool *held, bool *bodies)
+{
+	*held = list_length(cap_depends) - cap_type_relations < MAX_DEPENDENCIES;
+	*bodies = cap_calls_bodies;
+}
+
 void
 kyber_capture_reset(void)
 {

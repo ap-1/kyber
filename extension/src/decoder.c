@@ -2668,6 +2668,9 @@ user_catalog_option(Relation catalog, HeapTuple row)
 
 	if (isnull)
 		return NULL;
+	/* Out of line: a frame's row is read after its commit, when its TOAST may be gone (kyber_ring_changes_only_storage). An option no one can read compares as different. */
+	if (VARATT_IS_EXTERNAL(DatumGetPointer(options)))
+		return pstrdup("?");
 	deconstruct_array(DatumGetArrayTypeP(options), TEXTOID, -1, false, TYPALIGN_INT, &elems, &nulls, &n);
 	for (i = 0; i < n && found == NULL; i++)
 		if (!nulls[i])
@@ -2690,7 +2693,7 @@ same_user_catalog(Relation catalog, HeapTuple a, HeapTuple b)
 {
 	char	   *x = user_catalog_option(catalog, a);
 	char	   *y = user_catalog_option(catalog, b);
-	bool		same = (x == NULL) == (y == NULL) && (x == NULL || strcmp(x, y) == 0);
+	bool		same = (x == NULL) == (y == NULL) && (x == NULL || (strcmp(x, y) == 0 && strcmp(x, "?") != 0));
 
 	if (x)
 		pfree(x);
@@ -2758,20 +2761,30 @@ written_index(List *indexes, Oid oid)
  * or dropped says a result may have changed, and the transaction reaches the queries as before. One
  * pass over the transaction answers for every relation it invalidated.
  */
+static const AttrNumber class_storage[] = {
+	Anum_pg_class_relpages, Anum_pg_class_reltuples, Anum_pg_class_relallvisible,
+#if PG_VERSION_NUM >= 180000
+	Anum_pg_class_relallfrozen,
+#endif
+	Anum_pg_class_relhasindex, Anum_pg_class_relfrozenxid, Anum_pg_class_relminmxid, Anum_pg_class_reloptions,
+};
+static const AttrNumber index_state[] = {
+	Anum_pg_index_indisvalid, Anum_pg_index_indisready, Anum_pg_index_indislive, Anum_pg_index_indcheckxmin, Anum_pg_index_indisclustered,
+};
+
+/* The catalogs whose rows say nothing a result shows: what depends on what, comments, statistics. */
+static bool
+says_nothing(Oid catalog)
+{
+	return catalog == DependRelationId || catalog == SharedDependRelationId || catalog == DescriptionRelationId ||
+		catalog == StatisticRelationId || catalog == StatisticExtRelationId || catalog == StatisticExtDataRelationId ||
+		catalog == PG_STATISTIC_TOAST || catalog == PG_STATISTIC_EXT_DATA_TOAST;
+}
+
 static bool
 changes_only_storage(ReorderBufferTXN *txn)
 {
 	static const Oid ids[3] = {RelationRelationId, AttributeRelationId, IndexRelationId};
-	static const AttrNumber class_storage[] = {
-		Anum_pg_class_relpages, Anum_pg_class_reltuples, Anum_pg_class_relallvisible,
-#if PG_VERSION_NUM >= 180000
-		Anum_pg_class_relallfrozen,
-#endif
-		Anum_pg_class_relhasindex, Anum_pg_class_relfrozenxid, Anum_pg_class_relminmxid, Anum_pg_class_reloptions,
-	};
-	static const AttrNumber index_state[] = {
-		Anum_pg_index_indisvalid, Anum_pg_index_indisready, Anum_pg_index_indislive, Anum_pg_index_indcheckxmin, Anum_pg_index_indisclustered,
-	};
 	Relation	catalogs[3] = {NULL, NULL, NULL};
 	BlockNumber blocks[3];
 	List	   *classes = NIL;
@@ -2789,9 +2802,7 @@ changes_only_storage(ReorderBufferTXN *txn)
 		HeapTupleData row;
 		Buffer		buf;
 
-		if (catalog == DependRelationId || catalog == SharedDependRelationId || catalog == DescriptionRelationId ||
-			catalog == StatisticRelationId || catalog == StatisticExtRelationId || catalog == StatisticExtDataRelationId ||
-			catalog == PG_STATISTIC_TOAST || catalog == PG_STATISTIC_EXT_DATA_TOAST)
+		if (says_nothing(catalog))
 			continue;
 		for (i = 0; i < lengthof(ids) && ids[i] != catalog; i++)
 			;
@@ -3012,6 +3023,194 @@ changes_a_type(ReorderBufferTXN *txn, XLogRecPtr after, OpenTxn *open)
 		if (catalogs[i] != NULL)
 			table_close(catalogs[i], AccessShareLock);
 	return changed;
+}
+
+/*
+ * changes_only_storage and changes_a_type of a frame of the commit ring, which carries the catalog rows its transaction
+ * wrote, each version whole, where decoding reads them by the command ids the WAL logged. The frame is read after its
+ * commit is visible, so "there before" is asked of the frame itself: a relation or a type the transaction made is one
+ * the frame holds the insert of the pg_class or pg_type row of, and the kind of one there before is in the first version
+ * of its row the frame holds, or the catalog now when the frame holds none, since no DDL changes a relation's kind. One
+ * gone from both, which a later transaction dropped, counts as a type's change: a rerun, which hides nothing. A catalog
+ * the frame names with no row is another catalog's row to changes_only_storage, and one of these four to changes_a_type,
+ * a type's change: it was too large for the frame, which then says so too.
+ */
+bool
+kyber_ring_changes_only_storage(const KyberCatalogRow *rows, int n)
+{
+	static const Oid ids[3] = {RelationRelationId, AttributeRelationId, IndexRelationId};
+	Relation	catalogs[3] = {NULL, NULL, NULL};
+	List	   *classes = NIL;
+	List	   *indexes = NIL;
+	List	   *attributes = NIL;
+	bool		storage = true;
+	ListCell   *lc;
+	int			i;
+	int			r;
+
+	for (r = 0; r < n && storage; r++)
+	{
+		Oid			catalog = rows[r].catalog;
+		HeapTuple	row = (HeapTuple) &rows[r].row;
+
+		if (says_nothing(catalog))
+			continue;
+		for (i = 0; i < lengthof(ids) && ids[i] != catalog; i++)
+			;
+		if (i == lengthof(ids) || row->t_data == NULL)
+		{
+			storage = false;
+			break;
+		}
+		if (catalogs[i] == NULL)
+			catalogs[i] = table_open(catalog, AccessShareLock);
+		if (catalog == RelationRelationId)
+		{
+			Form_pg_class c = (Form_pg_class) GETSTRUCT(row);
+			WrittenRow *w = written_version(&classes, c->oid, row);
+
+			if (c->relkind != RELKIND_RELATION && c->relkind != RELKIND_PARTITIONED_TABLE && c->relkind != RELKIND_MATVIEW &&
+				c->relkind != RELKIND_TOASTVALUE && c->relkind != RELKIND_INDEX && c->relkind != RELKIND_PARTITIONED_INDEX)
+				storage = false;
+			else if (w->n > 1 && (!same_row_but(catalogs[i], w->first, row, class_storage, lengthof(class_storage)) || !same_user_catalog(catalogs[i], w->first, row)))
+				storage = false;
+		}
+		else if (catalog == AttributeRelationId)
+			attributes = list_append_unique_oid(attributes, ((Form_pg_attribute) GETSTRUCT(row))->attrelid);
+		else
+		{
+			Form_pg_index ix = (Form_pg_index) GETSTRUCT(row);
+
+			if (ix->indisunique || ix->indisprimary || ix->indisreplident)
+				storage = false;
+			else
+			{
+				WrittenRow *w = written_version(&indexes, ix->indexrelid, row);
+
+				if (w->n > 1 && !same_row_but(catalogs[i], w->first, row, index_state, lengthof(index_state)))
+					storage = false;
+			}
+		}
+	}
+	foreach(lc, classes)
+		if (((WrittenRow *) lfirst(lc))->n == 1 && !written_index(indexes, ((WrittenRow *) lfirst(lc))->oid))
+			storage = false;
+	foreach(lc, attributes)
+		if (!written_index(indexes, lfirst_oid(lc)))
+			storage = false;
+	for (i = 0; i < lengthof(ids); i++)
+		if (catalogs[i] != NULL)
+			table_close(catalogs[i], AccessShareLock);
+	foreach(lc, classes)
+		heap_freetuple(((WrittenRow *) lfirst(lc))->first);
+	foreach(lc, indexes)
+		heap_freetuple(((WrittenRow *) lfirst(lc))->first);
+	list_free_deep(classes);
+	list_free_deep(indexes);
+	list_free(attributes);
+	return storage;
+}
+
+/* A relation's kind and persistence before the frame's transaction, from the first version of its row the frame holds, or the catalog now. False when neither has it. */
+static bool
+ring_relation_before(const KyberCatalogRow *rows, int n, Oid rel, char *kind, char *persistence)
+{
+	HeapTuple	tp;
+	int			r;
+
+	for (r = 0; r < n; r++)
+		if (rows[r].catalog == RelationRelationId && rows[r].row.t_data != NULL &&
+			((Form_pg_class) GETSTRUCT(&rows[r].row))->oid == rel)
+		{
+			*kind = ((Form_pg_class) GETSTRUCT(&rows[r].row))->relkind;
+			*persistence = ((Form_pg_class) GETSTRUCT(&rows[r].row))->relpersistence;
+			return true;
+		}
+	tp = SearchSysCache1(RELOID, ObjectIdGetDatum(rel));
+	if (!HeapTupleIsValid(tp))
+		return false;
+	*kind = ((Form_pg_class) GETSTRUCT(tp))->relkind;
+	*persistence = ((Form_pg_class) GETSTRUCT(tp))->relpersistence;
+	ReleaseSysCache(tp);
+	return true;
+}
+
+int
+kyber_ring_changes_a_type(const KyberCatalogRow *rows, int n)
+{
+	Oid		   *made_rels = palloc(sizeof(Oid) * Max(n, 1));
+	Oid		   *made_types = palloc(sizeof(Oid) * Max(n, 1));
+	int			nmade_rels = 0;
+	int			nmade_types = 0;
+	TypeChange	changed = NO_TYPE_CHANGE;
+	int			r;
+
+	for (r = 0; r < n; r++)
+		if (rows[r].made && rows[r].row.t_data != NULL)
+		{
+			if (rows[r].catalog == RelationRelationId)
+				made_rels[nmade_rels++] = ((Form_pg_class) GETSTRUCT(&rows[r].row))->oid;
+			else if (rows[r].catalog == TypeRelationId)
+				made_types[nmade_types++] = ((Form_pg_type) GETSTRUCT(&rows[r].row))->oid;
+		}
+	for (r = 0; r < n && changed != TYPE_CHANGE; r++)
+	{
+		Oid			catalog = rows[r].catalog;
+		HeapTuple	row = (HeapTuple) &rows[r].row;
+		Oid			type = InvalidOid;
+		Oid			rel = InvalidOid;
+		bool		composite = true;
+		bool		shape = true;
+
+		if (catalog != TypeRelationId && catalog != AttributeRelationId && catalog != RelationRelationId && catalog != ConstraintRelationId)
+			continue;
+		if (row->t_data == NULL)
+		{
+			changed = TYPE_CHANGE;
+			break;
+		}
+		if (catalog == TypeRelationId)
+		{
+			Form_pg_type t = (Form_pg_type) GETSTRUCT(row);
+
+			if (t->typtype == TYPTYPE_COMPOSITE)
+				rel = t->typrelid;
+			else if (!IsTrueArrayType(t))
+				type = t->oid;
+		}
+		else if (catalog == AttributeRelationId)
+			rel = ((Form_pg_attribute) GETSTRUCT(row))->attrelid;
+		else if (catalog == RelationRelationId)
+		{
+			rel = ((Form_pg_class) GETSTRUCT(row))->oid;
+			composite = ((Form_pg_class) GETSTRUCT(row))->relkind == RELKIND_COMPOSITE_TYPE;
+			shape = false;
+		}
+		else
+			type = ((Form_pg_constraint) GETSTRUCT(row))->contypid;
+		if (OidIsValid(rel) && !made_before(made_rels, nmade_rels, rel))
+		{
+			char		kind;
+			char		persistence;
+
+			if (!ring_relation_before(rows, n, rel, &kind, &persistence))
+				changed = TYPE_CHANGE;
+			else if (kind == RELKIND_COMPOSITE_TYPE)
+			{
+				if (composite)
+					changed = TYPE_CHANGE;
+			}
+			else if (shape && changed == NO_TYPE_CHANGE &&
+					 (kind == RELKIND_RELATION || kind == RELKIND_PARTITIONED_TABLE || kind == RELKIND_VIEW || kind == RELKIND_MATVIEW || kind == RELKIND_FOREIGN_TABLE) &&
+					 persistence != RELPERSISTENCE_TEMP)
+				changed = ROW_TYPE_CHANGE;
+		}
+		if (OidIsValid(type) && !made_before(made_types, nmade_types, type))
+			changed = TYPE_CHANGE;
+	}
+	pfree(made_rels);
+	pfree(made_types);
+	return changed == TYPE_CHANGE ? KYBER_TYPE_CHANGE : changed == ROW_TYPE_CHANGE ? KYBER_ROW_TYPE_CHANGE : KYBER_NO_TYPE_CHANGE;
 }
 
 /*

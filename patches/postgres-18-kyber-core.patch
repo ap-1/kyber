@@ -264,10 +264,10 @@ index 0ce23dedfe..f00f8295a6 100644
  		UnlockReleaseBuffer(nbuffer);
 diff --git a/src/backend/access/heap/kyber_ring.c b/src/backend/access/heap/kyber_ring.c
 new file mode 100644
-index 0000000000..09bcfb32f7
+index 0000000000..76c81cb9a4
 --- /dev/null
 +++ b/src/backend/access/heap/kyber_ring.c
-@@ -0,0 +1,1105 @@
+@@ -0,0 +1,1276 @@
 +/*-------------------------------------------------------------------------
 + *
 + * kyber_ring.c
@@ -286,6 +286,17 @@ index 0000000000..09bcfb32f7
 +#include "access/kyber_ring.h"
 +#include "access/xact.h"
 +#include "catalog/catalog.h"
++#include "catalog/pg_attribute.h"
++#include "catalog/pg_class.h"
++#include "catalog/pg_constraint.h"
++#include "catalog/pg_depend.h"
++#include "catalog/pg_description.h"
++#include "catalog/pg_index.h"
++#include "catalog/pg_shdepend.h"
++#include "catalog/pg_statistic.h"
++#include "catalog/pg_statistic_ext.h"
++#include "catalog/pg_statistic_ext_data.h"
++#include "catalog/pg_type.h"
 +#include "common/hashfn.h"
 +#include "miscadmin.h"
 +#include "port/atomics.h"
@@ -303,6 +314,11 @@ index 0000000000..09bcfb32f7
 +#define KYBER_RING_MAX_FRAME_BYTES	(2 * 1024 * 1024)	/* <= worker read buffer */
 +#define KYBER_RING_MAX_TUP_INLINE	16384	/* inline up to 16 KB tuples */
 +#define KYBER_RING_MAX_DBS			64
++#define KYBER_RING_MAX_INVAL		1024	/* relations a frame names, past which it names every one */
++
++/* The TOAST tables of the catalogs ANALYZE writes, whose OIDs are fixed and have no name in the headers. */
++#define PG_STATISTIC_TOAST			2840
++#define PG_STATISTIC_EXT_DATA_TOAST	3430
 +
 +typedef struct KyberRingShmemData
 +{
@@ -343,6 +359,7 @@ index 0000000000..09bcfb32f7
 +	uint32		new_len;
 +	char	   *old_data;
 +	char	   *new_data;
++	bool		catalog;		/* a catalog's row: the frame's catalog section */
 +} StagedChange;
 +
 +typedef struct StagedSubxactFlags
@@ -363,6 +380,11 @@ index 0000000000..09bcfb32f7
 +static int	staged_subflags_len = 0;
 +static int	staged_subflags_cap = 0;
 +static bool local_committing = false;
++/* The relations of this database the transaction's committed relcache messages named (AtEOXact_Inval). */
++static Oid *staged_inval = NULL;
++static int	staged_ninval = 0;
++static int	staged_inval_cap = 0;
++static bool staged_inval_all = false;
 +
 +/* Startup-process redo staging (standby, keyed by xid) */
 +typedef struct RedoXactEntry
@@ -579,7 +601,7 @@ index 0000000000..09bcfb32f7
 +static void
 +stage_append(Oid relid, RelFileNumber relnumber, Oid spcoid, uint8 op,
 +			 const void *old_hdr, uint32 old_len,
-+			 const void *new_hdr, uint32 new_len)
++			 const void *new_hdr, uint32 new_len, bool catalog)
 +{
 +	MemoryContext oldcxt;
 +	StagedChange *sc;
@@ -641,6 +663,7 @@ index 0000000000..09bcfb32f7
 +	sc->new_len = new_len;
 +	sc->old_data = NULL;
 +	sc->new_data = NULL;
++	sc->catalog = catalog;
 +	if (old_len > 0 && old_hdr != NULL)
 +	{
 +		sc->old_data = (char *) palloc(old_len);
@@ -656,21 +679,84 @@ index 0000000000..09bcfb32f7
 +	MemoryContextSwitchTo(oldcxt);
 +}
 +
++/*
++ * Whether a catalog's row goes in the frame: in a database whose worker reads the ring. What logical decoding reads of
++ * a transaction's DDL to tell which queries it reaches (the extension's changes_a_type and changes_only_storage) is the
++ * rows it wrote of pg_class, pg_attribute, pg_type, pg_constraint and pg_index, each version whole, and which other
++ * catalogs it wrote: a row of any other is a COARSE entry naming the catalog, but for those that change no result.
++ */
++static bool
++db_enabled(Oid dboid)
++{
++	int			i;
++
++	for (i = 0; i < KYBER_RING_MAX_DBS; i++)
++		if (KyberRing->db_list[i] == dboid)
++			return true;
++	return false;
++}
++
++static inline bool
++should_capture_catalog(Relation rel)
++{
++	return rel != NULL && IsCatalogRelation(rel) && KyberRing != NULL &&
++		pg_atomic_read_u64(&KyberRing->enabled_dbs) != 0 && db_enabled(MyDatabaseId);
++}
++
++static void
++stage_catalog(Relation rel, uint8 op, HeapTuple oldtup, HeapTuple newtup)
++{
++	switch (RelationGetRelid(rel))
++	{
++		case RelationRelationId:
++		case AttributeRelationId:
++		case TypeRelationId:
++		case ConstraintRelationId:
++		case IndexRelationId:
++			stage_append(RelationGetRelid(rel), rel->rd_locator.relNumber, rel->rd_locator.spcOid, op,
++						 oldtup ? oldtup->t_data : NULL, oldtup ? oldtup->t_len : 0,
++						 newtup ? newtup->t_data : NULL, newtup ? newtup->t_len : 0, true);
++			return;
++		case DependRelationId:
++		case SharedDependRelationId:
++		case DescriptionRelationId:
++		case StatisticRelationId:
++		case StatisticExtRelationId:
++		case StatisticExtDataRelationId:
++		case PG_STATISTIC_TOAST:
++		case PG_STATISTIC_EXT_DATA_TOAST:
++			return;
++		default:
++			stage_append(RelationGetRelid(rel), rel->rd_locator.relNumber, rel->rd_locator.spcOid,
++						 KYBER_OP_COARSE, NULL, 0, NULL, 0, true);
++	}
++}
++
 +void
 +KyberRingRecordInsert(Relation rel, HeapTuple newtup)
 +{
++	if (unlikely(should_capture_catalog(rel)))
++	{
++		stage_catalog(rel, KYBER_OP_INSERT, NULL, newtup);
++		return;
++	}
 +	if (!should_capture_rel(rel))
 +		return;
 +	stage_append(rel->rd_id, rel->rd_locator.relNumber, rel->rd_locator.spcOid,
 +				 KYBER_OP_INSERT,
 +				 NULL, 0,
 +				 newtup ? newtup->t_data : NULL,
-+				 newtup ? newtup->t_len : 0);
++				 newtup ? newtup->t_len : 0, false);
 +}
 +
 +void
 +KyberRingRecordUpdate(Relation rel, HeapTuple oldtup, HeapTuple newtup)
 +{
++	if (unlikely(should_capture_catalog(rel)))
++	{
++		stage_catalog(rel, KYBER_OP_UPDATE, oldtup, newtup);
++		return;
++	}
 +	if (!should_capture_rel(rel))
 +		return;
 +	stage_append(rel->rd_id, rel->rd_locator.relNumber, rel->rd_locator.spcOid,
@@ -678,19 +764,24 @@ index 0000000000..09bcfb32f7
 +				 oldtup ? oldtup->t_data : NULL,
 +				 oldtup ? oldtup->t_len : 0,
 +				 newtup ? newtup->t_data : NULL,
-+				 newtup ? newtup->t_len : 0);
++				 newtup ? newtup->t_len : 0, false);
 +}
 +
 +void
 +KyberRingRecordDelete(Relation rel, HeapTuple oldtup)
 +{
++	if (unlikely(should_capture_catalog(rel)))
++	{
++		stage_catalog(rel, KYBER_OP_DELETE, oldtup, NULL);
++		return;
++	}
 +	if (!should_capture_rel(rel))
 +		return;
 +	stage_append(rel->rd_id, rel->rd_locator.relNumber, rel->rd_locator.spcOid,
 +				 KYBER_OP_DELETE,
 +				 oldtup ? oldtup->t_data : NULL,
 +				 oldtup ? oldtup->t_len : 0,
-+				 NULL, 0);
++				 NULL, 0, false);
 +}
 +
 +void
@@ -699,7 +790,7 @@ index 0000000000..09bcfb32f7
 +	if (!should_capture_rel(rel))
 +		return;
 +	stage_append(rel->rd_id, rel->rd_locator.relNumber, rel->rd_locator.spcOid,
-+				 KYBER_OP_COARSE, NULL, 0, NULL, 0);
++				 KYBER_OP_COARSE, NULL, 0, NULL, 0, false);
 +}
 +
 +void
@@ -710,16 +801,87 @@ index 0000000000..09bcfb32f7
 +		note_subxact_flag(GetCurrentSubTransactionId(), false, true);
 +}
 +
++/*
++ * A relation a committed relcache message names, from AtEOXact_Inval, which the frame carries as logical decoding
++ * reads a commit's messages from its record: a shared relation's, or another database's, names nothing a query of
++ * this database reads.
++ */
++void
++KyberRingNoteRelInval(Oid dbid, Oid relid)
++{
++	int			i;
++
++	if (KyberRing == NULL || pg_atomic_read_u64(&KyberRing->enabled_dbs) == 0 || staged_inval_all || dbid != MyDatabaseId)
++		return;
++	if (!OidIsValid(relid) || staged_ninval == KYBER_RING_MAX_INVAL)
++	{
++		staged_inval_all = true;
++		return;
++	}
++	for (i = 0; i < staged_ninval; i++)
++		if (staged_inval[i] == relid)
++			return;
++	if (stage_cxt == NULL)
++		stage_cxt = AllocSetContextCreate(TopMemoryContext,
++										  "KyberRingStage",
++										  ALLOCSET_DEFAULT_SIZES);
++	if (staged_ninval == staged_inval_cap)
++	{
++		int			newcap = staged_inval_cap == 0 ? 16 : staged_inval_cap * 2;
++
++		if (staged_inval == NULL)
++			staged_inval = (Oid *) MemoryContextAlloc(stage_cxt, sizeof(Oid) * newcap);
++		else
++			staged_inval = (Oid *) repalloc(staged_inval, sizeof(Oid) * newcap);
++		staged_inval_cap = newcap;
++	}
++	staged_inval[staged_ninval++] = relid;
++}
++
 +/* -------------------------------------------------------------------------
 + * Publishing a transaction frame into the shared-memory ring
 + * -------------------------------------------------------------------------
 + */
 +
++/* Writes one staged change's header and rows at *dst. */
++static void
++write_change(char **dst, const StagedChange *change)
++{
++	KyberRingChangeHeader ch;
++
++	ch.relid = change->relid;
++	ch.relnumber = change->relnumber;
++	ch.spcoid = change->spcoid;
++	ch.op = change->op;
++	ch.flags = 0;
++	ch.reserved = 0;
++	ch.old_len = change->old_data != NULL ? change->old_len : 0;
++	ch.new_len = change->new_data != NULL ? change->new_len : 0;
++
++	memcpy(*dst, &ch, sizeof(ch));
++	*dst += MAXALIGN(sizeof(KyberRingChangeHeader));
++	if (ch.old_len > 0)
++	{
++		memcpy(*dst, change->old_data, ch.old_len);
++		*dst += MAXALIGN(ch.old_len);
++	}
++	if (ch.new_len > 0)
++	{
++		memcpy(*dst, change->new_data, ch.new_len);
++		*dst += MAXALIGN(ch.new_len);
++	}
++}
++
++/*
++ * The catalog rows and the relations its messages named go in a frame of DDL only: a transaction that wrote a large
++ * object's row and sent no message has nothing for them to explain.
++ */
 +static void
 +publish_frame(Oid dboid, TransactionId xid, XLogRecPtr lsn,
 +			  uint32 flags,
 +			  const uint64 *hits, int nhits,
-+			  const StagedChange *changes, int nchanges)
++			  const StagedChange *changes, int nstaged,
++			  const Oid *invals, int ninval)
 +{
 +	Size		frame_len;
 +	Size		off;
@@ -728,25 +890,41 @@ index 0000000000..09bcfb32f7
 +	KyberRingTxnHeader hdr;
 +	char	   *dst;
 +	int			i;
++	int			nchanges = 0;
++	int			ncatalog = 0;
++	bool		ddl = (flags & KYBER_TXN_FLAG_DDL) != 0;
 +
 +	if (KyberRing == NULL)
 +		return;
++	if (!ddl)
++		ninval = 0;
++	frame_len = MAXALIGN(sizeof(KyberRingTxnHeader)) +
++		MAXALIGN((Size) nhits * sizeof(uint64)) +
++		MAXALIGN((Size) ninval * sizeof(Oid));
++	for (i = 0; i < nstaged; i++)
++	{
++		if (changes[i].catalog && !ddl)
++			continue;
++		if (changes[i].catalog)
++			ncatalog++;
++		else
++			nchanges++;
++		frame_len += MAXALIGN(sizeof(KyberRingChangeHeader)) +
++			(changes[i].old_data != NULL ? MAXALIGN(changes[i].old_len) : 0) +
++			(changes[i].new_data != NULL ? MAXALIGN(changes[i].new_len) : 0);
++	}
 +	if (nhits == 0 && nchanges == 0 &&
 +		(flags & (KYBER_TXN_FLAG_DDL | KYBER_TXN_FLAG_OVERFLOW | KYBER_TXN_FLAG_SETTLE)) == 0)
 +		return;
-+
-+	frame_len = MAXALIGN(sizeof(KyberRingTxnHeader)) +
-+		MAXALIGN((Size) nhits * sizeof(uint64));
-+	for (i = 0; i < nchanges; i++)
-+		frame_len += MAXALIGN(sizeof(KyberRingChangeHeader)) +
-+			MAXALIGN(changes[i].old_len) +
-+			MAXALIGN(changes[i].new_len);
 +
 +	/* Safety cap: a single frame must fit in worker read buffer and half the ring */
 +	if (frame_len > KYBER_RING_MAX_FRAME_BYTES || frame_len > KYBER_RING_SIZE / 2)
 +	{
 +		/* Degrade to a compact DDL/overflow frame so we never corrupt the ring */
++		nstaged = 0;
 +		nchanges = 0;
++		ncatalog = 0;
++		ninval = 0;
 +		flags |= KYBER_TXN_FLAG_OVERFLOW;
 +		frame_len = MAXALIGN(sizeof(KyberRingTxnHeader)) +
 +			MAXALIGN((Size) nhits * sizeof(uint64));
@@ -784,6 +962,8 @@ index 0000000000..09bcfb32f7
 +	hdr.lsn = lsn;
 +	hdr.nhits = (uint32) nhits;
 +	hdr.nchanges = (uint32) nchanges;
++	hdr.ncatalog = (uint32) ncatalog;
++	hdr.ninval = (uint32) ninval;
 +
 +	dst = KyberRing->data + off;
 +	memcpy(dst, &hdr, sizeof(hdr));
@@ -795,32 +975,16 @@ index 0000000000..09bcfb32f7
 +		dst += MAXALIGN((Size) nhits * sizeof(uint64));
 +	}
 +
-+	for (i = 0; i < nchanges; i++)
++	for (i = 0; i < nstaged; i++)
++		if (!changes[i].catalog)
++			write_change(&dst, &changes[i]);
++	for (i = 0; ncatalog > 0 && i < nstaged; i++)
++		if (changes[i].catalog)
++			write_change(&dst, &changes[i]);
++	if (ninval > 0)
 +	{
-+		KyberRingChangeHeader ch;
-+
-+		ch.relid = changes[i].relid;
-+		ch.relnumber = changes[i].relnumber;
-+		ch.spcoid = changes[i].spcoid;
-+		ch.op = changes[i].op;
-+		ch.flags = 0;
-+		ch.reserved = 0;
-+		ch.old_len = changes[i].old_len;
-+		ch.new_len = changes[i].new_len;
-+
-+		memcpy(dst, &ch, sizeof(ch));
-+		dst += MAXALIGN(sizeof(KyberRingChangeHeader));
-+
-+		if (ch.old_len > 0)
-+		{
-+			memcpy(dst, changes[i].old_data, ch.old_len);
-+			dst += MAXALIGN(ch.old_len);
-+		}
-+		if (ch.new_len > 0)
-+		{
-+			memcpy(dst, changes[i].new_data, ch.new_len);
-+			dst += MAXALIGN(ch.new_len);
-+		}
++		memcpy(dst, invals, (Size) ninval * sizeof(Oid));
++		dst += MAXALIGN((Size) ninval * sizeof(Oid));
 +	}
 +
 +	pg_write_barrier();
@@ -847,6 +1011,10 @@ index 0000000000..09bcfb32f7
 +	staged_subflags = NULL;
 +	staged_subflags_len = 0;
 +	staged_subflags_cap = 0;
++	staged_inval = NULL;
++	staged_ninval = 0;
++	staged_inval_cap = 0;
++	staged_inval_all = false;
 +	if (stage_cxt != NULL)
 +		MemoryContextReset(stage_cxt);
 +}
@@ -898,7 +1066,7 @@ index 0000000000..09bcfb32f7
 +	if (KyberRing == NULL)
 +		return;
 +	if (pg_atomic_read_u64(&KyberRing->enabled_dbs) > 0)
-+		publish_frame(dboid, xid, lsn, KYBER_TXN_FLAG_OVERFLOW, NULL, 0, NULL, 0);
++		publish_frame(dboid, xid, lsn, KYBER_TXN_FLAG_OVERFLOW, NULL, 0, NULL, 0, NULL, 0);
 +	if (local_committing)
 +	{
 +		pg_write_barrier();
@@ -941,10 +1109,12 @@ index 0000000000..09bcfb32f7
 +				flags |= KYBER_TXN_FLAG_OVERFLOW;
 +			if (staged_ddl)
 +				flags |= KYBER_TXN_FLAG_DDL;
++			if (staged_inval_all)
++				flags |= KYBER_TXN_FLAG_INVAL_ALL;
 +			if (needs_settle)
 +				flags |= KYBER_TXN_FLAG_SETTLE;
 +
-+			publish_frame(MyDatabaseId, xid, lsn, flags, hits, nhits, staged, staged_len);
++			publish_frame(MyDatabaseId, xid, lsn, flags, hits, nhits, staged, staged_len, staged_inval, staged_ninval);
 +			reset_staged();
 +		}
 +	}
@@ -960,7 +1130,7 @@ index 0000000000..09bcfb32f7
 +AtAbort_KyberRing(void)
 +{
 +	KyberWatchAtAbort();
-+	if (staged_len > 0 || staged_ddl || staged_overflow || staged_subflags_len > 0)
++	if (staged_len > 0 || staged_ddl || staged_overflow || staged_subflags_len > 0 || staged_ninval > 0 || staged_inval_all)
 +		reset_staged();
 +	if (local_committing && KyberRing != NULL)
 +	{
@@ -1129,6 +1299,7 @@ index 0000000000..09bcfb32f7
 +	sc->new_len = new_len;
 +	sc->old_data = NULL;
 +	sc->new_data = NULL;
++	sc->catalog = false;
 +	if (old_len > 0 && old_hdr != NULL)
 +	{
 +		sc->old_data = (char *) palloc(old_len);
@@ -1206,7 +1377,7 @@ index 0000000000..09bcfb32f7
 +			(entry->overflow ? KYBER_TXN_FLAG_OVERFLOW : 0);
 +		Oid			db = OidIsValid(entry->dboid) ? entry->dboid : dboid;
 +
-+		publish_frame(db, xid, lsn, flags, NULL, 0, entry->changes, entry->len);
++		publish_frame(db, xid, lsn, flags, NULL, 0, entry->changes, entry->len, NULL, 0);
 +		free_redo_entry(entry);
 +		hash_search(redo_xacts, &xid, HASH_REMOVE, NULL);
 +	}
@@ -1221,7 +1392,7 @@ index 0000000000..09bcfb32f7
 +				(entry->overflow ? KYBER_TXN_FLAG_OVERFLOW : 0);
 +			Oid			db = OidIsValid(entry->dboid) ? entry->dboid : dboid;
 +
-+			publish_frame(db, xid, lsn, flags, NULL, 0, entry->changes, entry->len);
++			publish_frame(db, xid, lsn, flags, NULL, 0, entry->changes, entry->len, NULL, 0);
 +			free_redo_entry(entry);
 +			hash_search(redo_xacts, &sxid, HASH_REMOVE, NULL);
 +		}
@@ -1480,7 +1651,7 @@ index 0531f89a8f..71d0fbec57 100644
  	AtEOXact_PgStat(isCommit, false);
  
 diff --git a/src/backend/access/transam/xact.c b/src/backend/access/transam/xact.c
-index 56f4320abf..94622e905c 100644
+index 56f4320abf..cc64c4550b 100644
 --- a/src/backend/access/transam/xact.c
 +++ b/src/backend/access/transam/xact.c
 @@ -35,6 +35,7 @@
@@ -3040,7 +3211,7 @@ index d82114ffca..96c4691715 100644
  	 * Bail out quickly if there are no serializable transactions running.
  	 * It's safe to check this without taking locks because the caller is
 diff --git a/src/backend/utils/cache/inval.c b/src/backend/utils/cache/inval.c
-index 30048e153e..362a04e18e 100644
+index 30048e153e..f74fff7b79 100644
 --- a/src/backend/utils/cache/inval.c
 +++ b/src/backend/utils/cache/inval.c
 @@ -115,6 +115,7 @@
@@ -3063,12 +3234,24 @@ index 30048e153e..362a04e18e 100644
  		/*
  		 * Relcache init file invalidation requires processing both before and
  		 * after we send the SI messages.  However, we need not do anything
+@@ -1222,6 +1228,11 @@ AtEOXact_Inval(bool isCommit)
+ 		AppendInvalidationMessages(&transInvalInfo->PriorCmdInvalidMsgs,
+ 								   &transInvalInfo->ii.CurrentCmdInvalidMsgs);
+ 
++		/* The commit ring's frame names the relations these messages do. */
++		ProcessMessageSubGroup(&transInvalInfo->PriorCmdInvalidMsgs, RelCacheMsgs,
++							   if (msg->rc.id == SHAREDINVALRELCACHE_ID)
++							   KyberRingNoteRelInval(msg->rc.dbId, msg->rc.relId));
++
+ 		ProcessInvalidationMessagesMulti(&transInvalInfo->PriorCmdInvalidMsgs,
+ 										 SendSharedInvalidMessages);
+ 
 diff --git a/src/include/access/kyber_ring.h b/src/include/access/kyber_ring.h
 new file mode 100644
-index 0000000000..7e2602331c
+index 0000000000..ab4e146c02
 --- /dev/null
 +++ b/src/include/access/kyber_ring.h
-@@ -0,0 +1,137 @@
+@@ -0,0 +1,152 @@
 +/*-------------------------------------------------------------------------
 + *
 + * kyber_ring.h
@@ -3112,6 +3295,7 @@ index 0000000000..7e2602331c
 +#define KYBER_TXN_FLAG_OVERFLOW	0x0002
 +#define KYBER_TXN_FLAG_DDL		0x0004
 +#define KYBER_TXN_FLAG_SETTLE	0x0008
++#define KYBER_TXN_FLAG_INVAL_ALL	0x0010	/* its relcache messages named every relation, or more than a frame keeps */
 +
 +typedef struct KyberRingTxnHeader
 +{
@@ -3124,7 +3308,20 @@ index 0000000000..7e2602331c
 +	XLogRecPtr	lsn;
 +	uint32		nhits;			/* count of uint64 WatchLock hit query_ids */
 +	uint32		nchanges;		/* count of KyberRingChangeHeader entries */
++	uint32		ncatalog;		/* catalog rows after the changes, in the same form */
++	uint32		ninval;			/* relation OIDs its relcache messages named, after those */
 +} KyberRingTxnHeader;
++
++/*
++ * A frame is its header, the WatchLock hits, the rows written to watched
++ * tables (nchanges), the catalog rows the transaction wrote (ncatalog), and
++ * the relations its committed relcache messages named in its own database
++ * (ninval).  A catalog row says what its DDL changed, as logical decoding
++ * reads it from the WAL: whole, each version, for pg_class, pg_attribute,
++ * pg_type, pg_constraint and pg_index; and once per catalog, as a COARSE
++ * entry with no row, for any other catalog but those that change no result
++ * (dependencies, comments, statistics, large objects).
++ */
 +
 +typedef struct KyberRingChangeHeader
 +{
@@ -3165,6 +3362,7 @@ index 0000000000..7e2602331c
 +extern void KyberRingRecordDelete(Relation rel, HeapTuple oldtup);
 +extern void KyberRingRecordCoarse(Relation rel);
 +extern void KyberRingNoteDDL(void);
++extern void KyberRingNoteRelInval(Oid dbid, Oid relid);
 +
 +/* Primary transaction lifecycle hooks (xact.c, twophase.c) */
 +extern void PreCommit_KyberRing(void);

@@ -2196,6 +2196,8 @@ typedef struct LiveResult
 	int			driving_scans;	/* the scans of its driving table */
 	List	   *depends;		/* the relations its plans depended on (kyber_capture_depends), for run_invalidated */
 	bool		depends_complete;	/* those are all of them: false for a result no capture made */
+	bool		depends_held;	/* the capture held every relation its plans named (kyber_capture_depends_shape) */
+	bool		calls_bodies;	/* a plan called a function with a body of its own */
 } LiveResult;
 
 /*
@@ -2292,6 +2294,8 @@ typedef struct LiveQuery
 	char	   *coarse;			/* the tables its last run read whole, by name; NULL for none */
 	List	   *depends;		/* the relations its last run's plans depended on (LiveResult's), for the ring's DDL (ring_ddl_reach) */
 	bool		depends_complete;
+	bool		depends_held;
+	bool		calls_bodies;
 	struct DeltaQuery *delta;	/* what the delta path holds of it: NULL off the path */
 	MemoryContext hybrid_cxt;	/* reset per run to hold Gear 2 hybrid qpqual filter without leaks */
 	KyberHybridFilter *hybrid_filter;
@@ -3607,10 +3611,16 @@ add_catalog_watch(int cacheid, uint32 hash)
 	(void) hash_search(catalog_watches, &key, HASH_ENTER, NULL);
 }
 
-/* The relations relcache messages named since the ring's DDL last reached its queries (ring_ddl_reach), or that one named every relation, or more than these were named. */
+/*
+ * What the ring's frames of DDL said since it last reached its queries (ring_ddl_frame, ring_ddl_reach): the relations
+ * their relcache messages named, or that one named every relation, or more than these were named; that a type there
+ * before changed, or a table's row type.
+ */
 static Oid	ring_inval_rels[256];
 static int	ring_ninval = 0;
 static bool ring_inval_all = false;
+static bool ring_types_all = false;
+static bool ring_types_bodies = false;
 
 static void
 count_relcache_invalidation(Datum arg, Oid relid)
@@ -3620,17 +3630,6 @@ count_relcache_invalidation(Datum arg, Oid relid)
 		return;
 	count_invalidation(OidIsValid(relid) ? (int64) relid : NAMES_ANYTHING);
 	catalog_moved = true;
-	if (using_core_ring && !ring_inval_all)
-	{
-		int			i;
-
-		for (i = 0; i < ring_ninval && ring_inval_rels[i] != relid; i++)
-			;
-		if (!OidIsValid(relid) || (i == ring_ninval && ring_ninval == lengthof(ring_inval_rels)))
-			ring_inval_all = true;
-		else if (i == ring_ninval)
-			ring_inval_rels[ring_ninval++] = relid;
-	}
 }
 
 /*
@@ -5688,6 +5687,128 @@ sweep_tracked(void)
 	kyber_track_sweep(oldest != NULL ? oldest->first_lsn : dctx->reader->EndRecPtr);
 }
 
+#if HAVE_KYBER_CORE
+/* Where the n change entries from p end. */
+static const char *
+ring_after_changes(const char *p, uint32 n, const char *end)
+{
+	for (uint32 i = 0; i < n && p + MAXALIGN(sizeof(KyberRingChangeHeader)) <= end; i++)
+	{
+		KyberRingChangeHeader ch;
+
+		memcpy(&ch, p, sizeof(ch));
+		p += MAXALIGN(sizeof(KyberRingChangeHeader)) + MAXALIGN(ch.old_len) + MAXALIGN(ch.new_len);
+	}
+	return Min(p, end);
+}
+
+/*
+ * What a frame of DDL from this database changed, from the catalog rows it carries, asked as decoding asks it of a
+ * commit (kyber_commit): unless the transaction wrote no catalog row but statistics, or changed only how tables are
+ * stored, the relations its relcache messages named reach the queries that depend on them; a type there before changed
+ * reaches every query, and a table's row type the queries that call a body of their own; either empties the caches
+ * before the next batch runs anything, since a plan PL/pgSQL kept of a function's expression, or a value the planner
+ * folded, holds the type as it was (kyber_types_changed). A frame the ring dropped changes of reaches every query
+ * already. Its rows are read in a transaction of its own between batches, or in the batch's when it catches up.
+ */
+static void
+ring_ddl_frame(const KyberRingTxnHeader *hdr, const char *catalog_ptr, const char *txn_end)
+{
+	KyberCatalogRow *rows;
+	const char *p = catalog_ptr;
+	const char *invals = ring_after_changes(catalog_ptr, hdr->ncatalog, txn_end);
+	int			nrows = 0;
+	bool		own = !IsTransactionState();
+	bool		storage;
+	int			types;
+	MemoryContext old;
+
+	/* Its changes were too many to carry: it reaches every query already (catalog_changed), and could have changed a type. */
+	if (hdr->flags & KYBER_TXN_FLAG_OVERFLOW)
+	{
+		kyber_types_changed(hdr->xid);
+		return;
+	}
+	if (hdr->ncatalog == 0)
+		return;
+	old = MemoryContextSwitchTo(ring_dispatch_cxt);
+	rows = palloc(sizeof(KyberCatalogRow) * hdr->ncatalog * 2);
+	for (uint32 i = 0; i < hdr->ncatalog && p + MAXALIGN(sizeof(KyberRingChangeHeader)) <= txn_end; i++)
+	{
+		KyberRingChangeHeader ch;
+		const char *oldp;
+		const char *newp;
+
+		memcpy(&ch, p, sizeof(ch));
+		oldp = p + MAXALIGN(sizeof(KyberRingChangeHeader));
+		newp = oldp + MAXALIGN(ch.old_len);
+		p = newp + MAXALIGN(ch.new_len);
+		if (p > txn_end)
+			break;
+		if (ch.old_len > 0)
+		{
+			KyberCatalogRow *r = &rows[nrows++];
+
+			memset(r, 0, sizeof(*r));
+			r->catalog = ch.relid;
+			r->row.t_len = ch.old_len;
+			r->row.t_tableOid = ch.relid;
+			ItemPointerSetInvalid(&r->row.t_self);
+			r->row.t_data = (HeapTupleHeader) oldp;
+		}
+		if (ch.new_len > 0 || ch.old_len == 0)
+		{
+			KyberCatalogRow *r = &rows[nrows++];
+
+			memset(r, 0, sizeof(*r));
+			r->catalog = ch.relid;
+			r->made = ch.op == KYBER_OP_INSERT;
+			ItemPointerSetInvalid(&r->row.t_self);
+			if (ch.new_len > 0)
+			{
+				r->row.t_len = ch.new_len;
+				r->row.t_tableOid = ch.relid;
+				r->row.t_data = (HeapTupleHeader) newp;
+			}
+		}
+	}
+	if (own)
+	{
+		SetCurrentStatementStartTimestamp();
+		StartTransactionCommand();
+	}
+	storage = kyber_ring_changes_only_storage(rows, nrows);
+	types = kyber_ring_changes_a_type(rows, nrows);
+	if (own)
+		CommitTransactionCommand();
+	MemoryContextSwitchTo(old);
+	if (!storage)
+	{
+		if (hdr->flags & KYBER_TXN_FLAG_INVAL_ALL)
+			ring_inval_all = true;
+		for (uint32 i = 0; i < hdr->ninval && !ring_inval_all && invals + (i + 1) * sizeof(Oid) <= txn_end; i++)
+		{
+			Oid			relid;
+			int			j;
+
+			memcpy(&relid, invals + i * sizeof(Oid), sizeof(Oid));
+			for (j = 0; j < ring_ninval && ring_inval_rels[j] != relid; j++)
+				;
+			if (j == ring_ninval && ring_ninval == lengthof(ring_inval_rels))
+				ring_inval_all = true;
+			else if (j == ring_ninval)
+				ring_inval_rels[ring_ninval++] = relid;
+		}
+	}
+	if (types == KYBER_TYPE_CHANGE)
+		ring_types_all = true;
+	else if (types == KYBER_ROW_TYPE_CHANGE)
+		ring_types_bodies = true;
+	if (types != KYBER_NO_TYPE_CHANGE)
+		kyber_types_changed(hdr->xid);
+}
+#endif
+
 /* Decodes the WAL flushed so far: each commit reaches the queries it touches. */
 static void
 decode_available(void)
@@ -5740,15 +5861,17 @@ decode_available(void)
 						/* A frame the ring dropped changes of says nothing of what they were. */
 						if (hdr.flags & KYBER_TXN_FLAG_OVERFLOW)
 							catalog_changed = true;
-						/* Its invalidations came before it, and this pass takes them in: they reach the queries that depend on what they name (ring_ddl_reach). */
+						if (changes_ptr > txn_end)
+							changes_ptr = txn_end;
+						/* Its invalidations came before it, and this pass takes them in: what it changed reaches the queries it touches (ring_ddl_reach). */
 						if (hdr.flags & KYBER_TXN_FLAG_DDL)
 						{
 							ring_ddl = true;
 							ring_ddl_xid = hdr.xid;
 							ring_ddl_lsn = ev_lsn;
+							if (hdr.dboid == MyDatabaseId)
+								ring_ddl_frame(&hdr, ring_after_changes(changes_ptr, hdr.nchanges, txn_end), txn_end);
 						}
-						if (changes_ptr > txn_end)
-							changes_ptr = txn_end;
 						for (i = 0; i < hdr.nhits; i++)
 						{
 							uint64		qid;
@@ -5805,8 +5928,12 @@ decode_available(void)
 									continue;
 								if (sq->result != NULL && snapshot_shows(sq, hdr.xid))
 									continue;
-								/* Its frame holds every row it wrote of what sq's last run depended on (ring_complete_from). */
-								complete = sq->ring_complete_xid != 0 && fxid >= sq->ring_complete_xid && !(hdr.flags & (KYBER_TXN_FLAG_DDL | KYBER_TXN_FLAG_OVERFLOW));
+								/*
+								 * Its frame holds every row it wrote of what sq's last run depended on (ring_complete_from). What
+								 * its DDL changed reaches sq as it reaches any query (ring_ddl_reach), a table rewritten with its
+								 * relation's message, and its rows of sq's tables take a run (core_ring_try_delta).
+								 */
+								complete = sq->ring_complete_xid != 0 && fxid >= sq->ring_complete_xid && !(hdr.flags & KYBER_TXN_FLAG_OVERFLOW);
 								/* A WatchLock or a key took the whole of it to sq already. */
 								if (complete && ring_qid_contains(&dispatched, sq->id))
 									continue;
@@ -8883,6 +9010,7 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 			initStringInfo(&capture);
 			kyber_capture_watches(add_catalog_watch);
 			dest.result->depends = kyber_capture_depends(batch, &dest.result->depends_complete);
+			kyber_capture_depends_shape(&dest.result->depends_held, &dest.result->calls_bodies);
 			note_probe_run(dest.result, dest.seed);
 #if HAVE_KYBER_CORE
 			if (using_core_ring && !in_delta_check)
@@ -12203,6 +12331,8 @@ finish_run(LiveQuery *q, RunTurn turn, LiveResult *result, ErrorData *error, Str
 		list_free(q->depends);
 		q->depends = list_copy(result->depends);
 		q->depends_complete = result->depends_complete;
+		q->depends_held = result->depends_held;
+		q->calls_bodies = result->calls_bodies;
 		MemoryContextSwitchTo(was);
 	}
 
@@ -12941,6 +13071,7 @@ run_family(FamilyMember *members, int n, MemoryContext results, instr_time batch
 				check_rerun_limit();
 				/* These have their own reason when the query runs alone. */
 				dest.result->depends = kyber_capture_depends(results, &dest.result->depends_complete);
+				kyber_capture_depends_shape(&dest.result->depends_held, &dest.result->calls_bodies);
 				if (run_invalidated(seen, dest.result->depends, dest.result->depends_complete))
 					elog(ERROR, "kyber: an invalidation arrived during a family's run");
 				if ((q->max_rows > 0 && dest.result->nrows > q->max_rows) || dest.over)
@@ -16104,11 +16235,11 @@ functions_reach(void)
  * result is the one a fresh parse gives.
  */
 /*
- * A frame of DDL on the ring says only that its commit sent invalidations, which it sent before the frame, so that this
- * pass has taken them in: each relation's reaches the queries whose last run depended on it or its storage, as decoding
- * reaches them by the relation messages a commit logged (decoder.c's reach_invalidated). A message of a function, a
- * role or another catalog row sweeps, as anywhere (catalog_invalidation). A query whose relations a run could not all
- * say is reached by any relation's.
+ * The ring's frames of DDL since the last pass reach their queries, as decoding reaches them at each commit
+ * (decoder.c's kyber_commit): a relation a frame's relcache messages named reaches the queries whose last run depended
+ * on it or its storage, a type there before changed reaches every query, and a table's row type the queries whose runs
+ * called a function with a body of its own. A query whose relations a run could not all say is reached by any of
+ * these. The messages came before their frames, and this pass has taken them in.
  */
 static void
 ring_ddl_reach(void)
@@ -16117,18 +16248,19 @@ ring_ddl_reach(void)
 	QueryEntry *qe;
 
 	ring_ddl = false;
-	StartTransactionCommand();
-	if (ring_inval_all || ring_ninval > 0)
+	if (ring_inval_all || ring_ninval > 0 || ring_types_all || ring_types_bodies)
 	{
+		StartTransactionCommand();
 		hash_seq_init(&seq, queries);
 		while ((qe = hash_seq_search(&seq)) != NULL)
 		{
 			LiveQuery  *q = qe->query;
-			bool		reached = ring_inval_all || !q->depends_complete;
+			bool		reached = ring_inval_all || ring_types_all || !q->depends_held ||
+				(ring_types_bodies && q->calls_bodies);
 
 			if (q->dead)
 				continue;
-			if (!reached)
+			if (!reached && ring_ninval > 0)
 			{
 				List	   *rels = with_storage(list_copy(q->depends));
 
@@ -16139,10 +16271,12 @@ ring_ddl_reach(void)
 			if (reached)
 				on_hit(q->id, ring_ddl_xid, ring_ddl_lsn, false);
 		}
+		CommitTransactionCommand();
 	}
 	ring_ninval = 0;
 	ring_inval_all = false;
-	CommitTransactionCommand();
+	ring_types_all = false;
+	ring_types_bodies = false;
 }
 
 static void
