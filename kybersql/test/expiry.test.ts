@@ -682,4 +682,24 @@ describe("expiry and connections", { skip, concurrency: false }, () => {
     await until("the proxy lapsed", 8000, async () => (await count(again, "kyber.proxies")) === 0);
     assert.deepEqual(await again.query("select kyber.renew_proxy($1) as renewed", [token]), [{ renewed: false }]);
   });
+
+  test("with every sweeper slot held, a database left waiting is logged by name, and swept once a slot comes free", async () => {
+    server.restart({ ...quick, "kyber.max_databases": "1" });
+    admin = client(server.url, { max: 2 });
+    // ex_restart's row an hour from its time keeps its sweeper, in the one slot.
+    await until("ex_restart's sweeper in the one slot", 15000, async () => (await sweepers()).join() === "ex_restart");
+    const db = await database("ex_waiting");
+    await db.query("create table t (id int, ends timestamptz)");
+    await db.query("create index on t (ends)");
+    await db.query("select kyber.expiry('t', 'ends')");
+    await db.query("insert into t values (1, now() - interval '1 second')");
+    await until("the waiting database logged", 20000, async () =>
+      /databases? (?:"[^"]+", )*"ex_waiting"(?:, "[^"]+")*(?: and \d+ more)? ha(?:s|ve) no kyber sweeper: kyber.max_databases \(1\) databases with expiry or proxies hold every slot/.test(readFileSync(server.log, "utf8")),
+    );
+    assert.equal(await count(db, "t"), 1, "its expired row stays");
+    server.restart(quick);
+    admin = client(server.url, { max: 2 });
+    const again = client(at("ex_waiting"), { max: 1 });
+    await until("swept once there is a slot", 8000, async () => (await count(again, "t")) === 0);
+  });
 });

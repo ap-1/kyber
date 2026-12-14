@@ -70,6 +70,8 @@
 
 /* How long a sweeper the postmaster was asked for may take to connect before it is taken as failed. */
 #define SWEEPER_START_MS 10000
+/* How long a database waits for a slot before the launcher logs it. */
+#define WAITING_LOG_MS 10000
 /* How long a statement that needs its database empty holds sweepers off, at most, and waits for one to end. */
 #define HOLD_MARK_MS 60000
 #define HOLD_WAIT_MS 10000
@@ -608,6 +610,89 @@ database_takes_sweeper(Oid dboid)
 }
 
 /*
+ * Logs the databases that have waited WAITING_LOG_MS for a slot, once each begins to, and then once a
+ * minute while any still waits: each database with expiry or proxies keeps its sweeper, so with every
+ * slot held one may wait for good. Which of them have any is for a sweeper to find, so the log names
+ * them all. A database that got a slot is forgotten.
+ */
+static void
+log_waiting(List *left, TimestampTz now)
+{
+	typedef struct Waiting
+	{
+		Oid			dboid;
+		TimestampTz since;
+		bool		named;
+	}			Waiting;
+	static Waiting *waiting = NULL;
+	static int	nwaiting = 0;
+	static int	waiting_cap = 0;
+	static TimestampTz logged = 0;
+	MemoryContext cxt = CurrentMemoryContext;
+	StringInfoData names;
+	bool		due = false;
+	int			kept = 0;
+	int			long_waiting = 0;
+	int			i;
+	ListCell   *lc;
+
+	for (i = 0; i < nwaiting; i++)
+		if (list_member_oid(left, waiting[i].dboid))
+			waiting[kept++] = waiting[i];
+	nwaiting = kept;
+	foreach(lc, left)
+	{
+		Oid			dboid = lfirst_oid(lc);
+
+		for (i = 0; i < nwaiting && waiting[i].dboid != dboid; i++)
+			;
+		if (i < nwaiting)
+			continue;
+		if (nwaiting == waiting_cap)
+		{
+			waiting_cap = Max(8, waiting_cap * 2);
+			waiting = waiting ? repalloc(waiting, sizeof(Waiting) * waiting_cap) : MemoryContextAlloc(launcher_cxt, sizeof(Waiting) * waiting_cap);
+		}
+		waiting[nwaiting].dboid = dboid;
+		waiting[nwaiting].since = now;
+		waiting[nwaiting].named = false;
+		nwaiting++;
+	}
+	for (i = 0; i < nwaiting; i++)
+		if (TimestampDifferenceExceeds(waiting[i].since, now, WAITING_LOG_MS) &&
+			(!waiting[i].named || TimestampDifferenceExceeds(logged, now, 60 * 1000)))
+			due = true;
+	if (!due)
+		return;
+	logged = now;
+	StartTransactionCommand();
+	initStringInfo(&names);
+	for (i = 0; i < nwaiting; i++)
+	{
+		char	   *name;
+
+		if (!TimestampDifferenceExceeds(waiting[i].since, now, WAITING_LOG_MS))
+			continue;
+		waiting[i].named = true;
+		if (++long_waiting > 20)
+			continue;
+		name = get_database_name(waiting[i].dboid);
+		appendStringInfo(&names, "%s\"%s\"", long_waiting > 1 ? ", " : "", name ? name : "?");
+	}
+	if (long_waiting > 20)
+		appendStringInfo(&names, " and %d more", long_waiting - 20);
+	ereport(LOG,
+			(errcode(ERRCODE_CONFIGURATION_LIMIT_EXCEEDED),
+			 errmsg_plural("database %s has no kyber sweeper: kyber.max_databases (%d) databases with expiry or proxies hold every slot",
+						   "databases %s have no kyber sweeper: kyber.max_databases (%d) databases with expiry or proxies hold every slot",
+						   long_waiting, names.data, kyber_max_databases),
+			 errdetail("Any rows whose time has passed there, and any proxies that lapsed, stay until a slot comes free."),
+			 errhint("Raise kyber.max_databases and restart.")));
+	CommitTransactionCommand();
+	MemoryContextSwitchTo(cxt);
+}
+
+/*
  * Gives each database asked about a slot while there are slots, and starts a sweeper for each slot
  * that wants one. A database left over waits for a slot that comes free.
  */
@@ -675,6 +760,7 @@ start_sweepers(List **asking)
 	list_free(*asking);
 	*asking = left;
 	pfree(placed);
+	log_waiting(left, now);
 
 	for (i = 0; i < nstart; i++)
 	{
@@ -759,12 +845,22 @@ kyber_launcher_main(Datum arg)
 			ProcessConfigFile(PGC_SIGHUP);
 		}
 		SpinLockAcquire(&sweep->mutex);
-		rescan = sweep->rescan && asking == NIL;
-		if (rescan)
-			sweep->rescan = false;
+		rescan = sweep->rescan;
+		sweep->rescan = false;
 		SpinLockRelease(&sweep->mutex);
+		/* Those already waiting keep their place. */
 		if (rescan)
-			asking = every_database();
+		{
+			List	   *all = every_database();
+			ListCell   *lc;
+			MemoryContext old = MemoryContextSwitchTo(launcher_cxt);
+
+			foreach(lc, all)
+				if (!list_member_oid(asking, lfirst_oid(lc)))
+					asking = lappend_oid(asking, lfirst_oid(lc));
+			list_free(all);
+			MemoryContextSwitchTo(old);
+		}
 		start_sweepers(&asking);
 		/* Each second as well: a sweeper that never came up is let go, and one with no room is tried again. */
 		(void) WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH, 1000, PG_WAIT_EXTENSION);
