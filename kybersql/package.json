@@ -26,6 +26,14 @@
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
     },
+    "./drizzle": {
+      "types": "./dist/drizzle.d.ts",
+      "default": "./dist/drizzle.js"
+    },
+    "./kysely": {
+      "types": "./dist/kysely.d.ts",
+      "default": "./dist/kysely.js"
+    },
     "./package.json": "./package.json"
   },
   "types": "./dist/index.d.ts",
@@ -47,15 +55,26 @@
     "postgres": "4.1.1"
   },
   "peerDependencies": {
-    "@types/node": ">=18.18.0"
+    "@types/node": ">=18.18.0",
+    "drizzle-orm": ">=0.45.2 <0.46",
+    "kysely": ">=0.28.17 <0.30"
   },
   "peerDependenciesMeta": {
     "@types/node": {
+      "optional": true
+    },
+    "drizzle-orm": {
+      "optional": true
+    },
+    "kysely": {
       "optional": true
     }
   },
   "devDependencies": {
     "@types/node": "^26.6.1",
+    "drizzle-orm": "0.45.4",
+    "kysely": "0.29.9",
+    "kysely-postgres-js": "5.1.0",
     "typescript": "^7.1.0-dev.20260918.1"
   },
   "devEngines": {

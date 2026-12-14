@@ -358,6 +358,45 @@ A live query is one `SELECT`, and refuses what no commit can report, with the re
 
 The worker's first slot in a database waits for every transaction running then to end. `onWaiting` hears what it waits for while that lasts, with the blockers it may name; without it, the wait is a process warning.
 
+### Drizzle and Kysely
+
+To watch a Drizzle query, pass it through `live` from `kybersql/drizzle`. Each row comes back as Drizzle returns it:
+
+```ts
+import { eq, placeholder } from "drizzle-orm";
+import { drizzle } from "drizzle-orm/postgres-js";
+import { live } from "kybersql/drizzle";
+
+const db = drizzle(sql, { schema });
+
+await using open = await sql.watch(live(db.select().from(todos).where(eq(todos.done, false)).orderBy(todos.id)));
+await using home = await sql.watch(live(db.query.lists.findFirst({ where: eq(lists.id, 1), with: { todos: true } })));
+
+const inList = db.select().from(todos).where(eq(todos.listId, placeholder("list"))).orderBy(todos.id);
+await using mine = await sql.watch(live(inList, { placeholders: { list: 1 } }));
+```
+
+Like any `drizzle(sql)`, it makes the client read dates and times as strings, which Drizzle's columns then map. A Drizzle query can be watched from any kybersql client, so give queries that expect a `Date` a client of their own.
+
+To watch a Kysely select, build it with `liveQueries(db)` from `kybersql/kysely`. Its rows are mapped by the database's plugins:
+
+```ts
+import { CamelCasePlugin, Kysely } from "kysely";
+import { PostgresJSDialect } from "kysely-postgres-js";
+import { live, liveQueries } from "kybersql/kysely";
+
+const db = liveQueries(new Kysely<Database>({ dialect: new PostgresJSDialect({ postgres: sql }), plugins: [new CamelCasePlugin()] }));
+
+await using latest = await sql.watch(live(db.selectFrom("todos").select(["id", "listId"]).orderBy("id", "desc").limit(10)));
+```
+
+`drizzle-orm` 0.45 and `kysely` 0.28.17 through 0.29 are optional peers. Each one refuses what it can't map, with the reason:
+
+| | Watched | Refused |
+| --- | --- | --- |
+| Drizzle | `db.select()` and its joins, set operations, `$with` and subqueries; `db.query.*.findMany` and `findFirst` | `db.$count()` (select `count()` instead), a prepared query (pass `placeholders` instead), writes, `db.execute()`, Drizzle 1.0 |
+| Kysely | Selects, with `CamelCasePlugin`, `ParseJSONResultsPlugin` and the plugins that only change the SQL | Writes, and any other plugin that maps results: build those selects from `liveQueries(db.withoutPlugins())` |
+
 ### Shared subscriptions
 
 Within a client, `.watch()` and `.changes()` share one subscription for the same query, parameters and identity:
@@ -369,7 +408,7 @@ socket.on("close", () => live.close());           // the last close() unsubscrib
 await sql.watch(roomMessages, { room }, { share: false });   // a subscription of its own
 ```
 
-Each handle has its own `data`, events, readers, `runCount`, `repairCount` and `close()`, and its rows are objects of its own. A handle that joins a subscription already running starts from a result that reflects every commit before its `watch()`, as `sync()` would. A query is the same where its text, parameters, `sql.as()` identity and decoder are: a Standard Query shares with the same query object, and SQL written by hand with the same text and values. Handles with different `key` functions share the subscription and get the events of their own key, so a key must be a function of the row alone.
+Each handle has its own `data`, events, readers, `runCount`, `repairCount` and `close()`, and its rows are objects of its own. A handle that joins a subscription already running starts from a result that reflects every commit before its `watch()`, as `sync()` would. A query is the same where its text, parameters, `sql.as()` identity and decoder are: a Standard Query shares with the same query object, SQL written by hand with the same text and values, and a Drizzle or Kysely select with the same columns and plugins, however often it is built. Handles with different `key` functions share the subscription and get the events of their own key, so a key must be a function of the row alone.
 
 ### Paging
 

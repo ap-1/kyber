@@ -56,6 +56,21 @@ jobs:
           npm ls --depth=0
           node node_modules/typescript/bin/tsc -p .
           cp tsconfig.json package.json out/
+      - name: A fresh project with Drizzle and Kysely type-checks the README's ORM examples, with errors only in Drizzle's own declarations
+        run: |
+          consumer="$RUNNER_TEMP/orm"
+          mkdir -p "$consumer" && cd "$consumer"
+          echo '{ "name": "consumer", "private": true, "type": "module" }' > package.json
+          cp "$GITHUB_WORKSPACE"/packaging/test/orm.ts .
+          cp "$GITHUB_WORKSPACE"/packaging/test/orm.tsconfig.json tsconfig.json
+          npm install --no-audit --no-fund "$GITHUB_WORKSPACE"/kybersql/kybersql-*.tgz drizzle-orm@0.45.4 kysely@0.29.9 kysely-postgres-js@5.1.0 typescript @types/node
+          npm ls --depth=0
+          # drizzle-orm 0.45's own declarations fail under skipLibCheck: false, in every dialect's files, some on drivers that are not installed. Those errors are allowed; any other fails the step.
+          node node_modules/typescript/bin/tsc -p . > tsc.txt || true
+          if grep 'error TS' tsc.txt | grep -v '^node_modules/drizzle-orm/'; then exit 1; fi
+          echo "### drizzle-orm's own declarations, under skipLibCheck: false: $(grep -c 'error TS' tsc.txt) errors" >> "$GITHUB_STEP_SUMMARY"
+          node node_modules/typescript/bin/tsc -p . --skipLibCheck
+          cp tsconfig.json package.json out/
       - name: The driver's tests, compiled for the oldest Node
         working-directory: kybersql
         run: |
@@ -73,6 +88,11 @@ jobs:
         with:
           name: kybersql-readme
           path: ${{ runner.temp }}/consumer/out/
+          retention-days: 3
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: kybersql-orm
+          path: ${{ runner.temp }}/orm/out/
           retention-days: 3
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -267,6 +287,10 @@ jobs:
           path: readme
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
+          name: kybersql-orm
+          path: orm
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
           name: kybersql-node-floor-tests
           path: kybersql/build-node
       - name: Postgres 18 from PGDG, with the .deb, in a test cluster
@@ -290,6 +314,12 @@ jobs:
           "$FLOOR/node" readme.js
           "$FLOOR/node" first-change.mjs
           echo "- Node ${{ matrix.node }}: every README example ran, and a live query reached its first change" >> "$GITHUB_STEP_SUMMARY"
+      - name: The README's Drizzle and Kysely examples, from the packed package
+        if: ${{ matrix.node == '22.0.0' }}
+        run: |
+          cd orm
+          PATH="$FLOOR:$PATH" npm install --no-audit --no-fund --loglevel=error ../pkg/kybersql-*.tgz > /dev/null
+          "$FLOOR/node" orm.js
       - name: Below the floor, the README's `await using` fails, and only it
         if: ${{ matrix.below != '' }}
         run: |
