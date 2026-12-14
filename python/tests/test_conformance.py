@@ -28,7 +28,7 @@ def test_digest(case):
 @pytest.mark.parametrize("case", load("diff.json"), ids=lambda c: c["case"])
 def test_diff(case):
     events = [
-        {k: v for k, v in (("kind", e.kind), ("index", e.index), ("from", e.from_), ("oldIndex", e.old_index), ("newIndex", e.new_index)) if v != -1}
+        {k: v for k, v in (("kind", e.kind), ("index", e.index), ("from", e.from_), ("oldIndex", e.old_index), ("newIndex", e.new_index), ("same", e.same or -1)) if v != -1}
         for e in diff(case["old_ids"], case["old_sigs"], case["new_ids"], case["new_sigs"])
     ]
     assert events == case["events"]

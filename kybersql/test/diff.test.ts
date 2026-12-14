@@ -56,7 +56,7 @@ describe("the edits between two results", () => {
     for (const [what, from, to] of moves) {
       const next = [...rows];
       next.splice(to, 0, ...next.splice(from, 1));
-      assert.deepEqual(applied(rows, rows, next, next), [{ kind: "changed", index: to, from, oldIndex: from, newIndex: to }], what);
+      assert.deepEqual(applied(rows, rows, next, next), [{ kind: "changed", index: to, from, oldIndex: from, newIndex: to, same: true }], what);
     }
   });
 
@@ -134,7 +134,7 @@ describe("the edits between two results", () => {
       const distinct = (ids: string[]) => ids.map((id, i) => JSON.stringify([id, ids.slice(0, i).filter((x) => x === id).length]));
       assert.deepEqual(edits, diff(distinct(a), old, distinct(b), next));
     }
-    assert.deepEqual(applied(["a", "a", "b"], ["1", "2", "3"], ["b", "a", "a"], ["3", "1", "2"]), [{ kind: "changed", index: 0, from: 2, oldIndex: 2, newIndex: 0 }]);
+    assert.deepEqual(applied(["a", "a", "b"], ["1", "2", "3"], ["b", "a", "a"], ["3", "1", "2"]), [{ kind: "changed", index: 0, from: 2, oldIndex: 2, newIndex: 0, same: true }]);
   });
 });
 
@@ -306,7 +306,7 @@ describe("the edits from a result's own", () => {
     const before = rows(1000);
     const after = [...before];
     after.splice(100, 0, ...after.splice(900, 1));
-    assert.deepEqual(followed(before, after, runEdits(before, after)), [{ kind: "changed", index: 100, from: 900, oldIndex: 900, newIndex: 100 }]);
+    assert.deepEqual(followed(before, after, runEdits(before, after)), [{ kind: "changed", index: 100, from: 900, oldIndex: 900, newIndex: 100, same: true }]);
   });
 
   test("a row changed in place behind one that waits to move, and two rows that change and trade places", () => {

@@ -1527,7 +1527,7 @@ export class LiveManager {
   #follow<T>(sub: Subscription<T>, prev: State<T>, run: Run, read: Script, txids: string[]): void {
     const added = read.added as Text[];
     const addSigs = added.map((r) => prev.shape + rowText(r));
-    // Every row placed, a moved one decoded again as a changed row is, in their new order.
+    // Every row placed, in their new order. A moved one is decoded too, though its handles keep the object it was, since a move carries no new text (`same`).
     const fresh: Fresh = { rows: read.placed.map((p) => run.rows[p.at]!), at: new Map(read.placed.map((p, i) => [p.at, i])) };
     const decoded = sub.statement.decode(fresh.rows, run.fields);
     if (!Array.isArray(decoded) || decoded.length !== fresh.rows.length) throw new LiveError("A live query's decode returned a list whose length is not the number of rows");
@@ -1633,8 +1633,8 @@ export class LiveManager {
         : () => ({});
     const rows = h.current as unknown[];
     const events: LiveEvent<T>[] = [];
-    // The rows each edit adds, decoded in the edits' order, and then every splice at once.
-    const added = edits.map((e) => (e.kind === "removed" ? undefined : take(e.newIndex)));
+    // The rows each edit adds, decoded in the edits' order, and then every splice at once. A row that only moved keeps the object it was, but in a result read again, whose every row is new.
+    const added = edits.map((e) => (e.kind === "removed" ? undefined : e.kind === "changed" && e.same && !resynced ? rows[e.oldIndex] : take(e.newIndex)));
     const splices: Splice<unknown>[] = [];
     edits.forEach((e, i) => {
       if (e.kind === "removed") splices.push({ at: e.index, insert: false });

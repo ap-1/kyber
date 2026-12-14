@@ -182,7 +182,7 @@ Rows match by their whole content, so an update arrives as a removal and an addi
 
 ### Turning edits into row events
 
-The protocol carries edits on whole rows. Events keyed by the user's own identity, `added`, `changed` and `removed` with Firestore's index counting, are the client's to compute, from the last rows and the new ones (`kybersql/src/diff.ts`).
+The protocol carries edits on whole rows. Events keyed by the user's own identity, `added`, `changed` and `removed` with Firestore's index counting, are the client's to compute, from the last rows and the new ones (`kybersql/src/diff.ts`). A `changed` edit marked `same` moves a row whose content is as it was, so kybersql keeps the object that row was.
 
 ## Checking each result
 

@@ -6,7 +6,7 @@
 export type Edit =
   | { kind: "removed"; index: number; oldIndex: number }
   | { kind: "added"; index: number; newIndex: number }
-  | { kind: "changed"; index: number; from: number; oldIndex: number; newIndex: number };
+  | { kind: "changed"; index: number; from: number; oldIndex: number; newIndex: number; same?: true };
 
 /** A removal, or an insertion of `row`, at an index into the list as the splices before it left it. */
 export type Splice<R> = { at: number; insert: false } | { at: number; insert: true; row: R };
@@ -96,7 +96,7 @@ function rising(seq: readonly number[]): boolean[] {
 /**
  * The edits that turn the old rows into the new. `oldIds` and `newIds` identify rows, `oldSigs` and
  * `newSigs` are their contents: a row whose identity stays and whose content changes is `changed`,
- * and so is a row that moved. As few rows move as can: the longest run of rows already in their new
+ * and so is a row that moved, `same` where its content is as it was. As few rows move as can: the longest run of rows already in their new
  * order stays, so one row moved, to either end, is one edit, whatever lies between.
  */
 export function diff(oldIds: readonly string[], oldSigs: readonly string[], newIds: readonly string[], newSigs: readonly string[]): Edit[] {
@@ -148,7 +148,7 @@ export function diff(oldIds: readonly string[], oldSigs: readonly string[], newI
         const j = cur.indexOf(i, i + 1);
         cur.splice(j, 1);
         cur.splice(i, 0, i);
-        edits.push({ kind: "changed", index: i, from: j, oldIndex: oldOf[i]!, newIndex: i });
+        edits.push({ kind: "changed", index: i, from: j, oldIndex: oldOf[i]!, newIndex: i, ...(oldSigs[oldOf[i]!] === newSigs[i] ? { same: true as const } : {}) });
         continue;
       }
     }
@@ -161,7 +161,7 @@ export function diff(oldIds: readonly string[], oldSigs: readonly string[], newI
       cur.splice(to, 0, other);
       placed[other] = 1;
       moved[other] = 1;
-      edits.push({ kind: "changed", index: to, from: i, oldIndex: oldOf[other]!, newIndex: other });
+      edits.push({ kind: "changed", index: to, from: i, oldIndex: oldOf[other]!, newIndex: other, ...(oldSigs[oldOf[other]!] === newSigs[other] ? { same: true as const } : {}) });
     }
     if (!moved[i] && oldSigs[oldOf[i]!] !== newSigs[i]) edits.push({ kind: "changed", index: i, from: i, oldIndex: oldOf[i]!, newIndex: i });
   }
@@ -251,7 +251,7 @@ function below(sorted: readonly number[], x: number): number {
  * in its order: `diff`'s, for the cost of the rows they name rather
  * than the length of the result. A row removed and a row added of one identity are one row,
  * changed where it stands when it keeps its place among the rows that stay, else moved; a row
- * moved is changed, its content the same. Removals go from the end, then each new index in order,
+ * moved is changed, its content the same, and `same` says so for it and for a pair whose content is. Removals go from the end, then each new index in order,
  * a row that moves going straight to its place, so a row that waits to move later sits among the
  * placed ones until it does: each edit's indexes count it there.
  */
@@ -342,7 +342,8 @@ export function follow(oldIds: readonly string[], oldSigs: readonly string[], go
       // Before it: the rows that stay ahead of it in the old list, the rows placed after each of them so far, and the rows waiting ahead of it.
       const from = (next <= at ? next : m + at - settled) + waiting(k);
       for (let t = k + 1; t <= moves.length; t += t & -t) tree[t]!--;
-      edits.push({ kind: "changed", index: at + waitingBefore(settled), from, oldIndex: moves[k]!.old, newIndex: at });
+      const row = moves[k]!;
+      edits.push({ kind: "changed", index: at + waitingBefore(settled), from, oldIndex: row.old, newIndex: at, ...(row.sig === undefined || row.sig === oldSigs[row.old] ? { same: true as const } : {}) });
     }
   }
   return edits;

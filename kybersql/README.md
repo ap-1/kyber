@@ -276,6 +276,18 @@ await live.awaitTxId(txid);                       // …and this one, once it co
 await live.close();                               // or `await using`, or the signal
 ```
 
+A list's `data` is one array for the life of the live query, edited in place. A row whose values a commit changes is a new object, and every other row keeps its own, even one that moved:
+
+```ts
+const list = live.data, row = list[3], other = list[0];
+// a commit changes row 3, and nothing else
+live.data === list;     // true: the list is edited in place
+live.data[3] === row;   // false: a changed row is a new object
+live.data[0] === other; // true
+```
+
+A one-row result, `null`, or a value such as a count is replaced when it changes. `onValue` gets a new array each time, and `initialData` never changes. A result read again (a batch's `resynced`) keeps its array, but every row in it is a new object.
+
 A `watch()` rejects with the query's error, or with a refusal (below). Then every commit that changes the result is delivered, in order, to the handlers, to `data`, and to the handle's readers; the first result is no event. Nothing is delivered before the handle is out, so a handler can use it, and a reader started on it misses no change. With several `watch()`es awaited together (`Promise.all`), a handler can run before the others resolve.
 
 The live queries of one client that a commit reached deliver it together, so its handlers see the commit in all of them at once. A cheap query waits for a slower one, up to 50 ms, and one whose runs take 10 ms or more delivers on its own. A commit whose queries on one client take longer than 50 ms to run between them can arrive in more than one delivery ([../docs/design.md](../docs/design.md#delivery)). To deliver each commit as soon as one query has it:

@@ -19,6 +19,8 @@ class Edit:
     new_index: int = -1
     #: For a change, where the row was in the list as the events before it left it.
     from_: int = -1
+    #: For a row that moved, whether its content is as it was.
+    same: bool = False
 
 
 def _occurrences(ids: Sequence[Hashable]) -> list[tuple[Hashable, int]]:
@@ -94,7 +96,7 @@ def diff(old_ids: Sequence[Hashable], old_sigs: Sequence[Hashable], new_ids: Seq
                 j = cur.index(i, i + 1)
                 del cur[j]
                 cur.insert(i, i)
-                edits.append(Edit("changed", i, old_index=old_of[i], new_index=i, from_=j))
+                edits.append(Edit("changed", i, old_index=old_of[i], new_index=i, from_=j, same=old_sigs[old_of[i]] == new_sigs[i]))
                 continue
         # A row that stays, with rows before it that belong later: each goes to its place among the rows placed.
         while cur[i] != i:
@@ -105,7 +107,7 @@ def diff(old_ids: Sequence[Hashable], old_sigs: Sequence[Hashable], new_ids: Seq
             cur.insert(to, other)
             placed[other] = True
             moved[other] = True
-            edits.append(Edit("changed", to, old_index=old_of[other], new_index=other, from_=i))
+            edits.append(Edit("changed", to, old_index=old_of[other], new_index=other, from_=i, same=old_sigs[old_of[other]] == new_sigs[other]))
         if not moved[i] and old_sigs[old_of[i]] != new_sigs[i]:
             edits.append(Edit("changed", i, old_index=old_of[i], new_index=i, from_=i))
     return edits
