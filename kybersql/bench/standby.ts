@@ -3,6 +3,7 @@
 // One commit at a time, no sync on the timed path. CPU is per commit, not per row.
 // COUNTS (100,1000,10000) and SHAPES (all) pick the runs; NOISE=<commits a second> keeps
 // replay busy with writes to a table no live query reads, so probes meet replay mid-record.
+// PRIMARY=1 watches on the primary instead, for the same shapes there. STEPS (400) is how many commits are timed.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { Postgres } from "../src/index.ts";
@@ -11,12 +12,15 @@ import { standbyFor } from "../test/standby.ts";
 const url = process.env.KYBER_TEST_PG;
 const replica = url && standbyFor(url);
 if (!url || !replica) throw new Error("Set KYBER_TEST_PG and KYBER_TEST_LIVE");
-const sql = new Postgres(url, { max: 8, watchUrl: replica.url });
-const state = async () => JSON.parse((await replica.worker.query<{ s: string }>("select kyber.server() as s"))[0]!.s);
+const onPrimary = process.env.PRIMARY === "1";
+const sql = new Postgres(url, { max: 8, ...(!onPrimary && { watchUrl: replica.url }) });
+const worker = onPrimary ? new Postgres(url, { max: 1 }) : replica.worker;
+const state = async () => JSON.parse((await worker.query<{ s: string }>("select kyber.server() as s"))[0]!.s);
 const cpu = (pid: number) => Number(readFileSync(`/proc/${pid}/schedstat`, "utf8").split(" ")[0]) / 1000;
 const counts = (process.env.COUNTS ?? "100,1000,10000").split(",").map(Number);
 const shapes = process.env.SHAPES?.split(",");
 const noise = Number(process.env.NOISE ?? 0);
+const steps = Number(process.env.STEPS ?? 400);
 await sql.query("create role standby_bench");
 await sql.query("create table sb_noise(id int primary key, v int not null)");
 await sql.query("insert into sb_noise select g, 0 from generate_series(0, 999) g");
@@ -28,7 +32,7 @@ const noiseDone = (async () => {
     await new Promise((r) => setTimeout(r, Math.max(0, next - performance.now())));
   }
 })();
-console.log("queries shape cpu_us first_ms_p50 first_ms_p95 last_ms_p50 last_ms_p99 deltas probes reruns families replay_waits replay_misses conflicts");
+console.log("queries shape cpu_us first_ms_p50 first_ms_p95 last_ms_p50 last_ms_p99 deltas probes reruns families checks scrubs turns replay_waits replay_misses conflicts");
 for (const count of counts) {
   for (const shape of count === 100 ? ["large"] : ["batch", "list", "filter", "group", "limit", "move", "join", "rls", "one"]) {
     if (shapes && !shapes.includes(shape)) continue;
@@ -84,7 +88,7 @@ for (const count of counts) {
     const start = await state();
     const t = cpu(start.worker);
     const first = [], last = [];
-    for (let i = 100; i < 500; i++) {
+    for (let i = 100; i < 100 + steps; i++) {
       const [a, b] = await step(i);
       first.push(a);
       last.push(b);
@@ -97,8 +101,9 @@ for (const count of counts) {
     assert.ok(lives.every((l) => l.repairCount === 0));
     first.sort((a, b) => a - b);
     last.sort((a, b) => a - b);
-    console.log(count, shape, (spent / 400).toFixed(1), first[199]!.toFixed(3), first[379]!.toFixed(3), last[199]!.toFixed(3), last[395]!.toFixed(3),
-      end.deltas - start.deltas, end.probes - start.probes, end.reruns - start.reruns, end.families - start.families,
+    const at = (xs: number[], q: number) => xs[Math.floor(q * xs.length)]!.toFixed(3);
+    console.log(count, shape, (spent / steps).toFixed(1), at(first, 0.5), at(first, 0.95), at(last, 0.5), at(last, 0.99),
+      end.deltas - start.deltas, end.probes - start.probes, end.reruns - start.reruns, end.families - start.families, end.delta_checks - start.delta_checks, end.scrubs - start.scrubs, (end.turns ?? 0) - (start.turns ?? 0),
       (end.replay_waits ?? 0) - (start.replay_waits ?? 0), (end.replay_misses ?? 0) - (start.replay_misses ?? 0), end.conflicts - start.conflicts);
     await Promise.all(lives.map((l) => l.close()));
     await sql.query("drop table sb_rows, sb_owners");
@@ -108,5 +113,6 @@ noisy = false;
 await noiseDone;
 await sql.query("drop table sb_noise");
 await sql.query("drop role standby_bench");
-await replica.worker.end();
+await worker.end();
+if (onPrimary) await replica.worker.end();
 await sql.end();
