@@ -2938,21 +2938,22 @@ ring_reads_rel(LiveQuery *q, Oid relid)
 }
 
 /*
- * Whether a frame that reached q has a change its filters do not refuse: a row of a table a filter weighs, either
- * version of which passes it, or any change to a table q read that none weighs. A frame with no change to a table q
- * read reached it by what this cannot tell, and does.
+ * Whether a frame has a change q's filters do not refuse: a row of a table a filter weighs, either version of which
+ * passes it, or any change to a table q read that none weighs. A frame that `reached` q, by a WatchLock or a table q
+ * read, and has no change to a table q read reached it by what this cannot tell, and does. One the settle step weighs
+ * reached it by nothing but its commit's place, and carries every row it wrote of q's tables: with no such change, it
+ * wrote nothing q read.
  */
 static bool
-core_ring_hit_matches(int64 qid, const KyberRingTxnHeader *hdr, const char *changes_ptr, const char *txn_end)
+core_ring_frame_matches(LiveQuery *q, const KyberRingTxnHeader *hdr, const char *changes_ptr, const char *txn_end, bool reached)
 {
-	LiveQuery  *q = get_query(qid);
 	const char *p = changes_ptr;
 	uint32		i;
 	bool		matched = false;
 	bool		saw_read = false;
 	MemoryContext old;
 
-	if (q == NULL || q->dead || q->hybrid_filter == NULL)
+	if (q == NULL || q->dead || (reached && q->hybrid_filter == NULL))
 		return true;
 	if ((hdr->flags & (KYBER_TXN_FLAG_DDL | KYBER_TXN_FLAG_OVERFLOW)) || hdr->nchanges == 0)
 		return true;
@@ -3048,7 +3049,13 @@ core_ring_hit_matches(int64 qid, const KyberRingTxnHeader *hdr, const char *chan
 	}
 	MemoryContextSwitchTo(old);
 	MemoryContextReset(ring_filter_cxt);
-	return matched || !saw_read;
+	return matched || (reached && !saw_read);
+}
+
+static bool
+core_ring_hit_matches(int64 qid, const KyberRingTxnHeader *hdr, const char *changes_ptr, const char *txn_end)
+{
+	return core_ring_frame_matches(get_query(qid), hdr, changes_ptr, txn_end, true);
 }
 #endif
 static MemoryContext delta_cxt = NULL;
@@ -6611,16 +6618,15 @@ decode_available(void)
 								/* A WatchLock or a key took the whole of it to sq already. */
 								if (complete && ring_qid_contains(&dispatched, sq->id))
 									continue;
-								if (hdr.nchanges == 0)
-								{
-									/* It wrote none of those tables. */
-									if (!complete)
-										on_hit(sq->id, hdr.xid, ev_lsn, false);
-								}
-								else if (core_ring_hit_matches(sq->id, &hdr, changes_ptr, txn_end))
+								/* One that can lack rows of a table sq's run depended on reaches it, as settle_hit has it. */
+								if (!complete)
+									on_hit(sq->id, hdr.xid, ev_lsn, false);
+								else if (hdr.nchanges == 0)
+									continue;	/* It wrote none of those tables. */
+								else if (core_ring_frame_matches(sq, &hdr, changes_ptr, txn_end, false))
 								{
 									bool		none = false;
-									bool		as_delta = complete && core_ring_try_delta(sq, &hdr, changes_ptr, txn_end, ev_lsn, true, &none);
+									bool		as_delta = core_ring_try_delta(sq, &hdr, changes_ptr, txn_end, ev_lsn, true, &none);
 
 									if (!none)
 										on_hit(sq->id, hdr.xid, ev_lsn, as_delta);
