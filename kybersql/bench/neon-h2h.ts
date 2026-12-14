@@ -156,20 +156,42 @@ async function range(N: number) {
   if (perf) await sleep(1500);
   const a0 = await server(); const ac = cpu(w); const cc = process.cpuUsage(); const wcpu: number[] = [], ccpu: number[] = []; const bytes0 = received;
   const series = process.env.H2H_SERIES === "1"; const steps: object[] = [];
+  // H2H_INFLIGHT=k: k writes at once, each to a row of its own, so that commits arrive while a batch runs. Each write's figures are its own; the CPU is shared among them.
+  const inflight = Number(process.env.H2H_INFLIGHT ?? 1);
   for (let i = 0; i < reps; i++) for (const sc of [T(N) + 5, 1 + rand(2000)]) {
     const before = series ? await server() : null;
     const w0 = cpu(w), c0 = process.cpuUsage();
-    const tx = await commit((t) => t.unsafe("update ritems set score = $1 where id = 7", [sc]));
-    const ats = await Promise.all(recs.map((r) => arrival(r, tx.txid, 60000)));
-    const ok = ats.filter((x): x is number => x != null).map((x) => x - tx.tAck); amiss += ats.length - ok.length;
-    first.push(Math.min(...ok)); last.push(Math.max(...ok));
-    wcpu.push((cpu(w) - w0) * 1000); const c1 = process.cpuUsage(c0); ccpu.push((c1.user + c1.system) / 1000);
+    const txs = await Promise.all(Array.from({ length: inflight }, (_, j) => commit((t) => t.unsafe("update ritems set score = $1 where id = $2", [sc, 7 + j]))));
+    for (const tx of txs) {
+      const ats = await Promise.all(recs.map((r) => arrival(r, tx.txid, 60000)));
+      const ok = ats.filter((x): x is number => x != null).map((x) => x - tx.tAck); amiss += ats.length - ok.length;
+      first.push(Math.min(...ok)); last.push(Math.max(...ok));
+    }
+    wcpu.push(((cpu(w) - w0) * 1000) / inflight); const c1 = process.cpuUsage(c0); ccpu.push((c1.user + c1.system) / 1000 / inflight);
     if (before) steps.push(Object.fromEntries(Object.entries(diff(before, await server())).filter(([, v]) => v)));
   }
   const cdone = process.cpuUsage(cc);
   if (perf) { (await import("node:child_process")).execSync(`sudo pkill -INT -P ${perf.pid}`); await new Promise((r) => perf.on("exit", r)); }
   if (prof) await new Promise<void>((r) => prof.post("Profiler.stop", (_e: any, res: any) => { writeFileSync(process.env.H2H_PROF!, JSON.stringify(res.profile)); r(); }));
-  out.allMatch = { first: stats(first), last: stats(last), ...(series && { lastSeries: last.map((x) => Math.round(x * 100) / 100), workerSeries: wcpu.map((x) => Math.round(x * 100) / 100), counterSeries: steps }), miss: amiss, poll: POLL, workerCpuMsPerWrite: stats(wcpu), clientCpuMsPerWrite: stats(ccpu), workerCpuMsTotal: Math.round((cpu(w) - ac) * 1e5) / 100, clientCpuMsTotal: Math.round((cdone.user + cdone.system) / 10) / 100, ...(BYTES && { bytesPerWrite: Math.round((received - bytes0) / (2 * reps)) }), perWrite: Object.fromEntries(Object.entries(diff(a0, await server())).map(([k, v]) => [k, (v as number) / (2 * reps)])) };
+  out.allMatch = { inflight, first: stats(first), last: stats(last), ...(series && { lastSeries: last.map((x) => Math.round(x * 100) / 100), workerSeries: wcpu.map((x) => Math.round(x * 100) / 100), counterSeries: steps }), miss: amiss, poll: POLL, workerCpuMsPerWrite: stats(wcpu), clientCpuMsPerWrite: stats(ccpu), workerCpuMsTotal: Math.round((cpu(w) - ac) * 1e5) / 100, clientCpuMsTotal: Math.round((cdone.user + cdone.system) / 10) / 100, ...(BYTES && { bytesPerWrite: Math.round((received - bytes0) / (2 * reps * inflight)) }), perWrite: Object.fromEntries(Object.entries(diff(a0, await server())).map(([k, v]) => [k, (v as number) / (2 * reps * inflight)])) };
+  // H2H_STREAM=<seconds>: H2H_INFLIGHT writers, each committing to a row of its own H2H_STREAM_GAP ms (200) after its last commit returns, none waiting for a delivery, so commits keep arriving while batches run.
+  const streamFor = Number(process.env.H2H_STREAM ?? 0);
+  if (streamFor > 0) {
+    const gap = Number(process.env.H2H_STREAM_GAP ?? 200);
+    const s0 = await server(); const sc0 = cpu(w); const acks: { txid: string; tAck: number }[] = []; const rb0 = recs.map((r) => r.batches.length);
+    const until = performance.now() + streamFor * 1000;
+    await Promise.all(Array.from({ length: inflight }, async (_, j) => {
+      for (let n = 0; performance.now() < until; n++) {
+        acks.push(await commit((t) => t.unsafe("update ritems set score = $1 where id = $2", [n % 2 === 0 ? T(N) + 5 : 1 + rand(2000), 7 + j])));
+        await sleep(gap);
+      }
+    }));
+    await settle(recs);
+    // Every write moves its row into or out of every query's range, so each reaches all of them.
+    const lastOf = acks.map((a) => { let last = -Infinity; for (const r of recs) { const t = r.arrivals.get(a.txid); if (t === undefined) return null; if (t > last) last = t; } return last - a.tAck; });
+    const ok = lastOf.filter((x): x is number => x != null);
+    out.stream = { writers: inflight, seconds: streamFor, gapMs: gap, writes: acks.length, last: stats(ok), miss: lastOf.length - ok.length, resyncedBatches: recs.reduce((a, r, i) => a + r.batches.slice(rb0[i]).filter((b) => b.resynced).length, 0), workerCpuMsPerWrite: Math.round(((cpu(w) - sc0) / acks.length) * 1e5) / 100, perWrite: Object.fromEntries(Object.entries(diff(s0, await server())).map(([k, v]) => [k, Math.round(((v as number) / acks.length) * 100) / 100])) };
+  }
   await closeAll(recs); await client.end(); relay?.close();
   emit(out);
 }
