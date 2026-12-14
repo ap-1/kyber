@@ -1098,14 +1098,17 @@ group_var(Query *q, Node *expr)
 /*
  * Whether two values of this type that its equality calls equal are the same bytes, so that a key's bytes say which group: what a B-tree may deduplicate by (its operator class's equalimage function). numeric is not, where 1.0 equals 1.00; nor a float, for its zeros, or text under a collation that is not deterministic.
  */
-bool
-kyber_equal_is_identical(Oid type, Oid collation)
+static bool
+equal_is_identical(Oid type, int32 typmod, Oid collation)
 {
-	Oid			base = getBaseType(type);
+	Oid			base = getBaseTypeAndTypmod(type, &typmod);
 	Oid			opclass;
 	Oid			intype;
 	Oid			proc;
 
+	/* Every value of a numeric with a declared scale has that scale: 2 and 2.00 are both 2.00 there, and equal values are the same bytes. */
+	if (base == NUMERICOID)
+		return typmod >= (int32) VARHDRSZ;
 	/*
 	 * Postgres's word is taken for the types listed here alone. It has been wrong: a character value with no declared length keeps its own trailing spaces, and 'a' equals 'a  ' (it took that claim
 	 * back in its October 2026 minors), and an oidvector's equality does not look at its lower bound, which its output carries (a claim it kept). A type not listed runs.
@@ -1149,6 +1152,19 @@ kyber_equal_is_identical(Oid type, Oid collation)
 	return OidIsValid(proc) && DatumGetBool(OidFunctionCall1Coll(proc, collation, ObjectIdGetDatum(intype)));
 }
 
+bool
+kyber_equal_is_identical(Oid type, Oid collation)
+{
+	return equal_is_identical(type, -1, collation);
+}
+
+/* The same of an expression's values, which may all be of a declared scale where its type alone does not say so. */
+bool
+kyber_expr_equal_is_identical(Node *expr)
+{
+	return equal_is_identical(exprType(expr), exprTypmod(expr), exprCollation(expr));
+}
+
 /*
  * Whether an aggregate's value is the same whatever order its rows reach it in: the aggregate by its function, its arguments as an Aggref's target entries or a window function's expressions, and whether it reads them DISTINCT. A group's row read for that group alone need not meet its rows in the order the statement run whole does (an index instead of the heap, one process instead of several), and a result that follows the order is the aggregate's kind of tie, which goes to a run: a sum of floats rounds in the order it adds, and string_agg and array_agg are that order. Postgres says which of its own do not follow it: one with an inverse transition function, which it could not take a row back out of otherwise, and a min or max over a type whose equal values are the same bytes. DISTINCT sorts what the aggregate reads, which settles the order where equal values are the same bytes.
  */
@@ -1180,12 +1196,82 @@ kyber_agg_order_free(Oid fnoid, List *args, bool distinct)
 
 			if (IsA(arg, TargetEntry))
 				arg = (Node *) ((TargetEntry *) arg)->expr;
-			if (!kyber_equal_is_identical(exprType(arg), exprCollation(arg)))
+			if (!kyber_expr_equal_is_identical(arg))
 				free = false;
 		}
 	}
 	ReleaseSysCache(tup);
 	return free;
+}
+
+/*
+ * Whether the ORDER BY inside an aggregate puts every two rows the statement feeds it in one order, so that the aggregate reads the same sequence however the rows were found: the statement
+ * reads one table and nothing else, and the plain columns among the ordering's expressions hold a unique index of that table, whole, immediate, and of columns that are never NULL and whose
+ * equal values are the same bytes. Two rows that tie on such columns are one row.
+ */
+static bool
+agg_order_total(Query *q, Aggref *ref)
+{
+	int			rtindex = 0;
+	RangeTblEntry *rte = NULL;
+	Relation	rel;
+	Bitmapset  *cols = NULL;
+	List	   *indexes;
+	ListCell   *lc;
+	bool		total = false;
+	int			i = 0;
+
+	foreach(lc, q->rtable)
+	{
+		RangeTblEntry *r = lfirst_node(RangeTblEntry, lc);
+
+		i++;
+#if PG_VERSION_NUM >= 180000
+		if (r->rtekind == RTE_GROUP)
+			continue;
+#endif
+		if (r->rtekind != RTE_RELATION || rtindex != 0 || (r->relkind != RELKIND_RELATION && r->relkind != RELKIND_PARTITIONED_TABLE))
+			return false;
+		rtindex = i;
+		rte = r;
+	}
+	if (rte == NULL)
+		return false;
+	rel = table_open(rte->relid, AccessShareLock);
+	foreach(lc, ref->aggorder)
+	{
+		SortGroupClause *sgc = lfirst_node(SortGroupClause, lc);
+		Node	   *expr = get_sortgroupclause_expr(sgc, ref->args);
+		Var		   *var = expr != NULL && IsA(expr, Var) ? (Var *) expr : NULL;
+		Form_pg_attribute a;
+
+		if (var == NULL || var->varno != rtindex || var->varlevelsup != 0 || var->varattno <= 0 || var->varattno > RelationGetDescr(rel)->natts)
+			continue;
+		a = TupleDescAttr(RelationGetDescr(rel), var->varattno - 1);
+		if (a->attnotnull && !a->attisdropped && equal_is_identical(a->atttypid, a->atttypmod, a->attcollation))
+			cols = bms_add_member(cols, var->varattno);
+	}
+	indexes = cols != NULL ? RelationGetIndexList(rel) : NIL;
+	foreach(lc, indexes)
+	{
+		Relation	index = index_open(lfirst_oid(lc), AccessShareLock);
+		Form_pg_index x = index->rd_index;
+		bool		held = x->indisunique && x->indisvalid && x->indimmediate && x->indnkeyatts > 0 &&
+			heap_attisnull(index->rd_indextuple, Anum_pg_index_indpred, NULL) && heap_attisnull(index->rd_indextuple, Anum_pg_index_indexprs, NULL);
+
+		for (i = 0; held && i < x->indnkeyatts; i++)
+			held = x->indkey.values[i] > 0 && bms_is_member(x->indkey.values[i], cols);
+		index_close(index, AccessShareLock);
+		if (held)
+		{
+			total = true;
+			break;
+		}
+	}
+	list_free(indexes);
+	bms_free(cols);
+	table_close(rel, AccessShareLock);
+	return total;
 }
 
 static bool
@@ -1197,7 +1283,11 @@ aggs_order_free_walker(Node *node, void *context)
 	{
 		Aggref	   *ref = (Aggref *) node;
 
-		if (ref->agglevelsup != 0 || ref->aggdirectargs != NIL || !kyber_agg_order_free(ref->aggfnoid, ref->args, ref->aggdistinct != NIL))
+		if (ref->agglevelsup != 0 || ref->aggdirectargs != NIL)
+			return true;
+		/* An aggregate that follows its rows' order is no tie where its own ORDER BY leaves none: string_agg, array_agg and json_agg ordered by a key, and a float's sum the same. */
+		if (!kyber_agg_order_free(ref->aggfnoid, ref->args, ref->aggdistinct != NIL) &&
+			!(ref->aggorder != NIL && ref->aggdistinct == NIL && ref->aggkind == AGGKIND_NORMAL && ref->aggfnoid < FirstNormalObjectId && agg_order_total((Query *) context, ref)))
 			return true;
 	}
 	return expression_tree_walker(node, aggs_order_free_walker, context);
@@ -1206,7 +1296,7 @@ aggs_order_free_walker(Node *node, void *context)
 static bool
 aggs_order_free(Query *q)
 {
-	return !aggs_order_free_walker((Node *) q->targetList, NULL) && !aggs_order_free_walker(q->havingQual, NULL);
+	return !aggs_order_free_walker((Node *) q->targetList, q) && !aggs_order_free_walker(q->havingQual, q);
 }
 
 /*
@@ -1278,7 +1368,7 @@ classify_group(DeltaPlan *p, Query *q, int rtindex)
 		int			col = 0;
 
 		p->keytypes[i] = a->atttypid;
-		if (!kyber_equal_is_identical(a->atttypid, a->attcollation))
+		if (!equal_is_identical(a->atttypid, a->atttypmod, a->attcollation))
 		{
 			ok = false;
 			break;

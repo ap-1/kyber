@@ -44,18 +44,18 @@ function database(name: string, settings: Record<string, string | number>) {
   };
   const here = { ring: false, unsettled: 0 };
   let tables = 0;
-  /** A table of its own for a test: 2000 rows in 20 rooms, with a column of each kind an aggregate reads, and the replica identity asked for. */
+  /** A table of its own for a test: 2000 rows in 20 rooms, with a column of each kind an aggregate reads (amt a numeric of any scale, price one of a declared scale), and the replica identity asked for. */
   const table = async (identity: Identity = "default", extra = "") => {
     const t = `agg_${++tables}`;
     // No autovacuum: its message makes a classification stale, which costs one run.
-    await sql.query(`create table ${t} (id int primary key, room int not null, who text not null, n int, amt numeric not null, f float8 not null, ok bool not null default true ${extra}) with (autovacuum_enabled = false)`);
+    await sql.query(`create table ${t} (id int primary key, room int not null, who text not null, n int, amt numeric not null, f float8 not null, ok bool not null default true ${extra}, price numeric(20,2) not null default 0) with (autovacuum_enabled = false)`);
     await sql.query(`create index on ${t} (room)`);
     if (identity === "full") await sql.query(`alter table ${t} replica identity full`);
     if (identity === "index") {
       await sql.query(`create unique index ${t}_room_id on ${t} (room, id)`);
       await sql.query(`alter table ${t} replica identity using index ${t}_room_id`);
     }
-    await sql.query(`insert into ${t} select g, g % 20, 'u' || (g % 7), g % 13, (g % 5) + 0.5, g * 1.5 from generate_series(1, 2000) g`);
+    await sql.query(`insert into ${t} (id, room, who, n, amt, f, price) select g, g % 20, 'u' || (g % 7), g % 13, (g % 5) + 0.5, g * 1.5, (g % 9) / 4.0 from generate_series(1, 2000) g`);
     await sql.query(`analyze ${t}`);
     return t;
   };
@@ -107,6 +107,9 @@ const watched = (t: string): [string, unknown[]][] => [
   [`select count(*) as c, min(amt) as lo, max(amt) as hi from ${t} where room = $1`, [4]],
   [`select n, count(*) as c, sum(amt) as s, max(who) as hi from ${t} group by n order by n nulls last`, []],
   [`select n, ok, count(*) as c from ${t} where room < 4 group by n, ok order by n nulls first, ok`, []],
+  [`select room, min(price) as lo, max(price) as hi from ${t} group by room order by room`, []],
+  [`select price, count(*) as c, sum(n) as s from ${t} where room < 6 group by price order by price`, []],
+  [`select room, string_agg(who, ',' order by id) as l, array_agg(n order by id desc) as ns, sum(f order by id) as fs, sum(distinct price) as sp from ${t} where room < 4 group by room order by room`, []],
 ];
 
 /**
@@ -131,7 +134,7 @@ async function fuzz(db: ReturnType<typeof database>, t: string, rounds: number, 
     }
     if (kind === 3) return [`update ${t} set n = ${random(4) === 0 ? "null" : random(30)} where id = ${pick()}`];
     if (kind === 4) return [`update ${t} set room = ${random(24)} where id = ${pick()}`];
-    if (kind === 5) return [`update ${t} set amt = ${amounts[random(amounts.length)]}, f = ${random(100) / 8} where id = ${pick()}`];
+    if (kind === 5) return [`update ${t} set amt = ${amounts[random(amounts.length)]}, f = ${random(100) / 8}, price = ${amounts[random(amounts.length)]} where id = ${pick()}`];
     if (kind === 6) return [`update ${t} set ok = not ok where id = ${pick()}`];
     if (kind === 7) return [`update ${t} set who = 'u${random(9)}', room = ${random(24)} where id = ${pick()}`];
     if (kind === 8 || kind === 9) {
@@ -230,6 +233,8 @@ describe("aggregates on the delta path", { skip }, () => {
       [`select room from ${t} group by room order by room`, []], // no aggregate at all
       [`select room, max(at) as latest from ${t} group by room order by room`, []],
       [`select room, count(*) as c from ${t} group by room`, []], // no order: its groups are a multiset
+      [`select room, min(price) as lo, max(price) as hi from ${t} group by room order by room`, []], // a numeric of a declared scale: 2 and 2.00 are both 2.00
+      [`select price, count(*) as c from ${t} group by price order by price`, []], // and a key of one
     ];
     const probed: [string, unknown[]][] = [
       [`select room, count(distinct who) as c from ${t} group by room order by room`, []], // DISTINCT in an aggregate
@@ -238,6 +243,10 @@ describe("aggregates on the delta path", { skip }, () => {
       [`select m.room, count(*) as c, min(r.name) as name from ${t} m join ${t}_r r using (room) group by m.room order by m.room`, []], // a join, grouped by one table's column
       [`select room, sum(${t}_twice(n)) as s from ${t} group by room order by room`, []], // a function of the database's own
       [`select room, count(distinct amt) as c from ${t} group by room order by room`, []], // a count never looks at which of 2 and 2.00 it was handed
+      [`select room, sum(distinct price) as s from ${t} group by room order by room`, []],
+      [`select room, string_agg(who, ',' order by id) as l from ${t} where room < 5 group by room order by room`, []], // an order inside the aggregate that no two rows tie in
+      [`select room, array_agg(n order by who, id desc) as l, json_agg(who order by id) as j from ${t} where room < 5 group by room order by room`, []],
+      [`select room, sum(f order by id) as s from ${t} group by room order by room`, []], // a float's sum, added in one order
     ];
     const runs: [string, unknown[]][] = [
       [`select room, sum(f) as s from ${t} group by room order by room`, []], // a float's sum rounds in the order it adds
@@ -247,6 +256,9 @@ describe("aggregates on the delta path", { skip }, () => {
       [`select room, array_agg(id order by who) as l from ${t} where room < 5 group by room order by room`, []], // an order that may tie
       [`select room, json_agg(who) as l from ${t} where room < 5 group by room order by room`, []],
       [`select room, min(amt) as lo from ${t} group by room order by room`, []], // of 2 and 2.00, which is the minimum is the scan's to say
+      [`select room, min(price * 2) as lo from ${t} group by room order by room`, []], // an expression's values have no declared scale
+      [`select room, string_agg(who, ',' order by n) as l from ${t} where room < 5 group by room order by room`, []], // an order rows tie in
+      [`select m.room, string_agg(r.name, ',' order by m.id) as l from ${t} m join ${t}_r r using (room) where m.room < 5 group by m.room order by m.room`, []], // a key of one table orders no join's rows
       [`select amt, count(*) as c from ${t} group by amt order by amt`, []], // a key whose equal values are not the same bytes
       [`select tag, count(*) as c from ${t} group by tag order by tag`, []], // 'a' and 'a  ' are equal, and one group
       [`select room, max(tag) as hi from ${t} group by room order by room`, []],

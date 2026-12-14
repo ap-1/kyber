@@ -336,7 +336,7 @@ analyze_agg(MaintAgg *am, Aggref *ref, int rtindex)
 		if (am->extremum && (am->transtype != am->argtypes[0] || !am->init_null || !func_strict(am->transfn)))
 			ok = false;
 		/* Of two values its order calls equal, which one a min or max returns is the scan's to say, where they are not the same bytes (a numeric's 2 and 2.00). */
-		if (am->extremum && ok && !kyber_equal_is_identical(am->argtypes[0], am->collid))
+		if (am->extremum && ok && !kyber_expr_equal_is_identical((Node *) linitial_node(TargetEntry, ref->args)->expr))
 			ok = false;
 		if (ok && (am->transfn >= FirstNormalObjectId || am->invfn >= FirstNormalObjectId || am->finalfn >= FirstNormalObjectId))
 			ok = false;

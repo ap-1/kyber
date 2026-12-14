@@ -471,6 +471,7 @@ extern bool kyber_delta_has_limit(DeltaPlan *plan);
 extern bool kyber_delta_grouped(DeltaPlan *plan);
 extern bool kyber_delta_old_keyed(DeltaPlan *plan);
 extern bool kyber_equal_is_identical(Oid type, Oid collation);
+extern bool kyber_expr_equal_is_identical(Node *expr);
 
 /* Which group each of a change's rows is of, for a statement whose key is its group (delta.c, kyber_delta_change_keys). */
 #define KYBER_OLD_NONE 'n'		/* no old row in the statement's rows: an insert, or a row the members do not hold */
