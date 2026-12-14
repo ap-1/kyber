@@ -83,6 +83,8 @@ int			kyber_memory_faults = 0;
 /* How long, in ms, the worker waits after a batch's snapshot before its probes look at the catalog: a commit that lands in between, made certain. */
 int			kyber_probe_pause = 0;
 int			kyber_standby_pause = 0;
+/* Whether every run alone that may plan in parallel does, whatever its last run read: a test's way to send every such run through a Gather. */
+bool		kyber_parallel_always = false;
 int			kyber_decode_pause = 0;
 /* How long, in ms, a primary's worker stops before each batch transaction's snapshot: a commit that lands after decoding and before the snapshot, made certain. */
 int			kyber_snapshot_pause = 0;
@@ -230,6 +232,10 @@ _PG_init(void)
 							"A build for tests only: how many MB the worker loses outside any memory context each second.",
 							"Leaks on purpose, so that a test sees the worker notice and end. Never in a release build.",
 							&kyber_memory_faults, 0, 0, 1024, PGC_SUSET, GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE, NULL, NULL, NULL);
+	DefineCustomBoolVariable("kyber.parallel_always",
+							 "A build for tests only: whether every run alone that may plan in parallel does, whatever its last run read.",
+							 "With parallel plans made free, it sends each such run through a Gather, whose scans are read whole, so that a test holds every state a parallel run delivers to a fresh run's. Never in a release build.",
+							 &kyber_parallel_always, false, PGC_SUSET, GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE, NULL, NULL, NULL);
 	DefineCustomIntVariable("kyber.standby_pause",
 							"A build for tests only: how long, in ms, standby probes and families hold their locks for a recovery conflict.",
 							"Lets a test make replay conflict with a probe or a family. Never in a release build.",

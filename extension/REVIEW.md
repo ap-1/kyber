@@ -374,7 +374,7 @@ Read only WAL that is known to be flushed, or flush it first. The page reader `r
 A rescan through `ExecReScan` works out again only what depends on a changed parameter. An InitPlan with no parameter of its own, a function in `FROM` and a `WITH` query all keep their last values.
 
 - **Taught by:** a family's runs returned the previous query's rows (9f9ff59).
-- **Check:** code that runs one executor state again for another query marks every InitPlan as stale, and leaves out plans with a function in `FROM` or a `WITH` query.
+- **Check:** code that runs one executor state again for another query marks every InitPlan as stale, and leaves out plans with a function in `FROM`, a `WITH` query or a Gather, which hands its workers the parameters once, as they start (`kyber_plan_probes_alone`).
 
 ### SQL signatures and the library
 

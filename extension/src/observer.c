@@ -23,8 +23,9 @@
  *
  * What the stream cannot report is refused rather than missed: system catalogs, sequences,
  * temporary tables, unlogged tables that kyber.track has not given a trigger (track.c),
- * materialized views, foreign tables, sampled scans, writes, parallel plans, and the clock and
- * other values that change with no write.
+ * materialized views, foreign tables, sampled scans, writes, and the clock and other values that
+ * change with no write. A scan a parallel worker runs passes nothing through this backend, so it
+ * records its whole table (read_whole_below_gather).
  */
 #include "postgres.h"
 
@@ -47,12 +48,15 @@
 #include "catalog/pg_proc.h"
 #include "catalog/pg_type.h"
 #include "executor/executor.h"
+#include "executor/instrument.h"
 #include "lib/stringinfo.h"
 #include "mb/pg_wchar.h"
 #include "nodes/execnodes.h"
 #include "miscadmin.h"
 #include "nodes/nodeFuncs.h"
 #include "nodes/plannodes.h"
+#include "optimizer/cost.h"
+#include "optimizer/planner.h"
 #include "nodes/primnodes.h"
 #include "parser/parser.h"
 #include "utils/builtins.h"
@@ -179,6 +183,8 @@ typedef struct EstateHooks
 } EstateHooks;
 
 static ExecutorStart_hook_type prev_ExecutorStart = NULL;
+static ExecutorEnd_hook_type prev_ExecutorEnd = NULL;
+static planner_hook_type prev_planner = NULL;
 
 static bool capturing = false;
 
@@ -213,6 +219,13 @@ static int	cap_type_relations = 0;	/* how many of cap_depends are those */
 static List *cap_watches = NIL;	/* catalog entries they depended on: a cache's id, then a hash value, in turn */
 static char *cap_refused = NULL;
 static StringInfo key_buf = NULL;
+/* Below a Gather a parallel worker may run any scan, and what it reads is not observed here: each such table is read whole. */
+static int	cap_gathers = 0;		/* how deep instrument() is below a Gather */
+static List *cap_wide_scans = NIL;	/* the scans below one that a serial run would have kept keys of */
+static List *cap_wide_gathers = NIL;	/* the Gather and Gather Merge nodes, for the workers they launched */
+static bool cap_wide_lost = false;	/* one of those scans returned few enough rows that a serial run would have kept their keys */
+static int	cap_wide_workers = 0;	/* the parallel workers this capture's plans launched */
+static bool cap_widened = false;	/* widened, and the statement it was widened for not started yet */
 
 /* Saved outer capture frame while a secondary probe captures its own read set cleanly. */
 typedef struct KyberCaptureFrame
@@ -243,6 +256,11 @@ typedef struct KyberCaptureFrame
 	List	   *cap_watches;
 	char	   *cap_refused;
 	StringInfo	key_buf;
+	List	   *cap_wide_scans;
+	List	   *cap_wide_gathers;
+	bool		cap_wide_lost;
+	int			cap_wide_workers;
+	bool		cap_widened;
 } KyberCaptureFrame;
 
 static KyberCaptureFrame saved_cap;
@@ -1462,6 +1480,56 @@ hook_node(PlanState *node, CapRel *rel, List *sources, EstateHooks *eh)
 	}
 }
 
+/*
+ * A scan below a Gather, which a parallel worker may run: nothing it returns there passes through this backend, so its table is read whole, as by every run of the plan. One a serial run would have kept the keys of, by its terms or its index, is counted after the run (wide_rows): with few enough rows, the next run is serial again (kyber_capture_wide_lost). False for a node that is not a table's scan.
+ */
+static bool
+read_whole_below_gather(PlanState *ps)
+{
+	Relation	heap = NULL;
+	CapRel	   *rel;
+	bool		keyable = false;
+
+	switch (nodeTag(ps))
+	{
+		case T_SeqScanState:
+			heap = ((ScanState *) ps)->ss_currentRelation;
+			if (kyber_qual_capture && ps->plan->qual != NIL)
+			{
+				MemoryContext old = MemoryContextSwitchTo(cap_run_cxt);
+
+				keyable = extract_qual_terms((ScanState *) ps, heap, NULL, NULL);
+				MemoryContextSwitchTo(old);
+			}
+			break;
+		case T_IndexScanState:
+			keyable = true;
+			break;
+		case T_BitmapHeapScanState:
+			{
+				List	   *sources = NIL;
+
+				collect_bitmap_sources(outerPlanState(ps), &sources);
+				keyable = sources != NIL && !steps_array_keys(sources);
+			}
+			break;
+		case T_IndexOnlyScanState:
+		case T_TidScanState:
+		case T_TidRangeScanState:
+			break;
+		default:
+			return false;
+	}
+	heap = ((ScanState *) ps)->ss_currentRelation;
+	rel = note_rel(heap, false);
+	if (keyable && !rel->coarse)
+		cap_wide_scans = lappend(cap_wide_scans, ps);
+	if (!rel->coarse)
+		coarsen(rel);
+	rel->coarse_by_plan = true;
+	return true;
+}
+
 static bool
 instrument(PlanState *ps, void *context)
 {
@@ -1469,6 +1537,8 @@ instrument(PlanState *ps, void *context)
 
 	if (ps == NULL)
 		return false;
+	if (cap_gathers > 0 && !cap_core_mode && read_whole_below_gather(ps))
+		return planstate_tree_walker(ps, instrument, context);
 	switch (nodeTag(ps))
 	{
 		case T_SeqScanState:
@@ -1662,7 +1732,15 @@ instrument(PlanState *ps, void *context)
 		case T_GatherState:
 		case T_GatherMergeState:
 			if (!cap_core_mode)
-				refuse("A live query cannot run in parallel: its workers' reads are not observed");
+			{
+				bool		done;
+
+				cap_wide_gathers = lappend(cap_wide_gathers, ps);
+				cap_gathers++;
+				done = planstate_tree_walker(ps, instrument, context);
+				cap_gathers--;
+				return done;
+			}
 			break;
 		default:
 			break;
@@ -1776,6 +1854,7 @@ typedef struct PlanCalls
 	bool		cte;
 	bool		function_scan;
 	bool		custom;
+	bool		gather;			/* a Gather or Gather Merge, which hands its workers the plan's parameters once, as they start */
 	NodeTag		unknown;		/* a plan node this walk does not know: T_Invalid for none */
 	/* What a cast to a date or a time reads as the plan runs: see cast_reads. */
 	char	   *cast_text;		/* a constant with a date's word in it */
@@ -2251,10 +2330,12 @@ walk_plan(Plan *plan, PlanCalls *c)
 		case T_IncrementalSort:
 		case T_Group:
 		case T_Unique:
-		case T_Gather:
-		case T_GatherMerge:
 		case T_SetOp:
 		case T_LockRows:
+			break;
+		case T_Gather:
+		case T_GatherMerge:
+			c->gather = true;
 			break;
 		case T_Append:
 			walk_plans(((Append *) plan)->appendplans, c);
@@ -2595,7 +2676,7 @@ plan_refusal(PlannedStmt *stmt, bool *cannot_share, bool *cannot_probe, bool *ca
 	check_plan_walk(stmt, &c);
 #endif
 	*cannot_probe = c.unknown != T_Invalid || any_unrepeatable_function(c.funcs) || any_unrepeatable_function(c.opfuncs) || any_unrepeatable_function(c.aggs) || any_unrepeatable_function(c.wins) ||
-		c.pruning || c.cte || c.function_scan || c.custom || c.cast_params != NULL;
+		c.pruning || c.cte || c.function_scan || c.custom || c.gather || c.cast_params != NULL;
 	*cannot_share = *cannot_probe || any_own_function(c.funcs) || any_own_function(c.opfuncs) || any_own_function(c.aggs) || any_own_function(c.wins) || c.domain;
 	/* A domain's check is an expression no plan holds, which can call anything. */
 	*calls_bodies = any_procedural_function(c.funcs) || any_procedural_function(c.opfuncs) || any_procedural_function(c.support) || any_procedural_function(c.wins) || c.domain;
@@ -3148,7 +3229,7 @@ kyber_sql_body_clock_literal(const char *source)
 }
 
 /*
- * Whether several queries, differing by parameters and placeholder settings, can run this plan one after another on one executor state in one subtransaction. Only a rollback undoes what a function did to the session, and a function need not be volatile to do it (a STABLE PL/pgSQL function can call a volatile one that runs SET or PREPARE), so one query's turn could reach the next's, across identities: the plan calls only built-in functions that are not volatile, after inlining, so a policy's own count too, and no domain's check, which can call anything. The plan cache's generic plan is the one each would run; partitions pruned as the executor starts are pruned by the first query's parameters, and a WITH query's plan and a function in FROM are run again only for a change of the plan's own parameters, so a plan with any of these runs for each query alone. So does a custom scan, whose rescan is its own.
+ * Whether several queries, differing by parameters and placeholder settings, can run this plan one after another on one executor state in one subtransaction. Only a rollback undoes what a function did to the session, and a function need not be volatile to do it (a STABLE PL/pgSQL function can call a volatile one that runs SET or PREPARE), so one query's turn could reach the next's, across identities: the plan calls only built-in functions that are not volatile, after inlining, so a policy's own count too, and no domain's check, which can call anything. The plan cache's generic plan is the one each would run; partitions pruned as the executor starts are pruned by the first query's parameters, and a WITH query's plan and a function in FROM are run again only for a change of the plan's own parameters, so a plan with any of these runs for each query alone. So does a custom scan, whose rescan is its own, and a Gather, which hands its workers the parameters once, as they start.
  */
 bool
 kyber_plan_shares_a_run(PlannedStmt *stmt)
@@ -3157,7 +3238,7 @@ kyber_plan_shares_a_run(PlannedStmt *stmt)
 }
 
 /*
- * Whether one query can run this plan for each of its keys, one after another on one executor state, where several queries cannot: in a subtransaction of its own, rolled back and the session's state reset (reset_session_state) before any other query's turn, as a run alone is (run_one). Its keys share one role and one set of settings, so a function of the database's own and a domain's check may be in it: what they do to the session reaches only the same query's later keys, as a run's earlier rows reach its later ones, and the rollback keeps it from every other identity. A key's equality is a parameter of the plan's own, so what kyber_plan_shares_a_run keeps from a change of parameters still needs an executor per key: a partition pruned as the executor starts, a WITH query's plan, a function in FROM and a custom scan. So does a cast that reads a date or a time from a parameter (cast_reads), a volatile function, which can answer for a call before, and a node kyber does not know.
+ * Whether one query can run this plan for each of its keys, one after another on one executor state, where several queries cannot: in a subtransaction of its own, rolled back and the session's state reset (reset_session_state) before any other query's turn, as a run alone is (run_one). Its keys share one role and one set of settings, so a function of the database's own and a domain's check may be in it: what they do to the session reaches only the same query's later keys, as a run's earlier rows reach its later ones, and the rollback keeps it from every other identity. A key's equality is a parameter of the plan's own, so what kyber_plan_shares_a_run keeps from a change of parameters still needs an executor per key: a partition pruned as the executor starts, a WITH query's plan, a function in FROM, a custom scan and a Gather. So does a cast that reads a date or a time from a parameter (cast_reads), a volatile function, which can answer for a call before, and a node kyber does not know.
  */
 bool
 kyber_plan_probes_alone(PlannedStmt *stmt)
@@ -3626,6 +3707,9 @@ note_depends(PlannedStmt *stmt, ParamListInfo params)
 static void
 kyber_ExecutorStart(QueryDesc *queryDesc, int eflags)
 {
+	/* What a parallel worker's scans returned reaches this backend only in the executor's own counts (wide_rows). */
+	if (capturing && !cap_core_mode && !(eflags & EXEC_FLAG_EXPLAIN_ONLY) && queryDesc->plannedstmt->parallelModeNeeded)
+		queryDesc->instrument_options |= INSTRUMENT_ROWS;
 	if (prev_ExecutorStart)
 		prev_ExecutorStart(queryDesc, eflags);
 	else
@@ -3633,6 +3717,12 @@ kyber_ExecutorStart(QueryDesc *queryDesc, int eflags)
 
 	if (uncaptured_starts >= 0)
 		uncaptured_starts++;
+	/* The widened statement has its plan, its Gathers their workers: what is planned while it runs, a function's own queries, plans serially, as in any run. */
+	if (capturing && cap_widened && !(eflags & EXEC_FLAG_EXPLAIN_ONLY))
+	{
+		cap_widened = false;
+		set_config_option("max_parallel_workers_per_gather", "0", PGC_USERSET, PGC_S_SESSION, GUC_ACTION_LOCAL, true, 0, false);
+	}
 	if (kyber_turn_watch && !kyber_turn_tainted && !kyber_plan_shares_a_run(queryDesc->plannedstmt))
 		kyber_turn_tainted = true;
 	if (!capturing || (eflags & EXEC_FLAG_EXPLAIN_ONLY))
@@ -3654,6 +3744,89 @@ kyber_ExecutorStart(QueryDesc *queryDesc, int eflags)
 		instrument(queryDesc->planstate, eh);
 		MemoryContextSwitchTo(old);
 	}
+}
+
+/*
+ * After a plan with a Gather ran, its workers' counts added in (ExecShutdownNode): the workers each Gather launched, and whether a scan below one that a serial run would have kept the keys of returned few enough rows that it would have kept them, rather than reading the table whole (MAX_KEYS_PER_REL).
+ */
+static void
+wide_rows(EState *estate)
+{
+	ListCell   *lc;
+
+	foreach(lc, cap_wide_gathers)
+	{
+		PlanState  *ps = lfirst(lc);
+
+		if (ps->state != estate)
+			continue;
+		cap_wide_workers += IsA(ps, GatherState) ? ((GatherState *) ps)->nworkers_launched : ((GatherMergeState *) ps)->nworkers_launched;
+		cap_wide_gathers = foreach_delete_current(cap_wide_gathers, lc);
+	}
+	foreach(lc, cap_wide_scans)
+	{
+		PlanState  *ps = lfirst(lc);
+
+		if (ps->state != estate)
+			continue;
+		if (ps->instrument == NULL || ps->instrument->ntuples + ps->instrument->tuplecount <= MAX_KEYS_PER_REL)
+			cap_wide_lost = true;
+		cap_wide_scans = foreach_delete_current(cap_wide_scans, lc);
+	}
+}
+
+static void
+kyber_ExecutorEnd(QueryDesc *queryDesc)
+{
+	if (capturing && cap_wide_gathers != NIL)
+		wide_rows(queryDesc->estate);
+	if (prev_ExecutorEnd)
+		prev_ExecutorEnd(queryDesc);
+	else
+		standard_ExecutorEnd(queryDesc);
+}
+
+/* Whether a plan calls a function or makes a value of a type that is not Postgres's own, checks a domain, or holds a node kyber does not know. */
+static bool
+plan_calls_own(PlannedStmt *stmt)
+{
+	PlanCalls	c;
+	bool		own;
+
+	if (!clock_oids_ready)
+		load_clock_oids();
+	plan_calls(stmt, &c);
+	own = c.unknown != T_Invalid || c.domain || c.types != NIL || any_own_function(c.funcs) || any_own_function(c.opfuncs) || any_own_function(c.aggs) || any_own_function(c.wins) ||
+		any_own_function(c.support);
+	free_plan_calls(&c);
+	return own;
+}
+
+/*
+ * A parallel worker's reads are not observed. The scans below a Gather read their tables whole (instrument), but a function of the database's own can read any table, from a worker as from the leader, so a plan in parallel that calls one is made again, serial. Postgres's own functions that run a query are none of them parallel safe. The planner writes on the query it plans, so the second plan is made from a copy.
+ */
+static PlannedStmt *
+#if PG_VERSION_NUM >= 190000
+kyber_planner(Query *parse, const char *query_string, int cursor_options, ParamListInfo bound_params, ExplainState *es)
+#else
+kyber_planner(Query *parse, const char *query_string, int cursor_options, ParamListInfo bound_params)
+#endif
+{
+	Query	   *again = NULL;
+	PlannedStmt *stmt;
+
+	if (capturing && !cap_core_mode && (cursor_options & CURSOR_OPT_PARALLEL_OK) && max_parallel_workers_per_gather > 0)
+		again = copyObject(parse);
+#if PG_VERSION_NUM >= 190000
+	stmt = prev_planner ? prev_planner(parse, query_string, cursor_options, bound_params, es) : standard_planner(parse, query_string, cursor_options, bound_params, es);
+	if (again != NULL && stmt->parallelModeNeeded && plan_calls_own(stmt))
+		stmt = prev_planner ? prev_planner(again, query_string, cursor_options & ~CURSOR_OPT_PARALLEL_OK, bound_params, es) : standard_planner(again, query_string, cursor_options & ~CURSOR_OPT_PARALLEL_OK, bound_params, es);
+#else
+	stmt = prev_planner ? prev_planner(parse, query_string, cursor_options, bound_params) : standard_planner(parse, query_string, cursor_options, bound_params);
+	if (again != NULL && stmt->parallelModeNeeded && plan_calls_own(stmt))
+		stmt = prev_planner ? prev_planner(again, query_string, cursor_options & ~CURSOR_OPT_PARALLEL_OK, bound_params) : standard_planner(again, query_string, cursor_options & ~CURSOR_OPT_PARALLEL_OK, bound_params);
+#endif
+	return stmt;
 }
 
 void
@@ -3734,6 +3907,11 @@ kyber_capture_push(void)
 	saved_cap.cap_watches = cap_watches;
 	saved_cap.cap_refused = cap_refused;
 	saved_cap.key_buf = key_buf;
+	saved_cap.cap_wide_scans = cap_wide_scans;
+	saved_cap.cap_wide_gathers = cap_wide_gathers;
+	saved_cap.cap_wide_lost = cap_wide_lost;
+	saved_cap.cap_wide_workers = cap_wide_workers;
+	saved_cap.cap_widened = cap_widened;
 	saved_cap_valid = true;
 
 	capturing = false;
@@ -3760,6 +3938,12 @@ kyber_capture_push(void)
 	key_buf = NULL;
 	cap_cxt = NULL;
 	cap_run_cxt = NULL;
+	cap_gathers = 0;
+	cap_wide_scans = NIL;
+	cap_wide_gathers = NIL;
+	cap_wide_lost = false;
+	cap_wide_workers = 0;
+	cap_widened = false;
 
 	if (node_hooks == NULL)
 	{
@@ -3818,6 +4002,11 @@ kyber_capture_pop(void)
 	cap_watches = saved_cap.cap_watches;
 	cap_refused = saved_cap.cap_refused;
 	key_buf = saved_cap.key_buf;
+	cap_wide_scans = saved_cap.cap_wide_scans;
+	cap_wide_gathers = saved_cap.cap_wide_gathers;
+	cap_wide_lost = saved_cap.cap_wide_lost;
+	cap_wide_workers = saved_cap.cap_wide_workers;
+	cap_widened = saved_cap.cap_widened;
 	saved_cap_valid = false;
 }
 
@@ -3864,6 +4053,12 @@ kyber_capture_reset(void)
 	cap_refused = NULL;
 	cap_sources = NIL;
 	key_buf = NULL;
+	cap_gathers = 0;
+	cap_wide_scans = NIL;
+	cap_wide_gathers = NIL;
+	cap_wide_lost = false;
+	cap_wide_workers = 0;
+	cap_widened = false;
 	if (cap_cxt)
 	{
 		MemoryContextDelete(cap_cxt);
@@ -3921,9 +4116,48 @@ kyber_capture_begin(void)
 	}
 	generation = ++next_generation;
 	capturing = true;
-	/* Workers run scans this backend cannot see; an index-only scan returns no row to key. */
+	/* Serial unless widened: a scan a parallel worker runs is read whole (read_whole_below_gather). An index-only scan returns no row to key. */
 	set_config_option("max_parallel_workers_per_gather", "0", PGC_USERSET, PGC_S_SESSION, GUC_ACTION_LOCAL, true, 0, false);
 	set_config_option("enable_indexonlyscan", "off", PGC_USERSET, PGC_S_SESSION, GUC_ACTION_LOCAL, true, 0, false);
+}
+
+/* Lets this capture's statements be planned in parallel, as the database's max_parallel_workers_per_gather plans a client's: its value before any session or local setting, since no subscriber's session reaches the worker's. */
+void
+kyber_capture_widen(void)
+{
+	const char *workers = GetConfigOptionResetString("max_parallel_workers_per_gather");
+
+	if (workers != NULL && atoi(workers) > 0)
+	{
+		set_config_option("max_parallel_workers_per_gather", workers, PGC_USERSET, PGC_S_SESSION, GUC_ACTION_LOCAL, true, 0, false);
+		cap_widened = true;
+	}
+}
+
+/* Whether a scan below a Gather returned few enough rows that a serial run would have kept their keys, where this capture reads the table whole. */
+bool
+kyber_capture_wide_lost(void)
+{
+	return cap_wide_lost;
+}
+
+/* The parallel workers this capture's plans launched. */
+int
+kyber_capture_wide_workers(void)
+{
+	return cap_wide_workers;
+}
+
+/* Whether every table this capture's plans read, they read whole: so would a plan in parallel. */
+bool
+kyber_capture_reads_whole(void)
+{
+	ListCell   *lc;
+
+	foreach(lc, cap_rels)
+		if (!((CapRel *) lfirst(lc))->coarse)
+			return false;
+	return true;
 }
 
 /* The statement being captured reaches a function the planner may have folded into a plan, which then names it nowhere: its body counts as called (any_procedural_function). */
@@ -4379,5 +4613,9 @@ kyber_observer_init(void)
 {
 	prev_ExecutorStart = ExecutorStart_hook;
 	ExecutorStart_hook = kyber_ExecutorStart;
+	prev_ExecutorEnd = ExecutorEnd_hook;
+	ExecutorEnd_hook = kyber_ExecutorEnd;
+	prev_planner = planner_hook;
+	planner_hook = kyber_planner;
 	RegisterXactCallback(xact_callback, NULL);
 }

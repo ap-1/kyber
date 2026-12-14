@@ -334,6 +334,7 @@ typedef struct KyberDb
 	int32		nqueries;
 	int32		nsubs;
 	uint64		reruns;
+	uint64		parallel_runs;	/* those that launched a parallel worker */
 	uint64		conflicts;		/* reruns a recovery conflict cancelled, and that ran again */
 	uint64		replay_waits;	/* standby turns that waited for replay to finish the record their snapshot may show */
 	uint64		replay_misses;	/* and those it did not finish in time, whose runs leave their commits to name_late */
@@ -400,7 +401,7 @@ typedef struct KyberDb
  * each new session, beside a worker still running the old one, so a session checks this before it trusts the
  * segment. Preloaded, every process has the library the server started with.
  */
-#define KYBER_SHARED_VERSION 8
+#define KYBER_SHARED_VERSION 9
 
 typedef struct KyberShared
 {
@@ -673,6 +674,7 @@ claim_slot(KyberDb *db, Oid dboid)
 	db->nqueries = 0;
 	db->nsubs = 0;
 	db->reruns = 0;
+	db->parallel_runs = 0;
 	db->conflicts = 0;
 	db->replay_waits = 0;
 	db->replay_misses = 0;
@@ -2114,10 +2116,10 @@ kyber_server(PG_FUNCTION_ARGS)
 	worker_pid = copy.pid;
 	recycles = db ? copy.recycles : 0;
 	recycled_at = db ? copy.recycled_at : 0;
-	appendStringInfo(&s, "{\"preloaded\":%s,\"enabled\":%s,\"standby\":%s,\"worker\":%d,\"epoch\":" UINT64_FORMAT ",\"queries\":%d,\"subscriptions\":%d,\"reruns\":" UINT64_FORMAT ",\"families\":" UINT64_FORMAT ",\"family_queries\":" UINT64_FORMAT ",\"family_probes\":" UINT64_FORMAT ",\"family_probe_queries\":" UINT64_FORMAT ",\"plans\":%d,\"deltas\":" UINT64_FORMAT ",\"delta_queries\":%d,\"delta_breaks\":" UINT64_FORMAT ",\"delta_rests\":" UINT64_FORMAT ",\"delta_returns\":" UINT64_FORMAT ",\"delta_checks\":" UINT64_FORMAT ",\"delta_mismatches\":" UINT64_FORMAT ",\"delta_revalidations\":" UINT64_FORMAT ",\"probes\":" UINT64_FORMAT ",\"maintained\":" UINT64_FORMAT ",\"folds\":" UINT64_FORMAT ",\"member_seeds\":" UINT64_FORMAT ",\"whole_folds\":" UINT64_FORMAT ",\"probe_ms\":%.3f,\"probe_wait_ms\":%.3f,\"run_ms\":%.3f,\"run_wait_ms\":%.3f,\"probation_passes\":" UINT64_FORMAT ",\"probation_failures\":" UINT64_FORMAT ",\"off_path\":%d,\"scrubs\":" UINT64_FORMAT ",\"batches\":" UINT64_FORMAT ",\"turns\":" UINT64_FORMAT ",\"pass_gap_ms\":%d,\"checks\":" UINT64_FORMAT ",\"coarse\":%d,\"memory\":" UINT64_FORMAT ",\"max_memory\":" UINT64_FORMAT ",\"decoding\":" UINT64_FORMAT ",\"processed\":\"%X/%X\",\"undelivered_bytes\":" UINT64_FORMAT ",\"request_bytes\":" UINT64_FORMAT ",\"evictions\":" UINT64_FORMAT ",\"conflicts\":" UINT64_FORMAT ",\"replay_waits\":" UINT64_FORMAT ",\"replay_misses\":" UINT64_FORMAT,
+	appendStringInfo(&s, "{\"preloaded\":%s,\"enabled\":%s,\"standby\":%s,\"worker\":%d,\"epoch\":" UINT64_FORMAT ",\"queries\":%d,\"subscriptions\":%d,\"reruns\":" UINT64_FORMAT ",\"parallel_runs\":" UINT64_FORMAT ",\"families\":" UINT64_FORMAT ",\"family_queries\":" UINT64_FORMAT ",\"family_probes\":" UINT64_FORMAT ",\"family_probe_queries\":" UINT64_FORMAT ",\"plans\":%d,\"deltas\":" UINT64_FORMAT ",\"delta_queries\":%d,\"delta_breaks\":" UINT64_FORMAT ",\"delta_rests\":" UINT64_FORMAT ",\"delta_returns\":" UINT64_FORMAT ",\"delta_checks\":" UINT64_FORMAT ",\"delta_mismatches\":" UINT64_FORMAT ",\"delta_revalidations\":" UINT64_FORMAT ",\"probes\":" UINT64_FORMAT ",\"maintained\":" UINT64_FORMAT ",\"folds\":" UINT64_FORMAT ",\"member_seeds\":" UINT64_FORMAT ",\"whole_folds\":" UINT64_FORMAT ",\"probe_ms\":%.3f,\"probe_wait_ms\":%.3f,\"run_ms\":%.3f,\"run_wait_ms\":%.3f,\"probation_passes\":" UINT64_FORMAT ",\"probation_failures\":" UINT64_FORMAT ",\"off_path\":%d,\"scrubs\":" UINT64_FORMAT ",\"batches\":" UINT64_FORMAT ",\"turns\":" UINT64_FORMAT ",\"pass_gap_ms\":%d,\"checks\":" UINT64_FORMAT ",\"coarse\":%d,\"memory\":" UINT64_FORMAT ",\"max_memory\":" UINT64_FORMAT ",\"decoding\":" UINT64_FORMAT ",\"processed\":\"%X/%X\",\"undelivered_bytes\":" UINT64_FORMAT ",\"request_bytes\":" UINT64_FORMAT ",\"evictions\":" UINT64_FORMAT ",\"conflicts\":" UINT64_FORMAT ",\"replay_waits\":" UINT64_FORMAT ",\"replay_misses\":" UINT64_FORMAT,
 					 kyber_preloaded ? "true" : "false",
 					 kyber_worker_enabled ? "true" : "false", RecoveryInProgress() ? "true" : "false",
-					 (int) copy.pid, copy.epoch, copy.nqueries, copy.nsubs, copy.reruns, copy.families, copy.family_queries, copy.family_probes, copy.family_probe_queries, copy.nplans,
+					 (int) copy.pid, copy.epoch, copy.nqueries, copy.nsubs, copy.reruns, copy.parallel_runs, copy.families, copy.family_queries, copy.family_probes, copy.family_probe_queries, copy.nplans,
 					 copy.deltas, copy.ndelta, copy.delta_breaks, copy.delta_rests, copy.delta_returns, copy.delta_checks, copy.delta_mismatches, copy.delta_revalidations,
 					 copy.probes, copy.maintained, copy.folds, copy.member_seeds, copy.whole_folds, copy.probe_ms, copy.probe_wait_ms, copy.run_ms, copy.run_wait_ms, copy.probation_passes, copy.probation_failures, (int) copy.noff_path, copy.scrubs, copy.batches, copy.turns, (int) copy.pass_gap_ms,
 					 copy.checks, copy.ncoarse,
@@ -2195,6 +2197,7 @@ typedef struct LiveResult
 	int			driving_scans;	/* the scans of its driving table */
 	List	   *depends;		/* the relations its plans depended on (kyber_capture_depends), for run_invalidated */
 	bool		depends_complete;	/* those are all of them: false for a result no capture made */
+	int			workers;		/* the parallel workers its plans launched, whose time it took too */
 } LiveResult;
 
 /*
@@ -2259,6 +2262,7 @@ typedef struct LiveQuery
 	uint64		queued;			/* when it joined the queue */
 	bool		dead;
 	bool		seeds_over;		/* its rows' keys and sort values would take the worker past kyber.max_worker_memory: it runs, holding its hashes alone */
+	bool		wide;			/* its next run alone may be planned in parallel: its last read every table whole, or ran in parallel losing no keys (run_attempt) */
 	TimestampTz not_before;		/* dirty, it does not run again until then */
 	double		last_ms;		/* how long its last rerun took */
 	double		prev_ms;		/* how long the one before took */
@@ -2395,6 +2399,7 @@ typedef struct KeptPlan
 	int			keylen;
 	uint64		hash;
 	SPIPlanPtr	plan;			/* NULL until a run makes it */
+	SPIPlanPtr	wide;			/* the same, planned as a client's would be, in parallel where that pays: NULL until a run alone asks (prepare_wide_plan) */
 	uint64		verified;		/* the invalidations counted when a fresh parse last inferred its types; 0 for never */
 	int			plan_mode;		/* plan_cache_mode under its settings, as of then: the worker's session has no role's */
 	int			refs;
@@ -3142,6 +3147,7 @@ decoded_lsn(void)
 static ReplicationSlot *worker_slot = NULL;
 static XLogRecPtr confirmed = InvalidXLogRecPtr;
 static uint64 reruns = 0;
+static uint64 parallel_runs = 0;
 static uint64 families = 0;
 static uint64 family_queries = 0;
 static uint64 batch_number = 0;
@@ -4028,6 +4034,8 @@ release_kept(LiveQuery *q)
 		return;
 	if (k->plan)
 		free_kept_plan(k->plan);
+	if (k->wide)
+		free_kept_plan(k->wide);
 	if (k->delta)
 		free_delta_plan(k->delta);
 	nkept--;
@@ -5828,6 +5836,9 @@ typedef struct RowsDest
 	Size		bytes;			/* the JSON text of its rows */
 	Size		max_bytes;		/* 0 for no limit */
 	bool		over;			/* it passed max_bytes, and stopped */
+	int			max_rows;		/* 0 where the executor counts: a count of its own keeps a plan from running in parallel */
+	uint64		nrows;
+	bool		rows_over;		/* it passed max_rows, and stopped */
 	int			ncols;			/* of the descriptor `out` was made for */
 	bool		want_seed;		/* the run seeds its rows for the delta path, under a classification current as it starts */
 	DeltaPlan  *candidate;		/* the kept plan's, which serves if it is current for the plan that runs */
@@ -6012,6 +6023,13 @@ rows_receive(TupleTableSlot *slot, DestReceiver *self)
 	if (check_may_yield && ++check_rows % CHECK_LOOK_ROWS == 0 && check_should_yield())
 	{
 		check_stopped = true;
+		MemoryContextSwitchTo(old);
+		return false;
+	}
+	/* One row past the limit is enough to know it was passed. */
+	if (d->max_rows > 0 && ++d->nrows > (uint64) d->max_rows)
+	{
+		d->rows_over = true;
 		MemoryContextSwitchTo(old);
 		return false;
 	}
@@ -7812,6 +7830,34 @@ prepare_kept_plan(LiveQuery *q)
 	rest += plan_bytes(plan);
 }
 
+/* Whether the plan cache has chosen between the kept plan's generic plan and custom ones, which it does on the run after five custom plans, by making the generic plan to cost it (choose_custom_plan): until then each run alone of it counts toward the choice that lets a family run on it (generic_plan_chosen). */
+static bool
+kept_plan_settled(KeptPlan *k)
+{
+	CachedPlanSource *ps = linitial(SPI_plan_get_plan_sources(k->plan));
+
+	return ps->num_params == 0 || plan_cache_mode != PLAN_CACHE_MODE_AUTO || (ps->num_custom_plans >= 5 && ps->generic_cost >= 0);
+}
+
+/* The kept plan's statement as a client's own query would plan it, in parallel where the planner finds that pays (kyber_capture_widen): for a run alone, which nothing runs again with other parameters, as a family and a probe do. Made as the kept plan is, beside it. */
+static void
+prepare_wide_plan(LiveQuery *q)
+{
+	KeptPlan   *k = q->kept;
+	SPIPlanPtr	plan;
+
+	if (k->wide != NULL)
+		return;
+	one_offs++;
+	plan = SPI_prepare_cursor(q->query, q->nptypes, q->ptypes, CURSOR_OPT_PARALLEL_OK);
+	if (plan == NULL)
+		elog(ERROR, "kyber: could not prepare the query: %s", SPI_result_code_string(SPI_result));
+	refuse_but_one_select(plan);
+	SPI_keepplan(plan);
+	k->wide = plan;
+	rest += plan_bytes(plan);
+}
+
 /*
  * One attempt at a run, inside the batch's transaction, as the query's role, with its settings; the
  * observer captures what it read. Fresh, it parses the statement and infers its parameters' types,
@@ -7850,7 +7896,17 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 		char	   *coarse = NULL;
 		RowsDest	dest;
 		uint64		offs = one_offs;
+		/*
+		 * A run alone of a query whose last read every table whole may plan as a client's would: a scan a parallel worker runs is read whole, so its read set is what a serial run's would be. Not a check, which compares rows in order with a state a serial run ordered, ties and all; not a run that seeds the delta path, whose classification is the kept plan's, which a run of the other leaves as it was; and not before the plan cache has settled the kept plan (kept_plan_settled), since only a run of that plan counts toward the choice a family reads.
+		 */
+		bool		wide = kept && q->wide && !using_core_ring && !in_delta_check;
+		bool		ran_wide = false;
+		int			workers = 0;
 
+#ifdef KYBER_FAULTS
+		if (kyber_parallel_always)
+			wide = kept && !using_core_ring && !in_delta_check;
+#endif
 		enter_role(q, &save_user, &save_sec);
 		apply_settings(q);
 
@@ -7879,6 +7935,12 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 			if (!kept_verified(k))
 				verify_kept_types(q, batch, seen);
 			prepare_kept_plan(q);
+			wide = wide && kept_plan_settled(k);
+			if (wide)
+			{
+				kyber_capture_widen();
+				prepare_wide_plan(q);
+			}
 			plan = k->plan;
 			types = q->ptypes;
 			ntypes = q->nptypes;
@@ -8016,9 +8078,16 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 					eo.params = params;
 					eo.read_only = true;
 					eo.dest = (DestReceiver *) &dest;
-					/* One row past the limit is enough to know it was passed. */
-					eo.tcount = q->max_rows > 0 ? (uint64) q->max_rows + 1 : 0;
-					if (SPI_execute_plan_extended(plan, &eo) != SPI_OK_SELECT)
+					/* One row past the limit is enough to know it was passed. Counted by the executor, it would run no plan in parallel: the receiver counts instead. */
+					ran_wide = wide && dest.seed == NULL;
+					if (ran_wide)
+					{
+						dest.want_seed = false;
+						dest.max_rows = q->max_rows;
+					}
+					else
+						eo.tcount = q->max_rows > 0 ? (uint64) q->max_rows + 1 : 0;
+					if (SPI_execute_plan_extended(ran_wide ? q->kept->wide : plan, &eo) != SPI_OK_SELECT)
 						ereport(ERROR, (errmsg("a live query is one SELECT")));
 					run_rows = SPI_processed;
 				}
@@ -8107,7 +8176,7 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 						elog(ERROR, "kyber: an invalidation arrived during the run");
 				}
 				*redo = false;
-				if (q->max_rows > 0 && run_rows > (uint64) q->max_rows)
+				if (q->max_rows > 0 && (run_rows > (uint64) q->max_rows || dest.rows_over))
 					ereport(ERROR,
 							(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
 							 errmsg("the live query's result has more than %d rows, the most kyber.max_result_rows allows", q->max_rows)));
@@ -8126,6 +8195,9 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 
 			initStringInfo(&capture);
 			coarse = kyber_capture_coarse(batch);
+			/* In parallel, it stays so while no scan below a Gather returned few enough rows to keep the keys of; serial, it may go once a run read every table whole. */
+			workers = kyber_capture_wide_workers();
+			q->wide = ran_wide ? !kyber_capture_wide_lost() : kyber_capture_reads_whole();
 			kyber_capture_watches(add_catalog_watch);
 			dest.result->depends = kyber_capture_depends(batch, &dest.result->depends_complete);
 			note_probe_run(dest.result, dest.seed);
@@ -8147,6 +8219,7 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 		}
 		result = dest.result;
 		result->coarse = coarse;
+		result->workers = workers;
 		result->bytes = dest.bytes;
 		result->cold = one_offs != offs;
 		MemoryContextSwitchTo(old);
@@ -9885,8 +9958,11 @@ moves_weighed(LiveQuery *q)
 /* The longest a rest lasts before its queries come back to be weighed again, in ms. */
 #define REST_MAX_MS (10 * 60 * 1000)
 
+/* The time the parallel workers of runs alone took, each as long as its run: no clock of this process sees their CPU (run_alone). */
+static double parallel_us = 0;
+
 /*
- * This process's CPU time, in microseconds. The delta path's breaker weighs a change against a run by this: what it weighs is the worker's work, and a process descheduled mid-run, or waiting for a lock, says nothing of that.
+ * This process's CPU time, in microseconds, with its runs' parallel workers'. The delta path's breaker weighs a change against a run by this: what it weighs is the worker's work, and a process descheduled mid-run, or waiting for a lock, says nothing of that.
  */
 static double
 worker_cpu_us(void)
@@ -9894,8 +9970,8 @@ worker_cpu_us(void)
 	struct timespec ts;
 
 	if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) != 0)
-		return 0;
-	return ts.tv_sec * 1000000.0 + ts.tv_nsec / 1000.0;
+		return parallel_us;
+	return ts.tv_sec * 1000000.0 + ts.tv_nsec / 1000.0 + parallel_us;
 }
 
 typedef struct DeltaOutcome
@@ -11339,9 +11415,12 @@ finish_run(LiveQuery *q, RunTurn turn, LiveResult *result, ErrorData *error, Str
 		lock_wary_until = TimestampTzPlusMilliseconds(GetCurrentTimestamp(), LOCK_WARY_MS);
 		return;
 	}
-	charge_rerun(q, elapsed_us / 1000.0);
+	/* A run in parallel took its workers' time as well as the worker's. */
+	charge_rerun(q, elapsed_us / 1000.0 * (1 + (result ? result->workers : 0)));
 	q->lock_waits = 0;
 	reruns++;
+	if (result != NULL && result->workers > 0)
+		parallel_runs++;
 	if (result == NULL && error && is_recovery_conflict(error))
 	{
 		/* The server took back what the run read: nothing is wrong with the query, and it runs again, as a run, for the commits it was to answer. */
@@ -11597,6 +11676,8 @@ run_alone(LiveQuery *q, MemoryContext run, Snapshot *snap, bool *wrote)
 	*snap = batch_snapshot;
 	INSTR_TIME_SET_CURRENT(run_ended);
 	INSTR_TIME_SUBTRACT(run_ended, run_time);
+	if (result != NULL)
+		parallel_us += INSTR_TIME_GET_MICROSEC(run_ended) * result->workers;
 	finish_run(q, turn, result, error, &readset, run_started, INSTR_TIME_GET_MICROSEC(run_ended), worker_cpu_us() - cpu_started, *snap, wrote);
 	return result;
 }
@@ -15469,6 +15550,9 @@ sweep_catalog_changes(XLogRecPtr decoded)
 			if (k->plan)
 				free_kept_plan(k->plan);
 			k->plan = NULL;
+			if (k->wide)
+				free_kept_plan(k->wide);
+			k->wide = NULL;
 			k->verified = 0;
 			/* A classification is of the plan it was made from: the next run classifies the next plan. */
 			if (k->delta)
@@ -15759,6 +15843,7 @@ publish_progress(XLogRecPtr decoded)
 	my_db->nqueries = (int32) hash_get_num_entries(queries);
 	my_db->nsubs = (int32) hash_get_num_entries(subs);
 	my_db->reruns = reruns;
+	my_db->parallel_runs = parallel_runs;
 	my_db->conflicts = conflicts;
 	my_db->replay_waits = replay_waits;
 	my_db->replay_misses = replay_misses;

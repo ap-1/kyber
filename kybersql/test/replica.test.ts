@@ -33,7 +33,7 @@ const initdb = (dir: string) => {
 };
 const version = bin ? Number(run("pg_config", "--version").match(/PostgreSQL (\d+)/)![1]) : 0;
 
-type State = { preloaded: boolean; standby: boolean; enabled: boolean; worker: number; epoch: number; queries: number; subscriptions: number; reruns: number; families: number; deltas: number; probes: number; probation_passes: number; probation_failures: number; delta_mismatches: number; delta_checks: number; family_probes: number; family_probe_queries: number; conflicts: number; replay_waits: number; replay_misses: number; batches: number; turns: number; member_seeds: number };
+type State = { preloaded: boolean; standby: boolean; enabled: boolean; worker: number; epoch: number; queries: number; subscriptions: number; reruns: number; families: number; deltas: number; probes: number; probation_passes: number; probation_failures: number; delta_mismatches: number; delta_checks: number; family_probes: number; family_probe_queries: number; conflicts: number; replay_waits: number; replay_misses: number; batches: number; turns: number; member_seeds: number; parallel_runs: number };
 /** The worker's state; on a standby with a conflict going on, any statement may be cancelled, this one too. */
 const server = async (sql: Postgres): Promise<State> => {
   for (let i = 0; ; i++) {
@@ -329,6 +329,50 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
       configure("reset kyber.delta_path", "reset kyber.rerun_max_share");
       await Promise.all([...lives, ...own].map((l) => l.close()));
       await sql.end();
+    }
+  });
+
+  // A standby runs a query in parallel as a primary does, and a recovery conflict reaches the parallel workers as it reaches the worker: each is cancelled, and the leader hears it as an error in its own transaction, which a standby's run has no subtransaction under.
+  test("a run in parallel on a standby, and a recovery conflict that cancels it and its workers: the worker goes on, and the result is the primary's", { timeout: 180_000 }, async () => {
+    const configure = (...settings: string[]) => run("psql", "-h", "/tmp", "-p", String(standbyPort), "-U", "postgres", "-d", "postgres", "-c", "load 'kyber'", ...settings.flatMap((s) => ["-c", "alter system " + s]), "-c", "select pg_reload_conf()");
+    // No delta path, which folds each write into the aggregates and runs nothing.
+    configure("set hot_standby_feedback = off", "set max_standby_streaming_delay = 0", "set kyber.rerun_max_share = 100", "set kyber.delta_path = off", "set parallel_setup_cost = 0", "set parallel_tuple_cost = 0", "set min_parallel_table_scan_size = 0", "set parallel_leader_participation = off");
+    const sql = client(primaryUrl, { max: 4, watchUrl: standbyUrl });
+    // Slow enough a run that a conflict meets it: each row's value is worked for.
+    const text = "select count(*)::int as n, sum(length(repeat(md5(id::text), 60)))::int8 as l from parallel_big";
+    await sql.query("create table parallel_big (id int primary key, v int not null)");
+    await sql.query("insert into parallel_big select g, 0 from generate_series(1, 400000) g");
+    await sql.query("analyze parallel_big");
+    await replayed();
+    try {
+      const live = await sql.watch<{ n: number; l: string }>(text, []);
+      const first = await server(standby);
+      let id = 400001;
+      // Its first run read the table whole: its runs from the next are in parallel.
+      await sql.query(`update parallel_big set v = 1 where id = 2`);
+      await live.sync();
+      await until("a run in parallel", async () => (await server(standby)).parallel_runs > first.parallel_runs);
+      const start = await server(standby);
+      for (let i = 0; i < 60 && (await server(standby)).conflicts === start.conflicts; i++) {
+        // A write starts a run; a row deleted and vacuumed away while it reads is one its snapshot may still see.
+        await sql.query(`insert into parallel_big values (${id++}, 0)`);
+        await sleep(150);
+        await sql.query(`delete from parallel_big where id = ${id - 1}`);
+        await sql.query("vacuum parallel_big");
+        await sleep(200);
+      }
+      const now = await server(standby);
+      assert.ok(now.conflicts > start.conflicts, "a conflict cancelled a run");
+      assert.equal(now.epoch, start.epoch, "the worker went on");
+      await sql.query(`update parallel_big set v = 1 where id = 1`);
+      await live.sync();
+      assert.deepEqual(live.data, await sql.query(text));
+      await until("a run in parallel after the conflict", async () => (await server(standby)).parallel_runs > now.parallel_runs);
+      assert.equal(live.repairCount, 0);
+      await live.close();
+    } finally {
+      configure("reset hot_standby_feedback", "reset max_standby_streaming_delay", "reset kyber.rerun_max_share", "reset kyber.delta_path", "reset parallel_setup_cost", "reset parallel_tuple_cost", "reset min_parallel_table_scan_size", "reset parallel_leader_participation");
+      await sql.query("drop table parallel_big");
     }
   });
 

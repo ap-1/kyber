@@ -74,8 +74,9 @@ begin
   return coalesce(live, '{}');
 end $fn$;
 
--- The statement's rows now, as the role with the settings, run on kf: committed state only, like a rerun.
-create function kyber_corpus.rows_of(q text, as_role text, settings text[]) returns text[] language plpgsql as $fn$
+-- The statement's rows now, as the role with the settings, run on kf: committed state only, like a rerun. A FOR loop's
+-- query never plans in parallel, as a cursor's never does: wide reads the statement whole in one EXECUTE, whose plan may.
+create function kyber_corpus.rows_of(q text, as_role text, settings text[], wide boolean default false) returns text[] language plpgsql as $fn$
 declare
   r record;
   rows text[] := '{}';
@@ -88,20 +89,54 @@ begin
     end;
   end loop;
   perform pg_catalog.set_config('role', as_role, true);
+  if wide then
+    execute 'select coalesce(pg_catalog.array_agg(kyber_corpus_wide::pg_catalog.text), ''{}'') from (' || q || ') as kyber_corpus_wide' into rows;
+    return rows;
+  end if;
   for r in execute q loop
     rows := pg_catalog.array_append(rows, r::pg_catalog.text);
   end loop;
   return rows;
 end $fn$;
-grant execute on function kyber_corpus.rows_of(text, text, text[]) to public;
+grant execute on function kyber_corpus.rows_of(text, text, text[], boolean) to public;
 
-create function kyber_corpus.fresh(q text, as_role text, settings text[], out rows text[], out error text) language plpgsql security definer set search_path = pg_catalog as $fn$
+create function kyber_corpus.fresh(q text, as_role text, settings text[], wide boolean default false, out rows text[], out error text) language plpgsql security definer set search_path = pg_catalog as $fn$
 begin
   perform kyber_corpus.link_fresh();
-  rows := (select x from kyber_corpus.dblink('kf', format('select kyber_corpus.rows_of(%L, %L, %L)', q, as_role, settings)) as t(x text[]));
+  rows := (select x from kyber_corpus.dblink('kf', format('select kyber_corpus.rows_of(%L, %L, %L, %L)', q, as_role, settings, wide)) as t(x text[]));
 exception when others then
   rows := null;
   error := sqlerrm;
+end $fn$;
+
+-- Whether the statement, as the role with the settings, plans with a Gather, on kf.
+create function kyber_corpus.plan_gathers(q text, as_role text, settings text[]) returns boolean language plpgsql as $fn$
+declare
+  i int;
+  line text;
+begin
+  for i in 1 .. coalesce(pg_catalog.array_length(settings, 1), 0) / 2 loop
+    begin
+      perform pg_catalog.set_config(settings[2 * i - 1], settings[2 * i], true);
+    exception when others then null;
+    end;
+  end loop;
+  perform pg_catalog.set_config('role', as_role, true);
+  for line in execute 'explain (costs off) ' || q loop
+    if line like '%Gather%' then
+      return true;
+    end if;
+  end loop;
+  return false;
+end $fn$;
+grant execute on function kyber_corpus.plan_gathers(text, text, text[]) to public;
+
+create function kyber_corpus.gathers(q text, as_role text, settings text[]) returns boolean language plpgsql security definer set search_path = pg_catalog as $fn$
+begin
+  perform kyber_corpus.link_fresh();
+  return (select x from kyber_corpus.dblink('kf', format('select kyber_corpus.plan_gathers(%L, %L, %L)', q, as_role, settings)) as t(x boolean));
+exception when others then
+  return false;
 end $fn$;
 
 create function kyber_corpus.sorted(a text[]) returns text[] language sql immutable set search_path = pg_catalog as $fn$
@@ -117,6 +152,10 @@ declare
   f record;
   again text[];
   again_error text;
+  wide text[];
+  wide_error text;
+  workers text := (select reset_val from pg_catalog.pg_settings where name = 'max_parallel_workers_per_gather');
+  attempt int;
   later text;
   later_detail text;
   first_live text[];
@@ -214,12 +253,32 @@ begin
     end if;
     detail := format('live %s rows, fresh %s', coalesce(array_length(live_, 1), 0), coalesce(array_length(f.rows, 1), 0));
   end if;
-  -- The worker plans every run with no parallel workers and no index-only scan (observer.c), so a result that depends on
+  -- The worker plans a run with no parallel workers and no index-only scan (observer.c), so a result that depends on
   -- its plan, as EXPLAIN's text and row_number() over () do, is the plan's when a fresh run planned that way agrees.
+  -- A run alone may plan in parallel instead, as a client's query would with no index-only scan, under the server's
+  -- max_parallel_workers_per_gather, which no session's setting changes (worker.c). Which of its workers' rows come first
+  -- is a race no fresh run repeats on demand, so a result its plan decides is the plan's when the statement plans with a
+  -- Gather as the worker would, and a serial run planned as the worker plans, or one of up to ten fresh runs in parallel
+  -- with the server's workers or with one, returns other rows than the first, or the live rows. A statement whose result
+  -- every plan agrees on is judged as before.
   if verdict = 'differs' then
     select * into again, again_error from kyber_corpus.fresh(q, as_role, settings || array['max_parallel_workers_per_gather', '0', 'enable_indexonlyscan', 'off']);
     if again_error is null and again = live_ then
       verdict := 'plan';
+    elsif kyber_corpus.gathers(q, as_role, settings || array['enable_indexonlyscan', 'off', 'max_parallel_workers_per_gather', workers]) then
+      if again_error is null and again is distinct from f.rows then
+        verdict := 'parallel';
+      else
+        for attempt in 1 .. 10 loop
+          select * into wide, wide_error from kyber_corpus.fresh(q, as_role, settings || case when attempt % 2 = 1
+            then array['enable_indexonlyscan', 'off', 'max_parallel_workers_per_gather', workers]
+            else array['enable_indexonlyscan', 'off', 'max_parallel_workers_per_gather', '1', 'parallel_leader_participation', 'off'] end, true);
+          if wide_error is null and (wide = live_ or wide is distinct from f.rows) then
+            verdict := 'parallel';
+            exit;
+          end if;
+        end loop;
+      end if;
     end if;
   end if;
   -- Other files' probes write the same tables at once, so the live state at a position can fall between two of their

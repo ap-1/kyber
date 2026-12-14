@@ -364,7 +364,7 @@ sudo -u postgres psql -Atc "SELECT jsonb_pretty(kyber.server()::jsonb)"
 }
 ```
 
-The probe and run timings (`probe_ms`, `run_ms` and their waits), `off_path_statements`, `pass_gap_ms`, `delta_rests`, `delta_returns`, `maintained`, `folds`, `member_seeds`, `whole_folds`, `turns`, `replay_waits`, and `replay_misses` came after this capture.
+The probe and run timings (`probe_ms`, `run_ms` and their waits), `off_path_statements`, `pass_gap_ms`, `delta_rests`, `delta_returns`, `maintained`, `folds`, `member_seeds`, `whole_folds`, `turns`, `parallel_runs`, `replay_waits`, and `replay_misses` came after this capture.
 
 The fields to watch:
 
@@ -377,6 +377,7 @@ The fields to watch:
 | `undelivered_bytes`, `evictions` | Results waiting to be read, and clients dropped for falling behind |
 | `delta_mismatches`, `probation_failures`, `off_path` | Probed states that differed from a run, and the statements taken off the delta path for it. Each should stay at 0 |
 | `recycles`, `last_recycle` | Times the worker ended to give back memory Postgres keeps for good |
+| `parallel_runs` | Runs that launched a parallel worker: a run alone plans as a client's would once a run of it read every table whole ([runs in parallel](design.md#runs-in-parallel)). Each takes its workers from `max_parallel_workers` and `max_worker_processes`, which the database's clients share, and with none free runs serial |
 | `batches`, `turns` | Batches the worker ran, and the transactions they ran in: one a batch on a primary, and on a standby one more after each run that calls a function of the database's own |
 | `conflicts`, `replay_waits`, `replay_misses` | On a standby: transactions a recovery conflict cancelled, whose queries ran again; turns that waited for replay to finish a record their snapshot may show; and of those, the ones it did not finish in time, where a probe's query runs instead |
 | `loss_windows` | When preloaded: `commits` that did not wait for their flush, the flusher's `flushes`, and its pid, `flusher`, null while none runs |

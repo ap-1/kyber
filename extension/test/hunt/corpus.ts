@@ -17,8 +17,9 @@
 // writes are those above, then ones that stay: a column of one row changed, the row deleted, and put back. A step whose
 // fresh run gives other rows when run again is a statement whose result moves on its own; one whose rows differ only in
 // order is listed apart, since a statement without a total order may return them in any; so is one that a fresh run
-// planned as the worker plans (no parallel workers, no index-only scan) agrees with, as EXPLAIN's text does, and one
-// gone at a later look, which other files' probes writing the same tables leave between two of their commits. A later
+// planned as the worker plans (no parallel workers, no index-only scan) agrees with, as EXPLAIN's text does; one whose
+// statement plans with a Gather, as a run alone in parallel may, and whose rows change with the plan, as a LIMIT over
+// ties does, since which parallel worker's rows come first is a race; and one gone at a later look, which other files' probes writing the same tables leave between two of their commits. A later
 // look whose two fresh runs disagree is looked at again too, up to three looks, and the last look's verdict stands.
 // Each body's number, and the count of rows it says it leaves, are checked as the driver checks them, and a gap or a
 // count the rows rebuilt do not reach is a candidate. So is every other difference, in `compared.json` with both
