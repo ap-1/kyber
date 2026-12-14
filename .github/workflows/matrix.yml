@@ -43,8 +43,8 @@ jobs:
           echo "$GITHUB_SHA on $GITHUB_REF_NAME: passed already = $passed" >> "$GITHUB_STEP_SUMMARY"
 
   postgres:
-    # Each major in three jobs: the tests on the one server, preloaded and not (CREATE EXTENSION alone), and the tests that start servers of their own; and 14 and 18 again on a build of Postgres with assertions. A tree with no mode without the preload skips those jobs.
-    name: Postgres ${{ matrix.postgres }}, ${{ matrix.part }}${{ matrix.preload == 0 && ', not preloaded' || '' }}${{ matrix.server == 'cassert' && ', assertions' || '' }}
+    # Each major in three jobs: the tests on the one server, preloaded and not (CREATE EXTENSION alone), and the tests that start servers of their own; 14 and 18 again on a build of Postgres with assertions; and 18 on the commit ring, Postgres built with assertions from patches/postgres-18-kyber-core.patch, which nothing else builds. A tree with no mode without the preload skips those jobs.
+    name: Postgres ${{ matrix.postgres }}, ${{ matrix.part }}${{ matrix.preload == 0 && ', not preloaded' || '' }}${{ matrix.server == 'cassert' && ', assertions' || '' }}${{ matrix.server == 'ring' && ', commit ring' || '' }}
     needs: tested
     if: needs.tested.outputs.passed != 'true'
     runs-on: ubuntu-latest
@@ -76,6 +76,8 @@ jobs:
           - { postgres: 14, part: own, preload: 1, server: cassert, version: "14.24" }
           - { postgres: 18, part: shared, preload: 1, server: cassert, version: "18.6" }
           - { postgres: 18, part: own, preload: 1, server: cassert, version: "18.6" }
+          - { postgres: 18, part: shared, preload: 1, server: ring, version: "18.7" }
+          - { postgres: 18, part: own, preload: 1, server: ring, version: "18.7" }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -98,30 +100,31 @@ jobs:
           done
           exit 1
       - name: Tools to build Postgres
-        if: matrix.server == 'cassert'
+        if: matrix.server != 'pgdg'
         run: |
           sudo apt-get update -qq -o Acquire::Retries=5
           sudo apt-get install -y -qq -o Acquire::Retries=5 --no-install-recommends bison flex pkg-config libicu-dev libxml2-dev gdb > /dev/null
-      # The runner image is in the key: a build for one image's libraries and compiler (ICU, gcc) does not run on another's.
+      # The runner image is in the key: a build for one image's libraries and compiler (ICU, gcc) does not run on another's. The commit ring's is the patch's too.
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: matrix.server == 'cassert'
+        if: matrix.server != 'pgdg'
         id: cache
         with:
-          key: pg-cassert-${{ matrix.version }}-${{ runner.os }}-${{ env.ImageOS }}-${{ runner.arch }}-${{ hashFiles('.github/scripts/build-postgres.sh') }}
-          path: ${{ runner.temp }}/pg-cassert-${{ matrix.version }}
-      - name: Build Postgres ${{ matrix.version }} with assertions
-        if: matrix.server == 'cassert'
+          key: pg-${{ matrix.server }}-${{ matrix.version }}-${{ runner.os }}-${{ env.ImageOS }}-${{ runner.arch }}-${{ hashFiles('.github/scripts/build-postgres.sh') }}${{ matrix.server == 'ring' && format('-{0}', hashFiles('patches/postgres-18-kyber-core.patch')) || '' }}
+          path: ${{ runner.temp }}/pg-${{ matrix.server }}-${{ matrix.version }}
+      - name: Build Postgres ${{ matrix.version }} with assertions${{ matrix.server == 'ring' && ' and the commit ring' || '' }}
+        if: matrix.server != 'pgdg'
         run: |
-          bin="$(.github/scripts/build-postgres.sh ${{ matrix.version }} "$RUNNER_TEMP/pg-cassert-${{ matrix.version }}")"
+          bin="$(.github/scripts/build-postgres.sh ${{ matrix.version }} "$RUNNER_TEMP/pg-${{ matrix.server }}-${{ matrix.version }}" ${{ matrix.server == 'ring' && 'patches/postgres-18-kyber-core.patch' || '' }})"
           echo "KYBER_CI_BIN=$bin" >> "$GITHUB_ENV"
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: matrix.server == 'cassert' && steps.cache.outputs.cache-hit != 'true'
+        if: matrix.server != 'pgdg' && steps.cache.outputs.cache-hit != 'true'
         with:
-          key: pg-cassert-${{ matrix.version }}-${{ runner.os }}-${{ env.ImageOS }}-${{ runner.arch }}-${{ hashFiles('.github/scripts/build-postgres.sh') }}
-          path: ${{ runner.temp }}/pg-cassert-${{ matrix.version }}
+          key: pg-${{ matrix.server }}-${{ matrix.version }}-${{ runner.os }}-${{ env.ImageOS }}-${{ runner.arch }}-${{ hashFiles('.github/scripts/build-postgres.sh') }}${{ matrix.server == 'ring' && format('-{0}', hashFiles('patches/postgres-18-kyber-core.patch')) || '' }}
+          path: ${{ runner.temp }}/pg-${{ matrix.server }}-${{ matrix.version }}
       - name: Build and test
         env:
           KYBER_CI_PRELOAD: ${{ matrix.preload }}
+          KYBER_CI_RING: ${{ matrix.server == 'ring' && '1' || '0' }}
         run: .github/scripts/matrix.sh ${{ matrix.postgres }} ${{ matrix.part }} 3
       - name: Keep the logs of a failure
         if: ${{ !success() }}
