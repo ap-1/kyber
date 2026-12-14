@@ -284,6 +284,7 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
     await primary.query("insert into refreshed select g, g % 3 from generate_series(1, 30) g");
     await primary.query("create materialized view refreshed_counts as select owner, count(*)::int as n from refreshed group by owner");
     await primary.query("create unique index on refreshed_counts (owner)");
+    await replayed();
     const sql = client(primaryUrl, { max: 4, watchUrl: standbyUrl });
     const text = "select owner, n from refreshed_counts order by owner";
     const live = await sql.watch<{ owner: number; n: number }>(text, []);
