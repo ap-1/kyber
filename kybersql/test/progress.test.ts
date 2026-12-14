@@ -201,12 +201,12 @@ test("a commit a batch's snapshot does not show, which writes what a run in that
     const db = new Postgres(Object.assign(new URL(url!), { pathname: `/${name}` }).href, { max: 4 });
     try {
       await db.query("create extension kyber");
-      // No autovacuum: its message makes a classification stale, which costs a run.
+      // No autovacuum, on any table here: its message makes a classification stale, which costs a run.
       await db.query("create table caught (id int primary key, v int not null) with (autovacuum_enabled = false)");
       await db.query("insert into caught select g, 0 from generate_series(1, 2000) g");
-      await db.query("create table marker (m int not null)");
+      await db.query("create table marker (m int not null) with (autovacuum_enabled = false)");
       await db.query("insert into marker values (3000)");
-      await db.query("create table other (id int primary key)");
+      await db.query("create table other (id int primary key) with (autovacuum_enabled = false)");
       await db.query("analyze caught");
       // On the commit ring, a batch catches up only when it probes: this query's changes are probed.
       const probed = await db.watch<{ id: number; v: number }>("select id, v from caught where id < 3 order by id", []);
