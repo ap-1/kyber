@@ -2334,10 +2334,18 @@ typedef struct FeedRead
 	char	   *until;			/* a key, as the worker writes keys, or NULL: only rows at or before it */
 } FeedRead;
 
+/* A statement's classification for live feeds, with the probe and range statements it plans, shared by the feeds of one kept plan as a live query's is (KeptPlan.delta): the kept plan holds a reference while it is current, and each feed one. */
+typedef struct FeedPlan
+{
+	DeltaPlan  *plan;
+	int			refs;
+} FeedPlan;
+
 typedef struct FeedQuery
 {
 	bool		ready;			/* classified, and its read set registered */
-	DeltaPlan  *plan;			/* its own classification, in the query's memory */
+	FeedPlan   *shared;			/* its classification, its statement's */
+	DeltaPlan  *plan;			/* shared->plan */
 	int			nkeys;
 	int16		keylen[INDEX_MAX_KEYS];
 	bool		keybyval[INDEX_MAX_KEYS];
@@ -2400,6 +2408,7 @@ typedef struct KeptPlan
 	int			nrelations;
 	Oid		   *relations;		/* the tables a fresh parse's plan depended on, for rerun_blocked */
 	DeltaPlan  *delta;			/* what its plan says of the delta path; NULL for a statement that stays on reruns */
+	FeedPlan   *feed;			/* the classification its live feeds share, while current; NULL until a feed asks */
 	List	   *delta_batch;	/* the queries on it this batch can apply changes to, not yet computed */
 	bool		any_identity;	/* its key leaves out the values of placeholder settings */
 	bool		folds;			/* its statement reaches a function the planner may fold into the plan (statement_folds), as of its last fresh parse */
@@ -3323,6 +3332,15 @@ free_delta_plan(DeltaPlan *p)
 	kyber_delta_free(p);
 }
 
+static void
+feed_plan_release(FeedPlan *fp)
+{
+	if (--fp->refs > 0)
+		return;
+	free_delta_plan(fp->plan);
+	pfree(fp);
+}
+
 /*
  * kyber.max_worker_memory at -1, its default: a sixteenth of the memory the server may use, at least 16 MB, the share the docs gave operators to set by hand. That memory is the machine's, or less where a cgroup limits it, a container's or a systemd unit's: on Linux, the lowest memory.max (version 2) or memory.limit_in_bytes (version 1) from this process's cgroup up to the root, as the JVM and Go's runtime read their limits. Read when the worker starts and at each reload, so a container resized while it runs takes effect at the next.
  */
@@ -3702,6 +3720,8 @@ release_kept(LiveQuery *q)
 		free_kept_plan(k->plan);
 	if (k->delta)
 		free_delta_plan(k->delta);
+	if (k->feed)
+		feed_plan_release(k->feed);
 	nkept--;
 	b = hash_search(kept_plans, &k->hash, HASH_FIND, NULL);
 	if (b)
@@ -3839,7 +3859,13 @@ drop_query(LiveQuery *q)
 #endif
 	delta_leave(q);
 	if (q->feed)
+	{
 		nfeeds--;
+		if (q->feed->shared)
+			feed_plan_release(q->feed->shared);
+		q->feed->shared = NULL;
+		q->feed->plan = NULL;
+	}
 	release_kept(q);
 	if (q->coarse)
 	{
@@ -12128,7 +12154,7 @@ feed_held_apply(LiveQuery *q, List *held)
 	if (held == NIL)
 		return;
 	if (f->held == NULL)
-		f->held = feedkeys_create(q->cxt, 1024, NULL);
+		f->held = feedkeys_create(q->cxt, 32, NULL);
 	foreach(lc, held)
 	{
 		FeedHeld   *h = lfirst(lc);
@@ -12238,7 +12264,7 @@ feed_note_pending(LiveQuery *q, KyberChange *change)
 	if (f->nsort == 0)
 		return;
 	if (f->pending == NULL)
-		f->pending = feedkeys_create(q->cxt, 256, NULL);
+		f->pending = feedkeys_create(q->cxt, 32, NULL);
 	for (i = 0; i < 2; i++)
 	{
 		uint64		hash;
@@ -12740,6 +12766,7 @@ feed_setup(LiveQuery *q, Snapshot snap, MemoryContext batch)
 		CachedPlan *cplan;
 		PlannedStmt *stmt;
 		DeltaPlan  *plan;
+		FeedPlan   *shared;
 		const char *why;
 		const Oid  *driving;
 		int			ndriving;
@@ -12793,7 +12820,28 @@ feed_setup(LiveQuery *q, Snapshot snap, MemoryContext batch)
 			ReleaseCachedPlan(cplan, CurrentResourceOwner);
 			elog(ERROR, "kyber: refused");
 		}
-		plan = kyber_delta_classify(q->kept->plan, q->cxt);
+		/* One classification for every feed of the kept plan, made again once it stops being the plan's. */
+		{
+			KeptPlan   *k = q->kept;
+
+			if (k->feed == NULL || !kyber_delta_tie(k->feed->plan, k->plan))
+			{
+				DeltaPlan  *fresh = kyber_delta_classify(k->plan, worker_cxt);
+
+				if (k->feed)
+					feed_plan_release(k->feed);
+				k->feed = NULL;
+				if (fresh)
+				{
+					k->feed = MemoryContextAlloc(worker_cxt, sizeof(FeedPlan));
+					k->feed->plan = fresh;
+					k->feed->refs = 1;
+					count_delta_plan(fresh);
+				}
+			}
+			shared = k->feed;
+			plan = shared ? shared->plan : NULL;
+		}
 		if (plan == NULL)
 		{
 			refusal = "a live feed's statement is one SELECT whose rows are each a function of one row of one table, as the delta path takes them: no aggregate, window function, DISTINCT, GROUP BY, set operation, WITH query, LIMIT, OFFSET or volatile function, the table's replica identity key among its columns, or a table it reads beside that one";
@@ -12875,9 +12923,11 @@ feed_setup(LiveQuery *q, Snapshot snap, MemoryContext batch)
 			f->cols = MemoryContextStrdup(q->cxt, cols.data);
 		}
 		ReleaseCachedPlan(cplan, CurrentResourceOwner);
-		if (f->plan)
-			kyber_delta_free(f->plan);
-		f->plan = plan;
+		shared->refs++;
+		if (f->shared)
+			feed_plan_release(f->shared);
+		f->shared = shared;
+		f->plan = shared->plan;
 		disarm_rerun_limits();
 		kyber_capture_reset();
 		leave_role();
@@ -14673,6 +14723,10 @@ sweep_catalog_changes(XLogRecPtr decoded)
 			if (k->delta)
 				free_delta_plan(k->delta);
 			k->delta = NULL;
+			/* Its feeds keep theirs until they start over, which this sweep makes them do. */
+			if (k->feed)
+				feed_plan_release(k->feed);
+			k->feed = NULL;
 		}
 	}
 	hash_seq_init(&seq, queries);

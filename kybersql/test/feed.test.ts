@@ -361,14 +361,30 @@ describe("live feeds", { skip: await liveSkip(url) }, () => {
     }
   });
 
-  test("the worker holds no row of a feed", async () => {
-    const before = (await server(sql)).memory!;
-    await using feed = await sql<Row[]>`select id, v, 'held' as tag from feed_items`.feed({ pageSize: 1000 });
-    await feed.loadAll();
-    const grown = (await server(sql)).memory! - before;
-    const text = feed.data.reduce((n, r) => n + JSON.stringify(r).length, 0);
-    assert.equal(feed.data.length, 2500);
-    // A watch of these rows holds every row's text and its hashes; a feed holds one key per read.
-    assert.ok(grown < text / 2, `the worker grew by ${grown} bytes for ${text} bytes of rows`);
+  test("the worker holds no row of a feed, and the feeds of one statement share its plans", async () => {
+    const open = () => sql<Row[]>`select id, v, 'held' as tag from feed_items`.feed({ pageSize: 1000 });
+    // The worker counts what it holds beyond each query's own memory once a second.
+    const held = async () => {
+      await new Promise((resolve) => setTimeout(resolve, 2200));
+      return (await server(sql)).memory!;
+    };
+    await using first = await open();
+    await first.loadAll();
+    const before = await held();
+    const more: LiveFeed<Row>[] = [];
+    try {
+      for (let i = 0; i < 5; i++) {
+        const feed = await open();
+        await feed.loadAll();
+        assert.equal(feed.data.length, 2500);
+        more.push(feed);
+      }
+      const each = ((await held()) - before) / more.length;
+      const text = first.data.reduce((n, r) => n + JSON.stringify(r).length, 0);
+      // A watch of these rows holds every row's text and its hashes; a feed in its key's order holds a place per read, and its statement's classification and plans are the first feed's.
+      assert.ok(each < text / 4, `the worker grew by ${each} bytes a feed for ${text} bytes of rows`);
+    } finally {
+      for (const feed of more) await feed.close();
+    }
   });
 });
