@@ -10451,6 +10451,54 @@ checked_cmp(const void *a, const void *b)
 }
 
 /*
+ * Puts rows in an order of their own, the same for any two equal multisets: by the top bits of their keyed hashes, which are as good as random, into about one row a bucket, then by checked_cmp within each. That is linear, five times quicker than qsort from 20,000 rows, which took about a fifth of a check's time, and a commit that comes while a check judges waits for it.
+ */
+static void
+checked_sort(CheckedRow *x, int n)
+{
+	int			bits;
+	int			nb;
+	int		   *end;
+	CheckedRow *sorted;
+	int			lo;
+	int			i;
+
+	if (n < 256)
+	{
+		qsort(x, n, sizeof(CheckedRow), checked_cmp);
+		return;
+	}
+	bits = Min(pg_leftmost_one_pos32((uint32) n) + 1, 24);
+	nb = 1 << bits;
+	end = palloc0(sizeof(int) * (nb + 1));
+	sorted = palloc(sizeof(CheckedRow) * n);
+	for (i = 0; i < n; i++)
+		end[(x[i].row.a >> (64 - bits)) + 1]++;
+	for (i = 0; i < nb; i++)
+		end[i + 1] += end[i];
+	/* Each bucket's next place, from its start: once every row is placed, end[b] is where bucket b ends. */
+	for (i = 0; i < n; i++)
+		sorted[end[x[i].row.a >> (64 - bits)]++] = x[i];
+	lo = 0;
+	for (int b = 0; b < nb; b++)
+	{
+		for (i = lo + 1; i < end[b]; i++)
+		{
+			CheckedRow	row = sorted[i];
+			int			j = i;
+
+			for (; j > lo && checked_cmp(&sorted[j - 1], &row) > 0; j--)
+				sorted[j] = sorted[j - 1];
+			sorted[j] = row;
+		}
+		lo = end[b];
+	}
+	memcpy(x, sorted, sizeof(CheckedRow) * n);
+	pfree(sorted);
+	pfree(end);
+}
+
+/*
  * Whether two results of n rows each are the same, by their rows' keyed hashes and, where both are given, their digests (a run that let its seeds go keeps none): in order, or for a statement with no ORDER BY as multisets, each row as often as it occurs, since a run of one can return the same rows in another order. The results are left as they are.
  */
 static bool
@@ -10476,8 +10524,8 @@ same_rows(bool bag, int n, const RowHash *a, const RowHash *b, const uint64 *ad,
 		x[i].digest = ad ? ad[i] : 0;
 		y[i].digest = bd ? bd[i] : 0;
 	}
-	qsort(x, n, sizeof(CheckedRow), checked_cmp);
-	qsort(y, n, sizeof(CheckedRow), checked_cmp);
+	checked_sort(x, n);
+	checked_sort(y, n);
 	for (i = 0; i < n && same; i++)
 		same = checked_cmp(&x[i], &y[i]) == 0;
 	pfree(x);
@@ -10523,7 +10571,9 @@ delta_check(LiveQuery *q, MemoryContext batch)
 	check_may_yield = false;
 	in_delta_check = false;
 	/* A run the timeout cancelled after it ended is a check like any other. */
-	if (check_stopped || (result == NULL && check_cancelled))
+	/* A commit that came after its last look waits for nothing more, judging a large result taking milliseconds of its own; but a run that took in an invalidation of what it read is judged, which sends its query to a run (delta_check_judge). */
+	if (check_stopped || (result == NULL && check_cancelled) ||
+		(may_yield && result != NULL && check_should_yield() && !run_invalidated(before, result->depends, result->depends_complete)))
 	{
 		check_gave_way(q);
 		return;
