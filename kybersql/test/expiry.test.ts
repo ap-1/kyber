@@ -11,6 +11,8 @@ const url = process.env.KYBER_TEST_PG;
 const skip = await ownServerSkip(url);
 // Every database with work holds a sweeper, beside its live queries' worker.
 const quick = { "kyber.sweep_interval": "20", max_worker_processes: "24" };
+/** A row that refused is tried again after a wait that doubles from a second up to a minute, so once freed it goes within that. */
+const heldWait = 65_000;
 
 const until = async (what: string, ms: number, check: () => Promise<boolean>): Promise<void> => {
   const deadline = Date.now() + ms;
@@ -598,7 +600,7 @@ describe("expiry and connections", { skip, concurrency: false }, () => {
     assert.deepEqual(await admin.query("select id from ex_held order by id"), [{ id: 3 }, { id: 7 }]);
     await until("the refusal logged", 5000, async () => /kyber's sweeper could not delete the expired rows of public.ex_held: update or delete on table "ex_held" violates foreign key constraint/.test(readFileSync(server.log, "utf8")));
     await admin.query("delete from ex_holder");
-    await until("the held rows once free", 5000, async () => (await count(admin, "ex_held")) === 0);
+    await until("the held rows once free", heldWait, async () => (await count(admin, "ex_held")) === 0);
     await admin.query("select kyber.expiry('ex_held', null)");
 
     // A table that references kyber.connections with no ON DELETE: the one proxy above its row stays, every other lapses.
@@ -610,7 +612,32 @@ describe("expiry and connections", { skip, concurrency: false }, () => {
     await until("the free proxy lapsed", 5000, async () => (await count(admin, "kyber.proxies")) === 1);
     assert.deepEqual(await admin.query("select kyber.renew_proxy($1) as renewed", [stuck]), [{ renewed: false }], "lapsed, though its row stays");
     await admin.query("drop table ex_stuck");
-    await until("the stuck proxy once free", 5000, async () => (await count(admin, "kyber.proxies")) === 0);
+    await until("the stuck proxy once free", heldWait, async () => (await count(admin, "kyber.proxies")) === 0);
+  });
+
+  test("rows that refused wait out of the delete until each is due, so they cost a few transaction IDs, and the rest go together", async () => {
+    await admin.query("create table ex_waiting (id int primary key, ends timestamptz not null)");
+    await admin.query("create index on ex_waiting (ends)");
+    await admin.query("create table ex_waiting_holder (held int references ex_waiting (id))");
+    await admin.query("create index on ex_waiting_holder (held)");
+    await admin.query("insert into ex_waiting select g, now() + interval '1 hour' from generate_series(1, 20000) g");
+    await admin.query("insert into ex_waiting_holder select g from generate_series(20, 20000, 20) g");
+    await admin.query("select kyber.expiry('ex_waiting', 'ends')");
+    try {
+      await admin.query("update ex_waiting set ends = now() - interval '1 second'");
+      await until("every row but the thousand held", 60000, async () => (await count(admin, "ex_waiting")) === 1000);
+      // An xid for each held row each time it is tried again; tried at each sweep, as before, they took about 100,000 in 5 s here.
+      const xids = async () => Number((await admin.query<{ x: string }>("select pg_snapshot_xmax(pg_current_snapshot())::text as x"))[0]!.x);
+      const before = await xids();
+      await sleep(5000);
+      const spent = (await xids()) - before;
+      assert.ok(spent < 5000, `the held rows took ${spent} transaction IDs in 5 s`);
+      assert.equal(await count(admin, "ex_waiting"), 1000, "every held row stays");
+      await admin.query("delete from ex_waiting_holder");
+      await until("the held rows once free", heldWait, async () => (await count(admin, "ex_waiting")) === 0);
+    } finally {
+      await admin.query("select kyber.expiry('ex_waiting', null)");
+    }
   });
 
   /**
@@ -657,7 +684,7 @@ describe("expiry and connections", { skip, concurrency: false }, () => {
     assert.equal(await held("ex_page"), 1000);
 
     await admin.query("delete from ex_page_holder");
-    await until("the held rows once free", 5000, async () => (await count(admin, "ex_page")) === 0);
+    await until("the held rows once free", heldWait, async () => (await count(admin, "ex_page")) === 0);
     for (const t of ["ex_page", "ex_progress"]) await admin.query(`select kyber.expiry('${t}', null)`);
   });
 
@@ -680,7 +707,7 @@ describe("expiry and connections", { skip, concurrency: false }, () => {
     assert.equal(await held("ex_deferred"), 1000, "every held row stays");
     await until("the refusal logged", 5000, async () => /kyber's sweeper could not delete the expired rows of public.ex_deferred: update or delete on table "ex_deferred" violates foreign key constraint/.test(readFileSync(server.log, "utf8")));
     await admin.query("delete from ex_deferred_holder");
-    await until("the held rows once free", 5000, async () => (await count(admin, "ex_deferred")) === 0);
+    await until("the held rows once free", heldWait, async () => (await count(admin, "ex_deferred")) === 0);
     await admin.query("select kyber.expiry('ex_deferred', null)");
 
     await admin.query("create table ex_vetoed (id int primary key, ends timestamptz not null)");
@@ -693,7 +720,7 @@ describe("expiry and connections", { skip, concurrency: false }, () => {
     await until("every row but the one the trigger holds", 5000, async () => (await count(admin, "ex_vetoed")) === 1);
     assert.deepEqual(await admin.query("select id from ex_vetoed"), [{ id: 3 }]);
     await admin.query("drop trigger ex_veto on ex_vetoed");
-    await until("the held row once free", 5000, async () => (await count(admin, "ex_vetoed")) === 0);
+    await until("the held row once free", heldWait, async () => (await count(admin, "ex_vetoed")) === 0);
     await admin.query("select kyber.expiry('ex_vetoed', null)");
   });
 
@@ -713,7 +740,7 @@ describe("expiry and connections", { skip, concurrency: false }, () => {
     await until("every row but the three the trigger holds", 5000, async () => (await count(admin, "ex_failing")) === 3);
     assert.deepEqual(await admin.query("select id from ex_failing order by id"), [{ id: 3 }, { id: 5 }, { id: 7 }]);
     await admin.query("drop trigger ex_fail on ex_failing");
-    await until("the held rows once free", 5000, async () => (await count(admin, "ex_failing")) === 0);
+    await until("the held rows once free", heldWait, async () => (await count(admin, "ex_failing")) === 0);
     await admin.query("select kyber.expiry('ex_failing', null)");
 
     // A row that cascades from a connection, whose trigger fails: its proxy stays, and every other lapses.
@@ -727,7 +754,7 @@ describe("expiry and connections", { skip, concurrency: false }, () => {
     await until("the other proxy lapsed", 5000, async () => (await count(admin, "kyber.proxies")) === 1);
     assert.deepEqual(await admin.query("select kept from ex_audited"), [{ kept: true }]);
     await admin.query("drop table ex_audited");
-    await until("the kept proxy once free", 5000, async () => (await count(admin, "kyber.proxies")) === 0);
+    await until("the kept proxy once free", heldWait, async () => (await count(admin, "kyber.proxies")) === 0);
   });
 
   test("a deadlock between the sweeper and a client's statement ends the sweeper's delete, not the statement", async () => {

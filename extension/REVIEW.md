@@ -255,6 +255,13 @@ A later change to anything a probe read must reach its query, as a change to wha
 - **Taught by:** on the commit ring, three changes went unheard and left a stale result: a join partner inserted after a probe found it missing, a sublink's row under a value only a probe had read, and the table a policy's sublink reads (26b6b3e).
 - **Check:** each new probe, or new read inside one, does one of three things. It extends the read set (`kyber_decoder_extend`). On the ring, it registers what it read until the query's next run (`ring_delta_note_probed`). Or it sends the turn to a run.
 
+### A row's place past its snapshot
+
+A `ctid` names a row only while a snapshot that shows the row is held. After that, `VACUUM` can give its place to another row, and `TRUNCATE` numbers every place afresh.
+
+- **Taught by:** the sweeper remembers the rows that refused from one sweep to the next. Kept by their place alone, a row written later in a held row's place would have been left out of the delete, and its expiry held back for up to a minute. Designing it found this before it shipped.
+- **Check:** anything that keeps a `ctid` past the transaction that read it keeps the row's `xmin` too, and each statement that uses it matches both and repeats the condition the row was chosen by (`retry_held`). A rewrite (`CLUSTER`, `VACUUM FULL`) moves rows and keeps their `xmin`, so that repeated condition is what keeps such a statement right.
+
 ## Values and arguments
 
 A `Datum` carries no type, and an argument or field can be NULL or never set. These rules are about checking before reading.
