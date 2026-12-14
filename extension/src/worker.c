@@ -12503,8 +12503,10 @@ seckey_receive(TupleTableSlot *slot, DestReceiver *self)
 		d->keys = repalloc(d->keys, sizeof(KyberProbed) * d->cap);
 	}
 	memset(&d->keys[d->nkeys], 0, sizeof(KyberProbed));
-	d->keys[d->nkeys].key = kbuf.data;
-	(void) kyber_keyset_add(&d->seen, kbuf.data);
+	/* At its own size: a StringInfo's buffer starts at a kilobyte, kept a key each until the probe ends. */
+	d->keys[d->nkeys].key = pnstrdup(kbuf.data, kbuf.len);
+	pfree(kbuf.data);
+	(void) kyber_keyset_add(&d->seen, d->keys[d->nkeys].key);
 	for (i = 0; i < d->ndrv_keys; i++)
 		d->keys[d->nkeys].values[i] = vals[i];
 	d->nkeys++;

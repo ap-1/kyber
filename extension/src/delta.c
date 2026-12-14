@@ -6325,10 +6325,15 @@ kyber_delta_seed_row(DeltaPlan *p, TupleTableSlot *slot, char **key_out, Datum *
 			continue;
 		}
 		if (isnull)
+		{
+			pfree(key.data);
 			return false;
+		}
 		append_key_value(&key, &p->keysend[k], d);
 	}
-	*key_out = key.data;
+	/* Kept for as long as the run's result, a row each: the buffer a StringInfo starts with is a kilobyte, where an integer's key takes a few bytes. */
+	*key_out = pnstrdup(key.data, key.len);
+	pfree(key.data);
 	for (k = 0; k < p->nsort; k++)
 	{
 		bool		isnull;
@@ -6366,12 +6371,10 @@ kyber_delta_seed_row(DeltaPlan *p, TupleTableSlot *slot, char **key_out, Datum *
 				append_key_value(&skey, &sec->keysend[k], d);
 			}
 			if (has_null)
-			{
-				pfree(skey.data);
 				sec_keys[s] = NULL;
-			}
 			else
-				sec_keys[s] = skey.data;
+				sec_keys[s] = pnstrdup(skey.data, skey.len);
+			pfree(skey.data);
 		}
 	}
 	return true;
