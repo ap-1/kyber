@@ -16,16 +16,31 @@
         "Content-Type": "text/markdown; charset=utf-8",
         "Vary": "Accept"
       }
+    },
+    {
+      "src": "^/whitepaper$",
+      "has": [
+        {
+          "type": "header",
+          "key": "accept",
+          "value": "^(?!.*text/html.*text/(?:x-)?markdown).*text/(?:x-)?markdown.*$"
+        }
+      ],
+      "dest": "/whitepaper.md",
+      "headers": {
+        "Content-Type": "text/markdown; charset=utf-8",
+        "Vary": "Accept"
+      }
     }
   ],
   "headers": [
     {
-      "source": "/:page(|docs)",
+      "source": "/:page(|docs|whitepaper)",
       "headers": [{ "key": "Vary", "value": "Accept" }]
     },
     {
       "source": "/(llms\\.txt|.*\\.md)",
-      "headers": [{ "key": "Content-Type": "text/markdown; charset=utf-8" }]
+      "headers": [{ "key": "Content-Type", "value": "text/markdown; charset=utf-8" }]
     }
   ]
 }
