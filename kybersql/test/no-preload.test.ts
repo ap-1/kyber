@@ -383,8 +383,11 @@ describe("no preload: CREATE EXTENSION is the whole install", { skip: skipped, c
       assert.ok(e, "refused");
       return e;
     };
-    await admin.query(`alter system set kyber.start_faults = ${oid}`);
-    await admin.query("select pg_reload_conf()");
+    // Before Postgres 15, ALTER SYSTEM takes a library's setting only in a session that has loaded it.
+    const conf = client(at("postgres"), { max: 1 });
+    await conf.query("load 'kyber'");
+    await conf.query(`alter system set kyber.start_faults = ${oid}`);
+    await conf.query("select pg_reload_conf()");
     try {
       await sleep(200);
       // Its launcher waits: each worker ends, another starts, and the last of them refuses it.
@@ -405,8 +408,9 @@ describe("no preload: CREATE EXTENSION is the whole install", { skip: skipped, c
       assert.ok(await ended, "its launcher ended");
       assert.match((await refused(one.query("select kyber.subscribe(5, 'select v from t where id = 1')"))).message, /kyber's worker did not start/);
     } finally {
-      await admin.query("alter system reset kyber.start_faults");
-      await admin.query("select pg_reload_conf()");
+      await conf.query("alter system reset kyber.start_faults");
+      await conf.query("select pg_reload_conf()");
+      await conf.end();
     }
     await sleep(200);
     const live = await sql.watch<{ v: number }>("select v from t where id = 1", []);
