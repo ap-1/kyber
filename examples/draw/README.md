@@ -17,34 +17,25 @@ nub run server
 nub run dev
 ```
 
-The server makes three tables on start: `strokes`, one row per finished stroke; `cursors`, one unlogged row per visitor, with the stroke they're drawing; and `events`, a log of what visitors did, kept ten minutes. `tail-prod.ts` turns two live queries on `cursors` into one stream of events, as each commit changes them:
+The server makes three tables on start: `strokes`, one row per finished stroke; `cursors`, one unlogged row per visitor, with the stroke they're drawing; and `events`, a log of what visitors did, the newest 5,000 kept. `tail-prod.ts` prints each event as Postgres commits it, and skips the old ones leaving:
 
 ```ts title="tail-prod.ts"
-import postgres, { type PendingQuery, type RowEvent } from "kybersql"; // augmented postgres.js
+import postgres from "kybersql"; // augmented postgres.js
 
-interface Pen {
-  client: string;
-  color: string;
-  width: number;
+interface Event {
+  type: string;
+  data: any;
 }
 
 const sql = postgres(process.env.DATABASE_URL); // driver
 
-const drawing = sql<(Pen & { x: number; y: number })[]>`select client, color, width, x, y from cursors where stroke is not null order by client`
-const pens = sql<Pen[]>`select client, color, width from cursors order by client`
 
-async function log<R extends Pen>(query: PendingQuery<R[]>, name: (e: RowEvent<R>) => string) {
-  for await (const e of await query.watch({ key: (r) => r.client })) console.log(name(e), e.row);
+const events = sql<Event[]>`select type, data from events order by id`
+
+console.log("Waiting for events…");
+for await (const e of await events.watch()) { // live change stream!
+  if (e.kind === "added") console.log(e.row.type, e.row.data);
 }
-
-await Promise.all([ // two live queries, one stream
-  log(drawing, (e) => ({ added: "drag_started", changed: "drag_moved", removed: "drag_ended" })[e.kind]),
-  log(pens, (e) =>
-    e.kind === "added" ? "visitor_joined"
-    : e.kind === "removed" ? "visitor_left"
-    : e.row.color !== e.previous.color ? "color_changed"
-    : "width_changed"),
-]);
 ```
 
 Run it beside the page:

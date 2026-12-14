@@ -8,8 +8,9 @@
  *   that runs live queries on a standby, which has none of an unlogged table's rows, kybersql runs this one on main.
  * - `strokes` holds one row per finished stroke, written in that same statement.
  *
- * That statement also logs what visitors did to `events` (`drag_started`, `drag_ended`, `clicked`, `color_changed`,
- * `width_changed`, and `canvas_cleared` from a clear), kept ten minutes, which pages don't read: `tail-prod.ts` watches it.
+ * That statement also logs what visitors did to `events` (`drag_started`, each point a stroke gains as `drag_moved`,
+ * `drag_ended`, `clicked`, `color_changed`, `width_changed`, and `canvas_cleared` from a clear), the newest 5,000 kept,
+ * under the 10,000 rows a live query's result may hold. Pages don't read it: `tail-prod.ts` watches it.
  *
  * Each commit's changes become the events every page already draws from (`drag_started`, `drag_moved`, `drag_ended`,
  * `clicked`, `canvas_cleared`) and the cursors frame, and go to every page as server-sent events, so
@@ -263,7 +264,10 @@ function take(clientId: string, ip: string, type: string, data: EventData): bool
     pen.no = nextNo();
   } else if (pen.stroke && (type === 'drag_moved' || type === 'drag_ended')) {
     const last = pen.stroke[pen.stroke.length - 1]!;
-    if (at[0] !== last[0] || at[1] !== last[1]) pen.stroke.push(at);
+    if (at[0] !== last[0] || at[1] !== last[1]) {
+      pen.stroke.push(at);
+      if (type === 'drag_moved') logged.push({ client: clientId, type, data });
+    }
     // A stroke no flush has written yet, a quick click's, stays in the row for one, so live queries see the pen go down.
     if (type === 'drag_ended') {
       if (pen.written === pen.no) finish(clientId, pen);
@@ -646,14 +650,14 @@ async function main() {
     statusDue = false;
     broadcast(statusFrame());
   }, STATUS_EVERY_MS);
-  // Strokes go a few seconds after they have faded from every page, events after ten minutes, and cursors once nobody has
+  // Strokes go a few seconds after they have faded from every page, events beyond the newest 5,000, and cursors once nobody has
   // moved them for a while.
   setInterval(() => {
     const quiet = Date.now() - CURSOR_TTL_MS;
     for (const [id, pen] of pens) if (pen.heard < quiet && !pen.stroke) pens.delete(id);
     sql`
       with old as (delete from strokes where at < clock_timestamp() - ${`${LIFETIME_MS / 1000 + 5} seconds`}::interval),
-        logged as (delete from events where at < clock_timestamp() - '10 minutes'::interval)
+        logged as (delete from events where id <= (select max(id) from events) - 5000)
       delete from cursors where at < clock_timestamp() - ${`${CURSOR_TTL_MS / 1000} seconds`}::interval and stroke is null
     `.catch((err) => fail('delete', err));
   }, PRUNE_EVERY_MS);
