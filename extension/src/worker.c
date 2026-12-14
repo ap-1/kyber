@@ -2327,6 +2327,9 @@ typedef struct DeltaQuery
 	bool		corr_full;		/* they passed kyber.delta_members, or met a row they could not hold: no more are made */
 	DeltaPlan  *corr_plan;		/* the classification they were made under */
 	uint64		corr_gen;
+	DeltaPlan  *eager_plan;		/* the classification its maps were weighed under before any change needed one (eager_due) */
+	uint64		eager_gen;
+	uint8		eager_skip;		/* those weighed too dear to make so: bit 0 its members, bit s + 1 secondary s's map; a change that needs one clears its kind's */
 } DeltaQuery;
 
 /* A live feed's (below, before run_batch). Past this many changes, and as many as half the rows its client holds, a turn reads them whole again rather than probing each. */
@@ -9691,9 +9694,49 @@ corr_wanted(LiveQuery *q)
 	if (!d->want_corr || d->corr_full || kyber_delta_members <= 0 || q->kept == NULL || q->kept->delta == NULL)
 		return false;
 	for (int s = 0; s < kyber_delta_nsec(q->kept->delta); s++)
-		if (d->corr[s] == NULL && d->corr_on[s] && kyber_delta_sec_mappable(q->kept->delta, s))
+		if (d->corr[s] == NULL && d->corr_on[s] && !(d->eager_skip & (1 << (s + 1))) && kyber_delta_sec_mappable(q->kept->delta, s))
 			return true;
 	return false;
+}
+
+/*
+ * Whether a query has a map it could hold, its members or a sublink table's, that no change has needed yet and that has not been weighed under its classification. Each is made right after the run, where it is cheap next to that run (eager_cheap): the first update or deletion that needs it then probes, where it would run and only then have the map made.
+ */
+static bool
+eager_due(LiveQuery *q)
+{
+	DeltaQuery *d = q->delta;
+	DeltaPlan  *p = q->kept ? q->kept->delta : NULL;
+
+	if (p == NULL || kyber_delta_members <= 0 || (d->eager_plan == p && d->eager_gen == kyber_delta_gen(p)))
+		return false;
+	if (d->members == NULL && !d->want_members && !d->members_full && kyber_delta_remembers(p))
+		return true;
+	if (!d->want_corr && !d->corr_full)
+		for (int s = 0; s < kyber_delta_nsec(p); s++)
+			if (d->corr[s] == NULL && d->corr_on[s] && kyber_delta_sec_mappable(p, s))
+				return true;
+	return false;
+}
+
+/*
+ * A map no change needs yet costs what it holds and the time to read it, which a query that never meets such a change spends for nothing. Measured at 1,000 to 100,000 rows for each kind (a group's, a window partition's, a sublink table's), that is about 0.5 µs and 85 bytes a row, from 0.4 to 3 times the run it follows, whatever the planner estimates for its statement. So one is made where it holds no more rows than kyber.delta_members, where the worker's memory stays under half its limit with it, and where reading it costs no more than 5 ms or the run it follows, whichever is more: a query that does meet such a change saves a run.
+ */
+#define EAGER_ROW_US 0.5
+#define EAGER_ROW_BYTES 96
+#define EAGER_FLOOR_US 5000.0
+
+/* Whether a map no change needs yet is cheap enough to make now, after a run that cost `run_us` of the worker's time. */
+static bool
+eager_cheap(PlannedStmt *map, double run_us)
+{
+	double		rows = map->planTree->plan_rows;
+
+	if (rows > kyber_delta_members)
+		return false;
+	if (budget_limit() > 0 && budget_used() + rows * EAGER_ROW_BYTES > budget_limit() / 2)
+		return false;
+	return rows * EAGER_ROW_US <= Max(EAGER_FLOOR_US, run_us);
 }
 
 /* A query's members are not its result's snapshot's: they go, and the statement that makes them follows this batch's run, where a change has needed them. So do its maps, with `corr`. */
@@ -9713,7 +9756,7 @@ members_due(LiveQuery *q, bool members, bool corr)
 			kyber_members_free(d->corr[s]);
 			d->corr[s] = NULL;
 		}
-	d->seed_due = (d->members == NULL && d->want_members && !d->members_full && kyber_delta_members > 0 && q->kept != NULL && kyber_delta_remembers(q->kept->delta)) || corr_wanted(q);
+	d->seed_due = (d->members == NULL && d->want_members && !d->members_full && kyber_delta_members > 0 && q->kept != NULL && kyber_delta_remembers(q->kept->delta)) || corr_wanted(q) || eager_due(q);
 	d->seed_snapshot = snapshot_number;
 }
 
@@ -11663,6 +11706,15 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 			{
 				DeltaQuery *d = q->delta;
 				int			target;
+				/* Under a classification its maps were not weighed under yet, each it could hold is made now where it is cheap, needed or not. */
+				bool		eager = d != NULL && (d->eager_plan != k->delta || d->eager_gen != kyber_delta_gen(k->delta));
+
+				if (eager)
+				{
+					d->eager_plan = k->delta;
+					d->eager_gen = kyber_delta_gen(k->delta);
+					d->eager_skip = 0;
+				}
 
 				/* Maps made under another classification say nothing under this one. */
 				for (target = 0; d != NULL && target < KYBER_DELTA_MAX_SEC; target++)
@@ -11679,10 +11731,20 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 					int			saved_starts;
 					bool		was_capturing;
 
-					if (target < 0 ? d->members != NULL || !d->want_members || d->members_full || !kyber_delta_remembers(k->delta) :
-						d->corr[target] != NULL || !d->want_corr || d->corr_full || !d->corr_on[target] || !kyber_delta_sec_mappable(k->delta, target))
+					bool		wanted;
+
+					if (target < 0 ? d->members != NULL || d->members_full || !kyber_delta_remembers(k->delta) :
+						d->corr[target] != NULL || d->corr_full || !d->corr_on[target] || !kyber_delta_sec_mappable(k->delta, target))
+						continue;
+					wanted = (target < 0 ? d->want_members : d->want_corr) && !(d->eager_skip & (1 << (target + 1)));
+					if (!wanted && !eager)
 						continue;
 					mstmt = target < 0 ? kyber_members_stmt(k->delta, k->plan, q->nptypes) : kyber_corr_stmt(k->delta, target, k->plan, q->nptypes);
+					if (!wanted && !eager_cheap(mstmt, d->run_cost))
+					{
+						d->eager_skip |= 1 << (target + 1);
+						continue;
+					}
 					was_capturing = kyber_capture_pause(&saved_starts);
 					memset(&sd, 0, sizeof(sd));
 					sd.pub.receiveSlot = seed_receive;
@@ -11712,17 +11774,20 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 					check_rerun_limit();
 					if (sd.ok && !probe_invalidated(batch_invalidations, stmt, q->ptypes, q->nptypes, false, &rels))
 					{
+						/* A map made before a change needed it is kept as one a change needed is: made again after a run that cannot keep it. */
 						if (target < 0)
 						{
 							d->members = sd.members;
 							d->members_plan = k->delta;
 							d->members_gen = kyber_delta_gen(k->delta);
+							d->want_members = true;
 						}
 						else
 						{
 							d->corr[target] = sd.members;
 							d->corr_plan = k->delta;
 							d->corr_gen = kyber_delta_gen(k->delta);
+							d->want_corr = true;
 						}
 						member_seeds++;
 					}
@@ -11789,7 +11854,10 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 				answered = false;
 			/* An old row whose group nothing said: its members would have, and its run is followed by their making. */
 			if (kyber_delta_eval_missed(ev))
+			{
 				m->delta->want_members = true;
+				m->delta->eager_skip &= ~1;
+			}
 			/* Expand any secondary (joined) table changes into affected driving keys (held matches + secondary probe). */
 			if (answered && any_sec_visible)
 			{
@@ -11845,7 +11913,10 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 					{
 						/* An old row of a sublink's table whose values nothing said: a map would have, and its run is followed by its making. */
 						if (kyber_delta_eval_corr_missed(ev))
+						{
 							m->delta->want_corr = true;
+							m->delta->eager_skip &= 1;
+						}
 						answered = false;
 						break;
 					}
@@ -14876,7 +14947,10 @@ run_batch(void)
 
 							/* A sublink table's old row no map says yet: one will, after the run this sends it to. */
 							if (sn < 0 && q->delta->corr[s] == NULL && q->delta->corr_on[s])
+							{
 								q->delta->want_corr = true;
+								q->delta->eager_skip &= 1;
+							}
 
 							nkeys = sn < 0 ? -1 : nkeys + sn;
 						}
@@ -15211,6 +15285,8 @@ run_batch(void)
 		}
 		run_alone(q, run, &snap, &wrote);
 	}
+	/* What the runs delivered goes out before the maps that follow them are made, which take their own time. */
+	wake_clients();
 	/*
 	 * The queries whose runs in this batch are to be followed by the making of their members: at the batch's snapshot still, which is their runs'. One the run left owing another run is seeded after that one. On a standby a batch can have taken another snapshot since a run (run_batch's turns), and then that run's query is seeded after a later one; so can a turn a run left something in that only a rollback undoes.
 	 */
@@ -15223,7 +15299,7 @@ run_batch(void)
 		q->delta->seed_due = false;
 		if (in_recovery && (q->delta->seed_snapshot != snapshot_number || kyber_turn_tainted))
 			continue;
-		if (!q->delta->rerun && q->kept != NULL && q->kept->delta != NULL && q->result != NULL && q->result->keys != NULL && (kyber_delta_remembers(q->kept->delta) || corr_wanted(q)))
+		if (!q->delta->rerun && q->kept != NULL && q->kept->delta != NULL && q->result != NULL && q->result->keys != NULL && (kyber_delta_remembers(q->kept->delta) || corr_wanted(q) || eager_due(q)))
 			(void) probe_prepare(q->kept, q, snap, batch, true);
 	}
 	/* Whatever the caps left is computed again in a later batch: this batch's memory goes. */

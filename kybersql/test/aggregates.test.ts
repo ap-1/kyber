@@ -440,9 +440,10 @@ describe("aggregates on the delta path", { skip: primaryOnly }, () => {
     const same = async (what: string) => assert.deepEqual(live.data, await sql.query(text), `${what}: a fresh run's`);
     const joined = await cost(live, () => sql.query(`insert into ${t} values (5001, 3, 'u1', 5, 2.5, 1.5, true)`), () => sql.query(`insert into ${t} values (5009, 3, 'u1', 5, 2.5, 1.5, true)`));
     assert.deepEqual([joined.reruns, joined.deltas, joined.seeds], [0, 1, 0], "an insert says its group itself");
-    // The first change that does not say which group its row was in is a run, and the map is filled at that run's snapshot.
-    assert.deepEqual(await cost(live, () => sql.query(`update ${t} set room = 4 where id = 5001`)), { reruns: 1, deltas: 0, probes: 0, kept: 0, folds: 0, seeds: 1 }, "the first such change runs");
-    await same("run");
+    // The first change that does not say which group its row was in finds it in the map, read at the first run's snapshot, which this table's 2,000 rows make cheaply.
+    const first = await cost(live, () => sql.query(`update ${t} set room = 4 where id = 5001`));
+    assert.deepEqual([first.reruns, first.deltas, first.seeds], [0, 1, 0], "the first such change, by the map");
+    await same("first");
     const moved = await cost(live, () => sql.query(`update ${t} set room = 5 where id = 5001`));
     assert.deepEqual([moved.reruns, moved.deltas, moved.seeds, moved.probes], [0, 1, 0, 0], "a move, both groups known");
     await same("moved");
@@ -943,7 +944,7 @@ describe("aggregates off the path, and a membership map past its limit", { skip:
     const few = `select who, count(*) as c from ${t} where room = 3 group by who order by who`;
     const small = (await capped.sql.watch(few)) as Live;
     const first = await capped.cost(small, () => capped.sql.query(`update ${t} set who = 'zz' where id = 3`));
-    assert.deepEqual([first.reruns, first.seeds], [2, 1], "both run, and the small one's map is filled");
+    assert.deepEqual([first.reruns, first.deltas, first.seeds], [1, 1, 0], "the large one runs, and the small one's map, read at its first run, says the row's old group");
     await live.sync();
     const next = await capped.cost(small, () => capped.sql.query(`update ${t} set who = 'yy' where id = 3`));
     assert.deepEqual([next.reruns, next.deltas], [1, 1], "the small one goes by the path");

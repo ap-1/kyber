@@ -162,8 +162,8 @@ describe("the delta path", { skip }, () => {
       try {
         // An insert names no old row: its partition is its own.
         await same(live, text, [], () => sql.query(`insert into ${t} (id, owner, n) values (3001, 1, 10)`), delta, `insert: ${text}`);
-        // An update the log gives only the new row of: which partition the row was in, the worker does not hold yet, so it runs, and remembers.
-        await same(live, text, [], () => sql.query(`update ${t} set owner = 2, n = 20 where id = 3001`), rerun, `the first move: ${text}`);
+        // An update the log gives only the new row of: which partition the row was in, the worker remembers from right after the first run, a map this table's few rows make cheaply.
+        await same(live, text, [], () => sql.query(`update ${t} set owner = 2, n = 20 where id = 3001`), delta, `the first move: ${text}`);
         await same(live, text, [], () => sql.query(`update ${t} set owner = 3 where id = 3001`), delta, `move: ${text}`);
         await same(live, text, [], () => sql.query(`update ${t} set n = n + 1 where id in (1, 3001)`), delta, `in place: ${text}`);
         await same(live, text, [], () => sql.query(`update ${t} set owner = 1 where id = 3001`), delta, `back: ${text}`);
@@ -2771,8 +2771,8 @@ describe("the delta path", { skip }, () => {
     await sql.query("analyze delta_sl_parts");
     const parted = "select id, title from delta_sl_items i where owner = 1 and exists (select 1 from delta_sl_parts n where n.g = i.g and n.v > 30) order by id";
     await watching(parted, async (live) => {
-      await same(live, parted, [], () => sql.query("delete from delta_sl_parts where id = 31"), rerun, "the only row of its g deleted from a partition that logs its key alone: a run");
-      await same(live, parted, [], () => sql.query("delete from delta_sl_parts where id = 33"), delta, "another, by the map");
+      await same(live, parted, [], () => sql.query("delete from delta_sl_parts where id = 31"), delta, "the only row of its g deleted from a partition that logs its key alone, by the map");
+      await same(live, parted, [], () => sql.query("delete from delta_sl_parts where id = 33"), delta, "another");
     });
 
     // A scalar sublink on a FULL identity: every change holds the row as it was.
@@ -2839,7 +2839,7 @@ describe("the delta path", { skip }, () => {
     };
     const exists = "select id, g from delta_cm_items i where owner = 1 and exists (select 1 from delta_cm_notes n where n.g = i.g and n.v > 30) order by id";
     await watching(whole, exists, async (live) => {
-      await same(live, exists, [], () => sql.query("update delta_cm_notes set v = 60 where id = 5"), rerun, "the first update no map says: a run, which the map is made after");
+      await same(live, exists, [], () => sql.query("update delta_cm_notes set v = 60 where id = 5"), delta, "the first update: the map, made right after the first run, says its old values");
       await same(live, exists, [], () => sql.query("update delta_cm_notes set v = 1 where id = 35"), delta, "an update out of the sublink's WHERE");
       await same(live, exists, [], () => sql.query("update delta_cm_notes set g = 3 where id = 31"), delta, "a row moved to another value");
       await same(live, exists, [], () => sql.query("delete from delta_cm_notes where id = 33"), delta, "a deletion");
@@ -2857,21 +2857,31 @@ describe("the delta path", { skip }, () => {
     // A scalar sublink: its own map, made after its own first run.
     const scalar = "select id, (select count(*)::int from delta_cm_notes n where n.g = i.g) as n from delta_cm_items i where owner = 2 order by id";
     await watching(whole, scalar, async (live) => {
-      await same(live, scalar, [], () => sql.query("update delta_cm_notes set g = 2 where id = 1"), rerun, "the first update: a run");
+      await same(live, scalar, [], () => sql.query("update delta_cm_notes set g = 2 where id = 1"), delta, "the first update");
       await same(live, scalar, [], () => sql.query("update delta_cm_notes set g = 4 where id = 1"), delta, "the same row again");
       await same(live, scalar, [], () => sql.query("delete from delta_cm_notes where id = 2"), delta, "a deletion");
     });
     // Read by its index, a value at a time: a change to a row no scan returned may not reach the query, and leaves its value in the map stale, but such a row's old values reach no row of the result.
     const byIndex = sql.as({ settings: { enable_hashjoin: "off", enable_mergejoin: "off", enable_seqscan: "off" } });
     await watching(byIndex, exists, async (live) => {
-      await same(live, exists, [], () => sql.query("update delta_cm_notes set v = 70 where id = 21"), rerun, "an update, read by the index: a run, which the map is made after");
-      await same(live, exists, [], () => sql.query("update delta_cm_notes set v = 72 where id = 21"), delta, "and again, by the map");
+      await same(live, exists, [], () => sql.query("update delta_cm_notes set v = 70 where id = 21"), delta, "an update, read by the index");
+      await same(live, exists, [], () => sql.query("update delta_cm_notes set v = 72 where id = 21"), delta, "and again");
       // 38 has a g no item of owner 1 has, 8, so no scan read it: these reach nothing.
       await sql.query("update delta_cm_notes set g = 4 where id = 38");
       await sql.query("update delta_cm_notes set g = 6 where id = 38");
       await live.sync();
       await same(live, exists, [], () => sql.query("update delta_cm_notes set g = 1 where id = 38"), delta, "a row the result never read, moved twice where no scan looked, then into a value it reads");
       await same(live, exists, [], () => sql.query("delete from delta_cm_notes where id = 38"), delta, "and deleted");
+    });
+    // A table whose map would cost many times the run that reads it a few rows at a time: no map until an update needs one, which runs.
+    await sql.query("create table delta_cm_big (id int primary key, g int, v int not null) with (autovacuum_enabled = false)");
+    await sql.query("insert into delta_cm_big select x, x % 10, x from generate_series(1, 60000) x");
+    await sql.query("create index on delta_cm_big (g, v)");
+    await sql.query("analyze delta_cm_big");
+    const big = "select id, g from delta_cm_items i where owner = 3 and exists (select 1 from delta_cm_big b where b.g = i.g and b.v > 59990) order by id";
+    await watching(byIndex, big, async (live) => {
+      await same(live, big, [], () => sql.query("update delta_cm_big set v = 1 where id = 59995"), rerun, "the first update, its table's map too dear to have made: a run, which the map is made after");
+      await same(live, big, [], () => sql.query("update delta_cm_big set v = 59999 where id = 59995"), delta, "and again, by the map");
     });
   });
 
@@ -2977,7 +2987,7 @@ describe("the delta path", { skip }, () => {
     await watching(text, async (live) => {
       const step = setOf(live, text);
       await step(() => sql.query("insert into delta_un_a values (10001, 7, 50)"), delta, "a row only the first arm has");
-      await step(() => sql.query("update delta_un_a set v = 0 where id = 10001"), rerun, "the first arm's update logs no old g: a run, which its rows' groups are remembered after");
+      await step(() => sql.query("update delta_un_a set v = 0 where id = 10001"), delta, "the first arm's update logs no old g, which its rows' groups remembered from the first run say");
       await step(() => sql.query("update delta_un_a set v = 60 where id = 10001"), delta, "and the same row back, by what is remembered");
       await step(() => sql.query("update delta_un_b set active = false where g = 2"), delta, "a value the first arm still has stays");
       await step(() => sql.query("update delta_un_b set active = false where g = 8"), delta, "a value only the second arm had goes");
@@ -2992,8 +3002,8 @@ describe("the delta path", { skip }, () => {
       const step = setOf(live, two);
       await step(() => sql.query("insert into delta_un_c values (101, 3, 3995)"), { reruns: 0, deltas: 0 }, "a row the second arm's WHERE leaves out reaches nothing");
       await step(() => sql.query("insert into delta_un_c values (102, 3, 5)"), delta, "a row of its own");
-      await step(() => sql.query("update delta_un_c set h = 18 where id = 1"), rerun, "an update that logs neither value: a run, which the map is made after");
-      await step(() => sql.query("update delta_un_c set h = 19 where id = 1"), delta, "the same row again, by the map");
+      await step(() => sql.query("update delta_un_c set h = 18 where id = 1"), delta, "an update that logs neither value, which the map read at the first run says");
+      await step(() => sql.query("update delta_un_c set h = 19 where id = 1"), delta, "the same row again");
       await step(() => sql.query("update delta_un_c set g = 4, h = 2 where id = 2"), delta, "a row moved to another value");
       await step(() => sql.query("delete from delta_un_c where id = 3"), delta, "a deletion, by the map");
       await step(() => sql.query("update delta_un_c set g = null where id = 4"), rerun, "a row with a NULL, which no equality finds: a run");

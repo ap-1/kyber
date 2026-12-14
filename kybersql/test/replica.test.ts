@@ -414,7 +414,7 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
     await sql.end();
   });
 
-  // Under the default replica identity an update's or a delete's old row names only its key, so the worker finds its group in a map of rows to groups it makes after a run, at that run's snapshot.
+  // Under the default replica identity an update's or a delete's old row names only its key, so the worker finds its group in a map of rows to groups it makes after a run, at that run's snapshot: right after the first, for a table this small.
   for (const identity of ["full", "default"])
   test(`a standby keeps an aggregate's groups under replica identity ${identity}: each change moves its group's row, and every result is a run's`, async () => {
     const sql = client(primaryUrl, { max: 4, watchUrl: standbyUrl });
@@ -422,8 +422,9 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
     if (identity === "full") await sql.query("alter table tallies replica identity full");
     await sql.query("insert into tallies select g, g % 10, g from generate_series(1, 1000) g");
     const text = "select owner, count(*)::int4 as c, sum(n)::int4 as s, max(n) as hi from tallies where owner < $1 group by owner order by owner";
-    const live = await sql.watch<{ owner: number; c: number; s: number; hi: number }>(text, [8], { key: (r) => r.owner });
+    // Read before the first run, after which the map can be made at once.
     const before = await server(standby);
+    const live = await sql.watch<{ owner: number; c: number; s: number; hi: number }>(text, [8], { key: (r) => r.owner });
     for (let i = 0; i < 90; i++) {
       // A row joins a group, changes in it, moves to another and leaves, the group's maximum among them.
       const write = [`insert into tallies values (${2000 + i}, 3, ${5000 + i})`, `update tallies set n = n + 1 where id = ${2000 + i - 1}`, `update tallies set owner = 4 where id = ${2000 + i - 2}`, `delete from tallies where id = ${2000 + i - 3}`][i % 4]!;
@@ -454,8 +455,8 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
     await sql.query("analyze sl_items, sl_notes");
     const text = "select id, g from sl_items i where owner = 1 and exists (select 1 from sl_notes n where n.g = i.g and n.v > 30) order by id";
     // Read whole, by a hash: the read set holds the rows the sublink's filter returned, and the map follows every change that reaches the query.
-    const live = await sql.as({ settings: { enable_nestloop: "off", enable_mergejoin: "off" } }).watch<{ id: number; g: number }>(text, []);
     const before = await server(standby);
+    const live = await sql.as({ settings: { enable_nestloop: "off", enable_mergejoin: "off" } }).watch<{ id: number; g: number }>(text, []);
     for (let i = 0; i < 100; i++) {
       // A row comes in, its value changes, it moves to another and leaves, and a row of the first load changes in and out of the filter.
       const write = [`insert into sl_notes values (${100 + i}, ${i % 10}, ${25 + (i % 20)})`, `update sl_notes set v = v + 7 where id = ${100 + i - 1}`, `update sl_notes set g = ${(i * 3) % 10} where id = ${100 + i - 2}`, `delete from sl_notes where id = ${100 + i - 3}`, `update sl_notes set v = 61 - v where id = ${1 + (i % 40)}`][i % 5]!;
