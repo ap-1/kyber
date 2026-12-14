@@ -56,6 +56,8 @@ check canaries "$here/canary.sh" "$bin" "$((port + 1))"
 if [ -n "${HUNT_NO_PRELOAD:-}" ]; then "$root/scripts/cluster.sh" start "$bin" "$port" > /dev/null 2>&1; else KYBER_PRELOAD=1 "$root/scripts/cluster.sh" start "$bin" "$port" > /dev/null 2>&1; fi
 psql_() { "$bin/psql" -h /tmp -p "$port" -U postgres -d postgres -X -q "$@"; }
 psql_ -c "alter system set fsync = off" -c "alter system set full_page_writes = off" -c "alter system set max_wal_size = '4GB'" -c "alter system set max_prepared_transactions = 10" -c "alter system set kyber.rerun_timeout = 30000"
+# Probation, off by default, holds each statement's first changes on the delta path against runs at the same snapshot: the hunt's detector of a wrong built result (report.ts). In postgresql.conf, so that a part's ALTER SYSTEM RESET of it comes back here.
+echo "kyber.delta_probation = 64" >> "/tmp/kyber-cluster-$port/postgresql.conf"
 IFS=';' read -ra settings <<< "${HUNT_SETTINGS:-}"
 for setting in ${settings[@]+"${settings[@]}"}; do
   name="$(printf '%s' "${setting%%=*}" | tr -d ' ')"
@@ -143,8 +145,8 @@ step "the server's log and the sanitizers, over the whole run"
 cat > "$results/scan.ts" <<SCAN
 import { scanServer } from "$here/report.ts";
 const s = scanServer("$log", 0);
-console.log(JSON.stringify({ assertions: s.traps.length, abnormal: s.signals.filter((x) => !/signal 9/.test(x)).length, killedOnPurpose: s.signals.filter((x) => /signal 9/.test(x)).length, sanitizerReports: s.sanitizer.length, ubsanInPostgres: s.ubsanCore, probationFailures: s.probation.length, first: [...s.traps, ...s.sanitizer, ...s.probation].slice(0, 5) }, null, 1));
-process.exit(s.traps.length + s.sanitizer.length + s.probation.length ? 1 : 0);
+console.log(JSON.stringify({ assertions: s.traps.length, abnormal: s.signals.filter((x) => !/signal 9/.test(x)).length, killedOnPurpose: s.signals.filter((x) => /signal 9/.test(x)).length, sanitizerReports: s.sanitizer.length, ubsanInPostgres: s.ubsanCore, probationFailures: s.probation.length, checkMismatches: s.mismatches.length, first: [...s.traps, ...s.sanitizer, ...s.probation, ...s.mismatches].slice(0, 5) }, null, 1));
+process.exit(s.traps.length + s.sanitizer.length + s.probation.length + s.mismatches.length ? 1 : 0);
 SCAN
 nub_ "$results/scan.ts" | tee -a "$results/summary.txt" || fail=1
 # The server's log goes with the results: the next run on this port starts a new one.

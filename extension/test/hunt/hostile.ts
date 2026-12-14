@@ -1742,9 +1742,9 @@ const run = async (): Promise<void> => {
     }
   }
   const state = scanServer(log, logStart, startedAt);
-  const lines = [`# Hostile inputs`, ``, `${rows.filter((r) => r.result === "pass").length} of ${rows.length} pass; ${state.sanitizer.length} sanitizer reports naming Kyber, or AddressSanitizer's; ${state.ubsanCore} of UBSan's in Postgres's own code; ${state.probation.length} probation failures.`, ``, `| Result | Seconds | Case | Detail |`, `| --- | --- | --- | --- |`, ...rows.map((r) => `| ${r.result} | ${r.seconds} | ${r.name} | ${r.detail.replace(/\|/g, "\\|")} |`), ``, ...[...state.sanitizer, ...state.probation].slice(0, 50).map((s) => `- ${s}`), ``];
+  const lines = [`# Hostile inputs`, ``, `${rows.filter((r) => r.result === "pass").length} of ${rows.length} pass; ${state.sanitizer.length} sanitizer reports naming Kyber, or AddressSanitizer's; ${state.ubsanCore} of UBSan's in Postgres's own code; ${state.probation.length} probation failures; ${state.mismatches.length} checks that found a delivered result wrong.`, ``, `| Result | Seconds | Case | Detail |`, `| --- | --- | --- | --- |`, ...rows.map((r) => `| ${r.result} | ${r.seconds} | ${r.name} | ${r.detail.replace(/\|/g, "\\|")} |`), ``, ...[...state.sanitizer, ...state.probation, ...state.mismatches].slice(0, 50).map((s) => `- ${s}`), ``];
   if (args.out) writeFileSync(args.out, lines.join("\n"));
   console.log(lines.slice(0, 2).join("\n"));
-  process.exit(bad || state.sanitizer.length + state.probation.length ? 1 : 0);
+  process.exit(bad || state.sanitizer.length + state.probation.length + state.mismatches.length ? 1 : 0);
 };
 await run();

@@ -115,8 +115,8 @@ Retaining packed keys, sort values, and lookup indexes on the delta path adds wo
 
 <Callout title="Verifying the delta path at runtime" type="info">
 
-1. **Probation:** Every newly classified query spends an initial probation window running *both* the single-row probe and a full rerun on the same snapshot, delivering the full rerun and comparing row hashes.
-2. **Periodic checks and idle scrubbing:** After probation, queries on the delta path are rerun whole and checked on a regular interval, and sooner during idle worker time.
+1. **Periodic checks:** Queries on the delta path that took changes are rerun whole and checked on a regular interval.
+2. **Idle scrubbing:** A query whose run takes under 50 ms is checked sooner during idle worker time, within milliseconds on a quiet server.
 3. **Disabling on mismatch:** Any mismatch logs a warning, immediately repairs every subscriber with a full rerun, and bans that statement from the delta path in shared memory until restart.
 
 </Callout>
@@ -252,7 +252,7 @@ Splitting WAL decoding out of the serial rerun worker (so slow queries cannot de
 Transactions exceeding <code>logical_decoding_work_mem</code> (64 MB default) switch to streaming mode automatically. In benchmarks against a 2,000,000-row bulk update on an unwatched table, streaming kept unrelated live queries at 1–6 ms right after commit (vs. 2.6–2.9 s unstreamed) and 3–9 ms median while writing (32–134 ms worst vs. 3.3–4.1 s).
 </Footnote>
 <Footnote n={2}>
-Probation defaults to 64 changes (<code>kyber.delta_probation</code>), periodic verification to 60 seconds (<code>kyber.delta_check_seconds</code>), and idle scrubbing to 2% of worker time (<code>kyber.delta_scrub_share</code>). The path can be disabled globally with <code>kyber.delta_path = off</code>.
+Periodic verification defaults to 60 seconds (<code>kyber.delta_check_seconds</code>), and idle scrubbing to 2% of worker time (<code>kyber.delta_scrub_share</code>). The path can be disabled globally with <code>kyber.delta_path = off</code>.
 </Footnote>
 <Footnote n={3}>
 Row hashes use 128-bit keyed SipHash-2-4 with a random per-worker key so crafted data cannot provoke collisions. Client-side batch integrity uses unkeyed 64-bit FNV-1a per-row hashes, tracking row count, the XOR across all rows, and the first and last row hashes (because XOR is commutative, an isolated interior swap without other corruption goes undetected by the client digest).

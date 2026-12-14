@@ -59,7 +59,7 @@ bool		kyber_deliver_together = true;
 /* Whether the worker may apply changes to results it holds, and how often it holds one against a run. */
 bool		kyber_delta_path = true;
 int			kyber_delta_check_seconds = 60;
-int			kyber_delta_probation = 64;
+int			kyber_delta_probation = 0;
 int			kyber_delta_aggregates = KYBER_AGGREGATES_MAINTAIN;
 int			kyber_delta_members = 100000;
 int			kyber_delta_scrub_share = 2;
@@ -181,7 +181,7 @@ _PG_init(void)
 	DefineCustomIntVariable("kyber.delta_probation",
 							"How many of a statement's changes, after each time it is classified for the delta path, are both worked out and run, the run's result delivered and the two held against each other; 0 for none.",
 							"Read by the worker. A difference keeps the statement on runs until the server restarts, with a warning, counted in kyber.server() as probation_failures.",
-							&kyber_delta_probation, 64, 0, PG_INT32_MAX, PGC_SUSET, 0, NULL, NULL, NULL);
+							&kyber_delta_probation, 0, 0, PG_INT32_MAX, PGC_SUSET, 0, NULL, NULL, NULL);
 	DefineCustomIntVariable("kyber.delta_scrub_share",
 							"The share of the worker's time, in percent, it spends holding results the delta path built against runs before their kyber.delta_check_seconds come, while it has nothing else to do; 0 for none.",
 							"Read by the worker. The queries that took changes longest ago go first, those of one statement together.",

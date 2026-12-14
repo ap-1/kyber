@@ -2,7 +2,7 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname } from "node:path";
 
-export type ServerState = { traps: string[]; signals: string[]; sanitizer: string[]; ubsanCore: number; probation: string[] };
+export type ServerState = { traps: string[]; signals: string[]; sanitizer: string[]; ubsanCore: number; probation: string[]; mismatches: string[] };
 
 const sanitizerLog = (): string => process.env.KYBER_HUNT_SANITIZER_LOG ?? "/tmp/kyber-hunt-sanitizer";
 
@@ -11,8 +11,10 @@ export const scanServer = (log: string, from = 0, since = 0): ServerState => {
   const text = existsSync(log) ? readFileSync(log).subarray(from).toString("utf8") : "";
   const traps = text.split("\n").filter((l) => l.includes("TRAP:")).map((l) => l.slice(0, 200));
   const signals = text.split("\n").filter((l) => /was terminated by (signal|exception)|PANIC:/.test(l)).map((l) => l.slice(0, 200));
-  // A live query on probation found the delta path's result differs from a run's: a wrong result the path would have delivered with probation off, which the default-config parts of the hunt otherwise self-correct and only log.
+  // A live query on probation found the delta path's result differs from a run's: a wrong result the path would have delivered with probation off. The hunt's server turns probation on (hunt.sh), which a server's default leaves off.
   const probation = text.split("\n").filter((l) => l.includes("the delta path built for a live query on probation")).map((l) => l.slice(0, 200));
+  // A check found that a result the delta path built and delivered is not a run's: a wrong state a client held until the run repaired it. No part of the hunt renames an enum's value under a live query that shows it, the one change no commit reports.
+  const mismatches = text.split("\n").filter((l) => l.includes("the result a live query's changes built is not the result a run of it returns")).map((l) => l.slice(0, 200));
   const sanitizer: string[] = [];
   let ubsanCore = 0;
   const base = sanitizerLog();
@@ -29,5 +31,5 @@ export const scanServer = (log: string, from = 0, since = 0): ServerState => {
       }
     }
   }
-  return { traps, signals, sanitizer, ubsanCore, probation };
+  return { traps, signals, sanitizer, ubsanCore, probation, mismatches };
 };

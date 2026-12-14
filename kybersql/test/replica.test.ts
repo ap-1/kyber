@@ -83,7 +83,8 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
     await primary.query("create index on items (owner)");
     await primary.query("insert into items select g, g % 10, 'item ' || g from generate_series(1, 1000) g");
     run("pg_basebackup", "-h", "127.0.0.1", "-p", String(primaryPort), "-U", "postgres", "-D", standbyDir, "-R", "-S", "standby");
-    conf(standbyDir, "hot_standby = on", ...(process.env.KYBER_TEST_NO_PRELOAD ? [] : ["shared_preload_libraries = 'kyber'"]), "hot_standby_feedback = on", "kyber.rerun_timeout = 0");
+    // Probation is off by default; on here, for the tests below that hold a standby's probes on probation against its runs.
+    conf(standbyDir, "hot_standby = on", ...(process.env.KYBER_TEST_NO_PRELOAD ? [] : ["shared_preload_libraries = 'kyber'"]), "hot_standby_feedback = on", "kyber.rerun_timeout = 0", "kyber.delta_probation = 64");
     start(standbyDir, standbyPort);
     standby = new Postgres(standbyUrl, { max: 4 });
     replayed = async () => {

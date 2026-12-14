@@ -890,7 +890,7 @@ const runSeed = async (seed: number): Promise<number> => {
   await admin.end();
   if (args.log) {
     const state = scanServer(args.log, logStart, startedAt);
-    for (const t of [...state.traps, ...state.signals.filter((x) => !(mode === "crash" && /signal 9/.test(x))), ...state.sanitizer, ...state.probation]) {
+    for (const t of [...state.traps, ...state.signals.filter((x) => !(mode === "crash" && /signal 9/.test(x))), ...state.sanitizer, ...state.probation, ...state.mismatches]) {
       failures.push(t);
       console.log(`SERVER: ${t}`);
     }

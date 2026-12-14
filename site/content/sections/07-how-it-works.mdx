@@ -16,9 +16,11 @@ When each output row corresponds to one row of one table, the worker avoids reru
 
 Because a probed state is assembled incrementally rather than returned whole, Kyber continuously verifies it against full runs:
 
-- **Probation.** For a statement's first 64 changes (`kyber.delta_probation`), the worker executes both the full run and the probe, delivering the full run's result and comparing the two.
-- **Periodic and idle checks.** After probation, changed queries are re-checked against full runs every 60 s (`kyber.delta_check_seconds`) and during idle worker time (`kyber.delta_scrub_share`).
-- **Automatic fallback.** Any mismatch logs a `WARNING`, increments `probation_failures` or `delta_mismatches` (and `off_path`) in `kyber.server()`, repairs the result if it came from a probe, and takes that statement off the delta path until restart.
+- **Periodic checks.** Changed queries are re-checked against full runs every 60 s (`kyber.delta_check_seconds`).
+- **Idle checks.** A query whose run takes under 50 ms is checked sooner during idle worker time (`kyber.delta_scrub_share`), within milliseconds on a quiet server.
+- **Automatic fallback.** Any mismatch logs a `WARNING`, increments `delta_mismatches` and `off_path` in `kyber.server()`, repairs every subscriber with a full run, and takes that statement off the delta path until restart.
+
+Until its check, a client holds a probed state as the worker built it.
 
 ### Refused constructs
 

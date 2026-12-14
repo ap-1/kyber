@@ -34,7 +34,7 @@ On Postgres 14 to 18, yes: logical decoding requires `wal_level = logical` and o
 </Accordion>
 <Accordion title="How does Kyber guarantee the delta path does not drift?" id="faq-delta-safety">
 
-Every statement entering the delta path runs a 64-change probation where Kyber executes both the full query and the key probe, delivers the full run's result, and compares them. Afterward, changed queries are re-verified against full runs every 60 seconds and during idle worker time. Any mismatch repairs the state immediately and disables the delta path for that statement until restart.
+Changed queries are re-verified against full runs every 60 seconds. A query whose run takes under 50 ms is checked sooner during idle worker time, within milliseconds on a quiet server. A mismatch repairs every subscriber with a full run and disables the delta path for that statement until restart. Until its check, a client holds the probed state.
 
 </Accordion>
 <Accordion title="Why did DROP DATABASE fail while live queries were running?" id="faq-drop-db">

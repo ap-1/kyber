@@ -1227,7 +1227,7 @@ describe("aggregates by group probes alone (kyber.delta_aggregates = probe)", { 
     });
 });
 
-describe("aggregates under the settings a server starts with: probation, checks and the scrub", { skip }, () => {
+describe("aggregates under the settings a server starts with: checks and the scrub", { skip }, () => {
   const db = database("kyber_test_aggregates_oracle", { "kyber.delta_check_seconds": 1 });
   before(db.create);
   after(db.end);
@@ -1236,10 +1236,10 @@ describe("aggregates under the settings a server starts with: probation, checks 
       const t = await db.table(identity);
       await fuzz(db, t, Number(process.env.KYBER_AGG_ROUNDS ?? 120) * 2, 11 + identity.length);
       const s = await db.server();
-      assert.equal(s.probation_failures, 0, "no change on probation differed from its run");
       assert.equal(s.delta_mismatches, 0, "no check found a difference");
       assert.deepEqual(s.off_path_statements, []);
-      assert.ok(s.probation_passes > 0 && s.deltas > 0 && s.maintained + s.folds > 0, "statements passed probation and went on by kept aggregates");
+      assert.ok(s.deltas > 0 && s.maintained + s.folds > 0, "statements went on by kept aggregates");
+      if (!db.here.ring) assert.ok(s.delta_checks > 0, "and checks held them against runs");
     });
 });
 
