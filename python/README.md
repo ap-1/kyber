@@ -5,6 +5,14 @@ Live Postgres queries on psycopg 3. A query's result arrives once, then again as
 > [!IMPORTANT]
 > This is a preview, and it needs the `kyber` extension in the database. It speaks [Kyber's client protocol](https://github.com/reylosql/kyber/blob/main/docs/protocol.md), as the TypeScript `kybersql` does.
 
+It isn't on PyPI yet, so install it from GitHub:
+
+```sh
+pip install "kybersql @ git+https://github.com/reylosql/kyber#subdirectory=python"
+```
+
+Then watch a query:
+
 ```python
 import asyncio
 import os
