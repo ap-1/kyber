@@ -1,4 +1,6 @@
 // What a live query costs the worker, by the rows in its result and how they are read: bytes per live query from the worker's memory contexts, on and off the delta path.
+// On the path, `changed` is the same once the path has taken a change to each query, which indexes the rows it holds,
+// and `deltas` how many of the queries the last change's took.
 // Run on a throwaway, preloaded server: each sample makes a database of its own, so that its worker is new and no block another sample left behind pays for its read sets.
 //
 //   KYBER_BENCH_PG=<url> node bench/key-memory.ts [shapes] [rows]
@@ -65,7 +67,21 @@ try {
             lives.push(live);
           }
           const bytes = Math.round(((await memory()) - base) / count);
-          console.log(JSON.stringify({ shape, rows, delta, count, bytes }));
+          let changed: number | undefined;
+          let deltas: number | undefined;
+          if (delta === "on") {
+            const server = async () => JSON.parse((await sql.query<{ s: string }>("select kyber.server() as s"))[0]!.s);
+            // The first row of each query's own rows, past the warm query's, or of the rows every query shares: again until
+            // the path takes every query's change, since a classification's first changes (kyber.delta_probation) also run.
+            for (let round = 0; round < 8 && deltas !== count; round++) {
+              const before = (await server()).deltas as number;
+              await sql.query(`update d set pad = repeat('${"yz"[round % 2]}', 90) where (id - 1) % ${rows} = 0 and id > ${rows}`);
+              await Promise.all([warm, ...lives].map((l) => l.sync()));
+              deltas = (await server()).deltas - before;
+            }
+            changed = Math.round(((await memory()) - base) / count);
+          }
+          console.log(JSON.stringify({ shape, rows, delta, count, bytes, changed, deltas }));
           await Promise.all([warm, ...lives].map((l) => l.close()));
         } finally {
           await sql.end();

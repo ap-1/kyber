@@ -301,12 +301,12 @@ The driver's `sync()` takes its position from the primary, then waits for the st
 
 Each database with live queries has one worker, which runs on one core. A live query's memory in the worker grows with its result's rows. Measured on Postgres 18.7, for a query over rows of about 100 bytes:
 
-| Rows in each result | Per live query, delta path off | On it | Live queries in 64 MB, off, on |
+| Rows in each result | Per live query, delta path off | On it, after a change | Live queries in 64 MB, off, on |
 | --- | --- | --- | --- |
-| 1 | 6.6 KB | 8.6 KB | 10,000, 7,600 |
-| 20 | 9.7 KB | 14.7 KB | 6,800, 4,500 |
-| 100 | 12.7 KB | 30.8 KB | 5,100, 2,100 |
-| 10,000 | 201 KB | 764 KB | 325, 86 |
+| 1 | 6.6 KB | 9.2 KB | 10,000, 7,200 |
+| 20 | 9.7 KB | 15.3 KB | 6,800, 4,300 |
+| 100 | 12.7 KB | 23.3 KB | 5,100, 2,800 |
+| 10,000 | 201 KB | 630 KB | 325, 104 |
 
 Subscriptions to the same statement, parameters, role and settings share one query, so a thousand clients watching one result cost one query. Queries that read the same rows, such as one per user under row-level security, share the worker's index of those rows' keys: 24 queries of the same 10,000 rows hold 223 KB each. A worker's resident memory is about 1.5 times what `kyber.max_worker_memory` counts, before the shared buffers it has touched. One run in progress is outside the limit: it holds its rows' text, up to `kyber.max_result_bytes`, and the bodies it writes, at most about four times that.
 

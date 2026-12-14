@@ -423,14 +423,15 @@ extern KyberRowHash kyber_row_hash(const char *text, size_t len);
 /*
  * The rows of a result, with what a change needs to place itself among them; never their text, which the clients hold. Each row is in a slot of the arrays below. While `index` is NULL, slot i is the result's row i and there are nrows slots; once a change is merged (kyber_delta_index), a row keeps its slot while it is held, a slot let go has a NULL key until a row takes it, and the index says each slot's place (delta.c). kyber_delta_flatten puts them back in order.
  */
+typedef struct DeltaKeys DeltaKeys;
+
 typedef struct DeltaRows
 {
 	int			nrows;
 	int			nslots;			/* slots in use, rows and slots let go */
 	KyberRowHash *keyed;		/* each row's keyed hash */
 	uint64	   *hashes;			/* each row's FNV-1a, which the digest is made of */
-	char	  **keys;			/* each row's replica identity key */
-	uint64	   *keyhash;		/* a hash of each, as the core ring's index takes it */
+	DeltaKeys  *keys;			/* each row's replica identity key, packed where it can be (delta.c) */
 	Datum	   *sort;			/* each row's sort columns' values */
 	bool	   *sortnull;
 	char	  **sec_keys;		/* when nsec > 0: [slot * nsec + j], NULL if unmatched LEFT JOIN */
@@ -584,7 +585,11 @@ extern int kyber_delta_count_keys(DeltaPlan *plan, List *changes);
 extern int kyber_delta_count_keys_unheld(DeltaPlan *plan, List *changes, KyberGroups *groups);
 extern int kyber_delta_sec_count_keys(DeltaPlan *plan, int sec_idx, List *changes, bool mapped);
 extern Size kyber_delta_bytes(DeltaPlan *plan);
-extern void kyber_delta_copy_seed(DeltaPlan *plan, int nrows, char **keys, Datum *sort, bool *sortnull, char **sec_keys, char ***keys_out, uint64 **keyhash_out, Datum **sort_out, bool **sortnull_out, char ***sec_keys_out);
+extern void kyber_delta_copy_seed(DeltaPlan *p, int nrows, char **keys, Datum *sort, bool *sortnull, char **sec_keys, DeltaKeys **keys_out, Datum **sort_out, bool **sortnull_out, char ***sec_keys_out);
+extern bool kyber_delta_key_held(const DeltaKeys *keys, int slot);
+extern void kyber_delta_key_text(const DeltaKeys *keys, int slot, StringInfo out);
+extern uint64 kyber_delta_key_ring_hash(const DeltaKeys *keys, int slot, StringInfo buf);
+extern void kyber_delta_match_keys(const DeltaKeys *keys, int nb, int *took, char **after, int na, bool *placed);
 extern DeltaEval *kyber_delta_eval_begin(DeltaPlan *plan, int nptypes, Oid *ptypes);
 extern void kyber_delta_eval_end(DeltaEval *ev);
 

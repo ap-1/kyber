@@ -19,32 +19,52 @@
  * it was before that call.
  */
 
-/* A block's slots: with its count, 1 kB, a size Postgres's allocator rounds to nothing. */
-#define HELD_BLOCK 255
+/* A block's slots at most: with its count and room, 1 kB, a size Postgres's allocator rounds to nothing. */
+#define HELD_BLOCK 254
 /* How full a block is made, and how full two merged may be: room for rows to come before it splits. */
 #define HELD_FILL (HELD_BLOCK * 3 / 4)
+/*
+ * The room a result's one block starts with where its rows need less, so a short result's order is
+ * bytes, not a kilobyte. It grows to 2 * room + 2 as rows come, 6, 14, 30 and on to HELD_BLOCK, each a
+ * size the allocator rounds to nothing.
+ */
+#define HELD_FIRST 6
+#define HELD_GROW(room) Min(HELD_BLOCK, (room) * 2 + 2)
 
 typedef struct HeldBlock
 {
 	int32		n;
-	int32		slot[HELD_BLOCK];
+	int32		room;			/* HELD_BLOCK in an order of more than one block */
+	int32		slot[FLEXIBLE_ARRAY_MEMBER];
 } HeldBlock;
 
+static inline HeldBlock *
+held_block_alloc(MemoryContext cxt, int32 room)
+{
+	HeldBlock  *b = MemoryContextAlloc(cxt, offsetof(HeldBlock, slot) + sizeof(int32) * room);
+
+	b->n = 0;
+	b->room = room;
+	return b;
+}
+
+/* An order, in the memory its arrays are in, which `of` always is. */
 typedef struct HeldOrder
 {
-	MemoryContext cxt;
 	int32		nrows;
 	int32		nblocks;		/* blocks in the order */
 	int32		room;			/* the block ids block, order, place, spare and tree have room for */
 	int32		nids;			/* block ids handed out, some of them spare */
 	int32		nspare;
+	int32		slot_room;		/* the slots `of` has room for */
+	int32		nfree;			/* slots let go, linked through `of` from free */
+	int32		free;
 	HeldBlock **block;			/* by id; NULL for a spare id */
 	int32	   *order;			/* block ids in the result's order */
 	int32	   *place;			/* each block id's index in order */
 	int32	   *spare;			/* ids no block has */
 	int32	   *tree;			/* a Fenwick tree over order's counts, tree[1..nblocks] */
-	int32	   *of;				/* each slot's block id, -1 for a slot no row is in */
-	int32		slot_room;		/* the slots `of` has room for */
+	int32	   *of;				/* each slot's block id; below zero for a slot no row is in, -2 - the next free one */
 } HeldOrder;
 
 static void
@@ -135,6 +155,34 @@ held_order_slot_room(HeldOrder *o, int32 slot_room)
 	o->slot_room = slot_room;
 }
 
+/* A slot let go, out of the order, for a row to take again. */
+static inline void
+held_free_push(HeldOrder *o, int32 slot)
+{
+	Assert(o->of[slot] < 0);
+	o->of[slot] = -2 - o->free;
+	o->free = slot;
+	o->nfree++;
+}
+
+/* The slot a row takes next, once it holds that row's values: one let go, or -1 for none. */
+static inline int32
+held_free_peek(const HeldOrder *o)
+{
+	return o->free;
+}
+
+static inline void
+held_free_pop(HeldOrder *o)
+{
+	int32		slot = o->free;
+
+	Assert(slot >= 0 && o->nfree > 0);
+	o->free = -2 - o->of[slot];
+	o->of[slot] = -1;
+	o->nfree--;
+}
+
 /*
  * An order of these slots, in this order, in `cxt`, with room for slots 0..slot_room-1. `o` is
  * filled in place, and only the caller's publishing it makes it used: an error partway leaves what
@@ -149,7 +197,7 @@ held_order_build(HeldOrder *o, MemoryContext cxt, const int32 *slots, int32 n, i
 				i;
 
 	memset(o, 0, sizeof(*o));
-	o->cxt = cxt;
+	o->free = -1;
 	o->block = MemoryContextAllocZero(cxt, sizeof(HeldBlock *) * room);
 	o->order = MemoryContextAlloc(cxt, sizeof(int32) * room);
 	o->place = MemoryContextAlloc(cxt, sizeof(int32) * room);
@@ -157,7 +205,14 @@ held_order_build(HeldOrder *o, MemoryContext cxt, const int32 *slots, int32 n, i
 	o->tree = MemoryContextAlloc(cxt, sizeof(int32) * (room + 1));
 	o->of = MemoryContextAlloc(cxt, sizeof(int32) * Max(slot_room, 1));
 	for (b = 0; b < nblocks; b++)
-		o->block[b] = MemoryContextAlloc(cxt, sizeof(HeldBlock));
+	{
+		int32		r = HELD_BLOCK;
+
+		if (nblocks == 1)
+			for (r = HELD_FIRST; r < n + 1 && r < HELD_BLOCK; r = HELD_GROW(r))
+				;
+		o->block[b] = held_block_alloc(cxt, r);
+	}
 	o->room = room;
 	o->slot_room = Max(slot_room, 1);
 	for (i = 0; i < o->slot_room; i++)
@@ -258,11 +313,13 @@ held_remove(HeldOrder *o, int32 slot)
 	if (b->n < HELD_BLOCK / 4)
 	{
 		/* Into the block before it, or the one after it into it, where the two fit in one. */
+		HeldBlock  *prev = at > 0 ? o->block[o->order[at - 1]] : NULL;
+		HeldBlock  *next = at + 1 < o->nblocks ? o->block[o->order[at + 1]] : NULL;
 		int32		first = -1;
 
-		if (at > 0 && o->block[o->order[at - 1]]->n + b->n <= HELD_FILL)
+		if (prev != NULL && prev->n + b->n <= Min(HELD_FILL, prev->room))
 			first = at - 1;
-		else if (at + 1 < o->nblocks && o->block[o->order[at + 1]]->n + b->n <= HELD_FILL)
+		else if (next != NULL && next->n + b->n <= Min(HELD_FILL, b->room))
 			first = at;
 		if (first >= 0)
 		{
@@ -284,7 +341,8 @@ held_remove(HeldOrder *o, int32 slot)
 
 /*
  * Puts a slot's row in at place p (0 <= p <= nrows). The slot needs room in `of`
- * (held_order_slot_room). A full block splits, its new block allocated before anything moves.
+ * (held_order_slot_room). A block short of HELD_BLOCK grows, and a full one splits, what it needs
+ * allocated before anything moves.
  */
 static void
 held_insert(HeldOrder *o, int32 p, int32 slot)
@@ -304,6 +362,14 @@ held_insert(HeldOrder *o, int32 p, int32 slot)
 		at = held_tree_find(o, p, &before);
 	b = o->block[o->order[at]];
 	i = p - before;
+	if (b->n == b->room && b->room < HELD_BLOCK)
+	{
+		int32		room = HELD_GROW(b->room);
+
+		b = repalloc(b, offsetof(HeldBlock, slot) + sizeof(int32) * room);
+		b->room = room;
+		o->block[o->order[at]] = b;
+	}
 	if (b->n == HELD_BLOCK)
 	{
 		HeldBlock  *nb;
@@ -313,7 +379,7 @@ held_insert(HeldOrder *o, int32 p, int32 slot)
 
 		if (o->nspare == 0)
 			held_order_room(o, o->nids + 1);
-		nb = MemoryContextAlloc(o->cxt, sizeof(HeldBlock));
+		nb = held_block_alloc(GetMemoryChunkContext(o->of), HELD_BLOCK);
 		/* Nothing allocates from here. */
 		nid = o->nspare > 0 ? o->spare[--o->nspare] : o->nids++;
 		nb->n = HELD_BLOCK - half;
@@ -426,25 +492,24 @@ held_slots(const HeldOrder *o, int32 *out)
 
 /* ------------------------------------------------------------------------------------------- */
 
+/* A chain, in the memory its arrays are in. */
 typedef struct HeldChain
 {
-	MemoryContext cxt;
 	int32		mask;			/* the buckets' count, less one */
 	int32		n;				/* the slots in it */
+	int32		slot_room;
 	int32	   *head;			/* each bucket's first slot, -1 for none */
 	int32	   *next;			/* each slot's next in its bucket */
-	int32		slot_room;
 } HeldChain;
 
 static void
 held_chain_init(HeldChain *c, MemoryContext cxt, int32 n, int32 slot_room)
 {
-	int32		size = 16;
+	int32		size = 4;
 
 	while (size < n)
 		size *= 2;
 	memset(c, 0, sizeof(*c));
-	c->cxt = cxt;
 	c->head = MemoryContextAlloc(cxt, sizeof(int32) * size);
 	c->next = MemoryContextAlloc(cxt, sizeof(int32) * Max(slot_room, 1));
 	memset(c->head, -1, sizeof(int32) * size);
@@ -473,7 +538,7 @@ held_chain_reserve(HeldChain *c, int32 n, uint64 (*hash) (void *arg, int32 slot)
 		return;
 	while (size < n)
 		size *= 2;
-	head = MemoryContextAlloc(c->cxt, sizeof(int32) * size);
+	head = MemoryContextAlloc(GetMemoryChunkContext(c->head), sizeof(int32) * size);
 	memset(head, -1, sizeof(int32) * size);
 	/* Nothing allocates from here. */
 	for (b = 0; b <= c->mask; b++)

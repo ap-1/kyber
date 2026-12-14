@@ -908,6 +908,41 @@ describe("the delta path", { skip }, () => {
     await sql.query(`drop table ${t}, ${o}`);
   });
 
+  test("rows keyed by text: keys of one length until a longer one comes, hundreds let go and as many new, each a change on the path and a fresh run's, and a key too long to pack", async () => {
+    const t = "delta_text_keys";
+    await sql.query(`drop table if exists ${t}`);
+    await sql.query(`create table ${t} (id text primary key, owner int not null, k int not null) with (autovacuum_enabled = false)`);
+    await sql.query(`create index on ${t} (owner)`);
+    await sql.query(`insert into ${t} select 'a' || lpad(g::text, 3, '0'), g % 5, g from generate_series(1, 500) g`);
+    await sql.query(`analyze ${t}`);
+    const text = `select id, k from ${t} where owner < 3 order by k, id`;
+    const live = await sql.watch<{ id: string }>(text, [], { key: (r) => r.id });
+    const step = (statement: string, what: string) => same(live, text, [], () => sql.query(statement), delta, what);
+    await step(`update ${t} set k = -1 where id = 'a250'`, "a row moves among keys of one length");
+    await step(`insert into ${t} values ('b12345', 1, 7)`, "a key of another length");
+    for (let g = 1; g <= 333; g++) if (g % 5 < 3) await step(`delete from ${t} where id = 'a${String(g).padStart(3, "0")}'`, `a${g} goes`);
+    for (let g = 1; g <= 240; g++) await step(`insert into ${t} values ('c${String(g).padStart(3, "0")}', ${g % 3}, ${g})`, `c${g} comes`);
+    // The worker holds the rows, as the changes left them, against runs.
+    const before = await server();
+    await sleep(2500);
+    await step(`update ${t} set k = k + 1 where id = 'c007'`, "after the checks");
+    const end = await server();
+    assert.ok(end.delta_checks > before.delta_checks, "checks ran");
+    assert.equal(end.delta_mismatches, before.delta_mismatches, "no check found a difference");
+    // A key past what a read set holds (157 bytes of one column) reaches the query as any write to its table does, and while its result holds the key it runs, seeding nothing.
+    for (const [statement, what] of [
+      [`insert into ${t} values (repeat('z', 300), 2, 8)`, "a key too long to pack"],
+      [`update ${t} set k = 1000 where id in (repeat('z', 300), 'b12345')`, "its row and one of a packed key move"],
+      [`delete from ${t} where id = repeat('z', 300)`, "it goes"],
+    ]) {
+      await sql.query(statement!);
+      await live.sync();
+      assert.deepEqual(live.data, await sql.query(text), `${what}: the result is a fresh run's`);
+    }
+    await live.close();
+    await sql.query(`drop table ${t}`);
+  });
+
   test("a transaction's changes to a query's rows are one state, in commit order", async () => {
     const t = await table();
     const text = `select id, title, n from ${t} where owner = 11 order by id`;

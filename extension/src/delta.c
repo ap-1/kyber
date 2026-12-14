@@ -63,6 +63,7 @@
 
 #include "kyber.h"
 #include "held.h"
+#include "packed.h"
 
 /* A joined table whose changes are also probed instead of rerunning the statement whole. */
 typedef struct DeltaSecondary
@@ -5440,12 +5441,506 @@ kyber_delta_nsort(DeltaPlan *p)
 	return p->nsort;
 }
 
+/* ---------------------------------------------------------------------------------------------
+ * The rows' keys, by slot (packed.h)
+ */
+
+/*
+ * The seed of the hashes that find a held row by its key, drawn once for the process, so that whoever
+ * writes rows cannot choose keys that pile into one chain.
+ */
+static uint64 held_seed;
+static bool held_seed_drawn;
+
+static void
+draw_held_seed(void)
+{
+	if (held_seed_drawn)
+		return;
+	if (!pg_strong_random(&held_seed, sizeof(held_seed)))
+		held_seed = (uint64) GetCurrentTimestamp() ^ ((uint64) MyProcPid << 32);
+	held_seed_drawn = true;
+}
+
+static inline uint64
+held_hash(const char *key)
+{
+	return hash_bytes_extended((const unsigned char *) key, strlen(key), held_seed);
+}
+
+typedef enum KeysForm
+{
+	KEYS_UNSET,					/* no key yet: the first one sets the form */
+	KEYS_FIXED,
+	KEYS_POOL
+} KeysForm;
+
+/* What a pooled key's bytes are, in the byte before them. */
+#define KEY_PACKED 'p'
+#define KEY_TEXT 't'
+
+/*
+ * The keys of a result's rows, by slot. Where every key packs to the same parts at the same lengths,
+ * as a key of fixed-size columns does, a key is its parts' bytes alone and their lengths are kept once:
+ * 4 bytes for an int4 key, where its text and a pointer to it took 32. Otherwise each key is in `pool`:
+ * its length in four bytes, then its kind and its packed bytes, or its text where it does not pack (a
+ * group's NULL part, a text past KYBER_KEY_SIZE). A key let go stays in the pool until those let go are
+ * half of it and it must grow.
+ */
+struct DeltaKeys
+{
+	KeysForm	form;
+	int			room;			/* the slots each array has room for */
+	int			width;			/* fixed: each key's bytes */
+	int			nparts;			/* fixed: and their parts' lengths */
+	uint8		shape[INDEX_MAX_KEYS];
+	uint8	   *used;			/* a bit a slot: a row's key is in it */
+	unsigned char *fixed;		/* fixed: `width` bytes a slot */
+	uint32	   *at;				/* pool: each slot's key's offset */
+	unsigned char *pool;
+	uint32		poollen;
+	uint32		poolroom;
+	uint32		garbage;		/* the pool's bytes whose keys were let go */
+};
+
+#define POOL_HEADER (sizeof(uint32) + 1)
+
+/*
+ * A pool's size: `want` where it can be, and at least `need`. Its offsets are four bytes, so it holds
+ * at most 4 GB, a huge allocation past 1 GB: while keys are under 64 bytes, more of them than the
+ * result's row hashes, 16 bytes a row in an array of at most 1 GB, have room for.
+ */
+static uint32
+pool_room(uint64 want, uint64 need)
+{
+	if (need > PG_UINT32_MAX)
+		ereport(ERROR,
+				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+				 errmsg("the keys of a live query's rows would take more than 4 GB")));
+	return (uint32) Min(Max(want, need), PG_UINT32_MAX);
+}
+
+/* A key's bytes as they are hashed and compared: packed, or its text where it does not pack. */
+typedef struct KeyBytes
+{
+	char		kind;
+	int			len;
+	const unsigned char *bytes;
+} KeyBytes;
+
+/* A key looked for among those held, packed once. */
+typedef struct KeyProbe
+{
+	KeyBytes	b;
+	PackedKey	k;				/* where it packs */
+	unsigned char raw[PACKED_MAX];	/* and its parts' bytes, as a fixed key is kept */
+	uint64		hash;
+} KeyProbe;
+
+static inline uint64
+key_bytes_hash(const KeyBytes *b)
+{
+	return hash_bytes_extended(b->bytes, b->len, held_seed ^ (uint64) (unsigned char) b->kind);
+}
+
+static void
+key_probe(const char *text, KeyProbe *p)
+{
+	size_t		len = strlen(text);
+
+	if (pack_key_text(text, len, &p->k))
+	{
+		p->b.kind = KEY_PACKED;
+		p->b.len = p->k.len;
+		p->b.bytes = p->k.bytes;
+		packed_raw(&p->k, p->raw);
+	}
+	else
+	{
+		p->b.kind = KEY_TEXT;
+		p->b.len = (int) len;
+		p->b.bytes = (const unsigned char *) text;
+	}
+	p->hash = key_bytes_hash(&p->b);
+}
+
+static inline bool
+keys_held(const DeltaKeys *ks, int slot)
+{
+	return slot < ks->room && (ks->used[slot >> 3] & (1 << (slot & 7))) != 0;
+}
+
+/* A held key's bytes; `buf`, of PACKED_MAX, holds a fixed key's packed again. */
+static void
+keys_bytes(const DeltaKeys *ks, int slot, unsigned char *buf, KeyBytes *b)
+{
+	Assert(keys_held(ks, slot));
+	if (ks->form == KEYS_FIXED)
+	{
+		const unsigned char *raw = ks->fixed + (Size) slot * ks->width;
+		int			len = 0;
+		int			i;
+
+		for (i = 0; i < ks->nparts; i++)
+		{
+			buf[len++] = ks->shape[i];
+			memcpy(buf + len, raw, ks->shape[i]);
+			len += ks->shape[i];
+			raw += ks->shape[i];
+		}
+		b->kind = KEY_PACKED;
+		b->len = len;
+		b->bytes = buf;
+	}
+	else
+	{
+		const unsigned char *e = ks->pool + ks->at[slot];
+		uint32		n;
+
+		memcpy(&n, e, sizeof(uint32));
+		b->kind = (char) e[sizeof(uint32)];
+		b->len = (int) n;
+		b->bytes = e + POOL_HEADER;
+	}
+}
+
+static uint64
+keys_slot_hash(const DeltaKeys *ks, int slot)
+{
+	unsigned char buf[PACKED_MAX];
+	KeyBytes	b;
+
+	keys_bytes(ks, slot, buf, &b);
+	return key_bytes_hash(&b);
+}
+
+static bool
+keys_match(const DeltaKeys *ks, int slot, const KeyProbe *p)
+{
+	KeyBytes	b;
+
+	if (ks->form == KEYS_FIXED)
+		return p->b.kind == KEY_PACKED && p->k.nparts == ks->nparts && memcmp(p->k.shape, ks->shape, ks->nparts) == 0 &&
+			memcmp(p->raw, ks->fixed + (Size) slot * ks->width, ks->width) == 0;
+	keys_bytes(ks, slot, NULL, &b);
+	return b.kind == p->b.kind && b.len == p->b.len && memcmp(b.bytes, p->b.bytes, b.len) == 0;
+}
+
+/* A key's text, as the observer writes it, appended to `out`. */
+static void
+keys_text(const DeltaKeys *ks, int slot, StringInfo out)
+{
+	unsigned char buf[PACKED_MAX];
+	KeyBytes	b;
+
+	keys_bytes(ks, slot, buf, &b);
+	if (b.kind == KEY_PACKED)
+		packed_append_text(out, b.bytes, b.len);
+	else
+		appendBinaryStringInfo(out, (const char *) b.bytes, b.len);
+}
+
+/* The pool again without the keys let go, with room for `need` more bytes, made before anything changes. */
+static void
+keys_compact(DeltaKeys *ks, uint32 need)
+{
+	uint32		live = ks->poollen - ks->garbage;
+	uint32		room = pool_room(Max((uint64) live * 2, 64), (uint64) live + need);
+	unsigned char *pool = MemoryContextAllocHuge(GetMemoryChunkContext(ks), room);
+	uint32		len = 0;
+	int			slot;
+
+	for (slot = 0; slot < ks->room; slot++)
+		if (keys_held(ks, slot))
+		{
+			uint32		n;
+
+			memcpy(&n, ks->pool + ks->at[slot], sizeof(uint32));
+			memcpy(pool + len, ks->pool + ks->at[slot], POOL_HEADER + n);
+			ks->at[slot] = len;
+			len += POOL_HEADER + n;
+		}
+	Assert(len == live);
+	pfree(ks->pool);
+	ks->pool = pool;
+	ks->poollen = len;
+	ks->poolroom = room;
+	ks->garbage = 0;
+}
+
+/* A key added to the pool: its offset. */
+static uint32
+keys_pool_add(DeltaKeys *ks, const KeyBytes *b)
+{
+	uint32		need = POOL_HEADER + b->len;
+	uint32		at;
+	uint32		n = b->len;
+
+	if ((uint64) ks->poollen + need > ks->poolroom)
+	{
+		if (ks->garbage > ks->poollen / 2)
+			keys_compact(ks, need);
+		if ((uint64) ks->poollen + need > ks->poolroom)
+		{
+			uint32		room = pool_room((uint64) ks->poolroom * 2, (uint64) ks->poollen + need);
+
+			ks->pool = repalloc_huge(ks->pool, room);
+			ks->poolroom = room;
+		}
+	}
+	at = ks->poollen;
+	memcpy(ks->pool + at, &n, sizeof(uint32));
+	ks->pool[at + sizeof(uint32)] = (unsigned char) b->kind;
+	memcpy(ks->pool + at + POOL_HEADER, b->bytes, b->len);
+	ks->poollen += need;
+	return at;
+}
+
+/* Fixed keys moved to the pool, for a key of another shape: the pool and its offsets made before anything changes. */
+static void
+keys_to_pool(DeltaKeys *ks)
+{
+	MemoryContext cxt = GetMemoryChunkContext(ks);
+	uint64		each = POOL_HEADER + ks->nparts + ks->width;
+	int			held = 0;
+	uint32	   *at;
+	unsigned char *pool;
+	uint32		room;
+	uint32		len = 0;
+	int			slot;
+
+	for (slot = 0; slot < ks->room; slot++)
+		held += keys_held(ks, slot);
+	room = pool_room(Max(each * held * 2, 64), each * held);
+	at = MemoryContextAlloc(cxt, sizeof(uint32) * ks->room);
+	pool = MemoryContextAllocHuge(cxt, room);
+	for (slot = 0; slot < ks->room; slot++)
+		if (keys_held(ks, slot))
+		{
+			unsigned char buf[PACKED_MAX];
+			KeyBytes	b;
+			uint32		n;
+
+			keys_bytes(ks, slot, buf, &b);
+			n = b.len;
+			memcpy(pool + len, &n, sizeof(uint32));
+			pool[len + sizeof(uint32)] = KEY_PACKED;
+			memcpy(pool + len + POOL_HEADER, b.bytes, n);
+			at[slot] = len;
+			len += POOL_HEADER + n;
+		}
+	pfree(ks->fixed);
+	ks->fixed = NULL;
+	ks->at = at;
+	ks->pool = pool;
+	ks->poollen = len;
+	ks->poolroom = room;
+	ks->garbage = 0;
+	ks->form = KEYS_POOL;
+}
+
+/* Room for `room` slots. Each array is grown before the count says so. */
+static void
+keys_room(DeltaKeys *ks, int room)
+{
+	int			had = (ks->room + 7) / 8;
+	int			bytes = (room + 7) / 8;
+
+	if (room <= ks->room)
+		return;
+	ks->used = repalloc(ks->used, bytes);
+	memset(ks->used + had, 0, bytes - had);
+	if (ks->form == KEYS_FIXED)
+		ks->fixed = repalloc_huge(ks->fixed, Max((Size) room * ks->width, 1));
+	else if (ks->form == KEYS_POOL)
+		ks->at = repalloc(ks->at, sizeof(uint32) * room);
+	ks->room = room;
+}
+
+/* A key put in a free slot; it holds the key only once everything it needs is allocated. */
+static void
+keys_put(DeltaKeys *ks, int slot, const char *text)
+{
+	MemoryContext cxt = GetMemoryChunkContext(ks);
+	KeyProbe	p;
+
+	Assert(slot < ks->room && !keys_held(ks, slot));
+	key_probe(text, &p);
+	if (ks->form == KEYS_UNSET)
+	{
+		if (p.b.kind == KEY_PACKED)
+		{
+			ks->fixed = MemoryContextAllocHuge(cxt, Max((Size) ks->room * p.k.rawlen, 1));
+			ks->width = p.k.rawlen;
+			ks->nparts = p.k.nparts;
+			memcpy(ks->shape, p.k.shape, p.k.nparts);
+			ks->form = KEYS_FIXED;
+		}
+		else
+		{
+			uint32	   *at = MemoryContextAlloc(cxt, sizeof(uint32) * ks->room);
+
+			ks->pool = MemoryContextAlloc(cxt, 64);
+			ks->at = at;
+			ks->poolroom = 64;
+			ks->form = KEYS_POOL;
+		}
+	}
+	if (ks->form == KEYS_FIXED &&
+		(p.b.kind != KEY_PACKED || p.k.nparts != ks->nparts || memcmp(p.k.shape, ks->shape, ks->nparts) != 0))
+		keys_to_pool(ks);
+	if (ks->form == KEYS_FIXED)
+		memcpy(ks->fixed + (Size) slot * ks->width, p.raw, ks->width);
+	else
+		ks->at[slot] = keys_pool_add(ks, &p.b);
+	ks->used[slot >> 3] |= 1 << (slot & 7);
+}
+
+static void
+keys_let_go(DeltaKeys *ks, int slot)
+{
+	Assert(keys_held(ks, slot));
+	if (ks->form == KEYS_POOL)
+	{
+		uint32		n;
+
+		memcpy(&n, ks->pool + ks->at[slot], sizeof(uint32));
+		ks->garbage += POOL_HEADER + n;
+	}
+	ks->used[slot >> 3] &= ~(1 << (slot & 7));
+}
+
+/* The keys of `n` rows from their texts, in the current memory, with room for `room` slots. */
+static DeltaKeys *
+keys_make(char **texts, int n, int room)
+{
+	DeltaKeys  *ks = palloc0(sizeof(DeltaKeys));
+	int			i;
+
+	draw_held_seed();
+	ks->room = Max(room, 1);
+	ks->used = palloc0((ks->room + 7) / 8);
+	ks->form = KEYS_UNSET;
+	for (i = 0; i < n; i++)
+		keys_put(ks, i, texts[i]);
+	return ks;
+}
+
+/* The keys of the slots `order` names, slot i the key of slot order[i], every array allocated before any is let go. */
+static void
+keys_in_order(DeltaKeys *ks, const int32 *order, int n, int room)
+{
+	MemoryContext cxt = GetMemoryChunkContext(ks);
+	uint8	   *used;
+	unsigned char *fixed = NULL;
+	uint32	   *at = NULL;
+	int			i;
+
+	room = Max(room, 1);
+	used = MemoryContextAllocZero(cxt, (room + 7) / 8);
+	if (ks->form == KEYS_FIXED)
+	{
+		fixed = MemoryContextAllocHuge(cxt, Max((Size) room * ks->width, 1));
+		for (i = 0; i < n; i++)
+			memcpy(fixed + (Size) i * ks->width, ks->fixed + (Size) order[i] * ks->width, ks->width);
+	}
+	else if (ks->form == KEYS_POOL)
+	{
+		at = MemoryContextAlloc(cxt, sizeof(uint32) * room);
+		for (i = 0; i < n; i++)
+			at[i] = ks->at[order[i]];
+	}
+	for (i = 0; i < n; i++)
+		used[i >> 3] |= 1 << (i & 7);
+	pfree(ks->used);
+	ks->used = used;
+	if (ks->form == KEYS_FIXED)
+	{
+		pfree(ks->fixed);
+		ks->fixed = fixed;
+	}
+	else if (ks->form == KEYS_POOL)
+	{
+		pfree(ks->at);
+		ks->at = at;
+	}
+	ks->room = room;
+}
+
+/* Whether a row's key is in this slot. */
+bool
+kyber_delta_key_held(const DeltaKeys *keys, int slot)
+{
+	return keys_held(keys, slot);
+}
+
+/* A held row's key as its text, appended to `out`. */
+void
+kyber_delta_key_text(const DeltaKeys *keys, int slot, StringInfo out)
+{
+	keys_text(keys, slot, out);
+}
+
+/* A held row's key hashed as the core ring's index hashes its text (key_hash64), `buf` written over. */
+uint64
+kyber_delta_key_ring_hash(const DeltaKeys *keys, int slot, StringInfo buf)
+{
+	resetStringInfo(buf);
+	keys_text(keys, slot, buf);
+	return hash_bytes_extended((const unsigned char *) buf->data, buf->len, 0);
+}
+
+/*
+ * For each row of a run not yet placed, the first row of the `nb` held in slots 0..nb-1 that took none
+ * (took < 0) and holds its key: that row takes it (took[j] = i, placed[i]). The run's keys are texts.
+ */
+void
+kyber_delta_match_keys(const DeltaKeys *keys, int nb, int *took, char **after, int na, bool *placed)
+{
+	int			size = 16;
+	uint64		mask;
+	int		   *head;
+	int		   *chain = palloc(sizeof(int) * Max(nb, 1));
+	int			i,
+				j;
+
+	while (size < 2 * nb)
+		size <<= 1;
+	mask = size - 1;
+	head = palloc(sizeof(int) * size);
+	memset(head, -1, sizeof(int) * size);
+	for (j = nb - 1; j >= 0; j--)
+		if (took[j] < 0)
+		{
+			uint64		h = keys_slot_hash(keys, j);
+
+			chain[j] = head[h & mask];
+			head[h & mask] = j;
+		}
+	for (i = 0; i < na; i++)
+	{
+		KeyProbe	p;
+
+		if (placed[i] || after[i] == NULL)
+			continue;
+		key_probe(after[i], &p);
+		for (j = head[p.hash & mask]; j >= 0; j = chain[j])
+			if (took[j] < 0 && keys_match(keys, j, &p))
+			{
+				took[j] = i;
+				placed[i] = true;
+				break;
+			}
+	}
+	pfree(head);
+	pfree(chain);
+}
+
 /* A seed copied into the current memory. */
 void
-kyber_delta_copy_seed(DeltaPlan *p, int nrows, char **keys, Datum *sort, bool *sortnull, char **sec_keys, char ***keys_out, uint64 **keyhash_out, Datum **sort_out, bool **sortnull_out, char ***sec_keys_out)
+kyber_delta_copy_seed(DeltaPlan *p, int nrows, char **keys, Datum *sort, bool *sortnull, char **sec_keys, DeltaKeys **keys_out, Datum **sort_out, bool **sortnull_out, char ***sec_keys_out)
 {
-	char	  **k = palloc(sizeof(char *) * Max(nrows, 1));
-	uint64	   *h = palloc(sizeof(uint64) * Max(nrows, 1));
+	DeltaKeys  *k = keys_make(keys, nrows, Max(nrows, 1));
 	/* Room for a row even with none: the capacity the caller counts. */
 	Datum	   *s = palloc(sizeof(Datum) * (Max(nrows, 1) * p->nsort + 1));
 	bool	   *n = palloc(sizeof(bool) * (Max(nrows, 1) * p->nsort + 1));
@@ -5455,8 +5950,6 @@ kyber_delta_copy_seed(DeltaPlan *p, int nrows, char **keys, Datum *sort, bool *s
 
 	for (i = 0; i < nrows; i++)
 	{
-		k[i] = pstrdup(keys[i]);
-		h[i] = key_hash64(keys[i]);
 		for (c = 0; c < p->nsort; c++)
 		{
 			int			at = i * p->nsort + c;
@@ -5475,7 +5968,6 @@ kyber_delta_copy_seed(DeltaPlan *p, int nrows, char **keys, Datum *sort, bool *s
 		}
 	}
 	*keys_out = k;
-	*keyhash_out = h;
 	*sort_out = s;
 	*sortnull_out = n;
 	if (sec_keys_out)
@@ -5572,8 +6064,8 @@ kyber_delta_sec_count_keys(DeltaPlan *p, int sec_idx, List *changes, bool mapped
 
 /*
  * What finds a held row in time that does not grow with the result: the result's order over the rows'
- * slots, a chain of slots by each row's key and one by each joined table's key, and the slots no row is
- * in. Built from the rows the first time a change is merged after a run, kept by every merge applied,
+ * slots, with the slots no row is in, a chain of slots by each row's key and one by each joined table's
+ * key. Built from the rows the first time a change is merged after a run, kept by every merge applied,
  * and let go when the rows are put back in order (kyber_delta_flatten).
  */
 typedef struct DeltaIndex
@@ -5582,23 +6074,8 @@ typedef struct DeltaIndex
 	HeldChain	bykey;
 	int			nsort;
 	int			nsec;
-	HeldChain	bysec[KYBER_DELTA_MAX_SEC];
-	int			nfree;
-	int		   *free;			/* slots no row is in, with room for every slot */
+	HeldChain  *bysec;			/* one per joined table, nsec of them */
 } DeltaIndex;
-
-/*
- * The seed of the chains' hashes, drawn once for the process, so that whoever writes rows cannot choose
- * keys that pile into one chain.
- */
-static uint64 held_seed;
-static bool held_seed_drawn;
-
-static inline uint64
-held_hash(const char *key)
-{
-	return hash_bytes_extended((const unsigned char *) key, strlen(key), held_seed);
-}
 
 typedef struct HeldOf
 {
@@ -5612,7 +6089,7 @@ held_slot_hash(void *arg, int32 slot)
 {
 	HeldOf	   *of = arg;
 
-	return held_hash(of->sec < 0 ? of->rows->keys[slot] : of->rows->sec_keys[slot * of->nsec + of->sec]);
+	return of->sec < 0 ? keys_slot_hash(of->rows->keys, slot) : held_hash(of->rows->sec_keys[slot * of->nsec + of->sec]);
 }
 
 /* Makes the rows' index, in `cxt`, with room for `capacity` slots: once a change is merged, the rows keep their slots while they are held. Published once whole, so an error, which a probe catches and carries on from, leaves the rows in order as they were. */
@@ -5628,12 +6105,7 @@ kyber_delta_index(DeltaPlan *p, DeltaRows *rows, MemoryContext cxt, int capacity
 	if (rows->index != NULL)
 		return;
 	Assert(rows->nslots == rows->nrows && capacity >= rows->nrows);
-	if (!held_seed_drawn)
-	{
-		if (!pg_strong_random(&held_seed, sizeof(held_seed)))
-			held_seed = (uint64) GetCurrentTimestamp() ^ ((uint64) MyProcPid << 32);
-		held_seed_drawn = true;
-	}
+	draw_held_seed();
 	old = MemoryContextSwitchTo(cxt);
 	ix = palloc0(sizeof(DeltaIndex));
 	ix->nsort = p->nsort;
@@ -5645,7 +6117,9 @@ kyber_delta_index(DeltaPlan *p, DeltaRows *rows, MemoryContext cxt, int capacity
 	pfree(slots);
 	held_chain_init(&ix->bykey, cxt, rows->nrows, Max(capacity, 1));
 	for (i = 0; i < rows->nrows; i++)
-		held_chain_add(&ix->bykey, i, held_hash(rows->keys[i]));
+		held_chain_add(&ix->bykey, i, keys_slot_hash(rows->keys, i));
+	if (ix->nsec > 0)
+		ix->bysec = palloc0(sizeof(HeldChain) * ix->nsec);
 	for (s = 0; s < ix->nsec; s++)
 	{
 		held_chain_init(&ix->bysec[s], cxt, rows->nrows, Max(capacity, 1));
@@ -5653,7 +6127,6 @@ kyber_delta_index(DeltaPlan *p, DeltaRows *rows, MemoryContext cxt, int capacity
 			if (rows->sec_keys[i * ix->nsec + s] != NULL)
 				held_chain_add(&ix->bysec[s], i, held_hash(rows->sec_keys[i * ix->nsec + s]));
 	}
-	ix->free = palloc(sizeof(int) * Max(capacity, 1));
 	MemoryContextSwitchTo(old);
 	rows->index = ix;
 }
@@ -5682,7 +6155,8 @@ delta_index_free(DeltaIndex *ix)
 	held_chain_free(&ix->bykey);
 	for (i = 0; i < ix->nsec; i++)
 		held_chain_free(&ix->bysec[i]);
-	pfree(ix->free);
+	if (ix->bysec != NULL)
+		pfree(ix->bysec);
 	pfree(ix);
 }
 
@@ -5710,8 +6184,6 @@ kyber_delta_flatten(DeltaRows *rows, int capacity)
 	int			n = rows->nrows;
 	KyberRowHash *keyed;
 	uint64	   *hashes;
-	char	  **keys;
-	uint64	   *keyhash;
 	Datum	   *sort = NULL;
 	bool	   *sortnull = NULL;
 	char	  **sec_keys = NULL;
@@ -5722,23 +6194,19 @@ kyber_delta_flatten(DeltaRows *rows, int capacity)
 	held_slots(&ix->order, order);
 	keyed = in_order(rows->keyed, sizeof(KyberRowHash), order, n, 1, capacity);
 	hashes = in_order(rows->hashes, sizeof(uint64), order, n, 1, capacity);
-	keys = in_order(rows->keys, sizeof(char *), order, n, 1, capacity);
-	keyhash = in_order(rows->keyhash, sizeof(uint64), order, n, 1, capacity);
 	sort = in_order(rows->sort, sizeof(Datum), order, n, ix->nsort, capacity);
 	sortnull = in_order(rows->sortnull, sizeof(bool), order, n, ix->nsort, capacity);
 	if (ix->nsec > 0)
 		sec_keys = in_order(rows->sec_keys, sizeof(char *), order, n, ix->nsec, capacity);
+	/* The keys' arrays are made, and the old let go, before the rest are. */
+	keys_in_order(rows->keys, order, n, capacity);
 	/* Nothing allocates from here. */
 	pfree(rows->keyed);
 	pfree(rows->hashes);
-	pfree(rows->keys);
-	pfree(rows->keyhash);
 	pfree(rows->sort);
 	pfree(rows->sortnull);
 	rows->keyed = keyed;
 	rows->hashes = hashes;
-	rows->keys = keys;
-	rows->keyhash = keyhash;
 	rows->sort = sort;
 	rows->sortnull = sortnull;
 	if (ix->nsec > 0)
@@ -5776,10 +6244,12 @@ bool
 kyber_delta_holds(const DeltaRows *rows, const char *key)
 {
 	const HeldChain *c = &rows->index->bykey;
+	KeyProbe	p;
 	int32		s;
 
-	for (s = held_chain_first(c, held_hash(key)); s >= 0; s = held_chain_next(c, s))
-		if (strcmp(rows->keys[s], key) == 0)
+	key_probe(key, &p);
+	for (s = held_chain_first(c, p.hash); s >= 0; s = held_chain_next(c, s))
+		if (keys_match(rows->keys, s, &p))
 			return true;
 	return false;
 }
@@ -5858,8 +6328,7 @@ free_row(DeltaPlan *p, DeltaRows *w, int slot)
 	int			stride = p->nsort;
 	int			c;
 
-	pfree(w->keys[slot]);
-	w->keys[slot] = NULL;
+	keys_let_go(w->keys, slot);
 	for (c = 0; c < stride; c++)
 		if (!w->sortnull[slot * stride + c] && !p->target_byval[p->sortcol[c]])
 			pfree(DatumGetPointer(w->sort[slot * stride + c]));
@@ -5894,7 +6363,7 @@ kyber_delta_apply(DeltaPlan *p, const DeltaMerge *m, DeltaRows *w, int *capacity
 	Assert(ix != NULL && ix->order.nrows == w->nrows);
 #ifdef USE_ASSERT_CHECKING
 	for (j = 0; j < m->nremove; j++)
-		Assert(m->remove[j] >= 0 && m->remove[j] < w->nrows && (j == 0 || m->remove[j - 1] < m->remove[j]) && w->keys[m->remove_slot[j]] != NULL);
+		Assert(m->remove[j] >= 0 && m->remove[j] < w->nrows && (j == 0 || m->remove[j - 1] < m->remove[j]) && keys_held(w->keys, m->remove_slot[j]));
 	for (j = 0; j < m->nadd; j++)
 		Assert(m->add[j].at >= 0 && m->add[j].at < m->nrows && (j == 0 || m->add[j - 1].at < m->add[j].at));
 #endif
@@ -5903,29 +6372,28 @@ kyber_delta_apply(DeltaPlan *p, const DeltaMerge *m, DeltaRows *w, int *capacity
 		int			s = m->remove_slot[j];
 
 		held_remove(&ix->order, s);
-		held_chain_remove(&ix->bykey, s, held_hash(w->keys[s]));
+		held_chain_remove(&ix->bykey, s, keys_slot_hash(w->keys, s));
 		for (c = 0; c < nsec; c++)
 			if (w->sec_keys[s * nsec + c])
 				held_chain_remove(&ix->bysec[c], s, held_hash(w->sec_keys[s * nsec + c]));
 		free_row(p, w, s);
-		ix->free[ix->nfree++] = s;
+		held_free_push(&ix->order, s);
 	}
 	w->nrows -= m->nremove;
 	/* The rows that come take the slots let go first. */
-	need = w->nslots + Max(0, m->nadd - ix->nfree);
+	need = w->nslots + Max(0, m->nadd - ix->order.nfree);
 	if (need > *capacity)
 	{
-		int			cap = Max(need, *capacity * 2);
+		/* By half again, not twice: every array grows by a slot, so a result one row past its room would otherwise hold twice what it needs. */
+		int			cap = Max(need, *capacity + *capacity / 2);
 
 		w->keyed = repalloc(w->keyed, sizeof(KyberRowHash) * cap);
 		w->hashes = repalloc(w->hashes, sizeof(uint64) * cap);
-		w->keys = repalloc(w->keys, sizeof(char *) * cap);
-		w->keyhash = repalloc(w->keyhash, sizeof(uint64) * cap);
+		keys_room(w->keys, cap);
 		w->sort = repalloc(w->sort, sizeof(Datum) * (cap * stride + 1));
 		w->sortnull = repalloc(w->sortnull, sizeof(bool) * (cap * stride + 1));
 		if (nsec > 0)
 			w->sec_keys = repalloc(w->sec_keys, sizeof(char *) * (cap * nsec + 1));
-		ix->free = repalloc(ix->free, sizeof(int) * cap);
 		held_order_slot_room(&ix->order, cap);
 		held_chain_slot_room(&ix->bykey, cap);
 		for (c = 0; c < nsec; c++)
@@ -5943,19 +6411,17 @@ kyber_delta_apply(DeltaPlan *p, const DeltaMerge *m, DeltaRows *w, int *capacity
 	for (j = 0; j < m->nadd; j++)
 	{
 		const DeltaAdd *a = &m->add[j];
-		int			s = ix->nfree > 0 ? ix->free[ix->nfree - 1] : w->nslots;
-		char	   *key = pstrdup(a->key);
+		int			s = held_free_peek(&ix->order) >= 0 ? held_free_peek(&ix->order) : w->nslots;
 		char	   *sec[KYBER_DELTA_MAX_SEC];
 
 		for (c = 0; c < stride; c++)
 			sort[c] = a->sortnull[c] ? (Datum) 0 : sort_copy(p, p->sortcol[c], a->sort[c]);
 		for (c = 0; c < nsec; c++)
 			sec[c] = (a->sec_keys && a->sec_keys[c]) ? pstrdup(a->sec_keys[c]) : NULL;
-		/* Its values made, the slot is taken: a slot let go is one whose key is NULL. */
+		/* Its key is the last of its values made: once it is in, the slot is taken. */
+		keys_put(w->keys, s, a->key);
 		w->keyed[s] = a->keyed;
 		w->hashes[s] = a->hash;
-		w->keys[s] = key;
-		w->keyhash[s] = key_hash64(key);
 		for (c = 0; c < stride; c++)
 		{
 			w->sortnull[s * stride + c] = a->sortnull[c];
@@ -5963,12 +6429,12 @@ kyber_delta_apply(DeltaPlan *p, const DeltaMerge *m, DeltaRows *w, int *capacity
 		}
 		for (c = 0; c < nsec; c++)
 			w->sec_keys[s * nsec + c] = sec[c];
-		if (ix->nfree > 0)
-			ix->nfree--;
+		if (held_free_peek(&ix->order) == s)
+			held_free_pop(&ix->order);
 		else
 			w->nslots++;
 		held_insert(&ix->order, a->at, s);
-		held_chain_add(&ix->bykey, s, held_hash(w->keys[s]));
+		held_chain_add(&ix->bykey, s, keys_slot_hash(w->keys, s));
 		for (c = 0; c < nsec; c++)
 			if (w->sec_keys[s * nsec + c])
 				held_chain_add(&ix->bysec[c], s, held_hash(w->sec_keys[s * nsec + c]));
@@ -6454,10 +6920,12 @@ static void
 mark_key(const DeltaRows *h, const char *key, GoneSet *gone)
 {
 	const HeldChain *c = &h->index->bykey;
+	KeyProbe	p;
 	int32		s;
 
-	for (s = held_chain_first(c, held_hash(key)); s >= 0; s = held_chain_next(c, s))
-		if (strcmp(h->keys[s], key) == 0)
+	key_probe(key, &p);
+	for (s = held_chain_first(c, p.hash); s >= 0; s = held_chain_next(c, s))
+		if (keys_match(h->keys, s, &p))
 			gone_add(gone, s);
 }
 
@@ -6485,11 +6953,13 @@ held_under(const DeltaRows *h, const char *key, int **slots, int **places)
 	int			room = 4;
 	int			n = 0;
 	PlacedSlot *found = palloc(sizeof(PlacedSlot) * room);
+	KeyProbe	p;
 	int32		s;
 	int			i;
 
-	for (s = held_chain_first(&ix->bykey, held_hash(key)); s >= 0; s = held_chain_next(&ix->bykey, s))
-		if (strcmp(h->keys[s], key) == 0)
+	key_probe(key, &p);
+	for (s = held_chain_first(&ix->bykey, p.hash); s >= 0; s = held_chain_next(&ix->bykey, s))
+		if (keys_match(h->keys, s, &p))
 		{
 			if (n == room)
 			{
@@ -6946,7 +7416,13 @@ placed:
 			went[ngone].slot = slot;
 			went[ngone].place = at;
 			ngone++;
-			*touched = lappend(*touched, pstrdup(h->keys[slot]));
+			{
+				StringInfoData text;
+
+				initStringInfo(&text);
+				keys_text(h->keys, slot, &text);
+				*touched = lappend(*touched, text.data);
+			}
 		}
 		total = window;
 		qsort(went, ngone, sizeof(PlacedSlot), placed_cmp);

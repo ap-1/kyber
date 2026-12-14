@@ -2177,8 +2177,7 @@ typedef struct KeptResult
 	 */
 	MemoryContext seed_cxt;
 	uint64	   *digests;
-	char	  **keys;
-	uint64	   *keyhash;
+	DeltaKeys  *keys;
 	Datum	   *sort;
 	bool	   *sortnull;
 	char	  **sec_keys;
@@ -2842,6 +2841,7 @@ ring_delta_reindex(LiveQuery *q)
 	const Oid  *rels;
 	int			nrels;
 	int			nsec;
+	StringInfoData text;
 	int			i,
 				j,
 				s;
@@ -2854,13 +2854,14 @@ ring_delta_reindex(LiveQuery *q)
 	ring_delta_ensure();
 	p = q->kept->delta;
 	nrels = kyber_delta_driving(p, &rels);
+	initStringInfo(&text);
 	for (j = 0; j < nrels; j++)
 	{
 		ring_delta_add_rel(q, rels[j], -1);
-		/* Every slot a row is in: changes leave let-go slots among them, their keys NULL. */
+		/* Every slot a row is in: changes leave let-go slots among them. */
 		for (i = 0; i < r->nslots; i++)
-			if (r->keys[i] != NULL)
-				ring_delta_add_key(q, rels[j], r->keyhash[i]);
+			if (kyber_delta_key_held(r->keys, i))
+				ring_delta_add_key(q, rels[j], kyber_delta_key_ring_hash(r->keys, i, &text));
 	}
 	nsec = kyber_delta_nsec(p);
 	for (s = 0; s < nsec; s++)
@@ -2886,6 +2887,7 @@ ring_delta_reindex(LiveQuery *q)
 			}
 		}
 	}
+	pfree(text.data);
 }
 #endif
 static XLogRecPtr ring_lsn = InvalidXLogRecPtr;
@@ -7681,40 +7683,8 @@ keep_order(KeptResult *before, LiveResult *after, int nsec)
 		}
 	}
 	/* A row of new content, under a key whose row did not come back: the first such place of its key. */
-	if (before->keys != NULL && before->keyhash != NULL && after->keys != NULL)
-	{
-		int			ksize = 16;
-		uint64		kmask;
-		int		   *head;
-		int		   *chain = palloc(sizeof(int) * nb);
-
-		while (ksize < 2 * nb)
-			ksize <<= 1;
-		kmask = ksize - 1;
-		head = palloc(sizeof(int) * ksize);
-		memset(head, -1, sizeof(int) * ksize);
-		for (j = nb - 1; j >= 0; j--)
-			if (took[j] < 0)
-			{
-				chain[j] = head[before->keyhash[j] & kmask];
-				head[before->keyhash[j] & kmask] = j;
-			}
-		for (i = 0; i < na; i++)
-		{
-			uint64		h;
-
-			if (placed[i] || after->keys[i] == NULL)
-				continue;
-			h = hash_bytes_extended((const unsigned char *) after->keys[i], strlen(after->keys[i]), 0);
-			for (j = head[h & kmask]; j >= 0; j = chain[j])
-				if (took[j] < 0 && before->keyhash[j] == h && strcmp(before->keys[j], after->keys[i]) == 0)
-				{
-					took[j] = i;
-					placed[i] = true;
-					break;
-				}
-		}
-	}
+	if (before->keys != NULL && after->keys != NULL)
+		kyber_delta_match_keys(before->keys, nb, took, after->keys, na, placed);
 	order = palloc(sizeof(int) * na);
 	for (j = 0; j < nb; j++)
 		if (took[j] >= 0)
@@ -8111,7 +8081,6 @@ drop_seeds(KeptResult *kept, bool reorder)
 	kept->seed_cxt = NULL;
 	kept->digests = NULL;
 	kept->keys = NULL;
-	kept->keyhash = NULL;
 	kept->sort = NULL;
 	kept->sortnull = NULL;
 	kept->sec_keys = NULL;
@@ -8167,7 +8136,7 @@ keep_result(LiveQuery *q, LiveResult *result)
 		MemoryContextSwitchTo(kept->seed_cxt);
 		kept->digests = palloc(sizeof(uint64) * kept->capacity);
 		memcpy(kept->digests, result->digests, sizeof(uint64) * result->nrows);
-		kyber_delta_copy_seed(q->kept->delta, result->nrows, result->keys, result->sort, result->sortnull, result->sec_keys, &kept->keys, &kept->keyhash, &kept->sort, &kept->sortnull, &kept->sec_keys);
+		kyber_delta_copy_seed(q->kept->delta, result->nrows, result->keys, result->sort, result->sortnull, result->sec_keys, &kept->keys, &kept->sort, &kept->sortnull, &kept->sec_keys);
 		kept->xor = result->xor;
 		kept->first = result->first;
 		kept->last = result->last;
@@ -9027,7 +8996,6 @@ rows_of(KeptResult *r)
 	v.keyed = r->hashes;
 	v.hashes = r->digests;
 	v.keys = r->keys;
-	v.keyhash = r->keyhash;
 	v.sort = r->sort;
 	v.sortnull = r->sortnull;
 	v.sec_keys = r->sec_keys;
@@ -9047,7 +9015,6 @@ rows_put(KeptResult *r, const DeltaRows *v)
 	r->hashes = v->keyed;
 	r->digests = v->hashes;
 	r->keys = v->keys;
-	r->keyhash = v->keyhash;
 	r->sort = v->sort;
 	r->sortnull = v->sortnull;
 	r->sec_keys = v->sec_keys;
@@ -10400,6 +10367,7 @@ probation_turn(LiveQuery *q, MemoryContext run, Snapshot *snap, bool *wrote)
 	LiveResult *result;
 	Snapshot	before;
 	char	   *report;
+	StringInfoData text;
 	bool		same;
 	int			j;
 
@@ -10410,17 +10378,27 @@ probation_turn(LiveQuery *q, MemoryContext run, Snapshot *snap, bool *wrote)
 		mtext = palloc0(sizeof(char *) * Max(nrows, 1));
 		mrow = palloc0(sizeof(char *) * Max(nrows, 1));
 	}
+	initStringInfo(&text);
 	for (j = 0; j < nrows; j++)
 	{
-		const char *key = from[j] >= 0 ? (held.keys ? held.keys[from[j]] : NULL) : o->merge.add[-1 - from[j]].key;
+		const char *key = NULL;
 
-		mkeys[j] = from[j] >= 0 && held.keyhash ? held.keyhash[from[j]] : key ? hash_bytes_extended((const unsigned char *) key, strlen(key), 0) : 0;
+		if (from[j] < 0)
+			key = o->merge.add[-1 - from[j]].key;
+		else if (held.keys)
+		{
+			resetStringInfo(&text);
+			kyber_delta_key_text(held.keys, from[j], &text);
+			key = text.data;
+		}
+		mkeys[j] = key ? hash_bytes_extended((const unsigned char *) key, strlen(key), 0) : 0;
 		if (mtext != NULL)
 		{
 			mtext[j] = key ? pstrdup(key) : NULL;
 			mrow[j] = from[j] < 0 && o->merge.add[-1 - from[j]].row ? pstrdup(o->merge.add[-1 - from[j]].row) : NULL;
 		}
 	}
+	pfree(text.data);
 	/* The run reads at the snapshot the outcome was worked out at: where the two agree, the aggregates kept for its groups are that snapshot's, and the next change moves them on. */
 	q->delta->keep_groups = true;
 	before = *snap;
@@ -11874,17 +11852,24 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 					if (m->result->sec_keys != NULL && nskeys > 0)
 					{
 						DeltaRows	held = rows_of(m->result);
+						StringInfoData text;
 
 						/* Each changed key finds its rows through the index's chain of that secondary's keys. */
+						initStringInfo(&text);
 						for (i = 0; i < nskeys && !sdest.overflow; i++)
 						{
 							int		   *slots;
 							int			n = kyber_delta_sec_held(&held, s, skeys[i].key, &slots);
 
 							for (r = 0; r < n && !sdest.overflow; r++)
-								(void) seckey_add_held(&sdest, held.keys[slots[r]]);
+							{
+								resetStringInfo(&text);
+								kyber_delta_key_text(held.keys, slots[r], &text);
+								(void) seckey_add_held(&sdest, text.data);
+							}
 							pfree(slots);
 						}
+						pfree(text.data);
 					}
 					if (sdest.overflow)
 					{
