@@ -171,7 +171,8 @@ describe("runs in parallel", { skip: server }, () => {
   });
 
   test("a plan in parallel that calls a function of the database's own is made serial, so what the function reads reaches the live query", async () => {
-    const text = "select sum(f * weight()) as s from t";
+    // The scan reads t whole and calls weight() on a thousand of its rows, in the aggregate's input, where a parallel worker would call it: a call a row costs a query, and 30,000 of them took a sanitized build past a run's wait.
+    const text = "select sum(f * weight()) filter (where id <= 1000) as s from t";
     const start = await counts();
     const live = await sql.watch<{ s: number }>(text, []);
     try {
