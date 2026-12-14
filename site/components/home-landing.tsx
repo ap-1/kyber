@@ -527,7 +527,7 @@ function DriverVisual() {
             <Kw>const</Kw> sql = <Fn>postgres</Fn>(process.env.DATABASE_URL!);
           </span>
           <span className="ml-l" data-g=" ">
-            <Kw>const</Kw> rows = <Kw>await</Kw> <Fn>sql</Fn><Str>`select * from todos where id = ${'{'}id{'}'}`</Str>;
+            {' '}
           </span>
           <span className="ml-l ml-add" data-g="+">
             <Kw>await using</Kw> live = <Kw>await</Kw> sql.<Fn>watch</Fn><Str>`</Str>
