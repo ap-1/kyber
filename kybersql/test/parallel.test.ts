@@ -24,6 +24,8 @@ describe("runs in parallel", { skip: server }, () => {
     }
   };
   const drop = () => dropWithWorker(admin, name);
+  // A patched Postgres's commit ring wakes a query by what its run locked, which the leader takes and a parallel worker's reads would not add to: there every run stays serial (worker.c).
+  const here = { ring: false };
   // The worker publishes its counts at the end of each pass, after the result a sync waits for: a reading waits for what the test made.
   const reach = async (from: Counts, runs: number, parallel?: number) => {
     await until(`${runs} runs and ${parallel ?? "any"} in parallel`, async () => {
@@ -53,6 +55,8 @@ describe("runs in parallel", { skip: server }, () => {
       "analyze t, weights, small",
     ])
       await sql.query(statement);
+    const [{ core, mode }] = (await sql.query<{ core: string; mode: string | null }>("select kyber.core_info() as core, current_setting('kyber.core_mode', true) as mode")) as [{ core: string; mode: string | null }];
+    here.ring = JSON.parse(core).core_hooks === true && mode !== "logical";
   });
   after(async () => {
     try {
@@ -78,7 +82,7 @@ describe("runs in parallel", { skip: server }, () => {
       }
       const now = await reach(before, 5);
       assert.equal(now.reruns - before.reruns, 5);
-      assert.equal(now.parallel_runs - before.parallel_runs, 5, "every run in parallel");
+      assert.equal(now.parallel_runs - before.parallel_runs, here.ring ? 0 : 5, here.ring ? "every run serial on the commit ring" : "every run in parallel");
     } finally {
       await live.close();
     }
@@ -103,7 +107,7 @@ describe("runs in parallel", { skip: server }, () => {
         await live.sync();
         now = await reach(now, 1);
       }
-      assert.ok(now.parallel_runs > start.parallel_runs, "in parallel once it settled");
+      assert.equal(now.parallel_runs > start.parallel_runs, !here.ring, here.ring ? "serial on the commit ring" : "in parallel once it settled");
       const fresh = (await sql.query(text, [0])) as { k: number; s: number; n: number }[];
       assert.deepEqual(live.data.map((r) => [r.k, r.n]), fresh.map((r) => [r.k, r.n]));
     } finally {
@@ -140,11 +144,15 @@ describe("runs in parallel", { skip: server }, () => {
       await reach(start, 1);
       await sql.query("update t set f = f + 1 where id = 2");
       await live.sync();
-      const before = await reach(start, 2, 1);
+      const before = await reach(start, 2, here.ring ? undefined : 1);
       // All but ten rows leave k = 1: the next run is in parallel, and its scan returns ten.
       await sql.query("update t set k = 3 where id > 10");
       await live.sync();
       assert.equal(live.data[0]!.n, 10);
+      if (here.ring) {
+        assert.equal((await reach(before, 1)).parallel_runs, start.parallel_runs, "serial on the commit ring");
+        return;
+      }
       await reach(before, 1, 1);
       // A write the parallel run's read set reaches, being the whole table: its run is serial.
       await sql.query("update t set f = f + 1 where id = 20000");
@@ -214,7 +222,7 @@ describe("runs in parallel", { skip: server }, () => {
       await sql.query("insert into small select generate_series(1501, 1600)");
       await live.sync();
       assert.equal(live.data.length, 1600);
-      await reach(before, 1, 1);
+      await reach(before, 1, here.ring ? undefined : 1);
       await sql.query("insert into small select generate_series(1601, 2500)");
       await until("the limit ends it", async () => errors.length > 0);
       assert.ok(errors[0] instanceof LiveError);
