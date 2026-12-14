@@ -27,7 +27,7 @@ Put anything allocated per pass, per row or per commit in a context that is rese
   - The main loop allocated 32 KB a second in `TopMemoryContext`, and each query's list of commits grew for its whole life (bc85d80).
   - A capture kept a row key's text for every row its scans returned (ee85ccd).
   - TOAST values flattened for a change stayed in the changes' memory, 8 MB a second (3b3a164).
-  - A live feed's turn built the list of changes still waiting in the turn's own context, then kept it as the query's changes. The next turn read it after that context was reset: a segfault (FEEDCOMMIT).
+  - A live feed's turn built the list of changes still waiting in the turn's own context, then kept it as the query's changes. The next turn read it after that context was reset: a segfault (997f80dc).
 - **Check:**
   - For each `palloc`, `lappend` or Postgres call that returns memory inside a loop, name the context and when it is reset.
   - A list a turn keeps for the next is built in the context it is kept in: `delta_cxt` for a query's changes.
@@ -37,7 +37,7 @@ Put anything allocated per pass, per row or per commit in a context that is rese
 
 `kyber.max_worker_memory` tells the query that grows past it, so each query's own memory is counted as it changes (`budget_charge`). The walk, once a second, counts everything else, and tells no query.
 
-- **Taught by:** a live feed's hash of its loaded keys grew with every read and was charged to no query. Only the walk saw it, so a feed loading a large table in its statement's order never met the check (BUDGETCOMMIT).
+- **Taught by:** a live feed's hash of its loaded keys grew with every read and was charged to no query. Only the walk saw it, so a feed loading a large table in its statement's order never met the check (de4ae9c8).
 - **Check:** every path that grows what a query keeps calls `budget_charge(q)` once it is done, and tells the query when it grew past the limit.
 
 ### Memory Postgres frees without telling Kyber
@@ -241,7 +241,7 @@ A commit's record is flushed, and decoded, before the commit shows in any snapsh
 - **Check:**
   - Whatever `finish_run` creates or resets after `kyber_decoder_set` reads `q->txids`, which holds the commits that call reported.
   - A new mark for what only a run can answer is kept where a query not yet on the delta path still sees it, or is set again when the query joins the path (`delta_register`).
-- **Taught by** (the same when a change is let go): a live feed let go of a change to a row past what it had loaded, while an earlier change it held, which its snapshot did not show yet, would bring that row in. The turn applied the earlier change and not the later one, and the row stayed as it was (FEEDCOMMIT, found by the delta soak).
+- **Taught by** (the same when a change is let go): a live feed let go of a change to a row past what it had loaded, while an earlier change it held, which its snapshot did not show yet, would bring that row in. The turn applied the earlier change and not the later one, and the row stayed as it was (997f80dc, found by the delta soak).
 - **Check:** a decision at decode time that a change reaches nothing counts the changes held and not yet probed (`feed_tuple_pending`).
 
 ## Values and arguments
@@ -291,14 +291,14 @@ A statement is put on the delta path by facts read from the catalog once: a uniq
 
 A decoded tuple holds a virtual generated column (Postgres 18) as NULL, since Postgres computes it when it is read, and an unchanged TOASTed value as a pointer the log does not resolve. Neither says what the row holds.
 
-- **Taught by:** a live feed ordered by a virtual generated column compared that NULL with where its loaded rows ended, and let go of changes that moved rows into them (FEEDCOMMIT, found by the delta fuzz).
+- **Taught by:** a live feed ordered by a virtual generated column compared that NULL with where its loaded rows ended, and let go of changes that moved rows into them (997f80dc, found by the delta fuzz).
 - **Check:** anything that reads a value off a decoded tuple, a sort value or a term's, tests `attgenerated` for `ATTRIBUTE_GENERATED_VIRTUAL` and `VARATT_IS_EXTERNAL_ONDISK`, and treats either as unknown: the change goes to a probe or a run.
 
 ### Sort clauses built by hand
 
 From Postgres 18, a `SortGroupClause` says itself whether its operator sorts descending (`reverse_sort`). Without it, the planner sorts by the operator family's less-than, whatever `sortop` names.
 
-- **Taught by:** a live feed's backward read, which finds the row a changed row follows, came back ascending on Postgres 18 and placed rows after the wrong keys (FEEDCOMMIT).
+- **Taught by:** a live feed's backward read, which finds the row a changed row follows, came back ascending on Postgres 18 and placed rows after the wrong keys (997f80dc).
 - **Check:** every `SortGroupClause` made in `delta.c` sets `reverse_sort` with `sortop`, under `#if PG_VERSION_NUM >= 180000`.
 
 ### Equal values and their bytes
