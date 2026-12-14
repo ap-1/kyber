@@ -586,7 +586,8 @@ append_row(Relation rel, uint8 kind, HeapTuple oldt, HeapTuple newt)
 	KyberTrackRecord *r;
 	char	   *at;
 
-	if (rows_given_up)
+	/* The commit ring carries the row to its worker itself, so it is not copied. Its table is named whole, for a worker that starts on logical decoding before this commit is read. */
+	if (rows_given_up || kyber_worker_reads_ring())
 	{
 		w->flags |= KYBER_TRACK_WHOLE;
 		return;
@@ -726,6 +727,7 @@ log_message(bool prepare)
 	bool		wrote_wal = XactLastRecEnd != InvalidXLogRecPtr;
 	bool		any_rows = rows != NULL && rows->len > 0;
 	bool		any = rows_given_up || any_rows;
+	bool		ring;
 	TransactionId xid;
 	KyberTrackMessage m;
 	StringInfoData buf;
@@ -743,7 +745,9 @@ log_message(bool prepare)
 	m.version = KYBER_TRACK_VERSION;
 	m.xid = xid;
 	m.ntables = nwritten;
-	if (any_rows && !prepare && queue_rows(xid))
+	/* The commit ring carries the rows to its worker itself, so none wait in shared memory, where nothing would take them. The message says the tables changed whole, for a worker that starts on logical decoding before this commit is read. */
+	ring = kyber_worker_reads_ring();
+	if (any_rows && !prepare && !ring && queue_rows(xid))
 		m.flags |= KYBER_TRACK_QUEUED;
 	else if (any_rows)
 		for (i = 0; i < nwritten; i++)
@@ -762,7 +766,8 @@ log_message(bool prepare)
 	if (!message_mac(buf.data, buf.len, mac))
 		ereport(ERROR, (errcode(ERRCODE_INTERNAL_ERROR), errmsg("kyber: could not sign the message of tracked tables")));
 	appendBinaryStringInfo(&buf, (const char *) mac, KYBER_TRACK_MAC);
-	if (tracked != NULL)
+	/* kyber.server()'s counts are of the transactions whose rows went through shared memory, or reached every query on their tables instead: on the ring, neither. */
+	if (tracked != NULL && !ring)
 	{
 		bool		whole = false;
 

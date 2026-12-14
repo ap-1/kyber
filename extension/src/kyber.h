@@ -270,6 +270,7 @@ extern XLogRecPtr kyber_insert_end(void);
 extern void kyber_refuse_in_worker(void);
 extern bool kyber_is_worker(void);
 extern bool kyber_worker_running(void);
+extern bool kyber_worker_reads_ring(void);
 extern bool kyber_flushes_async_commits(void);
 
 /* tick.c: loss windows, and the flusher that keeps them */

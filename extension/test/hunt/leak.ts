@@ -786,8 +786,13 @@ const workloads: Workload[] = [
       await st.h.sync();
       return ops + 3;
     },
+    // On the commit ring the rows reach the worker through the ring, and none go through shared memory.
     covers: (a, b) =>
-      (b.tracked?.queued ?? 0) - (a.tracked?.queued ?? 0) > 200 ? ((b.tracked?.whole ?? 0) === (a.tracked?.whole ?? 0) ? null : "some transactions reached their queries whole") : `only ${(b.tracked?.queued ?? 0) - (a.tracked?.queued ?? 0)} transactions queued`,
+      b.gear === 2
+        ? (b.tracked?.queued ?? 0) !== (a.tracked?.queued ?? 0) || (b.tracked?.whole ?? 0) !== (a.tracked?.whole ?? 0)
+          ? "rows went through shared memory on the commit ring"
+          : b.reruns + b.deltas - a.reruns - a.deltas > 200 ? null : `only ${b.reruns + b.deltas - a.reruns - a.deltas} reruns and deltas`
+        : (b.tracked?.queued ?? 0) - (a.tracked?.queued ?? 0) > 200 ? ((b.tracked?.whole ?? 0) === (a.tracked?.whole ?? 0) ? null : "some transactions reached their queries whole") : `only ${(b.tracked?.queued ?? 0) - (a.tracked?.queued ?? 0)} transactions queued`,
   },
   {
     name: "family",

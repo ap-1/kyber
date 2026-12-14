@@ -146,11 +146,15 @@ describe("tracked unlogged tables", { skip }, () => {
     }
     const b = await server();
     assert.equal(b.reruns + b.deltas, a.reruns + a.deltas, "no write reached either query");
-    assert.ok(b.tracked!.queued >= a.tracked!.queued + 6, "every transaction's rows went through shared memory");
-    assert.equal(b.tracked!.whole, a.tracked!.whole);
-    // The ring carries the rows itself, and the worker lets go of what the triggers queued once a second (sweep_tracked).
-    for (let i = 0; ring && i < 60 && (await server()).tracked!.waiting > 0; i++) await sleep(50);
-    assert.equal((ring ? await server() : b).tracked!.waiting, 0, "and the worker took every one");
+    if (ring) {
+      // The ring carries the rows itself: none went through shared memory, where nothing would take them.
+      assert.deepEqual(b.tracked, a.tracked, "no transaction's rows went through shared memory");
+      assert.equal(b.tracked!.waiting, 0);
+    } else {
+      assert.ok(b.tracked!.queued >= a.tracked!.queued + 6, "every transaction's rows went through shared memory");
+      assert.equal(b.tracked!.whole, a.tracked!.whole);
+      assert.equal(b.tracked!.waiting, 0, "and the worker took every one");
+    }
     await sql.query("update u4 set who = 'moved' where who = 'w1'");
     await sql.query("delete from u3 where id = 401");
     await keyed.sync();

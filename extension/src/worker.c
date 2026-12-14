@@ -617,14 +617,9 @@ kyber_is_worker(void)
 	return my_db != NULL;
 }
 
-/*
- * Whether this database has a worker running, for a tracked table's rows, which wait in shared
- * memory only for it (track.c). Read without the lock: rows queued for a worker that has just ended
- * wait for the next one's sweep, and none queued for one that has just started reach every query on
- * their tables. Each backend remembers its database's slot until a slot changes hands.
- */
-bool
-kyber_worker_running(void)
+/* This backend's database's slot, or NULL: each backend remembers it until a slot changes hands. */
+static KyberDb *
+this_database(void)
 {
 	static KyberDb *db = NULL;
 	static uint64 seen_claims = 0;
@@ -632,7 +627,7 @@ kyber_worker_running(void)
 	int			i;
 
 	if (shared == NULL)
-		return false;
+		return NULL;
 	claims = pg_atomic_read_u64(&shared->claims);
 	if (claims != seen_claims)
 	{
@@ -642,7 +637,36 @@ kyber_worker_running(void)
 				db = &shared->dbs[i];
 		seen_claims = claims;
 	}
+	return db;
+}
+
+/*
+ * Whether this database has a worker running, for a tracked table's rows, which wait in shared
+ * memory only for it (track.c). Read without the lock: rows queued for a worker that has just ended
+ * wait for the next one's sweep, and none queued for one that has just started reach every query on
+ * their tables.
+ */
+bool
+kyber_worker_running(void)
+{
+	KyberDb    *db = this_database();
+
 	return db != NULL && db->pid != 0;
+}
+
+/*
+ * Whether this database's worker reads commits from the commit ring, which carries a tracked table's
+ * rows itself: none wait in shared memory for it (track.c), where nothing would take them. Read
+ * without the lock, as kyber_worker_running is: a transaction that finds the ring says its tables
+ * changed whole in its message, which a worker that has just started on logical decoding reads as
+ * every query on them to run.
+ */
+bool
+kyber_worker_reads_ring(void)
+{
+	KyberDb    *db = this_database();
+
+	return db != NULL && db->pid != 0 && db->gear == 2;
 }
 
 /*
