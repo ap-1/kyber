@@ -6,7 +6,7 @@ import { after, before, describe, test } from "node:test";
 import { Digest } from "../src/digest.ts";
 import postgres, { LiveError, type LiveQuery } from "../src/index.ts";
 import { Postgres } from "./reference/index.ts";
-import { dropWithWorker, faultsTest, liveSkip, Reader, sleep } from "./helpers.ts";
+import { dropWithWorker, faultsTest, liveSkip, probationBuilt, Reader, sleep } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skip = await liveSkip(url);
@@ -1637,14 +1637,15 @@ describe("the delta path", { skip }, () => {
     await live.close();
   });
 
-  test("a statement whose commits keep changing every row of its results rests off the path, and comes back through probation once they change part of one", { timeout: 120_000 }, async () => {
+  test("a statement whose commits keep changing every row of its results rests off the path, and comes back once they change part of one", { timeout: 120_000 }, async () => {
     const restart = async () => {
       await admin.query("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_delta' and backend_type = 'kyber worker'");
       for (let i = 0; i < 100 && (await admin.query("select 1 from pg_replication_slots where database = 'kyber_test_delta' and active")).length > 0; i++) await sleep(50);
     };
     const t = await table();
     const text = `select id, title, n from ${t} where owner = $1 order by id`;
-    // The worker reads the settings when it starts: a classification's first four changes on probation, and four again when its queries come back.
+    // The worker reads the settings when it starts: where a build has probation, a classification's first four changes on it, and four again when its queries come back.
+    const probation = await probationBuilt(admin);
     await admin.query("alter database kyber_test_delta set kyber.delta_probation = 4");
     await restart();
     try {
@@ -1663,7 +1664,7 @@ describe("the delta path", { skip }, () => {
       };
       await sync();
       const on = (await server()).delta_queries;
-      // Each write changes all 50 rows of both results: four turns on probation, then on the path, until sixteen turns in a row have changed whole results.
+      // Each write changes all 50 rows of both results, on the path (after four turns on probation, where a build has it) until sixteen turns in a row have changed whole results.
       let i = 0;
       for (let rested = false; !rested; ) {
         const { a, b } = await write(`update ${t} set n = n + 1 where owner in (25, 26)`, `whole write ${++i}`);
@@ -1686,7 +1687,7 @@ describe("the delta path", { skip }, () => {
         back = b.delta_returns > a.delta_returns;
         assert.ok(back || j < 24, `came back within 24 writes: ${b.delta_returns - before.delta_returns} returns`);
       }
-      // Each query joins the path at its next run, its next changes are on probation, and then they are worked out.
+      // Each query joins the path at its next run, and its next changes are worked out (on probation first, where a build has it).
       const rejoined = await server();
       let probed = 0;
       for (let j = 0; probed < 2; j++) {
@@ -1697,7 +1698,7 @@ describe("the delta path", { skip }, () => {
       }
       const last = await server();
       assert.equal(last.delta_queries, on, "both queries are on the path");
-      assert.deepEqual([last.probation_passes - rejoined.probation_passes, last.probation_failures - rejoined.probation_failures], [4, 0], "four changes on probation, each agreed with its run");
+      assert.deepEqual([last.probation_passes - rejoined.probation_passes, last.probation_failures - rejoined.probation_failures], [probation ? 4 : 0, 0], "four changes on probation where a build has it, each agreed with its run");
       for (const l of lives) assert.equal(l.repairCount, 0, "no repair");
       await Promise.all(lives.map((l) => l.close()));
     } finally {
@@ -1738,7 +1739,7 @@ describe("the delta path", { skip }, () => {
     }
   });
 
-  test("a run on probation puts its query off for nothing under kyber.rerun_max_share, and any other run as ever", { timeout: 60_000 }, async () => {
+  faultsTest("a run on probation puts its query off for nothing under kyber.rerun_max_share, and any other run as ever", { timeout: 60_000 }, async () => {
     const restart = async () => {
       await admin.query("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_delta' and backend_type = 'kyber worker'");
       for (let i = 0; i < 100 && (await admin.query("select 1 from pg_replication_slots where database = 'kyber_test_delta' and active")).length > 0; i++) await sleep(50);

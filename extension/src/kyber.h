@@ -63,6 +63,12 @@ extern int kyber_rerun_delay_warn_after;
 extern bool kyber_delta_path;
 extern int kyber_delta_check_seconds;
 extern int kyber_delta_probation;
+/*
+ * Probation, a test's oracle: a classification's first kyber.delta_probation changes probed and run both, at one snapshot, the run's result delivered and the two held against each other. Compiled into a build for tests (-DKYBER_FAULTS) and one with assertions, as the crash hunt's is. A release build has none: the setting is accepted there and does nothing, and kyber.server()'s probation_passes and probation_failures stay 0, until 0.2.0 removes them.
+ */
+#if defined(KYBER_FAULTS) || defined(USE_ASSERT_CHECKING)
+#define KYBER_PROBATION
+#endif
 /* kyber.delta_aggregates: whether an aggregate statement takes the delta path, by its groups' probes or by states kept for them. */
 #define KYBER_AGGREGATES_OFF 0
 #define KYBER_AGGREGATES_PROBE 1
@@ -698,17 +704,21 @@ typedef struct DeltaMerge
 
 extern bool kyber_probe_merge(DeltaEval *ev, int nparams, char **params, int nkeys, KyberProbed *keys, const DeltaRows *held, DeltaMerge *out, StringInfo edits, List **touched);
 extern void kyber_delta_apply(DeltaPlan *plan, const DeltaMerge *merge, DeltaRows *rows, int *capacity);
+#ifdef KYBER_PROBATION
 extern void kyber_delta_merged(const DeltaMerge *merge, const DeltaRows *rows, KyberRowHash *keyed, uint64 *hashes, int *from);
+#endif
 extern void kyber_delta_index(DeltaPlan *plan, DeltaRows *rows, MemoryContext cxt, int capacity);
 extern void kyber_delta_flatten(DeltaRows *rows, int capacity);
 extern void kyber_delta_keyed_in_order(const DeltaRows *rows, KyberRowHash *out);
 extern bool kyber_delta_holds(const DeltaRows *rows, const char *key);
 extern int kyber_delta_sec_held(const DeltaRows *rows, int sec_idx, const char *key, int **slots);
+#ifdef KYBER_PROBATION
 extern int kyber_delta_on_probation(DeltaPlan *plan);
 extern void kyber_delta_passed(DeltaPlan *plan);
 extern void kyber_delta_reprobe(DeltaPlan *plan);
 extern int	kyber_delta_family_on_probation(DeltaPlan *plan);
 extern void kyber_delta_family_passed(DeltaPlan *plan);
+#endif
 extern bool kyber_delta_family_usable(DeltaPlan *plan);
 extern void kyber_delta_family_unusable(DeltaPlan *plan);
 extern void kyber_delta_must_capture(DeltaPlan *plan);

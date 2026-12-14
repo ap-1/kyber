@@ -19,6 +19,14 @@ export async function liveSkip(url: string | undefined): Promise<string | false>
 }
 
 /**
+ * Whether the server's kyber has probation, a test's oracle that a build for tests (-DKYBER_FAULTS) and one with assertions compile in. A release build accepts kyber.delta_probation and does nothing with it.
+ */
+export async function probationBuilt(admin: Postgres): Promise<boolean> {
+  const [row] = (await admin.query<{ faults: string | null; asserts: string }>("select current_setting('kyber.delta_faults', true) as faults, current_setting('debug_assertions') as asserts")) as [{ faults: string | null; asserts: string }];
+  return row.faults !== null || row.asserts === "on";
+}
+
+/**
  * Drops a test's database. Its worker's active slot keeps DROP DATABASE out even WITH (FORCE): preloaded, a hook stops the
  * worker first; without the preload there is no hook, and closing the database to connections is what ends it.
  */

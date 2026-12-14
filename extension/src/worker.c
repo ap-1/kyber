@@ -2362,7 +2362,9 @@ typedef struct DeltaQuery
 	int			extended;		/* the bytes probes added to its read set since its last run (extend_room) */
 	uint64		drop_gen;		/* bumped when kyber_decoder_drop_key removes a driving key, so secondary-probe captures re-extend if a key returns */
 	KyberGroups *groups;		/* an aggregate statement's: the aggregates kept for its groups (maintain.c); NULL until a change needs them */
+#ifdef KYBER_PROBATION
 	bool		keep_groups;	/* the run under way is a probation's, at the snapshot those were moved to: they outlast it if it agrees */
+#endif
 	KyberMembers *members;		/* which group each of its rows is in, where the log does not say an old row's (maintain.c); NULL for none held */
 	bool		want_members;	/* a change of its met an old row whose group nothing said: its next run is followed by the statement that makes them */
 	bool		seed_due;		/* that run was in this batch */
@@ -9533,8 +9535,10 @@ rerun_deferred(LiveQuery *q, TimestampTz now)
 	return true;
 }
 
+#ifdef KYBER_PROBATION
 /* A probation turn's run is on (probation_turn): it answers one change, which its probes answered too. */
 static bool probation_run = false;
+#endif
 
 /*
  * A query's reruns take at most kyber.rerun_max_share of the worker's time: after one, it waits until the share holds. The commits that reach it meanwhile make it dirty once, so one expensive query under constant writes runs at most this often, however many there are.
@@ -9559,8 +9563,10 @@ charge_rerun(LiveQuery *q, double elapsed_ms)
 	/*
 	 * A run on probation is charged nothing: a kept plan has kyber.delta_probation of them, one a change, and charged nine times over at 10 percent they would put each change of a burst a large result takes on probation off by nine times its run, where the next change on the path costs a probe. What its probes took is charged as ever.
 	 */
+#ifdef KYBER_PROBATION
 	if (probation_run)
 		return;
+#endif
 	wait = (TimestampTz) (charged * 1000 * (100 - share) / share);
 	q->not_before = GetCurrentTimestamp() + wait;
 	run_wait_ms += wait / 1000.0;
@@ -10266,7 +10272,7 @@ weigh_whole_turn(LiveQuery *q, int had, int gone)
 }
 
 /*
- * A resting plan's query ran for commits that changed `gone` of the `had` rows it held. Its queries come back to the path after REST_TURNS such runs in a row that left a row as it was, or once the rest is REST_MAX_MS old, to be weighed again: a table that grew under a run that reads all of it makes the run dear, which probes are not. They come back as a new classification does, through probation: the next kyber.delta_probation changes are run as well as worked out, and a difference keeps the statement on runs.
+ * A resting plan's query ran for commits that changed `gone` of the `had` rows it held. Its queries come back to the path after REST_TURNS such runs in a row that left a row as it was, or once the rest is REST_MAX_MS old, to be weighed again: a table that grew under a run that reads all of it makes the run dear, which probes are not. Where probation is compiled in (KYBER_PROBATION), they come back through it, as a new classification does.
  */
 static void
 weigh_rest(LiveQuery *q, int had, int gone)
@@ -10288,8 +10294,10 @@ weigh_rest(LiveQuery *q, int had, int gone)
 		return;
 	k->resting = false;
 	k->whole_turns = 0;
+#ifdef KYBER_PROBATION
 	if (k->delta)
 		kyber_delta_reprobe(k->delta);
+#endif
 	delta_returns++;
 }
 
@@ -11403,7 +11411,9 @@ delta_register(LiveQuery *q, LiveResult *result, Snapshot snap)
 		on_path++;
 	}
 	/* The aggregates kept for its groups were moved to some batch's snapshot, and the result is this run's now. */
+#ifdef KYBER_PROBATION
 	if (!q->delta->keep_groups)
+#endif
 	{
 		/* Unless a turn moved them to this very snapshot and left its rows to this run, the merge having failed: they are this run's then, as a probation's are. */
 		if (q->delta->moved_at != 0 && q->delta->moved_at == snapshot_number && snap != NULL && snap == batch_caught && !q->delta->lost)
@@ -11784,6 +11794,7 @@ run_alone(LiveQuery *q, MemoryContext run, Snapshot *snap, bool *wrote)
 	return result;
 }
 
+#ifdef KYBER_PROBATION
 /* The most of a value a probation failure writes to the log, and the most keys it names. */
 #define PROBATION_TEXT 200
 #define PROBATION_KEYS 16
@@ -12073,8 +12084,10 @@ probation_turn(LiveQuery *q, MemoryContext run, Snapshot *snap, bool *wrote)
 	statement_leaves_path(q);
 }
 
+#endif
+
 /*
- * A probation failure says what it says of the statement, not of one kept plan: every other role, set of settings and of parameter types holds a kept plan of its own, classified alike and past its probation perhaps. Each leaves the path at once, with every query on it, and those queries run now, since what they hold may have been built by the same rules; the one that failed has just run.
+ * A result built wrong says what it says of the statement, not of one kept plan: every other role, set of settings and of parameter types holds a kept plan of its own, classified alike. Each leaves the path at once, with every query on it, and those queries run now, since what they hold may have been built by the same rules; the one that failed has just run.
  */
 static void
 statement_leaves_path(LiveQuery *failed)
@@ -13196,8 +13209,10 @@ probe_family(KeptPlan *k, LiveQuery *q, List *members, Snapshot snap, RowsDest *
 		if (fg->n < FAMILY_PROBE_MIN)
 			continue;
 		/* On a standby the run that checks a probe must read its snapshot, which only the turn's own query's run does (probe_prepare): while on probation, a pass answers q alone, the rest probed alone as they would be without families. */
+#ifdef KYBER_PROBATION
 		if (in_recovery && kyber_delta_family_on_probation(k->delta) > 0 && fg->at[0] != 0)
 			continue;
+#endif
 		cpu_before = worker_cpu_us();
 		kyber_delta_eval_members(ev, NULL);
 		kyber_delta_eval_corr(ev, NULL);
@@ -13404,10 +13419,12 @@ probe_family(KeptPlan *k, LiveQuery *q, List *members, Snapshot snap, RowsDest *
 			for (i = 0; i < fg->n; i++)
 				answers[fg->at[i]].cpu_us = share;
 		}
+#ifdef KYBER_PROBATION
 		if (in_recovery && kyber_delta_family_on_probation(k->delta) > 0)
 			for (i = 1; i < fg->n; i++)
 				if (answers[fg->at[i]].nprobed >= 0)
 					answers[fg->at[i]].nprobed = FAMILY_PROBE_ALONE;
+#endif
 	}
 }
 
@@ -13432,12 +13449,14 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 	/* A seeding is q's alone, and leaves the batch's turns as they are. */
 	if (seed)
 		members = list_make1(q);
+#ifdef KYBER_PROBATION
 	/* On a standby a query on probation is probed alone: the run that checks its probes must read their snapshot, and a standby keeps one only for the turn that took it (run_batch). */
 	else if (in_recovery && kyber_delta_on_probation(k->delta) > 0)
 	{
 		members = list_make1(q);
 		k->delta_batch = list_delete_ptr(k->delta_batch, q);
 	}
+#endif
 	else
 	{
 		members = lcons(q, list_delete_ptr(list_copy(k->delta_batch), q));
@@ -15519,12 +15538,14 @@ again:
 				q->delta->outcome = NULL;
 				q->delta->rerun = true;
 			}
+#ifdef KYBER_PROBATION
 			if (q->delta->outcome != NULL && delta_usable(q) &&
 				(kyber_delta_on_probation(q->kept->delta) > 0 || (q->delta->outcome->family && kyber_delta_family_on_probation(q->kept->delta) > 0)))
 			{
 				probation_turn(q, run, &snap, &wrote);
 				continue;
 			}
+#endif
 			if (q->delta->outcome != NULL && delta_usable(q))
 			{
 				MemoryContext old = MemoryContextSwitchTo(batch);

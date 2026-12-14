@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
 import { Postgres } from "./reference/index.ts";
 import { faults } from "../src/live.ts";
-import { faultsTest, Reader, sleep } from "./helpers.ts";
+import { faultsTest, probationBuilt, Reader, sleep } from "./helpers.ts";
 
 const bin = process.env.KYBER_TEST_BIN;
 const base = Number(process.env.KYBER_TEST_PORT ?? 0);
@@ -83,7 +83,7 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
     await primary.query("create index on items (owner)");
     await primary.query("insert into items select g, g % 10, 'item ' || g from generate_series(1, 1000) g");
     run("pg_basebackup", "-h", "127.0.0.1", "-p", String(primaryPort), "-U", "postgres", "-D", standbyDir, "-R", "-S", "standby");
-    // Probation is off by default; on here, for the tests below that hold a standby's probes on probation against its runs.
+    // Probation is off by default; on here, for the tests below that hold a standby's probes on probation against its runs where a build has it.
     conf(standbyDir, "hot_standby = on", ...(process.env.KYBER_TEST_NO_PRELOAD ? [] : ["shared_preload_libraries = 'kyber'"]), "hot_standby_feedback = on", "kyber.rerun_timeout = 0", "kyber.delta_probation = 64");
     start(standbyDir, standbyPort);
     standby = new Postgres(standbyUrl, { max: 4 });
@@ -260,7 +260,12 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
     const live = await sql.watch<{ id: number; title: string }>("select id, title from items where owner = 2 order by id", [], { key: (r) => r.id });
     const reader = new Reader(live);
     await reader.next();
-    const before = (await server(standby)).reruns;
+    // A write reaches the query as a run, or as a change the delta path applies.
+    const reached = async () => {
+      const s = await server(standby);
+      return s.reruns + s.deltas;
+    };
+    const before = await reached();
     await sql.query("update items set title = 'first' where id = 2");
     await live.sync();
     assert.equal(live.data[0]!.title, "first", "sync waits for the standby's worker");
@@ -269,7 +274,7 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
     assert.equal(live.data[0]!.title, "second");
     await sql.query("update items set title = 'elsewhere' where id = 3");
     await live.sync();
-    assert.equal((await server(standby)).reruns - before, 2, "only the two writes it read reran it, though the third was decoded");
+    assert.equal((await reached()) - before, 2, "only the two writes it read reached it, though the third was decoded");
     await live.close();
     await sql.end();
   });
@@ -397,13 +402,14 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
     await sql.query("update items set title = title || '!' where id = 8");
     await all();
     const before = await server(standby);
-    // Probation first, each probe held against a run in the same transaction, then changes applied.
+    // Probation first where a build has it, each probe held against a run in the same transaction, then changes applied.
+    const probation = await probationBuilt(standby);
     for (let i = 0; i < 40; i++) {
       await sql.query("update items set title = $1 where id = $2", [`alone ${i}`, 18 + 10 * (i % 90)]);
       await all();
     }
     const after = await server(standby);
-    assert.ok(after.probation_passes > before.probation_passes);
+    if (probation) assert.ok(after.probation_passes > before.probation_passes);
     assert.equal(after.probation_failures, before.probation_failures);
     assert.ok(after.deltas - before.deltas >= 24, `the probes applied changes: ${JSON.stringify({ deltas: after.deltas - before.deltas, probes: after.probes - before.probes, reruns: after.reruns - before.reruns })}`);
     assert.equal(after.delta_mismatches, 0);
@@ -437,7 +443,7 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
     }
   });
 
-  test("a standby probes on probation, applies changes, then checks the result", async () => {
+  test("a standby probes, on probation where a build has it, applies changes, then checks the result", async () => {
     const sql = client(primaryUrl, { max: 4, watchUrl: standbyUrl });
     const text = "select id, title from items where owner = $1 order by id";
     const live = await sql.watch<{ id: number; title: string }>(text, [3], { key: (r) => r.id });
@@ -449,7 +455,7 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
     }
     await until("the standby checks a delta", async () => (await server(standby)).delta_checks > before.delta_checks);
     const after = await server(standby);
-    assert.ok(after.probation_passes > before.probation_passes);
+    if (await probationBuilt(standby)) assert.ok(after.probation_passes > before.probation_passes);
     assert.ok(after.deltas > before.deltas);
     assert.equal(after.probation_failures, 0);
     assert.equal(after.delta_mismatches, 0);
@@ -459,7 +465,7 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
     await sql.end();
   });
 
-  test("a standby probes the queries of one statement a commit reaches together in one pass, once its probations have run what it worked out", { timeout: 120_000 }, async () => {
+  test("a standby probes the queries of one statement a commit reaches together in one pass, once any probation has run what it worked out", { timeout: 120_000 }, async () => {
     const sql = client(primaryUrl, { max: 4, watchUrl: standbyUrl });
     const text = "select id, title from items where owner = 4 and id >= $1 order by id";
     const params = [0, 100, 200, 300, 400, 500];

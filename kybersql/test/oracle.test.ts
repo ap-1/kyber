@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { standbyFor } from "./standby.ts";
 import { Postgres } from "./reference/index.ts";
-import { apply, dropWithWorker, liveSkip, randomFrom, Reader, replacer, sleep } from "./helpers.ts";
+import { apply, dropWithWorker, liveSkip, probationBuilt, randomFrom, Reader, replacer, sleep } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const rounds = Number(process.env.KYBER_ORACLE ?? 0);
@@ -475,7 +475,7 @@ describe("the live oracle, the delta path", { skip }, () => {
       const state = await server();
       t.diagnostic(`${state.deltas} deltas, ${state.reruns} reruns, ${state.probation_passes} changes through probation, ${checked} states checked`);
       assert.ok(state.deltas > state.reruns, `the writes went through the delta path: ${state.deltas} deltas, ${state.reruns} reruns`);
-      assert.ok(state.probation_passes > 0, "changes went through probation");
+      if (await probationBuilt(admin)) assert.ok(state.probation_passes > 0, "changes went through probation, where a build has it");
       assert.equal(state.probation_failures, 0, "and every one agreed with its run");
       assert.deepEqual(lives.map((l) => l.repairCount), lives.map(() => 0), "no repair");
       await Promise.all(lives.map((l) => l.close()));

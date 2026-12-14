@@ -187,8 +187,8 @@ _PG_init(void)
 							"Read by the worker. A difference is logged, counted in kyber.server() as delta_mismatches, and repaired.",
 							&kyber_delta_check_seconds, 60, 0, 86400, PGC_SUSET, GUC_UNIT_S, NULL, NULL, NULL);
 	DefineCustomIntVariable("kyber.delta_probation",
-							"How many of a statement's changes, after each time it is classified for the delta path, are both worked out and run, the run's result delivered and the two held against each other; 0 for none.",
-							"Read by the worker. A difference keeps the statement on runs until the server restarts, with a warning, counted in kyber.server() as probation_failures.",
+							"Deprecated: does nothing in a release build, and 0.2.0 removes it. In a build for tests, how many of a statement's changes, after each time it is classified for the delta path, are both worked out and run, the run's result delivered and the two held against each other; 0 for none.",
+							"Read by the worker in a build with -DKYBER_FAULTS or assertions. A difference keeps the statement on runs until the server restarts, with a warning, counted in kyber.server() as probation_failures.",
 							&kyber_delta_probation, 0, 0, PG_INT32_MAX, PGC_SUSET, 0, NULL, NULL, NULL);
 	DefineCustomIntVariable("kyber.delta_scrub_share",
 							"The share of the worker's time, in percent, it spends holding results the delta path built against runs before their kyber.delta_check_seconds come, while it has nothing else to do; 0 for none.",

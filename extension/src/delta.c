@@ -155,8 +155,10 @@ typedef struct DeltaSecondary
  */
 typedef struct DeltaLearned
 {
+#ifdef KYBER_PROBATION
 	int			probation;		/* how many more of its changes are run as well as worked out (kyber.delta_probation) */
 	int			family_probation;	/* how many more outcomes a family probe builds are run as well, and held against what it worked out (kyber.delta_probation) */
+#endif
 	uint32		marks;			/* LEARNED_*: each only ever goes on */
 } DeltaLearned;
 
@@ -3642,8 +3644,10 @@ kyber_delta_classify(SPIPlanPtr spi, MemoryContext parent)
 	p->source = copyObject(q);
 	p->query = copyObject(q);
 	classified_form(p->query);
+#ifdef KYBER_PROBATION
 	p->learned.probation = kyber_delta_probation;
 	p->learned.family_probation = kyber_delta_probation;
+#endif
 	ok = probe_shape(p->query, false) && classify(p, p->query);
 	MemoryContextSwitchTo(old);
 	if (!ok)
@@ -3856,12 +3860,14 @@ kyber_delta_take_marks(DeltaPlan *to, DeltaPlan *from)
 	to->learned.marks |= from->learned.marks;
 }
 
+#ifdef KYBER_PROBATION
 /* How many more of its changes are run as well as worked out. */
 int
 kyber_delta_on_probation(DeltaPlan *plan)
 {
 	return plan->learned.probation;
 }
+#endif
 
 /* Its probes start executors of their own, which only a capture accounts for: each is captured from now on. */
 void
@@ -3876,6 +3882,7 @@ kyber_delta_captures(DeltaPlan *plan)
 	return (plan->learned.marks & LEARNED_CAPTURE) != 0;
 }
 
+#ifdef KYBER_PROBATION
 /* A change worked out as its run returned it. */
 void
 kyber_delta_passed(DeltaPlan *plan)
@@ -3906,6 +3913,7 @@ kyber_delta_family_passed(DeltaPlan *plan)
 	if (plan->learned.family_probation > 0)
 		plan->learned.family_probation--;
 }
+#endif
 
 /* Whether its queries may be probed as a family, by one executor pass over their parameters. */
 bool
@@ -7498,6 +7506,7 @@ kyber_delta_sec_held(const DeltaRows *rows, int sec_idx, const char *key, int **
 	return n;
 }
 
+#ifdef KYBER_PROBATION
 /* What a merge would leave, each row's keyed and digest hash in order, without touching the rows held: what probation holds a run's result against. `from` says where each came from, a held row's slot or, below zero, -1 - an added row's, so that a difference can name its key. */
 void
 kyber_delta_merged(const DeltaMerge *m, const DeltaRows *held, KyberRowHash *keyed, uint64 *hashes, int *from)
@@ -7540,6 +7549,7 @@ kyber_delta_merged(const DeltaMerge *m, const DeltaRows *held, KyberRowHash *key
 	if (order)
 		pfree(order);
 }
+#endif
 
 /* A held row's values let go, its slot then free. */
 static void

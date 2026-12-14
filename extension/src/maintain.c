@@ -7,7 +7,7 @@
  *
  * A statement that joins tables, by inner joins alone, is kept the same way, with one difference: a group's inputs are its join rows', which no one table's row says. So the executor works them out: each aggregate's filter and arguments are columns of the statements that read a group's join rows (a fold's), and of the statement that says which join rows a changed row is in (delta.c, kyber_image_stmt), and the worker only hands those columns to the transition functions, added for each join row the change's new row is in and taken away for each its old row was in (kyber_maintain_delta_row, kyber_maintain_apply_join).
  *
- * What is held is a claim about the rows, as every state the delta path builds is, and is held to the same account: on probation, at each check and by the scrub a run says whether it is so (worker.c). A state is only ever one a fold made at a batch's snapshot with every change since applied in commit order; a change it cannot apply (an old row the log does not hold whole, a value left in TOAST) drops the state, and the next change to the group folds it again.
+ * What is held is a claim about the rows, as every state the delta path builds is, and is held to the same account: at each check and by the scrub a run says whether it is so (worker.c). A state is only ever one a fold made at a batch's snapshot with every change since applied in commit order; a change it cannot apply (an old row the log does not hold whole, a value left in TOAST) drops the state, and the next change to the group folds it again.
  */
 #include "postgres.h"
 
