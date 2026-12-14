@@ -411,7 +411,7 @@ const older = await sql<Message[]>`
 
 A query with `OFFSET` works as well, but runs again on every commit that reaches it.
 
-A result holds 10,000 rows and 8 MB at most by default. A superuser can raise `kyber.max_result_rows` and `kyber.max_result_bytes`, for the server or a role ([the settings](../docs/production.md#the-settings-to-know)).
+A result holds 100,000 rows and 8 MB at most by default. A superuser can raise `kyber.max_result_rows` and `kyber.max_result_bytes`, for the server or a role ([the settings](../docs/production.md#the-settings-to-know)).
 
 ### On a standby
 

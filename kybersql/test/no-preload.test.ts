@@ -254,7 +254,7 @@ describe("no preload: CREATE EXTENSION is the whole install", { skip: skipped, c
       await tx.query("select kyber.version()");
       return (await tx.query<{ s: string }>("select current_setting('kyber.max_result_rows') as s"))[0]!.s;
     });
-    assert.equal(seen, "10000");
+    assert.equal(seen, "100000");
     await plain.end();
     await sql.query("drop role np_plain");
   });

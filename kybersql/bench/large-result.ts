@@ -44,8 +44,8 @@ for (const n of sizes) {
   };
   const handlers = { onAdded: seen, onChanged: seen, onRemoved: seen };
   const options = keyed ? { key: (r: Row) => r.id, ...handlers } : handlers;
-  // A result past kyber.max_result_rows (10,000) ends its live query, unless its session raises the limit.
-  const connection = { "kyber.max_result_rows": String(Math.max(10000, 2 * n)) };
+  // A result past kyber.max_result_rows (100,000) ends its live query, unless its session raises the limit.
+  const connection = { "kyber.max_result_rows": String(Math.max(100000, 2 * n)) };
   const sql = client === "compat" ? postgres(url, { max: 2, connection }) : new Postgres(url, { max: 2, connection });
   const live = client === "compat" ? await (sql as ReturnType<typeof postgres>).watch(text, options as never) : await (sql as Postgres).watch<Row>(text, [], options as never);
   await (live as { sync(o?: { timeout: number }): Promise<void> }).sync({ timeout: 600_000 });

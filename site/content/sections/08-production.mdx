@@ -10,7 +10,7 @@ Kyber runs inside your Postgres server. Only a superuser can change `kyber.*` se
 | --- | --- | --- |
 | `kyber.rerun_timeout` | `10s` | Max duration of one rerun; exceeding it terminates that live query so one slow query cannot block others |
 | `kyber.max_worker_memory` | `64MB` | Per-database worker cap for read sets, row hashes, and plans; size to ~6% of machine RAM |
-| `kyber.max_result_rows`, `kyber.max_result_bytes` | 10,000 rows, 8 MB | Max size of a single live query result |
+| `kyber.max_result_rows`, `kyber.max_result_bytes` | 100,000 rows, 8 MB | Max size of a single live query result |
 | `kyber.delivery_memory` | `64MB` | Server-wide shared memory for unread batches; slow clients past 25% are evicted and resync |
 | `kyber.rerun_max_share` | `10` (10%) | Max worker CPU share per live query (a 100 ms query waits 900 ms before rerunning) |
 | `kyber.delta_path` | `on` | Toggle single-table key probing; set `off` to always run queries whole |

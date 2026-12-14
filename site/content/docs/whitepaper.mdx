@@ -25,7 +25,7 @@ for await (const event of live) {
 }
 ```
 
-Kyber is built for server-side application queries on self-hosted Postgres 14 or later, where your backend holds subscriptions and fans row edits out to clients over WebSockets, SSE, or RPC. Individual subscriptions are bounded by default (10,000 rows and 8 MB of JSON output), and a larger dataset is paged with `LIMIT` or a keyset cursor, each page its own live query. It is not an offline-first browser store, an unbounded CDC log, or a streaming engine for multi-table analytical joins.
+Kyber is built for server-side application queries on self-hosted Postgres 14 or later, where your backend holds subscriptions and fans row edits out to clients over WebSockets, SSE, or RPC. Individual subscriptions are bounded by default (100,000 rows and 8 MB of JSON output), and a larger dataset is paged with `LIMIT` or a keyset cursor, each page its own live query. It is not an offline-first browser store, an unbounded CDC log, or a streaming engine for multi-table analytical joins.
 
 ## Architecture
 
