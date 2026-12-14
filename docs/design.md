@@ -279,7 +279,8 @@ Within one client, the driver shares further (`kybersql/src/live.ts`). The `watc
 
 - **Each handle's own.** Its `data`, events, readers, counts, `signal` and `close()`. Each handle decodes the rows of its events itself, a removed or replaced row is the one it held, and the first result's frozen `initialData` is shared by the handles that start from it. An error of the query ends every handle, as it would end each subscription of its own; an error of one handle's `key`, or what its handler throws, ends that handle alone.
 - **A handle that joins.** One that comes after the subscription was asked for waits, as `sync()` does, for the result to reflect every commit before it came, then starts from that result, so its first result is as new as a subscription of its own would give. Handles that come together share one wait.
-- **Keys.** Handles whose `key` is one function share one diff. Handles with different key functions share one too while their identities agree: a key is a function of the row, so on a delivery each checks only the rows whose text no row of the last result had. So a `key: (r) => r.id` written in each `watch()` costs one diff.
+- **The worker's edits.** A list whose statement decodes each row alone (SQL written by hand, a Drizzle or Kysely select) takes each delivery as the worker's edits to the last result. It decodes only the rows they place, and every other row keeps its decoded value, its text and its identity. A row removed and a row added with one identity are one `changed` event: in place where it keeps its place among the rows that stay, else moved. So a delivery costs the rows it changes, not the result's length. A Standard Query's `decode` maps a whole result, so its deliveries are decoded whole and compared with the last result, and so is a result made again.
+- **Keys.** Handles whose `key` is one function share one set of edits. Handles with different key functions share one too while their identities agree: a key is a function of the row, so on a delivery each checks only the rows it adds, or on a whole result the rows whose text no row of the last result had. So a `key: (r) => r.id` written in each `watch()` costs one set.
 - **Off.** `share: false` gives a live query its own subscription.
 
 One room's `select id, body from chat where room = $1 order by id desc limit 20`, watched by 10,000 or 100,000 subscribers in one process, then one insert at a time, 100 of them (`kybersql/bench/fanout.ts`, through `postgres()`, Postgres 18.6, preloaded, on an M1 Max at load averages of 13 to 16):
@@ -293,6 +294,18 @@ One room's `select id, body from chat where room = $1 order by id desc limit 20`
 | 100,000, one `watch()` the app sends on | 1 | 3.0 ms | 3.8 ms | 0.2 ms |
 
 Each shared handle still costs about 1.8 µs per insert, in decoding its rows, its events and its handlers.
+
+A long result costs what a commit changes in it. Here `select id, grp, val, note from large_result order by id` is watched through `postgres()` with a `key`, under 100 commits of each kind (`kybersql/bench/large-result.ts`, Postgres 18.7, preloaded, on a 4-vCPU GCE VM). Each cell is the whole result decoded and compared, then the worker's edits applied:
+
+| Rows | Commit | Event after the commit, median | Driver CPU per commit |
+| --- | --- | --- | --- |
+| 1,000 | one row updated | 3.7 → 1.7 ms | 2.9 → 1.0 ms |
+| 10,000 | one row updated | 21 → 2.0 ms | 22 → 1.4 ms |
+| 10,000 | one row inserted, one deleted | 22 → 1.8 ms | 21 → 0.8 ms |
+| 10,000 | 100 rows updated | 24 → 5.1 ms | 22 → 3.0 ms |
+| 100,000 | one row updated | 319 → 5.4 ms | 358 → 3.2 ms |
+| 100,000 | one row inserted, one deleted | 325 → 6.2 ms | 367 → 3.6 ms |
+| 100,000 | 100 rows updated | 332 → 35 ms | 371 → 23 ms |
 
 A channel belongs to the database and role that called it, so a role reads and acknowledges only its own, and another role's use of the same number is another channel.
 

@@ -82,10 +82,21 @@ export class Digest {
 
   /** The digest of `rows`, whose XOR this holds, as the worker writes it. */
   of(rows: readonly (readonly (string | null)[])[]): string {
+    return this.ends(rows.length, rows[0], rows[rows.length - 1]);
+  }
+
+  /** The digest of `count` rows, whose XOR this holds, from the first and the last of them alone. */
+  ends(count: number, first: readonly (string | null)[] | undefined, last: readonly (string | null)[] | undefined): string {
     const none: Hash = [0, 0];
-    const first = rows.length ? rowHash(rows[0]!) : none;
-    const last = rows.length ? rowHash(rows[rows.length - 1]!) : none;
-    return `${rows.length}:${hex([this.hi, this.lo])}:${hex(first)}:${hex(last)}`;
+    return `${count}:${hex([this.hi, this.lo])}:${hex(count && first ? rowHash(first) : none)}:${hex(count && last ? rowHash(last) : none)}`;
+  }
+
+  /** Another digest holding this one's XOR, to change without changing this one. */
+  copy(): Digest {
+    const d = new Digest();
+    d.hi = this.hi;
+    d.lo = this.lo;
+    return d;
   }
 
   /** A digest kept from scratch: every row of a whole result. */

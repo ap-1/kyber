@@ -8,7 +8,7 @@ import { randomBytes } from "node:crypto";
 import diagnostics from "node:diagnostics_channel";
 import { type Cancel, execute, type Field, type Link, type PgClient, type PgHandle, type Result, type Typed } from "./client.ts";
 import { Digest } from "./digest.ts";
-import { diff, type Edit, splice, type Splice } from "./diff.ts";
+import { diff, type Edit, follow, type Script, script, splice, type Splice } from "./diff.ts";
 import { Feed, type FeedOptions, type LiveFeed } from "./feed.ts";
 import type { StandardQueryV1 } from "./standard.ts";
 import { encode } from "./values.ts";
@@ -83,6 +83,17 @@ function keyColumns(key: readonly string[] | undefined, fields: readonly Field[]
     positions.push(i);
   }
   return positions;
+}
+
+/** Moves a list kept beside a result's rows as the worker's edits (`script`) move the rows, in place: `adds` are what it holds for the rows added. */
+function placeAll<V>(list: V[], read: Script, adds: readonly V[]): void {
+  const splices: Splice<V>[] = [];
+  for (let i = read.gone.length - 1; i >= 0; i--) splices.push({ at: read.gone[i]!, insert: false });
+  for (const p of read.placed) {
+    if ("add" in p) splices.push({ at: p.at, insert: true, row: adds[p.add]! });
+    else splices.push({ at: p.from, insert: false }, { at: p.at, insert: true, row: list[p.old]! });
+  }
+  if (!splice(list, splices)) throw new LiveError("A live query's edits named a row its result does not have");
 }
 
 /** Whether a result's columns are a typed query's, by count and name in order: then each value is the column's it was typed for. */
@@ -517,18 +528,18 @@ class LiveHandle<T> implements LiveQuery<T> {
   }
 
   /**
-   * Called by the subscription with each delivery of changes, its rows' text, and for a list this
-   * handle's rows after it, which the subscription changes again with the next delivery.
+   * Called by the subscription with each delivery of changes, the size of its rows' text, and for a
+   * list this handle's rows after it, which the subscription changes again with the next delivery.
    */
-  deliver(batch: LiveBatch<T>, texts: readonly string[], rows: readonly unknown[] | undefined): void {
+  deliver(batch: LiveBatch<T>, size: Size, rows: readonly unknown[] | undefined): void {
     if (this.#closed) return;
     if (this.#held) {
       const now = rows && [...rows];
-      this.#held.push(() => this.deliver(batch, texts, now));
+      this.#held.push(() => this.deliver(batch, size, now));
       return;
     }
     this.#apply(batch, rows);
-    if (this.#consumers.size > 0) this.#enqueue(batch, texts);
+    if (this.#consumers.size > 0) this.#enqueue(batch, size);
     if (batch.events.length === 0) return;
     this.#manager.notify(() => this.#notify(batch));
   }
@@ -551,11 +562,9 @@ class LiveHandle<T> implements LiveQuery<T> {
   };
 
   /** Queues a delivery for each reader, and ends one that holds too much. */
-  #enqueue(batch: LiveBatch<T>, texts: readonly string[]): void {
-    let text = 0;
-    for (const t of texts) text += t.length;
-    const eachEvent = EVENT_BYTES + (texts.length > 0 ? (2 * text) / texts.length : 0);
-    const whole = EVENT_BYTES + text + ROW_BYTES * texts.length;
+  #enqueue(batch: LiveBatch<T>, { rows, text }: Size): void {
+    const eachEvent = EVENT_BYTES + (rows > 0 ? (2 * text) / rows : 0);
+    const whole = EVENT_BYTES + text + ROW_BYTES * rows;
     const limit = faults.readerMaxBytes ?? READER_MAX_BYTES;
     for (const c of this.#consumers) {
       if (c.mode === "batches") {
@@ -669,10 +678,42 @@ function call(handler: (x: unknown) => unknown, x: unknown, threw: (e: unknown) 
 interface State<T> {
   rows: (string | null)[][];
   fields: Field[];
-  /** The rows decoded once for the subscription: read for its handles' keys, and handed to a handle only where it is the only one. */
-  value: T;
+  /**
+   * The rows decoded once for the subscription: read for its handles' keys, and handed to a handle
+   * only where it is the only one. Undefined for a list brought up to date from the worker's edits,
+   * which decodes the rows they add alone.
+   */
+  value: T | undefined;
+  /** Each row's text under its columns' names and types: the row's content, and its identity where nothing else gives one. */
   sigs: string[];
+  /** The columns' names and types, the start of each row's text in `sigs`. */
+  shape: string;
+  /** The length of the rows' text in `sigs`, together. */
+  text: number;
   list: boolean;
+}
+
+/** How many rows a result has and the length of their text: what a reader's queue counts a delivery as holding. */
+interface Size {
+  rows: number;
+  text: number;
+}
+
+/** A result's edits as the worker sends them: `["r", index]`, `["a", index, row]`, `["m", from, index]`. */
+type Edits = readonly (readonly [string, number, unknown?])[];
+
+/** A text row as the worker writes it. */
+type Text = (string | null)[];
+
+/**
+ * The new rows a list's added and changed rows are decoded from, where a delivery decodes only
+ * those: their text, the place of each new index among them, and, decoded once for the
+ * subscription, the rows the one handle there is may take.
+ */
+interface Fresh {
+  rows: (string | null)[][];
+  at: Map<number, number>;
+  shared?: unknown[] | undefined;
 }
 
 /** The handles of a subscription whose `key` is one function, or none: one set of row identities, so one set of edits. */
@@ -1199,7 +1240,7 @@ export class LiveManager {
           conn,
           !!this.#routed,
           (sub, e) => this.#fail(sub, e),
-          (sub, run, txids, resynced) => this.#receive(sub, run, txids, resynced),
+          (sub, run, txids, resynced, read) => this.#receive(sub, run, txids, resynced, read),
           (install) => this.#publish(install),
           () => this.#wake(),
           this.#elsewhere && !this.#onMain ? () => this.#query("select kyber.log_standby_snapshot()") : undefined,
@@ -1225,10 +1266,10 @@ export class LiveManager {
     return this.#starting;
   }
 
-  #receive(sub: Subscription<any>, run: Run, txids: string[], resynced: boolean): void {
+  #receive(sub: Subscription<any>, run: Run, txids: string[], resynced: boolean, read: Script | undefined): void {
     if (sub.closed) return;
     try {
-      this.#deliver(sub, run, txids, resynced);
+      this.#deliver(sub, run, txids, resynced, read);
     } catch (e) {
       this.#fail(sub, e);
       return;
@@ -1375,19 +1416,27 @@ export class LiveManager {
     if (liveChannel.hasSubscribers) liveChannel.publish({ event: "start", query: sub.statement.text, rows: state.rows.length } satisfies LiveTrace);
   }
 
-  #deliver<T>(sub: Subscription<T>, run: Run, txids: string[], resynced: boolean): void {
+  /**
+   * A subscription's next result: `read` is the worker's edits, where the result came as edits to
+   * the last in the worker's order. A list whose statement decodes each row alone follows them;
+   * anything else is decoded whole and compared with the last result.
+   */
+  #deliver<T>(sub: Subscription<T>, run: Run, txids: string[], resynced: boolean, read?: Script): void {
     // A statement's own `decode` reads its rows by position, so another set of columns would be misread under the names it was typed for.
     const typed = sub.statement.typed;
     if (typed && !sameColumns(run.fields, typed.names)) throw new LiveError(staleColumns(run.fields, typed.names));
     sub.saw(txids);
+    const prev = sub.state;
+    if (read && prev?.list && sub.started && !resynced && sub.statement.rowwise && prev.fields === run.fields) return this.#follow(sub, prev, run, read, txids);
     const value = sub.statement.decode(run.rows, run.fields);
     // Each row's signature names the columns too: the same text under a column retyped or renamed is another value.
     const shape = JSON.stringify(run.fields.map((f) => [f.name, f.type]));
     const sigs = run.rows.map((r) => shape + JSON.stringify(r));
+    let text = 0;
+    for (const sig of sigs) text += sig.length;
     const list = isList(sub.statement, value);
     if (list && !Array.isArray(value)) throw new LiveError("A live query whose cardinality is many returned something other than a list from its decode");
-    const next: State<T> = { rows: run.rows, fields: run.fields, value, sigs, list };
-    const prev = sub.state;
+    const next: State<T> = { rows: run.rows, fields: run.fields, value, sigs, shape, text, list };
     sub.state = next;
     if (!sub.started) {
       sub.started = true;
@@ -1420,7 +1469,7 @@ export class LiveManager {
     const idAt = (key: ((row: never) => unknown) | undefined, i: number): string =>
       key ? identity(key((value as unknown[])[i] as never)) : columns ? JSON.stringify(columns.map((c) => run.rows[i]![c])) : sigs[i]!;
     // Groups whose identities were one list share its edits while their keys agree on the fresh rows: a key is a function of the row, so on every other row they agree as they did.
-    const classes = new Map<string[], { ids: string[]; edits: Edit[] | undefined; wanted?: (string | null)[][] | undefined }>();
+    const classes = new Map<string[], { ids: string[]; edits: Edit[] | undefined; fresh?: Fresh | undefined }>();
     for (const [k, group] of groups) {
       const key = k as ((row: never) => unknown) | undefined;
       let made = classes.get(group.ids);
@@ -1438,18 +1487,86 @@ export class LiveManager {
       }
       group.ids = made.ids;
       const edits = made.edits;
-      if (edits ? edits.length === 0 && !resynced : !changed && !resynced) continue;
-      // The new rows a handle's added and changed rows are decoded from, in its edits' order, where each decodes only those.
-      if (edits && sub.statement.rowwise && !resynced && !sole) made.wanted ??= edits.filter((e) => e.kind !== "removed").map((e) => run.rows[e.newIndex]!);
-      const wanted = made.wanted;
-      for (const h of [...group.handles]) {
-        // Closed or ended by a handler of another handle, during this delivery.
-        if (!group.handles.has(h)) continue;
-        try {
-          this.#hand(sub, h, next, edits, wanted, sole, changed, columns, txids, resynced);
-        } catch (e) {
-          this.drop(sub, h, e);
-        }
+      // The new rows a handle's added and changed rows are decoded from, where each decodes only those.
+      if (edits && sub.statement.rowwise && !resynced && !sole && !made.fresh) {
+        const kept = edits.filter((e) => e.kind !== "removed");
+        made.fresh = { rows: kept.map((e) => run.rows[e.newIndex]!), at: new Map(kept.map((e, i) => [e.newIndex, i])) };
+      }
+      this.#handAll(sub, group, next, edits, made.fresh, sole, changed, columns, txids, resynced);
+    }
+  }
+
+  /**
+   * A list's next result from the worker's edits to the last, for a statement that decodes each row
+   * alone: the rows the edits place are decoded and keyed, every other row's text and identity are
+   * the last result's, moved as the edits move them, and the handles' edits come from the worker's
+   * (`follow`). So a delivery costs the rows the edits name, never the result's.
+   */
+  #follow<T>(sub: Subscription<T>, prev: State<T>, run: Run, read: Script, txids: string[]): void {
+    const added = read.added as Text[];
+    const addSigs = added.map((r) => prev.shape + JSON.stringify(r));
+    // Every row placed, a moved one decoded again as a changed row is, in their new order.
+    const fresh: Fresh = { rows: read.placed.map((p) => run.rows[p.at]!), at: new Map(read.placed.map((p, i) => [p.at, i])) };
+    const decoded = sub.statement.decode(fresh.rows, run.fields);
+    if (!Array.isArray(decoded) || decoded.length !== fresh.rows.length) throw new LiveError("A live query's decode returned a list whose length is not the number of rows");
+    fresh.shared = decoded;
+    // Where each added row is among those placed.
+    const addAt: number[] = [];
+    read.placed.forEach((p, i) => "add" in p && addAt.push(i));
+    const groups = [...sub.groups];
+    const sole = groups.length === 1 && groups[0]![1].handles.size === 1;
+    const columns = keyColumns(sub.statement.key, run.fields);
+    // Groups whose identities were one list share its edits while their keys agree on the rows added: on every other row they agree as they did.
+    type Made = { old: string[]; adds: string[]; edits: Edit[]; ids: string[] };
+    const made = new Map<Group, Made>();
+    const classes: Made[] = [];
+    for (const [k, group] of groups) {
+      const key = k as ((row: never) => unknown) | undefined;
+      let adds: string[];
+      try {
+        adds = key ? addAt.map((i) => identity(key(decoded[i] as never))) : columns ? added.map((r) => JSON.stringify(columns.map((c) => r[c]))) : addSigs;
+      } catch (e) {
+        // The handles' own `key` threw: theirs alone end.
+        for (const h of [...group.handles]) this.drop(sub, h, e);
+        continue;
+      }
+      let m = classes.find((c) => c.old === group.ids && c.adds.every((id, i) => id === adds[i]));
+      if (!m) classes.push((m = { old: group.ids, adds, edits: follow(group.ids, prev.sigs, read.gone, read.placed, adds, addSigs, run.rows.length), ids: group.ids }));
+      made.set(group, m);
+    }
+    // Each list of identities moves as the result's rows do, in place for the first class that had it, a copy for any other.
+    const claimed = new Set<string[]>();
+    for (const m of classes) {
+      if (claimed.has(m.old)) m.ids = m.old.slice();
+      claimed.add(m.old);
+    }
+    let text = prev.text;
+    for (const o of read.gone) text -= prev.sigs[o]!.length;
+    for (const sig of addSigs) text += sig.length;
+    // A group with no key of any kind holds the result's own `sigs` as its identities: each list moves once.
+    for (const m of classes) placeAll(m.ids, read, m.adds);
+    if (!classes.some((m) => m.ids === prev.sigs)) placeAll(prev.sigs, read, addSigs);
+    const next: State<T> = { rows: run.rows, fields: run.fields, value: undefined, sigs: prev.sigs, shape: prev.shape, text, list: true };
+    sub.state = next;
+    sub.canon = undefined;
+    sub.frozen = undefined;
+    for (const [, group] of groups) {
+      const m = made.get(group);
+      if (!m) continue;
+      group.ids = m.ids;
+      this.#handAll(sub, group, next, m.edits, fresh, sole, false, columns, txids, false);
+    }
+  }
+
+  /** A group's handles' delivery, each that a handler of another has not closed or ended by now; none where nothing changed. */
+  #handAll<T>(sub: Subscription<T>, group: Group, next: State<T>, edits: Edit[] | undefined, fresh: Fresh | undefined, sole: boolean, changed: boolean, columns: number[] | undefined, txids: string[], resynced: boolean): void {
+    if (edits ? edits.length === 0 && !resynced : !changed && !resynced) return;
+    for (const h of [...group.handles]) {
+      if (!group.handles.has(h)) continue;
+      try {
+        this.#hand(sub, h, next, edits, fresh, sole, changed, columns, txids, resynced);
+      } catch (e) {
+        this.drop(sub, h, e);
       }
     }
   }
@@ -1463,7 +1580,7 @@ export class LiveManager {
     h: LiveHandle<T>,
     next: State<T>,
     edits: Edit[] | undefined,
-    wanted: (string | null)[][] | undefined,
+    fresh: Fresh | undefined,
     sole: boolean,
     changed: boolean,
     columns: number[] | undefined,
@@ -1473,18 +1590,17 @@ export class LiveManager {
     // The handle's own, as each subscription's were.
     const txids = [...named];
     if (!edits) {
-      const value = sole ? next.value : this.#decode(sub, next);
+      const value = sole ? (next.value as T) : this.#decode(sub, next);
       const events = changed ? [{ kind: "changed", value, previous: h.current, txids } as LiveEvent<T>] : [];
       // A list from here on: the handle's rows are its own array, which `data` is not.
       h.current = next.list ? [...(value as unknown[])] : value;
-      h.deliver({ events, value, txids, resynced }, next.sigs, undefined);
+      h.deliver({ events, value, txids, resynced }, { rows: next.sigs.length, text: next.text }, undefined);
       if (liveChannel.hasSubscribers) liveChannel.publish({ event: "delivery", query: sub.statement.text, rows: next.rows.length, events: events.length, txids, resynced } satisfies LiveTrace);
       return;
     }
-    const whole = sole ? (next.value as unknown[]) : wanted ? undefined : (this.#decode(sub, next) as unknown[]);
-    const some = wanted ? (sub.statement.decode(wanted, next.fields) as unknown[]) : undefined;
-    let taken = 0;
-    const take = (i: number): unknown => (whole ? whole[i] : some![taken++]);
+    const whole = fresh ? undefined : sole ? (next.value as unknown[]) : (this.#decode(sub, next) as unknown[]);
+    const some = fresh ? (sole && fresh.shared ? fresh.shared : (sub.statement.decode(fresh.rows, next.fields) as unknown[])) : undefined;
+    const take = (i: number): unknown => (whole ? whole[i] : some![fresh!.at.get(i)!]);
     // The row's identity, where the result has one: the key option's value, else the key columns' values.
     const key = h.key;
     const names = sub.statement.key;
@@ -1518,7 +1634,7 @@ export class LiveManager {
       rows.length = 0;
       for (const row of whole!) rows.push(row);
     }
-    h.deliver({ events, value: (h.needsValue ? [...rows] : undefined) as T, txids, resynced }, next.sigs, rows);
+    h.deliver({ events, value: (h.needsValue ? [...rows] : undefined) as T, txids, resynced }, { rows: next.sigs.length, text: next.text }, rows);
     if (liveChannel.hasSubscribers) liveChannel.publish({ event: "delivery", query: sub.statement.text, rows: next.rows.length, events: events.length, txids, resynced } satisfies LiveTrace);
   }
 
@@ -1635,7 +1751,8 @@ class Server {
   #partial: [string, string, Record<string, unknown>][] = [];
   readonly #link: Link;
   readonly #fail: (sub: Subscription<any>, e: unknown) => void;
-  readonly #deliver: (sub: Subscription<any>, run: Run, txids: string[], resynced: boolean) => void;
+  /** Hands a subscription its result, with the worker's edits as `script` reads them where it came as edits to the last. */
+  readonly #deliver: (sub: Subscription<any>, run: Run, txids: string[], resynced: boolean, read: Script | undefined) => void;
   readonly #wake: () => void;
   /** This client's channel: a random 63-bit number its results are written under. */
   readonly channel = (BigInt.asUintN(63, BigInt(`0x${randomBytes(8).toString("hex")}`)) || 1n).toString();
@@ -1688,7 +1805,7 @@ class Server {
     conn: PgClient,
     routed: boolean,
     fail: (sub: Subscription<any>, e: unknown) => void,
-    deliver: (sub: Subscription<any>, run: Run, txids: string[], resynced: boolean) => void,
+    deliver: (sub: Subscription<any>, run: Run, txids: string[], resynced: boolean, read: Script | undefined) => void,
     publish: (install: () => void) => void,
     wake: () => void,
     nudge?: () => Promise<unknown>,
@@ -2191,6 +2308,8 @@ class Server {
     }
     const txids = (body.txids as string[]) ?? [];
     let held = this.#rows.get(sub);
+    let read: Script | undefined;
+    let checked = false;
     if (Array.isArray(body.cols)) {
       // A whole result: what came before it no longer matters, whatever its number.
       const rows = body.rows as (string | null)[][];
@@ -2198,17 +2317,40 @@ class Server {
     } else if (Array.isArray(body.edits)) {
       // Edits apply to the result the body before them left: one missed, or seen twice, and they do not.
       if (!held || (n !== undefined && held.n !== undefined && n !== held.n + 1)) return this.#repair(sub);
-      const rows = [...held.rows];
-      const digest = held.digest;
-      const raw = body.edits as [string, number, unknown?][];
-      if (raw.every((edit) => edit[0] === "r" || edit[0] === "a")) {
-        // Removals and additions alone, as a result whose rows keep their places sends them, go at once.
-        const splices = raw.map((edit): Splice<(string | null)[]> => (edit[0] === "r" ? { at: edit[1], insert: false } : { at: edit[1], insert: true, row: edit[2] as (string | null)[] }));
-        const removed = splice(rows, splices);
-        if (!removed) return this.#repair(sub);
-        for (const row of removed) digest.toggle(row);
-        for (const s of splices) if (s.insert) digest.toggle(s.row);
-      } else
+      const raw = body.edits as Edits;
+      read = script(raw, held.rows.length);
+      if (read && read.placed.every((p) => "add" in p)) {
+        // Removals and additions alone, as both of the worker's paths send a result whose rows keep their places: the digest is checked before anything changes, and then the held rows change in place, nothing else holding them.
+        const { gone, placed } = read;
+        const added = read.added as Text[];
+        // A decode that returns the rows it is given made them the first result's frozen `initialData`, which stays as it was.
+        const rows = Object.isFrozen(held.rows) ? held.rows.slice() : held.rows;
+        const digest = held.digest.copy();
+        for (const o of gone) digest.toggle(rows[o]!);
+        for (const row of added) digest.toggle(row);
+        const count = rows.length - gone.length + added.length;
+        let lo = 0;
+        for (let g = 0; g < gone.length && gone[g] === lo; g++) lo++;
+        let hi = rows.length - 1;
+        for (let g = gone.length - 1; g >= 0 && gone[g] === hi; g--) hi--;
+        const first = placed[0] && placed[0].at === 0 ? added[0] : rows[lo];
+        const last = placed.length && placed[placed.length - 1]!.at === count - 1 ? added[added.length - 1] : rows[hi];
+        if (typeof body.digest === "string" && digest.ends(count, first, last) !== body.digest) return this.#repair(sub);
+        placeAll(rows, read, added);
+        held = { rows, fields: held.fields, n, digest };
+        checked = true;
+      } else if (read) {
+        // Moves too, which leave the hashes as they are and change which rows are first and last: made on a copy, and checked after.
+        const rows = held.rows.slice();
+        const digest = held.digest.copy();
+        for (const o of read.gone) digest.toggle(rows[o]!);
+        for (const row of read.added as Text[]) digest.toggle(row);
+        placeAll(rows, read, read.added as Text[]);
+        held = { rows, fields: held.fields, n, digest };
+      } else {
+        // Edits in another order than the worker's: made one at a time on a copy, and checked after.
+        const rows = [...held.rows];
+        const digest = held.digest.copy();
         for (const edit of raw) {
           if (edit[0] === "r") {
             const [removed] = rows.splice(edit[1], 1);
@@ -2224,10 +2366,11 @@ class Server {
             rows.splice(edit[2] as number, 0, ...rows.splice(edit[1], 1));
           }
         }
-      held = { rows, fields: held.fields, n, digest };
+        held = { rows, fields: held.fields, n, digest };
+      }
     } else return;
     // The result as rebuilt is the worker's: its row count, its rows' hashes, its first and last.
-    if (typeof body.digest === "string" && held.digest.of(held.rows) !== body.digest) {
+    if (!checked && typeof body.digest === "string" && held.digest.of(held.rows) !== body.digest) {
       // A whole result has no edits to have gone wrong, so making it again gets the same: past a few, this client and the worker do not read it alike, and it ends rather than runs for ever.
       if (Array.isArray(body.cols) && ++sub.wholeMismatches >= WHOLE_MISMATCHES) {
         return this.#fail(sub, new LiveError(`The digest of the live query's whole result, read ${WHOLE_MISMATCHES} times, is never the worker's: this client does not read its values as the worker wrote them.`));
@@ -2242,7 +2385,7 @@ class Server {
     }
     const resynced = sub.resync;
     sub.resync = false;
-    this.#deliver(sub, { rows: held.rows, fields: held.fields }, txids, resynced);
+    this.#deliver(sub, { rows: held.rows, fields: held.fields }, txids, resynced, read);
   }
 
   /** When each subscription was last warned about, so that a query slow at every rerun warns once a minute. */
