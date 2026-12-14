@@ -323,17 +323,31 @@ describe("loss windows", { skip }, () => {
     assert.equal((await stats()).commits - before, 1, "waited for its flush with a flusher running");
   });
 
-  test("a crash takes back a commit nothing flushed", async () => {
+  test("a crash takes back a commit that reached no WAL file", async () => {
     await admin.query("create table lw_gone (id int primary key)");
     await admin.query("select kyber.loss_window('lw_gone', '1 minute')");
-    await walWriterFlushed(1000);
-    await admin.query("insert into lw_gone values (1)");
-    const lost = await commit(admin, ["insert into lw_gone values (2)"]);
-    assert.equal(await flushedTo(lost), false);
-    await admin.end();
-    server.crash(quiet);
-    admin = new Postgres(server.url, { max: 2 });
-    // Only the second commit was seen unflushed: the WAL writer may have reached the first.
-    assert.deepEqual(await admin.query("select id from lw_gone where id = 2"), []);
+    // A commit unflushed when it returns can still be written to the WAL files before the crash, which keeps it: a round where the files hold it shows nothing, and another runs.
+    for (let round = 1; ; round++) {
+      const id = round * 2;
+      await walWriterFlushed(1000 + round);
+      await admin.query(`insert into lw_gone values (${id - 1})`);
+      const { lost, xid } = await admin.transaction(async (tx) => {
+        await tx.query(`insert into lw_gone values (${id})`);
+        return (await tx.query<{ lost: string; xid: string }>("select pg_current_wal_insert_lsn()::text as lost, (txid_current() % 4294967296)::text as xid"))[0]!;
+      });
+      assert.equal(await flushedTo(lost), false);
+      await admin.end();
+      let wal = "";
+      server.crash(quiet, () => (wal = server.waldump(lost)));
+      admin = new Postgres(server.url, { max: 2 });
+      const kept = await admin.query("select id from lw_gone where id = $1", [id]);
+      if (!new RegExp(`tx: +${xid}, .*desc: COMMIT`).test(wal)) {
+        // Only the second commit was seen unflushed: the WAL writer may have reached the first.
+        assert.deepEqual(kept, [], "a commit no WAL file held, kept");
+        break;
+      }
+      assert.deepEqual(kept, [{ id }], "a commit the WAL files held, lost");
+      assert.ok(round < 3, `in each of 3 rounds, the commit was written before the crash:\n${wal}`);
+    }
   });
 });

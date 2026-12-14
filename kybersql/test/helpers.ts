@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import net from "node:net";
 import { fileURLToPath } from "node:url";
@@ -46,8 +46,10 @@ export interface OwnServer {
   log: string;
   /** Restarts it with these settings, until the next restart. */
   restart(settings?: Record<string, string>): void;
-  /** Stops it as a crash would, with nothing flushed that was not already, and starts it again with these settings. */
-  crash(settings?: Record<string, string>): void;
+  /** Stops it as a process crash would, keeping only what it had written to its files, runs `down` while it is stopped, and starts it again with these settings. */
+  crash(settings?: Record<string, string>, down?: () => void): void;
+  /** The records pg_waldump reads in its WAL files from this position on, while it is stopped. */
+  waldump(start: string): string;
   /** Runs a script through its psql, stopping at the first error, and returns what it printed. */
   psql(script: string): string;
   stop(): void;
@@ -103,10 +105,13 @@ export async function ownServer(testUrl: string): Promise<OwnServer> {
     restart(settings = {}) {
       pgCtl("-o", options(settings), "-l", `${dir}.log`, "-w", "restart");
     },
-    crash(settings = {}) {
+    crash(settings = {}, down = () => {}) {
       pgCtl("-m", "immediate", "-w", "stop");
+      down();
       pgCtl("-o", options(settings), "-l", `${dir}.log`, "-w", "start");
     },
+    // pg_waldump exits nonzero where the valid WAL ends, which is where it is meant to stop.
+    waldump: (start) => spawnSync(`${bin}/pg_waldump`, ["-p", `${dir}/pg_wal`, "-s", start], { encoding: "utf8" }).stdout,
     psql: (script) => execFileSync(`${bin}/psql`, ["-X", "-q", "-At", "-v", "ON_ERROR_STOP=1", url], { input: script, stdio: ["pipe", "pipe", "pipe"] }).toString(),
     stop: () => void run("stop", String(port)),
   };
