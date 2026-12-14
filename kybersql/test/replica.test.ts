@@ -453,6 +453,7 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
     // The row just past the window, 81, holds a zero no row the statements show holds.
     await sql.query("update edges set score = case id when 21 then 10 when 41 then 9 when 61 then 8 when 81 then 5 else 0 end, d = case id when 81 then 0 else 1 end where owner = 1");
     await sql.query("analyze edges");
+    await replayed();
     const shown = "select id, 100 / d as q from edges where owner = 1 order by score desc limit 3";
     const filtered = "select id from edges where owner = 1 and 100 / d > 0 order by score desc limit 3";
     for (const [text, probed] of [[shown, true], [filtered, false]] as const) {
@@ -479,6 +480,7 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
     await sql.query("create table tallies (id int primary key, owner int not null, n int not null)");
     if (identity === "full") await sql.query("alter table tallies replica identity full");
     await sql.query("insert into tallies select g, g % 10, g from generate_series(1, 1000) g");
+    await replayed();
     const text = "select owner, count(*)::int4 as c, sum(n)::int4 as s, max(n) as hi from tallies where owner < $1 group by owner order by owner";
     // Read before the first run, after which the map can be made at once.
     const before = await server(standby);
@@ -511,6 +513,7 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
     await sql.query("insert into sl_items select x, x % 4, x % 10 from generate_series(1, 200) x");
     await sql.query("insert into sl_notes select x, x % 10, x from generate_series(1, 40) x");
     await sql.query("analyze sl_items, sl_notes");
+    await replayed();
     const text = "select id, g from sl_items i where owner = 1 and exists (select 1 from sl_notes n where n.g = i.g and n.v > 30) order by id";
     // Read whole, by a hash: the read set holds the rows the sublink's filter returned, and the map follows every change that reaches the query.
     const before = await server(standby);
