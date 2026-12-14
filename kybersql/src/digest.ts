@@ -68,6 +68,24 @@ export function rowHash(row: readonly (string | null)[]): Hash {
 
 const hex = (h: Hash) => h[0].toString(16).padStart(8, "0") + h[1].toString(16).padStart(8, "0");
 
+/**
+ * A held row's hash and its hex, by its text array, which nothing changes once it holds a row: a row is hashed once
+ * however many deliveries name it as the first or the last, and however many subscriptions it was delivered to in one body.
+ */
+const HELD = new WeakMap<readonly (string | null)[], { hash: Hash; hex: string }>();
+
+function held(row: readonly (string | null)[]): { hash: Hash; hex: string } {
+  let h = HELD.get(row);
+  if (h === undefined) {
+    const hash = rowHash(row);
+    h = { hash, hex: hex(hash) };
+    HELD.set(row, h);
+  }
+  return h;
+}
+
+const NONE = hex([0, 0]);
+
 /** The digest a held result is kept with: its rows' XOR, updated row by row. */
 export class Digest {
   hi = 0;
@@ -75,7 +93,7 @@ export class Digest {
 
   /** Adds a row to the XOR, or takes it out: XOR is its own inverse. */
   toggle(row: readonly (string | null)[]): void {
-    const [hi, lo] = rowHash(row);
+    const [hi, lo] = held(row).hash;
     this.hi = (this.hi ^ hi) >>> 0;
     this.lo = (this.lo ^ lo) >>> 0;
   }
@@ -87,8 +105,7 @@ export class Digest {
 
   /** The digest of `count` rows, whose XOR this holds, from the first and the last of them alone. */
   ends(count: number, first: readonly (string | null)[] | undefined, last: readonly (string | null)[] | undefined): string {
-    const none: Hash = [0, 0];
-    return `${count}:${hex([this.hi, this.lo])}:${hex(count && first ? rowHash(first) : none)}:${hex(count && last ? rowHash(last) : none)}`;
+    return `${count}:${hex([this.hi, this.lo])}:${count && first ? held(first).hex : NONE}:${count && last ? held(last).hex : NONE}`;
   }
 
   /** Another digest holding this one's XOR, to change without changing this one. */

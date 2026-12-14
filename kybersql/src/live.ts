@@ -85,6 +85,15 @@ function keyColumns(key: readonly string[] | undefined, fields: readonly Field[]
   return positions;
 }
 
+/** A row's text as JSON, by its text array, which nothing changes once it holds a row: one body delivered to many subscriptions is written out once. */
+const ROW_TEXT = new WeakMap<readonly (string | null)[], string>();
+
+function rowText(row: readonly (string | null)[]): string {
+  let text = ROW_TEXT.get(row);
+  if (text === undefined) ROW_TEXT.set(row, (text = JSON.stringify(row)));
+  return text;
+}
+
 /** Moves a list kept beside a result's rows as the worker's edits (`script`) move the rows, in place: `adds` are what it holds for the rows added. */
 function placeAll<V>(list: V[], read: Script, adds: readonly V[]): void {
   const splices: Splice<V>[] = [];
@@ -1504,7 +1513,7 @@ export class LiveManager {
    */
   #follow<T>(sub: Subscription<T>, prev: State<T>, run: Run, read: Script, txids: string[]): void {
     const added = read.added as Text[];
-    const addSigs = added.map((r) => prev.shape + JSON.stringify(r));
+    const addSigs = added.map((r) => prev.shape + rowText(r));
     // Every row placed, a moved one decoded again as a changed row is, in their new order.
     const fresh: Fresh = { rows: read.placed.map((p) => run.rows[p.at]!), at: new Map(read.placed.map((p, i) => [p.at, i])) };
     const decoded = sub.statement.decode(fresh.rows, run.fields);
@@ -1915,10 +1924,13 @@ class Server {
       // What an earlier read already brought (each read returns bodies in order, from the last it acknowledged) is left out.
       const fresh = rows.filter(([seq, id]) => id === "0" || id === "-1" || BigInt(seq) > BigInt(this.#after));
       const bodies: [string, string, Record<string, unknown>][] = [];
+      // Each body this page carried by its number, parsed once, for the aliases that name it.
+      const carried = new Map<string, Record<string, unknown>>();
       for (const [seq, id, text] of fresh) {
         const body = JSON.parse(text) as Record<string, unknown>;
         if (id !== "-2") {
           bodies.push([seq, id, body]);
+          if (id !== "0" && id !== "-1") carried.set(seq, body);
           continue;
         }
         // Subscriptions whose bodies were another's this publication carried, word for word but their numbers:
@@ -1933,19 +1945,23 @@ class Server {
         }
         if (bodies.length > at && body.continues !== true) delete bodies[bodies.length - 1]![2].continues;
       }
-      // Each gets a copy of its own of the body it names, on this page or one before it.
+      // Each gets the body it names, on this page or one before it, under its own number and with its own place in the
+      // publication. They share that body's values: nothing changes an edit's rows, and a whole result's rows are copied
+      // as #receive takes them, since the held rows are changed in place.
+      const named = new Map<string, Record<string, unknown> | undefined>();
       for (const [i, [seq, id, alias]] of bodies.entries()) {
         if (typeof alias.same !== "string") continue;
-        const here = fresh.find(([s, sid]) => s === alias.same && sid !== "-2");
-        const before = here ? undefined : this.#partial.find(([s]) => s === alias.same)?.[2];
-        const named = here ? (JSON.parse(here[2]) as Record<string, unknown>) : before && structuredClone(before);
-        const continues = alias.continues === true ? { continues: true } : {};
-        if (!named || typeof named.same === "string") {
-          bodies[i] = [seq, id, { lost: true, ...continues }];
-          continue;
+        let base = named.get(alias.same);
+        if (!named.has(alias.same)) {
+          const found = carried.get(alias.same) ?? this.#partial.find(([s]) => s === alias.same)?.[2];
+          if (found && typeof found.same !== "string") {
+            const { continues: _, ...rest } = found;
+            base = rest;
+          }
+          named.set(alias.same, base);
         }
-        delete named.continues;
-        bodies[i] = [seq, id, { ...named, n: alias.n, ...continues }];
+        const continues = alias.continues === true ? { continues: true } : {};
+        bodies[i] = [seq, id, base ? { ...base, n: alias.n, ...continues } : { lost: true, ...continues }];
       }
       // The worker can write a subscription's first body before this client reads the reply to the
       // kyber.subscribe that made it. A body for an id not known yet waits for the subscriptions
@@ -2346,8 +2362,9 @@ class Server {
     let read: Script | undefined;
     let checked = false;
     if (Array.isArray(body.cols)) {
-      // A whole result: what came before it no longer matters, whatever its number.
-      const rows = body.rows as (string | null)[][];
+      // A whole result: what came before it no longer matters, whatever its number. Its rows are this subscription's own
+      // array, which later edits change in place: another subscription can have been given the same body.
+      const rows = (body.rows as (string | null)[][]).slice();
       held = { rows, fields: (body.cols as [string, number][]).map(([name, type]) => ({ name, type, table: 0, column: 0 })), n, digest: Digest.of(rows) };
     } else if (Array.isArray(body.edits)) {
       // Edits apply to the result the body before them left: one missed, or seen twice, and they do not.

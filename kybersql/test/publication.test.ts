@@ -215,3 +215,39 @@ test("queries on one client whose results are the same text receive it once, and
     counter.close();
   }
 });
+
+test("queries whose first results are the same text, then a commit that changes one: the others hold what they held", { skip }, async () => {
+  const db = new Postgres(url!, { max: 2 });
+  const watcher = new Postgres(url!, { max: 2 });
+  try {
+    await db.query("drop table if exists pub_apart");
+    await db.query("create table pub_apart(id integer primary key, title text not null)");
+    await db.query("insert into pub_apart select g, 't' || g from generate_series(1, 3) g");
+    // Twenty results of the same three rows, started together so that one publication can carry them all as one.
+    const text = "select id, title from pub_apart where id <= 3 or id = $1 order by id";
+    const handles = await Promise.all(Array.from({ length: 20 }, (_, i) => watcher.watch<{ id: number; title: string }>(text, [100 + i])));
+    // A held result another query's edits had changed would fail its digest at its next edits, and be run again: no repair.
+    const check = async (what: string) => {
+      for (const [i, h] of handles.entries()) {
+        assert.deepEqual(h.data, await db.query(text, [100 + i]), `${what}: query ${100 + i}`);
+        assert.equal(h.repairCount, 0, `${what}: query ${100 + i} needed no repair`);
+      }
+    };
+    await check("first results");
+    // A row only the first query reads, then a change to it, then one every query reads.
+    for (const [write, what] of [
+      ["insert into pub_apart values (100, 'only the first')", "a row comes into one"],
+      ["update pub_apart set title = 'changed' where id = 100", "it changes in that one"],
+      ["update pub_apart set title = 'all' where id = 2", "a row of every one changes"],
+      ["delete from pub_apart where id = 100", "the one's row goes"],
+    ] as const) {
+      const x = (await db.query<{ x: string }>(`with w as (${write} returning 1) select pg_current_xact_id()::text as x`))[0]!.x;
+      await Promise.all(handles.map((h) => h.awaitTxId(x)));
+      await check(what);
+    }
+    await Promise.all(handles.map((h) => h.close()));
+  } finally {
+    await watcher.end();
+    await db.end();
+  }
+});
