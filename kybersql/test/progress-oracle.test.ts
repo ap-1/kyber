@@ -221,7 +221,7 @@ describe("awaitTxId's oracle", { skip }, () => {
 
   // A build with -DKYBER_FAULTS plants each weakening of the proof the oracle must catch.
   for (const [fault, what, share] of [[2, "a proof while a deferred query still owes a run", 100], [3, "a proof that excepts no query put off", 10]] as const) {
-    test(`the oracle catches ${what}`, { timeout: 600_000 }, async (t) => {
+    test(`the oracle catches ${what} (KYBER_FAULTS)`, { timeout: 600_000 }, async (t) => {
       const [{ setting }] = (await admin.query<{ setting: string | null }>("select current_setting('kyber.progress_faults', true) as setting")) as [{ setting: string | null }];
       if (setting === null) return t.skip("kyber was built without -DKYBER_FAULTS, which plants the fault this needs");
       await admin.query(`alter database ${name} set kyber.progress_faults = ${fault}`);

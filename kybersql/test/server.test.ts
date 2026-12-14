@@ -59,7 +59,7 @@ describe("on a server of its own", { skip }, () => {
   });
 
   // A build with -DKYBER_FAULTS plants a proof that counts a decoded commit before it has left the proc array: the await of a commit a synchronous standby holds is what must catch it.
-  test("a proof that counts a commit before it finishes is caught by the await of one held", async (t) => {
+  test("a proof that counts a commit before it finishes is caught by the await of one held (KYBER_FAULTS)", async (t) => {
     const local = { connection: { synchronous_commit: "local" } };
     const admin = new Postgres(server.url, { max: 2, ...local });
     const [{ setting }] = (await admin.query<{ setting: string | null }>("select current_setting('kyber.progress_faults', true) as setting")) as [{ setting: string | null }];

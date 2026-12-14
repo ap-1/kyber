@@ -3014,7 +3014,7 @@ describe("the delta path", { skip }, () => {
     await live5.close();
   });
 
-  test("an error inside a secondary probe while its nested capture frame is pushed unwinds cleanly and later turns keep probing", { timeout: 60_000 }, async (t) => {
+  test("an error inside a secondary probe while its nested capture frame is pushed unwinds cleanly and later turns keep probing (KYBER_FAULTS)", { timeout: 60_000 }, async (t) => {
     const [{ faults }] = (await sql.query<{ faults: string | null }>("select current_setting('kyber.sec_probe_faults', true) as faults")) as [{ faults: string | null }];
     if (faults === null) return t.skip("kyber was built without -DKYBER_FAULTS, which plants the secondary-probe error this needs");
     const restart = async () => {

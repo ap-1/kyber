@@ -863,7 +863,7 @@ describe("a worker that holds memory outside any context", { skip }, () => {
   });
 
   // No SQL leaks outside a memory context on purpose, so a build for tests (-DKYBER_FAULTS) does. The kernel reports it only on Linux.
-  test("memory outside any context counts too, where the kernel reports it", { timeout: 300_000 }, async (t) => {
+  test("memory outside any context counts too, where the kernel reports it (KYBER_FAULTS)", { timeout: 300_000 }, async (t) => {
     // A session knows kyber's settings once the library is loaded, which without the preload is only when it asks.
     await admin.query("load 'kyber'");
     const [{ faults }] = (await admin.query<{ faults: string | null }>("select current_setting('kyber.memory_faults', true) as faults")) as [{ faults: string | null }];
