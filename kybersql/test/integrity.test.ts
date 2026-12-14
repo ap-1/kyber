@@ -63,7 +63,8 @@ describe("the change stream", { skip }, () => {
 
   test("the worker's edits match rows by content, a repeated row by its occurrence, each index as the edits before it left the list", async () => {
     await sql.query("drop table if exists integ_dup");
-    await sql.query("create table integ_dup (id int primary key, pos int not null, v text not null)");
+    // No key, so no change says which row it was and the statement stays off the delta path: each commit runs it, and the edits are the worker's diff of two results.
+    await sql.query("create table integ_dup (id int not null, pos int not null, v text not null)");
     await sql.query("insert into integ_dup values (1, 1, 'a'), (2, 2, 'b'), (3, 3, 'a'), (4, 4, 'c'), (5, 5, 'e')");
     const channel = String(1_000_000 + Math.floor(Math.random() * 1_000_000));
     const [{ id, epoch }] = (await sql.query<{ id: string; epoch: string }>("select id::text, epoch::text from kyber.subscribe($1, 'select v from integ_dup order by pos, id')", [channel])) as [{ id: string; epoch: string }];

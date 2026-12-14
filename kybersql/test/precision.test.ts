@@ -171,9 +171,17 @@ describe("kyber's precision", { skip }, () => {
     const live = await sql.watch(`select count(*)::int4 as n from px_nokey where k = 3`);
     const reader = new Reader(live);
     await reader.next();
-    const runs = await settled(live);
+    await live.sync();
+    // The count is one group: an update reaches it as a run, or as that group read again on the delta path.
+    const reached = async () => {
+      const [{ s }] = (await sql.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }];
+      const { reruns, deltas } = JSON.parse(s) as { reruns: number; deltas: number };
+      return reruns + deltas;
+    };
+    const before = await reached();
     await sql.query(`update px_nokey set v = 'w' where k = 4`);
-    assert.equal(await settled(live), runs + 1, "an update to any row reruns it: nothing says which row it was");
+    await live.sync();
+    assert.equal(await reached(), before + 1, "an update to any row reaches it: nothing says which row it was");
     await live.close();
   });
 
