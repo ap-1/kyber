@@ -5689,6 +5689,21 @@ check_should_yield(void)
 	return flush_ptr() > decoded_lsn();
 }
 
+#ifdef KYBER_FAULTS
+/*
+ * kyber.check_pause, a build for tests' pause before a check reads its rows, for its whole time. pg_usleep returns early at any signal: on x64 the pause of a check run right after another gave way often lasted a millisecond, so that check ended before a test could read that the change it gave way to was delivered first. A worker told to end stops pausing.
+ */
+static void
+check_pause(void)
+{
+	TimestampTz until = TimestampTzPlusMilliseconds(GetCurrentTimestamp(), kyber_check_pause);
+	long		left;
+
+	while (!ProcDiePending && (left = TimestampDifferenceMilliseconds(GetCurrentTimestamp(), until)) > 0)
+		pg_usleep(left * 1000L);
+}
+#endif
+
 /*
  * The timeout's look, in its signal handler: an atomic read, and a cancel as a client's would raise it, with the latch set. The run is cancelled at the next place it looks for interrupts, which a scan does page by page, and its subtransaction ends as a canceled run's does. Only while a check may give way: a cancel held off outside a run is dropped (hold_cancel).
  */
@@ -10333,8 +10348,7 @@ delta_check(LiveQuery *q, MemoryContext batch)
 	AcceptInvalidationMessages();
 	before = invalidations;
 #ifdef KYBER_FAULTS
-	if (kyber_check_pause > 0)
-		pg_usleep(kyber_check_pause * 1000L);
+	check_pause();
 #endif
 	initStringInfo(&readset);
 	in_delta_check = true;
@@ -14847,8 +14861,7 @@ again:
 				AcceptInvalidationMessages();
 				before = invalidations;
 #ifdef KYBER_FAULTS
-				if (kyber_check_pause > 0)
-					pg_usleep(kyber_check_pause * 1000L);
+				check_pause();
 #endif
 				done = run_family(members, n, run, started, &end, &error, &stopped_started);
 				snap = batch_snapshot;
