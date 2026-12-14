@@ -31,6 +31,7 @@ import { ConnectionError, translate } from "./errors.ts";
 import { close, type Identity, identityOf, putBack, settled } from "./identity.ts";
 import { Lanes } from "./lanes.ts";
 import { endpoint, HTTPS_ROUTE, type Options as HttpsOptions } from "./https.ts";
+import { type AdaptedList, type AdaptedQuery, adaptedProps, adaptedQuery, type AdaptedResult } from "./adapted.ts";
 import { closeOnOverflow, type LiveEvent, LiveManager, type LiveQuery, type LiveQueryOptions, sameColumns, staleColumns, type Statement, type WatchOptions } from "./live.ts";
 import { sessionSettings } from "./options.ts";
 import { checkReplica, learnReplica, readOnly, replicaFault, replicaGone, Replicas, reserveReplica } from "./replicas.ts";
@@ -101,7 +102,7 @@ interface Parsed {
     undefined?: unknown;
     column: { from?: (name: string) => string };
     value: { from?: (value: unknown, column: unknown) => unknown };
-    row: { from?: (row: Record<string, unknown>) => unknown };
+    row: { from?: (row: Record<string, unknown> | unknown[]) => unknown };
   };
 }
 
@@ -186,6 +187,8 @@ interface Live<TTypes extends Record<string, unknown>> extends StandardCall {
   ): Promise<LiveQuery<T>>;
   /** A query, live: `sql.watch(sql\`…\`, options)` is `` sql`…`.watch(options) ``. */
   watch<T extends readonly pg.MaybeRow[]>(query: PendingQuery<T>, options?: WatchOptions<T>): Promise<LiveQuery<T>>;
+  /** A query an adapter made of another library's, such as an ORM's, live: its rows as that library maps them. */
+  watch<Q extends AdaptedQuery>(query: Q, options?: WatchOptions<AdaptedResult<Q>, AdaptedList<Q>>): Promise<LiveQuery<AdaptedResult<Q>, AdaptedList<Q>>>;
   /** A Standard Query, live: one whose output is a list only where its query orders it totally. */
   watch<Q extends PostgresQuery>(
     query: Watchable<Q>,
@@ -709,7 +712,7 @@ function reserved(p: Parts, r: PgSql, watch: WatchFn, identity?: Identity, ended
   return sql;
 }
 
-/** Dispatches `sql.watch(...)` across tagged templates, plain SQL strings, PendingQuery, and Standard Queries. */
+/** Dispatches `sql.watch(...)` across tagged templates, plain SQL strings, PendingQuery, adapted queries and Standard Queries. */
 function dispatchWatch(p: Parts, inner: PgSql, watch: WatchFn, identity: Identity | undefined, q: unknown, rest: unknown[]): Promise<LiveQuery<unknown>> {
   if (Array.isArray((q as { raw?: unknown })?.raw)) {
     return watch.call(located(inner(q, ...rest)), undefined);
@@ -723,6 +726,12 @@ function dispatchWatch(p: Parts, inner: PgSql, watch: WatchFn, identity: Identit
   }
   if (isQuery(q)) return q.watch!.call(q, rest[0] as object | undefined);
   try {
+    if (adaptedQuery(q) && !standardQuery(q)) {
+      const adapted = adaptedProps(q);
+      const options = (rest[0] ?? {}) as object;
+      const as = identity ? { ...options, as: { ...identity } } : options;
+      return liveStatement(p, inner.unsafe(adapted.text, [...adapted.params] as never[]), adapted).then((statement) => p.manager.subscribe<unknown>(statement, as as WatchOptions<unknown>));
+    }
     const options = identity ? { ...((rest[1] ?? {}) as object), as: { ...identity } } : ((rest[1] ?? {}) as WatchOptions<unknown>);
     return p.manager.subscribe(standardStatement(q, rest[0]), options);
   } catch (e) {
@@ -803,9 +812,10 @@ function watcher(p: Parts, identity: Identity | undefined): WatchFn {
 /**
  * A postgres.js query as a live statement: its text, and its values as the text postgres.js would
  * send for each parameter's type, which it learns by describing the statement first (one round trip
- * when the live query starts); its rows read as the instance reads an awaited query's.
+ * when the live query starts); its rows read as the instance reads an awaited query's, then mapped as
+ * an adapted query says.
  */
-async function liveStatement(p: Parts, q: Query): Promise<Statement<unknown[]>> {
+async function liveStatement(p: Parts, q: Query, adapted?: AdaptedQuery.Props): Promise<Statement<unknown>> {
   if (q.executed) throw new TypeError("This query has run: a live query starts from one that has not, as sql`…`.watch()");
   if (q.parts || q.cursorFn || q.cursorRows || q.forEachFn || q.streaming || q.onlyDescribe)
     throw new TypeError("A live query is a query's rows: a batch, a cursor, forEach, a stream and describe cannot be watched");
@@ -827,16 +837,30 @@ async function liveStatement(p: Parts, q: Query): Promise<Statement<unknown[]>> 
     oids = await description.describe().then((d) => d.types, () => built.oids);
     if (oids.some((oid) => oid >= FIRST_NORMAL_OID)) await p.types?.learn(p.own.sql, oids);
   }
+  const bind = new Set(adapted?.raw?.bind);
   const params = built.values.map((v, i) => {
     if (v === null || v === undefined) return null;
-    const serialize = options.serializers[oids[i]!];
+    const serialize = bind.has(oids[i]!) ? undefined : options.serializers[oids[i]!];
     return asParameter(serialize ? serialize(v) : v);
   });
   // A live query's parameters are sent untyped, so each that postgres.js sends as a type (a Date, a Buffer, sql.json()) is cast to it in the text.
   const text = built.oids.some((o) => o) ? castParameters(built.text, await typeNames(p, built.oids)) : built.text;
   const own = q.ownParsers;
-  // Live queries of this instance with the same text and values share a subscription where they read rows alike: by its parsers and transforms, or a query's own parsers.
-  const statement: Statement<unknown[]> = { text, params, decode: (rows, fields) => readRows(rows, fields, options, own), source: (own as object | undefined) ?? options, rowwise: true };
+  // Live queries of this instance with the same text and values share a subscription where they read rows alike: by its parsers and transforms, a query's own parsers, or an adapter's `share`.
+  let statement: Statement<unknown>;
+  if (adapted) {
+    const { result } = adapted;
+    const read = { positional: adapted.rows === "array", map: adapted.row, raw: new Set(adapted.raw?.read) };
+    statement = {
+      text,
+      params,
+      decode: (rows, fields) => (result ? result(readRows(rows, fields, options, undefined, read)) : readRows(rows, fields, options, undefined, read)),
+      // Without a share, a subscription of its own.
+      source: adapted.share ?? {},
+      rowwise: !result,
+      cardinality: result ? "maybeOne" : "many",
+    };
+  } else statement = { text, params, decode: (rows, fields) => readRows(rows, fields, options, own), source: (own as object | undefined) ?? options, rowwise: true };
   statement.learn = (fields, h) => (fields.some((f) => f.type >= FIRST_NORMAL_OID) ? p.types?.learn(h, fields.map((f) => f.type)) : undefined);
   return statement;
 }
@@ -895,7 +919,7 @@ type OwnParsers = ((column: object) => ((x: string) => unknown) | null | undefin
 type Column = { name: string; parser: ((x: string) => unknown) | null; table: number; number: number; type: number };
 
 /** What readRows made of a result's columns, by its fields: a live query's every delivery has the same. `unparsed` are the types it found no parser for. */
-const COLUMNS = new WeakMap<readonly Field[], { options: Parsed; own: unknown; unparsed: number[]; columns: Column[] }>();
+const COLUMNS = new WeakMap<readonly Field[], { options: Parsed; own: unknown; raw: ReadonlySet<number> | undefined; unparsed: number[]; columns: Column[] }>();
 
 /** Whether a type the columns were read without has a parser now: postgres.js's registry only adds them, as it learns a type. */
 function learnedSince(unparsed: readonly number[], options: Parsed): boolean {
@@ -903,21 +927,21 @@ function learnedSince(unparsed: readonly number[], options: Parsed): boolean {
   return false;
 }
 
-/** Each column's name and parser, as readRows reads it: made again where the instance has learned a parser for a type it had none for. */
-function columnsOf(fields: Field[], options: Parsed, own: unknown): Column[] {
+/** Each column's name and parser, as readRows reads it: made again where the instance has learned a parser for a type it had none for. An adapter that reads a type's text itself (`raw`) gets the text. */
+function columnsOf(fields: Field[], options: Parsed, own: unknown, raw?: ReadonlySet<number>): Column[] {
   const kept = COLUMNS.get(fields);
-  if (kept && kept.options === options && kept.own === own && !learnedSince(kept.unparsed, options)) return kept.columns;
+  if (kept && kept.options === options && kept.own === own && kept.raw === raw && !learnedSince(kept.unparsed, options)) return kept.columns;
   const toName = options.transform.column.from;
   const bytea = ownsBytea(options) ? options.parsers[17] : eitherFormat(options.parsers[17]);
   const columns: Column[] = fields.map((f) => {
-    const parser = f.type === 17 ? bytea : options.parsers[f.type];
+    const parser = raw?.has(f.type) ? undefined : f.type === 17 ? bytea : options.parsers[f.type];
     return { name: toName ? toName(f.name) : f.name, parser: parser && !parser.identity ? parser : null, table: f.table, number: f.column, type: f.type };
   });
   if (own) {
     const parsers = own as OwnParsers;
     for (const c of columns) c.parser = (typeof parsers === "function" ? parsers(c) || null : c.type in parsers ? parsers[c.type] || null : c.parser) as typeof c.parser;
   }
-  COLUMNS.set(fields, { options, own, unparsed: fields.filter((f) => options.parsers[f.type] === undefined).map((f) => f.type), columns });
+  COLUMNS.set(fields, { options, own, raw, unparsed: fields.filter((f) => !raw?.has(f.type) && options.parsers[f.type] === undefined).map((f) => f.type), columns });
   return columns;
 }
 
@@ -927,24 +951,27 @@ function columnsOf(fields: Field[], options: Parsed, own: unknown): Column[] {
  * then `transform.value.from`, under the name `transform.column.from` gives, then `transform.row.from`
  * (connection.js's DataRow and Parsed).
  */
-function readRows(rows: (string | null)[][], fields: Field[], options: Parsed, own?: unknown): unknown[] {
+function readRows(rows: (string | null)[][], fields: Field[], options: Parsed, own?: unknown, read?: { positional: boolean; map?: ((row: any) => unknown) | undefined; raw: ReadonlySet<number> }): unknown[] {
   const { transform } = options;
-  const columns = columnsOf(fields, options, own);
+  const columns = columnsOf(fields, options, own, read?.raw);
   const value = transform.value.from;
   const row = transform.row.from;
   const out = new Array<unknown>(rows.length);
   for (let r = 0; r < rows.length; r++) {
     const raw = rows[r]!;
-    const o: Record<string, unknown> = {};
+    // An adapter that reads rows by position, as postgres.js's .values() gives them: two columns may share a name.
+    const o: Record<string, unknown> | unknown[] = read?.positional ? new Array<unknown>(columns.length) : {};
     for (let j = 0; j < columns.length; j++) {
       const c = columns[j]!;
       const text = raw[j];
       let v: unknown = text === null || text === undefined ? null : c.parser ? c.parser(text) : text;
       if (value) v = value(v, c);
-      if (c.name === "__proto__") Object.defineProperty(o, c.name, { value: v, writable: true, enumerable: true, configurable: true });
+      if (Array.isArray(o)) o[j] = v;
+      else if (c.name === "__proto__") Object.defineProperty(o, c.name, { value: v, writable: true, enumerable: true, configurable: true });
       else o[c.name] = v;
     }
-    out[r] = row ? row(o) : o;
+    const parsed = row ? row(o) : o;
+    out[r] = read?.map ? read.map(parsed) : parsed;
   }
   return out;
 }
