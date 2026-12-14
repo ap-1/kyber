@@ -1,0 +1,11 @@
+[
+{"options":"","settings":{}},
+{"options":"-c search_path=app","settings":{"search_path":"app"}},
+{"options":"--search-path=app","settings":{"search_path":"app"}},
+{"options":"-csearch_path=app,public","settings":{"search_path":"app,public"}},
+{"options":"-c statement_timeout=5s -c work_mem=64MB","settings":{"statement_timeout":"5s","work_mem":"64MB"}},
+{"options":"-c search_path=my\\ schema","settings":{"search_path":"my schema"}},
+{"options":"endpoint=ep-cool-name -c TimeZone=Europe/Berlin","settings":{"TimeZone":"Europe/Berlin"}},
+{"options":"-c kyber.rerun_timeout=1s -c role=admin -c application_name=x","settings":{}},
+{"options":"-x","error":true}
+]
