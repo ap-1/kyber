@@ -444,6 +444,34 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
     }
   });
 
+  // A standby has no subtransaction to read past a window in, so it reads past only a statement whose filters cannot fail on a row's values.
+  test("a standby reads past a LIMIT whose ORDER BY can tie only where nothing it computes can fail on a row's values", async () => {
+    const sql = client(primaryUrl, { max: 4, watchUrl: standbyUrl });
+    await sql.query("create table edges (id int primary key, owner int not null, score int not null, d int not null, title text)");
+    await sql.query("create index on edges (owner, score)");
+    await sql.query("insert into edges select g, g % 20, 0, 1, 't' from generate_series(1, 2000) g");
+    // The row just past the window, 81, holds a zero no row the statements show holds.
+    await sql.query("update edges set score = case id when 21 then 10 when 41 then 9 when 61 then 8 when 81 then 5 else 0 end, d = case id when 81 then 0 else 1 end where owner = 1");
+    await sql.query("analyze edges");
+    const shown = "select id, 100 / d as q from edges where owner = 1 order by score desc limit 3";
+    const filtered = "select id from edges where owner = 1 and 100 / d > 0 order by score desc limit 3";
+    for (const [text, probed] of [[shown, true], [filtered, false]] as const) {
+      const live = await sql.watch<{ id: number }>(text, [], { key: (r) => r.id });
+      await live.sync();
+      const before = await server(standby);
+      for (let i = 0; i < 4; i++) {
+        await sql.query("update edges set title = $1 where id = 41", [String(i)]);
+        await live.sync();
+        assert.deepEqual(live.data, await sql.query(text));
+      }
+      const after = await server(standby);
+      assert.equal(after.probes > before.probes, probed, `${text}: probed`);
+      await live.close();
+    }
+    await sql.query("drop table edges");
+    await sql.end();
+  });
+
   // Under the default replica identity an update's or a delete's old row names only its key, so the worker finds its group in a map of rows to groups it makes after a run, at that run's snapshot: right after the first, for a table this small.
   for (const identity of ["full", "default"])
   test(`a standby keeps an aggregate's groups under replica identity ${identity}: each change moves its group's row, and every result is a run's`, async () => {

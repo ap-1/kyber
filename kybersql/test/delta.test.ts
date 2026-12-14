@@ -1802,6 +1802,75 @@ describe("the delta path", { skip }, () => {
     await live.close();
   });
 
+  test("a LIMIT whose ORDER BY can tie: while the last row ties with one the window left out, its changes run, and a run that finds the edge clear puts it back on the path", async () => {
+    const t = await table(", score int not null default 0");
+    const mismatches = (await server()).delta_mismatches;
+    await sql.query(`update ${t} set score = case id when 34 then 10 when 74 then 9 when 114 then 8 when 154 then 8 else 0 end where owner = 34`);
+    const text = `select id, score from ${t} where owner = 34 order by score desc limit 3`;
+    const live = await sql.watch<{ id: number; score: number }>(text, [], { key: (r) => r.id });
+    // Which of the two rows at 8 a run shows is the run's to say: only the scores are a fresh run's.
+    const scores = async (what: string) => {
+      const fresh = await sql.query<{ score: number }>(text);
+      assert.deepEqual(live.data.map((r) => r.score), fresh.map((r) => r.score), what);
+      assert.equal(live.repairCount, 0, `${what}: no repair`);
+    };
+    await live.sync();
+    await scores("first");
+    await costs(live, () => sql.query(`update ${t} set title = 'changed' where id = 34`), rerun, "a row in the window changes while its last ties with a row left out");
+    await scores("and runs");
+    await costs(live, () => sql.query(`update ${t} set score = 7 where id = 154`), rerun, "a tied row falls below");
+    assert.deepEqual(live.data.map((r) => r.id), [34, 74, 114]);
+    await same(live, text, [], () => sql.query(`update ${t} set title = 'again' where id = 34`), delta, "with the edge clear, the path takes a change");
+    await same(live, text, [], () => sql.query(`update ${t} set score = 8 where id = 154`), rerun, "a row comes to tie with the last");
+    await costs(live, () => sql.query(`update ${t} set title = 'third' where id = 74`), rerun, "and its changes run again");
+    await scores("tied again");
+    await live.close();
+    // A grouped statement's window, by its aggregates alone: every group of these four has 50 rows.
+    const grouped = `select owner, count(*) as c from ${t} where owner between 35 and 38 group by owner order by c desc limit 2`;
+    const groups = await sql.watch<{ owner: number; c: string }>(grouped, [], { key: (r) => r.owner });
+    const counts = async (what: string) => {
+      const fresh = await sql.query<{ c: string }>(grouped);
+      assert.deepEqual(groups.data.map((r) => r.c), fresh.map((r) => r.c), what);
+    };
+    await groups.sync();
+    await costs(groups, () => sql.query(`insert into ${t} (id, owner) values (900000, 35)`), rerun, "a group's row while the window's last ties");
+    await counts("a group ahead, the last still tied");
+    await costs(groups, () => sql.query(`insert into ${t} (id, owner) values (900001, 36), (900002, 36)`), rerun, "and while it still ties");
+    assert.deepEqual(groups.data.map((r) => [r.owner, Number(r.c)]), [[36, 52], [35, 51]]);
+    await same(groups, grouped, [], () => sql.query(`insert into ${t} (id, owner) values (900003, 36)`), delta, "with the edge clear, a group in the window changes on the path");
+    await groups.close();
+    // Every grouping column in the ORDER BY: no two groups tie, so no run reads past the window to find out.
+    const total = `select owner, count(*) as c from ${t} where owner between 35 and 38 group by owner order by c desc, owner limit 2`;
+    const told = await sql.watch<{ owner: number; c: string }>(total, [], { key: (r) => r.owner });
+    await same(told, total, [], () => sql.query(`insert into ${t} (id, owner) values (900004, 37)`), delta, "a group left out changes on the path");
+    await same(told, total, [], () => sql.query(`insert into ${t} (id, owner) values (900005, 35), (900006, 35)`), delta, "and one comes into the window");
+    await told.close();
+    // No check found a state the path built wrong, nor told two runs' ties apart.
+    assert.equal((await server()).delta_mismatches, mismatches);
+  });
+
+  test("the read past a LIMIT's window computes only what its order needs, and one that fails there leaves the statement to runs", async () => {
+    const t = await table(", score int not null default 0, d int not null default 1");
+    await sql.query(`create index on ${t} (owner, score)`);
+    // The row just past the window, 154, holds a zero no row the statement shows holds.
+    await sql.query(`update ${t} set score = case id when 34 then 10 when 74 then 9 when 114 then 8 when 154 then 5 else 0 end, d = case id when 154 then 0 else 1 end where owner = 34`);
+    await sql.query(`analyze ${t}`);
+    const shown = `select id, 100 / d as q from ${t} where owner = 34 order by score desc limit 3`;
+    const filtered = `select id from ${t} where owner = 34 and 100 / d > 0 order by score desc limit 3`;
+    // Postgres reads three rows by the index, so it divides by no zero.
+    assert.deepEqual((await sql.query<{ id: number }>(shown)).map((r) => r.id), [34, 74, 114]);
+    assert.deepEqual((await sql.query<{ id: number }>(filtered)).map((r) => r.id), [34, 74, 114]);
+    const divides = await sql.watch<{ id: number; q: number }>(shown, [], { key: (r) => r.id });
+    await divides.sync();
+    await same(divides, shown, [], () => sql.query(`update ${t} set title = 'changed' where id = 74`), delta, "a column the statement shows is not computed past the window, which is clear");
+    await divides.close();
+    // A filter is: the read past fails, and gives way, and the statement runs.
+    const filters = await sql.watch<{ id: number }>(filtered, [], { key: (r) => r.id });
+    await filters.sync();
+    await same(filters, filtered, [], () => sql.query(`update ${t} set title = 'again' where id = 74`), rerun, "a filter that fails past the window");
+    await filters.close();
+  });
+
   test("a window not full holds every row, and takes them as they come", async () => {
     const t = await table(", rank int");
     await sql.query(`insert into ${t} (id, owner, rank) values (810000, 1001, 5), (810001, 1001, 7)`);

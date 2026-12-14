@@ -176,6 +176,7 @@ struct DeltaPlan
 	bool	   *nullsfirst;
 	SortSupport order;			/* its comparators, made once, for a run's rows */
 	Expr	   *limit;			/* its LIMIT, planned: a constant or one of its parameters; NULL for none */
+	bool		window_total;	/* a LIMIT's window is the same rows however a run breaks its ties: its ORDER BY leaves no two rows tied (window_total) */
 	/* Secondary joined tables probed on change */
 	int			nsec;
 	DeltaSecondary sec[KYBER_DELTA_MAX_SEC];
@@ -201,6 +202,11 @@ struct DeltaPlan
 	int			fstmt_params[2];
 	bool		family_off;		/* its family probe cannot be made, or failed: its queries are probed one at a time */
 	int			family_probation;	/* how many more outcomes a family probe builds are run as well, and held against what it worked out (kyber.delta_probation) */
+	/* The row just past a LIMIT's window (kyber_delta_edge_stmt), planned beside the kept plan */
+	MemoryContext edge_cxt;
+	PlannedStmt *edge_stmt;
+	int			edge_generation;
+	bool		edge_safe;		/* reading it raises nothing a run did not (edge_unsafe_walker) */
 	/* Full seeding statement with extra_targets appended (only when extra_targets != NIL) */
 	MemoryContext seed_cxt;
 	PlannedStmt *seed_stmt;
@@ -2096,6 +2102,44 @@ group_order_proved(Query *q)
 }
 
 /*
+ * Whether a LIMIT's window is the same rows however a run breaks ties among the rows its ORDER BY
+ * cannot tell apart, since it leaves none: a statement of one row (an aggregate with no GROUP BY), a
+ * grouped one whose ORDER BY holds every grouping column with its own equality, for no two groups are
+ * equal there, or one that reads one table whose ORDER BY holds a unique index of it (order_total).
+ * Elsewhere a run's last row can tie with one it left out, and which of them a run shows is the run's
+ * to say (kyber_delta_edge_stmt).
+ */
+static bool
+window_total(Query *q)
+{
+	ListCell   *lc;
+
+	if (q->setOperations != NULL || q->hasWindowFuncs || q->distinctClause != NIL || q->groupingSets != NIL)
+		return false;
+	if (q->hasAggs && q->groupClause == NIL)
+		return true;
+	if (q->groupClause == NIL)
+		return order_total(q, q->sortClause, q->targetList);
+	foreach(lc, q->groupClause)
+	{
+		SortGroupClause *g = lfirst_node(SortGroupClause, lc);
+		ListCell   *sc;
+		bool		sorted = false;
+
+		foreach(sc, q->sortClause)
+		{
+			SortGroupClause *o = lfirst_node(SortGroupClause, sc);
+
+			if (o->tleSortGroupRef == g->tleSortGroupRef && o->eqop == g->eqop)
+				sorted = true;
+		}
+		if (!sorted)
+			return false;
+	}
+	return true;
+}
+
+/*
  * An aggregate statement's driving table and key: the table every grouping column is a column of, read once, and those columns, in the order of their numbers. A group's row comes from the statement restricted to that group, as a row's does from the statement restricted to that row, and a change names the group its old row was in and the one its new row is in. The old row's is known where the replica identity logs those columns (old_keyed), or the change carries the row whole; a change that says neither is a run's (probe_keys_for).
  */
 static bool
@@ -2961,6 +3005,7 @@ classify(DeltaPlan *p, Query *q)
 		p->limit = (Expr *) expression_planner((Expr *) copyObject(q->limitCount));
 		if (!IsA(p->limit, Const) && !(IsA(p->limit, Param) && ((Param *) p->limit)->paramkind == PARAM_EXTERN))
 			return false;
+		p->window_total = window_total(q);
 	}
 	if (q->setOperations != NULL)
 		found = classify_union(p, q);
@@ -3505,7 +3550,9 @@ driving_unchanged(DeltaPlan *p)
 		(p->grouped || identity_index(rel) == p->keyindex) && kyber_delta_desc_ok(p, RelationGetDescr(rel)) &&
 		(!p->keyless || rel->rd_rel->relkind == RELKIND_PARTITIONED_TABLE || rel->rd_rel->relreplident == REPLICA_IDENTITY_FULL) &&
 		/* An aggregate ordered by a unique index's columns, and DISTINCT ON, are on the path by that index and their NOT NULL, which may have gone since. */
-		(!p->grouped || group_order_proved(p->query));
+		(!p->grouped || group_order_proved(p->query)) &&
+		/* A window told apart by a unique index, which may have gone since. */
+		(!p->window_total || window_total(p->query));
 	/* A partition attached or detached since, one changed in shape, or one whose replica identity no longer carries the key. */
 	if (same)
 	{
@@ -4249,6 +4296,156 @@ kyber_delta_seed_stmt(DeltaPlan *p, SPIPlanPtr plan)
 	MemoryContextSwitchTo(old);
 	MemoryContextDelete(scratch);
 	return p->seed_stmt;
+}
+
+/*
+ * Whether reading past a run's window can fail where the run did not. A run that stopped at its
+ * LIMIT evaluated nothing of the rows after it, and the read past evaluates the next row's filters,
+ * joins and sort values, which a function that raises on its arguments' values can fail on: a
+ * division by a zero no row the statement shows holds. Leakproof functions raise nothing on their
+ * arguments, and count() nothing short of 2^63 rows; anything else may, a sublink, a cast through
+ * text or a function scan among them.
+ */
+static bool
+edge_unsafe_walker(Node *node, void *context)
+{
+	if (node == NULL)
+		return false;
+	switch (nodeTag(node))
+	{
+		case T_Var:
+		case T_Const:
+		case T_Param:
+		case T_CaseTestExpr:
+		case T_RangeTblRef:
+		case T_List:
+		case T_TargetEntry:
+		case T_FromExpr:
+		case T_JoinExpr:
+		case T_RelabelType:
+		case T_BoolExpr:
+		case T_NullTest:
+		case T_BooleanTest:
+		case T_CoalesceExpr:
+		case T_CaseExpr:
+		case T_CaseWhen:
+		case T_RowExpr:
+		case T_SortGroupClause:
+			break;
+		case T_FuncExpr:
+			if (!get_func_leakproof(((FuncExpr *) node)->funcid))
+				return true;
+			break;
+		case T_OpExpr:
+		case T_DistinctExpr:
+		case T_NullIfExpr:
+			set_opfuncid((OpExpr *) node);
+			if (!get_func_leakproof(((OpExpr *) node)->opfuncid))
+				return true;
+			break;
+		case T_ScalarArrayOpExpr:
+			set_sa_opfuncid((ScalarArrayOpExpr *) node);
+			if (!get_func_leakproof(((ScalarArrayOpExpr *) node)->opfuncid))
+				return true;
+			break;
+		case T_Aggref:
+			if (((Aggref *) node)->aggfnoid != F_COUNT_ && ((Aggref *) node)->aggfnoid != F_COUNT_ANY)
+				return true;
+			break;
+		case T_Query:
+			return query_tree_walker((Query *) node, edge_unsafe_walker, context, 0);
+		default:
+			return true;
+	}
+	return expression_tree_walker(node, edge_unsafe_walker, context);
+}
+
+/*
+ * The row just past a run's window: the statement as the seed's columns, in its own order, with its
+ * LIMIT as its OFFSET and LIMIT 1. A run that filled its window returned as many rows as its LIMIT,
+ * so this is the row after its last; one that did not fill it finds none. Only what its order and
+ * grouping use is evaluated: every other column is a NULL, so that the next row's values, which the
+ * statement never shows, are not computed. A run's window is the same rows however it broke its ties
+ * unless this row ties with the run's last (kyber_delta_edge_tied). Kept beside the kept plan's
+ * generic plan, as the probe is; `kept` false plans it for one use, beside a fresh parse's. `*safe`
+ * says whether reading it can raise nothing the run did not (edge_unsafe_walker).
+ */
+PlannedStmt *
+kyber_delta_edge_stmt(DeltaPlan *p, SPIPlanPtr plan, bool kept, bool *safe)
+{
+	CachedPlanSource *ps = linitial(SPI_plan_get_plan_sources(plan));
+	MemoryContext scratch;
+	MemoryContext old;
+	Query	   *q;
+	ListCell   *lc;
+	PlannedStmt *stmt;
+	int			gen = ps->gplan ? ps->gplan->generation : ps->generation;
+	int			at = 0;
+
+	if (kept && p->edge_stmt && p->edge_generation == gen)
+	{
+		*safe = p->edge_safe;
+		return p->edge_stmt;
+	}
+	(void) query_tree_walker(p->query, lock_rels_walker, NULL, QTW_EXAMINE_RTES_BEFORE);
+	scratch = AllocSetContextCreate(CurrentMemoryContext, "kyber edge plan", ALLOCSET_DEFAULT_SIZES);
+	old = MemoryContextSwitchTo(scratch);
+	q = copyObject(p->query);
+	append_extra_targets(p, q, true);
+	foreach(lc, q->targetList)
+	{
+		TargetEntry *tle = lfirst_node(TargetEntry, lc);
+		bool		sorted = false;
+		int			c;
+
+		for (c = 0; c < p->nsort; c++)
+			sorted |= p->sortcol[c] == at;
+		at++;
+		if (!tle->resjunk && tle->ressortgroupref == 0 && !sorted && !expression_returns_set((Node *) tle->expr))
+			tle->expr = (Expr *) makeNullConst(exprType((Node *) tle->expr), exprTypmod((Node *) tle->expr), exprCollation((Node *) tle->expr));
+	}
+	q->limitOffset = copyObject(p->query->limitCount);
+	q->limitCount = (Node *) makeConst(INT8OID, -1, InvalidOid, sizeof(int64), Int64GetDatum(1), false, FLOAT8PASSBYVAL);
+	q->limitOption = LIMIT_OPTION_COUNT;
+	*safe = !edge_unsafe_walker((Node *) q, NULL);
+	stmt = plan_probe(q, ps->query_string);
+	if (!kept)
+	{
+		MemoryContextSwitchTo(old);
+		stmt = copyObject(stmt);
+		MemoryContextDelete(scratch);
+		return stmt;
+	}
+	if (p->edge_cxt)
+		MemoryContextDelete(p->edge_cxt);
+	p->edge_cxt = AllocSetContextCreate(p->cxt, "kyber edge", ALLOCSET_SMALL_SIZES);
+	MemoryContextSwitchTo(p->edge_cxt);
+	p->edge_stmt = copyObject(stmt);
+	p->edge_generation = gen;
+	p->edge_safe = *safe;
+	MemoryContextSwitchTo(old);
+	MemoryContextDelete(scratch);
+	return p->edge_stmt;
+}
+
+static void ready_order_ssup(DeltaPlan *p);
+
+/* Whether the row kyber_delta_edge_stmt returned ties with a run's last, whose sort values are these. */
+bool
+kyber_delta_edge_tied(DeltaPlan *p, TupleTableSlot *slot, const Datum *sort, const bool *sortnull)
+{
+	int			c;
+
+	ready_order_ssup(p);
+	for (c = 0; c < p->nsort; c++)
+	{
+		bool		isnull;
+		Datum		d = slot_getattr(slot, p->sortcol[c] + 1, &isnull);
+
+		if (ApplySortComparator(sort[c], sortnull[c], d, isnull, &p->order[c]) != 0)
+			return false;
+	}
+	return true;
 }
 
 /*
@@ -6044,6 +6241,25 @@ bool
 kyber_delta_has_limit(DeltaPlan *p)
 {
 	return p != NULL && p->limit != NULL;
+}
+
+/* Whether a run's window can tie with a row it left out, which only a read past it can say: a LIMIT whose ORDER BY can leave rows tied. LIMIT NULL is no limit. */
+bool
+kyber_delta_edge_unknown(DeltaPlan *p)
+{
+	return p != NULL && p->limit != NULL && p->nsort > 0 && !p->window_total && !(IsA(p->limit, Const) && ((Const *) p->limit)->constisnull);
+}
+
+/* A LIMIT's rows when it is a constant; -1 for a parameter's, or no limit. */
+int64
+kyber_delta_limit_const(DeltaPlan *p)
+{
+	Const	   *c;
+
+	if (p == NULL || p->limit == NULL || !IsA(p->limit, Const))
+		return -1;
+	c = (Const *) p->limit;
+	return c->constisnull ? -1 : DatumGetInt64(c->constvalue);
 }
 
 bool

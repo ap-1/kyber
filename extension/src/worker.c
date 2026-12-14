@@ -2238,6 +2238,8 @@ typedef struct LiveQuery
 	bool		lock_deferred;	/* put off by a lock, not by its share */
 	bool		owes_sweep;		/* put off when a catalog sweep reached it, which was answered without it: until it runs, it has gotten nowhere */
 	bool		unseeded;		/* its last run kept no seed, an invalidation having met it: its next run stands for a change the path would have worked out */
+	int			edge_wait;		/* runs to go before one reads past its window again, its last reads having found ties (window_clear) */
+	int			edge_ties;		/* how many reads in a row found one */
 	TimestampTz dirty_since;	/* when it became dirty, which a run that met a lock does not change */
 	TimestampTz delay_checked;	/* when warn_if_delayed last looked at its subscriptions */
 	XLogRecPtr	pending;		/* the earliest commit that reached it and that no run has shown */
@@ -7055,6 +7057,162 @@ keep_relations(KeptPlan *k, SPIPlanPtr plan)
 	}
 }
 
+/* What the read past a run's window found: whether its row ties with the run's last. */
+typedef struct EdgeDest
+{
+	DestReceiver pub;
+	DeltaPlan  *plan;
+	const Datum *sort;
+	const bool *sortnull;
+	bool		tied;
+} EdgeDest;
+
+static bool
+edge_receive(TupleTableSlot *slot, DestReceiver *self)
+{
+	EdgeDest   *d = (EdgeDest *) self;
+
+	d->tied = kyber_delta_edge_tied(d->plan, slot, d->sort, d->sortnull);
+	return true;
+}
+
+static void
+edge_startup(DestReceiver *self, int operation, TupleDesc desc)
+{
+}
+
+static void
+edge_noop(DestReceiver *self)
+{
+}
+
+/* Reads the row just past a run's window into the receiver, at the run's snapshot, as its role, in a time limit of its own. */
+static void
+edge_read(LiveQuery *q, PlannedStmt *stmt, EdgeDest *dest)
+{
+	ParamListInfo params = q->nptypes > 0 ? makeParamList(q->nptypes) : NULL;
+	QueryDesc  *qd;
+	int			i;
+
+	if (params != NULL)
+		params->numParams = q->nptypes;
+	for (i = 0; i < q->nptypes; i++)
+	{
+		Oid			input;
+		Oid			ioparam;
+
+		getTypeInputInfo(q->ptypes[i], &input, &ioparam);
+		params->params[i].ptype = q->ptypes[i];
+		params->params[i].pflags = PARAM_FLAG_CONST;
+		params->params[i].isnull = q->params[i] == NULL;
+		params->params[i].value = q->params[i] ? OidInputFunctionCall(input, q->params[i], ioparam, -1) : (Datum) 0;
+	}
+	arm_rerun_limits(q);
+	qd = CreateQueryDesc(stmt, q->query, GetActiveSnapshot(), InvalidSnapshot, &dest->pub, params, NULL, 0);
+	ExecutorStart(qd, 0);
+	ExecutorRun(qd, ForwardScanDirection, 0
+#if PG_VERSION_NUM < 180000
+				,false
+#endif
+		);
+	ExecutorFinish(qd);
+	ExecutorEnd(qd);
+	FreeQueryDesc(qd);
+	disarm_rerun_limits();
+}
+
+/*
+ * Whether a run's window is the same rows however the run broke ties among rows its ORDER BY cannot
+ * tell apart: its ORDER BY leaves none (kyber_delta_edge_unknown), it returned fewer rows than its
+ * LIMIT, or the row just past its last sorts after it (kyber_delta_edge_stmt). Where that row ties,
+ * which of the tied rows a run shows is the run's to say, and a check's run can show another: the
+ * result keeps no rows for the path, and its changes run until a run finds its edge clear.
+ *
+ * The read past evaluates a row the run never did, so nothing it raises may become the run's: on a
+ * primary it reads in a subtransaction of its own, and any error, its time limit's among them, counts
+ * as a tie. A standby has no subtransaction to give it (a recovery conflict that met one would end the
+ * worker), so there it reads only a statement in which nothing can raise on a row's values, and
+ * counts any other as tied. A run that took half of its own time limit is not read past, and counts
+ * as tied. A query whose edge has tied at four reads in a row is read past at doubling intervals, up
+ * to every 64th run, each run between counting as tied; one whose read failed waits the longest.
+ */
+static bool
+window_clear(LiveQuery *q, SPIPlanPtr plan, LiveResult *result)
+{
+	KeptPlan   *k = q->kept;
+	DeltaPlan  *p = k->delta;
+	int64		limit = kyber_delta_limit_const(p);
+	int			nsort = kyber_delta_nsort(p);
+	MemoryContext cxt = CurrentMemoryContext;
+	ResourceOwner owner = CurrentResourceOwner;
+	EdgeDest	dest;
+	bool		safe;
+	bool		was_capturing;
+	int			saved_starts;
+	volatile bool failed = false;
+
+	if (!kyber_delta_edge_unknown(p) || result->nrows == 0 || (limit >= 0 && result->nrows < limit))
+		return true;
+	if (q->edge_wait > 0)
+	{
+		q->edge_wait--;
+		return false;
+	}
+	if (rerun_limit_ms > 0 && TimestampDifferenceExceeds(rerun_started, GetCurrentTimestamp(), rerun_limit_ms / 2))
+		return false;
+	memset(&dest, 0, sizeof(dest));
+	dest.pub.receiveSlot = edge_receive;
+	dest.pub.rStartup = edge_startup;
+	dest.pub.rShutdown = edge_noop;
+	dest.pub.rDestroy = edge_noop;
+	dest.pub.mydest = DestTuplestore;
+	dest.plan = p;
+	dest.sort = &result->sort[(result->nrows - 1) * nsort];
+	dest.sortnull = &result->sortnull[(result->nrows - 1) * nsort];
+	was_capturing = kyber_capture_pause(&saved_starts);
+	if (in_recovery)
+	{
+		PlannedStmt *stmt = kyber_delta_edge_stmt(p, plan, plan == k->plan, &safe);
+
+		if (safe)
+			edge_read(q, stmt, &dest);
+		kyber_capture_resume(was_capturing, saved_starts);
+		if (!safe)
+			return false;
+	}
+	else
+	{
+		BeginInternalSubTransaction(NULL);
+		MemoryContextSwitchTo(cxt);
+		PG_TRY();
+		{
+			edge_read(q, kyber_delta_edge_stmt(p, plan, plan == k->plan, &safe), &dest);
+			ReleaseCurrentSubTransaction();
+		}
+		PG_CATCH();
+		{
+			MemoryContextSwitchTo(cxt);
+			FlushErrorState();
+			disarm_rerun_limits();
+			RollbackAndReleaseCurrentSubTransaction();
+			failed = true;
+		}
+		PG_END_TRY();
+		MemoryContextSwitchTo(cxt);
+		CurrentResourceOwner = owner;
+		kyber_capture_resume(was_capturing, saved_starts);
+		if (failed)
+		{
+			q->edge_ties = 16;
+			q->edge_wait = 64;
+			return false;
+		}
+	}
+	q->edge_ties = dest.tied ? Min(q->edge_ties + 1, 16) : 0;
+	q->edge_wait = q->edge_ties < 4 ? 0 : 1 << Min(q->edge_ties - 4, 6);
+	return !dest.tied;
+}
+
 /*
  * After a run that succeeded, as the query's role, its plan current: the statement's classification, and whether the rows this run seeded serve it. The kept plan's is made from the kept plan itself, once for every query that shares it, and lasts while the plan cache holds that plan's analysis the same (kyber_delta_current); a fresh parse's serves only where it says what the kept plan's says. A run met by an invalidation that can change what it returned (run_invalidated) proves nothing of the catalog as it is now, so it classifies nothing and keeps no seed; one of a relation it did not depend on, an autovacuum's elsewhere, leaves it its seed. Seeds serve only where the run read its driving table once and returned its rows in an order the statement's sort operators make total.
  */
@@ -7094,7 +7252,7 @@ delta_after_run(LiveQuery *q, SPIPlanPtr plan, LiveResult *result, uint64 stamp,
 			count_delta_plan(fresh);
 	}
 	if (k->delta == NULL || !kyber_delta_probeable(k->delta) || result->keys == NULL || result->seed_failed || (seeded != k->delta && !kyber_delta_same(seeded, k->delta)) ||
-		result->driving_scans != 1 || !kyber_delta_rows_ordered(k->delta, result->nrows, result->sort, result->sortnull))
+		result->driving_scans != 1 || !kyber_delta_rows_ordered(k->delta, result->nrows, result->sort, result->sortnull) || !window_clear(q, plan, result))
 		result->keys = NULL;
 	else
 		result->delta_gen = kyber_delta_gen(k->delta);
