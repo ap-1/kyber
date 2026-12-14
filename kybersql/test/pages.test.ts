@@ -18,14 +18,15 @@ describe("live keyset windows", { skip: await liveSkip(url) }, () => {
     sql<Row[]>`select id from page_items where id > ${after?.id ?? 0} order by id limit ${limit}`.watch(watch);
 
   test("delivery does not depend on forwarding the cancellation signal", async () => {
-    const changed = Promise.withResolvers<readonly Row[]>();
+    let changedTo!: (rows: readonly Row[]) => void;
+    const changed = new Promise<readonly Row[]>((resolve) => (changedTo = resolve));
     await using pages = await watchPages<Row>(2, () =>
       sql<Row[]>`select id from page_items where id > 10001 order by id limit 2`.watch(),
-      { onValue: changed.resolve });
+      { onValue: changedTo });
     assert.equal(await pages.nextPage(), false);
     await sql`insert into page_items values (10002), (10003)`;
     try {
-      assert.deepEqual(await changed.promise, [{ id: 10002 }, { id: 10003 }]);
+      assert.deepEqual(await changed, [{ id: 10002 }, { id: 10003 }]);
       assert.deepEqual(pages.data, [{ id: 10002 }, { id: 10003 }]);
     } finally {
       await sql`delete from page_items where id > 10001`;

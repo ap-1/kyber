@@ -40,7 +40,7 @@
   "scripts": {
     "build": "node scripts/build.mjs",
     "prepack": "node scripts/build.mjs",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.node-floor.json",
     "test": "node --test --test-force-exit --test-concurrency=1 'test/**/*.test.ts'"
   },
   "dependencies": {
