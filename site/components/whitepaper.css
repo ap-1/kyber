@@ -114,6 +114,7 @@
 
 .wp-article {
   min-width: 0;
+  counter-reset: wp-sec;
 }
 
 /* ── Paper header ── */
@@ -133,7 +134,7 @@
 }
 
 .wp-deck {
-  margin: 0 0 1.25rem;
+  margin: 0 0 0.9rem;
   font-family: var(--font-text), ui-sans-serif, system-ui, sans-serif;
   font-size: 0.96875rem;
   font-weight: 400;
@@ -141,19 +142,68 @@
   color: var(--color-fd-muted-foreground);
 }
 
+.wp-byline {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.5rem;
+  margin: 0 0 1.125rem;
+  font: 400 0.8125rem/1.3 var(--font-text), ui-sans-serif, system-ui, sans-serif;
+  color: var(--color-fd-muted-foreground);
+}
+
+.wp-byline a {
+  color: var(--color-fd-headings);
+  font-weight: 500;
+  text-decoration: none;
+}
+
+.wp-byline a:hover {
+  color: var(--color-fd-primary);
+}
+
+.wp-byline-sep {
+  color: var(--color-fd-border);
+}
+
 .wp-meta {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 0.5rem 1.25rem;
+  gap: 0.625rem 1.25rem;
   padding: 0 0 1.125rem;
   border-bottom: 1px solid var(--color-fd-border);
-  font: 400 0.75rem/1.4 var(--font-code);
+  font: 400 0.78125rem/1.25rem var(--font-text), ui-sans-serif, system-ui, sans-serif;
   color: var(--color-fd-muted-foreground);
 }
 
+.wp-meta-items {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 1.25rem;
+}
+
+.wp-meta-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.375rem;
+}
+
+.wp-meta-item svg {
+  flex: none;
+  width: 0.875rem;
+  height: 0.875rem;
+  color: var(--color-fd-muted-foreground);
+  opacity: 0.85;
+  /* ink-align: icons sat 0.44px low beside the cap band, dark and light */
+  transform: translateY(-0.45px);
+}
+
 .wp-meta a {
+  font-family: var(--font-code);
+  font-size: 0.75rem;
   color: var(--color-fd-primary);
   text-decoration: none;
 }
@@ -196,8 +246,9 @@
   text-decoration-color: var(--color-fd-primary);
 }
 
-/* Section headings: Newsreader optical serif + clean hairline rule */
+/* Section headings: Newsreader optical serif + § section marker + clean hairline rule */
 .wp-prose h2 {
+  counter-increment: wp-sec;
   position: relative;
   margin: 3rem 0 0.9375rem;
   padding-top: 1.75rem;
@@ -210,6 +261,15 @@
   letter-spacing: -0.015em;
   color: var(--color-fd-headings);
   scroll-margin-top: 5rem;
+}
+
+.wp-prose h2::before {
+  content: '§ ' counter(wp-sec, decimal-leading-zero);
+  display: block;
+  margin-bottom: 0.3125rem;
+  font: 500 0.6875rem/1 var(--font-code);
+  letter-spacing: 0.08em;
+  color: var(--color-fd-primary);
 }
 
 .wp-prose h2 a,
@@ -376,20 +436,35 @@
   margin-bottom: 0;
 }
 
-/* ── Collapsible details (<Details>, matching docs-kit) ── */
+/* ── Collapsible details (<Details>, subtle skimmable aside) ── */
 .wp-prose .dk-details {
-  margin: 1rem 0 1.25rem;
+  margin: 1.15rem 0 1.4rem;
+  border: 1px solid color-mix(in oklab, var(--color-fd-border) 68%, transparent);
+  border-radius: 8px;
+  background: color-mix(in oklab, var(--color-fd-muted) 42%, transparent);
+  transition: border-color 120ms ease, background-color 120ms ease;
+}
+
+.wp-prose .dk-details:hover,
+.wp-prose .dk-details[open] {
+  border-color: var(--color-fd-border);
+  background: color-mix(in oklab, var(--color-fd-muted) 58%, transparent);
 }
 
 .wp-prose .dk-details > summary {
-  display: inline-flex;
+  display: flex;
+  width: 100%;
   align-items: center;
-  gap: 0.5em;
+  gap: 0.55rem;
+  padding: 0.525rem 0.85rem;
   list-style: none;
-  font-size: 0.875rem;
-  line-height: 1.45;
+  cursor: pointer;
+  user-select: none;
+  font-size: 0.8125rem;
+  font-weight: 500;
+  line-height: 1.4;
   color: var(--color-fd-muted-foreground);
-  transition: color 80ms;
+  transition: color 100ms ease;
 }
 
 .wp-prose .dk-details > summary::-webkit-details-marker {
@@ -399,16 +474,18 @@
 .wp-prose .dk-details > summary::before {
   content: '';
   flex: none;
-  width: 0.4em;
-  height: 0.4em;
+  width: 0.36rem;
+  height: 0.36rem;
   border-right: 1.5px solid currentColor;
   border-bottom: 1.5px solid currentColor;
-  transform: translateX(-0.1em) rotate(-45deg);
-  transition: transform 120ms;
+  transform: translateX(-0.08rem) rotate(-45deg);
+  opacity: 0.75;
+  transition: transform 140ms ease, opacity 120ms ease;
 }
 
 .wp-prose .dk-details[open] > summary::before {
-  transform: translateY(-0.1em) rotate(45deg);
+  transform: translateY(-0.08rem) rotate(45deg);
+  opacity: 1;
 }
 
 .wp-prose .dk-details > summary:hover,
@@ -417,11 +494,10 @@
 }
 
 .wp-prose .dk-details-body {
-  margin-top: 0.625rem;
-  padding-left: 1rem;
-  border-left: 1px solid var(--color-fd-border);
-  font-size: 0.84375rem;
-  line-height: 1.68;
+  padding: 0.75rem 0.95rem 0.875rem;
+  border-top: 1px solid color-mix(in oklab, var(--color-fd-border) 65%, transparent);
+  font-size: 0.825rem;
+  line-height: 1.66;
   color: var(--color-fd-muted-foreground);
 }
 
@@ -433,93 +509,99 @@
   margin-bottom: 0;
 }
 
-/* ── FAQ accordions (<Accordions>, matching docs-kit hairline list) ── */
-.wp-prose .dk-accordions {
-  margin: 1.25rem 0 0;
-  border: 0;
-  border-radius: 0;
-  background: transparent;
-  overflow: visible;
+/* ── Typeset numbered footnotes ── */
+.wp-fn-ref {
+  font-size: 0.68em;
+  line-height: 0;
+  vertical-align: super;
+  margin-left: 0.08em;
+  white-space: nowrap;
 }
 
-.wp-prose .dk-accordions > * {
-  border-top-width: 0;
-  border-bottom-width: 0;
-}
-
-.wp-prose .dk-accordions > * + * {
-  border-top: 1px solid var(--color-fd-border);
-}
-
-.wp-prose .dk-accordions > [data-state] {
-  margin-bottom: 0;
-}
-
-.wp-prose .dk-accordions > [data-state] > h3 {
-  position: relative;
-  margin: 0;
-  font-family: var(--font-text), ui-sans-serif, system-ui, sans-serif;
-  font-size: 0.90625rem;
+.wp-fn-ref a {
+  display: inline;
+  padding: 0 0.12em;
+  font-family: var(--font-code);
   font-weight: 500;
-  line-height: 1.45;
-  color: var(--color-fd-headings);
+  color: var(--color-fd-primary);
+  text-decoration: none;
+  scroll-margin-top: 6rem;
 }
 
-.wp-prose .dk-accordions > [data-state] > h3 > button[aria-expanded] {
-  padding: 0.875rem 0;
-  flex-direction: row-reverse;
-  justify-content: space-between;
-  gap: 1rem;
+.wp-fn-ref a:hover {
+  text-decoration: underline;
+  text-underline-offset: 2px;
 }
 
-.wp-prose .dk-accordions > [data-state] > h3 > button:not([aria-expanded]) {
+.wp-footnotes {
+  position: relative;
+  margin-top: 3.5rem;
+  padding-top: 1.5rem;
+}
+
+.wp-footnotes::before {
+  content: '';
   position: absolute;
-  left: -2.1rem;
-  top: 50%;
-  translate: 0 -50%;
-  color: color-mix(in oklab, var(--color-fd-muted-foreground) 55%, transparent);
-  opacity: 0;
-  transition: color 120ms, opacity 150ms;
+  top: 0;
+  left: 0;
+  width: 5.5rem;
+  height: 1px;
+  background: var(--color-fd-border);
 }
 
-.wp-prose .dk-accordions > [data-state] > h3:hover > button:not([aria-expanded]),
-.wp-prose .dk-accordions > [data-state] > h3 > button:not([aria-expanded]):focus-visible {
-  opacity: 1;
+.wp-fn-heading {
+  margin: 0 0 0.875rem;
+  font: 500 0.75rem/1.2 var(--font-code);
+  letter-spacing: 0.04em;
+  color: var(--color-fd-muted-foreground);
 }
 
-@media (hover: none) {
-  .wp-prose .dk-accordions > [data-state] > h3 > button:not([aria-expanded]) {
-    opacity: 1;
-  }
+.wp-fn-list {
+  margin: 0;
+  padding-left: 1.35rem;
+  list-style-type: decimal;
+  font-size: 0.8125rem;
+  line-height: 1.62;
+  color: var(--color-fd-muted-foreground);
 }
 
-.wp-prose .dk-accordions [data-dk-accordion-panel] > div {
-  margin: 0 0 1rem;
-  padding: 0.875rem 1rem;
-  border-radius: 0.5rem;
-  font-size: 0.84375rem;
-  line-height: 1.68;
-  color: color-mix(in srgb, var(--color-fd-foreground) 84%, var(--color-fd-background));
-  background: color-mix(in oklab, var(--color-fd-foreground) 4.5%, var(--color-fd-background));
+.wp-fn-list li {
+  margin-bottom: 0.625rem;
+  scroll-margin-top: 5.5rem;
 }
 
-.wp-prose .dk-accordions [data-dk-accordion-panel] > div > :first-child {
-  margin-top: 0;
+.wp-fn-list li > p {
+  display: inline;
+  margin: 0;
 }
 
-.wp-prose .dk-accordions [data-dk-accordion-panel] > div > :last-child {
+.wp-fn-list li:last-child {
   margin-bottom: 0;
 }
 
-@media (width < 48rem) {
-  .wp-prose .dk-accordions > [data-state] > h3 > button:not([aria-expanded]) {
-    position: static;
-    translate: none;
-    order: 2;
-  }
+.wp-fn-list li::marker {
+  font-family: var(--font-code);
+  font-size: 0.72rem;
+  color: var(--color-fd-muted-foreground);
 }
 
-/* Academic booktabs-style tables */
+.wp-fn-list li:target {
+  color: var(--color-fd-foreground);
+}
+
+.wp-fn-back {
+  margin-left: 0.35rem;
+  font-family: var(--font-code);
+  font-size: 0.72rem;
+  color: var(--color-fd-muted-foreground);
+  text-decoration: none !important;
+}
+
+.wp-fn-back:hover {
+  color: var(--color-fd-primary);
+}
+
+/* Clean hairline-ruled tables */
 .wp-prose table {
   width: 100%;
   margin: 1.5rem 0;
@@ -527,8 +609,8 @@
   font-size: 0.8125rem;
   line-height: 1.5;
   font-variant-numeric: tabular-nums;
-  border-top: 1.5px solid var(--color-fd-headings);
-  border-bottom: 1.5px solid var(--color-fd-headings);
+  border-top: 1px solid var(--color-fd-border);
+  border-bottom: 1px solid var(--color-fd-border);
 }
 
 .wp-prose thead th {
@@ -638,9 +720,9 @@
 
 .wp-toc-label {
   margin: 0 0 0.75rem;
-  font: 500 0.65625rem/1 var(--font-code);
-  letter-spacing: 0.1em;
-  text-transform: uppercase;
+  font-size: 0.78125rem;
+  font-weight: 500;
+  line-height: 1.25;
   color: var(--color-fd-muted-foreground);
 }
 
@@ -700,34 +782,6 @@
   height: 0.875rem;
   /* ink-align: icon sat 0.81px high beside lowercase "reylosql/kyber", dark and light */
   transform: translateY(0.75px);
-}
-
-.wp-star-note {
-  display: block;
-  width: 8.5rem;
-  margin: 0.35rem 0 0 1.25rem;
-  color: var(--color-fd-primary);
-  filter: drop-shadow(0 1px 6px rgb(124 58 237 / 0.22));
-}
-
-.dark .wp-star-note {
-  color: #d2a6ff;
-  filter:
-    drop-shadow(0 0 8px rgb(153 51 255 / 0.68))
-    drop-shadow(0 0 20px rgb(153 51 255 / 0.34));
-}
-
-.wp-star-note text {
-  fill: currentColor;
-  font-family: var(--font-hand), cursive;
-  font-size: 20px;
-}
-
-.wp-star-note path {
-  stroke: currentColor;
-  stroke-width: 1.7;
-  stroke-linecap: round;
-  stroke-linejoin: round;
 }
 
 @media (max-width: 1020px) {

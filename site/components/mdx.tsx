@@ -5,8 +5,12 @@ import {
   ArchitectureDiagram,
   DeltaBenchChart,
   DeltaPathDiagram,
+  Fn,
+  Footnote,
+  Footnotes,
   MatcherScaleChart,
   NetworkBytesChart,
+  RelatedWorkTable,
 } from './how-it-works-charts';
 
 function AgentPrompt({ children, title = 'Set up Kyber with a coding agent' }: { children: ReactNode; title?: string }) {
@@ -19,8 +23,12 @@ export function getMDXComponents(components?: MDXComponents): MDXComponents {
     ArchitectureDiagram,
     DeltaBenchChart,
     DeltaPathDiagram,
+    Fn,
+    Footnote,
+    Footnotes,
     MatcherScaleChart,
     NetworkBytesChart,
+    RelatedWorkTable,
     ...components,
   });
 }

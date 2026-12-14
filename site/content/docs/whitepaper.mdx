@@ -1,251 +1,269 @@
 ---
-title: In-Process Live Queries for Postgres
-description: Runtime index-range tracking, in-process logical decoding, and single-row delta updates inside a Postgres extension.
+title: Kyber — a reactivity engine for live queries in Postgres
+description: Designing a Postgres extension with index-range invalidation, in-process logical decoding, and executor-backed single-row updates.
 ---
 
-Kyber turns any Postgres `SELECT` into a live query by tracking the exact index ranges and row keys each query reads inside Postgres:
+Kyber is a Postgres extension that turns any deterministic `SELECT` into a live query, including joins, aggregates, CTEs, and window functions.
+
+Keeping a Postgres query current usually means either polling and hand-rolled `LISTEN`/`NOTIFY` triggers, or replicating tables into a separate sync or IVM server outside Postgres's planner and row-level security. Kyber installs as a C extension inside unmodified Postgres with no sidecar: it records the index ranges and row keys each query reads, decodes WAL in-process to skip unrelated commits, and streams row diffs over standard connections under each subscriber's role and RLS policies.
+
+Any Postgres driver can speak the SQL protocol directly, or use `kybersql` (a drop-in for postgres.js):
 
 ```ts
 import postgres from "kybersql";
 
 const sql = postgres(process.env.DATABASE_URL!);
-const owner = "ada";
 
-await using live = await sql.watch<{ id: number; title: string }[]>`
-  select id, title from todos where owner = ${owner} order by id
+const query = sql<{ id: number; title: string }[]>`
+  select id, title from todos where owner = ${"ada"} order by id
 `;
 
+await using live = await query.watch({ key: (row) => row.id });
+
 for await (const event of live) {
-  if (event.kind === "added") {
-    console.log("added", event.newIndex, event.row);
-  } else if (event.kind === "changed") {
-    console.log("changed", event.oldIndex, event.newIndex, event.row);
-  } else if (event.kind === "removed") {
-    console.log("removed", event.oldIndex, event.row);
-  }
+  // event.kind: "added" | "changed" | "removed"
 }
 ```
 
-When another session inserts a todo for `'ada'`, the `for await` loop receives an `added` event within a millisecond. When it inserts a todo for `'bob'`, Kyber ignores the commit and runs nothing.
-
-Every result Kyber delivers comes from Postgres's own executor, under each subscriber's real Postgres role, session settings, and Row-Level Security (RLS) policies. Right now Kyber is a server-side driver feature backed by a Postgres C extension: your backend holds each live query and pushes updates to browsers over whatever transport you already run (Server-Sent Events, WebSockets, or RPC).
+Kyber is built for server-side application queries on self-hosted Postgres 14 or later, where your backend holds subscriptions and fans row edits out to clients over WebSockets, SSE, or RPC. Individual subscriptions are bounded by default (10,000 rows and 8 MB of JSON output), with keyset-paged feeds (`sql.feed`) and paged views (`watchPages`) available for larger datasets. It is not an offline-first browser store, an unbounded CDC log, or a streaming engine for multi-table analytical joins.
 
 ## Architecture
 
-Most reactive database tools pull rows out of Postgres into a separate sync engine or re-implement SQL in an external service. Kyber keeps the entire loop inside Postgres as one background worker per active database.
+Kyber runs one background worker per active database, keeping WAL decoding, query reruns, and row diffing inside Postgres.
 
 <ArchitectureDiagram />
 
-Four pieces inside the `kyber` extension make this work:
+### How a subscription runs
 
-- **The observer** records the index ranges scanned and primary keys returned each time a live query runs.
-- **The WAL matcher** decodes Postgres's write-ahead log inside the worker process and checks each committed row against those recorded read sets.
-- **The worker** reruns only the queries a commit touched (whole, or just for the changed rows on the delta path) and diffs old rows against new rows.
-- **The delivery queue** passes minimal row edits back to `kybersql` through dynamic shared memory, writing zero WAL and touching no tables.
+A client subscribes over its ordinary Postgres connection by calling `kyber.subscribe()`, which writes the request into a dynamic shared memory queue without touching heap tables or writing WAL. The database's background worker picks up the request, runs the query under Postgres's `ExecutorStart_hook` so the observer can capture its scan ranges and returned row keys, and pushes the initial result back through dynamic shared memory to the client backend waiting on `kyber.next()`.
+
+As transactions commit, the worker decodes Postgres's write-ahead log in-process and matches each changed row against the registered read sets. Only touched queries are re-evaluated (whole, or for just the changed keys on the delta path), diffed against their prior row hashes, and delivered as minimal row edits over the same shared-memory queue.
+
+### Semantics and consistency
+
+Live queries are state-based, not a commit log. Multiple commits decoded inside one pass or batching window coalesce into a single transition, so subscribers receive row edits (`added`, `changed`, `removed`) from the previous state to the latest state rather than every intermediate commit.
+
+Every delivered state is either the whole result Postgres returned under a `REPEATABLE READ` snapshot, or a delta update built from keyed probes at that snapshot and audited continuously against full runs. Queries that rerun in the same batch share one `REPEATABLE READ` snapshot. For read-your-writes consistency, `live.awaitTxId(txid)` and `live.sync()` wait until decoding reflects the caller's committed writes without blocking behind unrelated slow queries. After a worker restart, slot invalidation, or slow-client eviction, the client recovers automatically with a full-result resync.
 
 ## Index tracking
 
-Parsing SQL text or running `EXPLAIN` ahead of time cannot tell you what a query actually reads at runtime. It misses scans hidden inside RLS policies, SQL and PL/pgSQL functions, nested-loop joins that probe an inner table with keys discovered mid-query, and `LIMIT` scans.
+Static SQL parsing and `EXPLAIN` cannot capture what a query actually reads at runtime. They miss scans hidden inside row-level security policies, SQL and PL/pgSQL functions, nested-loop joins that probe an inner table with keys discovered mid-query, and which rows a `LIMIT` scan returned before stopping.
 
-Instead, Kyber hooks Postgres's executor while a live query runs and watches every scan node it starts. Take this query with an index on `todos(owner)`:
+Kyber installs an `ExecutorStart_hook` while a live query runs and records every scan node it starts. Take this query with an index on `todos(owner)`:
 
 ```sql
 SELECT id, title FROM todos WHERE owner = 'ada' ORDER BY id;
 ```
 
-As Postgres executes that plan, the observer records a **read set** made of three parts:
+As Postgres executes that plan, the observer records a **read set**:
 
-| Recorded piece | Example for the query above | What it catches |
+| Recorded | Example for the query above | What it catches |
 | --- | --- | --- |
-| Index scan ranges | `owner = 'ada'` (using the index operator's own function, binary-encoded) | Any `INSERT` or `UPDATE` whose new row enters `'ada'`'s range |
-| Returned row keys | Primary keys `{1, 2}` | Any `UPDATE` or `DELETE` touching a row the query already returned |
-| Dependent relations | `todos` (plus any views or partitioned parent tables) | Schema changes (`ALTER TABLE`, attached partitions, replaced views) |
+| Scan ranges and predicates | `owner = 'ada'` (value binary-encoded via the type's `send` function, paired with the operator OID and collation) | Any `INSERT` or `UPDATE` whose new row enters `'ada'`'s range |
+| Returned row keys | Replica identity keys `{1, 2}` (primary keys by default) | Any `UPDATE` or `DELETE` touching a row a scan returned |
+| Dependent relations | `todos` (plus any views, partitioned parents, or composite-type relations) | Schema changes (`ALTER TABLE`, attached partitions, replaced views, `ALTER TYPE`) |
 
-Those two pieces—index scan ranges and returned row keys—are enough to catch every commit that can change the output. Consider the first scan in the query plan whose output changes: every earlier scan returned the same rows, so this scan ran with the exact same keys we recorded. Therefore, a commit can alter the result only by inserting a row into a recorded range, updating a row into a recorded range, or updating/deleting a row whose key the scan returned.
+A commit can change a query's result only by making some scan return different rows. Take the first such scan in execution order: every earlier scan returned the same rows, so this scan ran with the same keys recorded on the last run. The commit must therefore insert or update a row into a recorded range, or update or delete a row whose key the scan returned.
 
-<Callout title="Missing indexes fall back to whole-table tracking" type="warn">
+For a top-level `LIMIT` (without `OFFSET`) directly over an ordered B-tree index scan, the recorded range tightens further to a watermark bound at the last returned row (ties included), so appends past the page never wake the query. This read-set argument holds as long as execution is deterministic (enforced by strict refusals), catalog and DDL invalidations are tracked, and scanned tables carry a replica identity key. Tables with `REPLICA IDENTITY NOTHING`, or `REPLICA IDENTITY DEFAULT` with no primary key, log no old key and fall back to whole-table tracking.
 
-If Postgres executes a sequential scan instead of an index scan, Kyber cannot narrow the query to a range, so it watches the whole table. That guarantees correctness, but it also means every write to that table reruns that query. Check `coarse_queries` in `kyber.server()` to spot live queries missing an index, and set `kyber.rerun_max_share` (default 10%) so one noisy query cannot starve the worker.
+<Callout title="When a sequential scan falls back to whole-table tracking" type="info">
+
+Even when Postgres picks a sequential scan over a small table, Kyber extracts built-in immutable B-tree `WHERE` predicates by default (`kyber.qual_capture = on`). Only scans with no extractable predicate fall back to watching the whole table, where every write reruns the query. `coarse_queries` in `kyber.server()` lists these whole-table queries, and `kyber.rerun_max_share` (default 10%) caps how much worker time any one noisy query can take.
 
 </Callout>
 
-A few Postgres internals also require extra care during capture and replay:
+<Details summary="Postgres executor and visibility subtleties: parallel plans, catalog DDL, and ProcArray races" id="index-tracking-internals">
 
-<Details summary="Under the hood: planner hooks, DDL, and snapshot ordering" id="index-tracking-internals">
-
-- **Disabling parallel plans and index-only scans:** For the duration of a live query's subtransaction (never globally), Kyber sets `max_parallel_workers_per_gather = 0` and `enable_indexonlyscan = off`. Parallel workers run scans in separate OS processes the observer cannot hook, and index-only scans skip the heap tuple needed to record the row's primary key.
-- **No `ANALYZE` or `CREATE TEMP TABLE` storms:** Postgres logs invalidation messages for `ANALYZE`, `VACUUM`, and temporary tables. Kyber filters out statistics-only catalog writes (`pg_statistic`) and unrelated temporary tables so routine autovacuum does not trigger a wave of reruns.
-- **WAL order vs. snapshot visibility:** A committing backend writes its WAL commit record slightly before removing itself from Postgres's `ProcArray`. That means the decoder can see a commit before a concurrent rerun's snapshot can. Kyber buffers the last 16,384 commits and their touched tables; when a read set registers with its snapshot, any invisible recent commit touching its tables is immediately queued against it, and dirty queries wait until their commit is visible before rerunning.
+- **Disabling parallel plans and index-only scans:** For the duration of a live query's subtransaction or GUC nest level (never globally), Kyber disables parallel query workers and index-only scans. Parallel workers run in separate OS processes the observer cannot hook, and index-only scans skip the heap tuple needed to record each row's replica identity key. This trades extra heap fetches on full reruns over cold or wide tables for exact key capture; once a query runs on the delta path, full rescans are avoided.
+- **Catalog DDL vs. `ANALYZE` and temporary tables:** Beyond `ALTER TABLE`, Kyber records composite-type relations in a query's plan and parameters and watches catalog invalidations for `ALTER TYPE`, domains, enums, functions, grants, and role attributes (such as `BYPASSRLS`). While a catalog change is committed but not yet decoded, the worker flushes its caches between decoding and rerunning so neither reads a mismatched tuple layout. Statistics-only catalog writes (`pg_statistic`, `pg_statistic_ext_data`) and unrelated temporary tables are filtered out so routine autovacuum does not trigger a wave of reruns.
+- **WAL order, `ProcArray` visibility, and vacuum horizons:** A committing backend writes its WAL commit record slightly before removing itself from Postgres's `ProcArray`, so the decoder can see a commit before a concurrent rerun's snapshot can. Kyber buffers recent commits and their touched tables; when a read set registers with its snapshot, any invisible recent commit touching its tables is immediately queued against it, and dirty queries wait until their commit is visible before rerunning. Because creating a logical decoding context sets `PROC_IN_LOGICAL_DECODING` (which excludes the process from `VACUUM` horizons), the worker clears that flag after setup so rerun snapshots still protect the tuples they read.
 
 </Details>
 
 ## Matching commits
 
-Checking every committed row against 10,000 live queries one by one took 6.7 ms of worker CPU per write before read-set indexing. Instead, Kyber indexes registered read sets per table in two hash tables—one keyed by equality values (such as `owner = 'ada'` or `tenant = 1 AND room = 'general'`), and one keyed by returned row keys—so each commit looks up candidates in O(1) time before verifying them with Postgres's real operator function.
+Checking every committed row against every active subscription scales linearly and quickly saturates the worker. Per relation, Kyber indexes registered read sets using an equality hash table (keyed by equality values such as `owner = 'ada'` or `tenant = 1 AND room = 'general'`), a priority search tree for range intervals (`<`, `<=`, `>`, `>=`, `BETWEEN`, and `LIMIT` watermarks), and a shared row-key dictionary (omitting keys already covered by a query's own interval span). Each commit looks up only candidate queries before verifying them with Postgres's real operator function.
+
+Only byte-exact predicates enter the hash index, and only types that map to order-preserving big-endian bytes (sign bit flipped for signed integers, dates, and timestamps, up to 8 KiB) enter the priority search tree. Deterministic non-`C` collations hash for equality but cannot enter the range tree, whereas `C` collation enters both. Predicates that cannot be indexed stay on a per-relation fallback scan list:
+
+| Index strategy | Predicates and types | Why |
+| --- | --- | --- |
+| Hash index (O(1) lookup) | Equalities (`=`) on `bool`, `int2/4/8`, `oid`, `date`, `timestamp`, `timestamptz`, `uuid`, `bytea`, deterministic `text`/`varchar` | Equal values always have identical bytes |
+| Priority search tree (O(log N + k)) | Ranges (`<`, `<=`, `>`, `>=`, `BETWEEN`, and `LIMIT` watermarks) on `int2/4/8`, `oid`, `date`, `timestamp`, `timestamptz`, `uuid`, `bytea`, and `C`-collation `text`/`varchar` | Order-preserving byte encoding (sign bit flipped for signed types), so stabbing queries return only overlapping intervals |
+| Fallback scan list (O(N)) | `= ANY`, `numeric` (`1.0 = 1.00`), `float` (`0 = -0`), `citext`, `bpchar`, `interval`, nondeterministic collations, domains, enums, bounds > 8 KiB | Cannot map to one hash bucket or byte-ordered interval, so each candidate is checked by its Postgres operator |
+
+Measuring text equality hashing against that fallback scan list (using a `text` domain with the same `texteq` operator so predicates land on the scan list) isolates the matching cost avoided on unrelated single-row commits.
 
 <MatcherScaleChart />
 
-Only byte-exact types enter the hash index, so equal values with different byte layouts can never be missed:
-
-| Index strategy | Types | Why |
-| --- | --- | --- |
-| Hash-indexed (O(1) lookup) | `bool`, `int2/4/8`, `oid`, `date`, `timestamp`, `timestamptz`, `uuid`, `bytea`, deterministic `text`/`varchar` | Equal values always have identical bytes |
-| Fallback scan list | `numeric` (`1.0 = 1.00`), `float` (`0 = -0`), `citext`, `bpchar`, `interval`, nondeterministic collations | Equal values can differ in bytes, so every candidate is checked by its Postgres operator |
-
-Large transactions past `logical_decoding_work_mem` (64 MB) are matched **as they stream**, grouped by subtransaction. Aborted transactions and rolled-back savepoints are dropped cleanly, keeping unrelated live queries at 1–9 ms during a 2,000,000-row bulk update instead of stalling for nearly 3 seconds at commit.
+Ordinary uncommitted or rolled-back transactions never reach logical decoding's commit callback. Large bulk transactions are matched as they stream rather than buffered until commit, grouped by subtransaction so aborted writes and rolled-back savepoints are discarded without stalling unrelated live queries.<Fn n={1} />
 
 ## Single-row updates
 
-Rerunning a 1,000-row query from scratch when one row changes wastes CPU scanning 999 untouched rows, yet writing a custom expression evaluator in C breaks down on joins, RLS, TOAST, generated columns, and collations. Instead, for queries where each output row comes from one driving table, Kyber's **delta path** rewrites the cached query to add one primary-key filter (`WHERE pk = $changed_key`) and runs that lookup through **Postgres's own executor**:
+Rerunning a large list query when one row changes wastes CPU scanning untouched rows. An earlier prototype evaluated changed tuples directly in C, but broke down on joins, RLS, TOAST, generated columns, and collations while saving little on large lists (~75 µs per write for both in an earlier 100-query prototype benchmark). Instead, Kyber's **delta path** injects a key filter (`WHERE pk = $changed_key`) into the driving table's `securityQuals` ahead of RLS policies so primary-key indexes stay usable even under non-leakproof policies, batching four or more keys into `= ANY($array)` and running the probe through Postgres's own executor.
 
 <DeltaPathDiagram />
 
-Because Postgres executes the single-row lookup under the subscriber's role and settings, filters, joins, RLS policies, output formatting, and collations match a full rerun exactly. Postgres's own sort operators place the returned row into the existing result, and any sort tie falls back to a full rerun.
+Executing the probe under the subscriber's role and settings keeps filters, joins, RLS, formatting, and collations identical to a full rerun. Merged rows are placed with Postgres's sort operators (falling back to a full run on ties). Grouped queries and window partitions use the same probe path, while single-table built-in aggregates with inverse transition functions maintain Postgres moving-aggregate states in memory and probe the group only when an inverse declines.
+
+Before probing on a primary, the worker flushes pending async commits and decodes up to the flush position so a probe never mixes an undecoded commit with cached rows. Without that flush, 115 of 125,303 states in Kyber's transfer oracle delivered half a transaction. On a standby, the worker bounds its snapshot against replay progress outside the transaction, and any non-MVCC-safe DDL (`TRUNCATE`, table-rewriting `ALTER TABLE`, or `ALTER TYPE`) forces a full rerun. Small 50-row lists save modestly (1.6×, and a cost rule keeps tiny queries on full reruns when cheaper), while full-rerun CPU climbs linearly even with a composite `(owner, id)` index that avoids sorting.
 
 <DeltaBenchChart />
 
-To make sure delta updates never drift from full reruns, Kyber continuously audits them in production:
+Retaining packed keys, sort values, and lookup indexes on the delta path adds worker memory relative to full-rerun hashes alone (~58% at 20 rows, ~83% at 100 rows). To catch any drift between delta results and full reruns, Kyber audits delta queries continuously.<Fn n={2} />
 
-<Callout title="Three layers of runtime verification" type="info">
+<Callout title="Verifying the delta path at runtime" type="info">
 
-1. **Probation:** Every newly classified query spends its first **64 changes** (`kyber.delta_probation`) running *both* the single-row update and a full rerun on the same snapshot, delivering the full rerun and comparing row hashes.
-2. **Periodic checks and idle scrubbing:** After probation, queries that took delta updates are full-rerun and verified every **60 seconds** (`kyber.delta_check_seconds`), and sooner during idle worker time (`kyber.delta_scrub_share`, default 2%).
-3. **Automatic circuit breaker:** Any mismatch logs a warning, immediately repairs every subscriber with a full rerun, and bans that statement from the delta path in shared memory until restart. You can also turn the feature off globally with `kyber.delta_path = off`.
+1. **Probation:** Every newly classified query spends an initial probation window running *both* the single-row probe and a full rerun on the same snapshot, delivering the full rerun and comparing row hashes.
+2. **Periodic checks and idle scrubbing:** After probation, queries on the delta path are rerun whole and checked on a regular interval, and sooner during idle worker time.
+3. **Disabling on mismatch:** Any mismatch logs a warning, immediately repairs every subscriber with a full rerun, and bans that statement from the delta path in shared memory until restart.
 
 </Callout>
 
-Not every query qualifies for single-row updates; the rest simply rerun whole.
+<Details summary="Delta-path eligibility and automatic full-rerun fallbacks" id="delta-path-eligibility">
 
-<Details summary="Which queries qualify for the delta path (and when it falls back)" id="delta-path-eligibility">
-
-The eligibility rules define the exact boundary of **row-independent queries**, where each output row maps to one row of a single driving table:
-
-- Single `SELECT` whose driving table appears once and is never on the nullable side of an outer join.
-- No aggregates (`SUM`, `COUNT`), window functions, `GROUP BY`, `DISTINCT`, set operations (`UNION`), CTEs (`WITH`), `OFFSET`, row locking, set-returning targets, or volatile functions.
-- Driving table has a valid unique-index replica identity (built-in or enum columns) included in the `SELECT` list.
-- Total `ORDER BY` over target columns, or no `ORDER BY` and no `LIMIT`, which makes the result a multiset: a changed row keeps its place and a new row goes last. (`ORDER BY ... LIMIT N` stays on the delta path as a window; rows sorting past the end are ignored, and if a delete leaves a gap inside a full window, Kyber falls back to a full rerun to pull in the next row.)
-
-Kyber automatically falls back to a full rerun whenever a non-driving (joined) table changes, DDL or `TRUNCATE` runs on a referenced table, a batch has enough changed keys that a full rerun is cheaper than probing them one by one, or a single-row lookup fails.
+| Query shape | Delta-path support | Falls back to full rerun |
+| --- | --- | --- |
+| Single-table & joined `SELECT` | Driving table with unique-index replica identity (or keyless table under `REPLICA IDENTITY FULL`); up to 4 joined tables; inlined CTEs; unordered multisets | `OFFSET`, row locking, set-returning targets, volatile functions, DDL/`TRUNCATE`, streamed bulk transactions |
+| `ORDER BY ... LIMIT N` | Treated as a bounded window; inserts/updates inside or past the window probe directly | `LIMIT ... WITH TIES`, or a delete leaving a gap inside a full window |
+| Correlated sublinks | Single-table sublinks equating a column via mergejoinable strict equality (row maps up to `kyber.delta_members`, 100k rows) | Multi-table sublinks, non-mergejoinable predicates, or maps exceeding `kyber.delta_members` |
+| Partitioned windows | Probed per partition; order-sensitive windows (`row_number()`, `lag()`) require a unique `NOT NULL` index covering `PARTITION BY` + `ORDER BY` | Unpartitioned windows, windows beside `GROUP BY`, or order-sensitive windows without a unique `NOT NULL` index |
+| `UNION` / `UNION ALL` | `UNION ALL` over matching single-column keys; `UNION` over byte-exact columns probed by value | Mixed `UNION`/`UNION ALL`, `NULL` rows in `UNION`, or joins inside arms |
+| `GROUP BY` & `DISTINCT` | Plain byte-exact grouping columns on one table (including aggregates over joins grouped on one preserved table); `DISTINCT` and `DISTINCT ON` under a total unique order | Grouping sets, changes to a joined table under an aggregate, `DISTINCT ON` with `LIMIT`, unscaled `numeric` |
+| Aggregates | Single-table built-ins maintained in memory via inverse transition functions (`COUNT`, int/numeric `SUM`/`AVG`, `BOOL_AND`/`BOOL_OR`, `VARIANCE`/`STDDEV`), plus byte-exact and declared-scale `numeric(p, s)` `MIN`/`MAX`; per-group probes for ordered `string_agg`, `array_agg`, `json_agg`, and float sums with a unique `NOT NULL` index matching `ORDER BY` | Unordered float sums or unordered `string_agg`/`array_agg`/`json_agg`, unscaled `numeric` `MIN`/`MAX`, custom aggregates, ungrouped non-maintained aggregates, or batches where probing costs more than a full rerun |
 
 </Details>
 
 ## Reruns and delivery
 
-When a query does need a full rerun, the worker batches up to 1,000 dirty queries (or 50 ms of work) inside one `REPEATABLE READ` transaction, running each query in a read-only subtransaction under its subscriber's role and settings.
+When queries do need a full rerun, the worker batches dirty subscriptions inside one `REPEATABLE READ` transaction, executing each query read-only under its subscriber's role and settings. On a primary, each query runs in a read-only subtransaction. On a physical standby, Postgres terminates any backend that hits a recovery conflict inside a subtransaction, so the worker opens no subtransactions; instead it isolates settings with GUC nest levels and shares one `REPEATABLE READ` snapshot per turn across safe plans until a user-defined function (which may open a cursor or take a lock only a rollback clears) or a recovery conflict forces a new transaction.
 
-- **Deduplication:** Subscriptions with the same SQL, parameters, role, and settings share one query and one rerun. One thousand clients watching the same chat room cost one rerun per message.
-- **Plan sharing and families:** Queries that differ only by parameters or placeholder settings (like `request.jwt.claims`) share one cached generic plan. When multiple dirty queries in a batch share that safe plan, Kyber runs them as a **family** inside one subtransaction and one executor setup, cutting rerun CPU by 2× to 4×.
-- **Zero-text diffing:** The worker never keeps row text between runs. It stores only a **128-bit keyed SipHash-2-4** per row (with a random per-worker key so crafted data cannot cause hash collisions), computing minimal add/remove/move edits in linear time.
-- **Shared-memory delivery:** Requests and row edits travel through a dynamic shared memory area (`kyber.delivery_memory`, 64 MB default) woken by condition variables—never heap tables. Because delivery writes zero WAL, allocates no transaction IDs, and leaves nothing for vacuum, it works identically on **read-only physical standbys** (Postgres 16 or later).
+- **Deduplication:** Subscriptions with the same SQL, parameters, role, and settings share one query and one rerun. A thousand clients watching the same room cost one rerun per message.
+- **Plan sharing and families:** Queries that differ only by parameters or placeholder settings (like `request.jwt.claims`) share one cached generic plan. Dirty queries on a plan calling only non-volatile built-ins (with no domain checks, CTEs, functions in `FROM`, or executor-start partition pruning) execute as a **family** inside one executor setup, capped at 256 queries, 5 ms, or 4 MB per batch.
+- **Row-hash diffing:** Off the delta path, the worker keeps no row text between runs, holding only a 128-bit keyed SipHash per row plus the read set's keys. It emits positional `add`, `remove`, and `move` wire edits with a greedy Fenwick-tree pass (O(n + m log n) for m moved rows); `kybersql` applies those frames, checks every batch against a running stream digest and monotonic sequence numbers, and emits keyed `added`, `changed`, and `removed` events.<Fn n={3} />
+- **Shared-memory delivery:** Requests and row edits travel through dynamic shared memory, with condition variables waking waiting backends. Delivery writes zero WAL, allocates no transaction IDs, and leaves nothing for vacuum, so it works identically on read-only physical standbys. When `kyber.next()` sleeps outside an explicit transaction block at `READ COMMITTED`, it drops its snapshot and `xmin` while waiting so long-polling clients do not hold back `VACUUM`.<Fn n={4} />
 
-On the client side, `kybersql` verifies every batch against a running **64-bit FNV-1a digest** (row count, XOR of row hashes, plus first and last row hashes) and monotonic delivery numbers. Any dropped frame or mismatch triggers a transparent resync.
+Because diffing happens inside Postgres, every matching commit sends only the changed row over the wire rather than refetching the entire result set, even when every write matches an active subscription.
 
-For read-your-writes consistency, `live.sync()` and `live.awaitTxId(txid)` read `kyber.position()` (the flushed WAL position past all committed transactions) and wait for the worker to pass it. Per-subscription progress floors ensure a single throttled or lock-delayed query never blocks `sync()` for unrelated live queries.
+<NetworkBytesChart />
+
+For read-your-writes barriers, `live.awaitTxId(txid)` normally resolves in zero extra round-trips from the worker's sliding 64-XID commit-proof bitmask (bit *i* proving decoded commit `newest - i`, falling back to a transaction status and LSN check when needed), while `live.sync()` waits until decoding passes the flushed WAL position and any queued catalog invalidation sweep. Progress floors are tracked per subscription, so a slow or throttled query does not stall barriers on unrelated subscriptions. Worker restarts or slot invalidation bump the worker `epoch` and resync every client; evicting a stalled client channel advances only that channel's `lease`, leaving other clients undisturbed.
 
 ## Strict refusals
 
-If a query depends on state that no Postgres commit reports, Kyber refuses it with a clear `LiveError` instead of silently serving stale rows:
+If a query depends on state that no Postgres commit reports, Kyber refuses it with a `LiveError` naming the reason:
 
 ```ts
-// ❌ Refused: clock values change with no write
+// Refused: clock values change with no write
 await sql.watch`select id from sessions where expires_at > now()`;
 // LiveError: The query calls now(), whose value changes with no write,
 // so no commit can say when its result changes
 
-// ❌ Refused: unlogged tables write no WAL until tracked
+// Refused: unlogged tables write no WAL until tracked
 await sql.watch`select * from scratch_cache`;
 // LiveError: The query reads public.scratch_cache, an unlogged table,
 // whose changes logical decoding does not report:
 // select kyber.track('public.scratch_cache') tracks it
 ```
 
-Kyber walks both the planned query and PL/pgSQL simple expressions to catch and refuse non-deterministic inputs:
+Kyber walks the planned query (and checks clock, random, and session functions in PL/pgSQL simple expressions) to refuse unobserved or time-dependent inputs:
 
 | Category | Examples | Why refused |
 | --- | --- | --- |
 | Clocks & randomness | `now()`, `CURRENT_TIMESTAMP`, date literals like `'now'` or `'today'`, `random()`, `gen_random_uuid()`, `uuidv7()` | Results change with time or every call without a commit |
 | Unlogged / non-WAL relations | Untracked unlogged tables (enable with `kyber.track()`), temporary tables, materialized views, foreign tables, sequences, system catalogs | Logical decoding does not emit row changes for them |
-| Side effects & unobserved reads | Writes, `nextval()`, `dblink`, `pg_stat_*`, volatile C functions (`lo_get()`, `pg_relation_size()`), `TABLESAMPLE` | Either mutates state or reads data outside the executor |
+| Side effects, session state & unobserved reads | Writes, `nextval()`, `txid_current()`, `pg_backend_pid()`, `dblink`, `pg_stat_*`, volatile C functions (`lo_get()`, `pg_relation_size()`), `TABLESAMPLE` | Mutates state, depends on caller session state, or reads data outside the executor |
 
-That strictness also affects how Row-Level Security policies handle expiring credentials:
+<Callout title="Row-level security with JWT claims and expiring sessions" type="info">
 
-<Callout title="Row-Level Security with JWT claims and expiring sessions" type="info">
-
-Standard RLS policies reading `current_setting('request.jwt.claims', true)` or `auth.uid()` work out of the box via `db.as({ role, settings })`, and thousands of user identities share a single cached plan. However, putting `expires_at > now()` inside an RLS policy *will* be refused—because no database commit fires when a token expires. Enforce session or JWT expiration in your app server and call `live.close()` when it expires; for sliding time windows, pass a fixed timestamp parameter (`WHERE created_at > $1`) and resubscribe on a schedule.
+RLS policies reading `nullif(current_setting('request.jwt.claims', true), '')` or `auth.uid()` work with `sql.as({ role, settings })` (`nullif` handles Postgres retaining placeholder settings as empty strings across runs). Putting `expires_at > now()` inside an RLS policy is refused because no commit fires when a token expires. Enforce session or JWT expiration in your app server and call `live.close()` when it expires; for sliding time windows, pass a fixed timestamp parameter (`WHERE created_at > $1`) and resubscribe on a schedule.
 
 </Callout>
 
 ## Performance
 
-Because matching and diffing happen inside Postgres, only changed rows cross the network. On a 10,000-row table with 1,002 single-row updates where 12 hit a subscriber's filter, Kyber sends **100× fewer bytes** than table-level logical replication (`pgoutput`):
+All numbers below are from a single Kyber worker on Postgres 18.6–18.7:
 
-<NetworkBytesChart />
-
-Summary of key measurements on a single worker:
-
-| Benchmark | Baseline | Kyber | Result |
+| Benchmark | Baseline | Kyber | Notes |
 | --- | --- | --- | --- |
-| Network traffic (1 KB rows, 12 of 1,002 matching) | 1,212 KB (`pgoutput`) | **12.2 KB** | **100× less bandwidth** |
-| Commit to event latency (100–10,000 live queries) | ~12 ms (10 ms poll loop) | **0.5–0.8 ms** median | **Sub-millisecond** |
-| Unrelated write CPU (10,000 live `text = $1` queries) | 3.0–3.9 ms | **0.04–0.05 ms** | **~75× less CPU** |
-| 1,000-row list update (single-row delta path vs. full rerun) | ~1,054 µs/write | **~73 µs/write** | **14× less CPU** |
-| 5,000 RLS chat identities, 1 new message (families vs. per-identity plans) | 78 µs/rerun, 151 MB | **18 µs/rerun, 45 MB** | **4.3× less CPU, 3.4× less RAM** |
-| Worker memory per 20-row live query | — | **13–15 KB** | **~4,400–5,200 queries per 64 MB** |
+| Wire traffic per matching update (1,000-row list, ~60 B titles) | 75.2 KB (full SQL refetch) | **0.40 KB** | 186× less server-to-client traffic |
+| Commit-to-event latency (100–10,000 queries, quiet load) | ~12 ms (10 ms poll loop) | **0.3–0.4 ms** p50 (**0.8–1.7 ms** p99) | Sub-millisecond median |
+| High-write auto-batching (7,000 writes/s, 10,000 queries) | 37 µs/write (unbatched) | **17 µs/write**, **3.9 ms** p50 (**6.4 ms** p99) | 2.2× less worker CPU |
+| Read-set matching ablation (10,000 `owner = $1` text queries) | 2.02 ms/write (linear scan) | **0.012 ms/write** | 168× less matching CPU |
+| 1,000-row list update (keyed probe vs. full rerun, `(owner, id)` index) | 631 µs/write | **59 µs/write** | 10.7× less worker CPU |
+| 5,000 RLS chat identities, 1 message (families vs. per-identity plans) | 390 ms total (78 µs/id), 151 MB | **90 ms total (18 µs/id), 45 MB** | 4.3× less CPU, 3.4× less RAM |
+| Worker memory per 20-row live query (off / on delta path) | — | **9.7 KB** / **15.3 KB** tracked (OS RSS ~1.5×) | ~6,800 / ~4,300 queries per 64 MB |
+| OLTP writer WAL cost (`wal_level = logical` vs. `replica`) | 1× WAL bytes | **1.15×** (10 B rows) to **6.8×** (`int` update beside 1 KB text) | Paid on `UPDATE`s |
 
-<Details summary="Measurement setup and tuning notes" id="benchmark-setup">
+Under sustained write bursts, automatic 5 ms pass batching trades ~4 ms of median latency to more than halve worker CPU while dropping back to zero delay on quiet workloads. On the write path, `wal_level = logical` logs the full new tuple on every `UPDATE` (past each page's first full-page image) rather than only changed bytes, which explains the up-to-6.8× WAL increase on narrow updates beside wide text columns versus 1–3% on `INSERT`s.
 
-- Measured on an Apple M1 Max against local Postgres instances (`kybersql/bench/bytes.ts`, `scale.ts`, and `docs/design.md` benchmarks).
-- **High-write batching:** By default, `kyber.pass_gap_ms = -1` (auto) waits up to 5 ms between passes once worker passes take a fifth of a core or more and batch multiple commits, cutting worker CPU by ~50% at high write rates and dropping back to 0 ms below 8% CPU or on single-commit workloads (`0` disables waiting).
-- **Logical WAL overhead:** At `wal_level = logical`, Postgres logs the full new row on `UPDATE` instead of only changed bytes (for example, ~5.8× more WAL bytes on an `int` update next to a 1 KB text column).
+The three scaling curves were measured on Postgres 18.7 on an Apple M1 Max with [`kybersql/bench/whitepaper.ts`](https://github.com/reylosql/kyber/blob/main/kybersql/bench/whitepaper.ts). CPU curves report the median of 3 runs per point, wire bytes average 20 matching updates on counted Postgres TCP sockets, and the delta and wire benchmarks use composite `(owner, id)` indexes with `kyber.pass_gap_ms = 0` and periodic checks off to isolate per-operation cost. The remaining rows come from `kybersql/bench/` measurements in [design.md](https://github.com/reylosql/kyber/blob/main/docs/design.md) on Postgres 18.6–18.7 (Apple M1 Max, and an 8-vCPU VM for the per-query memory breakdown).
+
+<Details summary="Auto-batching tuning and sparse-table pgoutput comparison" id="benchmark-setup">
+
+- **Auto-batching under load:** Under default `kyber.pass_gap_ms = -1` (auto), the worker waits up to 5 ms between passes once passes exceed a fifth of a core (and at least 5% of recent passes receive two or more commits) to batch concurrent writes, roughly halving worker CPU under sustained load and dropping back to 0 ms on quiet workloads.
+- **Unrelated-write filtering vs. `pgoutput`:** On sparse multi-tenant tables where a subscriber watches 1% of rows (`kybersql/bench/bytes.ts`), filtering inside Postgres also drops the other 99% of commits before they leave the server (12 KB vs. 1.2 MB across 1,002 updates of 1 KB rows). Postgres 15+ `CREATE PUBLICATION ... WHERE` row filters can filter static single-table predicates server-side, but require static DDL and (for publications covering `UPDATE` or `DELETE`) replica-identity filter columns without joins or RLS.
 
 </Details>
 
-## Frequently asked questions
+## Deployment and trade-offs
 
-Full internal design notes and benchmark methodology live in [design.md](https://github.com/reylosql/kyber/blob/main/docs/design.md), and the API reference is in [Docs](/docs).
+Running inside Postgres removes external services, but it also puts the worker inside Postgres's failure domain, memory budget, and WAL lifecycle.
 
-<Accordions>
-<Accordion title="Can I use Kyber on managed Postgres (RDS, Supabase, Neon, Cloud SQL)?" id="faq-managed-postgres">
+### Hosting and standbys
 
-Today Kyber requires self-hosted Postgres 14 or later because managed hosts only load extensions from their own allowlists. We plan to pursue getting Kyber approved across the major managed Postgres providers, though approval is never guaranteed.
+Kyber runs on self-hosted Postgres 14 or later, since managed hosts load only extensions from their own allowlists. Postgres 14–18 require `wal_level = logical` (a server restart). On a Postgres 19 primary, `CREATE EXTENSION kyber` is the entire install; Postgres enables logical WAL automatically on the first live query even at `wal_level = replica`.<Fn n={5} />
 
-On self-hosted Postgres, `CREATE EXTENSION kyber` is the entire install—and on Postgres 19, even `wal_level = replica` switches logical WAL on automatically on the first live query with no server restart. Adding `shared_preload_libraries = 'kyber'` is optional, reserving ~83 KB of shared memory to unlock instant `DROP DATABASE` and sub-millisecond commit wakeups on older Postgres versions.
+On Postgres 16 or later, pointing `kybersql`'s `watchUrl` at a read-only physical standby moves the worker, its logical slot, and any extension crash risk off the primary while `sync()` and `awaitTxId()` still anchor to the primary's WAL position. Because a standby's `effective_wal_level` mirrors its primary, standby offloading still requires `wal_level = logical` (or an active logical slot) on the primary, and quiet primaries use `kyber.log_standby_snapshot()` so initial standby slot creation does not block. Tracked unlogged tables (whose writes do not replicate to standbys) and live feeds require the primary.
 
-</Accordion>
-<Accordion title="Does Kyber sync directly to the browser?" id="faq-browser-sync">
+### Failure modes and resource bounds
 
-Not yet. Today Kyber is a server-side driver feature (`kybersql`): your backend holds the live queries and pushes events to browsers over your own reactive transport—Server-Sent Events, WebSockets, or whatever RPC layer you already run—using your own auth checks. We have work cooking to enable browser-direct live queries in the future.
+Because Kyber hooks planner, executor, function-call, and utility internals across Postgres 14–19 and interacts directly with `ereport(ERROR)` (`siglongjmp`) unwinding, it is implemented in C with standard PGXS (`make && make install`) rather than Rust FFI. Like any Postgres C background worker, an abnormal exit (segfault or OOM kill) makes the postmaster terminate every session and run crash recovery. Crash risk is hardened against Postgres 14–19 with an ASan/UBSan fuzzing and regression harness<Fn n={6} />, and production clusters can isolate extension crashes from the primary by offloading the worker to a physical standby.
 
-</Accordion>
-<Accordion title="Does disabling parallel plans and index-only scans hurt query performance?" id="faq-disabled-plans">
+Creating the worker's temporary logical slot blocks until any in-flight transaction holding an XID across the cluster (including prepared transactions) finishes (on an idle Postgres 19 server, cold slot creation and the first result take 12–22 ms, plus however long the longest open write transaction stays in flight). While active, the slot retains WAL up to `max_slot_wal_keep_size`, and enabling `hot_standby_feedback` on a standby can hold back primary `VACUUM` during slow reruns.
 
-Usually not, and both settings apply *only* inside a live query's subtransaction—never to normal queries on your database.
+Because one serial worker serves every live query in a database, slow reruns can delay decoding until they finish or time out. `kyber.rerun_lock_timeout` keeps `ALTER TABLE` lock queues from stalling unrelated queries, `kyber.rerun_max_share` caps one query's CPU share, and `kyber.rerun_timeout` cancels runaway reruns (exiting the worker cleanly if an uninterruptible C call ignores it, so clients resync and the next worker refuses that query).
 
-- **Parallel plans** spin up multiple OS workers for huge analytical scans; live queries are meant to be fast app queries (capped at 10,000 rows by default) running on a single-core worker, so parallel workers rarely help anyway.
-- **Index-only scans** skip fetching the table's heap page when every selected column sits in the index. For typical live results (10–1,000 rows hot in shared buffers), fetching the heap tuple to read the primary key adds microseconds, and single-row delta updates skip full scans altogether. You would only feel it on a large covering-index aggregation over cold pages.
+Stalled readers are isolated separately by evicting idle channels from dynamic shared memory. For memory bounds, hitting the cgroup-aware `kyber.max_worker_memory` refuses new subscriptions and ends growing queries after shedding delta-path metadata first; automatic worker recycling (at most once every 10 minutes) reclaims permanent Postgres process caches and anonymous RSS (`RssAnon`) outside live queries.
 
-</Accordion>
-<Accordion title="Why is the extension written in C instead of Rust?" id="faq-c-vs-rust">
+## Related work
 
-Rust (`pgrx`) is great for extensions that mostly expose SQL functions, but Kyber lives deep inside Postgres's private internals where Rust buys far less safety and adds real friction:
+Existing reactive query systems split into in-database triggers and notifications, external streaming IVM engines, reactive databases with runtime read sets, and WAL-based sync services:
 
-- **Deep internal hooks:** Kyber plugs into Postgres's planner, executor, function-call, and utility hooks, runs an in-process logical decoding plugin (`ReorderBuffer` and `SnapBuild`), rewrites `Query` parse trees, and manages dynamic shared memory (`DSA`, `LWLock`, `ConditionVariable`). In `pgrx`, nearly all of that becomes `unsafe` FFI around raw C structs whose layouts shift across Postgres 14 through 19.
-- **Error unwinding:** Postgres throws errors via C `siglongjmp` (`ereport(ERROR)`), which skips Rust `Drop` destructors unless wrapped carefully across every FFI boundary.
-- **Simpler distribution and vetting:** Pure C builds with standard PGXS (`make && make install`) with no Rust toolchain required, which makes packaging and managed-host security review much more straightforward.
+<RelatedWorkTable />
 
-To harden the C code, Kyber runs a dedicated crash hunt (`extension/test/hunt/`) compiling Postgres with assertions, AddressSanitizer, and UBSan against Postgres's full regression suite, hostile inputs, cache-discard tests, memory-leak soaks, and a mutation-tested fuzzer.
+**In-database notifications and trigger IVM.** Oracle CQN and SQL Server `SqlDependency` only signal invalidation, leaving the app to refetch; SQL Server inherits indexed-view query limits, while Oracle drops to coarse object notifications on VPD/RLS tables in best-effort mode. Postgres `LISTEN`/`NOTIFY` works with any SQL but requires manual triggers and serializes notifying commits on a global lock. `pg_ivm` maintains static non-RLS materialized views synchronously inside the writing transaction, adding OLTP write latency without client push.
 
-</Accordion>
-<Accordion title="Can I keep live-query load off my primary database?" id="faq-standby">
+**External streaming IVM and dataflow caches.** Materialize (Differential Dataflow) and Feldera (DBSP) compute algebraic Z-set deltas in separate stateful clusters and beat Kyber on continuous analytics over high-write multi-table joins, trading away in-place state and native RLS. Noria and ReadySet cache query outputs via partially stateful WAL dataflow for read acceleration rather than live push.
 
-Yes. On Postgres 16 or later, you can run the entire Kyber worker and its logical slot on a **physical standby** (`postgres(primaryUrl, { watchUrl: standbyUrl })`). That moves worker CPU, memory, WAL retention, and any extension crash risk off the primary, while `sync()` and `awaitTxId()` still read the target WAL position from the primary so clients wait for the standby to catch up.
+**Reactive databases with runtime read sets.** Convex uses the same runtime index-range invalidation model inside its own database and TypeScript runtime, following RethinkDB changefeeds and Meteor's MongoDB oplog tailing. Kyber brings runtime read sets inside Postgres for arbitrary SQL and RLS, adding checked executor-backed probes so large results do not rerun whole.
 
-</Accordion>
-<Accordion title="What are the main limitations today?" id="faq-limitations">
+**Realtime and sync services for Postgres.** Supabase Realtime (*Postgres Changes*) evaluates RLS per subscriber per event on one Elixir thread. Electric serves CDN-cacheable shape logs (including `WHERE` subqueries) and Rocicorp Zero maintains a `zero-cache` SQLite replica with ZQL IVM for offline-first optimistic clients; both work on managed Postgres. Hasura multiplexes GraphQL subscriptions over a 1 s poll loop, and Neon Realtime provides managed live SQL on Neon with server-sealed capability tokens instead of RLS.
 
-- **One serial worker per database:** Decoding WAL and rerunning queries currently share one process per database, so a slow rerun holds back the slot's decode position until it completes or hits `kyber.rerun_timeout`. Splitting decoding into its own process is on the roadmap.
-- **Heavy, high-write aggregations over joins:** A `SUM()` or `COUNT()` grouped by one table's columns is kept by group. An aggregate over a join reruns whole on every commit to a joined table, and so does a sum of floats or a `string_agg()`. If your core workload is continuous analytics over joins of millions of hot rows, an incremental view maintenance engine like Materialize or `pg_ivm` is a better fit.
-- **When staleness is fine:** If a view can lag by a few seconds, polling or refetching after your own writes is simpler and adds zero new moving parts.
+## Conclusion
 
-</Accordion>
-</Accordions>
+Observing scans inside the executor and routing changed-key probes back through it keeps live queries (full deterministic SQL, roles, and RLS included) inside unmodified Postgres. That choice gives up managed-host compatibility and process isolation (unless the worker runs on a physical standby); in return, there is no second state store to keep in sync, quiet commits land in under a millisecond, and only changed rows cross the wire.
+
+Splitting WAL decoding out of the serial rerun worker (so slow queries cannot delay commit matching) and extending delta-path maintenance to writes on joined tables under aggregates remain future work. Full internal design notes and implementation benchmarks are in [design.md](https://github.com/reylosql/kyber/blob/main/docs/design.md).
+
+<Footnotes>
+<Footnote n={1}>
+Transactions exceeding <code>logical_decoding_work_mem</code> (64 MB default) switch to streaming mode automatically. In benchmarks against a 2,000,000-row bulk update on an unwatched table, streaming kept unrelated live queries at 1–6 ms right after commit (vs. 2.6–2.9 s unstreamed) and 3–9 ms median while writing (32–134 ms worst vs. 3.3–4.1 s).
+</Footnote>
+<Footnote n={2}>
+Probation defaults to 64 changes (<code>kyber.delta_probation</code>), periodic verification to 60 seconds (<code>kyber.delta_check_seconds</code>), and idle scrubbing to 2% of worker time (<code>kyber.delta_scrub_share</code>). The path can be disabled globally with <code>kyber.delta_path = off</code>.
+</Footnote>
+<Footnote n={3}>
+Row hashes use 128-bit keyed SipHash-2-4 with a random per-worker key so crafted data cannot provoke collisions. Client-side batch integrity uses unkeyed 64-bit FNV-1a per-row hashes, tracking row count, the XOR across all rows, and the first and last row hashes (because XOR is commutative, an isolated interior swap without other corruption goes undetected by the client digest).
+</Footnote>
+<Footnote n={4}>
+The delivery queue lives in a dynamic shared memory area sized by <code>kyber.delivery_memory</code> (64 MB default). Physical standby support requires Postgres 16 or later.
+</Footnote>
+<Footnote n={5}>
+Adding <code>shared_preload_libraries = &apos;kyber&apos;</code> is optional; it enables <code>DROP DATABASE</code> without stopping the worker first, cross-database commit filtering, row-level matching on tracked unlogged tables, async-commit tracking, and sub-millisecond commit wakeups on older Postgres versions.
+</Footnote>
+<Footnote n={6}>
+The repository includes a crash hunt (<code>extension/test/hunt/</code>) that compiles Postgres with assertions, AddressSanitizer, and UBSan against Postgres&apos;s full regression suite, hostile inputs, cache-discard tests, memory-leak soaks, and a mutation-tested fuzzer.
+</Footnote>
+</Footnotes>

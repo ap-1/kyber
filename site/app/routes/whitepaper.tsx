@@ -1,7 +1,8 @@
 import { loadPage } from 'docs-kit/page';
 import { pageLoader } from 'docs-kit/page.server';
 import { siteMeta } from 'docs-kit/site';
-import { use, useEffect, useState } from 'react';
+import { AlertTriangle, Database, Info, Plug, Scale } from 'lucide-react';
+import { use, useEffect, useState, type ReactNode } from 'react';
 import type { Route } from './+types/whitepaper';
 import { Brand } from '@/components/brand';
 import { getMDXComponents } from '@/components/mdx';
@@ -104,6 +105,32 @@ export default function Whitepaper({ loaderData }: Route.ComponentProps) {
   const baseComponents = getMDXComponents();
   const components = {
     ...baseComponents,
+    Callout: ({
+      title,
+      type = 'info',
+      children,
+    }: {
+      title?: string;
+      type?: 'info' | 'idea' | 'success' | 'warn' | 'warning' | 'error';
+      children: ReactNode;
+    }) => {
+      const warns = type === 'warn' || type === 'warning' || type === 'error';
+      const label = title ?? (warns ? 'Warning' : 'Note');
+      const parts = label.split('`').map((part, i) => (i % 2 ? <code key={i}>{part}</code> : part));
+      return (
+        <aside className="dk-callout" data-type={warns ? 'warning' : 'info'}>
+          <div className="dk-callout-head">
+            {warns ? (
+              <AlertTriangle strokeWidth={1.75} aria-hidden="true" />
+            ) : (
+              <Info strokeWidth={1.75} aria-hidden="true" />
+            )}
+            <span>{parts}</span>
+          </div>
+          <div className="dk-callout-body">{children}</div>
+        </aside>
+      );
+    },
     h2: ({ id, children, ...rest }: React.ComponentProps<'h2'>) => (
       <h2 id={id} {...rest}>
         {id ? (
@@ -152,12 +179,32 @@ export default function Whitepaper({ loaderData }: Route.ComponentProps) {
       <div className="wp-shell">
         <article className="wp-article">
           <header className="wp-header">
-            <h1 className="wp-title">In-Process Live Queries for Postgres</h1>
-            <p className="wp-deck">
-              Runtime index-range tracking, in-process logical decoding, and single-row delta updates inside a Postgres extension.
+            <h1 className="wp-title">{loaderData.title}</h1>
+            <p className="wp-deck">{loaderData.description}</p>
+            <p className="wp-byline">
+              {site.author ? (
+                <>
+                  <a href={site.author.url}>{site.author.name}</a>
+                  <span className="wp-byline-sep" aria-hidden="true">/</span>
+                </>
+              ) : null}
+              <time dateTime="2026-12">December 2026</time>
             </p>
             <div className="wp-meta">
-              <span>Kyber 0.1 for Postgres 14–19</span>
+              <div className="wp-meta-items">
+                <span className="wp-meta-item">
+                  <Database strokeWidth={1.75} aria-hidden="true" />
+                  <span>Postgres 14–19</span>
+                </span>
+                <span className="wp-meta-item">
+                  <Plug strokeWidth={1.75} aria-hidden="true" />
+                  <span>C extension</span>
+                </span>
+                <span className="wp-meta-item">
+                  <Scale strokeWidth={1.75} aria-hidden="true" />
+                  <span>MIT license</span>
+                </span>
+              </div>
               <a href={loaderData.markdown}>View Markdown</a>
             </div>
           </header>
@@ -169,11 +216,8 @@ export default function Whitepaper({ loaderData }: Route.ComponentProps) {
           </div>
 
           <footer className="wp-foot">
-            <span>Kyber — Live queries for Postgres.</span>
-            <div className="wp-foot-links">
-              <a href="/docs">Read the documentation →</a>
-              <a href={site.repo}>reylosql/kyber</a>
-            </div>
+            <span>Kyber — live queries for Postgres.</span>
+            <a href="/docs">Read the docs →</a>
           </footer>
         </article>
 
@@ -201,13 +245,6 @@ export default function Whitepaper({ loaderData }: Route.ComponentProps) {
               <GitHubIcon />
               <span>reylosql/kyber</span>
             </a>
-            <svg className="wp-star-note" viewBox="0 0 170 78" fill="none" aria-hidden="true">
-              <text x="58" y="56" transform="rotate(-4 58 56)">
-                Leave a star!
-              </text>
-              <path d="M 50 51 C 28 54, 18 32, 18 6" />
-              <path d="M 11 16 L 18 6 L 25 17" />
-            </svg>
           </div>
         </aside>
       </div>
