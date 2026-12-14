@@ -319,6 +319,7 @@ On the commit ring, a change reaches a query through the WatchLocks its last run
   - A caller of `KyberWatchCommitRecord` or `KyberWatchAppendRecord` handles -1, which means some locks found no room: the worker hears the run's tables whole (`ring_coarse_hits`), or the probe's (`ring_delta_note_probed`), and `kyber.watch_exec` refuses.
   - A table is compared with a run's tables (`watched_rels`) as the table, never its index.
   - A row the filter refuses keeps its key until the next run wherever the scan could have read it (`hybrid_filter_read`).
+  - A filter term that no condition of the scan gives, the statement's own LIMIT watermark (`hybrid_watermark`), holds only while nothing but a run moves the window's last row past it: a row that leaves a full window sends its query to a run.
   - Until a query's next run takes WatchLocks, every change to a table its last run read names its commit to it (`ring_pending_watch`).
 
 ## Values and arguments
