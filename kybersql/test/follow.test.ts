@@ -53,17 +53,35 @@ describe("events from the worker's edits", { skip }, () => {
 
     let next = 1000;
     let dropped = 0;
+    // Losses so far by subscription. The worker can deliver a commit's bodies in one order every time, as the commit ring does, so each loss goes to a subscription that has lost the fewest, not to whichever comes first. A subscription made again after a loss has a number of its own, and takes the count of the one it replaces.
+    const lost = new Map<number, number>();
+    let replacing: number | undefined;
     for (let round = 0; round < 220; round++) {
       if (round % 9 === 4) {
         // The next body with edits is lost: the delivery numbers catch it, and the subscription is made again.
         let done = false;
-        faults.body = (_, body) => {
-          if (done || !Array.isArray(body.edits) || (body.edits as unknown[]).length === 0) return body;
+        faults.body = (sub, body) => {
+          if (!lost.has(sub)) {
+            lost.set(sub, replacing ?? 0);
+            replacing = undefined;
+          }
+          if (!Array.isArray(body.edits) || (body.edits as unknown[]).length === 0) return body;
+          const n = lost.get(sub)!;
+          if (done || n > Math.min(...lost.values())) return body;
           done = true;
           dropped++;
+          lost.delete(sub);
+          replacing = n + 1;
           return null;
         };
-      }
+      } else
+        faults.body = (sub, body) => {
+          if (!lost.has(sub)) {
+            lost.set(sub, replacing ?? 0);
+            replacing = undefined;
+          }
+          return body;
+        };
       const ids = ((await sql.query<{ id: number }>("select id from follow_rows")) as { id: number }[]).map((r) => r.id);
       const pick = () => ids[random(ids.length)]!;
       await sql.transaction(async (tx) => {

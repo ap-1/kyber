@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { Postgres } from "./reference/index.ts";
-import { dropWithWorker, liveSkip, raceWorkerStart, Reader } from "./helpers.ts";
+import { decodeLogically, dropWithWorker, liveSkip, raceWorkerStart, Reader } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skipped = await liveSkip(url);
@@ -59,6 +59,8 @@ describe("the worker's slot", { skip: skipped }, () => {
 
     before(async () => {
       sql = await fresh(name);
+      // A stream is logical decoding's: the commit ring hands a transaction over whole when it commits.
+      await decodeLogically(sql, admin, name);
       await admin.query(`alter database ${name} set logical_decoding_work_mem = '64kB'`);
       await admin.query(`alter database ${name} set kyber.rerun_timeout = 10000`);
       await admin.query(`alter database ${name} set kyber.rerun_max_share = 100`);

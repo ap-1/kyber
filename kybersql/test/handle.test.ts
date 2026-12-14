@@ -6,7 +6,7 @@ import { after, before, describe, test } from "node:test";
 import { type StandardQueryV1 } from "../src/index.ts";
 import { Postgres } from "./reference/index.ts";
 import { faults } from "../src/live.ts";
-import { dropWithWorker, later, liveSkip, Reader, sleep } from "./helpers.ts";
+import { dropWithWorker, later, liveSkip, onRing, Reader, sleep } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skip = await liveSkip(url);
@@ -56,6 +56,9 @@ describe("a live query's handle", { skip }, () => {
     await db.query("insert into st values (1, 0)");
     const live = await db.watch<{ id: number; v: number }>("select id, v from st order by id");
     assert.equal(live.status, "live");
+    const ring = await onRing(db);
+    const worker = async () => JSON.parse(((await db.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s).worker as number;
+    const ended = await worker();
     // A transaction with an xid, open in another database, as the worker ends: the worker that takes its place has no slot until that transaction ends, however long it stays open, and runs nothing until then.
     let release!: () => void;
     const held = new Promise<void>((resolve) => (release = resolve));
@@ -65,13 +68,23 @@ describe("a live query's handle", { skip }, () => {
       await held;
     });
     try {
-      // The listener's wait in flight lasts five seconds at most, and its answer says the worker is another.
-      for (const until = Date.now() + 20_000; live.status === "live" && Date.now() < until; ) await sleep(50);
-      assert.equal(live.status, "connecting");
-      await db.query("update st set v = 1 where id = 1");
-      await sleep(1500);
-      assert.deepEqual(live.data, [{ id: 1, v: 0 }], "no worker has run the query since");
-      assert.equal(live.status, "connecting", "and its status says so");
+      if (ring) {
+        // On the commit ring a worker needs no slot, so the open transaction holds its successor back from nothing: it takes the live query, and the update reaches it while that transaction is still open.
+        await db.query("update st set v = 1 where id = 1");
+        await live.sync({ timeout: 20_000 });
+        assert.deepEqual(live.data, [{ id: 1, v: 1 }]);
+        assert.notEqual(await worker(), ended, "another worker made it");
+        for (const until = Date.now() + 10_000; live.status !== "live" && Date.now() < until; ) await sleep(50);
+        assert.equal(live.status, "live");
+      } else {
+        // The listener's wait in flight lasts five seconds at most, and its answer says the worker is another.
+        for (const until = Date.now() + 20_000; live.status === "live" && Date.now() < until; ) await sleep(50);
+        assert.equal(live.status, "connecting");
+        await db.query("update st set v = 1 where id = 1");
+        await sleep(1500);
+        assert.deepEqual(live.data, [{ id: 1, v: 0 }], "no worker has run the query since");
+        assert.equal(live.status, "connecting", "and its status says so");
+      }
     } finally {
       release();
       await open;

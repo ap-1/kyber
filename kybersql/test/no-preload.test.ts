@@ -26,6 +26,8 @@ describe("no preload: CREATE EXTENSION is the whole install", { skip: skipped, c
   let port = 0;
   let admin: Postgres;
   let keepLog = false;
+  // The patched Postgres's commit ring (Gear 2): its default install reads no WAL and holds no slot.
+  let ring = false;
   const clients: Postgres[] = [];
   const databases: string[] = [];
   const client = (...args: ConstructorParameters<typeof Postgres>): Postgres => {
@@ -72,6 +74,7 @@ describe("no preload: CREATE EXTENSION is the whole install", { skip: skipped, c
     const probe = new Postgres(url!, { max: 1 });
     bin = (await probe.query<{ setting: string }>("select setting from pg_config where name = 'BINDIR'"))[0]!.setting;
     version = Number((await probe.query<{ v: string }>("select current_setting('server_version_num') as v"))[0]!.v) / 10000 | 0;
+    ring = (JSON.parse((await probe.query<{ c: string }>("select kyber.core_info() as c"))[0]!.c) as { core_hooks: boolean }).core_hooks;
     await probe.end();
     port = await freePort(Number(new URL(url!).port) + 70);
     dir = `/tmp/kyber-no-preload-${port}`;
@@ -116,10 +119,15 @@ describe("no preload: CREATE EXTENSION is the whole install", { skip: skipped, c
     await writer.query("select 1");
     const live = await sql.watch<{ v: number }>("select v from t where id = 1", []);
     assert.deepEqual(live.data, [{ v: 0 }]);
-    if (version >= 19) assert.equal(await effective(), "logical");
-    const [slot] = await slots();
-    assert.equal(slot?.temporary, true);
-    assert.equal(slot?.active, true);
+    if (ring) {
+      // On the commit ring the worker reads commits from shared memory: no slot.
+      assert.deepEqual(await slots(), []);
+    } else {
+      if (version >= 19) assert.equal(await effective(), "logical");
+      const [slot] = await slots();
+      assert.equal(slot?.temporary, true);
+      assert.equal(slot?.active, true);
+    }
     assert.equal((await server(sql)).preloaded, false);
     const reader = new Reader(live);
     await reader.next();
@@ -151,7 +159,7 @@ describe("no preload: CREATE EXTENSION is the whole install", { skip: skipped, c
     // And with no client: the first thing the restarted server shows is no slot, and logical WAL off.
     const second = await fresh();
     const gone = await second.sql.watch<{ v: number }>("select v from t where id = 5", []);
-    assert.equal((await slots()).length, 1);
+    assert.equal((await slots()).length, ring ? 0 : 1);
     await admin.end().catch(() => {});
     pg(["-m", "fast", "restart"]);
     void gone.close().catch(() => {});
@@ -223,6 +231,15 @@ describe("no preload: CREATE EXTENSION is the whole install", { skip: skipped, c
   test("DROP DATABASE: refused while the worker holds its slot, even WITH (FORCE); ALLOW_CONNECTIONS false ends the worker first", { timeout: 60_000 }, async (t) => {
     const { name, sql } = await fresh();
     const live = await sql.watch<{ v: number }>("select v from t where id = 1", []);
+    if (ring) {
+      // On the commit ring the worker holds no slot: it is a session of the database, which WITH (FORCE) ends with the others.
+      await admin.query(`drop database ${name} with (force)`);
+      databases.splice(databases.indexOf(name), 1);
+      assert.deepEqual(await slots(), []);
+      await until(`the worker of ${name} ended`, 10_000, async () => (await workers(name)).length === 0);
+      await live.close().catch(() => {});
+      return;
+    }
     await assert.rejects(admin.query(`drop database ${name} with (force)`), /is used by an active logical replication slot/);
     await assert.rejects(admin.query(`drop database ${name}`), /is used by an active logical replication slot/);
     assert.deepEqual(live.data, [{ v: 0 }], "the refused statement ended nothing");

@@ -550,11 +550,14 @@ describe("a rerun's limits", { skip: server }, () => {
     assert.match((await first("select hidden_dblink(), id from a where id = 1", { role: "kyber_limits_a" })).error ?? "", /another server/);
   });
 
+  /** The worker's slot, which a call that slipped past the refusal would reach. On the commit ring the worker has none, and a call is refused where it is planned, whatever slot it names. */
+  const workerSlot = async () => ((await sql.query<{ slot: string }>("select slot_name as slot from pg_replication_slots where database = current_database() and active")) as { slot: string }[])[0]?.slot ?? "kyber_limits_no_slot";
+
   test("a query that works on replication slots is refused where it calls one, whoever asks, and the worker goes on", async () => {
     const other = await new Live().subscribe("select id from a where id = 4");
     assert.ok((await other.next())?.rows);
     const { worker } = await state();
-    const [{ slot }] = (await sql.query("select slot_name as slot from pg_replication_slots where database = current_database() and active")) as unknown as [{ slot: string }];
+    const slot = await workerSlot();
     await admin.query("alter system set output_plugin_libraries = 'pgoutput', 'test_decoding', 'kyber'").catch(() => {});
     await admin.query("select pg_reload_conf()");
     await sleep(300);
@@ -580,7 +583,7 @@ describe("a rerun's limits", { skip: server }, () => {
     const other = await new Live().subscribe("select id from a where id = 4");
     assert.ok((await other.next())?.rows);
     const { worker } = await state();
-    const [{ slot }] = (await sql.query("select slot_name as slot from pg_replication_slots where database = current_database() and active")) as unknown as [{ slot: string }];
+    const slot = await workerSlot();
     await sql.query("create or replace function keep_name(name, int) returns name language sql as 'select $1'");
     // An aggregate's final function is in no expression of the plan: the aggregate's catalog row names it.
     await sql.query("drop aggregate if exists take_slot(int)");

@@ -36,6 +36,14 @@ export async function onRing(sql: Postgres): Promise<boolean> {
 }
 
 /**
+ * On a server with the commit ring, has a database's worker decode the WAL instead, as `kyber.core_mode = logical` does, for a test of what only logical decoding has: a slot, a stream, a read set's terms. Before the database's first live query. `sql` is connected to a database with the extension.
+ */
+export async function decodeLogically(sql: Postgres, admin: Postgres, name: string): Promise<void> {
+  const [{ core }] = (await sql.query<{ core: string }>("select kyber.core_info() as core")) as [{ core: string }];
+  if (JSON.parse(core).core_hooks === true) await admin.query(`alter database ${name} set kyber.core_mode = 'logical'`);
+}
+
+/**
  * Drops a test's database. Its worker's active slot keeps DROP DATABASE out even WITH (FORCE): preloaded, a hook stops the
  * worker first; without the preload there is no hook, and closing the database to connections is what ends it.
  */
