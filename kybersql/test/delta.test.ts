@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { Digest } from "../src/digest.ts";
-import postgres, { LiveError, Postgres } from "../src/index.ts";
+import postgres, { LiveError, Postgres, type LiveQuery } from "../src/index.ts";
 import { dropWithWorker, liveSkip, Reader, sleep } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
@@ -806,6 +806,47 @@ describe("the delta path", { skip }, () => {
     await same(live, text, [], () => sql.query(`update ${t} set tag = 'é' where id = 5`), delta, "bytes above ASCII");
     assert.equal(live.data[0]!.id, 5);
     await live.close();
+  });
+
+  test("a commit of hundreds of rows takes the path, its keys probed as one set, and every row comes back a fresh run's", async () => {
+    const t = "delta_bulk";
+    const k2 = "delta_bulk_two";
+    await sql.query(`drop table if exists ${t}, ${k2}`);
+    await sql.query(`create table ${t} (id int primary key, a int not null, b int not null)`);
+    await sql.query(`insert into ${t} select g, g % 2, 0 from generate_series(1, 16000) g`);
+    await sql.query(`create table ${k2} (a int, b int, v int not null, primary key (a, b))`);
+    await sql.query(`insert into ${k2} select g % 7, g, 0 from generate_series(1, 20000) g`);
+    await sql.query(`analyze ${t}, ${k2}`);
+    const text = `select id, b from ${t} where a = 1 order by id`;
+    const live = await sql.watch<{ id: number; b: number }>(text, [], { key: (r) => r.id });
+    const bag = await sql.watch<{ id: number; b: number }>(`select id, b from ${t} where a = 1`, []);
+    const byId = (rows: { id: number; b: number }[]) => [...rows].sort((x, y) => x.id - y.id);
+    const both = { reruns: 0, deltas: 2 };
+    const sync = () => Promise.all([live.sync(), bag.sync()]);
+    // 8,000 rows held each: an eighth of them, 1,000 keys, before a probe's cost is measured.
+    for (const [write, what] of [
+      [`update ${t} set b = b + 1 where id <= 1800 and a = 1`, "nine hundred rows change"],
+      [`delete from ${t} where id between 3001 and 3800 and a = 1`, "four hundred go"],
+      [`insert into ${t} select g, 1, 7 from generate_series(30001, 30500) g`, "five hundred come"],
+    ] as const) {
+      await costs({ sync }, () => sql.query(write), both, what);
+      const fresh = await sql.query<{ id: number; b: number }>(text);
+      assert.deepEqual(live.data, fresh, `${what}: the result is a fresh run's`);
+      assert.deepEqual(byId(bag.data), fresh, `${what}: the multiset is a fresh run's`);
+    }
+    // Every row: the cost rule sends it to a run or probes it, and either way the rows are a run's.
+    await sql.query(`update ${t} set b = b + 1 where a = 1`);
+    await sync();
+    const fresh = await sql.query<{ id: number; b: number }>(text);
+    assert.deepEqual(live.data, fresh, "every row changed: the result is a fresh run's");
+    assert.deepEqual(byId(bag.data), fresh, "every row changed: the multiset is a fresh run's");
+    assert.equal(live.repairCount + bag.repairCount, 0);
+    // A key of two columns has no array to probe a set by: its keys go one at a time, past 64 all the same.
+    const text2 = `select a, b, v from ${k2} where a = 3 order by b`;
+    const two = await sql.watch<{ a: number; b: number; v: number }>(text2, [], { key: (r) => `${r.a}/${r.b}` });
+    await same(two, text2, [], () => sql.query(`update ${k2} set v = v + 1 where a = 3 and b <= 2000`), delta, "two hundred and eighty-six rows of a key of two columns");
+    await Promise.all([live.close(), bag.close(), two.close()]);
+    await sql.query(`drop table ${t}, ${k2}`);
   });
 
   test("a transaction's changes to a query's rows are one state, in commit order", async () => {
@@ -2460,16 +2501,17 @@ describe("the delta path", { skip }, () => {
     await Promise.all(lives.map((l) => l.close()));
   });
 
-  test("a correlated subquery: the probe reads what the row reaches, and its read set hears of it", async () => {
+  test("a correlated subquery: a change to the table it reads probes the driving rows it names, as it was and as it is", async () => {
     await sql.query("create table delta_tag (item int, w int, primary key (item, w)) with (autovacuum_enabled = false)");
     const t = await table();
     const text = `select i.id, i.n from ${t} i where i.owner = 1 and exists (select 1 from delta_tag g where g.item = i.id and g.w > 0) order by i.id`;
     const live = await sql.watch<{ id: number }>(text, [], { key: (r) => r.id });
-    await same(live, text, [], () => sql.query("insert into delta_tag values (1, 1)"), rerun, "a row tagged");
+    // The correlated column is in the tag table's key, so a deleted tag's old row names its item too.
+    await same(live, text, [], () => sql.query("insert into delta_tag values (1, 1)"), delta, "a row tagged");
     await same(live, text, [], () => sql.query(`update ${t} set n = 1 where id = 1`), delta, "a tagged row changed");
     await same(live, text, [], () => sql.query(`update ${t} set owner = 1 where id = 2`), delta, "a row into the range, untagged");
-    await same(live, text, [], () => sql.query("insert into delta_tag values (2, 5)"), rerun, "that row tagged: its probe read the tag's range");
-    await same(live, text, [], () => sql.query("delete from delta_tag where item = 1"), rerun, "an untag");
+    await same(live, text, [], () => sql.query("insert into delta_tag values (2, 5)"), delta, "that row tagged");
+    await same(live, text, [], () => sql.query("delete from delta_tag where item = 1"), delta, "an untag");
     await live.close();
   });
 
@@ -2580,6 +2622,94 @@ describe("the delta path", { skip }, () => {
     await same(live, text, [], () => sql.query("insert into delta_sec_items values (9001, 9, 3)"), delta, "driving INSERT into newly added org range reaches live query");
     await same(live, text, [], () => sql.query("delete from delta_sec_items where id = 9001"), delta, "driving DELETE of newly inserted row removes row");
 
+    await live.close();
+  });
+
+  test("a table a sublink reads: a change to one of its rows probes the driving rows its values equal, as it was and as it is", async () => {
+    await sql.query("create table delta_sl_items (id int primary key, owner int not null, g int, title text) with (autovacuum_enabled = false)");
+    await sql.query("create index on delta_sl_items (owner)");
+    await sql.query("create index on delta_sl_items (g)");
+    // Keyed by the column the sublink equates: an old row always holds it.
+    await sql.query("create table delta_sl_tags (g int primary key, active bool not null) with (autovacuum_enabled = false)");
+    // Not keyed by it: a deletion or an update logs the key alone, unless the identity is FULL.
+    await sql.query("create table delta_sl_notes (id int primary key, g int, v int not null) with (autovacuum_enabled = false)");
+    await sql.query("create index on delta_sl_notes (g)");
+    await sql.query("create table delta_sl_full (id int primary key, g int, v int not null) with (autovacuum_enabled = false)");
+    await sql.query("create index on delta_sl_full (g)");
+    await sql.query("alter table delta_sl_full replica identity full");
+    await sql.query("insert into delta_sl_items select x, x % 4, x % 10, 't' || x from generate_series(1, 200) x");
+    await sql.query("insert into delta_sl_tags select x, x % 2 = 0 from generate_series(0, 9) x");
+    await sql.query("insert into delta_sl_notes select x, x % 10, x from generate_series(1, 40) x");
+    await sql.query("insert into delta_sl_full select x, x % 10, x from generate_series(1, 40) x");
+    await sql.query("analyze delta_sl_items, delta_sl_tags, delta_sl_notes, delta_sl_full");
+    const watching = async (text: string, steps: (live: LiveQuery<Record<string, unknown>[]>) => Promise<void>) => {
+      const live = await sql.watch<Record<string, unknown>>(text, []);
+      assert.deepEqual(live.data, await sql.query(text));
+      await steps(live);
+      await live.close();
+    };
+
+    // An IN over the table's key: every change says which driving rows it reaches.
+    const inTags = "select id, title from delta_sl_items where owner = 1 and g in (select g from delta_sl_tags where active) order by id";
+    await watching(inTags, async (live) => {
+      await same(live, inTags, [], () => sql.query("update delta_sl_tags set active = not active where g = 1"), delta, "a tag turned on");
+      await same(live, inTags, [], () => sql.query("delete from delta_sl_tags where g = 1"), delta, "a tag deleted");
+      await same(live, inTags, [], () => sql.query("insert into delta_sl_tags values (1, true)"), delta, "a tag back");
+      await same(live, inTags, [], () => sql.query("update delta_sl_tags set g = 13 where g = 3"), delta, "a tag's key changed");
+      await same(live, inTags, [], () => sql.query("update delta_sl_tags set active = true where g = 5"), delta, "another tag turned on");
+    });
+
+    // An EXISTS on a column outside the key: an insertion says it, an update or a deletion does not, and runs.
+    const exists = "select id, title from delta_sl_items i where owner = 1 and exists (select 1 from delta_sl_notes n where n.g = i.g and n.v > 30) order by id";
+    await watching(exists, async (live) => {
+      await same(live, exists, [], () => sql.query("insert into delta_sl_notes values (101, 1, 50)"), delta, "a note inserted");
+      // The read set holds the sublink's own filter, so a note it leaves out reaches nothing.
+      await same(live, exists, [], () => sql.query("insert into delta_sl_notes values (102, 3, 5)"), { reruns: 0, deltas: 0 }, "a note inserted that the sublink's WHERE leaves out");
+      await same(live, exists, [], () => sql.query("update delta_sl_notes set v = 60 where id = 102"), rerun, "an update logs no old row");
+      await same(live, exists, [], () => sql.query("delete from delta_sl_notes where id = 101"), rerun, "a deletion logs the key alone");
+    });
+
+    // A scalar sublink on a FULL identity: every change holds the row as it was.
+    const scalar = "select id, (select count(*)::int from delta_sl_full f where f.g = i.g and f.v > 20) as n from delta_sl_items i where owner = 1 order by id";
+    await watching(scalar, async (live) => {
+      await same(live, scalar, [], () => sql.query("insert into delta_sl_full values (101, 1, 25)"), delta, "a row inserted");
+      await same(live, scalar, [], () => sql.query("update delta_sl_full set v = 5 where id = 21"), delta, "a row's value changed");
+      await same(live, scalar, [], () => sql.query("update delta_sl_full set g = 3 where id = 101"), delta, "a row moved to another driving value");
+      await same(live, scalar, [], () => sql.query("update delta_sl_full set g = null where id = 31"), delta, "a row's value to null");
+      await same(live, scalar, [], () => sql.query("delete from delta_sl_full where id = 101"), delta, "a row deleted");
+    });
+
+    // NOT IN: a null among the sublink's values reaches every row.
+    const notIn = "select id from delta_sl_items where owner = 1 and g not in (select g from delta_sl_full where v > 35) order by id";
+    await watching(notIn, async (live) => {
+      await same(live, notIn, [], () => sql.query("insert into delta_sl_full values (102, 7, 40)"), delta, "a value inserted");
+      await same(live, notIn, [], () => sql.query("insert into delta_sl_full values (103, null, 40)"), rerun, "a null inserted");
+      await same(live, notIn, [], () => sql.query("delete from delta_sl_full where id = 103"), rerun, "the null deleted");
+      await same(live, notIn, [], () => sql.query("delete from delta_sl_full where id = 102"), delta, "the value deleted");
+    });
+
+    // A policy's sublink, as a membership table keyed by room reads it.
+    await sql.query("create table delta_sl_msgs (id int primary key, room int not null, body text) with (autovacuum_enabled = false)");
+    await sql.query("create index on delta_sl_msgs (room)");
+    await sql.query("create table delta_sl_members (room int, user_id int, primary key (room, user_id)) with (autovacuum_enabled = false)");
+    await sql.query("insert into delta_sl_msgs select x, x % 6, 'm' || x from generate_series(1, 60) x");
+    await sql.query("insert into delta_sl_members values (1, 1), (2, 1), (2, 2), (3, 2)");
+    await sql.query("alter table delta_sl_msgs enable row level security");
+    await sql.query("create policy delta_sl_member on delta_sl_msgs using (exists (select 1 from delta_sl_members m where m.room = delta_sl_msgs.room and m.user_id = current_setting('app.user')::int))");
+    await sql.query("grant select on delta_sl_msgs, delta_sl_members to kyber_delta_reader");
+    await sql.query("analyze delta_sl_msgs, delta_sl_members");
+    const asUser = sql.as({ role: "kyber_delta_reader", settings: { "app.user": "1" } });
+    const rooms = "select id, room, body from delta_sl_msgs order by id";
+    const live = await asUser.watch<Record<string, unknown>>(rooms, []);
+    const step = async (write: () => PromiseLike<unknown>, cost: { reruns: number; deltas: number }, what: string) => {
+      await costs(live, write, cost, `${what}: what it cost`);
+      assert.deepEqual(live.data, await asUser.query(rooms), `${what}: the result is a fresh run's`);
+      assert.equal(live.repairCount, 0, `${what}: no repair`);
+    };
+    assert.deepEqual(live.data, await asUser.query(rooms));
+    await step(() => sql.query("insert into delta_sl_members values (3, 1)"), delta, "joined a room");
+    await step(() => sql.query("delete from delta_sl_members where room = 1 and user_id = 1"), delta, "left a room");
+    await step(() => sql.query("insert into delta_sl_msgs values (61, 3, 'new')"), delta, "a message in a room joined");
     await live.close();
   });
 

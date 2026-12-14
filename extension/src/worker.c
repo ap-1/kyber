@@ -2209,8 +2209,10 @@ typedef struct DeltaQuery
 	bool		suspect_hit;	/* a commit reached it since, from before the check's position */
 	XLogRecPtr	suspect_lsn;	/* the check's position, past every commit its snapshot showed */
 	int			check_retries;	/* checks in a row that a commit could explain */
-	RowHash		others[8];		/* what its read set holds beside its driving table, as read at once by a run or a probe */
+	RowHash    *others;			/* what its read set holds beside its driving table, as read at once by a run or a probe */
 	int			nothers;
+	int			maxothers;
+	int			extended;		/* the bytes probes added to its read set since its last run (extend_room) */
 	uint64		drop_gen;		/* bumped when kyber_decoder_drop_key removes a driving key, so secondary-probe captures re-extend if a key returns */
 	KyberGroups *groups;		/* an aggregate statement's: the aggregates kept for its groups (maintain.c); NULL until a change needs them */
 	bool		keep_groups;	/* the run under way is a probation's, at the snapshot those were moved to: they outlast it if it agrees */
@@ -2677,6 +2679,9 @@ ring_delta_reindex(LiveQuery *q)
 		const Oid  *srels;
 		int			nsrels = kyber_delta_sec_rels(p, s, &srels);
 
+		/* The ring finds a secondary's queries by the keys their rows hold, which a sublink's table has none of: a change there runs. */
+		if (kyber_delta_sec_sublink(p, s))
+			continue;
 		for (j = 0; j < nsrels; j++)
 		{
 			ring_delta_add_rel(q, srels[j], s);
@@ -3438,9 +3443,34 @@ delta_leave(LiveQuery *q)
 		suspects = list_delete_ptr(suspects, q);
 	kyber_groups_free(d->groups);
 	kyber_members_free(d->members);
+	if (d->others)
+		pfree(d->others);
 	pfree(d);
 	q->delta = NULL;
 	on_path--;
+}
+
+/* One more read beside the driving table, by its keyed hash, among those a query's read set holds. */
+static void
+delta_add_other(DeltaQuery *d, RowHash h)
+{
+	if (d->nothers == d->maxothers)
+	{
+		d->maxothers = Max(8, d->maxothers * 2);
+		d->others = d->others ? repalloc(d->others, sizeof(RowHash) * d->maxothers) : MemoryContextAlloc(delta_cxt, sizeof(RowHash) * d->maxothers);
+	}
+	d->others[d->nothers++] = h;
+}
+
+/*
+ * Whether a probe's read beside the driving table, `len` bytes more on top of `pending` this turn's probes add, still fits the query's read set: what probes add since its last run may be as much as that run read, and at least EXTEND_FLOOR, so a read set grows by its join partners' reads to twice a run's at most before a run makes it again, and that run's cost is spread over as many probes as its read set has room for.
+ */
+#define EXTEND_FLOOR 8192
+
+static bool
+extend_room(DeltaQuery *d, int pending, int len)
+{
+	return (int64) d->extended + pending + len <= Max(d->query->readset_len, EXTEND_FLOOR);
 }
 
 static uint64
@@ -4190,7 +4220,11 @@ core_ring_try_delta(LiveQuery *q, const KyberRingTxnHeader *hdr, const char *cha
 			for (s = 0; s < nsec && sec_idx < 0; s++)
 			{
 				const Oid  *srels;
-				int			nsrels = kyber_delta_sec_rels(plan, s, &srels);
+				int			nsrels;
+
+				if (kyber_delta_sec_sublink(plan, s))
+					continue;
+				nsrels = kyber_delta_sec_rels(plan, s, &srels);
 
 				for (j = 0; j < nsrels; j++)
 					if (srels[j] == ch.relid)
@@ -8225,13 +8259,30 @@ fail_query(LiveQuery *q, const char *message, int code)
  * to a run, whose own limit says whether that query is what is slow; the rest take their turns.
  */
 
-/* More changes than these on one query before its turn cost more to apply than one run. */
+/* The fewest changes a query on the path takes in for one turn, and the most. */
 #define DELTA_MAX_CHANGES 64
 /* The most groups one query holds aggregate states for, and the most memory they take: past either they are dropped, and made again as changes reach groups. */
 #define DELTA_MAX_GROUPS 100000
 #define DELTA_MAX_GROUP_BYTES ((Size) 64 * 1024 * 1024)
+#define DELTA_MAX_KEYS 16384
 /* The changes held at once for all queries. Past it, queries run instead. */
 #define DELTA_MAX_BYTES (64 * 1024 * 1024)
+
+/*
+ * The most changes, or keys, a query on the path takes in for one turn, each joined table's apart: twice what the breaker would probe once it has measured a key and a run (the batch's turn), so that the breaker still weighs a turn near its line, and before that an eighth of the rows the query holds, which probes by key read for less than a run that reads them all. Past it, the query runs.
+ */
+static int
+delta_cap(LiveQuery *q)
+{
+	DeltaQuery *d = q->delta;
+	double		cap;
+
+	if (d->change_cost > 0 && d->run_cost > 0 && d->cost_probes >= 3)
+		cap = 2 * d->run_cost / d->change_cost;
+	else
+		cap = q->result ? q->result->nrows / 8 : 0;
+	return (int) Max(DELTA_MAX_CHANGES, Min(DELTA_MAX_KEYS, cap));
+}
 /* The turns in a row that put a kept plan's queries to rest off the path, and the runs in a row that bring them back (weigh_whole_turn). */
 #define REST_TURNS 16
 /* What a run on the path may cost, at most, against probing every row it held, for a whole turn to count toward a rest: the run seeds the path as well, which a run off it does not. */
@@ -8355,7 +8406,7 @@ kyber_delta_note(int64 id, KyberChange *change, TupleDesc desc)
 	if (q->max_bytes > 0 && change->size / MAX_STORED_OVER_TEXT > (Size) q->max_bytes)
 		return false;
 	if (plan == NULL || q->result == NULL || q->result->keys == NULL || q->result->delta_gen != kyber_delta_gen(plan) ||
-		!kyber_delta_desc_ok(plan, desc) || list_length(q->delta->changes) >= DELTA_MAX_CHANGES || kyber_change_bytes() > DELTA_MAX_BYTES)
+		!kyber_delta_desc_ok(plan, desc) || list_length(q->delta->changes) >= delta_cap(q) || kyber_change_bytes() > DELTA_MAX_BYTES)
 		return false;
 	old = MemoryContextSwitchTo(delta_cxt);
 	q->delta->changes = lappend(q->delta->changes, change);
@@ -8383,7 +8434,7 @@ kyber_delta_note_sec(int64 id, int sec_idx, KyberChange *change, TupleDesc desc)
 		return false;
 	if (plan == NULL || q->result == NULL || q->result->keys == NULL || q->result->delta_gen != kyber_delta_gen(plan) ||
 		!kyber_delta_sec_probeable(plan, sec_idx) || !kyber_delta_sec_desc_ok(plan, sec_idx, desc) ||
-		list_length(q->delta->sec_changes[sec_idx]) >= DELTA_MAX_CHANGES || kyber_change_bytes() > DELTA_MAX_BYTES)
+		list_length(q->delta->sec_changes[sec_idx]) >= delta_cap(q) || kyber_change_bytes() > DELTA_MAX_BYTES)
 		return false;
 	old = MemoryContextSwitchTo(delta_cxt);
 	q->delta->sec_changes[sec_idx] = lappend(q->delta->sec_changes[sec_idx], change);
@@ -8620,19 +8671,37 @@ delta_finish(LiveQuery *q, Snapshot snap)
 	 * A key the result does not hold goes from the read set: a later change to that row need not
 	 * reach it. Changes still waiting may be about one, so it stays until they are applied.
 	 */
-	if (!using_core_ring && dctx != NULL && !delta_has_changes(d) && !kyber_delta_grouped(q->kept->delta))
+	if (!using_core_ring && dctx != NULL && !delta_has_changes(d) && !kyber_delta_grouped(q->kept->delta) && o->touched != NIL)
+	{
+		/* Many keys are looked up in a set of the rows' keys, a few by the rows' hashes. */
+		bool		many = list_length(o->touched) > 8;
+		KyberKeySet rowkeys = {0};
+		int			i;
+
+		if (many)
+		{
+			kyber_keyset_init(&rowkeys);
+			for (i = 0; i < r->nrows; i++)
+				(void) kyber_keyset_add(&rowkeys, r->keys[i]);
+		}
 		foreach(lc, o->touched)
 		{
 			const char *key = lfirst(lc);
-			uint64		h = hash_bytes_extended((const unsigned char *) key, strlen(key), 0);
-			int			i;
+			bool		kept = false;
 
-			for (i = 0; i < r->nrows; i++)
-				if (r->keyhash[i] == h && strcmp(r->keys[i], key) == 0)
-					break;
-			if (i == r->nrows && kyber_decoder_drop_key(dctx, q->id, key))
+			if (many)
+				kept = kyber_keyset_has(&rowkeys, key);
+			else
+			{
+				uint64		h = hash_bytes_extended((const unsigned char *) key, strlen(key), 0);
+
+				for (i = 0; i < r->nrows && !kept; i++)
+					kept = r->keyhash[i] == h && strcmp(r->keys[i], key) == 0;
+			}
+			if (!kept && kyber_decoder_drop_key(dctx, q->id, key))
 				d->drop_gen++;
 		}
+	}
 
 	initStringInfo(&body);
 	appendStringInfo(&body, "{\"edits\":%s,", o->edits.data);
@@ -9178,8 +9247,9 @@ delta_register(LiveQuery *q, LiveResult *result, Snapshot snap)
 	/* What this run's registration reported (report_recent): commits it does not show, decoded before its read set was there, so the worker holds no change of them and only a run answers them. on_hit says so of a query on the path, and a query's first run registers before it has a place here: left unsaid, its next turn applied a later commit's change alone and named these as applied with it. */
 	if (q->txids != NIL)
 		q->delta->rerun = q->delta->lost = true;
-	q->delta->others[0] = result->others;
-	q->delta->nothers = 1;
+	q->delta->nothers = 0;
+	q->delta->extended = 0;
+	delta_add_other(q->delta, result->others);
 	q->delta->drop_gen = 0;
 }
 
@@ -10323,6 +10393,8 @@ typedef struct SecKeyDest
 	int			nkeys;
 	int			cap;
 	bool		overflow;
+	int			max_keys;		/* the most it takes (delta_cap) */
+	KyberKeySet seen;			/* the keys it holds */
 	int			ndrv_keys;
 	FmgrInfo	send[INDEX_MAX_KEYS];
 	int16		typlen[INDEX_MAX_KEYS];
@@ -10381,14 +10453,13 @@ seckey_receive(TupleTableSlot *slot, DestReceiver *self)
 		d->overflow = true;
 		return false;
 	}
-	for (i = 0; i < d->nkeys; i++)
-		if (strcmp(d->keys[i].key, kbuf.data) == 0)
-		{
-			pfree(kbuf.data);
-			MemoryContextSwitchTo(old);
-			return true;
-		}
-	if (d->nkeys >= DELTA_MAX_CHANGES)
+	if (kyber_keyset_has(&d->seen, kbuf.data))
+	{
+		pfree(kbuf.data);
+		MemoryContextSwitchTo(old);
+		return true;
+	}
+	if (d->nkeys >= d->max_keys)
 	{
 		pfree(kbuf.data);
 		MemoryContextSwitchTo(old);
@@ -10402,6 +10473,7 @@ seckey_receive(TupleTableSlot *slot, DestReceiver *self)
 	}
 	memset(&d->keys[d->nkeys], 0, sizeof(KyberProbed));
 	d->keys[d->nkeys].key = kbuf.data;
+	(void) kyber_keyset_add(&d->seen, kbuf.data);
 	for (i = 0; i < d->ndrv_keys; i++)
 		d->keys[d->nkeys].values[i] = vals[i];
 	d->nkeys++;
@@ -10414,12 +10486,12 @@ static bool
 seckey_add_held(SecKeyDest *d, const char *hex_key)
 {
 	Datum		vals[INDEX_MAX_KEYS];
+	MemoryContext old;
 	int			i;
 
-	for (i = 0; i < d->nkeys; i++)
-		if (strcmp(d->keys[i].key, hex_key) == 0)
-			return true;
-	if (d->nkeys >= DELTA_MAX_CHANGES)
+	if (kyber_keyset_has(&d->seen, hex_key))
+		return true;
+	if (d->nkeys >= d->max_keys)
 	{
 		d->overflow = true;
 		return false;
@@ -10435,7 +10507,10 @@ seckey_add_held(SecKeyDest *d, const char *hex_key)
 		d->keys = repalloc(d->keys, sizeof(KyberProbed) * d->cap);
 	}
 	memset(&d->keys[d->nkeys], 0, sizeof(KyberProbed));
-	d->keys[d->nkeys].key = pstrdup(hex_key);
+	d->keys[d->nkeys].key = MemoryContextStrdup(d->cxt, hex_key);
+	old = MemoryContextSwitchTo(d->cxt);
+	(void) kyber_keyset_add(&d->seen, d->keys[d->nkeys].key);
+	MemoryContextSwitchTo(old);
 	for (i = 0; i < d->ndrv_keys; i++)
 		d->keys[d->nkeys].values[i] = vals[i];
 	d->nkeys++;
@@ -10465,6 +10540,127 @@ typedef struct FoldDest
 	DestReceiver pub;
 	KyberMaintEval *ev;
 } FoldDest;
+
+/* The fewest keys a probe sends to one executor as an array, rather than one at a time. */
+#define PROBE_BATCH_MIN 4
+
+/* The scans a capture has counted of the driving tables, then of each joined table's, in that order. */
+static void
+probe_scans(DeltaPlan *plan, const Oid *driving, int ndriving, int *scans)
+{
+	int			s;
+
+	scans[0] = kyber_capture_scans(driving, ndriving);
+	for (s = 0; s < kyber_delta_nsec(plan); s++)
+	{
+		const Oid  *srels;
+		int			nsrels = kyber_delta_sec_rels(plan, s, &srels);
+
+		scans[s + 1] = kyber_capture_scans(srels, nsrels);
+	}
+}
+
+/* The keys' values as one array of their type, in the current memory. */
+static Datum
+probe_key_array(KyberProbed *keys, int nkeys, Oid type)
+{
+	Datum	   *values = palloc(sizeof(Datum) * nkeys);
+	int16		typlen;
+	bool		typbyval;
+	char		typalign;
+	int			i;
+
+	get_typlenbyvalalign(type, &typlen, &typbyval, &typalign);
+	for (i = 0; i < nkeys; i++)
+		values[i] = keys[i].values[0];
+	return PointerGetDatum(construct_array(values, nkeys, type, typlen, typbyval, typalign));
+}
+
+static int
+probed_cmp(const void *a, const void *b, void *arg)
+{
+	KyberProbed *keys = arg;
+
+	return strcmp(keys[*(const int *) a].key, keys[*(const int *) b].key);
+}
+
+/*
+ * A batch's rows, each under the key whose bytes its own key has, in the order they came: false when one has none of them, which only an index whose collation calls other bytes equal returns, and a run says what is so.
+ */
+static bool
+group_probed(KyberProbed *keys, int nkeys, LiveResult *r, int nsort, int nsec)
+{
+	int		   *order = palloc(sizeof(int) * nkeys);
+	int		   *of = palloc(sizeof(int) * Max(r->nrows, 1));
+	int		   *fill = palloc0(sizeof(int) * nkeys);
+	int			i,
+				k;
+
+	for (k = 0; k < nkeys; k++)
+	{
+		order[k] = k;
+		keys[k].nrows = 0;
+	}
+	qsort_arg(order, nkeys, sizeof(int), probed_cmp, keys);
+	for (i = 0; i < r->nrows; i++)
+	{
+		int			lo = 0,
+					hi = nkeys;
+
+		if (r->keys == NULL || r->keys[i] == NULL)
+			return false;
+		while (lo < hi)
+		{
+			int			mid = (lo + hi) / 2;
+			int			cmp = strcmp(r->keys[i], keys[order[mid]].key);
+
+			if (cmp == 0)
+			{
+				lo = mid;
+				break;
+			}
+			if (cmp < 0)
+				hi = mid;
+			else
+				lo = mid + 1;
+		}
+		if (lo >= nkeys || strcmp(r->keys[i], keys[order[lo]].key) != 0)
+			return false;
+		of[i] = order[lo];
+		keys[of[i]].nrows++;
+	}
+	for (k = 0; k < nkeys; k++)
+	{
+		int			n = Max(keys[k].nrows, 1);
+
+		keys[k].rows = palloc(sizeof(char *) * n);
+		keys[k].keyed = palloc(sizeof(RowHash) * n);
+		keys[k].hashes = r->digests ? palloc(sizeof(uint64) * n) : NULL;
+		keys[k].keys = palloc(sizeof(char *) * n);
+		keys[k].sort = palloc(sizeof(Datum) * (n * nsort + 1));
+		keys[k].sortnull = palloc(sizeof(bool) * (n * nsort + 1));
+		keys[k].sec_keys = r->sec_keys && nsec > 0 ? palloc(sizeof(char *) * n * nsec) : NULL;
+	}
+	for (i = 0; i < r->nrows; i++)
+	{
+		KyberProbed *pk = &keys[of[i]];
+		int			at = fill[of[i]]++;
+
+		pk->rows[at] = r->rows[i];
+		pk->keyed[at] = r->hashes[i];
+		if (pk->hashes)
+			pk->hashes[at] = r->digests[i];
+		pk->keys[at] = r->keys[i];
+		if (nsort > 0)
+		{
+			memcpy(&pk->sort[at * nsort], &r->sort[i * nsort], sizeof(Datum) * nsort);
+			memcpy(&pk->sortnull[at * nsort], &r->sortnull[i * nsort], sizeof(bool) * nsort);
+		}
+		if (pk->sec_keys)
+			memcpy(&pk->sec_keys[at * nsec], &r->sec_keys[i * nsec], sizeof(char *) * nsec);
+	}
+	return true;
+}
 
 static bool
 fold_receive(TupleTableSlot *slot, DestReceiver *self)
@@ -10560,6 +10756,15 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 		DeltaEval  *ev;
 		int			no_param;
 		bool		ran = false;
+		bool		qran = false;
+		Oid			batch_type = kyber_delta_batch_type(k->delta);
+		PlannedStmt *bstmt = NULL;
+		QueryDesc  *bqd = NULL;
+		int			bno_param = 0;
+		bool		bran = false;
+		int			qscans[KYBER_DELTA_MAX_SEC + 1] = {0};
+		int			bscans[KYBER_DELTA_MAX_SEC + 1] = {0};
+		bool		batch_run;
 		const AttrNumber *keyatts;
 		const Oid  *keytypes;
 		int			nkeys;
@@ -10747,6 +10952,9 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 		}
 		qd = CreateQueryDesc(stmt, q->query, GetActiveSnapshot(), InvalidSnapshot, &dest.pub, params, NULL, 0);
 		ExecutorStart(qd, EXEC_FLAG_REWIND);
+		/* What each executor's own plan scans of a table, which a capture counts across both, and so each's runs count without the other's. */
+		if (capture)
+			probe_scans(k->delta, driving, ndriving, qscans);
 		/* An executor a function starts reads what no plan names: counted under every probe. */
 		kyber_capture_count_starts(true);
 		no_param = list_length(stmt->paramExecTypes);
@@ -10768,8 +10976,9 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 			bool		answered = true;
 			List	   *extend = NIL;
 			List	   *extend_len = NIL;
-			RowHash		pending_others[lengthof(m->delta->others)];
+			RowHash    *pending_others = NULL;
 			int			npending = 0;
+			int			pending_bytes = 0;
 			double		member_cpu = one_member ? 0 : turn_ended > 0 ? turn_ended : worker_cpu_us();
 			instr_time	member_started;
 			int			j,
@@ -10891,10 +11100,14 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 				sdest.cxt = cxt;
 				sdest.cap = Max(nprobed * 2, 16);
 				sdest.keys = palloc0(sizeof(KyberProbed) * sdest.cap);
+				sdest.max_keys = delta_cap(m);
+				kyber_keyset_init(&sdest.seen);
 				if (nprobed > 0)
 				{
 					memcpy(sdest.keys, keys, sizeof(KyberProbed) * nprobed);
 					sdest.nkeys = nprobed;
+					for (i = 0; i < nprobed; i++)
+						(void) kyber_keyset_add(&sdest.seen, sdest.keys[i].key);
 				}
 				sdest.ndrv_keys = nkeys;
 				for (kidx = 0; kidx < nkeys; kidx++)
@@ -10912,7 +11125,6 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 					int			nskeys;
 					PlannedStmt *sstmt;
 					ParamListInfo sparams;
-					const AttrNumber *satts;
 					const Oid  *stypes;
 					int			snkeys;
 					QueryDesc  *sqd;
@@ -10929,20 +11141,19 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 						break;
 					}
 					/* 1. Held rows whose secondary key matched any changed key (covers DELETE / unmatched UPDATE / LEFT JOIN NULLing). */
-					if (m->result->sec_keys != NULL)
+					if (m->result->sec_keys != NULL && nskeys > 0)
 					{
+						KyberKeySet changed;
+
+						kyber_keyset_init(&changed);
+						for (i = 0; i < nskeys; i++)
+							(void) kyber_keyset_add(&changed, skeys[i].key);
 						for (r = 0; r < m->result->nrows && !sdest.overflow; r++)
 						{
 							const char *hsk = m->result->sec_keys[r * nsec + s];
 
-							if (hsk == NULL)
-								continue;
-							for (i = 0; i < nskeys; i++)
-								if (strcmp(hsk, skeys[i].key) == 0)
-								{
-									(void) seckey_add_held(&sdest, m->result->keys[r]);
-									break;
-								}
+							if (hsk != NULL && kyber_keyset_has(&changed, hsk))
+								(void) seckey_add_held(&sdest, m->result->keys[r]);
 						}
 					}
 					if (sdest.overflow)
@@ -10958,7 +11169,7 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 						answered = false;
 						break;
 					}
-					snkeys = kyber_delta_sec_key(k->delta, s, &satts, &stypes);
+					snkeys = kyber_delta_sec_params(k->delta, s, &stypes);
 					sparams = makeParamList(q->nptypes + snkeys);
 					sparams->numParams = q->nptypes + snkeys;
 					for (j = 0; j < q->nptypes; j++)
@@ -11021,13 +11232,13 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 								ExecutorRewind(sqd);
 							}
 							sran = true;
-							ExecutorRun(sqd, ForwardScanDirection, (uint64) DELTA_MAX_CHANGES + 1
+							ExecutorRun(sqd, ForwardScanDirection, (uint64) sdest.max_keys + 1
 #if PG_VERSION_NUM < 180000
 										,false
 #endif
 								);
 							MemoryContextSwitchTo(cxt);
-							if (sqd->estate->es_processed > (uint64) DELTA_MAX_CHANGES)
+							if (sqd->estate->es_processed > (uint64) sdest.max_keys)
 								sdest.overflow = true;
 							check_rerun_limit();
 							if (probe_invalidated(batch_invalidations, sstmt, q->ptypes, q->nptypes, kyber_capture_starts() > 1, &rels))
@@ -11068,22 +11279,21 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 											seen_h = true;
 									if (!seen_h)
 									{
-										if (m->delta->nothers + npending >= lengthof(m->delta->others))
+										StringInfoData set;
+
+										initStringInfo(&set);
+										kyber_capture_snapshot(&set);
+										appendBinaryStringInfo(&set, others.data, others.len);
+										if (!extend_room(m->delta, pending_bytes, set.len))
 										{
 											sdest.overflow = true;
 											break;
 										}
-										else
-										{
-											StringInfoData set;
-
-											pending_others[npending++] = h;
-											initStringInfo(&set);
-											kyber_capture_snapshot(&set);
-											appendBinaryStringInfo(&set, others.data, others.len);
-											extend = lappend(extend, set.data);
-											extend_len = lappend_int(extend_len, set.len);
-										}
+										pending_others = pending_others ? repalloc(pending_others, sizeof(RowHash) * (npending + 1)) : palloc(sizeof(RowHash));
+										pending_others[npending++] = h;
+										pending_bytes += set.len;
+										extend = lappend(extend, set.data);
+										extend_len = lappend_int(extend_len, set.len);
 									}
 								}
 							}
@@ -11115,15 +11325,48 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 				/* What an earlier turn did to them and no outcome took is not known to be so. */
 				kyber_groups_attempt(kyber_delta_maintain(k->delta), m->delta->groups);
 			}
-			for (i = 0; i < nprobed && answered; i++)
+			/* Many keys of one column go to one executor as an array, and each row it returns goes under its own key (group_probed). A group is probed or folded apart. */
+			batch_run = OidIsValid(batch_type) && !kyber_delta_grouped(k->delta) && nprobed >= PROBE_BATCH_MIN;
+			if (batch_run && bqd == NULL)
+			{
+				int			held_starts = kyber_capture_hold_starts();
+				int			before[KYBER_DELTA_MAX_SEC + 1];
+
+				bstmt = kyber_probe_batch_stmt(k->delta, k->plan, q->nptypes);
+				bno_param = list_length(bstmt->paramExecTypes);
+				bqd = CreateQueryDesc(bstmt, q->query, GetActiveSnapshot(), InvalidSnapshot, &dest.pub, params, NULL, 0);
+				if (capture)
+					probe_scans(k->delta, driving, ndriving, before);
+				ExecutorStart(bqd, EXEC_FLAG_REWIND);
+				kyber_capture_release_starts(held_starts);
+				if (capture)
+				{
+					probe_scans(k->delta, driving, ndriving, bscans);
+					for (j = 0; j <= kyber_delta_nsec(k->delta); j++)
+						bscans[j] -= before[j];
+				}
+			}
+			for (i = 0; i < (batch_run ? 1 : nprobed) && answered; i++)
 			{
 				/* A group whose key is NULL in a column: GROUP BY's group of that column's NULLs, which no equality finds. */
 				uint32		nulls = kyber_delta_grouped(k->delta) ? kyber_key_nulls(keys[i].key) : 0;
 
-				for (j = 0; j < nkeys; j++)
+				if (batch_run)
 				{
-					params->params[m->nptypes + j].value = keys[i].values[j];
-					params->params[m->nptypes + j].isnull = (nulls & ((uint32) 1 << j)) != 0;
+					params->params[m->nptypes].ptype = batch_type;
+					params->params[m->nptypes].value = probe_key_array(keys, nprobed, keytypes[0]);
+					params->params[m->nptypes].isnull = false;
+				}
+				else
+				{
+					/* The first key column's slot, which a batch before gave the array's type; a statement of one group has none. */
+					if (nkeys > 0)
+						params->params[m->nptypes].ptype = keytypes[0];
+					for (j = 0; j < nkeys; j++)
+					{
+						params->params[m->nptypes + j].value = keys[i].values[j];
+						params->params[m->nptypes + j].isnull = (nulls & ((uint32) 1 << j)) != 0;
+					}
 				}
 				/* The probe's plan finds a key by equality: only kept states, and the fold that makes them, read such a group apart. */
 				if (nulls != 0 && kept == NULL)
@@ -11168,17 +11411,21 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 				}
 				else
 				{
-					if (ran)
+					QueryDesc  *rq = batch_run ? bqd : qd;
+					bool	   *rq_ran = batch_run ? &bran : &qran;
+
+					if (ran && capture)
+						kyber_capture_next_run();
+					if (*rq_ran)
 					{
-						if (capture)
-							kyber_capture_next_run();
-						MemoryContextSwitchTo(qd->estate->es_query_cxt);
-						(void) force_rescan(qd->planstate, &no_param);
+						MemoryContextSwitchTo(rq->estate->es_query_cxt);
+						(void) force_rescan(rq->planstate, batch_run ? &bno_param : &no_param);
 						MemoryContextSwitchTo(cxt);
-						ExecutorRewind(qd);
+						ExecutorRewind(rq);
 					}
 					ran = true;
-					ExecutorRun(qd, ForwardScanDirection, m->max_rows > 0 ? (uint64) m->max_rows + 1 : 0
+					*rq_ran = true;
+					ExecutorRun(rq, ForwardScanDirection, m->max_rows > 0 ? (uint64) m->max_rows + 1 : 0
 #if PG_VERSION_NUM < 180000
 								,false
 #endif
@@ -11201,7 +11448,7 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 					break;
 				}
 				/* Past a limit, a key a probe cannot make, or the driving table read twice: a run says what is so. */
-				if (dest.over || dest.result->seed_failed || (capture && kyber_capture_scans(driving, ndriving) > 1))
+				if (dest.over || dest.result->seed_failed || (capture && kyber_capture_scans(driving, ndriving) - (batch_run ? qscans : bscans)[0] > 1))
 				{
 					answered = false;
 					break;
@@ -11215,18 +11462,29 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 						const Oid  *srels;
 						int			nsrels = kyber_delta_sec_rels(k->delta, sc, &srels);
 
-						if (kyber_capture_scans(srels, nsrels) > 1)
+						if (kyber_capture_scans(srels, nsrels) - (batch_run ? qscans : bscans)[sc + 1] > 1)
 							kyber_delta_sec_unprobeable(k->delta, sc);
 					}
 				}
-				keys[i].nrows = dest.result->nrows;
-				keys[i].rows = dest.result->rows;
-				keys[i].keyed = dest.result->hashes;
-				keys[i].hashes = dest.result->digests;
-				keys[i].keys = dest.result->keys;
-				keys[i].sort = dest.result->sort;
-				keys[i].sortnull = dest.result->sortnull;
-				keys[i].sec_keys = dest.result->sec_keys;
+				if (batch_run)
+				{
+					if (!group_probed(keys, nprobed, dest.result, kyber_delta_nsort(k->delta), kyber_delta_nsec(k->delta)))
+					{
+						answered = false;
+						break;
+					}
+				}
+				else
+				{
+					keys[i].nrows = dest.result->nrows;
+					keys[i].rows = dest.result->rows;
+					keys[i].keyed = dest.result->hashes;
+					keys[i].hashes = dest.result->digests;
+					keys[i].keys = dest.result->keys;
+					keys[i].sort = dest.result->sort;
+					keys[i].sortnull = dest.result->sortnull;
+					keys[i].sec_keys = dest.result->sec_keys;
+				}
 				/* What it read beside the driving table: a later change there must reach this query, as it does what its last run read. */
 				if (capture && !using_core_ring)
 				{
@@ -11247,16 +11505,18 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 						{
 							StringInfoData set;
 
-							/* A read set that would grow past this many reads is made again by a run. */
-							if (m->delta->nothers + npending >= lengthof(m->delta->others))
+							initStringInfo(&set);
+							kyber_capture_snapshot(&set);
+							appendBinaryStringInfo(&set, others.data, others.len);
+							/* A read set that would grow past its room is made again by a run. */
+							if (!extend_room(m->delta, pending_bytes, set.len))
 							{
 								answered = false;
 								break;
 							}
+							pending_others = pending_others ? repalloc(pending_others, sizeof(RowHash) * (npending + 1)) : palloc(sizeof(RowHash));
 							pending_others[npending++] = h;
-							initStringInfo(&set);
-							kyber_capture_snapshot(&set);
-							appendBinaryStringInfo(&set, others.data, others.len);
+							pending_bytes += set.len;
 							extend = lappend(extend, set.data);
 							extend_len = lappend_int(extend_len, set.len);
 						}
@@ -11295,7 +11555,8 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 					forboth(cc, extend, ec, extend_len)
 						kyber_decoder_extend(dctx, m->id, lfirst(cc), lfirst_int(ec));
 					for (j = 0; j < npending; j++)
-						m->delta->others[m->delta->nothers++] = pending_others[j];
+						delta_add_other(m->delta, pending_others[j]);
+					m->delta->extended += pending_bytes;
 				}
 			}
 			turns[nturns].q = m;
@@ -11325,6 +11586,12 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 		ExecutorFinish(qd);
 		ExecutorEnd(qd);
 		FreeQueryDesc(qd);
+		if (bqd)
+		{
+			ExecutorFinish(bqd);
+			ExecutorEnd(bqd);
+			FreeQueryDesc(bqd);
+		}
 		kyber_delta_eval_end(ev);
 		ReleaseCachedPlan(cplan, CurrentResourceOwner);
 		/* What each query's turn took, with its share of what the batch's probes shared: a probe is held to kyber.rerun_max_share as a run is, when its outcome is written (delta_finish). */

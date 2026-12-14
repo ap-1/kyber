@@ -3390,6 +3390,22 @@ kyber_capture_count_starts(bool on)
 	uncaptured_starts = on ? 0 : -1;
 }
 
+/* Stops counting executors across one the worker starts itself under a probe, and says where the count stood; kyber_capture_release_starts puts it back. */
+int
+kyber_capture_hold_starts(void)
+{
+	int			was = uncaptured_starts;
+
+	uncaptured_starts = -1;
+	return was;
+}
+
+void
+kyber_capture_release_starts(int held)
+{
+	uncaptured_starts = held;
+}
+
 bool
 kyber_capture_pause(int *saved_starts)
 {

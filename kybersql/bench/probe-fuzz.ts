@@ -106,6 +106,13 @@ const statements: (() => { text: string; as?: any; onPath?: boolean })[] = [
   () => ({ text: `select i.id, i.owner, t.tag, rank() over (partition by i.owner order by t.weight) as r from items i left join tags t on t.item = i.id order by r, i.id, t.tag${lim()}` }),
   () => ({ text: `select id, room, sum(n) over (partition by room) as total from msgs order by total, id${lim()}`, as: { role: "pf_user", settings: { "app.user": String(1 + rnd(4)) } } }),
   () => ({ text: `select * from (select owner, id, row_number() over (partition by owner order by n, id) as rn from parts) s where rn <= ${1 + rnd(6)} order by owner, rn${lim()}` }),
+  // Sublinks over another table, correlated on its key, on a column outside it, or not at all.
+  () => ({ text: `select i.id, i.title from items i where i.owner = ${o()} and i.org in (select id from orgs where active) order by i.id${lim()}` }),
+  () => ({ text: `select i.id, (select count(*) from tags t where t.item = i.id and t.weight >= ${rnd(3)}) as c from items i where i.owner = ${o()} order by i.id${lim()}` }),
+  () => ({ text: `select i.id, i.n from items i where i.owner = ${o()} and i.n in (select weight from tags where tag = '${pick(["a", "b", "c"])}') order by i.id${lim()}` }),
+  () => ({ text: `select i.id from items i where i.owner = ${o()} and i.n not in (select weight from tags where item < ${rnd(60)}) order by i.id${lim()}` }),
+  () => ({ text: `select i.id, i.n from items i where i.owner = ${o()} and i.n > all (select weight from tags t where t.item = i.id) order by i.id${lim()}` }),
+  () => ({ text: `select o.id, o.name from orgs o where exists (select 1 from items i where i.org = o.id and i.n > ${rnd(4)}) order by o.id${lim()}` }),
 ];
 await replica?.replayed(db);
 // A share drop their ORDER BY and LIMIT: their result is a multiset, compared with a fresh run's as one.
@@ -124,7 +131,7 @@ let nextItem = 1000, nextMsg = 1000, nextNote = 1000;
 const anyItem = () => 1 + rnd(150);
 const big = () => `(select string_agg(md5(g::text || ${rnd(1000)}), '') from generate_series(1, 300) g)`;
 const write = () => {
-  switch (rnd(25)) {
+  switch (rnd(28)) {
     case 0: case 1: return `insert into items (id, owner, org, title, n, arr) values (${nextItem++}, ${o()}, ${pick(["null", 1 + rnd(9)])}, 't${rnd(9)}', ${pick(["null", rnd(9)])}, '{${rnd(9)},${rnd(9)}}') on conflict do nothing`;
     case 2: return `delete from items where id = ${anyItem()}`;
     case 3: return `update items set id = ${nextItem++} where id = ${anyItem()}`;
@@ -145,6 +152,10 @@ const write = () => {
     case 19: return `insert into msgs values (${nextMsg++}, ${o()}, 'm${rnd(9)}')`;
     case 20: return pick([`update msgs set n = n + 1, body = 'x${rnd(9)}' where id = ${1 + rnd(100)}`, `delete from msgs where id = ${1 + rnd(120)}`, `update msgs set room = ${o()} where id = ${1 + rnd(100)}`]);
     case 21: return pick([`insert into notes values (${nextNote++}, ${rnd(5)}, 'n${rnd(9)}')`, `update notes set n = n + 1 where id = ${1 + rnd(70)}`, `update notes set owner = ${rnd(5)} where id = ${1 + rnd(70)}`, `delete from notes where id = ${1 + rnd(70)}`]);
+    // Many rows at once, on the driving table and on the tables joined or read by a sublink: their keys go to one probe as a set.
+    case 22: return pick([`update items set n = ${pick(["null", rnd(9)])} where owner = ${o()}`, `update items set org = ${1 + rnd(9)} where id % 7 = ${rnd(7)}`, `delete from items where owner = ${o()} and id % 3 = ${rnd(3)}`]);
+    case 23: return pick([`update tags set weight = weight + 1 where tag = '${pick(["a", "b"])}'`, `delete from tags where item between ${anyItem()} and ${anyItem()}`, `insert into tags select g, 'c', ${rnd(4)} from generate_series(${anyItem()}, ${anyItem()}) g on conflict do nothing`]);
+    case 24: return pick([`update orgs set active = not active where id <= ${1 + rnd(8)}`, `insert into items (id, owner, org, title, n) select g, g % 6, 1 + g % 8, 't' || g, g % 5 from generate_series(${nextItem}, ${(nextItem += 12) - 1}) g`]);
     // A row of a partitioned table changes in its partition, moves to another, comes and goes.
     default: return pick([`insert into parts values (${o()}, ${nextItem++}, 't${rnd(9)}', ${rnd(9)}) on conflict do nothing`, `update parts set title = 't${rnd(9)}', n = ${rnd(9)} where id = ${1 + rnd(100)}`, `update parts set owner = ${o()} where id = ${1 + rnd(100)}`, `delete from parts where id = ${1 + rnd(100)}`]);
   }

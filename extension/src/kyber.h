@@ -112,6 +112,8 @@ extern void kyber_capture_snapshot(StringInfo readset);
 extern void kyber_capture_others(StringInfo readset, const Oid *driving, int ndriving);
 extern int kyber_capture_scans(const Oid *relids, int nrelids);
 extern void kyber_capture_count_starts(bool on);
+extern int	kyber_capture_hold_starts(void);
+extern void kyber_capture_release_starts(int held);
 extern int kyber_capture_starts(void);
 extern bool kyber_capture_pause(int *saved_starts);
 extern void kyber_capture_resume(bool prev, int saved_starts);
@@ -462,6 +464,8 @@ extern int kyber_delta_nsec(DeltaPlan *plan);
 extern Oid kyber_delta_sec_relid(DeltaPlan *plan, int sec_idx);
 extern int kyber_delta_sec_rels(DeltaPlan *plan, int sec_idx, const Oid **relids);
 extern int kyber_delta_sec_key(DeltaPlan *plan, int sec_idx, const AttrNumber **atts, const Oid **types);
+extern bool kyber_delta_sec_sublink(DeltaPlan *plan, int sec_idx);
+extern int kyber_delta_sec_params(DeltaPlan *plan, int sec_idx, const Oid **types);
 extern TupleDesc kyber_delta_sec_desc(DeltaPlan *plan, int sec_idx);
 extern bool kyber_delta_sec_desc_ok(DeltaPlan *plan, int sec_idx, TupleDesc desc);
 extern struct PlannedStmt *kyber_sec_probe_stmt(DeltaPlan *plan, int sec_idx, SPIPlanPtr spi, int nparams);
@@ -573,6 +577,18 @@ typedef struct KyberProbed
 } KyberProbed;
 
 extern struct PlannedStmt *kyber_probe_stmt(DeltaPlan *plan, SPIPlanPtr spi, int nparams);
+/* A set of keys' texts, by their pointers, for telling a key seen before among many. */
+typedef struct KyberKeySet
+{
+	int			size;
+	int			n;
+	const char **slots;
+} KyberKeySet;
+extern void kyber_keyset_init(KyberKeySet *s);
+extern bool kyber_keyset_add(KyberKeySet *s, const char *key);
+extern bool kyber_keyset_has(const KyberKeySet *s, const char *key);
+extern struct PlannedStmt *kyber_probe_batch_stmt(DeltaPlan *plan, SPIPlanPtr spi, int nparams);
+extern Oid	kyber_delta_batch_type(DeltaPlan *plan);
 extern int kyber_probe_keys(DeltaEval *ev, List *changes, KyberProbed **out);
 extern int kyber_sec_probe_keys(DeltaEval *ev, int sec_idx, List *changes, KyberProbed **out);
 /* A row a merge adds: where it goes in the result as merged, and what it is, in the probe's memory. */

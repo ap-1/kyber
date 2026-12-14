@@ -82,6 +82,21 @@ typedef struct DeltaSecondary
 	int			stmt_generation;
 	int			stmt_params;
 	bool		unprobeable;
+	/*
+	 * A table a sublink reads (classify_sublinks) rather than one joined in FROM: none of its columns is a target, and its rows reach a driving row through equalities of its columns to the driving row's. A change to one of its rows reaches the driving rows whose columns equal its values, as it was and as it is, and those are probed.
+	 */
+	bool		sublink;
+	int			ncorr;
+	AttrNumber	corratts[INDEX_MAX_KEYS];	/* its column in each equality */
+	Oid			corrtypes[INDEX_MAX_KEYS];
+	Oid			corrops[INDEX_MAX_KEYS];	/* the equality, with the driving table's side on its left */
+	Oid			corrcolls[INDEX_MAX_KEYS];
+	List	   *corrdrv;		/* the driving table's side of each, a level-0 expression of its columns */
+	List	   *corrinner;		/* this table's side of each, an expression of its column at corrrt */
+	int			corrrt;			/* its range table index in the sublink's query */
+	bool		corr_in_identity;	/* each column is the replica identity's: an update that logs no old row kept them */
+	bool		corr_logged;	/* an old row holds the columns: they are the identity's, or the identity is FULL */
+	bool		null_reaches_all;	/* an equality came from an IN's comparison, where a null among the sublink's values reaches every row */
 } DeltaSecondary;
 
 struct DeltaPlan
@@ -136,6 +151,13 @@ struct DeltaPlan
 	PlannedStmt *stmt;
 	int			stmt_generation;
 	int			stmt_params;
+	/* The same, restricted to a set of keys by one array (kyber_probe_batch_stmt), of this type once known. */
+	bool		batch_typed;
+	Oid			batch_type;
+	MemoryContext bstmt_cxt;
+	PlannedStmt *bstmt;
+	int			bstmt_generation;
+	int			bstmt_params;
 	/* Full seeding statement with extra_targets appended (only when extra_targets != NIL) */
 	MemoryContext seed_cxt;
 	PlannedStmt *seed_stmt;
@@ -1041,6 +1063,288 @@ classify_secondaries(DeltaPlan *p, Query *q)
 	}
 	list_free(inner);
 	list_free(nullable);
+}
+
+/* The sublinks a statement evaluates at its own level, in what `node` holds: one inside another's query is that query's. */
+static bool
+collect_sublinks(Node *node, void *context)
+{
+	List	  **out = context;
+
+	if (node == NULL)
+		return false;
+	if (IsA(node, SubLink))
+	{
+		*out = lappend(*out, node);
+		return false;
+	}
+	if (IsA(node, Query))
+		return false;
+	return expression_tree_walker(node, collect_sublinks, context);
+}
+
+/* A Var under any relabeling, or NULL. */
+static Var *
+plain_var(Expr *e)
+{
+	while (e != NULL && IsA(e, RelabelType))
+		e = ((RelabelType *) e)->arg;
+	return e != NULL && IsA(e, Var) ? (Var *) e : NULL;
+}
+
+/* One equality between a column of a sublink's table and one of the driving table's, the driving table's side first. */
+typedef struct CorrPair
+{
+	Expr	   *drv;
+	int			drv_level;		/* the driving table's level where the equality is written */
+	Expr	   *inner;
+	Oid			op;
+	Oid			coll;
+	AttrNumber	att;
+} CorrPair;
+
+/* Whether an equality is between a strict, mergejoinable operator's two sides as `out` puts them: a column of the driving table at drv_level and one of the sublink's table, `trt`, at its own. */
+static bool
+corr_sides(DeltaPlan *p, Expr *l, Expr *r, Oid opno, Oid coll, int drv_level, int trt, CorrPair *out)
+{
+	Var		   *lv = plain_var(l);
+	Var		   *rv = plain_var(r);
+
+	if (lv == NULL || rv == NULL || lv->varno != p->rtindex || lv->varlevelsup != drv_level || lv->varattno <= 0 ||
+		rv->varno != trt || rv->varlevelsup != 0 || rv->varattno <= 0 ||
+		!op_mergejoinable(opno, exprType((Node *) l)) || !op_strict(opno))
+		return false;
+	out->drv = l;
+	out->drv_level = drv_level;
+	out->inner = r;
+	out->op = opno;
+	out->coll = coll;
+	out->att = rv->varattno;
+	return true;
+}
+
+/* An equality of the sublink's WHERE, written either way round. */
+static bool
+corr_where(DeltaPlan *p, Node *qual, int trt, CorrPair *out)
+{
+	OpExpr	   *op = (OpExpr *) qual;
+	Oid			commuted;
+
+	if (!IsA(qual, OpExpr) || list_length(op->args) != 2)
+		return false;
+	if (corr_sides(p, linitial(op->args), lsecond(op->args), op->opno, op->inputcollid, 1, trt, out))
+		return true;
+	commuted = get_commutator(op->opno);
+	return OidIsValid(commuted) && corr_sides(p, lsecond(op->args), linitial(op->args), commuted, op->inputcollid, 1, trt, out);
+}
+
+/* The sublink's output in place of each parameter that stands for it in its comparison. */
+static Node *
+sublink_output_mutator(Node *node, void *context)
+{
+	if (node == NULL)
+		return NULL;
+	if (IsA(node, Param) && ((Param *) node)->paramkind == PARAM_SUBLINK)
+	{
+		TargetEntry *tle = get_tle_by_resno((List *) context, ((Param *) node)->paramid);
+
+		return tle ? (Node *) copyObject(tle->expr) : node;
+	}
+	return expression_tree_mutator(node, sublink_output_mutator, context);
+}
+
+/* An equality of an IN's comparison: the statement's side on the left, the sublink's output on the right. */
+static bool
+corr_in(DeltaPlan *p, Query *sub, Node *test, int trt, CorrPair *out)
+{
+	OpExpr	   *op = (OpExpr *) test;
+
+	if (!IsA(test, OpExpr) || list_length(op->args) != 2)
+		return false;
+	return corr_sides(p, linitial(op->args), (Expr *) sublink_output_mutator(lsecond(op->args), sub->targetList), op->opno, op->inputcollid, 0, trt, out);
+}
+
+/* A level's driving column at level 0, or the sublink table's column a parameter. */
+typedef struct CorrSwap
+{
+	int			varno;
+	int			level;
+	int			param;			/* 0 to move the Var to level 0 */
+} CorrSwap;
+
+static Node *
+corr_mutator(Node *node, void *context)
+{
+	CorrSwap   *c = context;
+
+	if (node == NULL)
+		return NULL;
+	if (IsA(node, Var) && ((Var *) node)->varno == c->varno && ((Var *) node)->varlevelsup == c->level)
+	{
+		Var		   *v = (Var *) node;
+
+		if (c->param > 0)
+		{
+			Param	   *pm = makeNode(Param);
+
+			pm->paramkind = PARAM_EXTERN;
+			pm->paramid = c->param;
+			pm->paramtype = v->vartype;
+			pm->paramtypmod = v->vartypmod;
+			pm->paramcollid = v->varcollid;
+			pm->location = -1;
+			return (Node *) pm;
+		}
+		v = copyObject(v);
+		v->varlevelsup = 0;
+		return (Node *) v;
+	}
+	return expression_tree_mutator(node, corr_mutator, context);
+}
+
+/*
+ * The tables the statement's sublinks read, each a secondary whose changes reach driving rows through equalities rather than through a column of the result: in an EXISTS, an IN, a scalar or ARRAY sublink, or an ANY or ALL, in the WHERE, a join's condition, the targets or the driving table's policies. Such a sublink reads one table, which the statement reads nowhere else, and its WHERE (or an IN's comparison) equates a column of that table to one of the driving table's: a row of it that equals no driving row there is no row that driving row's sublink reads, a null equaling nothing. So a change to one of its rows reaches only the driving rows whose columns equal its values, as it was and as it is, and probing those keys answers it. A value of the row as it was is in the change only where it is a replica identity column or the identity is FULL; otherwise an update or a deletion runs (sublink_keys_for).
+ */
+static void
+classify_sublinks(DeltaPlan *p, Query *q)
+{
+	List	   *links = NIL;
+	ListCell   *lc;
+
+	if (p->outer != 0 || p->outer_cte != 0 || !q->hasSubLinks || q->hasAggs || q->groupClause != NIL || q->groupingSets != NIL)
+		return;
+	(void) collect_sublinks((Node *) q->jointree, &links);
+	(void) collect_sublinks((Node *) q->targetList, &links);
+	(void) collect_sublinks((Node *) rt_fetch(p->rtindex, q->rtable)->securityQuals, &links);
+	foreach(lc, links)
+	{
+		SubLink    *sl = lfirst_node(SubLink, lc);
+		Query	   *sub = (Query *) sl->subselect;
+		CorrPair	pairs[INDEX_MAX_KEYS];
+		int			npairs = 0;
+		bool		from_in = false;
+		RangeTblEntry *rte;
+		CountRel	count;
+		DeltaSecondary s;
+		Relation	rel;
+		Oid			identity;
+		bool		ok;
+		ListCell   *qc;
+		int			trt;
+		int			i,
+					j;
+
+		if (p->nsec >= KYBER_DELTA_MAX_SEC)
+			break;
+		if (sl->subLinkType != EXISTS_SUBLINK && sl->subLinkType != ANY_SUBLINK && sl->subLinkType != ALL_SUBLINK &&
+			sl->subLinkType != EXPR_SUBLINK && sl->subLinkType != ARRAY_SUBLINK)
+			continue;
+		if (!IsA(sub, Query) || sub->commandType != CMD_SELECT || sub->hasSubLinks || sub->cteList != NIL || sub->setOperations != NULL || sub->rowMarks != NIL ||
+			sub->jointree == NULL || list_length(sub->jointree->fromlist) != 1 || !IsA(linitial(sub->jointree->fromlist), RangeTblRef))
+			continue;
+		trt = linitial_node(RangeTblRef, sub->jointree->fromlist)->rtindex;
+		rte = rt_fetch(trt, sub->rtable);
+		if (rte->rtekind != RTE_RELATION || (rte->relkind != RELKIND_RELATION && rte->relkind != RELKIND_PARTITIONED_TABLE) || rte->tablesample != NULL)
+			continue;
+		count.relid = rte->relid;
+		count.n = 0;
+		(void) query_tree_walker(q, count_rel_walker, &count, QTW_EXAMINE_RTES_BEFORE);
+		if (count.n != 1)
+			continue;
+		foreach(qc, make_ands_implicit((Expr *) sub->jointree->quals))
+			if (npairs < INDEX_MAX_KEYS && corr_where(p, lfirst(qc), trt, &pairs[npairs]))
+				npairs++;
+		/* An IN's comparison is an equality too, where a null among the sublink's values makes it null for every row the IN finds no equal of. */
+		if (sl->subLinkType == ANY_SUBLINK && sl->testexpr != NULL)
+		{
+			List	   *tests = IsA(sl->testexpr, BoolExpr) && ((BoolExpr *) sl->testexpr)->boolop == AND_EXPR ? ((BoolExpr *) sl->testexpr)->args : list_make1(sl->testexpr);
+
+			foreach(qc, tests)
+				if (npairs < INDEX_MAX_KEYS && corr_in(p, sub, lfirst(qc), trt, &pairs[npairs]))
+				{
+					npairs++;
+					from_in = true;
+				}
+		}
+		if (npairs == 0)
+			continue;
+		memset(&s, 0, sizeof(s));
+		rel = table_open(rte->relid, AccessShareLock);
+		identity = identity_index(rel);
+		ok = rel->rd_rel->relpersistence == RELPERSISTENCE_PERMANENT && OidIsValid(identity) &&
+			(rel->rd_rel->relkind == RELKIND_PARTITIONED_TABLE ? rte->inh : !rel->rd_rel->relhassubclass);
+		if (ok)
+		{
+			Relation	index = index_open(identity, AccessShareLock);
+
+			ok = index->rd_index->indisvalid && index->rd_index->indnkeyatts <= INDEX_MAX_KEYS;
+			s.nkeys = ok ? index->rd_index->indnkeyatts : 0;
+			for (i = 0; i < s.nkeys; i++)
+			{
+				AttrNumber	att = index->rd_index->indkey.values[i];
+				int			at = i;
+
+				if (att <= 0)
+					ok = false;
+				for (; at > 0 && s.keyatts[at - 1] > att; at--)
+					s.keyatts[at] = s.keyatts[at - 1];
+				s.keyatts[at] = att;
+			}
+			index_close(index, AccessShareLock);
+		}
+		if (ok)
+		{
+			List	   *rels = driving_relations(rel, s.nkeys, s.keyatts, NULL);
+			ListCell   *rc;
+
+			ok = rels != NIL;
+			s.nrels = list_length(rels);
+			s.rels = palloc(sizeof(Oid) * Max(s.nrels, 1));
+			foreach(rc, rels)
+				s.rels[foreach_current_index(rc)] = lfirst_oid(rc);
+			list_free(rels);
+		}
+		for (i = 0; ok && i < s.nkeys; i++)
+		{
+			Oid			base;
+
+			s.keytypes[i] = TupleDescAttr(RelationGetDescr(rel), s.keyatts[i] - 1)->atttypid;
+			base = getBaseType(s.keytypes[i]);
+			if (base >= FirstNormalObjectId && !type_is_enum(base))
+				ok = false;
+			s.keycols[i] = -1;
+		}
+		if (ok)
+		{
+			s.sublink = true;
+			s.relid = rte->relid;
+			s.keyindex = identity;
+			s.desc = CreateTupleDescCopyConstr(RelationGetDescr(rel));
+			s.corrrt = trt;
+			s.ncorr = npairs;
+			s.null_reaches_all = from_in;
+			s.corr_in_identity = true;
+			for (i = 0; i < npairs; i++)
+			{
+				CorrSwap	up = {p->rtindex, pairs[i].drv_level, 0};
+				bool		in_identity = false;
+
+				s.corratts[i] = pairs[i].att;
+				s.corrtypes[i] = exprType((Node *) plain_var(pairs[i].inner));
+				s.corrops[i] = pairs[i].op;
+				s.corrcolls[i] = pairs[i].coll;
+				s.corrdrv = lappend(s.corrdrv, corr_mutator((Node *) pairs[i].drv, &up));
+				s.corrinner = lappend(s.corrinner, copyObject(pairs[i].inner));
+				for (j = 0; j < s.nkeys; j++)
+					in_identity |= s.keyatts[j] == s.corratts[i];
+				s.corr_in_identity &= in_identity;
+			}
+			s.corr_logged = s.corr_in_identity || rel->rd_rel->relreplident == REPLICA_IDENTITY_FULL;
+			p->sec[p->nsec++] = s;
+		}
+		table_close(rel, AccessShareLock);
+	}
+	list_free(links);
 }
 
 /* An aggregate statement: its rows are its groups', each a function of the driving table's rows of that group. */
@@ -1976,9 +2280,12 @@ classify(DeltaPlan *p, Query *q)
 	if (!found)
 		return false;
 
-	/* Classify secondary joined tables for non-driving join probes. A group's row can change with any row a joined table's change reaches, which is a run's to say. */
+	/* Classify secondary joined tables for non-driving join probes, then the tables its sublinks read. A group's row can change with any row a joined table's change reaches, which is a run's to say. */
 	if (!p->grouped)
+	{
 		classify_secondaries(p, q);
+		classify_sublinks(p, q);
+	}
 
 	/* Collect TOAST relation OIDs of driving & secondary tables so Gear 2 ring delta skips TOAST chunks (the main table tuple is in the same frame). */
 	{
@@ -2309,14 +2616,15 @@ driving_unchanged(DeltaPlan *p)
 	for (int s = 0; same && s < p->nsec; s++)
 	{
 		DeltaSecondary *sec = &p->sec[s];
-		RangeTblEntry *srte = rt_fetch(sec->rtindex, p->query->rtable);
+		bool		inh = sec->sublink || rt_fetch(sec->rtindex, p->query->rtable)->inh;
 		Relation	srel = try_table_open(sec->relid, AccessShareLock);
 
 		if (srel == NULL)
 			return false;
 		same = srel->rd_rel->relpersistence == RELPERSISTENCE_PERMANENT &&
-			(srel->rd_rel->relkind == RELKIND_PARTITIONED_TABLE || !(srte->inh && srel->rd_rel->relhassubclass)) &&
-			identity_index(srel) == sec->keyindex && same_shape(sec->desc, RelationGetDescr(srel));
+			(srel->rd_rel->relkind == RELKIND_PARTITIONED_TABLE || !(inh && srel->rd_rel->relhassubclass)) &&
+			identity_index(srel) == sec->keyindex && same_shape(sec->desc, RelationGetDescr(srel)) &&
+			(!sec->sublink || sec->corr_logged == (sec->corr_in_identity || srel->rd_rel->relreplident == REPLICA_IDENTITY_FULL));
 		if (same)
 		{
 			List	   *srels = driving_relations(srel, sec->nkeys, sec->keyatts, NULL);
@@ -2428,7 +2736,9 @@ kyber_delta_same(DeltaPlan *a, DeltaPlan *b)
 			a->sec[s].nkeys != b->sec[s].nkeys || a->sec[s].nrels != b->sec[s].nrels ||
 			memcmp(a->sec[s].rels, b->sec[s].rels, sizeof(Oid) * a->sec[s].nrels) != 0 ||
 			memcmp(a->sec[s].keyatts, b->sec[s].keyatts, sizeof(AttrNumber) * a->sec[s].nkeys) != 0 ||
-			!equalTupleDescs(a->sec[s].desc, b->sec[s].desc))
+			!equalTupleDescs(a->sec[s].desc, b->sec[s].desc) ||
+			a->sec[s].sublink != b->sec[s].sublink || a->sec[s].ncorr != b->sec[s].ncorr || a->sec[s].corr_logged != b->sec[s].corr_logged ||
+			memcmp(a->sec[s].corratts, b->sec[s].corratts, sizeof(AttrNumber) * a->sec[s].ncorr) != 0)
 			return false;
 	}
 	return true;
@@ -2563,6 +2873,27 @@ kyber_delta_sec_key(DeltaPlan *plan, int sec_idx, const AttrNumber **atts, const
 {
 	Assert(sec_idx >= 0 && sec_idx < plan->nsec);
 	*atts = plan->sec[sec_idx].keyatts;
+	*types = plan->sec[sec_idx].keytypes;
+	return plan->sec[sec_idx].nkeys;
+}
+
+bool
+kyber_delta_sec_sublink(DeltaPlan *plan, int sec_idx)
+{
+	Assert(sec_idx >= 0 && sec_idx < plan->nsec);
+	return plan->sec[sec_idx].sublink;
+}
+
+/* The types of the parameters kyber_sec_probe_stmt adds: a joined table's key, or the values a sublink's table brings to its equalities. */
+int
+kyber_delta_sec_params(DeltaPlan *plan, int sec_idx, const Oid **types)
+{
+	Assert(sec_idx >= 0 && sec_idx < plan->nsec);
+	if (plan->sec[sec_idx].sublink)
+	{
+		*types = plan->sec[sec_idx].corrtypes;
+		return plan->sec[sec_idx].ncorr;
+	}
 	*types = plan->sec[sec_idx].keytypes;
 	return plan->sec[sec_idx].nkeys;
 }
@@ -2735,6 +3066,52 @@ window_names(Query *q, Index ref)
 }
 
 /*
+ * The type of the array that holds a set of the key's values, for a key of one column the index compares as it is: InvalidOid for any other, whose keys are probed one at a time, and for a group's key, which a probe or a fold reads apart.
+ */
+Oid
+kyber_delta_batch_type(DeltaPlan *p)
+{
+	Relation	index;
+	Oid			opctype;
+	Form_pg_attribute a;
+
+	Oid			type = InvalidOid;
+
+	if (p->batch_typed)
+		return p->batch_type;
+	if (p->nkeys == 1 && p->desc != NULL && !p->grouped)
+	{
+		a = TupleDescAttr(p->desc, p->keyatts[0] - 1);
+		index = index_open(p->keyindex, AccessShareLock);
+		opctype = index->rd_opcintype[0];
+		index_close(index, AccessShareLock);
+		if (a->atttypid == opctype)
+			type = get_array_type(a->atttypid);
+	}
+	p->batch_type = type;
+	p->batch_typed = true;
+	return type;
+}
+
+/* The key's equality as `= ANY` of one array parameter after the statement's own, by the same operator and collation. */
+static Expr *
+batch_key_quals(DeltaPlan *p, int nparams)
+{
+	OpExpr	   *eq = castNode(OpExpr, key_quals(p, nparams, 0));
+	Param	   *param = lsecond_node(Param, eq->args);
+	ScalarArrayOpExpr *any = makeNode(ScalarArrayOpExpr);
+
+	param->paramtype = kyber_delta_batch_type(p);
+	any->opno = eq->opno;
+	any->opfuncid = eq->opfuncid;
+	any->useOr = true;
+	any->inputcollid = eq->inputcollid;
+	any->args = eq->args;
+	any->location = -1;
+	return (Expr *) any;
+}
+
+/*
  * Rebuilds q->targetList as [visible_0..visible_{v-1}, extra_0..extra_{m-1}] (stripping all original resjunk TLEs so
  * seed_stmt and probe_stmt always produce identical column layouts). When preserve_sort is true (seed_stmt), transfers
  * each SortGroupClause's tleSortGroupRef onto the matching non-junk TLE so ORDER BY still resolves cleanly.
@@ -2893,6 +3270,34 @@ kyber_sec_probe_stmt(DeltaPlan *p, int sec_idx, SPIPlanPtr plan, int nparams)
 	scratch = AllocSetContextCreate(CurrentMemoryContext, "kyber sec probe plan", ALLOCSET_DEFAULT_SIZES);
 	old = MemoryContextSwitchTo(scratch);
 	q = copyObject(p->query);
+	if (sec->sublink)
+	{
+		/* The driving rows whose columns equal the changed row's, each equality its own operator, the changed row's values parameters: all the statement's sublink could have read that row for. */
+		List	   *quals = NIL;
+		RangeTblRef *rtr = makeNode(RangeTblRef);
+		ListCell   *dc,
+				   *ic;
+
+		forboth(dc, sec->corrdrv, ic, sec->corrinner)
+		{
+			int			i = foreach_current_index(dc);
+			CorrSwap	c = {sec->corrrt, 0, nparams + i + 1};
+			OpExpr	   *eq = (OpExpr *) make_opclause(sec->corrops[i], BOOLOID, false, copyObject(lfirst(dc)), (Expr *) corr_mutator(lfirst(ic), &c), InvalidOid, sec->corrcolls[i]);
+
+			set_opfuncid(eq);
+			quals = lappend(quals, eq);
+		}
+		rtr->rtindex = p->rtindex;
+		q->jointree = makeFromExpr(list_make1(rtr), (Node *) make_ands_explicit(quals));
+		/*
+		 * Nor the driving table's policies, whose sublink this can be: a row a deleted membership takes away no longer passes them, and is a row held all the same. Only keys come of this, and each key's probe is the statement whole, its policies among it.
+		 */
+		rt_fetch(p->rtindex, q->rtable)->securityQuals = NIL;
+		q->distinctClause = NIL;
+		q->hasDistinctOn = false;
+		q->hasTargetSRFs = false;
+		goto targets;
+	}
 	srte = rt_fetch(sec->rtindex, q->rtable);
 	srte->securityQuals = lcons(build_key_quals(sec->keyindex, sec->desc, sec->rtindex, sec->nkeys, sec->keyatts, nparams), srte->securityQuals);
 	/*
@@ -2926,6 +3331,7 @@ kyber_sec_probe_stmt(DeltaPlan *p, int sec_idx, SPIPlanPtr plan, int nparams)
 		}
 		bms_free(nulling);
 	}
+targets:
 	q->sortClause = NIL;
 	q->limitCount = NULL;
 	q->limitOption = LIMIT_OPTION_COUNT;
@@ -2960,10 +3366,14 @@ kyber_sec_probe_stmt(DeltaPlan *p, int sec_idx, SPIPlanPtr plan, int nparams)
 /*
  * The statement restricted to one row of its driving table, by parameters after its own: its rewritten query with the key's equalities as the first security condition on the driving table, so that they are tested before any policy and are the index's to use whatever else the statement calls, and with no ORDER BY or LIMIT, which are the merge's. Planned by Postgres, and again whenever the plan cache has made a new generic plan of the statement, since whatever made it do so can make this one stale too. The caller has revalidated the plan (SPI_plan_get_cached_plan), so its generic plan is current.
  */
-PlannedStmt *
-kyber_probe_stmt(DeltaPlan *p, SPIPlanPtr plan, int nparams)
+static PlannedStmt *
+probe_stmt(DeltaPlan *p, SPIPlanPtr plan, int nparams, bool batch)
 {
 	CachedPlanSource *ps = linitial(SPI_plan_get_plan_sources(plan));
+	MemoryContext *cxt = batch ? &p->bstmt_cxt : &p->stmt_cxt;
+	PlannedStmt **kept = batch ? &p->bstmt : &p->stmt;
+	int		   *generation = batch ? &p->bstmt_generation : &p->stmt_generation;
+	int		   *params = batch ? &p->bstmt_params : &p->stmt_params;
 	MemoryContext scratch;
 	MemoryContext old;
 	Query	   *q;
@@ -2972,19 +3382,21 @@ kyber_probe_stmt(DeltaPlan *p, SPIPlanPtr plan, int nparams)
 
 	if (ps->gplan == NULL)
 		elog(ERROR, "kyber: the statement has no generic plan to probe beside");
-	if (p->stmt && p->stmt_generation == ps->gplan->generation && p->stmt_params == nparams)
-		return p->stmt;
+	if (*kept && *generation == ps->gplan->generation && *params == nparams)
+		return *kept;
 	/* A plan replaced goes whole: a classification that outlives many invalidations holds one. */
-	if (p->stmt_cxt)
-		MemoryContextDelete(p->stmt_cxt);
-	p->stmt_cxt = NULL;
-	p->stmt = NULL;
+	if (*cxt)
+		MemoryContextDelete(*cxt);
+	*cxt = NULL;
+	*kept = NULL;
 	(void) query_tree_walker(p->query, lock_rels_walker, NULL, QTW_EXAMINE_RTES_BEFORE);
 	scratch = AllocSetContextCreate(CurrentMemoryContext, "kyber probe plan", ALLOCSET_DEFAULT_SIZES);
 	old = MemoryContextSwitchTo(scratch);
 	q = copyObject(p->query);
 	rte = driving_rte(p, q, NULL);
-	if (!p->grouped || p->nkeys > 0)
+	if (batch)
+		rte->securityQuals = lcons(batch_key_quals(p, nparams), rte->securityQuals);
+	else if (!p->grouped || p->nkeys > 0)
 		rte->securityQuals = lcons(key_quals(p, nparams, 0), rte->securityQuals);
 	q->sortClause = NIL;
 	q->limitCount = NULL;
@@ -3001,14 +3413,29 @@ kyber_probe_stmt(DeltaPlan *p, SPIPlanPtr plan, int nparams)
 	}
 	else
 		stmt = plan_probe(q, ps->query_string);
-	p->stmt_cxt = AllocSetContextCreate(p->cxt, "kyber probe", ALLOCSET_SMALL_SIZES);
-	MemoryContextSwitchTo(p->stmt_cxt);
-	p->stmt = copyObject(stmt);
-	p->stmt_generation = ps->gplan->generation;
-	p->stmt_params = nparams;
+	*cxt = AllocSetContextCreate(p->cxt, "kyber probe", ALLOCSET_SMALL_SIZES);
+	MemoryContextSwitchTo(*cxt);
+	*kept = copyObject(stmt);
+	*generation = ps->gplan->generation;
+	*params = nparams;
 	MemoryContextSwitchTo(old);
 	MemoryContextDelete(scratch);
-	return p->stmt;
+	return *kept;
+}
+
+PlannedStmt *
+kyber_probe_stmt(DeltaPlan *p, SPIPlanPtr plan, int nparams)
+{
+	return probe_stmt(p, plan, nparams, false);
+}
+
+/*
+ * The same statement restricted to a set of rows of its driving table, by one array of keys after its own parameters (kyber_delta_batch_type): one executor answers many keys, and the caller tells each row's key by its own columns.
+ */
+PlannedStmt *
+kyber_probe_batch_stmt(DeltaPlan *p, SPIPlanPtr plan, int nparams)
+{
+	return probe_stmt(p, plan, nparams, true);
 }
 
 /*
@@ -3195,6 +3622,70 @@ static inline uint64
 key_hash64(const char *key)
 {
 	return hash_bytes_extended((const unsigned char *) key, strlen(key), 0);
+}
+
+/* An empty set of keys' texts, in the current memory. */
+void
+kyber_keyset_init(KyberKeySet *s)
+{
+	s->size = 64;
+	s->n = 0;
+	s->slots = palloc0(sizeof(const char *) * s->size);
+}
+
+static void
+keyset_put(KyberKeySet *s, const char *key)
+{
+	int			i = (int) (key_hash64(key) & (uint64) (s->size - 1));
+
+	while (s->slots[i] != NULL)
+		i = (i + 1) & (s->size - 1);
+	s->slots[i] = key;
+}
+
+/* Whether the set holds the key's text. */
+bool
+kyber_keyset_has(const KyberKeySet *s, const char *key)
+{
+	int			i = (int) (key_hash64(key) & (uint64) (s->size - 1));
+
+	while (s->slots[i] != NULL)
+	{
+		if (strcmp(s->slots[i], key) == 0)
+			return true;
+		i = (i + 1) & (s->size - 1);
+	}
+	return false;
+}
+
+/* Whether the set held the key's text; if not, it holds it now, by the pointer given. */
+bool
+kyber_keyset_add(KyberKeySet *s, const char *key)
+{
+	int			i = (int) (key_hash64(key) & (uint64) (s->size - 1));
+
+	while (s->slots[i] != NULL)
+	{
+		if (strcmp(s->slots[i], key) == 0)
+			return true;
+		i = (i + 1) & (s->size - 1);
+	}
+	if ((s->n + 1) * 2 > s->size)
+	{
+		const char **was = s->slots;
+		int			size = s->size;
+		int			j;
+
+		s->size *= 2;
+		s->slots = palloc0(sizeof(const char *) * s->size);
+		for (j = 0; j < size; j++)
+			if (was[j] != NULL)
+				keyset_put(s, was[j]);
+		pfree(was);
+	}
+	keyset_put(s, key);
+	s->n++;
+	return false;
 }
 
 /* A sort value that outlives the tuple it came from: nothing of it is left in TOAST. */
@@ -3775,6 +4266,12 @@ kyber_delta_seed_row(DeltaPlan *p, TupleTableSlot *slot, char **key_out, Datum *
 			StringInfoData skey;
 			bool		has_null = false;
 
+			/* A sublink's table shows no column in the result. */
+			if (sec->sublink)
+			{
+				sec_keys[s] = NULL;
+				continue;
+			}
 			ready_sec_keysend(p, sec);
 			initStringInfo(&skey);
 			for (k = 0; k < sec->nkeys; k++)
@@ -3857,6 +4354,8 @@ kyber_delta_copy_seed(DeltaPlan *p, int nrows, char **keys, Datum *sort, bool *s
 		*sec_keys_out = sk;
 }
 
+static bool sublink_change_known(const DeltaSecondary *sec, const KyberChange *c);
+
 /* How many keys these changes name, old and new: what probing them would take. -1 when one cannot be made, which a probe could not make either. */
 static int
 count_keys_for(DeltaPlan *p, int sec_idx, List *changes)
@@ -3873,6 +4372,17 @@ count_keys_for(DeltaPlan *p, int sec_idx, List *changes)
 		HeapTuple	tuples[2] = {c->oldt, c->newt};
 		int			t;
 
+		/* A sublink's table: a row as it was, and as it is, each a set of values at most. */
+		if (sec_idx >= 0 && p->sec[sec_idx].sublink)
+		{
+			if (!sublink_change_known(&p->sec[sec_idx], c))
+			{
+				n = -1;
+				break;
+			}
+			n += (c->oldt != NULL) + (c->newt != NULL);
+			continue;
+		}
 		for (t = 0; t < 2; t++)
 		{
 			if (tuples[t] == NULL)
@@ -4141,6 +4651,84 @@ window_size(DeltaEval *ev)
 }
 
 /*
+ * Whether a change to a sublink's table holds its row's columns as it was: a deletion's or an identity-changing update's old row does where they are the identity's or the identity is FULL, and an update that logged no old row kept its identity, so the columns where they are the identity's.
+ */
+static bool
+sublink_change_known(const DeltaSecondary *sec, const KyberChange *c)
+{
+	if (c->oldt == NULL && c->newt == NULL)
+		return false;
+	if (c->oldt != NULL)
+		return sec->corr_logged;
+	return c->insert || sec->corr_in_identity;
+}
+
+/*
+ * The values a change to a sublink's table brings to its equalities, as the row was and as it is, each set once, in KyberProbed's values: the parameters of kyber_sec_probe_stmt. A null equals nothing, so a row with one reaches no driving row through the equalities, unless it came from an IN's comparison, where it reaches them all. -1 when only a run can say which driving rows the change reaches.
+ */
+static int
+sublink_keys_for(DeltaSecondary *sec, List *changes, KyberProbed **out)
+{
+	KyberProbed *keys = palloc0(sizeof(KyberProbed) * Max(list_length(changes) * 2, 1));
+	int			n = 0;
+	ListCell   *lc;
+
+	foreach(lc, changes)
+	{
+		KyberChange *c = lfirst(lc);
+		HeapTuple	tuples[2] = {c->oldt, c->newt};
+		int			t;
+
+		if (!sublink_change_known(sec, c))
+			return -1;
+		for (t = 0; t < 2; t++)
+		{
+			Datum		values[INDEX_MAX_KEYS];
+			bool		reaches = true;
+			int			i,
+						j;
+
+			if (tuples[t] == NULL)
+				continue;
+			for (i = 0; i < sec->ncorr && reaches; i++)
+			{
+				Form_pg_attribute a = TupleDescAttr(sec->desc, sec->corratts[i] - 1);
+				bool		isnull;
+
+				values[i] = heap_getattr(tuples[t], sec->corratts[i], sec->desc, &isnull);
+				if (isnull && sec->null_reaches_all)
+					return -1;
+				if (isnull)
+					reaches = false;
+				else if (a->attlen == -1 && VARATT_IS_EXTERNAL(DatumGetPointer(values[i])))
+					return -1;
+			}
+			if (!reaches)
+				continue;
+			for (j = 0; j < n; j++)
+			{
+				for (i = 0; i < sec->ncorr; i++)
+				{
+					Form_pg_attribute a = TupleDescAttr(sec->desc, sec->corratts[i] - 1);
+
+					if (!datumIsEqual(values[i], keys[j].values[i], a->attbyval, a->attlen))
+						break;
+				}
+				if (i == sec->ncorr)
+					break;
+			}
+			if (j < n)
+				continue;
+			keys[n].key = pstrdup("");
+			memcpy(keys[n].values, values, sizeof(Datum) * sec->ncorr);
+			n++;
+		}
+	}
+	*out = keys;
+	return n;
+}
+
+/*
  * Each key the changes name, once, with its values from the change, in the current memory: the old row's key and the new row's. -1 when a change does not hold one, and only a run can say what changed.
  */
 static int
@@ -4150,9 +4738,14 @@ probe_keys_for(DeltaEval *ev, int sec_idx, List *changes, KyberProbed **out)
 	TupleDesc	desc = sec_idx < 0 ? p->desc : p->sec[sec_idx].desc;
 	int			nkeys = sec_idx < 0 ? p->nkeys : p->sec[sec_idx].nkeys;
 	const AttrNumber *keyatts = sec_idx < 0 ? p->keyatts : p->sec[sec_idx].keyatts;
-	KyberProbed *keys = palloc0(sizeof(KyberProbed) * Max(list_length(changes) * 2, 1));
+	KyberProbed *keys;
+	KyberKeySet seen;
 	int			n = 0;
 	ListCell   *lc;
+
+	if (sec_idx >= 0 && p->sec[sec_idx].sublink)
+		return sublink_keys_for(&p->sec[sec_idx], changes, out);
+	keys = palloc0(sizeof(KyberProbed) * Max(list_length(changes) * 2, 1));
 
 	/* A group's key is not the replica identity's: the old row's is the change's own only where the log holds it, and else the members', where the query holds them. */
 	if (sec_idx < 0 && p->grouped)
@@ -4190,6 +4783,7 @@ probe_keys_for(DeltaEval *ev, int sec_idx, List *changes, KyberProbed **out)
 		*out = keys;
 		return n;
 	}
+	kyber_keyset_init(&seen);
 	foreach(lc, changes)
 	{
 		KyberChange *c = lfirst(lc);
@@ -4210,10 +4804,7 @@ probe_keys_for(DeltaEval *ev, int sec_idx, List *changes, KyberProbed **out)
 			if (!kyber_delta_tuple_key(p, sec_idx, tuples[t], ev->key))
 				return -1;
 			key = pstrdup(ev->key->data);
-			for (i = 0; i < n; i++)
-				if (strcmp(keys[i].key, key) == 0)
-					break;
-			if (i < n)
+			if (kyber_keyset_add(&seen, key))
 			{
 				pfree(key);
 				continue;
@@ -4558,7 +5149,27 @@ kyber_probe_merge(DeltaEval *ev, int nparams, char **params, int nkeys, KyberPro
 		int		   *held = palloc(sizeof(int) * Max(h->nrows, 1));
 		DeltaAdd   *last = stride == 0 ? palloc(sizeof(DeltaAdd) * Max(room, 1)) : NULL;
 		int			nlast = 0;
+		int		   *head = NULL;
+		int		   *next = NULL;
+		uint64		mask = 0;
 
+		/* Many keys find their rows through a chain of the held rows by their keys' hashes, in order, rather than each through every row. */
+		if (nkeys > 8 && h->nrows > 0)
+		{
+			int			size = 16;
+
+			while (size < h->nrows * 2)
+				size <<= 1;
+			mask = size - 1;
+			head = palloc(sizeof(int) * size);
+			memset(head, -1, sizeof(int) * size);
+			next = palloc(sizeof(int) * h->nrows);
+			for (i = h->nrows - 1; i >= 0; i--)
+			{
+				next[i] = head[h->keyhash[i] & mask];
+				head[h->keyhash[i] & mask] = i;
+			}
+		}
 		back = palloc(sizeof(bool *) * Max(nkeys, 1));
 		for (k = 0; k < nkeys; k++)
 		{
@@ -4566,9 +5177,16 @@ kyber_probe_merge(DeltaEval *ev, int nparams, char **params, int nkeys, KyberPro
 			uint64		hash = key_hash64(pk->key);
 			int			nheld = 0;
 
-			for (i = 0; i < h->nrows; i++)
-				if (h->keyhash[i] == hash && strcmp(h->keys[i], pk->key) == 0)
-					held[nheld++] = i;
+			if (head)
+			{
+				for (i = head[hash & mask]; i >= 0; i = next[i])
+					if (h->keyhash[i] == hash && strcmp(h->keys[i], pk->key) == 0)
+						held[nheld++] = i;
+			}
+			else
+				for (i = 0; i < h->nrows; i++)
+					if (h->keyhash[i] == hash && strcmp(h->keys[i], pk->key) == 0)
+						held[nheld++] = i;
 			/* The rows that came back as they were stay where they are, and no edit says so. */
 			back[k] = palloc0(sizeof(bool) * Max(pk->nrows, 1));
 			keep_identical(ev, h, pk, held, nheld, back[k]);
