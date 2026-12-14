@@ -117,4 +117,4 @@ with kybersql.Live(os.environ["DATABASE_URL"]) as live:
 
 ## Not yet
 
-Live feeds, standbys and proofs, which the TypeScript client has, are still to come.
+Standbys and proofs, which the TypeScript client has, are still to come.

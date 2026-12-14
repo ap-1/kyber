@@ -61,7 +61,7 @@ A query no commit can track is refused in its first body:
 | `kyber.server()` | JSON text | The worker's state; `waiting` while it waits for its slot |
 | `kyber.log_standby_snapshot()` | `pg_lsn` | Called on a primary while a standby's worker waits for it |
 
-Live feeds add `kyber.feed`, `kyber.feed_read` and `kyber.feed_mismatch` ([below](#live-feeds)). `kyber.version()` returns the version a server runs.
+`kyber.version()` returns the version a server runs.
 
 ## Channels, leases and epochs
 
@@ -241,11 +241,9 @@ From Postgres 16, a standby can run the worker ([design](design.md#on-a-standby)
 
 A server in front of Postgres can route instead, with one URL. It adds the ParameterStatus `kyber.live = routed` to each connection to the primary. A client that sees it opens its `kyber.next` connection with the startup setting `kyber.live = on`, which that server sends to the standby.
 
-## Optional parts
+## Proofs
 
-A client can leave either out and still deliver every result correctly.
-
-### Proofs
+Proofs are optional: a client can leave them out and still deliver every result correctly.
 
 A proof says which recent commits every result on the channel shows, so an `awaitTxId()` costs no trip. A client asks for proofs by passing `-1 - (serial << 1 | wake)` as `for_sub`, with no `until_lsn`. `serial` is the newest proof it holds, and with `wake` set the call returns for the next one. A proof arrives on sub `-1`, after the read's bodies:
 
@@ -254,17 +252,3 @@ A proof says which recent commits every result on the channel shows, so an `awai
 ```
 
 Bit `i` of `mask` says the commit of transaction `newest − i` is shown in every subscription's results but those in `except`. It counts for a subscription only from the first proof newer than the one the client held when that subscription's first result arrived. [Catching up](design.md#catching-up) has the rules.
-
-### Live feeds
-
-`kyber.feed` starts a statement's rows as a feed: loaded in pages with `kyber.feed_read`, and kept current within what is loaded. The client holds the rows and places each change after the key the worker names. Its bodies:
-
-| Body | Meaning |
-| --- | --- |
-| `{"feed":"start","cols":[…]}` | A feed made, or started again with nothing loaded |
-| `{"read":{"id","rows":[[chunk,key,row]…],"chunk","more","bound","end"}}` | A read's rows, in order |
-| `{"feed":[[chunk,key,row,after]\|[chunk,key,null]…]}` | Rows changed within what is loaded, each placed after a key of its chunk, or removed; `"part":true` on all but the last of one turn's |
-| `{"feed":[[chunk,key,row]…],"refill":n}` | Every row of the first `n` chunks, read whole again |
-| `{"check":{"chunk","rows","xor","order"}}` | A chunk run whole, for the client to hold its rows against; `kyber.feed_mismatch` reports a difference |
-
-[Live feeds](design.md#live-feeds) has the rules, and `kybersql/src/feed.ts` the reference.
