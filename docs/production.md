@@ -10,7 +10,7 @@ Most of Kyber's settings can stay at their defaults. These seven are the ones to
 | --- | --- | --- | --- |
 | `kyber.rerun_timeout` | 10 s | How long one run of a live query may take. One past it ends that live query with an error naming the setting | Lower it to what the slowest live query needs. Each database's worker runs one query at a time, so one slow query holds back every other live query in its database for as long as it runs. At 0 there is no limit. It can also be set per role ([per-role limits](#per-role-limits)) |
 | `kyber.max_worker_memory` | A sixteenth of the server's memory | What one database's worker may hold: read sets, a hash per row of each result, plans and caches. Past it, a new live query is refused and one that grows ends, each with an error naming the setting | Lower it when several databases run live queries, since each database's worker takes a sixteenth ([sizing](#sizing-and-memory)) |
-| `kyber.max_result_rows` and `kyber.max_result_bytes` | 10,000 rows, 8 MB | The size of one live query's result. A result past either ends its live query with an error naming the setting | [Page through the result](../kybersql/README.md#paging-through-a-live-query) or raise the limits. During a page change, budget for both windows. Each must fit separately |
+| `kyber.max_result_rows` and `kyber.max_result_bytes` | 10,000 rows, 8 MB | The size of one live query's result. A result past either ends its live query with an error naming the setting | [Page with `LIMIT`](../kybersql/README.md#paging), or raise them for larger results. Each run holds its rows' text while it runs, and a whole result goes to each new subscriber |
 | `kyber.delivery_memory` | 64 MB | Shared memory for results waiting to be read, across the server. A client that falls more than a quarter of it behind is told, and subscribes again | Raise it when `evictions` in `kyber.server()` grows |
 | `kyber.rerun_max_share` | 10% | How much of the worker's time one live query may take. At 10, a run of 100 ms runs again no sooner than 900 ms later, however many commits reach it. The runs of a statement's first changes on probation are not counted | Lower it to keep one busy query from crowding out the rest; raise it to let a query stay closer to its commits |
 | `kyber.delta_path` | on | Whether a query whose rows each come from one table's row is answered by running it for the changed rows alone ([below](#delivered-states)) | Turn it off to have every change run the whole query |
@@ -364,7 +364,7 @@ sudo -u postgres psql -Atc "SELECT jsonb_pretty(kyber.server()::jsonb)"
 }
 ```
 
-The probe and run timings (`probe_ms`, `run_ms` and their waits), `off_path_statements`, `pass_gap_ms`, `delta_rests`, `delta_returns`, `maintained`, `folds`, `member_seeds`, `whole_folds`, `turns`, `replay_waits`, `replay_misses`, and the `feed_` counters came after this capture.
+The probe and run timings (`probe_ms`, `run_ms` and their waits), `off_path_statements`, `pass_gap_ms`, `delta_rests`, `delta_returns`, `maintained`, `folds`, `member_seeds`, `whole_folds`, `turns`, `replay_waits`, and `replay_misses` came after this capture.
 
 The fields to watch:
 
@@ -376,7 +376,6 @@ The fields to watch:
 | `coarse`, `coarse_queries` | Queries whose last run read a table whole, so that every write to it runs them, and the commonest of their statements. Without its index on `owner`, the quickstart's query counts here |
 | `undelivered_bytes`, `evictions` | Results waiting to be read, and clients dropped for falling behind |
 | `delta_mismatches`, `probation_failures`, `off_path` | Probed states that differed from a run, and the statements taken off the delta path for it. Each should stay at 0 |
-| `feeds`, `feed_reads`, `feed_refills`, `feed_resets`, `feed_mismatches` | Live feeds open now; their reads, and the reads that loaded a feed whole again after a commit changed more rows than it held; the times a feed started over, its client reading again what it had; and chunks a client found to differ from a run, which take the statement off the delta path. `feed_mismatches` should stay at 0 |
 | `recycles`, `last_recycle` | Times the worker ended to give back memory Postgres keeps for good |
 | `batches`, `turns` | Batches the worker ran, and the transactions they ran in: one a batch on a primary, and on a standby one more after each run that calls a function of the database's own |
 | `conflicts`, `replay_waits`, `replay_misses` | On a standby: transactions a recovery conflict cancelled, whose queries ran again; turns that waited for replay to finish a record their snapshot may show; and of those, the ones it did not finish in time, where a probe's query runs instead |

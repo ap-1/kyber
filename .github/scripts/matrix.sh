@@ -107,7 +107,7 @@ psql_() { "$bin/psql" -h /tmp -p "$port" -U postgres -d postgres -qX "$@"; }
 allowed_skip='KYBER_FAULTS|needs server_version_num|need Postgres 1[0-9]|before Postgres 1[0-9]|from Postgres 1[0-9]|KYBER_CORE_PG is not set|KYBER_CORE_BIN and KYBER_CORE_PORT are not set|kyber-proxy binary is not built|the openssl command makes no ML-DSA keys before 3.5'
 [ "$major" -lt 17 ] && allowed_skip="$allowed_skip|test module xid_wraparound is not installed"
 [ "$preload" = 1 ] || allowed_skip="$allowed_skip|only through the preload's shared memory"
-# The tests the build with faults planted runs: by name, in every file a test of which skips without that build. A test that skips for want of the build and whose name does not say so would run nowhere, as feed.test.ts's planted decoding error ran nowhere, broken, until 2026-12-13: the runs on a release build fail on one.
+# The tests the build with faults planted runs: by name, in every file a test of which skips without that build. A test that skips for want of the build and whose name does not say so would run nowhere, as a test of a planted decoding error ran nowhere, broken, until 2026-12-13: the runs on a release build fail on one.
 faults_names='built wrong|late cleanup|KYBER_FAULTS'
 
 # Runs test files one at a time, into <logs>/<name>.log; prints what failed; says what is wrong with the run, if anything, in <logs>/<name>.verdict, a line each.

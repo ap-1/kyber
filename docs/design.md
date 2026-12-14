@@ -263,7 +263,7 @@ On a primary, the queries one commit reached on a client deliver it together:
 - Before its runs, the worker decodes everything the batch's snapshot shows, so each such commit has reached its queries.
 - A batch that would end before an expensive query, or one not yet run, goes on for the cheap ones among them, within its 50 ms. A commit whose queries on one client take longer than that to run can arrive in more than one delivery. One that reached 100 cheap queries on one client, or 250 across four, arrived in one delivery on each client 20 times in 20 (`SHAPES=a1` in `kybersql/bench/commit-to-event.ts`).
 - A cheap one put off by its share for up to 50 ms holds the others back until its time. A query that several clients share is held back for each of them, so one client's slower query delays the others' results from it too.
-- An expensive query (two runs in a row of 10 ms or more), one put off for longer, one not yet run, a result being repaired and a live feed have their own turn.
+- An expensive query (two runs in a row of 10 ms or more), one put off for longer, one not yet run and a result being repaired have their own turn.
 
 On a standby each run has its own snapshot.
 
@@ -730,7 +730,7 @@ Three of the twenty rounds with the new build read 0.16 to 0.18 ms: an autoanaly
 
 Before the index, the same 10,000 cost 6.7 ms of worker CPU per write and 5.2 s to subscribe: every change was checked against every read set on its table, and every registration rebuilt the index. Before the wakeup below, the median was 12 ms, most of it the worker's wait between looks at the WAL.
 
-Range read sets were checked on every change before the tree. Measured on Postgres 18.7 on the same 8-vCPU VM (`kybersql/bench/matcher.ts`), 100,000 live queries, 200 single-row updates for each line (20 for the feed), each waited on before the next:
+Range read sets were checked on every change before the tree. Measured on Postgres 18.7 on the same 8-vCPU VM (`kybersql/bench/matcher.ts`), 100,000 live queries, 200 single-row updates for each line (20 for appends), each waited on before the next:
 
 | Read set | Write | Read sets checked, before and now | p99, before and now |
 | --- | --- | --- | --- |
@@ -741,7 +741,7 @@ Range read sets were checked on every change before the tree. Measured on Postgr
 | A page with no bound (`order by id limit $2`) | Past every page | 100,000, 0 | 36.7 ms, 0.23 ms |
 | A page with no bound | Into one | 100,000, 1 | 37.2 ms, 1.1 ms |
 
-The worker's CPU per append to the feed grew with the pages before, and is now below what its clock resolves over 20 writes:
+The worker's CPU per append past every page grew with the pages before, and is now below what its clock resolves over 20 writes:
 
 | Live queries | Before | Now |
 | --- | --- | --- |
@@ -871,87 +871,11 @@ From commit to event, on the same machine: under 1 ms at the median (the commit 
 - `kybersql/test/unlogged.test.ts`, against a server: an unlogged table refused until tracked, with the call that tracks it; after each write, a live query's result held against a run, for rows into and out of its range, a savepoint rolled back, a `TRUNCATE`, a transaction that writes a logged table too, a shape changed in the writing transaction and an out-of-line value; preloaded, writes to rows no query read running none of them, keyed or not, and the delta path building results from tracked rows with probation, checks and scrubbing off; the key made by the first write, and messages forged by a role with no rights, without the MAC or with a wrong one, reaching no query; a trigger disabled under a live query; who may track a table and which; and a prepared transaction. The crash hunt's hostile inputs track every kind of relation, misuse the trigger, forge the message, fill `kyber.tracked_memory`, and stop and kill the worker with rows waiting.
 - `kybersql/test/no-preload.test.ts`, on a server of its own at Postgres's defaults, with nothing preloaded: `CREATE EXTENSION` as the whole install, a restart and a crash leaving nothing, a commit decoded before it is visible, an asynchronous commit, a refused `DROP DATABASE` and the way past it, `CREATE DATABASE … TEMPLATE`, a limit a role cannot lift by a placeholder, expiry, connections and coalesced writes refused with what to do, a tracked unlogged table's writes reaching every live query on it, and at once with the WAL writer at 10 s, `max_worker_processes` full, and every slot held for a moment by workers that are ending. The rest of `kybersql/test/` runs on such a server too.
 - `kybersql/test/slot-server.test.ts`, on a server of its own at default settings but for the preload: a live query there; a first subscribe with a transaction open; a worker ending with one open; a DDL commit a first run does not show yet; a commit a synchronous standby holds back past the last 16,384 decoded, for a rerun and a first run, and one it holds back still among them behind commits a first run shows, and one whose xid is past a commit after it that a first run shows, and one a first run does not show whose query a later commit's change reaches first; invalidation past `max_slot_wal_keep_size`; `DROP DATABASE` in each state; a clean stop and a crash, restarted with kyber, and without it at `wal_level = replica`; copies of each; and, on 19, `wal_level = replica`.
-- `kybersql/test/feed.test.ts`, against a server: live feeds loading past `kyber.max_result_rows`, in key order and in a statement's `ORDER BY` with nulls and ties; a change within what is loaded, past it, into it and out of it, a row moved to another chunk, and a two-column key; DDL starting a feed over; an expression and a virtual generated column, which decoding cannot place; a value that raises as a change is decoded; a commit that changes more rows than are loaded, read whole again, its events replayed onto a copy of the rows; a feed that starts over partway through a turn; refusals; and a client's mismatch taking the statement off the path. In `oracle.test.ts`, every state two feeds show is one committed version, or in a statement's order a prefix of one, as loads land among commits that rewrite the whole table. `delta-fuzz.ts`, `probe-fuzz.ts` and `delta-soak.ts` hold feeds of their statements to fresh runs, and `memory.test.ts` a feed that loads past `kyber.max_worker_memory`.
 - `examples/reylo/`: Reylo's `.sql` imports typed by the content mapper and run on `kybersql` as Standard Queries, once and live.
 
 - `extension/test/hunt/`, the crash hunt: a Postgres built with assertions, AddressSanitizer and UBSan, with canaries that show it catches each kind of bug; Postgres's own regression suite fed through `kyber.subscribe`; hostile inputs at every entry point; DDL and signals under live queries; a seeded fuzzer with the oracle; and mutants that show what the fuzzer can see. Its README says how to run it, and its RESULTS.md what the last run found and what that does not prove.
 
 An independent review on 2026-10-27 found three crashes (a bitmap `AND` stopping early, enum, array and range keys, a column retyped under a watched query) and the two missed-change windows above. Each has a fix and a test.
-
-## Live feeds
-
-A [live feed](../kybersql/README.md#live-feeds) loads a statement's rows a page at a time, in the statement's order, and keeps every loaded row live. The worker holds none of the rows, so a feed over a million rows costs the worker about what one over a hundred does.
-
-A feed's order is the statement's `ORDER BY`, then the driving table's key, which breaks every tie in the direction of the last item. With no `ORDER BY`, it is the key's order. A feed is a live query of its own, never shared, on [the delta path](#the-delta-path).
-
-### What the worker keeps
-
-For each page the client loaded, the worker keeps one place: the sort values and key of the page's last row. In a statement's own order, it also keeps a hash of each loaded key, in a 16-byte entry. The feeds of one statement, role and settings share its classification and the statements it plans, as live queries do. A change can move a row out of what is loaded without saying where it was, and the hash says whether it was loaded. `kyber.max_worker_memory` counts both. A feed whose reads take the worker past it is told, and ends, as a query that grows does.
-
-### Reads, cut by visibility
-
-A read runs in the worker, as the statement's role and settings, at the snapshot of the batch it falls in. It runs the statement restricted to the rows after the last place, in the statement's order, with a limit: the classified query with one more condition, planned as a probe is (`extension/src/delta.c`). Its rows go out at that point in the stream, between the changes of the batches before and after it.
-
-Snapshots one server takes are nested in time, so the stream's order is the cut:
-
-- Every change before the read in the stream is one the read's snapshot already shows.
-- Every change after it was worked out at a snapshot that shows all the read's does.
-
-The client applies the stream in order and never compares snapshots. The cut is transaction visibility, never a WAL position.
-
-### Changes
-
-Decoding hands the feed each change to its driving table. A change reaches what is loaded when any of these holds:
-
-- its old row's key is loaded;
-- a change already held and not yet probed names its key, since that change may bring the row in;
-- its new row sorts at or before the last place.
-
-Decoding compares sort values only where each is a column the changed row holds, of a built-in type or an enum, sorted by a built-in operator, and under 2 kB. Any other change counts as reaching what is loaded. A change that reaches nothing loaded is let go: no probe runs for it, and nothing crosses the network.
-
-Each turn probes the keys its snapshot shows, with the delta path's probe. It sends each row with its chunk and the key of the row it now follows, or the row's removal. The worker finds that key with the statement's own sort operators, and the client places each row after it, never comparing two rows itself. So collations, nulls first or last, and any type a btree operator class sorts are Postgres's.
-
-### What a feed shows
-
-A state a feed shows is the rows its reads returned, with every loaded row a commit named replaced by what Postgres's executor returned for that row's key: the statement's own plan with one more equality, as the query's role and settings, at a snapshot with nothing undecoded in it. Each row's place comes from the statement's own sort operators on values the executor returned. A change that brings a row past the last place into it adds the row, and one that moves a loaded row past it removes it.
-
-### Reading whole again
-
-A commit that changes more rows than are loaded would cost a probe for each. So once one turn's changes to what is loaded pass 256 or twice the rows loaded, or the changes held pass 64 MB, the worker lets them go. The turn reads what is loaded whole again, in one ordered read, which replaces what the client holds. A turn whose visible changes pass half the rows loaded does the same. `feed_refills` in `kyber.server()` counts these reads.
-
-### Checks
-
-A feed's rows are built by the delta path's rules, so the worker checks them as it checks the path's results. It reads a chunk whole and sends its row count, the XOR of its rows' hashes, and a hash of its keys in order. It checks each chunk a change touched while the statement is on probation, and every chunk at each check period after a change, 5 ms of a turn at a time. The client compares what it holds.
-
-A difference is logged, and ends the feed with an error. It takes the statement off the delta path while the server is up, so later feeds of it are refused, as feeds are the delta path's.
-
-### Starting over
-
-A feed starts over when its classification goes stale, after DDL or an invalidation, or when a probe cannot say what a key holds. The worker sends a new start. The client reads again up to the last place it had, holding the old rows meanwhile, then shows the new rows with the events between the two.
-
-### Refused, with the reason
-
-A feed takes what the delta path takes, on one table, with no `UNION`, `LIMIT`, aggregate, `GROUP BY`, `DISTINCT` or window function. Each `ORDER BY` value needs a binary form and a btree operator. Anything else is refused with the reason, as is a feed on a standby, whose worker does not decode the WAL itself. To page through a join, use [`watchPages`](#live-windows).
-
-### Beside Neon's on-demand subscriptions
-
-Neon's proposed on-demand subscriptions ([neondatabase/neon-pkgs#1363](https://github.com/neondatabase/neon-pkgs/pull/1363) and [neondatabase/neon-pkgs#1367](https://github.com/neondatabase/neon-pkgs/pull/1367), open on 2026-12-13) cut each page's read into the stream by a sequence number, as a feed's read is cut by its place in the stream. Where the work happens differs:
-
-| | Kyber's live feeds | Neon's on-demand subscriptions |
-| --- | --- | --- |
-| Order | The statement's `ORDER BY`, by its own operators and collations, in the server | Columns of six types, by code point, compared in the browser, or a comparator the app writes |
-| A change to a row not loaded | Let go in the worker | Sent |
-| A commit that changes more rows than are loaded | One read of what is loaded | Every change sent |
-| A loaded row deleted | A feed's range shrinks, and `watchPages` refills its window from Postgres | The range shrinks, with no refill |
-| The statement | One table, its `ORDER BY` the feed's order | No `ORDER BY`, `LIMIT` or `OFFSET`; each page's own query orders and limits it |
-
-## Live windows
-
-[`watchPages`](../kybersql/README.md#paging-through-a-live-query) shows one ordered result at a time, for any statement a live query can run, joins included. Two live queries can see different snapshots of the same transaction. Joining their pages could show a row twice, or neither its old nor its new position.
-
-The client holds the last published window still before it starts a replacement. It waits for the new watch's `sync()` before publishing that watch's whole result, then closes the old one. If the load fails it resumes from the old watch's current result. Changes during the handoff can appear together. Each window is an ordinary run or a [checked delta](#the-delta-path), never a merge across watches.
-
-Advancing uses the original boundary as a keyset cursor. Growing asks for the wider result again, including the prefix. Both leave ordering, collation and refill to Postgres. The worker holds no result for the unloaded parent.
 
 ## Server-side by design
 

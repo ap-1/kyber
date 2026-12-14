@@ -11,7 +11,7 @@ import { getEventListeners } from "node:events";
 import { setTimeout as sleep } from "node:timers/promises";
 import { parseArgs } from "node:util";
 import v8 from "node:v8";
-import { Postgres, postgres, watchPages } from "../src/index.ts";
+import { Postgres, postgres } from "../src/index.ts";
 import type { LiveQuery } from "../src/index.ts";
 
 const { values: args } = parseArgs({
@@ -165,26 +165,6 @@ const longWatch = (name: string, rows: number, perRound: number, open: (c: Ctx, 
 });
 
 const scenarios: Scenario[] = [
-  {
-    name: "page-churn",
-    async setup(c, st) {
-      await table(c, "lk_pages", 200);
-      st.c = c.client({ max: 2 });
-    },
-    async round(_c, st) {
-      const pages = await watchPages<{ id: number }>(5, ({ after, limit, watch }) =>
-        st.c.watch("select id from lk_pages where id > $1 order by id limit $2", [after?.id ?? 0, limit], watch));
-      try {
-        await pages.loadMore();
-        for (let i = 0; i < 36; i++) {
-          if (!await pages.nextPage()) throw Error("page traversal stopped early");
-        }
-      } finally {
-        await pages.close();
-      }
-      return 38;
-    },
-  },
   longWatch("watch-list-handlers", 100, 50, (c, st, text) => {
     st.seen = 0;
     return (st.c ??= c.client({ max: 2 })).watch(text, [], {

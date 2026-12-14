@@ -31,18 +31,6 @@ COMMENT ON FUNCTION kyber.subscribe(bigint, text, text[], text[], regrole) IS 'M
 CREATE FUNCTION kyber.unsubscribe(id bigint) RETURNS void
   AS 'MODULE_PATHNAME', 'kyber_unsubscribe' LANGUAGE C VOLATILE STRICT;
 
-CREATE FUNCTION kyber.feed(channel bigint, query text, params text[] DEFAULT NULL, settings text[] DEFAULT NULL, as_role regrole DEFAULT NULL, OUT id bigint, OUT epoch bigint, OUT lease bigint)
-  AS 'MODULE_PATHNAME', 'kyber_feed' LANGUAGE C VOLATILE;
-COMMENT ON FUNCTION kyber.feed(bigint, text, text[], text[], regrole) IS 'Makes a query a live feed, as kyber.subscribe makes one live: its rows arrive keyed by its table''s replica identity, loaded as kyber.feed_read asks, and after that each key a commit changes within what is loaded arrives as its new row or its removal';
-
-CREATE FUNCTION kyber.feed_read(id bigint, read bigint, max_rows integer DEFAULT NULL, until text DEFAULT NULL) RETURNS void
-  AS 'MODULE_PATHNAME', 'kyber_feed_read' LANGUAGE C VOLATILE;
-COMMENT ON FUNCTION kyber.feed_read(bigint, bigint, integer, text) IS 'Loads a live feed''s next rows in its key''s order, at most max_rows of them and none past the key until: they arrive through kyber.next(), numbered read, where the feed''s changes and other reads fall in the order their snapshots were taken';
-
-CREATE FUNCTION kyber.feed_mismatch(id bigint, chunk integer) RETURNS void
-  AS 'MODULE_PATHNAME', 'kyber_feed_mismatch' LANGUAGE C VOLATILE;
-COMMENT ON FUNCTION kyber.feed_mismatch(bigint, integer) IS 'Says a live feed''s client held something other than a check of one chunk returned: the statement leaves the delta path while the server is up, and the feed ends';
-
 CREATE FUNCTION kyber.next(channel bigint, after bigint, wait_ms integer, epoch bigint, until_lsn pg_lsn DEFAULT NULL, for_sub bigint DEFAULT NULL, OUT seq bigint, OUT sub bigint, OUT body text) RETURNS SETOF record
   AS 'MODULE_PATHNAME', 'kyber_next' LANGUAGE C VOLATILE;
 COMMENT ON FUNCTION kyber.next(bigint, bigint, integer, bigint, pg_lsn, bigint) IS 'The results of this channel''s live queries after seq, waiting up to wait_ms for one, or until the worker has written every result of every commit before until_lsn, of every live query on the channel or, given for_sub, of that subscription''s (a negative for_sub names subscription -for_sub and also asks the channel''s waiting reader to return); acknowledges everything up to after. With no until_lsn, a negative for_sub, -1 - (serial << 1 | wake), adds the worker''s proof of the commits its results show, once it is newer than serial, after the rows, and with wake set returns for one';

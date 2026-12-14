@@ -5,7 +5,7 @@ import { after, afterEach, before, describe, test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
-import postgres, { LiveError, Postgres } from "../src/index.ts";
+import { LiveError, Postgres } from "../src/index.ts";
 import { faults } from "../src/live.ts";
 import { dropWithWorker, liveSkip, Reader } from "./helpers.ts";
 
@@ -343,25 +343,6 @@ describe("kyber.max_worker_memory", { skip }, () => {
     } finally {
       await there.end();
       await end();
-    }
-  });
-
-  test("a live feed whose loaded rows take the worker past the limit is told, and ends", async () => {
-    // In a statement's order the worker keeps a hash of each loaded key, 16 bytes a row before its table's slack: 300,000 of them pass what this worker has left.
-    await sql.query("create table feed_many (id int primary key, v int not null)");
-    await sql.query("insert into feed_many select g, g % 997 from generate_series(1, 300000) g");
-    const there = postgres(db, { max: 2 });
-    try {
-      const feed = await there`select id, v from feed_many order by v, id`.feed({ pageSize: 20000 });
-      await assert.rejects(feed.loadAll(), (e) => named(e) && /live feed/.test((e as Error).message));
-      assert.equal(feed.status, "error");
-      await heldBelow(atRest);
-      // A feed that loads less runs on.
-      await using small = await there`select id, v from feed_many order by v, id`.feed({ pageSize: 100 });
-      assert.equal(small.data.length, 100);
-    } finally {
-      await there.end();
-      await sql.query("drop table feed_many");
     }
   });
 

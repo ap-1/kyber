@@ -8,7 +8,6 @@ Kyber makes a Postgres `SELECT` live on a server you run. It has a few defining 
 
 - **Any `SELECT`**, joins, aggregates, window functions and policies included, as Postgres runs it. A state it delivers is a result Postgres returned for a run of the statement, or, on [the delta path](design.md#the-delta-path), the last state with the changed rows, or the changed groups of an aggregate or partitions of a window, replaced by what Postgres returned for them.
 - **Precise waking.** A commit reruns only the live queries whose index ranges or rows it touched, and only the rows that changed leave the server.
-- **Large results on demand.** A [live feed](../kybersql/README.md#live-feeds) loads a statement's rows a page at a time, in its `ORDER BY`, and keeps each loaded row live. The worker holds none of the rows.
 - **Postgres's own access rules.** Each live query runs as its subscriber's role and settings, so row-level security applies per subscriber.
 - **Self-hosted and server-side.** It is a C extension in your Postgres and a Node driver in your server. Your app serves the results to its own clients.
 - **A preview**, for Postgres 14 to 19.
@@ -22,7 +21,7 @@ Kyber makes a Postgres `SELECT` live on a server you run. It has a few defining 
 | You want data synced into the browser, with offline reads or optimistic writes | A sync engine, such as Zero or Electric |
 | You want a backend where reactivity is built in, and you are not tied to Postgres | Convex |
 | You need a large aggregate over a join kept up to date, with many writes to the rows under it | An incremental view engine, such as [Materialize](https://materialize.com/docs/sql/subscribe/) or [pg_ivm](https://github.com/sraoss/pg_ivm). Kyber keeps the aggregates of one table by group ([the design](design.md#the-delta-path)). Over a join it reads again each group a commit reaches, so a commit costs what those groups hold. It also reruns a sum of floats, `string_agg`, and `array_agg`, whose values follow the order of their rows |
-| You want every row appended to a log, as a stream with no end | Logical decoding, or LISTEN/NOTIFY. A [live feed](../kybersql/README.md#live-feeds) shows a log newest first and loads older rows as they are asked for, but its client keeps every row it has loaded |
+| You want every row appended to a log, as a stream with no end | Logical decoding, or LISTEN/NOTIFY. A live query holds its whole result, 10,000 rows at most by default ([the settings](production.md#the-settings-to-know)), so it follows a window of a log: `where id > (select max(id) - 100 from events) order by id` |
 | Nothing new may run inside your primary | Kyber can run on a physical standby instead, from Postgres 16 ([Production](production.md#on-a-standby)); otherwise, a tool that runs as its own service |
 
 ## The options side by side
@@ -55,7 +54,7 @@ On Supabase, [Postgres Changes](https://supabase.com/docs/guides/realtime/postgr
 
 ### Neon Realtime
 
-On Neon, in public beta since October 2026, [Neon Realtime](https://neon.com/docs/realtime/overview) makes read-only, deterministic SQL live, with a browser client. Your backend seals each query, with its parameters, into a short-lived capability that a browser subscribes with. Row-level security is not supported yet. It runs only on Neon. An on-demand mode, which loads a result's rows in pages and sends every change to the query's rows, loaded or not, is [in review](https://github.com/neondatabase/neon-pkgs/pull/1363).
+On Neon, in public beta since October 2026, [Neon Realtime](https://neon.com/docs/realtime/overview) makes read-only, deterministic SQL live, with a browser client. Your backend seals each query, with its parameters, into a short-lived capability that a browser subscribes with. Row-level security is not supported yet. It runs only on Neon.
 
 ### Electric
 

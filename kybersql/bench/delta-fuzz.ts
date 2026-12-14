@@ -2,11 +2,10 @@
 //
 //   FUZZ_PG=postgres://… [FUZZ_SHAPE=table|partitioned|view|function|call|own|window] [FUZZ_FANOUT=<k>] env -u NODE_COMPAT nub bench/delta-fuzz.ts <seed> <rounds>
 //
-// Up to twelve of the statements are live feeds too, on the primary: one with an ORDER BY, which ends with the key, loads a few pages and holds a prefix of a fresh run; one with none loads every row and holds them as a multiset.
 // FUZZ_PG names a server with kyber preloaded; it makes and drops a database of its own. A seed picks one layout. FUZZ_SHAPE makes the table one partitioned by hash of its key's first column, or has the statements read it through a view, or through a SQL function Postgres inlines, or makes each statement a SQL function whose body it is, watched as a call alone (`select * from c1()`), as a function server sends one, or has each statement call PL/pgSQL functions of the database's own, one reading another table and one that runs SET and says whether it found another identity's, each statement watched under two identities that share its plan. It exits nonzero on a difference.
 // FUZZ_FANOUT=k (not with call) gives each statement a parameter in its WHERE, and now and then one in a column, and watches it under k sets of them: queries of one statement apart only in their parameters, which a commit reaches together and the worker probes as a family.
 // KYBER_TEST_LIVE names a physical standby for the subscriptions and worker counts.
-import postgres, { type LiveFeed, Postgres, watchPages } from "../src/index.ts";
+import { Postgres } from "../src/index.ts";
 import { standbyFor } from "../test/standby.ts";
 
 const base = process.env.FUZZ_PG;
@@ -190,23 +189,6 @@ for (let i = 0; i < 40; i++) {
       try { lives.push({ text, params, live: await as.watch(text, params), as, bag: unordered(body) }); } catch (e) { console.log("refused", (e as Error).message.slice(0,100), text); }
     }
 }
-const sql = postgres(dbUrl(`kyber_fuzz_${seed}`), replica ? { watchUrl: replica.url } : {});
-// Traverse the generated layout under the same writes. Use the database's order for
-// the compound key, not a JS comparison of arbitrary Postgres values.
-const pageText = `select owner, i from t order by ${kk.keys.join(", ")} limit $1`;
-const window = await watchPages<{owner:number; i:number|null}>(3, ({limit,watch}) =>
-  db.watch(pageText, [limit], watch));
-// Live feeds of the statements with no LIMIT, through the compatible sql, on the primary alone.
-const feeds: { text: string; feed: LiveFeed<Record<string, unknown>>; bag: boolean }[] = [];
-if (!replica && !fanout)
-  for (const text of [...texts].filter((t) => !/ limit /.test(t)).slice(0, 12)) {
-    const bag = unordered(text);
-    try {
-      const feed = await sql.feed<Record<string, unknown>>(text, { pageSize: 2 + rnd(9) });
-      if (bag) await feed.loadAll();
-      feeds.push({ text, feed, bag });
-    } catch (e) { console.log("feed refused", (e as Error).message.slice(0, 100), text); }
-  }
 const hist: string[] = [];
 const write = () => {
   const i = 1 + rnd(nextId > 1000 ? nextId - 1 : 300);
@@ -226,12 +208,6 @@ let bad = 0;
 const before = await server(replica?.worker ?? db);
 for (let r = 0; r < rounds; r++) {
   let last: string | undefined;
-  // Now and then one transaction changes most rows several times over: more changes than a feed loaded, which it reads whole again.
-  if (maybe(0.1)) {
-    const list = [`update t set i = coalesce(i, 0) + 1 where owner >= ${rnd(3)}`, `update t set tx = 't${rnd(5)}', i = i - 1`, `update t set f = ${vals.f!()}, owner = (owner + 1) % 6`];
-    hist.push("BULK " + list.join(" ;; "));
-    await db.transaction(async (tx: any) => { for (const q of list) await tx.query(q); }).catch(() => {});
-  }
   const n = 1 + rnd(4);
   for (let t = 0; t < n; t++) {
     const m = 1 + rnd(5);
@@ -250,22 +226,7 @@ for (let r = 0; r < rounds; r++) {
       });
     } catch (e) { /* a unique violation or domain's refusal rolls it back */ }
   }
-  if (r % 5 === 0 && window.limit < 90) await window.loadMore();
-  await window.sync({timeout:30000});
-  if (J(window.data) !== J(await db.query(pageText, [window.limit]))) throw Error(`window mismatch at round ${r}, seed ${seed}`);
   await Promise.all(lives.map((l, i) => (last && (i + r) % 2 ? l.live.awaitTxId(last, { timeout: 30000 }) : l.live.sync({ timeout: 30000 })).catch((e: Error) => { if (l.live.status !== "error") console.log("sync:", e.message, l.text); })));
-  for (const f of feeds) {
-    const fresh = await f.feed.sync({ timeout: 30000 }).then(() => sql.unsafe(f.text), (e: Error) => e);
-    const rows = (x: readonly unknown[]) => (f.bag ? J(x.map((r) => J(r)).sort()) : J(x));
-    if (fresh instanceof Error || rows(f.feed.data) !== rows(f.bag ? [...fresh] : [...fresh].slice(0, f.feed.data.length))) {
-      bad++;
-      console.log(`BAD feed round ${r}: ${f.text}\n  ${fresh instanceof Error ? fresh.message : `feed : ${J(f.feed.data).slice(0, 500)}\n  fresh: ${J([...fresh].slice(0, f.feed.data.length)).slice(0, 500)}`}\n  last writes: ${hist.slice(-n).join(" | ").slice(0, 600)}`);
-      feeds.splice(feeds.indexOf(f), 1);
-      await f.feed.close();
-      break;
-    }
-    if (!f.bag && maybe(0.25)) await f.feed.loadMore();
-  }
   for (const l of lives) {
     if (l.live.status === "error") continue;
     const fresh = await l.as.query(l.text, l.params);
@@ -280,11 +241,8 @@ for (let r = 0; r < rounds; r++) {
   }
 }
 const after = await server(replica?.worker ?? db);
-await window.close();
-console.log(`seed ${seed} shape ${shape} key "${kk.def}" ident "${ident}" queries ${lives.length} failed ${lives.filter((l) => l.live.status === "error").length} bad ${bad}; deltas ${after.deltas - before.deltas} reruns ${after.reruns - before.reruns} mismatches ${after.delta_mismatches} on path ${after.delta_queries}; family probes ${after.family_probes - before.family_probes} answering ${after.family_probe_queries - before.family_probe_queries}; feeds ${feeds.length} loaded ${feeds.reduce((n, f) => n + f.feed.data.length, 0)} refills ${after.feed_refills - before.feed_refills} resets ${after.feed_resets - before.feed_resets} feed mismatches ${after.feed_mismatches - before.feed_mismatches}`);
-for (const f of feeds) await f.feed.close().catch(() => {});
+console.log(`seed ${seed} shape ${shape} key "${kk.def}" ident "${ident}" queries ${lives.length} failed ${lives.filter((l) => l.live.status === "error").length} bad ${bad}; deltas ${after.deltas - before.deltas} reruns ${after.reruns - before.reruns} mismatches ${after.delta_mismatches} on path ${after.delta_queries}; family probes ${after.family_probes - before.family_probes} answering ${after.family_probe_queries - before.family_probe_queries}`);
 for (const l of lives) await l.live.close().catch(() => {});
-await sql.end();
 await replica?.worker.end();
 await db.end().catch(() => {});
 {

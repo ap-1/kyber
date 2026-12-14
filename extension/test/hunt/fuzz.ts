@@ -15,13 +15,11 @@
 // --expiry makes the rows of the main table expire by its ts, which it then writes from 20 hours ago to a day ahead: the sweeper deletes the
 // rows written in the past as they are written, and none other during the run, so that once those are gone nothing writes while results are compared.
 //
-// Each seed also opens up to eight of its statements as live feeds, on a primary: half load every row and must hold a fresh run's rows, the others load a few pages and must hold only rows a fresh run returns.
-//
 // Each seed also holds families: one statement live many times with other parameters and identities, under row-level security, so that the worker runs them as one execution and takes changes on the delta path. --chaos terminates and cancels the worker at random moments. --crash kills it with SIGKILL, which restarts the server, so the persistent slot and every client go through a crash; run it on a server of its own, on this machine. A run ends by checking nothing is left behind: no subscription, no query, no undelivered byte.
 import { mkdirSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
-import postgres, { LiveError, Postgres, type LiveFeed, type LiveQuery } from "../../../kybersql/src/index.ts";
+import { LiveError, Postgres, type LiveQuery } from "../../../kybersql/src/index.ts";
 import { apply, Reader, replacer, sleep } from "../../../kybersql/test/helpers.ts";
 import { scanServer } from "./report.ts";
 
@@ -408,7 +406,7 @@ const runSeed = async (seed: number): Promise<number> => {
   };
   const writes: string[] = [];
   const failures: unknown[] = [];
-  const stats = { feeds: 0, feedsRefused: 0, watched: 0, refused: 0, errored: 0, batches: 0, compared: 0, lateSync: 0, closed: 0, ddl: 0, writes: 0, kills: 0, cancels: 0, crashes: 0, spurious: 0, promotions: 0 };
+  const stats = { watched: 0, refused: 0, errored: 0, batches: 0, compared: 0, lateSync: 0, closed: 0, ddl: 0, writes: 0, kills: 0, cancels: 0, crashes: 0, spurious: 0, promotions: 0 };
   const logStart = args.log ? statSync(args.log).size : 0;
   const startedAt = Date.now();
 
@@ -475,55 +473,6 @@ const runSeed = async (seed: number): Promise<number> => {
   await Promise.all(texts.map(watch));
   console.log(`seed ${seed}: ${lives.length} live of ${texts.length}`);
 
-  // Live feeds, through the compatible sql, which runs their fresh runs too, so that both read values alike.
-  const feedSql = postgres(liveUrl, { max: 4 });
-  type Fed = { text: string; feed: LiveFeed<Record<string, unknown>>; all: boolean };
-  const feeds: Fed[] = [];
-  if (!args.standby)
-    for (const t of texts.filter((t): t is string => typeof t === "string" && !/ limit /i.test(t)).slice(0, 8)) {
-      try {
-        const feed = await feedSql.feed<Record<string, unknown>>(t, { pageSize: 1 + r.int(20) });
-        const all = r.chance(0.5);
-        if (all) await feed.loadAll();
-        else for (let i = r.int(3); i > 0; i--) await feed.loadMore();
-        feeds.push({ text: t, feed, all });
-        stats.feeds++;
-      } catch (e) {
-        if (e instanceof LiveError) stats.feedsRefused++;
-        else if (!transient(e as Error) && !/does not exist|syntax|cannot|must|violates|out of range|invalid/.test((e as Error).message)) fail("a feed threw", { text: t, settings: "{}" } as Tracked, (e as Error).message);
-      }
-    }
-  // Once synced, a feed that loaded every row holds a fresh run's rows, and one that loaded some holds only rows a fresh run returns.
-  const settleFeeds = async (when: string) => {
-    for (const f of [...feeds]) {
-      const t = { text: f.text, settings: "{} (a live feed)" } as Tracked;
-      const drop = async () => {
-        feeds.splice(feeds.indexOf(f), 1);
-        await f.feed.close().catch(() => {});
-      };
-      let fresh: Record<string, unknown>[];
-      try {
-        await f.feed.sync({ timeout: Number(args["sync-timeout"]) });
-        fresh = [...(await feedSql.unsafe(f.text))] as Record<string, unknown>[];
-      } catch (e) {
-        const message = (e as Error).message;
-        await drop();
-        if (/differed from a run/.test(message)) fail("a feed's client found a chunk differing from a run", t, `${when}: ${message}`);
-        else if (!transient(e as Error) && !/max_worker_memory|stays on runs/.test(message)) await spuriousError(t, message, () => feedSql.unsafe(f.text));
-        continue;
-      }
-      const shown = f.feed.data.map((x) => JSON.stringify(x, replacer));
-      const want = fresh.map((x) => JSON.stringify(x, replacer));
-      if (f.all ? canonBag(f.feed.data) !== canonBag(fresh) : !shown.every((x) => { const i = want.indexOf(x); if (i < 0) return false; want.splice(i, 1); return true; })) {
-        fail("the feed holds rows a fresh run does not", t, `${when}: feed ${canonBag(f.feed.data).slice(0, 600)} fresh ${canonBag(fresh).slice(0, 600)}`);
-        await drop();
-        continue;
-      }
-      stats.compared++;
-      if (!f.all && r.chance(0.3)) await f.feed.loadMore().catch(() => {});
-    }
-  };
-
   // Each batch rebuilds its value from the one before; once synced, the value is a fresh run's.
   const settle = async (when: string) => {
     // The sweeper's deletes are commits too: those of rows written in the past are in before a result is compared.
@@ -575,7 +524,6 @@ const runSeed = async (seed: number): Promise<number> => {
       } else fail("the result is not a fresh run's", t, `${when}: live ${t.look(t.live.data).slice(0, 600)} fresh ${fresh.slice(0, 600)}`);
     }
     for (const t of lives) if (t.live.repairCount > 0) fail("the stream needed a repair", t, `${when}: ${t.live.repairCount} repairs`);
-    await settleFeeds(when);
   };
 
   // A write the grammar made may fail as any write can. Only losing the server is news, and the server's log says why.
@@ -731,8 +679,6 @@ const runSeed = async (seed: number): Promise<number> => {
   await serverUp();
   clearInterval(nudging);
   await Promise.all(lives.map((t) => t.live.close().catch(() => {})));
-  await Promise.all(feeds.map((f) => f.feed.close().catch(() => {})));
-  await feedSql.end();
   await Promise.all(clients.map((c) => c.end()));
   await reader.end();
   for (const s of [`drop view if exists ${p}_v cascade`, `drop table if exists ${p}_a, ${p}_b, ${p}_c, ${p}_p, ${p}_dead, ${p}_n cascade`, `drop table if exists ${p}_p2`, `drop function if exists ${p}_leak(int)`, `drop function if exists ${p}_plpgsql(int)`, `drop type if exists ${p}_mood cascade`, `drop domain if exists ${p}_pos cascade`]) await admin.query(s).catch(() => {});

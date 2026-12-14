@@ -243,61 +243,6 @@ A replica that is not proven a standby of the primary is never read on, and a wa
 
 Each replica URL must reach one server for each connection. A transaction pooler in front of several standbys could run the check on one and the statement on another. Each replica has a pool of `max` connections. Live queries do not use `replicas`: they run where `watchUrl` says.
 
-## Live feeds
-
-Use `.feed()` to load a query's rows as you need them, each loaded row kept live, however large the table:
-
-```ts
-type Message = { id: number; body: string; sent_at: Date };
-await using messages = await sql<Message[]>`
-  select id, body, sent_at from messages
-  where room = ${room}
-  order by sent_at desc
-`.feed({ pageSize: 50 });
-
-messages.data;              // the newest 50, kept live
-await messages.loadMore();  // the next 50, kept live too
-await messages.loadAll();   // every row left
-```
-
-A feed is in the query's ORDER BY. Ties go to the table's key, in the direction of the last ORDER BY item, so an index on `(sent_at, id)` serves the feed above. With no ORDER BY, a feed is in its key's order.
-
-- **What is loaded** is always the first rows of that order. A commit that moves a row past the last one loaded takes it out of `data`, and one that moves a row in adds it where it goes.
-- **The worker** holds none of the rows: only where each read ended, and in a statement's own order a hash of each loaded key.
-- **`loadMore(rows)`** resolves `false` once nothing is left, and `complete` says the last row is loaded. From then on, a row added past it is loaded too.
-- **A feed reads one table**, each row a function of one of its rows, on the primary: no join, `UNION`, `LIMIT`, aggregate, `DISTINCT` or window function. Anything else is refused with the reason. To page through a join, use [`watchPages`](#paging-through-a-live-query).
-
-The options take `pageSize` (100 by default), `signal`, `onValue(rows)`, `onAdded`, `onChanged`, `onRemoved` and `onError`. The handle has `data`, `complete`, `status`, `sync()`, `awaitTxId()` and `close()`. `sql.feed` takes what `sql.watch` takes.
-
-## Paging through a live query
-
-Use `watchPages` to keep one window live, however large the table.
-
-```ts
-import { watchPages } from "kybersql";
-
-type Todo = { id: number; title: string };
-await using todos = await watchPages<Todo>(50, ({ after, limit, watch }) =>
-  sql<Todo[]>`
-    select id, title from todos
-    where owner = ${owner} and id > ${after?.id ?? 0}
-    order by id limit ${limit}
-  `.watch(watch),
-);
-
-todos.data;              // the first 50, kept live
-await todos.loadMore();  // the first 100, kept live
-await todos.nextPage();  // the next 50 instead
-```
-
-Pass `watch` to the query each time, or to `sql.watch(query, input, watch)` for a Standard Query. Use the same client and identity, a total order, and a strict cutoff in that order. Here the IDs are positive. For a tie on a date, order by the date and ID and compare both.
-
-`nextPage()` continues after the last row of the original full window, even if that row moves or disappears. A short window stays live and returns `false` until it fills. A deletion can pull a row from the next page into this one, so successive windows can overlap. This is a live view, not a scan of a fixed snapshot.
-
-`loadMore()` opens a wider watch from the same starting point. Each window must fit the server's row and byte limits. A failed load leaves the previous window live. During a switch `data` holds its last value, then changes once to the new result or the previous window's latest result. Concurrent calls to the same operation share a load.
-
-The third argument takes `signal`, `onValue(rows)` and `onError(error)`. The handle has `status`, `limit`, `sync()`, `awaitTxId()` and `close()`.
-
 ## Live queries
 
 `sql.watch` watches a tagged template, a plain SQL string, a `sql\`…\`` query, or a Standard Query, resolving once its first result is in with a handle to it. Every `sql\`…\`` query also carries `.watch(options)`.
@@ -384,6 +329,48 @@ await sql.watch(roomMessages, { room }, { share: false });   // a subscription o
 ```
 
 Each handle has its own `data`, events, readers, `runCount`, `repairCount` and `close()`, and its rows are objects of its own. A handle that joins a subscription already running starts from a result that reflects every commit before its `watch()`, as `sync()` would. A query is the same where its text, parameters, `sql.as()` identity and decoder are: a Standard Query shares with the same query object, and SQL written by hand with the same text and values. Handles with different `key` functions share the subscription and get the events of their own key, so a key must be a function of the row alone.
+
+### Paging
+
+To keep the newest rows of a large result live, end an ordered query with a `LIMIT`:
+
+```ts
+type Message = { id: number; body: string; sent_at: Date };
+const newest = (rows: number) => sql<Message[]>`
+  select id, body, sent_at from messages
+  where room = ${room}
+  order by sent_at desc, id desc
+  limit ${rows}
+`.watch();
+
+let page = await newest(50);
+```
+
+Each commit edits the page by the rows it changed ([the delta path](../docs/design.md#the-delta-path)), and runs the query only to refill a page a row left.
+
+To load more, watch a wider page and swap to it once its first result is in:
+
+```ts
+const wider = await newest(100);
+await page.close();
+page = wider;
+```
+
+A later page starts after the last row of the one before it, and stays incremental too:
+
+```ts
+const last = page.data.at(-1)!;
+const older = await sql<Message[]>`
+  select id, body, sent_at from messages
+  where room = ${room} and (sent_at, id) < (${last.sent_at}, ${last.id})
+  order by sent_at desc, id desc
+  limit 50
+`.watch();
+```
+
+A query with `OFFSET` works as well, but runs again on every commit that reaches it.
+
+A result holds 10,000 rows and 8 MB at most by default. A superuser can raise `kyber.max_result_rows` and `kyber.max_result_bytes`, for the server or a role ([the settings](../docs/production.md#the-settings-to-know)).
 
 ### On a standby
 
