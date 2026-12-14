@@ -253,7 +253,7 @@ A feed is in the query's ORDER BY. Ties go to the table's key, in the direction 
 - **What is loaded** is always the first rows of that order. A commit that moves a row past the last one loaded takes it out of `data`, and one that moves a row in adds it where it goes.
 - **The worker** holds none of the rows: only where each read ended, and in a statement's own order a hash of each loaded key.
 - **`loadMore(rows)`** resolves `false` once nothing is left, and `complete` says the last row is loaded. From then on, a row added past it is loaded too.
-- **A feed reads one table**, each row a function of one of its rows, on the primary: no join, `LIMIT`, aggregate or window function. Anything else is refused with the reason. To page through a join, use [`watchPages`](#paging-through-a-live-query).
+- **A feed reads one table**, each row a function of one of its rows, on the primary: no join, `UNION`, `LIMIT`, aggregate, `DISTINCT` or window function. Anything else is refused with the reason. To page through a join, use [`watchPages`](#paging-through-a-live-query).
 
 The options take `pageSize` (100 by default), `signal`, `onValue(rows)`, `onAdded`, `onChanged`, `onRemoved` and `onError`. The handle has `data`, `complete`, `status`, `sync()`, `awaitTxId()` and `close()`. `sql.feed` takes what `sql.watch` takes, a Drizzle or Kysely list included.
 

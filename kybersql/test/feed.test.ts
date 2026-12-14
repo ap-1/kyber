@@ -304,10 +304,12 @@ describe("live feeds", { skip: await liveSkip(url) }, () => {
     await assert.rejects(sql`select i.id from feed_items i join feed_joined j on j.item = i.id`.feed(), /reads one table/);
     await assert.rejects(sql`select id from feed_items order by id limit 5`.feed(), /no LIMIT/);
     // The delta path keeps aggregates and windows by group, and a feed's rows are each one row of its table.
-    await assert.rejects(sql`select count(*) from feed_items`.feed(), /no aggregate, GROUP BY or window function/);
-    await assert.rejects(sql`select v, count(*) from feed_items group by v`.feed(), /no aggregate, GROUP BY or window function/);
-    await assert.rejects(sql`select id, v, row_number() over (partition by v order by id) from feed_items`.feed(), /no aggregate, GROUP BY or window function/);
-    await assert.rejects(sql`select distinct v from feed_items`.feed(), /one SELECT whose rows/);
+    await assert.rejects(sql`select count(*) from feed_items`.feed(), /no aggregate, GROUP BY, DISTINCT or window function/);
+    await assert.rejects(sql`select v, count(*) from feed_items group by v`.feed(), /no aggregate, GROUP BY, DISTINCT or window function/);
+    await assert.rejects(sql`select id, v, row_number() over (partition by v order by id) from feed_items`.feed(), /no aggregate, GROUP BY, DISTINCT or window function/);
+    await assert.rejects(sql`select distinct on (v) id, v from feed_items order by v, id`.feed(), /no aggregate, GROUP BY, DISTINCT or window function/);
+    await assert.rejects(sql`select distinct v from feed_items`.feed(), /no aggregate, GROUP BY, DISTINCT or window function/);
+    await assert.rejects(sql`select id, v from feed_items where id < 10 union all select id, v from feed_items where id > 2490`.feed(), /no UNION|set operation/);
   });
 
   test("what this client holds differing from a check ends the feed and takes the statement off the path", async () => {

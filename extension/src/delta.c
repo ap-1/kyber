@@ -6448,8 +6448,10 @@ kyber_delta_key_cols(DeltaPlan *p, const int **cols)
 const char *
 kyber_delta_feed_refusal(DeltaPlan *p)
 {
+	if (p->query->setOperations != NULL)
+		return "a live feed's statement has no UNION: each row it loads is one row of its table, under that row's key";
 	if (p->grouped || p->windowed)
-		return "a live feed's statement has no aggregate, GROUP BY or window function: each row it loads is one row of its table, and a change to one row of a group changes the group's";
+		return "a live feed's statement has no aggregate, GROUP BY, DISTINCT or window function: each row it loads is one row of its table, and a change to one row of a group changes the group's";
 	if (p->limit != NULL)
 		return "a live feed's statement has no LIMIT: a feed is every row of its statement, loaded as needed";
 	if (p->nsec > 0)

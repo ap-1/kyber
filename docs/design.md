@@ -865,7 +865,7 @@ A feed starts over when its classification goes stale, after DDL or an invalidat
 
 ### Refused, with the reason
 
-A feed takes what the delta path takes, on one table, with no `LIMIT`, aggregate, `GROUP BY` or window function. Each `ORDER BY` value needs a binary form and a btree operator. Anything else is refused with the reason, as is a feed on a standby, whose worker does not decode the WAL itself. To page through a join, use [`watchPages`](#live-windows).
+A feed takes what the delta path takes, on one table, with no `UNION`, `LIMIT`, aggregate, `GROUP BY`, `DISTINCT` or window function. Each `ORDER BY` value needs a binary form and a btree operator. Anything else is refused with the reason, as is a feed on a standby, whose worker does not decode the WAL itself. To page through a join, use [`watchPages`](#live-windows).
 
 ### Beside Neon's on-demand subscriptions
 
