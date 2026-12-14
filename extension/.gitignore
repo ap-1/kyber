@@ -1,4 +1,6 @@
 *.o
+# Apple clang writes each object to a temporary file beside it first
+*.o.tmp
 *.dylib
 *.so
 *.bc
