@@ -361,6 +361,7 @@ typedef struct KyberDb
 	double		run_ms;			/* what the runs counted in `reruns` took, in milliseconds */
 	double		run_wait_ms;	/* and how long their charges put their queries off for */
 	pg_atomic_uint64 async_started;	/* transactions about to commit with synchronous_commit off, whose record can be visible before it is flushed */
+	pg_atomic_uint64 commits;	/* transactions that wrote and committed here: a check gives way to one counted after its pass began decoding (check_should_yield) */
 	pg_atomic_uint64 async_done;	/* those that have committed, or failed after their pre-commit */
 	pg_atomic_uint64 unbounded_started;	/* of those, the ones that wrote no table with a loss window, whose flush only the WAL writer would bring */
 	pg_atomic_uint64 unbounded_done;	/* and those of them that have ended */
@@ -452,6 +453,7 @@ init_shared(KyberShared *s)
 		pg_atomic_init_u64(&s->dbs[i].client_seen, 0);
 		/* Counted for the server's life, whichever database holds the slot: a probe compares them, never reads them alone. */
 		pg_atomic_init_u64(&s->dbs[i].async_started, 0);
+		pg_atomic_init_u64(&s->dbs[i].commits, 0);
 		pg_atomic_init_u64(&s->dbs[i].async_done, 0);
 		pg_atomic_init_u64(&s->dbs[i].unbounded_started, 0);
 		pg_atomic_init_u64(&s->dbs[i].unbounded_done, 0);
@@ -2357,6 +2359,10 @@ typedef struct DeltaQuery
 	bool		suspect_hit;	/* a commit reached it since, from before the check's position */
 	XLogRecPtr	suspect_lsn;	/* the check's position, past every commit its snapshot showed */
 	int			check_retries;	/* checks in a row that a commit could explain */
+	bool		owed;			/* on the list of checks owed (owed_checks): due, waiting for a pass with nothing else to do */
+	dlist_node	owed_node;
+	TimestampTz check_since;	/* when the check owed, or under way, came due: what it may still give way to commits for is measured from here */
+	bool		scrub_had_check;	/* the scrub took it off the queue of checks to come, to which a scrub that gives way returns it */
 	RowHash    *others;			/* what its read set holds beside its driving table, as read at once by a run or a probe */
 	int			nothers;
 	int			maxothers;
@@ -2717,6 +2723,20 @@ core_ring_hit_matches(int64 qid, const KyberRingTxnHeader *hdr, const char *chan
 #endif
 static MemoryContext delta_cxt = NULL;
 static bool in_delta_check = false;
+
+/*
+ * A check gives way to a commit that arrives while it runs (check_should_yield). Every CHECK_LOOK_ROWS rows its receiver looks, and stops if one has; preloaded, on a primary from Postgres 15, a timeout looks every CHECK_LOOK_MS besides and cancels the check, which a plan that reads much before its first row (a bitmap, a sort, a hash) needs. A check changes nothing and sends nothing, so stopping costs what it read, and it comes again (check_gave_way): owed, as when it came due, until a pass has nothing else to do or it has waited its time (check_wait_ms), when it runs whole.
+ */
+#define CHECK_LOOK_ROWS 256
+#define CHECK_LOOK_MS 1
+#define CHECK_YIELD_MIN_MS 1000
+static volatile bool check_may_yield = false;
+static bool check_stopped = false;	/* its receiver stopped the run */
+static volatile bool check_cancelled = false;	/* the timeout cancelled it */
+static TimeoutId check_look_timeout = MAX_TIMEOUTS;
+static uint32 check_rows = 0;
+static uint64 commits_before_decoding = 0;	/* my_db->commits as the pass began to decode */
+static dlist_head owed_checks = DLIST_STATIC_INIT(owed_checks);
 #if HAVE_KYBER_CORE
 static MemoryContext ring_dispatch_cxt = NULL;
 
@@ -3606,8 +3626,12 @@ wake_callback(XactEvent event, void *arg)
 			if (counted_unbounded)
 				pg_atomic_fetch_add_u64(&commit_db->unbounded_started, 1);
 		}
-		if (event == XACT_EVENT_COMMIT && latch)
-			SetLatch(latch);
+		if (event == XACT_EVENT_COMMIT)
+		{
+			pg_atomic_fetch_add_u64(&commit_db->commits, 1);
+			if (latch)
+				SetLatch(latch);
+		}
 	}
 }
 
@@ -3999,6 +4023,8 @@ delta_leave(LiveQuery *q)
 	delta_forget(q);
 	if (d->check_queued)
 		dlist_delete(&d->check_node);
+	if (d->owed)
+		dlist_delete(&d->owed_node);
 	if (d->in_rounds)
 		dlist_delete(&d->rounds_node);
 	if (d->suspect)
@@ -5862,6 +5888,64 @@ typedef struct RowsDest
 	Oid		   *coltypes;
 } RowsDest;
 
+/*
+ * Whether work came while a check runs. Preloaded, on a primary, every transaction that writes here counts itself as it commits, so a count past the one read before the pass decoded is a commit decoding has not reached. Otherwise WAL past what was decoded is the sign, though it can be another table's or database's: a check that gives way to it too often runs whole.
+ */
+static bool
+check_should_yield(void)
+{
+	if (kyber_preloaded && !in_recovery)
+		return pg_atomic_read_u64(&my_db->commits) != commits_before_decoding;
+	return flush_ptr() > decoded_lsn();
+}
+
+/*
+ * The timeout's look, in its signal handler: an atomic read, and a cancel as a client's would raise it, with the latch set. The run is cancelled at the next place it looks for interrupts, which a scan does page by page, and its subtransaction ends as a canceled run's does. Only while a check may give way: a cancel held off outside a run is dropped (hold_cancel).
+ */
+static void
+check_look(void)
+{
+	if (check_may_yield && pg_atomic_read_u64(&my_db->commits) != commits_before_decoding)
+	{
+		check_cancelled = true;
+		InterruptPending = true;
+		QueryCancelPending = true;
+		/* A run waiting on a lock wakes for it, as for a client's cancel. */
+		SetLatch(MyLatch);
+	}
+}
+
+/* Whether a check that runs alone gives way to a commit within CHECK_LOOK_MS, whatever its plan reads before its first row. */
+static bool
+check_can_cancel(void)
+{
+#if PG_VERSION_NUM >= 150000
+	return kyber_preloaded && !in_recovery && check_look_timeout != MAX_TIMEOUTS;
+#else
+	return false;
+#endif
+}
+
+static void
+check_look_arm(void)
+{
+	if (check_can_cancel())
+	{
+#if PG_VERSION_NUM >= 150000
+		enable_timeout_every(check_look_timeout, TimestampTzPlusMilliseconds(GetCurrentTimestamp(), CHECK_LOOK_MS), CHECK_LOOK_MS);
+#endif
+	}
+}
+
+static void
+check_look_disarm(void)
+{
+	if (check_can_cancel())
+		disable_timeout(check_look_timeout, false);
+	/* A look after the run held cancels off again (disarm_rerun_limits) leaves one pending, which, like any outside a run, is dropped. */
+	QueryCancelPending = false;
+}
+
 static void
 rows_startup(DestReceiver *self, int operation, TupleDesc desc)
 {
@@ -5953,6 +6037,12 @@ rows_receive(TupleTableSlot *slot, DestReceiver *self)
 	bool		faulted = false;
 #endif
 
+	if (check_may_yield && ++check_rows % CHECK_LOOK_ROWS == 0 && check_should_yield())
+	{
+		check_stopped = true;
+		MemoryContextSwitchTo(old);
+		return false;
+	}
 	MemoryContextReset(d->row);
 	slot_getallattrs(slot);
 	initStringInfo(&row);
@@ -10331,6 +10421,9 @@ delta_finish(LiveQuery *q, Snapshot snap)
 }
 
 static void delta_check_judge(LiveQuery *q, LiveResult *result, uint64 before);
+static bool check_can_yield(LiveQuery *q);
+static void check_gave_way(LiveQuery *q);
+static void check_owe(DeltaQuery *d, TimestampTz since);
 
 /* A row as a check compares it: its keyed hash, and on probation its digest too. */
 typedef struct CheckedRow
@@ -10400,6 +10493,7 @@ delta_check(LiveQuery *q, MemoryContext batch)
 	ErrorData  *error = NULL;
 	LiveResult *result;
 	uint64		before;
+	bool		may_yield = check_can_yield(q);	/* as it starts: the pause below stands for the time it reads */
 
 	AcceptInvalidationMessages();
 	before = invalidations;
@@ -10409,9 +10503,162 @@ delta_check(LiveQuery *q, MemoryContext batch)
 #endif
 	initStringInfo(&readset);
 	in_delta_check = true;
+	check_stopped = false;
+	check_cancelled = false;
+	check_rows = 0;
+	check_may_yield = may_yield;
+	if (check_may_yield)
+		check_look_arm();
 	result = run_one(q, batch, &readset, &error);
+	if (check_may_yield)
+		check_look_disarm();
+	check_may_yield = false;
 	in_delta_check = false;
+	/* A run the timeout cancelled after it ended is a check like any other. */
+	if (check_stopped || (result == NULL && check_cancelled))
+	{
+		check_gave_way(q);
+		return;
+	}
 	delta_check_judge(q, result, before);
+}
+
+/*
+ * How long a check may wait for a pass with nothing else to do, and give way to commits, before it runs whole: what a run of its query may wait under kyber.rerun_max_share, and CHECK_YIELD_MIN_MS at least. Commits that come faster than it can read the query's rows put it off no longer than that, and it then takes no more of the worker than the query's share.
+ */
+static double
+check_wait_ms(LiveQuery *q)
+{
+	int			share = query_share(q);
+	double		wait_ms = share >= 100 ? 0 : q->last_ms * (100 - share) / share;
+
+	return Max(wait_ms, CHECK_YIELD_MIN_MS);
+}
+
+/* Whether a check of q may give way to a commit now: a scrub's always, since it comes early; any other until it has waited its time. */
+static bool
+check_can_yield(LiveQuery *q)
+{
+	DeltaQuery *d = q->delta;
+
+	return d->scrub_turn || !TimestampDifferenceExceeds(d->check_since, GetCurrentTimestamp(), (int) check_wait_ms(q));
+}
+
+/* A check is owed, due since `since`: it waits for a pass with nothing else to do, or for its time (owed_checks_take). The list is in the order of the times they came due, most often a new one's last. */
+static void
+check_owe(DeltaQuery *d, TimestampTz since)
+{
+	dlist_iter	iter;
+
+	if (d->owed)
+		return;
+	d->owed = true;
+	d->check_since = since;
+	dlist_reverse_foreach(iter, &owed_checks)
+	{
+		DeltaQuery *o = dlist_container(DeltaQuery, owed_node, iter.cur);
+
+		if (o->check_since <= since)
+		{
+			dlist_insert_after(iter.cur, &d->owed_node);
+			return;
+		}
+	}
+	dlist_push_head(&owed_checks, &d->owed_node);
+}
+
+/*
+ * The checks owed whose time has come, or every one when the worker is idle: each check runs in its query's next turn, and its query is dirty for it. Only one that has waited its time cannot give way to a commit (check_can_yield).
+ */
+static bool
+owed_checks_take(bool idle)
+{
+	dlist_mutable_iter iter;
+	TimestampTz now;
+	bool		took = false;
+
+	if (dlist_is_empty(&owed_checks))
+		return false;
+	now = GetCurrentTimestamp();
+	dlist_foreach_modify(iter, &owed_checks)
+	{
+		DeltaQuery *d = dlist_container(DeltaQuery, owed_node, iter.cur);
+		LiveQuery  *q = d->query;
+
+		/* None owed for less than the least any waits is due, nor any after it. */
+		if (!idle && !TimestampDifferenceExceeds(d->check_since, now, CHECK_YIELD_MIN_MS))
+			break;
+		if (!idle && !TimestampDifferenceExceeds(d->check_since, now, (int) check_wait_ms(q)))
+			continue;
+		dlist_delete(&d->owed_node);
+		d->owed = false;
+		if (q->dead)
+			continue;
+		d->check = true;
+		d->scrub_turn = false;
+		mark_dirty(q);
+		if (XLogRecPtrIsInvalid(q->pending))
+			q->pending = decoded_lsn();
+		took = true;
+	}
+	return took;
+}
+
+/* A check due in its time goes back on the queue in that place: the queue is in the order of the checks' times. */
+static void
+check_queue_insert(DeltaQuery *d)
+{
+	dlist_iter	iter;
+
+	d->check_queued = true;
+	dlist_foreach(iter, &check_queue)
+	{
+		DeltaQuery *o = dlist_container(DeltaQuery, check_node, iter.cur);
+
+		if (o->check_due > d->check_due)
+		{
+			dlist_insert_before(iter.cur, &d->check_node);
+			return;
+		}
+	}
+	dlist_push_tail(&check_queue, &d->check_node);
+}
+
+/*
+ * A check that gave way to a commit. A scrub's waits for the next free time, still first on the rounds, and a check in its time that it stood in for goes back on the queue. Any other is owed again, from when it first came due: if the commit reached its query, the change is applied first, and the check that follows reads the state after it.
+ */
+static void
+check_gave_way(LiveQuery *q)
+{
+	DeltaQuery *d = q->delta;
+
+	if (d->scrub_turn)
+	{
+		d->check = false;
+		d->scrub_turn = false;
+		if (d->scrub_had_check && !d->check_queued)
+			check_queue_insert(d);
+		d->scrub_had_check = false;
+		return;
+	}
+	d->check = false;
+	check_owe(d, d->check_since);
+}
+
+/*
+ * A check due when its query took a change in this batch does not run after it: what the batch delivered would wait for it, and so would every position published after it. One that may still give way does, as to a commit; one that has waited its time is the query's next turn, a check's alone.
+ */
+static void
+check_after_change(LiveQuery *q)
+{
+	if (check_can_yield(q))
+	{
+		check_gave_way(q);
+		return;
+	}
+	mark_dirty(q);
+	if (XLogRecPtrIsInvalid(q->pending))
+		q->pending = decoded_lsn();
 }
 
 /* What a check's run says of the result held: the same, or a difference that waits until decoding has passed where the check ran. */
@@ -10425,6 +10672,13 @@ delta_check_judge(LiveQuery *q, LiveResult *result, uint64 before)
 
 	d->check = false;
 	d->scrub_turn = false;
+	d->scrub_had_check = false;
+	/* A check that ran whole answers one owed: what it read is the state now. */
+	if (d->owed)
+	{
+		dlist_delete(&d->owed_node);
+		d->owed = false;
+	}
 	delta_checks++;
 	d->checked = GetCurrentTimestamp();
 	if (d->in_rounds)
@@ -10510,16 +10764,23 @@ delta_checks_due(void)
 		d->check_queued = false;
 		if (q->dead)
 			continue;
-		d->check = true;
-		d->scrub_turn = false;
-		mark_dirty(q);
-		if (XLogRecPtrIsInvalid(q->pending))
-			q->pending = decoded_lsn();
+		/* A live feed's checks keep their own turn (feed_turn). */
+		if (q->feed != NULL)
+		{
+			d->check = true;
+			d->scrub_turn = false;
+			d->check_since = now;
+			mark_dirty(q);
+			if (XLogRecPtrIsInvalid(q->pending))
+				q->pending = decoded_lsn();
+			continue;
+		}
+		check_owe(d, d->check_due);
 	}
 }
 
 /*
- * Scrubbing: while the worker has nothing else to do, queries on the path are checked before their time, within kyber.delta_scrub_share of the worker's time, so a wrong state lasts milliseconds on a quiet server rather than a check period. Those that took a change since their last check go first, oldest first. When none waits, the scrub goes on round every query that has ever taken a change, the one checked longest ago first, each at most once a check period: a change no commit reported (a miss of the path's or the decoder's) leaves no change to queue a check by, and a query found right once can go wrong later. Each turn takes queries of one statement, those of its kept plan the turn finds, which then run as one family (run_batch), until their last runs add up to KYBER_SCRUB_SLICE_MS: a commit that comes while they are checked waits for them, so a statement of many queries is checked over several turns. A query whose last run took a batch's time (KYBER_BATCH_MAX_MS) or more waits for its time.
+ * Scrubbing: while the worker has nothing else to do, queries on the path are checked before their time, within kyber.delta_scrub_share of the worker's time, so a wrong state lasts milliseconds on a quiet server rather than a check period. Those that took a change since their last check go first, oldest first. When none waits, the scrub goes on round every query that has ever taken a change, the one checked longest ago first, each at most once a check period: a change no commit reported (a miss of the path's or the decoder's) leaves no change to queue a check by, and a query found right once can go wrong later. Each turn takes queries of one statement, those of its kept plan the turn finds, which then run as one family (run_batch), until their last runs add up to KYBER_SCRUB_SLICE_MS: a family cannot give way to a commit as a check alone does (delta_check), so a statement of many queries is checked over several turns. A query whose last run took a batch's time (KYBER_BATCH_MAX_MS) or more waits for its time.
  */
 static double scrub_tokens_us = 0;
 static TimestampTz scrub_last = 0;
@@ -10538,6 +10799,7 @@ scrub_take(LiveQuery *q)
 {
 	DeltaQuery *d = q->delta;
 
+	d->scrub_had_check = d->check_queued;
 	if (d->check_queued)
 	{
 		dlist_delete(&d->check_node);
@@ -10545,6 +10807,7 @@ scrub_take(LiveQuery *q)
 	}
 	d->check = true;
 	d->scrub_turn = true;
+	d->check_since = GetCurrentTimestamp();
 	mark_dirty(q);
 	if (XLogRecPtrIsInvalid(q->pending))
 		q->pending = decoded_lsn();
@@ -10713,6 +10976,7 @@ delta_settle_suspects(XLogRecPtr decoded)
 			{
 				d->check = true;
 				d->scrub_turn = false;
+				d->check_since = GetCurrentTimestamp();
 				mark_dirty(q);
 				if (XLogRecPtrIsInvalid(q->pending))
 					q->pending = decoded;
@@ -14187,7 +14451,8 @@ check_family_of(LiveQuery *q, FamilyMember *members, int room, TimestampTz now)
 	int			n = 0;
 
 	room = Min(room, KYBER_FAMILY_MAX_QUERIES);
-	if (room < 2 || k == NULL || k->plan == NULL || k->family_batch != batch_number || list_length(k->family) < 2 || now < lock_wary_until ||
+	/* An expensive check runs alone, where it can give way to a commit (delta_check). */
+	if (room < 2 || k == NULL || k->plan == NULL || k->family_batch != batch_number || list_length(k->family) < 2 || now < lock_wary_until || q->last_ms >= EXPENSIVE_RERUN_MS ||
 		k->runs_alone == invalidations || !kept_verified(k) || !generic_plan_chosen(linitial(SPI_plan_get_plan_sources(k->plan)), k->plan_mode))
 		return 0;
 	memset(&members[n], 0, sizeof(FamilyMember));
@@ -16285,6 +16550,7 @@ run_batch(void)
 	List	   *waited = NIL;
 	List	   *unknown = NIL;
 	List	   *expensive = NIL;
+	List	   *checks = NIL;
 	static bool expensive_led = false;
 	bool		ran_cheap = false;
 	ListCell   *lc;
@@ -16323,6 +16589,12 @@ run_batch(void)
 			warn_if_delayed(q, now);
 			continue;
 		}
+		/* A check that may still give way comes after every turn that delivers: it gives way to a commit decoding has not reached, not to one this batch is to apply. A batch that has ended passes it by, joining only the queries that keep a commit's results together (joins_turn), so a check never stands between them. */
+		if (q->feed == NULL && check_turn(q) && check_can_yield(q))
+		{
+			checks = lappend(checks, q);
+			continue;
+		}
 		if (q->last_ms >= EXPENSIVE_RERUN_MS)
 			expensive = lappend(expensive, q);
 		else if (q->last_ms == 0 && TimestampDifferenceExceeds(q->dirty_since, now, KYBER_BATCH_MAX_MS))
@@ -16354,6 +16626,8 @@ run_batch(void)
 		dirty = list_concat(dirty, expensive);
 		list_free(expensive);
 	}
+	dirty = list_concat(dirty, checks);
+	list_free(checks);
 	if (dirty == NIL)
 		return false;
 
@@ -16762,7 +17036,7 @@ again:
 				wrote = true;
 				/* A query its seeds took past the budget left the path in delta_finish. */
 				if (!q->dead && q->delta && q->delta->check && !q->dirty)
-					delta_check(q, run);
+					check_after_change(q);
 				snap = batch_snapshot;
 				/*
 				 * On a standby the next turn that runs takes a snapshot of its own, so the outcomes q's probes worked out for the other queries of its plan are applied now, on theirs, each as that query's turn.
@@ -16781,7 +17055,7 @@ again:
 					delta_finish(m, snap);
 					MemoryContextSwitchTo(old);
 					if (!m->dead && m->delta && m->delta->check && !m->dirty)
-						delta_check(m, run);
+						check_after_change(m);
 					snap = batch_snapshot;
 				}
 				continue;
@@ -16792,6 +17066,8 @@ again:
 		{
 			int			done = 0;
 
+			/* What the batch delivered goes out first: a check sends nothing, and its clients need not wait for it. */
+			wake_clients();
 			n = using_core_ring ? 0 : check_family_of(q, members, KYBER_BATCH_MAX_QUERIES - runs + 1, now);
 			if (n >= 2)
 			{
@@ -17261,6 +17537,9 @@ owes_no_one(LiveQuery *q)
 {
 	ListCell   *lc;
 
+	/* A check changes nothing a client holds; one that finds a difference repairs by a run, which owes as any run does. */
+	if (q->feed == NULL && check_turn(q))
+		return true;
 	if (!q->held)
 		return false;
 	if (XLogRecPtrIsInvalid(q->pending))
@@ -18084,6 +18363,7 @@ kyber_worker_main(Datum arg)
 	before_shmem_exit(note_session_ended, (Datum) 0);
 	forget_login_settings();
 	RegisterTimeout(USER_TIMEOUT, rerun_overran);
+	check_look_timeout = RegisterTimeout(USER_TIMEOUT, check_look);
 	/* From the file or ALTER DATABASE too: a rerun's error is its query's, and a batch is no client's transaction. */
 	SetConfigOption("exit_on_error", "off", PGC_SUSET, PGC_S_OVERRIDE);
 #if PG_VERSION_NUM >= 170000
@@ -18263,6 +18543,9 @@ kyber_worker_main(Datum arg)
 			proc_exit(0);
 		}
 		delta_checks_due();
+		/* Before decoding reads where the WAL ends: a commit counted after this may not be decoded, and a check gives way to it. */
+		commits_before_decoding = pg_atomic_read_u64(&my_db->commits);
+		pg_memory_barrier();
 		decode_available();
 		leave_if_slot_wanted();
 		decoded = decoded_lsn();
@@ -18283,8 +18566,10 @@ kyber_worker_main(Datum arg)
 			}
 		}
 		name_late();
-		/* Nothing came, and the time is free. */
-		if (!busy && scrub_due())
+		/* Nothing came, and the time is free: the checks owed first, then the scrub's. Any owed long enough runs now regardless (check_wait_ms). */
+		if (owed_checks_take(!busy))
+			busy = true;
+		else if (!busy && scrub_due())
 			busy = true;
 		SpinLockAcquire(&shared->mutex);
 		sweep = my_db->sweep;

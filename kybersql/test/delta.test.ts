@@ -2545,6 +2545,61 @@ describe("the delta path", { skip }, () => {
     }
   });
 
+  // A check changes nothing and sends nothing, so a commit that lands while it reads a large result goes first: the check stops, and runs whole once the worker is free.
+  test("a check gives way to a commit that lands while it runs, and runs whole after it, the scrub's too (KYBER_FAULTS)", { timeout: 90_000 }, async (t) => {
+    const [{ pause }] = (await sql.query<{ pause: string | null }>("select current_setting('kyber.check_pause', true) as pause")) as [{ pause: string | null }];
+    if (pause === null) return t.skip("kyber was built without -DKYBER_FAULTS, whose kyber.check_pause lets a commit land before a check reads its rows");
+    const restart = async () => {
+      await admin.query("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_delta' and backend_type = 'kyber worker'");
+      for (let i = 0; i < 100 && (await admin.query("select 1 from pg_replication_slots where database = 'kyber_test_delta' and active")).length > 0; i++) await sleep(50);
+    };
+    const [{ preloaded, version }] = (await sql.query<{ preloaded: boolean; version: number }>(
+      "select (kyber.server()::json->>'preloaded')::boolean as preloaded, current_setting('server_version_num')::int as version",
+    )) as [{ preloaded: boolean; version: number }];
+    // A check in its time, a second after a change; then the scrub's, as soon as the worker is free, with the check in its time a minute off.
+    // Each reads every row, more than a check reads before it looks for a commit. The third returns 100 rows, fewer than that, each after
+    // a fifth of a millisecond of md5: only the timeout that looks every millisecond can stop it, preloaded on a primary from Postgres 15.
+    for (const { what, settings, before, rows } of [
+      { what: "a check in its time", settings: [], before: 1500, rows: "" },
+      { what: "the scrub's", settings: ["kyber.delta_check_seconds = 60", "kyber.delta_scrub_share = 50"], before: 500, rows: "" },
+      { what: "a check whose rows come slowly", settings: [], before: 1500, rows: "where owner in (19, 20) and length(md5(repeat(title, 20000))) > 0" },
+    ]) {
+      if (rows && (!preloaded || version < 150000)) {
+        t.diagnostic(`${what}: skipped, since only a preloaded primary from Postgres 15 looks for a commit every millisecond`);
+        continue;
+      }
+      const tab = await table();
+      const text = `select id, title from ${tab} ${rows} order by id`;
+      await admin.query("alter database kyber_test_delta set kyber.check_pause = 2000");
+      for (const each of settings) await admin.query(`alter database kyber_test_delta set ${each}`);
+      await restart();
+      try {
+        const live = await sql.watch(text, []);
+        await live.sync();
+        await same(live, text, [], () => sql.query(`update ${tab} set title = 'checked' where id = 19`), delta, `${what}: a change by the path, whose check comes after`);
+        const a = await server();
+        await sleep(before);
+        await sql.query(`update ${tab} set title = 'while it is checked' where id = 20`);
+        await live.sync({ timeout: 10_000 });
+        const b = await server();
+        assert.equal(b.delta_checks, a.delta_checks, `${what}: the commit was delivered before the check ended`);
+        assert.equal(b.deltas - a.deltas, 1, `${what}: by the path`);
+        let c = b;
+        for (const deadline = Date.now() + 15_000; c.delta_checks === a.delta_checks && Date.now() < deadline; await sleep(50)) c = await server();
+        assert.equal(c.delta_checks - a.delta_checks, 1, `${what}: the check ran whole once the worker was free`);
+        assert.equal(c.delta_mismatches, a.delta_mismatches);
+        assert.equal(c.reruns, a.reruns, `${what}: and sent nothing to a run`);
+        assert.deepEqual(live.data, await sql.query(text));
+        await live.close();
+      } finally {
+        await admin.query("alter database kyber_test_delta reset kyber.check_pause");
+        await admin.query("alter database kyber_test_delta set kyber.delta_check_seconds = 1");
+        await admin.query("alter database kyber_test_delta set kyber.delta_scrub_share = 0");
+        await restart();
+      }
+    }
+  });
+
   test("the scrub goes round again: a query checked once is checked again each period, with no change since", { timeout: 60_000 }, async () => {
     const restart = async () => {
       await admin.query("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_delta' and backend_type = 'kyber worker'");
