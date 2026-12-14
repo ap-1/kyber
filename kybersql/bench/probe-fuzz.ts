@@ -233,7 +233,7 @@ for (let r = 0; r < rounds; r++) {
 }
 const after = await server();
 const failed = lives.filter((l) => l.live.status === "error");
-console.log(`seed ${seed} queries ${lives.length} failed ${failed.length} bad ${bad}; deltas ${after.deltas - before.deltas} probes ${after.probes - before.probes} reruns ${after.reruns - before.reruns} mismatches ${after.delta_mismatches} on path ${after.delta_queries} family probes ${after.family_probes - before.family_probes} answering ${after.family_probe_queries - before.family_probe_queries} repairs ${lives.reduce((n, l) => n + l.live.repairCount, 0)}`);
+console.log(`seed ${seed} queries ${lives.length} failed ${failed.length} bad ${bad}; deltas ${after.deltas - before.deltas} probes ${after.probes - before.probes} reruns ${after.reruns - before.reruns} parallel ${after.parallel_runs - before.parallel_runs} mismatches ${after.delta_mismatches} on path ${after.delta_queries} family probes ${after.family_probes - before.family_probes} answering ${after.family_probe_queries - before.family_probe_queries} repairs ${lives.reduce((n, l) => n + l.live.repairCount, 0)}`);
 for (const f of failed.slice(0, 3)) console.log("failed:", f.text, f.live.error?.message);
 for (const l of lives) await l.live.close().catch(() => {});
 await replica?.worker.end();

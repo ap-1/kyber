@@ -241,7 +241,7 @@ for (let r = 0; r < rounds; r++) {
   }
 }
 const after = await server(replica?.worker ?? db);
-console.log(`seed ${seed} shape ${shape} key "${kk.def}" ident "${ident}" queries ${lives.length} failed ${lives.filter((l) => l.live.status === "error").length} bad ${bad}; deltas ${after.deltas - before.deltas} reruns ${after.reruns - before.reruns} mismatches ${after.delta_mismatches} on path ${after.delta_queries}; family probes ${after.family_probes - before.family_probes} answering ${after.family_probe_queries - before.family_probe_queries}`);
+console.log(`seed ${seed} shape ${shape} key "${kk.def}" ident "${ident}" queries ${lives.length} failed ${lives.filter((l) => l.live.status === "error").length} bad ${bad}; deltas ${after.deltas - before.deltas} reruns ${after.reruns - before.reruns} member_seeds ${after.member_seeds - before.member_seeds} parallel ${after.parallel_runs - before.parallel_runs} mismatches ${after.delta_mismatches} on path ${after.delta_queries}; family probes ${after.family_probes - before.family_probes} answering ${after.family_probe_queries - before.family_probe_queries}`);
 for (const l of lives) await l.live.close().catch(() => {});
 await replica?.worker.end();
 await db.end().catch(() => {});
