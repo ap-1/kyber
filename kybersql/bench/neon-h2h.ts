@@ -8,11 +8,15 @@ import postgres from "../src/index.ts";
 const url = process.env.KYBER_TEST_PG!;
 const sections = process.argv.slice(2);
 const admin = postgres(url, { max: 8, onnotice: () => {} });
+// H2H_WATCH_URL: the subscribers' live queries run on that standby, whose worker the counters and CPU are read from. Writes and checks stay on KYBER_TEST_PG.
+const watchUrl = process.env.H2H_WATCH_URL;
+const onStandby = watchUrl ? { watchUrl } : {};
+const workerDb = watchUrl ? postgres(watchUrl, { max: 2, onnotice: () => {} }) : admin;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const rand = (n: number) => Math.floor(Math.random() * n);
 const pct = (xs: number[], p: number) => { if (!xs.length) return null; const s = [...xs].sort((a, b) => a - b); return Math.round(s[Math.min(s.length - 1, Math.floor(s.length * p))]! * 100) / 100; };
 const stats = (xs: number[]) => ({ n: xs.length, p50: pct(xs, 0.5), p95: pct(xs, 0.95), p99: pct(xs, 0.99), max: pct(xs, 1) });
-const server = async () => JSON.parse((await admin.unsafe("select kyber.server() as s"))[0]!.s as string);
+const server = async () => JSON.parse((await workerDb.unsafe("select kyber.server() as s"))[0]!.s as string);
 const cpu = (pid: number) => { try { const f = readFileSync(`/proc/${pid}/stat`, "utf8").split(") ")[1]!.split(" "); return (Number(f[11]) + Number(f[12])) / 100; } catch { return NaN; } };
 const COUNTERS = ["reruns", "deltas", "probes", "checks", "folds", "maintained", "delta_breaks", "probation_passes", "off_path", "delta_mismatches", "scrubs", "family_probes", "family_probe_queries", "families", "family_queries", "run_ms", "probe_ms"];
 const diff = (a: any, b: any) => Object.fromEntries(COUNTERS.map((k) => [k, (b[k] ?? 0) - (a[k] ?? 0)]));
@@ -67,7 +71,7 @@ const rowOf = (u: number) => (u === 0 ? U : u) + U * rand(5);
 async function eq(N: number) {
   const out: any = { section: "eq", N };
   U = N > 1000 ? 10000 : 1000; TABLE = N > 1000 ? "items_big" : "items"; out.table = TABLE;
-  const client = postgres(url, { max: 4, onnotice: () => {} });
+  const client = postgres(url, { max: 4, onnotice: () => {}, ...onStandby });
   let t0 = performance.now();
   const recs: Rec[] = [];
   for (let u = 0; u < N; u++) recs.push(await watch(client, `select id, user_id, val from ${TABLE} where user_id = $1`, [u]));
@@ -125,7 +129,7 @@ async function range(N: number) {
   await admin.unsafe("update ritems set score = id, val = 0");
   const T = (i: number) => 100000 + 10 * i;
   const relay = BYTES ? await counted(url) : null;
-  const client = postgres(relay?.url ?? url, { max: 4, onnotice: () => {} });
+  const client = postgres(relay?.url ?? url, { max: 4, onnotice: () => {}, ...onStandby });
   const t0 = performance.now(); const recs: Rec[] = [];
   for (let i = 0; i < N; i++) recs.push(await watch(client, "select id, score, val from ritems where score > $1", [T(i)]));
   await settle(recs); out.subscribeMs = Math.round(performance.now() - t0);
@@ -173,7 +177,7 @@ async function range(N: number) {
 async function dup() {
   const out: any = { section: "dup" };
   for (const [name, pf] of [["identical", (_: number) => [7, 0]], ["distinctParams", (i: number) => [7, i]]] as const) {
-    const clients = Array.from({ length: 10 }, () => postgres(url, { max: 2, onnotice: () => {} }));
+    const clients = Array.from({ length: 10 }, () => postgres(url, { max: 2, onnotice: () => {}, ...onStandby }));
     const t0 = performance.now(); const recs: Rec[] = [];
     for (let i = 0; i < 100; i++) recs.push(await watch(clients[i % 10], "select id, user_id, val from items where user_id = $1 and $2::int >= 0", pf(i)));
     await settle(recs); const subMs = Math.round(performance.now() - t0);
@@ -193,7 +197,7 @@ async function dup() {
 async function agg() {
   const out: any = { section: "agg", N: 100, kinds: [] };
   const q = "select grp, count(*) as n, sum(val) as s from items where tenant_id = $1 group by grp";
-  const client = postgres(url, { max: 4, onnotice: () => {} });
+  const client = postgres(url, { max: 4, onnotice: () => {}, ...onStandby });
   const recs: Rec[] = []; const t0 = performance.now();
   for (let t = 0; t < 100; t++) recs.push(await watch(client, q, [t]));
   await settle(recs); out.subscribeMs = Math.round(performance.now() - t0);
@@ -246,7 +250,7 @@ async function shapes() {
   ];
   const out: any = { section: "shapes", result: {} };
   for (const [name, text, params] of SH) try {
-    const client = postgres(url, { max: 2, onnotice: () => {} });
+    const client = postgres(url, { max: 2, onnotice: () => {}, ...onStandby });
     const rec = await watch(client, text, params); await settle([rec]);
     // warm past probation: 12 rounds of the writes, record the last round per write
     const row: Record<string, string> = {}; let ok = true;
@@ -265,7 +269,7 @@ async function shapes() {
 
 async function throughput() {
   const out: any = { section: "throughput", N: 100, levels: [] };
-  const client = postgres(url, { max: 4, onnotice: () => {} });
+  const client = postgres(url, { max: 4, onnotice: () => {}, ...onStandby });
   const writers = postgres(url, { max: 40, onnotice: () => {} });
   const recs: Rec[] = []; for (let u = 0; u < 100; u++) recs.push(await watch(client, "select id, user_id, val from items where user_id = $1", [u]));
   await settle(recs);
@@ -284,7 +288,7 @@ async function throughput() {
 
 async function partB() {
   const out: any = { section: "partB" };
-  const client = postgres(url, { max: 4, onnotice: () => {} });
+  const client = postgres(url, { max: 4, onnotice: () => {}, ...onStandby });
   await admin.unsafe("update b_customers set balance = 950; update b_orders set total = 10");
   // B1
   const join = await watch(client, "select o.id, o.total, c.balance from b_orders o join b_customers c on c.id = o.customer_id where c.id = $1", [1]);
@@ -369,7 +373,7 @@ async function ddl() {
   const out: any = { section: "ddl", steps: [] };
   for (const [name, stmt, pre] of STEPS) {
     await admin.unsafe(SETUP); if (pre) await admin.unsafe(pre);
-    const client = postgres(url, { max: 2, onnotice: () => {} });
+    const client = postgres(url, { max: 2, onnotice: () => {}, ...onStandby });
     const recs: Rec[] = []; const errs: string[] = [];
     for (const [qn, text, p] of Q) recs.push(await watch(client, text, p, qn, { onError: (e: any) => errs.push(`${qn}: ${e?.code ?? ""} ${String(e?.message).slice(0, 90)}`) }));
     await settle(recs); await sleep(300);
@@ -403,7 +407,7 @@ async function ddl() {
 async function blast() {
   const out: any = { section: "blast", N: 1000, steps: [] };
   await admin.unsafe("drop table if exists d; create table d (id int primary key, v int); insert into d select g, g from generate_series(1,10) g; drop table if exists zz; drop table if exists d2; create table d2 (id int primary key, v int)");
-  const client = postgres(url, { max: 4, onnotice: () => {} });
+  const client = postgres(url, { max: 4, onnotice: () => {}, ...onStandby });
   const recs: Rec[] = []; for (let u = 0; u < 1000; u++) recs.push(await watch(client, "select id, user_id, val from items where user_id = $1", [u]));
   const dRec = await watch(client, "select id, v from d where id < $1", [5]); const rRec = await watch(client, "select id, score from ritems where id < $1", [5]);
   await settle([...recs, dRec, rRec]);
@@ -432,6 +436,11 @@ async function blast() {
 }
 
 await seed();
+// A standby subscribes to the tables once it has replayed them.
+if (watchUrl) {
+  const lsn = (await admin.unsafe("select pg_current_wal_lsn()::text as l"))[0]!.l as string;
+  while (!(await workerDb.unsafe("select pg_last_wal_replay_lsn() >= $1::pg_lsn as ok", [lsn]))[0]!.ok) await sleep(10);
+}
 for (const s of sections) {
   const [name, arg] = s.split(":");
   try {
@@ -447,4 +456,5 @@ for (const s of sections) {
   } catch (e: any) { emit({ section: s, error: String(e?.stack ?? e).slice(0, 2000) }); }
 }
 await admin.end();
+if (workerDb !== admin) await workerDb.end();
 process.exit(0);
