@@ -2,7 +2,8 @@
  * One canvas every visitor draws on. `server.ts` writes each stroke's events to Postgres, follows them with one
  * live query, and streams each commit to every page; this module turns those events into strokes and paints them,
  * and sends this page's own. Points are in CSS pixels from the canvas's centre, which every page puts at its own
- * centre, so a wide window shows more of the drawing than a phone. A stroke fades out over the last 15 s of its 60. Cursors are presence: the server relays them without writing them.
+ * centre, so a wide window shows more of the drawing than a phone. A stroke fades out over the last 15 s of its 60.
+ * Other visitors' pens play back a little behind, on the clock their own pages sampled them by.
  */
 import { COLOR_NAMES, EXTENT, LIFETIME_MS, MOVE_EVERY_MS, type ColorName, type DrawEventType, type EventData } from './world.ts';
 
@@ -11,32 +12,39 @@ export * from './world.ts';
 const FADE_MS = 15_000;
 /** A press sends no `drag_moved` until the pointer moves this many screen pixels, so a click stays a dot. */
 const DRAG_AFTER_PX = 4;
-const CURSOR_EVERY_MS = 50;
+/** The pointer goes out at most this often, about once a frame at 60 Hz, each position with the moment it was sampled. */
+const CURSOR_EVERY_MS = 15;
 const CURSOR_TTL_MS = 4500;
 /**
- * Other visitors are played back behind the server's clock, interpolated, so the bursts the network delivers them
- * in come out as smooth motion: their cursors and the strokes they are drawing. Each starts this far behind, and
- * falls further behind whenever something of theirs arrives after playback needed it, then eases back.
+ * Other visitors' pens play back a little behind, on a steady clock: each position comes with the moment its page
+ * sampled it, so the bursts the network brings them in come out as the motion the hand made, their cursors and the
+ * strokes they are drawing alike. Playback stays behind by as much as the positions lately needed to have arrived
+ * in time, and gets there by running up to PACE faster or slower, never by stopping.
  */
-const PLAYBACK_MS = 200;
-const PLAYBACK_MAX_MS = 600;
-/** How much sooner than playback needs it something has to arrive to count as on time. */
-const PLAYBACK_MARGIN_MS = 30;
-/** A gap between two positions longer than this is a pause, which playback holds through rather than waits for. */
-const PAUSE_MS = 400;
-
-/**
- * The delay to play at once something arrived `waited` ms after the position before it was due: playback needs
- * it before it gets past that position, or it stops there until it comes.
- */
-function replay(delay: number, waited: number): number {
-  const need = Math.min(PLAYBACK_MAX_MS, waited + PLAYBACK_MARGIN_MS);
-  return need > delay ? need : Math.max(PLAYBACK_MS, delay - 1);
-}
+const PACE = 0.12;
+/** How far from its delay playback has to be to run PACE off real time; nearer, it runs nearer real time. */
+const PACE_OFF_MS = 50;
+/** The delay a pen starts at, before any of its positions has said how late they come. */
+const DELAY_START_MS = 120;
+/** Kept over the delay positions lately needed. */
+const DELAY_MARGIN_MS = 10;
+/** How long a late arrival keeps the delay up. */
+const DELAY_MEMORY_MS = 5000;
+/** When playback gets this close to a pen's newest position, it slows to meet it, rather than stopping there. */
+const EASE_MS = 40;
+/** A gap between two positions this long is a pause: a moving pointer reports every frame. */
+const PAUSE_MS = 100;
+/** After a pause, the pen sets off this long before its first new position, about a frame. */
+const SET_OFF_MS = 16;
 
 /** The time as `Date.now()` gives it, to a fraction of a millisecond, so motion played from it moves evenly. */
 function clock(): number {
   return performance.timeOrigin + performance.now();
+}
+
+/** A pointer event's time on the same clock, to a tenth of a millisecond. */
+function sampled(stamp: number): number {
+  return Math.round((performance.timeOrigin + stamp) * 10) / 10;
 }
 const MAX_LOG = 120;
 
@@ -86,8 +94,17 @@ export interface Peer {
 interface Point {
   x: number;
   y: number;
-  /** Milliseconds since the stroke's first point: a peer's points are MOVE_EVERY_MS apart, this page's as drawn. */
+  /** When the drawing page sampled it, on that page's clock, if it said. */
+  t?: number;
+}
+
+/** A position of another visitor's pen, as their page sampled it. */
+interface Sample {
+  x: number;
+  y: number;
   t: number;
+  /** Where the pen rested through a pause, timed to set off when it moved again. */
+  rest?: boolean;
 }
 
 interface Stroke {
@@ -95,14 +112,60 @@ interface Stroke {
   width: number;
   points: Point[];
   born: number;
-  /** For another visitor's stroke arriving live: when its first point was written, on the server's clock. */
-  plays?: number;
-  /** How far behind that it plays. */
-  delay?: number;
-  /** How far into it playback has got, which never goes back when the delay grows. */
-  elapsed?: number;
+  /** For a stroke another visitor is drawing live: who, so it plays on their pen's clock. */
+  peer?: string;
   /** Whether its last point has arrived. */
   ended?: boolean;
+}
+
+/** Another visitor's pen: where it has been lately, and where playback has got. */
+interface Track {
+  /** Positions oldest first, on that page's clock, or on the server's until that page has timed one. */
+  path: Sample[];
+  timed: boolean;
+  /** Each position lately: when it arrived on this page's clock, less when it was sampled on theirs. */
+  trips: Array<[number, number]>;
+  /** The quickest of those: the two clocks' difference, plus the quickest trip. */
+  offset: number;
+  /** Each position lately: when it arrived, and the time of the one two before it, which playback must not pass. */
+  needs: Array<[number, number]>;
+  /** How far behind playback must stay, on top of `offset`, for positions to arrive before it needs them. */
+  delay: number;
+  /** Where playback is, on that page's clock, and when this page put it there. */
+  s?: number;
+  at: number;
+  x: number;
+  y: number;
+  color: ColorName;
+  width: number;
+  drawing: boolean;
+  seen: number;
+}
+
+/**
+ * The pen's position at `s`: a curve through its positions that keeps their speed and turns smoothly at each one,
+ * so motion sampled once a frame plays as one motion. Still where the pen rested.
+ */
+function penAt(path: Sample[], s: number): { x: number; y: number } {
+  let i = 0;
+  while (i + 1 < path.length && path[i + 1]!.t <= s) i++;
+  const a = path[i]!;
+  const b = path[i + 1];
+  if (!b || s <= a.t || (a.x === b.x && a.y === b.y)) return a;
+  const h = b.t - a.t;
+  const u = (s - a.t) / h;
+  const p = path[i - 1];
+  const n = path[i + 2];
+  // Each end's velocity, from the positions on either side of it: cubic Hermite, as Catmull-Rom on uneven times.
+  const va = p ? [(b.x - p.x) / (b.t - p.t), (b.y - p.y) / (b.t - p.t)] : [(b.x - a.x) / h, (b.y - a.y) / h];
+  const vb = n ? [(n.x - a.x) / (n.t - a.t), (n.y - a.y) / (n.t - a.t)] : [(b.x - a.x) / h, (b.y - a.y) / h];
+  const u2 = u * u;
+  const u3 = u2 * u;
+  const h00 = 2 * u3 - 3 * u2 + 1;
+  const h10 = (u3 - 2 * u2 + u) * h;
+  const h01 = -2 * u3 + 3 * u2;
+  const h11 = (u3 - u2) * h;
+  return { x: h00 * a.x + h10 * va[0]! + h01 * b.x + h11 * vb[0]!, y: h00 * a.y + h10 * va[1]! + h01 * b.y + h11 * vb[1]! };
 }
 
 interface Pen {
@@ -111,12 +174,13 @@ interface Pen {
   stroke?: Stroke;
 }
 
-/** A stored event as the server sends it: `at` is when it was written, on the server's clock. */
+/** A stored event as the server sends it: `at` is when it was written, on the server's clock, `t` when its page sampled it. */
 interface Row {
   id: number;
   type: DrawEventType;
   data: EventData;
   at: number;
+  t?: number;
   client: string | null;
 }
 
@@ -130,13 +194,21 @@ interface Frame {
   /** When each visitor in a batch sent it, for their own round trip. */
   sent?: Record<string, number>;
   events?: Row[];
-  /** `[id, x, y, color, width, drawing, at, t]`: `at` when the server got that position, `t` when its page sampled it */
-  cursors?: Array<[string, number, number, ColorName, number, 0 | 1, number?, (number | null)?]>;
+  /**
+   * `[id, x, y, color, width, drawing, at, t, trail]`: `at` when the server got that position, `t` when its page
+   * sampled it, and `trail` every position since the last frame, as `[x, y, t]`
+   */
+  cursors?: Array<[string, number, number, ColorName, number, 0 | 1, number?, (number | null)?, Array<[number, number, number]>?]>;
 }
 
 const RECONNECT_MS = 1500;
-/** A page sends what it has at most this often, so a busy hand is one request per frame or so, not one per point. */
-const SEND_EVERY_MS = 50;
+/**
+ * A page sends what it has this often, so a busy hand is one request per frame or so, not one per point. It doesn't
+ * wait for one request to come back before the next goes, so a slow round trip doesn't hold its positions back: each
+ * is numbered, and the server takes them in that order.
+ */
+const SEND_EVERY_MS = 33;
+const MAX_SENDING = 4;
 
 function alphaAt(stroke: Stroke, now: number): number {
   const left = LIFETIME_MS - (now - stroke.born);
@@ -175,7 +247,7 @@ function smooth(points: Point[]): Point[] {
     for (let i = 0; i < out.length - 1; i++) {
       const a = out[i]!;
       const b = out[i + 1]!;
-      const at = (k: number): Point => ({ x: a.x + (b.x - a.x) * k, y: a.y + (b.y - a.y) * k, t: a.t + (b.t - a.t) * k });
+      const at = (k: number): Point => ({ x: a.x + (b.x - a.x) * k, y: a.y + (b.y - a.y) * k });
       next.push(at(0.25), at(0.75));
     }
     next.push(out[out.length - 1]!);
@@ -291,8 +363,8 @@ function paintStroke(ctx: CanvasRenderingContext2D, shaped: Shaped, stroke: Stro
         const s = side[m]!;
         const l = s.w + (n(along[m]! / 32) - 0.5) * 2 * amp;
         const r = s.w + (n(along[m]! / 32 + 50) - 0.5) * 2 * amp;
-        left.push({ x: p.x + s.sx * l, y: p.y + s.sy * l, t: 0 });
-        right.push({ x: p.x - s.sx * r, y: p.y - s.sy * r, t: 0 });
+        left.push({ x: p.x + s.sx * l, y: p.y + s.sy * l });
+        right.push({ x: p.x - s.sx * r, y: p.y - s.sy * r });
       }
       const ribbon = new Path2D();
       ribbon.moveTo(left[0]!.x, left[0]!.y);
@@ -377,22 +449,17 @@ function lay(ctx: CanvasRenderingContext2D, [wash, rim]: Layers, x: number, y: n
 }
 
 /**
- * The part of a stroke drawn by `then`, on the server's clock: all of it unless another visitor is drawing it live,
- * else the points due by then and a point partway to the next. Undefined before its first point is due.
+ * The part of another visitor's stroke their pen has drawn by `pen.s`, on their page's clock: the points sampled by
+ * then, and the pen itself as its tip, so the ink ends under the cursor. Undefined before the stroke has begun.
  */
-function played(stroke: Stroke, now: number): Point[] | undefined {
-  if (stroke.plays === undefined) return stroke.points;
-  const elapsed = Math.max(stroke.elapsed ?? -Infinity, now - (stroke.delay ?? PLAYBACK_MS) - stroke.plays);
-  stroke.elapsed = elapsed;
-  if (elapsed < 0) return undefined;
+function played(stroke: Stroke, pen: Track): Point[] | undefined {
   const pts = stroke.points;
+  const s = pen.s!;
+  if (s < pts[0]!.t!) return undefined;
   let n = 0;
-  while (n < pts.length && pts[n]!.t <= elapsed) n++;
-  if (n === pts.length) return pts;
-  const a = pts[n - 1]!;
-  const b = pts[n]!;
-  const k = (elapsed - a.t) / (b.t - a.t);
-  return [...pts.slice(0, n), { x: a.x + (b.x - a.x) * k, y: a.y + (b.y - a.y) * k, t: elapsed }];
+  while (n < pts.length && (pts[n]!.t ?? -Infinity) <= s) n++;
+  if (n === pts.length && stroke.ended) return pts;
+  return [...pts.slice(0, n), { x: pen.x, y: pen.y }];
 }
 
 /** Every visitor's strokes, built from their events in order. */
@@ -400,8 +467,8 @@ class Scene {
   strokes: Stroke[] = [];
   pens = new Map<string, Pen>();
 
-  /** Applies one event, and returns the stroke it started, if it started one. */
-  apply(client: string, type: string, d: EventData, born: number): Stroke | undefined {
+  /** Applies one event, sampled at `t` on its page's clock, and returns the stroke it started, if it started one. */
+  apply(client: string, type: string, d: EventData, born: number, t?: number): Stroke | undefined {
     if (type === 'canvas_cleared') {
       this.strokes = [];
       for (const pen of this.pens.values()) pen.stroke = undefined;
@@ -414,13 +481,13 @@ class Scene {
     if ((COLOR_NAMES as readonly string[]).includes(d.color as string)) pen.color = d.color as ColorName;
     if (typeof d.width === 'number') pen.width = d.width;
     if (type === 'clicked' || type === 'drag_started') {
-      const stroke: Stroke = { color: pen.color, width: pen.width, points: [{ x, y, t: 0 }], born, ended: type === 'clicked' };
+      const stroke: Stroke = { color: pen.color, width: pen.width, points: [{ x, y, t }], born, ended: type === 'clicked' };
       this.strokes.push(stroke);
       pen.stroke = type === 'drag_started' ? stroke : undefined;
       return stroke;
     } else if ((type === 'drag_moved' || type === 'drag_ended') && pen.stroke) {
       const last = pen.stroke.points[pen.stroke.points.length - 1]!;
-      if (x !== last.x || y !== last.y) pen.stroke.points.push({ x, y, t: last.t + MOVE_EVERY_MS });
+      if (x !== last.x || y !== last.y) pen.stroke.points.push({ x, y, t });
       if (type === 'drag_ended') {
         pen.stroke.ended = true;
         pen.stroke = undefined;
@@ -469,34 +536,24 @@ export class SharedCanvas {
     down: { x: 0, y: 0 },
     downScreen: { x: 0, y: 0 },
     lastPoint: 0,
-    /** When this page's stroke started and was last moved, on the pointer's clock, for each point's `t`. */
-    started: 0,
+    /** The pointer's last time, and where it was when it pressed, each as `sampled` gives it. */
+    t: 0,
+    downT: 0,
     stamp: 0,
     lastCursor: 0,
+    /** The newest position no `cursor_moved` has carried yet, and the timer that sends it if the pointer stops. */
+    unsent: null as { x: number; y: number; t: number; stamp: number } | null,
+    cursorTimer: 0,
   };
-  /** Each visitor's cursor positions, on the server's clock, for playback. */
-  #peers = new Map<
-    string,
-    {
-      path: Array<{ at: number; x: number; y: number }>;
-      /** How far behind the server's clock its cursor plays. */
-      delay: number;
-      /** Where its playback has got, which never goes back when the delay grows. */
-      then: number;
-      /** How far the server's clock runs ahead of that page's, from its quickest positions lately. */
-      skews: number[];
-      color: ColorName;
-      width: number;
-      drawing: boolean;
-      seen: number;
-    }
-  >();
+  #peers = new Map<string, Track>();
+  /** The frame time peers were last played to. */
+  #played = 0;
   #peerListeners = new Set<() => void>();
   #peerFrame = 0;
   /** How far ahead this page's clock runs of the server's, from the quickest frames lately: their delay is least. */
   #skews: number[] = [];
   #skew = 0;
-  #out = { queue: [] as Array<{ type: string; data: EventData }>, sending: false, last: 0, timer: 0 };
+  #out = { queue: [] as Array<{ type: string; data: EventData }>, sending: 0, seq: 0, last: 0, timer: 0 };
   #frame = 0;
   #events?: EventSource;
   #lastId = 0;
@@ -607,22 +664,10 @@ export class SharedCanvas {
     this.#retry = window.setTimeout(() => (this.loaded ? this.#stream() : void this.#connect()), RECONNECT_MS);
   }
 
-  /** Other visitors' cursors, where each was its playback delay ago, between the positions on either side of then. */
+  /** Other visitors' cursors, where playback has got to. */
   get peers(): Peer[] {
     const v = this.#view;
-    const now = this.#serverNow();
-    return [...this.#peers].map(([id, p]) => {
-      const then = (p.then = Math.max(p.then, now - p.delay));
-      const path = p.path;
-      let i = 0;
-      while (i + 1 < path.length && path[i + 1]!.at <= then) i++;
-      const a = path[i]!;
-      const b = path[i + 1];
-      const k = b ? Math.min(1, Math.max(0, (then - a.at) / (b.at - a.at))) : 0;
-      const x = b ? a.x + (b.x - a.x) * k : a.x;
-      const y = b ? a.y + (b.y - a.y) * k : a.y;
-      return { id, x: v.ox + x, y: v.oy + y, size: p.width, color: p.color, drawing: p.drawing };
-    });
+    return [...this.#peers].map(([id, p]) => ({ id, x: v.ox + p.x, y: v.oy + p.y, size: p.width, color: p.color, drawing: p.drawing }));
   }
 
   /** Calls `fn` on every frame other visitors' cursors move, which is more often than `onChange`. */
@@ -636,17 +681,70 @@ export class SharedCanvas {
     return clock() - this.#skew;
   }
 
-  #animatePeers() {
+  #animatePeers(frame: number) {
     this.#peerFrame = 0;
-    const now = this.#serverNow();
-    let moving = false;
-    for (const p of this.#peers.values()) {
-      const then = (p.then = Math.max(p.then, now - p.delay));
-      while (p.path.length > 2 && p.path[1]!.at <= then) p.path.shift();
-      if (p.path[p.path.length - 1]!.at > then) moving = true;
-    }
+    const moving = this.#play(performance.timeOrigin + frame);
     for (const fn of this.#peerListeners) fn();
-    if (moving) this.#peerFrame = requestAnimationFrame(() => this.#animatePeers());
+    if (moving) this.#peerFrame = requestAnimationFrame((f) => this.#animatePeers(f));
+  }
+
+  /** Takes positions of another visitor's pen, each `[x, y, t]` with `t` on their page's clock, as they arrive. */
+  #arrive(p: Track, samples: Array<[number, number, number]>) {
+    const arrived = clock();
+    for (const [x, y, t] of samples) {
+      const last = p.path[p.path.length - 1];
+      if (last && t <= last.t) continue;
+      if (last && t - last.t >= PAUSE_MS) p.path.push({ x: last.x, y: last.y, t: t - SET_OFF_MS, rest: true });
+      p.path.push({ x, y, t });
+      p.trips.push([arrived, arrived - t]);
+      // Playback between the two positions before this one needs this one, for the turn it takes at the second.
+      const n = p.path.length;
+      const before = p.path[n - 2]?.rest ? p.path[n - 2] : p.path[n - 3];
+      if (before) p.needs.push([arrived, arrived - before.t]);
+    }
+    const old = arrived - DELAY_MEMORY_MS;
+    while (p.trips.length > 1 && p.trips[0]![0] < old) p.trips.shift();
+    while (p.needs.length > 1 && p.needs[0]![0] < old) p.needs.shift();
+    p.offset = Math.min(...p.trips.map(([, d]) => d));
+    p.delay = p.needs.length ? Math.max(...p.needs.map(([, d]) => d)) - p.offset + DELAY_MARGIN_MS : DELAY_START_MS;
+  }
+
+  /**
+   * Moves every other visitor's pen to where it was `delay` behind `now`, at a pace within PACE of real time, and
+   * says whether any still has positions ahead of it. Idempotent within a frame, so cursors and ink agree.
+   */
+  #play(now: number): boolean {
+    let moving = false;
+    if (now === this.#played) {
+      for (const p of this.#peers.values()) if (p.s! < p.path[p.path.length - 1]!.t) moving = true;
+      return moving;
+    }
+    this.#played = now;
+    for (const p of this.#peers.values()) {
+      const target = now - p.offset - p.delay;
+      const path = p.path;
+      const newest = path[path.length - 1]!.t;
+      // The first frame, or the first in a while: a hidden page paints nothing.
+      if (p.s === undefined || now - p.at > 250) p.s = target;
+      else {
+        const step = (now - p.at) * (1 + PACE * Math.max(-1, Math.min(1, (target - p.s) / PACE_OFF_MS)));
+        p.s += step * Math.min(1, Math.max(0, newest - p.s) / EASE_MS);
+      }
+      p.at = now;
+      let i = 0;
+      while (i + 1 < path.length && path[i + 1]!.t <= p.s) i++;
+      // A pen at rest has nothing to show until it moves, so playback can skip ahead to that, or to where it should be.
+      const next = path[i + 1];
+      if (next?.rest) p.s = Math.max(p.s, Math.min(target, next.t));
+      // Never past the newest position: the pen waits there for the next.
+      p.s = Math.min(p.s, newest);
+      while (path.length > 3 && path[2]!.t <= p.s) path.shift();
+      const at = penAt(path, p.s);
+      p.x = at.x;
+      p.y = at.y;
+      if (p.s < path[path.length - 1]!.t) moving = true;
+    }
+    return moving;
   }
 
   setDark(dark: boolean) {
@@ -697,6 +795,7 @@ export class SharedCanvas {
     this.#closed = true;
     clearTimeout(this.#retry);
     clearTimeout(this.#out.timer);
+    clearTimeout(this.#pen.cursorTimer);
     this.#events?.close();
     for (const fn of this.#cleanup) fn();
   }
@@ -741,51 +840,37 @@ export class SharedCanvas {
           txid: f.txid,
           rttMs,
         });
-        // This page drew its own strokes as it sent them; another visitor's plays from when it was written.
+        // This page drew its own strokes as it sent them; another visitor's plays on their pen's clock, if it says.
         if (mine && r.type !== 'canvas_cleared') continue;
-        const pen = this.#scene.pens.get(r.client ?? 'peer');
-        const going = pen?.stroke;
-        const before = going?.points[going.points.length - 1]?.t;
-        const started = this.#scene.apply(r.client ?? 'peer', r.type, r.data, r.at + offset);
-        if (started) started.plays = r.at;
-        // Points that arrived after playback reached the stroke's last one slow its playback, so it never stops short.
-        if (!started && going?.plays !== undefined && before !== undefined) {
-          going.delay = replay(going.delay ?? PLAYBACK_MS, this.#serverNow() - (going.plays + before));
-        }
+        const started = this.#scene.apply(r.client ?? 'peer', r.type, r.data, r.at + offset, r.t);
+        if (started && r.client && r.t !== undefined) started.peer = r.client;
       }
       if (this.log.length > MAX_LOG) this.log = this.log.slice(-MAX_LOG);
       this.#repaint();
     } else if (f.kind === 'cursors' && f.cursors) {
       const seen = Date.now();
-      for (const [id, x, y, color, width, drawing, got, sampled] of f.cursors) {
+      for (const [id, x, y, color, width, drawing, got, t, trail] of f.cursors) {
         if (id === this.#clientId) continue;
-        const peer = this.#peers.get(id) ?? { path: [], delay: PLAYBACK_MS, then: -Infinity, skews: [], color, width, drawing: false, seen };
+        const peer: Track = this.#peers.get(id) ?? { path: [], timed: false, trips: [], offset: 0, needs: [], delay: DELAY_START_MS, at: 0, x, y, color, width, drawing: false, seen };
         Object.assign(peer, { color, width, drawing: drawing === 1, seen });
-        // Each position at the time its page sampled it, moved onto the server's clock.
-        let at = got ?? f.now ?? this.#serverNow();
-        if (typeof sampled === 'number' && got !== undefined) {
-          peer.skews.push(got - sampled);
-          if (peer.skews.length > 40) peer.skews.shift();
-          at = sampled + Math.min(...peer.skews);
-        }
-        const prev = peer.path[peer.path.length - 1];
-        if (prev && at <= prev.at) continue;
-        // After a pause the cursor sets off from where it rested when playback reaches the move, not seconds back.
-        if (prev && at - prev.at >= PAUSE_MS) prev.at = Math.min(at - 1, Math.max(prev.at, peer.then));
-        else if (prev) peer.delay = replay(peer.delay, this.#serverNow() - prev.at);
-        peer.path.push({ at, x, y });
-        this.#peers.set(id, peer);
+        // Each position at the time its page sampled it; until its page has timed one, when the server wrote it. The
+        // two clocks can't be ordered against each other, so the first timed position starts the pen's path afresh.
+        if (typeof t === 'number') {
+          if (!peer.timed) Object.assign(peer, { path: [], timed: true, trips: [], needs: [], s: undefined });
+          this.#arrive(peer, trail?.length ? trail : [[x, y, t]]);
+        } else if (!peer.timed) this.#arrive(peer, [[x, y, got ?? f.now ?? this.#serverNow()]]);
+        if (peer.path.length > 0) this.#peers.set(id, peer);
       }
-      if (!this.#peerFrame) this.#peerFrame = requestAnimationFrame(() => this.#animatePeers());
+      if (!this.#peerFrame) this.#peerFrame = requestAnimationFrame((frame) => this.#animatePeers(frame));
     }
     this.#changed();
   }
 
   #repaint() {
-    if (!this.#frame) this.#frame = requestAnimationFrame(() => this.#paint());
+    if (!this.#frame) this.#frame = requestAnimationFrame((frame) => this.#paint(frame));
   }
 
-  #paint() {
+  #paint(frame?: number) {
     this.#frame = 0;
     const canvas = this.#canvas;
     const ctx = canvas.getContext('2d');
@@ -804,16 +889,18 @@ export class SharedCanvas {
     ctx.setTransform(dpr, 0, 0, dpr, dpr * this.#view.ox, dpr * this.#view.oy);
     const now = Date.now();
     const fading = this.#scene.prune(now);
-    const serverNow = this.#serverNow();
+    // Other visitors' pens to this frame, the same frame their cursors are drawn at.
+    this.#play(frame === undefined ? clock() : performance.timeOrigin + frame);
     let playing = false;
     for (const s of this.#scene.strokes) {
-      const shown = played(s, serverNow);
+      const pen = s.peer === undefined ? undefined : this.#peers.get(s.peer);
+      const shown = pen?.s === undefined ? s.points : played(s, pen);
       if (shown === undefined) {
         playing = true;
         continue;
       }
       if (shown !== s.points) playing = true;
-      else if (s.plays !== undefined && s.ended) s.plays = undefined;
+      else if (s.ended) s.peer = undefined;
       paintStroke(ctx, this.#shaped, s, shown, this.#dark, now - s.born, alphaAt(s, now));
     }
     forgetUnpainted(this.#shaped);
@@ -823,12 +910,12 @@ export class SharedCanvas {
       this.empty = empty;
       this.#changed();
     }
-    if (fading || playing) this.#frame = requestAnimationFrame(() => this.#paint());
+    if (fading || playing) this.#frame = requestAnimationFrame((frame) => this.#paint(frame));
   }
 
   async #flush() {
     const o = this.#out;
-    if (o.sending || o.queue.length === 0 || o.timer) return;
+    if (o.sending >= MAX_SENDING || o.queue.length === 0 || o.timer) return;
     const wait = o.last + SEND_EVERY_MS - Date.now();
     if (wait > 0) {
       o.timer = window.setTimeout(() => {
@@ -837,7 +924,7 @@ export class SharedCanvas {
       }, wait);
       return;
     }
-    o.sending = true;
+    o.sending++;
     o.last = Date.now();
     const events = o.queue;
     o.queue = [];
@@ -845,12 +932,12 @@ export class SharedCanvas {
       await fetch(`${this.#opts.api}/events`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ events, sentAt: Date.now(), clientId: this.#clientId }),
+        body: JSON.stringify({ events, sentAt: Date.now(), clientId: this.#clientId, seq: ++o.seq }),
       });
     } catch {
       // the stream's status says the server is gone
     }
-    o.sending = false;
+    o.sending--;
     void this.#flush();
   }
 
@@ -861,7 +948,7 @@ export class SharedCanvas {
 
   /** Draws an event of this page's own at once, and sends it. */
   #emit(type: DrawEventType, data: EventData) {
-    this.#scene.apply(this.#clientId, type, data, Date.now());
+    this.#scene.apply(this.#clientId, type, data, Date.now(), typeof data.t === 'number' ? data.t : undefined);
     this.#repaint();
     this.#send(type, data);
     this.#changed();
@@ -879,47 +966,50 @@ export class SharedCanvas {
     p.screen = screen;
     p.world = { x: clamp(screen.x - v.ox), y: clamp(screen.y - v.oy) };
     p.stamp = stamp;
+    p.t = sampled(stamp);
     if (p.drawing && !p.dragging && Math.hypot(screen.x - p.downScreen.x, screen.y - p.downScreen.y) >= DRAG_AFTER_PX) {
       p.dragging = true;
       p.lastPoint = stamp;
     } else if (p.dragging && stamp - p.lastPoint >= MOVE_EVERY_MS) {
-      // On a fixed grid, so points are MOVE_EVERY_MS apart on average, as other pages time them.
+      // On a fixed grid, so a stroke keeps about MOVE_EVERY_MS of the hand's motion per point.
       p.lastPoint = Math.max(p.lastPoint + MOVE_EVERY_MS, stamp - MOVE_EVERY_MS);
-      this.#emit('drag_moved', { ...p.world });
-      this.#retime();
+      this.#emit('drag_moved', { ...p.world, t: p.t });
     } else if (p.dragging) {
       // Drawn here at once and sent at the next MOVE_EVERY_MS, so other pages get 30 points a second.
       const own = this.#scene.pens.get(this.#clientId)?.stroke;
       const last = own?.points[own.points.length - 1];
-      if (own && (last?.x !== p.world.x || last?.y !== p.world.y)) own.points.push({ ...p.world, t: stamp - p.started });
+      if (own && (last?.x !== p.world.x || last?.y !== p.world.y)) own.points.push({ ...p.world, t: p.t });
       this.#repaint();
     }
-    if (stamp - p.lastCursor >= CURSOR_EVERY_MS) {
-      p.lastCursor = stamp;
-      this.#send('cursor_moved', { ...p.world, t: Math.round(stamp) });
-    }
+    p.unsent = { ...p.world, t: p.t, stamp };
+    if (stamp - p.lastCursor >= CURSOR_EVERY_MS) this.#sendCursor();
+    else p.cursorTimer ||= window.setTimeout(() => this.#sendCursor(), CURSOR_EVERY_MS);
   }
 
-  /** This page's points are timed as drawn, not MOVE_EVERY_MS apart, since it keeps every sample between sends. */
-  #retime(stroke = this.#scene.pens.get(this.#clientId)?.stroke) {
-    const last = stroke?.points[stroke.points.length - 1];
-    if (last && stroke.points.length > 1) last.t = this.#pen.stamp - this.#pen.started;
+  /** The pointer's newest position, so the last one before it stops goes out too. */
+  #sendCursor() {
+    const p = this.#pen;
+    clearTimeout(p.cursorTimer);
+    p.cursorTimer = 0;
+    if (!p.unsent) return;
+    const { stamp, ...at } = p.unsent;
+    p.unsent = null;
+    p.lastCursor = stamp;
+    this.#send('cursor_moved', at);
   }
 
   /** A press starts a stroke at once, so every page and live query sees the pen go down. */
   #begin(by: 'pointer' | 'key') {
     const p = this.#pen;
-    Object.assign(p, { drawing: by, dragging: false, down: { ...p.world }, downScreen: { ...p.screen }, started: p.stamp });
-    this.#emit('drag_started', { ...p.down, color: this.color, width: this.width });
+    Object.assign(p, { drawing: by, dragging: false, down: { ...p.world }, downScreen: { ...p.screen }, downT: p.t });
+    this.#emit('drag_started', { ...p.down, color: this.color, width: this.width, t: p.downT });
   }
 
   /** A press that moved DRAG_AFTER_PX ends where the pointer is; one that didn't, where it went down, as a dot. */
   #end() {
     const p = this.#pen;
     if (!p.drawing) return;
-    const own = this.#scene.pens.get(this.#clientId)?.stroke;
-    this.#emit('drag_ended', p.dragging ? { ...p.world } : { ...p.down });
-    if (p.dragging) this.#retime(own);
+    this.#emit('drag_ended', p.dragging ? { ...p.world, t: p.t } : { ...p.down, t: p.downT });
     Object.assign(p, { drawing: null, dragging: false });
   }
 }
