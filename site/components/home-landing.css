@@ -819,44 +819,31 @@
   stroke-width: 1.4;
 }
 
-.kd-reset-btn,
 .kd-popout-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 0.3125rem;
+  width: 1.625rem;
   height: 1.625rem;
-  padding: 0 0.5rem;
+  padding: 0;
   border: 1px solid var(--color-fd-border);
   border-radius: 0.3125rem;
   background: transparent;
-  font-family: var(--font-code);
-  font-size: 0.75rem;
-  font-weight: 500;
-  line-height: 1;
   color: var(--color-fd-muted-foreground);
   text-decoration: none;
   cursor: pointer;
   transition: color 120ms, border-color 120ms;
 }
 
-.kd-popout-btn {
-  width: 1.625rem;
-  padding: 0;
-}
-
-.dark .kd-reset-btn,
 .dark .kd-popout-btn {
   border-color: hsl(0 0% 22%);
 }
 
-.kd-reset-btn:hover,
 .kd-popout-btn:hover {
   color: var(--color-fd-headings);
   border-color: var(--color-fd-muted-foreground);
 }
 
-.kd-reset-btn svg,
 .kd-popout-btn svg {
   width: 12px;
   height: 12px;

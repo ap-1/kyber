@@ -793,24 +793,6 @@ export class SharedCanvas {
     if (this.#pen.drawing === 'key') this.#end();
   }
 
-  /** Clears the shared canvas for every connected visitor. */
-  async clear(authHeader?: string) {
-    this.#scene.apply(this.#clientId, 'canvas_cleared', {}, Date.now());
-    this.#repaint();
-    this.#changed();
-    const headers: Record<string, string> = { 'content-type': 'application/json' };
-    if (authHeader) headers.authorization = authHeader;
-    try {
-      return await fetch(`${this.#opts.api}/clear`, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({ sentAt: Date.now(), clientId: this.#clientId }),
-      });
-    } catch {
-      return undefined;
-    }
-  }
-
   destroy() {
     this.#closed = true;
     clearTimeout(this.#retry);

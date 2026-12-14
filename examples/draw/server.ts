@@ -10,7 +10,7 @@
  * - `strokes` holds one row per finished stroke, written in that same statement.
  *
  * That statement also logs what visitors did to `events` (`drag_started`, each point a stroke gains as `drag_moved`,
- * `drag_ended`, `clicked`, `color_changed`, `width_changed`, and `canvas_cleared` from a clear), the newest 5,000 kept,
+ * `drag_ended`, `clicked`, `color_changed` and `width_changed`), the newest 5,000 kept,
  * under the 10,000 rows a live query's result may hold. Pages don't read it: `tail-prod.ts` watches it.
  *
  * Each commit's changes become the events every page already draws from (`drag_started`, `drag_moved`, `drag_ended`,
@@ -24,7 +24,6 @@
  *
  *   DATABASE_URL=postgres://… node server.ts
  */
-import { createHash, timingSafeEqual } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import http from 'node:http';
@@ -106,9 +105,6 @@ if (!DATABASE_URL) {
   process.exit(1);
 }
 const PORT = Number(process.env.PORT ?? 3415);
-/** When `REQUIRE_CLEAR_KEY=1`, only requests presenting `CLEAR_KEY` may clear the canvas; otherwise any visitor may. */
-const CLEAR_KEY = process.env.CLEAR_KEY;
-const REQUIRE_CLEAR_KEY = process.env.REQUIRE_CLEAR_KEY === '1';
 const HOST = process.env.HOST ?? '127.0.0.1';
 // dist/ beside server.ts, or beside dist-server/ for the bundled server.js.
 const STATIC = path.resolve(
@@ -600,39 +596,6 @@ function openStream(req: http.IncomingMessage, res: http.ServerResponse, ip: str
   });
 }
 
-const digest = (s: string) => createHash('sha256').update(s).digest();
-
-/** Clears the canvas on every page, rate-limited per IP (and gated by `CLEAR_KEY` when `REQUIRE_CLEAR_KEY=1`). */
-async function clearCanvas(req: http.IncomingMessage, res: http.ServerResponse, ip: string) {
-  if (REQUIRE_CLEAR_KEY) {
-    const sent = /^Bearer (.+)$/.exec(String(req.headers.authorization ?? ''))?.[1];
-    if (!CLEAR_KEY || !sent || !timingSafeEqual(digest(sent), digest(CLEAR_KEY))) return res.writeHead(403).end();
-  } else if (!allowIp(ip) || !allowGlobal()) {
-    return res.writeHead(429).end();
-  }
-  let body: { sentAt?: unknown; clientId?: unknown } = {};
-  try {
-    const raw = await readBody(req);
-    if (raw) body = JSON.parse(raw);
-  } catch {
-    // empty or non-JSON body is fine
-  }
-  const clientId = typeof body.clientId === 'string' && /^[\w-]{1,24}$/.test(body.clientId) ? body.clientId : 'visitor';
-  // Strokes being drawn go too: their pages start afresh with their next stroke.
-  for (const pen of pens.values()) pen.stroke = null;
-  finished = [];
-  const [row] = await sql<{ txid: string }[]>`
-    with gone as (delete from strokes), drawing as (update cursors set stroke = null where stroke is not null),
-      logged as (insert into events (client, type, data) values (${clientId}, 'canvas_cleared', '{}'))
-    select pg_current_xact_id()::text as txid
-  `.catch((err) => fail('clear', err));
-  if (row && typeof body.sentAt === 'number') {
-    sentAt.set(row.txid, new Map([[clientId, body.sentAt]]));
-    if (sentAt.size > 400) sentAt.delete(sentAt.keys().next().value!);
-  }
-  res.writeHead(204).end();
-}
-
 /** Applies a page's batch of events, `{ events, sentAt, clientId }`, and says whether the rate limits dropped any. */
 function takeBatch(body: { events?: unknown; sentAt?: unknown; clientId?: unknown }, ip: string): boolean {
   const clientId = typeof body.clientId === 'string' && /^[\w-]{1,24}$/.test(body.clientId) ? body.clientId : 'anon';
@@ -771,7 +734,6 @@ async function main() {
         return res.end(gzip ? doc.gz : doc.text);
       }
       if (req.method === 'POST' && url.pathname === '/api/demo/events') return void takeEvents(req, res, ip);
-      if (req.method === 'POST' && url.pathname === '/api/demo/clear') return void clearCanvas(req, res, ip);
       if (req.method === 'GET') return void serveFile(url.pathname, res);
       res.writeHead(404).end();
     })

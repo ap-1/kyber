@@ -134,7 +134,7 @@ export function HeroDemo({ onStatus }: { onStatus?: (status: Status) => void }) 
   return (
     <div className="kd-band">
       <div className="kd-draw-grid">
-        {/* Left pane: shared canvas with flush hairline toolbar (colors, sizes, viewers, Reset, pop-out) */}
+        {/* Left pane: shared canvas with flush hairline toolbar (colors, sizes, viewers, pop-out) */}
         <section className="kd-draw-pane" aria-label="Drawing canvas">
           <div className="kd-pane-bar">
             <div className="kd-pane-controls">
@@ -193,19 +193,6 @@ export function HeroDemo({ onStatus }: { onStatus?: (status: Status) => void }) 
                   <span>{status.subscribers.toLocaleString()}</span>
                 </span>
               )}
-
-              <button
-                type="button"
-                className="kd-reset-btn"
-                title="Reset shared canvas"
-                onClick={() => void board?.clear()}
-              >
-                <svg viewBox="0 0 24 24" aria-hidden="true">
-                  <path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
-                  <path d="M3 3v5h5" />
-                </svg>
-                <span>Reset</span>
-              </button>
 
               <a
                 className="kd-popout-btn"
