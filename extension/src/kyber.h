@@ -227,6 +227,7 @@ extern int kyber_decoder_novel(struct LogicalDecodingContext *ctx, int64 id, Str
 extern bool kyber_decoder_drop_key(struct LogicalDecodingContext *ctx, int64 id, const char *key);
 extern void kyber_decoder_forget_text(struct LogicalDecodingContext *ctx, int64 id);
 extern void kyber_decoder_settle(struct LogicalDecodingContext *ctx, TransactionId xmin, XLogRecPtr lsn);
+extern bool kyber_term_fault(int code);
 extern void kyber_empty_caches_in_replay(void);
 extern void kyber_types_changed(TransactionId xid);
 

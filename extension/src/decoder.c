@@ -2286,8 +2286,8 @@ term_true(DTerm *t, Datum *values, bool *nulls, TupleDesc desc, MemoryContext cx
 /*
  * Whether an error raised under a term is the term's own: its value no longer reads as its type, or its function refuses what it is given. The rest are passed on. A rolled-back streamed transaction's failed catalog read is how the reorder buffer learns of the rollback. A cancel or a shutdown is for the worker. And a server out of memory or disk, or with a damaged page, is no term's doing, and its failed read may hold a buffer's lock or its I/O, which only the transaction's end gives back.
  */
-static bool
-term_fault(int code)
+bool
+kyber_term_fault(int code)
 {
 	switch (ERRCODE_TO_CATEGORY(code))
 	{
@@ -2349,7 +2349,7 @@ in_some_range(DRel *rel, Datum *values, bool *nulls, TupleDesc desc, MemoryConte
 		bool		cancelled = armed && code == ERRCODE_QUERY_CANCELED && (overran || cancels > 0);
 
 		MemoryContextSwitchTo(old);
-		if (at == NULL || !(cancelled || term_fault(code)))
+		if (at == NULL || !(cancelled || kyber_term_fault(code)))
 			PG_RE_THROW();
 		FlushErrorState();
 		InterruptHoldoffCount = interrupts;
