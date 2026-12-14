@@ -57,6 +57,7 @@
 #include "utils/relcache.h"
 #include "utils/sortsupport.h"
 #include "utils/syscache.h"
+#include "utils/typcache.h"
 
 #include "kyber.h"
 
@@ -1224,7 +1225,9 @@ kyber_agg_order_free(Oid fnoid, List *args, bool distinct)
 /*
  * Whether the ORDER BY inside an aggregate puts every two rows the statement feeds it in one order, so that the aggregate reads the same sequence however the rows were found: the statement
  * reads one table and nothing else, and the plain columns among the ordering's expressions hold a unique index of that table, whole, immediate, and of columns that are never NULL and whose
- * equal values are the same bytes. Two rows that tie on such columns are one row.
+ * equal values are the same bytes, each sorted by its type's own operator. Two rows that tie on such columns are one row. A column counts only where its NOT NULL was validated (two NULLs
+ * tie, and a unique index holds any number of them), and where the sort is the type's default: an operator of another class may call two different values equal. What this reads of the
+ * catalog is read again each time the plan cache analyzes the statement anew (driving_unchanged), as when the index is dropped or the column made nullable.
  */
 static bool
 agg_order_total(Query *q, Aggref *ref)
@@ -1261,11 +1264,14 @@ agg_order_total(Query *q, Aggref *ref)
 		Node	   *expr = get_sortgroupclause_expr(sgc, ref->args);
 		Var		   *var = expr != NULL && IsA(expr, Var) ? (Var *) expr : NULL;
 		Form_pg_attribute a;
+		TypeCacheEntry *type;
 
 		if (var == NULL || var->varno != rtindex || var->varlevelsup != 0 || var->varattno <= 0 || var->varattno > RelationGetDescr(rel)->natts)
 			continue;
 		a = TupleDescAttr(RelationGetDescr(rel), var->varattno - 1);
-		if (a->attnotnull && !a->attisdropped && equal_is_identical(a->atttypid, a->atttypmod, a->attcollation))
+		type = lookup_type_cache(a->atttypid, TYPECACHE_LT_OPR | TYPECACHE_GT_OPR);
+		if (!a->attisdropped && kyber_att_never_null(RelationGetDescr(rel), var->varattno - 1) && (sgc->sortop == type->lt_opr || sgc->sortop == type->gt_opr) &&
+			equal_is_identical(a->atttypid, a->atttypmod, a->attcollation))
 			cols = bms_add_member(cols, var->varattno);
 	}
 	indexes = cols != NULL ? RelationGetIndexList(rel) : NIL;
@@ -1550,7 +1556,7 @@ window_unique(Query *dq, int rtindex, Relation rel, WindowClause *wc)
 			ListCell   *cc;
 			bool		named = false;
 
-			all = att > 0 && TupleDescAttr(RelationGetDescr(rel), att - 1)->attnotnull;
+			all = att > 0 && kyber_att_never_null(RelationGetDescr(rel), att - 1);
 			foreach(cc, clauses)
 			{
 				SortGroupClause *sgc = lfirst_node(SortGroupClause, cc);
@@ -2267,7 +2273,9 @@ driving_unchanged(DeltaPlan *p)
 		return false;
 	same = changes_decoded(rel) &&
 		(rel->rd_rel->relkind == RELKIND_PARTITIONED_TABLE || !(rte->inh && rel->rd_rel->relhassubclass)) &&
-		(p->grouped || identity_index(rel) == p->keyindex) && kyber_delta_desc_ok(p, RelationGetDescr(rel));
+		(p->grouped || identity_index(rel) == p->keyindex) && kyber_delta_desc_ok(p, RelationGetDescr(rel)) &&
+		/* An aggregate ordered by a unique index's columns is on the path by that index and their NOT NULL, which may have gone since. */
+		(!p->grouped || aggs_order_free(p->query));
 	/* A partition attached or detached since, one changed in shape, or one whose replica identity no longer carries the key. */
 	if (same)
 	{

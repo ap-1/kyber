@@ -1542,7 +1542,7 @@ instrument(PlanState *ps, void *context)
 					/* Skip watermark if NULLs can sort ahead of the watermark on a nullable column */
 					if (!attr->attisdropped &&
 						get_typtype(coltype) != TYPTYPE_PSEUDO &&
-						(!eff_nulls_first || attr->attnotnull) &&
+						(!eff_nulls_first || kyber_att_never_null(RelationGetDescr(heap), att - 1)) &&
 						OidIsValid(opfn) && opfn < FirstNormalObjectId &&
 						func_strict(opfn) && func_volatile(opfn) == PROVOLATILE_IMMUTABLE &&
 						binary_io(coltype, &send))

@@ -473,6 +473,20 @@ extern bool kyber_delta_old_keyed(DeltaPlan *plan);
 extern bool kyber_equal_is_identical(Oid type, Oid collation);
 extern bool kyber_expr_equal_is_identical(Node *expr);
 
+/*
+ * Whether a column holds no NULL: it is declared NOT NULL, and by a constraint every row was held to. From Postgres 18 one added NOT VALID sets attnotnull over rows nobody checked,
+ * so anything that is right only where a column has no NULL asks this and never attnotnull itself.
+ */
+static inline bool
+kyber_att_never_null(TupleDesc desc, int i)
+{
+#if PG_VERSION_NUM >= 180000
+	return TupleDescCompactAttr(desc, i)->attnullability == ATTNULLABLE_VALID;
+#else
+	return TupleDescAttr(desc, i)->attnotnull;
+#endif
+}
+
 /* Which group each of a change's rows is of, for a statement whose key is its group (delta.c, kyber_delta_change_keys). */
 #define KYBER_OLD_NONE 'n'		/* no old row in the statement's rows: an insert, or a row the members do not hold */
 #define KYBER_OLD_KEY 'k'		/* its key is known, its values are not */

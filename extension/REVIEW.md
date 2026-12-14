@@ -263,6 +263,16 @@ Read a `Datum` only as the type it was made with. Check the descriptor where the
   - A receiver or cache built from a `TupleDesc` refuses any other descriptor.
   - A type taken from an operator or an opclass is checked with `get_typtype` for `TYPTYPE_PSEUDO`.
 
+### What a classification proved from the catalog
+
+A statement is put on the delta path by facts read from the catalog once: a unique index, a column with no NULL, an operator's class. Each must be a fact about every row, and each is read again when the plan cache analyzes the statement anew.
+
+- **Taught by:** An aggregate with an `ORDER BY` inside went by probe where the ordering's columns held a unique index and were `NOT NULL`. From Postgres 18 a `NOT NULL` added `NOT VALID` sets `attnotnull` over rows nobody checked, and a unique index holds any number of NULLs: two of them tie, and a probe returned an `array_agg` in another order than a run. The index could also be dropped, or the column made nullable, under a statement already classified, and `ORDER BY … USING` an operator of another class tied values the index tells apart. An audit found the first on the commit that added the rule, and the fix took the rest (the observer's `LIMIT` watermark and a window's peers read `attnotnull` the same way).
+- **Check:**
+  - Nothing reads `attnotnull` for a proof: `kyber_att_never_null` says whether a column holds no NULL.
+  - A unique index proves two rows differ under its own equality. Code that sorts or compares by an operator names that operator's class, or takes only the type's default.
+  - Every catalog fact a classification read has its line in `driving_unchanged`, with a test that takes the fact away under a watched statement and sees it run.
+
 ### Equal values and their bytes
 
 Two values a type's equality calls equal are the same bytes only for the types Kyber lists. A key made from a value's bytes, and an aggregate handed one of several equal values (`min`, `max`, anything read `DISTINCT`), are right only for those. An operator class's claim that a B-tree may deduplicate by its values (`BTEQUALIMAGE_PROC`) is necessary and not enough.

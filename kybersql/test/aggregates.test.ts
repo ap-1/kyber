@@ -115,7 +115,8 @@ const watched = (t: string): [string, unknown[]][] => [
 /**
  * Writes of every kind an aggregate meets, each reflected and compared with fresh runs before the next: rows joining a group and leaving one, moving between groups, groups that begin and end, NULLs, numerics of several scales, a text key changed, and transactions that touch a row twice, undo their own insert, or roll a savepoint back.
  */
-async function fuzz(db: ReturnType<typeof database>, t: string, rounds: number, seed: number) {
+/** `held`, where given, runs after the last write with every query still open: what must happen to them before they close. */
+async function fuzz(db: ReturnType<typeof database>, t: string, rounds: number, seed: number, held?: () => Promise<void>) {
   const { sql } = db;
   const random = randomFrom(seed);
   const statements = watched(t);
@@ -171,6 +172,14 @@ async function fuzz(db: ReturnType<typeof database>, t: string, rounds: number, 
       const [text, params] = statements[i]!;
       assert.deepEqual(lives[i]!.data, await sql.query(text, params as never), `round ${round} (seed ${seed}), after ${writes.join("; ")}: ${text}`);
       assert.equal(lives[i]!.repairCount, 0, `round ${round}: no repair of ${text}`);
+    }
+  }
+  if (held) {
+    await held();
+    for (let i = 0; i < lives.length; i++) {
+      const [text, params] = statements[i]!;
+      assert.deepEqual(lives[i]!.data, await sql.query(text, params as never), `(seed ${seed}) once held: ${text}`);
+      assert.equal(lives[i]!.repairCount, 0, `once held: no repair of ${text}`);
     }
   }
   for (const live of lives) await live.close();
@@ -277,6 +286,57 @@ describe("aggregates on the delta path", { skip }, () => {
     for (const [text, params] of kept) assert.equal(await lands(text, params), "kept", text);
     for (const [text, params] of probed) assert.equal(await lands(text, params), db.here.ring && /_r\b/.test(text) ? "runs" : "probed", text);
     for (const [text, params] of runs) assert.equal(await lands(text, params), "runs", text);
+
+    // An order inside an aggregate is on the path by what the catalog proves of it, and for as long as it does: a unique index over columns that hold no NULL, sorted by their type's own operator.
+    await sql.query(`create sequence ${t}_ordinals start 1000000`);
+    await sql.query(`alter table ${t} add column ordinal int default nextval('${t}_ordinals')`);
+    await sql.query(`create unique index ${t}_ordinal on ${t} (ordinal)`);
+    await sql.query(`analyze ${t}`);
+    const ordered = `select room, array_agg(id order by ordinal) as l from ${t} where room < 5 group by room order by room`;
+    assert.equal(await lands(ordered, []), "runs", "a unique column that may be NULL: two NULLs tie");
+    const [{ version }] = (await sql.query<{ version: number }>("select current_setting('server_version_num')::int as version")) as [{ version: number }];
+    if (version >= 180000) {
+      // From Postgres 18 a NOT NULL may be NOT VALID: the column says it has no NULL, of rows nobody looked at.
+      await sql.query(`alter table ${t} add constraint ${t}_ordinal_set not null ordinal not valid`);
+      assert.equal(await lands(ordered, []), "runs", "a NOT NULL that was never validated proves nothing of the rows already there");
+      await sql.query(`alter table ${t} validate constraint ${t}_ordinal_set`);
+    } else await sql.query(`alter table ${t} alter column ordinal set not null`);
+    assert.equal(await lands(ordered, []), "probed", "unique, and no NULL");
+    assert.equal(await lands(`select room, array_agg(id order by ordinal using >) as l from ${t} where room < 5 group by room order by room`, []), "probed", "the type's own operator, downward");
+    // An operator class of the database's own, in which 5 and -5 are equal: the index says no two rows hold the same number, and this order ties two that differ.
+    for (const [name, op] of [["lt", "<"], ["le", "<="], ["eq", "="], ["ge", ">="], ["gt", ">"]]) {
+      await sql.query(`create function ${t}_abs_${name}(int, int) returns bool language sql immutable as 'select abs($1) ${op} abs($2)'`);
+      await sql.query(`create operator ${op}| (leftarg = int, rightarg = int, function = ${t}_abs_${name})`);
+    }
+    await sql.query(`create function ${t}_abs_cmp(int, int) returns int language sql immutable as 'select abs($1) - abs($2)'`);
+    await sql.query(`create operator class ${t}_abs_ops for type int using btree as operator 1 <|, operator 2 <=|, operator 3 =|, operator 4 >=|, operator 5 >|, function 1 ${t}_abs_cmp(int, int)`);
+    assert.equal(await lands(`select room, array_agg(id order by ordinal using <|) as l from ${t} where room < 5 group by room order by room`, []), "runs", "an order by another class's operator");
+
+    // What proved the order can go while the statement is watched: the plan cache analyzes it anew, and it is classified by the catalog as it is then.
+    const still = (await sql.watch(ordered)) as Live;
+    let next = 900010;
+    const took = async () => {
+      let a: Server;
+      let b: Server;
+      let again = 0;
+      do {
+        await still.sync();
+        a = await server();
+        await sql.query(`insert into ${t} values (${next++}, 3, 'u1', 5, 2.5, 1.5, true)`);
+        await still.sync();
+        b = await server();
+      } while (b.delta_revalidations !== a.delta_revalidations && ++again < 10);
+      return b.probes > a.probes ? "probed" : b.reruns > a.reruns ? "runs" : "neither";
+    };
+    assert.equal(await took(), "probed", "watched, and on the path");
+    await sql.query(`drop index ${t}_ordinal`);
+    assert.equal(await took(), "runs", "its unique index dropped");
+    await sql.query(`create unique index ${t}_ordinal on ${t} (ordinal)`);
+    assert.equal(await took(), "probed", "and made again");
+    await sql.query(`alter table ${t} alter column ordinal drop not null`);
+    assert.equal(await took(), "runs", "its column allowed NULL");
+    assert.deepEqual(still.data, await sql.query(ordered), "and a fresh run's");
+    await closed(still);
   });
 
   test("a row that is logged whole moves its group's kept aggregates, with no read of the table", () => steady(async () => {
@@ -586,7 +646,10 @@ describe("aggregates on the delta path", { skip }, () => {
     test(`write after write, every state is a fresh run's: replica identity ${identity}`, { timeout: 600_000 }, async () => {
       const t = await table(identity);
       const a = await server();
-      await fuzz(db, t, Number(process.env.KYBER_AGG_ROUNDS ?? 120), identity.length);
+      // A check comes due a second after a query's first delta, which a fast machine's writes end inside: the queries stay open until the worker has held one against a run.
+      await fuzz(db, t, Number(process.env.KYBER_AGG_ROUNDS ?? 120), identity.length, async () => {
+        if (!db.here.ring) for (const deadline = Date.now() + 20_000; (await server()).delta_checks === a.delta_checks && Date.now() < deadline; ) await sleep(50);
+      });
       const b = await server();
       assert.equal(b.delta_mismatches, a.delta_mismatches, "no check found a difference");
       assert.deepEqual(b.off_path_statements, [], "no statement left the path");
