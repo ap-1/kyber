@@ -180,6 +180,7 @@ typedef struct KyberQualTerm
 	Oid			coll;
 	char		kind;			/* 'v' (opfn(col, val)), 'n' (IS NULL), 'm' (IS NOT NULL) */
 	bool		indexed;		/* of a btree index scan's condition: a row failing it, the scan never read */
+	bool		array;			/* an array's: weighed only on a row's array stored uncompressed (filter_matches) */
 	bool		val_byval;
 	int16		val_len;
 	Datum		val;

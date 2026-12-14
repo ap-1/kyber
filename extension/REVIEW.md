@@ -134,6 +134,7 @@ Decoding is every live query's, and `kyber.rerun_timeout` does not apply to it. 
   - A cancel that is not the limit's marks no term. In the worker it is dropped, as any cancel outside a rerun is, and the row counts as a match. In any other session it is passed on.
   - A match the plugin presumes goes to a run and never to a probe (`term_presumed`). A probe asks about the one row by its key, where a run's index decides which rows the function sees.
   - A test of a term's limit first asserts that its query has the term: its statement is not among `coarse_queries` in `kyber.server()`.
+  - The commit ring's worker weighs a frame's rows against its queries' filter terms with no time limit either. A term there costs a row a bounded amount by its type alone: a scalar's comparison, or an array's against a literal of at most `HYBRID_ARRAY_ITEMS` elements, on a row's array stored uncompressed, which a page bounds. A compressed one is not unpacked, and the term refuses nothing.
   - A probe on the commit ring runs within `probe_cap_ms`: ten times its statement's last run, and at least a second. One that passes it gives way to a run, and the query's changes run until its runs take longer than that (`probe_overran_ms`).
 
 ### Spinlocks and shared references

@@ -61,6 +61,7 @@
 #include "optimizer/planner.h"
 #include "nodes/primnodes.h"
 #include "parser/parser.h"
+#include "utils/array.h"
 #include "utils/builtins.h"
 #include "utils/catcache.h"
 #include "utils/datum.h"
@@ -1083,6 +1084,14 @@ hybrid_array_fn(Oid fn)
 }
 
 /*
+ * The most elements an array term's value may have. Containment and overlap compare every element of one array with
+ * every element of the other, and the worker weighs a row against its queries' terms with no time limit, as decoding
+ * does every query's: with this, and a row's array weighed only when stored uncompressed, which a page bounds, a term
+ * costs a row at most some hundred thousand comparisons.
+ */
+#define HYBRID_ARRAY_ITEMS 64
+
+/*
  * Extracts strict immutable WHERE predicates from a single-table scan in Gear 2
  * core mode so worker.c can suppress shared-page and unindexed SeqScan false
  * wakeups directly against Commit Ring HeapTuples with zero catalog reads.
@@ -1194,6 +1203,14 @@ extract_hybrid_qual_list(List *quals, Index scanrelid, PlanState *ps, Relation h
 				}
 				if (!hybrid_safe_type(valtype, &val_array) || val_array != array)
 					continue;
+				if (array)
+				{
+					ArrayType  *a = DatumGetArrayTypeP(val);
+
+					if (ArrayGetNItems(ARR_NDIM(a), ARR_DIMS(a)) > HYBRID_ARRAY_ITEMS)
+						continue;
+					val = PointerGetDatum(a);
+				}
 				{
 					int16		typlen;
 					bool		typbyval;
@@ -1217,6 +1234,7 @@ extract_hybrid_qual_list(List *quals, Index scanrelid, PlanState *ps, Relation h
 					t->opfn = fn;
 					t->coll = op->inputcollid;
 					t->kind = 'v';
+					t->array = array;
 					t->val_byval = typbyval;
 					t->val_len = typlen;
 					t->val = typbyval ? val : datumCopy(val, false, typlen);
@@ -5018,6 +5036,9 @@ filter_matches(const KyberHybridFilter *f, HeapTuple tuple, bool indexed)
 
 			if (isnull)
 				return false;
+			/* Unpacked, a compressed array could cost what no row should (HYBRID_ARRAY_ITEMS): this term refuses nothing. */
+			if (t->array && VARATT_IS_COMPRESSED(DatumGetPointer(d)))
+				continue;
 
 			PG_TRY();
 			{
