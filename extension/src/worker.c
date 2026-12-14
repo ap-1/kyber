@@ -332,8 +332,8 @@ typedef struct KyberDb
 	int32		nsubs;
 	uint64		reruns;
 	uint64		conflicts;		/* reruns a recovery conflict cancelled, and that ran again */
-	uint64		replay_waits;	/* standby probes that waited for replay to finish the record their snapshot may show */
-	uint64		replay_misses;	/* and those it did not finish in time, whose queries ran */
+	uint64		replay_waits;	/* standby turns that waited for replay to finish the record their snapshot may show */
+	uint64		replay_misses;	/* and those it did not finish in time, whose runs leave their commits to name_late */
 	uint64		overran;		/* the key's hash of the query that ended the last worker; 0 for none */
 	uint64		checks;			/* the read sets changes were checked against one by one */
 	int32		ncoarse;		/* queries whose last run read a table whole, so that every write to it reruns them */
@@ -2192,7 +2192,7 @@ typedef struct KeptResult
 	char	  **sec_keys;
 	int			nslots;			/* the slots of the arrays above in use, and of hashes: nrows until a change is merged (DeltaRows) */
 	struct DeltaIndex *index;	/* what finds a row by key and by place once one is: in seed_cxt */
-	uint64		xor;
+	uint64		xor;			/* the digest, as a run's (LiveResult), on the path or off it */
 	uint64		first;
 	uint64		last;
 	uint64		delta_gen;
@@ -2249,6 +2249,7 @@ typedef struct LiveQuery
 	int			nxip;
 	TransactionId *xip;
 	List	   *txids;			/* the xids of commits that reached it since the last delivery */
+	List	   *late;			/* commits its last run showed that decoding reached only after it, to name in a delivery of their own (name_late) */
 	List	   *members;		/* its subscriptions */
 	/* the parameters' types its last fresh parse inferred, and the kept plan it runs while they hold */
 	int			nptypes;
@@ -4292,6 +4293,36 @@ append_full_xid(StringInfo s, TransactionId xid, FullTransactionId next)
 	appendStringInfoChar(s, '"');
 }
 
+/* How many passes in a row a batch waits for decoding to catch up with its snapshot (run_batch), and the most it waits before it runs all the same. */
+#define CATCH_UP_PASSES 4
+static int	catch_up_waits = 0;
+
+/* The queries with commits to name in a delivery of their own (name_late), by id, in the worker's context. */
+static List *late_queries = NIL;
+
+/* A commit its last run showed, which decoding reached only after the run. */
+static void
+note_late(LiveQuery *q, TransactionId xid)
+{
+	MemoryContext old;
+
+	if (list_member_int(q->late, (int) xid))
+		return;
+	if (q->late == NIL)
+	{
+		int64	   *id;
+
+		old = MemoryContextSwitchTo(worker_cxt);
+		id = palloc(sizeof(int64));
+		*id = q->id;
+		late_queries = lappend(late_queries, id);
+		MemoryContextSwitchTo(old);
+	}
+	old = MemoryContextSwitchTo(q->cxt);
+	q->late = lappend_int(q->late, (int) xid);
+	MemoryContextSwitchTo(old);
+}
+
 /*
  * A commit reached a query: dirty, unless its last run already showed it. A commit is reported
  * again while a run's snapshot does not show it yet, so each is kept once. `delta` says the worker
@@ -4309,7 +4340,16 @@ on_hit(int64 id, TransactionId xid, XLogRecPtr lsn, bool delta)
 	if (q->delta && q->delta->suspect && lsn <= q->delta->suspect_lsn)
 		q->delta->suspect_hit = true;
 	if ((q->result != NULL || (q->feed && q->feed->ready)) && snapshot_shows(q, xid))
+	{
+		/*
+		 * Its last run showed this commit, which reached it but was decoded after the run: the run did not name it. A
+		 * batch decodes what its snapshot shows before its runs (probe_catch_up), so this is a commit that came when it
+		 * could not, as while a catalog change is on its way through decoding.
+		 */
+		if (q->feed == NULL)
+			note_late(q, xid);
 		return;
+	}
 	/* A feed that let go of every change of this commit, each past what its client loaded, has nothing to answer for it: a read that loads one shows it. */
 	if (delta && q->feed && q->feed->ready && q->delta && !q->delta->rerun && !feed_kept(q, xid))
 		return;
@@ -6364,6 +6404,16 @@ batch_begin(MemoryContext batch)
 	/* On a standby, a commit a test makes now is replayed before the snapshot and decoded after it. */
 	if (in_recovery && kyber_decode_pause > 0)
 		DirectFunctionCall1(pg_sleep, Float8GetDatum(kyber_decode_pause / 1000.0));
+	/* On a primary, a commit a test makes now is shown by the snapshot and decoded after it. The activity counts the stops, so that a test can tell one from the next. */
+	if (!in_recovery && kyber_snapshot_pause > 0)
+	{
+		static int	pauses = 0;
+		char		activity[64];
+
+		snprintf(activity, sizeof(activity), "kyber.snapshot_pause %d", ++pauses);
+		pgstat_report_activity(STATE_RUNNING, activity);
+		DirectFunctionCall1(pg_sleep, Float8GetDatum(kyber_snapshot_pause / 1000.0));
+	}
 #endif
 	batch_snapshot = GetTransactionSnapshot();
 	batch_caught = NULL;
@@ -8704,6 +8754,10 @@ keep_result(LiveQuery *q, LiveResult *result)
 			kept->coltypes[i] = result->coltypes[i];
 		}
 	}
+	/* Its digest, which a body that leaves the result as it was carries too (name_late), and which the delta path keeps from here row by row. */
+	kept->xor = result->xor;
+	kept->first = result->first;
+	kept->last = result->last;
 	/* The delta path's seeds come out of the run's memory, which the next run resets, into the query's own, each row in the slot of its place. */
 	drop_seeds(kept, false);
 	kept->nslots = kept->nrows;
@@ -8714,9 +8768,6 @@ keep_result(LiveQuery *q, LiveResult *result)
 		kept->digests = palloc(sizeof(uint64) * kept->capacity);
 		memcpy(kept->digests, result->digests, sizeof(uint64) * result->nrows);
 		kyber_delta_copy_seed(q->kept->delta, result->nrows, result->keys, result->sort, result->sortnull, result->sec_keys, &kept->keys, &kept->sort, &kept->sortnull, &kept->sec_keys);
-		kept->xor = result->xor;
-		kept->first = result->first;
-		kept->last = result->last;
 		kept->delta_gen = result->delta_gen;
 		kept->bag = kyber_delta_nsort(q->kept->delta) == 0;
 	}
@@ -8817,6 +8868,65 @@ wake_clients(void)
 		return;
 	/* Progress listeners sleep here for deliveries as well as commits with no delivery. */
 	ConditionVariableBroadcast(&my_db->cv);
+}
+
+/*
+ * Names the commits a query's last run showed before decoding reached them (note_late), in a change of their own with no
+ * edits, to each subscription that has a result: a client waiting on one, or confirming its own write by it, hears of it.
+ * It carries the digest of the result the query holds, which it leaves as it was, as every result body does.
+ */
+static void
+name_late(void)
+{
+	ListCell   *lc;
+	bool		wrote = false;
+
+	foreach(lc, late_queries)
+	{
+		LiveQuery  *q = get_query(*(int64 *) lfirst(lc));
+		StringInfoData body;
+		SharedBody	one = NO_SHARED_BODY;
+		ListCell   *mc;
+
+		if (q == NULL || q->late == NIL)
+			continue;
+		if (!q->dead)
+		{
+			LiveResult	held;
+			LiveResult *digest = NULL;
+
+			if (q->result)
+			{
+				memset(&held, 0, sizeof(held));
+				held.nrows = q->result->nrows;
+				held.xor = q->result->xor;
+				held.first = q->result->first;
+				held.last = q->result->last;
+				digest = &held;
+			}
+			initStringInfo(&body);
+			appendStringInfoString(&body, "{\"edits\":[],");
+			txids_json(&body, q->late);
+			foreach(mc, q->members)
+			{
+				Sub		   *s = lfirst(mc);
+
+				/* One with no result yet gets its first from a run, which shows these. */
+				if (s->fresh)
+					continue;
+				(void) deliver(s, body.data, digest, false, &one);
+				wrote = true;
+			}
+			release_body(&one);
+			pfree(body.data);
+		}
+		list_free(q->late);
+		q->late = NIL;
+	}
+	list_free_deep(late_queries);
+	late_queries = NIL;
+	if (wrote)
+		wake_clients();
 }
 
 /* The soonest a query put off is due, 0 for none: the worker's wait ends then. */
@@ -16013,14 +16123,42 @@ run_batch(void)
 		}
 		MemoryContextSwitchTo(old);
 	}
-	/* A probe shows what the snapshot shows: every commit it shows must have reached its queries, or a state would hold half of one. */
+	/*
+	 * A probe shows what the snapshot shows: every commit it shows must have reached its queries, or a state would hold half of one. So must a run, to name every commit it shows. The core's ring waits for commits on their way, so without a probe it leaves them to name_late.
+	 */
 	feed_caught_up = false;
-	if (will_probe && !in_recovery)
+	if (!in_recovery && (will_probe || !using_core_ring))
 	{
 		bool		advanced = false;
 
 		feed_caught_up = probe_catch_up(&advanced, InvalidXLogRecPtr);
-		if (!feed_caught_up)
+		/*
+		 * A catalog change on its way through decoding: decoding cannot catch up with this snapshot until the batch has ended, and its runs would show commits it had not decoded without naming them. The batch waits for the next pass, which decodes first; for CATCH_UP_PASSES at most, since a change in every pass would hold every batch back, and then such a commit is named in a delivery of its own (name_late).
+		 */
+		if (!feed_caught_up && !using_core_ring && catch_up_waits < CATCH_UP_PASSES)
+		{
+			catch_up_waits++;
+			foreach(lc, dirty)
+			{
+				LiveQuery  *q = lfirst(lc);
+
+				if (q->delta)
+					q->delta->outcome = NULL;
+				if (q->kept)
+				{
+					q->kept->delta_batch = NIL;
+					q->kept->family = NIL;
+				}
+			}
+			batch_end(batch);
+			pgstat_report_activity(STATE_IDLE, NULL);
+			MemoryContextSwitchTo(outer);
+			MemoryContextDelete(batch);
+			list_free(dirty);
+			return true;
+		}
+		catch_up_waits = 0;
+		if (!feed_caught_up && will_probe)
 			foreach(lc, dirty)
 			{
 				DeltaQuery *d = ((LiveQuery *) lfirst(lc))->delta;
@@ -16032,11 +16170,16 @@ run_batch(void)
 					delta_revalidations++;
 				d->rerun = d->lost = true;
 			}
-		else
+		else if (feed_caught_up)
 			batch_caught = snap;
 		if (advanced)
 			ran = true;
 	}
+#if PG_VERSION_NUM >= 160000
+	/* So must a standby's run, which takes another snapshot for it (standby_caught_up), and one that still cannot catch up runs all the same and leaves them to name_late. A probe catches up in its own turn. */
+	else if (in_recovery && !will_probe && standby_caught_up(batch, &snap))
+		batch_caught = snap;
+#endif
 	foreach(lc, dirty)
 	{
 		LiveQuery	   *q = lfirst(lc);
@@ -17701,6 +17844,7 @@ kyber_worker_main(Datum arg)
 				scrubbing = false;
 			}
 		}
+		name_late();
 		/* Nothing came, and the time is free. */
 		if (!busy && scrub_due())
 			busy = true;

@@ -79,6 +79,8 @@ int			kyber_memory_faults = 0;
 int			kyber_probe_pause = 0;
 int			kyber_standby_pause = 0;
 int			kyber_decode_pause = 0;
+/* How long, in ms, a primary's worker stops before each batch transaction's snapshot: a commit that lands after decoding and before the snapshot, made certain. */
+int			kyber_snapshot_pause = 0;
 bool		kyber_catching_up = false;
 /* How many probes, after the worker starts or reloads, find a query they were to work out off the path, as a run earlier in the batch can leave it, and give way. */
 int			kyber_probe_faults = 0;
@@ -216,6 +218,10 @@ _PG_init(void)
 							"A build for tests only: how long, in ms, a standby's worker stops before each batch transaction's snapshot, and at the first change of each transaction it decodes to catch up with a probe's snapshot.",
 							"Lets a test have a commit replayed before the snapshot and decoded after it, and stand for a long decoding. Never in a release build.",
 							&kyber_decode_pause, 0, 0, PG_INT32_MAX, PGC_SUSET, GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE, NULL, NULL, NULL);
+	DefineCustomIntVariable("kyber.snapshot_pause",
+							"A build for tests only: how long, in ms, a primary's worker stops before each batch transaction's snapshot.",
+							"Lets a test commit something after the worker last decoded and before the batch's snapshot, which its runs then show. Never in a release build.",
+							&kyber_snapshot_pause, 0, 0, PG_INT32_MAX, PGC_SUSET, GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE, NULL, NULL, NULL);
 	DefineCustomIntVariable("kyber.probe_pause",
 							"A build for tests only: how long, in ms, the worker waits after a batch's snapshot before its probes look at the catalog.",
 							"Lets a test commit something between the two, as a busy server can. Never in a release build.",

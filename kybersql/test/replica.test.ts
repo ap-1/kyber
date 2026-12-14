@@ -709,8 +709,8 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
       }
       configure(`set kyber.decode_pause = ${pause}`);
       await until("the pause is enabled", async () => (await standby.query(`select 1 where current_setting('kyber.decode_pause') = '${pause}'`)).length > 0);
-      // The reload reruns every query, in a batch that stops too.
-      await live.sync();
+      // The reload reruns every query, in a batch that stops too, and again at each snapshot it takes to catch up with replay.
+      await live.sync({ timeout: 60_000 });
       // The probe's turn stops before its snapshot, which then shows a large transaction replayed meanwhile and not decoded yet.
       await sql.query("update decode_live set v = v + 1 where id = 2");
       await until("the turn stops before its snapshot", async () => (await state())?.wait_event === "PgSleep", 30_000);
@@ -732,6 +732,50 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
       await worker.end();
       await live.close();
       await sql.end();
+    }
+  });
+
+  // A standby's snapshot runs ahead of decoding, and a run names the commits that reached its query: so before it runs, decoding catches up with the snapshot, as for a probe. The fault build's pause before each batch's snapshot has a commit replayed then, which the run shows.
+  test("a commit a standby's run shows before decoding reaches it is named by the batch that shows it (KYBER_FAULTS)", { timeout: 180_000 }, async (t) => {
+    await standby.query("load 'kyber'");
+    if (!(await standby.query("select 1 where current_setting('kyber.decode_pause', true) is not null")).length)
+      return t.skip("needs KYBER_FAULTS to stop before a batch's snapshot");
+    const configure = (...settings: string[]) => run("psql", "-h", "/tmp", "-p", String(standbyPort), "-U", "postgres", "-d", "postgres", "-c", "load 'kyber'", ...settings.flatMap((s) => ["-c", "alter system " + s]), "-c", "select pg_reload_conf()");
+    const reset = () => configure("reset kyber.decode_pause", "reset kyber.delta_path", "reset kyber.rerun_max_share");
+    // Runs alone: a probe already catches up.
+    configure("set kyber.rerun_max_share = 100", "set kyber.delta_path = off");
+    const sql = client(primaryUrl, { max: 4, watchUrl: standbyUrl });
+    await sql.query("create table named_standby (id int primary key, v int not null) with (autovacuum_enabled = off)");
+    await sql.query("insert into named_standby values (1, 0)");
+    await replayed();
+    const text = "select id, v from named_standby where id = 1";
+    const live = await sql.watch<{ id: number; v: number }>(text, []);
+    const reader = new Reader(live);
+    const write = async (v: number) => (await sql.query<{ x: string }>("update named_standby set v = $1 where id = 1 returning pg_current_xact_id()::text as x", [v]))[0]!.x;
+    const worker = new Postgres(standbyUrl, { max: 1 });
+    const pausing = async () => (await worker.query("select 1 from pg_stat_activity where backend_type = 'kyber worker' and wait_event = 'PgSleep'")).length > 0;
+    try {
+      await live.sync();
+      configure("set kyber.decode_pause = 1000");
+      await until("the pause is enabled", async () => (await standby.query("select 1 where current_setting('kyber.decode_pause') = '1000'")).length > 0);
+      // The reload reruns every query, in a batch that stops too.
+      await live.sync();
+      const first = await write(1);
+      await until("the batch stops before its snapshot", pausing);
+      const second = await write(2);
+      await replayed();
+      await live.awaitTxId(second, { timeout: 30_000 });
+      await until("a batch names it", () => reader.batches.some((b) => b.txids.includes(second)), 10_000).catch(() => {});
+      const naming = reader.batches.filter((b) => b.txids.includes(second));
+      assert.equal(naming.length, 1, `${second} was named by ${naming.length} batches`);
+      assert.deepEqual(naming[0]!.value, [{ id: 1, v: 2 }], "the batch that names it is the one that shows it");
+      assert.deepEqual(naming[0]!.txids, [first, second]);
+    } finally {
+      reset();
+      await worker.end();
+      await live.close();
+      await reader.done;
+      await sql.query("drop table if exists named_standby");
     }
   });
 

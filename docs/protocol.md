@@ -160,7 +160,7 @@ Each `<sub>:<n>` gets a copy of the body at `<seq>`, with `n` replaced by its ow
 | `["a", i, row]` | Insert `row` at `i`, where `i` is at most the length |
 | `["m", from, to]` | Remove the row at `from`, then insert it at `to` |
 
-Rows match by their whole content, so an update arrives as a removal and an addition. Edits empty of changes mean commits reached the query and changed nothing. `txids` names the committed transactions this result is the first to show, as `pg_current_xact_id()::text` prints them.
+Rows match by their whole content, so an update arrives as a removal and an addition. Edits empty of changes mean commits reached the query and changed nothing, or that the result before them already showed the commits they name, which the worker decoded only after it ran. `txids` names the committed transactions this result is the first to name, as `pg_current_xact_id()::text` prints them, and the result shows each of them.
 
 **Errors and warnings.** Neither carries a result:
 

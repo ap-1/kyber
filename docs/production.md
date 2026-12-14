@@ -379,7 +379,7 @@ The fields to watch:
 | `feeds`, `feed_reads`, `feed_refills`, `feed_resets`, `feed_mismatches` | Live feeds open now; their reads, and the reads that loaded a feed whole again after a commit changed more rows than it held; the times a feed started over, its client reading again what it had; and chunks a client found to differ from a run, which take the statement off the delta path. `feed_mismatches` should stay at 0 |
 | `recycles`, `last_recycle` | Times the worker ended to give back memory Postgres keeps for good |
 | `batches`, `turns` | Batches the worker ran, and the transactions they ran in: one a batch on a primary, and on a standby one more after each run that calls a function of the database's own |
-| `conflicts`, `replay_waits`, `replay_misses` | On a standby: transactions a recovery conflict cancelled, whose queries ran again; probes that waited for replay to finish a record their snapshot may show; and of those, the ones it did not finish in time, whose queries ran |
+| `conflicts`, `replay_waits`, `replay_misses` | On a standby: transactions a recovery conflict cancelled, whose queries ran again; turns that waited for replay to finish a record their snapshot may show; and of those, the ones it did not finish in time, where a probe's query runs instead |
 | `loss_windows` | When preloaded: `commits` that did not wait for their flush, the flusher's `flushes`, and its pid, `flusher`, null while none runs |
 | `expiry` | When preloaded: this database's sweeper, `sweeper`, null while none runs, and the rows it has deleted since it started, `swept` |
 | `coalesced` | When preloaded: the bytes of coalesced writes `waiting` across the server, and the writes `written` and `dropped` since it started |

@@ -88,6 +88,8 @@ extern int kyber_probe_pause;
 extern int kyber_standby_pause;
 /* How long, on a standby, the worker stops before each batch transaction's snapshot and at the first change of each transaction it decodes to catch up with a probe's snapshot, from kyber.decode_pause, so that a test can have a commit replayed before the snapshot and decoded after it, and stand for a long decoding. */
 extern int kyber_decode_pause;
+/* How long a primary's worker stops before each batch transaction's snapshot, from kyber.snapshot_pause, so that a test can commit after decoding and before the snapshot. */
+extern int kyber_snapshot_pause;
 /* Whether a standby's worker decodes to catch up with a probe's snapshot, for kyber.decode_pause. */
 extern bool kyber_catching_up;
 /* How many probes of two or more queries find one of them off the path and give way, from kyber.probe_faults. */

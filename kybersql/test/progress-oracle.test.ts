@@ -226,8 +226,8 @@ describe("awaitTxId's oracle", { skip }, () => {
       if (setting === null) return t.skip("kyber was built without -DKYBER_FAULTS, which plants the fault this needs");
       await admin.query(`alter database ${name} set kyber.progress_faults = ${fault}`);
       try {
-        const { violations } = await oracle({ writers: 6, ops: 30, seed: 13, share });
-        assert.ok(violations.length > 0, "the planted fault went unnoticed");
+        const { violations, awaits, proved } = await oracle({ writers: 6, ops: 30, seed: 13, share });
+        assert.ok(violations.length > 0, `the planted fault went unnoticed: ${proved} of ${awaits} awaits were answered by a proof`);
       } finally {
         await admin.query(`alter database ${name} reset kyber.progress_faults`);
       }
