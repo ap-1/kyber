@@ -7323,16 +7323,21 @@ check_should_yield(void)
 
 #ifdef KYBER_FAULTS
 /*
- * A build for tests' pause (kyber.check_pause before a check reads its rows, kyber.family_pause after a family probe's pass reads its own), for its whole time. pg_usleep returns early at any signal: on x64 the pause of a check run right after another gave way often lasted a millisecond, so that check ended before a test could read that the change it gave way to was delivered first. A worker told to end stops pausing.
+ * A build for tests' pause (kyber.check_pause before a check reads its rows, kyber.family_pause after a family probe's pass reads its own), for its whole time. pg_usleep returns early at any signal: on x64 the pause of a check run right after another gave way often lasted a millisecond, so that check ended before a test could read that the change it gave way to was delivered first. A worker told to end stops pausing. A test sees it as kyber.probe_pause's: the setting's name as the activity, waiting as pg_sleep does.
  */
 static void
-fault_pause(int ms)
+fault_pause(int ms, const char *setting)
 {
 	TimestampTz until = TimestampTzPlusMilliseconds(GetCurrentTimestamp(), ms);
 	long		left;
 
+	if (ms <= 0)
+		return;
+	pgstat_report_activity(STATE_RUNNING, setting);
+	pgstat_report_wait_start(WAIT_EVENT_PG_SLEEP);
 	while (!ProcDiePending && (left = TimestampDifferenceMilliseconds(GetCurrentTimestamp(), until)) > 0)
 		pg_usleep(left * 1000L);
+	pgstat_report_wait_end();
 }
 #endif
 
@@ -12610,7 +12615,7 @@ delta_check(LiveQuery *q, MemoryContext batch)
 	AcceptInvalidationMessages();
 	before = invalidations;
 #ifdef KYBER_FAULTS
-	fault_pause(kyber_check_pause);
+	fault_pause(kyber_check_pause, "kyber.check_pause");
 #endif
 	initStringInfo(&readset);
 	in_delta_check = true;
@@ -15187,7 +15192,7 @@ probe_family(KeptPlan *k, LiveQuery *q, List *members, Snapshot snap, RowsDest *
 		ExecutorEnd(fqd);
 		FreeQueryDesc(fqd);
 #ifdef KYBER_FAULTS
-		fault_pause(kyber_family_pause);
+		fault_pause(kyber_family_pause, "kyber.family_pause");
 #endif
 		family_probes++;
 		check_rerun_limit();
@@ -17499,7 +17504,7 @@ again:
 				AcceptInvalidationMessages();
 				before = invalidations;
 #ifdef KYBER_FAULTS
-				fault_pause(kyber_check_pause);
+				fault_pause(kyber_check_pause, "kyber.check_pause");
 #endif
 				/* Checks, as delta_check's: what reaches each query stays what its last run recorded. */
 				in_delta_check = true;

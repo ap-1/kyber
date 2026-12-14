@@ -2709,10 +2709,10 @@ describe("the delta path", { skip }, () => {
     // A check in its time, a second after a change; then the scrub's, as soon as the worker is free, with the check in its time a minute off.
     // Each reads every row, more than a check reads before it looks for a commit. The third returns 100 rows, fewer than that, each after
     // a fifth of a millisecond of md5: only the timeout that looks every millisecond can stop it, preloaded on a primary from Postgres 15.
-    for (const { what, settings, before, rows } of [
-      { what: "a check in its time", settings: [], before: 1500, rows: "" },
-      { what: "the scrub's", settings: ["kyber.delta_check_seconds = 60", "kyber.delta_scrub_share = 50"], before: 500, rows: "" },
-      { what: "a check whose rows come slowly", settings: [], before: 1500, rows: "where owner in (19, 20) and length(md5(repeat(title, 20000))) > 0" },
+    for (const { what, settings, rows } of [
+      { what: "a check in its time", settings: [], rows: "" },
+      { what: "the scrub's", settings: ["kyber.delta_check_seconds = 60", "kyber.delta_scrub_share = 50"], rows: "" },
+      { what: "a check whose rows come slowly", settings: [], rows: "where owner in (19, 20) and length(md5(repeat(title, 20000))) > 0" },
     ]) {
       if (rows && (!preloaded || version < 150000)) {
         t.diagnostic(`${what}: skipped, since only a preloaded primary from Postgres 15 looks for a commit every millisecond`);
@@ -2726,14 +2726,22 @@ describe("the delta path", { skip }, () => {
       try {
         const live = await sql.watch(text, []);
         await live.sync();
-        await same(live, text, [], () => sql.query(`update ${tab} set title = 'checked' where id = 19`), delta, `${what}: a change by the path, whose check comes after`);
-        const a = await server();
-        await sleep(before);
+        // A change the path takes, then the commit once its check is seen in kyber.check_pause. A check that ended unseen, the test held up longer than the pause, is followed by another change's.
+        const pausing = async () => (await admin.query("select 1 from pg_stat_activity where datname = 'kyber_test_delta' and backend_type = 'kyber worker' and query = 'kyber.check_pause' and wait_event = 'PgSleep'")).length > 0;
+        let a: Server | undefined;
+        for (let i = 0; a === undefined; i++) {
+          const seen = await byPath((n) => sql.query(`update ${tab} set title = 'checked ${i}.${n}' where id = 19`), () => live.sync(), 1, `${what}: a change by the path, whose check comes after`);
+          let paused = false;
+          for (const deadline = Date.now() + 15_000; !(paused = await pausing()) && (await server()).delta_checks === seen.delta_checks && Date.now() < deadline; ) await sleep(10);
+          const now = await server();
+          if (paused && now.delta_checks === seen.delta_checks) a = now;
+          else assert.ok(i < 3, `${what}: its check seen in its pause, not ${now.delta_checks - seen.delta_checks} ended unseen`);
+        }
         await sql.query(`update ${tab} set title = 'while it is checked' where id = 20`);
         await live.sync({ timeout: 10_000 });
         const b = await server();
         assert.equal(b.delta_checks, a.delta_checks, `${what}: the commit was delivered before the check ended`);
-        assert.equal(b.deltas - a.deltas, 1, `${what}: by the path`);
+        assert.equal(b.deltas - a.deltas, 1, `${what}: by the path, not ${b.reruns - a.reruns} runs (${b.delta_revalidations - a.delta_revalidations} an invalidation's)`);
         let c = b;
         for (const deadline = Date.now() + 15_000; c.delta_checks === a.delta_checks && Date.now() < deadline; await sleep(50)) c = await server();
         assert.equal(c.delta_checks - a.delta_checks, 1, `${what}: the check ran whole once the worker was free`);
