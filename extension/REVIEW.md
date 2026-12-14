@@ -76,10 +76,13 @@ Almost any Postgres call can raise an ERROR, and `ereport` at any level can chec
 
 Mark a structure ready only after every call that fills it has returned. Some of Postgres's callers swallow an ERROR and carry on, and that leaves a half-made structure in use.
 
-- **Taught by:** a term was marked ready before its catalog reads. A rolled-back streamed transaction failed one of those reads, the reorder buffer took the failure for the rollback and carried on, and the next change called a null function pointer (ac6f175).
+- **Taught by:**
+  - A term was marked ready before its catalog reads. A rolled-back streamed transaction failed one of those reads, the reorder buffer took the failure for the rollback and carried on, and the next change called a null function pointer (ac6f175).
+  - A read set's intervals went into its table's tree before the rest of its indexing, and dropping its query took them out only once that indexing had finished. An error partway through `kyber_decoder_extend`, which the probe's catch carries on from, would have left intervals pointing at a freed read set, and the relations not reached yet with no read set at all. A review caught it before the range index shipped.
 - **Check:**
   - Each flag or count that says ready, registered or held is set after the last call that can raise.
   - Before calling through a function pointer, show that it cannot still be NULL.
+  - A drop finds what a half-finished registration linked by what it holds (`w->spans`, `w->counted`), not by a flag set at the end. Until the registration finishes, its query is reached by every change (`st->all`), never by none.
 
 ### What a catch block reads
 

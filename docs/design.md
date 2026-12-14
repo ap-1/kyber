@@ -323,7 +323,7 @@ Past the limit a new subscription is refused without running, with the reason. W
 
 A query's own memory is counted at each run; everything else by a walk of every memory context, once a second and whenever the queries have grown by a thirty-second of the limit. It costs 1.3 ms at 20,000 queries and lands within about 1% of the limit under a burst of subscriptions. Two things are outside the limit, each bounded by its own setting: the decoding of a transaction (`logical_decoding_work_mem`, shown as `decoding`), since a large transaction no query read must not end a query that grows; and one run in progress, which holds its rows' text, up to `kyber.max_result_bytes`, and the bodies it writes, at most about four times that. A batch holds one run's text at a time.
 
-Measured on Postgres 18.7 on an 8-vCPU Google Axion VM (`kybersql/bench/key-memory.ts`), `select id, pad from d where owner = $1 order by id` over rows of about 100 bytes (`10,000` reads `id > $1 … limit 10000`, whose read set has no index entries), bytes per live query from the worker's contexts, on the delta path and with `kyber.delta_path = off`, with the count the default limit holds:
+Measured on Postgres 18.7 on an 8-vCPU Google Axion VM (`kybersql/bench/key-memory.ts`), `select id, pad from d where owner = $1 order by id` over rows of about 100 bytes (`10,000` reads `id > $1 … limit 10000`, whose keys all lie in its own interval, so none is in the index by key), bytes per live query from the worker's contexts, on the delta path and with `kyber.delta_path = off`, with the count the default limit holds:
 
 | Rows in each result | Off the path | On it | Live queries in 64 MB, off, on |
 | --- | --- | --- | --- |
@@ -606,6 +606,15 @@ Each column's priority search tree splits intervals by their lower bound and kee
 
 A change looks up the new row's values and the old row's key, or the old row's values for a read set by whole rows. Each candidate is still checked whole by its own operators. A change the indexes cannot place (a column retyped since capture, an unchanged TOASTed value, a key that cannot be made) is checked against every read set on the relation.
 
+**A page is a window.** A page read in index order stops at its last row, and its read set says so, ties on the last value included:
+
+```sql
+select id, n from items where id > $1 order by id limit 50
+-- reads id > $1 and id <= the 50th row's id
+```
+
+A page under an equality on the index's earlier columns works the same way (`tenant = $1 and at > $2 order by at, id`). A row appended past every page reaches none of them. An interval over the key column holds every key its page read, so those keys stay out of the index by key. The interval costs a query about 260 bytes, where the keys of 10,000 rows took 368 KB in the index.
+
 A value taken for a non-match would be a missed update, so the index takes a type only where equal values have equal bytes:
 
 | Column | Indexed | Why |
@@ -645,6 +654,28 @@ Precision follows the plan, so a plan change can move a query from row-level to 
 Three of the twenty rounds with the new build read 0.16 to 0.18 ms: an autoanalyze fell in them, which then ran every query on the table again, as it no longer does. A write that reaches one query reran it once in every shape.
 
 Before the index, the same 10,000 cost 6.7 ms of worker CPU per write and 5.2 s to subscribe: every change was checked against every read set on its table, and every registration rebuilt the index. Before the wakeup below, the median was 12 ms, most of it the worker's wait between looks at the WAL.
+
+Range read sets were checked on every change before the tree. Measured on Postgres 18.7 on the same 8-vCPU VM (`kybersql/bench/matcher.ts`), 100,000 live queries, 200 single-row updates for each line (20 for the feed), each waited on before the next:
+
+| Read set | Write | Read sets checked, before and now | p99, before and now |
+| --- | --- | --- | --- |
+| A page of 50 over 300,000 rows | Past every page | 100,000, 0 | 948 ms, 0.23 ms |
+| A page of 50 over 300,000 rows | Into 13 pages | 100,000, 13 | 39.5 ms, 1.5 ms |
+| A date window | In none | 100,000, 0 | 31.0 ms, 0.23 ms |
+| A date window | In one | 100,000, 1 | 31.5 ms, 0.47 ms |
+| A page with no bound (`order by id limit $2`) | Past every page | 100,000, 0 | 36.7 ms, 0.23 ms |
+| A page with no bound | Into one | 100,000, 1 | 37.2 ms, 1.1 ms |
+
+The worker's CPU per append to the feed grew with the pages before, and is now below what its clock resolves over 20 writes:
+
+| Live queries | Before | Now |
+| --- | --- | --- |
+| 100 | 3.5 ms | under 0.5 ms |
+| 1,000 | 5.0 ms | under 0.5 ms |
+| 10,000 | 50 ms | under 0.5 ms |
+| 100,000 | 787 ms | under 0.5 ms |
+
+Without the bound at a page's last row, every page's interval holds an append, and the tree alone took 1.2 s of CPU per append at 100,000.
 
 **What a family gains.** The worker's CPU per rerun on Postgres 18, all-in (decoding, the run, the read set, the diff, the delivery), medians of three runs against the build without families, at a machine load of 200 to 260: 10,000 live queries of a join off the delta path, and a commit that makes 100 or 10,000 of them dirty; a burst is one write to a table every query joins. A family runs each query's own scan, so it merges what is around the scan, not the scan:
 
@@ -743,7 +774,7 @@ From commit to event, on the same machine: under 1 ms at the median (the commit 
 ## Tested
 
 - `extension/test/`, pg_regress on Postgres 14 to 19, through `kyber.subscribe` and `kyber.next`: what each shape of query returns or is refused for (a bitmap `AND` that stops early on a rerun's generic plan, enum and array keys among them), and which commits reach which queries. That includes a rollback, a date read under another `DateStyle`, a column retyped under a query, in the same transaction as a change to it, and a partition attached under one.
-- `kybersql/test/matcher.test.ts`, against a server: a write that reaches no query checks no read set, on `text`, `varchar` and compound indexes, and one that reaches a query reruns it. With `KYBER_ORACLE`, a fuzz writes values equal under each column's operator with other bytes (a nondeterministic collation, `citext`, `bpchar`, `numeric`, `interval`, floats, a domain, compressed and TOASTed text, compound indexes) and holds every result equal to a fresh run. A build with `-DKYBER_CHECK_INDEX` also checks, at every change, that the indexes left out no read set the change reaches.
+- `kybersql/test/matcher.test.ts`, against a server: a write that reaches no query checks no read set, on `text`, `varchar` and compound indexes, intervals and pages, and one that reaches a query reruns it. With `KYBER_ORACLE`, a fuzz writes values equal under each column's operator with other bytes (a nondeterministic collation, `citext`, `bpchar`, `numeric`, `interval`, floats, a domain, compressed and TOASTed text, compound indexes) and moves rows across the bounds of ranges and of pages read in index order, and holds every result equal to a fresh run. A build with `-DKYBER_CHECK_INDEX` also checks, at every change, that the indexes left out no read set the change reaches.
 - `kybersql/test/terms.test.ts`, against a server: a `timestamptz` against a `date` and a `timestamp` against a `timestamptz` under a query's time zone, with the terms beside such a comparison still narrowing the read set; and a term that raises as a commit is decoded (a composite given a column, an enum's label renamed in the writing transaction, a `LIKE` pattern `pg_trgm`'s index never had to check), after which the query is rerun or ends with Postgres's error, and a live query on another table keeps the same worker; and a term given more to work on than the plugin allows, or one that takes too long over a row, whose row counts as a match and goes to a run.
 - `kybersql/test/lockdown.test.ts`, against a server: a role a lock-down leaves out is refused with what to grant, a granted one runs as itself, `as_role` needs no grant of its own, a role that loses the grant or the membership it came by loses its live queries, each function the driver calls revoked alone, and the lock-down through `pg_dump` and `pg_restore`, `ALTER EXTENSION … UPDATE`, and `DROP` and `CREATE EXTENSION`; and `kyber.rerun_timeout` and `kyber.rerun_max_share` set for the role that subscribes and the role a query runs as, each only tightening, and neither liftable by a subscriber.
 - `kybersql/test/settings.test.ts`, against a server: a live query's rows held against a query in a session with the same settings: a role's `search_path` and a setting a policy reads, each level of `pg_db_role_setting` in a login's order, nothing of the bootstrap role's, a client's `connection` options and a URL's `options`, text settings (`DateStyle`, `IntervalStyle`, `extra_float_digits`, `bytea_output`, `lc_monetary`), and `ALTER ROLE` and `ALTER DATABASE` with no write, from this database and another, and a reload.
