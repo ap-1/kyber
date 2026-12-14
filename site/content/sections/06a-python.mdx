@@ -46,7 +46,7 @@ Changed(row={'id': 1, 'title': 'Write the quickstart'}, previous={'id': 1, 'titl
 Removed(row={'id': 2, 'title': 'Ship it'}, old_index=1)
 ```
 
-Each `Delivery` carries `events` (`Added`, `Changed`, `Removed`), the updated `rows`, `txids`, and a `resynced` flag after a worker restart or lost lease.
+Each `Delivery` carries `events` (`Added`, `Changed`, `Removed`), the updated `rows`, `txids`, and a `resynced` flag after a worker restart, a lost lease, or a repair (a body gone astray or a digest mismatch).
 
 ### Queries, ORMs, and RLS
 
@@ -77,4 +77,4 @@ with kybersql.Live(os.environ["DATABASE_URL"]) as live:
         print(delivery.events)
 ```
 
-The Python client is a preview: live feeds, standby read routing, and transaction proofs (available in the TypeScript client) are not yet implemented. See [`python/README.md`](https://github.com/reylosql/kyber/blob/main/python/README.md) for the full reference.
+The Python client is a preview: standby read routing and proofs (available in the TypeScript client) are not yet implemented. See [`python/README.md`](https://github.com/reylosql/kyber/blob/main/python/README.md) for the full reference.
