@@ -106,6 +106,37 @@ describe("the delta path's hazards", { skip }, () => {
     if (ring) assert.ok((await escalations()) > before, "its WatchLocks took the table whole");
   });
 
+  // What a probe reads beside its key's rows stays the query's until its next run: on the commit ring as WatchLocks, on logical decoding as its read set's. Probes that each read a partner none of it covers would hold more and more, so once they have added as much as the query's last run read, and a floor (256 WatchLocks, or 8 kB of read set), the query runs.
+  test("probes that keep reading new partners send their query to a run before what they add outgrows what its run read", async () => {
+    // Partners of about 530 bytes, 15 to a page, so that a WatchLock on each stays a lock on its row: 16 on a page take the page.
+    for (const s of ["create table wa_org (id int primary key, name text)", "create table wa_item (id int primary key, owner int, org int)", "create index on wa_item (owner)", "insert into wa_org select g, 'org ' || g || repeat('x', 500) from generate_series(1, 2000) g", "insert into wa_item select g, g % 50, g from generate_series(1, 500) g", "grant select on wa_org, wa_item to kyber_hazard_user", "analyze wa_org, wa_item"]) await sql.query(s);
+    const text = "select i.id, left(o.name, 12) as name from wa_item i join wa_org o on o.id = i.org where i.owner = 1 order by i.id";
+    const fresh = () =>
+      sql.transaction(async (tx) => {
+        for (const [k, v] of Object.entries(byIndex.settings)) await tx.query("select set_config($1, $2, true)", [k, v]);
+        await tx.query(`set local role ${byIndex.role}`);
+        return await tx.query(text);
+      });
+    const live = await sql.as(byIndex).watch(text, []);
+    await live.sync();
+    const a = await server();
+    const writes = 300;
+    for (let i = 0; i < writes; i++) {
+      await sql.query(`update wa_item set org = ${1000 + i} where id = 1`);
+      await live.sync();
+      if (i % 50 === 49) assert.deepEqual(live.data, await fresh(), `after ${i + 1} writes`);
+    }
+    assert.deepEqual(live.data, await fresh());
+    const b = await server();
+    const runs = b.reruns - a.reruns;
+    // Each write moves one row's partner, which its probe reads by key: a probe answers it, or a run once the probes' additions pass the bound, a hundred probes at least after the last.
+    assert.ok(runs >= 1, "a run took what the probes added anew");
+    assert.ok(runs <= writes / 100, `${runs} runs`);
+    assert.ok(b.deltas - a.deltas >= writes - runs, `${b.deltas - a.deltas} of ${writes} by the path`);
+    assert.equal(live.repairCount, 0);
+    await live.close();
+  });
+
   test("a new join partner is read, then changes", () =>
     scenario(
       ["create table o1 (id int primary key, name text)", "create table i1 (id int primary key, owner int, org int)", "create index on i1 (owner)", "insert into o1 values (1, 'one'), (2, 'two'), (3, 'three')", "insert into i1 select g, g % 3, 1 from generate_series(1, 30) g", "analyze o1, i1"],
