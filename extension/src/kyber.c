@@ -71,6 +71,8 @@ bool		kyber_qual_capture = true;
 int			kyber_delta_faults = 0;
 /* How long, in ms, a worker that is ending sleeps once it has given up its pid: a descheduled process, made long. */
 int			kyber_exit_delay = 0;
+/* Which part of a proof of progress the worker leaves out: 1 the wait for a commit to finish, 2 the queries still dirty, 3 the subscriptions put off. */
+int			kyber_progress_faults = 0;
 /* How many MB the worker loses outside any memory context each second, so that a test sees it notice. */
 int			kyber_memory_faults = 0;
 /* How long, in ms, the worker waits after a batch's snapshot before its probes look at the catalog: a commit that lands in between, made certain. */
@@ -192,6 +194,10 @@ _PG_init(void)
 							"A build for tests only: how many values the worker's delta path builds wrong, with digests that agree, after it starts or reloads.",
 							"Corrupts live query results on purpose, so that a test sees kyber.delta_check_seconds find and repair them. Never in a release build.",
 							&kyber_delta_faults, 0, 0, PG_INT32_MAX, PGC_SUSET, GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE, NULL, NULL, NULL);
+	DefineCustomIntVariable("kyber.progress_faults",
+							"A build for tests only: which part of a proof of progress the worker leaves out, 1 the wait for a commit to finish, 2 the queries still dirty, 3 the subscriptions put off.",
+							"Makes awaitTxId() resolve before a live query shows the transaction, so that a test sees its oracle notice. Never in a release build.",
+							&kyber_progress_faults, 0, 0, 3, PGC_SUSET, GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE, NULL, NULL, NULL);
 	DefineCustomIntVariable("kyber.exit_delay",
 							"A build for tests only: how long, in ms, a worker that is ending sleeps once it has given up its pid.",
 							NULL,

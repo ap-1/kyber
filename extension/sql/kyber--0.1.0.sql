@@ -33,7 +33,7 @@ CREATE FUNCTION kyber.unsubscribe(id bigint) RETURNS void
 
 CREATE FUNCTION kyber.next(channel bigint, after bigint, wait_ms integer, epoch bigint, until_lsn pg_lsn DEFAULT NULL, for_sub bigint DEFAULT NULL, OUT seq bigint, OUT sub bigint, OUT body text) RETURNS SETOF record
   AS 'MODULE_PATHNAME', 'kyber_next' LANGUAGE C VOLATILE;
-COMMENT ON FUNCTION kyber.next(bigint, bigint, integer, bigint, pg_lsn, bigint) IS 'The results of this channel''s live queries after seq, waiting up to wait_ms for one, or until the worker has written every result of every commit before until_lsn, of every live query on the channel or, given for_sub, of that subscription''s; acknowledges everything up to after';
+COMMENT ON FUNCTION kyber.next(bigint, bigint, integer, bigint, pg_lsn, bigint) IS 'The results of this channel''s live queries after seq, waiting up to wait_ms for one, or until the worker has written every result of every commit before until_lsn, of every live query on the channel or, given for_sub, of that subscription''s (a negative for_sub names subscription -for_sub and also asks the channel''s waiting reader to return); acknowledges everything up to after. With no until_lsn, a negative for_sub, -1 - (serial << 1 | wake), adds the worker''s proof of the commits its results show, once it is newer than serial, after the rows, and with wake set returns for one';
 
 CREATE FUNCTION kyber.position() RETURNS pg_lsn
   AS 'MODULE_PATHNAME', 'kyber_position' LANGUAGE C VOLATILE;

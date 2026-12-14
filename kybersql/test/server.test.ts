@@ -58,6 +58,48 @@ describe("on a server of its own", { skip }, () => {
     }
   });
 
+  // A build with -DKYBER_FAULTS plants a proof that counts a decoded commit before it has left the proc array: the await of a commit a synchronous standby holds is what must catch it.
+  test("a proof that counts a commit before it finishes is caught by the await of one held", async (t) => {
+    const local = { connection: { synchronous_commit: "local" } };
+    const admin = new Postgres(server.url, { max: 2, ...local });
+    const [{ setting }] = (await admin.query<{ setting: string | null }>("select current_setting('kyber.progress_faults', true) as setting")) as [{ setting: string | null }];
+    if (setting === null) {
+      await admin.end();
+      return t.skip("kyber was built without -DKYBER_FAULTS, which plants the fault this needs");
+    }
+    const database = new URL(server.url).pathname.slice(1);
+    await admin.query(`alter database "${database}" set kyber.progress_faults = 1`);
+    await admin.query(`select pg_terminate_backend(pid) from pg_stat_activity where datname = current_database() and backend_type = 'kyber worker'`);
+    const db = new Postgres(server.url, { max: 3, ...local });
+    const writer = new Postgres(server.url, { max: 1, connection: { synchronous_commit: "on" } });
+    let writing: Promise<unknown> = Promise.resolve();
+    const stopWaiting = () => admin.query("select pg_cancel_backend(pid) from pg_stat_activity where wait_event = 'SyncRep'");
+    try {
+      await admin.query("create table held_fault (id int primary key)");
+      const warm = await db.watch("select count(*)::int4 as n from held_fault where id < 0");
+      await warm.awaitTxId((await admin.query<{ x: string }>("insert into held_fault values (0) returning pg_current_xact_id()::text as x"))[0]!.x);
+      await admin.query("alter system set synchronous_standby_names = 'nobody'");
+      await admin.query("select pg_reload_conf()");
+      await sleep(300);
+      writing = writer.query("insert into held_fault values (1)").catch(() => {});
+      for (let i = 0; i < 100 && (await admin.query("select 1 from pg_stat_activity where wait_event = 'SyncRep'")).length === 0; i++) await sleep(20);
+      const [held] = await admin.query<{ x: string }>("select backend_xid::text as x from pg_stat_activity where wait_event = 'SyncRep'");
+      assert.ok(held);
+      await admin.query("insert into held_fault values (2)");
+      await warm.awaitTxId(held.x, { timeout: 2000 });
+      assert.deepEqual(await admin.query("select id from held_fault where id = 1"), [], "the planted fault: an await resolved for a commit no session sees yet");
+      await warm.close();
+    } finally {
+      await stopWaiting();
+      await writing;
+      await admin.query("alter system reset synchronous_standby_names");
+      await admin.query("select pg_reload_conf()");
+      await admin.query(`alter database "${database}" reset kyber.progress_faults`);
+      await admin.query("drop table if exists held_fault");
+      await Promise.all([writer.end(), db.end(), admin.end()]);
+    }
+  });
+
   test("a commit decoded before a rerun whose read set stays as it was, which its snapshot does not show, reaches the query", async () => {
     const local = { connection: { synchronous_commit: "local" } };
     const admin = new Postgres(server.url, { max: 2, ...local });

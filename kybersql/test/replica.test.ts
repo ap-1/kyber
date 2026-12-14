@@ -223,6 +223,36 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
     await standby.query("select kyber.unsubscribe($1)", [id]);
   });
 
+  test("on the standby, an await is answered by the standby's own proofs, and never before replay shows its commit", async () => {
+    const sql = client(primaryUrl, { max: 4, watchUrl: standbyUrl });
+    const live = await sql.watch<{ id: number; title: string }>("select id, title from items where owner = 7 order by id", [], { key: (r) => r.id });
+    const write = async (id: number, title: string) => ((await sql.query<{ x: string }>("update items set title = $2 where id = $1 returning pg_current_xact_id()::text as x", [id, title])) as [{ x: string }])[0].x;
+    const asked: string[] = [];
+    faults.status = (x) => asked.push(x);
+    try {
+      // The first await asks the primary, and nudges the standby's listener to be woken for proofs.
+      await live.awaitTxId(await write(1, "warm"), { timeout: 20_000 });
+      asked.length = 0;
+      for (let i = 0; i < 10; i++) await live.awaitTxId(await write(1, `unrelated ${i}`), { timeout: 20_000 });
+      assert.deepEqual(asked, [], "commits that reach no query of the standby's are answered by its proofs");
+      // With replay paused, the standby has not shown the commit, and nothing may say it has.
+      await standby.query("select pg_wal_replay_pause()");
+      let x = "";
+      try {
+        x = await write(7, "paused");
+        await assert.rejects(live.awaitTxId(x, { timeout: 500 }), /within 500 ms/);
+        assert.notEqual(live.data.find((r) => r.id === 7)?.title, "paused");
+      } finally {
+        await standby.query("select pg_wal_replay_resume()");
+      }
+      await live.awaitTxId(x, { timeout: 20_000 });
+      assert.equal(live.data.find((r) => r.id === 7)?.title, "paused");
+      await live.close();
+    } finally {
+      faults.status = undefined;
+    }
+  });
+
   test("reads on the standby: a write on the primary reaches it, sync waits for replay, and the transaction is named", async () => {
     const sql = client(primaryUrl, { max: 4, watchUrl: standbyUrl });
     const live = await sql.watch<{ id: number; title: string }>("select id, title from items where owner = 2 order by id", [], { key: (r) => r.id });

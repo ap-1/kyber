@@ -1434,9 +1434,22 @@ kyber_next(PG_FUNCTION_ARGS)
 	XLogRecPtr	until = PG_ARGISNULL(4) ? InvalidXLogRecPtr : PG_GETARG_LSN(4);
 	/* A driver that names the subscription it waits for is answered for that subscription alone. */
 	int64		for_sub = PG_NARGS() > 5 && !PG_ARGISNULL(5) ? PG_GETARG_INT64(5) : 0;
-	/* With no position, a negative for_sub asks for progress after serial -(for_sub + 1).
-	 * Older libraries ignore it. Ordinary SQL readers still see only deliveries. */
+	/*
+	 * Waiting for a position, a negative for_sub names subscription -for_sub and asks the channel's
+	 * reader to return, so that it reads again woken for proofs (kyber_channel_nudge). A driver
+	 * sends it only to a library that has sent it a proof.
+	 */
+	bool		nudge = !XLogRecPtrIsInvalid(until) && for_sub < 0 && for_sub != PG_INT64_MIN;
+	KyberChannel *first_channel = NULL;
+	uint64		nudges = 0;
+	/*
+	 * With no position, a negative for_sub, -1 - (serial << 1 | wake), asks for the worker's proof of
+	 * progress once it is newer than serial: on the reply it returns anyway, and with wake set, as a
+	 * reason to return. A library before this one ignores it.
+	 */
 	bool		listening = XLogRecPtrIsInvalid(until) && for_sub < 0;
+	uint64		known = listening ? ((uint64) -(for_sub + 1)) >> 1 : 0;
+	bool		wake_for_proof = listening && (((uint64) -(for_sub + 1)) & 1) != 0;
 	Progress	proof = {0};
 	bool		fresh = false;
 	int64		except[MAX_SUB_FLOORS];
@@ -1465,6 +1478,8 @@ kyber_next(PG_FUNCTION_ARGS)
 
 	require_shared();
 	refuse_in_worker();
+	if (nudge)
+		for_sub = -for_sub;
 	if (PG_ARGISNULL(0) || PG_ARGISNULL(1) || PG_ARGISNULL(2) || PG_ARGISNULL(3))
 		ereport(ERROR, (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED), errmsg("kyber.next takes a channel, a seq, a wait and an epoch")));
 	channel = PG_GETARG_INT64(0);
@@ -1500,8 +1515,8 @@ kyber_next(PG_FUNCTION_ARGS)
 		failure[0] = '\0';
 		if (db != NULL)
 			pg_atomic_write_u64(&db->client_seen, (uint64) GetCurrentTimestamp());
-		/* A client that waits for a position sleeps on what says the worker got further; any other, on its own channel. */
-		if (db != NULL && (listening || !XLogRecPtrIsInvalid(until)))
+		/* A client that waits for a position or a proof sleeps on what says the worker got further; any other, on its own channel. */
+		if (db != NULL && (wake_for_proof || !XLogRecPtrIsInvalid(until)))
 			ConditionVariablePrepareToSleep(&db->cv);
 		/* How far the worker got, read before the queue: every result before it is there. */
 		SpinLockAcquire(&shared->mutex);
@@ -1509,10 +1524,11 @@ kyber_next(PG_FUNCTION_ARGS)
 		ours = db != NULL && db->dboid == MyDatabaseId;
 		current = ours && db->pid != 0 ? db->epoch : 0;
 		processed = ours ? db->processed : InvalidXLogRecPtr;
+		fresh = false;
 		if (ours && listening)
 		{
 			proof = db->progress;
-			fresh = proof.serial > (uint64) -(for_sub + 1) && !db->floors_writing && proof.floors == db->floors_gen;
+			fresh = proof.serial > known && !db->floors_writing && proof.floors == db->floors_gen;
 			nsub_floors = db->nsub_floors;
 			sub_floors = db->sub_floors;
 		}
@@ -1582,6 +1598,13 @@ kyber_next(PG_FUNCTION_ARGS)
 		 * on results that will never come. It is told once.
 		 */
 		c = kyber_channel_touch(channel, after, role, true, &tell, &lease);
+		if (first_channel == NULL && c != NULL)
+		{
+			first_channel = c;
+			if (nudge)
+				kyber_channel_nudge(c);
+			nudges = kyber_channel_nudges(c);
+		}
 		if (tell)
 		{
 			Datum		values[3];
@@ -1669,7 +1692,11 @@ kyber_next(PG_FUNCTION_ARGS)
 				SubFloor	f = floors[i];
 
 				if (f.channel == channel && f.owner == role)
-					except[nexcept++] = f.sub;
+#ifdef KYBER_FAULTS
+					/* The planted bug: a query put off is not excepted. */
+					if (kyber_progress_faults != 3)
+#endif
+						except[nexcept++] = f.sub;
 			}
 			pg_memory_barrier();
 			SpinLockAcquire(&shared->mutex);
@@ -1681,8 +1708,8 @@ kyber_next(PG_FUNCTION_ARGS)
 		/* A client waits for a position: the worker looks at the WAL now rather than at its next tick. */
 		if (worker != NULL)
 			SetLatch(worker);
-		cv = !listening && XLogRecPtrIsInvalid(until) ? kyber_channel_cv(c) : &db->cv;
-		if (!listening && XLogRecPtrIsInvalid(until))
+		cv = !wake_for_proof && XLogRecPtrIsInvalid(until) ? kyber_channel_cv(c) : &db->cv;
+		if (!wake_for_proof && XLogRecPtrIsInvalid(until))
 			ConditionVariablePrepareToSleep(cv);
 		/*
 		 * A client waiting for a position is answered when the worker gets there, or at the end of its
@@ -1692,7 +1719,10 @@ kyber_next(PG_FUNCTION_ARGS)
 		expired = GetCurrentTimestamp() >= deadline;
 		if (XLogRecPtrIsInvalid(until) || caught_up || expired)
 			count = kyber_channel_read(c, channel, role, after, 1000, store, tupdesc, &last, &more);
-		if (count > 0 || expired || caught_up || fresh)
+		if (count > 0 || expired || caught_up || (fresh && wake_for_proof))
+			break;
+		/* Its client asked it back, to read woken for proofs, or its channel is another's now. */
+		if (listening && !wake_for_proof && (c != first_channel || kyber_channel_nudges(c) != nudges))
 			break;
 		{
 			long		left = (long) ((deadline - GetCurrentTimestamp()) / 1000);
@@ -1728,7 +1758,8 @@ kyber_next(PG_FUNCTION_ARGS)
 	}
 	/*
 	 * Asked for a position, the last row says how far the worker had gotten when these rows were
-	 * read: every result before it is among them, unless the limit cut them short.
+	 * read: every result before it is among them, unless the limit cut them short. A proof, read
+	 * before the rows, is of results every one of which is among them or was read before.
 	 */
 	if (fresh && !more)
 	{
@@ -12021,37 +12052,57 @@ read_database_owner(void)
 static Progress visible_commits;
 
 /*
- * A snapshot alone also shows aborted transactions as finished. Start instead with decoded
- * commits. A primary can decode one even before a synchronous standby answers. Its xid lock
- * goes only after it leaves the proc array AND sends invalidations (also COMMIT PREPARED).
- * Take a nonblocking session lock, since the worker is between transactions. A standby reads
- * only replayed records. Take in the invalidations AFTER this test, before publishing any bit.
+ * The commits a proof names: those decoded whose transactions have finished. A snapshot shows a
+ * rolled-back transaction as finished too, so a proof starts from decoded commits instead. On a
+ * primary a commit is decoded once its record is flushed, before it leaves the proc array (for as
+ * long as a synchronous standby takes to answer), and it sends its catalog messages after that; its
+ * lock on its own xid goes only once both are done, COMMIT PREPARED's too
+ * (FinishPreparedTransaction). So the worker takes that lock for a moment without waiting, as a
+ * session lock, since it is between transactions: a commit whose lock it cannot have is still
+ * finishing, and waits for a later pass. On a standby the worker reads only replayed records, whose
+ * commits are visible and whose messages are sent. The caller takes in the catalog's messages after
+ * this, before any proof names these commits.
  */
 static void
 collect_progress(void)
 {
-	uint64	   *pending;
+	KyberPending *pending;
+	int			kept = 0;
 	int			i;
 
 	if (!dctx)
 		return;
 	pending = kyber_decoder_pending(dctx);
-	for (i = 0; i < KYBER_PROOF_BITS; i++)
+	for (i = 0; i < pending->n; i++)
 	{
-		uint64		x = pending[i];
+		uint64		x = pending->xids[i];
 
-		if (!x)
-			continue;
 		if (!in_recovery)
 		{
 			LOCKTAG		tag;
 
 			SET_LOCKTAG_TRANSACTION(tag, (TransactionId) x);
-			if (LockAcquire(&tag, ShareLock, true, true) == LOCKACQUIRE_NOT_AVAIL)
-				continue;
-			LockRelease(&tag, ShareLock, true);
+#ifdef KYBER_FAULTS
+			/* The planted bug: a commit counts before it has left the proc array and sent its messages. */
+			if (kyber_progress_faults != 1)
+#endif
+			{
+				/* A full lock table answers not available, as a commit still finishing does, rather than raising and ending the worker. */
+#if PG_VERSION_NUM >= 180000
+				LockAcquireResult got = LockAcquireExtended(&tag, ShareLock, true, true, false, NULL, false);
+#else
+				LockAcquireResult got = LockAcquireExtended(&tag, ShareLock, true, true, false, NULL);
+#endif
+
+				if (got == LOCKACQUIRE_NOT_AVAIL)
+				{
+					/* Still finishing: it waits for a later pass, in its place. */
+					pending->xids[kept++] = x;
+					continue;
+				}
+				LockRelease(&tag, ShareLock, true);
+			}
 		}
-		pending[i] = 0;
 		if (x > visible_commits.newest)
 		{
 			uint64		d = x - visible_commits.newest;
@@ -12062,6 +12113,7 @@ collect_progress(void)
 		if (visible_commits.newest - x < KYBER_PROOF_BITS)
 			visible_commits.mask |= UINT64CONST(1) << (visible_commits.newest - x);
 	}
+	pending->n = kept;
 }
 
 /*
@@ -12383,9 +12435,14 @@ publish_progress(XLogRecPtr decoded)
 		advanced = true;
 	}
 	wanted = my_db->sync_wanted != InvalidXLogRecPtr;
+#ifdef KYBER_FAULTS
+	/* The planted bug: a proof while queries still owe a result. */
+	if (kyber_progress_faults == 2)
+		clean = true;
+#endif
 	/* Only the put-off subscriptions may still owe a result. Reissue the proof when one catches up. */
-	if (clean && my_db->sub_floors_all && visible_commits.mask &&
-		(visible_commits.newest != my_db->progress.newest || visible_commits.mask != my_db->progress.mask ||
+	if (clean && my_db->sub_floors_all &&
+		(my_db->progress.serial == 0 || visible_commits.newest != my_db->progress.newest || visible_commits.mask != my_db->progress.mask ||
 		 my_db->progress.floors != my_db->floors_gen))
 	{
 		visible_commits.serial++;

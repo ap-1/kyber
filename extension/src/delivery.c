@@ -104,6 +104,7 @@ struct KyberChannel
 	uint64		told;			/* the lease it was last told of having lost; 0 for never */
 	bool		waiting;		/* the worker holds a first result for room here: an acknowledgement wakes it */
 	int64		published;		/* through this seq, every publication is complete */
+	uint64		nudges;			/* counts the asks that its reader return, to read again as its client now wants (kyber_channel_nudge) */
 	TimestampTz seen;
 	dsa_pointer head;
 	dsa_pointer tail;
@@ -794,6 +795,7 @@ kyber_channel_touch(int64 channel, int64 after, Oid owner, bool reading, bool *t
 			c->told = c->lease;
 			c->waiting = false;
 			c->published = 0;
+			c->nudges = 0;
 			c->head = c->tail = InvalidDsaPointer;
 			c->bytes = 0;
 			/* None of the last channel's floors: generation 0 is no worker's, so this one has none until the worker sets its first. */
@@ -844,6 +846,27 @@ ConditionVariable *
 kyber_channel_cv(KyberChannel *c)
 {
 	return &c->cv;
+}
+
+/* Asks a reader waiting on the channel to return, so that its client can read again as it now wants. */
+void
+kyber_channel_nudge(KyberChannel *c)
+{
+	LWLockAcquire(&c->lock, LW_EXCLUSIVE);
+	c->nudges++;
+	LWLockRelease(&c->lock);
+	ConditionVariableBroadcast(&c->cv);
+}
+
+uint64
+kyber_channel_nudges(KyberChannel *c)
+{
+	uint64		n;
+
+	LWLockAcquire(&c->lock, LW_SHARED);
+	n = c->nudges;
+	LWLockRelease(&c->lock);
+	return n;
 }
 
 typedef struct BodyCopy

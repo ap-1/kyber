@@ -78,6 +78,8 @@ extern bool kyber_core_hooks_available(void);
 extern int kyber_delta_faults;
 extern int kyber_delta_faults_left;
 extern int kyber_exit_delay;
+/* Which part of a proof of progress the worker leaves out, from kyber.progress_faults. */
+extern int kyber_progress_faults;
 /* How many MB the worker loses outside any memory context each second, from kyber.memory_faults, so that a test sees it notice. */
 extern int kyber_memory_faults;
 /* How long the worker waits after a batch's snapshot before its probes look at the catalog, from kyber.probe_pause, so that a test can commit in between. */
@@ -162,8 +164,16 @@ extern void kyber_decoder_set(struct LogicalDecodingContext *ctx, int64 id, cons
 extern void kyber_decoder_drop(struct LogicalDecodingContext *ctx, int64 id);
 extern uint64 kyber_decoder_checks(struct LogicalDecodingContext *ctx);
 extern uint64 kyber_decoder_commits(struct LogicalDecodingContext *ctx);
+/* A proof names commits by full xid, bit i for newest - i. */
 #define KYBER_PROOF_BITS 64
-extern uint64 *kyber_decoder_pending(struct LogicalDecodingContext *ctx);
+/* Decoded commits not yet in a proof, at most this many: past it the oldest is left out, and its waiter asks the server. */
+#define KYBER_PROOF_PENDING 1024
+typedef struct KyberPending
+{
+	int			n;
+	uint64		xids[KYBER_PROOF_PENDING];
+} KyberPending;
+extern KyberPending *kyber_decoder_pending(struct LogicalDecodingContext *ctx);
 extern Size kyber_decoder_bytes(struct LogicalDecodingContext *ctx, int64 id);
 extern bool kyber_decoder_delta(struct LogicalDecodingContext *ctx, int64 id, const Oid *relids, int nrelids, int nkeys, const AttrNumber *keyatts, const Oid *keytypes);
 extern bool kyber_decoder_delta_sec(struct LogicalDecodingContext *ctx, int64 id, int sec_idx, const Oid *relids, int nrelids, int nkeys, const AttrNumber *keyatts, const Oid *keytypes);
@@ -359,6 +369,8 @@ extern void kyber_delivery_stats(uint64 *bytes, uint64 *request_bytes, uint64 *e
 extern KyberChannel *kyber_channel_touch(int64 channel, int64 after, Oid owner, bool reading, bool *tell, uint64 *lease);
 extern uint64 kyber_channel_told(int64 channel, Oid owner);
 extern ConditionVariable *kyber_channel_cv(KyberChannel *c);
+extern void kyber_channel_nudge(KyberChannel *c);
+extern uint64 kyber_channel_nudges(KyberChannel *c);
 extern int kyber_channel_read(KyberChannel *c, int64 channel, Oid owner, int64 after, int limit, Tuplestorestate *store, TupleDesc desc, int64 *last, bool *more);
 extern uint64 kyber_channel_lease(int64 channel, Oid owner);
 extern KyberRoom kyber_channel_room(int64 channel, Oid owner, uint64 lease, Size need);

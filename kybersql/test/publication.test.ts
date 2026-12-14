@@ -98,3 +98,33 @@ test("a list and its count, and both sides of transfers in a single live stateme
     await db.end();
   }
 });
+
+test("a transaction that writes two tables reaches both queries' handles before either handler runs", { skip }, async () => {
+  const db = new Postgres(url!, { max: 4 });
+  try {
+    await db.query("drop table if exists pub_left, pub_right");
+    await db.query("create table pub_left(id integer primary key, n integer)");
+    await db.query("create table pub_right(id integer primary key, n integer)");
+    await db.query("insert into pub_left values (1, 0)");
+    await db.query("insert into pub_right values (1, 0)");
+    const seen: [string, number, number][] = [];
+    const read = (side: string) => () => seen.push([side, left.data[0]!.n, right.data[0]!.n]);
+    const left = await db.watch<{ n: number }>("select n from pub_left where id = 1", [], { onValue: read("left") });
+    const right = await db.watch<{ n: number }>("select n from pub_right where id = 1", [], { onValue: read("right") });
+    for (let i = 1; i <= 30; i++) {
+      const x = await db.transaction(async (tx) => {
+        await tx.query("update pub_left set n = $1 where id = 1", [i]);
+        await tx.query("update pub_right set n = $1 where id = 1", [i]);
+        return (await tx.query<{ x: string }>("select pg_current_xact_id()::text as x"))[0]!.x;
+      });
+      await Promise.all([left.awaitTxId(x), right.awaitTxId(x)]);
+    }
+    // Each handler, on either side, read both handles' data from the same commit.
+    const after = seen.filter(([, l, r]) => l > 0 || r > 0);
+    assert.equal(after.length, 60);
+    for (const [side, l, r] of after) assert.equal(l, r, `the ${side} handler saw ${l} beside ${r}`);
+    await Promise.all([left.close(), right.close()]);
+  } finally {
+    await db.end();
+  }
+});
