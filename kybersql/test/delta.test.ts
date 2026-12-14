@@ -10,7 +10,7 @@ import { dropWithWorker, liveSkip, Reader, sleep } from "./helpers.ts";
 const url = process.env.KYBER_TEST_PG;
 const skip = await liveSkip(url);
 
-type Server = { worker: number; memory: number; queries: number; subscriptions: number; reruns: number; deltas: number; delta_queries: number; delta_breaks: number; delta_rests: number; delta_returns: number; delta_checks: number; delta_mismatches: number; delta_revalidations: number; probes: number; probe_ms: number; probe_wait_ms: number; run_ms: number; run_wait_ms: number; probation_passes: number; probation_failures: number; off_path: number; off_path_statements: { statement: string; why: string }[]; scrubs: number; families: number; family_probes: number; family_probe_queries: number };
+type Server = { worker: number; memory: number; queries: number; subscriptions: number; reruns: number; deltas: number; delta_queries: number; delta_breaks: number; delta_rests: number; delta_returns: number; delta_checks: number; delta_mismatches: number; delta_revalidations: number; probes: number; probe_ms: number; probe_wait_ms: number; run_ms: number; run_wait_ms: number; probation_passes: number; probation_failures: number; off_path: number; off_path_statements: { statement: string; why: string }[]; scrubs: number; families: number; family_probes: number; family_probe_queries: number; member_seeds: number };
 
 describe("the delta path", { skip }, () => {
   const share = 25;
@@ -3184,6 +3184,14 @@ describe("the delta path", { skip }, () => {
       await same(live, big, [], () => sql.query("update delta_cm_big set v = 1 where id = 59995"), rerun, "the first update, its table's map too dear to have made: a run, which the map is made after");
       await same(live, big, [], () => sql.query("update delta_cm_big set v = 59999 where id = 59995"), delta, "and again, by the map");
     });
+    // A table that logs its rows whole needs no map: every update and deletion of it holds the old values.
+    await sql.query("alter table delta_cm_notes replica identity full");
+    const seeds = (await server()).member_seeds;
+    await watching(whole, exists, async (live) => {
+      await same(live, exists, [], () => sql.query("update delta_cm_notes set v = 61 where id = 6"), delta, "an update logged whole");
+      await same(live, exists, [], () => sql.query("delete from delta_cm_notes where id = 36"), delta, "a deletion logged whole");
+    });
+    assert.equal((await server()).member_seeds, seeds, "no map made of a table that logs its rows whole");
   });
 
   test("a UNION ALL: a change to any arm's table probes its key in every arm, and the rows of other arms under that key come back as they were", async () => {

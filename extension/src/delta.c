@@ -68,6 +68,13 @@
 #include "held.h"
 #include "packed.h"
 
+/* Whether every update and deletion of a table logs its old row whole: its identity is FULL, and it is no partitioned table, whose partitions' identities are their own. */
+static inline bool
+logs_whole(Relation rel)
+{
+	return rel->rd_rel->relkind != RELKIND_PARTITIONED_TABLE && rel->rd_rel->relreplident == REPLICA_IDENTITY_FULL;
+}
+
 /* A joined table whose changes are also probed instead of rerunning the statement whole. */
 typedef struct DeltaSecondary
 {
@@ -102,7 +109,7 @@ typedef struct DeltaSecondary
 	List	   *corrinner;		/* this table's side of each, an expression of its column at corrrt */
 	int			corrrt;			/* its range table index in the sublink's query */
 	bool		corr_in_identity;	/* each column is the replica identity's: an update that logs no old row kept them */
-	bool		corr_logged;	/* an old row holds the columns: they are the identity's, or the identity is FULL */
+	bool		corr_logged;	/* an old row holds the columns: they are the identity's, or the table logs its rows whole (logs_whole) */
 	/*
 	 * An equality that came from an IN's comparison where the IN sits outside a positive qual (positive_sublinks): under NOT, in a target, in an argument, where false and null tell rows apart. A null among the sublink's values makes the IN null for every driving row it finds no equal of, so a change with one runs (null_reaches_all); and a driving row whose side of the equality is null reads false while the values are empty and null once they are not, so every change probes those rows beside the equal ones (corrnulls).
 	 */
@@ -1486,7 +1493,7 @@ classify_sublinks(DeltaPlan *p, Query *q)
 					in_identity |= s.keyatts[j] == s.corratts[i];
 				s.corr_in_identity &= in_identity;
 			}
-			s.corr_logged = s.corr_in_identity || rel->rd_rel->relreplident == REPLICA_IDENTITY_FULL;
+			s.corr_logged = s.corr_in_identity || logs_whole(rel);
 			if (!s.corr_in_identity)
 				s.corrq = copyObject(sub);
 			p->sec[p->nsec++] = s;
@@ -1736,9 +1743,9 @@ classify_images(DeltaPlan *p, Query *q)
 				s.relid = rte->relid;
 				s.keyindex = identity;
 				s.desc = CreateTupleDescCopyConstr(RelationGetDescr(rel));
-				s.corr_logged = s.corr_in_identity || rel->rd_rel->relreplident == REPLICA_IDENTITY_FULL;
-				/* The statement its map is made from (kyber_corr_stmt) reads this table alone, as the statement reads it. A table that logs every old row whole has no use for one; a partitioned table's partitions each log as they are set to. */
-				if (!s.corr_in_identity && !(s.corr_logged && rel->rd_rel->relkind != RELKIND_PARTITIONED_TABLE))
+				s.corr_logged = s.corr_in_identity || logs_whole(rel);
+				/* The statement its map is made from (kyber_corr_stmt) reads this table alone, as the statement reads it. A table that logs every old row whole has no use for one (logs_whole). */
+				if (!s.corr_logged)
 				{
 					s.corrq = table_alone(q, rt);
 					s.corrrt = 1;
@@ -2779,7 +2786,7 @@ classify_union_distinct(DeltaPlan *p, Query *q, List *arms)
 					in_identity |= sec->keyatts[j] == sec->corratts[i];
 				sec->corr_in_identity &= in_identity;
 			}
-			sec->corr_logged = sec->corr_in_identity || rel->rd_rel->relreplident == REPLICA_IDENTITY_FULL;
+			sec->corr_logged = sec->corr_in_identity || logs_whole(rel);
 			sec->corrrt = ref->rtindex;
 			if (!sec->corr_in_identity)
 				sec->corrq = copyObject(sub);
@@ -3594,7 +3601,7 @@ driving_unchanged(DeltaPlan *p)
 		same = srel->rd_rel->relpersistence == RELPERSISTENCE_PERMANENT &&
 			(srel->rd_rel->relkind == RELKIND_PARTITIONED_TABLE || !(inh && srel->rd_rel->relhassubclass)) &&
 			identity_index(srel) == sec->keyindex && same_shape(sec->desc, RelationGetDescr(srel)) &&
-			(!(sec->sublink || sec->union_key) || sec->corr_logged == (sec->corr_in_identity || srel->rd_rel->relreplident == REPLICA_IDENTITY_FULL));
+			(!(sec->sublink || sec->union_key) || sec->corr_logged == (sec->corr_in_identity || logs_whole(srel)));
 		if (same)
 		{
 			List	   *srels = driving_relations(srel, sec->nkeys, sec->keyatts, NULL);
@@ -6023,11 +6030,11 @@ kyber_members_change(DeltaPlan *p, KyberMembers *members, KyberChange *c)
 	return ok;
 }
 
-/* Whether a secondary is a sublink's table whose old rows' values a map can say, where the log does not. */
+/* Whether a secondary is a sublink's table whose old rows' values a map can say, where the log does not: never where the log holds them for every change (corr_logged). */
 bool
 kyber_delta_sec_mappable(DeltaPlan *p, int sec_idx)
 {
-	return (p->sec[sec_idx].sublink || p->sec[sec_idx].union_key) && !p->sec[sec_idx].corr_in_identity && p->sec[sec_idx].corrq != NULL;
+	return (p->sec[sec_idx].sublink || p->sec[sec_idx].union_key) && !p->sec[sec_idx].corr_logged && p->sec[sec_idx].corrq != NULL;
 }
 
 static void
