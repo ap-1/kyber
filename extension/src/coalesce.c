@@ -1833,7 +1833,6 @@ prepare_table(ApplyTable *t, Oid *opfamilies, Oid *opcintypes)
 	SPI_keepplan(t->remove);
 }
 
-static bool passing(ErrorData *e);
 
 /*
  * Prepares a table's statements, which a table can refuse, as one with rules does INSERT … ON
@@ -1876,7 +1875,7 @@ prepare_in_subtransaction(ApplyTable *t, Oid *opfamilies, Oid *opcintypes)
 			SPI_freeplan(t->remove);
 		t->upsert = NULL;
 		t->remove = NULL;
-		if (passing(e))
+		if (kyber_error_passes(e))
 		{
 			t->busy = true;
 			t->kept_why = MemoryContextStrdup(apply_cxt, e->message);
@@ -2226,17 +2225,6 @@ write_one(Applied *a)
 	}
 }
 
-/* An error that may pass, which is no refusal of the write: the write is kept for the sweeper's next try. */
-static bool
-passing(ErrorData *e)
-{
-	int			category = ERRCODE_TO_CATEGORY(e->sqlerrcode);
-
-	return category == ERRCODE_TRANSACTION_ROLLBACK || category == ERRCODE_OPERATOR_INTERVENTION ||
-		category == ERRCODE_INSUFFICIENT_RESOURCES || category == ERRCODE_SYSTEM_ERROR ||
-		e->sqlerrcode == ERRCODE_LOCK_NOT_AVAILABLE || e->sqlerrcode == ERRCODE_QUERY_CANCELED;
-}
-
 /*
  * Writes the live writes from first to the end in one subtransaction, or only first's where alone.
  * Returns the error that rolled it back, or NULL.
@@ -2366,7 +2354,7 @@ write_all(Applied *writes, int n)
 			writes[i].state = W_WRITTEN;
 			continue;
 		}
-		if (passing(e))
+		if (kyber_error_passes(e))
 		{
 			writes[i].state = W_KEPT;
 			t->kept++;

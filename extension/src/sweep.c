@@ -993,17 +993,26 @@ log_due(Oid relid)
 	return true;
 }
 
-/* A row's own refusal, which holds that row alone: a foreign key that does not cascade, a constraint, a trigger that raises. */
-static bool
-refused_row(ErrorData *edata)
+/*
+ * An error that may pass, which no row or write of the sweeper's brought about: the table is tried
+ * again, or the write kept, for the next sweep. Any other is that row's or that write's refusal,
+ * which holds it alone: a foreign key that does not cascade, a constraint, a trigger that fails,
+ * whatever its SQLSTATE.
+ */
+bool
+kyber_error_passes(ErrorData *e)
 {
-	return ERRCODE_TO_CATEGORY(edata->sqlerrcode) == ERRCODE_INTEGRITY_CONSTRAINT_VIOLATION || edata->sqlerrcode == ERRCODE_RAISE_EXCEPTION;
+	int			category = ERRCODE_TO_CATEGORY(e->sqlerrcode);
+
+	return category == ERRCODE_TRANSACTION_ROLLBACK || category == ERRCODE_OPERATOR_INTERVENTION ||
+		category == ERRCODE_INSUFFICIENT_RESOURCES || category == ERRCODE_SYSTEM_ERROR ||
+		e->sqlerrcode == ERRCODE_LOCK_NOT_AVAILABLE || e->sqlerrcode == ERRCODE_QUERY_CANCELED;
 }
 
 /*
  * Runs one statement of the delete in a subtransaction, and returns the rows it deleted. A row's own
- * refusal is returned in *refusal, the subtransaction rolled back; any other error is raised, as it
- * holds back every row alike (a cancel, a lock timeout, a privilege).
+ * refusal is returned in *refusal, the subtransaction rolled back; an error that may pass is raised,
+ * as it holds back every row alike (a cancel, a lock timeout, a deadlock).
  */
 static uint64
 delete_in_subtransaction(const char *sql, int nargs, Oid *types, Datum *values, ErrorData **refusal)
@@ -1040,7 +1049,7 @@ delete_in_subtransaction(const char *sql, int nargs, Oid *types, Datum *values, 
 		CurrentResourceOwner = owner;
 	}
 	PG_END_TRY();
-	if (edata != NULL && !refused_row(edata))
+	if (edata != NULL && kyber_error_passes(edata))
 		ReThrowError(edata);
 	*refusal = edata;
 	return deleted;

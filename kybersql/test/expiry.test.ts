@@ -616,6 +616,39 @@ describe("expiry and connections", { skip, concurrency: false }, () => {
     await admin.query("select kyber.expiry('ex_vetoed', null)");
   });
 
+  test("a trigger that fails an assertion, raises a code of its own or divides by zero holds its own row alone, a proxy's too", async () => {
+    await admin.query("create table ex_failing (id int primary key, ends timestamptz not null)");
+    await admin.query("create index on ex_failing (ends)");
+    await admin.query(`create function ex_fail() returns trigger language plpgsql as $$ begin
+      assert old.id <> 3, 'row 3 stays';
+      if old.id = 5 then raise sqlstate 'KB001' using message = 'row 5 stays'; end if;
+      perform 1 / (old.id - 7);
+      return old;
+    end $$`);
+    await admin.query("create trigger ex_fail before delete on ex_failing for each row execute function ex_fail()");
+    await admin.query("insert into ex_failing select g, now() + interval '1 hour' from generate_series(1, 10) g");
+    await admin.query("select kyber.expiry('ex_failing', 'ends')");
+    await admin.query("update ex_failing set ends = now() - interval '1 second'");
+    await until("every row but the three the trigger holds", 5000, async () => (await count(admin, "ex_failing")) === 3);
+    assert.deepEqual(await admin.query("select id from ex_failing order by id"), [{ id: 3 }, { id: 5 }, { id: 7 }]);
+    await admin.query("drop trigger ex_fail on ex_failing");
+    await until("the held rows once free", 5000, async () => (await count(admin, "ex_failing")) === 0);
+    await admin.query("select kyber.expiry('ex_failing', null)");
+
+    // A row that cascades from a connection, whose trigger fails: its proxy stays, and every other lapses.
+    await admin.query("create table ex_audited (connection_id uuid references kyber.connections (id) on delete cascade, kept bool)");
+    await admin.query("create function ex_audit() returns trigger language plpgsql as $$ begin assert not old.kept; return old; end $$");
+    await admin.query("create trigger ex_audit before delete on ex_audited for each row execute function ex_audit()");
+    const [{ token: kept }] = (await admin.query<{ token: string }>("select kyber.open_proxy('1 second') as token")) as [{ token: string }];
+    const [{ token: lapsing }] = (await admin.query<{ token: string }>("select kyber.open_proxy('1 second') as token")) as [{ token: string }];
+    await admin.query("insert into ex_audited select id, true from kyber.open_connection($1)", [kept]);
+    await admin.query("insert into ex_audited select id, false from kyber.open_connection($1)", [lapsing]);
+    await until("the other proxy lapsed", 5000, async () => (await count(admin, "kyber.proxies")) === 1);
+    assert.deepEqual(await admin.query("select kept from ex_audited"), [{ kept: true }]);
+    await admin.query("drop table ex_audited");
+    await until("the kept proxy once free", 5000, async () => (await count(admin, "kyber.proxies")) === 0);
+  });
+
   test("a deadlock between the sweeper and a client's statement ends the sweeper's delete, not the statement", async () => {
     await admin.query("create table ex_dropped (connection_id uuid references kyber.connections (id))");
     // The sweeper's delete holds kyber.connections half a second before it checks the foreign key: the DROP below waits first, as it did once on a slow runner.

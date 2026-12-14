@@ -217,6 +217,7 @@ extern bool kyber_any_coalesced(void);
 extern void kyber_sweep_init(void);
 extern void kyber_sweep_json(StringInfo s);
 extern void kyber_want_sweeper(Oid dboid);
+extern bool kyber_error_passes(ErrorData *e);
 
 /* coalesce.c: a coalesced table's writes, held and written once per window by its database's sweeper */
 extern bool kyber_in_sweeper;
