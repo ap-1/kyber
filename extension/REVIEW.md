@@ -262,6 +262,20 @@ A `ctid` names a row only while a snapshot that shows the row is held. After tha
 - **Taught by:** the sweeper remembers the rows that refused from one sweep to the next. Kept by their place alone, a row written later in a held row's place would have been left out of the delete, and its expiry held back for up to a minute. Designing it found this before it shipped.
 - **Check:** anything that keeps a `ctid` past the transaction that read it keeps the row's `xmin` too, and each statement that uses it matches both and repeats the condition the row was chosen by (`retry_held`). A rewrite (`CLUSTER`, `VACUUM FULL`) moves rows and keeps their `xmin`, so that repeated condition is what keeps such a statement right.
 
+### What a run's WatchLocks cover
+
+On the commit ring, a change reaches a query through the WatchLocks its last run took. Postgres takes them only where a scan locks, and some scans read more than they lock.
+
+- **Taught by:** on the ring, three changes went unheard and a family's result came out wrong (cfc0de3a):
+  - A row the filter refused was updated without touching an index. The lock on its old version is not on its new one.
+  - A family's later queries rescan, and a rescan takes no table lock. A TID scan locks only the rows it found.
+  - An index scan that found nothing locks the index alone, so its table looked unread.
+  - A family's runs were captured as on logical decoding, with no filter and no whole tables, and a hash join came out wrong.
+- **Check:**
+  - A new kind of scan, or a scan run again, says what it locks: rows, pages, the table or nothing (`kyber_capture_whole_rels`).
+  - A table is compared with a run's tables (`watched_rels`) as the table, never its index.
+  - A row the filter refuses keeps its key until the next run wherever the scan could have read it (`hybrid_filter_read`).
+
 ## Values and arguments
 
 A `Datum` carries no type, and an argument or field can be NULL or never set. These rules are about checking before reading.
