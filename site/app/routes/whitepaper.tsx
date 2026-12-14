@@ -5,24 +5,34 @@ import { AlertTriangle, Database, Info, Plug, Scale } from 'lucide-react';
 import { use, useEffect, useState, type ReactNode } from 'react';
 import type { Route } from './+types/whitepaper';
 import { Brand } from '@/components/brand';
+import { sectionLinkUrl } from '@/components/heading';
 import { getMDXComponents } from '@/components/mdx';
+import { useSectionParam } from '@/components/use-section-param';
 import site from '@/docs.config';
+import { pageOgImage } from '@/lib/og-url.server';
 import '@/components/whitepaper.css';
 
 export async function loader() {
-  return pageLoader({ params: { slug: 'whitepaper' } });
+  const [data, image] = await Promise.all([
+    pageLoader({ params: { slug: 'whitepaper' } }),
+    pageOgImage('/og/whitepaper.png', 'app/routes/og-whitepaper.tsx'),
+  ]);
+  return { ...data, image };
 }
 
 export function meta({ loaderData }: Route.MetaArgs): Route.MetaDescriptors {
   if (!loaderData) return [];
-  return siteMeta(site, {
-    title: `Whitepaper — ${site.name}`,
-    description: loaderData.description,
-    url: `${site.url}/whitepaper`,
-    markdown: loaderData.markdown,
-    image: loaderData.image,
-    type: 'article',
-  });
+  return siteMeta(
+    { ...site, ogAlt: 'Kyber: A reactivity engine for live queries in Postgres' },
+    {
+      title: `Whitepaper — ${site.name}`,
+      description: loaderData.description,
+      url: `${site.url}/whitepaper`,
+      markdown: loaderData.markdown,
+      image: loaderData.image,
+      type: 'article',
+    },
+  );
 }
 
 function GitHubIcon() {
@@ -73,7 +83,46 @@ function ThemeToggle() {
   );
 }
 
+function WpHeading({
+  as: As,
+  id,
+  children,
+  ...rest
+}: React.ComponentProps<'h2'> & { as: 'h2' | 'h3' }) {
+  const [copied, setCopied] = useState(false);
+
+  if (!id) return <As {...rest}>{children}</As>;
+
+  const onClick = (event: React.MouseEvent<HTMLAnchorElement>) => {
+    if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    const sel = window.getSelection()?.toString();
+    if (sel && sel.length > 0) return;
+    event.preventDefault();
+    const href = sectionLinkUrl(id);
+    document.getElementById(id)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    void navigator.clipboard
+      ?.writeText(href)
+      .then(() => {
+        setCopied(true);
+        setTimeout(() => setCopied(false), 1500);
+      })
+      .catch(() => {});
+  };
+
+  return (
+    <As id={id} {...rest}>
+      <a className="wp-heading-link" href={`/whitepaper?section=${id}#${id}`} onClick={onClick}>
+        {children}
+        <span className="wp-heading-hash" aria-hidden="true">
+          {copied ? '✓' : '#'}
+        </span>
+      </a>
+    </As>
+  );
+}
+
 export default function Whitepaper({ loaderData }: Route.ComponentProps) {
+  useSectionParam();
   const files = use(loadPage(loaderData.path));
   const toc = files.flatMap((file) => file.toc).filter((item) => item.depth <= 2);
   const [activeId, setActiveId] = useState<string>(toc[0]?.url.slice(1) ?? '');
@@ -131,30 +180,8 @@ export default function Whitepaper({ loaderData }: Route.ComponentProps) {
         </aside>
       );
     },
-    h2: ({ id, children, ...rest }: React.ComponentProps<'h2'>) => (
-      <h2 id={id} {...rest}>
-        {id ? (
-          <a className="wp-heading-link" href={`#${id}`}>
-            {children}
-            <span className="wp-heading-hash" aria-hidden="true">#</span>
-          </a>
-        ) : (
-          children
-        )}
-      </h2>
-    ),
-    h3: ({ id, children, ...rest }: React.ComponentProps<'h3'>) => (
-      <h3 id={id} {...rest}>
-        {id ? (
-          <a className="wp-heading-link" href={`#${id}`}>
-            {children}
-            <span className="wp-heading-hash" aria-hidden="true">#</span>
-          </a>
-        ) : (
-          children
-        )}
-      </h3>
-    ),
+    h2: (props: React.ComponentProps<'h2'>) => <WpHeading as="h2" {...props} />,
+    h3: (props: React.ComponentProps<'h3'>) => <WpHeading as="h3" {...props} />,
   };
 
   return (

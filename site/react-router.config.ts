@@ -3,5 +3,13 @@ import { docsPrerender } from 'docs-kit/routes';
 
 export default {
   ssr: false,
-  prerender: ['/', '/docs', '/whitepaper', ...docsPrerender({ page: false, sitemap: 'routes/sitemap.ts', manifest: false }), '/opengraph-image.png'],
+  prerender: [
+    '/',
+    '/docs',
+    '/whitepaper',
+    ...docsPrerender({ page: false, sitemap: 'routes/sitemap.ts', manifest: false }),
+    '/opengraph-image.png',
+    '/og/docs.png',
+    '/og/whitepaper.png',
+  ],
 } satisfies Config;
