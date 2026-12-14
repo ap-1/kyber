@@ -151,3 +151,144 @@ html #nd-page .prose :where(code):not(:where(pre code, [class~='not-prose'], [cl
 [data-toc-popover] code {
   white-space: nowrap;
 }
+
+/* ── Single-page /docs layout: top bar + docs left, table of contents right ── */
+.kd-docs-nav {
+  border-bottom: 1px solid var(--color-fd-border);
+  background: var(--color-fd-background);
+}
+
+.kd-docs-nav-inner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  max-width: calc(var(--dk-column) + 4rem + 268px);
+  margin: 0 auto;
+  padding: 0 1.25rem;
+  height: 3.5rem;
+}
+
+@media (min-width: 80rem) {
+  .kd-docs-nav-inner {
+    padding: 0 2rem;
+  }
+}
+
+.kd-docs-nav-links {
+  display: flex;
+  align-items: center;
+  gap: 1.25rem;
+  font-size: 0.875rem;
+}
+
+.kd-docs-nav-links a {
+  color: var(--color-fd-muted-foreground);
+  text-decoration: none;
+  transition: color 0.14s ease;
+}
+
+.kd-docs-nav-links a:hover,
+.kd-docs-nav-links a[aria-current='page'] {
+  color: var(--color-fd-headings);
+}
+
+.kd-docs-theme-btn {
+  display: inline-grid;
+  place-items: center;
+  width: 1.875rem;
+  height: 1.875rem;
+  padding: 0;
+  border: 1px solid var(--color-fd-border);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--color-fd-muted-foreground);
+  cursor: pointer;
+}
+
+.kd-docs-theme-btn:hover {
+  color: var(--color-fd-headings);
+  border-color: var(--color-fd-muted-foreground);
+}
+
+.kd-docs-theme-btn svg {
+  width: 0.875rem;
+  height: 0.875rem;
+}
+
+.kd-docs-gh-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.375rem;
+  height: 1.875rem;
+  padding: 0 0.75rem;
+  border: 1px solid var(--color-fd-border);
+  border-radius: 999px;
+  font-size: 0.75rem;
+  font-weight: 500;
+  color: var(--color-fd-headings) !important;
+}
+
+.kd-docs-gh-link:hover {
+  border-color: var(--color-fd-muted-foreground);
+}
+
+.kd-docs-gh-link svg {
+  width: 0.8125rem;
+  height: 0.8125rem;
+}
+
+@media (max-width: 30rem) {
+  .kd-docs-nav-inner {
+    gap: 0.5rem;
+    padding: 0 1rem;
+  }
+
+  .kd-docs-nav .kyber-brand-wordmark {
+    height: 1.25rem;
+  }
+
+  .kd-docs-nav-links {
+    gap: 0.625rem;
+    font-size: 0.8125rem;
+  }
+
+  .kd-docs-gh-link {
+    width: 1.875rem;
+    padding: 0;
+    justify-content: center;
+  }
+
+  .kd-docs-gh-link span {
+    display: none;
+  }
+}
+
+/* Replace DocsShell's LEFT_TOC grid with a clean two-column docs-left, TOC-right layout. */
+.kd-docs-single #nd-docs-layout {
+  --fd-layout-width: calc(var(--dk-column) + 4rem + var(--fd-toc-width)) !important;
+  grid-template:
+    "toc-popover toc-popover toc-popover toc-popover"
+    ". main toc ." 1fr
+    / minmax(0, 1fr) minmax(0, calc(var(--dk-column) + 4rem)) var(--fd-toc-width) minmax(0, 1fr) !important;
+}
+
+@media (max-width: 79.99rem) {
+  .kd-docs-single #nd-docs-layout {
+    grid-template:
+      "toc-popover"
+      "main" 1fr
+      / minmax(0, 1fr) !important;
+  }
+}
+
+/* Hide DocsShell's redundant TopRow, TocHeader brand, and duplicate TOC theme switch. */
+.kd-docs-single #nd-docs-layout > [class*='[grid-area:header]'],
+.kd-docs-single #nd-toc > .mb-6,
+.kd-docs-single #nd-toc [data-theme-toggle] {
+  display: none !important;
+}
+
+.kd-docs-single #nd-toc {
+  justify-self: start !important;
+}
