@@ -51,7 +51,7 @@ A site keeps:
 - its brand: a `Brand` element (mark and name, a link to `/`), its fonts (its own `@font-face` rules and files, preloaded from `app/root.tsx`, named to the stylesheet as `--font-text`, `--font-code` and `--font-hand`), and its colours (Fumadocs' `--color-fd-*` for `:root` and `.dark`, and `--dk-accent`, plus the washes below if its palette wants them different);
 - its genuinely product-specific pieces: a remark plugin that types its examples (Reylo's SQL capture, Motherload's mapper), Twoslash's options (the package mounted from its source, compiler options, a rewrite of hover text), its Shiki themes or colour replacements, its variant groups (Reylo's dialects), figures, and the h2s whose h3s it folds out of the table of contents.
 
-Everything about how a docs page looks and behaves is here. Nothing folded away is left out of the HTML: a closed accordion's content, every tab's panel and a closed `<Details>`' body are all in the prerendered page, hidden until opened, so a coding agent that fetches the page, a search engine and find-in-page read all of it (the maintainer, 2026-10-21: "We definitely should be servicing the HTML for closed accordions. That's a huge problem"). A rule the maintainer gives for one site's design, chrome, cursors or usability is a rule for all of them, so it lands here and every site gets it by syncing.
+Everything about how a docs page looks and behaves is here. Nothing folded away is left out of the HTML: a closed accordion's content, every tab's panel and a closed `<Details>`' body are all in the prerendered page, hidden until opened, so a coding agent that fetches the page, a search engine and find-in-page read all of it (the maintainer, 2026-10-21). A rule the maintainer gives for one site's design, chrome, cursors or usability is a rule for all of them, so it lands here and every site gets it by syncing.
 
 ### Theme variables
 
@@ -231,7 +231,7 @@ sitePages(); // each page's files, the first page first
 
 ## Markdown for agents
 
-A coding agent that fetches a page and asks for Markdown gets the page as Markdown, from the page's own address (the maintainer, 2026-10-21: "we should be actually returning Markdown or MDX or whatever if an agent accesses the page ... We should be doing that in both Reylo and Motherload, and DocsKit in general"). This is HTTP content negotiation: the request's `Accept` header names `text/markdown`, and the answer is `Content-Type: text/markdown; charset=utf-8`, with `Vary: Accept` on both the Markdown and the HTML so that a cache keeps them apart, as Cloudflare's Markdown for Agents answers.
+A coding agent that fetches a page and asks for Markdown gets the page as Markdown, from the page's own address (the maintainer, 2026-10-21). This is HTTP content negotiation: the request's `Accept` header names `text/markdown`, and the answer is `Content-Type: text/markdown; charset=utf-8`, with `Vary: Accept` on both the Markdown and the HTML so that a cache keeps them apart, as Cloudflare's Markdown for Agents answers.
 
 What agents send, as measured by others (Checkly fetched httpbin.org/headers with each agent's own fetch tool in February 2026, https://www.checklyhq.com/blog/state-of-ai-agent-content-negotation/; acceptmarkdown.com keeps a table, https://acceptmarkdown.com/status):
 

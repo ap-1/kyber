@@ -1,9 +1,9 @@
 {
   "from": "/Users/colin/Documents/docs-kit",
-  "commit": "c7ecbd1",
+  "commit": "c7ecbd1+docs-only",
   "files": {
     "package.json": "af27bb874698efc935f2a24c79f0dfdd8edb9513db0c511f5952c85c15eccd90",
-    "README.md": "39515ebf1f40004d7b2029542fe56391ded99a9e699c025e2d91faa43f8cbd7b",
+    "README.md": "bd57606fc994b5da846a73cf5382d2f08630c0177c8250c37be46229491864d1",
     "src/check-headings.mjs": "9aa040f1069c4213c577e6b739408dcf14ebec299ea4bf0e9996b31b8fa91786",
     "src/check-links.mjs": "583a7feb973892d8af9fb1f8d4e6a2ad3ccd3b57e2433af53df907c75870d8a2",
     "src/check-routes.mjs": "d692295376ba809ee2f7b716ab6c11b590eb9128986e0efc7e49407e65dc30c5",
