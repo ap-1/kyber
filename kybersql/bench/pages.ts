@@ -32,6 +32,11 @@ const read = postgres(Object.assign(new URL(url), { port: String(port) }).href);
 type Row = { id: number; v: number; rank: number };
 type Mode = "feed" | "ordered" | "grow" | "pages" | "slide";
 const stats = async () => JSON.parse((await writer`select kyber.server() s`)[0]!.s);
+// The worker counts what it holds beyond its queries by a walk of its memory, once a second: read after two.
+const held = async () => {
+  await new Promise((resolve) => setTimeout(resolve, 2200));
+  return (await stats()).memory as number;
+};
 const pct = (x: number[]) => {
   x.sort((a, b) => a - b);
   return [0.5, 0.99].map((p) => Number(x[Math.ceil(x.length * p) - 1]!.toFixed(3)));
@@ -39,7 +44,7 @@ const pct = (x: number[]) => {
 
 async function run(mode: Mode, hot: boolean) {
   await writer`update demand set n = 100`;
-  const before = (await stats()).memory;
+  const before = await held();
   const start = bytes;
   const loads: number[] = [], writes: number[] = [], reflected: number[] = [];
   let wake: (() => void) | undefined;
@@ -72,7 +77,7 @@ async function run(mode: Mode, hot: boolean) {
     loads.push(performance.now() - t);
   }
   const loaded = bytes;
-  const memory = (await stats()).memory - before;
+  const memory = (await held()) - before;
   const shown = () => feed?.data ?? pager?.data ?? handles.flatMap((h) => h.data);
   // The rows loaded: the first thousand by id, or in ordered, by rank descending, which is id descending.
   const inside = (i: number) => (mode === "ordered" ? rows - (i % 1000) : 1 + (i % 1000));

@@ -13221,6 +13221,7 @@ feed_turn(LiveQuery *q, Snapshot snap, MemoryContext batch, bool *wrote)
 	volatile bool rounds = false;
 	volatile int round_to = 0;
 	bool		refill = false;
+	int64		rows_before = feed_rows(f);
 
 	q->last_batch = batch_number;
 	probe_met_invalidation = false;
@@ -13965,6 +13966,19 @@ feed_turn(LiveQuery *q, Snapshot snap, MemoryContext batch, bool *wrote)
 	q->pending = pending;
 	d->check = f->sweeping && feed_loaded(f);
 	feed_as_of(q, snap);
+
+	/*
+	 * What it holds is counted as a query's is, once its reads are applied: its places, and in a statement's order a key's hash per loaded row. A feed whose reads take the worker past the budget is told and ends, as a query that grows does; one that loaded nothing this turn runs on.
+	 */
+	budget_charge(q);
+	if (feed_rows(f) > rows_before && budget_limit() > 0 && budget_used() > budget_limit())
+	{
+		fail_query(q, psprintf("the live feed would take kyber's worker past kyber.max_worker_memory (%zu kB, %zu kB in use): raise the setting, close other live queries, or load fewer rows", budget_limit() / 1024, budget_used() / 1024), ERRCODE_CONFIGURATION_LIMIT_EXCEEDED);
+		*wrote = true;
+		list_free(visible);
+		MemoryContextDelete(cxt);
+		return true;
+	}
 	if (!delta_has_changes(d) && f->reads == NIL && !d->rerun && !d->check && unnamed == NIL)
 		clear_dirty(q);
 	{
