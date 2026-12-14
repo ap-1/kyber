@@ -83,6 +83,8 @@ extern int kyber_exit_delay;
 extern int kyber_start_faults;
 /* Which part of a proof of progress the worker leaves out, from kyber.progress_faults. */
 extern int kyber_progress_faults;
+/* A build for tests only: each run's WatchLocks on the commit ring are taken as finding no room, from kyber.watch_faults. */
+extern bool kyber_watch_faults;
 /* After how many runs a batch ends, as at its cap, from kyber.batch_faults. */
 extern int kyber_batch_faults;
 /* How many MB the worker loses outside any memory context each second, from kyber.memory_faults, so that a test sees it notice. */

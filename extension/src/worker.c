@@ -2303,6 +2303,8 @@ typedef struct LiveQuery
 	uint64		watch_settle_xid;	/* upper bound of in-flight xids that may have written pre-install */
 	bool		in_settle;
 	dlist_node	settle_node;
+	bool		in_ring_coarse;	/* its last run's WatchLocks found no room: every change to a table it read reaches it (ring_coarse_hits) */
+	dlist_node	ring_coarse_node;
 	Oid		   *watched_rels;		/* Gear 2 relations watched by SSI WatchLocks */
 	int			nwatched_rels;
 	bool		ring_filter_whole;	/* its last run locked its hybrid filter's table whole */
@@ -2507,6 +2509,10 @@ static uint64 dirty_queued = 0;
 static bool batch_open = false;
 #if HAVE_KYBER_CORE
 static dlist_head settle_list = DLIST_STATIC_INIT(settle_list);
+/* The queries whose last run's WatchLocks found no room in shared memory (ring_keep_watches), and when that was last logged. */
+static dlist_head ring_coarse_queries = DLIST_STATIC_INIT(ring_coarse_queries);
+static uint64 watch_fallbacks = 0;
+static TimestampTz watch_fallback_logged = 0;
 /*
  * The transactions whose ring frames this worker read since the batch's snapshot was taken (batch_begin). A
  * transaction that snapshot showed in progress publishes its frame after it left the proc array, so after the
@@ -4493,6 +4499,8 @@ drop_query(LiveQuery *q)
 #if HAVE_KYBER_CORE
 	if (q->ring_filter_listed != 0)
 		ring_filter_unlist(q);
+	if (q->in_ring_coarse)
+		dlist_delete(&q->ring_coarse_node);
 	if (using_core_ring)
 		KyberWatchUnregister((uint64) q->id);
 	else
@@ -5326,6 +5334,48 @@ ring_filter_watch_hits(const KyberRingTxnHeader *hdr, const char *changes_ptr, c
 	}
 }
 
+/*
+ * The queries whose WatchLocks found no room (ring_keep_watches): a frame's change to any table one read reaches it, as
+ * a change its WatchLocks met would.
+ */
+static void
+ring_coarse_hits(const KyberRingTxnHeader *hdr, const char *changes_ptr, const char *txn_end, XLogRecPtr ev_lsn, RingQidSet *dispatched)
+{
+	dlist_mutable_iter iter;
+
+	dlist_foreach_modify(iter, &ring_coarse_queries)
+	{
+		LiveQuery  *q = dlist_container(LiveQuery, ring_coarse_node, iter.cur);
+		const char *cp = changes_ptr;
+		bool		touched = false;
+
+		if (q->dead || ring_qid_contains(dispatched, q->id))
+			continue;
+		for (uint32 i = 0; i < hdr->nchanges && !touched; i++)
+		{
+			KyberRingChangeHeader ch;
+
+			if (cp + MAXALIGN(sizeof(KyberRingChangeHeader)) > txn_end)
+				break;
+			memcpy(&ch, cp, sizeof(ch));
+			cp += MAXALIGN(sizeof(KyberRingChangeHeader)) + MAXALIGN(ch.old_len) + MAXALIGN(ch.new_len);
+			for (int k = 0; k < q->nwatched_rels && !touched; k++)
+				touched = q->watched_rels[k] == ch.relid;
+		}
+		if (!touched)
+			continue;
+		ring_qid_add(dispatched, q->id, ring_dispatch_cxt);
+		if (core_ring_hit_matches(q->id, hdr, changes_ptr, txn_end))
+		{
+			bool		none = false;
+			bool		as_delta = core_ring_try_delta(q, hdr, changes_ptr, txn_end, ev_lsn, false, &none);
+
+			if (!none)
+				on_hit(q->id, hdr->xid, ev_lsn, as_delta);
+		}
+	}
+}
+
 /* The frame's change `i` as `desc` reads it (ring_changes). */
 static KyberChange *
 ring_change(uint32 i, TupleDesc desc, HeapTuple newp, HeapTuple oldp, bool insert, TransactionId xid, XLogRecPtr lsn)
@@ -5894,6 +5944,8 @@ decode_available(void)
 						}
 						if (ring_filter_watch != NULL && hdr.dboid == MyDatabaseId && hdr.nchanges > 0 && !(hdr.flags & KYBER_TXN_FLAG_OVERFLOW))
 							ring_filter_watch_hits(&hdr, changes_ptr, txn_end, ev_lsn, &dispatched);
+						if (!dlist_is_empty(&ring_coarse_queries) && hdr.dboid == MyDatabaseId && hdr.nchanges > 0 && !(hdr.flags & KYBER_TXN_FLAG_OVERFLOW))
+							ring_coarse_hits(&hdr, changes_ptr, txn_end, ev_lsn, &dispatched);
 						if (hdr.dboid == MyDatabaseId && hdr.nchanges > 0 && !catalog_pending() && !(hdr.flags & KYBER_TXN_FLAG_OVERFLOW))
 						{
 							core_ring_delta_key_hits(&hdr, changes_ptr, txn_end, &key_hits);
@@ -8697,6 +8749,7 @@ ring_keep_watches(LiveQuery *q, DeltaPlan *seed, bool rescanned)
 	List	   *read;
 	Oid		   *watched;
 	ListCell   *lc;
+	int			recorded;
 
 	/* Before the WatchLocks: a write they meet is one the ring keeps the rows of. */
 	q->ring_complete_xid = 0;
@@ -8711,7 +8764,15 @@ ring_keep_watches(LiveQuery *q, DeltaPlan *seed, bool rescanned)
 			relation_close(rel, AccessShareLock);
 		}
 	}
-	(void) KyberWatchCommitRecord((uint64) q->id, MyDatabaseId, &wrels, &nwrels);
+	recorded = KyberWatchCommitRecord((uint64) q->id, MyDatabaseId, &wrels, &nwrels);
+#ifdef KYBER_FAULTS
+	/* As if shared memory had room for none of them. */
+	if (kyber_watch_faults)
+	{
+		KyberWatchUnregister((uint64) q->id);
+		recorded = -1;
+	}
+#endif
 	/*
 	 * The tables it read, for a change to one beside its driving and joined tables to be a run's (core_ring_try_delta):
 	 * every table it scanned, and each its WatchLocks name, an index's table among them, since a scan of an index that
@@ -8742,6 +8803,34 @@ ring_keep_watches(LiveQuery *q, DeltaPlan *seed, bool rescanned)
 	q->nwatched_rels = list_length(read);
 	for (i = 0; i < nwrels; i++)
 		ring_watch_rel(wrels[i]);
+	/*
+	 * Shared memory had no room for all its WatchLocks, so they cover part of what it read: every change to a table it
+	 * read reaches it instead, until a run's find room. The ring keeps those tables' rows from now on, and a write in
+	 * flight before that is the settle step's.
+	 */
+	if (recorded < 0)
+	{
+		foreach(lc, read)
+			if (get_rel_relkind(lfirst_oid(lc)) != RELKIND_INDEX)
+				ring_watch_rel(lfirst_oid(lc));
+		if (!q->in_ring_coarse)
+			dlist_push_tail(&ring_coarse_queries, &q->ring_coarse_node);
+		q->in_ring_coarse = true;
+		watch_fallbacks++;
+		if (TimestampDifferenceExceeds(watch_fallback_logged, GetCurrentTimestamp(), 60000))
+		{
+			watch_fallback_logged = GetCurrentTimestamp();
+			ereport(LOG,
+					(errmsg("kyber: the commit ring's WatchLocks are full, so %llu runs so far watch every table they read whole until a run finds room",
+							(unsigned long long) watch_fallbacks),
+					 errhint("Close live queries, or start the server with more room for them.")));
+		}
+	}
+	else if (q->in_ring_coarse)
+	{
+		dlist_delete(&q->ring_coarse_node);
+		q->in_ring_coarse = false;
+	}
 	/* Ensure driving & secondary heap relations are also watched in KyberRing even when an empty Index Scan or Index-Only Scan touched only the index. */
 	if (seed != NULL)
 	{

@@ -70,6 +70,42 @@ describe("the delta path's hazards", { skip }, () => {
     await live.close();
   };
 
+  // The commit ring holds a run's WatchLocks in shared memory of a fixed size. A run whose locks find no room hears every change to the tables it read instead, until a run's find room: a build for tests (-DKYBER_FAULTS) gives every run's none.
+  test("a run whose WatchLocks find no room hears every change to the tables it read, on the path and off it (KYBER_FAULTS)", async (t) => {
+    const [{ faults }] = (await sql.query<{ faults: string | null }>("select current_setting('kyber.watch_faults', true) as faults")) as [{ faults: string | null }];
+    if (faults === null) return t.skip("kyber was built without -DKYBER_FAULTS, which takes the WatchLocks' room away");
+    if (!(await onRing(sql))) return t.skip("logical decoding takes no WatchLocks");
+    // The worker reads the setting when it starts.
+    const restart = () => admin.query(`select pg_terminate_backend(pid) from pg_stat_activity where datname = '${name}' and backend_type = 'kyber worker'`);
+    await admin.query(`alter database ${name} set kyber.watch_faults = on`);
+    await restart();
+    try {
+      const setup = ["create table wf1 (id int primary key, owner int, v int)", "create table wo1 (id int primary key, name text)", "create index on wf1 (owner)", "insert into wo1 values (1, 'one'), (2, 'two')", "insert into wf1 select g, g % 5, 1 + g % 2 from generate_series(1, 500) g", "analyze wf1, wo1"];
+      const writes = ["insert into wf1 values (1001, 3, 1)", "update wf1 set owner = 3 where id = 4", "update wf1 set owner = 4 where id = 8", "update wf1 set v = 2 where id = 13", "update wo1 set name = 'zwei' where id = 2", "delete from wf1 where id = 18", "insert into wo1 values (3, 'three')", "update wf1 set v = 3 where id = 23"];
+      await scenario(setup, "select f.id, f.v, o.name from wf1 f join wo1 o on o.id = f.v where f.owner = 3 order by f.id", writes, true);
+      await scenario([], "select owner, count(*)::int4 as n, sum(v)::int4 as s from wf1 where owner in (2, 3) group by owner order by owner", ["insert into wf1 values (1002, 2, 5)", "update wf1 set owner = 3 where id = 9", "update wf1 set v = 7 where id = 28", "delete from wf1 where id = 33", "update wf1 set owner = 1 where id = 37"], true);
+    } finally {
+      await admin.query(`alter database ${name} reset kyber.watch_faults`);
+      await restart();
+    }
+  });
+
+  // A run's WatchLocks on rows spread over many pages, a few on each, take its table whole past a number of rows: the table's every change then reaches the query, through its filter.
+  test("a run that reads more rows of a table than its WatchLocks keep, a few on each page, watches the table whole", async (t) => {
+    if (!(await onRing(sql))) return t.skip("logical decoding takes no WatchLocks");
+    const escalations = async () => JSON.parse(((await sql.query<{ c: string }>("select kyber.core_info() as c")) as [{ c: string }])[0].c).watch_total_escalations as number;
+    const before = await escalations();
+    // Five rows a page on 250 pages: too few on any page to take the page, and too few pages to take the table by its pages.
+    await scenario(
+      ["create table wt1 (id int primary key, owner int, v int, pad text)", "insert into wt1 select g, g % 6, 0, repeat('x', 200) from generate_series(1, 7500) g", "create index on wt1 (owner)", "grant select on wt1 to kyber_hazard_user", "analyze wt1"],
+      "select id, v from wt1 where owner = 3 order by id",
+      ["update wt1 set v = 1 where id = 3", "update wt1 set owner = 3 where id = 4", "insert into wt1 values (9001, 3, 0, 'y')", "update wt1 set owner = 4 where id = 9", "update wt1 set v = 2 where id = 15", "delete from wt1 where id = 21", "update wt1 set v = 5 where id = 22"],
+      true,
+      { role: "kyber_hazard_user", settings: { enable_seqscan: "off", enable_bitmapscan: "off" } },
+    );
+    assert.ok((await escalations()) > before, "its WatchLocks took the table whole");
+  });
+
   test("a new join partner is read, then changes", () =>
     scenario(
       ["create table o1 (id int primary key, name text)", "create table i1 (id int primary key, owner int, org int)", "create index on i1 (owner)", "insert into o1 values (1, 'one'), (2, 'two'), (3, 'three')", "insert into i1 select g, g % 3, 1 from generate_series(1, 30) g", "analyze o1, i1"],
