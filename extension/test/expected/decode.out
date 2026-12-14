@@ -10,8 +10,11 @@ DO $$ BEGIN
     PERFORM pg_sleep(0.05);
   END LOOP;
 END $$;
-CREATE TEMP TABLE reader (after bigint NOT NULL, epoch bigint NOT NULL);
+-- Where the reading has got to, in settings: the helpers below write nothing while they wait, so that no transaction of theirs is open while the worker runs a query.
+SELECT set_config('kyber_regress.after', '0', false), set_config('kyber_regress.epoch', '', false) \gset
 CREATE TEMP TABLE watching (id bigint PRIMARY KEY, label text NOT NULL);
+-- Whether the worker reads the commit ring, a patched Postgres's, rather than decoding the WAL.
+SELECT (kyber.core_info()::jsonb->>'core_hooks')::boolean AND coalesce(current_setting('kyber.core_mode', true), '') <> 'logical' AS ring \gset
 -- Makes a query live on channel 7 under a label, and reads its first result.
 CREATE PROCEDURE watch(label text, q text, settings text[] DEFAULT NULL) LANGUAGE plpgsql AS $$
 DECLARE
@@ -21,16 +24,16 @@ DECLARE
 BEGIN
   SELECT * INTO s FROM kyber.subscribe(7, q, NULL, settings);
   INSERT INTO watching VALUES (s.id, label);
-  IF NOT EXISTS (SELECT FROM reader) THEN
-    INSERT INTO reader VALUES (0, s.epoch);
+  IF current_setting('kyber_regress.epoch') = '' THEN
+    PERFORM set_config('kyber_regress.epoch', s.epoch::text, false);
   END IF;
   COMMIT;
-  SELECT after INTO seen FROM reader;
+  seen := current_setting('kyber_regress.after')::bigint;
   FOR i IN 1..100 LOOP
     SELECT coalesce(max(n.seq), seen), coalesce(bool_or(n.sub = s.id), false) INTO seen, first FROM kyber.next(7, seen, 200, s.epoch) n WHERE n.sub > 0;
     EXIT WHEN first;
   END LOOP;
-  UPDATE reader SET after = seen;
+  PERFORM set_config('kyber_regress.after', seen::text, false);
   IF NOT first THEN
     RAISE EXCEPTION 'no first result for %', label;
   END IF;
@@ -38,22 +41,26 @@ END $$;
 -- The labels of the queries reached since the last call, once the worker has passed every commit so far. kyber.next returns as soon as it has bodies: its last row says whether the worker had passed the position.
 CREATE FUNCTION reached() RETURNS text LANGUAGE plpgsql AS $$
 DECLARE
-  c record;
   pos pg_lsn := kyber.position();
-  seen bigint;
+  seen bigint := current_setting('kyber_regress.after')::bigint;
   passed boolean := false;
+  subs bigint[] := '{}';
+  r record;
   labels text;
 BEGIN
-  SELECT * INTO c FROM reader;
-  seen := c.after;
-  CREATE TEMP TABLE bodies (seq bigint, sub bigint, body jsonb) ON COMMIT DROP;
   FOR i IN 1..100 LOOP
-    INSERT INTO bodies SELECT seq, sub, body::jsonb FROM kyber.next(7, seen, 10000, c.epoch, pos);
-    SELECT coalesce(max(seq) FILTER (WHERE sub > 0), seen), coalesce(bool_or(sub = -1 AND (body->>'processed')::pg_lsn >= pos), false) INTO seen, passed FROM bodies;
+    FOR r IN SELECT seq, sub, body::jsonb AS body FROM kyber.next(7, seen, 10000, current_setting('kyber_regress.epoch')::bigint, pos) LOOP
+      IF r.sub > 0 THEN
+        seen := greatest(seen, r.seq);
+        subs := subs || r.sub;
+      ELSIF r.sub = -1 AND (r.body->>'processed')::pg_lsn >= pos THEN
+        passed := true;
+      END IF;
+    END LOOP;
     EXIT WHEN passed;
   END LOOP;
-  UPDATE reader SET after = seen;
-  SELECT string_agg(DISTINCT w.label, ',' ORDER BY w.label) INTO labels FROM bodies b JOIN watching w ON w.id = b.sub;
+  PERFORM set_config('kyber_regress.after', seen::text, false);
+  SELECT string_agg(DISTINCT w.label, ',' ORDER BY w.label) INTO labels FROM watching w WHERE w.id = ANY (subs);
   RETURN coalesce(labels, '-');
 END $$;
 CREATE FUNCTION forget(which text) RETURNS void LANGUAGE sql AS $$
@@ -290,10 +297,11 @@ SELECT reached();
 (1 row)
 
 INSERT INTO checked VALUES (9001, ARRAY[6]);
-SELECT reached();                                     -- no 5: nothing
- reached 
----------
- -
+-- No 5: nothing. On the commit ring, the query runs: its filter weighs no array, whose operators look up the type cache, and an insert into a GIN index's pending list reaches every scan of the index.
+SELECT reached() = CASE WHEN :'ring' THEN 'checked' ELSE '-' END AS as_its_gear_says;
+ as_its_gear_says 
+------------------
+ t
 (1 row)
 
 INSERT INTO checked VALUES (9002, ARRAY[5]);
