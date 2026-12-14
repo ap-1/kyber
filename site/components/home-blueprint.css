@@ -1,0 +1,1115 @@
+/* ── Kyber Blueprint Sentence Homepage (components/home-landing.tsx) ──────────
+   Sister architectural blueprint layout to Reylo's homepage: sticky top announcement bar above
+   the nav, continuous 1024px (16 × 64px exact) vertical rails with 11px `+` drafting crosshairs,
+   glowing Mace Windu purple beat indices, an open glowing Kyber mark over a 64px drafting grid,
+   single-row multi-method install CTA paired with solid accent "Copy agent prompt", compact
+   capability strip, Beat 01 framed overview cards, top-to-bottom sentence-and-visual scroll,
+   and a luminous purple closing CTA band. Whole-pixel line heights; zero scroll listeners. */
+
+@media (prefers-reduced-motion: no-preference) {
+  html:has(.kh-bp-page) {
+    scroll-behavior: smooth;
+  }
+}
+
+/* Keep the nav's "Leave a star!" note above the hero grid beneath it, yet below the sticky bar. */
+.kh-bp-page .ml-nav {
+  position: relative;
+  z-index: 10;
+}
+
+/* Inline code inside sentence headings and commentary notes. */
+.kh-beat-h code {
+  font-family: var(--font-code);
+  font-size: 0.85em;
+  font-weight: 500;
+  letter-spacing: -0.02em;
+  padding: 0.08em 0.32em;
+  border-radius: 0.4375rem;
+  background: color-mix(in oklab, var(--color-fd-foreground) 10%, transparent);
+  color: var(--color-fd-headings);
+}
+
+.kh-beat-note code {
+  font-family: var(--font-code);
+  font-size: 0.88em;
+  padding: 0.14em 0.38em;
+  border-radius: 0.375rem;
+  background: color-mix(in oklab, var(--color-fd-foreground) 10%, transparent);
+  color: var(--color-fd-foreground);
+}
+
+/* ── Optically balanced NEW chip (20px pill on 12px mono line) ── */
+.kh-new-chip {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 20px;
+  padding: 0 9px;
+  border-radius: 999px;
+  background: var(--dk-accent);
+  font-family: var(--font-code);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 12px;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: #ffffff;
+}
+
+.kh-new-chip > span {
+  display: block;
+}
+
+/* ── Sticky top announcement bar (above main navigation bar) ── */
+.kh-top-banner {
+  position: sticky;
+  top: 0;
+  z-index: 40;
+  width: 100%;
+  border-bottom: 1px solid var(--color-fd-border);
+  background: color-mix(in oklab, var(--color-fd-card) 86%, var(--color-fd-background));
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+}
+
+.dark .kh-top-banner {
+  background: rgb(18 18 18 / 0.86);
+}
+
+.kh-top-banner-link {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.625rem;
+  max-width: 1026px;
+  min-height: 2.5rem;
+  margin: 0 auto;
+  padding: 0.5rem 1.5rem;
+  font-size: 0.8125rem;
+  line-height: 1.25rem;
+  color: var(--color-fd-muted-foreground);
+  text-decoration: none;
+}
+
+.kh-top-banner-title {
+  color: var(--color-fd-foreground);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.kh-top-banner-arrow {
+  flex: none;
+  color: var(--color-fd-muted-foreground);
+  translate: 0 -0.75px;
+  transition: transform 150ms, color 150ms;
+}
+
+.kh-top-banner-link:hover .kh-top-banner-title,
+.kh-top-banner-link:hover .kh-top-banner-arrow {
+  color: var(--color-fd-headings);
+}
+
+.kh-top-banner-link:hover .kh-top-banner-arrow {
+  transform: translateX(3px);
+}
+
+/* ── Nav & footer aligned flush to the 1026px architectural rails ── */
+.kh-bp-nav-wrap {
+  position: relative;
+  z-index: 10;
+  border-bottom: 1px solid var(--color-fd-border);
+}
+
+.kh-bp-page .ml-nav,
+.kh-bp-page .ml-foot {
+  max-width: 1026px;
+  padding-inline: 0;
+}
+
+.kh-bp-page .ml-nav {
+  height: 4rem;
+}
+
+/* ── Continuous full-page blueprint rails (1024px inner = 16 × 64px exact) ── */
+.kh-bp-rails {
+  width: min(1026px, calc(100% - 3rem));
+  margin: 0 auto;
+  border-left: 1px solid var(--color-fd-border);
+  border-right: 1px solid var(--color-fd-border);
+}
+
+.kh-bp-band {
+  position: relative;
+  border-bottom: 1px solid var(--color-fd-border);
+}
+
+/* Precision 11px `+` drafting crosshairs centered on rail intersections. */
+.kh-xhair {
+  position: absolute;
+  width: 11px;
+  height: 11px;
+  pointer-events: none;
+  z-index: 3;
+}
+
+.kh-xhair::before,
+.kh-xhair::after {
+  content: '';
+  position: absolute;
+  background: var(--color-fd-muted-foreground);
+  opacity: 0.65;
+}
+
+.kh-xhair::before {
+  top: 5px;
+  left: 0;
+  width: 11px;
+  height: 1px;
+}
+
+.kh-xhair::after {
+  left: 5px;
+  top: 0;
+  width: 1px;
+  height: 11px;
+}
+
+.kh-xhair-tl { top: -6px; left: -6px; }
+.kh-xhair-tr { top: -6px; right: -6px; }
+.kh-xhair-bl { bottom: -6px; left: -6px; }
+.kh-xhair-br { bottom: -6px; right: -6px; }
+
+/* ── Hero cell over 64px drafting grid + purple plasma aura ── */
+.kh-bp-hero {
+  position: relative;
+  padding: 4.75rem 2.5rem 4.25rem;
+  text-align: center;
+}
+
+.kh-bp-bg {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.kh-bp-grid {
+  position: absolute;
+  inset: 0;
+  background-image:
+    linear-gradient(to right, color-mix(in oklab, var(--color-fd-foreground) 6%, transparent) 1px, transparent 1px),
+    linear-gradient(to bottom, color-mix(in oklab, var(--color-fd-foreground) 6%, transparent) 1px, transparent 1px);
+  background-size: 64px 64px;
+  background-position: -1px -1px;
+  mask-image: radial-gradient(ellipse 80% 80% at 50% 48%, #000 40%, transparent 100%);
+  -webkit-mask-image: radial-gradient(ellipse 80% 80% at 50% 48%, #000 40%, transparent 100%);
+}
+
+.kh-bp-aura {
+  position: absolute;
+  inset: 0;
+  background: radial-gradient(ellipse 46% 48% at 50% 34%, rgb(124 58 237 / 0.1), transparent 72%);
+}
+
+.dark .kh-bp-aura {
+  background: radial-gradient(ellipse 46% 48% at 50% 34%, rgb(153 51 255 / 0.16), transparent 72%);
+}
+
+.kh-bp-hero-inner {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+
+/* Open glowing Kyber Open Loop mark (no squircle/box) */
+.kh-bp-mark {
+  display: block;
+  width: auto;
+  height: 4.5rem;
+  color: var(--dk-accent);
+  overflow: visible;
+}
+
+.dark .kh-bp-mark {
+  color: #b466ff;
+}
+
+.kh-bloom-near {
+  flood-color: #9933ff;
+  flood-opacity: 0.34;
+}
+
+.kh-bloom-far {
+  flood-color: #7c3aed;
+  flood-opacity: 0.18;
+}
+
+.dark .kh-bloom-near {
+  flood-color: #b96eff;
+  flood-opacity: 0.72;
+}
+
+.dark .kh-bloom-far {
+  flood-color: #9933ff;
+  flood-opacity: 0.52;
+}
+
+.kh-bp-word {
+  margin: 1.375rem 0 0;
+  font-family: 'Orbitron', var(--font-text);
+  font-size: clamp(3rem, 6.5vw, 4.5rem);
+  font-weight: 600;
+  line-height: 1;
+  letter-spacing: 0.01em;
+  color: var(--color-fd-headings);
+}
+
+.kh-bp-tagline {
+  margin: 1rem auto 0;
+  max-width: 44rem;
+  font-size: clamp(1.0625rem, 1.9vw, 1.25rem);
+  font-weight: 450;
+  line-height: 1.75rem;
+  letter-spacing: -0.015em;
+  color: color-mix(in oklab, var(--color-fd-foreground) 72%, var(--color-fd-muted-foreground));
+  text-wrap: balance;
+}
+
+.kh-bp-hero .kh-hero-actions {
+  margin-top: 2rem;
+}
+
+/* ── Single-row multi-method install CTA + solid primary button ── */
+.kh-install-box {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.5rem;
+  max-width: 100%;
+}
+
+/* Quiet upper-left inline labels with Soft Neutral Pill active fill (zero outer box). */
+.kh-install-labels {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 3px;
+  padding-left: 2px;
+}
+
+.kh-install-labels button {
+  padding: 4px 9px 3px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  font: 500 0.75rem/1rem var(--font-code);
+  color: var(--color-fd-muted-foreground);
+  white-space: nowrap;
+  cursor: pointer;
+  transition: color 120ms, background-color 120ms;
+}
+
+.kh-install-labels button:hover:not(.on) {
+  background: hsl(0 0% 95%);
+  color: var(--color-fd-foreground);
+}
+
+.kh-install-labels button.on {
+  background: hsl(0 0% 91.5%);
+  color: var(--color-fd-headings);
+}
+
+.dark .kh-install-labels button:hover:not(.on) {
+  background: hsl(0 0% 12%);
+  color: var(--color-fd-foreground);
+}
+
+.dark .kh-install-labels button.on {
+  background: hsl(0 0% 15.5%);
+  color: var(--color-fd-headings);
+}
+
+.kh-install-labels button:focus-visible {
+  outline: 2px solid var(--color-fd-ring);
+  outline-offset: 2px;
+}
+
+/* Grid stack holds the widest command's width so switching methods never jumps horizontally. */
+.kh-cmd-stack {
+  display: inline-grid;
+  text-align: left;
+  min-width: 0;
+}
+
+.kh-cmd-item {
+  grid-area: 1 / 1;
+  visibility: hidden;
+  pointer-events: none;
+}
+
+.kh-cmd-item[data-on] {
+  visibility: visible;
+  pointer-events: auto;
+}
+
+.kh-bp-page .ml-big {
+  display: flex;
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: center;
+  gap: 0.875rem;
+}
+
+.kh-bp-page .ml-install.ml-centered {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+
+.kh-hero-actions .ml-cmd {
+  height: 3.25rem;
+  padding: 0 0.5rem 0 1.25rem;
+  font-size: 0.9375rem;
+  line-height: 1.25rem;
+  border-radius: 0.75rem;
+}
+
+.kh-hero-actions .ml-copybtn {
+  width: 2.375rem;
+  height: 2.375rem;
+  margin-left: auto;
+}
+
+.kh-hero-actions .ml-docs {
+  height: 3.25rem;
+  padding: 0 1.375rem;
+  font-size: 0.9375rem;
+  line-height: 1.25rem;
+  border-radius: 0.75rem;
+}
+
+.kh-hero-actions .ml-docs-primary {
+  height: calc(3.25rem - 1px);
+  margin-block: 0.5px;
+}
+
+.kh-agent-primary {
+  cursor: pointer;
+}
+
+.kh-agent-primary svg {
+  width: 1rem;
+  height: 1rem;
+  flex: none;
+  translate: 0 0.125px;
+}
+
+.kh-agent-primary .ml-agent-label {
+  display: inline-grid;
+  justify-items: center;
+  text-decoration: none;
+}
+
+.kh-agent-primary .ml-agent-label > span {
+  grid-area: 1 / 1;
+  visibility: hidden;
+}
+
+.kh-agent-primary .ml-agent-label > span[data-shown] {
+  visibility: visible;
+}
+
+/* ── Compact capability strip directly under the hero ── */
+.kh-bp-works {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 0.875rem 2rem;
+  padding: 1.375rem 2rem;
+}
+
+.kh-bp-works-label {
+  font: 600 0.75rem/1rem var(--font-code);
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--color-fd-muted-foreground);
+  opacity: 0.78;
+}
+
+.kh-bp-works-list {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 0.875rem 1.75rem;
+}
+
+.kh-bp-work {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  font: 500 0.875rem/1.25rem var(--font-text);
+  color: var(--color-fd-muted-foreground);
+  text-decoration: none;
+  transition: color 120ms;
+}
+
+.kh-bp-work:hover {
+  color: var(--color-fd-headings);
+}
+
+.kh-bp-work svg {
+  width: 1.0625rem;
+  height: 1.0625rem;
+  flex: none;
+  translate: 0 -0.5px;
+}
+
+/* ── Blueprint beat cells (unboxed centered sentence-and-visual rhythm) ── */
+.kh-bp-beat {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 5.25rem 3rem;
+  scroll-margin-top: 2.75rem;
+}
+
+/* Upper-left beat index (`01`–`08`): glowing Mace Windu purple. */
+.kh-bp-index {
+  position: absolute;
+  top: 1.25rem;
+  left: 1.5rem;
+  font: 600 0.8125rem/1rem var(--font-code);
+  letter-spacing: 0.08em;
+  color: var(--color-fd-primary);
+  text-shadow: 0 0 10px rgb(124 58 237 / 0.28);
+  user-select: none;
+}
+
+.dark .kh-bp-index {
+  color: #cfa0ff;
+  text-shadow:
+    0 0 6px rgb(196 144 255 / 0.72),
+    0 0 16px rgb(153 51 255 / 0.54),
+    0 0 28px rgb(153 51 255 / 0.28);
+}
+
+/* Prominent section-wide SQL | Reylo switcher centered above Beat 03's H2. */
+.kh-beat-switch {
+  margin-bottom: 1.5rem;
+}
+
+.kh-seg-switch {
+  display: inline-flex;
+  gap: 2px;
+  padding: 3px;
+  border: 1px solid var(--color-fd-border);
+  border-radius: 0.5625rem;
+  background: var(--color-fd-secondary);
+}
+
+.dark .kh-seg-switch {
+  background: hsl(0 0% 8%);
+}
+
+.kh-seg-switch button {
+  padding: 6px 14px 5px;
+  border: 0;
+  border-radius: 0.375rem;
+  background: transparent;
+  font: 500 0.8125rem/1rem var(--font-code);
+  color: var(--color-fd-muted-foreground);
+  cursor: pointer;
+  transition: color 120ms, background-color 120ms;
+}
+
+.kh-seg-switch button:hover {
+  color: var(--color-fd-headings);
+}
+
+.kh-seg-switch button[data-state='active'] {
+  background: var(--color-fd-background);
+  color: var(--color-fd-primary);
+  box-shadow: 0 1px 2px rgb(0 0 0 / 0.06);
+}
+
+.dark .kh-seg-switch button[data-state='active'] {
+  background: hsl(0 0% 15.5%);
+  color: #cfa0ff;
+  box-shadow: none;
+}
+
+.kh-beat-head {
+  max-width: 46rem;
+  text-align: center;
+}
+
+#overview .kh-beat-head {
+  max-width: 48rem;
+}
+
+.kh-beat-h {
+  margin: 0;
+  font-size: clamp(1.625rem, 3vw, 2.375rem);
+  font-weight: 560;
+  line-height: 2.875rem;
+  letter-spacing: -0.028em;
+  color: var(--color-fd-headings);
+  text-wrap: balance;
+}
+
+.kh-beat-note {
+  margin: 1rem auto 0;
+  max-width: 40rem;
+  font-size: 1.0625rem;
+  line-height: 1.75rem;
+  color: var(--color-fd-muted-foreground);
+  text-wrap: balance;
+}
+
+.kh-beat-status-row {
+  margin-top: 0.875rem;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.kh-bp-beat .kh-visual {
+  width: 100%;
+  margin-top: 2.75rem;
+  text-align: left;
+}
+
+.kh-bp-beat.kh-beat-code .kh-visual {
+  max-width: 44rem;
+}
+
+.kh-bp-beat.kh-beat-medium .kh-visual {
+  max-width: 48rem;
+}
+
+.kh-bp-beat.kh-beat-wide .kh-visual {
+  max-width: 100%;
+}
+
+/* ── Beat 01: Two framed overview cards (kyber extension + kybersql driver) ── */
+.kh-ov-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1.25rem;
+  width: 100%;
+  text-align: left;
+}
+
+.kh-ov-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  max-width: 100%;
+  padding: 1.75rem 1.75rem 1.625rem;
+  border: 1px solid var(--color-fd-border);
+  border-radius: 0.875rem;
+  background: var(--color-fd-card);
+  color: inherit;
+  transition: border-color 160ms, background-color 160ms, box-shadow 160ms;
+}
+
+.kh-ov-card:hover {
+  border-color: color-mix(in oklab, var(--dk-accent) 45%, var(--color-fd-border));
+  box-shadow: 0 14px 36px -20px rgb(0 0 0 / 0.35);
+}
+
+.dark .kh-ov-card:hover {
+  border-color: rgb(153 51 255 / 0.48);
+  box-shadow: 0 18px 44px -22px rgb(153 51 255 / 0.24);
+}
+
+.kh-ov-card-head {
+  display: flex;
+  align-items: center;
+  gap: 0.875rem;
+}
+
+.kh-prod-tile {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 2.375rem;
+  height: 2.375rem;
+  border-radius: 0.625rem;
+  border: 1px solid hsl(265 70% 85%);
+  background: hsl(265 100% 96.5%);
+  color: #6d28d9;
+}
+
+.dark .kh-prod-tile {
+  border-color: color-mix(in oklab, #9933ff 34%, var(--color-fd-border));
+  background: color-mix(in oklab, #9933ff 14%, var(--color-fd-card));
+  color: #c490ff;
+}
+
+.kh-prod-svg-mark {
+  width: 1.375rem;
+  height: auto;
+}
+
+.kh-prod-svg-driver {
+  width: 1.1875rem;
+  height: 1.1875rem;
+}
+
+.dark .kh-prod-tile svg {
+  filter: drop-shadow(0 0 6px rgb(153 51 255 / 0.55));
+}
+
+.kh-ov-title {
+  margin: 0;
+  font-size: 1.375rem;
+  font-weight: 600;
+  line-height: 1.75rem;
+  letter-spacing: -0.025em;
+  color: var(--color-fd-headings);
+}
+
+.kh-ov-body {
+  margin: 1rem 0 0;
+  font-size: 0.9375rem;
+  line-height: 1.5rem;
+  color: var(--color-fd-muted-foreground);
+}
+
+@media (min-width: 800px) {
+  .kh-ov-body {
+    min-height: 4.5rem;
+  }
+}
+
+.kh-ov-body code {
+  font-family: var(--font-code);
+  font-size: 0.88em;
+  padding: 0.1em 0.34em;
+  border-radius: 0.3125rem;
+  background: color-mix(in oklab, var(--color-fd-foreground) 9%, transparent);
+  color: var(--color-fd-foreground);
+}
+
+/* Light-mode-aware preview code box inside Beat 01 cards (Shiki GitHub Light / Dark tokens). */
+.kh-ov-code {
+  margin: 1.375rem 0 0;
+  padding: 0.875rem 1rem;
+  border: 1px solid var(--color-fd-border);
+  border-radius: 0.625rem;
+  background: var(--color-fd-background);
+  font: 400 0.75rem/1.375rem var(--font-code);
+  color: #24292e;
+  overflow-x: auto;
+  max-width: 100%;
+}
+
+.dark .kh-ov-code {
+  border-color: var(--ml-win-border);
+  background: var(--ml-win);
+  color: var(--ml-win-fg);
+}
+
+.kh-ov-line {
+  display: block;
+  white-space: pre;
+}
+
+.kh-ov-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  margin-top: auto;
+  padding-top: 1.375rem;
+}
+
+.kh-ov-cta {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4375rem;
+  font: 500 0.875rem/1.25rem var(--font-text);
+  color: var(--color-fd-headings);
+  text-decoration: none;
+}
+
+.kh-ov-stretched::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  border-radius: inherit;
+}
+
+.dark .kh-ov-cta {
+  color: #cfa0ff;
+}
+
+.kh-ov-arrow {
+  flex: none;
+  width: 0.875rem;
+  height: 0.875rem;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.75;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  translate: 0 -0.25px;
+}
+
+/* ── Closing CTA band inside the rails with luminous purple top seam ── */
+.kh-bp-page .kh-bp-end.ml-end {
+  max-width: none;
+  margin: 0;
+  padding: 5.5rem 2.5rem 6.5rem;
+  border-top: 0;
+  overflow: visible;
+}
+
+.kh-bp-page .kh-bp-end.ml-end::before {
+  display: none;
+}
+
+.kh-bp-cta-sep {
+  position: absolute;
+  top: -1px;
+  left: 0;
+  right: 0;
+  height: 1px;
+  z-index: 2;
+  pointer-events: none;
+  background: linear-gradient(
+    90deg,
+    var(--color-fd-border) 0%,
+    var(--color-fd-border) 18%,
+    color-mix(in oklab, var(--dk-accent) 78%, var(--color-fd-border)) 50%,
+    var(--color-fd-border) 82%,
+    var(--color-fd-border) 100%
+  );
+}
+
+.dark .kh-bp-cta-sep {
+  background: linear-gradient(
+    90deg,
+    var(--color-fd-border) 0%,
+    var(--color-fd-border) 18%,
+    color-mix(in oklab, #b466ff 78%, hsl(0 0% 25%)) 50%,
+    var(--color-fd-border) 82%,
+    var(--color-fd-border) 100%
+  );
+}
+
+.kh-bp-end-glow {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+  z-index: 0;
+}
+
+.dark .kh-bp-end-glow::before {
+  content: '';
+  position: absolute;
+  top: -6rem;
+  left: 50%;
+  transform: translateX(-50%);
+  width: min(44rem, 90%);
+  height: 14rem;
+  background: radial-gradient(ellipse at 50% 0%, rgb(153 51 255 / 0.22), transparent 72%);
+}
+
+.kh-bp-end-inner {
+  position: relative;
+  z-index: 1;
+}
+
+.kh-bp-end-inner h2 {
+  margin: 0 0 2.25rem;
+  font-size: clamp(1.75rem, 3.2vw, 2.5rem);
+  font-weight: 560;
+  line-height: 3rem;
+  letter-spacing: -0.028em;
+  color: var(--color-fd-headings);
+  text-wrap: balance;
+}
+
+.kh-bp-end .ml-cmd {
+  height: 3.5rem;
+  padding: 0 0.5rem 0 1.25rem;
+  font-size: 0.9375rem;
+  line-height: 1.25rem;
+  border-radius: 0.75rem;
+}
+
+.kh-bp-end .ml-docs {
+  height: 3.5rem;
+  padding: 0 1.375rem;
+  font-size: 0.9375rem;
+  line-height: 1.25rem;
+  border-radius: 0.75rem;
+}
+
+.kh-bp-end .ml-docs-primary {
+  height: calc(3.5rem - 1px);
+  margin-block: 0.5px;
+}
+
+/* ── Footer with quiet colophon bar (aligned flush to 1026px rails) ── */
+.kh-bp-page .ml-foot {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 1.5rem;
+  padding-block: 2.25rem;
+  border-top: 0;
+  font-size: 0.875rem;
+  color: var(--color-fd-muted-foreground);
+}
+
+.kh-foot-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 1.25rem 2rem;
+}
+
+.kh-foot-bottom {
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
+  align-items: center;
+  gap: 0.875rem 1.5rem;
+  padding-top: 1.25rem;
+  border-top: 1px solid color-mix(in oklab, var(--color-fd-border) 65%, transparent);
+  color: color-mix(in oklab, var(--color-fd-muted-foreground) 72%, transparent);
+}
+
+.kh-foot-legal {
+  display: contents;
+}
+
+.kh-foot-copy {
+  grid-column: 1;
+  grid-row: 1;
+  justify-self: start;
+}
+
+.kh-foot-sep {
+  display: none;
+}
+
+.kh-foot-license {
+  grid-column: 3;
+  grid-row: 1;
+  justify-self: end;
+}
+
+.kh-variadic {
+  grid-column: 2;
+  grid-row: 1;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  justify-self: center;
+  color: inherit;
+  text-decoration: none;
+  transition: color 140ms;
+}
+
+.kh-variadic:hover {
+  color: var(--color-fd-headings);
+}
+
+.kh-variadic svg {
+  width: 0.875rem;
+  height: 0.875rem;
+  flex: none;
+  translate: 0 -0.5px;
+}
+
+/* ── Medium & narrow screens ── */
+@media (max-width: 1074px) {
+  .kh-bp-page .ml-nav,
+  .kh-bp-page .ml-foot {
+    padding-inline: 1.5rem;
+  }
+}
+
+@media (max-width: 799px) {
+  .kh-ov-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .kh-foot-bottom {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 0.625rem;
+  }
+
+  .kh-foot-legal {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.5rem;
+  }
+
+  .kh-foot-sep {
+    display: inline;
+  }
+}
+
+@media (max-width: 699px) {
+  .kh-top-banner-link {
+    padding: 0.4375rem 0.875rem;
+  }
+
+  .kh-bp-page .ml-nav,
+  .kh-bp-page .ml-foot {
+    padding-inline: 0.75rem;
+  }
+
+  .kh-bp-rails {
+    width: calc(100% - 1.5rem);
+  }
+
+  .kh-bp-hero {
+    padding: 3.25rem 1.25rem 3rem;
+  }
+
+  .kh-bp-mark {
+    height: 3.75rem;
+  }
+
+  .kh-bp-works {
+    gap: 0.625rem 1.125rem;
+    padding: 1.125rem 1rem;
+  }
+
+  .kh-bp-works-list {
+    gap: 0.625rem 1.125rem;
+  }
+
+  .kh-bp-work {
+    font-size: 0.8125rem;
+  }
+
+  .kh-bp-beat {
+    padding: 3.5rem 1.125rem 3.25rem;
+  }
+
+  .kh-bp-index {
+    top: 0.75rem;
+    left: 1rem;
+  }
+
+  .kh-beat-h {
+    font-size: 1.5rem;
+    line-height: 2rem;
+  }
+
+  .kh-beat-note {
+    font-size: 0.9375rem;
+    line-height: 1.5rem;
+  }
+
+  .kh-ov-card {
+    padding: 1.25rem 1rem;
+  }
+
+  .kh-prod-tile {
+    width: 2rem;
+    height: 2rem;
+    border-radius: 0.5rem;
+  }
+
+  .kh-prod-svg-mark {
+    width: 1.1875rem;
+  }
+
+  .kh-prod-svg-driver {
+    width: 1rem;
+    height: 1rem;
+  }
+
+  .kh-ov-title {
+    font-size: 1.125rem;
+    line-height: 1.5rem;
+  }
+
+  .kh-hero-actions,
+  .kh-bp-end .ml-install {
+    width: 100%;
+  }
+
+  .kh-bp-page .ml-big {
+    flex-direction: column;
+    align-items: stretch;
+    width: 100%;
+  }
+
+  .kh-install-box,
+  .kh-bp-page .ml-cmd,
+  .kh-bp-page .ml-docs {
+    width: 100%;
+    max-width: 100%;
+  }
+
+  .kh-bp-page .ml-cmd {
+    gap: 0.625rem;
+    padding: 0 0.375rem 0 0.875rem;
+    font-size: 0.75rem;
+  }
+
+  .kh-install-labels {
+    gap: 2px;
+  }
+
+  .kh-install-labels button {
+    padding: 4px 7px 3px;
+    font-size: 0.6875rem;
+  }
+
+  .kh-cmd-stack {
+    display: block;
+    flex: 1 1 0%;
+    min-width: 0;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  .kh-cmd-stack::-webkit-scrollbar {
+    display: none;
+  }
+
+  .kh-cmd-item {
+    display: none;
+  }
+
+  .kh-cmd-item[data-on] {
+    display: inline;
+  }
+
+  .kh-bp-page .ml-docs {
+    justify-content: center;
+  }
+
+  .kh-bp-page .kh-bp-end.ml-end {
+    padding: 4.5rem 1.25rem 5rem;
+  }
+
+  .kh-bp-end-inner h2 {
+    font-size: 1.625rem;
+    line-height: 2.125rem;
+  }
+}
