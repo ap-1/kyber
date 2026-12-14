@@ -31,6 +31,47 @@ Everything runs inside Postgres, with no sidecar or sync engine. A background wo
 
 For [eligible single-table queries](docs/design.md#the-delta-path), Postgres probes changed rows and merges them into the previous result. Full runs verify merged states and repair any mismatch, since Postgres did not return them whole. Read the [whitepaper](https://kybersql.com/whitepaper) for architecture and benchmarks.
 
+## Install
+
+Kyber pairs the `kyber` Postgres extension with any Postgres driver or the first-party `kybersql` TypeScript driver.
+
+### Docker and Node
+
+Start Postgres 18 with Kyber preinstalled and install the TypeScript driver:
+
+```sh
+docker run -d --name kyber -p 5432:5432 \
+  -e POSTGRES_PASSWORD=postgres \
+  ghcr.io/reylosql/kyber:18
+
+export DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres
+npm install kybersql
+```
+
+Multi-arch images (`amd64` and `arm64`) cover Postgres 14 through 19 (`ghcr.io/reylosql/kyber:<major>`). Each sets `wal_level = logical` on Postgres 14–18 and creates the extension on first start.
+
+### Existing Postgres 14–19 server
+
+Install the extension with PGXN, a `.deb` package from the [v0.1.0 release](https://github.com/reylosql/kyber/releases/tag/v0.1.0), or a source build:
+
+```sh
+# PGXN (0.1.0 is published with testing status)
+pgxn install --testing kyber
+
+# Or Debian / Ubuntu (PGDG Postgres 14–19, amd64 and arm64)
+sudo apt install ./postgresql-18-kyber_0.1.0-1_amd64.deb
+
+# Or build from a checkout of this repository
+make -C extension && sudo make -C extension install
+```
+
+On Postgres 14–18, enable logical WAL and restart Postgres; Postgres 19 enables it automatically on the first live query. Then create the extension as a superuser in each database:
+
+```sql
+ALTER SYSTEM SET wal_level = logical; -- Postgres 14–18 only, then restart Postgres
+CREATE EXTENSION kyber;
+```
+
 ## TypeScript driver
 
 The first-party driver, [`kybersql`](kybersql/README.md), is a drop-in replacement for postgres.js. It manages subscriptions, decodes Postgres types, and turns raw edits into typed row events.
@@ -67,9 +108,7 @@ for await (const event of await query.watch({ key: row => row.player })) {
 <details>
 <summary>Setup for this example</summary>
 
-Install the [Postgres extension](docs/quickstart.md#a-postgres-with-kyber) and the [TypeScript driver](docs/quickstart.md#a-live-query-from-node). Save the code above as `leaderboard.ts`.
-
-Export `DATABASE_URL` in both terminals. In `psql`, create the table and add three scores:
+Save the code above as `leaderboard.ts`, make sure Kyber is installed (see [Install](#install) or the [quickstart](docs/quickstart.md)), and export `DATABASE_URL` in both terminals. Create the table and add three scores:
 
 ```sql
 create table scores (
