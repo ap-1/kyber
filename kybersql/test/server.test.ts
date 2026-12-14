@@ -288,4 +288,74 @@ describe("on a server of its own", { skip }, () => {
       server.restart();
     }
   });
+
+  test("a result most of kyber.delivery_memory long arrives after small results filled shared memory and were read, and nobody is evicted", { timeout: 180_000 }, async () => {
+    // A new area, made by the first subscription after the restart.
+    server.restart({ "kyber.delivery_memory": "8MB" });
+    const db = new Postgres(server.url, { max: 1 });
+    type State = { undelivered_bytes: number; request_bytes: number; evictions: number; subscriptions: number };
+    const state = async () => JSON.parse(((await db.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s) as State;
+    const next = (channel: number, after: string, wait: number, epoch: string) =>
+      db.query<{ seq: string; sub: string; body: string }>("select seq::text, sub::text, body from kyber.next($1, $2, $3, $4)", [channel, after, wait, epoch]);
+    try {
+      await db.query("drop table if exists wide");
+      await db.query("create table wide (id int primary key, n int not null)");
+      await db.query("insert into wide values (1, 1)");
+      const [big] = (await db.query<{ id: string; epoch: string }>("select id::text, epoch::text from kyber.subscribe(1, $1)", ["select n, repeat('B', 7000000) as pad from wide where id = 1"])) as [{ id: string; epoch: string }];
+      const epoch = big.epoch;
+      /** The next body for the big query, acknowledged, with nothing after it. */
+      const body = async (after: string) => {
+        const deadline = Date.now() + 30_000;
+        for (;;) {
+          const rows = await next(1, after, 1000, epoch);
+          const mine = rows.find((r) => r.sub === big.id);
+          const lost = rows.find((r) => r.sub === "0" && JSON.parse(r.body).expired);
+          if (lost) assert.fail(`its channel was evicted: ${lost.body}, with ${JSON.stringify(await state())}`);
+          if (mine) {
+            assert.deepEqual(await next(1, rows.at(-1)!.seq, 0, epoch), []);
+            return mine;
+          }
+          if (rows.length > 0) after = rows.at(-1)!.seq;
+          if (Date.now() > deadline) throw new Error("no body within 30 s");
+        }
+      };
+      let last = await body("0");
+      assert.ok(last.body.length > 7_000_000);
+      await db.query("update wide set n = 2");
+      last = await body(last.seq);
+      assert.ok(last.body.length > 7_000_000);
+
+      // Four channels each fill most of their quarter with small results, the area near its 8 MB, then read them all and unsubscribe. The pieces they took are freed, but Postgres keeps the last superblock of each size class they used, where no count of kyber's sees it.
+      const channels: { channel: number; ids: string[]; after: string }[] = [];
+      for (let channel = 2; channel <= 5; channel++) {
+        const ids = (await db.query<{ id: string }>(`select id::text from generate_series(1, 439) g, lateral kyber.subscribe(${channel}, format('select %s as id, repeat(''w'', 4150) as pad', g + ${1000 * channel}))`)).map((r) => r.id);
+        let read = 0;
+        let after = "0";
+        while (read < ids.length) {
+          const rows = await next(channel, after, 2000, epoch);
+          assert.ok(rows.length > 0, `channel ${channel} read ${read} of ${ids.length}`);
+          read += rows.filter((r) => r.sub !== "0").length;
+          after = rows.at(-1)!.seq;
+        }
+        channels.push({ channel, ids, after });
+      }
+      for (const c of channels) {
+        await next(c.channel, c.after, 0, epoch);
+        await db.query("select kyber.unsubscribe(s) from unnest($1::bigint[]) s", [`{${c.ids.join(",")}}`]);
+      }
+      for (let i = 0; i < 100 && (await state()).subscriptions > 1; i++) await sleep(50);
+      const before = await state();
+      assert.deepEqual([before.undelivered_bytes, before.request_bytes, before.subscriptions], [0, 0, 1]);
+
+      // Nothing is queued, so the next one fits: 7,000,000 bytes of 8 MB.
+      await db.query("update wide set n = 3");
+      last = await body(last.seq);
+      assert.ok(last.body.length > 7_000_000 && last.body.includes('"3"'), last.body.slice(0, 200));
+      assert.equal((await state()).evictions, before.evictions);
+      await db.query("select kyber.unsubscribe($1)", [big.id]);
+    } finally {
+      await db.end();
+      server.restart();
+    }
+  });
 });

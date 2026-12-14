@@ -269,20 +269,20 @@ kyber_delivery_set_limit(void)
 	dsa_set_size_limit(area, area_limit() * 2);
 }
 
-/*
- * Memory from the area, or invalid. A shared memory device that is full (Docker's /dev/shm is 64 MB
- * unless told otherwise) raises an error, with the area's lock held, and is the same answer. The
- * caller holds no lock of its own.
- */
+/* One try of kyber_area_allocate's, after giving back the area's empty superblocks when `trim` says so. */
 static dsa_pointer
-try_map(Size size)
+map_piece(dsa_area *a, Size size, const char *what, bool trim)
 {
 	MemoryContext cxt = CurrentMemoryContext;
+	uint32		interrupts = InterruptHoldoffCount;
+	uint32		cancels = QueryCancelHoldoffCount;
 	volatile dsa_pointer p = InvalidDsaPointer;
 
 	PG_TRY();
 	{
-		p = dsa_allocate_extended(area, size, DSA_ALLOC_HUGE | DSA_ALLOC_NO_OOM);
+		if (trim)
+			dsa_trim(a);
+		p = dsa_allocate_extended(a, size, DSA_ALLOC_HUGE | DSA_ALLOC_NO_OOM);
 	}
 	PG_CATCH();
 	{
@@ -292,8 +292,11 @@ try_map(Size size)
 		e = CopyErrorData();
 		FlushErrorState();
 		LWLockReleaseAll();
+		/* The error zeroed both, and the worker holds cancels off but for its reruns: an allocation that fails goes on with them as they were. */
+		InterruptHoldoffCount = interrupts;
+		QueryCancelHoldoffCount = cancels;
 		HOLD_INTERRUPTS();
-		ereport(LOG, (errmsg("kyber: could not grow its shared memory: %s", e->message)));
+		ereport(LOG, (errmsg("kyber: could not grow %s: %s", what, e->message)));
 		RESUME_INTERRUPTS();
 		FreeErrorData(e);
 	}
@@ -302,10 +305,40 @@ try_map(Size size)
 }
 
 /*
+ * Memory from one of kyber's areas, or invalid; `what` names the area in the log. A shared memory
+ * device that is full (Docker's /dev/shm is 64 MB unless told otherwise) raises an error, with the
+ * area's lock held, and is the same answer. The caller holds no lock of its own.
+ *
+ * Postgres keeps a size class's last superblock mapped when its last piece is freed (dsa_free), for
+ * the next piece of that size. Empty, it holds nothing any count of kyber's sees, so no eviction frees
+ * it, yet it pins its segment, and a few of them can leave no run of pages long enough for a large
+ * piece in an area that holds nothing. So a piece the area refuses is asked for once more after
+ * dsa_trim gives those back: only then, since keeping them is what spares a size class making and
+ * freeing a superblock with every piece.
+ */
+dsa_pointer
+kyber_area_allocate(dsa_area *a, Size size, const char *what)
+{
+	dsa_pointer p = map_piece(a, size, what, false);
+
+	if (!DsaPointerIsValid(p))
+		p = map_piece(a, size, what, true);
+	return p;
+}
+
+static dsa_pointer
+try_map(Size size)
+{
+	return kyber_area_allocate(area, size, "its shared memory");
+}
+
+/*
  * Memory for a body, or invalid when what bodies hold already leaves no room for it. The area maps
  * twice that at most, since its segments grow by doubling and a large body needs one piece: the
  * difference is what lets a body up to the limit fit while small ones pin parts of old segments, and
- * holds the requests, which have limits of their own and so never take a body's room.
+ * holds the requests, which have limits of their own and so never take a body's room. Superblocks
+ * that small bodies left empty pin them too, and are given back before the area says no
+ * (kyber_area_allocate).
  */
 static dsa_pointer
 try_allocate(Size size)

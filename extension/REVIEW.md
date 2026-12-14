@@ -77,6 +77,13 @@ Postgres keeps some things for a process's whole life: the time zones it loaded,
   - For each value from a subscriber that Postgres looks up or loads (a zone, a setting, a function), name what bounds how many distinct values there can be.
   - For each list of Kyber's that a commit adds to, name what removes from it, or what bounds it (`DRel.nlearned`).
 
+### Shared memory an area keeps after a free
+
+When the last piece of a size class's superblock is freed, Postgres keeps that superblock mapped for the next piece of that size (`dsa_free`). It holds nothing that Kyber's byte counts see, so no eviction frees it, yet it pins its segment.
+
+- **Taught by:** four channels filled most of an 8 MB `kyber.delivery_memory` with 4 kB results, then read them all. The empty superblocks left behind pinned their segments, so no run of pages was long enough for a 7 MB result. With nothing queued anywhere, the worker evicted that result's channel, then refused the result made again as larger than shared memory. An audit found it, and the fix added this rule.
+- **Check:** every allocation from one of Kyber's areas goes through `kyber_area_allocate`, which gives those superblocks back (`dsa_trim`) and tries once more before saying no.
+
 ## Errors and interrupts
 
 Almost any Postgres call can raise an ERROR, and `ereport` at any level can check for interrupts. These rules are about what Kyber's own state looks like when that happens.
@@ -149,9 +156,11 @@ Decide where the worker accepts a cancel, and hold cancels off everywhere else, 
   - A cancel outside a rerun ended the worker for every subscriber (cd82fcb).
   - With cancels held while a standby's worker made its slot, recovery could not cancel it, and replay stopped for good (1e77c59).
   - A SIGTERM while waiting on a lock outside any transaction left the worker's PGPROC in the lock's queue (4305dec).
+  - The catch around an allocation from a shared memory area swallowed a full device's error without restoring the cancel holdoff that the error had zeroed. A worker whose area could not grow would then have taken a cancel outside a rerun, and ended. A review found it beside the rule above on an area's superblocks.
 - **Check:**
   - For each new wait (a latch, a lock, a condition variable, WAL), name what ends it and whether cancels are held there.
   - For each new exit path, note whether it runs outside a transaction.
+  - A catch that swallows an error leaves `InterruptHoldoffCount` and `QueryCancelHoldoffCount` as they were before its `PG_TRY`: it puts them back, or, in the worker, holds cancels off again (`hold_cancel`).
 
 ## Catalog, invalidations and snapshots
 

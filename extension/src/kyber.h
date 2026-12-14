@@ -375,6 +375,7 @@ extern dsa_pointer kyber_request_allocate(Size size);
 extern void kyber_request_free(dsa_pointer p, Size size);
 extern void *kyber_delivery_address(dsa_pointer p);
 extern dsa_pointer kyber_delivery_allocate_fixed(Size size);
+extern dsa_pointer kyber_area_allocate(dsa_area *a, Size size, const char *what);
 extern void kyber_delivery_stats(uint64 *bytes, uint64 *request_bytes, uint64 *evictions);
 extern KyberChannel *kyber_channel_touch(int64 channel, int64 after, Oid owner, bool reading, bool *tell, uint64 *lease);
 extern uint64 kyber_channel_told(int64 channel, Oid owner);
