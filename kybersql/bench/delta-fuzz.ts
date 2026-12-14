@@ -175,6 +175,8 @@ const call = async (body: string, i: number) => {
   return `select * from c${i}()`;
 };
 await replica?.replayed(db);
+/** Only a statement's own ORDER BY orders its result: one inside a window's OVER orders that window's rows, and leaves the result a multiset. */
+const unordered = (text: string) => !/ order by /.test(text.replace(/ over \([^)]*\)/g, ""));
 const lives: { text: string; live: any; as: any; bag: boolean }[] = [];
 const texts = new Set<string>();
 for (let i = 0; i < 40; i++) {
@@ -184,7 +186,7 @@ for (let i = 0; i < 40; i++) {
   const text = shape === "call" ? await call(body, i) : body;
   const sessions = shape === "own" ? ["a", "b"].map((who) => db.as({ settings: { "app.who": who } })) : [maybe(0.5) ? db.as({ settings: { enable_seqscan: "off" } }) : db];
   for (const as of sessions)
-    try { lives.push({ text, live: await as.watch(text, []), as, bag: !/ order by /.test(body) }); } catch (e) { console.log("refused", (e as Error).message.slice(0,100), text); }
+    try { lives.push({ text, live: await as.watch(text, []), as, bag: unordered(body) }); } catch (e) { console.log("refused", (e as Error).message.slice(0,100), text); }
 }
 // Watch the same writes through both ORMs, with a total order for every generated key layout.
 const url = dbUrl(`kyber_fuzz_${seed}`);
@@ -209,7 +211,7 @@ const window = await watchPages<{owner:number; i:number|null}>(3, ({limit,watch}
 const feeds: { text: string; feed: LiveFeed<Record<string, unknown>>; bag: boolean }[] = [];
 if (!replica)
   for (const text of [...texts].filter((t) => !/ limit /.test(t)).slice(0, 12)) {
-    const bag = !/ order by /.test(text);
+    const bag = unordered(text);
     try {
       const feed = await sql.feed<Record<string, unknown>>(text, { pageSize: 2 + rnd(9) });
       if (bag) await feed.loadAll();
