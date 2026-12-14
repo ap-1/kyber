@@ -288,9 +288,11 @@ describe("kyber's precision", { skip }, () => {
     assert.equal(await reached(`update px_arr set mail = 'u10@x' where id = 9`), 0, "a row's value changed to another");
     assert.ok((await reached(`insert into px_arr values (9002, array['t1', 't7'], 'u1@x')`)) >= 1, "a row with the tag");
     assert.ok((await reached(`insert into px_arr values (9003, array['t3'], 'u7@x')`)) >= 1, "a row with the value");
+    // Stored compressed, a row's array is not unpacked to be weighed: it reaches the query, and the query says whether it holds the tag.
+    assert.ok((await reached(`insert into px_arr values (9004, array_fill('t7'::text, array[3000]) || array['zz'], 'u4@x')`)) >= 1, "a row whose array, stored compressed, has the tag");
     assert.deepEqual(tagged.data, await sql.query(`select id from px_arr where tags @> array['t7'] order by id`));
     assert.deepEqual(mailed.data, await sql.query(`select id from px_arr where mail = 'u7@x' order by id`));
-    assert.ok(tagged.data.some((r) => r.id === 9002) && mailed.data.some((r) => r.id === 9003));
+    assert.ok(tagged.data.some((r) => r.id === 9002) && tagged.data.some((r) => r.id === 9004) && mailed.data.some((r) => r.id === 9003));
     await tagged.close();
     await mailed.close();
   });
