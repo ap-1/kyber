@@ -12,18 +12,28 @@ const url = process.env.KYBER_TEST_PG;
 if (!url) throw new Error("Set KYBER_TEST_PG to a throwaway database");
 const shapes = new Set((process.env.SHAPES ?? "cheap,separate,shared,medium,a1,a4,sustained").split(","));
 
-// Every delivery that changed something, by commit: when, and to which statement.
-const arrivals = new Map<string, { at: number; query: string }[]>();
+// Every delivery that changed something, by commit: when, to which statement, and in which publication. The driver hands
+// out one publication's deliveries in one task of the event loop, and reads the next publication in a later one.
+const arrivals = new Map<string, { at: number; query: string; task: number }[]>();
+let task = 0;
+let inTask = false;
 diagnostics.subscribe("kybersql:live", (m) => {
   const e = m as { event: string; query: string; events: number; txids: readonly string[] };
   if (e.event !== "delivery" || e.events === 0) return;
   const at = performance.now();
+  if (!inTask) {
+    inTask = true;
+    task++;
+    setImmediate(() => (inTask = false));
+  }
   for (const t of e.txids) {
     let list = arrivals.get(t);
     if (!list) arrivals.set(t, (list = []));
-    list.push({ at, query: e.query });
+    list.push({ at, query: e.query, task });
   }
 });
+/** How many publications a commit's deliveries came in. */
+const publicationsOf = (txid: string) => new Set((arrivals.get(txid) ?? []).map((a) => a.task)).size;
 
 const pct = (xs: number[], p: number) => (xs.length ? [...xs].sort((a, b) => a - b)[Math.min(xs.length - 1, Math.floor(xs.length * p))]! : NaN);
 const ms = (x: number) => Number(x.toFixed(2));
@@ -160,16 +170,17 @@ async function shared() {
 
 /**
  * A cheap and a medium query that every commit reaches, on one client, at 100 commits a second: the medium one's share
- * puts it off. MEDIUM_MS lists the medium query's costs; `gap` is how long after the cheap query's event the medium
- * one's came, per commit.
+ * puts it off. MEDIUM_MS lists the medium query's costs, and TOGETHER the cheap query's `together` (true, false or
+ * both); `gap` is how long after the cheap query's event the medium one's came, per commit.
  */
 async function medium() {
   const text = (n: number) => `select count(*)::int as n, max(i.val) as v from items i, generate_series(1, ${n}) g where i.user_id = $1 and g > 0`;
   const [{ share }] = (await writer.query<{ share: string }>("select current_setting('kyber.rerun_max_share') as share")) as [{ share: string }];
-  for (const target of (process.env.MEDIUM_MS ?? "4").split(",").map(Number)) {
+  const runs = (process.env.MEDIUM_MS ?? "4").split(",").flatMap((target) => (process.env.TOGETHER ?? "true").split(",").map((together) => ({ target: Number(target), together: together === "true" })));
+  for (const { target, together } of runs) {
     const n = await calibrate(text, [4], target);
     const client = new Postgres(url!, { max: 2 });
-    const a = await client.watch(cheapText, [4]);
+    const a = await client.watch(cheapText, [4], { together });
     const m = await client.watch(text(n), [4]);
     const late: number[] = [];
     const gap: number[] = [];
@@ -181,11 +192,10 @@ async function medium() {
       commits++;
       if (after !== undefined) late.push(after - ack);
       if (got[0] !== undefined && after !== undefined) gap.push(after - got[0]);
-      // Delivered in one publication, the two handles' events come in the same tick.
-      if (got[0] !== undefined && after !== undefined && Math.abs(after - got[0]) < 0.05) joint++;
+      if (got[0] !== undefined && after !== undefined && publicationsOf(txid) === 1) joint++;
       return got;
     });
-    report("cheap and medium, one commit, 100/s", { share: Number(share), mediumMs: ms(await cost(text(n), [4])), cheap: summary(open.lat), medium: summary(late), gap: summary(gap), joint: `${joint}/${commits}`, lost: open.lost });
+    report("cheap and medium, one commit, 100/s", { share: Number(share), together, mediumMs: ms(await cost(text(n), [4])), cheap: summary(open.lat), medium: summary(late), gap: summary(gap), joint: `${joint}/${commits}`, lost: open.lost });
     await a.close();
     await m.close();
     await client.end();
@@ -208,15 +218,18 @@ async function a1() {
     }
     const firsts: number[] = [];
     const lasts: number[] = [];
-    const reach = Math.min(N, 100);
-    for (let i = 0; i < 5; i++) {
+    // A1_REACH: how many of the first client's queries each multi-row commit reaches (100, Neon's; 250 at most, one client's).
+    const reach = Math.min(N, Number(process.env.A1_REACH ?? 100), 250);
+    const publications: number[] = [];
+    for (let i = 0; i < 20; i++) {
       const ids = Array.from({ length: reach }, (_, u) => (u === 0 ? 1000 : u) + 1000 * (i % 5));
       const { txid, ack } = await write("update items set val = val + 1 where id = any($1::int[])", [ids]);
       const got = await delivered(txid, reach, 10_000);
       firsts.push(Math.min(...got) - ack);
       lasts.push(Math.max(...got) - ack);
+      publications.push(publicationsOf(txid));
     }
-    report("A1 equality fan-out", { N, clients: clients.length, subscribeAllMs: ms(live), oneSubscriber: summary(one), txFirstP50: ms(pct(firsts, 0.5)), txLastP50: ms(pct(lasts, 0.5)), txReach: reach });
+    report("A1 equality fan-out", { N, clients: clients.length, subscribeAllMs: ms(live), oneSubscriber: summary(one), txFirstP50: ms(pct(firsts, 0.5)), txLastP50: ms(pct(lasts, 0.5)), txReach: reach, inOne: `${publications.filter((p) => p === 1).length}/${publications.length}`, publicationsMax: Math.max(...publications) });
     await Promise.all(lives.map((l) => l.close()));
     await Promise.all(clients.map((c) => c.end()));
   }

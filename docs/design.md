@@ -256,7 +256,34 @@ Memory per query: 12.5 kB for a 10-row list on the path against 11.3 kB under th
 
 Results and requests travel through shared memory, never a table (`extension/src/delivery.c`), so delivering them writes no WAL, leaves nothing for vacuum, and needs no server that can write: a rerun's batch holds no transaction id. The worker makes the results of one snapshot readable together, marking the last body on each channel before waking the readers. A client's acknowledgement frees what it acknowledged at once.
 
-On one channel, every handle receiving a result from that snapshot has its new `data` before the first change handler runs. Even if the results take several reads, the driver holds them together: every body but the last says `"continues":true`. A lost lease or a new worker discards a partial batch. A query put off, a result being repaired and a query run in another batch have their own turn. A batch ends after 50 ms, and before an expensive query once others have run, so two queries one commit reached can land in two. On a standby each run has its own snapshot.
+On one channel, every handle receiving a result from that snapshot has its new `data` before the first change handler runs. Even if the results take several reads, the driver holds them together: every body but the last says `"continues":true`. A lost lease or a new worker discards a partial batch.
+
+On a primary, the queries one commit reached on a client deliver it together:
+
+- Before its runs, the worker decodes everything the batch's snapshot shows, so each such commit has reached its queries.
+- A batch that would end before an expensive query, or one not yet run, goes on for the cheap ones among them, within its 50 ms. A commit whose queries on one client take longer than that to run can arrive in more than one delivery. One that reached 100 cheap queries on one client, or 250 across four, arrived in one delivery on each client 20 times in 20 (`SHAPES=a1` in `kybersql/bench/commit-to-event.ts`).
+- A cheap one put off by its share for up to 50 ms holds the others back until its time. A query that several clients share is held back for each of them, so one client's slower query delays the others' results from it too.
+- An expensive query (two runs in a row of 10 ms or more), one put off for longer, one not yet run, a result being repaired and a live feed have their own turn.
+
+On a standby each run has its own snapshot.
+
+A cheap query beside a slower one delivers when the slower one does, and the slower one's share decides when that is: at 10 %, a run of 4 ms waits 36 ms for its next. Commit to event for a cheap query and a 4 ms one that every commit reaches, at 100 commits a second, on a quiet 8-core VM (`kybersql/bench/commit-to-event.ts`):
+
+| `kyber.rerun_max_share` | | Cheap, p50 / p99 | 4 ms query, p50 / p99 | In one publication |
+| --- | --- | --- | --- | --- |
+| 10 % | before | 0.08 / 2.7 ms | 16.0 / 28.9 ms | 15 of 1,000 |
+| 10 % | now | 15.9 / 28.7 ms | 16.0 / 28.8 ms | 1,000 of 1,000 |
+| 10 % | now, `together: false` | 0.08 / 2.7 ms | 16.0 / 28.5 ms | 10 of 1,001 |
+| 100 | before | 2.7 / 2.8 ms | 2.7 / 2.8 ms | 998 of 1,001 |
+| 100 | now | 2.6 / 2.8 ms | 2.7 / 2.8 ms | 1,000 of 1,000 |
+
+To deliver each commit as soon as one query has it, pass `together: false`:
+
+```ts
+const unread = await sql`select count(*)::int as n from messages where to_id = ${me} and not read`.watch({ together: false });
+```
+
+The driver sends `kyber.deliver_together = off` in the subscription's settings, so a query that waits and one that does not are two queries. Set on a client's connections, it reaches every live query of that client: `postgres(url, { connection: { "kyber.deliver_together": "off" } })`.
 
 Queries on one channel whose bodies from a snapshot are the same text, but for their numbers, share one. The worker queues the first. A last body for sub `-2` names it for each of the others, `{"same":"<seq> <sub>:<n> <sub>:<n>"}`, and the driver gives each of them its own copy with its own number. Bytes from the server for one write to a row that 100 live queries read, each with its own parameter, on a quiet 8-core VM (`kybersql/bench/dedup.ts`):
 
@@ -493,16 +520,16 @@ A client holds each result as the worker's edits built it, so a body it lost, sa
 
 `live.sync()` resolves once the result reflects every transaction committed before the call, read or not, and `live.awaitTxId(txid)` once it reflects that transaction, after waiting for it to commit (and rejecting if it rolls back). The target is `kyber.position()`: the WAL inserted when it was called, flushed, so past the commit of every transaction visible then (a commit made with `synchronous_commit = off` is visible before its record is flushed). The worker publishes how far it has gotten: every commit before that position is decoded, and every query it reached has run again and written its results, but for queries still waiting on one. `kyber.next(…, until_lsn)` returns when the worker passes the target and ends with that position, every result before it among its rows. A write the query never read resolves at once: nothing is waiting on it.
 
-On one server the driver takes the position and waits for it in one statement. A position received before the call cannot answer it: even with no new WAL, a catalog message may still be on its way. With a separate watch route the driver takes the position on the writer first. Any answer to `sync()` needs a request sent after the call, since only that can tell which commits came before it, so one trip is the least it can cost. Before, `sync()` took two statements and an await three (the status, the position, the wait). Trips and time for 100 calls on one live query, after writes that reach no live query, with 1 and 10,000 in the database (`kybersql/bench/progress.ts`, Postgres 18.7 preloaded, on an M1 Max under other load):
+On one server the driver takes the position and waits for it in one statement. A position received before the call cannot answer it: even with no new WAL, a catalog message may still be on its way. With a separate watch route the driver takes the position on the writer first. Any answer to `sync()` needs a request sent after the call, since only that can tell which commits came before it, so one trip is the least it can cost. Before, `sync()` took two statements and an await three (the status, the position, the wait). Trips and time for 100 calls on one live query, after writes that reach no live query, with 1 and 10,000 in the database (`kybersql/bench/progress.ts`, Postgres 18.7 preloaded, on a quiet 8-core VM):
 
 | Call, live queries | Trips, before | Trips, now | Median, before | Median, now | p99, before | p99, now |
 | --- | --- | --- | --- | --- | --- | --- |
-| `sync()`, 1 | 200 | 100 | 1.01 ms | 0.48 ms | 18.9 ms | 5.7 ms |
-| `awaitTxId()` at once, 1 | 300 | 3 | 1.40 ms | 0.08 ms | 21.5 ms | 24.5 ms |
-| `awaitTxId()` 5 ms later, 1 | 300 | 0 | 1.70 ms | 0.02 ms | 8.2 ms | 0.09 ms |
-| `sync()`, 10,000 | 200 | 100 | 0.64 ms | 0.63 ms | 4.9 ms | 5.3 ms |
-| `awaitTxId()` at once, 10,000 | 300 | 1 | 0.50 ms | 0.09 ms | 3.0 ms | 2.0 ms |
-| `awaitTxId()` 5 ms later, 10,000 | 300 | 1 | 0.75 ms | 0.02 ms | 12.8 ms | 0.18 ms |
+| `sync()`, 1 | 200 | 100 | 0.28 ms | 0.20 ms | 1.12 ms | 0.53 ms |
+| `awaitTxId()` at once, 1 | 300 | 1 | 0.26 ms | 0.037 ms | 0.69 ms | 0.15 ms |
+| `awaitTxId()` 5 ms later, 1 | 300 | 0 | 0.29 ms | 0.006 ms | 0.84 ms | 0.016 ms |
+| `sync()`, 10,000 | 200 | 100 | 0.18 ms | 0.13 ms | 0.33 ms | 0.27 ms |
+| `awaitTxId()` at once, 10,000 | 300 | 1 | 0.23 ms | 0.035 ms | 0.32 ms | 0.083 ms |
+| `awaitTxId()` 5 ms later, 10,000 | 300 | 0 | 0.25 ms | 0.007 ms | 0.37 ms | 0.029 ms |
 
 An `awaitTxId()` usually costs no trip. A delivery that names the transaction answers it, and so does a proof the worker publishes after a pass. A snapshot alone cannot say which transactions rolled back, so the proof names commits: bit `i` of its 64-bit mask says the worker decoded the commit of full transaction ID `newest - i`, took in the catalog messages it sent, and ran every query that either reached.
 
@@ -522,12 +549,12 @@ Writers in one client, each awaiting its own commits on one live query their wri
 
 | Writers | Awaits | Asked the server | Median | p99 |
 | --- | --- | --- | --- | --- |
-| 1 | 100 | 1 | 0.11 ms | 6.8 ms |
-| 4 | 400 | 0 | 0.22 ms | 3.5 ms |
-| 16 | 1,600 | 0 | 0.26 ms | 1.5 ms |
-| 64 | 6,400 | 24 | 0.35 ms | 3.1 ms |
+| 1 | 100 | 1 | 0.050 ms | 3.5 ms |
+| 4 | 400 | 0 | 0.053 ms | 0.15 ms |
+| 16 | 1,600 | 0 | 0.10 ms | 0.54 ms |
+| 64 | 6,400 | 8 | 0.14 ms | 1.7 ms |
 
-The 24 were older than the mask's 64 bits by the time a proof came. With a synchronous standby 10 ms away, which holds each commit's lock until it answers, 64 writers asked the server 21 times in 3,200 awaits, at a median of 1.9 ms.
+The 8 were older than the mask's 64 bits by the time a proof came. With a synchronous standby 10 ms away, which holds each commit's lock until it answers, 64 writers asked the server 32 times in 3,200 awaits, at a median of 0.20 ms. With each writer's commits also reaching the others' queries, they asked twice, at a median of 2.8 ms.
 
 The visibility rules below apply: a commit the worker decodes is skipped for a subscription whose snapshot already shows it, and a registration reports every recent commit its snapshot does not show.
 

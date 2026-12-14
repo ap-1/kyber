@@ -141,6 +141,102 @@ test("a transaction that writes two tables reaches both queries' handles before 
   }
 });
 
+test("a batch that ends between a commit's queries still brings them to their client together", { skip }, async (t) => {
+  const db = new Postgres(url!, { max: 4 });
+  const [{ setting, name }] = (await db.query<{ setting: string | null; name: string }>("select current_setting('kyber.batch_faults', true) as setting, current_database() as name")) as [{ setting: string | null; name: string }];
+  if (setting === null) {
+    await db.end();
+    return t.skip("kyber was built without -DKYBER_FAULTS, which ends batches early for this");
+  }
+  try {
+    await db.query("drop table if exists pub_a, pub_b, pub_c");
+    for (const table of ["pub_a", "pub_b", "pub_c"]) {
+      await db.query(`create table ${table}(id integer primary key, n integer)`);
+      await db.query(`insert into ${table} values (1, 0)`);
+    }
+    // Every batch ends after one run, so each of a commit's three queries is in a batch of its own unless they join.
+    // The worker reads the setting as it starts.
+    await db.query(`alter database "${name}" set kyber.batch_faults = 1`);
+    await db.query("select pg_terminate_backend(pid) from pg_stat_activity where datname = current_database() and backend_type = 'kyber worker'");
+    for (let i = 0; i < 100 && (await db.query("select 1 from pg_replication_slots where database = current_database() and active")).length > 0; i++) await new Promise((r) => setTimeout(r, 50));
+    const seen: number[][] = [];
+    const handles: LiveQuery<{ n: number }[]>[] = [];
+    const read = () => seen.push(handles.map((h) => h.data[0]!.n));
+    for (const table of ["pub_a", "pub_b", "pub_c"]) handles.push(await db.watch<{ n: number }>(`select n from ${table} where id = 1`, [], { onValue: read }));
+    seen.length = 0;
+    for (let i = 1; i <= 20; i++) {
+      const x = await db.transaction(async (tx) => {
+        for (const table of ["pub_a", "pub_b", "pub_c"]) await tx.query(`update ${table} set n = $1 where id = 1`, [i]);
+        return (await tx.query<{ x: string }>("select pg_current_xact_id()::text as x"))[0]!.x;
+      });
+      await Promise.all(handles.map((h) => h.awaitTxId(x)));
+    }
+    assert.equal(seen.length, 60);
+    for (const values of seen) assert.ok(values.every((v) => v === values[0]), `a handler saw ${values.join(", ")}`);
+    await Promise.all(handles.map((h) => h.close()));
+  } finally {
+    await db.query(`alter database "${name}" reset kyber.batch_faults`);
+    await db.end();
+  }
+});
+
+test("a live query with together: false delivers a commit without waiting for a slower one, and shares with none that waits", { skip }, async () => {
+  const db = new Postgres(url!, { max: 4 });
+  try {
+    await db.query("drop table if exists pub_apart");
+    await db.query("create table pub_apart(id integer primary key, n integer)");
+    await db.query("insert into pub_apart values (1, 0)");
+    // A run of a millisecond or more, which kyber.rerun_max_share puts off for nine times as long: the commits below come faster.
+    const slow = "select max(a.n) as n from pub_apart a, generate_series(1, 30000) g where a.id = 1 and g > 0";
+    const cheap = "select n from pub_apart where id = 1";
+    const ahead: number[] = [];
+    let medium!: LiveQuery<{ n: number }[]>;
+    const fast = await db.watch<{ n: number }>(cheap, [], {
+      together: false,
+      onValue: (rows) => {
+        if (rows[0]!.n > medium.data[0]!.n) ahead.push(rows[0]!.n);
+      },
+    });
+    medium = await db.watch<{ n: number }>(slow, []);
+    const queries = async () => ((await db.query<{ n: number }>("select (kyber.server()::jsonb->>'queries')::int as n")) as [{ n: number }])[0].n;
+    const before = await queries();
+    // The same statement, waiting: a query of its own in the worker.
+    const waits = await db.watch<{ n: number }>(cheap, []);
+    assert.equal(await queries(), before + 1);
+    for (let i = 1; i <= 20; i++) {
+      const [{ x }] = (await db.query<{ x: string }>("with w as (update pub_apart set n = $1 where id = 1 returning 1) select pg_current_xact_id()::text as x from (select count(*) from w) c", [i])) as [{ x: string }];
+      await fast.awaitTxId(x);
+    }
+    const [{ x }] = (await db.query<{ x: string }>("select pg_current_xact_id()::text as x")) as [{ x: string }];
+    await Promise.all([medium.awaitTxId(x), waits.awaitTxId(x)]);
+    assert.ok(ahead.length > 0, "the cheap query never delivered a commit before the slow one");
+    assert.deepEqual([fast.data, medium.data, waits.data], [[{ n: 20 }], [{ n: 20 }], [{ n: 20 }]]);
+    await Promise.all([fast.close(), medium.close(), waits.close()]);
+    // For every live query of a client, by the setting on its connections.
+    const apart = new Postgres(url!, { max: 2, connection: { "kyber.deliver_together": "off" } });
+    try {
+      const seen: number[] = [];
+      let other!: LiveQuery<{ n: number }[]>;
+      const one = await apart.watch<{ n: number }>(cheap, [], {
+        onValue: (rows) => {
+          if (rows[0]!.n > other.data[0]!.n) seen.push(rows[0]!.n);
+        },
+      });
+      other = await apart.watch<{ n: number }>(slow, []);
+      for (let i = 21; i <= 40; i++) {
+        const [{ x }] = (await db.query<{ x: string }>("with w as (update pub_apart set n = $1 where id = 1 returning 1) select pg_current_xact_id()::text as x from (select count(*) from w) c", [i])) as [{ x: string }];
+        await one.awaitTxId(x);
+      }
+      assert.ok(seen.length > 0, "with the setting off on its connections, the cheap query never delivered a commit before the slow one");
+      await Promise.all([one.close(), other.close()]);
+    } finally {
+      await apart.end();
+    }
+  } finally {
+    await db.end();
+  }
+});
+
 test("queries on one client whose results are the same text receive it once, and each has its own copy", { skip }, async () => {
   // The server's bytes to the watching client, counted on the way.
   const target = new URL(url!);

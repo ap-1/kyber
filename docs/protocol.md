@@ -99,6 +99,8 @@ select * from kyber.subscribe($3, $4, array[$1::text, $2::text], $5, $6)
 2. every setting its connection set at startup, through `options` or as a startup parameter, except `application_name`, `client_encoding`, `database`, `options`, `replication`, `role`, `session_authorization`, `user` and `kyber.*`;
 3. the settings of the identity the query runs as, which outrank the two above.
 
+A live query whose results should go out as soon as it has them, rather than with the other queries a commit reached on the channel, adds `kyber.deliver_together` set to `off` ([design](design.md#delivery)).
+
 `as_role` runs the query as another role, one the calling role may `SET ROLE` to, under that role's privileges and row-level security. Null runs it as the calling role. A client passes a name as written:
 
 ```sql

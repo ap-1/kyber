@@ -309,7 +309,7 @@ await using live = await sql.watch<{ id: number; title: string }[]>`
 await using live2 = await sql.watch<{ id: number; title: string }[]>(
   "select id, title from todos where owner = $1 order by id",
   ["ada"],
-  { key: (r) => r.id },                                            // optional: key, signal, onWaiting, share, onAdded/onChanged/onRemoved/onValue/onError
+  { key: (r) => r.id },                                            // optional: key, signal, onWaiting, share, together, onAdded/onChanged/onRemoved/onValue/onError
 );
 await using live3 = await sql.watch(listTodos, { owner: "ada" }, { // a Standard Query; resolves once its first result is in
   onAdded(e) {},                                                   // { row, newIndex, key, txids }
@@ -332,6 +332,12 @@ await live.close();                               // or `await using`, or the si
 ```
 
 A `watch()` rejects with the query's error, or with a refusal (below). Then every commit that changes the result is delivered, in order, to the handlers, to `data`, and to the handle's readers; the first result is no event. Nothing is delivered before the handle is out, so a handler can use it, and a reader started on it misses no change. With several `watch()`es awaited together (`Promise.all`), a handler can run before the others resolve.
+
+The live queries of one client that a commit reached deliver it together, so its handlers see the commit in all of them at once. A cheap query waits for a slower one, up to 50 ms, and one whose runs take 10 ms or more delivers on its own. A commit whose queries on one client take longer than 50 ms to run between them can arrive in more than one delivery ([../docs/design.md](../docs/design.md#delivery)). To deliver each commit as soon as one query has it:
+
+```ts
+await using unread = await sql`select count(*)::int as n from messages where to_id = ${me} and not read`.watch({ together: false });
+```
 
 A live query that fails after that (its statement fails or is refused, a typed query's columns change, or its connection cannot read its results, as when its role loses the right or the extension is dropped) ends: `status` becomes `error`, `onError` is called, and every reader's next step, `sync()` and `awaitTxId()` throw the `LiveError`. With no `onError` and no reader, the client emits a process warning. A handler that throws, or returns a promise that rejects, ends its live query the same way, with what it threw. A connection that is lost is not a failure: it connects again, and what it missed is read again as a resync, for as long as that takes.
 

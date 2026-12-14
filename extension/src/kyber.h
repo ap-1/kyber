@@ -72,6 +72,7 @@ extern int kyber_delta_scrub_share;
 extern int kyber_pass_gap_ms;
 extern char *kyber_core_mode;
 extern bool kyber_qual_capture;
+extern bool kyber_deliver_together;
 extern bool kyber_core_hooks_available(void);
 #ifdef KYBER_FAULTS
 /* A build for tests only (-DKYBER_FAULTS): how many values the delta path builds wrong, from kyber.delta_faults. */
@@ -80,6 +81,8 @@ extern int kyber_delta_faults_left;
 extern int kyber_exit_delay;
 /* Which part of a proof of progress the worker leaves out, from kyber.progress_faults. */
 extern int kyber_progress_faults;
+/* After how many runs a batch ends, as at its cap, from kyber.batch_faults. */
+extern int kyber_batch_faults;
 /* How many MB the worker loses outside any memory context each second, from kyber.memory_faults, so that a test sees it notice. */
 extern int kyber_memory_faults;
 /* How long the worker waits after a batch's snapshot before its probes look at the catalog, from kyber.probe_pause, so that a test can commit in between. */

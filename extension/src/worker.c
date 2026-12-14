@@ -228,6 +228,8 @@ typedef struct SubFloor
 #define LOCK_WARY_TIMEOUT_MS 1
 /* A rerun this long or longer is an expensive query's: the cheap ones go first, and one that has waited this long past its time leads every other batch. */
 #define EXPENSIVE_RERUN_MS 10
+/* A query put off for longer than this holds back only its own channels and subscriptions (publish_progress), and has its own turn (hold_back): a shorter wait is no longer than a batch's. */
+#define PUT_OFF_MS 50
 /*
  * The most queries one family runs, and the longest, before their rows are turned into edits and go out: a family holds its results, and what it delivers waits for its end. Of these rows, a batch holds no more than this many bytes.
  */
@@ -1146,6 +1148,33 @@ append_items(StringInfo data, Datum array, bool isnull)
 	return n;
 }
 
+/* Whether a settings array names a setting, at a name's place in it. */
+static bool
+names_setting(Datum array, bool isnull, const char *name)
+{
+	Datum	   *elems;
+	bool	   *nulls;
+	int			n = 0;
+	int			i;
+
+	if (isnull)
+		return false;
+	deconstruct_array(DatumGetArrayTypeP(array), TEXTOID, -1, false, TYPALIGN_INT, &elems, &nulls, &n);
+	for (i = 0; i + 1 < n; i += 2)
+	{
+		if (!nulls[i])
+		{
+			char	   *v = TextDatumGetCString(elems[i]);
+			bool		same = pg_strcasecmp(v, name) == 0;
+
+			pfree(v);
+			if (same)
+				return true;
+		}
+	}
+	return false;
+}
+
 /* Keeps a request for the end of this transaction. */
 static void
 request(KyberDb *db, uint64 epoch, int64 id, int64 channel, Oid role, Oid owner, bool drop, char kind, int64 tag, const char *query, Datum params, bool noparams, Datum settings, bool nosettings)
@@ -1169,6 +1198,15 @@ request(KyberDb *db, uint64 epoch, int64 id, int64 channel, Oid role, Oid owner,
 		appendBinaryStringInfo(&data, query, strlen(query) + 1);
 	nparams = append_items(&data, params, noparams);
 	nsettings = append_items(&data, settings, nosettings);
+	/* The session's kyber.deliver_together, where its settings do not name it: one setting, keyed as they are, whichever way it came. */
+	if (query && !kyber_deliver_together && !names_setting(settings, nosettings, "kyber.deliver_together"))
+	{
+		appendStringInfoChar(&data, 'v');
+		appendBinaryStringInfo(&data, "kyber.deliver_together", sizeof("kyber.deliver_together"));
+		appendStringInfoChar(&data, 'v');
+		appendBinaryStringInfo(&data, "off", sizeof("off"));
+		nsettings += 2;
+	}
 	if (data.len > kyber_request_limit())
 		ereport(ERROR,
 				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
@@ -2220,6 +2258,7 @@ typedef struct LiveQuery
 	int			rerun_timeout;	/* kyber.rerun_timeout in the session that subscribed, which the worker's own and the role's tighten; 0 for none */
 	int			rerun_share;	/* kyber.rerun_max_share there, as tightened */
 	int			max_bytes;		/* kyber.max_result_bytes when it was subscribed; 0 for no limit */
+	bool		apart;			/* kyber.deliver_together off in its settings: it neither waits for nor holds back the others a commit reached on its clients */
 	MemoryContext cxt;
 	KeptResult *result;			/* the last delivered; NULL before the first */
 	Size		bytes;			/* what it holds, itself and its read set, as last counted */
@@ -2233,6 +2272,7 @@ typedef struct LiveQuery
 	bool		seeds_over;		/* its rows' keys and sort values would take the worker past kyber.max_worker_memory: it runs, holding its hashes alone */
 	TimestampTz not_before;		/* dirty, it does not run again until then */
 	double		last_ms;		/* how long its last rerun took */
+	double		prev_ms;		/* how long the one before took */
 	double		last_probe_ms;	/* how long its last probe turn took, which says nothing of its runs */
 	int			lock_waits;		/* the reruns in a row that met a lock they would have to wait for */
 	bool		lock_deferred;	/* put off by a lock, not by its share */
@@ -2256,6 +2296,7 @@ typedef struct LiveQuery
 	Oid		   *ptypes;
 	struct KeptPlan *kept;
 	uint64		last_batch;		/* the batch whose turn it last took */
+	uint64		listed;			/* the batch whose list it was on */
 	bool		recheck;		/* a role changed: its subscribers are checked again before it runs */
 	char	   *coarse;			/* the tables its last run read whole, by name; NULL for none */
 	struct DeltaQuery *delta;	/* what the delta path holds of it: NULL off the path */
@@ -5244,6 +5285,7 @@ find_query(Oid role, int max_rows, int max_bytes, int rerun_timeout, int rerun_s
 	Statement  *statement = statement_ref(text);
 	MemoryContext cxt,
 				old;
+	int			i;
 
 	initStringInfo(&key);
 	/* A live feed is its subscription's alone: what its client has loaded is no other's. */
@@ -5281,6 +5323,14 @@ find_query(Oid role, int max_rows, int max_bytes, int rerun_timeout, int rerun_s
 	q->params = copy_texts(cxt, nparams, params);
 	q->nsettings = nsettings;
 	q->settings = copy_texts(cxt, nsettings, settings);
+	for (i = 0; i + 1 < nsettings; i += 2)
+	{
+		bool		on;
+
+		/* A value that is no boolean fails the query's first run, as it fails to apply. */
+		if (settings[i] && settings[i + 1] && pg_strcasecmp(settings[i], "kyber.deliver_together") == 0 && parse_bool(settings[i + 1], &on))
+			q->apart = !on;
+	}
 	((QueryEntry *) hash_search(queries, &q->id, HASH_ENTER, NULL))->query = q;
 	old = MemoryContextSwitchTo(worker_cxt);
 	k->queries = lappend(k->queries, q);
@@ -8415,12 +8465,94 @@ release_body(SharedBody *shared)
 }
 
 
-/* A channel, as its subscriptions name it. */
+/* The commits named by results this worker queued to each channel since it last woke its clients, those whose wake is `wakes` (joins_turn). */
 typedef struct ChannelOf
 {
 	int64		channel;
 	Oid			owner;
 } ChannelOf;
+typedef struct QueuedChannel
+{
+	ChannelOf	key;
+	uint64		wake;
+	List	   *txids;
+} QueuedChannel;
+static HTAB *queued_channels = NULL;
+static uint64 wakes = 1;
+
+/* A query that neither waits for nor holds back the others a commit reached on its clients: kyber.deliver_together off, or a live feed, whose turns are its own. */
+static bool
+stands_apart(LiveQuery *q)
+{
+	return q->apart || q->feed != NULL;
+}
+
+static void
+note_commits(const Sub *s, List *txids)
+{
+	ChannelOf	key;
+	QueuedChannel *e;
+	bool		found;
+	MemoryContext old;
+	ListCell   *lc;
+
+	/* A query apart from its client's others brings none of them into its turn. */
+	if (txids == NIL || stands_apart(s->query))
+		return;
+	if (queued_channels == NULL)
+	{
+		HASHCTL		ctl;
+
+		ctl.keysize = sizeof(ChannelOf);
+		ctl.entrysize = sizeof(QueuedChannel);
+		ctl.hcxt = worker_cxt;
+		queued_channels = hash_create("kyber queued channels", 64, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+	}
+	memset(&key, 0, sizeof(key));
+	key.channel = s->channel;
+	key.owner = s->owner;
+	e = hash_search(queued_channels, &key, HASH_ENTER, &found);
+	if (!found)
+		e->txids = NIL;
+	if (!found || e->wake != wakes)
+	{
+		list_free(e->txids);
+		e->txids = NIL;
+		e->wake = wakes;
+	}
+	old = MemoryContextSwitchTo(worker_cxt);
+	foreach(lc, txids)
+		e->txids = list_append_unique_int(e->txids, lfirst_int(lc));
+	MemoryContextSwitchTo(old);
+}
+
+/* Whether a commit `snap` shows that reached q also reached a query whose result this batch queued to one of q's channels. */
+static bool
+shares_queued_commit(LiveQuery *q, Snapshot snap)
+{
+	ListCell   *lc;
+
+	if (queued_channels == NULL)
+		return false;
+	foreach(lc, q->members)
+	{
+		Sub		   *s = lfirst(lc);
+		ChannelOf	key;
+		QueuedChannel *e;
+		ListCell   *xc;
+
+		memset(&key, 0, sizeof(key));
+		key.channel = s->channel;
+		key.owner = s->owner;
+		e = hash_search(queued_channels, &key, HASH_FIND, NULL);
+		if (e == NULL || e->wake != wakes)
+			continue;
+		foreach(xc, q->txids)
+			if (list_member_int(e->txids, lfirst_int(xc)) && !XidInMVCCSnapshot((TransactionId) lfirst_int(xc), snap))
+				return true;
+	}
+	return false;
+}
 
 /*
  * The result bodies queued to each channel since the last wake, by their text but for the delivery number: another
@@ -8807,6 +8939,133 @@ static int64 full_channel = 0;
 static Oid	full_owner = InvalidOid;
 
 /*
+ * Whether q goes in this batch so that a commit's results reach each client together: a commit the
+ * batch's snapshot shows reached q and a query whose result this batch queued to one of q's
+ * channels, which shows it beside q's held result, which does not. Cheap queries only: an
+ * expensive one, one not yet run and one put off keep their own turn. Expensive is two runs in a
+ * row: one says little of a query that was cheap until then (the machine stalled).
+ */
+static bool
+turn_cheap(LiveQuery *q)
+{
+	return q->last_ms > 0 && !(q->last_ms >= EXPENSIVE_RERUN_MS && q->prev_ms >= EXPENSIVE_RERUN_MS);
+}
+
+static bool
+joins_turn(LiveQuery *q, Snapshot snap, TimestampTz now)
+{
+	return !q->dead && !stands_apart(q) && q->txids != NIL && turn_cheap(q) && q->not_before <= now && shares_queued_commit(q, snap);
+}
+
+static bool check_turn(LiveQuery *q);
+
+/* The queries of a batch's list by the channels of their subscriptions (hold_back). */
+typedef struct ChannelQueries
+{
+	ChannelOf	key;
+	List	   *queries;
+} ChannelQueries;
+
+/* Whether a commit `snap` shows reached both p and q. */
+static bool
+share_shown_commit(LiveQuery *p, LiveQuery *q, Snapshot snap)
+{
+	ListCell   *lc;
+
+	foreach(lc, q->txids)
+		if (list_member_int(p->txids, lfirst_int(lc)) && !XidInMVCCSnapshot((TransactionId) lfirst_int(lc), snap))
+			return true;
+	return false;
+}
+
+/*
+ * A cheap query put off by its share for no longer than PUT_OFF_MS holds back, until its time, the
+ * queries that a commit the snapshot shows reached with it on one of its clients: run now, they
+ * would show that commit beside its result that does not. Each one held back holds back others the
+ * same way. Put off for longer, or expensive, a query has its own turn.
+ */
+static void
+hold_back(List *dirty, Snapshot snap, TimestampTz now)
+{
+	TimestampTz until = TimestampTzPlusMilliseconds(now, PUT_OFF_MS);
+	List	   *waiting = NIL;
+	HTAB	   *by_channel;
+	HASHCTL		ctl;
+	dlist_iter	iter;
+	ListCell   *lc;
+	int			i;
+
+	dlist_foreach(iter, &dirty_queue)
+	{
+		LiveQuery  *p = dlist_container(LiveQuery, dirty_node, iter.cur);
+
+		if (!p->dead && !stands_apart(p) && p->txids != NIL && p->not_before > now && p->not_before <= until && turn_cheap(p) && !check_turn(p) && shows_any(snap, p->txids))
+			waiting = lappend(waiting, p);
+	}
+	if (waiting == NIL)
+		return;
+	ctl.keysize = sizeof(ChannelOf);
+	ctl.entrysize = sizeof(ChannelQueries);
+	ctl.hcxt = CurrentMemoryContext;
+	by_channel = hash_create("kyber queries by channel", 256, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+	foreach(lc, dirty)
+	{
+		LiveQuery  *q = lfirst(lc);
+		ListCell   *mc;
+
+		if (q->dead || stands_apart(q) || q->txids == NIL || q->not_before > now || check_turn(q))
+			continue;
+		foreach(mc, q->members)
+		{
+			Sub		   *sub = lfirst(mc);
+			ChannelOf	key;
+			ChannelQueries *e;
+			bool		found;
+
+			memset(&key, 0, sizeof(key));
+			key.channel = sub->channel;
+			key.owner = sub->owner;
+			e = hash_search(by_channel, &key, HASH_ENTER, &found);
+			if (!found)
+				e->queries = NIL;
+			e->queries = lappend(e->queries, q);
+		}
+	}
+	for (i = 0; i < list_length(waiting); i++)
+	{
+		LiveQuery  *p = list_nth(waiting, i);
+		ListCell   *mc;
+
+		foreach(mc, p->members)
+		{
+			Sub		   *sub = lfirst(mc);
+			ChannelOf	key;
+			ChannelQueries *e;
+			ListCell   *qc;
+
+			memset(&key, 0, sizeof(key));
+			key.channel = sub->channel;
+			key.owner = sub->owner;
+			e = hash_search(by_channel, &key, HASH_FIND, NULL);
+			if (e == NULL)
+				continue;
+			foreach(qc, e->queries)
+			{
+				LiveQuery  *q = lfirst(qc);
+
+				/* One put off already, by its share or by another here, waits as it is. */
+				if (q == p || q->not_before > now || !share_shown_commit(p, q, snap))
+					continue;
+				q->not_before = p->not_before;
+				waiting = lappend(waiting, q);
+			}
+		}
+	}
+	hash_destroy(by_channel);
+	list_free(waiting);
+}
+
+/*
  * Whether a run of a dirty query would reach anyone: a subscription with a result that a run is owed
  * to, or a new one whose channel has room for its first result. A client reads first results at its
  * own pace: one that subscribes to more than a channel holds gets them as it acknowledges the last.
@@ -8866,6 +9125,19 @@ wake_clients(void)
 	}
 	if (!woke)
 		return;
+	wakes++;
+	/* Every entry is from before this wake now: past twice the channels the server holds (4,096), start over rather than keep the departed, whose lists go with their context. */
+	if (queued_channels != NULL && hash_get_num_entries(queued_channels) > 8192)
+	{
+		HASH_SEQ_STATUS seq;
+		QueuedChannel *e;
+
+		hash_seq_init(&seq, queued_channels);
+		while ((e = hash_seq_search(&seq)) != NULL)
+			list_free(e->txids);
+		hash_destroy(queued_channels);
+		queued_channels = NULL;
+	}
 	/* Progress listeners sleep here for deliveries as well as commits with no delivery. */
 	ConditionVariableBroadcast(&my_db->cv);
 }
@@ -8954,6 +9226,7 @@ charge_rerun(LiveQuery *q, double elapsed_ms)
 	int			share = query_share(q);
 	TimestampTz wait;
 
+	q->prev_ms = q->last_ms;
 	q->last_ms = elapsed_ms;
 	q->lock_deferred = false;
 	run_ms += elapsed_ms;
@@ -9922,7 +10195,9 @@ delta_finish(LiveQuery *q, Snapshot snap)
 			Sub		   *s = lfirst(lc);
 			KyberQueued queued = deliver(s, body.data, &digest, false, &one);
 
-			if (queued == KYBER_TOO_BIG)
+			if (queued == KYBER_QUEUED)
+				note_commits(s, named);
+			else if (queued == KYBER_TOO_BIG)
 				refuse_too_big(s, body.len);
 		}
 		release_body(&one);
@@ -10856,7 +11131,10 @@ finish_run(LiveQuery *q, RunTurn turn, LiveResult *result, ErrorData *error, Str
 			len = whole.len;
 			queued = deliver(s, whole.data, result, s->fresh, &one_whole);
 			if (queued == KYBER_QUEUED)
+			{
 				s->fresh = false;
+				note_commits(s, txids);
+			}
 			else if (queued == KYBER_NO_ROOM)
 				q->need = whole.len;
 			*wrote = true;
@@ -10866,6 +11144,8 @@ finish_run(LiveQuery *q, RunTurn turn, LiveResult *result, ErrorData *error, Str
 		{
 			len = edits.len;
 			queued = deliver(s, edits.data, result, false, &one_edit);
+			if (queued == KYBER_QUEUED)
+				note_commits(s, txids);
 			*wrote = true;
 		}
 		if (queued == KYBER_TOO_BIG)
@@ -15921,6 +16201,9 @@ run_batch(void)
 	TimestampTz now = GetCurrentTimestamp();
 	FamilyMember *members;
 	bool		will_probe = false;
+	bool		closing = false;
+	bool		stopped = false;
+	int			runs_before;
 
 	/* The queries dirty now: one a run below makes dirty again waits for the next pass, and one put off waits for its time. */
 	next_due = 0;
@@ -15982,6 +16265,8 @@ run_batch(void)
 	full_owner = InvalidOid;
 	batch_number++;
 	INSTR_TIME_SET_CURRENT(started);
+	foreach(lc, dirty)
+		((LiveQuery *) lfirst(lc))->listed = batch_number;
 	/* What each run makes goes when the next begins: a batch holds one result at a time, not all it made. */
 	run = AllocSetContextCreate(batch, "kyber run", ALLOCSET_DEFAULT_SIZES);
 	members = MemoryContextAlloc(batch, sizeof(FamilyMember) * KYBER_FAMILY_MAX_QUERIES);
@@ -16124,7 +16409,7 @@ run_batch(void)
 		MemoryContextSwitchTo(old);
 	}
 	/*
-	 * A probe shows what the snapshot shows: every commit it shows must have reached its queries, or a state would hold half of one. So must a run, to name every commit it shows. The core's ring waits for commits on their way, so without a probe it leaves them to name_late.
+	 * A probe shows what the snapshot shows: every commit it shows must have reached its queries, or a state would hold half of one. So must a run, to name every commit it shows, and for its results to reach a client with the other queries that commit reached (joins_turn). The core's ring waits for commits on their way, so without a probe it leaves them to name_late and the next pass.
 	 */
 	feed_caught_up = false;
 	if (!in_recovery && (will_probe || !using_core_ring))
@@ -16180,6 +16465,21 @@ run_batch(void)
 	else if (in_recovery && !will_probe && standby_caught_up(batch, &snap))
 		batch_caught = snap;
 #endif
+	/* What that decoded reached queries the list does not hold. The snapshot shows it, so they run in this batch where its caps allow it. */
+	if (!in_recovery)
+		dlist_foreach(iter, &dirty_queue)
+		{
+			LiveQuery  *q = dlist_container(LiveQuery, dirty_node, iter.cur);
+
+			if (q->dead || q->listed == batch_number || (!check_turn(q) && rerun_deferred(q, now)))
+				continue;
+			q->listed = batch_number;
+			dirty = lappend(dirty, q);
+		}
+	if (!in_recovery)
+		hold_back(dirty, snap, now);
+again:
+	runs_before = runs;
 	foreach(lc, dirty)
 	{
 		LiveQuery	   *q = lfirst(lc);
@@ -16187,6 +16487,11 @@ run_batch(void)
 
 		/* It ran in its family's turn. */
 		if (q->last_batch == batch_number || q->dead)
+			continue;
+		/* Held back with a query put off (hold_back). */
+		if (q->not_before > now && !check_turn(q))
+			continue;
+		if (closing && !joins_turn(q, snap, now))
 			continue;
 		/*
 		 * A commit is decoded once its record is flushed, which can be before it is visible (while
@@ -16206,33 +16511,66 @@ run_batch(void)
 				clear_dirty(q);
 			continue;
 		}
-		/* The cap: the rest stay dirty, in their places at the front of the queue. A worker that is to end (wait_for_successor) leaves them to its successor. */
-		if (runs >= KYBER_BATCH_MAX_QUERIES || recycle_now)
-			break;
-		/* An expensive query, or one of no known cost after cheap ones, waits for the next batch: the results before it reach their clients at this commit, not after it. */
-		if (runs > 0 && (q->last_ms >= EXPENSIVE_RERUN_MS || (q->last_ms == 0 && ran_cheap)))
-			break;
-		ran_cheap = q->last_ms != 0;
-		if (runs > 0)
+		/* A worker that is to end (wait_for_successor) leaves the rest to its successor. */
+		if (recycle_now)
 		{
-			instr_time	now;
-
-			INSTR_TIME_SET_CURRENT(now);
-			INSTR_TIME_SUBTRACT(now, started);
-			if (INSTR_TIME_GET_MILLISEC(now) >= KYBER_BATCH_MAX_MS)
-				break;
+			stopped = true;
+			break;
+		}
+		if (!closing)
+		{
 			/*
-			 * On a standby only the end of a transaction undoes what a run left that the transaction scopes: a cursor a function opened, an advisory lock it took (a run's settings are undone at a nest level of its own). So a turn goes on while every plan run in it shares a run (kyber_plan_shares_a_run), as a family's members do, and the next query after one that does not takes a transaction of its own. The outcomes a probe group worked out stay on the snapshot they were worked out on.
+			 * The cap, an expensive query, or one of no known cost after cheap ones: the rest wait for the next batch, in their places at the front of the queue, and the results before them reach their clients at this commit, not after it. So does any query once the batch has taken its time.
 			 */
-			if (in_recovery && kyber_turn_tainted && !(delta_usable(q) && q->delta->outcome &&
-													   q->delta->outcome->snapshot_number == snapshot_number))
+			bool		ends = runs >= KYBER_BATCH_MAX_QUERIES ||
+				(runs > 0 && (q->last_ms >= EXPENSIVE_RERUN_MS || (q->last_ms == 0 && ran_cheap)));
+
+#ifdef KYBER_FAULTS
+			ends = ends || (kyber_batch_faults > 0 && runs >= kyber_batch_faults);
+#endif
+
+			if (!ends && runs > 0)
 			{
-				batch_end(batch);
-				if (wrote)
-					wake_clients();
-				batch_begin(batch);
-				snap = batch_snapshot;
+				instr_time	elapsed;
+
+				INSTR_TIME_SET_CURRENT(elapsed);
+				INSTR_TIME_SUBTRACT(elapsed, started);
+				ends = INSTR_TIME_GET_MILLISEC(elapsed) >= KYBER_BATCH_MAX_MS;
 			}
+			if (ends && in_recovery)
+			{
+				stopped = true;
+				break;
+			}
+			/* On a primary the batch goes on for the cheap queries that keep a commit's results on each client together, within its time: no query's result waits longer for the others'. */
+			closing = ends;
+			if (closing && !joins_turn(q, snap, now))
+				continue;
+		}
+		if (closing)
+		{
+			instr_time	elapsed;
+
+			INSTR_TIME_SET_CURRENT(elapsed);
+			INSTR_TIME_SUBTRACT(elapsed, started);
+			if (INSTR_TIME_GET_MILLISEC(elapsed) >= KYBER_BATCH_MAX_MS)
+			{
+				stopped = true;
+				break;
+			}
+		}
+		ran_cheap = q->last_ms != 0;
+		/*
+		 * On a standby only the end of a transaction undoes what a run left that the transaction scopes: a cursor a function opened, an advisory lock it took (a run's settings are undone at a nest level of its own). So a turn goes on while every plan run in it shares a run (kyber_plan_shares_a_run), as a family's members do, and the next query after one that does not takes a transaction of its own. The outcomes a probe group worked out stay on the snapshot they were worked out on.
+		 */
+		if (runs > 0 && in_recovery && kyber_turn_tainted && !(delta_usable(q) && q->delta->outcome &&
+															   q->delta->outcome->snapshot_number == snapshot_number))
+		{
+			batch_end(batch);
+			if (wrote)
+				wake_clients();
+			batch_begin(batch);
+			snap = batch_snapshot;
 		}
 		/* While a rerun has lately met a lock: a query whose tables have one queued waits, without running. */
 		if (now < lock_wary_until && rerun_blocked(q))
@@ -16462,6 +16800,9 @@ run_batch(void)
 		}
 		run_alone(q, run, &snap, &wrote);
 	}
+	/* A query that joined can reach a client another left behind earlier in the list: once more, until a pass runs none. */
+	if (closing && !stopped && runs > runs_before)
+		goto again;
 	/* What the runs delivered goes out before the maps that follow them are made, which take their own time. */
 	wake_clients();
 	/*
@@ -16831,8 +17172,6 @@ owes_no_one(LiveQuery *q)
 	return true;
 }
 
-/* A query put off for longer than this holds back only its own channels and subscriptions (publish_progress): a shorter wait is no longer than a batch's. */
-#define PUT_OFF_MS 50
 
 /* A sweep was answered without a query it reached that was put off: the position published is to come down to it. */
 static bool owing_sweep = false;

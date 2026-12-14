@@ -199,6 +199,12 @@ export interface LiveQueryOptions<T, L extends boolean = ListOf<T>> {
    * reruns and delivers once, and each handle still has its own `data`, events and readers.
    */
   share?: boolean;
+  /**
+   * `false` delivers each commit to this live query as soon as its result is ready. By default, the
+   * live queries of one client that a commit reached deliver it together, so the client never shows
+   * the commit in one and not in another: a cheap one waits for a slower one, up to 50 ms.
+   */
+  together?: boolean;
 }
 
 /**
@@ -741,6 +747,8 @@ class Subscription<T> {
   readonly as: Subscribed<T>["as"];
   /** What it is shared by, where it is shared. */
   readonly key: string | undefined;
+  /** Whether it delivers each commit as soon as its result is ready, not with the client's other live queries. */
+  readonly apart: boolean;
   status: LiveStatus = "connecting";
   started = false;
   closed = false;
@@ -773,11 +781,12 @@ class Subscription<T> {
   /** A live feed's rows, which its bodies build: a feed has no handles and no result. */
   feed: Feed<any> | undefined;
 
-  constructor(id: number, statement: Statement<T>, as: Subscribed<T>["as"], key: string | undefined) {
+  constructor(id: number, statement: Statement<T>, as: Subscribed<T>["as"], key: string | undefined, apart: boolean) {
     this.id = id;
     this.statement = statement;
     this.as = as;
     this.key = key;
+    this.apart = apart;
   }
 
   saw(txids: readonly string[]): void {
@@ -921,7 +930,7 @@ export class LiveManager {
     const feed = new Feed<R>(statement, options);
     const server = await this.#start();
     if (this.#routed && this.#link.with && !this.#onMain) return this.#mainManager().feed(statement, options);
-    const sub = new Subscription(this.#nextId++, statement, options.as, undefined);
+    const sub = new Subscription(this.#nextId++, statement, options.as, undefined, false);
     sub.feed = feed;
     this.#subs.set(sub.id, sub);
     feed.attach({
@@ -1163,7 +1172,7 @@ export class LiveManager {
     let source = this.#sources.get(statement.source);
     if (source === undefined) this.#sources.set(statement.source, (source = this.#nextSource++));
     const as = options.as;
-    return JSON.stringify([source, statement.text, statement.params, as?.role ?? null, as?.settings ? Object.entries(as.settings) : null]);
+    return JSON.stringify([source, statement.text, statement.params, as?.role ?? null, as?.settings ? Object.entries(as.settings) : null, options.together === false]);
   }
 
   open<T>(statement: Statement<T>, options: WatchOptions<T> & Subscribed<T>, handle: LiveHandle<T>): Subscription<T> {
@@ -1177,7 +1186,7 @@ export class LiveManager {
       }
       return shared;
     }
-    const sub = new Subscription(this.#nextId++, statement, options.as, key);
+    const sub = new Subscription(this.#nextId++, statement, options.as, key, options.together === false);
     sub.waiting.add(handle);
     this.#subs.set(sub.id, sub);
     if (key !== undefined) this.#shared.set(key, sub);
@@ -2129,7 +2138,7 @@ class Server {
       // The worker runs under a session's settings: this client's, and its zone and DateStyle, as the server reports them, so that their text is what a query here returns; an identity's, from db.as(), over them.
       // DateStyle whole, its order with it: a connection's own `ISO` keeps the order the server's file gives, since a startup parameter outranks the role's and the database's, where the worker applies those first and then `ISO` keeps theirs, reading '01/02/2026' as another day.
       const reported = this.#reported;
-      const settings = Object.entries({ TimeZone: reported.TimeZone ?? "UTC", ...this.#link.session?.(), ...(reported.DateStyle ? { DateStyle: reported.DateStyle } : {}), ...sub.as?.settings }).flat();
+      const settings = Object.entries({ TimeZone: reported.TimeZone ?? "UTC", ...this.#link.session?.(), ...(reported.DateStyle ? { DateStyle: reported.DateStyle } : {}), ...sub.as?.settings, ...(sub.apart ? { "kyber.deliver_together": "off" } : {}) }).flat();
       // The role by its exact name, as set_config('role', …) takes it for a query: left to regrole's own reading, Admin is the role admin, 16384 the role of that number and "-" no role at all. And `none` is no role, the client's own, as SET ROLE reads it.
       const role = sub.as?.role;
       // From here a handle joining it is not in its first run's reach for certain, and catches up.
