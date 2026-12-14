@@ -2700,11 +2700,18 @@ describe("the delta path", { skip }, () => {
     try {
       const live = await sql.watch(text, []);
       await live.sync();
-      /** A change by the path, whose check comes a second later and counts the invalidations taken in, then pauses while `write` commits: the check's run takes its invalidation in. */
+      const pausing = async () => (await admin.query("select 1 from pg_stat_activity where datname = 'kyber_test_delta' and backend_type = 'kyber worker' and query = 'kyber.check_pause' and wait_event = 'PgSleep'")).length > 0;
+      /** A change by the path, whose check comes a second later and counts the invalidations taken in, then `write` once the check is seen in its pause: the check's run takes its invalidation in. A check that ended unseen, the test held up longer than the pause, is followed by another change's. */
       const checked = async (title: string, write: () => PromiseLike<unknown>) => {
-        await same(live, text, [], () => sql.query(`update ${tab} set title = '${title}' where id = 19`), delta, "a change by the path, whose check comes a second later");
-        const a = await server();
-        await sleep(1500);
+        let a: Server | undefined;
+        for (let i = 0; a === undefined; i++) {
+          const seen = await byPath((n) => sql.query(`update ${tab} set title = '${title} ${i}.${n}' where id = 19`), () => live.sync(), 1, "a change by the path, whose check comes a second later");
+          let paused = false;
+          for (const deadline = Date.now() + 15_000; !(paused = await pausing()) && (await server()).delta_checks === seen.delta_checks && Date.now() < deadline; ) await sleep(10);
+          const now = await server();
+          if (paused && now.delta_checks === seen.delta_checks) a = now;
+          else assert.ok(i < 3, `${title}: its check seen in its pause, not ${now.delta_checks - seen.delta_checks} ended unseen`);
+        }
         await write();
         let b = await server();
         for (const deadline = Date.now() + 10_000; b.delta_checks === a.delta_checks && Date.now() < deadline; await sleep(50)) b = await server();
