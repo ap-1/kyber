@@ -264,9 +264,10 @@ On the commit ring, a commit shows in snapshots once it leaves the proc array, a
   - A batch read the ring before its runs only when it probed. A run in any other batch showed commits whose frames came after it, and named none of them (66c4a9e8).
   - A rebase kept the read of `batch_open` and lost its setters, so no frame read during a batch counted as read in it. The settle step waited for such a frame as if it were still to come. Its change never reached a query whose run had not shown it (66c4a9e8).
   - Every commit in flight held back every database's position. A commit that one database's synchronous standby held back stalled `sync()` in all of them (66c4a9e8).
+  - Every transaction that sends invalidation messages, in any database, publishes a frame every worker reads. The settle step counted another database's as one that wrote every table, so each CREATE DATABASE and DROP DATABASE on the server that committed while a run settled sent its query to another run (b830dc53).
 - **Check:**
   - Code that acts on the frames read so far says how it covers commits the snapshot shows whose frames are still on their way (`KyberRingInflightXid`, `probe_catch_up`).
-  - A frame read while a batch is open is recorded with the tables it wrote (`ring_seen_note`), and the settle step asks whether it wrote what the run read.
+  - A frame read while a batch is open is recorded with the tables it wrote (`ring_seen_note`), and the settle step asks whether it wrote what the run read. Another database's frame wrote none of them: what it changed of the shared catalogs reaches the queries by its invalidation messages.
   - A commit's slot names its database, or no database where its frame can reach another database's queries: a catalog change, or a prepared transaction.
 
 ### A commit's position and its flush
