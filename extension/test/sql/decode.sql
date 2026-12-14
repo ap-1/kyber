@@ -174,8 +174,7 @@ ANALYZE checked;
 CALL watch('checked', 'SELECT count(*) FROM checked WHERE a @> ARRAY[5]', ARRAY['enable_seqscan', 'off']);
 SELECT reached();
 INSERT INTO checked VALUES (9001, ARRAY[6]);
--- No 5: nothing. On the commit ring, the query runs: its filter weighs no array, whose operators look up the type cache, and an insert into a GIN index's pending list reaches every scan of the index.
-SELECT reached() = CASE WHEN :'ring' THEN 'checked' ELSE '-' END AS as_its_gear_says;
+SELECT reached();                                     -- no 5: nothing
 INSERT INTO checked VALUES (9002, ARRAY[5]);
 SELECT reached();                                     -- 5: checked
 

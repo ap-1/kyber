@@ -1052,6 +1052,37 @@ hybrid_safe_scalar_type(Oid typid)
 }
 
 /*
+ * A type a filter term can weigh outside a transaction: one of hybrid_safe_scalar_type's, an array of one, or a domain
+ * over either, whose constraints a filter has no need to check. `array` says which. An array's operators find its
+ * element type in the type cache, and keep what they found in their call's own state: kyber_capture_hybrid_filter has
+ * each term's run once, inside the run's transaction (hybrid_term_warm), so that none looks there again.
+ */
+static bool
+hybrid_safe_type(Oid typid, bool *array)
+{
+	Oid			base = getBaseType(typid);
+	Oid			elem;
+
+	*array = false;
+	if (hybrid_safe_scalar_type(base))
+		return true;
+	elem = get_element_type(base);
+	if (OidIsValid(elem) && hybrid_safe_scalar_type(elem))
+	{
+		*array = true;
+		return true;
+	}
+	return false;
+}
+
+/* An array operator's function that keeps its element type's cache entry in its call's state after its first call. */
+static bool
+hybrid_array_fn(Oid fn)
+{
+	return fn == F_ARRAYCONTAINS || fn == F_ARRAYCONTAINED || fn == F_ARRAYOVERLAP || fn == F_ARRAY_EQ || fn == F_ARRAY_NE;
+}
+
+/*
  * Extracts strict immutable WHERE predicates from a single-table scan in Gear 2
  * core mode so worker.c can suppress shared-page and unindexed SeqScan false
  * wakeups directly against Commit Ring HeapTuples with zero catalog reads.
@@ -1137,17 +1168,20 @@ extract_hybrid_qual_list(List *quals, Index scanrelid, PlanState *ps, Relation h
 				Oid			valtype;
 				Oid			fn = get_opcode(opno);
 				Oid			coltype = TupleDescAttr(td, v->varattno - 1)->atttypid;
+				bool		array;
+				bool		val_array;
 
 				/*
 				 * Hybrid filter evaluates outside a transaction during ring
 				 * decode: only built-in immutable strict operators on built-in
-				 * base types and built-in collations are safe without syscache
-				 * or transaction state.
+				 * base types, arrays of them and domains over either, and
+				 * built-in collations, are safe without syscache or transaction
+				 * state (hybrid_safe_type).
 				 */
 				if (!OidIsValid(fn) || fn >= FirstNormalObjectId ||
 					func_volatile(fn) != PROVOLATILE_IMMUTABLE || !func_strict(fn))
 					continue;
-				if (!hybrid_safe_scalar_type(coltype))
+				if (!hybrid_safe_type(coltype, &array) || (array && !hybrid_array_fn(fn)))
 					continue;
 				if (OidIsValid(op->inputcollid) && op->inputcollid >= FirstNormalObjectId)
 					continue;
@@ -1158,7 +1192,7 @@ extract_hybrid_qual_list(List *quals, Index scanrelid, PlanState *ps, Relation h
 					*empty_io = true;
 					return;
 				}
-				if (!hybrid_safe_scalar_type(valtype))
+				if (!hybrid_safe_type(valtype, &val_array) || val_array != array)
 					continue;
 				{
 					int16		typlen;
@@ -1186,12 +1220,12 @@ extract_hybrid_qual_list(List *quals, Index scanrelid, PlanState *ps, Relation h
 					t->val_byval = typbyval;
 					t->val_len = typlen;
 					t->val = typbyval ? val : datumCopy(val, false, typlen);
-					/* An equality a hash speaks for, by built-in hash functions; text's only under a collation that needs no lookup. */
+					/* An equality a hash speaks for, by built-in hash functions; text's only under a collation that needs no lookup, and no array's, whose hash function looks up its element type. */
 					{
 						Oid			lhs;
 						Oid			rhs;
 
-						if (get_op_hash_functions(opno, &lhs, &rhs) && OidIsValid(lhs) && OidIsValid(rhs) &&
+						if (!array && get_op_hash_functions(opno, &lhs, &rhs) && OidIsValid(lhs) && OidIsValid(rhs) &&
 							lhs < FirstNormalObjectId && rhs < FirstNormalObjectId &&
 							(!OidIsValid(op->inputcollid) || op->inputcollid == DEFAULT_COLLATION_OID || op->inputcollid == C_COLLATION_OID))
 						{
@@ -4786,6 +4820,39 @@ kyber_capture_refusal(void)
 
 
 /*
+ * A term's function run once, inside the run's transaction, on the term's own value, where its first call looks
+ * something up: an array's element type in the type cache, or a collation. It keeps what it found in its call's state
+ * or a cache of the process's, so that the worker, weighing a row outside a transaction, reads no catalog. Both sides
+ * of such a term have the same type: no operator on two of hybrid_safe_type's collatable types or arrays takes two.
+ * A term whose own error stops it (kyber_term_fault) weighs nothing, every row a match; any other error is the run's.
+ */
+static void
+hybrid_term_warm(KyberQualTerm *t)
+{
+	MemoryContext save_cxt = CurrentMemoryContext;
+	uint32		save_holdoff = InterruptHoldoffCount;
+	uint32		save_qcancel = QueryCancelHoldoffCount;
+
+	if (!OidIsValid(t->coll) && !OidIsValid(get_element_type(getBaseType(t->coltype))))
+		return;
+	PG_TRY();
+	{
+		(void) FunctionCall2Coll(&t->flinfo, t->coll, t->val, t->val);
+	}
+	PG_CATCH();
+	{
+		MemoryContextSwitchTo(save_cxt);
+		if (!kyber_term_fault(geterrcode()))
+			PG_RE_THROW();
+		FlushErrorState();
+		InterruptHoldoffCount = save_holdoff;
+		QueryCancelHoldoffCount = save_qcancel;
+		t->att = 0;
+	}
+	PG_END_TRY();
+}
+
+/*
  * The watermark of the statement's own ORDER BY ... LIMIT N over this table's index scan, where the Limit filled its
  * window with a row whose value is not NULL: a row past it sorts after the Nth (the Limit's case in instrument). NULL
  * for none.
@@ -4798,8 +4865,11 @@ hybrid_watermark(const CapHybridScan *h)
 	foreach(lc, cap_hooks)
 	{
 		CapHookState *st = lfirst(lc);
+		bool		array;
 
+		/* Its comparison weighs rows outside a transaction, as any term does: on a type and collation that look up nothing. */
 		if (st->wm_active && st->rel != NULL && st->rel->relid == h->rel && !st->rel->coarse &&
+			hybrid_safe_type(st->wm_coltype, &array) && !array && (!OidIsValid(st->wm_coll) || st->wm_coll < FirstNormalObjectId) &&
 			st->wm_limit_seen && !st->wm_no_count && st->wm_limit_opt == LIMIT_OPTION_COUNT && st->wm_count > 0 &&
 			Max(st->wm_position, st->wm_rows_seen) >= st->wm_count && st->wm_has_last && !st->wm_last_null)
 			return st;
@@ -4863,6 +4933,7 @@ kyber_capture_hybrid_filter(MemoryContext cxt)
 			t->val_len = wm->wm_typlen;
 			t->val = wm->wm_typbyval ? wm->wm_last : datumCopy(wm->wm_last, false, wm->wm_typlen);
 			fmgr_info_cxt(wm->wm_opfn, &t->flinfo, cxt);
+			hybrid_term_warm(t);
 		}
 		if (h->nterms > 0)
 		{
@@ -4878,8 +4949,9 @@ kyber_capture_hybrid_filter(MemoryContext cxt)
 				{
 					dst->val = src->val_byval ? src->val : datumCopy(src->val, false, src->val_len);
 					fmgr_info_cxt(src->opfn, &dst->flinfo, cxt);
+					hybrid_term_warm(dst);
 					dst->hashed = false;
-					if (OidIsValid(src->hashcol))
+					if (dst->att > 0 && OidIsValid(src->hashcol))
 					{
 						fmgr_info_cxt(src->hashcol, &dst->hashinfo, cxt);
 						dst->valhash = DatumGetUInt32(OidFunctionCall1Coll(src->hashval, src->coll, dst->val));

@@ -260,6 +260,62 @@ describe("kyber's precision", { skip }, () => {
     await live.close();
   });
 
+  test("an array's containment and a domain's equality: a row without the tag or the value reaches no query, and one with it reaches its own", async () => {
+    await sql.query(`create domain px_mail as text check (value like '%@%')`);
+    await sql.query(`create table px_arr (id int primary key, tags text[] not null, mail px_mail not null)`);
+    await sql.query(`insert into px_arr select g, array['t' || (g % 50)], 'u' || (g % 100) || '@x' from generate_series(1, 2000) g`);
+    await sql.query(`create index on px_arr using gin (tags)`);
+    await sql.query(`create index on px_arr (mail)`);
+    await sql.query(`analyze px_arr`);
+    const tagged = await sql.watch<{ id: number }>(`select id from px_arr where tags @> array['t7'] order by id`, [], { key: (r) => r.id });
+    const mailed = await sql.watch<{ id: number }>(`select id from px_arr where mail = 'u7@x' order by id`, [], { key: (r) => r.id });
+    await tagged.sync();
+    await mailed.sync();
+    // Runs and probes both: on the commit ring a GIN index's pending list meets every insert, and only the filter's array term keeps a row without the tag from the query.
+    const cost = async () => {
+      const s = JSON.parse(((await sql.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s) as { reruns: number; probes: number };
+      return s.reruns + s.probes;
+    };
+    const reached = async (write: string) => {
+      const a = await cost();
+      await sql.query(write);
+      await tagged.sync();
+      await mailed.sync();
+      return (await cost()) - a;
+    };
+    assert.equal(await reached(`insert into px_arr values (9001, array['t8'], 'u8@x')`), 0, "a row with neither");
+    assert.equal(await reached(`update px_arr set tags = array['t10'] where id = 9`), 0, "a row's tag changed to another");
+    assert.equal(await reached(`update px_arr set mail = 'u10@x' where id = 9`), 0, "a row's value changed to another");
+    assert.ok((await reached(`insert into px_arr values (9002, array['t1', 't7'], 'u1@x')`)) >= 1, "a row with the tag");
+    assert.ok((await reached(`insert into px_arr values (9003, array['t3'], 'u7@x')`)) >= 1, "a row with the value");
+    assert.deepEqual(tagged.data, await sql.query(`select id from px_arr where tags @> array['t7'] order by id`));
+    assert.deepEqual(mailed.data, await sql.query(`select id from px_arr where mail = 'u7@x' order by id`));
+    assert.ok(tagged.data.some((r) => r.id === 9002) && mailed.data.some((r) => r.id === 9003));
+    await tagged.close();
+    await mailed.close();
+  });
+
+  test("a window of an enum's labels, which the worker cannot compare outside a transaction: a row past it and a row into it are both delivered as Postgres returns them", async () => {
+    await sql.query(`create type px_level as enum ('low', 'high')`);
+    // A label added between two others gets an odd OID, and comparing one looks the label up in the catalog.
+    await sql.query(`alter type px_level add value 'mid' before 'high'`);
+    await sql.query(`create table px_lvl (id int primary key, level px_level not null, note text)`);
+    await sql.query(`create index on px_lvl (level, id)`);
+    await sql.query(`insert into px_lvl select g, (case when g <= 1997 then 'low' else 'high' end)::px_level, 'n' from generate_series(1, 2000) g`);
+    await sql.query(`analyze px_lvl`);
+    // A column outside the index, so the scan reads the table, and the commit ring weighs a new row by the window's last.
+    const text = `select id, level, note from px_lvl order by level desc, id desc limit 3`;
+    const top = await sql.watch<{ id: number; level: string; note: string }>(text, [], { key: (r) => r.id });
+    const r = new Reader(top);
+    await r.next();
+    await sql.query(`insert into px_lvl values (3000, 'mid', 'n')`);
+    await top.sync();
+    await sql.query(`insert into px_lvl values (3001, 'high', 'n')`);
+    assert.deepEqual((await r.next()).value.map((x) => x.id), [3001, 2000, 1999]);
+    assert.deepEqual(top.data, await sql.query(text));
+    await top.close();
+  });
+
   test("ORDER BY ... LIMIT N watermarks suppress historical writes on ASC, DESC, and partial windows", async () => {
     await sql.query(`create table px_feed (id int primary key, score int not null, title text)`);
     await sql.query(`create index px_feed_score_desc on px_feed (score desc, id desc)`);
