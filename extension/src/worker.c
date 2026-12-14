@@ -9404,6 +9404,9 @@ rerun_deferred(LiveQuery *q, TimestampTz now)
 	return true;
 }
 
+/* A probation turn's run is on (probation_turn): it answers one change, which its probes answered too. */
+static bool probation_run = false;
+
 /*
  * A query's reruns take at most kyber.rerun_max_share of the worker's time: after one, it waits until the share holds. The commits that reach it meanwhile make it dirty once, so one expensive query under constant writes runs at most this often, however many there are.
  */
@@ -9424,6 +9427,11 @@ charge_rerun(LiveQuery *q, double elapsed_ms)
 		q->not_before = 0;
 		return;
 	}
+	/*
+	 * A run on probation is charged nothing: a kept plan has kyber.delta_probation of them, one a change, and charged nine times over at 10 percent they would put each change of a burst a large result takes on probation off by nine times its run, where the next change on the path costs a probe. What its probes took is charged as ever.
+	 */
+	if (probation_run)
+		return;
 	wait = (TimestampTz) (charged * 1000 * (100 - share) / share);
 	q->not_before = GetCurrentTimestamp() + wait;
 	run_wait_ms += wait / 1000.0;
@@ -11763,7 +11771,7 @@ probation_turn(LiveQuery *q, MemoryContext run, Snapshot *snap, bool *wrote)
 	char	  **mrow = NULL;
 	uint64		kept = kept_results;
 	uint64		seen = o->seen;
-	LiveResult *result;
+	LiveResult *volatile result;
 	Snapshot	before;
 	char	   *report;
 	StringInfoData text;
@@ -11801,7 +11809,16 @@ probation_turn(LiveQuery *q, MemoryContext run, Snapshot *snap, bool *wrote)
 	/* The run reads at the snapshot the outcome was worked out at: where the two agree, the aggregates kept for its groups are that snapshot's, and the next change moves them on. */
 	q->delta->keep_groups = true;
 	before = *snap;
-	result = run_alone(q, run, snap, wrote);
+	probation_run = true;
+	PG_TRY();
+	{
+		result = run_alone(q, run, snap, wrote);
+	}
+	PG_FINALLY();
+	{
+		probation_run = false;
+	}
+	PG_END_TRY();
 	if (q->delta != NULL)
 		q->delta->keep_groups = false;
 	if (probed_at != snapshot_number)

@@ -1676,6 +1676,40 @@ describe("the delta path", { skip }, () => {
     }
   });
 
+  test("a run on probation puts its query off for nothing under kyber.rerun_max_share, and any other run as ever", { timeout: 60_000 }, async () => {
+    const restart = async () => {
+      await admin.query("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_delta' and backend_type = 'kyber worker'");
+      for (let i = 0; i < 100 && (await admin.query("select 1 from pg_replication_slots where database = 'kyber_test_delta' and active")).length > 0; i++) await sleep(50);
+    };
+    const t = await table();
+    const text = `select id, title, n from ${t} where owner = $1 order by id`;
+    await admin.query("alter database kyber_test_delta set kyber.delta_probation = 4");
+    await restart();
+    try {
+      const live = await sql.watch<{ id: number }>(text, [27], { key: (r) => r.id });
+      await live.sync();
+      const a = await server();
+      for (let i = 0; i < 4; i++) {
+        await sql.query(`update ${t} set title = 'probation ${i}' where id = ${27 + 40 * i}`);
+        await live.sync();
+      }
+      const b = await server();
+      assert.deepEqual([b.probation_passes - a.probation_passes, b.probation_failures - a.probation_failures], [4, 0], "four changes on probation, each run");
+      assert.equal(b.run_wait_ms - a.run_wait_ms, 0, "and none of their runs put the query off");
+      assert.deepEqual(live.data, await sql.query(text, [27]));
+      // A first run is a run like any other.
+      const other = await sql.watch(text, [28]);
+      await other.sync();
+      const c = await server();
+      assert.equal(c.reruns - b.reruns, 1);
+      assert.ok(c.run_wait_ms > b.run_wait_ms, "a run off probation is charged");
+      await Promise.all([live.close(), other.close()]);
+    } finally {
+      await admin.query("alter database kyber_test_delta set kyber.delta_probation = 0");
+      await restart();
+    }
+  });
+
   test("a rest ends by its age, which a build with -DKYBER_FAULTS shortens, and the statement is weighed again", { timeout: 120_000 }, async (t) => {
     const [{ ms }] = (await sql.query<{ ms: string | null }>("select current_setting('kyber.rest_ms', true) as ms")) as [{ ms: string | null }];
     if (ms === null) return t.skip("kyber was built without -DKYBER_FAULTS, which shortens a rest's ten minutes");
