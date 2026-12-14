@@ -6,7 +6,7 @@ Most apps do not need live queries. This page lays out what people use today to 
 
 Kyber makes a Postgres `SELECT` live on a server you run. It has a few defining traits:
 
-- **Any `SELECT`**, joins, aggregates, window functions and policies included, as Postgres runs it. A state it delivers is a result Postgres returned for a run of the statement, or, on [the delta path](design.md#the-delta-path), the last state with the changed rows, or the changed groups of an aggregate, replaced by what Postgres returned for them.
+- **Any `SELECT`**, joins, aggregates, window functions and policies included, as Postgres runs it. A state it delivers is a result Postgres returned for a run of the statement, or, on [the delta path](design.md#the-delta-path), the last state with the changed rows, or the changed groups of an aggregate or partitions of a window, replaced by what Postgres returned for them.
 - **Precise waking.** A commit reruns only the live queries whose index ranges or rows it touched, and only the rows that changed leave the server.
 - **Postgres's own access rules.** Each live query runs as its subscriber's role and settings, so row-level security applies per subscriber.
 - **Self-hosted and server-side.** It is a C extension in your Postgres and a Node driver in your server. Your app serves the results to its own clients.

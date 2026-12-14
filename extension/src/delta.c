@@ -144,6 +144,7 @@ struct DeltaPlan
 	bool		capture;		/* its probes read through executors of their own, which only a capture sees */
 	/* An aggregate statement's: its key is its GROUP BY's columns, a group's row under each, and no column for a statement that is one group */
 	bool		grouped;
+	bool		windowed;		/* a window statement's: grouped, its key the columns every window partitions by, each a partition's rows under it */
 	Oid			keyeq[INDEX_MAX_KEYS];	/* each key column's grouping equality */
 	bool		old_keyed;		/* every update and delete of the driving table logs the old row's key columns, by its replica identity */
 	KyberMaintain *maintain;	/* what keeping its groups' aggregates takes (maintain.c); NULL for a statement whose groups are probed */
@@ -1049,22 +1050,38 @@ grouped_shape(Query *q)
 }
 
 /*
- * The statement's shape allows a probe: nothing makes one row of its result depend on a row of its driving table under another key. A row's key is its own, or for an aggregate statement its group's: a group's row is read from that group's rows alone, so GROUP BY, aggregates and HAVING stand where the key is the grouping columns (classify_group). A subquery/CTE in FROM is held to the same with no aggregate, no LIMIT and no need of an ORDER BY; the statement needs one only for a LIMIT, which without one keeps the rows the plan finds first.
+ * The statement's shape allows a probe: nothing makes one row of its result depend on a row of its driving table under another key. A row's key is its own, or for an aggregate statement its group's: a group's row is read from that group's rows alone, so GROUP BY, aggregates and HAVING stand where the key is the grouping columns (classify_group). So do window functions where the key is the columns every window partitions by (classify_window): a window's frame never leaves its partition. A subquery/CTE in FROM is held to the same with no aggregate, no LIMIT and no need of an ORDER BY, and with windows only where they are what classifies the statement (window_sub_shape); the statement needs one only for a LIMIT, which without one keeps the rows the plan finds first.
  */
 static bool
-probe_shape(Query *q, bool sub)
+shape_allows(Query *q, bool sub, bool windows)
 {
 	bool		grouped = grouped_shape(q);
+	bool		windowed = q->hasWindowFuncs || q->windowClause != NIL;
 
-	if (q->commandType != CMD_SELECT || q->hasWindowFuncs || q->hasTargetSRFs || q->hasDistinctOn || q->hasRecursive || q->hasModifyingCTE || q->hasForUpdate ||
+	if (q->commandType != CMD_SELECT || q->hasTargetSRFs || q->hasDistinctOn || q->hasRecursive || q->hasModifyingCTE || q->hasForUpdate ||
 		(sub && q->cteList != NIL) || q->groupingSets != NIL ||
-		q->windowClause != NIL || q->distinctClause != NIL || q->setOperations != NULL || q->rowMarks != NIL ||
+		q->distinctClause != NIL || q->setOperations != NULL || q->rowMarks != NIL ||
 		q->limitOffset != NULL || q->limitOption == LIMIT_OPTION_WITH_TIES || q->jointree == NULL || (q->limitCount != NULL && (sub || q->sortClause == NIL)))
+		return false;
+	if (windowed && (!windows || grouped))
 		return false;
 	if (grouped && (sub || kyber_delta_aggregates == KYBER_AGGREGATES_OFF || q->cteList != NIL))
 		return false;
 	/* A volatile function can answer for how many rows came before, or for a call before. */
 	return !contain_volatile_functions((Node *) q);
+}
+
+static bool
+probe_shape(Query *q, bool sub)
+{
+	return shape_allows(q, sub, !sub);
+}
+
+/* A subquery or CTE in FROM whose windows the statement is classified by. */
+static bool
+window_sub_shape(Query *q)
+{
+	return q->hasWindowFuncs && shape_allows(q, true, true);
 }
 
 /* The column of a table a grouping expression is, where it is one: from Postgres 18 the statement names its grouping expressions through a range table entry of their own. */
@@ -1476,6 +1493,330 @@ ordered_from(Query *q)
 	return false;
 }
 
+/* Every window function a query's targets compute: its sublinks' are their own queries'. */
+static bool
+window_funcs_walker(Node *node, void *context)
+{
+	List	  **out = context;
+
+	if (node == NULL || IsA(node, Query))
+		return false;
+	if (IsA(node, WindowFunc))
+		*out = lappend(*out, node);
+	return expression_tree_walker(node, window_funcs_walker, context);
+}
+
+/*
+ * Whether a window function's value is the same whatever order the rows its window's ORDER BY cannot tell apart, its peers, reach it in: a partition read for its key alone can meet them in another order than a run does. rank, dense_rank, percent_rank and cume_dist count peers whole. An aggregate's frame takes peers whole under RANGE and GROUPS, and under ROWS only as the whole partition; then its value is its rows', where the aggregate's is the same in any order.
+ */
+static bool
+window_peer_free(WindowFunc *wf, WindowClause *wc)
+{
+	if (!wf->winagg)
+		return wf->winfnoid == F_RANK_ || wf->winfnoid == F_DENSE_RANK_ || wf->winfnoid == F_PERCENT_RANK_ || wf->winfnoid == F_CUME_DIST_;
+	if ((wc->frameOptions & FRAMEOPTION_ROWS) &&
+		!((wc->frameOptions & FRAMEOPTION_START_UNBOUNDED_PRECEDING) && (wc->frameOptions & FRAMEOPTION_END_UNBOUNDED_FOLLOWING)))
+		return false;
+	return kyber_agg_order_free(wf->winfnoid, wf->args, false);
+}
+
+/*
+ * Whether a window has no peers: the driving table is the only table its rows come from, and its PARTITION BY and ORDER BY name every column of a unique index of that table, by that index's equality, none of which holds a null. Then each function meets its partition's rows in one order, the run's and the probe's alike.
+ */
+static bool
+window_unique(Query *dq, int rtindex, Relation rel, WindowClause *wc)
+{
+	List	   *clauses = list_concat_copy(wc->partitionClause, wc->orderClause);
+	List	   *indexes;
+	ListCell   *lc;
+	bool		found = false;
+
+	if (list_length(dq->jointree->fromlist) != 1 || !IsA(linitial(dq->jointree->fromlist), RangeTblRef) ||
+		linitial_node(RangeTblRef, dq->jointree->fromlist)->rtindex != rtindex)
+		return false;
+	indexes = RelationGetIndexList(rel);
+	foreach(lc, indexes)
+	{
+		Relation	index = index_open(lfirst_oid(lc), AccessShareLock);
+		Form_pg_index form = index->rd_index;
+		bool		all = form->indisunique && form->indisvalid &&
+			heap_attisnull(index->rd_indextuple, Anum_pg_index_indpred, NULL) &&
+			heap_attisnull(index->rd_indextuple, Anum_pg_index_indexprs, NULL);
+		int			k;
+
+		for (k = 0; all && k < form->indnkeyatts; k++)
+		{
+			AttrNumber	att = form->indkey.values[k];
+			ListCell   *cc;
+			bool		named = false;
+
+			all = att > 0 && TupleDescAttr(RelationGetDescr(rel), att - 1)->attnotnull;
+			foreach(cc, clauses)
+			{
+				SortGroupClause *sgc = lfirst_node(SortGroupClause, cc);
+				TargetEntry *tle = get_sortgroupclause_tle(sgc, dq->targetList);
+				Var		   *var = (Var *) tle->expr;
+
+				if (IsA(var, Var) && var->varlevelsup == 0 && var->varno == rtindex && var->varattno == att && OidIsValid(sgc->eqop) &&
+					get_op_opfamily_strategy(sgc->eqop, index->rd_opfamily[k]) == BTEqualStrategyNumber &&
+					var->varcollid == index->rd_indcollation[k])
+					named = true;
+			}
+			all = all && named;
+		}
+		index_close(index, AccessShareLock);
+		if (all)
+		{
+			found = true;
+			break;
+		}
+	}
+	list_free(indexes);
+	list_free(clauses);
+	return found;
+}
+
+/* Whether every window function of the query is one whose value does not follow the order of its window's peers, or is over a window that has none. */
+static bool
+windows_peer_safe(Query *dq, int rtindex, Relation rel)
+{
+	List	   *funcs = NIL;
+	ListCell   *lc;
+	ListCell   *fc;
+	bool		ok = true;
+
+	(void) window_funcs_walker((Node *) dq->targetList, &funcs);
+	foreach(lc, dq->windowClause)
+	{
+		WindowClause *wc = lfirst_node(WindowClause, lc);
+		bool		peer_free = true;
+
+		foreach(fc, funcs)
+		{
+			WindowFunc *wf = lfirst(fc);
+
+			if (wf->winref == wc->winref && !window_peer_free(wf, wc))
+				peer_free = false;
+		}
+		if (!peer_free && !window_unique(dq, rtindex, rel, wc))
+		{
+			ok = false;
+			break;
+		}
+	}
+	list_free(funcs);
+	return ok;
+}
+
+/* Whether a query in FROM names nothing of the statement around it, a CTE of its or a column: then it plans alone. */
+static bool
+names_outside_walker(Node *node, void *context)
+{
+	int		   *level = context;
+
+	if (node == NULL)
+		return false;
+	if (IsA(node, RangeTblEntry))
+		return ((RangeTblEntry *) node)->rtekind == RTE_CTE && (int) ((RangeTblEntry *) node)->ctelevelsup > *level;
+	if (IsA(node, Var))
+		return (int) ((Var *) node)->varlevelsup > *level;
+	if (IsA(node, Aggref))
+		return (int) ((Aggref *) node)->agglevelsup > *level;
+	if (IsA(node, PlaceHolderVar))
+		return (int) ((PlaceHolderVar *) node)->phlevelsup > *level;
+	if (IsA(node, Query))
+	{
+		bool		found;
+
+		(*level)++;
+		found = query_tree_walker((Query *) node, names_outside_walker, context, QTW_EXAMINE_RTES_BEFORE);
+		(*level)--;
+		return found;
+	}
+	return expression_tree_walker(node, names_outside_walker, context);
+}
+
+/*
+ * A window statement's driving table and key: the table every window's rows come from, read once, and the columns of it every window the statement computes partitions by, in the order of their numbers. No frame leaves its partition, so a partition's rows come from the statement restricted to its key, as a group's row does from the statement restricted to its group, and the probe's rows replace every row held under the key. A change names the partition its old row was in and the one its new row is in, the old row's known as a group's is (classify_group). `dq` is the query the windows are in: the statement, or the subquery or CTE in FROM at `outer` whose window an outer WHERE limits (`where rn <= 3`). Each function's value must not follow the order of its window's peers, which a probe can meet in another order than a run, unless the window has none (window_unique).
+ */
+static bool
+classify_window(DeltaPlan *p, Query *q, int outer, int outer_cte, Query *dq, int rtindex)
+{
+	RangeTblEntry *rte = rt_fetch(rtindex, dq->rtable);
+	Relation	rel;
+	CountRel	count;
+	List	   *funcs = NIL;
+	List	   *used = NIL;
+	List	   *rels;
+	ListCell   *lc;
+	ListCell   *fc;
+	bool		ok;
+	int			saved_extra = list_length(p->extra_targets);
+	int			i;
+
+	if (rte->rtekind != RTE_RELATION || (rte->relkind != RELKIND_RELATION && rte->relkind != RELKIND_PARTITIONED_TABLE) || rte->tablesample != NULL)
+		return false;
+	count.relid = rte->relid;
+	count.n = 0;
+	(void) query_tree_walker(q, count_rel_walker, &count, QTW_EXAMINE_RTES_BEFORE);
+	if (count.n != 1)
+		return false;
+	(void) window_funcs_walker((Node *) dq->targetList, &funcs);
+	/* The windows its functions are computed over: a named one no function uses computes nothing. */
+	foreach(lc, dq->windowClause)
+	{
+		WindowClause *wc = lfirst_node(WindowClause, lc);
+
+		foreach(fc, funcs)
+			if (((WindowFunc *) lfirst(fc))->winref == wc->winref)
+			{
+				used = lappend(used, wc);
+				break;
+			}
+	}
+	if (used == NIL)
+		return false;
+	/* The key: each column of the driving table the first window partitions by, as it is, that every other window partitions by too, by the same equality. */
+	p->nkeys = 0;
+	foreach(lc, ((WindowClause *) linitial(used))->partitionClause)
+	{
+		SortGroupClause *sgc = lfirst_node(SortGroupClause, lc);
+		Var		   *var = (Var *) get_sortgroupclause_tle(sgc, dq->targetList)->expr;
+		ListCell   *wc;
+		bool		everywhere = true;
+		int			at;
+
+		if (!IsA(var, Var) || var->varlevelsup != 0 || var->varno != rtindex || var->varattno <= 0 || !OidIsValid(sgc->eqop))
+			continue;
+		for_each_from(wc, used, 1)
+		{
+			ListCell   *pc;
+			bool		found = false;
+
+			foreach(pc, lfirst_node(WindowClause, wc)->partitionClause)
+			{
+				SortGroupClause *other = lfirst_node(SortGroupClause, pc);
+				Var		   *ov = (Var *) get_sortgroupclause_tle(other, dq->targetList)->expr;
+
+				if (IsA(ov, Var) && ov->varlevelsup == 0 && ov->varno == rtindex && ov->varattno == var->varattno && other->eqop == sgc->eqop)
+					found = true;
+			}
+			everywhere = everywhere && found;
+		}
+		for (at = 0; at < p->nkeys && p->keyatts[at] != var->varattno; at++)
+			;
+		if (!everywhere || at < p->nkeys)
+			continue;
+		if (p->nkeys == INDEX_MAX_KEYS)
+			return false;
+		for (at = p->nkeys; at > 0 && p->keyatts[at - 1] > var->varattno; at--)
+		{
+			p->keyatts[at] = p->keyatts[at - 1];
+			p->keyeq[at] = p->keyeq[at - 1];
+		}
+		p->keyatts[at] = var->varattno;
+		p->keyeq[at] = sgc->eqop;
+		p->nkeys++;
+	}
+	if (p->nkeys == 0)
+		return false;
+	rel = table_open(rte->relid, AccessShareLock);
+	ok = changes_decoded(rel) && !one_row(q, outer, dq, rtindex, rel) &&
+		(rel->rd_rel->relkind == RELKIND_PARTITIONED_TABLE ? rte->inh : !(rte->inh && rel->rd_rel->relhassubclass));
+	/* No function follows the order of its window's peers, or its window has none: checked again whenever the table is (driving_unchanged), since the index that tells peers apart can go while the query stays as it was. */
+	ok = ok && windows_peer_safe(dq, rtindex, rel);
+	if (ok)
+	{
+		rels = driving_relations(rel, p->nkeys, p->keyatts, &p->old_keyed);
+		ok = rels != NIL;
+		p->ndriving = list_length(rels);
+		p->driving = palloc(sizeof(Oid) * Max(p->ndriving, 1));
+		foreach(lc, rels)
+			p->driving[foreach_current_index(lc)] = lfirst_oid(lc);
+		list_free(rels);
+	}
+	for (i = 0; ok && i < p->nkeys; i++)
+	{
+		Form_pg_attribute a = TupleDescAttr(RelationGetDescr(rel), p->keyatts[i] - 1);
+
+		p->keytypes[i] = a->atttypid;
+		/* By the column, typmod and all: a numeric of a declared scale holds each value in one form. */
+		if (!kyber_expr_equal_is_identical((Node *) makeVar(rtindex, p->keyatts[i], a->atttypid, a->atttypmod, a->attcollation, 0)))
+		{
+			ok = false;
+			break;
+		}
+		p->keycols[i] = target_of(q, outer, dq, rtindex, p->keyatts[i]);
+		if (p->keycols[i] < 0)
+		{
+			AttrNumber	sub_att = outer == 0 ? p->keyatts[i] : subquery_col_of(dq, rtindex, p->keyatts[i]);
+
+			if (sub_att > 0)
+				p->keycols[i] = add_extra_target(p, (Expr *) makeVar(outer == 0 ? rtindex : outer, sub_att, a->atttypid, a->atttypmod, a->attcollation, 0));
+			else
+				ok = false;
+		}
+	}
+	if (ok)
+	{
+		int			level = 0;
+
+		p->grouped = true;
+		p->windowed = true;
+		p->relid = rte->relid;
+		p->outer = outer;
+		p->outer_cte = outer_cte;
+		p->rtindex = rtindex;
+		p->keyindex = InvalidOid;
+		p->desc = CreateTupleDescCopyConstr(RelationGetDescr(rel));
+		p->maintain = NULL;
+		/* As for a group's (classify_group): the worker can remember each row's partition by its identity, from a statement of the query the windows are in, which must plan alone. */
+		if (!p->old_keyed && OidIsValid(identity_index(rel)) && rel->rd_rel->relreplident != REPLICA_IDENTITY_NOTHING &&
+			(outer == 0 || !query_tree_walker(dq, names_outside_walker, &level, QTW_EXAMINE_RTES_BEFORE)))
+		{
+			Relation	index = index_open(identity_index(rel), AccessShareLock);
+			bool		known = index->rd_index->indisvalid && index->rd_index->indnkeyatts <= INDEX_MAX_KEYS;
+			int			n = known ? index->rd_index->indnkeyatts : 0;
+
+			for (i = 0; known && i < n; i++)
+			{
+				AttrNumber	att = index->rd_index->indkey.values[i];
+				int			at = i;
+				Oid			base;
+
+				if (att <= 0)
+				{
+					known = false;
+					break;
+				}
+				for (; at > 0 && p->idatts[at - 1] > att; at--)
+					p->idatts[at] = p->idatts[at - 1];
+				p->idatts[at] = att;
+				base = getBaseType(TupleDescAttr(RelationGetDescr(rel), att - 1)->atttypid);
+				if (base >= FirstNormalObjectId && !type_is_enum(base))
+					known = false;
+			}
+			index_close(index, AccessShareLock);
+			if (known)
+			{
+				List	   *logged = driving_relations(rel, n, p->idatts, NULL);
+
+				known = logged != NIL;
+				list_free(logged);
+			}
+			p->nid = known ? n : 0;
+			for (i = 0; i < p->nid; i++)
+				p->idtypes[i] = TupleDescAttr(RelationGetDescr(rel), p->idatts[i] - 1)->atttypid;
+		}
+	}
+	if (!ok && list_length(p->extra_targets) > saved_extra)
+		p->extra_targets = list_truncate(p->extra_targets, saved_extra);
+	table_close(rel, AccessShareLock);
+	list_free(funcs);
+	list_free(used);
+	return ok;
+}
+
 static bool
 classify(DeltaPlan *p, Query *q)
 {
@@ -1547,6 +1888,16 @@ classify(DeltaPlan *p, Query *q)
 		List	   *inner = NIL;
 		ListCell   *ic;
 
+		/* A window statement is driven by the table its partitions are of, read directly. */
+		if (q->hasWindowFuncs)
+		{
+			if (rte->rtekind == RTE_RELATION && classify_window(p, q, 0, 0, q, rt))
+			{
+				found = true;
+				break;
+			}
+			continue;
+		}
 		/* An aggregate statement is driven by the table its groups are of, read directly. */
 		if (grouped_shape(q))
 		{
@@ -1562,12 +1913,15 @@ classify(DeltaPlan *p, Query *q)
 			found = true;
 			break;
 		}
-		/* A view, or a subquery in FROM, whose rows are row by row a function of one table's: the table drives through it. */
-		if (rte->rtekind == RTE_SUBQUERY && !rte->lateral && probe_shape(rte->subquery, true))
+		/* A view, or a subquery in FROM, whose rows are row by row a function of one table's: the table drives through it. So it does through one whose rows are partition by partition a function of its rows (classify_window). */
+		if (rte->rtekind == RTE_SUBQUERY && !rte->lateral && (probe_shape(rte->subquery, true) || window_sub_shape(rte->subquery)))
 		{
+			bool		windows = rte->subquery->hasWindowFuncs;
+
 			preserved_rels((Node *) rte->subquery->jointree, &inner);
 			foreach(ic, inner)
-				if (rt_fetch(lfirst_int(ic), rte->subquery->rtable)->rtekind == RTE_RELATION && classify_driving(p, q, rt, 0, rte->subquery, lfirst_int(ic)))
+				if (rt_fetch(lfirst_int(ic), rte->subquery->rtable)->rtekind == RTE_RELATION &&
+					(windows ? classify_window(p, q, rt, 0, rte->subquery, lfirst_int(ic)) : classify_driving(p, q, rt, 0, rte->subquery, lfirst_int(ic))))
 				{
 					found = true;
 					break;
@@ -1593,11 +1947,12 @@ classify(DeltaPlan *p, Query *q)
 					CountCte	refs = {cte->ctename, 0, 0};
 
 					(void) query_tree_walker(q, count_cte_walker, &refs, QTW_EXAMINE_RTES_BEFORE);
-					if (refs.n == 1 && probe_shape(cq, true))
+					if (refs.n == 1 && (probe_shape(cq, true) || window_sub_shape(cq)))
 					{
 						preserved_rels((Node *) cq->jointree, &inner);
 						foreach(ic, inner)
-							if (rt_fetch(lfirst_int(ic), cq->rtable)->rtekind == RTE_RELATION && classify_driving(p, q, rt, cte_idx, cq, lfirst_int(ic)))
+							if (rt_fetch(lfirst_int(ic), cq->rtable)->rtekind == RTE_RELATION &&
+								(cq->hasWindowFuncs ? classify_window(p, q, rt, cte_idx, cq, lfirst_int(ic)) : classify_driving(p, q, rt, cte_idx, cq, lfirst_int(ic))))
 							{
 								found = true;
 								break;
@@ -1926,6 +2281,14 @@ driving_unchanged(DeltaPlan *p)
 				same = false;
 		list_free(rels);
 	}
+	/* A window's peers told apart as they were: the unique index, its columns' NOT NULL. */
+	if (same && p->windowed)
+	{
+		Query	   *dq;
+
+		(void) driving_rte(p, p->query, &dq);
+		same = windows_peer_safe(dq, p->rtindex, rel);
+	}
 	table_close(rel, AccessShareLock);
 	if (same && !p->grouped)
 	{
@@ -2045,7 +2408,7 @@ kyber_delta_same(DeltaPlan *a, DeltaPlan *b)
 {
 	int			s;
 
-	if (!(a->relid == b->relid && a->keyindex == b->keyindex && a->grouped == b->grouped && a->old_keyed == b->old_keyed && (a->maintain == NULL) == (b->maintain == NULL) && a->outer == b->outer && a->outer_cte == b->outer_cte && a->rtindex == b->rtindex &&
+	if (!(a->relid == b->relid && a->keyindex == b->keyindex && a->grouped == b->grouped && a->windowed == b->windowed && a->old_keyed == b->old_keyed && (a->maintain == NULL) == (b->maintain == NULL) && a->outer == b->outer && a->outer_cte == b->outer_cte && a->rtindex == b->rtindex &&
 		  a->nkeys == b->nkeys && a->ndriving == b->ndriving && a->visible_ncols == b->visible_ncols && a->ncols == b->ncols && a->nsec == b->nsec &&
 		  memcmp(a->driving, b->driving, sizeof(Oid) * a->ndriving) == 0 &&
 		  memcmp(a->keyatts, b->keyatts, sizeof(AttrNumber) * a->nkeys) == 0 && memcmp(a->keytypes, b->keytypes, sizeof(Oid) * a->nkeys) == 0 &&
@@ -2347,6 +2710,22 @@ key_quals(DeltaPlan *p, int nparams, uint32 nulls)
 	return quals == NIL ? NULL : make_ands_explicit(quals);
 }
 
+/* Whether a window of the query partitions or orders by the target of this reference. */
+static bool
+window_names(Query *q, Index ref)
+{
+	ListCell   *lc;
+
+	foreach(lc, q->windowClause)
+	{
+		WindowClause *wc = lfirst_node(WindowClause, lc);
+
+		if (get_sortgroupref_clause_noerr(ref, wc->partitionClause) != NULL || get_sortgroupref_clause_noerr(ref, wc->orderClause) != NULL)
+			return true;
+	}
+	return false;
+}
+
 /*
  * Rebuilds q->targetList as [visible_0..visible_{v-1}, extra_0..extra_{m-1}] (stripping all original resjunk TLEs so
  * seed_stmt and probe_stmt always produce identical column layouts). When preserve_sort is true (seed_stmt), transfers
@@ -2377,19 +2756,32 @@ append_extra_targets(DeltaPlan *p, Query *q, bool preserve_sort)
 		TargetEntry *tle = makeTargetEntry((Expr *) copyObject(lfirst(lc)), resno++, NULL, false);
 		ListCell   *jc;
 
-		/* A grouping column the statement does not show is still what its GROUP BY names: the column that shows it here takes the name. */
+		/* A grouping column the statement does not show is still what its GROUP BY names: the column that shows it here takes the name. So does a column a window partitions or orders by. */
 		if (p->grouped)
 			foreach(jc, junk)
 			{
 				TargetEntry *was = lfirst_node(TargetEntry, jc);
 
-				if (was->ressortgroupref != 0 && get_sortgroupref_clause_noerr(was->ressortgroupref, q->groupClause) != NULL && equal(was->expr, tle->expr))
+				if (was->ressortgroupref != 0 && (get_sortgroupref_clause_noerr(was->ressortgroupref, q->groupClause) != NULL || window_names(q, was->ressortgroupref)) &&
+					equal(was->expr, tle->expr))
 				{
 					tle->ressortgroupref = was->ressortgroupref;
+					junk = foreach_delete_current(junk, jc);
 					break;
 				}
 			}
 		clean = lappend(clean, tle);
+	}
+	/* The rest a window names stay as they were, after: what the statement returns is the columns before them. */
+	foreach(lc, junk)
+	{
+		TargetEntry *was = lfirst_node(TargetEntry, lc);
+
+		if (was->ressortgroupref != 0 && window_names(q, was->ressortgroupref))
+		{
+			was->resno = resno++;
+			clean = lappend(clean, was);
+		}
 	}
 	list_free(junk);
 	q->targetList = clean;
@@ -2673,6 +3065,9 @@ kyber_members_stmt(DeltaPlan *p, SPIPlanPtr plan, int nparams)
 	scratch = AllocSetContextCreate(CurrentMemoryContext, "kyber members plan", ALLOCSET_DEFAULT_SIZES);
 	old = MemoryContextSwitchTo(scratch);
 	q = copyObject(p->query);
+	/* A window statement's rows before their windows: those of the query the windows are in, which an outer WHERE on what they compute does not limit. */
+	if (p->windowed)
+		(void) driving_rte(p, q, &q);
 	for (i = 0; i < p->nid + p->nkeys; i++)
 	{
 		AttrNumber	att = i < p->nid ? p->idatts[i] : p->keyatts[i - p->nid];
@@ -2680,7 +3075,17 @@ kyber_members_stmt(DeltaPlan *p, SPIPlanPtr plan, int nparams)
 
 		tl = lappend(tl, makeTargetEntry((Expr *) makeVar(p->rtindex, att, a->atttypid, a->atttypmod, a->attcollation, 0), i + 1, NULL, false));
 	}
-	strip_aggregation(q, tl);
+	if (p->windowed)
+	{
+		q->targetList = tl;
+		q->hasWindowFuncs = false;
+		q->windowClause = NIL;
+		q->sortClause = NIL;
+		q->limitCount = NULL;
+		q->limitOption = LIMIT_OPTION_COUNT;
+	}
+	else
+		strip_aggregation(q, tl);
 	stmt = plan_probe(q, ps->query_string);
 	p->members_cxt = AllocSetContextCreate(p->cxt, "kyber members", ALLOCSET_SMALL_SIZES);
 	MemoryContextSwitchTo(p->members_cxt);

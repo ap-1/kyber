@@ -102,6 +102,9 @@ const statements: (() => { text: string; as?: any; onPath?: boolean })[] = [
   () => ({ text: `select v.id, v.name, t.tag from item_orgs v left join tags t on t.item = v.id where v.n >= ${rnd(3)} order by v.id, t.tag nulls first${lim()}` }),
   () => ({ text: `select p.owner, p.id, p.title, o.name from parts p left join orgs o on o.id = p.n where p.title >= 't${rnd(9)}' order by p.id, p.owner${lim()}` }),
   () => ({ text: `select owner, id, n from parts where owner = ${o()} order by n desc nulls last, id${lim()}` }),
+  () => ({ text: `select i.id, i.owner, t.tag, rank() over (partition by i.owner order by t.weight) as r from items i left join tags t on t.item = i.id order by r, i.id, t.tag${lim()}` }),
+  () => ({ text: `select id, room, sum(n) over (partition by room) as total from msgs order by total, id${lim()}`, as: { role: "pf_user", settings: { "app.user": String(1 + rnd(4)) } } }),
+  () => ({ text: `select * from (select owner, id, row_number() over (partition by owner order by n, id) as rn from parts) s where rn <= ${1 + rnd(6)} order by owner, rn${lim()}` }),
 ];
 await replica?.replayed(db);
 // A share drop their ORDER BY and LIMIT: their result is a multiset, compared with a fresh run's as one.

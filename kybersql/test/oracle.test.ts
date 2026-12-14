@@ -55,6 +55,8 @@ describe("the live oracle", { skip }, () => {
       ...family(`select project, count(*)::int4 as n from ${p}_tasks where due >= $1::date group by project order by project`, ["2026-01-20"], ["2026-02-10"]),
       ...family(`select id, (select count(*)::int4 from ${p}_projects where archived) as archived from ${p}_tasks where project = $1 order by id`, [2], [7]),
       ...family(`select id, row_number() over (order by due, id)::int4 as r from ${p}_tasks where project = $1 order by id`, [3], [8]),
+      ...family(`select id, project, rn from (select id, project, row_number() over (partition by project order by due, id) as rn from ${p}_tasks) s where rn <= $1 order by project, rn`, [1], [3]),
+      { text: `select id, project, count(*) filter (where done) over (partition by project) as finished from ${p}_tasks order by finished, id`, key: (r) => r.id },
       ...family(`with x as materialized (select id, project from ${p}_tasks where project = $1) select x.id, m.member from x left join ${p}_members m on m.project = x.project order by 1, 2`, [1], [5]),
       ...family(`select t.id, g from ${p}_tasks t, generate_series(1, $1::int) g where t.project = 2 order by t.id, g`, [1], [2]),
       ...family(`select id from ${p}_tasks where project = $1 union select id from ${p}_tasks where project = $2 order by 1`, [1, 2], [3, 4]),
@@ -273,6 +275,17 @@ describe("the live oracle, the delta path", { skip }, () => {
         { table: "pairs", text: "select a, b, v from {} where owner = 1", bag: true },
         { table: "items", text: "select owner, rank from {} where flag", bag: true },
         { table: "items", text: "select rank, title from {}_owned($1)", params: [5], bag: true },
+        // Windows, a partition's probe each: by the rows the worker remembers, the log's whole old rows, a tracked table's, an identity index's.
+        { table: "items", text: "select id, owner, rank, row_number() over (partition by owner order by rank nulls first, id) as rn from {} where owner <= 3 order by owner, rn" },
+        { table: "items", text: "select id, owner, r from (select id, owner, rank() over (partition by owner order by rank desc nulls last) as r from {}) s where r <= 2 order by owner, r, id" },
+        { table: "full_rows", text: "select id, owner, count(*) over (partition by owner) as n, min(v) over (partition by owner) as least from {} order by owner, id" },
+        { table: "pairs", text: "select a, b, owner, dense_rank() over (partition by owner order by v) as r from {} order by owner, r, b, a" },
+        { table: "full_rev", text: "select a, b, owner, lag(v) over (partition by owner order by b, a) as prev from {} order by owner, b, a" },
+        { table: "uidx", text: "select c, d, owner, sum(d) over (partition by owner) as total from {} order by owner, d, c" },
+        { table: "rev", text: "select a, b, owner, count(*) over (partition by owner order by s groups between 1 preceding and 1 following) as near from {} order by owner, s, b, a" },
+        // Windows with no ORDER BY, as Neon writes them: a partition's rows a multiset, the first of each by a subquery's row number.
+        { table: "items", text: "select id, owner, rank, row_number() over (partition by owner order by rank nulls first, id) as rn from {} where owner <= 3", bag: true },
+        { table: "full_rows", text: "select id, owner, rn from (select id, owner, row_number() over (partition by owner order by id desc) as rn from {}) s where rn <= 2", bag: true },
       ];
       const on = (s: { text: string; table: string }) => s.text.replaceAll("{}", s.table);
       await replica?.replayed(sql);

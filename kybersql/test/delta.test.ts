@@ -122,6 +122,64 @@ describe("the delta path", { skip }, () => {
   const delta = { reruns: 0, deltas: 1 };
   const rerun = { reruns: 1, deltas: 0 };
 
+  /** Window statements over a table: every window partitions by `owner`. Each is a partition's probe: the statement with `owner = $1`. Those with a WHERE read 12 partitions of 50 rows, so that the cost rule finds a probe of two or three of them cheaper than a run, as it must for a step to be a delta. */
+  const windows = (t: string) => [
+    `select id, owner, n, row_number() over (partition by owner order by n desc, id) as rn from ${t} where owner < 12 order by owner, rn`,
+    `select id, sum(n) over (partition by owner) as total from ${t} where owner < 12 order by total desc, id`,
+    `select id, owner, rn from (select id, owner, row_number() over (partition by owner order by n desc, id) as rn from ${t}) s where rn <= 3 order by owner, rn`,
+    `with r as (select id, owner, rank() over (partition by owner order by n desc) as r from ${t}) select id, r from r where r <= 2 order by r, id`,
+    `select id, title, rank() over w as r, count(*) over (w range between 1 preceding and 1 following) as near from ${t} where owner < 12 window w as (partition by owner order by n) order by id limit 40`,
+  ];
+
+  test("a window changes the whole partition, including the one a row left", async () => {
+    const t = await table();
+    await sql.query(`alter table ${t} replica identity full`);
+    for (const text of windows(t)) {
+      const live = await sql.watch(text, []);
+      try {
+        await same(live, text, [], () => sql.query(`insert into ${t} (id, owner, n) values (3001, 1, 10)`), delta, `insert: ${text}`);
+        await same(live, text, [], () => sql.query(`update ${t} set owner = 2, n = 20 where id = 3001`), delta, `move: ${text}`);
+        await same(live, text, [], () => sql.query(`update ${t} set n = 30 where id = 3001`), delta, `in place: ${text}`);
+        await same(live, text, [], () => sql.query(`delete from ${t} where id = 3001`), delta, `delete: ${text}`);
+        await same(live, text, [], () => sql.transaction(async (tx) => {
+          await tx.query(`update ${t} set n = n + 5 where id in (1, 41)`);
+          await tx.query(`update ${t} set owner = 2 where id = 81`);
+          await tx.query(`insert into ${t} (id, owner, n) values (3002, 2, 7), (3003, 2, 7)`);
+          await tx.query(`delete from ${t} where id = 3002`);
+        }), delta, `two partitions in one commit, a row moving between them: ${text}`);
+        await same(live, text, [], () => sql.query(`update ${t} set n = 0 where (owner in (20, 21) and id < 200) or id = 3003`), delta, `beyond its WHERE or its LIMIT: ${text}`);
+        await same(live, text, [], () => sql.query(`delete from ${t} where id = 3003`), delta, `the last row's delete: ${text}`);
+      } finally {
+        await live.close();
+      }
+    }
+  });
+
+  test("a window's old partition, where the log does not say it, comes from the rows the worker remembers", async () => {
+    const t = await table();
+    for (const text of windows(t)) {
+      const live = await sql.watch(text, []);
+      try {
+        // An insert names no old row: its partition is its own.
+        await same(live, text, [], () => sql.query(`insert into ${t} (id, owner, n) values (3001, 1, 10)`), delta, `insert: ${text}`);
+        // An update the log gives only the new row of: which partition the row was in, the worker does not hold yet, so it runs, and remembers.
+        await same(live, text, [], () => sql.query(`update ${t} set owner = 2, n = 20 where id = 3001`), rerun, `the first move: ${text}`);
+        await same(live, text, [], () => sql.query(`update ${t} set owner = 3 where id = 3001`), delta, `move: ${text}`);
+        await same(live, text, [], () => sql.query(`update ${t} set n = n + 1 where id in (1, 3001)`), delta, `in place: ${text}`);
+        await same(live, text, [], () => sql.query(`update ${t} set owner = 1 where id = 3001`), delta, `back: ${text}`);
+        await same(live, text, [], () => sql.query(`delete from ${t} where id = 3001`), delta, `delete: ${text}`);
+        await same(live, text, [], () => sql.transaction(async (tx) => {
+          await tx.query(`insert into ${t} (id, owner, n) values (3002, 4, 1)`);
+          await tx.query(`update ${t} set owner = 2 where id = 3002`);
+          await tx.query(`update ${t} set owner = 5 where id = 3002`);
+        }), delta, `a row inserted and moved twice in one commit: ${text}`);
+        await same(live, text, [], () => sql.query(`delete from ${t} where id = 3002`), delta, `that row's delete: ${text}`);
+      } finally {
+        await live.close();
+      }
+    }
+  });
+
   test("which statements take the path comes from their plan", async () => {
     const t = await table();
     await sql.query(`create table ${t}_kid () inherits (${t})`);
@@ -219,6 +277,20 @@ describe("the delta path", { skip }, () => {
       [`select id from ${k}_ri where owner = 1`, []], // row-level security
       [`with c as (select id, title from ${p} where owner = 1) select title from c`, []], // a WITH query
       [`select * from ${k}_srf(1)`, []], // a call alone whose body has no order
+      // Windows, by the columns each partitions by: a partition's probe is the statement for its key.
+      [`select id, owner, row_number() over (partition by owner order by n, id) as rn from ${k} where owner <= 4 order by owner, rn`, []], // no peers: the order holds the key
+      [`select id, sum(n) over (partition by owner) as total from ${p} where owner <= 4 order by total, id`, []], // peers, a sum that is the same in any order
+      [`select id, rank() over (partition by owner order by n) as r from ${k} where owner <= 4 order by r, id`, []], // the partition column not shown
+      [`select id, rn from (select id, owner, row_number() over (partition by owner order by id desc) as rn from ${k}) s where rn <= 2 order by id`, []], // the first rows of each, a subquery's
+      [`with r as (select id, owner, rank() over (partition by owner order by n) as r from ${k}) select id, owner, r from r where r <= 3 order by owner, r, id`, []], // a CTE's
+      [`select id, count(*) over (partition by owner, n) as c, dense_rank() over (partition by owner order by n) as r from ${k} where owner <= 4 order by id`, []], // what both windows partition by
+      [`select id, count(*) over (partition by owner order by id groups between 1 preceding and current row exclude ties) as c from ${k} where owner <= 4 order by id`, []], // frames
+      [`select id, lag(title) over (partition by owner order by title, id) as prev from ${p} where owner <= 4 order by id`, []], // a nullable sort column before the key
+      [`select id, count(*) over (partition by owner) as c from ${k}_ri where owner <= 4 order by id`, []], // row-level security
+      [`select id, count(*) over (partition by owner) as c from ${k}_part where owner = 1 order by id`, []], // partitioned
+      [`select id, max(title) over (partition by owner) as last from ${k} where owner <= 4 order by id`, []], // a max of text, whose equal values are its bytes
+      [`select id, owner, n, row_number() over (partition by owner order by n desc, id) as rn from ${k} where owner <= 4`, []], // a window with no ORDER BY, as Neon writes it
+      [`select id, owner, sum(n) over (partition by owner) as s from ${k} where owner <= 4`, []], // a partition's sum with no ORDER BY
     ];
     // Each statement takes a write that reaches it, so that a classification a probe's plan cannot serve is found out.
     const touch = [`update ${p} set n = n where owner <= 4 or id in (3, 5, 6)`, `update ${k} set n = n where owner <= 4 or id <= 6`, `update ${k}_ri set owner = owner where owner <= 4`, `update ${k}_enum set owner = owner`, `update ${t} set n = n where owner = 1`, `update ${k}_nopk set owner = owner where owner = 1`, `update ${k}_custom set owner = owner`, `update ${k}_part set owner = owner where owner = 1 and id in (1, 1001)`];
@@ -255,7 +327,16 @@ describe("the delta path", { skip }, () => {
       [`select a.id from ${p} a join ${p} b on b.id = a.id + 1 where a.owner = 1 order by a.id`, []], // the table read twice
       [`select distinct id from ${p} where owner = 1 order by id`, []], // DISTINCT
       [`select owner, sum(n::float8) from ${p} where owner = 1 group by owner order by owner`, []], // an aggregate that follows the order of its rows
-      [`select id, row_number() over (order by id) from ${p} where owner = 1 order by id`, []], // a window
+      [`select id, row_number() over (order by id) from ${p} where owner = 1 order by id`, []], // a window over every row
+      [`select id, row_number() over (partition by owner order by n) from ${k} where owner <= 4 order by id`, []], // a row number among peers
+      [`select id, sum(n::float8) over (partition by owner) from ${k} where owner <= 4 order by id`, []], // a sum of floats, which rounds in its order
+      [`select id, string_agg(title, ',') over (partition by owner) from ${k} where owner <= 4 order by id`, []], // and a string_agg, which is its order
+      [`select id, sum(n) over (partition by owner order by n rows between 1 preceding and current row) from ${k} where owner <= 4 order by id`, []], // ROWS among peers
+      [`select id, count(*) over (partition by owner % 2) from ${k} order by id`, []], // partitioned by an expression
+      [`select id, count(*) over (partition by owner), count(*) over (partition by n) from ${k} where owner <= 4 order by id`, []], // no column every window partitions by
+      [`select owner, count(*) as n, rank() over (order by count(*)) from ${k} group by owner order by owner`, []], // a window over aggregates
+      [`select a.id, b.n, row_number() over (partition by a.owner order by a.id, b.n) from ${p} a join ${k} b on b.owner = a.owner where a.owner = 1 and b.id < 100 order by a.id, b.n`, []], // a row number over joined rows
+      [`select id, rank() over (partition by owner order by n) from ${p} where owner = 1 and id in (select id from ${p} where n > 0) order by id`, []], // the table read twice
       [`select id from ${p} where owner = 1 limit 2`, []], // LIMIT with no order
       [`select id from ${p} where owner = 1 order by id fetch first 2 rows with ties`, []], // WITH TIES
       [`select id from ${p} where owner = 1 order by id offset 1`, []], // OFFSET

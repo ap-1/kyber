@@ -143,6 +143,194 @@ describe("the delta path's hazards", { skip }, () => {
       false,
     ));
 
+  test("window peers, offsets and a common partition across different clauses", () =>
+    scenario(
+      ["create table frames(id int primary key, p int, v int)", "alter table frames replica identity full",
+       "insert into frames select g, g % 5, g % 3 from generate_series(1, 100) g"],
+      `select id, p, rank() over peers as r, dense_rank() over peers as dr,
+              lag(v) over w as prev, lead(v) over w as following_v, ntile(4) over w as tile,
+              first_value(v) over (w rows between 2 preceding and current row) as first_v,
+              sum(v) over (peers range between 1 preceding and 2 following) as ranged,
+              count(*) over (peers groups between 1 preceding and 1 following exclude group) as adjacent,
+              row_number() over (partition by v, p order by id) as rn
+         from frames window peers as (partition by p order by v), w as (partition by p order by v, id)
+         order by r, id limit 80`,
+      ["insert into frames values (101, 1, -1)", "update frames set p = p + 1 where id between 1 and 4",
+       ["delete from frames where id = 101", "update frames set v = 4 where id = 9"],
+       "update frames set p = null where id <= 2", "update frames set p = 2 where p is null"],
+      true,
+    ));
+
+  test("a window's partitions of NULL, under each replica identity: those changes run", async () => {
+    for (const identity of ["default", "full"]) {
+      const t = `nulls_${identity}`;
+      await scenario(
+        [`create table ${t}(id int primary key, p int, v int)`, `alter table ${t} replica identity ${identity}`,
+         `insert into ${t} select g, nullif(g % 4, 0), g % 3 from generate_series(1, 40) g`],
+        `select id, p, v, row_number() over (partition by p order by v, id) as rn, sum(v) over (partition by p) as s from ${t} order by p nulls first, rn`,
+        [`update ${t} set v = v + 1 where id = 1`, `update ${t} set p = null where id = 2`, `update ${t} set v = 9 where id = 4`, `update ${t} set p = 3 where id = 4`,
+         [`insert into ${t} values (41, null, 1)`, `update ${t} set p = 1 where id = 41`, `delete from ${t} where id = 5`], `update ${t} set p = 2 where id = 41`, `delete from ${t} where p is null`],
+        true,
+      );
+    }
+  });
+
+  test("a window whose replica identity is an index of its partition column: the log says each old row's partition", () =>
+    scenario(
+      ["create table wri(id int primary key, p int not null, v int)", "create unique index wri_p on wri(p, id)", "alter table wri replica identity using index wri_p",
+       "insert into wri select g, g % 4, g % 9 from generate_series(1, 60) g"],
+      "select id, p, v, ntile(3) over (partition by p order by v, id) as tile, first_value(v) over (partition by p order by v desc, id) as top from wri order by p, v, id",
+      ["update wri set v = 100 where id = 1", "update wri set p = 3 where id = 1", ["update wri set p = 0 where id = 2", "update wri set p = 1 where id = 3"],
+       "delete from wri where id = 4", "update wri set id = 400 where id = 5", "update wri set p = p + 1 where id % 7 = 0"],
+      true,
+    ));
+
+  test("a window under row-level security, as each of two users", async () => {
+    for (const user of ["0", "1"]) {
+      const t = `wsec_${user}`;
+      await scenario([`create table ${t}(id int primary key, team int not null, owner int not null, score int)`, `alter table ${t} enable row level security`,
+        `create policy mine on ${t} using (owner = current_setting('app.user')::int)`, `grant select on ${t} to kyber_hazard_user`,
+        `insert into ${t} select g, g % 5, g % 2, g % 7 from generate_series(1, 60) g`, `create index on ${t}(team)`],
+        `select id, team, score, rank() over (partition by team order by score desc) as r from ${t} order by team, r, id`,
+        [`update ${t} set score = 50 where id = 3`, `update ${t} set owner = 1 - owner where id in (4, 5)`, `update ${t} set team = 4 where id = 6`,
+         `insert into ${t} values (61, 1, 0, 3), (62, 1, 1, 3)`, `update ${t} set owner = 1 - owner, team = 2 where id = 61`, `delete from ${t} where id in (7, 62)`],
+        true, { role: "kyber_hazard_user", settings: { "app.user": user } });
+    }
+  });
+
+  test("a window over a partitioned table, a row moving between its partitions and its window's", () =>
+    scenario(
+      ["create table wparts(id int primary key, p int not null, v int) partition by range (id)", "create table wparts_1 partition of wparts for values from (0) to (50)",
+       "create table wparts_2 partition of wparts for values from (50) to (1000)", "alter table wparts_1 replica identity full", "alter table wparts_2 replica identity full",
+       "insert into wparts select g, g % 3, g from generate_series(1, 90) g", "create index on wparts(p)"],
+      "select id, p, v, lead(v) over (partition by p order by v, id) as next, count(*) over (partition by p) as n from wparts order by p, v, id",
+      ["update wparts set v = -v where id = 10", "update wparts set id = 160, p = 1 where id = 10", "update wparts set id = 10, p = 0 where id = 160",
+       ["delete from wparts where id between 20 and 25", "insert into wparts values (21, 2, 0)"], "update wparts set p = (p + 1) % 3 where id % 10 = 0"],
+      true,
+    ));
+
+  test("the first rows of each partition by rank, ties among them, through a view", () =>
+    scenario(
+      ["create table wtop(id int primary key, p int not null, score int not null)", "alter table wtop replica identity full", "create index on wtop(p)",
+       "insert into wtop select g, g % 4, g % 5 from generate_series(1, 80) g",
+       "create view wtop_v as select id, p, score, rank() over (partition by p order by score desc) as r from wtop"],
+      "select id, p, score, r from wtop_v where r <= 2 order by p, r, id",
+      ["update wtop set score = 9 where id = 1", "update wtop set score = 9 where id = 5", "update wtop set score = 0 where id = 1",
+       "update wtop set p = 1 where id = 5", "delete from wtop where score = 4 and p = 2", "insert into wtop values (81, 2, 4), (82, 2, 4)"],
+      true,
+    ));
+
+  test("a window's rows past the statement's LIMIT: a change brings one into it, or takes one out", () =>
+    scenario(
+      ["create table wlim(id int primary key, p int not null, v int not null)", "alter table wlim replica identity full", "create index on wlim(p)",
+       "insert into wlim select g, g % 6, g from generate_series(1, 120) g"],
+      "select id, p, sum(v) over (partition by p) as total, rank() over (partition by p order by v desc) as r from wlim order by total desc, r, id limit 25",
+      ["update wlim set v = 1000 where id = 7", "update wlim set v = 0 where id = 7", "update wlim set p = 5 where id between 1 and 30",
+       "delete from wlim where p = 5", ["insert into wlim values (121, 0, 5000)", "update wlim set v = v + 1 where p = 1"]],
+      true,
+    ));
+
+  test("a window's changes in savepoints, some rolled back", () =>
+    scenario(
+      ["create table wsave(id int primary key, p int not null, v int)", "insert into wsave select g, g % 3, g from generate_series(1, 30) g", "create index on wsave(p)"],
+      "select id, p, v, dense_rank() over (partition by p order by v) as r, count(*) over (partition by p) as n from wsave order by p, r, id",
+      [["savepoint a", "update wsave set p = 2 where id = 1", "rollback to savepoint a", "update wsave set v = 99 where id = 1"],
+       ["insert into wsave values (31, 1, 1)", "savepoint b", "update wsave set p = 0 where id = 31", "release savepoint b", "savepoint c", "delete from wsave where id = 2", "rollback to c"],
+       ["savepoint d", "delete from wsave where p = 0", "rollback to d", "update wsave set p = 1 where id = 3"]],
+      true,
+    ));
+
+  test("a window over a TOASTed column, and a composite identity the worker remembers rows by", () =>
+    scenario(
+      ["create table wtoast(a int, b int, p text not null, body text, primary key (b, a))", "alter table wtoast alter body set storage external", "create index on wtoast(p)",
+       "insert into wtoast select g, g % 2, 'p' || (g % 3), repeat('x', 3000 + g) from generate_series(1, 30) g"],
+      "select a, b, p, length(body) as len, max(body) over (partition by p) = body as longest, rank() over (partition by p order by length(body) desc) as r from wtoast order by p, r, a, b",
+      ["update wtoast set p = 'p9' where a = 1", "update wtoast set body = repeat('y', 9000) where a = 2", "update wtoast set p = 'p1' where a = 2",
+       "update wtoast set a = 100 where a = 3", "update wtoast set p = 'p0' where a = 100", "delete from wtoast where p = 'p9'"],
+      true,
+    ));
+
+  test("a window whose peers a unique index told apart, once that index is gone: it leaves the path", async () => {
+    for (const s of ["create table wgone(id int not null, p int not null, v int)", "create unique index wgone_id on wgone(id)", "alter table wgone replica identity full",
+      "insert into wgone select g, g % 3, g % 4 from generate_series(1, 30) g", "create index on wgone(p)"]) await sql.query(s);
+    const text = "select id, p, v, row_number() over (partition by p order by v, id) as rn from wgone order by p, rn, id";
+    const live = await sql.watch(text, []);
+    const check = async (write: string) => {
+      await sql.query(write);
+      await live.sync();
+      assert.deepEqual(live.data, await sql.query(text), `after ${write}`);
+    };
+    await live.sync();
+    let a = await server();
+    await check("update wgone set v = 9 where id = 1");
+    let b = await server();
+    assert.ok(b.deltas > a.deltas, "the path took it while the index was there");
+    await check("drop index wgone_id");
+    a = await server();
+    for (const write of ["update wgone set v = 8 where id = 2", "insert into wgone values (2, 2, 8), (3, 2, 8)", "update wgone set v = 7 where id = 4", "delete from wgone where id = 2 and v = 8"]) await check(write);
+    b = await server();
+    assert.equal(b.probes, a.probes, "the statement stays on runs");
+    assert.equal(live.repairCount, 0);
+    await live.close();
+  });
+
+  test("a window partitioned by text under a collation that is not deterministic stays on runs", async () => {
+    await sql.query("create collation if not exists wci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)");
+    await scenario(["create table wcoll(id int primary key, p text collate wci not null, v int)", "insert into wcoll values (1, 'a', 1), (2, 'A', 2), (3, 'b', 3)"],
+      "select id, p, count(*) over (partition by p) as n from wcoll order by id", ["update wcoll set p = 'B' where id = 1", "insert into wcoll values (4, 'b', 4)"], false);
+  });
+
+  test("a window over joined rows changes with either table", () =>
+    scenario(
+      ["create table wleft(id int primary key, p int not null)", "alter table wleft replica identity full",
+       "create table wright(id int primary key, parent int)", "insert into wleft values (1,1),(2,1),(3,2)",
+       "insert into wright values (1,1),(2,1),(3,2)"],
+      `select l.id, r.id as rid, l.p, row_number() over (partition by l.p order by l.id, r.id) as rn
+         from wleft l left join wright r on l.id = r.parent order by l.p, rn`,
+      ["insert into wleft values (4, 2)", "update wright set parent = 3 where id = 1", "update wleft set p = 2 where id = 1"],
+      false,
+    ));
+
+  test("a rank and a partition's sum over joined rows: the driving table's partitions are probed, the other table's changes run", async () => {
+    for (const s of ["create table wjl(id int primary key, p int not null, v int)", "alter table wjl replica identity full",
+                     "create table wjr(id int primary key, parent int, w int)", "create index on wjr (parent)",
+                     "insert into wjl select g, g % 4, g % 3 from generate_series(1, 24) g",
+                     "insert into wjr select g, 1 + g % 24, g from generate_series(1, 40) g", "analyze wjl, wjr"]) await sql.query(s);
+    for (const [join, n] of [["join", 100], ["left join", 200]] as const) {
+      await scenario([],
+        `select l.id, r.id as rid, l.p, rank() over (partition by l.p order by l.v) as rk, sum(r.w) over (partition by l.p) as s
+           from wjl l ${join} wjr r on r.parent = l.id order by l.id, rid nulls first`,
+        ["update wjl set v = v + 5 where id = 3", "update wjl set p = p + 1 where id = 6", `insert into wjl values (${n}, 2, 1)`,
+         `insert into wjr values (${n}, ${n}, 7)`, "update wjr set w = w + 1 where parent = 5", `insert into wjl values (${n + 1}, 3, 0)`,
+         ["update wjl set p = (p + 1) % 4 where id = 7", "update wjl set v = v + 1 where id = 8"], `delete from wjl where id = ${n}`, `delete from wjr where parent = ${n === 100 ? 2 : 9}`],
+        true);
+    }
+  });
+
+  test("windows without a shared byte-equal column stay on runs", async () => {
+    const setup = ["create table unshared(id int primary key, p int, v numeric)", "alter table unshared replica identity full",
+                   "insert into unshared values (1,1,1.0),(2,1,1.00),(3,2,2)"];
+    for (const s of setup) await sql.query(s);
+    for (const expr of [
+      "sum(v) over (partition by p), count(*) over (partition by id)",
+      "sum(v) over (partition by p), count(*) over ()",
+      "count(*) over (partition by v)",
+      "count(*) over (partition by p % 2)",
+    ]) {
+      await scenario([], `select id, p, v, ${expr} from unshared order by id`,
+        ["update unshared set p = p + 1, v = v + 1 where id = 1"], false);
+    }
+  });
+
+  test("a window partitioned by a numeric of a declared scale: each value held in one form, so its partitions are probed", () =>
+    scenario(
+      ["create table wscale(id int primary key, p numeric(12, 2) not null, v int)", "alter table wscale replica identity full",
+       "insert into wscale select g, (g % 4) / 2.0, g from generate_series(1, 40) g"],
+      "select id, p, sum(v) over (partition by p) as s, rank() over (partition by p order by v) as r from wscale order by id",
+      ["update wscale set v = v + 100 where id = 3", "update wscale set p = 1.5 where id = 4", "insert into wscale values (41, 1.50, 7)", "update wscale set p = 0.5 where id = 41", "delete from wscale where id = 5"],
+      true,
+    ));
+
   test("a window under a join", () =>
     scenario(
       ["create table o6 (id int primary key, rank int)", "create table i6 (id int primary key, org int, n int)", "create index on i6 (org)", "insert into o6 select g, g from generate_series(1, 5) g", "insert into i6 select g, 1 + g % 5, g from generate_series(1, 40) g", "analyze o6, i6"],

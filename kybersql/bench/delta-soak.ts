@@ -4,6 +4,7 @@
 // must end equal to a fresh run, with no repair and no mismatch, most of it applied rather than rerun.
 //
 // SOAK_PG names a database of a server with kyber preloaded, the extension created in it; its `delta_soak` tables are its own. SOAK_SECONDS (120), OWNERS (2000), WRITERS (8).
+// SOAK_WINDOWS=1 also watches the first three rows of each of four adjacent owners, under REPLICA IDENTITY FULL; SOAK_FULL=1 sets that identity alone.
 // KYBER_TEST_LIVE names a physical standby for the subscriptions and worker counts.
 import { standbyFor } from "../test/standby.ts";
 import { Postgres } from "../src/index.ts";
@@ -27,6 +28,7 @@ await new Promise((r) => setTimeout(r, 500));
 await admin.query("drop table if exists delta_soak");
 await admin.query("create table delta_soak (id int primary key, owner int not null, rank int, title text not null, big text, n int not null default 0)");
 await admin.query("alter table delta_soak alter big set storage external");
+if (process.env.SOAK_WINDOWS || process.env.SOAK_FULL) await admin.query("alter table delta_soak replica identity full");
 await admin.query("create index on delta_soak (owner)");
 await admin.query(`insert into delta_soak select g, g % ${owners}, case when g % 3 > 0 then g % 50 end, 't' || g, case when g % 200 = 0 then repeat('b', 8000) end from generate_series(1, ${owners * 10}) g`);
 await admin.query("analyze delta_soak");
@@ -37,6 +39,14 @@ const shapes: { text: string; param: (o: number) => number; key?: (r: { id: numb
   { text: "select id, rank, n from delta_soak where owner = $1 and rank is not null order by rank desc nulls last, id", param: (o) => o, key: (r) => r.id },
   { text: "select id, rank, n from delta_soak where owner = $1 order by rank desc nulls last, id limit 3", param: (o) => o, key: (r) => r.id },
 ];
+if (process.env.SOAK_WINDOWS) shapes.push({
+  text: `select id, owner, rn, total from (
+           select id, owner, row_number() over (partition by owner order by rank desc nulls last, id)::int as rn,
+                  sum(n) over (partition by owner)::int as total
+             from delta_soak where owner between $1::int and $1::int + 3
+         ) s where rn <= 3 order by owner, rn`,
+  param: (o) => o, key: (r) => r.id,
+});
 await replica?.replayed(admin);
 const clients = [new Postgres(url, { max: 4, ...(replica && { watchUrl: replica.url }) })];
 const lives = await Promise.all(Array.from({ length: owners }, (_, o) => shapes.map((s) => clients[0]!.watch<{ id: number }>(s.text, [s.param(o)], s.key ? { key: s.key } : {}))).flat());

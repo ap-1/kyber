@@ -1,6 +1,6 @@
 // A fuzz of statements on the delta path across table layouts: keys of many types, their index's column order against their numbers, a dropped column, stored and virtual generated columns, columns added with a default, each replica identity. After each round of transactions every result must equal a fresh run. It found what the oracle's fixed statements did not.
 //
-//   FUZZ_PG=postgres://… [FUZZ_SHAPE=table|partitioned|view|function|call|own] env -u NODE_COMPAT nub bench/delta-fuzz.ts <seed> <rounds>
+//   FUZZ_PG=postgres://… [FUZZ_SHAPE=table|partitioned|view|function|call|own|window] env -u NODE_COMPAT nub bench/delta-fuzz.ts <seed> <rounds>
 //
 // FUZZ_PG names a server with kyber preloaded; it makes and drops a database of its own. A seed picks one layout. FUZZ_SHAPE makes the table one partitioned by hash of its key's first column, or has the statements read it through a view, or through a SQL function Postgres inlines, or makes each statement a SQL function whose body it is, watched as a call alone (`select * from c1()`), as a function server sends one, or has each statement call PL/pgSQL functions of the database's own, one reading another table and one that runs SET and says whether it found another identity's, each statement watched under two identities that share its plan. It exits nonzero on a difference.
 // KYBER_TEST_LIVE names a physical standby for the subscriptions and worker counts.
@@ -141,6 +141,12 @@ const stmt = () => {
   let e = 0;
   while (maybe(0.3)) targets.push(`${pick(exprs)} as e${e++}`);
   if (shape === "own") targets.push(`${pick(own.exprs)} as e${e++}`);
+  if (shape === "window") {
+    const frame = pick(["rows", "groups", "range"]);
+    const order = frame === "rows" ? `i, ${kk.order.join(", ")}` : "i";
+    targets.push("owner", `sum(i) over (partition by owner order by ${order} ${frame} between ${rnd(4)} preceding and ${rnd(4)} following) as moving`);
+    targets.push(`row_number() over (partition by owner order by i desc, ${kk.order.join(", ")}) as rn`);
+  }
   if (maybe(0.2)) targets.push("big");
   const order: string[] = [];
   for (const c of shown) if (maybe(0.4)) order.push(`${c}${pick(["", " desc"])}${pick(["", " nulls first", " nulls last"])}`);

@@ -202,6 +202,8 @@ const query = (r: Rng, p: string): string => {
     () => `select a.g, count(*)::int4 as n from ${p}_a a${where()} group by a.g having count(*) > ${r.int(5)} order by 1`,
     () => `select distinct a.t from ${p}_a a${where()} order by 1`,
     () => `select a.id, (row_number() over (partition by a.g order by a.id))::int4 as rn from ${p}_a a${where()} order by 1${limit()}`,
+    () => `select id, k, sum(id) over (partition by k order by id rows between 2 preceding and 1 following) as rolling from ${p}_p order by k, id${limit()}`,
+    () => `select id, k, rn from (select id, k, row_number() over (partition by k order by id desc) as rn from ${p}_p) s where rn <= 3 order by k, rn${limit()}`,
     () => `select a.id, b.id as b_id, b.w from ${p}_a a join ${p}_b b on b.a_id = a.id${where()} order by 1, 2${limit()}`,
     () => `select a.id, b.w from ${p}_a a left join ${p}_b b on b.a_id = a.id${where()} order by 1, 2 nulls first${limit()}`,
     () => `select a.id, b.id as b_id from ${p}_b b right join ${p}_a a on b.a_id = a.id${where()} order by 1, 2 nulls first${limit()}`,
