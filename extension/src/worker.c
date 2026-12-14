@@ -342,6 +342,8 @@ typedef struct KyberDb
 	uint64		decoding;		/* what the decoding of transactions holds beside it, in bytes */
 	uint64		families;		/* runs of one executor state for more than one query */
 	uint64		family_queries;	/* the queries those ran */
+	uint64		family_probes;	/* family probes run (probe_family) */
+	uint64		family_probe_queries;	/* the queries whose rows those worked out */
 	int32		nplans;			/* the plans it keeps */
 	uint64		deltas;			/* changes of results made by applying commits, without a rerun */
 	uint64		probes;			/* runs of a statement's plan restricted to one changed row's key */
@@ -681,6 +683,8 @@ claim_slot(KyberDb *db, Oid dboid)
 	db->decoding = 0;
 	db->families = 0;
 	db->family_queries = 0;
+	db->family_probes = 0;
+	db->family_probe_queries = 0;
 	db->nplans = 0;
 	db->deltas = 0;
 	db->probes = 0;
@@ -2079,10 +2083,10 @@ kyber_server(PG_FUNCTION_ARGS)
 	worker_pid = copy.pid;
 	recycles = db ? copy.recycles : 0;
 	recycled_at = db ? copy.recycled_at : 0;
-	appendStringInfo(&s, "{\"preloaded\":%s,\"enabled\":%s,\"standby\":%s,\"worker\":%d,\"epoch\":" UINT64_FORMAT ",\"queries\":%d,\"subscriptions\":%d,\"reruns\":" UINT64_FORMAT ",\"families\":" UINT64_FORMAT ",\"family_queries\":" UINT64_FORMAT ",\"plans\":%d,\"deltas\":" UINT64_FORMAT ",\"delta_queries\":%d,\"delta_breaks\":" UINT64_FORMAT ",\"delta_rests\":" UINT64_FORMAT ",\"delta_returns\":" UINT64_FORMAT ",\"delta_checks\":" UINT64_FORMAT ",\"delta_mismatches\":" UINT64_FORMAT ",\"delta_revalidations\":" UINT64_FORMAT ",\"probes\":" UINT64_FORMAT ",\"maintained\":" UINT64_FORMAT ",\"folds\":" UINT64_FORMAT ",\"member_seeds\":" UINT64_FORMAT ",\"whole_folds\":" UINT64_FORMAT ",\"probe_ms\":%.3f,\"probe_wait_ms\":%.3f,\"run_ms\":%.3f,\"run_wait_ms\":%.3f,\"probation_passes\":" UINT64_FORMAT ",\"probation_failures\":" UINT64_FORMAT ",\"off_path\":%d,\"scrubs\":" UINT64_FORMAT ",\"batches\":" UINT64_FORMAT ",\"turns\":" UINT64_FORMAT ",\"pass_gap_ms\":%d,\"checks\":" UINT64_FORMAT ",\"coarse\":%d,\"memory\":" UINT64_FORMAT ",\"max_memory\":" UINT64_FORMAT ",\"decoding\":" UINT64_FORMAT ",\"processed\":\"%X/%X\",\"undelivered_bytes\":" UINT64_FORMAT ",\"request_bytes\":" UINT64_FORMAT ",\"evictions\":" UINT64_FORMAT ",\"conflicts\":" UINT64_FORMAT ",\"replay_waits\":" UINT64_FORMAT ",\"replay_misses\":" UINT64_FORMAT ",\"feeds\":%d,\"feed_events\":" UINT64_FORMAT ",\"feed_reads\":" UINT64_FORMAT ",\"feed_read_rows\":" UINT64_FORMAT ",\"feed_checks\":" UINT64_FORMAT ",\"feed_resets\":" UINT64_FORMAT ",\"feed_mismatches\":" UINT64_FORMAT ",\"feed_refills\":" UINT64_FORMAT,
+	appendStringInfo(&s, "{\"preloaded\":%s,\"enabled\":%s,\"standby\":%s,\"worker\":%d,\"epoch\":" UINT64_FORMAT ",\"queries\":%d,\"subscriptions\":%d,\"reruns\":" UINT64_FORMAT ",\"families\":" UINT64_FORMAT ",\"family_queries\":" UINT64_FORMAT ",\"family_probes\":" UINT64_FORMAT ",\"family_probe_queries\":" UINT64_FORMAT ",\"plans\":%d,\"deltas\":" UINT64_FORMAT ",\"delta_queries\":%d,\"delta_breaks\":" UINT64_FORMAT ",\"delta_rests\":" UINT64_FORMAT ",\"delta_returns\":" UINT64_FORMAT ",\"delta_checks\":" UINT64_FORMAT ",\"delta_mismatches\":" UINT64_FORMAT ",\"delta_revalidations\":" UINT64_FORMAT ",\"probes\":" UINT64_FORMAT ",\"maintained\":" UINT64_FORMAT ",\"folds\":" UINT64_FORMAT ",\"member_seeds\":" UINT64_FORMAT ",\"whole_folds\":" UINT64_FORMAT ",\"probe_ms\":%.3f,\"probe_wait_ms\":%.3f,\"run_ms\":%.3f,\"run_wait_ms\":%.3f,\"probation_passes\":" UINT64_FORMAT ",\"probation_failures\":" UINT64_FORMAT ",\"off_path\":%d,\"scrubs\":" UINT64_FORMAT ",\"batches\":" UINT64_FORMAT ",\"turns\":" UINT64_FORMAT ",\"pass_gap_ms\":%d,\"checks\":" UINT64_FORMAT ",\"coarse\":%d,\"memory\":" UINT64_FORMAT ",\"max_memory\":" UINT64_FORMAT ",\"decoding\":" UINT64_FORMAT ",\"processed\":\"%X/%X\",\"undelivered_bytes\":" UINT64_FORMAT ",\"request_bytes\":" UINT64_FORMAT ",\"evictions\":" UINT64_FORMAT ",\"conflicts\":" UINT64_FORMAT ",\"replay_waits\":" UINT64_FORMAT ",\"replay_misses\":" UINT64_FORMAT ",\"feeds\":%d,\"feed_events\":" UINT64_FORMAT ",\"feed_reads\":" UINT64_FORMAT ",\"feed_read_rows\":" UINT64_FORMAT ",\"feed_checks\":" UINT64_FORMAT ",\"feed_resets\":" UINT64_FORMAT ",\"feed_mismatches\":" UINT64_FORMAT ",\"feed_refills\":" UINT64_FORMAT,
 					 kyber_preloaded ? "true" : "false",
 					 kyber_worker_enabled ? "true" : "false", RecoveryInProgress() ? "true" : "false",
-					 (int) copy.pid, copy.epoch, copy.nqueries, copy.nsubs, copy.reruns, copy.families, copy.family_queries, copy.nplans,
+					 (int) copy.pid, copy.epoch, copy.nqueries, copy.nsubs, copy.reruns, copy.families, copy.family_queries, copy.family_probes, copy.family_probe_queries, copy.nplans,
 					 copy.deltas, copy.ndelta, copy.delta_breaks, copy.delta_rests, copy.delta_returns, copy.delta_checks, copy.delta_mismatches, copy.delta_revalidations,
 					 copy.probes, copy.maintained, copy.folds, copy.member_seeds, copy.whole_folds, copy.probe_ms, copy.probe_wait_ms, copy.run_ms, copy.run_wait_ms, copy.probation_passes, copy.probation_failures, (int) copy.noff_path, copy.scrubs, copy.batches, copy.turns, (int) copy.pass_gap_ms,
 					 copy.checks, copy.ncoarse,
@@ -5787,6 +5791,62 @@ rows_shutdown(DestReceiver *self)
 	MemoryContextReset(((RowsDest *) self)->row);
 }
 
+/*
+ * The receiver of a family probe's rows (probe_family): each row is a probe's, with its query's place in the family as one more column after the probe's own, which the rows' receiver reads past. The places go beside the rows, in the order the rows came.
+ */
+typedef struct FamilyDest
+{
+	DestReceiver pub;
+	RowsDest   *rows;
+	int		   *ords;			/* each row's query, 0-based */
+	int			room;
+	int			nmembers;
+	bool		stray;			/* a place no query of the family has, which only a plan gone wrong returns */
+} FamilyDest;
+
+static void
+family_startup(DestReceiver *self, int operation, TupleDesc desc)
+{
+	FamilyDest *f = (FamilyDest *) self;
+
+	rows_startup(&f->rows->pub, operation, desc);
+	f->room = 64;
+	f->ords = MemoryContextAlloc(f->rows->keep, sizeof(int) * f->room);
+	f->stray = false;
+}
+
+static bool
+family_receive(TupleTableSlot *slot, DestReceiver *self)
+{
+	FamilyDest *f = (FamilyDest *) self;
+	int			last = slot->tts_tupleDescriptor->natts - 1;
+	int			at = f->rows->result->nrows;
+	int64		ord;
+
+	slot_getallattrs(slot);
+	ord = slot->tts_isnull[last] ? 0 : DatumGetInt64(slot->tts_values[last]);
+	if (ord < 1 || ord > f->nmembers)
+	{
+		f->stray = true;
+		return false;
+	}
+	if (!rows_receive(slot, &f->rows->pub))
+		return false;
+	if (at == f->room)
+	{
+		f->room *= 2;
+		f->ords = repalloc(f->ords, sizeof(int) * f->room);
+	}
+	f->ords[at] = (int) ord - 1;
+	return true;
+}
+
+static void
+family_shutdown(DestReceiver *self)
+{
+	rows_shutdown(&((FamilyDest *) self)->rows->pub);
+}
+
 static void
 rows_noop(DestReceiver *self)
 {
@@ -9056,6 +9116,7 @@ typedef struct DeltaOutcome
 	List	   *touched;		/* every key they named */
 	uint64		seen;			/* the invalidations the probes ran under */
 	double		elapsed_ms;		/* what its probes and merge took, with its share of what the batch's probes shared: what kyber.rerun_max_share charges it */
+	bool		family;			/* its rows came from a family probe (probe_family) */
 } DeltaOutcome;
 
 /* A statement's text hashed, as the list of those off the path knows it. */
@@ -10695,6 +10756,7 @@ static void
 probation_turn(LiveQuery *q, MemoryContext run, Snapshot *snap, bool *wrote)
 {
 	DeltaOutcome *o = q->delta->outcome;
+	bool		family = o->family;
 	KeptPlan   *k = q->kept;
 	uint64		probed_at = snapshot_number;
 	DeltaPlan  *p = k->delta;
@@ -10774,6 +10836,8 @@ probation_turn(LiveQuery *q, MemoryContext run, Snapshot *snap, bool *wrote)
 	{
 		probation_passes++;
 		kyber_delta_passed(p);
+		if (family)
+			kyber_delta_family_passed(p);
 		return;
 	}
 	probation_failures++;
@@ -11694,6 +11758,365 @@ seed_receive(TupleTableSlot *slot, DestReceiver *self)
 	return d->ok;
 }
 
+/*
+ * Family probes. Queries of one kept plan differ only in their parameters, and a commit that reaches many of them names the same keys for each: a row entering every one of a thousand range queries is one change, probed a thousand times, by one executor rescanned for each with that query's parameters. A family probe answers them in one pass instead (kyber_family_probe_stmt): the probe over one row of parameters for each query, each row it returns tagged with its query. Queries whose changes the batch's snapshot shows alike, the same changes, are probed together, where there are FAMILY_PROBE_MIN of them or more and nothing sets them apart but their parameters: no setting of their own (a placeholder an identity reads), no table but the driving one, no group's states kept. What each gets is what its own probe returns, and goes through its own merge. A family probe is a statement of its own, so its first outcomes (kyber.delta_probation) are run and held against what it worked out, as a new classification's are, the run's result delivered; a run that checks an outcome on both probations counts for both, so a statement that meets many queries from its first commit is on probation once. Then the check period and the scrub check them, as any outcome of the path.
+ */
+#define FAMILY_PROBE_MIN 4
+#define FAMILY_PROBE_GROUPS 8	/* sets of changes looked for in one batch's queries; the rest are probed alone */
+#define FAMILY_PROBE_MAX_ROWS 65536	/* a pass that returns more is left, and its queries probed alone */
+#define FAMILY_PROBE_ALONE (-1)	/* no family probe answered it: it is probed alone */
+#define FAMILY_PROBE_RUNS (-2)	/* what the family probe found sends it to its run */
+
+typedef struct FamilyAnswer
+{
+	int			nprobed;		/* its keys, or FAMILY_PROBE_ALONE or FAMILY_PROBE_RUNS */
+	KyberProbed *keys;			/* each with the rows the family probe returned for it under that key */
+	double		cpu_us;			/* its share of what the pass and its parting took */
+} FamilyAnswer;
+
+static uint64 family_probes = 0;
+static uint64 family_probe_queries = 0;
+
+/*
+ * Whether a probe's plan reads no stored relation but the driving table's own (its partitions, the table under a view), each once: a view's and a partitioned table's own entries hold nothing. A capture of such a probe records only what an uncaptured probe counts, the executors a function starts, so a family probe needs none. Nor does it read anything beside its driving tables for a later change there to reach its queries by (kyber_capture_others, ring_delta_note_captured): what it reads, the rows under its keys, its merge holds as a lone probe's does, and a function's executor sends its queries to runs.
+ */
+static bool
+reads_only_driving(PlannedStmt *stmt, const Oid *driving, int ndriving)
+{
+	bool	   *seen = palloc0(sizeof(bool) * Max(ndriving, 1));
+	ListCell   *lc;
+
+	foreach(lc, stmt->rtable)
+	{
+		RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
+		int			i;
+
+		if (rte->rtekind != RTE_RELATION || rte->relkind == RELKIND_VIEW || rte->relkind == RELKIND_PARTITIONED_TABLE)
+			continue;
+		for (i = 0; i < ndriving && driving[i] != rte->relid; i++)
+			;
+		if (i == ndriving || seen[i])
+			return false;
+		seen[i] = true;
+	}
+	return true;
+}
+
+/*
+ * Probes the members a family probe can answer, before they take their turns (probe_prepare): each answered member's keys and the rows its probe would return under each, in `answers`, by its place in `members`; FAMILY_PROBE_ALONE for one to probe alone. `working` is set to the first of the family being probed, which an error the pass meets is charged to; the pass's own errors set *running, so that the caller takes its statement off family probes. Under a capture (`capture`, of a plan that reads only the driving table: reads_only_driving), the pass is left out of what it records, which is each member's own probes', and counts the executors a function starts as an uncaptured probe does.
+ */
+static void
+probe_family(KeptPlan *k, LiveQuery *q, List *members, Snapshot snap, RowsDest *dest, DeltaEval *ev, FmgrInfo *in, Oid *ioparams,
+			 PlannedStmt *stmt, List **rels, bool capture, FamilyAnswer *answers, volatile int *working, volatile bool *running)
+{
+	typedef struct FamilyGroup
+	{
+		List	   *visible;
+		int		   *at;			/* its members' places in `members` */
+		int			n;
+	} FamilyGroup;
+	FamilyGroup groups[FAMILY_PROBE_GROUPS];
+	int			ngroups = 0;
+	int			nmembers = list_length(members);
+	int			nparams = q->nptypes;
+	const AttrNumber *keyatts;
+	const Oid  *keytypes;
+	int			nkeys = kyber_delta_key(k->delta, &keyatts, &keytypes);
+	int			nsort = kyber_delta_nsort(k->delta);
+	ListCell   *lc;
+	int			g,
+				i,
+				j;
+
+	for (i = 0; i < nmembers; i++)
+		answers[i].nprobed = FAMILY_PROBE_ALONE;
+	/* Its members by the changes the snapshot shows them, which name the same keys where they are the same changes. */
+	foreach(lc, members)
+	{
+		LiveQuery  *m = lfirst(lc);
+		List	   *visible = NIL;
+		ListCell   *cc;
+
+		/* A map of its own, a group's members, can make its keys apart from another's (a sublink's rows are a secondary table's, which no family has). */
+		if (!delta_usable(m) || m->delta->changes == NIL || m->delta->members != NULL)
+			continue;
+		foreach(cc, m->delta->changes)
+			if (!XidInMVCCSnapshot(((KyberChange *) lfirst(cc))->xid, snap))
+				visible = lappend(visible, lfirst(cc));
+		if (visible == NIL)
+			continue;
+		for (g = 0; g < ngroups; g++)
+		{
+			ListCell   *a,
+					   *b;
+			bool		same = list_length(groups[g].visible) == list_length(visible);
+
+			forboth(a, groups[g].visible, b, visible)
+			{
+				if (!same)
+					break;
+				same = lfirst(a) == lfirst(b);
+			}
+			if (same)
+				break;
+		}
+		if (g == ngroups)
+		{
+			if (ngroups == FAMILY_PROBE_GROUPS)
+				continue;
+			groups[g].visible = visible;
+			groups[g].at = palloc(sizeof(int) * nmembers);
+			groups[g].n = 0;
+			ngroups++;
+		}
+		else
+			list_free(visible);
+		groups[g].at[groups[g].n++] = foreach_current_index(lc);
+	}
+	for (g = 0; g < ngroups; g++)
+	{
+		FamilyGroup *fg = &groups[g];
+		KyberProbed *keys = NULL;
+		int			nprobed;
+		bool		batch;
+		PlannedStmt *fstmt;
+		ParamListInfo fparams;
+		FamilyDest	fd;
+		QueryDesc  *fqd;
+		LiveResult *r;
+		bool		over;
+		int			held;
+		double		cpu_before;
+		int		   *start;
+		int		   *order;
+		bool		was_capturing = false;
+		int			saved_starts = 0;
+		int			starts;
+		char	  **rows;
+		KyberRowHash *keyed;
+		uint64	   *hashes;
+		char	  **rkeys;
+		Datum	   *sort;
+		bool	   *sortnull;
+
+		if (fg->n < FAMILY_PROBE_MIN)
+			continue;
+		/* On a standby the run that checks a probe must read its snapshot, which only the turn's own query's run does (probe_prepare): while on probation, a pass answers q alone, the rest probed alone as they would be without families. */
+		if (in_recovery && kyber_delta_family_on_probation(k->delta) > 0 && fg->at[0] != 0)
+			continue;
+		cpu_before = worker_cpu_us();
+		kyber_delta_eval_members(ev, NULL);
+		kyber_delta_eval_corr(ev, NULL);
+		nprobed = kyber_probe_keys(ev, fg->visible, &keys);
+		if (nprobed <= 0)
+			continue;
+		batch = nprobed > 1;
+		/* From its statement's making to its limits' check, an error is the family probe's own. */
+		*running = true;
+		fstmt = kyber_family_probe_stmt(k->delta, k->plan, nparams, q->ptypes, batch);
+		if (fstmt == NULL)
+		{
+			*running = false;
+			if (!kyber_delta_family_usable(k->delta))
+				return;
+			continue;
+		}
+		/* Each parameter as one array, a member's value at its place: of its type, or of its text where its type has no array type (an array's), which the probe reads back by the type's input function (kyber_family_probe_stmt). */
+		fparams = makeParamList(nparams + nkeys);
+		fparams->numParams = nparams + nkeys;
+		for (j = 0; j < nparams; j++)
+		{
+			Datum	   *values = palloc(sizeof(Datum) * fg->n);
+			bool	   *nulls = palloc(sizeof(bool) * fg->n);
+			int			dims[1] = {fg->n};
+			int			lbs[1] = {1};
+			Oid			atype = get_array_type(q->ptypes[j]);
+			Oid			etype = OidIsValid(atype) ? q->ptypes[j] : TEXTOID;
+			int16		typlen;
+			bool		typbyval;
+			char		typalign;
+
+			for (i = 0; i < fg->n; i++)
+			{
+				LiveQuery  *m = list_nth(members, fg->at[i]);
+
+				nulls[i] = m->params[j] == NULL;
+				if (nulls[i])
+					values[i] = (Datum) 0;
+				else if (OidIsValid(atype))
+					values[i] = InputFunctionCall(&in[j], m->params[j], ioparams[j], -1);
+				else
+					values[i] = CStringGetTextDatum(m->params[j]);
+			}
+			get_typlenbyvalalign(etype, &typlen, &typbyval, &typalign);
+			fparams->params[j].ptype = OidIsValid(atype) ? atype : TEXTARRAYOID;
+			fparams->params[j].pflags = PARAM_FLAG_CONST;
+			fparams->params[j].isnull = false;
+			fparams->params[j].value = PointerGetDatum(construct_md_array(values, nulls, 1, dims, lbs, etype, typlen, typbyval, typalign));
+		}
+		if (batch)
+		{
+			fparams->params[nparams].ptype = kyber_delta_batch_type(k->delta);
+			fparams->params[nparams].pflags = PARAM_FLAG_CONST;
+			fparams->params[nparams].isnull = false;
+			fparams->params[nparams].value = probe_key_array(keys, nprobed, keytypes[0]);
+		}
+		else
+			for (j = 0; j < nkeys; j++)
+			{
+				fparams->params[nparams + j].ptype = keytypes[j];
+				fparams->params[nparams + j].pflags = PARAM_FLAG_CONST;
+				fparams->params[nparams + j].isnull = false;
+				fparams->params[nparams + j].value = keys[0].values[j];
+			}
+		memset(&fd, 0, sizeof(fd));
+		fd.pub.receiveSlot = family_receive;
+		fd.pub.rStartup = family_startup;
+		fd.pub.rShutdown = family_shutdown;
+		fd.pub.rDestroy = rows_noop;
+		fd.pub.mydest = DestTuplestore;
+		fd.rows = dest;
+		fd.nmembers = fg->n;
+		dest->max_bytes = KYBER_FAMILY_MAX_BYTES;
+		dest->over = false;
+		*working = fg->at[0];
+		if (capture)
+			was_capturing = kyber_capture_pause(&saved_starts);
+		held = kyber_capture_hold_starts();
+		fqd = CreateQueryDesc(fstmt, q->query, GetActiveSnapshot(), InvalidSnapshot, &fd.pub, fparams, NULL, 0);
+		ExecutorStart(fqd, 0);
+		kyber_capture_release_starts(held);
+		ExecutorRun(fqd, ForwardScanDirection, FAMILY_PROBE_MAX_ROWS + 1
+#if PG_VERSION_NUM < 180000
+					,false
+#endif
+			);
+		over = fqd->estate->es_processed > FAMILY_PROBE_MAX_ROWS;
+		ExecutorFinish(fqd);
+		ExecutorEnd(fqd);
+		FreeQueryDesc(fqd);
+		family_probes++;
+		check_rerun_limit();
+		*running = false;
+		starts = kyber_capture_starts();
+		if (capture)
+			kyber_capture_resume(was_capturing, saved_starts);
+		if (probe_invalidated(batch_invalidations, stmt, q->ptypes, q->nptypes, starts > 0, rels))
+		{
+			probe_met_invalidation = true;
+			elog(ERROR, "kyber: an invalidation that reaches the probe arrived during it");
+		}
+		/* An executor a function started, reading what no plan names: the statement's probes capture from now on, and these queries run, as a probe's query does (probe_prepare). */
+		if (starts > 0)
+		{
+			kyber_delta_must_capture(k->delta);
+			for (i = 0; i < fg->n; i++)
+				answers[fg->at[i]].nprobed = FAMILY_PROBE_RUNS;
+			return;
+		}
+		r = dest->result;
+		if (fd.stray)
+			kyber_delta_family_unusable(k->delta);
+		/* Past what one pass may hold, or a row a probe cannot key: each probes alone, where a run says what is so. */
+		if (over || dest->over || fd.stray || r->seed_failed)
+			continue;
+
+		/* Its rows by member, in the order they came, then each member's under its keys. */
+		start = palloc0(sizeof(int) * (fg->n + 1));
+		order = palloc(sizeof(int) * Max(r->nrows, 1));
+		for (i = 0; i < r->nrows; i++)
+			start[fd.ords[i] + 1]++;
+		for (i = 0; i < fg->n; i++)
+			start[i + 1] += start[i];
+		{
+			int		   *fill = palloc(sizeof(int) * fg->n);
+
+			memcpy(fill, start, sizeof(int) * fg->n);
+			for (i = 0; i < r->nrows; i++)
+				order[fill[fd.ords[i]]++] = i;
+		}
+		rows = palloc(sizeof(char *) * Max(r->nrows, 1));
+		keyed = palloc(sizeof(KyberRowHash) * Max(r->nrows, 1));
+		hashes = palloc(sizeof(uint64) * Max(r->nrows, 1));
+		rkeys = palloc(sizeof(char *) * Max(r->nrows, 1));
+		sort = palloc(sizeof(Datum) * (Max(r->nrows, 1) * nsort + 1));
+		sortnull = palloc(sizeof(bool) * (Max(r->nrows, 1) * nsort + 1));
+		for (i = 0; i < r->nrows; i++)
+		{
+			int			from = order[i];
+
+			rows[i] = r->rows[from];
+			keyed[i] = r->hashes[from];
+			hashes[i] = r->digests[from];
+			rkeys[i] = r->keys[from];
+			if (nsort > 0)
+			{
+				memcpy(&sort[i * nsort], &r->sort[from * nsort], sizeof(Datum) * nsort);
+				memcpy(&sortnull[i * nsort], &r->sortnull[from * nsort], sizeof(bool) * nsort);
+			}
+		}
+		for (i = 0; i < fg->n; i++)
+		{
+			LiveQuery  *m = list_nth(members, fg->at[i]);
+			KyberProbed *mk = palloc(sizeof(KyberProbed) * nprobed);
+			int			from = start[i];
+			int			n = start[i + 1] - from;
+			Size		bytes = 0;
+
+			memcpy(mk, keys, sizeof(KyberProbed) * nprobed);
+			for (j = 0; j < n && m->max_bytes > 0; j++)
+				bytes += strlen(rows[from + j]);
+			/* Past its own limit on bytes, as its probe would have stopped: it runs. */
+			if (m->max_bytes > 0 && bytes > (Size) m->max_bytes)
+			{
+				answers[fg->at[i]].nprobed = FAMILY_PROBE_RUNS;
+				continue;
+			}
+			if (!batch)
+			{
+				mk[0].nrows = n;
+				mk[0].rows = &rows[from];
+				mk[0].keyed = &keyed[from];
+				mk[0].hashes = &hashes[from];
+				mk[0].keys = &rkeys[from];
+				mk[0].sort = &sort[from * nsort];
+				mk[0].sortnull = &sortnull[from * nsort];
+				mk[0].sec_keys = NULL;
+			}
+			else
+			{
+				LiveResult	part;
+
+				memset(&part, 0, sizeof(part));
+				part.nrows = n;
+				part.rows = &rows[from];
+				part.hashes = &keyed[from];
+				part.digests = &hashes[from];
+				part.keys = &rkeys[from];
+				part.sort = &sort[from * nsort];
+				part.sortnull = &sortnull[from * nsort];
+				if (!group_probed(mk, nprobed, &part, nsort, 0))
+					continue;
+			}
+			answers[fg->at[i]].nprobed = nprobed;
+			answers[fg->at[i]].keys = mk;
+		}
+		{
+			double		share = (worker_cpu_us() - cpu_before) / fg->n;
+
+			for (i = 0; i < fg->n; i++)
+				answers[fg->at[i]].cpu_us = share;
+		}
+		if (in_recovery && kyber_delta_family_on_probation(k->delta) > 0)
+			for (i = 1; i < fg->n; i++)
+				if (answers[fg->at[i]].nprobed >= 0)
+					answers[fg->at[i]].nprobed = FAMILY_PROBE_ALONE;
+		for (i = 0; i < fg->n; i++)
+			if (answers[fg->at[i]].nprobed >= 0)
+				family_probe_queries++;
+	}
+}
+
 static bool
 probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, bool seed)
 {
@@ -11705,6 +12128,7 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 	volatile int working = 0;
 	volatile int consumed = 0;
 	volatile bool whole = true;
+	volatile bool family_running = false;	/* a family probe's executor runs (probe_family) */
 	KyberMembers *volatile seeding = NULL;	/* a map being filled, for the catch to free */
 	bool		put_off = false;
 	MemoryContext cxt = AllocSetContextCreate(batch, "kyber probes", ALLOCSET_DEFAULT_SIZES);
@@ -11783,6 +12207,8 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 		double		members_cpu = 0;
 		double		turn_ended = 0;
 		bool		one_member = list_length(members) == 1;
+		FamilyAnswer *answers = NULL;	/* what family probes found, by place in members; NULL for none */
+		int			nfamily = 0;	/* turns a family probe answered, which the cap on probes does not count */
 		uint64		offs = one_offs;
 
 		INSTR_TIME_SET_CURRENT(prepare_started);
@@ -11957,6 +12383,14 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 		no_param = list_length(stmt->paramExecTypes);
 		initStringInfo(&others);
 		INSTR_TIME_SET_CURRENT(probes_started);
+		/* The queries a family probe answers, in one pass for each set of changes: what sets them apart is only their parameters. */
+		if (!seed && can_share && (!capture || (!kyber_delta_captures(k->delta) && reads_only_driving(stmt, driving, ndriving))) && kept == NULL &&
+			nidentity == 0 && q->nptypes > 0 && !kyber_delta_grouped(k->delta) && kyber_delta_nsec(k->delta) == 0 && kyber_delta_family_usable(k->delta) &&
+			list_length(members) >= FAMILY_PROBE_MIN)
+		{
+			answers = palloc(sizeof(FamilyAnswer) * list_length(members));
+			probe_family(k, q, members, snap, &dest, ev, in, ioparams, stmt, &rels, capture, answers, &working, &family_running);
+		}
 		/*
 		 * The probes: as many as what follows them can deliver before the batch's caps, the rest for their own turns. What each turn cost is read off the worker's CPU clock, whose reading is a system call: a turn's end is the next one's start, and a batch of one turn reads only the batch's.
 		 */
@@ -11980,7 +12414,9 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 			RowHash    *pending_others = NULL;
 			int			npending = 0;
 			int			pending_bytes = 0;
-			double		member_cpu = one_member ? 0 : turn_ended > 0 ? turn_ended : worker_cpu_us();
+			int			at = foreach_current_index(lc);
+			bool		fam = answers != NULL && answers[at].nprobed != FAMILY_PROBE_ALONE;
+			double		member_cpu = fam || one_member ? 0 : turn_ended > 0 ? turn_ended : worker_cpu_us();
 			instr_time	member_started;
 			int			j,
 						s;
@@ -12092,7 +12528,7 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 				}
 				break;
 			}
-			if (nturns >= KYBER_FAMILY_MAX_QUERIES || (alone && foreach_current_index(lc) > 0))
+			if ((!fam && nturns - nfamily >= KYBER_FAMILY_MAX_QUERIES) || (alone && foreach_current_index(lc) > 0))
 				break;
 			if (nturns > 0)
 			{
@@ -12122,9 +12558,16 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 			}
 			if (visible == NIL && !any_sec_visible)
 				continue;
+			/* What its family's probe found sends it to its run. */
+			if (fam && answers[at].nprobed == FAMILY_PROBE_RUNS)
+			{
+				m->delta->rerun = true;
+				continue;
+			}
 			/* Its rows by key and by place, which what follows finds the rows a change names through. */
 			kept_index(m);
-			if (m != q)
+			/* A member a family probe answered has its rows: its merge runs under the limits the pass ran under. */
+			if (m != q && !fam)
 			{
 				arm_rerun_limits(m);
 				for (j = 0; j < nidentity; j++)
@@ -12135,10 +12578,19 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 					params->params[j].value = m->params[j] ? InputFunctionCall(&in[j], m->params[j], ioparams[j], -1) : (Datum) 0;
 				}
 			}
+			/* Its own limit, and only its own probes past it: a member before it that went past sent only itself to its run. */
 			dest.max_bytes = (Size) m->max_bytes;
+			dest.over = false;
 			kyber_delta_eval_members(ev, m->delta->members);
 			kyber_delta_eval_corr(ev, m->delta->corr);
-			nprobed = visible != NIL ? kyber_probe_keys(ev, visible, &keys) : 0;
+			if (fam)
+			{
+				nprobed = answers[at].nprobed;
+				keys = answers[at].keys;
+				probes += nprobed;
+			}
+			else
+				nprobed = visible != NIL ? kyber_probe_keys(ev, visible, &keys) : 0;
 			if (nprobed < 0)
 				answered = false;
 			/* An old row whose group nothing said: its members would have, and its run is followed by their making. */
@@ -12473,7 +12925,7 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 				}
 			}
 			/* Many keys of one column go to one executor as an array, and each row it returns goes under its own key (group_probed). A group is probed or folded apart. */
-			batch_run = OidIsValid(batch_type) && !kyber_delta_grouped(k->delta) && nprobed >= PROBE_BATCH_MIN;
+			batch_run = !fam && OidIsValid(batch_type) && !kyber_delta_grouped(k->delta) && nprobed >= PROBE_BATCH_MIN;
 			if (batch_run && bqd == NULL)
 			{
 				int			held_starts = kyber_capture_hold_starts();
@@ -12493,7 +12945,7 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 						bscans[j] -= before[j];
 				}
 			}
-			for (i = 0; i < (batch_run ? 1 : nprobed) && answered; i++)
+			for (i = 0; !fam && i < (batch_run ? 1 : nprobed) && answered; i++)
 			{
 				/* A group whose key is NULL in a column: GROUP BY's group of that column's NULLs, which no equality finds. So is a keyless table's row with no value in one. */
 				uint32		nulls = kyber_delta_grouped(k->delta) || kyber_delta_keyless(k->delta) ? kyber_key_nulls(keys[i].key) : 0;
@@ -12725,6 +13177,7 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 				o = palloc0(sizeof(DeltaOutcome));
 				o->seen = seen;
 				o->snapshot_number = snapshot_number;
+				o->family = fam;
 				initStringInfo(&o->edits);
 				if (kyber_probe_merge(ev, m->nparams, m->params, nprobed, keys, &held, &o->merge, &o->edits, &o->touched) &&
 					(m->max_rows <= 0 || o->merge.nrows <= m->max_rows) &&
@@ -12739,7 +13192,8 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 						m->delta->moved_at = snapshot_number;
 				}
 				MemoryContextSwitchTo(cxt);
-				disarm_rerun_limits();
+				if (!fam)
+					disarm_rerun_limits();
 				/* Registered once the changes are worked out: a commit it reports sends the query to a run, which lets go of them. */
 				if (!using_core_ring && dctx != NULL)
 				{
@@ -12757,18 +13211,24 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 			turns[nturns].move_us = INSTR_TIME_GET_MICROSEC(moving);
 			turns[nturns].fold_us = INSTR_TIME_GET_MICROSEC(folding);
 			turns[nturns].whole_us = whole_us;
-			if (!one_member)
-			{
-				turn_ended = worker_cpu_us();
-				turns[nturns].cpu_us = turn_ended - member_cpu;
-			}
-			members_cpu += turns[nturns].cpu_us;
 			{
 				instr_time	member_ended;
 
 				INSTR_TIME_SET_CURRENT(member_ended);
 				INSTR_TIME_SUBTRACT(member_ended, member_started);
 				turns[nturns].elapsed_us = INSTR_TIME_GET_MICROSEC(member_ended);
+				/* A family's member: its share of the pass, and its merge by the clock, which costs no system call. */
+				if (fam)
+				{
+					turns[nturns].cpu_us = answers[at].cpu_us + turns[nturns].elapsed_us;
+					nfamily++;
+				}
+				else if (!one_member)
+				{
+					turn_ended = worker_cpu_us();
+					turns[nturns].cpu_us = turn_ended - member_cpu;
+				}
+				members_cpu += turns[nturns].cpu_us;
 				members_elapsed += turns[nturns].elapsed_us;
 				/* Its own time at once, so that a later member's error leaves it charged for what it took; the share of what the batch shared is added once every member is done. */
 				if (m->delta->outcome)
@@ -12875,6 +13335,9 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 		blocked = met_lock_timeout(e, rerun_started);
 		if (!blocked)
 			elog(DEBUG1, "kyber: a probe gave way to a run: %s", e->message);
+		/* A family probe's own error, not a lock's or an invalidation's: its statement's queries are probed one at a time from now on, each with its own error. */
+		if (family_running && !blocked && !probe_met_invalidation && !(in_recovery && is_recovery_conflict(e)) && k->delta != NULL)
+			kyber_delta_family_unusable(k->delta);
 		FlushErrorState();
 		disarm_rerun_limits();
 		kyber_capture_reset();
@@ -15435,7 +15898,8 @@ run_batch(void)
 				q->delta->outcome = NULL;
 				q->delta->rerun = true;
 			}
-			if (q->delta->outcome != NULL && delta_usable(q) && kyber_delta_on_probation(q->kept->delta) > 0)
+			if (q->delta->outcome != NULL && delta_usable(q) &&
+				(kyber_delta_on_probation(q->kept->delta) > 0 || (q->delta->outcome->family && kyber_delta_family_on_probation(q->kept->delta) > 0)))
 			{
 				probation_turn(q, run, &snap, &wrote);
 				continue;
@@ -16092,6 +16556,8 @@ publish_progress(XLogRecPtr decoded)
 	my_db->decoding = decoding;
 	my_db->families = families;
 	my_db->family_queries = family_queries;
+	my_db->family_probes = family_probes;
+	my_db->family_probe_queries = family_probe_queries;
 	my_db->nplans = nkept;
 	my_db->deltas = deltas;
 	my_db->probes = probes;

@@ -626,6 +626,7 @@ extern void kyber_keyset_init(KyberKeySet *s);
 extern bool kyber_keyset_add(KyberKeySet *s, const char *key);
 extern bool kyber_keyset_has(const KyberKeySet *s, const char *key);
 extern struct PlannedStmt *kyber_probe_batch_stmt(DeltaPlan *plan, SPIPlanPtr spi, int nparams);
+extern struct PlannedStmt *kyber_family_probe_stmt(DeltaPlan *plan, SPIPlanPtr spi, int nparams, const Oid *ptypes, bool batch);
 extern Oid	kyber_delta_batch_type(DeltaPlan *plan);
 /* A live feed's (delta.c): its classification, its statement over a range of keys, and its keys compared as their index orders them */
 extern const char *kyber_delta_feed_refusal(DeltaPlan *plan);
@@ -685,6 +686,10 @@ extern int kyber_delta_sec_held(const DeltaRows *rows, int sec_idx, const char *
 extern int kyber_delta_on_probation(DeltaPlan *plan);
 extern void kyber_delta_passed(DeltaPlan *plan);
 extern void kyber_delta_reprobe(DeltaPlan *plan);
+extern int	kyber_delta_family_on_probation(DeltaPlan *plan);
+extern void kyber_delta_family_passed(DeltaPlan *plan);
+extern bool kyber_delta_family_usable(DeltaPlan *plan);
+extern void kyber_delta_family_unusable(DeltaPlan *plan);
 extern void kyber_delta_must_capture(DeltaPlan *plan);
 extern bool kyber_delta_captures(DeltaPlan *plan);
 

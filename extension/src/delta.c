@@ -188,6 +188,13 @@ struct DeltaPlan
 	PlannedStmt *bstmt;
 	int			bstmt_generation;
 	int			bstmt_params;
+	/* The probe of a family (kyber_family_probe_stmt): over one row of parameters for each of its queries, by a key [0] or a set of keys by one array [1], planned as the probe is. */
+	MemoryContext fstmt_cxt[2];
+	PlannedStmt *fstmt[2];
+	int			fstmt_generation[2];
+	int			fstmt_params[2];
+	bool		family_off;		/* its family probe cannot be made, or failed: its queries are probed one at a time */
+	int			family_probation;	/* how many more outcomes a family probe builds are run as well, and held against what it worked out (kyber.delta_probation) */
 	/* Full seeding statement with extra_targets appended (only when extra_targets != NIL) */
 	MemoryContext seed_cxt;
 	PlannedStmt *seed_stmt;
@@ -3204,6 +3211,7 @@ kyber_delta_classify(SPIPlanPtr spi, MemoryContext parent)
 	p->query = copyObject(q);
 	classified_form(p->query);
 	p->probation = kyber_delta_probation;
+	p->family_probation = kyber_delta_probation;
 	ok = probe_shape(p->query, false) && classify(p, p->query);
 	MemoryContextSwitchTo(old);
 	if (!ok)
@@ -3400,6 +3408,8 @@ kyber_delta_succeed(DeltaPlan *fresh, DeltaPlan *old)
 {
 	fresh->gen = old->gen;
 	fresh->probation = old->probation;
+	fresh->family_probation = old->family_probation;
+	fresh->family_off = old->family_off;
 	fresh->capture = old->capture;
 }
 
@@ -3436,6 +3446,36 @@ void
 kyber_delta_reprobe(DeltaPlan *plan)
 {
 	plan->probation = kyber_delta_probation;
+	plan->family_probation = kyber_delta_probation;
+}
+
+/* How many more of its family probes have a member run as well: a family probe is a statement of its own, held to runs as a new classification is. */
+int
+kyber_delta_family_on_probation(DeltaPlan *plan)
+{
+	return plan->family_probation;
+}
+
+/* An outcome a family probe worked out, as its run returned it. */
+void
+kyber_delta_family_passed(DeltaPlan *plan)
+{
+	if (plan->family_probation > 0)
+		plan->family_probation--;
+}
+
+/* Whether its queries may be probed as a family, by one executor pass over their parameters. */
+bool
+kyber_delta_family_usable(DeltaPlan *plan)
+{
+	return !plan->family_off;
+}
+
+/* A family probe failed, or could not be made: from now on its queries are probed one at a time, as they would be without families. */
+void
+kyber_delta_family_unusable(DeltaPlan *plan)
+{
+	plan->family_off = true;
 }
 
 void
@@ -4092,36 +4132,14 @@ probes_partitions(DeltaPlan *p)
 }
 
 /*
- * The statement restricted to one row of its driving table, by parameters after its own: its rewritten query with the key's equalities as the first security condition on the driving table, so that they are tested before any policy and are the index's to use whatever else the statement calls, and with no ORDER BY or LIMIT, which are the merge's. Planned by Postgres, and again whenever the plan cache has made a new generic plan of the statement, since whatever made it do so can make this one stale too. The caller has revalidated the plan (SPI_plan_get_cached_plan), so its generic plan is current.
+ * The probe's query (probe_stmt), in the current memory context: the statement's rewritten query with the key's equalities, by parameters after its own, as the first security condition on the driving table, and on each arm's, and with no ORDER BY or LIMIT. A family's probe (family_stmt) is this query too.
  */
-static PlannedStmt *
-probe_stmt(DeltaPlan *p, SPIPlanPtr plan, int nparams, bool batch)
+static Query *
+probe_query(DeltaPlan *p, int nparams, bool batch)
 {
-	CachedPlanSource *ps = linitial(SPI_plan_get_plan_sources(plan));
-	MemoryContext *cxt = batch ? &p->bstmt_cxt : &p->stmt_cxt;
-	PlannedStmt **kept = batch ? &p->bstmt : &p->stmt;
-	int		   *generation = batch ? &p->bstmt_generation : &p->stmt_generation;
-	int		   *params = batch ? &p->bstmt_params : &p->stmt_params;
-	MemoryContext scratch;
-	MemoryContext old;
-	Query	   *q;
-	RangeTblEntry *rte;
-	PlannedStmt *stmt;
+	Query	   *q = copyObject(p->query);
+	RangeTblEntry *rte = driving_rte(p, q, NULL);
 
-	if (ps->gplan == NULL)
-		elog(ERROR, "kyber: the statement has no generic plan to probe beside");
-	if (*kept && *generation == ps->gplan->generation && *params == nparams)
-		return *kept;
-	/* A plan replaced goes whole: a classification that outlives many invalidations holds one. */
-	if (*cxt)
-		MemoryContextDelete(*cxt);
-	*cxt = NULL;
-	*kept = NULL;
-	(void) query_tree_walker(p->query, lock_rels_walker, NULL, QTW_EXAMINE_RTES_BEFORE);
-	scratch = AllocSetContextCreate(CurrentMemoryContext, "kyber probe plan", ALLOCSET_DEFAULT_SIZES);
-	old = MemoryContextSwitchTo(scratch);
-	q = copyObject(p->query);
-	rte = driving_rte(p, q, NULL);
 	if (batch)
 		rte->securityQuals = lcons(batch_key_quals(p, key_quals(p, nparams, 0)), rte->securityQuals);
 	else if (!p->grouped || p->nkeys > 0)
@@ -4142,17 +4160,58 @@ probe_stmt(DeltaPlan *p, SPIPlanPtr plan, int nparams, bool batch)
 	q->limitCount = NULL;
 	q->limitOption = LIMIT_OPTION_COUNT;
 	append_extra_targets(p, q, false);
-	/* Partitions pruned as the executor starts would be pruned by the first key alone: a probe of a partitioned table reads each partition's index for its key instead. So does a probe of an arm's. */
+	return q;
+}
+
+/* A probe's query planned. Partitions pruned as the executor starts would be pruned by the first key alone: a probe of a partitioned table reads each partition's index for its key instead. So does a probe of an arm's. */
+static PlannedStmt *
+plan_probe_of(DeltaPlan *p, Query *q, const char *query_string)
+{
+	PlannedStmt *stmt;
+
 	if (probes_partitions(p))
 	{
 		int			level = NewGUCNestLevel();
 
 		(void) set_config_option("enable_partition_pruning", "off", PGC_USERSET, PGC_S_SESSION, GUC_ACTION_SAVE, true, 0, false);
-		stmt = plan_probe(q, ps->query_string);
+		stmt = plan_probe(q, query_string);
 		AtEOXact_GUC(true, level);
 	}
 	else
-		stmt = plan_probe(q, ps->query_string);
+		stmt = plan_probe(q, query_string);
+	return stmt;
+}
+
+/*
+ * The statement restricted to one row of its driving table, by parameters after its own: its rewritten query with the key's equalities as the first security condition on the driving table, so that they are tested before any policy and are the index's to use whatever else the statement calls, and with no ORDER BY or LIMIT, which are the merge's. Planned by Postgres, and again whenever the plan cache has made a new generic plan of the statement, since whatever made it do so can make this one stale too. The caller has revalidated the plan (SPI_plan_get_cached_plan), so its generic plan is current.
+ */
+static PlannedStmt *
+probe_stmt(DeltaPlan *p, SPIPlanPtr plan, int nparams, bool batch)
+{
+	CachedPlanSource *ps = linitial(SPI_plan_get_plan_sources(plan));
+	MemoryContext *cxt = batch ? &p->bstmt_cxt : &p->stmt_cxt;
+	PlannedStmt **kept = batch ? &p->bstmt : &p->stmt;
+	int		   *generation = batch ? &p->bstmt_generation : &p->stmt_generation;
+	int		   *params = batch ? &p->bstmt_params : &p->stmt_params;
+	MemoryContext scratch;
+	MemoryContext old;
+	Query	   *q;
+	PlannedStmt *stmt;
+
+	if (ps->gplan == NULL)
+		elog(ERROR, "kyber: the statement has no generic plan to probe beside");
+	if (*kept && *generation == ps->gplan->generation && *params == nparams)
+		return *kept;
+	/* A plan replaced goes whole: a classification that outlives many invalidations holds one. */
+	if (*cxt)
+		MemoryContextDelete(*cxt);
+	*cxt = NULL;
+	*kept = NULL;
+	(void) query_tree_walker(p->query, lock_rels_walker, NULL, QTW_EXAMINE_RTES_BEFORE);
+	scratch = AllocSetContextCreate(CurrentMemoryContext, "kyber probe plan", ALLOCSET_DEFAULT_SIZES);
+	old = MemoryContextSwitchTo(scratch);
+	q = probe_query(p, nparams, batch);
+	stmt = plan_probe_of(p, q, ps->query_string);
 	*cxt = AllocSetContextCreate(p->cxt, "kyber probe", ALLOCSET_SMALL_SIZES);
 	MemoryContextSwitchTo(*cxt);
 	*kept = copyObject(stmt);
@@ -4176,6 +4235,198 @@ PlannedStmt *
 kyber_probe_batch_stmt(DeltaPlan *p, SPIPlanPtr plan, int nparams)
 {
 	return probe_stmt(p, plan, nparams, true);
+}
+
+/* The statement's own parameters, each made a column of the family's row of them: a Var `depth` levels out, the parameters' range table entry being the first of the query that holds the probe. A parameter carried as text (`astext`) is that column read by its type's input function. */
+typedef struct FamilyParams
+{
+	int			nparams;
+	int			depth;
+	const bool *astext;
+} FamilyParams;
+
+static Node *
+family_params_mutator(Node *node, FamilyParams *ctx)
+{
+	if (node == NULL)
+		return NULL;
+	if (IsA(node, Param) && ((Param *) node)->paramkind == PARAM_EXTERN && ((Param *) node)->paramid <= ctx->nparams)
+	{
+		Param	   *param = (Param *) node;
+		Var		   *v;
+		CoerceViaIO *io;
+
+		if (!ctx->astext[param->paramid - 1])
+		{
+			v = makeVar(1, param->paramid, param->paramtype, param->paramtypmod, param->paramcollid, ctx->depth);
+			v->location = param->location;
+			return (Node *) v;
+		}
+		v = makeVar(1, param->paramid, TEXTOID, -1, get_typcollation(TEXTOID), ctx->depth);
+		io = makeNode(CoerceViaIO);
+		io->arg = (Expr *) v;
+		io->resulttype = param->paramtype;
+		io->resultcollid = param->paramcollid;
+		io->coerceformat = COERCE_IMPLICIT_CAST;
+		io->location = param->location;
+		return (Node *) io;
+	}
+	if (IsA(node, Query))
+	{
+		Node	   *out;
+
+		ctx->depth++;
+		out = (Node *) query_tree_mutator((Query *) node, family_params_mutator, ctx, 0);
+		ctx->depth--;
+		return out;
+	}
+	return expression_tree_mutator(node, family_params_mutator, ctx);
+}
+
+/*
+ * The probe of a family: the queries of one kept plan that differ only in their parameters, probed for the same key, or set of keys, in one executor pass. It is the probe's query, as kyber_probe_stmt makes it, read LATERAL over one row of parameters for each query, `ROWS FROM (unnest($1), … unnest($n)) WITH ORDINALITY`, with each of the statement's parameters that row's column and the keys parameters after the arrays, as the probe's are: so each query's rows are what its own probe returns, and each comes with its query's place in the family, as the last column, after the probe's own. Postgres plans it once, with the parameters' row as one more relation of the join, so that a key that pins the driving table's row is read once and its row held against every query's parameters. A parameter of a type with no array type, an array's own, comes as an array of its text, each read back by the type's input function, as the parameter's own text is for a probe. NULL where it cannot be made: a statement with no parameters, whose queries differ only in settings.
+ */
+static PlannedStmt *
+family_stmt(DeltaPlan *p, SPIPlanPtr plan, int nparams, const Oid *ptypes, bool batch)
+{
+	CachedPlanSource *ps = linitial(SPI_plan_get_plan_sources(plan));
+	MemoryContext scratch;
+	MemoryContext old;
+	Query	   *q;
+	Query	   *top;
+	RangeTblEntry *frte;
+	RangeTblEntry *srte;
+	RangeTblRef *ref;
+	FamilyParams ctx;
+	bool	   *astext;
+	List	   *colnames = NIL;
+	List	   *subnames = NIL;
+	List	   *froms = NIL;
+	ListCell   *lc;
+	PlannedStmt *stmt;
+	int			i;
+	int			v = batch ? 1 : 0;
+
+	if (ps->gplan == NULL)
+		elog(ERROR, "kyber: the statement has no generic plan to probe beside");
+	if (p->fstmt[v] && p->fstmt_generation[v] == ps->gplan->generation && p->fstmt_params[v] == nparams)
+		return p->fstmt[v];
+	if (p->fstmt_cxt[v])
+		MemoryContextDelete(p->fstmt_cxt[v]);
+	p->fstmt_cxt[v] = NULL;
+	p->fstmt[v] = NULL;
+	if (nparams == 0)
+		return NULL;
+	(void) query_tree_walker(p->query, lock_rels_walker, NULL, QTW_EXAMINE_RTES_BEFORE);
+	scratch = AllocSetContextCreate(CurrentMemoryContext, "kyber family probe plan", ALLOCSET_DEFAULT_SIZES);
+	old = MemoryContextSwitchTo(scratch);
+	astext = palloc(sizeof(bool) * nparams);
+	for (i = 0; i < nparams; i++)
+		astext[i] = !OidIsValid(get_array_type(ptypes[i]));
+	/* The probe's query, as probe_stmt makes it. */
+	q = probe_query(p, nparams, batch);
+	/* Each of the statement's parameters, a column of the row of them, one level out from the probe. */
+	ctx.nparams = nparams;
+	ctx.depth = 1;
+	ctx.astext = astext;
+	q = query_tree_mutator(q, family_params_mutator, &ctx, 0);
+
+	/* ROWS FROM (unnest($1), …, unnest($n)) WITH ORDINALITY: one row for each query, its place last. */
+	frte = makeNode(RangeTblEntry);
+	frte->rtekind = RTE_FUNCTION;
+	for (i = 0; i < nparams; i++)
+	{
+		RangeTblFunction *rtf = makeNode(RangeTblFunction);
+		Param	   *array = makeNode(Param);
+		Oid			etype = astext[i] ? TEXTOID : ptypes[i];
+		Oid			atype = astext[i] ? TEXTARRAYOID : get_array_type(ptypes[i]);
+		FuncExpr   *unnest;
+
+		array->paramkind = PARAM_EXTERN;
+		array->paramid = i + 1;
+		array->paramtype = atype;
+		array->paramtypmod = -1;
+		array->paramcollid = get_typcollation(atype);
+		array->location = -1;
+		unnest = makeFuncExpr(F_UNNEST_ANYARRAY, etype, list_make1(array), get_typcollation(etype), get_typcollation(atype), COERCE_EXPLICIT_CALL);
+		unnest->funcretset = true;
+		rtf->funcexpr = (Node *) unnest;
+		rtf->funccolcount = 1;
+		frte->functions = lappend(frte->functions, rtf);
+		colnames = lappend(colnames, makeString(psprintf("p%d", i + 1)));
+	}
+	colnames = lappend(colnames, makeString(pstrdup("ord")));
+	frte->funcordinality = true;
+	frte->eref = makeAlias("kyber_family", colnames);
+	frte->inFromCl = true;
+
+	/* The probe, LATERAL to it: its targets are the probe's, every one a column, none junk. */
+	foreach(lc, q->targetList)
+	{
+		TargetEntry *tle = lfirst_node(TargetEntry, lc);
+
+		if (tle->resjunk)
+		{
+			MemoryContextSwitchTo(old);
+			MemoryContextDelete(scratch);
+			return NULL;
+		}
+		subnames = lappend(subnames, makeString(tle->resname ? pstrdup(tle->resname) : psprintf("c%d", tle->resno)));
+	}
+	srte = makeNode(RangeTblEntry);
+	srte->rtekind = RTE_SUBQUERY;
+	srte->subquery = q;
+	srte->lateral = true;
+	srte->inFromCl = true;
+	srte->eref = makeAlias("kyber_probe", subnames);
+
+	top = makeNode(Query);
+	top->commandType = CMD_SELECT;
+	top->querySource = QSRC_ORIGINAL;
+	top->canSetTag = true;
+	top->rtable = list_make2(frte, srte);
+	for (i = 1; i <= 2; i++)
+	{
+		ref = makeNode(RangeTblRef);
+		ref->rtindex = i;
+		froms = lappend(froms, ref);
+	}
+	top->jointree = makeFromExpr(froms, NULL);
+	foreach(lc, q->targetList)
+	{
+		TargetEntry *tle = lfirst_node(TargetEntry, lc);
+		Var		   *col = makeVar(2, tle->resno, exprType((Node *) tle->expr), exprTypmod((Node *) tle->expr), exprCollation((Node *) tle->expr), 0);
+
+		top->targetList = lappend(top->targetList, makeTargetEntry((Expr *) col, tle->resno, tle->resname, false));
+	}
+	top->targetList = lappend(top->targetList, makeTargetEntry((Expr *) makeVar(1, nparams + 1, INT8OID, -1, InvalidOid, 0), list_length(q->targetList) + 1, pstrdup("ord"), false));
+
+	stmt = plan_probe_of(p, top, ps->query_string);
+	p->fstmt_cxt[v] = AllocSetContextCreate(p->cxt, "kyber family probe", ALLOCSET_SMALL_SIZES);
+	MemoryContextSwitchTo(p->fstmt_cxt[v]);
+	p->fstmt[v] = copyObject(stmt);
+	p->fstmt_generation[v] = ps->gplan->generation;
+	p->fstmt_params[v] = nparams;
+	MemoryContextSwitchTo(old);
+	MemoryContextDelete(scratch);
+	return p->fstmt[v];
+}
+
+/*
+ * The probe of a family by one key (batch false) or by a set of keys as one array (batch true, kyber_delta_batch_type): NULL where it cannot be made, and then the statement's queries are probed one at a time.
+ */
+PlannedStmt *
+kyber_family_probe_stmt(DeltaPlan *p, SPIPlanPtr plan, int nparams, const Oid *ptypes, bool batch)
+{
+	PlannedStmt *stmt;
+
+	/* A keyless table's key can hold a NULL, which no equality finds: its probes go one at a time, and such a key runs. */
+	if (p->family_off || p->grouped || p->keyless || p->nsec > 0 || (batch && !OidIsValid(kyber_delta_batch_type(p))))
+		return NULL;
+	stmt = family_stmt(p, plan, nparams, ptypes, batch);
+	if (stmt == NULL)
+		p->family_off = true;
+	return stmt;
 }
 
 /*

@@ -1,9 +1,10 @@
 // A fuzz of the shapes a probe reaches beyond one table: joins, sublinks, row-level security, several rows per driving row, windows on them, a view, a partitioned table, each ordered or as a multiset, and the shapes that must stay on runs (a self join, a function that reads the driving table). After each round every result must equal the statement run in a fresh transaction as the same role and settings. Probation and scrubbing are off in its database, so that what it holds against a run is the probe's work alone.
 //
-//   FUZZ_PG=postgres://… env -u NODE_COMPAT nub bench/probe-fuzz.ts <seed> <rounds>
+//   FUZZ_PG=postgres://… [FUZZ_FANOUT=<k>] env -u NODE_COMPAT nub bench/probe-fuzz.ts <seed> <rounds>
 //
 // The statements with no LIMIT are live feeds too, on the primary, as the same identity: those a feed takes (one table, through a view or its partitions, under a policy on it) are held to a prefix of a fresh run, or loaded whole and held as a multiset; the rest are refused.
 // FUZZ_PG names a server with kyber installed, preloaded or not; it makes and drops a database of its own. It exits nonzero on a difference.
+// FUZZ_FANOUT=k makes each statement's owner its parameter, $1 modulo 6, and watches it under k parameters, two thirds of them one owner's: queries of one statement apart only in their parameters, which a commit reaches together and the worker probes as a family where it can.
 // KYBER_TEST_LIVE names a physical standby for the subscriptions and worker counts.
 import { standbyFor } from "../test/standby.ts";
 import postgres, { type LiveFeed, Postgres } from "../src/index.ts";
@@ -14,6 +15,7 @@ const dbUrl = (name: string) => Object.assign(new URL(base), { pathname: "/" + n
 const J = (x: unknown) => JSON.stringify(x, (_, v) => (typeof v === "bigint" ? `${v}n` : v instanceof Date ? v.toISOString() : v));
 const seed = Number(process.argv[2] ?? 1);
 const rounds = Number(process.argv[3] ?? 30);
+const fanout = Number(process.env.FUZZ_FANOUT ?? 0);
 let s = seed >>> 0;
 const rnd = (n: number) => { s = (s * 1664525 + 1013904223) >>> 0; return Math.floor((s / 4294967296) * n); };
 for (let i = 0; i < 8; i++) rnd(2);
@@ -83,60 +85,62 @@ await db.query("insert into logs select g % 6, 'w' || (g % 4), g % 3 from genera
 await db.query("analyze");
 const lim = () => (maybe(0.3) ? ` limit ${pick([1, 2, 3, 7])}` : "");
 const o = () => rnd(6);
+/** A statement's owner: a literal, or under FUZZ_FANOUT its parameter, $1, read modulo 6, so that queries apart in their parameters can share an owner. */
+const po = () => (fanout ? "($1::int % 6)" : String(o()));
 const statements: (() => { text: string; as?: any; onPath?: boolean })[] = [
-  () => ({ text: `select i.id, i.title, o.name from items i join orgs o on o.id = i.org where i.owner >= ${o()} and i.owner < ${o()} order by i.id${lim()}` }),
-  () => ({ text: `select i.id, i.title, i.n, o.name from items i join orgs o on o.id = i.org where i.owner = ${o()} order by i.id${lim()}` }),
-  () => ({ text: `select i.id, i.n, o.name, o.n as on from items i left join orgs o on o.id = i.org where i.owner = ${o()} order by i.id desc${lim()}` }),
-  () => ({ text: `select i.id, t.tag, t.weight, i.title from items i join tags t on t.item = i.id where i.owner = ${o()} order by i.id, t.tag${lim()}` }),
-  () => ({ text: `select i.id, t.tag, i.n from items i left join tags t on t.item = i.id where i.owner = ${o()} order by i.id, t.tag nulls first${lim()}` }),
-  () => ({ text: `select i.id, i.title from items i where i.owner = ${o()} and exists (select 1 from tags t where t.item = i.id and t.weight > 1) order by i.id${lim()}` }),
-  () => ({ text: `select i.id, i.n from items i where i.owner = ${o()} and not exists (select 1 from tags t where t.item = i.id) order by i.n desc nulls last, i.id${lim()}` }),
-  () => ({ text: `select i.id, (select name from orgs o where o.id = i.org) as org_name from items i where i.owner = ${o()} order by i.id${lim()}` }),
-  () => ({ text: `select o.id as oid, o.name, i.id, i.title from orgs o left join items i on i.org = o.id and i.owner = ${o()} where o.active order by o.id, i.id${lim()}` }),
+  () => ({ text: `select i.id, i.title, o.name from items i join orgs o on o.id = i.org where i.owner >= ${po()} and i.owner < ${po()} order by i.id${lim()}` }),
+  () => ({ text: `select i.id, i.title, i.n, o.name from items i join orgs o on o.id = i.org where i.owner = ${po()} order by i.id${lim()}` }),
+  () => ({ text: `select i.id, i.n, o.name, o.n as on from items i left join orgs o on o.id = i.org where i.owner = ${po()} order by i.id desc${lim()}` }),
+  () => ({ text: `select i.id, t.tag, t.weight, i.title from items i join tags t on t.item = i.id where i.owner = ${po()} order by i.id, t.tag${lim()}` }),
+  () => ({ text: `select i.id, t.tag, i.n from items i left join tags t on t.item = i.id where i.owner = ${po()} order by i.id, t.tag nulls first${lim()}` }),
+  () => ({ text: `select i.id, i.title from items i where i.owner = ${po()} and exists (select 1 from tags t where t.item = i.id and t.weight > 1) order by i.id${lim()}` }),
+  () => ({ text: `select i.id, i.n from items i where i.owner = ${po()} and not exists (select 1 from tags t where t.item = i.id) order by i.n desc nulls last, i.id${lim()}` }),
+  () => ({ text: `select i.id, (select name from orgs o where o.id = i.org) as org_name from items i where i.owner = ${po()} order by i.id${lim()}` }),
+  () => ({ text: `select o.id as oid, o.name, i.id, i.title from orgs o left join items i on i.org = o.id and i.owner = ${po()} where o.active order by o.id, i.id${lim()}` }),
   () => ({ text: `select i.id, o.name, i.n from items i join orgs o on o.id = i.org where o.active and i.n >= ${rnd(3)} order by o.name, i.id${lim()}` }),
-  () => ({ text: `select i.id, i.n${pg18 ? ", i.vt, i.vt + 1 as vp" : ""} from items i where i.owner = ${o()}${pg18 && maybe(0.5) ? " and i.vt >= 3" : ""} order by ${pg18 && maybe(0.5) ? "i.vt, " : ""}i.id${lim()}` }),
-  () => ({ text: `select a.id, b.id as pid from items a left join items b on b.id = a.parent where a.owner = ${o()} order by a.id${lim()}` }),
-  () => ({ text: `select i.id, item_count(i.owner) as c from items i where i.owner = ${o()} order by i.id${lim()}` }),
-  () => ({ text: `select i.id, org_name(i.org) as nm from items i where i.owner = ${o()} order by i.id${lim()}` }),
-  () => ({ text: `select i.id, u.v, u.ord from items i, lateral unnest(i.arr) with ordinality u(v, ord) where i.owner = ${o()} order by i.id, u.ord${lim()}` }),
-  () => ({ text: `select i.id, length(i.big) as l, md5(i.big) as h from items i where i.owner = ${o()} order by i.id${lim()}` }),
-  () => ({ text: `select id, big from items where owner = ${o()} order by id${lim()}` }),
+  () => ({ text: `select i.id, i.n${pg18 ? ", i.vt, i.vt + 1 as vp" : ""} from items i where i.owner = ${po()}${pg18 && maybe(0.5) ? " and i.vt >= 3" : ""} order by ${pg18 && maybe(0.5) ? "i.vt, " : ""}i.id${lim()}` }),
+  () => ({ text: `select a.id, b.id as pid from items a left join items b on b.id = a.parent where a.owner = ${po()} order by a.id${lim()}` }),
+  () => ({ text: `select i.id, item_count(i.owner) as c from items i where i.owner = ${po()} order by i.id${lim()}` }),
+  () => ({ text: `select i.id, org_name(i.org) as nm from items i where i.owner = ${po()} order by i.id${lim()}` }),
+  () => ({ text: `select i.id, u.v, u.ord from items i, lateral unnest(i.arr) with ordinality u(v, ord) where i.owner = ${po()} order by i.id, u.ord${lim()}` }),
+  () => ({ text: `select i.id, length(i.big) as l, md5(i.big) as h from items i where i.owner = ${po()} order by i.id${lim()}` }),
+  () => ({ text: `select id, big from items where owner = ${po()} order by id${lim()}` }),
   () => ({ text: `select id, body, n from msgs order by id desc${lim()}`, as: { role: "pf_user", settings: { "app.user": String(1 + rnd(4)) } } }),
-  () => ({ text: `select id, body from msgs where room = ${o()} order by id desc${lim()}`, as: { role: "pf_user", settings: { "app.user": String(1 + rnd(4)) } } }),
+  () => ({ text: `select id, body from msgs where room = ${po()} order by id desc${lim()}`, as: { role: "pf_user", settings: { "app.user": String(1 + rnd(4)) } } }),
   () => ({ text: `select id, body, n from notes order by id${lim()}`, as: { role: "pf_user", settings: { "app.user": String(rnd(5)) } } }),
   () => ({ text: `select n.id, n.body, m.user_id from notes n join members m on m.room = n.owner where m.user_id = 1 order by n.id, m.user_id${lim()}`, as: { role: "pf_user", settings: { "app.user": String(rnd(5)) } } }),
-  () => ({ text: `select id, title, name from item_orgs where owner = ${o()} order by id${lim()}` }),
+  () => ({ text: `select id, title, name from item_orgs where owner = ${po()} order by id${lim()}` }),
   () => ({ text: `select v.id, v.name, t.tag from item_orgs v left join tags t on t.item = v.id where v.n >= ${rnd(3)} order by v.id, t.tag nulls first${lim()}` }),
   () => ({ text: `select p.owner, p.id, p.title, o.name from parts p left join orgs o on o.id = p.n where p.title >= 't${rnd(9)}' order by p.id, p.owner${lim()}` }),
-  () => ({ text: `select owner, id, n from parts where owner = ${o()} order by n desc nulls last, id${lim()}` }),
+  () => ({ text: `select owner, id, n from parts where owner = ${po()} order by n desc nulls last, id${lim()}` }),
   () => ({ text: `select i.id, i.owner, t.tag, rank() over (partition by i.owner order by t.weight) as r from items i left join tags t on t.item = i.id order by r, i.id, t.tag${lim()}` }),
   () => ({ text: `select id, room, sum(n) over (partition by room) as total from msgs order by total, id${lim()}`, as: { role: "pf_user", settings: { "app.user": String(1 + rnd(4)) } } }),
   () => ({ text: `select * from (select owner, id, row_number() over (partition by owner order by n, id) as rn from parts) s where rn <= ${1 + rnd(6)} order by owner, rn${lim()}` }),
   // Sublinks over another table, correlated on its key, on a column outside it, or not at all.
-  () => ({ text: `select i.id, i.title from items i where i.owner = ${o()} and i.org in (select id from orgs where active) order by i.id${lim()}` }),
-  () => ({ text: `select i.id, (select count(*) from tags t where t.item = i.id and t.weight >= ${rnd(3)}) as c from items i where i.owner = ${o()} order by i.id${lim()}` }),
-  () => ({ text: `select i.id, i.n from items i where i.owner = ${o()} and i.n in (select weight from tags where tag = '${pick(["a", "b", "c"])}') order by i.id${lim()}` }),
-  () => ({ text: `select i.id from items i where i.owner = ${o()} and i.n not in (select weight from tags where item < ${rnd(60)}) order by i.id${lim()}` }),
-  () => ({ text: `select i.id, i.n from items i where i.owner = ${o()} and i.n > all (select weight from tags t where t.item = i.id) order by i.id${lim()}` }),
+  () => ({ text: `select i.id, i.title from items i where i.owner = ${po()} and i.org in (select id from orgs where active) order by i.id${lim()}` }),
+  () => ({ text: `select i.id, (select count(*) from tags t where t.item = i.id and t.weight >= ${rnd(3)}) as c from items i where i.owner = ${po()} order by i.id${lim()}` }),
+  () => ({ text: `select i.id, i.n from items i where i.owner = ${po()} and i.n in (select weight from tags where tag = '${pick(["a", "b", "c"])}') order by i.id${lim()}` }),
+  () => ({ text: `select i.id from items i where i.owner = ${po()} and i.n not in (select weight from tags where item < ${rnd(60)}) order by i.id${lim()}` }),
+  () => ({ text: `select i.id, i.n from items i where i.owner = ${po()} and i.n > all (select weight from tags t where t.item = i.id) order by i.id${lim()}` }),
   () => ({ text: `select o.id, o.name from orgs o where exists (select 1 from items i where i.org = o.id and i.n > ${rnd(4)}) order by o.id${lim()}` }),
   // Correlated on a column outside the sublink table's key: an update or a deletion probes by the worker's map of its rows.
   () => ({ text: `select o.id, (select count(*) from items i where i.org = o.id and i.n > ${rnd(4)}) as c from orgs o order by o.id${lim()}` }),
-  () => ({ text: `select t.item, t.tag, t.weight from tags t where t.weight in (select n from items where owner = ${o()}) order by t.item, t.tag${lim()}` }),
+  () => ({ text: `select t.item, t.tag, t.weight from tags t where t.weight in (select n from items where owner = ${po()}) order by t.item, t.tag${lim()}` }),
   // UNION ALL arms over tables whose keys collide.
-  () => ({ text: `select i.id, i.title, 'i' as src from items i where i.owner = ${o()} union all select o.id, o.name, 'o' from orgs o where o.active order by src, id${lim()}` }),
-  () => ({ text: `select n, owner, 'i' as src, id from items where owner = ${o()} and n > ${rnd(4)} union all select n, owner, 'n', id from notes where owner = ${rnd(5)} union all select n, room, 'm', id from msgs where room = ${o()} order by src, id${lim()}` }),
+  () => ({ text: `select i.id, i.title, 'i' as src from items i where i.owner = ${po()} union all select o.id, o.name, 'o' from orgs o where o.active order by src, id${lim()}` }),
+  () => ({ text: `select n, owner, 'i' as src, id from items where owner = ${po()} and n > ${rnd(4)} union all select n, owner, 'n', id from notes where owner = ${rnd(5)} union all select n, room, 'm', id from msgs where room = ${po()} order by src, id${lim()}` }),
   () => ({ text: `select owner, n from items where n = ${rnd(5)} union all select owner, n from notes where n < ${rnd(3)}` }),
   // UNION: arms keyed by every column, the second's not its key, through the worker's map.
   () => ({ text: `select owner, n from items where n = ${rnd(5)} union select owner, n from notes where n < ${rnd(3)}` }),
   () => ({ text: `select owner from items where n > ${rnd(4)} union select room from msgs where n < ${rnd(3)} union select owner from notes order by owner${lim()}` }),
   // A table with no key drives: alone, joined, and under a sublink.
-  () => ({ text: `select room, who, n from logs where room = ${o()} order by who, n${lim()}` }),
+  () => ({ text: `select room, who, n from logs where room = ${po()} order by who, n${lim()}` }),
   () => ({ text: `select l.room, l.who, o.name from logs l join orgs o on o.id = l.room where l.n >= ${rnd(3)} order by l.room, l.who, o.name${lim()}` }),
   () => ({ text: `select room, who from logs l where exists (select 1 from members m where m.room = l.room and m.user_id = ${1 + rnd(4)}) order by room, who${lim()}` }),
 ];
 await replica?.replayed(db);
 // A share drop their ORDER BY and LIMIT: their result is a multiset, compared with a fresh run's as one.
-const lives: { text: string; as?: any; live: any; bag: boolean }[] = [];
+const lives: { text: string; params: unknown[]; as?: any; live: any; bag: boolean }[] = [];
 const seen = new Set<string>();
 for (let i = 0; i < 60; i++) {
   const st = pick(statements)();
@@ -146,11 +150,15 @@ for (let i = 0; i < 60; i++) {
   const k = st.text + J(st.as ?? null);
   if (seen.has(k)) continue;
   seen.add(k);
-  try { lives.push({ text: st.text, as: st.as, bag, live: await (st.as ? db.as(st.as) : db).watch(st.text, []) }); } catch (e) { console.log("refused", (e as Error).message.slice(0, 120), st.text); }
+  const owner = o();
+  for (let p = 0; p < Math.max(fanout, 1); p++) {
+    const params = /\$1/.test(st.text) ? [p < (2 * fanout) / 3 ? owner + 6 * p : p] : [];
+    try { lives.push({ text: st.text, params, as: st.as, bag, live: await (st.as ? db.as(st.as) : db).watch(st.text, params) }); } catch (e) { console.log("refused", (e as Error).message.slice(0, 120), st.text); }
+  }
 }
 const sql = replica ? undefined : postgres(dbUrl(name), { max: 4 });
 const feeds: { text: string; on: ReturnType<typeof postgres>; feed: LiveFeed<Record<string, unknown>>; bag: boolean }[] = [];
-if (sql)
+if (sql && !fanout)
   for (const l of lives.filter((l) => !/ limit /.test(l.text))) {
     const on = l.as ? sql.as(l.as) : sql;
     try {
@@ -196,12 +204,12 @@ const write = () => {
   }
 };
 const server = async () => JSON.parse((await (replica?.worker ?? db).query("select kyber.server() as s"))[0].s);
-const fresh = async (l: { text: string; as?: any }) => {
-  if (!l.as) return db.query(l.text);
+const fresh = async (l: { text: string; params: unknown[]; as?: any }) => {
+  if (!l.as) return db.query(l.text, l.params);
   return db.transaction(async (tx: any) => {
     await tx.query(`select set_config('app.user', $1, true)`, [l.as.settings["app.user"]]);
     await tx.query(`set local role ${l.as.role}`);
-    return tx.query(l.text);
+    return tx.query(l.text, l.params);
   });
 };
 let bad = 0;
@@ -241,7 +249,7 @@ for (let r = 0; r < rounds; r++) {
     const rows = (x: any[]) => (l.bag ? J(x.map((r) => J(r)).sort()) : J(x));
     if (rows(l.live.data) !== rows(want)) {
       bad++;
-      console.log(`BAD round ${r}: ${l.text} ${J(l.as ?? null)}\n  live : ${J(l.live.data).slice(0, 500)}\n  fresh: ${J(want).slice(0, 500)}\n  last writes: ${hist.slice(-n).join(" | ").slice(0, 700)}`);
+      console.log(`BAD round ${r}: ${l.text} ${J(l.params)} ${J(l.as ?? null)}\n  live : ${J(l.live.data).slice(0, 500)}\n  fresh: ${J(want).slice(0, 500)}\n  last writes: ${hist.slice(-n).join(" | ").slice(0, 700)}`);
       lives.splice(lives.indexOf(l), 1);
       await l.live.close();
     }
@@ -249,7 +257,7 @@ for (let r = 0; r < rounds; r++) {
 }
 const after = await server();
 const failed = lives.filter((l) => l.live.status === "error");
-console.log(`seed ${seed} queries ${lives.length} failed ${failed.length} bad ${bad}; deltas ${after.deltas - before.deltas} probes ${after.probes - before.probes} reruns ${after.reruns - before.reruns} mismatches ${after.delta_mismatches} on path ${after.delta_queries} repairs ${lives.reduce((n, l) => n + (l.live.repairs ?? 0), 0)}; feeds ${feeds.length} loaded ${feeds.reduce((n, f) => n + f.feed.data.length, 0)} refills ${after.feed_refills - before.feed_refills} resets ${after.feed_resets - before.feed_resets} feed mismatches ${after.feed_mismatches - before.feed_mismatches}`);
+console.log(`seed ${seed} queries ${lives.length} failed ${failed.length} bad ${bad}; deltas ${after.deltas - before.deltas} probes ${after.probes - before.probes} reruns ${after.reruns - before.reruns} mismatches ${after.delta_mismatches} on path ${after.delta_queries} family probes ${after.family_probes - before.family_probes} answering ${after.family_probe_queries - before.family_probe_queries} repairs ${lives.reduce((n, l) => n + l.live.repairCount, 0)}; feeds ${feeds.length} loaded ${feeds.reduce((n, f) => n + f.feed.data.length, 0)} refills ${after.feed_refills - before.feed_refills} resets ${after.feed_resets - before.feed_resets} feed mismatches ${after.feed_mismatches - before.feed_mismatches}`);
 for (const f of feeds) await f.feed.close().catch(() => {});
 await sql?.end();
 for (const f of failed.slice(0, 3)) console.log("failed:", f.text, f.live.error?.message);

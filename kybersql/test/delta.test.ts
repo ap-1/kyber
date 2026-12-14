@@ -10,7 +10,7 @@ import { dropWithWorker, liveSkip, Reader, sleep } from "./helpers.ts";
 const url = process.env.KYBER_TEST_PG;
 const skip = await liveSkip(url);
 
-type Server = { worker: number; memory: number; queries: number; subscriptions: number; reruns: number; deltas: number; delta_queries: number; delta_breaks: number; delta_rests: number; delta_returns: number; delta_checks: number; delta_mismatches: number; delta_revalidations: number; probes: number; probe_ms: number; probe_wait_ms: number; run_ms: number; run_wait_ms: number; probation_passes: number; probation_failures: number; off_path: number; off_path_statements: { statement: string; why: string }[]; scrubs: number; families: number };
+type Server = { worker: number; memory: number; queries: number; subscriptions: number; reruns: number; deltas: number; delta_queries: number; delta_breaks: number; delta_rests: number; delta_returns: number; delta_checks: number; delta_mismatches: number; delta_revalidations: number; probes: number; probe_ms: number; probe_wait_ms: number; run_ms: number; run_wait_ms: number; probation_passes: number; probation_failures: number; off_path: number; off_path_statements: { statement: string; why: string }[]; scrubs: number; families: number; family_probes: number; family_probe_queries: number };
 
 describe("the delta path", { skip }, () => {
   const share = 25;
@@ -3366,6 +3366,118 @@ describe("the delta path", { skip }, () => {
       await live.close();
     } finally {
       await admin.query("alter database kyber_test_delta reset kyber.sec_probe_faults");
+      await restart();
+    }
+  });
+
+  test("a write that reaches many queries of one statement probes them in one pass, and each gets what its own run returns", { timeout: 60_000 }, async () => {
+    const tab = await table();
+    // Twenty ranges over owner: a row of owner 39 is in every one, a row of owner 25 in the first six. A write tried again (byPath) takes another row of owner 39.
+    const text = `select id, owner, title, n from ${tab} where owner >= $1 order by id`;
+    const lives = await Promise.all(Array.from({ length: 20 }, (_, i) => sql.watch<{ id: number; owner: number; title: string; n: number }>(text, [20 + i])));
+    const sync = () => Promise.all(lives.map((l) => l.sync()));
+    const fresh = async (what: string) => {
+      for (const [i, l] of lives.entries()) assert.deepEqual(l.data, await sql.query(text, [20 + i]), `${what}: query ${20 + i} is a fresh run's`);
+      assert.equal(lives.reduce((n, l) => n + l.repairCount, 0), 0, `${what}: no repair`);
+    };
+    for (const [write, n, what] of [
+      [(i: number) => sql.query(`update ${tab} set title = 'one' where id = ${39 + 400 * i}`), 20, "a row in every range changes"],
+      [(i: number) => sql.query(`update ${tab} set owner = 25 where id = ${79 + 400 * i}`), 20, "a row moves out of fourteen of them"],
+      [(i: number) => sql.query(`insert into ${tab} (id, owner, title) values (${5000 + i}, 30, 'new')`), 11, "a row comes into eleven"],
+      [(i: number) => sql.query(`delete from ${tab} where id = ${119 + 400 * i}`), 20, "a row leaves every one"],
+    ] as const) {
+      const a = await byPath(write, sync, n, what);
+      const b = await server();
+      assert.ok(b.family_probes - a.family_probes >= 1, `${what}: in one family probe`);
+      assert.equal(b.family_probe_queries - a.family_probe_queries, n, `${what}: which answered each query it reached`);
+      await fresh(what);
+    }
+    await Promise.all(lives.map((l) => l.close()));
+    // Parameters of several types, a NULL among them, one read twice and one in a column: each query's own.
+    const typed = `select id, title || $1::text as t, n * $2::numeric as v, $3::int as p from ${tab} where owner = 38 and n >= coalesce($3::int, 0) order by id`;
+    const params: [string, number, number | null][] = [["a", 1.5, null], ["b", 2, 0], ["c", -1, 1], ["d", 0.25, null], ["e", 3, 2], ["f", 0, 4]];
+    const typedLives = await Promise.all(params.map((p) => sql.watch(typed, p)));
+    const typedSync = () => Promise.all(typedLives.map((l) => l.sync()));
+    for (const [n, what] of [[1, "a row of three enters a fourth"], [3, "and a fifth"], [0, "and leaves two"]] as const) {
+      const a = await byPath(() => sql.query(`update ${tab} set n = ${n} where id = 38`), typedSync, params.length, what);
+      const b = await server();
+      assert.ok(b.family_probes - a.family_probes >= 1, `${what}: in one family probe`);
+      for (const [i, l] of typedLives.entries()) assert.deepEqual(l.data, await sql.query(typed, params[i] as never), `${what}: ${JSON.stringify(params[i])} is a fresh run's`);
+    }
+    await Promise.all(typedLives.map((l) => l.close()));
+    // An array as the parameter, each query's list of owners its own: an array type has no array type of its own, so the family carries each as its text.
+    const listed = `select id, owner, title from ${tab} where owner = any($1::int[]) order by id`;
+    const lists = [[37, 1], [37, 2, 3], [37], [5, 37, 6], [37, 7], [8]];
+    const listLives = await Promise.all(lists.map((l) => sql.watch(listed, [l])));
+    const listSync = () => Promise.all(listLives.map((l) => l.sync()));
+    const a = await byPath((i) => sql.query(`update ${tab} set title = 'listed${i}' where id = 37`), listSync, 5, "a row of the owner five lists name");
+    const b = await server();
+    assert.ok(b.family_probes - a.family_probes >= 1, "lists: in one family probe");
+    assert.equal(b.family_probe_queries - a.family_probe_queries, 5, "lists: which answered the five");
+    for (const [i, l] of listLives.entries()) assert.deepEqual(l.data, await sql.query(listed, [lists[i]] as never), `${JSON.stringify(lists[i])} is a fresh run's`);
+    await Promise.all(listLives.map((l) => l.close()));
+  });
+
+  test("a family probe that fails for one query's parameters: that query gets its own error, the rest their rows, and the statement's queries probe one at a time after", { timeout: 60_000 }, async () => {
+    const tab = await table();
+    // n is 0 throughout: n - $1 is zero only once a write sets a row's n to 3.
+    const text = `select id, 100 / (n - $1) as q from ${tab} where owner = 37 order by id`;
+    const lives = await Promise.all([1, 2, 3, 4, 5].map((p) => sql.watch<{ id: number; q: number }>(text, [p])));
+    const readers = lives.map((l) => new Reader(l));
+    const sync = () => Promise.all(lives.map((l) => l.sync()));
+    const a = await byPath((i) => sql.query(`update ${tab} set n = 0, title = 'pre${i}' where id = 37`), sync, 5, "a change all five take");
+    const b = await server();
+    assert.ok(b.family_probes - a.family_probes >= 1, "in one family probe");
+    await sql.query(`update ${tab} set n = 3 where id = 77`);
+    await Promise.allSettled(lives.map((l) => l.sync({ timeout: 10_000 })));
+    await readers[2]!.done;
+    assert.match(String((readers[2]!.error as Error | undefined)?.message), /division by zero/, "the query whose parameter divides by zero ends with Postgres's error");
+    for (const p of [1, 2, 4, 5]) assert.deepEqual(lives[p - 1]!.data, await sql.query(text, [p]), `query ${p} has its rows`);
+    const c = await server();
+    await sql.query(`update ${tab} set title = 'after' where id = 117`);
+    await Promise.all([0, 1, 3, 4].map((i) => lives[i]!.sync()));
+    const d = await server();
+    assert.equal(d.family_probes, c.family_probes, "no family probe after its own failed");
+    for (const p of [1, 2, 4, 5]) assert.deepEqual(lives[p - 1]!.data, await sql.query(text, [p]), `query ${p}, probed alone, is a fresh run's`);
+    await Promise.all(lives.map((l) => l.close().catch(() => {})));
+  });
+
+  test("a family probe's first outcomes are on probation of their own: a value one builds wrong is caught, the run's result delivered, and the statement taken off the path", { timeout: 60_000 }, async (t) => {
+    const [{ faults }] = (await sql.query<{ faults: string | null }>("select current_setting('kyber.delta_faults', true) as faults")) as [{ faults: string | null }];
+    if (faults === null) return t.skip("kyber was built without -DKYBER_FAULTS, which plants the wrong result this needs");
+    const restart = async () => {
+      await admin.query("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_delta' and backend_type = 'kyber worker'");
+      for (let i = 0; i < 100 && (await admin.query("select 1 from pg_replication_slots where database = 'kyber_test_delta' and active")).length > 0; i++) await sleep(50);
+    };
+    const tab = await table();
+    // Rows with no title carry no text value to build wrong: the statement's own probation spends no fault.
+    await sql.query(`update ${tab} set title = null where owner = 36 and id <= 1000`);
+    const text = `select id, title, n from ${tab} where owner = 36 and n >= $1 order by id`;
+    await admin.query("alter database kyber_test_delta set kyber.delta_faults = 1");
+    await admin.query("alter database kyber_test_delta set kyber.delta_probation = 8");
+    await restart();
+    try {
+      const first = await sql.watch<{ id: number; title: string | null; n: number }>(text, [0]);
+      await first.sync();
+      const a = await server();
+      for (let i = 0; i < 8; i++) await costs(first, () => sql.query(`update ${tab} set n = n + 1 where id = 36`), rerun, `the statement's probation, change ${i + 1}, probed alone`);
+      const b = await server();
+      assert.deepEqual([b.probation_passes - a.probation_passes, b.probation_failures - a.probation_failures, b.family_probes - a.family_probes], [8, 0, 0], "eight changes on probation, none a family's");
+      // Five queries more: a change with a title reaches all six, in one family probe, the first of the family's own probation.
+      const lives = [first, ...(await Promise.all([-1, -2, -3, -4, -5].map((p) => sql.watch<{ id: number; title: string | null; n: number }>(text, [p]))))];
+      await Promise.all(lives.map((l) => l.sync()));
+      const c = await server();
+      await sql.query(`update ${tab} set title = 'changed' where id = 1036`);
+      await Promise.all(lives.map((l) => l.sync()));
+      const d = await server();
+      assert.ok(d.family_probes - c.family_probes >= 1, "a family probe worked them out");
+      assert.deepEqual([d.probation_failures - c.probation_failures, d.off_path - c.off_path], [1, 1], "its probation caught the value built wrong, and the statement is off the path");
+      for (const [i, l] of lives.entries()) assert.deepEqual(l.data, await sql.query(text, [i === 0 ? 0 : -i]), `query ${i}: what it holds is a fresh run's`);
+      assert.equal(lives.reduce((n, l) => n + l.repairCount, 0), 0, "no state built wrong reached a client");
+      await Promise.all(lives.map((l) => l.close()));
+    } finally {
+      await admin.query("alter database kyber_test_delta reset kyber.delta_faults");
+      await admin.query("alter database kyber_test_delta set kyber.delta_probation = 0");
       await restart();
     }
   });

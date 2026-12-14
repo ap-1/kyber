@@ -33,7 +33,7 @@ const initdb = (dir: string) => {
 };
 const version = bin ? Number(run("pg_config", "--version").match(/PostgreSQL (\d+)/)![1]) : 0;
 
-type State = { preloaded: boolean; standby: boolean; enabled: boolean; worker: number; epoch: number; queries: number; subscriptions: number; reruns: number; families: number; deltas: number; probes: number; probation_passes: number; probation_failures: number; delta_mismatches: number; delta_checks: number; conflicts: number; replay_waits: number; replay_misses: number; batches: number; turns: number; member_seeds: number };
+type State = { preloaded: boolean; standby: boolean; enabled: boolean; worker: number; epoch: number; queries: number; subscriptions: number; reruns: number; families: number; deltas: number; probes: number; probation_passes: number; probation_failures: number; delta_mismatches: number; delta_checks: number; family_probes: number; family_probe_queries: number; conflicts: number; replay_waits: number; replay_misses: number; batches: number; turns: number; member_seeds: number };
 /** The worker's state; on a standby with a conflict going on, any statement may be cancelled, this one too. */
 const server = async (sql: Postgres): Promise<State> => {
   for (let i = 0; ; i++) {
@@ -412,6 +412,36 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
     assert.deepEqual(live.data, await sql.query(text, [3]));
     await live.close();
     await sql.end();
+  });
+
+  test("a standby probes the queries of one statement a commit reaches together in one pass, once its probations have run what it worked out", { timeout: 120_000 }, async () => {
+    const sql = client(primaryUrl, { max: 4, watchUrl: standbyUrl });
+    const text = "select id, title from items where owner = 4 and id >= $1 order by id";
+    const params = [0, 100, 200, 300, 400, 500];
+    const lives = await Promise.all(params.map((p) => sql.watch<{ id: number; title: string }>(text, [p], { key: (r) => r.id })));
+    const before = await server(standby);
+    try {
+      // On a standby a change on the statement's probation is probed alone, and then a family probe on its own answers the turn's query alone, the one its run checks: a probe answers all six only after both.
+      let answered = 0;
+      for (let i = 0; i < 300 && answered < params.length; i++) {
+        const a = await server(standby);
+        await sql.query("update items set title = $1 where id = 994", [`f${i}`]);
+        await Promise.all(lives.map((l) => l.sync()));
+        answered = (await server(standby)).family_probe_queries - a.family_probe_queries;
+      }
+      assert.equal(answered, params.length, "one family probe answered all six");
+      const after = await server(standby);
+      assert.ok(after.family_probes > before.family_probes);
+      assert.equal(after.probation_failures, before.probation_failures);
+      assert.equal(after.delta_mismatches, before.delta_mismatches);
+      for (const [i, live] of lives.entries()) {
+        assert.deepEqual(live.data, await sql.query(text, [params[i]]), `query ${params[i]} is a run's`);
+        assert.equal(live.repairCount, 0);
+      }
+    } finally {
+      await Promise.all(lives.map((l) => l.close()));
+      await sql.end();
+    }
   });
 
   // Under the default replica identity an update's or a delete's old row names only its key, so the worker finds its group in a map of rows to groups it makes after a run, at that run's snapshot: right after the first, for a table this small.
