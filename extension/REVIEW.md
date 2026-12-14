@@ -174,8 +174,12 @@ Decoding's historic catalog view and a rerun's present view share one set of cac
 
 A relcache or syscache callback fires for every message the process takes in, other sessions' messages included, not only those of the transaction being replayed. Count a transaction's DDL from the messages that transaction logged.
 
-- **Taught by:** the relcache callback counted messages taken in during a replay, which caused an extra rerun and an empty delivery at whatever transaction happened to be replaying (9aaf6e3).
-- **Check:** a new callback states which messages it is meant to see, and how it excludes the rest.
+- **Taught by:**
+  - The relcache callback counted messages taken in during a replay, which caused an extra rerun and an empty delivery at whatever transaction happened to be replaying (9aaf6e3).
+  - On the commit ring, a frame of DDL reached the queries of every relation the callback saw named since the last pass. A VACUUM's message ran queries. A domain's new check names no relation, so it reached none (4172801a).
+- **Check:**
+  - A new callback states which messages it is meant to see, and how it excludes the rest.
+  - On the ring, a frame of DDL reaches queries by the relations its own messages named (`KyberRingTxnHeader.ninval`).
 
 ### Invalidation counts and the snapshot they guard
 
@@ -212,6 +216,7 @@ A plan lists the relations, functions and domains it depends on, and nothing els
   - For a new kind of value a result can hold, name the catalog rows its text or its parse reads, and what reaches the query when each changes: a relation in the read set's dependencies (`note_depends`), a watched row (`note_watch`), or a cache the worker sweeps on.
   - A probe gives way to the same messages (`probe_relations`).
   - For what only a function's body can hold, the plugin reads the catalog rows the transaction wrote (`changes_a_type`) and reaches every query. A new catalog whose rows shape a value gets a case there.
+  - On the commit ring, the frame carries those rows, and `kyber_ring_changes_a_type` asks the same of them. A new catalog there is staged whole in the core patch (`stage_catalog`). Whether an object was there before is asked of the frame: an insert of its `pg_class` or `pg_type` row says the transaction made it.
   - A block of a streamed transaction starts with a snapshot that shows what the transaction's earlier commands made. Whether an object was there before the transaction is asked of the first snapshot, or of what earlier blocks found missing (`OpenTxn.made_types`): asked of a later block's catalog, a type the transaction made and then changed reran every query.
   - Nothing locks a type against its DDL. A run that answers for a type's change starts from emptied caches, once its snapshot shows the commit (`kyber_types_changed`).
   - A table's row type is held the same way, by a variable declared as the table, and a table's DDL is too common to reach every query. A run says in its read set that it called a function with a body of its own (`any_procedural_function`, and `statement_folds` for one the planner ran and left out of the plan), and a table's shape changing reaches those runs alone (`reach_bodies`). A new way for a query to run code whose body no plan shows sets that flag.
@@ -257,13 +262,16 @@ A later change to anything a probe read must reach its query, as a change to wha
 
 On the commit ring, a change reaches a query through the WatchLocks its last run took. Postgres takes them only where a scan locks, and some scans read more than they lock.
 
-- **Taught by:** on the ring, three changes went unheard and a family's result came out wrong (add36c11):
-  - A row the filter refused was updated without touching an index. The lock on its old version is not on its new one.
-  - A family's later queries rescan, and a rescan takes no table lock. A TID scan locks only the rows it found.
-  - An index scan that found nothing locks the index alone, so its table looked unread.
-  - A family's runs were captured as on logical decoding, with no filter and no whole tables, and a hash join came out wrong.
+- **Taught by:**
+  - Three changes went unheard and a family's result came out wrong (add36c11):
+    - A row the filter refused was updated without touching an index. The lock on its old version is not on its new one.
+    - A family's later queries rescan, and a rescan takes no table lock. A TID scan locks only the rows it found.
+    - An index scan that found nothing locks the index alone, so its table looked unread.
+    - A family's runs were captured as on logical decoding, with no filter and no whole tables, and a hash join came out wrong.
+  - The shared table of WatchLocks filled, and a run kept only the locks that fit. Its query heard part of what it read (94184d65).
 - **Check:**
   - A new kind of scan, or a scan run again, says what it locks: rows, pages, the table or nothing (`kyber_capture_whole_rels`).
+  - A caller of `KyberWatchCommitRecord` handles -1, which means some locks found no room: the worker hears the run's tables whole (`ring_coarse_hits`), and `kyber.watch_exec` refuses.
   - A table is compared with a run's tables (`watched_rels`) as the table, never its index.
   - A row the filter refuses keeps its key until the next run wherever the scan could have read it (`hybrid_filter_read`).
 
