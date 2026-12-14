@@ -35,7 +35,9 @@ export class Connections {
   #timer: ReturnType<typeof setInterval> | undefined;
   /** Each open connection's token, and what settles its `ended`. */
   readonly #open = new Map<string, (how: "closed" | "lapsed") => void>();
-  #ended = false;
+  #opening = 0;
+  #drained: (() => void) | undefined;
+  #ending: Promise<void> | undefined;
 
   /** `lapse` in seconds, from 1 to 86,400. */
   constructor(db: PgClient, lapse: number) {
@@ -44,7 +46,16 @@ export class Connections {
   }
 
   async open(): Promise<Connection> {
-    if (this.#ended) throw new Error("The client has ended: it opens no connection");
+    if (this.#ending) throw new Error("The client has ended: it opens no connection");
+    this.#opening++;
+    try {
+      return await this.#connect();
+    } finally {
+      if (--this.#opening === 0) this.#drained?.();
+    }
+  }
+
+  async #connect(): Promise<Connection> {
     const proxy = this.#proxyToken();
     let row: (string | null)[];
     try {
@@ -75,9 +86,18 @@ export class Connections {
   }
 
   /** Closes the proxy, and with it every connection, before the client's pool ends. */
-  async end(): Promise<void> {
-    this.#ended = true;
+  end(): Promise<void> {
+    return this.#ending ??= this.#end();
+  }
+
+  async #end(): Promise<void> {
     clearInterval(this.#timer);
+    // An open already admitted may still register its connection or replace a lapsed proxy.
+    // Closing the proxy first could itself trigger that retry after we had closed everything.
+    if (this.#opening) {
+      await new Promise<void>((resolve) => (this.#drained = resolve));
+      this.#drained = undefined;
+    }
     const proxy = this.#proxy;
     this.#proxy = undefined;
     if (proxy) await proxy.then((token) => execute(this.#db, "select kyber.close_proxy($1)", [token])).catch(() => {});
@@ -94,7 +114,9 @@ export class Connections {
       const opening = execute(this.#db, "select kyber.open_proxy(make_interval(secs => $1)) as token", [String(this.#lapse)]).then((r) => r.rows[0]![0]!);
       this.#proxy = opening;
       opening.then(
-        (token) => this.#renewing(token),
+        (token) => {
+          if (!this.#ending && this.#proxy === opening) this.#renewing(token);
+        },
         () => {
           if (this.#proxy === opening) this.#proxy = undefined;
         },

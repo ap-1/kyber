@@ -266,12 +266,16 @@ export class LiveError extends Error {
   override name = "LiveError";
 }
 
-/** Freezes a result deeply enough to stop an accidental edit: it, its rows, and their objects and arrays. */
-function deepFreeze<T>(value: T): T {
-  if (value === null || typeof value !== "object" || Object.isFrozen(value) || ArrayBuffer.isView(value)) return value;
+/** Freeze as before, but only share plain trees we froze ourselves. Freezing a Date does not
+ * freeze its time, and a view's bytes stay writable. Other decoders may have private state too. */
+function freezeForSharing(value: unknown): boolean {
+  if (value === null || typeof value !== "object") return typeof value !== "function";
+  if (Object.isFrozen(value) || ArrayBuffer.isView(value)) return false;
   Object.freeze(value);
-  for (const v of Object.values(value as object)) deepFreeze(v);
-  return value;
+  const proto = Object.getPrototypeOf(value);
+  let share = proto === Object.prototype || proto === Array.prototype || proto === null;
+  for (const v of Object.values(value)) if (!freezeForSharing(v)) share = false;
+  return share;
 }
 
 /** A result as `data` keeps it: a list is changed in place, so one a decode froze is copied. */
@@ -296,7 +300,7 @@ interface Consumer {
   costs: number[];
   held: number;
   wake: (() => void) | undefined;
-  error: unknown;
+  failure: { reason: unknown } | undefined;
   done: boolean;
 }
 
@@ -350,8 +354,8 @@ class LiveHandle<T> implements LiveQuery<T> {
   #sub: Subscription<T>;
   #consumers = new Set<Consumer>();
   #closed = false;
-  #error: unknown;
-  #failed = false;
+  // A handler can reject with any value, including undefined.
+  #failure: { reason: unknown; quietly: boolean } | undefined;
   #initial: T | undefined;
   #data: T | undefined;
   /** The subscription's runs and repairs before this handle's first result, which its counts start after. */
@@ -405,7 +409,7 @@ class LiveHandle<T> implements LiveQuery<T> {
   get status(): LiveStatus {
     if (this.#closed) return "closed";
     // Ended with an error of its own, while its subscription goes on for other handles; the client's end() says closed.
-    if (this.#failed) return "error";
+    if (this.#failure && !this.#failure.quietly) return "error";
     const status = this.#sub.status;
     return status === "live" && !this.#manager.current(this.#sub) ? "connecting" : status;
   }
@@ -460,14 +464,14 @@ class LiveHandle<T> implements LiveQuery<T> {
 
   sync(options: SyncOptions = {}): Promise<void> {
     if (this.#out) return this.#out.then(() => this.sync(options));
-    if (this.#error !== undefined) return Promise.reject(this.#error);
+    if (this.#failure) return Promise.reject(this.#failure.reason);
     if (this.#closed) return Promise.reject(new LiveError("The live query is closed"));
     return this.#own(this.#manager.sync(this.#sub, options.timeout ?? SYNC_TIMEOUT_MS));
   }
 
   awaitTxId(txid: string | bigint, options: SyncOptions = {}): Promise<void> {
     if (this.#out) return this.#out.then(() => this.awaitTxId(txid, options));
-    if (this.#error !== undefined) return Promise.reject(this.#error);
+    if (this.#failure) return Promise.reject(this.#failure.reason);
     if (this.#closed) return Promise.reject(new LiveError("The live query is closed"));
     return this.#own(this.#manager.awaitTxId(this.#sub, String(txid), options.timeout ?? SYNC_TIMEOUT_MS));
   }
@@ -477,37 +481,43 @@ class LiveHandle<T> implements LiveQuery<T> {
     try {
       await wait;
     } catch (e) {
-      throw this.#error ?? e;
+      throw this.#failure ? this.#failure.reason : e;
     }
-    if (this.#error !== undefined) throw this.#error;
+    if (this.#failure) throw this.#failure.reason;
     if (this.#closed) throw new LiveError("The live query closed before it caught up");
   }
 
   #iterate(mode: Consumer["mode"]): AsyncIterator<any> {
-    const consumer: Consumer = { mode, queue: [], costs: [], held: 0, wake: undefined, error: this.#error, done: this.#closed && this.#error === undefined };
-    if (!this.#closed) this.#consumers.add(consumer);
+    const consumer: Consumer = { mode, queue: [], costs: [], held: 0, wake: undefined, failure: this.#failure, done: this.#closed };
+    if (!this.#closed && !this.#failure) this.#consumers.add(consumer);
     const finish = async () => {
       consumer.done = true;
       this.#consumers.delete(consumer);
+      consumer.wake?.();
       return { done: true as const, value: undefined };
     };
+    // Only the oldest read waits on the consumer. Each subsequent read takes its turn even
+    // when the one before it threw: a terminal error is read once, then the iterator is done.
+    let followers: (() => void)[] | undefined;
     return {
       next: async () => {
-        for (;;) {
-          if (consumer.queue.length) {
-            consumer.held -= consumer.costs.shift()!;
-            return { done: false, value: consumer.queue.shift() };
-          }
-          if (consumer.error !== undefined) {
-            const e = consumer.error;
-            consumer.error = undefined;
-            consumer.done = true;
-            throw e;
-          }
-          if (consumer.done) return { done: true, value: undefined };
-          await new Promise<void>((r) => (consumer.wake = r));
-          consumer.wake = undefined;
+        if (consumer.wake) await new Promise<void>((resolve) => (followers ??= []).push(resolve));
+        while (!consumer.queue.length && !consumer.failure && !consumer.done) {
+          await new Promise<void>((resolve) => (consumer.wake = resolve));
         }
+        consumer.wake = followers?.shift();
+        consumer.wake?.();
+        if (consumer.queue.length) {
+          consumer.held -= consumer.costs.shift()!;
+          return { done: false, value: consumer.queue.shift() };
+        }
+        if (consumer.failure) {
+          const { reason } = consumer.failure;
+          consumer.failure = undefined;
+          consumer.done = true;
+          throw reason;
+        }
+        return { done: true, value: undefined };
       },
       return: finish,
       throw: async (e: unknown) => {
@@ -518,8 +528,8 @@ class LiveHandle<T> implements LiveQuery<T> {
   }
 
   /**
-   * Called by the subscription with this handle's first result: `initial`, frozen, which handles
-   * starting from one result share, and `own`, decoded for this handle alone, which is `data`.
+   * Called by the subscription with this handle's first result: `initial`, frozen, and `own`,
+   * decoded for this handle alone, which is `data`.
    * `runsAt` and `repairsAt` are the subscription's counts before it.
    */
   start(initial: T, own: T, list: boolean, runsAt: number, repairsAt: number): void {
@@ -561,20 +571,20 @@ class LiveHandle<T> implements LiveQuery<T> {
   }
 
   #notify(batch: LiveBatch<T>): void {
-    if (this.#closed || this.#error !== undefined) return;
+    if (this.#closed || this.#failure) return;
     const o = this.#options as WatchHandlers<unknown[]> & WatchHandlers<{}>;
     for (const e of batch.events as { kind: string }[]) {
       const handler = e.kind === "added" ? o.onAdded : e.kind === "removed" ? o.onRemoved : o.onChanged;
       if (handler) call(handler as (e: unknown) => void, e, this.threw);
       // A handler that threw, or that closed the live query, gets nothing more of the batch.
-      if (this.#closed || this.#error !== undefined) return;
+      if (this.#closed || this.#failure) return;
     }
     if (o.onValue) call(o.onValue as (v: unknown) => void, batch.value, this.threw);
   }
 
   /** What a handler threw, or what a promise it returned rejected with: the live query ends with it, as with a statement's error, so `onError` and every reader hear of it. Other handles of its subscription go on. */
   readonly threw = (e: unknown): void => {
-    if (!this.#closed && this.#error === undefined) this.#manager.drop(this.#sub, this, e);
+    if (!this.#closed && !this.#failure) this.#manager.drop(this.#sub, this, e);
   };
 
   /** Queues a delivery for each reader, and ends one that holds too much. */
@@ -597,7 +607,7 @@ class LiveHandle<T> implements LiveQuery<T> {
         c.queue = [];
         c.costs = [];
         c.held = 0;
-        c.error = new LiveError(`This reader of the live query fell behind by more than ${Math.round(limit / (1024 * 1024))} MB of changes it had not read, so it ended and they were dropped. The live query goes on: its data is current, and a new loop reads the changes from there.`);
+        c.failure = { reason: new LiveError(`This reader of the live query fell behind by more than ${Math.round(limit / (1024 * 1024))} MB of changes it had not read, so it ended and they were dropped. The live query goes on: its data is current, and a new loop reads the changes from there.`) };
         this.#consumers.delete(c);
       }
       c.wake?.();
@@ -638,8 +648,7 @@ class LiveHandle<T> implements LiveQuery<T> {
       return;
     }
     this.#stop();
-    this.#error = e;
-    this.#failed = !quietly;
+    this.#failure = { reason: e, quietly };
     this.#unlisten?.();
     // watch() rejecting says it, to whoever called it.
     const told = this.#settle !== undefined || quietly;
@@ -647,7 +656,7 @@ class LiveHandle<T> implements LiveQuery<T> {
     this.#settle?.reject(e);
     this.#settle = undefined;
     for (const c of this.#consumers) {
-      c.error = e;
+      c.failure = this.#failure;
       c.wake?.();
     }
     this.#consumers.clear();
@@ -655,7 +664,7 @@ class LiveHandle<T> implements LiveQuery<T> {
     const { onError } = this.#options;
     // What onError itself throws has nowhere left to go.
     if (onError) this.#manager.notify(() => call(onError, e, (thrown) => process.emitWarning(`A live query's onError threw: ${thrown instanceof Error ? thrown.message : String(thrown)}`, "KyberWarning")));
-    else if (readers === 0) process.emitWarning(`A live query ended: ${(e as Error).message}`, "KyberWarning");
+    else if (readers === 0) process.emitWarning(`A live query ended: ${(e as Error | undefined)?.message}`, "KyberWarning");
   }
 
   async close(): Promise<void> {
@@ -775,8 +784,8 @@ class Subscription<T> {
   catching: Promise<void> | undefined;
   /** The handles it delivers to, by their `key`. */
   readonly groups = new Map<unknown, Group>();
-  /** The `initialData` of the handles that start from one result, frozen once for them all. */
-  frozen: { state: State<T>; value: T } | undefined;
+  /** The first decode can start one handle, or every handle if freezing made it safe to share. */
+  frozen: { state: State<T>; value: T; shared: boolean } | undefined;
   /** Its groups' identities by their text, for the result now, so that a group starting from it takes another's list where they agree. */
   canon: { state: State<T>; ids: Map<string, string[]> } | undefined;
   /** A live feed's rows, which its bodies build: a feed has no handles and no result. */
@@ -1460,16 +1469,20 @@ export class LiveManager {
     return ids;
   }
 
-  /** Starts a handle from its subscription's result now: its own decode of it, and the frozen one handles starting from it share. */
+  /** Starts a handle from its subscription's result now, sharing the frozen snapshot where possible. */
   #begin<T>(sub: Subscription<T>, h: LiveHandle<T>, runsAt: number): void {
     const state = sub.state!;
     let group = sub.groups.get(h.key);
     let own: T;
     let initial = sub.frozen?.state === state ? sub.frozen.value : undefined;
+    if (sub.frozen && !sub.frozen.shared) sub.frozen = undefined;
     try {
       own = this.#decode(sub, state);
       if (!group) group = { ids: this.#canon(sub, state, this.#ids(sub, h.key, state, own)), handles: new Set() };
-      if (initial === undefined) sub.frozen = { state, value: (initial = deepFreeze(this.#decode(sub, state))) };
+      if (initial === undefined) {
+        initial = this.#decode(sub, state);
+        if (freezeForSharing(initial)) sub.frozen = { state, value: initial, shared: true };
+      }
     } catch (e) {
       // Its own `key` threw, or the decode: the caller lets the subscription go if no handle is left.
       h.fail(e);
@@ -1509,7 +1522,7 @@ export class LiveManager {
       // A list a Standard Query does not order totally is refused, since its rows' positions would not be the result's.
       if (sub.statement.ordered === false && list)
         throw new LiveError("A watched list needs a total order, so that each row's position is the result's: end the query's ORDER BY with a column, or columns, unique among its rows (a primary key)");
-      sub.frozen = { state: next, value: deepFreeze(value) };
+      sub.frozen = { state: next, value, shared: freezeForSharing(value) };
       const waiting = [...sub.waiting];
       sub.waiting.clear();
       for (const h of waiting) this.#begin(sub, h, sub.runs);

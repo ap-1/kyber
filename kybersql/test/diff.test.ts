@@ -117,18 +117,22 @@ describe("the edits between two results", () => {
   test("identities that repeat are matched by their occurrence", () => {
     let seed = 54321;
     const random = (below: number) => {
-      seed = (seed * 1103515245 + 12345) & 0x7fffffff;
-      return seed % below;
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      return Math.floor((seed / 2 ** 32) * below);
     };
     for (let round = 0; round < 5000; round++) {
-      const a = Array.from({ length: random(10) }, () => String(random(4)));
-      const b = Array.from({ length: random(10) }, () => String(random(4)));
-      applied(
-        a,
-        a.map((x) => `${x}:${random(2)}`),
-        b,
-        b.map((x) => `${x}:${random(2)}`),
-      );
+      const base = String.fromCharCode(...Array.from({ length: random(10) }, () => random(65536)));
+      const keys = [base, base + "\0" + 1, base + "\0" + 2, "\0"];
+      const list = () => Array.from({ length: random(10) }, () => keys[random(keys.length)]!);
+      const a = list();
+      const b = list();
+      const sigs = (ids: string[]) => ids.map(() => String(random(3)));
+      const old = sigs(a);
+      const next = sigs(b);
+      const edits = applied(a, old, b, next);
+      // Compare with distinct identities made independently of the driver's matching.
+      const distinct = (ids: string[]) => ids.map((id, i) => JSON.stringify([id, ids.slice(0, i).filter((x) => x === id).length]));
+      assert.deepEqual(edits, diff(distinct(a), old, distinct(b), next));
     }
     assert.deepEqual(applied(["a", "a", "b"], ["1", "2", "3"], ["b", "a", "a"], ["3", "1", "2"]), [{ kind: "changed", index: 0, from: 2, oldIndex: 2, newIndex: 0 }]);
   });
