@@ -797,6 +797,19 @@ describe("the delta path", { skip }, () => {
     await live.close();
   });
 
+  test("an order of more columns than an index may have: a row moves by the last, one comes and one goes", async () => {
+    const cols = Array.from({ length: 40 }, (_, i) => `c${i}`);
+    const t = await table(cols.map((c) => `, ${c} int not null default 0`).join(""));
+    const text = `select id, ${cols.join(", ")} from ${t} where owner = 5 order by ${cols.map((c) => `${c} desc`).join(", ")}, id`;
+    const live = await sql.watch<{ id: number }>(text, [], { key: (r) => r.id });
+    await same(live, text, [], () => sql.query(`update ${t} set c39 = 1 where id = 85`), delta, "a row moves by the last column");
+    assert.equal(live.data[0]!.id, 85);
+    await same(live, text, [], () => sql.query(`insert into ${t} (id, owner, c38) values (700000, 5, 1)`), delta, "a row comes first");
+    assert.equal(live.data[0]!.id, 700000);
+    await same(live, text, [], () => sql.query(`delete from ${t} where id = 85`), delta, "a row goes");
+    await live.close();
+  });
+
   test("text sorts by the column's collation, not its bytes", async () => {
     const t = await table(`, tag text collate "C", label text`);
     const text = `select id, tag from ${t} where owner = 5 order by tag desc, id`;
@@ -848,6 +861,51 @@ describe("the delta path", { skip }, () => {
     await same(two, text2, [], () => sql.query(`update ${k2} set v = v + 1 where a = 3 and b <= 2000`), delta, "two hundred and eighty-six rows of a key of two columns");
     await Promise.all([live.close(), bag.close(), two.close()]);
     await sql.query(`drop table ${t}, ${k2}`);
+  });
+
+  test("thousands of rows held: rows crowd one place, a stretch empties, rows cross a window's end, and a joined row finds its rows by its key, each step a fresh run's and every check alike", async () => {
+    const t = "delta_held";
+    const o = "delta_held_owner";
+    await sql.query(`drop table if exists ${t}, ${o}`);
+    await sql.query(`create table ${o} (id int primary key, name text not null)`);
+    await sql.query(`insert into ${o} select g, 'o' || g from generate_series(0, 49) g`);
+    await sql.query(`create table ${t} (id int primary key, owner int not null, k int not null, n int not null default 0)`);
+    await sql.query(`create index on ${t} (owner)`);
+    await sql.query(`insert into ${t} select g, g % 50, g * 10 from generate_series(1, 3000) g`);
+    await sql.query(`analyze ${t}, ${o}`);
+    const joined = `select t.id, t.k, t.n, o.name from ${t} t join ${o} o on o.id = t.owner order by t.k, t.id`;
+    const page = `select id, k from ${t} order by k, id limit 1000`;
+    const live = await sql.watch<{ id: number }>(joined, [], { key: (r) => r.id });
+    const window = await sql.watch<{ id: number }>(page, [], { key: (r) => r.id });
+    const fresh = async (what: string) => {
+      await Promise.all([live.sync(), window.sync()]);
+      assert.deepEqual(live.data, await sql.query(joined), `${what}: the join is a fresh run's`);
+      assert.deepEqual(window.data, await sql.query(page), `${what}: the window is a fresh run's`);
+    };
+    const start = await server();
+    // Rows one at a time into one place, among 3,000: whatever holds that place fills and splits, again and again.
+    for (let i = 0; i < 300; i++) await sql.query(`insert into ${t} values (${10000 + i}, ${i % 50}, 15005)`);
+    await fresh("three hundred rows into one place");
+    // A stretch of 1,500 rows goes, a hundred at a time.
+    for (let i = 0; i < 15; i++) await sql.query(`delete from ${t} where id > ${1000 + i * 100} and id <= ${1100 + i * 100}`);
+    await fresh("a stretch of rows gone");
+    // Rows from past the window's end come to its front, each pushing its last row out.
+    for (let i = 0; i < 50; i++) await sql.query(`update ${t} set k = ${-i} where id = ${2900 - i}`);
+    await fresh("rows cross the window's end");
+    // A joined row's change reaches every row of its key.
+    await sql.query(`update ${o} set name = name || '!' where id = 7`);
+    await fresh("a joined row changed");
+    // Checks hold the rows, as changes left them, against runs.
+    await sleep(2500);
+    await sql.query(`update ${t} set n = n + 1 where id = 2000`);
+    await fresh("after the checks");
+    const end = await server();
+    assert.ok(end.deltas - start.deltas >= 300, `the changes took the path: ${end.deltas - start.deltas} deltas`);
+    assert.ok(end.delta_checks > start.delta_checks, "checks ran");
+    assert.equal(end.delta_mismatches, start.delta_mismatches, "no check found a difference");
+    assert.equal(live.repairCount + window.repairCount, 0);
+    await Promise.all([live.close(), window.close()]);
+    await sql.query(`drop table ${t}, ${o}`);
   });
 
   test("a transaction's changes to a query's rows are one state, in commit order", async () => {

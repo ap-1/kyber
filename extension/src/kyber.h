@@ -420,17 +420,21 @@ extern KyberRowHash kyber_row_hash(const char *text, size_t len);
 /* Maximum number of secondary (joined) tables whose changes are probed instead of rerunning whole. */
 #define KYBER_DELTA_MAX_SEC 4
 
-/* The rows of a result, in order, with what a change needs to place itself among them; never their text, which the clients hold. */
+/*
+ * The rows of a result, with what a change needs to place itself among them; never their text, which the clients hold. Each row is in a slot of the arrays below. While `index` is NULL, slot i is the result's row i and there are nrows slots; once a change is merged (kyber_delta_index), a row keeps its slot while it is held, a slot let go has a NULL key until a row takes it, and the index says each slot's place (delta.c). kyber_delta_flatten puts them back in order.
+ */
 typedef struct DeltaRows
 {
 	int			nrows;
+	int			nslots;			/* slots in use, rows and slots let go */
 	KyberRowHash *keyed;		/* each row's keyed hash */
 	uint64	   *hashes;			/* each row's FNV-1a, which the digest is made of */
 	char	  **keys;			/* each row's replica identity key */
-	uint64	   *keyhash;		/* a hash of each, so that finding a row reads one flat array */
+	uint64	   *keyhash;		/* a hash of each, as the core ring's index takes it */
 	Datum	   *sort;			/* each row's sort columns' values */
 	bool	   *sortnull;
-	char	  **sec_keys;		/* when nsec > 0: [row * nsec + j], NULL if unmatched LEFT JOIN */
+	char	  **sec_keys;		/* when nsec > 0: [slot * nsec + j], NULL if unmatched LEFT JOIN */
+	struct DeltaIndex *index;
 	uint64		xor;
 	uint64		first;
 	uint64		last;
@@ -645,11 +649,12 @@ typedef struct DeltaAdd
 	char	  **sec_keys;
 } DeltaAdd;
 
-/* What a probe's rows do to the result held, worked out without touching it: the rows held that go, ascending, and the rows that come, by where they go. */
+/* What a probe's rows do to the result held, worked out without touching it: the rows held that go, by their places ascending and their slots, and the rows that come, by where they go. */
 typedef struct DeltaMerge
 {
 	int			nremove;
 	int		   *remove;
+	int		   *remove_slot;
 	int			nadd;
 	DeltaAdd   *add;
 	int			nrows;
@@ -661,6 +666,11 @@ typedef struct DeltaMerge
 extern bool kyber_probe_merge(DeltaEval *ev, int nparams, char **params, int nkeys, KyberProbed *keys, const DeltaRows *held, DeltaMerge *out, StringInfo edits, List **touched);
 extern void kyber_delta_apply(DeltaPlan *plan, const DeltaMerge *merge, DeltaRows *rows, int *capacity);
 extern void kyber_delta_merged(const DeltaMerge *merge, const DeltaRows *rows, KyberRowHash *keyed, uint64 *hashes, int *from);
+extern void kyber_delta_index(DeltaPlan *plan, DeltaRows *rows, MemoryContext cxt, int capacity);
+extern void kyber_delta_flatten(DeltaRows *rows, int capacity);
+extern void kyber_delta_keyed_in_order(const DeltaRows *rows, KyberRowHash *out);
+extern bool kyber_delta_holds(const DeltaRows *rows, const char *key);
+extern int kyber_delta_sec_held(const DeltaRows *rows, int sec_idx, const char *key, int **slots);
 extern int kyber_delta_on_probation(DeltaPlan *plan);
 extern void kyber_delta_passed(DeltaPlan *plan);
 extern void kyber_delta_reprobe(DeltaPlan *plan);

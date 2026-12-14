@@ -1,5 +1,6 @@
 // One live query of many rows on the delta path, and single-row commits by key, each waited on until the query
-// reflects it: commit to event, the worker's CPU per write, and the bytes the worker holds per row.
+// reflects it: commit to event, the worker's CPU per write, and the bytes the worker holds per row, as the run
+// left them (bytesPerRow) and after the kind's writes, once the first change has indexed them (bytesAfter).
 //
 //   KYBER_BENCH_PG=<url> node kybersql/bench/held-rows.ts
 //
@@ -80,6 +81,7 @@ try {
         p50: ms[Math.floor(writes / 2)], p99: ms[Math.floor(writes * 0.99)],
         deltas: end.deltas - start.deltas, reruns: end.reruns - start.reruns,
         bytesPerRow: (held.memory - before.memory) / rows,
+        bytesAfter: (end.memory - before.memory) / present.length,
         mismatches: end.delta_mismatches - start.delta_mismatches,
       }));
     }

@@ -62,6 +62,7 @@
 #include "utils/typcache.h"
 
 #include "kyber.h"
+#include "held.h"
 
 /* A joined table whose changes are also probed instead of rerunning the statement whole. */
 typedef struct DeltaSecondary
@@ -5565,17 +5566,267 @@ kyber_delta_sec_count_keys(DeltaPlan *p, int sec_idx, List *changes, bool mapped
 	return count_keys_for(p, sec_idx, changes, mapped, false, NULL);
 }
 
-/* What a merge would leave, each row's keyed and digest hash in order, without touching the rows held: what probation holds a run's result against. `from` says where each came from, a held row's index or, below zero, -1 - an added row's, so that a difference can name its key. */
+/* ---------------------------------------------------------------------------------------------
+ * The rows held, by slot (held.h)
+ */
+
+/*
+ * What finds a held row in time that does not grow with the result: the result's order over the rows'
+ * slots, a chain of slots by each row's key and one by each joined table's key, and the slots no row is
+ * in. Built from the rows the first time a change is merged after a run, kept by every merge applied,
+ * and let go when the rows are put back in order (kyber_delta_flatten).
+ */
+typedef struct DeltaIndex
+{
+	HeldOrder	order;
+	HeldChain	bykey;
+	int			nsort;
+	int			nsec;
+	HeldChain	bysec[KYBER_DELTA_MAX_SEC];
+	int			nfree;
+	int		   *free;			/* slots no row is in, with room for every slot */
+} DeltaIndex;
+
+/*
+ * The seed of the chains' hashes, drawn once for the process, so that whoever writes rows cannot choose
+ * keys that pile into one chain.
+ */
+static uint64 held_seed;
+static bool held_seed_drawn;
+
+static inline uint64
+held_hash(const char *key)
+{
+	return hash_bytes_extended((const unsigned char *) key, strlen(key), held_seed);
+}
+
+typedef struct HeldOf
+{
+	const DeltaRows *rows;
+	int			sec;			/* -1 for the rows' own keys */
+	int			nsec;
+} HeldOf;
+
+static uint64
+held_slot_hash(void *arg, int32 slot)
+{
+	HeldOf	   *of = arg;
+
+	return held_hash(of->sec < 0 ? of->rows->keys[slot] : of->rows->sec_keys[slot * of->nsec + of->sec]);
+}
+
+/* Makes the rows' index, in `cxt`, with room for `capacity` slots: once a change is merged, the rows keep their slots while they are held. Published once whole, so an error, which a probe catches and carries on from, leaves the rows in order as they were. */
+void
+kyber_delta_index(DeltaPlan *p, DeltaRows *rows, MemoryContext cxt, int capacity)
+{
+	MemoryContext old;
+	DeltaIndex *ix;
+	int32	   *slots;
+	int			i,
+				s;
+
+	if (rows->index != NULL)
+		return;
+	Assert(rows->nslots == rows->nrows && capacity >= rows->nrows);
+	if (!held_seed_drawn)
+	{
+		if (!pg_strong_random(&held_seed, sizeof(held_seed)))
+			held_seed = (uint64) GetCurrentTimestamp() ^ ((uint64) MyProcPid << 32);
+		held_seed_drawn = true;
+	}
+	old = MemoryContextSwitchTo(cxt);
+	ix = palloc0(sizeof(DeltaIndex));
+	ix->nsort = p->nsort;
+	ix->nsec = rows->sec_keys != NULL ? p->nsec : 0;
+	slots = palloc(sizeof(int32) * Max(rows->nrows, 1));
+	for (i = 0; i < rows->nrows; i++)
+		slots[i] = i;
+	held_order_build(&ix->order, cxt, slots, rows->nrows, Max(capacity, 1));
+	pfree(slots);
+	held_chain_init(&ix->bykey, cxt, rows->nrows, Max(capacity, 1));
+	for (i = 0; i < rows->nrows; i++)
+		held_chain_add(&ix->bykey, i, held_hash(rows->keys[i]));
+	for (s = 0; s < ix->nsec; s++)
+	{
+		held_chain_init(&ix->bysec[s], cxt, rows->nrows, Max(capacity, 1));
+		for (i = 0; i < rows->nrows; i++)
+			if (rows->sec_keys[i * ix->nsec + s] != NULL)
+				held_chain_add(&ix->bysec[s], i, held_hash(rows->sec_keys[i * ix->nsec + s]));
+	}
+	ix->free = palloc(sizeof(int) * Max(capacity, 1));
+	MemoryContextSwitchTo(old);
+	rows->index = ix;
+}
+
+static void
+held_chain_free(HeldChain *c)
+{
+	pfree(c->head);
+	pfree(c->next);
+}
+
+static void
+delta_index_free(DeltaIndex *ix)
+{
+	int			i;
+
+	for (i = 0; i < ix->order.nids; i++)
+		if (ix->order.block[i] != NULL)
+			pfree(ix->order.block[i]);
+	pfree(ix->order.block);
+	pfree(ix->order.order);
+	pfree(ix->order.place);
+	pfree(ix->order.spare);
+	pfree(ix->order.tree);
+	pfree(ix->order.of);
+	held_chain_free(&ix->bykey);
+	for (i = 0; i < ix->nsec; i++)
+		held_chain_free(&ix->bysec[i]);
+	pfree(ix->free);
+	pfree(ix);
+}
+
+/* An array of `n` elements of `width`, each slot's in the order `order` names, in the memory `from` is in. */
+static void *
+in_order(const void *from, Size width, const int32 *order, int n, int stride, int capacity)
+{
+	char	   *to = MemoryContextAlloc(GetMemoryChunkContext((void *) from), width * (Max(capacity, 1) * stride + 1));
+	int			i;
+
+	for (i = 0; i < n; i++)
+		memcpy(to + width * i * stride, (const char *) from + width * order[i] * stride, width * stride);
+	return to;
+}
+
+/*
+ * The rows put back in the result's order, slot i its row i, and their index let go: what reads them
+ * by place, a run's diff and a check, reads them so. Every array is allocated before any is let go.
+ */
+void
+kyber_delta_flatten(DeltaRows *rows, int capacity)
+{
+	DeltaIndex *ix = rows->index;
+	int32	   *order;
+	int			n = rows->nrows;
+	KyberRowHash *keyed;
+	uint64	   *hashes;
+	char	  **keys;
+	uint64	   *keyhash;
+	Datum	   *sort = NULL;
+	bool	   *sortnull = NULL;
+	char	  **sec_keys = NULL;
+
+	if (ix == NULL)
+		return;
+	order = palloc(sizeof(int32) * Max(n, 1));
+	held_slots(&ix->order, order);
+	keyed = in_order(rows->keyed, sizeof(KyberRowHash), order, n, 1, capacity);
+	hashes = in_order(rows->hashes, sizeof(uint64), order, n, 1, capacity);
+	keys = in_order(rows->keys, sizeof(char *), order, n, 1, capacity);
+	keyhash = in_order(rows->keyhash, sizeof(uint64), order, n, 1, capacity);
+	sort = in_order(rows->sort, sizeof(Datum), order, n, ix->nsort, capacity);
+	sortnull = in_order(rows->sortnull, sizeof(bool), order, n, ix->nsort, capacity);
+	if (ix->nsec > 0)
+		sec_keys = in_order(rows->sec_keys, sizeof(char *), order, n, ix->nsec, capacity);
+	/* Nothing allocates from here. */
+	pfree(rows->keyed);
+	pfree(rows->hashes);
+	pfree(rows->keys);
+	pfree(rows->keyhash);
+	pfree(rows->sort);
+	pfree(rows->sortnull);
+	rows->keyed = keyed;
+	rows->hashes = hashes;
+	rows->keys = keys;
+	rows->keyhash = keyhash;
+	rows->sort = sort;
+	rows->sortnull = sortnull;
+	if (ix->nsec > 0)
+	{
+		pfree(rows->sec_keys);
+		rows->sec_keys = sec_keys;
+	}
+	rows->nslots = n;
+	rows->index = NULL;
+	delta_index_free(ix);
+	pfree(order);
+}
+
+/* Each row's keyed hash in the result's order, into `out`, which has room for the rows. */
+void
+kyber_delta_keyed_in_order(const DeltaRows *rows, KyberRowHash *out)
+{
+	int32	   *order;
+	int			i;
+
+	if (rows->index == NULL)
+	{
+		memcpy(out, rows->keyed, sizeof(KyberRowHash) * rows->nrows);
+		return;
+	}
+	order = palloc(sizeof(int32) * Max(rows->nrows, 1));
+	held_slots(&rows->index->order, order);
+	for (i = 0; i < rows->nrows; i++)
+		out[i] = rows->keyed[order[i]];
+	pfree(order);
+}
+
+/* Whether a row is held under this key. */
+bool
+kyber_delta_holds(const DeltaRows *rows, const char *key)
+{
+	const HeldChain *c = &rows->index->bykey;
+	int32		s;
+
+	for (s = held_chain_first(c, held_hash(key)); s >= 0; s = held_chain_next(c, s))
+		if (strcmp(rows->keys[s], key) == 0)
+			return true;
+	return false;
+}
+
+/* The slots of the rows held whose joined row of this secondary has this key, into `*slots`, in the current memory; how many. */
+int
+kyber_delta_sec_held(const DeltaRows *rows, int sec_idx, const char *key, int **slots)
+{
+	const DeltaIndex *ix = rows->index;
+	const HeldChain *c = &ix->bysec[sec_idx];
+	int			room = 4;
+	int			n = 0;
+	int32		s;
+
+	*slots = palloc(sizeof(int) * room);
+	for (s = held_chain_first(c, held_hash(key)); s >= 0; s = held_chain_next(c, s))
+		if (strcmp(rows->sec_keys[s * ix->nsec + sec_idx], key) == 0)
+		{
+			if (n == room)
+			{
+				room *= 2;
+				*slots = repalloc(*slots, sizeof(int) * room);
+			}
+			(*slots)[n++] = s;
+		}
+	return n;
+}
+
+/* What a merge would leave, each row's keyed and digest hash in order, without touching the rows held: what probation holds a run's result against. `from` says where each came from, a held row's slot or, below zero, -1 - an added row's, so that a difference can name its key. */
 void
 kyber_delta_merged(const DeltaMerge *m, const DeltaRows *held, KyberRowHash *keyed, uint64 *hashes, int *from)
 {
+	int32	   *order = NULL;
 	int			i = 0;
 	int			r = 0;
 	int			a = 0;
 	int			to;
 
+	if (held->index != NULL)
+	{
+		order = palloc(sizeof(int32) * Max(held->nrows, 1));
+		held_slots(&held->index->order, order);
+	}
 	for (to = 0; to < m->nrows; to++)
 	{
+		int			slot;
+
 		if (a < m->nadd && m->add[a].at == to)
 		{
 			keyed[to] = m->add[a].keyed;
@@ -5590,78 +5841,81 @@ kyber_delta_merged(const DeltaMerge *m, const DeltaRows *held, KyberRowHash *key
 			i++;
 		}
 		Assert(i < held->nrows);
-		keyed[to] = held->keyed[i];
-		hashes[to] = held->hashes[i];
-		from[to] = i;
+		slot = order ? order[i] : i;
+		keyed[to] = held->keyed[slot];
+		hashes[to] = held->hashes[slot];
+		from[to] = slot;
 		i++;
 	}
+	if (order)
+		pfree(order);
 }
 
-/* One held row moved to another place in its arrays. */
-static inline void
-move_row(DeltaPlan *p, DeltaRows *w, int from, int to)
+/* A held row's values let go, its slot then free. */
+static void
+free_row(DeltaPlan *p, DeltaRows *w, int slot)
 {
 	int			stride = p->nsort;
+	int			c;
 
-	w->keyed[to] = w->keyed[from];
-	w->hashes[to] = w->hashes[from];
-	w->keys[to] = w->keys[from];
-	w->keyhash[to] = w->keyhash[from];
-	memcpy(&w->sort[to * stride], &w->sort[from * stride], sizeof(Datum) * stride);
-	memcpy(&w->sortnull[to * stride], &w->sortnull[from * stride], sizeof(bool) * stride);
+	pfree(w->keys[slot]);
+	w->keys[slot] = NULL;
+	for (c = 0; c < stride; c++)
+		if (!w->sortnull[slot * stride + c] && !p->target_byval[p->sortcol[c]])
+			pfree(DatumGetPointer(w->sort[slot * stride + c]));
 	if (p->nsec > 0 && w->sec_keys != NULL)
-		memcpy(&w->sec_keys[to * p->nsec], &w->sec_keys[from * p->nsec], sizeof(char *) * p->nsec);
+		for (c = 0; c < p->nsec; c++)
+			if (w->sec_keys[slot * p->nsec + c])
+			{
+				pfree(w->sec_keys[slot * p->nsec + c]);
+				w->sec_keys[slot * p->nsec + c] = NULL;
+			}
 }
 
 /*
- * A merge made so in the rows held, in place and in the current memory, the result's own: the rows that go are freed and those after them moved up, then the rows that come are copied in from the end, those after each moved down. Nothing here compares a value, so nothing here can fail but an allocation.
+ * A merge made so in the rows held, in the current memory, the result's own: each row that goes leaves
+ * its slot, its key's chain and the result's order, and each row that comes takes a slot let go, or a
+ * new one, and goes into the order at its place as merged, in order of those places. Nothing here
+ * compares a value, and whatever a structure needs is allocated before it changes, so an allocation
+ * that fails leaves each consistent.
  */
 void
 kyber_delta_apply(DeltaPlan *p, const DeltaMerge *m, DeltaRows *w, int *capacity)
 {
+	DeltaIndex *ix = w->index;
 	int			stride = p->nsort;
-	int			n = w->nrows;
-	int			i,
-				j,
-				to,
+	int			nsec = ix->nsec;
+	HeldOf		of = {w, -1, nsec};
+	int			need;
+	Datum	   *sort;
+	int			j,
 				c;
 
+	Assert(ix != NULL && ix->order.nrows == w->nrows);
 #ifdef USE_ASSERT_CHECKING
-	/* What a merge works out it works out against these rows: the rows that go in order and held, the rows that come in order and within what it leaves. */
 	for (j = 0; j < m->nremove; j++)
-		Assert(m->remove[j] >= 0 && m->remove[j] < n && (j == 0 || m->remove[j - 1] < m->remove[j]));
+		Assert(m->remove[j] >= 0 && m->remove[j] < w->nrows && (j == 0 || m->remove[j - 1] < m->remove[j]) && w->keys[m->remove_slot[j]] != NULL);
 	for (j = 0; j < m->nadd; j++)
 		Assert(m->add[j].at >= 0 && m->add[j].at < m->nrows && (j == 0 || m->add[j - 1].at < m->add[j].at));
 #endif
-	if (m->nremove > 0)
+	for (j = 0; j < m->nremove; j++)
 	{
-		j = 0;
-		to = m->remove[0];
-		for (i = m->remove[0]; i < n; i++)
-		{
-			if (j < m->nremove && m->remove[j] == i)
-			{
-				pfree(w->keys[i]);
-				for (c = 0; c < stride; c++)
-					if (!w->sortnull[i * stride + c] && !p->target_byval[p->sortcol[c]])
-						pfree(DatumGetPointer(w->sort[i * stride + c]));
-				if (p->nsec > 0 && w->sec_keys != NULL)
-				{
-					for (c = 0; c < p->nsec; c++)
-						if (w->sec_keys[i * p->nsec + c])
-							pfree(w->sec_keys[i * p->nsec + c]);
-				}
-				j++;
-				continue;
-			}
-			move_row(p, w, i, to++);
-		}
-		n = to;
+		int			s = m->remove_slot[j];
+
+		held_remove(&ix->order, s);
+		held_chain_remove(&ix->bykey, s, held_hash(w->keys[s]));
+		for (c = 0; c < nsec; c++)
+			if (w->sec_keys[s * nsec + c])
+				held_chain_remove(&ix->bysec[c], s, held_hash(w->sec_keys[s * nsec + c]));
+		free_row(p, w, s);
+		ix->free[ix->nfree++] = s;
 	}
-	Assert(n + m->nadd == m->nrows);
-	if (m->nrows > *capacity)
+	w->nrows -= m->nremove;
+	/* The rows that come take the slots let go first. */
+	need = w->nslots + Max(0, m->nadd - ix->nfree);
+	if (need > *capacity)
 	{
-		int			cap = Max(m->nrows, *capacity * 2);
+		int			cap = Max(need, *capacity * 2);
 
 		w->keyed = repalloc(w->keyed, sizeof(KyberRowHash) * cap);
 		w->hashes = repalloc(w->hashes, sizeof(uint64) * cap);
@@ -5669,35 +5923,59 @@ kyber_delta_apply(DeltaPlan *p, const DeltaMerge *m, DeltaRows *w, int *capacity
 		w->keyhash = repalloc(w->keyhash, sizeof(uint64) * cap);
 		w->sort = repalloc(w->sort, sizeof(Datum) * (cap * stride + 1));
 		w->sortnull = repalloc(w->sortnull, sizeof(bool) * (cap * stride + 1));
-		if (p->nsec > 0 && w->sec_keys != NULL)
-			w->sec_keys = repalloc(w->sec_keys, sizeof(char *) * (cap * p->nsec + 1));
+		if (nsec > 0)
+			w->sec_keys = repalloc(w->sec_keys, sizeof(char *) * (cap * nsec + 1));
+		ix->free = repalloc(ix->free, sizeof(int) * cap);
+		held_order_slot_room(&ix->order, cap);
+		held_chain_slot_room(&ix->bykey, cap);
+		for (c = 0; c < nsec; c++)
+			held_chain_slot_room(&ix->bysec[c], cap);
 		*capacity = cap;
 	}
-	i = n - 1;
-	to = m->nrows - 1;
-	for (j = m->nadd - 1; j >= 0; j--)
+	held_chain_reserve(&ix->bykey, ix->bykey.n + m->nadd, held_slot_hash, &of);
+	for (c = 0; c < nsec; c++)
+	{
+		HeldOf		sof = {w, c, nsec};
+
+		held_chain_reserve(&ix->bysec[c], ix->bysec[c].n + m->nadd, held_slot_hash, &sof);
+	}
+	sort = palloc(sizeof(Datum) * (stride + 1));
+	for (j = 0; j < m->nadd; j++)
 	{
 		const DeltaAdd *a = &m->add[j];
+		int			s = ix->nfree > 0 ? ix->free[ix->nfree - 1] : w->nslots;
+		char	   *key = pstrdup(a->key);
+		char	   *sec[KYBER_DELTA_MAX_SEC];
 
-		while (to > a->at)
-			move_row(p, w, i--, to--);
-		w->keyed[to] = a->keyed;
-		w->hashes[to] = a->hash;
-		w->keys[to] = pstrdup(a->key);
-		w->keyhash[to] = key_hash64(a->key);
+		for (c = 0; c < stride; c++)
+			sort[c] = a->sortnull[c] ? (Datum) 0 : sort_copy(p, p->sortcol[c], a->sort[c]);
+		for (c = 0; c < nsec; c++)
+			sec[c] = (a->sec_keys && a->sec_keys[c]) ? pstrdup(a->sec_keys[c]) : NULL;
+		/* Its values made, the slot is taken: a slot let go is one whose key is NULL. */
+		w->keyed[s] = a->keyed;
+		w->hashes[s] = a->hash;
+		w->keys[s] = key;
+		w->keyhash[s] = key_hash64(key);
 		for (c = 0; c < stride; c++)
 		{
-			w->sortnull[to * stride + c] = a->sortnull[c];
-			w->sort[to * stride + c] = a->sortnull[c] ? (Datum) 0 : sort_copy(p, p->sortcol[c], a->sort[c]);
+			w->sortnull[s * stride + c] = a->sortnull[c];
+			w->sort[s * stride + c] = sort[c];
 		}
-		if (p->nsec > 0 && w->sec_keys != NULL)
-		{
-			for (c = 0; c < p->nsec; c++)
-				w->sec_keys[to * p->nsec + c] = (a->sec_keys && a->sec_keys[c]) ? pstrdup(a->sec_keys[c]) : NULL;
-		}
-		to--;
+		for (c = 0; c < nsec; c++)
+			w->sec_keys[s * nsec + c] = sec[c];
+		if (ix->nfree > 0)
+			ix->nfree--;
+		else
+			w->nslots++;
+		held_insert(&ix->order, a->at, s);
+		held_chain_add(&ix->bykey, s, held_hash(w->keys[s]));
+		for (c = 0; c < nsec; c++)
+			if (w->sec_keys[s * nsec + c])
+				held_chain_add(&ix->bysec[c], s, held_hash(w->sec_keys[s * nsec + c]));
+		w->nrows++;
 	}
-	w->nrows = m->nrows;
+	pfree(sort);
+	Assert(w->nrows == m->nrows && ix->order.nrows == w->nrows);
 	w->xor = m->xor;
 	w->first = m->first;
 	w->last = m->last;
@@ -6108,16 +6386,153 @@ returned_earlier(KyberProbed *keys, int k, const char *key)
 	return false;
 }
 
-/* Each row held under this key, marked to go. */
-static void
-mark_key(const DeltaRows *h, const char *key, bool *gone)
+/* The slots a merge lets go: a set, and a list in the order they were let go. */
+typedef struct GoneSet
 {
-	uint64		hash = key_hash64(key);
+	int			mask;			/* the table's size, less one */
+	int			n;
+	int32	   *table;			/* slot + 1, 0 for none */
+	int32	   *list;
+} GoneSet;
+
+static void
+gone_init(GoneSet *g)
+{
+	g->mask = 15;
+	g->n = 0;
+	g->table = palloc0(sizeof(int32) * 16);
+	g->list = palloc(sizeof(int32) * 8);
+}
+
+static bool
+gone_has(const GoneSet *g, int32 slot)
+{
+	uint32		i = ((uint32) slot * 2654435761U) & g->mask;
+
+	while (g->table[i] != 0)
+	{
+		if (g->table[i] == slot + 1)
+			return true;
+		i = (i + 1) & g->mask;
+	}
+	return false;
+}
+
+static void
+gone_add(GoneSet *g, int32 slot)
+{
+	uint32		i;
+
+	if (gone_has(g, slot))
+		return;
+	if ((g->n + 1) * 2 > g->mask + 1)
+	{
+		int			size = (g->mask + 1) * 2;
+		int			j;
+
+		pfree(g->table);
+		g->table = palloc0(sizeof(int32) * size);
+		g->list = repalloc(g->list, sizeof(int32) * (size / 2));
+		g->mask = size - 1;
+		for (j = 0; j < g->n; j++)
+		{
+			i = ((uint32) g->list[j] * 2654435761U) & g->mask;
+			while (g->table[i] != 0)
+				i = (i + 1) & g->mask;
+			g->table[i] = g->list[j] + 1;
+		}
+	}
+	i = ((uint32) slot * 2654435761U) & g->mask;
+	while (g->table[i] != 0)
+		i = (i + 1) & g->mask;
+	g->table[i] = slot + 1;
+	g->list[g->n++] = slot;
+}
+
+/* Each row held under this key, set to go. */
+static void
+mark_key(const DeltaRows *h, const char *key, GoneSet *gone)
+{
+	const HeldChain *c = &h->index->bykey;
+	int32		s;
+
+	for (s = held_chain_first(c, held_hash(key)); s >= 0; s = held_chain_next(c, s))
+		if (strcmp(h->keys[s], key) == 0)
+			gone_add(gone, s);
+}
+
+/* A held row by its place and its slot. */
+typedef struct PlacedSlot
+{
+	int32		place;
+	int32		slot;
+} PlacedSlot;
+
+static int
+placed_cmp(const void *a, const void *b)
+{
+	int32		x = ((const PlacedSlot *) a)->place;
+	int32		y = ((const PlacedSlot *) b)->place;
+
+	return (x > y) - (x < y);
+}
+
+/* The rows held under a key, in the result's order: their slots into `*slots` and their places into `*places`, in the current memory; how many. */
+static int
+held_under(const DeltaRows *h, const char *key, int **slots, int **places)
+{
+	const DeltaIndex *ix = h->index;
+	int			room = 4;
+	int			n = 0;
+	PlacedSlot *found = palloc(sizeof(PlacedSlot) * room);
+	int32		s;
 	int			i;
 
-	for (i = 0; i < h->nrows; i++)
-		if (h->keyhash[i] == hash && strcmp(h->keys[i], key) == 0)
-			gone[i] = true;
+	for (s = held_chain_first(&ix->bykey, held_hash(key)); s >= 0; s = held_chain_next(&ix->bykey, s))
+		if (strcmp(h->keys[s], key) == 0)
+		{
+			if (n == room)
+			{
+				room *= 2;
+				found = repalloc(found, sizeof(PlacedSlot) * room);
+			}
+			found[n].slot = s;
+			found[n].place = held_place(&ix->order, s);
+			n++;
+		}
+	if (n > 1)
+		qsort(found, n, sizeof(PlacedSlot), placed_cmp);
+	*slots = palloc(sizeof(int) * Max(n, 1));
+	*places = palloc(sizeof(int) * Max(n, 1));
+	for (i = 0; i < n; i++)
+	{
+		(*slots)[i] = found[i].slot;
+		(*places)[i] = found[i].place;
+	}
+	pfree(found);
+	return n;
+}
+
+/* A row a probe returned, against a held row's slot, by the statement's own comparators. */
+typedef struct PlaceArg
+{
+	DeltaEval  *ev;
+	const DeltaRows *h;
+	Datum	   *sort;
+	bool	   *sortnull;
+} PlaceArg;
+
+static int
+place_cmp(void *arg, int32 slot)
+{
+	PlaceArg   *pa = arg;
+	int			stride = pa->ev->plan->nsort;
+	int			cmp = 0;
+	int			s;
+
+	for (s = 0; s < stride && cmp == 0; s++)
+		cmp = ApplySortComparator(pa->sort[s], pa->sortnull[s], pa->h->sort[slot * stride + s], pa->h->sortnull[slot * stride + s], &pa->ev->ssup[s]);
+	return cmp;
 }
 
 typedef struct AddOrder
@@ -6288,12 +6703,13 @@ fill_add(DeltaPlan *p, DeltaAdd *a, const KyberProbed *pk, int r)
 }
 
 /*
- * Where a probe's rows go under one key of a statement with no ORDER BY, once those that stay are known (keep_identical). Postgres promises such a statement no order, so its result is the multiset of its rows, and a place is what a row had: a row that came back otherwise takes the place of a held row of its key that did not, first one of the same joined rows, which is the row it was, then in the order both came; a held row left over goes; and a row left over goes last. A row that takes a place is set to go before the row it replaces, in `add`, and one that goes last after every row held, in `last`, as kyber_probe_merge's placing does.
+ * Where a probe's rows go under one key of a statement with no ORDER BY, once those that stay are known (keep_identical). Postgres promises such a statement no order, so its result is the multiset of its rows, and a place is what a row had: a row that came back otherwise takes the place of a held row of its key that did not, first one of the same joined rows, which is the row it was, then in the order both came; a held row left over goes; and a row left over goes last. A row that takes a place is set to go before the row it replaces, in `add`, and one that goes last after every row held, in `last`, as kyber_probe_merge's placing does. `held` are the rows' slots, -1 for one that stays, and `places` their places, in order.
  */
 static void
-bag_replace(DeltaPlan *p, const DeltaRows *h, const KyberProbed *pk, int *held, int nheld, const bool *back, bool *gone, DeltaAdd *add, int *nadd, DeltaAdd *last, int *nlast)
+bag_replace(DeltaPlan *p, const DeltaRows *h, const KyberProbed *pk, const int *held, const int *places, int nheld, const bool *back, GoneSet *gone, DeltaAdd *add, int *nadd, DeltaAdd *last, int *nlast)
 {
-	int		   *with = palloc(sizeof(int) * Max(pk->nrows, 1));
+	int		   *with = palloc(sizeof(int) * Max(pk->nrows, 1));	/* which of `held` each takes the place of */
+	bool	   *taken = palloc0(sizeof(bool) * Max(nheld, 1));
 	int			i,
 				r;
 
@@ -6302,10 +6718,10 @@ bag_replace(DeltaPlan *p, const DeltaRows *h, const KyberProbed *pk, int *held, 
 	if (p->nsec > 0)
 		for (r = 0; r < pk->nrows; r++)
 			for (i = 0; !back[r] && i < nheld; i++)
-				if (held[i] >= 0 && same_sec(p, h, held[i], pk, r))
+				if (held[i] >= 0 && !taken[i] && same_sec(p, h, held[i], pk, r))
 				{
-					with[r] = held[i];
-					held[i] = -1;
+					with[r] = i;
+					taken[i] = true;
 					break;
 				}
 	i = 0;
@@ -6313,12 +6729,12 @@ bag_replace(DeltaPlan *p, const DeltaRows *h, const KyberProbed *pk, int *held, 
 	{
 		if (back[r] || with[r] >= 0)
 			continue;
-		while (i < nheld && held[i] < 0)
+		while (i < nheld && (held[i] < 0 || taken[i]))
 			i++;
 		if (i < nheld)
 		{
-			with[r] = held[i];
-			held[i++] = -1;
+			with[r] = i;
+			taken[i++] = true;
 		}
 	}
 	for (r = 0; r < pk->nrows; r++)
@@ -6330,8 +6746,8 @@ bag_replace(DeltaPlan *p, const DeltaRows *h, const KyberProbed *pk, int *held, 
 		if (with[r] >= 0)
 		{
 			a = &add[(*nadd)++];
-			a->at = with[r];
-			gone[with[r]] = true;
+			a->at = places[with[r]];
+			gone_add(gone, held[with[r]]);
 		}
 		else
 		{
@@ -6341,9 +6757,10 @@ bag_replace(DeltaPlan *p, const DeltaRows *h, const KyberProbed *pk, int *held, 
 		fill_add(p, a, pk, r);
 	}
 	for (i = 0; i < nheld; i++)
-		if (held[i] >= 0)
-			gone[held[i]] = true;
+		if (held[i] >= 0 && !taken[i])
+			gone_add(gone, held[i]);
 	pfree(with);
+	pfree(taken);
 }
 
 static int
@@ -6362,11 +6779,12 @@ bool
 kyber_probe_merge(DeltaEval *ev, int nparams, char **params, int nkeys, KyberProbed *keys, const DeltaRows *h, DeltaMerge *out, StringInfo edits, List **touched)
 {
 	DeltaPlan  *p = ev->plan;
+	const HeldOrder *order = &h->index->order;
 	int			stride = p->nsort;
-	bool	   *gone = palloc0(sizeof(bool) * Max(h->nrows, 1));
-	int		   *stays;
+	GoneSet		gone;
+	PlacedSlot *went;
 	DeltaAdd   *add;
-	AddOrder	order = {ev, false};
+	AddOrder	addorder = {ev, false};
 	bool	  **back = NULL;
 	int			nadd = 0;
 	int			room = 0;
@@ -6375,19 +6793,20 @@ kyber_probe_merge(DeltaEval *ev, int nparams, char **params, int nkeys, KyberPro
 	bool		own = true;
 	bool		first = true;
 	int			total;
-	int			lo_kept = -1;
-	int			hi_kept = -1;
+	int			ngone;
 	int			i,
 				k,
 				r,
-				s;
+				g;
 
+	Assert(h->index != NULL && order->nrows == h->nrows);
 	memset(out, 0, sizeof(*out));
 	set_params(ev, nparams, params);
 	window = window_size(ev);
 	if (window == -2)
 		return false;
 	full = window >= 0 && h->nrows >= window;
+	gone_init(&gone);
 	/* A row comes back under the bytes of its own key, which can differ from those probed for only where the index's collation calls them equal: then every row is placed anew. */
 	for (k = 0; k < nkeys; k++)
 		for (r = 0; r < keys[k].nrows; r++)
@@ -6404,58 +6823,30 @@ kyber_probe_merge(DeltaEval *ev, int nparams, char **params, int nkeys, KyberPro
 		return false;
 	if (own)
 	{
-		int		   *held = palloc(sizeof(int) * Max(h->nrows, 1));
 		DeltaAdd   *last = stride == 0 ? palloc(sizeof(DeltaAdd) * Max(room, 1)) : NULL;
 		int			nlast = 0;
-		int		   *head = NULL;
-		int		   *next = NULL;
-		uint64		mask = 0;
 
-		/* Many keys find their rows through a chain of the held rows by their keys' hashes, in order, rather than each through every row. */
-		if (nkeys > 8 && h->nrows > 0)
-		{
-			int			size = 16;
-
-			while (size < h->nrows * 2)
-				size <<= 1;
-			mask = size - 1;
-			head = palloc(sizeof(int) * size);
-			memset(head, -1, sizeof(int) * size);
-			next = palloc(sizeof(int) * h->nrows);
-			for (i = h->nrows - 1; i >= 0; i--)
-			{
-				next[i] = head[h->keyhash[i] & mask];
-				head[h->keyhash[i] & mask] = i;
-			}
-		}
+		/* Each key finds its rows through its chain of the index, whatever the rows held. */
 		back = palloc(sizeof(bool *) * Max(nkeys, 1));
 		for (k = 0; k < nkeys; k++)
 		{
 			KyberProbed *pk = &keys[k];
-			uint64		hash = key_hash64(pk->key);
-			int			nheld = 0;
+			int		   *held;
+			int		   *places;
+			int			nheld = held_under(h, pk->key, &held, &places);
 
-			if (head)
-			{
-				for (i = head[hash & mask]; i >= 0; i = next[i])
-					if (h->keyhash[i] == hash && strcmp(h->keys[i], pk->key) == 0)
-						held[nheld++] = i;
-			}
-			else
-				for (i = 0; i < h->nrows; i++)
-					if (h->keyhash[i] == hash && strcmp(h->keys[i], pk->key) == 0)
-						held[nheld++] = i;
 			/* The rows that came back as they were stay where they are, and no edit says so. */
 			back[k] = palloc0(sizeof(bool) * Max(pk->nrows, 1));
 			keep_identical(ev, h, pk, held, nheld, back[k]);
 			if (stride == 0)
-				bag_replace(p, h, pk, held, nheld, back[k], gone, add, &nadd, last, &nlast);
+				bag_replace(p, h, pk, held, places, nheld, back[k], &gone, add, &nadd, last, &nlast);
 			else
 				for (i = 0; i < nheld; i++)
 					if (held[i] >= 0)
-						gone[held[i]] = true;
+						gone_add(&gone, held[i]);
+			pfree(held);
+			pfree(places);
 		}
-		pfree(held);
 		if (stride == 0)
 		{
 			/* Each held row is replaced once at most, so no two rows that come take one place. */
@@ -6469,10 +6860,10 @@ kyber_probe_merge(DeltaEval *ev, int nparams, char **params, int nkeys, KyberPro
 	else
 		for (k = 0; k < nkeys; k++)
 		{
-			mark_key(h, keys[k].key, gone);
+			mark_key(h, keys[k].key, &gone);
 			for (r = 0; r < keys[k].nrows; r++)
 				if (strcmp(keys[k].keys[r], keys[k].key) != 0)
-					mark_key(h, keys[k].keys[r], gone);
+					mark_key(h, keys[k].keys[r], &gone);
 		}
 	for (k = 0; k < nkeys; k++)
 	{
@@ -6482,63 +6873,51 @@ kyber_probe_merge(DeltaEval *ev, int nparams, char **params, int nkeys, KyberPro
 			continue;
 		for (r = 0; r < pk->nrows; r++)
 		{
-			Datum	   *sort = &pk->sort[r * stride];
-			bool	   *sortnull = &pk->sortnull[r * stride];
-			int			lo = 0;
-			int			hi = h->nrows;
-			int			cmp = 0;
+			PlaceArg	pa = {ev, h, &pk->sort[r * stride], &pk->sortnull[r * stride]};
+			int32		with;
+			int32		at;
 
 			if (own && back[k][r])
 				continue;
 			/* The same row, come back for an earlier key: it is in once. */
 			if (!own && returned_earlier(keys, k, pk->keys[r]))
 				continue;
-			if (full)
-			{
-				for (s = 0; s < stride && cmp == 0; s++)
-					cmp = ApplySortComparator(sort[s], sortnull[s], h->sort[(h->nrows - 1) * stride + s], h->sortnull[(h->nrows - 1) * stride + s], &ev->ssup[s]);
-				if (cmp > 0)
-					continue;
-			}
+			if (full && place_cmp(&pa, held_at(order, h->nrows - 1)) > 0)
+				continue;
 			/* Where it goes among the rows held, which are in strictly increasing order: equal to one, it takes that row's place if the row goes, and is a tie if it stays. */
-			while (lo < hi)
-			{
-				int			mid = (lo + hi) / 2;
-
-				cmp = 0;
-				for (s = 0; s < stride && cmp == 0; s++)
-					cmp = ApplySortComparator(sort[s], sortnull[s], h->sort[mid * stride + s], h->sortnull[mid * stride + s], &ev->ssup[s]);
-				if (cmp == 0)
-				{
-					if (!gone[mid])
-						return false;
-					lo = mid;
-					break;
-				}
-				if (cmp < 0)
-					hi = mid;
-				else
-					lo = mid + 1;
-			}
-			add[nadd].at = lo;
+			at = held_lower(order, place_cmp, &pa, &with);
+			if (with >= 0 && !gone_has(&gone, with))
+				return false;
+			add[nadd].at = at;
 			fill_add(p, &add[nadd], pk, r);
 			nadd++;
 		}
 	}
 	/* Two rows that came back and no comparator tells apart: which comes first is the plan's. */
 	if (nadd > 1)
-		qsort_arg(add, nadd, sizeof(DeltaAdd), add_cmp, &order);
-	if (order.tie)
+		qsort_arg(add, nadd, sizeof(DeltaAdd), add_cmp, &addorder);
+	if (addorder.tie)
 		return false;
 placed:
+	/* The rows that go by their places, in order. */
+	ngone = gone.n;
+	went = palloc(sizeof(PlacedSlot) * Max(ngone, 1));
+	for (g = 0; g < ngone; g++)
+	{
+		went[g].slot = gone.list[g];
+		went[g].place = held_place(order, gone.list[g]);
+	}
+	if (ngone > 1)
+		qsort(went, ngone, sizeof(PlacedSlot), placed_cmp);
 	/* Each row that comes, at its place in the result as merged: the rows held before it that stay, and the rows that come before it. */
-	stays = palloc(sizeof(int) * (h->nrows + 1));
-	stays[0] = 0;
-	for (i = 0; i < h->nrows; i++)
-		stays[i + 1] = stays[i] + (gone[i] ? 0 : 1);
+	g = 0;
 	for (i = 0; i < nadd; i++)
-		add[i].at = stays[add[i].at] + i;
-	total = stays[h->nrows] + nadd;
+	{
+		while (g < ngone && went[g].place < add[i].at)
+			g++;
+		add[i].at = add[i].at - g + i;
+	}
+	total = h->nrows - ngone + nadd;
 	/* Fewer rows than the window at or before where its last stood: what comes next is beyond what is held. */
 	if (full && total < window)
 		return false;
@@ -6548,42 +6927,69 @@ placed:
 		int			at = h->nrows - 1;
 		int			f;
 
+		went = repalloc(went, sizeof(PlacedSlot) * (ngone + (total - window)));
+
 		for (f = total - 1; f >= window; f--)
 		{
+			int32		slot;
+
 			if (nadd > 0 && add[nadd - 1].at == f)
 			{
 				*touched = lappend(*touched, add[nadd - 1].key);
 				nadd--;
 				continue;
 			}
-			while (gone[at])
+			while (gone_has(&gone, held_at(order, at)))
 				at--;
-			gone[at] = true;
-			*touched = lappend(*touched, pstrdup(h->keys[at]));
+			slot = held_at(order, at);
+			gone_add(&gone, slot);
+			went[ngone].slot = slot;
+			went[ngone].place = at;
+			ngone++;
+			*touched = lappend(*touched, pstrdup(h->keys[slot]));
 		}
 		total = window;
+		qsort(went, ngone, sizeof(PlacedSlot), placed_cmp);
 	}
-	out->remove = palloc(sizeof(int) * Max(h->nrows, 1));
+	out->remove = palloc(sizeof(int) * Max(ngone, 1));
+	out->remove_slot = palloc(sizeof(int) * Max(ngone, 1));
 	out->xor = h->xor;
-	for (i = 0; i < h->nrows; i++)
+	for (g = 0; g < ngone; g++)
 	{
-		if (gone[i])
-		{
-			out->remove[out->nremove++] = i;
-			out->xor ^= h->hashes[i];
-			continue;
-		}
-		if (lo_kept < 0)
-			lo_kept = i;
-		hi_kept = i;
+		out->remove[g] = went[g].place;
+		out->remove_slot[g] = went[g].slot;
+		out->xor ^= h->hashes[went[g].slot];
 	}
+	out->nremove = ngone;
 	out->add = add;
 	out->nadd = nadd;
 	out->nrows = total;
 	for (i = 0; i < nadd; i++)
 		out->xor ^= add[i].hash;
-	out->first = total == 0 ? 0 : nadd > 0 && add[0].at == 0 ? add[0].hash : h->hashes[lo_kept];
-	out->last = total == 0 ? 0 : nadd > 0 && add[nadd - 1].at == total - 1 ? add[nadd - 1].hash : h->hashes[hi_kept];
+	/* The first and last rows as merged: one that comes there, else the first and last held rows that stay. */
+	if (total == 0)
+		out->first = out->last = 0;
+	else
+	{
+		int			at;
+
+		if (nadd > 0 && add[0].at == 0)
+			out->first = add[0].hash;
+		else
+		{
+			for (at = 0, g = 0; g < ngone && went[g].place == at; g++)
+				at++;
+			out->first = h->hashes[held_at(order, at)];
+		}
+		if (nadd > 0 && add[nadd - 1].at == total - 1)
+			out->last = add[nadd - 1].hash;
+		else
+		{
+			for (at = h->nrows - 1, g = ngone - 1; g >= 0 && went[g].place == at; g--)
+				at--;
+			out->last = h->hashes[held_at(order, at)];
+		}
+	}
 	/* The edits, applied in order: the rows that go from the last, each place then still its own, and the rows that come from the first, each at its place as merged. */
 	appendStringInfoChar(edits, '[');
 	for (i = out->nremove - 1; i >= 0; i--)
@@ -6603,8 +7009,7 @@ placed:
 		first = false;
 	}
 	appendStringInfoChar(edits, ']');
-	pfree(gone);
-	pfree(stays);
+	pfree(went);
 	return true;
 }
 

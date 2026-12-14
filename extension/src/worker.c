@@ -2182,6 +2182,8 @@ typedef struct KeptResult
 	Datum	   *sort;
 	bool	   *sortnull;
 	char	  **sec_keys;
+	int			nslots;			/* the slots of the arrays above in use, and of hashes: nrows until a change is merged (DeltaRows) */
+	struct DeltaIndex *index;	/* what finds a row by key and by place once one is: in seed_cxt */
 	uint64		xor;
 	uint64		first;
 	uint64		last;
@@ -2855,8 +2857,10 @@ ring_delta_reindex(LiveQuery *q)
 	for (j = 0; j < nrels; j++)
 	{
 		ring_delta_add_rel(q, rels[j], -1);
-		for (i = 0; i < r->nrows; i++)
-			ring_delta_add_key(q, rels[j], r->keyhash[i]);
+		/* Every slot a row is in: changes leave let-go slots among them, their keys NULL. */
+		for (i = 0; i < r->nslots; i++)
+			if (r->keys[i] != NULL)
+				ring_delta_add_key(q, rels[j], r->keyhash[i]);
 	}
 	nsec = kyber_delta_nsec(p);
 	for (s = 0; s < nsec; s++)
@@ -2872,7 +2876,7 @@ ring_delta_reindex(LiveQuery *q)
 			ring_delta_add_rel(q, srels[j], s);
 			if (r->sec_keys != NULL)
 			{
-				for (i = 0; i < r->nrows; i++)
+				for (i = 0; i < r->nslots; i++)
 				{
 					const char *sk = r->sec_keys[i * nsec + s];
 
@@ -8082,12 +8086,27 @@ refuse_too_big(Sub *s, Size len)
 	kyber_worker_wake(MyDatabaseId, true);
 }
 
-/* Lets go of the delta path's seeds a result holds. */
+static DeltaRows rows_of(KeptResult *r);
+
+/*
+ * Lets go of the delta path's seeds a result holds. Its keyed hashes stay, which a run's diff reads by
+ * place: put back in the result's order where changes left the rows in other slots, unless the caller
+ * is about to write them over (`reorder` false).
+ */
 static void
-drop_seeds(KeptResult *kept)
+drop_seeds(KeptResult *kept, bool reorder)
 {
 	if (kept->seed_cxt == NULL)
 		return;
+	if (kept->index != NULL && reorder)
+	{
+		DeltaRows	v = rows_of(kept);
+		RowHash    *hashes = MemoryContextAlloc(GetMemoryChunkContext(kept->hashes), sizeof(RowHash) * Max(kept->capacity, 1));
+
+		kyber_delta_keyed_in_order(&v, hashes);
+		pfree(kept->hashes);
+		kept->hashes = hashes;
+	}
 	MemoryContextDelete(kept->seed_cxt);
 	kept->seed_cxt = NULL;
 	kept->digests = NULL;
@@ -8096,6 +8115,8 @@ drop_seeds(KeptResult *kept)
 	kept->sort = NULL;
 	kept->sortnull = NULL;
 	kept->sec_keys = NULL;
+	kept->index = NULL;
+	kept->nslots = kept->nrows;
 }
 
 /* Keeps what the next diff needs of a result, in the query's own memory, in place of the last. */
@@ -8137,8 +8158,9 @@ keep_result(LiveQuery *q, LiveResult *result)
 			kept->coltypes[i] = result->coltypes[i];
 		}
 	}
-	/* The delta path's seeds come out of the run's memory, which the next run resets, into the query's own. */
-	drop_seeds(kept);
+	/* The delta path's seeds come out of the run's memory, which the next run resets, into the query's own, each row in the slot of its place. */
+	drop_seeds(kept, false);
+	kept->nslots = kept->nrows;
 	if (result->keys)
 	{
 		kept->seed_cxt = AllocSetContextCreate(q->cxt, "kyber delta rows", ALLOCSET_SMALL_SIZES);
@@ -9001,6 +9023,7 @@ rows_of(KeptResult *r)
 	DeltaRows	v;
 
 	v.nrows = r->nrows;
+	v.nslots = r->nslots;
 	v.keyed = r->hashes;
 	v.hashes = r->digests;
 	v.keys = r->keys;
@@ -9008,10 +9031,56 @@ rows_of(KeptResult *r)
 	v.sort = r->sort;
 	v.sortnull = r->sortnull;
 	v.sec_keys = r->sec_keys;
+	v.index = r->index;
 	v.xor = r->xor;
 	v.first = r->first;
 	v.last = r->last;
 	return v;
+}
+
+/* The rows held as a change, an index or putting them back in order left them. */
+static void
+rows_put(KeptResult *r, const DeltaRows *v)
+{
+	r->nrows = v->nrows;
+	r->nslots = v->nslots;
+	r->hashes = v->keyed;
+	r->digests = v->hashes;
+	r->keys = v->keys;
+	r->keyhash = v->keyhash;
+	r->sort = v->sort;
+	r->sortnull = v->sortnull;
+	r->sec_keys = v->sec_keys;
+	r->index = v->index;
+	r->xor = v->xor;
+	r->first = v->first;
+	r->last = v->last;
+}
+
+/* A query's rows found by key and by place, for a change to be merged: made from them once after a run, then kept by every change applied. */
+static void
+kept_index(LiveQuery *q)
+{
+	DeltaRows	v;
+
+	if (q->result == NULL || q->result->keys == NULL || q->result->index != NULL || q->kept == NULL || q->kept->delta == NULL)
+		return;
+	v = rows_of(q->result);
+	kyber_delta_index(q->kept->delta, &v, q->result->seed_cxt, q->result->capacity);
+	q->result->index = v.index;
+}
+
+/* A query's rows back in the result's order, slot i its row i, for what reads them by place: a run's diff, a check. */
+static void
+kept_in_order(KeptResult *r)
+{
+	DeltaRows	v;
+
+	if (r == NULL || r->index == NULL)
+		return;
+	v = rows_of(r);
+	kyber_delta_flatten(&v, r->capacity);
+	rows_put(r, &v);
 }
 
 /*
@@ -9045,17 +9114,7 @@ delta_finish(LiveQuery *q, Snapshot snap)
 	kyber_delta_apply(q->kept->delta, &o->merge, &held, &r->capacity);
 	MemoryContextSwitchTo(old);
 	r->bytes += o->edits.len;
-	r->nrows = held.nrows;
-	r->hashes = held.keyed;
-	r->digests = held.hashes;
-	r->keys = held.keys;
-	r->keyhash = held.keyhash;
-	r->sort = held.sort;
-	r->sortnull = held.sortnull;
-	r->sec_keys = held.sec_keys;
-	r->xor = held.xor;
-	r->first = held.first;
-	r->last = held.last;
+	rows_put(r, &held);
 	weigh_whole_turn(q, had, o->merge.nremove);
 
 	/* What the changes added is counted as a run's rows are: a query that grows past the budget ends, here as at a run, unless letting go of its seeds would keep it under, which it does once this state is out. */
@@ -9164,32 +9223,12 @@ delta_finish(LiveQuery *q, Snapshot snap)
 	 */
 	if (!using_core_ring && dctx != NULL && !delta_has_changes(d) && !kyber_delta_grouped(q->kept->delta) && o->touched != NIL)
 	{
-		/* Many keys are looked up in a set of the rows' keys, a few by the rows' hashes. */
-		bool		many = list_length(o->touched) > 8;
-		KyberKeySet rowkeys = {0};
-		int			i;
-
-		if (many)
-		{
-			kyber_keyset_init(&rowkeys);
-			for (i = 0; i < r->nrows; i++)
-				(void) kyber_keyset_add(&rowkeys, r->keys[i]);
-		}
+		/* Each key is looked up in the rows' index by key. */
 		foreach(lc, o->touched)
 		{
 			const char *key = lfirst(lc);
-			bool		kept = false;
 
-			if (many)
-				kept = kyber_keyset_has(&rowkeys, key);
-			else
-			{
-				uint64		h = hash_bytes_extended((const unsigned char *) key, strlen(key), 0);
-
-				for (i = 0; i < r->nrows && !kept; i++)
-					kept = r->keyhash[i] == h && strcmp(r->keys[i], key) == 0;
-			}
-			if (!kept && kyber_decoder_drop_key(dctx, q->id, key))
+			if (!kyber_delta_holds(&held, key) && kyber_decoder_drop_key(dctx, q->id, key))
 				d->drop_gen++;
 		}
 	}
@@ -9237,7 +9276,7 @@ delta_finish(LiveQuery *q, Snapshot snap)
 	/* Changes still waiting are a run's to answer once it leaves, the query still dirty for them. */
 	if (shed)
 	{
-		drop_seeds(r);
+		drop_seeds(r, true);
 		q->seeds_over = true;
 		delta_leave(q);
 		budget_charge(q);
@@ -9358,12 +9397,28 @@ delta_check_judge(LiveQuery *q, LiveResult *result, uint64 before)
 			q->pending = decoded_lsn();
 		return;
 	}
-	/* Rows are their keyed hashes here as in a run's diff: the result held has no text to compare. */
-	if (held != NULL && same_columns(held, result) && held->nrows == result->nrows && same_rows(held->keys != NULL && held->bag, held->nrows, held->hashes, result->hashes, NULL, NULL))
+	/* Rows are their keyed hashes here as in a run's diff, in the result's order: the result held has no text to compare. */
+	if (held != NULL && same_columns(held, result) && held->nrows == result->nrows)
 	{
-		d->check_retries = 0;
-		d->scrub_found = false;
-		return;
+		RowHash    *keyed = held->hashes;
+		bool		same;
+
+		if (held->index != NULL)
+		{
+			DeltaRows	v = rows_of(held);
+
+			keyed = palloc(sizeof(RowHash) * Max(held->nrows, 1));
+			kyber_delta_keyed_in_order(&v, keyed);
+		}
+		same = same_rows(held->keys != NULL && held->bag, held->nrows, keyed, result->hashes, NULL, NULL);
+		if (keyed != held->hashes)
+			pfree(keyed);
+		if (same)
+		{
+			d->check_retries = 0;
+			d->scrub_found = false;
+			return;
+		}
 	}
 	/* What found it is the check that began these differences, not one that came again to see whether a commit explains them. */
 	if (d->check_retries == 0)
@@ -10029,6 +10084,8 @@ finish_run(LiveQuery *q, RunTurn turn, LiveResult *result, ErrorData *error, Str
 	take_cost = q->delta && (!result->cold || q->delta->run_cost == 0);
 
 	columns = q->result == NULL || !same_columns(q->result, result);
+	/* The diff and the order a multiset keeps read the last state's rows by place. */
+	kept_in_order(q->result);
 	/* A multiset's run takes the order of the state before it. */
 	if (!columns && q->kept && q->kept->delta && kyber_delta_nsort(q->kept->delta) == 0)
 		keep_order(q->result, result, kyber_delta_nsec(q->kept->delta));
@@ -10055,7 +10112,7 @@ finish_run(LiveQuery *q, RunTurn turn, LiveResult *result, ErrorData *error, Str
 		budget_charge(q);
 		if (grew && result->keys && budget_limit() > 0 && budget_used() > budget_limit())
 		{
-			drop_seeds(q->result);
+			drop_seeds(q->result, true);
 			result->keys = NULL;
 			q->seeds_over = true;
 			delta_leave(q);
@@ -10253,13 +10310,29 @@ probation_report(LiveResult *run, int nrows, const KyberRowHash *keyed, const ui
 	initStringInfo(&named);
 	if (run != NULL && run->keys != NULL)
 	{
+		/* What the path built, chained by its keys' hashes in order, so that each of the run's rows finds the first of its key not matched yet without reading every row. */
+		int			size = 16;
+		int		   *head;
+		int		   *next = palloc(sizeof(int) * Max(nrows, 1));
+
+		while (size < nrows)
+			size <<= 1;
+		head = palloc(sizeof(int) * size);
+		memset(head, -1, sizeof(int) * size);
+		for (j = nrows - 1; j >= 0; j--)
+		{
+			next[j] = head[mkeys[j] & (size - 1)];
+			head[mkeys[j] & (size - 1)] = j;
+		}
 		for (i = 0; i < run->nrows; i++)
 		{
 			uint64		h = hash_bytes_extended((const unsigned char *) run->keys[i], strlen(run->keys[i]), 0);
 
-			for (j = 0; j < nrows; j++)
+			for (j = head[h & (size - 1)]; j >= 0; j = next[j])
 				if (!matched[j] && mkeys[j] == h && (mtext == NULL || mtext[j] == NULL || strcmp(mtext[j], run->keys[i]) == 0))
 					break;
+			if (j < 0)
+				j = nrows;
 			if (j == nrows)
 				only_run++;
 			else
@@ -10276,6 +10349,8 @@ probation_report(LiveResult *run, int nrows, const KyberRowHash *keyed, const ui
 					probation_key(run, j == nrows ? '+' : '~', h, run->keys[i], j == nrows ? NULL : mrow[j], run->rows[i]);
 			}
 		}
+		pfree(head);
+		pfree(next);
 		for (j = 0; j < nrows; j++)
 			if (!matched[j])
 			{
@@ -11705,6 +11780,8 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 			}
 			if (visible == NIL && !any_sec_visible)
 				continue;
+			/* Its rows by key and by place, which what follows finds the rows a change names through. */
+			kept_index(m);
 			if (m != q)
 			{
 				arm_rerun_limits(m);
@@ -11796,17 +11873,17 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 					/* 1. Held rows whose secondary key matched any changed key (covers DELETE / unmatched UPDATE / LEFT JOIN NULLing). */
 					if (m->result->sec_keys != NULL && nskeys > 0)
 					{
-						KyberKeySet changed;
+						DeltaRows	held = rows_of(m->result);
 
-						kyber_keyset_init(&changed);
-						for (i = 0; i < nskeys; i++)
-							(void) kyber_keyset_add(&changed, skeys[i].key);
-						for (r = 0; r < m->result->nrows && !sdest.overflow; r++)
+						/* Each changed key finds its rows through the index's chain of that secondary's keys. */
+						for (i = 0; i < nskeys && !sdest.overflow; i++)
 						{
-							const char *hsk = m->result->sec_keys[r * nsec + s];
+							int		   *slots;
+							int			n = kyber_delta_sec_held(&held, s, skeys[i].key, &slots);
 
-							if (hsk != NULL && kyber_keyset_has(&changed, hsk))
-								(void) seckey_add_held(&sdest, m->result->keys[r]);
+							for (r = 0; r < n && !sdest.overflow; r++)
+								(void) seckey_add_held(&sdest, held.keys[slots[r]]);
+							pfree(slots);
 						}
 					}
 					if (sdest.overflow)
