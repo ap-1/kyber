@@ -274,8 +274,44 @@ describe("the delta path's hazards", { skip }, () => {
     await live.close();
   });
 
-  test("a window partitioned by text under a collation that is not deterministic stays on runs", async () => {
-    await sql.query("create collation if not exists wci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)");
+  test("a window whose peers a unique column tells apart, NOT NULL but NOT VALID: it runs until the constraint is validated", async (t) => {
+    const [{ version }] = (await sql.query<{ version: number }>("select current_setting('server_version_num')::int as version")) as [{ version: number }];
+    if (version < 180000) return t.skip("needs server_version_num 180000");
+    // From Postgres 18 a NOT NULL added NOT VALID marks the column as holding no NULL over rows nobody checked, and a unique index holds any number of NULLs, each a peer of the others.
+    for (const s of ["create table wnv(id int primary key, p int not null, o int, v int)", "create unique index wnv_o on wnv(o)", "alter table wnv replica identity full",
+      "insert into wnv select g, g % 3, g, g % 4 from generate_series(1, 30) g", "create index on wnv(p)", "alter table wnv add constraint wnv_o_set not null o not valid"]) await sql.query(s);
+    const text = "select id, p, row_number() over (partition by p order by o) as rn from wnv order by p, rn, id";
+    const live = await sql.watch(text, []);
+    let v = 10;
+    const write = async () => {
+      await sql.query(`update wnv set v = ${v++} where id = 1`);
+      await live.sync();
+      assert.deepEqual(live.data, await sql.query(text));
+    };
+    await live.sync();
+    let a = await server();
+    for (let i = 0; i < 3; i++) await write();
+    let b = await server();
+    assert.equal(b.probes, a.probes, "the statement stays on runs while the NOT NULL is not valid");
+    await sql.query("alter table wnv validate constraint wnv_o_set");
+    // The plan cache analyzes the statement anew once the catalog changes, and classifies it by the catalog as it is then.
+    a = await server();
+    for (let i = 0; i < 5 && b.deltas <= a.deltas; i++) {
+      await write();
+      b = await server();
+    }
+    assert.ok(b.deltas > a.deltas, "the path takes it once the constraint is validated");
+    assert.equal(live.repairCount, 0);
+    await live.close();
+  });
+
+  test("a window partitioned by text under a collation that is not deterministic stays on runs", async (t) => {
+    // Only ICU makes a collation that is not deterministic, and a Postgres built without it refuses one (0A000).
+    const made = await sql.query("create collation if not exists wci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)").then(() => true, (e: { code?: string }) => {
+      if (e.code === "0A000") return false;
+      throw e;
+    });
+    if (!made) return t.skip("this Postgres was built without ICU");
     await scenario(["create table wcoll(id int primary key, p text collate wci not null, v int)", "insert into wcoll values (1, 'a', 1), (2, 'A', 2), (3, 'b', 3)"],
       "select id, p, count(*) over (partition by p) as n from wcoll order by id", ["update wcoll set p = 'B' where id = 1", "insert into wcoll values (4, 'b', 4)"], false);
   });
