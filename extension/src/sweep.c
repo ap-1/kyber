@@ -73,7 +73,10 @@
 /* How long a statement that needs its database empty holds sweepers off, at most, and waits for one to end. */
 #define HOLD_MARK_MS 60000
 #define HOLD_WAIT_MS 10000
-/* How many expired rows of a table a sweep deletes one at a time, the newest first, once a row has held the whole delete back. */
+/*
+ * How many expired rows of a table a sweep deletes one at a time, the newest first, once a row has
+ * held the whole delete back. The next sweep goes on from where it stopped.
+ */
 #define SWEEP_ROWS 1000
 
 typedef struct SweepSlot
@@ -777,6 +780,24 @@ typedef struct Expiring
 	NameData	attname;
 } Expiring;
 
+/*
+ * Where a table's one-at-a-time deletes go on from at its next sweep: the last row a sweep tried, by
+ * its time, its partition and its place, the order the rows are tried in. A sweep that tries fewer
+ * rows than it may has reached the oldest, and the next starts again from the newest. Kept for the
+ * tables part way through, and only while they expire.
+ */
+typedef struct SweepCursor
+{
+	Oid			relid;
+	TimestampTz at;
+	Oid			tableoid;
+	ItemPointerData tid;
+} SweepCursor;
+
+static SweepCursor *cursors = NULL;
+static int	ncursors = 0;
+static int	cursors_cap = 0;
+
 static SweepSlot *my_slot = NULL;
 static MemoryContext sweep_cxt = NULL;
 
@@ -1028,24 +1049,41 @@ delete_in_subtransaction(const char *sql, int nargs, Oid *types, Datum *values, 
 /*
  * Deletes a table's expired rows: all at once, or, where a row refuses and holds the whole delete
  * back, one at a time, each in a subtransaction of its own, up to SWEEP_ROWS of them, the newest
- * first, so that the rows that can go do. The first refusal is kept in *failure for the log.
+ * first, so that the rows that can go do. Those tried go on from *from where it is set, past the
+ * rows the sweeps before tried; where SWEEP_ROWS were tried, *next is where the next sweep goes on
+ * from, so that rows past the first SWEEP_ROWS that refuse are tried too. The first refusal is kept
+ * in *failure for the log.
  */
 static uint64
-delete_expired(const char *name, const char *column, char *volatile *failure)
+delete_expired(const char *name, const char *column, const SweepCursor *from, SweepCursor *next, bool *more, char *volatile *failure)
 {
 	ErrorData  *refusal;
 	uint64		deleted;
 	Oid		   *relids;
 	ItemPointerData *tids;
+	Oid			types[] = {TIMESTAMPTZOID, OIDOID, TIDOID};
+	Datum		values[3] = {0};
 	uint64		n;
 	uint64		i;
 
+	*more = false;
 	deleted = delete_in_subtransaction(psprintf("DELETE FROM %s WHERE %s <= pg_catalog.now()", name, column), 0, NULL, NULL, &refusal);
 	if (refusal == NULL)
 		return deleted;
 	*failure = MemoryContextStrdup(sweep_cxt, refusal->message);
 	FreeErrorData(refusal);
-	if (SPI_execute(psprintf("SELECT tableoid, ctid FROM %s WHERE %s <= pg_catalog.now() ORDER BY %s DESC LIMIT %d", name, column, column, SWEEP_ROWS), true, 0) != SPI_OK_SELECT)
+	if (from != NULL)
+	{
+		values[0] = TimestampTzGetDatum(from->at);
+		values[1] = ObjectIdGetDatum(from->tableoid);
+		values[2] = PointerGetDatum(&from->tid);
+	}
+	/* A table's rows are told apart by their partition and their place, which partitions number alike. */
+	if (SPI_execute_with_args(psprintf("SELECT tableoid, ctid, %s FROM %s WHERE %s <= pg_catalog.now()%s ORDER BY %s DESC, tableoid DESC, ctid DESC LIMIT %d",
+									   column, name, column,
+									   from != NULL ? psprintf(" AND (%s, tableoid, ctid) < ($1, $2, $3)", column) : "",
+									   column, SWEEP_ROWS),
+							  from != NULL ? 3 : 0, types, values, NULL, true, 0) != SPI_OK_SELECT)
 		elog(ERROR, "kyber: reading expired rows failed");
 	n = SPI_processed;
 	relids = palloc(sizeof(Oid) * Max(n, 1));
@@ -1057,17 +1095,81 @@ delete_expired(const char *name, const char *column, char *volatile *failure)
 		relids[i] = DatumGetObjectId(SPI_getbinval(SPI_tuptable->vals[i], SPI_tuptable->tupdesc, 1, &isnull));
 		ItemPointerCopy((ItemPointer) DatumGetPointer(SPI_getbinval(SPI_tuptable->vals[i], SPI_tuptable->tupdesc, 2, &isnull)), &tids[i]);
 	}
+	if (n == SWEEP_ROWS)
+	{
+		bool		isnull;
+
+		next->at = DatumGetTimestampTz(SPI_getbinval(SPI_tuptable->vals[n - 1], SPI_tuptable->tupdesc, 3, &isnull));
+		next->tableoid = relids[n - 1];
+		ItemPointerCopy(&tids[n - 1], &next->tid);
+		*more = true;
+	}
 	SPI_freetuptable(SPI_tuptable);
 	for (i = 0; i < n; i++)
 	{
-		Oid			types[] = {OIDOID, TIDOID};
-		Datum		values[] = {ObjectIdGetDatum(relids[i]), PointerGetDatum(&tids[i])};
+		Oid			tid_types[] = {OIDOID, TIDOID};
+		Datum		tid_values[] = {ObjectIdGetDatum(relids[i]), PointerGetDatum(&tids[i])};
 
-		deleted += delete_in_subtransaction(psprintf("DELETE FROM %s WHERE tableoid = $1 AND ctid = $2", name), 2, types, values, &refusal);
+		deleted += delete_in_subtransaction(psprintf("DELETE FROM %s WHERE tableoid = $1 AND ctid = $2", name), 2, tid_types, tid_values, &refusal);
 		if (refusal != NULL)
 			FreeErrorData(refusal);
 	}
 	return deleted;
+}
+
+/* A table's cursor, or NULL. */
+static SweepCursor *
+find_cursor(Oid relid)
+{
+	int			i;
+
+	for (i = 0; i < ncursors; i++)
+		if (cursors[i].relid == relid)
+			return &cursors[i];
+	return NULL;
+}
+
+/* Keeps a table's cursor, or drops it when next is NULL. */
+static void
+set_cursor(Oid relid, const SweepCursor *next)
+{
+	SweepCursor *c = find_cursor(relid);
+
+	if (next == NULL)
+	{
+		if (c != NULL)
+			*c = cursors[--ncursors];
+		return;
+	}
+	if (c == NULL)
+	{
+		if (ncursors == cursors_cap)
+		{
+			cursors_cap = Max(8, cursors_cap * 2);
+			cursors = cursors ? repalloc(cursors, sizeof(SweepCursor) * cursors_cap) : MemoryContextAlloc(TopMemoryContext, sizeof(SweepCursor) * cursors_cap);
+		}
+		c = &cursors[ncursors++];
+	}
+	*c = *next;
+	c->relid = relid;
+}
+
+/* Drops the cursors of tables that no longer expire. */
+static void
+prune_cursors(const Expiring *tables, int n)
+{
+	int			kept = 0;
+	int			i;
+	int			j;
+
+	for (i = 0; i < ncursors; i++)
+		for (j = 0; j < n; j++)
+			if (tables[j].relid == cursors[i].relid)
+			{
+				cursors[kept++] = cursors[i];
+				break;
+			}
+	ncursors = kept;
 }
 
 /*
@@ -1086,9 +1188,18 @@ sweep_table(Expiring e)
 	char	   *volatile name = NULL;
 	char	   *volatile failure = NULL;
 	uint64		deleted = 0;
+	SweepCursor *kept = find_cursor(e.relid);
+	SweepCursor from;
+	SweepCursor next;
+	bool		more = false;
+	bool		ran = false;
+	volatile bool committed = false;
 
 	if (got_sigterm)
 		return;
+	/* A copy: the cursors move as they are kept and dropped. */
+	if (kept != NULL)
+		from = *kept;
 	/* now(), which a background worker's transactions take from here: no client message sets it. */
 	SetCurrentStatementStartTimestamp();
 	StartTransactionCommand();
@@ -1119,11 +1230,20 @@ sweep_table(Expiring e)
 				if (SPI_connect() != SPI_OK_CONNECT)
 					elog(ERROR, "kyber: SPI_connect failed");
 				PushActiveSnapshot(GetTransactionSnapshot());
+
+				/*
+				 * Deferred constraints are checked at each delete: Postgres refuses to queue a deferred
+				 * trigger in a security-restricted operation, which would hold back every row of a table a
+				 * deferred foreign key references, and a row it holds then refuses as any other.
+				 */
+				if (SPI_execute("SET CONSTRAINTS ALL IMMEDIATE", false, 0) != SPI_OK_UTILITY)
+					elog(ERROR, "kyber: SET CONSTRAINTS failed");
 				/* A cancel that came while the sweeper slept was for nothing it is doing now; a SIGTERM's still stands. */
 				if (!got_sigterm)
 					QueryCancelPending = false;
 				RESUME_CANCEL_INTERRUPTS();
-				deleted = delete_expired(name, quote_identifier(NameStr(e.attname)), &failure);
+				deleted = delete_expired(name, quote_identifier(NameStr(e.attname)), kept != NULL ? &from : NULL, &next, &more, &failure);
+				ran = true;
 				HOLD_CANCEL_INTERRUPTS();
 				PopActiveSnapshot();
 				SPI_finish();
@@ -1136,6 +1256,7 @@ sweep_table(Expiring e)
 		if (HeapTupleIsValid(reltup))
 			ReleaseSysCache(reltup);
 		CommitTransactionCommand();
+		committed = ran;
 	}
 	PG_CATCH();
 	{
@@ -1154,6 +1275,9 @@ sweep_table(Expiring e)
 	}
 	PG_END_TRY();
 	MemoryContextSwitchTo(old);
+	/* Moved on only by a delete that committed: rows an error left untried are tried again. */
+	if (committed)
+		set_cursor(e.relid, more ? &next : NULL);
 	if (failure != NULL && !got_sigterm && log_due(e.relid))
 		ereport(LOG,
 				(errmsg("kyber's sweeper could not delete the expired rows of %s: %s", name ? name : "a table", failure),
@@ -1206,6 +1330,7 @@ sweep_once(void)
 		return true;
 	}
 	PG_END_TRY();
+	prune_cursors(tables, work ? n : 0);
 	for (i = 0; work && i < n; i++)
 		sweep_table(tables[i]);
 	return work;

@@ -532,6 +532,90 @@ describe("expiry and connections", { skip, concurrency: false }, () => {
     await until("the stuck proxy once free", 5000, async () => (await count(admin, "kyber.proxies")) === 0);
   });
 
+  /**
+   * A table whose rows the sweeper deletes one at a time: `free` rows nothing holds, and 1,000 newer
+   * ones, a full sweep's worth, each held by a foreign key with no ON DELETE. `ends` gives each
+   * group's time, or one time for both. `parted` puts the groups in partitions of their own, the free
+   * rows behind 3,000 that do not expire, at places past every held row's; `deferred` makes the
+   * foreign key DEFERRABLE INITIALLY DEFERRED.
+   */
+  const heldPage = async (table: string, ends: { free: string; held: string }, { parted = false, deferred = false } = {}) => {
+    if (parted) {
+      await admin.query(`create table ${table} (id int primary key, ends timestamptz not null) partition by range (id)`);
+      await admin.query(`create table ${table}_free partition of ${table} for values from (minvalue) to (100)`);
+      await admin.query(`create table ${table}_held partition of ${table} for values from (100) to (10000)`);
+      await admin.query(`insert into ${table} select g, now() + interval '1 hour' from generate_series(-3000, -1) g`);
+    } else await admin.query(`create table ${table} (id int primary key, ends timestamptz not null)`);
+    await admin.query(`create index on ${table} (ends)`);
+    await admin.query(`create table ${table}_holder (held int references ${table} (id)${deferred ? " deferrable initially deferred" : ""})`);
+    await admin.query(`insert into ${table} select g, now() + interval '1 hour' from generate_series(1, 10) g`);
+    await admin.query(`insert into ${table} select g, now() + interval '1 hour' from generate_series(101, 1100) g`);
+    await admin.query(`insert into ${table}_holder select g from generate_series(101, 1100) g`);
+    await admin.query(`select kyber.expiry('${table}', 'ends')`);
+    await admin.query(`update ${table} set ends = case when id < 100 then ${ends.free} else ${ends.held} end where id > 0`);
+  };
+  const rows = async (table: string, where: string) => Number((await admin.query<{ n: string }>(`select count(*)::text as n from ${table} where ${where}`))[0]!.n);
+  const free = (table: string) => rows(table, "id between 1 and 99");
+  const held = (table: string) => rows(table, "id >= 100");
+
+  test("a full sweep's worth of held rows does not hide the older rows behind it, nor the ones that expire after", async () => {
+    await admin.query("create table ex_progress (ends timestamptz)");
+    await admin.query("create index on ex_progress (ends)");
+    await admin.query("select kyber.expiry('ex_progress', 'ends')");
+    await heldPage("ex_page", { free: "now() - interval '2 hours'", held: "now() - interval '1 hour'" });
+    // Another table is swept meanwhile.
+    await admin.query("insert into ex_progress select now() - interval '1 second' from generate_series(1, 5)");
+    await until("the other table swept", 5000, async () => (await count(admin, "ex_progress")) === 0);
+    await until("the ten older rows nothing holds", 5000, async () => (await free("ex_page")) === 0);
+    assert.equal(await held("ex_page"), 1000, "every held row stays");
+
+    // Rows that expire after the pass began, older and newer than the held ones, go too.
+    await admin.query("insert into ex_page select g, now() - interval '3 hours' from generate_series(11, 15) g");
+    await admin.query("insert into ex_page select g, now() - interval '1 second' from generate_series(16, 20) g");
+    await until("the rows that expired since", 5000, async () => (await free("ex_page")) === 0);
+    assert.equal(await held("ex_page"), 1000);
+
+    await admin.query("delete from ex_page_holder");
+    await until("the held rows once free", 5000, async () => (await count(admin, "ex_page")) === 0);
+    for (const t of ["ex_page", "ex_progress"]) await admin.query(`select kyber.expiry('${t}', null)`);
+  });
+
+  test("rows that expire at the same time as a full sweep's worth of held rows go, in one table and across partitions", async () => {
+    await heldPage("ex_tied", { free: "timestamptz '2000-01-01'", held: "timestamptz '2000-01-01'" });
+    await until("the rows nothing holds, at the held rows' time", 5000, async () => (await free("ex_tied")) === 0);
+    assert.equal(await held("ex_tied"), 1000);
+
+    // Partitions number their rows' places alike, so a place is told apart by its partition.
+    await heldPage("ex_tied_parted", { free: "timestamptz '2000-01-01'", held: "timestamptz '2000-01-01'" }, { parted: true });
+    await until("the partition's rows nothing holds", 5000, async () => (await free("ex_tied_parted")) === 0);
+    assert.equal(await held("ex_tied_parted"), 1000);
+    for (const t of ["ex_tied", "ex_tied_parted"]) await admin.query(`select kyber.expiry('${t}', null)`);
+  });
+
+  test("a deferred foreign key, or a deferred constraint trigger that raises, holds its own rows alone", async () => {
+    // Postgres queues no deferred trigger in the owner's security-restricted operation: the sweeper checks each delete's at once.
+    await heldPage("ex_deferred", { free: "now() - interval '2 hours'", held: "now() - interval '1 hour'" }, { deferred: true });
+    await until("the ten older rows nothing holds", 5000, async () => (await free("ex_deferred")) === 0);
+    assert.equal(await held("ex_deferred"), 1000, "every held row stays");
+    await until("the refusal logged", 5000, async () => /kyber's sweeper could not delete the expired rows of public.ex_deferred: update or delete on table "ex_deferred" violates foreign key constraint/.test(readFileSync(server.log, "utf8")));
+    await admin.query("delete from ex_deferred_holder");
+    await until("the held rows once free", 5000, async () => (await count(admin, "ex_deferred")) === 0);
+    await admin.query("select kyber.expiry('ex_deferred', null)");
+
+    await admin.query("create table ex_vetoed (id int primary key, ends timestamptz not null)");
+    await admin.query("create index on ex_vetoed (ends)");
+    await admin.query("create function ex_veto() returns trigger language plpgsql as $$ begin if old.id = 3 then raise exception 'row 3 stays'; end if; return null; end $$");
+    await admin.query("create constraint trigger ex_veto after delete on ex_vetoed deferrable initially deferred for each row execute function ex_veto()");
+    await admin.query("insert into ex_vetoed select g, now() + interval '1 hour' from generate_series(1, 10) g");
+    await admin.query("select kyber.expiry('ex_vetoed', 'ends')");
+    await admin.query("update ex_vetoed set ends = now() - interval '1 second'");
+    await until("every row but the one the trigger holds", 5000, async () => (await count(admin, "ex_vetoed")) === 1);
+    assert.deepEqual(await admin.query("select id from ex_vetoed"), [{ id: 3 }]);
+    await admin.query("drop trigger ex_veto on ex_vetoed");
+    await until("the held row once free", 5000, async () => (await count(admin, "ex_vetoed")) === 0);
+    await admin.query("select kyber.expiry('ex_vetoed', null)");
+  });
+
   test("a deadlock between the sweeper and a client's statement ends the sweeper's delete, not the statement", async () => {
     await admin.query("create table ex_dropped (connection_id uuid references kyber.connections (id))");
     // The sweeper's delete holds kyber.connections half a second before it checks the foreign key: the DROP below waits first, as it did once on a slow runner.
