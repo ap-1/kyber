@@ -110,12 +110,16 @@ const watched = (t: string): [string, unknown[]][] => [
   [`select room, min(price) as lo, max(price) as hi from ${t} group by room order by room`, []],
   [`select price, count(*) as c, sum(n) as s from ${t} where room < 6 group by price order by price`, []],
   [`select room, string_agg(who, ',' order by id) as l, array_agg(n order by id desc) as ns, sum(f order by id) as fs, sum(distinct price) as sp from ${t} where room < 4 group by room order by room`, []],
+  [`select distinct room from ${t} order by room`, []],
+  [`select distinct who, room from ${t} where ok and room < 6 order by room, who`, []],
+  [`select distinct n from ${t} where room > $1 order by n nulls last`, [17]],
+  [`select distinct on (room) room, id, who, n from ${t} where ok order by room, n desc nulls last, id`, []],
+  [`select distinct on (n) id, room from ${t} where room < 10 order by n nulls first, id desc`, []],
 ];
 
 /**
- * Writes of every kind an aggregate meets, each reflected and compared with fresh runs before the next: rows joining a group and leaving one, moving between groups, groups that begin and end, NULLs, numerics of several scales, a text key changed, and transactions that touch a row twice, undo their own insert, or roll a savepoint back.
+ * Writes of every kind an aggregate meets, each reflected and compared with fresh runs before the next: rows joining a group and leaving one, moving between groups, groups that begin and end, NULLs, numerics of several scales, a text key changed, and transactions that touch a row twice, undo their own insert, or roll a savepoint back. `held`, where given, runs after the last write with every query still open: what must happen to them before they close.
  */
-/** `held`, where given, runs after the last write with every query still open: what must happen to them before they close. */
 async function fuzz(db: ReturnType<typeof database>, t: string, rounds: number, seed: number, held?: () => Promise<void>) {
   const { sql } = db;
   const random = randomFrom(seed);
@@ -244,6 +248,8 @@ describe("aggregates on the delta path", { skip }, () => {
       [`select room, count(*) as c from ${t} group by room`, []], // no order: its groups are a multiset
       [`select room, min(price) as lo, max(price) as hi from ${t} group by room order by room`, []], // a numeric of a declared scale: 2 and 2.00 are both 2.00
       [`select price, count(*) as c from ${t} group by price order by price`, []], // and a key of one
+      [`select distinct room from ${t} order by room`, []], // DISTINCT is a grouping by every column it returns
+      [`select distinct who, room from ${t} where room < 5`, []],
     ];
     const probed: [string, unknown[]][] = [
       [`select room, count(distinct who) as c from ${t} group by room order by room`, []], // DISTINCT in an aggregate
@@ -256,6 +262,10 @@ describe("aggregates on the delta path", { skip }, () => {
       [`select room, string_agg(who, ',' order by id) as l from ${t} where room < 5 group by room order by room`, []], // an order inside the aggregate that no two rows tie in
       [`select room, array_agg(n order by who, id desc) as l, json_agg(who order by id) as j from ${t} where room < 5 group by room order by room`, []],
       [`select room, sum(f order by id) as s from ${t} group by room order by room`, []], // a float's sum, added in one order
+      [`select distinct on (room) room, id, n from ${t} order by room, n desc nulls last, id`, []], // DISTINCT ON: each room's first row, by an order no two rows tie in
+      [`select distinct on (who) id, n from ${t} where room < 10 order by who, id desc`, []], // its ON column not shown
+      [`select distinct on (room, who) room, who, id from ${t} where ok order by room, who, id`, []],
+      [`select distinct m.room from ${t} m join ${t}_r r using (room) where r.name <> 'room 7' order by m.room`, []], // DISTINCT over a join
     ];
     const runs: [string, unknown[]][] = [
       [`select room, sum(f) as s from ${t} group by room order by room`, []], // a float's sum rounds in the order it adds
@@ -278,7 +288,12 @@ describe("aggregates on the delta path", { skip }, () => {
       [`select m.room, r.name, count(*) as c from ${t} m join ${t}_r r using (room) group by m.room, r.name order by m.room`, []], // a key of two tables
       [`select room, count(*) as c from ${t} group by room order by c desc limit 3`, []], // a LIMIT over groups that tie
       [`select room, who, count(*) as c from ${t} group by rollup (room, who) order by 1, 2`, []], // grouping sets
-      [`select distinct room from ${t} order by room`, []], // DISTINCT
+      [`select distinct room % 2 as odd from ${t} order by 1`, []], // DISTINCT of what is no column
+      [`select distinct on (room) room, id, n from ${t} order by room, n desc`, []], // DISTINCT ON whose order ties: which row is a room's first is the scan's to say
+      [`select distinct on (room) room, id from ${t}`, []],
+      [`select distinct on (room % 2) room, id from ${t} order by room % 2, id`, []],
+      [`select distinct on (room) room, id from ${t} order by room, id limit 5`, []],
+      [`select distinct amt from ${t} order by amt`, []], // of 2 and 2.00, DISTINCT returns one
       [`select room, ${t}_total(n) as s from ${t} group by room order by room`, []], // an aggregate of the database's own
       [`select room, count(*) as c from ${t} group by room order by room offset 1`, []], // OFFSET
       [`select room, count(*) as c from (select * from ${t} where ok) s group by room order by room`, []], // a subquery in FROM
@@ -457,9 +472,11 @@ describe("aggregates on the delta path", { skip }, () => {
     await sql.query(`update ${t} set n = 1 where id = 3`);
     await live.sync();
     const a = await server();
-    for (let i = 0; i < 70; i++) {
-      await Promise.all(Array.from({ length: 100 }, (_, j) => sql.query(`insert into ${t} values (${100000 + i * 100 + j}, 3, 'u1', 1, 1, 1, true)`)));
-      await Promise.all(Array.from({ length: 100 }, (_, j) => sql.query(`delete from ${t} where id = ${100000 + i * 100 + j}`)));
+    // Twenty commits at a time, each lot reflected before the next: a batch of more changes than a query takes in for one turn (64) is a run of another kind, and not the one counted here.
+    for (let i = 0; i < 350; i++) {
+      await Promise.all(Array.from({ length: 20 }, (_, j) => sql.query(`insert into ${t} values (${100000 + i * 20 + j}, 3, 'u1', 1, 1, 1, true)`)));
+      await live.sync({ timeout: 60_000 });
+      await Promise.all(Array.from({ length: 20 }, (_, j) => sql.query(`delete from ${t} where id = ${100000 + i * 20 + j}`)));
       await live.sync({ timeout: 60_000 });
     }
     const b = await server();

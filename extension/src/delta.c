@@ -1211,7 +1211,7 @@ classify_sublinks(DeltaPlan *p, Query *q)
 	List	   *links = NIL;
 	ListCell   *lc;
 
-	if (p->outer != 0 || p->outer_cte != 0 || !q->hasSubLinks || q->hasAggs || q->groupClause != NIL || q->groupingSets != NIL)
+	if (p->outer != 0 || p->outer_cte != 0 || !q->hasSubLinks || q->hasAggs || q->groupClause != NIL || q->groupingSets != NIL || q->hasDistinctOn)
 		return;
 	(void) collect_sublinks((Node *) q->jointree, &links);
 	(void) collect_sublinks((Node *) q->targetList, &links);
@@ -1347,11 +1347,11 @@ classify_sublinks(DeltaPlan *p, Query *q)
 	list_free(links);
 }
 
-/* An aggregate statement: its rows are its groups', each a function of the driving table's rows of that group. */
+/* An aggregate statement: its rows are its groups', each a function of the driving table's rows of that group. So is DISTINCT ON's, whose groups are its ON columns' and each group's row the first by the statement's order. */
 static bool
 grouped_shape(Query *q)
 {
-	return q->hasAggs || q->groupClause != NIL || q->havingQual != NULL;
+	return q->hasAggs || q->groupClause != NIL || q->havingQual != NULL || q->hasDistinctOn;
 }
 
 /*
@@ -1363,12 +1363,15 @@ shape_allows(Query *q, bool sub, bool windows)
 	bool		grouped = grouped_shape(q);
 	bool		windowed = q->hasWindowFuncs || q->windowClause != NIL;
 
-	if (q->commandType != CMD_SELECT || q->hasTargetSRFs || q->hasDistinctOn || q->hasRecursive || q->hasModifyingCTE || q->hasForUpdate ||
+	if (q->commandType != CMD_SELECT || q->hasTargetSRFs || q->hasRecursive || q->hasModifyingCTE || q->hasForUpdate ||
 		(sub && q->cteList != NIL) || q->groupingSets != NIL ||
-		q->distinctClause != NIL || q->setOperations != NULL || q->rowMarks != NIL ||
+		(q->distinctClause != NIL && !q->hasDistinctOn) || q->setOperations != NULL || q->rowMarks != NIL ||
 		q->limitOffset != NULL || q->limitOption == LIMIT_OPTION_WITH_TIES || q->jointree == NULL || (q->limitCount != NULL && (sub || q->sortClause == NIL)))
 		return false;
 	if (windowed && (!windows || grouped))
+		return false;
+	/* DISTINCT ON over groups of its own, or under a LIMIT that counts the rows it keeps, is a run's. */
+	if (q->hasDistinctOn && (q->hasAggs || q->groupClause != NIL || q->havingQual != NULL || q->limitCount != NULL))
 		return false;
 	if (grouped && (sub || kyber_delta_aggregates == KYBER_AGGREGATES_OFF || q->cteList != NIL))
 		return false;
@@ -1527,14 +1530,14 @@ kyber_agg_order_free(Oid fnoid, List *args, bool distinct)
 }
 
 /*
- * Whether the ORDER BY inside an aggregate puts every two rows the statement feeds it in one order, so that the aggregate reads the same sequence however the rows were found: the statement
+ * Whether an ordering (the ORDER BY inside an aggregate, or DISTINCT ON's columns and the statement's ORDER BY) puts every two rows the statement feeds it in one order, so that they are read in the same sequence however they were found: the statement
  * reads one table and nothing else, and the plain columns among the ordering's expressions hold a unique index of that table, whole, immediate, and of columns that are never NULL and whose
  * equal values are the same bytes, each sorted by its type's own operator. Two rows that tie on such columns are one row. A column counts only where its NOT NULL was validated (two NULLs
  * tie, and a unique index holds any number of them), and where the sort is the type's default: an operator of another class may call two different values equal. What this reads of the
  * catalog is read again each time the plan cache analyzes the statement anew (driving_unchanged), as when the index is dropped or the column made nullable.
  */
 static bool
-agg_order_total(Query *q, Aggref *ref)
+order_total(Query *q, List *clauses, List *tlist)
 {
 	int			rtindex = 0;
 	RangeTblEntry *rte = NULL;
@@ -1562,10 +1565,10 @@ agg_order_total(Query *q, Aggref *ref)
 	if (rte == NULL)
 		return false;
 	rel = table_open(rte->relid, AccessShareLock);
-	foreach(lc, ref->aggorder)
+	foreach(lc, clauses)
 	{
 		SortGroupClause *sgc = lfirst_node(SortGroupClause, lc);
-		Node	   *expr = get_sortgroupclause_expr(sgc, ref->args);
+		Node	   *expr = get_sortgroupclause_expr(sgc, tlist);
 		Var		   *var = expr != NULL && IsA(expr, Var) ? (Var *) expr : NULL;
 		Form_pg_attribute a;
 		TypeCacheEntry *type;
@@ -1614,7 +1617,7 @@ aggs_order_free_walker(Node *node, void *context)
 			return true;
 		/* An aggregate that follows its rows' order is no tie where its own ORDER BY leaves none: string_agg, array_agg and json_agg ordered by a key, and a float's sum the same. */
 		if (!kyber_agg_order_free(ref->aggfnoid, ref->args, ref->aggdistinct != NIL) &&
-			!(ref->aggorder != NIL && ref->aggdistinct == NIL && ref->aggkind == AGGKIND_NORMAL && ref->aggfnoid < FirstNormalObjectId && agg_order_total((Query *) context, ref)))
+			!(ref->aggorder != NIL && ref->aggdistinct == NIL && ref->aggkind == AGGKIND_NORMAL && ref->aggfnoid < FirstNormalObjectId && order_total((Query *) context, ref->aggorder, ref->args)))
 			return true;
 	}
 	return expression_tree_walker(node, aggs_order_free_walker, context);
@@ -1624,6 +1627,26 @@ static bool
 aggs_order_free(Query *q)
 {
 	return !aggs_order_free_walker((Node *) q->targetList, q) && !aggs_order_free_walker(q->havingQual, q);
+}
+
+/*
+ * What a grouped statement's place on the path rests on that the catalog can take away: each aggregate's order, and for DISTINCT ON that its own order leaves no two rows of a group tied,
+ * its ON columns and ORDER BY together holding a unique index (order_total). Which of two tied rows is a group's first is the scan's to say, and a probe's scan is not a run's.
+ */
+static bool
+group_order_proved(Query *q)
+{
+	List	   *clauses;
+	bool		total;
+
+	if (!aggs_order_free(q))
+		return false;
+	if (!q->hasDistinctOn)
+		return true;
+	clauses = list_concat_copy(q->distinctClause, q->sortClause);
+	total = order_total(q, clauses, q->targetList);
+	list_free(clauses);
+	return total;
 }
 
 /*
@@ -1647,10 +1670,10 @@ classify_group(DeltaPlan *p, Query *q, int rtindex)
 	count.relid = rte->relid;
 	count.n = 0;
 	(void) query_tree_walker(q, count_rel_walker, &count, QTW_EXAMINE_RTES_BEFORE);
-	if (count.n != 1 || !aggs_order_free(q))
+	if (count.n != 1 || !group_order_proved(q))
 		return false;
 	p->nkeys = 0;
-	foreach(lc, q->groupClause)
+	foreach(lc, q->hasDistinctOn ? q->distinctClause : q->groupClause)
 	{
 		SortGroupClause *sgc = lfirst_node(SortGroupClause, lc);
 		TargetEntry *tle = get_sortgroupclause_tle(sgc, q->targetList);
@@ -1728,7 +1751,8 @@ classify_group(DeltaPlan *p, Query *q, int rtindex)
 		p->rtindex = rtindex;
 		p->keyindex = InvalidOid;
 		p->desc = CreateTupleDescCopyConstr(RelationGetDescr(rel));
-		p->maintain = kyber_maintain_analyze(q, rtindex, p->nkeys, p->keyatts, p->extra_targets, p->desc);
+		/* DISTINCT ON's row is one of its group's rows, which no state says: its group is read again. */
+		p->maintain = q->hasDistinctOn ? NULL : kyber_maintain_analyze(q, rtindex, p->nkeys, p->keyatts, p->extra_targets, p->desc);
 		/* An update or delete that does not say its old row's group still says which row: the worker can remember each row's group by its identity. */
 		if (!p->old_keyed && p->nkeys > 0 && OidIsValid(identity_index(rel)) && rel->rd_rel->relreplident != REPLICA_IDENTITY_NOTHING)
 		{
@@ -2492,6 +2516,29 @@ inline_calls(Query *q)
 }
 
 
+/*
+ * SELECT DISTINCT is GROUP BY every column it returns, with no aggregate: each row of its result is one group's, there while the group has a row. Written as that grouping, the statement is
+ * classified, probed and kept as one (classify_group): its columns must be the driving table's own, as a grouping's are. DISTINCT ON keeps one row of each group, by an order, and is no such grouping.
+ */
+static bool
+distinct_is_grouping(Query *q)
+{
+	return q->commandType == CMD_SELECT && q->distinctClause != NIL && !q->hasDistinctOn && !q->hasAggs && q->groupClause == NIL && q->groupingSets == NIL && q->havingQual == NULL &&
+		!q->hasWindowFuncs && q->windowClause == NIL && !q->hasTargetSRFs && q->setOperations == NULL;
+}
+
+/* The form of an analysis that is classified and probed: its calls inlined, and a DISTINCT written as its grouping. A run is the statement as it was written. */
+static void
+classified_form(Query *q)
+{
+	(void) inline_calls(q);
+	if (distinct_is_grouping(q))
+	{
+		q->groupClause = q->distinctClause;
+		q->distinctClause = NIL;
+	}
+}
+
 /* Whether the plan cache's analysis, inlined as it would be now, is what this classification classified: a function's body can change, and with it what the statement reads, while the analysis that calls it stays as it was. */
 static bool
 inlined_same(DeltaPlan *p, Query *source)
@@ -2510,7 +2557,7 @@ inlined_same(DeltaPlan *p, Query *source)
 	scratch = AllocSetContextCreate(CurrentMemoryContext, "kyber inlining", ALLOCSET_DEFAULT_SIZES);
 	old = MemoryContextSwitchTo(scratch);
 	source = copyObject(source);
-	(void) inline_calls(source);
+	classified_form(source);
 	same = equal(source, p->query);
 	MemoryContextSwitchTo(old);
 	MemoryContextDelete(scratch);
@@ -2539,7 +2586,7 @@ kyber_delta_classify(SPIPlanPtr spi, MemoryContext parent)
 		return NULL;
 	q = linitial_node(Query, ps->query_list);
 	/* A call alone has no ORDER BY of its own until it takes its body's (call_order). */
-	if (!probe_shape(q, false) && !(q->sortClause == NIL && q->jointree != NULL && list_length(q->jointree->fromlist) == 1 && IsA(linitial(q->jointree->fromlist), RangeTblRef) &&
+	if (!probe_shape(q, false) && !distinct_is_grouping(q) && !(q->sortClause == NIL && q->jointree != NULL && list_length(q->jointree->fromlist) == 1 && IsA(linitial(q->jointree->fromlist), RangeTblRef) &&
 									rt_fetch(linitial_node(RangeTblRef, q->jointree->fromlist)->rtindex, q->rtable)->rtekind == RTE_FUNCTION))
 		return NULL;
 	/* Under the context it was called in until it is whole: an error takes it along. */
@@ -2553,7 +2600,7 @@ kyber_delta_classify(SPIPlanPtr spi, MemoryContext parent)
 	p->generation = ps->generation;
 	p->source = copyObject(q);
 	p->query = copyObject(q);
-	(void) inline_calls(p->query);
+	classified_form(p->query);
 	p->probation = kyber_delta_probation;
 	ok = probe_shape(p->query, false) && classify(p, p->query);
 	MemoryContextSwitchTo(old);
@@ -2581,8 +2628,8 @@ driving_unchanged(DeltaPlan *p)
 	same = changes_decoded(rel) &&
 		(rel->rd_rel->relkind == RELKIND_PARTITIONED_TABLE || !(rte->inh && rel->rd_rel->relhassubclass)) &&
 		(p->grouped || identity_index(rel) == p->keyindex) && kyber_delta_desc_ok(p, RelationGetDescr(rel)) &&
-		/* An aggregate ordered by a unique index's columns is on the path by that index and their NOT NULL, which may have gone since. */
-		(!p->grouped || aggs_order_free(p->query));
+		/* An aggregate ordered by a unique index's columns, and DISTINCT ON, are on the path by that index and their NOT NULL, which may have gone since. */
+		(!p->grouped || group_order_proved(p->query));
 	/* A partition attached or detached since, one changed in shape, or one whose replica identity no longer carries the key. */
 	if (same)
 	{
@@ -3147,7 +3194,7 @@ append_extra_targets(DeltaPlan *p, Query *q, bool preserve_sort)
 			{
 				TargetEntry *was = lfirst_node(TargetEntry, jc);
 
-				if (was->ressortgroupref != 0 && (get_sortgroupref_clause_noerr(was->ressortgroupref, q->groupClause) != NULL || window_names(q, was->ressortgroupref)) &&
+				if (was->ressortgroupref != 0 && (get_sortgroupref_clause_noerr(was->ressortgroupref, q->groupClause) != NULL || get_sortgroupref_clause_noerr(was->ressortgroupref, q->distinctClause) != NULL || window_names(q, was->ressortgroupref)) &&
 					equal(was->expr, tle->expr))
 				{
 					tle->ressortgroupref = was->ressortgroupref;
@@ -3398,7 +3445,9 @@ probe_stmt(DeltaPlan *p, SPIPlanPtr plan, int nparams, bool batch)
 		rte->securityQuals = lcons(batch_key_quals(p, nparams), rte->securityQuals);
 	else if (!p->grouped || p->nkeys > 0)
 		rte->securityQuals = lcons(key_quals(p, nparams, 0), rte->securityQuals);
-	q->sortClause = NIL;
+	/* DISTINCT ON's order says which row of the group it keeps. */
+	if (!q->hasDistinctOn)
+		q->sortClause = NIL;
 	q->limitCount = NULL;
 	q->limitOption = LIMIT_OPTION_COUNT;
 	append_extra_targets(p, q, false);
@@ -3453,6 +3502,8 @@ strip_aggregation(Query *q, List *tl)
 	q->targetList = tl;
 	q->hasAggs = false;
 	q->groupClause = NIL;
+	q->distinctClause = NIL;
+	q->hasDistinctOn = false;
 	q->havingQual = NULL;
 	q->sortClause = NIL;
 	q->limitCount = NULL;

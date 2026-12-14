@@ -229,6 +229,7 @@ describe("the delta path", { skip }, () => {
     await sql.query(`create function ${k}_collated(o int) returns table (id int, title text) language sql stable as $$ select id, title collate "C" from ${p} where owner = o order by 2, 1 $$`);
     await sql.query(`create function ${k}_byhidden(o int) returns table (title text) language sql stable as $$ select title from ${p} where owner = o order by id $$`);
     const on: [string, unknown[]][] = [
+      [`select distinct id from ${p} where owner = 1 order by id`, []], // DISTINCT, the grouping it is
       [`select id, owner from ${k}_enum where owner = 1 order by id`, []],
       [`select id, title, n from ${p} where owner = $1 order by id`, [1]],
       [`select id, title from ${p} where owner = $1 order by id desc`, [1]],
@@ -325,7 +326,7 @@ describe("the delta path", { skip }, () => {
       [`select id, owner from ${k}_v where id = $1 order by id`, [5]], // at most one row, by its key through a view
       [`select id, owner from ${k}_v7 order by id`, []], // and by the view's own
       [`select a.id from ${p} a join ${p} b on b.id = a.id + 1 where a.owner = 1 order by a.id`, []], // the table read twice
-      [`select distinct id from ${p} where owner = 1 order by id`, []], // DISTINCT
+      [`select distinct owner % 2 from ${p} order by 1`, []], // DISTINCT of what is no column
       [`select owner, sum(n::float8) from ${p} where owner = 1 group by owner order by owner`, []], // an aggregate that follows the order of its rows
       [`select id, row_number() over (order by id) from ${p} where owner = 1 order by id`, []], // a window over every row
       [`select id, row_number() over (partition by owner order by n) from ${k} where owner <= 4 order by id`, []], // a row number among peers
