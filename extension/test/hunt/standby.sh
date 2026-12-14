@@ -10,6 +10,8 @@ bin="$1"; base="$2"; results="$3"; seeds="${4:-4}"
 mkdir -p "$results"; results="$(cd "$results" && pwd)"
 export LANG=en_US.UTF-8
 export KYBER_HUNT_SANITIZER_LOG="/tmp/kyber-hunt-sb$base"
+# A finding is a report written by this run: an earlier run's on the same ports would fail it.
+rm -f "$KYBER_HUNT_SANITIZER_LOG".*
 . "$here/env.sh"
 fail=0
 start() { "$bin/pg_ctl" -D "$1" -o "-p $2 -k /tmp" -l "$1.log" -w start > /dev/null; }
