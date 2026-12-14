@@ -257,7 +257,7 @@ Check a value before reading it whenever it may be unset. A SQL argument or a no
   - `CREATE DATABASE … TEMPLATE = DEFAULT` gave the utility hook a NULL argument (435dcda).
   - A BitmapAnd stopped before its later children computed their keys (b9e5f9c).
   - An empty or NULL array left a hash index's scan key unset (76a85a7).
-  - A `memcpy` read from a snapshot's NULL `xip` (fdefdf1).
+  - A `memcpy` read from a snapshot's NULL `xip` (fdefdf1), and again in a live feed, with a key-order feed's absent sort arrays beside it: UBSan in the crash hunt's corpus (794924fb).
   - An `as_role` of 0 reached an assertion (1b78820).
 - **Check:**
   - Every SQL function argument has `PG_ARGISNULL` or a `STRICT` declaration.
