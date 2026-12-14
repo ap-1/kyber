@@ -38,6 +38,7 @@ describe("the worker's slot, on a server of its own", { skip: skipped, concurren
   let version = 0;
   let dir = "";
   let port = 0;
+  let ring = false;
   let admin: Postgres;
   // Every client a test makes, ended at the end, so that a test that fails midway leaves nothing to keep the process alive.
   const clients: Postgres[] = [];
@@ -94,18 +95,19 @@ describe("the worker's slot, on a server of its own", { skip: skipped, concurren
 
   before(async () => {
     const test = client(url!, { max: 1 });
-    const [row] = (await test.query<{ bindir: string; v: number }>("select (select setting from pg_config where name = 'BINDIR') as bindir, current_setting('server_version_num')::int / 10000 as v")) as [{ bindir: string; v: number }];
+    const [row] = (await test.query<{ bindir: string; v: number; core: string }>("select (select setting from pg_config where name = 'BINDIR') as bindir, current_setting('server_version_num')::int / 10000 as v, kyber.core_info() as core")) as [{ bindir: string; v: number; core: string }];
     await test.end();
     bin = row.bindir;
     version = row.v;
+    ring = (JSON.parse(row.core) as { core_hooks: boolean }).core_hooks;
     // Clear of the ports the test file that makes its own servers starts from.
     port = await freePort(Number(new URL(url!).port) + 60);
     dir = `/tmp/kyber-slot-${port}`;
     pg(["-m", "immediate", "stop"], true);
     rmSync(dir, { recursive: true, force: true });
     execFileSync(join(bin, "initdb"), ["-D", dir, "-U", "postgres", "--auth=trust", "-E", "UTF8", "--locale=C"], { stdio: "ignore", env: { ...process.env, LANG: "en_US.UTF-8" } });
-    // Its tests count the delta path's own changes: none is run on probation as well.
-    appendFileSync(join(dir, "postgresql.conf"), `shared_preload_libraries = 'kyber'\nkyber.delta_probation = 0\n${version < 19 ? "wal_level = logical\n" : ""}`);
+    // Its tests count the delta path's own changes: none is run on probation as well. On the patched Postgres's commit ring the worker reads no WAL and holds no slot, and the slot is what this file tests: its server decodes, but for the ring's own case at the end.
+    appendFileSync(join(dir, "postgresql.conf"), `shared_preload_libraries = 'kyber'\nkyber.delta_probation = 0\n${version < 19 ? "wal_level = logical\n" : ""}${ring ? "kyber.core_mode = logical\n" : ""}`);
     pg(["start"]);
     admin = client(at("postgres"), { max: 2 });
   });
@@ -1050,5 +1052,65 @@ describe("the worker's slot, on a server of its own", { skip: skipped, concurren
     await until("logical WAL off", 30_000, async () => (await effective()) === "replica");
     await sql.end();
     await admin.query(`drop database ${name}`);
+  });
+
+  test("on the commit ring, a commit a synchronous standby holds back reaches a rerun and a first run once it is visible, with no slot, and holds back no other database", { timeout: 120_000 }, async (t) => {
+    if (!ring) return t.skip(process.env.KYBER_CORE_PG ? "the test server is not the patched Postgres KYBER_CORE_PG names" : "KYBER_CORE_PG is not set");
+    const { name, sql } = await fresh();
+    // This database's worker reads the commit ring, as the patched Postgres's does by default.
+    await admin.query(`alter database ${name} set kyber.core_mode = 'auto'`);
+    await sql.query("create table held (id int primary key, v text not null)");
+    await sql.query("insert into held values (2, 'two')");
+    await sql.query("create table busy (id int)");
+    // An aggregate, so that a run answers each commit.
+    const rerun = await sql.watch<{ vs: string }>("select string_agg(id || ' ' || v, ', ' order by id) as vs from held", []);
+    const held = client(at(name), { max: 1 });
+    const others = client(at(name), { max: 1 });
+    // Another database on the ring, with a live query of its own.
+    const elsewhere = await fresh();
+    await admin.query(`alter database ${elsewhere.name} set kyber.core_mode = 'auto'`);
+    const there = await elsewhere.sql.watch<{ v: number }>("select v from t where id = 1", []);
+    const local = client(at(elsewhere.name), { max: 1 });
+    try {
+      for (const db of [sql, elsewhere.sql]) assert.equal((JSON.parse((await db.query<{ s: string }>("select kyber.server()::text as s"))[0]!.s) as { gear: number }).gear, 2);
+      await admin.query("alter system set synchronous_standby_names = 'nobody'");
+      await admin.query("select pg_reload_conf()");
+      await sleep(300);
+      const inserting = held.query("insert into held values (1, 'held back')").then(() => {});
+      await until("the commit waits for the standby", 10_000, async () => (await admin.query(`select 1 from pg_stat_activity where datname = '${name}' and wait_event = 'SyncRep'`)).length > 0);
+      // The other database's worker reads past it: its frame is no other database's, and it changes no catalog.
+      await local.query("set synchronous_commit = local");
+      await local.query("update t set v = 1 where id = 1");
+      await there.sync({ timeout: 10_000 });
+      assert.deepEqual(there.data, [{ v: 1 }], "the other database's live query took its commit");
+      // Commits after it that do not wait: the held one's frame is not in the ring until it is visible, and these go by it.
+      await others.query("set synchronous_commit = local");
+      await others.query("do $$ begin for i in 1..200 loop insert into busy values (i); commit; end loop; end $$");
+      await others.query("update held set v = 'two, after' where id = 2");
+      await until("the update reached the rerun", 30_000, async () => rerun.data[0]?.vs === "2 two, after");
+      const first = await sql.watch<{ id: number }>("select id from held where v <> '' order by id", [], { key: (r) => r.id });
+      assert.deepEqual(first.data, [{ id: 2 }]);
+      assert.equal(await slot(name), undefined, "the ring's worker holds no slot");
+      // Let go by a cancel, which keeps the commit.
+      await admin.query(`select pg_cancel_backend(pid) from pg_stat_activity where datname = '${name}' and wait_event = 'SyncRep'`);
+      await inserting;
+      await rerun.sync();
+      await first.sync();
+      assert.deepEqual({ rerun: rerun.data, first: first.data }, { rerun: [{ vs: "1 held back, 2 two, after" }], first: [{ id: 1 }, { id: 2 }] });
+      await first.close();
+    } finally {
+      await admin.query("alter system reset synchronous_standby_names");
+      await admin.query("select pg_reload_conf()");
+      await admin.query(`select pg_cancel_backend(pid) from pg_stat_activity where datname = '${name}' and wait_event = 'SyncRep'`).catch(() => {});
+      await rerun.close().catch(() => {});
+      await there.close().catch(() => {});
+      await sql.end().catch(() => {});
+      await elsewhere.sql.end().catch(() => {});
+      await held.end().catch(() => {});
+      await others.end().catch(() => {});
+      await local.end().catch(() => {});
+      await admin.query(`drop database if exists ${name} with (force)`);
+      await admin.query(`drop database if exists ${elsewhere.name} with (force)`);
+    }
   });
 });

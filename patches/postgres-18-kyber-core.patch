@@ -264,10 +264,10 @@ index 0ce23dedfe..f00f8295a6 100644
  		UnlockReleaseBuffer(nbuffer);
 diff --git a/src/backend/access/heap/kyber_ring.c b/src/backend/access/heap/kyber_ring.c
 new file mode 100644
-index 0000000000..76c81cb9a4
+index 0000000000..1efee4f9b9
 --- /dev/null
 +++ b/src/backend/access/heap/kyber_ring.c
-@@ -0,0 +1,1276 @@
+@@ -0,0 +1,1417 @@
 +/*-------------------------------------------------------------------------
 + *
 + * kyber_ring.c
@@ -284,7 +284,9 @@ index 0000000000..76c81cb9a4
 +
 +#include "access/htup_details.h"
 +#include "access/kyber_ring.h"
++#include "access/transam.h"
 +#include "access/xact.h"
++#include "access/xlog.h"
 +#include "catalog/catalog.h"
 +#include "catalog/pg_attribute.h"
 +#include "catalog/pg_class.h"
@@ -303,10 +305,13 @@ index 0000000000..76c81cb9a4
 +#include "storage/condition_variable.h"
 +#include "storage/kyber_watch.h"
 +#include "storage/lwlock.h"
++#include "storage/proc.h"
 +#include "storage/shmem.h"
++#include "storage/sinval.h"
 +#include "utils/hsearch.h"
 +#include "utils/memutils.h"
 +#include "utils/rel.h"
++#include "utils/snapmgr.h"
 +
 +#define KYBER_RING_SIZE				(32 * 1024 * 1024)	/* 32 MB ring buffer */
 +#define KYBER_RING_BLOOM_WORDS		64	/* 4096-bit bloom filter */
@@ -346,6 +351,21 @@ index 0000000000..76c81cb9a4
 +} KyberRingShmemData;
 +
 +static KyberRingShmemData *KyberRing = NULL;
++
++/*
++ * A transaction between PreCommit_KyberRing and its frame's publication, in its backend's slot: the WAL insert
++ * position as it began to commit, before which no record of its commit starts, and its full xid. Both 0 for none.
++ * Its database, or InvalidOid where its frame can reach a query of any database: a transaction that changes a
++ * catalog, which may be a shared one, or a prepared transaction committed from another database.
++ */
++typedef struct KyberRingInflight
++{
++	pg_atomic_uint64 start_lsn;
++	pg_atomic_uint64 full_xid;
++	pg_atomic_uint32 dboid;
++} KyberRingInflight;
++
++static KyberRingInflight *inflight = NULL;
 +
 +/* Backend-local transaction staging buffer (primary) */
 +typedef struct StagedChange
@@ -444,10 +464,17 @@ index 0000000000..76c81cb9a4
 + * -------------------------------------------------------------------------
 + */
 +
++/* A slot for each process that can commit, by its ProcNumber. */
++static int
++inflight_slots(void)
++{
++	return MaxBackends + NUM_AUXILIARY_PROCS;
++}
++
 +Size
 +KyberRingShmemSize(void)
 +{
-+	return MAXALIGN(sizeof(KyberRingShmemData));
++	return add_size(MAXALIGN(sizeof(KyberRingShmemData)), mul_size(inflight_slots(), sizeof(KyberRingInflight)));
 +}
 +
 +void
@@ -457,11 +484,19 @@ index 0000000000..76c81cb9a4
 +
 +	KyberRing = (KyberRingShmemData *)
 +		ShmemInitStruct("Kyber Commit Ring",
-+						sizeof(KyberRingShmemData),
++						KyberRingShmemSize(),
 +						&found);
++	inflight = (KyberRingInflight *) ((char *) KyberRing + MAXALIGN(sizeof(KyberRingShmemData)));
 +	if (!found)
 +	{
 +		int			i;
++
++		for (i = 0; i < inflight_slots(); i++)
++		{
++			pg_atomic_init_u64(&inflight[i].start_lsn, 0);
++			pg_atomic_init_u64(&inflight[i].full_xid, 0);
++			pg_atomic_init_u32(&inflight[i].dboid, InvalidOid);
++		}
 +
 +		memset(KyberRing, 0, offsetof(KyberRingShmemData, data));
 +		KyberRing->tranche_id = LWLockNewTrancheId();
@@ -1019,6 +1054,35 @@ index 0000000000..76c81cb9a4
 +		MemoryContextReset(stage_cxt);
 +}
 +
++/*
++ * This backend's transaction begins to commit: before it writes its commit record, which starts no earlier than the
++ * insert position now, and before any snapshot can show it. The barrier orders the slot before the record, against
++ * the worker reading the insert position before the slots (KyberRingInflightLSN).
++ */
++static void
++mark_inflight(uint64 full_xid, Oid dboid)
++{
++	if (MyProcNumber < 0 || MyProcNumber >= inflight_slots())
++		return;
++	/* Before the position: a reader that sees the position sees the database with it. */
++	pg_atomic_write_u32(&inflight[MyProcNumber].dboid, (uint32) dboid);
++	pg_write_barrier();
++	pg_atomic_write_u64(&inflight[MyProcNumber].full_xid, full_xid);
++	pg_atomic_write_u64(&inflight[MyProcNumber].start_lsn, (uint64) Max(GetXLogInsertRecPtr(), 1));
++	pg_memory_barrier();
++}
++
++/* Its frame, if it has one, is in the ring. */
++static void
++clear_inflight(void)
++{
++	if (MyProcNumber < 0 || MyProcNumber >= inflight_slots())
++		return;
++	pg_write_barrier();
++	pg_atomic_write_u64(&inflight[MyProcNumber].start_lsn, 0);
++	pg_atomic_write_u64(&inflight[MyProcNumber].full_xid, 0);
++}
++
 +void
 +PreCommit_KyberRing(void)
 +{
@@ -1028,8 +1092,14 @@ index 0000000000..76c81cb9a4
 +		(staged_len > 0 || staged_ddl || KyberWatchHasXactHits() ||
 +		 TransactionIdIsValid(GetTopTransactionIdIfAny())))
 +	{
++		SharedInvalidationMessage *msgs;
++		bool		init_file = false;
++		/* The messages it sends at commit are all queued by now; any of them can be a shared catalog's. */
++		bool		catalog = staged_ddl || xactGetCommittedInvalidationMessages(&msgs, &init_file) > 0 || init_file;
++
 +		pg_atomic_fetch_add_u32(&KyberRing->committing, 1);
 +		local_committing = true;
++		mark_inflight(U64FromFullTransactionId(GetTopFullTransactionIdIfAny()), catalog ? InvalidOid : MyDatabaseId);
 +	}
 +}
 +
@@ -1049,7 +1119,7 @@ index 0000000000..76c81cb9a4
 +}
 +
 +void
-+PreCommit_KyberRingPrepared(void)
++PreCommit_KyberRingPrepared(TransactionId xid)
 +{
 +	if (KyberRing == NULL || pg_atomic_read_u64(&KyberRing->enabled_dbs) == 0)
 +		return;
@@ -1057,6 +1127,7 @@ index 0000000000..76c81cb9a4
 +	{
 +		pg_atomic_fetch_add_u32(&KyberRing->committing, 1);
 +		local_committing = true;
++		mark_inflight(U64FromFullTransactionId(FullTransactionIdFromAllowableAt(ReadNextFullTransactionId(), xid)), InvalidOid);
 +	}
 +}
 +
@@ -1069,7 +1140,7 @@ index 0000000000..76c81cb9a4
 +		publish_frame(dboid, xid, lsn, KYBER_TXN_FLAG_OVERFLOW, NULL, 0, NULL, 0, NULL, 0);
 +	if (local_committing)
 +	{
-+		pg_write_barrier();
++		clear_inflight();
 +		pg_atomic_fetch_sub_u32(&KyberRing->committing, 1);
 +		local_committing = false;
 +	}
@@ -1081,6 +1152,75 @@ index 0000000000..76c81cb9a4
 +	if (KyberRing == NULL)
 +		return 0;
 +	return pg_atomic_read_u32(&KyberRing->committing);
++}
++
++/* Whether slot i's transaction can reach a query of `dboid` (InvalidOid: of any database). Read after its position. */
++static bool
++inflight_reaches(int i, Oid dboid)
++{
++	Oid			its;
++
++	if (!OidIsValid(dboid))
++		return true;
++	pg_read_barrier();
++	its = (Oid) pg_atomic_read_u32(&inflight[i].dboid);
++	return !OidIsValid(its) || its == dboid;
++}
++
++/*
++ * The least position at which a transaction still to publish its frame, and whose frame can reach a query of
++ * `dboid` (InvalidOid: of any database), can start its commit record, or InvalidXLogRecPtr for none. A reader that
++ * read the insert position before calling this has every such commit that ends before the lesser of the two in the
++ * ring: one that marked its slot after this read it began after that position. A commit another database's
++ * synchronous standby holds back holds back no other database.
++ */
++XLogRecPtr
++KyberRingInflightLSN(Oid dboid)
++{
++	uint64		least = 0;
++	int			i;
++
++	if (KyberRing == NULL)
++		return InvalidXLogRecPtr;
++	pg_memory_barrier();
++	for (i = 0; i < inflight_slots(); i++)
++	{
++		uint64		lsn = pg_atomic_read_u64(&inflight[i].start_lsn);
++
++		if (lsn != 0 && (least == 0 || lsn < least) && inflight_reaches(i, dboid))
++			least = lsn;
++	}
++	pg_read_barrier();
++	return (XLogRecPtr) least;
++}
++
++/*
++ * The least full xid of a transaction still to publish its frame that `snapshot` shows committed, or of any such
++ * transaction for a NULL snapshot, of those whose frames can reach a query of `dboid` (InvalidOid: of any database);
++ * 0 for none. A snapshot shows a transaction once it has left the ProcArray, before AtCommit_KyberRing publishes its
++ * frame.
++ */
++uint64
++KyberRingInflightXid(Snapshot snapshot, Oid dboid)
++{
++	uint64		least = 0;
++	int			i;
++
++	if (KyberRing == NULL)
++		return 0;
++	pg_memory_barrier();
++	for (i = 0; i < inflight_slots(); i++)
++	{
++		uint64		xid = pg_atomic_read_u64(&inflight[i].full_xid);
++
++		if (xid == 0 || (least != 0 && xid >= least) || !inflight_reaches(i, dboid))
++			continue;
++		if (snapshot != NULL && XidInMVCCSnapshot(XidFromFullTransactionId(FullTransactionIdFromU64(xid)), snapshot))
++			continue;
++		least = xid;
++	}
++	pg_read_barrier();
++	return least;
 +}
 +
 +void
@@ -1120,7 +1260,7 @@ index 0000000000..76c81cb9a4
 +	}
 +	if (local_committing)
 +	{
-+		pg_write_barrier();
++		clear_inflight();
 +		pg_atomic_fetch_sub_u32(&KyberRing->committing, 1);
 +		local_committing = false;
 +	}
@@ -1134,6 +1274,7 @@ index 0000000000..76c81cb9a4
 +		reset_staged();
 +	if (local_committing && KyberRing != NULL)
 +	{
++		clear_inflight();
 +		pg_atomic_fetch_sub_u32(&KyberRing->committing, 1);
 +		local_committing = false;
 +	}
@@ -1612,7 +1753,7 @@ index 5e6d21969e..27ffe4b79f 100644
  	/*
  	 * We've initialized all of our state now; nothing should change
 diff --git a/src/backend/access/transam/twophase.c b/src/backend/access/transam/twophase.c
-index 0531f89a8f..71d0fbec57 100644
+index 0531f89a8f..cb7607eec2 100644
 --- a/src/backend/access/transam/twophase.c
 +++ b/src/backend/access/transam/twophase.c
 @@ -78,6 +78,7 @@
@@ -1628,7 +1769,7 @@ index 0531f89a8f..71d0fbec57 100644
  	 */
  	if (isCommit)
 +	{
-+		PreCommit_KyberRingPrepared();
++		PreCommit_KyberRingPrepared(xid);
  		RecordTransactionCommitPrepared(xid,
  										hdr->nsubxacts, children,
  										hdr->ncommitrels, commitrels,
@@ -1651,7 +1792,7 @@ index 0531f89a8f..71d0fbec57 100644
  	AtEOXact_PgStat(isCommit, false);
  
 diff --git a/src/backend/access/transam/xact.c b/src/backend/access/transam/xact.c
-index 56f4320abf..cc64c4550b 100644
+index 56f4320abf..5fc32d4d3d 100644
 --- a/src/backend/access/transam/xact.c
 +++ b/src/backend/access/transam/xact.c
 @@ -35,6 +35,7 @@
@@ -1671,15 +1812,16 @@ index 56f4320abf..cc64c4550b 100644
  		/*
  		 * We need to mark our XIDs as committed in pg_xact.  This is where we
  		 * durably commit.
-@@ -2474,6 +2477,7 @@ CommitTransaction(void)
+@@ -2474,6 +2477,8 @@ CommitTransaction(void)
  	 * transaction is fully done from the viewpoint of other backends.
  	 */
  	AtCommit_Notify();
-+	AtCommit_KyberRing(is_parallel_worker ? InvalidTransactionId : GetTopTransactionIdIfAny(), XactLastRecEnd);
++	/* The commit record's end: RecordTransactionCommit has reset XactLastRecEnd by now. */
++	AtCommit_KyberRing(is_parallel_worker ? InvalidTransactionId : GetTopTransactionIdIfAny(), XactLastCommitEnd);
  
  	/*
  	 * Everything after this should be purely internal-to-this-backend
-@@ -2684,6 +2688,7 @@ PrepareTransaction(void)
+@@ -2684,6 +2689,7 @@ PrepareTransaction(void)
  	StartPrepare(gxact);
  
  	AtPrepare_Notify();
@@ -1687,7 +1829,7 @@ index 56f4320abf..cc64c4550b 100644
  	AtPrepare_Locks();
  	AtPrepare_PredicateLocks();
  	AtPrepare_PgStat();
-@@ -2938,6 +2943,7 @@ AbortTransaction(void)
+@@ -2938,6 +2944,7 @@ AbortTransaction(void)
  	smgrDoPendingSyncs(false, is_parallel_worker);
  	AtEOXact_LargeObject(false);
  	AtAbort_Notify();
@@ -1695,7 +1837,7 @@ index 56f4320abf..cc64c4550b 100644
  	AtEOXact_RelationMap(false, is_parallel_worker);
  	AtAbort_Twophase();
  
-@@ -5172,6 +5178,7 @@ CommitSubTransaction(void)
+@@ -5172,6 +5179,7 @@ CommitSubTransaction(void)
  	AtEOSubXact_LargeObject(true, s->subTransactionId,
  							s->parent->subTransactionId);
  	AtSubCommit_Notify();
@@ -1703,7 +1845,7 @@ index 56f4320abf..cc64c4550b 100644
  
  	CallSubXactCallbacks(SUBXACT_EVENT_COMMIT_SUB, s->subTransactionId,
  						 s->parent->subTransactionId);
-@@ -5343,6 +5350,7 @@ AbortSubTransaction(void)
+@@ -5343,6 +5351,7 @@ AbortSubTransaction(void)
  		AtEOSubXact_LargeObject(false, s->subTransactionId,
  								s->parent->subTransactionId);
  		AtSubAbort_Notify();
@@ -1711,7 +1853,7 @@ index 56f4320abf..cc64c4550b 100644
  
  		/* Advertise the fact that we aborted in pg_xact. */
  		(void) RecordTransactionAbort(true);
-@@ -6290,6 +6298,8 @@ xact_redo_commit(xl_xact_parsed_commit *parsed,
+@@ -6290,6 +6299,8 @@ xact_redo_commit(xl_xact_parsed_commit *parsed,
  	 */
  	if (XactCompletionApplyFeedback(parsed->xinfo))
  		XLogRequestWalReceiverReply();
@@ -1720,7 +1862,7 @@ index 56f4320abf..cc64c4550b 100644
  }
  
  /*
-@@ -6352,6 +6362,8 @@ xact_redo_abort(xl_xact_parsed_abort *parsed, TransactionId xid,
+@@ -6352,6 +6363,8 @@ xact_redo_abort(xl_xact_parsed_abort *parsed, TransactionId xid,
  			StandbyReleaseLockTree(xid, parsed->nsubxacts, parsed->subxacts);
  	}
  
@@ -3273,10 +3415,10 @@ index 30048e153e..f74fff7b79 100644
  
 diff --git a/src/include/access/kyber_ring.h b/src/include/access/kyber_ring.h
 new file mode 100644
-index 0000000000..ab4e146c02
+index 0000000000..fde0635d98
 --- /dev/null
 +++ b/src/include/access/kyber_ring.h
-@@ -0,0 +1,152 @@
+@@ -0,0 +1,155 @@
 +/*-------------------------------------------------------------------------
 + *
 + * kyber_ring.h
@@ -3303,6 +3445,7 @@ index 0000000000..ab4e146c02
 +#include "storage/condition_variable.h"
 +#include "storage/relfilelocator.h"
 +#include "utils/relcache.h"
++#include "utils/snapshot.h"
 +
 +#define KYBER_CORE_HOOKS 1
 +
@@ -3395,9 +3538,11 @@ index 0000000000..ab4e146c02
 +extern void AtAbort_KyberRing(void);
 +extern void AtSubCommit_KyberRing(SubTransactionId subxid, SubTransactionId parent);
 +extern void AtSubAbort_KyberRing(SubTransactionId subxid);
-+extern void PreCommit_KyberRingPrepared(void);
++extern void PreCommit_KyberRingPrepared(TransactionId xid);
 +extern void KyberRingCommitPrepared(Oid dboid, TransactionId xid, XLogRecPtr lsn);
 +extern uint32 KyberRingCommitting(void);
++extern XLogRecPtr KyberRingInflightLSN(Oid dboid);
++extern uint64 KyberRingInflightXid(Snapshot snapshot, Oid dboid);
 +extern void KyberRingNoteSettleXid(uint64 full_xid);
 +
 +/* Physical standby redo capture hooks (heapam_xlog.c, xact.c) */

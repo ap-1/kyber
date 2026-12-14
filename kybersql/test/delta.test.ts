@@ -3633,7 +3633,7 @@ describe("the delta path", { skip }, () => {
     await live5.close();
   });
 
-  test("an error inside a secondary probe while its nested capture frame is pushed unwinds cleanly and later turns keep probing (KYBER_FAULTS)", { timeout: 60_000 }, async (t) => {
+  test("an error inside a secondary probe while its nested capture frame is pushed, or on the commit ring while the primary probe's capture is paused, unwinds cleanly and later turns keep probing (KYBER_FAULTS)", { timeout: 60_000 }, async (t) => {
     const [{ faults }] = (await sql.query<{ faults: string | null }>("select current_setting('kyber.sec_probe_faults', true) as faults")) as [{ faults: string | null }];
     if (faults === null) return t.skip("kyber was built without -DKYBER_FAULTS, which plants the secondary-probe error this needs");
     const restart = async () => {
@@ -3653,7 +3653,7 @@ describe("the delta path", { skip }, () => {
     try {
       const live = await sql.as({ settings: { enable_hashjoin: "off", enable_mergejoin: "off" } }).watch<{ id: number; name: string; n: number }>(text, []);
       assert.deepEqual(live.data, await sql.query(text));
-      // The first secondary write triggers the planted error inside the nested capture frame; the worker unwinds both capture frames and falls back to a rerun.
+      // The first secondary write triggers the planted error inside the nested capture frame (on the commit ring, with the primary probe's capture paused); the worker unwinds the capture and falls back to a rerun.
       await same(live, text, [], () => sql.query("update delta_sf_orgs set active = false where id = 1"), rerun, "faulted secondary probe falls back to rerun");
       // Later turns must still probe cleanly on the delta path with no stale capture state or leaked context.
       await same(live, text, [], () => sql.query("update delta_sf_orgs set active = true where id = 1"), delta, "next secondary write probes cleanly after unwind");

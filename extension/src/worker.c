@@ -312,6 +312,7 @@ typedef struct KyberDb
 	pid_t		owner;			/* the one worker that has this slot, from its first moment until it ends: no other may start or run for it meanwhile */
 	uint64		epoch;
 	SlotState	slot;
+	uint8		gear;			/* how its worker reads commits once ready: 2 the commit ring, 1 logical decoding; 0 before */
 	TimestampTz slot_since;		/* when it began waiting */
 	pg_atomic_uint64 request_bytes;	/* of requests here its worker has not read */
 	pg_atomic_uint64 client_seen;	/* when a client last called: a wait for a slot nobody wants ends */
@@ -2145,8 +2146,9 @@ kyber_server(PG_FUNCTION_ARGS)
 
 		KyberWatchGetStats(&ws);
 		KyberRingGetStats(&rs);
+		/* The worker's own, once it reads commits; before that, what this session's settings would choose. */
 		appendStringInfo(&s, ",\"gear\":%d,\"core_hooks\":true,\"watch_locks\":" UINT64_FORMAT ",\"ring_csn\":" UINT64_FORMAT,
-						 (pg_strcasecmp(kyber_core_mode, "logical") != 0 && !RecoveryInProgress()) ? 2 : 1,
+						 copy.pid != 0 && copy.gear != 0 ? copy.gear : (pg_strcasecmp(kyber_core_mode, "logical") != 0 && !RecoveryInProgress()) ? 2 : 1,
 						 ws.active_entries, rs.latest_csn);
 	}
 #else
@@ -2311,6 +2313,8 @@ typedef struct LiveQuery
 	uint32		ring_filter_watched;	/* the file of the table whose every change reaches its filter until its next run (ring_filter_dropped); 0 for none */
 	uint32		ring_filter_listed;	/* the file ring_filter_watch lists it under, which a dispatch lets go of once it stops watching */
 	uint64		ring_complete_xid;	/* the first full xid whose ring frame holds every row it writes of the tables its last run depended on (ring_keep_watches); 0 for none */
+	Oid		   *ring_pending_rels;	/* the tables ring_pending_watch lists it under while a run is owed it, NULL for none */
+	int			nring_pending_rels;
 } LiveQuery;
 
 /* The most tables a query's probes may have read since its last run that the ring holds no keys of (DeltaQuery.ring_probed): past them, its turn is a run's. */
@@ -2332,6 +2336,7 @@ typedef struct DeltaQuery
 	Oid			ring_probed[RING_PROBED_MAX];	/* Gear 2: tables beside its driving tables that its probes read since its last run (ring_delta_note_probed) */
 	int			nring_probed;
 	int			nring_noted;	/* Gear 2: its ring_keys a change named since its last run (ring_delta_note_key) */
+	int64		nring_keys;		/* Gear 2: its entries in ring_delta_keys, which the budget charges it for (ring_key_bytes) */
 	struct DeltaOutcome *outcome;	/* the result with the commits this batch's snapshot shows applied */
 	float8		change_cost;	/* what probing one key has cost it, in microseconds of the worker's CPU, at its least of late: for a plan that keeps its groups' states, what reading a group again has */
 	float8		move_cost;		/* what one change has cost a turn that moved kept states and read no group, likewise */
@@ -2342,6 +2347,7 @@ typedef struct DeltaQuery
 	uint64		moved_at;		/* the snapshot (snapshot_number) a turn moved its groups' states to and then left to a run, its rows not merging; zero for none */
 	bool		whole_over;		/* such a fold met more groups than may be held, or a key it could not make: none is tried again */
 	float8		run_cost;		/* what its last run cost, likewise */
+	int			probe_overran_ms;	/* on the commit ring, the bound a probe of it ran past (probe_cap_ms): its changes run until ten of its runs take longer */
 	bool		run_cold;		/* that run planned, which the next will not: it is the first */
 	float8		run_least;		/* what its cheapest run on the path has cost, likewise: noise only adds to a run's CPU time, so this is what the rest rule weighs (weigh_whole_turn) */
 	bool		run_least_cold; /* that run planned */
@@ -2505,9 +2511,11 @@ static HTAB *keys = NULL;
  */
 static dlist_head dirty_queue = DLIST_STATIC_INIT(dirty_queue);
 static uint64 dirty_queued = 0;
-/* Between batch_begin and batch_end: decoding in a batch (its catch-up) finds commits its snapshot may not show. */
-static bool batch_open = false;
+static void prove_commit(uint64 x);
+
 #if HAVE_KYBER_CORE
+/* Between batch_begin and batch_end: decoding in a batch (its catch-up) finds commits its snapshot may not show, which ring_seen keeps for the settle after a run (settle_hit). */
+static bool batch_open = false;
 static dlist_head settle_list = DLIST_STATIC_INIT(settle_list);
 /* The queries whose last run's WatchLocks found no room in shared memory (ring_keep_watches), and when that was last logged. */
 static dlist_head ring_coarse_queries = DLIST_STATIC_INIT(ring_coarse_queries);
@@ -2520,25 +2528,76 @@ static TimestampTz watch_fallback_logged = 0;
  */
 static HTAB *ring_seen = NULL;
 
-static void
-ring_seen_note(TransactionId xid)
+/* A frame read in the batch, and the tables it wrote: past RING_SEEN_RELS, or for a frame whose rows say less than its commit did, every one. */
+#define RING_SEEN_RELS 8
+typedef struct RingSeen
 {
+	TransactionId xid;
+	int			nrels;			/* -1 for every table */
+	Oid			rels[RING_SEEN_RELS];
+} RingSeen;
+
+static void
+ring_seen_note(const KyberRingTxnHeader *hdr, const char *changes_ptr, const char *txn_end)
+{
+	RingSeen   *seen;
+	bool		found;
+	const char *cp = changes_ptr;
+
 	if (ring_seen == NULL)
 	{
 		HASHCTL		ctl;
 
 		ctl.keysize = sizeof(TransactionId);
-		ctl.entrysize = sizeof(TransactionId);
+		ctl.entrysize = sizeof(RingSeen);
 		ctl.hcxt = worker_cxt;
 		ring_seen = hash_create("kyber ring frames read", 256, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
 	}
-	(void) hash_search(ring_seen, &xid, HASH_ENTER, NULL);
+	seen = hash_search(ring_seen, &hdr->xid, HASH_ENTER, &found);
+	if (!found)
+		seen->nrels = 0;
+	if (hdr->flags & (KYBER_TXN_FLAG_DDL | KYBER_TXN_FLAG_OVERFLOW))
+		seen->nrels = -1;
+	for (uint32 i = 0; i < hdr->nchanges && seen->nrels >= 0; i++)
+	{
+		KyberRingChangeHeader ch;
+		int			k;
+
+		if (cp + MAXALIGN(sizeof(KyberRingChangeHeader)) > txn_end)
+		{
+			seen->nrels = -1;
+			break;
+		}
+		memcpy(&ch, cp, sizeof(ch));
+		cp += MAXALIGN(sizeof(KyberRingChangeHeader)) + MAXALIGN(ch.old_len) + MAXALIGN(ch.new_len);
+		for (k = 0; k < seen->nrels && seen->rels[k] != ch.relid; k++)
+			;
+		if (k < seen->nrels)
+			continue;
+		if (seen->nrels == RING_SEEN_RELS)
+			seen->nrels = -1;
+		else
+			seen->rels[seen->nrels++] = ch.relid;
+	}
 }
 
-static bool
-ring_seen_has(TransactionId xid)
+static RingSeen *
+ring_seen_find(TransactionId xid)
 {
-	return ring_seen != NULL && hash_search(ring_seen, &xid, HASH_FIND, NULL) != NULL;
+	return ring_seen != NULL ? hash_search(ring_seen, &xid, HASH_FIND, NULL) : NULL;
+}
+
+/* Whether a frame read in the batch wrote a table q's last run read. */
+static bool
+ring_seen_touches(const RingSeen *seen, const LiveQuery *q)
+{
+	if (seen->nrels < 0)
+		return true;
+	for (int i = 0; i < seen->nrels; i++)
+		for (int k = 0; k < q->nwatched_rels; k++)
+			if (seen->rels[i] == q->watched_rels[k])
+				return true;
+	return false;
 }
 
 static void
@@ -2568,6 +2627,9 @@ static bool using_core_ring = false;
 #if HAVE_KYBER_CORE
 static uint64 ring_cursor = 0;
 static char *ring_buf = NULL;
+static Size ring_held = 0;		/* bytes at the start of ring_buf already read from the ring, from a frame whose commit is not flushed yet */
+static XLogRecPtr ring_held_lsn = InvalidXLogRecPtr;	/* that commit's end */
+static MemoryContext ring_buf_cxt = NULL;	/* the buffer's own, so the budget leaves it out as it leaves out decoding (budget_walk) */
 static MemoryContext ring_filter_cxt = NULL;
 static LiveQuery *get_query(int64 id);
 
@@ -2839,6 +2901,15 @@ static MemoryContext ring_keys_cxt = NULL;
 static int64 ring_nkeys = 0;
 static int64 ring_nkeys_peak = 0;
 
+/* What an entry of ring_delta_keys takes, with its bucket's element in the table: the room a query's keys hold. */
+#define RING_KEY_BYTES (MAXALIGN(sizeof(RingKeyEntry)) + MAXALIGN(sizeof(HASHELEMENT)) + MAXALIGN(sizeof(RingKeyBucket)) + 2 * sizeof(void *))
+
+static Size
+ring_key_bytes(LiveQuery *q)
+{
+	return q->delta != NULL ? (Size) q->delta->nring_keys * RING_KEY_BYTES : 0;
+}
+
 static HTAB *
 ring_keys_create(MemoryContext cxt, long nelem)
 {
@@ -2890,6 +2961,7 @@ ring_delta_unindex(LiveQuery *q)
 		ring_nkeys--;
 	}
 	d->nring_noted = 0;
+	d->nring_keys = 0;
 	dlist_foreach_modify(iter, &d->ring_rels)
 	{
 		RingRelRef *r = dlist_container(RingRelRef, qnode, iter.cur);
@@ -3038,6 +3110,7 @@ ring_delta_add_key(LiveQuery *q, Oid relid, uint64 h)
 	e->noted = false;
 	dlist_push_head(&b->entries, &e->bnode);
 	dlist_push_head(&q->delta->ring_keys, &e->qnode);
+	q->delta->nring_keys++;
 	if (++ring_nkeys > ring_nkeys_peak)
 		ring_nkeys_peak = ring_nkeys;
 }
@@ -3070,6 +3143,7 @@ ring_delta_drop_key(LiveQuery *q, Oid relid, uint64 h)
 		dlist_delete(&e->qnode);
 		pfree(e);
 		ring_nkeys--;
+		q->delta->nring_keys--;
 		break;
 	}
 	if (dlist_is_empty(&b->entries))
@@ -3127,6 +3201,7 @@ ring_delta_note_key(LiveQuery *q, Oid relid, uint64 h)
 	dlist_push_head(&b->entries, &e->bnode);
 	dlist_push_head(&d->ring_keys, &e->qnode);
 	d->nring_noted++;
+	d->nring_keys++;
 	if (++ring_nkeys > ring_nkeys_peak)
 		ring_nkeys_peak = ring_nkeys;
 	return true;
@@ -3158,6 +3233,7 @@ ring_delta_clear_noted(LiveQuery *q)
 			hash_search(ring_delta_keys, &e->bucket_key, HASH_REMOVE, NULL);
 		pfree(e);
 		ring_nkeys--;
+		d->nring_keys--;
 	}
 	d->nring_noted = 0;
 }
@@ -4105,6 +4181,11 @@ budget_walk(void)
 	Size		all = MemoryContextMemAllocated(TopMemoryContext, true);
 
 	decoding = dctx ? MemoryContextMemAllocated(dctx->reorder->context, true) : 0;
+#if HAVE_KYBER_CORE
+	/* The commit ring's read buffer is how this worker reads commits, as decoding is the slot's way: its size is fixed. */
+	if (ring_buf_cxt != NULL)
+		decoding += MemoryContextMemAllocated(ring_buf_cxt, true);
+#endif
 	all = all > decoding ? all - decoding : 0;
 	/* Shared dictionaries are charged as they grow, not again here. */
 	if (dctx)
@@ -4113,6 +4194,15 @@ budget_walk(void)
 
 		all = all > keys ? all - keys : 0;
 	}
+#if HAVE_KYBER_CORE
+	/* So is the ring's index of keys, each query its own (ring_key_bytes): the room it has not given back is counted here. */
+	if (ring_keys_cxt != NULL)
+	{
+		Size		keys = Min(MemoryContextMemAllocated(ring_keys_cxt, true), (Size) ring_nkeys * RING_KEY_BYTES);
+
+		all = all > keys ? all - keys : 0;
+	}
+#endif
 	rest = all > held ? all - held : 0;
 	grown = 0;
 }
@@ -4122,6 +4212,11 @@ static void
 budget_charge(LiveQuery *q)
 {
 	Size		now = MemoryContextMemAllocated(q->cxt, true) + (dctx ? kyber_decoder_bytes(dctx, q->id) : 0);
+
+#if HAVE_KYBER_CORE
+	/* Its keys in the commit ring's index, as decoding's dictionaries charge a query its keys. */
+	now += ring_key_bytes(q);
+#endif
 
 	if (now > q->bytes)
 		grown += now - q->bytes;
@@ -4462,6 +4557,8 @@ keep_types(LiveQuery *q, int n, Oid *types, SPIPlanPtr plan)
 
 #if HAVE_KYBER_CORE
 static void ring_filter_unlist(LiveQuery *q);
+static void ring_pending_list(LiveQuery *q);
+static void ring_pending_unlist(LiveQuery *q);
 #endif
 
 /* A query and every subscription on it. */
@@ -4499,6 +4596,7 @@ drop_query(LiveQuery *q)
 #if HAVE_KYBER_CORE
 	if (q->ring_filter_listed != 0)
 		ring_filter_unlist(q);
+	ring_pending_unlist(q);
 	if (q->in_ring_coarse)
 		dlist_delete(&q->ring_coarse_node);
 	if (using_core_ring)
@@ -4714,6 +4812,7 @@ on_hit(int64 id, TransactionId xid, XLogRecPtr lsn, bool delta)
 	LiveQuery	   *q = get_query(id);
 	MemoryContext old;
 
+
 	if (q == NULL || q->dead)
 		return;
 	/* A commit a check had not decoded may be why it differed. */
@@ -4737,6 +4836,10 @@ on_hit(int64 id, TransactionId xid, XLogRecPtr lsn, bool delta)
 		delta_forget(q);
 		q->delta->rerun = q->delta->lost = true;
 	}
+#if HAVE_KYBER_CORE
+	if (using_core_ring && !delta)
+		ring_pending_list(q);
+#endif
 	if (XLogRecPtrIsInvalid(q->pending) || lsn < q->pending)
 		q->pending = lsn;
 	/*
@@ -4891,6 +4994,8 @@ set_slot_state(SlotState state)
 	SpinLockAcquire(&shared->mutex);
 	my_db->slot = state;
 	my_db->slot_since = GetCurrentTimestamp();
+	if (state == SLOT_READY)
+		my_db->gear = using_core_ring ? 2 : 1;
 	SpinLockRelease(&shared->mutex);
 }
 
@@ -5017,7 +5122,8 @@ start_decoding(void)
 	if (!in_recovery && pg_strcasecmp(kyber_core_mode, "logical") != 0)
 	{
 		old = MemoryContextSwitchTo(worker_cxt);
-		ring_buf = MemoryContextAlloc(worker_cxt, KYBER_WORKER_RING_BUF);
+		ring_buf_cxt = AllocSetContextCreate(worker_cxt, "kyber ring buffer", ALLOCSET_SMALL_SIZES);
+		ring_buf = MemoryContextAlloc(ring_buf_cxt, KYBER_WORKER_RING_BUF);
 		MemoryContextSwitchTo(old);
 		KyberRingSetEnabled(MyDatabaseId, true);
 		ring_cursor = KyberRingWritePos();
@@ -5278,6 +5384,124 @@ ring_filter_dropped(LiveQuery *q, const KyberRingTxnHeader *hdr, const char *cha
 }
 
 static bool core_ring_try_delta(LiveQuery *q, const KyberRingTxnHeader *hdr, const char *changes_ptr, const char *txn_end, XLogRecPtr ev_lsn, bool complete, bool *none);
+static int	probe_cap_ms(LiveQuery *q);
+
+/*
+ * Queries a commit sent to a run, by the tables their last run read. A WatchLock is on the row version that run read,
+ * and the next commit to that row writes the version after it, which no lock is on: the run to come shows that commit,
+ * and nothing would name it there. Until each one's run records WatchLocks again (ring_keep_watches), every change to a
+ * table it read names its commit to it, as decoding's read set, which holds keys and ranges rather than versions,
+ * does. It costs the query nothing it was not owed: it runs once either way.
+ */
+static HTAB *ring_pending_watch = NULL;
+
+static void
+ring_pending_list(LiveQuery *q)
+{
+	if (q->ring_pending_rels != NULL || q->nwatched_rels == 0)
+		return;
+	if (ring_pending_watch == NULL)
+	{
+		HASHCTL		ctl;
+
+		memset(&ctl, 0, sizeof(ctl));
+		ctl.keysize = sizeof(uint32);
+		ctl.entrysize = sizeof(RingFilterWatch);
+		ctl.hcxt = worker_cxt;
+		ring_pending_watch = hash_create("kyber ring pending watch", 16, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+	}
+	/* Each list has room first: a query that says it is listed is listed under every table. */
+	for (int i = 0; i < q->nwatched_rels; i++)
+	{
+		uint32		relid = q->watched_rels[i];
+		bool		found;
+		RingFilterWatch *w = hash_search(ring_pending_watch, &relid, HASH_ENTER, &found);
+
+		if (!found)
+		{
+			w->n = 0;
+			w->room = 0;
+			w->ids = NULL;
+		}
+		if (w->n == w->room)
+		{
+			int			room = Max(8, w->room * 2);
+
+			w->ids = w->ids ? repalloc(w->ids, sizeof(int64) * room) : MemoryContextAlloc(worker_cxt, sizeof(int64) * room);
+			w->room = room;
+		}
+	}
+	q->ring_pending_rels = MemoryContextAlloc(q->cxt, sizeof(Oid) * q->nwatched_rels);
+	memcpy(q->ring_pending_rels, q->watched_rels, sizeof(Oid) * q->nwatched_rels);
+	for (int i = 0; i < q->nwatched_rels; i++)
+	{
+		uint32		relid = q->watched_rels[i];
+		RingFilterWatch *w = hash_search(ring_pending_watch, &relid, HASH_FIND, NULL);
+
+		w->ids[w->n++] = q->id;
+	}
+	q->nring_pending_rels = q->nwatched_rels;
+}
+
+static void
+ring_pending_unlist(LiveQuery *q)
+{
+	if (q->ring_pending_rels == NULL)
+		return;
+	for (int i = 0; i < q->nring_pending_rels; i++)
+	{
+		uint32		relid = q->ring_pending_rels[i];
+		RingFilterWatch *w = hash_search(ring_pending_watch, &relid, HASH_FIND, NULL);
+
+		for (int k = 0; w != NULL && k < w->n; k++)
+			if (w->ids[k] == q->id)
+			{
+				w->ids[k] = w->ids[--w->n];
+				break;
+			}
+		if (w != NULL && w->n == 0)
+		{
+			pfree(w->ids);
+			hash_search(ring_pending_watch, &relid, HASH_REMOVE, NULL);
+		}
+	}
+	pfree(q->ring_pending_rels);
+	q->ring_pending_rels = NULL;
+	q->nring_pending_rels = 0;
+}
+
+/* Every query a frame's changes name their commit to through ring_pending_watch, each once (`dispatched`). */
+static void
+ring_pending_hits(const KyberRingTxnHeader *hdr, const char *changes_ptr, const char *txn_end, XLogRecPtr ev_lsn, RingQidSet *dispatched)
+{
+	const char *cp = changes_ptr;
+
+	for (uint32 i = 0; i < hdr->nchanges && hash_get_num_entries(ring_pending_watch) > 0; i++)
+	{
+		KyberRingChangeHeader ch;
+		RingFilterWatch *w;
+		uint32		relid;
+
+		if (cp + MAXALIGN(sizeof(KyberRingChangeHeader)) > txn_end)
+			break;
+		memcpy(&ch, cp, sizeof(ch));
+		cp += MAXALIGN(sizeof(KyberRingChangeHeader));
+		if (cp + MAXALIGN(ch.old_len) + MAXALIGN(ch.new_len) > txn_end)
+			break;
+		cp += MAXALIGN(ch.old_len) + MAXALIGN(ch.new_len);
+		relid = ch.relid;
+		w = hash_search(ring_pending_watch, &relid, HASH_FIND, NULL);
+		for (int k = 0; w != NULL && k < w->n; k++)
+		{
+			int64		qid = w->ids[k];
+
+			if (ring_qid_contains(dispatched, qid))
+				continue;
+			ring_qid_add(dispatched, qid, ring_dispatch_cxt);
+			on_hit(qid, hdr->xid, ev_lsn, false);
+		}
+	}
+}
 
 /* Every query a frame's changes reach through ring_filter_watch, each once (`dispatched`), as a WatchLock's hit. */
 static void
@@ -5450,6 +5674,13 @@ core_ring_try_delta(LiveQuery *q, const KyberRingTxnHeader *hdr, const char *cha
 		return true;
 	if (hdr->flags & (KYBER_TXN_FLAG_DDL | KYBER_TXN_FLAG_OVERFLOW))
 		return false;
+	/* A probe of it ran past its bound: a run, until its runs have grown past that probe (probe_cap_ms). */
+	if (q->delta->probe_overran_ms > 0)
+	{
+		if (probe_cap_ms(q) <= q->delta->probe_overran_ms)
+			return false;
+		q->delta->probe_overran_ms = 0;
+	}
 	plan = q->kept->delta;
 	ndriving = kyber_delta_driving(plan, &driving);
 	nsec = kyber_delta_nsec(plan);
@@ -5866,16 +6097,29 @@ decode_available(void)
 #if HAVE_KYBER_CORE
 	if (using_core_ring)
 	{
+		XLogRecPtr	flushed;
+
 		if (ring_dispatch_cxt == NULL)
 			ring_dispatch_cxt = AllocSetContextCreate(worker_cxt, "kyber ring dispatch", ALLOCSET_SMALL_SIZES);
+		/* An asynchronous commit with no loss window is flushed now, as decoding's is; one with a window waits for the flusher, by its deadline. */
+		flush_unbounded_commits();
+		flushed = GetFlushRecPtr(NULL);
 		xid_near = U64FromFullTransactionId(ReadNextFullTransactionId());
 		for (;;)
 		{
 			bool		overrun = false;
+			bool		held = false;
 			Size		got;
 			Size		off = 0;
 
-			got = KyberRingRead(&ring_cursor, ring_buf, KYBER_WORKER_RING_BUF, &overrun);
+			/* Frames a commit not yet flushed held back last time come first: they are older than any in the ring. */
+			if (ring_held > 0)
+			{
+				got = ring_held;
+				ring_held = 0;
+			}
+			else
+				got = KyberRingRead(&ring_cursor, ring_buf, KYBER_WORKER_RING_BUF, &overrun);
 			if (overrun)
 			{
 				catalog_changed = true;
@@ -5890,6 +6134,21 @@ decode_available(void)
 					memcpy(&hdr, ring_buf + off, sizeof(hdr));
 					if (hdr.magic != KYBER_RING_MAGIC || hdr.total_len == 0 || off + hdr.total_len > got)
 						break;
+					/*
+					 * A commit is in the ring once it is visible, and an asynchronous one may not be flushed yet: a crash
+					 * would take it back. As decoding reads only flushed WAL, it and every frame after it wait here until
+					 * it is (a batch's flush, the loss window's flusher, the WAL writer), so that no query is reached by a
+					 * commit the server could forget, and none for a table with a loss window brings its flush forward.
+					 */
+					if ((hdr.dboid == MyDatabaseId || (hdr.flags & KYBER_TXN_FLAG_DDL)) &&
+						!XLogRecPtrIsInvalid(hdr.lsn) && hdr.lsn > flushed && hdr.lsn > (flushed = GetFlushRecPtr(NULL)))
+					{
+						memmove(ring_buf, ring_buf + off, got - off);
+						ring_held = got - off;
+						ring_held_lsn = hdr.lsn;
+						held = true;
+						break;
+					}
 					if (hdr.dboid == MyDatabaseId || (hdr.flags & KYBER_TXN_FLAG_DDL))
 					{
 						XLogRecPtr	ev_lsn = !XLogRecPtrIsInvalid(hdr.lsn) ? hdr.lsn : kyber_insert_end();
@@ -5905,7 +6164,10 @@ decode_available(void)
 						ring_changes_release();
 						ring_commits++;
 						if (batch_open && TransactionIdIsValid(hdr.xid))
-							ring_seen_note(hdr.xid);
+							ring_seen_note(&hdr, changes_ptr, txn_end);
+						/* Its backend published it once it had left the proc array, sent its messages and let go of its locks, so a proof can name it (collect_progress). */
+						if (TransactionIdIsValid(hdr.xid) && !(hdr.flags & KYBER_TXN_FLAG_STANDBY))
+							prove_commit(full_xid(hdr.xid));
 						if (ev_lsn > ring_lsn)
 							ring_lsn = ev_lsn;
 						/* A frame the ring dropped changes of says nothing of what they were. */
@@ -5944,6 +6206,8 @@ decode_available(void)
 						}
 						if (ring_filter_watch != NULL && hdr.dboid == MyDatabaseId && hdr.nchanges > 0 && !(hdr.flags & KYBER_TXN_FLAG_OVERFLOW))
 							ring_filter_watch_hits(&hdr, changes_ptr, txn_end, ev_lsn, &dispatched);
+						if (ring_pending_watch != NULL && hdr.dboid == MyDatabaseId && hdr.nchanges > 0)
+							ring_pending_hits(&hdr, changes_ptr, txn_end, ev_lsn, &dispatched);
 						if (!dlist_is_empty(&ring_coarse_queries) && hdr.dboid == MyDatabaseId && hdr.nchanges > 0 && !(hdr.flags & KYBER_TXN_FLAG_OVERFLOW))
 							ring_coarse_hits(&hdr, changes_ptr, txn_end, ev_lsn, &dispatched);
 						if (hdr.dboid == MyDatabaseId && hdr.nchanges > 0 && !catalog_pending() && !(hdr.flags & KYBER_TXN_FLAG_OVERFLOW))
@@ -6013,21 +6277,35 @@ decode_available(void)
 					off += hdr.total_len;
 				}
 			}
-			if (got == 0 && !overrun)
+			if (held || (got == 0 && !overrun))
 				break;
 			CHECK_FOR_INTERRUPTS();
 		}
+#ifdef KYBER_FAULTS
+		/* The planted bug, as collect_progress's: a commit counts while it is still on its way to the ring, before it has left the proc array. */
+		if (kyber_progress_faults == 1)
+		{
+			uint64		early = KyberRingInflightXid(NULL, MyDatabaseId);
+
+			if (early != 0)
+				prove_commit(early);
+		}
+#endif
 		/*
-		 * Only fast-forward ring_lsn past idle WAL when no backend is between
-		 * RecordTransactionCommit() and AtCommit_KyberRing() — otherwise sync()
-		 * could observe the WAL LSN before the commit's ring frame lands.
+		 * Past the WAL no frame is still to come for: the insert position, or short of it the least position a commit
+		 * not yet in the ring can start at (KyberRingInflightLSN, read after the insert position), so that sync() never
+		 * passes a commit before its frame lands. Commits that never stop, to tables no query reads, hold it back by no
+		 * more than the one each is in.
 		 */
-		if (KyberRingCommitting() == 0)
 		{
 			XLogRecPtr	cur = kyber_insert_end();
+			XLogRecPtr	pending;
 
-			pg_read_barrier();
-			if (KyberRingCommitting() == 0 && KyberRingWritePos() == ring_cursor && cur > ring_lsn)
+			pg_memory_barrier();
+			pending = KyberRingInflightLSN(MyDatabaseId);
+			if (!XLogRecPtrIsInvalid(pending) && pending < cur)
+				cur = pending;
+			if (KyberRingWritePos() == ring_cursor && ring_held == 0 && cur > ring_lsn)
 				ring_lsn = cur;
 		}
 		ring_delta_settle();
@@ -7463,17 +7741,19 @@ batch_begin(MemoryContext batch)
 #endif
 	PushActiveSnapshot(batch_snapshot);
 #if HAVE_KYBER_CORE
-	if (using_core_ring && !dlist_is_empty(&settle_list) &&
-		KyberRingCommitting() == 0 && KyberRingWritePos() == ring_cursor)
+	if (using_core_ring && !dlist_is_empty(&settle_list))
 	{
 		uint64		sxmin = full_xid(batch_snapshot->xmin);
+		/* A transaction of a run's window that has ended can still be on its way to the ring: the least of those. */
+		uint64		pending = KyberRingInflightXid(NULL, MyDatabaseId);
+		bool		read_all = KyberRingWritePos() == ring_cursor;
 		dlist_mutable_iter siter;
 
 		dlist_foreach_modify(siter, &settle_list)
 		{
 			LiveQuery  *sq = dlist_container(LiveQuery, settle_node, siter.cur);
 
-			if (sq->dead || sxmin >= sq->watch_settle_xid)
+			if (sq->dead || (read_all && sxmin >= sq->watch_settle_xid && (pending == 0 || pending >= sq->watch_settle_xid)))
 				clear_settle(sq);
 		}
 	}
@@ -7481,6 +7761,9 @@ batch_begin(MemoryContext batch)
 	empty_caches_for_types(batch_snapshot);
 	flush_async_commits();
 	batch_invalidations = invalidations;
+#if HAVE_KYBER_CORE
+	batch_open = true;
+#endif
 	MemoryContextSwitchTo(batch);
 }
 
@@ -7503,6 +7786,9 @@ is_recovery_conflict(ErrorData *e)
 static void
 batch_end(MemoryContext batch)
 {
+#if HAVE_KYBER_CORE
+	batch_open = false;
+#endif
 	if (in_recovery)
 	{
 		PG_TRY();
@@ -7583,6 +7869,7 @@ static TimestampTz rerun_started = 0;
 static TimestampTz rerun_deadline = 0;
 static int	rerun_limit_ms = 0;
 static const char *rerun_limit_name = NULL;
+static bool rerun_capped = false;	/* that limit is a probe's bound, not a setting's */
 
 /* A run in an ordinary session, kyber.watch_exec's (kyber_session_run_begin): the hooks below hold it to what they hold the worker's runs to. */
 static bool session_rerun = false;
@@ -7676,16 +7963,24 @@ query_share(LiveQuery *q)
 	return tighter(tighter(kyber_rerun_max_share, q->rerun_share), rs ? rs->rerun_share : 0);
 }
 
+/* Its limits, and with `cap_ms` above 0 no longer than that. */
 static void
-arm_rerun_limits(LiveQuery *q)
+arm_rerun_limits_within(LiveQuery *q, int cap_ms)
 {
 	int			ms = query_timeout(q);
 
 	rerun_limit_name = "kyber.rerun_timeout";
+	rerun_capped = false;
 	if (StatementTimeout > 0 && (ms == 0 || StatementTimeout < ms))
 	{
 		ms = StatementTimeout;
 		rerun_limit_name = "statement_timeout";
+	}
+	if (cap_ms > 0 && (ms == 0 || cap_ms < ms))
+	{
+		ms = cap_ms;
+		rerun_limit_name = "a probe's bound";
+		rerun_capped = true;
 	}
 	rerun_query = q;
 	rerun_limit_ms = ms;
@@ -7709,6 +8004,38 @@ arm_rerun_limits(LiveQuery *q)
 		rerun_deadline = TimestampTzPlusMilliseconds(rerun_started, ms);
 		enable_timeouts(timeouts, 2);
 	}
+}
+
+static void
+arm_rerun_limits(LiveQuery *q)
+{
+	arm_rerun_limits_within(q, 0);
+}
+
+/*
+ * A probe's bound on the commit ring. Nothing there weighs a changed row before its probe does, as decoding's terms do,
+ * and a probe by key can read a row its statement's index would have passed over, asking a function of it that takes
+ * years (a jsonpath over deep arrays). Stopped once it has taken a second, or ten of the statement's last runs if that
+ * is longer, the probe gives way to a run, and the query's changes go to runs from then on, until ten of its runs take
+ * longer than the probe did, as a term that takes too long stays a match (decoder.c, TERM_MS). The second is for a probe
+ * that only works out what a run would, a value it takes hundreds of milliseconds to make, which giving way would make
+ * twice.
+ */
+#define PROBE_FLOOR_MS 1000
+#define PROBE_RUN_TIMES 10
+
+static int
+probe_cap_ms(LiveQuery *q)
+{
+	double		run_ms = q->delta != NULL ? q->delta->run_cost / 1000.0 : 0;
+
+	return (int) Min(Max((double) PROBE_FLOOR_MS, PROBE_RUN_TIMES * run_ms), (double) PG_INT32_MAX);
+}
+
+static void
+arm_probe_limits(LiveQuery *q)
+{
+	arm_rerun_limits_within(q, using_core_ring ? probe_cap_ms(q) : 0);
 }
 
 static void
@@ -8028,11 +8355,22 @@ settle_hit(TransactionId xid, void *arg)
 {
 	SettleHit  *h = arg;
 
-	/* Its frame, still to be read, holds every row it wrote of what the run depended on: the settle list takes it to the query from there, as the delta path can (decode_available). */
-	if (h->q->ring_complete_xid != 0 && full_xid(xid) >= h->q->ring_complete_xid && !ring_seen_has(xid))
+	/*
+	 * Its frame holds every row it wrote of what the run depended on. Still to be read, the settle list takes it to the
+	 * query from there, as the delta path can (decode_available). Read in this batch, before the run's WatchLocks were,
+	 * it reaches the query if it wrote a table the run read.
+	 */
+	if (h->q->ring_complete_xid != 0 && full_xid(xid) >= h->q->ring_complete_xid)
 	{
-		h->owed = true;
-		return;
+		RingSeen   *seen = ring_seen_find(xid);
+
+		if (seen == NULL)
+		{
+			h->owed = true;
+			return;
+		}
+		if (!ring_seen_touches(seen, h->q))
+			return;
 	}
 	on_hit(h->q->id, xid, h->lsn, false);
 }
@@ -8047,7 +8385,7 @@ settle_top_xid(TransactionId xid)
 }
 
 bool
-kyber_settle_unshown(const TransactionId *xip, int nxip, uint64 xmax, uint64 after, void (*committed) (TransactionId xid, void *arg), void *arg, bool *rerun)
+kyber_settle_unshown(const TransactionId *xip, int nxip, uint64 xmax, uint64 after, uint64 complete_from, void (*committed) (TransactionId xid, void *arg), void *arg, bool *rerun)
 {
 	bool		in_progress = false;
 	int			xi;
@@ -8072,7 +8410,30 @@ kyber_settle_unshown(const TransactionId *xip, int nxip, uint64 xmax, uint64 aft
 	}
 	if (after > xmax)
 	{
-		if (after - xmax > 1024)
+		if (after - xmax > 1024 && complete_from != 0 && complete_from <= xmax)
+		{
+			HASH_SEQ_STATUS seq;
+			RingSeen   *seen;
+
+			/*
+			 * Too many to look up one by one. Every one of them that writes a table the run read puts the rows in its
+			 * frame (complete_from): a frame still to be read reaches the query through the settle list, and one read
+			 * already is among ring_seen.
+			 */
+			in_progress = true;
+			if (ring_seen != NULL)
+			{
+				hash_seq_init(&seq, ring_seen);
+				while ((seen = hash_seq_search(&seq)) != NULL)
+				{
+					uint64		fx = full_xid(seen->xid);
+
+					if (fx >= xmax && fx < after)
+						committed(seen->xid, arg);
+				}
+			}
+		}
+		else if (after - xmax > 1024)
 		{
 			*rerun = true;
 			in_progress = true;
@@ -8698,15 +9059,20 @@ ring_watch_rel(Oid relid)
 
 /*
  * The first full xid whose ring frame holds every row it writes of the tables the run under way depended on, having
- * the ring watch each: 0 where a table is one the ring keeps no rows of, or the capture could not name them all.
+ * the ring watch each: 0 where a table is one the ring keeps no rows of, or the capture could not name them all. A
+ * function's body runs its plans through the executor the capture watches, so the tables they read are among the run's;
+ * what a body leaves unseen is a table's shape, which a frame's DDL reaches (ring_ddl_reach), not its rows.
  */
 static uint64
 ring_complete_from(void)
 {
 	bool		complete;
+	bool		bodies;
 	List	   *depends = kyber_capture_depends(CurrentMemoryContext, &complete);
 	uint64		from = 1;
 	ListCell   *lc;
+
+	kyber_capture_depends_shape(&complete, &bodies);
 
 	foreach(lc, depends)
 	{
@@ -8792,6 +9158,7 @@ ring_keep_watches(LiveQuery *q, DeltaPlan *seed, bool rescanned)
 		watched[foreach_current_index(lc)] = lfirst_oid(lc);
 	/* Its WatchLocks now cover what this run read, which is everything its result depends on. */
 	q->ring_filter_watched = 0;
+	ring_pending_unlist(q);
 	if (q->delta)
 	{
 		q->delta->nring_probed = 0;
@@ -11176,6 +11543,7 @@ delta_finish(LiveQuery *q, Snapshot snap)
 	MemoryContext old;
 	bool		over;
 	bool		shed;
+	Size		seeds;
 
 	d->outcome = NULL;
 	d->weighed = false;
@@ -11208,7 +11576,11 @@ delta_finish(LiveQuery *q, Snapshot snap)
 	/* What the changes added is counted as a run's rows are: a query that grows past the budget ends, here as at a run, unless letting go of its seeds would keep it under, which it does once this state is out. */
 	budget_charge(q);
 	over = r->nrows > had && budget_limit() > 0 && budget_used() > budget_limit();
-	shed = over && budget_used() - MemoryContextMemAllocated(r->seed_cxt, true) <= budget_limit();
+	seeds = MemoryContextMemAllocated(r->seed_cxt, true);
+#if HAVE_KYBER_CORE
+	seeds += ring_key_bytes(q);
+#endif
+	shed = over && budget_used() - Min(seeds, budget_used()) <= budget_limit();
 	if (over && !shed)
 	{
 		if (wait_for_successor(q, NULL, NIL))
@@ -12393,7 +12765,7 @@ finish_run(LiveQuery *q, RunTurn turn, LiveResult *result, ErrorData *error, Str
 			uint64		after = q->watch_after_xid;
 			SettleHit	hit = {q, !XLogRecPtrIsInvalid(turn.pending) ? turn.pending : (XLogRecPtr) 1, false};
 			XLogRecPtr	recheck_lsn = hit.lsn;
-			bool		need_settle = kyber_settle_unshown(q->xip, q->nxip, q->xmax, after, settle_hit, &hit, &need_rerun);
+			bool		need_settle = kyber_settle_unshown(q->xip, q->nxip, q->xmax, after, q->ring_complete_xid, settle_hit, &hit, &need_rerun);
 
 			if (need_rerun)
 			{
@@ -12476,6 +12848,21 @@ finish_run(LiveQuery *q, RunTurn turn, LiveResult *result, ErrorData *error, Str
 	/*
 	 * Kept before anything goes out, now that the edits are made from the last: one on the delta path keeps its seeds even when nothing changed, and one that left it lets them go. The seeds, a key and sort values a row, are counted as they are kept. They serve only the path, which a run answers without, so a query they take past the budget lets them go and leaves the path, holding its hashes alone, which the budget has room for: it runs from then on, as a query off the path does.
 	 */
+#if HAVE_KYBER_CORE
+	/*
+	 * On the commit ring the path also takes an entry in the ring's index of keys for each row (ring_delta_reindex),
+	 * several times what its seeds take: where the budget has no room for them they are not made, and the query leaves
+	 * the path as it does when its seeds pass the budget (below).
+	 */
+	if (using_core_ring && grew && result->keys && q->delta != NULL && budget_limit() > 0 &&
+		budget_used() - Min(ring_key_bytes(q), budget_used()) + (Size) result->nrows * RING_KEY_BYTES > budget_limit())
+	{
+		result->keys = NULL;
+		q->seeds_over = true;
+		delta_leave(q);
+		budget_charge(q);
+	}
+#endif
 	if (columns || changed || result->keys || (q->result && q->result->seed_cxt))
 	{
 		keep_result(q, result);
@@ -13281,6 +13668,18 @@ run_family(FamilyMember *members, int n, MemoryContext results, instr_time batch
 static bool
 probe_catch_up(bool *advanced, XLogRecPtr upto)
 {
+#ifdef KYBER_FAULTS
+	/* A commit a test makes now is one the batch's snapshot does not show, and the catch-up below reads. The activity counts the stops. */
+	if (!in_recovery && kyber_catch_up_pause > 0)
+	{
+		static int	pauses = 0;
+		char		activity[64];
+
+		snprintf(activity, sizeof(activity), "kyber.catch_up_pause %d", ++pauses);
+		pgstat_report_activity(STATE_RUNNING, activity);
+		DirectFunctionCall1(pg_sleep, Float8GetDatum(kyber_catch_up_pause / 1000.0));
+	}
+#endif
 #if HAVE_KYBER_CORE
 	if (using_core_ring)
 	{
@@ -13289,14 +13688,14 @@ probe_catch_up(bool *advanced, XLogRecPtr upto)
 
 		if (catalog_pending())
 			return false;
-		/* Every commit visible in the batch's snapshot has incremented committing before becoming visible; wait briefly until its ring frame lands. */
-		while (KyberRingCommitting() > 0 && spins < 500)
+		/* Every commit the batch's snapshot shows marked its slot before it could show it (KyberRingInflightXid); wait briefly for the frames of those still on their way. Commits it does not show are no probe's. */
+		while (KyberRingInflightXid(batch_snapshot, MyDatabaseId) != 0 && spins < 500)
 		{
 			CHECK_FOR_INTERRUPTS();
 			pg_usleep(100);
 			spins++;
 		}
-		if (KyberRingCommitting() > 0)
+		if (KyberRingInflightXid(batch_snapshot, MyDatabaseId) != 0)
 			return false;
 		decode_available();
 		*advanced = ring_cursor != before;
@@ -14187,7 +14586,6 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 		INSTR_TIME_SET_CURRENT(prepare_started);
 		enter_role(q, &save_user, &save_sec);
 		apply_settings(q);
-		arm_rerun_limits(q);
 		/* What a capture sets is what every plan of a run is made under, this one's and the generic plan's among them. */
 		kyber_capture_begin();
 #ifdef KYBER_FAULTS
@@ -14201,6 +14599,8 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 			elog(ERROR, "kyber: a planted fault: a query of this probe left the path");
 		}
 #endif
+		/* Armed after a test's pause, which is no time the probe spent. */
+		arm_probe_limits(q);
 		AcceptInvalidationMessages();
 		if (!kept_verified(k))
 			verify_kept_types(q, cxt, invalidations);
@@ -14507,7 +14907,7 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 			/* A member a family probe answered has its rows: its merge runs under the limits the pass ran under. */
 			if (m != q && !fam)
 			{
-				arm_rerun_limits(m);
+				arm_probe_limits(m);
 				for (j = 0; j < nidentity; j++)
 					(void) set_config_option(m->settings[identity[j]], m->settings[identity[j] + 1], PGC_USERSET, PGC_S_SESSION, GUC_ACTION_LOCAL, true, ERROR, false);
 				for (j = 0; j < m->nptypes; j++)
@@ -14683,7 +15083,8 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 						sqd = CreateQueryDesc(sstmt, q->query, GetActiveSnapshot(), InvalidSnapshot, &sdest.pub, sparams, NULL, 0);
 						ExecutorStart(sqd, EXEC_FLAG_REWIND);
 #ifdef KYBER_FAULTS
-						if (!using_core_ring && sec_probe_faults_left > 0)
+						/* With the nested frame pushed, or on the commit ring the primary probe's capture paused. */
+						if (sec_probe_faults_left > 0)
 						{
 							sec_probe_faults_left--;
 							elog(ERROR, "kyber: a planted fault inside a secondary probe");
@@ -15312,6 +15713,9 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 		blocked = met_lock_timeout(e, rerun_started);
 		if (!blocked)
 			elog(DEBUG1, "kyber: a probe gave way to a run: %s", e->message);
+		/* Past its bound on the commit ring: the query's changes run until its runs grow past it (probe_cap_ms). */
+		if (rerun_capped && e->sqlerrcode == ERRCODE_QUERY_CANCELED && rerun_deadline != 0 && GetCurrentTimestamp() >= rerun_deadline && failed->delta != NULL)
+			failed->delta->probe_overran_ms = rerun_limit_ms;
 		/* A family probe's own error, not a lock's or an invalidation's: its statement's queries are probed one at a time from now on, each with its own error. */
 		if (family_running && !blocked && !probe_met_invalidation && !(in_recovery && is_recovery_conflict(e)) && k->delta != NULL)
 			kyber_delta_family_unusable(k->delta);
@@ -15695,10 +16099,10 @@ run_batch(void)
 		MemoryContextSwitchTo(old);
 	}
 	/*
-	 * A probe shows what the snapshot shows: every commit it shows must have reached its queries, or a state would hold half of one. So must a run, to name every commit it shows, and for its results to reach a client with the other queries that commit reached (joins_turn). The core's ring waits for commits on their way, so without a probe it leaves them to name_late and the next pass.
+	 * A probe shows what the snapshot shows: every commit it shows must have reached its queries, or a state would hold half of one. So must a run, to name every commit it shows, and for its results to reach a client with the other queries that commit reached (joins_turn). On the commit ring the wait is for the frames of commits the snapshot shows that are still on their way, which their slots name (KyberRingInflightXid), and is brief.
 	 */
 	batch_caught_up = false;
-	if (!in_recovery && (will_probe || !using_core_ring))
+	if (!in_recovery)
 	{
 		bool		advanced = false;
 
@@ -16214,17 +16618,24 @@ collect_progress(void)
 				LockRelease(&tag, ShareLock, true);
 			}
 		}
-		if (x > visible_commits.newest)
-		{
-			uint64		d = x - visible_commits.newest;
-
-			visible_commits.mask = d >= KYBER_PROOF_BITS ? 0 : visible_commits.mask << d;
-			visible_commits.newest = x;
-		}
-		if (visible_commits.newest - x < KYBER_PROOF_BITS)
-			visible_commits.mask |= UINT64CONST(1) << (visible_commits.newest - x);
+		prove_commit(x);
 	}
 	pending->n = kept;
+}
+
+/* A commit finished, for the next proof to name. */
+static void
+prove_commit(uint64 x)
+{
+	if (x > visible_commits.newest)
+	{
+		uint64		d = x - visible_commits.newest;
+
+		visible_commits.mask = d >= KYBER_PROOF_BITS ? 0 : visible_commits.mask << d;
+		visible_commits.newest = x;
+	}
+	if (visible_commits.newest - x < KYBER_PROOF_BITS)
+		visible_commits.mask |= UINT64CONST(1) << (visible_commits.newest - x);
 }
 
 /* Whether a message on functions since the last sweep was for this function. */
@@ -17395,6 +17806,7 @@ kyber_worker_main(Datum arg)
 	my_db->sub_floors_all = true;
 	my_db->sync_wanted = InvalidXLogRecPtr;
 	my_db->slot = SLOT_NONE;
+	my_db->gear = 0;
 	my_db->failure[0] = '\0';
 	sync_read = sync_done = my_db->sync_done = my_db->sync_asked;
 	my_db->ncoarse = 0;
@@ -17577,8 +17989,11 @@ kyber_worker_main(Datum arg)
 
 			if (next_due != 0)
 				wait = Min(wait, Max((next_due - GetCurrentTimestamp() + 999) / 1000, 1));
+			/* A frame waits for its commit's flush, which may be the WAL writer's, and which wakes nothing here. */
+			if (ring_held > 0)
+				wait = Min(wait, POLL_WAIT_MS);
 			ConditionVariablePrepareToSleep(KyberRingCV());
-			if (KyberRingWritePos() > ring_cursor)
+			if (KyberRingWritePos() > ring_cursor || (ring_held > 0 && ring_held_lsn <= GetFlushRecPtr(NULL)))
 			{
 				ConditionVariableCancelSleep();
 				continue;

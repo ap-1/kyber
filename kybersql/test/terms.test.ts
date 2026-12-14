@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { Postgres } from "./reference/index.ts";
-import { dropWithWorker, liveSkip, sleep } from "./helpers.ts";
+import { dropWithWorker, liveSkip, onRing, sleep } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skip = await liveSkip(url);
@@ -12,7 +12,7 @@ describe("a read set's terms in the worker's session", { skip }, () => {
   const db = url ? Object.assign(new URL(url), { pathname: `/${name}` }).href : "";
   const admin = new Postgres(url!, { max: 1 });
   const sql = new Postgres(db, { max: 6 });
-  const server = async () => JSON.parse(((await sql.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s) as { reruns: number; deltas: number; coarse_queries: { statement: string }[] };
+  const server = async () => JSON.parse(((await sql.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s) as { reruns: number; deltas: number; probes: number; coarse_queries: { statement: string }[] };
   const worker = async () => ((await admin.query<{ pid: number }>(`select pid from pg_stat_activity where datname = '${name}' and backend_type = 'kyber worker'`)) as { pid: number }[]).map((r) => r.pid);
   const drop = async () => {
     await admin.query(`select pg_terminate_backend(pid) from pg_stat_activity where datname = '${name}' and backend_type = 'kyber worker'`);
@@ -64,6 +64,12 @@ describe("a read set's terms in the worker's session", { skip }, () => {
         await live.sync();
         assert.deepEqual(live.data, [{ id: 9001 }], "the row is in the result under the query's time zone");
         assert.deepEqual(live.data, await there.query(text, params));
+        if (await onRing(sql)) {
+          // On the commit ring a write reaches the query by the index pages its scan locked, which read no setting, and its filter leaves the comparison out: nothing is read whole.
+          await live.sync();
+          assert.equal((await server()).coarse_queries.some((q) => q.statement === text), false, "not reported among the queries that read a table whole");
+          return;
+        }
         // The comparison reads TimeZone, so it is no term of the read set: the query watches the table whole, and is reported so, once the worker has counted it.
         let reported = false;
         for (let i = 0; i < 100 && !reported; i++) {
@@ -190,6 +196,18 @@ describe("a read set's terms in the worker's session", { skip }, () => {
       await large.sync();
       assert.deepEqual((await server()).coarse_queries.filter((q) => q.statement === text), [], "each reads its index by a term");
       const before = (await server()).reruns;
+      if (await onRing(sql)) {
+        // On the commit ring no term is asked. A new row waits in the index's pending list until a vacuum, and every scan locks that list whole, so each insert runs both queries, and each run decides.
+        for (const [i, row] of [[1, [5001, 5002, 5003]], [2, numbers(2000).map((n) => n + 5000)]] as const) {
+          await sql.query("insert into js values ($1, $2::jsonb)", [9000 + i, JSON.stringify(row)]);
+          await small.sync();
+          await large.sync();
+          assert.equal((await server()).reruns - before, 2 * i, `insert ${i} ran both queries`);
+        }
+        assert.deepEqual(small.data, []);
+        assert.deepEqual(large.data, []);
+        return;
+      }
       // A row of a few bytes: 10 kB of parameter against it is within what a term may be given.
       await sql.query("insert into js values (9001, $1::jsonb)", [JSON.stringify([5001, 5002, 5003])]);
       await small.sync();
@@ -224,6 +242,22 @@ describe("a read set's terms in the worker's session", { skip }, () => {
       await live.sync();
       assert.deepEqual((await server()).coarse_queries.filter((q) => q.statement === text), [], "it reads its index by a term");
       const before = (await server()).reruns;
+      if (await onRing(sql)) {
+        // On the commit ring no term is asked: a new row waits in the index's pending list, which every scan locks whole, so each insert runs the query, and the run asks the index, where the row holds no 2.
+        // The probe beside each run asks by the row's key, so it asks the function of the deep row, where the index would not: it gives way to the run at its bound, a second, and from then on the query's changes run with no probe, as a term that took too long stays a match.
+        const probes: number[] = [];
+        for (const [i, row] of [[1, "[5]"], [2, `${"[".repeat(100)}1${"]".repeat(100)}`], [3, "[6]"]] as const) {
+          const was = (await server()).probes;
+          await sql.query("insert into held_up values ($1, $2::jsonb)", [9000 + i, row]);
+          await live.sync({ timeout: 5_000 });
+          assert.equal((await server()).reruns - before, i, `insert ${i} ran the query`);
+          probes.push((await server()).probes - was);
+        }
+        assert.deepEqual(probes, [1, 0, 0], "the deep row's probe gave way, uncounted, and the row after it ran with none");
+        assert.deepEqual(live.data, []);
+        await by.alive();
+        return;
+      }
       // A row of a few bytes: the term is asked, says it is no match, and nothing runs.
       await sql.query("insert into held_up values (9001, '[5]')");
       await live.sync();

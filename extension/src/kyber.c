@@ -87,10 +87,12 @@ int			kyber_standby_pause = 0;
 int			kyber_decode_pause = 0;
 /* How long, in ms, a primary's worker stops before each batch transaction's snapshot: a commit that lands after decoding and before the snapshot, made certain. */
 int			kyber_snapshot_pause = 0;
+/* How long, in ms, a primary's worker stops after a batch's snapshot, before it reads what came since to catch up with it: a commit the snapshot does not show and the batch reads, made certain. */
+int			kyber_catch_up_pause = 0;
 bool		kyber_catching_up = false;
 /* How many probes, after the worker starts or reloads, find a query they were to work out off the path, as a run earlier in the batch can leave it, and give way. */
 int			kyber_probe_faults = 0;
-/* How many secondary probes, after the worker starts or reloads, raise an error while the nested capture frame is pushed. */
+/* How many secondary probes, after the worker starts or reloads, raise an error while the nested capture frame is pushed (on the commit ring, the primary probe's capture paused). */
 int			kyber_sec_probe_faults = 0;
 /* How long, in ms, a check waits after it counts the invalidations it has taken in, before its run: an invalidation that meets the check, made certain. */
 int			kyber_check_pause = 0;
@@ -247,6 +249,10 @@ _PG_init(void)
 							"A build for tests only: how long, in ms, a primary's worker stops before each batch transaction's snapshot.",
 							"Lets a test commit something after the worker last decoded and before the batch's snapshot, which its runs then show. Never in a release build.",
 							&kyber_snapshot_pause, 0, 0, PG_INT32_MAX, PGC_SUSET, GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE, NULL, NULL, NULL);
+	DefineCustomIntVariable("kyber.catch_up_pause",
+							"A build for tests only: how long, in ms, a primary's worker stops after a batch's snapshot, before it reads what came since to catch up with it.",
+							"Lets a test commit something the batch's snapshot does not show and the batch then reads, before its runs. Never in a release build.",
+							&kyber_catch_up_pause, 0, 0, PG_INT32_MAX, PGC_SUSET, GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE, NULL, NULL, NULL);
 	DefineCustomIntVariable("kyber.probe_pause",
 							"A build for tests only: how long, in ms, the worker waits after a batch's snapshot before its probes look at the catalog.",
 							"Lets a test commit something between the two, as a busy server can. Never in a release build.",
@@ -256,7 +262,7 @@ _PG_init(void)
 							"Takes a query off the delta path in the middle of a batch on purpose, as a run that keeps no seed does. Never in a release build.",
 							&kyber_probe_faults, 0, 0, PG_INT32_MAX, PGC_SUSET, GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE, NULL, NULL, NULL);
 	DefineCustomIntVariable("kyber.sec_probe_faults",
-							"A build for tests only: how many secondary probes, after the worker starts or reloads, raise an error while the nested capture frame is pushed.",
+							"A build for tests only: how many secondary probes, after the worker starts or reloads, raise an error while the nested capture frame is pushed (on the commit ring, the primary probe's capture paused).",
 							"Exercises nested capture unwinding on secondary-probe error. Never in a release build.",
 							&kyber_sec_probe_faults, 0, 0, PG_INT32_MAX, PGC_SUSET, GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE, NULL, NULL, NULL);
 	DefineCustomIntVariable("kyber.check_pause",
