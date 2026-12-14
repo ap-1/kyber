@@ -63,10 +63,13 @@ Postgres keeps some things for a process's whole life: the time zones it loaded,
 - **Taught by:**
   - A subscriber naming a new time zone spelling each time filled the worker's budget for good (95d3a7e).
   - A worker full of such memory refused every new live query until it restarted (adac44e).
-- **Taught by** (the same in Kyber's own lists): a read set learned the key of every row a commit brought into its range, and for a statement on the path by group nothing took a key away again: 57 bytes an insert, for as long as the query lived. A review caught it before it shipped.
+- **Taught by** (the same in Kyber's own lists):
+  - A read set learned the key of every row a commit brought into its range, and for a statement on the path by group nothing took a key away again: 57 bytes an insert, for as long as the query lived. A review caught it before it shipped.
+  - On the commit ring, the index of each query's row keys takes several times what its seeds take, and no budget counted it. A worker past its budget shed nothing for it (7693624d).
 - **Check:**
   - For each value from a subscriber that Postgres looks up or loads (a zone, a setting, a function), name what bounds how many distinct values there can be.
   - For each list of Kyber's that a commit adds to, name what removes from it, or what bounds it (`DRel.nlearned`).
+  - Whatever the worker keeps for one query is charged to that query (`budget_charge`, `ring_key_bytes`), and a run that would pass the budget leaves the path before it builds any of it.
 
 ### Shared memory an area keeps after a free
 
@@ -124,12 +127,14 @@ Decoding is every live query's, and `kyber.rerun_timeout` does not apply to it. 
   - A read set's term was called with no limit as a commit was decoded. One `jsonb` array of 40,000 numbers held against another took 10 s in a call that takes no cancel, and a `jsonpath` of ten `.**` steps over a row of 100 nested arrays, 201 bytes, was asked for about 10^13 items. Every live query of the database waited behind it.
   - Counted as a match, the nested row went to the delta path's probe, which called the same function on it in the executor for the whole of `kyber.rerun_timeout`.
   - The first test of the size limit measured a run. With 2,001 keys to look up, the planner read the table by its primary key, no term was recorded, and the test failed on both builds for that reason.
+  - On the commit ring no plugin presumes the match, and a probe called the same `jsonpath` term for the whole of `kyber.rerun_timeout` on every change. A probe there now has a bound of its own (7693624d). Its first floor, 100 ms, sent a probe that reads a 100 MB value to a run on every change.
 - **Check:**
   - For each call the plugin makes with a subscriber's value or function, name what bounds its time: the size it is given (`TERM_WORK`), or a limit whose cancel the function takes (`TERM_MS`).
   - A limit that lets cancels through holds them off again on every way out, and takes back a cancel that no call took (`term_stop`).
   - A cancel that is not the limit's marks no term. In the worker it is dropped, as any cancel outside a rerun is, and the row counts as a match. In any other session it is passed on.
   - A match the plugin presumes goes to a run and never to a probe (`term_presumed`). A probe asks about the one row by its key, where a run's index decides which rows the function sees.
   - A test of a term's limit first asserts that its query has the term: its statement is not among `coarse_queries` in `kyber.server()`.
+  - A probe on the commit ring runs within `probe_cap_ms`: ten times its statement's last run, and at least a second. One that passes it gives way to a run, and the query's changes run until its runs take longer than that (`probe_overran_ms`).
 
 ### Spinlocks and shared references
 
@@ -253,6 +258,28 @@ A commit's record is flushed, and decoded, before the commit shows in any snapsh
   - Whatever `finish_run` creates or resets after `kyber_decoder_set` reads `q->txids`, which holds the commits that call reported.
   - A new mark for what only a run can answer is kept where a query not yet on the delta path still sees it, or is set again when the query joins the path (`delta_register`).
 
+### Commits on their way to the commit ring
+
+On the commit ring, a commit shows in snapshots once it leaves the proc array, and publishes its frame after that. A batch's snapshot can show a commit whose frame the worker has not read.
+
+- **Taught by:**
+  - A batch read the ring before its runs only when it probed. A run in any other batch showed commits whose frames came after it, and named none of them (7693624d).
+  - A rebase kept the read of `batch_open` and lost its setters, so no frame read during a batch counted as read in it. The settle step waited for such a frame as if it were still to come. Its change never reached a query whose run had not shown it (7693624d).
+  - Every commit in flight held back every database's position. A commit that one database's synchronous standby held back stalled `sync()` in all of them (7693624d).
+- **Check:**
+  - Code that acts on the frames read so far says how it covers commits the snapshot shows whose frames are still on their way (`KyberRingInflightXid`, `probe_catch_up`).
+  - A frame read while a batch is open is recorded with the tables it wrote (`ring_seen_note`), and the settle step asks whether it wrote what the run read.
+  - A commit's slot names its database, or no database where its frame can reach another database's queries: a catalog change, or a prepared transaction.
+
+### A commit's position and its flush
+
+`RecordTransactionCommit` resets `XactLastRecEnd`, and an asynchronous commit shows in snapshots before its record is flushed. A live query shows a commit only once it is flushed, as logical decoding reads only what is.
+
+- **Taught by:** every frame on the commit ring carried position 0, because the patch read `XactLastRecEnd` after the commit had reset it. The worker also read an asynchronous commit's frame before its flush, so a batch flushed a commit before its table's loss window ended (7693624d).
+- **Check:**
+  - A position taken for a commit after `RecordTransactionCommit` is `XactLastCommitEnd`.
+  - A frame whose commit is not flushed waits in the worker, and nothing after it is read (`ring_held`).
+
 ### What a probe reads
 
 A later change to anything a probe read must reach its query, as a change to what its last run read does. On logical decoding, the probe's capture extends the query's read set. On the commit ring, a run's WatchLocks cover what that run read, and a probe records none.
@@ -278,11 +305,13 @@ On the commit ring, a change reaches a query through the WatchLocks its last run
     - An index scan that found nothing locks the index alone, so its table looked unread.
     - A family's runs were captured as on logical decoding, with no filter and no whole tables, and a hash join came out wrong.
   - The shared table of WatchLocks filled, and a run kept only the locks that fit. Its query heard part of what it read (c01e9e58).
+  - A WatchLock is on the row version its run read. A commit to that row sent the query to a run, and the next commit to the row wrote a version no lock was on. The run that showed that commit never named it (7693624d).
 - **Check:**
   - A new kind of scan, or a scan run again, says what it locks: rows, pages, the table or nothing (`kyber_capture_whole_rels`).
   - A caller of `KyberWatchCommitRecord` handles -1, which means some locks found no room: the worker hears the run's tables whole (`ring_coarse_hits`), and `kyber.watch_exec` refuses.
   - A table is compared with a run's tables (`watched_rels`) as the table, never its index.
   - A row the filter refuses keeps its key until the next run wherever the scan could have read it (`hybrid_filter_read`).
+  - Until a query's next run takes WatchLocks, every change to a table its last run read names its commit to it (`ring_pending_watch`).
 
 ## Values and arguments
 
