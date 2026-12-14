@@ -21,17 +21,6 @@ const PROJECT_JSON = {
 const OUTPUT_CONFIG = {
   version: 3,
   routes: [
-    // Pre-launch: redirect kybersql.com to the GitHub repo until launch.
-    // Remove this block (and the matching rule in site/vercel.json) and redeploy to open the site.
-    {
-      src: '^/(.*)$',
-      has: [{ type: 'host', value: 'kybersql.com' }],
-      status: 302,
-      headers: {
-        location: 'https://github.com/reylosql/kyber',
-        'cache-control': 'no-store',
-      },
-    },
     {
       src: '^/assets/(.*)$',
       headers: { 'cache-control': 'public, max-age=31536000, immutable' },

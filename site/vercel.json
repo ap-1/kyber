@@ -3,20 +3,6 @@
   "outputDirectory": "build/client",
   "routes": [
     {
-      "src": "^/(.*)$",
-      "has": [
-        {
-          "type": "host",
-          "value": "kybersql.com"
-        }
-      ],
-      "status": 302,
-      "headers": {
-        "Location": "https://github.com/reylosql/kyber",
-        "Cache-Control": "no-store"
-      }
-    },
-    {
       "src": "^/(docs)?$",
       "has": [
         {
