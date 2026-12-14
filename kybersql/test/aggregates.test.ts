@@ -2,14 +2,18 @@
 // one its new row joined, and each group's row is read again for that group alone (a group probe) or made from
 // aggregate states the worker keeps, moved by Postgres's own transition functions (kept). Which statements take
 // which, what each kind of change costs, and that every state is a fresh run's. Databases of their own, so that
-// the worker's counters count these tests alone and each setting meets no other test.
+// the worker's counters count these tests alone and each setting meets no other test. With KYBER_TEST_LIVE also
+// set, the oracles alone run, watched on that standby of the server.
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { Postgres } from "../src/index.ts";
 import { dropWithWorker, liveSkip, randomFrom, sleep } from "./helpers.ts";
+import { standbyFor } from "./standby.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skip = await liveSkip(url);
+const onStandby = Boolean(process.env.KYBER_TEST_LIVE);
+const primaryOnly = skip || (onStandby && "KYBER_TEST_LIVE runs the oracles alone");
 
 type Server = { queries: number; reruns: number; deltas: number; delta_queries: number; delta_checks: number; delta_mismatches: number; delta_revalidations: number; delta_breaks: number; probes: number; maintained: number; folds: number; member_seeds: number; whole_folds: number; probation_passes: number; probation_failures: number; off_path: number; off_path_statements: { statement: string; why: string }[] };
 type Live = { data: unknown; repairCount: number; sync(options?: { timeout?: number }): Promise<void>; close(): Promise<void> };
@@ -18,8 +22,10 @@ type Identity = "default" | "full" | "index";
 /** A database of its own with these settings, its tables, and the worker's figures. */
 function database(name: string, settings: Record<string, string | number>) {
   const admin = new Postgres(url!, { max: 1 });
-  const sql = new Postgres(url ? Object.assign(new URL(url), { pathname: `/${name}` }).href : "", { max: 4 });
-  const server = async () => JSON.parse(((await sql.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s) as Server;
+  const at = url ? Object.assign(new URL(url), { pathname: `/${name}` }).href : "";
+  const replica = url ? standbyFor(at) : undefined;
+  const sql = new Postgres(at, { max: 4, ...(replica && { watchUrl: replica.url }) });
+  const server = async () => JSON.parse(((await (replica?.worker ?? sql).query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s) as Server;
   const drop = async () => {
     await admin.query(`select pg_terminate_backend(pid) from pg_stat_activity where datname = '${name}' and backend_type = 'kyber worker'`);
     for (let i = 0; i < 100 && (await admin.query(`select 1 from pg_replication_slots where database = '${name}' and active`)).length > 0; i++) await sleep(50);
@@ -33,10 +39,12 @@ function database(name: string, settings: Record<string, string | number>) {
     const [{ core, mode }] = (await sql.query<{ core: string; mode: string | null }>("select kyber.core_info() as core, current_setting('kyber.core_mode', true) as mode")) as [{ core: string; mode: string | null }];
     here.ring = JSON.parse(core).core_hooks === true && mode !== "logical";
     for (const [setting, value] of Object.entries(settings)) await sql.query(`alter database ${name} set ${setting} = ${value}`);
+    await replica?.replayed(sql);
   };
   const end = async () => {
     try {
       await sql.end();
+      await replica?.worker.end();
       await drop();
     } finally {
       await admin.end();
@@ -57,6 +65,7 @@ function database(name: string, settings: Record<string, string | number>) {
     }
     await sql.query(`insert into ${t} (id, room, who, n, amt, f, price) select g, g % 20, 'u' || (g % 7), g % 13, (g % 5) + 0.5, g * 1.5, (g % 9) / 4.0 from generate_series(1, 2000) g`);
     await sql.query(`analyze ${t}`);
+    await replica?.replayed(sql);
     return t;
   };
   /** A query's subscription is dropped by the worker's next pass: the next statement's counts start from none. */
@@ -191,7 +200,7 @@ async function fuzz(db: ReturnType<typeof database>, t: string, rounds: number, 
   for (const live of lives) await live.close();
 }
 
-describe("aggregates on the delta path", { skip }, () => {
+describe("aggregates on the delta path", { skip: primaryOnly }, () => {
   const db = database("kyber_test_aggregates", {
     // The worker holds its results against runs each second.
     "kyber.delta_check_seconds": 1,
@@ -895,7 +904,7 @@ describe("aggregates under the settings a server starts with: probation, checks 
     });
 });
 
-describe("aggregates off the path, and a membership map past its limit", { skip }, () => {
+describe("aggregates off the path, and a membership map past its limit", { skip: primaryOnly }, () => {
   const off = database("kyber_test_aggregates_off", { "kyber.delta_aggregates": "off", "kyber.delta_probation": 0 });
   const capped = database("kyber_test_aggregates_capped", { "kyber.delta_members": 500, "kyber.delta_probation": 0, "kyber.delta_scrub_share": 0 });
   before(async () => {

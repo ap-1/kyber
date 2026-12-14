@@ -2310,6 +2310,7 @@ typedef struct DeltaQuery
 	KyberMembers *members;		/* which group each of its rows is in, where the log does not say an old row's (maintain.c); NULL for none held */
 	bool		want_members;	/* a change of its met an old row whose group nothing said: its next run is followed by the statement that makes them */
 	bool		seed_due;		/* that run was in this batch */
+	uint64		seed_snapshot;	/* the snapshot that run registered at (snapshot_number): on a standby, the seeding reads at it or not at all */
 	bool		members_full;	/* they passed kyber.delta_members, or met a row they could not hold: no more are made */
 	int			seed_failures;	/* times the statement that makes them failed */
 	DeltaPlan  *members_plan;	/* the classification they were made under */
@@ -9687,7 +9688,7 @@ corr_wanted(LiveQuery *q)
 {
 	DeltaQuery *d = q->delta;
 
-	if (!d->want_corr || d->corr_full || kyber_delta_members <= 0 || in_recovery || q->kept == NULL || q->kept->delta == NULL)
+	if (!d->want_corr || d->corr_full || kyber_delta_members <= 0 || q->kept == NULL || q->kept->delta == NULL)
 		return false;
 	for (int s = 0; s < kyber_delta_nsec(q->kept->delta); s++)
 		if (d->corr[s] == NULL && d->corr_on[s] && kyber_delta_sec_mappable(q->kept->delta, s))
@@ -9712,7 +9713,8 @@ members_due(LiveQuery *q, bool members, bool corr)
 			kyber_members_free(d->corr[s]);
 			d->corr[s] = NULL;
 		}
-	d->seed_due = (d->members == NULL && d->want_members && !d->members_full && kyber_delta_members > 0 && !in_recovery && q->kept != NULL && kyber_delta_remembers(q->kept->delta)) || corr_wanted(q);
+	d->seed_due = (d->members == NULL && d->want_members && !d->members_full && kyber_delta_members > 0 && q->kept != NULL && kyber_delta_remembers(q->kept->delta)) || corr_wanted(q);
+	d->seed_snapshot = snapshot_number;
 }
 
 /*
@@ -11017,6 +11019,8 @@ standby_caught_up(MemoryContext batch, Snapshot *snap)
 	if (!RecoveryInProgress() || !probe_catch_up(&advanced, batch_replay_end) || dctx->reader->EndRecPtr < batch_replay_end)
 		return false;
 	caught_up_snapshot = snapshot_number;
+	/* A run registered at it may keep its query's members (members_follow), as on a primary. */
+	batch_caught = *snap;
 	return true;
 }
 #endif
@@ -15207,7 +15211,9 @@ run_batch(void)
 		}
 		run_alone(q, run, &snap, &wrote);
 	}
-	/* The queries whose runs in this batch are to be followed by the making of their members: at the batch's snapshot still, which is their runs'. One the run left owing another run is seeded after that one. */
+	/*
+	 * The queries whose runs in this batch are to be followed by the making of their members: at the batch's snapshot still, which is their runs'. One the run left owing another run is seeded after that one. On a standby a batch can have taken another snapshot since a run (run_batch's turns), and then that run's query is seeded after a later one; so can a turn a run left something in that only a rollback undoes.
+	 */
 	foreach(lc, dirty)
 	{
 		LiveQuery  *q = lfirst(lc);
@@ -15215,7 +15221,9 @@ run_batch(void)
 		if (q->dead || q->delta == NULL || !q->delta->seed_due)
 			continue;
 		q->delta->seed_due = false;
-		if (!q->delta->rerun && q->kept != NULL && q->kept->delta != NULL && q->result != NULL && q->result->keys != NULL && !in_recovery && (kyber_delta_remembers(q->kept->delta) || corr_wanted(q)))
+		if (in_recovery && (q->delta->seed_snapshot != snapshot_number || kyber_turn_tainted))
+			continue;
+		if (!q->delta->rerun && q->kept != NULL && q->kept->delta != NULL && q->result != NULL && q->result->keys != NULL && (kyber_delta_remembers(q->kept->delta) || corr_wanted(q)))
 			(void) probe_prepare(q->kept, q, snap, batch, true);
 	}
 	/* Whatever the caps left is computed again in a later batch: this batch's memory goes. */

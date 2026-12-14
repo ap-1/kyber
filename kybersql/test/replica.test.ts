@@ -33,7 +33,7 @@ const initdb = (dir: string) => {
 };
 const version = bin ? Number(run("pg_config", "--version").match(/PostgreSQL (\d+)/)![1]) : 0;
 
-type State = { preloaded: boolean; standby: boolean; enabled: boolean; worker: number; epoch: number; queries: number; subscriptions: number; reruns: number; families: number; deltas: number; probes: number; probation_passes: number; probation_failures: number; delta_mismatches: number; delta_checks: number; conflicts: number; replay_waits: number; replay_misses: number; reruns_alone?: number; batches: number; turns: number };
+type State = { preloaded: boolean; standby: boolean; enabled: boolean; worker: number; epoch: number; queries: number; subscriptions: number; reruns: number; families: number; deltas: number; probes: number; probation_passes: number; probation_failures: number; delta_mismatches: number; delta_checks: number; conflicts: number; replay_waits: number; replay_misses: number; batches: number; turns: number; member_seeds: number };
 /** The worker's state; on a standby with a conflict going on, any statement may be cancelled, this one too. */
 const server = async (sql: Postgres): Promise<State> => {
   for (let i = 0; ; i++) {
@@ -414,10 +414,12 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
     await sql.end();
   });
 
-  test("a standby keeps an aggregate's groups: each change moves its group's row, and every result is a run's", async () => {
+  // Under the default replica identity an update's or a delete's old row names only its key, so the worker finds its group in a map of rows to groups it makes after a run, at that run's snapshot.
+  for (const identity of ["full", "default"])
+  test(`a standby keeps an aggregate's groups under replica identity ${identity}: each change moves its group's row, and every result is a run's`, async () => {
     const sql = client(primaryUrl, { max: 4, watchUrl: standbyUrl });
     await sql.query("create table tallies (id int primary key, owner int not null, n int not null)");
-    await sql.query("alter table tallies replica identity full");
+    if (identity === "full") await sql.query("alter table tallies replica identity full");
     await sql.query("insert into tallies select g, g % 10, g from generate_series(1, 1000) g");
     const text = "select owner, count(*)::int4 as c, sum(n)::int4 as s, max(n) as hi from tallies where owner < $1 group by owner order by owner";
     const live = await sql.watch<{ owner: number; c: number; s: number; hi: number }>(text, [8], { key: (r) => r.owner });
@@ -431,11 +433,44 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
     }
     const after = await server(standby);
     assert.ok(after.deltas > before.deltas, "changes applied without a run");
+    if (identity === "default") assert.ok(after.member_seeds > before.member_seeds, "a map of rows to groups made on the standby");
     assert.equal(after.probation_failures, 0);
     assert.equal(after.delta_mismatches, 0);
     assert.equal(live.repairCount, 0);
     await live.close();
     await sql.query("drop table tallies");
+    await sql.end();
+  });
+
+  // A sublink's table correlated on a column outside its replica identity: an update's or a delete's old row names only its key, so the worker finds the value it had in a map of the table it makes after a run, at that run's snapshot.
+  test("a standby maps a sublink's table: an update or a deletion the log names by key alone probes, and every result is a run's", async () => {
+    const sql = client(primaryUrl, { max: 4, watchUrl: standbyUrl });
+    await sql.query("create table sl_items (id int primary key, owner int not null, g int)");
+    await sql.query("create index on sl_items (g)");
+    await sql.query("create table sl_notes (id int primary key, g int, v int not null)");
+    await sql.query("create index on sl_notes (g)");
+    await sql.query("insert into sl_items select x, x % 4, x % 10 from generate_series(1, 200) x");
+    await sql.query("insert into sl_notes select x, x % 10, x from generate_series(1, 40) x");
+    await sql.query("analyze sl_items, sl_notes");
+    const text = "select id, g from sl_items i where owner = 1 and exists (select 1 from sl_notes n where n.g = i.g and n.v > 30) order by id";
+    // Read whole, by a hash: the read set holds the rows the sublink's filter returned, and the map follows every change that reaches the query.
+    const live = await sql.as({ settings: { enable_nestloop: "off", enable_mergejoin: "off" } }).watch<{ id: number; g: number }>(text, []);
+    const before = await server(standby);
+    for (let i = 0; i < 100; i++) {
+      // A row comes in, its value changes, it moves to another and leaves, and a row of the first load changes in and out of the filter.
+      const write = [`insert into sl_notes values (${100 + i}, ${i % 10}, ${25 + (i % 20)})`, `update sl_notes set v = v + 7 where id = ${100 + i - 1}`, `update sl_notes set g = ${(i * 3) % 10} where id = ${100 + i - 2}`, `delete from sl_notes where id = ${100 + i - 3}`, `update sl_notes set v = 61 - v where id = ${1 + (i % 40)}`][i % 5]!;
+      await sql.query(write);
+      await live.sync();
+      assert.deepEqual(live.data, await sql.query(text), write);
+    }
+    const after = await server(standby);
+    assert.ok(after.deltas > before.deltas, "changes applied without a run");
+    assert.ok(after.member_seeds > before.member_seeds, "a map of the sublink's table made on the standby");
+    assert.equal(after.probation_failures, 0);
+    assert.equal(after.delta_mismatches, 0);
+    assert.equal(live.repairCount, 0);
+    await live.close();
+    await sql.query("drop table sl_notes, sl_items");
     await sql.end();
   });
 
