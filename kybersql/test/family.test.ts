@@ -183,6 +183,36 @@ describe("queries that differ by parameters or identity", { skip }, () => {
   const ranAsFamily = (families: number) => {
     if (!slowBuild) assert.ok(families >= 1, "ran as a family");
   };
+  /**
+   * Runs `act` while no session can change pg_database. A change to a shared catalog's row reaches the worker of every database as an invalidation that can change any plan: autovacuum's to pg_database as it moves a database's oldest xid, in any database, and any session's ALTER DATABASE. The worker then runs each query alone and checks its plan again, and a probe gives way to a run. A share lock holds each such change back until `act` is done.
+   */
+  const noDatabaseChanges = <T>(act: () => Promise<T>) =>
+    admin.transaction(async (tx) => {
+      await tx.query("lock table pg_database in share mode");
+      return act();
+    });
+  /**
+   * Runs `act` with no change to pg_database (`noDatabaseChanges`), once `write` runs every query in a family: the worker takes in a change made before the lock as it runs `write`, each query alone, and plans them again. The plan cache can then give custom plans for a few runs, having set the generic plan's cost against those of custom plans made when the table was smaller: these tables grow with every write, autovacuum being off.
+   */
+  const settled = <T>(lives: { sync(): Promise<void> }[], write: string, act: () => Promise<T>) =>
+    noDatabaseChanges(async () => {
+      for (let writes = 1; ; writes++) {
+        const before = await server();
+        await sql.query(write);
+        await Promise.all(lives.map((l) => l.sync()));
+        if (slowBuild || (await server()).family_queries - before.family_queries === lives.length) break;
+        assert.ok(writes < 10, `ran as a family: no write of ${writes} ran every query in one`);
+      }
+      return act();
+    });
+  /** Runs `write` as `settled` does, then `then`, then `write` once more as a family: how many families ran that write and how many queries they and the rest ran for it. */
+  const asFamily = (lives: { sync(): Promise<void> }[], write: string, then?: string) =>
+    settled(lives, write, async () => {
+      if (then) await sql.query(then);
+      const ran = await counted(lives, write);
+      ranAsFamily(ran.families);
+      return ran;
+    });
   const fresh = async (text: string, params: unknown[]) => JSON.stringify(await sql.query(text, params as never));
   /** Closes a test's live queries when it ends, failed or not: one left open is counted in every later test's readings. */
   const closing = <L extends { close(): Promise<void> }[]>(t: TestContext, lives: L) => {
@@ -204,9 +234,7 @@ describe("queries that differ by parameters or identity", { skip }, () => {
       const lives = closing(t, await Promise.all(args.map((a) => sql.watch<{ id: number; rank: number }>(text, a as never, { key: (r) => r.id }))));
       const write = `update rows_f set body = body || '.', rank = rank + 1 where owner between 1 and 6`;
       await warm(lives, write);
-      const { families, reruns } = await counted(lives, write);
-      ranAsFamily(families);
-      assert.equal(reruns, 6);
+      assert.equal((await asFamily(lives, write)).reruns, 6);
       for (let i = 0; i < args.length; i++) assert.equal(JSON.stringify(lives[i]!.data), await fresh(text, args[i]!), `query ${i}`);
       await Promise.all(lives.map((l) => l.close()));
     });
@@ -216,7 +244,7 @@ describe("queries that differ by parameters or identity", { skip }, () => {
       const lives = closing(t, await Promise.all([11, 12, 13, 14].map((o) => sql.watch<{ id: number; body: string }>(text, [o], { key: (r) => r.id }))));
       const write = "update rows_f set body = body || '.' where owner between 11 and 14";
       await warm(lives, write);
-      ranAsFamily((await counted(lives, write)).families);
+      await asFamily(lives, write);
       // By the row a scan returned, and by the range it covered.
       for (const [i, owner] of [11, 12, 13, 14].entries()) {
         assert.equal((await counted(lives, `update rows_f set body = 'a' where id = (select min(id) from rows_f where owner = ${owner})`)).reruns, 1);
@@ -233,8 +261,7 @@ describe("queries that differ by parameters or identity", { skip }, () => {
       const write = "update rows_f set body = body || '.' where owner between 24 and 27";
       await warm(lives, write);
       for (const fillfactor of [90, 80, 70]) {
-        await sql.query(`alter table elsewhere set (fillfactor = ${fillfactor})`);
-        const { families, queries } = await counted(lives, write);
+        const { families, queries } = await asFamily(lives, write, `alter table elsewhere set (fillfactor = ${fillfactor})`);
         if (!slowBuild) assert.deepEqual({ families, queries }, { families: 1, queries: 4 }, `after fillfactor ${fillfactor}`);
       }
     });
@@ -258,7 +285,7 @@ describe("queries that differ by parameters or identity", { skip }, () => {
         await lives[i]!.sync();
         assert.deepEqual(lives[i]!.data, await sql.as({ settings }).query(text, [x, y]), `query ${i}`);
       }
-      ranAsFamily((await counted(lives, "update arr_f set t = t where t in ('t1', 't3', 't5', 't7')")).families);
+      await asFamily(lives, "update arr_f set t = t where t in ('t1', 't3', 't5', 't7')");
       await Promise.all(lives.map((l) => l.close()));
     });
 
@@ -267,7 +294,7 @@ describe("queries that differ by parameters or identity", { skip }, () => {
       // The index on owner bounds both, with one key: only a range the second query recorded can place a new row for it.
       const lives = closing(t, await Promise.all([1, 2].map((from) => sql.watch<{ id: number }>(text, [21, from], { key: (r) => r.id }))));
       await warm(lives, "update rows_f set body = body || '.' where owner = 21");
-      ranAsFamily((await counted(lives, "update rows_f set body = body || '.' where owner = 21")).families);
+      await asFamily(lives, "update rows_f set body = body || '.' where owner = 21");
       await sql.query("insert into rows_f values (200001, 21, 0, 'for both')");
       await Promise.all(lives.map((l) => l.sync()));
       for (const l of lives) assert.ok(l.data.some((r) => r.id === 200001));
@@ -277,7 +304,7 @@ describe("queries that differ by parameters or identity", { skip }, () => {
     test("identities on one plan run as a family, each seeing what its policy lets it", async (t) => {
       const lives = closing(t, await Promise.all([0, 1, 2, 3, 4].map((u) => watchAs(u))));
       await warm(lives, "update notes set body = body || '.' where id <= 10");
-      ranAsFamily((await counted(lives, "update notes set body = body || '.' where id <= 10")).families);
+      await asFamily(lives, "update notes set body = body || '.' where id <= 10");
       lives.forEach((l, u) => assert.deepEqual(owners(l.data), [u]));
       await Promise.all(lives.map((l) => l.close()));
     });
@@ -300,7 +327,7 @@ describe("queries that differ by parameters or identity", { skip }, () => {
           assert.equal((await counts()).plans - plans, 1);
           const write = "update claimed set id = id where owner in (0, 1, 2, 3)";
           await warm(lives, write);
-          ranAsFamily((await counted(lives, write)).families);
+          await asFamily(lives, write);
           lives.forEach((l, u) => assert.deepEqual([...new Set(l.data.map((r) => r.owner))], [u]));
           await Promise.all(lives.map((l) => l.close()));
         } finally {
@@ -326,7 +353,7 @@ describe("queries that differ by parameters or identity", { skip }, () => {
         const lives = closing(t, await Promise.all(each.map((params) => sql.watch<Record<string, unknown>>(text, params as never))));
         const statement = `update rows_f set body = body || '.', rank = rank + 1 where ${write}`;
         await warm(lives, statement);
-        ranAsFamily((await counted(lives, statement)).families);
+        await asFamily(lives, statement);
         for (let i = 0; i < each.length; i++) assert.equal(JSON.stringify(lives[i]!.data), await fresh(text, each[i]!), `with ${JSON.stringify(each[i])}`);
         await Promise.all(lives.map((l) => l.close()));
       });
@@ -350,9 +377,7 @@ describe("queries that differ by parameters or identity", { skip }, () => {
         test(`${name}: each query's result is its own fresh run's`, async (t) => {
           const lives = closing(t, await Promise.all(each.map((params) => sql.watch<Record<string, unknown>>(text, params as never))));
           const statement = `update rows_f set body = body || '.', rank = rank + 1 where ${write}`;
-          await sql.query(statement);
-          await Promise.all(lives.map((l) => l.sync()));
-          ranAsFamily((await counted(lives, statement)).families);
+          await asFamily(lives, statement);
           for (let i = 0; i < each.length; i++) assert.equal(JSON.stringify(lives[i]!.data), await fresh(text, each[i]!), `with ${JSON.stringify(each[i])}`);
           await Promise.all(lives.map((l) => l.close()));
         });
@@ -390,14 +415,18 @@ describe("queries that differ by parameters or identity", { skip }, () => {
       const owner = (o: number) => sql.watch<{ id: number; r: number }>(text, [o], { key: (r) => r.id });
       // A family runs its queries in the order they were subscribed in, and the others run alone after the one that fails: so owner 3's comes last, after a family of the rest.
       const lives = closing(t, [await owner(1), await owner(2), await owner(4), await owner(3)]);
-      await warm(lives, "update ratio set id = id where owner between 1 and 4");
-      const before = await server();
-      await sql.query("update ratio set n = case when owner = 3 then 0 else 2 end where owner between 1 and 4");
-      await assert.rejects(lives[3]!.sync(), (e) => e instanceof LiveError && /division by zero/.test(e.message));
-      for (const i of [0, 1, 2]) await lives[i]!.sync();
-      const now = await server();
-      ranAsFamily(now.family_queries - before.family_queries);
-      assert.equal(now.queries, before.queries - 1);
+      // One row of each owner's, so that the table stays the size the plan cache costed its plans at.
+      const write = "update ratio set id = id where id between 1 and 4";
+      await warm(lives, write);
+      await settled(lives, write, async () => {
+        const before = await server();
+        await sql.query("update ratio set n = case when owner = 3 then 0 else 2 end where owner between 1 and 4");
+        await assert.rejects(lives[3]!.sync(), (e) => e instanceof LiveError && /division by zero/.test(e.message));
+        for (const i of [0, 1, 2]) await lives[i]!.sync();
+        const now = await server();
+        ranAsFamily(now.family_queries - before.family_queries);
+        assert.equal(now.queries, before.queries - 1);
+      });
       for (const i of [0, 1, 2]) assert.ok(lives[i]!.data.every((r) => r.r === 50));
       await Promise.all([0, 1, 2].map((i) => lives[i]!.close()));
     });
@@ -506,15 +535,18 @@ describe("queries that differ by parameters or identity", { skip }, () => {
         // Cheap until the write below gives owner 3 enough rows that this would read a billion, far longer than the test waits. It comes last, so that the timer it needs is the one armed for it: a family runs its queries in the order they were subscribed in, so each is subscribed before the next. Subscribed first, it would meet its limit before the others had run, and they would run as a family only if nothing invalidated their plan in those 300 ms, which autovacuum does when it comes by.
         const text = "select count(*)::int8 as n from slowness a, slowness b, slowness c where a.owner = $1 and b.owner = $1 and c.owner = $1";
         const lives = closing(t, [await sql.watch<{ n: string }>(text, [1]), await sql.watch<{ n: string }>(text, [2]), await sql.watch<{ n: string }>(text, [3])]);
-        await warm(lives, "update slowness set owner = owner where id in (1, 2, 3)");
-        const before = await server();
-        await sql.query("with moved as (update slowness set owner = owner where id in (1, 2)) insert into slowness select g, 3 from generate_series(100001, 101000) g");
-        await assert.rejects(lives[2]!.sync({ timeout: 20_000 }), (e) => e instanceof LiveError && /rerun_timeout/.test(e.message));
-        await lives[0]!.sync();
-        await lives[1]!.sync();
-        const now = await server();
-        ranAsFamily(now.families - before.families);
-        assert.equal(now.queries, before.queries - 1);
+        const write = "update slowness set owner = owner where id in (1, 2, 3)";
+        await warm(lives, write);
+        await settled(lives, write, async () => {
+          const before = await server();
+          await sql.query("with moved as (update slowness set owner = owner where id in (1, 2)) insert into slowness select g, 3 from generate_series(100001, 101000) g");
+          await assert.rejects(lives[2]!.sync({ timeout: 20_000 }), (e) => e instanceof LiveError && /rerun_timeout/.test(e.message));
+          await lives[0]!.sync();
+          await lives[1]!.sync();
+          const now = await server();
+          ranAsFamily(now.families - before.families);
+          assert.equal(now.queries, before.queries - 1);
+        });
         await Promise.all([lives[0]!.close(), lives[1]!.close()]);
       } finally {
         await admin.query("alter database kyber_test_family reset kyber.rerun_timeout");
@@ -624,15 +656,17 @@ describe("queries that differ by parameters or identity", { skip }, () => {
         const ran = (await server()) as unknown as { deltas: number; families: number };
         const applied = ran.deltas;
         let revalidations = (ran as unknown as { delta_revalidations: number }).delta_revalidations;
-        for (let tries = 0; ; tries++) {
-          await sql.query("update seeded set title = 'one change' where id = (select min(id) from seeded where owner = 2)");
-          await Promise.all(lives.map((l) => l.sync()));
-          const after = (await server()) as unknown as { deltas: number; delta_revalidations: number };
-          if (after.deltas > applied) break;
-          // Only an invalidation arriving late may have made this one a run.
-          assert.ok(tries < 5 && after.delta_revalidations > revalidations, "the change was applied, with no run");
-          revalidations = after.delta_revalidations;
-        }
+        await noDatabaseChanges(async () => {
+          for (let tries = 0; ; tries++) {
+            await sql.query("update seeded set title = 'one change' where id = (select min(id) from seeded where owner = 2)");
+            await Promise.all(lives.map((l) => l.sync()));
+            const after = (await server()) as unknown as { deltas: number; delta_revalidations: number };
+            if (after.deltas > applied) break;
+            // Only an invalidation arriving late may have made this one a run.
+            assert.ok(tries < 5 && after.delta_revalidations > revalidations, "the change was applied, with no run");
+            revalidations = after.delta_revalidations;
+          }
+        });
         assert.ok(lives[1]!.data.some((r) => r.title === "one change"));
         for (const [i, o] of [1, 2, 3].entries()) assert.equal(JSON.stringify(lives[i]!.data), await fresh(text, [o]));
         await Promise.all(lives.map((l) => l.close()));
