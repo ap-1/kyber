@@ -425,53 +425,6 @@
   visibility: visible;
 }
 
-/* ── Compact capability strip directly under the hero ── */
-.kh-bp-works {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: center;
-  gap: 0.875rem 2rem;
-  padding: 1.375rem 2rem;
-}
-
-.kh-bp-works-label {
-  font: 600 0.75rem/1rem var(--font-code);
-  letter-spacing: 0.1em;
-  text-transform: uppercase;
-  color: var(--color-fd-muted-foreground);
-  opacity: 0.78;
-}
-
-.kh-bp-works-list {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: center;
-  gap: 0.875rem 1.75rem;
-}
-
-.kh-bp-work {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.5rem;
-  font: 500 0.875rem/1.25rem var(--font-text);
-  color: var(--color-fd-muted-foreground);
-  text-decoration: none;
-  transition: color 120ms;
-}
-
-.kh-bp-work:hover {
-  color: var(--color-fd-headings);
-}
-
-.kh-bp-work svg {
-  width: 1.0625rem;
-  height: 1.0625rem;
-  flex: none;
-  translate: 0 -0.5px;
-}
-
 /* ── Blueprint beat cells (unboxed centered sentence-and-visual rhythm) ── */
 .kh-bp-beat {
   display: flex;
@@ -989,19 +942,6 @@
 
   .kh-bp-mark {
     height: 3.75rem;
-  }
-
-  .kh-bp-works {
-    gap: 0.625rem 1.125rem;
-    padding: 1.125rem 1rem;
-  }
-
-  .kh-bp-works-list {
-    gap: 0.625rem 1.125rem;
-  }
-
-  .kh-bp-work {
-    font-size: 0.8125rem;
   }
 
   .kh-bp-beat {
