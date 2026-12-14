@@ -200,6 +200,33 @@ describe("expiry and connections", { skip, concurrency: false }, () => {
     for (const t of ["ex_parent", "ex_child"]) await admin.query(`select kyber.expiry('${t}', null)`);
   });
 
+  test("DROP INDEX refuses the last index that leads with the column, concurrently too; another made first lets it go", async () => {
+    await admin.query("create table ex_indexed (id int primary key, ends timestamptz, n int)");
+    await admin.query("create index ex_indexed_ends on ex_indexed (ends)");
+    await admin.query("create index ex_indexed_n on ex_indexed (n)");
+    await admin.query("select kyber.expiry('ex_indexed', 'ends')");
+    const refused = await failure(admin, "drop index ex_indexed_ends");
+    assert.equal(refused.message, 'the rows of "ex_indexed" expire by its column "ends", which no index would lead with');
+    assert.equal(refused.hint, `Create another index on ("ends") first, or end its expiry: SELECT kyber.expiry('public.ex_indexed', null).`);
+    assert.match(await refusal(admin, "drop index concurrently ex_indexed_ends"), /no index would lead with/);
+    assert.match(await refusal(admin, "drop index ex_indexed_n, ex_indexed_ends"), /no index would lead with/, "with another index");
+    // An index that does not lead with it goes; one made first takes its place.
+    await admin.query("drop index ex_indexed_n");
+    await admin.query("create index ex_indexed_ends_id on ex_indexed (ends, id)");
+    await admin.query("drop index concurrently ex_indexed_ends");
+    assert.match(await refusal(admin, "drop index ex_indexed_ends_id"), /no index would lead with/);
+    await admin.query("select kyber.expiry('ex_indexed', null)");
+    await admin.query("drop index ex_indexed_ends_id");
+
+    // A partitioned table's own index.
+    await admin.query("create table ex_indexed_parted (id int, ends timestamptz) partition by range (id)");
+    await admin.query("create table ex_indexed_part partition of ex_indexed_parted for values from (0) to (100)");
+    await admin.query("create index ex_indexed_parted_ends on ex_indexed_parted (ends)");
+    await admin.query("select kyber.expiry('ex_indexed_parted', 'ends')");
+    assert.match(await refusal(admin, "drop index ex_indexed_parted_ends"), /the rows of "ex_indexed_parted" expire by its column "ends", which no index would lead with/);
+    await admin.query("select kyber.expiry('ex_indexed_parted', null)");
+  });
+
   test("pg_dump keeps each table's column by name, which a restore can number differently", async () => {
     const source = await database("ex_dump");
     await source.query("create table t (id int, gone int, ends timestamptz)");

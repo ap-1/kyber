@@ -25,6 +25,7 @@
 #include "access/xlog.h"
 #include "catalog/catalog.h"
 #include "catalog/dependency.h"
+#include "catalog/index.h"
 #include "catalog/namespace.h"
 #include "catalog/pg_am.h"
 #include "catalog/pg_class.h"
@@ -208,6 +209,7 @@ kyber_want_sweeper(Oid dboid)
 }
 
 static void let_held_go(void);
+static void check_index_drop(DropStmt *stmt);
 
 static void
 sweep_xact_callback(XactEvent event, void *arg)
@@ -445,6 +447,8 @@ sweep_process_utility(PlannedStmt *pstmt, const char *queryString, bool readOnly
 	Oid			dropped = InvalidOid;
 	bool		ran = false;
 
+	if (sweep != NULL && IsA(stmt, DropStmt) && ((DropStmt *) stmt)->removeType == OBJECT_INDEX)
+		check_index_drop((DropStmt *) stmt);
 	if (name != NULL)
 		held = hold_sweeper(name, &held_db, &ran);
 	if (sweep != NULL && IsA(stmt, DropdbStmt))
@@ -2047,9 +2051,31 @@ check_expiring(Oid relid)
 	ReleaseSysCache(tuple);
 }
 
-/* Whether a valid btree index on the whole table leads with the column, so that a sweep reads only what has expired. */
+/* Whether an index is a valid btree on the whole table that leads with the column. */
 static bool
-leading_index(Oid relid, AttrNumber attnum)
+index_leads(Oid indexoid, AttrNumber attnum)
+{
+	HeapTuple	it = SearchSysCache1(INDEXRELID, ObjectIdGetDatum(indexoid));
+	HeapTuple	rt = SearchSysCache1(RELOID, ObjectIdGetDatum(indexoid));
+	bool		leads = false;
+
+	if (HeapTupleIsValid(it) && HeapTupleIsValid(rt))
+	{
+		Form_pg_index index = (Form_pg_index) GETSTRUCT(it);
+
+		leads = index->indisvalid && index->indnatts >= 1 && index->indkey.values[0] == attnum &&
+			heap_attisnull(it, Anum_pg_index_indpred, NULL) && ((Form_pg_class) GETSTRUCT(rt))->relam == BTREE_AM_OID;
+	}
+	if (HeapTupleIsValid(it))
+		ReleaseSysCache(it);
+	if (HeapTupleIsValid(rt))
+		ReleaseSysCache(rt);
+	return leads;
+}
+
+/* Whether an index of the table but those in except leads with the column, so that a sweep reads only what has expired. */
+static bool
+leading_index(Oid relid, AttrNumber attnum, List *except)
 {
 	Relation	rel = table_open(relid, AccessShareLock);
 	List	   *indexes = RelationGetIndexList(rel);
@@ -2057,27 +2083,60 @@ leading_index(Oid relid, AttrNumber attnum)
 	bool		found = false;
 
 	foreach(lc, indexes)
-	{
-		Oid			indexoid = lfirst_oid(lc);
-		HeapTuple	it = SearchSysCache1(INDEXRELID, ObjectIdGetDatum(indexoid));
-		HeapTuple	rt = SearchSysCache1(RELOID, ObjectIdGetDatum(indexoid));
-
-		if (HeapTupleIsValid(it) && HeapTupleIsValid(rt))
-		{
-			Form_pg_index index = (Form_pg_index) GETSTRUCT(it);
-
-			if (index->indisvalid && index->indnatts >= 1 && index->indkey.values[0] == attnum &&
-				heap_attisnull(it, Anum_pg_index_indpred, NULL) && ((Form_pg_class) GETSTRUCT(rt))->relam == BTREE_AM_OID)
-				found = true;
-		}
-		if (HeapTupleIsValid(it))
-			ReleaseSysCache(it);
-		if (HeapTupleIsValid(rt))
-			ReleaseSysCache(rt);
-	}
+		if (!list_member_oid(except, lfirst_oid(lc)) && index_leads(lfirst_oid(lc), attnum))
+			found = true;
 	list_free(indexes);
 	table_close(rel, AccessShareLock);
 	return found;
+}
+
+/*
+ * Refuses DROP INDEX of the last index that leads with the column a table's rows expire by, which
+ * would leave each sweep reading the whole table; another made first lets it go. Before the
+ * statement runs, which DROP INDEX CONCURRENTLY commits as it goes.
+ */
+static void
+check_index_drop(DropStmt *stmt)
+{
+	List	   *indexes = NIL;
+	Expiring   *tables = NULL;
+	Oid			proxies;
+	ListCell   *lc;
+	bool		found;
+	int			n = 0;
+	int			i;
+
+	foreach(lc, stmt->objects)
+	{
+		Oid			indexoid = RangeVarGetRelid(makeRangeVarFromNameList((List *) lfirst(lc)), NoLock, true);
+
+		if (OidIsValid(indexoid))
+			indexes = lappend_oid(indexes, indexoid);
+	}
+	if (indexes == NIL)
+		return;
+	PushActiveSnapshot(GetTransactionSnapshot());
+	found = scan_expirations(CurrentMemoryContext, &tables, &n, &proxies);
+	PopActiveSnapshot();
+	for (i = 0; found && i < n; i++)
+	{
+		Oid			relid = tables[i].relid;
+		AttrNumber	attnum = get_attnum(relid, NameStr(tables[i].attname));
+		bool		leads = false;
+
+		if (attnum <= 0)
+			continue;
+		foreach(lc, indexes)
+			if (IndexGetRelation(lfirst_oid(lc), true) == relid && index_leads(lfirst_oid(lc), attnum))
+				leads = true;
+		if (leads && !leading_index(relid, attnum, indexes))
+			ereport(ERROR,
+					(errcode(ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST),
+					 errmsg("the rows of \"%s\" expire by its column \"%s\", which no index would lead with", get_rel_name(relid), NameStr(tables[i].attname)),
+					 errhint("Create another index on (\"%s\") first, or end its expiry: SELECT kyber.expiry(%s, null).", NameStr(tables[i].attname),
+							 quote_literal_cstr(quote_qualified_identifier(get_namespace_name(get_rel_namespace(relid)), get_rel_name(relid))))));
+	}
+	list_free(indexes);
 }
 
 PG_FUNCTION_INFO_V1(kyber_set_expiry);
@@ -2130,7 +2189,7 @@ kyber_set_expiry(PG_FUNCTION_ARGS)
 				(errcode(ERRCODE_DATATYPE_MISMATCH),
 				 errmsg("column \"%s\" is %s, and a row's time to expire is a timestamptz", NameStr(*column), format_type_be(type)),
 				 errdetail("A timestamp without a time zone is one moment in one zone and another in the next.")));
-	if (!leading_index(relid, attnum))
+	if (!leading_index(relid, attnum, NIL))
 		ereport(ERROR,
 				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
 				 errmsg("no index of \"%s\" leads with \"%s\", so each sweep would read the whole table", get_rel_name(relid), NameStr(*column)),
