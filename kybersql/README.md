@@ -255,7 +255,7 @@ A feed is in the query's ORDER BY. Ties go to the table's key, in the direction 
 - **`loadMore(rows)`** resolves `false` once nothing is left, and `complete` says the last row is loaded. From then on, a row added past it is loaded too.
 - **A feed reads one table**, each row a function of one of its rows, on the primary: no join, `UNION`, `LIMIT`, aggregate, `DISTINCT` or window function. Anything else is refused with the reason. To page through a join, use [`watchPages`](#paging-through-a-live-query).
 
-The options take `pageSize` (100 by default), `signal`, `onValue(rows)`, `onAdded`, `onChanged`, `onRemoved` and `onError`. The handle has `data`, `complete`, `status`, `sync()`, `awaitTxId()` and `close()`. `sql.feed` takes what `sql.watch` takes, a Drizzle or Kysely list included.
+The options take `pageSize` (100 by default), `signal`, `onValue(rows)`, `onAdded`, `onChanged`, `onRemoved` and `onError`. The handle has `data`, `complete`, `status`, `sync()`, `awaitTxId()` and `close()`. `sql.feed` takes what `sql.watch` takes.
 
 ## Paging through a live query
 
@@ -354,61 +354,6 @@ A live query is one `SELECT`, and refuses what no commit can report, with the re
 
 The worker's first slot in a database waits for every transaction running then to end. `onWaiting` hears what it waits for while that lasts, with the blockers it may name; without it, the wait is a process warning.
 
-### Drizzle and Kysely
-
-Pass a Drizzle select to `sql.watch`, built with `drizzle(sql)` on the same client:
-
-```ts
-import { drizzle } from "drizzle-orm/postgres-js";
-
-const db = drizzle(sql);
-const open = db
-  .select({ id: todos.id, title: todos.title, list: lists.name })
-  .from(todos)
-  .innerJoin(lists, eq(lists.id, todos.listId))
-  .where(eq(todos.done, false))
-  .orderBy(todos.id)
-  .limit(10);
-await using page = await sql.watch(open, { ordered: true });     // LiveQuery<{ id: number; title: string; list: string }[]>
-```
-
-Each row is what `await open` returns, nested selections, `.mapWith()`, custom column types and a left-joined table's `null` included. Relational queries, counts and prepared selects work the same way:
-
-```ts
-await using home = await sql.watch(db.query.lists.findFirst({ where: eq(lists.id, 1), with: { todos: true } }));
-await using left = await sql.watch(db.$count(todos, eq(todos.done, false)));   // LiveQuery<number>
-
-const inList = db.select().from(todos).where(eq(todos.listId, placeholder("list"))).orderBy(todos.id).prepare("in_list");
-await using mine = await sql.watch(inList, { ordered: true, placeholders: { list: 1 } });
-```
-
-Like any `drizzle(sql)`, it makes the client read dates and times as strings, which Drizzle's columns then map. Give queries that expect a `Date` a client of their own.
-
-For Kysely, build the select with `liveQueries(db)`:
-
-```ts
-import { liveQueries } from "kybersql/kysely";
-
-const ky = liveQueries(new Kysely<Database>({ dialect: new PostgresJSDialect({ postgres: sql }), plugins: [new CamelCasePlugin()] }));
-await using latest = await sql.watch(ky.selectFrom("todos").select(["id", "listId"]).orderBy("id", "desc").limit(1), { ordered: true });
-```
-
-A plain Kysely select hides its plugins, and `liveQueries` records them. A watch applies them to the first result and every change, one row at a time:
-
-| Plugin | In a watch |
-| --- | --- |
-| `CamelCasePlugin`, `ParseJSONResultsPlugin` | Maps each row |
-| `WithSchemaPlugin`, `DeduplicateJoinsPlugin`, `HandleEmptyInListsPlugin`, `SafeNullComparisonPlugin` | Changes only the SQL |
-| Any other, and `ParseJSONResultsPlugin` with a `shouldParse` of its own | Refused, naming the plugin: build the select from `liveQueries(db.withoutPlugins())` |
-
-A list whose order matters passes `ordered: true`, and a watch refuses it unless the statement has an `ORDER BY` of its own. Neither ORM knows whether that order is total, so end it with a unique column. A list without it is watched as SQL written by hand is, and one with no `ORDER BY` comes in no particular order. The query runs as the identity of the client that watches it:
-
-```ts
-await using theirs = await sql.as({ role: "authenticated", settings: { "request.jwt.claims": claims } }).watch(open, { ordered: true });
-```
-
-Drizzle 0.45 (from 0.45.2) and Kysely 0.28.17 through 0.29 are optional peers. Drizzle 1.0 reads its rows through codecs of its own, so a watch refuses its queries, with the reason. A watch also refuses an insert, update or delete, `db.execute()`, and a subquery on its own.
-
 ### Shared subscriptions
 
 The `watch()`es of one client with the same query, parameters and identity share one subscription:
@@ -420,7 +365,7 @@ socket.on("close", () => live.close());           // the last close() unsubscrib
 await sql.watch(roomMessages, { room }, { share: false });   // a subscription of its own
 ```
 
-Each handle has its own `data`, events, readers, `runCount`, `repairCount` and `close()`, and its rows are objects of its own. A handle that joins a subscription already running starts from a result that reflects every commit before its `watch()`, as `sync()` would. A query is the same where its text, parameters, `sql.as()` identity and decoder are: a Standard Query shares with the same query object, SQL written by hand with the same text and values, and a Drizzle or Kysely select with the same columns and plugins, however often it is built. Handles with different `key` functions share the subscription and get the events of their own key, so a key must be a function of the row alone.
+Each handle has its own `data`, events, readers, `runCount`, `repairCount` and `close()`, and its rows are objects of its own. A handle that joins a subscription already running starts from a result that reflects every commit before its `watch()`, as `sync()` would. A query is the same where its text, parameters, `sql.as()` identity and decoder are: a Standard Query shares with the same query object, and SQL written by hand with the same text and values. Handles with different `key` functions share the subscription and get the events of their own key, so a key must be a function of the row alone.
 
 ### On a standby
 

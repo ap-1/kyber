@@ -5,14 +5,7 @@
 // Up to twelve of the statements are live feeds too, on the primary: one with an ORDER BY, which ends with the key, loads a few pages and holds a prefix of a fresh run; one with none loads every row and holds them as a multiset.
 // FUZZ_PG names a server with kyber preloaded; it makes and drops a database of its own. A seed picks one layout. FUZZ_SHAPE makes the table one partitioned by hash of its key's first column, or has the statements read it through a view, or through a SQL function Postgres inlines, or makes each statement a SQL function whose body it is, watched as a call alone (`select * from c1()`), as a function server sends one, or has each statement call PL/pgSQL functions of the database's own, one reading another table and one that runs SET and says whether it found another identity's, each statement watched under two identities that share its plan. It exits nonzero on a difference.
 // KYBER_TEST_LIVE names a physical standby for the subscriptions and worker counts.
-import assert from "node:assert/strict";
-import { sql as d } from "drizzle-orm";
-import { integer, jsonb, pgTable, text } from "drizzle-orm/pg-core";
-import { drizzle } from "drizzle-orm/postgres-js";
-import { Kysely, sql as k } from "kysely";
-import { PostgresJSDialect } from "kysely-postgres-js";
 import postgres, { type LiveFeed, Postgres, watchPages } from "../src/index.ts";
-import { liveQueries } from "../src/kysely.ts";
 import { standbyFor } from "../test/standby.ts";
 
 const base = process.env.FUZZ_PG;
@@ -188,20 +181,7 @@ for (let i = 0; i < 40; i++) {
   for (const as of sessions)
     try { lives.push({ text, live: await as.watch(text, []), as, bag: unordered(body) }); } catch (e) { console.log("refused", (e as Error).message.slice(0,100), text); }
 }
-// Watch the same writes through both ORMs, with a total order for every generated key layout.
-const url = dbUrl(`kyber_fuzz_${seed}`);
-const sql = postgres(url, replica ? { watchUrl: replica.url } : {});
-const other = postgres(url, replica ? { watchUrl: replica.url } : {});
-const t = pgTable("t", { owner: integer(), tx: text(), j: jsonb() });
-const dr = drizzle(sql).select({ who: t.owner, nested: { text: t.tx, json: t.j } }).from(t)
-  .orderBy(t.owner, ...kk.keys.map((name) => d.identifier(name))).limit(7);
-const ky = new Kysely<{ t: { owner: number; tx: string | null } }>({ dialect: new PostgresJSDialect({ postgres: other }) });
-const ks = liveQueries(ky).selectFrom("t").select(["owner as who", "tx"]).orderBy("owner")
-  .orderBy(k.join(kk.keys.map((name) => k.ref(name)))).limit(7);
-const counted = drizzle(sql).$count(t, d`${t.owner} < 5`);
-const dl = await sql.watch(dr, { ordered: true });
-const kl = await other.watch(ks, { ordered: true });
-const cl = await sql.watch(counted);
+const sql = postgres(dbUrl(`kyber_fuzz_${seed}`), replica ? { watchUrl: replica.url } : {});
 // Traverse the generated layout under the same writes. Use the database's order for
 // the compound key, not a JS comparison of arbitrary Postgres values.
 const pageText = `select owner, i from t order by ${kk.keys.join(", ")} limit $1`;
@@ -265,10 +245,6 @@ for (let r = 0; r < rounds; r++) {
   await window.sync({timeout:30000});
   if (J(window.data) !== J(await db.query(pageText, [window.limit]))) throw Error(`window mismatch at round ${r}, seed ${seed}`);
   await Promise.all(lives.map((l, i) => (last && (i + r) % 2 ? l.live.awaitTxId(last, { timeout: 30000 }) : l.live.sync({ timeout: 30000 })).catch((e: Error) => { if (l.live.status !== "error") console.log("sync:", e.message, l.text); })));
-  await Promise.all([dl.sync(), kl.sync(), cl.sync()]);
-  assert.deepEqual(dl.data, await dr, `Drizzle seed ${seed} round ${r}`);
-  assert.deepEqual(kl.data, await ks.execute(), `Kysely seed ${seed} round ${r}`);
-  assert.equal(cl.data, await counted, `Drizzle count seed ${seed} round ${r}`);
   for (const f of feeds) {
     const fresh = await f.feed.sync({ timeout: 30000 }).then(() => sql.unsafe(f.text), (e: Error) => e);
     const rows = (x: readonly unknown[]) => (f.bag ? J(x.map((r) => J(r)).sort()) : J(x));
@@ -299,8 +275,7 @@ await window.close();
 console.log(`seed ${seed} shape ${shape} key "${kk.def}" ident "${ident}" queries ${lives.length} failed ${lives.filter((l) => l.live.status === "error").length} bad ${bad}; deltas ${after.deltas - before.deltas} reruns ${after.reruns - before.reruns} mismatches ${after.delta_mismatches} on path ${after.delta_queries}; feeds ${feeds.length} loaded ${feeds.reduce((n, f) => n + f.feed.data.length, 0)} refills ${after.feed_refills - before.feed_refills} resets ${after.feed_resets - before.feed_resets} feed mismatches ${after.feed_mismatches - before.feed_mismatches}`);
 for (const f of feeds) await f.feed.close().catch(() => {});
 for (const l of lives) await l.live.close().catch(() => {});
-await Promise.all([dl.close(), kl.close(), cl.close()]);
-await Promise.all([sql.end(), other.end()]);
+await sql.end();
 await replica?.worker.end();
 await db.end().catch(() => {});
 {

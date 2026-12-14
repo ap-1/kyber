@@ -13,27 +13,6 @@ A live query is its statement's result, read again after every commit that can c
 
 `watch()` resolves once the first result is in: the live query's `initialData`, frozen, and its `data`, which every later delivery keeps current. A delivery is the events that bring the last result to the new one, computed by the driver from the two (the worker sends edits, which the driver applies to the rows it holds, then compares): for a list, `added`, `removed` and `changed` rows, each index counted as if the events before it in its batch had been applied, as Firestore counts them; for any other result, one `changed` with the value and the previous one. A result is a list where its Standard Query's `cardinality` is `many`, and where a query says no `cardinality`, where its output is an array: a one-row statement's value can be an array itself. There is no event for the first result. A list's rows keep positions only if its order is total, so a Standard Query whose result is a list must say its ORDER BY is (`ordered: true`), and one that does not is refused, by its type and at its first result.
 
-### ORM selects
-
-The [Drizzle and Kysely example](../examples/orm/main.ts) watches the SQL each ORM compiles, including its order and limit. The watching client supplies the identity, parameter serializers and result parsers. The worker sees the same statement as for handwritten SQL, with the same checks on the delta path.
-
-Drizzle reads rows by position: two columns named `id` can belong to different objects in a joined row. The driver maps each row with the prepared query's own selection and join nullability, through a port of Drizzle 0.45's row mapper. It imports nothing of Drizzle's, so an app without Drizzle bundles none of it. A relational query's rows go through the mapper Drizzle prepared for it, and a count reads `count` as a number.
-
-Kysely returns rows by column name. A plain select hides its executor, and with it the plugins that map its rows, so the query creator from `liveQueries(db)` records them on each compiled query. The driver decodes only the rows a change names, so a watch applies only the plugins whose mapping of a row depends on that row alone, and refuses any other:
-
-- `CamelCasePlugin`
-- `ParseJSONResultsPlugin`, unless it has a `shouldParse` of its own, which is given the row's index in the whole result
-- plugins that return the result unchanged, such as `WithSchemaPlugin`
-
-Two watches share a subscription where they have the same SQL, parameters and mapping. Drizzle builds new objects for every select and alias, so the query object cannot stand for its mapping. The driver interns one object per mapping instead, held weakly, so nothing stays once no live query holds it:
-
-| Query | Its mapping is the same where these are |
-| --- | --- |
-| Drizzle select | The selection's shape, its join nullability, and what decodes each column: a column's config, which an alias passes through, or a `.mapWith()` function |
-| Drizzle relational query | `findFirst` or `findMany`, the schema, the table, and its selection's shape and decoders, relations nested in it included |
-| Drizzle count | The client alone |
-| Kysely select | The plugins that map its rows |
-
 ## Why the extension is required
 
 The observer sees what Postgres executed: the scans inside row-level security policies and function bodies, the rows a scan under an `ORDER BY … LIMIT` returned before it stopped, and the keys a nested loop probed at run time. It does not record where such a scan stopped: its range is its scan keys, and with none the whole table, so a write below a window reaches the query, which then finds nothing changed. A plan read before the query runs (`EXPLAIN`) or a statement's text sees none of those, so without the extension a live query could only be tracked table by table: every commit to a table it read reruns it, and every change to that table crosses the network ([Measured](#measured)). With the extension, a commit reaches only the queries whose ranges and rows it touched, and only the edits of a changed result leave Postgres.
@@ -288,7 +267,7 @@ Within one client, the driver shares further (`kybersql/src/live.ts`). The `watc
 
 - **Each handle's own.** Its `data`, events, readers, counts, `signal` and `close()`. Each handle decodes the rows of its events itself, a removed or replaced row is the one it held, and the first result's frozen `initialData` is shared by the handles that start from it. An error of the query ends every handle, as it would end each subscription of its own; an error of one handle's `key`, or what its handler throws, ends that handle alone.
 - **A handle that joins.** One that comes after the subscription was asked for waits, as `sync()` does, for the result to reflect every commit before it came, then starts from that result, so its first result is as new as a subscription of its own would give. Handles that come together share one wait.
-- **The worker's edits.** A list whose statement decodes each row alone (SQL written by hand, a Drizzle or Kysely select) takes each delivery as the worker's edits to the last result. It decodes only the rows they place, and every other row keeps its decoded value, its text and its identity. A row removed and a row added with one identity are one `changed` event: in place where it keeps its place among the rows that stay, else moved. So a delivery costs the rows it changes, not the result's length. A Standard Query's `decode` maps a whole result, so its deliveries are decoded whole and compared with the last result, and so is a result made again.
+- **The worker's edits.** A list whose statement decodes each row alone (SQL written by hand) takes each delivery as the worker's edits to the last result. It decodes only the rows they place, and every other row keeps its decoded value, its text and its identity. A row removed and a row added with one identity are one `changed` event: in place where it keeps its place among the rows that stay, else moved. So a delivery costs the rows it changes, not the result's length. A Standard Query's `decode` maps a whole result, so its deliveries are decoded whole and compared with the last result, and so is a result made again.
 - **Keys.** Handles whose `key` is one function share one set of edits. Handles with different key functions share one too while their identities agree: a key is a function of the row, so on a delivery each checks only the rows it adds, or on a whole result the rows whose text no row of the last result had. So a `key: (r) => r.id` written in each `watch()` costs one set.
 - **Off.** `share: false` gives a live query its own subscription.
 
