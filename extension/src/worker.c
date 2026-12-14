@@ -2528,12 +2528,17 @@ static TimestampTz watch_fallback_logged = 0;
  */
 static HTAB *ring_seen = NULL;
 
-/* A frame read in the batch, and the tables it wrote: past RING_SEEN_RELS, or for a frame whose rows say less than its commit did, every one. */
+/*
+ * A frame read in the batch, and the tables it wrote: past RING_SEEN_RELS, or for a frame whose rows say less than its
+ * commit did, every one. Another database's frame, which only its DDL brings here, wrote none of them: what it changed
+ * of the catalogs every database shares reaches the queries by its invalidation messages, as on logical decoding.
+ */
 #define RING_SEEN_RELS 8
 typedef struct RingSeen
 {
 	TransactionId xid;
 	XLogRecPtr	lsn;			/* its commit's position */
+	bool		elsewhere;		/* another database's */
 	int			nrels;			/* -1 for every table */
 	Oid			rels[RING_SEEN_RELS];
 } RingSeen;
@@ -2558,6 +2563,9 @@ ring_seen_note(const KyberRingTxnHeader *hdr, const char *changes_ptr, const cha
 	if (!found)
 		seen->nrels = 0;
 	seen->lsn = lsn;
+	seen->elsewhere = hdr->dboid != MyDatabaseId;
+	if (seen->elsewhere)
+		return;
 	if (hdr->flags & (KYBER_TXN_FLAG_DDL | KYBER_TXN_FLAG_OVERFLOW))
 		seen->nrels = -1;
 	for (uint32 i = 0; i < hdr->nchanges && seen->nrels >= 0; i++)
@@ -6232,7 +6240,8 @@ decode_available(void)
 								}
 							}
 						}
-						if (TransactionIdIsValid(hdr.xid) && !dlist_is_empty(&settle_list))
+						/* Another database's frame, which its DDL brings here, wrote nothing a query of this one read (RingSeen). */
+						if (TransactionIdIsValid(hdr.xid) && hdr.dboid == MyDatabaseId && !dlist_is_empty(&settle_list))
 						{
 							uint64		fxid = full_xid(hdr.xid);
 							dlist_iter	siter;
@@ -8356,7 +8365,11 @@ static void
 settle_hit(TransactionId xid, void *arg)
 {
 	SettleHit  *h = arg;
+	RingSeen   *elsewhere = ring_seen_find(xid);
 
+	/* Another database's commit, read in this batch: it wrote nothing here (RingSeen). */
+	if (elsewhere != NULL && elsewhere->elsewhere)
+		return;
 	/*
 	 * Its frame holds every row it wrote of what the run depended on. Still to be read, the settle list takes it to the
 	 * query from there, as the delta path can (decode_available). Read in this batch, before the run's WatchLocks were,

@@ -278,6 +278,25 @@ test("a commit a batch's snapshot does not show, which writes what a run in that
       assert.deepEqual(live.data, await db.query(text));
       assert.equal(others.data.length, o - 3000);
       assert.equal((await reruns()) - ran, 1, "the marker's move ran the query once, and the other table's commit not at all");
+
+      // Again, and this time the commit after the snapshot is another database's DDL, which the commit ring brings to every database's worker: it wrote nothing of this one's, and what it changed of the catalogs every database shares reaches the queries by its invalidation messages. Each CREATE DATABASE and DROP DATABASE on the server cost a run here.
+      await live.sync({ timeout: 30_000 });
+      const ran2 = await reruns();
+      const before3 = await stop();
+      await db.transaction(async (tx) => {
+        await tx.query("update marker set m = 3");
+        await tx.query("update caught set v = $1 where id = 1", [++v]);
+      });
+      await paused(before3);
+      // A table of the admin session's own, in its database: nothing is left on the server.
+      await admin.transaction(async (tx) => {
+        await tx.query("create temp table kyber_caught_elsewhere (id int) on commit drop");
+      });
+      await live.sync({ timeout: 30_000 });
+      await probed.sync({ timeout: 30_000 });
+      await sleep(500);
+      assert.deepEqual(live.data, await db.query(text));
+      assert.equal((await reruns()) - ran2, 1, "the marker's move ran the query once, and another database's DDL not at all");
       await others.close();
       await live.close();
       await probed.close();
