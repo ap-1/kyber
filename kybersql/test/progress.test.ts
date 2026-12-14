@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { test, type TestContext } from "node:test";
+import { test } from "node:test";
 import { Postgres } from "./reference/index.ts";
 import { faults } from "../src/live.ts";
 import { dropWithWorker, faultsTest, liveSkip, onRing, Reader, sleep } from "./helpers.ts";
@@ -184,12 +184,10 @@ faultsTest("a commit a batch's snapshot shows before decoding reaches it is name
   }
 });
 
-test("a commit a batch's snapshot does not show, which writes what a run in that batch reads for the first time, reaches its query (KYBER_FAULTS)", { skip, timeout: 180_000 }, async (t) => {
+faultsTest("a commit a batch's snapshot does not show, which writes what a run in that batch reads for the first time, reaches its query", { skip, timeout: 180_000 }, async () => {
   const admin = new Postgres(url!, { max: 1 });
   const name = "kyber_test_caught";
   try {
-    const [{ setting }] = (await admin.query<{ setting: string | null }>("select current_setting('kyber.catch_up_pause', true) as setting")) as [{ setting: string | null }];
-    if (setting === null) return t.skip("kyber was built without -DKYBER_FAULTS, which has the pause this needs");
     await dropWithWorker(admin, name);
     await admin.query(`create database ${name} template template0`);
     // Each batch that catches up stops first, after its snapshot: a commit made then is one the snapshot does not show, and the catch-up reads it before the batch's runs.
@@ -313,12 +311,10 @@ test("a commit a batch's snapshot does not show, which writes what a run in that
  * probe. Made while the probe stops before it reads (`probe_pause`), it inserts the org the probe then finds missing:
  * it met none of the probe's WatchLocks, no row the query holds names that org, and its frame comes after the batch.
  */
-const probedFirst = (pause: "catch_up_pause" | "probe_pause", name: string) => async (t: TestContext) => {
+const probedFirst = (pause: "catch_up_pause" | "probe_pause", name: string) => async () => {
   const missing = pause === "probe_pause";
   const admin = new Postgres(url!, { max: 1 });
   try {
-    const [{ setting }] = (await admin.query<{ setting: string | null }>(`select current_setting('kyber.${pause}', true) as setting`)) as [{ setting: string | null }];
-    if (setting === null) return t.skip("kyber was built without -DKYBER_FAULTS, which has the pause this needs");
     await dropWithWorker(admin, name);
     await admin.query(`create database ${name} template template0`);
     // Each batch stops after its snapshot, before it catches up or before its probes read: a commit made then is one the snapshot does not show.
@@ -377,6 +373,6 @@ const probedFirst = (pause: "catch_up_pause" | "probe_pause", name: string) => a
   }
 };
 
-test("a commit a batch's snapshot does not show, which writes a joined table's row that a probe in that batch reads for the first time, reaches its query (KYBER_FAULTS)", { skip, timeout: 180_000 }, probedFirst("catch_up_pause", "kyber_test_probed"));
+faultsTest("a commit a batch's snapshot does not show, which writes a joined table's row that a probe in that batch reads for the first time, reaches its query", { skip, timeout: 180_000 }, probedFirst("catch_up_pause", "kyber_test_probed"));
 
-test("a commit made while a probe waits to read, which inserts the joined row the probe then finds missing, reaches its query (KYBER_FAULTS)", { skip, timeout: 180_000 }, probedFirst("probe_pause", "kyber_test_probed_late"));
+faultsTest("a commit made while a probe waits to read, which inserts the joined row the probe then finds missing, reaches its query", { skip, timeout: 180_000 }, probedFirst("probe_pause", "kyber_test_probed_late"));

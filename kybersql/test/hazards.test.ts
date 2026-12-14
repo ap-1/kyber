@@ -4,7 +4,7 @@ import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { after, before, describe, test } from "node:test";
 import { Postgres } from "./reference/index.ts";
-import { dropWithWorker, liveSkip, onRing, sleep } from "./helpers.ts";
+import { dropWithWorker, faultsTest, liveSkip, onRing, sleep } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skip = await liveSkip(url);
@@ -71,9 +71,7 @@ describe("the delta path's hazards", { skip }, () => {
   };
 
   // The commit ring holds a run's WatchLocks in shared memory of a fixed size. A run whose locks find no room hears every change to the tables it read instead, until a run's find room: a build for tests (-DKYBER_FAULTS) gives every run's none.
-  test("a run whose WatchLocks find no room hears every change to the tables it read, on the path and off it (KYBER_FAULTS)", async (t) => {
-    const [{ faults }] = (await sql.query<{ faults: string | null }>("select current_setting('kyber.watch_faults', true) as faults")) as [{ faults: string | null }];
-    if (faults === null) return t.skip("kyber was built without -DKYBER_FAULTS, which takes the WatchLocks' room away");
+  faultsTest("a run whose WatchLocks find no room hears every change to the tables it read, on the path and off it", {}, async () => {
     // The worker reads the setting when it starts. Logical decoding takes no WatchLocks: there the same writes reach the queries through their read sets.
     const restart = () => admin.query(`select pg_terminate_backend(pid) from pg_stat_activity where datname = '${name}' and backend_type = 'kyber worker'`);
     await admin.query(`alter database ${name} set kyber.watch_faults = on`);
