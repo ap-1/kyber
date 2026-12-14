@@ -126,7 +126,9 @@ function Nav() {
 }
 
 function InstallRow({ centered = false }: { centered?: boolean }) {
+  const [copiedCmd, setCopiedCmd] = useState(false);
   const [copiedAgent, setCopiedAgent] = useState(false);
+  const cmd = 'CREATE EXTENSION kyber;';
 
   return (
     <div className={`ml-install kh-install${centered ? ' ml-centered' : ''}`}>
@@ -134,7 +136,33 @@ function InstallRow({ centered = false }: { centered?: boolean }) {
         <div className="ml-box">
           <div className="ml-cmd">
             <span className="ml-dollar">=#</span>
-            <span>CREATE EXTENSION kyber;</span>
+            <span>{cmd}</span>
+            <button
+              type="button"
+              className="ml-copybtn"
+              aria-label={copiedCmd ? 'Copied' : 'Copy SQL command'}
+              title={copiedCmd ? 'Copied' : 'Copy SQL command'}
+              onClick={() => {
+                void navigator.clipboard
+                  ?.writeText(cmd)
+                  .then(() => {
+                    setCopiedCmd(true);
+                    setTimeout(() => setCopiedCmd(false), 1600);
+                  })
+                  .catch(() => {});
+              }}
+            >
+              {copiedCmd ? (
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="M20 6 9 17l-5-5" />
+                </svg>
+              ) : (
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <rect width="14" height="14" x="8" y="8" rx="2" />
+                  <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+                </svg>
+              )}
+            </button>
           </div>
         </div>
         <a className="ml-docs ml-docs-primary" href="/docs">

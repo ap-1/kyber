@@ -263,7 +263,7 @@
   align-items: center;
   gap: 0.625rem;
   height: 3.375rem;
-  padding: 0 1.25rem;
+  padding: 0 0.5rem 0 1.125rem;
   border: 1px solid var(--color-fd-border);
   border-radius: 0.8125rem;
   background: var(--color-fd-card);
