@@ -2275,6 +2275,7 @@ typedef struct DeltaQuery
 	List	   *sec_changes[KYBER_DELTA_MAX_SEC];	/* pending KyberChanges on each secondary joined table */
 	dlist_head	ring_keys;		/* Gear 2: RingKeyEntry nodes owned by this query */
 	dlist_head	ring_rels;		/* Gear 2: RingRelRef nodes owned by this query */
+	struct DeltaPlan *ring_plan;	/* Gear 2: the kept plan its ring_keys were built from, which then follow its turns' rows; NULL while it has none */
 	Oid			ring_probed[RING_PROBED_MAX];	/* Gear 2: tables beside its driving tables that its probes read since its last run (ring_delta_note_probed) */
 	int			nring_probed;
 	struct DeltaOutcome *outcome;	/* the result with the commits this batch's snapshot shows applied */
@@ -2717,6 +2718,7 @@ typedef struct RingKeyEntry
 {
 	RingKeyKey	bucket_key;
 	LiveQuery  *q;
+	int			rows;			/* the query's rows whose key on the relation hashes to it: it goes with the last of them */
 	dlist_node	bnode;			/* in RingKeyBucket.entries */
 	dlist_node	qnode;			/* in DeltaQuery.ring_keys */
 } RingKeyEntry;
@@ -2768,6 +2770,7 @@ ring_delta_unindex(LiveQuery *q)
 
 	if (d == NULL)
 		return;
+	d->ring_plan = NULL;
 	dlist_foreach_modify(iter, &d->ring_keys)
 	{
 		RingKeyEntry *e = dlist_container(RingKeyEntry, qnode, iter.cur);
@@ -2900,14 +2903,51 @@ ring_delta_add_key(LiveQuery *q, Oid relid, uint64 h)
 			RingKeyEntry *existing = dlist_container(RingKeyEntry, bnode, iter.cur);
 
 			if (existing->q == q)
+			{
+				existing->rows++;
 				return;
+			}
 		}
 	}
 	e = MemoryContextAlloc(delta_cxt, sizeof(RingKeyEntry));
 	e->bucket_key = kk;
 	e->q = q;
+	e->rows = 1;
 	dlist_push_head(&b->entries, &e->bnode);
 	dlist_push_head(&q->delta->ring_keys, &e->qnode);
+}
+
+/* A row of q's whose key on the relation hashes to `h` is gone: the entry goes with the last such row. */
+static void
+ring_delta_drop_key(LiveQuery *q, Oid relid, uint64 h)
+{
+	RingKeyKey	kk;
+	RingKeyBucket *b;
+	dlist_mutable_iter iter;
+
+	memset(&kk, 0, sizeof(kk));
+	kk.relid = relid;
+	kk.hash = h;
+	b = hash_search(ring_delta_keys, &kk, HASH_FIND, NULL);
+	Assert(b != NULL);
+	if (b == NULL)
+		return;
+	dlist_foreach_modify(iter, &b->entries)
+	{
+		RingKeyEntry *e = dlist_container(RingKeyEntry, bnode, iter.cur);
+
+		if (e->q != q)
+			continue;
+		Assert(e->rows > 0);
+		if (--e->rows > 0)
+			return;
+		dlist_delete(&e->bnode);
+		dlist_delete(&e->qnode);
+		pfree(e);
+		break;
+	}
+	if (dlist_is_empty(&b->entries))
+		hash_search(ring_delta_keys, &kk, HASH_REMOVE, NULL);
 }
 
 /* Rebuilds the Gear 2 ring delta key index entries for q from its current KeptResult. */
@@ -2968,7 +3008,147 @@ ring_delta_reindex(LiveQuery *q)
 		}
 	}
 	pfree(text.data);
+	q->delta->ring_plan = p;
 }
+
+/*
+ * The ring's index by key follows a turn's rows, as the rows' own index does (kyber_delta_apply): a
+ * turn costs its changed rows, not every row held. `add` false, before the merge is applied to `held`:
+ * the rows it removes, by their slots. True, once it is: the rows it adds, whose secondary keys `held`
+ * keeps only where it keeps any.
+ */
+static void
+ring_delta_follow(LiveQuery *q, const DeltaMerge *m, const DeltaRows *held, bool add)
+{
+	DeltaPlan  *p = q->kept->delta;
+	const Oid  *rels;
+	int			nrels = kyber_delta_driving(p, &rels);
+	int			nsec = kyber_delta_nsec(p);
+	int			n = add ? m->nadd : m->nremove;
+	StringInfoData text;
+	int			i,
+				j,
+				s;
+
+	initStringInfo(&text);
+	for (i = 0; i < n; i++)
+	{
+		uint64		h;
+
+		if (add)
+			h = hash_bytes_extended((const unsigned char *) m->add[i].key, strlen(m->add[i].key), 0);
+		else
+			h = kyber_delta_key_ring_hash(held->keys, m->remove_slot[i], &text);
+		for (j = 0; j < nrels; j++)
+			add ? ring_delta_add_key(q, rels[j], h) : ring_delta_drop_key(q, rels[j], h);
+		for (s = 0; s < nsec; s++)
+		{
+			const char *sk;
+			const Oid  *srels;
+			int			nsrels;
+
+			/* As ring_delta_reindex: a sublink's table and a UNION ALL arm hold no keys of the ring's. */
+			if (kyber_delta_sec_sublink(p, s) || kyber_delta_sec_arm(p, s))
+				continue;
+			if (held->sec_keys == NULL)
+				break;
+			sk = add ? (m->add[i].sec_keys ? m->add[i].sec_keys[s] : NULL) : held->sec_keys[m->remove_slot[i] * nsec + s];
+			if (sk == NULL)
+				continue;
+			h = hash_bytes_extended((const unsigned char *) sk, strlen(sk), 0);
+			nsrels = kyber_delta_sec_rels(p, s, &srels);
+			for (j = 0; j < nsrels; j++)
+				add ? ring_delta_add_key(q, srels[j], h) : ring_delta_drop_key(q, srels[j], h);
+		}
+	}
+	pfree(text.data);
+}
+
+#ifdef USE_ASSERT_CHECKING
+typedef struct RingKeyCount
+{
+	RingKeyKey	key;
+	int			rows;
+} RingKeyCount;
+
+static void
+ring_count_key(HTAB *counts, Oid relid, uint64 h)
+{
+	RingKeyKey	kk;
+	RingKeyCount *c;
+	bool		found;
+
+	memset(&kk, 0, sizeof(kk));
+	kk.relid = relid;
+	kk.hash = h;
+	c = hash_search(counts, &kk, HASH_ENTER, &found);
+	c->rows = found ? c->rows + 1 : 1;
+}
+
+/* Whether q's entries are what ring_delta_reindex would build from its rows now, each with as many rows. */
+static void
+ring_delta_check(LiveQuery *q)
+{
+	KeptResult *r = q->result;
+	DeltaPlan  *p = q->kept->delta;
+	const Oid  *rels;
+	int			nrels = kyber_delta_driving(p, &rels);
+	int			nsec = kyber_delta_nsec(p);
+	HASHCTL		ctl;
+	HTAB	   *counts;
+	HASH_SEQ_STATUS seq;
+	RingKeyCount *c;
+	StringInfoData text;
+	dlist_iter	iter;
+	int			i,
+				j,
+				s;
+
+	memset(&ctl, 0, sizeof(ctl));
+	ctl.keysize = sizeof(RingKeyKey);
+	ctl.entrysize = sizeof(RingKeyCount);
+	ctl.hcxt = CurrentMemoryContext;
+	counts = hash_create("kyber ring key check", 1024, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+	initStringInfo(&text);
+	for (i = 0; i < r->nslots; i++)
+		if (kyber_delta_key_held(r->keys, i))
+		{
+			uint64		h = kyber_delta_key_ring_hash(r->keys, i, &text);
+
+			for (j = 0; j < nrels; j++)
+				ring_count_key(counts, rels[j], h);
+		}
+	for (s = 0; s < nsec && r->sec_keys != NULL; s++)
+	{
+		const Oid  *srels;
+		int			nsrels = kyber_delta_sec_rels(p, s, &srels);
+
+		if (kyber_delta_sec_sublink(p, s) || kyber_delta_sec_arm(p, s))
+			continue;
+		for (i = 0; i < r->nslots; i++)
+		{
+			const char *sk = r->sec_keys[i * nsec + s];
+
+			if (sk != NULL)
+				for (j = 0; j < nsrels; j++)
+					ring_count_key(counts, srels[j], hash_bytes_extended((const unsigned char *) sk, strlen(sk), 0));
+		}
+	}
+	dlist_foreach(iter, &q->delta->ring_keys)
+	{
+		RingKeyEntry *e = dlist_container(RingKeyEntry, qnode, iter.cur);
+
+		c = hash_search(counts, &e->bucket_key, HASH_FIND, NULL);
+		Assert(c != NULL && c->rows == e->rows);
+		c->rows = -1;
+	}
+	hash_seq_init(&seq, counts);
+	while ((c = hash_seq_search(&seq)) != NULL)
+		Assert(c->rows == -1);
+	hash_destroy(counts);
+	pfree(text.data);
+}
+#endif
 #endif
 static XLogRecPtr ring_lsn = InvalidXLogRecPtr;
 static uint64 ring_commits = 0;
@@ -9177,11 +9357,28 @@ delta_finish(LiveQuery *q, Snapshot snap)
 	d->weighed = false;
 	q->lock_waits = 0;
 	charge_probe(q, o->elapsed_ms);
+#if HAVE_KYBER_CORE
+	if (using_core_ring && d->ring_plan == q->kept->delta)
+		ring_delta_follow(q, &o->merge, &held, false);
+#endif
 	old = MemoryContextSwitchTo(r->seed_cxt);
 	kyber_delta_apply(q->kept->delta, &o->merge, &held, &r->capacity);
 	MemoryContextSwitchTo(old);
 	r->bytes += o->edits.len;
 	rows_put(r, &held);
+#if HAVE_KYBER_CORE
+	if (using_core_ring)
+	{
+		if (d->ring_plan == q->kept->delta)
+			ring_delta_follow(q, &o->merge, &held, true);
+		else
+			ring_delta_reindex(q);
+#ifdef USE_ASSERT_CHECKING
+		if (d->ring_plan != NULL)
+			ring_delta_check(q);
+#endif
+	}
+#endif
 	weigh_whole_turn(q, had, o->merge.nremove);
 
 	/* What the changes added is counted as a run's rows are: a query that grows past the budget ends, here as at a run, unless letting go of its seeds would keep it under, which it does once this state is out. */
@@ -9279,10 +9476,6 @@ delta_finish(LiveQuery *q, Snapshot snap)
 	q->pending = pending;
 	if (!delta_has_changes(d))
 		clear_dirty(q);
-#if HAVE_KYBER_CORE
-	if (using_core_ring)
-		ring_delta_reindex(q);
-#endif
 
 	/*
 	 * A key the result does not hold goes from the read set: a later change to that row need not
