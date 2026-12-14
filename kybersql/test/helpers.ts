@@ -66,6 +66,27 @@ export async function dropWithWorker(admin: Postgres, name: string): Promise<voi
   await admin.query(`drop database if exists ${name} with (force)`);
 }
 
+/**
+ * Ends a database's worker, so that the next one takes the database's settings as they are now (`ALTER DATABASE … SET`). A
+ * client that waits starts the next at once, so one may be starting as this begins: it read the settings as it connected,
+ * and pg_stat_activity names its database only once it has. So every worker started before this call is ended, one still
+ * starting once it names its database, and this returns when none is left, its slot held by none, three looks in a row.
+ */
+export async function restartWorker(admin: Postgres, db: string): Promise<void> {
+  const [{ since }] = (await admin.query<{ since: string }>("select clock_timestamp()::text as since")) as [{ since: string }];
+  for (let i = 0, clear = 0; clear < 3; i++) {
+    if (i === 400) throw new Error(`${db}'s workers from before ${since} did not end`);
+    await admin.query("select pg_terminate_backend(pid) from pg_stat_activity where backend_type = 'kyber worker' and datname = $1 and backend_start < $2::timestamptz", [db, since]);
+    const left = await admin.query(
+      `select 1 from pg_stat_activity where backend_type = 'kyber worker' and (datname = $1 or datname is null) and backend_start < $2::timestamptz
+       union all select 1 from pg_replication_slots s join pg_stat_activity a on a.pid = s.active_pid where s.database = $1 and a.backend_start < $2::timestamptz`,
+      [db, since],
+    );
+    clear = left.length === 0 ? clear + 1 : 0;
+    await sleep(50);
+  }
+}
+
 /** A throwaway cluster of a test's own, of the test server's Postgres, its kyber installed and preloaded, for what a shared server's other tests must not meet. */
 export interface OwnServer {
   url: string;

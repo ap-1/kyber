@@ -4,7 +4,7 @@ import { getEventListeners } from "node:events";
 import { after, before, describe, test } from "node:test";
 import { LiveError, type LiveQuery, type StandardQueryV1 } from "../src/index.ts";
 import { Postgres } from "./reference/index.ts";
-import { apply, dropWithWorker, liveSkip, onRing, Reader, replacer, sleep } from "./helpers.ts";
+import { apply, dropWithWorker, liveSkip, onRing, Reader, replacer, restartWorker, sleep } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skip = await liveSkip(url);
@@ -753,10 +753,7 @@ describe("one rerun per shared query", { skip }, () => {
   });
 
   test("commits faster than the pass gap share batches, and a commit alone waits for nothing", { timeout: 60_000 }, async () => {
-    const restart = async () => {
-      await admin.query("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_shared' and backend_type = 'kyber worker'");
-      for (let i = 0; i < 100 && (await admin.query("select 1 from pg_replication_slots where database = 'kyber_test_shared' and active")).length > 0; i++) await sleep(50);
-    };
+    const restart = () => restartWorker(admin, "kyber_test_shared");
     // A gap no batch could miss: what it gathers is plain, and so is a commit it holds.
     await admin.query("alter database kyber_test_shared set kyber.pass_gap_ms = 200");
     await restart();
@@ -806,10 +803,7 @@ describe("one rerun per shared query", { skip }, () => {
   });
 
   test("by default a gap waits only where it gathers: a writer that waits for each result gets none, however busy it keeps the worker, and writers that do not wait get one", { timeout: 60_000 }, async () => {
-    const restart = async () => {
-      await admin.query("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_shared' and backend_type = 'kyber worker'");
-      for (let i = 0; i < 100 && (await admin.query("select 1 from pg_replication_slots where database = 'kyber_test_shared' and active")).length > 0; i++) await sleep(50);
-    };
+    const restart = () => restartWorker(admin, "kyber_test_shared");
     // Each write reruns a count of 20,000 rows, a few milliseconds of the worker's time that nothing puts off, so that it spends more than a fifth of its core. Kept aggregates are off: on the commit ring, which holds each old row whole, they would take each write for next to nothing.
     await sql.query("create table busy (id int primary key, n int not null) with (autovacuum_enabled = false)");
     await sql.query("insert into busy select g, 0 from generate_series(1, 20000) g");

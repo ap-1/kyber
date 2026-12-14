@@ -9,7 +9,7 @@ import { after, before, describe, test } from "node:test";
 import postgres, { type LiveQuery } from "../src/index.ts";
 import { Postgres, type Transaction } from "./reference/index.ts";
 import { faults } from "../src/live.ts";
-import { dropWithWorker, faultsTest, liveSkip, randomFrom, sleep } from "./helpers.ts";
+import { dropWithWorker, faultsTest, liveSkip, randomFrom, restartWorker, sleep } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skip = await liveSkip(url);
@@ -19,10 +19,7 @@ const name = "kyber_test_progress";
 describe("awaitTxId's oracle", { skip }, () => {
   const db = url ? Object.assign(new URL(url), { pathname: `/${name}` }).href : "";
   const admin = new Postgres(url!, { max: 1 });
-  const restart = async () => {
-    await admin.query(`select pg_terminate_backend(pid) from pg_stat_activity where datname = '${name}' and backend_type = 'kyber worker'`);
-    for (let i = 0; i < 100 && (await admin.query(`select 1 from pg_replication_slots where database = '${name}' and active`)).length > 0; i++) await sleep(50);
-  };
+  const restart = () => restartWorker(admin, name);
   before(async () => {
     await restart();
     await dropWithWorker(admin, name);

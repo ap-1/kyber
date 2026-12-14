@@ -6,7 +6,7 @@ import { after, before, describe, test } from "node:test";
 import { Digest } from "../src/digest.ts";
 import postgres, { LiveError, type LiveQuery } from "../src/index.ts";
 import { Postgres } from "./reference/index.ts";
-import { dropWithWorker, faultsTest, liveSkip, onRing, probationBuilt, Reader, sleep } from "./helpers.ts";
+import { dropWithWorker, faultsTest, liveSkip, onRing, probationBuilt, Reader, restartWorker, sleep } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skip = await liveSkip(url);
@@ -59,6 +59,8 @@ describe("the delta path", { skip }, () => {
   let ring = false;
   const nothing = { reruns: 0, deltas: 0 };
   let tables = 0;
+  /** A new worker, which takes the database's settings as they are now. */
+  const restart = () => restartWorker(admin, "kyber_test_delta");
   /** A table of its own for a test: `id`, `owner` (indexed), `title`, `n`, filled for a few owners so that the index is used. */
   const table = async (extra = "") => {
     const t = `delta_${++tables}`;
@@ -1676,10 +1678,6 @@ describe("the delta path", { skip }, () => {
   });
 
   test("a statement whose commits keep changing every row of its results rests off the path, and comes back once they change part of one", { timeout: 120_000 }, async () => {
-    const restart = async () => {
-      await admin.query("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_delta' and backend_type = 'kyber worker'");
-      for (let i = 0; i < 100 && (await admin.query("select 1 from pg_replication_slots where database = 'kyber_test_delta' and active")).length > 0; i++) await sleep(50);
-    };
     const t = await table();
     const text = `select id, title, n from ${t} where owner = $1 order by id`;
     // The worker reads the settings when it starts: where a build has probation, a classification's first four changes on it, and four again when its queries come back.
@@ -1746,10 +1744,6 @@ describe("the delta path", { skip }, () => {
   });
 
   faultsTest("a statement whose commits keep changing every row of its results rests off the path though its last run before the path was slow, as a busy machine makes one", { timeout: 120_000 }, async (context) => {
-    const restart = async () => {
-      await admin.query("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_delta' and backend_type = 'kyber worker'");
-      for (let i = 0; i < 100 && (await admin.query("select 1 from pg_replication_slots where database = 'kyber_test_delta' and active")).length > 0; i++) await sleep(50);
-    };
     const t = await table();
     const text = `select id, title, n from ${t} where owner = $1 order by id`;
     // Each query's first run, then four writes' changes on probation, eight runs: the tenth measured is the last on probation, one query's. Slowed, it reads dearer than probing, so the cost rule never runs that query again to measure it anew, and the old rule weighed that one measure at every turn: never 16 whole turns in a row.
@@ -1778,10 +1772,6 @@ describe("the delta path", { skip }, () => {
   });
 
   faultsTest("a statement whose commits keep changing every row of its results rests off the path though its first run, which planned, was slow, as a busy machine makes one", { timeout: 120_000 }, async () => {
-    const restart = async () => {
-      await admin.query("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_delta' and backend_type = 'kyber worker'");
-      for (let i = 0; i < 100 && (await admin.query("select 1 from pg_replication_slots where database = 'kyber_test_delta' and active")).length > 0; i++) await sleep(50);
-    };
     const t = await table();
     const text = `select id, title, n from ${t} where owner = $1 order by id`;
     // The first run measured is the query's first, which planned: slowed, it reads dearer than probing, and its probes would never let it run again to be measured anew.
@@ -1809,10 +1799,6 @@ describe("the delta path", { skip }, () => {
   });
 
   faultsTest("a run on probation puts its query off for nothing under kyber.rerun_max_share, and any other run as ever", { timeout: 60_000 }, async () => {
-    const restart = async () => {
-      await admin.query("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_delta' and backend_type = 'kyber worker'");
-      for (let i = 0; i < 100 && (await admin.query("select 1 from pg_replication_slots where database = 'kyber_test_delta' and active")).length > 0; i++) await sleep(50);
-    };
     const t = await table();
     const text = `select id, title, n from ${t} where owner = $1 order by id`;
     await admin.query("alter database kyber_test_delta set kyber.delta_probation = 4");
@@ -1843,10 +1829,6 @@ describe("the delta path", { skip }, () => {
   });
 
   faultsTest("a rest ends by its age, which a build with -DKYBER_FAULTS shortens, and the statement is weighed again", { timeout: 120_000 }, async (t) => {
-    const restart = async () => {
-      await admin.query("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_delta' and backend_type = 'kyber worker'");
-      for (let i = 0; i < 100 && (await admin.query("select 1 from pg_replication_slots where database = 'kyber_test_delta' and active")).length > 0; i++) await sleep(50);
-    };
     const t2 = await table();
     const text = `select id, title, n from ${t2} where owner = $1 order by id`;
     await admin.query("alter database kyber_test_delta set kyber.rest_ms = 1000");
@@ -2500,10 +2482,6 @@ describe("the delta path", { skip }, () => {
 
   // A wrong built result is a bug of the delta path's: no change a commit or a catalog sweep misses can make one here. So a build for tests (-DKYBER_FAULTS) plants one, a text value built with a character too and a digest that agrees with it, which only the check can find.
   faultsTest("a result built wrong is found by the check, counted and repaired, and its statement stays on runs while the server is up", { timeout: 60_000 }, async (t) => {
-    const restart = async () => {
-      await admin.query("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_delta' and backend_type = 'kyber worker'");
-      for (let i = 0; i < 100 && (await admin.query("select 1 from pg_replication_slots where database = 'kyber_test_delta' and active")).length > 0; i++) await sleep(50);
-    };
     const tab = await table();
     const text = `select id, title from ${tab} where owner = 27 order by id`;
     // The worker reads the setting when it starts: one value wrong, then none.
@@ -2539,10 +2517,6 @@ describe("the delta path", { skip }, () => {
   });
 
   faultsTest("a result built wrong on probation is never delivered: the run's is, and its statement stays on runs while the server is up", { timeout: 60_000 }, async (t) => {
-    const restart = async () => {
-      await admin.query("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_delta' and backend_type = 'kyber worker'");
-      for (let i = 0; i < 100 && (await admin.query("select 1 from pg_replication_slots where database = 'kyber_test_delta' and active")).length > 0; i++) await sleep(50);
-    };
     const tab = await table();
     const text = `select id, title from ${tab} where owner = 26 order by id`;
     // The worker reads the settings when it starts: one value built wrong, and each statement's first three changes on probation.
@@ -2584,10 +2558,6 @@ describe("the delta path", { skip }, () => {
   });
 
   test("a worker with nothing else to do checks what took changes before its time, a statement's queries as one family", { timeout: 60_000 }, async () => {
-    const restart = async () => {
-      await admin.query("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_delta' and backend_type = 'kyber worker'");
-      for (let i = 0; i < 100 && (await admin.query("select 1 from pg_replication_slots where database = 'kyber_test_delta' and active")).length > 0; i++) await sleep(50);
-    };
     const tab = await table();
     const text = `select id, title from ${tab} where owner = $1 order by id`;
     // A check period no test waits out: what checks these results is the scrub.
@@ -2635,10 +2605,6 @@ describe("the delta path", { skip }, () => {
   });
 
   faultsTest("a result built wrong on probation for one role takes the statement off the path for every role at once", { timeout: 60_000 }, async (t) => {
-    const restart = async () => {
-      await admin.query("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_delta' and backend_type = 'kyber worker'");
-      for (let i = 0; i < 100 && (await admin.query("select 1 from pg_replication_slots where database = 'kyber_test_delta' and active")).length > 0; i++) await sleep(50);
-    };
     const tab = await table();
     // The reader sees only rows with no title, so no probe of its finds a text value to build wrong; the member sees them all.
     await sql.query(`update ${tab} set title = null where owner = 21 and id % 80 = 21`);
@@ -2683,10 +2649,6 @@ describe("the delta path", { skip }, () => {
 
   // A check whose run an invalidation of what it read met proves nothing either way, and its query runs instead: a run the invalidation cost, which the worker counts so, as it does a probe's or another run's. One of a table it never read leaves the check standing, and so does another database's row, which every CREATE, DROP and ALTER DATABASE on the server writes, and every VACUUM that moves a database's frozen xid.
   faultsTest("a check an invalidation of its own table meets sends its query to a run, counted as one an invalidation cost, and one of another table or another database's row costs nothing, which a build with -DKYBER_FAULTS pauses a check to show", { timeout: 60_000 }, async (t) => {
-    const restart = async () => {
-      await admin.query("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_delta' and backend_type = 'kyber worker'");
-      for (let i = 0; i < 100 && (await admin.query("select 1 from pg_replication_slots where database = 'kyber_test_delta' and active")).length > 0; i++) await sleep(50);
-    };
     const tab = await table();
     const other = await table();
     const elsewhere = "kyber_test_delta_other";
@@ -2737,10 +2699,6 @@ describe("the delta path", { skip }, () => {
 
   // A check changes nothing and sends nothing, so a commit that lands while it reads a large result goes first: the check stops, and runs whole once the worker is free.
   faultsTest("a check gives way to a commit that lands while it runs, and runs whole after it, the scrub's too", { timeout: 90_000 }, async (t) => {
-    const restart = async () => {
-      await admin.query("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_delta' and backend_type = 'kyber worker'");
-      for (let i = 0; i < 100 && (await admin.query("select 1 from pg_replication_slots where database = 'kyber_test_delta' and active")).length > 0; i++) await sleep(50);
-    };
     const [{ preloaded, version }] = (await sql.query<{ preloaded: boolean; version: number }>(
       "select (kyber.server()::json->>'preloaded')::boolean as preloaded, current_setting('server_version_num')::int as version",
     )) as [{ preloaded: boolean; version: number }];
@@ -2797,10 +2755,6 @@ describe("the delta path", { skip }, () => {
   });
 
   test("the scrub goes round again: a query checked once is checked again each period, with no change since", { timeout: 60_000 }, async () => {
-    const restart = async () => {
-      await admin.query("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_delta' and backend_type = 'kyber worker'");
-      for (let i = 0; i < 100 && (await admin.query("select 1 from pg_replication_slots where database = 'kyber_test_delta' and active")).length > 0; i++) await sleep(50);
-    };
     const tab = await table();
     const text = `select id, title from ${tab} where owner = 23 order by id`;
     // A missed change leaves no change to queue a check by: only going round finds what it left.
@@ -2824,10 +2778,6 @@ describe("the delta path", { skip }, () => {
   });
 
   faultsTest("the scrub's rounds go past queries they cannot take, which a build with -DKYBER_FAULTS looks at four of", { timeout: 60_000 }, async (t) => {
-    const restart = async () => {
-      await admin.query("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_delta' and backend_type = 'kyber worker'");
-      for (let i = 0; i < 100 && (await admin.query("select 1 from pg_replication_slots where database = 'kyber_test_delta' and active")).length > 0; i++) await sleep(50);
-    };
     const tab = await table();
     // Five queries whose runs take a batch's time or more, which the scrub never takes, ahead of a cheap one in the rounds.
     const slow = `select id, length(md5(repeat(title, 200000))) as l from ${tab} where owner = $1 order by id`;
@@ -2858,10 +2808,6 @@ describe("the delta path", { skip }, () => {
   });
 
   faultsTest("a result built wrong is repaired by the scrub within moments, not a check period, and its statement stays on runs", { timeout: 60_000 }, async (t) => {
-    const restart = async () => {
-      await admin.query("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_delta' and backend_type = 'kyber worker'");
-      for (let i = 0; i < 100 && (await admin.query("select 1 from pg_replication_slots where database = 'kyber_test_delta' and active")).length > 0; i++) await sleep(50);
-    };
     const tab = await table();
     const text = `select id, title from ${tab} where owner = 24 order by id`;
     await admin.query("alter database kyber_test_delta set kyber.delta_faults = 1");
@@ -2894,10 +2840,6 @@ describe("the delta path", { skip }, () => {
 
   // TRUNCATE and the table-rewriting forms of ALTER TABLE are not MVCC-safe: once one commits, a scan under an older snapshot reads the table's new storage. A probe whose snapshot does not show it would work a change out against rows that were never so. So a probe gives way to a run when a message since its batch's snapshot names a relation it reads, or names none; one of a table it does not read costs it nothing.
   faultsTest("a probe reads nothing a TRUNCATE or a table rewrite left after its batch's snapshot, in a joined table or a partition, and goes on past a table it does not read, which a build with -DKYBER_FAULTS pauses a probe to show", { timeout: 120_000 }, async (t) => {
-    const restart = async () => {
-      await admin.query("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_delta' and backend_type = 'kyber worker'");
-      for (let i = 0; i < 100 && (await admin.query("select 1 from pg_replication_slots where database = 'kyber_test_delta' and active")).length > 0; i++) await sleep(50);
-    };
     await sql.query("create table delta_tr_a (id int primary key, g int not null) with (autovacuum_enabled = false)");
     await sql.query("create table delta_tr_c (x int, y int) with (autovacuum_enabled = false)");
     await sql.query("create table delta_tr_p (x int, y int) partition by range (x)");
@@ -2966,10 +2908,6 @@ describe("the delta path", { skip }, () => {
 
   // ALTER TYPE writes a composite type's attributes in the type's own relation, which no probe reads. A probe after it returns its row in the type's new shape, and that row would stand beside rows kept in the old one: a result Postgres never returned. So a probe gives way to a message that names the relation of a composite type in its values, too.
   faultsTest("a probe puts no row in a composite type's new shape beside rows kept in the old one, which a build with -DKYBER_FAULTS pauses a probe to show", { timeout: 60_000 }, async (t) => {
-    const restart = async () => {
-      await admin.query("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_delta' and backend_type = 'kyber worker'");
-      for (let i = 0; i < 100 && (await admin.query("select 1 from pg_replication_slots where database = 'kyber_test_delta' and active")).length > 0; i++) await sleep(50);
-    };
     await sql.query("create type delta_ty_t as (a int, b int)");
     await sql.query("create type delta_ty_other as (a int, b int)");
     await sql.query("create table delta_ty (id int primary key, g int not null, v delta_ty_t not null) with (autovacuum_enabled = false)");
@@ -3014,10 +2952,6 @@ describe("the delta path", { skip }, () => {
 
   // A query can leave the path in the middle of a batch, while still among those a later probe of its kept plan is to work out: a run of it that keeps no seed (one an invalidation met) leaves it. When that probe gives way, the queries it was to work out go to runs, the one off the path among them.
   faultsTest("a probe that gives way with a query of its batch off the path sends them all to runs, which a build with -DKYBER_FAULTS plants", { timeout: 60_000 }, async (t) => {
-    const restart = async () => {
-      await admin.query("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_delta' and backend_type = 'kyber worker'");
-      for (let i = 0; i < 100 && (await admin.query("select 1 from pg_replication_slots where database = 'kyber_test_delta' and active")).length > 0; i++) await sleep(50);
-    };
     const tab = await table();
     const text = `select id, title, n from ${tab} where owner = $1 order by id`;
     await admin.query("alter database kyber_test_delta set kyber.probe_faults = 1");
@@ -3796,10 +3730,6 @@ describe("the delta path", { skip }, () => {
   });
 
   faultsTest("an error inside a secondary probe while its nested capture frame is pushed, or on the commit ring while the primary probe's capture is paused, unwinds cleanly and later turns keep probing", { timeout: 60_000 }, async (t) => {
-    const restart = async () => {
-      await admin.query("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_delta' and backend_type = 'kyber worker'");
-      for (let i = 0; i < 100 && (await admin.query("select 1 from pg_replication_slots where database = 'kyber_test_delta' and active")).length > 0; i++) await sleep(50);
-    };
     await sql.query("create table delta_sf_orgs (id int primary key, name text not null, active bool not null default true) with (autovacuum_enabled = false)");
     await sql.query("create table delta_sf_items (id int primary key, org int not null, n int not null) with (autovacuum_enabled = false)");
     await sql.query("create index on delta_sf_items (org)");
@@ -3912,10 +3842,6 @@ describe("the delta path", { skip }, () => {
   });
 
   faultsTest("a family probe's first outcomes are on probation of their own: a value one builds wrong is caught, the run's result delivered, and the statement taken off the path", { timeout: 60_000 }, async (t) => {
-    const restart = async () => {
-      await admin.query("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_delta' and backend_type = 'kyber worker'");
-      for (let i = 0; i < 100 && (await admin.query("select 1 from pg_replication_slots where database = 'kyber_test_delta' and active")).length > 0; i++) await sleep(50);
-    };
     const tab = await table();
     // Rows with no title carry no text value to build wrong: the statement's own probation spends no fault.
     await sql.query(`update ${tab} set title = null where owner = 36 and id <= 1000`);
@@ -3950,10 +3876,6 @@ describe("the delta path", { skip }, () => {
   });
 
   faultsTest("a family probe's pass that takes longer than the probes' time in a turn still gives each query it answered that answer, once", { timeout: 60_000 }, async (t) => {
-    const restart = async () => {
-      await admin.query("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_delta' and backend_type = 'kyber worker'");
-      for (let i = 0; i < 100 && (await admin.query("select 1 from pg_replication_slots where database = 'kyber_test_delta' and active")).length > 0; i++) await sleep(50);
-    };
     const tab = await table();
     // Eight ranges over owner, each holding owner 39's rows. The pass waits 20 ms, past the 5 ms the probes of a turn may take (KYBER_FAMILY_MAX_MS), as a slow server's pass does.
     const text = `select id, owner, title from ${tab} where owner >= $1 order by id`;
