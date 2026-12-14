@@ -7,7 +7,7 @@
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { Postgres } from "./reference/index.ts";
-import { dropWithWorker, liveSkip, randomFrom, sleep } from "./helpers.ts";
+import { dropWithWorker, faultsTest, liveSkip, randomFrom, sleep } from "./helpers.ts";
 import { standbyFor } from "./standby.ts";
 
 const url = process.env.KYBER_TEST_PG;
@@ -1173,9 +1173,7 @@ describe("aggregates on the delta path", { skip: primaryOnly }, () => {
     });
 
   // A wrong built result is a bug of the path's, which a build for tests (-DKYBER_FAULTS) plants: a text value with a character too many, under a digest that agrees with it.
-  test("a kept aggregate's row built wrong is found by the check and repaired, and its statement stays on runs", { timeout: 60_000 }, async (t) => {
-    const [{ faults }] = (await sql.query<{ faults: string | null }>("select current_setting('kyber.delta_faults', true) as faults")) as [{ faults: string | null }];
-    if (faults === null) return t.skip("kyber was built without -DKYBER_FAULTS, which plants the wrong result this needs");
+  faultsTest("a kept aggregate's row built wrong is found by the check and repaired, and its statement stays on runs", { timeout: 60_000 }, async (t) => {
     const restart = async () => {
       await db.admin.query("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_aggregates' and backend_type = 'kyber worker'");
       for (let i = 0; i < 100 && (await db.admin.query("select 1 from pg_replication_slots where database = 'kyber_test_aggregates' and active")).length > 0; i++) await sleep(50);

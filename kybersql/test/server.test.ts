@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { LiveError } from "../src/index.ts";
 import { Postgres } from "./reference/index.ts";
-import { type OwnServer, ownServer, ownServerSkip, sleep } from "./helpers.ts";
+import { faultsTest, type OwnServer, ownServer, ownServerSkip, sleep } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skip = await ownServerSkip(url);
@@ -60,14 +60,9 @@ describe("on a server of its own", { skip }, () => {
   });
 
   // A build with -DKYBER_FAULTS plants a proof that counts a decoded commit before it has left the proc array: the await of a commit a synchronous standby holds is what must catch it.
-  test("a proof that counts a commit before it finishes is caught by the await of one held (KYBER_FAULTS)", async (t) => {
+  faultsTest("a proof that counts a commit before it finishes is caught by the await of one held", {}, async (t) => {
     const local = { connection: { synchronous_commit: "local" } };
     const admin = new Postgres(server.url, { max: 2, ...local });
-    const [{ setting }] = (await admin.query<{ setting: string | null }>("select current_setting('kyber.progress_faults', true) as setting")) as [{ setting: string | null }];
-    if (setting === null) {
-      await admin.end();
-      return t.skip("kyber was built without -DKYBER_FAULTS, which plants the fault this needs");
-    }
     const database = new URL(server.url).pathname.slice(1);
     await admin.query(`alter database "${database}" set kyber.progress_faults = 1`);
     await admin.query(`select pg_terminate_backend(pid) from pg_stat_activity where datname = current_database() and backend_type = 'kyber worker'`);

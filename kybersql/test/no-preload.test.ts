@@ -7,7 +7,7 @@ import { appendFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { after, afterEach, before, describe, test } from "node:test";
 import { Postgres } from "./reference/index.ts";
-import { freePort, liveSkip, raceWorkerStart, Reader, sleep } from "./helpers.ts";
+import { faultsTest, freePort, liveSkip, raceWorkerStart, Reader, sleep } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skipped = await liveSkip(url);
@@ -371,12 +371,10 @@ describe("no preload: CREATE EXTENSION is the whole install", { skip: skipped, c
     await again.close();
   });
 
-  test("a worker that ends as it starts, before it reaches kyber's shared memory, as one that loads a newer build does: a live query is refused with what to do, whether its launcher waits, is cancelled or is terminated (KYBER_FAULTS)", { timeout: 180_000 }, async (t) => {
+  faultsTest("a worker that ends as it starts, before it reaches kyber's shared memory, as one that loads a newer build does: a live query is refused with what to do, whether its launcher waits, is cancelled or is terminated", { timeout: 180_000 }, async (t) => {
     const { name, sql } = await fresh();
-    // The setting is a fault build's, defined once the library loads in the session that asks.
     const one = client(at(name), { max: 1 });
     await one.query("select kyber.version()");
-    if ((await one.query<{ f: string | null }>("select current_setting('kyber.start_faults', true) as f"))[0]!.f === null) return t.skip("kyber was built without -DKYBER_FAULTS, which this test needs");
     const oid = (await admin.query<{ oid: string }>("select oid::text from pg_database where datname = $1", [name]))[0]!.oid;
     const refused = async (what: Promise<unknown>, ms = 30_000): Promise<Error & { hint?: string }> => {
       const e = await Promise.race([what.then(() => undefined, (e: Error) => e), sleep(ms).then(() => assert.fail(`kept waiting for ${ms} ms`))]);

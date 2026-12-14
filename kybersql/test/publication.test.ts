@@ -4,7 +4,7 @@ import { test } from "node:test";
 import { type LiveQuery } from "../src/index.ts";
 import { Postgres } from "./reference/index.ts";
 import { faults } from "../src/live.ts";
-import { dropWithWorker, liveSkip, sleep } from "./helpers.ts";
+import { dropWithWorker, faultsTest, liveSkip, sleep } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skip = await liveSkip(url);
@@ -142,13 +142,9 @@ test("a transaction that writes two tables reaches both queries' handles before 
   }
 });
 
-test("a batch that ends between a commit's queries still brings them to their client together (KYBER_FAULTS)", { skip }, async (t) => {
+faultsTest("a batch that ends between a commit's queries still brings them to their client together", { skip }, async (t) => {
   const db = new Postgres(url!, { max: 4 });
-  const [{ setting, name }] = (await db.query<{ setting: string | null; name: string }>("select current_setting('kyber.batch_faults', true) as setting, current_database() as name")) as [{ setting: string | null; name: string }];
-  if (setting === null) {
-    await db.end();
-    return t.skip("kyber was built without -DKYBER_FAULTS, which ends batches early for this");
-  }
+  const [{ name }] = (await db.query<{ name: string }>("select current_database() as name")) as [{ name: string }];
   try {
     await db.query("drop table if exists pub_a, pub_b, pub_c");
     for (const table of ["pub_a", "pub_b", "pub_c"]) {
@@ -181,12 +177,10 @@ test("a batch that ends between a commit's queries still brings them to their cl
   }
 });
 
-test("a commit the batch's catch-up brought to some of its queries still reaches their client together (KYBER_FAULTS)", { skip, timeout: 120_000 }, async (t) => {
+faultsTest("a commit the batch's catch-up brought to some of its queries still reaches their client together", { skip, timeout: 120_000 }, async (t) => {
   const admin = new Postgres(url!, { max: 1 });
   const name = "kyber_test_together";
   try {
-    const [{ setting }] = (await admin.query<{ setting: string | null }>("select current_setting('kyber.snapshot_pause', true) as setting")) as [{ setting: string | null }];
-    if (setting === null) return t.skip("kyber was built without -DKYBER_FAULTS, which has the pause and the early ends this needs");
     await dropWithWorker(admin, name);
     await admin.query(`create database ${name} template template0`);
     // Each batch stops before its snapshot, so a commit made then reaches its queries through the batch's catch-up, after the batch made its list;

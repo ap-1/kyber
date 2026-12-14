@@ -8,7 +8,7 @@ import { runInNewContext } from "node:vm";
 import { LiveError } from "../src/index.ts";
 import { Postgres } from "./reference/index.ts";
 import { faults } from "../src/live.ts";
-import { dropWithWorker, liveSkip, Reader } from "./helpers.ts";
+import { dropWithWorker, faultsTest, liveSkip, Reader } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skip = await liveSkip(url);
@@ -845,11 +845,7 @@ describe("a worker that holds memory outside any context", { skip }, () => {
   });
 
   // No SQL leaks outside a memory context on purpose, so a build for tests (-DKYBER_FAULTS) does. The kernel reports it only on Linux.
-  test("memory outside any context counts too, where the kernel reports it (KYBER_FAULTS)", { timeout: 300_000 }, async (t) => {
-    // A session knows kyber's settings once the library is loaded, which without the preload is only when it asks.
-    await admin.query("load 'kyber'");
-    const [{ faults }] = (await admin.query<{ faults: string | null }>("select current_setting('kyber.memory_faults', true) as faults")) as [{ faults: string | null }];
-    if (faults === null) return t.skip("kyber was built without -DKYBER_FAULTS, which plants the leak this needs");
+  faultsTest("memory outside any context counts too, where the kernel reports it", { timeout: 300_000 }, async (t) => {
     if (process.platform !== "linux") return t.skip("reads /proc");
     const sql = await database("kyber_test_recycle_anon", ["kyber.memory_faults = 32"]);
     const live = await sql.watch<{ n: number }>("select n from recycled where id = 1", []);

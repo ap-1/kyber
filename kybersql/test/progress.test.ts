@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Postgres } from "./reference/index.ts";
 import { faults } from "../src/live.ts";
-import { dropWithWorker, liveSkip, Reader, sleep } from "./helpers.ts";
+import { dropWithWorker, faultsTest, liveSkip, Reader, sleep } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skip = await liveSkip(url);
@@ -75,12 +75,10 @@ test("each writer sees its own commit through a shared result during DDL and asy
   }
 });
 
-test("a commit a batch's snapshot shows before decoding reaches it is named by the run that shows it, right after a catalog change too (KYBER_FAULTS)", { skip, timeout: 180_000 }, async (t) => {
+faultsTest("a commit a batch's snapshot shows before decoding reaches it is named by the run that shows it, right after a catalog change too", { skip, timeout: 180_000 }, async (t) => {
   const admin = new Postgres(url!, { max: 1 });
   const name = "kyber_test_named";
   try {
-    const [{ setting }] = (await admin.query<{ setting: string | null }>("select current_setting('kyber.snapshot_pause', true) as setting")) as [{ setting: string | null }];
-    if (setting === null) return t.skip("kyber was built without -DKYBER_FAULTS, which has the pause this needs");
     await dropWithWorker(admin, name);
     await admin.query(`create database ${name} template template0`);
     // Each batch stops before its snapshot, after the worker last decoded: a commit made then is shown by its runs before decoding reaches it.

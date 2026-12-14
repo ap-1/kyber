@@ -1,6 +1,7 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import net from "node:net";
+import { test, type TestContext, type TestOptions } from "node:test";
 import { fileURLToPath } from "node:url";
 import { type LiveBatch, type LiveEvent, type LiveQuery } from "../src/index.ts";
 import { Postgres } from "./reference/index.ts";
@@ -207,6 +208,44 @@ export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 export function later<T>(p: Promise<T>): Promise<T> {
   p.catch(() => {});
   return p;
+}
+
+let faultsBuilt: Promise<boolean> | undefined;
+
+/**
+ * Whether kyber was built with -DKYBER_FAULTS, which defines settings a release build has none of: asked of the test server
+ * once the library is loaded, which without the preload is only when a session asks, or else read from the library
+ * KYBER_TEST_BIN's Postgres has installed, which holds the settings' names only in that build.
+ */
+function plantsFaults(): Promise<boolean> {
+  return (faultsBuilt ??= (async () => {
+    const url = process.env.KYBER_TEST_PG;
+    if (url) {
+      const sql = new Postgres(url, { max: 1 });
+      try {
+        await sql.query("load 'kyber'");
+        return (await sql.query<{ s: string | null }>("select current_setting('kyber.delta_faults', true) as s"))[0]!.s !== null;
+      } finally {
+        await sql.end();
+      }
+    }
+    const bin = process.env.KYBER_TEST_BIN;
+    if (!bin) return false;
+    const lib = execFileSync(`${bin}/pg_config`, ["--pkglibdir"], { encoding: "utf8" }).trim();
+    return ["kyber.so", "kyber.dylib"].some((f) => existsSync(`${lib}/${f}`) && readFileSync(`${lib}/${f}`).includes("kyber.delta_faults"));
+  })());
+}
+
+/**
+ * A test of what only a build with -DKYBER_FAULTS plants. Its name ends in "(KYBER_FAULTS)", by which CI's run on that build
+ * finds it ([matrix.sh](../../.github/scripts/matrix.sh)), and it skips on a release build: a test that asked for the build
+ * itself, under a name that did not say so, ran on neither.
+ */
+export function faultsTest(name: string, options: TestOptions, fn: (t: TestContext) => Promise<void>): void {
+  test(`${name} (KYBER_FAULTS)`, options, async (t) => {
+    if (!(await plantsFaults())) return t.skip("kyber was built without -DKYBER_FAULTS, which plants what this tests");
+    await fn(t);
+  });
 }
 
 /** A repeatable random source, mulberry32: every bit of its output varies. A multiplication past 2^53 in a double would not, its low bits all zero. */

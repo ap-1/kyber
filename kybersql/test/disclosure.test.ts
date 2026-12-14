@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { Postgres } from "./reference/index.ts";
-import { dropWithWorker, liveSkip, sleep } from "./helpers.ts";
+import { dropWithWorker, faultsTest, liveSkip, sleep } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skip = await liveSkip(url);
@@ -107,9 +107,7 @@ describe("what kyber.server() shows of another role's statements", { skip }, () 
     }
     await until(sql, (r) => r.coarse_queries.length === 0);
   });
-  test("a statement a result built wrong takes off the delta path is named only to who could read its text", { timeout: 60_000 }, async (t) => {
-    const [{ faults }] = (await sql.query<{ faults: string | null }>("select current_setting('kyber.delta_faults', true) as faults")) as [{ faults: string | null }];
-    if (faults === null) return t.skip("kyber was built without -DKYBER_FAULTS, which plants the wrong result that takes a statement off the path");
+  faultsTest("a statement a result built wrong takes off the delta path is named only to who could read its text", { timeout: 60_000 }, async (t) => {
     const restart = async () => {
       await admin.query(`select pg_terminate_backend(pid) from pg_stat_activity where datname = '${name}' and backend_type = 'kyber worker'`);
       for (let i = 0; i < 100 && (await admin.query(`select 1 from pg_replication_slots where database = '${name}' and active`)).length > 0; i++) await sleep(50);

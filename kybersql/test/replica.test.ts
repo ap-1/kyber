@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
 import { Postgres } from "./reference/index.ts";
 import { faults } from "../src/live.ts";
-import { Reader, sleep } from "./helpers.ts";
+import { faultsTest, Reader, sleep } from "./helpers.ts";
 
 const bin = process.env.KYBER_TEST_BIN;
 const base = Number(process.env.KYBER_TEST_PORT ?? 0);
@@ -656,10 +656,7 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
   });
 
   for (const path of ["probe", "family"]) {
-    test(`VACUUM, a lock and DROP TABLE during a standby ${path} (KYBER_FAULTS)`, { timeout: 120_000 }, async (t) => {
-      await standby.query("load 'kyber'");
-      if (!(await standby.query("select 1 where current_setting('kyber.standby_pause', true) is not null")).length)
-        return t.skip("needs KYBER_FAULTS to stop inside the executor");
+    faultsTest(`VACUUM, a lock and DROP TABLE during a standby ${path}`, { timeout: 120_000 }, async (t) => {
       const configure = (...settings: string[]) => run("psql", "-h", "/tmp", "-p", String(standbyPort), "-U", "postgres", "-d", "postgres", "-c", "load 'kyber'", ...settings.flatMap((s) => ["-c", "alter system " + s]), "-c", "select pg_reload_conf()");
       // An aggregate takes the delta path, which would leave the family nothing to run.
       configure("set hot_standby_feedback = off", "set max_standby_streaming_delay = 0", "set kyber.rerun_max_share = 100", ...(path === "family" ? ["set kyber.delta_aggregates = off"] : []));
@@ -729,10 +726,7 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
   }
 
   // A standby decodes only outside a transaction: decoding hands each commit over in a subtransaction, which a recovery conflict must not meet, and holding the conflict off there would hold a shutdown off too, for as long as a large transaction takes to decode. The fault build's pause, at the first change of each transaction decoded to catch up with a probe's snapshot, stands for that decoding. Held decoding fails both checks: a snapshot held throughout, and a termination that waited out the pause.
-  test("a large transaction a standby probe must decode first: the worker decodes it holding no snapshot, and a termination ends it at once (KYBER_FAULTS)", { timeout: 180_000 }, async (t) => {
-    await standby.query("load 'kyber'");
-    if (!(await standby.query("select 1 where current_setting('kyber.decode_pause', true) is not null")).length)
-      return t.skip("needs KYBER_FAULTS to stop inside the decoding");
+  faultsTest("a large transaction a standby probe must decode first: the worker decodes it holding no snapshot, and a termination ends it at once", { timeout: 180_000 }, async (t) => {
     const configure = (...settings: string[]) => run("psql", "-h", "/tmp", "-p", String(standbyPort), "-U", "postgres", "-d", "postgres", "-c", "load 'kyber'", ...settings.flatMap((s) => ["-c", "alter system " + s]), "-c", "select pg_reload_conf()");
     // No scrub or check takes a batch of its own, so the batch the test sees stop is the probe's.
     configure("set kyber.rerun_max_share = 100", "set kyber.delta_scrub_share = 0", "set kyber.delta_check_seconds = 0");
@@ -784,10 +778,7 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
   });
 
   // A standby's snapshot runs ahead of decoding, and a run names the commits that reached its query: so before it runs, decoding catches up with the snapshot, as for a probe. The fault build's pause before each batch's snapshot has a commit replayed then, which the run shows.
-  test("a commit a standby's run shows before decoding reaches it is named by the batch that shows it (KYBER_FAULTS)", { timeout: 180_000 }, async (t) => {
-    await standby.query("load 'kyber'");
-    if (!(await standby.query("select 1 where current_setting('kyber.decode_pause', true) is not null")).length)
-      return t.skip("needs KYBER_FAULTS to stop before a batch's snapshot");
+  faultsTest("a commit a standby's run shows before decoding reaches it is named by the batch that shows it", { timeout: 180_000 }, async (t) => {
     const configure = (...settings: string[]) => run("psql", "-h", "/tmp", "-p", String(standbyPort), "-U", "postgres", "-d", "postgres", "-c", "load 'kyber'", ...settings.flatMap((s) => ["-c", "alter system " + s]), "-c", "select pg_reload_conf()");
     const reset = () => configure("reset kyber.decode_pause", "reset kyber.delta_path", "reset kyber.rerun_max_share");
     // Runs alone: a probe already catches up.
