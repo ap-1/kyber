@@ -126,7 +126,9 @@ REVOKE EXECUTE ON FUNCTION kyber.logical_poll(integer) FROM PUBLIC;
 -- per window (coalesce.c).
 CREATE TABLE kyber.loss_windows (
   relid regclass PRIMARY KEY,
-  loss_window interval NOT NULL,
+  -- As kyber.loss_window bounds it, for a restore's INSERT too (kyber.check_owner).
+  loss_window interval NOT NULL CHECK (loss_window BETWEEN interval '1 millisecond' AND interval '1 minute'
+    AND extract(day FROM loss_window) = 0 AND extract(month FROM loss_window) = 0 AND extract(year FROM loss_window) = 0),
   coalesced boolean NOT NULL DEFAULT false
 );
 SELECT pg_catalog.pg_extension_config_dump('kyber.loss_windows', '');
@@ -289,3 +291,38 @@ CREATE EVENT TRIGGER kyber_forget_dropped ON sql_drop EXECUTE FUNCTION kyber.for
 CREATE FUNCTION kyber.check_altered() RETURNS event_trigger
   AS 'MODULE_PATHNAME', 'kyber_check_altered' LANGUAGE C;
 CREATE EVENT TRIGGER kyber_check_altered ON ddl_command_end WHEN TAG IN ('ALTER TABLE') EXECUTE FUNCTION kyber.check_altered();
+
+-- A restore writes the four tables pg_dump keeps with COPY, which needs INSERT: on a managed Postgres
+-- the extension is a superuser's, and the role that dumps and restores the database is the app's. A
+-- row goes in only from a role that could have made it: a table's expiry or loss window from the
+-- table's owner, as kyber.expiry and kyber.loss_window check, and a proxy or a connection from the
+-- database's owner. kyber's own functions write the tables as their owner. An OID no relation has
+-- is refused too, since a table made later could take it.
+CREATE FUNCTION kyber.check_owner() RETURNS trigger
+  LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp
+  AS $$
+DECLARE
+  owner oid;
+  name name;
+BEGIN
+  IF TG_TABLE_NAME IN ('expirations', 'loss_windows') THEN
+    SELECT c.relowner, c.relname INTO owner, name FROM pg_class c WHERE c.oid = NEW.relid;
+    IF owner IS NULL OR NOT pg_has_role(current_user, owner, 'USAGE') THEN
+      RAISE EXCEPTION 'must be owner of table %', coalesce(name, NEW.relid::oid::text) USING ERRCODE = 'insufficient_privilege';
+    END IF;
+  ELSIF NOT pg_has_role(current_user, (SELECT d.datdba FROM pg_database d WHERE d.datname = current_database()), 'USAGE') THEN
+    RAISE EXCEPTION 'must be owner of database %', current_database() USING ERRCODE = 'insufficient_privilege';
+  END IF;
+  RETURN NEW;
+END
+$$;
+CREATE TRIGGER check_owner BEFORE INSERT ON kyber.expirations FOR EACH ROW EXECUTE FUNCTION kyber.check_owner();
+CREATE TRIGGER check_owner BEFORE INSERT ON kyber.loss_windows FOR EACH ROW EXECUTE FUNCTION kyber.check_owner();
+CREATE TRIGGER check_owner BEFORE INSERT ON kyber.proxies FOR EACH ROW EXECUTE FUNCTION kyber.check_owner();
+CREATE TRIGGER check_owner BEFORE INSERT ON kyber.connections FOR EACH ROW EXECUTE FUNCTION kyber.check_owner();
+-- Under session_replication_role = replica too, which a managed host may let the app's role set.
+ALTER TABLE kyber.expirations ENABLE ALWAYS TRIGGER check_owner;
+ALTER TABLE kyber.loss_windows ENABLE ALWAYS TRIGGER check_owner;
+ALTER TABLE kyber.proxies ENABLE ALWAYS TRIGGER check_owner;
+ALTER TABLE kyber.connections ENABLE ALWAYS TRIGGER check_owner;
+GRANT INSERT ON kyber.expirations, kyber.loss_windows, kyber.proxies, kyber.connections TO PUBLIC;

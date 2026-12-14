@@ -1,6 +1,6 @@
 // Expiry and connections as rows (extension/src/sweep.c): the column a table's rows expire by, the sweeper that deletes them, proxies that lapse and the connections and rows that end with them. A server of its own: it sweeps every 20 ms, restarts, and makes, copies, renames and drops databases.
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { after, before, describe, test } from "node:test";
 import { Postgres, postgres } from "../src/index.ts";
@@ -218,6 +218,65 @@ describe("expiry and connections", { skip, concurrency: false }, () => {
     await restored.end();
     await source.end();
     for (const d of ["ex_dump", "ex_restored"]) await admin.query(`drop database ${d} with (force)`);
+  });
+
+  test("the role that owns a database dumps it and restores it into another, with its expiry, loss windows, proxies and connections", async () => {
+    const as = (role: string, db: string) => server.url.replace("postgres@", `${role}@`).replace(/\/postgres$/, `/${db}`);
+    for (const d of ["ex_own_a", "ex_own_b"]) await admin.query(`drop database if exists ${d} with (force)`);
+    for (const r of ["kyber_restorer", "kyber_stranger"]) await admin.query(`drop role if exists ${r}`);
+    await admin.query("create role kyber_restorer login");
+    await admin.query("create role kyber_stranger login");
+    // As on a managed Postgres: a superuser makes the database and the extension, and the app's role owns both databases and everything in them.
+    for (const d of ["ex_own_a", "ex_own_b"]) {
+      await admin.query(`create database ${d} owner kyber_restorer`);
+      const su = client(at(d), { max: 1 });
+      await su.query("create extension kyber");
+      await su.end();
+    }
+    const a = client(as("kyber_restorer", "ex_own_a"), { max: 1 });
+    await a.query("create table t (id int primary key, ends timestamptz)");
+    await a.query("create index on t (ends)");
+    await a.query("select kyber.expiry('t', 'ends')");
+    await a.query("insert into t values (1, now() + interval '1 hour'), (2, now() + interval '1 hour')");
+    await a.query("create table w (id int primary key, v int)");
+    await a.query("select kyber.loss_window('w', '1 second')");
+    const [{ token }] = (await a.query<{ token: string }>("select kyber.open_proxy('1 hour') as token")) as [{ token: string }];
+    const [{ id }] = (await a.query<{ id: string }>("select id::text from kyber.open_connection($1)", [token])) as [{ id: string }];
+    await a.query("create table r (connection_id uuid references kyber.connections (id) on delete cascade)");
+    await a.query("insert into r values ($1)", [id]);
+    await a.end();
+
+    const dump = execFileSync(`${bin}/pg_dump`, ["-Fc", "-d", as("kyber_restorer", "ex_own_a")]);
+    // `--no-comments` leaves out COMMENT ON EXTENSION, which only an extension's owner may run, as for any extension.
+    const restore = spawnSync(`${bin}/pg_restore`, ["--no-owner", "--no-comments", "-d", as("kyber_restorer", "ex_own_b")], { input: dump });
+    assert.equal(restore.status, 0, restore.stderr.toString());
+    const b = client(as("kyber_restorer", "ex_own_b"), { max: 1 });
+    assert.equal(await expiry(b, "t"), "ends");
+    assert.deepEqual(await b.query("select kyber.loss_window('w')::text as w"), [{ w: "00:00:01" }]);
+    assert.deepEqual(await b.query("select r.connection_id::text as id from r join kyber.connections c on c.id = r.connection_id"), [{ id }]);
+    assert.deepEqual(await b.query("select kyber.renew_proxy($1) as renewed", [token]), [{ renewed: true }], "its proxy, by the token it had");
+    // Its sweeper came with the commit that restored it.
+    await b.query("update t set ends = now() - interval '1 second' where id = 1");
+    await until("swept in the restored database", 3000, async () => (await count(b, "t")) === 1);
+
+    // A restore's INSERT and no more: a table's row is its owner's to write, and a proxy's or a connection's the database owner's.
+    await b.query("create table u (ends timestamptz)");
+    await b.query("grant all on u to kyber_stranger");
+    assert.match(await refusal(b, "insert into kyber.loss_windows values ('u', '1 hour')"), /loss_windows_loss_window_check/, "a window kyber.loss_window would refuse");
+    await b.end();
+    // From Postgres 15 a host can let a role set session_replication_role, under which only triggers enabled ALWAYS fire.
+    const replica = Number((await admin.query<{ v: string }>("select current_setting('server_version_num') as v"))[0]!.v) >= 150000;
+    if (replica) await admin.query("grant set on parameter session_replication_role to kyber_stranger");
+    const stranger = client(as("kyber_stranger", "ex_own_b"), { max: 1 });
+    if (replica) await stranger.query("set session_replication_role = replica");
+    assert.match(await refusal(stranger, "insert into kyber.expirations values ('u', 'ends')"), /must be owner of table u/);
+    assert.match(await refusal(stranger, "insert into kyber.expirations values ('4000000000', 'ends')"), /must be owner of table 4000000000/, "an OID a table made later could take");
+    assert.match(await refusal(stranger, "insert into kyber.loss_windows values ('u', '1 second')"), /must be owner of table u/);
+    assert.match(await refusal(stranger, "insert into kyber.proxies (token_hash, lapse, expires_at) values ('\\x00', '1 hour', now() + interval '1 hour')"), /must be owner of database ex_own_b/);
+    await stranger.end();
+    if (replica) await admin.query("revoke set on parameter session_replication_role from kyber_stranger");
+    for (const d of ["ex_own_a", "ex_own_b"]) await admin.query(`drop database ${d} with (force)`);
+    for (const r of ["kyber_restorer", "kyber_stranger"]) await admin.query(`drop role ${r}`);
   });
 
   test("a proxy lapses unless renewed, and takes its connections and every row that references them", async () => {

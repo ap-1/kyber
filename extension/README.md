@@ -71,6 +71,8 @@ A host that runs Postgres for its users can let a role that is not a superuser c
 
 The install script makes schema `kyber` itself and refuses one that is there already, so whoever runs `CREATE EXTENSION`, its functions sit in a schema no other role owns.
 
+The role that owns a database can dump it and restore it into another, with its tables' expiry and loss windows and its proxies and connections. `pg_restore --no-comments` leaves out the extension's comment, which only the extension's owner may set.
+
 ## Loss windows
 
 A table's loss window is how long a crash may take back its acknowledged commits. A transaction that writes only such tables commits without waiting for its WAL flush, and kyber flushes by the end of each window.
