@@ -5633,9 +5633,8 @@ fnv_bytes(uint64 h, const unsigned char *b, size_t n)
  * refused too, since a client would read another value.
  */
 static uint64
-fnv_value(uint64 h, const char *v)
+fnv_value_len(uint64 h, const char *v, uint32 len)
 {
-	uint32		len = v ? (uint32) strlen(v) : UINT32_MAX;
 	unsigned char prefix[4];
 	const char *utf8 = v;
 
@@ -5656,6 +5655,98 @@ fnv_value(uint64 h, const char *v)
 	return h;
 }
 
+static uint64
+fnv_value(uint64 h, const char *v)
+{
+	return fnv_value_len(h, v, v ? (uint32) strlen(v) : UINT32_MAX);
+}
+
+#define WORD_ONES UINT64CONST(0x0101010101010101)
+#define WORD_HIGHS UINT64CONST(0x8080808080808080)
+
+/*
+ * Whether none of eight bytes is one a JSON string escapes: a control character, '"' or '\\'. Each
+ * test sets a byte's high bit in its result where a byte is below 0x20, or equal to the character,
+ * and none where no byte is; a borrow can set more only past a byte that sets one.
+ */
+static inline bool
+json_plain_word(uint64 w)
+{
+	uint64		quote = w ^ (WORD_ONES * '"');
+	uint64		backslash = w ^ (WORD_ONES * '\\');
+
+	return (((w - WORD_ONES * 0x20) & ~w) | ((quote - WORD_ONES) & ~quote) | ((backslash - WORD_ONES) & ~backslash)) & WORD_HIGHS ? false : true;
+}
+
+/*
+ * A value as a JSON string, escaped as Postgres's escape_json escapes it in every version: \b, \f,
+ * \n, \r, \t, \" and \\, any other byte below a space as \u00XX, every other byte as it is. A run's
+ * rows are mostly this, so the bytes are read eight at a time and copied in runs.
+ */
+static void
+append_json_string(StringInfo s, const char *v, size_t len)
+{
+	size_t		i = 0;
+	size_t		from = 0;
+
+	enlargeStringInfo(s, (int) len + 2);
+	appendStringInfoCharMacro(s, '"');
+	while (i < len)
+	{
+		size_t		stop;
+
+		while (i + 8 <= len)
+		{
+			uint64		w;
+
+			memcpy(&w, v + i, 8);
+			if (!json_plain_word(w))
+				break;
+			i += 8;
+		}
+		for (stop = Min(i + 8, len); i < stop; i++)
+		{
+			unsigned char c = (unsigned char) v[i];
+
+			if (c >= 0x20 && c != '"' && c != '\\')
+				continue;
+			if (i > from)
+				appendBinaryStringInfo(s, v + from, (int) (i - from));
+			from = i + 1;
+			switch (c)
+			{
+				case '\b':
+					appendBinaryStringInfo(s, "\\b", 2);
+					break;
+				case '\f':
+					appendBinaryStringInfo(s, "\\f", 2);
+					break;
+				case '\n':
+					appendBinaryStringInfo(s, "\\n", 2);
+					break;
+				case '\r':
+					appendBinaryStringInfo(s, "\\r", 2);
+					break;
+				case '\t':
+					appendBinaryStringInfo(s, "\\t", 2);
+					break;
+				case '"':
+					appendBinaryStringInfo(s, "\\\"", 2);
+					break;
+				case '\\':
+					appendBinaryStringInfo(s, "\\\\", 2);
+					break;
+				default:
+					appendStringInfo(s, "\\u%04x", (int) c);
+					break;
+			}
+		}
+	}
+	if (len > from)
+		appendBinaryStringInfo(s, v + from, (int) (len - from));
+	appendStringInfoCharMacro(s, '"');
+}
+
 /*
  * One value of a row: added to the row's JSON text and folded into its hash. A run's rows and the
  * delta path's are both made by this, so a row built from a change prints as a run prints it.
@@ -5663,13 +5754,18 @@ fnv_value(uint64 h, const char *v)
 uint64
 kyber_row_append(StringInfo s, uint64 h, const char *v, bool first)
 {
+	size_t		len;
+
 	if (!first)
-		appendStringInfoChar(s, ',');
+		appendStringInfoCharMacro(s, ',');
 	if (v == NULL)
-		appendStringInfoString(s, "null");
-	else
-		escape_json(s, v);
-	return fnv_value(h, v);
+	{
+		appendBinaryStringInfo(s, "null", 4);
+		return fnv_value_len(h, NULL, UINT32_MAX);
+	}
+	len = strlen(v);
+	append_json_string(s, v, len);
+	return fnv_value_len(h, v, (uint32) len);
 }
 
 /* The key of this worker's row hashes, drawn when it starts: they live and die in its memory. */

@@ -131,6 +131,28 @@ describe("the delta path", { skip }, () => {
     `select id, title, rank() over w as r, count(*) over (w range between 1 preceding and 1 following) as near from ${t} where owner < 12 window w as (partition by owner order by n) order by id limit 40`,
   ];
 
+  test("every byte a JSON string escapes reaches the client as it is stored, from a run and from a probe", async () => {
+    const t = await table();
+    const text = `select id, title from ${t} where owner = 7 order by id`;
+    // Each byte a JSON string escapes, and a few it does not, at every place in an eight-byte word and past it; then every byte from 1 to 127; then UTF-8.
+    const words = `select repeat('a', k) || chr(c) || repeat('b', 17 - k) as w from unnest(array[1, 8, 9, 10, 12, 13, 31, 32, 34, 47, 92, 127]) c, generate_series(0, 17) k`;
+    await sql.query(`insert into ${t} (id, owner, title) select 5000 + row_number() over (), 7, w from (${words}) v`);
+    await sql.query(`insert into ${t} (id, owner, title) select 6000, 7, string_agg(chr(c), '' order by c) from generate_series(1, 127) c`);
+    await sql.query(`insert into ${t} (id, owner, title) values (6001, 7, 'é漢字🙂"\\' || chr(10) || 'ü' || chr(1))`);
+    const live = await sql.watch(text, []);
+    try {
+      await live.sync();
+      assert.deepEqual(live.data, await sql.query(text), "a run's rows");
+      await same(live, text, [], () => sql.query(`update ${t} set title = reverse(title) where id = 6000`), delta, "a probe's row of every byte");
+      await same(live, text, [], () => sql.query(`insert into ${t} (id, owner, title) select 6002, 7, string_agg(w, chr(9) order by w) from (${words}) v`), delta, "a probe's row of every special byte at every place");
+      await sql.query(`update ${t} set title = title || chr(13) || '"' where id between 5001 and 5216`);
+      await live.sync();
+      assert.deepEqual(live.data, await sql.query(text), "the rows of one commit that changed most of them");
+    } finally {
+      await live.close();
+    }
+  });
+
   test("a window changes the whole partition, including the one a row left", async () => {
     const t = await table();
     await sql.query(`alter table ${t} replica identity full`);
