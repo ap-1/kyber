@@ -254,6 +254,13 @@ A commit's record is flushed, and decoded, before the commit shows in any snapsh
 - **Taught by** (the same when a change is let go): a live feed let go of a change to a row past what it had loaded, while an earlier change it held, which its snapshot did not show yet, would bring that row in. The turn applied the earlier change and not the later one, and the row stayed as it was (997f80dc, found by the delta soak).
 - **Check:** a decision at decode time that a change reaches nothing counts the changes held and not yet probed (`feed_tuple_pending`).
 
+### What a probe reads
+
+A later change to anything a probe read must reach its query, as a change to what its last run read does. On logical decoding, the probe's capture extends the query's read set. On the commit ring, a run's WatchLocks cover what that run read, and a probe records none.
+
+- **Taught by:** on the commit ring, three changes went unheard and left a stale result: a join partner inserted after a probe found it missing, a sublink's row under a value only a probe had read, and the table a policy's sublink reads (26b6b3e).
+- **Check:** each new probe, or new read inside one, does one of three things. It extends the read set (`kyber_decoder_extend`). On the ring, it registers what it read until the query's next run (`ring_delta_note_probed`). Or it sends the turn to a run.
+
 ## Values and arguments
 
 A `Datum` carries no type, and an argument or field can be NULL or never set. These rules are about checking before reading.
