@@ -2465,7 +2465,20 @@ describe("the delta path", { skip }, () => {
     await admin.query("alter database kyber_test_delta set plan_cache_mode = force_generic_plan");
     await restart();
     try {
-      const lives = await Promise.all([21, 22, 23].map((o) => sql.watch(text, [o])));
+      // A scrub turn takes a statement's queries until their last runs add up to a millisecond (KYBER_SCRUB_SLICE_MS): where the first ran in less, a
+      // second joins it and they run as a family; where each took that or more, as on a sanitized build, each is checked alone, as a check that can
+      // give way to a commit. Each query's last run is its first, timed here one at a time: the change below reaches each on the path.
+      const lives: Awaited<ReturnType<typeof sql.watch>>[] = [];
+      const ms: number[] = [];
+      for (const o of [21, 22, 23]) {
+        const before = await server();
+        const live = await sql.watch(text, [o]);
+        await live.sync();
+        ms.push((await server()).run_ms - before.run_ms);
+        lives.push(live);
+      }
+      const together = Math.max(...ms) < 0.8;
+      const alone = Math.min(...ms) >= 1.25;
       // Those that took a write's change while another ran are checked for it before the write comes again, which they take again and are checked for again.
       const checked = async (took: number, after: Server) => {
         for (const deadline = Date.now() + 10_000; (await server()).delta_checks - after.delta_checks < took && Date.now() < deadline; ) await sleep(20);
@@ -2477,7 +2490,8 @@ describe("the delta path", { skip }, () => {
       for (const deadline = Date.now() + 10_000; c.delta_checks - a.delta_checks < 3 && Date.now() < deadline; await sleep(20)) c = await server();
       assert.equal(c.delta_checks - a.delta_checks, 3, "each was checked, long before its period");
       assert.ok(c.scrubs - a.scrubs >= 3, "by the scrub");
-      assert.ok(c.families - a.families >= 1, "those due together in one family");
+      if (together) assert.ok(c.families - a.families >= 1, `those due together in one family, their runs ${ms.map((m) => m.toFixed(2))} ms`);
+      if (alone) assert.equal(c.families - a.families, 0, `each alone, its run the scrub's slice or more: ${ms.map((m) => m.toFixed(2))} ms`);
       assert.equal(c.delta_mismatches, a.delta_mismatches);
       await Promise.all(lives.map((l) => l.close()));
     } finally {
