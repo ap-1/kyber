@@ -586,6 +586,41 @@ describe("the delta path", { skip }, () => {
     await live.close();
   });
 
+  test("a run of a statement with no ORDER BY keeps the last state's order: a row that stayed keeps its place, a changed one takes its old row's", async () => {
+    const t = "delta_keep";
+    await sql.query(`drop table if exists ${t}`);
+    await sql.query(`create table ${t} (id int primary key, v text not null)`);
+    await sql.query(`insert into ${t} select g, 'v' || g from generate_series(1, 6) g`);
+    const text = `select id, v from ${t}`;
+    const live = await sql.watch<{ id: number; v: string }>(text, []);
+    const order = () => live.data.map((r) => `${r.id}:${r.v}`).join(" ");
+    // The changed row keeps its place on the path; a scan now returns it last.
+    await costs(live, () => sql.query(`update ${t} set v = 'changed' where id = 2`), delta, "a row changes on the path");
+    assert.equal(order(), "1:v1 2:changed 3:v3 4:v4 5:v5 6:v6");
+    // A relation's options changed: the invalidation runs it, and every row keeps its place.
+    const runs = async (write: () => PromiseLike<unknown>) => {
+      await live.sync();
+      const a = await server();
+      await write();
+      await live.sync();
+      assert.ok((await server()).reruns > a.reruns, "it ran");
+    };
+    await runs(() => sql.query(`alter table ${t} set (fillfactor = 90)`));
+    assert.equal(order(), "1:v1 2:changed 3:v3 4:v4 5:v5 6:v6");
+    // A row changed in the run's own commit takes the place of its key's old row; a new row goes last.
+    await runs(() => sql.transaction(async (tx) => {
+      await tx.query(`update ${t} set v = 'again' where id = 4`);
+      await tx.query(`insert into ${t} values (0, 'new')`);
+      await tx.query(`alter table ${t} set (fillfactor = 80)`);
+    }));
+    assert.equal(order(), "1:v1 2:changed 3:v3 4:again 5:v5 6:v6 0:new");
+    const fresh = await sql.query<{ id: number; v: string }>(text);
+    assert.deepEqual([...live.data].sort((a, b) => a.id - b.id), [...fresh].sort((a, b) => a.id - b.id));
+    assert.equal(live.repairCount, 0);
+    await live.close();
+    await sql.query(`drop table ${t}`);
+  });
+
   test("a join with no ORDER BY: a joined row's change replaces its own rows in their places, and identical rows stay", async () => {
     const t = await table();
     const kids = `${t}_kids`;

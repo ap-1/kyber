@@ -7224,6 +7224,141 @@ edits_json(StringInfo s, KeptResult *before, LiveResult *after)
 	return nb - nkept;
 }
 
+/* An array put in the order `order` names, in the memory it is in. */
+static void *
+reordered(void *from, Size width, const int *order, int n, int stride)
+{
+	char	   *to = MemoryContextAlloc(GetMemoryChunkContext(from), width * stride * Max(n, 1));
+	int			i;
+
+	for (i = 0; i < n; i++)
+		memcpy(to + width * stride * i, (char *) from + width * stride * order[i], width * stride);
+	return to;
+}
+
+/*
+ * A run of a statement with no ORDER BY, whose order SQL leaves unspecified, in the order of the state before it: each row it shares with that state, by content, takes that state's place for it, a row of new content takes the place of a row of its key that did not come back, as the delta path places it (bag_replace), and any other row goes last, in the order Postgres returned it. Its edits then move no row that stayed. The result's arrays are put in that order, its first and last digests with them.
+ */
+static void
+keep_order(KeptResult *before, LiveResult *after, int nsec)
+{
+	int			nb = before->nrows;
+	int			na = after->nrows;
+	DiffTable	t;
+	uint64		size = 16;
+	int		   *back;
+	int		   *next;
+	int		   *took;
+	bool	   *placed;
+	int		   *order;
+	int			n = 0;
+	bool		same = true;
+	int			i,
+				j;
+
+	if (na == 0 || nb == 0 || after->digests == NULL)
+		return;
+	while (size < 2 * (uint64) (nb + na))
+		size <<= 1;
+	t.slots = palloc(sizeof(int) * size);
+	memset(t.slots, -1, sizeof(int) * size);
+	t.mask = size - 1;
+	t.groups = palloc(sizeof(DiffGroup) * na);
+	t.ngroups = 0;
+	back = palloc(sizeof(int) * na);
+	next = palloc(sizeof(int) * na);
+	/* Each content's rows of the run, in its order. */
+	for (i = 0; i < na; i++)
+	{
+		int			g = diff_group(&t, after->hashes[i], true);
+
+		next[i] = -1;
+		if (t.groups[g].front < 0)
+			t.groups[g].front = i;
+		else
+			next[back[g]] = i;
+		back[g] = i;
+	}
+	took = palloc(sizeof(int) * nb);
+	placed = palloc0(sizeof(bool) * na);
+	for (j = 0; j < nb; j++)
+	{
+		int			g = diff_group(&t, before->hashes[j], false);
+
+		took[j] = -1;
+		if (g >= 0 && t.groups[g].front >= 0)
+		{
+			took[j] = t.groups[g].front;
+			t.groups[g].front = next[took[j]];
+			placed[took[j]] = true;
+		}
+	}
+	/* A row of new content, under a key whose row did not come back: the first such place of its key. */
+	if (before->keys != NULL && before->keyhash != NULL && after->keys != NULL)
+	{
+		int			ksize = 16;
+		uint64		kmask;
+		int		   *head;
+		int		   *chain = palloc(sizeof(int) * nb);
+
+		while (ksize < 2 * nb)
+			ksize <<= 1;
+		kmask = ksize - 1;
+		head = palloc(sizeof(int) * ksize);
+		memset(head, -1, sizeof(int) * ksize);
+		for (j = nb - 1; j >= 0; j--)
+			if (took[j] < 0)
+			{
+				chain[j] = head[before->keyhash[j] & kmask];
+				head[before->keyhash[j] & kmask] = j;
+			}
+		for (i = 0; i < na; i++)
+		{
+			uint64		h;
+
+			if (placed[i] || after->keys[i] == NULL)
+				continue;
+			h = hash_bytes_extended((const unsigned char *) after->keys[i], strlen(after->keys[i]), 0);
+			for (j = head[h & kmask]; j >= 0; j = chain[j])
+				if (took[j] < 0 && before->keyhash[j] == h && strcmp(before->keys[j], after->keys[i]) == 0)
+				{
+					took[j] = i;
+					placed[i] = true;
+					break;
+				}
+		}
+	}
+	order = palloc(sizeof(int) * na);
+	for (j = 0; j < nb; j++)
+		if (took[j] >= 0)
+			order[n++] = took[j];
+	for (i = 0; i < na; i++)
+		if (!placed[i])
+			order[n++] = i;
+	Assert(n == na);
+	for (i = 0; i < na && same; i++)
+		same = order[i] == i;
+	if (!same)
+	{
+		after->rows = reordered(after->rows, sizeof(char *), order, na, 1);
+		after->hashes = reordered(after->hashes, sizeof(RowHash), order, na, 1);
+		after->digests = reordered(after->digests, sizeof(uint64), order, na, 1);
+		if (after->keys)
+			after->keys = reordered(after->keys, sizeof(char *), order, na, 1);
+		if (after->sec_keys && nsec > 0)
+			after->sec_keys = reordered(after->sec_keys, sizeof(char *), order, na, nsec);
+		after->first = after->digests[0];
+		after->last = after->digests[na - 1];
+	}
+	pfree(order);
+	pfree(t.slots);
+	pfree(t.groups);
+	pfree(back);
+	pfree(next);
+	pfree(took);
+	pfree(placed);
+}
+
 static bool
 same_columns(KeptResult *a, LiveResult *b)
 {
@@ -9047,6 +9182,9 @@ finish_run(LiveQuery *q, RunTurn turn, LiveResult *result, ErrorData *error, Str
 	take_cost = q->delta && (!result->cold || q->delta->run_cost == 0);
 
 	columns = q->result == NULL || !same_columns(q->result, result);
+	/* A multiset's run takes the order of the state before it. */
+	if (!columns && q->kept && q->kept->delta && kyber_delta_nsort(q->kept->delta) == 0)
+		keep_order(q->result, result, kyber_delta_nsec(q->kept->delta));
 	initStringInfo(&whole);
 	initStringInfo(&edits);
 	if (!columns)
