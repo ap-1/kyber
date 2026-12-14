@@ -3,7 +3,7 @@
 #
 #   .github/scripts/matrix.sh <major> <part> [oracle rounds]
 #
-# KYBER_CI_BIN names another Postgres to test, an assertion build (build-postgres.sh). KYBER_CI_PRELOAD=0 starts the shared server without kyber in shared_preload_libraries, as a server set up with CREATE EXTENSION alone runs: a tree that has no such mode says so and runs nothing. The tests that start servers of their own preload them whichever it is.
+# KYBER_CI_BIN names another Postgres to test, an assertion build (build-postgres.sh), and KYBER_CI_RING=1 says it is built from the core patch, so the worker reads the commit ring. KYBER_CI_PRELOAD=0 starts the shared server without kyber in shared_preload_libraries, as a server set up with CREATE EXTENSION alone runs: a tree that has no such mode says so and runs nothing. The tests that start servers of their own preload them whichever it is.
 #
 # <part> is `shared`, the tests that use the one server, after pg_regress; or `own`, the tests that start servers of their own, then the streaming pass and the faults build's tests. Each takes about six minutes, and run on one machine they slow each other down: a delta test's choice of a probe or a run follows what each costs, so they run on two machines.
 #
@@ -24,7 +24,7 @@ logs="${RUNNER_TEMP:-/tmp}/kyber-matrix"
 mkdir -p "$logs"
 failures=()
 summary="${GITHUB_STEP_SUMMARY:-/dev/null}"
-echo "| Postgres $major, $part$([ "$preload" = 1 ] || echo ", not preloaded")$([ -n "${KYBER_CI_BIN:-}" ] && echo ", assertions") | Result | Seconds |" >> "$summary"
+echo "| Postgres $major, $part$([ "$preload" = 1 ] || echo ", not preloaded")$([ -n "${KYBER_CI_BIN:-}" ] && echo ", assertions")$([ "${KYBER_CI_RING:-0}" = 1 ] && echo ", commit ring") | Result | Seconds |" >> "$summary"
 echo "| --- | --- | --- |" >> "$summary"
 
 stage_began=0
@@ -107,6 +107,8 @@ psql_() { "$bin/psql" -h /tmp -p "$port" -U postgres -d postgres -qX "$@"; }
 allowed_skip='KYBER_FAULTS|needs server_version_num|need Postgres 1[0-9]|before Postgres 1[0-9]|from Postgres 1[0-9]|KYBER_CORE_PG is not set|KYBER_CORE_BIN and KYBER_CORE_PORT are not set|kyber-proxy binary is not built|the openssl command makes no ML-DSA keys before 3.5'
 [ "$major" -lt 17 ] && allowed_skip="$allowed_skip|test module xid_wraparound is not installed"
 [ "$preload" = 1 ] || allowed_skip="$allowed_skip|only through the preload's shared memory"
+# A bound on the keys logical decoding's read sets learn from inserts, which the commit ring learns none of.
+[ "${KYBER_CI_RING:-0}" = 1 ] && allowed_skip="$allowed_skip|the commit ring matches no read set by key"
 # The tests the build with faults planted runs: by name, in every file a test of which skips without that build. A test that skips for want of the build and whose name does not say so would run nowhere, as a test of a planted decoding error ran nowhere, broken, until 2026-12-13: the runs on a release build fail on one.
 faults_names='built wrong|late cleanup|KYBER_FAULTS'
 
