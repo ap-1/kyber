@@ -282,8 +282,10 @@ On the commit ring, a commit shows in snapshots once it leaves the proc array, a
 
 A later change to anything a probe read must reach its query, as a change to what its last run read does. On logical decoding, the probe's capture extends the query's read set. On the commit ring, a run's WatchLocks cover what that run read, and a probe records none.
 
-- **Taught by:** on the commit ring, three changes went unheard and left a stale result: a join partner inserted after a probe found it missing, a sublink's row under a value only a probe had read, and the table a policy's sublink reads (26b6b3e).
-- **Check:** each new probe, or new read inside one, does one of three things. It extends the read set (`kyber_decoder_extend`). On the ring, it registers what it read until the query's next run (`ring_delta_note_probed`). Or it sends the turn to a run.
+- **Taught by:**
+  - On the commit ring, three changes went unheard and left a stale result: a join partner inserted after a probe found it missing, a sublink's row under a value only a probe had read, and the table a policy's sublink reads (26b6b3e).
+  - On the commit ring, a probe registers what it read only after reading it. A commit after the batch's snapshot renamed a join partner, and the batch's catch-up read its frame before the probe ran. The probe then read that partner for the first time, at the snapshot, and no WatchLock covered the row, so the query kept the old name (93020ab4).
+- **Check:** each new probe, or new read inside one, does one of three things. It extends the read set (`kyber_decoder_extend`). On the ring, it registers what it read until the query's next run (`ring_delta_note_probed`). Or it sends the turn to a run. On the ring, a frame the batch read before that registration reaches the query too, where the probe's snapshot did not show it (`ring_seen_after_probe`).
 
 ### What a run's WatchLocks cover
 
