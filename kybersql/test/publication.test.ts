@@ -4,7 +4,7 @@ import { test } from "node:test";
 import { type LiveQuery } from "../src/index.ts";
 import { Postgres } from "./reference/index.ts";
 import { faults } from "../src/live.ts";
-import { liveSkip } from "./helpers.ts";
+import { dropWithWorker, liveSkip, sleep } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skip = await liveSkip(url);
@@ -178,6 +178,60 @@ test("a batch that ends between a commit's queries still brings them to their cl
   } finally {
     await db.query(`alter database "${name}" reset kyber.batch_faults`);
     await db.end();
+  }
+});
+
+test("a commit the batch's catch-up brought to some of its queries still reaches their client together (KYBER_FAULTS)", { skip, timeout: 120_000 }, async (t) => {
+  const admin = new Postgres(url!, { max: 1 });
+  const name = "kyber_test_together";
+  try {
+    const [{ setting }] = (await admin.query<{ setting: string | null }>("select current_setting('kyber.snapshot_pause', true) as setting")) as [{ setting: string | null }];
+    if (setting === null) return t.skip("kyber was built without -DKYBER_FAULTS, which has the pause and the early ends this needs");
+    await dropWithWorker(admin, name);
+    await admin.query(`create database ${name} template template0`);
+    // Each batch stops before its snapshot, so a commit made then reaches its queries through the batch's catch-up, after the batch made its list;
+    // and ends after one run, so the others take their turns in it only by joining. None is put off by its share, which would hold the others back with it.
+    // The worker reads the settings as it starts.
+    for (const each of ["kyber.snapshot_pause = 1000", "kyber.batch_faults = 1", "kyber.delta_path = off", "kyber.rerun_max_share = 100"]) await admin.query(`alter database ${name} set ${each}`);
+    const db = new Postgres(Object.assign(new URL(url!), { pathname: `/${name}` }).href, { max: 4 });
+    try {
+      await db.query("create extension kyber");
+      const tables = ["tg_x", "tg_a", "tg_b", "tg_c"];
+      for (const table of tables) {
+        await db.query(`create table ${table} (id int primary key, n int not null)`);
+        await db.query(`insert into ${table} values (1, 0)`);
+      }
+      const seen: number[][] = [];
+      const handles: LiveQuery<{ n: number }[]>[] = [];
+      const read = () => seen.push(handles.map((h) => h.data[0]!.n));
+      for (const table of tables) handles.push(await db.watch<{ n: number }>(`select n from ${table} where id = 1`, [], { onValue: read }));
+      /** Until the worker stops before a batch's snapshot. */
+      const paused = async () => {
+        for (let i = 0; i < 1000; i++) {
+          const [row] = await admin.query<{ query: string }>(`select query from pg_stat_activity where datname = '${name}' and backend_type = 'kyber worker' and wait_event = 'PgSleep'`);
+          if (/^kyber\.snapshot_pause \d+$/.test(row?.query ?? "")) return;
+          await sleep(10);
+        }
+        assert.fail("the worker never stopped before a batch's snapshot");
+      };
+      // A commit to the first table alone: the batch that runs its query stops before its snapshot.
+      await db.query("update tg_x set n = 1 where id = 1");
+      await paused();
+      // One made during that stop, to all four: the snapshot shows it, and only the catch-up brings it to the last three.
+      const x = await db.transaction(async (tx) => {
+        for (const table of tables) await tx.query(`update ${table} set n = 2 where id = 1`);
+        return (await tx.query<{ x: string }>("select pg_current_xact_id()::text as x"))[0]!.x;
+      });
+      await Promise.all(handles.map((h) => h.awaitTxId(x)));
+      assert.deepEqual(handles.map((h) => h.data[0]!.n), [2, 2, 2, 2]);
+      for (const values of seen) assert.ok(!values.includes(2) || values.every((v) => v === 2), `a handler saw ${values.join(", ")}`);
+      await Promise.all(handles.map((h) => h.close()));
+    } finally {
+      await db.end();
+    }
+  } finally {
+    await dropWithWorker(admin, name);
+    await admin.end();
   }
 });
 

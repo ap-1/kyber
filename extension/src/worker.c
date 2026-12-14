@@ -2286,7 +2286,7 @@ typedef struct LiveQuery
 	struct KeptPlan *kept;
 	uint64		last_batch;		/* the batch whose turn it last took */
 	uint64		listed;			/* the batch whose list it was on */
-	uint64		weighed;		/* the batch that weighed its turn: enlisted it for its family's probe or run (run_batch) */
+	uint64		weighed;		/* the batch that weighed its turn: enlisted it for its family's probe or run, or took it in after its catch-up (run_batch) */
 	bool		recheck;		/* a role changed: its subscribers are checked again before it runs */
 	char	   *coarse;			/* the tables its last run read whole, by name; NULL for none */
 	struct DeltaQuery *delta;	/* what the delta path holds of it: NULL off the path */
@@ -9108,7 +9108,8 @@ static Oid	full_owner = InvalidOid;
  * family, so it would run alone where its turn was one of its family's probe or run. A commit that
  * reached 10,000 queries of one statement on one client then ran some 3,000 of them one by one, a
  * write's last result three times as late; waiting, they take their turns with their families in
- * the batches after.
+ * the batches after. One the batch's catch-up reached joins: it came too late for this batch's
+ * families, and waiting would part it from the commit's other results.
  */
 static bool
 turn_cheap(LiveQuery *q)
@@ -14848,6 +14849,8 @@ run_batch(void)
 			if (q->dead || q->listed == batch_number || (!check_turn(q) && rerun_deferred(q, now)))
 				continue;
 			q->listed = batch_number;
+			/* Too late for this batch's families: it may join the closing stretch all the same (joins_turn). */
+			q->weighed = batch_number;
 			dirty = lappend(dirty, q);
 		}
 	if (!in_recovery)
