@@ -1724,8 +1724,9 @@ async function check(conn: PgClient): Promise<void> {
   // From Postgres 19 the worker's slot can switch on logical WAL at replica.
   if (walLevel === "logical" || (walLevel === "replica" && Number(version) >= 190000)) return;
   try {
-    const raw = (await there("select kyber.core_info()")).rows[0]?.[0];
-    if (raw && JSON.parse(raw).core_hooks) return;
+    // The commit ring reads no WAL, unless kyber.core_mode = logical or this is a standby.
+    const [raw, mode, standby] = (await there("select kyber.core_info(), current_setting('kyber.core_mode', true), pg_is_in_recovery()")).rows[0] ?? [];
+    if (raw && JSON.parse(raw).core_hooks && mode?.toLowerCase() !== "logical" && standby !== "t") return;
   } catch {
     // A version without core hooks needs logical WAL.
   }
