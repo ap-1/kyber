@@ -1000,7 +1000,8 @@ const workloads: Workload[] = [
     db: { "kyber.max_worker_memory": "24MB" },
     must: ["refused-new", "grew-past-delta", "grew-past-run"],
     async setup(c) {
-      await ownerTable(c, "lk_m", 200, 1000);
+      // A live query of 5,000 rows holds about half a megabyte, so the budget refuses one after about 50 of the 200. At 1,000 rows, 200 came to 22 MB on Postgres 18, and none was refused.
+      await ownerTable(c, "lk_m", 200, 5000);
       await c.admin.query("create table lk_m2 (id int primary key, g int not null)");
       await c.admin.query("create index on lk_m2 (g)");
       await c.admin.query("insert into lk_m2 select g, 1 from generate_series(1, 100) g");
