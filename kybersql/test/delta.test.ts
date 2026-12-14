@@ -3530,7 +3530,7 @@ describe("the delta path", { skip }, () => {
     await Promise.all(lives.map((l) => l.close().catch(() => {})));
   });
 
-  test("a family probe's first outcomes are on probation of their own: a value one builds wrong is caught, the run's result delivered, and the statement taken off the path", { timeout: 60_000 }, async (t) => {
+  test("a family probe's first outcomes are on probation of their own: a value one builds wrong is caught, the run's result delivered, and the statement taken off the path (KYBER_FAULTS)", { timeout: 60_000 }, async (t) => {
     const [{ faults }] = (await sql.query<{ faults: string | null }>("select current_setting('kyber.delta_faults', true) as faults")) as [{ faults: string | null }];
     if (faults === null) return t.skip("kyber was built without -DKYBER_FAULTS, which plants the wrong result this needs");
     const restart = async () => {

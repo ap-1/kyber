@@ -75,7 +75,7 @@ test("each writer sees its own commit through a shared result during DDL and asy
   }
 });
 
-test("a commit a batch's snapshot shows before decoding reaches it is named by the run that shows it, right after a catalog change too", { skip, timeout: 180_000 }, async (t) => {
+test("a commit a batch's snapshot shows before decoding reaches it is named by the run that shows it, right after a catalog change too (KYBER_FAULTS)", { skip, timeout: 180_000 }, async (t) => {
   const admin = new Postgres(url!, { max: 1 });
   const name = "kyber_test_named";
   try {
