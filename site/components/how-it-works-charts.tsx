@@ -444,7 +444,7 @@ export function DeltaPathDiagram() {
 export function DeltaBenchChart() {
   return (
     <TufteBenchCard
-      title="Worker CPU per single-row update"
+      title="Worker CPU when 1 row changes in an N-row query"
       sql={
         <>
           <span className="kh-kw">SELECT</span> id, title <span className="kh-kw">FROM</span> items{' '}
@@ -453,7 +453,7 @@ export function DeltaBenchChart() {
         </>
       }
       kpi="10.7×"
-      comparison="less worker CPU per write than rerunning a 1,000-row query whole"
+      comparison="less worker CPU than rerunning all 1,000 rows"
       xMax={1000}
       xTicks={[
         { value: 0, label: '0' },
@@ -487,7 +487,7 @@ export function DeltaBenchChart() {
 export function NetworkBytesChart() {
   return (
     <TufteBenchCard
-      title="Wire bytes per matching single-row update"
+      title="Wire bytes when 1 row changes in an N-row query"
       sql={
         <>
           <span className="kh-kw">SELECT</span> id, title <span className="kh-kw">FROM</span> items{' '}
@@ -496,7 +496,7 @@ export function NetworkBytesChart() {
         </>
       }
       kpi="186×"
-      comparison="less network traffic than refetching a 1,000-row result whole"
+      comparison="less network traffic than refetching all 1,000 rows"
       xMax={1000}
       xTicks={[
         { value: 0, label: '0' },
