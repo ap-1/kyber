@@ -284,8 +284,12 @@ describe("the delta path's hazards", { skip }, () => {
     };
     await live.sync();
     let a = await server();
-    await check("update wgone set v = 9 where id = 1");
-    let b = await server();
+    let b = a;
+    // A batch that meets the DDL still on its way through decoding runs its queries instead, for up to four passes: the path takes one of the next writes.
+    for (let v = 9; v < 14 && b.deltas <= a.deltas; v++) {
+      await check(`update wgone set v = ${v} where id = 1`);
+      b = await server();
+    }
     assert.ok(b.deltas > a.deltas, "the path took it while the index was there");
     await check("drop index wgone_id");
     a = await server();
