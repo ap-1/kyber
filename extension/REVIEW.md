@@ -104,10 +104,13 @@ Mark a structure ready only after every call that fills it has returned. Some of
 
 A catch block runs after work that stopped partway, on a path tests seldom reach. Read what it walks through the same checks the work used: a list gathered before the work can hold members that the work, or an earlier turn, took apart.
 
-- **Taught by:** a probe's catch read `m->delta->outcome` for each query of its batch. One of them had run earlier in the batch and left the delta path, which frees its delta state, and the worker crashed with SIGSEGV (b006bde).
+- **Taught by:**
+  - A probe's catch read `m->delta->outcome` for each query of its batch. One of them had run earlier in the batch and left the delta path, which frees its delta state, and the worker crashed with SIGSEGV (b006bde).
+  - The sweeper's catch copied a table's error with `pstrdup` after `AbortCurrentTransaction`, which leaves `TopMemoryContext` current. Each sweep that passed a locked table over kept 72 bytes there for good, about one a second for as long as the lock lasted. A soak that held rows locked found it.
 - **Check:**
   - For each list a `PG_CATCH` walks, name what can have freed or detached its members since the list was made, and read each member through the check the `PG_TRY` uses (`delta_usable`, not a bare `m->delta`).
   - After `RollbackAndReleaseCurrentSubTransaction`, the transaction's memory is current, not what was current before the subtransaction began. Switch back before keeping anything.
+  - After `AbortCurrentTransaction`, `TopMemoryContext` is current. Whatever the catch allocates afterward goes in a named context (`MemoryContextStrdup(sweep_cxt, …)`), never with a bare `palloc` or `pstrdup`.
   - A new error path that a test cannot reach without help gets a fault-build setting that plants the error (`kyber.probe_faults`, `kyber.delta_faults`), and a test.
 
 ### Errors raised in the output plugin

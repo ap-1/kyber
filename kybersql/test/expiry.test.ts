@@ -547,6 +547,39 @@ describe("expiry and connections", { skip, concurrency: false }, () => {
     await admin.query("select kyber.expiry('ex_row_locked_after', null)");
   });
 
+  /** The bytes the sweeper's TopMemoryContext holds itself, from its memory contexts written to the server's log. */
+  const sweeperTopMemory = async () => {
+    const [{ pid }] = (await admin.query<{ pid: number }>("select pid from pg_stat_activity where backend_type = 'kyber sweeper' and datname = current_database()")) as [{ pid: number }];
+    const start = readFileSync(server.log, "utf8").length;
+    await admin.query("select pg_log_backend_memory_contexts($1)", [pid]);
+    let used = -1;
+    await until("the sweeper's memory contexts logged", 5000, async () => {
+      const m = new RegExp(`\\[${pid}\\][^\\n]*level: 1; TopMemoryContext: [^\\n]*?(\\d+) used`).exec(readFileSync(server.log, "utf8").slice(start));
+      used = m ? Number(m[1]) : -1;
+      return used >= 0;
+    });
+    return used;
+  };
+
+  test("a table that stays locked costs the sweeper no memory, sweep after sweep", async () => {
+    await admin.query("create table ex_long_locked (ends timestamptz)");
+    await admin.query("create index on ex_long_locked (ends)");
+    await admin.query("select kyber.expiry('ex_long_locked', 'ends')");
+    const holder = client(server.url, { max: 1 });
+    const locked = (ms: number) =>
+      holder.transaction(async (tx) => {
+        await tx.query("lock table ex_long_locked in access exclusive mode");
+        await sleep(ms);
+      });
+    // The first wait's allocations are kept for the next ones.
+    await locked(2500);
+    const before = await sweeperTopMemory();
+    // Five sweeps or so, each passing the table over after the lock timeout.
+    await locked(5500);
+    assert.equal(await sweeperTopMemory(), before, "the sweeper's TopMemoryContext held more after the table was passed over again and again");
+    await admin.query("select kyber.expiry('ex_long_locked', null)");
+  });
+
   test("a row a foreign key holds stays, and the rest go: a connection referenced without a cascade holds its proxy alone", async () => {
     await admin.query("create table ex_held (id int primary key, ends timestamptz not null)");
     await admin.query("create index on ex_held (ends)");

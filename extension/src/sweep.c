@@ -1416,7 +1416,8 @@ sweep_table(Expiring e)
 		FlushErrorState();
 		AbortCurrentTransaction();
 		deleted = 0;
-		failure = pstrdup(edata->message);
+		/* In the sweep's context: the abort left TopMemoryContext current, where it would stay for good. */
+		failure = MemoryContextStrdup(sweep_cxt, edata->message);
 		FreeErrorData(edata);
 	}
 	PG_END_TRY();
