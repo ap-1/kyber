@@ -153,7 +153,8 @@ describe("the delta path's hazards", { skip }, () => {
     scenario(
       ["create table a16 (id int not null, owner int not null, x int, primary key (id, owner)) partition by list (owner)", "create table a16_a partition of a16 for values in (1, 2)", "create table a16_b partition of a16 for values in (3, 4)", "insert into a16 select g, 1 + g % 4, g % 100 from generate_series(1, 400) g", "analyze a16"],
       "select id, owner, x from a16 where x < 10 order by x, id, owner",
-      ["update a16 set x = 5 where id = 300", "alter table a16_b replica identity nothing", "update a16 set id = id + 10000 where id = 303", "update a16 set x = 7 where id = 300", "update a16 set id = id + 10000 where id = 307"],
+      // Only a write before the DDL can take the path, which the statement leaves at the DDL (the test above). A batch that meets the setup's catalog changes still on their way through decoding runs its queries instead, for up to four passes: five writes, each a pass of its own.
+      ["update a16 set x = 5 where id = 300", "update a16 set x = 6 where id = 300", "update a16 set x = 8 where id = 300", "update a16 set x = 9 where id = 300", "update a16 set x = 4 where id = 300", "alter table a16_b replica identity nothing", "update a16 set id = id + 10000 where id = 303", "update a16 set x = 7 where id = 300", "update a16 set id = id + 10000 where id = 307"],
       true,
     ));
 
