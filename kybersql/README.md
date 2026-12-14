@@ -356,6 +356,8 @@ A live query runs under the settings a query on this client would have: what the
 
 A live query is one `SELECT`, and refuses what no commit can report, with the reason: the clock (`now()`, `CURRENT_TIMESTAMP`, and the literals `'now'`, `'today'`, `'tomorrow'` and `'yesterday'` cast to a date or time) and `random()`, in the statement, a view, a SQL function or a PL/pgSQL function's body; sequences, system catalogs, temporary tables, unlogged tables that are not [tracked](../extension/README.md#unlogged-tables), foreign tables. What it cannot see goes stale silently: a clock read by PL/Python and its like, and a column's text cast to a time at run time, such as `label::timestamptz` where `label` is `'now'`.
 
+A materialized view is read as a table. Each refresh, plain or `CONCURRENTLY`, runs the live queries on it again, so a write to a table under it shows at the next refresh.
+
 The worker's first slot in a database waits for every transaction running then to end. `onWaiting` hears what it waits for while that lasts, with the blockers it may name; without it, the wait is a process warning.
 
 ### Drizzle and Kysely

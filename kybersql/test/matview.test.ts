@@ -78,6 +78,40 @@ test("a live query on a materialized view takes each refresh, plain or concurren
   }
 });
 
+test("a refresh reruns no query but those on the view, and one rolled back to a savepoint changes nothing", { skip }, async () => {
+  const sql = new Postgres(url!, { max: 4 });
+  try {
+    await setup(sql);
+    await sql.query("drop table if exists mv_other");
+    await sql.query("create table mv_other (id int primary key)");
+    const text = "select owner, total from mv_totals order by owner";
+    const live = await sql.watch<Total>(text, []);
+    const other = await sql.watch("select id from mv_other", []);
+    await other.sync();
+    const otherRuns = other.runCount;
+    await sql.query("insert into mv_items values (4, 'b', 5)");
+    for (const refresh of ["refresh materialized view mv_totals", "refresh materialized view concurrently mv_totals"]) {
+      await sql.transaction(async (tx) => {
+        await tx.query("savepoint s");
+        await tx.query(refresh);
+        await tx.query("rollback to savepoint s");
+      });
+      await live.sync();
+      assert.deepEqual(live.data, [{ owner: "a", total: 3 }, { owner: "b", total: 10 }], refresh);
+    }
+    await sql.query("refresh materialized view mv_totals");
+    await sql.query("refresh materialized view concurrently mv_totals");
+    await live.sync();
+    assert.deepEqual(live.data, [{ owner: "a", total: 3 }, { owner: "b", total: 15 }]);
+    await other.sync();
+    assert.equal(other.runCount, otherRuns);
+    await live.close();
+    await other.close();
+  } finally {
+    await sql.end();
+  }
+});
+
 test("a materialized view joined to a table, and read through a view, takes a refresh and the table's writes", { skip }, async () => {
   const sql = new Postgres(url!, { max: 4 });
   try {

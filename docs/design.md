@@ -679,7 +679,7 @@ Logical decoding never sees an unlogged table's rows, since they write no WAL. A
 A live query reads a materialized view as it reads a table, and each refresh runs it again:
 
 - **A plain refresh** writes the new rows to storage of its own, which logical decoding skips, then swaps that storage in by rewriting the view's row in `pg_class`. The commit's invalidation of the view reaches every query that read it.
-- **A concurrent refresh** deletes and inserts the rows that changed, which decoding reports as it does a table's.
+- **A concurrent refresh** deletes and inserts the rows that changed, which decoding reports as it does a table's. Like every refresh, it also rewrites the view's row in `pg_class`, so it reaches every query on the view, even when no row changed.
 - **`WITH NO DATA`** leaves the view unreadable, so the next run ends the live query with Postgres's own error.
 
 A write to a table under the view reaches no query on it until a refresh, since the view holds what its last refresh read. Postgres refuses an unlogged materialized view, so every refresh is in the WAL a standby replays.
