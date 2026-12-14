@@ -7104,6 +7104,60 @@ refused_in(void)
 /* Work a statement does once rather than for each change: a plan made, a parse that verifies its types, a kept plan prepared. A run's or a probe's cost measured across one is not what the next would cost, so the cost rule does not take it. */
 static uint64 one_offs = 0;
 
+/*
+ * How many executors are running in the worker, one inside another: a plan made while one runs is a function's own query, planned as the function is called. Its plan cache can plan it again at every call, where it keeps custom plans, and then every run and probe of the statement plans: a plan made there is part of what each costs, not a one-off, or the cost rule would never measure that statement again. Counted around each executor's run and finish, as pg_stat_statements counts its nesting, so that an error unwinds the count.
+ */
+static int	exec_nesting = 0;
+static ExecutorRun_hook_type prev_executor_run = NULL;
+static ExecutorFinish_hook_type prev_executor_finish = NULL;
+
+static void
+#if PG_VERSION_NUM >= 180000
+nesting_executor_run(QueryDesc *queryDesc, ScanDirection direction, uint64 count)
+#else
+nesting_executor_run(QueryDesc *queryDesc, ScanDirection direction, uint64 count, bool execute_once)
+#endif
+{
+	exec_nesting++;
+	PG_TRY();
+	{
+#if PG_VERSION_NUM >= 180000
+		if (prev_executor_run)
+			prev_executor_run(queryDesc, direction, count);
+		else
+			standard_ExecutorRun(queryDesc, direction, count);
+#else
+		if (prev_executor_run)
+			prev_executor_run(queryDesc, direction, count, execute_once);
+		else
+			standard_ExecutorRun(queryDesc, direction, count, execute_once);
+#endif
+	}
+	PG_FINALLY();
+	{
+		exec_nesting--;
+	}
+	PG_END_TRY();
+}
+
+static void
+nesting_executor_finish(QueryDesc *queryDesc)
+{
+	exec_nesting++;
+	PG_TRY();
+	{
+		if (prev_executor_finish)
+			prev_executor_finish(queryDesc);
+		else
+			standard_ExecutorFinish(queryDesc);
+	}
+	PG_FINALLY();
+	{
+		exec_nesting--;
+	}
+	PG_END_TRY();
+}
+
 static PlannedStmt *
 #if PG_VERSION_NUM >= 190000
 rerun_planner(Query *parse, const char *query_string, int cursor_options, ParamListInfo bound_params, ExplainState *es)
@@ -7113,7 +7167,8 @@ rerun_planner(Query *parse, const char *query_string, int cursor_options, ParamL
 {
 	PlannedStmt *stmt;
 
-	one_offs++;
+	if (exec_nesting == 0)
+		one_offs++;
 	if (rerunning())
 	{
 		char	   *literal = kyber_clock_literal(parse, query_string);
@@ -16817,6 +16872,11 @@ kyber_worker_main(Datum arg)
 #endif
 	read_auto_limit();
 	install_rerun_hooks();
+	/* The cost rule is the worker's: only it tells a function's plans from its own. */
+	prev_executor_run = ExecutorRun_hook;
+	ExecutorRun_hook = nesting_executor_run;
+	prev_executor_finish = ExecutorFinish_hook;
+	ExecutorFinish_hook = nesting_executor_finish;
 	SpinLockAcquire(&shared->mutex);
 	refused_key = my_db->overran;
 	SpinLockRelease(&shared->mutex);

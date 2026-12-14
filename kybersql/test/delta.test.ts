@@ -1608,6 +1608,35 @@ describe("the delta path", { skip }, () => {
     await live.close();
   });
 
+  test("the cost rule measures a statement whose function plans its own query at every call: what a function plans as a run or a probe calls it is part of what each costs", { timeout: 120_000 }, async () => {
+    await sql.query("create table delta_cp_a (id int primary key, n int not null) with (autovacuum_enabled = false)");
+    await sql.query("insert into delta_cp_a select g, 0 from generate_series(1, 2000) g");
+    await sql.query("create table delta_cp_b (id int primary key, a_id int not null) with (autovacuum_enabled = false)");
+    await sql.query("insert into delta_cp_b select g, g from generate_series(1, 2000) g");
+    await sql.query("create index on delta_cp_b (a_id)");
+    await sql.query("analyze delta_cp_a, delta_cp_b");
+    // A custom plan of the function's query at every call, as a plan cache keeps them where the generic plan is estimated dearer, over skewed values.
+    await sql.query("create function delta_cp_count(int) returns bigint language plpgsql stable set plan_cache_mode = force_custom_plan as $$ begin return (select count(*) from delta_cp_b where a_id = $1); end $$");
+    const text = "select id, n, delta_cp_count(id) as c from delta_cp_a order by id";
+    const live = await sql.watch<{ id: number }>(text, []);
+    await live.sync();
+    let next = 0;
+    const rows = (k: number) => {
+      const from = next;
+      next = (next + k) % 2000;
+      return `update delta_cp_a set n = n + 1 where (id - 1 - ${from} + 2000) % 2000 < ${k}`;
+    };
+    // Before a probe is measured, a commit of more than an eighth of the rows runs: three, so that what a run costs is measured past the plans its first runs make.
+    for (let i = 1; i <= 3; i++) await same(live, text, [], () => sql.query(rows(400)), rerun, `400 rows before a probe is measured, ${i}`);
+    // The first probe finds the function's own executor, which only a capture sees: that commit runs, and the statement's probes are captured from then on.
+    await same(live, text, [], () => sql.query(rows(40)), rerun, "40 rows, the first probe");
+    // Commits of 40 rows are probed, and measure what a key costs.
+    for (let i = 1; i <= 5; i++) await same(live, text, [], () => sql.query(rows(40)), delta, `40 rows, ${i}`);
+    // Probing 400 keys costs a fraction of a run of 2,000 rows: probed.
+    for (let i = 1; i <= 3; i++) await same(live, text, [], () => sql.query(rows(400)), delta, `400 rows, measured, ${i}`);
+    await live.close();
+  });
+
   test("a statement whose commits keep changing every row of its results rests off the path, and comes back through probation once they change part of one", { timeout: 120_000 }, async () => {
     const restart = async () => {
       await admin.query("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_delta' and backend_type = 'kyber worker'");
