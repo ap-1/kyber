@@ -4,15 +4,15 @@ title: "Setup"
 
 ## Setup
 
-Kyber is the `kyber` C extension inside self-hosted Postgres 14 to 19, plus clients that speak its SQL protocol: `kybersql` for TypeScript / Node (postgres.js 4.1-compatible) and a preview `kybersql` client for Python (3.10+, psycopg 3). While 0.1.0 is in preview, install from the [repository](https://github.com/reylosql/kyber).
+Kyber has two parts: the `kyber` C extension inside Postgres and the `kybersql` Node driver. You need self-hosted Postgres 14 to 19, Node 24 or later to run TypeScript with `await using` directly (Node 18.18+ in the 18 line or 20.4+ when compiled), and a checkout of the [repository](https://github.com/reylosql/kyber) while 0.1.0 is in preview.
 
 <AgentPrompt>
 
 ```text
-Set up Kyber in this project. Kyber adds live queries to self-hosted Postgres 14 to 19 through a C extension (kyber), with first-party clients for TypeScript (postgres.js 4.1-compatible kybersql) and Python (preview kybersql on psycopg 3). Full docs as Markdown: https://kybersql.com/llms.txt.
+Set up Kyber in this project. Kyber adds live queries to self-hosted Postgres 14 to 19 through a C extension (kyber) and a postgres.js 4.1-compatible Node driver (kybersql). Full docs as Markdown: https://kybersql.com/llms.txt.
 
 1. Install the kyber Postgres extension (Docker image or make -C extension && sudo make -C extension install). On Postgres 14–18, set wal_level = logical and restart Postgres. On Postgres 19, no restart is needed. Run CREATE EXTENSION kyber as a superuser in each database that uses live queries: https://kybersql.com/docs#setup
-2. Install a client: for TypeScript/Node, pack kybersql from a checkout of https://github.com/reylosql/kyber until published on npm. Use `import { postgres } from "kybersql"`. In an existing postgres.js import, change only the package name. For Python 3.10+ (preview), run pip install "kybersql @ git+https://github.com/reylosql/kyber#subdirectory=python" (see https://kybersql.com/docs#python).
+2. Install kybersql (pack from a checkout of https://github.com/reylosql/kyber until published on npm). Use `import { postgres } from "kybersql"`. In an existing postgres.js import, change only the package name.
 3. Ensure every live query filters through an index (otherwise every write to the table reruns it) and ends its ORDER BY with a unique column so row indices are deterministic.
 4. Watch a query with `sql.watch\`...\`` (or `sql.watch("select ...", [params])`) and read changes with `for await (const event of live)` or `for await (const batch of live.batches())`. Use `await live.awaitTxId(txid)` or `await live.sync()` for read-your-writes: https://kybersql.com/docs#live-queries
 5. For per-user RLS, use `sql.as({ role, settings })`. For many sockets watching the same room or feed, share one watch and fan out in app code: https://kybersql.com/docs#fan-out
@@ -94,12 +94,7 @@ No `shared_preload_libraries` entry and no further restart are required. A datab
 
 ### Installing the driver
 
-Install `kybersql` for TypeScript or the preview client for Python (or speak [the SQL protocol](#protocol) from any Postgres driver).
-
-<Tabs items={["TypeScript (Node)", "Python (preview)"]}>
-<Tab value="TypeScript (Node)" id="install-driver-ts">
-
-Pack `kybersql` from the checkout and install the tarball until the package is published to npm. Node 24+ runs TypeScript with `await using` directly (Node 18.18+ or 20.4+ when compiled).
+Pack `kybersql` from the checkout and install the tarball until the package is published to npm.
 
 ```sh
 (cd /path/to/kyber/kybersql && npm install && npm pack)
@@ -107,20 +102,6 @@ mkdir todo-live && cd todo-live
 npm init -y && npm pkg set type=module
 npm install /path/to/kyber/kybersql/kybersql-0.1.0.tgz
 ```
-
-</Tab>
-<Tab value="Python (preview)" id="install-driver-py">
-
-The Python preview requires Python 3.10+ (`psycopg` 3 and `psycopg_pool`) and is not on PyPI yet. Install directly from GitHub:
-
-```sh
-pip install "kybersql @ git+https://github.com/reylosql/kyber#subdirectory=python"
-```
-
-See [Python](#python) for async, sync, Django, SQLAlchemy, and RLS examples.
-
-</Tab>
-</Tabs>
 
 ### First live query
 

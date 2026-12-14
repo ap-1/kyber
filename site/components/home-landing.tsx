@@ -492,27 +492,24 @@ function RlsVisual() {
   );
 }
 
-/* ── Row 04: First-party drivers (TypeScript postgres.js, Python psycopg 3, Reylo, Replicas) ── */
+/* ── Row 04: First-party TypeScript driver (postgres.js 4.1, Reylo, Replicas) ── */
 function DriverVisual() {
-  const [tab, setTab] = useState<'swap' | 'python' | 'reylo' | 'replicas'>('swap');
+  const [tab, setTab] = useState<'swap' | 'reylo' | 'replicas'>('swap');
   return (
     <div className="ml-win">
       <div className="ml-bar">
         <FileIcon />
-        {tab === 'swap' ? 'db.ts' : tab === 'python' ? 'live.py' : tab === 'reylo' ? 'app.ts' : 'client.ts'}
+        {tab === 'swap' ? 'db.ts' : tab === 'reylo' ? 'app.ts' : 'client.ts'}
       </div>
       <div className="ml-tabs" role="group" aria-label="Driver usage">
         <button type="button" className={tab === 'swap' ? 'on' : undefined} aria-pressed={tab === 'swap'} onClick={() => setTab('swap')}>
-          TypeScript
-        </button>
-        <button type="button" className={tab === 'python' ? 'on' : undefined} aria-pressed={tab === 'python'} onClick={() => setTab('python')}>
-          Python
+          postgres.js swap
         </button>
         <button type="button" className={tab === 'reylo' ? 'on' : undefined} aria-pressed={tab === 'reylo'} onClick={() => setTab('reylo')}>
           Reylo .sql
         </button>
         <button type="button" className={tab === 'replicas' ? 'on' : undefined} aria-pressed={tab === 'replicas'} onClick={() => setTab('replicas')}>
-          Replicas
+          Replicas &amp; standby
         </button>
       </div>
       {tab === 'swap' && (
@@ -541,17 +538,6 @@ function DriverVisual() {
           <span className="ml-l ml-add" data-g="+">
             <Str>`</Str>;
           </span>
-        </pre>
-      )}
-      {tab === 'python' && (
-        <pre className="kh-code kh-pad">
-          <Kw>import</Kw> kybersql{'\n'}
-          <Kw>from</Kw> psycopg_pool <Kw>import</Kw> AsyncConnectionPool{'\n'}
-          {'\n'}
-          <Kw>async with</Kw> <Fn>AsyncConnectionPool</Fn>(url) <Kw>as</Kw> pool, kybersql.<Fn>AsyncLive</Fn>(pool) <Kw>as</Kw> live:{'\n'}
-          {'  '}todos = <Kw>await</Kw> live.<Fn>watch</Fn>(<Str>&quot;select id, title from todos where owner = %s order by id&quot;</Str>, [<Str>&quot;ada&quot;</Str>], key=<Str>&quot;id&quot;</Str>){'\n'}
-          {'  '}<Kw>async for</Kw> delivery <Kw>in</Kw> todos:{'\n'}
-          {'    '}<Kw>for</Kw> event <Kw>in</Kw> delivery.events: <Fn>print</Fn>(event)
         </pre>
       )}
       {tab === 'reylo' && (
@@ -663,11 +649,11 @@ export function HomeLanding() {
           </p>
         </Row>
 
-        <Row n={4} title="First-party drivers" visual={<DriverVisual />} flip>
+        <Row n={4} title="First-party TypeScript driver" visual={<DriverVisual />} flip>
           <p>
-            Swap one import from <code>postgres.js</code> 4.1 in TypeScript, or wrap a <code>psycopg</code> 3 pool in{' '}
-            <a href="/docs#python">Python</a> (preview) with raw SQL, Django QuerySets, or SQLAlchemy statements. Any
-            other language can speak the SQL <a href="/docs#protocol">protocol</a> directly.
+            Swap one import from <code>postgres.js</code> 4.1 to get live queries alongside your existing queries and
+            transactions. Run typed <a href="https://reylo.dev">Reylo</a> <code>.sql</code> imports, route reads to
+            LSN-synced replicas, or offload live reruns to a physical standby.
           </p>
         </Row>
       </div>

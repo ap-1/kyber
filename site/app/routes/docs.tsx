@@ -12,7 +12,7 @@ import { pageOgImage } from '@/lib/og-url.server';
 
 // Keep the right table of contents inside one 900px viewport: every top-level section shows, plus
 // the key subheadings under Setup and Live queries; the rest stay on the page with their anchors.
-const FOLD = ['#identities-and-rls', '#read-replicas', '#fan-out', '#ephemeral-state', '#driver', '#python', '#protocol', '#how-it-works', '#production', '#alternatives', '#faq'];
+const FOLD = ['#identities-and-rls', '#read-replicas', '#fan-out', '#ephemeral-state', '#driver', '#protocol', '#how-it-works', '#production', '#alternatives', '#faq'];
 
 export async function loader() {
   const [data, image] = await Promise.all([
