@@ -101,7 +101,11 @@ typedef struct DeltaSecondary
 	int			corrrt;			/* its range table index in the sublink's query */
 	bool		corr_in_identity;	/* each column is the replica identity's: an update that logs no old row kept them */
 	bool		corr_logged;	/* an old row holds the columns: they are the identity's, or the identity is FULL */
-	bool		null_reaches_all;	/* an equality came from an IN's comparison, where a null among the sublink's values reaches every row */
+	/*
+	 * An equality that came from an IN's comparison where the IN sits outside a positive qual (positive_sublinks): under NOT, in a target, in an argument, where false and null tell rows apart. A null among the sublink's values makes the IN null for every driving row it finds no equal of, so a change with one runs (null_reaches_all); and a driving row whose side of the equality is null reads false while the values are empty and null once they are not, so every change probes those rows beside the equal ones (corrnulls).
+	 */
+	bool		null_reaches_all;
+	bool		corrnulls[INDEX_MAX_KEYS];
 	/*
 	 * An arm of a UNION ALL other than the first, the range table entry of its subquery (classify_union): its table's key is of the driving key's type and shows in the same hidden column, so a change to its row of key k is the driving key k, and the probe for k reads both arms.
 	 */
@@ -1148,6 +1152,39 @@ classify_secondaries(DeltaPlan *p, Query *q)
 	list_free(nullable);
 }
 
+/*
+ * The sublinks of a statement's level that keep a row only where they are true, so that false and null keep the same rows: those its WHERE, its joins' conditions or the driving table's policies reach through AND and OR alone.
+ */
+static void
+positive_sublinks(Node *node, List **out)
+{
+	ListCell   *lc;
+
+	check_stack_depth();
+	if (node == NULL)
+		return;
+	if (IsA(node, List))
+	{
+		foreach(lc, (List *) node)
+			positive_sublinks(lfirst(lc), out);
+	}
+	else if (IsA(node, FromExpr))
+	{
+		positive_sublinks((Node *) ((FromExpr *) node)->fromlist, out);
+		positive_sublinks(((FromExpr *) node)->quals, out);
+	}
+	else if (IsA(node, JoinExpr))
+	{
+		positive_sublinks(((JoinExpr *) node)->larg, out);
+		positive_sublinks(((JoinExpr *) node)->rarg, out);
+		positive_sublinks(((JoinExpr *) node)->quals, out);
+	}
+	else if (IsA(node, BoolExpr) && ((BoolExpr *) node)->boolop != NOT_EXPR)
+		positive_sublinks((Node *) ((BoolExpr *) node)->args, out);
+	else if (IsA(node, SubLink))
+		*out = lappend(*out, node);
+}
+
 /* The sublinks a statement evaluates at its own level, in what `node` holds: one inside another's query is that query's. */
 static bool
 collect_sublinks(Node *node, void *context)
@@ -1286,16 +1323,19 @@ corr_mutator(Node *node, void *context)
 }
 
 /*
- * The tables the statement's sublinks read, each a secondary whose changes reach driving rows through equalities rather than through a column of the result: in an EXISTS, an IN, a scalar or ARRAY sublink, or an ANY or ALL, in the WHERE, a join's condition, the targets or the driving table's policies. Such a sublink reads one table, which the statement reads nowhere else, and its WHERE (or an IN's comparison) equates a column of that table to one of the driving table's: a row of it that equals no driving row there is no row that driving row's sublink reads, a null equaling nothing. So a change to one of its rows reaches only the driving rows whose columns equal its values, as it was and as it is, and probing those keys answers it. A value of the row as it was is in the change only where it is a replica identity column or the identity is FULL; otherwise an update or a deletion runs (sublink_keys_for).
+ * The tables the statement's sublinks read, each a secondary whose changes reach driving rows through equalities rather than through a column of the result: in an EXISTS, an IN, a scalar or ARRAY sublink, or an ANY or ALL, in the WHERE, a join's condition, the targets or the driving table's policies. Such a sublink reads one table, which the statement reads nowhere else, and its WHERE (or an IN's comparison) equates a column of that table to one of the driving table's: a row of it that equals no driving row there is no row that driving row's sublink reads, a null equaling nothing. So a change to one of its rows reaches only the driving rows whose columns equal its values, as it was and as it is, and probing those keys answers it. An IN's comparison is the exception where the IN sits outside a positive qual, since there it tells false from null: there a change reaches the driving rows whose side is null too (corrnulls). A value of the row as it was is in the change only where it is a replica identity column or the identity is FULL; otherwise an update or a deletion runs (sublink_keys_for).
  */
 static void
 classify_sublinks(DeltaPlan *p, Query *q)
 {
 	List	   *links = NIL;
+	List	   *positive = NIL;
 	ListCell   *lc;
 
 	if (p->outer != 0 || p->outer_cte != 0 || !q->hasSubLinks || q->hasAggs || q->groupClause != NIL || q->groupingSets != NIL || q->hasDistinctOn)
 		return;
+	positive_sublinks((Node *) q->jointree, &positive);
+	positive_sublinks((Node *) rt_fetch(p->rtindex, q->rtable)->securityQuals, &positive);
 	(void) collect_sublinks((Node *) q->jointree, &links);
 	(void) collect_sublinks((Node *) q->targetList, &links);
 	(void) collect_sublinks((Node *) rt_fetch(p->rtindex, q->rtable)->securityQuals, &links);
@@ -1304,8 +1344,9 @@ classify_sublinks(DeltaPlan *p, Query *q)
 		SubLink    *sl = lfirst_node(SubLink, lc);
 		Query	   *sub = (Query *) sl->subselect;
 		CorrPair	pairs[INDEX_MAX_KEYS];
+		bool		in_nulls[INDEX_MAX_KEYS];
 		int			npairs = 0;
-		bool		from_in = false;
+		bool		tells_null = false;
 		RangeTblEntry *rte;
 		CountRel	count;
 		DeltaSecondary s;
@@ -1336,8 +1377,10 @@ classify_sublinks(DeltaPlan *p, Query *q)
 			continue;
 		foreach(qc, make_ands_implicit((Expr *) sub->jointree->quals))
 			if (npairs < INDEX_MAX_KEYS && corr_where(p, lfirst(qc), trt, &pairs[npairs]))
-				npairs++;
-		/* An IN's comparison is an equality too, where a null among the sublink's values makes it null for every row the IN finds no equal of. */
+				in_nulls[npairs++] = false;
+		/*
+		 * An IN's comparison is an equality too. In a positive qual it keeps a row only where it is true; anywhere else a null among the sublink's values makes it null for every row the IN finds no equal of, and a driving row whose side is null reads false while the values are empty and null once they are not.
+		 */
 		if (sl->subLinkType == ANY_SUBLINK && sl->testexpr != NULL)
 		{
 			List	   *tests = IsA(sl->testexpr, BoolExpr) && ((BoolExpr *) sl->testexpr)->boolop == AND_EXPR ? ((BoolExpr *) sl->testexpr)->args : list_make1(sl->testexpr);
@@ -1345,8 +1388,8 @@ classify_sublinks(DeltaPlan *p, Query *q)
 			foreach(qc, tests)
 				if (npairs < INDEX_MAX_KEYS && corr_in(p, sub, lfirst(qc), trt, &pairs[npairs]))
 				{
-					npairs++;
-					from_in = true;
+					in_nulls[npairs++] = !list_member_ptr(positive, sl);
+					tells_null |= !list_member_ptr(positive, sl);
 				}
 		}
 		if (npairs == 0)
@@ -1405,7 +1448,7 @@ classify_sublinks(DeltaPlan *p, Query *q)
 			s.desc = CreateTupleDescCopyConstr(RelationGetDescr(rel));
 			s.corrrt = trt;
 			s.ncorr = npairs;
-			s.null_reaches_all = from_in;
+			s.null_reaches_all = tells_null;
 			s.corr_in_identity = true;
 			for (i = 0; i < npairs; i++)
 			{
@@ -1416,6 +1459,7 @@ classify_sublinks(DeltaPlan *p, Query *q)
 				s.corrtypes[i] = exprType((Node *) plain_var(pairs[i].inner));
 				s.corrops[i] = pairs[i].op;
 				s.corrcolls[i] = pairs[i].coll;
+				s.corrnulls[i] = in_nulls[i];
 				s.corrdrv = lappend(s.corrdrv, corr_mutator((Node *) pairs[i].drv, &up));
 				s.corrinner = lappend(s.corrinner, copyObject(pairs[i].inner));
 				for (j = 0; j < s.nkeys; j++)
@@ -1430,6 +1474,7 @@ classify_sublinks(DeltaPlan *p, Query *q)
 		table_close(rel, AccessShareLock);
 	}
 	list_free(links);
+	list_free(positive);
 }
 
 /* The arms of a UNION or a UNION ALL, left to right: the range table entries of the subqueries its set operations combine. False where one of them is another set operation, or where UNION and UNION ALL are mixed; `all` says which it is, -1 until one is met. */
@@ -3932,7 +3977,7 @@ kyber_sec_probe_stmt(DeltaPlan *p, int sec_idx, SPIPlanPtr plan, int nparams)
 	q = copyObject(p->query);
 	if (sec->sublink)
 	{
-		/* The driving rows whose columns equal the changed row's, each equality its own operator, the changed row's values parameters: all the statement's sublink could have read that row for. */
+		/* The driving rows whose columns equal the changed row's, each equality its own operator, the changed row's values parameters: all the statement's sublink could have read that row for. Where an IN tells false from null, its rows whose side is null as well. */
 		List	   *quals = NIL;
 		RangeTblRef *rtr = makeNode(RangeTblRef);
 		ListCell   *dc,
@@ -3945,7 +3990,18 @@ kyber_sec_probe_stmt(DeltaPlan *p, int sec_idx, SPIPlanPtr plan, int nparams)
 			OpExpr	   *eq = (OpExpr *) make_opclause(sec->corrops[i], BOOLOID, false, copyObject(lfirst(dc)), (Expr *) corr_mutator(lfirst(ic), &c), InvalidOid, sec->corrcolls[i]);
 
 			set_opfuncid(eq);
-			quals = lappend(quals, eq);
+			if (sec->corrnulls[i])
+			{
+				NullTest   *nt = makeNode(NullTest);
+
+				nt->arg = copyObject(lfirst(dc));
+				nt->nulltesttype = IS_NULL;
+				nt->argisrow = false;
+				nt->location = -1;
+				quals = lappend(quals, makeBoolExpr(OR_EXPR, list_make2(eq, nt), -1));
+			}
+			else
+				quals = lappend(quals, eq);
 		}
 		rtr->rtindex = p->rtindex;
 		q->jointree = makeFromExpr(list_make1(rtr), (Node *) make_ands_explicit(quals));
@@ -6554,7 +6610,7 @@ typedef struct CorrMoved
 } CorrMoved;
 
 /*
- * The values a change to a sublink's table brings to its equalities, as the row was and as it is, each set once, in KyberProbed's values: the parameters of kyber_sec_probe_stmt. A null equals nothing, so a row with one reaches no driving row through the equalities, unless it came from an IN's comparison, where it reaches them all. The row as it was is in the change where the log holds its values; else the query's map of the table says them, by the row's identity, read as the changes before this one in the list leave them. -1 when only a run can say which driving rows the change reaches.
+ * The values a change to a sublink's table brings to its equalities, as the row was and as it is, each set once, in KyberProbed's values: the parameters of kyber_sec_probe_stmt. A null equals nothing, so a row with one reaches no driving row through the equalities, unless it came from an IN's comparison that tells false from null, where it reaches them all. The row as it was is in the change where the log holds its values; else the query's map of the table says them, by the row's identity, read as the changes before this one in the list leave them. -1 when only a run can say which driving rows the change reaches.
  */
 static int
 sublink_keys_for(DeltaEval *ev, int sec_idx, List *changes, KyberProbed **out)

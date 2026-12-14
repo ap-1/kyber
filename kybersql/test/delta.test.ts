@@ -2995,6 +2995,26 @@ describe("the delta path", { skip }, () => {
       await same(live, notIn, [], () => sql.query("delete from delta_sl_full where id = 102"), delta, "the value deleted");
     });
 
+    // While NOT IN's values are empty, a driving row whose side is null is in the result, and once they are not it is out: the first value in and the last out probe it beside the equal rows.
+    await sql.query("insert into delta_sl_items values (201, 1, null, 't201')");
+    const emptied = "select id from delta_sl_items where owner = 1 and g not in (select g from delta_sl_full where v > 200) order by id";
+    await watching(emptied, async (live) => {
+      await same(live, emptied, [], () => sql.query("insert into delta_sl_full values (201, 3, 250)"), delta, "NOT IN: the first value in");
+      await same(live, emptied, [], () => sql.query("delete from delta_sl_full where id = 201"), delta, "NOT IN: the last value out");
+    });
+    // In a target, an IN is false for a null while its values are empty, and null once they are not.
+    const hit = "select id, g in (select g from delta_sl_full where v > 200) as hit from delta_sl_items where owner = 1 order by id";
+    await watching(hit, async (live) => {
+      await same(live, hit, [], () => sql.query("insert into delta_sl_full values (201, 3, 250)"), delta, "a target's IN: the first value in");
+      await same(live, hit, [], () => sql.query("delete from delta_sl_full where id = 201"), delta, "a target's IN: the last value out");
+    });
+    // In the WHERE alone, an IN keeps the same rows whether a null or no equal is among its values, so a null there reaches no row, and runs nothing.
+    const inWhere = "select id from delta_sl_items where owner = 1 and g in (select g from delta_sl_full where v > 35) order by id";
+    await watching(inWhere, async (live) => {
+      await same(live, inWhere, [], () => sql.query("insert into delta_sl_full values (202, null, 40)"), delta, "the WHERE's IN: a null among its values");
+      await same(live, inWhere, [], () => sql.query("delete from delta_sl_full where id = 202"), delta, "the WHERE's IN: the null deleted");
+    });
+
     // A policy's sublink, as a membership table keyed by room reads it.
     await sql.query("create table delta_sl_msgs (id int primary key, room int not null, body text) with (autovacuum_enabled = false)");
     await sql.query("create index on delta_sl_msgs (room)");
