@@ -479,6 +479,7 @@ extern bool kyber_delta_sec_probeable(DeltaPlan *plan, int sec_idx);
 extern bool kyber_delta_tuple_key(DeltaPlan *plan, int sec_idx, HeapTuple tuple, StringInfo key);
 extern bool kyber_delta_has_limit(DeltaPlan *plan);
 extern bool kyber_delta_grouped(DeltaPlan *plan);
+extern bool kyber_delta_keyless(DeltaPlan *plan);
 extern bool kyber_delta_old_keyed(DeltaPlan *plan);
 extern bool kyber_equal_is_identical(Oid type, Oid collation);
 extern bool kyber_expr_equal_is_identical(Node *expr);

@@ -11844,8 +11844,8 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 			}
 			for (i = 0; i < (batch_run ? 1 : nprobed) && answered; i++)
 			{
-				/* A group whose key is NULL in a column: GROUP BY's group of that column's NULLs, which no equality finds. */
-				uint32		nulls = kyber_delta_grouped(k->delta) ? kyber_key_nulls(keys[i].key) : 0;
+				/* A group whose key is NULL in a column: GROUP BY's group of that column's NULLs, which no equality finds. So is a keyless table's row with no value in one. */
+				uint32		nulls = kyber_delta_grouped(k->delta) || kyber_delta_keyless(k->delta) ? kyber_key_nulls(keys[i].key) : 0;
 
 				if (batch_run)
 				{

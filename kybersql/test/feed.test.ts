@@ -310,6 +310,10 @@ describe("live feeds", { skip: await liveSkip(url) }, () => {
     await assert.rejects(sql`select distinct on (v) id, v from feed_items order by v, id`.feed(), /no aggregate, GROUP BY, DISTINCT or window function/);
     await assert.rejects(sql`select distinct v from feed_items`.feed(), /no aggregate, GROUP BY, DISTINCT or window function/);
     await assert.rejects(sql`select id, v from feed_items where id < 10 union all select id, v from feed_items where id > 2490`.feed(), /no UNION|set operation/);
+    // The delta path keys a table with no key by its whole row, and a feed loads rows in the order of a key.
+    await sql`create table if not exists feed_keyless (id int, v text)`;
+    await sql`alter table feed_keyless replica identity full`;
+    await assert.rejects(sql`select id, v from feed_keyless`.feed(), /replica identity index/);
   });
 
   test("what this client holds differing from a check ends the feed and takes the statement off the path", async () => {

@@ -138,6 +138,7 @@ struct DeltaPlan
 	int			ndriving;		/* the relations whose changes are its changes: the table, or each partition of a partitioned table */
 	Oid		   *driving;
 	Oid			keyindex;		/* its replica identity's index */
+	bool		keyless;		/* a table with no such index whose every change is logged whole (REPLICA IDENTITY FULL): its key is every column, keyeq their equalities, and the rows under one key are copies of one row */
 	TupleDesc	desc;			/* the table's, when classified */
 	int			visible_ncols;	/* non-junk user columns returned to clients */
 	int			ncols;			/* visible_ncols + list_length(extra_targets) */
@@ -352,6 +353,7 @@ kyber_change_bytes(void)
 /* Forward declarations for eager keysend setup in classify(). */
 static void ready_keysend(DeltaPlan *p);
 static void ready_keycmp(DeltaPlan *p);
+static bool equal_is_identical(Oid type, int32 typmod, Oid collation);
 static void ready_sec_keysend(DeltaPlan *p, DeltaSecondary *sec);
 
 /* A table whose every change reaches the decoder: a logged one, or an unlogged one with kyber.track's triggers (track.c), whose rows come whole. */
@@ -839,6 +841,7 @@ classify_driving(DeltaPlan *p, Query *q, int outer, int outer_cte, Query *dq, in
 	Oid			identity;
 	CountRel	count;
 	bool		ok;
+	bool		keyless;
 	int			saved_extra = list_length(p->extra_targets);
 	int			i;
 
@@ -851,10 +854,40 @@ classify_driving(DeltaPlan *p, Query *q, int outer, int outer_cte, Query *dq, in
 		return false;
 	rel = table_open(rte->relid, AccessShareLock);
 	identity = identity_index(rel);
+	/* A table with no key whose changes are logged whole is keyed by every column: a partitioned table's partitions each so logged (driving_relations). */
+	keyless = !OidIsValid(identity) && (rel->rd_rel->relkind == RELKIND_PARTITIONED_TABLE || rel->rd_rel->relreplident == REPLICA_IDENTITY_FULL);
 	/* A partitioned table's rows are its partitions', each of its shape; an inheritance child's need not be its parent's. */
-	ok = changes_decoded(rel) && OidIsValid(identity) && !one_row(q, outer, dq, rtindex, rel) &&
+	ok = changes_decoded(rel) && (OidIsValid(identity) || keyless) && !one_row(q, outer, dq, rtindex, rel) &&
 		(rel->rd_rel->relkind == RELKIND_PARTITIONED_TABLE ? rte->inh : !(rte->inh && rel->rd_rel->relhassubclass));
-	if (ok)
+	/* Its key is each column it stores, in their order, by an equality under which equal values are the same bytes: two rows of the same key are copies of one row, and a probe for it returns each. */
+	if (ok && keyless)
+	{
+		TupleDesc	desc = RelationGetDescr(rel);
+
+		p->nkeys = 0;
+		for (i = 0; ok && i < desc->natts; i++)
+		{
+			Form_pg_attribute a = TupleDescAttr(desc, i);
+			TypeCacheEntry *tc;
+
+			if (a->attisdropped)
+				continue;
+#if PG_VERSION_NUM >= 180000
+			if (a->attgenerated == ATTRIBUTE_GENERATED_VIRTUAL)
+				continue;
+#endif
+			tc = lookup_type_cache(a->atttypid, TYPECACHE_EQ_OPR);
+			ok = p->nkeys < INDEX_MAX_KEYS && OidIsValid(tc->eq_opr) && equal_is_identical(a->atttypid, a->atttypmod, a->attcollation);
+			if (ok)
+			{
+				p->keyatts[p->nkeys] = a->attnum;
+				p->keyeq[p->nkeys] = tc->eq_opr;
+				p->nkeys++;
+			}
+		}
+		ok = ok && p->nkeys > 0;
+	}
+	else if (ok)
 	{
 		index = index_open(identity, AccessShareLock);
 		ok = index->rd_index->indisvalid && index->rd_index->indnkeyatts <= INDEX_MAX_KEYS;
@@ -930,6 +963,7 @@ classify_driving(DeltaPlan *p, Query *q, int outer, int outer_cte, Query *dq, in
 		p->outer_cte = outer_cte;
 		p->rtindex = rtindex;
 		p->keyindex = identity;
+		p->keyless = keyless;
 		p->desc = CreateTupleDescCopyConstr(RelationGetDescr(rel));
 	}
 	else if (list_length(p->extra_targets) > saved_extra)
@@ -2471,7 +2505,7 @@ classify_union(DeltaPlan *p, Query *q)
 	/* The first arm's table drives, its key the hidden column whether or not the arm shows it too, since another arm's column there need not be its key. */
 	sub = rt_fetch(linitial_int(arms), q->rtable)->subquery;
 	ref = linitial_node(RangeTblRef, sub->jointree->fromlist);
-	if (!classify_driving(p, q, linitial_int(arms), 0, sub, ref->rtindex) || p->nkeys != 1 || p->keytypes[0] != type)
+	if (!classify_driving(p, q, linitial_int(arms), 0, sub, ref->rtindex) || p->keyless || p->nkeys != 1 || p->keytypes[0] != type)
 		return false;
 	p->extra_targets = NIL;
 	p->keycols[0] = add_extra_target(p, (Expr *) makeVar(linitial_int(arms), col, type, -1, coll, 0));
@@ -3148,6 +3182,7 @@ driving_unchanged(DeltaPlan *p)
 	same = changes_decoded(rel) &&
 		(rel->rd_rel->relkind == RELKIND_PARTITIONED_TABLE || !(rte->inh && rel->rd_rel->relhassubclass)) &&
 		(p->grouped || identity_index(rel) == p->keyindex) && kyber_delta_desc_ok(p, RelationGetDescr(rel)) &&
+		(!p->keyless || rel->rd_rel->relkind == RELKIND_PARTITIONED_TABLE || rel->rd_rel->relreplident == REPLICA_IDENTITY_FULL) &&
 		/* An aggregate ordered by a unique index's columns, and DISTINCT ON, are on the path by that index and their NOT NULL, which may have gone since. */
 		(!p->grouped || group_order_proved(p->query));
 	/* A partition attached or detached since, one changed in shape, or one whose replica identity no longer carries the key. */
@@ -3172,7 +3207,7 @@ driving_unchanged(DeltaPlan *p)
 		same = windows_peer_safe(dq, p->rtindex, rel);
 	}
 	table_close(rel, AccessShareLock);
-	if (same && !p->grouped)
+	if (same && !p->grouped && !p->keyless)
 	{
 		Relation	index = index_open(p->keyindex, AccessShareLock);
 
@@ -3291,7 +3326,7 @@ kyber_delta_same(DeltaPlan *a, DeltaPlan *b)
 {
 	int			s;
 
-	if (!(a->relid == b->relid && a->keyindex == b->keyindex && a->grouped == b->grouped && a->windowed == b->windowed && a->old_keyed == b->old_keyed && (a->maintain == NULL) == (b->maintain == NULL) && a->outer == b->outer && a->outer_cte == b->outer_cte && a->rtindex == b->rtindex &&
+	if (!(a->relid == b->relid && a->keyindex == b->keyindex && a->keyless == b->keyless && a->grouped == b->grouped && a->windowed == b->windowed && a->old_keyed == b->old_keyed && (a->maintain == NULL) == (b->maintain == NULL) && a->outer == b->outer && a->outer_cte == b->outer_cte && a->rtindex == b->rtindex &&
 		  a->nkeys == b->nkeys && a->ndriving == b->ndriving && a->visible_ncols == b->visible_ncols && a->ncols == b->ncols && a->nsec == b->nsec &&
 		  memcmp(a->driving, b->driving, sizeof(Oid) * a->ndriving) == 0 &&
 		  memcmp(a->keyatts, b->keyatts, sizeof(AttrNumber) * a->nkeys) == 0 && memcmp(a->keytypes, b->keytypes, sizeof(Oid) * a->nkeys) == 0 &&
@@ -3580,9 +3615,9 @@ key_quals(DeltaPlan *p, int nparams, uint32 nulls)
 	List	   *quals = NIL;
 	int			k;
 
-	if (!p->grouped)
+	if (!p->grouped && !p->keyless)
 		return build_key_quals(p->keyindex, p->desc, p->rtindex, p->nkeys, p->keyatts, nparams);
-	/* A group's: each grouping column by the equality the statement groups it by, or IS NULL for a column the group's key has no value of (`nulls`), since GROUP BY puts its NULLs in one group. One group has no key, and its probe is the statement. */
+	/* A keyless table's row: each column by its type's equality. A group's: each grouping column by the equality the statement groups it by, or IS NULL for a column the group's key has no value of (`nulls`), since GROUP BY puts its NULLs in one group. One group has no key, and its probe is the statement. */
 	for (k = 0; k < p->nkeys; k++)
 	{
 		Form_pg_attribute a = TupleDescAttr(p->desc, p->keyatts[k] - 1);
@@ -3654,7 +3689,7 @@ kyber_delta_batch_type(DeltaPlan *p)
 
 	if (p->batch_typed)
 		return p->batch_type;
-	if (p->nkeys == 1 && p->desc != NULL && !p->grouped)
+	if (p->nkeys == 1 && p->desc != NULL && !p->grouped && !p->keyless)
 	{
 		a = TupleDescAttr(p->desc, p->keyatts[0] - 1);
 		index = index_open(p->keyindex, AccessShareLock);
@@ -4561,7 +4596,7 @@ kyber_delta_decode_key(DeltaPlan *p, const char *key, Datum *values_out)
 		uint64		binlen;
 		StringInfoData buf;
 
-		if (*s == KEY_NULL && p->grouped)
+		if (*s == KEY_NULL && (p->grouped || p->keyless))
 		{
 			values_out[k] = (Datum) 0;
 			s++;
@@ -4656,6 +4691,13 @@ bool
 kyber_delta_grouped(DeltaPlan *p)
 {
 	return p != NULL && p->grouped;
+}
+
+/* A keyless table's plan: a key may have no value in a column, as a group's may. */
+bool
+kyber_delta_keyless(DeltaPlan *p)
+{
+	return p->keyless;
 }
 
 bool
@@ -5322,7 +5364,8 @@ kyber_delta_seed_row(DeltaPlan *p, TupleTableSlot *slot, char **key_out, Datum *
 		bool		isnull;
 		Datum		d = slot_getattr(slot, p->keycols[k] + 1, &isnull);
 
-		if (isnull && p->grouped)
+		/* A keyless table's row with no value in a column is held under a key no change names: a change to such a row runs (kyber_delta_tuple_key). */
+		if (isnull && (p->grouped || p->keyless))
 		{
 			appendStringInfoChar(&key, KEY_NULL);
 			continue;
@@ -7349,6 +7392,8 @@ kyber_delta_feed_refusal(DeltaPlan *p)
 {
 	if (p->query->setOperations != NULL)
 		return "a live feed's statement has no UNION: each row it loads is one row of its table, under that row's key";
+	if (p->keyless)
+		return "a live feed's table has a primary key or a replica identity index: it loads rows in the order of their key";
 	if (p->grouped || p->windowed)
 		return "a live feed's statement has no aggregate, GROUP BY, DISTINCT or window function: each row it loads is one row of its table, and a change to one row of a group changes the group's";
 	if (p->limit != NULL)

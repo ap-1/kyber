@@ -63,6 +63,10 @@ await db.query("create policy mine on notes using (owner = current_setting('app.
 await db.query("create table parts (owner int not null, id int not null, title text, n int, primary key (owner, id)) partition by hash (owner)");
 for (let r = 0; r < 3; r++) await db.query(`create table parts_${r} partition of parts for values with (modulus 3, remainder ${r})`);
 await db.query("create index on parts (title)");
+// No key: logged whole, each row its own key, its copies a multiset.
+await db.query("create table logs (room int not null, who text, n int not null default 0)");
+await db.query("alter table logs replica identity full");
+await db.query("create index on logs (room)");
 await db.query("create view item_orgs as select i.id, i.owner, i.title, i.n, o.name from items i join orgs o on o.id = i.org");
 await db.query("grant select on orgs, items, tags, members, msgs, notes, parts, item_orgs to pf_user");
 await db.query("create function item_count(o int) returns bigint language sql stable as 'select count(*) from items where owner = o'");
@@ -75,6 +79,7 @@ await db.query("insert into members select r, u from generate_series(0, 5) r, ge
 await db.query("insert into msgs select g, g % 6, 'm' || g from generate_series(1, 100) g");
 await db.query("insert into notes select g, g % 5, 'n' || g from generate_series(1, 60) g");
 await db.query("insert into parts select g % 6, g, 't' || (g % 9), g % 4 from generate_series(1, 90) g");
+await db.query("insert into logs select g % 6, 'w' || (g % 4), g % 3 from generate_series(1, 120) g");
 await db.query("analyze");
 const lim = () => (maybe(0.3) ? ` limit ${pick([1, 2, 3, 7])}` : "");
 const o = () => rnd(6);
@@ -124,6 +129,10 @@ const statements: (() => { text: string; as?: any; onPath?: boolean })[] = [
   // UNION: arms keyed by every column, the second's not its key, through the worker's map.
   () => ({ text: `select owner, n from items where n = ${rnd(5)} union select owner, n from notes where n < ${rnd(3)}` }),
   () => ({ text: `select owner from items where n > ${rnd(4)} union select room from msgs where n < ${rnd(3)} union select owner from notes order by owner${lim()}` }),
+  // A table with no key drives: alone, joined, and under a sublink.
+  () => ({ text: `select room, who, n from logs where room = ${o()} order by who, n${lim()}` }),
+  () => ({ text: `select l.room, l.who, o.name from logs l join orgs o on o.id = l.room where l.n >= ${rnd(3)} order by l.room, l.who, o.name${lim()}` }),
+  () => ({ text: `select room, who from logs l where exists (select 1 from members m where m.room = l.room and m.user_id = ${1 + rnd(4)}) order by room, who${lim()}` }),
 ];
 await replica?.replayed(db);
 // A share drop their ORDER BY and LIMIT: their result is a multiset, compared with a fresh run's as one.
@@ -154,7 +163,10 @@ let nextItem = 1000, nextMsg = 1000, nextNote = 1000;
 const anyItem = () => 1 + rnd(150);
 const big = () => `(select string_agg(md5(g::text || ${rnd(1000)}), '') from generate_series(1, 300) g)`;
 const write = () => {
-  switch (rnd(28)) {
+  switch (rnd(30)) {
+    // Copies of a row with no key come, change one at a time and together, and go.
+    case 28: return pick([`insert into logs values (${o()}, ${pick(["null", `'w${rnd(4)}'`])}, ${rnd(3)})`, `insert into logs select room, who, n from logs where room = ${o()} limit 2`, `delete from logs where ctid = (select ctid from logs where room = ${o()} limit 1)`]);
+    case 29: return pick([`update logs set n = ${rnd(3)} where ctid = (select ctid from logs where room = ${o()} and who = 'w${rnd(4)}' limit 1)`, `update logs set room = ${o()} where room = ${o()} and n = ${rnd(3)}`, `update logs set who = 'w${rnd(4)}' where who is null and room = ${o()}`]);
     case 0: case 1: return `insert into items (id, owner, org, title, n, arr) values (${nextItem++}, ${o()}, ${pick(["null", 1 + rnd(9)])}, 't${rnd(9)}', ${pick(["null", rnd(9)])}, '{${rnd(9)},${rnd(9)}}') on conflict do nothing`;
     case 2: return `delete from items where id = ${anyItem()}`;
     case 3: return `update items set id = ${nextItem++} where id = ${anyItem()}`;
