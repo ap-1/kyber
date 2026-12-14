@@ -257,7 +257,7 @@ Kyber is in preview for self-hosted Postgres 14–19. Anything commits cannot tr
 
 - **Guides**
   - [Quickstart](docs/quickstart.md)
-  - [Application patterns](https://kybersql.com/patterns) and [agent skill](skills/using-kyber/SKILL.md)
+  - [Application recipes](https://kybersql.com/docs#recipes) and [agent skill](skills/using-kyber/SKILL.md)
   - [Kyber and the alternatives](docs/should-i-use-this.md)
   - [Sharing a live query across many subscribers](docs/many-subscribers.md)
   - [Running Kyber in production](docs/production.md)

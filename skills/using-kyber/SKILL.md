@@ -10,7 +10,7 @@ compatibility: "Self-hosted Postgres 14 to 19 with the kyber C extension (incomp
 Kyber turns any Postgres `SELECT` into a live subscription inside self-hosted Postgres 14 to 19. A per-database background worker decodes WAL, reruns affected queries as each subscriber's role, and pushes row edits over ordinary SQL connections. Your backend forwards results to browsers over WebSockets or SSE.
 
 - Docs: https://kybersql.com/docs
-- Patterns: https://kybersql.com/patterns
+- Recipes: https://kybersql.com/docs#recipes
 - Full docs as Markdown: https://kybersql.com/llms.txt
 
 ## Patterns

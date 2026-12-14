@@ -1,0 +1,336 @@
+---
+title: "Recipes"
+---
+
+## Recipes
+
+Each recipe below combines a table schema, query shape, and fan-out pattern for a common live workload. Install Kyber's companion agent skill so coding agents apply these patterns (along with [Ephemeral state](#ephemeral-state), [Identities and RLS](#identities-and-rls), [Read replicas](#read-replicas), and [Production](#production)) automatically:
+
+```sh
+npx skills add reylosql/kyber --skill using-kyber
+```
+
+Pick the setup that matches your workload:
+
+| Workload | Table setup | Query shape | Fan-out model |
+| --- | --- | --- | --- |
+| [Feeds, chat, and activity logs](#feeds-chat-and-activity-logs) | Logged table with composite index on `(scope, sort_col, id)` | `ORDER BY sort_col DESC, id DESC LIMIT $n`; keyset window for older pages | One `.watch()` per room, serialize once, broadcast to sockets |
+| [Dashboards and aggregates](#dashboards-and-aggregates) | Logged table; `REPLICA IDENTITY FULL` past 100k rows if updates change groups | `GROUP BY` plain columns (1 table or 2–5 inner-joined tables), or partitioned window with unique index | Share one `.watch()` per dashboard view |
+| [Presence and live cursors](#presence-and-live-cursors) | `UNLOGGED` table + `kyber.track()`, rolling ~300 ms `trail jsonb` | Ordered scan over active cursors; separate logged table for durable objects | One upstream WebSocket per browser, 30–50 ms server batch upsert, one `.watch()` fanned out |
+| [Ephemeral state](#ephemeral-state) | `kyber.track()`, `kyber.loss_window()`, `coalesced => true`, or `kyber.expiry()` + `kyber.connections` | Standard indexed `SELECT` with deterministic `ORDER BY` | One `.watch()` per room; `sql.openConnection()` for socket-bound rows |
+| [Per-user views and RLS](#identities-and-rls) | Logged tables with Postgres RLS policies | `` sql.as({ role, settings })`...`.watch(...) `` | One watch per distinct user identity |
+
+### Feeds, chat, and activity logs
+
+Kyber has no dedicated pagination API because a standard `ORDER BY ... LIMIT` query already runs incrementally. When Postgres scans a page in index order, Kyber stops at the last row and indexes that bounded range in a priority search tree, so new rows appended past older pages wake zero older watches.
+
+Create a composite index matching the filter and sort direction, and end `ORDER BY` with a unique column so row indices stay deterministic:
+
+```sql
+CREATE TABLE messages (
+  id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  room text NOT NULL,
+  author text NOT NULL,
+  body text NOT NULL,
+  sent_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX ON messages (room, sent_at DESC, id DESC);
+```
+
+Configure `types: { timestamptz: exact.timestamptz }` so timestamps keep microsecond precision while `bigint` IDs stay JSON-safe strings, and pass `key` so edits emit `changed`:
+
+```ts twoslash
+import { postgres, exact } from "kybersql";
+
+const sql = postgres(process.env.DATABASE_URL!, {
+  types: { timestamptz: exact.timestamptz },
+});
+
+type Message = { id: string; author: string; body: string; sent_at: string };
+
+function watchRoom(room: string, limit: number) {
+  return sql<Message[]>`
+    select id, author, body, sent_at
+    from messages
+    where room = ${room}
+    order by sent_at desc, id desc
+    limit ${limit}
+  `.watch({ key: (m) => m.id });
+}
+
+let head = await watchRoom("general", 50);
+```
+
+Default `Date` decoding truncates microseconds and can skip same-millisecond rows during keyset paging, while full `types: exact` decodes `bigint` as `BigInt`. Each insert into the top 50 probes only the changed key; a full rerun happens only when a delete or update shrinks the full window.
+
+To expand a live feed without a gap or flicker, open the wider watch first and close the narrower one once the new initial snapshot resolves:
+
+```ts twoslash
+import { postgres, exact } from "kybersql";
+const sql = postgres(process.env.DATABASE_URL!, { types: { timestamptz: exact.timestamptz } });
+type Message = { id: string; author: string; body: string; sent_at: string };
+const watchRoom = (room: string, limit: number) =>
+  sql<Message[]>`select id, author, body, sent_at from messages where room = ${room} order by sent_at desc, id desc limit ${limit}`.watch({ key: (m) => m.id });
+let head = await watchRoom("general", 50);
+// ---cut---
+const wider = await watchRoom("general", 100);
+await head.close();
+head = wider;
+```
+
+To watch an older page independently, anchor on the last row of the previous page with a tuple comparison:
+
+```ts twoslash
+import { postgres, exact } from "kybersql";
+const sql = postgres(process.env.DATABASE_URL!, { types: { timestamptz: exact.timestamptz } });
+type Message = { id: string; author: string; body: string; sent_at: string };
+declare const head: { data: Message[] };
+// ---cut---
+const last = head.data.at(-1);
+const older = last
+  ? await sql<Message[]>`
+      select id, author, body, sent_at
+      from messages
+      where room = ${"general"} and (sent_at, id) < (${last.sent_at}::timestamptz, ${last.id})
+      order by sent_at desc, id desc
+      limit 50
+    `.watch({ key: (m) => m.id })
+  : null;
+```
+
+- **Skip `OFFSET`:** `OFFSET` disables the delta path and reruns the query whole on every matching commit.
+- **Cap append-only logs:** Keep a sliding tail (`ORDER BY id DESC LIMIT 100`) instead of selecting an unbounded table past `kyber.max_result_rows` (`100,000` by default).
+
+For shared rooms and feeds, one `.watch()` fanned out in app code delivers to 10,000 sockets in 0.6 ms at the median ([measured in Fan-out](#fan-out)). Read `live.batches()` so each commit goes out as one atomic frame and browsers replace state whole when `batch.resynced` is true:
+
+```ts twoslash
+import { postgres } from "kybersql";
+const sql = postgres(process.env.DATABASE_URL!);
+const room = "general";
+type Message = { id: string; author: string; body: string; sent_at: string };
+declare const sockets: Set<{ bufferedAmount: number; send(data: string): void; close(): void }>;
+// ---cut---
+// keep room watches in a map outside request scope (never await using in a join handler)
+// on join, add the socket and send live.data in the same turn
+const live = await sql<Message[]>`
+  select id, author, body, sent_at
+  from messages
+  where room = ${room}
+  order by sent_at desc, id desc
+  limit 50
+`.watch({ key: (m) => m.id });
+
+try {
+  for await (const batch of live.batches()) {
+    const frame = JSON.stringify(
+      batch.resynced ? { kind: "snapshot", rows: batch.value } : { kind: "events", events: batch.events },
+    );
+    for (const socket of [...sockets]) {
+      if (socket.bufferedAmount > 64 * 1024) {
+        sockets.delete(socket);
+        socket.close();
+        continue;
+      }
+      try {
+        socket.send(frame);
+      } catch {
+        sockets.delete(socket);
+        socket.close();
+      }
+    }
+  }
+} catch (err) {
+  console.error("room watch ended:", err);
+  for (const socket of sockets) socket.close();
+  sockets.clear();
+} finally {
+  await live.close();
+}
+```
+
+On the browser, apply each batch's `RowEvent` indices sequentially in the exact order received:
+
+```ts
+type WireMsg<R> =
+  | { kind: "snapshot"; rows: R[] }
+  | { kind: "events"; events: Array<
+      | { kind: "added"; row: R; newIndex: number }
+      | { kind: "removed"; oldIndex: number }
+      | { kind: "changed"; row: R; oldIndex: number; newIndex: number }
+    > };
+
+function applyBatch<R>(rows: R[], msg: WireMsg<R>): R[] {
+  if (msg.kind === "snapshot") return msg.rows.slice();
+  const next = rows.slice();
+  for (const e of msg.events) {
+    if (e.kind === "added") next.splice(e.newIndex, 0, e.row);
+    else if (e.kind === "removed") next.splice(e.oldIndex, 1);
+    else { next.splice(e.oldIndex, 1); next.splice(e.newIndex, 0, e.row); }
+  }
+  return next;
+}
+```
+
+Route a room's sockets to one app instance at the load balancer so each room holds one subscription across the fleet. Close the watch when `sockets.size === 0`, and in large rooms check membership at join instead of running per-viewer RLS.
+
+### Dashboards and aggregates
+
+Kyber keeps grouped aggregates incremental (`kyber.delta_aggregates = maintain`) by holding Postgres's own transition states (`aggmtransfn` and `aggminvtransfn`) and reading them with Postgres's final functions. Arithmetic, numeric scale, and overflow match Postgres because Kyber delegates every step to Postgres itself.
+
+Create an index on the grouping column and group by plain table columns:
+
+```sql
+CREATE TABLE scores (
+  id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  player text NOT NULL,
+  points int NOT NULL
+);
+
+CREATE INDEX ON scores (player);
+```
+
+Watch the top ten players with `player` as a tie-breaker (leave `sum(points)` uncast as `bigint` if totals can exceed 2.1B):
+
+```ts twoslash
+import { postgres } from "kybersql";
+const sql = postgres(process.env.DATABASE_URL!);
+// ---cut---
+type Leader = { player: string; total: number };
+
+const board = await sql<Leader[]>`
+  select player, sum(points)::int as total
+  from scores
+  group by player
+  order by total desc, player
+  limit 10
+`.watch({ key: (row) => row.player });
+```
+
+For single-row ungrouped KPI queries like `select count(*)::int as n from scores`, pass `key: () => 0` so updates emit `changed` instead of `removed` plus `added`. Aggregate shapes follow three worker paths:
+
+| Query shape | Worker path | Design note |
+| --- | --- | --- |
+| `count`, `sum`, `avg` (integers and numerics), `bool_and`, `bool_or`, variances over 1 table or 2–5 inner-joined tables (no RLS) | **Maintained in memory** | Updates only touched groups without scanning them |
+| `min` and `max` over byte-equal types (`int`, `text`, `uuid`, `timestamptz`, `numeric(p,s)`) | **Maintained** while extremum stays | Re-reads the group only when the current min or max leaves |
+| Aggregates over outer joins, RLS policies, or with `count(DISTINCT ...)` / `DISTINCT` on byte-equal types | **Probed by group** | Re-reads only the groups touched by the commit (up to 4 secondary joined tables, 5 total) |
+| `string_agg`, `array_agg`, `json_agg`, or float `sum` with `ORDER BY <unique not-null cols>` on one table | **Probed by group** | Requires a single table and a validated `NOT NULL`, non-deferrable unique index on the ordering columns |
+| Aggregates over views, unordered float `sum`, unordered `string_agg`/`array_agg`/`json_agg`, `DISTINCT` on non-byte-equal types (except `count`), unscaled `numeric` in `GROUP BY`/`min`/`max`, grouping expressions, `GROUPING SETS` | **Full rerun** | Avoid views on grouped watches; declare scale (`numeric(12,2)`) or add a unique `ORDER BY` to keep it incremental |
+
+On updates or deletes under Postgres's default replica identity (primary key only), WAL omits old values of non-PK grouping columns, so Kyber keeps a row-to-group map up to `kyber.delta_members` (`100,000` rows by default). For tables past 100,000 rows where updates or deletes touch non-PK grouping columns, run `ALTER TABLE scores REPLICA IDENTITY FULL` so WAL carries the full old row with zero map memory.
+
+Window functions probe per partition when every window uses `PARTITION BY` over plain columns of the driving table. Top-N per group inside a subquery or CTE stays on the delta path:
+
+```sql
+SELECT room, id, body
+FROM (
+  SELECT room, id, body,
+         row_number() OVER (PARTITION BY room ORDER BY sent_at DESC, id DESC) AS rn
+  FROM messages
+) ranked
+WHERE rn <= 3
+ORDER BY room, rn;
+```
+
+Window functions and `DISTINCT` follow these rules on the delta path:
+
+| Shape | Worker path | Requirement |
+| --- | --- | --- |
+| `rank`, `dense_rank`, `percent_rank`, `cume_dist` | **Probed by partition** | `PARTITION BY` over plain columns of the driving table |
+| `row_number`, `ntile`, `lag`, `lead`, `first_value`, `ROWS` frames, float `sum`, `string_agg` | **Probed by partition** | Single table; `PARTITION BY` and `ORDER BY` cover a unique index on validated `NOT NULL` columns |
+| Any window without `PARTITION BY` | **Full rerun** | Add a partition column or keep the result small |
+| `SELECT DISTINCT` over driving-table columns | **Same as `GROUP BY`** | Follows the same maintenance and probing rules as `GROUP BY` over those columns |
+| `SELECT DISTINCT ON` | **Probed by group** | Single table (no joins, `GROUP BY`/`HAVING`, aggregates, or `LIMIT`); `ON` and `ORDER BY` cover a non-deferrable, non-partial unique index on validated `NOT NULL` byte-equal columns |
+
+### Presence and live cursors
+
+The shared canvas at [draw.kybersql.com](https://draw.kybersql.com) ([`examples/draw`](https://github.com/reylosql/kyber/tree/main/examples/draw)) runs every live cursor and stroke through Postgres with no separate pub/sub store. Smooth 60 Hz playback over real internet jitter combines a tracked unlogged cursor table, a single upstream WebSocket, client-sampled timestamps, a rolling `trail` column, and adaptive viewer playback.
+
+Keep disposable cursors in a tracked `UNLOGGED` table and finished strokes in a logged table. The schema below is adapted from [draw's server](https://github.com/reylosql/kyber/blob/main/examples/draw/server.ts), with `t` widened to `double precision` to preserve sub-millisecond timestamps:
+
+```sql
+CREATE UNLOGGED TABLE cursors (
+  client text PRIMARY KEY,
+  x int NOT NULL,
+  y int NOT NULL,
+  t double precision,
+  color text NOT NULL,
+  width int NOT NULL,
+  no bigint NOT NULL,
+  stroke jsonb,
+  trail jsonb,
+  at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+
+SELECT kyber.track('cursors');
+```
+
+Buffer dirty visitors in a `Map` keyed by `client` (at most one row per visitor so `ON CONFLICT (client) DO UPDATE` never sees duplicate keys) and flush in one statement on a 30–50 ms timer:
+
+```ts twoslash
+import { postgres } from "kybersql";
+const sql = postgres(process.env.DATABASE_URL!);
+type CursorWrite = {
+  client: string;
+  x: number;
+  y: number;
+  t: number | null;
+  color: string;
+  width: number;
+  no: number;
+  stroke: [number, number, number?][] | null;
+  trail: [number, number, number][];
+};
+declare const dirtyCursors: Map<string, CursorWrite>;
+// ---cut---
+if (dirtyCursors.size > 0) {
+  const movedCursors = [...dirtyCursors.values()];
+  dirtyCursors.clear();
+  await sql`
+    insert into cursors (client, x, y, t, color, width, no, stroke, trail)
+    select client, x, y, t, color, width, no, stroke, trail
+    from jsonb_to_recordset(${sql.json(movedCursors)})
+      as c(client text, x int, y int, t float8, color text, width int, no bigint, stroke jsonb, trail jsonb)
+    on conflict (client) do update set
+      x = excluded.x, y = excluded.y, t = excluded.t, color = excluded.color, width = excluded.width,
+      no = excluded.no, stroke = excluded.stroke, trail = excluded.trail, at = clock_timestamp()
+  `;
+}
+```
+
+- **Single-wait 30–50 ms flush:** Batching every dirty visitor caps commits at 20–33/s regardless of room size, and relaying each commit as it lands avoids a second relay wait. On production, 16 ms measured no visible gain over 30 ms because network jitter dominates below 30 ms, while 50 ms cut commits and viewer bandwidth by 40% for ~16 ms more lag.
+- **One upstream WebSocket:** Send pointer batches over one persistent WebSocket (~once per frame, 16 ms) with HTTP POST (`50 ms`) only while disconnected, plus a trailing timer for final stops. Separate POST requests through Cloudflare's tunnel took 60–230 ms unevenly, capping a page posting one at a time at one batch every ~140 ms.
+
+Stamp every coalesced browser sample on a sub-millisecond clock and carry `t` end to end:
+
+```ts
+function sampled(timeStamp: number): number {
+  return Math.round((performance.timeOrigin + timeStamp) * 10) / 10;
+}
+
+canvas.addEventListener("pointermove", (e) => {
+  for (const s of e.getCoalescedEvents?.() ?? [e]) {
+    queueMove(s.clientX, s.clientY, sampled(s.timeStamp));
+  }
+});
+```
+
+- **Rolling trail:** Keep the last ~300 ms of `[x, y, t]` samples per visitor in `cursors.trail` so intermediate points survive commit coalescing.
+- **Incremental fan-out:** Forward only unseen samples (`t > lastRelayed`) as relative `dt` offsets from the frame's `t`, and broadcast removed cursors.
+- **Browser reconnects:** Skip local echoes (`client === myClientId`) and serve a cached `/replay` with `?since=<lastId>` catch-up on reconnect.
+
+Each viewer plays peer cursors on the sender's sampled clock slightly behind real time so network bursts come out as smooth motion:
+
+- **Adaptive delay:** Estimate clock offset from the fastest arrival over the last 5 seconds, then set playback delay to twice the worst recent arrival lateness plus a 10 ms margin (starting at 120 ms). Skip synthetic rest points inserted after pauses so idle cursors never inflate delay. Covering twice recent lateness cut stopped frames by 18% under 300 ms–1 s uplink stalls on production.
+- **Bounded pace and curve:** Advance playback smoothly behind the sender's clock (snapping on the first frame or after a hidden tab, and skipping idle rest gaps) at most 12% faster or slower than real time, easing near the newest point instead of stopping. Evaluate positions along a cubic Hermite curve.
+- **Synced ink:** Render each peer's active stroke only up to the playback cursor's time, placing the cursor position as the stroke tip so drawn ink ends under the cursor. Sweep peers unseen for a few seconds so restarts or crashes never leave ghost cursors behind.
+
+Measured on production (`draw.kybersql.com`) before and after moving from per-batch HTTP POSTs with naive interpolation to the WebSocket, rolling trail, and adaptive cubic playback design:
+
+| Metric | Before | After |
+| --- | --- | --- |
+| End-to-end lag | 333–364 ms | **179–289 ms** |
+| Average distance off true path | 6.3 px | **0.2 px** |
+| Frozen frames per 6 s | 7–15 | **0** |
+
+Batched per-tick writes scale to about 10,000 active rows at 20 Hz on one Postgres primary ([measured in Fan-out](#fan-out)). Past that ceiling, keep per-frame coordinates in the room process's memory and write periodic checkpoints to Postgres for scoreboards and lobbies.

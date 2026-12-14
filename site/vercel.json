@@ -19,17 +19,16 @@
     },
     {
       "src": "^/patterns/?$",
-      "has": [
-        {
-          "type": "header",
-          "key": "accept",
-          "value": "^(?!.*text/html.*text/(?:x-)?markdown).*text/(?:x-)?markdown.*$"
-        }
-      ],
-      "dest": "/patterns.md",
+      "status": 301,
       "headers": {
-        "Content-Type": "text/markdown; charset=utf-8",
-        "Vary": "Accept"
+        "Location": "/docs#recipes"
+      }
+    },
+    {
+      "src": "^/patterns\\.md$",
+      "status": 301,
+      "headers": {
+        "Location": "/index.md"
       }
     },
     {
@@ -50,7 +49,7 @@
   ],
   "headers": [
     {
-      "source": "/:page(|docs|patterns|whitepaper)",
+      "source": "/:page(|docs|whitepaper)",
       "headers": [{ "key": "Vary", "value": "Accept" }]
     },
     {
