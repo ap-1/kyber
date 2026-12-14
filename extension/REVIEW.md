@@ -253,6 +253,20 @@ A later change to anything a probe read must reach its query, as a change to wha
 - **Taught by:** on the commit ring, three changes went unheard and left a stale result: a join partner inserted after a probe found it missing, a sublink's row under a value only a probe had read, and the table a policy's sublink reads (26b6b3e).
 - **Check:** each new probe, or new read inside one, does one of three things. It extends the read set (`kyber_decoder_extend`). On the ring, it registers what it read until the query's next run (`ring_delta_note_probed`). Or it sends the turn to a run.
 
+### What a run's WatchLocks cover
+
+On the commit ring, a change reaches a query through the WatchLocks its last run took. Postgres takes them only where a scan locks, and some scans read more than they lock.
+
+- **Taught by:** on the ring, three changes went unheard and a family's result came out wrong (add36c11):
+  - A row the filter refused was updated without touching an index. The lock on its old version is not on its new one.
+  - A family's later queries rescan, and a rescan takes no table lock. A TID scan locks only the rows it found.
+  - An index scan that found nothing locks the index alone, so its table looked unread.
+  - A family's runs were captured as on logical decoding, with no filter and no whole tables, and a hash join came out wrong.
+- **Check:**
+  - A new kind of scan, or a scan run again, says what it locks: rows, pages, the table or nothing (`kyber_capture_whole_rels`).
+  - A table is compared with a run's tables (`watched_rels`) as the table, never its index.
+  - A row the filter refuses keeps its key until the next run wherever the scan could have read it (`hybrid_filter_read`).
+
 ## Values and arguments
 
 A `Datum` carries no type, and an argument or field can be NULL or never set. These rules are about checking before reading.
