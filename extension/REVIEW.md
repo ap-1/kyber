@@ -259,8 +259,10 @@ Check a value before reading it whenever it may be unset. A SQL argument or a no
   - An empty or NULL array left a hash index's scan key unset (76a85a7).
   - A `memcpy` read from a snapshot's NULL `xip` (fdefdf1), and again in a live feed, with a key-order feed's absent sort arrays beside it: UBSan in the crash hunt's corpus (794924fb).
   - An `as_role` of 0 reached an assertion (1b78820).
+  - Dropping a read set took the address of its relation's keys before the guard that a watcher never posted has no relation: UBSan at the end of fuzz seeds on Postgres 19.
 - **Check:**
   - Every SQL function argument has `PG_ARGISNULL` or a `STRICT` declaration.
+  - A field read through a pointer the guard below it says may be unset (`w->rel`, `w->br`) is read after that guard, not in a declaration above it.
   - Each `DefElem`'s `arg` is tested before `defGetString`.
   - `biss_RuntimeKeysReady` is checked before reading a bitmap index scan's keys.
   - A count is tested before each `memcpy`.

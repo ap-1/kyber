@@ -641,13 +641,15 @@ settle_dictionary(State *st, ByRel *br)
 static void
 unindex_keys(State *st, Watcher *w)
 {
-	Dictionary *d = w->br->dict;
-	KeySet	   *ks = &w->rel->keys;
+	Dictionary *d;
+	KeySet	   *ks;
 	PackedKey	k;
 	uint32		i;
 
-	if (w->widx == 0 || d == NULL)
+	/* A watcher with no number was never posted, and may have no relation yet. */
+	if (w->widx == 0 || (d = w->br->dict) == NULL)
 		return;
+	ks = &w->rel->keys;
 	for (i = 0; i < ks->n; i++)
 	{
 		keyset_get(ks, i, &k);
