@@ -141,7 +141,7 @@ test("a transaction that writes two tables reaches both queries' handles before 
   }
 });
 
-test("a batch that ends between a commit's queries still brings them to their client together", { skip }, async (t) => {
+test("a batch that ends between a commit's queries still brings them to their client together (KYBER_FAULTS)", { skip }, async (t) => {
   const db = new Postgres(url!, { max: 4 });
   const [{ setting, name }] = (await db.query<{ setting: string | null; name: string }>("select current_setting('kyber.batch_faults', true) as setting, current_database() as name")) as [{ setting: string | null; name: string }];
   if (setting === null) {
