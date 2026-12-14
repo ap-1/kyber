@@ -305,8 +305,9 @@ const setup = postgres(url, { max: 1, onnotice: false });
 const db = new Postgres(url, { max: 10 });
 const target = new URL(url);
 let bytes = 0;
-const relay = net.createServer(client => {
-  const server = net.connect(Number(target.port), target.hostname);
+// Nagle off on both sockets: a reply Postgres writes in pieces would otherwise wait out the client's delayed ACK between them, 40 ms on Linux.
+const relay = net.createServer({ noDelay: true }, client => {
+  const server = net.connect({ port: Number(target.port), host: target.hostname, noDelay: true });
   server.on("data", chunk => { bytes += chunk.length; });
   server.on("error", () => client.destroy());
   client.on("error", () => server.destroy());
