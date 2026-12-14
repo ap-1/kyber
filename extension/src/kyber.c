@@ -97,6 +97,8 @@ int			kyber_check_pause = 0;
 int			kyber_family_pause = 0;
 /* How long, in ms, a statement rests off the delta path before its queries come back to be weighed again, in place of ten minutes; 0 for those. */
 int			kyber_rest_ms = 0;
+/* Which run on the delta path, counted from when the worker starts, is measured as costing a second more of its CPU; 0 for none. */
+int			kyber_run_cost_faults = 0;
 #endif
 
 static const struct config_enum_entry delta_aggregates_options[] = {
@@ -264,6 +266,10 @@ _PG_init(void)
 							"A build for tests only: how long, in ms, a statement rests off the delta path before its queries come back to be weighed again; 0 for ten minutes.",
 							"Lets a test see a rest end by its age. Never in a release build.",
 							&kyber_rest_ms, 0, 0, PG_INT32_MAX, PGC_SUSET, GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE, NULL, NULL, NULL);
+	DefineCustomIntVariable("kyber.run_cost_faults",
+							"A build for tests only: which run on the delta path whose cost the worker measures, counted from when it starts, is measured as costing a second more of its CPU; 0 for none.",
+							"Lets a test slow one run's measure, as a busy machine can. Never in a release build.",
+							&kyber_run_cost_faults, 0, 0, PG_INT32_MAX, PGC_SUSET, GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE, NULL, NULL, NULL);
 #endif
 	kyber_observer_init();
 	kyber_worker_init();

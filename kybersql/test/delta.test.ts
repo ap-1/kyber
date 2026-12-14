@@ -1677,6 +1677,40 @@ describe("the delta path", { skip }, () => {
     }
   });
 
+  test("a statement whose commits keep changing every row of its results rests off the path though its last run before the path was slow, as a busy machine makes one (KYBER_FAULTS)", { timeout: 120_000 }, async (context) => {
+    const [{ faults }] = (await sql.query<{ faults: string | null }>("select current_setting('kyber.run_cost_faults', true) as faults")) as [{ faults: string | null }];
+    if (faults === null) return context.skip("kyber was built without -DKYBER_FAULTS, which slows a run's measure for this");
+    const restart = async () => {
+      await admin.query("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_delta' and backend_type = 'kyber worker'");
+      for (let i = 0; i < 100 && (await admin.query("select 1 from pg_replication_slots where database = 'kyber_test_delta' and active")).length > 0; i++) await sleep(50);
+    };
+    const t = await table();
+    const text = `select id, title, n from ${t} where owner = $1 order by id`;
+    // Each query's first run, then four writes' changes on probation, eight runs: the tenth measured is the last on probation, one query's. Slowed, it reads dearer than probing, so the cost rule never runs that query again to measure it anew, and the old rule weighed that one measure at every turn: never 16 whole turns in a row.
+    await admin.query("alter database kyber_test_delta set kyber.delta_probation = 8");
+    await admin.query("alter database kyber_test_delta set kyber.run_cost_faults = 10");
+    await restart();
+    try {
+      const lives = await Promise.all([25, 26].map((owner) => sql.watch<{ id: number }>(text, [owner], { key: (r) => r.id })));
+      await Promise.all(lives.map((l) => l.sync()));
+      for (let i = 1, rested = false; !rested; i++) {
+        const a = await server();
+        await sql.query(`update ${t} set n = n + 1 where owner in (25, 26)`);
+        await Promise.all(lives.map((l) => l.sync({ timeout: 10_000 })));
+        const b = await server();
+        for (const [j, owner] of [25, 26].entries()) assert.deepEqual(lives[j]!.data, await sql.query(text, [owner]), `write ${i}: owner ${owner}'s result is a fresh run's`);
+        rested = b.delta_rests > a.delta_rests;
+        assert.ok(rested || i < 40, `rested within 40 writes: ${b.deltas} deltas, ${b.reruns} runs, ${b.probation_passes} probation passes`);
+        if (rested) assert.equal(b.probation_passes, 8, "every change of the first four writes on probation, so the slowed run was its last");
+      }
+      await Promise.all(lives.map((l) => l.close()));
+    } finally {
+      await admin.query("alter database kyber_test_delta set kyber.delta_probation = 0");
+      await admin.query("alter database kyber_test_delta reset kyber.run_cost_faults");
+      await restart();
+    }
+  });
+
   test("a run on probation puts its query off for nothing under kyber.rerun_max_share, and any other run as ever", { timeout: 60_000 }, async () => {
     const restart = async () => {
       await admin.query("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_delta' and backend_type = 'kyber worker'");

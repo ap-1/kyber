@@ -2328,6 +2328,8 @@ typedef struct DeltaQuery
 	bool		whole_over;		/* such a fold met more groups than may be held, or a key it could not make: none is tried again */
 	float8		run_cost;		/* what its last run cost, likewise */
 	bool		run_cold;		/* that run planned, which the next will not: it is the first */
+	float8		run_least;		/* what its cheapest run on the path has cost, likewise: noise only adds to a run's CPU time, so this is what the rest rule weighs (weigh_whole_turn) */
+	bool		run_least_cold; /* that run planned */
 	int			cost_runs;		/* the turns in a row its probes' cost sent to runs */
 	int			cost_probes;	/* the probes change_cost has taken in */
 	bool		weighed;		/* the rule has counted the turn it waits for, which has not come yet */
@@ -10044,7 +10046,7 @@ delta_usable(LiveQuery *q)
 /*
  * Where every commit that reaches a statement's queries changes every row they hold (a tick that moves every position, one row read alone), the path probes a key for each row, which a run reads about as cheaply, and pays besides for each change handed over, each merge, and the seeds each run keeps: a quarter to a third of the worker's time, measured on ticks of 1,000 rows. So after REST_TURNS turns in a row like that among the queries of one kept plan, they rest: off the path, each query's next turn is a run that seeds nothing, and from then on they run as any other, in families. A run's result is what Postgres returned, so a rest risks nothing.
  *
- * A turn counts once three of its query's probes are measured, and only where its last run on the path cost at most REST_RUN_PROBES times what probing its rows did: a run that reads far more than it returns ends the count. A run that planned costs more than the next will, so it stands for one that did not only where it is cheap enough itself; dearer, it ends nothing.
+ * A turn counts once three of its query's probes are measured, and only where its cheapest run on the path cost at most REST_RUN_PROBES times what probing its rows did: a run that reads far more than it returns ends the count. The cheapest, as probing's cost is its least of late: a run's CPU time only grows with what else the machine runs, and no run on the path follows the last to correct one that a busy moment slowed, which alone kept a plan that should rest from ever resting. A run that planned costs more than the next will, so it stands for one that did not only where it is cheap enough itself; dearer, it ends nothing.
  *
  * One turn on the path: its commits changed `gone` of the `had` rows the query held.
  */
@@ -10063,9 +10065,9 @@ weigh_whole_turn(LiveQuery *q, int had, int gone)
 	}
 	if (d->cost_probes < 3 || d->change_cost <= 0)
 		return;
-	if (d->run_cost > REST_RUN_PROBES * had * d->change_cost)
+	if (d->run_least > REST_RUN_PROBES * had * d->change_cost)
 	{
-		if (!d->run_cold)
+		if (!d->run_least_cold)
 			k->whole_turns = 0;
 		return;
 	}
@@ -11535,7 +11537,20 @@ finish_run(LiveQuery *q, RunTurn turn, LiveResult *result, ErrorData *error, Str
 	if (take_cost && q->delta)
 	{
 		q->delta->run_cost = cpu_us + (worker_cpu_us() - own_started);
+#ifdef KYBER_FAULTS
+		{
+			static int	measured = 0;
+
+			if (kyber_run_cost_faults > 0 && ++measured == kyber_run_cost_faults)
+				q->delta->run_cost += 1000000.0;
+		}
+#endif
 		q->delta->run_cold = result->cold;
+		if (q->delta->run_least <= 0 || q->delta->run_cost < q->delta->run_least)
+		{
+			q->delta->run_least = q->delta->run_cost;
+			q->delta->run_least_cold = result->cold;
+		}
 	}
 	/* What the commits it answered did to the rows it held: a statement whose commits keep changing whole results rests off the path, and comes back once they do not. */
 	if (had >= 0 && q->kept && q->kept->resting)

@@ -107,6 +107,8 @@ extern int kyber_check_pause;
 extern int kyber_family_pause;
 /* How long a statement rests off the delta path before it is weighed again, from kyber.rest_ms, so that a test sees a rest end by its age. */
 extern int kyber_rest_ms;
+/* Which measured run on the delta path costs a second more, from kyber.run_cost_faults, so that a test sees one slow measure. */
+extern int kyber_run_cost_faults;
 #endif
 
 /* observer.c */
