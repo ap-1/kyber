@@ -22,7 +22,8 @@
 //               shows on first; macOS only
 //   footprint   the process's physical footprint less the empty regions malloc holds for reuse, macOS only; limited loosely,
 //               since it follows shared buffers until they saturate
-//   fds         open descriptors, from lsof or /proc
+//   fds         open descriptors, from lsof or /proc, less the relation and WAL files Postgres keeps open itself: its file cache
+//               holds up to max_files_per_process, and a cache rebuild that reads the catalogs from disk opens dozens at once
 //   shm         what the process maps as shared memory: the delivery area, as it grows; macOS only
 //   undelivered kyber.server().undelivered_bytes with every client caught up: bodies nothing will free
 //
@@ -31,7 +32,7 @@
 //
 // Run it on a small shared_buffers (16MB), so that the footprint saturates, and with max_prepared_transactions above 0.
 import { execFile } from "node:child_process";
-import { closeSync, openSync, readdirSync, readFileSync, readSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, statSync, writeFileSync } from "node:fs";
 import { platform } from "node:os";
 import { parseArgs } from "node:util";
 // KYBERSQL names the reference client's entry point, this checkout's by default.
@@ -172,12 +173,22 @@ async function vmStats(pid: number) {
   out.rss = Number((await run("ps", ["-o", "rss=", "-p", String(pid)])).trim()) * 1024;
   return out;
 }
+/** A table's, an index's or a fork's segment, or a WAL segment: files Postgres opens and closes itself. */
+const POSTGRES_FILE = /\/(?:(?:base\/\d+|global|pg_tblspc\/\d+\/[^/]+\/\d+)\/(?:t\d+_)?\d+(?:_fsm|_vm|_init)?(?:\.\d+)?|pg_wal\/[0-9A-F]{24})$/;
+
 async function fdCount(pid: number): Promise<number> {
-  if (platform() === "linux") return readdirSync(`/proc/${pid}/fd`).length;
+  if (platform() === "linux")
+    return readdirSync(`/proc/${pid}/fd`).filter((fd) => {
+      try {
+        return !POSTGRES_FILE.test(readlinkSync(`/proc/${pid}/fd/${fd}`));
+      } catch {
+        return false; // closed since it was listed
+      }
+    }).length;
   // lsof exits nonzero for what it cannot read; what it printed still counts.
   const out = await new Promise<string>((resolve) => execFile("lsof", ["-nP", "-p", String(pid)], { maxBuffer: 64 * 1024 * 1024, timeout: 300_000 }, (_e, o) => resolve(o)));
   // txt, cwd and the like are mappings; only those with a number are descriptors.
-  return out.split("\n").filter((l) => /^\S+\s+\d+\s+\S+\s+\d+[rwu]/.test(l)).length;
+  return out.split("\n").filter((l) => /^\S+\s+\d+\s+\S+\s+\d+[rwu]/.test(l) && !POSTGRES_FILE.test(l.split(/\s+/).slice(8).join(" "))).length;
 }
 
 /** The worker's contexts, as the server's log says them: by name, and the sum of what a design decision needs apart. */
