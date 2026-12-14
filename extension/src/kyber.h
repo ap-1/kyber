@@ -27,7 +27,7 @@
 #include "varatt.h"
 #endif
 
-/* The longest row key, its columns' binary forms in hex: a longer one watches the table whole. */
+/* The longest row key a read set holds whole, its columns' binary forms in hex: a longer one it holds as a digest (packed.h). */
 #define KYBER_KEY_SIZE 320
 
 /*

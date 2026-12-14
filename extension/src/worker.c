@@ -11136,13 +11136,6 @@ seckey_receive(TupleTableSlot *slot, DestReceiver *self)
 		pfree(hex);
 		pfree(b);
 	}
-	if (kbuf.len >= KYBER_KEY_SIZE)
-	{
-		pfree(kbuf.data);
-		MemoryContextSwitchTo(old);
-		d->overflow = true;
-		return false;
-	}
 	if (kyber_keyset_has(&d->seen, kbuf.data))
 	{
 		pfree(kbuf.data);

@@ -9,6 +9,8 @@
 #ifndef KYBER_PACKED_H
 #define KYBER_PACKED_H
 
+#include "common/hashfn.h"
+
 /* A key's packed length, at most: a text shorter than KYBER_KEY_SIZE packs shorter. */
 #define PACKED_MAX KYBER_KEY_SIZE
 
@@ -133,6 +135,51 @@ packed_append_text(StringInfo s, const unsigned char *bytes, int len)
 		s->data[s->len] = '\0';
 		i += part;
 	}
+}
+
+/*
+ * A key's text of KYBER_KEY_SIZE or more is held by read sets as its digest: an empty part, then 16
+ * bytes of two hashes of the whole text, `0:32:<hex>`. Every process writes the same digest for one
+ * text, so a read set and a change name a long key alike, and two texts that share a digest only make a
+ * change reach a query it did not change, never miss one. A key of one column never has two parts, so
+ * nothing reads a digest's bytes as a column's value (key_point). The delta path holds keys whole.
+ */
+#define KEY_DIGEST_LEN 37
+
+static inline void
+key_digest(const char *text, size_t len, char *out)
+{
+	static const char digits[] = "0123456789abcdef";
+	uint64		h[2];
+	int			o = 5;
+	int			i,
+				j;
+
+	h[0] = hash_bytes_extended((const unsigned char *) text, (int) len, 0);
+	h[1] = hash_bytes_extended((const unsigned char *) text, (int) len, UINT64CONST(0x9e3779b97f4a7c15));
+	memcpy(out, "0:32:", 5);
+	for (i = 0; i < 2; i++)
+		for (j = 7; j >= 0; j--)
+		{
+			uint8		b = (uint8) (h[i] >> (j * 8));
+
+			out[o++] = digits[b >> 4];
+			out[o++] = digits[b & 0xf];
+		}
+	out[o] = '\0';
+}
+
+/* A key's text as a read set holds it: itself, or its digest where it is too long to hold whole. */
+static inline void
+key_fit(StringInfo s)
+{
+	char		digest[KEY_DIGEST_LEN + 1];
+
+	if (s->len < KYBER_KEY_SIZE)
+		return;
+	key_digest(s->data, s->len, digest);
+	resetStringInfo(s);
+	appendBinaryStringInfo(s, digest, KEY_DIGEST_LEN);
 }
 
 #endif							/* KYBER_PACKED_H */

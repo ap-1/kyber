@@ -145,6 +145,7 @@ typedef struct DRel
 	bool		keyed;
 	KeySet		keys;
 	int			nlearned;		/* those of them it learned from changes since it was parsed (learn_key) */
+	int			nstale;			/* digests of long keys whose rows left the result, which it keeps (kyber_decoder_drop_key) */
 	List	   *pending;		/* the keys while the read set is parsed, in the parse's own memory */
 	struct Watcher *watcher;	/* its entry in the index by relation */
 	bool		driving;		/* on the delta path, its query's driving table, or one of its partitions: its changes are handed over */
@@ -1806,13 +1807,34 @@ kyber_decoder_drop_key(LogicalDecodingContext *ctx, int64 id, const char *key)
 	ListCell   *lc;
 	bool		dropped = false;
 	PackedKey	k;
+	char		digest[KEY_DIGEST_LEN + 1];
+	size_t		len;
 
 	if (e == NULL || !e->sub->delta)
 		return false;
 	/* What it holds is no longer what its text says: the next run's read set is registered whatever it says. */
 	e->sub->has_text = false;
+	/*
+	 * A key too long to hold whole is held as its digest, which another key the result still holds may
+	 * share: it stays, so that a change to that key still reaches the query, and is counted (learn_key).
+	 */
+	len = strlen(key);
+	if (len >= KYBER_KEY_SIZE)
+	{
+		key_digest(key, len, digest);
+		if (!pack_key(digest, KEY_DIGEST_LEN, &k))
+			return false;
+		foreach(lc, e->sub->rels)
+		{
+			DRel	   *rel = lfirst(lc);
+
+			if (rel->driving && !rel->coarse && rel->keyed && keyset_has(&rel->keys, &k))
+				rel->nstale++;
+		}
+		return false;
+	}
 	/* A key no read set can hold is in none. */
-	if (!pack_key(key, strlen(key), &k))
+	if (!pack_key(key, len, &k))
 		return false;
 	/* Drop from every driving DRel (the initial one and any extended by secondary probes). */
 	foreach(lc, e->sub->rels)
@@ -2236,7 +2258,7 @@ view_row(ChangeView *v, bool old, Datum **values, bool **nulls)
 	*nulls = *np;
 }
 
-/* The change's row key on these columns, as keyed read sets keep them, into st->key: false when it cannot be compared. */
+/* The change's row key on these columns, as keyed read sets keep them, into `out`, its digest where it is long (key_fit): false when it cannot be compared. */
 static bool
 compute_key(State *st, ChangeView *v, StringInfo out, bool new_row, int n, const AttrNumber *atts, const Oid *types, Oid *send, bool *send_ready)
 {
@@ -2289,7 +2311,8 @@ compute_key(State *st, ChangeView *v, StringInfo out, bool new_row, int n, const
 		hex[hex_encode(VARDATA(b), len, hex)] = '\0';
 		kyber_append_key_part(out, hex);
 	}
-	return out->len < KYBER_KEY_SIZE;
+	key_fit(out);
+	return true;
 }
 
 /* The change's row key on these columns, made once per change, in st->key and packed in st->change_key: false when it cannot be compared. */
@@ -2725,6 +2748,9 @@ learn_key(State *st, Watcher *w, ChangeView *v)
 	 * Once they are as many again as a run read, a run reads them anew.
 	 */
 	if (w->sub->grouped && rel->nlearned > (int64) rel->keys.n - rel->nlearned + 4096)
+		return false;
+	/* Nor what a result of rows let go but holds as digests, once they are as many again as it holds. */
+	if (rel->nstale > (int64) rel->keys.n - rel->nstale + 4096)
 		return false;
 	if (!keyset_add(&rel->keys, &st->learned_key, w->sub->cxt))
 		return true;

@@ -4686,7 +4686,7 @@ kyber_delta_tuple_key(DeltaPlan *p, int sec_idx, HeapTuple tuple, StringInfo key
 			return false;
 		append_key_value(key, &keysend[k], d);
 	}
-	return key->len < KYBER_KEY_SIZE;
+	return true;
 }
 
 /* An aggregate statement's classification: its key names a group, not a row. */
@@ -4862,8 +4862,6 @@ kyber_whole_fold_row(KyberWholeFold *w, TupleTableSlot *slot)
 			else
 				append_key_value(&w->key, &p->keysend[k], values[k]);
 		}
-		if (w->key.len >= KYBER_KEY_SIZE)
-			return false;
 		group = kyber_maintain_whole_group(w->ev, w->groups, w->key.data);
 		if (group == NULL)
 			return false;
@@ -4931,7 +4929,7 @@ kyber_members_seed_row(DeltaPlan *p, KyberMembers *members, TupleTableSlot *slot
 		else
 			append_key_value(k < p->nid ? &row : &group, k < p->nid ? &p->idsend[k] : &p->keysend[k - p->nid], slot->tts_values[k]);
 	}
-	ok = ok && group.len < KYBER_KEY_SIZE && kyber_members_put(members, row.data, group.data);
+	ok = ok && kyber_members_put(members, row.data, group.data);
 	pfree(row.data);
 	pfree(group.data);
 	return ok;
@@ -5145,7 +5143,7 @@ ready_corrio(DeltaPlan *p, DeltaSecondary *sec)
 	sec->corrio_ready = true;
 }
 
-/* A row's values on a sublink's equalities, as a map holds them: each one's binary form, or KEY_NULL. False for one the tuple does not hold (an unchanged TOASTed value), or too long to hold. */
+/* A row's values on a sublink's equalities, as a map holds them: each one's binary form, or KEY_NULL. False for one the tuple does not hold (an unchanged TOASTed value). */
 static bool
 corr_value(DeltaPlan *p, DeltaSecondary *sec, HeapTuple tuple, StringInfo out)
 {
@@ -5166,7 +5164,7 @@ corr_value(DeltaPlan *p, DeltaSecondary *sec, HeapTuple tuple, StringInfo out)
 		else
 			append_key_value(out, &sec->corrsend[i], v);
 	}
-	return out->len < KYBER_KEY_SIZE;
+	return true;
 }
 
 /* The values a map holds, read back in the current memory: each its type's, or null. */
@@ -5291,7 +5289,7 @@ kyber_corr_seed_row(DeltaPlan *p, int sec_idx, KyberMembers *map, TupleTableSlot
 		else
 			append_key_value(k < sec->nkeys ? &row : &value, k < sec->nkeys ? &sec->keysend[k] : &sec->corrsend[k - sec->nkeys], slot->tts_values[k]);
 	}
-	ok = ok && row.len < KYBER_KEY_SIZE && value.len < KYBER_KEY_SIZE && kyber_members_put(map, row.data, value.data);
+	ok = ok && kyber_members_put(map, row.data, value.data);
 	pfree(row.data);
 	pfree(value.data);
 	return ok;
@@ -5377,8 +5375,6 @@ kyber_delta_seed_row(DeltaPlan *p, TupleTableSlot *slot, char **key_out, Datum *
 			return false;
 		append_key_value(&key, &p->keysend[k], d);
 	}
-	if (key.len >= KYBER_KEY_SIZE)
-		return false;
 	*key_out = key.data;
 	for (k = 0; k < p->nsort; k++)
 	{
@@ -5416,7 +5412,7 @@ kyber_delta_seed_row(DeltaPlan *p, TupleTableSlot *slot, char **key_out, Datum *
 				}
 				append_key_value(&skey, &sec->keysend[k], d);
 			}
-			if (has_null || skey.len >= KYBER_KEY_SIZE)
+			if (has_null)
 			{
 				pfree(skey.data);
 				sec_keys[s] = NULL;
@@ -5485,7 +5481,7 @@ typedef enum KeysForm
  * as a key of fixed-size columns does, a key is its parts' bytes alone and their lengths are kept once:
  * 4 bytes for an int4 key, where its text and a pointer to it took 32. Otherwise each key is in `pool`:
  * its length in four bytes, then its kind and its packed bytes, or its text where it does not pack (a
- * group's NULL part, a text past KYBER_KEY_SIZE). A key let go stays in the pool until those let go are
+ * group's NULL part, a text of KYBER_KEY_SIZE or more). A key let go stays in the pool until those let go are
  * half of it and it must grow.
  */
 struct DeltaKeys
@@ -6679,8 +6675,6 @@ sublink_keys_for(DeltaEval *ev, int sec_idx, List *changes, KyberProbed **out)
 						return -1;
 					append_key_value(&value, &p->keysend[i], d);
 				}
-				if (value.len >= KYBER_KEY_SIZE)
-					return -1;
 				for (j = 0; j < n && strcmp(keys[j].key, value.data) != 0; j++)
 					;
 				if (j == n)

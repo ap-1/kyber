@@ -913,7 +913,7 @@ describe("the delta path", { skip }, () => {
     await sql.query(`drop table ${t}, ${o}`);
   });
 
-  test("rows keyed by text: keys of one length until a longer one comes, hundreds let go and as many new, each a change on the path and a fresh run's, and a key too long to pack", async () => {
+  test("rows keyed by text: keys of one length until a longer one comes, hundreds let go and as many new, each a change on the path and a fresh run's, and a key too long to hold whole", async () => {
     const t = "delta_text_keys";
     await sql.query(`drop table if exists ${t}`);
     await sql.query(`create table ${t} (id text primary key, owner int not null, k int not null) with (autovacuum_enabled = false)`);
@@ -934,18 +934,214 @@ describe("the delta path", { skip }, () => {
     const end = await server();
     assert.ok(end.delta_checks > before.delta_checks, "checks ran");
     assert.equal(end.delta_mismatches, before.delta_mismatches, "no check found a difference");
-    // A key past what a read set holds (157 bytes of one column) reaches the query as any write to its table does, and while its result holds the key it runs, seeding nothing.
-    for (const [statement, what] of [
-      [`insert into ${t} values (repeat('z', 300), 2, 8)`, "a key too long to pack"],
-      [`update ${t} set k = 1000 where id in (repeat('z', 300), 'b12345')`, "its row and one of a packed key move"],
-      [`delete from ${t} where id = repeat('z', 300)`, "it goes"],
-    ]) {
-      await sql.query(statement!);
-      await live.sync();
-      assert.deepEqual(live.data, await sql.query(text), `${what}: the result is a fresh run's`);
-    }
+    // A key past what a read set holds whole (157 bytes of one column) is held as its digest, and its row takes its changes on the path as any other.
+    await step(`insert into ${t} values (repeat('z', 300), 2, 8)`, "a key too long to hold whole");
+    await step(`update ${t} set k = 1000 where id in (repeat('z', 300), 'b12345')`, "its row and one of a packed key move");
+    await step(`delete from ${t} where id = repeat('z', 300)`, "it goes");
     await live.close();
     await sql.query(`drop table ${t}`);
+  });
+
+  /** A URL for `n`, an SQL expression, of about 410 bytes: well past the 157 bytes of one column a read set holds whole. `wide` makes it about 1,000. */
+  const href = (n: string | number, wide = false) => `('https://example.com/' || repeat(md5((${n})::text), ${wide ? 30 : 12}) || '/' || (${n}))`;
+  /** Rows as a multiset, for a statement whose order SQL leaves unspecified. */
+  const sorted = (rows: readonly unknown[]) => rows.map((r) => JSON.stringify(r)).sort();
+
+  test("rows keyed by URLs, too long to hold whole: they move, come, go and change key on the path, a write to a row the query never read reaches nothing, and one to a row it let go probes and finds nothing", async () => {
+    const t = "delta_long_keys";
+    await sql.query(`create table ${t} (id text primary key, owner int not null, k int not null) with (autovacuum_enabled = false)`);
+    await sql.query(`create index on ${t} (owner)`);
+    await sql.query(`insert into ${t} select ${href("g")}, g % 40, g from generate_series(1, 2000) g`);
+    await sql.query(`analyze ${t}`);
+    const text = `select id, k from ${t} where owner < 3 order by k, id`;
+    const live = await sql.watch<{ id: string }>(text, [], { key: (r) => r.id });
+    assert.equal(live.data.length, 150);
+    assert.ok(live.data.every((r) => r.id.length > 400), "every key is past what a read set holds whole");
+    const step = (statement: string, what: string, cost = delta) => same(live, text, [], () => sql.query(statement), cost, what);
+    await step(`update ${t} set k = -1 where id = ${href(41)}`, "a row moves");
+    await step(`insert into ${t} values (${href(2001)}, 1, 5)`, "a row comes");
+    await step(`insert into ${t} values (${href(2002, true)}, 2, 6)`, "a row of a key of about 1,000 bytes comes");
+    await step(`update ${t} set id = ${href(3001)} where id = ${href(82)}`, "a row's key changes");
+    await step(`update ${t} set k = k + 1 where id = ${href(1999)}`, "a row the query never read", { reruns: 0, deltas: 0 });
+    await step(`update ${t} set owner = 30 where id = ${href(81)}`, "a row leaves the filter");
+    // A read set holds such a key as its digest, which another key the result still holds could share: the digest stays, so a change to the row the result let go still reaches the query, whose probe finds nothing.
+    await step(`update ${t} set k = k + 1 where id = ${href(81)}`, "the row it let go changes");
+    await step(`delete from ${t} where id in (${href(2001)}, ${href(2002, true)})`, "two rows go");
+    await step(`delete from ${t} where owner = 1 and k between 100 and 1000`, "rows go at once");
+    await step(`insert into ${t} select ${href("g")}, 1, g from generate_series(100, 1000) g where g % 40 = 1`, "and come back under the same keys");
+    // The worker holds the rows, as the changes left them, against runs.
+    const before = await server();
+    await sleep(2500);
+    await step(`update ${t} set k = k + 1 where id = ${href(1)}`, "after the checks");
+    const end = await server();
+    assert.ok(end.delta_checks > before.delta_checks, "checks ran");
+    assert.equal(end.delta_mismatches, before.delta_mismatches, "no check found a difference");
+    await live.close();
+    // Keys all of one length are held as their bytes alone, until one too long to hold whole comes.
+    const m = "delta_long_mixed";
+    await sql.query(`create table ${m} (id text primary key, k int not null) with (autovacuum_enabled = false)`);
+    await sql.query(`insert into ${m} select lpad(g::text, 4, '0'), g from generate_series(1, 2000) g`);
+    await sql.query(`create index on ${m} (k)`);
+    await sql.query(`analyze ${m}`);
+    const mixed = `select id, k from ${m} where k < 100 order by k desc, id`;
+    const held = await sql.watch<{ id: string }>(mixed, [], { key: (r) => r.id });
+    const put = (statement: string, what: string) => same(held, mixed, [], () => sql.query(statement), delta, what);
+    await put(`update ${m} set k = k + 1 where id = '0007'`, "a key of one length");
+    await put(`insert into ${m} values (${href(1)}, 50)`, "a key too long to hold whole among them");
+    await put(`update ${m} set k = 98 where id = ${href(1)}`, "its row moves");
+    await put(`update ${m} set k = 3 where id = '0090'`, "and one of the others");
+    await put(`delete from ${m} where id = ${href(1)}`, "it goes");
+    await held.close();
+  });
+
+  test("a window partitioned by a URL, and a partitioned table keyed by one: a row changes, moves between partitions, comes and goes on the path", async () => {
+    const w = "delta_long_window";
+    await sql.query(`create table ${w} (id int primary key, owner int not null, site text not null, n int not null default 0) with (autovacuum_enabled = false)`);
+    await sql.query(`create index on ${w} (owner)`);
+    await sql.query(`create index on ${w} (site)`);
+    await sql.query(`insert into ${w} select g, g % 40, ${href("g % 40")}, g % 13 from generate_series(1, 2000) g`);
+    await sql.query(`analyze ${w}`);
+    // Each partition's probe is the statement with `site = $1`; the WHERE reads 12 partitions of 50 rows.
+    for (const text of [
+      `select id, site, n, row_number() over (partition by site order by n desc, id) as rn from ${w} where owner < 12 order by site, rn`,
+      `select id, sum(n) over (partition by site) as total from ${w} where owner < 12 order by total desc, id`,
+    ]) {
+      const live = await sql.watch(text, []);
+      try {
+        const step = (statement: string, what: string, cost = delta) => same(live, text, [], () => sql.query(statement), cost, `${what}: ${text}`);
+        await step(`insert into ${w} values (3001, 1, ${href(1)}, 10)`, "a row comes into a partition");
+        // The log gives an update's new row alone: which partition the row was in, the worker remembers from right after the first run, a map this table's 2,000 rows make cheaply.
+        await step(`update ${w} set owner = 2, site = ${href(2)}, n = 20 where id = 3001`, "the first move");
+        await step(`update ${w} set owner = 3, site = ${href(3)} where id = 3001`, "a move");
+        await step(`update ${w} set n = n + 1 where id in (1, 3001)`, "in place, in two partitions");
+        await step(`update ${w} set n = n + 1 where id = 20`, "a row beyond its WHERE", { reruns: 0, deltas: 0 });
+        await step(`delete from ${w} where id = 3001`, "a row goes");
+      } finally {
+        await live.close();
+      }
+    }
+    await sql.query("create table delta_long_pt (tenant int not null, url text not null, title text, primary key (tenant, url)) partition by list (tenant)");
+    for (const n of [1, 2, 3]) await sql.query(`create table delta_long_pt_${n} partition of delta_long_pt for values in (${n}) with (autovacuum_enabled = false)`);
+    await sql.query(`insert into delta_long_pt select g % 3 + 1, ${href("g")}, 't' || g from generate_series(1, 600) g`);
+    await sql.query("create index on delta_long_pt (title)");
+    await sql.query("analyze delta_long_pt");
+    const text = "select tenant, url, title from delta_long_pt where title like 'x%' order by url, tenant";
+    const live = await sql.watch(text, []);
+    const step = (statement: string, what: string) => same(live, text, [], () => sql.query(statement), delta, what);
+    await step(`update delta_long_pt set title = 'x1' where url = ${href(3)}`, "a row enters, in its partition");
+    await step(`update delta_long_pt set tenant = 2 where url = ${href(3)}`, "it moves to another partition");
+    await step(`insert into delta_long_pt values (3, ${href(601)}, 'x2')`, "a new row in a third");
+    await step(`update delta_long_pt set title = 'x3' where url = ${href(601)}`, "it changes");
+    await step(`delete from delta_long_pt where url = ${href(601)}`, "it goes");
+    await live.close();
+  });
+
+  test("URLs too long to hold whole as a join's partner, a sublink's equality and a UNION's values: each change probes them, and a write nobody read reaches nothing", async () => {
+    // A nested loop: the sites a run reads are the ones its pages probed, by key.
+    await sql.query("create table delta_long_site (url text primary key, name text) with (autovacuum_enabled = false)");
+    await sql.query("create table delta_long_page (id int primary key, owner int not null, site text) with (autovacuum_enabled = false)");
+    await sql.query("create index on delta_long_page (owner)");
+    await sql.query(`insert into delta_long_site select ${href("g")}, 'site' || g from generate_series(1, 2000) g`);
+    await sql.query(`insert into delta_long_page select g, g % 3, ${href(1)} from generate_series(1, 300) g`);
+    await sql.query("analyze delta_long_site, delta_long_page");
+    const join = "select p.id, s.name from delta_long_page p join delta_long_site s on s.url = p.site where p.owner = 1 order by p.id";
+    const joined = await sql.as({ settings: { enable_hashjoin: "off", enable_mergejoin: "off", enable_seqscan: "off" } }).watch<{ id: number }>(join, [], { key: (r) => r.id });
+    const step = (statement: string, what: string, cost = delta) => same(joined, join, [], () => sql.query(statement), cost, what);
+    await step(`update delta_long_page set site = ${href(2)} where id = 1`, "a page, to another site");
+    await step(`update delta_long_page set site = ${href(3)} where id = 4`, "to a site no run read");
+    await step(`update delta_long_site set name = 'drei' where url = ${href(3)}`, "that site changed (secondary probe)");
+    await step(`update delta_long_site set name = 'zwei' where url = ${href(2)}`, "a site its run read, changed (secondary probe)");
+    await step(`update delta_long_site set name = 'far' where url = ${href(1500)}`, "a site nobody read", { reruns: 0, deltas: 0 });
+    await step(`delete from delta_long_site where url = ${href(3)}`, "a site gone (secondary probe)");
+    await step(`update delta_long_page set site = ${href(9999)} where id = 7`, "to no site");
+    await joined.close();
+
+    // A sublink read whole, by a hash: the worker maps each of its rows to the value its equality reads. Each probe reads the sublink's table again and its value's range, which a URL makes long, and what probes add to a read set between runs is at most what the last run read: 1,500 rows of one owner hold room for these.
+    await sql.query("create table delta_long_items (id int primary key, owner int not null, site text) with (autovacuum_enabled = false)");
+    await sql.query("create index on delta_long_items (owner)");
+    await sql.query("create index on delta_long_items (site)");
+    await sql.query("create table delta_long_notes (id int primary key, site text, v int not null) with (autovacuum_enabled = false)");
+    await sql.query("create index on delta_long_notes (site)");
+    await sql.query(`insert into delta_long_items select x, x % 4, ${href("x % 300")} from generate_series(1, 6000) x`);
+    await sql.query(`insert into delta_long_notes select x, ${href("x % 10")}, x from generate_series(1, 40) x`);
+    await sql.query("analyze delta_long_items, delta_long_notes");
+    const exists = "select id, site from delta_long_items i where owner = 1 and exists (select 1 from delta_long_notes n where n.site = i.site and n.v > 30) order by id";
+    const sub = await sql.as({ settings: { enable_nestloop: "off", enable_mergejoin: "off" } }).watch<Record<string, unknown>>(exists, []);
+    const note = (statement: string, what: string, cost = delta) => same(sub, exists, [], () => sql.query(statement), cost, what);
+    await note("update delta_long_notes set v = 60 where id = 5", "the first update: the map, made right after the first run, says its old values");
+    await note("update delta_long_notes set v = 1 where id = 35", "an update out of the sublink's WHERE");
+    await note(`update delta_long_notes set site = ${href(3)} where id = 31`, "a row moved to another value");
+    await note("delete from delta_long_notes where id = 33", "a deletion");
+    await note(`insert into delta_long_notes values (1001, ${href(7)}, 99)`, "an insertion, which the map takes in");
+    await note(`update delta_long_notes set site = ${href(1)} where id = 1001`, "the inserted row moved");
+    await note("update delta_long_notes set site = null where id = 39", "a value to null");
+    await sub.close();
+
+    // A UNION's rows are keyed by their values.
+    await sql.query("create table delta_long_un_a (id int primary key, url text not null, v int not null) with (autovacuum_enabled = false)");
+    await sql.query("create table delta_long_un_b (url text primary key, active bool not null) with (autovacuum_enabled = false)");
+    // Keyed by id, its targets url and h: the log of an update or a deletion says neither.
+    await sql.query("create table delta_long_un_c (id int primary key, url text, h int not null) with (autovacuum_enabled = false)");
+    await sql.query(`insert into delta_long_un_a select x, ${href("x % 4")}, x from generate_series(1, 4000) x`);
+    await sql.query("create index on delta_long_un_a (url, v)");
+    await sql.query(`insert into delta_long_un_b select ${href("x")}, x % 2 = 0 from generate_series(0, 9) x`);
+    await sql.query(`insert into delta_long_un_c select x, ${href("x % 5")}, x from generate_series(1, 30) x`);
+    await sql.query("analyze delta_long_un_a, delta_long_un_b, delta_long_un_c");
+    const watching = async (text: string, steps: (step: (write: () => PromiseLike<unknown>, cost: { reruns: number; deltas: number }, what: string) => Promise<void>) => Promise<void>) => {
+      const live = await sql.watch<Record<string, unknown>>(text, []);
+      assert.deepEqual(sorted(live.data), sorted(await sql.query(text)));
+      await steps(async (write, cost, what) => {
+        await costs(live, write, cost, `${what}: what it cost`);
+        assert.deepEqual(sorted(live.data), sorted(await sql.query(text)), `${what}: the result is a fresh run's set`);
+        assert.equal(live.repairCount, 0, `${what}: no repair`);
+      });
+      await live.close();
+    };
+    // The first arm's values are the URLs of 0 to 3 where v > 30; the second's those of the even numbers 0 to 8.
+    await watching("select url from delta_long_un_a where v > 30 union select url from delta_long_un_b where active", async (step) => {
+      await step(() => sql.query(`insert into delta_long_un_a values (10001, ${href(7)}, 50)`), delta, "a row only the first arm has");
+      await step(() => sql.query("update delta_long_un_a set v = 0 where id = 10001"), delta, "the first arm's update logs no old value, which its rows' values remembered from the first run say");
+      await step(() => sql.query("update delta_long_un_a set v = 60 where id = 10001"), delta, "and the same row back, by what is remembered");
+      await step(() => sql.query(`update delta_long_un_b set active = false where url = ${href(2)}`), delta, "a value the first arm still has stays");
+      await step(() => sql.query(`update delta_long_un_b set active = false where url = ${href(8)}`), delta, "a value only the second arm had goes");
+      await step(() => sql.query(`delete from delta_long_un_b where url = ${href(4)}`), delta, "a deletion from the second arm");
+      await step(() => sql.query(`update delta_long_un_b set url = ${href(12)} where url = ${href(6)}`), delta, "a second arm's value changed, its key with it");
+      await step(() => sql.query("delete from delta_long_un_a where id = 34"), delta, "a first arm's row deleted, its value still another row's");
+      await step(() => sql.query("delete from delta_long_un_a where id = 10001"), delta, "the only row of its value deleted");
+    });
+    // Two columns, the second arm's neither its key: the worker maps each of its rows to its values.
+    await watching("select url, v from delta_long_un_a where v > 3990 union select url, h from delta_long_un_c where h < 20", async (step) => {
+      await step(() => sql.query(`insert into delta_long_un_c values (101, ${href(3)}, 3995)`), { reruns: 0, deltas: 0 }, "a row the second arm's WHERE leaves out reaches nothing");
+      await step(() => sql.query(`insert into delta_long_un_c values (102, ${href(3)}, 5)`), delta, "a row of its own");
+      await step(() => sql.query("update delta_long_un_c set h = 18 where id = 1"), delta, "an update that logs neither value, which the map read at the first run says");
+      await step(() => sql.query("update delta_long_un_c set h = 19 where id = 1"), delta, "the same row again");
+      await step(() => sql.query(`update delta_long_un_c set url = ${href(4)}, h = 2 where id = 2`), delta, "a row moved to another value");
+      await step(() => sql.query("delete from delta_long_un_c where id = 3"), delta, "a deletion, by the map");
+    });
+  });
+
+  test("a table with no key whose rows hold URLs: each row, too long to hold whole, is its own key, its copies come and go on the path, and a write to a row the query never read reaches nothing", async () => {
+    await sql.query("create table delta_long_nk (g int not null, v int, note text) with (autovacuum_enabled = false)");
+    await sql.query("alter table delta_long_nk replica identity full");
+    await sql.query(`insert into delta_long_nk select x % 400, x % 7, ${href("x % 3")} from generate_series(1, 4000) x`);
+    await sql.query(`insert into delta_long_nk select 5, 1, ${href("'copy'")} from generate_series(1, 3)`);
+    await sql.query("create index on delta_long_nk (g)");
+    await sql.query("analyze delta_long_nk");
+    const text = "select g, v, note from delta_long_nk where g < 40";
+    const live = await sql.watch<Record<string, unknown>>(text, []);
+    const step = async (write: string, cost: { reruns: number; deltas: number }, what: string) => {
+      await costs(live, () => sql.query(write), cost, `${what}: what it cost`);
+      assert.deepEqual(sorted(live.data), sorted(await sql.query(text)), `${what}: the rows are a fresh run's, as many times each`);
+      assert.equal(live.repairCount, 0, `${what}: no repair`);
+    };
+    const one = (where: string) => `ctid = (select min(ctid) from delta_long_nk where ${where})`;
+    await step(`insert into delta_long_nk values (5, 1, ${href("'copy'")})`, delta, "one more copy");
+    await step(`update delta_long_nk set note = ${href("'changed'")} where ${one(`note = ${href("'copy'")}`)}`, delta, "one of the copies changed");
+    await step(`delete from delta_long_nk where ${one(`note = ${href("'copy'")}`)}`, delta, "one of the copies deleted");
+    await step(`delete from delta_long_nk where note in (${href("'copy'")}, ${href("'changed'")})`, delta, "every copy deleted");
+    await step(`update delta_long_nk set g = 7 where ${one("g = 3")}`, delta, "another row moves");
+    await step(`update delta_long_nk set v = v + 1 where ${one("g = 300")}`, { reruns: 0, deltas: 0 }, "a row the query never read");
+    await live.close();
   });
 
   test("a transaction's changes to a query's rows are one state, in commit order", async () => {

@@ -694,28 +694,123 @@ describe("aggregates on the delta path", { skip: primaryOnly }, () => {
     assert.equal((await server()).delta_mismatches, 0);
   }));
 
-  test("a whole fold that meets a group whose key it cannot make reads nothing more, and is not tried again", { timeout: 180_000 }, async (context) => {
+  test("a whole fold that meets more groups than may be held reads nothing more, and is not tried again", { timeout: 180_000 }, async (context) => {
     if (db.here.ring) return context.skip("counted on logical decoding");
-    const t = "agg_whole_long";
-    await sql.query(`create table ${t} (id int primary key, g text not null, v int not null) with (autovacuum_enabled = false)`);
+    const t = "agg_whole_many";
+    await sql.query(`create table ${t} (id int primary key, g int not null, v int not null) with (autovacuum_enabled = false)`);
     await sql.query(`alter table ${t} replica identity full`);
-    await sql.query(`insert into ${t} select x, 'g' || (x % 1000), x % 7 from generate_series(1, 120000) x`);
-    // One group's name is longer than a key holds.
-    await sql.query(`insert into ${t} values (0, repeat('long', 100), 1)`);
+    // 101,000 groups, past the 100,000 whose aggregates a statement may hold, all but 200 of them of one row.
+    await sql.query(`insert into ${t} select x, x % 101000, x % 7 from generate_series(1, 101000) x`);
+    await sql.query(`insert into ${t} select 200000 + x, x, 1 from generate_series(1, 200) x`);
     await sql.query(`analyze ${t}`);
-    // It has one row, which the HAVING leaves out of the result: the statement is on the path, and only a read of every group meets it.
+    // The HAVING leaves the groups of one row out of the result: the statement is on the path, and only a read of every group meets them all.
     const text = `select g, count(*) as c, sum(v) as s from ${t} group by g having count(*) > 1 order by g`;
     const live = (await sql.watch(text)) as Live;
     assert.equal((await cost(live, () => sql.query(`update ${t} set v = v + 1 where id = 1`), () => sql.query(`update ${t} set v = v + 1 where id = 1`))).deltas, 1, "on the path");
     const a = await server();
     for (let i = 0; i < 10; i++) {
-      await sql.query(`update ${t} set v = (v + 1) % 7 where id > 0 and id % 100 = ${i}`);
+      await sql.query(`update ${t} set v = (v + 1) % 7 where id % 100 = ${i}`);
       await live.sync({ timeout: 30_000 });
       assert.deepEqual(live.data, await sql.query(text), `commit ${i}: a fresh run's`);
     }
     const b = await server();
     assert.equal(b.whole_folds, a.whole_folds, "no whole fold is counted");
     assert.ok(b.reruns - a.reruns >= 9, `${b.reruns - a.reruns} runs`);
+    await live.close();
+    assert.equal((await server()).delta_mismatches, 0);
+  });
+
+  /** A name for a group, an SQL expression of 448 bytes: past the 157 bytes of one column a read set holds whole. */
+  const long = (n: string) => `repeat(md5(${n}), 14)`;
+
+  test("groups named by keys too long to hold whole: a group's aggregates are made, moved, carried from one group to another, begun and ended", () => steady(async () => {
+    const t = await table("full");
+    await sql.query(`update ${t} set who = ${long("who")}`);
+    await sql.query(`create index on ${t} (who)`);
+    await sql.query(`analyze ${t}`);
+    const text = `select who, count(*) as c, sum(n) as s, avg(amt) as a, max(n) as hi from ${t} group by who order by who`;
+    const live = (await sql.watch(text)) as Live;
+    const same = async (what: string) => assert.deepEqual(live.data, await sql.query(text), `${what}: a fresh run's`);
+    assert.ok((live.data as { who: string }[]).every((r) => r.who.length === 448));
+    const moved = { reruns: 0, deltas: 1, probes: 0, kept: 1, folds: 0, seeds: 0 };
+    assert.deepEqual(await cost(live, () => sql.query(`insert into ${t} values (5001, 3, ${long("'u1'")}, 5, 2.5, 1.5, true)`), () => sql.query(`update ${t} set n = 5 where id = 5001`)), { ...moved, kept: 0, folds: 1 }, "the first change to a group");
+    await same("made");
+    assert.deepEqual(await cost(live, () => sql.query(`insert into ${t} values (5002, 3, ${long("'u1'")}, 6, 2.5, 2.5, true)`)), moved, "a row joins");
+    await same("joined");
+    assert.deepEqual(await cost(live, () => sql.query(`update ${t} set n = 2, amt = amt + 1 where id = 5002`)), moved, "a row changes");
+    await same("changed");
+    assert.deepEqual(await cost(live, () => sql.query(`delete from ${t} where id = 5002`)), moved, "a row leaves");
+    await same("left");
+    // A move between two groups, each held: each takes its half.
+    await sql.query(`update ${t} set n = n where id = 2`);
+    assert.deepEqual(await cost(live, () => sql.query(`update ${t} set who = ${long("'u2'")} where id = 5001`)), { ...moved, kept: 2 }, "a row moves from one group to another");
+    await same("moved");
+    // A group begins with its first row and ends with its last.
+    assert.deepEqual(await cost(live, () => sql.query(`insert into ${t} values (5004, 77, ${long("'new'")}, 1, 1, 1, true)`)), { ...moved, kept: 0, folds: 1 }, "a group begins");
+    await same("begun");
+    assert.deepEqual(await cost(live, () => sql.query(`delete from ${t} where id = 5004`)), moved, "a group ends");
+    await same("ended");
+    await live.close();
+    assert.equal((await server()).delta_mismatches, 0);
+  }));
+
+  test("groups named by keys too long to hold whole, whose rows the log does not carry whole: the worker remembers each row's group from its first run, and a whole fold holds them all", { timeout: 180_000 }, async (context) => {
+    if (db.here.ring) return context.skip("the commit ring carries every old row whole, and counts its turns otherwise");
+    await steady(async () => {
+      const t = await table("default");
+      await sql.query(`update ${t} set who = ${long("who")}`);
+      await sql.query(`create index on ${t} (who)`);
+      await sql.query(`analyze ${t}`);
+      const text = `select who, count(*) as c, sum(n) as s from ${t} group by who order by who`;
+      const live = (await sql.watch(text)) as Live;
+      const same = async (what: string) => assert.deepEqual(live.data, await sql.query(text), `${what}: a fresh run's`);
+      const joined = await cost(live, () => sql.query(`insert into ${t} values (5001, 3, ${long("'u1'")}, 5, 2.5, 1.5, true)`), () => sql.query(`insert into ${t} values (5009, 3, ${long("'u1'")}, 5, 2.5, 1.5, true)`));
+      assert.deepEqual([joined.reruns, joined.deltas, joined.seeds], [0, 1, 0], "an insert says its group itself");
+      // The first change that does not say which group its row was in finds it in the map, read at the first run's snapshot, which this table's 2,000 rows make cheaply.
+      const first = await cost(live, () => sql.query(`update ${t} set who = ${long("'u4'")} where id = 5001`));
+      assert.deepEqual([first.reruns, first.deltas, first.seeds], [0, 1, 0], "the first such change, by the map");
+      await same("first");
+      const moved = await cost(live, () => sql.query(`update ${t} set who = ${long("'u5'")} where id = 5001`));
+      assert.deepEqual([moved.reruns, moved.deltas, moved.seeds], [0, 1, 0], "a move, both groups known");
+      await same("moved");
+      const gone = await cost(live, () => sql.query(`delete from ${t} where id = 5001`));
+      assert.deepEqual([gone.reruns, gone.deltas], [0, 1], "a delete");
+      await same("deleted");
+      await live.close();
+    });
+    // 60 groups of 500 rows each, with no index on the name: a read of one group reads the table, so commits that reach every group run until a whole fold is cheaper.
+    const t = "agg_whole_long";
+    await sql.query(`create table ${t} (id int primary key, g text not null, v int not null) with (autovacuum_enabled = false)`);
+    await sql.query(`alter table ${t} replica identity full`);
+    await sql.query(`insert into ${t} select x, ${long("(x % 60)::text")}, x % 7 from generate_series(1, 30000) x`);
+    await sql.query(`analyze ${t}`);
+    const text = `select g, count(*) as c, sum(v) as s from ${t} group by g order by g`;
+    const live = (await sql.watch(text)) as Live;
+    const same = async (what: string) => assert.deepEqual(live.data, await sql.query(text), `${what}: a fresh run's`);
+    // Every residue of 101 is a commit of 297 rows, one or more in each of the 60 groups.
+    const bulk = (i: number) => sql.query(`update ${t} set v = (v + 1) % 7 where id % 101 = ${i % 101}`);
+    const start = await server();
+    let folded = -1;
+    for (let i = 0; i < 12 && folded < 0; i++) {
+      const a = await server();
+      await bulk(i);
+      await live.sync({ timeout: 30_000 });
+      await same(`commit ${i}`);
+      if ((await server()).whole_folds > a.whole_folds) folded = i;
+    }
+    assert.ok(folded > 0, `a whole fold after the runs before it had cost one (commit ${folded})`);
+    assert.equal((await server()).whole_folds - start.whole_folds, 1);
+    // From here every group's aggregates are held: the same commits are moves, with no read of the table, and a new group begins from nothing.
+    await steady(async () => {
+      const after = await cost(live, () => bulk(13), () => bulk(14));
+      assert.deepEqual({ reruns: after.reruns, deltas: after.deltas, folds: after.folds, probes: after.probes }, { reruns: 0, deltas: 1, folds: 0, probes: 0 }, "a commit over every group, after");
+      assert.equal(after.kept, 60, "every group moved");
+    });
+    await same("moved");
+    await steady(async () => {
+      assert.deepEqual(await cost(live, () => sql.query(`insert into ${t} values (100001, ${long("'new'")}, 3)`), () => sql.query(`insert into ${t} values (100002, ${long("'other'")}, 3)`)), { reruns: 0, deltas: 1, probes: 0, kept: 1, folds: 0, seeds: 0 }, "a group begins");
+    });
+    await same("begun");
     await live.close();
     assert.equal((await server()).delta_mismatches, 0);
   });

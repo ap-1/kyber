@@ -68,6 +68,7 @@
 #include "utils/typcache.h"
 
 #include "kyber.h"
+#include "packed.h"
 
 #define MAX_RANGES_PER_REL 256
 #define MAX_KEYS_PER_REL 20000
@@ -738,11 +739,8 @@ record_key(CapRel *rel, TupleTableSlot *slot)
 		/* Every row a scan returns comes through here, in the capture's memory, however few its keys. */
 		pfree(hex);
 	}
-	if (key_buf->len >= KYBER_KEY_SIZE)
-	{
-		coarsen(rel);
-		return;
-	}
+	/* A key too long to hold whole is held as its digest, which a change to it names too. */
+	key_fit(key_buf);
 	hash_search(rel->keys, key_buf->data, HASH_ENTER, &found);
 	if (!found && ++rel->nkeys > MAX_KEYS_PER_REL)
 		coarsen(rel);
