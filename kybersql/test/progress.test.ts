@@ -289,3 +289,67 @@ test("a commit a batch's snapshot does not show, which writes what a run in that
     await admin.end();
   }
 });
+
+test("a commit a batch's snapshot does not show, which writes a joined table's row that a probe in that batch reads for the first time, reaches its query (KYBER_FAULTS)", { skip, timeout: 180_000 }, async (t) => {
+  const admin = new Postgres(url!, { max: 1 });
+  const name = "kyber_test_probed";
+  try {
+    const [{ setting }] = (await admin.query<{ setting: string | null }>("select current_setting('kyber.catch_up_pause', true) as setting")) as [{ setting: string | null }];
+    if (setting === null) return t.skip("kyber was built without -DKYBER_FAULTS, which has the pause this needs");
+    await dropWithWorker(admin, name);
+    await admin.query(`create database ${name} template template0`);
+    // Each batch that catches up stops first, after its snapshot: a commit made then is one the snapshot does not show, and the catch-up reads it before the batch's probes.
+    await admin.query(`alter database ${name} set kyber.catch_up_pause = 1000`);
+    const db = new Postgres(Object.assign(new URL(url!), { pathname: `/${name}` }).href, { max: 4 });
+    try {
+      await db.query("create extension kyber");
+      // Room on every page, so that a change to an org's name stays on its page and adds no index entry: only a lock on that row would hear it. No autovacuum: its message makes a classification stale, which costs a run.
+      await db.query("create table org (id int primary key, name text not null) with (autovacuum_enabled = false, fillfactor = 50)");
+      await db.query("create table item (id int primary key, owner int not null, org int not null) with (autovacuum_enabled = false)");
+      await db.query("create index on item (owner)");
+      await db.query("insert into org select g, 'org ' || g from generate_series(1, 2000) g");
+      await db.query("insert into item select g, g % 5, 1 from generate_series(1, 500) g");
+      await db.query("analyze org, item");
+      // A nested loop: a run reads org 1 alone, by its key, and a probe of a row whose org moved reads that org for the first time.
+      const scan = db.as({ settings: { enable_hashjoin: "off", enable_mergejoin: "off", enable_seqscan: "off" } });
+      const text = "select i.id, o.name from item i join org o on o.id = i.org where i.owner = $1 order by i.id";
+      const probes = async () => (JSON.parse((await db.query<{ s: string }>("select kyber.server()::text as s"))[0]!.s) as { probes: number }).probes;
+      // The statement goes on the path, by one owner's changes.
+      const first = await scan.watch<{ id: number; name: string }>(text, [0], { key: (r) => r.id });
+      await first.sync({ timeout: 30_000 });
+      let n = 0;
+      for (let was = await probes(); n < 20 && (await probes()) === was; ) {
+        await db.query("update item set org = $1 where id = 5", [++n % 2 === 0 ? 1 : 2]);
+        await first.sync({ timeout: 30_000 });
+      }
+      assert.ok(n < 20, "the statement's changes were never probed");
+      /** The worker's stops before a batch catches up, counted from its start, or 0. */
+      const stop = async () => {
+        const [row] = await admin.query<{ query: string }>(`select query from pg_stat_activity where datname = '${name}' and backend_type = 'kyber worker' and wait_event = 'PgSleep'`);
+        return Number(/^kyber\.catch_up_pause (\d+)$/.exec(row?.query ?? "")?.[1] ?? 0);
+      };
+      // Each owner's query is new, so no probe has read an org for it since its run: its first change moves a row to an org, and while the batch that probes it is stopped, that org is renamed.
+      for (const owner of [1, 2, 3, 4]) {
+        const live = await scan.watch<{ id: number; name: string }>(text, [owner], { key: (r) => r.id });
+        await live.sync({ timeout: 30_000 });
+        const org = 100 + owner;
+        const before = await stop();
+        await db.query("update item set org = $1 where id = $2", [org, owner]);
+        let at = 0;
+        for (let i = 0; i < 2000 && (at = await stop()) <= before; i++) await sleep(10);
+        assert.ok(at > before, "the worker never stopped before a batch's catch-up");
+        await db.query("update org set name = 'renamed' where id = $1", [org]);
+        await live.sync({ timeout: 30_000 });
+        assert.deepEqual(live.data, await scan.query(text, [owner]), `owner ${owner}: the rename after the probe's snapshot reached the query`);
+        assert.deepEqual(live.data.find((r) => r.id === owner), { id: owner, name: "renamed" });
+        await live.close();
+      }
+      await first.close();
+    } finally {
+      await db.end();
+    }
+    await dropWithWorker(admin, name);
+  } finally {
+    await admin.end();
+  }
+});
