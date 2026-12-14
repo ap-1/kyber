@@ -3194,6 +3194,35 @@ describe("the delta path", { skip }, () => {
     assert.equal((await server()).member_seeds, seeds, "no map made of a table that logs its rows whole");
   });
 
+  test("a table the path probes by its key that a function in the statement also reads by another column: a change to it runs, and still runs after the function is made again", async () => {
+    await sql.query("create table delta_uf_a (id int primary key, g int not null) with (autovacuum_enabled = false)");
+    await sql.query("create table delta_uf_b (id int primary key, a_id int, w int) with (autovacuum_enabled = false)");
+    await sql.query("create index on delta_uf_b (a_id)");
+    await sql.query("alter table delta_uf_b replica identity full");
+    await sql.query("insert into delta_uf_a select x, x % 4 from generate_series(1, 40) x");
+    // Three rows for each a_id; the rows with w = 8 are the UNION's second arm, and none of them has a_id 6.
+    await sql.query("insert into delta_uf_b select x, x % 40, x % 11 from generate_series(1, 120) x");
+    await sql.query("analyze delta_uf_a, delta_uf_b");
+    const fn = (k: number) => `create or replace function delta_uf_count(int) returns bigint language plpgsql stable as $$ begin return (select count(*) + ${k} from delta_uf_b where a_id = $1); end $$`;
+    // The path probes delta_uf_b by its id: a UNION arm's key, and a joined row's. The function counts its rows by a_id, which neither names.
+    const statements = [
+      "select id from delta_uf_a a where delta_uf_count(a.id) > 4 union all select a_id from delta_uf_b where w = 8 order by 1",
+      "select id from delta_uf_a a where delta_uf_count(a.id) > 4 union select id from delta_uf_b where w = 8 order by 1",
+      "select a.id, b.w from delta_uf_a a left join delta_uf_b b on b.id = a.id + 1000 where delta_uf_count(a.id) > 4 order by 1",
+    ];
+    for (const text of statements) {
+      await sql.query(fn(0));
+      const live = await sql.watch<Record<string, unknown>>(text, []);
+      // Rows only the function reads, under keys no row of the result has: 6 comes into the result.
+      await same(live, text, [], () => sql.query("insert into delta_uf_b values (2001, 6, 1), (2002, 6, 1)"), rerun, `${text}: rows only the function reads`);
+      // Made again, the function makes the statement's plan new, and its classification with it.
+      await sql.query(fn(1));
+      await live.sync();
+      await same(live, text, [], () => sql.query("delete from delta_uf_b where id in (2001, 2002)"), rerun, `${text}: the same after the function is made again`);
+      await live.close();
+    }
+  });
+
   test("a UNION ALL: a change to any arm's table probes its key in every arm, and the rows of other arms under that key come back as they were", async () => {
     await sql.query("create table delta_ua_a (id int primary key, g int not null, v int not null) with (autovacuum_enabled = false)");
     await sql.query("create table delta_ua_b (id int primary key, g int not null, active bool not null) with (autovacuum_enabled = false)");

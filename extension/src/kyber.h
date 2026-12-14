@@ -474,6 +474,7 @@ extern void kyber_delta_unprobeable(DeltaPlan *plan);
 extern bool kyber_delta_probeable(DeltaPlan *plan);
 extern bool kyber_delta_same(DeltaPlan *a, DeltaPlan *b);
 extern void kyber_delta_succeed(DeltaPlan *fresh, DeltaPlan *old);
+extern void kyber_delta_take_marks(DeltaPlan *to, DeltaPlan *from);
 extern void kyber_delta_free(DeltaPlan *plan);
 extern Oid kyber_delta_relid(DeltaPlan *plan);
 extern int kyber_delta_driving(DeltaPlan *plan, const Oid **relids);

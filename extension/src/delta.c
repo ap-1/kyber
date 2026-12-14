@@ -3721,7 +3721,7 @@ kyber_delta_same(DeltaPlan *a, DeltaPlan *b)
 	return true;
 }
 
-/* A classification takes over another's identity: rows seeded under the old serve under the new, which says the same. */
+/* A classification takes over another's identity: rows seeded under the old serve under the new, which says the same, and what runs and probes found of the old holds for it (kyber_delta_take_marks). */
 void
 kyber_delta_succeed(DeltaPlan *fresh, DeltaPlan *old)
 {
@@ -3729,7 +3729,26 @@ kyber_delta_succeed(DeltaPlan *fresh, DeltaPlan *old)
 	fresh->probation = old->probation;
 	fresh->family_probation = old->family_probation;
 	fresh->family_off = old->family_off;
-	fresh->capture = old->capture;
+	kyber_delta_take_marks(fresh, old);
+}
+
+/*
+ * What runs and probes found of a classification, which no classification can see in the statement, taken
+ * on by another that says the same: a secondary table something else in the statement also scanned (a
+ * function's own query of it, note_probe_run), so that a change to it runs; a probe that cannot serve
+ * several keys on one executor; probes that start executors of their own and must be captured. Each only
+ * ever goes on, until a classification that says otherwise.
+ */
+void
+kyber_delta_take_marks(DeltaPlan *to, DeltaPlan *from)
+{
+	int			s;
+
+	to->unprobeable |= from->unprobeable;
+	to->capture |= from->capture;
+	if (to->nsec == from->nsec)
+		for (s = 0; s < to->nsec; s++)
+			to->sec[s].unprobeable |= from->sec[s].unprobeable;
 }
 
 /* How many more of its changes are run as well as worked out. */

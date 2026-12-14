@@ -7351,6 +7351,9 @@ delta_after_run(LiveQuery *q, SPIPlanPtr plan, LiveResult *result, uint64 stamp,
 		if (fresh)
 			count_delta_plan(fresh);
 	}
+	/* A run that classified the statement on its own marked that classification (note_probe_run): what it found holds for the kept plan's, which says the same. */
+	if (k->delta != NULL && seeded != k->delta && kyber_delta_same(seeded, k->delta))
+		kyber_delta_take_marks(k->delta, seeded);
 	if (k->delta == NULL || !kyber_delta_probeable(k->delta) || result->keys == NULL || result->seed_failed || (seeded != k->delta && !kyber_delta_same(seeded, k->delta)) ||
 		result->driving_scans != 1 || !kyber_delta_rows_ordered(k->delta, result->nrows, result->sort, result->sortnull) || !window_clear(q, plan, result))
 		result->keys = NULL;
