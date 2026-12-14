@@ -579,7 +579,8 @@ kyber_groups_free(KyberGroups *g)
 void
 kyber_groups_reset(KyberGroups *g)
 {
-	if (g == NULL || (hash_get_num_entries(g->table) == 0 && g->pending == NIL && g->garbage == 0 && !g->whole))
+	/* With nothing held there is nothing to let go, unless every group that has a row was held and none had one: that was so before the changes this follows, and is not known of them. */
+	if (g == NULL || (hash_get_num_entries(g->table) == 0 && g->pending == NIL && g->garbage == 0 && !g->whole && !g->complete))
 		return;
 	MemoryContextReset(g->cxt);
 	make_table(g);

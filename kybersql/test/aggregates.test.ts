@@ -767,6 +767,52 @@ describe("aggregates on the delta path", { skip: primaryOnly }, () => {
     assert.equal((await server()).delta_mismatches, 0);
   });
 
+  test("every group ends after all were read at once, and a run brings rows back: a change to one of them reads it, and begins nothing from nothing", { timeout: 300_000 }, async (context) => {
+    if (db.here.ring) return context.skip("counted on logical decoding");
+    const t = "agg_emptied";
+    // No index on the grouping column, as above: commits over many groups come to a read of every group at once.
+    await sql.query(`create table ${t} (id int primary key, g int not null, v int not null) with (autovacuum_enabled = false)`);
+    await sql.query(`alter table ${t} replica identity full`);
+    await sql.query(`insert into ${t} select x, x % 500, x % 7 from generate_series(1, 30000) x`);
+    await sql.query(`analyze ${t}`);
+    const text = `select g, count(*) as c, sum(v) as s from ${t} group by g order by g`;
+    const live = (await sql.watch(text)) as Live;
+    const same = async (what: string) => assert.deepEqual(live.data, await sql.query(text), `${what}: a fresh run's`);
+    const start = await server();
+    let folded = -1;
+    for (let i = 0; i < 16 && folded < 0; i++) {
+      const a = await server();
+      await sql.query(`update ${t} set v = (v + 1) % 7 where id % 50 = ${i % 50}`);
+      await live.sync({ timeout: 30_000 });
+      await same(`commit ${i}`);
+      if ((await server()).whole_folds > a.whole_folds) folded = i;
+    }
+    assert.ok(folded >= 0, "every group was read at once");
+    // Every row goes, in commits the path takes: each group ends, and every group that has a row is held still, there being none.
+    for (let i = 0; i < 50; i++) {
+      await sql.query(`delete from ${t} where id % 50 = ${i}`);
+      await live.sync({ timeout: 30_000 });
+    }
+    await same("emptied");
+    assert.deepEqual(live.data, []);
+    // More rows in one commit than the path takes: a run, which no state followed.
+    await sql.query(`insert into ${t} select x, x % 500, x % 7 from generate_series(1, 30000) x`);
+    await live.sync({ timeout: 30_000 });
+    await same("filled by a run");
+    // A group the run made is not held, and is not known to have no row: one more row reads it.
+    await sql.query(`insert into ${t} values (100001, 5, 3)`);
+    await live.sync({ timeout: 30_000 });
+    await same("a row more in a group the run made");
+    await sql.query(`delete from ${t} where id = 100001`);
+    await live.sync({ timeout: 30_000 });
+    await same("and a row less");
+    const end = await server();
+    assert.equal(end.delta_mismatches, start.delta_mismatches, "no check found a difference");
+    assert.deepEqual(end.off_path_statements, [], "it stayed on the path");
+    await live.close();
+    await sql.query(`drop table ${t}`);
+  });
+
   test("a turn whose rows a run must put in order leaves its groups' aggregates held, the run reading at the turn's snapshot", () => steady(async () => {
     if (db.here.ring) return;
     const t = await table("full");
