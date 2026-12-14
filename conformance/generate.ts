@@ -178,6 +178,7 @@ const pairs: { case: string; old_ids: string[]; old_sigs: string[]; new_ids: str
   { case: "one moved to the front past many", old_ids: ["1", "2", "3", "4", "5", "6"], old_sigs: ["a", "b", "c", "d", "e", "f"], new_ids: ["6", "1", "2", "3", "4", "5"], new_sigs: ["f", "a", "b", "c", "d", "e"] },
   { case: "reversed", old_ids: ["1", "2", "3", "4"], old_sigs: ["a", "b", "c", "d"], new_ids: ["4", "3", "2", "1"], new_sigs: ["d", "c", "b", "a"] },
   { case: "repeated identities", old_ids: ["x", "x", "y"], old_sigs: ["1", "1", "2"], new_ids: ["y", "x", "x", "x"], new_sigs: ["2", "1", "1", "1"] },
+  { case: "a key that reads like another key's repeat", old_ids: ["x", "x\u00001", "x"], old_sigs: ["1", "2", "3"], new_ids: ["x\u00001", "x", "x"], new_sigs: ["2", "1", "3"] },
   { case: "unkeyed: an update is a removal and an addition", old_ids: ["a", "b"], old_sigs: ["a", "b"], new_ids: ["a", "B"], new_sigs: ["a", "B"] },
 ];
 for (let c = 0; c < 100; c++) {
