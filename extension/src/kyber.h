@@ -166,7 +166,8 @@ extern List *kyber_plan_type_relations(struct PlannedStmt *stmt, const Oid *ptyp
 extern List *kyber_query_type_relations(List *queries, const Oid *ptypes, int nptypes, bool *over);
 extern List *kyber_query_calls(List *queries, bool *open);
 extern void kyber_capture_watches(void (*add) (int cacheid, uint32 hash));
-extern char *kyber_capture_coarse(MemoryContext cxt, Oid filtered);
+struct KyberHybridFilter;
+extern char *kyber_capture_coarse(MemoryContext cxt, const struct KyberHybridFilter *filters);
 extern int	kyber_capture_whole_rels(bool rescanned, Oid **relids);
 extern bool kyber_capture_whole(Oid relid);
 
@@ -183,8 +184,15 @@ typedef struct KyberQualTerm
 	int16		val_len;
 	Datum		val;
 	FmgrInfo	flinfo;
+	/* An equality whose operator a hash function speaks for, with no collation to look up: the column's, and the value's hash under it. */
+	Oid			hashcol;
+	Oid			hashval;
+	bool		hashed;
+	uint32		valhash;
+	FmgrInfo	hashinfo;
 } KyberQualTerm;
 
+/* What one scan of a run's plans reads of its table (kyber_capture_hybrid_filter): a run's are linked by `next`. */
 typedef struct KyberHybridFilter
 {
 	Oid			relid;
@@ -193,6 +201,13 @@ typedef struct KyberHybridFilter
 	int			nterms;
 	KyberQualTerm *terms;
 	bool		empty_always;
+	struct KyberHybridFilter *next;
+	/* The worker's: the run locked the table whole; every change to the table reaches the filter until the next run (ring_filter_mark); and the query is listed for that. */
+	bool		whole;
+	bool		watched;
+	bool		listed;
+	uint64		cand_frame;		/* the frame its candidates are for (ring_filter_candidates) */
+	const void *cands;
 } KyberHybridFilter;
 
 extern KyberHybridFilter *kyber_capture_hybrid_filter(MemoryContext cxt);
