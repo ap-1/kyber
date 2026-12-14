@@ -31,7 +31,7 @@ try {
         times.push(performance.now() - t);
       }
       times.sort((a, b) => a - b);
-      const trips = log ? readFileSync(log).subarray(offset).toString().split("\n").filter((line) => /execute .*: .*?(pg_xact_status|kyber\.position|\$5::pg_lsn)/.test(line)).length : undefined;
+      const trips = log ? readFileSync(log).subarray(offset).toString().split("\n").filter((line) => /execute .*: .*?(pg_xact_status|kyber\.position|\$5::pg_lsn|select s\.status, n\.seq)/.test(line)).length : undefined;
       console.log({ size, kind, trips, p50: times[49], p99: times[98] });
     }
   }

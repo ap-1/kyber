@@ -280,7 +280,8 @@ describe("live queries shared within a client", { skip }, () => {
     await closer.sync();
     assert.equal(target.status, "closed");
     assert.equal(late, 0);
-    assert.deepEqual(target.data.map((r) => r.id), [1, 2]);
+    // Every handle has the snapshot's data before any handler runs, the closed one too.
+    assert.deepEqual(target.data.map((r) => r.id), [1, 2, 14]);
     const runs = target.runCount;
     await db.query("insert into chat values (15, 1, 'o')");
     await closer.sync();

@@ -287,7 +287,7 @@ A watched list needs a total order, so that each row's position is the result's 
 
 Live queries need the [kyber](../extension/README.md) extension, created in the database (`CREATE EXTENSION kyber`, with `wal_level = logical` before Postgres 19); without it, one refuses to start and says what to do. The extension's worker reruns each live query inside Postgres and sends only the edits of each changed result: one `kyber.subscribe` per distinct query and one connection waiting in `kyber.next`, an ordinary connection each.
 
-Read-your-writes: after a write commits, `await live.awaitTxId(txid)` (or `live.sync()`) resolves once `live.data` reflects it, whether the write changed the result, changed nothing in it, or touched nothing it read. It rejects for a transaction that rolled back, and after `timeout` (10 seconds by default).
+Read-your-writes: after a write commits, `await live.awaitTxId(txid)` (or `live.sync()`) resolves once `live.data` reflects it, whether the write changed the result, changed nothing in it, or touched nothing it read. It rejects for a transaction that rolled back, and after `timeout` (10 seconds by default). `sync()` costs one round trip. `awaitTxId()` usually costs none, since the server reports which commits its results show; otherwise it costs one.
 
 A warning the worker sends about a live query, that its reruns take long or that its share of the worker holds it back, is a process warning (`KyberWarning`), at most once a minute for each, and the query goes on.
 
@@ -375,7 +375,7 @@ From Postgres 16, live queries can run on a physical standby, with kyber's files
 const sql = postgres(primaryUrl, { watchUrl: standbyUrl });
 ```
 
-Every other statement stays on the primary. A live query's `sync()` and `awaitTxId()` take their position from the primary, then wait for the standby to get there, so a standby that falls behind makes them wait, and time out, while the result stays one Postgres returned. A restart, a promotion or a lost slot on the standby makes each live query subscribe again, delivered as a resync, not an error ([../docs/design.md](../docs/design.md#on-a-standby)).
+Every other statement stays on the primary. A live query's `sync()` takes its position from the primary, then waits for the standby to get there, and so does an `awaitTxId()` the standby has not already answered, so a standby that falls behind makes them wait, and time out, while the result stays one Postgres returned. A restart, a promotion or a lost slot on the standby makes each live query subscribe again, delivered as a resync, not an error ([../docs/design.md](../docs/design.md#on-a-standby)).
 
 A server in front of Postgres can route live queries to a standby itself, so the app keeps one URL. When no `watchUrl` is given and the startup reply of this client's connection carries the parameter `kyber.live = routed`, the client runs live queries as if given `{ watchUrl: <the same URL> }`, on connections whose startup packet adds the setting `kyber.live = on`, for that server to route. The setting goes only to a server that announced it, since a pooler such as PgBouncer refuses startup settings it does not know.
 
