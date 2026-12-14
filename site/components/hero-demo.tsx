@@ -1,5 +1,5 @@
 import { useEffect, useReducer, useRef, useState, type ReactNode } from 'react';
-import { COLORS, WIDTHS, swatchStops, useSharedCanvas, type LogRow, type SharedCanvas, type Status } from './shared-canvas.ts';
+import { COLORS, WIDTHS, swatchStops, useSharedCanvas, type EventData, type LogRow, type SharedCanvas, type Status } from './shared-canvas.ts';
 
 export type { Status as DemoStatus } from './shared-canvas.ts';
 
@@ -9,56 +9,25 @@ const Str = ({ children }: { children: ReactNode }) => <span className="tk-str">
 const Ty = ({ children }: { children: ReactNode }) => <span className="tk-ty">{children}</span>;
 const Cm = ({ children }: { children: ReactNode }) => <span className="tk-cm">{children}</span>;
 
-/** Formats a row object the way Node's `console.log(name, row)` prints it. */
-function formatRow(row: Record<string, string | number>): string {
-  const parts = Object.entries(row).map(([k, v]) => `${k}: ${typeof v === 'string' ? `'${v}'` : v}`);
-  return `{ ${parts.join(', ')} }`;
+/** Formats an event's JSON data the way Node's `console.log(type, data)` prints it. */
+function formatData(data: EventData): string {
+  const entries = Object.entries(data);
+  if (entries.length === 0) return '{}';
+  return `{ ${entries.map(([k, v]) => `${k}: ${typeof v === 'string' ? `'${v}'` : v}`).join(', ')} }`;
 }
 
 /**
  * Formats the live canvas event stream in the exact output shape produced by `examples/draw/tail-prod.ts`
- * (two live queries on `cursors` merged into one stream).
+ * (`console.log(e.row.type, e.row.data)` on `select type, data from events order by id`).
  */
 function formatTailOutput(events: LogRow[]): string[] {
-  const pens = new Map<string, { color: string; width: number }>();
   const lines: string[] = [];
-
   for (const ev of events) {
-    if (ev.type === 'canvas_cleared') continue;
-    const client = ev.client ?? 'peer';
-    let pen = pens.get(client);
-    if (!pen) {
-      pen = {
-        color: typeof ev.data.color === 'string' ? ev.data.color : 'purple',
-        width: typeof ev.data.width === 'number' ? ev.data.width : 8,
-      };
-      pens.set(client, pen);
-      lines.push(`visitor_joined ${formatRow({ client, color: pen.color, width: pen.width })}`);
-    }
-
-    if (ev.type === 'color_changed' && typeof ev.data.color === 'string') {
-      if (pen.color !== ev.data.color) {
-        pen.color = ev.data.color;
-        lines.push(`color_changed ${formatRow({ client, color: pen.color, width: pen.width })}`);
-      }
-    } else if (ev.type === 'width_changed' && typeof ev.data.width === 'number') {
-      if (pen.width !== ev.data.width) {
-        pen.width = ev.data.width;
-        lines.push(`width_changed ${formatRow({ client, color: pen.color, width: pen.width })}`);
-      }
-    } else if (ev.type === 'clicked') {
-      if (typeof ev.data.color === 'string') pen.color = ev.data.color;
-      if (typeof ev.data.width === 'number') pen.width = ev.data.width;
-      const x = Number(ev.data.x ?? 0);
-      const y = Number(ev.data.y ?? 0);
-      const row = formatRow({ client, color: pen.color, width: pen.width, x, y });
-      lines.push(`drag_started ${row}`, `drag_ended ${row}`);
-    } else if (ev.type === 'drag_started' || ev.type === 'drag_moved' || ev.type === 'drag_ended') {
-      if (typeof ev.data.color === 'string') pen.color = ev.data.color;
-      if (typeof ev.data.width === 'number') pen.width = ev.data.width;
-      const x = Number(ev.data.x ?? 0);
-      const y = Number(ev.data.y ?? 0);
-      lines.push(`${ev.type} ${formatRow({ client, color: pen.color, width: pen.width, x, y })}`);
+    if (ev.type === 'clicked') {
+      lines.push(`drag_started ${formatData(ev.data)}`);
+      lines.push(`drag_ended ${formatData({ x: Number(ev.data.x ?? 0), y: Number(ev.data.y ?? 0) })}`);
+    } else {
+      lines.push(`${ev.type} ${formatData(ev.data)}`);
     }
   }
   return lines;
@@ -276,12 +245,13 @@ export function HeroDemo({ onStatus }: { onStatus?: (status: Status) => void }) 
               <pre className="kd-term-out">
                 <span className="kd-term-prompt">$</span> node tail-prod.ts
                 {'\n'}
-                {outputLines.length > 0 ? (
-                  outputLines.join('\n')
+                {status.state === 'offline' ? (
+                  'Reconnecting…'
                 ) : (
-                  <span className="kd-term-prompt">
-                    {status.state === 'offline' ? 'Reconnecting…' : 'Waiting for events…'}
-                  </span>
+                  <>
+                    Waiting for events…
+                    {outputLines.length > 0 ? `\n${outputLines.join('\n')}` : ''}
+                  </>
                 )}
               </pre>
             </div>
@@ -290,31 +260,21 @@ export function HeroDemo({ onStatus }: { onStatus?: (status: Status) => void }) 
           {tab === 'watch' && (
             <div className="kd-draw-code">
               <pre className="kh-code">
-                <Kw>import</Kw> postgres, {'{'} <Kw>type</Kw> <Ty>PendingQuery</Ty>, <Kw>type</Kw> <Ty>RowEvent</Ty> {'}'} <Kw>from</Kw> <Str>&quot;kybersql&quot;</Str>; <Cm>{'// augmented postgres.js'}</Cm>{'\n'}
+                <Kw>import</Kw> postgres <Kw>from</Kw> <Str>&quot;kybersql&quot;</Str>; <Cm>{'// augmented postgres.js'}</Cm>{'\n'}
                 {'\n'}
-                <Kw>interface</Kw> <Ty>Pen</Ty> {'{'}{'\n'}
-                {'  '}client: <Ty>string</Ty>;{'\n'}
-                {'  '}color: <Ty>string</Ty>;{'\n'}
-                {'  '}width: <Ty>number</Ty>;{'\n'}
+                <Kw>interface</Kw> <Ty>Event</Ty> {'{'}{'\n'}
+                {'  '}type: <Ty>string</Ty>;{'\n'}
+                {'  '}data: <Ty>any</Ty>;{'\n'}
                 {'}'}{'\n'}
                 {'\n'}
                 <Kw>const</Kw> sql = <Fn>postgres</Fn>(process.env.DATABASE_URL); <Cm>{'// driver'}</Cm>{'\n'}
                 {'\n'}
-                <Kw>const</Kw> drawing = <Fn>sql</Fn>&lt;(<Ty>Pen</Ty> &amp; {'{'} x: <Ty>number</Ty>; y: <Ty>number</Ty> {'}'})[]&gt;<Str>`select client, color, width, x, y from cursors where stroke is not null order by client`</Str>{'\n'}
-                <Kw>const</Kw> pens = <Fn>sql</Fn>&lt;<Ty>Pen</Ty>[]&gt;<Str>`select client, color, width from cursors order by client`</Str>{'\n'}
+                <Kw>const</Kw> events = <Fn>sql</Fn>&lt;<Ty>Event</Ty>[]&gt;<Str>`select type, data from events order by id`</Str>{'\n'}
                 {'\n'}
-                <Kw>async function</Kw> <Fn>log</Fn>&lt;<Ty>R</Ty> <Kw>extends</Kw> <Ty>Pen</Ty>&gt;(query: <Ty>PendingQuery</Ty>&lt;<Ty>R</Ty>[]&gt;, name: (e: <Ty>RowEvent</Ty>&lt;<Ty>R</Ty>&gt;) =&gt; <Ty>string</Ty>) {'{'}{'\n'}
-                {'  '}<Kw>for await</Kw> (<Kw>const</Kw> e <Kw>of</Kw> <Kw>await</Kw> query.<Fn>watch</Fn>({'{'} key: (r) =&gt; r.client {'}'})) console.<Fn>log</Fn>(<Fn>name</Fn>(e), e.row);{'\n'}
-                {'}'}{'\n'}
-                {'\n'}
-                <Kw>await</Kw> Promise.<Fn>all</Fn>([ <Cm>{'// two live queries, one stream'}</Cm>{'\n'}
-                {'  '}<Fn>log</Fn>(drawing, (e) =&gt; ({'{'} added: <Str>&quot;drag_started&quot;</Str>, changed: <Str>&quot;drag_moved&quot;</Str>, removed: <Str>&quot;drag_ended&quot;</Str> {'}'})[e.kind]),{'\n'}
-                {'  '}<Fn>log</Fn>(pens, (e) =&gt;{'\n'}
-                {'    '}e.kind === <Str>&quot;added&quot;</Str> ? <Str>&quot;visitor_joined&quot;</Str>{'\n'}
-                {'    '}: e.kind === <Str>&quot;removed&quot;</Str> ? <Str>&quot;visitor_left&quot;</Str>{'\n'}
-                {'    '}: e.row.color !== e.previous.color ? <Str>&quot;color_changed&quot;</Str>{'\n'}
-                {'    '}: <Str>&quot;width_changed&quot;</Str>),{'\n'}
-                ]);
+                console.<Fn>log</Fn>(<Str>&quot;Waiting for events…&quot;</Str>);{'\n'}
+                <Kw>for await</Kw> (<Kw>const</Kw> e <Kw>of</Kw> <Kw>await</Kw> events.<Fn>watch</Fn>()) {'{'} <Cm>{'// live change stream!'}</Cm>{'\n'}
+                {'  '}<Kw>if</Kw> (e.kind === <Str>&quot;added&quot;</Str>) console.<Fn>log</Fn>(e.row.type, e.row.data);{'\n'}
+                {'}'}
               </pre>
             </div>
           )}
@@ -322,29 +282,19 @@ export function HeroDemo({ onStatus }: { onStatus?: (status: Status) => void }) 
           {tab === 'query' && (
             <div className="kd-draw-code">
               <pre className="kh-code">
-                <Cm>-- tracked unlogged table written by the canvas</Cm>{'\n'}
-                <Kw>create unlogged table</Kw> cursors ({'\n'}
-                {'  '}client <Ty>text</Ty> <Kw>primary key</Kw>,{'\n'}
-                {'  '}x      <Ty>int</Ty> <Kw>not null</Kw>,{'\n'}
-                {'  '}y      <Ty>int</Ty> <Kw>not null</Kw>,{'\n'}
-                {'  '}t      <Ty>bigint</Ty>,{'\n'}
-                {'  '}color  <Ty>text</Ty> <Kw>not null</Kw>,{'\n'}
-                {'  '}width  <Ty>int</Ty> <Kw>not null</Kw>,{'\n'}
-                {'  '}no     <Ty>bigint</Ty> <Kw>not null</Kw>,{'\n'}
-                {'  '}stroke <Ty>jsonb</Ty>,{'\n'}
+                <Cm>-- event log table written by the canvas (keeps newest 5,000)</Cm>{'\n'}
+                <Kw>create table</Kw> events ({'\n'}
+                {'  '}id     <Ty>bigint</Ty> <Kw>generated always as identity primary key</Kw>,{'\n'}
+                {'  '}type   <Ty>text</Ty> <Kw>not null</Kw>,{'\n'}
+                {'  '}data   <Ty>jsonb</Ty> <Kw>not null</Kw>,{'\n'}
+                {'  '}client <Ty>text</Ty>,{'\n'}
                 {'  '}at     <Ty>timestamptz</Ty> <Kw>not null default</Kw> clock_timestamp(){'\n'}
                 );{'\n'}
-                <Kw>select</Kw> kyber.<Fn>track</Fn>(<Str>&apos;cursors&apos;</Str>);{'\n'}
                 {'\n'}
-                <Cm>-- live queries watched by tail-prod.ts</Cm>{'\n'}
-                <Kw>select</Kw> client, color, width, x, y{'\n'}
-                <Kw>from</Kw> cursors{'\n'}
-                <Kw>where</Kw> stroke <Kw>is not null</Kw>{'\n'}
-                <Kw>order by</Kw> client;{'\n'}
-                {'\n'}
-                <Kw>select</Kw> client, color, width{'\n'}
-                <Kw>from</Kw> cursors{'\n'}
-                <Kw>order by</Kw> client;
+                <Cm>-- live query watched by tail-prod.ts</Cm>{'\n'}
+                <Kw>select</Kw> type, data{'\n'}
+                <Kw>from</Kw> events{'\n'}
+                <Kw>order by</Kw> id;
               </pre>
             </div>
           )}

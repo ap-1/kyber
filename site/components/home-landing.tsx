@@ -621,7 +621,7 @@ export function HomeLanding() {
             </span>
           </div>
           <p>
-            Draw on the left; <code>node tail-prod.ts</code> streams live changes from <code>cursors</code>.
+            Draw on the left; <code>node tail-prod.ts</code> streams live changes from <code>events</code>.
           </p>
         </header>
         <HeroDemo onStatus={setDemoStatus} />
