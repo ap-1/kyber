@@ -882,15 +882,20 @@ describe("the delta path", { skip }, () => {
       assert.deepEqual(live.data, await sql.query(joined), `${what}: the join is a fresh run's`);
       assert.deepEqual(window.data, await sql.query(page), `${what}: the window is a fresh run's`);
     };
+    // One commit at a time, each its own turn: a turn of more than 64 changes runs, and a worker can take many commits in one pass.
+    const write = async (statement: string) => {
+      await sql.query(statement);
+      await Promise.all([live.sync(), window.sync()]);
+    };
     const start = await server();
     // Rows one at a time into one place, among 3,000: whatever holds that place fills and splits, again and again.
-    for (let i = 0; i < 300; i++) await sql.query(`insert into ${t} values (${10000 + i}, ${i % 50}, 15005)`);
+    for (let i = 0; i < 300; i++) await write(`insert into ${t} values (${10000 + i}, ${i % 50}, 15005)`);
     await fresh("three hundred rows into one place");
     // A stretch of 1,500 rows goes, a hundred at a time.
     for (let i = 0; i < 15; i++) await sql.query(`delete from ${t} where id > ${1000 + i * 100} and id <= ${1100 + i * 100}`);
     await fresh("a stretch of rows gone");
     // Rows from past the window's end come to its front, each pushing its last row out.
-    for (let i = 0; i < 50; i++) await sql.query(`update ${t} set k = ${-i} where id = ${2900 - i}`);
+    for (let i = 0; i < 50; i++) await write(`update ${t} set k = ${-i} where id = ${2900 - i}`);
     await fresh("rows cross the window's end");
     // A joined row's change reaches every row of its key.
     await sql.query(`update ${o} set name = name || '!' where id = 7`);
