@@ -556,6 +556,11 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
       const configure = (...settings: string[]) => run("psql", "-h", "/tmp", "-p", String(standbyPort), "-U", "postgres", "-d", "postgres", "-c", "load 'kyber'", ...settings.flatMap((s) => ["-c", "alter system " + s]), "-c", "select pg_reload_conf()");
       // An aggregate takes the delta path, which would leave the family nothing to run.
       configure("set hot_standby_feedback = off", "set max_standby_streaming_delay = 0", "set kyber.rerun_max_share = 100", ...(path === "family" ? ["set kyber.delta_aggregates = off"] : []));
+      // Without hot_standby_feedback, a catalog row the primary removes while the standby's slot still needs it invalidates that slot and restarts the worker, which this test does not ask about. So the catalogs are vacuumed before its live queries start, and a logical slot on the primary holds their cleanup back, and only theirs, until it ends: the vacuum of a watched table still removes that table's rows.
+      await primary.query("vacuum pg_class, pg_attribute, pg_type, pg_depend, pg_statistic, pg_index, pg_constraint, pg_attrdef");
+      await primary.query("select pg_create_logical_replication_slot('kyber_test_catalogs', 'pgoutput')");
+      t.after(() => primary.query("select pg_drop_replication_slot('kyber_test_catalogs')"));
+      await replayed();
       const sql = client(primaryUrl, { max: 4, watchUrl: standbyUrl });
       const table = "interrupt_" + path;
       await sql.query(`create table ${table} (id int primary key, owner int, v int)`);
@@ -580,8 +585,13 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
         await sync(); // A reload invalidates the kept plan and runs every query alone.
         for (const cause of ["vacuum", "lock", "drop"]) {
           const before = await server(standby);
-          await sql.query(`update ${table} set v = v + 1 where id in (1,2)`);
-          await until(`inside the ${path} before ${cause}`, async () => (await standby.query("select 1 from pg_stat_activity where pid = $1 and wait_event = 'PgSleep'", [start.worker])).length > 0);
+          // For five seconds after a lock the worker runs no families, so a commit then runs the queries alone, past the family's pause: commits come until one stops inside.
+          const inside = async () => (await standby.query("select 1 from pg_stat_activity where pid = $1 and wait_event = 'PgSleep'", [start.worker])).length > 0;
+          await until(`inside the ${path} before ${cause}`, async () => {
+            await sql.query(`update ${table} set v = v + 1 where id in (1,2)`);
+            for (let i = 0; i < 20; i++) if (await inside()) return true; else await sleep(100);
+            return false;
+          }, 60_000);
           if (cause === "vacuum") {
             // The snapshot covers the database. Vacuuming the watched table
             // would invalidate its plan before the next lock conflict.
