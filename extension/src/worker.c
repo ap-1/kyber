@@ -2308,6 +2308,7 @@ typedef struct LiveQuery
 	bool		ring_filter_whole;	/* its last run locked its hybrid filter's table whole */
 	uint32		ring_filter_watched;	/* the file of the table whose every change reaches its filter until its next run (ring_filter_dropped); 0 for none */
 	uint32		ring_filter_listed;	/* the file ring_filter_watch lists it under, which a dispatch lets go of once it stops watching */
+	uint64		ring_complete_xid;	/* the first full xid whose ring frame holds every row it writes of the tables its last run depended on (ring_keep_watches); 0 for none */
 } LiveQuery;
 
 /* The most tables a query's probes may have read since its last run that the ring holds no keys of (DeltaQuery.ring_probed): past them, its turn is a run's. */
@@ -2505,8 +2506,37 @@ static HTAB *keys = NULL;
  */
 static dlist_head dirty_queue = DLIST_STATIC_INIT(dirty_queue);
 static uint64 dirty_queued = 0;
+/* Between batch_begin and batch_end: decoding in a batch (its catch-up) finds commits its snapshot may not show. */
+static bool batch_open = false;
 #if HAVE_KYBER_CORE
 static dlist_head settle_list = DLIST_STATIC_INIT(settle_list);
+/*
+ * The transactions whose ring frames this worker read since the batch's snapshot was taken (batch_begin). A
+ * transaction that snapshot showed in progress publishes its frame after it left the proc array, so after the
+ * snapshot: one not among these is still to be read.
+ */
+static HTAB *ring_seen = NULL;
+
+static void
+ring_seen_note(TransactionId xid)
+{
+	if (ring_seen == NULL)
+	{
+		HASHCTL		ctl;
+
+		ctl.keysize = sizeof(TransactionId);
+		ctl.entrysize = sizeof(TransactionId);
+		ctl.hcxt = worker_cxt;
+		ring_seen = hash_create("kyber ring frames read", 256, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+	}
+	(void) hash_search(ring_seen, &xid, HASH_ENTER, NULL);
+}
+
+static bool
+ring_seen_has(TransactionId xid)
+{
+	return ring_seen != NULL && hash_search(ring_seen, &xid, HASH_FIND, NULL) != NULL;
+}
 
 static void
 add_settle(LiveQuery *q, uint64 until_xid)
@@ -2552,6 +2582,27 @@ hybrid_filter_matches(const KyberHybridFilter *f, HeapTuple tuple)
 	MemoryContextSwitchTo(old);
 	MemoryContextReset(ring_filter_cxt);
 	return matched;
+}
+
+/*
+ * Whether q's scan could have read a version of a row its filter refuses, the old or the new: one passes its btree
+ * index condition (kyber_hybrid_filter_index_matches). A row neither version of which does was never read, and its
+ * next version comes into the scan's range only with a new index entry there, which the scan's WatchLocks on the
+ * index's leaf pages meet: its key need not be noted.
+ */
+static bool
+hybrid_filter_read(const KyberHybridFilter *f, HeapTuple oldp, HeapTuple newp)
+{
+	MemoryContext old;
+	bool		read;
+
+	if (ring_filter_cxt == NULL)
+		ring_filter_cxt = AllocSetContextCreate(worker_cxt, "kyber ring filter", ALLOCSET_SMALL_SIZES);
+	old = MemoryContextSwitchTo(ring_filter_cxt);
+	read = (oldp != NULL && kyber_hybrid_filter_index_matches(f, oldp)) || (newp != NULL && kyber_hybrid_filter_index_matches(f, newp));
+	MemoryContextSwitchTo(old);
+	MemoryContextReset(ring_filter_cxt);
+	return read;
 }
 
 static bool
@@ -2868,7 +2919,7 @@ ring_delta_add_rel(LiveQuery *q, Oid relid, int sec_idx)
 	dlist_push_head(&q->delta->ring_rels, &r->qnode);
 }
 
-static void ring_watch_rel(Oid relid);
+static uint64 ring_watch_rel(Oid relid);
 
 /* Whether q's probes read relid since its last run (ring_delta_note_probed). */
 static bool
@@ -5193,7 +5244,8 @@ ring_filter_mark(LiveQuery *q, uint32 relnumber)
  * versions passes it: nothing to answer, but a WatchLock on a row's old version is not on its new one, and a HOT update
  * of that touches no index, so the row's next change would go unheard. Until q's next run records WatchLocks again,
  * each such row's key reaches q on the delta path (ring_delta_note_change), and off it, or past what that holds,
- * every change to the table reaches q's filter (ring_filter_mark). Nothing, where its run locked the table whole.
+ * every change to the table reaches q's filter (ring_filter_mark). Nothing, where its run locked the table whole, and
+ * nothing for a row its scan could not have read (hybrid_filter_read).
  */
 static void
 ring_filter_dropped(LiveQuery *q, const KyberRingTxnHeader *hdr, const char *changes_ptr, const char *txn_end)
@@ -5215,30 +5267,36 @@ ring_filter_dropped(LiveQuery *q, const KyberRingTxnHeader *hdr, const char *cha
 		for (int j = 0; j < n && !driving; j++)
 			driving = rels[j] == f->relid;
 	}
-	if (!driving)
-	{
-		ring_filter_mark(q, f->relnumber);
-		return;
-	}
 	for (uint32 i = 0; i < hdr->nchanges; i++)
 	{
 		KyberRingChangeHeader ch;
 		HeapTupleData old_ht;
 		HeapTupleData new_ht;
+		HeapTuple	oldp;
+		HeapTuple	newp;
 		const char *old_ptr;
 		const char *new_ptr;
 
 		if (cp + MAXALIGN(sizeof(KyberRingChangeHeader)) > txn_end)
-			break;
+		{
+			ring_filter_mark(q, f->relnumber);
+			return;
+		}
 		memcpy(&ch, cp, sizeof(ch));
 		cp += MAXALIGN(sizeof(KyberRingChangeHeader));
 		old_ptr = cp;
 		if (cp + MAXALIGN(ch.old_len) > txn_end)
-			break;
+		{
+			ring_filter_mark(q, f->relnumber);
+			return;
+		}
 		cp += MAXALIGN(ch.old_len);
 		new_ptr = cp;
 		if (cp + MAXALIGN(ch.new_len) > txn_end)
-			break;
+		{
+			ring_filter_mark(q, f->relnumber);
+			return;
+		}
 		cp += MAXALIGN(ch.new_len);
 		if (ch.relid != f->relid && ch.relnumber != f->relnumber)
 			continue;
@@ -5248,7 +5306,11 @@ ring_filter_dropped(LiveQuery *q, const KyberRingTxnHeader *hdr, const char *cha
 		memset(&new_ht, 0, sizeof(new_ht));
 		new_ht.t_len = ch.new_len;
 		new_ht.t_data = (HeapTupleHeader) new_ptr;
-		if (!ring_delta_note_change(q, plan, f->relid, ch.old_len >= SizeofHeapTupleHeader ? &old_ht : NULL, ch.new_len >= SizeofHeapTupleHeader ? &new_ht : NULL))
+		oldp = ch.old_len >= SizeofHeapTupleHeader ? &old_ht : NULL;
+		newp = ch.new_len >= SizeofHeapTupleHeader ? &new_ht : NULL;
+		if (!hybrid_filter_read(f, oldp, newp))
+			continue;
+		if (!driving || !ring_delta_note_change(q, plan, f->relid, oldp, newp))
 		{
 			ring_filter_mark(q, f->relnumber);
 			return;
@@ -5256,7 +5318,7 @@ ring_filter_dropped(LiveQuery *q, const KyberRingTxnHeader *hdr, const char *cha
 	}
 }
 
-static bool core_ring_try_delta(LiveQuery *q, const KyberRingTxnHeader *hdr, const char *changes_ptr, const char *txn_end, XLogRecPtr ev_lsn, bool *none);
+static bool core_ring_try_delta(LiveQuery *q, const KyberRingTxnHeader *hdr, const char *changes_ptr, const char *txn_end, XLogRecPtr ev_lsn, bool complete, bool *none);
 
 /* Every query a frame's changes reach through ring_filter_watch, each once (`dispatched`), as a WatchLock's hit. */
 static void
@@ -5299,7 +5361,7 @@ ring_filter_watch_hits(const KyberRingTxnHeader *hdr, const char *changes_ptr, c
 			if (core_ring_hit_matches(qid, hdr, changes_ptr, txn_end))
 			{
 				bool		none = false;
-				bool		as_delta = core_ring_try_delta(q, hdr, changes_ptr, txn_end, ev_lsn, &none);
+				bool		as_delta = core_ring_try_delta(q, hdr, changes_ptr, txn_end, ev_lsn, false, &none);
 
 				if (!none)
 					on_hit(qid, hdr->xid, ev_lsn, as_delta);
@@ -5364,10 +5426,11 @@ ring_changes_release(void)
 /*
  * Tries to hand every change in Gear 2 ring frame `hdr` that touches `q` over to `q`'s delta path. False when only a
  * run can answer them. `*none` says the frame holds nothing of q's to answer at all: each change it has on q's driving
- * table is a row neither of whose versions passes q's hybrid filter.
+ * table is a row neither of whose versions passes q's hybrid filter, or, where `complete` says the frame holds every
+ * row its transaction wrote of the tables q read, it has no change to any of them.
  */
 static bool
-core_ring_try_delta(LiveQuery *q, const KyberRingTxnHeader *hdr, const char *changes_ptr, const char *txn_end, XLogRecPtr ev_lsn, bool *none)
+core_ring_try_delta(LiveQuery *q, const KyberRingTxnHeader *hdr, const char *changes_ptr, const char *txn_end, XLogRecPtr ev_lsn, bool complete, bool *none)
 {
 	DeltaPlan  *plan;
 	const Oid  *driving;
@@ -5491,7 +5554,7 @@ core_ring_try_delta(LiveQuery *q, const KyberRingTxnHeader *hdr, const char *cha
 			if (is_driving && q->hybrid_filter != NULL && (ch.relid == q->hybrid_filter->relid || ch.relnumber == q->hybrid_filter->relnumber) &&
 				(oldp == NULL || !hybrid_filter_matches(q->hybrid_filter, oldp)) && (newp == NULL || !hybrid_filter_matches(q->hybrid_filter, newp)))
 			{
-				if (!ring_delta_note_change(q, plan, ch.relid, oldp, newp))
+				if (hybrid_filter_read(q->hybrid_filter, oldp, newp) && !ring_delta_note_change(q, plan, ch.relid, oldp, newp))
 					return false;
 				any_skipped = true;
 				continue;
@@ -5505,7 +5568,8 @@ core_ring_try_delta(LiveQuery *q, const KyberRingTxnHeader *hdr, const char *cha
 			any_noted = true;
 		}
 	}
-	if (!any_noted && any_skipped)
+	/* Where the frame holds every row its transaction wrote of the tables q read (ring_complete_from), one with none of them is nothing of q's. */
+	if (!any_noted && (any_skipped || complete))
 	{
 		*none = true;
 		return true;
@@ -5717,6 +5781,8 @@ decode_available(void)
 						/* None of a frame an error ended is this one's. */
 						ring_changes_release();
 						ring_commits++;
+						if (batch_open && TransactionIdIsValid(hdr.xid))
+							ring_seen_note(hdr.xid);
 						if (ev_lsn > ring_lsn)
 							ring_lsn = ev_lsn;
 						/* A frame the ring dropped changes of says nothing of what they were. */
@@ -5744,7 +5810,7 @@ decode_available(void)
 							{
 								LiveQuery  *hq = get_query((int64) qid);
 								bool		none = false;
-								bool		as_delta = hq && core_ring_try_delta(hq, &hdr, changes_ptr, txn_end, ev_lsn, &none);
+								bool		as_delta = hq && core_ring_try_delta(hq, &hdr, changes_ptr, txn_end, ev_lsn, false, &none);
 
 								if (!none)
 									on_hit((int64) qid, hdr.xid, ev_lsn, as_delta);
@@ -5765,7 +5831,7 @@ decode_available(void)
 								{
 									LiveQuery  *hq = get_query(qid);
 									bool		none = false;
-									bool		as_delta = hq && core_ring_try_delta(hq, &hdr, changes_ptr, txn_end, ev_lsn, &none);
+									bool		as_delta = hq && core_ring_try_delta(hq, &hdr, changes_ptr, txn_end, ev_lsn, false, &none);
 
 									if (!none)
 										on_hit(qid, hdr.xid, ev_lsn, as_delta);
@@ -5773,8 +5839,6 @@ decode_available(void)
 								}
 							}
 						}
-						ring_changes_release();
-						MemoryContextReset(ring_dispatch_cxt);
 						if (TransactionIdIsValid(hdr.xid) && !dlist_is_empty(&settle_list))
 						{
 							uint64		fxid = full_xid(hdr.xid);
@@ -5783,17 +5847,37 @@ decode_available(void)
 							dlist_foreach(siter, &settle_list)
 							{
 								LiveQuery  *sq = dlist_container(LiveQuery, settle_node, siter.cur);
+								bool		complete;
 
 								if (sq->dead || fxid >= sq->watch_settle_xid)
 									continue;
 								if (sq->result != NULL && snapshot_shows(sq, hdr.xid))
 									continue;
-								if (hdr.nchanges == 0 || core_ring_hit_matches(sq->id, &hdr, changes_ptr, txn_end))
-									on_hit(sq->id, hdr.xid, ev_lsn, false);
+								/* Its frame holds every row it wrote of what sq's last run depended on (ring_complete_from). */
+								complete = sq->ring_complete_xid != 0 && fxid >= sq->ring_complete_xid && !(hdr.flags & (KYBER_TXN_FLAG_DDL | KYBER_TXN_FLAG_OVERFLOW));
+								/* A WatchLock or a key took the whole of it to sq already. */
+								if (complete && ring_qid_contains(&dispatched, sq->id))
+									continue;
+								if (hdr.nchanges == 0)
+								{
+									/* It wrote none of those tables. */
+									if (!complete)
+										on_hit(sq->id, hdr.xid, ev_lsn, false);
+								}
+								else if (core_ring_hit_matches(sq->id, &hdr, changes_ptr, txn_end))
+								{
+									bool		none = false;
+									bool		as_delta = complete && core_ring_try_delta(sq, &hdr, changes_ptr, txn_end, ev_lsn, true, &none);
+
+									if (!none)
+										on_hit(sq->id, hdr.xid, ev_lsn, as_delta);
+								}
 								else
 									ring_filter_dropped(sq, &hdr, changes_ptr, txn_end);
 							}
 						}
+						ring_changes_release();
+						MemoryContextReset(ring_dispatch_cxt);
 					}
 					off += hdr.total_len;
 				}
@@ -7242,6 +7326,13 @@ batch_begin(MemoryContext batch)
 		batch_insert_end = GetXLogInsertRecPtr();
 	batch_caught = NULL;
 	snapshot_number++;
+#if HAVE_KYBER_CORE
+	if (ring_seen != NULL)
+	{
+		hash_destroy(ring_seen);
+		ring_seen = NULL;
+	}
+#endif
 	turn_number++;
 	kyber_turn_tainted = false;
 #if PG_VERSION_NUM >= 160000
@@ -7863,6 +7954,7 @@ typedef struct SettleHit
 {
 	LiveQuery  *q;
 	XLogRecPtr	lsn;
+	bool		owed;			/* a frame still to be read answers one of them */
 } SettleHit;
 
 static void
@@ -7870,6 +7962,12 @@ settle_hit(TransactionId xid, void *arg)
 {
 	SettleHit  *h = arg;
 
+	/* Its frame, still to be read, holds every row it wrote of what the run depended on: the settle list takes it to the query from there, as the delta path can (decode_available). */
+	if (h->q->ring_complete_xid != 0 && full_xid(xid) >= h->q->ring_complete_xid && !ring_seen_has(xid))
+	{
+		h->owed = true;
+		return;
+	}
 	on_hit(h->q->id, xid, h->lsn, false);
 }
 
@@ -8515,17 +8613,88 @@ prepare_wide_plan(LiveQuery *q)
 }
 
 #if HAVE_KYBER_CORE
-/* Has the commit ring watch a table's writes, if the table is still there. */
-static void
+/*
+ * Since when the commit ring has kept every row written to a table, as far as this worker knows: the next full xid
+ * right after it first had the ring watch the table. A transaction given its xid after that read the ring's tables
+ * after it, since XidGenLock orders the two, so its frame holds every row it wrote of the table. The ring never stops
+ * watching a table, and a table that takes a dropped one's OID is watched from the start.
+ */
+typedef struct RingRelSince
+{
+	Oid			relid;
+	uint64		since;
+} RingRelSince;
+
+static HTAB *ring_rel_since = NULL;
+
+#define RING_SINCE_MAX 65536
+
+/* Has the commit ring watch a table's writes, if the table is still there, and says since when it has (RingRelSince); 0 where the table is gone. */
+static uint64
 ring_watch_rel(Oid relid)
 {
 	Relation	rel = try_relation_open(relid, AccessShareLock);
+	RingRelSince *e;
+	bool		found;
 
-	if (rel != NULL)
+	if (rel == NULL)
+		return 0;
+	KyberRingWatchRel(MyDatabaseId, rel->rd_id, rel->rd_locator.relNumber);
+	relation_close(rel, AccessShareLock);
+	/* Tables come and go: past this many, what it knew goes, and each table's time starts again from now, which is later than it was. */
+	if (ring_rel_since != NULL && hash_get_num_entries(ring_rel_since) >= RING_SINCE_MAX)
 	{
-		KyberRingWatchRel(MyDatabaseId, rel->rd_id, rel->rd_locator.relNumber);
-		relation_close(rel, AccessShareLock);
+		hash_destroy(ring_rel_since);
+		ring_rel_since = NULL;
 	}
+	if (ring_rel_since == NULL)
+	{
+		HASHCTL		ctl;
+
+		ctl.keysize = sizeof(Oid);
+		ctl.entrysize = sizeof(RingRelSince);
+		ctl.hcxt = worker_cxt;
+		ring_rel_since = hash_create("kyber ring tables", 64, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+	}
+	e = hash_search(ring_rel_since, &relid, HASH_ENTER, &found);
+	if (!found)
+		e->since = U64FromFullTransactionId(ReadNextFullTransactionId());
+	return e->since;
+}
+
+/*
+ * The first full xid whose ring frame holds every row it writes of the tables the run under way depended on, having
+ * the ring watch each: 0 where a table is one the ring keeps no rows of, or the capture could not name them all.
+ */
+static uint64
+ring_complete_from(void)
+{
+	bool		complete;
+	List	   *depends = kyber_capture_depends(CurrentMemoryContext, &complete);
+	uint64		from = 1;
+	ListCell   *lc;
+
+	foreach(lc, depends)
+	{
+		Oid			relid = lfirst_oid(lc);
+		char		kind = get_rel_relkind(relid);
+		uint64		since;
+
+		/* Rows are written to a view's tables, a partitioned table's partitions, and no table at all of a row type. */
+		if (kind == RELKIND_VIEW || kind == RELKIND_PARTITIONED_TABLE || kind == RELKIND_COMPOSITE_TYPE)
+			continue;
+		if (kind != RELKIND_RELATION && kind != RELKIND_MATVIEW)
+		{
+			complete = false;
+			continue;
+		}
+		since = ring_watch_rel(relid);
+		if (since == 0)
+			complete = false;
+		from = Max(from, since);
+	}
+	list_free(depends);
+	return complete ? from : 0;
 }
 
 /*
@@ -8542,10 +8711,14 @@ ring_keep_watches(LiveQuery *q, DeltaPlan *seed, bool rescanned)
 	Oid		   *wrels = NULL;
 	int			nwrels = 0;
 	int			i;
+	uint64		complete;
 	List	   *read;
 	Oid		   *watched;
 	ListCell   *lc;
 
+	/* Before the WatchLocks: a write they meet is one the ring keeps the rows of. */
+	q->ring_complete_xid = 0;
+	complete = ring_complete_from();
 	for (i = 0; i < nwhole; i++)
 	{
 		Relation	rel = try_relation_open(whole[i], AccessShareLock);
@@ -8605,6 +8778,7 @@ ring_keep_watches(LiveQuery *q, DeltaPlan *seed, bool rescanned)
 	}
 	pg_memory_barrier();
 	q->watch_after_xid = U64FromFullTransactionId(ReadNextFullTransactionId());
+	q->ring_complete_xid = complete;
 }
 #endif
 
@@ -12201,7 +12375,7 @@ finish_run(LiveQuery *q, RunTurn turn, LiveResult *result, ErrorData *error, Str
 		{
 			bool		need_rerun = false;
 			uint64		after = q->watch_after_xid;
-			SettleHit	hit = {q, !XLogRecPtrIsInvalid(turn.pending) ? turn.pending : (XLogRecPtr) 1};
+			SettleHit	hit = {q, !XLogRecPtrIsInvalid(turn.pending) ? turn.pending : (XLogRecPtr) 1, false};
 			XLogRecPtr	recheck_lsn = hit.lsn;
 			bool		need_settle = kyber_settle_unshown(q->xip, q->nxip, q->xmax, after, settle_hit, &hit, &need_rerun);
 
@@ -12211,7 +12385,7 @@ finish_run(LiveQuery *q, RunTurn turn, LiveResult *result, ErrorData *error, Str
 					q->pending = recheck_lsn;
 				mark_dirty(q);
 			}
-			if (need_settle)
+			if (need_settle || hit.owed)
 				add_settle(q, after);
 			else
 				clear_settle(q);

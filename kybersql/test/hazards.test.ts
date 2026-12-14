@@ -4,7 +4,7 @@ import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { after, before, describe, test } from "node:test";
 import { Postgres } from "./reference/index.ts";
-import { dropWithWorker, liveSkip, sleep } from "./helpers.ts";
+import { dropWithWorker, liveSkip, onRing, sleep } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skip = await liveSkip(url);
@@ -173,6 +173,55 @@ describe("the delta path's hazards", { skip }, () => {
       [["update pa3 set owner = 1 where id = 2", "insert into px3 values (5001, 'one')"], "insert into px3 values (5006, 'six')", "update px3 set name = 'uno' where k = 5001"],
       true,
     ));
+
+  // Its writes came before the run's WatchLocks, which see none of them: on a patched Postgres the commit ring's frame of it, read once it commits, is what reaches the query, on the path as any other commit.
+  test("a transaction open across a run, committed after it", async () => {
+    await sql.query("create table st1 (id int primary key, owner int not null, v text)");
+    await sql.query("create index on st1 (owner)");
+    await sql.query("insert into st1 select g, g % 10, 'v' || g from generate_series(1, 2000) g");
+    await sql.query("analyze st1");
+    const text = "select id, v from st1 where owner = 3 order by id";
+    const live = await sql.watch(text, []);
+    await live.sync();
+    let commit!: () => void;
+    const gate = new Promise<void>((resolve) => (commit = resolve));
+    let wrote!: () => void;
+    const written = new Promise<void>((resolve) => (wrote = resolve));
+    const open = sql.transaction(async (tx) => {
+      await tx.query("insert into st1 values (5003, 3, 'open')");
+      await tx.query("update st1 set v = 'moved' where id = 13");
+      await tx.query("update st1 set owner = 4 where id = 23");
+      wrote();
+      await gate;
+    });
+    try {
+      await written;
+      const a = await server();
+      // More changes than a turn takes on the path: the query runs, with the transaction in progress.
+      await sql.query("update st1 set v = v || '.' where owner = 3 and id not in (13, 23)");
+      await live.sync();
+      const b = await server();
+      assert.ok(b.reruns > a.reruns, "the query ran while the transaction was open");
+      assert.deepEqual(live.data, await sql.query(text), "the run shows none of it");
+      commit();
+      await open;
+      await live.sync();
+      assert.deepEqual(live.data, await sql.query(text), "after it commits");
+      const c = await server();
+      assert.equal(c.reruns, b.reruns, "its commit took the path, not a run");
+      for (const write of ["update st1 set v = 'again' where id = 5003", "update st1 set owner = 3 where id = 23", "delete from st1 where id = 13"]) {
+        await sql.query(write);
+        await live.sync();
+        assert.deepEqual(live.data, await sql.query(text), `after ${write}`);
+      }
+      assert.ok((await server()).deltas > b.deltas, "the path took them");
+      assert.equal(live.repairCount, 0);
+    } finally {
+      commit();
+      await open.catch(() => {});
+      await live.close();
+    }
+  });
 
   test("a key given up and taken again in one transaction", () =>
     scenario(
