@@ -335,16 +335,20 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
     const text = "select i.id, i.title, o.n from items i, (select count(*)::int4 as n from items) o where i.owner = $1 order by i.id";
     const before = await server(standby);
     const lives = await Promise.all([1, 2].map((o) => sql.watch<{ id: number; title: string; n: number }>(text, [o], { key: (r) => r.id })));
-    for (let i = 0; i < 8; i++) {
-      await sql.query("update items set title = title where owner in (1, 2)");
+    try {
+      // A family waits for the plan cache's generic plan, and leaves out a query whose last run took 10 ms, which a busy host can make one take.
+      for (let i = 0; i < 40 && (await server(standby)).families === before.families; i++) {
+        await sql.query("update items set title = title where owner in (1, 2)");
+        await Promise.all(lives.map((l) => l.sync()));
+      }
+      assert.ok((await server(standby)).families > before.families);
+      await sql.query("update items set title = 'each its own' where owner in (1, 2)");
       await Promise.all(lives.map((l) => l.sync()));
+      for (const live of lives) assert.ok(live.data.every((r) => r.title === "each its own"));
+    } finally {
+      await Promise.all(lives.map((l) => l.close()));
+      await sql.end();
     }
-    await sql.query("update items set title = 'each its own' where owner in (1, 2)");
-    await Promise.all(lives.map((l) => l.sync()));
-    for (const live of lives) assert.ok(live.data.every((r) => r.title === "each its own"));
-    assert.ok((await server(standby)).families > before.families);
-    await Promise.all(lives.map((l) => l.close()));
-    await sql.end();
   });
 
   test("a standby probes on probation, applies changes, then checks the result", async () => {
@@ -489,7 +493,7 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
       try {
         const sync = () => Promise.all(lives.map((l) => l.sync()));
         const initial = await server(standby);
-        for (let i = 0; i < 8; i++) {
+        for (let i = 0; i < 40 && (i < 8 || (path === "family" && (await server(standby)).families === initial.families)); i++) {
           await sql.query(`update ${table} set v = v + 1 where id in (1,2)`);
           await sync();
         }
