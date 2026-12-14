@@ -203,12 +203,11 @@ interface Frame {
 
 const RECONNECT_MS = 1500;
 /**
- * A page sends what it has this often, so a busy hand is one request per frame or so, not one per point. It doesn't
- * wait for one request to come back before the next goes, so a slow round trip doesn't hold its positions back: each
- * is numbered, and the server takes them in that order.
+ * A page sends what it has about once a frame, on a WebSocket, so its positions reach the server as steadily as they
+ * were sampled. Without one, it posts them, a request at a time, at most this often.
  */
-const SEND_EVERY_MS = 33;
-const MAX_SENDING = 4;
+const SOCKET_EVERY_MS = 16;
+const SEND_EVERY_MS = 50;
 
 function alphaAt(stroke: Stroke, now: number): number {
   const left = LIFETIME_MS - (now - stroke.born);
@@ -553,7 +552,9 @@ export class SharedCanvas {
   /** How far ahead this page's clock runs of the server's, from the quickest frames lately: their delay is least. */
   #skews: number[] = [];
   #skew = 0;
-  #out = { queue: [] as Array<{ type: string; data: EventData }>, sending: 0, seq: 0, last: 0, timer: 0 };
+  #out = { queue: [] as Array<{ type: string; data: EventData }>, sending: false, last: 0, timer: 0 };
+  #socket?: WebSocket;
+  #socketRetry = 0;
   #frame = 0;
   #events?: EventSource;
   #lastId = 0;
@@ -622,6 +623,20 @@ export class SharedCanvas {
     );
 
     void this.#connect();
+    this.#openSocket();
+  }
+
+  /** The WebSocket this page sends on, opened again a while after it closes; posts carry what it can't meanwhile. */
+  #openSocket() {
+    if (this.#closed) return;
+    const url = new URL(`${this.#opts.api}/events`, location.href);
+    url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
+    const socket = (this.#socket = new WebSocket(url));
+    socket.onopen = () => void this.#flush();
+    socket.onclose = () => {
+      if (this.#socket === socket) this.#socket = undefined;
+      this.#socketRetry = window.setTimeout(() => this.#openSocket(), RECONNECT_MS);
+    };
   }
 
   /** Fetches the last 60 s, paints it, then streams every commit after the last event it held. */
@@ -796,6 +811,8 @@ export class SharedCanvas {
     clearTimeout(this.#retry);
     clearTimeout(this.#out.timer);
     clearTimeout(this.#pen.cursorTimer);
+    clearTimeout(this.#socketRetry);
+    this.#socket?.close();
     this.#events?.close();
     for (const fn of this.#cleanup) fn();
   }
@@ -915,8 +932,9 @@ export class SharedCanvas {
 
   async #flush() {
     const o = this.#out;
-    if (o.sending >= MAX_SENDING || o.queue.length === 0 || o.timer) return;
-    const wait = o.last + SEND_EVERY_MS - Date.now();
+    if (o.sending || o.queue.length === 0 || o.timer) return;
+    const socket = this.#socket?.readyState === WebSocket.OPEN ? this.#socket : undefined;
+    const wait = o.last + (socket ? SOCKET_EVERY_MS : SEND_EVERY_MS) - Date.now();
     if (wait > 0) {
       o.timer = window.setTimeout(() => {
         o.timer = 0;
@@ -924,20 +942,17 @@ export class SharedCanvas {
       }, wait);
       return;
     }
-    o.sending++;
     o.last = Date.now();
-    const events = o.queue;
+    const body = JSON.stringify({ events: o.queue, sentAt: Date.now(), clientId: this.#clientId });
     o.queue = [];
+    if (socket) return socket.send(body);
+    o.sending = true;
     try {
-      await fetch(`${this.#opts.api}/events`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ events, sentAt: Date.now(), clientId: this.#clientId, seq: ++o.seq }),
-      });
+      await fetch(`${this.#opts.api}/events`, { method: 'POST', headers: { 'content-type': 'application/json' }, body });
     } catch {
       // the stream's status says the server is gone
     }
-    o.sending--;
+    o.sending = false;
     void this.#flush();
   }
 

@@ -30,7 +30,9 @@ import { readFile } from 'node:fs/promises';
 import http from 'node:http';
 import { gzipSync } from 'node:zlib';
 import path from 'node:path';
+import type { Duplex } from 'node:stream';
 import { postgres } from 'kybersql';
+import { WebSocketServer } from 'ws';
 import { COLOR_NAMES, EXTENT, LIFETIME_MS, WIDTHS, type DrawEventType, type EventData } from './src/world.ts';
 
 /** A point of a stroke or a cursor's path: where, and when the visitor's page sampled it, on that page's clock. */
@@ -138,8 +140,6 @@ const MAX_STREAMS = 5000;
 /** Streams one address may hold; `STREAMS_PER_IP` raises it for a load test from one machine. */
 const MAX_STREAMS_PER_IP = Number(process.env.STREAMS_PER_IP ?? 20);
 const MAX_SOCKET_BACKLOG = 64 * 1024;
-/** Requests one visitor may have waiting for an earlier one. */
-const MAX_EARLY = 16;
 const MAX_REPLAY = 20_000;
 const COLORS = new Set<string>(COLOR_NAMES);
 const PEN_WIDTHS = new Set<number>(WIDTHS);
@@ -627,65 +627,55 @@ async function clearCanvas(req: http.IncomingMessage, res: http.ServerResponse, 
   res.writeHead(204).end();
 }
 
-/**
- * Each visitor's requests in the order their page numbered them, since a page sends the next before the last comes
- * back: the number due next, and any that came in ahead of it, applied once it arrives, or once waiting for it has
- * taken WAIT_MS, when it is given up for lost.
- */
-const inboxes = new Map<string, { next: number; early: Map<number, () => boolean>; timer?: NodeJS.Timeout }>();
-const WAIT_MS = 250;
-
-function drain(clientId: string) {
-  const box = inboxes.get(clientId)!;
-  clearTimeout(box.timer);
-  box.timer = undefined;
-  for (let apply; (apply = box.early.get(box.next)); box.next++) {
-    box.early.delete(box.next);
-    apply();
+/** Applies a page's batch of events, `{ events, sentAt, clientId }`, and says whether the rate limits dropped any. */
+function takeBatch(body: { events?: unknown; sentAt?: unknown; clientId?: unknown }, ip: string): boolean {
+  const clientId = typeof body.clientId === 'string' && /^[\w-]{1,24}$/.test(body.clientId) ? body.clientId : 'anon';
+  let limited = false;
+  for (const e of (Array.isArray(body.events) ? body.events.slice(0, 60) : []) as Array<{ type?: unknown; data?: unknown }>) {
+    if (!e || typeof e.type !== 'string' || !e.data || typeof e.data !== 'object') continue;
+    const data = clean(e.type, e.data as Record<string, unknown>);
+    if (data && !take(clientId, ip, e.type, data)) limited = true;
   }
-  if (box.early.size > 0) {
-    box.timer = setTimeout(() => {
-      box.next = Math.min(...box.early.keys());
-      drain(clientId);
-    }, WAIT_MS);
-  }
+  if (typeof body.sentAt === 'number') pendingSent.set(clientId, body.sentAt);
+  return limited;
 }
 
 async function takeEvents(req: http.IncomingMessage, res: http.ServerResponse, ip: string) {
-  let body: { events?: unknown; sentAt?: unknown; clientId?: unknown; seq?: unknown };
+  let body: { events?: unknown; sentAt?: unknown; clientId?: unknown };
   try {
     body = JSON.parse((await readBody(req)) || '{}');
   } catch {
     return res.writeHead(400).end();
   }
-  const clientId = typeof body.clientId === 'string' && /^[\w-]{1,24}$/.test(body.clientId) ? body.clientId : 'anon';
-  const events = (Array.isArray(body.events) ? body.events.slice(0, 60) : []) as Array<{ type?: unknown; data?: unknown }>;
-  const apply = () => {
-    let limited = false;
-    for (const e of events) {
-      if (!e || typeof e.type !== 'string' || !e.data || typeof e.data !== 'object') continue;
-      const data = clean(e.type, e.data as Record<string, unknown>);
-      if (data && !take(clientId, ip, e.type, data)) limited = true;
-    }
-    return limited;
-  };
-  if (typeof body.sentAt === 'number') pendingSent.set(clientId, body.sentAt);
-  const seq = body.seq;
-  // A page that doesn't number its requests sends one at a time.
-  if (typeof seq !== 'number' || !Number.isSafeInteger(seq)) return res.writeHead(apply() ? 429 : 204).end();
-  let box = inboxes.get(clientId);
-  if (!box) inboxes.set(clientId, (box = { next: seq, early: new Map() }));
-  if (seq === box.next) {
-    const limited = apply();
-    box.next++;
-    drain(clientId);
-    return res.writeHead(limited ? 429 : 204).end();
-  }
-  // One given up for lost, or sent twice, comes too late to apply in order.
-  if (seq < box.next || box.early.size >= MAX_EARLY) return res.writeHead(204).end();
-  box.early.set(seq, apply);
-  if (!box.timer) drain(clientId);
-  res.writeHead(204).end();
+  res.writeHead(takeBatch(body, ip) ? 429 : 204).end();
+}
+
+/**
+ * A page sends its batches over a WebSocket, one message each, in order on one connection: a request per batch goes
+ * through Cloudflare's tunnel tens of milliseconds slower some times than others, and a cursor's playback on every
+ * other page has to wait out the slowest. A page without one posts its batches to the same path.
+ */
+const sockets = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
+const socketsFrom = new Map<string, number>();
+
+function openSocket(req: http.IncomingMessage, socket: Duplex, head: Buffer, ip: string) {
+  if (sockets.clients.size >= MAX_STREAMS || (socketsFrom.get(ip) ?? 0) >= MAX_STREAMS_PER_IP) return socket.destroy();
+  sockets.handleUpgrade(req, socket, head, (ws) => {
+    socketsFrom.set(ip, (socketsFrom.get(ip) ?? 0) + 1);
+    ws.on('message', (data) => {
+      try {
+        takeBatch(JSON.parse(String(data)), ip);
+      } catch {
+        ws.close(1003);
+      }
+    });
+    ws.on('error', () => ws.terminate());
+    ws.on('close', () => {
+      const left = (socketsFrom.get(ip) ?? 1) - 1;
+      if (left > 0) socketsFrom.set(ip, left);
+      else socketsFrom.delete(ip);
+    });
+  });
 }
 
 async function main() {
@@ -747,7 +737,6 @@ async function main() {
   setInterval(() => {
     const quiet = Date.now() - CURSOR_TTL_MS;
     for (const [id, pen] of pens) if (pen.heard < quiet && !pen.stroke) pens.delete(id);
-    for (const [id, box] of inboxes) if (!pens.has(id) && box.early.size === 0) inboxes.delete(id);
     sql`
       with old as (delete from strokes where at < clock_timestamp() - ${`${LIFETIME_MS / 1000 + 5} seconds`}::interval),
         logged as (delete from events where id <= (select max(id) from events) - 5000)
@@ -755,11 +744,12 @@ async function main() {
     `.catch((err) => fail('delete', err));
   }, PRUNE_EVERY_MS);
 
+  // Cloudflare passes the visitor's address; without it, this is a direct connection.
+  const ipOf = (req: http.IncomingMessage) => String(req.headers['cf-connecting-ip'] ?? req.socket.remoteAddress ?? '');
   http
     .createServer((req, res) => {
       const url = new URL(req.url ?? '/', 'http://x');
-      // Cloudflare passes the visitor's address; without it, this is a direct connection.
-      const ip = String(req.headers['cf-connecting-ip'] ?? req.socket.remoteAddress ?? '');
+      const ip = ipOf(req);
       res.setHeader('access-control-allow-origin', '*');
       res.setHeader('access-control-allow-headers', 'content-type, authorization');
       if (req.method === 'OPTIONS') return res.writeHead(204).end();
@@ -778,6 +768,10 @@ async function main() {
       if (req.method === 'POST' && url.pathname === '/api/demo/clear') return void clearCanvas(req, res, ip);
       if (req.method === 'GET') return void serveFile(url.pathname, res);
       res.writeHead(404).end();
+    })
+    .on('upgrade', (req, socket, head) => {
+      if (new URL(req.url ?? '/', 'http://x').pathname !== '/api/demo/events') return socket.destroy();
+      openSocket(req, socket, head, ipOf(req));
     })
     .listen(PORT, HOST, () => console.log(`http://${HOST}:${PORT} (Postgres ${info.pg}, kyber ${info.kyber})`));
 }
