@@ -19,7 +19,7 @@ export function fromStandard<T>(value: unknown, input: unknown, cancel: Cancel |
     throw new TypeError("This query takes no input, so what was passed for it would be dropped: options go after it, as query(q, undefined, { signal })");
   for (const p of params)
     if (p !== null && typeof p !== "string") throw new TypeError(`A Postgres query's encode must return text or null, not ${typeof p}`);
-  return { text: q.text, params: params as (string | null)[], decode: (rows) => q.decode(rows) as T, cancel, source: q, ...(q.key ? { key: q.key } : {}), ordered: q.ordered === true, ...(q.cardinality ? { cardinality: q.cardinality } : {}), ...typedOf<T>(q) };
+  return { text: q.text, params: params as (string | null)[], decode: (rows) => q.decode(rows) as T, cancel, source: q, ...(q.key ? { key: q.key } : {}), ...(q.cardinality ? { cardinality: q.cardinality } : {}), ...typedOf<T>(q) };
 }
 
 /** A typed query's columns as parsers, one function for the query, each column by its name. */
@@ -44,8 +44,8 @@ function typedOf<T>(q: StandardQueryV1.Query): { typed?: NonNullable<Statement<T
 }
 
 /**
- * Why a Standard Query cannot be watched: its output is a list, and its query does not say its
- * order is total (`ordered: true`), so its rows' positions would not be the result's.
+ * @deprecated A watched list no longer needs a total order: its order is the server's, as for SQL
+ * written by hand, and with no ORDER BY its rows are a multiset. Nothing refuses a list for it.
  */
 export interface WatchNeedsATotalOrder {
   /** The property's name is the message, which the type check shows as the property it misses. */
@@ -62,11 +62,5 @@ export type ListResult<Q extends PostgresQuery> = Q["~standard"]["query"] extend
     ? true
     : false;
 
-/** `Q`, when it can be watched: its output is one row or a value, or a list its query orders totally. */
-export type Watchable<Q extends PostgresQuery> = 0 extends 1 & StandardTypedV1.InferOutput<Q>
-  ? Q
-  : [ListResult<Q>] extends [true]
-    ? Q["~standard"]["query"] extends { readonly ordered: true }
-      ? Q
-      : WatchNeedsATotalOrder
-    : Q;
+/** @deprecated `Q`: every Standard Query can be watched, a list in any order. */
+export type Watchable<Q extends PostgresQuery> = Q;

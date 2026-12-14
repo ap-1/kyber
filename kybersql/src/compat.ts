@@ -36,7 +36,7 @@ import { closeOnOverflow, type LiveEvent, LiveManager, type LiveQuery, type Live
 import { sessionSettings } from "./options.ts";
 import { checkReplica, learnReplica, readOnly, replicaFault, replicaGone, Replicas, reserveReplica } from "./replicas.ts";
 import { type PostgresQuery, type StandardQueryV1, standardQuery, type StandardTypedV1, type StandardWatchV1 } from "./standard.ts";
-import { fromStandard, type ListResult, type Watchable, type WatchNeedsATotalOrder } from "./statement.ts";
+import { fromStandard, type ListResult } from "./statement.ts";
 import { decoderFor, encode } from "./values.ts";
 
 /** A postgres.js query, as kybersql reads, routes and copies it. */
@@ -189,9 +189,9 @@ interface Live<TTypes extends Record<string, unknown>> extends StandardCall {
   watch<T extends readonly pg.MaybeRow[]>(query: PendingQuery<T>, options?: WatchOptions<T>): Promise<LiveQuery<T>>;
   /** A query an adapter made of another library's, such as an ORM's, live: its rows as that library maps them. */
   watch<Q extends AdaptedQuery>(query: Q, options?: WatchOptions<AdaptedResult<Q>, AdaptedList<Q>>): Promise<LiveQuery<AdaptedResult<Q>, AdaptedList<Q>>>;
-  /** A Standard Query, live: one whose output is a list only where its query orders it totally. */
+  /** A Standard Query, live: a list in the order the server returns it, as SQL written by hand is. */
   watch<Q extends PostgresQuery>(
-    query: Watchable<Q>,
+    query: Q,
     ...args: [...StandardQueryV1.InferArgs<Q>, options?: WatchOptions<StandardTypedV1.InferOutput<Q>, ListResult<Q>>]
   ): Promise<LiveQuery<StandardTypedV1.InferOutput<Q>, ListResult<Q>>>;
 }
@@ -203,7 +203,7 @@ interface Live<TTypes extends Record<string, unknown>> extends StandardCall {
 export interface WatchTypes extends StandardWatchV1.Types {
   readonly options: WatchOptions<this["output"], this["isList"]>;
   readonly result: Promise<LiveQuery<this["output"], this["isList"]>>;
-  readonly requires: this["isList"] extends false ? unknown : this["ordered"] extends true ? unknown : WatchNeedsATotalOrder;
+  readonly requires: unknown;
 }
 
 /** The compatible `sql`: a postgres.js instance, with live queries, identities, Standard Queries and replicas. */

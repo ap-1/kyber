@@ -2,7 +2,7 @@
 // independently of the public client's postgres.js row parsers. Nothing here ships in kybersql.
 import { type As, type Cancel, control, endsTransaction, refuse, SESSION_RESET, writes, type Field, type Link, type PgHandle } from "../../src/client.ts";
 import { close, type Identity, identityOf, putBack, settled } from "../../src/identity.ts";
-import { fromStandard, type ListResult, type Watchable } from "../../src/statement.ts";
+import { fromStandard, type ListResult } from "../../src/statement.ts";
 import { Lanes } from "../../src/lanes.ts";
 import { LiveManager, type LiveQuery, sameColumns, staleColumns, type Statement, type WatchOptions } from "../../src/live.ts";
 import { type Options, resolve } from "./options.ts";
@@ -33,7 +33,7 @@ export interface Queryable {
   watch<R = Row>(text: string, params?: readonly unknown[], options?: WatchOptions<R[]>): Promise<LiveQuery<R[]>>;
   /** A Standard Query, live. */
   watch<Q extends PostgresQuery>(
-    query: Watchable<Q>,
+    query: Q,
     ...args: [...StandardQueryV1.InferArgs<Q>, options?: WatchOptions<StandardTypedV1.InferOutput<Q>, ListResult<Q>>]
   ): Promise<LiveQuery<StandardTypedV1.InferOutput<Q>, ListResult<Q>>>;
   /** An interactive transaction, every statement in it as the identity. */
@@ -598,11 +598,11 @@ export class Postgres {
   /**
    * A Standard Query, live: resolves once its first result is in, with a handle to it (its
    * `initialData` and its current `data`), then delivers every commit that changes the result as
-   * events, to the handlers in `options` and to the handle's readers. A list must be ordered
-   * totally: its query's type says so, and one that does not is refused.
+   * events, to the handlers in `options` and to the handle's readers. A list is in the order the
+   * server returns it, as for SQL written by hand: with no ORDER BY, its rows are a multiset.
    */
   watch<Q extends PostgresQuery>(
-    query: Watchable<Q>,
+    query: Q,
     ...args: [...StandardQueryV1.InferArgs<Q>, options?: WatchOptions<StandardTypedV1.InferOutput<Q>, ListResult<Q>>]
   ): Promise<LiveQuery<StandardTypedV1.InferOutput<Q>, ListResult<Q>>>;
   watch(q: unknown, input?: unknown, options?: any): Promise<any> {

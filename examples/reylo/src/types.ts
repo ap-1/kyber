@@ -48,8 +48,9 @@ export async function checks() {
     if (e.kind === "snapshot") void e;
   }
 
-  // @ts-expect-error: a list whose ORDER BY ends with no unique column has no total order
-  await sql.watch(listRecent, { owner: "ada" });
+  // A list whose ORDER BY can tie is live like any other, in the order Postgres returns it.
+  await using recent = await sql.watch(listRecent, { owner: "ada" }, { onAdded: (e) => e.row.title satisfies string });
+  for (const row of recent.data) row.title satisfies string;
 
   // A query with exactly one row has value events only.
   await using open = await sql.watch(countOpen, { owner: "ada" }, { onChanged: (e) => e.value.open - e.previous.open satisfies bigint });

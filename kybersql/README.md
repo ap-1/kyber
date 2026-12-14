@@ -342,7 +342,7 @@ A result that is a list gets row events, in Firestore's shape, each index counte
 
 A Standard Query's `cardinality` says whether its result is a list: `many` is a list of rows, with row events, and `one`, `maybeOne` and `none` are one value, with a `changed` event, even where that value is an array (`select array_agg(id) from t`). A query with no `cardinality`, and a query of postgres.js's, is a list where its output is an array.
 
-A watched list needs a total order, so that each row's position is the result's own: a Standard Query whose output is a list says so with `ordered: true` (Reylo sets it when the ORDER BY ends with a column unique among the rows), and one that does not is refused, by the type check and at run time, saying to end the ORDER BY with a unique column. A query of postgres.js's is not checked: end its `ORDER BY` with a unique column yourself.
+A list comes in the order Postgres returns it, a Standard Query's as SQL written by hand. Rows that tie on the `ORDER BY` are in the order a run returns them. With no `ORDER BY`, the rows are a multiset: a row that didn't change keeps its place, a changed row takes its old one's, and a new row goes last. End the `ORDER BY` with a unique column to fix every row's position.
 
 Live queries need the [kyber](../extension/README.md) extension, created in the database (`CREATE EXTENSION kyber`, with `wal_level = logical` before Postgres 19); without it, one refuses to start and says what to do. The extension's worker reruns each live query inside Postgres and sends only the edits of each changed result: one `kyber.subscribe` per distinct query and one connection waiting in `kyber.next`, an ordinary connection each.
 

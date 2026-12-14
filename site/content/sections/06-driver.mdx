@@ -46,7 +46,7 @@ order by created_at desc, id
 limit 50
 ```
 
-Cardinality comes from the query metadata: `many` emits row events (`added`, `changed`, `removed`) and requires `ordered: true`; `one`, `maybeOne`, and `none` emit value `changed` events with `{ value, previous, txids }`.
+Cardinality comes from the query metadata: `many` emits row events (`added`, `changed`, `removed`), in the order Postgres returns the rows; `one`, `maybeOne`, and `none` emit value `changed` events with `{ value, previous, txids }`.
 
 ### Exact values, tracing, and safety options
 

@@ -42,11 +42,6 @@ export interface Statement<T> {
   cancel?: Cancel | undefined;
   /** The names of the columns that identify each row, from a Standard Query's `key`. */
   key?: readonly string[];
-  /**
-   * Whether a list result must have a total order to be watched: a Standard Query's, which says so
-   * with `ordered: true`. Undefined for SQL written by hand, whose order nothing reports.
-   */
-  ordered?: boolean;
   /** How many rows the statement returns, from a Standard Query's `cardinality`. Undefined where nothing says. */
   cardinality?: StandardQueryV1.Cardinality;
   /**
@@ -1469,9 +1464,6 @@ export class LiveManager {
     sub.state = next;
     if (!sub.started) {
       sub.started = true;
-      // A list a Standard Query does not order totally is refused, since its rows' positions would not be the result's.
-      if (sub.statement.ordered === false && list)
-        throw new LiveError("A watched list needs a total order, so that each row's position is the result's: end the query's ORDER BY with a column, or columns, unique among its rows (a primary key)");
       sub.frozen = { state: next, value, shared: freezeForSharing(value) };
       const waiting = [...sub.waiting];
       sub.waiting.clear();

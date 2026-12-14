@@ -25,7 +25,7 @@ cp .env.example .env
 nub install
 nub run setup        # created todos
 nub run typecheck    # no output: every import typed from the database, every call checked
-nub run test         # 7 tests pass
+nub run test         # 8 tests pass
 nub run start        # the demo below
 ```
 
@@ -38,11 +38,11 @@ removed at 2: Write the engine
 open: 2
 ```
 
-A watched list needs a total order, which a Standard Query says with `ordered: true`: Reylo infers it from the ORDER BY. `list_todos.sql` orders by `created_at desc, id`, which is total, so its import carries it; a list whose order Reylo can't show to be total fails the type check.
+A list comes in the order Postgres returns it, as SQL written by hand does. `list_recent.sql` orders by `created_at desc`, which can tie, and is live like any other list. So is an import's `.extend()`.
 
 With `kyber` created, the live queries rerun inside Postgres and only the rows that change reach the client. Without it, `sql.watch` refuses to start, saying what to do, and `sql.query` runs as before.
 
 ## What is checked
 
-- `src/types.ts`, by `nub run typecheck`: an import's output on `sql.query`, by its cardinality (`get_todo.sql`, the row or null), its row type on every live handler and event, an input of the wrong type or missing a key refused, a list without a total order (`list_recent.sql`) refused, and a query with exactly one row (`count_open.sql`) live as a value, with no row handlers.
-- `src/live.test.ts`, by `nub run test`: the output equals `.run()`'s, plain SQL once and live with its row typed by hand, the first result, an `added` and a `removed` event keyed by id with the writer's transaction id on its batch, a list without a total order refused, and a value that changes.
+- `src/types.ts`, by `nub run typecheck`: an import's output on `sql.query`, by its cardinality (`get_todo.sql`, the row or null), its row type on every live handler and event, an input of the wrong type or missing a key refused, a list whose ORDER BY can tie (`list_recent.sql`) live like any other, and a query with exactly one row (`count_open.sql`) live as a value, with no row handlers.
+- `src/live.test.ts`, by `nub run test`: the output equals `.run()`'s, plain SQL once and live with its row typed by hand, the first result, an `added` and a `removed` event keyed by id with the writer's transaction id on its batch, a list whose ORDER BY can tie held to `.run()`, an import's `.extend()` with a filter and a sort, and a value that changes.

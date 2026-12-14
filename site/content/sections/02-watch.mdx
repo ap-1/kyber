@@ -44,7 +44,7 @@ List results emit `RowEvent` values whose indices are applied sequentially withi
 
 - **Default matching.** Without a `key`, rows match by full row content, so updating a row in place emits `removed` followed by `added`. Standard Queries (such as a Reylo `.sql` import) infer their unique key automatically from the schema.
 - **Explicit `key` option.** When watching plain SQL and you specifically want in-place updates to emit `changed` (with `previous`, `oldIndex`, and `newIndex`), pass `key` on `.watch({ key })` or `sql.watch(text, params, { key })`.
-- **Transaction IDs and total order.** Every event and batch includes `txids` (`pg_current_xact_id()::text`). Always end a watched `ORDER BY` with a unique column so row indices are deterministic.
+- **Transaction IDs and total order.** Every event and batch includes `txids` (`pg_current_xact_id()::text`). End a watched `ORDER BY` with a unique column to fix every row's index: rows that tie are in the order a run returns them.
 
 ### Handle, batches, and options
 

@@ -1,6 +1,6 @@
 // What the type check shows of the client's calls: nothing here runs. The typecheck holds each line,
 // and each expected error to the line below it.
-import type { LiveQuery, Sql, StandardQueryV1, StandardWatchV1, WatchNeedsATotalOrder, WatchOptions } from "../src/index.ts";
+import type { LiveQuery, Sql, StandardQueryV1, StandardWatchV1, WatchOptions } from "../src/index.ts";
 import type { Postgres, PostgresRow as Row, Queryable, Transaction } from "./reference/index.ts";
 
 declare const sql: Postgres;
@@ -206,8 +206,9 @@ export async function live() {
   // @ts-expect-error: what its subscription calls is not on the handle
   todos.deliver;
 
-  // @ts-expect-error: a list whose query does not say its order is total
-  await sql.watch(unordered, { owner: "ada" });
+  // A list whose query says nothing of its order: watched as SQL written by hand is, in the server's order.
+  const unorderedTodos = await sql.watch(unordered, { owner: "ada" }, { onAdded: (e) => e.row.title satisfies string });
+  same<typeof unorderedTodos, LiveQuery<Todo[], true>>(true);
 
   const open = await sql.watch(count, { owner: "ada" }, { onChanged: (e) => e.previous.open satisfies bigint, onValue: (v) => v.open satisfies bigint });
   open.data.open satisfies bigint;
@@ -229,8 +230,8 @@ export async function live() {
   // A list of bare values: rows, by its cardinality, each a value.
   const names = await sql.watch(bareList, { owner: "ada" }, { onAdded: (e) => e.row satisfies string });
   for await (const e of names) if (e.kind === "added") e.row satisfies string;
-  // @ts-expect-error: a list whose query does not say its order is total
-  await sql.watch(bareListUnordered, { owner: "ada" });
+  const unorderedNames = await sql.watch(bareListUnordered, { owner: "ada" }, { onAdded: (e) => e.row satisfies string });
+  unorderedNames.data satisfies string[];
 
   // A statement as text, its row named: handlers and the handle have that row, and no order is checked.
   const named = await sql.watch<Todo>("select id, title from todos where owner = $1 order by id", ["ada"], {
@@ -277,9 +278,7 @@ export async function factory() {
   same<typeof live, LiveQuery<Todo[]>>(true);
   const open = await pg.watch(count, { owner: "ada" });
   open.data.open satisfies bigint;
-  // @ts-expect-error: a list whose query does not say its order is total
   await pg.watch(unordered, { owner: "ada" });
-  // @ts-expect-error: a list whose query does not say its order is total
   await pg.as({ role: "reader" }).watch(bareListUnordered, { owner: "ada" });
   // @ts-expect-error: its input is { owner: string }
   await pg.watch(ordered, { owner: 1 });
@@ -309,7 +308,7 @@ export function standardWatch() {
   // One row: a value, never a list.
   same<Watched<Sql, { open: bigint }, false, false, "result">, Promise<LiveQuery<{ open: bigint }, false>>>(true);
   same<Watched<Sql, { open: bigint }, false, false, "requires">, unknown>(true);
-  // A list with no total order is refused, and so is one whose list-ness is not known.
-  same<Watched<Sql, Todo[], true, false, "requires">, WatchNeedsATotalOrder>(true);
-  same<Watched<Sql, Todo[], boolean, false, "requires">, WatchNeedsATotalOrder>(true);
+  // A list in any order, and one whose list-ness is not known, require nothing more.
+  same<Watched<Sql, Todo[], true, false, "requires">, unknown>(true);
+  same<Watched<Sql, Todo[], boolean, false, "requires">, unknown>(true);
 }

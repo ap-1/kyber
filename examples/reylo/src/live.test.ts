@@ -3,12 +3,14 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { after, test } from "node:test";
 import { postgres, exact, type LiveBatch } from "kybersql";
+import { orderBy, where } from "reylo";
 import addTodo from "../queries/add_todo.sql";
 import countOpen from "../queries/count_open.sql";
 import finishTodo from "../queries/finish_todo.sql";
 import getTodo from "../queries/get_todo.sql";
 import listRecent from "../queries/list_recent.sql";
 import listTodos from "../queries/list_todos.sql";
+import ownerTodos from "../queries/owner_todos.sql";
 
 const sql = postgres(process.env.DATABASE_URL, { types: exact });
 after(() => sql.end());
@@ -107,9 +109,25 @@ test("live: the first result, then an event for each commit, keyed by id, each b
   await live.close();
 });
 
-test("live: a list whose order is not total is refused", async () => {
-  // @ts-expect-error: a list whose ORDER BY ends with no unique column has no total order
-  await assert.rejects(sql.watch(listRecent, { owner: randomUUID() }), /total order/);
+test("live: a list whose ORDER BY can tie is watched, its rows those .run() returns", async () => {
+  const owner = randomUUID();
+  const live = await sql.watch(listRecent, { owner });
+  for (const title of ["one", "two", "three"]) await sql.query(addTodo, { owner, title });
+  await live.sync();
+  const titles = (rows: readonly { title: string }[]) => rows.map((t) => t.title).sort();
+  assert.deepEqual(titles(live.data), titles(await sql.query(listRecent, { owner })));
+  await live.close();
+});
+
+test("live: an import extended with a filter and a sort is watched, in the sort's order", async () => {
+  const owner = randomUUID();
+  const titled = ownerTodos.extend(where`${ownerTodos.$title} like ${"a%"}`, orderBy`${ownerTodos.$title}`);
+  const live = await sql.watch(titled, { owner });
+  for (const title of ["a2", "b1", "a1", "a2"]) await sql.query(addTodo, { owner, title });
+  await live.sync();
+  assert.deepEqual(live.data.map((t) => t.title), ["a1", "a2", "a2"]);
+  assert.deepEqual(live.data.map((t) => t.title), (await sql.query(titled, { owner })).map((t) => t.title));
+  await live.close();
 });
 
 test("live: a query with one row is a value", async () => {

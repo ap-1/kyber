@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { getEventListeners } from "node:events";
 import { after, before, describe, test } from "node:test";
-import { LiveError, type StandardQueryV1 } from "../src/index.ts";
+import { LiveError, type LiveQuery, type StandardQueryV1 } from "../src/index.ts";
 import { Postgres } from "./reference/index.ts";
 import { apply, dropWithWorker, liveSkip, Reader, replacer, sleep } from "./helpers.ts";
 
@@ -189,21 +189,85 @@ describe("live queries", { skip }, () => {
     await sql.query(`delete from ${t}_todos where owner = 9`);
   });
 
-  test("a list whose Standard Query does not say its order is total is refused, saying how to order it", async () => {
-    const unordered = {
-      "~standard": {
-        version: 1,
-        vendor: "test",
-        query: {
-          dialect: "postgres",
-          text: `select id::text from ${t}_todos where owner = 1 order by owner`,
-          encode: () => [],
-          decode: (rows: readonly (readonly (string | null)[])[]) => rows.map(([id]) => Number(id)),
+  test("a Standard Query list in any order is watched as the same SQL by hand is: no ORDER BY a multiset, ties in the server's order, a total order exactly; a key that is not unique pairs rows by occurrence", async () => {
+    // As Reylo writes one: its columns and output, its cardinality and key, and nothing about its order.
+    type Row = { id: number; title: string; done: boolean };
+    type Rows = StandardQueryV1<{ owner: number }, Row[], "postgres"> & { readonly "~standard": { readonly query: { readonly cardinality: "many" } } };
+    const reylo = (order: string, key = ["id"]) =>
+      ({
+        "~standard": {
+          version: 1,
+          vendor: "reylo",
+          query: {
+            dialect: "postgres",
+            text: `select id, title, done from ${t}_todos where owner = $1 ${order}`,
+            encode: (input: { owner: number }) => [String(input.owner)],
+            decode: (rows: readonly (readonly (string | null)[])[]) => rows.map(([id, title, done]) => ({ id: Number(id), title: title!, done: done === "t" })),
+            columns: [
+              { name: "id", decode: (v: string) => Number(v) },
+              { name: "title", decode: (v: string) => v },
+              { name: "done", decode: (v: string) => v === "t" },
+            ],
+            output: (rows: readonly Record<string, unknown>[]) => rows.map((r) => ({ id: r.id, title: r.title, done: r.done })),
+            cardinality: "many",
+            key,
+          },
+        },
+      }) as unknown as Rows;
+    await sql.query(`insert into ${t}_todos select g, 20, 'todo ' || g, g % 2 = 0 from generate_series(2000, 2011) g`);
+    const byId = (rows: readonly Row[]) => [...rows].sort((a, b) => a.id - b.id);
+    const cases = [
+      { label: "no ORDER BY", q: reylo(""), same: (data: readonly Row[], fresh: readonly Row[]) => assert.deepEqual(byId(data), byId(fresh)) },
+      {
+        label: "ties on done",
+        q: reylo("order by done"),
+        same: (data: readonly Row[], fresh: readonly Row[]) => {
+          assert.deepEqual(byId(data), byId(fresh));
+          assert.deepEqual(data.map((r) => r.done), fresh.map((r) => r.done), "in the ORDER BY's order, ties anywhere among themselves");
         },
       },
-    } as unknown as StandardQueryV1<{}, number[], "postgres">;
-    // @ts-expect-error: a list whose query does not say its order is total
-    await assert.rejects(sql.watch(unordered), (e) => e instanceof LiveError && /total order/.test(e.message) && /ORDER BY/.test(e.message));
+      { label: "a total order", q: reylo("order by done, id"), same: (data: readonly Row[], fresh: readonly Row[]) => assert.deepEqual(data, fresh) },
+      // The key only says which old row a new one continues: its events still bring the data to the result.
+      { label: "a key that is not unique", q: reylo("order by id", ["done"]), same: (data: readonly Row[], fresh: readonly Row[]) => assert.deepEqual(data, fresh) },
+    ];
+    const watched: ((typeof cases)[number] & { live: LiveQuery<Row[], true>; shadow: Row[] })[] = [];
+    for (const c of cases) {
+      const shadow: Row[] = [];
+      // The query's own key identifies its rows, as a Reylo import's does.
+      const live = await sql.watch(c.q, { owner: 20 }, {
+        onAdded: ({ row, newIndex }) => void shadow.splice(newIndex, 0, row),
+        onRemoved: ({ oldIndex }) => void shadow.splice(oldIndex, 1),
+        onChanged: ({ row, oldIndex, newIndex }) => {
+          shadow.splice(oldIndex, 1);
+          shadow.splice(newIndex, 0, row);
+        },
+      });
+      shadow.push(...live.initialData);
+      watched.push({ ...c, live, shadow });
+    }
+    const check = async (step: string) => {
+      for (const w of watched) {
+        await w.live.sync();
+        w.same(w.live.data, await sql.query(w.q, { owner: 20 }));
+        assert.deepEqual(w.shadow, w.live.data, `${w.label}, ${step}: its events lead to its data`);
+      }
+    };
+    await check("the first result");
+    for (let i = 0; i < 12; i++) {
+      const id = 2000 + ((i * 5) % 12);
+      await sql.query(`update ${t}_todos set done = not done where id = $1`, [id]);
+      await check(`${id} toggled`);
+      await sql.query(`update ${t}_todos set title = $1 where id = $2`, [`renamed ${i}`, 2000 + ((i * 7) % 12)]);
+      await check(`a title changed`);
+      await sql.query(`insert into ${t}_todos values ($1, 20, $2, $3)`, [2100 + i, `new ${i}`, i % 2 === 0]);
+      await check(`${2100 + i} added`);
+      if (i % 3 === 2) {
+        await sql.query(`delete from ${t}_todos where id = $1`, [2100 + i - 1]);
+        await check(`${2100 + i - 1} removed`);
+      }
+    }
+    for (const w of watched) await w.live.close();
+    await sql.query(`delete from ${t}_todos where owner = 20`);
   });
 
   // A Standard Query as a producer writes one, whose cardinality says how many rows it returns: each row's one column, as text, through `decode`.
@@ -249,7 +313,7 @@ describe("live queries", { skip }, () => {
     await live.close();
   });
 
-  test("a list of bare values, whose cardinality is many: row events, and refused without a total order", async () => {
+  test("a list of bare values, whose cardinality is many: row events", async () => {
     type Names = StandardQueryV1<{}, string[], "postgres"> & { readonly "~standard": { readonly query: { readonly cardinality: "many"; readonly ordered: true } } };
     const text = `select title from ${t}_todos where owner = 13 order by id`;
     const decode = (rows: readonly (readonly (string | null)[])[]) => rows.map(([title]) => title!);
@@ -268,7 +332,6 @@ describe("live queries", { skip }, () => {
     assert.deepEqual(c.events, [{ kind: "removed", row: "a", oldIndex: 0, txids: c.txids }]);
     assert.deepEqual(live.data, ["b"]);
     await live.close();
-    await assert.rejects(sql.watch(standardQuery<Names>(text, decode, { cardinality: "many" })), (e) => e instanceof LiveError && /total order/.test(e.message));
     await sql.query(`delete from ${t}_todos where owner = 13`);
   });
 
