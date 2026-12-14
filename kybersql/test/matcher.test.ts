@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { type LiveQuery } from "../src/index.ts";
 import { Postgres } from "./reference/index.ts";
-import { dropWithWorker, liveSkip, sleep } from "./helpers.ts";
+import { dropWithWorker, liveSkip, onRing, sleep } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const rounds = Number(process.env.KYBER_ORACLE ?? 0) * 40;
@@ -236,10 +236,11 @@ describe("the index by value", { skip }, () => {
     const lives = await Promise.all([1, 2, 3].map((k) => coarseClient.watch<{ id: number }>(text, [k])));
     await lives[0]!.sync();
     assert.deepEqual((await settled(0)).coarse_queries, []);
-    // An index dropped runs nothing again: the ranges its scans recorded are on the table's columns, and hold whatever the plan.
+    // An index dropped runs nothing again: the ranges its scans recorded are on the table's columns, and hold whatever the plan. On the commit ring their runs locked its pages, which go with it, so they run again, and read the table whole.
+    const ring = await onRing(sql);
     await sql.query("drop index m_plan_k");
     await lives[0]!.sync();
-    assert.deepEqual((await settled(0)).coarse_queries, []);
+    assert.deepEqual((await settled(ring ? 3 : 0)).coarse_queries, ring ? [{ statement: text, tables: "public.m_plan", queries: 3 }] : []);
     // Their next runs read the table whole. A grant on it reaches every query on it.
     await sql.query("grant select on m_plan to public");
     await lives[0]!.sync();

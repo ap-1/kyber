@@ -465,8 +465,7 @@ describe("aggregates on the delta path", { skip: primaryOnly }, () => {
     for (const [text, params] of kept) assert.equal(await lands(text, params), "kept", text);
     // Over inner joins the worker keeps the groups where it reads the log itself: on the commit ring it reads a group again.
     for (const [text, params] of joins) assert.equal(await lands(text, params), db.here.ring ? "probed" : "kept", text);
-    // On the commit ring a probe that reads a table the statement neither drives nor joins stays a run: its subquery's.
-    for (const [text, params] of probed) assert.equal(await lands(text, params), db.here.ring && /_r\)/.test(text) ? "runs" : "probed", text);
+    for (const [text, params] of probed) assert.equal(await lands(text, params), "probed", text);
     for (const [text, params] of runs) assert.equal(await lands(text, params), "runs", text);
 
     // An order inside an aggregate is on the path by what the catalog proves of it, and for as long as it does: a unique index over columns that hold no NULL, sorted by their type's own operator.

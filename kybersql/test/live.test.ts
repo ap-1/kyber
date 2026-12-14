@@ -4,7 +4,7 @@ import { getEventListeners } from "node:events";
 import { after, before, describe, test } from "node:test";
 import { LiveError, type LiveQuery, type StandardQueryV1 } from "../src/index.ts";
 import { Postgres } from "./reference/index.ts";
-import { apply, dropWithWorker, liveSkip, Reader, replacer, sleep } from "./helpers.ts";
+import { apply, dropWithWorker, liveSkip, onRing, Reader, replacer, sleep } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skip = await liveSkip(url);
@@ -411,6 +411,16 @@ describe("live queries", { skip }, () => {
 
   test("an unlogged table cannot be live", async () => {
     await sql.query(`create unlogged table if not exists ${t}_unlogged (id int)`);
+    if (await onRing(sql)) {
+      // A patched Postgres's commit ring records each committed row from the heap, logged or not, so there the table needs no kyber.track: it is live, and follows a write.
+      const live = await sql.watch<{ n: number }>(`select count(*)::int4 as n from ${t}_unlogged`);
+      const [{ n }] = (await sql.query<{ n: number }>(`select count(*)::int4 as n from ${t}_unlogged`)) as [{ n: number }];
+      await sql.query(`insert into ${t}_unlogged values (1)`);
+      await live.sync();
+      assert.deepEqual(live.data, [{ n: n + 1 }]);
+      await live.close();
+      return;
+    }
     // The reason itself, not the capture's JSON around it.
     await assert.rejects(sql.watch(`select * from ${t}_unlogged`), (e) => e instanceof LiveError && /unlogged/.test(e.message) && !e.message.trimStart().startsWith("{"));
   });
@@ -800,10 +810,11 @@ describe("one rerun per shared query", { skip }, () => {
       await admin.query("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_shared' and backend_type = 'kyber worker'");
       for (let i = 0; i < 100 && (await admin.query("select 1 from pg_replication_slots where database = 'kyber_test_shared' and active")).length > 0; i++) await sleep(50);
     };
-    // Each write reruns a count of 20,000 rows, a few milliseconds of the worker's time that nothing puts off, so that it spends more than a fifth of its core.
+    // Each write reruns a count of 20,000 rows, a few milliseconds of the worker's time that nothing puts off, so that it spends more than a fifth of its core. Kept aggregates are off: on the commit ring, which holds each old row whole, they would take each write for next to nothing.
     await sql.query("create table busy (id int primary key, n int not null) with (autovacuum_enabled = false)");
     await sql.query("insert into busy select g, 0 from generate_series(1, 20000) g");
     await admin.query("alter database kyber_test_shared set kyber.rerun_max_share = 100");
+    await admin.query("alter database kyber_test_shared set kyber.delta_aggregates = off");
     await restart();
     const writers = new Postgres(db, { max: 4 });
     try {
@@ -833,6 +844,7 @@ describe("one rerun per shared query", { skip }, () => {
       await writers.end();
       await sql.query("drop table busy");
       await admin.query("alter database kyber_test_shared reset kyber.rerun_max_share");
+      await admin.query("alter database kyber_test_shared reset kyber.delta_aggregates");
       await restart();
     }
   });

@@ -29,6 +29,7 @@
  */
 #include "postgres.h"
 
+#include "access/amapi.h"
 #include "access/stratnum.h"
 #include "access/sysattr.h"
 #include "access/htup_details.h"
@@ -109,6 +110,8 @@ typedef struct CapRel
 	char	   *name;
 	bool		coarse;
 	bool		coarse_by_plan;	/* coarse by what the plan is, whichever run of it this is */
+	bool		seq;			/* read by a scan that takes no WatchLock past its start (a sequential scan) or none at all (a TID or custom scan): on the commit ring, a WatchLock on the whole table, every run */
+	bool		begun;			/* read through an index whose access method locks it whole as its scan starts, and never again as a family's later run scans it: on the commit ring, those later runs take the table whole */
 	char		mode;			/* F: old rows are whole; K: by the keys of the rows read */
 	int			nkeyatts;
 	AttrNumber	keyatts[INDEX_MAX_KEYS];
@@ -1218,6 +1221,38 @@ capture_hybrid_scan(ScanState *ss, List *extra_quals)
 	MemoryContextSwitchTo(old);
 }
 
+/* An index column of an index-only scan as the table's column it is: a column of an expression, or one the index cannot return, stays the index's, which the filter leaves out. */
+static Node *
+index_var_on_heap(Node *node, void *context)
+{
+	IndexOnlyScan *ios = context;
+
+	if (node == NULL)
+		return NULL;
+	if (IsA(node, Var) && ((Var *) node)->varno == INDEX_VAR)
+	{
+		Var		   *v = (Var *) node;
+		TargetEntry *te = v->varattno >= 1 && v->varattno <= list_length(ios->indextlist) ? list_nth(ios->indextlist, v->varattno - 1) : NULL;
+
+		if (te != NULL && IsA(te->expr, Var) && ((Var *) te->expr)->varno == ios->scan.scanrelid && ((Var *) te->expr)->varattno > 0)
+			return (Node *) copyObject(te->expr);
+		return copyObject(node);
+	}
+	return expression_tree_mutator(node, index_var_on_heap, context);
+}
+
+/* An index-only scan's index conditions on the table's columns, in the memory its plan's state lives in, for capture_hybrid_scan. */
+static List *
+index_only_quals(IndexOnlyScanState *ioss)
+{
+	IndexOnlyScan *ios = (IndexOnlyScan *) ioss->ss.ps.plan;
+	MemoryContext old = MemoryContextSwitchTo(ioss->ss.ps.state->es_query_cxt);
+	List	   *quals = (List *) index_var_on_heap((Node *) ios->indexqual, ios);
+
+	MemoryContextSwitchTo(old);
+	return quals;
+}
+
 /* Record qpqual terms for a hooked SeqScanState. */
 static void
 record_qual_range(CapRel *rel, ScanState *ss, Relation heap)
@@ -1404,6 +1439,41 @@ forget_hooks(void *arg)
 }
 
 /*
+ * Whether an index's access method takes no lock on its pages, so that index_beginscan locks the index whole once and
+ * a rescan locks nothing (BRIN, SP-GiST).
+ */
+static bool
+locks_at_start(Relation index)
+{
+	return index != NULL && !index->rd_indam->ampredlocks;
+}
+
+/* Whether any index scan under a bitmap's sources locks its index only as it starts. */
+static bool
+bitmap_locks_at_start(PlanState *ps)
+{
+	int			i;
+
+	if (ps == NULL)
+		return false;
+	if (IsA(ps, BitmapIndexScanState))
+		return locks_at_start(((BitmapIndexScanState *) ps)->biss_RelationDesc);
+	if (IsA(ps, BitmapAndState))
+	{
+		for (i = 0; i < ((BitmapAndState *) ps)->nplans; i++)
+			if (bitmap_locks_at_start(((BitmapAndState *) ps)->bitmapplans[i]))
+				return true;
+	}
+	else if (IsA(ps, BitmapOrState))
+	{
+		for (i = 0; i < ((BitmapOrState *) ps)->nplans; i++)
+			if (bitmap_locks_at_start(((BitmapOrState *) ps)->bitmapplans[i]))
+				return true;
+	}
+	return false;
+}
+
+/*
  * The index scans whose keys bound a bitmap: every child of an OR, and the first child of an AND,
  * which always runs (the AND stops at the first child that finds nothing) and whose rows hold the
  * AND's.
@@ -1569,21 +1639,34 @@ instrument(PlanState *ps, void *context)
 						break;
 					}
 				}
-				note_rel(heap, true);
+				note_rel(heap, true)->seq = cap_core_mode;
 				break;
 			}
 		case T_TidScanState:
 		case T_TidRangeScanState:
-			if (cap_core_mode)
-				cap_hybrid_disqualified = true;
-			note_rel(((ScanState *) ps)->ss_currentRelation, true);
-			break;
+			{
+				CapRel	   *rel;
+
+				if (cap_core_mode)
+					cap_hybrid_disqualified = true;
+				rel = note_rel(((ScanState *) ps)->ss_currentRelation, true);
+				/* A TID scan locks only the rows it finds, and a TID range scan none: a row that comes to its positions is on no lock. */
+				if (cap_core_mode)
+					rel->seq = true;
+				break;
+			}
 		case T_IndexOnlyScanState:
-			/* IndexOnlyScan->indexqual uses INDEX_VAR attnos; skip extra_quals and only inspect plan->qual if any */
-			if (cap_core_mode)
-				capture_hybrid_scan((ScanState *) ps, NIL);
-			note_rel(((ScanState *) ps)->ss_currentRelation, true);
-			break;
+			{
+				CapRel	   *rel;
+
+				/* Its index conditions name the index's columns (INDEX_VAR), so they reach the filter as the table's. */
+				if (cap_core_mode)
+					capture_hybrid_scan((ScanState *) ps, index_only_quals((IndexOnlyScanState *) ps));
+				rel = note_rel(((ScanState *) ps)->ss_currentRelation, true);
+				if (cap_core_mode && locks_at_start(((IndexOnlyScanState *) ps)->ioss_RelationDesc))
+					rel->begun = true;
+				break;
+			}
 		case T_SampleScanState:
 			if (cap_core_mode)
 				cap_hybrid_disqualified = true;
@@ -1599,6 +1682,8 @@ instrument(PlanState *ps, void *context)
 				if (node_hooks != NULL && hash_search(node_hooks, &ps, HASH_FIND, NULL) != NULL)
 					break;
 				rel = note_rel(((ScanState *) ps)->ss_currentRelation, false);
+				if (cap_core_mode && locks_at_start(((IndexScanState *) ps)->iss_RelationDesc))
+					rel->begun = true;
 
 				if (!cap_core_mode && !rel->coarse)
 					hook_node(ps, rel, list_make1(ps), eh);
@@ -1614,6 +1699,8 @@ instrument(PlanState *ps, void *context)
 				collect_bitmap_sources(outerPlanState(ps), &sources);
 				/* Coarse by what the plan is, so for every run of it: a family's later queries and a probe's later keys start from what note_rel keeps, and this scan records nothing for them. */
 				rel = note_rel(((ScanState *) ps)->ss_currentRelation, sources == NIL || steps_array_keys(sources));
+				if (cap_core_mode && bitmap_locks_at_start(outerPlanState(ps)))
+					rel->begun = true;
 				if (!cap_core_mode && !rel->coarse)
 					hook_node(ps, rel, sources, eh);
 				break;
@@ -1637,9 +1724,10 @@ instrument(PlanState *ps, void *context)
 				cap_hybrid_disqualified = true;
 			break;
 		case T_LimitState:
-			if (cap_core_mode)
-				cap_hybrid_disqualified = true;
 			/*
+			 * A LIMIT keeps the hybrid filter: a row neither of whose versions passes the scan's quals is in no window before
+			 * or after, and moves none.
+			 *
 			 * Attach ORDER BY ... LIMIT N watermark tracking onto a top-level Limit over a direct
 			 * ordered btree IndexScan. The Limit stops after N rows, so the scan read its keys' range
 			 * up to the last row's value in the first index column whose rows are not all equal, and
@@ -1722,7 +1810,12 @@ instrument(PlanState *ps, void *context)
 			if (cap_core_mode)
 				cap_hybrid_disqualified = true;
 			if (((ScanState *) ps)->ss_currentRelation)
-				note_rel(((ScanState *) ps)->ss_currentRelation, true);
+			{
+				CapRel	   *rel = note_rel(((ScanState *) ps)->ss_currentRelation, true);
+
+				if (cap_core_mode)
+					rel->seq = true;
+			}
 			else
 				refuse("The query runs a custom scan, whose reads are not observed");
 			break;
@@ -4434,9 +4527,13 @@ kyber_capture_refused(void)
 	return cap_refused != NULL || !capturing;
 }
 
-/* The tables this capture read whole, which every write to them reaches, by name; NULL for none. */
+/*
+ * The tables this capture read whole, which every write to them reaches, by name; NULL for none. On the commit ring, the
+ * tables a sequential scan read, which take a WatchLock on the whole table, but the one whose writes `filtered` (a
+ * query's hybrid filter) weighs by value.
+ */
 char *
-kyber_capture_coarse(MemoryContext cxt)
+kyber_capture_coarse(MemoryContext cxt, Oid filtered)
 {
 	ListCell   *lc;
 	StringInfoData names;
@@ -4447,7 +4544,7 @@ kyber_capture_coarse(MemoryContext cxt)
 		CapRel	   *rel = lfirst(lc);
 		MemoryContext old;
 
-		if (!rel->coarse)
+		if (cap_core_mode ? !rel->seq || rel->relid == filtered : !rel->coarse)
 			continue;
 		old = MemoryContextSwitchTo(cxt);
 		if (names.data == NULL)
@@ -4458,6 +4555,44 @@ kyber_capture_coarse(MemoryContext cxt)
 		MemoryContextSwitchTo(old);
 	}
 	return names.data;
+}
+
+/*
+ * On the commit ring, the tables a run must take a WatchLock on whole for what its scans lock of themselves to cover what
+ * it read: those its `seq` scans read, and once a family's rescan has started its index scans for an earlier query
+ * (`rescanned`), those it read through an index locked whole only as a scan starts. Their count, in a palloc'd array.
+ */
+int
+kyber_capture_whole_rels(bool rescanned, Oid **relids)
+{
+	ListCell   *lc;
+	int			n = 0;
+
+	*relids = palloc(sizeof(Oid) * Max(list_length(cap_rels), 1));
+	if (!cap_core_mode)
+		return 0;
+	foreach(lc, cap_rels)
+	{
+		CapRel	   *rel = lfirst(lc);
+
+		if (rel->seq || (rescanned && rel->begun))
+			(*relids)[n++] = rel->relid;
+	}
+	return n;
+}
+
+/* Whether, on the commit ring, this capture's runs take a WatchLock on the whole of relid (kyber_capture_whole_rels). */
+bool
+kyber_capture_whole(Oid relid)
+{
+	ListCell   *lc;
+
+	if (!cap_core_mode)
+		return false;
+	foreach(lc, cap_rels)
+		if (((CapRel *) lfirst(lc))->relid == relid)
+			return ((CapRel *) lfirst(lc))->seq;
+	return false;
 }
 
 /* Hands over the catalog entries this capture's plans depend on (note_plan_watches). */

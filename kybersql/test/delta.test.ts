@@ -6,7 +6,7 @@ import { after, before, describe, test } from "node:test";
 import { Digest } from "../src/digest.ts";
 import postgres, { LiveError, type LiveQuery } from "../src/index.ts";
 import { Postgres } from "./reference/index.ts";
-import { dropWithWorker, faultsTest, liveSkip, probationBuilt, Reader, sleep } from "./helpers.ts";
+import { dropWithWorker, faultsTest, liveSkip, onRing, probationBuilt, Reader, sleep } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skip = await liveSkip(url);
@@ -28,6 +28,7 @@ describe("the delta path", { skip }, () => {
     await drop();
     await admin.query("create database kyber_test_delta template template0");
     await sql.query("create extension kyber");
+    ring = await onRing(sql);
     // The worker this database starts holds its results against runs each second.
     await sql.query("alter database kyber_test_delta set kyber.delta_check_seconds = 1");
     // What these tests count is the path's own: no change is run on probation but where a test asks for it.
@@ -50,6 +51,13 @@ describe("the delta path", { skip }, () => {
     }
   });
 
+  /**
+   * Whether the worker reads commits from a patched Postgres's commit ring: each change comes with its old row whole,
+   * whatever the replica identity, and a query is woken by the pages and tables its runs locked, and by every key and
+   * table its probes read since (ring_delta_note_key, ring_delta_note_probed), not by the values its read set holds.
+   */
+  let ring = false;
+  const nothing = { reruns: 0, deltas: 0 };
   let tables = 0;
   /** A table of its own for a test: `id`, `owner` (indexed), `title`, `n`, filled for a few owners so that the index is used. */
   const table = async (extra = "") => {
@@ -625,7 +633,8 @@ describe("the delta path", { skip }, () => {
     // The WHERE's other term, on a row that stays in the index's range: the old tuple holds only the key.
     await same(live, text, [7], () => sql.query(`update ${t} set n = -1 where id = ${b}`), delta, "out of the filter");
     assert.ok(!ids().includes(b));
-    await same(live, text, [7], () => sql.query(`update ${t} set title = 'still out' where id = ${b}`), delta, "changed, still out");
+    // On the commit ring the old row comes whole, and the WHERE, weighed on both versions before any probe, passes neither.
+    await same(live, text, [7], () => sql.query(`update ${t} set title = 'still out' where id = ${b}`), ring ? nothing : delta, "changed, still out");
     await same(live, text, [7], () => sql.query(`update ${t} set n = 5 where id = ${b}`), delta, "into the filter, at the front");
     assert.equal(ids()[0], b);
     await same(live, text, [7], () => sql.query(`update ${t} set n = 1 where id = ${ids().at(-1)}`), delta, "from the end to second place");
@@ -991,7 +1000,8 @@ describe("the delta path", { skip }, () => {
     await step(`update ${t} set k = k + 1 where id = ${href(1999)}`, "a row the query never read", { reruns: 0, deltas: 0 });
     await step(`update ${t} set owner = 30 where id = ${href(81)}`, "a row leaves the filter");
     // A read set holds such a key as its digest, which another key the result still holds could share: the digest stays, so a change to the row the result let go still reaches the query, whose probe finds nothing.
-    await step(`update ${t} set k = k + 1 where id = ${href(81)}`, "the row it let go changes");
+    // On the commit ring its key, which the last change named, still reaches the query until a run, but the WHERE passes neither whole version: nothing is probed.
+    await step(`update ${t} set k = k + 1 where id = ${href(81)}`, "the row it let go changes", ring ? nothing : delta);
     await step(`delete from ${t} where id in (${href(2001)}, ${href(2002, true)})`, "two rows go");
     await step(`delete from ${t} where owner = 1 and k between 100 and 1000`, "rows go at once");
     await step(`insert into ${t} select ${href("g")}, 1, g from generate_series(100, 1000) g where g % 40 = 1`, "and come back under the same keys");
@@ -1077,7 +1087,8 @@ describe("the delta path", { skip }, () => {
     await step(`update delta_long_page set site = ${href(3)} where id = 4`, "to a site no run read");
     await step(`update delta_long_site set name = 'drei' where url = ${href(3)}`, "that site changed (secondary probe)");
     await step(`update delta_long_site set name = 'zwei' where url = ${href(2)}`, "a site its run read, changed (secondary probe)");
-    await step(`update delta_long_site set name = 'far' where url = ${href(1500)}`, "a site nobody read", { reruns: 0, deltas: 0 });
+    // On the commit ring a probe locks nothing, so every change to a table the probes read since the last run reaches the query, whose probe finds nothing.
+    await step(`update delta_long_site set name = 'far' where url = ${href(1500)}`, "a site nobody read", ring ? delta : nothing);
     await step(`delete from delta_long_site where url = ${href(3)}`, "a site gone (secondary probe)");
     await step(`update delta_long_page set site = ${href(9999)} where id = 7`, "to no site");
     await joined.close();
@@ -1137,7 +1148,8 @@ describe("the delta path", { skip }, () => {
     });
     // Two columns, the second arm's neither its key: the worker maps each of its rows to its values.
     await watching("select url, v from delta_long_un_a where v > 3990 union select url, h from delta_long_un_c where h < 20", async (step) => {
-      await step(() => sql.query(`insert into delta_long_un_c values (101, ${href(3)}, 3995)`), { reruns: 0, deltas: 0 }, "a row the second arm's WHERE leaves out reaches nothing");
+      // On the commit ring the run locked the pages of the arm's table it read, and a WHERE is weighed before a probe only where a statement scans one table: the row is probed, and reaches nothing.
+      await step(() => sql.query(`insert into delta_long_un_c values (101, ${href(3)}, 3995)`), ring ? delta : nothing, "a row the second arm's WHERE leaves out reaches nothing");
       await step(() => sql.query(`insert into delta_long_un_c values (102, ${href(3)}, 5)`), delta, "a row of its own");
       await step(() => sql.query("update delta_long_un_c set h = 18 where id = 1"), delta, "an update that logs neither value, which the map read at the first run says");
       await step(() => sql.query("update delta_long_un_c set h = 19 where id = 1"), delta, "the same row again");
@@ -1581,7 +1593,8 @@ describe("the delta path", { skip }, () => {
     const text = "select i.id, t.name from delta_items i join delta_tags t on t.item = i.id order by i.id, t.name limit 3";
     const live = await sql.watch(text, []);
     // A change to the other table runs, so that the last run's cost is a kept plan's.
-    await same(live, text, [], () => sql.query("update delta_tags set name = name where item = 2"), rerun, "the other table's change");
+    // On the commit ring the change reaches nothing: item 2's tag is past the window, on no page the run read, and its old row is whole. The first change to the driving row is probed, and the rule weighs that probe against the subscription's own run.
+    await same(live, text, [], () => sql.query("update delta_tags set name = name where item = 2"), ring ? nothing : rerun, "the other table's change");
     // Each change to the driving row takes one turn, which the worker's counters name: a probe (P), a run the cost rule chose, which it counts as a break (B), or a run for another reason (R): an invalidation that made the classification stale, a probe that gave way, or the run after one that met an invalidation and left the path, from which the query measures its probes again. What the rule did is read off the turns between two R, never off how long anything took.
     let turns = "";
     let seen = await server();
@@ -2041,7 +2054,8 @@ describe("the delta path", { skip }, () => {
     const back = await sql.watch<{ id: number }>(down, [900], { key: (r) => r.id });
     await same(page, up, [100], () => sql.query("update cursor_page set body = 'x' where id = 500"), skipped, "a row past the page changes");
     await same(page, up, [100], () => sql.query("insert into cursor_page values (3000, 'new')"), skipped, "a row arrives at the end");
-    await same(back, down, [900], () => sql.query("update cursor_page set body = 'y' where id = 300"), skipped, "a row below a descending page changes");
+    // On the commit ring a run locks the index and heap pages it read, not a window: a row below the page, on one of them, reaches the query, whose probe finds it past the window still.
+    await same(back, down, [900], () => sql.query("update cursor_page set body = 'y' where id = 300"), ring ? delta : skipped, "a row below a descending page changes");
     await heard(page, up, [100], "update cursor_page set body = 'z' where id = 103", "a row in the page changes");
     await heard(page, up, [100], "delete from cursor_page where id = 102", "a row leaves the page, and the next comes in");
     await heard(page, up, [100], "update cursor_page set id = 4000 where id = 104", "a row in the page moves past it");
@@ -2999,7 +3013,8 @@ describe("the delta path", { skip }, () => {
     await same(live, text, [], () => sql.query("update delta_item set org = 3 where id = 4"), delta, "to a partner no run read");
     await same(live, text, [], () => sql.query("update delta_org set name = 'drei' where id = 3"), delta, "that partner changed (secondary probe)");
     await same(live, text, [], () => sql.query("update delta_org set name = 'zwei' where id = 2"), delta, "a partner its run read, changed (secondary probe)");
-    await same(live, text, [], () => sql.query("update delta_org set name = 'far' where id = 1500"), { reruns: 0, deltas: 0 }, "a partner nobody read");
+    // On the commit ring a probe locks nothing, so every change to a table the probes read since the last run reaches the query, whose probe finds nothing.
+    await same(live, text, [], () => sql.query("update delta_org set name = 'far' where id = 1500"), ring ? delta : nothing, "a partner nobody read");
     await same(live, text, [], () => sql.query("delete from delta_org where id = 3"), delta, "a partner gone (secondary probe)");
     await same(live, text, [], () => sql.query("update delta_item set org = 9 where id = 7"), delta, "to no partner");
     await live.close();
@@ -3214,9 +3229,10 @@ describe("the delta path", { skip }, () => {
     const exists = "select id, title from delta_sl_items i where owner = 1 and exists (select 1 from delta_sl_notes n where n.g = i.g and n.v > 30) order by id";
     await watching(exists, async (live) => {
       await same(live, exists, [], () => sql.query("insert into delta_sl_notes values (101, 1, 50)"), delta, "a note inserted");
-      // The read set holds the sublink's own filter, so a note it leaves out reaches nothing.
-      await same(live, exists, [], () => sql.query("insert into delta_sl_notes values (102, 3, 5)"), { reruns: 0, deltas: 0 }, "a note inserted that the sublink's WHERE leaves out");
-      await same(live, exists, [], () => sql.query("update delta_sl_notes set v = 60 where id = 102"), rerun, "an update logs no old row, and no map says it yet");
+      // The read set holds the sublink's own filter, so a note it leaves out reaches nothing. On the commit ring the run locked the pages of the sublink's table it read, and a WHERE is weighed before a probe only where a statement scans one table: the note is probed, and reaches nothing.
+      await same(live, exists, [], () => sql.query("insert into delta_sl_notes values (102, 3, 5)"), ring ? delta : nothing, "a note inserted that the sublink's WHERE leaves out");
+      // On the commit ring the old row comes whole, and says its old values: the update is probed.
+      await same(live, exists, [], () => sql.query("update delta_sl_notes set v = 60 where id = 102"), ring ? delta : rerun, "an update logs no old row, and no map says it yet");
       await same(live, exists, [], () => sql.query("delete from delta_sl_notes where id = 101"), delta, "a deletion logs the key alone, which the map says the values of");
     });
 
@@ -3358,7 +3374,8 @@ describe("the delta path", { skip }, () => {
     await sql.query("analyze delta_cm_big");
     const big = "select id, g from delta_cm_items i where owner = 3 and exists (select 1 from delta_cm_big b where b.g = i.g and b.v > 59990) order by id";
     await watching(byIndex, big, async (live) => {
-      await same(live, big, [], () => sql.query("update delta_cm_big set v = 1 where id = 59995"), rerun, "the first update, its table's map too dear to have made: a run, which the map is made after");
+      // On the commit ring the old row comes whole, and says its old values: no map is needed, and the update is probed.
+      await same(live, big, [], () => sql.query("update delta_cm_big set v = 1 where id = 59995"), ring ? delta : rerun, "the first update, its table's map too dear to have made: a run, which the map is made after");
       await same(live, big, [], () => sql.query("update delta_cm_big set v = 59999 where id = 59995"), delta, "and again, by the map");
     });
     // A table that logs its rows whole needs no map: every update and deletion of it holds the old values.
@@ -3590,7 +3607,8 @@ describe("the delta path", { skip }, () => {
     const two = "select g, v from delta_un_a where v > 3990 union select g, h from delta_un_c where h < 20";
     await watching(two, async (live) => {
       const step = setOf(live, two);
-      await step(() => sql.query("insert into delta_un_c values (101, 3, 3995)"), { reruns: 0, deltas: 0 }, "a row the second arm's WHERE leaves out reaches nothing");
+      // On the commit ring the run locked the pages of the arm's table it read, and a WHERE is weighed before a probe only where a statement scans one table: the row is probed, and reaches nothing.
+      await step(() => sql.query("insert into delta_un_c values (101, 3, 3995)"), ring ? delta : nothing, "a row the second arm's WHERE leaves out reaches nothing");
       await step(() => sql.query("insert into delta_un_c values (102, 3, 5)"), delta, "a row of its own");
       await step(() => sql.query("update delta_un_c set h = 18 where id = 1"), delta, "an update that logs neither value, which the map read at the first run says");
       await step(() => sql.query("update delta_un_c set h = 19 where id = 1"), delta, "the same row again");
@@ -3765,8 +3783,9 @@ describe("the delta path", { skip }, () => {
     const params: [string, number, number | null][] = [["a", 1.5, null], ["b", 2, 0], ["c", -1, 1], ["d", 0.25, null], ["e", 3, 2], ["f", 0, 4]];
     const typedLives = await Promise.all(params.map((p) => sql.watch(typed, p)));
     const typedSync = () => Promise.all(typedLives.map((l) => l.sync()));
-    for (const [n, what] of [[1, "a row of three enters a fourth"], [3, "and a fifth"], [0, "and leaves two"]] as const) {
-      const a = await byPath(() => sql.query(`update ${tab} set n = ${n} where id = 38`), typedSync, params.length, what);
+    // On the commit ring each query weighs both whole versions of the row against its own WHERE first: a query whose $3 neither passes takes nothing, so 4, 5 and 5 of the six take these.
+    for (const [n, what, weighed] of [[1, "a row of three enters a fourth", 4], [3, "and a fifth", 5], [0, "and leaves two", 5]] as const) {
+      const a = await byPath(() => sql.query(`update ${tab} set n = ${n} where id = 38`), typedSync, ring ? weighed : params.length, what);
       const b = await server();
       assert.ok(b.family_probes - a.family_probes >= 1, `${what}: in one family probe`);
       for (const [i, l] of typedLives.entries()) assert.deepEqual(l.data, await sql.query(typed, params[i] as never), `${what}: ${JSON.stringify(params[i])} is a fresh run's`);
