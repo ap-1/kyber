@@ -45,6 +45,7 @@
 #include "parser/parse_clause.h"
 #include "parser/parse_coerce.h"
 #include "parser/parsetree.h"
+#include "rewrite/rewriteManip.h"
 #include "storage/lmgr.h"
 #include "tcop/tcopprot.h"
 #include "utils/builtins.h"
@@ -2738,7 +2739,126 @@ distinct_is_grouping(Query *q)
 		!q->hasWindowFuncs && q->windowClause == NIL && !q->hasTargetSRFs && q->setOperations == NULL;
 }
 
-/* The form of an analysis that is classified and probed: its calls inlined, and a DISTINCT written as its grouping. A run is the statement as it was written. */
+/*
+ * Whether a subquery is one table's rows, each as some expressions of its columns, filtered by a WHERE and nothing else: what the planner would flatten into the statement that reads it.
+ * One with a sublink stays as it is, and so does a view, whose entry in the range table (two of its own before Postgres 16) is what its permission is checked by.
+ */
+static bool
+flat_subquery(Query *sq)
+{
+	RangeTblEntry *rte;
+
+	if (sq == NULL || !IsA(sq, Query) || sq->commandType != CMD_SELECT || sq->hasAggs || sq->hasWindowFuncs || sq->hasTargetSRFs || sq->hasSubLinks || sq->hasDistinctOn ||
+		sq->hasRecursive || sq->hasModifyingCTE || sq->hasForUpdate || sq->cteList != NIL || sq->setOperations != NULL || sq->groupClause != NIL || sq->groupingSets != NIL ||
+		sq->havingQual != NULL || sq->windowClause != NIL || sq->distinctClause != NIL || sq->sortClause != NIL || sq->limitOffset != NULL || sq->limitCount != NULL ||
+		sq->rowMarks != NIL || sq->jointree == NULL || list_length(sq->jointree->fromlist) != 1 || !IsA(linitial(sq->jointree->fromlist), RangeTblRef) ||
+		list_length(sq->rtable) != 1 || linitial_node(RangeTblRef, sq->jointree->fromlist)->rtindex != 1)
+		return false;
+	rte = linitial_node(RangeTblEntry, sq->rtable);
+	if (rte->rtekind != RTE_RELATION || (rte->relkind != RELKIND_RELATION && rte->relkind != RELKIND_PARTITIONED_TABLE) || rte->tablesample != NULL)
+		return false;
+	return !contain_volatile_functions((Node *) sq->targetList) && !contain_volatile_functions(sq->jointree->quals);
+}
+
+/*
+ * A grouped statement over a plain subquery, a view or a WITH query of one table is that grouping over the table itself: `with x as (select g, v from t where v > 3) select g, count(*)
+ * from x group by g` groups t's rows where v > 3. Written so, the table drives it directly, with its groups kept and its rows' groups remembered as any grouping's are. This is the
+ * planner's own flattening, for the one shape that needs no placeholder: a subquery the statement's FROM lists directly, on no side of an outer join, reading one table with a WHERE. A
+ * WITH query is flattened where the planner would inline it: not recursive, not MATERIALIZED, and read once. The table's entry takes the subquery's place in the range table, so every
+ * other entry keeps its number, and with it come its policies and the permissions it is checked for.
+ */
+static void
+flatten_grouped(Query *q)
+{
+	ListCell   *lc;
+
+	if (q->jointree == NULL)
+		return;
+	foreach(lc, q->jointree->fromlist)
+	{
+		RangeTblRef *rtr = lfirst(lc);
+		RangeTblEntry *rte;
+		RangeTblEntry *table;
+		CommonTableExpr *cte = NULL;
+		Query	   *sq = NULL;
+		Query	   *flat;
+		Node	   *quals;
+		int			rt;
+
+		if (!IsA(rtr, RangeTblRef))
+			continue;
+		rt = rtr->rtindex;
+		rte = rt_fetch(rt, q->rtable);
+		if (rte->rtekind == RTE_SUBQUERY && !rte->lateral && !rte->security_barrier)
+		{
+#if PG_VERSION_NUM >= 160000
+			/* A view's entry is what its own permission is checked by: the view stays, and its statement runs. */
+			if (OidIsValid(rte->relid) || rte->perminfoindex != 0)
+				continue;
+#endif
+			sq = rte->subquery;
+		}
+		else if (rte->rtekind == RTE_CTE && rte->ctelevelsup == 0 && rte->ctename != NULL)
+		{
+			ListCell   *cc;
+
+			foreach(cc, q->cteList)
+			{
+				CommonTableExpr *c = lfirst_node(CommonTableExpr, cc);
+				CountCte	refs = {c->ctename, 0, 0};
+
+				if (strcmp(c->ctename, rte->ctename) != 0)
+					continue;
+				(void) query_tree_walker(q, count_cte_walker, &refs, QTW_EXAMINE_RTES_BEFORE);
+				if (!c->cterecursive && c->ctematerialized != CTEMaterializeAlways && refs.n == 1 && IsA(c->ctequery, Query))
+				{
+					cte = c;
+					sq = (Query *) c->ctequery;
+				}
+				break;
+			}
+		}
+		if (!flat_subquery(sq))
+			continue;
+		sq = copyObject(sq);
+		table = linitial_node(RangeTblEntry, sq->rtable);
+		ChangeVarNodes((Node *) sq->targetList, 1, rt, 0);
+		ChangeVarNodes(sq->jointree->quals, 1, rt, 0);
+		ChangeVarNodes((Node *) table->securityQuals, 1, rt, 0);
+		quals = sq->jointree->quals;
+		/* The table's entry and its permission check come along first: the copy below shares the lists. */
+#if PG_VERSION_NUM >= 160000
+		if (table->perminfoindex > 0)
+		{
+			q->rteperminfos = lappend(q->rteperminfos, list_nth(sq->rteperminfos, table->perminfoindex - 1));
+			table->perminfoindex = list_length(q->rteperminfos);
+		}
+#endif
+		flat = (Query *) ReplaceVarsFromTargetList((Node *) q, rt, 0, rte, sq->targetList,
+#if PG_VERSION_NUM >= 180000
+												   0,
+#endif
+												   REPLACEVARS_REPORT_ERROR, 0, &q->hasSubLinks);
+		*q = *flat;
+		lfirst(list_nth_cell(q->rtable, rt - 1)) = table;
+		q->jointree->quals = quals == NULL ? q->jointree->quals : q->jointree->quals == NULL ? quals : (Node *) make_andclause(list_make2(quals, q->jointree->quals));
+		q->hasRowSecurity |= sq->hasRowSecurity;
+		/* The WITH query is read by nothing now. The copy above made its node anew, so it is found by its name. */
+		if (cte != NULL)
+		{
+			ListCell   *cc;
+
+			foreach(cc, q->cteList)
+				if (strcmp(lfirst_node(CommonTableExpr, cc)->ctename, cte->ctename) == 0)
+				{
+					q->cteList = foreach_delete_current(q->cteList, cc);
+					break;
+				}
+		}
+	}
+}
+
+/* The form of an analysis that is classified and probed: its calls inlined, a DISTINCT written as its grouping, and a grouping over a plain subquery as one over its table. A run is the statement as it was written. */
 static void
 classified_form(Query *q)
 {
@@ -2748,6 +2868,8 @@ classified_form(Query *q)
 		q->groupClause = q->distinctClause;
 		q->distinctClause = NIL;
 	}
+	if (grouped_shape(q))
+		flatten_grouped(q);
 }
 
 /* Whether the plan cache's analysis, inlined as it would be now, is what this classification classified: a function's body can change, and with it what the statement reads, while the analysis that calls it stays as it was. */
@@ -2797,7 +2919,7 @@ kyber_delta_classify(SPIPlanPtr spi, MemoryContext parent)
 		return NULL;
 	q = linitial_node(Query, ps->query_list);
 	/* A call alone has no ORDER BY of its own until it takes its body's (call_order). */
-	if (!probe_shape(q, false) && !distinct_is_grouping(q) && !(q->sortClause == NIL && q->jointree != NULL && list_length(q->jointree->fromlist) == 1 && IsA(linitial(q->jointree->fromlist), RangeTblRef) &&
+	if (!probe_shape(q, false) && !distinct_is_grouping(q) && !(grouped_shape(q) && q->cteList != NIL) && !(q->sortClause == NIL && q->jointree != NULL && list_length(q->jointree->fromlist) == 1 && IsA(linitial(q->jointree->fromlist), RangeTblRef) &&
 									rt_fetch(linitial_node(RangeTblRef, q->jointree->fromlist)->rtindex, q->rtable)->rtekind == RTE_FUNCTION))
 		return NULL;
 	/* Under the context it was called in until it is whole: an error takes it along. */

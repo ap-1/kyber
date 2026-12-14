@@ -115,6 +115,8 @@ const watched = (t: string): [string, unknown[]][] => [
   [`select distinct n from ${t} where room > $1 order by n nulls last`, [17]],
   [`select distinct on (room) room, id, who, n from ${t} where ok order by room, n desc nulls last, id`, []],
   [`select distinct on (n) id, room from ${t} where room < 10 order by n nulls first, id desc`, []],
+  [`with x as (select room, n, who from ${t} where ok) select room, count(*) as c, max(n) as hi, min(who) as lo from x group by room order by room`, []],
+  [`select distinct who from (select who, room from ${t} where room < 8) s order by who`, []],
 ];
 
 /**
@@ -209,6 +211,7 @@ describe("aggregates on the delta path", { skip }, () => {
     await sql.query(`create function ${t}_twice(int) returns int language plpgsql immutable as 'begin return $1 * 2; end'`);
     await sql.query(`create function ${t}_add(int, int) returns int language sql immutable as 'select coalesce($1, 0) + coalesce($2, 0)'`);
     await sql.query(`create aggregate ${t}_total(int) (sfunc = ${t}_add, stype = int)`);
+    await sql.query(`create view ${t}_v as select id, room, n from ${t} where ok`);
     await sql.query(`analyze`);
     /** Where a statement lands: a row joins room 3 and leaves it, and the worker says how it took each. */
     const lands = async (text: string, params: unknown[]) => {
@@ -248,6 +251,8 @@ describe("aggregates on the delta path", { skip }, () => {
       [`select room, count(*) as c from ${t} group by room`, []], // no order: its groups are a multiset
       [`select room, min(price) as lo, max(price) as hi from ${t} group by room order by room`, []], // a numeric of a declared scale: 2 and 2.00 are both 2.00
       [`select price, count(*) as c from ${t} group by price order by price`, []], // and a key of one
+      [`select room, count(*) as c, sum(n) as s from (select * from ${t} where ok) s group by room order by room`, []], // a subquery in FROM that is the table's rows, filtered: the grouping is the table's
+      [`with x as (select room, n * 2 as twice from ${t} where n > 3) select room, count(*) as c, sum(twice) as s from x group by room order by room`, []], // and a WITH query read once
       [`select distinct room from ${t} order by room`, []], // DISTINCT is a grouping by every column it returns
       [`select distinct who, room from ${t} where room < 5`, []],
     ];
@@ -296,7 +301,12 @@ describe("aggregates on the delta path", { skip }, () => {
       [`select distinct amt from ${t} order by amt`, []], // of 2 and 2.00, DISTINCT returns one
       [`select room, ${t}_total(n) as s from ${t} group by room order by room`, []], // an aggregate of the database's own
       [`select room, count(*) as c from ${t} group by room order by room offset 1`, []], // OFFSET
-      [`select room, count(*) as c from (select * from ${t} where ok) s group by room order by room`, []], // a subquery in FROM
+      [`select room, count(*) as c from (select * from ${t} where ok limit 1000) s group by room order by room`, []], // a subquery in FROM that is more than a table's rows filtered
+      [`select s.room, count(*) as c from (select m.room from ${t} m join ${t}_r r using (room)) s group by s.room order by s.room`, []], // or more than one table's
+      [`select odd, count(*) as c from (select room % 2 as odd from ${t}) s group by odd order by odd`, []], // a grouping column that is an expression of the table's
+      [`with x as materialized (select room, n from ${t} where ok) select room, count(*) as c from x group by room order by room`, []], // a WITH query Postgres is told to keep whole
+      [`with x as (select room, n from ${t} where ok) select a.room, count(*) as c from x a join x b on b.room = a.room and b.n = a.n where a.room = 3 group by a.room order by a.room`, []], // and one read twice
+      [`select room, count(*) as c from ${t}_v group by room order by room`, []], // a view: its own entry is what its permission is checked by
     ];
     for (const [text, params] of kept) assert.equal(await lands(text, params), "kept", text);
     for (const [text, params] of probed) assert.equal(await lands(text, params), db.here.ring && /_r\b/.test(text) ? "runs" : "probed", text);
@@ -607,6 +617,26 @@ describe("aggregates on the delta path", { skip }, () => {
     assert.ok(s.maintained + s.folds > before.maintained + before.folds, "the owner's, whom no policy binds, by kept aggregates");
     await theirs.close();
     await mine.close();
+
+    // Through a WITH query, second in its FROM: the table takes the query's place in the statement that is probed, and its policy comes with it.
+    await sql.query(`create table ${t}_names (room int primary key, name text not null)`);
+    await sql.query(`insert into ${t}_names select g, 'room ' || g from generate_series(0, 30) g`);
+    await sql.query(`grant select on ${t}_names to kyber_agg_reader`);
+    const through = `with x as (select room, n from ${t} where room < 5) select x.room, count(*) as c, sum(x.n) as s from ${t}_names r, x where r.room = x.room group by x.room order by x.room`;
+    const theirsThrough = (await reader.watch(through)) as Live;
+    const mineThrough = (await sql.watch(through)) as Live;
+    const then = await server();
+    for (const write of [`update ${t} set ok = false where id = 4`, `insert into ${t} values (7003, 2, 'u', 4, 1, 1, false)`, `insert into ${t} values (7004, 2, 'u', 4, 1, 1, true)`, `update ${t} set ok = true, room = 1 where id = 4`, `delete from ${t} where id = 7004`]) {
+      await sql.query(write);
+      await theirsThrough.sync();
+      await mineThrough.sync();
+      assert.deepEqual(theirsThrough.data, await reader.query(through), `the reader's through a WITH query, after ${write}`);
+      assert.deepEqual(mineThrough.data, await sql.query(through), `the owner's, after ${write}`);
+    }
+    assert.notDeepEqual(theirsThrough.data, mineThrough.data);
+    if (!db.here.ring) assert.ok((await server()).probes > then.probes, "both by probes");
+    await theirsThrough.close();
+    await mineThrough.close();
     assert.equal((await server()).delta_mismatches, 0);
   });
 
