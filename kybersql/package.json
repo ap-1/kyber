@@ -1,6 +1,6 @@
 {
   "name": "kybersql",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "A Postgres client whose queries can also be read live",
   "license": "MIT",
   "author": "Colin McDonnell",

@@ -2,7 +2,7 @@
   "name": "kyber",
   "abstract": "Live queries for Postgres: any query's result now, then again after every commit that changes it",
   "description": "Records what each live query read, matches every committed change against it inside the server, and reruns the queries a change reaches inside Postgres, as each subscriber's role, so only the rows that change leave it. The kybersql driver reads them. A preview: self-hosted Postgres 14 to 19, server-side only.",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "maintainer": [
     "Colin McDonnell"
   ],
@@ -10,9 +10,9 @@
   "provides": {
     "kyber": {
       "abstract": "The observer, the worker and the logical decoding output plugin behind kybersql's live queries",
-      "file": "sql/kyber--0.1.0.sql",
+      "file": "sql/kyber--0.1.1.sql",
       "docfile": "README.md",
-      "version": "0.1.0"
+      "version": "0.1.1"
     }
   },
   "prereqs": {
