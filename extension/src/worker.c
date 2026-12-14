@@ -1400,7 +1400,7 @@ slot_wait_json(StringInfo s, pid_t worker, SlotState slot, TimestampTz since)
 	int			nbackends;
 	int			i;
 
-	appendStringInfo(s, "{\"for\":\"%s\",\"seconds\":%.1f,\"blockers\":[", slot == SLOT_ENABLING ? "logical_wal" : RecoveryInProgress() ? "primary" : "transactions", (double) (now - since) / USECS_PER_SEC);
+	appendStringInfo(s, "{\"for\":\"%s\",\"seconds\":%.3f,\"blockers\":[", slot == SLOT_ENABLING ? "logical_wal" : RecoveryInProgress() ? "primary" : "transactions", (double) (now - since) / USECS_PER_SEC);
 	pgstat_clear_snapshot();
 	nbackends = pgstat_fetch_stat_numbackends();
 	if (slot == SLOT_MAKING)
@@ -1433,7 +1433,8 @@ slot_wait_json(StringInfo s, pid_t worker, SlotState slot, TimestampTz since)
 				/* As pg_stat_activity shows xact_start: to the role itself, or one that reads all statistics. */
 				if (b->st_xact_start_timestamp != 0 &&
 					(has_privs_of_role(GetUserId(), ROLE_PG_READ_ALL_STATS) || has_privs_of_role(GetUserId(), b->st_userid)))
-					appendStringInfo(s, ",\"xact_seconds\":%.1f", (double) (now - b->st_xact_start_timestamp) / USECS_PER_SEC);
+					/* To the millisecond: the first report can come within 50 ms of the transaction's start, which tenths print as 0.0. */
+					appendStringInfo(s, ",\"xact_seconds\":%.3f", (double) (now - b->st_xact_start_timestamp) / USECS_PER_SEC);
 				break;
 			}
 			appendStringInfoChar(s, '}');
@@ -15828,14 +15829,8 @@ kyber_worker_main(Datum arg)
 	my_db->processed_free = InvalidXLogRecPtr;
 	my_db->floors_gen = pg_atomic_fetch_add_u64(&shared->next_id, 1);
 	my_db->floors_writing = false;
-	/*
-	 * A proof of no commit, there before any result is sealed: a result's wake comes before the pass's proof, and the
-	 * first reply a client reads tells it that this worker sends proofs, which it waits for before it nudges.
-	 */
-	visible_commits = (Progress) {0};
-	visible_commits.serial = 1;
-	visible_commits.floors = my_db->floors_gen;
-	my_db->progress = visible_commits;
+	/* No proof until the slot is made (below). */
+	my_db->progress = (Progress) {0};
 	/* The last worker's floors would be read under this one's generation, which they are not of: it has none until it writes its first. */
 	my_db->nsub_floors = 0;
 	my_db->sub_floors_all = true;
@@ -15880,6 +15875,18 @@ kyber_worker_main(Datum arg)
 	 * From here a cancel may only end a rerun. While the slot is made one must get through: recovery that must invalidate that slot signals its holder and waits, while making the slot waits for WAL that recovery has stopped replaying. It ends the worker, and its clients subscribe again.
 	 */
 	hold_cancel();
+	/*
+	 * A proof of no commit, there before any result is sealed: a result's wake comes before the pass's proof, and the
+	 * first reply a client reads tells it that this worker sends proofs, which it waits for before it nudges. Not while
+	 * the slot is made: a listener it woke then would hear of the wait before the worker had begun it, with no blockers.
+	 */
+	visible_commits = (Progress) {0};
+	visible_commits.serial = 1;
+	SpinLockAcquire(&shared->mutex);
+	visible_commits.floors = my_db->floors_gen;
+	my_db->progress = visible_commits;
+	SpinLockRelease(&shared->mutex);
+	ConditionVariableBroadcast(&my_db->cv);
 
 	for (;;)
 	{
