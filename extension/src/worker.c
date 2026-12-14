@@ -2382,6 +2382,7 @@ typedef struct DeltaQuery
 	bool		owed;			/* on the list of checks owed (owed_checks): due, waiting for a pass with nothing else to do */
 	dlist_node	owed_node;
 	TimestampTz check_since;	/* when the check owed, or under way, came due: what it may still give way to commits for is measured from here */
+	uint64		check_from;		/* a check stopped before its run could say what met it: the invalidations counted as it began, which its next check judges from; 0 for none */
 	bool		scrub_had_check;	/* the scrub took it off the queue of checks to come, to which a scrub that gives way returns it */
 	RowHash    *others;			/* what its read set holds beside its driving table, as read at once by a run or a probe */
 	int			nothers;
@@ -12714,7 +12715,7 @@ delta_check(LiveQuery *q, MemoryContext batch)
 	bool		may_yield = check_can_yield(q);	/* as it starts: the pause below stands for the time it reads */
 
 	AcceptInvalidationMessages();
-	before = invalidations;
+	before = q->delta->check_from != 0 ? q->delta->check_from : invalidations;
 #ifdef KYBER_FAULTS
 	fault_pause(kyber_check_pause, "kyber.check_pause");
 #endif
@@ -12732,9 +12733,17 @@ delta_check(LiveQuery *q, MemoryContext batch)
 	check_may_yield = false;
 	in_delta_check = false;
 	/* A run the timeout cancelled after it ended is a check like any other. */
-	/* A commit that came after its last look waits for nothing more, judging a large result taking milliseconds of its own; but a run that took in an invalidation of what it read is judged, which sends its query to a run (delta_check_judge). */
-	if (check_stopped || (result == NULL && check_cancelled) ||
-		(may_yield && result != NULL && check_should_yield() && !run_invalidated(before, result->depends, result->depends_complete)))
+	/*
+	 * A commit that came after its last look waits for nothing more, judging a large result taking milliseconds of its own; but a run that took in an invalidation of what it read is judged, which sends its query to a run (delta_check_judge). A run stopped can have stopped before its locks took in what came while it began, and has no result to say what it read: its next check judges from the count this one began with.
+	 */
+	if (check_stopped || (result == NULL && check_cancelled))
+	{
+		if (q->delta->check_from == 0)
+			q->delta->check_from = before;
+		check_gave_way(q);
+		return;
+	}
+	if (may_yield && result != NULL && check_should_yield() && !run_invalidated(before, result->depends, result->depends_complete))
 	{
 		check_gave_way(q);
 		return;
@@ -12890,6 +12899,7 @@ delta_check_judge(LiveQuery *q, LiveResult *result, uint64 before)
 	bool		moved;
 
 	d->check = false;
+	d->check_from = 0;
 	d->scrub_turn = false;
 	d->scrub_had_check = false;
 	/* A check that ran whole answers one owed: what it read is the state now. */
@@ -13477,6 +13487,7 @@ take_turn(LiveQuery *q)
 		for (s = 0; s < KYBER_DELTA_MAX_SEC; s++)
 			q->delta->corr_answered[s] = corr_answered[s];
 		q->delta->check = false;
+		q->delta->check_from = 0;
 		q->delta->rerun = false;
 		q->delta->outcome = NULL;
 		q->delta->weighed = false;
@@ -17630,7 +17641,7 @@ again:
 					m->last_batch = batch_number;
 					clear_dirty(m);
 					m->pending = InvalidXLogRecPtr;
-					delta_check_judge(m, members[i].result, before);
+					delta_check_judge(m, members[i].result, m->delta->check_from != 0 ? m->delta->check_from : before);
 				}
 				if (done > 0)
 				{
