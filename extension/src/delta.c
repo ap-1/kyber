@@ -214,6 +214,11 @@ struct DeltaPlan
 	int			null_params;
 	uint32		null_mask;
 	int			input_params;
+	/* And the statement a fold of every group reads: each row's input columns and then its grouping columns */
+	MemoryContext whole_cxt;
+	PlannedStmt *whole_stmt;
+	int			whole_generation;
+	int			whole_params;
 	/* A feed's: the statement over a range of keys in its index's order (kyber_range_stmt), each bounds' variant planned beside the generic plan, and the index's comparisons (kyber_delta_key_cmp) */
 	MemoryContext range_cxt[8];
 	PlannedStmt *range_stmt[8];
@@ -4223,6 +4228,51 @@ kyber_maintain_stmt(DeltaPlan *p, SPIPlanPtr plan, int nparams, uint32 nulls)
 	return *held;
 }
 
+/*
+ * The statement a fold of every group reads: every row the statement's WHERE passes, as the columns its aggregates read (kyber_maintain_input) and then its grouping columns, planned as the probe is. One pass over the table makes every group's states, where the groups a commit named would each be read apart for more than that.
+ */
+PlannedStmt *
+kyber_maintain_whole_stmt(DeltaPlan *p, SPIPlanPtr plan, int nparams)
+{
+	CachedPlanSource *ps = linitial(SPI_plan_get_plan_sources(plan));
+	MemoryContext scratch;
+	MemoryContext old;
+	Query	   *q;
+	List	   *tl;
+	PlannedStmt *stmt;
+	int			i;
+
+	if (ps->gplan == NULL)
+		elog(ERROR, "kyber: the statement has no generic plan to probe beside");
+	if (p->whole_stmt && p->whole_generation == ps->gplan->generation && p->whole_params == nparams)
+		return p->whole_stmt;
+	if (p->whole_cxt)
+		MemoryContextDelete(p->whole_cxt);
+	p->whole_cxt = NULL;
+	p->whole_stmt = NULL;
+	(void) query_tree_walker(p->query, lock_rels_walker, NULL, QTW_EXAMINE_RTES_BEFORE);
+	scratch = AllocSetContextCreate(CurrentMemoryContext, "kyber whole fold plan", ALLOCSET_DEFAULT_SIZES);
+	old = MemoryContextSwitchTo(scratch);
+	q = copyObject(p->query);
+	tl = kyber_maintain_input(p->maintain, p->desc);
+	for (i = 0; i < p->nkeys; i++)
+	{
+		Form_pg_attribute a = TupleDescAttr(p->desc, p->keyatts[i] - 1);
+
+		tl = lappend(tl, makeTargetEntry((Expr *) makeVar(p->rtindex, p->keyatts[i], a->atttypid, a->atttypmod, a->attcollation, 0), list_length(tl) + 1, NULL, false));
+	}
+	strip_aggregation(q, tl);
+	stmt = plan_probe(q, ps->query_string);
+	p->whole_cxt = AllocSetContextCreate(p->cxt, "kyber whole fold", ALLOCSET_SMALL_SIZES);
+	MemoryContextSwitchTo(p->whole_cxt);
+	p->whole_stmt = copyObject(stmt);
+	p->whole_generation = ps->gplan->generation;
+	p->whole_params = nparams;
+	MemoryContextSwitchTo(old);
+	MemoryContextDelete(scratch);
+	return p->whole_stmt;
+}
+
 /* The statement's sort comparators, made once, in a transaction. */
 static void
 ready_order_ssup(DeltaPlan *p)
@@ -4656,6 +4706,160 @@ row_key(DeltaPlan *p, HeapTuple tuple, StringInfo key)
 			return false;
 		append_key_value(key, &p->idsend[k], d);
 	}
+	return true;
+}
+
+/* A group a fold of every group has met, by its grouping columns' values as the rows hold them: the key's text is made once a group, not once a row. */
+typedef struct WholeAt
+{
+	void	   *group;			/* NULL for an empty place */
+	uint32		hash;
+	uint32		nulls;
+	Datum	   *values;
+} WholeAt;
+
+struct KyberWholeFold
+{
+	DeltaPlan  *p;
+	KyberMaintEval *ev;
+	KyberGroups *groups;
+	MemoryContext cxt;
+	long		max_groups;
+	Size		max_bytes;
+	int			nin;			/* the input columns before the grouping ones */
+	bool		byval[INDEX_MAX_KEYS];
+	int16		len[INDEX_MAX_KEYS];
+	WholeAt    *at;
+	int			size;
+	int			n;
+	StringInfoData key;
+};
+
+/* A fold of every group begins, in the current memory: no group is held, and none past `max_groups` or `max_bytes` will be. */
+KyberWholeFold *
+kyber_whole_fold_begin(DeltaPlan *p, KyberMaintEval *ev, KyberGroups *groups, long max_groups, Size max_bytes)
+{
+	KyberWholeFold *w = palloc0(sizeof(KyberWholeFold));
+	int			k;
+
+	ready_keysend(p);
+	w->p = p;
+	w->ev = ev;
+	w->groups = groups;
+	w->cxt = CurrentMemoryContext;
+	w->max_groups = max_groups;
+	w->max_bytes = max_bytes;
+	w->nin = list_length(kyber_maintain_input(p->maintain, p->desc));
+	for (k = 0; k < p->nkeys; k++)
+		get_typlenbyval(p->keytypes[k], &w->len[k], &w->byval[k]);
+	w->size = 1024;
+	w->at = palloc0(sizeof(WholeAt) * w->size);
+	initStringInfo(&w->key);
+	kyber_groups_whole(groups);
+	return w;
+}
+
+/* Whether the groups the fold made are within what may be held, now that every row is in. */
+bool
+kyber_whole_fold_end(KyberWholeFold *w)
+{
+	return kyber_groups_count(w->groups) <= w->max_groups && kyber_groups_bytes(w->groups) <= w->max_bytes;
+}
+
+/* One row of the statement that reads every group, into its group's states. False where the fold cannot go on: a key that cannot be made, two keys of one hash, or more groups than may be held. */
+bool
+kyber_whole_fold_row(KyberWholeFold *w, TupleTableSlot *slot)
+{
+	DeltaPlan  *p = w->p;
+	Datum	   *values;
+	bool	   *isnull;
+	void	   *group = NULL;
+	uint32		hash = 0;
+	uint32		nulls = 0;
+	int			at = 0;
+	int			k;
+
+	slot_getallattrs(slot);
+	values = &slot->tts_values[w->nin];
+	isnull = &slot->tts_isnull[w->nin];
+	/* Values that are the same bytes send the same bytes, where the type's send reads nothing else: the group they named before is theirs. */
+	if (p->keysend_pure)
+	{
+		for (k = 0; k < p->nkeys; k++)
+		{
+			if (isnull[k])
+				nulls |= (uint32) 1 << k;
+			hash = hash_combine(hash, isnull[k] ? 0 : datum_image_hash(values[k], w->byval[k], w->len[k]));
+		}
+		for (at = (int) (hash & (uint32) (w->size - 1)); w->at[at].group != NULL; at = (at + 1) & (w->size - 1))
+		{
+			WholeAt    *a = &w->at[at];
+
+			if (a->hash != hash || a->nulls != nulls)
+				continue;
+			for (k = 0; k < p->nkeys; k++)
+				if (!isnull[k] && !datum_image_eq(a->values[k], values[k], w->byval[k], w->len[k]))
+					break;
+			if (k == p->nkeys)
+			{
+				group = a->group;
+				break;
+			}
+		}
+	}
+	if (group == NULL)
+	{
+		resetStringInfo(&w->key);
+		for (k = 0; k < p->nkeys; k++)
+		{
+			if (isnull[k])
+				appendStringInfoChar(&w->key, KEY_NULL);
+			else
+				append_key_value(&w->key, &p->keysend[k], values[k]);
+		}
+		if (w->key.len >= KYBER_KEY_SIZE)
+			return false;
+		group = kyber_maintain_whole_group(w->ev, w->groups, w->key.data);
+		if (group == NULL)
+			return false;
+		if (p->keysend_pure)
+		{
+			MemoryContext old = MemoryContextSwitchTo(w->cxt);
+			WholeAt    *a = &w->at[at];
+
+			a->group = group;
+			a->hash = hash;
+			a->nulls = nulls;
+			a->values = palloc(sizeof(Datum) * Max(p->nkeys, 1));
+			for (k = 0; k < p->nkeys; k++)
+				a->values[k] = isnull[k] ? (Datum) 0 : w->byval[k] || w->len[k] != -1 ? datumCopy(values[k], w->byval[k], w->len[k]) : PointerGetDatum(PG_DETOAST_DATUM_COPY(values[k]));
+			/* Half full: twice the places, each group put again. */
+			if (++w->n * 2 > w->size)
+			{
+				WholeAt    *was = w->at;
+				int			i;
+
+				w->size *= 2;
+				w->at = palloc0(sizeof(WholeAt) * w->size);
+				for (i = 0; i < w->size / 2; i++)
+				{
+					int			to;
+
+					if (was[i].group == NULL)
+						continue;
+					for (to = (int) (was[i].hash & (uint32) (w->size - 1)); w->at[to].group != NULL; to = (to + 1) & (w->size - 1))
+						;
+					w->at[to] = was[i];
+				}
+				pfree(was);
+			}
+			MemoryContextSwitchTo(old);
+		}
+		/* A group in a thousand looks at what they all take. */
+		if (kyber_groups_count(w->groups) % 1024 == 0 && (kyber_groups_count(w->groups) > w->max_groups || kyber_groups_bytes(w->groups) > w->max_bytes))
+			return false;
+	}
+	kyber_maintain_whole_row(w->ev, w->groups, group, slot);
 	return true;
 }
 
@@ -5238,13 +5442,14 @@ static bool sublink_change_known(const DeltaSecondary *sec, const KyberChange *c
 
 /* How many keys these changes name, old and new: what probing them would take. -1 when one cannot be made, which a probe could not make either. */
 static int
-count_keys_for(DeltaPlan *p, int sec_idx, List *changes, bool mapped)
+count_keys_for(DeltaPlan *p, int sec_idx, List *changes, bool mapped, bool unheld, KyberGroups *groups)
 {
-	List	   *seen = NIL;
+	KyberKeySet seen;
 	StringInfoData key;
 	ListCell   *lc;
 	int			n = 0;
 
+	kyber_keyset_init(&seen);
 	initStringInfo(&key);
 	foreach(lc, changes)
 	{
@@ -5284,16 +5489,16 @@ count_keys_for(DeltaPlan *p, int sec_idx, List *changes, bool mapped)
 				n = -1;
 				break;
 			}
-			if (!list_member(seen, makeString(key.data)))
-			{
-				seen = lappend(seen, makeString(pstrdup(key.data)));
+			if (kyber_keyset_has(&seen, key.data))
+				continue;
+			(void) kyber_keyset_add(&seen, pstrdup(key.data));
+			if (!unheld || kyber_groups_reads(groups, key.data))
 				n++;
-			}
 		}
 		if (n < 0)
 			break;
 	}
-	list_free(seen);
+	pfree(seen.slots);
 	pfree(key.data);
 	return n;
 }
@@ -5301,13 +5506,20 @@ count_keys_for(DeltaPlan *p, int sec_idx, List *changes, bool mapped)
 int
 kyber_delta_count_keys(DeltaPlan *p, List *changes)
 {
-	return count_keys_for(p, -1, changes, false);
+	return count_keys_for(p, -1, changes, false, false, NULL);
+}
+
+/* The groups these changes name that a fold must read: those whose states are not held, unless every group that has a row is held and such a group has none. The others are moved by the changes alone. */
+int
+kyber_delta_count_keys_unheld(DeltaPlan *p, List *changes, KyberGroups *groups)
+{
+	return count_keys_for(p, -1, changes, false, true, groups);
 }
 
 int
 kyber_delta_sec_count_keys(DeltaPlan *p, int sec_idx, List *changes, bool mapped)
 {
-	return count_keys_for(p, sec_idx, changes, mapped);
+	return count_keys_for(p, sec_idx, changes, mapped, false, NULL);
 }
 
 /* What a merge would leave, each row's keyed and digest hash in order, without touching the rows held: what probation holds a run's result against. `from` says where each came from, a held row's index or, below zero, -1 - an added row's, so that a difference can name its key. */

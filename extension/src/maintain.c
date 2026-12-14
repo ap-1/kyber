@@ -88,6 +88,7 @@ typedef struct MaintGroup
 	char	   *key;
 	int64		rows;			/* its rows the statement's WHERE passes */
 	bool		pending;		/* changed by an attempt no outcome has taken */
+	bool		stale;			/* a change could not move its states, and the fold that makes them again has not begun */
 	MaintVal   *vals;
 } MaintGroup;
 
@@ -96,6 +97,8 @@ struct KyberGroups
 	MemoryContext cxt;
 	HTAB	   *table;
 	List	   *pending;
+	bool		whole;			/* every group it holds is pending, a fold of them all having made them (kyber_groups_whole): none is on the list */
+	bool		complete;		/* every group that has a row is held: a fold of them all made them, each commit since moved them, and none that had a row was let go. A group not held has no row, and begins from nothing */
 	int			naggs;
 	long		garbage;		/* states of type internal that were let go, whose memory only a reset gives back */
 };
@@ -125,7 +128,76 @@ struct KyberMaintEval
 	/* The fold under way */
 	KyberGroups *fold_groups;
 	MaintGroup *fold_group;
+	/* A turn's changes by the groups they name (index_changes) */
+	const KyberChangeKeys *indexed;
+	List	   *indexed_changes;
+	struct ChangeAt *index;
+	int			nindex;
+	bool		any_unknown;
 };
+
+/* A change's place in its turn's list, under the hash of a group it names. */
+typedef struct ChangeAt
+{
+	uint64		hash;
+	int			at;
+} ChangeAt;
+
+static int
+change_at_cmp(const void *a, const void *b)
+{
+	const ChangeAt *x = a;
+	const ChangeAt *y = b;
+
+	if (x->hash != y->hash)
+		return x->hash < y->hash ? -1 : 1;
+	return x->at < y->at ? -1 : x->at > y->at;
+}
+
+static inline uint64
+group_hash(const char *key)
+{
+	return hash_bytes_extended((const unsigned char *) key, strlen(key), 0);
+}
+
+/*
+ * A turn's changes, by the groups they name, made once for the turn: each group then meets its own changes, in their order, where it would otherwise look at every change of the commit, and
+ * a commit of thousands of rows over hundreds of groups would cost their product. A change that names its old group and its new one is under both, once where they are one group (or hash
+ * alike: the texts are compared again as it is applied). One whose old row's group nobody knows, or whose new row's key cannot be made, could be any group's: no group is moved by this turn.
+ */
+static void
+index_changes(KyberMaintEval *ev, List *changes, const KyberChangeKeys *keys)
+{
+	ListCell   *lc;
+
+	if (ev->indexed == keys && ev->indexed_changes == changes)
+		return;
+	ev->indexed = keys;
+	ev->indexed_changes = changes;
+	ev->index = palloc(sizeof(ChangeAt) * Max(2 * list_length(changes), 1));
+	ev->nindex = 0;
+	ev->any_unknown = false;
+	foreach(lc, changes)
+	{
+		KyberChange *c = lfirst(lc);
+		int			i = foreach_current_index(lc);
+		bool		old = keys->old[i] != KYBER_OLD_NONE && keys->old[i] != KYBER_OLD_UNKNOWN && keys->oldkey[i] != NULL;
+		uint64		oh = old ? group_hash(keys->oldkey[i]) : 0;
+
+		if (keys->old[i] == KYBER_OLD_UNKNOWN || (c->newt != NULL && keys->newkey[i] == NULL))
+			ev->any_unknown = true;
+		if (old)
+			ev->index[ev->nindex++] = (ChangeAt) {oh, i};
+		if (c->newt != NULL && keys->newkey[i] != NULL)
+		{
+			uint64		nh = group_hash(keys->newkey[i]);
+
+			if (!old || nh != oh)
+				ev->index[ev->nindex++] = (ChangeAt) {nh, i};
+		}
+	}
+	qsort(ev->index, ev->nindex, sizeof(ChangeAt), change_at_cmp);
+}
 
 /* ---------------------------------------------------------------------------------------------
  * Classification
@@ -478,6 +550,8 @@ make_table(KyberGroups *g)
 	ctl.hcxt = g->cxt;
 	g->table = hash_create("kyber groups", 16, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
 	g->pending = NIL;
+	g->whole = false;
+	g->complete = false;
 	g->garbage = 0;
 }
 
@@ -505,10 +579,18 @@ kyber_groups_free(KyberGroups *g)
 void
 kyber_groups_reset(KyberGroups *g)
 {
-	if (g == NULL || (hash_get_num_entries(g->table) == 0 && g->pending == NIL && g->garbage == 0))
+	if (g == NULL || (hash_get_num_entries(g->table) == 0 && g->pending == NIL && g->garbage == 0 && !g->whole))
 		return;
 	MemoryContextReset(g->cxt);
 	make_table(g);
+}
+
+/* A fold of every group begins: none is held, and each one made from here to the turn's outcome is pending without being listed, a list of a hundred thousand being slow to take apart. */
+void
+kyber_groups_whole(KyberGroups *g)
+{
+	kyber_groups_reset(g);
+	g->whole = true;
 }
 
 Size
@@ -531,6 +613,20 @@ find_group(KyberGroups *g, const char *key)
 
 	/* Two keys of one hash: the second is never held, and is folded each time. */
 	return grp != NULL && strcmp(grp->key, key) == 0 ? grp : NULL;
+}
+
+/* Whether a group's states are held: a change that says its rows whole moves them, with no read of the group. */
+bool
+kyber_groups_has(KyberGroups *g, const char *key)
+{
+	return g != NULL && find_group(g, key) != NULL;
+}
+
+/* Whether a change to this group takes a read of its rows: its states are not held, and it is not known to have no row. */
+bool
+kyber_groups_reads(KyberGroups *g, const char *key)
+{
+	return g == NULL || (!g->complete && find_group(g, key) == NULL);
 }
 
 /*
@@ -558,9 +654,11 @@ free_vals(KyberMaintain *m, KyberGroups *g, MaintGroup *grp)
 	pfree(grp->vals);
 }
 
+/* Lets a group go. One that may have rows leaves the groups short of it: a group not held is no longer known to have none. */
 static void
 drop_group(KyberMaintain *m, KyberGroups *g, MaintGroup *grp)
 {
+	g->complete = false;
 	g->pending = list_delete_ptr(g->pending, grp);
 	free_vals(m, g, grp);
 	pfree(grp->key);
@@ -571,6 +669,9 @@ drop_group(KyberMaintain *m, KyberGroups *g, MaintGroup *grp)
 void
 kyber_groups_attempt(KyberMaintain *m, KyberGroups *g)
 {
+	/* A fold of every group that no outcome took: none of them is known to be so. */
+	if (g->whole)
+		kyber_groups_reset(g);
 	while (g->pending != NIL)
 		drop_group(m, g, linitial(g->pending));
 	/* More states let go than held: the memory they left is given back, and each group is read again at its next change. */
@@ -586,6 +687,17 @@ kyber_groups_commit(KyberGroups *g)
 
 	if (g == NULL)
 		return;
+	if (g->whole)
+	{
+		HASH_SEQ_STATUS seq;
+		MaintGroup *grp;
+
+		hash_seq_init(&seq, g->table);
+		while ((grp = hash_seq_search(&seq)) != NULL)
+			grp->pending = false;
+		g->whole = false;
+		g->complete = true;
+	}
 	foreach(lc, g->pending)
 		((MaintGroup *) lfirst(lc))->pending = false;
 	list_free(g->pending);
@@ -599,6 +711,11 @@ mark_pending(KyberGroups *g, MaintGroup *grp)
 
 	if (grp->pending)
 		return;
+	if (g->whole)
+	{
+		grp->pending = true;
+		return;
+	}
 	old = MemoryContextSwitchTo(g->cxt);
 	g->pending = lappend(g->pending, grp);
 	MemoryContextSwitchTo(old);
@@ -963,15 +1080,60 @@ kyber_maintain_apply(KyberMaintEval *ev, KyberGroups *g, const char *key, List *
 {
 	KyberMaintain *m = ev->m;
 	MaintGroup *grp = find_group(g, key);
-	ListCell   *lc;
+	uint64		hash;
+	int			lo = 0;
+	int			hi;
+	int			at;
 
 	if (grp == NULL)
+	{
+		MemoryContext old;
+		bool		found;
+		int			a;
+
+		/* Not held, and not known to have no row: a fold reads it. */
+		if (!g->complete)
+			return false;
+		/* It has no row, every group that has one being held: its states are those before any row, and these changes are all there is to it. Another key of the same hash in its place leaves it to a fold. */
+		hash = group_hash(key);
+		grp = hash_search(g->table, &hash, HASH_ENTER, &found);
+		if (found)
+			return false;
+		old = MemoryContextSwitchTo(g->cxt);
+		grp->key = pstrdup(key);
+		grp->vals = palloc0(sizeof(MaintVal) * Max(m->naggs, 1));
+		MemoryContextSwitchTo(old);
+		grp->pending = false;
+		grp->stale = false;
+		grp->rows = 0;
+		for (a = 0; a < m->naggs; a++)
+			init_val(ev, g, a, &grp->vals[a]);
+	}
+	if (grp->stale)
 		return false;
 	mark_pending(g, grp);
-	foreach(lc, changes)
+	index_changes(ev, changes, keys);
+	if (ev->any_unknown)
 	{
-		KyberChange *c = lfirst(lc);
-		int			i = foreach_current_index(lc);
+		grp->stale = true;
+		return false;
+	}
+	/* The first change under the group's hash. */
+	hash = group_hash(key);
+	hi = ev->nindex;
+	while (lo < hi)
+	{
+		int			mid = lo + (hi - lo) / 2;
+
+		if (ev->index[mid].hash < hash)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	for (at = lo; at < ev->nindex && ev->index[at].hash == hash; at++)
+	{
+		int			i = ev->index[at].at;
+		KyberChange *c = list_nth(changes, i);
 		bool		ok = true;
 
 		if (keys->old[i] == KYBER_OLD_UNKNOWN)
@@ -985,9 +1147,10 @@ kyber_maintain_apply(KyberMaintEval *ev, KyberGroups *g, const char *key, List *
 			else if (strcmp(keys->newkey[i], key) == 0)
 				ok = load_row(ev, ev->row, c->newt, c->whole_old ? c->oldt : NULL) && contribute(ev, g, grp, ev->row, true, true);
 		}
+		/* Its states are no longer its own: the fold the caller begins makes them again, and until then nothing reads them. The group stays, so that the others are still every group there is. */
 		if (!ok)
 		{
-			drop_group(m, g, grp);
+			grp->stale = true;
 			return false;
 		}
 	}
@@ -1007,8 +1170,14 @@ kyber_maintain_fold_begin(KyberMaintEval *ev, KyberGroups *g, const char *key)
 
 	ev->fold_groups = g;
 	ev->fold_group = NULL;
+	/* The group's own place is kept, its states made again in it: the others are still every other group there is. */
 	if (grp != NULL)
+	{
+		bool		complete = g->complete;
+
 		drop_group(m, g, grp);
+		g->complete = complete;
+	}
 	grp = hash_search(g->table, &h, HASH_ENTER, &found);
 	/* Another key of the same hash holds the place, and gives it up: it is folded again when a change next names it. */
 	if (found)
@@ -1021,11 +1190,49 @@ kyber_maintain_fold_begin(KyberMaintEval *ev, KyberGroups *g, const char *key)
 	grp->vals = palloc0(sizeof(MaintVal) * Max(m->naggs, 1));
 	MemoryContextSwitchTo(old);
 	grp->pending = false;
+	grp->stale = false;
 	mark_pending(g, grp);
 	grp->rows = 0;
 	for (i = 0; i < m->naggs; i++)
 		init_val(ev, g, i, &grp->vals[i]);
 	ev->fold_group = grp;
+}
+
+/*
+ * A fold of every group at once (kyber_groups_whole) reaches a row of the group under `key`: the group, made with its states as they are before any row where this is its first, or NULL where another key of the same hash holds its place, which a fold of one group takes over and a fold of them all cannot, the other's rows being among those still to come.
+ */
+void *
+kyber_maintain_whole_group(KyberMaintEval *ev, KyberGroups *g, const char *key)
+{
+	KyberMaintain *m = ev->m;
+	uint64		h = group_hash(key);
+	MaintGroup *grp;
+	MemoryContext old;
+	bool		found;
+	int			i;
+
+	grp = hash_search(g->table, &h, HASH_ENTER, &found);
+	if (found)
+		return strcmp(grp->key, key) == 0 ? grp : NULL;
+	old = MemoryContextSwitchTo(g->cxt);
+	grp->key = pstrdup(key);
+	grp->vals = palloc0(sizeof(MaintVal) * Max(m->naggs, 1));
+	MemoryContextSwitchTo(old);
+	grp->pending = true;
+	grp->stale = false;
+	grp->rows = 0;
+	for (i = 0; i < m->naggs; i++)
+		init_val(ev, g, i, &grp->vals[i]);
+	return grp;
+}
+
+/* That row, as the statement that reads every group returns it: the input statement's columns first. */
+void
+kyber_maintain_whole_row(KyberMaintEval *ev, KyberGroups *g, void *group, TupleTableSlot *slot)
+{
+	ev->fold_groups = g;
+	ev->fold_group = group;
+	kyber_maintain_fold_row(ev, slot);
 }
 
 /* One row of the group, as the input statement returns it. */
@@ -1060,12 +1267,15 @@ kyber_maintain_row(KyberMaintEval *ev, KyberGroups *g, const char *key, Datum *v
 	int			i;
 
 	ev->fold_group = NULL;
-	if (grp == NULL)
+	if (grp == NULL || grp->stale)
 		elog(ERROR, "kyber: a group's states are not held");
-	/* A group with no row left is no group: a statement that is one group has its row all the same. */
+	/* A group with no row left is no group: a statement that is one group has its row all the same. Its going leaves every group that has a row held, where they were. */
 	if (m->nkeys > 0 && grp->rows == 0)
 	{
+		bool		complete = g->complete;
+
 		drop_group(m, g, grp);
+		g->complete = complete;
 		return NULL;
 	}
 	ResetExprContext(ev->econtext);

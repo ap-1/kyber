@@ -364,7 +364,7 @@ sudo -u postgres psql -Atc "SELECT jsonb_pretty(kyber.server()::jsonb)"
 }
 ```
 
-The probe and run timings (`probe_ms`, `run_ms` and their waits), `off_path_statements`, `pass_gap_ms`, `delta_rests`, `delta_returns`, `maintained`, `folds`, `member_seeds`, `replay_waits`, `replay_misses`, and the `feed_` counters came after this capture.
+The probe and run timings (`probe_ms`, `run_ms` and their waits), `off_path_statements`, `pass_gap_ms`, `delta_rests`, `delta_returns`, `maintained`, `folds`, `member_seeds`, `whole_folds`, `replay_waits`, `replay_misses`, and the `feed_` counters came after this capture.
 
 The fields to watch:
 

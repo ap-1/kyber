@@ -185,7 +185,7 @@ async function serverStats(conn: Postgres): Promise<Server> {
 const num = (s: Server, k: string) => (typeof s[k] === "number" ? (s[k] as number) : 0);
 
 /** The counters the live engine reports, as increases from `before` to `after`. */
-const LIVE_COUNTERS = ["reruns", "deltas", "probes", "maintained", "folds", "probation_failures", "delta_mismatches", "run_ms", "probe_ms"] as const;
+const LIVE_COUNTERS = ["reruns", "deltas", "probes", "maintained", "folds", "whole_folds", "delta_breaks", "probation_failures", "delta_mismatches", "run_ms", "probe_ms"] as const;
 type Counters = Record<(typeof LIVE_COUNTERS)[number], number>;
 function counterDelta(before: Server, after: Server): Counters {
   const out = {} as Counters;

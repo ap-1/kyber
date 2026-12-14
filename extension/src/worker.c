@@ -348,6 +348,7 @@ typedef struct KyberDb
 	uint64		maintained;		/* group rows worked out from the aggregates kept for the group, with no read of its rows */
 	uint64		folds;			/* group rows worked out by reading the group's rows into the aggregates kept for it */
 	uint64		member_seeds;	/* times a query's rows were read to remember which group each is in */
+	uint64		whole_folds;	/* times a query's rows were read to make every group's kept aggregates at once */
 	double		probe_ms;		/* what the turns of those took, in milliseconds */
 	double		probe_wait_ms;	/* and how long their charges put their queries off for (kyber.rerun_max_share) */
 	double		run_ms;			/* what the runs counted in `reruns` took, in milliseconds */
@@ -685,6 +686,7 @@ claim_slot(KyberDb *db, Oid dboid)
 	db->maintained = 0;
 	db->folds = 0;
 	db->member_seeds = 0;
+	db->whole_folds = 0;
 	db->probe_ms = 0;
 	db->probe_wait_ms = 0;
 	db->run_ms = 0;
@@ -2075,12 +2077,12 @@ kyber_server(PG_FUNCTION_ARGS)
 	worker_pid = copy.pid;
 	recycles = db ? copy.recycles : 0;
 	recycled_at = db ? copy.recycled_at : 0;
-	appendStringInfo(&s, "{\"preloaded\":%s,\"enabled\":%s,\"standby\":%s,\"worker\":%d,\"epoch\":" UINT64_FORMAT ",\"queries\":%d,\"subscriptions\":%d,\"reruns\":" UINT64_FORMAT ",\"families\":" UINT64_FORMAT ",\"family_queries\":" UINT64_FORMAT ",\"plans\":%d,\"deltas\":" UINT64_FORMAT ",\"delta_queries\":%d,\"delta_breaks\":" UINT64_FORMAT ",\"delta_rests\":" UINT64_FORMAT ",\"delta_returns\":" UINT64_FORMAT ",\"delta_checks\":" UINT64_FORMAT ",\"delta_mismatches\":" UINT64_FORMAT ",\"delta_revalidations\":" UINT64_FORMAT ",\"probes\":" UINT64_FORMAT ",\"maintained\":" UINT64_FORMAT ",\"folds\":" UINT64_FORMAT ",\"member_seeds\":" UINT64_FORMAT ",\"probe_ms\":%.3f,\"probe_wait_ms\":%.3f,\"run_ms\":%.3f,\"run_wait_ms\":%.3f,\"probation_passes\":" UINT64_FORMAT ",\"probation_failures\":" UINT64_FORMAT ",\"off_path\":%d,\"scrubs\":" UINT64_FORMAT ",\"batches\":" UINT64_FORMAT ",\"pass_gap_ms\":%d,\"checks\":" UINT64_FORMAT ",\"coarse\":%d,\"memory\":" UINT64_FORMAT ",\"max_memory\":" UINT64_FORMAT ",\"decoding\":" UINT64_FORMAT ",\"processed\":\"%X/%X\",\"undelivered_bytes\":" UINT64_FORMAT ",\"request_bytes\":" UINT64_FORMAT ",\"evictions\":" UINT64_FORMAT ",\"conflicts\":" UINT64_FORMAT ",\"replay_waits\":" UINT64_FORMAT ",\"replay_misses\":" UINT64_FORMAT ",\"feeds\":%d,\"feed_events\":" UINT64_FORMAT ",\"feed_reads\":" UINT64_FORMAT ",\"feed_read_rows\":" UINT64_FORMAT ",\"feed_checks\":" UINT64_FORMAT ",\"feed_resets\":" UINT64_FORMAT ",\"feed_mismatches\":" UINT64_FORMAT ",\"feed_refills\":" UINT64_FORMAT,
+	appendStringInfo(&s, "{\"preloaded\":%s,\"enabled\":%s,\"standby\":%s,\"worker\":%d,\"epoch\":" UINT64_FORMAT ",\"queries\":%d,\"subscriptions\":%d,\"reruns\":" UINT64_FORMAT ",\"families\":" UINT64_FORMAT ",\"family_queries\":" UINT64_FORMAT ",\"plans\":%d,\"deltas\":" UINT64_FORMAT ",\"delta_queries\":%d,\"delta_breaks\":" UINT64_FORMAT ",\"delta_rests\":" UINT64_FORMAT ",\"delta_returns\":" UINT64_FORMAT ",\"delta_checks\":" UINT64_FORMAT ",\"delta_mismatches\":" UINT64_FORMAT ",\"delta_revalidations\":" UINT64_FORMAT ",\"probes\":" UINT64_FORMAT ",\"maintained\":" UINT64_FORMAT ",\"folds\":" UINT64_FORMAT ",\"member_seeds\":" UINT64_FORMAT ",\"whole_folds\":" UINT64_FORMAT ",\"probe_ms\":%.3f,\"probe_wait_ms\":%.3f,\"run_ms\":%.3f,\"run_wait_ms\":%.3f,\"probation_passes\":" UINT64_FORMAT ",\"probation_failures\":" UINT64_FORMAT ",\"off_path\":%d,\"scrubs\":" UINT64_FORMAT ",\"batches\":" UINT64_FORMAT ",\"pass_gap_ms\":%d,\"checks\":" UINT64_FORMAT ",\"coarse\":%d,\"memory\":" UINT64_FORMAT ",\"max_memory\":" UINT64_FORMAT ",\"decoding\":" UINT64_FORMAT ",\"processed\":\"%X/%X\",\"undelivered_bytes\":" UINT64_FORMAT ",\"request_bytes\":" UINT64_FORMAT ",\"evictions\":" UINT64_FORMAT ",\"conflicts\":" UINT64_FORMAT ",\"replay_waits\":" UINT64_FORMAT ",\"replay_misses\":" UINT64_FORMAT ",\"feeds\":%d,\"feed_events\":" UINT64_FORMAT ",\"feed_reads\":" UINT64_FORMAT ",\"feed_read_rows\":" UINT64_FORMAT ",\"feed_checks\":" UINT64_FORMAT ",\"feed_resets\":" UINT64_FORMAT ",\"feed_mismatches\":" UINT64_FORMAT ",\"feed_refills\":" UINT64_FORMAT,
 					 kyber_preloaded ? "true" : "false",
 					 kyber_worker_enabled ? "true" : "false", RecoveryInProgress() ? "true" : "false",
 					 (int) copy.pid, copy.epoch, copy.nqueries, copy.nsubs, copy.reruns, copy.families, copy.family_queries, copy.nplans,
 					 copy.deltas, copy.ndelta, copy.delta_breaks, copy.delta_rests, copy.delta_returns, copy.delta_checks, copy.delta_mismatches, copy.delta_revalidations,
-					 copy.probes, copy.maintained, copy.folds, copy.member_seeds, copy.probe_ms, copy.probe_wait_ms, copy.run_ms, copy.run_wait_ms, copy.probation_passes, copy.probation_failures, (int) copy.noff_path, copy.scrubs, copy.batches, (int) copy.pass_gap_ms,
+					 copy.probes, copy.maintained, copy.folds, copy.member_seeds, copy.whole_folds, copy.probe_ms, copy.probe_wait_ms, copy.run_ms, copy.run_wait_ms, copy.probation_passes, copy.probation_failures, (int) copy.noff_path, copy.scrubs, copy.batches, (int) copy.pass_gap_ms,
 					 copy.checks, copy.ncoarse,
 					 copy.memory, copy.max_memory, copy.decoding,
 					 LSN_FORMAT_ARGS(copy.processed), bytes, request_bytes, evictions, copy.conflicts, copy.replay_waits, copy.replay_misses,
@@ -2268,7 +2270,14 @@ typedef struct DeltaQuery
 	dlist_head	ring_keys;		/* Gear 2: RingKeyEntry nodes owned by this query */
 	dlist_head	ring_rels;		/* Gear 2: RingRelRef nodes owned by this query */
 	struct DeltaOutcome *outcome;	/* the result with the commits this batch's snapshot shows applied */
-	float8		change_cost;	/* what probing one key has cost it, in microseconds of the worker's CPU, at its least of late */
+	float8		change_cost;	/* what probing one key has cost it, in microseconds of the worker's CPU, at its least of late: for a plan that keeps its groups' states, what reading a group again has */
+	float8		move_cost;		/* what one change has cost a turn that moved kept states and read no group, likewise */
+	float8		whole_cost;		/* what reading every group's states at once has cost it (a whole fold), in microseconds */
+	float8		forgone;		/* what its runs have cost over the moves they stood in for, its groups not being held: once it is a whole fold's cost, one is due */
+	bool		whole_due;		/* its next turn folds every group at once */
+	bool		keeps;			/* its last turn kept its groups' states: its plan keeps them and its probes are not captured */
+	uint64		moved_at;		/* the snapshot (snapshot_number) a turn moved its groups' states to and then left to a run, its rows not merging; zero for none */
+	bool		whole_over;		/* such a fold met more groups than may be held, or a key it could not make: none is tried again */
 	float8		run_cost;		/* what its last run cost, likewise */
 	bool		run_cold;		/* that run planned, which the next will not: it is the first */
 	int			cost_runs;		/* the turns in a row its probes' cost sent to runs */
@@ -2903,6 +2912,7 @@ static uint64 probes = 0;
 static uint64 maintained = 0;
 static uint64 folds = 0;
 static uint64 member_seeds = 0;
+static uint64 whole_folds = 0;
 static double probe_ms = 0;
 static double probe_wait_ms = 0;
 static double run_ms = 0;
@@ -8481,6 +8491,14 @@ fail_query(LiveQuery *q, const char *message, int code)
 #define DELTA_MAX_GROUPS 100000
 #define DELTA_MAX_GROUP_BYTES ((Size) 64 * 1024 * 1024)
 #define DELTA_MAX_KEYS 16384
+/* What moving a kept state by one change is taken to cost before a turn has measured it, in microseconds. */
+#define MOVE_COST_GUESS 2.0
+/* The fewest changes in a turn that say what one more costs. */
+#define MOVE_COST_CHANGES 16
+/* What a fold of every group is taken to cost before one has been measured, in runs of the statement: it reads the rows a run reads, and hands each to the worker. */
+#define WHOLE_FOLD_RUNS 2
+/* The folds of one turn that have taken this many runs' time end it, for a run: what a fold costs was not known, or has grown. */
+#define FOLD_GIVE_UP_RUNS 2
 /* The changes held at once for all queries. Past it, queries run instead. */
 #define DELTA_MAX_BYTES (64 * 1024 * 1024)
 
@@ -8497,8 +8515,34 @@ delta_cap(LiveQuery *q)
 		cap = 2 * d->run_cost / d->change_cost;
 	else
 		cap = q->result ? q->result->nrows / 8 : 0;
+	/* Kept states are moved by a change for a fraction of what a key's probe costs: as many changes as two runs' worth of moves, for the breaker to weigh by what they would read. */
+	if (q->kept != NULL && q->kept->delta != NULL && kyber_delta_maintain(q->kept->delta) != NULL && d->run_cost > 0)
+		cap = Max(cap, 2 * d->run_cost / (d->move_cost > 0 ? d->move_cost : MOVE_COST_GUESS));
 	return (int) Max(DELTA_MAX_CHANGES, Min(DELTA_MAX_KEYS, cap));
 }
+/* Whether a query's changes are weighed as moves of the states it keeps: its turns keep them, and each change says its rows whole, an insert its new row and any other its old one. */
+static bool
+moves_weighed(LiveQuery *q)
+{
+	DeltaQuery *d = q->delta;
+	ListCell   *lc;
+	int			s;
+
+	if (d->run_cost <= 0 || !d->keeps || kyber_delta_maintain(q->kept->delta) == NULL)
+		return false;
+	for (s = 0; s < kyber_delta_nsec(q->kept->delta); s++)
+		if (d->sec_changes[s] != NIL)
+			return false;
+	foreach(lc, d->changes)
+	{
+		KyberChange *c = lfirst(lc);
+
+		if (!c->insert && !(c->oldt != NULL && c->whole_old))
+			return false;
+	}
+	return true;
+}
+
 /* The turns in a row that put a kept plan's queries to rest off the path, and the runs in a row that bring them back (weigh_whole_turn). */
 #define REST_TURNS 16
 /* What a run on the path may cost, at most, against probing every row it held, for a whole turn to count toward a rest: the run seeds the path as well, which a run off it does not. */
@@ -9536,7 +9580,15 @@ delta_register(LiveQuery *q, LiveResult *result, Snapshot snap)
 	}
 	/* The aggregates kept for its groups were moved to some batch's snapshot, and the result is this run's now. */
 	if (!q->delta->keep_groups)
-		kyber_groups_reset(q->delta->groups);
+	{
+		/* Unless a turn moved them to this very snapshot and left its rows to this run, the merge having failed: they are this run's then, as a probation's are. */
+		if (q->delta->moved_at != 0 && q->delta->moved_at == snapshot_number && snap != NULL && snap == batch_caught && !q->delta->lost)
+			kyber_groups_commit(q->delta->groups);
+		else
+			kyber_groups_reset(q->delta->groups);
+		q->delta->whole_due = false;
+	}
+	q->delta->moved_at = 0;
 	memcpy(q->delta->corr_on, sec_on, sizeof(sec_on));
 	/* Its members are this run's snapshot's where they followed every commit it shows, and are made again before the batch ends (run_batch) where not. */
 	members_follow(q, snap);
@@ -10840,6 +10892,11 @@ typedef struct ProbeTurn
 {
 	LiveQuery  *q;
 	int			nkeys;
+	int			nchanges;		/* the changes its keys came from */
+	int			nfolds;			/* the groups it read again; below zero for a plan that keeps none */
+	double		move_us;		/* what moving its other groups' states took, and making their rows */
+	double		fold_us;		/* what reading those groups again took */
+	double		whole_us;		/* what reading every group at once took, in a turn that did; zero in any other */
 	double		cpu_us;
 	double		elapsed_us;
 } ProbeTurn;
@@ -10990,6 +11047,23 @@ fold_startup(DestReceiver *self, int operation, TupleDesc desc)
 static void
 fold_noop(DestReceiver *self)
 {
+}
+
+/* The receiver of every group's rows (kyber_maintain_whole_stmt). */
+typedef struct WholeDest
+{
+	DestReceiver pub;
+	KyberWholeFold *fold;
+	bool		ok;
+} WholeDest;
+
+static bool
+whole_receive(TupleTableSlot *slot, DestReceiver *self)
+{
+	WholeDest  *d = (WholeDest *) self;
+
+	d->ok = kyber_whole_fold_row(d->fold, slot);
+	return d->ok;
 }
 
 /* The receiver of the rows that say which group each row is in (kyber_members_stmt). */
@@ -11288,6 +11362,10 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 			KyberProbed *keys = NULL;
 			int			nprobed;
 			bool		answered = true;
+			uint64		folds_before = folds;
+			instr_time	moving;
+			instr_time	folding;
+			double		whole_us = 0;
 			List	   *extend = NIL;
 			List	   *extend_len = NIL;
 			RowHash    *pending_others = NULL;
@@ -11299,6 +11377,8 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 						s;
 
 			turn_ended = 0;
+			INSTR_TIME_SET_ZERO(moving);
+			INSTR_TIME_SET_ZERO(folding);
 
 			INSTR_TIME_SET_CURRENT(member_started);
 			/* Not a turn at its changes: the statements that say which group each of its rows is in, and each row's values on a sublink table's equalities, at the snapshot of the run it has just had. */
@@ -11674,6 +11754,10 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 					nprobed = sdest.nkeys;
 				}
 			}
+			/* Whether this turn keeps the query's groups: the breaker weighs moves only for one whose turns do (a plan whose probes are captured probes each key). */
+			m->delta->keeps = kept != NULL;
+			if (kept == NULL)
+				m->delta->whole_due = false;
 			if (kept != NULL && nprobed > 0)
 			{
 				if (m->delta->groups == NULL)
@@ -11683,6 +11767,59 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 					kyber_groups_reset(m->delta->groups);
 				/* What an earlier turn did to them and no outcome took is not known to be so. */
 				kyber_groups_attempt(kyber_delta_maintain(k->delta), m->delta->groups);
+			}
+			/*
+			 * A whole fold (the breaker's, where it weighs moves): every group's states made at once from every row the statement's WHERE passes, at this snapshot, in place of a read of each group the changes named. The states are then the snapshot's, which shows these changes: nothing is left to move, and each named group's row is read off its states. One that meets more groups than may be held, or a key it cannot make, leaves none held and the turn to a run, and is not tried again.
+			 */
+			if (kept != NULL && nprobed > 0 && answered && m->delta->whole_due)
+			{
+				KyberWholeFold *every;
+				WholeDest	wd;
+				QueryDesc  *fqd;
+				int			saved_starts;
+				bool		was_capturing = kyber_capture_pause(&saved_starts);
+				instr_time	whole_started;
+				instr_time	whole_ended;
+
+				m->delta->whole_due = false;
+				/* What the fold remembers of each group it has met is the turn's. */
+				MemoryContextSwitchTo(cxt);
+				INSTR_TIME_SET_CURRENT(whole_started);
+				every = kyber_whole_fold_begin(k->delta, kept, m->delta->groups, DELTA_MAX_GROUPS, DELTA_MAX_GROUP_BYTES);
+				memset(&wd, 0, sizeof(wd));
+				wd.pub.receiveSlot = whole_receive;
+				wd.pub.rStartup = fold_startup;
+				wd.pub.rShutdown = fold_noop;
+				wd.pub.rDestroy = fold_noop;
+				wd.pub.mydest = DestTuplestore;
+				wd.fold = every;
+				wd.ok = true;
+				fqd = CreateQueryDesc(kyber_maintain_whole_stmt(k->delta, k->plan, q->nptypes), q->query, GetActiveSnapshot(), InvalidSnapshot, &wd.pub, params, NULL, 0);
+				ExecutorStart(fqd, 0);
+				ExecutorRun(fqd, ForwardScanDirection, 0
+#if PG_VERSION_NUM < 180000
+							,false
+#endif
+					);
+				ExecutorFinish(fqd);
+				ExecutorEnd(fqd);
+				FreeQueryDesc(fqd);
+				kyber_capture_resume(was_capturing, saved_starts);
+				MemoryContextSwitchTo(cxt);
+				check_rerun_limit();
+				if (wd.ok && kyber_whole_fold_end(every))
+				{
+					INSTR_TIME_SET_CURRENT(whole_ended);
+					INSTR_TIME_SUBTRACT(whole_ended, whole_started);
+					whole_us = Max(INSTR_TIME_GET_MICROSEC(whole_ended), 1);
+					whole_folds++;
+				}
+				else
+				{
+					kyber_groups_reset(m->delta->groups);
+					m->delta->whole_over = true;
+					answered = false;
+				}
 			}
 			/* Many keys of one column go to one executor as an array, and each row it returns goes under its own key (group_probed). A group is probed or folded apart. */
 			batch_run = OidIsValid(batch_type) && !kyber_delta_grouped(k->delta) && nprobed >= PROBE_BATCH_MIN;
@@ -11736,10 +11873,17 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 				if (kept != NULL)
 				{
 					TupleTableSlot *row;
+					instr_time	move_started;
+					bool		moved;
+					/* A group that is read because its states are not held, where they would be had every group been read at once: what that read costs counts toward a whole fold (the breaker). */
+					bool		cold = whole_us == 0 && kyber_groups_reads(m->delta->groups, keys[i].key);
 
-					/* The group's aggregates moved by the changes, or made again from its rows where they are not held or a change could not move them. */
-					if (kyber_maintain_apply(kept, m->delta->groups, keys[i].key, visible, kyber_delta_change_keys(ev, visible)))
-						maintained++;
+					/* A group's move, or its fold, is timed apart from the turn it is in: one change's turn is nearly all what a turn costs, and says little of what the thousandth change of a commit adds, or its hundredth group. */
+					INSTR_TIME_SET_CURRENT(move_started);
+					/* The group's aggregates moved by the changes, or made again from its rows where they are not held or a change could not move them. After a whole fold they are the snapshot's already, and a group it did not meet has no row. */
+					moved = whole_us > 0 || kyber_maintain_apply(kept, m->delta->groups, keys[i].key, visible, kyber_delta_change_keys(ev, visible));
+					if (moved)
+						maintained += whole_us > 0 ? 0 : 1;
 					else
 					{
 						QueryDesc  *fqd;
@@ -11761,12 +11905,36 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 						MemoryContextSwitchTo(cxt);
 						folds++;
 					}
-					row = kyber_maintain_row(kept, m->delta->groups, keys[i].key, keys[i].values);
+					row = whole_us > 0 && !kyber_groups_has(m->delta->groups, keys[i].key) ? NULL : kyber_maintain_row(kept, m->delta->groups, keys[i].key, keys[i].values);
 					dest.pub.rStartup(&dest.pub, CMD_SELECT, probed_desc);
 					if (row != NULL)
 						(void) dest.pub.receiveSlot(row, &dest.pub);
 					dest.pub.rShutdown(&dest.pub);
 					MemoryContextSwitchTo(cxt);
+					{
+						instr_time	move_ended;
+
+						INSTR_TIME_SET_CURRENT(move_ended);
+						if (moved)
+							INSTR_TIME_ACCUM_DIFF(moving, move_ended, move_started);
+						else
+							INSTR_TIME_ACCUM_DIFF(folding, move_ended, move_started);
+						if (!moved && cold)
+						{
+							INSTR_TIME_SUBTRACT(move_ended, move_started);
+							m->delta->forgone += INSTR_TIME_GET_MICROSEC(move_ended);
+						}
+					}
+					/* Folds that have taken more than a run would, twice over, with keys still to go: what one costs is known from here, and the turn is a run's. */
+					if (!moved && i + 1 < nprobed && m->delta->run_cost > 0 && INSTR_TIME_GET_MICROSEC(folding) > FOLD_GIVE_UP_RUNS * m->delta->run_cost)
+					{
+						double		each = INSTR_TIME_GET_MICROSEC(folding) / (double) (folds - folds_before);
+
+						m->delta->change_cost = m->delta->change_cost > 0 && each > m->delta->change_cost && m->delta->cost_probes >= 3 ? 0.9 * m->delta->change_cost + 0.1 * each : each;
+						m->delta->cost_probes += (int) (folds - folds_before);
+						answered = false;
+						break;
+					}
 				}
 				else
 				{
@@ -11905,7 +12073,12 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 					m->result->bytes + o->edits.len < kyber_delivery_limit())
 					m->delta->outcome = o;
 				else
+				{
 					m->delta->rerun = true;
+					/* The states were moved to this snapshot all the same: a run that reads at it leaves them standing (delta_register). */
+					if (kept != NULL)
+						m->delta->moved_at = snapshot_number;
+				}
 				MemoryContextSwitchTo(cxt);
 				disarm_rerun_limits();
 				/* Registered once the changes are worked out: a commit it reports sends the query to a run, which lets go of them. */
@@ -11920,6 +12093,11 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 			}
 			turns[nturns].q = m;
 			turns[nturns].nkeys = nprobed;
+			turns[nturns].nchanges = list_length(visible);
+			turns[nturns].nfolds = kept != NULL ? (int) (folds - folds_before) : -1;
+			turns[nturns].move_us = INSTR_TIME_GET_MICROSEC(moving);
+			turns[nturns].fold_us = INSTR_TIME_GET_MICROSEC(folding);
+			turns[nturns].whole_us = whole_us;
 			if (!one_member)
 			{
 				turn_ended = worker_cpu_us();
@@ -11974,8 +12152,27 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 			for (i = 0; i < nturns; i++)
 			{
 				DeltaQuery *d = turns[i].q->delta;
-				double		each = (turns[i].cpu_us + shared) / Max(turns[i].nkeys, 1);
+				double		each;
 
+				/* A whole fold says what one costs, and nothing of a move or of one group's read. */
+				if (turns[i].whole_us > 0)
+				{
+					d->whole_cost = d->whole_cost > 0 && turns[i].whole_us > d->whole_cost ? 0.9 * d->whole_cost + 0.1 * turns[i].whole_us : turns[i].whole_us;
+					continue;
+				}
+				/* A turn that only moved kept states says what a move costs, by the time its moves took, and nothing of what reading a group does. */
+				if (turns[i].nfolds == 0 && turns[i].nchanges > 0)
+				{
+					/* By a turn of many changes: one change's turn is nearly all what a turn costs, and says little of what the thousandth change of a commit adds. */
+					if (turns[i].nchanges >= MOVE_COST_CHANGES)
+					{
+						each = Max(turns[i].move_us, 1) / turns[i].nchanges;
+						d->move_cost = d->move_cost > 0 && each > d->move_cost ? 0.9 * d->move_cost + 0.1 * each : each;
+					}
+					continue;
+				}
+				/* One that read groups again says what a read of one costs, by the time those took; a plan that keeps none, what its keys' probes and its turn did. */
+				each = turns[i].nfolds > 0 ? Max(turns[i].fold_us, 1) / turns[i].nfolds : (turns[i].cpu_us + shared) / Max(turns[i].nkeys, 1);
 				d->change_cost = d->change_cost > 0 && each > d->change_cost ? 0.9 * d->change_cost + 0.1 * each : each;
 				d->cost_probes++;
 			}
@@ -14318,7 +14515,56 @@ run_batch(void)
 			/*
 			 * The breaker: a run costs the same however many commits it answers for, and each key a probe runs for costs its own. Where these keys would cost more than the last run did, it runs: a statement whose run is cheaper than one probe stays on runs, a window whose probe returns more rows than it shows among them. Every sixteenth such turn probes all the same, so that what a probe costs is measured again. It weighs a probe only once three have been measured: a statement's first probes pay for caches warming that its later ones do not, and one of them alone would send a statement whose probes cost what its runs do to runs.
 			 */
-			if (q->delta->change_cost > 0 && q->delta->run_cost > 0 && q->delta->cost_probes >= 3)
+			if (moves_weighed(q))
+			{
+				/*
+				 * A plan that keeps its groups' states, and changes that each say their rows whole: a group whose states are held is moved by its changes alone, for what a move costs, and only a group that is not held is read again. So a commit of thousands of rows is weighed by its moves and by the groups it would read, not by its keys at a probe's price. Until three reads of a group have been measured they are weighed as nothing: the turn reads them, which measures them, and gives up for a run once they have taken FOLD_GIVE_UP_RUNS runs' time, which a table with no index on the grouping columns makes them.
+				 *
+				 * Where reading those groups apart would cost more than a run, it runs, and a run leaves no state: the next such commit meets the same groups unheld, and runs again. What each of those runs cost over the moves it stood in for is counted, and so is what each read of a group not held cost a turn that read it (probe_prepare). Once that is what one read of every group at once costs (a whole fold: the rows a run reads, each handed to its group's states), the turn is that read instead, after which every group that has a row is held and such commits are moves. A commit that comes once pays for a run or its reads; commits that keep coming pay for one whole fold, at most twice what the best choice would have cost them.
+				 */
+				DeltaQuery *d = q->delta;
+				double		moves = list_length(d->changes) * (d->move_cost > 0 ? d->move_cost : MOVE_COST_GUESS);
+				double		cost = moves;
+				const AttrNumber *group_atts;
+				const Oid  *group_types;
+
+				if (!d->whole_due && cost <= d->run_cost)
+				{
+					int			unheld = kyber_delta_count_keys_unheld(q->kept->delta, d->changes, d->groups);
+
+					if (unheld < 0)
+					{
+						d->rerun = true;
+						continue;
+					}
+					if (d->change_cost > 0 && d->cost_probes >= 3)
+						cost += unheld * d->change_cost;
+					if (unheld > 0 && !d->whole_over && kyber_delta_key(q->kept->delta, &group_atts, &group_types) > 0)
+					{
+						if (cost > d->run_cost && !d->weighed)
+							d->forgone += d->run_cost - moves;
+						if (d->forgone >= (d->whole_cost > 0 ? d->whole_cost : WHOLE_FOLD_RUNS * d->run_cost))
+							d->whole_due = true;
+					}
+				}
+				if (d->whole_due)
+				{
+					d->forgone = 0;
+					cost = 0;
+				}
+				if (cost > d->run_cost && (d->weighed ? d->cost_runs : ++d->cost_runs) % 16 != 0)
+				{
+					d->rerun = true;
+					delta_breaks++;
+					if (d->members != NULL)
+						will_probe = true;
+					continue;
+				}
+				if (cost <= d->run_cost)
+					d->cost_runs = 0;
+				d->weighed = true;
+			}
+			else if (q->delta->change_cost > 0 && q->delta->run_cost > 0 && q->delta->cost_probes >= 3)
 			{
 				int			nkeys = 0;
 				bool		any_sec = false;
@@ -15183,6 +15429,7 @@ publish_progress(XLogRecPtr decoded)
 	my_db->maintained = maintained;
 	my_db->folds = folds;
 	my_db->member_seeds = member_seeds;
+	my_db->whole_folds = whole_folds;
 	my_db->probe_ms = probe_ms;
 	my_db->probe_wait_ms = probe_wait_ms;
 	my_db->run_ms = run_ms;

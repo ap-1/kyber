@@ -639,6 +639,52 @@ const workloads: Workload[] = [
     covers: (a, b) => (b.deltas - a.deltas > 200 ? (b.delta_checks - a.delta_checks > 0 ? null : "no delta check ran") : `only ${b.deltas - a.deltas} deltas`),
   },
   {
+    name: "aggregates",
+    // What the worker keeps for a statement's groups: states moved by commits of one row and of hundreds, read again where an inverse declines, let go at a run, made for every group at once, and begun and ended with their groups.
+    db: { "kyber.rerun_max_share": "100", "kyber.delta_check_seconds": "2", "kyber.delta_probation": "0" },
+    stateInQueries: true,
+    async setup(c) {
+      // No index on the grouping column: a read of one group reads the table, so commits over many groups come to a read of every group at once.
+      await c.admin.query("create table lk_g (id int primary key, g int not null, v int not null, amt numeric not null, who text not null)");
+      await c.admin.query("alter table lk_g replica identity full");
+      await c.admin.query("insert into lk_g select x, x % 400, x % 7, (x % 5) + 0.5, 'u' || (x % 9) from generate_series(1, 20000) x");
+      await c.admin.query("analyze lk_g");
+    },
+    async round(c, st) {
+      st.c ??= c.client(4);
+      st.w ??= c.client(4);
+      if (!st.h) {
+        st.h = new Holds();
+        st.h.add("select g, count(*)::int as c, sum(v)::int as s, sum(amt) as a, max(who) as hi from lk_g group by g order by g", []);
+        st.h.add("select g, sum(amt) as a from lk_g group by g order by a desc, g limit 5", []);
+        st.h.add("select count(*)::int as c, avg(amt) as a from lk_g where g < $1", [200]);
+      }
+      await st.h.ensure(st.c);
+      // More changes in one commit than the path takes: a run, which lets every state go.
+      await st.w.query("update lk_g set v = v");
+      await st.h.sync();
+      // Commits over every group, none held: runs, then a read of every group at once, then moves.
+      for (let i = 0; i < 8; i++) {
+        await st.w.query(`update lk_g set v = (v + 1) % 7 where id % 50 = ${i}`);
+        await st.h.sync();
+      }
+      // Groups begin and end, the value with the most decimal places leaves its group, and a maximum leaves.
+      for (let i = 0; i < 10; i++) {
+        await st.w.query(`insert into lk_g values (${100000 + i}, ${1000 + i}, 1, 0.125, 'zz')`);
+        await st.w.query(`insert into lk_g values (${200000 + i}, ${i}, 1, 0.0625, 'zzz')`);
+        await st.h.sync();
+        await st.w.query(`delete from lk_g where id in (${100000 + i}, ${200000 + i})`);
+        await st.h.sync();
+      }
+      // The eight commits of ones, undone: the table is as it was.
+      await st.w.query("update lk_g set v = (v + 6) % 7 where id % 50 < 8");
+      await st.h.sync();
+      return 50;
+    },
+    covers: (a, b) =>
+      b.whole_folds - a.whole_folds < 5 ? `only ${b.whole_folds - a.whole_folds} whole folds` : b.maintained - a.maintained < 1000 ? `only ${b.maintained - a.maintained} group rows from kept states` : b.folds - a.folds < 20 ? `only ${b.folds - a.folds} folds` : null,
+  },
+  {
     name: "tracked",
     db: { "kyber.rerun_max_share": "100", "kyber.delta_check_seconds": "2" },
     stateInQueries: true,
