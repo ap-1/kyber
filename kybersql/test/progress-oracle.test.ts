@@ -39,8 +39,40 @@ describe("awaitTxId's oracle", { skip }, () => {
     await admin.end();
   });
 
+  /**
+   * A term that costs a run about 20 ms on the server under test, past the 10 ms that makes a query expensive: the worker
+   * defers it behind cheap ones to a later batch, and a low share puts it off. A fixed one costs a slow server many times
+   * that, where every restart and every catalog change reruns it for each writer, and the writers' awaits starve.
+   */
+  let heavy: string | undefined;
+  async function calibrate(sql: Postgres): Promise<string> {
+    const term = (n: number) => `(select count(*) > -1 from generate_series(1, ${n}) g where md5(g::text) <> '')`;
+    let n = 20_000;
+    for (let i = 0; i < 4; i++) {
+      const took: number[] = [];
+      for (let j = 0; j < 3; j++) {
+        const started = performance.now();
+        await sql.query(`select ${term(n)}`);
+        took.push(performance.now() - started);
+      }
+      const median = took.sort((a, b) => a - b)[1]!;
+      n = Math.min(1_000_000, Math.max(2_000, Math.round((n * 20) / median)));
+    }
+    return term(n);
+  }
+
+  type Options = { writers: number; ops: number; seed: number; share?: number; restarts?: boolean; signal: AbortSignal };
+  type Outcome = { violations: string[]; awaits: number; proved: number };
+  /** The case running now. One whose test timed out still has writers, so the next waits for them to stop before it drops their tables. */
+  let running: Promise<unknown> = Promise.resolve();
+  function oracle(options: Options): Promise<Outcome> {
+    const run = running.then(() => attempt(options));
+    running = run.catch(() => {});
+    return run;
+  }
+
   /** One run: violations found, each a writer's await that resolved before a live query showed its commit. */
-  async function oracle(options: { writers: number; ops: number; seed: number; share?: number; restarts?: boolean }): Promise<{ violations: string[]; awaits: number; proved: number }> {
+  async function attempt(options: Options): Promise<Outcome> {
     await admin.query(`alter database ${name} set kyber.rerun_max_share = ${options.share ?? 100}`);
     await restart();
     const sql = new Postgres(db, { max: options.writers + 6, connection: { lock_timeout: "5s" } });
@@ -56,14 +88,14 @@ describe("awaitTxId's oracle", { skip }, () => {
       failures.push(e);
       stop = true;
     };
+    options.signal.addEventListener("abort", () => fail(options.signal.reason), { once: true });
     let twoPhase: ReturnType<typeof postgres> | undefined;
     try {
       await sql.query("drop table if exists po_rows, po_side");
       await sql.query("create table po_rows(owner int, k int, v int, primary key (owner, k))");
       await sql.query("create table po_side(owner int primary key, v int)");
       await sql.query(`insert into po_side select g, 0 from generate_series(1, ${options.writers}) g`);
-      // Costs a run about 25 ms on an M-series Mac, past the 10 ms that makes a query expensive: the worker defers it behind cheap ones to a later batch, and a low share puts it off.
-      const heavy = "(select count(*) > -1 from generate_series(1, 100000) g where md5(g::text) <> '')";
+      heavy ??= await calibrate(sql);
       const shared = await sql.watch<{ owner: number; n: number; s: number }>("select owner, count(*)::int as n, coalesce(sum(v), 0)::int as s from po_rows group by owner order by owner");
       // Catalog changes the worker must take in. A dropped column keeps its number, of the 1,600 a table may have, so
       // most rounds set and drop a default, which invalidates the table and spends none.
@@ -203,19 +235,19 @@ describe("awaitTxId's oracle", { skip }, () => {
     }
   }
 
-  test("every writer's await shows its own commit in every live query", { timeout: 600_000 }, async () => {
-    const { violations, awaits, proved } = await oracle({ writers: 6, ops: 30 * scale, seed: Number(process.env.KYBER_ORACLE_SEED ?? 7) });
+  test("every writer's await shows its own commit in every live query", { timeout: 600_000 }, async (t) => {
+    const { violations, awaits, proved } = await oracle({ writers: 6, ops: 30 * scale, seed: Number(process.env.KYBER_ORACLE_SEED ?? 7), signal: t.signal });
     assert.deepEqual(violations, []);
     assert.ok(proved > 0, `none of ${awaits} awaits was answered by a proof`);
   });
 
-  test("and with the worker restarting under them", { timeout: 600_000 }, async () => {
-    const { violations } = await oracle({ writers: 4, ops: 20 * scale, seed: 17, restarts: true });
+  test("and with the worker restarting under them", { timeout: 600_000 }, async (t) => {
+    const { violations } = await oracle({ writers: 4, ops: 20 * scale, seed: 17, restarts: true, signal: t.signal });
     assert.deepEqual(violations, []);
   });
 
-  test("and with queries put off by their share", { timeout: 600_000 }, async () => {
-    const { violations } = await oracle({ writers: 6, ops: 20 * scale, seed: 11, share: 10 });
+  test("and with queries put off by their share", { timeout: 600_000 }, async (t) => {
+    const { violations } = await oracle({ writers: 6, ops: 20 * scale, seed: 11, share: 10, signal: t.signal });
     assert.deepEqual(violations, []);
   });
 
@@ -226,7 +258,7 @@ describe("awaitTxId's oracle", { skip }, () => {
       if (setting === null) return t.skip("kyber was built without -DKYBER_FAULTS, which plants the fault this needs");
       await admin.query(`alter database ${name} set kyber.progress_faults = ${fault}`);
       try {
-        const { violations, awaits, proved } = await oracle({ writers: 6, ops: 30, seed: 13, share });
+        const { violations, awaits, proved } = await oracle({ writers: 6, ops: 30, seed: 13, share, signal: t.signal });
         assert.ok(violations.length > 0, `the planted fault went unnoticed: ${proved} of ${awaits} awaits were answered by a proof`);
       } finally {
         await admin.query(`alter database ${name} reset kyber.progress_faults`);
