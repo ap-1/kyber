@@ -338,11 +338,11 @@ export async function proxy(target: string, announce: boolean, oneFlight = false
   const toStandby = standby ? new URL(standby) : undefined;
   const seen: Record<string, string>[] = [];
   const sockets = new Set<net.Socket>();
-  const server = net.createServer((client) => {
+  const server = net.createServer({ noDelay: true }, (client) => {
     // Which server it goes to is known once its startup packet is read.
     let upstream!: net.Socket;
     const connect = (where: URL) => {
-      upstream = net.connect(Number(where.port || 5432), where.hostname);
+      upstream = net.connect({ port: Number(where.port || 5432), host: where.hostname, noDelay: true });
       for (const s of [client, upstream]) {
         sockets.add(s);
         s.on("error", () => {});

@@ -1912,15 +1912,49 @@ class Server {
   #apply(rows: [string, string, string][], h: PgHandle, epoch: string): Promise<void> {
     const next = this.#applying.then(async () => {
       if (epoch !== this.#epoch) return;
+      // What an earlier read already brought (each read returns bodies in order, from the last it acknowledged) is left out.
+      const fresh = rows.filter(([seq, id]) => id === "0" || id === "-1" || BigInt(seq) > BigInt(this.#after));
+      const bodies: [string, string, Record<string, unknown>][] = [];
+      for (const [seq, id, text] of fresh) {
+        const body = JSON.parse(text) as Record<string, unknown>;
+        if (id !== "-2") {
+          bodies.push([seq, id, body]);
+          continue;
+        }
+        // Subscriptions whose bodies were another's this publication carried, word for word but their numbers:
+        // "<seq> <sub>:<n> <sub>:<n>;<seq> …", each run after the body it names.
+        const at = bodies.length;
+        for (const run of (body.same as string).split(";")) {
+          const [same, ...subs] = run.split(" ");
+          for (const each of subs) {
+            const [sub, n] = each.split(":") as [string, string];
+            bodies.push([seq, sub, { same, n: Number(n), continues: true }]);
+          }
+        }
+        if (bodies.length > at && body.continues !== true) delete bodies[bodies.length - 1]![2].continues;
+      }
+      // Each gets a copy of its own of the body it names, on this page or one before it.
+      for (const [i, [seq, id, alias]] of bodies.entries()) {
+        if (typeof alias.same !== "string") continue;
+        const here = fresh.find(([s, sid]) => s === alias.same && sid !== "-2");
+        const before = here ? undefined : this.#partial.find(([s]) => s === alias.same)?.[2];
+        const named = here ? (JSON.parse(here[2]) as Record<string, unknown>) : before && structuredClone(before);
+        const continues = alias.continues === true ? { continues: true } : {};
+        if (!named || typeof named.same === "string") {
+          bodies[i] = [seq, id, { lost: true, ...continues }];
+          continue;
+        }
+        delete named.continues;
+        bodies[i] = [seq, id, { ...named, n: alias.n, ...continues }];
+      }
       // The worker can write a subscription's first body before this client reads the reply to the
       // kyber.subscribe that made it. A body for an id not known yet waits for the subscriptions
       // being made, rather than being taken for a dropped one's and lost: within a bound, so that
       // a pool every connection of which waits here can still make them.
-      if (this.#making.size > 0 && rows.some(([, id]) => id !== "0" && id !== "-1" && !this.#byId.has(id))) {
+      if (this.#making.size > 0 && bodies.some(([, id]) => id !== "0" && id !== "-1" && !this.#byId.has(id))) {
         await Promise.race([Promise.allSettled([...this.#making]), new Promise((r) => setTimeout(r, MAKING_WAIT_MS).unref())]);
       }
-      const bodies = rows.map(([seq, id, body]) => [seq, id, JSON.parse(body) as Record<string, unknown>] as const);
-      if (rows.some(([, id]) => id !== "0" && id !== "-1")) {
+      if (bodies.some(([, id]) => id !== "0" && id !== "-1")) {
         this.#heard = true;
         this.#makingUntil = undefined;
       }
@@ -1952,7 +1986,6 @@ class Server {
           }
           continue;
         }
-        if (id !== "0" && BigInt(seq) <= BigInt(this.#after)) continue;
         if (id === "0") {
           this.#receive(seq, id, original);
           continue;
@@ -2293,6 +2326,8 @@ class Server {
     }
     const sub = this.#byId.get(id);
     if (!sub) return;
+    // An alias whose body did not reach this client: the query runs again.
+    if (body.lost === true) return this.#repair(sub);
     if (body.warning) return this.#warn(sub, body.warning as { message?: unknown });
     if (typeof body.error === "string") {
       this.#ids.delete(sub);

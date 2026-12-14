@@ -1,6 +1,8 @@
 // KYBER_TEST_PG names a throwaway database on this machine. N clients each hold one live query on a table no
-// one writes, while one writer commits to another table: what the listeners' backends and this process spend.
+// one writes, while one writer commits to another table, which one more client watches, so that each commit has a
+// query to run and a proof to publish: what the listeners' backends, the worker and this process spend.
 import { execFileSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { setTimeout as sleep } from "node:timers/promises";
 import postgres from "../src/index.ts";
 
@@ -10,9 +12,20 @@ const clients = Number(process.env.CLIENTS ?? 50);
 const commits = Number(process.env.COMMITS ?? 5000);
 const admin = postgres(url, { max: 2, onnotice: () => {} });
 
-/** CPU seconds a process has used, from ps. */
+/** CPU seconds the processes have used: from /proc on Linux, whose ps counts whole seconds, and from ps elsewhere. */
 function cpu(pids: number[]): number {
   if (pids.length === 0) return 0;
+  if (process.platform === "linux") {
+    const tick = Number(execFileSync("getconf", ["CLK_TCK"]).toString().trim());
+    return pids.reduce((sum, pid) => {
+      try {
+        const fields = readFileSync(`/proc/${pid}/stat`, "utf8").replace(/^.*\) /, "").split(" ");
+        return sum + (Number(fields[11]) + Number(fields[12])) / tick;
+      } catch {
+        return sum;
+      }
+    }, 0);
+  }
   const out = execFileSync("ps", ["-o", "time=", "-p", pids.join(",")]).toString().trim().split("\n");
   return out.reduce((sum, t) => {
     const parts = t.trim().split(":").map(Number);
@@ -30,8 +43,11 @@ try {
     sqls.push(sql);
     await sql`select id from listen_quiet where id = ${i}`.watch();
   }
+  const watcher = postgres(url, { max: 1, onnotice: () => {}, connection: { application_name: "listen_watcher" } });
+  sqls.push(watcher);
+  await watcher`select count(*)::int as n from listen_busy`.watch();
   await sleep(500);
-  const listeners = (await admin<{ pid: number }[]>`select pid from pg_stat_activity where query like '%kyber.next%' and pid <> pg_backend_pid()`).map((r) => r.pid);
+  const listeners = (await admin<{ pid: number }[]>`select pid from pg_stat_activity where query like '%kyber.next%' and application_name <> 'listen_watcher' and pid <> pg_backend_pid()`).map((r) => r.pid);
   const [worker] = await admin<{ pid: number }[]>`select pid from pg_stat_activity where backend_type like 'kyber%' and datname = current_database()`;
   const pids = [...listeners, ...(worker ? [worker.pid] : [])];
   const before = { listeners: cpu(listeners), worker: worker ? cpu([worker.pid]) : 0, client: process.cpuUsage() };

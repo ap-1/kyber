@@ -7799,6 +7799,9 @@ typedef struct SharedBody
 	dsa_pointer text;
 	Size		len;
 	int64		n;
+	bool		hashed;			/* body and digest hashed, for aliases */
+	KyberRowHash body_hash;
+	KyberRowHash tail_hash;
 } SharedBody;
 
 #define NO_SHARED_BODY {InvalidDsaPointer, 0, 0}
@@ -7808,6 +7811,183 @@ release_body(SharedBody *shared)
 {
 	kyber_text_let_go(shared->text, shared->len);
 	shared->text = InvalidDsaPointer;
+}
+
+
+/* A channel, as its subscriptions name it. */
+typedef struct ChannelOf
+{
+	int64		channel;
+	Oid			owner;
+} ChannelOf;
+
+/*
+ * The result bodies queued to each channel since the last wake, by their text but for the delivery number: another
+ * query's body the same word for word goes as an alias, which the client reads as that body with its own number. Both
+ * are in one publication, sealed together. A body is known by the keyed SipHash-128 of its text and of its digest, which
+ * the diff already trusts to tell rows apart, so nothing of its text is kept.
+ */
+typedef struct AliasKey
+{
+	ChannelOf	channel;
+	uint64		lease;
+	KyberRowHash body;
+	KyberRowHash tail;
+} AliasKey;
+typedef struct AliasEntry
+{
+	AliasKey	key;
+	int64		seq;
+} AliasEntry;
+static HTAB *aliases = NULL;
+static MemoryContext alias_cxt = NULL;
+
+/* The bodies one wake keeps for aliases, past which they go whole: an entry is 72 bytes, under the worker's budget. */
+#define ALIAS_MAX_BODIES 16384
+
+/*
+ * A channel's aliases until the wake, which queues them as one body under subscription -2 just before it seals:
+ * {"same":"<seq> <sub>:<n> <sub>:<n>;<seq> <sub>:<n>"}, each run of subscriptions after the body they name.
+ */
+typedef struct ChannelAliases
+{
+	ChannelOf	key;
+	uint64		lease;
+	int64		last;			/* the body the list's last run names */
+	StringInfoData list;
+} ChannelAliases;
+static HTAB *channel_aliases = NULL;
+
+static void
+alias_key(AliasKey *key, const Sub *s, const char *body, const char *tail, SharedBody *one)
+{
+	if (!one->hashed)
+	{
+		one->body_hash = kyber_row_hash(body, strlen(body));
+		one->tail_hash = kyber_row_hash(tail, strlen(tail));
+		one->hashed = true;
+	}
+	memset(key, 0, sizeof(*key));
+	key->channel.channel = s->channel;
+	key->channel.owner = s->owner;
+	key->lease = s->lease;
+	key->body = one->body_hash;
+	key->tail = one->tail_hash;
+}
+
+static int64
+alias_of(const AliasKey *key)
+{
+	AliasEntry *e;
+
+	if (aliases == NULL)
+		return 0;
+	e = hash_search(aliases, key, HASH_FIND, NULL);
+	return e != NULL ? e->seq : 0;
+}
+
+static void
+alias_note(const AliasKey *key, int64 seq)
+{
+	AliasEntry *e;
+	bool		found;
+
+	if (alias_cxt == NULL)
+		alias_cxt = AllocSetContextCreate(worker_cxt, "kyber aliases", ALLOCSET_DEFAULT_SIZES);
+	if (aliases == NULL)
+	{
+		HASHCTL		ctl;
+
+		ctl.keysize = sizeof(AliasKey);
+		ctl.entrysize = sizeof(AliasEntry);
+		ctl.hcxt = alias_cxt;
+		aliases = hash_create("kyber aliases", 64, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+	}
+	if (hash_get_num_entries(aliases) >= ALIAS_MAX_BODIES)
+		return;
+	e = hash_search(aliases, key, HASH_ENTER, &found);
+	if (!found)
+		e->seq = seq;
+}
+
+/* Puts a subscription on its channel's list for the wake, as body `same` with number `n`. */
+static KyberQueued
+alias_queue(const Sub *s, int64 same, int64 n)
+{
+	ChannelOf	key;
+	ChannelAliases *e;
+	bool		found;
+	MemoryContext old;
+
+	memset(&key, 0, sizeof(key));
+	key.channel = s->channel;
+	key.owner = s->owner;
+	if (channel_aliases == NULL)
+	{
+		HASHCTL		ctl;
+
+		ctl.keysize = sizeof(ChannelOf);
+		ctl.entrysize = sizeof(ChannelAliases);
+		ctl.hcxt = alias_cxt;
+		channel_aliases = hash_create("kyber channel aliases", 64, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+	}
+	e = hash_search(channel_aliases, &key, HASH_ENTER, &found);
+	old = MemoryContextSwitchTo(alias_cxt);
+	if (!found)
+	{
+		e->lease = s->lease;
+		e->last = 0;
+		initStringInfo(&e->list);
+	}
+	/* A subscription of another lease is gone, as kyber_channel_queue would find it. */
+	if (e->lease != s->lease)
+	{
+		MemoryContextSwitchTo(old);
+		return KYBER_GONE;
+	}
+	if (e->last != same)
+	{
+		if (e->list.len > 0)
+			appendStringInfoChar(&e->list, ';');
+		kyber_append_int(&e->list, same);
+		e->last = same;
+	}
+	appendStringInfoChar(&e->list, ' ');
+	kyber_append_int(&e->list, s->id);
+	appendStringInfoChar(&e->list, ':');
+	kyber_append_int(&e->list, n);
+	MemoryContextSwitchTo(old);
+	return KYBER_QUEUED;
+}
+
+/*
+ * Queues each channel's aliases, after every body they name, before the wake seals them into one publication. One that
+ * no longer fits takes its channel's subscriptions with it, as a body past a channel's room does: its client subscribes
+ * again.
+ */
+static void
+alias_flush(void)
+{
+	HASH_SEQ_STATUS seq;
+	ChannelAliases *e;
+
+	if (channel_aliases == NULL)
+		return;
+	hash_seq_init(&seq, channel_aliases);
+	while ((e = hash_seq_search(&seq)) != NULL)
+	{
+		StringInfoData b;
+		dsa_pointer text = InvalidDsaPointer;
+
+		initStringInfo(&b);
+		appendStringInfoString(&b, "{\"same\":\"");
+		appendBinaryStringInfo(&b, e->list.data, e->list.len);
+		appendStringInfoString(&b, "\"}");
+		(void) kyber_channel_queue(e->key.channel, e->key.owner, e->lease, (int64) pg_atomic_fetch_add_u64(&shared->next_id, 1), -2, b.data, b.len, false, &text);
+		if (DsaPointerIsValid(text))
+			kyber_text_let_go(text, b.len);
+		pfree(b.data);
+	}
 }
 
 /*
@@ -7822,7 +8002,37 @@ deliver(Sub *s, const char *body, LiveResult *result, bool first, SharedBody *on
 	int64		n = s->delivered + 1;
 	int64		seq = (int64) pg_atomic_fetch_add_u64(&shared->next_id, 1);
 	KyberQueued queued;
+	StringInfoData tail;
+	AliasKey	key;
 
+	initStringInfo(&tail);
+	if (result)
+	{
+		/* "digest":"<rows>:<xor>:<first>:<last>", each hash in 16 hexadecimal digits */
+		appendStringInfoString(&tail, ",\"digest\":\"");
+		kyber_append_int(&tail, result->nrows);
+		appendStringInfoChar(&tail, ':');
+		kyber_append_hex16(&tail, result->xor);
+		appendStringInfoChar(&tail, ':');
+		kyber_append_hex16(&tail, result->first);
+		appendStringInfoChar(&tail, ':');
+		kyber_append_hex16(&tail, result->last);
+		appendStringInfoChar(&tail, '"');
+		/* Another query's result on this channel since the last wake, word for word but its number: this one names it. */
+		alias_key(&key, s, body, tail.data, one);
+		{
+			int64		same = alias_of(&key);
+
+			if (same != 0)
+			{
+				pfree(tail.data);
+				queued = alias_queue(s, same, n);
+				if (queued == KYBER_QUEUED)
+					s->delivered++;
+				return queued;
+			}
+		}
+	}
 	if (DsaPointerIsValid(one->text) && one->n != n)
 		release_body(one);
 	if (DsaPointerIsValid(one->text))
@@ -7835,19 +8045,7 @@ deliver(Sub *s, const char *body, LiveResult *result, bool first, SharedBody *on
 		appendStringInfoString(&b, body);
 		appendStringInfoString(&b, ",\"n\":");
 		kyber_append_int(&b, n);
-		if (result)
-		{
-			/* "digest":"<rows>:<xor>:<first>:<last>", each hash in 16 hexadecimal digits */
-			appendStringInfoString(&b, ",\"digest\":\"");
-			kyber_append_int(&b, result->nrows);
-			appendStringInfoChar(&b, ':');
-			kyber_append_hex16(&b, result->xor);
-			appendStringInfoChar(&b, ':');
-			kyber_append_hex16(&b, result->first);
-			appendStringInfoChar(&b, ':');
-			kyber_append_hex16(&b, result->last);
-			appendStringInfoChar(&b, '"');
-		}
+		appendStringInfoString(&b, tail.data);
 		appendStringInfoChar(&b, '}');
 		queued = kyber_channel_queue(s->channel, s->owner, s->lease, seq, s->id, b.data, b.len, first, &one->text);
 		one->len = b.len;
@@ -7855,7 +8053,12 @@ deliver(Sub *s, const char *body, LiveResult *result, bool first, SharedBody *on
 		pfree(b.data);
 	}
 	if (queued == KYBER_QUEUED)
+	{
 		s->delivered++;
+		if (result)
+			alias_note(&key, seq);
+	}
+	pfree(tail.data);
 	return queued;
 }
 
@@ -8031,7 +8234,18 @@ can_run(LiveQuery *q)
 static void
 wake_clients(void)
 {
-	if (!kyber_channels_wake())
+	bool		woke;
+
+	alias_flush();
+	woke = kyber_channels_wake();
+	/* What was queued is published: an alias names only a body of its own publication. */
+	if (alias_cxt != NULL)
+	{
+		MemoryContextReset(alias_cxt);
+		aliases = NULL;
+		channel_aliases = NULL;
+	}
+	if (!woke)
 		return;
 	/* Progress listeners sleep here for deliveries as well as commits with no delivery. */
 	ConditionVariableBroadcast(&my_db->cv);

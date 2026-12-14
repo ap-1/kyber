@@ -125,10 +125,10 @@ describe("a live query's handle", { skip }, () => {
         head.writeInt32BE(fields.length + 4, 1);
         s.end(Buffer.concat([head, fields]));
       });
-    const proxy = createServer((s) => {
+    const proxy = createServer({ noDelay: true }, (s) => {
       s.on("error", () => {});
       if (refusing) return void recovering(s);
-      const up = connect(Number(server.port || 5432), server.hostname || "127.0.0.1");
+      const up = connect({ port: Number(server.port || 5432), host: server.hostname || "127.0.0.1", noDelay: true });
       up.on("error", () => s.destroy());
       s.pipe(up).pipe(s);
       for (const x of [s, up]) {

@@ -62,8 +62,8 @@ describe("awaitTxId's oracle", { skip }, () => {
       await sql.query("create table po_rows(owner int, k int, v int, primary key (owner, k))");
       await sql.query("create table po_side(owner int primary key, v int)");
       await sql.query(`insert into po_side select g, 0 from generate_series(1, ${options.writers}) g`);
-      // Costs a run about 10 ms or more: the worker defers it behind cheap ones to a later batch, and a low share puts it off.
-      const heavy = "(select count(*) > -1 from generate_series(1, 20000) g where md5(g::text) <> '')";
+      // Costs a run about 25 ms on an M-series Mac, past the 10 ms that makes a query expensive: the worker defers it behind cheap ones to a later batch, and a low share puts it off.
+      const heavy = "(select count(*) > -1 from generate_series(1, 100000) g where md5(g::text) <> '')";
       const shared = await sql.watch<{ owner: number; n: number; s: number }>("select owner, count(*)::int as n, coalesce(sum(v), 0)::int as s from po_rows group by owner order by owner");
       // Catalog changes the worker must take in. A dropped column keeps its number, of the 1,600 a table may have, so
       // most rounds set and drop a default, which invalidates the table and spends none.

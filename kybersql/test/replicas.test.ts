@@ -355,8 +355,8 @@ describe("a primary and two read replicas", { skip }, () => {
   test("the postgres.js-compatible sql: a lost replica connection leaves the read to the primary, and an abort during a replica's checks keeps it off the primary", { timeout: 60_000 }, async () => {
     // A proxy in front of replica a, whose connections are cut as a network would cut them: no error from the server, the socket gone.
     const sockets = new Set<Socket>();
-    const proxy = createServer((s) => {
-      const up = connect(aPort, "127.0.0.1");
+    const proxy = createServer({ noDelay: true }, (s) => {
+      const up = connect({ port: aPort, host: "127.0.0.1", noDelay: true });
       s.pipe(up).pipe(s);
       for (const x of [s, up]) {
         sockets.add(x);

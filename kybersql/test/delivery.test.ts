@@ -343,7 +343,9 @@ describe("delivery in shared memory", { skip }, () => {
     })();
     try {
       // Each pass writes a body to the channel: answered at the first one, the call would come back before the pass that takes in its ask, every time.
-      for (let i = 0; i < 20; i++) {
+      // Twenty calls at least, and on until the writer has committed past twenty times, however fast the calls are answered.
+      for (let i = 0; i < 20 || n <= 20; i++) {
+        assert.ok(i < 2000, `the writer wrote ${n} times in ${i} calls`);
         const [{ pos }] = (await sql.query<{ pos: string }>("select kyber.position()::text as pos")) as [{ pos: string }];
         const rows = await sql.query<{ seq: string; sub: string; body: string }>("select seq::text, sub::text, body from kyber.next($1, $2, 30000, $3, $4::pg_lsn)", [channel, from, String(epoch), pos]);
         const last = rows.at(-1)!;
@@ -357,7 +359,6 @@ describe("delivery in shared memory", { skip }, () => {
       stop = true;
       await writing;
     }
-    assert.ok(n > 20, `the writer wrote ${n} times`);
   });
 
   test("a subscription follows its transaction: rolled back it never was, and its first result shows what the commit wrote", async () => {

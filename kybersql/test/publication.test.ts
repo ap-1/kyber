@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import net from "node:net";
 import { test } from "node:test";
 import { Postgres, type LiveQuery } from "../src/index.ts";
 import { faults } from "../src/live.ts";
@@ -137,5 +138,80 @@ test("a transaction that writes two tables reaches both queries' handles before 
   } finally {
     faults.body = undefined;
     await db.end();
+  }
+});
+
+test("queries on one client whose results are the same text receive it once, and each has its own copy", { skip }, async () => {
+  // The server's bytes to the watching client, counted on the way.
+  const target = new URL(url!);
+  let received = 0;
+  const counter = net.createServer({ noDelay: true }, (client) => {
+    const server = net.connect({ port: Number(target.port || 5432), host: target.hostname, noDelay: true });
+    client.on("data", (d) => server.write(d));
+    server.on("data", (d: Buffer) => {
+      received += d.length;
+      client.write(d);
+    });
+    const end = () => {
+      client.destroy();
+      server.destroy();
+    };
+    client.on("close", end).on("error", end);
+    server.on("close", end).on("error", end);
+  });
+  await new Promise<void>((resolve) => counter.listen(0, "127.0.0.1", resolve));
+  const counted = new URL(url!);
+  counted.hostname = "127.0.0.1";
+  counted.port = String((counter.address() as net.AddressInfo).port);
+  const db = new Postgres(url!, { max: 2 });
+  const watcher = new Postgres(counted.toString(), { max: 2 });
+  try {
+    await db.query("drop table if exists pub_same");
+    await db.query("create table pub_same(id integer primary key, title text not null)");
+    await db.query("insert into pub_same select g, repeat('x', 2000) from generate_series(1, 3) g");
+    // Forty statements with a parameter each, so forty subscriptions: thirty whose results are the same and ten whose are not.
+    const text = "select id, title from pub_same where id <= $2 and $1::int >= 0 order by id";
+    let heard = 0;
+    let wake = () => {};
+    const handles = await Promise.all(
+      Array.from({ length: 40 }, (_, i) =>
+        watcher.watch<{ id: number; title: string }>(text, [i, i < 30 ? 3 : 2], {
+          onValue() {
+            heard++;
+            wake();
+          },
+        }),
+      ),
+    );
+    const check = async () => {
+      const all = await db.query<{ id: number; title: string }>("select id, title from pub_same order by id");
+      for (const [i, h] of handles.entries()) assert.deepEqual(h.data, all.slice(0, i < 30 ? 3 : 2), `query ${i}`);
+    };
+    // Every row, then one row of all forty, then one row of the thirty only: each a commit whose changes are the same for every query it reaches.
+    const writes: [string, number][] = [
+      ["update pub_same set title = repeat('y', 2000)", 40],
+      ["update pub_same set title = repeat('z', 2000) where id = 1", 40],
+      ["update pub_same set title = repeat('w', 2000) where id = 3", 30],
+    ];
+    for (const [write, reached] of writes) {
+      heard = 0;
+      const all = new Promise<void>((resolve) => (wake = () => heard === reached && resolve()));
+      const before = received;
+      const x = (await db.query<{ x: string }>(`with w as (${write} returning 1) select pg_current_xact_id()::text as x`))[0]!.x;
+      await all;
+      const bytes = received - before;
+      // Sent to each query, the thirty's changes are 30 × 6 kB and more: once, with twenty-nine names of it, is a small part of that.
+      assert.ok(bytes < 16_000, `${write} took ${bytes} bytes`);
+      await Promise.all(handles.map((h) => h.awaitTxId(x)));
+      await check();
+    }
+    // A handle's rows are its own.
+    handles[0]!.data[0]!.title = "mine";
+    assert.notEqual(handles[1]!.data[0]!.title, "mine");
+    await Promise.all(handles.map((h) => h.close()));
+  } finally {
+    await watcher.end();
+    await db.end();
+    counter.close();
   }
 });

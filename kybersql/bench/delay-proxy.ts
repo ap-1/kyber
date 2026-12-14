@@ -7,8 +7,8 @@ const [listen, target] = process.argv.slice(2).map(Number);
 const delay = Number(process.env.DELAY_MS ?? 2);
 if (!listen || !target) throw new Error("usage: delay-proxy.ts <listen port> <target port>");
 net
-  .createServer((client) => {
-    const server = net.connect(target!, "127.0.0.1");
+  .createServer({ noDelay: true }, (client) => {
+    const server = net.connect({ port: target!, host: "127.0.0.1", noDelay: true });
     client.on("data", (chunk) => setTimeout(() => server.write(chunk), delay));
     server.on("data", (chunk) => client.write(chunk));
     const end = () => {

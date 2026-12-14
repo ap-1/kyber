@@ -248,6 +248,13 @@ Results and requests travel through shared memory, never a table (`extension/src
 
 On one channel, every handle receiving a result from that snapshot has its new `data` before the first change handler runs. Even if the results take several reads, the driver holds them together: every body but the last says `"continues":true`. A lost lease or a new worker discards a partial batch. A query put off, a result being repaired and a query run in another batch have their own turn. A batch ends after 50 ms, and before an expensive query once others have run, so two queries one commit reached can land in two. On a standby each run has its own snapshot.
 
+Queries on one channel whose bodies from a snapshot are the same text, but for their numbers, share one. The worker queues the first. A last body for sub `-2` names it for each of the others, `{"same":"<seq> <sub>:<n> <sub>:<n>"}`, and the driver gives each of them its own copy with its own number. Bytes from the server for one write to a row that 100 live queries read, each with its own parameter, on a quiet 8-core VM (`kybersql/bench/dedup.ts`):
+
+| Clients | Every body whole | Shared |
+| --- | --- | --- |
+| 1 | 17,839 | 1,162 |
+| 10 | 20,180 | 5,530 |
+
 For a list and count that must always agree, even if one would run alone, watch one statement:
 
 ```ts

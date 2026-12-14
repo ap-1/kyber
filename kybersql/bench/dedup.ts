@@ -10,10 +10,11 @@ if (!url) throw new Error("Set KYBER_TEST_PG to a throwaway database");
 const writes = Number(process.env.WRITES ?? 20);
 const target = new URL(url);
 
-// The watching clients connect through this, which counts what the server sends them.
+// The watching clients connect through this, which counts what the server sends them. Without noDelay, the last
+// segment of a reply waits for the client's delayed acknowledgement of the one before, 40 ms on Linux.
 let received = 0;
-const proxy = net.createServer((client) => {
-  const server = net.connect(Number(target.port || 5432), target.hostname);
+const proxy = net.createServer({ noDelay: true }, (client) => {
+  const server = net.connect({ port: Number(target.port || 5432), host: target.hostname, noDelay: true });
   client.on("data", (d) => server.write(d));
   server.on("data", (d: Buffer) => {
     received += d.length;
