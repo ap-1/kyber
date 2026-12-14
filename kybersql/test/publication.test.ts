@@ -188,20 +188,21 @@ test("queries on one client whose results are the same text receive it once, and
       for (const [i, h] of handles.entries()) assert.deepEqual(h.data, all.slice(0, i < 30 ? 3 : 2), `query ${i}`);
     };
     // Every row, then one row of all forty, then one row of the thirty only: each a commit whose changes are the same for every query it reaches.
-    const writes: [string, number][] = [
-      ["update pub_same set title = repeat('y', 2000)", 40],
-      ["update pub_same set title = repeat('z', 2000) where id = 1", 40],
-      ["update pub_same set title = repeat('w', 2000) where id = 3", 30],
+    // Each with the bytes of the rows it changes, sent to every query it reaches.
+    const writes: [string, number, number][] = [
+      ["update pub_same set title = repeat('y', 2000)", 40, 30 * 3 * 2000 + 10 * 2 * 2000],
+      ["update pub_same set title = repeat('z', 2000) where id = 1", 40, 40 * 2000],
+      ["update pub_same set title = repeat('w', 2000) where id = 3", 30, 30 * 2000],
     ];
-    for (const [write, reached] of writes) {
+    for (const [write, reached, each] of writes) {
       heard = 0;
       const all = new Promise<void>((resolve) => (wake = () => heard === reached && resolve()));
       const before = received;
       const x = (await db.query<{ x: string }>(`with w as (${write} returning 1) select pg_current_xact_id()::text as x`))[0]!.x;
       await all;
       const bytes = received - before;
-      // Sent to each query, the thirty's changes are 30 × 6 kB and more: once, with twenty-nine names of it, is a small part of that.
-      assert.ok(bytes < 16_000, `${write} took ${bytes} bytes`);
+      // Shared, a body goes once for each batch the forty run in: a slow server's batch stops at its time cap partway through them, and the rest run in the next.
+      assert.ok(bytes < each / 4, `${write} took ${bytes} bytes, against ${each} sent to every query`);
       await Promise.all(handles.map((h) => h.awaitTxId(x)));
       await check();
     }
