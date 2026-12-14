@@ -114,6 +114,7 @@ extern char *kyber_clock_literal(Query *parse, const char *source);
 extern char *kyber_sql_body_clock_literal(const char *source);
 extern void kyber_capture_snapshot(StringInfo readset);
 extern void kyber_capture_others(StringInfo readset, const Oid *driving, int ndriving);
+extern List *kyber_capture_relids(const Oid *except, int nexcept);
 extern int kyber_capture_scans(const Oid *relids, int nrelids);
 extern void kyber_capture_count_starts(bool on);
 extern int	kyber_capture_hold_starts(void);

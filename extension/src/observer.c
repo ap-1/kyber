@@ -3828,6 +3828,28 @@ kyber_capture_others(StringInfo readset, const Oid *driving, int ndriving)
 		capture_rels(readset, driving, ndriving);
 }
 
+/* The relations the capture under way has read but these, each once. */
+List *
+kyber_capture_relids(const Oid *except, int nexcept)
+{
+	List	   *out = NIL;
+	ListCell   *lc;
+
+	if (!capturing)
+		return NIL;
+	foreach(lc, cap_rels)
+	{
+		CapRel	   *rel = lfirst(lc);
+		int			ex;
+
+		for (ex = 0; ex < nexcept && except[ex] != rel->relid; ex++)
+			;
+		if (ex == nexcept)
+			out = list_append_unique_oid(out, rel->relid);
+	}
+	return out;
+}
+
 /* How many scans of one of these relations have started in this capture, a function's body's among them: the most of any. */
 int
 kyber_capture_scans(const Oid *relids, int nrelids)

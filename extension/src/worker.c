@@ -2260,6 +2260,9 @@ typedef struct LiveQuery
 	int			nwatched_rels;
 } LiveQuery;
 
+/* The most tables a query's probes may have read since its last run that the ring holds no keys of (DeltaQuery.ring_probed): past them, its turn is a run's. */
+#define RING_PROBED_MAX 16
+
 /*
  * What a query on the delta path holds beyond any other, out of its own memory so that a query off
  * the path pays nothing for it, and one on it pays for no block of its own.
@@ -2272,6 +2275,8 @@ typedef struct DeltaQuery
 	List	   *sec_changes[KYBER_DELTA_MAX_SEC];	/* pending KyberChanges on each secondary joined table */
 	dlist_head	ring_keys;		/* Gear 2: RingKeyEntry nodes owned by this query */
 	dlist_head	ring_rels;		/* Gear 2: RingRelRef nodes owned by this query */
+	Oid			ring_probed[RING_PROBED_MAX];	/* Gear 2: tables beside its driving tables that its probes read since its last run (ring_delta_note_probed) */
+	int			nring_probed;
 	struct DeltaOutcome *outcome;	/* the result with the commits this batch's snapshot shows applied */
 	float8		change_cost;	/* what probing one key has cost it, in microseconds of the worker's CPU, at its least of late: for a plan that keeps its groups' states, what reading a group again has */
 	float8		move_cost;		/* what one change has cost a turn that moved kept states and read no group, likewise */
@@ -2726,10 +2731,12 @@ typedef struct RingRelRef
 {
 	Oid			relid;
 	LiveQuery  *q;
-	int			sec_idx;		/* -1 for driving, 0..nsec-1 for secondary */
+	int			sec_idx;		/* -1 for driving, 0..nsec-1 for secondary, RING_SEC_PROBED for a table its probes read (ring_delta_note_probed) */
 	dlist_node	rnode;			/* in RingRelBucket.refs */
 	dlist_node	qnode;			/* in DeltaQuery.ring_rels */
 } RingRelRef;
+
+#define RING_SEC_PROBED (-2)
 
 static HTAB *ring_delta_keys = NULL;
 static HTAB *ring_delta_rels = NULL;
@@ -2805,6 +2812,71 @@ ring_delta_add_rel(LiveQuery *q, Oid relid, int sec_idx)
 	dlist_push_head(&q->delta->ring_rels, &r->qnode);
 }
 
+/* Whether q's probes read relid since its last run (ring_delta_note_probed). */
+static bool
+ring_delta_probed(LiveQuery *q, Oid relid)
+{
+	DeltaQuery *d = q->delta;
+
+	for (int i = 0; d != NULL && i < d->nring_probed; i++)
+		if (d->ring_probed[i] == relid)
+			return true;
+	return false;
+}
+
+/*
+ * A table beside its driving tables that a probe of q read. A run's WatchLocks cover what that run
+ * read, and a probe records none, so what a probe read for a key no run had (a partner its filter
+ * refused, a sublink's table under a value no run read, a table a policy or a function reads) would
+ * change unheard. Until its next run records them, every change to the table reaches q: a joined
+ * table's by its key as ever, any other's as a run. False where q holds as many as it may.
+ */
+static bool
+ring_delta_note_probed(LiveQuery *q, Oid relid)
+{
+	DeltaQuery *d = q->delta;
+
+	if (ring_delta_probed(q, relid))
+		return true;
+	if (d->nring_probed == RING_PROBED_MAX)
+		return false;
+	d->ring_probed[d->nring_probed++] = relid;
+	ring_delta_ensure();
+	ring_delta_add_rel(q, relid, RING_SEC_PROBED);
+	return true;
+}
+
+/* As ring_delta_note_probed, for the tables the capture under way read beside q's driving tables. */
+static bool
+ring_delta_note_captured(LiveQuery *q, const Oid *driving, int ndriving)
+{
+	List	   *rels = kyber_capture_relids(driving, ndriving);
+	ListCell   *lc;
+	bool		ok = true;
+
+	foreach(lc, rels)
+		if (!(ok = ring_delta_note_probed(q, lfirst_oid(lc))))
+			break;
+	list_free(rels);
+	return ok;
+}
+
+/* As ring_delta_note_probed, for every table of p's secondaries: what a probe that captures nothing may have read. */
+static bool
+ring_delta_note_secondaries(LiveQuery *q, DeltaPlan *p)
+{
+	for (int s = 0; s < kyber_delta_nsec(p); s++)
+	{
+		const Oid  *srels;
+		int			nsrels = kyber_delta_sec_rels(p, s, &srels);
+
+		for (int j = 0; j < nsrels; j++)
+			if (!ring_delta_note_probed(q, srels[j]))
+				return false;
+	}
+	return true;
+}
+
 static void
 ring_delta_add_key(LiveQuery *q, Oid relid, uint64 h)
 {
@@ -2855,9 +2927,11 @@ ring_delta_reindex(LiveQuery *q)
 	if (!using_core_ring || q->delta == NULL)
 		return;
 	ring_delta_unindex(q);
+	ring_delta_ensure();
+	for (i = 0; i < q->delta->nring_probed; i++)
+		ring_delta_add_rel(q, q->delta->ring_probed[i], RING_SEC_PROBED);
 	if (r == NULL || r->keys == NULL || q->kept == NULL || q->kept->delta == NULL)
 		return;
-	ring_delta_ensure();
 	p = q->kept->delta;
 	nrels = kyber_delta_driving(p, &rels);
 	initStringInfo(&text);
@@ -4457,7 +4531,8 @@ core_ring_try_delta(LiveQuery *q, const KyberRingTxnHeader *hdr, const char *cha
 		{
 			if (kyber_delta_is_toast(plan, ch.relid))
 				continue;
-			if (is_watched)
+			/* A table it reads beside its driving and joined tables, as its last run did or a probe has since: a run answers it. */
+			if (is_watched || ring_delta_probed(q, ch.relid))
 				return false;
 			continue;
 		}
@@ -4593,6 +4668,13 @@ core_ring_delta_key_hits(const KyberRingTxnHeader *hdr, const char *changes_ptr,
 				DeltaPlan  *dp = ref->q->kept ? ref->q->kept->delta : NULL;
 				int			t;
 
+				/* A table its probes read since its last run: every change to it reaches the query. */
+				if (ref->sec_idx == RING_SEC_PROBED)
+				{
+					if (ring_delta_probed(ref->q, ch.relid))
+						ring_qid_add(extra_qids, ref->q->id, ring_dispatch_cxt);
+					continue;
+				}
 				if (dp == NULL)
 				{
 					ring_qid_add(extra_qids, ref->q->id, ring_dispatch_cxt);
@@ -7212,6 +7294,9 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 					int			wi;
 
 					(void) KyberWatchCommitRecord((uint64) q->id, MyDatabaseId, &wrels, &nwrels);
+					/* Its WatchLocks now cover what this run read, which is everything its result depends on. */
+					if (q->delta)
+						q->delta->nring_probed = 0;
 					if (q->watched_rels)
 					{
 						pfree(q->watched_rels);
@@ -9258,6 +9343,11 @@ delta_finish(LiveQuery *q, Snapshot snap)
 	/* Changes still waiting are a run's to answer once it leaves, the query still dirty for them. */
 	if (shed)
 	{
+#if HAVE_KYBER_CORE
+		/* What its probes read since its last run would go unheard off the path, which only a run's WatchLocks cover: one comes. */
+		if (d->nring_probed > 0)
+			mark_dirty(q);
+#endif
 		drop_seeds(r, true);
 		q->seeds_over = true;
 		delta_leave(q);
@@ -9715,6 +9805,11 @@ eager_due(LiveQuery *q)
 
 	if (p == NULL || kyber_delta_members <= 0 || (d->eager_plan == p && d->eager_gen == kyber_delta_gen(p)))
 		return false;
+#if HAVE_KYBER_CORE
+	/* The ring holds every old row whole, and a sublink's changes there run: no map is read. */
+	if (using_core_ring)
+		return false;
+#endif
 	if (d->members == NULL && !d->want_members && !d->members_full && kyber_delta_remembers(p))
 		return true;
 	if (!d->want_corr && !d->corr_full)
@@ -10786,6 +10881,9 @@ run_family(FamilyMember *members, int n, MemoryContext results, instr_time batch
 					int			wi;
 
 					(void) KyberWatchCommitRecord((uint64) q->id, MyDatabaseId, &wrels, &nwrels);
+					/* Its WatchLocks now cover what this run read, which is everything its result depends on. */
+					if (q->delta)
+						q->delta->nring_probed = 0;
 					for (wi = 0; wi < nwrels; wi++)
 					{
 						Relation	wrel = try_relation_open(wrels[wi], AccessShareLock);
@@ -12092,6 +12190,11 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 								}
 							}
 						}
+#if HAVE_KYBER_CORE
+						/* On the ring a secondary probe captures nothing: it may have read any of the statement's other tables, and a function's own executor may have read what nothing names, which a run answers. */
+						if (using_core_ring && !sdest.overflow && (kyber_capture_starts() > 1 || kyber_delta_captures(k->delta) || !ring_delta_note_secondaries(m, k->delta)))
+							sdest.overflow = true;
+#endif
 						ExecutorFinish(sqd);
 						ExecutorEnd(sqd);
 						FreeQueryDesc(sqd);
@@ -12367,6 +12470,14 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 					keys[i].sortnull = dest.result->sortnull;
 					keys[i].sec_keys = dest.result->sec_keys;
 				}
+#if HAVE_KYBER_CORE
+				/* On the ring, what it read beside the driving table reaches this query by ring_delta_note_probed until its next run. */
+				if (capture && using_core_ring && !ring_delta_note_captured(m, driving, ndriving))
+				{
+					answered = false;
+					break;
+				}
+#endif
 				/* What it read beside the driving table: a later change there must reach this query, as it does what its last run read. */
 				if (capture && !using_core_ring)
 				{

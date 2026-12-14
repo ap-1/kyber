@@ -95,6 +95,26 @@ describe("the delta path's hazards", { skip }, () => {
       true,
     ));
 
+  // What a probe reads beside the driving table, for a key no run had, is no run's: a partner its filter refused, and a sublink's table under a value no run read, each changed after. Read a row at a time, by an index, so that a run reads only the rows its own driving rows reach.
+  const byIndex = { role: "kyber_hazard_user", settings: { enable_hashjoin: "off", enable_mergejoin: "off", enable_seqscan: "off", enable_material: "off" } };
+  test("a join partner a probe read and its filter refused, then admitted", () =>
+    scenario(
+      ["create table jp (id int primary key, active bool not null)", "create table ji (id int primary key, owner int, p int)", "create index on ji (owner)", "insert into jp select g, g % 2 = 0 from generate_series(1, 50000) g", "insert into ji select g, g % 3, g * 2 from generate_series(1, 30) g", "grant select on jp, ji to kyber_hazard_user", "analyze jp, ji"],
+      "select i.id, i.p from ji i join jp on jp.id = i.p where i.owner = 1 and jp.active order by i.id",
+      ["insert into ji values (100, 1, 40001)", "update jp set active = true where id = 40001", "update jp set active = false where id = 40001", "insert into ji values (101, 1, 49999)", "delete from jp where id = 49999", "insert into jp values (49999, true)"],
+      true,
+      byIndex,
+    ));
+
+  test("a sublink's table under a value no run read, read by a probe, then changed", () =>
+    scenario(
+      ["create table sn (id int primary key, g int not null, v int not null)", "create table si (id int primary key, owner int, g int)", "create index on si (owner)", "create index on sn (g)", "insert into sn select x, x % 500, x from generate_series(1, 50000) x", "insert into si select x, x % 3, x % 5 from generate_series(1, 30) x", "grant select on sn, si to kyber_hazard_user", "analyze sn, si"],
+      "select id, g from si where owner = 1 and exists (select 1 from sn where sn.g = si.g and sn.v > 49990) order by id",
+      ["insert into si values (100, 1, 477)", "insert into sn values (60000, 477, 49995)", "update sn set v = 0 where id = 60000", "update si set g = 478 where id = 100", "insert into sn values (60001, 478, 50000)", "delete from sn where id = 60001"],
+      true,
+      byIndex,
+    ));
+
   test("a key given up and taken again in one transaction", () =>
     scenario(
       ["create table i4 (id int primary key, owner int, v text)", "create index on i4 (owner)", "insert into i4 select g, g % 3, 'v' || g from generate_series(1, 30) g", "analyze i4"],
