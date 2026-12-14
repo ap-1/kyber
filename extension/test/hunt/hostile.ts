@@ -860,7 +860,8 @@ test("a text of anything but one SELECT: the first statement's output functions 
   }
 });
 test("query-sized hazards: more than the row limit, a wide row, an empty target list", () => {
-  const over = first("select g from generate_series(1, 100000) g");
+  // Past kyber.max_result_rows, 100,000 by default, a result ends its live query with the reason.
+  const over = first("select g from generate_series(1, 100001) g");
   must(over.includes('"error"'), `over the limit: ${over.slice(0, 160)}`);
   const none = first("select from canary");
   must(none.includes('"rows"'), `no columns: ${none.slice(0, 160)}`);
