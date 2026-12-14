@@ -22,7 +22,7 @@ from psycopg.pq import Format
 from psycopg_pool import AsyncConnectionPool
 
 from ._diff import diff
-from ._query import convert
+from ._query import statement
 from ._reader import Item, Reader
 from ._settings import session_settings
 
@@ -306,7 +306,7 @@ class AsyncLive:
 
     async def watch(
         self,
-        query: str,
+        query: Any,
         params: Sequence[Any] | Mapping[str, Any] | None = None,
         *,
         key: str | Sequence[str] | Callable[[Any], Hashable] | None = None,
@@ -316,13 +316,13 @@ class AsyncLive:
     ) -> LiveQuery[Any]:
         """Makes ``query`` live, and returns once its first result is in.
 
-        ``query`` takes psycopg's placeholders, ``%s`` or ``%(name)s``. ``key`` names the column or columns
+        ``query`` is SQL with psycopg's placeholders, ``%s`` or ``%(name)s``, a Django QuerySet, or a SQLAlchemy statement. ``key`` names the column or columns
         that identify a row, or is a function of the row, so that an update reads as a change; without it
         a row is its whole content. ``as_role`` runs the query as that role, which the connection's role
         may ``SET ROLE`` to, with ``settings`` over its own, under its privileges and row-level security.
         """
-        text, values = convert(query, params)
-        q: LiveQuery[Any] = LiveQuery(self, text, values if params is not None else None, key=key, row_factory=row_factory, as_role=as_role, settings=settings)
+        text, values = statement(query, params)
+        q: LiveQuery[Any] = LiveQuery(self, text, values, key=key, row_factory=row_factory, as_role=as_role, settings=settings)
         self._stopped = False
         await self._subscribe_tracked(q)
         try:

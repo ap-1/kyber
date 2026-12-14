@@ -56,3 +56,29 @@ def convert(query: str, params: Sequence[Any] | Mapping[str, Any] | None) -> tup
             raise TypeError(f"The query has {len(order)} placeholders and {len(params)} parameters")  # type: ignore[arg-type]
         values = list(params)  # type: ignore[arg-type]
     return text, values
+
+
+def statement(query: Any, params: Sequence[Any] | Mapping[str, Any] | None) -> tuple[str, list[Any] | None]:
+    """The SQL and parameters of what ``watch`` was given: SQL text, a Django QuerySet, or a SQLAlchemy statement.
+
+    Parameters are None only where SQL text came with none, which goes as it is.
+    """
+    if isinstance(query, str):
+        text, values = convert(query, params)
+        return text, values if params is not None else None
+    inner = getattr(query, "query", None)
+    if inner is not None and hasattr(inner, "sql_with_params"):
+        # A Django QuerySet: its compiler's SQL, with psycopg's placeholders and literal % doubled.
+        if params is not None:
+            raise TypeError("A QuerySet carries its own parameters")
+        sql, values = inner.sql_with_params()
+        return convert(sql, list(values))
+    if hasattr(query, "compile"):
+        # A SQLAlchemy statement, compiled for psycopg: %(name)s placeholders, literal % doubled, IN lists expanded.
+        if params is not None:
+            raise TypeError("A SQLAlchemy statement carries its own parameters")
+        from sqlalchemy.dialects.postgresql import psycopg as dialect
+
+        compiled = query.compile(dialect=dialect.dialect(), compile_kwargs={"render_postcompile": True})
+        return convert(str(compiled), dict(compiled.params))
+    raise TypeError(f"A live query is SQL text, a Django QuerySet or a SQLAlchemy statement, not {type(query).__name__}")
