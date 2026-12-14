@@ -10418,6 +10418,7 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 	volatile int working = 0;
 	volatile int consumed = 0;
 	volatile bool whole = true;
+	KyberMembers *volatile seeding = NULL;	/* a map being filled, for the catch to free */
 	bool		put_off = false;
 	MemoryContext cxt = AllocSetContextCreate(batch, "kyber probes", ALLOCSET_DEFAULT_SIZES);
 
@@ -10700,29 +10701,19 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 				sd.plan = k->delta;
 				sd.members = kyber_members_make(q->cxt);
 				sd.ok = true;
-				/* The statement may be cancelled or time out: what it had filled goes then, and no later run asks for it again. */
-				PG_TRY();
-				{
-					sqd = CreateQueryDesc(kyber_members_stmt(k->delta, k->plan, q->nptypes), q->query, GetActiveSnapshot(), InvalidSnapshot, &sd.pub, params, NULL, 0);
-					ExecutorStart(sqd, 0);
-					ExecutorRun(sqd, ForwardScanDirection, 0
+				/* The statement may be cancelled or time out: the catch below frees what it had filled. */
+				seeding = sd.members;
+				sqd = CreateQueryDesc(kyber_members_stmt(k->delta, k->plan, q->nptypes), q->query, GetActiveSnapshot(), InvalidSnapshot, &sd.pub, params, NULL, 0);
+				ExecutorStart(sqd, 0);
+				ExecutorRun(sqd, ForwardScanDirection, 0
 #if PG_VERSION_NUM < 180000
-								,false
+							,false
 #endif
-						);
-					ExecutorFinish(sqd);
-					ExecutorEnd(sqd);
-					FreeQueryDesc(sqd);
-				}
-				PG_CATCH();
-				{
-					kyber_members_free(sd.members);
-					/* A cancel or a lock's timeout passes; a statement that fails three times is not asked again. */
-					if (q->delta != NULL && ++q->delta->seed_failures >= 3)
-						q->delta->members_full = true;
-					PG_RE_THROW();
-				}
-				PG_END_TRY();
+					);
+				ExecutorFinish(sqd);
+				ExecutorEnd(sqd);
+				FreeQueryDesc(sqd);
+				seeding = NULL;
 				kyber_capture_resume(was_capturing, saved_starts);
 				MemoryContextSwitchTo(cxt);
 				check_rerun_limit();
@@ -11296,6 +11287,14 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 		hold_cancel();
 		kyber_capture_count_starts(false);
 		MemoryContextSwitchTo(batch);
+		/* A seeding the error cut short: what it had filled goes. A cancel or a lock's timeout passes; a statement that fails three times is not asked again. */
+		if (seeding != NULL)
+		{
+			kyber_members_free(seeding);
+			seeding = NULL;
+			if (q->delta != NULL && ++q->delta->seed_failures >= 3)
+				q->delta->members_full = true;
+		}
 		e = CopyErrorData();
 		blocked = met_lock_timeout(e, rerun_started);
 		if (!blocked)
