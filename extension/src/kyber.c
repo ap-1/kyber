@@ -163,8 +163,8 @@ _PG_init(void)
 							 "Read by the worker, as kyber.delta_path is, which it is under. At maintain, a statement that cannot be kept is probed.",
 							 &kyber_delta_aggregates, KYBER_AGGREGATES_MAINTAIN, delta_aggregates_options, PGC_SUSET, 0, NULL, NULL, NULL);
 	DefineCustomIntVariable("kyber.delta_members",
-							"The most rows of a table the worker remembers the group of, for one live aggregate or window query, so that an update or a delete whose old row the log does not hold changes its group or partition alone; 0 for none.",
-							"Read by the worker. A query with more rows, of a table whose replica identity is not FULL and does not hold the grouping or partition columns, runs on such a change.",
+							"The most rows of a table the worker remembers, for one live query, the group or partition of, or the values its sublink's equalities read, so that an update or a delete whose old row the log does not hold reaches only what it changes; 0 for none.",
+							"Read by the worker. A query with more rows, of a table whose replica identity is not FULL and does not hold the grouping, partition or sublink columns, runs on such a change.",
 							&kyber_delta_members, 100000, 0, INT_MAX / 2, PGC_SUSET, 0, NULL, NULL, NULL);
 	DefineCustomIntVariable("kyber.delta_check_seconds",
 							"How often the worker runs a query that took changes since its last check, to hold the result it built against a real one; 0 for never.",

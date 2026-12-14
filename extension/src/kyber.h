@@ -519,6 +519,12 @@ extern struct PlannedStmt *kyber_members_stmt(DeltaPlan *plan, SPIPlanPtr spi, i
 struct TupleTableSlot;
 extern bool kyber_members_seed_row(DeltaPlan *plan, KyberMembers *members, struct TupleTableSlot *slot);
 extern bool kyber_members_change(DeltaPlan *plan, KyberMembers *members, KyberChange *change);
+extern void kyber_delta_eval_corr(DeltaEval *ev, KyberMembers **corr);
+extern bool kyber_delta_eval_corr_missed(DeltaEval *ev);
+extern bool kyber_delta_sec_mappable(DeltaPlan *plan, int sec_idx);
+extern struct PlannedStmt *kyber_corr_stmt(DeltaPlan *plan, int sec_idx, SPIPlanPtr spi, int nparams);
+extern bool kyber_corr_seed_row(DeltaPlan *plan, int sec_idx, KyberMembers *map, struct TupleTableSlot *slot);
+extern bool kyber_corr_change(DeltaPlan *plan, int sec_idx, KyberMembers *map, KyberChange *change);
 extern KyberMembers *kyber_members_make(MemoryContext parent);
 extern void kyber_members_free(KyberMembers *members);
 extern long kyber_members_count(KyberMembers *members);
@@ -560,7 +566,7 @@ extern bool kyber_delta_seed_row(DeltaPlan *plan, TupleTableSlot *slot, char **k
 extern bool kyber_delta_rows_ordered(DeltaPlan *plan, int nrows, Datum *sort, bool *sortnull);
 extern int kyber_delta_nsort(DeltaPlan *plan);
 extern int kyber_delta_count_keys(DeltaPlan *plan, List *changes);
-extern int kyber_delta_sec_count_keys(DeltaPlan *plan, int sec_idx, List *changes);
+extern int kyber_delta_sec_count_keys(DeltaPlan *plan, int sec_idx, List *changes, bool mapped);
 extern Size kyber_delta_bytes(DeltaPlan *plan);
 extern void kyber_delta_copy_seed(DeltaPlan *plan, int nrows, char **keys, Datum *sort, bool *sortnull, char **sec_keys, char ***keys_out, uint64 **keyhash_out, Datum **sort_out, bool **sortnull_out, char ***sec_keys_out);
 extern DeltaEval *kyber_delta_eval_begin(DeltaPlan *plan, int nptypes, Oid *ptypes);

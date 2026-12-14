@@ -2303,6 +2303,16 @@ typedef struct DeltaQuery
 	uint64		members_gen;	/* and what tells it from another that took its place in memory */
 	List	   *answered;		/* the changes a run under way answers for, held until it registers so that the members can follow them */
 	bool		lost;			/* a commit reached it since its last run with no change held for it, so its members can no longer follow */
+	/*
+	 * Per secondary, a sublink table's map: each of its rows' values on the sublink's equalities, where the log does not say an old row's (sublink_keys_for); NULL for none held. Made as the members are, at a run's snapshot, of every row, and following every change to the table the decoder hands this query. A row whose old version the result depended on is one the read set holds by key, or a change to it would not have reached the query: every change to it since its key was there was handed over, so its values here are its own. A row the read set does not hold may be stale here, which costs a probe of keys no row has, and none the result needs.
+	 */
+	KyberMembers *corr[KYBER_DELTA_MAX_SEC];
+	bool		corr_on[KYBER_DELTA_MAX_SEC];	/* the last run registered that table as this secondary's, so the decoder hands its changes over */
+	List	   *corr_answered[KYBER_DELTA_MAX_SEC];	/* as `answered`, of that table */
+	bool		want_corr;		/* a change met a row whose old values no map said: its next run is followed by the statements that make them */
+	bool		corr_full;		/* they passed kyber.delta_members, or met a row they could not hold: no more are made */
+	DeltaPlan  *corr_plan;		/* the classification they were made under */
+	uint64		corr_gen;
 } DeltaQuery;
 
 /* A live feed's (below, before run_batch). Past this many changes, and as many as half the rows its client holds, a turn reads them whole again rather than probing each. */
@@ -3594,6 +3604,10 @@ delta_forget(LiveQuery *q)
 			kyber_change_release(lfirst(lc));
 		list_free(q->delta->sec_changes[s]);
 		q->delta->sec_changes[s] = NIL;
+		foreach(lc, q->delta->corr_answered[s])
+			kyber_change_release(lfirst(lc));
+		list_free(q->delta->corr_answered[s]);
+		q->delta->corr_answered[s] = NIL;
 	}
 }
 
@@ -3617,6 +3631,8 @@ delta_leave(LiveQuery *q)
 		suspects = list_delete_ptr(suspects, q);
 	kyber_groups_free(d->groups);
 	kyber_members_free(d->members);
+	for (int s = 0; s < KYBER_DELTA_MAX_SEC; s++)
+		kyber_members_free(d->corr[s]);
 	if (d->others)
 		pfree(d->others);
 	pfree(d);
@@ -8809,6 +8825,21 @@ delta_finish(LiveQuery *q, Snapshot snap)
 				break;
 			}
 		}
+	/* And its maps of sublink tables follow their changes. */
+	for (int s = 0; s < KYBER_DELTA_MAX_SEC; s++)
+		if (d->corr[s] != NULL)
+			foreach(lc, d->sec_changes[s])
+			{
+				KyberChange *c = lfirst(lc);
+
+				if (!XidInMVCCSnapshot(c->xid, snap) && !kyber_corr_change(q->kept->delta, s, d->corr[s], c))
+				{
+					kyber_members_free(d->corr[s]);
+					d->corr[s] = NULL;
+					d->corr_full = true;
+					break;
+				}
+			}
 	old = MemoryContextSwitchTo(delta_cxt);
 	foreach(lc, d->changes)
 	{
@@ -9353,13 +9384,48 @@ delta_settle_suspects(XLogRecPtr decoded)
 	list_free(wrong);
 }
 
-/* A query's members are not its result's snapshot's: they go, and the statement that makes them follows this batch's run, where a change has needed them. */
-static void
-members_due(LiveQuery *q)
+/* Whether a query holds a map of any sublink table. */
+static bool
+corr_held(DeltaQuery *d)
 {
-	kyber_members_free(q->delta->members);
-	q->delta->members = NULL;
-	q->delta->seed_due = q->delta->want_members && !q->delta->members_full && kyber_delta_members > 0 && !in_recovery && q->kept != NULL && kyber_delta_remembers(q->kept->delta);
+	for (int s = 0; s < KYBER_DELTA_MAX_SEC; s++)
+		if (d->corr[s] != NULL)
+			return true;
+	return false;
+}
+
+/* Whether a change met a sublink table's row no map said, and a map of that table can be made after this run. */
+static bool
+corr_wanted(LiveQuery *q)
+{
+	DeltaQuery *d = q->delta;
+
+	if (!d->want_corr || d->corr_full || kyber_delta_members <= 0 || in_recovery || q->kept == NULL || q->kept->delta == NULL)
+		return false;
+	for (int s = 0; s < kyber_delta_nsec(q->kept->delta); s++)
+		if (d->corr[s] == NULL && d->corr_on[s] && kyber_delta_sec_mappable(q->kept->delta, s))
+			return true;
+	return false;
+}
+
+/* A query's members are not its result's snapshot's: they go, and the statement that makes them follows this batch's run, where a change has needed them. So do its maps, with `corr`. */
+static void
+members_due(LiveQuery *q, bool members, bool corr)
+{
+	DeltaQuery *d = q->delta;
+
+	if (members)
+	{
+		kyber_members_free(d->members);
+		d->members = NULL;
+	}
+	if (corr)
+		for (int s = 0; s < KYBER_DELTA_MAX_SEC; s++)
+		{
+			kyber_members_free(d->corr[s]);
+			d->corr[s] = NULL;
+		}
+	d->seed_due = (d->members == NULL && d->want_members && !d->members_full && kyber_delta_members > 0 && !in_recovery && q->kept != NULL && kyber_delta_remembers(q->kept->delta)) || corr_wanted(q);
 }
 
 /*
@@ -9387,10 +9453,37 @@ members_follow(LiveQuery *q, Snapshot snap)
 	}
 	list_free(d->answered);
 	d->answered = NIL;
-	if (!keep)
-		members_due(q);
-	else
-		d->seed_due = false;
+	/* A sublink table's maps, the same way, by that table's changes, each while the run registered its table. */
+	{
+		bool		any = false;
+		bool		keep_corr;
+		int			s;
+
+		for (s = 0; s < KYBER_DELTA_MAX_SEC; s++)
+			any |= d->corr[s] != NULL;
+		keep_corr = any && !d->lost && snap != NULL && snap == batch_caught && q->kept != NULL && q->kept->delta == d->corr_plan && kyber_delta_gen(q->kept->delta) == d->corr_gen;
+		for (s = 0; s < KYBER_DELTA_MAX_SEC; s++)
+		{
+			if (d->corr[s] != NULL && !d->corr_on[s])
+				keep_corr = false;
+			foreach(lc, d->corr_answered[s])
+			{
+				KyberChange *c = lfirst(lc);
+
+				if (keep_corr && XidInMVCCSnapshot(c->xid, snap))
+					keep_corr = false;
+				else if (keep_corr && d->corr[s] != NULL && !kyber_corr_change(d->corr_plan, s, d->corr[s], c))
+				{
+					keep_corr = false;
+					d->corr_full = true;
+				}
+				kyber_change_release(c);
+			}
+			list_free(d->corr_answered[s]);
+			d->corr_answered[s] = NIL;
+		}
+		members_due(q, !keep, !keep_corr);
+	}
 }
 
 /* Registers what a run found about the path: a query on it from here on takes changes. */
@@ -9398,6 +9491,7 @@ static void
 delta_register(LiveQuery *q, LiveResult *result, Snapshot snap)
 {
 	bool		on = result->keys != NULL;
+	bool		sec_on[KYBER_DELTA_MAX_SEC] = {false};
 
 	if (on && !using_core_ring)
 	{
@@ -9421,7 +9515,7 @@ delta_register(LiveQuery *q, LiveResult *result, Snapshot snap)
 				int			snkeys = kyber_delta_sec_key(q->kept->delta, s, &satts, &stypes);
 				int			nsrels = kyber_delta_sec_rels(q->kept->delta, s, &srels);
 
-				(void) kyber_decoder_delta_sec(dctx, q->id, s, srels, nsrels, snkeys, satts, stypes);
+				sec_on[s] = kyber_decoder_delta_sec(dctx, q->id, s, srels, nsrels, snkeys, satts, stypes);
 			}
 		}
 	}
@@ -9442,6 +9536,7 @@ delta_register(LiveQuery *q, LiveResult *result, Snapshot snap)
 	/* The aggregates kept for its groups were moved to some batch's snapshot, and the result is this run's now. */
 	if (!q->delta->keep_groups)
 		kyber_groups_reset(q->delta->groups);
+	memcpy(q->delta->corr_on, sec_on, sizeof(sec_on));
 	/* Its members are this run's snapshot's where they followed every commit it shows, and are made again before the batch ends (run_batch) where not. */
 	members_follow(q, snap);
 	q->delta->lost = false;
@@ -9464,18 +9559,31 @@ take_turn(LiveQuery *q)
 	if (q->delta)
 	{
 		List	   *answered = NIL;
+		List	   *corr_answered[KYBER_DELTA_MAX_SEC] = {NIL};
+		int			s;
 
 		/* A run that never registered left the changes it was to answer: its members did not follow them. */
 		if (q->delta->answered != NIL)
 			q->delta->lost = true;
+		for (s = 0; s < KYBER_DELTA_MAX_SEC; s++)
+			if (q->delta->corr_answered[s] != NIL)
+				q->delta->lost = true;
 		/* The changes this run answers for are what its members follow, if it registers where they can (delta_register). */
 		if (q->delta->members != NULL && !q->delta->lost)
 		{
 			answered = q->delta->changes;
 			q->delta->changes = NIL;
 		}
+		for (s = 0; s < KYBER_DELTA_MAX_SEC; s++)
+			if (q->delta->corr[s] != NULL && !q->delta->lost)
+			{
+				corr_answered[s] = q->delta->sec_changes[s];
+				q->delta->sec_changes[s] = NIL;
+			}
 		delta_forget(q);
 		q->delta->answered = answered;
+		for (s = 0; s < KYBER_DELTA_MAX_SEC; s++)
+			q->delta->corr_answered[s] = corr_answered[s];
 		q->delta->check = false;
 		q->delta->rerun = false;
 		q->delta->outcome = NULL;
@@ -10888,6 +10996,7 @@ typedef struct SeedDest
 {
 	DestReceiver pub;
 	DeltaPlan  *plan;
+	int			sec_idx;		/* -1 for the members, else the sublink table whose map it fills */
 	KyberMembers *members;
 	bool		ok;
 } SeedDest;
@@ -10897,7 +11006,7 @@ seed_receive(TupleTableSlot *slot, DestReceiver *self)
 {
 	SeedDest   *d = (SeedDest *) self;
 
-	d->ok = kyber_members_seed_row(d->plan, d->members, slot);
+	d->ok = d->sec_idx < 0 ? kyber_members_seed_row(d->plan, d->members, slot) : kyber_corr_seed_row(d->plan, d->sec_idx, d->members, slot);
 	return d->ok;
 }
 
@@ -11191,51 +11300,83 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 			turn_ended = 0;
 
 			INSTR_TIME_SET_CURRENT(member_started);
-			/* Not a turn at its changes: the statement that says which group each of its rows is in, at the snapshot of the run it has just had. */
+			/* Not a turn at its changes: the statements that say which group each of its rows is in, and each row's values on a sublink table's equalities, at the snapshot of the run it has just had. */
 			if (seed)
 			{
-				SeedDest	sd;
-				QueryDesc  *sqd;
-				int			saved_starts;
-				bool		was_capturing = kyber_capture_pause(&saved_starts);
+				DeltaQuery *d = q->delta;
+				int			target;
 
-				memset(&sd, 0, sizeof(sd));
-				sd.pub.receiveSlot = seed_receive;
-				sd.pub.rStartup = fold_startup;
-				sd.pub.rShutdown = fold_noop;
-				sd.pub.rDestroy = fold_noop;
-				sd.pub.mydest = DestTuplestore;
-				sd.plan = k->delta;
-				sd.members = kyber_members_make(q->cxt);
-				sd.ok = true;
-				/* The statement may be cancelled or time out: the catch below frees what it had filled. */
-				seeding = sd.members;
-				sqd = CreateQueryDesc(kyber_members_stmt(k->delta, k->plan, q->nptypes), q->query, GetActiveSnapshot(), InvalidSnapshot, &sd.pub, params, NULL, 0);
-				ExecutorStart(sqd, 0);
-				ExecutorRun(sqd, ForwardScanDirection, 0
+				/* Maps made under another classification say nothing under this one. */
+				for (target = 0; d != NULL && target < KYBER_DELTA_MAX_SEC; target++)
+					if (d->corr[target] != NULL && (d->corr_plan != k->delta || d->corr_gen != kyber_delta_gen(k->delta)))
+					{
+						kyber_members_free(d->corr[target]);
+						d->corr[target] = NULL;
+					}
+				for (target = -1; d != NULL && target < nsec; target++)
+				{
+					SeedDest	sd;
+					QueryDesc  *sqd;
+					PlannedStmt *mstmt;
+					int			saved_starts;
+					bool		was_capturing;
+
+					if (target < 0 ? d->members != NULL || !d->want_members || d->members_full || !kyber_delta_remembers(k->delta) :
+						d->corr[target] != NULL || !d->want_corr || d->corr_full || !d->corr_on[target] || !kyber_delta_sec_mappable(k->delta, target))
+						continue;
+					mstmt = target < 0 ? kyber_members_stmt(k->delta, k->plan, q->nptypes) : kyber_corr_stmt(k->delta, target, k->plan, q->nptypes);
+					was_capturing = kyber_capture_pause(&saved_starts);
+					memset(&sd, 0, sizeof(sd));
+					sd.pub.receiveSlot = seed_receive;
+					sd.pub.rStartup = fold_startup;
+					sd.pub.rShutdown = fold_noop;
+					sd.pub.rDestroy = fold_noop;
+					sd.pub.mydest = DestTuplestore;
+					sd.plan = k->delta;
+					sd.sec_idx = target;
+					sd.members = kyber_members_make(q->cxt);
+					sd.ok = true;
+					/* The statement may be cancelled or time out: the catch below frees what it had filled. */
+					seeding = sd.members;
+					sqd = CreateQueryDesc(mstmt, q->query, GetActiveSnapshot(), InvalidSnapshot, &sd.pub, params, NULL, 0);
+					ExecutorStart(sqd, 0);
+					ExecutorRun(sqd, ForwardScanDirection, 0
 #if PG_VERSION_NUM < 180000
-							,false
+								,false
 #endif
-					);
-				ExecutorFinish(sqd);
-				ExecutorEnd(sqd);
-				FreeQueryDesc(sqd);
-				seeding = NULL;
-				kyber_capture_resume(was_capturing, saved_starts);
-				MemoryContextSwitchTo(cxt);
-				check_rerun_limit();
-				if (sd.ok && q->delta != NULL && !probe_invalidated(batch_invalidations, stmt, q->ptypes, q->nptypes, false, &rels))
-				{
-					q->delta->members = sd.members;
-					q->delta->members_plan = k->delta;
-					q->delta->members_gen = kyber_delta_gen(k->delta);
-					member_seeds++;
-				}
-				else
-				{
-					kyber_members_free(sd.members);
-					if (!sd.ok && q->delta != NULL)
-						q->delta->members_full = true;
+						);
+					ExecutorFinish(sqd);
+					ExecutorEnd(sqd);
+					FreeQueryDesc(sqd);
+					seeding = NULL;
+					kyber_capture_resume(was_capturing, saved_starts);
+					MemoryContextSwitchTo(cxt);
+					check_rerun_limit();
+					if (sd.ok && !probe_invalidated(batch_invalidations, stmt, q->ptypes, q->nptypes, false, &rels))
+					{
+						if (target < 0)
+						{
+							d->members = sd.members;
+							d->members_plan = k->delta;
+							d->members_gen = kyber_delta_gen(k->delta);
+						}
+						else
+						{
+							d->corr[target] = sd.members;
+							d->corr_plan = k->delta;
+							d->corr_gen = kyber_delta_gen(k->delta);
+						}
+						member_seeds++;
+					}
+					else
+					{
+						kyber_members_free(sd.members);
+						if (!sd.ok && target < 0)
+							d->members_full = true;
+						else if (!sd.ok)
+							d->corr_full = true;
+						break;
+					}
 				}
 				break;
 			}
@@ -11282,6 +11423,7 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 			}
 			dest.max_bytes = (Size) m->max_bytes;
 			kyber_delta_eval_members(ev, m->delta->members);
+			kyber_delta_eval_corr(ev, m->delta->corr);
 			nprobed = visible != NIL ? kyber_probe_keys(ev, visible, &keys) : 0;
 			if (nprobed < 0)
 				answered = false;
@@ -11341,6 +11483,9 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 					nskeys = kyber_sec_probe_keys(ev, s, sec_visible[s], &skeys);
 					if (nskeys < 0)
 					{
+						/* An old row of a sublink's table whose values nothing said: a map would have, and its run is followed by its making. */
+						if (kyber_delta_eval_corr_missed(ev))
+							m->delta->want_corr = true;
 						answered = false;
 						break;
 					}
@@ -14194,7 +14339,11 @@ run_batch(void)
 					for (s = 0; nkeys >= 0 && s < kyber_delta_nsec(q->kept->delta); s++)
 						if (q->delta->sec_changes[s] != NIL)
 						{
-							int			sn = kyber_delta_sec_count_keys(q->kept->delta, s, q->delta->sec_changes[s]);
+							int			sn = kyber_delta_sec_count_keys(q->kept->delta, s, q->delta->sec_changes[s], q->delta->corr[s] != NULL);
+
+							/* A sublink table's old row no map says yet: one will, after the run this sends it to. */
+							if (sn < 0 && q->delta->corr[s] == NULL && q->delta->corr_on[s])
+								q->delta->want_corr = true;
 
 							nkeys = sn < 0 ? -1 : nkeys + sn;
 						}
@@ -14210,8 +14359,8 @@ run_batch(void)
 				{
 					q->delta->rerun = true;
 					delta_breaks++;
-					/* Its members can outlast the run where decoding has passed every commit the run shows, as for a probe. */
-					if (q->delta->members != NULL)
+					/* Its members and maps can outlast the run where decoding has passed every commit the run shows, as for a probe. */
+					if (q->delta->members != NULL || corr_held(q->delta))
 						will_probe = true;
 					continue;
 				}
@@ -14536,7 +14685,7 @@ run_batch(void)
 		if (q->dead || q->delta == NULL || !q->delta->seed_due)
 			continue;
 		q->delta->seed_due = false;
-		if (!q->delta->rerun && q->kept != NULL && q->kept->delta != NULL && q->result != NULL && q->result->keys != NULL && !in_recovery && kyber_delta_remembers(q->kept->delta))
+		if (!q->delta->rerun && q->kept != NULL && q->kept->delta != NULL && q->result != NULL && q->result->keys != NULL && !in_recovery && (kyber_delta_remembers(q->kept->delta) || corr_wanted(q)))
 			(void) probe_prepare(q->kept, q, snap, batch, true);
 	}
 	/* Whatever the caps left is computed again in a later batch: this batch's memory goes. */

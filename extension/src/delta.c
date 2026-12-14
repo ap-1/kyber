@@ -103,6 +103,18 @@ typedef struct DeltaSecondary
 	 * An arm of a UNION ALL other than the first, the range table entry of its subquery (classify_union): its table's key is of the driving key's type and shows in the same hidden column, so a change to its row of key k is the driving key k, and the probe for k reads both arms.
 	 */
 	int			arm;
+	/*
+	 * A sublink's table whose old rows the log need not hold (corr_logged false): the sublink's query, for the statement that says each of its rows' values on the equalities (kyber_corr_stmt), which a map the worker keeps is made from, and those values' binary forms.
+	 */
+	Query	   *corrq;
+	MemoryContext corr_cxt;
+	PlannedStmt *corr_stmt;
+	int			corr_generation;
+	int			corr_params;
+	FmgrInfo	corrsend[INDEX_MAX_KEYS];
+	FmgrInfo	corrrecv[INDEX_MAX_KEYS];
+	Oid			corrioparam[INDEX_MAX_KEYS];
+	bool		corrio_ready;
 } DeltaSecondary;
 
 struct DeltaPlan
@@ -222,6 +234,8 @@ struct DeltaEval
 	DeltaPlan  *plan;
 	KyberMembers *members;		/* the query's whose turn it is: which group each row is in, where the log does not say; NULL for none held */
 	bool		missed;			/* a change's old group was not known, and members would have said */
+	KyberMembers **corr;		/* the query's whose turn it is, per secondary: a sublink table's rows' values on its equalities, where the log does not say an old row's; NULL for none held */
+	bool		corr_missed;	/* a change's old values were not known, and a map would have said */
 	List	   *keyed;			/* the changes `keys` was made for */
 	KyberChangeKeys keys;
 	ExprContext *econtext;
@@ -1363,6 +1377,8 @@ classify_sublinks(DeltaPlan *p, Query *q)
 				s.corr_in_identity &= in_identity;
 			}
 			s.corr_logged = s.corr_in_identity || rel->rd_rel->relreplident == REPLICA_IDENTITY_FULL;
+			if (!s.corr_logged)
+				s.corrq = copyObject(sub);
 			p->sec[p->nsec++] = s;
 		}
 		table_close(rel, AccessShareLock);
@@ -4476,6 +4492,20 @@ kyber_delta_eval_members(DeltaEval *ev, KyberMembers *members)
 	ev->keyed = NIL;
 }
 
+/* And its maps of sublink tables, one a secondary, which say an old row's values where the log does not. */
+void
+kyber_delta_eval_corr(DeltaEval *ev, KyberMembers **corr)
+{
+	ev->corr = corr;
+	ev->corr_missed = false;
+}
+
+bool
+kyber_delta_eval_corr_missed(DeltaEval *ev)
+{
+	return ev->corr_missed;
+}
+
 bool
 kyber_delta_eval_missed(DeltaEval *ev)
 {
@@ -4630,6 +4660,213 @@ kyber_members_change(DeltaPlan *p, KyberMembers *members, KyberChange *c)
 		ok = false;
 	pfree(row.data);
 	pfree(group.data);
+	return ok;
+}
+
+/* Whether a secondary is a sublink's table whose old rows' values a map can say, where the log does not. */
+bool
+kyber_delta_sec_mappable(DeltaPlan *p, int sec_idx)
+{
+	return p->sec[sec_idx].sublink && !p->sec[sec_idx].corr_logged && p->sec[sec_idx].corrq != NULL;
+}
+
+static void
+ready_corrio(DeltaPlan *p, DeltaSecondary *sec)
+{
+	int			i;
+
+	if (sec->corrio_ready)
+		return;
+	for (i = 0; i < sec->ncorr; i++)
+	{
+		Oid			type = TupleDescAttr(sec->desc, sec->corratts[i] - 1)->atttypid;
+		Oid			fn;
+		bool		varlena;
+
+		getTypeBinaryOutputInfo(type, &fn, &varlena);
+		fmgr_info_cxt(fn, &sec->corrsend[i], p->cxt);
+		getTypeBinaryInputInfo(type, &fn, &sec->corrioparam[i]);
+		fmgr_info_cxt(fn, &sec->corrrecv[i], p->cxt);
+	}
+	sec->corrio_ready = true;
+}
+
+/* A row's values on a sublink's equalities, as a map holds them: each one's binary form, or KEY_NULL. False for one the tuple does not hold (an unchanged TOASTed value), or too long to hold. */
+static bool
+corr_value(DeltaPlan *p, DeltaSecondary *sec, HeapTuple tuple, StringInfo out)
+{
+	int			i;
+
+	resetStringInfo(out);
+	ready_corrio(p, sec);
+	for (i = 0; i < sec->ncorr; i++)
+	{
+		Form_pg_attribute a = TupleDescAttr(sec->desc, sec->corratts[i] - 1);
+		bool		isnull;
+		Datum		v = heap_getattr(tuple, sec->corratts[i], sec->desc, &isnull);
+
+		if (isnull)
+			appendStringInfoChar(out, KEY_NULL);
+		else if (a->attlen == -1 && VARATT_IS_EXTERNAL(DatumGetPointer(v)))
+			return false;
+		else
+			append_key_value(out, &sec->corrsend[i], v);
+	}
+	return out->len < KYBER_KEY_SIZE;
+}
+
+/* The values a map holds, read back in the current memory: each its type's, or null. */
+static bool
+corr_decode(DeltaPlan *p, DeltaSecondary *sec, const char *value, Datum *values, bool *nulls)
+{
+	const char *s = value;
+	int			i;
+
+	ready_corrio(p, sec);
+	for (i = 0; i < sec->ncorr; i++)
+	{
+		char	   *colon = NULL;
+		unsigned long hexlen;
+		StringInfoData buf;
+
+		if (*s == KEY_NULL)
+		{
+			values[i] = (Datum) 0;
+			nulls[i] = true;
+			s++;
+			continue;
+		}
+		if (*s < '0' || *s > '9')
+			return false;
+		hexlen = strtoul(s, &colon, 10);
+		if (colon == NULL || *colon != ':' || (hexlen & 1) != 0 || strlen(colon + 1) < hexlen)
+			return false;
+		s = colon + 1;
+		initStringInfo(&buf);
+		enlargeStringInfo(&buf, (int) (hexlen / 2) + 1);
+		if (hexlen > 0)
+			buf.len = (int) hex_decode(s, hexlen, buf.data);
+		buf.data[buf.len] = '\0';
+		buf.cursor = 0;
+		values[i] = ReceiveFunctionCall(&sec->corrrecv[i], &buf, sec->corrioparam[i], -1);
+		nulls[i] = false;
+		pfree(buf.data);
+		s += hexlen;
+	}
+	return *s == '\0';
+}
+
+/*
+ * The statement a sublink table's map is made from: every row of the table the query's role can read, whatever the sublink's own WHERE, as its replica identity's columns and then the columns of its equalities. An update can move a row into or out of that WHERE, and the log of either says nothing of the row's values before, so the map holds them all.
+ */
+PlannedStmt *
+kyber_corr_stmt(DeltaPlan *p, int sec_idx, SPIPlanPtr plan, int nparams)
+{
+	CachedPlanSource *ps = linitial(SPI_plan_get_plan_sources(plan));
+	DeltaSecondary *sec = &p->sec[sec_idx];
+	MemoryContext scratch;
+	MemoryContext old;
+	Query	   *q;
+	RangeTblRef *rtr;
+	List	   *tl = NIL;
+	PlannedStmt *stmt;
+	int			k;
+
+	if (ps->gplan == NULL)
+		elog(ERROR, "kyber: the statement has no generic plan to probe beside");
+	if (sec->corr_stmt && sec->corr_generation == ps->gplan->generation && sec->corr_params == nparams)
+		return sec->corr_stmt;
+	if (sec->corr_cxt)
+		MemoryContextDelete(sec->corr_cxt);
+	sec->corr_cxt = NULL;
+	sec->corr_stmt = NULL;
+	(void) query_tree_walker(p->query, lock_rels_walker, NULL, QTW_EXAMINE_RTES_BEFORE);
+	scratch = AllocSetContextCreate(CurrentMemoryContext, "kyber corr plan", ALLOCSET_DEFAULT_SIZES);
+	old = MemoryContextSwitchTo(scratch);
+	q = copyObject(sec->corrq);
+	for (k = 0; k < sec->nkeys + sec->ncorr; k++)
+	{
+		AttrNumber	att = k < sec->nkeys ? sec->keyatts[k] : sec->corratts[k - sec->nkeys];
+		Form_pg_attribute a = TupleDescAttr(sec->desc, att - 1);
+
+		tl = lappend(tl, makeTargetEntry((Expr *) makeVar(sec->corrrt, att, a->atttypid, a->atttypmod, a->attcollation, 0), k + 1, NULL, false));
+	}
+	rtr = makeNode(RangeTblRef);
+	rtr->rtindex = sec->corrrt;
+	q->jointree = makeFromExpr(list_make1(rtr), NULL);
+	strip_aggregation(q, tl);
+	q->limitOffset = NULL;
+	q->distinctClause = NIL;
+	q->hasDistinctOn = false;
+	q->windowClause = NIL;
+	q->hasWindowFuncs = false;
+	q->groupingSets = NIL;
+	q->hasTargetSRFs = false;
+	stmt = plan_probe(q, ps->query_string);
+	sec->corr_cxt = AllocSetContextCreate(p->cxt, "kyber corr", ALLOCSET_SMALL_SIZES);
+	MemoryContextSwitchTo(sec->corr_cxt);
+	sec->corr_stmt = copyObject(stmt);
+	sec->corr_generation = ps->gplan->generation;
+	sec->corr_params = nparams;
+	MemoryContextSwitchTo(old);
+	MemoryContextDelete(scratch);
+	return sec->corr_stmt;
+}
+
+/* One row of kyber_corr_stmt into a map: its identity's key, and its values. */
+bool
+kyber_corr_seed_row(DeltaPlan *p, int sec_idx, KyberMembers *map, TupleTableSlot *slot)
+{
+	DeltaSecondary *sec = &p->sec[sec_idx];
+	StringInfoData row;
+	StringInfoData value;
+	bool		ok = true;
+	int			k;
+
+	ready_sec_keysend(p, sec);
+	ready_corrio(p, sec);
+	initStringInfo(&row);
+	initStringInfo(&value);
+	slot_getallattrs(slot);
+	for (k = 0; ok && k < sec->nkeys + sec->ncorr; k++)
+	{
+		if (slot->tts_isnull[k] && k < sec->nkeys)
+			ok = false;
+		else if (slot->tts_isnull[k])
+			appendStringInfoChar(&value, KEY_NULL);
+		else
+			append_key_value(k < sec->nkeys ? &row : &value, k < sec->nkeys ? &sec->keysend[k] : &sec->corrsend[k - sec->nkeys], slot->tts_values[k]);
+	}
+	ok = ok && row.len < KYBER_KEY_SIZE && value.len < KYBER_KEY_SIZE && kyber_members_put(map, row.data, value.data);
+	pfree(row.data);
+	pfree(value.data);
+	return ok;
+}
+
+/* A change to a sublink's table, applied to its map: the old row out, the new one in. False where the change does not say which row, or the map cannot hold it. */
+bool
+kyber_corr_change(DeltaPlan *p, int sec_idx, KyberMembers *map, KyberChange *c)
+{
+	DeltaSecondary *sec = &p->sec[sec_idx];
+	StringInfoData row;
+	StringInfoData value;
+	bool		ok = true;
+
+	initStringInfo(&row);
+	initStringInfo(&value);
+	if (!c->insert && c->oldt != NULL)
+	{
+		if (kyber_delta_tuple_key(p, sec_idx, c->oldt, &row))
+			kyber_members_take(map, row.data);
+		else
+			ok = false;
+	}
+	if (ok && c->newt != NULL)
+		ok = kyber_delta_tuple_key(p, sec_idx, c->newt, &row) && corr_value(p, sec, c->newt, &value) && kyber_members_put(map, row.data, value.data);
+	else if (ok && c->oldt == NULL)
+		ok = false;
+	pfree(row.data);
+	pfree(value.data);
 	return ok;
 }
 
@@ -4796,7 +5033,7 @@ static bool sublink_change_known(const DeltaSecondary *sec, const KyberChange *c
 
 /* How many keys these changes name, old and new: what probing them would take. -1 when one cannot be made, which a probe could not make either. */
 static int
-count_keys_for(DeltaPlan *p, int sec_idx, List *changes)
+count_keys_for(DeltaPlan *p, int sec_idx, List *changes, bool mapped)
 {
 	List	   *seen = NIL;
 	StringInfoData key;
@@ -4813,10 +5050,16 @@ count_keys_for(DeltaPlan *p, int sec_idx, List *changes)
 		/* A sublink's table: a row as it was, and as it is, each a set of values at most. */
 		if (sec_idx >= 0 && p->sec[sec_idx].sublink)
 		{
+			/* Where the log does not say the row as it was, a map may: one set of values more. */
 			if (!sublink_change_known(&p->sec[sec_idx], c))
 			{
-				n = -1;
-				break;
+				if (!mapped)
+				{
+					n = -1;
+					break;
+				}
+				n += 1 + (c->newt != NULL);
+				continue;
 			}
 			n += (c->oldt != NULL) + (c->newt != NULL);
 			continue;
@@ -4853,13 +5096,13 @@ count_keys_for(DeltaPlan *p, int sec_idx, List *changes)
 int
 kyber_delta_count_keys(DeltaPlan *p, List *changes)
 {
-	return count_keys_for(p, -1, changes);
+	return count_keys_for(p, -1, changes, false);
 }
 
 int
-kyber_delta_sec_count_keys(DeltaPlan *p, int sec_idx, List *changes)
+kyber_delta_sec_count_keys(DeltaPlan *p, int sec_idx, List *changes, bool mapped)
 {
-	return count_keys_for(p, sec_idx, changes);
+	return count_keys_for(p, sec_idx, changes, mapped);
 }
 
 /* What a merge would leave, each row's keyed and digest hash in order, without touching the rows held: what probation holds a run's result against. `from` says where each came from, a held row's index or, below zero, -1 - an added row's, so that a difference can name its key. */
@@ -5101,39 +5344,120 @@ sublink_change_known(const DeltaSecondary *sec, const KyberChange *c)
 	return c->insert || sec->corr_in_identity;
 }
 
+/* A row an earlier change in the same list left as it says: its values on the equalities, or NULL for a row it deleted. */
+typedef struct CorrMoved
+{
+	char	   *row;
+	char	   *value;
+} CorrMoved;
+
 /*
- * The values a change to a sublink's table brings to its equalities, as the row was and as it is, each set once, in KyberProbed's values: the parameters of kyber_sec_probe_stmt. A null equals nothing, so a row with one reaches no driving row through the equalities, unless it came from an IN's comparison, where it reaches them all. -1 when only a run can say which driving rows the change reaches.
+ * The values a change to a sublink's table brings to its equalities, as the row was and as it is, each set once, in KyberProbed's values: the parameters of kyber_sec_probe_stmt. A null equals nothing, so a row with one reaches no driving row through the equalities, unless it came from an IN's comparison, where it reaches them all. The row as it was is in the change where the log holds its values; else the query's map of the table says them, by the row's identity, read as the changes before this one in the list leave them. -1 when only a run can say which driving rows the change reaches.
  */
 static int
-sublink_keys_for(DeltaSecondary *sec, List *changes, KyberProbed **out)
+sublink_keys_for(DeltaEval *ev, int sec_idx, List *changes, KyberProbed **out)
 {
+	DeltaPlan  *p = ev->plan;
+	DeltaSecondary *sec = &p->sec[sec_idx];
+	KyberMembers *map = ev->corr != NULL ? ev->corr[sec_idx] : NULL;
 	KyberProbed *keys = palloc0(sizeof(KyberProbed) * Max(list_length(changes) * 2, 1));
+	List	   *moved = NIL;
+	StringInfoData value;
 	int			n = 0;
 	ListCell   *lc;
 
+	initStringInfo(&value);
 	foreach(lc, changes)
 	{
 		KyberChange *c = lfirst(lc);
 		HeapTuple	tuples[2] = {c->oldt, c->newt};
+		Datum		mapped[INDEX_MAX_KEYS];
+		bool		mapped_null[INDEX_MAX_KEYS];
+		bool		from_map = false;
 		int			t;
 
 		if (!sublink_change_known(sec, c))
-			return -1;
-		for (t = 0; t < 2; t++)
+		{
+			HeapTuple	which = c->oldt != NULL ? c->oldt : c->newt;
+			const char *was = NULL;
+			bool		found = false;
+			ListCell   *mc;
+
+			if (map == NULL)
+			{
+				ev->corr_missed = true;
+				return -1;
+			}
+			if (which == NULL || !kyber_delta_tuple_key(p, sec_idx, which, ev->key))
+				return -1;
+			foreach(mc, moved)
+				if (strcmp(((CorrMoved *) lfirst(mc))->row, ev->key->data) == 0)
+				{
+					was = ((CorrMoved *) lfirst(mc))->value;
+					found = true;
+				}
+			if (!found)
+				was = kyber_members_group(map, ev->key->data);
+			if (was == NULL)
+			{
+				ev->corr_missed = true;
+				return -1;
+			}
+			if (!corr_decode(p, sec, was, mapped, mapped_null))
+				return -1;
+			from_map = true;
+			tuples[0] = NULL;
+		}
+		/* What this change leaves the row as, for a later change in the list to read. */
+		if (map != NULL)
+		{
+			HeapTuple	which = c->newt != NULL ? c->newt : c->oldt;
+			CorrMoved  *m = palloc(sizeof(CorrMoved));
+
+			if (which == NULL || !kyber_delta_tuple_key(p, sec_idx, which, ev->key))
+				return -1;
+			m->row = pstrdup(ev->key->data);
+			m->value = NULL;
+			if (c->newt != NULL)
+			{
+				if (!corr_value(p, sec, c->newt, &value))
+					return -1;
+				m->value = pstrdup(value.data);
+			}
+			moved = lappend(moved, m);
+			/* An update that moved the row to another key leaves its old key with no row. */
+			if (c->oldt != NULL && c->newt != NULL && kyber_delta_tuple_key(p, sec_idx, c->oldt, ev->key) && strcmp(ev->key->data, m->row) != 0)
+			{
+				CorrMoved  *gone = palloc(sizeof(CorrMoved));
+
+				gone->row = pstrdup(ev->key->data);
+				gone->value = NULL;
+				moved = lappend(moved, gone);
+			}
+		}
+		for (t = 0; t < 3; t++)
 		{
 			Datum		values[INDEX_MAX_KEYS];
 			bool		reaches = true;
 			int			i,
 						j;
 
-			if (tuples[t] == NULL)
+			if (t < 2 && tuples[t] == NULL)
+				continue;
+			if (t == 2 && !from_map)
 				continue;
 			for (i = 0; i < sec->ncorr && reaches; i++)
 			{
 				Form_pg_attribute a = TupleDescAttr(sec->desc, sec->corratts[i] - 1);
 				bool		isnull;
 
-				values[i] = heap_getattr(tuples[t], sec->corratts[i], sec->desc, &isnull);
+				if (t == 2)
+				{
+					values[i] = mapped[i];
+					isnull = mapped_null[i];
+				}
+				else
+					values[i] = heap_getattr(tuples[t], sec->corratts[i], sec->desc, &isnull);
 				if (isnull && sec->null_reaches_all)
 					return -1;
 				if (isnull)
@@ -5182,7 +5506,7 @@ probe_keys_for(DeltaEval *ev, int sec_idx, List *changes, KyberProbed **out)
 	ListCell   *lc;
 
 	if (sec_idx >= 0 && p->sec[sec_idx].sublink)
-		return sublink_keys_for(&p->sec[sec_idx], changes, out);
+		return sublink_keys_for(ev, sec_idx, changes, out);
 	keys = palloc0(sizeof(KyberProbed) * Max(list_length(changes) * 2, 1));
 
 	/* A group's key is not the replica identity's: the old row's is the change's own only where the log holds it, and else the members', where the query holds them. */

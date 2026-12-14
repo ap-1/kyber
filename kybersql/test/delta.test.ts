@@ -2660,14 +2660,14 @@ describe("the delta path", { skip }, () => {
       await same(live, inTags, [], () => sql.query("update delta_sl_tags set active = true where g = 5"), delta, "another tag turned on");
     });
 
-    // An EXISTS on a column outside the key: an insertion says it, an update or a deletion does not, and runs.
+    // An EXISTS on a column outside the key: an insertion says it, an update or a deletion does not, and the first runs, which the worker's map of the table is made after.
     const exists = "select id, title from delta_sl_items i where owner = 1 and exists (select 1 from delta_sl_notes n where n.g = i.g and n.v > 30) order by id";
     await watching(exists, async (live) => {
       await same(live, exists, [], () => sql.query("insert into delta_sl_notes values (101, 1, 50)"), delta, "a note inserted");
       // The read set holds the sublink's own filter, so a note it leaves out reaches nothing.
       await same(live, exists, [], () => sql.query("insert into delta_sl_notes values (102, 3, 5)"), { reruns: 0, deltas: 0 }, "a note inserted that the sublink's WHERE leaves out");
-      await same(live, exists, [], () => sql.query("update delta_sl_notes set v = 60 where id = 102"), rerun, "an update logs no old row");
-      await same(live, exists, [], () => sql.query("delete from delta_sl_notes where id = 101"), rerun, "a deletion logs the key alone");
+      await same(live, exists, [], () => sql.query("update delta_sl_notes set v = 60 where id = 102"), rerun, "an update logs no old row, and no map says it yet");
+      await same(live, exists, [], () => sql.query("delete from delta_sl_notes where id = 101"), delta, "a deletion logs the key alone, which the map says the values of");
     });
 
     // A scalar sublink on a FULL identity: every change holds the row as it was.
@@ -2712,6 +2712,62 @@ describe("the delta path", { skip }, () => {
     await step(() => sql.query("delete from delta_sl_members where room = 1 and user_id = 1"), delta, "left a room");
     await step(() => sql.query("insert into delta_sl_msgs values (61, 3, 'new')"), delta, "a message in a room joined");
     await live.close();
+  });
+
+  test("a sublink's table: the worker maps each of its rows to the values its equalities read, so an update or a deletion the log names by key alone probes", async () => {
+    await sql.query("create table delta_cm_items (id int primary key, owner int not null, g int) with (autovacuum_enabled = false)");
+    await sql.query("create index on delta_cm_items (owner)");
+    await sql.query("create index on delta_cm_items (g)");
+    // Keyed by id, its equality on g: the log of an update or a deletion holds no g.
+    await sql.query("create table delta_cm_notes (id int primary key, g int, v int not null) with (autovacuum_enabled = false)");
+    await sql.query("create index on delta_cm_notes (g)");
+    await sql.query("insert into delta_cm_items select x, x % 4, x % 10 from generate_series(1, 200) x");
+    await sql.query("insert into delta_cm_notes select x, x % 10, x from generate_series(1, 40) x");
+    await sql.query("analyze delta_cm_items, delta_cm_notes");
+    // Read whole, by a hash: the read set holds the rows its filter returned, and the map follows every change that reaches the query.
+    const whole = sql.as({ settings: { enable_nestloop: "off", enable_mergejoin: "off" } });
+    const watching = async (as: ReturnType<typeof sql.as>, text: string, steps: (live: LiveQuery<Record<string, unknown>[]>) => Promise<void>) => {
+      const live = await as.watch<Record<string, unknown>>(text, []);
+      assert.deepEqual(live.data, await sql.query(text));
+      await steps(live);
+      await live.close();
+    };
+    const exists = "select id, g from delta_cm_items i where owner = 1 and exists (select 1 from delta_cm_notes n where n.g = i.g and n.v > 30) order by id";
+    await watching(whole, exists, async (live) => {
+      await same(live, exists, [], () => sql.query("update delta_cm_notes set v = 60 where id = 5"), rerun, "the first update no map says: a run, which the map is made after");
+      await same(live, exists, [], () => sql.query("update delta_cm_notes set v = 1 where id = 35"), delta, "an update out of the sublink's WHERE");
+      await same(live, exists, [], () => sql.query("update delta_cm_notes set g = 3 where id = 31"), delta, "a row moved to another value");
+      await same(live, exists, [], () => sql.query("delete from delta_cm_notes where id = 33"), delta, "a deletion");
+      await same(live, exists, [], () => sql.query("insert into delta_cm_notes values (101, 7, 99)"), delta, "an insertion, which the map takes in");
+      await same(live, exists, [], () => sql.query("update delta_cm_notes set g = 1 where id = 101"), delta, "the inserted row moved");
+      await same(live, exists, [], () => sql.query("update delta_cm_notes set g = null where id = 39"), delta, "a value to null");
+      await same(live, exists, [], () => sql.transaction(async (tx) => {
+        await tx.query("insert into delta_cm_notes values (102, 5, 50)");
+        await tx.query("update delta_cm_notes set g = 9 where id = 102");
+        await tx.query("update delta_cm_notes set id = 103 where id = 102");
+        await tx.query("delete from delta_cm_notes where id = 103");
+        await tx.query("update delta_cm_notes set g = 5 where id = 37");
+      }), delta, "one row inserted, moved, rekeyed and deleted in one transaction, beside another's update");
+    });
+    // A scalar sublink: its own map, made after its own first run.
+    const scalar = "select id, (select count(*)::int from delta_cm_notes n where n.g = i.g) as n from delta_cm_items i where owner = 2 order by id";
+    await watching(whole, scalar, async (live) => {
+      await same(live, scalar, [], () => sql.query("update delta_cm_notes set g = 2 where id = 1"), rerun, "the first update: a run");
+      await same(live, scalar, [], () => sql.query("update delta_cm_notes set g = 4 where id = 1"), delta, "the same row again");
+      await same(live, scalar, [], () => sql.query("delete from delta_cm_notes where id = 2"), delta, "a deletion");
+    });
+    // Read by its index, a value at a time: a change to a row no scan returned may not reach the query, and leaves its value in the map stale, but such a row's old values reach no row of the result.
+    const byIndex = sql.as({ settings: { enable_hashjoin: "off", enable_mergejoin: "off", enable_seqscan: "off" } });
+    await watching(byIndex, exists, async (live) => {
+      await same(live, exists, [], () => sql.query("update delta_cm_notes set v = 70 where id = 21"), rerun, "an update, read by the index: a run, which the map is made after");
+      await same(live, exists, [], () => sql.query("update delta_cm_notes set v = 72 where id = 21"), delta, "and again, by the map");
+      // 38 has a g no item of owner 1 has, 8, so no scan read it: these reach nothing.
+      await sql.query("update delta_cm_notes set g = 4 where id = 38");
+      await sql.query("update delta_cm_notes set g = 6 where id = 38");
+      await live.sync();
+      await same(live, exists, [], () => sql.query("update delta_cm_notes set g = 1 where id = 38"), delta, "a row the result never read, moved twice where no scan looked, then into a value it reads");
+      await same(live, exists, [], () => sql.query("delete from delta_cm_notes where id = 38"), delta, "and deleted");
+    });
   });
 
   test("a UNION ALL: a change to any arm's table probes its key in every arm, and the rows of other arms under that key come back as they were", async () => {
