@@ -654,11 +654,14 @@ describe("the delta path", { skip }, () => {
       await tx.query(`update ${t} set n = 2 where id = 5002`);
     }), delta, "several changes in one transaction");
     assert.deepEqual(ids().slice(-4), [5000, c, 5001, 5002], "a row changed in it keeps its place, and the new one goes last");
+    // A row too wide for what its page has free is a new tuple on the heap's last page, so a run returns it last, by any plan, while the path keeps it first: the check compares them as a multiset.
+    const d = ids()[0]!;
+    await bag(() => sql.query(`update ${t} set title = repeat('m', 1000) where id = ${d}`), delta, "a row too wide for its page");
+    assert.equal(ids()[0], d, "it keeps its place");
+    const run = (await sql.query<{ id: number }>(text)).map((r) => r.id);
+    assert.equal(run.at(-1), d, "a run returns it last");
     const events = reader.drain().flatMap((x) => x.events.map((e) => e.kind));
     assert.ok(events.includes("added") && events.includes("removed") && events.includes("changed"), "the events follow the edits");
-    // A run returns these rows in the plan's order, which a changed row's new tuple moved: the check compares them as a multiset.
-    const run = (await sql.query<{ id: number }>(text)).map((r) => r.id);
-    assert.notDeepEqual(ids(), run, "a run returns them in another order");
     const s = await server();
     let now = s;
     for (const deadline = Date.now() + 10_000; now.delta_checks === s.delta_checks && Date.now() < deadline; await sleep(100)) now = await server();
