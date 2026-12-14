@@ -257,7 +257,7 @@ describe("live feeds", { skip: await liveSkip(url) }, () => {
   });
 
   test("a feed ordered by a virtual generated column, which no tuple holds, probes every change", async (t) => {
-    if (Number((await sql`select current_setting('server_version_num')::int as v`)[0]!.v) < 180000) return t.skip("virtual generated columns are Postgres 18's");
+    if (Number((await sql`select current_setting('server_version_num')::int as v`)[0]!.v) < 180000) return t.skip("virtual generated columns, from Postgres 18");
     await sql`drop table if exists feed_virtual`;
     await sql`create table feed_virtual(id int primary key, i int, v int generated always as (i * 3) virtual)`;
     await sql`insert into feed_virtual(id, i) select g, g from generate_series(1, 100) g`;
