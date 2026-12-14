@@ -936,8 +936,9 @@ describe("the delta path", { skip }, () => {
     // A joined row's change reaches every row of its key.
     await sql.query(`update ${o} set name = name || '!' where id = 7`);
     await fresh("a joined row changed");
-    // Checks hold the rows, as changes left them, against runs.
-    await sleep(2500);
+    // Checks hold the rows, as changes left them, against runs: the next change waits for one, however slow the build.
+    const unchecked = await server();
+    for (let now = unchecked, deadline = Date.now() + 30_000; now.delta_checks === unchecked.delta_checks && Date.now() < deadline; await sleep(100)) now = await server();
     await sql.query(`update ${t} set n = n + 1 where id = 2000`);
     await fresh("after the checks");
     const end = await server();
@@ -963,9 +964,9 @@ describe("the delta path", { skip }, () => {
     await step(`insert into ${t} values ('b12345', 1, 7)`, "a key of another length");
     for (let g = 1; g <= 333; g++) if (g % 5 < 3) await step(`delete from ${t} where id = 'a${String(g).padStart(3, "0")}'`, `a${g} goes`);
     for (let g = 1; g <= 240; g++) await step(`insert into ${t} values ('c${String(g).padStart(3, "0")}', ${g % 3}, ${g})`, `c${g} comes`);
-    // The worker holds the rows, as the changes left them, against runs.
+    // The worker holds the rows, as the changes left them, against runs: the next change waits for a check, however slow the build.
     const before = await server();
-    await sleep(2500);
+    for (let now = before, deadline = Date.now() + 30_000; now.delta_checks === before.delta_checks && Date.now() < deadline; await sleep(100)) now = await server();
     await step(`update ${t} set k = k + 1 where id = 'c007'`, "after the checks");
     const end = await server();
     assert.ok(end.delta_checks > before.delta_checks, "checks ran");
@@ -1006,9 +1007,9 @@ describe("the delta path", { skip }, () => {
     await step(`delete from ${t} where id in (${href(2001)}, ${href(2002, true)})`, "two rows go");
     await step(`delete from ${t} where owner = 1 and k between 100 and 1000`, "rows go at once");
     await step(`insert into ${t} select ${href("g")}, 1, g from generate_series(100, 1000) g where g % 40 = 1`, "and come back under the same keys");
-    // The worker holds the rows, as the changes left them, against runs.
+    // The worker holds the rows, as the changes left them, against runs: the next change waits for a check, however slow the build.
     const before = await server();
-    await sleep(2500);
+    for (let now = before, deadline = Date.now() + 30_000; now.delta_checks === before.delta_checks && Date.now() < deadline; await sleep(100)) now = await server();
     await step(`update ${t} set k = k + 1 where id = ${href(1)}`, "after the checks");
     const end = await server();
     assert.ok(end.delta_checks > before.delta_checks, "checks ran");
