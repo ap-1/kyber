@@ -5855,12 +5855,12 @@ check_should_yield(void)
 
 #ifdef KYBER_FAULTS
 /*
- * kyber.check_pause, a build for tests' pause before a check reads its rows, for its whole time. pg_usleep returns early at any signal: on x64 the pause of a check run right after another gave way often lasted a millisecond, so that check ended before a test could read that the change it gave way to was delivered first. A worker told to end stops pausing.
+ * A build for tests' pause (kyber.check_pause before a check reads its rows, kyber.family_pause after a family probe's pass reads its own), for its whole time. pg_usleep returns early at any signal: on x64 the pause of a check run right after another gave way often lasted a millisecond, so that check ended before a test could read that the change it gave way to was delivered first. A worker told to end stops pausing.
  */
 static void
-check_pause(void)
+fault_pause(int ms)
 {
-	TimestampTz until = TimestampTzPlusMilliseconds(GetCurrentTimestamp(), kyber_check_pause);
+	TimestampTz until = TimestampTzPlusMilliseconds(GetCurrentTimestamp(), ms);
 	long		left;
 
 	while (!ProcDiePending && (left = TimestampDifferenceMilliseconds(GetCurrentTimestamp(), until)) > 0)
@@ -10516,7 +10516,7 @@ delta_check(LiveQuery *q, MemoryContext batch)
 	AcceptInvalidationMessages();
 	before = invalidations;
 #ifdef KYBER_FAULTS
-	check_pause();
+	fault_pause(kyber_check_pause);
 #endif
 	initStringInfo(&readset);
 	in_delta_check = true;
@@ -12788,7 +12788,7 @@ typedef struct FamilyAnswer
 } FamilyAnswer;
 
 static uint64 family_probes = 0;
-static uint64 family_probe_queries = 0;
+static uint64 family_probe_queries = 0; /* the turns that took a family probe's rows */
 
 /*
  * Whether a probe's plan reads no stored relation but the driving table's own (its partitions, the table under a view), each once: a view's and a partitioned table's own entries hold nothing. A capture of such a probe records only what an uncaptured probe counts, the executors a function starts, so a family probe needs none. Nor does it read anything beside its driving tables for a later change there to reach its queries by (kyber_capture_others, ring_delta_note_captured): what it reads, the rows under its keys, its merge holds as a lone probe's does, and a function's executor sends its queries to runs.
@@ -13008,6 +13008,9 @@ probe_family(KeptPlan *k, LiveQuery *q, List *members, Snapshot snap, RowsDest *
 		ExecutorFinish(fqd);
 		ExecutorEnd(fqd);
 		FreeQueryDesc(fqd);
+#ifdef KYBER_FAULTS
+		fault_pause(kyber_family_pause);
+#endif
 		family_probes++;
 		check_rerun_limit();
 		*running = false;
@@ -13124,9 +13127,6 @@ probe_family(KeptPlan *k, LiveQuery *q, List *members, Snapshot snap, RowsDest *
 			for (i = 1; i < fg->n; i++)
 				if (answers[fg->at[i]].nprobed >= 0)
 					answers[fg->at[i]].nprobed = FAMILY_PROBE_ALONE;
-		for (i = 0; i < fg->n; i++)
-			if (answers[fg->at[i]].nprobed >= 0)
-				family_probe_queries++;
 	}
 }
 
@@ -13395,7 +13395,6 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 		kyber_capture_count_starts(true);
 		no_param = list_length(stmt->paramExecTypes);
 		initStringInfo(&others);
-		INSTR_TIME_SET_CURRENT(probes_started);
 		/* The queries a family probe answers, in one pass for each set of changes: what sets them apart is only their parameters. */
 		if (!seed && can_share && (!capture || (!kyber_delta_captures(k->delta) && reads_only_driving(stmt, driving, ndriving))) && kept == NULL &&
 			nidentity == 0 && q->nptypes > 0 && !kyber_delta_grouped(k->delta) && kyber_delta_nsec(k->delta) == 0 && kyber_delta_family_usable(k->delta) &&
@@ -13404,6 +13403,8 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 			answers = palloc(sizeof(FamilyAnswer) * list_length(members));
 			probe_family(k, q, members, snap, &dest, ev, in, ioparams, stmt, &rels, capture, answers, &working, &family_running);
 		}
+		/* The cap on the probes' time (KYBER_FAMILY_MAX_MS) is on those made turn by turn: what the family probe took is spent whatever the turns do. */
+		INSTR_TIME_SET_CURRENT(probes_started);
 		/*
 		 * The probes: as many as what follows them can deliver before the batch's caps, the rest for their own turns. What each turn cost is read off the worker's CPU clock, whose reading is a system call: a turn's end is the next one's start, and a batch of one turn reads only the batch's.
 		 */
@@ -13543,7 +13544,8 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 			}
 			if ((!fam && nturns - nfamily >= KYBER_FAMILY_MAX_QUERIES) || (alone && foreach_current_index(lc) > 0))
 				break;
-			if (nturns > 0)
+			/* A member the family probe answered is not put off at the cap: its turn only merges, and its own would probe it again. */
+			if (nturns > 0 && !fam)
 			{
 				instr_time	since;
 
@@ -14263,6 +14265,7 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 				{
 					turns[nturns].cpu_us = answers[at].cpu_us + turns[nturns].elapsed_us;
 					nfamily++;
+					family_probe_queries++;
 				}
 				else if (!one_member)
 				{
@@ -15043,7 +15046,7 @@ again:
 				AcceptInvalidationMessages();
 				before = invalidations;
 #ifdef KYBER_FAULTS
-				check_pause();
+				fault_pause(kyber_check_pause);
 #endif
 				done = run_family(members, n, run, started, &end, &error, &stopped_started);
 				snap = batch_snapshot;

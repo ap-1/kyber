@@ -3711,6 +3711,31 @@ describe("the delta path", { skip }, () => {
     }
   });
 
+  test("a family probe's pass that takes longer than the probes' time in a turn still gives each query it answered that answer, once (KYBER_FAULTS)", { timeout: 60_000 }, async (t) => {
+    const [{ pause }] = (await sql.query<{ pause: string | null }>("select current_setting('kyber.family_pause', true) as pause")) as [{ pause: string | null }];
+    if (pause === null) return t.skip("kyber was built without -DKYBER_FAULTS, which has the pause this needs");
+    const restart = async () => {
+      await admin.query("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_delta' and backend_type = 'kyber worker'");
+      for (let i = 0; i < 100 && (await admin.query("select 1 from pg_replication_slots where database = 'kyber_test_delta' and active")).length > 0; i++) await sleep(50);
+    };
+    const tab = await table();
+    // Eight ranges over owner, each holding owner 39's rows. The pass waits 20 ms, past the 5 ms the probes of a turn may take (KYBER_FAMILY_MAX_MS), as a slow server's pass does.
+    const text = `select id, owner, title from ${tab} where owner >= $1 order by id`;
+    await admin.query("alter database kyber_test_delta set kyber.family_pause = 20");
+    await restart();
+    try {
+      const lives = await Promise.all(Array.from({ length: 8 }, (_, i) => sql.watch<{ id: number; owner: number; title: string }>(text, [30 + i])));
+      const a = await byPath((i) => sql.query(`update ${tab} set title = 'paused${i}' where id = ${39 + 400 * i}`), () => Promise.all(lives.map((l) => l.sync())), 8, "a row in every range changes");
+      const b = await server();
+      assert.deepEqual([b.family_probes - a.family_probes, b.family_probe_queries - a.family_probe_queries], [1, 8], "one pass, and each query took its answer once");
+      for (const [i, l] of lives.entries()) assert.deepEqual(l.data, await sql.query(text, [30 + i]), `query ${30 + i} is a fresh run's`);
+      await Promise.all(lives.map((l) => l.close()));
+    } finally {
+      await admin.query("alter database kyber_test_delta reset kyber.family_pause");
+      await restart();
+    }
+  });
+
   test("kyber.max_result_bytes holds as changes add to a result: the run they send it to ends it", async () => {
     await sql.query("create table delta_bytes (id int primary key, t text)");
     await sql.query("insert into delta_bytes values (1, 'x')");
