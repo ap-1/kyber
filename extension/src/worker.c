@@ -4272,6 +4272,35 @@ xid_cmp(TransactionId a, TransactionId b)
 	return d < 0 ? -1 : d > 0;
 }
 
+/*
+ * Room for one more xid in `xids`: a full list doubles, as a List does on a release build. A Postgres built with
+ * DEBUG_LIST_MEMORY_USAGE, as the crash hunt's is, grows a List by one cell at a time and copies it each time, so a query
+ * holding thousands of commits made each one after them cost a copy of them all, and a worker behind its commits fell
+ * further behind.
+ */
+static List *
+xids_room(List *xids)
+{
+	ListCell   *cells;
+
+	if (xids == NIL || xids->length < xids->max_length)
+		return xids;
+	cells = MemoryContextAlloc(GetMemoryChunkContext(xids), sizeof(ListCell) * xids->length * 2);
+	memcpy(cells, xids->elements, sizeof(ListCell) * xids->length);
+	if (xids->elements != xids->initial_elements)
+		pfree(xids->elements);
+	xids->elements = cells;
+	xids->max_length = xids->length * 2;
+	return xids;
+}
+
+/* Appends `xid` to `xids`, whatever is already there. */
+static List *
+xids_append(List *xids, TransactionId xid)
+{
+	return lappend_int(xids_room(xids), (int) xid);
+}
+
 /* Adds `xid` to `xids` unless it is there. */
 static List *
 xids_add(List *xids, TransactionId xid)
@@ -4293,9 +4322,9 @@ xids_add(List *xids, TransactionId xid)
 			else
 				hi = mid;
 		}
-		return list_insert_nth_int(xids, lo, (int) xid);
+		return list_insert_nth_int(xids_room(xids), lo, (int) xid);
 	}
-	return lappend_int(xids, (int) xid);
+	return xids_append(xids, xid);
 }
 
 /* The xids of both: `a` itself where it holds every one of `b`, as it does for each query after the first that a commit reached on a channel, else a new list. */
@@ -10390,9 +10419,9 @@ delta_finish(LiveQuery *q, Snapshot snap)
 	MemoryContextSwitchTo(q->cxt);
 	foreach(lc, q->txids)
 		if (XidInMVCCSnapshot((TransactionId) lfirst_int(lc), snap))
-			unnamed = lappend_int(unnamed, lfirst_int(lc));
+			unnamed = xids_append(unnamed, (TransactionId) lfirst_int(lc));
 		else
-			named = lappend_int(named, lfirst_int(lc));
+			named = xids_append(named, (TransactionId) lfirst_int(lc));
 	MemoryContextSwitchTo(old);
 	list_free(d->changes);
 	list_free(q->txids);
@@ -11479,7 +11508,7 @@ finish_run(LiveQuery *q, RunTurn turn, LiveResult *result, ErrorData *error, Str
 			TransactionId tx = (TransactionId) lfirst_int(mc);
 
 			if (snapshot_shows(q, tx))
-				shown = lappend_int(shown, (int) tx);
+				shown = xids_append(shown, tx);
 			else if (using_core_ring && !q->dead)
 				on_hit(q->id, tx, !XLogRecPtrIsInvalid(turn.pending) ? turn.pending : decoded_lsn(), false);
 		}
