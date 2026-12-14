@@ -243,6 +243,8 @@ typedef struct SubFloor
 #endif
 #endif
 #define KYBER_FAMILY_MAX_MS 5
+/* How long one turn of the scrub runs for at most, by its queries' last runs: a commit that comes meanwhile waits for it. */
+#define KYBER_SCRUB_SLICE_MS 1
 #define KYBER_FAMILY_MAX_BYTES (4 * 1024 * 1024)
 #define EXPENSIVE_WAIT_MS 1000
 /* The most copies of a CTE's query a rerun's planner may make; 100 chained CTEs plan in about 20 ms. */
@@ -9798,7 +9800,7 @@ delta_checks_due(void)
 }
 
 /*
- * Scrubbing: while the worker has nothing else to do, queries on the path are checked before their time, within kyber.delta_scrub_share of the worker's time, so a wrong state lasts milliseconds on a quiet server rather than a check period. Those that took a change since their last check go first, oldest first. When none waits, the scrub goes on round every query that has ever taken a change, the one checked longest ago first, each at most once a check period: a change no commit reported (a miss of the path's or the decoder's) leaves no change to queue a check by, and a query found right once can go wrong later. Each turn takes one statement whole, every query of its kept plan the turn finds, which then run as one family (run_batch). A query whose last run took a batch's time (KYBER_BATCH_MAX_MS) or more waits for its time: a commit that comes while it is checked waits for it.
+ * Scrubbing: while the worker has nothing else to do, queries on the path are checked before their time, within kyber.delta_scrub_share of the worker's time, so a wrong state lasts milliseconds on a quiet server rather than a check period. Those that took a change since their last check go first, oldest first. When none waits, the scrub goes on round every query that has ever taken a change, the one checked longest ago first, each at most once a check period: a change no commit reported (a miss of the path's or the decoder's) leaves no change to queue a check by, and a query found right once can go wrong later. Each turn takes queries of one statement, those of its kept plan the turn finds, which then run as one family (run_batch), until their last runs add up to KYBER_SCRUB_SLICE_MS: a commit that comes while they are checked waits for them, so a statement of many queries is checked over several turns. A query whose last run took a batch's time (KYBER_BATCH_MAX_MS) or more waits for its time.
  */
 static double scrub_tokens_us = 0;
 static TimestampTz scrub_last = 0;
@@ -9838,6 +9840,7 @@ scrub_due(void)
 	KeptPlan   *k = NULL;
 	int			n = 0;
 	int			looked = 0;
+	double		slice_ms = 0;
 
 	if (kyber_delta_scrub_share <= 0 || kyber_delta_check_seconds <= 0 || (dlist_is_empty(&check_queue) && dlist_is_empty(&scrub_rounds)))
 		return false;
@@ -9855,8 +9858,9 @@ scrub_due(void)
 		if (!scrubbable(d->query) || (k != NULL && d->query->kept != k))
 			continue;
 		k = d->query->kept;
+		slice_ms += d->query->last_ms;
 		scrub_take(d->query);
-		if (++n == KYBER_FAMILY_MAX_QUERIES || k == NULL)
+		if (++n == KYBER_FAMILY_MAX_QUERIES || k == NULL || slice_ms >= KYBER_SCRUB_SLICE_MS)
 			break;
 	}
 	/*
@@ -9879,8 +9883,9 @@ scrub_due(void)
 			if (k != NULL && d->query->kept != k)
 				continue;
 			k = d->query->kept;
+			slice_ms += d->query->last_ms;
 			scrub_take(d->query);
-			if (++n == KYBER_FAMILY_MAX_QUERIES || k == NULL)
+			if (++n == KYBER_FAMILY_MAX_QUERIES || k == NULL || slice_ms >= KYBER_SCRUB_SLICE_MS)
 				break;
 		}
 	scrubbing = n > 0;
