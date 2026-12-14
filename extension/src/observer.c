@@ -201,6 +201,7 @@ static KyberQualTerm *cap_hybrid_terms = NULL;
 static int	cap_hybrid_nterms = 0;
 static ScanState *cap_hybrid_ss = NULL;		/* live during shared-plan family runs; cleared in forget_hooks */
 static List *cap_hybrid_extra = NIL;
+static bool cap_hybrid_extra_exact = false;	/* cap_hybrid_extra is a btree index scan's condition (KyberQualTerm.indexed) */
 /* Executors started while a probe runs uncaptured, which only a capture could account for; -1 while none is counted. */
 static int	uncaptured_starts = -1;
 static uint64 generation = 0;
@@ -233,6 +234,7 @@ typedef struct KyberCaptureFrame
 	int			cap_hybrid_nterms;
 	ScanState  *cap_hybrid_ss;
 	List	   *cap_hybrid_extra;
+	bool		cap_hybrid_extra_exact;
 	int			uncaptured_starts;
 	uint64		generation;
 	MemoryContext cap_cxt;
@@ -1162,8 +1164,19 @@ extract_hybrid_qual_list(List *quals, Index scanrelid, PlanState *ps, Relation h
 	}
 }
 
+/* The filter's terms of a scan's index condition, marked where the scan never read a row that fails one (KyberQualTerm.indexed). */
 static void
-capture_hybrid_scan(ScanState *ss, List *extra_quals)
+extract_index_terms(List *quals, bool exact, ScanState *ss, Relation heap, int *cap)
+{
+	int			from = cap_hybrid_nterms;
+
+	extract_hybrid_qual_list(quals, ((Scan *) ss->ps.plan)->scanrelid, &ss->ps, heap, &cap_hybrid_terms, &cap_hybrid_nterms, cap, &cap_hybrid_empty);
+	for (int i = from; i < cap_hybrid_nterms; i++)
+		cap_hybrid_terms[i].indexed = exact;
+}
+
+static void
+capture_hybrid_scan(ScanState *ss, List *extra_quals, bool exact)
 {
 	Relation	heap = ss->ss_currentRelation;
 	MemoryContext old;
@@ -1194,12 +1207,12 @@ capture_hybrid_scan(ScanState *ss, List *extra_quals)
 	cap_hybrid_empty = false;
 	cap_hybrid_ss = ss;
 	cap_hybrid_extra = extra_quals;
+	cap_hybrid_extra_exact = exact;
 	if (ss->ps.plan->qual != NIL)
 		extract_hybrid_qual_list(ss->ps.plan->qual, ((Scan *) ss->ps.plan)->scanrelid,
 								 &ss->ps, heap, &cap_hybrid_terms, &cap_hybrid_nterms, &cap, &cap_hybrid_empty);
 	if (!cap_hybrid_empty && extra_quals != NIL)
-		extract_hybrid_qual_list(extra_quals, ((Scan *) ss->ps.plan)->scanrelid,
-								 &ss->ps, heap, &cap_hybrid_terms, &cap_hybrid_nterms, &cap, &cap_hybrid_empty);
+		extract_index_terms(extra_quals, exact, ss, heap, &cap);
 	MemoryContextSwitchTo(old);
 }
 
@@ -1430,6 +1443,13 @@ locks_at_start(Relation index)
 	return index != NULL && !index->rd_indam->ampredlocks;
 }
 
+/* A btree's scan returns no row its condition refuses, since its operators are exact, and locks the leaf pages a new row in that range would go to. */
+static bool
+is_btree(Relation index)
+{
+	return index != NULL && index->rd_rel->relam == BTREE_AM_OID;
+}
+
 /* Whether any index scan under a bitmap's sources locks its index only as it starts. */
 static bool
 bitmap_locks_at_start(PlanState *ps)
@@ -1546,7 +1566,7 @@ instrument(PlanState *ps, void *context)
 				Relation	heap = ((ScanState *) ps)->ss_currentRelation;
 
 				if (cap_core_mode)
-					capture_hybrid_scan((ScanState *) ps, NIL);
+					capture_hybrid_scan((ScanState *) ps, NIL, false);
 				if (!cap_core_mode && kyber_qual_capture && ps->plan->qual != NIL)
 				{
 					MemoryContext old = MemoryContextSwitchTo(cap_run_cxt);
@@ -1591,7 +1611,7 @@ instrument(PlanState *ps, void *context)
 
 				/* Its index conditions name the index's columns (INDEX_VAR), so they reach the filter as the table's. */
 				if (cap_core_mode)
-					capture_hybrid_scan((ScanState *) ps, index_only_quals((IndexOnlyScanState *) ps));
+					capture_hybrid_scan((ScanState *) ps, index_only_quals((IndexOnlyScanState *) ps), is_btree(((IndexOnlyScanState *) ps)->ioss_RelationDesc));
 				rel = note_rel(((ScanState *) ps)->ss_currentRelation, true);
 				if (cap_core_mode && locks_at_start(((IndexOnlyScanState *) ps)->ioss_RelationDesc))
 					rel->begun = true;
@@ -1608,7 +1628,7 @@ instrument(PlanState *ps, void *context)
 				CapRel	   *rel;
 
 				if (cap_core_mode)
-					capture_hybrid_scan((ScanState *) ps, ((IndexScan *) ps->plan)->indexqualorig);
+					capture_hybrid_scan((ScanState *) ps, ((IndexScan *) ps->plan)->indexqualorig, is_btree(((IndexScanState *) ps)->iss_RelationDesc));
 				if (node_hooks != NULL && hash_search(node_hooks, &ps, HASH_FIND, NULL) != NULL)
 					break;
 				rel = note_rel(((ScanState *) ps)->ss_currentRelation, false);
@@ -1625,7 +1645,7 @@ instrument(PlanState *ps, void *context)
 				CapRel	   *rel;
 
 				if (cap_core_mode)
-					capture_hybrid_scan((ScanState *) ps, ((BitmapHeapScan *) ps->plan)->bitmapqualorig);
+					capture_hybrid_scan((ScanState *) ps, ((BitmapHeapScan *) ps->plan)->bitmapqualorig, false);
 				collect_bitmap_sources(outerPlanState(ps), &sources);
 				/* Coarse by what the plan is, so for every run of it: a family's later queries and a probe's later keys start from what note_rel keeps, and this scan records nothing for them. */
 				rel = note_rel(((ScanState *) ps)->ss_currentRelation, sources == NIL || steps_array_keys(sources));
@@ -3814,6 +3834,7 @@ kyber_capture_push(void)
 	saved_cap.cap_hybrid_nterms = cap_hybrid_nterms;
 	saved_cap.cap_hybrid_ss = cap_hybrid_ss;
 	saved_cap.cap_hybrid_extra = cap_hybrid_extra;
+	saved_cap.cap_hybrid_extra_exact = cap_hybrid_extra_exact;
 	saved_cap.uncaptured_starts = uncaptured_starts;
 	saved_cap.generation = generation;
 	saved_cap.cap_cxt = cap_cxt;
@@ -3898,6 +3919,7 @@ kyber_capture_pop(void)
 	cap_hybrid_nterms = saved_cap.cap_hybrid_nterms;
 	cap_hybrid_ss = saved_cap.cap_hybrid_ss;
 	cap_hybrid_extra = saved_cap.cap_hybrid_extra;
+	cap_hybrid_extra_exact = saved_cap.cap_hybrid_extra_exact;
 	uncaptured_starts = saved_cap.uncaptured_starts;
 	generation = saved_cap.generation;
 	cap_cxt = saved_cap.cap_cxt;
@@ -4404,8 +4426,7 @@ kyber_capture_hybrid_filter(MemoryContext cxt)
 			extract_hybrid_qual_list(cap_hybrid_ss->ps.plan->qual, ((Scan *) cap_hybrid_ss->ps.plan)->scanrelid,
 									 &cap_hybrid_ss->ps, heap, &cap_hybrid_terms, &cap_hybrid_nterms, &cap, &cap_hybrid_empty);
 		if (!cap_hybrid_empty && cap_hybrid_extra != NIL)
-			extract_hybrid_qual_list(cap_hybrid_extra, ((Scan *) cap_hybrid_ss->ps.plan)->scanrelid,
-									 &cap_hybrid_ss->ps, heap, &cap_hybrid_terms, &cap_hybrid_nterms, &cap, &cap_hybrid_empty);
+			extract_index_terms(cap_hybrid_extra, cap_hybrid_extra_exact, cap_hybrid_ss, heap, &cap);
 		MemoryContextSwitchTo(old);
 	}
 
@@ -4439,15 +4460,17 @@ kyber_capture_hybrid_filter(MemoryContext cxt)
 	return f;
 }
 
-bool
-kyber_hybrid_filter_matches_tuple(const KyberHybridFilter *f, HeapTuple tuple)
+/* Whether a tuple passes the filter's terms, or with `indexed` only those of its scan's index condition (KyberQualTerm.indexed). Anything it cannot judge passes. */
+static bool
+filter_matches(const KyberHybridFilter *f, HeapTuple tuple, bool indexed)
 {
 	int			i;
 
 	if (f == NULL || tuple == NULL || f->tupdesc == NULL)
 		return true;
+	/* A contradiction among the other terms leaves the scan reading the rows its index condition found. */
 	if (f->empty_always)
-		return false;
+		return indexed;
 
 	for (i = 0; i < f->nterms; i++)
 	{
@@ -4455,6 +4478,9 @@ kyber_hybrid_filter_matches_tuple(const KyberHybridFilter *f, HeapTuple tuple)
 		Form_pg_attribute attr;
 		bool		isnull;
 		Datum		d;
+
+		if (indexed && !t->indexed)
+			continue;
 
 		if (t->att <= 0 || t->att > f->tupdesc->natts)
 			return true;
@@ -4507,6 +4533,19 @@ kyber_hybrid_filter_matches_tuple(const KyberHybridFilter *f, HeapTuple tuple)
 		}
 	}
 	return true;
+}
+
+bool
+kyber_hybrid_filter_matches_tuple(const KyberHybridFilter *f, HeapTuple tuple)
+{
+	return filter_matches(f, tuple, false);
+}
+
+/* Whether the scan could have read a tuple: it passes every term of the scan's index condition. */
+bool
+kyber_hybrid_filter_index_matches(const KyberHybridFilter *f, HeapTuple tuple)
+{
+	return filter_matches(f, tuple, true);
 }
 
 void

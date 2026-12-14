@@ -161,6 +161,7 @@ typedef struct KyberQualTerm
 	Oid			opfn;
 	Oid			coll;
 	char		kind;			/* 'v' (opfn(col, val)), 'n' (IS NULL), 'm' (IS NOT NULL) */
+	bool		indexed;		/* of a btree index scan's condition: a row failing it, the scan never read */
 	bool		val_byval;
 	int16		val_len;
 	Datum		val;
@@ -179,6 +180,7 @@ typedef struct KyberHybridFilter
 
 extern KyberHybridFilter *kyber_capture_hybrid_filter(MemoryContext cxt);
 extern bool kyber_hybrid_filter_matches_tuple(const KyberHybridFilter *f, HeapTuple tuple);
+extern bool kyber_hybrid_filter_index_matches(const KyberHybridFilter *f, HeapTuple tuple);
 
 /* decoder.c, for the worker */
 struct LogicalDecodingContext;
