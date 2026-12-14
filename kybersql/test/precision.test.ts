@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { LiveError } from "../src/index.ts";
 import { Postgres } from "./reference/index.ts";
-import { dropWithWorker, liveSkip, Reader } from "./helpers.ts";
+import { dropWithWorker, liveSkip, onRing, Reader } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skip = await liveSkip(url);
@@ -95,8 +95,15 @@ describe("kyber's precision", { skip }, () => {
     assert.equal(first.value.length, items.length);
     const runs = await settled(live);
     await sql.query(`insert into px_tags values ($1, 'elsewhere')`, [outside[0]!.id]);
-    await reader.none(400);
-    assert.equal(await settled(live), runs, "a tag on an item the loop never probed ran the query again");
+    if (await onRing(sql)) {
+      // On the commit ring, what the loop's probes read of the inner index it holds as WatchLocks on the index's leaf pages, not the keys it looked up: a tag that lands on one of those pages reaches the query, and a run or a probe answers it, as the cost of each says.
+      await live.sync();
+      assert.deepEqual(live.data, await sql.as({ settings: { enable_hashjoin: "off", enable_mergejoin: "off" } }).query(`select i.id, t.tag from px_items i join px_tags t on t.item = i.id where i.owner = 'user5' and i.at < '2026-02-01' order by 1, 2`));
+      reader.drain();
+    } else {
+      await reader.none(400);
+      assert.equal(await settled(live), runs, "a tag on an item the loop never probed ran the query again");
+    }
     await sql.query(`insert into px_tags values ($1, 'probed')`, [items[1]!.id]);
     const b = await reader.next();
     assert.deepEqual(b.events.map((e) => e.kind), ["added"]);
@@ -180,8 +187,18 @@ describe("kyber's precision", { skip }, () => {
     };
     const before = await reached();
     await sql.query(`update px_nokey set v = 'w' where k = 4`);
-    await live.sync();
-    assert.equal(await reached(), before + 1, "an update to any row reaches it: nothing says which row it was");
+    if (await onRing(sql)) {
+      // The commit ring's frame carries the old row whole whatever the replica identity, so the query's filter sees that the row was never in its range.
+      await live.sync();
+      assert.equal(await reached(), before, "an update to a row outside its range reaches nothing");
+      await sql.query(`insert into px_nokey values (3, 'in')`);
+      await live.sync();
+      assert.equal(await reached(), before + 1, "and a row written into it reaches it");
+      assert.deepEqual(live.data, await sql.query(`select count(*)::int4 as n from px_nokey where k = 3`));
+    } else {
+      await live.sync();
+      assert.equal(await reached(), before + 1, "an update to any row reaches it: nothing says which row it was");
+    }
     await live.close();
   });
 

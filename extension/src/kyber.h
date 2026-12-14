@@ -146,6 +146,7 @@ extern void kyber_capture_resume(bool prev, int saved_starts);
 extern void kyber_capture_push(void);
 extern void kyber_capture_pop(void);
 extern List *kyber_capture_depends(MemoryContext cxt, bool *complete);
+extern void kyber_capture_depends_shape(bool *held, bool *bodies);
 extern void kyber_capture_reset(void);
 extern void kyber_capture_next_run(void);
 extern void kyber_capture_note_bodies(void);
@@ -221,6 +222,24 @@ extern void kyber_decoder_forget_text(struct LogicalDecodingContext *ctx, int64 
 extern void kyber_decoder_settle(struct LogicalDecodingContext *ctx, TransactionId xmin, XLogRecPtr lsn);
 extern void kyber_empty_caches_in_replay(void);
 extern void kyber_types_changed(TransactionId xid);
+
+/*
+ * A catalog row a frame of the commit ring carries (decoder.c, kyber_ring_changes_only_storage): a version of a row its
+ * transaction wrote, in the order it wrote them, an insert's new version, an update's old and then its new, a
+ * deletion's old. A catalog the frame names with no row has `row.t_data` NULL.
+ */
+typedef struct KyberCatalogRow
+{
+	Oid			catalog;
+	bool		made;			/* the version an insert made */
+	HeapTupleData row;
+} KyberCatalogRow;
+
+#define KYBER_NO_TYPE_CHANGE 0
+#define KYBER_ROW_TYPE_CHANGE 1
+#define KYBER_TYPE_CHANGE 2
+extern bool kyber_ring_changes_only_storage(const KyberCatalogRow *rows, int n);
+extern int	kyber_ring_changes_a_type(const KyberCatalogRow *rows, int n);
 
 /* worker.c */
 extern void kyber_worker_init(void);
