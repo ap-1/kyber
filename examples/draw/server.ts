@@ -118,6 +118,11 @@ const STATIC = path.resolve(
 
 const FLUSH_EVERY_MS = 30;
 /**
+ * Cursors go to every page on this clock, each frame carrying every position since the last. A frame per write would
+ * be 33 a second to every viewer; this is 20, for about 20 ms more lag.
+ */
+const CURSORS_EVERY_MS = 50;
+/**
  * How far back a visitor's row keeps their pointer's positions: a live query delivers the newest row of a burst of
  * commits, so each row carries the positions the ones before it wrote too.
  */
@@ -460,7 +465,7 @@ const relayed = new Map<string, number>();
 /**
  * Each moved cursor as `[id, x, y, color, width, drawing, at, t, trail]`, the most recently moved first: `at` when
  * Postgres committed that position, `t` when the visitor's page sampled it, on that page's clock, and `trail` each
- * position pages haven't had yet, as `[x, y, t]`. Sent as each commit arrives, so pages get every position the
+ * position pages haven't had yet, as `[x, y, dt]`, `dt` milliseconds after `t`. So pages get every position the
  * pointer went through, at the times it went through them.
  */
 function broadcastCursors() {
@@ -470,9 +475,11 @@ function broadcastCursors() {
     .slice(0, MAX_CURSORS)
     .map((c) => {
       const after = relayed.get(c.client) ?? -Infinity;
-      const trail = (c.trail ?? []).filter(([, , t]) => t > after);
-      if (trail.length > 0) relayed.set(c.client, trail[trail.length - 1]![2]);
-      return [c.client, c.x, c.y, c.color, c.width, c.stroke ? 1 : 0, c.at, c.t === null ? null : Number(c.t), trail];
+      const fresh = (c.trail ?? []).filter(([, , t]) => t > after);
+      if (fresh.length > 0) relayed.set(c.client, fresh[fresh.length - 1]![2]);
+      const t = c.t === null ? null : Number(c.t);
+      const trail = t === null ? [] : fresh.map(([x, y, at]) => [x, y, Math.round((at - t) * 10) / 10]);
+      return [c.client, c.x, c.y, c.color, c.width, c.stroke ? 1 : 0, c.at, t, trail];
     });
   moved.clear();
   broadcast({ kind: 'cursors', now: Date.now(), cursors });
@@ -526,7 +533,6 @@ async function follow() {
         }
       }
       send(out, batch.txids[0]);
-      broadcastCursors();
     }
     fail('cursors live query', 'ended');
   })().catch((err) => fail('cursors live query', err));
@@ -727,6 +733,7 @@ async function main() {
   await follow();
 
   setInterval(() => void flush(), FLUSH_EVERY_MS);
+  setInterval(broadcastCursors, CURSORS_EVERY_MS);
   setInterval(() => {
     if (!statusDue) return;
     statusDue = false;

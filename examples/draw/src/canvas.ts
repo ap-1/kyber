@@ -196,7 +196,7 @@ interface Frame {
   events?: Row[];
   /**
    * `[id, x, y, color, width, drawing, at, t, trail]`: `at` when the server got that position, `t` when its page
-   * sampled it, and `trail` every position since the last frame, as `[x, y, t]`
+   * sampled it, and `trail` every position since the last frame, as `[x, y, dt]`, `dt` milliseconds after `t`
    */
   cursors?: Array<[string, number, number, ColorName, number, 0 | 1, number?, (number | null)?, Array<[number, number, number]>?]>;
 }
@@ -874,7 +874,7 @@ export class SharedCanvas {
         // two clocks can't be ordered against each other, so the first timed position starts the pen's path afresh.
         if (typeof t === 'number') {
           if (!peer.timed) Object.assign(peer, { path: [], timed: true, trips: [], needs: [], s: undefined });
-          this.#arrive(peer, trail?.length ? trail : [[x, y, t]]);
+          this.#arrive(peer, trail?.length ? trail.map(([px, py, dt]) => [px, py, t + dt]) : [[x, y, t]]);
         } else if (!peer.timed) this.#arrive(peer, [[x, y, got ?? f.now ?? this.#serverNow()]]);
         if (peer.path.length > 0) this.#peers.set(id, peer);
       }
