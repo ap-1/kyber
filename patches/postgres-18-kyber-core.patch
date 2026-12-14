@@ -1936,10 +1936,10 @@ index 6cbaf23b85..65b4be4836 100644
  	lwlock.o \
 diff --git a/src/backend/storage/lmgr/kyber_watch.c b/src/backend/storage/lmgr/kyber_watch.c
 new file mode 100644
-index 0000000000..a445d10568
+index 0000000000..54511beb4c
 --- /dev/null
 +++ b/src/backend/storage/lmgr/kyber_watch.c
-@@ -0,0 +1,1519 @@
+@@ -0,0 +1,1540 @@
 +/*-------------------------------------------------------------------------
 + *
 + * kyber_watch.c
@@ -2450,6 +2450,27 @@ index 0000000000..a445d10568
 +	kyber_watch_recording_db = dbOid;
 +	kyber_watch_is_parallel = false;
 +	kyber_watch_recording_id = query_id;
++}
++
++/* Drops what the recording took of one relation, whose changes its caller hears some other way. */
++void
++KyberWatchRecordForget(Oid relOid)
++{
++	HASH_SEQ_STATUS status;
++	LocalTargetKey *tk;
++	LocalPageCount *pc;
++
++	if (rec_rels == NULL)
++		return;
++	(void) hash_search(rec_rels, &relOid, HASH_REMOVE, NULL);
++	hash_seq_init(&status, rec_targets);
++	while ((tk = (LocalTargetKey *) hash_seq_search(&status)) != NULL)
++		if (tk->relOid == relOid)
++			(void) hash_search(rec_targets, tk, HASH_REMOVE, NULL);
++	hash_seq_init(&status, rec_pages);
++	while ((pc = (LocalPageCount *) hash_seq_search(&status)) != NULL)
++		if (pc->relOid == relOid)
++			(void) hash_search(rec_pages, pc, HASH_REMOVE, NULL);
 +}
 +
 +void
@@ -3740,10 +3761,10 @@ index 0000000000..fde0635d98
 +#endif							/* KYBER_RING_H */
 diff --git a/src/include/storage/kyber_watch.h b/src/include/storage/kyber_watch.h
 new file mode 100644
-index 0000000000..be8c9d52b1
+index 0000000000..247d2fcb28
 --- /dev/null
 +++ b/src/include/storage/kyber_watch.h
-@@ -0,0 +1,85 @@
+@@ -0,0 +1,86 @@
 +/*-------------------------------------------------------------------------
 + *
 + * kyber_watch.h
@@ -3765,7 +3786,7 @@ index 0000000000..be8c9d52b1
 +#include "utils/relcache.h"
 +
 +#define KYBER_CORE_HOOKS 1
-+#define KYBER_WATCH_APPEND 1		/* KyberWatchAppendRecord */
++#define KYBER_WATCH_APPEND 1		/* KyberWatchAppendRecord, KyberWatchRecordForget */
 +
 +/* Statistics snapshot for kyber_watch_stats() */
 +typedef struct KyberWatchStatsData
@@ -3800,6 +3821,7 @@ index 0000000000..be8c9d52b1
 +								   Oid **watched_rels_out, int *nwatched_rels_out);
 +extern int	KyberWatchAppendRecord(uint64 query_id, Oid dbOid,
 +								   Oid **watched_rels_out, int *nwatched_rels_out);
++extern void KyberWatchRecordForget(Oid relOid);
 +extern void KyberWatchAbortRecord(void);
 +extern void KyberWatchUnregister(uint64 query_id);
 +extern void KyberWatchClearDatabase(Oid dbOid);
