@@ -17,14 +17,14 @@ Pick an existing tool over Kyber when your constraints fit one of the cases belo
 
 Here is how Kyber compares with polling, built-in notifications, managed realtime features, and sync engines:
 
-| Tool | Trigger | Delivers | Query language | Runs in | Access control |
+| Tool | Trigger | Delivers | Queries | Runs in | Auth |
 | --- | --- | --- | --- | --- | --- |
-| Polling | Timer (polls) | Full result | Any | Your app | Postgres roles/RLS or app auth |
-| `LISTEN`/`NOTIFY` | Push | Signal (8,000-byte cap); app refetches | Any | Any Postgres | Postgres roles/RLS or app auth |
-| Supabase Realtime | Push | Single-table row changes | Column filters | Supabase | Supabase JWTs + RLS |
-| Neon Realtime | Push | Query results | Deterministic SQL | Neon | Sealed capability tokens (no RLS) |
-| Electric | WAL → HTTP long-poll | Single-table shapes | `WHERE` + subqueries | External service | Auth proxy |
-| Zero | Push | Client-side store | ZQL | External service + SQLite replica | Query/mutation endpoints |
-| Convex | Push | Query results | TypeScript | Convex DB | In functions |
-| Hasura | Timer (polls) | Query results | GraphQL | External service | Hasura permissions |
-| **Kyber** | **Push (WAL)** | **Row events** | **Any `SELECT`** | **Self-hosted Postgres extension** | **Postgres roles/RLS or app auth** |
+| Polling | Timer | Full result | Any | App | Postgres / app |
+| `LISTEN`/`NOTIFY` | Push | 8 KB signal | Any | Any Postgres | Postgres / app |
+| Supabase Realtime | Push | Table rows | Column filters | Supabase | JWTs + RLS |
+| Neon Realtime | Push | Query results | Deterministic SQL | Neon | Capability tokens |
+| Electric | Long-poll | Table shapes | `WHERE` + subqueries | Sync service | Auth proxy |
+| Zero | Push | Client store | ZQL | Sync service + SQLite | App endpoints |
+| Convex | Push | Query results | TypeScript | Convex DB | Functions |
+| Hasura | Timer | Query results | GraphQL | GraphQL service | Hasura rules |
+| **Kyber** | **Push (WAL)** | **Row events** | **Any `SELECT`** | **Postgres extension** | **Postgres / app** |

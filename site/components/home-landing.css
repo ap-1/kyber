@@ -1601,17 +1601,20 @@
 }
 
 .kh-cmp-stage {
+  --cmp-feat: 210px;
   position: relative;
   width: 100%;
-  min-width: 900px;
+  max-width: 896px;
+  min-width: 794px;
+  margin: 0 auto;
 }
 
 .kh-cmp-col-frame {
   position: absolute;
   top: 0;
   bottom: 0;
-  left: 224px;
-  width: calc((100% - 224px) / 9);
+  left: var(--cmp-feat);
+  width: calc((100% - var(--cmp-feat)) / 9);
   border: 2px solid var(--dk-accent);
   border-radius: 0.75rem;
   background: #f9f5ff;
@@ -1643,15 +1646,15 @@
 }
 
 .kh-cmp-col-feature {
-  width: 224px;
+  width: var(--cmp-feat);
 }
 
 .kh-cmp-col-tool {
-  width: calc((100% - 224px) / 9);
+  width: calc((100% - var(--cmp-feat)) / 9);
 }
 
 .kh-cmp-tbl thead th {
-  padding: 0.875rem 0.375rem;
+  padding: 0.875rem 0.25rem;
   border-bottom: 1px solid var(--color-fd-border);
   font: 600 0.8125rem/1.2 var(--font-text);
   color: var(--color-fd-muted-foreground);
@@ -1667,7 +1670,7 @@
 
 .kh-cmp-wordmark {
   display: inline-block;
-  height: 15px;
+  height: 13.5px;
   width: auto;
   vertical-align: middle;
 }
