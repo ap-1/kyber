@@ -45,6 +45,9 @@ describe("the live oracle", { skip }, () => {
       { text: `select id, title from ${p}_tasks where not done order by due desc, id limit 5`, key: (r) => r.id },
       { text: `select p.id, ${p}_open(p.id) as open from ${p}_projects p where p.id in (1, 4) order by p.id` },
       { text: `select count(*)::int4 as n from ${p}_tasks where project = 5 and due is null` },
+      // A UNION ALL of two tables whose keys collide: a probe for one key reads both arms.
+      { text: `select id, title as label, 't' as src from ${p}_tasks where project = 2 and not done union all select id, name, 'p' from ${p}_projects where not archived order by src, id` },
+      { text: `select id, title as label, 't' as src from ${p}_tasks where project < 4 union all select id, name, 'p' from ${p}_projects where not archived order by label, src, id limit 6` },
     ];
     // The same statements with other parameters: these rerun as families, one executor state run again for each, so that each node of each shape has to start over.
     const family = (text: string, ...each: unknown[][]) => each.map((params) => ({ text, params }));

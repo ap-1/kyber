@@ -2679,8 +2679,8 @@ ring_delta_reindex(LiveQuery *q)
 		const Oid  *srels;
 		int			nsrels = kyber_delta_sec_rels(p, s, &srels);
 
-		/* The ring finds a secondary's queries by the keys their rows hold, which a sublink's table has none of: a change there runs. */
-		if (kyber_delta_sec_sublink(p, s))
+		/* The ring finds a secondary's queries by the keys their rows hold, which a sublink's table has none of, nor a UNION ALL arm's, whose new rows hold keys no row did: a change there runs. */
+		if (kyber_delta_sec_sublink(p, s) || kyber_delta_sec_arm(p, s))
 			continue;
 		for (j = 0; j < nsrels; j++)
 		{
@@ -4207,7 +4207,7 @@ core_ring_try_delta(LiveQuery *q, const KyberRingTxnHeader *hdr, const char *cha
 				const Oid  *srels;
 				int			nsrels;
 
-				if (kyber_delta_sec_sublink(plan, s))
+				if (kyber_delta_sec_sublink(plan, s) || kyber_delta_sec_arm(plan, s))
 					continue;
 				nsrels = kyber_delta_sec_rels(plan, s, &srels);
 
@@ -11121,6 +11121,15 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 					{
 						answered = false;
 						break;
+					}
+					/* A UNION ALL arm's key is the driving key: the probe for it reads every arm. */
+					if (kyber_delta_sec_arm(k->delta, s))
+					{
+						for (i = 0; i < nskeys && !sdest.overflow; i++)
+							(void) seckey_add_held(&sdest, skeys[i].key);
+						if (sdest.overflow)
+							answered = false;
+						continue;
 					}
 					/* 1. Held rows whose secondary key matched any changed key (covers DELETE / unmatched UPDATE / LEFT JOIN NULLing). */
 					if (m->result->sec_keys != NULL && nskeys > 0)

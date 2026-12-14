@@ -2714,6 +2714,78 @@ describe("the delta path", { skip }, () => {
     await live.close();
   });
 
+  test("a UNION ALL: a change to any arm's table probes its key in every arm, and the rows of other arms under that key come back as they were", async () => {
+    await sql.query("create table delta_ua_a (id int primary key, g int not null, v int not null) with (autovacuum_enabled = false)");
+    await sql.query("create table delta_ua_b (id int primary key, g int not null, active bool not null) with (autovacuum_enabled = false)");
+    await sql.query("create table delta_ua_c (id int primary key, g int not null) with (autovacuum_enabled = false)");
+    await sql.query("create table delta_ua_big (id bigint primary key, g int not null) with (autovacuum_enabled = false)");
+    // Keys that collide across tables: a probe for 5 reads delta_ua_a's 5 and delta_ua_b's 5.
+    await sql.query("insert into delta_ua_a select x, x % 4, x from generate_series(1, 40) x");
+    await sql.query("insert into delta_ua_b select x, x % 4, x % 2 = 0 from generate_series(1, 20) x");
+    await sql.query("insert into delta_ua_c select x, x % 3 from generate_series(1, 10) x");
+    await sql.query("insert into delta_ua_big select x, x % 4 from generate_series(1, 10) x");
+    await sql.query("create table delta_ua_p (id int primary key, g int not null) partition by range (id)");
+    await sql.query("create table delta_ua_p1 partition of delta_ua_p for values from (0) to (100)");
+    await sql.query("create table delta_ua_p2 partition of delta_ua_p for values from (100) to (1000)");
+    await sql.query("insert into delta_ua_p select x, x % 4 from generate_series(1, 200, 7) x");
+    await sql.query("analyze delta_ua_a, delta_ua_b, delta_ua_c, delta_ua_big, delta_ua_p");
+    const sorted = (rows: readonly unknown[]) => rows.map((r) => JSON.stringify(r)).sort();
+    const watching = async (text: string, steps: (live: LiveQuery<Record<string, unknown>[]>) => Promise<void>) => {
+      const live = await sql.watch<Record<string, unknown>>(text, []);
+      assert.deepEqual(live.data, await sql.query(text));
+      await steps(live);
+      await live.close();
+    };
+    // Neither arm shows its key, and the arms' rows can be equal: a multiset.
+    const bag = "select g, 'a' as src from delta_ua_a where v > 30 union all select g, 'b' from delta_ua_b where active";
+    await watching(bag, async (live) => {
+      const multiset = async (what: string) => assert.deepEqual(sorted(live.data), sorted(await sql.query(bag)), `${what}: the result is a fresh run's multiset`);
+      const step = async (write: () => PromiseLike<unknown>, cost: { reruns: number; deltas: number }, what: string) => {
+        await costs(live, write, cost, `${what}: what it cost`);
+        await multiset(what);
+        assert.equal(live.repairCount, 0, `${what}: no repair`);
+      };
+      await step(() => sql.query("insert into delta_ua_a values (100, 1, 50)"), delta, "a row into the first arm");
+      await step(() => sql.query("update delta_ua_a set v = 0 where id = 40"), delta, "a row out of the first arm's filter");
+      await step(() => sql.query("update delta_ua_b set active = not active where id in (3, 4)"), delta, "rows into and out of the second arm");
+      await step(() => sql.query("insert into delta_ua_b values (31, 1, true)"), delta, "a row into the second arm under a key the first arm holds");
+      await step(() => sql.query("update delta_ua_b set id = 32 where id = 31"), delta, "a second arm's key changed");
+      await step(() => sql.query("delete from delta_ua_b where id = 6"), delta, "a row of the second arm deleted, the first arm's 6 left out by its filter");
+      await step(() => sql.query("update delta_ua_a set g = 3 where id = 35"), delta, "a first arm's row changed under a key both arms hold");
+      await step(() => sql.query("delete from delta_ua_a where id = 100"), delta, "a row of the first arm deleted");
+    });
+    // A partitioned arm: one probe executor reads keys in both partitions.
+    const parted = "select id, g, 'a' as src from delta_ua_a where v > 30 union all select id, g, 'p' from delta_ua_p order by src, id";
+    await watching(parted, async (live) => {
+      await same(live, parted, [], () => sql.query("update delta_ua_p set g = g + 1 where id in (8, 106)"), delta, "rows of two partitions");
+      await same(live, parted, [], () => sql.query("insert into delta_ua_p values (2, 1), (500, 2)"), delta, "rows into two partitions");
+    });
+    // An ORDER BY that tells every row apart, a LIMIT, and a third arm.
+    const ordered = "select id, g, 'a' as src from delta_ua_a where v > 30 union all select id, g, 'b' from delta_ua_b where active union all select id, g, 'c' from delta_ua_c where g > 0 order by src desc, id";
+    await watching(ordered, async (live) => {
+      await same(live, ordered, [], () => sql.query("insert into delta_ua_c values (11, 2)"), delta, "a row into the third arm");
+      await same(live, ordered, [], () => sql.query("update delta_ua_a set v = 31 where id = 30"), delta, "a row into the first arm");
+      await same(live, ordered, [], () => sql.query("update delta_ua_c set g = 0 where id = 1"), delta, "a row out of the third arm");
+    });
+    const top = "select id, g, 'a' as src from delta_ua_a where v > 30 union all select id, g, 'b' from delta_ua_b where active order by g, src, id limit 5";
+    await watching(top, async (live) => {
+      await same(live, top, [], () => sql.query("update delta_ua_b set g = 0 where id = 2"), delta, "a row into the window from the second arm");
+      await same(live, top, [], () => sql.query("delete from delta_ua_a where id = 32"), rerun, "a row out of a full window: room only a run can fill");
+    });
+    // Each runs: keys of two types, the same table in both arms, an arm with a join, an arm with an ORDER BY.
+    const runs = [
+      "select g from delta_ua_a where v > 30 union all select g from delta_ua_big",
+      "select g from delta_ua_a where v > 30 union all select g from delta_ua_a where v < 3",
+      "select a.g from delta_ua_a a join delta_ua_c c on c.id = a.id union all select g from delta_ua_b",
+      "select g from delta_ua_a union all (select g from delta_ua_b order by id limit 3)",
+    ];
+    for (const text of runs)
+      await watching(text, async (live) => {
+        await costs(live, () => sql.query("update delta_ua_a set v = v + 1 where id = 33"), rerun, `a run: ${text}`);
+        assert.deepEqual(sorted(live.data), sorted(await sql.query(text)), `a fresh run's multiset: ${text}`);
+      });
+  });
+
   test("an error inside a secondary probe while its nested capture frame is pushed unwinds cleanly and later turns keep probing", { timeout: 60_000 }, async (t) => {
     const [{ faults }] = (await sql.query<{ faults: string | null }>("select current_setting('kyber.sec_probe_faults', true) as faults")) as [{ faults: string | null }];
     if (faults === null) return t.skip("kyber was built without -DKYBER_FAULTS, which plants the secondary-probe error this needs");

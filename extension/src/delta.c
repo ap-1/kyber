@@ -4,7 +4,7 @@
  * A live query is its statement's result, and running it again is always right. Where the result is, row by row, a function of the rows of one table, the driving table, a change to that table changes the result only in the rows that changed row gives. So the statement itself runs for that row alone: its rewritten query with one more condition, the row's key, planned once by Postgres and run on one executor for every key a batch's commits name (worker.c, probe_prepare). Every value in a new state is the executor's, under the query's role and settings, at the batch's snapshot; the rows no commit named are carried over from the last state; and the rows that came back take their places by the statement's own sort operators, on the sort values the executor returned. A statement is on the path (kyber_delta_classify) when
  *
  * - it is one SELECT whose driving table appears once in it, on a side of its joins that no outer join fills with nulls, and a run's capture finds that table scanned once, a function's body included; a call in its FROM of a SQL function Postgres inlines is classified as the planner plans it, the function's body a subquery in FROM (inline_calls), and a statement that is such a call alone takes its order from the body's ORDER BY (call_order);
- * - it has no window, DISTINCT, set operation, WITH query, OFFSET, locking, set-returning target or volatile function, so that no row of its result depends on another row of the driving table, or on how many came before it; a statement with aggregates is on the path by its groups, each a key whose row is read from that group's rows alone (classify_group), and kept as Postgres's own transition states where it can be (maintain.c);
+ * - it has no window, DISTINCT, set operation but a UNION ALL of single-table arms (classify_union), WITH query, OFFSET, locking, set-returning target or volatile function, so that no row of its result depends on another row of the driving table, or on how many came before it; a statement with aggregates is on the path by its groups, each a key whose row is read from that group's rows alone (classify_group), and kept as Postgres's own transition states where it can be (maintain.c);
  * - the driving table's replica identity is a valid unique index, of built-in or enum types, whose columns are among the targets, so that the bytes of a key say which row and a result's rows say their keys;
  * - an ORDER BY it has is of target columns, and a run's rows come in an order that is total by it: no two that its sort operators cannot tell apart. One with no ORDER BY has no LIMIT, and nothing in its FROM that orders its rows (a call, or a subquery, view or WITH query with an ORDER BY): Postgres promises it no order, so its result is the multiset of its rows, a row that comes back changed takes the place of the one it replaces, and a new row goes last (bag_replace);
  * - and no unique index its WHERE pins gives it at most one row, which a run answers as cheaply, with nothing to place.
@@ -97,6 +97,10 @@ typedef struct DeltaSecondary
 	bool		corr_in_identity;	/* each column is the replica identity's: an update that logs no old row kept them */
 	bool		corr_logged;	/* an old row holds the columns: they are the identity's, or the identity is FULL */
 	bool		null_reaches_all;	/* an equality came from an IN's comparison, where a null among the sublink's values reaches every row */
+	/*
+	 * An arm of a UNION ALL other than the first, the range table entry of its subquery (classify_union): its table's key is of the driving key's type and shows in the same hidden column, so a change to its row of key k is the driving key k, and the probe for k reads both arms.
+	 */
+	int			arm;
 } DeltaSecondary;
 
 struct DeltaPlan
@@ -1347,6 +1351,48 @@ classify_sublinks(DeltaPlan *p, Query *q)
 	list_free(links);
 }
 
+/* The arms of a UNION ALL, left to right: the range table entries of the subqueries its set operations combine. False where one of them is another set operation. */
+static bool
+union_arms(Node *node, List **arms)
+{
+	SetOperationStmt *set;
+
+	if (IsA(node, RangeTblRef))
+	{
+		*arms = lappend_int(*arms, ((RangeTblRef *) node)->rtindex);
+		return true;
+	}
+	set = castNode(SetOperationStmt, node);
+	return set->op == SETOP_UNION && set->all && union_arms(set->larg, arms) && union_arms(set->rarg, arms);
+}
+
+/* A statement that is a UNION ALL and nothing else at its own level, each arm a subquery: what classify_union reads. */
+static bool
+union_all_shape(Query *q)
+{
+	List	   *arms = NIL;
+	bool		ok = q->cteList == NIL && union_arms(q->setOperations, &arms) && list_length(arms) <= KYBER_DELTA_MAX_SEC + 1;
+
+	list_free(arms);
+	return ok;
+}
+
+/* Each set operation of a UNION ALL returns one column more, of this type: the arms' hidden key. */
+static void
+union_add_column(Node *node, Oid type, Oid coll)
+{
+	SetOperationStmt *set;
+
+	if (!IsA(node, SetOperationStmt))
+		return;
+	set = (SetOperationStmt *) node;
+	set->colTypes = lappend_oid(set->colTypes, type);
+	set->colTypmods = lappend_int(set->colTypmods, -1);
+	set->colCollations = lappend_oid(set->colCollations, coll);
+	union_add_column(set->larg, type, coll);
+	union_add_column(set->rarg, type, coll);
+}
+
 /* An aggregate statement: its rows are its groups', each a function of the driving table's rows of that group. So is DISTINCT ON's, whose groups are its ON columns' and each group's row the first by the statement's order. */
 static bool
 grouped_shape(Query *q)
@@ -1365,7 +1411,7 @@ shape_allows(Query *q, bool sub, bool windows)
 
 	if (q->commandType != CMD_SELECT || q->hasTargetSRFs || q->hasRecursive || q->hasModifyingCTE || q->hasForUpdate ||
 		(sub && q->cteList != NIL) || q->groupingSets != NIL ||
-		(q->distinctClause != NIL && !q->hasDistinctOn) || q->setOperations != NULL || q->rowMarks != NIL ||
+		(q->distinctClause != NIL && !q->hasDistinctOn) || (q->setOperations != NULL && (sub || !union_all_shape(q))) || q->rowMarks != NIL ||
 		q->limitOffset != NULL || q->limitOption == LIMIT_OPTION_WITH_TIES || q->jointree == NULL || (q->limitCount != NULL && (sub || q->sortClause == NIL)))
 		return false;
 	if (windowed && (!windows || grouped))
@@ -2151,6 +2197,150 @@ classify_window(DeltaPlan *p, Query *q, int outer, int outer_cte, Query *dq, int
 	return ok;
 }
 
+/*
+ * A UNION ALL is a multiset of its arms' rows, each arm's row by row a function of one table's. So each arm is a subquery of one table, keyed by its replica identity of one column, every arm's of one type, and each shows that key in one more column, hidden: the driving key. The first arm's table drives; each other arm's is a secondary (DeltaSecondary.arm) whose change of key k is the driving key k. A probe for k restricts every arm to its key k, so it returns every row the result holds under k, from whichever arm, and they replace those held. The columns are added to the classification's own copy of the query, which seeds and probes are planned from; a run is the statement's own plan.
+ */
+static bool
+classify_union(DeltaPlan *p, Query *q)
+{
+	List	   *arms = NIL;
+	ListCell   *lc;
+	Oid			type = InvalidOid;
+	Oid			coll = InvalidOid;
+	AttrNumber	col = p->visible_ncols + 1;
+	Query	   *sub;
+	RangeTblRef *ref;
+	bool		ok = true;
+
+	if (!union_arms(q->setOperations, &arms) || list_length(arms) > KYBER_DELTA_MAX_SEC + 1)
+		return false;
+	foreach(lc, arms)
+	{
+		RangeTblEntry *rte = rt_fetch(lfirst_int(lc), q->rtable);
+		RangeTblEntry *trte;
+		Relation	rel;
+		Oid			identity;
+		AttrNumber	att = 0;
+		Form_pg_attribute a;
+
+		sub = rte->subquery;
+		if (rte->rtekind != RTE_SUBQUERY || sub == NULL || !probe_shape(sub, true) || sub->sortClause != NIL || grouped_shape(sub) || sub->hasWindowFuncs ||
+			list_length(sub->targetList) != col - 1 || list_length(sub->jointree->fromlist) != 1 || !IsA(linitial(sub->jointree->fromlist), RangeTblRef))
+			return false;
+		ref = linitial_node(RangeTblRef, sub->jointree->fromlist);
+		trte = rt_fetch(ref->rtindex, sub->rtable);
+		if (trte->rtekind != RTE_RELATION)
+			return false;
+		rel = table_open(trte->relid, AccessShareLock);
+		identity = identity_index(rel);
+		if (OidIsValid(identity))
+		{
+			Relation	index = index_open(identity, AccessShareLock);
+
+			if (index->rd_index->indnkeyatts == 1)
+				att = index->rd_index->indkey.values[0];
+			index_close(index, AccessShareLock);
+		}
+		if (att > 0)
+		{
+			a = TupleDescAttr(RelationGetDescr(rel), att - 1);
+			if (foreach_current_index(lc) == 0)
+			{
+				type = a->atttypid;
+				coll = a->attcollation;
+			}
+			ok = a->atttypid == type && a->attcollation == coll;
+			if (ok)
+			{
+				sub->targetList = lappend(sub->targetList, makeTargetEntry((Expr *) makeVar(ref->rtindex, att, a->atttypid, a->atttypmod, a->attcollation, 0), col, pstrdup("kyber_key"), false));
+				rte->eref->colnames = lappend(rte->eref->colnames, makeString(pstrdup("kyber_key")));
+			}
+		}
+		else
+			ok = false;
+		table_close(rel, AccessShareLock);
+		if (!ok)
+			return false;
+	}
+	/* The first arm's table drives, its key the hidden column whether or not the arm shows it too, since another arm's column there need not be its key. */
+	sub = rt_fetch(linitial_int(arms), q->rtable)->subquery;
+	ref = linitial_node(RangeTblRef, sub->jointree->fromlist);
+	if (!classify_driving(p, q, linitial_int(arms), 0, sub, ref->rtindex) || p->nkeys != 1 || p->keytypes[0] != type)
+		return false;
+	p->extra_targets = NIL;
+	p->keycols[0] = add_extra_target(p, (Expr *) makeVar(linitial_int(arms), col, type, -1, coll, 0));
+	for_each_from(lc, arms, 1)
+	{
+		RangeTblEntry *trte;
+		DeltaSecondary *s = &p->sec[p->nsec];
+		Relation	rel;
+		CountRel	count;
+
+		sub = rt_fetch(lfirst_int(lc), q->rtable)->subquery;
+		ref = linitial_node(RangeTblRef, sub->jointree->fromlist);
+		trte = rt_fetch(ref->rtindex, sub->rtable);
+		if ((trte->relkind != RELKIND_RELATION && trte->relkind != RELKIND_PARTITIONED_TABLE) || trte->tablesample != NULL)
+			return false;
+		/* Its table once in the statement, so no other arm's, nor the driving table, and nothing else reads it. */
+		count.relid = trte->relid;
+		count.n = 0;
+		(void) query_tree_walker(q, count_rel_walker, &count, QTW_EXAMINE_RTES_BEFORE);
+		if (count.n != 1)
+			return false;
+		memset(s, 0, sizeof(DeltaSecondary));
+		rel = table_open(trte->relid, AccessShareLock);
+		s->keyindex = identity_index(rel);
+		ok = rel->rd_rel->relpersistence == RELPERSISTENCE_PERMANENT && OidIsValid(s->keyindex) &&
+			(rel->rd_rel->relkind == RELKIND_PARTITIONED_TABLE ? trte->inh : !(trte->inh && rel->rd_rel->relhassubclass));
+		if (ok)
+		{
+			Relation	index = index_open(s->keyindex, AccessShareLock);
+
+			ok = index->rd_index->indisvalid;
+			s->keyatts[0] = index->rd_index->indkey.values[0];
+			index_close(index, AccessShareLock);
+		}
+		if (ok)
+		{
+			List	   *rels = driving_relations(rel, 1, s->keyatts, NULL);
+			ListCell   *rc;
+
+			ok = rels != NIL;
+			s->nrels = list_length(rels);
+			s->rels = palloc(sizeof(Oid) * Max(s->nrels, 1));
+			foreach(rc, rels)
+				s->rels[foreach_current_index(rc)] = lfirst_oid(rc);
+			list_free(rels);
+		}
+		if (ok)
+		{
+			s->nkeys = 1;
+			s->keytypes[0] = type;
+			s->keycols[0] = p->keycols[0];
+			s->rtindex = ref->rtindex;
+			s->arm = lfirst_int(lc);
+			s->relid = trte->relid;
+			s->desc = CreateTupleDescCopyConstr(RelationGetDescr(rel));
+			p->nsec++;
+		}
+		table_close(rel, AccessShareLock);
+		if (!ok)
+			return false;
+	}
+	union_add_column(q->setOperations, type, coll);
+	list_free(arms);
+	return true;
+}
+
+/* A secondary's entry in a copy of the classified query: in its arm's subquery for an arm of a UNION ALL. */
+static RangeTblEntry *
+sec_rte(Query *q, DeltaSecondary *sec)
+{
+	if (sec->arm != 0)
+		q = rt_fetch(sec->arm, q->rtable)->subquery;
+	return rt_fetch(sec->rtindex, q->rtable);
+}
+
 static bool
 classify(DeltaPlan *p, Query *q)
 {
@@ -2214,7 +2404,10 @@ classify(DeltaPlan *p, Query *q)
 		if (!IsA(p->limit, Const) && !(IsA(p->limit, Param) && ((Param *) p->limit)->paramkind == PARAM_EXTERN))
 			return false;
 	}
-	preserved_rels((Node *) q->jointree, &candidates);
+	if (q->setOperations != NULL)
+		found = classify_union(p, q);
+	else
+		preserved_rels((Node *) q->jointree, &candidates);
 	foreach(lc, candidates)
 	{
 		int			rt = lfirst_int(lc);
@@ -2305,7 +2498,7 @@ classify(DeltaPlan *p, Query *q)
 		return false;
 
 	/* Classify secondary joined tables for non-driving join probes, then the tables its sublinks read. A group's row can change with any row a joined table's change reaches, which is a run's to say. */
-	if (!p->grouped)
+	if (!p->grouped && q->setOperations == NULL)
 	{
 		classify_secondaries(p, q);
 		classify_sublinks(p, q);
@@ -2663,7 +2856,7 @@ driving_unchanged(DeltaPlan *p)
 	for (int s = 0; same && s < p->nsec; s++)
 	{
 		DeltaSecondary *sec = &p->sec[s];
-		bool		inh = sec->sublink || rt_fetch(sec->rtindex, p->query->rtable)->inh;
+		bool		inh = sec->sublink || sec_rte(p->query, sec)->inh;
 		Relation	srel = try_table_open(sec->relid, AccessShareLock);
 
 		if (srel == NULL)
@@ -2784,7 +2977,7 @@ kyber_delta_same(DeltaPlan *a, DeltaPlan *b)
 			memcmp(a->sec[s].rels, b->sec[s].rels, sizeof(Oid) * a->sec[s].nrels) != 0 ||
 			memcmp(a->sec[s].keyatts, b->sec[s].keyatts, sizeof(AttrNumber) * a->sec[s].nkeys) != 0 ||
 			!equalTupleDescs(a->sec[s].desc, b->sec[s].desc) ||
-			a->sec[s].sublink != b->sec[s].sublink || a->sec[s].ncorr != b->sec[s].ncorr || a->sec[s].corr_logged != b->sec[s].corr_logged ||
+			a->sec[s].sublink != b->sec[s].sublink || a->sec[s].arm != b->sec[s].arm || a->sec[s].ncorr != b->sec[s].ncorr || a->sec[s].corr_logged != b->sec[s].corr_logged ||
 			memcmp(a->sec[s].corratts, b->sec[s].corratts, sizeof(AttrNumber) * a->sec[s].ncorr) != 0)
 			return false;
 	}
@@ -2929,6 +3122,14 @@ kyber_delta_sec_sublink(DeltaPlan *plan, int sec_idx)
 {
 	Assert(sec_idx >= 0 && sec_idx < plan->nsec);
 	return plan->sec[sec_idx].sublink;
+}
+
+/* Whether a secondary is an arm of a UNION ALL, whose changes' keys are driving keys as they are. */
+bool
+kyber_delta_sec_arm(DeltaPlan *plan, int sec_idx)
+{
+	Assert(sec_idx >= 0 && sec_idx < plan->nsec);
+	return plan->sec[sec_idx].arm != 0;
 }
 
 /* The types of the parameters kyber_sec_probe_stmt adds: a joined table's key, or the values a sublink's table brings to its equalities. */
@@ -3134,6 +3335,14 @@ kyber_delta_batch_type(DeltaPlan *p)
 		index_close(index, AccessShareLock);
 		if (a->atttypid == opctype)
 			type = get_array_type(a->atttypid);
+		for (int s = 0; OidIsValid(type) && s < p->nsec; s++)
+			if (p->sec[s].arm != 0)
+			{
+				index = index_open(p->sec[s].keyindex, AccessShareLock);
+				if (index->rd_opcintype[0] != a->atttypid)
+					type = InvalidOid;
+				index_close(index, AccessShareLock);
+			}
 	}
 	p->batch_type = type;
 	p->batch_typed = true;
@@ -3142,9 +3351,9 @@ kyber_delta_batch_type(DeltaPlan *p)
 
 /* The key's equality as `= ANY` of one array parameter after the statement's own, by the same operator and collation. */
 static Expr *
-batch_key_quals(DeltaPlan *p, int nparams)
+batch_key_quals(DeltaPlan *p, Expr *quals)
 {
-	OpExpr	   *eq = castNode(OpExpr, key_quals(p, nparams, 0));
+	OpExpr	   *eq = castNode(OpExpr, quals);
 	Param	   *param = lsecond_node(Param, eq->args);
 	ScalarArrayOpExpr *any = makeNode(ScalarArrayOpExpr);
 
@@ -3307,6 +3516,8 @@ kyber_sec_probe_stmt(DeltaPlan *p, int sec_idx, SPIPlanPtr plan, int nparams)
 
 	if (ps->gplan == NULL)
 		elog(ERROR, "kyber: the statement has no generic plan to probe beside");
+	if (sec->arm != 0)
+		elog(ERROR, "kyber: an arm of a UNION ALL is probed by its key as it is");
 	if (sec->stmt && sec->stmt_generation == ps->gplan->generation && sec->stmt_params == nparams)
 		return sec->stmt;
 	if (sec->stmt_cxt)
@@ -3410,6 +3621,18 @@ targets:
 	return sec->stmt;
 }
 
+/* Whether a probe reads a partitioned table by its key: the driving table, or a UNION ALL arm's. */
+static bool
+probes_partitions(DeltaPlan *p)
+{
+	if (get_rel_relkind(p->relid) == RELKIND_PARTITIONED_TABLE)
+		return true;
+	for (int s = 0; s < p->nsec; s++)
+		if (p->sec[s].arm != 0 && get_rel_relkind(p->sec[s].relid) == RELKIND_PARTITIONED_TABLE)
+			return true;
+	return false;
+}
+
 /*
  * The statement restricted to one row of its driving table, by parameters after its own: its rewritten query with the key's equalities as the first security condition on the driving table, so that they are tested before any policy and are the index's to use whatever else the statement calls, and with no ORDER BY or LIMIT, which are the merge's. Planned by Postgres, and again whenever the plan cache has made a new generic plan of the statement, since whatever made it do so can make this one stale too. The caller has revalidated the plan (SPI_plan_get_cached_plan), so its generic plan is current.
  */
@@ -3442,17 +3665,27 @@ probe_stmt(DeltaPlan *p, SPIPlanPtr plan, int nparams, bool batch)
 	q = copyObject(p->query);
 	rte = driving_rte(p, q, NULL);
 	if (batch)
-		rte->securityQuals = lcons(batch_key_quals(p, nparams), rte->securityQuals);
+		rte->securityQuals = lcons(batch_key_quals(p, key_quals(p, nparams, 0)), rte->securityQuals);
 	else if (!p->grouped || p->nkeys > 0)
 		rte->securityQuals = lcons(key_quals(p, nparams, 0), rte->securityQuals);
+	/* Every arm of a UNION ALL by the same parameter, each by its own index's equality. */
+	for (int s = 0; s < p->nsec; s++)
+		if (p->sec[s].arm != 0)
+		{
+			DeltaSecondary *sec = &p->sec[s];
+			Expr	   *quals = build_key_quals(sec->keyindex, sec->desc, sec->rtindex, 1, sec->keyatts, nparams);
+
+			rte = sec_rte(q, sec);
+			rte->securityQuals = lcons(batch ? batch_key_quals(p, quals) : quals, rte->securityQuals);
+		}
 	/* DISTINCT ON's order says which row of the group it keeps. */
 	if (!q->hasDistinctOn)
 		q->sortClause = NIL;
 	q->limitCount = NULL;
 	q->limitOption = LIMIT_OPTION_COUNT;
 	append_extra_targets(p, q, false);
-	/* Partitions pruned as the executor starts would be pruned by the first key alone: a probe of a partitioned table reads each partition's index for its key instead. */
-	if (get_rel_relkind(p->relid) == RELKIND_PARTITIONED_TABLE)
+	/* Partitions pruned as the executor starts would be pruned by the first key alone: a probe of a partitioned table reads each partition's index for its key instead. So does a probe of an arm's. */
+	if (probes_partitions(p))
 	{
 		int			level = NewGUCNestLevel();
 
@@ -4317,8 +4550,8 @@ kyber_delta_seed_row(DeltaPlan *p, TupleTableSlot *slot, char **key_out, Datum *
 			StringInfoData skey;
 			bool		has_null = false;
 
-			/* A sublink's table shows no column in the result. */
-			if (sec->sublink)
+			/* A sublink's table shows no column in the result, and an arm's key is the row's own. */
+			if (sec->sublink || sec->arm != 0)
 			{
 				sec_keys[s] = NULL;
 				continue;

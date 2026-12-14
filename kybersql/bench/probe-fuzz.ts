@@ -113,6 +113,10 @@ const statements: (() => { text: string; as?: any; onPath?: boolean })[] = [
   () => ({ text: `select i.id from items i where i.owner = ${o()} and i.n not in (select weight from tags where item < ${rnd(60)}) order by i.id${lim()}` }),
   () => ({ text: `select i.id, i.n from items i where i.owner = ${o()} and i.n > all (select weight from tags t where t.item = i.id) order by i.id${lim()}` }),
   () => ({ text: `select o.id, o.name from orgs o where exists (select 1 from items i where i.org = o.id and i.n > ${rnd(4)}) order by o.id${lim()}` }),
+  // UNION ALL arms over tables whose keys collide.
+  () => ({ text: `select i.id, i.title, 'i' as src from items i where i.owner = ${o()} union all select o.id, o.name, 'o' from orgs o where o.active order by src, id${lim()}` }),
+  () => ({ text: `select n, owner, 'i' as src, id from items where owner = ${o()} and n > ${rnd(4)} union all select n, owner, 'n', id from notes where owner = ${rnd(5)} union all select n, room, 'm', id from msgs where room = ${o()} order by src, id${lim()}` }),
+  () => ({ text: `select owner, n from items where n = ${rnd(5)} union all select owner, n from notes where n < ${rnd(3)}` }),
 ];
 await replica?.replayed(db);
 // A share drop their ORDER BY and LIMIT: their result is a multiset, compared with a fresh run's as one.
@@ -120,7 +124,8 @@ const lives: { text: string; as?: any; live: any; bag: boolean }[] = [];
 const seen = new Set<string>();
 for (let i = 0; i < 60; i++) {
   const st = pick(statements)();
-  const bag = maybe(0.3);
+  // A statement with no ORDER BY of its own is a multiset either way.
+  const bag = maybe(0.3) || !/ order by /.test(st.text);
   if (bag) st.text = st.text.replace(/ order by .*$/, "");
   const k = st.text + J(st.as ?? null);
   if (seen.has(k)) continue;

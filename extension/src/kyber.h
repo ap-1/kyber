@@ -467,6 +467,7 @@ extern Oid kyber_delta_sec_relid(DeltaPlan *plan, int sec_idx);
 extern int kyber_delta_sec_rels(DeltaPlan *plan, int sec_idx, const Oid **relids);
 extern int kyber_delta_sec_key(DeltaPlan *plan, int sec_idx, const AttrNumber **atts, const Oid **types);
 extern bool kyber_delta_sec_sublink(DeltaPlan *plan, int sec_idx);
+extern bool kyber_delta_sec_arm(DeltaPlan *plan, int sec_idx);
 extern int kyber_delta_sec_params(DeltaPlan *plan, int sec_idx, const Oid **types);
 extern TupleDesc kyber_delta_sec_desc(DeltaPlan *plan, int sec_idx);
 extern bool kyber_delta_sec_desc_ok(DeltaPlan *plan, int sec_idx, TupleDesc desc);
