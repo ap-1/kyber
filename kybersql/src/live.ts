@@ -760,11 +760,11 @@ interface Group {
 class Subscription<T> {
   readonly id: number;
   readonly statement: Statement<T>;
-  readonly as: Subscribed<T>["as"];
+  readonly role: string | undefined;
+  /** Overrides for this watch, applied after the connection's settings on either transport. */
+  readonly settings: Record<string, string> | undefined;
   /** What it is shared by, where it is shared. */
   readonly key: string | undefined;
-  /** Whether it delivers each commit as soon as its result is ready, not with the client's other live queries. */
-  readonly apart: boolean;
   status: LiveStatus = "connecting";
   started = false;
   closed = false;
@@ -798,9 +798,9 @@ class Subscription<T> {
   constructor(id: number, statement: Statement<T>, as: Subscribed<T>["as"], key: string | undefined, apart: boolean) {
     this.id = id;
     this.statement = statement;
-    this.as = as;
+    this.role = as?.role;
+    this.settings = apart ? { ...as?.settings, "kyber.deliver_together": "off" } : as?.settings;
     this.key = key;
-    this.apart = apart;
   }
 
   saw(txids: readonly string[]): void {
@@ -1221,7 +1221,7 @@ export class LiveManager {
           stream = await this.#endpoint({
             ...subscription(sub, channel),
             settings: Object.entries(this.#routed.session?.() ?? {}),
-            identity: Object.entries(sub.as?.settings ?? {}),
+            identity: Object.entries(sub.settings ?? {}),
           }, this.#request.signal).catch(() => undefined);
           this.#request = undefined;
           if (this.#ended || sub.closed) {
@@ -1770,7 +1770,7 @@ function newChannel(): string {
 }
 
 function subscription(sub: Subscription<any>, channel: string) {
-  const role = sub.as?.role;
+  const role = sub.role;
   return { channel, query: sub.statement.text, params: encode([...sub.statement.params]), role: role === undefined || role === "none" ? null : role };
 }
 
@@ -2173,7 +2173,7 @@ class Server {
       // The worker runs under a session's settings: this client's, and its zone and DateStyle, as the server reports them, so that their text is what a query here returns; an identity's, from db.as(), over them.
       // DateStyle whole, its order with it: a connection's own `ISO` keeps the order the server's file gives, since a startup parameter outranks the role's and the database's, where the worker applies those first and then `ISO` keeps theirs, reading '01/02/2026' as another day.
       const reported = this.#reported;
-      const settings = Object.entries({ TimeZone: reported.TimeZone ?? "UTC", ...this.#link.session?.(), ...(reported.DateStyle ? { DateStyle: reported.DateStyle } : {}), ...sub.as?.settings, ...(sub.apart ? { "kyber.deliver_together": "off" } : {}) }).flat();
+      const settings = Object.entries({ TimeZone: reported.TimeZone ?? "UTC", ...this.#link.session?.(), ...(reported.DateStyle ? { DateStyle: reported.DateStyle } : {}), ...sub.settings }).flat();
       // The role by its exact name, as set_config('role', …) takes it for a query: left to regrole's own reading, Admin is the role admin, 16384 the role of that number and "-" no role at all. And `none` is no role, the client's own, as SET ROLE reads it.
       const args = subscription(sub, this.channel);
       // From here a handle joining it is not in its first run's reach for certain, and catches up.

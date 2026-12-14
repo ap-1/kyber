@@ -93,7 +93,7 @@ test("one HTTPS request carries the session and identity, then acknowledges appl
         assert.equal(body.query, "select $1 as title");
         assert.match(body.params, /first/);
         assert.equal(body.role, "Reader");
-        assert.deepEqual(body.identity, [["app.id", "123"]]);
+        assert.deepEqual(body.identity, requests === 1 ? [["app.id", "123"]] : [["app.id", "123"], ["kyber.deliver_together", "off"]]);
         assert.deepEqual(body.settings, [["TimeZone", "Europe/Paris"]]);
         assert.equal(Object.fromEntries(body.startup).TimeZone, "Europe/Paris");
         const row = { cols: [["title", 25]], rows: [["first"]], n: 1 };
@@ -123,7 +123,7 @@ test("one HTTPS request carries the session and identity, then acknowledges appl
     await assert.rejects(reader.next(), /refused by worker/);
     assert.deepEqual(acks, ["+", "+"]);
     assert.equal(requests, 1);
-    const again = await sql.as({ role: "Reader", settings: { "app.id": "123" } }).watch("select $1 as title", ["first"]);
+    const again = await sql.as({ role: "Reader", settings: { "app.id": "123" } }).watch("select $1 as title", ["first"], { together: false });
     assert.deepEqual(again.initialData, [{ title: "first" }]);
     assert.equal(requests, 2);
     await again.close();
