@@ -2286,6 +2286,7 @@ typedef struct LiveQuery
 	struct KeptPlan *kept;
 	uint64		last_batch;		/* the batch whose turn it last took */
 	uint64		listed;			/* the batch whose list it was on */
+	uint64		weighed;		/* the batch that weighed its turn: enlisted it for its family's probe or run (run_batch) */
 	bool		recheck;		/* a role changed: its subscribers are checked again before it runs */
 	char	   *coarse;			/* the tables its last run read whole, by name; NULL for none */
 	struct DeltaQuery *delta;	/* what the delta path holds of it: NULL off the path */
@@ -9102,7 +9103,12 @@ static Oid	full_owner = InvalidOid;
  * batch's snapshot shows reached q and a query whose result this batch queued to one of q's
  * channels, which shows it beside q's held result, which does not. Cheap queries only: an
  * expensive one, one not yet run and one put off keep their own turn. Expensive is two runs in a
- * row: one says little of a query that was cheap until then (the machine stalled).
+ * row: one says little of a query that was cheap until then (the machine stalled). And only one
+ * the batch weighed, the first KYBER_BATCH_MAX_QUERIES on its list: one past them was put in no
+ * family, so it would run alone where its turn was one of its family's probe or run. A commit that
+ * reached 10,000 queries of one statement on one client then ran some 3,000 of them one by one, a
+ * write's last result three times as late; waiting, they take their turns with their families in
+ * the batches after.
  */
 static bool
 turn_cheap(LiveQuery *q)
@@ -9113,7 +9119,7 @@ turn_cheap(LiveQuery *q)
 static bool
 joins_turn(LiveQuery *q, Snapshot snap, TimestampTz now)
 {
-	return !q->dead && !stands_apart(q) && q->txids != NIL && turn_cheap(q) && q->not_before <= now && shares_queued_commit(q, snap);
+	return q->weighed == batch_number && !q->dead && !stands_apart(q) && q->txids != NIL && turn_cheap(q) && q->not_before <= now && shares_queued_commit(q, snap);
 }
 
 static bool check_turn(LiveQuery *q);
@@ -14653,6 +14659,7 @@ run_batch(void)
 
 			if (n++ >= KYBER_BATCH_MAX_QUERIES)
 				break;
+			q->weighed = batch_number;
 			if (q->kept)
 			{
 				if (q->kept->family_batch != batch_number)

@@ -3695,6 +3695,19 @@ describe("the delta path", { skip }, () => {
     await Promise.all(listLives.map((l) => l.close()));
   });
 
+  test("a write that reaches more queries of one statement on one client than a batch weighs: the rest probe in the batches after, none run", { timeout: 120_000 }, async () => {
+    const tab = await table();
+    // 1,100 queries on one client, every one holding owner 39's rows: a batch weighs the first 1,000 of its list, and the other 100 would run where their turns were probes.
+    const text = `select id, title from ${tab} where owner = 39 and n >= $1 order by id`;
+    const lives = await Promise.all(Array.from({ length: 1100 }, (_, i) => sql.watch<{ id: number; title: string }>(text, [-i])));
+    const sync = () => Promise.all(lives.map((l) => l.sync({ timeout: 30_000 })));
+    await byPath((i) => sql.query(`update ${tab} set title = 'every one ${i}' where id = 39`), sync, lives.length, "a row every query holds");
+    const want = await sql.query(text, [0]);
+    for (const l of lives) assert.deepEqual(l.data, want);
+    assert.equal(lives.reduce((n, l) => n + l.repairCount, 0), 0, "no repair");
+    await Promise.all(lives.map((l) => l.close()));
+  });
+
   test("a family probe that fails for one query's parameters: that query gets its own error, the rest their rows, and the statement's queries probe one at a time after", { timeout: 60_000 }, async () => {
     const tab = await table();
     // n is 0 throughout: n - $1 is zero only once a write sets a row's n to 3.
