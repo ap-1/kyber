@@ -1,7 +1,7 @@
 import { loadPage } from 'docs-kit/page';
 import { pageLoader } from 'docs-kit/page.server';
 import { siteMeta } from 'docs-kit/site';
-import { AlertTriangle, Database, Info, Plug, Scale } from 'lucide-react';
+import { AlertTriangle, Info } from 'lucide-react';
 import { use, useEffect, useState, type ReactNode } from 'react';
 import type { Route } from './+types/whitepaper';
 import { Brand } from '@/components/brand';
@@ -208,32 +208,32 @@ export default function Whitepaper({ loaderData }: Route.ComponentProps) {
           <header className="wp-header">
             <h1 className="wp-title">{loaderData.title}</h1>
             <p className="wp-deck">{loaderData.description}</p>
-            <p className="wp-byline">
+            <dl className="wp-spec">
               {site.author ? (
-                <>
-                  <a href={site.author.url}>{site.author.name}</a>
-                  <span className="wp-byline-sep" aria-hidden="true">/</span>
-                </>
+                <div>
+                  <dt>Author</dt>
+                  <dd>
+                    <a href={site.author.url}>{site.author.name}</a>
+                  </dd>
+                </div>
               ) : null}
-              <time dateTime="2026-12">December 2026</time>
-            </p>
-            <div className="wp-meta">
-              <div className="wp-meta-items">
-                <span className="wp-meta-item">
-                  <Database strokeWidth={1.75} aria-hidden="true" />
-                  <span>Postgres 14–19</span>
-                </span>
-                <span className="wp-meta-item">
-                  <Plug strokeWidth={1.75} aria-hidden="true" />
-                  <span>C extension</span>
-                </span>
-                <span className="wp-meta-item">
-                  <Scale strokeWidth={1.75} aria-hidden="true" />
-                  <span>MIT license</span>
-                </span>
+              <div>
+                <dt>Published</dt>
+                <dd>
+                  <time dateTime="2026-12">December 2026</time>
+                </dd>
               </div>
-              <a href={loaderData.markdown}>View Markdown</a>
-            </div>
+              <div>
+                <dt>Target</dt>
+                <dd>Postgres 14–19, C, MIT</dd>
+              </div>
+              <div>
+                <dt>Source</dt>
+                <dd>
+                  <a href={loaderData.markdown}>Markdown</a>
+                </dd>
+              </div>
+            </dl>
           </header>
 
           <div className="wp-prose">
