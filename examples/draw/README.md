@@ -17,18 +17,34 @@ nub run server
 nub run dev
 ```
 
-The server makes three tables on start: `strokes`, one row per finished stroke; `cursors`, one unlogged row per visitor; and `events`, a log of what visitors did, kept ten minutes. `tail-prod.ts` prints each event as Postgres commits it:
+The server makes three tables on start: `strokes`, one row per finished stroke; `cursors`, one unlogged row per visitor, with the stroke they're drawing; and `events`, a log of what visitors did, kept ten minutes. `tail-prod.ts` turns two live queries on `cursors` into one stream of events, as each commit changes them:
 
 ```ts title="tail-prod.ts"
-import postgres from "kybersql";
+import postgres, { type PendingQuery, type RowEvent } from "kybersql"; // augmented postgres.js
 
-const sql = postgres(process.env.DATABASE_URL);
-const events = sql`select type, data from events order by id`;
-
-console.log("Waiting for events…");
-for await (const e of await events.watch()) {
-  console.log(e.row.type, e.row.data);
+interface Pen {
+  client: string;
+  color: string;
+  width: number;
 }
+
+const sql = postgres(process.env.DATABASE_URL); // driver
+
+const drawing = sql<(Pen & { x: number; y: number })[]>`select client, color, width, x, y from cursors where stroke is not null order by client`
+const pens = sql<Pen[]>`select client, color, width from cursors order by client`
+
+async function log<R extends Pen>(query: PendingQuery<R[]>, name: (e: RowEvent<R>) => string) {
+  for await (const e of await query.watch({ key: (r) => r.client })) console.log(name(e), e.row);
+}
+
+await Promise.all([ // two live queries, one stream
+  log(drawing, (e) => ({ added: "drag_started", changed: "drag_moved", removed: "drag_ended" })[e.kind]),
+  log(pens, (e) =>
+    e.kind === "added" ? "visitor_joined"
+    : e.kind === "removed" ? "visitor_left"
+    : e.row.color !== e.previous.color ? "color_changed"
+    : "width_changed"),
+]);
 ```
 
 Run it beside the page:
