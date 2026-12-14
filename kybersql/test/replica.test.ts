@@ -474,7 +474,8 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
       if (!(await standby.query("select 1 where current_setting('kyber.standby_pause', true) is not null")).length)
         return t.skip("needs KYBER_FAULTS to stop inside the executor");
       const configure = (...settings: string[]) => run("psql", "-h", "/tmp", "-p", String(standbyPort), "-U", "postgres", "-d", "postgres", "-c", "load 'kyber'", ...settings.flatMap((s) => ["-c", "alter system " + s]), "-c", "select pg_reload_conf()");
-      configure("set hot_standby_feedback = off", "set max_standby_streaming_delay = 0", "set kyber.rerun_max_share = 100");
+      // An aggregate takes the delta path, which would leave the family nothing to run.
+      configure("set hot_standby_feedback = off", "set max_standby_streaming_delay = 0", "set kyber.rerun_max_share = 100", ...(path === "family" ? ["set kyber.delta_aggregates = off"] : []));
       const sql = client(primaryUrl, { max: 4, watchUrl: standbyUrl });
       const table = "interrupt_" + path;
       await sql.query(`create table ${table} (id int primary key, owner int, v int)`);
@@ -523,70 +524,62 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
           assert.equal((await server(standby)).epoch, start.epoch);
         }
       } finally {
-        configure("reset kyber.standby_pause");
+        configure("reset kyber.standby_pause", "reset kyber.delta_aggregates");
         await Promise.all(lives.map((l) => l.close()));
         await sql.end();
       }
     });
   }
 
-  // Decoding inside the batch's transaction hands each commit over in a subtransaction of it, and a conflict that finds a process in one ends it. From 17 the worker decodes there with interrupts held; 16 decodes only outside a transaction, taking another snapshot.
-  test("a recovery conflict while a standby probe catches up with the commits its snapshot shows ends no worker (KYBER_FAULTS)", { timeout: 120_000 }, async (t) => {
+  // A standby decodes only outside a transaction: decoding hands each commit over in a subtransaction, which a recovery conflict must not meet, and holding the conflict off there would hold a shutdown off too, for as long as a large transaction takes to decode. The fault build's pause, at the first change of each transaction decoded to catch up with a probe's snapshot, stands for that decoding. Held decoding fails both checks: a snapshot held throughout, and a termination that waited out the pause.
+  test("a large transaction a standby probe must decode first: the worker decodes it holding no snapshot, and a termination ends it at once (KYBER_FAULTS)", { timeout: 180_000 }, async (t) => {
     await standby.query("load 'kyber'");
     if (!(await standby.query("select 1 where current_setting('kyber.decode_pause', true) is not null")).length)
       return t.skip("needs KYBER_FAULTS to stop inside the decoding");
     const configure = (...settings: string[]) => run("psql", "-h", "/tmp", "-p", String(standbyPort), "-U", "postgres", "-d", "postgres", "-c", "load 'kyber'", ...settings.flatMap((s) => ["-c", "alter system " + s]), "-c", "select pg_reload_conf()");
-    configure("set hot_standby_feedback = off", "set max_standby_streaming_delay = 0", "set kyber.rerun_max_share = 100");
+    // No scrub or check takes a batch of its own, so the batch the test sees stop is the probe's.
+    configure("set kyber.rerun_max_share = 100", "set kyber.delta_scrub_share = 0", "set kyber.delta_check_seconds = 0");
     const sql = client(primaryUrl, { max: 4, watchUrl: standbyUrl });
-    await sql.query("create table decode_live (id int primary key, owner int, v int)");
+    // No autovacuum, whose catalog writes replayed here would send the probe to a run before it catches up.
+    await sql.query("create table decode_live (id int primary key, owner int, v int) with (autovacuum_enabled = off)");
     await sql.query("insert into decode_live select g, g % 2, 0 from generate_series(1, 200) g");
-    await sql.query("create table decode_dead (id int primary key, v int)");
-    await sql.query("insert into decode_dead select g, 0 from generate_series(1, 10) g");
+    await sql.query("create table decode_big (id int primary key, v int) with (autovacuum_enabled = off)");
+    await sql.query("insert into decode_big select g, 0 from generate_series(1, 200000) g");
+    await sql.query("analyze decode_live, decode_big");
     await replayed();
     const text = "select id, v from decode_live where owner = $1 order by id";
     const live = await sql.watch<{ id: number; v: number }>(text, [0], { key: (r) => r.id });
     const worker = new Postgres(standbyUrl, { max: 1 });
-    const waiting = async (event: string, snapshot: boolean) =>
-      (await worker.query(`select 1 from pg_stat_activity where backend_type = 'kyber worker' and wait_event = $1 and (backend_xmin is not null) = $2`, [event, snapshot])).length > 0;
+    const pause = 8000;
+    const state = async () => (await worker.query<{ pid: number; wait_event: string | null; snapshot: boolean; decoding: boolean }>("select pid, wait_event, backend_xmin is not null as snapshot, query = 'kyber.decode_pause' and wait_event = 'Extension' as decoding from pg_stat_activity where backend_type = 'kyber worker'"))[0];
+    const reset = () => configure("reset kyber.decode_pause", "reset kyber.delta_scrub_share", "reset kyber.delta_check_seconds");
     try {
       for (let i = 0; i < 8; i++) {
         await sql.query("update decode_live set v = v + 1 where id = 2");
         await live.sync();
       }
-      const start = await server(standby);
-      configure("set kyber.decode_pause = 3000");
-      await until("the pause is enabled", async () => (await standby.query("select 1 where current_setting('kyber.decode_pause') = '3000'")).length > 0);
+      configure(`set kyber.decode_pause = ${pause}`);
+      await until("the pause is enabled", async () => (await standby.query(`select 1 where current_setting('kyber.decode_pause') = '${pause}'`)).length > 0);
+      // The reload reruns every query, in a batch that stops too.
       await live.sync();
-      // A delete still open when the snapshot is taken, so that the snapshot shows the row it deletes.
-      let commit!: () => void;
-      let deleted!: () => void;
-      const open = new Promise<void>((r) => (deleted = r));
-      const held = sql.transaction(async (tx) => {
-        await tx.query("delete from decode_dead where id = 1");
-        deleted();
-        await new Promise<void>((r) => (commit = r));
-      });
-      await open;
-      // The probe's turn stops before its snapshot, which then shows a commit replayed meanwhile and not decoded. From 17 that commit is decoded inside the snapshot's transaction, and decoding stops again in the subtransaction it is handed over in.
+      // The probe's turn stops before its snapshot, which then shows a large transaction replayed meanwhile and not decoded yet.
       await sql.query("update decode_live set v = v + 1 where id = 2");
-      await until("the turn stops before its snapshot", () => waiting("PgSleep", false));
-      await sql.query("delete from decode_dead where id = 2");
+      await until("the turn stops before its snapshot", async () => (await state())?.wait_event === "PgSleep", 30_000);
+      await sql.query("update decode_big set v = v + 1");
       await replayed();
-      if (version >= 17) await until("the decoding stops in its subtransaction", () => waiting("Extension", true));
-      // The open delete commits, and vacuum removes the row the snapshot shows: replay conflicts with it, there and then.
-      commit();
-      await held;
-      await sql.query("vacuum decode_dead");
-      await replayed();
+      await until("the worker decodes the large transaction", async () => (await state())?.decoding === true, 30_000);
+      const decoding = performance.now();
+      const { pid, snapshot } = (await state())!;
+      assert.equal(snapshot, false, "the worker decodes holding no snapshot");
+      await worker.query("select pg_terminate_backend($1)", [pid]);
+      await until("the worker ends", async () => (await state())?.pid !== pid, 10_000);
+      const ended = performance.now();
+      assert.ok(ended - decoding < 1000, `a termination took ${Math.round(ended - decoding)} ms to end the worker`);
+      reset();
       await live.sync();
       assert.deepEqual(live.data, await sql.query(text, [0]));
-      assert.equal(live.repairCount, 0);
-      const end = await server(standby);
-      assert.equal(end.epoch, start.epoch, "the worker went on");
-      assert.equal(end.worker, start.worker);
-      assert.ok(end.replay_waits > start.replay_waits, "the snapshot showed a commit not decoded yet");
     } finally {
-      configure("reset kyber.decode_pause");
+      reset();
       await worker.end();
       await live.close();
       await sql.end();

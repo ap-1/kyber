@@ -3011,17 +3011,23 @@ match_change(State *st, Relation relation, HeapTuple newt, HeapTuple oldt, bool 
 		kyber_change_release(view.change);
 }
 
+#ifdef KYBER_FAULTS
+static ReorderBufferTXN *paused_txn = NULL;
+#endif
+
 static void
 kyber_change(LogicalDecodingContext *ctx, ReorderBufferTXN *txn, Relation relation, ReorderBufferChange *change)
 {
 	State	   *st = ctx->output_plugin_private;
 
 #ifdef KYBER_FAULTS
-	/* A test's stop, on a standby, inside the subtransaction a commit's changes are handed over in when the worker decodes inside a batch's transaction: a recovery conflict that meets it must not end the worker (decode_record_held). */
-	if (kyber_decode_pause > 0 && IsSubTransaction() && RecoveryInProgress())
+	/* A test's stop, at the first change of each transaction decoded while a standby's worker catches up with a probe's snapshot: a long decoding, during which a conflict and a shutdown must reach the worker (standby_caught_up). */
+	if (kyber_decode_pause > 0 && kyber_catching_up && txn != paused_txn)
 	{
 		TimestampTz until = TimestampTzPlusMilliseconds(GetCurrentTimestamp(), kyber_decode_pause);
 
+		paused_txn = txn;
+		pgstat_report_activity(STATE_RUNNING, "kyber.decode_pause");
 		while (GetCurrentTimestamp() < until)
 		{
 			pgstat_report_wait_start(PG_WAIT_EXTENSION);
@@ -3029,6 +3035,7 @@ kyber_change(LogicalDecodingContext *ctx, ReorderBufferTXN *txn, Relation relati
 			pgstat_report_wait_end();
 			CHECK_FOR_INTERRUPTS();
 		}
+		pgstat_report_activity(STATE_IDLE, NULL);
 	}
 #endif
 	note_written(st, RelationGetRelid(relation));

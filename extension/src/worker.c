@@ -4124,15 +4124,11 @@ clear_decoding_flag(void)
 }
 
 /*
- * Reads and decodes the WAL up to `end`. The reader keeps memory between records, allocated as it reads in whatever context is current: on 14 the buffers of a record's data, reused by every later record, and from 15 a record past its decode buffer. So it reads in the decoding context, which lasts as long as the reader, and never in a batch's, whose end would leave the next record written into freed memory.
+ * Reads and decodes the WAL up to `end`. The reader keeps memory between records, allocated as it reads in whatever context is current: on 14 the buffers of a record's data, reused by every later record, and from 15 a record past its decode buffer. So it reads in the decoding context, which lasts as long as the reader, and never in a batch's, whose end would leave the next record written into freed memory. A standby decodes only outside a transaction (standby_caught_up).
  */
-static void decode_record_held(void);
-
 static void
 decode_to(XLogRecPtr end)
 {
-	bool		held = in_recovery && IsTransactionState();
-
 	while (dctx->reader->EndRecPtr < end)
 	{
 		char	   *errm = NULL;
@@ -4142,24 +4138,13 @@ decode_to(XLogRecPtr end)
 		MemoryContextSwitchTo(old);
 		if (errm)
 			elog(ERROR, "kyber: could not read the WAL: %s", errm);
-		if (record != NULL && held)
-			decode_record_held();
-		else if (record != NULL)
+		if (record != NULL)
+		{
+			Assert(!in_recovery || !IsTransactionState());
 			LogicalDecodingProcessRecord(dctx, dctx->reader);
+		}
 		CHECK_FOR_INTERRUPTS();
 	}
-}
-
-/*
- * Decodes the record just read, inside a batch's transaction on a standby. Decoding a commit there hands its changes over in a subtransaction of that transaction (ReorderBufferProcessTXN), and a recovery conflict that finds a process in a subtransaction ends it. From Postgres 17 a conflict is decided as it is processed, so holding interrupts keeps it out until the record is decoded, and it is taken at the top level, where it is an error the batch's transaction takes (batch_end); an error here zeroes the holdoff. Postgres 16 decides as the conflict's signal arrives, and the subtransaction unblocks signals as it ends (AbortSubTransaction), so it never decodes here (standby_caught_up).
- */
-static void
-decode_record_held(void)
-{
-	Assert(PG_VERSION_NUM >= 170000);
-	HOLD_INTERRUPTS();
-	LogicalDecodingProcessRecord(dctx, dctx->reader);
-	RESUME_INTERRUPTS();
 }
 
 #if HAVE_KYBER_CORE
@@ -10311,7 +10296,7 @@ probe_catch_up(bool *advanced, XLogRecPtr upto)
 }
 
 #if PG_VERSION_NUM >= 160000
-/* How long, in ms, a standby's probes wait for replay to finish the record their snapshot may show, inside their transaction; and on Postgres 16, how many snapshots a turn takes before its queries run. */
+/* How long, in ms, a standby's turn waits outside its transaction for replay to finish the record its snapshot may show, and how many snapshots it takes before its queries run. */
 #define REPLAY_WAIT_MS 2
 #define STANDBY_TRIES 4
 
@@ -10339,31 +10324,22 @@ replay_reaches(XLogRecPtr end, int ms)
 /*
  * On a standby, whether every commit the batch's snapshot shows has reached its queries. Replay makes a commit visible while it applies the commit's record, and says the record is done only after (ApplyWalRecord), and decoding reads only what it says is done (flush_ptr). So the end of the record replay began last, read after the snapshot (batch_begin), bounds what the snapshot can show, and decoding must reach it, and need go no further.
  *
- * Decoding inside the batch's transaction hands each commit over in a subtransaction of it, which a recovery conflict must not meet (decode_record_held). From Postgres 17 holding interrupts keeps the conflict out, so the worker waits for replay a little, since replay can itself be waiting for this batch, for its snapshot or a lock one of its queries holds, and decodes. Postgres 16 decides as the conflict's signal arrives, and the subtransaction unblocks signals as it ends (AbortSubTransaction), so there decoding stays out of the transaction: the transaction ends, and outside it, holding no snapshot, nothing waits on the worker while replay finishes and decoding catches up, and another snapshot is taken. Either way, a snapshot decoding does not reach in time sends the query to a run. Caught up once, a snapshot stays so: what replay applies later, it does not show.
+ * Decoding never runs inside the batch's transaction there. It hands each commit over in a subtransaction of the transaction it is in (ReorderBufferProcessTXN), and Postgres ends a process that a recovery conflict finds in a subtransaction: Postgres 16 as the conflict's signal arrives, which no holdoff defers, and later versions as they process it. Holding interrupts across the decoding would defer the conflict, and a shutdown, for as long as a large transaction takes to decode, where the reorder buffer otherwise takes them after each change. So the transaction ends, and outside it, holding no snapshot, so that replay waits on nothing of the worker's, it waits a little for replay to finish that record, decodes, and takes another snapshot. A snapshot decoding has not reached after STANDBY_TRIES of them sends the query to a run. Caught up once, a snapshot stays so: what replay applies later, it does not show.
  */
 static bool
 standby_caught_up(MemoryContext batch, Snapshot *snap)
 {
 	bool		advanced = false;
-#if PG_VERSION_NUM < 170000
 	int			tries = 0;
-#endif
 
 	if (caught_up_snapshot == snapshot_number)
 		return true;
+	if (dctx->reader->EndRecPtr < batch_replay_end)
+		replay_waits++;
 	while (dctx->reader->EndRecPtr < batch_replay_end)
 	{
 		if (!RecoveryInProgress())
 			return false;
-		replay_waits++;
-#if PG_VERSION_NUM >= 170000
-		if (!replay_reaches(batch_replay_end, REPLAY_WAIT_MS))
-		{
-			replay_misses++;
-			return false;
-		}
-		break;
-#else
 		if (++tries > STANDBY_TRIES)
 		{
 			replay_misses++;
@@ -10371,11 +10347,17 @@ standby_caught_up(MemoryContext batch, Snapshot *snap)
 		}
 		batch_end(batch);
 		(void) replay_reaches(batch_replay_end, REPLAY_WAIT_MS);
+#ifdef KYBER_FAULTS
+		kyber_catching_up = true;
+#endif
 		decode_available();
+#ifdef KYBER_FAULTS
+		kyber_catching_up = false;
+#endif
 		batch_begin(batch);
 		*snap = batch_snapshot;
-#endif
 	}
+	/* Decodes nothing more here, past where the loop left it; refuses while a catalog change is on its way through decoding. */
 	if (!RecoveryInProgress() || !probe_catch_up(&advanced, batch_replay_end) || dctx->reader->EndRecPtr < batch_replay_end)
 		return false;
 	caught_up_snapshot = snapshot_number;
