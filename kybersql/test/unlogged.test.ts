@@ -158,7 +158,9 @@ describe("tracked unlogged tables", { skip }, () => {
     assert.deepEqual(keyed.data, await sql.query("select id from u3 where room = 1 order by id"));
     assert.deepEqual(whole.data, await sql.query("select who from u4 where room = 1 order by who"));
     const c = await server();
-    assert.equal(c.reruns + c.deltas, b.reruns + b.deltas + 2, "and a write to each query's rows reached it once");
+    // What else the worker counted, so that a failure says what reached the queries.
+    const moved = Object.entries(c as unknown as Record<string, unknown>).filter(([k, v]) => typeof v === "number" && v !== (b as unknown as Record<string, unknown>)[k] && !/ms$|memory|bytes/.test(k)).map(([k, v]) => `${k} ${(v as number) - ((b as unknown as Record<string, number>)[k] ?? 0)}`).join(", ");
+    assert.equal(c.reruns + c.deltas, b.reruns + b.deltas + 2, `and a write to each query's rows reached it once: ${moved}`);
     await keyed.close();
     await whole.close();
   });
