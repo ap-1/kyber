@@ -161,7 +161,7 @@ describe("expiry and connections", { skip, concurrency: false }, () => {
     await admin.query("select kyber.expiry('ex_sessions', null)");
   });
 
-  test("ALTER TABLE follows the column's rename, in inheritors too, and refuses a change that ends it; a drop forgets it", async () => {
+  test("ALTER TABLE follows the column's rename, in inheritors too, and refuses a change that ends it or forces row-level security; a drop forgets it", async () => {
     await admin.query("create table ex_alter (id int, ends timestamptz)");
     await admin.query("create index on ex_alter (ends)");
     await admin.query("select kyber.expiry('ex_alter', 'ends')");
@@ -171,7 +171,10 @@ describe("expiry and connections", { skip, concurrency: false }, () => {
     await until("swept by its new name", 2000, async () => (await count(admin, "ex_alter")) === 0);
     assert.match(await refusal(admin, "alter table ex_alter alter column expires type timestamp"), /the rows of "ex_alter" expire by its column "expires", which would no longer be a timestamptz column/);
     assert.equal((await failure(admin, "alter table ex_alter alter column expires type timestamp")).hint, "End that first: SELECT kyber.expiry('public.ex_alter', null).");
-    // Other changes pass.
+    // Forced row-level security would put the owner's deletes through its policies, as kyber.expiry says.
+    assert.match(await refusal(admin, "alter table ex_alter force row level security"), /the rows of "ex_alter" expire by its owner's deletes, which forced row-level security would put through its policies/);
+    // Other changes pass, row-level security its owner bypasses among them.
+    await admin.query("alter table ex_alter enable row level security");
     await admin.query("alter table ex_alter add column note text");
     await admin.query("alter table ex_alter rename column note to remark");
     assert.equal(await expiry(admin, "ex_alter"), "expires");

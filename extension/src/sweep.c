@@ -2147,10 +2147,26 @@ kyber_set_expiry(PG_FUNCTION_ARGS)
 
 PG_FUNCTION_INFO_V1(kyber_check_altered);
 
+/* Whether a table forces row-level security, as the statement left it. */
+static bool
+forces_row_security(Oid relid)
+{
+	HeapTuple	tuple = SearchSysCache1(RELOID, ObjectIdGetDatum(relid));
+	bool		forces = false;
+
+	if (HeapTupleIsValid(tuple))
+	{
+		forces = ((Form_pg_class) GETSTRUCT(tuple))->relforcerowsecurity;
+		ReleaseSysCache(tuple);
+	}
+	return forces;
+}
+
 /*
  * An event trigger at the end of ALTER TABLE. A rename of the column a table's rows expire by is
  * followed, in the table and in the tables that inherit it, which take the same rename. A change that
- * leaves such a table with no timestamptz column of that name is refused: its rows would stop expiring.
+ * leaves such a table with no timestamptz column of that name is refused, and so is forcing its
+ * row-level security, which kyber.expiry refuses too: its rows would stop expiring.
  */
 Datum
 kyber_check_altered(PG_FUNCTION_ARGS)
@@ -2226,6 +2242,12 @@ kyber_check_altered(PG_FUNCTION_ARGS)
 					ereport(ERROR,
 							(errcode(ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST),
 							 errmsg("the rows of \"%s\" expire by its column \"%s\", which would no longer be a timestamptz column", get_rel_name(relid), NameStr(tables[i].attname)),
+							 errhint("End that first: SELECT kyber.expiry(%s, null).", quote_literal_cstr(quote_qualified_identifier(get_namespace_name(get_rel_namespace(relid)), get_rel_name(relid))))));
+				/* Its owner's deletes would go through its policies, which may hide every row. */
+				if (forces_row_security(relid))
+					ereport(ERROR,
+							(errcode(ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST),
+							 errmsg("the rows of \"%s\" expire by its owner's deletes, which forced row-level security would put through its policies", get_rel_name(relid)),
 							 errhint("End that first: SELECT kyber.expiry(%s, null).", quote_literal_cstr(quote_qualified_identifier(get_namespace_name(get_rel_namespace(relid)), get_rel_name(relid))))));
 			}
 		}
