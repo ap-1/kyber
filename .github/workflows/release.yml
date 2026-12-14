@@ -1,6 +1,6 @@
 name: release
 
-# Publishes one release of Kyber from the dispatched commit, every artifact built and checked by packages.yml in this same run:
+# Publishes one release of Kyber from the selected commit, every artifact built and checked by packages.yml in this same run:
 #   - the GitHub Release v<version>, which also creates the tag: each major's .deb for amd64 and arm64, the PGXN zip, the packed kybersql and SHA256SUMS;
 #   - the images, one multi-arch image per Postgres major, to the registry IMAGE names;
 #   - kybersql on npm, STAGED: nothing is installable until a maintainer approves it on npm with two-factor authentication;
@@ -8,13 +8,17 @@ name: release
 #   - the branch `release`, moved to the release's tagged commit, so it holds what was last published.
 #
 # Dispatch only, as Reylo's release.yml: a workflow_dispatch needs a GitHub session or token with write access, which a stolen git push credential does not carry, so landing a commit or pushing a tag publishes nothing. A release is
-#   gh workflow run release.yml -R reylosql/kyber --ref main -f publish=true -f notes="$(cat notes.md)"
+#   gh workflow run release.yml -R reylosql/kyber --ref main -f commit="$(git rev-parse HEAD)" -f publish=true -f notes="$(cat notes.md)"
 # then an approval of the `release` environment, whose required reviewer is the maintainer, then the npm approval (`npm stage list kybersql`, then `npm stage approve <id>`, or the Staged Packages tab on npmjs.com).
 #
 # A dry run, with publish left false or by a push to the branch release-dry-run, builds and checks everything the same way and publishes nothing: the images go to a registry inside the job, npm gets `npm publish --dry-run`, PGXN is only read, and the GitHub Release is described in the summary. Every check a release would refuse on is a warning there.
 on:
   workflow_dispatch:
     inputs:
+      commit:
+        description: "Full commit SHA to build and tag, from the history of main. Defaults to the dispatched commit."
+        type: string
+        required: false
       publish:
         description: "Publish: the GitHub Release and its tag, the images, kybersql staged on npm, and the zip on PGXN. Left false, a dry run that publishes nothing."
         type: boolean
@@ -49,29 +53,36 @@ jobs:
       actions: read
     outputs:
       version: ${{ steps.check.outputs.version }}
+      commit: ${{ steps.check.outputs.commit }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
       - name: Versions, branch, visibility, tag, gate and Postgres 19 (${{ env.PUBLISH }})
         id: check
         env:
           GH_TOKEN: ${{ github.token }}
           NOTES: ${{ inputs.notes }}
+          RELEASE_SHA: ${{ inputs.commit || github.sha }}
         run: |
+          set -o pipefail
           .github/scripts/release-check.sh "$PUBLISH" | tee "$RUNNER_TEMP/check.txt"
           version="$(tail -1 "$RUNNER_TEMP/check.txt")"
           echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "commit=$RELEASE_SHA" >> "$GITHUB_OUTPUT"
           if [ -z "$(printf '%s' "$NOTES" | tr -d '[:space:]')" ]; then
             if [ "$PUBLISH" = publish ]; then echo "::error::the notes input is empty"; exit 1; fi
             echo "::warning::(a release would refuse this) no release notes were given"
           fi
           title="Release"; [ "$PUBLISH" = publish ] || title="Dry run"
-          { echo "## $title: kyber and kybersql $version"; echo; echo "From \`$GITHUB_REF\` at \`$GITHUB_SHA\`. Images to \`$IMAGE\`."; } >> "$GITHUB_STEP_SUMMARY"
+          { echo "## $title: kyber and kybersql $version"; echo; echo "Source: \`$RELEASE_SHA\`. Workflow: \`$GITHUB_REF\` at \`$GITHUB_SHA\`. Images to \`$IMAGE\`."; } >> "$GITHUB_STEP_SUMMARY"
 
   packages:
     needs: check
     uses: ./.github/workflows/packages.yml
+    with:
+      commit: ${{ needs.check.outputs.commit }}
     permissions:
       contents: read
 
@@ -94,6 +105,7 @@ jobs:
           - 5000:5000
     env:
       VERSION: ${{ needs.check.outputs.version }}
+      RELEASE_SHA: ${{ needs.check.outputs.commit }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -140,6 +152,7 @@ jobs:
           fi
       - name: The images, multi-arch
         run: |
+          set -o pipefail
           .github/scripts/release-images.sh "$RUNNER_TEMP/artifacts" "$IMAGE" "$VERSION" | tee "$RUNNER_TEMP/images.txt"
           { echo "### Images"; echo '```'; cat "$RUNNER_TEMP/images.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 
@@ -154,7 +167,7 @@ jobs:
             {
               echo "### GitHub Release, not created"
               echo
-              echo "A release would run \`gh release create v$VERSION --target $GITHUB_SHA --title v$VERSION --notes-file notes.md\` with these assets:"
+              echo "A release would run \`gh release create v$VERSION --target $RELEASE_SHA --title v$VERSION --notes-file notes.md\` with these assets:"
               echo '```'
               (cd "$RUNNER_TEMP/assets" && ls -l)
               echo '```'
@@ -172,7 +185,7 @@ jobs:
             echo "v$VERSION was already released; its notes are rewritten"
             exit 0
           fi
-          gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "v$VERSION" \
+          gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --target "$RELEASE_SHA" --title "v$VERSION" \
             --notes-file "$RUNNER_TEMP/notes.md" "$RUNNER_TEMP"/assets/*
 
       # `release` is where a release is cut. It follows the tag, not this run's commit, since a run again for a version already released only rewrites its notes, from a main that may hold more.
@@ -181,10 +194,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           if [ "$PUBLISH" = dry-run ]; then
-            echo "A release would move the branch \`release\` to v$VERSION's commit, $GITHUB_SHA." >> "$GITHUB_STEP_SUMMARY"
+            echo "A release would move the branch \`release\` to v$VERSION's commit, $RELEASE_SHA." >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
           sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/v$VERSION" --jq .sha)
+          [ "$sha" = "$RELEASE_SHA" ] || { echo "::error::v$VERSION points to $sha, not $RELEASE_SHA"; exit 1; }
           if gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/release" > /dev/null 2>&1; then
             gh api -X PATCH "repos/$GITHUB_REPOSITORY/git/refs/heads/release" -f sha="$sha" -F force=true > /dev/null
           else
