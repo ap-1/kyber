@@ -4,7 +4,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { after, before, describe, test, type TestContext } from "node:test";
 import { LiveError, type LiveQuery } from "../src/index.ts";
 import { Postgres } from "./reference/index.ts";
-import { dropWithWorker, liveSkip } from "./helpers.ts";
+import { dropWithWorker, liveSkip, restartWorker } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skip = await liveSkip(url);
@@ -32,10 +32,7 @@ describe("queries that differ by parameters or identity", { skip }, () => {
     for (let i = 0; i < 100 && (await admin.query("select 1 from pg_replication_slots where database = 'kyber_test_family' and active")).length > 0; i++) await sleep(50);
     await dropWithWorker(admin, "kyber_test_family");
   };
-  const restartWorker = async () => {
-    await admin.query("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_family' and backend_type = 'kyber worker'");
-    for (let i = 0; i < 100 && (await admin.query("select 1 from pg_stat_activity where datname = 'kyber_test_family' and backend_type = 'kyber worker'")).length > 0; i++) await sleep(50);
-  };
+  const restart = () => restartWorker(admin, "kyber_test_family");
   type Note = { id: number; owner: number; body: string };
   /** A live list of `notes` as an identity: the role `family_user`, with `app.user` set to it. */
   const watchAs = (user: number, text = "select id, owner, body from notes order by id") => sql.as({ role: "family_user", settings: { "app.user": String(user) } }).watch<Note>(text, [], { key: (r) => r.id });
@@ -363,11 +360,11 @@ describe("queries that differ by parameters or identity", { skip }, () => {
     describe("on a generic plan the plan cache would not choose", () => {
       before(async () => {
         await admin.query("alter database kyber_test_family set plan_cache_mode = force_generic_plan");
-        await restartWorker();
+        await restart();
       });
       after(async () => {
         await admin.query("alter database kyber_test_family reset plan_cache_mode");
-        await restartWorker();
+        await restart();
       });
       for (const [name, text, each, write] of [
         ["a hash join", "select a.id, b.rank from rows_f a join (select distinct owner, rank from rows_f) b on b.owner = a.owner and b.rank = a.rank where a.id < $1 order by 1 limit 10", [[100], [200], [300]], "id < 300"],
@@ -525,7 +522,7 @@ describe("queries that differ by parameters or identity", { skip }, () => {
 
     test("a query past its timeout ends alone, saying so, and the others in its family go on", async (t) => {
       await admin.query("alter database kyber_test_family set kyber.rerun_timeout = 300");
-      await restartWorker();
+      await restart();
       try {
         await sql.query("create table slowness (id int primary key, owner int not null) with (autovacuum_enabled = false)");
         await sql.query("create index on slowness (owner)");
@@ -550,13 +547,13 @@ describe("queries that differ by parameters or identity", { skip }, () => {
         await Promise.all([lives[0]!.close(), lives[1]!.close()]);
       } finally {
         await admin.query("alter database kyber_test_family reset kyber.rerun_timeout");
-        await restartWorker();
+        await restart();
       }
     });
 
     test("a query canceled in a family ends with the cancel, without running again", async (t) => {
       await admin.query("alter database kyber_test_family set kyber.rerun_timeout = 0");
-      await restartWorker();
+      await restart();
       try {
         await sql.query("create table canceled (id int primary key, owner int not null) with (autovacuum_enabled = false)");
         await sql.query("create index on canceled (owner)");
@@ -574,13 +571,13 @@ describe("queries that differ by parameters or identity", { skip }, () => {
         await Promise.all([lives[0]!.close(), lives[1]!.close()]);
       } finally {
         await admin.query("alter database kyber_test_family reset kyber.rerun_timeout");
-        await restartWorker();
+        await restart();
       }
     });
 
     test("a row the delta path took out of a read set, and a run read again, still reaches its query", async (t) => {
       await admin.query("alter database kyber_test_family set kyber.delta_path = on");
-      await restartWorker();
+      await restart();
       let live: LiveQuery<{ id: number }[]> | undefined;
       try {
         await sql.query("create table comes_back (id int primary key, owner int not null) with (autovacuum_enabled = false)");
@@ -619,14 +616,14 @@ describe("queries that differ by parameters or identity", { skip }, () => {
         // Closed whatever happened: left open, it would subscribe again to the next test's worker.
         await live?.close();
         await admin.query("alter database kyber_test_family set kyber.delta_path = off");
-        await restartWorker();
+        await restart();
       }
     });
 
     test("a query that runs in a family is seeded for the delta path, and takes the next change without a run", async (t) => {
       await admin.query("alter database kyber_test_family set kyber.delta_path = on");
       await admin.query("alter database kyber_test_family set plan_cache_mode = force_generic_plan");
-      await restartWorker();
+      await restart();
       try {
         await sql.query("create table seeded (id int primary key, owner int not null, title text) with (autovacuum_enabled = false)");
         await sql.query("create index on seeded (owner)");
@@ -673,7 +670,7 @@ describe("queries that differ by parameters or identity", { skip }, () => {
       } finally {
         await admin.query("alter database kyber_test_family set kyber.delta_path = off");
         await admin.query("alter database kyber_test_family reset plan_cache_mode");
-        await restartWorker();
+        await restart();
       }
     });
   });

@@ -4,7 +4,7 @@ import { after, before, describe, test } from "node:test";
 import { Postgres } from "./reference/index.ts";
 import { sessionSettings as settings } from "../src/options.ts";
 import { DECODED } from "./reference/options.ts";
-import { dropWithWorker, liveSkip, sleep } from "./helpers.ts";
+import { dropWithWorker, liveSkip, restartWorker, sleep } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skip = await liveSkip(url);
@@ -18,10 +18,7 @@ describe("a live query's settings", { skip }, () => {
   const admin = new Postgres(url!, { max: 1 });
   const sql = new Postgres(at(), { max: 4 });
   const server = async (on: Postgres = sql) => JSON.parse((await on.query<{ s: string }>("select kyber.server() as s"))[0]!.s) as { worker: number; queries: number };
-  const stopWorker = async () => {
-    await admin.query(`select pg_terminate_backend(pid) from pg_stat_activity where datname = '${name}' and backend_type = 'kyber worker'`);
-    for (let i = 0; i < 100 && (await admin.query(`select 1 from pg_replication_slots where database = '${name}' and active`)).length > 0; i++) await sleep(50);
-  };
+  const stopWorker = () => restartWorker(admin, name);
   const drop = async () => {
     await stopWorker();
     await dropWithWorker(admin, name);

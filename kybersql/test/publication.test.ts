@@ -4,7 +4,7 @@ import { test } from "node:test";
 import { type LiveQuery } from "../src/index.ts";
 import { Postgres } from "./reference/index.ts";
 import { faults } from "../src/live.ts";
-import { dropWithWorker, faultsTest, liveSkip, sleep } from "./helpers.ts";
+import { dropWithWorker, faultsTest, liveSkip, restartWorker, sleep } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skip = await liveSkip(url);
@@ -154,8 +154,7 @@ faultsTest("a batch that ends between a commit's queries still brings them to th
     // Every batch ends after one run, so each of a commit's three queries is in a batch of its own unless they join.
     // The worker reads the setting as it starts.
     await db.query(`alter database "${name}" set kyber.batch_faults = 1`);
-    await db.query("select pg_terminate_backend(pid) from pg_stat_activity where datname = current_database() and backend_type = 'kyber worker'");
-    for (let i = 0; i < 100 && (await db.query("select 1 from pg_replication_slots where database = current_database() and active")).length > 0; i++) await new Promise((r) => setTimeout(r, 50));
+    await restartWorker(db, name);
     const seen: number[][] = [];
     const handles: LiveQuery<{ n: number }[]>[] = [];
     const read = () => seen.push(handles.map((h) => h.data[0]!.n));
@@ -173,6 +172,7 @@ faultsTest("a batch that ends between a commit's queries still brings them to th
     await Promise.all(handles.map((h) => h.close()));
   } finally {
     await db.query(`alter database "${name}" reset kyber.batch_faults`);
+    await restartWorker(db, name);
     await db.end();
   }
 });
