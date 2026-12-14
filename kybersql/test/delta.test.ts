@@ -2589,29 +2589,37 @@ describe("the delta path", { skip }, () => {
     try {
       for (const { joined, ddl, after, probed } of cases) {
         const what = ddl.join("; ");
-        await sql.query(`delete from ${joined}`);
-        await sql.query(`insert into ${joined} select x, 0 from generate_series(0, 9) x`);
-        const text = `select a.id, c.y from delta_tr_a a join ${joined} c on c.x = a.g order by 1, 2`;
-        const live = await sql.as({ settings }).watch<{ id: number; y: number }>(text, []);
-        const reader = new Reader(live);
-        await live.sync();
-        assert.equal(live.data.length, 40);
-        await same(live, text, [], () => sql.query("update delta_tr_a set g = g where id = 5"), delta, `${what}: a change by the path, its probe paused`);
-        reader.drain();
-        const a = await server();
-        // The change commits, the worker takes its batch's snapshot and pauses before its probe; the rest commits meanwhile.
-        await sql.query("update delta_tr_a set g = g where id = 7");
-        await sleep(300);
-        for (const statement of ddl) await sql.query(statement);
-        await live.sync();
-        const states = reader.drain().map((b) => b.value.length);
-        const b = await server();
-        assert.equal(live.data.length, after, `${what}: reflected`);
-        assert.ok(states.every((n) => n === 40 || n === after), `${what}: every state delivered is one Postgres returned, all 40 rows or ${after}: ${JSON.stringify(states)}`);
-        assert.equal(b.deltas - a.deltas, probed ? 1 : 0, probed ? `${what}: the probe went on` : `${what}: the change after the snapshot went to a run`);
-        // A run an invalidation cost is counted as one, which a test that counts what a change cost allows for.
-        if (!probed) assert.ok(b.delta_revalidations > a.delta_revalidations, `${what}: the run it gave way to is counted as an invalidation's`);
-        await live.close();
+        for (let attempt = 0; ; attempt++) {
+          await sql.query(`delete from ${joined}`);
+          await sql.query(`insert into ${joined} select x, 0 from generate_series(0, 9) x`);
+          const text = `select a.id, c.y from delta_tr_a a join ${joined} c on c.x = a.g order by 1, 2`;
+          const live = await sql.as({ settings }).watch<{ id: number; y: number }>(text, []);
+          const reader = new Reader(live);
+          await live.sync();
+          assert.equal(live.data.length, 40);
+          await same(live, text, [], () => sql.query("update delta_tr_a set g = g where id = 5"), delta, `${what}: a change by the path, its probe paused`);
+          reader.drain();
+          const a = await server();
+          // The change commits, the worker takes its batch's snapshot and pauses before its probe; the rest commits meanwhile.
+          await sql.query("update delta_tr_a set g = g where id = 7");
+          await sleep(300);
+          for (const statement of ddl) await sql.query(statement);
+          await live.sync();
+          const states = reader.drain().map((b) => b.value.length);
+          const b = await server();
+          assert.equal(live.data.length, after, `${what}: reflected`);
+          assert.ok(states.every((n) => n === 40 || n === after), `${what}: every state delivered is one Postgres returned, all 40 rows or ${after}: ${JSON.stringify(states)}`);
+          // A message nothing here sent, which names no relation (one that empties the caches, as a queue that filled while the probe was paused does), sends the probe to a run counted as an invalidation's: the case is made again.
+          if (probed && b.deltas === a.deltas && b.delta_revalidations > a.delta_revalidations && attempt < 3) {
+            await live.close();
+            continue;
+          }
+          assert.equal(b.deltas - a.deltas, probed ? 1 : 0, probed ? `${what}: the probe went on` : `${what}: the change after the snapshot went to a run`);
+          // A run an invalidation cost is counted as one, which a test that counts what a change cost allows for.
+          if (!probed) assert.ok(b.delta_revalidations > a.delta_revalidations, `${what}: the run it gave way to is counted as an invalidation's`);
+          await live.close();
+          break;
+        }
       }
     } finally {
       await admin.query("alter database kyber_test_delta reset kyber.probe_pause");
