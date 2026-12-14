@@ -3345,6 +3345,15 @@ catalog_invalidation(Datum arg, int cacheid, uint32 hashvalue)
 
 	if (emptying_caches)
 		return;
+	/*
+	 * Another database's row, which every CREATE, DROP and ALTER DATABASE on the server writes, and every VACUUM that moves a database's frozen xid: nothing here parses or reads it, so it moves no count and empties no cache. Counted, it sent every check and probe under way in every database to a run.
+	 */
+	if (cacheid == DATABASEOID && hashvalue != 0 && hashvalue != database_hash)
+	{
+		if (queued)
+			messages_seen = SharedInvalidMessageCounter;
+		return;
+	}
 	/* A relation's name comes with the relation's own message, which says what a probe needs; one a run watched can change what a statement reads, as any other catalog row can. */
 	count_invalidation(cacheid == RELNAMENSP && hashvalue != 0 && catalog_watches != NULL && hash_search(catalog_watches, &name_key, HASH_FIND, NULL) == NULL ? NAMES_NOTHING : NAMES_ANYTHING);
 	catalog_moved = true;
