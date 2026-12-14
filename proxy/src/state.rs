@@ -17,7 +17,7 @@ pub struct QueryKey {
     pub as_role: Option<String>,
 }
 
-/// JSON payload returned by `SELECT kyber.watch_exec(...)` (or synthesized by IVM).
+/// JSON payload returned by `SELECT kyber.watch_exec(...)`.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct WatchExecResult {
     /// On the ring, the CSN read before the run's snapshot: every commit at or below it is one the rows show.
@@ -133,13 +133,9 @@ struct LiveQuery {
     initialized: bool,
     init_tx: watch::Sender<InitStatus>,
     subscribers: HashMap<u64, mpsc::Sender<ServerFrame>>,
-    /// If backed by Gear 2 Z-Set IVM, holds all watched leaf relation OIDs (1 for single table, N for partitions/joins).
-    ivm_rel_oids: Vec<u32>,
-    /// Whether this query should be re-registered on Z-Set IVM after an IVM session disconnect or Postgres restart.
-    ivm_want: bool,
     /// Set when a commit invalidates this query.
     dirty: bool,
-    /// Set while an executor worker is running `watch_exec` or `ivm_agg_sync` for this query.
+    /// Set while an executor worker is running `watch_exec` for this query.
     in_flight: bool,
     /// Earliest CSN that dirtied this query since it was last clean (0 when clean).
     dirty_since_csn: u64,
@@ -175,9 +171,9 @@ struct Inner {
 /// What a finished run settles for its query: the pending commits it shows, and whether it must run again
 /// (a pending commit it does not show, a commit it was told of by `rerun`, or one its settle window covers that
 /// arrived while it ran), from which CSN on.
-/// Whether a result's CSN is the position its rows show: a run on the ring, or a Z-Set view's sync.
+/// Whether a result's CSN is the position its rows show: a run on the ring.
 fn exact_position(exec: &WatchExecResult) -> bool {
-    matches!(exec.mode.as_deref(), Some("ring") | Some("ivm"))
+    exec.mode.as_deref() == Some("ring")
 }
 
 fn settle_run(
@@ -186,8 +182,8 @@ fn settle_run(
     settle_log: &VecDeque<(u64, i64)>,
     settle_log_floor: u64,
 ) -> (Vec<PendingCommit>, Option<u64>) {
-    // On the ring a run, or a Z-Set view, shows every commit at or below its CSN; elsewhere, every commit that arrived
-    // before it was dispatched.
+    // On the ring a run shows every commit at or below its CSN; elsewhere, every commit that arrived before it was
+    // dispatched.
     let ring = exact_position(exec);
     let (shown, mut rest): (Vec<_>, Vec<_>) = std::mem::take(&mut q.pending)
         .into_iter()
@@ -219,7 +215,6 @@ pub struct StatsCounters {
     pub recycles: AtomicU64,
     pub ring_polls: AtomicU64,
     pub hits_processed: AtomicU64,
-    pub ivm_syncs: AtomicU64,
 }
 
 impl Default for StatsCounters {
@@ -230,7 +225,6 @@ impl Default for StatsCounters {
             recycles: AtomicU64::new(0),
             ring_polls: AtomicU64::new(0),
             hits_processed: AtomicU64::new(0),
-            ivm_syncs: AtomicU64::new(0),
         }
     }
 }
@@ -335,8 +329,6 @@ impl CoordinatorState {
                     q.pending.clear();
                     q.settle = None;
                     q.dirty_since_csn = 0;
-                    // Backend-local ivm_sql_views HTAB died with Postgres; keep ivm_want so rerun re-registers.
-                    q.ivm_rel_oids.clear();
                     if q.initialized {
                         Self::mark_query_dirty(q, csn, None, &mut to_dispatch);
                     } else {
@@ -392,58 +384,6 @@ impl CoordinatorState {
         g.queries.get(&query_id).map(|q| q.key.clone())
     }
 
-    /// Mark a query as backed by Gear 2 Z-Set IVM watching `rel_oids`.
-    /// Record the table OIDs watched by an IVM view. Returns `true` if the coordinator has
-    /// already observed a commit past `reg_csn` (meaning a catch-up IVM sync is needed).
-    pub fn mark_query_ivm(&self, query_id: i64, rel_oids: Vec<u32>, reg_csn: u64) -> bool {
-        let mut g = self.inner.lock().unwrap();
-        if let Some(q) = g.queries.get_mut(&query_id) {
-            q.ivm_rel_oids = rel_oids;
-            q.ivm_want = true;
-        }
-        g.latest_csn > reg_csn
-    }
-
-    /// Clear the active IVM relation list on a query (e.g., on IVM session disconnect).
-    /// Preserves `ivm_want` so a subsequent rerun after reconnect can re-register IVM.
-    pub fn clear_query_ivm(&self, query_id: i64) -> bool {
-        let mut g = self.inner.lock().unwrap();
-        if let Some(q) = g.queries.get_mut(&query_id) {
-            let was = !q.ivm_rel_oids.is_empty();
-            q.ivm_rel_oids.clear();
-            was
-        } else {
-            false
-        }
-    }
-
-    /// Permanently disable IVM re-registration for a query (e.g. `ivm_sql_register` reported unsupported).
-    pub fn disable_query_ivm(&self, query_id: i64) {
-        let mut g = self.inner.lock().unwrap();
-        if let Some(q) = g.queries.get_mut(&query_id) {
-            q.ivm_rel_oids.clear();
-            q.ivm_want = false;
-        }
-    }
-
-    /// Return whether `query_id` should attempt IVM re-registration on its next rerun.
-    pub fn wants_ivm(&self, query_id: i64) -> bool {
-        let g = self.inner.lock().unwrap();
-        g.queries
-            .get(&query_id)
-            .map(|q| q.ivm_want)
-            .unwrap_or(false)
-    }
-
-    /// Return whether `query_id` is currently maintained via Z-Set IVM.
-    pub fn is_query_ivm(&self, query_id: i64) -> bool {
-        let g = self.inner.lock().unwrap();
-        g.queries
-            .get(&query_id)
-            .map(|q| !q.ivm_rel_oids.is_empty())
-            .unwrap_or(false)
-    }
-
     /// Begin a subscription with fleet-wide deduplication.
     pub fn begin_subscribe(
         &self,
@@ -495,8 +435,6 @@ impl CoordinatorState {
                 initialized: false,
                 init_tx,
                 subscribers: HashMap::new(),
-                ivm_rel_oids: Vec::new(),
-                ivm_want: false,
                 dirty: false,
                 in_flight: false,
                 dirty_since_csn: 0,
@@ -652,18 +590,17 @@ impl CoordinatorState {
         invalidate_all: bool,
         hit_ids: &[i64],
     ) {
-        self.handle_ring_frame_with_rels(csn, xid, invalidate_all, hit_ids, &[], false);
+        self.handle_ring_frame_with_settle(csn, xid, invalidate_all, hit_ids, false);
     }
 
-    /// Process a committed frame including `changed_rels` OIDs (for Gear 2 IVM queries). `settle` is the
-    /// frame's settle flag: its xid may be one a run's snapshot did not show and its watch locks missed.
-    pub fn handle_ring_frame_with_rels(
+    /// Process a committed frame with its settle flag: its xid may be one a run's snapshot did not show and its
+    /// watch locks missed.
+    pub fn handle_ring_frame_with_settle(
         &self,
         csn: u64,
         xid: i64,
         invalidate_all: bool,
         hit_ids: &[i64],
-        changed_rels: &[u32],
         settle: bool,
     ) {
         let mut to_dispatch: Vec<i64> = Vec::new();
@@ -688,27 +625,6 @@ impl CoordinatorState {
                         if let Some(q) = g.queries.get_mut(&qid) {
                             hit_count += 1;
                             Self::mark_query_dirty(q, csn, xid_str.as_deref(), &mut to_dispatch);
-                        }
-                    }
-                }
-                if !changed_rels.is_empty() {
-                    for q in g.queries.values_mut() {
-                        if touched.contains(&q.query_id) {
-                            continue;
-                        }
-                        if !q.ivm_rel_oids.is_empty()
-                            && q.ivm_rel_oids
-                                .iter()
-                                .any(|&oid| oid == 0 || changed_rels.contains(&oid))
-                        {
-                            touched.insert(q.query_id);
-                            hit_count += 1;
-                            Self::mark_query_dirty(
-                                q,
-                                csn,
-                                xid_str.as_deref(),
-                                &mut to_dispatch,
-                            );
                         }
                     }
                 }
@@ -799,7 +715,7 @@ impl CoordinatorState {
         }
     }
 
-    /// Apply a completed rerun from the executor pool or IVM runner:
+    /// Apply a completed rerun from the executor pool:
     /// - Computes schema change or minimal Kyber edits against previous rows
     /// - Fans out `ServerFrame::Delta` (zero-copy `SharedDelta`) to all subscribers
     /// - Re-enqueues if a newer commit dirtied the query past `exec.csn`
@@ -1032,7 +948,6 @@ impl CoordinatorState {
             processed_csn: g.processed_csn,
             ring_polls: self.stats.ring_polls.load(Ordering::Relaxed),
             hits_processed: self.stats.hits_processed.load(Ordering::Relaxed),
-            ivm_syncs: self.stats.ivm_syncs.load(Ordering::Relaxed),
         }
     }
 }
@@ -1244,30 +1159,6 @@ mod tests {
     }
 
     #[test]
-    fn a_z_set_views_sync_names_only_the_commits_at_its_csn() {
-        let (rerun_tx, mut rerun_rx) = mpsc::unbounded_channel();
-        let state = CoordinatorState::new(rerun_tx);
-        state.init_csn(5);
-        let (tx, mut rx) = mpsc::channel(16);
-        let q = ring_query(&state, tx, 5);
-        let ivm_result = |csn, rows| WatchExecResult {
-            mode: Some("ivm".to_string()),
-            ..sample_result(csn, rows)
-        };
-
-        // CSNs 7 and 8 arrive while the sync for CSN 6 runs, and the view's own CSN is 7: it has 7, and 8 is still to come.
-        state.handle_ring_frame(6, 600, false, &[q]);
-        assert_eq!(rerun_rx.try_recv().unwrap(), q);
-        state.handle_ring_frame(7, 700, false, &[q]);
-        state.handle_ring_frame(8, 800, false, &[q]);
-        state.complete_rerun(q, Ok(ivm_result(7, vec![vec![Some("1".into())]])));
-        let d = delta_of(rx.try_recv().unwrap());
-        assert_eq!(d["csn"], 7);
-        assert_eq!(d["txids"], serde_json::json!(["600", "700"]), "the view's CSN says it shows 7, which arrived during the sync");
-        assert_eq!(rerun_rx.try_recv().unwrap(), q, "CSN 8 is not in the view, so it syncs again");
-    }
-
-    #[test]
     fn a_run_told_of_a_missed_commit_runs_again() {
         let (rerun_tx, mut rerun_rx) = mpsc::unbounded_channel();
         let state = CoordinatorState::new(rerun_tx);
@@ -1296,7 +1187,7 @@ mod tests {
         };
         let window = SettleWindow { until: 110, xmax: 105, xip: vec![101] };
         // xid 101 commits while the first run is still in flight, with no hit.
-        state.handle_ring_frame_with_rels(6, 101, false, &[], &[], true);
+        state.handle_ring_frame_with_settle(6, 101, false, &[], true);
         state
             .finish_initial_subscribe(
                 q,
@@ -1312,10 +1203,10 @@ mod tests {
         assert!(rerun_rx.try_recv().is_err());
 
         // After: a shown xid (102, below xmax and not in progress), one past the window (110), and one in it (107).
-        state.handle_ring_frame_with_rels(7, 102, false, &[], &[], true);
-        state.handle_ring_frame_with_rels(8, 110, false, &[], &[], true);
+        state.handle_ring_frame_with_settle(7, 102, false, &[], true);
+        state.handle_ring_frame_with_settle(8, 110, false, &[], true);
         assert!(rerun_rx.try_recv().is_err());
-        state.handle_ring_frame_with_rels(9, 107, false, &[], &[], true);
+        state.handle_ring_frame_with_settle(9, 107, false, &[], true);
         assert_eq!(rerun_rx.try_recv().unwrap(), q);
         assert_eq!(state.snapshot_stats().processed_csn, 8);
     }
@@ -1362,7 +1253,7 @@ mod tests {
     }
 
     #[test]
-    fn ivm_changed_rels_and_hit_during_init_catchup() {
+    fn a_hit_during_the_first_run_dispatches_a_catch_up_run() {
         let (rerun_tx, mut rerun_rx) = mpsc::unbounded_channel();
         let state = CoordinatorState::new(rerun_tx);
         state.init_csn(1);
@@ -1378,7 +1269,6 @@ mod tests {
         state.handle_ring_frame(2, 0, false, &[q1]);
         assert!(rerun_rx.try_recv().is_err()); // waits until initialized
 
-        state.mark_query_ivm(q1, vec![16384], 0);
         state
             .finish_initial_subscribe(q1, Ok(sample_result(1, vec![vec![Some("0".into())]])), tx1)
             .unwrap();
@@ -1389,16 +1279,6 @@ mod tests {
         // Complete catch-up rerun
         state.complete_rerun(q1, Ok(sample_result(2, vec![vec![Some("1".into())]])));
         assert_eq!(state.snapshot_stats().processed_csn, 2);
-
-        // Commit touching unrelated rel OID 99999 must NOT dirty IVM query q1
-        state.handle_ring_frame_with_rels(3, 2001, false, &[], &[99999], false);
-        assert!(rerun_rx.try_recv().is_err());
-        assert_eq!(state.snapshot_stats().processed_csn, 3);
-
-        // Commit touching watched rel OID 16384 MUST dirty IVM query q1!
-        state.handle_ring_frame_with_rels(4, 2002, false, &[], &[16384], false);
-        assert_eq!(rerun_rx.try_recv().unwrap(), q1);
-        assert_eq!(state.snapshot_stats().processed_csn, 3);
     }
 
     #[test]
@@ -1414,16 +1294,8 @@ mod tests {
             SubscribePlan::RunInitial { query_id } => query_id,
             _ => panic!(),
         };
-        state.mark_query_ivm(q2, vec![16384], 0);
         state
-            .finish_initial_subscribe(
-                q2,
-                Ok(WatchExecResult {
-                    mode: Some("ivm".to_string()),
-                    ..sample_result(0, vec![vec![Some("10".into())]])
-                }),
-                tx2,
-            )
+            .finish_initial_subscribe(q2, Ok(ring_result(0, vec![vec![Some("10".into())]])), tx2)
             .unwrap();
 
         // Advance pre-crash CSN to 23.
@@ -1447,13 +1319,11 @@ mod tests {
             "SYNC must wait for the new epoch when Postgres restarted"
         );
 
-        // Feed reconnects to restarted Postgres at csn=0: epoch bumps to 1, IVM OIDs cleared
-        // (preserving wants_ivm), q2 is dispatched immediately, and q1 (still in_flight from
-        // pre-crash epoch 0) is marked dirty for re-dispatch once its stale run finishes.
+        // Feed reconnects to restarted Postgres at csn=0: epoch bumps to 1, q2 is dispatched
+        // immediately, and q1 (still in_flight from pre-crash epoch 0) is marked dirty for
+        // re-dispatch once its stale run finishes.
         assert!(state.on_ring_connected(0, Some("2026-01-01 00:05:00+00"), true));
         assert_eq!(state.epoch(), 1);
-        assert!(!state.is_query_ivm(q2));
-        assert!(state.wants_ivm(q2));
         assert_eq!(rerun_rx.try_recv().unwrap(), q2);
         assert!(rerun_rx.try_recv().is_err());
 
@@ -1469,14 +1339,7 @@ mod tests {
 
         // Both queries complete in epoch 1 at csn=0: must settle cleanly with ZERO spin-loop!
         state.complete_rerun_for_epoch(q1, 1, Ok(ring_result(0, vec![vec![Some("1".into())]])));
-        state.complete_rerun_for_epoch(
-            q2,
-            1,
-            Ok(WatchExecResult {
-                mode: Some("ivm".to_string()),
-                ..sample_result(0, vec![vec![Some("10".into())]])
-            }),
-        );
+        state.complete_rerun_for_epoch(q2, 1, Ok(ring_result(0, vec![vec![Some("10".into())]])));
         assert!(
             rerun_rx.try_recv().is_err(),
             "post-restart reruns at csn=0 must not re-enqueue in a spin-loop"

@@ -123,7 +123,6 @@ pub struct StatsReply {
     pub processed_csn: u64,
     pub ring_polls: u64,
     pub hits_processed: u64,
-    pub ivm_syncs: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

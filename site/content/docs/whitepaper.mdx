@@ -244,7 +244,7 @@ Yes. On Postgres 16 or later, you can run the entire Kyber worker and its logica
 <Accordion title="What are the main limitations today?" id="faq-limitations">
 
 - **One serial worker per database:** Decoding WAL and rerunning queries currently share one process per database, so a slow rerun holds back the slot's decode position until it completes or hits `kyber.rerun_timeout`. Splitting decoding into its own process is on the roadmap.
-- **Heavy, high-write aggregations:** Queries like `SUM()` or `COUNT()` over large, frequently updated tables cannot use the delta path and rerun whole on every matching commit. If your core workload is continuous analytics over millions of hot rows, an incremental view maintenance engine like Materialize or `pg_ivm` is a better fit.
+- **Heavy, high-write aggregations over joins:** A `SUM()` or `COUNT()` grouped by one table's columns is kept by group. An aggregate over a join reruns whole on every commit to a joined table, and so does a sum of floats or a `string_agg()`. If your core workload is continuous analytics over joins of millions of hot rows, an incremental view maintenance engine like Materialize or `pg_ivm` is a better fit.
 - **When staleness is fine:** If a view can lag by a few seconds, polling or refetching after your own writes is simpler and adds zero new moving parts.
 
 </Accordion>

@@ -69,30 +69,11 @@ CREATE FUNCTION kyber.ring_poll(after_pos bigint, wait_ms integer DEFAULT 5000,
   RETURNS SETOF record
   AS 'MODULE_PATHNAME', 'kyber_ring_poll' LANGUAGE C VOLATILE;
 
--- Template-Centric Parameter Inversion (SUBS ENR + Delta Join) and Z-Set Algebraic IVM
+-- Template-Centric Parameter Inversion (SUBS ENR + Delta Join)
 CREATE FUNCTION kyber.ivm_delta_join(delta_sql text, sub_ids bigint[], sub_params text[], delta_keys text[],
     OUT sub_id bigint, OUT row_json text)
   RETURNS SETOF record
   AS 'MODULE_PATHNAME', 'kyber_ivm_delta_join' LANGUAGE C VOLATILE;
-
-CREATE FUNCTION kyber.ivm_agg_register(view_id bigint, tbl regclass, agg_kind text, agg_col text DEFAULT NULL, group_col text DEFAULT NULL, where_sql text DEFAULT NULL) RETURNS text
-  AS 'MODULE_PATHNAME', 'kyber_ivm_agg_register' LANGUAGE C VOLATILE;
-
-CREATE FUNCTION kyber.ivm_agg_sync(view_id bigint) RETURNS text
-  AS 'MODULE_PATHNAME', 'kyber_ivm_agg_sync' LANGUAGE C VOLATILE STRICT;
-
-CREATE FUNCTION kyber.ivm_agg_unregister(view_id bigint) RETURNS void
-  AS 'MODULE_PATHNAME', 'kyber_ivm_agg_unregister' LANGUAGE C VOLATILE STRICT;
-
--- General SQL-driven Z-Set IVM (single-table multi-agg/GROUP BY/DISTINCT/HAVING/ORDER BY/LIMIT/RLS + 2-table INNER JOIN ENR bilinear delta)
-CREATE FUNCTION kyber.ivm_sql_register(view_id bigint, sql text, params text[] DEFAULT NULL, settings text[] DEFAULT NULL, as_role regrole DEFAULT NULL) RETURNS text
-  AS 'MODULE_PATHNAME', 'kyber_ivm_sql_register' LANGUAGE C VOLATILE;
-
-CREATE FUNCTION kyber.ivm_sql_sync(view_id bigint) RETURNS text
-  AS 'MODULE_PATHNAME', 'kyber_ivm_sql_sync' LANGUAGE C VOLATILE STRICT;
-
-CREATE FUNCTION kyber.ivm_sql_unregister(view_id bigint) RETURNS void
-  AS 'MODULE_PATHNAME', 'kyber_ivm_sql_unregister' LANGUAGE C VOLATILE STRICT;
 
 -- Unified Gear 1 (LogicalFeed) bridge for kyber-proxy on vanilla Postgres 14-19
 CREATE FUNCTION kyber.logical_init(slot_name text DEFAULT NULL) RETURNS pg_lsn
@@ -110,7 +91,7 @@ CREATE FUNCTION kyber.logical_poll(wait_ms integer DEFAULT 1000,
   RETURNS SETOF record
   AS 'MODULE_PATHNAME', 'kyber_logical_poll' LANGUAGE C VOLATILE;
 
--- Coordinator, ring, IVM, and logical-bridge functions operate on shared server state or
+-- Coordinator, ring, fan-out, and logical-bridge functions operate on shared server state or
 -- replication slots, so only superusers (or roles explicitly granted EXECUTE) may call them.
 REVOKE EXECUTE ON FUNCTION kyber.core_enable(boolean) FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION kyber.watch_exec(bigint, text, text[], text[], regrole) FROM PUBLIC;
@@ -118,12 +99,6 @@ REVOKE EXECUTE ON FUNCTION kyber.watch_unregister(bigint) FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION kyber.watch_clear() FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION kyber.ring_poll(bigint, integer) FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION kyber.ivm_delta_join(text, bigint[], text[], text[]) FROM PUBLIC;
-REVOKE EXECUTE ON FUNCTION kyber.ivm_agg_register(bigint, regclass, text, text, text, text) FROM PUBLIC;
-REVOKE EXECUTE ON FUNCTION kyber.ivm_agg_sync(bigint) FROM PUBLIC;
-REVOKE EXECUTE ON FUNCTION kyber.ivm_agg_unregister(bigint) FROM PUBLIC;
-REVOKE EXECUTE ON FUNCTION kyber.ivm_sql_register(bigint, text, text[], text[], regrole) FROM PUBLIC;
-REVOKE EXECUTE ON FUNCTION kyber.ivm_sql_sync(bigint) FROM PUBLIC;
-REVOKE EXECUTE ON FUNCTION kyber.ivm_sql_unregister(bigint) FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION kyber.logical_init(text) FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION kyber.logical_set(bigint, text) FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION kyber.logical_drop(bigint) FROM PUBLIC;

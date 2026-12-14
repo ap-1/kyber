@@ -14,6 +14,8 @@ Most of Kyber's settings can stay at their defaults. These seven are the ones to
 | `kyber.delivery_memory` | 64 MB | Shared memory for results waiting to be read, across the server. A client that falls more than a quarter of it behind is told, and subscribes again | Raise it when `evictions` in `kyber.server()` grows |
 | `kyber.rerun_max_share` | 10% | How much of the worker's time one live query may take. At 10, a run of 100 ms runs again no sooner than 900 ms later, however many commits reach it | Lower it to keep one busy query from crowding out the rest; raise it to let a query stay closer to its commits |
 | `kyber.delta_path` | on | Whether a query whose rows each come from one table's row is answered by running it for the changed rows alone ([below](#delivered-states)) | Turn it off to have every change run the whole query |
+| `kyber.delta_aggregates` | maintain | How a change reaches an aggregate query: `maintain` keeps each group's aggregates, `probe` reads the changed groups through the statement, and `off` runs the query | Set `probe` or `off` to rule the kept aggregates out while looking into a result |
+| `kyber.delta_members` | 100,000 rows | For an aggregate query on a table whose replica identity is neither `FULL` nor holds the grouping columns, how many rows the worker remembers the group of, so that an update or a delete changes its group alone | Raise it for larger tables, or set `REPLICA IDENTITY FULL` on the table, which needs no memory and lets an update move the kept aggregates without reading the group |
 
 Only a superuser may change them. Set one for the server with `ALTER SYSTEM` and a reload, which reaches a running worker:
 
@@ -213,8 +215,9 @@ Each state a live query delivers comes from Postgres in one of two ways:
 
 - **A run.** The worker ran the whole statement, as the subscriber's role and settings, and the state is the result Postgres returned.
 - **A probe, on the delta path.** For a statement whose rows each come from one row of one table, the worker runs the statement for the keys of the rows a commit changed, and merges the rows Postgres returned for those keys into the last state. Rows no commit changed are carried over.
+- **A group, for an aggregate.** For a statement that groups one table's rows by its columns, a commit names the groups its rows left and joined, and only those groups' rows are replaced. The worker keeps each group's `count`, `sum`, `avg`, `min`, and `max` as Postgres's own aggregate states, moved by Postgres's own functions, and reads a group's rows again where those cannot say what is left. Other aggregates are read through the statement, one group at a time ([the design](design.md#the-delta-path)).
 
-Probed states are checked against runs. A statement new to the delta path runs as well as probes for its first 64 changes (`kyber.delta_probation`), and the run's result is the one delivered. After that, a query that took changes is run and compared once `kyber.delta_check_seconds` (60) have passed, and sooner while the worker has nothing else to do (`kyber.delta_scrub_share`). Any difference is logged as a `WARNING` naming the statement, counted in `kyber.server()`, repaired by a run, and takes that statement off the delta path until the server restarts.
+Probed and kept states are checked against runs. A statement new to the delta path runs as well as probes for its first 64 changes (`kyber.delta_probation`), and the run's result is the one delivered. After that, a query that took changes is run and compared once `kyber.delta_check_seconds` (60) have passed, and sooner while the worker has nothing else to do (`kyber.delta_scrub_share`). Any difference is logged as a `WARNING` naming the statement, counted in `kyber.server()`, repaired by a run, and takes that statement off the delta path until the server restarts.
 
 ## Loss windows
 
@@ -361,7 +364,7 @@ sudo -u postgres psql -Atc "SELECT jsonb_pretty(kyber.server()::jsonb)"
 }
 ```
 
-The probe and run timings (`probe_ms`, `run_ms` and their waits), `off_path_statements`, `pass_gap_ms`, `delta_rests`, `delta_returns`, `replay_waits` and `replay_misses` came after this capture.
+The probe and run timings (`probe_ms`, `run_ms` and their waits), `off_path_statements`, `pass_gap_ms`, `delta_rests`, `delta_returns`, `maintained`, `folds`, `member_seeds`, `replay_waits`, and `replay_misses` came after this capture.
 
 The fields to watch:
 

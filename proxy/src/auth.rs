@@ -20,8 +20,6 @@ pub struct Auth {
     base: Config,
     /// The database every client signs in to: the one the proxy's executors and change feed use.
     pub database: String,
-    /// The user the proxy's own connections sign in as.
-    pub own_user: String,
 }
 
 /// A signed-in PG wire v3 passthrough connection plus a live mirror of Postgres's
@@ -302,7 +300,7 @@ fn map_pg_connect_err(e: tokio_postgres::Error, password_missing: bool) -> SignI
 }
 
 impl Auth {
-    /// Reads the database and user the proxy's own URL signs in as.
+    /// Reads the database the proxy's own URL signs in to.
     pub async fn new(pg_url: &str) -> Result<Auth, String> {
         let base: Config = pg_url
             .parse()
@@ -315,13 +313,12 @@ impl Auth {
             let _ = connection.await;
         });
         let row = client
-            .query_one("SELECT current_user::text, current_database()::text", &[])
+            .query_one("SELECT current_database()::text", &[])
             .await
             .map_err(|e| format!("postgres connect failed: {e}"))?;
         Ok(Auth {
             base,
-            own_user: row.get(0),
-            database: row.get(1),
+            database: row.get(0),
         })
     }
 
@@ -331,7 +328,6 @@ impl Auth {
         Auth {
             base: "postgres://postgres@127.0.0.1:1/postgres".parse().unwrap(),
             database: "postgres".to_string(),
-            own_user: "postgres".to_string(),
         }
     }
 

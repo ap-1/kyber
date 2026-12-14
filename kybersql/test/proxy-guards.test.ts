@@ -229,126 +229,6 @@ describe("kyber.watch_exec and kyber-proxy hold to the worker's rules", { skip }
     }
   });
 
-  /** The view's JSON from kyber.ivm_agg_register or kyber.ivm_agg_sync, and its one group's value. */
-  async function ivm(conn: Postgres, sql: string): Promise<{ overrun?: boolean; settle?: { xip: number[] }; value: number }> {
-    const [{ j }] = (await conn.query<{ j: string }>(`select ${sql}::text as j`)) as [{ j: string }];
-    const reply = JSON.parse(j);
-    return { ...reply, value: Object.values(reply.groups as Record<string, number>)[0]! };
-  }
-
-  test("an aggregate kept by Z-Set IVM takes a commit made while it registers", async (t) => {
-    if (!ring) return t.skip(noRing);
-    await db.query("create table guard_ivm (id int primary key, amount int not null)");
-    await db.query("insert into guard_ivm values (1, 10)");
-    // The views live in the session that registers them.
-    const session = new Postgres(dbUrl, { max: 1 });
-    const writer = new Postgres(dbUrl, { max: 1 });
-    try {
-      const pending = ivm(session, "(with s as materialized (select pg_sleep(0.4)) select kyber.ivm_agg_register(99, 'guard_ivm'::regclass, 'sum', 'amount', null, null) from s)");
-      await sleep(150);
-      await writer.query("insert into guard_ivm values (2, 5)");
-      await pending;
-      assert.equal((await ivm(session, "kyber.ivm_agg_sync(99)")).value, 15, "the sum takes the insert made while the view registered");
-    } finally {
-      await session.query("select kyber.ivm_agg_unregister(99)").catch(() => {});
-      await session.end();
-      await writer.end();
-    }
-  });
-
-  test("an aggregate kept by Z-Set IVM is stale once a transaction that wrote before its watch commits", async (t) => {
-    if (!ring) return t.skip(noRing);
-    await db.query("create table guard_ivm_open (id int primary key, amount int not null)");
-    await db.query("insert into guard_ivm_open values (1, 10)");
-    const session = new Postgres(dbUrl, { max: 1 });
-    const writer = new Postgres(dbUrl, { max: 1 });
-    try {
-      // Its first insert is before the table is watched, so the ring has only the second; its commit is after the scan.
-      let registered: Awaited<ReturnType<typeof ivm>> | undefined;
-      await writer.transaction(async (q) => {
-        await q.query("insert into guard_ivm_open values (2, 5)");
-        registered = await ivm(session, "kyber.ivm_agg_register(98, 'guard_ivm_open'::regclass, 'sum', 'amount', null, null)");
-        await q.query("insert into guard_ivm_open values (3, 7)");
-      });
-      assert.equal(registered!.value, 10);
-      assert.equal(registered!.settle?.xip.length, 1, "the open transaction is named, for its commit to reach the query");
-      assert.equal((await ivm(session, "kyber.ivm_agg_sync(98)")).overrun, true, "its commit leaves the view stale, not short by 5");
-    } finally {
-      await session.query("select kyber.ivm_agg_unregister(98)").catch(() => {});
-      await session.end();
-      await writer.end();
-    }
-  });
-
-  test("aggregates kept by Z-Set IVM, registered while commits land, count each commit once", async (t) => {
-    if (!ring) return t.skip(noRing);
-    await db.query("create table guard_ivm_busy (id serial primary key, amount int not null)");
-    const session = new Postgres(dbUrl, { max: 1 });
-    const writers = Array.from({ length: 3 }, () => new Postgres(dbUrl, { max: 1 }));
-    const views: number[] = [];
-    let writing = true;
-    try {
-      let started = 0;
-      const load = Promise.all(
-        writers.map(async (w) => {
-          await w.query("insert into guard_ivm_busy (amount) values (1)");
-          started++;
-          while (writing) await w.query("insert into guard_ivm_busy (amount) values (1)");
-        }),
-      );
-      while (started < writers.length) await sleep(5);
-      // Each registered at a different moment of the load, for at least half a second.
-      const until = Date.now() + 500;
-      while (views.length < 20 || Date.now() < until) {
-        const id = 200 + views.length;
-        views.push(id);
-        await ivm(session, `kyber.ivm_agg_register(${id}, 'guard_ivm_busy'::regclass, 'sum', 'amount', null, null)`);
-        await ivm(session, `kyber.ivm_agg_sync(${id})`);
-      }
-      writing = false;
-      await load;
-      const [{ n }] = (await db.query<{ n: number }>("select count(*)::int as n from guard_ivm_busy")) as [{ n: number }];
-      let exact = 0;
-      for (const id of views) {
-        const synced = await ivm(session, `kyber.ivm_agg_sync(${id})`);
-        // A view a transaction of the load left stale says so, and the proxy runs its query instead.
-        if (synced.overrun) continue;
-        assert.equal(synced.value, n, `view ${id} counts every insert once`);
-        exact++;
-      }
-      assert.ok(exact >= views.length / 2, `${exact} of ${views.length} views kept up`);
-    } finally {
-      writing = false;
-      for (const id of views) await session.query(`select kyber.ivm_agg_unregister(${id})`).catch(() => {});
-      await session.end();
-      for (const w of writers) await w.end();
-    }
-  });
-
-  test("through kyber-proxy --ivm, an aggregate ends at the table's sum after a transaction that wrote before its watch", { skip: skipProxy }, async (t) => {
-    if (!ring) return t.skip(noRing);
-    await db.query("create table guard_ivm_proxy (id int primary key, amount int not null)");
-    await db.query("insert into guard_ivm_proxy values (1, 10)");
-    const port = await startProxy("--ivm");
-    const client = await KyberProxyClient.connect("127.0.0.1", port, { user: "postgres", password: "" });
-    clients.push(client);
-    const writer = new Postgres(dbUrl, { max: 1 });
-    try {
-      let h: Awaited<ReturnType<typeof client.watch>> | undefined;
-      await writer.transaction(async (q) => {
-        await q.query("insert into guard_ivm_proxy values (2, 5)");
-        h = await client.watch("select sum(amount) from guard_ivm_proxy", []);
-        await q.query("insert into guard_ivm_proxy values (3, 7)");
-      });
-      const deadline = Date.now() + 5000;
-      while (Date.now() < deadline && h!.rows[0]?.[0] !== "22") await sleep(25);
-      assert.equal(h!.rows[0]?.[0], "22", "the sum takes both of the transaction's inserts");
-      await h!.close();
-    } finally {
-      await writer.end();
-    }
-  });
-
   test("states through the proxy are each a state Postgres could return, and end at a fresh run's", { skip: skipProxy }, async () => {
     await db.query("create table guard_acct (id int primary key, balance int not null)");
     await db.query("insert into guard_acct select g, 100 from generate_series(1, 20) g");
@@ -410,17 +290,15 @@ describe("kyber.watch_exec and kyber-proxy hold to the worker's rules", { skip }
     }
   });
 
-  test("SAVEPOINT subxid settle race delivers commits across worker, kyber-proxy, and kyber-proxy --ivm", { skip: skipProxy }, async (t) => {
+  test("SAVEPOINT subxid settle race delivers commits across worker and kyber-proxy", { skip: skipProxy }, async (t) => {
     if (!ring) return t.skip(noRing);
     await db.query("create table guard_subxid (id int primary key, val int not null)");
     await db.query("create table guard_subxid_other (id int primary key)");
     await db.query("insert into guard_subxid values (1, 10)");
 
-    const portNoIvm = await startProxy();
-    const portIvm = await startProxy("--ivm");
-    const cPlain = await KyberProxyClient.connect("127.0.0.1", portNoIvm, { user: "postgres", password: "" });
-    const cIvm = await KyberProxyClient.connect("127.0.0.1", portIvm, { user: "postgres", password: "" });
-    clients.push(cPlain, cIvm);
+    const port = await startProxy();
+    const cPlain = await KyberProxyClient.connect("127.0.0.1", port, { user: "postgres", password: "" });
+    clients.push(cPlain);
 
     const writer = new Postgres(dbUrl, { max: 1 });
     const workerLive = await db.watch<{ id: number; val: number }>(
@@ -454,24 +332,19 @@ describe("kyber.watch_exec and kyber-proxy hold to the worker's rules", { skip }
       assert.deepEqual(live.data, [{ id: 1, val: 10 }]);
 
       const hPlain = await cPlain.watch("select id, val from guard_subxid order by id", []);
-      const hIvm = await cIvm.watch("select sum(val) from guard_subxid", []);
       assert.deepEqual(hPlain.rows, [["1", "10"]]);
-      assert.deepEqual(hIvm.rows, [["10"]]);
 
       release();
       await tx;
 
       await live.sync();
       await cPlain.sync();
-      await cIvm.sync();
 
       assert.deepEqual(live.data, [{ id: 1, val: 99 }], "Gear 2 worker must catch SAVEPOINT commit");
       assert.deepEqual(hPlain.rows, [["1", "99"]], "kyber-proxy must catch SAVEPOINT commit");
-      assert.deepEqual(hIvm.rows, [["99"]], "kyber-proxy --ivm must catch SAVEPOINT commit");
 
       await live.close();
       await hPlain.close();
-      await hIvm.close();
     } finally {
       await writer.end();
     }

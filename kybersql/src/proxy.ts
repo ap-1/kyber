@@ -54,7 +54,6 @@ export interface ProxyStats {
   subscriptions: number;
   reruns: number;
   recycles: number;
-  ivm_syncs?: number;
   latest_csn: number;
   processed_csn: number;
   ring_polls: number;

@@ -142,6 +142,7 @@ typedef struct DRel
 	 */
 	bool		keyed;
 	int			nkeys;
+	int			nlearned;		/* those of them it learned from changes since it was parsed (learn_key) */
 	char	  **keys;
 	List	   *pending;		/* the keys while the read set is parsed */
 	bool		driving;		/* on the delta path, its query's driving table, or one of its partitions: its changes are handed over */
@@ -157,6 +158,7 @@ typedef struct DSub
 	List	   *depends;		/* Oid: every relation its plans depended on */
 	uint64		hit_xid;		/* the transaction it was last reached by, in 64 bits: it can stay the last for longer than 32 can compare */
 	uint64		noted_stamp;	/* last change stamp handed over to the delta worker, to avoid duplicate KyberChange notes across multiple DRels */
+	bool		grouped;		/* on the delta path by group: its result's keys are not its rows' */
 	bool		delta;			/* on the worker's delta path: every change that reaches it is handed over */
 	bool		hit_delta;		/* the worker holds every change of hit_xid that reached it */
 	List	   *watchers;		/* its entries in the index by relation */
@@ -1534,7 +1536,7 @@ kyber_decoder_delta(LogicalDecodingContext *ctx, int64 id, const Oid *relids, in
 			if (lfirst(oc) != rel && ((DRel *) lfirst(oc))->driving && ((DRel *) lfirst(oc))->relid == rel->relid)
 				found = -1;
 		/* Each partition's key is the classification's: the same columns, by the same numbers. */
-		if (rel->mode == 'K' &&
+		if (nkeys >= 0 && rel->mode == 'K' &&
 			(rel->nkeyatts != nkeys || memcmp(rel->keyatts, keyatts, sizeof(AttrNumber) * nkeys) != 0 || memcmp(rel->keytypes, keytypes, sizeof(Oid) * nkeys) != 0))
 			found = -1;
 		if (found < 0)
@@ -1546,6 +1548,7 @@ kyber_decoder_delta(LogicalDecodingContext *ctx, int64 id, const Oid *relids, in
 		foreach(lc, e->sub->rels)
 			((DRel *) lfirst(lc))->driving = false;
 	e->sub->delta = found > 0;
+	e->sub->grouped = found > 0 && nkeys < 0;
 	return e->sub->delta;
 }
 
@@ -2553,6 +2556,12 @@ learn_key(State *st, Watcher *w, ChangeView *v)
 		return true;
 	if (!compute_key(st, v, st->new_key, true, rel->nkeyatts, rel->keyatts, rel->keytypes, rel->keysend, &rel->keysend_ready))
 		return false;
+	/*
+	 * A statement on the path by group holds groups, not rows, so nothing says which of these rows have left its range, and their keys stay (kyber_decoder_drop_key is for a result of rows).
+	 * Once they are as many again as a run read, a run reads them anew.
+	 */
+	if (w->sub->grouped && rel->nlearned > rel->nkeys - rel->nlearned + 4096)
+		return false;
 	probe = st->new_key->data;
 	while (lo < hi)
 	{
@@ -2573,6 +2582,10 @@ learn_key(State *st, Watcher *w, ChangeView *v)
 	memmove(rel->keys + lo + 1, rel->keys + lo, sizeof(char *) * (rel->nkeys - lo));
 	rel->keys[lo] = key;
 	rel->nkeys++;
+	rel->nlearned++;
+	/* No run's read set is these keys with one of them gone, unless the row is: the next run's is parsed, whatever its text. */
+	if (w->sub->grouped)
+		w->sub->has_text = false;
 	if (w->indexed)
 	{
 		KeyKey		kk;
@@ -2594,7 +2607,7 @@ hand_over(State *st, Watcher *w, ChangeView *v)
 	if (w->sub->noted_stamp == st->stamp)
 		return true;
 	if (v->change == NULL)
-		v->change = kyber_change_make(v->desc, v->newt, v->oldt, v->insert, st->xid, st->txn->end_lsn);
+		v->change = kyber_change_make(v->desc, v->newt, v->oldt, v->insert, v->whole_old || v->relation->rd_rel->relreplident == REPLICA_IDENTITY_FULL, st->xid, st->txn->end_lsn);
 	if (w->rel->driving)
 	{
 		if (!kyber_delta_note(w->sub->id, v->change, v->desc))

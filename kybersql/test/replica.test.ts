@@ -339,6 +339,31 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
     await sql.end();
   });
 
+  test("a standby keeps an aggregate's groups: each change moves its group's row, and every result is a run's", async () => {
+    const sql = client(primaryUrl, { max: 4, watchUrl: standbyUrl });
+    await sql.query("create table tallies (id int primary key, owner int not null, n int not null)");
+    await sql.query("alter table tallies replica identity full");
+    await sql.query("insert into tallies select g, g % 10, g from generate_series(1, 1000) g");
+    const text = "select owner, count(*)::int4 as c, sum(n)::int4 as s, max(n) as hi from tallies where owner < $1 group by owner order by owner";
+    const live = await sql.watch<{ owner: number; c: number; s: number; hi: number }>(text, [8], { key: (r) => r.owner });
+    const before = await server(standby);
+    for (let i = 0; i < 90; i++) {
+      // A row joins a group, changes in it, moves to another and leaves, the group's maximum among them.
+      const write = [`insert into tallies values (${2000 + i}, 3, ${5000 + i})`, `update tallies set n = n + 1 where id = ${2000 + i - 1}`, `update tallies set owner = 4 where id = ${2000 + i - 2}`, `delete from tallies where id = ${2000 + i - 3}`][i % 4]!;
+      await sql.query(write);
+      await live.sync();
+      assert.deepEqual(live.data, await sql.query(text, [8]), write);
+    }
+    const after = await server(standby);
+    assert.ok(after.deltas > before.deltas, "changes applied without a run");
+    assert.equal(after.probation_failures, 0);
+    assert.equal(after.delta_mismatches, 0);
+    assert.equal(live.repairCount, 0);
+    await live.close();
+    await sql.query("drop table tallies");
+    await sql.end();
+  });
+
   test("the standby falling behind: sync waits and says so, and the result stays one Postgres returned", async () => {
     const sql = client(primaryUrl, { max: 4, watchUrl: standbyUrl });
     const live = await sql.watch<{ id: number; title: string }>("select id, title from items where owner = 4 order by id", [], { key: (r) => r.id });

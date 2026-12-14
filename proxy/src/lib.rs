@@ -1,7 +1,6 @@
 pub mod auth;
 pub mod diff;
 pub mod feed;
-pub mod ivm;
 pub mod pgwire;
 pub mod pool;
 pub mod protocol;

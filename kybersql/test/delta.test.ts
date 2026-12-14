@@ -209,6 +209,7 @@ describe("the delta path", { skip }, () => {
       [`select title from ${p} where owner = 1 order by id`, []], // key not shown (hidden extra target)
       [`select id from ${p} where owner = 1 order by title, id`, []], // sort column not shown (resjunk extra target)
       [`with c as (select id, title from ${p} where owner = 1) select title from c order by id`, []], // simple non-recursive CTE
+      [`select owner, count(*)::int from ${p} where owner = 1 group by owner order by owner`, []], // an aggregate, by its group (test/aggregates.test.ts)
       // No ORDER BY: Postgres promises no order, so the result is a multiset.
       [`select id, title from ${p} where owner = 1`, []],
       [`select title from ${p} where owner = 1`, []], // its key not shown
@@ -252,8 +253,8 @@ describe("the delta path", { skip }, () => {
       [`select id, owner from ${k}_v where id = $1 order by id`, [5]], // at most one row, by its key through a view
       [`select id, owner from ${k}_v7 order by id`, []], // and by the view's own
       [`select a.id from ${p} a join ${p} b on b.id = a.id + 1 where a.owner = 1 order by a.id`, []], // the table read twice
-      [`select owner, count(*)::int from ${p} where owner = 1 group by owner order by owner`, []], // an aggregate
       [`select distinct id from ${p} where owner = 1 order by id`, []], // DISTINCT
+      [`select owner, sum(n::float8) from ${p} where owner = 1 group by owner order by owner`, []], // an aggregate that follows the order of its rows
       [`select id, row_number() over (order by id) from ${p} where owner = 1 order by id`, []], // a window
       [`select id from ${p} where owner = 1 limit 2`, []], // LIMIT with no order
       [`select id from ${p} where owner = 1 order by id fetch first 2 rows with ties`, []], // WITH TIES

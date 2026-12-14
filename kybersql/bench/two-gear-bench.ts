@@ -1,11 +1,10 @@
-// Head-to-head A/B benchmark suite for the Two-Gear Kyber redesign across all 10 dimensions:
+// Head-to-head A/B benchmark suite for the Two-Gear Kyber redesign:
 //   1. Update WAL bytes on 1 KB rows (wal_level=logical vs wal_level=replica)
 //   2. Async commit latency (synchronous_commit=off, wal_writer_delay=200ms: Logical vs Commit Ring)
 //   3. Cold-start latency under a 2s open write transaction (Logical slot vs Gear 2 Commit Ring)
 //   4. Read-set memory & lock count for a 10,000-row query (Gear 1 row keys vs Gear 2 SSI WatchLocks)
 //   5. Multi-core throughput & slow-query head-of-line isolation (1 serial worker vs parallel exec_pool)
 //   6. 10,000-subscriber RLS/room fan-out (serial reruns vs kyber.ivm_delta_join ENR)
-//   7. 1,000,000-row SUM/COUNT/GROUP BY update latency (full SQL rerun vs kyber.ivm_agg_sync Z-Set IVM)
 //   8. ORDER BY id DESC LIMIT 20 historical write wakeup rate (no watermark vs watermark / SSI)
 //   9. Unindexed SeqScan WHERE owner = $1 precision (qual_capture=off vs qual_capture=on)
 //  10. 1,000 concurrent live clients: Postgres backends, fan-out latency, and SIGKILL crash isolation
@@ -292,39 +291,6 @@ async function main() {
     results["b6_serial_10k_est_ms"] = Number(serial10kEstMs.toFixed(2));
     results["b6_enr_10k_ms"] = Number(enr10kMs.toFixed(2));
     results["b6_enr_matched_subs"] = enrRows.length;
-
-    // ------------------------------------------------------------------
-    // Benchmark 7: 1,000,000-row SUM/COUNT/GROUP BY update latency
-    // ------------------------------------------------------------------
-    console.log("Running Benchmark 7: 1,000,000-row SUM/COUNT/GROUP BY update (full SQL rerun vs Z-Set IVM)...");
-    await gear2.query(`create table b7_sales (id int primary key, region text not null, amount int not null, active boolean not null)`);
-    await gear2.query(
-      `insert into b7_sales select g, 'r' || (g % 10), (g % 500) + 1, (g % 5) <> 0 from generate_series(1, 1000000) g`,
-    );
-    await gear2.query(`analyze b7_sales`);
-
-    const aggId = 7001;
-    await gear2.query(
-      `select kyber.ivm_agg_register($1, 'b7_sales'::regclass, 'sum', 'amount', 'region', 'active = true')`,
-      [aggId],
-    );
-
-    const fullSamples: number[] = [];
-    const ivmSamples: number[] = [];
-    for (let i = 1; i <= 10; i++) {
-      await gear2.query(`update b7_sales set amount = amount + 1 where id = $1`, [i * 100]);
-
-      const tIvm0 = performance.now();
-      await gear2.query(`select kyber.ivm_agg_sync($1)`, [aggId]);
-      ivmSamples.push(performance.now() - tIvm0);
-
-      const tFull0 = performance.now();
-      await gear2.query(`select region, sum(amount) from b7_sales where active = true group by region`);
-      fullSamples.push(performance.now() - tFull0);
-    }
-    await gear2.query(`select kyber.ivm_agg_unregister($1)`, [aggId]);
-    results["b7_full_sql_median_ms"] = Number(median(fullSamples).toFixed(2));
-    results["b7_zset_ivm_median_ms"] = Number(median(ivmSamples).toFixed(3));
 
     // ------------------------------------------------------------------
     // Benchmark 8: ORDER BY id DESC LIMIT 20 historical write wakeup rate

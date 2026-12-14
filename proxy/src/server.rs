@@ -544,7 +544,6 @@ mod tests {
             Arc::clone(state),
             ChangeFeedHandle::new_ring(),
             rerun_rx,
-            None,
         )
     }
 
@@ -697,7 +696,6 @@ mod tests {
         assert_eq!(stats.clients, 1);
         assert_eq!(stats.latest_csn, 42);
         assert_eq!(stats.processed_csn, 42);
-        assert_eq!(stats.ivm_syncs, 0);
 
         // Request SYNC for target_csn = 42 (already satisfied)
         write_raw_frame(&mut client, MSG_SYNC, br#"{"req_id":9,"target_csn":42}"#)

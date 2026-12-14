@@ -1,7 +1,6 @@
 use crate::feed::{ChangeFeedHandle, FeedMode};
-use crate::ivm::{IvmSqlRegisterReply, IvmSqlSyncReply};
 use crate::state::{CoordinatorState, CoreInfo, QueryKey, WatchExecResult};
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -92,320 +91,14 @@ impl WorkQueue {
     }
 }
 
-enum IvmRegisterOutcome {
-    Supported(WatchExecResult),
-    Unsupported,
-}
-
-enum IvmCmd {
-    Register {
-        query_id: i64,
-        key: QueryKey,
-        reply: oneshot::Sender<Result<IvmRegisterOutcome, String>>,
-    },
-    Sync {
-        query_id: i64,
-        reply: oneshot::Sender<Result<WatchExecResult, String>>,
-    },
-    Unregister {
-        query_id: i64,
-    },
-}
-
-/// Handle to the dedicated single-session Postgres backend running Gear 2 Z-Set IVM
-/// (`kyber.ivm_sql_register`, `kyber.ivm_sql_sync`, `kyber.ivm_sql_unregister`).
-/// Because `ivm_sql.c`'s `ivm_sql_views` HTAB lives in backend-local `TopMemoryContext`,
-/// all IVM operations MUST execute on the same Postgres session.
-#[derive(Clone)]
-struct IvmHandle {
-    tx: mpsc::UnboundedSender<IvmCmd>,
-    #[allow(dead_code)]
-    owner: IvmOwner,
-}
-
-impl IvmHandle {
-    fn start(pg_url: String, state: Arc<CoordinatorState>, owner: IvmOwner) -> Self {
-        let (tx, rx) = mpsc::unbounded_channel();
-        tokio::spawn(async move {
-            ivm_runner_loop(pg_url, state, rx).await;
-        });
-        Self { tx, owner }
-    }
-
-    /// `kyber.ivm_sql_register` supports `$1..$n` parameters, `settings`, `as_role`,
-    /// RLS policies, partitions, and 2-table INNER JOINs natively inside Postgres.
-    fn takes(&self, _key: &QueryKey) -> bool {
-        true
-    }
-
-    async fn register(
-        &self,
-        query_id: i64,
-        key: QueryKey,
-    ) -> Result<IvmRegisterOutcome, String> {
-        let (reply_tx, reply_rx) = oneshot::channel();
-        self.tx
-            .send(IvmCmd::Register {
-                query_id,
-                key,
-                reply: reply_tx,
-            })
-            .map_err(|_| "ivm runner stopped".to_string())?;
-        reply_rx
-            .await
-            .map_err(|_| "ivm runner dropped register reply".to_string())?
-    }
-
-    async fn sync(&self, query_id: i64) -> Result<WatchExecResult, String> {
-        let (reply_tx, reply_rx) = oneshot::channel();
-        self.tx
-            .send(IvmCmd::Sync {
-                query_id,
-                reply: reply_tx,
-            })
-            .map_err(|_| "ivm runner stopped".to_string())?;
-        reply_rx
-            .await
-            .map_err(|_| "ivm runner dropped sync reply".to_string())?
-    }
-
-    fn unregister(&self, query_id: i64) {
-        let _ = self.tx.send(IvmCmd::Unregister { query_id });
-    }
-}
-
-async fn run_ivm_sql_register(
-    client: &Client,
-    query_id: i64,
-    key: &QueryKey,
-) -> Result<IvmSqlRegisterReply, Result<tokio_postgres::Error, String>> {
-    let row = client
-        .query_one(
-            "SELECT kyber.ivm_sql_register($1::bigint, $2::text, $3::text[], $4::text[], quote_ident($5::text)::regrole)",
-            &[
-                &query_id,
-                &key.sql,
-                &key.params,
-                &key.settings,
-                &key.as_role,
-            ],
-        )
-        .await
-        .map_err(Ok)?;
-    let json_text: String = row.get(0);
-    serde_json::from_str::<IvmSqlRegisterReply>(&json_text)
-        .map_err(|e| Err(format!("invalid JSON from kyber.ivm_sql_register: {e}")))
-}
-
-async fn ivm_runner_loop(
-    pg_url: String,
-    state: Arc<CoordinatorState>,
-    mut rx: mpsc::UnboundedReceiver<IvmCmd>,
-) {
-    let mut conn: Option<Client> = None;
-    let mut keys: HashMap<i64, QueryKey> = HashMap::new();
-
-    while let Some(cmd) = rx.recv().await {
-        // If our dedicated session closed, its backend-local ivm_sql_views HTAB is gone.
-        if conn.as_ref().map(|c| c.is_closed()).unwrap_or(false) {
-            conn = None;
-            for qid in keys.keys().copied().collect::<Vec<_>>() {
-                state.clear_query_ivm(qid);
-            }
-            keys.clear();
-        }
-
-        match cmd {
-            IvmCmd::Register {
-                query_id,
-                key,
-                reply,
-            } => {
-                if conn.is_none() {
-                    match connect_pg(&pg_url).await {
-                        Ok(c) => conn = Some(c),
-                        Err(e) => {
-                            let _ = reply.send(Err(e));
-                            continue;
-                        }
-                    }
-                }
-                let client = conn.as_ref().unwrap();
-                match run_ivm_sql_register(client, query_id, &key).await {
-                    Ok(reg) => {
-                        if !reg.supported {
-                            let _ = reply.send(Ok(IvmRegisterOutcome::Unsupported));
-                        } else {
-                            let rel_oids = reg.rel_oids.clone();
-                            let reg_csn = reg.csn;
-                            let behind = state.mark_query_ivm(query_id, rel_oids, reg_csn);
-                            keys.insert(query_id, key);
-                            let mut exec = reg.into_watch_exec_result();
-                            if behind {
-                                exec.rerun = true;
-                            }
-                            let _ = reply.send(Ok(IvmRegisterOutcome::Supported(exec)));
-                        }
-                    }
-                    Err(Ok(e)) => {
-                        if client.is_closed() {
-                            conn = None;
-                            for qid in keys.keys().copied().collect::<Vec<_>>() {
-                                state.clear_query_ivm(qid);
-                            }
-                            keys.clear();
-                        }
-                        let _ = reply.send(Err(format_pg_err(&e)));
-                    }
-                    Err(Err(msg)) => {
-                        let _ = reply.send(Err(msg));
-                    }
-                }
-            }
-            IvmCmd::Sync { query_id, reply } => {
-                let Some(saved_key) = keys.get(&query_id).cloned() else {
-                    state.clear_query_ivm(query_id);
-                    let _ = reply.send(Err("ivm view not registered on session".to_string()));
-                    continue;
-                };
-                let Some(client) = conn.as_ref() else {
-                    state.clear_query_ivm(query_id);
-                    keys.remove(&query_id);
-                    let _ = reply.send(Err("ivm session disconnected".to_string()));
-                    continue;
-                };
-
-                let res = client
-                    .query_one("SELECT kyber.ivm_sql_sync($1::bigint)", &[&query_id])
-                    .await;
-
-                match res {
-                    Ok(row) => {
-                        let sync_json: String = row.get(0);
-                        match serde_json::from_str::<IvmSqlSyncReply>(&sync_json) {
-                            Ok(sync) => {
-                                if sync.overrun {
-                                    // Re-hydrate ONCE on overrun (DDL, TRUNCATE, ring overflow, or MIN/MAX extremum drop)
-                                    // instead of permanently demoting to full reruns!
-                                    match run_ivm_sql_register(client, query_id, &saved_key).await {
-                                        Ok(reg) if reg.supported => {
-                                            let rel_oids = reg.rel_oids.clone();
-                                            let reg_csn = reg.csn;
-                                            let behind =
-                                                state.mark_query_ivm(query_id, rel_oids, reg_csn);
-                                            state.stats.ivm_syncs.fetch_add(1, Ordering::Relaxed);
-                                            let mut exec = reg.into_watch_exec_result();
-                                            if behind {
-                                                exec.rerun = true;
-                                            }
-                                            let _ = reply.send(Ok(exec));
-                                        }
-                                        Ok(_) => {
-                                            let _ = client
-                                                .execute(
-                                                    "SELECT kyber.ivm_sql_unregister($1::bigint)",
-                                                    &[&query_id],
-                                                )
-                                                .await;
-                                            keys.remove(&query_id);
-                                            state.disable_query_ivm(query_id);
-                                            let _ = reply.send(Err("ivm ring overrun".to_string()));
-                                        }
-                                        Err(_) => {
-                                            if !client.is_closed() {
-                                                let _ = client
-                                                    .execute(
-                                                        "SELECT kyber.ivm_sql_unregister($1::bigint)",
-                                                        &[&query_id],
-                                                    )
-                                                    .await;
-                                            }
-                                            keys.remove(&query_id);
-                                            state.clear_query_ivm(query_id);
-                                            let _ = reply.send(Err("ivm ring overrun".to_string()));
-                                        }
-                                    }
-                                } else {
-                                    state.stats.ivm_syncs.fetch_add(1, Ordering::Relaxed);
-                                    let _ = reply.send(Ok(sync.into_watch_exec_result()));
-                                }
-                            }
-                            Err(e) => {
-                                let _ = client
-                                    .execute(
-                                        "SELECT kyber.ivm_sql_unregister($1::bigint)",
-                                        &[&query_id],
-                                    )
-                                    .await;
-                                keys.remove(&query_id);
-                                state.clear_query_ivm(query_id);
-                                let _ = reply.send(Err(format!(
-                                    "invalid JSON from kyber.ivm_sql_sync: {e}"
-                                )));
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        if !client.is_closed() {
-                            let _ = client
-                                .execute(
-                                    "SELECT kyber.ivm_sql_unregister($1::bigint)",
-                                    &[&query_id],
-                                )
-                                .await;
-                        }
-                        keys.remove(&query_id);
-                        state.clear_query_ivm(query_id);
-                        if client.is_closed() {
-                            conn = None;
-                            for qid in keys.keys().copied().collect::<Vec<_>>() {
-                                state.clear_query_ivm(qid);
-                            }
-                            keys.clear();
-                        }
-                        let _ = reply.send(Err(format_pg_err(&e)));
-                    }
-                }
-            }
-            IvmCmd::Unregister { query_id } => {
-                state.clear_query_ivm(query_id);
-                if keys.remove(&query_id).is_some() {
-                    if let Some(client) = conn.as_ref() {
-                        if let Err(e) = client
-                            .execute(
-                                "SELECT kyber.ivm_sql_unregister($1::bigint)",
-                                &[&query_id],
-                            )
-                            .await
-                        {
-                            eprintln!(
-                                "[kyber-proxy] ivm_sql_unregister({query_id}) failed: {}",
-                                format_pg_err(&e)
-                            );
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
 /// Ephemeral parallel executor pool of `N` ordinary Postgres connections.
 /// Each worker executes `kyber.watch_exec`, `kyber.watch_unregister`, and `kyber.core_info`,
 /// gracefully recycling its Postgres backend every `recycle_after` queries with zero client resyncs.
-/// With `--ivm` in Gear 2 (`FeedMode::Ring`), eligible aggregate queries are routed through a
-/// dedicated single-session `IvmRunner` with seamless fallback to `kyber.watch_exec`.
 #[derive(Clone)]
 pub struct ExecutorPool {
     queue: Arc<WorkQueue>,
     feed: ChangeFeedHandle,
-    ivm: Option<IvmHandle>,
 }
-
-/// Who may have a query maintained by Z-Set IVM: `kyber.ivm_agg_register` scans and sums as the proxy's own
-/// user, with no role switch, so only that user's own queries may take it.
-#[derive(Clone)]
-pub struct IvmOwner(pub String);
 
 impl ExecutorPool {
     pub fn start(
@@ -415,15 +108,8 @@ impl ExecutorPool {
         state: Arc<CoordinatorState>,
         feed: ChangeFeedHandle,
         mut rerun_rx: mpsc::UnboundedReceiver<i64>,
-        ivm_owner: Option<IvmOwner>,
     ) -> Self {
         let queue = WorkQueue::new();
-        let ivm = match ivm_owner {
-            Some(owner) if feed.mode() == FeedMode::Ring => {
-                Some(IvmHandle::start(pg_url.clone(), Arc::clone(&state), owner))
-            }
-            _ => None,
-        };
 
         // Pump rerun_rx from CoordinatorState into the work-stealing queue.
         {
@@ -442,13 +128,12 @@ impl ExecutorPool {
             let state = Arc::clone(&state);
             let q = Arc::clone(&queue);
             let feed = feed.clone();
-            let ivm = ivm.clone();
             tokio::spawn(async move {
-                worker_loop(worker_id, pg_url, recycle_after, state, feed, ivm, q).await;
+                worker_loop(worker_id, pg_url, recycle_after, state, feed, q).await;
             });
         }
 
-        Self { queue, feed, ivm }
+        Self { queue, feed }
     }
 
     pub async fn watch_exec(
@@ -467,9 +152,6 @@ impl ExecutorPool {
     }
 
     pub fn unregister(&self, query_id: i64) {
-        if let Some(ref ivm) = self.ivm {
-            ivm.unregister(query_id);
-        }
         if self.feed.mode() == FeedMode::Logical {
             self.feed.drop_readset(query_id);
         }
@@ -629,7 +311,6 @@ async fn worker_loop(
     recycle_after: u64,
     state: Arc<CoordinatorState>,
     feed: ChangeFeedHandle,
-    ivm: Option<IvmHandle>,
     queue: Arc<WorkQueue>,
 ) {
     let mut conn: Option<Client> = None;
@@ -643,22 +324,6 @@ async fn worker_loop(
                 key,
                 reply,
             }) => {
-                // Gear 2 Z-Set IVM routing (Postgres-side AST classification) when --ivm is enabled.
-                if let Some(ref ivm_handle) = ivm {
-                    if ivm_handle.takes(&key) {
-                        match ivm_handle.register(query_id, key.clone()).await {
-                            Ok(IvmRegisterOutcome::Supported(res)) => {
-                                let _ = reply.send(Ok(res));
-                                continue;
-                            }
-                            Ok(IvmRegisterOutcome::Unsupported) | Err(_) => {
-                                // Seamless fallback to standard kyber.watch_exec below
-                                // (which also produces canonical observer.c refusal errors).
-                            }
-                        }
-                    }
-                }
-
                 let mut res = {
                     let client = ensure_connected(
                         worker_id,
@@ -787,39 +452,6 @@ async fn worker_loop(
             }
             Work::Rerun(query_id) => {
                 let run_epoch = state.epoch();
-
-                // Fast O(|delta|) Gear 2 Z-Set IVM sync path when active, or re-register after
-                // an IVM session disconnect / Postgres restart.
-                if let Some(ref ivm_handle) = ivm {
-                    if state.is_query_ivm(query_id) {
-                        match ivm_handle.sync(query_id).await {
-                            Ok(res) => {
-                                state.complete_rerun_for_epoch(query_id, run_epoch, Ok(res));
-                                continue;
-                            }
-                            Err(_) => {
-                                // Clear active OIDs (preserving ivm_want unless disabled) and try re-register below.
-                                state.clear_query_ivm(query_id);
-                            }
-                        }
-                    }
-                    if !state.is_query_ivm(query_id) && state.wants_ivm(query_id) {
-                        if let Some(key) = state.get_query_key(query_id) {
-                            match ivm_handle.register(query_id, key).await {
-                                Ok(IvmRegisterOutcome::Supported(res)) => {
-                                    state.complete_rerun_for_epoch(query_id, run_epoch, Ok(res));
-                                    continue;
-                                }
-                                Ok(IvmRegisterOutcome::Unsupported) => {
-                                    state.disable_query_ivm(query_id);
-                                }
-                                Err(_) => {
-                                    // Transient disconnect / restart; fall through to watch_exec and keep ivm_want.
-                                }
-                            }
-                        }
-                    }
-                }
 
                 let Some(key) = state.get_query_key(query_id) else {
                     continue;

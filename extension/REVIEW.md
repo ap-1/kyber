@@ -45,6 +45,17 @@ Keep no pointer into memory Postgres owns past that memory's lifetime. Copy what
   - Anything kept from a plan or a tuple is copied into Kyber's own context.
   - Between `SPI_connect` and `SPI_finish` the current context is SPI's: anything read after `SPI_finish` comes from `SPI_palloc` or from a context named at the call.
 
+### Values kept past the statement that read them
+
+A value the worker keeps past the statement that read it is whole, in Kyber's own memory. A varlena read from a table may be a pointer into its TOAST table, which is good for that snapshot only, and a state whose type is `internal` is whatever its functions allocated, which only its memory context frees.
+
+- **Taught by:**
+  - A kept `min` or `max` state copied its first input as the scan handed it over, a TOAST pointer, and read it under later snapshots. A review caught it before aggregates on the delta path shipped.
+  - A group's `numeric` sum state was let go at each read of the group again, and nothing freed it: 1 MB for 11 groups after 1,500 changes. The same review caught it.
+- **Check:**
+  - A varlena copied into anything that outlives the statement goes through `detoast_external_attr` first (`keep_datum` in `maintain.c`).
+  - For each `internal` state let go, name the context reset that frees it, and what bounds how many are let go before it (`KyberGroups.garbage`).
+
 ### Caches that never shrink
 
 Postgres keeps some things for a process's whole life: the time zones it loaded, custom setting names, and the compiled bodies of functions since dropped. In the worker, every such thing a subscriber can name needs a bound.
@@ -52,7 +63,10 @@ Postgres keeps some things for a process's whole life: the time zones it loaded,
 - **Taught by:**
   - A subscriber naming a new time zone spelling each time filled the worker's budget for good (95d3a7e).
   - A worker full of such memory refused every new live query until it restarted (adac44e).
-- **Check:** for each value from a subscriber that Postgres looks up or loads (a zone, a setting, a function), name what bounds how many distinct values there can be.
+- **Taught by** (the same in Kyber's own lists): a read set learned the key of every row a commit brought into its range, and for a statement on the path by group nothing took a key away again: 57 bytes an insert, for as long as the query lived. A review caught it before it shipped.
+- **Check:**
+  - For each value from a subscriber that Postgres looks up or loads (a zone, a setting, a function), name what bounds how many distinct values there can be.
+  - For each list of Kyber's that a commit adds to, name what removes from it, or what bounds it (`DRel.nlearned`).
 
 ## Errors and interrupts
 
@@ -248,6 +262,15 @@ Read a `Datum` only as the type it was made with. Check the descriptor where the
 - **Check:**
   - A receiver or cache built from a `TupleDesc` refuses any other descriptor.
   - A type taken from an operator or an opclass is checked with `get_typtype` for `TYPTYPE_PSEUDO`.
+
+### Equal values and their bytes
+
+Two values a type's equality calls equal are the same bytes only for the types Kyber lists. A key made from a value's bytes, and an aggregate handed one of several equal values (`min`, `max`, anything read `DISTINCT`), are right only for those. An operator class's claim that a B-tree may deduplicate by its values (`BTEQUALIMAGE_PROC`) is necessary and not enough.
+
+- **Taught by:** Postgres made that claim for `character` until its October 2026 minors, where `'a'` equals `'a  '`, and still makes it for `oidvector`, whose equality ignores the lower bound its output carries. An `oidvector` grouping column delivered one group as two rows. A review caught it before aggregates on the delta path shipped.
+- **Check:**
+  - Code that takes a value's bytes for its identity, or lets Postgres pick among equal values, asks `kyber_equal_is_identical`, and a type new to its list has an argument for why equal values are identical.
+  - An expression with no collation (two that conflict) is refused before its equality is asked.
 
 ### Text forms and settings
 

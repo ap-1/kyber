@@ -298,7 +298,7 @@ async fn run_ring_loop(
                 let poll_stmt = match client
                     .prepare(
                         "SELECT next_pos::bigint, csn::bigint, xid::bigint, lsn::text, \
-                         flags::int4, hit_ids::bigint[], changed_rels::oid[], overrun::bool \
+                         flags::int4, hit_ids::bigint[], overrun::bool \
                          FROM kyber.ring_poll($1::bigint, $2::int)",
                     )
                     .await
@@ -329,18 +329,15 @@ async fn run_ring_loop(
                         let flags: i32 = row.get(4);
                         let hit_ids: Vec<i64> =
                             row.get::<_, Option<Vec<i64>>>(5).unwrap_or_default();
-                        let changed_rels: Vec<u32> =
-                            row.get::<_, Option<Vec<u32>>>(6).unwrap_or_default();
-                        let overrun: bool = row.get(7);
+                        let overrun: bool = row.get(6);
 
                         cursor = next_pos;
                         let invalidate_all = overrun || (flags & FLAG_DDL_INVAL) != 0;
-                        state.handle_ring_frame_with_rels(
+                        state.handle_ring_frame_with_settle(
                             csn.max(0) as u64,
                             xid,
                             invalidate_all,
                             &hit_ids,
-                            &changed_rels,
                             (flags & FLAG_SETTLE) != 0,
                         );
                     }

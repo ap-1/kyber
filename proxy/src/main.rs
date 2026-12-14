@@ -2,7 +2,7 @@ use kyber_proxy::auth::Auth;
 use kyber_proxy::feed::{
     run_change_feed, ChangeFeedHandle, FeedCmd, FeedMode, FeedModeArg,
 };
-use kyber_proxy::pool::{ExecutorPool, IvmOwner};
+use kyber_proxy::pool::ExecutorPool;
 use kyber_proxy::server::serve;
 use kyber_proxy::state::CoordinatorState;
 use std::process;
@@ -16,7 +16,6 @@ struct Config {
     executors: usize,
     recycle_after: u64,
     mode: FeedModeArg,
-    ivm: bool,
 }
 
 fn usage() -> &'static str {
@@ -28,8 +27,6 @@ fn usage() -> &'static str {
        --executors <N>        Parallel executor pool size (default: 8)\n\
        --recycle-after <N>    Recycle each executor connection after N queries (default: 5000)\n\
        --mode <mode>          Change feed mode: auto, ring, or logical (default: auto)\n\
-       --ivm                  Maintain eligible aggregates, DISTINCT, and 2-table INNER JOINs by Z-Set IVM on the ring\n\
-                              (experimental: a commit made while a view registers can be missed)\n\
        -h, --help             Show this help message\n\
      \n\
      Every client signs in as a Postgres user of the --pg database, and Postgres checks its password.\n\
@@ -42,7 +39,6 @@ fn parse_args() -> Result<Config, String> {
     let mut executors: usize = 8;
     let mut recycle_after: u64 = 5000;
     let mut mode = FeedModeArg::Auto;
-    let mut ivm = false;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -76,9 +72,6 @@ fn parse_args() -> Result<Config, String> {
                 let raw = args.next().ok_or("--mode requires a value")?;
                 mode = FeedModeArg::parse(&raw)?;
             }
-            "--ivm" => {
-                ivm = true;
-            }
             other => {
                 return Err(format!("unknown argument: {other}\n\n{}", usage()));
             }
@@ -92,7 +85,6 @@ fn parse_args() -> Result<Config, String> {
         executors,
         recycle_after,
         mode,
-        ivm,
     })
 }
 
@@ -146,7 +138,7 @@ async fn main() {
         FeedMode::Logical => ChangeFeedHandle::new_logical(feed_cmd_tx),
     };
 
-    // Start the ephemeral parallel executor pool (plus dedicated IVM runner in Gear 2 Ring mode).
+    // Start the ephemeral parallel executor pool.
     let pool = ExecutorPool::start(
         cfg.pg_url.clone(),
         cfg.executors,
@@ -154,7 +146,6 @@ async fn main() {
         Arc::clone(&state),
         feed.clone(),
         rerun_rx,
-        cfg.ivm.then(|| IvmOwner(auth.own_user.clone())),
     );
 
     let listener = match TcpListener::bind(&cfg.listen).await {

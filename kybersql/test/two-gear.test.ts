@@ -5,8 +5,8 @@
 //       PG wire v3 passthrough + WATCH SELECT via psql, SIGKILL crash isolation + slot cleanup).
 //   - Suite 2 (KYBER_CORE_PG): Gear 2 on Patched PG 18.7 at wal_level=replica (zero logical slots):
 //       Commit Ring, SSI WatchLocks (Hash, GIN, GiST, UNLOGGED, MATVIEW, IndexOnlyScan, abort),
-//       Z-Set Algebraic IVM, 0ms cold-start, instant DROP DATABASE without preload,
-//       Unified kyber-proxy in CoreRingFeed mode (auto Z-Set IVM routing, refusal parity,
+//       0ms cold-start, instant DROP DATABASE without preload,
+//       Unified kyber-proxy in CoreRingFeed mode (aggregates, refusal parity,
 //       50-client dedup, WATCH SQL, recycling, PG wire v3 passthrough, SIGKILL isolation).
 //   - Suite 3 (KYBER_CORE_BIN + KYBER_CORE_PORT): Physical standby WAL redo capture at wal_level=replica.
 import assert from "node:assert/strict";
@@ -418,33 +418,6 @@ describe("Gear 2 Native Core + Unified kyber-proxy CoreRingFeed (Patched PG 18.7
     await live.close();
   });
 
-  test("Z-Set Algebraic IVM (kyber.ivm_agg_*) matches ground-truth SQL across INSERT/UPDATE/DELETE", async () => {
-    const aggId = 9001;
-    await sql.query(
-      `select kyber.ivm_agg_register($1, 'g2_sales'::regclass, 'sum', 'amount', 'region', 'active = true')`,
-      [aggId],
-    );
-
-    await sql.query(`insert into g2_sales values (5, 'us', 25, true), (6, 'apac', 300, true)`);
-    await sql.query(`update g2_sales set amount = 175 where id = 1`);
-    await sql.query(`update g2_sales set active = true where id = 4`);
-    await sql.query(`update g2_sales set active = false where id = 2`);
-    await sql.query(`update g2_sales set region = 'eu' where id = 6`);
-    await sql.query(`delete from g2_sales where id = 3`);
-
-    const [syncRow] = await sql.query<{ s: string }>(`select kyber.ivm_agg_sync($1) as s`, [aggId]);
-    const ivm = JSON.parse(syncRow!.s) as { groups: Record<string, number> };
-
-    const truthRows = await sql.query<{ region: string; s: string }>(
-      `select region, sum(amount)::text as s from g2_sales where active = true group by region`,
-    );
-    const truth: Record<string, number> = {};
-    for (const r of truthRows) truth[r.region] = Number(r.s);
-
-    assert.deepEqual(ivm.groups, truth);
-    await sql.query(`select kyber.ivm_agg_unregister($1)`, [aggId]);
-  });
-
   test("0ms cold-start under an open write transaction and instant DROP DATABASE without preload", async () => {
     const txConn = new Postgres(db, { max: 1 });
     let releaseTx!: () => void;
@@ -492,7 +465,7 @@ describe("Gear 2 Native Core + Unified kyber-proxy CoreRingFeed (Patched PG 18.7
     await dropSql.end().catch(() => {});
   });
 
-  test("Unified kyber-proxy CoreRingFeed: auto IVM routing, refusals, 50-client dedup, PG wire v3, recycling, SIGKILL isolation", async (t) => {
+  test("Unified kyber-proxy CoreRingFeed: aggregates, refusals, 50-client dedup, PG wire v3, recycling, SIGKILL isolation", async (t) => {
     if (!fs.existsSync(proxyBin)) {
       t.skip("kyber-proxy binary is not built");
       return;
@@ -513,7 +486,6 @@ describe("Gear 2 Native Core + Unified kyber-proxy CoreRingFeed (Patched PG 18.7
       "2",
       "--recycle-after",
       "4",
-      "--ivm",
     ], { stdio: ["ignore", "pipe", "pipe"] });
     await waitForProxy(proxyPort);
 
@@ -524,18 +496,16 @@ describe("Gear 2 Native Core + Unified kyber-proxy CoreRingFeed (Patched PG 18.7
     // 1. Verify observer.c refusal parity on Gear 2 too!
     await assert.rejects(client.watch(`select now()`), /clock|now\(\)/i);
 
-    // 2. Verify automatic Z-Set IVM routing for aggregate queries!
-    const ivmSub = await client.watch(
+    // 2. An aggregate query follows a commit.
+    const aggSub = await client.watch(
       `SELECT region, SUM(amount) FROM g2_sales WHERE active = true GROUP BY region ORDER BY region`,
     );
     await sql.query(`insert into g2_sales values (77, 'us', 500, true)`);
     await client.sync((await coreInfo()).latest_csn);
-    const stAfterIvm = await client.stats();
-    assert.ok((stAfterIvm.ivm_syncs ?? 0) > 0, `expected automatic ivm_syncs > 0, got ${JSON.stringify(stAfterIvm)}`);
-    const usRow = ivmSub.rows.find((r) => r[0] === "us");
+    const usRow = aggSub.rows.find((r) => r[0] === "us");
     const [usTruth] = await sql.query<{ s: string }>(`select sum(amount)::text as s from g2_sales where active = true and region = 'us'`);
     assert.equal(usRow?.[1], usTruth!.s);
-    await ivmSub.close();
+    await aggSub.close();
 
     // 3. Binary push + WATCH SQL + 50-client dedup + recycling
     const sub = await client.watch(
@@ -710,7 +680,7 @@ describe("Gear 2 Physical Standby Redo Capture at wal_level=replica", { skip: sk
     await pri.end();
   });
 
-  test("kyber-proxy --ivm recovers cleanly from Postgres kill -9 + restart with zero spin-loop and linearizable sync", async (t) => {
+  test("kyber-proxy recovers cleanly from Postgres kill -9 + restart with zero spin-loop and linearizable sync", async (t) => {
     if (!fs.existsSync(proxyBin)) {
       t.skip("kyber-proxy binary is not built");
       return;
@@ -738,16 +708,16 @@ describe("Gear 2 Physical Standby Redo Capture at wal_level=replica", { skip: sk
 
       crashProxy = spawn(
         proxyBin,
-        ["--pg", crashUrl, "--listen", `127.0.0.1:${crashProxyPort}`, "--mode", "ring", "--ivm", "--executors", "2"],
+        ["--pg", crashUrl, "--listen", `127.0.0.1:${crashProxyPort}`, "--mode", "ring", "--executors", "2"],
         { stdio: ["ignore", "ignore", "pipe"] },
       );
       await waitForProxy(crashProxyPort);
 
       const client = await KyberProxyClient.connect("127.0.0.1", crashProxyPort, { user: "postgres" });
       const wSub = await client.watch("select id, val from crash_items order by id", []);
-      const ivmSub = await client.watch("select sum(val) from crash_items", []);
+      const sumSub = await client.watch("select sum(val) from crash_items", []);
       assert.deepEqual(wSub.rows, [["1", "10"]]);
-      assert.deepEqual(ivmSub.rows, [["10"]]);
+      assert.deepEqual(sumSub.rows, [["10"]]);
 
       // Advance pre-crash CSN past 20.
       const writer1 = new Postgres(crashUrl, { max: 1 });
@@ -757,7 +727,7 @@ describe("Gear 2 Physical Standby Redo Capture at wal_level=replica", { skip: sk
       await writer1.end();
       await client.sync();
       assert.equal(wSub.rows.length, 21);
-      assert.equal(ivmSub.rows[0]?.[0], "30");
+      assert.equal(sumSub.rows[0]?.[0], "30");
 
       // Crash Postgres with SIGKILL and restart on the same port (shared-memory CSN resets to 0).
       const pidFile = fs.readFileSync(path.join(crashDir, "postmaster.pid"), "utf8");
@@ -778,23 +748,17 @@ describe("Gear 2 Physical Standby Redo Capture at wal_level=replica", { skip: sk
         `expected 0 reruns over 500ms with zero writes after PG restart, got +${stB.reruns - stA.reruns}`,
       );
 
-      // Post-restart write must be delivered by client.sync() to BOTH WatchLock and re-registered IVM!
-      const ivmBefore = stB.ivm_syncs ?? 0;
+      // Post-restart write must be delivered by client.sync() to both queries!
       const writer2 = new Postgres(crashUrl, { max: 1 });
       await writer2.query("insert into crash_items values (22, 100)");
       await writer2.end();
       await client.sync();
 
       assert.equal(wSub.rows.length, 22, "WatchLock query must deliver post-restart insert");
-      assert.equal(ivmSub.rows[0]?.[0], "130", "IVM query must deliver post-restart insert");
-      const stC = await client.stats();
-      assert.ok(
-        (stC.ivm_syncs ?? 0) > ivmBefore,
-        `expected IVM to re-register after Postgres restart (ivm_syncs ${ivmBefore} -> ${stC.ivm_syncs})`,
-      );
+      assert.equal(sumSub.rows[0]?.[0], "130", "aggregate query must deliver post-restart insert");
 
       await wSub.close();
-      await ivmSub.close();
+      await sumSub.close();
       client.close();
     } finally {
       if (crashProxy && !crashProxy.killed) {
