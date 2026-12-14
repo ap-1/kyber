@@ -1260,6 +1260,7 @@ describe("aggregates on the delta path", { skip: primaryOnly }, () => {
   });
 
   test("an aggregate over a join whose joined table stops logging its old rows: the worker remembers them from then on", (context) => {
+    if (db.here.ring) return context.skip("counted on logical decoding: a patched Postgres runs a joined table's change");
     return steady(async () => {
       const { m, statements } = await joined(db, "full");
       const by = { reruns: 0, deltas: 1, probes: 0, kept: 0, folds: 0, seeds: 0 };
