@@ -100,6 +100,35 @@ export function HeroDemo({ onStatus }: { onStatus?: (status: Status) => void }) 
     if (el && tab === 'terminal') el.scrollTop = el.scrollHeight;
   }, [outputLines.length, tab]);
 
+  // Holding D draws from the pointer (matching draw.kybersql.com). Capture phase runs before
+  // Fumadocs's global `d` theme-toggle hotkey so pressing D on the homepage never flips the theme.
+  useEffect(() => {
+    if (!board) return;
+    const isTyping = (target: EventTarget | null) =>
+      target instanceof HTMLElement &&
+      (target.isContentEditable ||
+        ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName) ||
+        target.closest('[role="dialog"]') !== null);
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.code !== 'KeyD' || e.metaKey || e.ctrlKey || e.altKey || e.isComposing || isTyping(e.target)) return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      if (!e.repeat) board.press();
+    };
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.code === 'KeyD') board.release();
+    };
+    const onBlur = () => board.release();
+    window.addEventListener('keydown', onKeyDown, true);
+    window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', onBlur);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown, true);
+      window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', onBlur);
+    };
+  }, [board]);
+
   const [activeHex] = swatchStops(color, isDark);
 
   return (
