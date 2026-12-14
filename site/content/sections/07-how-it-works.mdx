@@ -27,6 +27,6 @@ Until its check, a client holds a probed state as the worker built it.
 Live queries refuse anything a WAL commit cannot report, failing at `.watch()` time with the reason:
 
 - **Clock and randomness:** `now()`, `CURRENT_TIMESTAMP`, `'now'`/`'today'`/`'tomorrow'`/`'yesterday'` casts, and `random()`, including inside views and SQL/PLpgSQL functions
-- **Unlogged or non-WAL sources:** sequences, system catalogs, unlogged tables that are not [tracked](#tracked-unlogged-tables), temporary tables, materialized views, and foreign tables
+- **Unlogged or non-WAL sources:** sequences, system catalogs, unlogged tables that are not [tracked](#tracked-unlogged-tables), temporary tables, and foreign tables
 
 Constructs Postgres cannot inspect statically — such as a clock call inside PL/Python or a text column cast to `timestamptz` containing `'now'` — are not caught and can go stale.

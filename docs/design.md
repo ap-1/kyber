@@ -674,6 +674,16 @@ Logical decoding never sees an unlogged table's rows, since they write no WAL. A
 - **Rows nobody takes.** An aborted transaction frees its own. Rows the worker has passed without taking, as when a new slot starts past their message, are freed once a second: those whose message ends before the oldest transaction decoding holds open, or before the position it has read to. `DROP DATABASE` frees the database's.
 - **A crash.** Empties every unlogged table and shared memory both, and every client subscribes again. A standby cannot read an unlogged table, so a live query that reads one runs only on the primary.
 
+## Materialized views
+
+A live query reads a materialized view as it reads a table, and each refresh runs it again:
+
+- **A plain refresh** writes the new rows to storage of its own, which logical decoding skips, then swaps that storage in by rewriting the view's row in `pg_class`. The commit's invalidation of the view reaches every query that read it.
+- **A concurrent refresh** deletes and inserts the rows that changed, which decoding reports as it does a table's.
+- **`WITH NO DATA`** leaves the view unreadable, so the next run ends the live query with Postgres's own error.
+
+A write to a table under the view reaches no query on it until a refresh, since the view holds what its last refresh read. Postgres refuses an unlogged materialized view, so every refresh is in the WAL a standby replays.
+
 ## Why the observer's read set is enough
 
 A commit changes a result only by making some scan return something else. The first such scan, in plan order, ran with the keys recorded, since every scan before it returned the same rows. So the commit must do one of three things:
@@ -863,7 +873,7 @@ A live query that reads something no commit can report ends with a `LiveError` n
 - the clock and other values that change with no write: `now()`, `CURRENT_TIMESTAMP`, `random()`, `nextval()`, and `age()` and `mxid_age()` of a transaction id, as in `age(xmin)`;
 - catalog reads no message reaches it through: `has_table_privilege()` and the like on an object the query does not read, `to_regclass()` of a table not there yet;
 - what says which session runs the query, since a live query runs in the server's worker and on no client's connection: the `inet_*()` functions, `pg_settings`, `pg_my_temp_schema()`, the session's cursors, prepared statements and channels, `session_user` (the worker's is the query's role, a client that set its role has its login), and `current_setting()` of a setting the worker holds for itself (`application_name`, `transaction_isolation`, `lock_timeout` and `role` among them) or of a name the query computes. A row-level security policy on `inet_client_addr()` would otherwise filter a live query's rows by no address. These are refused wherever they are planned, a PL/pgSQL body included;
-- system catalogs, temporary tables, unlogged tables that are not [tracked](#unlogged-tables), materialized views and foreign tables;
+- system catalogs, temporary tables, unlogged tables that are not [tracked](#unlogged-tables), and foreign tables;
 - functions that read what the executor does not: any volatile function written in C (`lo_get()`, `pg_relation_size()`), and the statistics functions (`pg_stat_*`). A function in a procedural language is not one of these, since what it reads goes through the executor;
 - dblink, wherever it is called, a PL/pgSQL body included: what it reads is another server's, and its connection would reach other subscribers;
 - kyber's own functions but `kyber.version()`: `kyber.next()` would have the worker wait on itself, and what the others read changes with no write;

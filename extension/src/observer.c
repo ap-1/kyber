@@ -23,9 +23,9 @@
  *
  * What the stream cannot report is refused rather than missed: system catalogs, sequences,
  * temporary tables, unlogged tables that kyber.track has not given a trigger (track.c),
- * materialized views, foreign tables, sampled scans, writes, and the clock and other values that
- * change with no write. A scan a parallel worker runs passes nothing through this backend, so it
- * records its whole table (read_whole_below_gather).
+ * foreign tables, sampled scans, writes, and the clock and other values that change with no
+ * write. A scan a parallel worker runs passes nothing through this backend, so it records its
+ * whole table (read_whole_below_gather).
  */
 #include "postgres.h"
 
@@ -493,12 +493,15 @@ note_rel(Relation relation, bool coarse)
 
 	old = MemoryContextSwitchTo(cap_cxt);
 	name = quote_qualified_identifier(get_namespace_name(RelationGetNamespace(relation)), RelationGetRelationName(relation));
+	/*
+	 * A materialized view is read as a table, and is never unlogged: a concurrent refresh deletes and inserts its rows, which
+	 * decoding reports, and any other refresh rewrites its pg_class row, whose invalidation reaches every read set on it
+	 * (reach_invalidated in decoder.c).
+	 */
 	if (IsCatalogRelation(relation))
 		refuse("The query reads the system catalog %s, whose changes logical decoding does not report", name);
 	else if (kind == RELKIND_SEQUENCE)
 		refuse("The query reads the sequence %s, whose changes logical decoding does not report", name);
-	else if (kind == RELKIND_MATVIEW && !cap_core_mode)
-		refuse("The query reads %s, a materialized view, whose refreshes logical decoding does not report", name);
 	else if (kind == RELKIND_FOREIGN_TABLE)
 		refuse("The query reads %s, a foreign table, whose changes logical decoding does not report", name);
 	else if (relation->rd_rel->relpersistence == RELPERSISTENCE_TEMP)

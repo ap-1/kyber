@@ -279,6 +279,27 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
     await sql.end();
   });
 
+  test("reads on the standby of a materialized view take each refresh on the primary, plain or concurrent", async () => {
+    await primary.query("create table refreshed (id int primary key, owner int not null)");
+    await primary.query("insert into refreshed select g, g % 3 from generate_series(1, 30) g");
+    await primary.query("create materialized view refreshed_counts as select owner, count(*)::int as n from refreshed group by owner");
+    await primary.query("create unique index on refreshed_counts (owner)");
+    const sql = client(primaryUrl, { max: 4, watchUrl: standbyUrl });
+    const text = "select owner, n from refreshed_counts order by owner";
+    const live = await sql.watch<{ owner: number; n: number }>(text, []);
+    assert.deepEqual(live.data, [{ owner: 0, n: 10 }, { owner: 1, n: 10 }, { owner: 2, n: 10 }]);
+    let id = 30;
+    for (const refresh of ["refresh materialized view refreshed_counts", "refresh materialized view concurrently refreshed_counts"]) {
+      await sql.query("insert into refreshed values ($1, 1)", [++id]);
+      await sql.query(refresh);
+      await live.sync();
+      assert.deepEqual(live.data, await sql.query(text), refresh);
+    }
+    assert.deepEqual(live.data, [{ owner: 0, n: 10 }, { owner: 1, n: 12 }, { owner: 2, n: 10 }]);
+    await live.close();
+    await sql.end();
+  });
+
   test("a successful standby run rolls back a function's SET before the next identity", async () => {
     const sql = client(primaryUrl, { max: 4, watchUrl: standbyUrl });
     await sql.query(`create function set_marker() returns text language plpgsql volatile as $$

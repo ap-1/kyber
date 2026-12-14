@@ -172,7 +172,7 @@ Kyber walks the planned query (and checks clock, random, and session functions i
 | Category | Examples | Why refused |
 | --- | --- | --- |
 | Clocks & randomness | `now()`, `CURRENT_TIMESTAMP`, date literals like `'now'` or `'today'`, `random()`, `gen_random_uuid()`, `uuidv7()` | Results change with time or every call without a commit |
-| Unlogged / non-WAL relations | Untracked unlogged tables (enable with `kyber.track()`), temporary tables, materialized views, foreign tables, sequences, system catalogs | Logical decoding does not emit row changes for them |
+| Unlogged / non-WAL relations | Untracked unlogged tables (enable with `kyber.track()`), temporary tables, foreign tables, sequences, system catalogs | Logical decoding does not emit row changes for them |
 | Side effects, session state & unobserved reads | Writes, `nextval()`, `txid_current()`, `pg_backend_pid()`, `dblink`, `pg_stat_*`, volatile C functions (`lo_get()`, `pg_relation_size()`), `TABLESAMPLE` | Mutates state, depends on caller session state, or reads data outside the executor |
 
 <Callout title="Row-level security with JWT claims and expiring sessions" type="info">

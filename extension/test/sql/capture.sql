@@ -56,14 +56,14 @@ CALL live($$SELECT * FROM notes$$);
 CALL live($$SELECT id FROM items WHERE at > now()$$);
 CALL live($$SELECT id FROM items WHERE at > CURRENT_TIMESTAMP$$);
 CALL live($$SELECT random()$$);
--- An unlogged table and a materialized view: refused by logical decoding, which reports none of their changes. The commit ring carries their rows, and a refresh's, so it runs them.
+-- An unlogged table: refused by logical decoding, which reports none of its changes. The commit ring carries its rows, so it runs it.
 CALL live($$SELECT * FROM scratch$$) \gset
 SELECT CASE WHEN :'ring' THEN :'outcome' = '0 rows' ELSE :'outcome' = 'The query reads public.scratch, an unlogged table, whose changes logical decoding does not report: select kyber.track(''public.scratch'') tracks it' END AS as_its_gear_says;
 -- Tracked, it is read as any other table, and a write to it reaches the query.
 SELECT kyber.track('scratch');
 CALL live($$SELECT * FROM scratch$$, write => $$INSERT INTO scratch VALUES (1)$$);
-CALL live($$SELECT * FROM counts$$) \gset
-SELECT CASE WHEN :'ring' THEN :'outcome' = '10 rows' ELSE :'outcome' = 'The query reads public.counts, a materialized view, whose refreshes logical decoding does not report' END AS as_its_gear_says;
+-- A materialized view: a refresh reaches the query, which runs again, here to the same rows.
+CALL live($$SELECT * FROM counts ORDER BY owner$$, write => $$REFRESH MATERIALIZED VIEW counts$$);
 CALL live($$SELECT count(*) FROM pg_class$$);
 
 -- A bitmap AND that stops at its first child, on the generic plan a rerun keeps: the children after it never computed their keys.
