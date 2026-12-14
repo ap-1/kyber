@@ -1,0 +1,80 @@
+---
+title: "Python"
+---
+
+## Python
+
+The preview Python client (`kybersql`, in [`python/`](https://github.com/reylosql/kyber/tree/main/python)) runs on Python 3.10+ with `psycopg` 3 and `psycopg_pool`, speaks [the same SQL protocol](#protocol), and passes [`conformance/`](https://github.com/reylosql/kyber/tree/main/conformance); install it from GitHub until it is published on PyPI:
+
+```sh
+pip install "kybersql @ git+https://github.com/reylosql/kyber#subdirectory=python"
+```
+
+Wrap an `AsyncConnectionPool` with `kybersql.AsyncLive(pool)` and watch a query:
+
+```python title="live.py"
+import asyncio
+import os
+
+import kybersql
+from psycopg_pool import AsyncConnectionPool
+
+
+async def main():
+    async with AsyncConnectionPool(os.environ["DATABASE_URL"]) as pool, kybersql.AsyncLive(pool) as live:
+        todos = await live.watch(
+            "select id, title from todos where owner = %s order by id",
+            ["ada"],
+            key="id",  # what identifies a row, so an update reads as a change
+            row_factory=kybersql.dict_row,
+        )
+        print("first result", todos.rows)
+        async for delivery in todos:
+            for event in delivery.events:
+                print(event)
+
+
+asyncio.run(main())
+```
+
+Running the same four writes from [First live query](#first-live-query) prints the following output (Bob's row is outside the result, so it triggers nothing):
+
+```text
+first result [{'id': 1, 'title': 'Write the docs'}]
+Added(row={'id': 2, 'title': 'Ship it'}, new_index=1)
+Changed(row={'id': 1, 'title': 'Write the quickstart'}, previous={'id': 1, 'title': 'Write the docs'}, old_index=0, new_index=0)
+Removed(row={'id': 2, 'title': 'Ship it'}, old_index=1)
+```
+
+Each `Delivery` carries `events` (`Added`, `Changed`, `Removed`), the updated `rows`, `txids`, and a `resynced` flag after a worker restart or lost lease.
+
+### Queries, ORMs, and RLS
+
+Every `watch()` call accepts raw SQL with psycopg `%s` or `%(name)s` placeholders, a Django `QuerySet`, or a SQLAlchemy statement, decoding values with your pool's own psycopg adapters:
+
+```python
+await live.watch("select * from todos where owner = %(owner)s order by id", {"owner": "ada"}, key="id")
+await live.watch(Todo.objects.filter(owner="ada").order_by("id").values_list("id", "title"), key="id")
+await live.watch(select(todos.c.id, todos.c.title).where(todos.c.owner == "ada").order_by(todos.c.id), key="id")
+```
+
+For row-level security, pass `as_role` and session `settings` to run the live query under that role's privileges and policies:
+
+```python
+await live.watch("select id, body from notes order by id", as_role="reader", settings={"app.user": "ada"}, key="id")
+```
+
+For read-your-writes, wait on a single transaction with `await todos.await_txid(txid)` or on all prior commits with `await todos.sync()`.
+
+### Synchronous client and preview limits
+
+For blocking code, `kybersql.Live` takes a `ConnectionPool` or a connection string and exposes the same API without `async`/`await`:
+
+```python
+with kybersql.Live(os.environ["DATABASE_URL"]) as live:
+    todos = live.watch("select id, title from todos order by id", key="id")
+    for delivery in todos:
+        print(delivery.events)
+```
+
+The Python client is a preview: live feeds, standby read routing, and transaction proofs (available in the TypeScript client) are not yet implemented. See [`python/README.md`](https://github.com/reylosql/kyber/blob/main/python/README.md) for the full reference.
