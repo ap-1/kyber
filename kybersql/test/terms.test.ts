@@ -197,12 +197,15 @@ describe("a read set's terms in the worker's session", { skip }, () => {
       assert.deepEqual((await server()).coarse_queries.filter((q) => q.statement === text), [], "each reads its index by a term");
       const before = (await server()).reruns;
       if (await onRing(sql)) {
-        // On the commit ring no term is asked. A new row waits in the index's pending list until a vacuum, and every scan locks that list whole, so each insert runs both queries, and each run decides.
+        // On the commit ring no term is asked. A new row waits in the index's pending list until a vacuum, and every scan locks that list whole, so each insert reaches both queries, and a probe of each by the row's key decides.
+        const was = (await server()).probes;
         for (const [i, row] of [[1, [5001, 5002, 5003]], [2, numbers(2000).map((n) => n + 5000)]] as const) {
           await sql.query("insert into js values ($1, $2::jsonb)", [9000 + i, JSON.stringify(row)]);
           await small.sync();
           await large.sync();
-          assert.equal((await server()).reruns - before, 2 * i, `insert ${i} ran both queries`);
+          const now = await server();
+          assert.equal(now.probes - was, 2 * i, `insert ${i} probed both queries`);
+          assert.equal(now.reruns - before, 0, `insert ${i} ran neither`);
         }
         assert.deepEqual(small.data, []);
         assert.deepEqual(large.data, []);
@@ -243,17 +246,20 @@ describe("a read set's terms in the worker's session", { skip }, () => {
       assert.deepEqual((await server()).coarse_queries.filter((q) => q.statement === text), [], "it reads its index by a term");
       const before = (await server()).reruns;
       if (await onRing(sql)) {
-        // On the commit ring no term is asked: a new row waits in the index's pending list, which every scan locks whole, so each insert runs the query, and the run asks the index, where the row holds no 2.
-        // The probe beside each run asks by the row's key, so it asks the function of the deep row, where the index would not: it gives way to the run at its bound, a second, and from then on the query's changes run with no probe, as a term that took too long stays a match.
+        // On the commit ring no term is asked: a new row waits in the index's pending list, which every scan locks whole, so each insert reaches the query, and a probe by the row's key decides.
+        // That probe asks the function of the deep row, where the index would not: it gives way to a run at its bound, a second, and from then on the query's changes run with no probe, as a term that took too long stays a match.
         const probes: number[] = [];
+        const runs: number[] = [];
         for (const [i, row] of [[1, "[5]"], [2, `${"[".repeat(100)}1${"]".repeat(100)}`], [3, "[6]"]] as const) {
           const was = (await server()).probes;
           await sql.query("insert into held_up values ($1, $2::jsonb)", [9000 + i, row]);
           await live.sync({ timeout: 5_000 });
-          assert.equal((await server()).reruns - before, i, `insert ${i} ran the query`);
-          probes.push((await server()).probes - was);
+          const now = await server();
+          probes.push(now.probes - was);
+          runs.push(now.reruns - before);
         }
         assert.deepEqual(probes, [1, 0, 0], "the deep row's probe gave way, uncounted, and the row after it ran with none");
+        assert.deepEqual(runs, [0, 1, 2], "the first row's probe decided, and the deep row and the row after it ran");
         assert.deepEqual(live.data, []);
         await by.alive();
         return;

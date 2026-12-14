@@ -35,7 +35,7 @@ function database(name: string, settings: Record<string, string | number>) {
     await drop();
     await admin.query(`create database ${name} template template0`);
     await sql.query("create extension kyber");
-    // A patched Postgres hands the worker each commit's rows from its commit ring, old rows whole whatever the replica identity, and its queries are woken by what their runs locked: no probe's reads add to that, and no check runs between changes.
+    // A patched Postgres hands the worker each commit's rows from its commit ring, old rows whole whatever the replica identity: the worker remembers no row's group there, and matches no read set by key.
     const [{ core, mode }] = (await sql.query<{ core: string; mode: string | null }>("select kyber.core_info() as core, current_setting('kyber.core_mode', true) as mode")) as [{ core: string; mode: string | null }];
     here.ring = JSON.parse(core).core_hooks === true && mode !== "logical";
     for (const [setting, value] of Object.entries(settings)) await sql.query(`alter database ${name} set ${setting} = ${value}`);
@@ -526,7 +526,6 @@ describe("aggregates on the delta path", { skip: primaryOnly }, () => {
   }));
 
   test("an update or delete whose old row the log does not carry: the worker remembers each row's group, after one run", async (context) => {
-    if (db.here.ring) return context.skip("the commit ring carries every old row whole");
     await steady(async () => {
     const t = await table("default");
     const text = `select room, count(*) as c, sum(n) as s from ${t} group by room order by room`;
@@ -698,7 +697,6 @@ describe("aggregates on the delta path", { skip: primaryOnly }, () => {
 
   test("commits that keep reaching groups whose aggregates are not held: every group is read at once, and from then on a commit moves them and a new group begins from nothing", { timeout: 300_000 }, async (context) => {
     // What a turn costs on a patched Postgres's commit ring is another count: these were taken on logical decoding.
-    if (db.here.ring) return context.skip("counted on logical decoding");
     const t = "agg_whole";
     // No index on the grouping column: a read of one group reads the table, as a run does.
     await sql.query(`create table ${t} (id int primary key, g int, v int not null, amt numeric not null default 1.5) with (autovacuum_enabled = false)`);
@@ -767,7 +765,6 @@ describe("aggregates on the delta path", { skip: primaryOnly }, () => {
   });
 
   test("every group ends after all were read at once, and a run brings rows back: a change to one of them reads it, and begins nothing from nothing", { timeout: 300_000 }, async (context) => {
-    if (db.here.ring) return context.skip("counted on logical decoding");
     const t = "agg_emptied";
     // No index on the grouping column, as above: commits over many groups come to a read of every group at once.
     await sql.query(`create table ${t} (id int primary key, g int not null, v int not null) with (autovacuum_enabled = false)`);
@@ -813,7 +810,6 @@ describe("aggregates on the delta path", { skip: primaryOnly }, () => {
   });
 
   test("a turn whose rows a run must put in order leaves its groups' aggregates held, the run reading at the turn's snapshot", () => steady(async () => {
-    if (db.here.ring) return;
     const t = await table("full");
     const text = `select room, sum(n) as s from ${t} group by room order by s desc nulls last, room limit 5`;
     const live = (await sql.watch(text)) as Live;
@@ -835,7 +831,6 @@ describe("aggregates on the delta path", { skip: primaryOnly }, () => {
   }));
 
   test("a whole fold that meets more groups than may be held reads nothing more, and is not tried again", { timeout: 180_000 }, async (context) => {
-    if (db.here.ring) return context.skip("counted on logical decoding");
     const t = "agg_whole_many";
     await sql.query(`create table ${t} (id int primary key, g int not null, v int not null) with (autovacuum_enabled = false)`);
     await sql.query(`alter table ${t} replica identity full`);
@@ -895,7 +890,6 @@ describe("aggregates on the delta path", { skip: primaryOnly }, () => {
   }));
 
   test("groups named by keys too long to hold whole, whose rows the log does not carry whole: the worker remembers each row's group from its first run, and a whole fold holds them all", { timeout: 180_000 }, async (context) => {
-    if (db.here.ring) return context.skip("the commit ring carries every old row whole, and counts its turns otherwise");
     await steady(async () => {
       const t = await table("default");
       await sql.query(`update ${t} set who = ${long("who")}`);
@@ -997,7 +991,7 @@ describe("aggregates on the delta path", { skip: primaryOnly }, () => {
       assert.deepEqual(mineThrough.data, await sql.query(through), `the owner's, after ${write}`);
     }
     assert.notDeepEqual(theirsThrough.data, mineThrough.data);
-    if (!db.here.ring) assert.ok((await server()).probes > then.probes, "both by probes");
+    assert.ok((await server()).probes > then.probes, "both by probes");
     await theirsThrough.close();
     await mineThrough.close();
     assert.equal((await server()).delta_mismatches, 0);
@@ -1053,7 +1047,6 @@ describe("aggregates on the delta path", { skip: primaryOnly }, () => {
   });
 
   test("an aggregate over a join: a change to a joined table reads again the groups its row was in and is in, and no other", (context) => {
-    if (db.here.ring) return context.skip("counted on logical decoding: a patched Postgres runs a joined table's change");
     return steady(async () => {
       const { u, r, m, statements } = await joined(db, "full");
       const by = { reruns: 0, deltas: 1, kept: 0, folds: 0, seeds: 0 };
@@ -1100,7 +1093,6 @@ describe("aggregates on the delta path", { skip: primaryOnly }, () => {
   });
 
   test("an aggregate over a join, a joined table's old rows not logged: the columns the joins read are the key's, or the worker remembers them for each row", (context) => {
-    if (db.here.ring) return context.skip("counted on logical decoding: a patched Postgres runs a joined table's change");
     return steady(async () => {
       const { u, m, statements } = await joined(db, "default");
       const by = { reruns: 0, deltas: 1, kept: 0, folds: 0, seeds: 0 };
@@ -1123,7 +1115,6 @@ describe("aggregates on the delta path", { skip: primaryOnly }, () => {
   });
 
   test("an aggregate over a join whose joined table stops logging its old rows: the worker remembers them from then on", (context) => {
-    if (db.here.ring) return context.skip("counted on logical decoding: a patched Postgres runs a joined table's change");
     return steady(async () => {
       const { m, statements } = await joined(db, "full");
       const by = { reruns: 0, deltas: 1, kept: 0, folds: 0, seeds: 0 };
@@ -1152,6 +1143,7 @@ describe("aggregates on the delta path", { skip: primaryOnly }, () => {
       assert.deepEqual(b.off_path_statements, [], "no statement left the path");
       assert.ok(b.deltas > a.deltas && b.probes > a.probes, "by probes of the groups each change reached");
       if (identity === "default" && !db.here.ring) assert.ok(b.member_seeds > a.member_seeds, "with the columns the joins read remembered for each row");
+      if (identity === "full" || db.here.ring) assert.equal(b.member_seeds, a.member_seeds, "which a row logged whole has no need of");
     });
 
   for (const identity of ["full", "default", "index"] as const)
@@ -1160,13 +1152,13 @@ describe("aggregates on the delta path", { skip: primaryOnly }, () => {
       const a = await server();
       // A check comes due a second after a query's first delta, which a fast machine's writes end inside: the queries stay open until the worker has held one against a run.
       await fuzz(db, t, Number(process.env.KYBER_AGG_ROUNDS ?? 120), identity.length, async () => {
-        if (!db.here.ring) for (const deadline = Date.now() + 20_000; (await server()).delta_checks === a.delta_checks && Date.now() < deadline; ) await sleep(50);
+        for (const deadline = Date.now() + 20_000; (await server()).delta_checks === a.delta_checks && Date.now() < deadline; ) await sleep(50);
       });
       const b = await server();
       assert.equal(b.delta_mismatches, a.delta_mismatches, "no check found a difference");
       assert.deepEqual(b.off_path_statements, [], "no statement left the path");
       assert.ok(b.deltas > a.deltas && b.maintained + b.folds > a.maintained + a.folds && b.probes > a.probes, "by kept aggregates and by probes");
-      if (!db.here.ring) assert.ok(b.delta_checks > a.delta_checks, "and checked against runs meanwhile");
+      assert.ok(b.delta_checks > a.delta_checks, "and checked against runs meanwhile");
       if (identity === "default" && !db.here.ring) assert.ok(b.member_seeds > a.member_seeds, "with each row's group remembered");
       if (identity === "full" || db.here.ring) assert.equal(b.member_seeds, a.member_seeds, "which a row logged whole has no need of");
     });
@@ -1238,7 +1230,7 @@ describe("aggregates under the settings a server starts with: checks and the scr
       assert.equal(s.delta_mismatches, 0, "no check found a difference");
       assert.deepEqual(s.off_path_statements, []);
       assert.ok(s.deltas > 0 && s.maintained + s.folds > 0, "statements went on by kept aggregates");
-      if (!db.here.ring) assert.ok(s.delta_checks > 0, "and checks held them against runs");
+      assert.ok(s.delta_checks > 0, "and checks held them against runs");
     });
 });
 
@@ -1264,8 +1256,9 @@ describe("aggregates off the path, and a membership map past its limit", { skip:
     await live.close();
   }));
 
-  test("a table of more rows than kyber.delta_members: inserts go by the path, and a change that does not say its old group runs", async (context) => {
-    if (capped.here.ring) return context.skip("the commit ring carries every old row whole");
+  test("a table of more rows than kyber.delta_members: inserts go by the path, and a change that does not say its old group runs", async () => {
+    // On the commit ring every old row is whole, so each change says its old group and goes by the path, whatever kyber.delta_members holds.
+    const ring = capped.here.ring;
     await capped.steady(async () => {
     const t = await capped.table("default");
     const text = `select room, count(*) as c, sum(n) as s from ${t} group by room order by room`;
@@ -1274,17 +1267,17 @@ describe("aggregates off the path, and a membership map past its limit", { skip:
     assert.deepEqual([joined.reruns, joined.deltas], [0, 1]);
     for (const write of [`update ${t} set room = 4 where id = 5001`, `update ${t} set n = 3 where id = 7`, `delete from ${t} where id = 5001`]) {
       const c = await capped.cost(live, () => capped.sql.query(write));
-      assert.deepEqual([c.reruns, c.deltas, c.seeds], [1, 0, 0], write);
+      assert.deepEqual([c.reruns, c.deltas, c.seeds], ring ? [0, 1, 0] : [1, 0, 0], write);
       assert.deepEqual(live.data, await capped.sql.query(text), write);
     }
     // A statement whose rows fit is remembered, beside it.
     const few = `select who, count(*) as c from ${t} where room = 3 group by who order by who`;
     const small = (await capped.sql.watch(few)) as Live;
     const first = await capped.cost(small, () => capped.sql.query(`update ${t} set who = 'zz' where id = 3`));
-    assert.deepEqual([first.reruns, first.deltas, first.seeds], [1, 1, 0], "the large one runs, and the small one's map, read at its first run, says the row's old group");
+    assert.deepEqual([first.reruns, first.deltas, first.seeds], ring ? [0, 2, 0] : [1, 1, 0], "the large one runs, and the small one's map, read at its first run, says the row's old group");
     await live.sync();
     const next = await capped.cost(small, () => capped.sql.query(`update ${t} set who = 'yy' where id = 3`));
-    assert.deepEqual([next.reruns, next.deltas], [1, 1], "the small one goes by the path");
+    assert.deepEqual([next.reruns, next.deltas], ring ? [0, 2] : [1, 1], "the small one goes by the path");
     assert.deepEqual(small.data, await capped.sql.query(few));
     await small.close();
     await live.close();
