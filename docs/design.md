@@ -387,6 +387,21 @@ What differs from a primary:
 
 What it costs the primary and the standby's disk: with `hot_standby_feedback`, a slow rerun's snapshot holds vacuum back on the primary for as long as it runs, as any long query on the standby would. The worker's slot keeps the WAL it has not decoded on the standby's disk, so a worker far behind fills that disk rather than the primary's; `max_slot_wal_keep_size` on the standby bounds it, at the price of the slot, and clients subscribing again.
 
+What it costs the worker, on Postgres 18.7 on a c4a-standard-8 with the primary and its standby on the one VM (`kybersql/bench/standby.ts`). Each of 2,000 commits reached one of 10,000 live queries, or 50 of them at once, with the pass gap off. Before is main before the delta path ran on a standby, when every commit reran its queries there. Worker CPU per commit:
+
+| Shape | Standby, before | Standby, now | Primary, now |
+| --- | --- | --- | --- |
+| 50 queries' rows in one commit | 1,143–1,146 µs | 667–676 µs | 570–573 µs |
+| The same, 1,000 live queries | 1,596–1,609 µs | 1,109–1,136 µs | 969–975 µs |
+| 10-row list | 53–59 µs | 68–80 µs | 61–65 µs |
+| Count and sum, one group | 52–55 µs | 87–96 µs | 83–86 µs |
+| Join, 10 rows | 70–86 µs | 84–87 µs | 80–81 µs |
+| One row, no order | 43–48 µs | 52–56 µs | 47–64 µs |
+
+On the path, each of those commits also cost a probe, and the scrub's check of a result in the worker's spare time: the small shapes' extra microseconds. The median from commit to delivery was 0.43 to 0.56 ms on the standby in every shape, before and now, and 0.06 to 0.10 ms on the primary. The last of the 50 results came 1.9 ms after the commit on the standby, against 2.4 ms before.
+
+Neon Realtime's stress sections ran on the same pair with Kyber's defaults (`kybersql/bench/neon-h2h.ts eq:1000 agg`, `H2H_WATCH_URL` naming the standby). A write to one of 1,000 filtered queries reached its subscriber 0.66 to 0.72 ms after the commit's acknowledgement at the median, and 0.17 to 0.18 ms on the primary. A write to one of 100 grouped queries took 0.80 ms, and 0.27 to 0.28 ms, every result the same as a fresh `SELECT`.
+
 ## What the worker holds
 
 The worker is one process per database, and a worker the OOM killer takes restarts the whole server, so its memory has a limit of its own. Between runs it holds, for each live query, a hash per row (16 bytes), its read set and its parameters, and for one on [the delta path](#the-delta-path) each row's key, sort values and digest hash too; for each statement its text, once however many queries run it, and a kept plan, with the delta path's classification of it; and for itself the catalog caches and the decoding state. `kyber.max_worker_memory` bounds the sum, per database's worker: by default a sixteenth of the server's memory, at least 16 MB, and 0 for no limit. `kyber.server()` shows it: `memory` is what the worker's memory contexts hold, the allocator's free space in their blocks included, and `max_memory` the limit, both in bytes. The server's memory is the machine's, or on Linux the lowest cgroup limit from the worker's cgroup up (a container's, a systemd unit's), as the JVM and Go's runtime read theirs. The worker reads it when it starts and at each reload, so a container resized while it runs takes effect without a restart. An absolute size replaces the share, and a reload reaches a running worker too. Only a superuser may change it; `ALTER DATABASE … SET` overrides the file for one database, and takes effect when its worker next starts.

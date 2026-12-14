@@ -294,6 +294,7 @@ The driver's `sync()` takes its position from the primary, then waits for the st
 - **Vacuum:** with `hot_standby_feedback`, a slow run holds it back on the primary. The primary's `pg_replication_slots` shows the standby's `xmin` and `catalog_xmin`, which the worker holds until it exits, a minute after the last subscription.
 - **Disk:** on the standby, `max_slot_wal_keep_size` bounds the WAL the worker's slot keeps.
 - **Restarts:** a restart, a promotion or a lost slot on the standby makes each live query subscribe again.
+- **Latency:** with the standby on the primary's machine, the median delivery came under 1 ms after the commit in every shape measured, against under 0.3 ms on the primary ([measured](design.md#on-a-standby)). Across machines, add the replication lag.
 
 [The design](design.md#on-a-standby) has the details.
 
