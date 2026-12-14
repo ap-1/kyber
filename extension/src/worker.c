@@ -2540,12 +2540,13 @@ static HTAB *ring_seen = NULL;
 typedef struct RingSeen
 {
 	TransactionId xid;
+	XLogRecPtr	lsn;			/* its commit's position */
 	int			nrels;			/* -1 for every table */
 	Oid			rels[RING_SEEN_RELS];
 } RingSeen;
 
 static void
-ring_seen_note(const KyberRingTxnHeader *hdr, const char *changes_ptr, const char *txn_end)
+ring_seen_note(const KyberRingTxnHeader *hdr, const char *changes_ptr, const char *txn_end, XLogRecPtr lsn)
 {
 	RingSeen   *seen;
 	bool		found;
@@ -2563,6 +2564,7 @@ ring_seen_note(const KyberRingTxnHeader *hdr, const char *changes_ptr, const cha
 	seen = hash_search(ring_seen, &hdr->xid, HASH_ENTER, &found);
 	if (!found)
 		seen->nrels = 0;
+	seen->lsn = lsn;
 	if (hdr->flags & (KYBER_TXN_FLAG_DDL | KYBER_TXN_FLAG_OVERFLOW))
 		seen->nrels = -1;
 	for (uint32 i = 0; i < hdr->nchanges && seen->nrels >= 0; i++)
@@ -6212,7 +6214,7 @@ decode_available(void)
 						ring_changes_release();
 						ring_commits++;
 						if (batch_open && TransactionIdIsValid(hdr.xid))
-							ring_seen_note(&hdr, changes_ptr, txn_end);
+							ring_seen_note(&hdr, changes_ptr, txn_end, ev_lsn);
 						/* Its backend published it once it had left the proc array, sent its messages and let go of its locks, so a proof can name it (collect_progress). */
 						if (TransactionIdIsValid(hdr.xid) && !(hdr.flags & KYBER_TXN_FLAG_STANDBY))
 							prove_commit(full_xid(hdr.xid));
@@ -11717,6 +11719,35 @@ kept_in_order(KeptResult *r)
 	rows_put(r, &v);
 }
 
+#if HAVE_KYBER_CORE
+/*
+ * The commits this batch read the frames of that its snapshot does not show (ring_seen): a probe of q at that snapshot
+ * read none of them, and each reached q only if a WatchLock or a key took it there, since what the probe read was
+ * marked (ring_delta_note_probed) only after. One that wrote a table q reads, which its last run read or its probes
+ * have, and is not among q's commits already, reaches q now as a run's: the probe may have read a row of it that no
+ * WatchLock covers, a joined table's partner no run read among them.
+ */
+static void
+ring_seen_after_probe(LiveQuery *q, Snapshot snap)
+{
+	HASH_SEQ_STATUS seq;
+	RingSeen   *seen;
+
+	if (ring_seen == NULL || q->dead)
+		return;
+	hash_seq_init(&seq, ring_seen);
+	while ((seen = hash_seq_search(&seq)) != NULL)
+	{
+		bool		touches = ring_seen_touches(seen, q);
+
+		for (int i = 0; !touches && i < seen->nrels; i++)
+			touches = ring_delta_probed(q, seen->rels[i]);
+		if (touches && XidInMVCCSnapshot(seen->xid, snap) && !list_member_int(q->txids, (int) seen->xid))
+			on_hit(q->id, seen->xid, seen->lsn, false);
+	}
+}
+#endif
+
 /*
  * Installs a query's next state and writes it to its subscriptions: the edits, with the commits it
  * applied. The commits the snapshot did not show stay, the query still dirty, until one is visible.
@@ -11868,6 +11899,10 @@ delta_finish(LiveQuery *q, Snapshot snap)
 	q->pending = pending;
 	if (!delta_has_changes(d))
 		clear_dirty(q);
+#if HAVE_KYBER_CORE
+	if (using_core_ring)
+		ring_seen_after_probe(q, snap);
+#endif
 
 	/*
 	 * A key the result does not hold goes from the read set: a later change to that row need not
