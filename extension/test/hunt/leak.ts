@@ -1103,6 +1103,7 @@ const workloads: Workload[] = [
     // Functions called and dropped, apart from the rest of the DDL, whose limit they would swamp.
     name: "functions",
     db: { "kyber.rerun_max_share": "100" },
+    must: ["new-body"],
     known: { perOp: 19000, why: "PL/pgSQL keeps a compiled function until it is next called, which a dropped one never is: about 18 kB each for the process's life (PL/pgSQL function contexts, TopMemoryContext, Cached function hash)" },
     async setup(c) {
       await ownerTable(c, "lk_fn", 20, 5);
@@ -1118,11 +1119,12 @@ const workloads: Workload[] = [
       const t = `lk_fn_${c.next()}`;
       await st.w.query(`create function ${t}_f(x int) returns int language plpgsql stable as $$ begin return x + 1; end $$`);
       await st.w.query(`create function ${t}_s(x int) returns int language sql stable as $$ select x + 2 $$`);
-      // Its body replaced: every query runs again, this one on the new body.
+      // Its body replaced: the query that calls it runs again, on the new body, and the queries that cannot call it stay as they are.
       const fn = await settled([watch(st.c, `select ${t}_f(id::int) as v, ${t}_s(id::int) as w from lk_fn where id = $1`, [3])]);
       await syncAll(fn);
       await st.w.query(`create or replace function ${t}_f(x int) returns int language plpgsql stable as $$ begin return x + 3; end $$`);
       await syncAll(fn);
+      if ((fn[0]?.data as { v: number }[] | undefined)?.[0]?.v === 6) c.hit("new-body");
       await st.w.query(`drop function ${t}_f(int)`);
       await st.w.query(`drop function ${t}_s(int)`);
       await Promise.all(fn.map((l) => ended(l, 20_000)));
@@ -1130,7 +1132,6 @@ const workloads: Workload[] = [
       await st.h.sync();
       return 1;
     },
-    covers: (a, b) => (b.reruns - a.reruns > 100 ? null : `only ${b.reruns - a.reruns} reruns`),
   },
   {
     // Tables read a little while, then dropped: what the caches keep of each is what grows over months of partitions.
