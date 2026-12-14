@@ -232,8 +232,12 @@ A plan lists the relations, functions and domains it depends on, and nothing els
 
 Read the catalog or a syscache only inside a transaction. That includes the hash lookup that opens a cache the first time it is used.
 
-- **Taught by:** the worker computed its database's hash in the `pg_database` cache at start, outside any transaction, and assertion builds ended every worker (9c26e2d).
-- **Check:** run an assertion build (`hunt.sh`) on any change to the worker's start or main loop.
+- **Taught by:**
+  - The worker computed its database's hash in the `pg_database` cache at start, outside any transaction, and assertion builds ended every worker (9c26e2d).
+  - On the commit ring, the worker weighs a row against its query's filter terms outside any transaction. The term for a `LIMIT`'s last row took the sort column's comparison whatever its type, and an enum's, a record's or a range's reads the type cache the first time it runs (9f6498ad).
+- **Check:**
+  - Run an assertion build (`hunt.sh`) on any change to the worker's start or main loop.
+  - A filter term on the commit ring takes only a type `hybrid_safe_type` accepts and a built-in collation. Where its function's first call looks something up, as an array's operators and a collation do, the run calls it once inside its transaction (`hybrid_term_warm`).
 
 ### A portal's snapshot
 
