@@ -2321,7 +2321,12 @@ describe("the delta path", { skip }, () => {
     const live = await sql.watch<{ id: number }>(text, [], { key: (r) => r.id });
     const reader = new Reader(live);
     await reader.next();
+    const s = await server();
     await same(live, text, [], () => sql.query(`update ${t} set title = 'a' where id = 33`), delta, "warm");
+    // Its check first, a second on: one that comes while the lock waits runs the query whole once the lock is gone, the blocked change with it.
+    let checked = s;
+    for (const deadline = Date.now() + 10_000; checked.delta_checks === s.delta_checks && Date.now() < deadline; await sleep(100)) checked = await server();
+    assert.ok(checked.delta_checks > s.delta_checks, "the warm change was checked");
     reader.drain();
     const other = await table();
     const otherText = `select id, title from ${other} where owner = 33 order by id`;
