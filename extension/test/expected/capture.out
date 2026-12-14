@@ -7,6 +7,8 @@ CREATE UNLOGGED TABLE scratch (id int);
 CREATE MATERIALIZED VIEW counts AS SELECT owner, count(*) FROM items GROUP BY owner;
 ANALYZE items;
 CREATE SEQUENCE channels;
+-- Whether the worker reads the commit ring, a patched Postgres's, rather than decoding the WAL.
+SELECT (kyber.core_info()::jsonb->>'core_hooks')::boolean AND coalesce(current_setting('kyber.core_mode', true), '') <> 'logical' AS ring \gset
 -- A query made live on a channel of its own: its error, or how many rows its first result has. Given
 -- a write, the write commits after that, and the outcome is the error, or how many edits the next
 -- result has. The channel's nextval commits first: a worker starting waits for every transaction with
@@ -63,7 +65,7 @@ CALL live($$SELECT * FROM notes$$);
  0 rows
 (1 row)
 
--- Refused: the clock, a random value, a sequence, an unlogged table, a materialized view, a catalog.
+-- Refused: the clock, a random value, a sequence, a catalog.
 CALL live($$SELECT id FROM items WHERE at > now()$$);
                                                 outcome                                                 
 --------------------------------------------------------------------------------------------------------
@@ -82,10 +84,12 @@ CALL live($$SELECT random()$$);
  The query calls random(), whose value changes with no write, so no commit can say when its result changes
 (1 row)
 
-CALL live($$SELECT * FROM scratch$$);
-                                                                      outcome                                                                      
----------------------------------------------------------------------------------------------------------------------------------------------------
- The query reads public.scratch, an unlogged table, whose changes logical decoding does not report: select kyber.track('public.scratch') tracks it
+-- An unlogged table and a materialized view: refused by logical decoding, which reports none of their changes. The commit ring carries their rows, and a refresh's, so it runs them.
+CALL live($$SELECT * FROM scratch$$) \gset
+SELECT CASE WHEN :'ring' THEN :'outcome' = '0 rows' ELSE :'outcome' = 'The query reads public.scratch, an unlogged table, whose changes logical decoding does not report: select kyber.track(''public.scratch'') tracks it' END AS as_its_gear_says;
+ as_its_gear_says 
+------------------
+ t
 (1 row)
 
 -- Tracked, it is read as any other table, and a write to it reaches the query.
@@ -101,10 +105,11 @@ CALL live($$SELECT * FROM scratch$$, write => $$INSERT INTO scratch VALUES (1)$$
  1 edits
 (1 row)
 
-CALL live($$SELECT * FROM counts$$);
-                                               outcome                                                
-------------------------------------------------------------------------------------------------------
- The query reads public.counts, a materialized view, whose refreshes logical decoding does not report
+CALL live($$SELECT * FROM counts$$) \gset
+SELECT CASE WHEN :'ring' THEN :'outcome' = '10 rows' ELSE :'outcome' = 'The query reads public.counts, a materialized view, whose refreshes logical decoding does not report' END AS as_its_gear_says;
+ as_its_gear_says 
+------------------
+ t
 (1 row)
 
 CALL live($$SELECT count(*) FROM pg_class$$);
