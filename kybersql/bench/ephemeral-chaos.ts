@@ -523,6 +523,13 @@ const scenarios: Record<string, () => Promise<void>> = {
         if (ended.length) fail("a trigger turned off and on in one transaction ended live queries", { ended: ended.map((w) => w.ended) });
         const q = await load.quiet("after the transaction");
         record({ scenario: "trigger", how, ...q, ...load.summary() });
+      } else if ((await server(load.admin)).gear === 2) {
+        // A patched Postgres's commit ring carries an unlogged table's rows itself, and needs no trigger: every live query goes on, a new one starts, and each holds what a run returns.
+        if (ended.length) fail(`a trigger ${how} on the commit ring ended live queries`, { ended: ended.map((w) => w.ended) });
+        const l = await load.reader.watch("select id from eph where room = 1");
+        await l.close();
+        const q = await load.quiet(`after a trigger ${how}`);
+        record({ scenario: "trigger", how, ring: true, ...q, ...load.summary() });
       } else {
         if (ended.length !== load.watched.length) fail(`a trigger ${how}: not every live query on the table ended`, { ended: ended.length, of: load.watched.length, still: load.watched.filter((w) => !w.ended).map((w) => w.name) });
         const why = [...new Set(ended.map((w) => w.ended))];

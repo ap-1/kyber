@@ -11,7 +11,7 @@ index 394534172f..d937e68a8d 100644
  	rewriteheap.o \
  	vacuumlazy.o \
 diff --git a/src/backend/access/heap/heapam.c b/src/backend/access/heap/heapam.c
-index 336c844e6f..fd177e28da 100644
+index 336c844e6f..ad10452278 100644
 --- a/src/backend/access/heap/heapam.c
 +++ b/src/backend/access/heap/heapam.c
 @@ -46,6 +46,8 @@
@@ -74,6 +74,20 @@ index 336c844e6f..fd177e28da 100644
  	/*
  	 * At this point newbuf and buffer are both pinned and locked, and newbuf
  	 * has enough space for the new tuple.  If they are the same buffer, only
+@@ -6494,6 +6510,13 @@ heap_abort_speculative(Relation relation, ItemPointer tid)
+ 		elog(ERROR, "attempted to kill a non-speculative tuple");
+ 	Assert(!HeapTupleHeaderIsHeapOnly(tp.t_data));
+ 
++	/*
++	 * The commit ring staged this tuple as an insert in heap_insert: it hears
++	 * the insert taken back as a delete of the same tuple, as replaying this
++	 * WAL record (a delete with XLH_DELETE_IS_SUPER) tells it on a standby.
++	 */
++	KyberRingRecordDelete(relation, &tp);
++
+ 	/*
+ 	 * No need to check for serializable conflicts here.  There is never a
+ 	 * need for a combo CID, either.  No need to extract replica identity, or
 diff --git a/src/backend/access/heap/heapam_xlog.c b/src/backend/access/heap/heapam_xlog.c
 index 0ce23dedfe..f00f8295a6 100644
 --- a/src/backend/access/heap/heapam_xlog.c

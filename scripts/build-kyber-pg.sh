@@ -58,6 +58,8 @@ fi
 
 cd "$BUILD_DIR"
 
+python3 "$SCRIPT_DIR/check-core-hooks.py" "$BUILD_DIR" >&2
+
 echo "[build-kyber-pg] Configuring PostgreSQL..." >&2
 ./configure --prefix="$INSTALL_PREFIX" --without-icu --without-readline >&2
 

@@ -558,6 +558,68 @@ describe("aggregates on the delta path", { skip: primaryOnly }, () => {
     assert.equal((await server()).delta_mismatches, 0);
   }));
 
+  test("an upsert's row that Postgres takes back, another upsert having inserted the same key first, joins no group", { timeout: 120_000 }, async () => {
+    const at = Object.assign(new URL(url!), { pathname: "/kyber_test_aggregates" }).href;
+    const [control, first, second] = [0, 1, 2].map(() => new Postgres(at, { max: 1 }));
+    try {
+      await first!.query("set spec.session = 1");
+      await second!.query("set spec.session = 2");
+      const pid = async (s: Postgres) => ((await s.query<{ pid: number }>("select pg_backend_pid() as pid")) as [{ pid: number }])[0].pid;
+      const [one, two] = [await pid(first!), await pid(second!)];
+      const waitsOn = async (who: number, lock: number) => {
+        for (let i = 0; i < 1000 && (await sql.query("select 1 from pg_locks where pid = $1 and locktype = 'advisory' and objid = $2 and not granted", [who, lock])).length === 0; i++) await sleep(10);
+      };
+      for (const kind of ["logged", "unlogged"]) {
+        const t = `taken_back_${kind}`;
+        // Its unique index's expression waits on advisory locks, as Postgres's own insert-conflict-specconflict test does, so the two upserts are scheduled: each finds no conflict and inserts its row, the second inserts its index entry first, and the first finds that entry and takes its row back.
+        await sql.query(`create function ${t}_key(int) returns int immutable language plpgsql as $$
+          begin
+            if coalesce(current_setting('spec.session', true), '') = '' then return $1; end if;
+            if pg_try_advisory_xact_lock(current_setting('spec.session')::int, 1) then perform pg_advisory_xact_lock(current_setting('spec.session')::int, 2);
+            else perform pg_advisory_xact_lock(current_setting('spec.session')::int, 3); end if;
+            return $1;
+          end $$`);
+        await sql.query(`create ${kind === "unlogged" ? "unlogged " : ""}table ${t} (key int not null, room int not null, n int not null)`);
+        await sql.query(`create unique index on ${t} ((${t}_key(key)))`);
+        if (kind === "unlogged") await sql.query(`select kyber.track('${t}')`);
+        await sql.query(`insert into ${t} select g, g % 4, 1 from generate_series(10, 49) g`);
+        const grouped = `select room, count(*) as c, sum(n) as s from ${t} group by room order by room`;
+        const scalar = `select count(*) as c, sum(n) as s from ${t}`;
+        const lives = [(await sql.watch(grouped)) as Live, (await sql.watch(scalar)) as Live];
+        await sql.query(`update ${t} set n = 2 where key = 12`);
+        for (const live of lives) await live.sync();
+        const a = await server();
+        await control!.query("select pg_advisory_lock(s, l) from generate_series(1, 2) s, generate_series(1, 3) l");
+        const upsert = `insert into ${t} values (1, 2, 1) on conflict ((${t}_key(key))) do update set n = ${t}.n + excluded.n`;
+        const taken = first!.query(upsert);
+        const won = second!.query(upsert);
+        await waitsOn(one, 3);
+        await waitsOn(two, 3);
+        await control!.query("select pg_advisory_unlock(1, 1), pg_advisory_unlock(2, 1), pg_advisory_unlock(1, 3), pg_advisory_unlock(2, 3)");
+        await waitsOn(one, 2);
+        await waitsOn(two, 2);
+        await control!.query("select pg_advisory_unlock(2, 2)");
+        await won;
+        await control!.query("select pg_advisory_unlock(1, 2)");
+        await taken;
+        await control!.query("select pg_advisory_unlock_all()");
+        assert.deepEqual(await sql.query(`select key, room, n from ${t} where key = 1`), [{ key: 1, room: 2, n: 2 }], `${kind}: one row, the second upsert's update`);
+        for (const live of lives) await live.sync();
+        assert.deepEqual(lives[0]!.data, await sql.query(grouped), `${kind}: the groups are a fresh run's`);
+        assert.deepEqual(lives[1]!.data, await sql.query(scalar), `${kind}: the count is a fresh run's`);
+        const b = await server();
+        if (kind === "logged") assert.ok(b.maintained + b.folds > a.maintained + a.folds, `${kind}: kept aggregates moved`);
+        // The checks, each second, would repair a wrong state by a run: what they found counts.
+        for (let i = 0; i < 300 && (await server()).delta_checks === b.delta_checks; i++) await sleep(100);
+        assert.equal((await server()).delta_mismatches, a.delta_mismatches, `${kind}: no check found a difference`);
+        await lives[0]!.close();
+        await closed(lives[1]!);
+      }
+    } finally {
+      await Promise.all([control!.end(), first!.end(), second!.end()]);
+    }
+  });
+
   test("a sum's scale and a NULL sum are Postgres's: a numeric whose longest value leaves is read again", () => steady(async () => {
     const t = await table("full");
     await sql.query(`insert into ${t} values (6001, 50, 'a', 1, 1.10, 0, true), (6002, 50, 'a', null, 2.0, 0, true)`);
