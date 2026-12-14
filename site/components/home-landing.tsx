@@ -621,7 +621,7 @@ export function HomeLanding() {
             </span>
           </div>
           <p>
-            Draw or click to commit rows to Postgres; <code>node tail-prod.ts</code> streams each transaction live.
+            Draw on the left; <code>node tail-prod.ts</code> streams live changes from <code>cursors</code>.
           </p>
         </header>
         <HeroDemo onStatus={setDemoStatus} />

@@ -9,69 +9,52 @@ const Str = ({ children }: { children: ReactNode }) => <span className="tk-str">
 const Ty = ({ children }: { children: ReactNode }) => <span className="tk-ty">{children}</span>;
 const Cm = ({ children }: { children: ReactNode }) => <span className="tk-cm">{children}</span>;
 
-interface StrokeEntry {
-  color: string;
-  width: number;
-  points: number;
-}
-
-interface CommitBlock {
-  batchId: number;
-  txid: string;
-  ms?: number;
-  cleared?: boolean;
-  strokes: StrokeEntry[];
+/** Formats a row object the way Node's `console.log(name, row)` prints it. */
+function formatRow(row: Record<string, string | number>): string {
+  const parts = Object.entries(row).map(([k, v]) => `${k}: ${typeof v === 'string' ? `'${v}'` : v}`);
+  return `{ ${parts.join(', ')} }`;
 }
 
 /**
- * Turns the stream's per-stroke events into the finished-stroke commits `tail-prod.ts` logs when watching `strokes`.
- * Mid-stroke `cursors` updates are folded into the stroke's point count so the terminal matches `node tail-prod.ts`.
+ * Formats the live canvas event stream in the exact output shape produced by `examples/draw/tail-prod.ts`
+ * (two live queries on `cursors` merged into one stream).
  */
-function groupStrokeCommits(events: LogRow[]): CommitBlock[] {
-  const inFlight = new Map<string, { color: string; width: number; points: number }>();
-  const blocks: CommitBlock[] = [];
-
-  const pushStroke = (ev: LogRow, stroke: StrokeEntry) => {
-    const prev = blocks[blocks.length - 1];
-    if (prev && prev.batchId === ev.batchId && !prev.cleared) {
-      prev.strokes.push(stroke);
-      if (prev.ms === undefined && ev.rttMs !== undefined) prev.ms = ev.rttMs;
-    } else {
-      blocks.push({ batchId: ev.batchId, txid: ev.txid ?? '-', ms: ev.rttMs, strokes: [stroke] });
-    }
-  };
+function formatTailOutput(events: LogRow[]): string[] {
+  const pens = new Map<string, { color: string; width: number }>();
+  const lines: string[] = [];
 
   for (const ev of events) {
-    const key = ev.client ?? 'peer';
-    if (ev.type === 'canvas_cleared') {
-      inFlight.clear();
-      blocks.push({ batchId: ev.batchId, txid: ev.txid ?? '-', ms: ev.rttMs, cleared: true, strokes: [] });
-    } else if (ev.type === 'clicked') {
-      pushStroke(ev, {
-        color: String(ev.data.color ?? 'purple'),
-        width: Number(ev.data.width ?? 8),
-        points: 1,
-      });
-    } else if (ev.type === 'drag_started') {
-      inFlight.set(key, {
-        color: String(ev.data.color ?? 'purple'),
-        width: Number(ev.data.width ?? 8),
-        points: 1,
-      });
-    } else if (ev.type === 'drag_moved') {
-      const s = inFlight.get(key);
-      if (s) s.points++;
-    } else if (ev.type === 'drag_ended') {
-      const s = inFlight.get(key);
-      inFlight.delete(key);
-      pushStroke(ev, {
-        color: s?.color ?? 'purple',
-        width: s?.width ?? 8,
-        points: (s?.points ?? 1) + 1,
-      });
+    if (ev.type === 'canvas_cleared') continue;
+    const client = ev.client ?? 'peer';
+    let pen = pens.get(client);
+    if (!pen) {
+      pen = {
+        color: typeof ev.data.color === 'string' ? ev.data.color : 'purple',
+        width: typeof ev.data.width === 'number' ? ev.data.width : 8,
+      };
+      pens.set(client, pen);
+      lines.push(`visitor_joined ${formatRow({ client, color: pen.color, width: pen.width })}`);
+    }
+
+    if (ev.type === 'color_changed' && typeof ev.data.color === 'string') {
+      if (pen.color !== ev.data.color) {
+        pen.color = ev.data.color;
+        lines.push(`color_changed ${formatRow({ client, color: pen.color, width: pen.width })}`);
+      }
+    } else if (ev.type === 'width_changed' && typeof ev.data.width === 'number') {
+      if (pen.width !== ev.data.width) {
+        pen.width = ev.data.width;
+        lines.push(`width_changed ${formatRow({ client, color: pen.color, width: pen.width })}`);
+      }
+    } else if (ev.type === 'drag_started' || ev.type === 'drag_moved' || ev.type === 'drag_ended') {
+      if (typeof ev.data.color === 'string') pen.color = ev.data.color;
+      if (typeof ev.data.width === 'number') pen.width = ev.data.width;
+      const x = Number(ev.data.x ?? 0);
+      const y = Number(ev.data.y ?? 0);
+      lines.push(`${ev.type} ${formatRow({ client, color: pen.color, width: pen.width, x, y })}`);
     }
   }
-  return blocks;
+  return lines;
 }
 
 /** Other visitors' cursors, sized and coloured to each one's pen, re-rendered alone on every frame they move. */
@@ -122,7 +105,7 @@ export function HeroDemo({ onStatus }: { onStatus?: (status: Status) => void }) 
   const color = board?.color ?? 'purple';
   const width = board?.width ?? 8;
   const hasStrokes = board ? !board.empty : false;
-  const blocks = groupStrokeCommits(events);
+  const outputLines = formatTailOutput(events);
 
   useEffect(() => {
     const check = () => setIsDark(document.documentElement.classList.contains('dark'));
@@ -139,36 +122,9 @@ export function HeroDemo({ onStatus }: { onStatus?: (status: Status) => void }) 
   useEffect(() => {
     const el = logRef.current;
     if (el && tab === 'terminal') el.scrollTop = el.scrollHeight;
-  }, [blocks.length, tab]);
+  }, [outputLines.length, tab]);
 
   const [activeHex] = swatchStops(color, isDark);
-
-  const terminalOutput = (() => {
-    const lines: string[] = [];
-    if (status.state === 'live') {
-      lines.push(`Connected to Postgres ${status.pg ?? '19.0'} (draw.kybersql.com · GCE us-west2)`);
-      lines.push('Waiting for strokes…');
-    } else if (status.state === 'offline') {
-      lines.push('Reconnecting…');
-    } else {
-      lines.push('Connecting to draw.kybersql.com (GCE us-west2)…');
-    }
-    for (const block of blocks) {
-      lines.push('');
-      if (block.cleared) {
-        lines.push(`xid ${block.txid} · cleared`);
-        continue;
-      }
-      const count = block.strokes.length === 1 ? '1 row' : `${block.strokes.length} rows`;
-      const timing = block.ms !== undefined ? ` · ${block.ms}ms` : '';
-      lines.push(`xid ${block.txid}${timing} (${count})`);
-      for (const s of block.strokes) {
-        const what = s.points === 1 ? 'dot' : `${s.points} points`;
-        lines.push(`  stroke  ${s.color.padEnd(7)} ${s.width}px · ${what}`);
-      }
-    }
-    return lines.join('\n');
-  })();
 
   return (
     <div className="kd-band">
@@ -311,8 +267,15 @@ export function HeroDemo({ onStatus }: { onStatus?: (status: Status) => void }) 
           {tab === 'terminal' && (
             <div ref={logRef} className="kd-draw-log" aria-live="polite">
               <pre className="kd-term-out">
-                <span className="kd-term-prompt">$</span> node tail-prod.ts{'\n'}
-                {terminalOutput}
+                <span className="kd-term-prompt">$</span> node tail-prod.ts
+                {'\n'}
+                {outputLines.length > 0 ? (
+                  outputLines.join('\n')
+                ) : (
+                  <span className="kd-term-prompt">
+                    {status.state === 'offline' ? 'Reconnecting…' : 'Waiting for events…'}
+                  </span>
+                )}
               </pre>
             </div>
           )}
@@ -320,47 +283,31 @@ export function HeroDemo({ onStatus }: { onStatus?: (status: Status) => void }) 
           {tab === 'watch' && (
             <div className="kd-draw-code">
               <pre className="kh-code">
-                <Kw>import</Kw> postgres <Kw>from</Kw> <Str>&quot;kybersql&quot;</Str>;{'\n'}
+                <Kw>import</Kw> postgres, {'{'} <Kw>type</Kw> <Ty>PendingQuery</Ty>, <Kw>type</Kw> <Ty>RowEvent</Ty> {'}'} <Kw>from</Kw> <Str>&quot;kybersql&quot;</Str>; <Cm>{'// augmented postgres.js'}</Cm>{'\n'}
                 {'\n'}
-                <Kw>interface</Kw> <Ty>Stroke</Ty> {'{'}{'\n'}
-                {'  '}id: <Ty>number</Ty>;{'\n'}
+                <Kw>interface</Kw> <Ty>Pen</Ty> {'{'}{'\n'}
+                {'  '}client: <Ty>string</Ty>;{'\n'}
                 {'  '}color: <Ty>string</Ty>;{'\n'}
                 {'  '}width: <Ty>number</Ty>;{'\n'}
-                {'  '}points: [<Ty>number</Ty>, <Ty>number</Ty>][];{'\n'}
-                {'  '}at: <Ty>Date</Ty>;{'\n'}
                 {'}'}{'\n'}
                 {'\n'}
-                <Kw>const</Kw> sql = <Fn>postgres</Fn>(process.env.DATABASE_URL!);{'\n'}
+                <Kw>const</Kw> sql = <Fn>postgres</Fn>(process.env.DATABASE_URL); <Cm>{'// driver'}</Cm>{'\n'}
                 {'\n'}
-                <Kw>const</Kw> t0 = Date.<Fn>now</Fn>();{'\n'}
-                <Kw>const</Kw> [{'{'} version, now {'}'}] = <Kw>await</Kw> <Fn>sql</Fn>&lt;{'{'} version: <Ty>string</Ty>; now: <Ty>Date</Ty> {'}'}[]&gt;<Str>`</Str>{'\n'}
-                <Str>  select split_part(current_setting(&apos;server_version&apos;), &apos; &apos;, 1) as version,</Str>{'\n'}
-                <Str>         clock_timestamp() as now</Str>{'\n'}
-                <Str>`</Str>;{'\n'}
-                <Kw>const</Kw> skew = (t0 + Date.<Fn>now</Fn>()) / 2 - now.<Fn>getTime</Fn>();{'\n'}
-                <Kw>const</Kw> host = <Kw>new</Kw> <Ty>URL</Ty>(process.env.DATABASE_URL!).hostname;{'\n'}
+                <Kw>const</Kw> drawing = <Fn>sql</Fn>&lt;(<Ty>Pen</Ty> &amp; {'{'} x: <Ty>number</Ty>; y: <Ty>number</Ty> {'}'})[]&gt;<Str>`select client, color, width, x, y from cursors where stroke is not null order by client`</Str>{'\n'}
+                <Kw>const</Kw> pens = <Fn>sql</Fn>&lt;<Ty>Pen</Ty>[]&gt;<Str>`select client, color, width from cursors order by client`</Str>{'\n'}
                 {'\n'}
-                <Kw>const</Kw> strokes = <Kw>await</Kw> <Fn>sql</Fn>&lt;<Ty>Stroke</Ty>[]&gt;<Str>`</Str>{'\n'}
-                <Str>  select id, color, width, points, at from strokes order by id</Str>{'\n'}
-                <Str>`</Str>.<Fn>watch</Fn>({'{'} key: (s) =&gt; s.id {'}'});{'\n'}
+                <Kw>async function</Kw> <Fn>log</Fn>&lt;<Ty>R</Ty> <Kw>extends</Kw> <Ty>Pen</Ty>&gt;(query: <Ty>PendingQuery</Ty>&lt;<Ty>R</Ty>[]&gt;, name: (e: <Ty>RowEvent</Ty>&lt;<Ty>R</Ty>&gt;) =&gt; <Ty>string</Ty>) {'{'}{'\n'}
+                {'  '}<Kw>for await</Kw> (<Kw>const</Kw> e <Kw>of</Kw> <Kw>await</Kw> query.<Fn>watch</Fn>({'{'} key: (r) =&gt; r.client {'}'})) console.<Fn>log</Fn>(<Fn>name</Fn>(e), e.row);{'\n'}
+                {'}'}{'\n'}
                 {'\n'}
-                console.<Fn>log</Fn>(<Str>`Connected to Postgres ${'{'}version{'}'} (${'{'}host{'}'} · GCE us-west2)`</Str>);{'\n'}
-                console.<Fn>log</Fn>(<Str>&quot;Waiting for strokes…&quot;</Str>);{'\n'}
-                {'\n'}
-                <Kw>for await</Kw> (<Kw>const</Kw> batch <Kw>of</Kw> strokes.<Fn>batches</Fn>()) {'{'}{'\n'}
-                {'  '}<Kw>const</Kw> added = batch.events.<Fn>filter</Fn>((e) =&gt; e.kind === <Str>&quot;added&quot;</Str>);{'\n'}
-                {'  '}<Kw>const</Kw> cleared = batch.events.<Fn>filter</Fn>((e) =&gt; e.kind === <Str>&quot;removed&quot;</Str> &amp;&amp; Date.<Fn>now</Fn>() - skew - e.row.at.<Fn>getTime</Fn>() &lt; 60_000);{'\n'}
-                {'  '}<Kw>if</Kw> (added.length === 0 &amp;&amp; cleared.length === 0) <Kw>continue</Kw>;{'\n'}
-                {'  '}<Kw>const</Kw> xid = batch.txids[0] ?? <Str>&quot;-&quot;</Str>;{'\n'}
-                {'  '}<Kw>if</Kw> (cleared.length &gt; 0) console.<Fn>log</Fn>(<Str>`\nxid ${'{'}xid{'}'} · cleared ${'{'}cleared.length === 1 ? &quot;1 stroke&quot; : `${'{'}cleared.length{'}'} strokes`{'}'}`</Str>);{'\n'}
-                {'  '}<Kw>if</Kw> (added.length === 0) <Kw>continue</Kw>;{'\n'}
-                {'  '}<Kw>const</Kw> ms = Math.<Fn>max</Fn>(1, Math.<Fn>round</Fn>(Date.<Fn>now</Fn>() - skew - added[0]!.row.at.<Fn>getTime</Fn>()));{'\n'}
-                {'  '}console.<Fn>log</Fn>(<Str>`\nxid ${'{'}xid{'}'} · ${'{'}ms{'}'}ms (${'{'}added.length === 1 ? &quot;1 row&quot; : `${'{'}added.length{'}'} rows`{'}'})`</Str>);{'\n'}
-                {'  '}<Kw>for</Kw> (<Kw>const</Kw> {'{'} row {'}'} <Kw>of</Kw> added) {'{'}{'\n'}
-                {'    '}<Kw>const</Kw> what = row.points.length === 1 ? <Str>&quot;dot&quot;</Str> : <Str>`${'{'}row.points.length{'}'} points`</Str>;{'\n'}
-                {'    '}console.<Fn>log</Fn>(<Str>`  stroke ${'{'}String(row.id).padEnd(6){'}'} ${'{'}row.color{'}'} ${'{'}row.width{'}'}px · ${'{'}what{'}'}`</Str>);{'\n'}
-                {'  '}{'}'}{'\n'}
-                {'}'}
+                <Kw>await</Kw> Promise.<Fn>all</Fn>([ <Cm>{'// two live queries, one stream'}</Cm>{'\n'}
+                {'  '}<Fn>log</Fn>(drawing, (e) =&gt; ({'{'} added: <Str>&quot;drag_started&quot;</Str>, changed: <Str>&quot;drag_moved&quot;</Str>, removed: <Str>&quot;drag_ended&quot;</Str> {'}'})[e.kind]),{'\n'}
+                {'  '}<Fn>log</Fn>(pens, (e) =&gt;{'\n'}
+                {'    '}e.kind === <Str>&quot;added&quot;</Str> ? <Str>&quot;visitor_joined&quot;</Str>{'\n'}
+                {'    '}: e.kind === <Str>&quot;removed&quot;</Str> ? <Str>&quot;visitor_left&quot;</Str>{'\n'}
+                {'    '}: e.row.color !== e.previous.color ? <Str>&quot;color_changed&quot;</Str>{'\n'}
+                {'    '}: <Str>&quot;width_changed&quot;</Str>),{'\n'}
+                ]);
               </pre>
             </div>
           )}
@@ -368,17 +315,7 @@ export function HeroDemo({ onStatus }: { onStatus?: (status: Status) => void }) 
           {tab === 'query' && (
             <div className="kd-draw-code">
               <pre className="kh-code">
-                <Cm>-- finished strokes (one row per stroke) and live cursors</Cm>{'\n'}
-                <Kw>create table</Kw> strokes ({'\n'}
-                {'  '}id     <Ty>bigint</Ty> <Kw>generated always as identity primary key</Kw>,{'\n'}
-                {'  '}client <Ty>text</Ty> <Kw>not null</Kw>,{'\n'}
-                {'  '}no     <Ty>bigint</Ty> <Kw>not null</Kw>,{'\n'}
-                {'  '}color  <Ty>text</Ty> <Kw>not null</Kw>,{'\n'}
-                {'  '}width  <Ty>int</Ty> <Kw>not null</Kw>,{'\n'}
-                {'  '}points <Ty>jsonb</Ty> <Kw>not null</Kw>,{'\n'}
-                {'  '}at     <Ty>timestamptz</Ty> <Kw>not null default</Kw> clock_timestamp(){'\n'}
-                );{'\n'}
-                {'\n'}
+                <Cm>-- tracked unlogged table written by the canvas</Cm>{'\n'}
                 <Kw>create unlogged table</Kw> cursors ({'\n'}
                 {'  '}client <Ty>text</Ty> <Kw>primary key</Kw>,{'\n'}
                 {'  '}x      <Ty>int</Ty> <Kw>not null</Kw>,{'\n'}
@@ -392,10 +329,15 @@ export function HeroDemo({ onStatus }: { onStatus?: (status: Status) => void }) 
                 );{'\n'}
                 <Kw>select</Kw> kyber.<Fn>track</Fn>(<Str>&apos;cursors&apos;</Str>);{'\n'}
                 {'\n'}
-                <Cm>-- live query watched by tail-prod.ts</Cm>{'\n'}
-                <Kw>select</Kw> id, color, width, points, at{'\n'}
-                <Kw>from</Kw> strokes{'\n'}
-                <Kw>order by</Kw> id;
+                <Cm>-- live queries watched by tail-prod.ts</Cm>{'\n'}
+                <Kw>select</Kw> client, color, width, x, y{'\n'}
+                <Kw>from</Kw> cursors{'\n'}
+                <Kw>where</Kw> stroke <Kw>is not null</Kw>{'\n'}
+                <Kw>order by</Kw> client;{'\n'}
+                {'\n'}
+                <Kw>select</Kw> client, color, width{'\n'}
+                <Kw>from</Kw> cursors{'\n'}
+                <Kw>order by</Kw> client;
               </pre>
             </div>
           )}
