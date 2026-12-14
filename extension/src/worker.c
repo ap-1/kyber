@@ -409,7 +409,7 @@ typedef struct KyberDb
  * each new session, beside a worker still running the old one, so a session checks this before it trusts the
  * segment. Preloaded, every process has the library the server started with.
  */
-#define KYBER_SHARED_VERSION 9
+#define KYBER_SHARED_VERSION 10
 
 typedef struct KyberShared
 {
