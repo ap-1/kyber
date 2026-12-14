@@ -50,13 +50,17 @@ export type OrmResult<Q> = Q extends DrizzleCount
       ? T
       : never;
 
-/** Whether an ORM query's result is a list of rows, which a live query can only follow in a total order. */
+/** Whether an ORM query's result is a list of rows. */
 export type OrmList<Q> = [OrmResult<Q>] extends [readonly unknown[]] ? true : false;
 
-/** What a watched list says of its order. */
+/** What a watched list may say of its order. */
 export interface Ordered {
-  /** Its ORDER BY ends with columns unique among its rows, such as a primary key, so each row's position is the result's. */
-  ordered: true;
+  /**
+   * Its ORDER BY ends with columns unique among its rows, such as a primary key, so each row's
+   * position is the result's: refused if the statement has no ORDER BY of its own. Without it, a
+   * list is watched as SQL written by hand is, and one with no ORDER BY is a multiset.
+   */
+  ordered?: true;
 }
 
 type Placeholders<Q> = Q extends DrizzleSelect<unknown> | DrizzleRelational<unknown> | DrizzlePrepared<unknown>
@@ -66,9 +70,9 @@ type Placeholders<Q> = Q extends DrizzleSelect<unknown> | DrizzleRelational<unkn
     }
   : unknown;
 
-/** The options `watch` takes for an ORM query: a list's must say its order is total. */
+/** The options `watch` takes for an ORM query: a list's may say its order is total. */
 export type OrmArgs<Q> = OrmList<Q> extends true
-  ? [options: WatchOptions<OrmResult<Q>, true> & Ordered & Placeholders<Q>]
+  ? [options?: WatchOptions<OrmResult<Q>, true> & Ordered & Placeholders<Q>]
   : [options?: WatchOptions<OrmResult<Q>, false> & Placeholders<Q>];
 
 /** How rows the client read become an ORM query's result. */
@@ -85,6 +89,8 @@ export interface Selection {
   rowwise: boolean;
   /** Whether the result is a list of rows. */
   list: boolean;
+  /** Whether the list's order is total, as the caller says with `ordered: true`. */
+  ordered?: boolean;
   /** What reads rows alike: live queries share a subscription only where it is the same. */
   source: object;
 }

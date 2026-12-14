@@ -395,8 +395,6 @@ describe("ORM live queries", { skip }, () => {
     const ky = new Kysely<Tables>({ dialect: new PostgresJSDialect({ postgres: other }) });
     const live = liveQueries(ky);
     const list = orm.select().from(users).orderBy(users.id);
-    await assert.rejects(sql.watch(list, {} as never), /needs a total order/);
-    await assert.rejects(sql.watch(list, { ordered: false } as never), /needs a total order/);
     await assert.rejects(sql.watch(orm.select().from(users), { ordered: true }), /no ORDER BY of its own/);
     await assert.rejects(untyped(sql)(orm.select().from(users).orderBy(d`${users.id} desc`).limit(1).as("x"), { ordered: true }), /A subquery \(\.as\(\)\) is part of another select/);
     await assert.rejects(sql.watch(orm.query.users.findMany(), { ordered: true }), /no ORDER BY of its own/);
@@ -414,6 +412,48 @@ describe("ORM live queries", { skip }, () => {
     await assert.rejects(other.watch(live.selectFrom(live.selectFrom("orm_users").selectAll().orderBy("id").as("u")).selectAll(), { ordered: true }), /no ORDER BY of its own/);
     // The server's own refusal of what no commit can report, as for handwritten SQL.
     await assert.rejects(sql.watch(orm.select({ t: d<Date>`now()` }).from(users).orderBy(users.id), { ordered: true }), /now|volatile|stable|time/i);
+  });
+
+  test("an ORM list that says nothing of its order is watched as SQL written by hand is: with no ORDER BY, a multiset", async () => {
+    await using sql = postgres(db);
+    await seed(sql);
+    const orm = drizzle(sql, { schema });
+    const ky = liveQueries(new Kysely<Tables>({ dialect: new PostgresJSDialect({ postgres: sql }) }));
+    const joined = orm.select({ id: posts.id, title: posts.title, author: users.name }).from(posts).leftJoin(users, eq(users.id, posts.authorId));
+    const many = orm.query.users.findMany({ columns: { id: true, name: true } });
+    const rows = ky.selectFrom("orm_posts").select(["id", "author_id", "title"]);
+    // Each list's events, applied at their indexes to its first result, give its rows in the order data holds them.
+    type Row = { id: number };
+    const shadows = new Map<string, Row[]>();
+    const follow = (label: string) => ({
+      onAdded: ({ row, newIndex }: { row: Row; newIndex: number }) => void shadows.get(label)!.splice(newIndex, 0, row),
+      onRemoved: ({ oldIndex }: { oldIndex: number }) => void shadows.get(label)!.splice(oldIndex, 1),
+      onChanged: ({ row, oldIndex, newIndex }: { row: Row; oldIndex: number; newIndex: number }) => {
+        shadows.get(label)!.splice(oldIndex, 1);
+        shadows.get(label)!.splice(newIndex, 0, row);
+      },
+    });
+    await using a = await sql.watch(joined, follow("select"));
+    shadows.set("select", [...a.initialData]);
+    await using b = await sql.watch(many, { key: (row) => row.id, ...follow("findMany") });
+    shadows.set("findMany", [...b.initialData]);
+    await using c = await sql.watch(rows, follow("kysely"));
+    shadows.set("kysely", [...c.initialData]);
+    const byId = (list: readonly unknown[]) => [...(list as Row[])].sort((x, y) => x.id - y.id);
+    const lists = [
+      { label: "select", live: a as LiveQuery<unknown, true>, now: () => joined },
+      { label: "findMany", live: b as LiveQuery<unknown, true>, now: () => many },
+      { label: "kysely", live: c as LiveQuery<unknown, true>, now: () => rows.execute() },
+    ];
+    const check = async () => {
+      await Promise.all(lists.map((l) => l.live.sync()));
+      for (const l of lists) {
+        assert.deepEqual(byId(l.live.data as unknown[]), byId((await l.now()) as unknown[]), `${l.label}: the rows the query returns, in some order`);
+        assert.deepEqual(shadows.get(l.label), l.live.data, `${l.label}: its events lead to its data`);
+      }
+    };
+    await check();
+    await writes(sql, rounds, check);
   });
 
   test("ORM live queries share a subscription where they read rows alike, and only there", async () => {
@@ -551,13 +591,16 @@ describe("ORM live queries", { skip }, () => {
     const ok5: Equal<typeof f.data, { id: number; relative: string | null }[]> = true;
     const g = await sql.watch(orm.query.users.findMany({ orderBy: [asc(users.id)] }), { ordered: true });
     const ok6: Equal<typeof g, LiveQuery<{ id: number; name: string; payload: string | null }[], true>> = true;
-    void [ok1, ok2, ok3, ok4, ok5, ok6];
-    // @ts-expect-error A watched list says its order is total.
-    await sql.watch(select);
-    // @ts-expect-error With ordered: true.
+    // A list that says nothing of its order, watched as SQL written by hand is.
+    const h = await sql.watch(orm.select({ id: users.id }).from(users));
+    const ok7: Equal<typeof h, LiveQuery<{ id: number }[], true>> = true;
+    const i = await sql.watch(ky.selectFrom("orm_users").select("id"), {});
+    const ok8: Equal<typeof i.data, { id: number }[]> = true;
+    const j = await sql.watch(orm.query.users.findMany({ columns: { id: true } }), { key: (row) => row.id });
+    const ok9: Equal<typeof j.data, { id: number }[]> = true;
+    void [ok1, ok2, ok3, ok4, ok5, ok6, ok7, ok8, ok9];
+    // @ts-expect-error A list's order is total, or it says nothing.
     await sql.watch(select, { ordered: false });
-    // @ts-expect-error A Kysely list too.
-    await sql.watch(ky.selectFrom("orm_users").selectAll().orderBy("id"), {});
     // @ts-expect-error The key is a function of the ORM's row.
     await sql.watch(select, { ordered: true, key: (row) => row.title });
     // @ts-expect-error Kysely has no placeholders.

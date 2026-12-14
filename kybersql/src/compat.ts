@@ -184,7 +184,7 @@ interface Live<TTypes extends Record<string, unknown>> extends StandardCall {
   watch<T extends readonly pg.MaybeRow[]>(query: PendingQuery<T>, options?: WatchOptions<T>): Promise<LiveQuery<T>>;
   /**
    * A Drizzle select, relational query or count, or a Kysely select from `liveQueries(db)`, live: its
-   * rows as the ORM returns them awaited. A list's ORDER BY must be total, which `ordered: true` says.
+   * rows as the ORM returns them awaited. `ordered: true` says a list's ORDER BY is total.
    */
   watch<Q extends OrmQuery>(query: Q, ...options: OrmArgs<Q>): Promise<LiveQuery<OrmResult<Q>, OrmList<Q>>>;
   /** A Standard Query, live: one whose output is a list only where its query orders it totally. */
@@ -690,10 +690,10 @@ function dispatchWatch(p: Parts, inner: PgSql, watch: WatchFn, identity: Identit
     if (ormQuery(q) && !standardQuery(q)) {
       const { ordered, placeholders, ...options } = (rest[0] ?? {}) as { ordered?: boolean; placeholders?: Record<string, unknown> };
       const select = selection(q, placeholders, p.pg.options);
-      if (select.list && ordered !== true)
-        throw new TypeError("A watched list needs a total order, so that each row's position is the result's: end the query's ORDER BY with columns unique among its rows (a primary key), and pass ordered: true");
-      if (select.list && !ownOrderBy(select.text)) throw new TypeError("This query says ordered: true, but has no ORDER BY of its own: a watched list needs one that ends with columns unique among its rows (a primary key)");
-      return liveStatement(p, inner.unsafe(select.text, select.params), select).then((statement) =>
+      // A list that says its order is total is held to an ORDER BY of its own; any other is watched as SQL written by hand is.
+      const total = select.list && ordered === true;
+      if (total && !ownOrderBy(select.text)) throw new TypeError("This query says ordered: true, but has no ORDER BY of its own: a list in a total order needs one that ends with columns unique among its rows (a primary key)");
+      return liveStatement(p, inner.unsafe(select.text, select.params), { ...select, ordered: total }).then((statement) =>
         p.manager.subscribe<unknown>(statement, identity ? { ...options, as: { ...identity } } : options),
       );
     }
@@ -816,7 +816,7 @@ async function liveStatement(p: Parts, q: Query, read?: Selection): Promise<Stat
         decode: (rows, fields) => (read.whole ? read.whole(readRows(rows, fields, options, own, read)) : readRows(rows, fields, options, own, read)),
         source: read.source,
         rowwise: read.rowwise,
-        ...(read.list ? { ordered: true, cardinality: "many" } : { cardinality: "maybeOne" }),
+        ...(read.list ? { ...(read.ordered ? { ordered: true } : {}), cardinality: "many" } : { cardinality: "maybeOne" }),
       }
     : { text, params, decode: (rows, fields) => readRows(rows, fields, options, own), source: (own as object | undefined) ?? options, rowwise: true };
   statement.learn = (fields, h) => (fields.some((f) => f.type >= FIRST_NORMAL_OID) ? p.types?.learn(h, fields.map((f) => f.type)) : undefined);

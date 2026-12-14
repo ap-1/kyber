@@ -346,7 +346,7 @@ A plain Kysely select hides its plugins, and `liveQueries` records them. A watch
 | `WithSchemaPlugin`, `DeduplicateJoinsPlugin`, `HandleEmptyInListsPlugin`, `SafeNullComparisonPlugin` | Changes only the SQL |
 | Any other, and `ParseJSONResultsPlugin` with a `shouldParse` of its own | Refused, naming the plugin: build the select from `liveQueries(db.withoutPlugins())` |
 
-A list needs `ordered: true`, which the type asks for, and an `ORDER BY` of its own, checked when it starts. Neither ORM knows whether that order is total, so end it with a unique column. The query runs as the identity of the client that watches it:
+A list whose order matters passes `ordered: true`, and a watch refuses it unless the statement has an `ORDER BY` of its own. Neither ORM knows whether that order is total, so end it with a unique column. A list without it is watched as SQL written by hand is, and one with no `ORDER BY` comes in no particular order. The query runs as the identity of the client that watches it:
 
 ```ts
 await using theirs = await sql.as({ role: "authenticated", settings: { "request.jwt.claims": claims } }).watch(open, { ordered: true });
