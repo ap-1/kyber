@@ -261,6 +261,7 @@ function collectHeadings(html, pageLabel) {
 
 const PAGES = [
   { route: '/docs', label: 'Docs', file: path.join(CLIENT_DIR, 'docs/index.html') },
+  { route: '/patterns', label: 'Patterns', file: path.join(CLIENT_DIR, 'patterns/index.html') },
   { route: '/whitepaper', label: 'Whitepaper', file: path.join(CLIENT_DIR, 'whitepaper/index.html') },
 ];
 

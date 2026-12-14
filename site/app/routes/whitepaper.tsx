@@ -191,6 +191,7 @@ export default function Whitepaper({ loaderData }: Route.ComponentProps) {
           <Brand />
           <nav className="wp-nav-links" aria-label="Main">
             <a href="/docs">Docs</a>
+            <a href="/patterns">Patterns</a>
             <a href="/whitepaper" aria-current="page">
               Whitepaper
             </a>

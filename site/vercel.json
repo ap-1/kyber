@@ -18,6 +18,21 @@
       }
     },
     {
+      "src": "^/patterns/?$",
+      "has": [
+        {
+          "type": "header",
+          "key": "accept",
+          "value": "^(?!.*text/html.*text/(?:x-)?markdown).*text/(?:x-)?markdown.*$"
+        }
+      ],
+      "dest": "/patterns.md",
+      "headers": {
+        "Content-Type": "text/markdown; charset=utf-8",
+        "Vary": "Accept"
+      }
+    },
+    {
       "src": "^/whitepaper$",
       "has": [
         {
@@ -35,7 +50,7 @@
   ],
   "headers": [
     {
-      "source": "/:page(|docs|whitepaper)",
+      "source": "/:page(|docs|patterns|whitepaper)",
       "headers": [{ "key": "Vary", "value": "Accept" }]
     },
     {

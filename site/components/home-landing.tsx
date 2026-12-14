@@ -102,6 +102,9 @@ function Nav() {
       <Brand />
       <div className="ml-links kh-links">
         <a href="/docs">Docs</a>
+        <a href="/patterns" className="kh-nav-hide-sm">
+          Patterns
+        </a>
         <a href="/whitepaper" className="kh-nav-hide-sm">
           Whitepaper
         </a>
@@ -615,6 +618,7 @@ function Foot() {
       </a>
       <div className="ml-foot-links">
         <a href="/docs">Docs</a>
+        <a href="/patterns">Patterns</a>
         <a href="/docs#setup">Setup</a>
         <a href="/docs#live-queries">Live queries</a>
         <a href="/whitepaper">Whitepaper</a>
