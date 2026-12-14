@@ -5545,6 +5545,8 @@ sql_body_folds(HeapTuple proc, FoldCheck *check)
 {
 	MemoryContext old = CurrentMemoryContext;
 	ResourceOwner owner = CurrentResourceOwner;
+	uint32		interrupts = InterruptHoldoffCount;
+	uint32		cancels = QueryCancelHoldoffCount;
 	volatile bool folds = true;
 
 	if (in_recovery)
@@ -5586,6 +5588,9 @@ sql_body_folds(HeapTuple proc, FoldCheck *check)
 	}
 	PG_CATCH();
 	{
+		/* The error zeroed both, and this runs after a run as well as in one (keep_types): outside one, the worker holds cancels off. */
+		InterruptHoldoffCount = interrupts;
+		QueryCancelHoldoffCount = cancels;
 		FlushErrorState();
 		RollbackAndReleaseCurrentSubTransaction();
 		MemoryContextSwitchTo(old);

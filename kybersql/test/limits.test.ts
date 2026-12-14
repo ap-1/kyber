@@ -123,6 +123,27 @@ describe("a rerun's limits", { skip: server }, () => {
     await fast.close();
   });
 
+  test("pg_cancel_backend on an idle worker does nothing after it read a SQL function's body that no longer parses", async () => {
+    // A body is not tied to the tables it names, so this one names a table that is gone. The planner folds the condition away before it would call the function, so the run succeeds, and the worker reads the body to learn whether it folds: an error, which it carries on from.
+    await sql.query("create table gone (n int)");
+    await sql.query("create function unparsed() returns int language sql as 'select n from gone'");
+    await sql.query("drop table gone");
+    const fast = await new Live().subscribe("select id, v from a where id = 1");
+    assert.ok((await fast.next())?.rows);
+    // The worker's last run before the cancel: each run's end holds cancels off again.
+    const folded = await new Live().subscribe("select 1 as one where false and unparsed() = 1");
+    assert.deepEqual((await folded.next())?.rows, []);
+    const { worker } = await state();
+    await admin.query("select pg_cancel_backend($1)", [worker]);
+    await sleep(500);
+    await sql.query("update a set v = v + 1 where id = 1");
+    assert.ok((await fast.next())?.edits, "the live query carried on");
+    assert.equal((await state()).worker, worker);
+    await folded.close();
+    await fast.close();
+    await sql.query("drop function unparsed()");
+  });
+
   test("with no setting, a rerun takes as long as it takes", async () => {
     await admin.query(`alter database ${name} reset kyber.rerun_timeout`);
     await restart();
