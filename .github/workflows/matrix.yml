@@ -48,7 +48,8 @@ jobs:
     needs: tested
     if: needs.tested.outputs.passed != 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # The suite's own budget is 30 minutes (matrix.sh), after the install or the build of Postgres with assertions.
+    timeout-minutes: 55
     strategy:
       fail-fast: false
       matrix:

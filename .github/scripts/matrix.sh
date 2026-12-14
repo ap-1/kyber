@@ -114,11 +114,11 @@ allowed_skip='KYBER_FAULTS|needs server_version_num|need Postgres 1[0-9]|before 
 run_tests() { # <output file> <node --test options and files>
   local out="$1"
   shift
-  # KYBER_TEST_PG_LOG is the server's log, which a test can read for what a process said. A test that hangs ends the run with what it had printed, in time to keep the logs: --test-timeout fails the test, and timeout is for a process that will not end even so.
-  (cd kybersql && KYBER_TEST_BIN="$bin" KYBER_TEST_PORT=$((port + 40)) KYBER_TEST_PG="$url" KYBER_TEST_PG_LOG="$server_log" KYBER_ORACLE="$rounds" timeout --kill-after=20 1020 node --test --test-reporter=spec --test-concurrency=1 --test-timeout=840000 "$@" > "$out" 2>&1)
+  # KYBER_TEST_PG_LOG is the server's log, which a test can read for what a process said. A test that hangs ends the run with what it had printed, in time to keep the logs: --test-timeout fails the test, and timeout is for a process that will not end even so. The suite took 14 minutes in December 2026, and over 17 on a build with assertions.
+  (cd kybersql && KYBER_TEST_BIN="$bin" KYBER_TEST_PORT=$((port + 40)) KYBER_TEST_PG="$url" KYBER_TEST_PG_LOG="$server_log" KYBER_ORACLE="$rounds" timeout --kill-after=20 1800 node --test --test-reporter=spec --test-concurrency=1 --test-timeout=840000 "$@" > "$out" 2>&1)
   local status=$?
   if [ "$status" = 124 ] || [ "$status" = 137 ]; then
-    echo "did not end in 17 minutes; it last printed:"
+    echo "did not end in 30 minutes; it last printed:"
     tail -5 "$out" | cut -c1-200
   fi
   return "$status"
