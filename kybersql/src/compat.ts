@@ -26,6 +26,7 @@ import { readFile } from "node:fs";
 import pg from "postgres";
 import { type As, beginsTransaction, castParameters, control, endsTransaction, execute, type Field, type Link, type Naming, type PgClient, type PgHandle, refuse, SESSION_RESET, statementsIn, writes } from "./client.ts";
 import { type Connection, Connections } from "./connections.ts";
+import { connectionUrl } from "./connection-url.ts";
 import { ConnectionError, translate } from "./errors.ts";
 import { close, type Identity, identityOf, putBack, settled } from "./identity.ts";
 import { Lanes } from "./lanes.ts";
@@ -363,7 +364,7 @@ function elsewhere(o: Record<string, unknown>): Record<string, unknown> {
 
 /** A postgres.js instance from a URL and options, as postgres.js reads both. */
 function instance(url: string | undefined, options: Record<string, unknown>): PgSql {
-  return (url === undefined ? pg(options) : pg(url, options)) as unknown as PgSql;
+  return (url === undefined ? pg(options) : pg(...connectionUrl(url, options))) as unknown as PgSql;
 }
 
 /** A Link (client.ts) to a postgres.js instance kybersql makes from a URL and options. */

@@ -44,6 +44,18 @@ A live query's rows are read as the awaited query's are, with the instance's par
 - a query with `.values()` or `.raw()`;
 - a batch, a cursor, `forEach()`, a stream and `describe()`.
 
+### TLS in connection URLs
+
+To check the server's certificate and require TLS 1.3:
+
+```ts
+const sql = postgres("postgres://db.example.com/app?sslmode=verify-full&ssl_min_protocol_version=TLSv1.3");
+```
+
+The URL's `ssl_min_protocol_version` and `ssl_max_protocol_version` narrow the range in Node's `ssl` options. A limit requires TLS and defaults to `verify-full` when no mode is set. It cannot be combined with `prefer`, `allow`, `disable`, a custom socket, or a prebuilt TLS context.
+
+For existing connection strings, `requiressl=1` requires encryption but does not by itself check the server's identity. Kybersql accepts `gssencmode=disable` because postgres.js uses no GSS encryption.
+
 ### Exact values
 
 The `exact` types read six built-in types, and their arrays, exactly, in awaited and live rows alike. A type the database creates, such as `hstore` or a domain, is read as postgres.js reads it.
