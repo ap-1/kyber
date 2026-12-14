@@ -115,6 +115,65 @@ describe("the delta path's hazards", { skip }, () => {
       byIndex,
     ));
 
+  // A row on a page no run read: its insertion reaches the page's query by the index, a probe refuses it, and an update that touches no index and stays on its page lets it in.
+  test("a row a probe refused on a page no run read, let into a page of three by an update to no indexed column", () =>
+    scenario(
+      ["create table lp (id int primary key, data jsonb not null, pad text) with (fillfactor = 100, autovacuum_enabled = false)", "insert into lp select g, '{\"on\": true}', repeat('x', 200) from generate_series(1, 2001, 2) g", "analyze lp"],
+      "select id from lp where (data->>'on')::bool order by id limit 3",
+      ["insert into lp values (2, '{\"on\": false}', 'y')", "update lp set data = '{\"on\": true}' where id = 2", "update lp set data = '{\"on\": false}' where id = 2", "insert into lp values (4, '{\"on\": false}', 'y')", "update lp set data = '{\"on\": true}' where id = 4"],
+      true,
+    ));
+
+  test("a row that comes to a position a TID scan found empty", async () => {
+    await sql.query("create table tq (id int primary key, v text) with (autovacuum_enabled = false)");
+    await sql.query("insert into tq select g, 'v' || g from generate_series(1, 2000) g");
+    await sql.query("analyze tq");
+    // The next rows go to the last page, past its last row: a TID scan of a position there finds nothing to lock.
+    const [{ page, row }] = (await sql.query<{ page: number; row: number }>("select (ctid::text::point)[0]::int as page, (ctid::text::point)[1]::int as row from tq order by ctid desc limit 1")) as [{ page: number; row: number }];
+    await scenario([], `select id, v from tq where ctid = '(${page},${row + 5})'`, ["insert into tq select g, 'v' || g from generate_series(2001, 2010) g", "update tq set v = 'changed' where id = 2005", "insert into tq values (2011, 'v2011')"], true);
+  });
+
+  test("a row the WHERE refused, updated where no index sees it, then updated into the result", () =>
+    scenario(
+      ["create table hf (id int primary key, owner int not null, n int not null, pad text) with (fillfactor = 50, autovacuum_enabled = false)", "create index on hf (owner)", "insert into hf select g, g % 40, 0, repeat('x', 100) from generate_series(1, 2000) g", "analyze hf"],
+      "select id, n from hf where owner = 1 and n >= 2 order by id",
+      ["update hf set n = 2 where id = 41", "update hf set n = 1 where id = 1", "update hf set n = 3 where id = 1", "update hf set n = 1 where id = 81", "update hf set n = 0 where id = 81", "update hf set n = 5 where id = 81"],
+      true,
+    ));
+
+  test("off the delta path: a row the WHERE refused, updated where no index sees it, then updated into the result", () =>
+    scenario(
+      ["create table hg (id int primary key, owner int not null, n int not null, pad text) with (fillfactor = 50, autovacuum_enabled = false)", "create index on hg (owner)", "insert into hg select g, g % 40, 0, repeat('x', 100) from generate_series(1, 2000) g", "analyze hg"],
+      "select id, n from hg where owner = 1 and n >= 2 order by id limit 3 offset 1",
+      ["update hg set n = 2 where id = 41", "update hg set n = 2 where id = 121", "update hg set n = 1 where id = 1", "update hg set n = 3 where id = 1", "update hg set n = 1 where id = 81", "update hg set n = 0 where id = 81", "update hg set n = 5 where id = 81"],
+      false,
+    ));
+
+  // A table read only through an index that found nothing has a WatchLock on the index alone: its write is still one of the tables the run read.
+  test("a write to the table an uncorrelated EXISTS found nothing in, with one to the driving table", () =>
+    scenario(
+      ["create table pa1 (id int primary key, v text)", "create table px1 (k int primary key, note text)", "insert into pa1 select g, 'v' || g from generate_series(1, 50) g", "insert into px1 select g, 'n' from generate_series(1, 2000) g", "analyze pa1, px1"],
+      "select id, v from pa1 where exists (select 1 from px1 where k = 4242) order by id",
+      [["insert into pa1 values (1001, 'new')", "insert into px1 values (4242, 'flip')"], "delete from px1 where k = 4242", "insert into px1 values (4242, 'again')"],
+      false,
+    ));
+
+  test("a write to the table a scalar subquery found nothing in, with one to the driving table", () =>
+    scenario(
+      ["create table pa2 (id int primary key, v text)", "create table px2 (k int primary key, lim int)", "insert into pa2 select g, 'v' || g from generate_series(1, 50) g", "insert into px2 select g, g from generate_series(1, 2000) g", "analyze pa2, px2"],
+      "select id, v from pa2 where id < coalesce((select lim from px2 where k = 4242), 10) order by id",
+      [["update pa2 set v = 'x' where id = 3", "insert into px2 values (4242, 40)"], "update px2 set lim = 20 where k = 4242", "delete from px2 where k = 4242"],
+      false,
+    ));
+
+  test("a left join partner no index entry was found for, written with the driving row", () =>
+    scenario(
+      ["create table pa3 (id int primary key, owner int, ref int)", "create table px3 (k int primary key, name text)", "create index on pa3 (owner)", "insert into pa3 select g, g % 5, 5000 + g from generate_series(1, 50) g", "insert into px3 select g, 'n' || g from generate_series(1, 2000) g", "analyze pa3, px3"],
+      "select a.id, x.name from pa3 a left join px3 x on x.k = a.ref where a.owner = 1 order by a.id",
+      [["update pa3 set owner = 1 where id = 2", "insert into px3 values (5001, 'one')"], "insert into px3 values (5006, 'six')", "update px3 set name = 'uno' where k = 5001"],
+      true,
+    ));
+
   test("a key given up and taken again in one transaction", () =>
     scenario(
       ["create table i4 (id int primary key, owner int, v text)", "create index on i4 (owner)", "insert into i4 select g, g % 3, 'v' || g from generate_series(1, 30) g", "analyze i4"],

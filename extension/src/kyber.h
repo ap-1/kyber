@@ -149,7 +149,9 @@ extern List *kyber_plan_type_relations(struct PlannedStmt *stmt, const Oid *ptyp
 extern List *kyber_query_type_relations(List *queries, const Oid *ptypes, int nptypes, bool *over);
 extern List *kyber_query_calls(List *queries, bool *open);
 extern void kyber_capture_watches(void (*add) (int cacheid, uint32 hash));
-extern char *kyber_capture_coarse(MemoryContext cxt);
+extern char *kyber_capture_coarse(MemoryContext cxt, Oid filtered);
+extern int	kyber_capture_whole_rels(bool rescanned, Oid **relids);
+extern bool kyber_capture_whole(Oid relid);
 
 /* Hybrid qpqual + SSI WatchLock filter for Gear 2 Commit Ring tuples (zero catalog reads during ring decode) */
 typedef struct KyberQualTerm

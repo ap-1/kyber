@@ -18,6 +18,15 @@ export async function liveSkip(url: string | undefined): Promise<string | false>
 }
 
 /**
+ * Whether the worker reads commits from Postgres's commit ring (Gear 2: a Postgres patched with patches/postgres-18-kyber-core.patch), where every old
+ * row is whole, a query hears a commit by what its last run locked and the keys its held rows hold, and no check runs between changes.
+ */
+export async function onRing(sql: Postgres): Promise<boolean> {
+  const [{ core, mode }] = (await sql.query<{ core: string; mode: string | null }>("select kyber.core_info() as core, current_setting('kyber.core_mode', true) as mode")) as [{ core: string; mode: string | null }];
+  return JSON.parse(core).core_hooks === true && mode !== "logical";
+}
+
+/**
  * Drops a test's database. Its worker's active slot keeps DROP DATABASE out even WITH (FORCE): preloaded, a hook stops the
  * worker first; without the preload there is no hook, and closing the database to connections is what ends it.
  */
