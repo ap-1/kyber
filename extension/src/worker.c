@@ -12731,7 +12731,9 @@ feed_as_of(LiveQuery *q, Snapshot snap)
 		pfree(q->xip);
 	q->nxip = snap->xcnt;
 	q->xip = palloc(sizeof(TransactionId) * Max(snap->xcnt, 1));
-	memcpy(q->xip, snap->xip, sizeof(TransactionId) * snap->xcnt);
+	/* A snapshot with nothing in progress may have no array at all. */
+	if (snap->xcnt > 0)
+		memcpy(q->xip, snap->xip, sizeof(TransactionId) * snap->xcnt);
 	MemoryContextSwitchTo(o);
 }
 
@@ -13688,8 +13690,12 @@ feed_turn(LiveQuery *q, Snapshot snap, MemoryContext batch, bool *wrote)
 				int			last = f->nbounds - 1;
 
 				lower = palloc(sizeof(FeedPos));
-				memcpy(lower->sort, &f->boundsort[last * f->nsort], sizeof(Datum) * f->nsort);
-				memcpy(lower->nulls, &f->boundnull[last * f->nsort], sizeof(bool) * f->nsort);
+				/* In its key's order a feed has no sort values, and no arrays for them. */
+				if (f->nsort > 0)
+				{
+					memcpy(lower->sort, &f->boundsort[last * f->nsort], sizeof(Datum) * f->nsort);
+					memcpy(lower->nulls, &f->boundnull[last * f->nsort], sizeof(bool) * f->nsort);
+				}
 				memcpy(lower->key, &f->boundvals[last * nkeys], sizeof(Datum) * nkeys);
 			}
 
