@@ -3,6 +3,7 @@
 // Drizzle's classes are told apart by the kinds they declare under Symbol.for("drizzle:entityKind"),
 // as drizzle-orm's own `is()` tells them apart, and a Kysely select by what kybersql/kysely recorded
 // when it compiled the select.
+import type { FeedOptions } from "./feed.ts";
 import type { WatchOptions } from "./live.ts";
 
 /** A Drizzle select: `db.select()…`, `db.selectDistinct()…` or a set operation, as drizzle-orm 0.45 declares it. */
@@ -74,6 +75,12 @@ type Placeholders<Q> = Q extends DrizzleSelect<unknown> | DrizzleRelational<unkn
 export type OrmArgs<Q> = OrmList<Q> extends true
   ? [options?: WatchOptions<OrmResult<Q>, true> & Ordered & Placeholders<Q>]
   : [options?: WatchOptions<OrmResult<Q>, false> & Placeholders<Q>];
+
+/** A row of an ORM query whose result is a list. */
+export type OrmRow<Q> = OrmResult<Q> extends readonly (infer R)[] ? R : never;
+
+/** The options `feed` takes for an ORM query. */
+export type OrmFeedArgs<Q> = [options?: FeedOptions<OrmRow<Q>> & Placeholders<Q>];
 
 /** How rows the client read become an ORM query's result. */
 export interface Selection {

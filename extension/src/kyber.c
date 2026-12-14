@@ -82,6 +82,7 @@ int			kyber_decode_pause = 0;
 bool		kyber_catching_up = false;
 /* How many probes, after the worker starts or reloads, find a query they were to work out off the path, as a run earlier in the batch can leave it, and give way. */
 int			kyber_probe_faults = 0;
+int			kyber_feed_faults = 0;
 /* How many secondary probes, after the worker starts or reloads, raise an error while the nested capture frame is pushed. */
 int			kyber_sec_probe_faults = 0;
 /* How long, in ms, a check waits after it counts the invalidations it has taken in, before its run: an invalidation that meets the check, made certain. */
@@ -223,6 +224,10 @@ _PG_init(void)
 							"A build for tests only: how many probes of two or more queries, after the worker starts or reloads, find one of them off the path and give way.",
 							"Takes a query off the delta path in the middle of a batch on purpose, as a run that keeps no seed does. Never in a release build.",
 							&kyber_probe_faults, 0, 0, PG_INT32_MAX, PGC_SUSET, GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE, NULL, NULL, NULL);
+	DefineCustomIntVariable("kyber.feed_faults",
+							"A build for tests only: how many changes, after the worker starts or reloads, a live feed's decoding test raises an error on, as a value that no longer reads would.",
+							"Exercises the error a feed's decoding stops, which no test can raise otherwise. Never in a release build.",
+							&kyber_feed_faults, 0, 0, PG_INT32_MAX, PGC_SUSET, GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE, NULL, NULL, NULL);
 	DefineCustomIntVariable("kyber.sec_probe_faults",
 							"A build for tests only: how many secondary probes, after the worker starts or reloads, raise an error while the nested capture frame is pushed.",
 							"Exercises nested capture unwinding on secondary-probe error. Never in a release build.",

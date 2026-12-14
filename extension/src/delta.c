@@ -42,6 +42,7 @@
 #include "nodes/pathnodes.h"
 #include "optimizer/clauses.h"
 #include "optimizer/optimizer.h"
+#include "parser/parse_clause.h"
 #include "parser/parse_coerce.h"
 #include "parser/parsetree.h"
 #include "storage/lmgr.h"
@@ -196,6 +197,22 @@ struct DeltaPlan
 	int			null_params;
 	uint32		null_mask;
 	int			input_params;
+	/* A feed's: the statement over a range of keys in its index's order (kyber_range_stmt), each bounds' variant planned beside the generic plan, and the index's comparisons (kyber_delta_key_cmp) */
+	MemoryContext range_cxt[8];
+	PlannedStmt *range_stmt[8];
+	int			range_generation[8];
+	int			range_params[8];
+	bool		keycmp_ready;
+	FmgrInfo	keycmp[INDEX_MAX_KEYS];	/* by the index's columns, in its order */
+	Oid			keycmpcoll[INDEX_MAX_KEYS];
+	int			keycmpat[INDEX_MAX_KEYS];	/* each index column's place among keyatts */
+	/* A feed's order, its statement's sort values and then its key (kyber_delta_ready_order): the column of the driving table each sort value is, where a changed tuple holds it, and their binary forms, which a bound's text holds */
+	bool		order_ready;
+	AttrNumber *sortatt;		/* 0 where a tuple does not say the value */
+	FmgrInfo   *sortsend;
+	FmgrInfo   *sortrecv;
+	Oid		   *sortioparam;
+	bool		keydesc;		/* the key breaks ties in the last sort value's direction: descending after a descending one */
 };
 
 /* A plan's probe made ready for a batch: what the merge compares by, and how a change's key is made. */
@@ -310,6 +327,7 @@ kyber_change_bytes(void)
 
 /* Forward declarations for eager keysend setup in classify(). */
 static void ready_keysend(DeltaPlan *p);
+static void ready_keycmp(DeltaPlan *p);
 static void ready_sec_keysend(DeltaPlan *p, DeltaSecondary *sec);
 
 /* A table whose every change reaches the decoder: a logged one, or an unlogged one with kyber.track's triggers (track.c), whose rows come whole. */
@@ -3862,6 +3880,27 @@ kyber_maintain_stmt(DeltaPlan *p, SPIPlanPtr plan, int nparams, uint32 nulls)
 	return *held;
 }
 
+/* The statement's sort comparators, made once, in a transaction. */
+static void
+ready_order_ssup(DeltaPlan *p)
+{
+	MemoryContext old;
+	int			i;
+
+	if (p->order != NULL)
+		return;
+	old = MemoryContextSwitchTo(p->cxt);
+	p->order = palloc0(sizeof(SortSupportData) * Max(p->nsort, 1));
+	for (i = 0; i < p->nsort; i++)
+	{
+		p->order[i].ssup_cxt = p->cxt;
+		p->order[i].ssup_collation = p->sortcoll[i];
+		p->order[i].ssup_nulls_first = p->nullsfirst[i];
+		PrepareSortSupportFromOrderingOp(p->sortop[i], &p->order[i]);
+	}
+	MemoryContextSwitchTo(old);
+}
+
 /* The order a run's rows came in is total by the statement's own: each sorts strictly after the one before. */
 bool
 kyber_delta_rows_ordered(DeltaPlan *p, int nrows, Datum *sort, bool *sortnull)
@@ -3871,20 +3910,7 @@ kyber_delta_rows_ordered(DeltaPlan *p, int nrows, Datum *sort, bool *sortnull)
 	/* A multiset has no order to tell rows apart by. */
 	if (p->nsort == 0)
 		return true;
-	if (p->order == NULL)
-	{
-		MemoryContext old = MemoryContextSwitchTo(p->cxt);
-
-		p->order = palloc0(sizeof(SortSupportData) * p->nsort);
-		for (i = 0; i < p->nsort; i++)
-		{
-			p->order[i].ssup_cxt = p->cxt;
-			p->order[i].ssup_collation = p->sortcoll[i];
-			p->order[i].ssup_nulls_first = p->nullsfirst[i];
-			PrepareSortSupportFromOrderingOp(p->sortop[i], &p->order[i]);
-		}
-		MemoryContextSwitchTo(old);
-	}
+	ready_order_ssup(p);
 	for (i = 1; i < nrows; i++)
 	{
 		int			cmp = 0;
@@ -3970,6 +3996,12 @@ kyber_keyset_add(KyberKeySet *s, const char *key)
 	keyset_put(s, key);
 	s->n++;
 	return false;
+}
+
+uint64
+kyber_delta_key_hash(const char *key)
+{
+	return key_hash64(key);
 }
 
 /* A sort value that outlives the tuple it came from: nothing of it is left in TOAST. */
@@ -5632,4 +5664,799 @@ placed:
 	pfree(gone);
 	pfree(stays);
 	return true;
+}
+
+/*
+ * A feed in its statement's order: its rows by the statement's ORDER BY, each sort value compared by its
+ * own operator and collation with nulls where the statement puts them, ties broken by the key in the last
+ * sort value's direction, so that the order is total whatever the statement's. A bound is a row's place
+ * in it, its sort values and its key; the client holds it as text and never compares.
+ */
+
+/* An ordering operator's btree family and input type, and whether it sorts descending. */
+static bool
+ordering_op(Oid opno, Oid *opfamily, Oid *opcintype, bool *desc)
+{
+#if PG_VERSION_NUM >= 180000
+	CompareType cmp;
+
+	if (!get_ordering_op_properties(opno, opfamily, opcintype, &cmp))
+		return false;
+	*desc = cmp == COMPARE_GT;
+#else
+	int16		strategy;
+
+	if (!get_ordering_op_properties(opno, opfamily, opcintype, &strategy))
+		return false;
+	*desc = strategy == BTGreaterStrategyNumber;
+#endif
+	return true;
+}
+
+/* The driving table's column an expression of the classified query is, as it is; 0 for anything else. */
+static AttrNumber
+order_var(DeltaPlan *p, Query *q, Expr *e)
+{
+	Var		   *v = (Var *) e;
+
+	if (p->outer != 0 || p->outer_cte != 0 || !IsA(e, Var) || v->varno != p->rtindex || v->varlevelsup != 0 || v->varattno <= 0)
+		return 0;
+	if (rt_fetch(p->rtindex, q->rtable)->rtekind != RTE_RELATION)
+		return 0;
+	return v->varattno;
+}
+
+/*
+ * Makes a feed's order ready, in a transaction: the statement's comparators, the column of the driving
+ * table each sort value is where a changed tuple holds it as it is, and the binary forms a bound's text
+ * holds. Decoding reads a sort value off a tuple only where its type is built in, or an enum, and its
+ * operator built in, so that comparing it there runs no function of the database's own; a value it
+ * cannot read sends the change to a probe. Returns why a feed cannot take the order, or NULL.
+ */
+const char *
+kyber_delta_ready_order(DeltaPlan *p)
+{
+	MemoryContext old;
+	ListCell   *lc;
+	Oid			opfamily;
+	Oid			opcintype;
+	int			i = 0;
+
+	if (p->order_ready || p->nsort == 0)
+		return NULL;
+	ready_order_ssup(p);
+	ready_keycmp(p);
+	ready_keysend(p);
+	ready_keyrecv(p);
+	old = MemoryContextSwitchTo(p->cxt);
+	p->sortatt = palloc0(sizeof(AttrNumber) * p->nsort);
+	p->sortsend = palloc0(sizeof(FmgrInfo) * p->nsort);
+	p->sortrecv = palloc0(sizeof(FmgrInfo) * p->nsort);
+	p->sortioparam = palloc0(sizeof(Oid) * p->nsort);
+	MemoryContextSwitchTo(old);
+	foreach(lc, p->query->sortClause)
+	{
+		SortGroupClause *sc = lfirst_node(SortGroupClause, lc);
+		TargetEntry *tle = get_sortgroupclause_tle(sc, p->query->targetList);
+		Oid			type = exprType((Node *) tle->expr);
+		Oid			base = getBaseType(type);
+		int16		len;
+		bool		byval;
+		char		align;
+		char		delim;
+		Oid			ioparam;
+		Oid			send;
+		Oid			recv;
+		AttrNumber	att;
+
+		if (i >= p->nsort)
+			break;
+		get_type_io_data(type, IOFunc_send, &len, &byval, &align, &delim, &ioparam, &send);
+		get_type_io_data(type, IOFunc_receive, &len, &byval, &align, &delim, &ioparam, &recv);
+		if (!OidIsValid(send) || !OidIsValid(recv))
+			return "a live feed's ORDER BY values each have a binary form, which the bound of what is loaded is written in";
+		fmgr_info_cxt(send, &p->sortsend[i], p->cxt);
+		fmgr_info_cxt(recv, &p->sortrecv[i], p->cxt);
+		p->sortioparam[i] = ioparam;
+		att = order_var(p, p->query, tle->expr);
+#ifdef ATTRIBUTE_GENERATED_VIRTUAL
+		/* A virtual generated column is computed as it is read: a tuple holds no value of it. */
+		if (att > 0 && TupleDescAttr(p->desc, att - 1)->attgenerated == ATTRIBUTE_GENERATED_VIRTUAL)
+			att = 0;
+#endif
+		if (att > 0 && (base < FirstNormalObjectId || type_is_enum(base)) && p->sortop[i] < FirstNormalObjectId)
+			p->sortatt[i] = att;
+		i++;
+	}
+	if (!ordering_op(p->sortop[p->nsort - 1], &opfamily, &opcintype, &p->keydesc))
+		return "a live feed's ORDER BY sorts by btree operators";
+	p->order_ready = true;
+	return NULL;
+}
+
+/* Two places in a feed's order, each its sort values and then its key's columns in the order of their numbers. */
+int
+kyber_delta_pos_cmp(DeltaPlan *p, const Datum *asort, const bool *anull, const Datum *akey, const Datum *bsort, const bool *bnull, const Datum *bkey)
+{
+	int			i;
+	int			c;
+
+	Assert(p->nsort == 0 || p->order_ready);
+	for (i = 0; i < p->nsort; i++)
+	{
+		c = ApplySortComparator(asort[i], anull[i], bsort[i], bnull[i], &p->order[i]);
+		if (c != 0)
+			return c < 0 ? -1 : 1;
+	}
+	c = kyber_delta_key_cmp(p, akey, bkey);
+	return p->keydesc ? -c : c;
+}
+
+/* A tuple's sort values, borrowed from it. False where one is not a column it holds as it is (an expression, a type decoding does not compare, an unchanged value stored out of line), or is longer than KYBER_DECODE_SORT_BYTES. */
+bool
+kyber_delta_tuple_sort_values(DeltaPlan *p, HeapTuple tuple, TupleDesc desc, Datum *values, bool *nulls)
+{
+	int			i;
+
+	Assert(p->order_ready);
+	for (i = 0; i < p->nsort; i++)
+	{
+		AttrNumber	att = p->sortatt[i];
+
+		if (att == 0)
+			return false;
+		values[i] = heap_getattr(tuple, att, desc, &nulls[i]);
+		/* A value out of line, or one long enough that comparing it would hold up every live query's decoding. */
+		if (!nulls[i] && TupleDescAttr(desc, att - 1)->attlen == -1 &&
+			(VARATT_IS_EXTERNAL(DatumGetPointer(values[i])) || VARSIZE_ANY(DatumGetPointer(values[i])) > KYBER_DECODE_SORT_BYTES))
+			return false;
+	}
+	return true;
+}
+
+/* A place as a bound's text: each sort value's binary form, written as a key writes a column, or `n` for a null, and then the key. */
+char *
+kyber_delta_pos_text(DeltaPlan *p, const Datum *sort, const bool *nulls, const char *key)
+{
+	StringInfoData s;
+	int			i;
+
+	Assert(p->order_ready);
+	initStringInfo(&s);
+	for (i = 0; i < p->nsort; i++)
+	{
+		if (nulls[i])
+			appendStringInfoChar(&s, 'n');
+		else
+			append_key_value(&s, &p->sortsend[i], sort[i]);
+	}
+	appendStringInfoString(&s, key);
+	return s.data;
+}
+
+/* A bound's text read back, in current memory: false where it is not one this order writes. */
+bool
+kyber_delta_pos_read(DeltaPlan *p, const char *text, Datum *sort, bool *nulls, Datum *key)
+{
+	const char *s = text;
+	int			i;
+
+	Assert(p->order_ready);
+	for (i = 0; i < p->nsort; i++)
+	{
+		char	   *colon = NULL;
+		unsigned long hexlen;
+		StringInfoData buf;
+
+		if (*s == 'n')
+		{
+			nulls[i] = true;
+			sort[i] = (Datum) 0;
+			s++;
+			continue;
+		}
+		if (*s < '0' || *s > '9')
+			return false;
+		hexlen = strtoul(s, &colon, 10);
+		if (colon == NULL || *colon != ':' || (hexlen & 1) != 0 || strlen(colon + 1) < hexlen)
+			return false;
+		s = colon + 1;
+		initStringInfo(&buf);
+		enlargeStringInfo(&buf, (int) (hexlen / 2) + 1);
+		if (hexlen > 0)
+			buf.len = (int) hex_decode(s, hexlen, buf.data);
+		buf.data[buf.len] = '\0';
+		buf.cursor = 0;
+		sort[i] = ReceiveFunctionCall(&p->sortrecv[i], &buf, p->sortioparam[i], -1);
+		nulls[i] = false;
+		if (buf.cursor != buf.len)
+			return false;
+		pfree(buf.data);
+		s += hexlen;
+	}
+	return kyber_delta_decode_key(p, s, key);
+}
+
+/* A sort value's type, as a row's sort values hold it. */
+void
+kyber_delta_sort_type(DeltaPlan *p, int i, Oid *type, int16 *len, bool *byval)
+{
+	int			col = p->sortcol[i];
+
+	*type = p->target_type[col];
+	*len = p->target_len[col];
+	*byval = p->target_byval[col];
+}
+
+/* One column of a feed's order, as a range's conditions compare it: a sort value, or a column of the key. */
+typedef struct OrderCol
+{
+	Expr	   *x;				/* the row's value */
+	Oid			type;			/* the bounds' parameters' */
+	int			slot;			/* its parameter's place in a bound's */
+	Oid			opfamily;
+	Oid			opcintype;
+	bool		desc;
+	Oid			coll;
+	bool		nullable;
+	bool		nulls_first;
+} OrderCol;
+
+static Expr *
+order_param(OrderCol *c, int paramid)
+{
+	Param	   *param = makeNode(Param);
+
+	param->paramkind = PARAM_EXTERN;
+	param->paramid = paramid;
+	param->paramtype = c->type;
+	param->paramtypmod = -1;
+	param->paramcollid = type_is_collatable(c->type) ? c->coll : InvalidOid;
+	param->location = -1;
+	return (Expr *) param;
+}
+
+/* `l op r` by the column's operator of this strategy. */
+static Expr *
+order_op(OrderCol *c, int strategy, Expr *l, Expr *r)
+{
+	Oid			op = get_opfamily_member(c->opfamily, c->opcintype, c->opcintype, strategy);
+	OpExpr	   *e;
+
+	if (!OidIsValid(op))
+		elog(ERROR, "kyber: no operator of strategy %d in a feed's order", strategy);
+	l = copyObject(l);
+	r = copyObject(r);
+	if (c->type != c->opcintype && !IsPolymorphicType(c->opcintype))
+	{
+		l = (Expr *) makeRelabelType(l, c->opcintype, -1, c->coll, COERCE_IMPLICIT_CAST);
+		r = (Expr *) makeRelabelType(r, c->opcintype, -1, c->coll, COERCE_IMPLICIT_CAST);
+	}
+	e = (OpExpr *) make_opclause(op, BOOLOID, false, l, r, InvalidOid, c->coll);
+	set_opfuncid(e);
+	return (Expr *) e;
+}
+
+static Expr *
+order_null(Expr *e, bool isnull)
+{
+	NullTest   *n = makeNode(NullTest);
+
+	n->arg = copyObject(e);
+	n->nulltesttype = isnull ? IS_NULL : IS_NOT_NULL;
+	n->argisrow = false;
+	n->location = -1;
+	return (Expr *) n;
+}
+
+/* The row's value strictly after the bound's `v` in the column's order (`after`), or strictly before it. */
+static Expr *
+order_beyond(OrderCol *c, Expr *v, bool after)
+{
+	/* Ascending, a value after another is greater; descending, less. */
+	int			s = after != c->desc ? BTGreaterStrategyNumber : BTLessStrategyNumber;
+	Expr	   *cmp = order_op(c, s, c->x, v);
+
+	if (!c->nullable)
+		return cmp;
+	/* Nulls first: no null is after a bound, and every value is after a null bound; nulls last, the reverse. */
+	if (c->nulls_first == after)
+		return make_andclause(list_make2(order_null(c->x, false), make_orclause(list_make2(order_null(v, true), cmp))));
+	return make_andclause(list_make2(order_null(v, false), make_orclause(list_make2(order_null(c->x, true), cmp))));
+}
+
+static Expr *
+order_same(OrderCol *c, Expr *v)
+{
+	Expr	   *cmp = order_op(c, BTEqualStrategyNumber, c->x, v);
+
+	if (!c->nullable)
+		return cmp;
+	return make_orclause(list_make2(make_andclause(list_make2(order_null(c->x, true), order_null(v, true))), cmp));
+}
+
+/*
+ * The row's place strictly after the bound's (`after`), or before it, or at it too (`or_same`). Where
+ * every column holds no null and runs one way, one row comparison, which a btree scan takes as one
+ * bound; else each column in turn, equal up to it and beyond at it, with the first column's own bound
+ * beside them where it holds no null, for an index on it to start from.
+ */
+static Expr *
+order_qual(OrderCol *cols, int ncols, Expr **v, bool after, bool or_same)
+{
+	bool		uniform = true;
+	List	   *any = NIL;
+	int			i;
+	int			j;
+
+	for (i = 0; i < ncols; i++)
+		if (cols[i].nullable || cols[i].desc != cols[0].desc)
+			uniform = false;
+	if (uniform)
+	{
+		/* Ascending, after is greater; descending, less. */
+		bool		greater = after != cols[0].desc;
+		int			s = greater ? (after || !or_same ? BTGreaterStrategyNumber : BTGreaterEqualStrategyNumber) : (after || !or_same ? BTLessStrategyNumber : BTLessEqualStrategyNumber);
+		RowCompareExpr *rc;
+
+		if (ncols == 1)
+			return order_op(&cols[0], s, cols[0].x, v[0]);
+		rc = makeNode(RowCompareExpr);
+#if PG_VERSION_NUM >= 180000
+		rc->cmptype = s == BTGreaterStrategyNumber ? COMPARE_GT : s == BTGreaterEqualStrategyNumber ? COMPARE_GE : s == BTLessStrategyNumber ? COMPARE_LT : COMPARE_LE;
+#else
+		rc->rctype = s == BTGreaterStrategyNumber ? ROWCOMPARE_GT : s == BTGreaterEqualStrategyNumber ? ROWCOMPARE_GE : s == BTLessStrategyNumber ? ROWCOMPARE_LT : ROWCOMPARE_LE;
+#endif
+		for (i = 0; i < ncols; i++)
+		{
+			OpExpr	   *e = (OpExpr *) order_op(&cols[i], s, cols[i].x, v[i]);
+
+			rc->opnos = lappend_oid(rc->opnos, e->opno);
+			rc->opfamilies = lappend_oid(rc->opfamilies, cols[i].opfamily);
+			rc->inputcollids = lappend_oid(rc->inputcollids, cols[i].coll);
+			rc->largs = lappend(rc->largs, linitial(e->args));
+			rc->rargs = lappend(rc->rargs, lsecond(e->args));
+		}
+		return (Expr *) rc;
+	}
+	for (i = 0; i < ncols; i++)
+	{
+		List	   *all = NIL;
+
+		for (j = 0; j < i; j++)
+			all = lappend(all, order_same(&cols[j], v[j]));
+		all = lappend(all, order_beyond(&cols[i], v[i], after));
+		any = lappend(any, make_ands_explicit(all));
+	}
+	if (or_same)
+	{
+		List	   *all = NIL;
+
+		for (j = 0; j < ncols; j++)
+			all = lappend(all, order_same(&cols[j], v[j]));
+		any = lappend(any, make_ands_explicit(all));
+	}
+	if (!cols[0].nullable)
+	{
+		/* The first column at or beyond the bound's, which the rest only narrow. */
+		bool		greater = after != cols[0].desc;
+		Expr	   *start = order_op(&cols[0], greater ? BTGreaterEqualStrategyNumber : BTLessEqualStrategyNumber, cols[0].x, v[0]);
+
+		return make_andclause(list_make2(start, make_orclause(any)));
+	}
+	return make_orclause(any);
+}
+
+/* A sort clause run the other way: its commuted operator, its nulls at the other end. */
+static void
+order_reverse(SortGroupClause *sc)
+{
+	sc->sortop = get_commutator(sc->sortop);
+	if (!OidIsValid(sc->sortop))
+		elog(ERROR, "kyber: a feed's sort operator has no commutator");
+	sc->nulls_first = !sc->nulls_first;
+#if PG_VERSION_NUM >= 180000
+	sc->reverse_sort = !sc->reverse_sort;
+#endif
+}
+
+/*
+ * A copy of the classified query over a range of its feed's order (kyber_range_stmt): its own ORDER BY
+ * and then the key, reversed for the rows before a bound, and the bounds' conditions. They are the first
+ * security conditions on the driving table where every column of the order is one of its columns, as a
+ * key's are, so that an index on them serves under a policy too; else they are in its WHERE.
+ */
+static void
+order_range(DeltaPlan *p, Query *q, int nparams, int bounds)
+{
+	int			width = p->nsort + p->nkeys;
+	OrderCol   *cols = palloc0(sizeof(OrderCol) * width);
+	Expr	  **lo = palloc0(sizeof(Expr *) * width);
+	Expr	  **hi = palloc0(sizeof(Expr *) * width);
+	List	   *quals = NIL;
+	List	   *sort = NIL;
+	bool		vars = true;
+	bool		keydesc;
+	Relation	index;
+	Index		ref = 0;
+	ListCell   *lc;
+	Oid			f;
+	Oid			t;
+	int			i;
+	int			k;
+
+	append_extra_targets(p, q, true);
+	if (!ordering_op(p->sortop[p->nsort - 1], &f, &t, &keydesc))
+		elog(ERROR, "kyber: a feed's ORDER BY sorts by a btree operator");
+	for (i = 0; i < p->nsort; i++)
+	{
+		TargetEntry *tle = list_nth_node(TargetEntry, q->targetList, p->sortcol[i]);
+		OrderCol   *c = &cols[i];
+		AttrNumber	att = order_var(p, q, tle->expr);
+
+		c->x = tle->expr;
+		c->type = exprType((Node *) tle->expr);
+		c->slot = i;
+		if (!ordering_op(p->sortop[i], &c->opfamily, &c->opcintype, &c->desc))
+			elog(ERROR, "kyber: a feed's ORDER BY sorts by a btree operator");
+		c->coll = p->sortcoll[i];
+		c->nulls_first = p->nullsfirst[i];
+		c->nullable = att == 0 || !TupleDescAttr(p->desc, att - 1)->attnotnull;
+		vars &= att > 0;
+	}
+	index = index_open(p->keyindex, AccessShareLock);
+	for (k = 0; k < p->nkeys; k++)
+	{
+		AttrNumber	att = index->rd_index->indkey.values[k];
+		OrderCol   *c = &cols[p->nsort + k];
+		int			at;
+
+		for (at = 0; p->keyatts[at] != att; at++)
+			;
+		c->x = list_nth_node(TargetEntry, q->targetList, p->keycols[at])->expr;
+		c->type = p->keytypes[at];
+		c->slot = p->nsort + at;
+		c->opfamily = index->rd_opfamily[k];
+		c->opcintype = index->rd_opcintype[k];
+		c->desc = keydesc;
+		c->coll = index->rd_indcollation[k];
+		c->nullable = false;
+		vars &= order_var(p, q, c->x) > 0;
+	}
+	for (i = 0; i < width; i++)
+	{
+		lo[i] = order_param(&cols[i], nparams + cols[i].slot + 1);
+		hi[i] = order_param(&cols[i], nparams + width + cols[i].slot + 1);
+	}
+	if (bounds & 1)
+		quals = lappend(quals, order_qual(cols, width, lo, true, false));
+	if (bounds & 2)
+		quals = lappend(quals, order_qual(cols, width, hi, false, (bounds & 4) == 0));
+	if (quals != NIL)
+	{
+		if (vars)
+		{
+			RangeTblEntry *rte = rt_fetch(p->rtindex, q->rtable);
+
+			rte->securityQuals = lcons(make_ands_explicit(quals), rte->securityQuals);
+		}
+		else
+			q->jointree->quals = (Node *) make_ands_explicit(q->jointree->quals ? lcons(q->jointree->quals, quals) : quals);
+	}
+	/* Its own order, then the key's, which breaks every tie. */
+	foreach(lc, q->targetList)
+		ref = Max(ref, lfirst_node(TargetEntry, lc)->ressortgroupref);
+	foreach(lc, q->sortClause)
+		sort = lappend(sort, copyObject(lfirst(lc)));
+	for (k = 0; k < p->nkeys; k++)
+	{
+		OrderCol   *c = &cols[p->nsort + k];
+		TargetEntry *tle;
+		SortGroupClause *sc = makeNode(SortGroupClause);
+		int			at;
+
+		for (at = 0; p->keyatts[at] != index->rd_index->indkey.values[k]; at++)
+			;
+		tle = list_nth_node(TargetEntry, q->targetList, p->keycols[at]);
+		sc->sortop = get_opfamily_member(c->opfamily, c->opcintype, c->opcintype, keydesc ? BTGreaterStrategyNumber : BTLessStrategyNumber);
+		sc->eqop = get_opfamily_member(c->opfamily, c->opcintype, c->opcintype, BTEqualStrategyNumber);
+		if (!OidIsValid(sc->sortop) || !OidIsValid(sc->eqop))
+			elog(ERROR, "kyber: no ordering in the replica identity's operator family");
+		/* Ordered by already, by the same operator: nothing to add. */
+		if (tle->ressortgroupref != 0 && targetIsInSortList(tle, sc->sortop, q->sortClause))
+		{
+			pfree(sc);
+			continue;
+		}
+		if (tle->ressortgroupref == 0)
+			tle->ressortgroupref = ++ref;
+		sc->tleSortGroupRef = tle->ressortgroupref;
+		sc->nulls_first = keydesc;
+#if PG_VERSION_NUM >= 180000
+		sc->reverse_sort = keydesc;
+#endif
+		sc->hashable = false;
+		sort = lappend(sort, sc);
+	}
+	index_close(index, AccessShareLock);
+	if (bounds & 4)
+		foreach(lc, sort)
+			order_reverse(lfirst_node(SortGroupClause, lc));
+	q->sortClause = sort;
+}
+
+/*
+ * A feed's statement over a range of its order: its rows after `$lo` and at or before `$hi`, in that
+ * order, at most `$limit` of them. Its order is the statement's ORDER BY and then its key (order_range),
+ * or with no ORDER BY its key's, whose bounds are added as the first security condition on the driving
+ * table, as a probe's key is. `bounds` says which bounds it has (1 the lower, 2 the upper; 4 the rows
+ * below the upper, last first, for the row a key follows). The parameters follow the statement's own: the
+ * lower bound's sort values and then its key's columns, each key in the order of their numbers as keys
+ * are written, the upper's likewise, then the limit, an int8, NULL for none. Every column of the key is
+ * among its targets, the classification says, so each row says its key.
+ */
+static Expr *
+range_qual(DeltaPlan *p, Relation index, int nparams, bool upper, bool strict)
+{
+	List	   *largs = NIL;
+	List	   *rargs = NIL;
+	List	   *opnos = NIL;
+	List	   *opfamilies = NIL;
+	List	   *colls = NIL;
+	int			strategy = upper ? (strict ? BTLessStrategyNumber : BTLessEqualStrategyNumber) : BTGreaterStrategyNumber;
+	int			k;
+
+	for (k = 0; k < p->nkeys; k++)
+	{
+		AttrNumber	att = index->rd_index->indkey.values[k];
+		Oid			opctype = index->rd_opcintype[k];
+		Oid			coll = index->rd_indcollation[k];
+		Form_pg_attribute a = TupleDescAttr(p->desc, att - 1);
+		Oid			op = get_opfamily_member(index->rd_opfamily[k], opctype, opctype, strategy);
+		Param	   *param = makeNode(Param);
+		Expr	   *left = (Expr *) makeVar(p->rtindex, att, a->atttypid, a->atttypmod, a->attcollation, 0);
+		Expr	   *right;
+		int			at;
+
+		if (!OidIsValid(op))
+			elog(ERROR, "kyber: no ordering in the replica identity's operator family");
+		for (at = 0; p->keyatts[at] != att; at++)
+			;
+		param->paramkind = PARAM_EXTERN;
+		param->paramid = nparams + (upper ? p->nkeys : 0) + at + 1;
+		param->paramtype = a->atttypid;
+		param->paramtypmod = -1;
+		param->paramcollid = a->attcollation;
+		param->location = -1;
+		right = (Expr *) param;
+		if (a->atttypid != opctype && !IsPolymorphicType(opctype))
+		{
+			left = (Expr *) makeRelabelType(left, opctype, -1, coll, COERCE_IMPLICIT_CAST);
+			right = (Expr *) makeRelabelType(right, opctype, -1, coll, COERCE_IMPLICIT_CAST);
+		}
+		largs = lappend(largs, left);
+		rargs = lappend(rargs, right);
+		opnos = lappend_oid(opnos, op);
+		opfamilies = lappend_oid(opfamilies, index->rd_opfamily[k]);
+		colls = lappend_oid(colls, coll);
+	}
+	if (p->nkeys == 1)
+	{
+		OpExpr	   *cmp = (OpExpr *) make_opclause(linitial_oid(opnos), BOOLOID, false, linitial(largs), linitial(rargs), InvalidOid, linitial_oid(colls));
+
+		set_opfuncid(cmp);
+		return (Expr *) cmp;
+	}
+	else
+	{
+		/* A row comparison, in the index's column order: what a btree scan takes as one bound. */
+		RowCompareExpr *rc = makeNode(RowCompareExpr);
+
+#if PG_VERSION_NUM >= 180000
+		rc->cmptype = upper ? (strict ? COMPARE_LT : COMPARE_LE) : COMPARE_GT;
+#else
+		rc->rctype = upper ? (strict ? ROWCOMPARE_LT : ROWCOMPARE_LE) : ROWCOMPARE_GT;
+#endif
+		rc->opnos = opnos;
+		rc->opfamilies = opfamilies;
+		rc->inputcollids = colls;
+		rc->largs = largs;
+		rc->rargs = rargs;
+		return (Expr *) rc;
+	}
+}
+
+PlannedStmt *
+kyber_range_stmt(DeltaPlan *p, SPIPlanPtr plan, int nparams, int bounds)
+{
+	CachedPlanSource *ps = linitial(SPI_plan_get_plan_sources(plan));
+	MemoryContext scratch;
+	MemoryContext old;
+	Query	   *q;
+	RangeTblEntry *rte;
+	PlannedStmt *stmt;
+	Relation	index;
+	List	   *quals = NIL;
+	Param	   *limit;
+	Index		ref = 0;
+	ListCell   *lc;
+	int			k;
+
+	Assert(bounds >= 0 && bounds < 8 && (!(bounds & 4) || (bounds & 2)));
+	if (ps->gplan == NULL)
+		elog(ERROR, "kyber: the statement has no generic plan to read beside");
+	if (p->range_stmt[bounds] && p->range_generation[bounds] == ps->gplan->generation && p->range_params[bounds] == nparams)
+		return p->range_stmt[bounds];
+	if (p->range_cxt[bounds])
+		MemoryContextDelete(p->range_cxt[bounds]);
+	p->range_cxt[bounds] = NULL;
+	p->range_stmt[bounds] = NULL;
+	(void) query_tree_walker(p->query, lock_rels_walker, NULL, QTW_EXAMINE_RTES_BEFORE);
+	scratch = AllocSetContextCreate(CurrentMemoryContext, "kyber range plan", ALLOCSET_DEFAULT_SIZES);
+	old = MemoryContextSwitchTo(scratch);
+	q = copyObject(p->query);
+	if (p->nsort > 0)
+		order_range(p, q, nparams, bounds);
+	else
+	{
+	rte = driving_rte(p, q, NULL);
+	index = index_open(p->keyindex, AccessShareLock);
+	if (bounds & 1)
+		quals = lappend(quals, range_qual(p, index, nparams, false, false));
+	if (bounds & 2)
+		quals = lappend(quals, range_qual(p, index, nparams, true, (bounds & 4) != 0));
+	if (quals != NIL)
+		rte->securityQuals = lcons(make_ands_explicit(quals), rte->securityQuals);
+	append_extra_targets(p, q, false);
+	foreach(lc, q->targetList)
+		ref = Max(ref, lfirst_node(TargetEntry, lc)->ressortgroupref);
+	/* With no ORDER BY, its rows in the key's index order. */
+	q->sortClause = NIL;
+	for (k = 0; k < p->nkeys; k++)
+	{
+		AttrNumber	att = index->rd_index->indkey.values[k];
+		Oid			opctype = index->rd_opcintype[k];
+		SortGroupClause *sc = makeNode(SortGroupClause);
+		TargetEntry *tle;
+		int			at;
+
+		for (at = 0; p->keyatts[at] != att; at++)
+			;
+		tle = list_nth_node(TargetEntry, q->targetList, p->keycols[at]);
+		if (tle->ressortgroupref == 0)
+			tle->ressortgroupref = ++ref;
+		sc->tleSortGroupRef = tle->ressortgroupref;
+		sc->sortop = get_opfamily_member(index->rd_opfamily[k], opctype, opctype, (bounds & 4) ? BTGreaterStrategyNumber : BTLessStrategyNumber);
+		sc->eqop = get_opfamily_member(index->rd_opfamily[k], opctype, opctype, BTEqualStrategyNumber);
+		sc->nulls_first = (bounds & 4) != 0;
+#if PG_VERSION_NUM >= 180000
+		/* From Postgres 18 a clause says itself that its operator is a greater-than, or the planner sorts by the family's less-than. */
+		sc->reverse_sort = (bounds & 4) != 0;
+#endif
+		sc->hashable = false;
+		if (!OidIsValid(sc->sortop) || !OidIsValid(sc->eqop))
+			elog(ERROR, "kyber: no ordering in the replica identity's operator family");
+		q->sortClause = lappend(q->sortClause, sc);
+	}
+	index_close(index, AccessShareLock);
+	}
+	limit = makeNode(Param);
+	limit->paramkind = PARAM_EXTERN;
+	limit->paramid = nparams + 2 * (p->nsort + p->nkeys) + 1;
+	limit->paramtype = INT8OID;
+	limit->paramtypmod = -1;
+	limit->paramcollid = InvalidOid;
+	limit->location = -1;
+	q->limitCount = (Node *) limit;
+	q->limitOffset = NULL;
+	q->limitOption = LIMIT_OPTION_COUNT;
+	stmt = plan_probe(q, ps->query_string);
+	p->range_cxt[bounds] = AllocSetContextCreate(p->cxt, "kyber range", ALLOCSET_SMALL_SIZES);
+	MemoryContextSwitchTo(p->range_cxt[bounds]);
+	p->range_stmt[bounds] = copyObject(stmt);
+	p->range_generation[bounds] = ps->gplan->generation;
+	p->range_params[bounds] = nparams;
+	MemoryContextSwitchTo(old);
+	MemoryContextDelete(scratch);
+	return p->range_stmt[bounds];
+}
+
+/* The index's comparison of each of its columns, made once, in a transaction. */
+static void
+ready_keycmp(DeltaPlan *p)
+{
+	Relation	index;
+	int			k;
+
+	if (p->keycmp_ready)
+		return;
+	index = index_open(p->keyindex, AccessShareLock);
+	for (k = 0; k < p->nkeys; k++)
+	{
+		AttrNumber	att = index->rd_index->indkey.values[k];
+		Oid			opctype = index->rd_opcintype[k];
+		Oid			proc = get_opfamily_proc(index->rd_opfamily[k], opctype, opctype, BTORDER_PROC);
+		int			at;
+
+		if (!OidIsValid(proc))
+			elog(ERROR, "kyber: no comparison in the replica identity's operator family");
+		for (at = 0; p->keyatts[at] != att; at++)
+			;
+		fmgr_info_cxt(proc, &p->keycmp[k], p->cxt);
+		p->keycmpcoll[k] = index->rd_indcollation[k];
+		p->keycmpat[k] = at;
+	}
+	index_close(index, AccessShareLock);
+	p->keycmp_ready = true;
+}
+
+/* Makes the comparison ready while a transaction is open, so that decoding can compare keys with no catalog lookup. */
+void
+kyber_delta_ready_keycmp(DeltaPlan *p)
+{
+	ready_keycmp(p);
+}
+
+/* Two keys, each its columns' values in the order of their numbers, compared as the key's index orders them. */
+int
+kyber_delta_key_cmp(DeltaPlan *p, const Datum *a, const Datum *b)
+{
+	int			k;
+
+	Assert(p->keycmp_ready);
+	for (k = 0; k < p->nkeys; k++)
+	{
+		int			at = p->keycmpat[k];
+		int32		c = DatumGetInt32(FunctionCall2Coll(&p->keycmp[k], p->keycmpcoll[k], a[at], b[at]));
+
+		if (c != 0)
+			return c < 0 ? -1 : 1;
+	}
+	return 0;
+}
+
+/*
+ * A tuple's key, its columns' values in the order of their numbers, borrowed from the tuple. False where
+ * the tuple does not hold it: a null, or an unchanged value stored out of line, which the change leaves out.
+ */
+bool
+kyber_delta_tuple_key_values(DeltaPlan *p, HeapTuple tuple, TupleDesc desc, Datum *values)
+{
+	int			k;
+
+	for (k = 0; k < p->nkeys; k++)
+	{
+		bool		isnull;
+		Datum		d = heap_getattr(tuple, p->keyatts[k], desc, &isnull);
+
+		if (isnull || (TupleDescAttr(desc, p->keyatts[k] - 1)->attlen == -1 && VARATT_IS_EXTERNAL(DatumGetPointer(d))))
+			return false;
+		values[k] = d;
+	}
+	return true;
+}
+
+/* The key's columns among the result's (visible or extra), in the order of their numbers. */
+int
+kyber_delta_key_cols(DeltaPlan *p, const int **cols)
+{
+	*cols = p->keycols;
+	return p->nkeys;
+}
+
+/* What a feed asks of a classification beyond the path's: whether its plan has a LIMIT, joins that are probed, or reads through executors of its own. */
+const char *
+kyber_delta_feed_refusal(DeltaPlan *p)
+{
+	if (p->grouped || p->windowed)
+		return "a live feed's statement has no aggregate, GROUP BY or window function: each row it loads is one row of its table, and a change to one row of a group changes the group's";
+	if (p->limit != NULL)
+		return "a live feed's statement has no LIMIT: a feed is every row of its statement, loaded as needed";
+	if (p->nsec > 0)
+		return "a live feed's statement reads one table: a change to a joined table could change rows no change of the driving table names";
+	if (p->capture)
+		return "a live feed's statement reads only its table: its probes start executors of their own, which read what no plan names";
+	if (p->unprobeable)
+		return "a live feed's statement must serve several keys on one executor: its plan needs an executor per key";
+	return NULL;
 }

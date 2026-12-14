@@ -9,6 +9,7 @@ import diagnostics from "node:diagnostics_channel";
 import { type Cancel, execute, type Field, type Link, type PgClient, type PgHandle, type Result, type Typed } from "./client.ts";
 import { Digest } from "./digest.ts";
 import { diff, type Edit, splice, type Splice } from "./diff.ts";
+import { Feed, type FeedOptions, type LiveFeed } from "./feed.ts";
 import type { StandardQueryV1 } from "./standard.ts";
 import { encode } from "./values.ts";
 
@@ -719,6 +720,8 @@ class Subscription<T> {
   frozen: { state: State<T>; value: T } | undefined;
   /** Its groups' identities by their text, for the result now, so that a group starting from it takes another's list where they agree. */
   canon: { state: State<T>; ids: Map<string, string[]> } | undefined;
+  /** A live feed's rows, which its bodies build: a feed has no handles and no result. */
+  feed: Feed<any> | undefined;
 
   constructor(id: number, statement: Statement<T>, as: Subscribed<T>["as"], key: string | undefined) {
     this.id = id;
@@ -858,6 +861,57 @@ export class LiveManager {
     return execute(this.#link.sql, text, params, true);
   }
 
+
+  /**
+   * A live feed of `statement`, once it has started and loaded its first page. A server that routes
+   * live queries to a standby sends feeds to main, whose worker holds what a feed's reads stand on.
+   */
+  async feed<R>(statement: Statement<R[]>, options: FeedOptions<R> & Subscribed<R[]>): Promise<LiveFeed<R>> {
+    if (this.#ended) throw new LiveError("The client ended");
+    const feed = new Feed<R>(statement, options);
+    const server = await this.#start();
+    if (this.#routed && this.#link.with && !this.#onMain) return this.#mainManager().feed(statement, options);
+    const sub = new Subscription(this.#nextId++, statement, options.as, undefined);
+    sub.feed = feed;
+    this.#subs.set(sub.id, sub);
+    feed.attach({
+      read: async (id, limit, until) => (sub.closed ? false : (await this.#start()).feedRead(sub, id, limit, until)),
+      mismatch: async (chunk) => (await this.#start()).feedMismatch(sub, chunk),
+      sync: (o) => this.sync(sub, o?.timeout ?? SYNC_TIMEOUT_MS),
+      awaitTxId: (txid, o) => this.awaitTxId(sub, String(txid), o?.timeout ?? SYNC_TIMEOUT_MS),
+      close: () => this.#closeFeed(sub),
+      reloading: (on) => {
+        sub.resync = on;
+        if (!on) this.#wake();
+      },
+      saw: (txids) => sub.saw(txids),
+    });
+    const abort = () => void feed.close();
+    if (options.signal?.aborted) throw options.signal.reason;
+    options.signal?.addEventListener("abort", abort, { once: true });
+    void server.subscribe(sub).catch((e) => this.#fail(sub, e));
+    try {
+      await feed.started;
+      sub.started = true;
+      sub.status = "live";
+      await feed.loadMore();
+    } catch (e) {
+      options.signal?.removeEventListener("abort", abort);
+      await feed.close().catch(() => {});
+      throw e;
+    }
+    return feed;
+  }
+
+  async #closeFeed(sub: Subscription<any>): Promise<void> {
+    if (sub.closed) return;
+    sub.closed = true;
+    sub.status = "closed";
+    this.#subs.delete(sub.id);
+    if (!this.#server) return;
+    await this.#server.unsubscribe(sub);
+    if (this.#subs.size === 0) await this.#server.stop();
+  }
 
   /** A live query of `statement`, once its first result is in. */
   subscribe<T>(statement: Statement<T>, options: WatchOptions<T> & Subscribed<T>): Promise<LiveQuery<T>> {
@@ -1219,6 +1273,7 @@ export class LiveManager {
 
   #fail(sub: Subscription<any>, e: unknown): void {
     if (this.#toMain(sub, e)) return;
+    sub.feed?.fail(e);
     sub.status = "error";
     sub.error = e;
     sub.closed = true;
@@ -1240,12 +1295,9 @@ export class LiveManager {
 
   /** Moves a routed live query its standby refused for reading an unlogged table to main, if nothing of it was delivered yet. */
   #toMain(sub: Subscription<any>, e: unknown): boolean {
-    if (!this.#routed || !this.#link.with || this.#ended || sub.closed || sub.runs > 0 || !unloggedInRecovery(e)) return false;
+    if (!this.#routed || !this.#link.with || this.#ended || sub.closed || sub.runs > 0 || sub.feed || !unloggedInRecovery(e)) return false;
     this.#mainStatements.add(sub.statement.text);
-    if (!this.#main) {
-      const link = this.#link.with({ "kyber.live": "main" });
-      this.#main = { manager: new LiveManager(this.#link, link, true), link };
-    }
+    this.#mainManager();
     const handles = [...sub.handles()];
     sub.closed = true;
     sub.status = "closed";
@@ -1256,8 +1308,17 @@ export class LiveManager {
     this.#unshare(sub);
     void this.#server?.unsubscribe(sub);
     if (this.#subs.size === 0) void this.#server?.stop();
-    for (const h of handles) h.move(this.#main.manager);
+    for (const h of handles) h.move(this.#main!.manager);
     return true;
+  }
+
+  /** The manager of a routed server's live queries that run on main. */
+  #mainManager(): LiveManager {
+    if (!this.#main) {
+      const link = this.#link.with!({ "kyber.live": "main" });
+      this.#main = { manager: new LiveManager(this.#link, link, true), link };
+    }
+    return this.#main.manager;
   }
 
   /** A result decoded for one handle alone: a decode may return the rows it was given, so those of a Standard Query are copied. */
@@ -1534,19 +1595,21 @@ async function check(conn: PgClient): Promise<void> {
 }
 
 const SUBSCRIBE = "select id::text, epoch::text, lease::text from kyber.subscribe($1, $2, $3::text[], $4::text[], quote_ident($5)::regrole)";
+const FEED = "select id::text, epoch::text, lease::text from kyber.feed($1, $2, $3::text[], $4::text[], quote_ident($5)::regrole)";
 // The argument depends on the check, so even a function named kyber.subscribe in a database
 // without the extension cannot run. At replica, Postgres 19 turns logical WAL on for the slot.
-function checkedSubscribe(epoch: string): string {
+function checkedSubscribe(epoch: string, fn = "subscribe"): string {
   return `with ready as materialized (
     select $1::bigint as channel from pg_catalog.pg_extension where extname = 'kyber'
       and (current_setting('wal_level') = 'logical' or
            (current_setting('wal_level') = 'replica' and current_setting('server_version_num')::int >= 190000))
   )
   select id::text, ${epoch}, lease::text from ready,
-    lateral kyber.subscribe(ready.channel, $2, $3::text[], $4::text[], quote_ident($5)::regrole)`;
+    lateral kyber.${fn}(ready.channel, $2, $3::text[], $4::text[], quote_ident($5)::regrole)`;
 }
 
 const CHECKED = checkedSubscribe("epoch::text");
+const CHECKED_FEED = checkedSubscribe("epoch::text", "feed");
 // Only on the routed listener's private session. The two statements have separate Syncs in one
 // flight: the worker takes the request at commit, and the read needs that exact worker's epoch.
 // Without the setting (a refusal, or a new session), do not call next. The normal read follows.
@@ -1916,8 +1979,8 @@ class Server {
         encode(settings),
         role === undefined || role === "none" ? null : role,
       ];
-      const pipeline = first && this.#routed && !faults.listen;
-      const making = execute(h, pipeline ? PIPELINED : this.#checked ? SUBSCRIBE : CHECKED, params);
+      const pipeline = first && this.#routed && !faults.listen && !sub.feed;
+      const making = execute(h, pipeline ? PIPELINED : sub.feed ? (this.#checked ? FEED : CHECKED_FEED) : this.#checked ? SUBSCRIBE : CHECKED, params);
       const read = pipeline ? execute(h, FIRST_READ, [this.channel]) : undefined;
       read?.catch(() => {});
       let r: Result;
@@ -1929,7 +1992,7 @@ class Server {
       }
       if (!r.rows.length) {
         await check(h);
-        r = await execute(h, SUBSCRIBE, params);
+        r = await execute(h, sub.feed ? FEED : SUBSCRIBE, params);
       }
       this.#checked = true;
       const [id, epoch, lease] = r.rows[0] as [string, string, string];
@@ -2021,6 +2084,21 @@ class Server {
     }
   }
 
+  /** Asks a feed for a read, numbered `read`; false while the feed is being made again, whose start asks for it. */
+  async feedRead(sub: Subscription<any>, read: number, limit: number | null, until: string | null): Promise<boolean> {
+    const id = this.#ids.get(sub);
+    if (id === undefined) return false;
+    await execute(this.#link.sql, "select kyber.feed_read($1, $2, $3::int4, $4)", [id, String(read), limit === null ? null : String(Math.min(limit, 2147483647)), until]);
+    return true;
+  }
+
+  /** Says what this client held of one of a feed's chunks differed from the worker's check of it. */
+  async feedMismatch(sub: Subscription<any>, chunk: number): Promise<void> {
+    const id = this.#ids.get(sub);
+    if (id === undefined) return;
+    await execute(this.#link.sql, "select kyber.feed_mismatch($1, $2)", [id, String(chunk)]);
+  }
+
   async unsubscribe(sub: Subscription<any>): Promise<void> {
     // Whatever else has gone: a live query that failed left the other two already, and this holds its rows and, through its key, its handle.
     this.#rows.delete(sub);
@@ -2105,8 +2183,13 @@ class Server {
       this.#fail(sub, new LiveError(body.error));
       return;
     }
-    const txids = (body.txids as string[]) ?? [];
     const n = typeof body.n === "number" ? body.n : undefined;
+    // A feed's rows are its own to build, chunk by chunk.
+    if (sub.feed) {
+      if (sub.feed.receive(body, n) === "repair") this.#repair(sub);
+      return;
+    }
+    const txids = (body.txids as string[]) ?? [];
     let held = this.#rows.get(sub);
     if (Array.isArray(body.cols)) {
       // A whole result: what came before it no longer matters, whatever its number.

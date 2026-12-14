@@ -2107,6 +2107,13 @@ term_fault(int code)
 	return code != ERRCODE_DATA_CORRUPTED && code != ERRCODE_INDEX_CORRUPTED;
 }
 
+/* Whether an error a value's function raised while a change was decoded is the value's own, as a term's is: the rest are passed on. */
+bool
+kyber_value_fault(int code)
+{
+	return term_fault(code);
+}
+
 /*
  * Whether the row satisfies every term of one of the relation's ranges.
  *

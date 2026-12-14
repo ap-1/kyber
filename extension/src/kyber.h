@@ -92,6 +92,8 @@ extern int kyber_decode_pause;
 extern bool kyber_catching_up;
 /* How many probes of two or more queries find one of them off the path and give way, from kyber.probe_faults. */
 extern int kyber_probe_faults;
+/* How many changes a live feed's decoding test raises an error on, from kyber.feed_faults. */
+extern int kyber_feed_faults;
 /* How many secondary probes raise an error while the nested capture frame is pushed, from kyber.sec_probe_faults. */
 extern int kyber_sec_probe_faults;
 /* How long a check waits before its run, from kyber.check_pause, so that a test can commit in between. */
@@ -592,6 +594,24 @@ extern bool kyber_keyset_add(KyberKeySet *s, const char *key);
 extern bool kyber_keyset_has(const KyberKeySet *s, const char *key);
 extern struct PlannedStmt *kyber_probe_batch_stmt(DeltaPlan *plan, SPIPlanPtr spi, int nparams);
 extern Oid	kyber_delta_batch_type(DeltaPlan *plan);
+/* A live feed's (delta.c): its classification, its statement over a range of keys, and its keys compared as their index orders them */
+extern const char *kyber_delta_feed_refusal(DeltaPlan *plan);
+/* A feed in its statement's order (delta.c): a place is its sort values and then its key, compared, read off a changed tuple, and written as a bound's text */
+extern const char *kyber_delta_ready_order(DeltaPlan *plan);
+extern bool kyber_value_fault(int code);
+extern int kyber_delta_pos_cmp(DeltaPlan *plan, const Datum *asort, const bool *anull, const Datum *akey, const Datum *bsort, const bool *bnull, const Datum *bkey);
+/* The longest sort value decoding compares, of a change or a feed's bound: a longer one sends the change to a probe. */
+#define KYBER_DECODE_SORT_BYTES 2048
+extern bool kyber_delta_tuple_sort_values(DeltaPlan *plan, HeapTuple tuple, TupleDesc desc, Datum *values, bool *nulls);
+extern char *kyber_delta_pos_text(DeltaPlan *plan, const Datum *sort, const bool *nulls, const char *key);
+extern bool kyber_delta_pos_read(DeltaPlan *plan, const char *text, Datum *sort, bool *nulls, Datum *key);
+extern void kyber_delta_sort_type(DeltaPlan *plan, int i, Oid *type, int16 *len, bool *byval);
+extern uint64 kyber_delta_key_hash(const char *key);
+extern struct PlannedStmt *kyber_range_stmt(DeltaPlan *plan, SPIPlanPtr spi, int nparams, int bounds);
+extern void kyber_delta_ready_keycmp(DeltaPlan *plan);
+extern int kyber_delta_key_cmp(DeltaPlan *plan, const Datum *a, const Datum *b);
+extern bool kyber_delta_tuple_key_values(DeltaPlan *plan, HeapTuple tuple, TupleDesc desc, Datum *values);
+extern int kyber_delta_key_cols(DeltaPlan *plan, const int **cols);
 extern int kyber_probe_keys(DeltaEval *ev, List *changes, KyberProbed **out);
 extern int kyber_sec_probe_keys(DeltaEval *ev, int sec_idx, List *changes, KyberProbed **out);
 /* A row a merge adds: where it goes in the result as merged, and what it is, in the probe's memory. */

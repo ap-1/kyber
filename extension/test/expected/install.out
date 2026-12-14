@@ -27,6 +27,6 @@ CREATE EXTENSION kyber;
 SELECT count(*) FROM pg_proc WHERE pronamespace = 'kyber'::regnamespace;
  count 
 -------
-    34
+    37
 (1 row)
 

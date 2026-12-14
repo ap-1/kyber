@@ -231,6 +231,32 @@ A replica that is not proven a standby of the primary is never read on, and a wa
 
 Each replica URL must reach one server for each connection. A transaction pooler in front of several standbys could run the check on one and the statement on another. Each replica has a pool of `max` connections. Live queries do not use `replicas`: they run where `watchUrl` says.
 
+## Live feeds
+
+Use `.feed()` to load a query's rows as you need them, each loaded row kept live, however large the table:
+
+```ts
+type Message = { id: number; body: string; sent_at: Date };
+await using messages = await sql<Message[]>`
+  select id, body, sent_at from messages
+  where room = ${room}
+  order by sent_at desc
+`.feed({ pageSize: 50 });
+
+messages.data;              // the newest 50, kept live
+await messages.loadMore();  // the next 50, kept live too
+await messages.loadAll();   // every row left
+```
+
+A feed is in the query's ORDER BY. Ties go to the table's key, in the direction of the last ORDER BY item, so an index on `(sent_at, id)` serves the feed above. With no ORDER BY, a feed is in its key's order.
+
+- **What is loaded** is always the first rows of that order. A commit that moves a row past the last one loaded takes it out of `data`, and one that moves a row in adds it where it goes.
+- **The worker** holds none of the rows, only where each read ended.
+- **`loadMore(rows)`** resolves `false` once nothing is left, and `complete` says the last row is loaded. From then on, a row added past it is loaded too.
+- **A feed reads one table**, each row a function of one of its rows, on the primary: no join, `LIMIT`, aggregate or window function. Anything else is refused with the reason. To page through a join, use [`watchPages`](#paging-through-a-live-query).
+
+The options take `pageSize` (100 by default), `signal`, `onValue(rows)`, `onAdded`, `onChanged`, `onRemoved` and `onError`. The handle has `data`, `complete`, `status`, `sync()`, `awaitTxId()` and `close()`. `sql.feed` takes what `sql.watch` takes, a Drizzle or Kysely list included.
+
 ## Paging through a live query
 
 Use `watchPages` to keep one window live, however large the table.

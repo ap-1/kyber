@@ -16,7 +16,7 @@ import {
 } from "kysely";
 import { jsonArrayFrom, jsonObjectFrom } from "kysely/helpers/postgres";
 import { PostgresJSDialect } from "kysely-postgres-js";
-import postgres, { exact, type LiveQuery, Postgres } from "../src/index.ts";
+import postgres, { exact, type LiveFeed, type LiveQuery, Postgres } from "../src/index.ts";
 import { liveQueries } from "../src/kysely.ts";
 import { fill, mapRow, ownOrderBy } from "../src/orm.ts";
 import { dropWithWorker, liveSkip, sleep } from "./helpers.ts";
@@ -454,6 +454,38 @@ describe("ORM live queries", { skip }, () => {
     };
     await check();
     await writes(sql, rounds, check);
+  });
+
+  test("an ORM's list is a live feed of the rows it maps, in its ORDER BY, held to the awaited query through every change", async () => {
+    await using sql = postgres(db);
+    await seed(sql);
+    const orm = drizzle(sql, { schema });
+    const ky = liveQueries(new Kysely<Tables>({ dialect: new PostgresJSDialect({ postgres: sql }) }));
+    // name is a custom type that reads upper case: the feed's rows are mapped as the ORM maps them.
+    const named = orm.select({ id: items.id, name: items.name, note: items.note }).from(items).orderBy(desc(items.name), desc(items.id));
+    const many = orm.query.users.findMany({ columns: { id: true, name: true }, orderBy: (u, { asc }) => [asc(u.id)] });
+    const rows = ky.selectFrom("orm_posts").select(["id", "author_id", "title"]).orderBy("id");
+    await using a = await sql.feed(named, { pageSize: 2 });
+    await using b = await sql.feed(many, { pageSize: 2 });
+    await using c = await sql.feed(rows, { pageSize: 2 });
+    const first: { id: number; name: string; note: string | null } | undefined = a.data[0];
+    assert.equal(first?.name, "DAN");
+    const feeds = [
+      { label: "select", feed: a as LiveFeed<unknown>, now: () => named },
+      { label: "findMany", feed: b as LiveFeed<unknown>, now: () => many },
+      { label: "kysely", feed: c as LiveFeed<unknown>, now: () => rows.execute() },
+    ];
+    for (const f of feeds) await f.feed.loadAll();
+    const check = async () => {
+      for (const f of feeds) {
+        await f.feed.sync();
+        assert.deepEqual(f.feed.data, await f.now(), f.label);
+      }
+    };
+    await check();
+    await writes(sql, rounds, check);
+    await assert.rejects(sql.feed(orm.query.users.findFirst() as never), /one value/);
+    await assert.rejects(sql.feed(orm.$count(items) as never), /one value/);
   });
 
   test("ORM live queries share a subscription where they read rows alike, and only there", async () => {

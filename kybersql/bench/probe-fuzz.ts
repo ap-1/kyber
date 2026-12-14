@@ -2,10 +2,11 @@
 //
 //   FUZZ_PG=postgres://… env -u NODE_COMPAT nub bench/probe-fuzz.ts <seed> <rounds>
 //
+// The statements with no LIMIT are live feeds too, on the primary, as the same identity: those a feed takes (one table, through a view or its partitions, under a policy on it) are held to a prefix of a fresh run, or loaded whole and held as a multiset; the rest are refused.
 // FUZZ_PG names a server with kyber installed, preloaded or not; it makes and drops a database of its own. It exits nonzero on a difference.
 // KYBER_TEST_LIVE names a physical standby for the subscriptions and worker counts.
 import { standbyFor } from "../test/standby.ts";
-import { Postgres } from "../src/index.ts";
+import postgres, { type LiveFeed, Postgres } from "../src/index.ts";
 
 const base = process.env.FUZZ_PG;
 if (!base) throw new Error("FUZZ_PG names no server");
@@ -132,6 +133,17 @@ for (let i = 0; i < 60; i++) {
   seen.add(k);
   try { lives.push({ text: st.text, as: st.as, bag, live: await (st.as ? db.as(st.as) : db).watch(st.text, []) }); } catch (e) { console.log("refused", (e as Error).message.slice(0, 120), st.text); }
 }
+const sql = replica ? undefined : postgres(dbUrl(name), { max: 4 });
+const feeds: { text: string; on: ReturnType<typeof postgres>; feed: LiveFeed<Record<string, unknown>>; bag: boolean }[] = [];
+if (sql)
+  for (const l of lives.filter((l) => !/ limit /.test(l.text))) {
+    const on = l.as ? sql.as(l.as) : sql;
+    try {
+      const feed = await on.feed<Record<string, unknown>>(l.text, { pageSize: 2 + rnd(6) });
+      if (l.bag) await feed.loadAll();
+      feeds.push({ text: l.text, on, feed, bag: l.bag });
+    } catch (e) { console.log("feed refused", (e as Error).message.slice(0, 100), l.text); }
+  }
 let nextItem = 1000, nextMsg = 1000, nextNote = 1000;
 const anyItem = () => 1 + rnd(150);
 const big = () => `(select string_agg(md5(g::text || ${rnd(1000)}), '') from generate_series(1, 300) g)`;
@@ -193,6 +205,18 @@ for (let r = 0; r < rounds; r++) {
     } catch { /* a violated key rolls it back */ }
   }
   await Promise.all(lives.map((l, i) => (last && (i + r) % 2 ? l.live.awaitTxId(last, { timeout: 60000 }) : l.live.sync({ timeout: 60000 })).catch((e: Error) => { if (l.live.status !== "error") throw e; })));
+  for (const f of [...feeds]) {
+    const want = await f.feed.sync({ timeout: 60000 }).then(() => f.on.unsafe(f.text), (e: Error) => e);
+    const rows = (x: readonly unknown[]) => (f.bag ? J(x.map((r) => J(r)).sort()) : J(x));
+    if (want instanceof Error || rows(f.feed.data) !== rows(f.bag ? [...want] : [...want].slice(0, f.feed.data.length))) {
+      bad++;
+      console.log(`BAD feed round ${r}: ${f.text}\n  ${want instanceof Error ? want.message : `feed : ${J(f.feed.data).slice(0, 500)}\n  fresh: ${J([...want].slice(0, f.feed.data.length)).slice(0, 500)}`}\n  last writes: ${hist.slice(-n).join(" | ").slice(0, 700)}`);
+      feeds.splice(feeds.indexOf(f), 1);
+      await f.feed.close();
+      continue;
+    }
+    if (!f.bag && maybe(0.25)) await f.feed.loadMore();
+  }
   for (const l of [...lives]) {
     if (l.live.status === "error") continue;
     const want = await fresh(l);
@@ -207,7 +231,9 @@ for (let r = 0; r < rounds; r++) {
 }
 const after = await server();
 const failed = lives.filter((l) => l.live.status === "error");
-console.log(`seed ${seed} queries ${lives.length} failed ${failed.length} bad ${bad}; deltas ${after.deltas - before.deltas} probes ${after.probes - before.probes} reruns ${after.reruns - before.reruns} mismatches ${after.delta_mismatches} on path ${after.delta_queries} repairs ${lives.reduce((n, l) => n + (l.live.repairs ?? 0), 0)}`);
+console.log(`seed ${seed} queries ${lives.length} failed ${failed.length} bad ${bad}; deltas ${after.deltas - before.deltas} probes ${after.probes - before.probes} reruns ${after.reruns - before.reruns} mismatches ${after.delta_mismatches} on path ${after.delta_queries} repairs ${lives.reduce((n, l) => n + (l.live.repairs ?? 0), 0)}; feeds ${feeds.length} loaded ${feeds.reduce((n, f) => n + f.feed.data.length, 0)} refills ${after.feed_refills - before.feed_refills} resets ${after.feed_resets - before.feed_resets} feed mismatches ${after.feed_mismatches - before.feed_mismatches}`);
+for (const f of feeds) await f.feed.close().catch(() => {});
+await sql?.end();
 for (const f of failed.slice(0, 3)) console.log("failed:", f.text, f.live.error?.message);
 for (const l of lives) await l.live.close().catch(() => {});
 await replica?.worker.end();

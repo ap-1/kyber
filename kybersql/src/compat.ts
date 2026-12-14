@@ -29,9 +29,10 @@ import { type Connection, Connections } from "./connections.ts";
 import { ConnectionError, translate } from "./errors.ts";
 import { close, type Identity, identityOf, putBack, settled } from "./identity.ts";
 import { Lanes } from "./lanes.ts";
+import type { FeedOptions, LiveFeed } from "./feed.ts";
 import { LiveManager, type LiveQuery, sameColumns, staleColumns, type Statement, type WatchOptions } from "./live.ts";
 import { sessionSettings } from "./options.ts";
-import { type OrmArgs, type OrmList, type OrmQuery, type OrmResult, ormQuery, ownOrderBy, selection, type Selection } from "./orm.ts";
+import { type OrmArgs, type OrmFeedArgs, type OrmList, type OrmQuery, type OrmResult, type OrmRow, ormQuery, ownOrderBy, selection, type Selection } from "./orm.ts";
 import { checkReplica, learnReplica, readOnly, replicaFault, replicaGone, Replicas, reserveReplica } from "./replicas.ts";
 import { type PostgresQuery, type StandardQueryV1, standardQuery, type StandardTypedV1, type StandardWatchV1 } from "./standard.ts";
 import { fromStandard, type ListResult, type Watchable, type WatchNeedsATotalOrder } from "./statement.ts";
@@ -64,6 +65,7 @@ interface Query extends Promise<any> {
   aborts?: (() => void) | null;
   cancel?: () => Promise<void>;
   watch?: unknown;
+  feed?: unknown;
   build(): Built;
   resolve(x: unknown): void;
   reject(e: unknown): void;
@@ -143,6 +145,12 @@ export type PendingQuery<T extends readonly pg.MaybeRow[]> = pg.PendingQuery<T> 
    * instance's parsers, `types` and `transform`.
    */
   watch(options?: WatchOptions<T>): Promise<LiveQuery<T>>;
+  /**
+   * The query as a live feed: resolves once its first page is loaded, in its ORDER BY and then its
+   * table's key, with a handle that loads more as asked and keeps every loaded row current. Its
+   * statement reads one table, each row a function of one of the table's.
+   */
+  feed(options?: FeedOptions<T[number]>): Promise<LiveFeed<T[number]>>;
 };
 
 /** postgres.js's `types` option, as the types of the values `sql.typed` takes: postgres.js's own reading of it. */
@@ -192,7 +200,25 @@ interface Live<TTypes extends Record<string, unknown>> extends StandardCall {
     query: Watchable<Q>,
     ...args: [...StandardQueryV1.InferArgs<Q>, options?: WatchOptions<StandardTypedV1.InferOutput<Q>, ListResult<Q>>]
   ): Promise<LiveQuery<StandardTypedV1.InferOutput<Q>, ListResult<Q>>>;
+  /** A tagged template query, as a live feed: `sql.feed\`…\`` is `` sql`…`.feed() ``. */
+  feed<R extends object = pg.Row>(template: TemplateStringsArray, ...parameters: readonly pg.ParameterOrFragment<TTypes[keyof TTypes]>[]): Promise<LiveFeed<R>>;
+  /** A plain SQL string, as a live feed: `sql.feed("select … where owner = $1", [owner], options)`. */
+  feed<R extends object = pg.Row>(query: string, parameters?: readonly pg.ParameterOrJSON<TTypes[keyof TTypes]>[], options?: FeedOptions<R>): Promise<LiveFeed<R>>;
+  /** A plain SQL string with no parameters, as a live feed. */
+  feed<R extends object = pg.Row>(query: string, options: FeedOptions<R>): Promise<LiveFeed<R>>;
+  /** A query, as a live feed: `sql.feed(sql\`…\`, options)` is `` sql`…`.feed(options) ``. */
+  feed<T extends readonly pg.MaybeRow[]>(query: PendingQuery<T>, options?: FeedOptions<T[number]>): Promise<LiveFeed<T[number]>>;
+  /** A Drizzle or Kysely query whose result is a list, as a live feed of the rows the ORM maps. */
+  feed<Q extends OrmQuery>(query: Q, ...options: OrmFeedArgs<Q>): Promise<LiveFeed<OrmRow<Q>>>;
+  /** A Standard Query whose output is a list, as a live feed. */
+  feed<Q extends PostgresQuery>(
+    query: Q,
+    ...args: [...StandardQueryV1.InferArgs<Q>, options?: FeedOptions<RowOfOutput<StandardTypedV1.InferOutput<Q>>>]
+  ): Promise<LiveFeed<RowOfOutput<StandardTypedV1.InferOutput<Q>>>>;
 }
+
+/** A list output's row. */
+type RowOfOutput<T> = T extends readonly (infer R)[] ? R : never;
 
 /**
  * What a query library's `query.watch(sql, input, options)` takes and returns on the compatible
@@ -560,15 +586,18 @@ function callable(call: (...args: any[]) => unknown, from: PgSql, members: Recor
 function client(p: Parts, end: (o?: { timeout?: number }) => Promise<void>, identity: Identity | undefined): PgSql {
   const as = identity && identityOf(identity);
   const watch = watcher(p, as ? identity : undefined);
+  const feed = feeder(p, as ? identity : undefined);
   // As the client's own role, with no replicas and neither statement option, a query runs where postgres.js sends it, untouched.
   const route = as || p.replicas || p.isolateCancels || !p.prepareWrites ? router(p, as) : undefined;
   const inner = p.pg;
   const mark = <Q extends Query>(q: Q): Q => {
     q.watch = watch;
+    q.feed = feed;
     if (route) q.handler = route;
     return q;
   };
   const live = (q: unknown, ...rest: unknown[]) => dispatchWatch(p, inner, watch, as ? identity : undefined, q, rest);
+  const fed = (q: unknown, ...rest: unknown[]) => dispatchWatch(p, inner, feed, as ? identity : undefined, q, rest, "feed");
   const sql = callable(
     function sql(strings: unknown, ...args: unknown[]) {
       const r = inner(strings, ...args);
@@ -593,6 +622,7 @@ function client(p: Parts, end: (o?: { timeout?: number }) => Promise<void>, iden
       openConnection: () => p.connections.open(),
       query: (q: unknown, input?: unknown, options?: { signal?: AbortSignal }) => standardRun(sql, inner, q, input, options),
       watch: live,
+      feed: fed,
       "~standard": { version: 1, vendor: "kybersql", watch: { dialect: "postgres", subscribe: live } },
       end,
       [Symbol.asyncDispose]: () => end(),
@@ -620,7 +650,7 @@ function inTransaction(p: Parts, fn: Fn): Fn {
 
 /** postgres.js's transaction or savepoint, its queries given `watch` (which refuses), and Standard Queries. */
 function transaction(p: Parts, tx: PgSql): PgSql {
-  const mark = <Q extends Query>(q: Q): Q => ((q.watch = inTransactionWatch), afresh(p, q));
+  const mark = <Q extends Query>(q: Q): Q => ((q.watch = q.feed = inTransactionWatch), afresh(p, q));
   const nested = (f: (...a: unknown[]) => unknown) => (...a: unknown[]) => f(...a.map((x) => (typeof x === "function" ? inTransaction(p, x as Fn) : x)));
   const sql: PgSql = callable(
     function sql(strings: unknown, ...args: unknown[]) {
@@ -635,6 +665,7 @@ function transaction(p: Parts, tx: PgSql): PgSql {
       begin: nested(tx.begin),
       query: (q: unknown, input?: unknown, options?: { signal?: AbortSignal }) => standardRun(sql, p.pg, q, input, options),
       watch: inTransactionWatch,
+      feed: inTransactionWatch,
     },
   );
   return sql;
@@ -652,7 +683,8 @@ function reserved(p: Parts, r: PgSql, watch: WatchFn, identity?: Identity, ended
     q.handler = Object.assign((x: Query) => (ended() ? fail(x, generic("UNSAFE_TRANSACTION", "The reserve has ended")) : next(x)), { options: next.options, debug: next.debug, cancel: next.cancel });
     return q;
   };
-  const mark = <Q extends Query>(q: Q): Q => ((q.watch = watch), gate(afresh(p, q)));
+  const feed = feeder(p, identity);
+  const mark = <Q extends Query>(q: Q): Q => ((q.watch = watch), (q.feed = feed), gate(afresh(p, q)));
   const sql: PgSql = callable(
     function sql(strings: unknown, ...args: unknown[]) {
       const x = r(strings, ...args);
@@ -668,13 +700,14 @@ function reserved(p: Parts, r: PgSql, watch: WatchFn, identity?: Identity, ended
       }),
       query: (q: unknown, input?: unknown, options?: { signal?: AbortSignal }) => standardRun(sql, p.pg, q, input, options),
       watch: (q: unknown, ...rest: unknown[]) => dispatchWatch(p, r, watch, identity, q, rest),
+      feed: (q: unknown, ...rest: unknown[]) => dispatchWatch(p, r, feed, identity, q, rest, "feed"),
     },
   );
   return sql;
 }
 
-/** Dispatches `sql.watch(...)` across tagged templates, plain SQL strings, PendingQuery, and Standard Queries. */
-function dispatchWatch(p: Parts, inner: PgSql, watch: WatchFn, identity: Identity | undefined, q: unknown, rest: unknown[]): Promise<LiveQuery<unknown>> {
+/** Dispatches `sql.watch(...)`, or `sql.feed(...)`, across tagged templates, plain SQL strings, PendingQuery, and Standard Queries. */
+function dispatchWatch(p: Parts, inner: PgSql, watch: WatchFn, identity: Identity | undefined, q: unknown, rest: unknown[], kind: "watch" | "feed" = "watch"): Promise<any> {
   if (Array.isArray((q as { raw?: unknown })?.raw)) {
     return watch.call(located(inner(q, ...rest)), undefined);
   }
@@ -685,7 +718,7 @@ function dispatchWatch(p: Parts, inner: PgSql, watch: WatchFn, identity: Identit
     const options = (hasParams ? second : first) as object | undefined;
     return watch.call(inner.unsafe(q, params), options);
   }
-  if (isQuery(q)) return (q.watch as WatchFn).call(q, rest[0] as object | undefined);
+  if (isQuery(q)) return (q[kind] as WatchFn).call(q, rest[0] as object | undefined);
   try {
     if (ormQuery(q) && !standardQuery(q)) {
       const { ordered, placeholders, ...options } = (rest[0] ?? {}) as { ordered?: boolean; placeholders?: Record<string, unknown> };
@@ -693,11 +726,21 @@ function dispatchWatch(p: Parts, inner: PgSql, watch: WatchFn, identity: Identit
       // A list that says its order is total is held to an ORDER BY of its own; any other is watched as SQL written by hand is.
       const total = select.list && ordered === true;
       if (total && !ownOrderBy(select.text)) throw new TypeError("This query says ordered: true, but has no ORDER BY of its own: a list in a total order needs one that ends with columns unique among its rows (a primary key)");
+      const as = identity ? { ...options, as: { ...identity } } : options;
+      if (kind === "feed") {
+        if (!select.list) throw new TypeError("A live feed is a list of rows: this query's result is one value");
+        if (!select.rowwise) throw new TypeError("A live feed maps its rows a few at a time: this query's mapping reads them all at once");
+        return liveStatement(p, inner.unsafe(select.text, select.params), select).then((statement) =>
+          p.manager.feed(statement as Statement<unknown[]>, as as FeedOptions<unknown>),
+        );
+      }
       return liveStatement(p, inner.unsafe(select.text, select.params), { ...select, ordered: total }).then((statement) =>
-        p.manager.subscribe<unknown>(statement, identity ? { ...options, as: { ...identity } } : options),
+        p.manager.subscribe<unknown>(statement, as),
       );
     }
-    return p.manager.subscribe(standardStatement(q, rest[0]), identity ? { ...((rest[1] ?? {}) as object), as: { ...identity } } : ((rest[1] ?? {}) as WatchOptions<unknown>));
+    const options = identity ? { ...((rest[1] ?? {}) as object), as: { ...identity } } : ((rest[1] ?? {}) as WatchOptions<unknown>);
+    if (kind === "feed") return p.manager.feed(standardStatement(q, rest[0]) as Statement<unknown[]>, options as FeedOptions<unknown>);
+    return p.manager.subscribe(standardStatement(q, rest[0]), options);
   } catch (e) {
     return Promise.reject(e);
   }
@@ -770,6 +813,13 @@ function liveTypes(sql: PgSql) {
 function watcher(p: Parts, identity: Identity | undefined): WatchFn {
   return function watch(this: Query, options?: object) {
     return liveStatement(p, this).then((s) => p.manager.subscribe(s, identity ? { ...(options ?? {}), as: { ...identity } } : ((options ?? {}) as WatchOptions<unknown>)));
+  };
+}
+
+/** A query's `feed()`: its statement as `watch()` reads it, as a live feed. */
+function feeder(p: Parts, identity: Identity | undefined): WatchFn {
+  return function feed(this: Query, options?: object) {
+    return liveStatement(p, this).then((s) => p.manager.feed(s as Statement<unknown[]>, identity ? { ...(options ?? {}), as: { ...identity } } : ((options ?? {}) as FeedOptions<unknown>))) as Promise<any>;
   };
 }
 
@@ -1581,7 +1631,7 @@ function identifier(x: string): string {
  */
 function sqlOf(p: Parts, handler: Handler): PgSql {
   const inner = p.pg;
-  const mark = <Q extends Query>(q: Q): Q => ((q.watch = inTransactionWatch), q);
+  const mark = <Q extends Query>(q: Q): Q => ((q.watch = q.feed = inTransactionWatch), q);
   const sql: PgSql = callable(
     function sql(strings: unknown, ...args: unknown[]) {
       return Array.isArray((strings as { raw?: unknown })?.raw) ? mark(located(new p.Query(strings as string[], args, handler))) : inner(strings, ...args);
@@ -1609,6 +1659,7 @@ function sqlOf(p: Parts, handler: Handler): PgSql {
       notify: async (channel: string, payload: unknown) => await sql`select pg_notify(${channel}, ${`${payload}`})`,
       query: (q: unknown, input?: unknown, options?: { signal?: AbortSignal }) => standardRun(sql, inner, q, input, options),
       watch: inTransactionWatch,
+      feed: inTransactionWatch,
     },
   );
   for (const key of ["listen", "subscribe", "largeObject", "reserve", "end", "close", "begin", "as", Symbol.asyncDispose]) delete sql[key];

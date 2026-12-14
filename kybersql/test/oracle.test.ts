@@ -6,7 +6,7 @@
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { standbyFor } from "./standby.ts";
-import { Postgres, watchPages } from "../src/index.ts";
+import postgres, { Postgres, watchPages } from "../src/index.ts";
 import { apply, dropWithWorker, liveSkip, randomFrom, Reader, replacer, sleep } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
@@ -62,6 +62,130 @@ describe("the live oracle", { skip }, () => {
         assert.deepEqual(rows, Array.from({length: rows.length}, (_, j) => ({id: id+j, version})));
         last = version;
       }
+    }
+  });
+
+  test("every state a feed shows is one committed version of what it loaded, and versions only go forward", async () => {
+    type Row = { id: number; version: number };
+    // Version v holds every id from 1 to n but those with id % 7 = v % 7, each at version v: one transaction makes each version from the last.
+    const n = 70 * (rounds + 2);
+    const present = (id: number, v: number) => id % 7 !== v % 7;
+    const db = postgres(url!, { max: 4 });
+    await db`drop table if exists oracle_feed`;
+    await db`create table oracle_feed(id int primary key, version int not null)`;
+    await db`insert into oracle_feed select g, 0 from generate_series(1, ${n}::int) g where g % 7 <> 0`;
+    let version = 0;
+    const write = async () => {
+      const v = ++version;
+      await db.begin(async (tx) => {
+        await tx`update oracle_feed set version = ${v}`;
+        await tx`delete from oracle_feed where id % 7 = ${v % 7}`;
+        await tx`insert into oracle_feed select g, ${v} from generate_series(1, ${n}::int) g where g % 7 = ${(v - 1) % 7}`;
+      });
+    };
+    const seen: Row[][] = [];
+    let last = 0;
+    try {
+      await using feed = await db<Row[]>`select id, version from oracle_feed`.feed({ pageSize: 25, onValue: (rows) => seen.push([...rows]) });
+      seen.push([...feed.data]);
+      const audit = (final?: number) => {
+        for (const rows of seen.splice(0)) {
+          if (rows.length === 0) continue;
+          const v = rows[0]!.version;
+          assert.ok(v >= last, `version ${v} after ${last}`);
+          last = v;
+          // One version: every row at it, and every id it holds up to the last row shown, in order.
+          const top = rows[rows.length - 1]!.id;
+          const ids = Array.from({ length: top }, (_, i) => i + 1).filter((id) => present(id, v));
+          assert.deepEqual(rows.map((r) => r.id), ids, `the ids at version ${v}`);
+          assert.ok(rows.every((r) => r.version === v), `one version in a state at ${v}`);
+        }
+        if (final !== undefined) assert.equal(last, final);
+      };
+      for (let i = 1; i <= rounds; i++) {
+        // Loads land among the commits, wherever their snapshots fall.
+        const writers = (async () => {
+          for (let j = 0; j < 6; j++) await write();
+        })();
+        await Promise.all([writers, feed.loadMore(), feed.loadMore(10)]);
+        await feed.sync();
+        audit(version);
+        assert.ok(feed.data.length >= Math.min(n - n / 7 - 1, 30 * i), `${feed.data.length} rows loaded after round ${i}`);
+      }
+      await feed.loadAll();
+      await feed.sync();
+      seen.push([...feed.data]);
+      audit(version);
+      assert.equal(feed.data.length, Array.from({ length: n }, (_, i) => i + 1).filter((id) => present(id, version)).length);
+    } finally {
+      await db.end();
+    }
+  });
+
+  test("every state a feed in its statement's order shows is a prefix of one committed version, and versions only go forward", async () => {
+    type Row = { id: number; version: number; rank: number };
+    // Each version reorders every row: a row's rank is a function of its id and the version, ties broken by the id.
+    const n = 70 * (rounds + 2);
+    const present = (id: number, v: number) => id % 7 !== v % 7;
+    const rank = (id: number, v: number) => (id * (v + 3)) % 101;
+    const orders = new Map<number, number[]>();
+    const order = (v: number) => {
+      let ids = orders.get(v);
+      if (!ids) {
+        ids = Array.from({ length: n }, (_, i) => i + 1).filter((id) => present(id, v));
+        ids.sort((a, b) => rank(a, v) - rank(b, v) || a - b);
+        orders.set(v, ids);
+      }
+      return ids;
+    };
+    const db = postgres(url!, { max: 4 });
+    await db`drop table if exists oracle_feed_ranked`;
+    await db`create table oracle_feed_ranked(id int primary key, version int not null, rank int not null)`;
+    await db`insert into oracle_feed_ranked select g, 0, g * 3 % 101 from generate_series(1, ${n}::int) g where g % 7 <> 0`;
+    let version = 0;
+    const write = async () => {
+      const v = ++version;
+      await db.begin(async (tx) => {
+        await tx`update oracle_feed_ranked set version = ${v}, rank = id * ${v + 3} % 101`;
+        await tx`delete from oracle_feed_ranked where id % 7 = ${v % 7}`;
+        await tx`insert into oracle_feed_ranked select g, ${v}, g * ${v + 3} % 101 from generate_series(1, ${n}::int) g where g % 7 = ${(v - 1) % 7}`;
+      });
+    };
+    const seen: Row[][] = [];
+    let last = 0;
+    try {
+      await using feed = await db<Row[]>`select id, version, rank from oracle_feed_ranked order by rank`.feed({ pageSize: 25, onValue: (rows) => seen.push([...rows]) });
+      seen.push([...feed.data]);
+      const audit = (final?: number) => {
+        for (const rows of seen.splice(0)) {
+          if (rows.length === 0) continue;
+          const v = rows[0]!.version;
+          assert.ok(v >= last, `version ${v} after ${last}`);
+          last = v;
+          assert.ok(rows.every((r) => r.version === v && r.rank === rank(r.id, v)), `one version in a state at ${v}`);
+          // What is loaded is every row of that version up to the last one shown, in the statement's order.
+          const ids = order(v);
+          const end = ids.indexOf(rows[rows.length - 1]!.id);
+          assert.deepEqual(rows.map((r) => r.id), ids.slice(0, end + 1), `the rows at version ${v}`);
+        }
+        if (final !== undefined) assert.equal(last, final);
+        for (const v of orders.keys()) if (v < last) orders.delete(v);
+      };
+      for (let i = 1; i <= rounds; i++) {
+        const writers = (async () => {
+          for (let j = 0; j < 6; j++) await write();
+        })();
+        await Promise.all([writers, feed.loadMore(), feed.loadMore(10)]);
+        await feed.sync();
+        audit(version);
+      }
+      await feed.loadAll();
+      await feed.sync();
+      seen.push([...feed.data]);
+      audit(version);
+      assert.deepEqual(feed.data.map((r) => r.id), order(version));
+    } finally {
+      await db.end();
     }
   });
 

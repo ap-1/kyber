@@ -3,11 +3,12 @@
 // checked by the client and its built results held against runs each few seconds. Every live result
 // must end equal to a fresh run, with no repair and no mismatch, most of it applied rather than rerun.
 //
+// FEEDS (10) live feeds over the whole table, on the primary, in five orders, each loading pages every two seconds while the writers run, must end a prefix of a fresh run.
 // SOAK_PG names a database of a server with kyber preloaded, the extension created in it; its `delta_soak` tables are its own. SOAK_SECONDS (120), OWNERS (2000), WRITERS (8).
 // SOAK_WINDOWS=1 also watches the first three rows of each of four adjacent owners, under REPLICA IDENTITY FULL; SOAK_FULL=1 sets that identity alone.
 // KYBER_TEST_LIVE names a physical standby for the subscriptions and worker counts.
 import { standbyFor } from "../test/standby.ts";
-import { Postgres } from "../src/index.ts";
+import postgres, { type LiveFeed, Postgres } from "../src/index.ts";
 
 const url = process.env.SOAK_PG;
 if (!url) throw new Error("SOAK_PG names no database");
@@ -52,8 +53,23 @@ await replica?.replayed(admin);
 const clients = [new Postgres(url, { max: 4, ...(replica && { watchUrl: replica.url }) })];
 const lives = await Promise.all(Array.from({ length: owners }, (_, o) => shapes.map((s) => clients[0]!.watch<{ id: number }>(s.text, [s.param(o)], s.key ? { key: s.key } : {}))).flat());
 await Promise.all(lives.map((l) => l.sync({ timeout: 300_000 })));
+// Each with the key a feed breaks ties by, in its last sort item's direction, for the fresh run it is held to.
+const feedTexts = [
+  ["select id, owner, rank, title, n from delta_soak", " order by id"],
+  ["select id, rank, n from delta_soak order by rank desc nulls last", ", id desc"],
+  ["select id, owner, title from delta_soak order by owner, title", ", id"],
+  ["select id, title, n, length(big) as bl from delta_soak where owner < 100 order by n desc, id", ""],
+  ["select id, rank from delta_soak where rank is not null order by rank", ", id"],
+] as const;
+const sql = replica ? undefined : postgres(url, { max: 4 });
+const feeds: { text: string; check: string; feed: LiveFeed<Record<string, unknown>> }[] = sql
+  ? await Promise.all(Array.from({ length: Number(process.env.FEEDS ?? 10) }, async (_, i) => {
+      const [text, tie] = feedTexts[i % feedTexts.length]!;
+      return { text, check: text + tie, feed: await sql.feed<Record<string, unknown>>(text, { pageSize: 50 + 50 * (i % 4) }) };
+    }))
+  : [];
 const start = await server();
-console.log(`${lives.length} live queries, ${start.delta_queries} on the path`);
+console.log(`${lives.length} live queries, ${start.delta_queries} on the path; ${feeds.length} feeds`);
 
 let stop = false;
 let writes = 0;
@@ -109,6 +125,7 @@ const writer = async (seed: number) => {
   await w.end();
 };
 const running = Array.from({ length: writers }, (_, i) => writer(1000 + i));
+const loader = setInterval(() => { for (const { feed } of feeds) if (!feed.complete && feed.data.length < 3000) void feed.loadMore().catch(() => {}); }, 2000);
 const started = performance.now();
 const monitor = setInterval(async () => {
   const s = await server();
@@ -118,6 +135,7 @@ await new Promise((r) => setTimeout(r, seconds * 1000));
 stop = true;
 await Promise.all(running);
 clearInterval(monitor);
+clearInterval(loader);
 await Promise.all(lives.map((l) => l.sync({ timeout: 300_000 })));
 let mismatches = 0;
 let i = 0;
@@ -126,16 +144,26 @@ for (let o = 0; o < owners; o++)
     const fresh = JSON.stringify(await admin.query(s.text, [s.param(o)]));
     if (JSON.stringify(lives[i++]!.data) !== fresh) mismatches++;
   }
+let feedMismatches = 0;
+for (const { text, check, feed } of feeds) {
+  const fresh = await feed.sync({ timeout: 300_000 }).then(() => sql!.unsafe(check), (e: Error) => e);
+  if (fresh instanceof Error || JSON.stringify(feed.data) !== JSON.stringify([...fresh].slice(0, feed.data.length))) {
+    feedMismatches++;
+    console.log(`feed ${text}: ${fresh instanceof Error ? fresh.message : `${feed.data.length} rows loaded differ from a fresh run's first`}`);
+  }
+}
 const repairs = lives.reduce((n, l) => n + l.repairCount, 0);
 const end = await server();
 const deltas = end.deltas! - start.deltas!;
 const reruns = end.reruns! - start.reruns!;
-console.log(`writes ${writes} in ${seconds} s; deltas ${deltas}, reruns ${reruns}, breaks ${end.delta_breaks}, checks ${end.delta_checks}; mismatches ${mismatches} of ${lives.length} results, repairs ${repairs}, the checks' mismatches ${end.delta_mismatches}`);
+console.log(`writes ${writes} in ${seconds} s; deltas ${deltas}, reruns ${reruns}, breaks ${end.delta_breaks}, checks ${end.delta_checks}; mismatches ${mismatches} of ${lives.length} results, repairs ${repairs}, the checks' mismatches ${end.delta_mismatches}; feeds ${feeds.length} loaded ${feeds.reduce((n, f) => n + f.feed.data.length, 0)}, their mismatches ${feedMismatches}, events ${end.feed_events! - start.feed_events!}, refills ${end.feed_refills! - start.feed_refills!}, resets ${end.feed_resets! - start.feed_resets!}, the checks' ${end.feed_mismatches! - start.feed_mismatches!}; evictions ${end.evictions! - start.evictions!}`);
+await Promise.all(feeds.map((f) => f.feed.close()));
+await sql?.end();
 await Promise.all(lives.map((l) => l.close()));
 await Promise.all(clients.map((c) => c.end()));
 await admin.query(`alter database ${db} reset kyber.delta_check_seconds`);
 await admin.query("drop table delta_soak");
 await replica?.worker.end();
 await admin.end();
-if (mismatches > 0 || repairs > 0 || end.delta_mismatches! > 0) process.exit(1);
+if (mismatches > 0 || repairs > 0 || end.delta_mismatches! > 0 || feedMismatches > 0 || end.feed_mismatches! > start.feed_mismatches!) process.exit(1);
 process.exit(0);
