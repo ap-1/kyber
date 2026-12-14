@@ -59,6 +59,7 @@
 #include "utils/relcache.h"
 #include "utils/sortsupport.h"
 #include "utils/syscache.h"
+#include "utils/timestamp.h"
 #include "utils/typcache.h"
 
 #include "kyber.h"
